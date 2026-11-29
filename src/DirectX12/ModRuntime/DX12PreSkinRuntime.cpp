@@ -2,8 +2,75 @@
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
 #include "DX12ImmutableUploadAllocator.h"
+#include "DX12NativePaletteUploads.h"
+#include <bitset>
+#include <cstring>
 
+struct NativePaletteTag
+{
+	uint32_t role;
+	UINT64 address;
+	UINT64 generation;
+	UINT64 width;
+	UINT stride;
+};
 
+static constexpr UINT NativePaletteMaxRows = 1024;
+static std::atomic<bool> gNativePaletteEnabled{false};
+static std::mutex gNativePaletteLock;
+static std::unordered_map<ID3D12Resource *, NativePaletteTag> gNativePaletteTags;
+static std::unordered_map<ID3D12GraphicsCommandList *, DX12NativePaletteUploads> gNativePaletteLists;
+static DX12ImmutableUploadAllocator gNativePaletteStorage;
+
+struct NativeDrawPalette
+{
+	UINT64 reloadGeneration = 0;
+	UINT64 viewBytes = 0;
+	UINT vertexStride = 0;
+	UINT paletteStride = 0;
+	std::vector<unsigned char> bytes;
+	DX12NativeDrawPaletteUpload upload;
+};
+static std::unordered_map<UINT64, NativeDrawPalette> gNativeDrawPalettes;
+static LONG gNativeDrawPalettePresent = -1;
+
+static void TraceNativePaletteFailure(unsigned phase, const char *reason, uint32_t role,
+	ID3D12GraphicsCommandList *list, ID3D12Resource *resource)
+{
+#if DX12_TIMING_BUILD
+	static thread_local std::array<LONG, 2> next{};
+	const LONG present = DX12RuntimeState::GetPresentCount();
+	if (present >= next[phase]) {
+		next[phase] = present + 120;
+		DX12_LOG("DX12NativePalette", "stage=%s,present=%ld,role=%08x,list=%p,resource=%p",
+			reason, present, role, list, resource);
+	}
+#endif
+}
+
+void DX12ConfigureNativePaletteTracking(bool enabled)
+{
+	gNativePaletteEnabled.store(enabled, std::memory_order_release);
+}
+
+static void ForgetNativePaletteList(ID3D12GraphicsCommandList *commandList)
+{
+	if (!gNativePaletteEnabled.load(std::memory_order_relaxed))
+		return;
+	std::lock_guard lock(gNativePaletteLock);
+	gNativePaletteLists.erase(commandList);
+}
+
+static void ClearNativePaletteState()
+{
+	gNativePaletteEnabled.store(false, std::memory_order_release);
+	std::lock_guard lock(gNativePaletteLock);
+	gNativePaletteTags.clear();
+	gNativePaletteLists.clear();
+	gNativeDrawPalettes.clear();
+	gNativeDrawPalettePresent = -1;
+	gNativePaletteStorage.Reset();
+}
 
 UINT64 MakePreSkinUavMatchCacheKey(
 	ID3D12GraphicsCommandList *commandList, uint64_t csHash, UINT64 bindingHash,
@@ -704,8 +771,7 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 			// so the published extent has to follow it.
 			PublishPreSkinOutputResizeCacheRangeLocked(
 				cached->second.originalGpuVa,
-				PreSkinOutputResizeCacheRangeWidth(
-					cached->second, requiredByteWidth));
+				PreSkinOutputResizeCacheRangeWidth(cached->second, requiredByteWidth));
 		}
 		TrackPreSkinOutputResizeCacheEntryUse(
 			&cached->second, commandListIdentity);
@@ -968,7 +1034,7 @@ void ReleasePreSkinReleaseBatch(DX12PreSkinReleaseBatch *batch)
 {
 	if (!batch)
 		return;
-	for (ID3D12Resource *resource : batch->resources) {
+	for (IUnknown *resource : batch->resources) {
 		if (resource)
 			resource->Release();
 	}
@@ -1134,29 +1200,29 @@ void MovePendingPreSkinSubmissionForCommandListLocked(
 }
 
 
-void MovePendingPreSkinSubmissionToReleaseBatch(
-	DX12PreSkinPendingSubmission *source,
-	DX12PreSkinReleaseBatch *batch)
-{
-	if (!source || !batch)
-		return;
-	DX12DescriptorArenaUtils::MoveUniqueOwned(
-		&source->resources, &batch->resources);
-	DX12DescriptorArenaUtils::MoveUniqueOwned(
-		&source->descriptorHeaps, &batch->descriptorHeaps);
-}
-
-
 void CleanupRetiredPreSkinObjectsLocked(
 	DX12PreSkinReleaseBatch *releaseBatch)
 {
 	if (!releaseBatch)
 		return;
 	const LONG present = DX12RuntimeState::GetPresentCount();
+	ID3D12Fence *sampledFence = nullptr;
+	UINT64 completedValue = 0;
+	const auto completed = [&](ID3D12Fence *fence, UINT64 value) {
+		if (!fence || !value)
+			return false;
+		// A submission gives all its retired objects the same fence. Use one
+		// completion snapshot for consecutive objects without changing the
+		// order in which queue and recording owners can be released.
+		if (fence != sampledFence) {
+			sampledFence = fence;
+			completedValue = fence->GetCompletedValue();
+		}
+		return completedValue >= value;
+	};
 	for (auto it = gRetiredPreSkinResources.begin();
 		 it != gRetiredPreSkinResources.end();) {
-		const bool fenceComplete = it->completionFence && it->completionValue &&
-			it->completionFence->GetCompletedValue() >= it->completionValue;
+		const bool fenceComplete = completed(it->completionFence, it->completionValue);
 		const bool fallbackExpired = !it->completionFence &&
 			present - it->retirePresent >= PreSkinRetiredObjectPresentDelay;
 		if (!fenceComplete && !fallbackExpired) {
@@ -1172,8 +1238,7 @@ void CleanupRetiredPreSkinObjectsLocked(
 
 	for (auto it = gRetiredPreSkinDescriptorHeaps.begin();
 		 it != gRetiredPreSkinDescriptorHeaps.end();) {
-		const bool fenceComplete = it->completionFence && it->completionValue &&
-			it->completionFence->GetCompletedValue() >= it->completionValue;
+		const bool fenceComplete = completed(it->completionFence, it->completionValue);
 		const bool fallbackExpired = !it->completionFence &&
 			present - it->retirePresent >= PreSkinRetiredObjectPresentDelay;
 		if (!fenceComplete && !fallbackExpired) {
@@ -1657,14 +1722,14 @@ void RetirePreSkinResource(ID3D12Resource *resource)
 		return;
 	AcquireSRWLockExclusive(&gPreSkinRetireLock);
 	DX12DescriptorArenaUtils::AppendUniqueOwned(
-		&gPendingPreSkinSubmissions[nullptr].resources, resource);
+		&gPendingPreSkinSubmissions[nullptr].resources, static_cast<IUnknown *>(resource));
 	PublishPendingPreSkinSubmissionWorkLocked();
 	ReleaseSRWLockExclusive(&gPreSkinRetireLock);
 }
 
 
 void RetirePreSkinResourceForCommandList(
-	ID3D12GraphicsCommandList *commandList, ID3D12Resource *resource)
+	ID3D12GraphicsCommandList *commandList, IUnknown *resource)
 {
 	if (!resource)
 		return;
@@ -1727,7 +1792,7 @@ void DX12ModForgetPendingPreSkinSubmissionsForCommandList(
 		// reload and avoids the bucket being inherited by a command list that
 		// later reuses this address.
 		const LONG present = DX12RuntimeState::GetPresentCount();
-		for (ID3D12Resource *resource : it->second.resources) {
+		for (IUnknown *resource : it->second.resources) {
 			DX12RetiredPreSkinResource retired;
 			retired.resource = resource;
 			retired.retirePresent = present;
@@ -1812,7 +1877,7 @@ void DX12ModNotifyCommandListsSubmitted(
 	const LONG retirePresent = DX12RuntimeState::GetPresentCount();
 	const bool fenceTracked = SUCCEEDED(signalHr) && fence && fenceValue;
 	AcquireSRWLockExclusive(&gPreSkinRetireLock);
-	for (ID3D12Resource *resource : pending.resources) {
+	for (IUnknown *resource : pending.resources) {
 		if (!resource)
 			continue;
 		if (fenceTracked)
@@ -1865,32 +1930,6 @@ void DX12ModRunPresentMaintenance()
 		InterlockedExchange(&gHasRetiredPreSkinObjectsFast, 0);
 	ReleaseSRWLockExclusive(&gPreSkinRetireLock);
 	ReleasePreSkinReleaseBatch(&releaseBatch);
-}
-
-
-void ReleasePreSkinDescriptorRingLocked(DX12PreSkinReleaseBatch *releaseBatch)
-{
-	if (!releaseBatch)
-		return;
-	if (gPreSkinDescriptorRing.heap) {
-		releaseBatch->descriptorHeaps.push_back(gPreSkinDescriptorRing.heap);
-		gPreSkinDescriptorRing.heap = nullptr;
-	}
-	if (gPreSkinDescriptorRing.device) {
-		releaseBatch->devices.push_back(gPreSkinDescriptorRing.device);
-		gPreSkinDescriptorRing.device = nullptr;
-	}
-	gPreSkinDescriptorRing.capacity = 0;
-	gPreSkinDescriptorRing.offset = 0;
-	gPreSkinDescriptorRing.increment = 0;
-	gPreSkinDescriptorRing.present = -1;
-	for (auto &retired : gRetiredPreSkinDescriptorHeaps) {
-		if (retired.heap)
-			releaseBatch->descriptorHeaps.push_back(retired.heap);
-		if (retired.completionFence)
-			releaseBatch->fences.push_back(retired.completionFence);
-	}
-	gRetiredPreSkinDescriptorHeaps.clear();
 }
 
 
@@ -2051,16 +2090,35 @@ bool EnsurePreSkinDescriptorRingLocked(
 		
 		D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
 		heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-		heapDesc.NumDescriptors = capacityToCreate;
 		heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 		ID3D12DescriptorHeap *newHeap = nullptr;
 		const auto createBegin = std::chrono::steady_clock::now();
-		HRESULT hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&newHeap));
+		HRESULT hr = S_OK;
+		for (;;) {
+			heapDesc.NumDescriptors = capacityToCreate;
+			hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&newHeap));
+			if (hr != E_OUTOFMEMORY || capacityToCreate == requiredDescriptors)
+				break;
+			// A failed growth allocation can still leave enough room for a
+			// smaller ring. Recycle that ring under the existing fence rules.
+			capacityToCreate = (std::max)(requiredDescriptors, capacityToCreate / 4);
+		}
 		const auto createEnd = std::chrono::steady_clock::now();
 		const auto createElapsedUs =
 			std::chrono::duration_cast<std::chrono::microseconds>(createEnd - createBegin).count();
-		if (FAILED(hr) || !newHeap)
+		if (FAILED(hr) || !newHeap) {
+#if DX12_TIMING_BUILD
+			static thread_local LONG nextFailureReport = 0;
+			const LONG present = DX12RuntimeState::GetPresentCount();
+			if (present >= nextFailureReport) {
+				nextFailureReport = present + 120;
+				DX12_LOG("DX12DescriptorRingAllocationFailed",
+					"hr=0x%08lx,required=%u,lastCapacity=%u,present=%ld",
+					static_cast<unsigned long>(hr), requiredDescriptors, capacityToCreate, present);
+			}
+#endif
 			return false;
+		}
 		
 		AcquireSRWLockExclusive(&gPreSkinDescriptorRingLock);
 		const bool stillNeedsNewHeap =
@@ -2106,6 +2164,7 @@ bool EnsurePreSkinDescriptorRingLocked(
 
 void ClearPreSkinRuntimeState()
 {
+	ClearNativePaletteState();
 	std::vector<ID3D12Resource*> releasePreSkinResources;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gPreSkinLock, "Lock.preSkinExclusive");
 	ClearActivePreSkinTextureOverridesLocked(&releasePreSkinResources);
@@ -2130,44 +2189,10 @@ void ClearPreSkinRuntimeState()
 	ReleaseMovedPreSkinResources(&releasePreSkinResources);
 
 	DX12PreSkinReleaseBatch releaseBatch;
-	AcquireSRWLockExclusive(&gPreSkinRetireLock);
-	for (auto &pending : gPendingPreSkinSubmissions)
-		MovePendingPreSkinSubmissionToReleaseBatch(&pending.second, &releaseBatch);
-	gPendingPreSkinSubmissions.clear();
-	for (auto &retired : gRetiredPreSkinResources) {
-		if (retired.resource)
-			releaseBatch.resources.push_back(retired.resource);
-		if (retired.completionFence)
-			releaseBatch.fences.push_back(retired.completionFence);
-	}
-	gRetiredPreSkinResources.clear();
-	for (auto &retired : gRetiredPreSkinDescriptorHeaps) {
-		if (retired.heap)
-			releaseBatch.descriptorHeaps.push_back(retired.heap);
-		if (retired.completionFence)
-			releaseBatch.fences.push_back(retired.completionFence);
-	}
-	gRetiredPreSkinDescriptorHeaps.clear();
-	// Recycling bookkeeping dies with the same ownership boundary: every
-	// retained-reference count and completion point refers to heaps whose
-	// buckets were just drained above.
-	gPreSkinRetainedHeapListCounts.clear();
-	for (auto &points : gPreSkinHeapCompletionPoints)
-	{
-		for (const DX12PreSkinHeapCompletionPoint &point : points.second)
-		{
-			if (point.fence)
-				releaseBatch.fences.push_back(point.fence);
-		}
-	}
-	gPreSkinHeapCompletionPoints.clear();
-	InterlockedExchange(&gHasRetiredPreSkinObjectsFast, 0);
-	InterlockedExchange(&gHasPendingPreSkinSubmissionWorkFast, 0);
-	ReleaseSRWLockExclusive(&gPreSkinRetireLock);
-
-	AcquireSRWLockExclusive(&gPreSkinDescriptorRingLock);
-	ReleasePreSkinDescriptorRingLocked(&releaseBatch);
-	ReleaseSRWLockExclusive(&gPreSkinDescriptorRingLock);
+	// A config generation does not end a recording or complete GPU work.
+	// Leave the shared descriptor ring and the recording/fence references in
+	// place while later commands start using the new config.
+	DX12ModRunPresentMaintenance();
 	DrainPreSkinDescriptorRestoreHeapPool(&releaseBatch);
 	// Configuration reload is the ownership boundary for the durable resize
 	// cache. Do not move this clear into DX12ModBeginFrame: consumer command lists
@@ -2435,6 +2460,69 @@ bool ReadPreSkinCbvBytesLocked(
 	return true;
 }
 
+static bool IsNativePaletteUploadSource(ID3D12Resource *source, UINT64 offset, UINT64 size)
+{
+	D3D12_HEAP_PROPERTIES properties{};
+	D3D12_HEAP_FLAGS flags{};
+	const auto isUpload = [](D3D12_HEAP_TYPE type) {
+		return type == D3D12_HEAP_TYPE_UPLOAD || type == D3D12_HEAP_TYPE_GPU_UPLOAD;
+	};
+	if (SUCCEEDED(source->GetHeapProperties(&properties, &flags))) {
+		return isUpload(properties.Type) ||
+			(properties.Type == D3D12_HEAP_TYPE_CUSTOM &&
+				(properties.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE ||
+				 properties.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK));
+	}
+	// Placed buffers can lack a usable resource-level GetHeapProperties
+	// result. Their creation record still identifies the owning upload heap.
+	const auto base = source->GetGPUVirtualAddress();
+	DX12BufferResourceSummary allocation;
+	return base && offset <= UINT64_MAX - base &&
+		DX12ResolveTrackedBufferResourceByGpuVa(base + offset, size, &allocation) &&
+		allocation.resource == source && allocation.hasResourceHeapType &&
+		isUpload(static_cast<D3D12_HEAP_TYPE>(allocation.resourceHeapType));
+}
+
+void DX12ModRecordNativePaletteCopy(ID3D12GraphicsCommandList *commandList,
+	ID3D12Resource *destination, UINT64 destinationOffset, ID3D12Resource *source,
+	UINT64 sourceOffset, UINT64 bytes)
+{
+	if (!gNativePaletteEnabled.load(std::memory_order_acquire))
+		return;
+	std::lock_guard lock(gNativePaletteLock);
+	const auto tag = gNativePaletteTags.find(destination);
+	if (tag == gNativePaletteTags.end())
+		return;
+
+	const auto &palette = tag->second;
+	DX12BufferResourceSummary resolved;
+	if (!DX12ResolveTrackedBufferResourceByGpuVa(palette.address, palette.width, &resolved) ||
+		resolved.resource != destination || resolved.resourceGeneration != palette.generation) {
+		const auto list = gNativePaletteLists.find(commandList);
+		if (list != gNativePaletteLists.end())
+			list->second.Invalidate(palette.generation);
+		TraceNativePaletteFailure(1, "copy_destination_reassigned", palette.role, commandList, destination);
+		gNativePaletteTags.erase(tag);
+		return;
+	}
+
+	auto &uploads = gNativePaletteLists[commandList];
+	std::vector<unsigned char> data;
+	bool recorded = false;
+	if (palette.role && destinationOffset == 0 && palette.width == bytes && source) {
+		const UINT64 sourceWidth = source->GetDesc().Width;
+		if (sourceOffset <= sourceWidth && bytes <= sourceWidth - sourceOffset &&
+			IsNativePaletteUploadSource(source, sourceOffset, bytes) &&
+			ReadPreSkinCbvBytesLocked(source, sourceOffset, static_cast<UINT>(bytes), &data, nullptr)) {
+			uploads.Record(palette.generation, palette.role, palette.stride, std::move(data));
+			recorded = true;
+		}
+	}
+	if (!recorded) {
+		uploads.Invalidate(palette.generation);
+		TraceNativePaletteFailure(1, "copy_upload_unavailable", palette.role, commandList, source);
+	}
+}
 
 // Dropping a patched buffer's last reference is a driver-side free, and on this
 // machine that costs ~150-200us per resource. The cache flush used to hand ~65
@@ -2602,6 +2690,126 @@ static ID3D12Resource *ResolvePreSkinBindingResource(
 	return resource;
 }
 
+static const DX12CurrentComputeUavBinding *FindNativePaletteSrv(
+	const std::vector<DX12CurrentComputeUavBinding> &srvs, const Bunny::TextureOverrideConfig &config)
+{
+	const auto it = std::find_if(srvs.begin(), srvs.end(), [&config](const auto &srv) {
+		return srv.shaderRegister == config.nativePaletteSrvSlot &&
+			srv.registerSpace == config.nativePaletteSrvSpace && !srv.rootDescriptor &&
+			srv.hasDescriptor && srv.descriptor.kind == "SRV" &&
+			srv.descriptor.viewDimension == D3D12_SRV_DIMENSION_BUFFER &&
+			srv.descriptor.structureByteStride &&
+			srv.descriptor.structureByteStride <= D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES;
+	});
+	return it == srvs.end() ? nullptr : &*it;
+}
+
+bool DX12ObserveNativePalette(ID3D12GraphicsCommandList *commandList,
+	const Bunny::TextureOverrideConfig &config, const DX12CurrentComputeUavBinding &palette,
+	std::vector<unsigned char> &packet)
+{
+	if (!gNativePaletteEnabled.load(std::memory_order_acquire))
+		return false;
+	const auto &descriptor = palette.descriptor;
+	const UINT stride = descriptor.structureByteStride;
+	if (!stride || stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
+		return false;
+	const UINT64 width = DescriptorViewSize(descriptor);
+	const UINT64 rows = width / stride;
+	DX12BufferResourceSummary resolved;
+	if (descriptor.firstElement || descriptor.resourceOffset || !rows || rows > NativePaletteMaxRows ||
+		width != rows * stride ||
+		!DX12ResolveTrackedBufferResourceByGpuVa(descriptor.gpuVirtualAddress, width, &resolved) ||
+		resolved.resource != descriptor.resource || !resolved.resourceGeneration ||
+		resolved.resourceOffset || !resolved.hasResourceDesc || resolved.resourceDesc.Width != width) {
+		TraceNativePaletteFailure(0, "view_identity_unavailable", config.hash, commandList, descriptor.resource);
+		return false;
+	}
+
+	std::lock_guard lock(gNativePaletteLock);
+	if (!gNativePaletteEnabled.load(std::memory_order_acquire))
+		return false;
+	if (gNativePaletteTags.size() >= 512 && !gNativePaletteTags.contains(resolved.resource))
+		gNativePaletteTags.clear();
+	const auto [tag, added] = gNativePaletteTags.try_emplace(resolved.resource, NativePaletteTag{
+		config.hash, resolved.gpuVirtualAddress, resolved.resourceGeneration, width, stride});
+	if (!added && tag->second.generation != resolved.resourceGeneration) {
+		tag->second = {config.hash, resolved.gpuVirtualAddress, resolved.resourceGeneration, width, stride};
+	} else if (tag->second.role != config.hash || tag->second.stride != stride) {
+		tag->second.role = 0;
+	}
+	const auto list = gNativePaletteLists.find(commandList);
+	return tag->second.role && list != gNativePaletteLists.end() &&
+		list->second.Copy(resolved.resourceGeneration, config.hash, rows, stride, packet);
+}
+
+void DX12PublishNativeDrawPalette(const DX12DescriptorSummary &output,
+	UINT64 reloadGeneration, UINT stride, std::vector<unsigned char> bytes)
+{
+	const UINT64 viewBytes = DescriptorViewSize(output);
+	DX12BufferResourceSummary resolved;
+	if (output.kind != "UAV" || !output.resource || !viewBytes || !output.structureByteStride ||
+		!DX12ResolveTrackedBufferResourceByGpuVa(output.gpuVirtualAddress, viewBytes, &resolved) ||
+		resolved.resource != output.resource || !resolved.resourceGeneration ||
+		resolved.resourceOffset || resolved.viewSize < viewBytes)
+		return;
+
+	std::lock_guard lock(gNativePaletteLock);
+	if (!gNativePaletteEnabled.load(std::memory_order_acquire) ||
+		reloadGeneration != DX12ModGetReloadGenerationFast())
+		return;
+	const LONG present = DX12RuntimeState::GetPresentCount();
+	if (gNativeDrawPalettePresent != present) {
+		gNativeDrawPalettes.clear();
+		gNativeDrawPalettePresent = present;
+	}
+	if (bytes.empty() || !stride || stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES ||
+		bytes.size() % stride || bytes.size() / stride > NativePaletteMaxRows) {
+		gNativeDrawPalettes.erase(resolved.resourceGeneration);
+		return;
+	}
+	if (gNativeDrawPalettes.size() >= 512 && !gNativeDrawPalettes.contains(resolved.resourceGeneration))
+		return;
+	gNativeDrawPalettes.insert_or_assign(resolved.resourceGeneration, NativeDrawPalette{
+		reloadGeneration, viewBytes, output.structureByteStride, stride, std::move(bytes)});
+}
+
+bool DX12AcquireNativeDrawPalette(ID3D12Device *device, const D3D12_VERTEX_BUFFER_VIEW &view,
+	DX12NativeDrawPaletteUpload *upload)
+{
+	if (!device || !upload || !gNativePaletteEnabled.load(std::memory_order_acquire))
+		return false;
+	DX12BufferResourceSummary resolved;
+	if (!view.SizeInBytes ||
+		!DX12ResolveTrackedBufferResourceByGpuVa(view.BufferLocation, view.SizeInBytes, &resolved) ||
+		!resolved.resourceGeneration || resolved.resourceOffset)
+		return false;
+
+	std::lock_guard lock(gNativePaletteLock);
+	if (gNativeDrawPalettePresent != DX12RuntimeState::GetPresentCount())
+		return false;
+	const auto found = gNativeDrawPalettes.find(resolved.resourceGeneration);
+	if (found == gNativeDrawPalettes.end())
+		return false;
+	auto &sample = found->second;
+	if (sample.reloadGeneration != DX12ModGetReloadGenerationFast() ||
+		sample.viewBytes != view.SizeInBytes || sample.vertexStride != view.StrideInBytes)
+		return false;
+	if (!sample.upload.resource) {
+		D3D12_GPU_VIRTUAL_ADDRESS address = 0;
+		ID3D12Resource *resource = nullptr;
+		const UINT byteWidth = static_cast<UINT>(sample.bytes.size());
+		if (!gNativePaletteStorage.Allocate(device, sample.bytes.data(), byteWidth,
+				&resource, &address, sample.paletteStride))
+			return false;
+		sample.upload.resource.Attach(resource);
+		sample.upload.resourceOffset = address - resource->GetGPUVirtualAddress();
+		sample.upload.byteWidth = byteWidth;
+		sample.upload.stride = sample.paletteStride;
+	}
+	*upload = sample.upload;
+	return true;
+}
 
 bool PatchPreSkinVertexCountCbvLocked(
 	ID3D12Device *device, const DX12CurrentComputeUavBinding &cbv,
@@ -3606,6 +3814,26 @@ static const DX12PreSkinSrvReplacementBinding *FindPreSkinSrvReplacement(
 	return nullptr;
 }
 
+#if DX12_TIMING_BUILD
+static void LogPreSkinDescriptorCopyFailure(const char *reason,
+	const DX12PreSkinTableCopy *table, UINT count, HRESULT allocationResult = S_OK)
+{
+	// Repeated failures on every dispatch must not flood the timing log.
+	static thread_local LONG nextReport = 0;
+	const LONG present = DX12RuntimeState::GetPresentCount();
+	if (present < nextReport)
+		return;
+	nextReport = present + 120;
+	DX12_LOG("DX12PreSkinDescriptorCopyFailure",
+		"reason=%s,present=%ld,root=%u,heap=%p,cpu=%llu,gpu=%llu,count=%u,hr=0x%08lx",
+		reason, present, table ? table->root : UINT_MAX,
+		table ? table->heap : nullptr,
+		static_cast<unsigned long long>(table ? table->cpuStart : 0),
+		static_cast<unsigned long long>(table ? table->gpuStart.ptr : 0),
+		count, static_cast<unsigned long>(allocationResult));
+}
+#endif
+
 static bool CopyPreSkinTables(
 	const std::vector<DX12PreSkinTableCopy> &tables,
 	D3D12_CPU_DESCRIPTOR_HANDLE dest, UINT increment)
@@ -3613,11 +3841,29 @@ static bool CopyPreSkinTables(
 	for (const auto &table : tables) {
 		DX12DescriptorHeapShadowUtils::ResolvedHeapSlot source;
 		if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(table.cpuStart,
-				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &source) ||
-			source.heap->heap != table.heap || !source.heap->readable ||
-			!source.heap->readable->CopyTo(source.slot, table.count,
-				{dest.ptr + SIZE_T(table.tempOffset) * increment}))
+				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &source)) {
+#if DX12_TIMING_BUILD
+			LogPreSkinDescriptorCopyFailure("source_table_unresolved", &table, table.count);
+#endif
 			return false;
+		}
+		if (source.heap->heap != table.heap || !source.heap->readable) {
+#if DX12_TIMING_BUILD
+			LogPreSkinDescriptorCopyFailure(source.heap->heap != table.heap ?
+				"source_heap_mismatch" : "source_mirror_missing", &table, table.count);
+#endif
+			return false;
+		}
+		if (!DX12DescriptorHeapShadowUtils::CopyReadableDescriptors(source, table.count,
+				{dest.ptr + SIZE_T(table.tempOffset) * increment})) {
+#if DX12_TIMING_BUILD
+			const bool rangeInvalid = source.slot >= source.heap->desc.NumDescriptors ||
+				table.count > source.heap->desc.NumDescriptors - source.slot;
+			LogPreSkinDescriptorCopyFailure(rangeInvalid ? "source_range_invalid" :
+				"source_mirror_slots_lost", &table, table.count);
+#endif
+			return false;
+		}
 	}
 	return true;
 }
@@ -3664,6 +3910,8 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	bool canPatchCount = false;
 	for (const DX12CurrentComputeUavBinding &srv : srvs)
 	{
+		if (srv.registerSpace != 0 || srv.rootDescriptor)
+			continue;
 		const DX12PreSkinSrvReplacementBinding *replacementBinding = nullptr;
 		for (const DX12PreSkinSrvReplacementBinding &binding : srvReplacements)
 		{
@@ -3698,6 +3946,9 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	}
 	if (originalVertexCount && overrideVertexCount && originalVertexCount != overrideVertexCount)
 	{
+		if (overrideVertexCount > originalVertexCount &&
+			!HasExplicitPreSkinDispatchOverride(config))
+			return false;
 		requiresCountPatch = true;
 		for (const DX12CurrentComputeUavBinding &cbv : cbvs)
 		{
@@ -3714,7 +3965,8 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		}
 	}
 	bool hasPendingState = false;
-	if (!requiresCountPatch && TryReuseDeferredPreSkinDescriptorTable(
+	const bool reuseCompatible = !requiresCountPatch;
+	if (reuseCompatible && TryReuseDeferredPreSkinDescriptorTable(
 								   commandList, computeShaderHash, bindingFingerprint, triggerHash,
 								   &hasPendingState))
 	{
@@ -3731,7 +3983,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	{
 		ID3D12DescriptorHeap *persistentHeap = nullptr;
 		std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> persistentPatchedTables;
-		if (!requiresCountPatch && bindingFingerprint &&
+		if (reuseCompatible && bindingFingerprint &&
 			TryGetPersistentPreSkinDescriptorPatchLocked(
 				reloadGeneration,
 				bindingFingerprint,
@@ -3811,7 +4063,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			return true;
 		}
 	}
-	if (!requiresCountPatch && bindingFingerprint && tlsCloneCache.Matches(commandList, reloadGeneration, bindingFingerprint, triggerHash))
+	if (reuseCompatible && bindingFingerprint && tlsCloneCache.Matches(commandList, reloadGeneration, bindingFingerprint, triggerHash))
 	{
 		ID3D12DescriptorHeap *restoreCbvSrvUavHeap = nullptr;
 		ID3D12DescriptorHeap *restoreSamplerHeap = nullptr;
@@ -3897,11 +4149,12 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	// Fill a cacheable table directly in its final heap. The transient ring
 	// and the cache heap are both shader-visible and cannot be copy sources.
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dedicatedHeap;
+	[[maybe_unused]] HRESULT dedicatedResult = S_OK;
 	DX12_PROF_STAGE_BEGIN(PreSkinRingAlloc);
-	if (!requiresCountPatch && bindingFingerprint) {
+	if (reuseCompatible && bindingFingerprint) {
 		const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 			totalDescriptors, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-		device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&dedicatedHeap));
+		dedicatedResult = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&dedicatedHeap));
 	}
 	if (dedicatedHeap) {
 		tempHeap = dedicatedHeap.Get();
@@ -3913,7 +4166,14 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			&tempCpuBase, &tempGpuBase, &tempIncrement, &tempHeap);
 	}
 	DX12_PROF_STAGE_END(PreSkinRingAlloc);
-	if (!tempHeap || !CopyPreSkinTables(tables, tempCpuBase, tempIncrement))
+	if (!tempHeap) {
+#if DX12_TIMING_BUILD
+		LogPreSkinDescriptorCopyFailure("destination_heap_unavailable", nullptr,
+			totalDescriptors, dedicatedResult);
+#endif
+		return false;
+	}
+	if (!CopyPreSkinTables(tables, tempCpuBase, tempIncrement))
 		return false;
 	// Reuse the staging arrays for this dispatch's SRV patch batch.
 	static thread_local std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> tlsPreSkinSrvPatchDestStarts;
@@ -3932,9 +4192,12 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	static thread_local std::vector<ID3D12Resource *> tlsTemporaryResources;
 	std::vector<ID3D12Resource *> &temporaryResources = tlsTemporaryResources;
 	temporaryResources.clear();
-	bool patchedAnySrv = false;
+	std::bitset<D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> patchedSlots;
 	for (const DX12CurrentComputeUavBinding &srv : srvs)
 	{
+		if (srv.registerSpace != 0 || srv.rootDescriptor ||
+			srv.shaderRegister >= patchedSlots.size())
+			continue;
 		// The old PreSkinLoadResource probe here was dropped: it began a stage
 		// that was never ended (the `continue` below skipped every END), so its
 		// numbers were garbage and it misattributed the enclosing stage.
@@ -4010,7 +4273,18 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		tableCopyDestSizes.push_back(1);
 		tableCopySrcStarts.push_back(resource->srvCpu);
 		tableCopySrcSizes.push_back(1);
-		patchedAnySrv = true;
+		patchedSlots.set(srv.shaderRegister);
+	}
+
+	// Position and Blend must change together. Dispatching with an original
+	// input and the replacement vertex count would read mismatched rows.
+	if (srvReplacements.empty() || std::any_of(srvReplacements.begin(), srvReplacements.end(),
+			[&patchedSlots](const DX12PreSkinSrvReplacementBinding &replacement) {
+				return replacement.shaderRegister >= patchedSlots.size() ||
+					!patchedSlots.test(replacement.shaderRegister);
+			})) {
+		DX12_PROF_STAGE_END(PreSkinCopyPatch);
+		return false;
 	}
 
 	// Flush the collected SRV patches as one batched copy before the CBV
@@ -4024,12 +4298,6 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			tableCopySrcSizes.data(),
 			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	}
-	if (!patchedAnySrv)
-	{
-		DX12_PROF_STAGE_END(PreSkinCopyPatch);
-		return false;
-	}
-
 	if (requiresCountPatch && canPatchCount)
 	{
 		bool patchedCountCbv = false;
@@ -4076,20 +4344,16 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		uavBinding.hasDescriptor && !uavBinding.rootDescriptor &&
 				uavBinding.descriptor.kind == "UAV" ?
 			ResolvePreSkinBindingResource(uavBinding.descriptor) : nullptr;
-	if (overrideVertexCount && originalVertexCount &&
-		overrideVertexCount > originalVertexCount &&
-		uavBinding.hasDescriptor && !uavBinding.rootDescriptor &&
-		uavBinding.descriptor.kind == "UAV" &&
-		uavBinding.descriptor.structureByteStride)
+	if (originalVertexCount && overrideVertexCount > originalVertexCount)
 	{
 		const UINT uavStride = uavBinding.descriptor.structureByteStride;
 		const UINT64 requiredByteWidth =
 			static_cast<UINT64>(uavStride) * overrideVertexCount;
 		const UINT64 currentByteWidth = DescriptorViewSize(uavBinding.descriptor);
-		if (requiredByteWidth > currentByteWidth)
+		if (!uavStride || requiredByteWidth > currentByteWidth)
 		{
 			const DX12PreSkinTableCopy *uavTable = FindPreSkinTableCopy(tables, uavBinding);
-			if (uavResource && uavTable &&
+			if (uavStride && uavResource && uavTable &&
 				AcquirePreSkinOutputResizeCacheEntry(
 					device, commandList, uavResource,
 					requiredByteWidth, uavStride, overrideVertexCount,
@@ -4124,10 +4388,11 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 					resizedVertexResource->Release();
 				if (resizedUavHeap)
 					resizedUavHeap->Release();
-				resizedUavResource = nullptr;
-				resizedVertexResource = nullptr;
-				resizedUavHeap = nullptr;
-				resizedUavCpu = {};
+				for (ID3D12Resource *resource : temporaryResources)
+					resource->Release();
+				temporaryResources.clear();
+				DX12_PROF_STAGE_END(PreSkinCopyPatch);
+				return false;
 			}
 		}
 	}
@@ -4750,6 +5015,19 @@ bool DX12ModApplyPreSkinningUavReplacement(
 
 	if (hashMatched)
 	{
+		const auto &config = *hashMatch.config;
+		if (config.nativePaletteDrawCapture) {
+			std::vector<unsigned char> nativePalette;
+			const auto *palette = FindNativePaletteSrv(srvs, config);
+			const bool prepared = palette &&
+				MatchComputeInputSrvsTextureOverrideLocked(srvs, config) &&
+				DX12ObserveNativePalette(commandList, config, *palette, nativePalette);
+			DX12PublishNativeDrawPalette(hashBinding.descriptor, reloadGeneration,
+				prepared ? palette->descriptor.structureByteStride : 0, std::move(nativePalette));
+			if (ownsDevice)
+				device->Release();
+			return false;
+		}
 		// DX11 runs the matched section's command list at match time, which
 		// is how per-frame flags like "$active0 = 1" reach [Key] conditions.
 		// Replay the section's VM actions here so those conditions can ever
@@ -4792,9 +5070,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 					DX12_DIAG_ELAPSED_US(patchBegin));
 			}
 			if (applied)
-			{
 				DX12_PROF_COUNT("PreSkinApplied");
-			}
 		}
 	}
 	if (!applied && vlrMatched)
@@ -4943,7 +5219,6 @@ void DX12ModPublishPreSkinOutputResizeEarly(ID3D12GraphicsCommandList *commandLi
 		byteWidth,
 		stride);
 }
-
 
 // Command-list-local negative cache entry for the restore probe below: while
 // no mutation has happened on THIS list's shard, "this list has no pending
@@ -5265,6 +5540,7 @@ state.outputVertexResource != state.resource)
 void DX12ModForgetPreSkinReplacementForCommandList(
 	ID3D12GraphicsCommandList *commandList)
 {
+	ForgetNativePaletteList(commandList);
 	// Teardown half of the lazy restore: DX12ModRestorePreSkinningUavReplacement
 	// only runs on the next dispatch/draw/binding mutation on the same list,
 	// so a list that is destroyed or reset while a replacement is still
@@ -5428,9 +5704,12 @@ bool DX12ModReplaceShaderBytecode(
 
 	std::vector<unsigned char> bytes;
 	if (!ReadFileBytes(path, &bytes))
-	{
 		return false;
-	}
+	// Shader dumps and real overrides share a directory. Rebuilding a PSO from
+	// an unmodified dump can lose the original shader identity at bind time.
+	if (bytes.size() == source.BytecodeLength &&
+		std::memcmp(bytes.data(), source.pShaderBytecode, bytes.size()) == 0)
+		return false;
 
 	storage->swap(bytes);
 	replacement->pShaderBytecode = storage->data();
@@ -5734,7 +6013,11 @@ bool PreloadPreSkinReplacementResources(ID3D12Device *device)
 		names.reserve(gModResources.size());
 		for (const auto &entry : gModResources)
 		{
-			if (ResourceConfigLooksLikeBuffer(entry.second))
+			const auto &config = entry.second;
+			if ((!config.filename.empty() || !config.data.empty() ||
+			     (config.hasByteWidth && config.byteWidth) ||
+			     (config.hasArraySize && config.arraySize)) &&
+			    ResourceConfigLooksLikeBuffer(config))
 				names.push_back(entry.first);
 		}
 		ReleaseSRWLockShared(&gModLock);
