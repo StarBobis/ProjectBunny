@@ -420,7 +420,12 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 {
 	if (!state)
 		return;
+	state->vertexBufferReads.clear();
+	state->recordingBufferSnapshots.reset();
+	state->callerOutputs.Invalidate();
+	state->vertexBufferReadConfigGeneration = 0;
 	state->pipelineState = nullptr;
+	state->blendFactor.fill(1.f);
 	state->computeBindingSerial = 0;
 	// The pre-skin per-slot redirect negative cache ("this view needs no
 	// redirect") is keyed by (generation, source view) and therefore survives
@@ -500,6 +505,50 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 			state->resolvedDescriptorQueries)
 		query.valid = false;
 	state->resolvedGraphicsSrvs = DX12ResolvedGraphicsSrvRuntimeState();
+}
+
+void DX12CommandListRuntime::ObserveVertexBufferBarriers(
+	DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers)
+{
+	if (!state || !barriers || !count || DX12InternalReplayState::IsActive() ||
+		!DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags, DX12HotPathState::FLAG_CUSTOM_COMPUTE))
+		return;
+
+	const UINT64 generation = DX12ModGetReloadGenerationFast();
+	auto &known = state->vertexBufferReads;
+	if (state->vertexBufferReadConfigGeneration != generation) {
+		known.clear();
+		state->vertexBufferReadConfigGeneration = generation;
+	}
+	constexpr size_t maxEntries = 2048;
+	constexpr UINT readStates = D3D12_RESOURCE_STATE_GENERIC_READ;
+	for (UINT i = 0; i < count; ++i) {
+		const auto &barrier = barriers[i];
+		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+			known.clear();
+			continue;
+		}
+		if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+			continue;
+		const auto &transition = barrier.Transition;
+		auto *resource = transition.pResource;
+		if (!resource)
+			continue;
+		known.erase(resource);
+		const auto after = transition.StateAfter;
+		if (barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY ||
+			(transition.Subresource != 0 && transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ||
+			!(after & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) ||
+			(static_cast<UINT>(after) & ~readStates))
+			continue;
+
+		const UINT64 resourceGeneration = DX12TrackedBufferGeneration(resource);
+		if (!resourceGeneration)
+			continue;
+		if (known.size() >= maxEntries)
+			known.clear();
+		known.emplace(resource, DX12SimulateContext::VertexBufferRead{resourceGeneration, after});
+	}
 }
 
 void DX12CommandListRuntime::Reset(
@@ -2406,6 +2455,8 @@ void DX12CommandListLifecycle::Reset(
 	DX12ModForgetPreSkinReplacementForCommandList(commandList);
 	DX12ModForgetDrawSrvReplacementForCommandList(commandList);
 	DX12ModForgetPendingPreSkinSubmissionsForCommandList(commandList);
+	if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList))
+		state->recordingComputeResources.reset();
 	DX12ModForgetBundleMirrorSession(commandList);
 	const DX12CommandListTrackingState tracking =
 		DX12CommandListStateCapture::GetTrackingState(commandList);
