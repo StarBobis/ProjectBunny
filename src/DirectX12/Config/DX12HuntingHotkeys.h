@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DX12Config.h"
+#include "../Runtime/DX12Mcp.h"
 #include "IniHuntingMode.h"
 #include "MigotoInputCombination.h"
 #include "IniForegroundWindow.h"
@@ -119,6 +120,8 @@ public:
 	{
 		friend class DX12HuntingHotkeys;
 		std::array<Chord, std::size(specs)> chords;
+		std::array<std::wstring, std::size(specs)> text;
+		std::wstring toggleInputText;
 		std::optional<int> repeatRate;
 		unsigned ports = 0;
 		bool usesGuide = false;
@@ -166,7 +169,8 @@ public:
 					warnings.push_back(L"Invalid [Input] input_disable_mode: " + setting->value);
 			}
 			if (const auto *setting = section->FindGlobalSetting(L"toggle_input")) {
-				if (!toggleInput.Parse(setting->value.substr(0, MAX_PATH - 1)))
+				toggleInputText = setting->value.substr(0, MAX_PATH - 1);
+				if (!toggleInput.Parse(toggleInputText))
 					warnings.push_back(L"Invalid [Input] toggle_input: " + setting->value);
 				IncludeDevices(toggleInput);
 			}
@@ -204,6 +208,7 @@ public:
 					continue;
 				if (!spec.name || !ini.GetString(L"Hunting", spec.name, &text))
 					text = spec.fallback;
+				this->text[i] = text;
 				auto &combination = chords[i].combination;
 				if (!combination.Parse(text, spec.action == Action::WipeUserConfig) && spec.name)
 					warnings.push_back(std::wstring(L"Invalid [Hunting] ") + spec.name + L": " + text);
@@ -304,6 +309,47 @@ public:
 		return inputEnabled ? L"Enabled mods key bindings" : L"Disabled mods key bindings";
 	}
 
+	static LONG FindAction(std::wstring_view name)
+	{
+		const std::wstring key(name);
+		for (const auto &spec : specs) {
+			if (!_wcsicmp(key.c_str(), Name(spec)))
+				return static_cast<LONG>(spec.action);
+		}
+		if (!_wcsicmp(key.c_str(), L"toggle_input")) return static_cast<LONG>(Action::InputToggled);
+		if (!_wcsicmp(key.c_str(), L"F8")) return static_cast<LONG>(Action::FrameAnalysis);
+		if (!_wcsicmp(key.c_str(), L"F9")) return static_cast<LONG>(Action::ShaderDump);
+		if (!_wcsicmp(key.c_str(), L"F10")) return static_cast<LONG>(Action::ModReload);
+		if (!_wcsicmp(key.c_str(), L"F11")) return static_cast<LONG>(Action::ProfHudCycle);
+		if (!_wcsicmp(key.c_str(), L"F12")) return static_cast<LONG>(Action::ProfHudFreeze);
+		return 0;
+	}
+
+	migoto::InputDisableScope RemoteScope()
+	{
+		std::lock_guard lock(mutex);
+		// Named-pipe requests are explicit control calls. The physical key
+		// poller still obeys the foreground policy.
+		return inputEnabled ? migoto::InputDisableScope::NONE : current.disableMode;
+	}
+
+	void ToggleInput()
+	{
+		std::lock_guard lock(mutex);
+		inputEnabled = !inputEnabled;
+	}
+
+	std::string Describe()
+	{
+		std::lock_guard lock(mutex);
+		std::string result = "[{\"id\":\"toggle_input\",\"binding\":" + DX12Mcp::Quote(current.toggleInputText) + "}";
+		for (size_t i = 0; i < std::size(specs); ++i) {
+			result += ",{\"id\":" + DX12Mcp::Quote(Name(specs[i])) +
+				",\"binding\":" + DX12Mcp::Quote(current.text[i]) + "}";
+		}
+		return result + "]";
+	}
+
 	static DX12HuntingHotkeys &Instance()
 	{
 		static DX12HuntingHotkeys hotkeys;
@@ -313,9 +359,13 @@ public:
 private:
 	DX12HuntingHotkeys()
 	{
-		for (size_t i = 0; i < current.chords.size(); ++i)
+		for (size_t i = 0; i < current.chords.size(); ++i) {
+			current.text[i] = specs[i].fallback;
 			current.chords[i].combination.Parse(specs[i].fallback, specs[i].action == Action::WipeUserConfig);
+		}
 	}
+	static const wchar_t *Name(const BindingSpec &spec) { return spec.name ? spec.name : L"dump_shaders"; }
+
 	std::mutex mutex;
 	Bindings current;
 	UINT64 bindingGeneration = 0;

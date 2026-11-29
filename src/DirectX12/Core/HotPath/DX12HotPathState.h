@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Runtime/DX12Mcp.h"
+
 // Hot-path feature gate flags and shared hot-path runtime state.
 // Split out of Core/DX12HotPath.h; include that umbrella header from existing code.
 #include "../DX12CommandState.h"
@@ -12,7 +14,8 @@ enum DX12ModHotPathFlagBits : UINT32
 	DX12_MOD_HOT_PRE_SKIN_BINDING_TRACK = 1u << 3,
 	DX12_MOD_HOT_SHADER_DESCRIPTOR_TRACK = 1u << 4,
 	DX12_MOD_HOT_IA_RESIDENT_STATE = 1u << 5,
-	DX12_MOD_HOT_DRAW_SRV_SLOT_REPLACEMENT = 1u << 6
+	DX12_MOD_HOT_DRAW_SRV_SLOT_REPLACEMENT = 1u << 6,
+	DX12_MOD_HOT_CUSTOM_COMPUTE = 1u << 7
 };
 UINT32 DX12ModGetHotPathFlags();
 // Owned by the draw-SRV deferred restore (DX12DrawSrvReplacementUtils.h):
@@ -62,6 +65,8 @@ public:
 	// before the next heap-observing command. Maintained by the pending
 	// table on transitions and re-published by Update().
 	static constexpr UINT64 FLAG_DRAWSRV_PENDING_RESTORE = 1ull << 11;
+	static constexpr UINT64 FLAG_LIVE_READBACK = 1ull << 12;
+	static constexpr UINT64 FLAG_CUSTOM_COMPUTE = 1ull << 13;
 
 	// Combined masks allow one branch for draw or dispatch hook work.
 	static constexpr UINT64 MASK_DRAW_WORK =
@@ -84,6 +89,8 @@ public:
 		bool iaResidentState = false;
 		bool drawSrvSlotReplacement = false;
 		bool drawSrvPendingRestore = false;
+		bool liveReadback = false;
+		bool customCompute = false;
 
 		static SourceState Capture()
 		{
@@ -107,6 +114,8 @@ public:
 			state.drawSrvSlotReplacement =
 				(modFlags & DX12_MOD_HOT_DRAW_SRV_SLOT_REPLACEMENT) != 0;
 			state.drawSrvPendingRestore = DX12ModHasPendingDrawSrvRestore();
+			state.liveReadback = DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed) != 0;
+			state.customCompute = (modFlags & DX12_MOD_HOT_CUSTOM_COMPUTE) != 0;
 			return state;
 		}
 
@@ -137,6 +146,10 @@ public:
 				flags |= FLAG_DRAW_SRV_SLOT_REPLACEMENT;
 			if (drawSrvPendingRestore)
 				flags |= FLAG_DRAWSRV_PENDING_RESTORE;
+			if (liveReadback)
+				flags |= FLAG_LIVE_READBACK;
+			if (customCompute)
+				flags |= FLAG_CUSTOM_COMPUTE;
 			return flags;
 		}
 
@@ -147,7 +160,7 @@ public:
 
 		bool NeedsRecordWork() const
 		{
-			return huntEnabled || presentReplacement || NeedsModDrawWork();
+			return liveReadback || huntEnabled || presentReplacement || customCompute || NeedsModDrawWork();
 		}
 
 		bool NeedsModDrawWork() const
@@ -167,7 +180,7 @@ public:
 
 		bool NeedsGraphicsBindingState() const
 		{
-			return NeedsHeavyTracking() || shaderDescriptorTrack ||
+			return NeedsHeavyTracking() || shaderDescriptorTrack || customCompute ||
 				drawSrvSlotReplacement;
 		}
 
@@ -184,7 +197,7 @@ public:
 
 	static bool NeedsResidentIaState(UINT64 flags)
 	{
-		return HasAnyFlag(flags, FLAG_HUNT_ENABLED | FLAG_IA_RESIDENT_STATE);
+		return HasAnyFlag(flags, FLAG_HUNT_ENABLED | FLAG_IA_RESIDENT_STATE | FLAG_LIVE_READBACK);
 	}
 
 	static bool NeedsGraphicsResidentDescriptorState(UINT64 flags)
@@ -193,6 +206,8 @@ public:
 			flags,
 			FLAG_DRAW_SRV_SLOT_REPLACEMENT |
 			FLAG_SHADER_DESCRIPTOR_TRACK |
+			FLAG_CUSTOM_COMPUTE |
+			FLAG_LIVE_READBACK |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -205,6 +220,7 @@ public:
 		return HasAnyFlag(
 			flags,
 			FLAG_SHADER_DESCRIPTOR_TRACK |
+			FLAG_LIVE_READBACK |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -233,6 +249,8 @@ public:
 	{
 		return HasAnyFlag(
 			flags,
+			FLAG_LIVE_READBACK |
+			FLAG_CUSTOM_COMPUTE |
 			FLAG_PRE_SKIN_PROBE |
 			FLAG_PRE_SKIN_BINDING_TRACK |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
@@ -243,6 +261,8 @@ public:
 	{
 		return HasAnyFlag(
 			flags,
+			FLAG_LIVE_READBACK |
+			FLAG_CUSTOM_COMPUTE |
 			FLAG_PRE_SKIN_PROBE |
 			FLAG_PRE_SKIN_BINDING_TRACK |
 			FLAG_FRAME_ANALYSIS_ACTIVE |

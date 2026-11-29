@@ -1,0 +1,275 @@
+#include "Runtime/DX12Mcp.h"
+
+#include <d3d12.h>
+#include <algorithm>
+#include <array>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace DX12Mcp
+{
+std::atomic<bool> Tracing{false};
+
+namespace
+{
+constexpr unsigned MaxEvents = 32768;
+constexpr unsigned MaxSample = 4096;
+constexpr unsigned MaxSamples = 128;
+constexpr unsigned PageEvents = 64;
+
+struct Event
+{
+	Operation operation;
+	const void *list;
+	const void *resource;
+	const void *source;
+	UINT64 offset, sourceOffset, size, arg0, arg1, arg2;
+	UINT64 qpc = 0;
+	DWORD thread = 0;
+	unsigned submission = 0;
+	unsigned sample = 0;
+	std::array<void *, 12> stack{};
+	USHORT stackSize = 0;
+};
+
+std::mutex traceLock;
+std::vector<Event> events;
+std::vector<std::vector<char>> samples;
+std::unordered_map<const void *, std::vector<unsigned>> recordings;
+UINT64 traceId = 0;
+unsigned remainingFrames = 0;
+UINT64 dropped = 0;
+UINT64 droppedSamples = 0;
+bool collectStacks = false;
+bool collectSamples = false;
+const char *state = "idle";
+
+const char *Name(Operation operation)
+{
+	switch (operation) {
+	case Operation::Create: return "create";
+	case Operation::Destroy: return "destroy";
+	case Operation::Map: return "map";
+	case Operation::Unmap: return "unmap";
+	case Operation::UploadSample: return "upload_sample";
+	case Operation::WriteSubresource: return "write_subresource";
+	case Operation::CopyBuffer: return "copy_buffer";
+	case Operation::CopyResource: return "copy_resource";
+	case Operation::CopyTexture: return "copy_texture";
+	case Operation::Draw: return "draw";
+	case Operation::DrawIndexed: return "draw_indexed";
+	case Operation::Dispatch: return "dispatch";
+	case Operation::ExecuteIndirect: return "execute_indirect";
+	case Operation::DispatchMesh: return "dispatch_mesh";
+	case Operation::ExecuteBundle: return "execute_bundle";
+	case Operation::Reset: return "reset";
+	case Operation::Submit: return "submit";
+	case Operation::Signal: return "signal";
+	case Operation::Wait: return "wait";
+	case Operation::DispatchRays: return "dispatch_rays";
+	case Operation::Transition: return "transition";
+	case Operation::Pipeline: return "pipeline";
+	case Operation::RenderTargets: return "render_targets";
+	case Operation::BeginPass: return "begin_render_pass";
+	case Operation::EndPass: return "end_render_pass";
+	case Operation::ClearColor: return "clear_color";
+	case Operation::ClearDepth: return "clear_depth";
+	}
+	return "unknown";
+}
+
+unsigned Append(Event event)
+{
+	if (events.size() == MaxEvents) {
+		++dropped;
+		return 0;
+	}
+	LARGE_INTEGER now{};
+	QueryPerformanceCounter(&now);
+	event.qpc = now.QuadPart;
+	event.thread = GetCurrentThreadId();
+	events.push_back(event);
+	return static_cast<unsigned>(events.size());
+}
+
+std::string StatusLocked()
+{
+	LARGE_INTEGER frequency{};
+	QueryPerformanceFrequency(&frequency);
+	return "{\"trace_id\":" + std::to_string(traceId) + ",\"state\":" + Quote(state) +
+		",\"frames_remaining\":" + std::to_string(remainingFrames) +
+		",\"events\":" + std::to_string(events.size()) + ",\"dropped\":" + std::to_string(dropped) +
+		",\"dropped_samples\":" + std::to_string(droppedSamples) +
+		",\"qpc_frequency\":" + std::to_string(frequency.QuadPart) + "}";
+}
+
+void StopLocked(const char *reason)
+{
+	Tracing.store(false, std::memory_order_release);
+	remainingFrames = 0;
+	recordings.clear();
+	state = reason;
+}
+
+std::string DescribeEvent(const Event &event, unsigned id)
+{
+	std::string result = "{\"event\":" + std::to_string(id) + ",\"kind\":" + Quote(Name(event.operation)) +
+		",\"command_list\":" + Pointer(event.list) + ",\"resource\":" + Pointer(event.resource) +
+		",\"source\":" + Pointer(event.source) + ",\"offset\":" + std::to_string(event.offset) +
+		",\"source_offset\":" + std::to_string(event.sourceOffset) + ",\"bytes\":" + std::to_string(event.size) +
+		",\"args\":[" + std::to_string(event.arg0) + "," + std::to_string(event.arg1) + "," +
+		std::to_string(event.arg2) + "],\"qpc\":" + std::to_string(event.qpc) +
+		",\"thread\":" + std::to_string(event.thread) + ",\"submission\":" + std::to_string(event.submission) +
+		",\"sample_bytes\":" + std::to_string(event.sample ? samples[event.sample - 1].size() : 0) +
+		",\"stack\":[";
+	for (USHORT i = 0; i < event.stackSize; ++i) {
+		if (i)
+			result += ',';
+		result += Pointer(event.stack[i]);
+	}
+	return result + "]}";
+}
+}
+
+void Record(Operation operation, const void *list, const void *resource, const void *source,
+	UINT64 offset, UINT64 sourceOffset, UINT64 size, UINT64 arg0, UINT64 arg1, UINT64 arg2, const void *sample)
+{
+	std::lock_guard lock(traceLock);
+	if (!Tracing.load(std::memory_order_relaxed))
+		return;
+	if (events.size() == MaxEvents) {
+		++dropped;
+		return;
+	}
+	Event event{operation, list, resource, source, offset, sourceOffset, size, arg0, arg1, arg2};
+	if (collectStacks && !list) {
+		event.stackSize = CaptureStackBackTrace(1, static_cast<DWORD>(event.stack.size()),
+			event.stack.data(), nullptr);
+	}
+	if (collectSamples && sample && size) {
+		if (samples.size() < MaxSamples) {
+			auto *first = static_cast<const char *>(sample);
+			samples.emplace_back(first, first + (std::min)(size, UINT64{MaxSample}));
+			event.sample = static_cast<unsigned>(samples.size());
+		} else {
+			++droppedSamples;
+		}
+	}
+	const unsigned id = Append(event);
+	if (list && id)
+		recordings[list].push_back(id);
+}
+
+void ForgetList(ID3D12CommandList *list)
+{
+	if (!Tracing.load(std::memory_order_relaxed))
+		return;
+	std::lock_guard lock(traceLock);
+	if (!Tracing.load(std::memory_order_relaxed))
+		return;
+	recordings.erase(list);
+	Append({Operation::Reset, list});
+}
+
+void Submit(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists)
+{
+	if (!Tracing.load(std::memory_order_relaxed) || !lists)
+		return;
+	std::lock_guard lock(traceLock);
+	if (!Tracing.load(std::memory_order_relaxed))
+		return;
+	for (UINT i = 0; i < count; ++i) {
+		const unsigned submission = Append({Operation::Submit, lists[i], queue, nullptr, 0, 0, 0, i, count});
+		if (!submission)
+			break;
+		const auto it = recordings.find(lists[i]);
+		if (it == recordings.end())
+			continue;
+		for (unsigned id : it->second) {
+			Event executed = events[id - 1];
+			executed.submission = submission;
+			// Retain recording QPC/thread so the list can be correlated with
+			// CPU activity separately from the submit marker.
+			if (events.size() == MaxEvents) {
+				++dropped;
+				break;
+			}
+			events.push_back(executed);
+		}
+	}
+}
+
+void TickTrace()
+{
+	if (!Tracing.load(std::memory_order_relaxed))
+		return;
+	std::lock_guard lock(traceLock);
+	if (remainingFrames && --remainingFrames == 0)
+		StopLocked("complete");
+}
+
+std::string ArmTrace(unsigned frames, bool stacks, bool wantSamples)
+{
+	std::lock_guard lock(traceLock);
+	if (Tracing.load(std::memory_order_relaxed))
+		return Error("A resource trace is already running.");
+	if (!frames || frames > 300)
+		return Error("Expected between 1 and 300 Presents.");
+	events.clear();
+	samples.clear();
+	recordings.clear();
+	events.reserve(MaxEvents);
+	++traceId;
+	remainingFrames = frames;
+	dropped = droppedSamples = 0;
+	collectStacks = stacks;
+	collectSamples = wantSamples;
+	state = "recording";
+	Tracing.store(true, std::memory_order_release);
+	return StatusLocked();
+}
+
+std::string TraceStatus()
+{
+	std::lock_guard lock(traceLock);
+	return StatusLocked();
+}
+
+std::string StopTrace()
+{
+	std::lock_guard lock(traceLock);
+	if (Tracing.load(std::memory_order_relaxed))
+		StopLocked("cancelled");
+	return StatusLocked();
+}
+
+std::string TraceEvents(UINT64 id, unsigned offset)
+{
+	std::lock_guard lock(traceLock);
+	if (!id || id != traceId || offset > events.size())
+		return Error("Unknown trace ID or event offset.");
+	const auto end = (std::min)(events.size(), size_t{offset} + PageEvents);
+	std::string result = "{\"trace_id\":" + std::to_string(id) + ",\"total\":" + std::to_string(events.size()) +
+		",\"next_offset\":" + std::to_string(end) + ",\"events\":[";
+	for (auto i = size_t{offset}; i < end; ++i) {
+		if (i != offset)
+			result += ',';
+		result += DescribeEvent(events[i], static_cast<unsigned>(i + 1));
+	}
+	return result + "]}";
+}
+
+std::string TraceBytes(UINT64 id, unsigned event)
+{
+	std::lock_guard lock(traceLock);
+	if (!id || id != traceId || !event || event > events.size())
+		return Error("Unknown trace or event ID.");
+	const auto sample = events[event - 1].sample;
+	if (!sample)
+		return Error("No CPU upload sample was recorded for this event.");
+	const auto &bytes = samples[sample - 1];
+	return "B" + std::string(bytes.begin(), bytes.end());
+}
+}
+
