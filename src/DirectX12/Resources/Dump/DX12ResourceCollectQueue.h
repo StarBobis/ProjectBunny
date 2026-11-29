@@ -88,8 +88,7 @@ public:
 	static void ProcessResourceBarrierTask(DX12ResourceCollectTask *task, const char *source);
 	static void ProcessRootSignatureTask(DX12ResourceCollectTask *task, const char *source);
 	static void ProcessPsoRootSignatureTask(DX12ResourceCollectTask *task, const char *source);
-	static bool TryAddRefBarrierResources(D3D12_RESOURCE_BARRIER *barrier);
-	static void ReleaseBarrierResources(D3D12_RESOURCE_BARRIER *barrier);
+	static void ReleaseBarrierResources(const std::vector<D3D12_RESOURCE_BARRIER> &barriers);
 	static void ReleaseTaskRootSignature(DX12ResourceCollectTask *task);
 	static void ReleaseTaskPsoRootSignature(DX12ResourceCollectTask *task);
 	static void UpdateMaxDepth(size_t depth);

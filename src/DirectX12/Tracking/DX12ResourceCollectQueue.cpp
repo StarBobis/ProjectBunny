@@ -125,36 +125,59 @@ bool DX12ResourceCollectQueue::EnqueueResourceBarriers(
 	if (!numBarriers || !barriers || !started.load(std::memory_order_acquire))
 		return false;
 
+	const auto *end = barriers + numBarriers;
+	const auto isTrackedTransition = [](const D3D12_RESOURCE_BARRIER &barrier) {
+		return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barrier.Transition.pResource;
+	};
+	const auto *first = std::find_if(barriers, end, isTrackedTransition);
+	if (first == end)
+		return true;
+
 	DX12ResourceCollectTask task;
 	task.kind = DX12ResourceCollectTaskKind::ResourceBarrier;
 	task.source = source;
-	task.enqueueThreadId = GetCurrentThreadId();
-	task.sequence = nextSequence.fetch_add(1, std::memory_order_relaxed);
-	const UINT64 sequence = task.sequence;
-	task.barriers.assign(barriers, barriers + numBarriers);
+	task.barriers.assign(first, end);
 	bool retainedAll = true;
-	for (D3D12_RESOURCE_BARRIER &barrier : task.barriers) {
-		if (!TryAddRefBarrierResources(&barrier))
-			retainedAll = false;
+	size_t retainedCount = 0;
+	for (size_t i = 0; i < task.barriers.size(); ++i) {
+		const auto &barrier = task.barriers[i];
+		if (!isTrackedTransition(barrier))
+			continue;
+		ID3D12Resource *resource = barrier.Transition.pResource;
+		// One reference protects a run of transitions on the same resource.
+		// Keep all state updates in order for the tracking consumer.
+		if (!retainedCount || task.barriers[retainedCount - 1].Transition.pResource != resource) {
+			if (!DX12ResourceSnapshotUtils::TryAddRef(resource)) {
+				retainedAll = false;
+				continue;
+			}
+		}
+		if (retainedCount != i)
+			task.barriers[retainedCount] = barrier;
+		++retainedCount;
 	}
+	task.barriers.resize(retainedCount);
 	if (!retainedAll)
 		addRefFailed.fetch_add(1, std::memory_order_relaxed);
+	if (task.barriers.empty())
+		return true;
 
+	task.enqueueThreadId = GetCurrentThreadId();
+	UINT64 sequence = 0;
 	size_t depth = 0;
 	bool needWake = false;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		if (!started.load(std::memory_order_acquire) ||
-			stopRequested.load(std::memory_order_acquire)) {
-			for (D3D12_RESOURCE_BARRIER &barrier : task.barriers)
-				ReleaseBarrierResources(&barrier);
-			task.barriers.clear();
-			return false;
+		if (started.load(std::memory_order_acquire) && !stopRequested.load(std::memory_order_acquire)) {
+			task.sequence = sequence = nextSequence.fetch_add(1, std::memory_order_relaxed);
+			needWake = tasks.empty();
+			tasks.push_back(std::move(task));
+			depth = tasks.size() + static_cast<size_t>(activeTasks);
 		}
-		// Only the empty->non-empty transition needs a wake (see Enqueue).
-		needWake = tasks.empty();
-		tasks.push_back(std::move(task));
-		depth = tasks.size() + static_cast<size_t>(activeTasks);
+	}
+	if (!depth) {
+		ReleaseBarrierResources(task.barriers);
+		return false;
 	}
 
 	enqueued.fetch_add(1, std::memory_order_relaxed);
@@ -274,7 +297,7 @@ void DX12ResourceCollectQueue::DrainPending(const char *reason)
 			if (tasks.empty())
 				break;
 			while (batchCount < kBatchSize && !tasks.empty()) {
-				batch[batchCount] = tasks.front();
+				batch[batchCount] = std::move(tasks.front());
 				tasks.pop_front();
 				batchCount++;
 			}
@@ -435,7 +458,7 @@ void DX12ResourceCollectQueue::ProcessResourceBarrierTask(DX12ResourceCollectTas
 		return;
 
 	DX12_DIAG_QPC(recordBegin);
-	DX12RecordResourceBarrier(static_cast<UINT>(task->barriers.size()), task->barriers.data());
+	DX12RecordResourceBarrierImmediate(static_cast<UINT>(task->barriers.size()), task->barriers.data());
 	DX12_PROF_CPU_STAGE(
 		"ResourceCollectQueue",
 		"record_resource_barriers",
@@ -444,9 +467,7 @@ void DX12ResourceCollectQueue::ProcessResourceBarrierTask(DX12ResourceCollectTas
 		DX12_DIAG_ELAPSED_US(recordBegin));
 
 	DX12_DIAG_QPC(releaseBegin);
-	for (D3D12_RESOURCE_BARRIER &barrier : task->barriers) {
-		ReleaseBarrierResources(&barrier);
-	}
+	ReleaseBarrierResources(task->barriers);
 	DX12_PROF_CPU_STAGE(
 		"ResourceCollectQueue",
 		"release_barrier_refs",
@@ -572,68 +593,17 @@ void DX12ResourceCollectQueue::ProcessPsoRootSignatureTask(DX12ResourceCollectTa
 		DX12_DIAG_ELAPSED_US(releaseBegin));
 }
 
-bool DX12ResourceCollectQueue::TryAddRefBarrierResources(D3D12_RESOURCE_BARRIER *barrier)
+void DX12ResourceCollectQueue::ReleaseBarrierResources(const std::vector<D3D12_RESOURCE_BARRIER> &barriers)
 {
-	if (!barrier)
-		return true;
-
-	bool allSucceeded = true;
-	switch (barrier->Type) {
-	case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
-		if (barrier->Transition.pResource &&
-			!DX12ResourceSnapshotUtils::TryAddRef(barrier->Transition.pResource)) {
-			barrier->Transition.pResource = nullptr;
-			allSucceeded = false;
+	ID3D12Resource *previous = nullptr;
+	for (const auto &barrier : barriers) {
+		ID3D12Resource *resource = barrier.Transition.pResource;
+		if (resource != previous) {
+			DX12ResourceSnapshotUtils::Release(previous);
+			previous = resource;
 		}
-		break;
-	case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
-		if (barrier->Aliasing.pResourceBefore &&
-			!DX12ResourceSnapshotUtils::TryAddRef(barrier->Aliasing.pResourceBefore)) {
-			barrier->Aliasing.pResourceBefore = nullptr;
-			allSucceeded = false;
-		}
-		if (barrier->Aliasing.pResourceAfter &&
-			!DX12ResourceSnapshotUtils::TryAddRef(barrier->Aliasing.pResourceAfter)) {
-			barrier->Aliasing.pResourceAfter = nullptr;
-			allSucceeded = false;
-		}
-		break;
-	case D3D12_RESOURCE_BARRIER_TYPE_UAV:
-		if (barrier->UAV.pResource &&
-			!DX12ResourceSnapshotUtils::TryAddRef(barrier->UAV.pResource)) {
-			barrier->UAV.pResource = nullptr;
-			allSucceeded = false;
-		}
-		break;
-	default:
-		break;
 	}
-	return allSucceeded;
-}
-
-void DX12ResourceCollectQueue::ReleaseBarrierResources(D3D12_RESOURCE_BARRIER *barrier)
-{
-	if (!barrier)
-		return;
-
-	switch (barrier->Type) {
-	case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
-		DX12ResourceSnapshotUtils::Release(barrier->Transition.pResource);
-		barrier->Transition.pResource = nullptr;
-		break;
-	case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
-		DX12ResourceSnapshotUtils::Release(barrier->Aliasing.pResourceBefore);
-		DX12ResourceSnapshotUtils::Release(barrier->Aliasing.pResourceAfter);
-		barrier->Aliasing.pResourceBefore = nullptr;
-		barrier->Aliasing.pResourceAfter = nullptr;
-		break;
-	case D3D12_RESOURCE_BARRIER_TYPE_UAV:
-		DX12ResourceSnapshotUtils::Release(barrier->UAV.pResource);
-		barrier->UAV.pResource = nullptr;
-		break;
-	default:
-		break;
-	}
+	DX12ResourceSnapshotUtils::Release(previous);
 }
 
 void DX12ResourceCollectQueue::ReleaseTaskRootSignature(DX12ResourceCollectTask *task)
