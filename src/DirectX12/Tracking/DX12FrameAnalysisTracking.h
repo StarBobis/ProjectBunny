@@ -209,6 +209,13 @@ public:
 			NeedsShaderDumpTracking();
 	}
 
+	static bool NeedsDescriptorCopyTracking(D3D12_DESCRIPTOR_HEAP_TYPE type)
+	{
+		return type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+			type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV ||
+			NeedsDumpOrHuntingTracking();
+	}
+
 	static bool NeedsIaContentTracking()
 	{
 		return DX12ModHasConfiguredTextureOverrides();
@@ -217,6 +224,11 @@ public:
 	static bool NeedsFullDescriptorHistory()
 	{
 		return NeedsFrameDumpTracking();
+	}
+
+	static bool NeedsSerializedDescriptorAccess()
+	{
+		return NeedsFrameDumpTracking() || NeedsShaderDumpTracking();
 	}
 
 	static bool NeedsFullResourceMetadata()

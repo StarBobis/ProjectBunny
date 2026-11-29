@@ -675,6 +675,7 @@ class DeviceWrapper
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(DescriptorCbvWrapper, Record);
+				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::CbvRecord);
 				DX12ResourceTrackerHookRuntime::RecordCreatedConstantBufferView(
 					mDevice, pDesc, DestDescriptor);
 			}
@@ -786,6 +787,7 @@ class DeviceWrapper
 		{
 			{
 				DX12_PROF_CREATE_SCOPE(CopyDescriptorsWrapper, Original);
+				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::DescriptorCopy);
 				mDevice->CopyDescriptors(
 					NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
 					NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes,
@@ -793,6 +795,7 @@ class DeviceWrapper
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(CopyDescriptorsWrapper, Record);
+				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::DescriptorCopyRecord);
 				DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
 					mDevice, NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
 					NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes,
@@ -807,14 +810,15 @@ class DeviceWrapper
 		{
 			{
 				DX12_PROF_CREATE_SCOPE(CopyDescriptorsSimpleWrapper, Original);
+				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::DescriptorCopySimple);
 				mDevice->CopyDescriptorsSimple(
 					NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart, DescriptorHeapsType);
 			}
 			if (NumDescriptors &&
 					DestDescriptorRangeStart.ptr != SrcDescriptorRangeStart.ptr &&
-					(DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-						DX12ResourceTrackingPolicyUtils::NeedsDumpOrHuntingTracking())) {
+					DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(DescriptorHeapsType)) {
 				DX12_PROF_CREATE_SCOPE(CopyDescriptorsSimpleWrapper, Record);
+				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::DescriptorCopySimpleRecord);
 				DX12ResourceTrackerHookRuntime::RecordCopiedDescriptorsSimple(
 					mDevice,
 					NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart,
