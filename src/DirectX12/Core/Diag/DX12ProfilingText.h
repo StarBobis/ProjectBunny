@@ -32,6 +32,7 @@
 #include "DX12ProfilingHud.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -72,6 +73,7 @@ struct DX12ProfilingWindow
 	// no longer derives anything per frame, precisely because this number is the
 	// engine's to change.
 	LONG64 frameIntervalUs = 0;
+	LONG64 lastGameFrameIntervalUs = 0;
 	LONG64 frameWallUs = 0;
 	LONG64 outsidePresentUs = 0;
 	LONG64 presentWallUs = 0;
@@ -662,6 +664,9 @@ private:
 	static void BuildTimeTable(
 		Column &column, const DX12ProfilingWindow &window,
 		const DX12ProfilingRow *rows, UINT rowCount, UINT *shownRows);
+	static void BuildStageOverview(
+		Column &column, const DX12ProfilingWindow &window,
+		const DX12ProfilingRow *rows, UINT rowCount);
 	static void BuildRatioColumn(
 		Column &column, const DX12ProfilingWindow &window,
 		const DX12ProfilingFields &fields);
@@ -917,6 +922,60 @@ inline void DX12ProfilingText::RowFlags(
 	out[0] = Flagged(row.maxUs) ? '!' : ' ';
 	out[1] = (row.totalUs > 0 && row.rootUs <= 0) ? '~' : ' ';
 	out[2] = '\0';
+}
+
+inline void DX12ProfilingText::BuildStageOverview(
+	Column &column, const DX12ProfilingWindow &window,
+	const DX12ProfilingRow *rows, UINT rowCount)
+{
+	const int nameWidth = std::clamp(column.maxChars - 28, 8, 21);
+	column.Line("FRAME STAGES (CPU wall time)");
+	column.Line("%-*s %8s %8s %8s", nameWidth,
+		"Stage", "calls/fr", "ms/fr", "us/call");
+	const double frames = static_cast<double>(window.frames);
+	auto stage = [&](const char *label, std::initializer_list<const char *> names) {
+		LONG64 calls = 0;
+		LONG64 totalUs = 0;
+		for (const char *name : names) {
+			for (UINT i = 0; i < rowCount; ++i) {
+				if (rows[i].name && strcmp(rows[i].name, name) == 0) {
+					calls += rows[i].calls;
+					totalUs += rows[i].totalUs;
+				}
+			}
+		}
+		if (frames <= 0.0 || calls <= 0) {
+			column.Line("%-*.*s %8s %8s %8s", nameWidth, nameWidth, label, "-", "-", "-");
+			return;
+		}
+		column.Line("%-*.*s %8.1f %8.3f %8.2f", nameWidth, nameWidth, label,
+			static_cast<double>(calls) / frames,
+			static_cast<double>(totalUs) / (frames * 1000.0),
+			static_cast<double>(totalUs) / static_cast<double>(calls));
+	};
+
+	stage("Graphics draw", {"Api.DrawInstanced", "Api.DrawIndexedInstanced"});
+	stage("Compute dispatch", {"Api.Dispatch"});
+	stage("Indirect execution", {"Api.ExecuteIndirect"});
+	stage("Queue submit", {"Api.ExecuteCommandLists"});
+	stage("Present", {"Present.original_present", "Present.original_present_skip"});
+	stage("Mesh, rays & graphs", {"Stage.DispatchMesh", "Stage.DispatchRays", "Stage.DispatchGraph"});
+	stage("IA bind", {"Api.IASetIndexBuffer", "Api.IASetVertexBuffers", "Api.IASetPrimitiveTopology"});
+	stage("Pipeline state", {"Api.SetPipelineState"});
+	stage("Graphics roots", {"Api.SetGraphicsRootSignature", "Api.SetGraphicsRootConstants",
+		"Api.SetGraphicsRootDescriptor", "Api.SetGraphicsRootDescriptorTable"});
+	stage("Compute roots", {"Api.SetComputeRootSignature", "Api.SetComputeRootConstants",
+		"Api.SetComputeRootDescriptor", "Api.SetComputeRootDescriptorTable"});
+	stage("Descriptor heaps", {"Api.SetDescriptorHeaps"});
+	stage("Resource barriers", {"Api.ResourceBarrier"});
+	stage("Copies & resolves", {"Api.CopyBufferRegion", "Api.CopyTextureRegion",
+		"Api.CopyResource", "Api.CopyTiles", "Api.ResolveSubresource"});
+	stage("List reset & close", {"Api.ResetCommandList", "Api.CloseCommandList"});
+	stage("Draw hook", {"Stage.DrawHook"});
+	stage("Dispatch hook", {"Stage.DispatchHook"});
+	stage("Queue wait & signal", {"Api.QueueWait", "Api.QueueSignal"});
+	stage("System wait", {"Wait.system"});
+	stage("Overlay text", {"Present.overlay_text", "Present.overlay_text_record"});
 }
 
 inline void DX12ProfilingText::BuildTimeTable(
@@ -1498,11 +1557,8 @@ inline void DX12ProfilingText::PageTitle(
 	Emitter &e, const DX12ProfilingWindow &window)
 {
 	const DX12ProfilingHud::Mode mode = DX12ProfilingHud::GetMode();
-	// No fps, no ms/frame: both move when the engine changes its frame budget,
-	// and a number that moves for a reason unrelated to this DLL cannot be acted
-	// on. What is here identifies the measurement instead - which window, how
-	// long it lasted, how many real frames were in it - so the rates below can
-	// be read as "per second of this window".
+	// Identify the measurement window so the rates can be read against its
+	// elapsed wall time.
 	e.Line("== page %d/%d %s == build %s | window %ld game frames / %.0f ms wall"
 		" | last present=%ld (+%ld generated presents) | flags=0x%llx | F11 next\n",
 		DX12ProfilingHud::PageNumber(mode), DX12ProfilingHud::kPageCount,
@@ -1519,6 +1575,22 @@ inline void DX12ProfilingText::PageTitle(
 inline void DX12ProfilingText::OverviewTitle(
 	Emitter &e, const DX12ProfilingWindow &window, UINT shownRows)
 {
+	char latest[32] = {};
+	char average[16] = {};
+	if (window.lastGameFrameIntervalUs > 0) {
+		const double interval = static_cast<double>(window.lastGameFrameIntervalUs);
+		_snprintf_s(latest, sizeof(latest), _TRUNCATE, "%.1f (%.2f ms)", 1000000.0 / interval, interval / 1000.0);
+	} else {
+		strcpy_s(latest, "-");
+	}
+	if (window.frames > 0 && window.WindowMs() > 0.0)
+		_snprintf_s(average, sizeof(average), _TRUNCATE, "%.1f",
+			static_cast<double>(window.frames) * 1000.0 / window.WindowMs());
+	else
+		strcpy_s(average, "-");
+	e.Line("GAME FPS %s | window avg %s | stage times are CPU wall samples and can overlap\n",
+		latest, average);
+
 	char ours[16] = {};
 	char all[16] = {};
 	char frameWall[16] = {};
@@ -1560,32 +1632,17 @@ inline void DX12ProfilingText::OverviewTitle(
 		shownRows, static_cast<long>(window.ourAllRows),
 		window.ourRootUs > window.outsidePresentUs
 			? "  <-- root > outside: duplicate or parallel work" : "");
-	// The window's own frame accounting, stated so a reader can see that the
-	// rates above were taken over real frames and wall clock - and so a present
-	// this DLL did not count as a frame (frame generation) is visible rather
-	// than silently changing what "per frame" meant.
-	e.Line("basis: %ld game frames in %.0f ms | presents this window %ld, of which "
-		"%ld opened no frame (generated) | every rate is per second of wall\n",
-		static_cast<long>(window.frames), window.WindowMs(),
-		static_cast<long>(window.frames + window.extraPresents),
-		static_cast<long>(window.extraPresents));
 }
 
 inline void DX12ProfilingText::OverviewLegend(Emitter &e)
 {
 	UnitsLegend(e);
-	e.Line("OUR TOTAL = top-level scopes once (nested excluded, game's Present/Wait "
-		"excluded) | ALL BUCKETS = every row summed, double counted, >100%% normal\n");
+	e.Line("Frame stages use game frames. '-' indicates no samples. Ranked buckets use elapsed wall time.\n");
 }
 
 inline void DX12ProfilingText::UnitsLegend(Emitter &e)
 {
-	// The unit rule, and the fact that nothing on screen is divided by a frame
-	// count: every duration is either per call (what one call costs), per second
-	// of wall clock (what the row costs at the rate it is running), or a single
-	// sample's maximum. That is what makes two screenshots comparable even when
-	// the engine paces the two sessions differently - a smaller frame budget no
-	// longer reads as the code having got faster.
+	// Explain the rate and peak columns used by the ranked bucket pages.
 	e.Line("units: <1000us -> us, >=1000us -> x.xx ms | us/call = per call | "
 		"calls/s & us/s = rates against the window's wall clock | "
 		"max = worst single sample | ! max >= 1ms | ~ nested | > cut\n");
@@ -1687,6 +1744,7 @@ inline void DX12ProfilingText::FormatOverview(
 	Column middle(page.rows, page.ColumnChars(1));
 	Column right(page.rows, page.ColumnChars(2));
 	UINT shownRows = 0;
+	BuildStageOverview(left, window, rows, rowCount);
 	BuildTimeTable(left, window, rows, rowCount, &shownRows);
 	BuildRatioColumn(middle, window, fields);
 	BuildFrameColumn(right, window, rows, rowCount, fields);
