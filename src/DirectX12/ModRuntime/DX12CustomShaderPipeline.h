@@ -188,6 +188,76 @@ public:
 		return D3D12_BLEND_ONE;
 	}
 
+	static bool MergeCallerDrawState(const DX12CustomShaderElementSpec &spec, D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc)
+	{
+		if (!spec.callerGraphics || spec.hasTopology || spec.hasStage[5] ||
+			std::any_of(spec.hasStage, spec.hasStage + 4, [](bool stage) { return stage; }))
+			return false;
+		if (spec.hasFill)
+			desc.RasterizerState.FillMode = spec.fill == DX12CustomShaderFill::Solid ?
+				D3D12_FILL_MODE_SOLID : D3D12_FILL_MODE_WIREFRAME;
+		if (spec.hasCull) {
+			switch (spec.cull) {
+			case DX12CustomShaderCull::None: desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; break;
+			case DX12CustomShaderCull::Front: desc.RasterizerState.CullMode = D3D12_CULL_MODE_FRONT; break;
+			case DX12CustomShaderCull::Back: desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK; break;
+			}
+		}
+		if (spec.hasFrontDirection)
+			desc.RasterizerState.FrontCounterClockwise = !spec.frontClockwise;
+		if (spec.hasBlend && !spec.blendSlots.empty()) {
+			const auto &slot = spec.blendSlots.front();
+			const UINT count = desc.BlendState.IndependentBlendEnable ? desc.NumRenderTargets : 1;
+			for (UINT i = 0; i < count; ++i) {
+				auto &target = desc.BlendState.RenderTarget[i];
+				target.BlendEnable = slot.enabled && !spec.blendDisabled;
+				if (target.BlendEnable) {
+					target.LogicOpEnable = FALSE;
+					target.SrcBlend = MapBlendFactor(slot.src);
+					target.DestBlend = MapBlendFactor(slot.dst);
+					target.BlendOp = MapBlendOp(slot.op);
+					if (spec.hasAlphaBlend || target.BlendOpAlpha == 0) {
+						target.SrcBlendAlpha = MapBlendFactor(slot.alphaSrc);
+						target.DestBlendAlpha = MapBlendFactor(slot.alphaDst);
+						target.BlendOpAlpha = MapBlendOp(slot.alphaOp);
+					}
+				}
+			}
+		}
+		for (const auto &[key, raw] : spec.stateLines) {
+			const auto value = MigotoIniCommandListUtils::ToLower(raw);
+			if (key == L"sample_mask") {
+				desc.SampleMask = spec.sampleMask;
+			} else if (key == L"depth_write_mask") {
+				if (value != L"zero" && value != L"all")
+					return false;
+				desc.DepthStencilState.DepthWriteMask = value == L"all" ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+			} else if (key == L"depth_func") {
+				constexpr std::wstring_view comparisons[]{L"never", L"less", L"equal", L"less_equal",
+					L"greater", L"not_equal", L"greater_equal", L"always"};
+				const auto found = std::find(std::begin(comparisons), std::end(comparisons), value);
+				if (found == std::end(comparisons))
+					return false;
+				desc.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(
+					D3D12_COMPARISON_FUNC_NEVER + (found - std::begin(comparisons)));
+			} else if (key == L"depth_enable" || key == L"stencil_enable" || key == L"depth_clip_enable") {
+				if (value != L"true" && value != L"false" && value != L"0" && value != L"1")
+					return false;
+				const BOOL enabled = value == L"true" || value == L"1";
+				if (key == L"depth_enable")
+					desc.DepthStencilState.DepthEnable = enabled;
+				else if (key == L"stencil_enable")
+					desc.DepthStencilState.StencilEnable = enabled;
+				else
+					desc.RasterizerState.DepthClipEnable = enabled;
+			} else if (key != L"scope" && key != L"fill" && key != L"cull" && key != L"front" &&
+				key != L"blend" && key != L"alpha" && !key.starts_with(L"blend_factor[")) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	static void FillBlendDesc(
 		const DX12CustomShaderElementSpec &spec, D3D12_BLEND_DESC *blend)
 	{

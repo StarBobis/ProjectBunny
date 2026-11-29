@@ -3,6 +3,7 @@
 #pragma once
 
 #include "DX12WrapperCore.h"
+#include <wrl/client.h>
 
 namespace DX12WrapperDetail
 {
@@ -955,8 +956,8 @@ namespace DX12WrapperDetail
 			const D3D12_GRAPHICS_PIPELINE_STATE_DESC *activeDesc =
 				DX12WrapperRuntimeUtils::UnwrapGraphicsPipelineStateDesc(pDesc, &descStorage);
 			HRESULT hr = mLibrary->LoadGraphicsPipeline(pName, activeDesc, riid, ppPipelineState);
-			if (SUCCEEDED(hr) && ppPipelineState && *ppPipelineState)
-				DX12Wrapper::WrapD3D12PipelineStateResult(riid, ppPipelineState);
+			if (SUCCEEDED(hr))
+				FinishLoad(riid, ppPipelineState, activeDesc);
 			return hr;
 		}
 
@@ -968,8 +969,8 @@ namespace DX12WrapperDetail
 			const D3D12_COMPUTE_PIPELINE_STATE_DESC *activeDesc =
 				DX12WrapperRuntimeUtils::UnwrapComputePipelineStateDesc(pDesc, &descStorage);
 			HRESULT hr = mLibrary->LoadComputePipeline(pName, activeDesc, riid, ppPipelineState);
-			if (SUCCEEDED(hr) && ppPipelineState && *ppPipelineState)
-				DX12Wrapper::WrapD3D12PipelineStateResult(riid, ppPipelineState);
+			if (SUCCEEDED(hr))
+				FinishLoad(riid, ppPipelineState, activeDesc);
 			return hr;
 		}
 
@@ -992,10 +993,43 @@ namespace DX12WrapperDetail
 			if (FAILED(hr))
 				return hr;
 			hr = library1->LoadPipeline(pName, pDesc, riid, ppPipelineState);
-			if (SUCCEEDED(hr) && ppPipelineState && *ppPipelineState)
-				DX12Wrapper::WrapD3D12PipelineStateResult(riid, ppPipelineState);
+			if (SUCCEEDED(hr))
+				FinishLoad(riid, ppPipelineState, pDesc);
 			library1->Release();
 			return hr;
+		}
+
+	private:
+		template<class Desc>
+		void FinishLoad(REFIID riid, void **result, const Desc *desc)
+		{
+			if (!result || !*result)
+				return;
+			Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+			if (desc && SUCCEEDED(static_cast<IUnknown *>(*result)->QueryInterface(IID_PPV_ARGS(&pipeline))))
+				RecordLoadedPipeline(pipeline.Get(), desc);
+			DX12Wrapper::WrapD3D12PipelineStateResult(riid, result);
+		}
+
+		void RecordLoadedPipeline(ID3D12PipelineState *pipeline, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc)
+		{
+			DX12RecordGraphicsPipelineState(pipeline, desc);
+			Microsoft::WRL::ComPtr<ID3D12Device> device;
+			if (SUCCEEDED(mLibrary->GetDevice(IID_PPV_ARGS(&device))))
+				DX12ModRecordGraphicsPipelineState(device.Get(), pipeline, desc);
+		}
+
+		void RecordLoadedPipeline(ID3D12PipelineState *pipeline, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc)
+		{
+			DX12RecordComputePipelineState(pipeline, desc);
+			Microsoft::WRL::ComPtr<ID3D12Device> device;
+			if (SUCCEEDED(mLibrary->GetDevice(IID_PPV_ARGS(&device))))
+				DX12ModRecordComputePipelineState(device.Get(), pipeline, desc);
+		}
+
+		static void RecordLoadedPipeline(ID3D12PipelineState *pipeline, const D3D12_PIPELINE_STATE_STREAM_DESC *desc)
+		{
+			DX12RecordPipelineStateStream(pipeline, desc);
 		}
 
 	public:

@@ -1781,13 +1781,16 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 			DX12GetDescriptorHeapVersion(snapshot.cbvSrvUavHeap);
 	const UINT64 bufferResolveEpoch =
 		gBufferResolveGeneration.load(std::memory_order_relaxed);
-	DX12PreSkinBindingCacheKey bindingCacheKey;
+	DX12_DIAG_QPC(cacheKeyBegin);
+	static thread_local DX12PreSkinBindingCacheKey bindingCacheKey;
 	DX12PreSkinBindingCacheUtils::BuildKey<DX12BindingTrackerQueryCacheUtils>(
 		snapshot,
 		descriptorHeapVersionBefore,
 		bufferResolveEpoch,
 		hasParsedRootSignatureSummary ? cachedSummary : nullptr,
 		&bindingCacheKey);
+	DX12_PROF_CPU_STAGE("PreSkinBinding", "build_content_cache_key", 0, 1,
+		DX12_DIAG_ELAPSED_US(cacheKeyBegin));
 	static thread_local UINT64 tlsPreSkinBindingCacheReloadGeneration = 0;
 	static thread_local DX12PreSkinBindingTlsCache tlsPreSkinBindingCache;
 	if (tlsPreSkinBindingCacheReloadGeneration != reloadGen) {
@@ -2157,6 +2160,7 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	const bool descriptorStateStable =
 		descriptorHeapVersionAfter == descriptorHeapVersionBefore;
 	if (allRuntimeDescriptorsStable && descriptorStateStable) {
+		DX12_PROF_STAGE_SCOPE(PreSkinStoreTlsBindingCache);
 		DX12PreSkinBindingCacheUtils::Store(
 			&tlsPreSkinBindingCache,
 			bindingCacheKey,
@@ -2729,7 +2733,8 @@ void DX12BindingTracker::StoreEventLocked(
 
 void DX12BindingTracker::StoreOutputEventLocked(
 	const char *kind, ID3D12GraphicsCommandList *commandList,
-	const CommandListBindingState &state, UINT slot, SIZE_T cpuHandle, UINT64 drawId, UINT64 captureSessionId)
+	const CommandListBindingState &state, UINT slot, SIZE_T cpuHandle, UINT64 drawId, UINT64 captureSessionId,
+	std::shared_ptr<const DX12OutputDescriptor> captured)
 {
 	if (!cpuHandle)
 		return;
@@ -2744,6 +2749,7 @@ void DX12BindingTracker::StoreOutputEventLocked(
 	event.dispatchId = dispatchId;
 	event.slot = slot;
 	event.cpuHandle = cpuHandle;
+	event.captured = std::move(captured);
 	if (state.pipelineState) {
 		if (state.pipelineShaderInfoValid)
 			event.shaderInfo = state.pipelineShaderInfo;
@@ -2754,18 +2760,19 @@ void DX12BindingTracker::StoreOutputEventLocked(
 }
 
 void DX12BindingTracker::StoreCurrentOutputTargetsLocked(
-	ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state, UINT64 captureSessionId, UINT64 drawSerial)
+	ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state,
+	const std::shared_ptr<const DX12OutputMetadata> &outputs, UINT64 captureSessionId, UINT64 drawSerial)
 {
-	if (captureSessionId == 0)
-		captureSessionId = DX12BindingTracker::CurrentCaptureSessionId();
-	for (UINT i = 0; i < MaxRenderTargetSlots; ++i) {
-		if (state.renderTargetValid[i])
-			DX12BindingTracker::StoreOutputEventLocked("RTV", commandList, state, i,
-				state.renderTargets[i].ptr, drawSerial, captureSessionId);
+	if (!outputs)
+		return;
+	for (UINT i = 0; i < outputs->size(); ++i) {
+		const auto &output = (*outputs)[i];
+		if (!output.source.ptr)
+			continue;
+		const bool depth = i + 1 == outputs->size();
+		DX12BindingTracker::StoreOutputEventLocked(depth ? "DSV" : "RTV", commandList, state,
+			depth ? 0 : i, output.source.ptr, drawSerial, captureSessionId, {outputs, &output});
 	}
-	if (state.depthStencilValid)
-		DX12BindingTracker::StoreOutputEventLocked("DSV", commandList, state, 0,
-			state.depthStencil.ptr, drawSerial, captureSessionId);
 }
 
 void DX12BindingTracker::ReleaseRecordedEvent(CommandListRecordedEvent *event)
@@ -3973,8 +3980,9 @@ void DX12BindingTracker::RecordDrawInstanced(
 	event.startVertexLocation = startVertexLocation;
 	event.startInstanceLocation = startInstanceLocation;
 	DX12BindingTracker::StoreEventLocked(event);
-	DX12BindingTracker::StoreCurrentOutputTargetsLocked(
-		commandList, snapshot, captureSessionId, drawSerial);
+	if (const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(commandList))
+		DX12BindingTracker::StoreCurrentOutputTargetsLocked(
+			commandList, snapshot, runtime->callerOutputs.Metadata(), captureSessionId, drawSerial);
 }
 
 void DX12BindingTracker::RecordDrawIndexedInstanced(
@@ -4047,8 +4055,9 @@ void DX12BindingTracker::RecordDrawIndexedInstanced(
 	event.baseVertexLocation = baseVertexLocation;
 	event.startInstanceLocation = startInstanceLocation;
 	DX12BindingTracker::StoreEventLocked(event);
-	DX12BindingTracker::StoreCurrentOutputTargetsLocked(
-		commandList, snapshot, captureSessionId, drawSerial);
+	if (const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(commandList))
+		DX12BindingTracker::StoreCurrentOutputTargetsLocked(
+			commandList, snapshot, runtime->callerOutputs.Metadata(), captureSessionId, drawSerial);
 }
 
 void DX12BindingTracker::RecordDispatch(

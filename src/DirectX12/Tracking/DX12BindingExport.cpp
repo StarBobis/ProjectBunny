@@ -1461,7 +1461,7 @@ void DX12BindingResourceExport::GetCurrentFrameOutputBindings(std::vector<DX12Fr
 		if (!seen.insert(key).second)
 			continue;
 		uniqueEvents.push_back(event);
-		cpuHandles.push_back(event.cpuHandle);
+		cpuHandles.push_back(event.captured ? 0 : event.cpuHandle);
 	}
 
 	std::vector<DX12DescriptorSummary> descriptorSummaries(uniqueEvents.size());
@@ -1481,9 +1481,10 @@ void DX12BindingResourceExport::GetCurrentFrameOutputBindings(std::vector<DX12Fr
 		binding.shaderInfo = event.shaderInfo;
 		binding.slot = event.slot;
 		binding.cpuHandle = event.cpuHandle;
-		binding.hasDescriptor = descriptorFound[i] != 0;
+		binding.captured = event.captured;
+		binding.hasDescriptor = event.captured ? event.captured->tracked : descriptorFound[i] != 0;
 		if (binding.hasDescriptor)
-			binding.descriptor = descriptorSummaries[i];
+			binding.descriptor = event.captured ? event.captured->descriptor : descriptorSummaries[i];
 		if (binding.kind == "RTV")
 			rtv++;
 		else if (binding.kind == "DSV")

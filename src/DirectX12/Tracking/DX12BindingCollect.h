@@ -143,6 +143,7 @@ public:
 	// Full-state snapshot for the first event of a capture session (or after
 	// a reset). Heap-allocated so the deque never carries 60KB inline.
 	std::unique_ptr<CommandListBindingState> fullState;
+	std::shared_ptr<const DX12OutputMetadata> outputMetadata;
 	UINT64 descriptorEpoch = 0;
 	const char *eventKind = nullptr;
 	UINT vertexCountPerInstance = 0;

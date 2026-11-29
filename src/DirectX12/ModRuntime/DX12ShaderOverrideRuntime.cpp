@@ -1,6 +1,8 @@
 // DX12ShaderOverrideRuntime.cpp: shader override runtime: PSO records, override plans, caches and pipeline replacement.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
+#include "DX12CustomShaderCompile.h"
+#include "DX12CustomShaderPipeline.h"
 
 
 void ReleaseStoredPso(DX12StoredPso *record)
@@ -203,6 +205,8 @@ UINT32 DX12ModGetHotPathFlags()
 	{
 		flags |= DX12_MOD_HOT_SHADER_DESCRIPTOR_TRACK;
 	}
+	if (gHasCustomCompute != 0)
+		flags |= DX12_MOD_HOT_CUSTOM_COMPUTE;
 	// Plan step 3.2: bind-time static IA replacements keep their staleness
 	// bookkeeping on DX12ActiveIaState (checked lazily by
 	// RestoreStaleStaticIaBindings once per content/resolve generation change).
@@ -1698,8 +1702,12 @@ bool DX12ModPrepareShaderOverrideReplacement(
 	if (!device)
 		return false;
 	std::vector<DX12PendingResourceViewRequest> pendingResourceViews;
+	DrawCallParameters vmCall = call;
+	DX12PsoShaderInfo shaderInfo{};
+	if (pipelineState && DX12GetPipelineStateShaderInfo(pipelineState, &shaderInfo) && shaderInfo.hasPS)
+		vmCall.PixelShaderHash = shaderInfo.ps;
 	DX12CommandListExecutor executor(
-		device, commandList, iaState, call,
+		device, commandList, iaState, vmCall,
 		replacement, &pendingResourceViews);
 	executor.SetExecutionMode(true, true);
 	executor.SetSkipDirectDescriptorTargets(skipDirectDescriptorTargets);
@@ -1711,9 +1719,11 @@ bool DX12ModPrepareShaderOverrideReplacement(
 			executor.PrimeDescriptorTextureOverrideCacheForTargets(
 				&executor.mDescriptorTargetScratch);
 		}
+		DX12_PROF_STAGE_SCOPE(DrawPrepareRunCompiledPlans);
 		for (const DX12CompiledShaderOverridePlan &plan : *compiledPlanSnapshot)
 			executor.RunCompiledShaderOverridePlan(plan);
 	} else {
+		DX12_PROF_STAGE_SCOPE(DrawPrepareRunFallbackPlans);
 		for (const Bunny::ShaderOverrideConfig &config : configSnapshot)
 			executor.RunShaderOverride(config);
 	}
@@ -2039,6 +2049,91 @@ ID3D12PipelineState *CreateGraphicsReplacement(DX12StoredPso *record)
 	HRESULT hr = DX12DeviceHooks::CreateGraphicsPipelineStateOriginal(
 		record->device, &desc, IID_PPV_ARGS(&replacement));
 	return SUCCEEDED(hr) ? replacement : nullptr;
+}
+
+Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
+	ID3D12PipelineState *pipeline,
+	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states)
+{
+	if (!pipeline || states.empty())
+		return {};
+	std::vector<std::wstring> key;
+	key.reserve(states.size());
+	for (const auto *state : states)
+		key.push_back(state->section);
+	DX12StoredPso snapshot;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const auto generation = gReloadGeneration;
+	const auto found = gPsoRecords.find(pipeline);
+	if (found == gPsoRecords.end() || found->second.kind != DX12PsoKind::Graphics) {
+		ReleaseSRWLockShared(&gModLock);
+		return {};
+	}
+	const auto &source = found->second;
+	if (source.callerPipelineGeneration == generation) {
+		const auto cached = source.callerPipelines.find(key);
+		if (cached != source.callerPipelines.end()) {
+			auto result = cached->second;
+			ReleaseSRWLockShared(&gModLock);
+			return result;
+		}
+	}
+	CopyPsoCreationSnapshot(source, &snapshot);
+	device = source.device;
+	root = source.graphicsRootSignature;
+	ReleaseSRWLockShared(&gModLock);
+
+	auto &desc = snapshot.graphicsDesc;
+	desc.CachedPSO = {};
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> variant;
+	const Bunny::DX12CustomShaderElementSpec *pixelOverride = nullptr;
+	const bool merged = std::all_of(states.begin(), states.end(), [&](const auto *state) {
+		if (state->hasStage[4])
+			pixelOverride = state;
+		return Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(*state, desc);
+	});
+	Bunny::DX12CustomShaderBytecode compiledPixel;
+	std::vector<unsigned char> pixelBytes;
+	bool pixelAvailable = true;
+	if (merged && pixelOverride) {
+		const auto &file = pixelOverride->stageFiles[4];
+		desc.PS = {};
+		if (_wcsicmp(file.c_str(), L"null")) {
+			const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(file, pixelOverride->sourceDir, L"");
+			if (std::filesystem::path(path).extension() == L".hlsl") {
+				std::wstring error;
+				compiledPixel = Bunny::DX12CustomShaderCompile::CompileStage(path, 4, &error);
+				if (compiledPixel)
+					desc.PS = {compiledPixel.data, compiledPixel.size};
+			} else if (!path.empty() && ReadFileBytes(path.c_str(), &pixelBytes)) {
+				desc.PS = {pixelBytes.data(), pixelBytes.size()};
+			}
+			pixelAvailable = desc.PS.BytecodeLength != 0;
+		}
+	}
+	if (merged && pixelAvailable) {
+		DX12DeviceHooks::CreateGraphicsPipelineStateOriginal(device.Get(), &desc, IID_PPV_ARGS(&variant));
+	}
+	if (!variant)
+		DX12_LOG("DX12CallerGraphics", "status=pipeline_unavailable,section=%S", states.back()->section.c_str());
+
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	const auto current = gPsoRecords.find(pipeline);
+	if (current == gPsoRecords.end() || generation != gReloadGeneration) {
+		ReleaseSRWLockExclusive(&gModLock);
+		return {};
+	}
+	auto &target = current->second;
+	if (target.callerPipelineGeneration != generation) {
+		target.callerPipelines.clear();
+		target.callerPipelineGeneration = generation;
+	}
+	const auto [entry, _] = target.callerPipelines.try_emplace(std::move(key), std::move(variant));
+	auto result = entry->second;
+	ReleaseSRWLockExclusive(&gModLock);
+	return result;
 }
 
 
