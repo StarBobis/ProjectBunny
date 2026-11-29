@@ -181,10 +181,10 @@ public:
 
 		if (DX12HotPathState::skipBindings && huntEnabled && !needsModWork) {
 			DX12_PROF_COUNT("FastForward");
+			RecordHuntDraw(commandList, draw);
 			if (ShouldSkipHuntDraw(commandList, draw)) {
 				return;
 			}
-			RecordHuntDraw(commandList, draw);
 			DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw);
 			return;
 		}
@@ -197,9 +197,10 @@ public:
 		if (shouldRecordBindingEvents)
 			RecordBindingDraw(commandList, draw);
 		if (huntEnabled) {
+			// Keep bindings active while Hunting suppresses their draws.
+			RecordHuntDraw(commandList, draw);
 			if (ShouldSkipHuntDraw(commandList, draw))
 				return;
-			RecordHuntDraw(commandList, draw);
 		}
 		if (!needsModWork) {
 			DX12_PROF_COUNT("FastForward");
