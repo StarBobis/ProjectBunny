@@ -150,6 +150,14 @@ struct DX12LocalBufferResolveCache
 bool DX12ResolveBufferResourceByGpuVa(
 	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary)
 {
+	if (DX12TryResolveFromGpuVaWrapper(gpuVirtualAddress, size, summary))
+		return true;
+	return DX12ResolveTrackedBufferResourceByGpuVa(gpuVirtualAddress, size, summary);
+}
+
+bool DX12ResolveTrackedBufferResourceByGpuVa(
+	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary)
+{
 	if (!summary || gpuVirtualAddress == 0)
 		return false;
 
@@ -157,12 +165,6 @@ bool DX12ResolveBufferResourceByGpuVa(
 	const UINT64 requestedEnd = gpuVirtualAddress + size;
 	if (requestedEnd < gpuVirtualAddress)
 		return false;
-
-	// Fast path: resolve through the sorted GPU VA 鈫?ResourceWrapper index.
-	// The wrapper stores a cached ResourceRecord, avoiding both the
-	// std::map red-black tree traversal and the gResources array lookup.
-	if (DX12TryResolveFromGpuVaWrapper(gpuVirtualAddress, size, summary))
-		return true;
 
 	static thread_local DX12LocalBufferResolveCache localCache;
 	for (size_t cacheIndex = 0;
