@@ -6,6 +6,7 @@
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
+#include "Runtime/DX12SubmitWakeTrace.h"
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -147,6 +148,16 @@ public:
 			handle, matchesFenceEvent, matchesFrameLatency);
 	}
 
+	static void EndWakeTrace(DX12SubmitWakeTrace::Ticket ticket,
+		DX12SubmitWakeTrace::Operation operation, HANDLE handle, DWORD result)
+	{
+		if (!ticket.traceId)
+			return;
+		const DWORD error = GetLastError();
+		DX12SubmitWakeTrace::End(ticket, operation, handle, result);
+		SetLastError(error);
+	}
+
 	static bool ShouldProbeHandles(
 		DWORD count,
 		const HANDLE *handles,
@@ -185,6 +196,8 @@ public:
 		DWORD waitResult,
 		LONG64 us)
 	{
+		if (!DX12DiagLog::DebugEnabled())
+			return;
 		ID3D12Fence *fence = nullptr;
 		UINT64 fenceValue = 0;
 		HANDLE fenceEvent = nullptr;
@@ -238,6 +251,7 @@ public:
 		const int slot = witness ?
 			AcquireLongWaitSlot("WaitForSingleObject", dwMilliseconds, 1,
 				nullptr, hHandle) : -1;
+		const auto wakeTrace = DX12SubmitWakeTrace::BeginWait(hHandle, dwMilliseconds);
 		if (CanSkipMeasurement(dwMilliseconds, probeHandle)) {
 			result = DX12WaitHookState::OrigWaitForSingleObject(hHandle, dwMilliseconds);
 		} else {
@@ -245,6 +259,7 @@ public:
 			result = DX12WaitHookState::OrigWaitForSingleObject(hHandle, dwMilliseconds);
 			us = DX12DiagProf::ElapsedUs(begin);
 		}
+		EndWakeTrace(wakeTrace, DX12SubmitWakeTrace::Operation::Wait, hHandle, result);
 		ReleaseLongWaitSlot(slot);
 		if (probeHandle || us >= 50000) {
 			const DWORD lastError = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
@@ -357,6 +372,7 @@ public:
 			hHandle, &matchesFenceEvent, &matchesFrameLatency);
 		LONG64 us = 0;
 		DWORD result = WAIT_FAILED;
+		const auto wakeTrace = DX12SubmitWakeTrace::BeginWait(hHandle, dwMilliseconds);
 		if (CanSkipMeasurement(dwMilliseconds, probeHandle)) {
 			result = DX12WaitHookState::OrigWaitForSingleObjectEx(
 				hHandle, dwMilliseconds, bAlertable);
@@ -366,6 +382,7 @@ public:
 				hHandle, dwMilliseconds, bAlertable);
 			us = DX12DiagProf::ElapsedUs(begin);
 		}
+		EndWakeTrace(wakeTrace, DX12SubmitWakeTrace::Operation::WaitEx, hHandle, result);
 		if (probeHandle || us >= 50000) {
 			const DWORD lastError = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
 			DX12DiagProf::RecordSystemWait(
@@ -537,4 +554,5 @@ void DX12WaitHooks::Install()
 
 void DX12WaitHooks::Shutdown()
 {
+	DX12SubmitWakeTrace::Shutdown();
 }
