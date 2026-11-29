@@ -111,6 +111,7 @@ ID3D12DescriptorHeap *heap = nullptr;
 // One GPU handle per plan table, in plan order; sampler tables keep
 // their original game handle (they are never mirrored).
 std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> tables;
+UINT64 insertionOrder = 0;
 
 void Clear()
 {
@@ -124,9 +125,16 @@ tables.clear();
 inline SRWLOCK gDrawSrvMirrorCacheLock = SRWLOCK_INIT;
 inline std::unordered_map<UINT64, DX12DrawSrvMirrorCacheEntry> gDrawSrvMirrorCache;
 inline UINT64 gDrawSrvMirrorCacheGeneration = 0;
+inline UINT64 gDrawSrvMirrorInsertionOrder = 0;
+class DX12DrawSrvMirrorPlanSighting
+{
+public:
+	LONG lastPresent = 0;
+	UINT framesSeen = 0;
+};
 // Promotion sightings per plan fingerprint; reset on reload generation and
 // capped so arena-churn fingerprints cannot grow it without bound.
-inline std::unordered_map<UINT64, UINT> gDrawSrvMirrorPlanSightings;
+inline std::unordered_map<UINT64, DX12DrawSrvMirrorPlanSighting> gDrawSrvMirrorPlanSightings;
 inline constexpr size_t MaxDrawSrvMirrorCacheEntries = 32;
 inline constexpr size_t MaxDrawSrvMirrorPlanSightings = 256;
 inline constexpr UINT DrawSrvMirrorPromotionSightings = 2;
@@ -595,51 +603,67 @@ return false;
 }
 
 static void StoreDrawSrvMirrorCache(
-UINT64 reloadGeneration,
-UINT64 planFingerprint,
-ID3D12DescriptorHeap *heap,
-const std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> &tables)
+	UINT64 reloadGeneration,
+	UINT64 planFingerprint,
+	ID3D12DescriptorHeap *heap,
+	const std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> &tables)
 {
-if (!heap || !planFingerprint || tables.empty())
-return;
+	if (!heap || !planFingerprint || tables.empty())
+		return;
 
-AcquireSRWLockExclusive(&gDrawSrvMirrorCacheLock);
-if (gDrawSrvMirrorCacheGeneration != reloadGeneration)
-{
-ClearDrawSrvMirrorCacheLocked();
-gDrawSrvMirrorPlanSightings.clear();
-gDrawSrvMirrorCacheGeneration = reloadGeneration;
-}
-if (gDrawSrvMirrorCache.size() >= MaxDrawSrvMirrorCacheEntries)
-ClearDrawSrvMirrorCacheLocked();
-DX12DrawSrvMirrorCacheEntry &entry = gDrawSrvMirrorCache[planFingerprint];
-entry.Clear();
-heap->AddRef();
-entry.heap = heap;
-entry.tables = tables;
-ReleaseSRWLockExclusive(&gDrawSrvMirrorCacheLock);
+	ID3D12DescriptorHeap *retired = nullptr;
+	AcquireSRWLockExclusive(&gDrawSrvMirrorCacheLock);
+	if (gDrawSrvMirrorCacheGeneration != reloadGeneration) {
+		ClearDrawSrvMirrorCacheLocked();
+		gDrawSrvMirrorPlanSightings.clear();
+		gDrawSrvMirrorCacheGeneration = reloadGeneration;
+	}
+	if (gDrawSrvMirrorCache.size() >= MaxDrawSrvMirrorCacheEntries &&
+			!gDrawSrvMirrorCache.contains(planFingerprint)) {
+		const auto oldest = std::min_element(gDrawSrvMirrorCache.begin(), gDrawSrvMirrorCache.end(),
+			[](const auto &left, const auto &right) {
+				return left.second.insertionOrder < right.second.insertionOrder;
+			});
+		retired = oldest->second.heap;
+		gDrawSrvMirrorCache.erase(oldest);
+	}
+	DX12DrawSrvMirrorCacheEntry &entry = gDrawSrvMirrorCache[planFingerprint];
+	if (entry.heap)
+		retired = entry.heap;
+	heap->AddRef();
+	entry.heap = heap;
+	entry.tables = tables;
+	entry.insertionOrder = ++gDrawSrvMirrorInsertionOrder;
+	ReleaseSRWLockExclusive(&gDrawSrvMirrorCacheLock);
+	if (retired)
+		retired->Release();
 }
 
-// Count an apply of this plan; the caller promotes to a dedicated heap
-// once the same fingerprint recurs (identical source contents), so
-// per-frame arena churn never triggers heap creation.
+// A dedicated heap pays off when the same source contents survive a frame
+// boundary. Repeats within one frame continue using the descriptor ring.
 static UINT NoteDrawSrvMirrorPlanSighting(
-UINT64 reloadGeneration, UINT64 planFingerprint)
+	UINT64 reloadGeneration, UINT64 planFingerprint, LONG present)
 {
-if (!planFingerprint)
-return 0;
-AcquireSRWLockExclusive(&gDrawSrvMirrorCacheLock);
-if (gDrawSrvMirrorCacheGeneration != reloadGeneration)
-{
-ClearDrawSrvMirrorCacheLocked();
-gDrawSrvMirrorPlanSightings.clear();
-gDrawSrvMirrorCacheGeneration = reloadGeneration;
-}
-if (gDrawSrvMirrorPlanSightings.size() >= MaxDrawSrvMirrorPlanSightings)
-gDrawSrvMirrorPlanSightings.clear();
-const UINT sightings = ++gDrawSrvMirrorPlanSightings[planFingerprint];
-ReleaseSRWLockExclusive(&gDrawSrvMirrorCacheLock);
-return sightings;
+	if (!planFingerprint)
+		return 0;
+	AcquireSRWLockExclusive(&gDrawSrvMirrorCacheLock);
+	if (gDrawSrvMirrorCacheGeneration != reloadGeneration) {
+		ClearDrawSrvMirrorCacheLocked();
+		gDrawSrvMirrorPlanSightings.clear();
+		gDrawSrvMirrorCacheGeneration = reloadGeneration;
+	}
+	if (gDrawSrvMirrorPlanSightings.size() >= MaxDrawSrvMirrorPlanSightings &&
+			!gDrawSrvMirrorPlanSightings.contains(planFingerprint))
+		gDrawSrvMirrorPlanSightings.clear();
+	DX12DrawSrvMirrorPlanSighting &sighting = gDrawSrvMirrorPlanSightings[planFingerprint];
+	if (sighting.framesSeen < DrawSrvMirrorPromotionSightings &&
+			(!sighting.framesSeen || sighting.lastPresent != present)) {
+		sighting.lastPresent = present;
+		++sighting.framesSeen;
+	}
+	const UINT sightings = sighting.framesSeen;
+	ReleaseSRWLockExclusive(&gDrawSrvMirrorCacheLock);
+	return sightings;
 }
 	static DX12DrawSrvSignaturePlanTemplate BuildSignaturePlanTemplate(
 		const DX12RootSignatureSummary &rootSignature)
@@ -903,9 +927,9 @@ return sightings;
 
 	static bool QueueRequests(
 		const std::vector<DX12DrawSrvPatchRequest> &requests,
-		DX12ModIaReplacement *replacement)
+		std::vector<DX12ModIaReplacement::DrawSrvTablePatch> *patches)
 	{
-		if (!replacement || requests.empty())
+		if (!patches || requests.empty())
 			return false;
 		for (const DX12DrawSrvPatchRequest &request : requests) {
 			if (!request.resource)
@@ -917,16 +941,16 @@ return sightings;
 			const uint64_t key = BindingKey(request.binding, request.compute);
 			DX12ModIaReplacement::DrawSrvTablePatch *queued = nullptr;
 			for (DX12ModIaReplacement::DrawSrvTablePatch &existing :
-					replacement->drawSrvPatches) {
+					*patches) {
 				if (BindingKey(existing.binding, existing.compute) == key) {
 					queued = &existing;
 					break;
 				}
 			}
 			if (!queued) {
-				replacement->drawSrvPatches.push_back(
+				patches->push_back(
 					DX12ModIaReplacement::DrawSrvTablePatch());
-				queued = &replacement->drawSrvPatches.back();
+				queued = &patches->back();
 			}
 			queued->binding = request.binding;
 			queued->replacementCpu = replacementCpu;
@@ -937,7 +961,7 @@ return sightings;
 			queued->rootParameterIndex = request.binding.rootParameterIndex;
 			queued->originalTable = request.binding.tableGpuStart;
 		}
-		if (replacement->drawSrvPatches.empty()) {
+		if (patches->empty()) {
 			// TIMING-build diagnostic: matching produced requests but every one
 			// was dropped (null resource or null replacement descriptor). The
 			// draw then executes unmodified with no other log line.
@@ -946,6 +970,12 @@ return sightings;
 			return false;
 		}
 		return true;
+	}
+
+	static bool QueueRequests(const std::vector<DX12DrawSrvPatchRequest> &requests,
+		DX12ModIaReplacement *replacement)
+	{
+		return replacement && QueueRequests(requests, &replacement->drawSrvPatches);
 	}
 
 	static bool ResolveTableHeap(
@@ -1402,14 +1432,30 @@ return true;
 		D3D12_GPU_DESCRIPTOR_HANDLE tempGpuBase = {};
 		UINT tempIncrement = 0;
 		ID3D12DescriptorHeap *tempHeap = nullptr;
+		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dedicatedHeap;
 		DX12_DIAG_QPC(allocateBegin);
-		if (!EnsurePreSkinDescriptorRingLocked(
-				device, commandList, totalDescriptors,
-				&tempCpuBase, &tempGpuBase, &tempIncrement, &tempHeap)) {
-			DX12_LOG("DX12DrawSrvReplacement",
-				"stage=table_patch_fail,reason=descriptor_ring,count=%u",
-				totalDescriptors);
-			return failWithPendingRestore();
+		if (NoteDrawSrvMirrorPlanSighting(reloadGeneration, planFingerprint,
+				DX12RuntimeState::GetPresentCount()) >=
+				DrawSrvMirrorPromotionSightings) {
+			DX12_PROF_STAGE_SCOPE(DrawSrvCreateDedicatedMirrorHeap);
+			const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+				totalDescriptors, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+			device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&dedicatedHeap));
+		}
+		if (dedicatedHeap) {
+			tempHeap = dedicatedHeap.Get();
+			tempCpuBase = tempHeap->GetCPUDescriptorHandleForHeapStart();
+			tempGpuBase = tempHeap->GetGPUDescriptorHandleForHeapStart();
+			tempIncrement = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		} else {
+			DX12_PROF_STAGE_SCOPE(DrawSrvAllocateMirrorRingRange);
+			if (!EnsurePreSkinDescriptorRingLocked(device, commandList, totalDescriptors,
+					&tempCpuBase, &tempGpuBase, &tempIncrement, &tempHeap)) {
+				DX12_LOG("DX12DrawSrvReplacement",
+					"stage=table_patch_fail,reason=descriptor_ring,count=%u",
+					totalDescriptors);
+				return failWithPendingRestore();
+			}
 		}
 		DX12_PROF_CPU_STAGE(
 			"DrawSrv",
@@ -1427,10 +1473,24 @@ return true;
 
 		DX12InternalReplayScope internalReplay;
 		DX12_DIAG_QPC(copyBegin);
-		// Batch every table-mirror copy into one CopyDescriptors call. The
-		// destinations are disjoint slots in the freshly allocated temp ring
-		// range and the sources live in other heaps, so merging the ranges is
-		// identical to issuing one CopyDescriptorsSimple per table.
+		// D3D12 does not allow a shader-visible heap as a copy source. The
+		// tracker preserves native staging copies and complete CBV records.
+		for (const DX12DrawSrvPatchTable &table : tables) {
+			if (table.sampler)
+				continue;
+			DX12DescriptorHeapShadowUtils::ResolvedHeapSlot source;
+			const D3D12_CPU_DESCRIPTOR_HANDLE destination{
+				tempCpuBase.ptr + static_cast<SIZE_T>(table.tempOffset) * tempIncrement};
+			if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(table.cpuStart,
+					D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &source) ||
+				source.heap->heap != table.heap ||
+				!DX12DescriptorHeapShadowUtils::CopyReadableDescriptors(source, table.count, destination)) {
+				DX12_LOG("DX12DrawSrvReplacement",
+					"stage=table_patch_fail,reason=source_mirror,root=%u,count=%u",
+					table.rootParameterIndex, table.count);
+				return failWithPendingRestore();
+			}
+		}
 		static thread_local std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> tlsCopyDestStarts;
 		static thread_local std::vector<UINT> tlsCopyDestSizes;
 		static thread_local std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> tlsCopySrcStarts;
@@ -1439,30 +1499,6 @@ return true;
 		std::vector<UINT> &copyDestSizes = tlsCopyDestSizes;
 		std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> &copySrcStarts = tlsCopySrcStarts;
 		std::vector<UINT> &copySrcSizes = tlsCopySrcSizes;
-		copyDestStarts.clear();
-		copyDestSizes.clear();
-		copySrcStarts.clear();
-		copySrcSizes.clear();
-		for (const DX12DrawSrvPatchTable &table : tables) {
-			if (table.sampler)
-				continue;
-			D3D12_CPU_DESCRIPTOR_HANDLE source = {};
-			source.ptr = table.cpuStart;
-			D3D12_CPU_DESCRIPTOR_HANDLE destination = tempCpuBase;
-			destination.ptr += static_cast<SIZE_T>(table.tempOffset) * tempIncrement;
-			copyDestStarts.push_back(destination);
-			copyDestSizes.push_back(table.count);
-			copySrcStarts.push_back(source);
-			copySrcSizes.push_back(table.count);
-		}
-		if (!copyDestStarts.empty()) {
-			device->CopyDescriptors(
-				static_cast<UINT>(copyDestStarts.size()), copyDestStarts.data(),
-				copyDestSizes.data(),
-				static_cast<UINT>(copySrcStarts.size()), copySrcStarts.data(),
-				copySrcSizes.data(),
-				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-		}
 		copyDestStarts.clear();
 		copyDestSizes.clear();
 		copySrcStarts.clear();
@@ -1534,41 +1570,18 @@ return true;
 			0,
 			static_cast<LONG64>(totalDescriptors),
 			DX12_DIAG_ELAPSED_US(applyBegin));
-// A plan sighted before with identical source contents earns a dedicated
-// mirror heap: later applies rebind it without any descriptor copies.
-// Single-sighting plans stay on the transient ring so per-frame arena
-// rewrites never pay heap-creation churn.
-if (NoteDrawSrvMirrorPlanSighting(reloadGeneration, planFingerprint) >=
-DrawSrvMirrorPromotionSightings) {
-D3D12_DESCRIPTOR_HEAP_DESC dedicatedDesc = {};
-dedicatedDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-dedicatedDesc.NumDescriptors = totalDescriptors;
-dedicatedDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-ID3D12DescriptorHeap *dedicatedHeap = nullptr;
-if (SUCCEEDED(device->CreateDescriptorHeap(
-&dedicatedDesc, IID_PPV_ARGS(&dedicatedHeap))) && dedicatedHeap) {
-device->CopyDescriptorsSimple(
-totalDescriptors,
-dedicatedHeap->GetCPUDescriptorHandleForHeapStart(),
-tempCpuBase,
-D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-const D3D12_GPU_DESCRIPTOR_HANDLE dedicatedGpuBase =
-dedicatedHeap->GetGPUDescriptorHandleForHeapStart();
-tlsCachedTables.clear();
-tlsCachedTables.reserve(tables.size());
-for (const DX12DrawSrvPatchTable &table : tables) {
-D3D12_GPU_DESCRIPTOR_HANDLE gpu = table.gpuStart;
-if (!table.sampler) {
-gpu = dedicatedGpuBase;
-gpu.ptr += static_cast<UINT64>(table.tempOffset) * tempIncrement;
-}
-tlsCachedTables.push_back(gpu);
-}
-StoreDrawSrvMirrorCache(
-reloadGeneration, planFingerprint, dedicatedHeap, tlsCachedTables);
-dedicatedHeap->Release();
-}
-}
+		if (dedicatedHeap) {
+			tlsCachedTables.clear();
+			tlsCachedTables.reserve(tables.size());
+			for (const DX12DrawSrvPatchTable &table : tables) {
+				D3D12_GPU_DESCRIPTOR_HANDLE gpu = table.gpuStart;
+				if (!table.sampler)
+					gpu.ptr = tempGpuBase.ptr + static_cast<UINT64>(table.tempOffset) * tempIncrement;
+				tlsCachedTables.push_back(gpu);
+			}
+			RetainPreSkinDescriptorHeapForCommandList(commandList, tempHeap);
+			StoreDrawSrvMirrorCache(reloadGeneration, planFingerprint, tempHeap, tlsCachedTables);
+		}
 		// The new apply fully superseded any stale deferred restore: the heap
 		// set and root-table rebinds above overwrote every piece of physical
 		// state the old entry covered. Drop it without emitting anything.

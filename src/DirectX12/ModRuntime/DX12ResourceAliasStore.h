@@ -32,18 +32,47 @@ namespace Bunny {
 
 class DX12ResourceAliasStore
 {
+	class Destination
+	{
+	public:
+		explicit Destination(const std::wstring &name)
+			: name(name), normalizedName(Normalize(name))
+		{
+		}
+
+		std::wstring name;
+		std::wstring normalizedName;
+	};
+
+	static std::wstring Normalize(const std::wstring &name)
+	{
+		return MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(name));
+	}
+
 public:
 	// Registers name -> target. Name keys are normalized to lower case so
 	// ini-style case differences cannot split an alias; the target keeps its
 	// original spelling because it is used verbatim for resource loading.
 	void Add(const std::wstring &name, const std::wstring &target)
 	{
+		AddNormalized(Normalize(name), target);
+	}
+
+	bool AddNormalized(const std::wstring &name, const std::wstring &target)
+	{
 		if (name.empty() || target.empty())
-			return;
+			return false;
 		std::lock_guard<std::mutex> lock(mMutex);
-		mAliases[MigotoIniCommandListUtils::ToLower(
-			MigotoIniCommandListUtils::Trim(name))] = target;
-		mHasAny.store(true, std::memory_order_release);
+		auto [entry, inserted] = mAliases.try_emplace(name, target);
+		if (inserted) {
+			if (mAliases.size() == 1)
+				mHasAny.store(true, std::memory_order_release);
+			return true;
+		}
+		if (entry->second.name == target)
+			return false;
+		entry->second = Destination(target);
+		return true;
 	}
 
 	// Follows alias chains (bounded, cycle safe). Terminal names keep the
@@ -54,19 +83,17 @@ public:
 		if (name.empty() || !mHasAny.load(std::memory_order_acquire))
 			return name;
 		std::lock_guard<std::mutex> lock(mMutex);
-		const std::wstring original = name;
-		std::wstring current = MigotoIniCommandListUtils::ToLower(
-			MigotoIniCommandListUtils::Trim(original));
-		std::wstring lastTarget;
+		const auto key = Normalize(name);
+		const std::wstring *current = &key;
+		const Destination *last = nullptr;
 		for (unsigned depth = 0; depth < 16; ++depth) {
-			auto found = mAliases.find(current);
+			auto found = mAliases.find(*current);
 			if (found == mAliases.end())
-				return depth == 0 ? original : lastTarget;
-			lastTarget = found->second;
-			current = MigotoIniCommandListUtils::ToLower(
-				MigotoIniCommandListUtils::Trim(found->second));
+				return last ? last->name : name;
+			last = &found->second;
+			current = &last->normalizedName;
 		}
-		return original; // cycle or overlong chain
+		return name; // cycle or overlong chain
 	}
 
 	void Clear()
@@ -74,6 +101,21 @@ public:
 		std::lock_guard<std::mutex> lock(mMutex);
 		mAliases.clear();
 		mHasAny.store(false, std::memory_order_release);
+	}
+
+	void Remove(const std::wstring &name)
+	{
+		if (mHasAny.load(std::memory_order_acquire))
+			RemoveNormalized(Normalize(name));
+	}
+
+	void RemoveNormalized(const std::wstring &name)
+	{
+		if (!mHasAny.load(std::memory_order_acquire))
+			return;
+		std::lock_guard<std::mutex> lock(mMutex);
+		if (mAliases.erase(name) && mAliases.empty())
+			mHasAny.store(false, std::memory_order_release);
 	}
 
 	bool HasAny() const
@@ -113,7 +155,7 @@ public:
 	}
 
 	mutable std::mutex mMutex; // const Resolve() locks
-	std::unordered_map<std::wstring, std::wstring> mAliases;
+	std::unordered_map<std::wstring, Destination> mAliases;
 	std::atomic<bool> mHasAny{ false };
 };
 
