@@ -19,11 +19,13 @@ LEVELS = {"warning": 1, "info": 2, "debug": 3}
 PRESENT_HEARTBEAT_MS = 1000
 MIN_PRESENT_STALL_MS = 2 * PRESENT_HEARTBEAT_MS
 KINDS = {1: "warning", 2: "info", 3: "debug", 10: "phase", 11: "present",
-         12: "attach", 13: "detach", 14: "failure", 15: "identity"}
+         12: "attach", 13: "detach", 14: "failure", 15: "identity", 16: "module"}
 
 
 class Transport:
-    def __init__(self):
+    def __init__(self, backend="DX11"):
+        self.backend = backend
+        self.mapping_name = MAPPING.replace("DX11", backend)
         self.api = C.WinDLL("kernel32", use_last_error=True)
         pointer = C.c_void_p
         filetime = C.POINTER(W.FILETIME)
@@ -48,15 +50,15 @@ class Transport:
 
     def open(self):
         if C.sizeof(C.c_void_p) != 8:
-            raise OSError("DX11 monitoring requires 64-bit Python.")
-        self.owner = self.api.CreateMutexW(None, False, MAPPING + "-owner")
+            raise OSError(f"{self.backend} monitoring requires 64-bit Python.")
+        self.owner = self.api.CreateMutexW(None, False, self.mapping_name + "-owner")
         error = C.get_last_error()
         if not self.owner:
             raise C.WinError(error)
         try:
             if error == 183:
-                raise OSError("Another bridge already owns the DX11 monitor in this Windows session.")
-            self.mapping = self.api.CreateFileMappingW(C.c_void_p(-1), None, 4, 0, SIZE, MAPPING)
+                raise OSError(f"Another bridge already owns the {self.backend} monitor in this Windows session.")
+            self.mapping = self.api.CreateFileMappingW(C.c_void_p(-1), None, 4, 0, SIZE, self.mapping_name)
             existing = C.get_last_error() == 183
             if not self.mapping:
                 raise C.WinError(C.get_last_error())
@@ -66,7 +68,7 @@ class Transport:
             if existing:
                 if HEADER.unpack(C.string_at(self.view, HEADER.size))[:4] != (
                         MAGIC, VERSION, CAPACITY, RECORD_SIZE):
-                    raise OSError("DX11 monitor shared memory has an incompatible layout.")
+                    raise OSError(f"{self.backend} monitor shared memory has an incompatible layout.")
             else:
                 header = HEADER.pack(0, VERSION, CAPACITY, RECORD_SIZE, 0, 0, 0, 0)
                 C.memmove(self.view, header, len(header))
@@ -167,7 +169,8 @@ class Transport:
 
 
 class Monitor:
-    def __init__(self):
+    def __init__(self, backend="DX11"):
+        self.backend = backend
         self.transport = None
         self.events = deque(maxlen=8192)
         self.sessions = OrderedDict()
@@ -190,11 +193,11 @@ class Monitor:
             if self.error:
                 raise OSError(self.error)
             if not self.transport:
-                transport = Transport()
+                transport = Transport(self.backend)
                 transport.open()
                 self.transport = transport
                 self.source_seq = max(0, transport.head() - CAPACITY)
-                self.thread = threading.Thread(target=self.run, name="dx11-monitor", daemon=True)
+                self.thread = threading.Thread(target=self.run, name=f"{self.backend.lower()}-monitor", daemon=True)
                 self.thread.start()
             target = target_exe.casefold() if target_exe else None
             if target != self.target_exe:
@@ -262,6 +265,8 @@ class Monitor:
         session = self.sessions.get(key) or self.identify(key, event)
         if session is None or (self.target_exe and session["executable"].casefold() != self.target_exe):
             return
+        if event["kind"] == "module":
+            session["module"] = event["message"]
         if event["kind"] in ("phase", "present", "attach", "detach", "failure"):
             if event["kind"] == "present":
                 session["frame"] = event["detail"]
@@ -324,6 +329,13 @@ class Monitor:
                 self.transport.enable(0)
                 self.condition.notify_all()
 
+    def module_path(self, pid=None, target_id=None):
+        with self.condition:
+            candidates = [session["module"] for (process, started), session in self.sessions.items()
+                          if session.get("module") and (pid is None or process == pid)
+                          and (target_id is None or target_id == f"{process}:{started:016x}")]
+            return candidates[-1] if (candidates and (pid or target_id or len(candidates) == 1)) else None
+
     def statuses(self, pid=None):
         if not self.transport:
             return []
@@ -352,7 +364,7 @@ class Monitor:
     def poll(self, after_seq=0, limit=128, wait_ms=0, pid=None):
         with self.condition:
             if not self.transport:
-                raise ValueError("Start dx11_monitor_start before launching the game.")
+                raise ValueError(f"Start {self.backend.lower()}_monitor_start before launching the game.")
             if after_seq > self.seq:
                 raise ValueError("after_seq is ahead of this monitor. Start reading again at 0.")
             if wait_ms and self.active:
