@@ -3,7 +3,13 @@
 // Simulate-context draw/compute templates and resolved runtime state.
 // Split out of Core/DX12CommandState.h; include that umbrella header from existing code.
 #include "../DX12Diagnostics.h"
+#include "DX12CallerOutputs.h"
 #include "DX12IaHashCaches.h"
+#include <memory>
+#include <unordered_map>
+
+class DX12RecordingBufferSnapshots;
+class DX12RecordingComputeResources;
 
 class DX12SimulateContextDrawTemplate
 {
@@ -289,10 +295,23 @@ public:
 class DX12SimulateContext
 {
 public:
+	struct VertexBufferRead
+	{
+		UINT64 resourceGeneration;
+		D3D12_RESOURCE_STATES state;
+	};
+
 	ID3D12PipelineState *pipelineState = nullptr;
+	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
 	IUnknown *commandListIdentity = nullptr;
+	bool independentComputeAllowed = true;
+	std::shared_ptr<DX12RecordingBufferSnapshots> recordingBufferSnapshots;
+	std::shared_ptr<DX12RecordingComputeResources> recordingComputeResources;
+	DX12CallerOutputs callerOutputs;
 	// Reused barrier scratch storage avoids one allocation/free cycle per API call.
 	std::vector<D3D12_RESOURCE_BARRIER> barrierScratch;
+	std::unordered_map<ID3D12Resource *, VertexBufferRead> vertexBufferReads;
+	UINT64 vertexBufferReadConfigGeneration = 0;
 	volatile UINT64 computeBindingSerial = 0;
 	DX12ActiveIaState ia;
 	UINT64 iaEpoch = 1;

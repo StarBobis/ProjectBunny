@@ -1,5 +1,7 @@
 #pragma once
 
+#include <wrl/client.h>
+
 // Mod IA replacement interface and pre-skin producer summary.
 // Split out of Core/DX12ModState.h; include that umbrella header from existing code.
 #include "../DX12CommandFlow.h"
@@ -8,6 +10,8 @@
 // that swaps the element snapshot can never invalidate an element while its
 // replacement is still pending.
 #include "../../ModRuntime/DX12CustomShaderElement.h"
+
+void RetirePreSkinResourceForCommandList(ID3D12GraphicsCommandList *commandList, IUnknown *resource);
 
 class DX12ModPreSkinProducerSummary
 {
@@ -230,6 +234,7 @@ public:
 	std::vector<D3D12_VERTEX_BUFFER_VIEW> vertexBuffers;
 	std::vector<QueuedTextureOverridePost> queuedPostTextureOverrides;
 	std::vector<std::wstring> postCommandLists;
+	class DrawSrvTablePatch;
 	class DrawCall
 	{
 public:
@@ -243,6 +248,11 @@ public:
 		bool fromCaller = false;
 		// Resolved from the effective buffer view at playback, including on cache hits.
 		bool autoCount = false;
+		std::shared_ptr<const std::vector<DrawSrvTablePatch>> orderedSrvPatches;
+		Microsoft::WRL::ComPtr<ID3D12PipelineState> callerPipeline;
+		bool requiresCallerPipeline = false;
+		std::array<float, 4> blendFactor{};
+		unsigned blendFactorMask = 0;
 
 		static DrawCall FromAction(const Bunny::CommandListAction &action, const uint32_t *args)
 		{

@@ -93,6 +93,11 @@ bool DX12ModApplyDrawSrvReplacement(
 	ID3D12GraphicsCommandList *commandList,
 	DX12ModIaReplacement *replacement,
 	bool executeOriginalDraw);
+bool DX12ModApplyOrderedDrawSrvReplacement(
+	ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base,
+	const DX12ModIaReplacement::DrawCall &draw,
+	DX12ModIaReplacement *state);
 bool DX12ModHasAnyDirectIaTextureOverrideCandidate(
 	const DX12IaHashState &iaState,
 	const DX12IaHashTargetPlan &targetPlan,
@@ -300,6 +305,9 @@ void DX12ModForgetPreSkinOutputResizesForCommandList(
 	ID3D12GraphicsCommandList *commandList);
 void DX12ModForgetPreSkinReplacementForCommandList(
 	ID3D12GraphicsCommandList *commandList);
+void DX12ModRecordNativePaletteCopy(ID3D12GraphicsCommandList *commandList,
+	ID3D12Resource *destination, UINT64 destinationOffset,
+	ID3D12Resource *source, UINT64 sourceOffset, UINT64 size);
 void DX12ModForgetPendingPreSkinSubmissionsForCommandList(
 	ID3D12GraphicsCommandList *commandList);
 void DX12ModAbandonPreSkinOutputResizeCacheUses(
@@ -317,8 +325,13 @@ void DX12RecordPsoRootSignature(
 	UINT64 psoIndex, const char *kind, ID3D12PipelineState *pipelineState,
 	ID3D12RootSignature *rootSignature);
 void DX12RecordResourceBarrier(UINT numBarriers, const D3D12_RESOURCE_BARRIER *barriers);
+void DX12RecordResourceBarrierImmediate(UINT numBarriers, const D3D12_RESOURCE_BARRIER *barriers);
 bool DX12ResolveBufferResourceByGpuVa(
 	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary);
+// Returns the allocation generation and heap metadata from the resource tracker.
+bool DX12ResolveTrackedBufferResourceByGpuVa(
+	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary);
+UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource);
 // Fast path: try GPU VA → ResourceWrapper lookup (sorted vector) before
 // falling back to the full gBufferResourceByGpuVa std::map search.
 bool DX12TryResolveFromGpuVaWrapper(

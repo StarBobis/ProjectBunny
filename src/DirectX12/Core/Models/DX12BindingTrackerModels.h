@@ -3,6 +3,7 @@
 // Binding tracker shards/TLS caches plus IA region and binding export models.
 // Split out of Core/DX12CoreModels.h; include that umbrella header from existing code.
 #include "../DX12Platform.h"
+#include "../CommandState/DX12CallerOutputs.h"
 
 constexpr size_t kBindingShardCount = 64;
 
@@ -482,8 +483,12 @@ public:
 	static bool BuildEvent(BindingEvent *event, const char *kind, ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state);
 	static void StoreEventLocked(const BindingEvent &event);
 	static void StoreEventLocked(const char *kind, ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state);
-	static void StoreOutputEventLocked(const char *kind, ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state, UINT slot, SIZE_T cpuHandle, UINT64 drawId, UINT64 captureSessionId = 0);
-	static void StoreCurrentOutputTargetsLocked(ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state, UINT64 captureSessionId = 0, UINT64 drawSerial = 0);
+	static void StoreOutputEventLocked(const char *kind, ID3D12GraphicsCommandList *commandList,
+		const CommandListBindingState &state, UINT slot, SIZE_T cpuHandle, UINT64 drawId, UINT64 captureSessionId,
+		std::shared_ptr<const DX12OutputDescriptor> captured = {});
+	static void StoreCurrentOutputTargetsLocked(ID3D12GraphicsCommandList *commandList,
+		const CommandListBindingState &state, const std::shared_ptr<const DX12OutputMetadata> &outputs,
+		UINT64 captureSessionId, UINT64 drawSerial);
 	static bool GetCurrentDescriptors(ID3D12GraphicsCommandList *commandList, bool compute, D3D12_DESCRIPTOR_RANGE_TYPE rangeType, const char *descriptorKind, D3D12_ROOT_PARAMETER_TYPE rootDescriptorType, std::vector<DX12CurrentComputeUavBinding> *uavs);
 	static bool SetRootConstantsLocked(RootConstantsState *constants, UINT rootParameterIndex, UINT destOffset, UINT count, const void *values);
 };
