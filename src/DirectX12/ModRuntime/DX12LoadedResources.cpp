@@ -1,6 +1,7 @@
 // DX12LoadedResources.cpp: mod resource upload channel, GPU resource construction and static replacement resolve.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
+#include "Resources/Dump/DX12PsoInputLayoutUtils.h"
 
 
 // Exported upload-channel state for the ExecuteCommandLists wrapper: the game
@@ -97,7 +98,8 @@ void BuildLoadedBufferResource(
 
 	std::vector<unsigned char> bytes;
 	std::wstring path;
-	if (!LoadResourceBytes(config, baseDir, &bytes, &path)) {
+	const bool hasInitialData = !config.filename.empty() || !config.data.empty();
+	if (hasInitialData && !LoadResourceBytes(config, baseDir, &bytes, &path)) {
 		result->resource.failed = true;
 		result->resource.path = path;
 		DX12_LOG("DX12ResourceLoad",
@@ -110,10 +112,14 @@ void BuildLoadedBufferResource(
 		return;
 	}
 
-	UINT64 byteWidth = config.hasByteWidth ? config.byteWidth : bytes.size();
-	if (byteWidth < bytes.size())
-		byteWidth = bytes.size();
-	if (byteWidth == 0) {
+	const DXGI_FORMAT format = ParseDx12ResourceFormat(config.format);
+	UINT64 byteWidth = (std::max)(UINT64{config.hasByteWidth ? config.byteWidth : 0},
+		static_cast<UINT64>(bytes.size()));
+	if (!hasInitialData && config.hasArraySize) {
+		const UINT stride = config.hasStride ? config.stride : DX12PsoInputLayoutUtils::FormatSize(format);
+		byteWidth = (std::max)(byteWidth, UINT64{config.arraySize} * stride);
+	}
+	if (byteWidth == 0 || byteWidth > SIZE_MAX) {
 		result->resource.failed = true;
 		result->resource.path = path;
 		DX12_LOG("DX12ResourceLoad",
@@ -160,7 +166,8 @@ void BuildLoadedBufferResource(
 	D3D12_RANGE readRange = {};
 	hr = resource->Map(0, &readRange, &mapped);
 	if (SUCCEEDED(hr) && mapped) {
-		memcpy(mapped, bytes.data(), bytes.size());
+		if (!bytes.empty())
+			memcpy(mapped, bytes.data(), bytes.size());
 		if (byteWidth > bytes.size())
 			memset(static_cast<unsigned char*>(mapped) + bytes.size(), 0, byteWidth - bytes.size());
 		resource->Unmap(0, nullptr);
@@ -181,7 +188,7 @@ void BuildLoadedBufferResource(
 	result->resource.resource = resource;
 	result->resource.byteWidth = byteWidth;
 	result->resource.stride = config.hasStride ? config.stride : 0;
-	result->resource.format = ParseDx12ResourceFormat(config.format);
+	result->resource.format = format;
 	result->resource.path = path;
 	result->available = true;
 	DX12_LOG("DX12ResourceLoad",
@@ -245,7 +252,8 @@ bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring
 		return available;
 	}
 	auto configIt = gModResources.find(name);
-	if (configIt == gModResources.end() || !ResourceConfigLooksLikeBuffer(configIt->second)) {
+	if (configIt == gModResources.end() || configIt->second.recordingComputeResource ||
+		!ResourceConfigLooksLikeBuffer(configIt->second)) {
 		ReleaseSRWLockExclusive(&gModLock);
 		return false;
 	}
@@ -275,169 +283,46 @@ DX12LoadedResource *EnsureLoadedResourceForPreSkin(
 	if (!device || name.empty())
 		return nullptr;
 
-	Bunny::ResourceConfig config;
-	std::wstring baseDir;
-	// Read-only fast path first: gLoadedResources is queried on every pre-skin
-	// apply, every frame. A shared lock lets concurrent recording threads and
-	// the UI thread read it without serializing on the exclusive gModLock
-	// (DX11 reads resource metadata without taking a global write lock).
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	auto loaded = gLoadedResources.find(name);
-	if (loaded != gLoadedResources.end()) {
+	const auto cached = gLoadedResources.find(name);
+	if (cached != gLoadedResources.end()) {
 		DX12LoadedResource *resource =
-			loaded->second.resource && !loaded->second.failed ? &loaded->second : nullptr;
+			cached->second.resource && !cached->second.failed ? &cached->second : nullptr;
 		ReleaseSRWLockShared(&gModLock);
 		return resource;
 	}
 	ReleaseSRWLockShared(&gModLock);
 
-	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	// Another thread may have loaded the resource while we held the shared
-	// lock; re-check before doing the (expensive) load.
-	loaded = gLoadedResources.find(name);
-	if (loaded != gLoadedResources.end()) {
-		DX12LoadedResource *resource =
-			loaded->second.resource && !loaded->second.failed ? &loaded->second : nullptr;
-		ReleaseSRWLockExclusive(&gModLock);
-		return resource;
-	}
-	auto configIt = gModResources.find(name);
-	if (configIt == gModResources.end() || !ResourceConfigLooksLikeBuffer(configIt->second)) {
-		ReleaseSRWLockExclusive(&gModLock);
-		return nullptr;
-	}
-	config = configIt->second;
-	baseDir = gBaseDir;
-	ReleaseSRWLockExclusive(&gModLock);
-
-	std::vector<unsigned char> bytes;
-	std::wstring path;
-	if (!LoadResourceBytes(config, baseDir, &bytes, &path)) {
-		DX12LoadedResource failedResource;
-		failedResource.failed = true;
-		failedResource.name = name;
-		failedResource.path = path;
-		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-		auto inserted = gLoadedResources.emplace(name, failedResource);
-		DX12LoadedResource *result =
-			inserted.first->second.resource && !inserted.first->second.failed ?
-			&inserted.first->second : nullptr;
-		ReleaseSRWLockExclusive(&gModLock);
-		DX12_LOG("DX12ResourceLoad",
-			"\"status\":\"failed\",\"section\":\"%S\",\"reason\":\"read_failed\",\"path\":\"%S\"",
-			config.section.c_str(), path.c_str());
-		wchar_t status[512];
-		swprintf_s(status, L"DX12 mod warning: failed to read resource\n%ls\n%ls",
-			config.section.c_str(), path.c_str());
-		DX12OverlayStatusState::SetWarning(status);
-		return result;
-	}
-
-	UINT64 byteWidth = config.hasByteWidth ? config.byteWidth : bytes.size();
-	if (byteWidth < bytes.size())
-		byteWidth = bytes.size();
-	if (byteWidth == 0)
+	if (!EnsureLoadedResourceForCommandList(device, name))
 		return nullptr;
 
-	D3D12_HEAP_PROPERTIES heap = {};
-	heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-	heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-	heap.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-	heap.CreationNodeMask = 1;
-	heap.VisibleNodeMask = 1;
-
-	D3D12_RESOURCE_DESC desc = {};
-	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-	desc.Width = byteWidth;
-	desc.Height = 1;
-	desc.DepthOrArraySize = 1;
-	desc.MipLevels = 1;
-	desc.Format = DXGI_FORMAT_UNKNOWN;
-	desc.SampleDesc.Count = 1;
-	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-	ID3D12Resource *resource = nullptr;
-	HRESULT hr = device->CreateCommittedResource(
-		&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
-		nullptr, IID_PPV_ARGS(&resource));
-	if (FAILED(hr) || !resource) {
-		DX12LoadedResource failedResource;
-		failedResource.failed = true;
-		failedResource.name = name;
-		failedResource.path = path;
-		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-		gLoadedResources.emplace(name, failedResource);
-		ReleaseSRWLockExclusive(&gModLock);
-		DX12_LOG("DX12ResourceLoad",
-			"\"status\":\"failed\",\"section\":\"%S\",\"reason\":\"create_failed\",\"hr\":\"0x%lx\",\"bytes\":%llu",
-			config.section.c_str(), hr, static_cast<unsigned long long>(byteWidth));
-		wchar_t status[512];
-		swprintf_s(status, L"DX12 mod error: failed to create resource\n%ls hr=0x%lx",
-			config.section.c_str(), hr);
-		DX12OverlayStatusState::SetError(status);
-		return nullptr;
-	}
-
-	void *mapped = nullptr;
-	D3D12_RANGE readRange = {};
-	hr = resource->Map(0, &readRange, &mapped);
-	if (SUCCEEDED(hr) && mapped) {
-		memcpy(mapped, bytes.data(), bytes.size());
-		if (byteWidth > bytes.size())
-			memset(static_cast<unsigned char*>(mapped) + bytes.size(), 0, byteWidth - bytes.size());
-		resource->Unmap(0, nullptr);
-	} else {
-		resource->Release();
-		DX12LoadedResource failedResource;
-		failedResource.failed = true;
-		failedResource.name = name;
-		failedResource.path = path;
-		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-		gLoadedResources.emplace(name, failedResource);
-		ReleaseSRWLockExclusive(&gModLock);
-		DX12_LOG("DX12ResourceLoad",
-			"\"status\":\"failed\",\"section\":\"%S\",\"reason\":\"map_failed\",\"hr\":\"0x%lx\"",
-			config.section.c_str(), hr);
-		wchar_t status[512];
-		swprintf_s(status, L"DX12 mod error: failed to map resource\n%ls hr=0x%lx",
-			config.section.c_str(), hr);
-		DX12OverlayStatusState::SetError(status);
-		return nullptr;
-	}
-
-	DX12LoadedResource loadedResource;
-	loadedResource.resource = resource;
-	loadedResource.byteWidth = byteWidth;
-	loadedResource.stride = config.hasStride ? config.stride : 0;
-	loadedResource.format = ParseDx12ResourceFormat(config.format);
-	loadedResource.name = name;
-	loadedResource.path = path;
-
-	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	auto inserted = gLoadedResources.emplace(name, loadedResource);
-	if (!inserted.second)
-		resource->Release();
-	DX12LoadedResource *result =
-		inserted.first->second.resource && !inserted.first->second.failed ?
-		&inserted.first->second : nullptr;
-	ReleaseSRWLockExclusive(&gModLock);
-
-	if (inserted.second) {
-		DX12_LOG("DX12ResourceLoad",
-			"\"status\":\"loaded\",\"section\":\"%S\",\"name\":\"%S\",\"path\":\"%S\",\"bytes\":%llu,\"stride\":%u,\"format\":%u",
-			config.section.c_str(), name.c_str(), path.c_str(),
-			static_cast<unsigned long long>(byteWidth), loadedResource.stride,
-			static_cast<UINT>(loadedResource.format));
-	}
-	return result;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const auto loaded = gLoadedResources.find(name);
+	DX12LoadedResource *resource = loaded != gLoadedResources.end() &&
+		loaded->second.resource && !loaded->second.failed ? &loaded->second : nullptr;
+	ReleaseSRWLockShared(&gModLock);
+	return resource;
 }
 
+
+bool SupportsModBufferView(ID3D12Device *device, DXGI_FORMAT format, bool writable)
+{
+	if (format == DXGI_FORMAT_UNKNOWN)
+		return true;
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+	if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+		!(support.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER))
+		return false;
+	return !writable || ((support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
+		(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE));
+}
 
 bool EnsureResourceUavLocked(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	DX12LoadedResource *resource, UINT elementStride, UINT64 minByteWidth,
 	bool allowInactiveExplicitMatchCs,
-	const std::unordered_set<std::wstring> *activePreSkinSections)
+	const std::unordered_set<std::wstring> *activePreSkinSections,
+	DXGI_FORMAT format)
 {
 	if (!device || !commandList || !resource || !resource->resource)
 		return false;
@@ -445,30 +330,26 @@ bool EnsureResourceUavLocked(
 	    (!activePreSkinSections ||
 	     ResourceBlockedByInactiveExplicitMatchCsLocked(resource->name, *activePreSkinSections)))
 		return false;
-	if (!elementStride)
+	if (format != DXGI_FORMAT_UNKNOWN)
+		elementStride = DX12PsoInputLayoutUtils::FormatSize(format);
+	else if (!elementStride)
 		elementStride = resource->stride ? resource->stride : 4;
 	if (!elementStride)
 		return false;
 	const UINT64 uavByteWidth = (std::max)(resource->byteWidth, minByteWidth);
 	if (resource->uavHeap && resource->uavResource &&
 	    resource->uavByteWidth >= uavByteWidth &&
-	    resource->uavStride == elementStride)
+	    resource->uavStride == elementStride && resource->uavFormat == format)
 		return true;
+	if (format != DXGI_FORMAT_UNKNOWN &&
+		(!SupportsModBufferView(device, format, true) || uavByteWidth < elementStride))
+		return false;
 
-	if (resource->uavResource) {
-		RetirePreSkinResourceForCommandList(commandList, resource->uavResource);
-		resource->uavResource = nullptr;
-	}
-	if (resource->uavHeap) {
-		RetirePreSkinDescriptorHeap(resource->uavHeap);
-		resource->uavHeap = nullptr;
-	}
-	resource->uavCpu = {};
-	resource->uavValid = false;
-	resource->uavValidPresent = -1;
-	resource->uavByteWidth = 0;
-	resource->uavStride = 0;
-	resource->uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	// Two compatible view formats can address the same working buffer.
+	// Rebuild its CPU descriptor without resetting values written by the GPU.
+	const bool reuseBuffer = resource->uavResource &&
+		resource->uavByteWidth >= uavByteWidth && resource->uavStride == elementStride;
+	const UINT64 capacity = reuseBuffer ? resource->uavByteWidth : uavByteWidth;
 
 	D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
 	heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -482,65 +363,85 @@ bool EnsureResourceUavLocked(
 		return false;
 	}
 
-	D3D12_HEAP_PROPERTIES heapProps = {};
-	heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-	heapProps.CreationNodeMask = 1;
-	heapProps.VisibleNodeMask = 1;
+	ID3D12Resource *uavResource = resource->uavResource;
+	if (!reuseBuffer) {
+		D3D12_HEAP_PROPERTIES heapProps = {};
+		heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+		heapProps.CreationNodeMask = 1;
+		heapProps.VisibleNodeMask = 1;
 
-	D3D12_RESOURCE_DESC desc = {};
-	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-	desc.Width = uavByteWidth;
-	desc.Height = 1;
-	desc.DepthOrArraySize = 1;
-	desc.MipLevels = 1;
-	desc.Format = DXGI_FORMAT_UNKNOWN;
-	desc.SampleDesc.Count = 1;
-	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		D3D12_RESOURCE_DESC desc = {};
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		desc.Width = capacity;
+		desc.Height = 1;
+		desc.DepthOrArraySize = 1;
+		desc.MipLevels = 1;
+		desc.Format = DXGI_FORMAT_UNKNOWN;
+		desc.SampleDesc.Count = 1;
+		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-	ID3D12Resource *uavResource = nullptr;
-	hr = device->CreateCommittedResource(
-		&heapProps, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-		nullptr, IID_PPV_ARGS(&uavResource));
-	if (FAILED(hr) || !uavResource) {
-		heap->Release();
-		return false;
+		uavResource = nullptr;
+		hr = device->CreateCommittedResource(
+			&heapProps, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+			nullptr, IID_PPV_ARGS(&uavResource));
+		if (FAILED(hr) || !uavResource) {
+			heap->Release();
+			return false;
+		}
 	}
 
 	D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
 	uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-	uavDesc.Format = DXGI_FORMAT_UNKNOWN;
+	uavDesc.Format = format;
 	uavDesc.Buffer.FirstElement = 0;
-	uavDesc.Buffer.StructureByteStride = elementStride;
+	uavDesc.Buffer.StructureByteStride = format == DXGI_FORMAT_UNKNOWN ? elementStride : 0;
 	uavDesc.Buffer.NumElements = static_cast<UINT>(
-		(std::min)(uavByteWidth / elementStride, static_cast<UINT64>(UINT_MAX)));
+		(std::min)(capacity / elementStride, static_cast<UINT64>(UINT_MAX)));
 	uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
 
-	resource->uavCpu = heap->GetCPUDescriptorHandleForHeapStart();
-	device->CreateUnorderedAccessView(uavResource, nullptr, &uavDesc, resource->uavCpu);
+	const auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateUnorderedAccessView(uavResource, nullptr, &uavDesc, cpu);
+	if (resource->uavHeap)
+		RetirePreSkinDescriptorHeap(resource->uavHeap);
+	if (!reuseBuffer) {
+		if (resource->uavResource)
+			RetirePreSkinResourceForCommandList(commandList, resource->uavResource);
+		resource->uavValid = false;
+		resource->uavValidPresent = -1;
+		resource->uavBarrierPending = false;
+		resource->uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	}
+	resource->uavCpu = cpu;
 	resource->uavHeap = heap;
 	resource->uavResource = uavResource;
-	resource->uavByteWidth = uavByteWidth;
+	resource->uavByteWidth = capacity;
 	resource->uavStride = elementStride;
-	resource->uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	resource->uavFormat = format;
 	return true;
 }
 
 
 bool EnsureResourceSrvLocked(
 	ID3D12Device *device, DX12LoadedResource *resource, UINT elementStride,
-	UINT64 minByteWidth)
+	UINT64 minByteWidth, DXGI_FORMAT format)
 {
 	if (!device || !resource || !resource->resource)
 		return false;
-	if (!elementStride)
+	if (format != DXGI_FORMAT_UNKNOWN)
+		elementStride = DX12PsoInputLayoutUtils::FormatSize(format);
+	else if (!elementStride)
 		elementStride = resource->stride ? resource->stride : 4;
 	if (!elementStride)
 		return false;
 	const UINT64 srvByteWidth = (std::max)(resource->byteWidth, minByteWidth);
 	if (resource->srvHeap && resource->srvCpu.ptr &&
-	    resource->srvStride == elementStride && resource->srvByteWidth >= srvByteWidth)
+	    resource->srvStride == elementStride && resource->srvByteWidth >= srvByteWidth &&
+		resource->srvFormat == format)
 		return true;
+	if (format != DXGI_FORMAT_UNKNOWN &&
+		(!SupportsModBufferView(device, format, false) || resource->byteWidth < elementStride))
+		return false;
 
 	if (resource->srvHeap) {
 		resource->srvHeap->Release();
@@ -552,6 +453,7 @@ bool EnsureResourceSrvLocked(
 	}
 	resource->srvCpu = {};
 	resource->srvStride = 0;
+	resource->srvFormat = DXGI_FORMAT_UNKNOWN;
 	resource->srvByteWidth = 0;
 
 	D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
@@ -619,18 +521,19 @@ bool EnsureResourceSrvLocked(
 
 	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-	srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+	srvDesc.Format = format;
 	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	srvDesc.Buffer.FirstElement = 0;
 	srvDesc.Buffer.NumElements = static_cast<UINT>(
 		(std::min)(resource->byteWidth / elementStride, static_cast<UINT64>(UINT_MAX)));
-	srvDesc.Buffer.StructureByteStride = elementStride;
+	srvDesc.Buffer.StructureByteStride = format == DXGI_FORMAT_UNKNOWN ? elementStride : 0;
 	srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
 
 	resource->srvCpu = heap->GetCPUDescriptorHandleForHeapStart();
 	device->CreateShaderResourceView(srvBacking, &srvDesc, resource->srvCpu);
 	resource->srvHeap = heap;
 	resource->srvStride = elementStride;
+	resource->srvFormat = format;
 	resource->srvByteWidth = srvByteWidth;
 	return true;
 }
@@ -644,7 +547,7 @@ bool FindReplacementResourceNameForVlrLocked(
 		resourceName->clear();
 	for (const std::wstring &name : gVlrResourceCandidates) {
 		auto configIt = gModResources.find(name);
-		if (configIt == gModResources.end())
+		if (configIt == gModResources.end() || configIt->second.recordingComputeResource)
 			continue;
 		const Bunny::ResourceConfig &config = configIt->second;
 		if (config.hasStride && vlr.overrideByteStride &&

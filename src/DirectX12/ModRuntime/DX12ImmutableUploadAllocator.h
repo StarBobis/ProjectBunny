@@ -40,26 +40,31 @@ public:
     }
 
     bool Allocate(ID3D12Device *device, const void *bytes, UINT byteCount,
-        ID3D12Resource **resource, D3D12_GPU_VIRTUAL_ADDRESS *gpuAddress)
+        ID3D12Resource **resource, D3D12_GPU_VIRTUAL_ADDRESS *gpuAddress,
+        UINT alignment = Alignment, UINT64 preferredPageSize = PageBytes)
     {
         if (!resource || !gpuAddress)
             return false;
         *resource = nullptr;
         *gpuAddress = 0;
-        if (!device || !bytes || !byteCount)
+        if (!device || !bytes || !byteCount || !alignment)
             return false;
-        const UINT64 allocationBytes =
-            (static_cast<UINT64>(byteCount) + Alignment - 1) & ~(Alignment - 1);
-        if (device != mDevice || allocationBytes > mCapacity - mUsed) {
-            if (!CreatePage(device, (std::max)(PageBytes, allocationBytes)))
+        const auto align = [alignment](UINT64 bytes) {
+            return (bytes + alignment - 1) / alignment * alignment;
+        };
+        UINT64 offset = align(mUsed);
+        const UINT64 allocationBytes = align(byteCount);
+        if (device != mDevice || offset > mCapacity || allocationBytes > mCapacity - offset) {
+            if (!CreatePage(device, (std::max)(preferredPageSize, allocationBytes)))
                 return false;
+            offset = 0;
         }
 
-        std::memcpy(mMapped + mUsed, bytes, byteCount);
-        *gpuAddress = mGpuStart + mUsed;
+        std::memcpy(mMapped + offset, bytes, byteCount);
+        *gpuAddress = mGpuStart + offset;
         mResource->AddRef();
         *resource = mResource;
-        mUsed += allocationBytes;
+        mUsed = offset + allocationBytes;
         return true;
     }
 

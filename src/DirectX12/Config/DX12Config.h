@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -549,6 +550,13 @@ inline bool IsAutomaticDraw(CommandListActionKind kind)
 		kind == CommandListActionKind::DrawIndexedInstancedAuto;
 }
 
+class PreparedResourceReference
+{
+public:
+	std::wstring normalizedName;
+	std::wstring target;
+};
+
 class CommandListAction
 {
 public:
@@ -562,6 +570,8 @@ public:
 	std::wstring iniNamespace;
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
+	bool preserveSrvOnNull = false;
+	std::shared_ptr<const PreparedResourceReference> preparedResourceReference;
 	// Literal arguments stay in args. Only script-valued operands need VM work at draw time.
 	std::vector<std::pair<uint32_t, std::wstring>> drawExpressions;
 };
@@ -623,6 +633,13 @@ static bool StartsWithI(const std::wstring &value, const wchar_t *prefix)
 static bool EqualsI(const std::wstring &value, const wchar_t *text)
 {
 	return MigotoIniCommandListUtils::EqualsI(value, text);
+}
+
+static bool HasUnlessNullSuffix(const std::wstring &value)
+{
+	constexpr std::wstring_view suffix = L" unless_null";
+	return value.size() > suffix.size() &&
+		_wcsicmp(value.c_str() + value.size() - suffix.size(), suffix.data()) == 0;
 }
 
 	static bool IsExplicitCommandListSection(const std::wstring &section)
@@ -699,7 +716,12 @@ static bool IsShaderConstantKey(const std::wstring &value)
 
 static bool IsRenderStateKey(const std::wstring &value)
 {
-	return MigotoIniCommandListUtils::IsRenderStateKey(value);
+	return MigotoIniCommandListUtils::IsRenderStateKey(value) || value == L"od" ||
+		value == L"compute_ini_params" ||
+		value == L"scope" || value == L"alpha" || value == L"front" || value == L"fill" ||
+		value == L"sample_mask" || value == L"depth_enable" || value == L"depth_write_mask" ||
+		value == L"depth_func" || value == L"depth_clip_enable" || value == L"stencil_enable" ||
+		value.starts_with(L"blend_factor[");
 }
 
 static void AppendRunList(const std::wstring &value, std::vector<std::wstring> *lists);
@@ -780,8 +802,14 @@ inline std::wstring MigotoCommandListParserText::ResolveCommandListReference(
 	if (ref.empty())
 		return L"";
 
-	if (MigotoCommandListParserText::IsExplicitCommandListSection(ref))
+	if (MigotoCommandListParserText::IsExplicitCommandListSection(ref)) {
+		if (const wchar_t *prefix = IniDocumentText::MigotoSectionPrefix(ref)) {
+			const size_t length = wcslen(prefix);
+			if (ref.size() > length && ref[length] == L'\\')
+				return ref;
+		}
 		return IniDocumentText::MakeNamespacedSectionName(ref, iniNamespace);
+	}
 	return IniDocumentText::ResolveNamespacedSectionReference(ref, L"CommandList", iniNamespace);
 }
 
@@ -792,6 +820,8 @@ inline std::wstring MigotoCommandListParserText::ResolveResourceReference(
 	// the bare name, and the prefix is re-applied for the runtime throat
 	// (which strips it again before the loaded-resource lookup).
 	const std::wstring trimmed = IniDocumentText::Trim(value);
+	if (!_wcsicmp(trimmed.c_str(), L"null"))
+		return L"null";
 	if (trimmed.size() > 4 &&
 	    IniDocumentText::ToLower(trimmed.substr(0, 4)) == L"ref ") {
 		return L"ref " + IniDocumentText::ResolveNamespacedSectionReference(
@@ -1025,6 +1055,12 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		}
 		action->target = target;
 		action->resource = value;
+		if (target.kind == CommandListTargetKind::ShaderResource &&
+			(target.stage == CommandListShaderStage::Pixel || target.stage == CommandListShaderStage::Vertex) &&
+			MigotoCommandListParserText::HasUnlessNullSuffix(value)) {
+			action->preserveSrvOnNull = true;
+			action->resource = IniDocumentText::Trim(value.substr(0, value.size() - std::wstring_view(L" unless_null").size()));
+		}
 		return !action->resource.empty();
 	}
 	return false;
@@ -1085,11 +1121,25 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	         action->kind == CommandListActionKind::SetUnorderedAccessView ||
 	         action->kind == CommandListActionKind::SetThisResource)
 		action->resource = MigotoCommandListParserText::ResolveResourceReference(action->resource, iniNamespace);
-	else if (action->kind == CommandListActionKind::ResourceAssignment)
+	else if (action->kind == CommandListActionKind::ResourceAssignment) {
 		// The assignment key is itself a resource name (or an absolute
 		// namespaced one); resolve it so the registration and the lookup
 		// side agree on the exact string.
 		action->resource = MigotoCommandListParserText::ResolveResourceReference(action->resource, iniNamespace);
+		const auto value = IniDocumentText::Trim(action->value);
+		std::wstring target;
+		if (_wcsicmp(value.c_str(), L"null")) {
+			if (!MigotoIniCommandListUtils::StartsWithI(value, L"ref "))
+				return;
+			target = IniDocumentText::Trim(value.substr(4));
+			if (!MigotoIniCommandListUtils::StartsWithI(target, L"Resource"))
+				return;
+			target = MigotoCommandListParserText::ResolveResourceReference(target, iniNamespace);
+		}
+		action->preparedResourceReference = std::make_shared<const PreparedResourceReference>(
+			PreparedResourceReference{IniDocumentText::ToLower(IniDocumentText::Trim(action->resource)),
+				std::move(target)});
+	}
 }
 
 inline void MigotoCommandListParser::PreserveResourceAssignmentName(
@@ -1327,6 +1377,9 @@ public:
 	bool hasCsHash = false;
 	std::map<uint32_t, uint32_t> preSkinMatchCsSrvHashes;
 	std::map<uint32_t, std::wstring> preSkinCsSrvResources;
+	bool nativePaletteDrawCapture = false;
+	uint32_t nativePaletteSrvSlot = 2;
+	uint32_t nativePaletteSrvSpace = 0;
 	// Draw-call texture slot replacement (ps-tN/vs-tN/this=).
 	std::map<uint32_t, std::wstring> drawPsSrvResources;
 	std::map<uint32_t, std::wstring> drawVsSrvResources;
@@ -1755,6 +1808,19 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				}
 				continue;
 			}
+			if (key == L"cs_palette_capture_draw") {
+				uint32_t value = 0;
+				config.nativePaletteDrawCapture = MigotoTextureOverrideParserText::ParseUInt(entry.value, &value) && value == 1;
+				continue;
+			}
+			if (key == L"cs_palette_srv_slot") {
+				MigotoTextureOverrideParserText::ParseUInt(entry.value, &config.nativePaletteSrvSlot);
+				continue;
+			}
+			if (key == L"cs_palette_srv_space") {
+				MigotoTextureOverrideParserText::ParseUInt(entry.value, &config.nativePaletteSrvSpace);
+				continue;
+			}
 
 			uint32_t srvIndex = 0;
 			if (MigotoTextureOverrideParserText::ParseSrvIndexedKey(key, L"match_cs_t", L"_hash", &srvIndex)) {
@@ -1785,7 +1851,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 
 			// Draw-call texture slot replacement: ps-tN / vs-tN / this=
 			if (MigotoTextureOverrideParserText::ParseSrvIndexedKey(key, L"ps-t", L"", &srvIndex)) {
-				if (branchDepth == 0) {
+				if (branchDepth == 0 && !MigotoCommandListParserText::HasUnlessNullSuffix(IniDocumentText::Trim(entry.value))) {
 					// Top-level binding: unconditional, keep the static fast
 					// path (applied without VM involvement).
 					config.drawPsSrvResources[srvIndex] =
@@ -1801,7 +1867,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 
 			if (MigotoTextureOverrideParserText::ParseSrvIndexedKey(key, L"vs-t", L"", &srvIndex)) {
-				if (branchDepth == 0) {
+				if (branchDepth == 0 && !MigotoCommandListParserText::HasUnlessNullSuffix(IniDocumentText::Trim(entry.value))) {
 					config.drawVsSrvResources[srvIndex] =
 						MigotoTextureOverrideParserText::ResolveResourceReference(IniDocumentText::Trim(entry.value), entry.iniNamespace);
 				} else {
@@ -1909,9 +1975,12 @@ public:
 	uint32_t stride = 0;
 	uint32_t arraySize = 0;
 	uint32_t byteWidth = 0;
+	uint32_t textureWidth = 0;
+	uint32_t textureHeight = 0;
 	bool hasStride = false;
 	bool hasArraySize = false;
 	bool hasByteWidth = false;
+	bool recordingComputeResource = false;
 };
 
 using ResourceMap = std::unordered_map<std::wstring, ResourceConfig>;
@@ -1985,6 +2054,8 @@ inline void MigotoResourceParser::ParseSections(const IniDocument &ini, Resource
 				config.format = IniDocumentText::Trim(entry.value);
 			} else if (key == L"data") {
 				config.data = IniDocumentText::Trim(entry.value);
+			} else if (key == L"compute_scope") {
+				config.recordingComputeResource = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value)) == L"recording";
 			} else if (key == L"stride") {
 				uint32_t value = 0;
 				if (MigotoResourceParserText::ParseUInt(entry.value, &value)) {
@@ -2002,7 +2073,11 @@ inline void MigotoResourceParser::ParseSections(const IniDocument &ini, Resource
 				if (MigotoResourceParserText::ParseUInt(entry.value, &value)) {
 					config.byteWidth = value;
 					config.hasByteWidth = true;
+					if (key == L"width")
+						config.textureWidth = value;
 				}
+			} else if (key == L"height") {
+				MigotoResourceParserText::ParseUInt(entry.value, &config.textureHeight);
 			}
 		}
 

@@ -15,6 +15,12 @@ DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format)
 		return DXGI_FORMAT_R16_UINT;
 	if (value == L"r32_uint")
 		return DXGI_FORMAT_R32_UINT;
+	if (value == L"r32_float")
+		return DXGI_FORMAT_R32_FLOAT;
+	if (value == L"r32g32b32a32_float")
+		return DXGI_FORMAT_R32G32B32A32_FLOAT;
+	if (value == L"r32g32b32a32_uint")
+		return DXGI_FORMAT_R32G32B32A32_UINT;
 
 	wchar_t *end = nullptr;
 	unsigned long numeric = wcstoul(value.c_str(), &end, 10);
@@ -65,7 +71,7 @@ uint64_t GetPreSkinCsHash(const Bunny::TextureOverrideConfig &config)
 bool IsComputePreSkinTextureOverride(const Bunny::TextureOverrideConfig &config)
 {
 	return config.hasCsHash && !config.preSkinMatchCsSrvHashes.empty() &&
-		!config.preSkinCsSrvResources.empty();
+		(!config.preSkinCsSrvResources.empty() || config.nativePaletteDrawCapture);
 }
 
 
@@ -797,10 +803,22 @@ bool ShaderRegexesHaveTextureOverrideTrigger(
 
 
 bool ShaderRegexesHaveExecutableNoPatternGroup(
-	const Bunny::ShaderRegexMap &shaderRegexes)
+	const Bunny::ShaderRegexMap &shaderRegexes, bool hasTextureOverrides)
 {
 	for (const auto &item : shaderRegexes) {
-		if (!item.second.hasPattern)
+		const auto &group = item.second;
+		if (group.hasPattern)
+			continue;
+		if (group.handlingSkip || !group.commandLists.pre.empty() ||
+			!group.commandLists.main.empty() || !group.commandLists.post.empty())
+			return true;
+		// A lone CheckTextureOverride has no target until a reload adds
+		// texture overrides. Preserve other actions and linked commands.
+		if (std::any_of(group.actions.begin(), group.actions.end(),
+				[hasTextureOverrides](const Bunny::CommandListAction &action) {
+					return hasTextureOverrides ||
+						action.kind != Bunny::CommandListActionKind::CheckTextureOverride;
+				}))
 			return true;
 	}
 	return false;
@@ -1028,6 +1046,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::SetVertexBuffer:
 		case Bunny::CommandListActionKind::SetShaderResource:
 		case Bunny::CommandListActionKind::SetThisResource:
+		case Bunny::CommandListActionKind::ResourceAssignment:
 		case Bunny::CommandListActionKind::SetConstantBuffer:
 		case Bunny::CommandListActionKind::SetUnorderedAccessView:
 		case Bunny::CommandListActionKind::Dispatch:
@@ -1129,6 +1148,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::SetVertexBuffer:
 	case Bunny::CommandListActionKind::SetShaderResource:
 	case Bunny::CommandListActionKind::SetThisResource:
+	case Bunny::CommandListActionKind::ResourceAssignment:
 	case Bunny::CommandListActionKind::SetConstantBuffer:
 	case Bunny::CommandListActionKind::SetUnorderedAccessView:
 	case Bunny::CommandListActionKind::Draw:
@@ -1366,6 +1386,12 @@ bool DX12ModRuntimeLoad(
 	Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides);
 	Bunny::MigotoShaderRegexParser::ParseSections(iniLoad.document, &shaderRegexes, iniLoad.warnings);
 	Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides);
+	const bool nativePaletteTracking = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
+		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
+			return config.nativePaletteDrawCapture &&
+				IsComputePreSkinTextureOverride(config);
+		});
+	});
 	Bunny::MigotoResourceParser::ParseSections(iniLoad.document, &resources);
 	Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists);
 	const auto settings = Bunny::DX12ConstantsVmUtils::Initialize(commandLists, iniLoad.userConfigPath,
@@ -1461,7 +1487,7 @@ bool DX12ModRuntimeLoad(
 	bool hasDrawSrvTextureReplacementOverrides =
 		TextureOverridesHaveDrawSrvReplacement(textureOverrides);
 	bool hasExecutableShaderRegexes =
-		ShaderRegexesHaveExecutableNoPatternGroup(shaderRegexes);
+		ShaderRegexesHaveExecutableNoPatternGroup(shaderRegexes, !textureOverrides.empty());
 	bool hasShaderIaTextureOverrideTriggers =
 		!textureOverrides.empty() &&
 		(ShaderOverridesHaveIaTextureOverrideTrigger(shaderOverrides, commandLists) ||
@@ -1472,6 +1498,8 @@ bool DX12ModRuntimeLoad(
 		hasShaderTriggeredTextureOverrides &&
 		(ShaderOverridesHaveDescriptorTextureOverrideTrigger(shaderOverrides, commandLists) ||
 		 ShaderRegexesHaveDescriptorTextureOverrideTrigger(shaderRegexes, commandLists));
+	const bool hasCustomCompute = std::any_of(customShaderElements.begin(), customShaderElements.end(),
+		[](const auto &entry) { return entry.second.IsComputeOnly(); });
 	BuildDx12RuntimeEffectIndexes(
 		textureOverrides, commandLists,
 		&commandListRuntimeEffect,
@@ -1667,6 +1695,7 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(
 		&gHasShaderDescriptorTextureOverrideTriggers,
 		hasShaderDescriptorTextureOverrideTriggers ? 1 : 0);
+	InterlockedExchange(&gHasCustomCompute, hasCustomCompute ? 1 : 0);
 	InterlockedExchange(
 		&gHasDrawSrvTextureReplacementOverrides,
 		hasDrawSrvTextureReplacementOverrides ? 1 : 0);
@@ -1676,6 +1705,9 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(&gHasPresentRuntimeEffect, presentRuntimeEffect ? 1 : 0);
 	gLoaded = true;
 	++gReloadGeneration;
+	const bool callerOutputTracking = std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
+		[](const auto &entry) { return entry.second.callerGraphics && entry.second.hasOutputAssignment; });
+	gDX12CallerOutputGeneration.store(callerOutputTracking ? gReloadGeneration : 0, std::memory_order_release);
 	DX12HuntingHotkeys::Instance().Install(std::move(huntingKeys), DX12HuntingHotkeys::KeyDown, controllerReader, gReloadGeneration);
 	InterlockedExchange64(
 		reinterpret_cast<volatile LONG64*>(&gShaderOverrideNegativeCacheGeneration),
@@ -1707,8 +1739,16 @@ bool DX12ModRuntimeLoad(
 		item.second.skipGeneration = 0;
 	}
 	ReleaseSRWLockExclusive(&gModLock);
-	DX12HuntApplyConfiguration(configuredHunting);
+	bool mcpEnabled = false;
+	iniLoad.document.GetBool(L"System", L"mcp_enabled", &mcpEnabled);
+	DX12Mcp::Configure(mcpEnabled);
+	DX12DiagLog::SetDebugEnabled(migoto::ReadIniLogVerbosity(configPath) == migoto::LogVerbosity::DEBUG);
+	DX12McpMonitor::Emit(DX12McpMonitor::Kind::Info, "mod_config_loaded");
+	int bufferHashLifetime = -1;
+	iniLoad.document.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &bufferHashLifetime);
+	DX12HuntApplyConfiguration(configuredHunting, bufferHashLifetime);
 	ClearPreSkinRuntimeState();
+	DX12ConfigureNativePaletteTracking(nativePaletteTracking);
 
 	DX12_LOG("DX12ModRuntime",
 		"\"status\":\"loaded\",\"path\":\"%S\",\"iniFiles\":%zu,\"errors\":%zu,\"warnings\":%zu,\"shaderOverrides\":%zu,\"shaderRegexes\":%zu,\"textureOverrides\":%zu,\"resources\":%zu,\"commandLists\":%zu,\"activeShaderOverrides\":%s,\"activeTextureOverrides\":%s,\"shaderTriggeredTextureOverrides\":%s,\"descriptorTextureOverrideTriggers\":%s,\"preSkinCandidates\":%s,\"preSkinProbeEnabled\":%s,\"presentRuntimeEffect\":%s,\"shaderFixes\":\"%S\",\"generation\":%llu",
@@ -2011,6 +2051,7 @@ bool AppendActionToCompiledPlan(
 		op.kind = DX12CompiledCommandListPlan::Op::Kind::SetShaderResource;
 		op.target = action.target;
 		op.resource = action.resource;
+		op.preserveSrvOnNull = action.preserveSrvOnNull;
 		plan->ops.push_back(std::move(op));
 		return true;
 	}
@@ -2299,6 +2340,47 @@ void BuildDx12CompiledCommandListPlans(
 }
 
 
+DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
+	const std::vector<Bunny::CommandListAction> &actions)
+{
+	DX12InterpretedTextureActionsPlan plan;
+	plan.hasDescriptorChecks = std::any_of(actions.begin(), actions.end(), [](const auto &action) {
+		return action.kind == Bunny::CommandListActionKind::CheckTextureOverride &&
+			(action.target.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
+			 action.target.kind == Bunny::CommandListTargetKind::ShaderResource ||
+			 action.target.kind == Bunny::CommandListTargetKind::UnorderedAccessView);
+	});
+	std::vector<size_t> branches;
+	for (size_t index = 0; index < actions.size(); ++index) {
+		const auto &action = actions[index];
+		if (action.kind != Bunny::CommandListActionKind::ControlFlow)
+			continue;
+		const std::wstring line = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(
+			action.rawLine.empty() ? action.key : action.rawLine));
+		if (line.starts_with(L"if ")) {
+			if (plan.inactiveBranchTargets.empty())
+				plan.inactiveBranchTargets.resize(actions.size());
+			branches.push_back(index);
+			continue;
+		}
+		const bool end = line == L"endif";
+		if (branches.empty() || (!end && line != L"else" &&
+				!line.starts_with(L"elif ") && !line.starts_with(L"else if "))) {
+			plan.inactiveBranchTargets.clear();
+			return plan;
+		}
+		plan.inactiveBranchTargets[branches.back()] = index;
+		if (end)
+			branches.pop_back();
+		else
+			branches.back() = index;
+	}
+	if (!branches.empty())
+		plan.inactiveBranchTargets.clear();
+	return plan;
+}
+
+
 void BuildDx12CompiledTextureOverridePlans(
 	const Bunny::TextureOverrideMap &textureOverrides,
 	const std::unordered_map<std::wstring, uint32_t> &textureOverrideSectionIds,
@@ -2319,6 +2401,7 @@ void BuildDx12CompiledTextureOverridePlans(
 
 			DX12CompiledTextureOverridePlan plan;
 			plan.hash = config.hash;
+			plan.sectionId = sectionIdIt->second;
 			plan.drawSrvResources.reserve(
 				config.drawPsSrvResources.size() +
 				config.drawVsSrvResources.size());
@@ -2406,6 +2489,11 @@ void BuildDx12CompiledTextureOverridePlans(
 				}
 			}
 
+			if (plan.hasUnsupportedCommandActions && !config.actions.empty()) {
+				plan.interpretedActions = BuildDx12InterpretedTextureActionsPlan(config.actions);
+				DX12_LOG("DX12DrawModSection", "\"sectionId\":%u,\"section\":\"%S\",\"actions\":%zu",
+					plan.sectionId, config.section.c_str(), config.actions.size());
+			}
 			(*compiledPlans)[sectionIdIt->second] = std::move(plan);
 		}
 	}
