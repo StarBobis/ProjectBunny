@@ -1,0 +1,107 @@
+# DX12 MCP 自动化与资源追踪
+
+DX12 MCP 可以从本机控制 ProjectBunny 的快捷键，读取运行时状态和命令列表，提取抓帧产物，以及关联 draw、dispatch、GPU 拷贝与 CPU 上传。日志监控可以在游戏启动前开启。
+
+## 连接
+
+在 DX12 的 `d3dx.ini` 中设置以下项目并启动游戏。Hunting 需要在配置中允许，才能按快捷键进入 Hunting 或启动 F8。
+
+```ini
+[System]
+mcp_enabled = 1
+
+[Hunting]
+hunting = 2
+```
+
+使用 Windows 和 64 位 Python 3.9 或更新版本。`dx12-mcp.py`、`dx12_minidump.py`、`dx11-mcp.py` 和 `dx11_mcp_monitor.py` 放在同一目录。客户端配置使用仓库中的实际路径。
+
+```json
+{
+  "mcpServers": {
+    "projectbunny-dx12": {
+      "command": "python",
+      "args": ["E:/代码/ProjectBunny-main/scripts/dx12-mcp.py", "stdio"]
+    }
+  }
+}
+```
+
+`dx12_discover` 列出能接收运行时命令的进程。多个实例同时运行时，传入发现结果中的 `target_id`。控制命令在主交换链 Present 时执行。同一 Windows 账户可以连接。即使游戏停在后台，MCP 也可以调用已经启用的快捷键和抓帧。物理按键仍按 `check_foreground_window` 检查游戏窗口。
+
+## 快捷键、命令列表和抓取
+
+| 要做的事 | MCP 工具 |
+| --- | --- |
+| 查询或调用内置键、Mod 键和 cycle 的 back 键 | `dx12_hotkeys`、`dx12_hotkey` |
+| 重载配置与刷新运行时状态 | `dx12_reload` 或 `dx12_hotkey(action="reload_config")` |
+| 查询 Hunting 或性能 HUD | `dx12_hunting`、`dx12_profiling` |
+| 读取名字空间中的命令列表和命令原文 | `dx12_command_lists`、`dx12_command_list` |
+| 抓取一帧并筛选绘制、计算和资源 | `dx12_capture`、`dx12_capture_status`、`dx12_calls`、`dx12_bindings` |
+| 读取或另存导出的 buffer、DDS 和其他 F8 文件 | `dx12_capture_bytes`、`dx12_capture_save`、`dx12_frame_analysis_files`、`dx12_frame_analysis_read` |
+| 读取 Mod 资源及其已缓存字节 | `dx12_custom_buffers`、`dx12_custom_buffer` |
+| 导出和读取 DXIL/DXBC | `dx12_hotkey(action="F9")`、`dx12_shaders`、`dx12_shader` |
+
+Mod 键可以用 `tap`、`press` 和 `release`。对 Hold 键使用一对 press/release。`trigger` 是返回列表内从 0 开始的触发项索引，`reverse: true` 表示 cycle back。MCP 直接投递动作边沿，条件、变量过渡与命令列表仍使用当前运行时逻辑。物理输入的按下与释放延时用于本机轮询。清空用户设置需要显式传 `confirm_wipe: true`。
+
+`dx12_capture` 使用原生 F8 抓取整帧。结束后可按 `call_index`、draw/dispatch ID、hash、资源类型和槽位筛选。绑定里的 `artifact` 是可交给读取工具的相对路径，`file` 保留原始 manifest 文件名。提取 draw 对应的字节范围时，以 manifest 中的 file/view/draw 字段为准。原生 F8 会报告未导出或失败的绑定。`dx12_custom_buffer` 读取已有内容缓存，只有 F8 负责这条工作流里的 GPU readback。`dx12_capture_cancel` 可取消正在等帧的抓取，GPU 导出阶段会按原生 F8 流程完成。
+
+## 定点 GPU 采集
+
+`dx12_live_capture` 在下一次匹配的应用 draw、draw_indexed 或 dispatch 周围录制 GPU 复制。可以选择 IB、VB、CBV、SRV 或 UAV，指定槽位/寄存器、space、字节范围，以及 before、after 或 both。也可以用着色器 hash、命令列表地址、元素数量和匹配序号缩小范围。对于 DrawIndexed 的 IB，`indexed_range: true` 先缩到本次 draw 消耗的索引范围。
+
+`dx12_gpu_readback` 按目前仍存活的 buffer GPU 虚拟地址，在主 direct 队列上提交独立的复制列表。可以使用实时抓取返回的 `gpu_address`，或 F8 绑定中实际需要的 GPU 地址。请在读取前完成其他队列对同一资源的写入。两个入口都通过 `dx12_live_capture_status` 等待 GPU fence，再用 `dx12_live_capture_bytes` 分页取回字节。
+
+`dx12_texture_dhash` 按匹配调用的 SRV 寄存器和 space 采集 Texture2D 输入的一个 mip。复制后的纹理交给隔离的 WARP 设备执行 DX11 的 dHash 着色器。支持规格化采样和 sRGB 视图，结果为 64 位十六进制。`mip_min` 默认 256，设为 0 时取视图的首个 mip。
+
+额外的绑定跟踪和复制只在请求有效时启用。每个进程同时接收一个定点任务。新任务会替换已结束的结果，请先读完字节。工具会报告资源状态未观测、列表在采集开始前已开始录制、帧数超时，以及渲染通道、受保护资源或 predication 等复制限制。实时前后快照包围应用调用，启用 Mod 时可能涵盖该调用内部的 Mod 命令。
+
+## 提交顺序与帧时间线
+
+使用 `dx12_capture(metadata_only=true)` 可以采集帧时间线和绑定，不执行 F8 的资源文件读回。需要资源内容时再选择定点缓冲区读回或原生 F8 文件抓取。
+
+`dx12_frame_timeline` 读取 F8 中的 draw/dispatch 顺序、命令列表、PSO、着色器、资源与输出绑定，并统计各阶段着色器关联的调用次数。`dx12_bindings(call_index=...)` 可分页查看某次调用的全部已记录绑定。`dx12_command_list_execution` 用 resource_trace 的 submit 事件号读取该次提交中的录制步骤，包括 GPU 拷贝、资源转换、PSO 和输出设置。
+
+这些记录可以重建已观测的提交和调用顺序。实际着色器线程数还取决于图元、渲染覆盖范围和 GPU 执行，游戏对象名和引擎渲染层需要生产端标记。完整 GPU 重放需要另行保存资源初始内容、完整状态与同步依赖。
+
+## 从绘制追踪上传
+
+1. 用 `dx12_resource_trace` 开启观察窗口。预留前置帧以覆盖上传和录制阶段。
+2. 窗口内用 `dx12_capture` 抓取目标帧，等 F8 完成。
+3. 结束记录后，从 `dx12_calls` 取得 `call_index`，调用 `dx12_resource_trace_chain`。有多个匹配时，用 `dx12_resource_trace_list` 的 submit 引用选定具体 event。
+4. 用 `dx12_resource_trace_event` 检查单个证据。启用了 `samples` 且事件包含样本时，使用 `dx12_resource_trace_bytes` 读取 CPU 字节。
+
+命令列表的录制事件和每次提交的回放记录分别保留。GPU 拷贝会保存源、目标与已知字节范围。创建、Map、Unmap、WriteToSubresource 和销毁事件保留 CPU 线程与 QPC，`stacks` 可记录原生调用栈地址。GPU 计算生产者根据 F8 的 UAV 绑定和录制事件关联。跨队列路径返回观测到的 Signal/Wait 候选，用于判断先后关系。
+
+对于首个 Present 前发生的资源创建与上传，可在 [System] 下设置 `mcp_trace_startup_frames`（1 至 300）并重启。记录会受采集窗口、事件容量和采样上限约束。持续映射内存的普通 CPU 写入、采集开始前的调用、未通过包装接口的操作和引擎内部排队需要相应的生产者观测点。UAV 绑定记录表明资源可写，着色器实际写入的精确字节范围需要额外证据。
+
+## 按需追踪提交与唤醒
+
+TIMING 构建中，调用 `dx12_submit_wake_trace` 按 Windows 线程名采集，默认观察 `SRPSubmitThread` 四秒。探针在采集期间标记目标线程的单对象等待、同一进程内对相同句柄执行的 `SetEvent` 和 `ReleaseSemaphore`、原始 `ExecuteCommandLists`、队列 `Signal`／`Wait` 调用和 Present 后的帧序号。默认不记录这些事件。达到时限或容量后会停止，也可调用 `dx12_submit_wake_stop` 提前停止。
+
+用 `dx12_submit_wake_status` 读取采集状态、等待对象类型及 QPC 频率，再用 `dx12_submit_wake_events` 按 `trace_id` 和 `next_offset` 分页读取。等待和发信号端都提供线程名和原生调用栈的模块偏移。比较同句柄和 QPC 可缩小唤醒来源，句柄别名、其他进程或内核发信号需另有证据。队列 `Wait` 的开始和结束时间表示 CPU 调用边界。
+
+开启 `cpu_stages` 时，每次提交附带同一个 CPU 线程自上次提交以来的阶段调用次数和 QPC 累计时间，覆盖描述符、屏障、资源拷贝、PSO 和命令录制。窗口内第一次提交只覆盖探针启动后的部分。`queue_type` 使用 D3D12 队列类型枚举，可按 Fence 地址和值关联 Direct、Compute 和 Copy 队列。CPU 阶段记录关闭时，发出或返回队列命令的时间仍可用于查看提交顺序。
+
+开启 `descriptor_details` 可对部分 `CopyDescriptors` 和 `CreateConstantBufferView` 调用采样，查看解析堆、比对版本、写槽、物理镜像和发布版本的耗时。报告 `CopyDetail.Sample` 或 `CbvDetail.Sample` 的次数用于归一化。物理镜像准备阶段可包含提前刷出的驱动调用，因此镜像相关的子阶段有重叠。
+
+指定 `worker`（例如 `UnityGfxDeviceWorker`）会在采集期间从本进程的指定线程抽取指令地址，并记录抓取寄存器时暂停线程的 QPC 区间。用 `dx12_submit_worker_samples` 读取模块偏移和采样时所在的 CPU 阶段。采样点用于定位代码和等待栈，函数耗时由阶段计时提供。
+
+TIMING 版默认保留帧时间，显示性能 HUD 时会记录 API 明细。需要在 HUD 关闭时采集这些明细，可调用 `dx12_timing_background`，或在 `[System]` 下设置 `timing_background = 1`。
+
+## 启动、卡死和闪退日志
+
+先调用 `dx12_monitor_start`，也可在桥参数中加入 `--monitor-exe 游戏.exe --monitor-level debug`。支持 `warning`、`info` 和 `debug`。`debug` 最详细，请用 TIMING 构建采集渲染、同步和崩溃诊断。加载、帧进度、失败和保留的日志由独立共享内存提供，游戏停止 Present 或退出后仍可用 `dx12_monitor_poll` 分页读取。以返回的 `next_seq` 接着读，并查看 `transport_dropped` 与 `history_lost`。
+
+在 TIMING 构建中，逐绘制重放、资源别名、贴图查找明细和匹配 Fence 或帧延迟对象的等待调用栈按需记录。用 `debug` 启动 MCP 监控即可在当前进程开启，也可在 `[Logging]` 设置 `log_level = debug` 并重载。等待耗时、贴图首次加载和失败仍有独立日志。
+
+`dx12_log_tail` 可读取监控到的实例的 `d3d12_log.txt` 或时间戳崩溃报告。异常处理器能运行时，TIMING 版将记录异常、线程、堆栈和 breadcrumbs。进程被强制结束时，监控保留结束前收到的内容及可取得的退出码。
+
+## 读取崩溃转储
+
+`dx12_crash_dumps` 列出 DX12 生成的转储，`dx12_crash_dump_state` 读取异常码、故障地址、模块偏移、寄存器和线程堆栈范围。缺省读取最新转储，也可以传入 `name` 选择历史文件。用 `thread_id` 查看另一个线程。
+
+`dx12_crash_dump_regions` 列出已保存的地址范围。使用 `view=virtual` 可读取转储记录的提交、保留和页保护状态。新生成的转储会包含虚拟内存映射，旧转储也可以读取已有的内存范围。`dx12_crash_dump_read` 按十六进制虚拟地址读取实际保存的字节，返回 `complete` 和 `bytes`，用于确认读取范围是否完整。
+
+以上命令在游戏退出后仍可使用。桥会通过已观测进程定位转储目录，也可以传入 `directory`，或启动桥时设置 `--crash-dir <目录>`。
+

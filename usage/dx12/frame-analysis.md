@@ -33,6 +33,8 @@ F11 循环切换 Off、Overview、Buckets、Counters。F12 冻结或恢复当前
 
 ## 日志
 
+通过 [DX12 MCP 日志监控](./mcp#启动、卡死和闪退日志)，可以在启动前开启采集，并在卡死或退出后读取已收到的诊断记录。
+
 ```powershell
 Get-Content .\d3d12_log.txt -Tail 200
 Select-String -Path .\d3d12_log.txt -Pattern 'failed|unsupported|warning|error' | Select-Object -Last 50
