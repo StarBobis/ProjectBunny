@@ -1,0 +1,374 @@
+"""Run the DX12 MCP bridge against the actual proxy and a WARP workload."""
+
+import argparse
+import base64
+import ctypes
+from ctypes import wintypes
+import json
+from pathlib import Path
+import queue
+import shutil
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+
+
+def require(condition, detail):
+    if not condition:
+        raise AssertionError(detail)
+
+
+class Client:
+    def __init__(self):
+        script = Path(__file__).with_name("dx12-mcp.py")
+        self.process = subprocess.Popen([sys.executable, str(script)], text=True, encoding="utf-8",
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+        self.replies = queue.Queue()
+        self.sequence = 0
+        self.reader = Thread(target=self.read_replies, daemon=True)
+        self.reader.start()
+
+    def read_replies(self):
+        for line in self.process.stdout:
+            self.replies.put(json.loads(line))
+        self.replies.put(None)
+
+    def rpc(self, method, params=None):
+        self.sequence += 1
+        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.sequence, "method": method,
+                                             "params": params or {}}) + "\n")
+        self.process.stdin.flush()
+        reply = self.replies.get(timeout=45)
+        require(reply is not None and reply.get("id") == self.sequence and "result" in reply, reply)
+        return reply["result"]
+
+    def tool(self, tool_name, expect_error=None, **arguments):
+        result = self.rpc("tools/call", {"name": f"dx12_{tool_name}", "arguments": arguments})
+        content = result["content"][0]["text"]
+        if expect_error:
+            require(result.get("isError") and expect_error in content, result)
+            return result
+        require(not result.get("isError"), (tool_name, result))
+        return json.loads(content)
+
+    def close(self):
+        self.process.stdin.close()
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+
+def until(callback, predicate, timeout=15):
+    deadline = time.monotonic() + timeout
+    while True:
+        result = callback()
+        if predicate(result):
+            return result
+        if time.monotonic() >= deadline:
+            raise AssertionError(result)
+        time.sleep(0.15)
+
+
+def abandon_pipe_connection(pid):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                  wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.GetNamedPipeServerProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateFileW(f"\\\\.\\pipe\\ProjectBunny-DX12-{pid}", 0xC0000000, 0, None, 3, 0, None)
+    require(handle != ctypes.c_void_p(-1).value, ctypes.get_last_error())
+    try:
+        server = wintypes.DWORD()
+        require(kernel.GetNamedPipeServerProcessId(handle, ctypes.byref(server)) and server.value == pid, server.value)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def run_submit_wake(client, target, work):
+    client.rpc("initialize", {"protocolVersion": "2025-11-25"})
+    until(lambda: client.tool("discover"), lambda value: target.pid in value["pids"] or target.poll() is not None)
+    require(target.poll() is None, f"workload exited during startup: {target.returncode}")
+
+    def call(tool, **kwargs):
+        return client.tool(tool, pid=target.pid, **kwargs)
+
+    # Leave the connection before the process can accept it. The next client
+    # must still be able to connect once the WARP workload resumes presenting.
+    stalled = work / "stall"
+    stalled.touch()
+    try:
+        time.sleep(0.3)
+        abandon_pipe_connection(target.pid)
+    finally:
+        stalled.unlink()
+
+    initial = call("submit_wake_status")
+    require(initial["state"] == "idle" and initial["events"] == 0, initial)
+    require(not call("timing_background")["background"], "detailed timings default to off")
+    require(call("timing_background", enabled=True)["background"], "enable detailed background timings")
+    require(not call("timing_background", enabled=False)["background"], "disable detailed background timings")
+    call("submit_wake_trace", thread="MissingWakeProbe", expect_error="No current thread")
+    prior = initial["trace_id"]
+    for object_type, signal_api in (("Event", "SetEvent"), ("Semaphore", "ReleaseSemaphore")):
+        thread = "WakeProbe" + object_type
+        cpu_stages = object_type == "Semaphore"
+        armed = call("submit_wake_trace", thread=thread, duration_ms=650, cpu_stages=cpu_stages,
+                     descriptor_details=cpu_stages, worker="WakeProbeProducer" if cpu_stages else "")
+        require(armed["state"] == "running" and armed["trace_id"] > prior, armed)
+        require(armed[f"{signal_api}_install_result"] == 0, armed)
+        status = until(lambda: call("submit_wake_status"), lambda value: value["state"] != "running")
+        require(status["state"] == "complete" and status["object_type"] == object_type, status)
+        trace_id = status["trace_id"]
+        if prior:
+            call("submit_wake_events", trace_id=prior, expect_error="Unknown trace ID")
+        prior = trace_id
+        events = []
+        while len(events) < status["events"]:
+            page = call("submit_wake_events", trace_id=trace_id, offset=len(events))
+            require(page["events"] and page["next_offset"] > len(events), page)
+            events.extend(page["events"])
+        waits = [event for event in events if event["call"] == "WaitForSingleObjectEx" and event["result"] == 0]
+        signals = [event for event in events if event["call"] == signal_api and event["result"] == 1]
+        require(waits and signals, (status, events[:12]))
+        require(all(wait["thread_name"] == thread and wait["object"] == status["handle"] and wait["stack"]
+                    for wait in waits), waits[:4])
+        require(all(signal["thread_name"] == "WakeProbeProducer" and signal["object"] == status["handle"] and
+                    signal["stack"] for signal in signals), signals[:4])
+        require(any(wait["begin_qpc"] <= signal["begin_qpc"] <= wait["end_qpc"]
+                    for wait in waits for signal in signals), (waits[:4], signals[:4]))
+        submits = [event for event in events if event["call"] == "ExecuteCommandLists"]
+        require(any(event["queue_type"] == 0 and event["begin_qpc"] <= event["end_qpc"] for event in submits), status)
+        stages = [sample for event in submits for sample in event.get("cpu_stages", [])]
+        if cpu_stages:
+            require(any(s["stage"] == "CopyBufferRegion" and s["calls"] > 0 and s["ticks"] > 0
+                        for s in stages), (status, stages[:12]))
+            require(any(s["stage"] == "ResetCommandList" and s["calls"] > 0 for s in stages), status)
+            names = {s["stage"] for s in stages if s["calls"]}
+            require({"CopyDetail.HeapResolve", "CbvDetail.Hash", "CbvDetail.VersionProbe"} <= names, names)
+            samples = call("submit_worker_samples", trace_id=trace_id)
+            require(samples["total"] == status["worker_samples"] and any(
+                sample["instruction"] and sample["suspend_ticks"] > 0 for sample in samples["samples"]), samples)
+        else:
+            require(not stages, (status, stages[:12]))
+            require(status["worker_samples"] == 0, status)
+        require(any(event["call"] == "post_present" and event["value"] > 0 for event in events), status)
+        require(call("submit_wake_status")["events"] == len(events), status)
+        print(f"{object_type}: {len(waits)} waits, {len(signals)} matching signal calls, {len(events)} total events")
+
+
+def run(client, target, work):
+    init = client.rpc("initialize", {"protocolVersion": "2025-11-25"})
+    require(init["serverInfo"]["name"] == "projectbunny-dx12", init)
+    names = {item["name"] for item in client.rpc("tools/list")["tools"]}
+    require({"dx12_resource_trace_chain", "dx12_monitor_poll", "dx12_hotkey", "dx12_crash_dump_state"} <= names, names)
+    pid = target.pid
+    def call(tool, **kwargs):
+        return client.tool(tool, pid=pid, **kwargs)
+
+    early = until(lambda: call("monitor_poll"), lambda value: any(
+        entry["kind"] == "module" for entry in value["events"]))
+    require(any(entry["kind"] == "attach" for entry in early["events"]), early)
+    until(lambda: client.tool("discover"), lambda value: pid in value["pids"] or target.poll() is not None)
+    require(target.poll() is None, f"workload exited during startup: {target.returncode}")
+    status = call("status")
+    require(status["present"] > 0, status)
+    startup = until(lambda: call("resource_trace_status"), lambda value: value["state"] == "complete")
+    require(startup["events"] > 0, startup)
+    ids = until(lambda: call("hotkeys"), lambda value: bool(value["mod"].get("items")))
+    key = next(item["id"] for item in ids["mod"]["items"] if "probe" in item["id"].lower())
+    require(call("hotkey", action=key, phase="press")["active"], key)
+    require(not call("hotkey", action=key, phase="release")["active"], key)
+    call("hotkey", action="wipe_user_config", expect_error="confirm_wipe")
+    listed = call("command_lists")
+    name = next(item["name"] for item in listed["items"] if "probe" in item["name"].lower())
+    require(bool(call("command_list", name=name)["actions"]["items"]), name)
+    cfg = work / "d3dx.ini"
+    cfg.write_text(cfg.read_text(encoding="ascii").replace("$probe = 7", "$probe = 11"), encoding="ascii")
+    call("reload")
+    entries = call("command_list", name=name)["actions"]["items"]
+    require(any("11" in item["line"] or "11" in item["value"] for item in entries), entries)
+
+    expected = struct.pack("<12f", -0.6, -0.6, 0, 1, 0, 0.6, 0, 1, 0.6, -0.6, 0, 1)
+
+    def finish(job):
+        result = until(lambda: call("live_capture_status", capture_id=job["capture_id"]),
+                       lambda v: v["state"] in ("ready", "failed", "timeout"), timeout=35)
+        require(result["state"] == "ready", result)
+        return result
+
+    def captured_bytes(job, phase):
+        return base64.b64decode(call("live_capture_bytes", capture_id=job["capture_id"], phase=phase)["bytes_base64"])
+
+    if call("status")["hunting"]:
+        require(not call("hotkey", action="toggle_hunting")["hunting"], "Hunting off")
+    idle_capture = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(idle_capture, "before") == bytes(48), idle_capture)
+    require(captured_bytes(idle_capture, "after") == expected, idle_capture)
+    require(call("hotkey", action="toggle_hunting")["hunting"], "Hunting on")
+    call("hotkey", action="next_pixelshader")
+    hunt = until(lambda: call("hunting"),
+                 lambda value: "PS:1/" in value["text"])
+    require("VS:0/0" in hunt["text"] and "IB:0/0  VB:0/0" in hunt["text"], hunt)
+    call("hotkey", action="done_hunting")
+    call("hotkey", action="F11")
+    until(lambda: call("profiling"), lambda value: value["version"] > 0)
+
+    surrounding = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(surrounding, "before") == bytes(48), surrounding)
+    require(captured_bytes(surrounding, "after") == expected, surrounding)
+    draw_copy = finish(call("live_capture", call="draw", kind="vb", slot=0, length=48))
+    require(captured_bytes(draw_copy, "before") == expected and captured_bytes(draw_copy, "after") == expected,
+            draw_copy)
+    standalone = finish(call("gpu_readback", gpu_address=draw_copy["gpu_address"], length=48))
+    require(captured_bytes(standalone, "after") == expected, standalone)
+    hash_job = finish(call("texture_dhash", call="dispatch", slot=1))
+    require(hash_job["dhash"] == "ffffffffffffffff" and hash_job["mip"] == 0, hash_job)
+
+    call("resource_trace", frames=120, stacks=True)
+    call("capture", kind="VB")
+    done = until(lambda: call("capture_status"), lambda value: value["state"] != "pending")
+    require(done["state"] == "ready" and done["items"], done)
+    row = next(item for item in done["items"] if item.get("file"))
+    files = call("frame_analysis_files", limit=128)
+    require(row["artifact"] in files["items"], (row, files))
+    decoded = base64.b64decode(call("capture_bytes", name=row["file"])["bytes_base64"])
+    require(decoded == expected, (row, decoded.hex()))
+    call("resource_trace_cancel")
+    trace = call("resource_trace_status")
+    require(trace["events"] and not trace["dropped"], trace)
+    events = []
+    while len(events) < trace["events"]:
+        events.extend(call("resource_trace_list", trace_id=trace["trace_id"], offset=len(events))["events"])
+    require({"create", "map", "unmap", "copy_buffer", "dispatch", "draw", "submit"} <= {e["kind"] for e in events}, events[:20])
+    submit = next(e for e in events if e["kind"] == "submit" and
+                  any(r["submission"] == e["event"] and r["kind"] == "draw" for r in events))
+    submitted = call("command_list_execution", trace_id=trace["trace_id"], submission=submit["event"])
+    require({"draw", "dispatch", "render_targets", "transition"} <= {e["kind"] for e in submitted["items"]}, submitted)
+    timeline = call("frame_timeline")
+    require(timeline["items"] and timeline["shader_call_associations"] and
+            any(item["bindings"] for item in timeline["items"]), timeline)
+    draws = call("calls")["items"]
+    dispatch = next(item for item in draws if item["type"] == "call.dispatch")
+    draw = next(item for item in draws if item["type"] == "call.draw")
+    require(draw["vertex_count"] == 3 and dispatch["groups_x"] == 1, (dispatch, draw))
+    chain = call("resource_trace_chain", trace_id=trace["trace_id"], call_index=dispatch["call_index"])
+    require("copy_buffer" in json.dumps(chain) and "unmap" in json.dumps(chain), chain)
+    draw_chain = call("resource_trace_chain", trace_id=trace["trace_id"], call_index=draw["call_index"])
+    require("dispatch" in json.dumps(draw_chain) and "unmap" in json.dumps(draw_chain), draw_chain)
+    # The native F8 directory name has one-second resolution.
+    time.sleep(1.1)
+    call("capture", metadata_only=True)
+    metadata = until(lambda: call("capture_status"), lambda v: v["state"] != "pending")
+    require(metadata["state"] == "ready" and metadata["summary"]["resourceFilesWritten"] == 0, metadata)
+    require(call("frame_timeline")["items"], metadata)
+    outputs = call("bindings", kind="RTV")
+    require(any(row.get("bind") == "output" and row.get("draw_id") and row.get("dim") == "TEXTURE2D"
+                for row in outputs["items"]), outputs)
+    call("hotkey", action="F9")
+    until(lambda: call("status"), lambda v: not v["shader_dump_busy"])
+    shaders = call("shaders")["items"]
+    require(shaders, "F9 produced no shader bytecode")
+    require(base64.b64decode(call("shader", name=shaders[0])["bytes_base64"]).startswith(b"DXBC"), shaders)
+
+    (work / "recreate").touch()
+    until(lambda: (work / "recreated").exists(), bool)
+    require(call("status")["present"] > 0, "Present stopped after rebuilding the swap chain")
+
+    (work / "stall").touch()
+    stalled = until(lambda: call("monitor_poll", limit=128),
+                    lambda v: any(s["state"] == "no_progress" for s in v["sessions"]), timeout=8)
+    require(any(event["kind"] == "debug" for event in stalled["events"]), stalled)
+    require("DX12" in call("log_tail")["text"], "log unavailable during stall")
+    (work / "crash").touch()
+    exited = until(lambda: call("monitor_poll", after_seq=stalled["next_seq"], limit=128),
+                   lambda v: any(s["state"] == "exited" for s in v["sessions"]), timeout=30)
+    require(exited["sessions"][0]["exit_code"] == 0xe0421234, exited["sessions"])
+    seq = stalled["next_seq"]
+    while not any(event["kind"] == "failure" and event.get("detail") == 0xe0421234 for event in exited["events"]):
+        require(exited["next_seq"] > seq, exited)
+        seq = exited["next_seq"]
+        exited = call("monitor_poll", after_seq=seq, limit=128)
+    crash_log = call("log_tail")["text"]
+    require("DX12Crash" in crash_log, "missing crash report")
+    dumps = call("crash_dumps")
+    require(dumps["items"], "missing minidump after WARP workload crash")
+    dump = dumps["items"][0]["name"]
+    state = client.tool("crash_dump_state", directory=str(work), name=dump)
+    require(state["pid"] == pid and state["exception"]["code"] == "0xe0421234", state)
+    require(state["thread_id"] == state["exception"]["thread_id"] and "rsp" in state["registers"], state)
+    ranges = call("crash_dump_regions", name=dump)
+    require(ranges["total"] > 0, ranges)
+    virtual = call("crash_dump_regions", name=dump, view="virtual")
+    require(virtual["total"] > 0 and any(region["state"] for region in virtual["items"]), virtual)
+    stack = call("crash_dump_read", name=dump, address=state["registers"]["rsp"], length=16)
+    require(stack["complete"] and len(base64.b64decode(stack["bytes_base64"])) == 16, stack)
+    absent = call("crash_dump_read", name=dump, address="0x0", length=16)
+    require(not absent["complete"] and absent["bytes"] == 0, absent)
+    call("crash_dump_state", name="../" + dump, expect_error="timestamped DX12 crash dump")
+    report = {"status": "passed", "trace_events": trace["events"], "captured_resource_bytes": len(decoded),
+              "shader_files": len(shaders), "dhash": hash_job["dhash"],
+              "dispatch_before_bytes": surrounding["before_bytes"], "dispatch_after_bytes": surrounding["after_bytes"],
+              "standalone_bytes": standalone["after_bytes"], "exit_code": exited["sessions"][0]["exit_code"],
+              "dump_captured_ranges": ranges["total"], "dump_stack_bytes": stack["bytes"]}
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dll", required=True, type=Path)
+    parser.add_argument("--workload", required=True, type=Path)
+    parser.add_argument("--submit-wake-only", action="store_true")
+    args = parser.parse_args()
+    root = args.dll.resolve().parent
+    client = Client()
+    with TemporaryDirectory(prefix="mcp-live-", dir=root) as directory:
+        work = Path(directory)
+        workload = work / args.workload.name
+        shutil.copyfile(args.dll, work / "d3d12.dll")
+        shutil.copyfile(args.workload, workload)
+        (work / "d3dx.ini").write_text(
+            "[System]\nmcp_enabled = 1\nmcp_trace_startup_frames = 6\ncheck_foreground_window = 1\n[Hunting]\nhunting = 2\n"
+            "[Constants]\nglobal $probe = 0\n[KeyProbe]\nkey = Q\ntype = hold\n$probe = 1\n"
+            "run = CommandListProbe\n[CommandListProbe]\n$probe = 7\n"
+            "[ShaderRegexProbeTrigger]\nshader_model = ps_5_0\nCheckTextureOverride = ib\n", encoding="ascii")
+        if args.submit_wake_only:
+            (work / "submit-wake-test").touch()
+            (work / "d3dx.ini").write_text("[System]\nmcp_enabled = 1\n", encoding="ascii")
+        else:
+            client.tool("monitor_start", target_exe=workload.name, level="debug", stall_ms=2000)
+        with (work / "workload.log").open("w+", encoding="utf-8") as log:
+            target = subprocess.Popen([str(workload)], cwd=work, stdout=log, stderr=log,
+                                      creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                if args.submit_wake_only:
+                    run_submit_wake(client, target, work)
+                    (work / "stop").touch()
+                    require(target.wait(timeout=8) == 0, f"workload failed to stop: {target.returncode}")
+                else:
+                    run(client, target, work)
+            except BaseException:
+                log.seek(0)
+                print(log.read(), file=sys.stderr)
+                proxy_log = work / "d3d12_log.txt"
+                if proxy_log.is_file():
+                    with proxy_log.open("rb") as stream:
+                        stream.seek(max(0, proxy_log.stat().st_size - 256 * 1024))
+                        recent = stream.read().decode("utf-8", "replace").splitlines()
+                        focused = [line for line in recent if any(tag in line for tag in (
+                            "CrashRecord", "CrashStack", "PresentFirst", "CreateDXGIFactory", "DXGISwapChain",
+                            "Bootstrap", "DeviceCreate", "failed"))]
+                        print("\n".join(focused[-80:] + recent[-14:]), file=sys.stderr)
+                raise
+            finally:
+                if target.poll() is None:
+                    target.kill()
+                target.wait(timeout=10)
+                client.close()
+

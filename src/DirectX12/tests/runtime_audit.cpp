@@ -6,6 +6,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"
+#include "ModRuntime/DX12ImmutableUploadAllocator.h"
 #include "Presentation/DX12SwapChainQueues.h"
 #include "tests/IniUnaryMathCases.h"
 #include "tests/IniArithmeticCases.h"
@@ -149,6 +150,8 @@ void TestShaderRegexExclusions()
 	std::vector<std::wstring> warnings;
 	Bunny::MigotoShaderRegexParser::ParseSections(ini, &gShaderRegexes, warnings);
 	Require(warnings.size() == 1 && gShaderRegexes.size() == 2, "discard invalid group only");
+	Require(ShaderRegexesHaveExecutableNoPatternGroup(gShaderRegexes, false),
+		"shader skipping needs draw interception without texture overrides");
 	const auto &excluded = gShaderRegexes.at(L"ShaderRegexExcept").excludedHashes;
 	Require(excluded.size() == 2 && excluded.contains(UINT64_MAX), "full width and duplicate exclusions");
 
@@ -167,6 +170,14 @@ void TestShaderRegexExclusions()
 	matches.clear();
 	AppendShaderRegexForShaderLocked(0xabcd, "ps_5_0", &matches, &seen);
 	Require(matches.size() == 1, "reload drops obsolete exclusions");
+	Require(ini.Parse(
+		L"[ShaderRegexTrigger]\nshader_model=ps_5_0\nCheckTextureOverride=ib\n"),
+		"parse a trigger-only group");
+	Bunny::MigotoShaderRegexParser::ParseSections(ini, &gShaderRegexes, warnings);
+	Require(gShaderRegexes.size() == 1 &&
+		!ShaderRegexesHaveExecutableNoPatternGroup(gShaderRegexes, false) &&
+		ShaderRegexesHaveExecutableNoPatternGroup(gShaderRegexes, true),
+		"trigger-only shader groups enable interception when texture overrides are loaded");
 	gShaderRegexes.clear();
 }
 
@@ -887,15 +898,16 @@ void TestHuntingKeyDispatch(ID3D12PipelineState *pipeline, UINT64 csHash)
 	Require(!poll({VK_NUMPAD0}) && poll({VK_F5}) && !DX12HuntIsEnabled() && !DX12FrameAnalysis::IsActive(),
 		"frame request while hunting is off respects the existing gate");
 	Require(poll({VK_F2}) && DX12HuntIsEnabled() && !poll({VK_F2}), "rebound toggle uses one edge");
+	Require(!poll({VK_F3}) && poll({VK_MENU, VK_F3}), "start a focused compute shader search");
 	DX12HuntObservePipelineState(pipeline);
-	Require(!poll({VK_F3}) && poll({VK_MENU, VK_F3}), "select registered WARP compute shader");
+	DX12HuntOnPresent();
 	wchar_t overlay[1024]{}, expected[64]{};
 	swprintf_s(expected, L"CS %016llx", static_cast<unsigned long long>(csHash));
 	DX12HuntComposeOverlayText(overlay, std::size(overlay));
 	Require(wcsstr(overlay, expected) != nullptr, "Hunting overlay contains the selected shader hash");
 	Require(poll({VK_F4}), "rebound done_hunting dispatched");
 	DX12HuntComposeOverlayText(overlay, std::size(overlay));
-	Require(wcsstr(overlay, expected) == nullptr && wcsstr(overlay, L"CS:0/1"), "reset disarms real selection");
+	Require(wcsstr(overlay, expected) == nullptr && wcsstr(overlay, L"CS:0/0"), "reset ends the focused search");
 	std::ofstream(root, std::ios::app) << "toggle_hunting=F6\n";
 	Require(DX12ModRuntimeReload(), "publish rebound key on reload");
 	poll({});
@@ -1481,6 +1493,235 @@ ComPtr<ID3D12Resource> Buffer(ID3D12Device *device, D3D12_HEAP_TYPE type, UINT64
 	return resource;
 }
 
+void TestPreSkinReloadRetirement(ID3D12Device *device)
+{
+	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	ComPtr<ID3D12Fence> gate;
+	Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+	List submitted(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	List unsubmitted(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto first = Buffer(device, D3D12_HEAP_TYPE_UPLOAD);
+	const auto second = Buffer(device, D3D12_HEAP_TYPE_UPLOAD);
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+	D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+	UINT increment = 0;
+	ID3D12DescriptorHeap *heap = nullptr;
+	Require(EnsurePreSkinDescriptorRingLocked(device, submitted.list.Get(), 1,
+		&cpu, &gpu, &increment, &heap) && heap, "acquire a tracked descriptor heap for the first submission");
+	first->AddRef();
+	second->AddRef();
+	RetirePreSkinResourceForCommandList(submitted.list.Get(), first.Get());
+	RetirePreSkinResourceForCommandList(unsubmitted.list.Get(), second.Get());
+	Check(submitted.list->Close());
+	Check(unsubmitted.list->Close());
+	Check(queue->Wait(gate.Get(), 1));
+	const auto submit = [&](ID3D12GraphicsCommandList *list) {
+		ID3D12CommandList *lists[]{list};
+		queue->ExecuteCommandLists(1, lists);
+		DX12ModNotifyCommandListsSubmitted(queue.Get(), 1, lists);
+	};
+	const auto stillInFlight = [&]() {
+		return std::any_of(gRetiredPreSkinResources.begin(), gRetiredPreSkinResources.end(),
+			[&](const auto &entry) {
+				return entry.resource == first.Get() && entry.completionFence &&
+					entry.completionFence->GetCompletedValue() < entry.completionValue;
+			});
+	};
+	submit(submitted.list.Get());
+	const bool beforeReload = stillInFlight();
+	const auto root = std::filesystem::current_path() /
+		(L"retirement-reload-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	std::ofstream(root) << "[Constants]\nglobal $reload_probe = 1\n";
+	const bool reloaded = DX12ModRuntimeLoad(root.c_str());
+	std::filesystem::remove(root);
+	const bool afterReload = stillInFlight();
+	const bool heapRetained = std::any_of(gRetiredPreSkinDescriptorHeaps.begin(), gRetiredPreSkinDescriptorHeaps.end(),
+		[&](const auto &entry) { return entry.heap == heap && entry.completionFence; });
+	const auto pending = gPendingPreSkinSubmissions.find(PreSkinCommandListIdentity(unsubmitted.list.Get()));
+	const bool pendingRetained = pending != gPendingPreSkinSubmissions.end() &&
+		std::find(pending->second.resources.begin(), pending->second.resources.end(), second.Get()) !=
+			pending->second.resources.end();
+	submit(unsubmitted.list.Get());
+	Check(gate->Signal(1));
+	Drain(device, queue.Get());
+	DX12ModRunPresentMaintenance();
+	Require(beforeReload && reloaded && afterReload && heapRetained && pendingRetained,
+		"reload preserves submitted and unsubmitted resource and descriptor heap references");
+	Require(gRetiredPreSkinResources.empty() && gRetiredPreSkinDescriptorHeaps.empty() &&
+		gPendingPreSkinSubmissions.empty(), "GPU completion releases both submissions' retirement references");
+}
+
+void TestHuntingActiveIaBuffers(ID3D12Device *device)
+{
+	auto trackedBuffer = [device](UINT width = 4096) {
+		auto resource = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, width);
+		D3D12_HEAP_PROPERTIES heap = {};
+		heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+		const auto desc = resource->GetDesc();
+		RecordResource(resource.Get(), &desc, &heap, nullptr, D3D12_RESOURCE_STATE_GENERIC_READ);
+		void *wrapped = resource.Detach();
+		const bool wrappedOk = DX12Wrapper::WrapD3D12ResourceResult(__uuidof(ID3D12Resource), &wrapped);
+		resource.Attach(static_cast<ID3D12Resource *>(wrapped));
+		Require(wrappedOk, "create the production GPUVA wrapper used in game");
+		DX12BufferResourceSummary summary;
+		Require(DX12TryResolveFromGpuVaWrapper(resource->GetGPUVirtualAddress(), 64, &summary) &&
+			summary.resource == DX12WrapperRuntimeUtils::UnwrapResource(resource.Get()),
+			"Hunting uses the wrapped buffer resolver");
+		return resource;
+	};
+	const auto firstIndex = trackedBuffer();
+	const auto secondIndex = trackedBuffer();
+	const auto differentIndex = trackedBuffer(8192);
+	const auto vertex = trackedBuffer();
+	const auto duplicateVertex = trackedBuffer();
+	ComPtr<ID3D12CommandAllocator> allocator;
+	ComPtr<ID3D12GraphicsCommandList> list;
+	Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+	Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+		IID_PPV_ARGS(&list)));
+
+	DX12HuntApplyConfiguration(1u);
+	auto bind = [&](ID3D12Resource *index, UINT offset, ID3D12Resource *vertexCopy = nullptr) {
+		DX12HuntResetCommandList(list.Get(), nullptr);
+		const D3D12_INDEX_BUFFER_VIEW ib{index->GetGPUVirtualAddress() + offset, 64, DXGI_FORMAT_R16_UINT};
+		const D3D12_VERTEX_BUFFER_VIEW vb{(vertexCopy ? vertexCopy : vertex.Get())->GetGPUVirtualAddress() + offset, 64, 16};
+		const D3D12_VERTEX_BUFFER_VIEW views[] = {vb, vb};
+		DX12CommandListRuntime::RememberIndexBuffer(list.Get(), &ib);
+		DX12CommandListRuntime::RememberVertexBuffers(list.Get(), 0, ARRAYSIZE(views), views);
+	};
+	auto record = [&]() {
+		DX12HuntRecordDraw(list.Get(), true, 0, 3, 0, 0, 0);
+		DX12HuntPublishCommandList(list.Get());
+	};
+	auto overlayHas = [](const wchar_t *text) {
+		wchar_t overlay[1024] = {};
+		DX12HuntComposeOverlayText(overlay, ARRAYSIZE(overlay));
+		return wcsstr(overlay, text) != nullptr;
+	};
+	bind(firstIndex.Get(), 0);
+	record();
+	Require(overlayHas(L"IB:0/0  VB:0/0"), "idle Hunting performs no IA search");
+	DX12HuntNextIB();
+	for (UINT offset = 0; offset < 1024; offset += 64) {
+		bind(firstIndex.Get(), offset);
+		record();
+		DX12HuntOnPresent();
+	}
+	Require(overlayHas(L"IB:1/1  VB:0/0"), "focused Hunting deduplicates index views and skips vertex views");
+
+	DX12HuntNextIB();
+	constexpr UINT selectedOffset = 1024;
+	const auto draw = DX12IaDrawInvocation::ForDrawIndexedInstanced(3, 1, 0, 0, 0);
+	DX12IaReplacementExecutorCallbacks callbacks;
+	callbacks.drawIndexedInstanced = [](ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT) {
+		Require(false, "Hunting suppresses the selected resource at its new offset");
+	};
+	bind(firstIndex.Get(), selectedOffset);
+	DX12DrawHookFlow::ExecuteHook(list.Get(), draw, callbacks, DX12HotPathState::FLAG_HUNT_ENABLED);
+	DX12HuntPublishCommandList(list.Get());
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:1/1  VB:0/0"), "a draw suppressed by Hunting keeps its current IA selection active");
+
+	const UINT format = static_cast<UINT>(DXGI_FORMAT_R16_UINT);
+	const auto viewHash = DX12HashIaBufferContentView(firstIndex->GetGPUVirtualAddress(),
+		64, 0, format, 0);
+	wchar_t expectedHash[32] = {};
+	swprintf_s(expectedHash, L"IB %08x", viewHash);
+	Require(viewHash && overlayHas(expectedHash), "the chosen buffer retains its first bound-view hash");
+
+	Require(viewHash == DX12HashIaBufferContentView(secondIndex->GetGPUVirtualAddress(),
+		64, 0, format, 0), "the two physical buffers have equal original view hashes");
+	bind(secondIndex.Get(), selectedOffset, duplicateVertex.Get());
+	Require(DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0),
+		"the selection also suppresses another physical copy of the same buffer layout");
+	record();
+	Require(overlayHas(L"IB:1/1  VB:0/0"), "physical index copies do not create duplicate rows");
+	for (UINT frame = 0; frame < 16; ++frame) {
+		const auto transientIndex = trackedBuffer();
+		bind(transientIndex.Get(), frame * 64, duplicateVertex.Get());
+		record();
+		DX12HuntOnPresent();
+	}
+	Require(overlayHas(L"IB:1/1  VB:0/0"), "rotating physical addresses keep a stable selection and row count");
+	bind(differentIndex.Get(), selectedOffset);
+	Require(!DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0),
+		"a different buffer layout is not hidden by the selection");
+	record();
+	DX12HuntOnPresent();
+	DX12HuntOnPresent();
+	Require(overlayHas(L"/2  VB:0/0") && overlayHas(expectedHash),
+		"Hunting retains candidates and the current index-buffer selection across missing submissions");
+
+	DX12HuntApplyConfiguration(1u, 0);
+	DX12HuntPublishCommandList(list.Get());
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:0/1  VB:0/0"), "configured expiry removes the inactive buffer and its selection");
+	DX12HuntPublishCommandList(list.Get());
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:0/1  VB:0/0"), "resubmitting a recorded list keeps its buffers active");
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:0/0  VB:0/0"), "configured expiry removes the remaining buffers");
+
+	DX12HuntApplyConfiguration(1u);
+	bind(firstIndex.Get(), 0);
+	record();
+	bind(differentIndex.Get(), 0);
+	record();
+	Require(overlayHas(L"IB:0/2  VB:0/0"), "new candidates start with no selection");
+	DX12HuntPreviousIB();
+	Require(overlayHas(L"IB:2/2  VB:0/0"), "previous selects the last index buffer when unselected");
+	DX12HuntNextIB();
+	Require(overlayHas(L"IB:1/2  VB:0/0"), "next wraps from the last index buffer to the first");
+	DX12HuntPreviousIB();
+	Require(overlayHas(L"IB:2/2  VB:0/0"), "previous wraps from the first index buffer to the last");
+	DX12HuntNextVB();
+	bind(firstIndex.Get(), 0);
+	record();
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:0/0  VB:1/1"),
+		"switching focus clears the prior category and deduplicates vertex slots");
+	Require(DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0),
+		"the focused vertex candidate still suppresses its draw");
+	DX12HuntPreviousIB();
+	bind(firstIndex.Get(), 0);
+	record();
+	bind(differentIndex.Get(), 0);
+	record();
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:2/2  VB:0/0"), "reverse from a cold search selects the last candidate");
+	DX12HuntResetSelection();
+	Require(overlayHas(L"IB:0/0  VB:0/0"), "done hunting clears the IA candidates");
+	DX12HuntUnregisterCommandList(list.Get());
+	DX12CommandListRuntime::Unregister(list.Get());
+	DX12HuntApplyConfiguration(2u);
+}
+
+void TestProfilingStageOverview()
+{
+	const DX12ProfilingRow rows[] = {
+		{"Api.DrawInstanced", 1, 600, 600},
+		{"Api.DrawIndexedInstanced", 3, 1800, 600},
+		{"Api.Dispatch", 2, 3000, 1500},
+	};
+	DX12ProfilingWindow window;
+	window.frames = 2;
+	window.frameIntervalUs = 40000;
+	window.lastGameFrameIntervalUs = 10000;
+	char text[DX12ProfilingHud::kTextBytes] = {};
+	Require(DX12ProfilingText::Format(text, sizeof(text), DX12ProfilingHud::Mode::Overview,
+		window, rows, ARRAYSIZE(rows)) > 0, "format the performance overview");
+	const std::string_view report(text);
+	Require(report.find("GAME FPS 100.0 (10.00 ms) | window avg 50.0") != std::string_view::npos,
+		"report the latest frame rate and the rate across the sampling window");
+	const auto draw = report.find("Graphics draw");
+	Require(draw != std::string_view::npos, "display the graphics stage before the ranked buckets");
+	const auto drawRow = report.substr(draw, report.find('\n', draw) - draw);
+	Require(drawRow.find("2.0") != std::string_view::npos &&
+		drawRow.find("1.200") != std::string_view::npos &&
+		drawRow.find("600.00") != std::string_view::npos,
+		"combine indexed and non-indexed draw counts and CPU times");
+}
+
 void Write(ID3D12Resource *resource, UINT value)
 {
 	void *ptr = nullptr;
@@ -1805,6 +2046,52 @@ void TestBarrierGroups(ID3D12Device *device)
 	Require(effective != groups && effective[1].pBufferBarriers[1].pResource == raw.Get() &&
 		effective[0].pGlobalBarriers == &global && barriers[1].pResource == wrapped.Get(),
 		"mixed barrier unwrapping");
+}
+
+void TestAsyncBarrierCollect(ID3D12Device *device)
+{
+	const auto a = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
+	const auto b = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
+	const auto aDesc = a->GetDesc();
+	const auto bDesc = b->GetDesc();
+	RecordResource(a.Get(), &aDesc, nullptr, nullptr, D3D12_RESOURCE_STATE_COPY_DEST);
+	RecordResource(b.Get(), &bDesc, nullptr, nullptr, D3D12_RESOURCE_STATE_COPY_DEST);
+	const auto references = [](ID3D12Resource *resource) {
+		const ULONG count = resource->AddRef();
+		resource->Release();
+		return count;
+	};
+	const ULONG aRefs = references(a.Get());
+	const ULONG bRefs = references(b.Get());
+	constexpr UINT all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	D3D12_RESOURCE_BARRIER barriers[6]{};
+	barriers[0].Transition = {a.Get(), all, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+	barriers[1].UAV.pResource = a.Get();
+	barriers[2].Transition = {a.Get(), all, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+	barriers[3].Transition = {b.Get(), all, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	barriers[4].Transition = {a.Get(), all, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+	barriers[5].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+	barriers[5].Aliasing = {a.Get(), b.Get()};
+
+	DX12ResourceCollectQueue::Start();
+	const UINT64 before = DX12ResourceCollectQueue::LastSubmittedSequence();
+	const bool ignored = DX12ResourceCollectQueue::EnqueueResourceBarriers(1, &barriers[1], "test_uav");
+	const UINT64 afterIgnored = DX12ResourceCollectQueue::LastSubmittedSequence();
+	const bool queued = DX12ResourceCollectQueue::EnqueueResourceBarriers(6, barriers, "test_transitions");
+	DX12ResourceCollectQueue::DrainForSnapshot("test_transitions");
+	DX12ResourceCollectQueue::Stop();
+	Require(ignored && before == afterIgnored && queued, "only resource-state transitions need a queue task");
+	const auto expectState = [](ID3D12Resource *resource, D3D12_RESOURCE_STATES expected) {
+		D3D12_RESOURCE_STATES state{};
+		bool known = false, fromBarrier = false;
+		Require(DX12GetResourceCurrentState(resource, &state, &known, &fromBarrier) &&
+			known && fromBarrier && state == expected, "async barrier state preserves transition order");
+	};
+	expectState(a.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+	expectState(b.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+	Require(references(a.Get()) == aRefs && references(b.Get()) == bRefs,
+		"balanced references for adjacent and separated transitions to the same resource");
 }
 
 void TestControllerFrameDispatch(IDXGISwapChain1 *chain)
@@ -2257,17 +2544,40 @@ void TestOverlay(ID3D12Device *device)
 	ComPtr<ID3D12Fence> gate;
 	Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
 	Check(queue->Wait(gate.Get(), 1));
+	std::atomic<bool> releasedByWatchdog{false};
+	std::jthread watchdog([&](std::stop_token stop) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+		while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		if (!stop.stop_requested()) {
+			releasedByWatchdog.store(true);
+			gate->Signal(1);
+		}
+	});
+	auto record = [&](bool required, ID3D12CommandQueue *target) {
+		if (!channel->BeginRecord(required))
+			return false;
+		if (required && channel->RecordingSlot() >= Bunny::DX12CustomShaderTableHeap::kHeapSlots)
+			return false;
+		return channel->Submit(target);
+	};
 	bool filled = true;
 	for (int i = 0; i < 2; ++i)
-		filled = filled && channel->BeginRecord(true) && channel->Submit(queue.Get());
+		filled = filled && record(true, queue.Get());
 	const auto begin = std::chrono::steady_clock::now();
+	const bool hudGrew = record(false, queue.Get());
+	const bool grew = record(true, otherQueue.Get());
+	bool hudReserve = true;
+	for (UINT i = 0; i < Bunny::DX12CustomShaderTableHeap::kHeapSlots; ++i)
+		hudReserve = hudReserve && record(false, otherQueue.Get());
 	const bool skipped = channel->BeginRecord(false) == nullptr;
-	const bool grew = channel->BeginRecord(true) && channel->Submit(otherQueue.Get());
 	const auto elapsed = std::chrono::steady_clock::now() - begin;
+	watchdog.request_stop();
 	Check(gate->Signal(1));
 	Drain(device, otherQueue.Get());
-	Require(filled && skipped && grew && elapsed < std::chrono::milliseconds(500),
-		"HUD skip and mod recording during GPU backlog");
+	Require(filled && hudGrew && grew && hudReserve && skipped && !releasedByWatchdog.load() &&
+		elapsed < std::chrono::milliseconds(500),
+		"HUD grows into its reserve without waiting or borrowing descriptor slots for mod work");
 	Bunny::DX12PresentOverlayChannel::ClearAll();
 }
 
@@ -2285,6 +2595,163 @@ DX12IaReplacementExecutorCallbacks RecordingDrawCallbacks()
 		recordedDraws.push_back({1, count, instances, start, base, first});
 	};
 	return callbacks;
+}
+
+void TestLatencyCaches(ID3D12Device *device)
+{
+	const auto upload = Buffer(device, D3D12_HEAP_TYPE_UPLOAD);
+	Bunny::CommandListTarget target{};
+	target.kind = Bunny::CommandListTargetKind::IndexBuffer;
+	DX12IaHashState ia{};
+	ia.hasIndexBuffer = true;
+	ia.indexHash = 0x8329f21a;
+	ia.indexView = {0x10000, 256, DXGI_FORMAT_R16_UINT};
+	const auto key = MakeIaTargetTextureOverrideCacheKey(target, ia.indexHash,
+		ia.indexView.BufferLocation, ia.indexView.SizeInBytes, ia.indexView.Format,
+		0, 12, 1, 0, 0, 0);
+	Bunny::TextureOverrideConfig config{};
+	DX12TextureOverrideMatch match{};
+	match.config = &config;
+	StoreIaTargetTextureOverrideCache(key, {match});
+	std::vector<DX12TextureOverrideMatch> matches;
+	Require(FindTargetTextureOverride(nullptr, ia, target, 0, 12, 1, 0, 0, 0, &matches, nullptr) &&
+		matches.size() == 1 && matches[0].config == &config,
+		"the real IA lookup can read a positive result from the target cache");
+	StoreIaTargetTextureOverrideCache(key, {});
+	const auto *negative = FindCachedIaTargetTextureOverrides(key);
+	Require(negative && negative->empty() &&
+		!FindTargetTextureOverride(nullptr, ia, target, 0, 12, 1, 0, 0, 0, &matches, nullptr) &&
+		matches.empty(), "reuse known-negative IA results");
+	DX12InvalidateBufferContent(upload.Get());
+	const auto afterUpload = MakeIaTargetTextureOverrideCacheKey(target, ia.indexHash,
+		ia.indexView.BufferLocation, ia.indexView.SizeInBytes, ia.indexView.Format,
+		0, 12, 1, 0, 0, 0);
+	Require(FindCachedIaTargetTextureOverrides(afterUpload),
+		"buffer content changes preserve metadata-based IA matching results");
+	auto changed = key;
+	++changed.resolveGeneration;
+	Require(!FindCachedIaTargetTextureOverrides(changed), "IA resolve changes invalidate target results");
+	changed = key;
+	++changed.runtimeGeneration;
+	Require(!FindCachedIaTargetTextureOverrides(changed) && !FindCachedIaTargetTextureOverrides(key),
+		"a new runtime publication discards cached configuration pointers");
+
+	DX12PreSkinBindingTlsCache cache;
+	DX12PreSkinBindingCacheKey bindingsKey;
+	bindingsKey.fingerprint = 7;
+	const size_t limit = DX12PreSkinBindingTlsCache::MaxEntries;
+	for (size_t i = 1; i <= limit + 4; ++i) {
+		// The first two entries intentionally collide in the fingerprint index.
+		bindingsKey.fingerprint = i <= 2 ? 7 : i + 7;
+		bindingsKey.cbvSrvUavHeapVersion = i;
+		DX12PreSkinBindingCacheUtils::Store(&cache, bindingsKey, {}, {}, {}, {}, true);
+	}
+	Require(cache.entries.size() == limit && cache.fingerprintIndex.size() == limit,
+		"PreSkin entries and fingerprint mappings stay bounded during churn");
+	bool foundAny = false;
+	Require(DX12PreSkinBindingCacheUtils::TryLoad(&cache, bindingsKey,
+		nullptr, nullptr, nullptr, nullptr, &foundAny) && foundAny, "load a reused PreSkin slot");
+	bindingsKey.fingerprint = 7;
+	bindingsKey.cbvSrvUavHeapVersion = 2;
+	Require(!DX12PreSkinBindingCacheUtils::TryLoad(&cache, bindingsKey,
+		nullptr, nullptr, nullptr, nullptr, &foundAny), "evicted fingerprint collisions leave no stale mapping");
+	bindingsKey.fingerprint = 12;
+	bindingsKey.cbvSrvUavHeapVersion = 5;
+	Require(DX12PreSkinBindingCacheUtils::TryLoad(&cache, bindingsKey,
+		nullptr, nullptr, nullptr, nullptr, &foundAny), "newest entries do not flush the prior working set");
+
+	ComPtr<ID3D12DescriptorHeap> heap;
+	const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+		1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	Check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)));
+	using Mirrors = DX12DrawSrvReplacementUtils;
+	Mirrors::ClearDrawSrvMirrorCache();
+	const UINT64 reload = DX12ModGetReloadGenerationFast();
+	Require(Mirrors::NoteDrawSrvMirrorPlanSighting(reload, 1, 0) == 1 &&
+		Mirrors::NoteDrawSrvMirrorPlanSighting(reload, 1, 0) == 1 &&
+		Mirrors::NoteDrawSrvMirrorPlanSighting(reload, 1, 1) == DrawSrvMirrorPromotionSightings,
+		"mirror promotion requires reuse across presents, including when the first present is zero");
+	Require(Mirrors::NoteDrawSrvMirrorPlanSighting(reload + 1, 1, 1) == 1,
+		"mirror promotion sightings reset with the reload generation");
+	Mirrors::ClearDrawSrvMirrorCache();
+	const std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> tables{heap->GetGPUDescriptorHandleForHeapStart()};
+	for (UINT64 i = 1; i <= MaxDrawSrvMirrorCacheEntries + 1; ++i)
+		Mirrors::StoreDrawSrvMirrorCache(reload, i, heap.Get(), tables);
+	ComPtr<ID3D12DescriptorHeap> foundHeap;
+	std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> handles;
+	Require(!Mirrors::TryGetDrawSrvMirrorCache(reload, 1, 1, foundHeap.GetAddressOf(), &handles) &&
+		Mirrors::TryGetDrawSrvMirrorCache(reload, 2, 1, foundHeap.GetAddressOf(), &handles) &&
+		foundHeap.Get() == heap.Get() && handles.size() == 1 && handles[0].ptr == tables[0].ptr,
+		"full mirror cache evicts only the oldest heap and preserves matching descriptor handles");
+	Mirrors::ClearDrawSrvMirrorCache();
+}
+
+void TestLatencyCommandRouting(ID3D12Device *device)
+{
+	Bunny::IniDocument ini;
+	Require(ini.Parse(L"[CommandListBranches]\n"
+		L"if $latency_case == 0\n"
+		L"  if $latency_case == 0\n"
+		L"    draw=11,0\n"
+		L"  else\n"
+		L"    draw=12,0\n"
+		L"  endif\n"
+		L"elif $latency_case == 1\n"
+		L"  draw=21,0\n"
+		L"else\n"
+		L"  draw=31,0\n"
+		L"endif\n"
+		L"draw=41,0\n"
+		L"[CommandListOpenBranch]\nif 0\ndraw=99,0\n"
+		L"[CommandListDescriptorCheck]\nchecktextureoverride=ps-t0\n"
+		L"[CommandListPreparedReference]\n"
+		L"ResourceAliasA = ref ResourceAliasB\n"
+		L"ResourceAliasB = REF ResourceTexture\n"
+		L"ResourceAliasA = null\n"
+		L"ResourceAliasA = copy ps-cb0\n"), "load command routing fixture");
+	Bunny::CommandListMap lists;
+	Bunny::MigotoCommandListParser::ParseSections(ini, &lists);
+	const auto &actions = lists.at(L"CommandListBranches").actions;
+	const auto plan = BuildDx12InterpretedTextureActionsPlan(actions);
+	Require(plan.inactiveBranchTargets.size() == actions.size() && !plan.hasDescriptorChecks,
+		"balanced branch routing has targets and skips descriptor discovery when unused");
+	Require(BuildDx12InterpretedTextureActionsPlan(lists.at(L"CommandListOpenBranch").actions)
+		.inactiveBranchTargets.empty(), "unbalanced branches use the sequential interpreter");
+	Require(BuildDx12InterpretedTextureActionsPlan(lists.at(L"CommandListDescriptorCheck").actions)
+		.hasDescriptorChecks, "descriptor checks still populate their runtime cache");
+	const auto &references = lists.at(L"CommandListPreparedReference").actions;
+	Require(references.size() == 4 && references[0].preparedResourceReference &&
+		references[1].preparedResourceReference && references[2].preparedResourceReference &&
+		!references[3].preparedResourceReference, "compile named ref and null operands, keep native copies dynamic");
+	Require(DX12CommandListExecutor::RegisterResourceAlias(references[0]) &&
+		DX12CommandListExecutor::RegisterResourceAlias(references[1]) &&
+		gResourceAliases.Resolve(L"ResourceAliasA") == L"ResourceTexture",
+		"prepared references preserve late-bound alias chains");
+	Require(!gResourceAliases.AddNormalized(L"resourcealiasb", L"ResourceTexture") &&
+		gResourceAliases.AddNormalized(L"resourcealiasb", L"ResourceOtherTexture") &&
+		gResourceAliases.Resolve(L"ResourceAliasA") == L"ResourceOtherTexture" &&
+		DX12CommandListExecutor::RegisterResourceAlias(references[2]) &&
+		gResourceAliases.Resolve(L"ResourceAliasA") == L"ResourceAliasA",
+		"unchanged writes are elided, changed targets and explicit removal remain visible");
+	gResourceAliases.Remove(L"ResourceAliasB");
+	List native(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const DX12IaHashState ia{};
+	for (int test = 0; test < 3; ++test) {
+		MigotoCommandVmUtils::SetGlobal(L"$latency_case", test);
+		DX12ModIaReplacement sequential;
+		DX12ModIaReplacement routed;
+		DX12CommandListExecutor baseline(device, native.list.Get(), ia, {}, &sequential);
+		DX12CommandListExecutor optimized(device, native.list.Get(), ia, {}, &routed);
+		baseline.SetExecutionMode(true, true);
+		optimized.SetExecutionMode(true, true);
+		baseline.RunActions(actions, 0, false, nullptr);
+		optimized.RunActions(actions, 0, false, nullptr, &plan);
+		const UINT expected = static_cast<UINT>(test * 10 + 11);
+		Require(sequential.draws.size() == 2 && routed.draws.size() == 2 &&
+			sequential.draws[0].count == expected && routed.draws[0].count == expected &&
+			sequential.draws[1].count == 41 && routed.draws[1].count == 41,
+			"routing keeps nested if, elif, else and commands after endif equivalent");
+	}
 }
 
 void TestInstancedDraws(ID3D12Device *device)
@@ -2431,6 +2898,1360 @@ void TestDrawCallParameters(ID3D12Device *device)
 	Check(wrapped->Close());
 }
 
+void TestOrderedGraphicsSrv(ID3D12Device *device)
+{
+	ComPtr<ID3D12Device> wrappedDevice = device;
+	void *pointer = wrappedDevice.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "graphics device wrapper");
+	wrappedDevice.Attach(static_cast<ID3D12Device*>(pointer));
+	D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, 0};
+	D3D12_ROOT_PARAMETER table{};
+	table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	table.DescriptorTable = {1, &range};
+	table.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rootDesc{1, &table};
+	ComPtr<ID3DBlob> blob;
+	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(wrappedDevice->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
+	constexpr char vertex[] =
+		"float4 main(uint id:SV_VertexID):SV_Position {"
+		"uint corner=id%3; return float4(corner==1?3:-1, corner==2?3:-1,0.5,1);}";
+	constexpr char pixel[] = "Texture2D<float4> color:register(t3); float4 main():SV_Target {return color.Load(int3(0,0,0));}";
+	ComPtr<ID3DBlob> vs, ps;
+	Check(D3DCompile(vertex, sizeof(vertex)-1, nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs, nullptr));
+	Check(D3DCompile(pixel, sizeof(pixel)-1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps, nullptr));
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+	Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc(
+		{}, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, nullptr, &pso);
+	pso.pRootSignature = root.Get();
+	pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+	pso.DepthStencilState.DepthEnable = TRUE;
+	pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+	pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+	pso.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+	pso.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(wrappedDevice->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline)));
+	DX12PsoShaderInfo shaderInfo{};
+	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pipeline.Get()), &shaderInfo)
+		&& shaderInfo.hasPS, "registered graphics pixel shader");
+	const auto iniPath = std::filesystem::current_path() / (L"ordered-srv-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	auto texturePath = iniPath;
+	texturePath.replace_extension(L"dds");
+	auto callerPixelPath = iniPath;
+	callerPixelPath.replace_extension(L"cso");
+	{
+		constexpr char source[] = "float4 main():SV_Target {return float4(0,1,0,1);}";
+		ComPtr<ID3DBlob> callerPixel;
+		Check(D3DCompile(source, sizeof(source)-1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0,
+			&callerPixel, nullptr));
+		std::ofstream shader(callerPixelPath, std::ios::binary);
+		shader.write(static_cast<const char *>(callerPixel->GetBufferPointer()), callerPixel->GetBufferSize());
+		Require(shader.good(), "write scoped pixel shader");
+	}
+	{
+		const uint32_t magic = DX12DdsTextureLoadUtils::MakeFourCc('D', 'D', 'S', ' ');
+		DX12DdsHeader header;
+		header.size = sizeof(header);
+		header.flags = 0x100f;
+		header.width = header.height = header.mipMapCount = 1;
+		header.pitchOrLinearSize = 4;
+		header.caps = 0x1000;
+		header.ddspf = {sizeof(DX12DdsPixelFormat), 0x41, 0, 32, 0xff, 0xff00, 0xff0000, 0xff000000};
+		const uint32_t greenPixel = 0xff00ff00;
+		std::ofstream image(texturePath, std::ios::binary);
+		image.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+		image.write(reinterpret_cast<const char *>(&header), sizeof(header));
+		image.write(reinterpret_cast<const char *>(&greenPixel), sizeof(greenPixel));
+		Require(image.good(), "write an actual replacement DDS");
+	}
+	{
+		std::ofstream ini(iniPath);
+		ini << "[ShaderOverrideOrderedSrv]\nhash=" << std::hex << shaderInfo.ps
+			<< "\nchecktextureoverride=ps-t3\n[TextureOverrideOrderedSrv]\nhash=01234567\nps-t3=ResourceReplacement\n"
+			"[CommandListTestScopedBlend]\nrun=CustomShaderTestScopedBlend\nrun=CustomShaderTestInheritedBlend\ndraw=3,12\n"
+			"[CustomShaderTestScopedBlend]\nscope=caller\nblend=ADD BLEND_FACTOR INV_BLEND_FACTOR\n"
+			"alpha=ADD ONE ZERO\nblend_factor[0]=0.5\nblend_factor[2]=0.5\ndraw=3,6\n"
+			"[CustomShaderTestInheritedBlend]\nscope=caller\nblend=ADD BLEND_FACTOR INV_BLEND_FACTOR\n"
+			"alpha=ADD ONE ZERO\ndraw=3,9\n"
+			"[CustomShaderTestCaptureOutput]\nscope=caller\no0=ref ResourceCaptureColor\nod=ref ResourceCaptureDepth\n"
+			"[ResourceTestGreen]\nfilename=" << texturePath.filename().string() <<
+			"\n[CommandListTestPixelSrvMetadata]\n"
+			"draw=3,0\n"
+			"if ps_srv_format(3) == DXGI_FORMAT_R8G8B8A8_UNORM && ps_srv_width(3) == 1 && ps_srv_height(3) == 1 && ps_srv_mips(3) == 1 && ps_srv_format(4) == 0\n"
+			"ps-t3=ref ResourceTestGreen unless_null\n"
+			"run=CommandListTestOptionalTexture\n"
+			"draw=3,3\nendif\n"
+			"[CommandListTestOptionalTexture]\nps-t3=ref ResourceTestMissing unless_null\nps-t3=null unless_null\n";
+		ini << "[CommandListTestCallerPixel]\nrun=CustomShaderTestCallerPixel\nrun=CustomShaderTestUnavailablePixel\n"
+			"[CustomShaderTestCallerPixel]\nscope=caller\nps=" << callerPixelPath.filename().string() << "\ndraw=3,0\n"
+			"[CustomShaderTestUnavailablePixel]\nscope=caller\nps=" << callerPixelPath.filename().string() << ".missing\ndraw=3,0\n";
+	}
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load ordered SRV tracking configuration");
+	std::filesystem::remove(iniPath);
+	DX12ModRefreshRuntimeStateAfterReload();
+
+	D3D12_HEAP_PROPERTIES properties{};
+	properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC texture{};
+	texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	texture.Width = 1;
+	texture.Height = 1;
+	texture.DepthOrArraySize = texture.MipLevels = 1;
+	texture.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	texture.SampleDesc.Count = 1;
+	texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> red, target, redirected, depth, redirectedDepth;
+	Check(wrappedDevice->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &texture,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&red)));
+	auto *nativeRed = DX12WrapperRuntimeUtils::UnwrapResource(red.Get());
+	texture.Width = 5;
+	Check(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &texture,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&target)));
+	Check(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &texture,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&redirected)));
+	texture.Format = DXGI_FORMAT_D32_FLOAT;
+	texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+	for (auto **resource : {depth.GetAddressOf(), redirectedDepth.GetAddressOf()})
+		Check(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &texture,
+			D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(resource)));
+	D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3};
+	ComPtr<ID3D12DescriptorHeap> rtv;
+	Check(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&rtv)));
+	const auto redRtv = rtv->GetCPUDescriptorHandleForHeapStart();
+	const UINT rtvStride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE targetRtv{redRtv.ptr + rtvStride};
+	const D3D12_CPU_DESCRIPTOR_HANDLE redirectedRtv{redRtv.ptr + 2 * rtvStride};
+	device->CreateRenderTargetView(nativeRed, nullptr, redRtv);
+	device->CreateRenderTargetView(target.Get(), nullptr, targetRtv);
+	device->CreateRenderTargetView(redirected.Get(), nullptr, redirectedRtv);
+	D3D12_DESCRIPTOR_HEAP_DESC dsvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2};
+	ComPtr<ID3D12DescriptorHeap> dsv;
+	Check(device->CreateDescriptorHeap(&dsvDesc, IID_PPV_ARGS(&dsv)));
+	const auto targetDsv = dsv->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE redirectedDsv{
+		targetDsv.ptr + device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)};
+	device->CreateDepthStencilView(depth.Get(), nullptr, targetDsv);
+	device->CreateDepthStencilView(redirectedDepth.Get(), nullptr, redirectedDsv);
+	D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+		D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	ComPtr<ID3D12DescriptorHeap> visible;
+	Check(wrappedDevice->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&visible)));
+	D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+	srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srv.Texture2D.MipLevels = 1;
+	wrappedDevice->CreateShaderResourceView(red.Get(), &srv, visible->GetCPUDescriptorHandleForHeapStart());
+
+	List commands(wrappedDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *native = static_cast<ID3D12GraphicsCommandList*>(DX12WrapperRuntimeUtils::UnwrapCommandList(commands.list.Get()));
+	const float redColor[4]{1,0,0,1};
+	const float blueColor[4]{0,0,1,1}, originalFactor[4]{0.25f,0.25f,0.25f,1.f};
+	native->ClearRenderTargetView(redRtv, redColor, 0, nullptr);
+	native->ClearRenderTargetView(targetRtv, blueColor, 0, nullptr);
+	native->ClearRenderTargetView(redirectedRtv, blueColor, 0, nullptr);
+	native->ClearDepthStencilView(targetDsv, D3D12_CLEAR_FLAG_DEPTH, 0.75f, 0, 0, nullptr);
+	native->ClearDepthStencilView(redirectedDsv, D3D12_CLEAR_FLAG_DEPTH, 1.f, 0, 0, nullptr);
+	D3D12_RESOURCE_BARRIER barriers[2]{};
+	barriers[0].Transition = {nativeRed, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+	native->ResourceBarrier(1, barriers);
+	commands.list->SetPipelineState(pipeline.Get());
+	commands.list->SetGraphicsRootSignature(root.Get());
+	ID3D12DescriptorHeap *heaps[]{visible.Get()};
+	commands.list->SetDescriptorHeaps(1, heaps);
+	commands.list->SetGraphicsRootDescriptorTable(0, visible->GetGPUDescriptorHandleForHeapStart());
+	commands.list->OMSetBlendFactor(originalFactor);
+	native->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	const D3D12_VIEWPORT viewport{0,0,5,1,0,1};
+	const D3D12_RECT scissor{0,0,5,1};
+	native->RSSetViewports(1,&viewport);
+	native->RSSetScissorRects(1,&scissor);
+	commands.list->OMSetRenderTargets(1, &targetRtv, TRUE, &targetDsv);
+	const auto generation = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
+	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(native);
+	Require(generation && runtime && runtime->callerOutputs.RestorableViews(generation),
+		"caller output declaration enables capture of the wrapped OM binding");
+	Require(!runtime->callerOutputs.RestorableViews(generation + 1), "a reload must not use an old OM capture");
+	// Reuse the game's CPU descriptor slots after OMSetRenderTargets has consumed them.
+	device->CreateRenderTargetView(redirected.Get(), nullptr, targetRtv);
+	device->CreateDepthStencilView(redirectedDepth.Get(), nullptr, targetDsv);
+	{
+		DX12OutputViews redirect;
+		redirect.colorCount = 1;
+		redirect.colors[0] = redirectedRtv;
+		redirect.depth = redirectedDsv;
+		const DX12CallerOutputScope output(native, runtime->callerOutputs, generation, redirect);
+		Require(static_cast<bool>(output), "bind offscreen color and depth for the scoped draw");
+		DX12ModIaReplacement pixelDraws;
+		Require(RunNamedCommandList(device, native, L"CommandListTestCallerPixel", &pixelDraws, nullptr) &&
+			pixelDraws.draws.size() == 2 && pixelDraws.draws[0].callerPipeline &&
+			pixelDraws.draws[0].requiresCallerPipeline && !pixelDraws.draws[1].callerPipeline &&
+			pixelDraws.draws[1].requiresCallerPipeline, "prepare a pixel variant and reject an unavailable stage");
+		DX12IaReplacementExecutorCallbacks outputCallbacks{};
+		outputCallbacks.drawInstanced = [](ID3D12GraphicsCommandList *list, UINT count, UINT instances, UINT start, UINT first) {
+			list->DrawInstanced(count, instances, start, first);
+		};
+		const auto original = DX12IaDrawInvocation::ForDrawInstanced(3, 1, 0, 0);
+		DX12IaReplacementDrawExecutor(native, outputCallbacks).ExecuteReplacementDraws(pixelDraws, {}, &original);
+		native->ClearDepthStencilView(redirectedDsv, D3D12_CLEAR_FLAG_DEPTH, 0.f, 0, 0, nullptr);
+	}
+	std::filesystem::remove(callerPixelPath);
+	std::vector<DX12CurrentShaderResourceBinding> bindings;
+	Require(DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(native, false,
+		D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, &bindings) && bindings.size() == 1, "live pixel SRV binding");
+	DX12ModIaReplacement replacement;
+	const bool recorded = RunNamedCommandList(device, native, L"CommandListTestPixelSrvMetadata", &replacement, nullptr);
+	const bool selected = recorded && replacement.draws.size() == 2 && !replacement.draws[0].orderedSrvPatches &&
+		replacement.draws[1].orderedSrvPatches && replacement.draws[1].orderedSrvPatches->size() == 1 &&
+		replacement.draws[1].orderedSrvPatches->front().resourceName == L"ResourceTestGreen";
+	if (!selected) {
+		const auto &descriptor = bindings.front().descriptor;
+		fprintf(stderr, "SRV metadata tracked=%d size=%llux%u mips=%u format=%u; recorded=%d draws=%zu\n",
+			descriptor.hasResourceDesc, descriptor.resourceDesc.Width, descriptor.resourceDesc.Height,
+			descriptor.resourceDesc.MipLevels, descriptor.viewFormat, recorded, replacement.draws.size());
+		for (const auto &draw : replacement.draws)
+			fprintf(stderr, "Draw start=%u patches=%zu\n", draw.start,
+				draw.orderedSrvPatches ? draw.orderedSrvPatches->size() : 0);
+	}
+	Require(selected, "metadata selects the replacement and absent optional bindings preserve it");
+	std::filesystem::remove(texturePath);
+	DX12IaReplacementExecutorCallbacks callbacks{};
+	callbacks.drawInstanced = [](ID3D12GraphicsCommandList *list, UINT count, UINT instances, UINT start, UINT first) {
+		const D3D12_VIEWPORT viewport{static_cast<float>(start / 3),0,1,1,0,1};
+		list->RSSetViewports(1, &viewport);
+		list->DrawInstanced(count, instances, start, first);
+	};
+	const auto original = DX12IaDrawInvocation::ForDrawInstanced(3, 1, 0, 0);
+	DX12IaReplacementDrawExecutor(native, callbacks).ExecuteReplacementDraws(replacement, {}, &original, true);
+	DX12ModIaReplacement blendPasses;
+	Require(RunNamedCommandList(device, native, L"CommandListTestScopedBlend", &blendPasses, nullptr) &&
+		blendPasses.draws.size() == 3 && blendPasses.draws[0].callerPipeline && blendPasses.draws[1].callerPipeline &&
+		!blendPasses.draws[2].callerPipeline && blendPasses.draws[0].blendFactorMask == 5,
+		"INI caller scopes attach blend state only to their own draws");
+	DX12IaReplacementDrawExecutor(native, callbacks).ExecuteReplacementDraws(blendPasses, {}, &original);
+	DX12ModFlushDrawSrvReplacement(native);
+	barriers[0].Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	barriers[1].Transition = {redirected.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	native->ResourceBarrier(2, barriers);
+	auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 768);
+	D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+	dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, 5, 1, 1, 256};
+	const D3D12_TEXTURE_COPY_LOCATION src{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+	native->CopyTextureRegion(&dst, 0,0,0, &src, nullptr);
+	dst.PlacedFootprint.Offset = 512;
+	const D3D12_TEXTURE_COPY_LOCATION redirectedSrc{redirected.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+	native->CopyTextureRegion(&dst, 0, 0, 0, &redirectedSrc, nullptr);
+	Check(commands.list->Close());
+	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	ID3D12CommandList *batch[]{native};
+	queue->ExecuteCommandLists(1, batch);
+	Drain(device, queue.Get());
+	void *mapped = nullptr;
+	D3D12_RANGE read{0, 532};
+	Check(readback->Map(0, &read, &mapped));
+	const auto *colors = static_cast<const uint32_t*>(mapped);
+	const auto mixed = [](uint32_t value, int expectedRed, int expectedBlue) {
+		return (value & 0xff00ff00u) == 0xff000000u &&
+			std::abs(static_cast<int>(value & 0xffu) - expectedRed) <= 1 &&
+			std::abs(static_cast<int>((value >> 16) & 0xffu) - expectedBlue) <= 1;
+	};
+	const bool correct = colors[0] == 0xff0000ffu && colors[1] == 0xff00ff00u &&
+		mixed(colors[2], 128, 128) && mixed(colors[3], 64, 191) && colors[4] == 0xff0000ffu &&
+		colors[512 / sizeof(uint32_t)] == 0xff00ff00u;
+	if (!correct) {
+		fprintf(stderr, "Ordered SRV and blend pixels: %08x %08x %08x %08x %08x\n",
+			colors[0], colors[1], colors[2], colors[3], colors[4]);
+		ComPtr<ID3D12InfoQueue> info;
+		if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&info)))) {
+			for (UINT64 index = 0; index < info->GetNumStoredMessages(); ++index) {
+				SIZE_T size = 0;
+				Check(info->GetMessage(index, nullptr, &size));
+				std::vector<BYTE> storage(size);
+				auto *message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+				Check(info->GetMessage(index, message, &size));
+				if (message->Severity <= D3D12_MESSAGE_SEVERITY_WARNING)
+					fprintf(stderr, "%s\n", message->pDescription);
+			}
+		}
+	}
+	D3D12_RANGE noWrite{};
+	readback->Unmap(0, &noWrite);
+	Require(correct, "offscreen redirection restores caller color and depth after descriptor reuse");
+	Check(commands.allocator->Reset());
+	Check(commands.list->Reset(commands.allocator.Get(), nullptr));
+	Require(!runtime->callerOutputs.RestorableViews(generation), "reset invalidates the prior output binding");
+	Check(commands.list->Close());
+}
+
+void TestNativePaletteUploads(ID3D12Device *device)
+{
+	using Bytes = std::vector<unsigned char>;
+	constexpr size_t row = 48;
+	const Bytes expected(row * 2, 0x12);
+	Bytes result;
+	const auto path = std::filesystem::current_path() /
+		(L"native-layout-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	{
+		std::ofstream ini(path);
+		ini << "[TextureOverrideLayout]\nhash=ab120230\n"
+			"cs_palette_srv_slot=7\ncs_palette_srv_space=1\ncs_palette_capture_draw=1\n"
+			"[CommandListNativePaletteTest]\nResourceOwnedPalette = copy recording palette vb0\n";
+	}
+	const bool loaded = DX12ModRuntimeLoad(path.c_str());
+	std::filesystem::remove(path);
+	const auto match = gTextureOverrides.find(0xab120230u);
+	Require(loaded && match != gTextureOverrides.end() && match->second.size() == 1, "load a generic native layout");
+	const auto &layout = match->second.front();
+	Require(layout.nativePaletteSrvSlot == 7 && layout.nativePaletteSrvSpace == 1 &&
+		layout.nativePaletteDrawCapture, "read passive palette capture settings from INI");
+
+	ComPtr<ID3D12Device> wrapped = device;
+	void *rawDevice = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &rawDevice), "wrap the native palette device");
+	wrapped.Attach(static_cast<ID3D12Device *>(rawDevice));
+	const auto target = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_DEFAULT, row * 2);
+	const auto upload = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, expected.size());
+	void *data = nullptr;
+	const D3D12_RANGE noRead{};
+	Check(upload->Map(0, &noRead, &data));
+	memcpy(data, expected.data(), expected.size());
+	upload->Unmap(0, nullptr);
+
+	List recording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(
+		DX12WrapperRuntimeUtils::UnwrapCommandList(recording.list.Get()));
+	const auto paletteView = [](ID3D12Resource *buffer) {
+		DX12CurrentComputeUavBinding binding{};
+		binding.hasDescriptor = true;
+		binding.descriptor.kind = "SRV";
+		binding.descriptor.structureByteStride = static_cast<UINT>(row);
+		binding.descriptor.viewSize = buffer->GetDesc().Width;
+		binding.descriptor.gpuVirtualAddress = buffer->GetGPUVirtualAddress();
+		binding.descriptor.resource = DX12WrapperRuntimeUtils::UnwrapResource(buffer);
+		return binding;
+	};
+	const auto ownView = paletteView(target.Get());
+	Bunny::TextureOverrideConfig ownerConfig{};
+	ownerConfig.hash = 1;
+	ownerConfig.nativePaletteDrawCapture = true;
+
+	DX12ConfigureNativePaletteTracking(true);
+	Require(!DX12ObserveNativePalette(nativeList, ownerConfig, ownView, result),
+		"an unobserved upload cannot produce a palette");
+	recording.list->CopyBufferRegion(target.Get(), 0, upload.Get(), 0, expected.size());
+	Require(DX12ObserveNativePalette(nativeList, ownerConfig, ownView, result) && result == expected,
+		"wrapped palette capture preserves exactly the copied source bytes");
+
+	constexpr UINT vertexStride = 40;
+	const auto output = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_DEFAULT, vertexStride * 4);
+	const auto unrelated = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_DEFAULT, vertexStride * 4);
+	auto outputDescriptor = paletteView(output.Get()).descriptor;
+	outputDescriptor.kind = "UAV";
+	outputDescriptor.structureByteStride = vertexStride;
+	const D3D12_VERTEX_BUFFER_VIEW vertexView{
+		output->GetGPUVirtualAddress(), vertexStride * 4, vertexStride};
+	const auto generation = DX12ModGetReloadGenerationFast();
+	DX12NativeDrawPaletteUpload drawUpload;
+	DX12PublishNativeDrawPalette(outputDescriptor, generation + 1, row, result);
+	Require(!DX12AcquireNativeDrawPalette(wrapped.Get(), vertexView, &drawUpload), "reject an obsolete reload epoch");
+	DX12PublishNativeDrawPalette(outputDescriptor, generation, row, result);
+	Require(!DX12AcquireNativeDrawPalette(wrapped.Get(),
+		{unrelated->GetGPUVirtualAddress(), vertexView.SizeInBytes, vertexStride}, &drawUpload) &&
+		!DX12AcquireNativeDrawPalette(wrapped.Get(),
+			{vertexView.BufferLocation, vertexView.SizeInBytes, vertexStride / 2}, &drawUpload) &&
+		!DX12AcquireNativeDrawPalette(wrapped.Get(),
+			{vertexView.BufferLocation + vertexStride, vertexView.SizeInBytes - vertexStride, vertexStride}, &drawUpload),
+		"a matching allocation and IA layout are required to consume the palette");
+
+	List drawRecording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	DX12IaHashState iaState;
+	iaState.vertexBuffers.push_back({0, 0, vertexView});
+	DX12ModIaReplacement replacement;
+	DX12CommandListExecutor executor(device, drawRecording.list.Get(), iaState, {}, &replacement);
+	executor.RunCommandListLinks(Bunny::CommandListLinks{{}, {L"CommandListNativePaletteTest"}, {}}, true);
+	Require(executor.Changed(), "run the palette assignment through the compiled INI command list");
+	Require(DX12CustomComputeBufferSnapshotSize(drawRecording.list.Get(), L"ResourceOwnedPalette", nullptr) == row * 2,
+		"another draw in the same recording can bind the published palette");
+	Require(DX12CustomComputeBufferSnapshotSize(recording.list.Get(), L"ResourceOwnedPalette", nullptr) == 0,
+		"a different recording cannot bind the published palette");
+	DX12CustomComputeSession session;
+	Require(DX12CopyCustomComputeNativePalette(device, drawRecording.list.Get(), L"ResourceOwnedPalette", vertexView, session),
+		"record a compute snapshot for a draw on a separate command list");
+	const auto &snapshot = session.snapshots.at(L"resourceownedpalette");
+	Require(snapshot.resource && snapshot.byteWidth == row * 2 && snapshot.stride == row,
+		"compute snapshot preserves its exact byte width and structure stride");
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, snapshot.byteWidth);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Transition = {snapshot.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	drawRecording.list->ResourceBarrier(1, &barrier);
+	drawRecording.list->CopyBufferRegion(readback.Get(), 0, snapshot.resource.Get(), 0, snapshot.byteWidth);
+	Check(recording.list->Close());
+	Check(drawRecording.list->Close());
+	const auto queue = Queue(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	ID3D12CommandList *const batch[]{recording.list.Get(), drawRecording.list.Get()};
+	queue->ExecuteCommandLists(2, batch);
+	Drain(wrapped.Get(), queue.Get());
+	const D3D12_RANGE bytesToRead{0, static_cast<SIZE_T>(snapshot.byteWidth)};
+	Check(readback->Map(0, &bytesToRead, &data));
+	const bool bytesMatch = memcmp(data, result.data(), result.size()) == 0;
+	readback->Unmap(0, &noRead);
+	Require(bytesMatch, "GPU snapshot contains exactly the captured owner bytes");
+	DX12PublishNativeDrawPalette(outputDescriptor, generation, row, {});
+	Require(!DX12AcquireNativeDrawPalette(device, vertexView, &drawUpload), "a failed producer clears the previous sample");
+	DX12PublishNativeDrawPalette(outputDescriptor, generation, row, result);
+	DX12RuntimeState::IncrementPresentCount(0);
+	Require(!DX12AcquireNativeDrawPalette(device, vertexView, &drawUpload), "a new frame cannot use the last pose");
+	Require(DX12CustomComputeBufferSnapshotSize(drawRecording.list.Get(), L"ResourceOwnedPalette", nullptr) == 0,
+		"a new frame cannot bind a previous recording palette");
+	DX12ConfigureNativePaletteTracking(false);
+}
+
+void TestDeclaredModBufferArrays(ID3D12Device *device)
+{
+	const auto path = std::filesystem::current_path() /
+		(L"buffer-arrays-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	{
+		std::ofstream ini(path);
+		ini << "[ResourceClothParticles]\ntype=RWStructuredBuffer\nstride=32\narray=2450\n"
+			"[ResourceClothDecision]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=3\n"
+			"[ResourceClothState]\ntype=RWBuffer\nformat=DXGI_FORMAT_R32G32B32A32_FLOAT\narray=14496\n"
+			"[ResourceFloatScratch]\ntype=RWBuffer\nformat=R32_FLOAT\narray=10\n"
+			"[ResourceMissingFormat]\ntype=RWBuffer\narray=10\n"
+			"[ResourceMissingFile]\ntype=RWBuffer\nformat=R32_UINT\narray=2\n"
+			"filename=expected-but-absent-cloth-fixture.buf\n";
+	}
+	const bool loaded = DX12ModRuntimeLoad(path.c_str());
+	std::filesystem::remove(path);
+	Require(loaded, "load declared cloth resources");
+	Require(EnsureLoadedResourceForCommandList(device, L"ResourceClothDecision"),
+		"allocate the zero-initialized array through the command-list entry point");
+	const auto verify = [device](const wchar_t *name, UINT64 size, DXGI_FORMAT format) {
+		auto *resource = EnsureLoadedResourceForPreSkin(device, name);
+		Require(resource && resource->byteWidth == size && resource->format == format,
+			"allocate the declared array size and format");
+		const D3D12_RANGE read{0, static_cast<SIZE_T>(size)};
+		void *mapped = nullptr;
+		Check(resource->resource->Map(0, &read, &mapped));
+		const auto *bytes = static_cast<const unsigned char *>(mapped);
+		const bool zero = std::all_of(bytes, bytes + size, [](unsigned char value) { return value == 0; });
+		const D3D12_RANGE noWrite{};
+		resource->resource->Unmap(0, &noWrite);
+		Require(zero, "declared array storage starts clear");
+	};
+	verify(L"ResourceClothParticles", 2450 * 32, DXGI_FORMAT_UNKNOWN);
+	verify(L"ResourceClothDecision", 3 * 16, DXGI_FORMAT_R32G32B32A32_FLOAT);
+	verify(L"ResourceClothState", 14496 * 16, DXGI_FORMAT_R32G32B32A32_FLOAT);
+	verify(L"ResourceFloatScratch", 10 * 4, DXGI_FORMAT_R32_FLOAT);
+	Require(!EnsureLoadedResourceForPreSkin(device, L"ResourceMissingFormat"),
+		"reject a declared array with no known element width");
+	Require(!EnsureLoadedResourceForPreSkin(device, L"ResourceMissingFile"),
+		"a missing declared file cannot become a zero array");
+	{
+		std::ofstream ini(path);
+		ini << "[ResourceClothDecision]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=7\n";
+	}
+	const bool reloaded = DX12ModRuntimeLoad(path.c_str());
+	std::filesystem::remove(path);
+	Require(reloaded, "reload a differently sized cloth buffer");
+	verify(L"ResourceClothDecision", 7 * 16, DXGI_FORMAT_R32G32B32A32_FLOAT);
+}
+
+void TestNamedComputeBufferViews(ID3D12Device *device)
+{
+	const auto path = std::filesystem::current_path() /
+		(L"buffer-views-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	{
+		std::ofstream ini(path);
+		ini << "[ResourceTypedSource]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\n"
+			"data=0000803F000000400000404000008040\n"
+			"[ResourceTypedOutput]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=2\n"
+			"[ResourceStructuredOutput]\ntype=RWStructuredBuffer\nstride=16\narray=2\n";
+	}
+	const bool loaded = DX12ModRuntimeLoad(path.c_str());
+	std::filesystem::remove(path);
+	Require(loaded, "load named compute buffer views");
+	List recording(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto resolve = [&](const wchar_t *name, Bunny::CommandListTargetKind kind, UINT slot) {
+		Bunny::CommandListTarget target;
+		target.stage = Bunny::CommandListShaderStage::Compute;
+		target.kind = kind;
+		target.slot = slot;
+		std::vector<DX12ResolvedGraphicsSrvBinding> bindings;
+		Require(BuildResolvedDescriptorBindingsForResourceOverride(device, recording.list.Get(), target,
+			name, &bindings, nullptr) && bindings.size() == 1, "resolve a named compute buffer");
+		Require(bindings.front().binding.descriptor.cpuHandle != 0, "resolved compute view has a descriptor");
+		return bindings.front().binding.descriptor;
+	};
+	using Kind = Bunny::CommandListTargetKind;
+	const auto source = resolve(L"ResourceTypedSource", Kind::ShaderResource, 0);
+	const auto typed = resolve(L"ResourceTypedOutput", Kind::UnorderedAccessView, 0);
+	const auto structured = resolve(L"ResourceStructuredOutput", Kind::UnorderedAccessView, 1);
+	Require(source.viewFormat == DXGI_FORMAT_R32G32B32A32_FLOAT && !source.structureByteStride &&
+		source.numElements == 1 && typed.viewFormat == source.viewFormat && !typed.structureByteStride &&
+		typed.numElements == 2 && structured.viewFormat == DXGI_FORMAT_UNKNOWN &&
+		structured.structureByteStride == 16 && structured.numElements == 2, "typed and structured view contracts");
+
+	const D3D12_DESCRIPTOR_RANGE ranges[]{
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 1}};
+	D3D12_ROOT_PARAMETER table{};
+	table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	table.DescriptorTable = {2, ranges};
+	const D3D12_ROOT_SIGNATURE_DESC rootDesc{1, &table};
+	ComPtr<ID3DBlob> rootBlob, shader;
+	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rootBlob, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(device->CreateRootSignature(0, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(), IID_PPV_ARGS(&root)));
+	constexpr char hlsl[] =
+		"Buffer<float4> source : register(t0); RWBuffer<float4> dst : register(u0);"
+		"RWStructuredBuffer<float4> other : register(u1);"
+		"[numthreads(1,1,1)] void main() { dst[1] = source[0] * 2; other[1] = source[0] + 3; }";
+	Check(D3DCompile(hlsl, sizeof(hlsl) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &shader, nullptr));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+	pipelineDesc.pRootSignature = root.Get();
+	pipelineDesc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&pipeline)));
+	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+		3, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	ComPtr<ID3D12DescriptorHeap> heap;
+	Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap)));
+	auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+	const UINT increment = device->GetDescriptorHandleIncrementSize(heapDesc.Type);
+	for (const auto handle : {source.cpuHandle, typed.cpuHandle, structured.cpuHandle}) {
+		device->CopyDescriptorsSimple(1, cpu, {handle}, heapDesc.Type);
+		cpu.ptr += increment;
+	}
+	ID3D12DescriptorHeap *heaps[]{heap.Get()};
+	recording.list->SetDescriptorHeaps(1, heaps);
+	recording.list->SetComputeRootSignature(root.Get());
+	recording.list->SetComputeRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
+	recording.list->SetPipelineState(pipeline.Get());
+	recording.list->Dispatch(1, 1, 1);
+	// A new descriptor may reinterpret the working allocation. The already
+	// recorded dispatch and its future readers must reference the same buffer.
+	auto *working = EnsureLoadedResourceForPreSkin(device, L"ResourceTypedOutput");
+	Require(working && EnsureResourceUavLocked(device, recording.list.Get(), working, 16, 0, true) &&
+		working->uavResource == typed.resource && working->uavFormat == DXGI_FORMAT_UNKNOWN,
+		"reuse the written allocation for an equal-width structured view");
+	const auto rebound = resolve(L"ResourceTypedOutput", Kind::UnorderedAccessView, 0);
+	Require(rebound.resource == typed.resource && rebound.viewFormat == typed.viewFormat &&
+		rebound.cpuHandle != typed.cpuHandle, "restore the typed view with a fresh descriptor");
+	Require(!EnsureResourceUavLocked(device, recording.list.Get(), working, 0, 0, true, nullptr,
+		DXGI_FORMAT_BC1_UNORM) && working->uavCpu.ptr == rebound.cpuHandle,
+		"incompatible formats preserve the previous working view");
+	using Values = std::array<float, 8>;
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(Values));
+	UINT64 offset = 0;
+	for (auto *resource : {typed.resource, structured.resource}) {
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		recording.list->ResourceBarrier(1, &barrier);
+		recording.list->CopyBufferRegion(readback.Get(), offset, resource, 16, 16);
+		offset += 16;
+	}
+	Check(recording.list->Close());
+	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recording.Submit(queue.Get());
+	Drain(device, queue.Get());
+	const D3D12_RANGE read{0, sizeof(Values)};
+	void *mapped = nullptr;
+	Check(readback->Map(0, &read, &mapped));
+	Values actual{};
+	memcpy(actual.data(), mapped, sizeof(actual));
+	const D3D12_RANGE noWrite{};
+	readback->Unmap(0, &noWrite);
+	Require(actual == Values{2, 4, 6, 8, 4, 5, 6, 7}, "named compute inputs and typed/structured outputs");
+}
+
+void TestCustomComputeCommands(ID3D12Device *device)
+{
+	const auto compile = [](std::string_view source) {
+		ComPtr<ID3DBlob> code;
+		Check(D3DCompile(source.data(), source.size(), nullptr, nullptr, nullptr,
+			"main", "cs_5_0", 0, 0, &code, nullptr));
+		return code;
+	};
+	const auto prefix = L"custom-compute-" + std::to_wstring(GetCurrentProcessId());
+	const auto path = std::filesystem::current_path() / (prefix + L".ini");
+	const auto first = std::filesystem::current_path() / (prefix + L"-a.cso");
+	const auto second = std::filesystem::current_path() / (prefix + L"-b.cso");
+	const auto textureWrite = std::filesystem::current_path() / (prefix + L"-texture-write.cso");
+	const auto textureRead = std::filesystem::current_path() / (prefix + L"-texture-read.cso");
+	const auto writeShader = [&](const std::filesystem::path &file, std::string_view source) {
+		const auto code = compile(source);
+		std::ofstream output(file, std::ios::binary);
+		output.write(static_cast<const char *>(code->GetBufferPointer()), code->GetBufferSize());
+	};
+	writeShader(first, "Texture1D<float4> params : register(t120); Buffer<float4> src : register(t0);"
+		"RWBuffer<float4> work : register(u0);"
+		"[numthreads(1,1,1)] void main() { work[0] = src[0] + params[87]; }");
+	writeShader(second, "Buffer<float4> src : register(t0); RWStructuredBuffer<float4> outbuf : register(u0);"
+		"[numthreads(1,1,1)] void main() { outbuf[0] = src[0] * 3; }");
+	writeShader(textureWrite, "RWTexture2D<uint> flat : register(u0); RWTexture2DArray<uint4> layers : register(u2);"
+		"[numthreads(2,1,2)] void main(uint3 thread : SV_DispatchThreadID) {"
+		" if (thread.z == 0) flat[thread.xy] = thread.x + 30;"
+		" layers[thread] = uint4(thread.x, thread.z, 11 + thread.x * 10 + thread.z, 0); }");
+	writeShader(textureRead, "Texture2D<uint> flat : register(t20); Texture2DArray<uint4> layers : register(t21);"
+		"RWStructuredBuffer<float4> outbuf : register(u0);"
+		"[numthreads(1,1,1)] void main() {"
+		" outbuf[0] = float4(flat.Load(int3(0,0,0)), flat.Load(int3(1,0,0)),"
+		" layers.Load(int4(0,0,1,0)).z, layers.Load(int4(1,0,0,0)).z); }");
+	{
+		std::ofstream ini(path);
+		ini << "[ResourceComputeInput]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\n"
+			"data=0000803F000000400000404000008040\n"
+			"[ResourceVertexSnapshot]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\n"
+			"[ResourceComputeWork]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
+			"[ResourceComputeWriteView]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\n"
+			"[ResourceComputeSnapshot]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\n"
+			"[ResourceComputeSnapshotAlias]\n"
+			"[ResourceComputeOutput]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
+			"[ResourceNativeOutput]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=1\n"
+			"[CommandListComputePair]\nResourceVertexSnapshot=copy vb0\nResourceComputeWriteView=ref ResourceComputeWork\n"
+			"x87=0.5\ny87=2\nz87=3\nw87=4\nrun=CustomShaderComputeA\n"
+			"ResourceComputeSnapshot=copy ResourceComputeWork\n"
+			"ResourceComputeSnapshot=copy ResourceDoesNotExist unless_null\n"
+			"ResourceComputeSnapshotAlias=ref ResourceComputeSnapshot\n"
+			"x87=50\nrun=CustomShaderComputeA\nrun=CustomShaderComputeB\n"
+			"[CustomShaderComputeA]\ncs=" << first.filename().string() <<
+			"\ncs-t0=ref ResourceVertexSnapshot\ncs-u0=ref ResourceComputeWriteView\n"
+			"dispatch=1,1,1\ncs-t0=null\ncs-u0=null\n"
+			"[CustomShaderComputeB]\ncs=" << second.filename().string() <<
+			"\ncs-t0=ref ResourceComputeSnapshotAlias\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
+			"[CustomShaderComputeMissing]\ncs=" << second.filename().string() <<
+			"\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
+			"[ResourceScopedScratch]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=1\ncompute_scope=recording\n"
+			"[ResourceScopedVertices]\ntype=RWStructuredBuffer\nstride=16\narray=1\ncompute_scope=recording\n"
+			"[CustomShaderScopedScratch]\ncs=" << first.filename().string() <<
+			"\ncompute_ini_params=local\nx87=0.25\nx87=x87+0.25\ny87=2\nz87=3\npost y87=9\n"
+			"cs-t0=ResourceComputeInput\ncs-u0=ResourceScopedScratch\ndispatch=1,1,1\n"
+			"[CustomShaderScopedVertices]\ncs=" << second.filename().string() <<
+			"\ncs-t0=ResourceScopedScratch\ncs-u0=ResourceScopedVertices\ndispatch=1,1,1\n"
+			"[CommandListComputeScoped]\nx87=70\ny87=71\nz87=72\nw87=73\nrun=CustomShaderScopedScratch\n"
+			"if compute_dispatch_succeeded && ResourceScopedScratch->size == 16 && x87 == 70 && y87 == 71 && z87 == 72 && w87 == 73\nrun=CustomShaderScopedVertices\n"
+			"if compute_dispatch_succeeded && ResourceScopedVertices->size == 16\n"
+			"vb0=ref ResourceScopedVertices\nhandling=skip\ndraw=1,0\nendif\nendif\n"
+			"[CommandListComputeScopedMissing]\nrun=CustomShaderScopedVertices\n"
+			"if compute_dispatch_succeeded\nhandling=skip\nvb0=ResourceScopedVertices\nendif\n"
+			"[ResourceComputeImage]\ntype=RWTexture2D\nwidth=2\nheight=1\nformat=R32_UINT\ncompute_scope=recording\n"
+			"[ResourceComputeLayers]\ntype=RWTexture2DArray\nwidth=2\nheight=1\narray=2\n"
+			"format=R32G32B32A32_UINT\ncompute_scope=recording\n"
+			"[ResourceComputeImageAlias]\n"
+			"[ResourceTextureVertices]\ntype=RWStructuredBuffer\nstride=16\narray=1\ncompute_scope=recording\n"
+			"[CustomShaderTextureWrite]\ncs=" << textureWrite.filename().string() <<
+			"\ncs-u0=ResourceComputeImage\ncs-u2=ResourceComputeLayers\ndispatch=1,1,1\n"
+			"[CustomShaderTextureWrongDimension]\ncs=" << textureWrite.filename().string() <<
+			"\ncs-u0=ResourceComputeLayers\ncs-u2=ResourceComputeLayers\ndispatch=1,1,1\n"
+			"[CustomShaderTextureRead]\ncs=" << textureRead.filename().string() <<
+			"\ncs-t20=ref ResourceComputeImageAlias\ncs-t21=ResourceComputeLayers\n"
+			"cs-u0=ResourceTextureVertices\ndispatch=1,1,1\n"
+			"[CommandListComputeTextures]\nResourceComputeImageAlias=ref ResourceComputeImage\n"
+			"run=CustomShaderTextureWrite\nrun=CustomShaderTextureWrite\nrun=CustomShaderTextureRead\n"
+			"if compute_dispatch_succeeded\nvb0=ResourceTextureVertices\nhandling=skip\nendif\n"
+			"[CommandListComputeTextureMissing]\nrun=CustomShaderTextureRead\n"
+			"if compute_dispatch_succeeded\nhandling=skip\nendif\n"
+			"[CommandListComputeTextureWrongDimension]\nrun=CustomShaderTextureWrongDimension\n"
+			"if compute_dispatch_succeeded\nhandling=skip\nendif\n";
+	}
+	const bool loaded = DX12ModRuntimeLoad(path.c_str());
+	std::filesystem::remove(path);
+	Require(loaded, "load the custom compute command tree");
+	DX12ModRefreshRuntimeStateAfterReload();
+
+	ComPtr<ID3D12Device> wrapped = device;
+	void *pointer = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "wrap compute test device");
+	wrapped.Attach(static_cast<ID3D12Device *>(pointer));
+	List recording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(
+		DX12WrapperRuntimeUtils::UnwrapCommandList(recording.list.Get()));
+	const D3D12_DESCRIPTOR_RANGE ranges[]{
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+	D3D12_ROOT_PARAMETER parameters[2]{};
+	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	parameters[0].DescriptorTable = {2, ranges};
+	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	parameters[1].Constants = {0, 0, 4};
+	const D3D12_ROOT_SIGNATURE_DESC rootDesc{2, parameters};
+	ComPtr<ID3DBlob> serialized;
+	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr));
+	ComPtr<ID3D12RootSignature> nativeRoot;
+	Check(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+		IID_PPV_ARGS(&nativeRoot)));
+	const auto nativeCode = compile(
+		"cbuffer Bias : register(b0) { float4 bias; }; Buffer<float4> src : register(t0);"
+		"RWBuffer<float4> outbuf : register(u0); [numthreads(1,1,1)] void main() { outbuf[0] = src[0] + bias; }");
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+	pipelineDesc.pRootSignature = nativeRoot.Get();
+	pipelineDesc.CS = {nativeCode->GetBufferPointer(), nativeCode->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> nativePipeline;
+	Check(device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&nativePipeline)));
+	auto *input = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeInput");
+	auto *nativeOutput = EnsureLoadedResourceForPreSkin(device, L"ResourceNativeOutput");
+	Require(input && EnsureResourceSrvLocked(device, input, 0, 0, input->format) &&
+		nativeOutput && EnsureResourceUavLocked(device, nativeList, nativeOutput, 0, 0, true, nullptr,
+		nativeOutput->format), "build original compute descriptors");
+	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+		D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	ComPtr<ID3D12DescriptorHeap> nativeHeap;
+	Check(wrapped->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&nativeHeap)));
+	auto cpu = nativeHeap->GetCPUDescriptorHandleForHeapStart();
+	device->CopyDescriptorsSimple(1, cpu, input->srvCpu, heapDesc.Type);
+	cpu.ptr += device->GetDescriptorHandleIncrementSize(heapDesc.Type);
+	device->CopyDescriptorsSimple(1, cpu, nativeOutput->uavCpu, heapDesc.Type);
+	ID3D12DescriptorHeap *heaps[]{nativeHeap.Get()};
+	recording.list->SetDescriptorHeaps(1, heaps);
+	recording.list->SetComputeRootSignature(nativeRoot.Get());
+	recording.list->SetComputeRootDescriptorTable(0, nativeHeap->GetGPUDescriptorHandleForHeapStart());
+	recording.list->SetPipelineState(nativePipeline.Get());
+	const std::array bias{10.f, 20.f, 30.f, 40.f};
+	recording.list->SetComputeRoot32BitConstants(1, 4, bias.data(), 0);
+
+	const auto *tracked = DX12CommandListRuntime::GetStatePtrFast(nativeList);
+	if (!tracked || tracked->pipelineState != nativePipeline.Get() || tracked->computeRootSignature != nativeRoot.Get() ||
+		!tracked->computeRootTables[0].valid || !tracked->computeRootConstants[1].valid)
+		fprintf(stderr, "state=%p pso=%p expected=%p root=%p expected=%p table=%d constants=%d flags=%llx\n",
+			tracked, tracked ? tracked->pipelineState : nullptr, nativePipeline.Get(),
+			tracked ? tracked->computeRootSignature : nullptr, nativeRoot.Get(),
+			tracked && tracked->computeRootTables[0].valid, tracked && tracked->computeRootConstants[1].valid,
+			static_cast<unsigned long long>(DX12HotPathState::HookWorkFlags));
+	Require(tracked && tracked->pipelineState == nativePipeline.Get() && tracked->computeRootSignature == nativeRoot.Get() &&
+		tracked->computeRootTables[0].valid && tracked->computeRootConstants[1].valid,
+		"track the original compute context before custom dispatches");
+	const auto uploadVertex = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, 64);
+	const std::array vertexBytes{99.f, 99.f, 99.f, 99.f, 1.f, 2.f, 3.f, 4.f};
+	void *vertexData = nullptr;
+	const D3D12_RANGE noRead{};
+	Check(uploadVertex->Map(0, &noRead, &vertexData));
+	memcpy(vertexData, vertexBytes.data(), sizeof(vertexBytes));
+	uploadVertex->Unmap(0, nullptr);
+	DX12CustomComputeSession copyProbe;
+	const D3D12_VERTEX_BUFFER_VIEW uploadView{uploadVertex->GetGPUVirtualAddress() + 16, 16, 16};
+	Require(DX12CopyCustomComputeVertexBuffer(device, nativeList, L"ResourceUploadProbe", uploadView, copyProbe),
+		"copy an upload vertex view without a recorded transition");
+
+	D3D12_HEAP_PROPERTIES vertexHeap{};
+	vertexHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	const auto vertexDesc = uploadVertex->GetDesc();
+	ComPtr<ID3D12Resource> defaultVertex;
+	Check(wrapped->CreateCommittedResource(&vertexHeap, D3D12_HEAP_FLAG_NONE, &vertexDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&defaultVertex)));
+	const D3D12_VERTEX_BUFFER_VIEW vertexView{defaultVertex->GetGPUVirtualAddress() + 16, 16, 16};
+	Require(!DX12CopyCustomComputeVertexBuffer(device, nativeList, L"ResourceDefaultProbe", vertexView, copyProbe),
+		"reject an unproven state for a default-heap vertex view");
+	recording.list->CopyBufferRegion(defaultVertex.Get(), 0, uploadVertex.Get(), 0, sizeof(vertexBytes));
+	constexpr auto vertexReadState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	D3D12_RESOURCE_BARRIER vertexBarrier{};
+	vertexBarrier.Transition = {defaultVertex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_COPY_DEST, vertexReadState};
+	recording.list->ResourceBarrier(1, &vertexBarrier);
+	recording.list->IASetVertexBuffers(0, 1, &vertexView);
+	DX12BufferResourceSummary vertexAllocation;
+	Require(DX12ResolveBufferResourceByGpuVa(vertexView.BufferLocation, vertexView.SizeInBytes, &vertexAllocation) &&
+		vertexAllocation.resource == DX12WrapperRuntimeUtils::UnwrapResource(defaultVertex.Get()) &&
+		vertexAllocation.resourceOffset == 16, "resolve the default-heap vertex view and its backing offset");
+	const auto knownVertex = tracked->vertexBufferReads.find(vertexAllocation.resource);
+	Require(knownVertex != tracked->vertexBufferReads.end() &&
+		knownVertex->second.resourceGeneration == DX12TrackedBufferGeneration(vertexAllocation.resource) &&
+		knownVertex->second.state == vertexReadState,
+		"qualifying vertex barriers record the live allocation and complete read state");
+	Require(DX12CopyCustomComputeVertexBuffer(device, nativeList, L"ResourceDefaultProbe", vertexView, copyProbe),
+		"copy an explicitly transitioned default-heap vertex view");
+	DX12IaHashState iaState;
+	iaState.vertexBuffers.push_back({0, 0, vertexView});
+	DX12ModIaReplacement replacement;
+	const bool logOpened = DX12DiagLog::Open();
+	DX12CommandListExecutor executor(device, nativeList, iaState, {}, &replacement);
+	executor.RunCommandListLinks(Bunny::CommandListLinks{{}, {L"CommandListComputePair"}, {}}, true);
+	const bool ran = executor.Changed();
+	const bool ranWithoutInput = RunNamedCommandList(device, nativeList, L"CustomShaderComputeMissing",
+		&replacement, nullptr);
+	if (logOpened)
+		DX12DiagLog::Close();
+	if (!ran || ranWithoutInput || !replacement.dispatches.empty()) {
+		const auto shaderElements = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
+		fprintf(stderr, "ran=%d missing=%d delegated=%zu custom=%zu\n",
+			ran, ranWithoutInput, replacement.dispatches.size(), shaderElements ? shaderElements->size() : 0);
+		if (shaderElements)
+			for (const auto &[name, spec] : *shaderElements)
+				fwprintf(stderr, L"%ls compute=%d\n", name.c_str(), spec.IsComputeOnly());
+	}
+	Require(ran && !ranWithoutInput && replacement.dispatches.empty(),
+		"named custom PSOs dispatch only with resolved inputs");
+	std::vector<DX12PendingResourceViewRequest> pending;
+	DX12ModIaReplacement scoped;
+	Require(RunNamedCommandList(device, nativeList, L"CommandListComputeScoped", &scoped, &pending) &&
+		scoped.skip && scoped.vertexBuffers.size() == 1 && scoped.vertexBuffers[0].StrideInBytes == 16 &&
+		scoped.retainedResources.size() == 1 && pending.empty() && scoped.draws.size() == 1,
+		"consume a recording-scoped result as a vertex buffer only after both dispatches succeed");
+	DX12ModIaReplacement fallback;
+	Require(!RunNamedCommandList(device, nativeList, L"CommandListComputeScopedMissing", &fallback, &pending) &&
+		!fallback.skip && fallback.vertexBuffers.empty(), "an earlier invocation cannot supply a missing input");
+	DX12ModIaReplacement textures, missingTexture, wrongDimension;
+	Require(RunNamedCommandList(device, nativeList, L"CommandListComputeTextures", &textures, &pending) &&
+		textures.skip && textures.vertexBuffers.size() == 1 && textures.retainedResources.size() == 1,
+		"consuming a mod texture and array produces a scoped vertex result");
+	Require(!RunNamedCommandList(device, nativeList, L"CommandListComputeTextureMissing", &missingTexture, &pending) &&
+		!missingTexture.skip, "a new invocation cannot read textures written by an earlier invocation");
+	Require(!RunNamedCommandList(device, nativeList, L"CommandListComputeTextureWrongDimension", &wrongDimension, &pending) &&
+		!wrongDimension.skip, "reject a texture array bound as a flat UAV");
+	DX12ModIaReplacement reused;
+	Require(RunNamedCommandList(device, nativeList, L"CommandListComputeScoped", &reused, &pending) &&
+		reused.vertexBuffers.size() == 1 && reused.vertexBuffers[0].BufferLocation == scoped.vertexBuffers[0].BufferLocation,
+		"reuse the same physical allocation only within one list recording");
+	List other(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	other.list->SetPipelineState(nativePipeline.Get());
+	DX12ModIaReplacement isolated;
+	Require(RunNamedCommandList(device, other.list.Get(), L"CommandListComputeScoped", &isolated, &pending) &&
+		isolated.vertexBuffers.size() == 1 && isolated.vertexBuffers[0].BufferLocation != scoped.vertexBuffers[0].BufferLocation,
+		"different recordings have isolated mod vertex allocations");
+	std::filesystem::remove(first);
+	std::filesystem::remove(second);
+	std::filesystem::remove(textureWrite);
+	std::filesystem::remove(textureRead);
+	Check(other.list->Close());
+	recording.list->Dispatch(1, 1, 1);
+	auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeOutput");
+	Require(output && output->uavResource, "second shader created its output");
+
+	using Values = std::array<float, 20>;
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(Values));
+	UINT64 offset = 0;
+	for (auto *resource : {output->uavResource, nativeOutput->uavResource}) {
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		recording.list->ResourceBarrier(1, &barrier);
+		recording.list->CopyBufferRegion(readback.Get(), offset, resource, 0, 16);
+		offset += 16;
+	}
+	vertexBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+	vertexBarrier.Transition.StateBefore = vertexReadState;
+	vertexBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	recording.list->ResourceBarrier(1, &vertexBarrier);
+	Require(!DX12CopyCustomComputeVertexBuffer(device, nativeList, L"ResourceSplitProbe", vertexView, copyProbe),
+		"reject a default-heap vertex view during a split barrier");
+	vertexBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
+	recording.list->ResourceBarrier(1, &vertexBarrier);
+	recording.list->CopyBufferRegion(readback.Get(), offset, defaultVertex.Get(), 16, 16);
+	D3D12_RESOURCE_BARRIER scopedBarrier{};
+	scopedBarrier.Transition = {scoped.retainedResources.front(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	recording.list->ResourceBarrier(1, &scopedBarrier);
+	recording.list->CopyBufferRegion(readback.Get(), offset + 16, scopedBarrier.Transition.pResource, 0, 16);
+	std::swap(scopedBarrier.Transition.StateBefore, scopedBarrier.Transition.StateAfter);
+	recording.list->ResourceBarrier(1, &scopedBarrier);
+	scopedBarrier.Transition.pResource = textures.retainedResources.front();
+	std::swap(scopedBarrier.Transition.StateBefore, scopedBarrier.Transition.StateAfter);
+	recording.list->ResourceBarrier(1, &scopedBarrier);
+	recording.list->CopyBufferRegion(readback.Get(), offset + 32, scopedBarrier.Transition.pResource, 0, 16);
+	std::swap(scopedBarrier.Transition.StateBefore, scopedBarrier.Transition.StateAfter);
+	recording.list->ResourceBarrier(1, &scopedBarrier);
+	Check(recording.list->Close());
+	const auto queue = Queue(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recording.Submit(queue.Get());
+	Drain(device, queue.Get());
+	Values actual{};
+	void *mapped = nullptr;
+	const D3D12_RANGE read{0, sizeof(actual)};
+	Check(readback->Map(0, &read, &mapped));
+	memcpy(actual.data(), mapped, sizeof(actual));
+	const D3D12_RANGE noWrite{};
+	readback->Unmap(0, &noWrite);
+	const Values expected{4.5, 12, 18, 24, 11, 22, 33, 44, 1, 2, 3, 4, 4.5, 12, 18, 12, 30, 31, 12, 21};
+	if (actual != expected) {
+		for (float value : actual)
+			fprintf(stderr, "%g ", value);
+		fprintf(stderr, "\n");
+	}
+	Require(actual == expected,
+		"read back both scoped vertex results and preserve default-heap vertices, aliases, and original compute bindings");
+}
+
+void TestRecordedSkinFixture(ID3D12Device *device, const std::filesystem::path &config)
+{
+	std::vector<unsigned char> expected;
+	Require(ReadFileBytes((config.parent_path() / L"expected-vertices.buf").c_str(), &expected) &&
+		!expected.empty() && expected.size() % sizeof(float) == 0 && expected.size() <= UINT_MAX,
+		"load the expected skinned vertices");
+	Require(DX12ModRuntimeLoad(config.c_str()), "load the GPU skin compute chain");
+	DX12ModRefreshRuntimeStateAfterReload();
+	DX12ConfigureNativePaletteTracking(true);
+
+	ComPtr<ID3D12Device> wrapped = device;
+	void *raw = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &raw), "wrap skin fixture device");
+	wrapped.Attach(static_cast<ID3D12Device *>(raw));
+	D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+	ComPtr<ID3DBlob> signature, shader;
+	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(), IID_PPV_ARGS(&root)));
+	constexpr char empty[] = "[numthreads(1,1,1)] void main() {}";
+	Check(D3DCompile(empty, sizeof(empty) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &shader, nullptr));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC compute{};
+	compute.pRootSignature = root.Get();
+	compute.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&pipeline)));
+
+	constexpr UINT nativeStride = 40;
+	constexpr UINT paletteStride = 64;
+	const auto owner = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_DEFAULT, nativeStride);
+	const auto donor = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_DEFAULT, nativeStride);
+	const auto publish = [&](ID3D12Resource *resource, const wchar_t *file) {
+		std::vector<unsigned char> bytes;
+		Require(ReadFileBytes((config.parent_path() / file).c_str(), &bytes) &&
+			!bytes.empty() && bytes.size() % paletteStride == 0, "load a captured native palette");
+		DX12DescriptorSummary output;
+		output.kind = "UAV";
+		output.resource = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+		output.gpuVirtualAddress = resource->GetGPUVirtualAddress();
+		output.viewSize = nativeStride;
+		output.structureByteStride = nativeStride;
+		DX12PublishNativeDrawPalette(output, DX12ModGetReloadGenerationFast(), paletteStride, std::move(bytes));
+	};
+	publish(owner.Get(), L"owner-palette.buf");
+	publish(donor.Get(), L"donor-palette.buf");
+	const auto commands = [&](ID3D12GraphicsCommandList *list, ID3D12Resource *resource,
+		const wchar_t *section, DX12ModIaReplacement &replacement) {
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		DX12IaHashState ia;
+		ia.vertexBuffers.push_back({0, 0, {resource->GetGPUVirtualAddress(), nativeStride, nativeStride}});
+		DX12CommandListExecutor executor(device, native, ia, {}, &replacement);
+		executor.RunCommandListLinks(Bunny::CommandListLinks{{}, {section}, {}}, true);
+	};
+	List recording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recording.list->SetComputeRootSignature(root.Get());
+	recording.list->SetPipelineState(pipeline.Get());
+	DX12ModIaReplacement captured, skinned;
+	commands(recording.list.Get(), donor.Get(), L"CommandListFixtureCaptureDonor", captured);
+	Require(DX12CustomComputeBufferSnapshotSize(recording.list.Get(), L"ResourcePortHeadNative", nullptr) != 0,
+		"the donor draw publishes a native palette in its recording");
+	List independent(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	independent.list->SetComputeRootSignature(root.Get());
+	independent.list->SetPipelineState(pipeline.Get());
+	DX12ModIaReplacement fallback;
+	commands(independent.list.Get(), owner.Get(), L"CommandListFixtureSkin", fallback);
+	Require(fallback.vertexBuffers.empty(), "a different recording cannot reuse the donor palette");
+	Check(independent.list->Close());
+	commands(recording.list.Get(), owner.Get(), L"CommandListFixtureSkin", skinned);
+	DX12DiagLog::Flush();
+	Require(skinned.vertexBufferStartSlot == 0 && skinned.vertexBuffers.size() == 1 &&
+		skinned.vertexBuffers[0].SizeInBytes == expected.size() && skinned.retainedResources.size() == 1,
+		"the GPU shader chain provides a complete vertex stream");
+	auto *output = skinned.retainedResources.front();
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, expected.size());
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Transition = {output, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	recording.list->ResourceBarrier(1, &barrier);
+	recording.list->CopyBufferRegion(readback.Get(), 0, output, 0, expected.size());
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	recording.list->ResourceBarrier(1, &barrier);
+	Check(recording.list->Close());
+	const auto queue = Queue(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recording.Submit(queue.Get());
+	Drain(device, queue.Get());
+
+	void *mapped = nullptr;
+	const D3D12_RANGE read{0, expected.size()}, noWrite{};
+	Check(readback->Map(0, &read, &mapped));
+	float maxError = 0.f;
+	for (size_t offset = 0; offset < expected.size(); offset += sizeof(float)) {
+		float reference, observed;
+		memcpy(&reference, expected.data() + offset, sizeof(reference));
+		memcpy(&observed, static_cast<const unsigned char *>(mapped) + offset, sizeof(observed));
+		Require(std::isfinite(observed), "skinning readback contains a non-finite value");
+		maxError = (std::max)(maxError, std::abs(reference - observed));
+	}
+	readback->Unmap(0, &noWrite);
+	DX12ConfigureNativePaletteTracking(false);
+	printf("GPU skin readback bytes=%zu max_abs_error=%g\n", expected.size(), maxError);
+	Require(maxError < 0.00005f, "GPU skin readback matches the independent reference");
+}
+
+void TestRecordedClothFixture(ID3D12Device *device, const std::filesystem::path &config)
+{
+	Require(DX12ModRuntimeLoad(config.c_str()), "load the capture-based cloth compute fixture");
+	DX12ModRefreshRuntimeStateAfterReload();
+	ComPtr<ID3D12Device> wrapped = device;
+	void *raw = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &raw), "wrap cloth fixture device");
+	wrapped.Attach(static_cast<ID3D12Device *>(raw));
+	List recording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(
+		DX12WrapperRuntimeUtils::UnwrapCommandList(recording.list.Get()));
+
+	const auto fixtureName = config.filename().wstring();
+	const bool scopedSkin = fixtureName == L"runtime-fixture-compiled-body-skin-scoped-anchor.ini";
+	std::vector<unsigned char> nativeBytes, wearBytes;
+	Require(ReadFileBytes((config.parent_path() / L"native.buf").c_str(), &nativeBytes) &&
+		ReadFileBytes((config.parent_path() / L"map.buf").c_str(), &wearBytes) &&
+		!nativeBytes.empty() && nativeBytes.size() == wearBytes.size() * 10 &&
+		nativeBytes.size() <= UINT_MAX, "load the native vertex stream and cloth particle map");
+	const UINT64 vertexOffset = scopedSkin ? 0 : 64;
+	const auto upload = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, nativeBytes.size());
+	const auto vertices = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_DEFAULT, vertexOffset + nativeBytes.size());
+	void *uploadData = nullptr;
+	const D3D12_RANGE noRead{};
+	Check(upload->Map(0, &noRead, &uploadData));
+	memcpy(uploadData, nativeBytes.data(), nativeBytes.size());
+	upload->Unmap(0, nullptr);
+	recording.list->CopyBufferRegion(vertices.Get(), vertexOffset, upload.Get(), 0, nativeBytes.size());
+	D3D12_RESOURCE_BARRIER vertexBarrier{};
+	vertexBarrier.Transition = {vertices.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
+	recording.list->ResourceBarrier(1, &vertexBarrier);
+	const D3D12_VERTEX_BUFFER_VIEW view{vertices->GetGPUVirtualAddress() + vertexOffset,
+		static_cast<UINT>(nativeBytes.size()), 40};
+	recording.list->IASetVertexBuffers(0, 1, &view);
+	if (scopedSkin) {
+		std::vector<unsigned char> ownerPose;
+		Require(ReadFileBytes((config.parent_path() / L"palette-Owner.buf").c_str(), &ownerPose) &&
+			ownerPose.size() == 133 * 64, "load the capture-based native owner palette");
+		DX12DescriptorSummary output;
+		output.kind = "UAV";
+		output.resource = DX12WrapperRuntimeUtils::UnwrapResource(vertices.Get());
+		output.gpuVirtualAddress = view.BufferLocation;
+		output.viewSize = view.SizeInBytes;
+		output.structureByteStride = view.StrideInBytes;
+		DX12ConfigureNativePaletteTracking(true);
+		DX12PublishNativeDrawPalette(output, DX12ModGetReloadGenerationFast(), 64, std::move(ownerPose));
+	}
+
+	ComPtr<ID3D12Resource> ownerWorld;
+	ComPtr<ID3D12Resource> donorWorld;
+	ComPtr<ID3D12RootSignature> graphicsRoot;
+	ComPtr<ID3D12DescriptorHeap> graphicsHeap;
+	const bool testsBodySkin = fixtureName.starts_with(L"runtime-fixture-compiled-body-skin-");
+	const bool recordingDonor = fixtureName == L"runtime-fixture-compiled-body-recording-rebase.ini" ||
+		fixtureName == L"runtime-fixture-compiled-body-skin-rebase.ini";
+	if (recordingDonor || config.filename() == L"runtime-fixture-compiled-body-rebase.ini") {
+		std::vector<unsigned char> matrices;
+		Require(ReadFileBytes((config.parent_path() / L"fixture-body-owner-cb1.buf").c_str(), &matrices) &&
+			matrices.size() == 512, "load the fixture graphics constants");
+		ownerWorld = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, matrices.size());
+		void *mapped = nullptr;
+		Check(ownerWorld->Map(0, &noRead, &mapped));
+		memcpy(mapped, matrices.data(), matrices.size());
+		ownerWorld->Unmap(0, nullptr);
+		const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, 0};
+		D3D12_ROOT_PARAMETER graphics[2]{};
+		for (auto &parameter : graphics) {
+			parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+			parameter.DescriptorTable = {1, &range};
+		}
+		graphics[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+		graphics[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		const D3D12_ROOT_SIGNATURE_DESC graphicsDesc{2, graphics};
+		ComPtr<ID3DBlob> encoded;
+		Check(D3D12SerializeRootSignature(&graphicsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &encoded, nullptr));
+		Check(wrapped->CreateRootSignature(0, encoded->GetBufferPointer(), encoded->GetBufferSize(),
+			IID_PPV_ARGS(&graphicsRoot)));
+		const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, recordingDonor ? 3u : 2u,
+			D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+		Check(wrapped->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&graphicsHeap)));
+		const auto increment = wrapped->GetDescriptorHandleIncrementSize(heapDesc.Type);
+		const auto cpu = graphicsHeap->GetCPUDescriptorHandleForHeapStart();
+		const auto gpu = graphicsHeap->GetGPUDescriptorHandleForHeapStart();
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC owner{ownerWorld->GetGPUVirtualAddress(), 512};
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC decoy{owner.BufferLocation + 256, 256};
+		wrapped->CreateConstantBufferView(&owner, cpu);
+		wrapped->CreateConstantBufferView(&decoy, {cpu.ptr + increment});
+		ID3D12DescriptorHeap *heaps[]{graphicsHeap.Get()};
+		recording.list->SetDescriptorHeaps(1, heaps);
+		recording.list->SetGraphicsRootSignature(graphicsRoot.Get());
+		recording.list->SetGraphicsRootDescriptorTable(1, {gpu.ptr + increment});
+		if (recordingDonor) {
+			Require(ReadFileBytes((config.parent_path() / L"fixture-body-donor-cb1.buf").c_str(), &matrices) &&
+				matrices.size() == 512, "load the fixture donor graphics constants");
+			donorWorld = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, matrices.size());
+			Check(donorWorld->Map(0, &noRead, &mapped));
+			memcpy(mapped, matrices.data(), matrices.size());
+			donorWorld->Unmap(0, nullptr);
+			const D3D12_CONSTANT_BUFFER_VIEW_DESC donor{donorWorld->GetGPUVirtualAddress(), 512};
+			wrapped->CreateConstantBufferView(&donor, {cpu.ptr + SIZE_T(2) * increment});
+			recording.list->SetGraphicsRootDescriptorTable(0, {gpu.ptr + UINT64{2} * increment});
+			DX12ModIaReplacement donorReplacement;
+			Require(RunNamedCommandList(device, native, L"CommandListFixtureCaptureBodyDonor",
+				&donorReplacement, nullptr), "first matched draw publishes a recording-scoped CBV");
+			Require(DX12CustomComputeBufferSnapshotSize(native, L"ResourceFixtureCapturedDonor", nullptr) == 512,
+				"the following matched draw can see the recorded donor");
+			List independent(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+			Require(DX12CustomComputeBufferSnapshotSize(independent.list.Get(),
+				L"ResourceFixtureCapturedDonor", nullptr) == 0,
+				"a different recording cannot use those donor constants");
+			Check(independent.list->Close());
+		}
+		recording.list->SetGraphicsRootDescriptorTable(0, gpu);
+	}
+
+	D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+	ComPtr<ID3DBlob> signature, shader;
+	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(), IID_PPV_ARGS(&root)));
+	constexpr char empty[] = "[numthreads(1,1,1)] void main() {}";
+	Check(D3DCompile(empty, sizeof(empty) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &shader, nullptr));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC compute{};
+	compute.pRootSignature = root.Get();
+	compute.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&pipeline)));
+	recording.list->SetComputeRootSignature(root.Get());
+	recording.list->SetPipelineState(pipeline.Get());
+	DX12IaHashState iaState;
+	iaState.vertexBuffers.push_back({0, 0, view});
+	DX12ModIaReplacement replacement;
+	DX12CommandListExecutor executor(device, native, iaState, {}, &replacement);
+	executor.RunCommandListLinks(Bunny::CommandListLinks{{}, {L"CommandListClothComputeFixture"}, {}}, true);
+	Require(executor.Changed(),
+		"record the source cloth shaders through the mod command-list runtime");
+
+	const auto *state = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureState");
+	const auto *mesh = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureVertices");
+	Require(state && state->uavResource && mesh && mesh->uavResource, "cloth runtime produced state and vertex buffers");
+	const auto stateBytes = UINT64{96 * sizeof(float)};
+	const auto meshBytes = mesh->uavByteWidth;
+	const auto *palette = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureSelect2");
+	const auto paletteBytes = palette && palette->uavResource ? palette->uavByteWidth : 0;
+	const auto *skin = testsBodySkin && !scopedSkin ?
+		EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureBodySkinOutput") : nullptr;
+	auto *skinResource = skin ? skin->uavResource : nullptr;
+	UINT64 skinBytes = skin && skinResource ? skin->uavByteWidth : 0;
+	if (scopedSkin) {
+		Require(replacement.vertexBufferStartSlot == 0 && replacement.vertexBuffers.size() == 1 &&
+			replacement.vertexBuffers[0].StrideInBytes == 40 && replacement.retainedResources.size() == 1,
+			"bind the GPU skin result directly as the 40-byte vertex stream");
+		skinResource = replacement.retainedResources.front();
+		skinBytes = replacement.vertexBuffers[0].SizeInBytes;
+	}
+	Require(!testsBodySkin || skinBytes == meshBytes, "the original body shader produced one complete skinning buffer");
+	const auto shaders = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
+	const bool testsPalette = shaders && std::any_of(shaders->begin(), shaders->end(), [](const auto &entry) {
+		const auto name = Bunny::IniDocumentText::ToLower(entry.first);
+		return name.starts_with(L"customshaderfixturebodypalette");
+	});
+	Require(!testsPalette || paletteBytes, "a configured palette pass must produce its GPU buffer");
+	const auto readbackBytes = stateBytes + meshBytes + paletteBytes + skinBytes;
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, readbackBytes);
+	D3D12_RESOURCE_BARRIER transitions[4]{};
+	transitions[0].Transition = {state->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	transitions[1].Transition = {mesh->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	UINT transitionCount = 2;
+	if (paletteBytes) {
+		transitions[transitionCount++].Transition = {palette->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	}
+	if (skinBytes) {
+		transitions[transitionCount++].Transition = {skinResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			scopedSkin ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+			D3D12_RESOURCE_STATE_COPY_SOURCE};
+	}
+	recording.list->ResourceBarrier(transitionCount, transitions);
+	recording.list->CopyBufferRegion(readback.Get(), 0, state->uavResource, 0, stateBytes);
+	recording.list->CopyBufferRegion(readback.Get(), stateBytes, mesh->uavResource, 0, meshBytes);
+	if (paletteBytes)
+		recording.list->CopyBufferRegion(readback.Get(), stateBytes + meshBytes, palette->uavResource, 0, paletteBytes);
+	if (skinBytes)
+		recording.list->CopyBufferRegion(readback.Get(), stateBytes + meshBytes + paletteBytes,
+			skinResource, 0, skinBytes);
+	if (scopedSkin) {
+		auto &barrier = transitions[transitionCount - 1];
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		recording.list->ResourceBarrier(1, &barrier);
+		DX12ConfigureNativePaletteTracking(false);
+	}
+	Check(recording.list->Close());
+	const auto queue = Queue(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recording.Submit(queue.Get());
+	Drain(device, queue.Get());
+
+	Require(meshBytes == nativeBytes.size(), "the cloth output covers the native vertex stream");
+	void *mapped = nullptr;
+	const D3D12_RANGE read{0, static_cast<SIZE_T>(readbackBytes)};
+	Check(readback->Map(0, &read, &mapped));
+	std::array<float, 96> values{};
+	memcpy(values.data(), mapped, sizeof(values));
+	const auto *positions = static_cast<const unsigned char *>(mapped) + stateBytes;
+	const auto *originalSkin = skinBytes ? positions + meshBytes + paletteBytes : nativeBytes.data();
+	float paletteError = 0.f;
+	if (paletteBytes) {
+		std::vector<unsigned char> expected;
+		Require(ReadFileBytes((config.parent_path() / L"expected-palette.buf").c_str(), &expected) &&
+			expected.size() == paletteBytes && paletteBytes % sizeof(float) == 0,
+			"load the reference for the generated GPU palette");
+		const auto *observed = positions + meshBytes;
+		for (size_t offset = 0; offset < paletteBytes; offset += sizeof(float)) {
+			float a = 0.f, b = 0.f;
+			memcpy(&a, observed + offset, sizeof(a));
+			memcpy(&b, expected.data() + offset, sizeof(b));
+			Require(std::isfinite(a), "generated palette rows are finite");
+			paletteError = (std::max)(paletteError, std::abs(a - b));
+		}
+	}
+	float skinError = 0.f;
+	if (skinBytes) {
+		std::vector<unsigned char> expected;
+		Require(ReadFileBytes((config.parent_path() / L"expected-body-skin.buf").c_str(), &expected) &&
+			expected.size() == skinBytes && skinBytes % sizeof(float) == 0,
+			"load the reference for original body skinning");
+		for (size_t offset = 0; offset < skinBytes; offset += sizeof(float)) {
+			float a = 0.f, b = 0.f;
+			memcpy(&a, originalSkin + offset, sizeof(a));
+			memcpy(&b, expected.data() + offset, sizeof(b));
+			Require(std::isfinite(a), "GPU skinned vertex components are finite");
+			skinError = (std::max)(skinError, std::abs(a - b));
+		}
+	}
+	size_t shifted = 0, untouched = 0;
+	for (size_t i = 0; i < wearBytes.size() / sizeof(UINT); ++i) {
+		UINT particle = 0;
+		memcpy(&particle, wearBytes.data() + i * sizeof(UINT), sizeof(particle));
+		const auto *before = originalSkin + i * 40;
+		const auto *after = positions + i * 40;
+		if (particle >= 2450) {
+			untouched += memcmp(before, after, 40) == 0;
+		} else {
+			std::array<float, 3> oldPosition{}, newPosition{};
+			memcpy(oldPosition.data(), before, sizeof(oldPosition));
+			memcpy(newPosition.data(), after, sizeof(newPosition));
+			shifted += std::abs(newPosition[0] - oldPosition[0] - 0.03f) < 0.00002f &&
+				std::abs(newPosition[1] - oldPosition[1]) < 0.00002f &&
+				std::abs(newPosition[2] - oldPosition[2]) < 0.00002f;
+		}
+	}
+	const D3D12_RANGE noWrite{};
+	readback->Unmap(0, &noWrite);
+	printf("cloth runtime particles=%g edges=%g triangles=%g valid=%g startup=%g epoch=%g shifted=%zu untouched=%zu\n",
+		values[92], values[93], values[94], values[95], values[7], values[8], shifted, untouched);
+	if (paletteBytes) {
+		printf("body palette GPU readback bytes=%llu max_abs_error=%.8g\n",
+			static_cast<unsigned long long>(paletteBytes), paletteError);
+		Require(paletteError < 0.00002f, "the original palette shader matches the CPU reference");
+	}
+	if (skinBytes) {
+		printf("body skin GPU readback bytes=%llu max_abs_error=%.8g\n",
+			static_cast<unsigned long long>(skinBytes), skinError);
+		Require(skinError < 0.00005f, "the original body skin shader matches the CPU reference");
+	}
+	if (recordingDonor) {
+		Check(recording.allocator->Reset());
+		Check(recording.list->Reset(recording.allocator.Get(), nullptr));
+		Require(DX12CustomComputeBufferSnapshotSize(native, L"ResourceFixtureCapturedDonor", nullptr) == 0,
+			"reset invalidates donor constants on a reused command list");
+		Check(recording.list->Close());
+	}
+	Require(values[92] == 2450 && values[93] == 14037 && values[94] == 11684 &&
+		values[95] == 1 && values[7] == 1 && values[8] == 1 && shifted == 7616 && untouched == 184496,
+		"production command-list runtime reproduces the cloth fixture");
+}
+
+void TestImmutableUploadAllocator(ID3D12Device *device)
+{
+	std::array<unsigned char, 80> vertices{};
+	DX12ImmutableUploadAllocator uploads;
+	ComPtr<ID3D12Resource> first, second;
+	D3D12_GPU_VIRTUAL_ADDRESS firstAddress = 0, secondAddress = 0;
+	Require(uploads.Allocate(device, vertices.data(), 80, first.GetAddressOf(), &firstAddress, 40, 128 * 1024) &&
+		uploads.Allocate(device, vertices.data(), 80, second.GetAddressOf(), &secondAddress, 40, 128 * 1024) &&
+		first.Get() == second.Get() && firstAddress == first->GetGPUVirtualAddress() &&
+		secondAddress == firstAddress + 80, "append immutable vertex packets at structured-buffer row offsets");
+}
+
+struct ComputePipelineStream
+{
+	alignas(void *) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rootType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
+	ID3D12RootSignature *root = nullptr;
+	alignas(void *) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE shaderType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS;
+	D3D12_SHADER_BYTECODE shader{};
+};
+
+void TestCachedComputePipeline(ID3D12Device *device)
+{
+	ComPtr<ID3D12Device2> native;
+	Check(device->QueryInterface(IID_PPV_ARGS(&native)));
+	ComPtr<ID3D12Device> wrapped = device;
+	void *pointer = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "pipeline library device wrapper");
+	wrapped.Attach(static_cast<ID3D12Device *>(pointer));
+	ComPtr<ID3D12Device1> libraryDevice;
+	Check(wrapped.As(&libraryDevice));
+	ComPtr<ID3D12PipelineLibrary1> library;
+	Check(libraryDevice->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&library)));
+
+	D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+	ComPtr<ID3DBlob> serialized, code;
+	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&root)));
+	constexpr char shader[] = "[numthreads(64,1,1)] void main() {}";
+	Check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, nullptr));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+	desc.pRootSignature = root.Get();
+	desc.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+	ComputePipelineStream stream;
+	stream.root = root.Get();
+	stream.shader = desc.CS;
+	const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{sizeof(stream), &stream};
+
+	ComPtr<ID3D12PipelineState> source, loaded, streamed;
+	Require(FAILED(library->LoadComputePipeline(L"missing", &desc, IID_PPV_ARGS(&loaded))) && !loaded,
+		"a missing cache entry does not publish a pipeline");
+	Check(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&source)));
+	Check(library->StorePipeline(L"compute", source.Get()));
+	source.Reset();
+	Check(native->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&source)));
+	Check(library->StorePipeline(L"stream", source.Get()));
+	source.Reset();
+	Check(library->LoadComputePipeline(L"compute", &desc, IID_PPV_ARGS(&loaded)));
+	Check(library->LoadPipeline(L"stream", &streamDesc, IID_PPV_ARGS(&streamed)));
+	DX12PsoShaderInfo directInfo{}, streamInfo{};
+	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(loaded.Get()), &directInfo) &&
+		directInfo.hasCS && directInfo.cs, "cached compute shader is available to mod matching and capture");
+	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(streamed.Get()), &streamInfo) &&
+		streamInfo.hasCS && streamInfo.cs == directInfo.cs, "cached compute stream preserves the shader identity");
+
+	const auto fixture = std::filesystem::current_path() /
+		(L"cached-compute-pipeline-" + std::to_wstring(GetCurrentProcessId()));
+	const auto fixes = fixture / L"ShaderFixes";
+	Require(std::filesystem::create_directories(fixes), "create pipeline override fixture");
+	const auto config = fixture / L"d3dx.ini";
+	std::ofstream(config) << "[ShaderOverrideCachedCompute]\nhash=" << std::hex << directInfo.cs <<
+		"\nchecktextureoverride=cs-t0\n";
+	wchar_t filename[32];
+	swprintf_s(filename, L"%016llx-cs.bin", static_cast<unsigned long long>(directInfo.cs));
+	const auto dump = fixes / filename;
+	std::ofstream(dump, std::ios::binary).write(static_cast<const char *>(desc.CS.pShaderBytecode), desc.CS.BytecodeLength);
+	Require(DX12ModRuntimeLoad(config.c_str()), "load shader action with an exported original shader");
+	const auto nativeLoaded = DX12WrapperRuntimeUtils::UnwrapPipelineState(loaded.Get());
+	Require(!DX12ModGetReplacementPipelineState(nativeLoaded), "an original shader dump preserves the existing PSO");
+	constexpr char changed[] = "[numthreads(32,1,1)] void main() {}";
+	ComPtr<ID3DBlob> replacement;
+	Check(D3DCompile(changed, sizeof(changed) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &replacement, nullptr));
+	std::ofstream(dump, std::ios::binary).write(static_cast<const char *>(replacement->GetBufferPointer()),
+		replacement->GetBufferSize());
+	Require(DX12ModRuntimeLoad(config.c_str()), "reload the changed shader");
+	Require(DX12ModGetReplacementPipelineState(nativeLoaded), "real shader bytecode differences still create a replacement PSO");
+	std::filesystem::remove(dump);
+	std::filesystem::remove(fixes);
+	std::filesystem::remove(config);
+	std::filesystem::remove(fixture);
+}
+
 void TestPreSkinDispatchParameters(ID3D12Device *device)
 {
 	ComPtr<ID3D12Device> wrappedDevice = device;
@@ -2467,7 +4288,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	const auto stem = L"dispatch-context-" + std::to_wstring(GetCurrentProcessId());
 	const auto iniPath = std::filesystem::current_path() / (stem + L".ini");
 	const auto dataPath = std::filesystem::current_path() / (stem + L".buf");
-	auto load = [&](uint32_t viewHash, bool supplyResource) {
+	auto load = [&](uint32_t viewHash, bool supplyResource, bool requireSecondSrv = false) {
 		std::ofstream ini(iniPath);
 		ini << "[Constants]\nglobal $after = -1\n[ShaderOverrideCompute]\nhash=" << std::hex << shaderInfo.cs
 			<< "\nchecktextureoverride=cs-t0\n[TextureOverrideSkin]\nhash=01234567\ncs_hash="
@@ -2476,6 +4297,8 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 			"$visits=$visits+1\n$kind=draw_type\n$x=thread_group_count_x\n"
 			"local $y=thread_group_count_y\nif draw_type == 8\nx87=$y\nendif\n"
 			"post $after=$y + thread_group_count_z + $boundary\n";
+		if (requireSecondSrv)
+			ini << "cs-t1=ResourceInput\n";
 		if (supplyResource) {
 			std::array<UINT, 64> contents{77};
 			std::ofstream data(dataPath, std::ios::binary);
@@ -2593,6 +4416,12 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	}
 	Require(value(L"$visits") == 3 && recordedDraws.size() == 4 && recordedDraws.back()[1] == 7,
 		"failed patch retries the matched script on identical bindings and arguments");
+	load(viewHash, true, true);
+	bind();
+	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
+	Require(recordedDraws.back()[0] == 1 && recordedDraws.back()[1] == 1 &&
+		recordedDraws.back()[2] == 1, "missing required SRV leaves the original dispatch intact");
+	captureOutput(3 * sizeof(UINT));
 	load(viewHash, true);
 	bind();
 	DX12WrapperRuntimeUtils::Dispatch(native, 6, 8, 9, dispatch);
@@ -2610,10 +4439,10 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	queue->ExecuteCommandLists(1, batch);
 	Drain(device, queue.Get());
 	void *mapped = nullptr;
-	D3D12_RANGE reads{0, 3 * sizeof(UINT)};
+	D3D12_RANGE reads{0, 4 * sizeof(UINT)};
 	Check(readback->Map(0, &reads, &mapped));
 	const auto *values = static_cast<const UINT*>(mapped);
-	const bool correct = values[0] == 11 && values[1] == 77 && values[2] == 77;
+	const bool correct = values[0] == 11 && values[1] == 77 && values[2] == 77 && values[3] == 11;
 	D3D12_RANGE noWrites{};
 	readback->Unmap(0, &noWrites);
 	std::filesystem::remove(dataPath);
@@ -2711,6 +4540,240 @@ void TestAutomaticDraws(ID3D12Device *device)
 	DX12HotPathState::Update();
 }
 
+void TestPhysicalDescriptorShadowAllocation(ID3D12Device *device)
+{
+	ComPtr<ID3D12Device> wrapped = device;
+	void *raw = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &raw),
+		"wrap the device used by the descriptor copy test");
+	wrapped.Attach(static_cast<ID3D12Device *>(raw));
+	constexpr UINT slots = 262144;
+	constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	const D3D12_DESCRIPTOR_HEAP_DESC visibleDesc{type, slots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	const D3D12_DESCRIPTOR_HEAP_DESC cpuDesc{type, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+	ComPtr<ID3D12DescriptorHeap> visible, cpu;
+	Check(wrapped->CreateDescriptorHeap(&visibleDesc, IID_PPV_ARGS(&visible)));
+	Check(wrapped->CreateDescriptorHeap(&cpuDesc, IID_PPV_ARGS(&cpu)));
+	const auto base = visible->GetCPUDescriptorHandleForHeapStart();
+	const auto staging = cpu->GetCPUDescriptorHandleForHeapStart();
+	const auto increment = wrapped->GetDescriptorHandleIncrementSize(type);
+	DX12DescriptorHeapShadowUtils::ResolvedHeapSlot source;
+	Require(DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(base.ptr, type, &source) &&
+		source.heap->readable && !source.heap->readable->GetFootprint().heaps,
+		"creating a game heap allocates no native shadow storage");
+	D3D12_SHADER_RESOURCE_VIEW_DESC nullView{};
+	nullView.Format = DXGI_FORMAT_R32_UINT;
+	nullView.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	nullView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	nullView.Buffer.NumElements = 1;
+	for (UINT index = 0; index < cpuDesc.NumDescriptors; ++index)
+		wrapped->CreateShaderResourceView(nullptr, &nullView, {staging.ptr + SIZE_T(index) * increment});
+
+	for (UINT slot = 0; slot < slots; slot += 256)
+		wrapped->CopyDescriptorsSimple(1, {base.ptr + SIZE_T(slot) * increment}, staging, type);
+	constexpr UINT boundary = 8192;
+	wrapped->CopyDescriptorsSimple(4, {base.ptr + SIZE_T(boundary - 2) * increment}, staging, type);
+	Require(source.heap->readable->CopyTo(boundary - 2, 4, staging),
+		"the physical mirror can read a range spanning two backing heaps");
+	const auto footprint = source.heap->readable->GetFootprint();
+	printf("descriptor shadow slots=%u nativeHeaps=%u mirroredSlots=%u\n",
+		slots, footprint.heaps, footprint.slots);
+	Require(footprint.heaps > 0 && footprint.heaps <= 32 && footprint.slots == slots,
+		"large game heaps do not create hundreds of native descriptor heap objects");
+	visible.Reset();
+	DX12DescriptorHeapShadowUtils::ResolvedHeapSlot released;
+	Require(!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(base.ptr, type, &released),
+		"releasing the application heap removes its shadow");
+
+	const D3D12_DESCRIPTOR_HEAP_DESC smallVisibleDesc{type, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	Check(wrapped->CreateDescriptorHeap(&smallVisibleDesc, IID_PPV_ARGS(&visible)));
+	const auto cbvBase = visible->GetCPUDescriptorHandleForHeapStart();
+	const auto uploadBuffer = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, 512);
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC first{uploadBuffer->GetGPUVirtualAddress(), 256};
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC second{first.BufferLocation + 256, 256};
+	wrapped->CreateConstantBufferView(&second, {cbvBase.ptr + increment});
+	DX12DescriptorHeapShadowUtils::ResolvedHeapSlot cbvSource;
+	Require(DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(cbvBase.ptr, type, &cbvSource) &&
+		cbvSource.heap->readable && cbvSource.heap->readable->GetFootprint().heaps == 0,
+		"a directly created CBV consumes no native mirror until a patch needs it");
+
+	// The logical record still names the second address after the native
+	// interop write. Copying adjacent source ranges to scattered destinations
+	// must preserve both the opaque descriptor and destination ordering.
+	wrapped->CreateConstantBufferView(&second, staging);
+	device->CreateConstantBufferView(&first, staging);
+	const D3D12_CPU_DESCRIPTOR_HANDLE scatterDst[]{cbvBase, {cbvBase.ptr + 2 * SIZE_T(increment)}};
+	const D3D12_CPU_DESCRIPTOR_HANDLE adjacentSrc[]{staging, {staging.ptr + increment}};
+	wrapped->CreateConstantBufferView(&second, adjacentSrc[1]);
+	wrapped->CopyDescriptors(2, scatterDst, nullptr, 2, adjacentSrc, nullptr, type);
+
+	void *uploadData = nullptr;
+	const D3D12_RANGE noRead{};
+	Check(uploadBuffer->Map(0, &noRead, &uploadData));
+	const UINT expected[]{41, 106, 106};
+	memcpy(uploadData, expected, sizeof(UINT));
+	memcpy(static_cast<char *>(uploadData) + 256, expected + 1, sizeof(UINT));
+	uploadBuffer->Unmap(0, nullptr);
+	ComPtr<ID3D12DescriptorHeap> patched;
+	Check(device->CreateDescriptorHeap(&smallVisibleDesc, IID_PPV_ARGS(&patched)));
+	const auto patchedBase = patched->GetCPUDescriptorHandleForHeapStart();
+	Require(DX12DescriptorHeapShadowUtils::CopyReadableDescriptors(cbvSource, 3, patchedBase),
+		"a table patch preserves scattered opaque copies and materializes the deferred CBV");
+
+	D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 3, 0, 0, 0};
+	D3D12_ROOT_PARAMETER roots[2]{};
+	roots[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	roots[0].DescriptorTable = {1, &range};
+	roots[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	const D3D12_ROOT_SIGNATURE_DESC signature{2, roots};
+	ComPtr<ID3DBlob> serialized, shader;
+	Check(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr));
+	constexpr char code[] = "cbuffer A:register(b0){uint a;}; cbuffer B:register(b1){uint b;};"
+		"cbuffer C:register(b2){uint c;};"
+		"RWStructuredBuffer<uint> result:register(u0);"
+		"[numthreads(1,1,1)] void main(){result[0]=a;result[1]=b;result[2]=c;}";
+	Check(D3DCompile(code, sizeof(code) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0,
+		&shader, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+		IID_PPV_ARGS(&root)));
+	ComPtr<ID3D12PipelineState> pipeline;
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+	pipelineDesc.pRootSignature = root.Get();
+	pipelineDesc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+	Check(device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&pipeline)));
+	D3D12_HEAP_PROPERTIES outputHeap{};
+	outputHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	auto outputDesc = uploadBuffer->GetDesc();
+	outputDesc.Width = sizeof(expected);
+	outputDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	ComPtr<ID3D12Resource> output;
+	Check(device->CreateCommittedResource(&outputHeap, D3D12_HEAP_FLAG_NONE, &outputDesc,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&output)));
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(expected));
+	List recording(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	ID3D12DescriptorHeap *bound[]{patched.Get()};
+	recording.list->SetDescriptorHeaps(1, bound);
+	recording.list->SetComputeRootSignature(root.Get());
+	recording.list->SetComputeRootDescriptorTable(0, patched->GetGPUDescriptorHandleForHeapStart());
+	recording.list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
+	recording.list->SetPipelineState(pipeline.Get());
+	recording.list->Dispatch(1, 1, 1);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Transition = {output.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	recording.list->ResourceBarrier(1, &barrier);
+	recording.list->CopyBufferRegion(readback.Get(), 0, output.Get(), 0, sizeof(expected));
+	Check(recording.list->Close());
+	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recording.Submit(queue.Get());
+	Drain(device, queue.Get());
+	void *readData = nullptr;
+	const D3D12_RANGE read{0, sizeof(expected)};
+	Check(readback->Map(0, &read, &readData));
+	const bool correct = memcmp(readData, expected, sizeof(expected)) == 0;
+	const D3D12_RANGE noWrite{};
+	readback->Unmap(0, &noWrite);
+	Require(correct, "the patched shader reads the opaque and deferred CBV values in table order");
+	wrapped->CreateShaderResourceView(nullptr, &nullView, {cbvBase.ptr + increment});
+	Require(DX12DescriptorHeapShadowUtils::CopyReadableDescriptors(cbvSource, 2, patchedBase),
+		"an opaque overwrite clears the previous deferred CBV marker");
+}
+
+void TestDescriptorCopyStress(ID3D12Device *device, UINT resourcesPerScene)
+{
+	constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	constexpr UINT descriptorsPerResource = 20;
+	constexpr UINT batch = 8;
+	const UINT copiesPerFrame = resourcesPerScene * descriptorsPerResource;
+	const D3D12_DESCRIPTOR_HEAP_DESC uploadDesc{type, resourcesPerScene * 2};
+	const D3D12_DESCRIPTOR_HEAP_DESC visibleDesc{
+		type, copiesPerFrame, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	ComPtr<ID3D12DescriptorHeap> upload, visible;
+	Check(device->CreateDescriptorHeap(&uploadDesc, IID_PPV_ARGS(&upload)));
+	Check(device->CreateDescriptorHeap(&visibleDesc, IID_PPV_ARGS(&visible)));
+	void *uploadPtr = upload.Get();
+	void *visiblePtr = visible.Get();
+	DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(S_OK, device, &uploadDesc, &uploadPtr);
+	DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(S_OK, device, &visibleDesc, &visiblePtr);
+	const auto stride = device->GetDescriptorHandleIncrementSize(type);
+	const auto uploadBase = upload->GetCPUDescriptorHandleForHeapStart();
+	const auto visibleBase = visible->GetCPUDescriptorHandleForHeapStart();
+
+	constexpr UINT64 alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+	D3D12_HEAP_DESC backingDesc{};
+	backingDesc.SizeInBytes = alignment * resourcesPerScene;
+	backingDesc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+	backingDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+	ComPtr<ID3D12Heap> backing;
+	Check(device->CreateHeap(&backingDesc, IID_PPV_ARGS(&backing)));
+	D3D12_RESOURCE_DESC bufferDesc{};
+	bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	bufferDesc.Width = 256;
+	bufferDesc.Height = 1;
+	bufferDesc.DepthOrArraySize = 1;
+	bufferDesc.MipLevels = 1;
+	bufferDesc.SampleDesc.Count = 1;
+	bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	std::vector<ComPtr<ID3D12Resource>> buffers(resourcesPerScene);
+	D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+	srv.Format = DXGI_FORMAT_R32_UINT;
+	srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srv.Buffer.NumElements = 8;
+	for (UINT i = 0; i < resourcesPerScene; ++i) {
+		Check(device->CreatePlacedResource(backing.Get(), i * alignment, &bufferDesc,
+			D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffers[i])));
+		for (UINT variant = 0; variant < 2; ++variant) {
+			const D3D12_CPU_DESCRIPTOR_HANDLE handle{
+				uploadBase.ptr + SIZE_T(variant * resourcesPerScene + i) * stride};
+			srv.Buffer.FirstElement = variant;
+			device->CreateShaderResourceView(buffers[i].Get(), &srv, handle);
+			DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(
+				device, buffers[i].Get(), &srv, handle);
+		}
+	}
+	std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> destinations(copiesPerFrame);
+	std::array<std::vector<D3D12_CPU_DESCRIPTOR_HANDLE>, 2> sources;
+	for (auto &handles : sources)
+		handles.resize(copiesPerFrame);
+	for (UINT i = 0; i < copiesPerFrame; ++i) {
+		destinations[i].ptr = visibleBase.ptr + SIZE_T(i) * stride;
+		const UINT resource = (i * 13) % resourcesPerScene;
+		for (UINT variant = 0; variant < 2; ++variant)
+			sources[variant][i].ptr = uploadBase.ptr +
+				SIZE_T(resource + variant * resourcesPerScene) * stride;
+	}
+
+	const auto previousMode = DX12HuntGetMode();
+	for (const bool hunting : {false, true}) {
+		DX12HuntApplyConfiguration(hunting ? HUNTING_MODE_ENABLED : HUNTING_MODE_DISABLED);
+		std::vector<double> milliseconds;
+		for (UINT frame = 0; frame < 42; ++frame) {
+			const auto start = std::chrono::steady_clock::now();
+			const auto &src = sources[frame % 2];
+			for (UINT i = 0; i < copiesPerFrame; i += batch) {
+				device->CopyDescriptors(batch, &destinations[i], nullptr, batch, &src[i], nullptr, type);
+				DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
+					device, batch, &destinations[i], nullptr, batch, &src[i], nullptr, type);
+			}
+			if (frame >= 6) {
+				milliseconds.push_back(std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - start).count());
+			}
+		}
+		DescriptorRecord last;
+		Require(DX12DescriptorHeapShadowUtils::FindLatestDescriptor(destinations.back().ptr, &last) &&
+			last.resource == buffers[((copiesPerFrame - 1) * 13) % resourcesPerScene].Get() &&
+			last.srv.Buffer.FirstElement == 1, "stress copy preserves the final descriptor binding");
+		std::sort(milliseconds.begin(), milliseconds.end());
+		printf("resources=%u copies_per_frame=%u hunting=%u samples=%zu median_ms=%.3f p95_ms=%.3f\n",
+			resourcesPerScene, copiesPerFrame, hunting ? 1u : 0u, milliseconds.size(),
+			milliseconds[milliseconds.size() / 2], milliseconds[(milliseconds.size() * 95 + 99) / 100 - 1]);
+	}
+	DX12HuntApplyConfiguration(previousMode);
+}
+
 void TestDescriptors(ID3D12Device *device, bool benchmark)
 {
 	constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -2761,6 +4824,69 @@ void TestDescriptors(ID3D12Device *device, bool benchmark)
 		Require(DX12DescriptorHeapShadowUtils::FindLatestDescriptor(dst[i].ptr, &record) &&
 			record.srv.Buffer.NumElements == i + 1, "scattered descriptor value");
 	}
+
+	if (!benchmark) {
+		DX12DescriptorHeapShadowUtils::ResolvedHeapSlot resolved;
+		Require(DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(dst[0].ptr, type, &resolved),
+			"resolve descriptor slot for version reuse");
+		const auto &versions = *resolved.heap->stateLocks;
+		DescriptorHeapRecord::StateLocks::SlotIdentity first, reused, changed;
+		Require(versions.ObserveSlotIdentity(resolved.slot, &first) && first.valueId != 0,
+			"read published descriptor identity");
+		const UINT64 heapVersion = versions.ReadVersion();
+		DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
+			device, 8, dst, nullptr, 8, src, nullptr, type);
+		Require(versions.ObserveSlotIdentity(resolved.slot, &reused) &&
+			reused.version == first.version && reused.valueId == first.valueId &&
+			versions.ReadVersion() == heapVersion, "identical descriptors reuse their slot and heap versions");
+		DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
+			device, 8, dst, nullptr, 8, reversed, nullptr, type);
+		Require(versions.ObserveSlotIdentity(resolved.slot, &changed) &&
+			changed.version > reused.version && changed.valueId != reused.valueId &&
+			versions.ReadVersion() > heapVersion, "changed descriptors advance their slot and heap versions");
+		DX12DescriptorHeapShadowUtils::EraseDescriptor(dst[0].ptr);
+		Require(versions.ObserveSlotIdentity(resolved.slot, &reused) &&
+			reused.valueId == 0 && reused.version > changed.version, "erasing a descriptor invalidates its identity");
+		DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
+			device, 8, dst, nullptr, 8, src, nullptr, type);
+		Require(versions.ObserveSlotIdentity(resolved.slot, &first) && first.valueId != 0 &&
+			first.version > reused.version, "a copy repopulates an invalidated slot");
+
+		const auto mode = DX12HuntGetMode();
+		DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED);
+		AcquireSRWLockShared(&gDescriptorLock);
+		const auto heap = gDescriptorHeapByPtr.find(dest.Get());
+		const bool keptSparse = heap != gDescriptorHeapByPtr.end() &&
+			!gDescriptorHeaps[heap->second].IsMaterialized();
+		ReleaseSRWLockShared(&gDescriptorLock);
+
+		DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
+			device, 8, dst, nullptr, 8, reversed, nullptr, type);
+		DescriptorRecord record;
+		const bool copiedInHunting = DX12DescriptorHeapShadowUtils::FindLatestDescriptor(dst[0].ptr, &record) &&
+			record.srv.Buffer.NumElements == 8;
+		DX12HuntApplyConfiguration(mode);
+		Require(keptSparse, "Hunting outside a frame capture keeps sparse descriptor storage");
+		Require(copiedInHunting, "Hunting preserves sparse descriptor reads and writes");
+
+		const auto upload = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, 2048);
+		const UINT64 address = upload->GetGPUVirtualAddress();
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC views[]{
+			{address, 256}, {address + 256, 512}, {address + 1024, 1024}
+		};
+		for (size_t i = 0; i < ARRAYSIZE(views); ++i) {
+			const auto handle = src[i == 1 ? 1 : 0];
+			device->CreateConstantBufferView(&views[i], handle);
+			DX12ResourceTrackerHookRuntime::RecordCreatedConstantBufferView(device, &views[i], handle);
+		}
+		DescriptorRecord firstCbv, secondCbv;
+		Require(DX12DescriptorHeapShadowUtils::FindLatestDescriptor(src[0].ptr, &firstCbv) &&
+			DX12DescriptorHeapShadowUtils::FindLatestDescriptor(src[1].ptr, &secondCbv) &&
+			firstCbv.kindId == DescriptorKind::CBV_ID && secondCbv.kindId == DescriptorKind::CBV_ID &&
+			firstCbv.cbv.BufferLocation == views[2].BufferLocation && firstCbv.cbv.SizeInBytes == views[2].SizeInBytes &&
+			secondCbv.cbv.BufferLocation == views[1].BufferLocation && secondCbv.cbv.SizeInBytes == views[1].SizeInBytes,
+			"rewriting one CBV preserves values in other destination slots");
+	}
 }
 }
 
@@ -2771,7 +4897,64 @@ int main(int argc, char **argv)
 			TestEarlyConfig();
 			return 0;
 		}
-		const bool benchmark = argc == 2 && !strcmp(argv[1], "--descriptors");
+		if (argc == 2 && !strcmp(argv[1], "--shader-regex-runtime")) {
+			TestShaderRegexExclusions();
+			return 0;
+		}
+		if (argc == 3 && !strcmp(argv[1], "--yixuan-hair-config")) {
+			Require(DX12ModRuntimeLoad(std::filesystem::path(argv[2]).c_str()), "load hair preview INI");
+			const auto producer = gTextureOverrides.find(0x06775445u);
+			const auto donor = gTextureOverrides.find(0x22e04b98u);
+			Require(producer != gTextureOverrides.end() && producer->second.size() == 1 &&
+				donor != gTextureOverrides.end() && donor->second.size() == 1, "loaded hair and head IB overrides");
+			const auto &hair = producer->second.front();
+			const auto &head = donor->second.front();
+			Require(IsComputePreSkinTextureOverride(hair) && IsComputePreSkinTextureOverride(head) &&
+				head.nativePaletteDrawCapture && hair.nativePaletteDrawCapture &&
+				head.preSkinCsSrvResources.empty() && hair.preSkinCsSrvResources.empty() &&
+				head.preSkinMatchCsSrvHashes.size() == 3 && hair.preSkinMatchCsSrvHashes.size() == 3,
+				"native dispatch matcher selects the two passive palette captures");
+			puts("PASS ZZMIDX12 hair and native palette configuration");
+			return 0;
+		}
+		if (argc == 3 && !strcmp(argv[1], "--yixuan-face-config")) {
+			std::wstring status;
+			Require(DX12ModRuntimeLoad(std::filesystem::path(argv[2]).c_str(), &status), "load installed face preview INI");
+			const auto candidates = gTextureOverrides.find(0xda5661acu);
+			if (candidates == gTextureOverrides.end() || candidates->second.size() != 1) {
+				fwprintf(stderr, L"Load: %ls\n", status.c_str());
+				for (const auto &[hash, sections] : gTextureOverrides)
+					for (const auto &section : sections)
+						fwprintf(stderr, L"%08x %ls\n", hash, section.section.c_str());
+			}
+			Require(candidates != gTextureOverrides.end() && candidates->second.size() == 1,
+				"one installed override for the validated face IB");
+			const auto &face = candidates->second.front();
+			Require(face.hasCsHash && face.csHash == 0x0e413398e86f7c2dull &&
+				face.preSkinMatchCsSrvHashes.size() == 3 && face.preSkinCsSrvResources.size() == 2,
+				"face producer selects three native inputs and replaces position and blend");
+			Require(HasExplicitPreSkinDispatchOverride(face) && std::any_of(face.actions.begin(), face.actions.end(),
+				[](const auto &action) { return action.kind == Bunny::CommandListActionKind::Dispatch &&
+					action.args[0] == 59 && action.args[1] == 1 && action.args[2] == 1; }),
+				"face uses all 59 groups for the replacement vertices");
+			Require(gCommandLists.find(L"commandlist\\zzmi\\settextures") != gCommandLists.end() ||
+				gCommandLists.find(L"CommandList\\ZZMI\\SetTextures") != gCommandLists.end(),
+				"installed ZZMI texture command list resolves");
+			Require(Bunny::MigotoCommandListParserText::ResolveCommandListReference(
+				L"CommandList\\ZZMI\\SetTextures", L"Mods\\Yixuan\\DX12-Face.ini") == L"CommandList\\ZZMI\\SetTextures" &&
+				Bunny::MigotoCommandListParserText::ResolveCommandListReference(
+					L"CustomShaderLocal", L"Mods\\Yixuan") == L"CustomShader\\Mods\\Yixuan\\Local",
+				"qualified calls stay absolute while local custom shader calls keep their namespace");
+			MigotoCommandVmUtils::State vm;
+			vm.call.PixelShaderHash = 0xeede8fa1d6bc98fcull;
+			Require(vm.EvaluateBool(L"ps_hash0 == 39164 && ps_hash1 == 54972 && ps_hash2 == 36769 && ps_hash3 == 61150"),
+				"pixel shader hash can be compared exactly in the texture profile");
+			puts("PASS installed ZZMIDX12 face preview and texture core configuration");
+			return 0;
+		}
+		const bool huntingBenchmark = argc == 2 && !strcmp(argv[1], "--descriptors-hunting");
+		const bool descriptorStress = argc == 3 && !strcmp(argv[1], "--descriptor-stress");
+		const bool benchmark = descriptorStress || huntingBenchmark || (argc == 2 && !strcmp(argv[1], "--descriptors"));
 		ComPtr<ID3D12Debug> debug;
 		if (!benchmark && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
 			debug->EnableDebugLayer();
@@ -2781,8 +4964,106 @@ int main(int argc, char **argv)
 		Check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
 		ComPtr<ID3D12Device> device;
 		Check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+		if (argc == 2 && !strcmp(argv[1], "--cached-compute-pipeline")) {
+			TestCachedComputePipeline(device.Get());
+			puts("PASS DX12 cached compute pipeline audit");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--async-barrier-collect")) {
+			TestAsyncBarrierCollect(device.Get());
+			puts("PASS DX12 async barrier collect audit");
+			return 0;
+		}
+		if (descriptorStress) {
+			Require(!strcmp(argv[2], "2000") || !strcmp(argv[2], "3000"), "use 2000 or 3000 stress resources");
+			TestDescriptorCopyStress(device.Get(), !strcmp(argv[2], "2000") ? 2000u : 3000u);
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--physical-descriptor-shadow")) {
+			TestPhysicalDescriptorShadowAllocation(device.Get());
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--immutable-upload")) {
+			TestImmutableUploadAllocator(device.Get());
+			puts("PASS DX12 immutable upload audit");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--native-palette-uploads")) {
+			TestNativePaletteUploads(device.Get());
+			puts("PASS DX12 native palette uploads audit");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--declared-mod-buffer-arrays")) {
+			TestDeclaredModBufferArrays(device.Get());
+			Check(device->GetDeviceRemovedReason());
+			puts("PASS DX12 declared mod buffer arrays");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--named-compute-buffer-views")) {
+			TestNamedComputeBufferViews(device.Get());
+			Check(device->GetDeviceRemovedReason());
+			puts("PASS DX12 named compute buffer views");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--custom-compute-commands")) {
+			TestCustomComputeCommands(device.Get());
+			Check(device->GetDeviceRemovedReason());
+			puts("PASS DX12 custom compute commands");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--preskin-reload-retirement")) {
+			TestPreSkinReloadRetirement(device.Get());
+			Check(device->GetDeviceRemovedReason());
+			puts("PASS DX12 reload retirement");
+			return 0;
+		}
+		if (argc == 3 && !strcmp(argv[1], "--recorded-cloth-fixture")) {
+			TestRecordedClothFixture(device.Get(), std::filesystem::absolute(argv[2]));
+			Check(device->GetDeviceRemovedReason());
+			puts("PASS DX12 recorded cloth fixture");
+			return 0;
+		}
+		if (argc == 3 && !strcmp(argv[1], "--recorded-skin-fixture")) {
+			DX12DiagLog::Open();
+			TestRecordedSkinFixture(device.Get(), std::filesystem::absolute(argv[2]));
+			Check(device->GetDeviceRemovedReason());
+			DX12DiagLog::Close();
+			puts("PASS DX12 recorded skin fixture");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--ordered-graphics-srv")) {
+			TestOrderedGraphicsSrv(device.Get());
+			Check(device->GetDeviceRemovedReason());
+			puts("PASS DX12 WARP ordered graphics SRV audit");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--latency-caches")) {
+			TestLatencyCaches(device.Get());
+			TestLatencyCommandRouting(device.Get());
+			Check(device->GetDeviceRemovedReason());
+			puts("PASS DX12 latency caches");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--hud-slots")) {
+			TestOverlay(device.Get());
+			Check(device->GetDeviceRemovedReason());
+			puts("PASS DX12 HUD slots");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--preskin-dispatch")) {
+			TestPreSkinDispatchParameters(device.Get());
+			Check(device->GetDeviceRemovedReason());
+			puts("PASS DX12 WARP pre-skin dispatch audit");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--hunting-ia-navigation")) {
+			TestHuntingActiveIaBuffers(device.Get());
+			return 0;
+		}
+		if (huntingBenchmark)
+			DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED);
 		TestDescriptors(device.Get(), benchmark);
-		if (benchmark)
+		if (benchmark || (argc == 2 && !strcmp(argv[1], "--hunting-descriptors")))
 			return 0;
 		TestConfiguredInputScopes();
 		TestFileConditions();
@@ -2793,6 +5074,8 @@ int main(int argc, char **argv)
 		TestSettingsHotkeys();
 		TestHuntingKeyBindings();
 		TestHuntingModes();
+		TestHuntingActiveIaBuffers(device.Get());
+		TestProfilingStageOverview();
 		TestKeyConditions();
 		TestControllerInputs();
 		TestSharedModTriggers();
@@ -2804,6 +5087,8 @@ int main(int argc, char **argv)
 		TestUnaryMath();
 		TestFrameTiming();
 		TestRandomExpression();
+		TestLatencyCaches(device.Get());
+		TestLatencyCommandRouting(device.Get());
 		TestInstancedDraws(device.Get());
 		TestAutomaticDraws(device.Get());
 		TestReadback(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -2819,7 +5104,13 @@ int main(int argc, char **argv)
 		TestSwapChain(factory.Get(), device.Get());
 		TestOverlay(device.Get());
 		TestDrawCallParameters(device.Get());
+		TestOrderedGraphicsSrv(device.Get());
 		TestPreSkinDispatchParameters(device.Get());
+		TestImmutableUploadAllocator(device.Get());
+		TestNativePaletteUploads(device.Get());
+		TestDeclaredModBufferArrays(device.Get());
+		TestNamedComputeBufferViews(device.Get());
+		TestCustomComputeCommands(device.Get());
 		if (debug) {
 			ComPtr<ID3D12InfoQueue> info;
 			Check(device.As(&info));
