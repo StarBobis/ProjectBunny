@@ -17,7 +17,7 @@ run = CustomShaderDraw
 
 共享图形根签名提供 space 0 的 t0–t127 与 s0 线性 clamp 采样器，t120 用于 IniParams。默认深度和模板关闭，输出单个非 MSAA 颜色目标。不能把游戏的整套根签名或 DX11 管线合并规则作为隐含前提。
 
-`cs` 等阶段名能被解析，但这里的文件编译与图形 PSO 路径只接入 VS/PS，不把 `cs = 文件` 当作已实现的独立计算着色器调用。
+只配置 `cs` 的自定义元素可以从带 GPU 记录上下文的替换命令列表调用。图形元素与计算元素分别创建各自的 PSO。
 
 ## 当前可直接配置的图形状态
 
@@ -41,9 +41,24 @@ draw = 3, 0
 
 混合操作支持 add、subtract、rev_subtract、min、max；常用因子为 zero、one、src_alpha、inv_src_alpha、src_color、dest_color 及对应逆值。
 
-当前 INI 配置会忽略 `alpha`、`fill`、`front` 和 `sample_mask`。光栅化使用实心填充，正面按顺时针判断。
+当前独立图形路径会忽略 `alpha`、`fill`、`front` 和 `sample_mask`。光栅化使用实心填充，正面按顺时针判断。
 
 深度、模板、采样器和逐目标混合的完整 DX11 状态集合不视为兼容。需要这些状态时，先核对当前执行路径，避免得到默认状态却误以为配置生效。
+
+## 沿用调用者的图形管线
+
+在替换绘制里，用 `scope = caller` 保留当前管线的顶点阶段、输入布局和根签名。在该作用域内可配置混合、剔除、深度状态，以及通过 `ps` 指定像素着色器。像素着色器可以是 `.hlsl` 或预编译字节码。
+
+```ini
+[CustomShaderMaskPass]
+scope = caller
+ps = capture_mask.dxil
+cull = back
+depth_enable = true
+drawindexed = from_caller
+```
+
+像素着色器的输入签名和资源寄存器须与继承的顶点输出及根签名相容。该调用沿用已经绑定的渲染目标。管线创建失败时跳过这条自定义绘制，后续绘制继续使用游戏原管线。
 
 ## draw / dispatch
 
@@ -66,4 +81,36 @@ draw = 3, 0
 
 三种 `auto` 写法适用于普通替换命令列表。数量按实际绑定的视图计算，游戏绑定和 Mod 替换绑定都可用。未绑定、步长为零、索引格式不支持或数据不足一个元素时，跳过该次绘制。旧版 DX12 的 `drawindexed = auto` 会继承调用者的实例范围，依赖这一行为的 Mod 请改用 `drawindexedinstanced = auto`。
 
-`dispatch` 作用于相应计算替换路径；它不使本页的图形元素自动创建独立计算 PSO。完整图形文件结构见[常用写法](./recipes)。
+完整图形文件结构见[常用写法](./recipes)。
+
+## 计算着色器的临时纹理
+
+用 `compute_scope = recording` 为当前命令列表声明可由计算着色器写入的纹理。以下示例先写入两层纹理，再在同一次命令列表调用中通过 SRV 读取。着色器分别声明 `RWTexture2DArray<uint> : register(u0)` 与 `Texture2DArray<uint> : register(t0)`。
+
+```ini
+[ResourceLayers]
+type = RWTexture2DArray
+width = 128
+height = 64
+array = 2
+format = R32_UINT
+compute_scope = recording
+
+[CustomShaderWriteLayers]
+cs = write_layers.hlsl
+cs-u0 = ResourceLayers
+dispatch = 16, 8, 2
+
+[CustomShaderReadLayers]
+cs = read_layers.hlsl
+cs-t0 = ResourceLayers
+dispatch = 16, 8, 2
+
+[CommandListProcessLayers]
+run = CustomShaderWriteLayers
+if compute_dispatch_succeeded
+    run = CustomShaderReadLayers
+endif
+```
+
+单张纹理使用 `RWTexture2D` 和 `Texture2D`，省略 `array`。纹理有一个 mip，格式须支持 GPU 的 typed UAV 写入，声明维度须与着色器一致。首个派发负责初始化后续会访问的像素和层。同一派发中，资源只能以 SRV 或 UAV 之一绑定。每次命令列表调用须先完成写入才能读取，纹理也随所属记录失效。

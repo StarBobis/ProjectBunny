@@ -40,6 +40,12 @@ run = CommandListApply
 
 命令能被解析与能在所有钩子执行是两回事。绘制、纹理捕获、计算和自定义元素各自需要相应资源上下文。
 
+在替换绘制的命令列表里，`ps_srv_format(4)`、`ps_srv_width(4)`、`ps_srv_height(4)` 和 `ps_srv_mips(4)` 读取当前应用绘制原来的像素着色器 `t4`。格式是 SRV 视图的 DXGI 格式，宽、高和 mip 数是底层二维纹理的属性。缺少可辨识的二维纹理绑定时返回 0。属性查询使用记录中的描述符，无需 GPU 读回。
+
+用 `ps-t4 = ref ResourceNormalMap unless_null` 或 `vs-t4 = ref ResourceNormalMap unless_null` 做可选绑定。资源为空或无法解析时保留同一次绘制原有的绑定，包括前面命令已经选中的替换纹理。
+
+计算 `CustomShader` 可设置 `compute_ini_params = local`。此时该次调用的 `xN/yN/zN/wN` 从零开始，按执行顺序写入和读取，供其 `t120` 的 `IniParams` 使用。局部值在调用结束后释放，其他命令列表继续使用自己的参数。默认模式沿用全局 `IniParams`。
+
 ## pre / post
 
 支持命令列表链接的 `run`、`pre/pre run/prerun`、`post/post run/postrun` 写法；数值与 IniParams 还支持 `post` 赋值。
