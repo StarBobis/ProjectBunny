@@ -125,7 +125,7 @@ public:
 		ID3D12Resource *resource, UINT subresource, const D3D12_RANGE *readRange, void **data);
 	static void WrappedResourceUnmap(
 		ID3D12Resource *resource, UINT subresource,
-		const D3D12_RANGE *writtenRange, const void *caller);
+		const D3D12_RANGE *writtenRange, UINT64 resourceWidth, const void *caller);
 };
 
 

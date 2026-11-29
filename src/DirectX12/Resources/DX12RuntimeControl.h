@@ -3,6 +3,8 @@
 #pragma once
 
 #include "DX12ResourceHookRuntime.h"
+#include "../Runtime/DX12Mcp.h"
+#include "../Runtime/DX12McpMonitor.h"
 #include "../Config/DX12HuntingHotkeys.h"
 #include "../Core/DX12Diagnostics.h"
 #include "../Core/Diag/DX12CrashReport.h"
@@ -109,6 +111,8 @@ public:
 		Initialized = true;
 		LoadRealD3D12 = loadRealD3D12;
 
+		DX12McpMonitor::Attach();
+		DX12McpMonitor::Emit(DX12McpMonitor::Kind::Phase, "runtime_initialize");
 		DX12RuntimeState::SetModule(module);
 #if DX12_TIMING_BUILD
 		DX12DiagLog::Open();
@@ -126,6 +130,14 @@ public:
 		std::wstring configPath = Bunny::MigotoConfigLocator::FindDefaultConfigPath(module);
 		ConfigLoaded = Config.Load(configPath.c_str());
 		if (ConfigLoaded) {
+			bool mcp = false;
+			bool backgroundTimings = false;
+			int traceFrames = 0;
+			Config.Ini().GetBool(L"System", L"mcp_enabled", &mcp);
+			Config.Ini().GetBool(L"System", L"timing_background", &backgroundTimings);
+			DX12DiagProf::SetBackgroundTimings(backgroundTimings);
+			Config.Ini().GetInt(L"System", L"mcp_trace_startup_frames", &traceFrames);
+			DX12Mcp::Configure(mcp, traceFrames > 0 && traceFrames <= 300 ? traceFrames : 0);
 			DX12_LOG("DX12Config",
 				"\"path\":\"%S\"",
 				Config.Path().c_str());
@@ -156,6 +168,7 @@ public:
 	static void Shutdown()
 	{
 		DX12_LOG_TEXT("*** 3DMigoto DX12 runtime shutting down ***\n");
+		DX12Mcp::Close();
 		DX12NativeOverlayShutdown();
 #if DX12_TIMING_BUILD
 		DX12WaitHooks::Shutdown();
@@ -170,6 +183,7 @@ public:
 		DX12DiagLog::Close();
 		LoadRealD3D12 = nullptr;
 		Initialized = false;
+		DX12McpMonitor::Detach();
 	}
 };
 
@@ -204,7 +218,12 @@ public:
 		const LONG actions = InterlockedExchange(&PendingActions, 0);
 		if (!actions)
 			return false;
+		Apply(actions);
+		return true;
+	}
 
+	static void Apply(LONG actions)
+	{
 		if (HasAction(actions, DX12UiActionBits::InputToggled))
 			DX12OverlayStatusState::SetTemporary(DX12HuntingHotkeys::Instance().InputStatus(), 1500);
 
@@ -260,7 +279,6 @@ public:
 			HandleProfilingHudCycle();
 		if (HasAction(actions, DX12UiActionBits::ProfHudFreeze))
 			HandleProfilingHudFreeze();
-		return true;
 	}
 
 	static void HandleProfilingHudCycle()
@@ -300,21 +318,25 @@ public:
 		return (actions & static_cast<LONG>(action)) != 0;
 	}
 
-	static void RunFrameAnalysisRequest()
+	static bool RunFrameAnalysisRequest()
 	{
 		DX12_LOG("DX12UiAction", "\"action\":\"FrameAnalysisRequest\"");
+		if (DX12FrameAnalysis::IsActive() || DX12ShaderDumpIsBusy())
+			return false;
 		if (!DX12RuntimeState::IsHuntingMode()) {
 			DX12_LOG("FrameAnalysisBeginFailed", "\"reason\":\"requires_hunting_mode\"");
 			DX12OverlayStatusState::SetWarning(L"Enable Hunting before Frame Dump");
-			return;
+			return false;
 		}
 		if (DX12FrameAnalysis::Begin()) {
 			DX12FrameAnalysis::LogJsonFunc("FrameAnalysisArmed", nullptr);
 			DX12FrameAnalysis::RequestCapture();
 			DX12OverlayStatusState::SetStatus(L"Frame analysis armed");
+			return true;
 		} else {
 			DX12_LOG("FrameAnalysisBeginFailed", "\"reason\":\"create_directory_failed\"");
 			DX12OverlayStatusState::SetError(L"Frame analysis failed: cannot create directory");
+			return false;
 		}
 	}
 };

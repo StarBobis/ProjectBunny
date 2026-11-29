@@ -38,6 +38,26 @@ static bool IsComputeCbvSrvUavBufferTask(const DumpTask &task)
 		DX12ResourceDump::IsComputeCbvSrvUavBufferBinding(task.binding);
 }
 
+static void WriteMetadataBinding(DX12FrameResourceBinding binding)
+{
+	auto &descriptor = binding.descriptor;
+	if (binding.rootDescriptor && !descriptor.resource && binding.gpuVirtualAddress) {
+		DX12BufferResourceSummary resource{};
+		if (DX12ResolveBufferResourceByGpuVa(binding.gpuVirtualAddress, 1, &resource)) {
+			descriptor.resource = resource.resource;
+			descriptor.resourceDesc = resource.resourceDesc;
+			descriptor.resourceOffset = resource.resourceOffset;
+			descriptor.gpuVirtualAddress = binding.gpuVirtualAddress;
+			descriptor.viewSize = resource.resourceDesc.Width - resource.resourceOffset;
+		}
+	}
+	const UINT64 offset = descriptor.bufferViewBytes ? descriptor.bufferViewOffset : descriptor.resourceOffset;
+	const UINT64 bytes = descriptor.bufferViewBytes ? descriptor.bufferViewBytes : descriptor.viewSize;
+	DX12FrameAnalysisManifest::WriteResourceBinding(binding, descriptor.resourceDesc, offset, bytes,
+		static_cast<D3D12_RESOURCE_STATES>(descriptor.currentState), descriptor.hasCurrentState,
+		nullptr, "metadata", "gpu_copy_not_requested");
+}
+
 static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 {
 	DX12FrameAnalysisDumpResult result;
@@ -53,6 +73,25 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 	DX12BindingFrameExport::GetCurrentFrameIaBuffersWithResourceBindings(&iaBuffers, bindings);
 	std::vector<DX12FrameOutputBinding> outputBindings;
 	DX12BindingResourceExport::GetCurrentFrameOutputBindings(&outputBindings);
+
+	if (DX12Mcp::MetadataOnlyFrame(dir)) {
+		for (const auto &binding : bindings)
+			WriteMetadataBinding(binding);
+		for (auto &buffer : iaBuffers) {
+			if (!buffer.resolved)
+				buffer.resolved = DX12BindingFrameExport::ResolveIaBufferResourceSummary(buffer, &buffer.resource);
+			const auto &resource = buffer.resource;
+			DX12FrameAnalysisManifest::WriteIaBinding(buffer, resource.resourceDesc, buffer.viewOffset,
+				buffer.viewSize, static_cast<D3D12_RESOURCE_STATES>(resource.currentState),
+				resource.hasCurrentState, nullptr);
+		}
+		for (const auto &output : outputBindings)
+			WriteMetadataBinding(DX12ResourceDumpCore::ResourceBindingFromOutputBinding(output));
+		DX12FrameAnalysis::LogJsonFunc("McpMetadataOnly",
+			"\"bindings\":%zu,\"ia\":%zu,\"outputs\":%zu", bindings.size(), iaBuffers.size(), outputBindings.size());
+		result.ok = true;
+		return result;
+	}
 
 	wchar_t resourceDir[MAX_PATH];
 	wcsncpy_s(resourceDir, dir, _TRUNCATE);

@@ -203,7 +203,7 @@ static bool IsCpuMappableUploadResource(ID3D12Resource *resource)
 
 static void CaptureResourceMapWrites(
 	ID3D12Resource *resource, UINT subresource,
-	const D3D12_RANGE *writtenRange, const void *caller)
+	const D3D12_RANGE *writtenRange, UINT64 resourceWidth, const void *caller)
 {
 	DX12ResourceMapTracking mapping;
 	if (!TakeResourceMap(resource, subresource, &mapping))
@@ -224,7 +224,7 @@ static void CaptureResourceMapWrites(
 		offset = writtenRange->Begin;
 		bytes = writtenRange->End - writtenRange->Begin;
 	} else {
-		bytes = resource->GetDesc().Width;
+		bytes = resourceWidth;
 	}
 	if (!bytes || bytes > SIZE_MAX)
 		return;
@@ -250,10 +250,13 @@ static void CaptureResourceMapWrites(
 		}
 		return;
 	}
-	const UINT64 width = resource->GetDesc().Width;
-	if (offset <= width && bytes <= width - offset)
-		DX12CacheBufferContentRange(resource, offset,
-			static_cast<const uint8_t*>(mapping.data) + offset, static_cast<size_t>(bytes));
+	if (offset <= resourceWidth && bytes <= resourceWidth - offset) {
+		const auto *data = static_cast<const uint8_t *>(mapping.data) + offset;
+		if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
+			DX12Mcp::Record(DX12Mcp::Operation::UploadSample, nullptr, resource,
+				nullptr, offset, 0, bytes, subresource, 0, 0, data);
+		DX12CacheBufferContentRange(resource, offset, data, static_cast<size_t>(bytes));
+	}
 }
 
 
@@ -282,14 +285,14 @@ HRESULT DX12ResourceTrackerHookRuntime::WrappedResourceMap(
 // Wrapper-mode Unmap interception. ResourceWrapper::Unmap routes here.
 void DX12ResourceTrackerHookRuntime::WrappedResourceUnmap(
 	ID3D12Resource *resource, UINT subresource,
-	const D3D12_RANGE *writtenRange, const void *caller)
+	const D3D12_RANGE *writtenRange, UINT64 resourceWidth, const void *caller)
 {
 	if (!resource)
 		return;
 
 	{
 		DX12_PROF_CREATE_SCOPE(ResourceUnmapHook, Record);
-		CaptureResourceMapWrites(resource, subresource, writtenRange, caller);
+		CaptureResourceMapWrites(resource, subresource, writtenRange, resourceWidth, caller);
 	}
 
 	{

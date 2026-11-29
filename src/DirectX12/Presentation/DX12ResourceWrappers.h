@@ -26,6 +26,14 @@ namespace DX12WrapperDetail
 			// the pointer-chasing std::map gBufferResourceByGpuVa.
 			mRecord.resource = mResource;
 			mRecord.desc = mResource->GetDesc();
+			if (DX12Mcp::Tracing.load(std::memory_order_relaxed)) {
+				D3D12_HEAP_PROPERTIES properties{};
+				D3D12_HEAP_FLAGS flags{};
+				mResource->GetHeapProperties(&properties, &flags);
+				DX12Mcp::Record(DX12Mcp::Operation::Create, nullptr, mResource, nullptr, 0, 0,
+					mRecord.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? mRecord.desc.Width : 0,
+					mRecord.desc.Dimension, properties.Type, mRecord.desc.Format);
+			}
 			if (mRecord.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
 				mRecord.gpuVirtualAddress =
 					mResource->GetGPUVirtualAddress();
@@ -46,6 +54,8 @@ namespace DX12WrapperDetail
 
 		~ResourceWrapper()
 		{
+			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
+				DX12Mcp::Record(DX12Mcp::Operation::Destroy, nullptr, mResource);
 			if (mVaRegistered) {
 				UnregisterGpuVaWrapper(
 					mRecord.gpuVirtualAddress,
@@ -143,15 +153,27 @@ namespace DX12WrapperDetail
 			DX12_PROF_CREATE_SCOPE(ResourceMapWrapper, Original);
 			// Route through the tracker so buffer content capture keeps
 			// working in wrapper mode (no inline Map/Unmap code patch).
-			return DX12ResourceTrackerHookRuntime::WrappedResourceMap(
+			const HRESULT hr = DX12ResourceTrackerHookRuntime::WrappedResourceMap(
 				mResource, Subresource, pReadRange, ppData);
+			if (SUCCEEDED(hr) && DX12Mcp::Tracing.load(std::memory_order_relaxed))
+				DX12Mcp::Record(DX12Mcp::Operation::Map, nullptr, mResource, nullptr,
+					0, 0, 0, Subresource, pReadRange != nullptr);
+			return hr;
 		}
 
 		void STDMETHODCALLTYPE Unmap(UINT Subresource, const D3D12_RANGE *pWrittenRange) override
 		{
 			DX12_PROF_CREATE_SCOPE(ResourceUnmapWrapper, Original);
+			if (DX12Mcp::Tracing.load(std::memory_order_relaxed) &&
+				(!pWrittenRange || pWrittenRange->End > pWrittenRange->Begin)) {
+				const UINT64 offset = pWrittenRange ? pWrittenRange->Begin : 0;
+				const UINT64 bytes = pWrittenRange ? pWrittenRange->End - pWrittenRange->Begin :
+					(mRecord.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? mRecord.desc.Width : 0);
+				DX12Mcp::Record(DX12Mcp::Operation::Unmap, nullptr, mResource, nullptr,
+					offset, 0, bytes, Subresource, pWrittenRange != nullptr);
+			}
 			DX12ResourceTrackerHookRuntime::WrappedResourceUnmap(
-				mResource, Subresource, pWrittenRange, _ReturnAddress());
+				mResource, Subresource, pWrittenRange, mRecord.desc.Width, _ReturnAddress());
 		}
 
 		D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override
@@ -174,6 +196,14 @@ namespace DX12WrapperDetail
 			HRESULT hr = mResource->WriteToSubresource(
 				DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
 			if (SUCCEEDED(hr) && pSrcData) {
+				if (DX12Mcp::Tracing.load(std::memory_order_relaxed)) {
+					const bool buffer = mRecord.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+					const UINT64 bytes = !buffer ? 0 : pDstBox ?
+						pDstBox->right - pDstBox->left : mRecord.desc.Width;
+					DX12Mcp::Record(DX12Mcp::Operation::WriteSubresource, nullptr, mResource, nullptr,
+						buffer && pDstBox ? pDstBox->left : 0, 0, bytes,
+						DstSubresource, SrcRowPitch, SrcDepthPitch, pSrcData);
+				}
 				const D3D12_RESOURCE_DESC desc = mRecord.desc;
 				if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
 				    DstSubresource == 0) {

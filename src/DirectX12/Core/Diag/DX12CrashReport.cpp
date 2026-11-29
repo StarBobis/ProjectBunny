@@ -2,6 +2,7 @@
 // that leaves a readable report in d3d12_log.txt plus a minidump next to it.
 // See DX12CrashReport.h for why this exists and which question it answers.
 #include "DX12CrashReport.h"
+#include "Runtime/DX12McpMonitor.h"
 
 #if defined(DX12_RELEASE_TIMING)
 
@@ -89,8 +90,6 @@ namespace
 	// analysis scripts keep working on it.
 	void Report(const char *func, const char *format, ...)
 	{
-		if (gLogFd < 0)
-			return;
 		int length = snprintf(gLine, sizeof(gLine), "time=%llu,func=%s,",
 			static_cast<unsigned long long>(GetTickCount64()), func);
 		if (length < 0 || length >= static_cast<int>(sizeof(gLine)))
@@ -105,11 +104,14 @@ namespace
 		size_t total = static_cast<size_t>(length) + static_cast<size_t>(written);
 		if (total > sizeof(gLine) - 2)
 			total = sizeof(gLine) - 2;
+		gLine[total] = '\0';
+		DX12McpMonitor::Emit(DX12McpMonitor::Kind::Warning, gLine);
 		gLine[total++] = '\n';
 		// One unbuffered write per line: the process can die in the middle of
 		// its own report, and a buffered report that never reaches the disk is
 		// exactly the failure this file exists to remove.
-		_write(gLogFd, gLine, static_cast<unsigned>(total));
+		if (gLogFd >= 0)
+			_write(gLogFd, gLine, static_cast<unsigned>(total));
 	}
 
 	// dbghelp needs the unwind tables of every module on the stack, otherwise
@@ -370,7 +372,7 @@ namespace
 		// carries the symbolized stack, so the dump is a second opinion.
 		const MINIDUMP_TYPE type = static_cast<MINIDUMP_TYPE>(
 			MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory |
-			MiniDumpWithUnloadedModules);
+			MiniDumpWithUnloadedModules | MiniDumpWithFullMemoryInfo);
 		gCodePageCursor = 0;
 		MINIDUMP_CALLBACK_INFORMATION callback = {};
 		callback.CallbackRoutine = DumpMemoryCallback;
@@ -389,6 +391,8 @@ namespace
 
 	void WriteReport(EXCEPTION_POINTERS *exception)
 	{
+		DX12McpMonitor::Emit(DX12McpMonitor::Kind::Failure, "unhandled_exception",
+			exception && exception->ExceptionRecord ? exception->ExceptionRecord->ExceptionCode : 0);
 		wchar_t directory[MAX_PATH] = {};
 		if (!ModuleDirectory(directory, ARRAYSIZE(directory)))
 			return;
@@ -421,9 +425,6 @@ namespace
 				_O_WRONLY | _O_APPEND | _O_CREAT | _O_BINARY, _SH_DENYNO,
 				_S_IREAD | _S_IWRITE) != 0)
 			gLogFd = -1;
-		if (gLogFd < 0)
-			return;
-
 		const DWORD threadId = GetCurrentThreadId();
 		Report("DX12Crash", "event=detected,threadId=%lu,mode=%s",
 			threadId, logIsFree ? "log" : "separate_file");
@@ -490,7 +491,8 @@ namespace
 
 		Report("DX12Crash", "event=report_done,file=%S,mode=%s", reportPath,
 			logIsFree ? "log" : "separate_file");
-		_close(gLogFd);
+		if (gLogFd >= 0)
+			_close(gLogFd);
 		gLogFd = -1;
 	}
 

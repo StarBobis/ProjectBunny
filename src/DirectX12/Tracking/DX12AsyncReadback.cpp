@@ -1,5 +1,8 @@
 // Copies are recorded in the producer list. A recording owns its readback
 // pages until Reset/Release AND the last GPU submission/CPU reader retire.
+#include "Runtime/DX12Mcp.h"
+#include "Runtime/DX12McpReadback.h"
+#include "Runtime/DX12SubmitWakeTrace.h"
 #include "DX12Core.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
@@ -101,11 +104,15 @@ struct Capture
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
 	UINT rows = 0;
 	UINT64 rowBytes = 0;
+	DX12Mcp::LiveCopy live;
+	DXGI_FORMAT sampleFormat = DXGI_FORMAT_UNKNOWN;
+	ComPtr<ID3D12Resource> liveResource;
 };
 
 struct Recording
 {
 	ComPtr<ID3D12Device> device;
+	ComPtr<ID3D12CommandAllocator> liveAllocator;
 	std::vector<Capture> captures;
 	std::shared_ptr<Page> currentPage;
 	UINT64 nextOffset = 0;
@@ -178,6 +185,8 @@ void Publish(const SubmittedRecording &submitted)
 	if (submitted.recording->execution != submitted.execution)
 		return;
 	for (const Capture &capture : submitted.recording->captures) {
+		if (capture.live.id && !DX12Mcp::LiveWantsResult(capture.live.id))
+			continue;
 		if (!capture.page) {
 			if (capture.size)
 				DX12InvalidateBufferContentRange(capture.target, capture.targetOffset, capture.size);
@@ -191,14 +200,20 @@ void Publish(const SubmittedRecording &submitted)
 			static_cast<SIZE_T>(capture.offset + capture.size)};
 		void *mapped = nullptr;
 		if (FAILED(capture.page->buffer->Map(0, &range, &mapped))) {
-			if (capture.rows)
+			if (capture.live.id)
+				DX12Mcp::LiveFail(capture.live.id, "readback_map_failed");
+			else if (capture.rows)
 				DX12InvalidateTextureHash(capture.target);
 			else
 				DX12InvalidateBufferContentRange(capture.target, capture.targetOffset, capture.size);
 			continue;
 		}
 		const auto *bytes = static_cast<const uint8_t*>(mapped) + capture.offset;
-		if (capture.rows) {
+		if (capture.live.id) {
+			const auto &footprint = capture.footprint.Footprint;
+			DX12Mcp::LivePublish(capture.live, bytes, static_cast<size_t>(capture.size),
+				capture.sampleFormat, footprint.Width, footprint.Height, footprint.RowPitch);
+		} else if (capture.rows) {
 			uint32_t hash = 0;
 			if (DX12TextureHashUtils::Texture2DTopMipHashFromRows(capture.desc,
 				bytes, capture.footprint.Footprint.RowPitch, capture.rowBytes, capture.rows, &hash))
@@ -257,6 +272,10 @@ void DX12ReadbackPublishReady()
 		for (const auto &entry : completed.recordings) {
 			if (publish)
 				Publish(entry);
+			else
+				for (const auto &capture : entry.recording->captures)
+					if (capture.live.id)
+						DX12Mcp::LiveFail(capture.live.id, "device_removed");
 			for (const auto &[resource, texture] : entry.recording->targets) {
 				if (!publish) {
 					if (texture)
@@ -321,18 +340,21 @@ bool IsWanted(ID3D12Resource *resource)
 	return wanted.contains(resource);
 }
 
+bool IsHashableTopMip(const D3D12_RESOURCE_DESC &desc)
+{
+	return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		desc.SampleDesc.Count == 1 &&
+		DX12TextureHashUtils::Texture2DTopMipRowBytes(desc.Format, static_cast<UINT>(desc.Width));
+}
+
 // Sample the same source bytes as the game's top-mip write. For a partial
 // write a later explicit transition provides the state of the whole texture.
 template<class Copy>
-bool CaptureTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target, UINT sourcePitch, Copy copy)
+bool CaptureTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target,
+	const D3D12_RESOURCE_DESC &desc, UINT sourcePitch, Copy copy)
 {
 	Capture capture;
-	capture.desc = target->GetDesc();
-	if (capture.desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-		capture.desc.SampleDesc.Count != 1 ||
-		!DX12TextureHashUtils::Texture2DTopMipRowBytes(capture.desc.Format,
-			static_cast<UINT>(capture.desc.Width)))
-		return false;
+	capture.desc = desc;
 	auto record = GetRecording(list);
 	if (!record->device)
 		return false;
@@ -355,6 +377,13 @@ bool CaptureTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target, UIN
 	copy(dst, capture.size);
 	record->captures.push_back(std::move(capture));
 	return true;
+}
+
+template<class Copy>
+bool CaptureTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target, UINT sourcePitch, Copy copy)
+{
+	const auto desc = target->GetDesc();
+	return IsHashableTopMip(desc) && CaptureTexture(list, target, desc, sourcePitch, copy);
 }
 
 void DeferTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target)
@@ -380,8 +409,7 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 	if (!target)
 		return;
 	const auto desc = target->GetDesc();
-	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
-		!DX12TextureHashUtils::Texture2DTopMipRowBytes(desc.Format, static_cast<UINT>(desc.Width)))
+	if (!IsHashableTopMip(desc))
 		return;
 	if (!location || !location->pResource) {
 		DeferTexture(list, target);
@@ -413,7 +441,7 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 	if (!x && !y && !z && width == desc.Width && height == desc.Height && depth == 1 &&
 		(!buffer || !box || (!box->left && !box->top && !box->front))) {
 		const UINT pitch = buffer ? source.PlacedFootprint.Footprint.RowPitch : 0;
-		if (CaptureTexture(list, target, pitch, [&](const auto &dst, UINT64 size) {
+		if (CaptureTexture(list, target, desc, pitch, [&](const auto &dst, UINT64 size) {
 			if (buffer)
 				list->CopyBufferRegion(dst.pResource, dst.PlacedFootprint.Offset,
 					source.pResource, source.PlacedFootprint.Offset, size);
@@ -537,8 +565,69 @@ void DX12ReadbackForwardEnhancedBarriers(ID3D12GraphicsCommandList *owner, ID3D1
 		list->Barrier(count - firstGroup, firstGroup ? groups + firstGroup : groups);
 }
 
+bool DX12Mcp::RecordLiveCopy(ID3D12GraphicsCommandList *list, const LiveSource &source, LiveCopy copy,
+	ID3D12CommandAllocator *allocator)
+{
+	auto record = GetRecording(list);
+	if (!record || !record->device)
+		return false;
+	Capture capture;
+	capture.target = source.resource.Get();
+	capture.liveResource = source.resource;
+	capture.live = copy;
+	capture.desc = capture.target->GetDesc();
+	capture.sampleFormat = source.sampleFormat;
+	const bool texture = source.sampleFormat != DXGI_FORMAT_UNKNOWN;
+	if (texture) {
+		D3D12_FEATURE_DATA_FORMAT_INFO info{capture.desc.Format};
+		if (FAILED(record->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &info, sizeof(info))) ||
+			info.PlaneCount != 1)
+			return false;
+		record->device->GetCopyableFootprints(&capture.desc, source.subresource, 1, 0,
+			&capture.footprint, &capture.rows, &capture.rowBytes, &capture.size);
+	} else {
+		if (capture.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !source.bytes ||
+			source.offset >= capture.desc.Width || source.bytes > capture.desc.Width - source.offset)
+			return false;
+		capture.size = source.bytes;
+	}
+	if (capture.size > (16ull << 20) || !Reserve(*record, capture))
+		return false;
+	capture.footprint.Offset = capture.offset;
+	if (allocator)
+		record->liveAllocator = allocator;
+	record->captures.push_back(capture);
+	const bool transition = source.state != D3D12_RESOURCE_STATE_COMMON &&
+		!(source.state & D3D12_RESOURCE_STATE_COPY_SOURCE);
+	D3D12_RESOURCE_BARRIER barrier{};
+	if (transition) {
+		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		barrier.Transition = {source.resource.Get(), texture ? source.subresource : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			source.state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		list->ResourceBarrier(1, &barrier);
+	}
+	if (texture) {
+		D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+		src.pResource = source.resource.Get();
+		src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		src.SubresourceIndex = source.subresource;
+		dst.pResource = capture.page->buffer.Get();
+		dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		dst.PlacedFootprint = capture.footprint;
+		list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+	} else {
+		list->CopyBufferRegion(capture.page->buffer.Get(), capture.offset, source.resource.Get(), source.offset, source.bytes);
+	}
+	if (transition) {
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		list->ResourceBarrier(1, &barrier);
+	}
+	return true;
+}
+
 void DX12ReadbackForgetRecording(ID3D12CommandList *list)
 {
+	DX12Mcp::ForgetList(list);
 	if (!recordingCount.load(std::memory_order_acquire))
 		return;
 	std::shared_ptr<Recording> retired;
@@ -556,8 +645,14 @@ void DX12ReadbackForgetRecording(ID3D12CommandList *list)
 void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists,
 	void (STDMETHODCALLTYPE *execute)(ID3D12CommandQueue*, UINT, ID3D12CommandList *const *))
 {
-	if (!recordingCount.load(std::memory_order_acquire) || !lists) {
+	const auto submit = [&] {
+		const auto ticket = DX12SubmitWakeTrace::Begin();
 		execute(queue, count, lists);
+		DX12SubmitWakeTrace::End(ticket, DX12SubmitWakeTrace::Operation::Submit, queue, 0, nullptr, count);
+	};
+	DX12Mcp::Submit(queue, count, lists);
+	if (!recordingCount.load(std::memory_order_acquire) || !lists) {
+		submit();
 		return;
 	}
 	Submission batch;
@@ -570,7 +665,7 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 		}
 	}
 	if (batch.recordings.empty()) {
-		execute(queue, count, lists);
+		submit();
 		return;
 	}
 	std::unique_lock lock(submitLock);
@@ -578,13 +673,17 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 		std::lock_guard readerLock(entry.recording->publishLock);
 		if (entry.recording->targets.empty()) {
 			for (const Capture &capture : entry.recording->captures)
-				entry.recording->targets.emplace(capture.target, capture.rows || !capture.size);
+				if (!capture.live.id)
+					entry.recording->targets.emplace(capture.target, capture.rows || !capture.size);
 		}
 		for (const auto &[resource, texture] : entry.recording->targets) {
 			batch.targets.emplace_back(resource);
 			DX12SetReadbackPending(resource, texture, true);
 		}
 		entry.execution = ++entry.recording->execution;
+		for (const auto &capture : entry.recording->captures)
+			if (capture.live.id)
+				DX12Mcp::LiveSubmitted(capture.live);
 	}
 	batch.queue = queue;
 	auto *device = batch.recordings.front().recording->device.Get();
@@ -593,7 +692,7 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 		SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&batch.fence))))
 		queue->SetPrivateDataInterface(queueFenceKey, batch.fence.Get());
 	batch.value = ++nextFenceValue;
-	execute(queue, count, lists);
+	submit();
 	if (batch.fence && FAILED(queue->Signal(batch.fence.Get(), batch.value)))
 		batch.fence.Reset();
 	const bool wake = pending.empty();

@@ -234,6 +234,7 @@ public:
 			sprintf_s(buffer, sizeof(buffer),
 				"\"func\":%s,"
 				"\"type\":\"call.dispatch\","
+				"\"dispatch_id\":%llu,"
 				"\"call_index\":%llu,"
 				"\"cmdlist\":%s,"
 				"\"pipeline_state\":%s,"
@@ -243,6 +244,7 @@ public:
 				"\"groups_y\":%u,"
 				"\"groups_z\":%u",
 				functionJson,
+				static_cast<unsigned long long>(dispatchId),
 				static_cast<unsigned long long>(eventSerial),
 				cmdlistJson,
 				psoJson,
