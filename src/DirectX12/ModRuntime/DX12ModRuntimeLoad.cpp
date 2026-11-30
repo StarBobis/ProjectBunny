@@ -5,6 +5,8 @@
 #include "DX12ModRuntimeInternal.h"
 #include "bounded_path_format.h"
 #include "DX12ShaderFixIndex.h"
+#include "Config/DX12ShaderDirectory.h"
+#include "ShaderDirectory.h"
 
 DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format)
 {
@@ -242,6 +244,36 @@ void BuildDx12VlrResourceCandidates(
 	}
 }
 
+
+static std::filesystem::path ShaderFixesDirectory(const Bunny::IniDocument &ini, const wchar_t *configPath, bool &configured)
+{
+	std::wstring value;
+	configured = ini.GetString(L"Rendering", L"override_directory", &value);
+	if (configured || !configPath || !*configPath)
+		return migoto::ResolveShaderDirectory(DX12RuntimeState::GetModule(), configured ? value : L"ShaderFixes");
+
+	// Existing DX12 mods without the option live next to the main INI.
+	std::error_code error;
+	const auto config = std::filesystem::absolute(configPath, error);
+	return error ? std::filesystem::path{} : (config.parent_path() / L"ShaderFixes").lexically_normal();
+}
+
+void DX12SetShaderDumpDirectory(const Bunny::IniDocument &ini, const wchar_t *configPath)
+{
+	bool configured;
+	auto directory = ShaderFixesDirectory(ini, configPath, configured).wstring();
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	gShaderFixesDir.swap(directory);
+	ReleaseSRWLockExclusive(&gModLock);
+}
+
+std::wstring DX12GetShaderFixesDirectory()
+{
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	auto directory = gShaderFixesDir;
+	ReleaseSRWLockShared(&gModLock);
+	return directory;
+}
 
 void DX12ModScheduleInitialLoad(const wchar_t *configPath)
 {
@@ -1366,7 +1398,10 @@ bool DX12ModRuntimeLoad(
 			*hasErrors = true;
 		return false;
 	}
-	if (!Bunny::MigotoIniLoader::LoadWithIncludes(configPath, &iniLoad, reload.wipePath, DX12HuntGetMode())) {
+	// Include errors permit a partial mod configuration, but a missing primary
+	// INI can leave only a user settings file in the result. Keep the live state.
+	if (!Bunny::MigotoIniLoader::LoadWithIncludes(configPath, &iniLoad, reload.wipePath, DX12HuntGetMode()) ||
+		iniLoad.loadedFiles.empty() || iniLoad.loadedFiles.front() != configPath) {
 		const auto &error = iniLoad.errors.empty() ? iniLoad.document.Error() : iniLoad.errors.back();
 		DX12_LOG("DX12ModRuntime",
 			"\"status\":\"config_load_failed\",\"path\":\"%S\",\"error\":\"%S\"",
@@ -1433,11 +1468,23 @@ bool DX12ModRuntimeLoad(
 	if (!settingsNotice.empty()) {
 		DX12_LOG("DX12UserConfig", "path=%S message=%S", iniLoad.userConfigPath.c_str(), settingsNotice.c_str());
 	}
-	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	SetBasePaths(configPath);
 	DX12ShaderFixIndex shaderFixes;
-	shaderFixes.directory = gShaderFixesDir;
-	ReleaseSRWLockExclusive(&gModLock);
+	bool configuredDirectory;
+	shaderFixes.directory = ShaderFixesDirectory(iniLoad.document, configPath, configuredDirectory);
+	if (configuredDirectory && !shaderFixes.directory.empty()) {
+		std::error_code error;
+		std::filesystem::create_directories(shaderFixes.directory, error);
+		if (error)
+			iniLoad.warnings.push_back(L"Cannot create shader override directory " + shaderFixes.directory.wstring() +
+				L" (Windows error " + std::to_wstring(error.value()) + L")");
+	}
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const auto previousDirectory = gShaderFixIndex.directory;
+	ReleaseSRWLockShared(&gModLock);
+	std::error_code identityError;
+	const bool sameFixDirectory = previousDirectory == shaderFixes.directory ||
+		(!previousDirectory.empty() && !shaderFixes.directory.empty() &&
+			std::filesystem::equivalent(previousDirectory, shaderFixes.directory, identityError));
 	std::wstring option;
 	if (iniLoad.document.GetString(L"Rendering", L"cache_shaders", &option))
 		shaderFixes.cacheShaders = Vm::ReadEarlyIniBoolean(option).value_or(false);
@@ -1632,9 +1679,12 @@ bool DX12ModRuntimeLoad(
 		resources, explicitMatchCsResourceSections, &vlrResourceCandidates);
 
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	SetBasePaths(configPath);
+	gShaderFixesDir = shaderFixes.directory.native();
 	gShaderOverrides.swap(shaderOverrides);
 	std::swap(gShaderFixIndex, shaderFixes);
-	gHasShaderFixCandidates.store(gShaderFixIndex.HasCandidates() || !gShaderOverrides.empty(), std::memory_order_release);
+	gHasShaderFixCandidates.store(!gShaderFixIndex.directory.empty() &&
+		(gShaderFixIndex.HasCandidates() || !gShaderOverrides.empty()), std::memory_order_release);
 	gShaderRegexes.swap(shaderRegexes);
 	gTextureOverrides.swap(textureOverrides);
 	gModResources.swap(resources);
@@ -1774,7 +1824,6 @@ bool DX12ModRuntimeLoad(
 	loadedShaderFixesDir = gShaderFixesDir;
 	loadedVertexLimitRaiseConfigs = gVertexLimitRaiseConfigs;
 	loadedGeneration = gReloadGeneration;
-	const bool sameFixDirectory = shaderFixes.directory == gShaderFixIndex.directory;
 	for (auto &item : gPsoRecords) {
 		gShaderFixIndex.RetainPreviousShaders(item.second.previousShaders, item.second.replacement.get(), sameFixDirectory);
 		item.second.replacement.reset();

@@ -22,6 +22,7 @@ class IniV2Files {
 public:
     HINSTANCE module = migoto_handle;
     std::wstring user = G->user_config;
+    std::wstring shader_path = G->SHADER_PATH, cache_path = G->SHADER_CACHE_PATH;
     int dirty = G->user_config_dirty;
     bool initialized = G->gConfigInitialized, warnings = G->gShowWarnings;
     bool clear_unknown = G->clear_unknown_settings;
@@ -103,6 +104,8 @@ public:
         G->constants_command_list.clear(); G->post_constants_command_list.clear();
         explicitCommandListSections.clear(); presetOverrides.clear();
         customResourcePools.clear(); customResources.clear(); persistent_variables.clear(); command_list_globals.clear();
+        wcscpy_s(G->SHADER_PATH, shader_path.c_str());
+        wcscpy_s(G->SHADER_CACHE_PATH, cache_path.c_str());
         migoto_handle = module; G->user_config = user; G->user_config_dirty = dirty;
         G->gConfigInitialized = initialized; G->gShowWarnings = warnings;
         G->clear_unknown_settings = clear_unknown;
@@ -201,6 +204,30 @@ void test_hunting_modes(IniV2Files &files, CommandListState &state)
     G->hunting = previous;
 }
 
+void test_shader_directories(IniV2Files& files)
+{
+    const auto relative = files.directory.filename() / L"Fixed Shaders";
+    const auto fixes = files.base / relative;
+    const auto cache = files.directory / L"Shader Cache";
+    files.directories.push_back(fixes);
+    files.directories.push_back(cache);
+    const auto reload = [&](const std::string& rendering) {
+        files.write(files.config, "[Logging]\nlog_level=disabled\nshow_warnings=0\n[Hunting]\nhunting=0\n"
+            "[Include]\nuser_config=" + files.directory.filename().string() + "\\settings.ini\n[Rendering]\n" + rendering);
+        WritePrivateProfileStringW(nullptr, nullptr, nullptr, files.config.c_str());
+        ClearKeyBindings();
+        LoadConfigFile();
+    };
+    reload("override_directory=" + relative.string() + "   \ncache_directory=" + cache.string() + "\n");
+    check(G->SHADER_PATH == fixes.native() && G->SHADER_CACHE_PATH == cache.native() &&
+        std::filesystem::is_directory(fixes) && std::filesystem::is_directory(cache),
+        "DX11 creates a module-relative override directory and an absolute cache directory");
+    reload("override_directory=\n");
+    check(!G->SHADER_PATH[0] && !G->SHADER_CACHE_PATH[0], "explicitly empty and omitted settings clear DX11 directories");
+    reload("override_directory=" + std::string(MAX_PATH, 'x') + "\n");
+    check(!G->SHADER_PATH[0], "overlong DX11 directory is rejected before copying into the legacy buffer");
+}
+
 void test_pool_lexical(CommandListState& state)
 {
     const std::wstring plain = L"PoolVars", ns = L"Ini V2 \u6a21\u578b-hyphen";
@@ -250,6 +277,7 @@ void test_dx11_ini_parser_v2_regression()
         HackerContext context(nullptr, nullptr); CommandListState state; state.mHackerContext = &context;
         test_section_and_include(files, state); test_pool_lexical(state); test_failed_parser_transactions();
         test_hunting_modes(files, state);
+        test_shader_directories(files);
         std::fputs("PASS: real INI section pointers, include provenance/user precedence and pool/flow parser ordering\n", stderr);
     } catch (const std::exception& error) { std::fprintf(stderr, "FAIL INI parser v2: %s\n", error.what()); std::exit(EXIT_FAILURE); }
 }

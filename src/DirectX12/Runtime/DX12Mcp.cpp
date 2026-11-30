@@ -1,4 +1,5 @@
 #include "DX12Presentation.h"
+#include "Config/DX12ShaderDirectory.h"
 #include "Runtime/DX12Mcp.h"
 #include "Runtime/DX12McpReadback.h"
 #include "Runtime/DX12SubmitWakeTrace.h"
@@ -108,6 +109,7 @@ std::string Status()
 		",\"hunting\":" + (DX12HuntIsEnabled() ? "true" : "false") +
 		",\"frame_analysis_active\":" + (DX12FrameAnalysis::IsActive() ? "true" : "false") +
 		",\"frame_analysis_path\":" + Quote(frameDir) +
+		",\"shader_fixes_path\":" + Quote(DX12GetShaderFixesDirectory()) +
 		",\"shader_dump_busy\":" + (DX12ShaderDumpIsBusy() ? "true" : "false") +
 		",\"reload_busy\":" + (DX12Input::ReloadInProgress ? "true" : "false") +
 		",\"reload_result\":" + Quote(reload > 0 ? "ok" : reload < 0 ? "failed" : "none") + "}";

@@ -2044,7 +2044,7 @@ struct PipelineShaderFixes {
 static DX12ShaderFixFile ShaderFixFileLocked(const D3D12_SHADER_BYTECODE &source, size_t stage,
 	const DX12FixedShaderStages *previous)
 {
-	if (!source.pShaderBytecode || !source.BytecodeLength)
+	if (gShaderFixIndex.directory.empty() || !source.pShaderBytecode || !source.BytecodeLength)
 		return {};
 	const auto hash = DX12ModHashShaderBytecode(source.pShaderBytecode, source.BytecodeLength);
 	const auto override = gShaderOverrides.find(hash);

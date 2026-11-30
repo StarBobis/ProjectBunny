@@ -4,6 +4,8 @@
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
 #include "DX12Runtime.h"
+#include "Config/DX12ShaderDirectory.h"
+#include "StagedFile.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "DX12ShaderModelParse.h"
@@ -20,6 +22,8 @@
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
+#include <filesystem>
 #include <iterator>
 #include <new>
 #include <set>
@@ -53,13 +57,9 @@ static std::unordered_map<ID3D12PipelineState*, DX12PsoShaderInfo> gPsoShaderInf
 static std::unordered_map<UINT64, DX12PsoShaderSummary> gPsoShaderSummaryByIndex;
 static std::unordered_map<UINT64, DX12PsoInputLayoutInfo> gPsoInputLayoutByIndex;
 static UINT64 gPsoSerial = 0;
-static volatile LONG gShaderDumpRunning = 0;
-static volatile LONG gShaderDumpCaptureRequested = 0;
-static volatile LONG gShaderDumpCapturing = 0;
-static volatile LONG gShaderDumpStateFlags = 0;
-static constexpr LONG DX12_SHADER_DUMP_STATE_CAPTURE_REQUESTED = 1 << 0;
-static constexpr LONG DX12_SHADER_DUMP_STATE_CAPTURING = 1 << 1;
-static constexpr LONG DX12_SHADER_DUMP_STATE_RUNNING = 1 << 2;
+enum class ShaderDumpPhase { Idle, Requested, Capturing, Ready, Running };
+static std::atomic<ShaderDumpPhase> gShaderDumpPhase{ShaderDumpPhase::Idle};
+static std::wstring gRequestedShaderDirectory;
 
 typedef HRESULT(WINAPI *PFN_D3D_DISASSEMBLE)(
 	LPCVOID, SIZE_T, UINT, LPCSTR, ID3DBlob**);
@@ -173,22 +173,6 @@ static bool GetDumpDirectory(wchar_t *path, size_t pathCount)
 	return DX12FrameAnalysis::GetPath(path, pathCount);
 }
 
-static bool EnsureDirectory(const wchar_t *path)
-{
-	return CreateDirectoryW(path, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
-}
-
-static bool GetShaderFixesDirectory(wchar_t *path, size_t pathCount)
-{
-	if (!path || pathCount == 0)
-		return false;
-	if (!GetModuleFileNameW(DX12RuntimeState::GetModule(), path, static_cast<DWORD>(pathCount)))
-		return false;
-	PathRemoveFileSpecW(path);
-	PathAppendW(path, L"ShaderFixes");
-	return EnsureDirectory(path);
-}
-
 static void RecordShaderLocked(
 	const D3D12_SHADER_BYTECODE &bytecode, const char *stage,
 	UINT64 psoIndex, PsoRecord &pso, DX12PsoShaderInfo &info,
@@ -247,27 +231,39 @@ static void RecordShaderLocked(
 	}
 }
 
-static bool WriteShaderFile(const wchar_t *dir, const ShaderRecord &record,
-	bool overwriteExisting = true, bool *skippedExisting = nullptr)
+static std::filesystem::path ShaderDumpPath(const wchar_t *dir, const ShaderRecord &shader, const wchar_t *suffix)
 {
-	wchar_t path[MAX_PATH];
-	swprintf_s(path, L"%s\\%016llx-%S.bin",
-		dir, static_cast<unsigned long long>(record.hash), record.stage.c_str());
+	wchar_t name[48];
+	swprintf_s(name, L"%016llx-%S%ls", static_cast<unsigned long long>(shader.hash), shader.stage.c_str(), suffix);
+	return std::filesystem::path(dir) / name;
+}
 
-	if (skippedExisting)
-		*skippedExisting = false;
-	if (!overwriteExisting && PathFileExistsW(path)) {
-		if (skippedExisting)
-			*skippedExisting = true;
-		return true;
-	}
-
-	FILE *file = _wfsopen(path, L"wb", _SH_DENYNO);
-	if (!file)
+// Publish the completed dump only if F10 or the user has not installed a fix.
+static bool WriteNewDumpFile(const std::filesystem::path &path, const void *data, size_t size, bool &skipped)
+{
+	migoto::StagedFile staged;
+	FILE *file = nullptr;
+	if (staged.Open(&file, path.native(), _wfopen_s, L"wbx"))
 		return false;
-	fwrite(record.bytecode.data(), 1, record.bytecode.size(), file);
-	fclose(file);
-	return true;
+	const bool written = fwrite(data, 1, size, file) == size;
+	if (fclose(file) || !written)
+		return false;
+	const auto error = staged.PublishNew(path.native());
+	skipped = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS;
+	return error == ERROR_SUCCESS || skipped;
+}
+
+static bool HaveDumpFile(const std::filesystem::path &path)
+{
+	const auto attributes = GetFileAttributesW(path.c_str());
+	return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static bool WriteShaderFile(const wchar_t *dir, const ShaderRecord &record, bool &skipped)
+{
+	const auto path = ShaderDumpPath(dir, record, L".bin");
+	skipped = HaveDumpFile(path);
+	return skipped || WriteNewDumpFile(path, record.bytecode.data(), record.bytecode.size(), skipped);
 }
 
 static bool EnsureD3DDisassemble()
@@ -337,7 +333,7 @@ static bool EnsureDXILDisassemble()
 	return true;
 }
 
-static bool WriteDXBCDisassemblyFile(const wchar_t *path, const ShaderRecord &record)
+static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const ShaderRecord &record, bool &skipped)
 {
 	if (!EnsureD3DDisassemble())
 		return false;
@@ -352,19 +348,12 @@ static bool WriteDXBCDisassemblyFile(const wchar_t *path, const ShaderRecord &re
 		return false;
 	}
 
-	FILE *file = _wfsopen(path, L"wb", _SH_DENYNO);
-	if (!file) {
-		disassembly->Release();
-		return false;
-	}
-
-	fwrite(disassembly->GetBufferPointer(), 1, disassembly->GetBufferSize(), file);
-	fclose(file);
+	const bool written = WriteNewDumpFile(path, disassembly->GetBufferPointer(), disassembly->GetBufferSize(), skipped);
 	disassembly->Release();
-	return true;
+	return written;
 }
 
-static bool WriteDXILDisassemblyFile(const wchar_t *path, const ShaderRecord &record)
+static bool WriteDXILDisassemblyFile(const std::filesystem::path &path, const ShaderRecord &record, bool &skipped)
 {
 	if (!EnsureDXILDisassemble())
 		return false;
@@ -400,38 +389,21 @@ static bool WriteDXILDisassemblyFile(const wchar_t *path, const ShaderRecord &re
 		return false;
 	}
 
-	FILE *file = _wfsopen(path, L"wb", _SH_DENYNO);
-	if (!file) {
-		disassembly->Release();
-		result->Release();
-		return false;
-	}
-
-	fwrite(disassembly->GetStringPointer(), 1, disassembly->GetStringLength(), file);
-	fclose(file);
+	const bool written = WriteNewDumpFile(path, disassembly->GetStringPointer(), disassembly->GetStringLength(), skipped);
 	disassembly->Release();
 	result->Release();
-	return true;
+	return written;
 }
 
-static bool WriteShaderDisassemblyFile(const wchar_t *dir, const ShaderRecord &record,
-	bool overwriteExisting = true, bool *skippedExisting = nullptr)
+static bool WriteShaderDisassemblyFile(const wchar_t *dir, const ShaderRecord &record, bool &skipped)
 {
-	wchar_t path[MAX_PATH];
-	swprintf_s(path, L"%s\\%016llx-%S.asm.txt",
-		dir, static_cast<unsigned long long>(record.hash), record.stage.c_str());
-
-	if (skippedExisting)
-		*skippedExisting = false;
-	if (!overwriteExisting && PathFileExistsW(path)) {
-		if (skippedExisting)
-			*skippedExisting = true;
+	const auto path = ShaderDumpPath(dir, record, L".asm.txt");
+	skipped = HaveDumpFile(path);
+	if (skipped)
 		return true;
-	}
-
 	if (ShaderIsDXIL(record))
-		return WriteDXILDisassemblyFile(path, record);
-	return WriteDXBCDisassemblyFile(path, record);
+		return WriteDXILDisassemblyFile(path, record, skipped);
+	return WriteDXBCDisassemblyFile(path, record, skipped);
 }
 
 struct ShaderAnalysisRecord
@@ -545,12 +517,6 @@ static void AppendTag(std::string *tags, const char *tag)
 	*tags += tag;
 }
 
-static void BuildShaderAsmPath(const wchar_t *dir, const ShaderRecord &shader, wchar_t *path, size_t pathCount)
-{
-	swprintf_s(path, pathCount, L"%s\\%016llx-%S.asm.txt",
-		dir, static_cast<unsigned long long>(shader.hash), shader.stage.c_str());
-}
-
 static void BuildShaderAnalysisRecord(
 	const wchar_t *dir, const ShaderRecord &shader, ShaderAnalysisRecord *analysis)
 {
@@ -560,11 +526,10 @@ static void BuildShaderAnalysisRecord(
 	analysis->shader = shader;
 	analysis->dxil = ShaderIsDXIL(shader);
 
-	wchar_t asmPath[MAX_PATH];
-	BuildShaderAsmPath(dir, shader, asmPath, ARRAYSIZE(asmPath));
+	const auto asmPath = ShaderDumpPath(dir, shader, L".asm.txt");
 
 	std::string text;
-	if (!ReadTextFile(asmPath, &text))
+	if (!ReadTextFile(asmPath.c_str(), &text))
 		return;
 	analysis->asmSize = text.size();
 
@@ -693,9 +658,8 @@ static void WriteShaderAnalysisFile(
 		}
 	}
 
-	wchar_t path[MAX_PATH];
-	swprintf_s(path, L"%s\\ShaderAnalysis.txt", dir);
-	FILE *file = _wfsopen(path, L"w", _SH_DENYNO);
+	const auto path = std::filesystem::path(dir) / L"ShaderAnalysis.txt";
+	FILE *file = _wfsopen(path.c_str(), L"w", _SH_DENYNO);
 	if (!file)
 		return;
 
@@ -770,19 +734,18 @@ static void WriteShaderAnalysisFile(
 	fclose(file);
 
 	{
-		char fields[512] = "";
-		DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "path", path);
-		DX12JsonUtils::AppendRawField(fields, sizeof(fields), "entries", std::to_string(analyses.size()).c_str());
-		DX12FrameAnalysis::LogJsonFunc("ShaderAnalysisWritten", "%s", fields + 1);
+		char name[512];
+		DX12JsonUtils::EscapeWString(name, sizeof(name), path.c_str());
+		DX12FrameAnalysis::LogJsonFunc("ShaderAnalysisWritten", "\"path\":%s,\"entries\":%zu", name, analyses.size());
 	}
 }
 
-static void WritePsoResourceSummaryFile(
+static bool WritePsoResourceSummaryFile(
 	const wchar_t *dir, const std::vector<ShaderRecord> &shaders,
 	const std::vector<PsoRecord> &psos)
 {
 	if (!dir)
-		return;
+		return false;
 
 	std::unordered_map<std::string, ShaderAnalysisRecord> analysesByKey;
 	analysesByKey.reserve(shaders.size());
@@ -859,16 +822,13 @@ static void WritePsoResourceSummaryFile(
 		static_cast<unsigned long long>(totalTexture2D),
 		static_cast<unsigned long long>(totalBuffer));
 
-	wchar_t path[MAX_PATH];
-	swprintf_s(path, L"%s\\PsoResourceSummaryDX12.txt", dir);
-	FILE *file = _wfsopen(path, L"w", _SH_DENYNO);
+	const auto path = std::filesystem::path(dir) / L"PsoResourceSummaryDX12.txt";
+	FILE *file = _wfsopen(path.c_str(), L"w", _SH_DENYNO);
 	if (!file)
-		return;
-	{
-		char fields[512] = "";
-		DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "path", path);
-		DX12FrameAnalysis::LogJsonFunc("PsoSummaryFileOpened", "%s", fields + 1);
-	}
+		return false;
+	char name[512];
+	DX12JsonUtils::EscapeWString(name, sizeof(name), path.c_str());
+	DX12FrameAnalysis::LogJsonFunc("PsoSummaryFileOpened", "\"path\":%s", name);
 
 	fprintf(file, "DX12 PSO Resource Summary\n");
 	fprintf(file, "=========================\n");
@@ -1037,15 +997,13 @@ static void WritePsoResourceSummaryFile(
 	fprintf(file, "DSV,%llu\n", static_cast<unsigned long long>(totalDSV));
 	fprintf(file, "Sampler,%llu\n", static_cast<unsigned long long>(totalSampler));
 
-	fclose(file);
-	{
-		char fields[512] = "";
-		DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "path", path);
-		DX12JsonUtils::AppendRawField(fields, sizeof(fields), "psos", std::to_string(psos.size()).c_str());
-		DX12JsonUtils::AppendRawField(fields, sizeof(fields), "roots", std::to_string(rootSignatures.size()).c_str());
-		DX12JsonUtils::AppendRawField(fields, sizeof(fields), "descriptors", std::to_string(descriptors.size()).c_str());
-		DX12FrameAnalysis::LogJsonFunc("PsoResourceSummaryWritten", "%s", fields + 1);
-	}
+	const bool written = !ferror(file);
+	if (fclose(file) || !written)
+		return false;
+	DX12FrameAnalysis::LogJsonFunc("PsoResourceSummaryWritten",
+		"\"path\":%s,\"psos\":%zu,\"roots\":%zu,\"descriptors\":%zu",
+		name, psos.size(), rootSignatures.size(), descriptors.size());
+	return true;
 }
 
 static bool TryWritePsoResourceSummaryFile(
@@ -1054,7 +1012,7 @@ static bool TryWritePsoResourceSummaryFile(
 {
 	bool ok = true;
 	__try {
-		WritePsoResourceSummaryFile(dir, shaders, psos);
+		ok = WritePsoResourceSummaryFile(dir, shaders, psos);
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
 		ok = false;
@@ -1419,9 +1377,8 @@ static void WriteShaderUsageFiles(
 	const wchar_t *dir, const std::vector<ShaderRecord> &shaders,
 	const std::vector<PsoRecord> &psos)
 {
-	wchar_t usagePath[MAX_PATH];
-	swprintf_s(usagePath, L"%s\\ShaderUsage.txt", dir);
-	FILE *usage = _wfsopen(usagePath, L"w", _SH_DENYNO);
+	const auto usagePath = std::filesystem::path(dir) / L"ShaderUsage.txt";
+	FILE *usage = _wfsopen(usagePath.c_str(), L"w", _SH_DENYNO);
 	if (usage) {
 		fprintf(usage, "hash,stage,size,uses,first_pso,file,asm_file\n");
 		for (const ShaderRecord &shader : shaders) {
@@ -1439,9 +1396,8 @@ static void WriteShaderUsageFiles(
 		fclose(usage);
 	}
 
-	wchar_t psoPath[MAX_PATH];
-	swprintf_s(psoPath, L"%s\\pso_log.txt", dir);
-	FILE *psoLog = _wfsopen(psoPath, L"w", _SH_DENYNO);
+	const auto psoPath = std::filesystem::path(dir) / L"pso_log.txt";
+	FILE *psoLog = _wfsopen(psoPath.c_str(), L"w", _SH_DENYNO);
 	if (psoLog) {
 		for (const PsoRecord &pso : psos) {
 			fprintf(psoLog, "pso=%llu kind=%s shaders=",
@@ -1529,12 +1485,17 @@ void DX12DumpFrameAnalysis()
 
 static void DX12DumpShaderRecords(
 	const std::vector<ShaderRecord> &shaders, const std::vector<PsoRecord> &psos,
-	const wchar_t *statusPrefix)
+	const wchar_t *statusPrefix, const wchar_t *dir)
 {
-	wchar_t dir[MAX_PATH];
-	if (!GetShaderFixesDirectory(dir, ARRAYSIZE(dir))) {
-		DX12_LOG_TEXT("Failed to resolve DX12 ShaderFixes directory\n");
-		DX12OverlayStatusState::SetStatus(L"F9 shader dump failed: cannot create ShaderFixes");
+	if (!*dir) {
+		DX12OverlayStatusState::SetStatus(L"F9 shader dump disabled: override_directory is empty");
+		return;
+	}
+	std::error_code error;
+	std::filesystem::create_directories(dir, error);
+	if (error) {
+		DX12_LOG_TEXT("Cannot create F9 shader directory %S: error=%d\n", dir, error.value());
+		DX12OverlayStatusState::SetStatus(L"F9 shader dump failed: cannot create shader directory");
 		return;
 	}
 
@@ -1548,14 +1509,14 @@ static void DX12DumpShaderRecords(
 	UINT skippedDisassembly = 0;
 	for (const ShaderRecord &shader : shaders) {
 		bool skipped = false;
-		if (WriteShaderFile(dir, shader, false, &skipped)) {
+		if (WriteShaderFile(dir, shader, skipped)) {
 			if (skipped)
 				skippedShaders++;
 			else
 				writtenShaders++;
 		}
 		skipped = false;
-		if (WriteShaderDisassemblyFile(dir, shader, false, &skipped)) {
+		if (WriteShaderDisassemblyFile(dir, shader, skipped)) {
 			if (skipped)
 				skippedDisassembly++;
 			else
@@ -1583,33 +1544,20 @@ void DX12DumpCachedShaders()
 	std::vector<ShaderRecord> shaders;
 	std::vector<PsoRecord> psos;
 	SnapshotShadersAndPsos(&shaders, &psos);
-	DX12DumpShaderRecords(shaders, psos, L"all cached shaders");
+	DX12DumpShaderRecords(shaders, psos, L"all cached shaders", DX12GetShaderFixesDirectory().c_str());
 }
 
 struct ShaderDumpThreadArgs
 {
+	std::wstring directory;
 	std::vector<ShaderRecord> shaders;
 	std::vector<PsoRecord> psos;
 };
 
-static void DX12RefreshShaderDumpStateFlags()
+static void FinishShaderDump()
 {
-	LONG flags = 0;
-	if (InterlockedCompareExchange(&gShaderDumpCaptureRequested, 0, 0) != 0)
-		flags |= DX12_SHADER_DUMP_STATE_CAPTURE_REQUESTED;
-	if (InterlockedCompareExchange(&gShaderDumpCapturing, 0, 0) != 0)
-		flags |= DX12_SHADER_DUMP_STATE_CAPTURING;
-	if (InterlockedCompareExchange(&gShaderDumpRunning, 0, 0) != 0)
-		flags |= DX12_SHADER_DUMP_STATE_RUNNING;
-	InterlockedExchange(&gShaderDumpStateFlags, flags);
-}
-
-static LONG DX12ReadShaderDumpStateFlags()
-{
-	// Plain volatile load: the flags word is published with interlocked
-	// stores and only ever read here, so a LOCK CMPXCHG (read-modify-write
-	// fence) on every Present buys nothing.
-	return gShaderDumpStateFlags;
+	gShaderDumpPhase.store(ShaderDumpPhase::Idle);
+	DX12HotPathState::Update();
 }
 
 static DWORD WINAPI DX12ShaderDumpThreadProc(void *param)
@@ -1617,44 +1565,50 @@ static DWORD WINAPI DX12ShaderDumpThreadProc(void *param)
 	ShaderDumpThreadArgs *args = static_cast<ShaderDumpThreadArgs*>(param);
 	__try {
 		if (args)
-			DX12DumpShaderRecords(args->shaders, args->psos, L"frame shaders");
+			DX12DumpShaderRecords(args->shaders, args->psos, L"frame shaders", args->directory.c_str());
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
 		DX12_LOG_TEXT("F9 shader dump failed after exception=0x%lx\n", GetExceptionCode());
 		DX12OverlayStatusState::SetStatus(L"F9 shader dump failed");
 	}
 	delete args;
-	InterlockedExchange(&gShaderDumpRunning, 0);
-	DX12RefreshShaderDumpStateFlags();
-	DX12HotPathState::Update();
+	FinishShaderDump();
 	return 0;
 }
 
 void DX12RequestShaderDump()
 {
-	if (DX12ShaderDumpIsBusy()) {
-		DX12_LOG_TEXT("F9 shader dump ignored: already armed/running\n");
+	auto directory = DX12GetShaderFixesDirectory();
+	if (directory.empty()) {
+		DX12OverlayStatusState::SetStatus(L"F9 shader dump disabled: override_directory is empty");
+		return;
+	}
+	// Serialize requesters while publishing the path together with the request.
+	// Only the winning capture consumes this path, before the phase returns to Idle.
+	AcquireSRWLockExclusive(&gDumpLock);
+	const bool available = gShaderDumpPhase.load() == ShaderDumpPhase::Idle;
+	if (available) {
+		gRequestedShaderDirectory.swap(directory);
+		gShaderDumpPhase.store(ShaderDumpPhase::Requested);
+	}
+	ReleaseSRWLockExclusive(&gDumpLock);
+	if (!available) {
 		DX12OverlayStatusState::SetStatus(L"F9 shader dump still running");
 		return;
 	}
-
-	InterlockedExchange(&gShaderDumpCaptureRequested, 1);
-	DX12RefreshShaderDumpStateFlags();
 	DX12HotPathState::Update();
 	DX12OverlayStatusState::SetStatus(L"F9 armed: waiting for next frame");
 }
 
 bool DX12ShaderDumpIsCaptureRequested()
 {
-	return (DX12ReadShaderDumpStateFlags() &
-		DX12_SHADER_DUMP_STATE_CAPTURE_REQUESTED) != 0;
+	return gShaderDumpPhase.load() == ShaderDumpPhase::Requested;
 }
 
 void DX12ShaderDumpBeginCapture()
 {
-	if (InterlockedCompareExchange(&gShaderDumpCaptureRequested, 0, 1) == 1) {
-		InterlockedExchange(&gShaderDumpCapturing, 1);
-		DX12RefreshShaderDumpStateFlags();
+	auto expected = ShaderDumpPhase::Requested;
+	if (gShaderDumpPhase.compare_exchange_strong(expected, ShaderDumpPhase::Capturing)) {
 		DX12HotPathState::Update();
 		DX12OverlayStatusState::SetStatus(L"F9 capturing next frame shaders");
 	}
@@ -1662,57 +1616,45 @@ void DX12ShaderDumpBeginCapture()
 
 bool DX12ShaderDumpEndCapture()
 {
-	// Plain volatile probe: the CAS only wins while a dump is actually
-	// capturing; the common per-Present call otherwise paid a full LOCK
-	// CMPXCHG for a guaranteed miss.
-	if (gShaderDumpCapturing == 0)
+	auto expected = ShaderDumpPhase::Capturing;
+	if (gShaderDumpPhase.load(std::memory_order_relaxed) != expected ||
+		!gShaderDumpPhase.compare_exchange_strong(expected, ShaderDumpPhase::Ready))
 		return false;
-	if (InterlockedCompareExchange(&gShaderDumpCapturing, 0, 1) == 1) {
-		DX12RefreshShaderDumpStateFlags();
-		DX12HotPathState::Update();
-		return true;
-	}
-	return false;
+	DX12HotPathState::Update();
+	return true;
 }
 
 bool DX12ShaderDumpIsCapturingFrame()
 {
-	return (DX12ReadShaderDumpStateFlags() &
-		DX12_SHADER_DUMP_STATE_CAPTURING) != 0;
+	return gShaderDumpPhase.load() == ShaderDumpPhase::Capturing;
 }
 
 bool DX12ShaderDumpIsBusy()
 {
-	return DX12ReadShaderDumpStateFlags() != 0;
+	return gShaderDumpPhase.load() != ShaderDumpPhase::Idle;
 }
 
 void DX12DumpCapturedFrameShaders()
 {
-	if (InterlockedCompareExchange(&gShaderDumpRunning, 1, 0) != 0) {
-		DX12OverlayStatusState::SetStatus(L"F9 shader dump still running");
+	auto expected = ShaderDumpPhase::Ready;
+	if (!gShaderDumpPhase.compare_exchange_strong(expected, ShaderDumpPhase::Running))
 		return;
-	}
-	DX12RefreshShaderDumpStateFlags();
-	DX12HotPathState::Update();
 
 	std::vector<DX12PsoShaderInfo> frameInfos;
 	DX12BindingFrameExport::GetCurrentFrameShaderInfos(&frameInfos);
 	ShaderDumpThreadArgs *args = new (std::nothrow) ShaderDumpThreadArgs();
 	if (!args) {
-		InterlockedExchange(&gShaderDumpRunning, 0);
-		DX12RefreshShaderDumpStateFlags();
-		DX12HotPathState::Update();
+		FinishShaderDump();
 		DX12OverlayStatusState::SetStatus(L"F9 shader dump failed: out of memory");
 		return;
 	}
+	args->directory.swap(gRequestedShaderDirectory);
 	SnapshotFrameShadersAndPsos(frameInfos, &args->shaders, &args->psos);
 	DX12_LOG_TEXT("F9 captured frame shaders: framePsos=%zu shaders=%zu psos=%zu\n",
 		frameInfos.size(), args->shaders.size(), args->psos.size());
 	if (args->shaders.empty() && args->psos.empty()) {
 		delete args;
-		InterlockedExchange(&gShaderDumpRunning, 0);
-		DX12RefreshShaderDumpStateFlags();
-		DX12HotPathState::Update();
+		FinishShaderDump();
 		DX12OverlayStatusState::SetStatus(L"F9 not ready: no frame shaders captured");
 		return;
 	}
@@ -1720,9 +1662,7 @@ void DX12DumpCapturedFrameShaders()
 
 	HANDLE thread = CreateThread(nullptr, 0, DX12ShaderDumpThreadProc, args, 0, nullptr);
 	if (!thread) {
-		InterlockedExchange(&gShaderDumpRunning, 0);
-		DX12RefreshShaderDumpStateFlags();
-		DX12HotPathState::Update();
+		FinishShaderDump();
 		delete args;
 		DX12_LOG_TEXT("F9 shader dump failed: CreateThread error=%lu\n", GetLastError());
 		DX12OverlayStatusState::SetStatus(L"F9 shader dump failed: cannot start thread");

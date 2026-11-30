@@ -449,10 +449,16 @@ class Dx12Bridge(bridge.Bridge):
         return {"path": output.name, "bytes": source.stat().st_size}
 
     def shader_root(self, pipe):
-        return Path(self.status(pipe)["module"]).parent / "ShaderFixes"
+        status = self.status(pipe)
+        if "shader_fixes_path" not in status:  # Older proxy DLLs use this fixed directory.
+            return Path(status["module"]).parent / "ShaderFixes"
+        return Path(status["shader_fixes_path"]) if status["shader_fixes_path"] else None
 
     def shaders(self, pipe, offset=0, limit=32):
-        names = sorted(path.name for path in self.shader_root(pipe).glob("*.bin")
+        root = self.shader_root(pipe)
+        if root is None:
+            return page([], offset, limit)
+        names = sorted(path.name for path in root.glob("*.bin")
                        if path.is_file() and self.shader_name.fullmatch(path.name))
         return page(names, offset, limit)
 
@@ -461,7 +467,10 @@ class Dx12Bridge(bridge.Bridge):
     def shader(self, pipe, name, offset=0, length=CHUNK):
         if not self.shader_name.fullmatch(name):
             raise ValueError("Select a shader .bin, _replace.bin, or .asm.txt file.")
-        return file_bytes(safe_file(self.shader_root(pipe), name), offset, length)
+        root = self.shader_root(pipe)
+        if root is None:
+            raise ValueError("The shader override directory is disabled.")
+        return file_bytes(safe_file(root, name), offset, length)
 
     @staticmethod
     def trace_event(pipe, trace_id, event):

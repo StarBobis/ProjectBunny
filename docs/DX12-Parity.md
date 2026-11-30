@@ -9,7 +9,7 @@
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
 | 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
 | 资源与匹配 | 基本文件资源、别名、固定槽捕获、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
-| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、用 DX11 汇编器替换 DXBC 指令并保留或重建签名、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留 | ShaderFixes 的 DXIL 汇编、驱动拒绝新管线后的回退与 override_directory 配置、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
+| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、用 DX11 汇编器替换 DXBC 指令并保留或重建签名、通过 `override_directory` 同时选择替换、F9 和 MCP 的着色器目录、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留 | ShaderFixes 的 DXIL 汇编、驱动拒绝新管线后的回退、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
 | 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
 
 每轮用生产入口做功能回归，共享逻辑同时跑 DX11 回归。驱动特有能力按具体效果评估。WARP 或离线配置回归覆盖的阶段与实机游戏复测分别记录。
@@ -49,6 +49,20 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-12-01 交接 · 第 44 轮
+
+基线 `2d020c0`。在主配置指定 `[Rendering] override_directory=补丁 A/Shaders` 后，用上一轮打包 DLL 启动 WARP 工作负载，目录创建断言失败。见 `build/r44-package-baseline.log`。原来的替换加载器取主 INI 旁的 `ShaderFixes`，F9 和 MCP 则单独从代理 DLL 的路径推导目录。
+
+DX11 和 DX12 现在共用显式路径解析。相对路径从代理 DLL 起算，支持绝对路径。DX11 继续通过自己的目录创建函数处理访问权限，对超过既有缓冲区的设置报告配置警告。DX12 在启动和 F10 完整加载时创建配置指定的目录；未填写这个键时沿用主 INI 旁的 `ShaderFixes`，显式空值关闭文件替换和 F9。新索引和目录同时发布。同目录下的失败编辑可以保留上次成功替换，切到另一个目录会清除历史。新目录不可创建时报告警告。原加载器在主 INI 读不到时也可能成功返回用户设置，进而发布空配置；`build/r44-dx12-directory-first.log` 记录了该失败。运行时现在先核对主 INI 已读入，再发布配置与目录。
+
+F9 在收到请求时保存目的地。着色器二进制与反汇编写完后才发布，已有文件保留。MCP 从代理状态的 `shader_fixes_path` 列出和读取文件。旧版 DLL 没有这个字段时，客户端沿用旧版 F9 的目录规则。仅 Hunting HUD 模式的启动和 F10 也会更新目录。
+
+原生 WARP 回归在同一计算命令列表内核对 20 次派发。新增的六次分别得到 5、5、5、64、64、9 个着色器调用，覆盖有效补丁、等价路径下的错误编辑、缺失主 INI、被普通文件占用的目录、显式空值及恢复默认目录。用真实 PSO 的身份作为抓取记录，固定 F9 请求、F10 和工作线程的先后次序，确认在途导出写回原目录。完整 DX12 CTest 20/20 通过，DX11 CTest 17/17 通过。DX11 的生产解析器已覆盖相对路径、绝对缓存目录、空值、缺省及超长路径。DX11 上游检查为 `9c6b40d5`，无新增提交。VitePress 构建通过。见 `build/r44-dx12-ctest.log`、`build/r44-dx12-directory.log`、`build/r44-dx11-final-ctest.log`、`build/r44-upstream.log` 和 `build/r44-vitepress.log`。
+
+x64 Release TIMING 三个 DLL 与构建输出逐一核对 SHA-256，`d3d12.dll` 为 `C6D2CC2F89585727952ABFA9DDC5187667162641F0683755D3A72027B9CBFCCF`。独立 WARP 进程实际加载包内代理，依次使用中文相对路径、通过 include 指定的超过 520 字符的 Windows 扩展绝对路径、空值和默认目录。验证了 F9 二进制、反汇编、四个摘要文件、MCP 列表及读取、已有替换文件的内容和时间戳，以及切换前后各 48 字节的计算结果。使用相同 DLL 复跑 Hunting HUD 及仅诊断模式的 F10 成功。旧版状态报文的路径兼容另作本地检查。详见 `build/r44-package-final.log`、`build/r44-package-hashes.log`、`build/r44-package-live.log`、`build/r44-package-hud.log` 和 `build/r44-mcp-compat.log`。打包用例复跑命令见第 42 轮。目标游戏及硬件 GPU 待验证。
+
+下一轮从驱动拒绝替换 PSO 后的回退继续。入口是 `DX12ShaderOverrideRuntime.cpp` 的 `DX12ModGetReplacementPipelineState`，应通过真实图形和计算管线分别验证首次失败、同目录热重载、删除补丁、重新绑定与已录制命令的生命周期。DXIL 汇编另列待办。
 
 ## 2026-12-01 交接 · 第 43 轮
 

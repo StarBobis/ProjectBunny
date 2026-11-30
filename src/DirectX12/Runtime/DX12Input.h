@@ -3,6 +3,7 @@
 #pragma once
 
 #include "DX12Overlay.h"
+#include "Config/DX12ShaderDirectory.h"
 #include "DX12McpMonitor.h"
 
 class DX12Input
@@ -26,6 +27,7 @@ public:
 			DX12ModRefreshRuntimeStateAfterReload();
 		if (DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad))
 			return DX12ModRuntimeReload(reason, mainConfigPath);
+		DX12SetShaderDumpDirectory(ini, mainConfigPath);
 		DX12OverlayStatusState::SetTemporary(L"DX12 stage gates reloaded.", 3000);
 		return true;
 	}

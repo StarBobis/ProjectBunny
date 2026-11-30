@@ -69,6 +69,8 @@ hunting = 2
 | 读取 Mod 资源及其已缓存字节 | `dx12_custom_buffers`、`dx12_custom_buffer` |
 | 导出和读取 DXIL/DXBC，也可读取 ShaderFixes 编译的 `_replace.bin` | `dx12_hotkey(action="F9")`、`dx12_shaders`、`dx12_shader` |
 
+`dx12_status` 返回的 `shader_fixes_path` 是当前着色器目录。F10 重载 `[Rendering] override_directory` 后，`dx12_shaders` 和 `dx12_shader` 随之切换。字段为空时，列表为空，单文件读取会报告目录已停用。
+
 Mod 键可以用 `tap`、`press` 和 `release`。对 Hold 键使用一对 press/release。`trigger` 是返回列表内从 0 开始的触发项索引，`reverse: true` 表示 cycle back。MCP 直接投递动作边沿，条件、变量过渡与命令列表仍使用当前运行时逻辑。物理输入的按下与释放延时用于本机轮询。清空用户设置需要显式传 `confirm_wipe: true`。
 
 `dx12_capture` 使用原生 F8 抓取整帧。结束后可按 `call_index`、draw/dispatch ID、hash、资源类型和槽位筛选。绑定里的 `artifact` 是可交给读取工具的相对路径，`file` 保留原始 manifest 文件名。提取 draw 对应的字节范围时，以 manifest 中的 file/view/draw 字段为准。原生 F8 会报告未导出或失败的绑定。`dx12_custom_buffer` 读取已有内容缓存，只有 F8 负责这条工作流里的 GPU readback。`dx12_capture_cancel` 可取消正在等帧的抓取，GPU 导出阶段会按原生 F8 流程完成。

@@ -132,6 +132,14 @@ public:
 		DX12CommandListRuntime::BumpTrackingGeneration();
 	}
 
+	static void FinishShaderDumpCapture()
+	{
+		DX12BindingTracker::DrainPendingEvents("ShaderDumpEnd");
+		DX12CaptureLedger::EndCapture();
+		DX12DumpCapturedFrameShaders();
+		DX12CaptureLedger::Clear();
+	}
+
 	static void CompleteCaptureOrBeginNext(IDXGISwapChain *swapChain, bool dumpFrame, bool dumpShaders)
 	{
 		if (dumpFrame) {
@@ -142,13 +150,12 @@ public:
 			DX12BindingTracker::DrainPendingEvents("FrameCaptureEnd");
 			DX12CaptureLedger::EndCapture();
 			DX12DumpFrameAnalysis();
+			if (dumpShaders)
+				DX12DumpCapturedFrameShaders();
 			DX12CaptureLedger::Clear();
 			DX12FrameAnalysis::End();
 		} else if (dumpShaders) {
-			DX12BindingTracker::DrainPendingEvents("ShaderDumpEnd");
-			DX12CaptureLedger::EndCapture();
-			DX12DumpCapturedFrameShaders();
-			DX12CaptureLedger::Clear();
+			FinishShaderDumpCapture();
 		} else if (DX12FrameAnalysis::IsCaptureRequested()) {
 			BeginFrameAnalysisCapture(DX12RuntimeState::GetPresentCount());
 		} else if (DX12ShaderDumpIsCaptureRequested()) {

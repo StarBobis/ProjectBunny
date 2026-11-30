@@ -45,6 +45,8 @@ struct DX12ShaderFixIndex {
 
 	void Scan()
 	{
+		if (directory.empty())
+			return;
 		std::filesystem::directory_iterator it(directory, scanError), end;
 		if (scanError == std::errc::no_such_file_or_directory) {
 			scanError.clear();

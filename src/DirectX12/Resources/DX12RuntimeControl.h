@@ -2,6 +2,8 @@
 // Split from DX12Resources.h; keep declarations in the layer that owns them.
 #pragma once
 
+#include "Config/DX12ShaderDirectory.h"
+
 #include "DX12ResourceHookRuntime.h"
 #include "../Runtime/DX12Mcp.h"
 #include "../Runtime/DX12McpMonitor.h"
@@ -146,6 +148,7 @@ public:
 		DX12_LOG_TEXT(
 			"\n*** 3DMigoto DX12 runtime initialized - build swapchain-boundary-v1+crash-code-v2+pso-owned-storage-v3 ***\n");
 
+		DX12SetShaderDumpDirectory(Config.Ini(), ConfigLoaded ? Config.Path().c_str() : nullptr);
 		if (ConfigLoaded) {
 			bool mcp = false;
 			bool backgroundTimings = false;

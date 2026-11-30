@@ -1,4 +1,5 @@
 #include "../common/StagedFile.h"
+#include "../common/ShaderDirectory.h"
 #include "IniIncludeCondition.h"
 #include "IniSavedSettings.h"
 #include "IniHandler.h"
@@ -4934,6 +4935,22 @@ static void LoadDrawOverrideSlots()
 	}
 }
 
+static void ReadShaderDirectory(const wchar_t *key, wchar_t (&directory)[MAX_PATH])
+{
+	directory[0] = L'\0';
+	const auto *value = GetIniWstring(L"Rendering", key);
+	if (!value || value->empty())
+		return;
+	LogInfo("  %S=%S\n", key, value->c_str());
+	const auto resolved = migoto::ResolveShaderDirectory(migoto_handle, *value);
+	if (resolved.empty() || resolved.native().size() >= MAX_PATH) {
+		IniWarningW(L"Invalid shader directory for [Rendering] %ls: %ls\n", key, value->c_str());
+		return;
+	}
+	wcscpy_s(directory, resolved.c_str());
+	CreateDirectoryEnsuringAccess(directory);
+}
+
 void LoadConfigFile()
 {
 	Dx11Diagnostics::ConfigLoad monitor_config;
@@ -5133,34 +5150,8 @@ void LoadConfigFile()
     G->dhash_mip_size = (std::max)(0, GetIniInt(L"Rendering", L"dhash_mip_size", 256, NULL));
     G->dhash_allow_rehash = GetIniBool(L"Rendering", L"dhash_allow_rehash", false, NULL);
 
-	if (GetIniStringAndLog(L"Rendering", L"override_directory", 0, G->SHADER_PATH, MAX_PATH))
-	{
-		while (G->SHADER_PATH[wcslen(G->SHADER_PATH) - 1] == L' ')
-			G->SHADER_PATH[wcslen(G->SHADER_PATH) - 1] = 0;
-		if (G->SHADER_PATH[1] != ':' && G->SHADER_PATH[0] != '\\')
-		{
-			GetModuleFileName(migoto_handle, setting, MAX_PATH);
-			wcsrchr(setting, L'\\')[1] = 0;
-			wcscat(setting, G->SHADER_PATH);
-			wcscpy(G->SHADER_PATH, setting);
-		}
-		// Create directory?
-		CreateDirectoryEnsuringAccess(G->SHADER_PATH);
-	}
-	if (GetIniStringAndLog(L"Rendering", L"cache_directory", 0, G->SHADER_CACHE_PATH, MAX_PATH))
-	{
-		while (G->SHADER_CACHE_PATH[wcslen(G->SHADER_CACHE_PATH) - 1] == L' ')
-			G->SHADER_CACHE_PATH[wcslen(G->SHADER_CACHE_PATH) - 1] = 0;
-		if (G->SHADER_CACHE_PATH[1] != ':' && G->SHADER_CACHE_PATH[0] != '\\')
-		{
-			GetModuleFileName(migoto_handle, setting, MAX_PATH);
-			wcsrchr(setting, L'\\')[1] = 0;
-			wcscat(setting, G->SHADER_CACHE_PATH);
-			wcscpy(G->SHADER_CACHE_PATH, setting);
-		}
-		// Create directory?
-		CreateDirectoryEnsuringAccess(G->SHADER_CACHE_PATH);
-	}
+	ReadShaderDirectory(L"override_directory", G->SHADER_PATH);
+	ReadShaderDirectory(L"cache_directory", G->SHADER_CACHE_PATH);
 
 	G->CACHE_SHADERS = GetIniBool(L"Rendering", L"cache_shaders", false, NULL);
 	G->mod_runtime_optimizations = GetIniBool(L"Rendering", L"mod_runtime_optimizations", true, NULL);

@@ -220,7 +220,7 @@ def run_submit_wake(client, target, work):
         print(f"GPU {label} fence brackets: {len(values)}, max {max(values):.3f} ms")
 
 
-def run_hunting_hud_only(client, target):
+def run_hunting_hud_only(client, target, work):
     client.rpc("initialize", {"protocolVersion": "2025-11-25"})
     until(lambda: client.tool("discover"), lambda value: target.pid in value["pids"] or target.poll() is not None)
     require(target.poll() is None, f"workload exited during startup: {target.returncode}")
@@ -232,9 +232,13 @@ def run_hunting_hud_only(client, target):
     require(status["hunting_hud_only"] and not status["hunting"], status)
     require(not call("timing_background")["hud"], "HUD stays off until requested")
     require(not call("command_lists")["total"], "the test Mod must remain unloaded")
+    require(Path(status["shader_fixes_path"]) == work / "HUD Fixes", status)
+    config = work / "d3dx.ini"
+    config.write_text(config.read_text(encoding="ascii").replace("HUD Fixes", "Other Fixes"), encoding="ascii")
     require(call("hotkey", action="reload_config")["reload_result"] == "ok",
             "F10 reloads the primary configuration even with Mod loading disabled")
     require(not call("command_lists")["total"], "F10 did not load the disabled Mod")
+    require(Path(call("status")["shader_fixes_path"]) == work / "Other Fixes", "F10 updates the diagnostics-only directory")
     call("hotkey", action="analyse_frame", expect_error="requires descriptor tracking")
     call("hotkey", action="monitor_performance")
     require(call("timing_background")["hud"] and not call("status")["hunting"],
@@ -300,7 +304,10 @@ def run(client, target, work):
     name = next(item["name"] for item in listed["items"] if "probe" in item["name"].lower())
     require(bool(call("command_list", name=name)["actions"]["items"]), name)
     cfg = work / "d3dx.ini"
-    cfg.write_text(cfg.read_text(encoding="ascii").replace("$probe = 7", "$probe = 11"), encoding="ascii")
+    fixes = work / "补丁 A" / "Shaders"
+    require(fixes.is_dir(), "startup must create the configured shader directory")
+    require(Path(call("status")["shader_fixes_path"]) == fixes, fixes)
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace("$probe = 7", "$probe = 11"), encoding="utf-8")
     call("reload")
     entries = call("command_list", name=name)["actions"]["items"]
     require(any("11" in item["line"] or "11" in item["value"] for item in entries), entries)
@@ -391,12 +398,13 @@ def run(client, target, work):
     # would take precedence over source, so remove only this fixture's CS dump.
     cs_dump = f"{int(dispatch['cs'], 16):016x}-cs.bin"
     require(cs_dump in shaders, (dispatch, shaders))
-    fixes = work / "ShaderFixes"
+    require(all((fixes / name).is_file() for name in (cs_dump, "ShaderUsage.txt", "ShaderAnalysis.txt",
+                                                       "pso_log.txt", "PsoResourceSummaryDX12.txt")), fixes)
+    require(not (work / "ShaderFixes").exists(), "F9 wrote to the default directory despite override_directory")
     (fixes / cs_dump).unlink()
     fix = fixes / (Path(cs_dump).stem + "_replace.txt")
     fix.write_text("RWByteAddressBuffer dst:register(u0); [numthreads(3,1,1)] "
                    "void main(uint3 id:SV_DispatchThreadID){dst.Store4(id.x*16,uint4(11,22,33,44));}", encoding="ascii")
-    cfg.write_text(cfg.read_text(encoding="ascii") + "\n[Rendering]\ncache_shaders=1\n", encoding="ascii")
     call("reload")
     compiled = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
     require(captured_bytes(compiled, "after") == struct.pack("<4I", 11, 22, 33, 44) * 3, compiled)
@@ -404,8 +412,41 @@ def run(client, target, work):
     require(fix.stat().st_mtime_ns == cached.stat().st_mtime_ns, cached)
     require(cached.name in call("shaders")["items"] and
             base64.b64decode(call("shader", name=cached.name)["bytes_base64"]) == cached.read_bytes(), cached)
-    fix.unlink()
-    cached.unlink()
+    existing_binary = fixes / cs_dump
+    existing_binary.write_bytes(cached.read_bytes())
+    before_dump = existing_binary.stat().st_mtime_ns
+    call("hotkey", action="F9")
+    until(lambda: call("status"), lambda v: not v["shader_dump_busy"])
+    require(existing_binary.read_bytes() == cached.read_bytes() and existing_binary.stat().st_mtime_ns == before_dump,
+            "F9 must preserve an installed replacement")
+    # Switch to an absolute path while the old good fix is still installed.
+    config_text = cfg.read_text(encoding="utf-8")
+    long_directory = work / "Set B"
+    while len(str(long_directory)) <= 520:
+        long_directory /= "shader-patches"
+    alternate = Path("\\\\?\\" + str(long_directory))
+    alternate.mkdir(parents=True)
+    rejected = alternate / fix.name
+    rejected.write_text("#error first fix in a different directory", encoding="ascii")
+    included = work / "shader-path.ini"
+    included.write_text("[Rendering]\noverride_directory=" + str(alternate) + "\n", encoding="utf-8")
+    cfg.write_text(config_text.replace("override_directory=补丁 A/Shaders\n", "") +
+                   "\n[Include]\ninclude=shader-path.ini\n", encoding="utf-8")
+    call("reload")
+    require(Path(call("status")["shader_fixes_path"]) == alternate, alternate)
+    require(not call("shaders")["items"], "old directory leaked into shader listing")
+    call("shader", name=cached.name, expect_error="unavailable")
+    switched = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(switched, "after") == expected, "a broken first fix inherited the old directory's shader")
+    rejected.unlink()
+    call("hotkey", action="F9")
+    until(lambda: call("status"), lambda v: not v["shader_dump_busy"])
+    require(cs_dump in call("shaders")["items"] and (alternate / cs_dump).is_file(), alternate)
+    require(all((alternate / item).is_file() for item in ("ShaderUsage.txt", "ShaderAnalysis.txt",
+                                                          "pso_log.txt", "PsoResourceSummaryDX12.txt")), alternate)
+    require(cached.is_file() and fix.is_file(), "switching directories changed the old files")
+    fixes = alternate
+    (fixes / cs_dump).unlink()
 
     # Edit the actual F9 disassembly and exercise the DXBC assembler through the proxy.
     asm = (fixes / cs_dump).with_suffix(".txt")
@@ -426,6 +467,21 @@ def run(client, target, work):
     call("reload")
     restored = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
     require(captured_bytes(restored, "after") == expected, restored)
+
+    cfg.write_text(config_text.replace("override_directory=补丁 A/Shaders", "override_directory="), encoding="utf-8")
+    call("reload")
+    require(call("status")["shader_fixes_path"] == "" and not call("shaders")["items"], "empty directory disables file fixes")
+    call("shader", name=cs_dump, expect_error="disabled")
+    call("hotkey", action="F9")
+    until(lambda: call("status"), lambda v: not v["shader_dump_busy"])
+    require(not (work / "ShaderFixes").exists(), "disabled F9 created the default directory")
+    cfg.write_text(config_text.replace("override_directory=补丁 A/Shaders\n", ""), encoding="utf-8")
+    call("reload")
+    default = work / "ShaderFixes"
+    require(Path(call("status")["shader_fixes_path"]) == default, "omitting the option restores the DX12 default")
+    call("hotkey", action="F9")
+    until(lambda: call("status"), lambda v: not v["shader_dump_busy"])
+    require(cs_dump in call("shaders")["items"] and (default / cs_dump).is_file(), default)
 
     (work / "recreate").touch()
     until(lambda: (work / "recreated").exists(), bool)
@@ -467,7 +523,7 @@ def run(client, target, work):
               "dispatch_before_bytes": surrounding["before_bytes"], "dispatch_after_bytes": surrounding["after_bytes"],
               "asm_fix_readback_bytes": assembled["after_bytes"],
               "shader_fix_readback_bytes": compiled["after_bytes"], "restored_shader_bytes": restored["after_bytes"],
-              "standalone_bytes": standalone["after_bytes"], "exit_code": exited["sessions"][0]["exit_code"],
+              "directory_switch_bytes": switched["after_bytes"], "standalone_bytes": standalone["after_bytes"], "exit_code": exited["sessions"][0]["exit_code"],
               "dump_captured_ranges": ranges["total"], "dump_stack_bytes": stack["bytes"]}
     print(json.dumps(report, indent=2))
 
@@ -496,13 +552,15 @@ if __name__ == "__main__":
             "[System]\nmcp_enabled = 1\nmcp_trace_startup_frames = 6\ncheck_foreground_window = 1\n[Hunting]\nhunting = 2\n"
             "[Constants]\nglobal $probe = 0\n[KeyProbe]\nkey = Q\ntype = hold\n$probe = 1\n"
             "run = CommandListProbe\n[CommandListProbe]\n$probe = 7\n"
-            "[ShaderRegexProbeTrigger]\nshader_model = ps_5_0\nCheckTextureOverride = ib\n", encoding="ascii")
+            "[Rendering]\noverride_directory=补丁 A/Shaders\ncache_shaders=1\n"
+            "[ShaderRegexProbeTrigger]\nshader_model = ps_5_0\nCheckTextureOverride = ib\n", encoding="utf-8")
         if args.hunting_hud_only:
             (work / "hunting-hud-only-test").touch()
             (work / "submit-wake-test").touch()
             (work / "d3dx.ini").write_text(
                 "[System]\nmcp_enabled = 1\nhunting_hud_only = 1\n[Hunting]\nhunting = 2\n"
                 "monitor_performance = ctrl no_shift no_alt F9\n"
+                "[Rendering]\noverride_directory=HUD Fixes\n"
                 "[CommandListUnexpectedMod]\nhandling = skip\n[Present]\nrun = CommandListUnexpectedMod\n",
                 encoding="ascii")
         elif args.submit_wake_only:
@@ -516,7 +574,7 @@ if __name__ == "__main__":
             try:
                 if args.hunting_hud_only or args.submit_wake_only:
                     if args.hunting_hud_only:
-                        run_hunting_hud_only(client, target)
+                        run_hunting_hud_only(client, target, work)
                     else:
                         run_submit_wake(client, target, work)
                     (work / "stop").touch()

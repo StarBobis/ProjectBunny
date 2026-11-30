@@ -5790,7 +5790,7 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	auto *list = commands.list.Get();
 	auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
 	ComPtr<ID3D12QueryHeap> queries;
-	constexpr UINT64 expected[]{32, 32, 32, 64, 64, 64, 64, 8, 16, 7, 7, 13, 16, 64};
+	constexpr UINT64 expected[]{32, 32, 32, 64, 64, 64, 64, 8, 16, 7, 7, 13, 16, 64, 5, 5, 5, 64, 64, 9};
 	D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, ARRAYSIZE(expected)};
 	Check(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)));
 	const auto results = Buffer(device, D3D12_HEAP_TYPE_READBACK, ARRAYSIZE(expected) * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
@@ -5879,6 +5879,70 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
 	list->SetPipelineState(withFix.Get());
 	dispatch(13);
+
+	wchar_t module[MAX_PATH]{};
+	Require(GetModuleFileNameW(DX12RuntimeState::GetModule(), module, ARRAYSIZE(module)) > 0, "locate the audit module");
+	const auto custom = fixture / L"Selected";
+	const auto relative = custom.lexically_relative(std::filesystem::path(module).parent_path());
+	const auto select = [&](const std::string &value) {
+		std::ofstream(config) << "[Rendering]\noverride_directory=" << value << "\n";
+	};
+	select(relative.generic_string());
+	Require(DX12ModRuntimeLoad(config.c_str()) && DX12GetShaderFixesDirectory() == custom.native()
+		&& std::filesystem::is_directory(custom), "relative directory is created beside the module even with a separate main INI");
+	const auto selectedSource = custom / dxbcText.filename();
+	std::ofstream(selectedSource) << "[numthreads(5,1,1)] void main() {}";
+	const auto bindAndDispatch = [&](UINT index) {
+		list->SetPipelineState(withFix.Get());
+		dispatch(index);
+	};
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	bindAndDispatch(14);
+	std::ofstream(selectedSource) << "#error keep the previous five threads";
+	select(relative.generic_string() + "/./");
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	bindAndDispatch(15);
+	Require(!DX12ModRuntimeLoad((fixture / L"missing.ini").c_str()) && DX12GetShaderFixesDirectory() == custom.native(),
+		"failed config load preserves the selected directory");
+	bindAndDispatch(16);
+	DX12RequestShaderDump();
+	Require(DX12ShaderDumpIsCaptureRequested(), "arm a dump before the directory changes");
+	const auto blocked = fixture / L"ordinary-file";
+	std::ofstream(blocked) << "occupied";
+	select(blocked.string());
+	bool warnings = false;
+	Require(DX12ModRuntimeLoad(config.c_str(), nullptr, &warnings) && warnings &&
+		DX12GetShaderFixesDirectory() == blocked.native(), "report an unusable directory without reusing previous shaders");
+	bindAndDispatch(17);
+	std::ofstream(dxbcText) << "[numthreads(9,1,1)] void main() {}";
+	std::ofstream(config) << "[Rendering]\noverride_directory=\n[ShaderOverrideExplicit]\nhash=" << std::hex << directInfo.cs << "\n";
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	Require(DX12GetShaderFixesDirectory().empty(), "an explicit empty directory disables file matching");
+	bindAndDispatch(18);
+	std::ofstream(config) << "[Rendering]\n";
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	Require(DX12GetShaderFixesDirectory() == fixes.native(), "omitting the option selects the existing INI-relative default");
+	bindAndDispatch(19);
+
+	// Keep the arm, reload, and frame boundaries deterministic in this test.
+	// Use the actual captured PSO identity as the ledger input to the dump worker.
+	DXGIHookRuntime::BeginShaderDumpCapture();
+	BindingEvent event{};
+	event.shaderInfo = directInfo;
+	event.captureSessionId = DX12CaptureLedger::CurrentCaptureSessionId();
+	Require(DX12CaptureLedger::RecordEvent(&event) == DX12CaptureLedgerRecordResult::Stored, "record the captured compute PSO");
+	Require(DX12ShaderDumpEndCapture() && DX12ShaderDumpIsBusy(), "the worker handoff stays busy");
+	DXGIHookRuntime::FinishShaderDumpCapture();
+	const auto deadline = GetTickCount64() + 10000;
+	while (DX12ShaderDumpIsBusy() && GetTickCount64() < deadline)
+		Sleep(5);
+	Require(!DX12ShaderDumpIsBusy() && std::filesystem::exists(custom / filename) &&
+		!std::filesystem::exists(fixes / filename), "an armed F9 dump finishes in its original directory across F10");
+	for (const auto &entry : std::filesystem::directory_iterator(custom))
+		std::filesystem::remove(entry.path());
+	std::filesystem::remove(dxbcText);
+	std::filesystem::remove(custom);
+	std::filesystem::remove(blocked);
 	std::filesystem::remove(dxilGameFile);
 	nativeList->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, ARRAYSIZE(expected), results.Get(), 0);
 	Check(list->Close());

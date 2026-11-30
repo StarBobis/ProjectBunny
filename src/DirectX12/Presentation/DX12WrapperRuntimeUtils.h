@@ -615,6 +615,8 @@ public:
 			}
 			DX12_PROF_FINISH(_profile_timer);
 			DX12_PROF_STAGE_END(Present);
+			if (dumpShaders)
+				DXGIHookRuntime::FinishShaderDumpCapture();
 			DX12_PROF_FRAME_LEAVE("PresentWrapper", swapChain, hr);
 			DX12ModRunPresentPhase(swapChain, presentCall, true);
 			DX12MarkStage("present_leave");
@@ -753,6 +755,8 @@ public:
 				failedDevice->Release();
 			}
 			DX12_PROF_FINISH(_profile_timer);
+			if (dumpShaders)
+				DXGIHookRuntime::FinishShaderDumpCapture();
 			DX12_PROF_FRAME_LEAVE("Present1Wrapper", swapChain, hr);
 			DX12ModRunPresentPhase(swapChain, presentCall, true);
 			DX12MarkStage("present_leave");

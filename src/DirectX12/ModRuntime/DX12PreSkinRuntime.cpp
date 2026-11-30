@@ -2250,11 +2250,6 @@ void SetBasePaths(const wchar_t *configPath)
 	}
 	if (gBaseDir.empty())
 		gBaseDir = L".";
-
-	wchar_t shaderFixes[MAX_PATH];
-	wcsncpy_s(shaderFixes, gBaseDir.c_str(), _TRUNCATE);
-	PathAppendW(shaderFixes, L"ShaderFixes");
-	gShaderFixesDir = shaderFixes;
 }
 
 

@@ -33,13 +33,8 @@ public:
 		return error;
 	}
 
-	DWORD Replace(const std::wstring &destination)
-	{
-		if (!MoveFileExW(path.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-			return GetLastError();
-		path.clear();
-		return ERROR_SUCCESS;
-	}
+	DWORD Replace(const std::wstring &destination) { return Publish(destination, MOVEFILE_REPLACE_EXISTING); }
+	DWORD PublishNew(const std::wstring &destination) { return Publish(destination, 0); }
 
 	~StagedFile()
 	{
@@ -48,6 +43,14 @@ public:
 	}
 
 private:
+	DWORD Publish(const std::wstring &destination, DWORD flags)
+	{
+		if (!MoveFileExW(path.c_str(), destination.c_str(), flags | MOVEFILE_WRITE_THROUGH))
+			return GetLastError();
+		path.clear();
+		return ERROR_SUCCESS;
+	}
+
 	inline static std::atomic<unsigned long long> sequence{0};
 	std::wstring path;
 };
