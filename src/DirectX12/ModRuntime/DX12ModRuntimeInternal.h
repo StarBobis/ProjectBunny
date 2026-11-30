@@ -143,6 +143,8 @@ inline std::vector<DX12IaTextureOverrideCandidate> gIaTextureOverrides;
 // under gModLock on every successful reload, including an empty configuration;
 // entries are offsets into that exact candidate vector, never owning configs.
 inline std::unordered_map<uint32_t, std::vector<size_t>> gIaIndexTextureOverrideIndex;
+// Immutable membership snapshot, published under gModLock with the IA index.
+inline std::shared_ptr<const std::vector<uint32_t>> gIndexedDrawCandidates;
 inline std::unordered_map<uint32_t, std::vector<size_t>> gIaAnyVertexTextureOverrideIndex;
 inline std::unordered_map<UINT64, std::vector<size_t>> gIaMergedVertexTextureOverrideIndex;
 

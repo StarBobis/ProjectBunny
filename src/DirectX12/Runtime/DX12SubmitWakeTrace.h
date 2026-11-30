@@ -17,7 +17,7 @@ enum class CpuStage {
 	OutputMerger, Rasterizer, ExecuteIndirect, ExecuteBundle,
 	CopyDetail, CopyHeapResolve, CopyMirrorSetup, CopyMirrorDriver, CopyVersionProbe,
 	CopySlotStore, CopyPublish, CopyFallback, CopyCommit,
-	CbvDetail, CbvResolve, CbvHash, CbvVersionProbe, CbvStore, CbvMirror, Count
+	CbvDetail, CbvResolve, CbvHash, CbvVersionProbe, CbvStore, CbvMirror, BoundIndexPassthrough, Count
 };
 
 struct Ticket

@@ -31,7 +31,8 @@ constexpr auto StageNames = std::to_array<const char *>({
 	"InputAssembler", "OutputMerger", "Rasterizer", "ExecuteIndirect", "ExecuteBundle",
 	"CopyDetail.Sample", "CopyDetail.HeapResolve", "CopyDetail.MirrorSetup", "CopyDetail.MirrorDriver",
 	"CopyDetail.VersionProbe", "CopyDetail.SlotStore", "CopyDetail.Publish", "CopyDetail.Fallback", "CopyDetail.Commit",
-	"CbvDetail.Sample", "CbvDetail.HeapResolve", "CbvDetail.Hash", "CbvDetail.VersionProbe", "CbvDetail.Store", "CbvDetail.Mirror"
+	"CbvDetail.Sample", "CbvDetail.HeapResolve", "CbvDetail.Hash", "CbvDetail.VersionProbe", "CbvDetail.Store", "CbvDetail.Mirror",
+	"Draw.IndexBindingPassthrough"
 });
 static_assert(StageNames.size() == StageCount);
 
@@ -422,8 +423,13 @@ Ticket TrackWait(HANDLE handle)
 
 Ticket BeginCpuStage(unsigned traceId, CpuStage stage)
 {
-	if (cpuInterval.insideStage)
+	if (cpuInterval.insideStage) {
+		// This is a classification of the enclosing Draw, so count it only.
+		// The outer scope already owns its time and worker sample attribution.
+		if (stage == CpuStage::BoundIndexPassthrough && cpuInterval.traceId == traceId)
+			++cpuInterval.stages[static_cast<size_t>(stage)].calls;
 		return {};
+	}
 	if (cpuInterval.traceId != traceId) {
 		cpuInterval.traceId = traceId;
 		cpuInterval.stages = {};

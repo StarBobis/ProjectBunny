@@ -171,6 +171,7 @@ public:
 	// Cross-TU cached per-view IA hash builders (DX11-style: hash saved at bind
 	// time, reused at draw time, invalidated by content generation).
 	static uint32_t GetOrBuildCachedIndexViewHash(DX12ActiveIaState *ia);
+	static void PrepareBoundIndexVerdict(DX12SimulateContext *state);
 	static uint32_t GetOrBuildCachedVertexViewHash(DX12ActiveIaState *ia, UINT slot);
 	static DX12IaHashStateCacheKey BuildIaHashStateCacheKeyForTargetsCached(DX12SimulateContext *state, UINT cacheSlot, const DX12IaHashTargetPlan &targetPlan, bool indexed, UINT vertexCount, UINT indexCount, UINT firstVertex, UINT firstIndex, INT baseVertex);
 	static ID3D12PipelineState *GetPipelineState(ID3D12GraphicsCommandList *commandList);

@@ -1575,6 +1575,16 @@ bool DX12ModRuntimeLoad(
 		!iaAnyVertexTextureOverridePrefilterByVertexCount.empty() ||
 		!iaVertexTextureOverridePrefilterByVertexCount.empty() ||
 		!iaMergedVertexTextureOverridePrefilterByVertexCount.empty();
+	std::shared_ptr<const std::vector<uint32_t>> indexedDrawCandidates;
+	// Hash-zero rules can match a binding without consulting its view hash.
+	if (!iaIndexTextureOverrideIndex.empty() && !iaIndexTextureOverrideIndex.contains(0)) {
+		auto hashes = std::make_shared<std::vector<uint32_t>>();
+		hashes->reserve(iaIndexTextureOverrideIndex.size());
+		for (const auto &entry : iaIndexTextureOverrideIndex)
+			hashes->push_back(entry.first);
+		std::sort(hashes->begin(), hashes->end());
+		indexedDrawCandidates = std::move(hashes);
+	}
 	bool hasIaResidentStateRequirements =
 		nativePaletteTracking ||
 		hasShaderIaTextureOverrideTriggers ||
@@ -1628,6 +1638,7 @@ bool DX12ModRuntimeLoad(
 	// their candidate vector. Swapping empty maps also removes stale indexes
 	// when a reload deletes all IA overrides.
 	gIaIndexTextureOverrideIndex.swap(iaIndexTextureOverrideIndex);
+	gIndexedDrawCandidates = std::move(indexedDrawCandidates);
 	gIaAnyVertexTextureOverrideIndex.swap(iaAnyVertexTextureOverrideIndex);
 	gIaMergedVertexTextureOverrideIndex.swap(iaMergedVertexTextureOverrideIndex);
 	gIaIndexTextureOverridePrefilterIndex.swap(iaIndexTextureOverridePrefilterIndex);

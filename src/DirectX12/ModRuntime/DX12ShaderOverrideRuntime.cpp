@@ -1228,6 +1228,18 @@ bool DX12ModCompileDrawDecision(
 	// descriptors, so the draw path can skip SRV binding resolution entirely.
 	decision->descriptorTargetsStatic =
 		DX12StaticTextureReplacementAllDescriptorOverridesStatic();
+	const auto onlyIndexHash = [](const DX12IaHashTargetPlan &plan) {
+		return plan.hasTextureOverrideChecks && plan.requireIndexBuffer &&
+			!plan.requireAllIaBuffers && !plan.hasDescriptorTargets && !plan.requireVertexBufferMask;
+	};
+	if (decision->kind == DX12CompiledDrawDecisionKind::NeedsIaHash && directTextureChecksOnly &&
+		targetPlanResolved && directTargetPlanResolved &&
+		onlyIndexHash(targetPlan) && onlyIndexHash(directTargetPlan) &&
+		TryAcquireSRWLockShared(&gModLock)) {
+		if (gReloadGeneration == reloadGeneration)
+			decision->indexedDrawCandidates = gIndexedDrawCandidates;
+		ReleaseSRWLockShared(&gModLock);
+	}
 	return true;
 }
 

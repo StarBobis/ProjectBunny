@@ -99,6 +99,7 @@ std::string Status()
 	return "{\"pid\":" + std::to_string(pid) + ",\"target_id\":" +
 		Quote(std::to_string(pid) + ":" + startHex) +
 		",\"exe\":" + Quote(image) + ",\"module\":" + Quote(module) +
+		",\"index_binding_passthrough\":true" +
 		",\"hunting_hud_only\":" + (DX12RuntimeState::IsHuntingHudOnly() ? "true" : "false") +
 		",\"present\":" + std::to_string(DX12RuntimeState::GetPresentCount()) +
 		",\"hunting\":" + (DX12HuntIsEnabled() ? "true" : "false") +

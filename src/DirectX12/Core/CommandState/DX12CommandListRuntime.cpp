@@ -906,6 +906,8 @@ void DX12CommandListRuntime::RememberPipelineState(
 		DX12CommandListRuntime::CompileDrawDecision(state, true);
 	else
 		state->drawDecision.Reset();
+	if (state->drawDecision.indexedDrawCandidates)
+		DX12CommandListRuntime::PrepareBoundIndexVerdict(state);
 	if (shaderOverrides || preSkinProbe) {
 		DX12CommandListRuntime::CompileDispatchDecision(
 			state, shaderOverrides, preSkinProbe);
@@ -1342,6 +1344,29 @@ uint32_t DX12CommandListRuntime::GetOrBuildCachedIndexViewHash(DX12ActiveIaState
 	ia->indexBufferHashValid = true;
 	ia->indexBufferHashResolveGeneration = resolveGeneration;
 	return ia->indexBufferHash;
+}
+
+void DX12CommandListRuntime::PrepareBoundIndexVerdict(DX12SimulateContext *state)
+{
+	const auto &decision = state->drawDecision;
+	auto &ia = state->ia;
+	if (!decision.indexedDrawCandidates || !ia.hasIndexBuffer || ia.indexBufferStaticReplaced ||
+		state->staticTemplateIaApplied || decision.staticReplacementReady ||
+		decision.pipelineState != state->pipelineState ||
+		decision.reloadGeneration != DX12ModGetReloadGenerationFast())
+		return;
+
+	const UINT64 resolveGeneration = DX12GetIaHashResolveGeneration();
+	if (ia.indexBufferHashValid && ia.indexBufferHashResolveGeneration == resolveGeneration &&
+		ia.indexCandidateReloadGeneration == decision.reloadGeneration &&
+		ia.indexCandidateHash == ia.indexBufferHash)
+		return;
+
+	const uint32_t hash = GetOrBuildCachedIndexViewHash(&ia);
+	const auto &candidates = *decision.indexedDrawCandidates;
+	ia.indexCandidateAbsent = hash && !std::binary_search(candidates.begin(), candidates.end(), hash);
+	ia.indexCandidateHash = hash;
+	ia.indexCandidateReloadGeneration = decision.reloadGeneration;
 }
 
 uint32_t DX12CommandListRuntime::GetOrBuildCachedVertexViewHash(

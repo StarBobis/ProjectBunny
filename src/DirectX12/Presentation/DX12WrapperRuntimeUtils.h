@@ -937,6 +937,13 @@ public:
 		UINT64 drawFlags)
 	{
 		DX12_PROF_API_SCOPE(DrawIndexedInstanced);
+		if (original && DX12DrawHookFlow::CanForwardBoundIndexedDraw(
+			runtimeState, drawFlags, indexCountPerInstance, startIndexLocation)) {
+			DX12SubmitWakeTrace::CpuScope pass(DX12SubmitWakeTrace::CpuStage::BoundIndexPassthrough);
+			original(commandList, indexCountPerInstance, instanceCount,
+				startIndexLocation, baseVertexLocation, startInstanceLocation);
+			return;
+		}
 		if (!(drawFlags & (DX12HotPathState::MASK_DRAW_WORK |
 				DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
@@ -1432,6 +1439,9 @@ public:
 		}
 		const bool changed = DX12CommandListStateFlow::CaptureIndexBuffer(
 			commandList, runtimeState, activeView);
+		if (runtimeState && runtimeState->drawDecision.indexedDrawCandidates &&
+			!DX12InternalReplayState::IsActive())
+			DX12CommandListRuntime::PrepareBoundIndexVerdict(runtimeState);
 		if (!changed)
 			return;
 		if (original)
