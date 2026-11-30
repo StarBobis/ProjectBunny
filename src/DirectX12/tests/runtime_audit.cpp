@@ -1502,10 +1502,10 @@ struct List
 	ComPtr<ID3D12CommandAllocator> allocator;
 	ComPtr<ID3D12GraphicsCommandList> list;
 
-	List(ID3D12Device *device, D3D12_COMMAND_LIST_TYPE type)
+	List(ID3D12Device *device, D3D12_COMMAND_LIST_TYPE type, ID3D12PipelineState *initial = nullptr)
 	{
 		Check(device->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator)));
-		Check(device->CreateCommandList(0, type, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
+		Check(device->CreateCommandList(0, type, allocator.Get(), initial, IID_PPV_ARGS(&list)));
 	}
 	~List() { DX12ReadbackForgetRecording(list.Get()); }
 
@@ -3462,11 +3462,18 @@ void TestCallerInputLayout(ID3D12Device *device)
 	DX12PsoShaderInfo shaders{};
 	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pipeline.Get()), &shaders)
 		&& shaders.hasVS, "registered layout shader");
-	const auto path = std::filesystem::current_path() / (L"input-layout-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	const auto dir = std::filesystem::current_path() / (L"input-layout-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+	const auto fixes = dir / L"ShaderFixes";
+	std::filesystem::create_directories(fixes);
+	const auto path = dir / L"d3dx.ini";
+	const auto callerPixel = dir / L"layout-caller.cso";
+	std::ofstream(callerPixel, std::ios::binary).write(static_cast<const char *>(ps->GetBufferPointer()), ps->GetBufferSize());
 	auto load = [&](const char *body) {
 		std::ofstream ini(path);
 		ini << "[ShaderOverrideLayout]\nhash=" << std::hex << shaders.vs
-			<< "\nrun=CommandListLayout\n[CommandListLayout]\n" << body;
+			<< "\nrun=CommandListLayout\n[ShaderOverrideLayoutPixel]\nhash=" << shaders.ps
+			<< "\n[CustomShaderLayoutPixel]\nscope=caller\nps=layout-caller.cso\ndraw=from_caller\n"
+			<< "[CommandListLayout]\n" << body;
 		ini.close();
 		Require(DX12ModRuntimeLoad(path.c_str()), "load game layout override");
 		std::filesystem::remove(path);
@@ -3489,7 +3496,8 @@ void TestCallerInputLayout(ID3D12Device *device)
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	tex.Width = 9;
+	constexpr UINT width = 22;
+	tex.Width = width;
 	tex.Height = tex.DepthOrArraySize = tex.MipLevels = tex.SampleDesc.Count = 1;
 	tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	tex.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -3505,17 +3513,23 @@ void TestCallerInputLayout(ID3D12Device *device)
 	auto *list = commands.list.Get();
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
 	list->SetPipelineState(pipeline.Get());
-	list->SetGraphicsRootSignature(desc.pRootSignature);
-	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-	list->IASetVertexBuffers(31, 1, &vb);
-	list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+	const auto bindGeometry = [&](ID3D12GraphicsCommandList *commands) {
+		commands->SetGraphicsRootSignature(desc.pRootSignature);
+		commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		commands->IASetVertexBuffers(31, 1, &vb);
+		commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+		const D3D12_VIEWPORT viewport{0,0,width,1,0,1};
+		commands->RSSetViewports(1, &viewport);
+	};
+	bindGeometry(list);
 	const float black[4]{};
 	list->ClearRenderTargetView(rtv, black, 0, nullptr);
-	const D3D12_VIEWPORT viewport{0,0,9,1,0,1};
-	list->RSSetViewports(1, &viewport);
-	auto draw = [&](LONG x, int mode, double index) {
+	const auto selectPixel = [](ID3D12GraphicsCommandList *commands, LONG x) {
 		const D3D12_RECT rect{x,0,x+1,1};
-		list->RSSetScissorRects(1, &rect);
+		commands->RSSetScissorRects(1, &rect);
+	};
+	auto draw = [&](LONG x, int mode, double index) {
+		selectPixel(list, x);
 		MigotoCommandVmUtils::SetGlobal(L"$mode", mode);
 		MigotoCommandVmUtils::SetGlobal(L"$index", index);
 		list->DrawInstanced(3, 1, 0, 0);
@@ -3530,31 +3544,129 @@ void TestCallerInputLayout(ID3D12Device *device)
 	load("vb31->elementoffset(color,0)=8\n");
 	list->SetPipelineState(pipeline.Get());
 	draw(7, 0, 0);
-	const D3D12_RECT last{8,0,9,1};
-	native->RSSetScissorRects(1, &last);
-	native->DrawInstanced(3, 1, 0, 0);
+	const auto nativeDraw = [&](LONG x) {
+		selectPixel(native, x);
+		native->DrawInstanced(3, 1, 0, 0);
+	};
+	nativeDraw(8);
+
+	const auto writeFix = [&](UINT64 hash, const char *stage, const std::string &source) {
+		wchar_t filename[40];
+		swprintf_s(filename, L"%016llx-%S.bin", static_cast<unsigned long long>(hash), stage);
+		ComPtr<ID3DBlob> code;
+		const auto profile = std::string(stage) + "_5_0";
+		Check(D3DCompile(source.data(), source.size(), nullptr, nullptr, nullptr, "main", profile.c_str(), 0, 0, &code, nullptr));
+		const auto file = fixes / filename;
+		std::ofstream output(file, std::ios::binary);
+		output.write(static_cast<const char *>(code->GetBufferPointer()), code->GetBufferSize());
+		Require(output.good(), "write replacement bytecode");
+		return file;
+	};
+	std::string halfAlpha = vertex;
+	halfAlpha.replace(halfAlpha.find("o.c=c;"), 6, "o.c=float4(c.rgb,0.5);");
+	const auto vsFile = writeFix(shaders.vs, "vs", halfAlpha);
+	const auto psFile = writeFix(shaders.ps, "ps",
+		"float4 main(float4 p:SV_Position,float4 c:COLOR):SV_Target{return c.brga;}");
+	load("if $mode == 1\nvb31->elementoffset(color,0)=4\nelse\nvb31->elementoffset(color,0)=8\nendif\n"
+		"if $mode == 2\nhandling=skip\nrun=CustomShaderLayoutPixel\nendif\n");
+	list->SetPipelineState(pipeline.Get());
+	draw(9, 0, 0);
+	nativeDraw(10);
+	draw(20, 2, 0);
+	nativeDraw(21);
+	writeFix(shaders.ps, "ps",
+		"float4 main(float4 p:SV_Position,float4 c:COLOR):SV_Target{return float4(1-c.rgb,c.a);}");
+	draw(11, 1, 0); // A new layout must use the bytes already bound, even after the file changes.
+	load("vb31->elementoffset(color,0)=4\n");
+	draw(12, 0, 0); // Reload changes the rule; only a game bind changes the active shaders.
+	list->SetPipelineState(pipeline.Get());
+	draw(13, 0, 0);
+	nativeDraw(14);
+
+	desc.RasterizerState.FrontCounterClockwise = TRUE;
+	ComPtr<ID3D12PipelineState> createdWithFixes;
+	Check(wrapped->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&createdWithFixes)));
+	DX12PsoShaderInfo original{};
+	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(createdWithFixes.Get()), &original)
+		&& original.vs == shaders.vs && original.ps == shaders.ps, "a PSO created with fixes keeps both game identities");
+	list->ClearState(createdWithFixes.Get());
+	bindGeometry(list);
+	draw(15, 0, 0);
+
+	List initial(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, createdWithFixes.Get());
+	bindGeometry(initial.list.Get());
+	selectPixel(initial.list.Get(), 16);
+	initial.list->DrawInstanced(3, 1, 0, 0);
+	Check(initial.list->Close());
+	List reset(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	Check(reset.list->Close());
+	Check(reset.allocator->Reset());
+	Check(reset.list->Reset(reset.allocator.Get(), createdWithFixes.Get()));
+	bindGeometry(reset.list.Get());
+	selectPixel(reset.list.Get(), 17);
+	reset.list->DrawInstanced(3, 1, 0, 0);
+	Check(reset.list->Close());
+
+	std::filesystem::remove(vsFile);
+	std::filesystem::remove(psFile);
+	load("vb31->elementoffset(color,0)=8\n");
+	list->SetPipelineState(createdWithFixes.Get());
+	draw(18, 0, 0);
+	nativeDraw(19);
+	Check(list->Close());
+	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *copyList = copy.list.Get();
 	auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK);
 	D3D12_RESOURCE_BARRIER barrier{};
 	barrier.Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
-	native->ResourceBarrier(1, &barrier);
+	copyList->ResourceBarrier(1, &barrier);
 	D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-	dst.PlacedFootprint.Footprint = {tex.Format, 9, 1, 1, 256};
+	dst.PlacedFootprint.Footprint = {tex.Format, width, 1, 1, 256};
 	D3D12_TEXTURE_COPY_LOCATION src{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-	native->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-	Check(list->Close());
+	copyList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	copyList->ResourceBarrier(1, &barrier);
+	Check(copyList->Close());
 	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
-	ID3D12CommandList *batch[]{native};
-	queue->ExecuteCommandLists(1, batch);
+	ID3D12CommandList *batch[]{native, DX12WrapperRuntimeUtils::UnwrapCommandList(initial.list.Get()),
+		DX12WrapperRuntimeUtils::UnwrapCommandList(reset.list.Get()), copyList};
+	queue->ExecuteCommandLists(ARRAYSIZE(batch), batch);
 	Drain(device, queue.Get());
+
+	// Replay the old recording after reload. Recycle the lists on a different allocator
+	// while the GPU is held; ownership must follow the original allocators' commands.
+	ComPtr<ID3D12Fence> gate;
+	ComPtr<ID3D12CommandAllocator> nextAllocator;
+	Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+	Check(wrapped->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&nextAllocator)));
+	Check(queue->Wait(gate.Get(), 1));
+	queue->ExecuteCommandLists(ARRAYSIZE(batch), batch);
+	HRESULT recycled = S_OK;
+	for (auto *recording : {list, initial.list.Get(), reset.list.Get()}) {
+		recycled = recording->Reset(nextAllocator.Get(), nullptr);
+		if (FAILED(recycled))
+			break;
+		recycled = recording->Close();
+		if (FAILED(recycled))
+			break;
+	}
+	Check(gate->Signal(1));
+	Drain(device, queue.Get());
+	Check(recycled);
 	Check(readback->Map(0, nullptr, &mapped));
-	std::array<UINT, 9> actual{};
+	std::array<UINT, width> actual{};
 	memcpy(actual.data(), mapped, sizeof(actual));
 	D3D12_RANGE written{};
 	readback->Unmap(0, &written);
-	const std::array<UINT, 9> expected{green, red, red, red, red, blue, red, blue, red};
+	const std::array<UINT, width> expected{green, red, red, red, red, blue, red, blue, red,
+		0x800000ff, 0x8000ff00, 0x80ff0000, 0x80ff0000, 0x80ff00ff, 0x80ffff00,
+		0x80ff00ff, 0x80ff00ff, 0x80ff00ff, blue, red, 0x80ff0000, 0x8000ff00};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);
+	std::filesystem::remove(callerPixel);
+	std::filesystem::remove(fixes);
+	std::filesystem::remove(dir);
 	Require(actual == expected, "game and explicit draws read their scoped layout, including reload and restoration");
 }
 
@@ -4975,8 +5087,55 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	std::ofstream(dump, std::ios::binary).write(static_cast<const char *>(replacement->GetBufferPointer()),
 		replacement->GetBufferSize());
 	Require(DX12ModRuntimeLoad(config.c_str()), "reload the changed shader");
-	Require(DX12ModGetReplacementPipelineState(nativeLoaded), "real shader bytecode differences still create a replacement PSO");
+	Require(bool(DX12ModGetReplacementPipelineState(nativeLoaded)), "real shader bytecode differences still create a replacement PSO");
+	List lateObserved(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *lateList = lateObserved.list.Get();
+	Require(!DX12CommandListRuntime::GetStatePtrFast(lateList), "native recorder first seen after creation");
+	auto *physical = DX12CommandListStateCapture::PipelineState(lateList, nativeLoaded);
+	auto *lateState = DX12CommandListRuntime::GetStatePtrFast(lateList);
+	Require(physical != nativeLoaded && lateState && lateState->pipelineState == nativeLoaded &&
+		lateState->BoundPipeline() == physical, "first native bind tracks both game and replacement PSOs");
+	lateList->SetPipelineState(physical);
+	Check(lateList->Close());
+
+	ComPtr<ID3D12PipelineState> withFix;
+	Check(wrapped->CreateComputePipelineState(&desc, IID_PPV_ARGS(&withFix)));
+	DX12PsoShaderInfo fixedInfo{};
+	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(withFix.Get()), &fixedInfo)
+		&& fixedInfo.cs == directInfo.cs, "compute PSO creation retains the game shader hash");
+	List commands(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, withFix.Get());
+	auto *list = commands.list.Get();
+	auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+	ComPtr<ID3D12QueryHeap> queries;
+	D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 2};
+	Check(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)));
+	const auto results = Buffer(device, D3D12_HEAP_TYPE_READBACK, 2 * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
+	list->SetComputeRootSignature(root.Get());
+	const auto dispatch = [&](UINT index) {
+		nativeList->BeginQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, index);
+		list->Dispatch(1, 1, 1);
+		nativeList->EndQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, index);
+	};
+	dispatch(0);
 	std::filesystem::remove(dump);
+	Require(DX12ModRuntimeLoad(config.c_str()), "reload after removing compute replacement");
+	list->SetPipelineState(withFix.Get());
+	dispatch(1);
+	nativeList->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 2, results.Get(), 0);
+	Check(list->Close());
+	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	ID3D12CommandList *batch[]{lateList, nativeList};
+	queue->ExecuteCommandLists(2, batch);
+	DX12ModNotifyCommandListsSubmitted(queue.Get(), 2, batch);
+	Drain(device, queue.Get());
+	DX12CommandListRuntime::Unregister(lateList);
+	void *mapped = nullptr;
+	Check(results->Map(0, nullptr, &mapped));
+	const auto *stats = static_cast<const D3D12_QUERY_DATA_PIPELINE_STATISTICS *>(mapped);
+	const bool countsMatch = stats[0].CSInvocations == 32 && stats[1].CSInvocations == 64;
+	D3D12_RANGE written{};
+	results->Unmap(0, &written);
+	Require(countsMatch, "initial compute replacement and same-PSO rebind execute 32 then 64 shader invocations");
 	std::filesystem::remove(fixes);
 	std::filesystem::remove(config);
 	std::filesystem::remove(fixture);

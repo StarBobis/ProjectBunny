@@ -4,6 +4,8 @@
 // Split out of Core/DX12CommandFlow.h; include that umbrella header from existing code.
 #include "../DX12HotPath.h"
 
+UINT64 DX12ModGetReloadGenerationFast();
+
 class DX12CommandListStateFlow
 {
 public:
@@ -22,27 +24,20 @@ public:
 		DX12SimulateContext *runtimeState,
 		ID3D12PipelineState *pipelineState)
 	{
+		if (DX12InternalReplayState::IsActive())
+			return pipelineState;
 		// Same-PSO fast path: when the identical PSO is set again, skip all
 		// tracking.  Resolve runtimeState if the caller didn't provide one.
 		DX12SimulateContext *rs = runtimeState;
 		if (!rs) {
 			rs = DX12CommandListRuntime::GetStatePtrFast(commandList);
 		}
-		if (rs && (rs->pipelineState == pipelineState ||
-				rs->cachedReplacementPsoKey == pipelineState)) {
+		if (rs && rs->pipelineState == pipelineState &&
+			rs->pipelineBindingGeneration == DX12ModGetReloadGenerationFast()) {
 			DX12_PROF_COUNT("FastForward");
-			return rs->cachedReplacementPso
-				? rs->cachedReplacementPso : pipelineState;
+			return rs->BoundPipeline();
 		}
-
-		// No hunt-only observation branch here: it required FLAG_HUNT_ENABLED,
-		// and huntEnabled forces skipBindings = 0 (both are published by the same
-		// Update()), so the combination `skipBindings && hunt-flag` cannot exist.
-		// Hunt-mode PSO observation is handled by
-		// DX12CommandListStateCapture::PipelineState below.
-		ID3D12PipelineState *activePipelineState =
-			DX12CommandListStateCapture::PipelineState(commandList, runtimeState, pipelineState);
-				return activePipelineState;
+		return DX12CommandListStateCapture::PipelineState(commandList, rs, pipelineState);
 	}
 
 	static bool CaptureResourceBarrier(

@@ -5747,52 +5747,6 @@ bool DX12ModComputePreSkinMatchOnly(
 }
 
 
-bool DX12ModReplaceShaderBytecode(
-	const char *stage, const D3D12_SHADER_BYTECODE &source,
-	D3D12_SHADER_BYTECODE *replacement, std::vector<unsigned char> *storage)
-{
-	if (!DX12ModHasActiveShaderOverrides())
-		return false;
-	if (!stage || !source.pShaderBytecode || source.BytecodeLength == 0 ||
-		!replacement || !storage)
-		return false;
-
-	const uint64_t hash = DX12ModHashShaderBytecode(
-		source.pShaderBytecode, source.BytecodeLength);
-
-	std::wstring section;
-	std::wstring shaderFixesDir;
-	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	auto it = gShaderOverrides.find(hash);
-	if (it == gShaderOverrides.end())
-	{
-		ReleaseSRWLockShared(&gModLock);
-		return false;
-	}
-	section = it->second.section;
-	shaderFixesDir = gShaderFixesDir;
-	ReleaseSRWLockShared(&gModLock);
-
-	wchar_t path[MAX_PATH];
-	swprintf_s(path, L"%s\\%016llx-%S.bin",
-			   shaderFixesDir.c_str(), static_cast<unsigned long long>(hash), stage);
-
-	std::vector<unsigned char> bytes;
-	if (!ReadFileBytes(path, &bytes))
-		return false;
-	// Shader dumps and real overrides share a directory. Rebuilding a PSO from
-	// an unmodified dump can lose the original shader identity at bind time.
-	if (bytes.size() == source.BytecodeLength &&
-		std::memcmp(bytes.data(), source.pShaderBytecode, bytes.size()) == 0)
-		return false;
-
-	storage->swap(bytes);
-	replacement->pShaderBytecode = storage->data();
-	replacement->BytecodeLength = storage->size();
-	return true;
-}
-
-
 bool DX12ModNeedsPreSkinningUavProbe()
 {
 	return (DX12ModGetHotPathFlags() &

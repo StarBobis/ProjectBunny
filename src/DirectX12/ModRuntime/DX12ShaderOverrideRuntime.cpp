@@ -9,10 +9,7 @@ void ReleaseStoredPso(DX12StoredPso *record)
 {
 	if (!record)
 		return;
-	if (record->replacement) {
-		record->replacement->Release();
-		record->replacement = nullptr;
-	}
+	record->replacement.reset();
 	if (record->device) {
 		record->device->Release();
 		record->device = nullptr;
@@ -2029,55 +2026,51 @@ void DX12ModRecordComputePipelineState(
 }
 
 
-bool HasShaderOverrideLocked(uint64_t hash)
+struct BinaryShaderFiles {
+	std::wstring vertex;
+	std::wstring pixel;
+	std::wstring compute;
+};
+
+static std::wstring ShaderFixPathLocked(const D3D12_SHADER_BYTECODE &source, const wchar_t *stage)
 {
-	return gShaderOverrides.find(hash) != gShaderOverrides.end();
+	if (!source.pShaderBytecode || !source.BytecodeLength)
+		return {};
+	const auto hash = DX12ModHashShaderBytecode(source.pShaderBytecode, source.BytecodeLength);
+	if (gShaderOverrides.find(hash) == gShaderOverrides.end())
+		return {};
+	wchar_t name[32];
+	swprintf_s(name, L"%016llx-%ls.bin", static_cast<unsigned long long>(hash), stage);
+	return (std::filesystem::path(gShaderFixesDir) / name).wstring();
 }
 
-
-bool GraphicsPsoNeedsReplacementLocked(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc)
+// Empty storage represents an absent fix or a dump identical to the game's bytes.
+// A temporary read failure without a usable shader is retried on a later bind.
+static bool ReadShaderFix(const std::wstring &path, const D3D12_SHADER_BYTECODE &source,
+	std::vector<unsigned char> &bytes)
 {
-	if (desc.VS.pShaderBytecode && desc.VS.BytecodeLength &&
-	    HasShaderOverrideLocked(DX12ModHashShaderBytecode(desc.VS.pShaderBytecode, desc.VS.BytecodeLength)))
+	if (path.empty())
 		return true;
-	if (desc.PS.pShaderBytecode && desc.PS.BytecodeLength &&
-	    HasShaderOverrideLocked(DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)))
-		return true;
-	return false;
+	if (!ReadFileBytes(path.c_str(), &bytes)) {
+		bytes.clear();
+		std::error_code error;
+		return !std::filesystem::exists(path, error) && !error;
+	}
+	if (bytes.size() == source.BytecodeLength && !memcmp(bytes.data(), source.pShaderBytecode, bytes.size()))
+		bytes.clear();
+	return true;
 }
 
-
-bool ComputePsoNeedsReplacementLocked(const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc)
+static bool CreateGraphicsReplacement(const DX12StoredPso &record, const BinaryShaderFiles &files, DX12BinaryPipeline &replacement)
 {
-	return desc.CS.pShaderBytecode && desc.CS.BytecodeLength &&
-		HasShaderOverrideLocked(DX12ModHashShaderBytecode(desc.CS.pShaderBytecode, desc.CS.BytecodeLength));
-}
-
-
-ID3D12PipelineState *CreateGraphicsReplacement(DX12StoredPso *record)
-{
-	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = record->graphicsDesc;
-	D3D12_SHADER_BYTECODE vs = {};
-	D3D12_SHADER_BYTECODE ps = {};
-	std::vector<unsigned char> vsBytes;
-	std::vector<unsigned char> psBytes;
-	bool changed = false;
-
-	if (DX12ModReplaceShaderBytecode("vs", desc.VS, &vs, &vsBytes)) {
-		desc.VS = vs;
-		changed = true;
-	}
-	if (DX12ModReplaceShaderBytecode("ps", desc.PS, &ps, &psBytes)) {
-		desc.PS = ps;
-		changed = true;
-	}
-	if (!changed)
-		return nullptr;
-
-	ID3D12PipelineState *replacement = nullptr;
-	HRESULT hr = DX12DeviceHooks::CreateGraphicsPipelineStateOriginal(
-		record->device, &desc, IID_PPV_ARGS(&replacement));
-	return SUCCEEDED(hr) ? replacement : nullptr;
+	auto desc = record.graphicsDesc;
+	const bool vertexRead = ReadShaderFix(files.vertex, desc.VS, replacement.vertex);
+	const bool pixelRead = ReadShaderFix(files.pixel, desc.PS, replacement.pixel);
+	if (replacement.vertex.empty() && replacement.pixel.empty())
+		return vertexRead && pixelRead;
+	replacement.ApplyGraphicsShaders(desc);
+	desc.CachedPSO = {};
+	return SUCCEEDED(DX12DeviceHooks::CreateGraphicsPipelineStateOriginal(record.device, &desc, IID_PPV_ARGS(&replacement.pipeline)));
 }
 
 static void SetCallerLayoutValues(std::vector<D3D12_INPUT_ELEMENT_DESC> &elements,
@@ -2112,7 +2105,7 @@ static bool BuildCallerInputLayout(const DX12StoredPso &source, const DX12Caller
 	return true;
 }
 
-void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline,
+void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline, const DX12BinaryPipeline *binary,
 	const std::vector<migoto::InputLayoutElementOverride> &pending, DX12CallerInputLayout &active,
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> &activePipeline)
 {
@@ -2124,7 +2117,7 @@ void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline,
 	ReleaseSRWLockShared(&gModLock);
 	if (!matched || next == active)
 		return;
-	auto variant = DX12ResolveCallerGraphicsPipeline(pipeline, {}, next);
+	auto variant = DX12ResolveCallerGraphicsPipeline(pipeline, binary, {}, next);
 	if (variant || next.empty()) {
 		active = std::move(next);
 		activePipeline = std::move(variant);
@@ -2132,17 +2125,17 @@ void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline,
 }
 
 Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
-	ID3D12PipelineState *pipeline,
+	ID3D12PipelineState *pipeline, const DX12BinaryPipeline *binary,
 	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states,
 	const DX12CallerInputLayout &layout)
 {
 	if (!pipeline || (states.empty() && layout.empty()))
 		return {};
-	DX12StoredPso::CallerPipelineKey key;
-	key.first.reserve(states.size());
+	DX12StoredPso::CallerPipelineKey key{{}, layout, binary ? binary->generation : UINT64{0}};
+	auto &sections = std::get<0>(key);
+	sections.reserve(states.size());
 	for (const auto *state : states)
-		key.first.push_back(state->section);
-	key.second = layout;
+		sections.push_back(state->section);
 	DX12StoredPso snapshot;
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
@@ -2169,6 +2162,8 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 
 	auto &desc = snapshot.graphicsDesc;
 	desc.CachedPSO = {};
+	if (binary)
+		binary->ApplyGraphicsShaders(desc);
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> variant;
 	const Bunny::DX12CustomShaderElementSpec *pixelOverride = nullptr;
 	bool layoutSupported = layout.empty() || layout.size() == snapshot.inputElements.size();
@@ -2233,125 +2228,84 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 }
 
 
-ID3D12PipelineState *CreateComputeReplacement(DX12StoredPso *record)
+static bool CreateComputeReplacement(const DX12StoredPso &record, const BinaryShaderFiles &files, DX12BinaryPipeline &replacement)
 {
-	D3D12_COMPUTE_PIPELINE_STATE_DESC desc = record->computeDesc;
-	D3D12_SHADER_BYTECODE cs = {};
-	std::vector<unsigned char> csBytes;
-	if (!DX12ModReplaceShaderBytecode("cs", desc.CS, &cs, &csBytes))
-		return nullptr;
-	desc.CS = cs;
-
-	ID3D12PipelineState *replacement = nullptr;
-	HRESULT hr = DX12DeviceHooks::CreateComputePipelineStateOriginal(
-		record->device, &desc, IID_PPV_ARGS(&replacement));
-	return SUCCEEDED(hr) ? replacement : nullptr;
+	auto desc = record.computeDesc;
+	std::vector<unsigned char> bytes;
+	const bool read = ReadShaderFix(files.compute, desc.CS, bytes);
+	if (bytes.empty())
+		return read;
+	desc.CS = {bytes.data(), bytes.size()};
+	desc.CachedPSO = {};
+	return SUCCEEDED(DX12DeviceHooks::CreateComputePipelineStateOriginal(record.device, &desc, IID_PPV_ARGS(&replacement.pipeline)));
 }
 
-
-ID3D12PipelineState *DX12ModGetReplacementPipelineState(ID3D12PipelineState *pipelineState)
+std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(ID3D12PipelineState *pipelineState)
 {
 	if (!pipelineState || !DX12ModHasActiveShaderOverrides() ||
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModShaderPso))
-		return nullptr;
+		return {};
 
-	DX12StoredPso createRecord;
-	bool shouldCreate = false;
-	UINT64 generation = 0;
-
+	DX12StoredPso snapshot;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	std::unordered_map<ID3D12PipelineState*, DX12StoredPso>::iterator cached =
-		gPsoRecords.find(pipelineState);
-	if (cached == gPsoRecords.end()) {
+	const UINT64 generation = gReloadGeneration;
+	const auto found = gPsoRecords.find(pipelineState);
+	if (found == gPsoRecords.end() || found->second.replacementNoopGeneration == generation) {
 		ReleaseSRWLockShared(&gModLock);
-		return nullptr;
+		return {};
 	}
-	generation = gReloadGeneration;
-	if (cached->second.replacement && cached->second.replacementGeneration == generation) {
-		ID3D12PipelineState *replacement = cached->second.replacement;
+	const auto &source = found->second;
+	if (source.replacement) {
+		auto cached = source.replacement;
 		ReleaseSRWLockShared(&gModLock);
-		return replacement;
+		return cached;
 	}
-	if (cached->second.replacementNoopGeneration == generation) {
-		ReleaseSRWLockShared(&gModLock);
-		return nullptr;
+	const bool graphics = source.kind == DX12PsoKind::Graphics;
+	BinaryShaderFiles files;
+	if (graphics) {
+		files.vertex = ShaderFixPathLocked(source.graphicsDesc.VS, L"vs");
+		files.pixel = ShaderFixPathLocked(source.graphicsDesc.PS, L"ps");
+	} else {
+		files.compute = ShaderFixPathLocked(source.computeDesc.CS, L"cs");
+	}
+	const bool candidate = !files.vertex.empty() || !files.pixel.empty() || !files.compute.empty();
+	if (candidate) {
+		CopyPsoCreationSnapshot(source, &snapshot);
+		device = source.device;
+		root = graphics ? source.graphicsRootSignature : source.computeRootSignature;
 	}
 	ReleaseSRWLockShared(&gModLock);
 
+	std::shared_ptr<DX12BinaryPipeline> created;
+	if (candidate) {
+		created = std::make_shared<DX12BinaryPipeline>();
+		created->generation = generation;
+		const bool resolved = graphics ? CreateGraphicsReplacement(snapshot, files, *created) :
+			CreateComputeReplacement(snapshot, files, *created);
+		if (!resolved)
+			return {};
+		if (!created->pipeline)
+			created.reset();
+	}
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	std::unordered_map<ID3D12PipelineState*, DX12StoredPso>::iterator it =
-		gPsoRecords.find(pipelineState);
-	if (it == gPsoRecords.end()) {
-		ReleaseSRWLockExclusive(&gModLock);
-		return nullptr;
+	const auto current = gPsoRecords.find(pipelineState);
+	std::shared_ptr<const DX12BinaryPipeline> result;
+	if (current != gPsoRecords.end() && generation == gReloadGeneration) {
+		auto &target = current->second;
+		if (!target.replacement) {
+			if (created) {
+				target.replacement = std::move(created);
+				target.replacementNoopGeneration = 0;
+			} else {
+				target.replacementNoopGeneration = generation;
+			}
+		}
+		result = target.replacement;
 	}
-
-	DX12StoredPso &record = it->second;
-	generation = gReloadGeneration;
-	if (record.replacement && record.replacementGeneration == generation) {
-		ID3D12PipelineState *replacement = record.replacement;
-		ReleaseSRWLockExclusive(&gModLock);
-		return replacement;
-	}
-	if (record.replacementNoopGeneration == generation) {
-		ReleaseSRWLockExclusive(&gModLock);
-		return nullptr;
-	}
-
-	if (record.replacement) {
-		record.replacement->Release();
-		record.replacement = nullptr;
-		record.replacementGeneration = 0;
-	}
-
-	bool needsReplacement = record.kind == DX12PsoKind::Graphics ?
-		GraphicsPsoNeedsReplacementLocked(record.graphicsDesc) :
-		ComputePsoNeedsReplacementLocked(record.computeDesc);
-	if (!needsReplacement) {
-		record.replacementNoopGeneration = generation;
-		ReleaseSRWLockExclusive(&gModLock);
-		return nullptr;
-	}
-	record.replacementNoopGeneration = 0;
-
-	CopyPsoCreationSnapshot(record, &createRecord);
-	if (createRecord.device)
-		createRecord.device->AddRef();
-	if (createRecord.graphicsRootSignature)
-		createRecord.graphicsRootSignature->AddRef();
-	if (createRecord.computeRootSignature)
-		createRecord.computeRootSignature->AddRef();
-	shouldCreate = true;
 	ReleaseSRWLockExclusive(&gModLock);
-
-	if (!shouldCreate)
-		return nullptr;
-
-	ID3D12PipelineState *newReplacement = createRecord.kind == DX12PsoKind::Graphics ?
-		CreateGraphicsReplacement(&createRecord) :
-		CreateComputeReplacement(&createRecord);
-	if (createRecord.device)
-		createRecord.device->Release();
-	if (createRecord.graphicsRootSignature)
-		createRecord.graphicsRootSignature->Release();
-	if (createRecord.computeRootSignature)
-		createRecord.computeRootSignature->Release();
-	if (!newReplacement)
-		return nullptr;
-
-	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	it = gPsoRecords.find(pipelineState);
-	if (it == gPsoRecords.end() || gReloadGeneration != generation) {
-		ReleaseSRWLockExclusive(&gModLock);
-		newReplacement->Release();
-		return nullptr;
-	}
-	if (it->second.replacement)
-		it->second.replacement->Release();
-	it->second.replacement = newReplacement;
-	it->second.replacementGeneration = generation;
-	ReleaseSRWLockExclusive(&gModLock);
-	return newReplacement;
+	return result;
 }
 
 

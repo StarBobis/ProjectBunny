@@ -99,14 +99,13 @@ public:
 	{
 		if (!pipeline)
 			return;
-		const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
-		if (!state || !state->pipelineState || state->cachedReplacementPso)
+		auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+		if (!state || !state->pipelineState)
 			return;
-		original = state->pipelineState;
+		original = state->BoundPipeline();
 		DX12InternalReplayScope replay;
 		list->SetPipelineState(pipeline);
-		pipeline->AddRef();
-		RetirePreSkinResourceForCommandList(list, pipeline);
+		DX12RetainRecordedPipeline(list, state, pipeline);
 		if (draw && draw->blendFactorMask) {
 			originalFactor = state->blendFactor;
 			auto factor = *originalFactor;

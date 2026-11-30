@@ -52,12 +52,12 @@ bool RunNamedCommandList(
 // Canonical native layout values in descriptor order. Empty means the game's layout.
 using DX12CallerInputLayout = std::vector<std::pair<DXGI_FORMAT, UINT>>;
 
-void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline,
+void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline, const DX12BinaryPipeline *binary,
 	const std::vector<migoto::InputLayoutElementOverride> &pending, DX12CallerInputLayout &active,
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> &activePipeline);
 
 Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
-	ID3D12PipelineState *pipeline,
+	ID3D12PipelineState *pipeline, const DX12BinaryPipeline *binary,
 	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states,
 	const DX12CallerInputLayout &layout);
 
@@ -558,8 +558,8 @@ public:
 		if (mPendingLayout.empty())
 			return;
 		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
-		if (runtime && !runtime->cachedReplacementPso && mReplacement)
-			DX12UpdateCallerInputLayout(runtime->pipelineState, mPendingLayout, mActiveLayout,
+		if (runtime && mReplacement)
+			DX12UpdateCallerInputLayout(runtime->pipelineState, runtime->boundReplacement.get(), mPendingLayout, mActiveLayout,
 				mActiveLayoutPipeline);
 		mPendingLayout.clear();
 	}
@@ -584,8 +584,9 @@ public:
 			draw.requiresCallerPipeline = std::any_of(mCallerGraphicsStates.begin(), mCallerGraphicsStates.end(),
 				[](const auto *state) { return state->hasStage[4]; });
 			const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
-			if (runtime && !runtime->cachedReplacementPso) {
-				draw.callerPipeline = DX12ResolveCallerGraphicsPipeline(runtime->pipelineState, mCallerGraphicsStates, mActiveLayout);
+			if (runtime) {
+				draw.callerPipeline = DX12ResolveCallerGraphicsPipeline(runtime->pipelineState, runtime->boundReplacement.get(),
+					mCallerGraphicsStates, mActiveLayout);
 				if (draw.callerPipeline) {
 					for (const auto *state : mCallerGraphicsStates) {
 						for (unsigned i = 0; i < draw.blendFactor.size(); ++i) {
@@ -594,6 +595,8 @@ public:
 						}
 						draw.blendFactorMask |= state->blendFactorMask;
 					}
+				} else if (!draw.requiresCallerPipeline) {
+					draw.callerPipeline = mActiveLayoutPipeline;
 				}
 			}
 		}

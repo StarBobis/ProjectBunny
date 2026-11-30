@@ -23,6 +23,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1369,11 +1370,10 @@ public:
 	std::vector<std::string> streamOutputSemantics;
 	std::vector<UINT> streamOutputStrides;
 	std::vector<unsigned char> cachedPsoBytes;
-	using CallerPipelineKey = std::pair<std::vector<std::wstring>, DX12CallerInputLayout>;
+	using CallerPipelineKey = std::tuple<std::vector<std::wstring>, DX12CallerInputLayout, UINT64>;
 	std::map<CallerPipelineKey, Microsoft::WRL::ComPtr<ID3D12PipelineState>> callerPipelines;
 	UINT64 callerPipelineGeneration = 0;
-	ID3D12PipelineState *replacement = nullptr;
-	UINT64 replacementGeneration = 0;
+	std::shared_ptr<const DX12BinaryPipeline> replacement;
 	UINT64 replacementNoopGeneration = 0;
 	bool skipDraw = false;
 	bool skipDispatch = false;
@@ -2805,9 +2805,6 @@ bool DX12ModComputePreSkinMatchOnly(
 	DX12PreSkinDispatchOverride *outDispatchOverride);
 
 
-bool DX12ModReplaceShaderBytecode(
-	const char *stage, const D3D12_SHADER_BYTECODE &source,
-	D3D12_SHADER_BYTECODE *replacement, std::vector<unsigned char> *storage);
 
 
 bool DX12ModHasActiveShaderOverrides();
@@ -4052,22 +4049,7 @@ void DX12ModRecordComputePipelineState(
 	const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc);
 
 
-bool HasShaderOverrideLocked(uint64_t hash);
-
-
-bool GraphicsPsoNeedsReplacementLocked(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc);
-
-
-bool ComputePsoNeedsReplacementLocked(const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc);
-
-
-ID3D12PipelineState *CreateGraphicsReplacement(DX12StoredPso *record);
-
-
-ID3D12PipelineState *CreateComputeReplacement(DX12StoredPso *record);
-
-
-ID3D12PipelineState *DX12ModGetReplacementPipelineState(ID3D12PipelineState *pipelineState);
+std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(ID3D12PipelineState *pipelineState);
 
 
 

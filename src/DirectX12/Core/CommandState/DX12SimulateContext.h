@@ -4,6 +4,7 @@
 // Split out of Core/DX12CommandState.h; include that umbrella header from existing code.
 #include "../DX12Diagnostics.h"
 #include "DX12CallerOutputs.h"
+#include "DX12BinaryPipeline.h"
 #include "DX12IaHashCaches.h"
 #include <memory>
 #include <unordered_map>
@@ -369,8 +370,15 @@ public:
 	RootConstantsState computeRootConstants[MaxRootParameters] = {};
 
 	// Replacement PSO cache. First use may query global records; repeated use is direct.
-	ID3D12PipelineState *cachedReplacementPsoKey = nullptr;
-	ID3D12PipelineState *cachedReplacementPso = nullptr;
+	UINT64 pipelineBindingGeneration = 0;
+	std::shared_ptr<const DX12BinaryPipeline> boundReplacement;
+	ID3D12CommandAllocator *recordingAllocator = nullptr;
+	DX12RecordedPipelines *recordingPipelines = nullptr; // Owned by recordingAllocator until its next Reset.
+
+	ID3D12PipelineState *BoundPipeline() const
+	{
+		return boundReplacement ? boundReplacement->pipeline.Get() : pipelineState;
+	}
 
 	// Compute shader hash cache, equivalent to DX11 current compute shader state.
 	uint64_t cachedCsHash = 0;

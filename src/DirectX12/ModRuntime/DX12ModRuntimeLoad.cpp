@@ -1755,11 +1755,9 @@ bool DX12ModRuntimeLoad(
 	loadedVertexLimitRaiseConfigs = gVertexLimitRaiseConfigs;
 	loadedGeneration = gReloadGeneration;
 	for (auto &item : gPsoRecords) {
-		if (item.second.replacement) {
-			item.second.replacement->Release();
-			item.second.replacement = nullptr;
-		}
-		item.second.replacementGeneration = 0;
+		item.second.replacement.reset();
+		item.second.callerPipelines.clear();
+		item.second.callerPipelineGeneration = 0;
 		item.second.skipGeneration = 0;
 	}
 	ReleaseSRWLockExclusive(&gModLock);

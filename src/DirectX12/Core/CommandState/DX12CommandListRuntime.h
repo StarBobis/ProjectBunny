@@ -213,6 +213,7 @@ public:
 
 	static void PrimitiveTopology(ID3D12GraphicsCommandList *commandList, D3D12_PRIMITIVE_TOPOLOGY topology);
 	static void PrimitiveTopology(ID3D12GraphicsCommandList *commandList, DX12SimulateContext *runtimeState, D3D12_PRIMITIVE_TOPOLOGY topology);
+	static void ApplyInitialPipeline(ID3D12GraphicsCommandList *commandList, DX12SimulateContext *runtimeState, ID3D12PipelineState *pipelineState);
 	static ID3D12PipelineState *PipelineState(ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState);
 	static ID3D12PipelineState *PipelineState(ID3D12GraphicsCommandList *commandList, DX12SimulateContext *runtimeState, ID3D12PipelineState *pipelineState);
 	static void DescriptorHeaps(ID3D12GraphicsCommandList *commandList, UINT count, ID3D12DescriptorHeap *const *heaps);

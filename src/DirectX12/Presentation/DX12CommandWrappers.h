@@ -257,7 +257,10 @@ namespace DX12WrapperDetail
 
 		HRESULT STDMETHODCALLTYPE Reset() override
 		{
-			return mAllocator->Reset();
+			const HRESULT hr = mAllocator->Reset();
+			if (SUCCEEDED(hr))
+				DX12ReleaseAllocatorPipelines(mAllocator);
+			return hr;
 		}
 
 	public:

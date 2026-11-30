@@ -421,6 +421,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	if (!state)
 		return;
 	state->vertexBufferReads.clear();
+	state->recordingPipelines = nullptr;
 	state->recordingBufferSnapshots.reset();
 	state->callerOutputs.Invalidate();
 	state->vertexBufferReadConfigGeneration = 0;
@@ -490,8 +491,8 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 		state->computeRootConstants[root].rootParameterIndex = 0;
 		state->computeRootConstants[root].maxSet = 0;
 	}
-	state->cachedReplacementPsoKey = nullptr;
-	state->cachedReplacementPso = nullptr;
+	state->boundReplacement.reset();
+	state->pipelineBindingGeneration = 0;
 	state->cachedCsHash = 0;
 	state->cachedCsHashValid = false;
 	state->dispatchDecision.Reset();
@@ -882,8 +883,8 @@ void DX12CommandListRuntime::RememberPipelineState(
 	if (!changed)
 		return;
 
-	state->cachedReplacementPsoKey = nullptr;
-	state->cachedReplacementPso = nullptr;
+	state->boundReplacement.reset();
+	state->pipelineBindingGeneration = 0;
 	state->cachedCsHashValid = false;
 	state->cachedCsHash = 0;
 	state->pipelineState = pipelineState;

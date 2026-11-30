@@ -1134,6 +1134,11 @@ public:
 			else
 				DX12CommandListRuntime::Reset(commandList, unwrappedInitialState);
 			DX12CommandListLifecycle::Reset(commandList, unwrappedInitialState);
+			if (!runtimeState)
+				runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
+			if (runtimeState)
+				runtimeState->recordingAllocator = unwrappedAllocator;
+			DX12CommandListStateCapture::ApplyInitialPipeline(commandList, runtimeState, unwrappedInitialState);
 		}
 		return hr;
 	}

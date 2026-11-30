@@ -625,7 +625,7 @@ class SavedComputeBindings
 {
 public:
 	explicit SavedComputeBindings(const DX12SimulateContext &state)
-		: pipeline(state.pipelineState), root(state.computeRootSignature),
+		: pipeline(state.BoundPipeline()), root(state.computeRootSignature),
 		  resourceHeap(state.cbvSrvUavHeap), samplerHeap(state.samplerHeap)
 	{
 		for (UINT i = 0; i < std::size(state.graphicsRootTables); ++i) {

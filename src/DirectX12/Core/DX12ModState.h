@@ -33,9 +33,6 @@ bool DX12ModRuntimeReload(DX12ModLoadReason reason = DX12ModLoadReason::UserRelo
 void DX12ModSavePersistStateOnExit();
 void DX12ModRefreshRuntimeStateAfterReload();
 uint64_t DX12ModHashShaderBytecode(const void *data, size_t size);
-bool DX12ModReplaceShaderBytecode(
-	const char *stage, const D3D12_SHADER_BYTECODE &source,
-	D3D12_SHADER_BYTECODE *replacement, std::vector<unsigned char> *storage);
 bool DX12ModHasActiveShaderOverrides();
 bool DX12ModCompileDrawDecision(
 	ID3D12PipelineState *pipelineState,
@@ -196,7 +193,7 @@ void DX12ModRecordGraphicsPipelineState(
 void DX12ModRecordComputePipelineState(
 	ID3D12Device *device, ID3D12PipelineState *pipelineState,
 	const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc);
-ID3D12PipelineState *DX12ModGetReplacementPipelineState(ID3D12PipelineState *pipelineState);
+std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(ID3D12PipelineState *pipelineState);
 #include "ModState/DX12PreSkinDispatchOverride.h"
 bool DX12ModGetCachedPreSkinProbeResult(
 	ID3D12GraphicsCommandList *commandList,

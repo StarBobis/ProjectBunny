@@ -769,7 +769,7 @@ ComPtr<ID3D12Resource> DX12SampleDrawVertexRows(ID3D12Device *device, ID3D12Grap
 	const auto vb = runtime->ia.vertexBuffers[0];
 	const auto topology = runtime->ia.primitiveTopology;
 	const auto root = runtime->graphicsRootSignature;
-	const auto pso = runtime->pipelineState;
+	const auto pso = runtime->BoundPipeline();
 	const UINT64 outputAddress = output->GetGPUVirtualAddress();
 	const D3D12_STREAM_OUTPUT_BUFFER_VIEW target{outputAddress, rowStorage, outputAddress + rowStorage};
 	const D3D12_STREAM_OUTPUT_BUFFER_VIEW unbound{};
@@ -818,7 +818,7 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
 	if (!runtime)
 		return reject("Rm.DirectDrawSrvNoRuntimeState");
-	if (runtime->cachedReplacementPso)
+	if (runtime->boundReplacement)
 		return reject("Rm.DirectDrawSrvShaderReplacement");
 	DX12ModFlushDrawSrvReplacement(list);
 	static thread_local CommandListBindingState snapshot;

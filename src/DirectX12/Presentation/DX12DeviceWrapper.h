@@ -479,24 +479,13 @@ class DeviceWrapper
 			if (DX12InternalReplayState::IsActive())
 				return mDevice->CreateGraphicsPipelineState(pDesc, riid, ppPipelineState);
 
-			DX12GraphicsPsoReplacement replacement;
+			D3D12_GRAPHICS_PIPELINE_STATE_DESC nativeDesc{};
 			const D3D12_GRAPHICS_PIPELINE_STATE_DESC *activeDesc = pDesc;
-			{
+			if (pDesc) {
 				DX12_PROF_CREATE_SCOPE(GraphicsPsoWrapper, Prepare);
-				if (pDesc) {
-					replacement.desc = *pDesc;
-					replacement.desc.pRootSignature =
-						DX12WrapperRuntimeUtils::UnwrapRootSignature(pDesc->pRootSignature);
-					activeDesc = &replacement.desc;
-					if (DX12ModReplaceShaderBytecode("vs", pDesc->VS, &replacement.vs, &replacement.vsBytes)) {
-						replacement.desc.VS = replacement.vs;
-						replacement.changed = true;
-					}
-					if (DX12ModReplaceShaderBytecode("ps", pDesc->PS, &replacement.ps, &replacement.psBytes)) {
-						replacement.desc.PS = replacement.ps;
-						replacement.changed = true;
-					}
-				}
+				nativeDesc = *pDesc;
+				nativeDesc.pRootSignature = DX12WrapperRuntimeUtils::UnwrapRootSignature(pDesc->pRootSignature);
+				activeDesc = &nativeDesc;
 			}
 
 			HRESULT hr = E_FAIL;
@@ -511,9 +500,8 @@ class DeviceWrapper
 				if (SUCCEEDED(hr) && activeDesc) {
 					ID3D12PipelineState *created =
 						ppPipelineState ? static_cast<ID3D12PipelineState*>(*ppPipelineState) : nullptr;
-					if (pDesc)
-						DX12ModRecordGraphicsPipelineState(mDevice, created, activeDesc);
 					DX12RecordGraphicsPipelineState(created, activeDesc);
+					DX12ModRecordGraphicsPipelineState(mDevice, created, activeDesc);
 				}
 			}
 			{
@@ -530,20 +518,13 @@ class DeviceWrapper
 			if (DX12InternalReplayState::IsActive())
 				return mDevice->CreateComputePipelineState(pDesc, riid, ppPipelineState);
 
-			DX12ComputePsoReplacement replacement;
+			D3D12_COMPUTE_PIPELINE_STATE_DESC nativeDesc{};
 			const D3D12_COMPUTE_PIPELINE_STATE_DESC *activeDesc = pDesc;
-			{
+			if (pDesc) {
 				DX12_PROF_CREATE_SCOPE(ComputePsoWrapper, Prepare);
-				if (pDesc) {
-					replacement.desc = *pDesc;
-					replacement.desc.pRootSignature =
-						DX12WrapperRuntimeUtils::UnwrapRootSignature(pDesc->pRootSignature);
-					activeDesc = &replacement.desc;
-					if (DX12ModReplaceShaderBytecode("cs", pDesc->CS, &replacement.cs, &replacement.csBytes)) {
-						replacement.desc.CS = replacement.cs;
-						replacement.changed = true;
-					}
-				}
+				nativeDesc = *pDesc;
+				nativeDesc.pRootSignature = DX12WrapperRuntimeUtils::UnwrapRootSignature(pDesc->pRootSignature);
+				activeDesc = &nativeDesc;
 			}
 
 			HRESULT hr = E_FAIL;
@@ -558,9 +539,8 @@ class DeviceWrapper
 				if (SUCCEEDED(hr) && activeDesc) {
 					ID3D12PipelineState *created =
 						ppPipelineState ? static_cast<ID3D12PipelineState*>(*ppPipelineState) : nullptr;
-					if (pDesc)
-						DX12ModRecordComputePipelineState(mDevice, created, activeDesc);
 					DX12RecordComputePipelineState(created, activeDesc);
+					DX12ModRecordComputePipelineState(mDevice, created, activeDesc);
 				}
 			}
 			{
@@ -590,20 +570,23 @@ class DeviceWrapper
 			}
 			DX12FrameAnalysis::LogJsonFunc("ID3D12Device::CreateCommandList",
 				"\"hr\":\"0x%lx\",\"commandList\":\"%p\"", hr, ppCommandList ? *ppCommandList : nullptr);
-			{
-				DX12_PROF_CREATE_SCOPE(CommandListWrapper, Record);
-				if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
-					ID3D12GraphicsCommandList *baseList = nullptr;
-					if (SUCCEEDED(static_cast<IUnknown*>(*ppCommandList)->QueryInterface(IID_PPV_ARGS(&baseList)))) {
-						DX12CommandListLifecycle::Register(baseList, initialState);
-						baseList->Release();
-					}
+			if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
+				Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> baseList;
+				{
+					DX12_PROF_CREATE_SCOPE(CommandListWrapper, Record);
+					if (SUCCEEDED(static_cast<IUnknown*>(*ppCommandList)->QueryInterface(IID_PPV_ARGS(&baseList))))
+						DX12CommandListLifecycle::Register(baseList.Get(), initialState);
 				}
-			}
-			{
-				DX12_PROF_CREATE_SCOPE(CommandListWrapper, Wrap);
-				if (SUCCEEDED(hr) && ppCommandList && *ppCommandList)
+				{
+					DX12_PROF_CREATE_SCOPE(CommandListWrapper, Wrap);
 					DeviceWrapper::TryWrapGraphicsCommandList(riid, ppCommandList);
+				}
+				if (baseList) {
+					auto *state = DX12CommandListRuntime::GetStatePtrFast(baseList.Get());
+					if (state)
+						state->recordingAllocator = allocator;
+					DX12CommandListStateCapture::ApplyInitialPipeline(baseList.Get(), state, initialState);
+				}
 			}
 			return hr;
 		}

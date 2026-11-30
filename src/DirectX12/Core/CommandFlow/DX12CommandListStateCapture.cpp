@@ -7,7 +7,63 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include <d3d12.h>
-#include <unordered_set>
+#include <unordered_map>
+#include <wrl/implements.h>
+
+namespace {
+// A command allocator owns the recorded commands across list Reset and queue replay.
+// D3D12 permits a single recorder per allocator and a successful allocator Reset
+// only after its commands have finished executing.
+constexpr GUID recordedPipelinesKey{0x432fd6ca, 0x353f, 0x480b, {0x99,0x09,0x9b,0x5a,0x57,0xe0,0xf6,0x51}};
+std::atomic<unsigned> pipelineOwners{0};
+}
+
+class DX12RecordedPipelines final : public Microsoft::WRL::RuntimeClass<
+	Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
+public:
+	DX12RecordedPipelines() { pipelineOwners.fetch_add(1, std::memory_order_relaxed); }
+	~DX12RecordedPipelines() { pipelineOwners.fetch_sub(1, std::memory_order_relaxed); }
+
+	void Retain(ID3D12PipelineState *pipeline)
+	{
+		pipelines.try_emplace(pipeline, pipeline);
+	}
+private:
+	std::unordered_map<ID3D12PipelineState *, Microsoft::WRL::ComPtr<ID3D12PipelineState>> pipelines;
+};
+
+void DX12RetainRecordedPipeline(ID3D12GraphicsCommandList *list, DX12SimulateContext *state,
+	ID3D12PipelineState *pipeline)
+{
+	if (state && state->recordingAllocator) {
+		if (!state->recordingPipelines) {
+			auto *allocator = state->recordingAllocator;
+			Microsoft::WRL::ComPtr<IUnknown> owner;
+			UINT bytes = sizeof(IUnknown *);
+			if (SUCCEEDED(allocator->GetPrivateData(recordedPipelinesKey, &bytes, owner.GetAddressOf())) && owner) {
+				state->recordingPipelines = static_cast<DX12RecordedPipelines *>(owner.Get());
+			} else {
+				auto created = Microsoft::WRL::Make<DX12RecordedPipelines>();
+				if (created && SUCCEEDED(allocator->SetPrivateDataInterface(recordedPipelinesKey, created.Get())))
+					state->recordingPipelines = created.Get();
+			}
+		}
+		if (state->recordingPipelines) {
+			state->recordingPipelines->Retain(pipeline);
+			return;
+		}
+	}
+	// Native lists first observed after creation have no known allocator.
+	pipeline->AddRef();
+	RetirePreSkinResourceForCommandList(list, pipeline);
+}
+
+void DX12ReleaseAllocatorPipelines(ID3D12CommandAllocator *allocator)
+{
+	if (pipelineOwners.load(std::memory_order_relaxed))
+		allocator->SetPrivateDataInterface(recordedPipelinesKey, nullptr);
+}
+
 
 
 
@@ -156,41 +212,52 @@ ID3D12PipelineState *DX12CommandListStateCapture::PipelineState(
 	DX12SimulateContext *runtimeState,
 	ID3D12PipelineState *pipelineState)
 {
-	ID3D12PipelineState *activePipelineState = pipelineState;
-	if (DX12ModHasActiveShaderOverrides()) {
+	const UINT64 generation = DX12ModGetReloadGenerationFast();
+	std::shared_ptr<const DX12BinaryPipeline> replacement;
+	if (pipelineState && DX12ModHasActiveShaderOverrides()) {
 		DX12_PROF_STAGE_SCOPE(PsoCacheLookup);
-		if (runtimeState && runtimeState->cachedReplacementPsoKey == pipelineState) {
-			if (runtimeState->cachedReplacementPso)
-				activePipelineState = runtimeState->cachedReplacementPso;
-		} else {
-			ID3D12PipelineState *replacement =
-				DX12ModGetReplacementPipelineState(pipelineState);
-			if (runtimeState) {
-				runtimeState->cachedReplacementPsoKey = pipelineState;
-				runtimeState->cachedReplacementPso = replacement;
-			}
-			if (replacement)
-				activePipelineState = replacement;
-		}
+		replacement = DX12ModGetReplacementPipelineState(pipelineState);
 	}
+	if (replacement)
+		DX12RetainRecordedPipeline(commandList, runtimeState, replacement->pipeline.Get());
+	auto *activePipelineState = replacement ? replacement->pipeline.Get() : pipelineState;
 
 	const DX12CommandListTrackingState tracking =
 		DX12CommandListStateCapture::GetTrackingState(commandList, runtimeState);
 	if (tracking.trackPipelineStateBindings) {
 		const bool changed =
-			DX12BindingTracker::SetPipelineState(commandList, activePipelineState);
+			DX12BindingTracker::SetPipelineState(commandList, pipelineState);
 		if (changed && tracking.recordBindingEvents)
 			DX12BindingTracker::RecordStateEvent(commandList, "set_pso");
 	}
 	if (tracking.trackPsoState) {
-		if (runtimeState)
-			DX12CommandListRuntime::RememberPipelineState(runtimeState, activePipelineState);
-		else
-			DX12CommandListRuntime::RememberPipelineState(commandList, activePipelineState);
+		if (runtimeState) {
+			DX12CommandListRuntime::RememberPipelineState(runtimeState, pipelineState);
+		} else {
+			DX12CommandListRuntime::RememberPipelineState(commandList, pipelineState);
+			runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
+		}
 	}
 	if (tracking.trackHuntIa)
-		DX12HuntObservePipelineState(activePipelineState);
+		DX12HuntObservePipelineState(pipelineState);
+	if (runtimeState) {
+		runtimeState->pipelineBindingGeneration = tracking.trackPsoState ? generation : 0;
+		runtimeState->boundReplacement = std::move(replacement);
+	}
 	return activePipelineState;
+}
+
+// CreateCommandList, Reset and ClearState have already installed the game PSO.
+void DX12CommandListStateCapture::ApplyInitialPipeline(ID3D12GraphicsCommandList *commandList,
+	DX12SimulateContext *runtimeState, ID3D12PipelineState *pipelineState)
+{
+	if (!pipelineState)
+		return;
+	auto *physical = PipelineState(commandList, runtimeState, pipelineState);
+	if (physical != pipelineState) {
+		DX12InternalReplayScope replay;
+		commandList->SetPipelineState(physical);
+	}
 }
 
 void DX12CommandListStateCapture::DescriptorHeaps(
