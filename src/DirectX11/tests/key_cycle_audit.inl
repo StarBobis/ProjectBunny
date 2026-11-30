@@ -69,6 +69,16 @@ void test_f193()
             return cycle_audit_value(L"$ks_hits");
         }, require_batch);
     }
+    cycle_audit_load(config, device, migoto::tests::keyAbortIni);
+    migoto::tests::CheckKeyAborts([](const wchar_t* name, unsigned value) {
+        command_list_globals.at(name).fval = static_cast<float>(value);
+    }, [&](bool explicitRun) {
+        scopePressedKey = 0;
+        DispatchRegisteredInputActions(device.device, ReadScopeKey);
+        scopePressedKey = explicitRun ? VK_F17 : VK_F16;
+        DispatchRegisteredInputActions(device.device, ReadScopeKey);
+        cycle_audit_flush(device);
+    }, cycle_audit_value, require_batch);
     cycle_audit_load(config, device, migoto::tests::keyPhaseIni);
     {
         KeyOverride tap(KeyOverrideType::ACTIVATE), hold(KeyOverrideType::HOLD), toggle(KeyOverrideType::TOGGLE);

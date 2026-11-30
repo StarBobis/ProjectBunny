@@ -1,4 +1,5 @@
 #include "IniLogicalExpression.h"
+#include "IniCommandListPhases.h"
 #include "ComScope.h"
 #include "PngColorSpace.h"
 #include "ExpressionFunctions.h"
@@ -3893,21 +3894,12 @@ bool RunCustomShaderCommand::noop(bool post, bool ignore_cto_pre, bool ignore_ct
 
 void RunExplicitCommandList::run(CommandListState *state)
 {
-	bool saved_post;
-
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
-	if (run_pre_and_post_together) {
-		saved_post = state->post;
-		state->post = false;
-		_RunCommandList(&command_list_section->command_list, state);
-		state->post = true;
-		_RunCommandList(&command_list_section->post_command_list, state);
-		state->post = saved_post;
-	} else if (state->post)
-		_RunCommandList(&command_list_section->post_command_list, state);
-	else
-		_RunCommandList(&command_list_section->command_list, state);
+	migoto::RunExplicitCommandListPhases(run_pre_and_post_together, state->post, [&] {
+		auto &list = state->post ? command_list_section->post_command_list : command_list_section->command_list;
+		_RunCommandList(&list, state);
+	});
 }
 
 bool RunExplicitCommandList::noop(bool post, bool ignore_cto_pre, bool ignore_cto_post)

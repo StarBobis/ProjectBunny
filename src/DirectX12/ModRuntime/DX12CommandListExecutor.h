@@ -253,7 +253,8 @@ public:
 		RunCommandListLinks(links, 0, includePost, nullptr);
 	}
 
-	static void RunKeyCommandPhase(const std::wstring &name, bool post, unsigned depth = 0);
+	// False propagates handling=abort to the caller of a nested run.
+	static bool RunKeyCommandPhase(const std::wstring &name, bool post, unsigned depth = 0);
 
 	void RunShaderOverride(const Bunny::ShaderOverrideConfig &config)
 	{
