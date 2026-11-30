@@ -5525,6 +5525,67 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	std::swap(copyResult.Transition.StateBefore, copyResult.Transition.StateAfter);
 	repeat.list->ResourceBarrier(1, &copyResult);
 	Check(repeat.list->Close());
+
+	// Two root CBVs supply the same reflected array on a list with no descriptor heap.
+	D3D12_ROOT_PARAMETER rootParameters[3]{};
+	rootParameters[0].ParameterType = rootParameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	rootParameters[0].Descriptor.ShaderRegister = 2;
+	rootParameters[1].Descriptor.ShaderRegister = 3;
+	rootParameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	const D3D12_ROOT_SIGNATURE_DESC rootOnlyDesc{ARRAYSIZE(rootParameters), rootParameters};
+	ComPtr<ID3DBlob> rootBlob;
+	Check(D3D12SerializeRootSignature(&rootOnlyDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rootBlob, nullptr));
+	ComPtr<ID3D12RootSignature> rootOnly;
+	Check(wrapped->CreateRootSignature(0, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(), IID_PPV_ARGS(&rootOnly)));
+	const auto gameCode = compile("cbuffer A:register(b2){float4 a;};cbuffer B:register(b3){float4 b;};"
+		"RWStructuredBuffer<float4> dst:register(u0);[numthreads(1,1,1)] void main(){dst[0]=a+b;}");
+	D3D12_COMPUTE_PIPELINE_STATE_DESC gameDesc{};
+	gameDesc.pRootSignature = DX12WrapperRuntimeUtils::UnwrapRootSignature(rootOnly.Get());
+	gameDesc.CS = {gameCode->GetBufferPointer(), gameCode->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> gamePipeline;
+	Check(device->CreateComputePipelineState(&gameDesc, IID_PPV_ARGS(&gamePipeline)));
+	List roots(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto shortUpload = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, 272);
+	const auto alignedUpload = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, 512);
+	const auto rootResult = Buffer(device, D3D12_HEAP_TYPE_READBACK, 32);
+	roots.list->SetPipelineState(gamePipeline.Get());
+	roots.list->SetComputeRootSignature(rootOnly.Get());
+	roots.list->SetComputeRootConstantBufferView(0, shortUpload->GetGPUVirtualAddress() + 256);
+	roots.list->SetComputeRootConstantBufferView(1, alignedUpload->GetGPUVirtualAddress() + 256);
+	roots.list->SetComputeRootUnorderedAccessView(2, cbResult->uavResource->GetGPUVirtualAddress());
+	// A signature created outside the proxy has no argument metadata. Require fresh
+	// setters for every live root before switching to an independent pipeline.
+	D3D12_INDIRECT_ARGUMENT_DESC dispatchArg{};
+	dispatchArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+	const D3D12_COMMAND_SIGNATURE_DESC opaqueDesc{sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &dispatchArg};
+	ComPtr<ID3D12CommandSignature> opaque;
+	Check(device->CreateCommandSignature(&opaqueDesc, nullptr, IID_PPV_ARGS(&opaque)));
+	const auto noWork = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(D3D12_DISPATCH_ARGUMENTS));
+	void *noWorkBytes = nullptr;
+	Check(noWork->Map(0, nullptr, &noWorkBytes));
+	std::memset(noWorkBytes, 0, sizeof(D3D12_DISPATCH_ARGUMENTS));
+	noWork->Unmap(0, nullptr);
+	roots.list->ExecuteIndirect(opaque.Get(), 1, noWork.Get(), 0, nullptr, 0);
+	roots.list->SetComputeRootConstantBufferView(0, shortUpload->GetGPUVirtualAddress() + 256);
+	roots.list->SetComputeRootConstantBufferView(1, alignedUpload->GetGPUVirtualAddress() + 256);
+	DX12ModIaReplacement unknown;
+	Require(!RunNamedCommandList(device, roots.list.Get(), L"CustomShaderInheritedArray", &unknown, &pending),
+		"avoid restoring an unknown game UAV after an opaque indirect command");
+	roots.list->SetComputeRootUnorderedAccessView(2, cbResult->uavResource->GetGPUVirtualAddress());
+	DX12ModIaReplacement rootMod;
+	Require(RunNamedCommandList(device, roots.list.Get(), L"CustomShaderInheritedArray", &rootMod, &pending),
+		"inherit independent root constants from both GPU addresses with no game heap");
+	const auto copyRootResult = [&](UINT offset) {
+		auto barrier = copyResult;
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		roots.list->ResourceBarrier(1, &barrier);
+		roots.list->CopyBufferRegion(rootResult.Get(), offset, cbResult->uavResource, 0, 16);
+		roots.list->ResourceBarrier(1, &copyResult);
+	};
+	copyRootResult(0);
+	roots.list->Dispatch(1, 1, 1);
+	copyRootResult(16);
+	Check(roots.list->Close());
 	std::filesystem::remove(constantArray);
 	std::filesystem::remove(first);
 	std::filesystem::remove(second);
@@ -5623,6 +5684,28 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	wrapped->CreateConstantBufferView(&conflictCb, b2);
 	replay({20, 40, 60, 80});
 	replay({20, 40, 60, 80});
+	const auto writeRoot = [&](ID3D12Resource *resource, const Vector &value) {
+		const UINT64 bytes = resource->GetDesc().Width;
+		Check(resource->Map(0, &noWrite, &mapped));
+		std::memset(mapped, 0, static_cast<size_t>(bytes));
+		std::memcpy(static_cast<unsigned char *>(mapped) + 256, value.data(), sizeof(value));
+		resource->Unmap(0, nullptr);
+	};
+	writeRoot(alignedUpload.Get(), secondValue);
+	for (const auto &shortValue : {firstValue, Vector{8, 7, 6, 5}}) {
+		writeRoot(shortUpload.Get(), shortValue);
+		ID3D12CommandList *batch[]{roots.list.Get()};
+		queue->ExecuteCommandLists(1, batch);
+		Drain(device, queue.Get());
+		const D3D12_RANGE range{0, 32};
+		Check(rootResult->Map(0, &range, &mapped));
+		std::array<Vector, 2> values;
+		std::memcpy(values.data(), mapped, sizeof(values));
+		rootResult->Unmap(0, &noWrite);
+		for (size_t i = 0; i < shortValue.size(); ++i)
+			Require(values[0][i] == shortValue[i] + 2 * secondValue[i] && values[1][i] == shortValue[i] + secondValue[i],
+				"replay short root data after F10 and restore the game's PSO and both root CBVs");
+	}
 	Require(actual == expected,
 		"read back both scoped vertex results and preserve default-heap vertices, aliases, and original compute bindings");
 }

@@ -212,7 +212,7 @@ int main()
 	D3D12_DESCRIPTOR_RANGE1 ranges[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, volatileRange, 0},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, volatileRange, 1},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 2}};
-	D3D12_ROOT_PARAMETER1 parameters[6]{};
+	D3D12_ROOT_PARAMETER1 parameters[7]{};
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[2].DescriptorTable = {3, ranges};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -222,6 +222,8 @@ int main()
 	parameters[4].Constants = {3, 0, 12};
 	parameters[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	parameters[5].Constants = {4, 0, 4};
+	parameters[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	parameters[6].Descriptor.ShaderRegister = 6;
 	D3D12_VERSIONED_ROOT_SIGNATURE_DESC computeRootDesc{};
 	computeRootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
 	computeRootDesc.Desc_1_1 = {static_cast<UINT>(std::size(parameters)), parameters};
@@ -351,6 +353,28 @@ int main()
 	const D3D12_CONSTANT_BUFFER_VIEW_DESC alternateCb{constants->GetGPUVirtualAddress() + 2048, 256};
 	device->CreateConstantBufferView(&alternateCb, cbStaging->GetCPUDescriptorHandleForHeapStart());
 
+	auto shortRoot = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, 262);
+	auto shortDefault = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE, 262);
+	const auto setShort = [&](unsigned char first, unsigned char second) {
+		void *mapped = nullptr;
+		Require(shortRoot->Map(0, &noRead, &mapped), "map short root CBV");
+		const unsigned char data[]{first, 0, 0, 0, second, 0};
+		std::memcpy(static_cast<unsigned char *>(mapped) + 256, data, sizeof(data));
+		const D3D12_RANGE written{256, 262};
+		shortRoot->Unmap(0, &written);
+	};
+	indirectArgs[0] = {};
+	indirectArgs[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
+	indirectArgs[0].ConstantBufferView.RootParameterIndex = 6;
+	const D3D12_COMMAND_SIGNATURE_DESC rootIndirectDesc{20, 2, indirectArgs};
+	ComPtr<ID3D12CommandSignature> rootIndirect;
+	Require(device->CreateCommandSignature(&rootIndirectDesc, computeRoot.Get(), IID_PPV_ARGS(&rootIndirect)), "root CBV indirect signature");
+	auto rootArguments = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, 20);
+	const UINT64 address = constants->GetGPUVirtualAddress();
+	const UINT arguments[]{static_cast<UINT>(address), static_cast<UINT>(address >> 32), 0, 1, 1};
+	Require(rootArguments->Map(0, &noRead, &indirectData), "map indirect CBV arguments");
+	std::memcpy(indirectData, arguments, sizeof(arguments));
+	rootArguments->Unmap(0, nullptr);
 	bool restoreVolatileCb = false, staticCbNull = false;
 	const bool wakeTraceTest = Requested(L"submit-wake-test");
 	const bool stageGatesTest = Requested(L"stage-gates-test");
@@ -453,6 +477,19 @@ int main()
 		list->SetComputeRootUnorderedAccessView(1, vertices->GetGPUVirtualAddress());
 		list->SetComputeRootDescriptorTable(2, srvHeap->GetGPUDescriptorHandleForHeapStart());
 		list->SetComputeRootConstantBufferView(3, constants->GetGPUVirtualAddress() + 256);
+		const bool shortUpload = Requested(L"short-upload-root"), gpuRoot = Requested(L"short-default-root");
+		const auto rootAddress = constants->GetGPUVirtualAddress() + 2048;
+		constexpr auto cbRead = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+		if (shortUpload || gpuRoot)
+			setShort(3, 4);
+		if (gpuRoot) {
+			list->CopyBufferRegion(shortDefault.Get(), 256, shortRoot.Get(), 256, 6);
+			Transition(list.Get(), shortDefault.Get(), D3D12_RESOURCE_STATE_COPY_DEST, cbRead);
+		}
+		if (!Requested(L"omit-root-cbv")) {
+			auto *shortBuffer = gpuRoot ? shortDefault.Get() : shortRoot.Get();
+			list->SetComputeRootConstantBufferView(6, shortUpload || gpuRoot ? shortBuffer->GetGPUVirtualAddress() + 256 : rootAddress);
+		}
 		const UINT head[]{3, 6, 12, 24}, tail[]{1, 2, 4, 8};
 		const UINT zeroMask[4]{};
 		list->SetComputeRoot32BitConstants(5, 4, zeroMask, 0);
@@ -464,7 +501,14 @@ int main()
 			list->SetComputeRoot32BitConstant(4, 99, 7);
 		if (Requested(L"indirect-inline-constants"))
 			list->ExecuteIndirect(indirect.Get(), 1, indirectBuffer.Get(), 0, nullptr, 0);
+		if (Requested(L"indirect-root-cbv")) {
+			list->ExecuteIndirect(rootIndirect.Get(), 1, rootArguments.Get(), 0, nullptr, 0);
+			if (Requested(L"rebind-root-cbv"))
+				list->SetComputeRootConstantBufferView(6, rootAddress);
+		}
 		list->Dispatch(1, 1, 1);
+		if (gpuRoot)
+			Transition(list.Get(), shortDefault.Get(), cbRead, D3D12_RESOURCE_STATE_COPY_DEST);
 		ComPtr<ID3D12Resource> restored;
 		if (Requested(L"dispatch-cbv-restore") && DeleteFileW(L"dispatch-cbv-restore")) {
 			restored = Buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -496,6 +540,8 @@ int main()
 		Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		Require(list->Close(), "close command list");
+		if (shortUpload || gpuRoot)
+			setShort(7, 13);
 		if (lateConstant)
 			device->CopyDescriptorsSimple(1, volatileCpu, cbStaging->GetCPUDescriptorHandleForHeapStart(), stagingDesc.Type);
 		else if (nullConstant)

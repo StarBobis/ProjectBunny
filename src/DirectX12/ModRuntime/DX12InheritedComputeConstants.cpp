@@ -46,12 +46,21 @@ bool DX12InheritedComputeConstants::Resolve(ID3D12Device *device, const DX12Simu
 	UINT slot, DX12InheritedConstantView &result)
 {
 	auto *heap = state.cbvSrvUavHeap;
-	if (!heap || !DX12StageGates::CompleteLogical() ||
-		(!root.parsed && (!DX12GetRootSignatureSummary(state.computeRootSignature, &root) || !root.parsed)))
+	if (!root.parsed && (!DX12GetRootSignatureSummary(state.computeRootSignature, &root) || !root.parsed))
 		return false;
 	for (const auto &parameter : root.parameters) {
-		if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
-			parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL || parameter.rootParameterIndex >= std::size(state.computeRootTables))
+		const UINT index = parameter.rootParameterIndex;
+		if (parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL || index >= std::size(state.computeRootTables))
+			continue;
+		if (parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && !parameter.registerSpace && parameter.shaderRegister == slot) {
+			const auto &bound = state.computeRootDescriptors[index];
+			if (!bound.valid || bound.type != D3D12_ROOT_PARAMETER_TYPE_CBV ||
+				state.rootCbvGeneration != DX12ModGetReloadGenerationFast() || !(state.observedRootCbvs & (UINT64{1} << index)))
+				return false;
+			result.rootAddress = bound.address;
+			return true;
+		}
+		if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || !heap || !DX12StageGates::CompleteLogical())
 			continue;
 		for (const auto &range : parameter.ranges) {
 			if (range.rangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || range.registerSpace || slot < range.baseShaderRegister ||

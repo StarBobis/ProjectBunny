@@ -1111,8 +1111,11 @@ class DeviceWrapper
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(CommandSignatureWrapper, Wrap);
-				if (SUCCEEDED(hr) && ppvCommandSignature && *ppvCommandSignature)
+				if (SUCCEEDED(hr) && ppvCommandSignature && *ppvCommandSignature) {
+					if (pDesc)
+						DX12ExecuteIndirectRuntime::RecordComputeChanges(static_cast<IUnknown *>(*ppvCommandSignature), *pDesc);
 					DeviceWrapper::TryWrapCommandSignature(riid, ppvCommandSignature);
+				}
 			}
 			return hr;
 		}

@@ -25,6 +25,70 @@ class DX12ExecuteIndirectRuntime
 public:
 	using Fn = DX12CommandListHookSignatures::ExecuteIndirect;
 
+	// The native signature owns this metadata even if two wrappers expose the same object.
+	inline static constexpr GUID computeChangesKey{0x1e8e7bb1, 0x525a, 0x4717, {0x94, 0xd1, 0x17, 0xab, 0xa1, 0x87, 0xf6, 0x61}};
+
+	static void RecordComputeChanges(IUnknown *object, const D3D12_COMMAND_SIGNATURE_DESC &desc)
+	{
+		Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
+		if (!desc.NumArgumentDescs || !desc.pArgumentDescs || FAILED(object->QueryInterface(IID_PPV_ARGS(&signature))))
+			return;
+		const auto last = desc.pArgumentDescs[desc.NumArgumentDescs - 1].Type;
+		const bool compute = last == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH || last == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
+		// A terminal argument also marks signatures with no compute root changes as known.
+		const UINT first = compute ? 0 : desc.NumArgumentDescs - 1;
+		signature->SetPrivateData(computeChangesKey, (desc.NumArgumentDescs - first) * sizeof(D3D12_INDIRECT_ARGUMENT_DESC),
+			desc.pArgumentDescs + first);
+	}
+
+	static void ObserveComputeChanges(ID3D12CommandSignature *signature, DX12SimulateContext &state)
+	{
+		std::array<D3D12_INDIRECT_ARGUMENT_DESC, 8> local;
+		auto *args = local.data();
+		UINT bytes = sizeof(local);
+		HRESULT hr = signature->GetPrivateData(computeChangesKey, &bytes, args);
+		std::vector<D3D12_INDIRECT_ARGUMENT_DESC> large;
+		if (hr == DXGI_ERROR_MORE_DATA && bytes % sizeof(*args) == 0) {
+			large.resize(bytes / sizeof(*args));
+			args = large.data();
+			hr = signature->GetPrivateData(computeChangesKey, &bytes, args);
+		}
+		if (FAILED(hr)) {
+			// The game may have reset any previously live root argument. Switching signatures
+			// cannot preserve its value until the application establishes those roots again.
+			for (UINT i = 0; i < MaxRootParameters; ++i)
+				if (state.computeRootDescriptors[i].valid || state.computeRootConstants[i].valid)
+					state.unknownIndirectRoots |= UINT64{1} << i;
+			state.rootCbvGeneration = 0;
+			return;
+		}
+		constexpr std::array<UINT, 64> zeros{};
+		for (UINT i = 0; i < bytes / sizeof(*args); ++i) {
+			const auto &arg = args[i];
+			switch (arg.Type) {
+			case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+				DX12CommandListRuntime::RememberComputeRootDescriptor(&state, arg.ConstantBufferView.RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_CBV, 0);
+				break;
+			case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+				DX12CommandListRuntime::RememberComputeRootDescriptor(&state, arg.ShaderResourceView.RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_SRV, 0);
+				break;
+			case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+				DX12CommandListRuntime::RememberComputeRootDescriptor(&state, arg.UnorderedAccessView.RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_UAV, 0);
+				break;
+			case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+				DX12CommandListRuntime::RememberComputeRoot32BitConstants(&state, arg.Constant.RootParameterIndex,
+					arg.Constant.DestOffsetIn32BitValues, arg.Constant.Num32BitValuesToSet, zeros.data());
+				break;
+			case D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT:
+				DX12CommandListRuntime::RememberComputeRoot32BitConstants(&state, arg.IncrementingConstant.RootParameterIndex,
+					arg.IncrementingConstant.DestOffsetIn32BitValues, 1, zeros.data());
+				break;
+			default:
+				break;
+			}
+		}
+	}
+
 	class PreSkinProbe
 	{
 	public:

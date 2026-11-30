@@ -475,6 +475,8 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->computeRootTableValidCount = 0;
 	state->graphicsRootSignature = nullptr;
 	state->computeRootSignature = nullptr;
+	state->rootCbvGeneration = 0;
+	state->unknownIndirectRoots = 0;
 	state->inlineWriteGeneration = 0;
 	state->streamOutputMask = 0;
 	for (UINT root = 0; root < MaxRootParameters; ++root) {
@@ -1958,6 +1960,8 @@ bool DX12CommandListRuntime::RememberComputeRootSignature(
 		return false;
 
 	state->computeRootSignature = rootSignature;
+	state->rootCbvGeneration = 0;
+	state->unknownIndirectRoots = 0;
 	state->inlineWriteGeneration = 0;
 	// Root signature change can rewrite every binding: mark all root
 	// parameters dirty (DXVK: bindingsDirty = all bits).
@@ -2254,6 +2258,17 @@ void DX12CommandListRuntime::RememberComputeRootDescriptor(
 	if (!state || rootParameterIndex >= MaxRootParameters)
 		return;
 
+	if (state->unknownIndirectRoots)
+		state->unknownIndirectRoots &= ~(UINT64{1} << rootParameterIndex);
+	if (type == D3D12_ROOT_PARAMETER_TYPE_CBV &&
+		DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags, DX12HotPathState::FLAG_CUSTOM_COMPUTE)) {
+		const UINT64 generation = DX12ModGetReloadGenerationFast();
+		if (state->rootCbvGeneration != generation) {
+			state->observedRootCbvs = 0;
+			state->rootCbvGeneration = generation;
+		}
+		state->observedRootCbvs |= UINT64{1} << rootParameterIndex;
+	}
 	RootDescriptorState &descriptor =
 		state->computeRootDescriptors[rootParameterIndex];
 	const bool newValid = address != 0;
@@ -2366,7 +2381,7 @@ void DX12CommandListRuntime::RememberComputeRoot32BitConstants(
 		return;
 
 	if (values && count && destOffset < 64 &&
-		(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & DX12HotPathState::FLAG_DISPATCH_BINDINGS)) {
+		(state->unknownIndirectRoots || (DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & DX12HotPathState::FLAG_DISPATCH_BINDINGS))) {
 		const UINT64 generation = DX12ModGetReloadGenerationFast();
 		if (state->inlineWriteGeneration != generation) {
 			state->inlineConstantWrites.fill(0);
@@ -2374,6 +2389,17 @@ void DX12CommandListRuntime::RememberComputeRoot32BitConstants(
 		}
 		const UINT words = (std::min)(count, 64u - destOffset);
 		state->inlineConstantWrites[rootParameterIndex] |= (~UINT64{0} >> (64 - words)) << destOffset;
+		if (state->unknownIndirectRoots & (UINT64{1} << rootParameterIndex)) {
+			DX12RootSignatureSummary layout;
+			if (DX12GetRootSignatureSummary(state->computeRootSignature, &layout) && rootParameterIndex < layout.parameters.size()) {
+				const UINT required = layout.parameters[rootParameterIndex].num32BitValues;
+				if (required && required <= 64) {
+					const UINT64 mask = ~UINT64{0} >> (64 - required);
+					if ((state->inlineConstantWrites[rootParameterIndex] & mask) == mask)
+						state->unknownIndirectRoots &= ~(UINT64{1} << rootParameterIndex);
+				}
+			}
+		}
 	}
 
 	RootConstantsState &constants =

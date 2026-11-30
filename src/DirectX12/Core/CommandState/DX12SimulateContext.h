@@ -370,6 +370,8 @@ public:
 	RootConstantsState computeRootConstants[MaxRootParameters] = {};
 	// A mod can restore only words observed since tracking was enabled. A reload
 	// or an indirect command may leave the old values in the diagnostic shadow.
+	UINT64 rootCbvGeneration = 0, observedRootCbvs = 0;
+	UINT64 unknownIndirectRoots = 0;
 	UINT64 inlineWriteGeneration = 0;
 	std::array<UINT64, MaxRootParameters> inlineConstantWrites{};
 

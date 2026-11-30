@@ -715,6 +715,32 @@ def run(client, target, work):
     (work / "null-static-cbv").touch()
     check_inherited("", (101, 101, 101, 101))
     (work / "null-static-cbv").unlink()
+    (work / "inherited-root.hlsl").write_text(
+        "cbuffer Base:register(b0){uint4 base;};cbuffer Other:register(b1){uint4 table;};"
+        "cbuffer Root:register(b6){uint4 head:packoffset(c0);uint4 tail:packoffset(c15);"
+        "uint4 next:packoffset(c16);uint4 beyond:packoffset(c32);};RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+        "uint4 v=100+base+table+head+tail+next+beyond;for(uint k=0;k<4;++k) dst[id.x*4+k]=v[k];}", encoding="ascii")
+    root_rules = inherited.replace("inherited.hlsl", "inherited-root.hlsl")
+    def check_root(extra, words):
+        check_dispatch(root_rules + extra + "\ndispatch=1,1,1\n",
+                       bytes(48) if words is None else struct.pack("<4I", *words) * 3, 1234)
+    root_result = (192, 195, 198, 201)
+    check_root("", root_result)
+    check_root("cs-cb6=null", (102,) * 4)
+    check_root("cs-cb6=ResourceOther", tuple(102 + w for w in other))
+    for marker in ("short-upload-root", "short-default-root"):
+        (work / marker).touch()
+        check_root("", (109, 115, 102, 102))
+        (work / marker).unlink()
+    for marker in ("omit-root-cbv", "indirect-root-cbv"):
+        (work / marker).touch()
+        check_root("", None)
+        if marker == "indirect-root-cbv":
+            (work / "rebind-root-cbv").touch()
+            check_root("", root_result)
+            (work / "rebind-root-cbv").unlink()
+        (work / marker).unlink()
     # A matching regex alone must be able to issue the same independent CS.
     for binding, output in (("ResourceAux", expected), ("null", bytes(48))):
         cfg.write_text(base_config + "\n[ShaderRegexAux]\nshader_model=cs_5_0\nrun=CustomShaderAux\n"

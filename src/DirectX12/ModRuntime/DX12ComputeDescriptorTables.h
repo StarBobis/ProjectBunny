@@ -58,7 +58,8 @@ public:
 			if (parameter.rootParameterIndex >= std::size(state.computeRootDescriptors))
 				return false;
 			const auto &bound = state.computeRootDescriptors[parameter.rootParameterIndex];
-			if (!bound.valid || !bound.address || bound.type != parameter.parameterType)
+			if (!bound.valid || !bound.address || bound.type != parameter.parameterType ||
+				(state.unknownIndirectRoots & (UINT64{1} << parameter.rootParameterIndex)))
 				return false;
 			roots.push_back({type, parameter.shaderRegister, parameter.rootParameterIndex, bound.address, 0,
 				(parameter.descriptorFlags & D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC) != 0});

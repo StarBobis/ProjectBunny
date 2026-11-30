@@ -1066,9 +1066,13 @@ public:
 			original ? original : DirectExecuteIndirect);
 		// The command signature may have reset compute root arguments. Wait
 		// for fresh setters before any mod tries to restore their old values.
-		if (DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & DX12HotPathState::FLAG_DISPATCH_BINDINGS)
-			if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList))
+		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+		if (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_DISPATCH_BINDINGS))
+			if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
+				if ((flags & DX12HotPathState::FLAG_CUSTOM_COMPUTE) && unwrappedCommandSignature)
+					DX12ExecuteIndirectRuntime::ObserveComputeChanges(unwrappedCommandSignature, *state);
 				state->inlineWriteGeneration = 0;
+			}
 	}
 
 	static HRESULT QueueSignal(

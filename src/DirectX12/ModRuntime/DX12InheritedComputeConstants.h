@@ -5,6 +5,7 @@
 struct DX12InheritedConstantView {
 	D3D12_CPU_DESCRIPTOR_HANDLE source{}, destination{};
 	D3D12_CONSTANT_BUFFER_VIEW_DESC view{};
+	D3D12_GPU_VIRTUAL_ADDRESS rootAddress = 0;
 	bool volatileDescriptor = false;
 };
 
