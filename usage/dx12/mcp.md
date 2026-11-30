@@ -89,6 +89,14 @@ Mod 键可以用 `tap`、`press` 和 `release`。对 Hold 键使用一对 press/
 
 `dx12_frame_timeline` 读取 F8 中的 draw/dispatch 顺序、命令列表、PSO、着色器、资源与输出绑定，并统计各阶段着色器关联的调用次数。`dx12_bindings(call_index=...)` 可分页查看某次调用的全部已记录绑定。`dx12_command_list_execution` 用 resource_trace 的 submit 事件号读取该次提交中的录制步骤，包括 GPU 拷贝、资源转换、PSO 和输出设置。
 
+`dx12_draw_plan` 按 IB hash、原始索引起点和索引数提取匹配的 Draw。每个结果带着色器哈希、输入缓冲区、目标 PS 贴图槽和可放进 INI 的 `ps_hash0` 至 `ps_hash3` 条件。提供覆盖同一次 F8 的 `trace_id` 时，可核对提交与队列。只有命令列表和调用顺序吻合，或匹配唯一时才填入提交。
+
+也可离线读取已有 F8 文件。
+
+```powershell
+python scripts/dx12-draw-plan.py FrameAnalysis-001 --ib e86cea62 --first-index 48399 --index-count 15021 --slot 3 --output draw-plan.json
+```
+
 这些记录可以重建已观测的提交和调用顺序。实际着色器线程数还取决于图元、渲染覆盖范围和 GPU 执行，游戏对象名和引擎渲染层需要生产端标记。完整 GPU 重放需要另行保存资源初始内容、完整状态与同步依赖。
 
 ## 从绘制追踪上传

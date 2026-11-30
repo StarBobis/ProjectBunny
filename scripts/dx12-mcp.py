@@ -161,6 +161,10 @@ class Dx12Bridge(bridge.Bridge):
                                            "offset": offset, "length": length}, ("capture_id", "phase"))
         self.add("frame_timeline", "Page F8 draw and dispatch order with bound resource references, shader usage and targets.",
                  self.frame_timeline, {"offset": offset, "limit": limit, "command_list": name})
+        self.add("draw_plan", "Identify indexed F8 passes and produce selectors for one IB and index range.",
+                 self.draw_plan, {"hash": name, "first_index": integer("Original first index.", 0, 2**32-1),
+                                  "index_count": integer("Original index count.", 1, 2**32-1), "slot": integer("Pixel SRV slot.", 0, 65535),
+                                  "trace_id": trace_id}, ("hash", "first_index", "index_count"))
         self.add("command_list_execution", "Read a submitted command list instance from a resource trace.",
                  self.command_list_execution, {"trace_id": trace_id, "submission": event, "offset": offset,
                                                "limit": limit}, ("trace_id", "submission"))
@@ -324,6 +328,19 @@ class Dx12Bridge(bridge.Bridge):
             for (stage, shader), count in sorted(usage.items(), key=lambda item: (-item[1], item[0]))[:64]]
         result["shader_count"] = len(usage)
         return result
+
+    def draw_plan(self, pipe, hash, first_index, index_count, slot=3, trace_id=None):
+        events = []
+        if trace_id is not None:
+            state = pipe.request("TRACE_STATUS")
+            if state["trace_id"] != trace_id or state["state"] == "recording":
+                raise ValueError("Use a completed or cancelled trace ID.")
+            while len(events) < state["events"]:
+                batch = pipe.request("TRACE_LIST", trace_id, len(events))["events"]
+                if not batch:
+                    raise ValueError("The submission trace expired while reading it.")
+                events.extend(batch)
+        return build_draw_plan(self.frame_root(pipe), hash, first_index, index_count, slot, events)
 
     def command_list_execution(self, pipe, trace_id, submission, offset=0, limit=32):
         marker = self.trace_event(pipe, trace_id, submission)
@@ -608,6 +625,61 @@ def matches_call(event, call):
             event["offset"] == call.get("start_index"))
     return event["kind"] == "draw" and args[:2] == [call.get("vertex_count"), call.get("instance_count")] and (
         event["offset"] == call.get("start_vertex"))
+
+
+def pixel_shader_condition(shader):
+    value = int(shader, 16)
+    return " && ".join(f"ps_hash{i} == {(value >> (16 * i)) & 0xffff}" for i in range(4))
+
+
+def build_draw_plan(root, ib_hash, first_index, index_count, slot=3, events=()):
+    if not re.fullmatch(r"[0-9a-fA-F]{8}", ib_hash):
+        raise ValueError("Supply the eight-digit F8 IB hash.")
+    rows = list(read_manifest(root))
+    calls = {r["call_index"]: r for r in rows if r.get("type") in ("call.draw", "call.dispatch")}
+    bindings = defaultdict(list)
+    for row in rows:
+        if row.get("func") in ("BindIA", "BindResource") and "call_index" in row:
+            bindings[row["call_index"]].append(row)
+    begin, end = [next((row.get("mcp_qpc", 0) for row in rows if row.get("func") == marker), 0)
+                  for marker in ("FrameCaptureBegin", "FrameCaptureEnd")]
+    markers = {event["event"]: event for event in events if event.get("kind") == "submit"}
+    submitted = defaultdict(list)
+    ordered = {}
+    if begin and end:
+        for event in events:
+            marker = markers.get(event.get("submission"))
+            if marker and begin <= marker["qpc"] <= end and event["kind"] in ("draw", "draw_indexed", "dispatch"):
+                submitted[resource_key(event.get("command_list"))].append(event)
+        calls_by_list = defaultdict(list)
+        for _, call in sorted(calls.items()):
+            calls_by_list[resource_key(call.get("cmdlist"))].append(call)
+        for key, trace_calls in submitted.items():
+            frame_calls = calls_by_list[key]
+            if len(frame_calls) == len(trace_calls) and all(matches_call(event, call)
+                                                             for event, call in zip(trace_calls, frame_calls)):
+                ordered.update((call["call_index"], event) for call, event in zip(frame_calls, trace_calls))
+    result = []
+    for index, call in sorted(calls.items()):
+        if call.get("func") != "DrawIndexedInstanced" or (call["start_index"], call["index_count"]) != (first_index, index_count):
+            continue
+        resources = bindings[index]
+        ib = next((row for row in resources if row.get("role") == "IB" and
+                   row.get("hash", "").lower() == ib_hash.lower()), None)
+        if ib is None:
+            continue
+        textures = [row for row in resources if row.get("kind") == "SRV" and
+                    row.get("reg") == slot and row.get("space", 0) == 0 and
+                    str(row.get("dim", "")).upper() == "TEXTURE2D"]
+        candidates = [ordered[index]] if index in ordered else [
+            event for event in submitted[resource_key(call["cmdlist"])] if matches_call(event, call)]
+        submission = markers[candidates[0]["submission"]] if len(candidates) == 1 else None
+        result.append({"call": call, "ib": ib, "vertex_streams": [r for r in resources if r.get("role") == "VB"],
+                       "pixel_slot": {"register": slot, "textures": textures},
+                       "ini_condition": pixel_shader_condition(call["ps"]) if call.get("ps") not in (None, "-") else None,
+                       "submission": submission, "submission_candidates": [event["event"] for event in candidates]})
+    return {"capture": str(root), "match": {"hash": ib_hash.lower(), "first_index": first_index, "index_count": index_count},
+            "passes": result}
 
 
 def fence_candidates(events, producer, consumer_queue, cutoff):
