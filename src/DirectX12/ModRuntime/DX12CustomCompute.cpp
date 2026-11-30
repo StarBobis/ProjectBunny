@@ -812,7 +812,7 @@ bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 		DeclaredLayout(source, {input.format, input.stride}), session);
 }
 
-static bool GetBufferSnapshotReadState(ID3D12GraphicsCommandList *list,
+bool DX12GetBufferSnapshotReadState(ID3D12GraphicsCommandList *list,
 	const DX12BufferResourceSummary &source, D3D12_RESOURCE_STATES &sourceState)
 {
 	D3D12_HEAP_PROPERTIES properties{};
@@ -847,7 +847,7 @@ bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsComma
 	DX12BufferResourceSummary source;
 	D3D12_RESOURCE_STATES sourceState{};
 	if (!DX12ResolveBufferResourceByGpuVa(view.BufferLocation, view.SizeInBytes, &source) ||
-		!source.resource || !GetBufferSnapshotReadState(list, source, sourceState))
+		!source.resource || !DX12GetBufferSnapshotReadState(list, source, sourceState))
 		return false;
 	const DX12ComputeBufferSnapshot input{
 		source.resource, view.SizeInBytes, view.StrideInBytes, DXGI_FORMAT_UNKNOWN};
@@ -943,7 +943,7 @@ bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCom
 	DX12BufferResourceSummary source;
 	D3D12_RESOURCE_STATES sourceState{};
 	if (!address || !DX12ResolveTrackedBufferResourceByGpuVa(address, size, &source) ||
-		!source.resource || source.viewSize < size || !GetBufferSnapshotReadState(list, source, sourceState))
+		!source.resource || source.viewSize < size || !DX12GetBufferSnapshotReadState(list, source, sourceState))
 		return false;
 	const DX12ComputeBufferSnapshot input{source.resource, size, 16, DXGI_FORMAT_R32G32B32A32_FLOAT};
 	return RecordBufferSnapshot(device, list, destination, input, source.resourceOffset,

@@ -1,6 +1,7 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12CustomShaderCompile.h"
 #include "DX12DirectDrawSrv.h"
+#include "DX12CustomCompute.h"
 #include "Core/DX12DirectDrawConfig.h"
 #include <tuple>
 
@@ -432,6 +433,7 @@ struct VertexStreamProgram
 ComPtr<ID3D12Resource> AllocateVertexStreamBuffer(ID3D12Device *device, UINT64 bytes,
 	D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state)
 {
+	DX12_PROF_STAGE_SCOPE(DirectDrawAllocateVertexStreamBuffer);
 	D3D12_HEAP_PROPERTIES heap{};
 	heap.Type = type;
 	D3D12_RESOURCE_DESC description{};
@@ -447,6 +449,40 @@ ComPtr<ID3D12Resource> AllocateVertexStreamBuffer(ID3D12Device *device, UINT64 b
 		state, nullptr, IID_PPV_ARGS(&resource))))
 		return {};
 	return resource;
+}
+
+ComPtr<ID3D12Resource> CopyKnownVertexStream(ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, const D3D12_VERTEX_BUFFER_VIEW &view)
+{
+	DX12BufferResourceSummary source{};
+	D3D12_RESOURCE_STATES sourceState{};
+	if (!DX12ResolveBufferResourceByGpuVa(view.BufferLocation, view.SizeInBytes, &source) ||
+		!source.resource || !DX12GetBufferSnapshotReadState(list, source, sourceState) ||
+		!(sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE))
+		return {};
+
+	DX12_PROF_STAGE_SCOPE(DirectDrawCopyVertexRows);
+	auto output = AllocateVertexStreamBuffer(device, view.SizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+		D3D12_RESOURCE_STATE_COPY_DEST);
+	if (!output)
+		return {};
+
+	auto *from = DX12WrapperRuntimeUtils::UnwrapResource(source.resource);
+	auto *to = DX12WrapperRuntimeUtils::UnwrapResource(output.Get());
+	DX12InternalReplayScope replay;
+	list->CopyBufferRegion(to, 0, from, source.resourceOffset, view.SizeInBytes);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Transition = {to, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+	list->ResourceBarrier(1, &barrier);
+
+	source.resource->AddRef();
+	RetirePreSkinResourceForCommandList(list, source.resource);
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	DX12DirectDraw::auditedVertexSampleCopies.fetch_add(1, std::memory_order_relaxed);
+#endif
+	DX12_PROF_COUNT("Rm.DirectDrawVertexStreamsCopied");
+	return output;
 }
 
 bool CreateVertexStreamProgram(ID3D12Device *device, VertexStreamProgram &program)
@@ -774,6 +810,11 @@ ComPtr<ID3D12Resource> DX12SampleDrawVertexRows(ID3D12Device *device, ID3D12Grap
 		runtime->ia.primitiveTopology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED || !view.BufferLocation ||
 		!view.SizeInBytes || view.StrideInBytes != rowBytes || view.SizeInBytes % rowBytes)
 		return {};
+	// Keep the source state intact. When copying is already legal, record
+	// the same snapshot without changing the graphics bindings.
+	if (auto output = CopyKnownVertexStream(device, list, view))
+		return output;
+	DX12_PROF_STAGE_SCOPE(DirectDrawStreamOutputVertexRows);
 	static thread_local VertexStreamProgram program;
 	if (program.device.Get() != device) {
 		VertexStreamProgram created;

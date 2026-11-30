@@ -267,6 +267,11 @@ void TestSparseDrawScene(ID3D12Device *device)
 				!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvStrict), "direct SRV bindings can run with both ledgers off");
+			constexpr auto replacement = DX12HotPathState::FLAG_DRAW_SRV_SLOT_REPLACEMENT;
+			Require(!DX12HotPathState::NeedsTextureHashTracking(replacement),
+				"fixed-slot replacements do not track native texture content without logical descriptors");
+			Require(DX12HotPathState::NeedsTextureHashTracking(replacement | DX12HotPathState::FLAG_HUNT_ENABLED),
+				"hunting can still request native texture hashes");
 		}
 		const bool diagnosticLog = smallPaletteTable && DX12DiagLog::Open();
 		{
@@ -517,7 +522,7 @@ void TestSparseDrawScene(ID3D12Device *device)
 			1, 2, 3, 0, 0, 1, 1, 0, 0, 1,
 			-4, 5, 6, 0, 1, 0, 1, 0, 0, -1,
 			7, -8, 9, 1, 0, 0, 0, 1, 0, 1};
-		const auto source = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(rows));
+		const auto source = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, sizeof(rows));
 		const auto result = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(rows));
 		void *bytes = nullptr;
 		const D3D12_RANGE empty{0, 0};
@@ -533,8 +538,11 @@ void TestSparseDrawScene(ID3D12Device *device)
 		const D3D12_VERTEX_BUFFER_VIEW packed{source->GetGPUVirtualAddress(), static_cast<UINT>(sizeof(rows)), 40};
 		commands.list->IASetVertexBuffers(0, 1, &packed);
 		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commands.list.Get()));
+		const UINT copies = DX12DirectDraw::auditedVertexSampleCopies.load(std::memory_order_relaxed);
 		auto sampled = DX12SampleDrawVertexRows(device, native, packed);
 		Require(sampled.Get() != nullptr, "record an IA-only native stream sample");
+		Require(DX12DirectDraw::auditedVertexSampleCopies.load(std::memory_order_relaxed) == copies + 1,
+			"tracked upload vertex buffers are snapshotted without a stream-output draw");
 		D3D12_RESOURCE_BARRIER read{};
 		read.Transition = {sampled.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
 			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE};

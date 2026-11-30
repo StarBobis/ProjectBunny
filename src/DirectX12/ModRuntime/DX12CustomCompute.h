@@ -8,6 +8,10 @@
 #include <string>
 #include <unordered_set>
 
+class DX12BufferResourceSummary;
+bool DX12GetBufferSnapshotReadState(ID3D12GraphicsCommandList *list,
+	const DX12BufferResourceSummary &source, D3D12_RESOURCE_STATES &sourceState);
+
 namespace Bunny {
 class DX12CustomShaderElementSpec;
 enum class CommandListShaderStage;
