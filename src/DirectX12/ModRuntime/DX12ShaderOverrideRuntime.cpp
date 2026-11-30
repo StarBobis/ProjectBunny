@@ -58,6 +58,7 @@ void CopyPsoCreationSnapshot(const DX12StoredPso &source, DX12StoredPso *target)
 	// ownership. The caller retains device/root-signature COM references before
 	// dropping gModLock, and releases them after native creation.
 	target->kind = source.kind;
+	target->stream = source.stream;
 	target->device = source.device;
 	target->graphicsRootSignature = source.graphicsRootSignature;
 	target->computeRootSignature = source.computeRootSignature;
@@ -1939,11 +1940,18 @@ void DX12ModRecordGraphicsPipelineState(
 	ID3D12Device *device, ID3D12PipelineState *pipelineState,
 	const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc)
 {
+	DX12ModRecordGraphicsPipelineState(device, pipelineState, desc, {});
+}
+
+void DX12ModRecordGraphicsPipelineState(ID3D12Device *device, ID3D12PipelineState *pipelineState,
+	const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, std::shared_ptr<const DX12GraphicsStreamState> stream)
+{
 	if (!device || !pipelineState || !desc)
 		return;
 
 	DX12StoredPso record;
 	record.kind = DX12PsoKind::Graphics;
+	record.stream = std::move(stream);
 	record.device = device;
 	record.device->AddRef();
 	DeepCopyGraphicsDesc(desc, &record);
@@ -2070,7 +2078,7 @@ static bool CreateGraphicsReplacement(const DX12StoredPso &record, const BinaryS
 		return vertexRead && pixelRead;
 	replacement.ApplyGraphicsShaders(desc);
 	desc.CachedPSO = {};
-	return SUCCEEDED(DX12DeviceHooks::CreateGraphicsPipelineStateOriginal(record.device, &desc, IID_PPV_ARGS(&replacement.pipeline)));
+	return SUCCEEDED(DX12CreateDerivedGraphicsPipeline(record, desc, replacement.pipeline.GetAddressOf()));
 }
 
 static void SetCallerLayoutValues(std::vector<D3D12_INPUT_ELEMENT_DESC> &elements,
@@ -2205,7 +2213,7 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 		}
 	}
 	if (merged && pixelAvailable) {
-		DX12DeviceHooks::CreateGraphicsPipelineStateOriginal(device.Get(), &desc, IID_PPV_ARGS(&variant));
+		DX12CreateDerivedGraphicsPipeline(snapshot, desc, variant.GetAddressOf());
 	}
 	if (!variant)
 		DX12_LOG("DX12CallerGraphics", "status=pipeline_unavailable,section=%S", states.empty() ? L"input layout" : states.back()->section.c_str());

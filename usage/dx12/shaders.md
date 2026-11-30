@@ -52,6 +52,6 @@ ShaderFixes/0123456789abcdef-ps.bin
 
 对运行时已记录完整描述的管线，添加、修改或删除文件后按 F10。游戏下一次绑定该 PSO 时会采用新配置，即使游戏复用原来的 PSO 对象也能更新。此前已录制的绘制继续使用录制时的着色器。覆盖规则始终匹配原始哈希。
 
-游戏输入布局的 `elementformat`、`elementoffset` 可以与二进制替换同时使用。`scope = caller` 的自定义 PS 对其显式绘制生效，结束后恢复该次游戏绑定的着色器。依赖管线流扩展的图形 PSO 仍需单独核对。[游戏输入布局](./command-lists#修改游戏顶点输入布局)
+游戏输入布局的 `elementformat`、`elementoffset` 可以与二进制替换同时使用。`scope = caller` 的自定义 PS 对其显式绘制生效，结束后恢复该次游戏绑定的着色器。游戏使用设备创建管线流或从管线库加载时，这些规则同样生效。驱动成功创建的管线若包含当前 DLL 无法解析的新子对象，会沿用游戏原始着色器。[游戏输入布局](./command-lists#修改游戏顶点输入布局)
 
 它不读取 DX11 的 `_replace.txt` HLSL 命名。需要独立图形绘制时使用[CustomShader](./custom-shaders)。

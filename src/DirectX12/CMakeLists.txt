@@ -171,6 +171,8 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12CustomCompute.cpp
     ModRuntime/DX12KeyCommandLists.cpp
     ModRuntime/DX12PresentCommandLists.cpp
+    Core/Models/DX12PipelineStream.h
+    ModRuntime/DX12PipelineStream.cpp
     ModRuntime/DX12ShaderOverrideRuntime.cpp
 
     # 3Dmigoto config/runtime model used only by DX12
@@ -324,6 +326,8 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_named_compute_buffer_views COMMAND dx12_runtime_audit --named-compute-buffer-views)
     add_test(NAME dx12_custom_compute_commands COMMAND dx12_runtime_audit --custom-compute-commands)
     add_test(NAME dx12_ordered_graphics_srv COMMAND dx12_runtime_audit --ordered-graphics-srv)
+    add_test(NAME dx12_graphics_stream COMMAND dx12_runtime_audit --graphics-stream)
+    add_test(NAME dx12_library_graphics_stream COMMAND dx12_runtime_audit --library-graphics-stream)
     add_test(NAME dx12_sparse_draw_scene COMMAND dx12_runtime_audit --sparse-draw-scene)
     add_test(NAME dx12_preskin_reload_retirement COMMAND dx12_runtime_audit --preskin-reload-retirement)
     add_test(NAME dx12_physical_descriptor_shadow COMMAND dx12_runtime_audit --physical-descriptor-shadow)
@@ -337,5 +341,5 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_physical_descriptor_shadow
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
         dx12_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
-        dx12_sparse_draw_scene PROPERTIES TIMEOUT 60)
+        dx12_sparse_draw_scene dx12_graphics_stream dx12_library_graphics_stream PROPERTIES TIMEOUT 60)
 endif()

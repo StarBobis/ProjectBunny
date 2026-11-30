@@ -7,6 +7,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "DX12ShaderModelParse.h"
+#include "Core/Models/DX12PipelineStream.h"
 
 #include <Windows.h>
 #include <Shlwapi.h>
@@ -1110,125 +1111,6 @@ static DX12FrameAnalysisDumpResult TryDumpCurrentFrameResources(const wchar_t *d
 	return result;
 }
 
-static size_t AlignUp(size_t value, size_t alignment)
-{
-	return (value + alignment - 1) & ~(alignment - 1);
-}
-
-static size_t PipelineStateStreamPayloadSize(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type)
-{
-	switch (type) {
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
-		return sizeof(ID3D12RootSignature*);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
-		return sizeof(D3D12_SHADER_BYTECODE);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:
-		return sizeof(D3D12_STREAM_OUTPUT_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
-		return sizeof(D3D12_BLEND_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
-		return sizeof(UINT);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:
-		return sizeof(D3D12_RASTERIZER_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
-		return sizeof(D3D12_DEPTH_STENCIL_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
-		return sizeof(D3D12_INPUT_LAYOUT_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
-		return sizeof(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
-		return sizeof(D3D12_PRIMITIVE_TOPOLOGY_TYPE);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS:
-		return sizeof(D3D12_RT_FORMAT_ARRAY);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT:
-		return sizeof(DXGI_FORMAT);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:
-		return sizeof(DXGI_SAMPLE_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:
-		return sizeof(UINT);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
-		return sizeof(D3D12_CACHED_PIPELINE_STATE);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:
-		return sizeof(D3D12_PIPELINE_STATE_FLAGS);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:
-		return sizeof(D3D12_DEPTH_STENCIL_DESC1);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:
-		return sizeof(D3D12_VIEW_INSTANCING_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2:
-		return sizeof(D3D12_DEPTH_STENCIL_DESC2);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1:
-		return sizeof(D3D12_RASTERIZER_DESC1);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2:
-		return sizeof(D3D12_RASTERIZER_DESC2);
-	default:
-		return 0;
-	}
-}
-
-static size_t PipelineStateStreamPayloadAlignment(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type)
-{
-	switch (type) {
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
-		return alignof(ID3D12RootSignature*);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
-		return alignof(D3D12_SHADER_BYTECODE);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:
-		return alignof(D3D12_STREAM_OUTPUT_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
-		return alignof(D3D12_BLEND_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
-		return alignof(UINT);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:
-		return alignof(D3D12_RASTERIZER_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
-		return alignof(D3D12_DEPTH_STENCIL_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
-		return alignof(D3D12_INPUT_LAYOUT_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
-		return alignof(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
-		return alignof(D3D12_PRIMITIVE_TOPOLOGY_TYPE);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS:
-		return alignof(D3D12_RT_FORMAT_ARRAY);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT:
-		return alignof(DXGI_FORMAT);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:
-		return alignof(DXGI_SAMPLE_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:
-		return alignof(UINT);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
-		return alignof(D3D12_CACHED_PIPELINE_STATE);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:
-		return alignof(D3D12_PIPELINE_STATE_FLAGS);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:
-		return alignof(D3D12_DEPTH_STENCIL_DESC1);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:
-		return alignof(D3D12_VIEW_INSTANCING_DESC);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2:
-		return alignof(D3D12_DEPTH_STENCIL_DESC2);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1:
-		return alignof(D3D12_RASTERIZER_DESC1);
-	case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2:
-		return alignof(D3D12_RASTERIZER_DESC2);
-	default:
-		return 1;
-	}
-}
-
 static const char *PipelineStateStreamShaderStage(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type)
 {
 	switch (type) {
@@ -1346,20 +1228,18 @@ void DX12RecordPipelineStateStream(
 	D3D12_INPUT_LAYOUT_DESC inputLayout = {};
 	bool hasInputLayout = false;
 
-	while (offset + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= desc->SizeInBytes) {
-		D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type =
-			*reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(stream + offset);
-		size_t payloadSize = PipelineStateStreamPayloadSize(type);
-		size_t payloadAlignment = PipelineStateStreamPayloadAlignment(type);
-		size_t payloadOffset = AlignUp(offset + sizeof(type), payloadAlignment);
-		if (payloadSize == 0 || payloadOffset + payloadSize > desc->SizeInBytes) {
+	while (offset < desc->SizeInBytes) {
+		dx12stream::Subobject item;
+		if (!dx12stream::ReadSubobject(*desc, offset, item)) {
 			DX12FrameAnalysis::LogJsonFunc("PipelineStateStreamParseStopped",
 				"\"pso\":%llu,\"type\":%d,\"offset\":%zu,\"size\":%zu",
-				static_cast<unsigned long long>(psoIndex), static_cast<int>(type),
+				static_cast<unsigned long long>(psoIndex), static_cast<int>(item.type),
 				offset, desc->SizeInBytes);
 			break;
 		}
 
+		const auto type = item.type;
+		const auto payloadOffset = item.payload;
 		const char *stage = PipelineStateStreamShaderStage(type);
 		if (stage) {
 			const D3D12_SHADER_BYTECODE *bytecode =
@@ -1372,7 +1252,7 @@ void DX12RecordPipelineStateStream(
 			hasInputLayout = true;
 		}
 
-		offset = AlignUp(payloadOffset + payloadSize, alignof(void*));
+		offset = item.next;
 	}
 
 	shadersInPso = pso.shaders.size();
@@ -1388,6 +1268,8 @@ void DX12RecordPipelineStateStream(
 	UINT64 shaderCount = gShaders.size();
 	UINT64 psoCount = gPsos.size();
 	ReleaseSRWLockExclusive(&gDumpLock);
+
+	dx12stream::RecordModPipeline(pipelineState, *desc);
 
 	DX12FrameAnalysis::LogJsonFunc("ID3D12Device2::CreatePipelineState",
 		"\"pso\":%llu,\"shaders\":%llu,\"cachedShaders\":%llu,\"cachedPsos\":%llu",

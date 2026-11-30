@@ -1312,6 +1312,8 @@ enum class DX12PsoKind
 void ProcessDx12KeyBindingsForFrame(const std::optional<DX12FrameInput> &input);
 
 
+class DX12GraphicsStreamState;
+
 class DX12StoredPso
 {
 public:
@@ -1358,6 +1360,7 @@ public:
 	ID3D12RootSignature *computeRootSignature = nullptr;
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC graphicsDesc = {};
 	D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+	std::shared_ptr<const DX12GraphicsStreamState> stream;
 	std::vector<unsigned char> vsBytecode;
 	std::vector<unsigned char> psBytecode;
 	std::vector<unsigned char> dsBytecode;
@@ -1384,6 +1387,11 @@ public:
 	// rediscovery, but nothing ever wrote or read it.
 };
 
+
+void DX12ModRecordGraphicsPipelineState(ID3D12Device *device, ID3D12PipelineState *pipeline,
+	const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, std::shared_ptr<const DX12GraphicsStreamState> stream);
+HRESULT DX12CreateDerivedGraphicsPipeline(const DX12StoredPso &source,
+	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result);
 
 inline std::unordered_map<ID3D12PipelineState*, DX12StoredPso> gPsoRecords;
 

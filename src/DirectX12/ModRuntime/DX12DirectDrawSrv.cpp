@@ -351,8 +351,7 @@ bool BuildVariant(ID3D12Device *device, DX12StoredPso &native, Variant &variant)
 	native.graphicsDesc.CachedPSO = {};
 	variant.failure = "Rm.DirectDrawSrvPsoCreateFailed";
 	DX12_PROF_STAGE_SCOPE(DirectDrawCreateGraphicsPipelineState);
-	return SUCCEEDED(DX12DeviceHooks::CreateGraphicsPipelineStateOriginal(
-		device, &native.graphicsDesc, IID_PPV_ARGS(&variant.pso)));
+	return SUCCEEDED(DX12CreateDerivedGraphicsPipeline(native, native.graphicsDesc, variant.pso.GetAddressOf()));
 }
 
 std::shared_ptr<const Variant> ResolveVariant(ID3D12Device *device, const CommandListBindingState &snapshot,
@@ -382,6 +381,7 @@ std::shared_ptr<const Variant> ResolveVariant(ID3D12Device *device, const Comman
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	const auto found = gPsoRecords.find(snapshot.pipelineState);
 	if (found == gPsoRecords.end() || found->second.kind != DX12PsoKind::Graphics ||
+		found->second.vsBytecode.empty() ||
 		DX12WrapperRuntimeUtils::UnwrapRootSignature(found->second.graphicsRootSignature) != snapshot.graphicsRootSignature) {
 		ReleaseSRWLockShared(&gModLock);
 		CountDirectDrawRejection("Rm.DirectDrawSrvMissingGraphicsPso");

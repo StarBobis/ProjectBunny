@@ -3,6 +3,7 @@
 #pragma once
 
 #include "DXGIHookRuntime.h"
+#include "../Core/Models/DX12PipelineStream.h"
 #include "../ModRuntime/DX12CustomCompute.h"
 #include "../Runtime/DX12SubmitWakeTrace.h"
 #include "../Runtime/DX12GpuTimeline.h"

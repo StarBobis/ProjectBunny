@@ -3424,7 +3424,119 @@ void TestDrawCallParameters(ID3D12Device *device)
 	Check(wrapped->Close());
 }
 
-void TestCallerInputLayout(ID3D12Device *device)
+enum class LayoutPipelinePath { Traditional, Stream, Library };
+
+template<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, class T>
+struct alignas(void *) AuditStreamField {
+	D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = Type;
+	T value{};
+};
+
+struct StreamAuditFeatures {
+	bool depthBounds = false;
+	bool viewInstancing = false;
+};
+
+struct AuditGraphicsStream {
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE> topology;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE> vs;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> targets;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC> input;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1> depth;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> root;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> raster;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> depthFormat;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, D3D12_VIEW_INSTANCING_DESC> views;
+};
+
+void TestPipelineStreamBoundaries()
+{
+	AuditGraphicsStream stream;
+	D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof(stream), &stream};
+	dx12stream::Layout full(&desc);
+	Require(full.complete && full.parsedBytes == sizeof(stream) &&
+		full.offsets[dx12stream::Root.type] == offsetof(AuditGraphicsStream, root) + offsetof(decltype(stream.root), value) &&
+		full.offsets[dx12stream::Topology.type] == offsetof(decltype(stream.topology), value),
+		"stream decoding follows native field and pair alignment");
+	--desc.SizeInBytes;
+	dx12stream::Layout truncated(&desc);
+	Require(!truncated.complete && truncated.parsedBytes == offsetof(AuditGraphicsStream, views),
+		"truncated trailing subobject has no payload");
+	desc.SizeInBytes = sizeof(stream);
+	stream.views.type = static_cast<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE>(0x7fff);
+	dx12stream::NativeDesc forwarded(&desc);
+	Require(!dx12stream::Layout(&desc).complete && forwarded.Get() == &desc,
+		"an unknown subobject is forwarded with its complete original bytes");
+	stream.views.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
+	Require(!dx12stream::Layout(&desc).complete, "a repeated type cannot yield a reconstruction");
+	desc.pPipelineStateSubobjectStream = reinterpret_cast<std::byte *>(&stream) + 1;
+	Require(!dx12stream::Layout(&desc).complete, "reject a misaligned stream before accessing any payload");
+}
+
+ComPtr<ID3D12PipelineState> CreateLayoutPipeline(ID3D12Device *device, ID3D12Device *wrapped,
+	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, LayoutPipelinePath path, StreamAuditFeatures features)
+{
+	ComPtr<ID3D12PipelineState> pipeline;
+	if (path == LayoutPipelinePath::Traditional) {
+		Check(wrapped->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+		return pipeline;
+	}
+	ComPtr<ID3D12RootSignature> root = desc.pRootSignature;
+	void *object = root.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12RootSignature), &object), "wrap stream root");
+	root.Attach(static_cast<ID3D12RootSignature *>(object));
+	Require(root.Get() != desc.pRootSignature, "stream carries a wrapped root");
+	AuditGraphicsStream stream;
+	stream.root.value = root.Get();
+	stream.topology.value = desc.PrimitiveTopologyType;
+	stream.vs.value = desc.VS;
+	stream.ps.value = desc.PS;
+	stream.raster.value = desc.RasterizerState;
+	stream.targets.value.NumRenderTargets = 1;
+	stream.targets.value.RTFormats[0] = desc.RTVFormats[0];
+	stream.depthFormat.value = DXGI_FORMAT_D24_UNORM_S8_UINT;
+	stream.depth.value.DepthEnable = TRUE;
+	stream.depth.value.StencilEnable = TRUE;
+	stream.depth.value.DepthBoundsTestEnable = features.depthBounds;
+	D3D12_VIEW_INSTANCE_LOCATION location{1, 0};
+	stream.views.value = {1, &location, D3D12_VIEW_INSTANCING_FLAG_NONE};
+	stream.depth.value.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+	stream.depth.value.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+	stream.depth.value.StencilReadMask = 0x35;
+	stream.depth.value.StencilWriteMask = 0x53;
+	stream.depth.value.FrontFace = stream.depth.value.BackFace = {D3D12_STENCIL_OP_KEEP,
+		D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_EQUAL};
+	std::vector<D3D12_INPUT_ELEMENT_DESC> elements(desc.InputLayout.pInputElementDescs,
+		desc.InputLayout.pInputElementDescs + desc.InputLayout.NumElements);
+	std::string color = "COLOR", pad = "PAD";
+	elements[0].SemanticName = color.c_str();
+	elements[1].SemanticName = pad.c_str();
+	stream.input.value = {elements.data(), static_cast<UINT>(elements.size())};
+	const size_t streamSize = features.viewInstancing ? sizeof(stream) : offsetof(AuditGraphicsStream, views);
+	const D3D12_PIPELINE_STATE_STREAM_DESC nativeDesc{streamSize, &stream};
+	ComPtr<ID3D12Device2> device2;
+	Check(wrapped->QueryInterface(IID_PPV_ARGS(&device2)));
+	if (path == LayoutPipelinePath::Stream) {
+		Check(device2->CreatePipelineState(&nativeDesc, IID_PPV_ARGS(&pipeline)));
+	} else {
+		ComPtr<ID3D12Device2> native;
+		Check(device->QueryInterface(IID_PPV_ARGS(&native)));
+		ComPtr<ID3D12PipelineLibrary1> library;
+		Check(device2->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&library)));
+		ComPtr<ID3D12PipelineState> source;
+		stream.root.value = desc.pRootSignature;
+		Check(native->CreatePipelineState(&nativeDesc, IID_PPV_ARGS(&source)));
+		Check(library->StorePipeline(L"game", source.Get()));
+		source.Reset();
+		stream.root.value = root.Get();
+		Check(library->LoadPipeline(L"game", &nativeDesc, IID_PPV_ARGS(&pipeline)));
+	}
+	Require(stream.root.value == root.Get(), "the device and library preserve caller-owned stream memory");
+	return pipeline;
+}
+
+void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath = LayoutPipelinePath::Traditional)
 {
 	using Bunny::MigotoCommandListParser;
 	for (const wchar_t *key : {L"vb32->elementoffset(color,0)", L"vb4294967296->elementoffset(color,0)",
@@ -3457,8 +3569,18 @@ void TestCallerInputLayout(ID3D12Device *device)
 	desc.pRootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
 	desc.InputLayout = {inputs, ARRAYSIZE(inputs)};
 	desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-	ComPtr<ID3D12PipelineState> pipeline;
-	Require(SUCCEEDED(wrapped->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline))), "create game input layout PSO");
+	const bool isStream = pipelinePath != LayoutPipelinePath::Traditional;
+	StreamAuditFeatures features;
+	if (isStream) {
+		D3D12_FEATURE_DATA_D3D12_OPTIONS2 depthOptions{};
+		D3D12_FEATURE_DATA_D3D12_OPTIONS3 viewOptions{};
+		features.depthBounds = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2,
+			&depthOptions, sizeof(depthOptions))) && depthOptions.DepthBoundsTestSupported;
+		features.viewInstancing = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3,
+			&viewOptions, sizeof(viewOptions))) && viewOptions.ViewInstancingTier != D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
+		printf("stream WARP depth_bounds=%d view_instancing=%d\n", features.depthBounds, features.viewInstancing);
+	}
+	auto pipeline = CreateLayoutPipeline(device, wrapped.Get(), desc, pipelinePath, features);
 	DX12PsoShaderInfo shaders{};
 	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pipeline.Get()), &shaders)
 		&& shaders.hasVS, "registered layout shader");
@@ -3473,6 +3595,7 @@ void TestCallerInputLayout(ID3D12Device *device)
 		ini << "[ShaderOverrideLayout]\nhash=" << std::hex << shaders.vs
 			<< "\nrun=CommandListLayout\n[ShaderOverrideLayoutPixel]\nhash=" << shaders.ps
 			<< "\n[CustomShaderLayoutPixel]\nscope=caller\nps=layout-caller.cso\ndraw=from_caller\n"
+			<< "[CustomShaderLayoutMask]\nscope=caller\nsample_mask=0\ndraw=from_caller\n"
 			<< "[CommandListLayout]\n" << body;
 		ini.close();
 		Require(DX12ModRuntimeLoad(path.c_str()), "load game layout override");
@@ -3496,7 +3619,7 @@ void TestCallerInputLayout(ID3D12Device *device)
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 22;
+	constexpr UINT width = 27;
 	tex.Width = width;
 	tex.Height = tex.DepthOrArraySize = tex.MipLevels = tex.SampleDesc.Count = 1;
 	tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -3509,6 +3632,20 @@ void TestCallerInputLayout(ID3D12Device *device)
 	Check(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&rtvHeap)));
 	auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
 	device->CreateRenderTargetView(target.Get(), nullptr, rtv);
+	ComPtr<ID3D12Resource> depthTarget;
+	ComPtr<ID3D12DescriptorHeap> depthHeap;
+	D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
+	if (isStream) {
+		auto depthTex = tex;
+		depthTex.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+		depthTex.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+		Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &depthTex,
+			D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&depthTarget)));
+		D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+		Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&depthHeap)));
+		dsv = depthHeap->GetCPUDescriptorHandleForHeapStart();
+		device->CreateDepthStencilView(depthTarget.Get(), nullptr, dsv);
+	}
 	List commands(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto *list = commands.list.Get();
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
@@ -3517,16 +3654,22 @@ void TestCallerInputLayout(ID3D12Device *device)
 		commands->SetGraphicsRootSignature(desc.pRootSignature);
 		commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		commands->IASetVertexBuffers(31, 1, &vb);
-		commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+		commands->OMSetRenderTargets(1, &rtv, FALSE, isStream ? &dsv : nullptr);
+		if (isStream)
+			commands->OMSetStencilRef(0x35);
 		const D3D12_VIEWPORT viewport{0,0,width,1,0,1};
-		commands->RSSetViewports(1, &viewport);
+		const D3D12_VIEWPORT viewports[]{viewport, viewport};
+		commands->RSSetViewports(features.viewInstancing ? 2 : 1, viewports);
 	};
 	bindGeometry(list);
 	const float black[4]{};
 	list->ClearRenderTargetView(rtv, black, 0, nullptr);
-	const auto selectPixel = [](ID3D12GraphicsCommandList *commands, LONG x) {
+	if (isStream)
+		list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.5f, 0xb5, 0, nullptr);
+	const auto selectPixel = [&](ID3D12GraphicsCommandList *commands, LONG x) {
 		const D3D12_RECT rect{x,0,x+1,1};
-		commands->RSSetScissorRects(1, &rect);
+		const D3D12_RECT rects[]{features.viewInstancing ? D3D12_RECT{} : rect, rect};
+		commands->RSSetScissorRects(features.viewInstancing ? 2 : 1, rects);
 	};
 	auto draw = [&](LONG x, int mode, double index) {
 		selectPixel(list, x);
@@ -3568,9 +3711,26 @@ void TestCallerInputLayout(ID3D12Device *device)
 	const auto psFile = writeFix(shaders.ps, "ps",
 		"float4 main(float4 p:SV_Position,float4 c:COLOR):SV_Target{return c.brga;}");
 	load("if $mode == 1\nvb31->elementoffset(color,0)=4\nelse\nvb31->elementoffset(color,0)=8\nendif\n"
-		"if $mode == 2\nhandling=skip\nrun=CustomShaderLayoutPixel\nendif\n");
+		"if $mode == 2\nhandling=skip\nrun=CustomShaderLayoutPixel\nendif\n"
+		"if $mode == 3\nhandling=skip\nrun=CustomShaderLayoutMask\nendif\n");
 	list->SetPipelineState(pipeline.Get());
 	draw(9, 0, 0);
+	if (isStream)
+		list->OMSetStencilRef(0);
+	draw(22, 0, 0);
+	if (isStream)
+		list->OMSetStencilRef(0x35);
+	ComPtr<ID3D12GraphicsCommandList1> depthList;
+	if (features.depthBounds) {
+		Check(list->QueryInterface(IID_PPV_ARGS(&depthList)));
+		depthList->OMSetDepthBounds(0.75f, 1.f);
+	}
+	draw(23, 0, 0);
+	if (depthList)
+		depthList->OMSetDepthBounds(0.f, 1.f);
+	draw(24, 0, 0);
+	draw(25, 3, 0);
+	nativeDraw(26);
 	nativeDraw(10);
 	draw(20, 2, 0);
 	nativeDraw(21);
@@ -3584,8 +3744,7 @@ void TestCallerInputLayout(ID3D12Device *device)
 	nativeDraw(14);
 
 	desc.RasterizerState.FrontCounterClockwise = TRUE;
-	ComPtr<ID3D12PipelineState> createdWithFixes;
-	Check(wrapped->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&createdWithFixes)));
+	auto createdWithFixes = CreateLayoutPipeline(device, wrapped.Get(), desc, pipelinePath, features);
 	DX12PsoShaderInfo original{};
 	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(createdWithFixes.Get()), &original)
 		&& original.vs == shaders.vs && original.ps == shaders.ps, "a PSO created with fixes keeps both game identities");
@@ -3660,7 +3819,8 @@ void TestCallerInputLayout(ID3D12Device *device)
 	readback->Unmap(0, &written);
 	const std::array<UINT, width> expected{green, red, red, red, red, blue, red, blue, red,
 		0x800000ff, 0x8000ff00, 0x80ff0000, 0x80ff0000, 0x80ff00ff, 0x80ffff00,
-		0x80ff00ff, 0x80ff00ff, 0x80ff00ff, blue, red, 0x80ff0000, 0x8000ff00};
+		0x80ff00ff, 0x80ff00ff, 0x80ff00ff, blue, red, 0x80ff0000, 0x8000ff00,
+		isStream ? 0u : 0x800000ffu, features.depthBounds ? 0u : 0x800000ffu, 0x800000ff, 0, 0x8000ff00};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);
@@ -5103,13 +5263,17 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	DX12PsoShaderInfo fixedInfo{};
 	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(withFix.Get()), &fixedInfo)
 		&& fixedInfo.cs == directInfo.cs, "compute PSO creation retains the game shader hash");
+	ComPtr<ID3D12Device2> wrapped2;
+	Check(wrapped.As(&wrapped2));
+	ComPtr<ID3D12PipelineState> createdStream;
+	Check(wrapped2->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&createdStream)));
 	List commands(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, withFix.Get());
 	auto *list = commands.list.Get();
 	auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
 	ComPtr<ID3D12QueryHeap> queries;
-	D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 2};
+	D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 6};
 	Check(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)));
-	const auto results = Buffer(device, D3D12_HEAP_TYPE_READBACK, 2 * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
+	const auto results = Buffer(device, D3D12_HEAP_TYPE_READBACK, 6 * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
 	list->SetComputeRootSignature(root.Get());
 	const auto dispatch = [&](UINT index) {
 		nativeList->BeginQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, index);
@@ -5117,11 +5281,19 @@ void TestCachedComputePipeline(ID3D12Device *device)
 		nativeList->EndQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, index);
 	};
 	dispatch(0);
+	list->SetPipelineState(createdStream.Get());
+	dispatch(1);
+	list->SetPipelineState(streamed.Get());
+	dispatch(2);
 	std::filesystem::remove(dump);
 	Require(DX12ModRuntimeLoad(config.c_str()), "reload after removing compute replacement");
+	list->SetPipelineState(streamed.Get());
+	dispatch(3);
+	list->SetPipelineState(createdStream.Get());
+	dispatch(4);
 	list->SetPipelineState(withFix.Get());
-	dispatch(1);
-	nativeList->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 2, results.Get(), 0);
+	dispatch(5);
+	nativeList->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 6, results.Get(), 0);
 	Check(list->Close());
 	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ID3D12CommandList *batch[]{lateList, nativeList};
@@ -5132,10 +5304,19 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	void *mapped = nullptr;
 	Check(results->Map(0, nullptr, &mapped));
 	const auto *stats = static_cast<const D3D12_QUERY_DATA_PIPELINE_STATISTICS *>(mapped);
-	const bool countsMatch = stats[0].CSInvocations == 32 && stats[1].CSInvocations == 64;
+	bool countsMatch = true;
+	for (size_t index = 0; index < 6; ++index)
+		countsMatch &= stats[index].CSInvocations == (index < 3 ? 32 : 64);
 	D3D12_RANGE written{};
 	results->Unmap(0, &written);
-	Require(countsMatch, "initial compute replacement and same-PSO rebind execute 32 then 64 shader invocations");
+	Require(countsMatch, "traditional, streamed and cached compute pipelines each execute 32 then 64 shader invocations");
+	auto *knownPipeline = DX12WrapperRuntimeUtils::UnwrapPipelineState(streamed.Get());
+	Require(gPsoRecords.contains(knownPipeline), "a complete compute stream has a creation record");
+	auto unknown = stream;
+	unknown.shaderType = static_cast<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE>(0x7000);
+	const D3D12_PIPELINE_STATE_STREAM_DESC newer{sizeof(unknown), &unknown};
+	dx12stream::RecordModPipeline(knownPipeline, newer);
+	Require(!gPsoRecords.contains(knownPipeline), "opaque native identity cannot reuse an old reconstruction");
 	std::filesystem::remove(fixes);
 	std::filesystem::remove(config);
 	std::filesystem::remove(fixture);
@@ -5950,6 +6131,13 @@ int main(int argc, char **argv)
 			TestRecordedSkinFixture(device.Get(), std::filesystem::absolute(argv[2]));
 			DX12DiagLog::Close();
 			puts("PASS DX12 recorded skin fixture");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && (!strcmp(argv[1], "--graphics-stream") || !strcmp(argv[1], "--library-graphics-stream"))) {
+			TestPipelineStreamBoundaries();
+			TestCallerInputLayout(device.Get(), !strcmp(argv[1], "--graphics-stream") ?
+				LayoutPipelinePath::Stream : LayoutPipelinePath::Library);
+			puts("PASS DX12 pipeline stream layout and shader replay");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--ordered-graphics-srv")) {

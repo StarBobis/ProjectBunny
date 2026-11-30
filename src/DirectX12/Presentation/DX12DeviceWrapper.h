@@ -1213,16 +1213,18 @@ class DeviceWrapper
 			}
 			if (FAILED(hr))
 				return hr;
+			dx12stream::NativeDesc stream(pDesc);
 			{
 				DX12_PROF_CREATE_SCOPE(PsoStreamWrapper, Original);
-				hr = device2->CreatePipelineState(pDesc, riid, ppPipelineState);
+				hr = device2->CreatePipelineState(stream.Get(), riid, ppPipelineState);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(PsoStreamWrapper, Record);
-				if (SUCCEEDED(hr) && pDesc)
-					DX12RecordPipelineStateStream(
-						ppPipelineState ? static_cast<ID3D12PipelineState*>(*ppPipelineState) : nullptr,
-						pDesc);
+				if (SUCCEEDED(hr) && ppPipelineState && *ppPipelineState) {
+					Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+					if (SUCCEEDED(static_cast<IUnknown *>(*ppPipelineState)->QueryInterface(IID_PPV_ARGS(&pipeline))))
+						DX12RecordPipelineStateStream(pipeline.Get(), stream.Get());
+				}
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(PsoStreamWrapper, Wrap);

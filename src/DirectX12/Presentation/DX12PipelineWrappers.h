@@ -992,9 +992,10 @@ namespace DX12WrapperDetail
 			HRESULT hr = QueryLibrary1(&library1);
 			if (FAILED(hr))
 				return hr;
-			hr = library1->LoadPipeline(pName, pDesc, riid, ppPipelineState);
+			dx12stream::NativeDesc stream(pDesc);
+			hr = library1->LoadPipeline(pName, stream.Get(), riid, ppPipelineState);
 			if (SUCCEEDED(hr))
-				FinishLoad(riid, ppPipelineState, pDesc);
+				FinishLoad(riid, ppPipelineState, stream.Get());
 			library1->Release();
 			return hr;
 		}
