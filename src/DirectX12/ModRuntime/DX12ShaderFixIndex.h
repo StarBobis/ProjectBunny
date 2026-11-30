@@ -16,6 +16,7 @@ struct DX12ShaderFixIndex {
 	std::array<std::unordered_set<UINT64>, compute + 1> hashes;
 	int includeMode = 0;
 	bool cacheShaders = false;
+	bool assembleSignatureComments = false;
 	std::error_code scanError;
 
 	static const wchar_t *StageName(size_t stage)
@@ -28,7 +29,7 @@ struct DX12ShaderFixIndex {
 		if (name.size() < 23 || name[16] != L'-')
 			return;
 		const auto *suffix = name.c_str() + 19;
-		if (_wcsicmp(suffix, L"_replace.txt") && std::none_of(std::begin(migoto::ShaderBinarySuffixes), std::end(migoto::ShaderBinarySuffixes),
+		if (_wcsicmp(suffix, L".txt") && _wcsicmp(suffix, L"_replace.txt") && std::none_of(std::begin(migoto::ShaderBinarySuffixes), std::end(migoto::ShaderBinarySuffixes),
 			[suffix](const wchar_t *candidate) { return !_wcsicmp(suffix, candidate); }))
 			return;
 		if (std::wcsspn(name.c_str(), L"0123456789abcdefABCDEF") != 16)

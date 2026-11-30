@@ -2065,7 +2065,7 @@ static bool CreateGraphicsReplacement(const DX12StoredPso &record, const Pipelin
 		auto &shader = replacement.shaders[i];
 		if (!DX12ReadShaderFix(files.graphics[i], files.options, desc.*DX12GraphicsShaderFields[i].bytecode, shader))
 			return false;
-		changed |= bool(shader);
+		changed |= shader && !shader->bytes.empty();
 	}
 	if (!changed)
 		return true;
@@ -2234,7 +2234,7 @@ static bool CreateComputeReplacement(const DX12StoredPso &record, const Pipeline
 	auto desc = record.computeDesc;
 	auto &shader = replacement.shaders[DX12ShaderFixIndex::compute];
 	const bool read = DX12ReadShaderFix(files.compute, files.options, desc.CS, shader);
-	if (!shader)
+	if (!shader || shader->bytes.empty())
 		return read;
 	desc.CS = {shader->bytes.data(), shader->bytes.size()};
 	desc.CachedPSO = {};
@@ -2267,7 +2267,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	}
 	const bool graphics = source.kind == DX12PsoKind::Graphics;
 	PipelineShaderFixes files;
-	files.options = {gShaderFixIndex.cacheShaders, gShaderFixIndex.includeMode, generation};
+	files.options = {gShaderFixIndex.cacheShaders, gShaderFixIndex.assembleSignatureComments, gShaderFixIndex.includeMode, generation};
 	bool candidate = false;
 	if (graphics) {
 		for (size_t i = 0; i < files.graphics.size(); ++i) {
@@ -2287,6 +2287,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	ReleaseSRWLockShared(&gModLock);
 
 	std::shared_ptr<DX12BinaryPipeline> created;
+	std::unique_ptr<DX12FixedShaderStages> originalStages;
 	if (candidate) {
 		created = std::make_shared<DX12BinaryPipeline>();
 		created->generation = generation;
@@ -2297,16 +2298,19 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 				*retryBinding = true;
 			return {};
 		}
-		if (!created->pipeline)
+		if (!created->pipeline) {
+			if (std::any_of(created->shaders.begin(), created->shaders.end(), [](const auto &stage) { return bool(stage); }))
+				originalStages = std::make_unique<DX12FixedShaderStages>(std::move(created->shaders));
 			created.reset();
+		}
 	}
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	const auto current = gPsoRecords.find(pipelineState);
 	std::shared_ptr<const DX12BinaryPipeline> result;
 	if (current != gPsoRecords.end() && generation == gReloadGeneration) {
 		auto &target = current->second;
-		if (!target.replacement) {
-			target.previousShaders.reset();
+		if (!target.replacement && target.replacementNoopGeneration != generation) {
+			target.previousShaders = std::move(originalStages);
 			if (created) {
 				target.replacement = std::move(created);
 				target.replacementNoopGeneration = 0;

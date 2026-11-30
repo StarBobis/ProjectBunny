@@ -309,7 +309,7 @@ struct special_purpose_register
 	// may interact with this, but this is at least passing all test cases.
 	unsigned comps_enum;
 
-	char *name;
+	const char *name;
 };
 
 static struct special_purpose_register special_purpose_registers[] = {
@@ -3303,47 +3303,35 @@ vector<byte_t> assembler(vector<char> *asmFile, vector<byte_t> origBytecode,
 {
 	if (asmFile->empty())
 		throw AssemblerParseError("", "Missing shader model declaration");
-	byte_t fourcc[4];
-	DWORD fHash[4];
-	DWORD one;
-	DWORD fSize;
-	DWORD numChunks;
-	vector<DWORD> chunkOffsets;
-
-	// TODO: Add robust error checking here (origBytecode is at least as large as
-	// the header, etc). I've added a check for numChunks < 1 as that
-	// would lead to codeByteStart being used uninitialised
-	byte_t* pPosition = origBytecode.data();
-	std::memcpy(fourcc, pPosition, 4);
-	pPosition += 4;
-	std::memcpy(fHash, pPosition, 16);
-	pPosition += 16;
-	one = *(DWORD*)pPosition;
-	pPosition += 4;
-	fSize = *(DWORD*)pPosition;
-	pPosition += 4;
-	numChunks = *(DWORD*)pPosition;
-	if (numChunks < 1)
-		throw std::invalid_argument("assembler: Bad shader binary");
-	pPosition += 4;
-	chunkOffsets.resize(numChunks);
-	std::memcpy(chunkOffsets.data(), pPosition, 4 * numChunks);
-
-	char* asmBuffer;
-	size_t asmSize;
-	asmBuffer = asmFile->data();
-	asmSize = asmFile->size();
-	byte_t* codeByteStart;
-	int codeChunk = 0;
-	for (DWORD i = 1; i <= numChunks; i++) {
-		codeChunk = numChunks - i;
-		codeByteStart = origBytecode.data() + chunkOffsets[numChunks - i];
-		if (memcmp(codeByteStart, "SHEX", 4) == 0 || memcmp(codeByteStart, "SHDR", 4) == 0)
-			break;
+	// The signature parser also supplies valid containers with an empty code chunk.
+	if (origBytecode.size() < 32 || origBytecode.size() > MAXDWORD || memcmp(origBytecode.data(), "DXBC", 4))
+		throw std::invalid_argument("assembler: Invalid DXBC header");
+	const auto readWord = [&](size_t offset) {
+		DWORD value;
+		memcpy(&value, origBytecode.data() + offset, sizeof(value));
+		return value;
+	};
+	const DWORD numChunks = readWord(28);
+	if (numChunks > (origBytecode.size() - 32) / sizeof(DWORD))
+		throw std::invalid_argument("assembler: Invalid DXBC chunk table");
+	const size_t tableEnd = 32 + size_t(numChunks) * sizeof(DWORD);
+	DWORD codeOffset = 0, codeSize = 0;
+	for (DWORD i = 0; i < numChunks; ++i) {
+		const DWORD offset = readWord(32 + size_t(i) * sizeof(DWORD));
+		if (offset < tableEnd || offset > origBytecode.size() - 8)
+			throw std::invalid_argument("assembler: Invalid DXBC chunk offset");
+		const DWORD size = readWord(size_t(offset) + 4);
+		if (size > origBytecode.size() - offset - 8)
+			throw std::invalid_argument("assembler: Invalid DXBC chunk size");
+		const auto tag = origBytecode.data() + offset;
+		if (!memcmp(tag, "SHDR", 4) || !memcmp(tag, "SHEX", 4)) {
+			codeOffset = offset;
+			codeSize = size;
+		}
 	}
-	// FIXME: If neither SHEX or SHDR was found in the shader, codeByteStart will be garbage
-	vector<string> lines = stringToLines(asmBuffer, asmSize);
-	DWORD* codeStart = (DWORD*)(codeByteStart + 8);
+	if (!codeOffset)
+		throw std::invalid_argument("assembler: Missing DXBC shader code chunk");
+	vector<string> lines = stringToLines(asmFile->data(), asmFile->size());
 	bool codeStarted = false;
 	bool multiLine = false;
 	string s2;
@@ -3402,20 +3390,19 @@ vector<byte_t> assembler(vector<char> *asmFile, vector<byte_t> origBytecode,
 	}
 	if (o.size() < 2)
 		throw AssemblerParseError("", "Missing shader model declaration");
-	codeStart = (DWORD*)(codeByteStart); // Endian bug, not that we care
-	auto it = origBytecode.begin() + chunkOffsets[codeChunk] + 8;
-	size_t codeSize = codeStart[1];
-	origBytecode.erase(it, it + codeSize);
-	size_t newCodeSize = 4 * o.size();
-	codeStart[1] = (DWORD)newCodeSize;
-	vector<byte_t> newCode(newCodeSize);
-	o[1] = (DWORD)o.size();
-	memcpy(newCode.data(), o.data(), newCodeSize);
-	it = origBytecode.begin() + chunkOffsets[codeChunk] + 8;
-	origBytecode.insert(it, newCode.begin(), newCode.end());
+	if (o.size() > (MAXDWORD - (origBytecode.size() - codeSize)) / sizeof(DWORD))
+		throw std::length_error("assembler: DXBC exceeds the container size limit");
+	const DWORD newCodeSize = static_cast<DWORD>(o.size() * sizeof(DWORD));
+	o[1] = static_cast<DWORD>(o.size());
+	const size_t start = size_t(codeOffset) + 8;
+	auto first = origBytecode.erase(origBytecode.begin() + start, origBytecode.begin() + start + codeSize);
+	const auto *code = reinterpret_cast<const byte_t *>(o.data());
+	origBytecode.insert(first, code, code + newCodeSize);
+	memcpy(origBytecode.data() + codeOffset + 4, &newCodeSize, sizeof(newCodeSize));
 	DWORD* dwordBuffer = (DWORD*)origBytecode.data();
-	for (DWORD i = codeChunk + 1; i < numChunks; i++) {
-		dwordBuffer[8 + i] += (DWORD)(newCodeSize - codeSize);
+	for (DWORD i = 0; i < numChunks; ++i) {
+		if (dwordBuffer[8 + i] > codeOffset)
+			dwordBuffer[8 + i] += newCodeSize - codeSize;
 	}
 	dwordBuffer[6] = (DWORD)origBytecode.size();
 	vector<DWORD> hash = ComputeHash((byte_t const*)origBytecode.data() + 20, (DWORD)origBytecode.size() - 20);

@@ -267,6 +267,11 @@ void exercise_shader_header_files(const std::filesystem::path& root)
     ComPtr<ID3DBlob> original,errors;
     require_batch(SUCCEEDED(native_compile_audit(original_source,sizeof(original_source)-1,nullptr,nullptr,nullptr,"main","ps_5_0",0,0,&original,&errors)),
         "F171: actual original shader for replacement header paths");
+    constexpr char privateData[] = "game metadata after the code chunk";
+    ComPtr<ID3DBlob> tagged;
+    require_batch(SUCCEEDED(D3DSetBlobPart(original->GetBufferPointer(), original->GetBufferSize(), D3D_BLOB_PRIVATE_DATA,
+        0, privateData, sizeof(privateData), &tagged)), "F171: append a real private DXBC chunk");
+    original = std::move(tagged);
     const auto hash=fnv_64_buf(original->GetBufferPointer(),original->GetBufferSize());
     wchar_t filename[64]{}; swprintf_s(filename,L"%016llx-ps_replace.txt",hash);
     const auto path=root/L"fixes"/filename;
@@ -312,6 +317,9 @@ void exercise_shader_header_files(const std::filesystem::path& root)
     ComPtr<ID3DBlob> assembly;
     require_batch(SUCCEEDED(D3DDisassemble(original->GetBufferPointer(),original->GetBufferSize(),0,nullptr,&assembly)),"F171: actual native assembly fixture");
     std::string text(static_cast<const char*>(assembly->GetBufferPointer()));
+    const auto lastInstruction = text.find("\nret");
+    require_batch(lastInstruction != std::string::npos, "F171: locate the return in the original disassembly");
+    text.insert(lastInstruction, "\nnop");
     text=std::string("// ")+static_cast<char>(0xff)+"\n"+text;
     wchar_t asm_name[64]{}; swprintf_s(asm_name,L"%016llx-ps.txt",hash);
     write(root/L"fixes"/asm_name,text);
@@ -320,6 +328,11 @@ void exercise_shader_header_files(const std::filesystem::path& root)
     std::unique_ptr<char[]> owned(assembled); ComPtr<ID3D11PixelShader> accepted;
     require_batch(loaded && header.empty() && assembled && SUCCEEDED(device.native->CreatePixelShader(assembled,assembled_size,nullptr,&accepted)),
         "F171: an invalid optional ASM comment header cannot discard a successful assembly");
+    ComPtr<ID3DBlob> preserved;
+    require_batch(assembled_size == original->GetBufferSize() + sizeof(DWORD) &&
+        SUCCEEDED(D3DGetBlobPart(assembled, assembled_size, D3D_BLOB_PRIVATE_DATA, 0, &preserved)) &&
+        preserved->GetBufferSize() == sizeof(privateData) && !memcmp(preserved->GetBufferPointer(), privateData, sizeof(privateData)),
+        "F171: growing the code chunk preserves the game metadata at its relocated offset");
     for(const auto fault:{HeaderInputFault::ReadFailure,HeaderInputFault::ShortRead,HeaderInputFault::TimestampFailure}) {
         char* result=nullptr; SIZE_T size=0; std::string result_model; FILETIME stamp{}; std::wstring result_header;
         bool succeeded=false;

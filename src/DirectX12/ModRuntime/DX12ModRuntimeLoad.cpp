@@ -1441,6 +1441,8 @@ bool DX12ModRuntimeLoad(
 	std::wstring option;
 	if (iniLoad.document.GetString(L"Rendering", L"cache_shaders", &option))
 		shaderFixes.cacheShaders = Vm::ReadEarlyIniBoolean(option).value_or(false);
+	if (iniLoad.document.GetString(L"Rendering", L"assemble_signature_comments", &option))
+		shaderFixes.assembleSignatureComments = Vm::ReadEarlyIniBoolean(option).value_or(false);
 	if (iniLoad.document.GetString(L"Rendering", L"recursive_include", &option)) {
 		bool alias = false;
 		const auto lower = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(option));

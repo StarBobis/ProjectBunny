@@ -406,6 +406,23 @@ def run(client, target, work):
             base64.b64decode(call("shader", name=cached.name)["bytes_base64"]) == cached.read_bytes(), cached)
     fix.unlink()
     cached.unlink()
+
+    # Edit the actual F9 disassembly and exercise the DXBC assembler through the proxy.
+    asm = (fixes / cs_dump).with_suffix(".txt")
+    listing = asm.with_suffix(".asm.txt").read_text(encoding="ascii").rstrip("\0").splitlines()
+    stores = [i for i, line in enumerate(listing) if line.lstrip().startswith("store_raw ")]
+    require(len(stores) == 1, listing)
+    store = listing[stores[0]].split(",", 2)
+    require(len(store) == 3, store)
+    listing[stores[0]] = ",".join(store[:2]) + ", l(9, 8, 7, 6)"
+    asm.write_text("\n".join(listing) + "\n", encoding="ascii")
+    call("reload")
+    assembled = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(assembled, "after") == struct.pack("<4I", 9, 8, 7, 6) * 3, assembled)
+    asm_cache = asm.with_suffix(".bin")
+    require(asm.stat().st_mtime_ns == asm_cache.stat().st_mtime_ns, asm_cache)
+    asm.unlink()
+    asm_cache.unlink()
     call("reload")
     restored = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
     require(captured_bytes(restored, "after") == expected, restored)
@@ -448,6 +465,7 @@ def run(client, target, work):
     report = {"status": "passed", "trace_events": trace["events"], "captured_resource_bytes": len(decoded),
               "shader_files": len(shaders), "dhash": hash_job["dhash"],
               "dispatch_before_bytes": surrounding["before_bytes"], "dispatch_after_bytes": surrounding["after_bytes"],
+              "asm_fix_readback_bytes": assembled["after_bytes"],
               "shader_fix_readback_bytes": compiled["after_bytes"], "restored_shader_bytes": restored["after_bytes"],
               "standalone_bytes": standalone["after_bytes"], "exit_code": exited["sessions"][0]["exit_code"],
               "dump_captured_ranges": ranges["total"], "dump_stack_bytes": stack["bytes"]}

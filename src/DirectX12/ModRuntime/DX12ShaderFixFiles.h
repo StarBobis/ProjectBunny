@@ -12,6 +12,7 @@ struct DX12ShaderFixFile {
 
 struct DX12ShaderFixOptions {
 	bool cacheShaders;
+	bool assembleSignatureComments;
 	int includeMode;
 	UINT64 generation;
 };

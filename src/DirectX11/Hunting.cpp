@@ -482,15 +482,14 @@ static bool RegenerateShader(wchar_t *shaderFixPath, wchar_t *fileName, const ch
 		LogInfo("    Reload source code loaded. Size = %d\n", srcDataSize);
 		LogInfo("    assembling replacement ASM code with shader model %s\n", shaderModel);
 
-		// We need original byte code unchanged, so make a copy.
-		vector<byte_t> byteCode(origByteCode->GetBufferSize());
-		memcpy(byteCode.data(), origByteCode->GetBufferPointer(), origByteCode->GetBufferSize());
+		vector<byte_t> byteCode;
 
 		try
 		{
 			// Treat parse errors on shader reload as fatal since there should
 			// be a shaderhacker at the keyboard ready to fix their bugs.
-			byteCode = AssembleFluganWithOptionalSignatureParsing(&srcData, G->assemble_signature_comments, &byteCode);
+			byteCode = AssembleFluganWithOptionalSignatureParsing(&srcData, G->assemble_signature_comments,
+				origByteCode->GetBufferPointer(), origByteCode->GetBufferSize());
 		}
 		catch (const exception &e)
 		{

@@ -21,6 +21,7 @@ inline constexpr std::array DX12GraphicsShaderFields{
 
 struct DX12FixedShader {
 	UINT64 hash;
+	// An accepted file identical to the game stage needs reload history but no bytecode copy.
 	std::vector<unsigned char> bytes;
 };
 
@@ -35,7 +36,7 @@ struct DX12BinaryPipeline {
 	void ApplyGraphicsShaders(D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) const
 	{
 		for (size_t i = 0; i < DX12GraphicsShaderFields.size(); ++i) {
-			if (const auto &shader = shaders[i])
+			if (const auto &shader = shaders[i]; shader && !shader->bytes.empty())
 				desc.*DX12GraphicsShaderFields[i].bytecode = {shader->bytes.data(), shader->bytes.size()};
 		}
 	}

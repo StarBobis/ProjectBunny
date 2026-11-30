@@ -3687,7 +3687,9 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 62;
+	constexpr UINT width = 73;
+	constexpr UINT readbackPitch = (width * sizeof(UINT) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
+		/ D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 	tex.Width = width;
 	tex.Height = tex.DepthOrArraySize = tex.MipLevels = tex.SampleDesc.Count = 1;
 	tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -4044,16 +4046,80 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	std::filesystem::remove(sourcePath);
 	reloadFiles();
 	drawPatch(61);
+
+	const auto asmPath = std::filesystem::path(psStem + L".txt");
+	constexpr char constantBlue[] = "float4 main():SV_Target{return float4(0,0,1,1);}";
+	ComPtr<ID3DBlob> blueCode, blueListing;
+	Check(D3DCompile(constantBlue, sizeof(constantBlue)-1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &blueCode, nullptr));
+	Check(D3DDisassemble(blueCode->GetBufferPointer(), blueCode->GetBufferSize(), 0, nullptr, &blueListing));
+	const auto listing = static_cast<const char *>(blueListing->GetBufferPointer());
+	const auto checkCachedSignature = [&](ID3DBlob *reference) {
+		Require(ReadFileBytes(psFile.c_str(), &cachedBytes), "read assembled plain .bin cache");
+		ComPtr<ID3DBlob> originalSignature, cachedSignature;
+		Check(D3DGetInputSignatureBlob(reference->GetBufferPointer(), reference->GetBufferSize(), &originalSignature));
+		Check(D3DGetInputSignatureBlob(cachedBytes.data(), cachedBytes.size(), &cachedSignature));
+		Require(originalSignature->GetBufferSize() == cachedSignature->GetBufferSize() &&
+			!memcmp(originalSignature->GetBufferPointer(), cachedSignature->GetBufferPointer(), originalSignature->GetBufferSize()),
+			"assembler takes its input signature from the configured source");
+	};
+	std::ofstream(path) << "[Rendering]\ncache_shaders=true\n";
+	std::ofstream(asmPath) << listing;
+	reloadFiles();
+	drawPatch(62);
+	Require(std::filesystem::exists(psFile) && std::filesystem::last_write_time(psFile) == std::filesystem::last_write_time(asmPath),
+		"DXBC assembly creates a timestamped plain binary");
+	checkCachedSignature(ps.Get());
+	std::filesystem::remove(psFile);
+	std::ofstream(path) << "[Rendering]\ncache_shaders=true\nassemble_signature_comments=true\n";
+	reloadFiles();
+	drawPatch(63);
+	checkCachedSignature(blueCode.Get());
+	std::filesystem::remove(psFile);
+	std::ofstream(sourcePath) << "float4 main():SV_Target{return float4(0,1,0,1);}";
+	reloadFiles();
+	drawPatch(64); // HLSL precedes ASM when no binary is current.
+	std::filesystem::remove(cached);
+	std::ofstream(sourcePath) << "#error fall through to the other text candidate";
+	reloadFiles();
+	drawPatch(65);
+	std::filesystem::remove(sourcePath);
+	std::filesystem::remove(psFile);
+	ComPtr<ID3DBlob> gameListing;
+	Check(D3DDisassemble(ps->GetBufferPointer(), ps->GetBufferSize(), 0, nullptr, &gameListing));
+	std::ofstream(asmPath) << static_cast<const char *>(gameListing->GetBufferPointer()) << "\nunknown_instruction\n";
+	reloadFiles();
+	drawPatch(66); // A line error on a live stage retains the successful replacement.
+	Require(!std::filesystem::exists(psFile), "a listing with a parse error never populates the cache");
+	std::filesystem::remove(asmPath);
+	reloadFiles();
+	drawPatch(67);
+	std::ofstream(asmPath) << listing << "\nunknown_instruction\n";
+	reloadFiles();
+	drawPatch(68); // DX11 permits individually invalid lines on a first assembly.
+	Require(!std::filesystem::exists(psFile), "partial first assembly runs without caching");
+	std::filesystem::remove(asmPath);
+	reloadFiles();
+	drawPatch(69);
+	std::ofstream(psFile, std::ios::binary).write(static_cast<const char *>(ps->GetBufferPointer()), ps->GetBufferSize());
+	reloadFiles();
+	drawPatch(70); // Exact game binary is an accepted fix without a derived PSO.
+	std::filesystem::remove(psFile);
+	std::ofstream(asmPath) << listing << "\nunknown_instruction\n";
+	reloadFiles();
+	drawPatch(71); // Its live edit must remain strict even though the last code was identical.
+	std::filesystem::remove(asmPath);
+	reloadFiles();
+	drawPatch(72);
 	std::filesystem::remove(path);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto *copyList = copy.list.Get();
-	auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK);
+	auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, readbackPitch);
 	D3D12_RESOURCE_BARRIER barrier{};
 	barrier.Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
 	copyList->ResourceBarrier(1, &barrier);
 	D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-	dst.PlacedFootprint.Footprint = {tex.Format, width, 1, 1, 256};
+	dst.PlacedFootprint.Footprint = {tex.Format, width, 1, 1, readbackPitch};
 	D3D12_TEXTURE_COPY_LOCATION src{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
 	copyList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
 	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
@@ -4096,8 +4162,9 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		isStream ? 0u : 0x800000ffu, features.depthBounds ? 0u : 0x800000ffu, 0x800000ff, 0, 0x8000ff00,
 		red, 0xff00ffff, 0xffff00ff, 0x800000ff, 0x80ffffff, 0x80ffff00,
 		red, 0x80ffffff, 0, 0, 0, red, red,
-		0x800000ff, red, 0x800000ff, 0x800000ff, red, 0x800000ff, red, 0x800000ff, red, 0x800000ff, red,
-		green, blue, blue, blue, green, green, 0x800000ff, red, red, green, red};
+		0x800000ff, red, 0x800000ff, 0x800000ff, red, 0x800000ff, 0x800000ff, 0x800000ff, red, 0x800000ff, red,
+		green, blue, blue, blue, green, green, 0x800000ff, red, red, green, red,
+		blue, blue, green, blue, blue, red, blue, red, red, red, red};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);
@@ -5723,7 +5790,7 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	auto *list = commands.list.Get();
 	auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
 	ComPtr<ID3D12QueryHeap> queries;
-	constexpr UINT64 expected[]{32, 32, 32, 64, 64, 64, 64, 8, 16, 7, 7};
+	constexpr UINT64 expected[]{32, 32, 32, 64, 64, 64, 64, 8, 16, 7, 7, 13, 16, 64};
 	D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, ARRAYSIZE(expected)};
 	Check(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)));
 	const auto results = Buffer(device, D3D12_HEAP_TYPE_READBACK, ARRAYSIZE(expected) * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
@@ -5793,6 +5860,25 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	dispatch(10);
 	Require(!std::filesystem::exists(dxilBinary), "DXC include error leaves no cache");
 	std::filesystem::remove(dxilText);
+	const auto csAsm = std::filesystem::path((fixes / dump.stem()).wstring() + L".txt");
+	const auto sm6Asm = fixes / (std::wstring(dxilName, 19) + L".txt");
+	constexpr char computeListing[] = "cs_5_0\ndcl_thread_group 13, 1, 1\nret\n";
+	std::ofstream(csAsm) << computeListing;
+	std::ofstream(sm6Asm) << computeListing;
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	list->SetPipelineState(withFix.Get());
+	dispatch(11);
+	ComPtr<ID3D12PipelineState> cleanDxil;
+	Check(wrapped->CreateComputePipelineState(&dxilDesc, IID_PPV_ARGS(&cleanDxil)));
+	list->SetPipelineState(cleanDxil.Get());
+	dispatch(12); // Never feed a DXIL game container to the DXBC assembler.
+	Require(!std::filesystem::exists(fixes / (std::wstring(dxilName, 19) + L".bin")), "rejected DXIL assembly leaves no cache");
+	std::filesystem::remove(csAsm);
+	std::filesystem::remove(dump);
+	std::filesystem::remove(sm6Asm);
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	list->SetPipelineState(withFix.Get());
+	dispatch(13);
 	std::filesystem::remove(dxilGameFile);
 	nativeList->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, ARRAYSIZE(expected), results.Get(), 0);
 	Check(list->Close());

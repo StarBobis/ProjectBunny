@@ -809,14 +809,12 @@ static bool ReplaceASMShader(__in UINT64 hash, const wchar_t *pShaderType, const
 			pTimeStamp = ftWrite;
 			pHeaderLine = ReadShaderHeaderLine(asmTextBytes.data(), readSize);
 
-			vector<byte_t> byteCode(pBytecodeLength);
-			memcpy(byteCode.data(), pShaderBytecode, pBytecodeLength);
-
 			// Re-assemble the ASM text back to binary
 			try
 			{
 				vector<AssemblerParseError> parse_errors;
-				byteCode = AssembleFluganWithOptionalSignatureParsing(&asmTextBytes, G->assemble_signature_comments, &byteCode, &parse_errors);
+				auto byteCode = AssembleFluganWithOptionalSignatureParsing(&asmTextBytes, G->assemble_signature_comments,
+					pShaderBytecode, pBytecodeLength, &parse_errors);
 
 				// Assuming the re-assembly worked, let's make it the active shader code.
 				pCodeSize = byteCode.size();

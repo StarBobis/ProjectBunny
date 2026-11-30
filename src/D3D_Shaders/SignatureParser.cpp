@@ -1,6 +1,18 @@
 #include "stdafx.h"
 
+#if MIGOTO_DX == 12
+#include "DirectX12/Core/Diag/DX12Diag.h"
+#define LogInfo DX12_LOG_TEXT
+#define LogInfoNoNL DX12_LOG_TEXT
+#define LogDebug(...) do { if (DX12_TIMING_BUILD && DX12DiagLog::DebugEnabled()) DX12_LOG_TEXT(__VA_ARGS__); } while (0)
+static bool SignatureDebugEnabled() { return DX12_TIMING_BUILD && DX12DiagLog::DebugEnabled(); }
+#else
 #include "log.h"
+static bool SignatureDebugEnabled() { return gLogDebug; }
+#endif
+#include <algorithm>
+#include <memory>
+#include <stdexcept>
 #include "shader.h"
 
 #define SFI_RAW_STRUCT_BUF (1LL<<1)
@@ -11,7 +23,10 @@
 #define SFI_FORCE_SHEX (SFI_RAW_STRUCT_BUF | SFI_MIN_PRECISION)
 
 // VS2013 BUG WORKAROUND: Make sure this class has a unique type name!
-class AsmSignatureParseError : public exception {} parseError;
+class AsmSignatureParseError : public std::runtime_error {
+public:
+	AsmSignatureParseError() : std::runtime_error("Invalid assembly signature comments") {}
+} parseError;
 
 static string next_line(string *shader, size_t *pos)
 {
@@ -43,7 +58,7 @@ static string next_line(string *shader, size_t *pos)
 struct format_type {
 	uint32_t format;
 	uint32_t min_precision;
-	char *name;
+	const char *name;
 };
 
 static struct format_type format_names[] = {
@@ -74,7 +89,7 @@ static void parse_format(char *format, uint32_t *format_number, uint32_t *min_pr
 
 struct svt {
 	uint32_t val;
-	char *short_name;
+	const char *short_name;
 };
 
 static struct svt system_value_abbreviations[] = {
@@ -182,7 +197,7 @@ static uint32_t pad(uint32_t size, uint32_t multiple)
 	return (multiple - size % multiple) % multiple;
 }
 
-static void* serialise_signature_section(char *section24, char *section28, char *section32, int entry_size,
+static void* serialise_signature_section(const char *section24, const char *section28, const char *section32, int entry_size,
 		vector<struct sgn_entry_unserialised> *entries, uint32_t name_len)
 {
 	void *section;
@@ -278,7 +293,7 @@ static void* serialise_signature_section(char *section24, char *section28, char 
 	return section;
 }
 
-static void* parse_signature_section(char *section24, char *section28, char *section32, string *shader, size_t *pos, bool invert_used, uint64_t sfi)
+static void* parse_signature_section(const char *section24, const char *section28, const char *section32, string *shader, size_t *pos, bool invert_used, uint64_t sfi)
 {
 	string line;
 	size_t old_pos = *pos;
@@ -296,7 +311,7 @@ static void* parse_signature_section(char *section24, char *section28, char *sec
 
 	// If minimum precision formats are in use we bump the section versions:
 	if (sfi & SFI_MIN_PRECISION)
-		entry_size = max(entry_size, 32);
+		entry_size = (std::max)(entry_size, 32);
 
 	while (*pos != shader->npos) {
 		line = next_line(shader, pos);
@@ -351,7 +366,7 @@ static void* parse_signature_section(char *section24, char *section28, char *sec
 				&entry.stream,
 				semantic_name2, (unsigned)ARRAYSIZE(semantic_name2));
 		if (numRead == 2) {
-			entry_size = max(entry_size, 28);
+			entry_size = (std::max)(entry_size, 28);
 			entry.name = semantic_name2;
 		} else {
 			entry.stream = 0;
@@ -363,7 +378,7 @@ static void* parse_signature_section(char *section24, char *section28, char *sec
 		// redundant now that we bump the version based on SFI):
 		parse_format(format, &entry.common.format, &entry.min_precision);
 		if (entry.min_precision)
-			entry_size = max(entry_size, 32);
+			entry_size = (std::max)(entry_size, 32);
 
 		// Try parsing register as a decimal number. If it is not, it
 		// is a special purpose register, in which case we store -1:
@@ -445,7 +460,7 @@ static void* serialise_subshader_feature_info_section(uint64_t flags)
 struct gf_sfi {
 	uint64_t sfi;
 	int len;
-	char *gf;
+	const char *gf;
 };
 
 static struct gf_sfi global_flag_sfi_map[] = {
@@ -462,7 +477,7 @@ static struct gf_sfi global_flag_sfi_map[] = {
 	// "allResourcesBound"
 };
 
-static char *subshader_feature_comments[] = {
+static const char *subshader_feature_comments[] = {
 	// d3dcompiler_46:
 	"Double-precision floating point",
 	//"Early depth-stencil", // d3dcompiler46/47 produces this output for [force, but it does *NOT* map to an SFI flag
@@ -556,7 +571,7 @@ static uint64_t parse_subshader_feature_info_comment(string *shader, size_t *pos
 	return flags;
 }
 
-static void* manufacture_empty_section(char *section_name)
+static void* manufacture_empty_section(const char *section_name)
 {
 	void *section;
 
@@ -584,9 +599,9 @@ static bool is_hull_shader(string *shader, size_t start_pos) {
 			return true;
 		if (!strncmp(line.c_str(), "hs_5_", 5))
 			return true;
-		if (!strncmp(line.c_str() + 1, "s_4_", 4))
+		if (!line.empty() && !strncmp(line.c_str() + 1, "s_4_", 4))
 			return false;
-		if (!strncmp(line.c_str() + 1, "s_5_", 4))
+		if (!line.empty() && !strncmp(line.c_str() + 1, "s_5_", 4))
 			return false;
 	}
 
@@ -601,9 +616,9 @@ static bool is_geometry_shader_5(string *shader, size_t start_pos) {
 		line = next_line(shader, &pos);
 		if (!strncmp(line.c_str(), "gs_5_", 5))
 			return true;
-		if (!strncmp(line.c_str() + 1, "s_4_", 4))
+		if (!line.empty() && !strncmp(line.c_str() + 1, "s_4_", 4))
 			return false;
-		if (!strncmp(line.c_str() + 1, "s_5_", 4))
+		if (!line.empty() && !strncmp(line.c_str() + 1, "s_5_", 4))
 			return false;
 	}
 
@@ -614,14 +629,14 @@ static bool parse_section(string *line, string *shader, size_t *pos, void **sect
 {
 	*section = NULL;
 
-	if (!strncmp(line->c_str() + 1, "s_4_", 4)) {
+	if (!line->empty() && !strncmp(line->c_str() + 1, "s_4_", 4)) {
 		if (!!(*sfi & SFI_FORCE_SHEX) || *force_shex)
 			*section = manufacture_empty_section("SHEX");
 		else
 			*section = manufacture_empty_section("SHDR");
 		return true;
 	}
-	if (!strncmp(line->c_str() + 1, "s_5_", 4)) {
+	if (!line->empty() && !strncmp(line->c_str() + 1, "s_5_", 4)) {
 		*section = manufacture_empty_section("SHEX");
 		return true;
 	}
@@ -634,7 +649,7 @@ static bool parse_section(string *line, string *shader, size_t *pos, void **sect
 		*section = parse_signature_section("ISGN", NULL, "ISG1", shader, pos, false, *sfi);
 	} else if (!strncmp(line->c_str(), "// Output signature:", 20)) {
 		LogInfo("Parsing Output Signature section...\n");
-		char *section24 = "OSGN";
+		const char *section24 = "OSGN";
 		if (is_geometry_shader_5(shader, *pos))
 			section24 = NULL;
 		*section = parse_signature_section(section24, "OSG5", "OSG1", shader, pos, true, *sfi);
@@ -648,7 +663,9 @@ static bool parse_section(string *line, string *shader, size_t *pos, void **sect
 	return false;
 }
 
-static void serialise_shader_binary(vector<void*> *sections, uint32_t all_sections_size, vector<byte_t> *bytecode)
+using SignatureSection = std::unique_ptr<void, decltype(&std::free)>;
+
+static void serialise_shader_binary(const vector<SignatureSection> &sections, uint32_t all_sections_size, vector<byte_t> *bytecode)
 {
 	struct dxbc_header *header = NULL;
 	uint32_t *section_offset_ptr = NULL;
@@ -657,22 +674,23 @@ static void serialise_shader_binary(vector<void*> *sections, uint32_t all_sectio
 	uint32_t shader_size;
 
 	// Calculate final size of shader binary:
-	shader_size = (uint32_t)(sizeof(struct dxbc_header) + 4 * sections->size() + all_sections_size);
+	shader_size = (uint32_t)(sizeof(struct dxbc_header) + 4 * sections.size() + all_sections_size);
 
 	bytecode->resize(shader_size);
 
 	// Get some useful pointers into the buffer:
 	header = (struct dxbc_header*)bytecode->data();
 	section_offset_ptr = (uint32_t*)((char*)header + sizeof(struct dxbc_header));
-	section_ptr = (void*)(section_offset_ptr + sections->size());
+	section_ptr = (void*)(section_offset_ptr + sections.size());
 
 	memcpy(header->signature, "DXBC", 4);
 	memset(header->hash, 0, sizeof(header->hash)); // Will be filled in by assembler
 	header->one = 1;
 	header->size = shader_size;
-	header->num_sections = (uint32_t)sections->size();
+	header->num_sections = (uint32_t)sections.size();
 
-	for (void *section : *sections) {
+	for (const auto &owned : sections) {
+		const void *section = owned.get();
 		section_size = *((uint32_t*)section + 1) + sizeof(section_header);
 		memcpy(section_ptr, section, section_size);
 		*section_offset_ptr = (uint32_t)((char*)section_ptr - (char*)header);
@@ -687,10 +705,9 @@ static HRESULT manufacture_shader_binary(const void *pShaderAsm, size_t AsmLengt
 	string line;
 	size_t pos = 0;
 	bool done = false;
-	vector<void*> sections;
+	vector<SignatureSection> sections;
 	uint32_t section_size, all_sections_size = 0;
 	void *section;
-	HRESULT hr = E_FAIL;
 	uint64_t sfi = 0LL;
 	bool force_shex = false;
 
@@ -702,11 +719,11 @@ static HRESULT manufacture_shader_binary(const void *pShaderAsm, size_t AsmLengt
 
 		done = parse_section(&line, &shader_str, &pos, &section, &sfi, &force_shex);
 		if (section) {
-			sections.push_back(section);
+			sections.push_back(SignatureSection(section, std::free));
 			section_size = *((uint32_t*)section + 1) + sizeof(section_header);
 			all_sections_size += section_size;
 
-			if (gLogDebug) {
+			if (SignatureDebugEnabled()) {
 				LogInfo("Constructed section size=%u:\n", section_size);
 				for (uint32_t i = 0; i < section_size; i++) {
 					if (i && i % 16 == 0)
@@ -720,24 +737,21 @@ static HRESULT manufacture_shader_binary(const void *pShaderAsm, size_t AsmLengt
 
 	if (!done) {
 		LogInfo("Did not find an assembly text section!\n");
-		goto out_free;
+		return E_FAIL;
 	}
 
 	if (sfi) {
 		section = serialise_subshader_feature_info_section(sfi);
-		sections.insert(sections.begin(), section);
+		if (!section)
+			return E_OUTOFMEMORY;
+		sections.insert(sections.begin(), SignatureSection(section, std::free));
 		section_size = *((uint32_t*)section + 1) + sizeof(section_header);
 		all_sections_size += section_size;
 		LogInfo("Inserted Subshader Feature Info section: 0x%llx\n", sfi);
 	}
 
-	serialise_shader_binary(&sections, all_sections_size, bytecode);
-
-	hr = S_OK;
-out_free:
-	for (void * const &section : sections)
-		free(section);
-	return hr;
+	serialise_shader_binary(sections, all_sections_size, bytecode);
+	return S_OK;
 }
 
 HRESULT AssembleFluganWithSignatureParsing(vector<char> *assembly, vector<byte_t> *result_bytecode,
@@ -758,19 +772,23 @@ HRESULT AssembleFluganWithSignatureParsing(vector<char> *assembly, vector<byte_t
 	if (FAILED(hr))
 		return E_FAIL;
 
-	*result_bytecode = assembler(assembly, manufactured_bytecode, parse_errors);
+	*result_bytecode = assembler(assembly, std::move(manufactured_bytecode), parse_errors);
 
 	return S_OK;
 }
 vector<byte_t> AssembleFluganWithOptionalSignatureParsing(vector<char> *assembly,
-		bool assemble_signatures, vector<byte_t> *orig_bytecode,
+		bool assemble_signatures, const void *original, size_t original_size,
 		vector<AssemblerParseError> *parse_errors)
 {
 	vector<byte_t> new_bytecode;
 	HRESULT hr;
 
-	if (!assemble_signatures)
-		return assembler(assembly, *orig_bytecode, parse_errors);
+	if (!assemble_signatures) {
+		if (!original || !original_size)
+			throw std::invalid_argument("Missing original DXBC shader");
+		const auto *first = static_cast<const byte_t *>(original);
+		return assembler(assembly, vector<byte_t>(first, first + original_size), parse_errors);
+	}
 
 	hr = AssembleFluganWithSignatureParsing(assembly, &new_bytecode, parse_errors);
 	if (FAILED(hr))
