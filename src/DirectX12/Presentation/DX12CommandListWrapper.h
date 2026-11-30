@@ -27,6 +27,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			mCommandList = commandList;
 		// Embed RuntimeState in the wrapper for O(1) access, as DX11 does.
 		DX12CommandListRuntime::RegisterDirectState(commandList, &mRuntimeState);
+		mRuntimeState.streamOutputTracked = true;
 		// Cache device pointer once at construction to eliminate per-draw QI.
 		commandList->GetDevice(IID_PPV_ARGS(&mRuntimeState.device));
 			RegisterWrapperPointer(static_cast<ID3D12Object*>(this));
@@ -961,6 +962,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::ExecuteBundle, mCommandList, bundle);
 			mCommandList->ExecuteBundle(bundle);
+			mRuntimeState.streamOutputMask = UINT_MAX;
 			DX12ModRestoreBundleMirrorAfterExecuteBundle(mCommandList, bundle);
 			DX12CommandListLifecycle::InvalidateAfterExecuteBundle(mCommandList);
 		DX12_PROF_STAGE_END(ExecuteBundle);
@@ -1293,6 +1295,16 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		void STDMETHODCALLTYPE SOSetTargets(UINT StartSlot, UINT NumViews, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *pViews) override
 		{
 		DX12_PROF_STAGE_BEGIN(SOSetTargets);
+			if (!DX12InternalReplayState::IsActive() && StartSlot <= D3D12_SO_BUFFER_SLOT_COUNT &&
+				NumViews <= D3D12_SO_BUFFER_SLOT_COUNT - StartSlot) {
+				for (UINT i = 0; i < NumViews; ++i) {
+					const UINT bit = 1u << (StartSlot + i);
+					if (pViews && pViews[i].BufferLocation)
+						mRuntimeState.streamOutputMask |= bit;
+					else
+						mRuntimeState.streamOutputMask &= ~bit;
+				}
+			}
 			mCommandList->SOSetTargets(StartSlot, NumViews, pViews);
 		DX12_PROF_STAGE_END(SOSetTargets);
 		}

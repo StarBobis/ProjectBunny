@@ -7,6 +7,7 @@
 #include "../Runtime/DX12McpMonitor.h"
 #include "../Config/DX12HuntingHotkeys.h"
 #include "../Core/DX12Diagnostics.h"
+#include "../Core/DX12DirectDrawConfig.h"
 #include "../Core/Diag/DX12CrashReport.h"
 
 // Defined in ShaderTools/DX12NativeOverlay.cpp; the declaration also lives in
@@ -124,6 +125,11 @@ public:
 		if (ConfigLoaded && !NativePassthrough)
 			Config.Ini().GetBool(L"System", L"hunting_hud_only", &huntingHudOnly);
 		DX12RuntimeState::huntingHudOnly.store(huntingHudOnly, std::memory_order_relaxed);
+		bool reserveDirectSRV = false;
+		if (ConfigLoaded && !NativePassthrough)
+			Config.Ini().GetBool(L"System", L"reserve_direct_draw_slots", &reserveDirectSRV);
+		DX12DirectDraw::reserveSlotsAtCreation.store(reserveDirectSRV, std::memory_order_relaxed);
+		DX12DirectDraw::nextHeapReservation.store(DX12DirectDraw::MinimumReservation, std::memory_order_relaxed);
 		DX12StageGates::Configure(Config.Ini(), huntingHudOnly || NativePassthrough);
 #if DX12_TIMING_BUILD
 		DX12DiagLog::Open();

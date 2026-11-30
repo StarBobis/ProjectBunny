@@ -1,6 +1,7 @@
 // DX12DrawSrvReplacement.cpp: draw SRV replacement entry points.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
+#include "DX12DirectDrawSrv.h"
 
 
 
@@ -32,29 +33,146 @@ bool DX12ModApplyDrawSrvReplacement(
 	return applied;
 }
 
+static void CollectOrderedDrawSrvPatches(
+	const DX12ModIaReplacement &base,
+	const DX12ModIaReplacement::DrawCall &draw,
+	std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &patches)
+{
+	patches = base.drawSrvPatches;
+	if (draw.orderedSrvPatches) {
+		for (const auto &patch : *draw.orderedSrvPatches) {
+			const auto binding = DX12DrawSrvReplacementUtils::BindingKey(patch.binding, patch.compute);
+			const auto existing = std::find_if(patches.begin(), patches.end(),
+				[binding](const auto &candidate) {
+					return DX12DrawSrvReplacementUtils::BindingKey(candidate.binding, candidate.compute) == binding;
+				});
+			if (existing == patches.end())
+				patches.push_back(patch);
+			else
+				*existing = patch;
+		}
+	}
+}
+
 bool DX12ModApplyOrderedDrawSrvReplacement(
 	ID3D12GraphicsCommandList *commandList,
 	const DX12ModIaReplacement &base,
 	const DX12ModIaReplacement::DrawCall &draw,
 	DX12ModIaReplacement *state)
 {
-	state->drawSrvPatches = base.drawSrvPatches;
-	if (draw.orderedSrvPatches) {
-		for (const auto &patch : *draw.orderedSrvPatches) {
-			const auto binding = DX12DrawSrvReplacementUtils::BindingKey(patch.binding, patch.compute);
-			const auto existing = std::find_if(state->drawSrvPatches.begin(), state->drawSrvPatches.end(),
-				[binding](const auto &candidate) {
-					return DX12DrawSrvReplacementUtils::BindingKey(candidate.binding, candidate.compute) == binding;
-				});
-			if (existing == state->drawSrvPatches.end())
-				state->drawSrvPatches.push_back(patch);
-			else
-				*existing = patch;
-		}
-	}
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy))
+		return false;
+	CollectOrderedDrawSrvPatches(base, draw, state->drawSrvPatches);
 	return DX12ModApplyDrawSrvReplacement(commandList, state, true);
 }
 
+static bool CanBatchIndexedDraw(const DX12ModIaReplacement::DrawCall &draw)
+{
+	return draw.indexed && draw.count && !draw.autoCount && !draw.fromCaller &&
+		!draw.requiresCallerPipeline && !draw.callerPipeline && !draw.blendFactorMask;
+}
+
+bool DX12ModPrepareOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &first,
+	const DX12ModIaReplacement::DrawCall &second, DX12OrderedDrawBatch &batch)
+{
+	const bool useDirect = first.preferDirectBatch && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect);
+	const bool useLegacy = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy);
+	if (!commandList || commandList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+		(!useDirect && !useLegacy) || !CanBatchIndexedDraw(first) || !CanBatchIndexedDraw(second) ||
+		(!first.orderedSrvPatches && !second.orderedSrvPatches))
+		return false;
+	ID3D12Device *device = AcquireModDevice(commandList);
+	if (!device)
+		return false;
+	std::array<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>, 2> patches;
+	CollectOrderedDrawSrvPatches(base, first, patches[0]);
+	CollectOrderedDrawSrvPatches(base, second, patches[1]);
+	if (useDirect) {
+		const std::array<DX12DirectDrawPatches, 2> directPatches{patches[0], patches[1]};
+		if (DX12PrepareDirectDrawBatch(device, commandList, directPatches, batch)) {
+			device->Release();
+			return true;
+		}
+		if (DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvStrict)) {
+			device->Release();
+			return false;
+		}
+		if (useLegacy)
+			DX12_PROF_COUNT("Rm.DirectDrawSrvFallbacks");
+	}
+	const bool prepared = useLegacy &&
+		DX12DrawSrvReplacementUtils::PrepareOrderedBatch(device, commandList, patches, batch);
+	device->Release();
+	return prepared;
+}
+
+bool DX12ModPrepareDirectCallerDraw(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch)
+{
+	if (!commandList || commandList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) || !draw.orderedSrvPatches ||
+		draw.orderedSrvPatches->empty() || draw.requiresCallerPipeline || draw.callerPipeline || draw.blendFactorMask)
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	device.Attach(AcquireModDevice(commandList));
+	if (!device)
+		return false;
+	const std::array<DX12DirectDrawPatches, 1> patches{*draw.orderedSrvPatches};
+	return DX12PrepareDirectDrawBatch(device.Get(), commandList, patches, batch);
+}
+
+bool DX12ModPrepareDirectDrawGroup(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, size_t first, size_t count, DX12OrderedDrawBatch &batch)
+{
+	constexpr size_t maxDraws = 16;
+	if (!commandList || commandList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) || count < 3 || count > maxDraws ||
+		first > base.draws.size() || count > base.draws.size() - first)
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	device.Attach(AcquireModDevice(commandList));
+	if (!device)
+		return false;
+	std::array<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>, maxDraws> merged;
+	std::array<DX12DirectDrawPatches, maxDraws> patches;
+	for (size_t index = 0; index < count; ++index) {
+		const auto &draw = base.draws[first + index];
+		if (!CanBatchIndexedDraw(draw) || !draw.orderedSrvPatches || draw.orderedSrvPatches->empty())
+			return false;
+		if (base.drawSrvPatches.empty()) {
+			patches[index] = *draw.orderedSrvPatches;
+		} else {
+			CollectOrderedDrawSrvPatches(base, draw, merged[index]);
+			patches[index] = merged[index];
+		}
+	}
+	if (!DX12PrepareDirectDrawBatch(device.Get(), commandList, std::span(patches).first(count), batch))
+		return false;
+	DX12_PROF_COUNT("Rm.DirectDrawGroups");
+	return true;
+}
+
+void DX12ModBindOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12OrderedDrawBatch &batch, size_t drawIndex)
+{
+	if (batch.direct) {
+		DX12BindDirectDrawBatch(commandList, *batch.direct, drawIndex);
+		return;
+	}
+	DX12DrawSrvReplacementUtils::BindOrderedBatch(commandList, batch, drawIndex);
+}
+
+void DX12ModRestoreOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12OrderedDrawBatch &batch)
+{
+	if (batch.direct) {
+		DX12RestoreDirectDrawBatch(commandList, *batch.direct);
+		return;
+	}
+	DX12_PROF_STAGE_SCOPE(OrderedDrawRestore);
+	DX12DrawSrvReplacementUtils::RestoreOriginalBindings(commandList, batch.originalBindings, true);
+}
 
 
 void DX12ModRestoreDrawSrvReplacement(

@@ -2,6 +2,8 @@
 // Split from DX12Wrapper.cpp; COM wrapper class definitions (inline).
 #pragma once
 
+#include "../Core/DX12DirectDrawConfig.h"
+
 #include "DX12WrapperCore.h"
 
 namespace DX12WrapperDetail
@@ -415,6 +417,10 @@ namespace DX12WrapperDetail
 			// paths do not cross the wrapper/native COM boundary repeatedly.
 			if (mHeap) {
 				mDesc = mHeap->GetDesc();
+				if (DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed)) {
+					if (const UINT logical = DX12DirectDraw::GetLogicalHeapCount(mHeap))
+						mDesc.NumDescriptors = (std::min)(mDesc.NumDescriptors, logical);
+				}
 				mCpuStart = mHeap->GetCPUDescriptorHandleForHeapStart();
 				if ((mDesc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0)
 					mGpuStart = mHeap->GetGPUDescriptorHandleForHeapStart();

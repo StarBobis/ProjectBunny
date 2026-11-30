@@ -619,9 +619,36 @@ class DeviceWrapper
 			const D3D12_DESCRIPTOR_HEAP_DESC *pDescriptorHeapDesc, REFIID riid, void **ppvHeap) override
 		{
 			HRESULT hr = E_FAIL;
+			bool reserved = false;
 			{
 				DX12_PROF_CREATE_SCOPE(DescriptorHeapWrapper, Original);
-				hr = mDevice->CreateDescriptorHeap(pDescriptorHeapDesc, riid, ppvHeap);
+				if (DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed) &&
+					!DX12InternalReplayState::IsActive() && pDescriptorHeapDesc && ppvHeap &&
+					IsEqualIID(riid, __uuidof(ID3D12DescriptorHeap)) &&
+					pDescriptorHeapDesc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+					(pDescriptorHeapDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
+					pDescriptorHeapDesc->NumDescriptors) {
+					const UINT tail = DX12DirectDraw::ReservationForHeap(mDevice, pDescriptorHeapDesc->NumDescriptors);
+					if (tail) {
+						auto expanded = *pDescriptorHeapDesc;
+						expanded.NumDescriptors += tail;
+						hr = mDevice->CreateDescriptorHeap(&expanded, riid, ppvHeap);
+						if (SUCCEEDED(hr) && *ppvHeap) {
+							auto *nativeHeap = static_cast<ID3D12DescriptorHeap *>(*ppvHeap);
+							reserved = SUCCEEDED(nativeHeap->SetPrivateData(DX12DirectDraw::LogicalHeapCount,
+								sizeof(UINT), &pDescriptorHeapDesc->NumDescriptors));
+							if (!reserved) {
+								nativeHeap->Release();
+								*ppvHeap = nullptr;
+							} else {
+								DX12_LOG("DX12DirectDrawHeap", "heap=%p,logical=%u,physical=%u",
+									nativeHeap, pDescriptorHeapDesc->NumDescriptors, expanded.NumDescriptors);
+							}
+						}
+					}
+				}
+				if (!reserved)
+					hr = mDevice->CreateDescriptorHeap(pDescriptorHeapDesc, riid, ppvHeap);
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(DescriptorHeapWrapper, Record);
@@ -630,8 +657,15 @@ class DeviceWrapper
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(DescriptorHeapWrapper, Wrap);
-				if (SUCCEEDED(hr) && ppvHeap && *ppvHeap)
-					DeviceWrapper::TryWrapDescriptorHeap(riid, ppvHeap);
+				if (SUCCEEDED(hr) && ppvHeap && *ppvHeap &&
+					!DeviceWrapper::TryWrapDescriptorHeap(riid, ppvHeap) && reserved) {
+					static_cast<ID3D12DescriptorHeap *>(*ppvHeap)->Release();
+					*ppvHeap = nullptr;
+					hr = mDevice->CreateDescriptorHeap(pDescriptorHeapDesc, riid, ppvHeap);
+					DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(hr, mDevice, pDescriptorHeapDesc, ppvHeap);
+					if (SUCCEEDED(hr) && *ppvHeap)
+						DeviceWrapper::TryWrapDescriptorHeap(riid, ppvHeap);
+				}
 			}
 			return hr;
 		}

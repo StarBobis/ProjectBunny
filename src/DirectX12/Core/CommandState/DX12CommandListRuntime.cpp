@@ -474,6 +474,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->computeRootTableValidCount = 0;
 	state->graphicsRootSignature = nullptr;
 	state->computeRootSignature = nullptr;
+	state->streamOutputMask = 0;
 	for (UINT root = 0; root < MaxRootParameters; ++root) {
 		state->graphicsRootTables[root] = RootTableState();
 		state->computeRootTables[root] = RootTableState();

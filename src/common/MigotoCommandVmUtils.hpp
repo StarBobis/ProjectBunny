@@ -96,7 +96,7 @@ public:
 	inline static std::atomic<FrameTiming> frameTiming{FrameTiming{0, 0, 0, 0}};
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
-	enum class PixelSrvProperty { Format, Width, Height, Mips };
+	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
 
 	class ExpressionContext
 	{
@@ -457,16 +457,18 @@ public:
 				}
 				const auto normalized = MigotoIniCommandListUtils::ToLower(name);
 				if (const auto property = GetPixelSrvProperty(normalized)) {
-					const float slot = ParseOr();
+					const float slot = *property == PixelSrvProperty::ColorTargetCount ? 0.0f : ParseOr();
 					if (!Match(L")") || context.iniEvaluation != IniEvaluation::Runtime)
 						ok = false;
 					if (analysis)
 						analysis->Operator(normalized);
 					if (!ok || mode == Mode::Validate || !context.pixelSrvProperty ||
 						!(slot >= 0 && slot < 4294967296.0f) || std::floor(slot) != slot)
-						return 0.0f;
-					return static_cast<float>(context.pixelSrvProperty(
-						context.pixelSrvContext, static_cast<unsigned>(slot), *property));
+						return *property == PixelSrvProperty::ColorTargetCount ? -1.0f : 0.0f;
+					const auto value = context.pixelSrvProperty(context.pixelSrvContext, static_cast<unsigned>(slot), *property);
+					if (*property == PixelSrvProperty::ColorTargetCount && value == (std::numeric_limits<unsigned>::max)())
+						return -1.0f;
+					return static_cast<float>(value);
 				}
 				const bool random = normalized == L"random";
 				const auto *function = random ? nullptr : migoto::unary::Find(normalized);
@@ -552,6 +554,8 @@ public:
 			if (name == L"ps_srv_width") return PixelSrvProperty::Width;
 			if (name == L"ps_srv_height") return PixelSrvProperty::Height;
 			if (name == L"ps_srv_mips") return PixelSrvProperty::Mips;
+			if (name == L"ps_declares_texture") return PixelSrvProperty::DeclaredTexture;
+			if (name == L"draw_rt_count") return PixelSrvProperty::ColorTargetCount;
 			return std::nullopt;
 		}
 

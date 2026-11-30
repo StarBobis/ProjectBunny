@@ -100,6 +100,17 @@ bool DX12ModApplyOrderedDrawSrvReplacement(
 	const DX12ModIaReplacement &base,
 	const DX12ModIaReplacement::DrawCall &draw,
 	DX12ModIaReplacement *state);
+bool DX12ModPrepareOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &first,
+	const DX12ModIaReplacement::DrawCall &second, DX12OrderedDrawBatch &batch);
+bool DX12ModPrepareDirectCallerDraw(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch);
+bool DX12ModPrepareDirectDrawGroup(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, size_t first, size_t count, DX12OrderedDrawBatch &batch);
+void DX12ModBindOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12OrderedDrawBatch &batch, size_t drawIndex);
+void DX12ModRestoreOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12OrderedDrawBatch &batch);
 bool DX12ModHasAnyDirectIaTextureOverrideCandidate(
 	const DX12IaHashState &iaState,
 	const DX12IaHashTargetPlan &targetPlan,

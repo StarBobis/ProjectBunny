@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../Core/DX12DirectDrawConfig.h"
+
 // DX12DrawSrvReplacementUtils.h - part of DX12ModRuntimeInternal.h, included from it at the split position.
 // Not meant to be included directly.
 
@@ -452,17 +454,34 @@ public:
 		if (!found)
 			return;
 
+		RestoreOriginalBindings(commandList, entry.originalBindings);
+		DX12_PROF_CPU_STAGE(
+			"DrawSrv",
+			"flush_deferred_restore",
+			0,
+			static_cast<LONG64>(static_cast<size_t>(entry.originalBindings.graphicsTableValidCount) +
+				entry.originalBindings.computeTableValidCount),
+			DX12_DIAG_ELAPSED_US(flushBegin));
+		ReleasePendingRestoreEntry(&entry);
+	}
+
+	static void RestoreOriginalBindings(ID3D12GraphicsCommandList *commandList,
+		const DX12DrawSrvBindingSnapshot &snapshot, bool orderedBatch = false)
+	{
 		DX12InternalReplayScope internalReplay;
-		const DX12DrawSrvBindingSnapshot &snapshot = entry.originalBindings;
 		ID3D12DescriptorHeap *heaps[2] = {};
 		UINT heapCount = 0;
 		if (snapshot.cbvSrvUavHeap)
 			heaps[heapCount++] = snapshot.cbvSrvUavHeap;
 		if (snapshot.samplerHeap)
 			heaps[heapCount++] = snapshot.samplerHeap;
-		commandList->SetDescriptorHeaps(heapCount, heapCount ? heaps : nullptr);
-		SyncDescriptorHeaps(
-			commandList, snapshot.cbvSrvUavHeap, snapshot.samplerHeap);
+		{
+			DX12DiagProf::Scope timing(orderedBatch ? "Stage.OrderedDrawRestoreDescriptorHeaps" :
+				"Stage.DrawSrvRestoreDescriptorHeaps");
+			commandList->SetDescriptorHeaps(heapCount, heapCount ? heaps : nullptr);
+			SyncDescriptorHeaps(commandList, snapshot.cbvSrvUavHeap, snapshot.samplerHeap);
+		}
+		DX12DiagProf::Scope timing(orderedBatch ? "Stage.OrderedDrawRestoreTables" : "Stage.DrawSrvRestoreTables");
 		for (UINT root = 0; root < MaxRootParameters; ++root) {
 			if (snapshot.graphicsTables[root].valid) {
 				commandList->SetGraphicsRootDescriptorTable(
@@ -479,14 +498,6 @@ public:
 					snapshot.computeTables[root].baseDescriptor);
 			}
 		}
-		DX12_PROF_CPU_STAGE(
-			"DrawSrv",
-			"flush_deferred_restore",
-			0,
-			static_cast<LONG64>(static_cast<size_t>(snapshot.graphicsTableValidCount) +
-				snapshot.computeTableValidCount),
-			DX12_DIAG_ELAPSED_US(flushBegin));
-		ReleasePendingRestoreEntry(&entry);
 	}
 
 	// Quiet half of the deferred restore: drop the pending entry without
@@ -954,6 +965,8 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 			}
 			queued->binding = request.binding;
 			queued->replacementCpu = replacementCpu;
+			if (DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed))
+				queued->directResource = request.resource->drawSrvTextureResource;
 			queued->replacementViewFormat = request.replacementViewFormat;
 			queued->resourceName = request.resource->name;
 			queued->source = request.source ? request.source : "";
@@ -1217,6 +1230,173 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 	// Draw*. Mirror every active graphics table into a command-list-lived heap,
 	// patch that mirror, and temporarily bind it for the draw. This prevents the
 	// game's descriptor ring from overwriting the replacement before submission.
+	static bool PrepareOrderedBatch(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+		const std::array<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>, 2> &patches,
+		DX12OrderedDrawBatch &batch)
+	{
+		DX12_PROF_STAGE_SCOPE(DrawSrvPrepareOrderedBatch);
+		FlushPendingRestore(commandList);
+		static thread_local CommandListBindingState snapshot;
+		DX12RootSignatureSummary rootSignature;
+		{
+			DX12_PROF_STAGE_SCOPE(OrderedDrawSnapshotBindings);
+			if (!DX12BindingTracker::SnapshotBindingState(commandList, &snapshot) ||
+				!snapshot.graphicsRootSignature ||
+				!DX12GetRootSignatureSummary(snapshot.graphicsRootSignature, &rootSignature))
+				return false;
+		}
+
+		std::vector<DX12DrawSrvPatchTable> tables;
+		UINT total = 0;
+		if (!AppendPatchTables(snapshot, rootSignature, false, &tables, &total) || !total)
+			return false;
+		const UINT64 sourceVersion = DX12GetDescriptorHeapVersion(snapshot.cbvSrvUavHeap);
+		for (auto &table : tables) {
+			if (!table.sampler)
+				table.heapVersion = sourceVersion;
+		}
+		const auto matches = [](const auto &patch, const DX12DrawSrvPatchTable &table) {
+			return !table.sampler && !patch.compute &&
+				patch.binding.rootParameterIndex == table.rootParameterIndex &&
+				patch.binding.tableGpuStart.ptr == table.gpuStart.ptr &&
+				patch.binding.descriptorOffset < table.count;
+		};
+		for (const auto &variant : patches) {
+			for (const auto &patch : variant) {
+				if (!patch.replacementCpu.ptr || patch.compute || !RequestMatchesSrvLayout(patch, rootSignature) ||
+					std::none_of(tables.begin(), tables.end(), [&](const auto &table) { return matches(patch, table); }))
+					return false;
+			}
+		}
+
+		std::vector<UINT> secondOffsets;
+		secondOffsets.reserve(tables.size());
+		const auto samePatch = [](const auto &a, const auto &b) {
+			return a.binding.descriptorOffset == b.binding.descriptorOffset &&
+				a.replacementCpu.ptr == b.replacementCpu.ptr && a.replacementViewFormat == b.replacementViewFormat;
+		};
+		for (const auto &table : tables) {
+			// Unchanged roots share a single table within the prepared pair.
+			const auto covered = [&](const auto &left, const auto &right) {
+				return std::all_of(left.begin(), left.end(), [&](const auto &patch) {
+					return !matches(patch, table) || std::any_of(right.begin(), right.end(), [&](const auto &other) {
+						return matches(other, table) && samePatch(patch, other);
+					});
+				});
+			};
+			if (covered(patches[0], patches[1]) && covered(patches[1], patches[0])) {
+				secondOffsets.push_back(table.tempOffset);
+			} else {
+				if (table.count > PreSkinDescriptorRingMaximumCapacity - total)
+					return false;
+				secondOffsets.push_back(total);
+				total += table.count;
+			}
+		}
+		const UINT64 generation = DX12ModGetReloadGenerationFast();
+		const UINT64 fingerprint = ComputePlanFingerprint(snapshot, tables, patches[0]) *
+			UINT64_C(0x9e3779b97f4a7c15) ^ ComputePlanFingerprint(snapshot, tables, patches[1]) ^
+			UINT64_C(0x7220426174636832);
+		std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> handles;
+		ID3D12DescriptorHeap *heap = nullptr;
+		if (sourceVersion && TryGetDrawSrvMirrorCache(generation, fingerprint, tables.size() * 2, &heap, &handles)) {
+			RetainPreSkinDescriptorHeapForCommandList(commandList, heap);
+			heap->Release();
+			DX12_PROF_COUNT("Rm.OrderedDrawBatchCacheHits");
+		} else {
+			D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+			D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+			UINT stride = 0;
+			Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dedicated;
+			constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+			if (sourceVersion && NoteDrawSrvMirrorPlanSighting(generation, fingerprint, DX12RuntimeState::GetPresentCount()) >=
+				DrawSrvMirrorPromotionSightings) {
+				const D3D12_DESCRIPTOR_HEAP_DESC desc{type, total, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+				device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&dedicated));
+			}
+			if (dedicated) {
+				heap = dedicated.Get();
+				cpu = heap->GetCPUDescriptorHandleForHeapStart();
+				gpu = heap->GetGPUDescriptorHandleForHeapStart();
+				stride = device->GetDescriptorHandleIncrementSize(type);
+			} else if (!EnsurePreSkinDescriptorRingLocked(device, commandList, total, &cpu, &gpu, &stride, &heap)) {
+				return false;
+			}
+			DX12InternalReplayScope internalReplay;
+			std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> destinations;
+			std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> sources;
+			handles.reserve(tables.size() * 2);
+			for (size_t variant = 0; variant < patches.size(); ++variant) {
+				for (size_t i = 0; i < tables.size(); ++i) {
+					const auto &table = tables[i];
+					if (table.sampler) {
+						handles.push_back(table.gpuStart);
+						continue;
+					}
+					const UINT offset = variant == 0 ? table.tempOffset : secondOffsets[i];
+					handles.push_back({gpu.ptr + UINT64(offset) * stride});
+					if (variant != 0 && offset == table.tempOffset)
+						continue;
+					DX12DescriptorHeapShadowUtils::ResolvedHeapSlot source;
+					const D3D12_CPU_DESCRIPTOR_HANDLE dest{cpu.ptr + SIZE_T(offset) * stride};
+					{
+						DX12_PROF_STAGE_SCOPE(OrderedDrawCopyReadableDescriptors);
+						if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(table.cpuStart, type, &source) ||
+							source.heap->heap != table.heap ||
+							!DX12DescriptorHeapShadowUtils::CopyReadableDescriptors(source, table.count, dest))
+							return false;
+					}
+					for (const auto &patch : patches[variant]) {
+						if (matches(patch, table)) {
+							destinations.push_back({dest.ptr + SIZE_T(patch.binding.descriptorOffset) * stride});
+							sources.push_back(patch.replacementCpu);
+						}
+					}
+				}
+			}
+			if (!destinations.empty()) {
+				DX12_PROF_STAGE_SCOPE(OrderedDrawCopyPatchDescriptors);
+				device->CopyDescriptors(static_cast<UINT>(destinations.size()), destinations.data(), nullptr,
+					static_cast<UINT>(sources.size()), sources.data(), nullptr, type);
+			}
+			if (dedicated) {
+				RetainPreSkinDescriptorHeapForCommandList(commandList, heap);
+				if (sourceVersion == DX12GetDescriptorHeapVersion(snapshot.cbvSrvUavHeap))
+					StoreDrawSrvMirrorCache(generation, fingerprint, heap, handles);
+			}
+			DX12_PROF_COUNT("Rm.OrderedDrawBatchBuilds");
+		}
+		batch.originalBindings.CaptureFrom(snapshot);
+		for (const auto &table : tables)
+			batch.roots.push_back(table.rootParameterIndex);
+		const auto halfway = handles.begin() + tables.size();
+		batch.tables[0].assign(handles.begin(), halfway);
+		batch.tables[1].assign(halfway, handles.end());
+		batch.heap = heap;
+		return true;
+	}
+
+	static void BindOrderedBatch(ID3D12GraphicsCommandList *commandList,
+		const DX12OrderedDrawBatch &batch, size_t drawIndex)
+	{
+		DX12_PROF_STAGE_SCOPE(OrderedDrawBind);
+		DX12InternalReplayScope internalReplay;
+		if (drawIndex == 0) {
+			DX12_PROF_STAGE_SCOPE(OrderedDrawSetDescriptorHeaps);
+			ID3D12DescriptorHeap *heaps[]{batch.heap, batch.originalBindings.samplerHeap};
+			commandList->SetDescriptorHeaps(heaps[1] ? 2 : 1, heaps);
+			SyncDescriptorHeaps(commandList, heaps[0], heaps[1]);
+		}
+		DX12_PROF_STAGE_SCOPE(OrderedDrawBindTables);
+		for (size_t i = 0; i < batch.roots.size(); ++i) {
+			const auto handle = batch.tables[drawIndex][i];
+			if (drawIndex == 0 || handle.ptr != batch.tables[0][i].ptr) {
+				commandList->SetGraphicsRootDescriptorTable(batch.roots[i], handle);
+				SyncRootDescriptorTable(commandList, false, batch.roots[i], handle);
+			}
+		}
+	}
+
 	static bool ApplyPending(
 		ID3D12Device *device,
 		ID3D12GraphicsCommandList *commandList,

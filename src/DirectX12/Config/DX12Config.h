@@ -571,6 +571,8 @@ public:
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
+	bool batchDraws = false;
+	bool preferDirectDrawBatch = false;
 	std::shared_ptr<const PreparedResourceReference> preparedResourceReference;
 	// Literal arguments stay in args. Only script-valued operands need VM work at draw time.
 	std::vector<std::pair<uint32_t, std::wstring>> drawExpressions;
@@ -929,8 +931,10 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	action->key = key;
 	action->value = value;
 
-	if (key == L"run") {
+	if (key == L"run" || key == L"run_draw_batch" || key == L"run_direct_draw_batch") {
 		action->kind = CommandListActionKind::Run;
+		action->batchDraws = key != L"run";
+		action->preferDirectDrawBatch = key == L"run_direct_draw_batch";
 		action->commandList = value;
 		return !action->commandList.empty();
 	}

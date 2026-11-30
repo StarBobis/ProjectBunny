@@ -207,7 +207,11 @@ public:
 			callbacks->dispatch(commandList, dispatch.groupsX, dispatch.groupsY, dispatch.groupsZ);
 		}
 
-		for (const DX12ModIaReplacement::DrawCall &draw : replacement.draws) {
+		std::optional<DX12OrderedDrawBatch> batch;
+		size_t batchFirst = 0;
+		size_t batchLast = 0;
+		for (size_t index = 0; index < replacement.draws.size(); ++index) {
+			const auto &draw = replacement.draws[index];
 			UINT count = draw.count;
 			UINT start = draw.start;
 			INT baseVertex = draw.baseVertex;
@@ -237,7 +241,36 @@ public:
 			}
 
 			std::optional<DX12ModIaReplacement> drawSrvState;
-			if (orderedSrvPatches) {
+			if (!batch && draw.directBatchDrawCount) {
+				const size_t count = draw.directBatchDrawCount;
+				batch.emplace();
+				if (DX12ModPrepareDirectDrawGroup(commandList, replacement, index, count, *batch)) {
+					batchFirst = index;
+					batchLast = index + count - 1;
+				} else {
+					batch.reset();
+					DX12_PROF_COUNT("Rm.DirectDrawGroupRejected");
+					index += (std::min)(count, replacement.draws.size() - index) - 1;
+					continue;
+				}
+			} else if (!batch && draw.batchWithNext && index + 1 < replacement.draws.size() &&
+				(originalDraw || replacement.draws[index + 1].explicitInstances)) {
+				batch.emplace();
+				if (DX12ModPrepareOrderedDrawBatch(commandList, replacement, draw, replacement.draws[index + 1], *batch)) {
+					batchFirst = index;
+					batchLast = index + 1;
+				} else {
+					batch.reset();
+					if (draw.preferDirectBatch && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvStrict)) {
+						DX12_PROF_COUNT("Rm.DirectDrawPairRejected");
+						++index;
+						continue;
+					}
+				}
+			}
+			if (batch) {
+				DX12ModBindOrderedDrawBatch(commandList, *batch, index - batchFirst);
+			} else if (orderedSrvPatches) {
 				drawSrvState.emplace();
 				if (!DX12ModApplyOrderedDrawSrvReplacement(commandList, replacement, draw, &*drawSrvState))
 					DX12ModFlushDrawSrvReplacement(commandList);
@@ -253,6 +286,8 @@ public:
 			const UINT firstInstance = draw.explicitInstances ? draw.firstInstance : (originalDraw ? originalDraw->firstInstance : 0);
 			if (draw.indexed) {
 				if (callbacks->drawIndexedInstanced) {
+					if (batch && replacement.draws[batchFirst].directBatchDrawCount)
+						DX12_PROF_COUNT("Rm.DirectDrawGroupDraws");
 					if (callbacks->recordReplacementDraw)
 						callbacks->recordReplacementDraw(true);
 					callbacks->drawIndexedInstanced(
@@ -266,6 +301,10 @@ public:
 			}
 			if (drawSrvState)
 				DX12ModRestoreDrawSrvReplacement(commandList, &*drawSrvState);
+			if (batch && index == batchLast) {
+				DX12ModRestoreOrderedDrawBatch(commandList, *batch);
+				batch.reset();
+			}
 		}
 	}
 };
@@ -1335,6 +1374,45 @@ public:
 		const DX12IaReplacementExecutorCallbacks &callbacks)
 	{
 		if (!commandList || !replacement)
+			return false;
+		if (replacement->draws.size() == 1 && replacement->draws.front().fromCaller &&
+			replacement->draws.front().preferDirectBatch) {
+			const bool strictDirect = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvStrict);
+			DX12OrderedDrawBatch direct;
+			if (!draw.indexed || !draw.indexCount || !callbacks.drawIndexedInstanced ||
+				replacement->hasIndexBuffer || !replacement->vertexBuffers.empty() ||
+				!replacement->dispatches.empty() || !replacement->drawSrvPatches.empty() ||
+				!DX12ModPrepareDirectCallerDraw(commandList, replacement->draws.front(), direct)) {
+				if (strictDirect) {
+					DX12_PROF_COUNT("Rm.DirectDrawCallerRejected");
+					static thread_local UINT64 reportedGeneration = UINT64_MAX;
+					const UINT64 generation = DX12ModGetReloadGenerationFast();
+					if (reportedGeneration != generation) {
+						reportedGeneration = generation;
+						DX12_LOG_FLUSH("DX12DirectDrawCaller", "status=rejected,list=%p,first=%u,count=%u",
+							commandList, draw.firstIndex, draw.indexCount);
+					}
+					return true;
+				}
+				DX12_PROF_COUNT("Rm.DirectDrawCallerPassthrough");
+				return false;
+			}
+			DX12ModBindOrderedDrawBatch(commandList, direct, 0);
+			{
+				DX12IaReplacementDrawScope replacementDrawScope;
+				if (callbacks.recordReplacementDraw)
+					callbacks.recordReplacementDraw(true);
+				callbacks.drawIndexedInstanced(commandList, draw.indexCount, draw.instanceCount,
+					draw.firstIndex, draw.baseVertex, draw.firstInstance);
+			}
+			DX12ModRestoreOrderedDrawBatch(commandList, direct);
+			DX12_PROF_COUNT("Rm.DirectDrawCallerDraws");
+			return true;
+		}
+		if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrv) &&
+			(!replacement->drawSrvPatches.empty() ||
+				std::any_of(replacement->draws.begin(), replacement->draws.end(),
+					[](const auto &prepared) { return static_cast<bool>(prepared.orderedSrvPatches); })))
 			return false;
 		if (replacement->skip && replacement->draws.empty() &&
 		    replacement->dispatches.empty() && replacement->drawSrvPatches.empty()) {

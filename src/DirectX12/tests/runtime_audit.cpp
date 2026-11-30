@@ -2946,6 +2946,9 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 	DX12PsoShaderInfo shaderInfo{};
 	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pipeline.Get()), &shaderInfo)
 		&& shaderInfo.hasPS, "registered graphics pixel shader");
+	const auto passLayout = DX12GetDirectDrawPassLayout(DX12WrapperRuntimeUtils::UnwrapPipelineState(pipeline.Get()));
+	Require(passLayout.colorTargets == 1 && passLayout.pixelReflected && passLayout.pixelTextures == (UINT64{1} << 3),
+		"shader-independent guards expose the color target count and exact pixel texture slots");
 	const auto iniPath = std::filesystem::current_path() / (L"ordered-srv-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
 	auto texturePath = iniPath;
 	texturePath.replace_extension(L"dds");
@@ -3126,6 +3129,21 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 				draw.orderedSrvPatches ? draw.orderedSrvPatches->size() : 0);
 	}
 	Require(selected, "metadata selects the replacement and absent optional bindings preserve it");
+	auto firstIndexed = replacement.draws[0];
+	auto secondIndexed = replacement.draws[1];
+	firstIndexed.indexed = secondIndexed.indexed = true;
+	DX12OrderedDrawBatch firstBatch, promotedBatch, reusedBatch;
+	Require(DX12ModPrepareOrderedDrawBatch(native, replacement, firstIndexed, secondIndexed, firstBatch) &&
+		firstBatch.tables[0].size() == 1 && firstBatch.tables[1].size() == 1 &&
+		firstBatch.tables[0][0].ptr != firstBatch.tables[1][0].ptr,
+		"prepare the distinct textures as two versions in one heap");
+	DX12RuntimeState::IncrementPresentCount(0);
+	Require(DX12ModPrepareOrderedDrawBatch(native, replacement, firstIndexed, secondIndexed, promotedBatch) &&
+		DX12ModPrepareOrderedDrawBatch(native, replacement, firstIndexed, secondIndexed, reusedBatch) &&
+		promotedBatch.heap == reusedBatch.heap &&
+		promotedBatch.tables[0][0].ptr == reusedBatch.tables[0][0].ptr &&
+		promotedBatch.tables[1][0].ptr == reusedBatch.tables[1][0].ptr,
+		"an unchanged pair reuses both table versions without copying descriptors");
 	std::filesystem::remove(texturePath);
 	DX12IaReplacementExecutorCallbacks callbacks{};
 	callbacks.drawInstanced = [](ID3D12GraphicsCommandList *list, UINT count, UINT instances, UINT start, UINT first) {
@@ -4964,6 +4982,7 @@ void TestDescriptors(ID3D12Device *device, bool benchmark)
 			"rewriting one CBV preserves values in other destination slots");
 	}
 }
+#include "sparse_draw_scene.inc"
 }
 
 int main(int argc, char **argv)
@@ -5040,6 +5059,12 @@ int main(int argc, char **argv)
 		Check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
 		ComPtr<ID3D12Device> device;
 		Check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+		if (argc == 2 && !strcmp(argv[1], "--sparse-draw-scene")) {
+			TestSparseDrawScene(device.Get());
+			Check(device->GetDeviceRemovedReason());
+			puts("PASS DX12 sparse draw scene");
+			return 0;
+		}
 		if (argc == 2 && !strcmp(argv[1], "--cached-compute-pipeline")) {
 			TestCachedComputePipeline(device.Get());
 			puts("PASS DX12 cached compute pipeline audit");

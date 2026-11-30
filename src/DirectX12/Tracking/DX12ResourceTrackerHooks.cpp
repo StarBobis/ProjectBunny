@@ -7,6 +7,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "Runtime/DX12SubmitWakeTrace.h"
+#include "Core/DX12DirectDrawConfig.h"
 #include <algorithm>
 #include <chrono>
 #include <bit>
@@ -176,6 +177,11 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedRootSignature(
 {
 	if (FAILED(hr) || !blob || !blobLength || !rootSignature || !*rootSignature)
 		return;
+	if (DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed) && blobLength <= UINT_MAX) {
+		Microsoft::WRL::ComPtr<ID3D12RootSignature> native;
+		if (SUCCEEDED(static_cast<IUnknown *>(*rootSignature)->QueryInterface(IID_PPV_ARGS(&native))))
+			native->SetPrivateData(DX12DirectDraw::NativeRootBlob, static_cast<UINT>(blobLength), blob);
+	}
 
 	// DX11 keeps shader metadata resident immediately after creation. Mirror that
 	// behavior for DX12 root signatures so pre-skin dispatches never fall back to

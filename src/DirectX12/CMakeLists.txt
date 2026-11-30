@@ -155,6 +155,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12PreSkinRuntime.cpp
     ModRuntime/DX12LoadedResources.cpp
     ModRuntime/DX12DrawSrvReplacement.cpp
+    ModRuntime/DX12DirectDrawSrv.cpp
     ModRuntime/DX12BundleSrvMirror.cpp
     ModRuntime/DX12TextureOverrideMatching.cpp
     ModRuntime/DX12CommandListExecutor.cpp
@@ -291,7 +292,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
         $<TARGET_PROPERTY:DirectX12,INCLUDE_DIRECTORIES>)
     target_link_libraries(dx12_runtime_audit PRIVATE
         $<TARGET_PROPERTY:DirectX12,LINK_LIBRARIES> d3d12.lib)
-    target_compile_definitions(dx12_runtime_audit PRIVATE MIGOTO_DX=12)
+    target_compile_definitions(dx12_runtime_audit PRIVATE MIGOTO_DX=12 PROJECTBUNNY_DX12_AUDIT)
     target_compile_features(dx12_runtime_audit PRIVATE cxx_std_20)
     set_target_msvc_options(dx12_runtime_audit)
     set_target_common_definitions(dx12_runtime_audit)
@@ -306,6 +307,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_named_compute_buffer_views COMMAND dx12_runtime_audit --named-compute-buffer-views)
     add_test(NAME dx12_custom_compute_commands COMMAND dx12_runtime_audit --custom-compute-commands)
     add_test(NAME dx12_ordered_graphics_srv COMMAND dx12_runtime_audit --ordered-graphics-srv)
+    add_test(NAME dx12_sparse_draw_scene COMMAND dx12_runtime_audit --sparse-draw-scene)
     add_test(NAME dx12_preskin_reload_retirement COMMAND dx12_runtime_audit --preskin-reload-retirement)
     add_test(NAME dx12_physical_descriptor_shadow COMMAND dx12_runtime_audit --physical-descriptor-shadow)
     add_test(NAME dx12_hunting_descriptor_current COMMAND dx12_runtime_audit --hunting-descriptors)
@@ -317,5 +319,6 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     set_tests_properties(dx12_runtime_audit dx12_early_configuration dx12_declared_mod_buffer_arrays
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_physical_descriptor_shadow
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
-        dx12_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect PROPERTIES TIMEOUT 60)
+        dx12_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
+        dx12_sparse_draw_scene PROPERTIES TIMEOUT 60)
 endif()

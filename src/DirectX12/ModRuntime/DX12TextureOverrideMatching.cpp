@@ -223,6 +223,14 @@ bool TextureOverrideMatchesIaBinding(
 
 	if (indexBuffer)
 	{
+		// A guarded direct batch can set its IA resources inside a linked
+		// command list. The explicit index selector identifies the IB before
+		// the VM evaluates the shader condition or queues any draws.
+		if ((config.hasMatchIndexCount || config.hasMatchFirstIndex) &&
+			std::any_of(config.actions.begin(), config.actions.end(), [](const auto &action) {
+				return action.preferDirectDrawBatch;
+			}))
+			return true;
 		if (config.indexBufferResource.empty() &&
 			!TextureOverrideHasDrawKind(config, Bunny::CommandListActionKind::DrawIndexed))
 			return false;

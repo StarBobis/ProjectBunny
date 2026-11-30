@@ -1,6 +1,7 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12CustomCompute.h"
 #include "DX12CustomShaderCompile.h"
+#include "DX12DirectDrawSrv.h"
 #include "DX12ImmutableUploadAllocator.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
 
@@ -852,6 +853,26 @@ bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsComma
 		source.resource, view.SizeInBytes, view.StrideInBytes, DXGI_FORMAT_UNKNOWN};
 	return RecordBufferSnapshot(device, list, destination, input, source.resourceOffset,
 		sourceState, {input.format, input.stride}, session);
+}
+
+bool DX12SampleCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
+	DX12CustomComputeSession &session)
+{
+	auto *list = FindBufferCopyList(commandList);
+	if (!device || !list || destination.empty() || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+		return false;
+	const auto layout = DeclaredLayout(destination, {DXGI_FORMAT_UNKNOWN, view.StrideInBytes});
+	if (layout.stride != view.StrideInBytes || layout.format != DXGI_FORMAT_UNKNOWN)
+		return false;
+	auto sampled = DX12SampleDrawVertexRows(device, list, view);
+	if (!sampled)
+		return false;
+	Retain(list, session, sampled.Get());
+	gResourceAliases.Remove(destination);
+	session.snapshots.insert_or_assign(SnapshotKey(destination), DX12ComputeBufferSnapshot{
+		std::move(sampled), view.SizeInBytes, layout.stride, layout.format});
+	return true;
 }
 
 bool DX12CopyCustomComputeNativePalette(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,

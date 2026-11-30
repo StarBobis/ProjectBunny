@@ -248,6 +248,9 @@ public:
 		bool fromCaller = false;
 		// Resolved from the effective buffer view at playback, including on cache hits.
 		bool autoCount = false;
+		bool batchWithNext = false;
+		bool preferDirectBatch = false;
+		size_t directBatchDrawCount = 0;
 		std::shared_ptr<const std::vector<DrawSrvTablePatch>> orderedSrvPatches;
 		Microsoft::WRL::ComPtr<ID3D12PipelineState> callerPipeline;
 		bool requiresCallerPipeline = false;
@@ -297,10 +300,12 @@ public:
 	public:
 		DX12CurrentShaderResourceBinding binding;
 		D3D12_CPU_DESCRIPTOR_HANDLE replacementCpu = {};
+		Microsoft::WRL::ComPtr<ID3D12Resource> directResource;
 		DXGI_FORMAT replacementViewFormat = DXGI_FORMAT_UNKNOWN;
 		std::wstring resourceName;
 		std::string source;
 		bool compute = false;
+		D3D12_SHADER_VISIBILITY layoutOnlyStage = D3D12_SHADER_VISIBILITY_ALL;
 		UINT rootParameterIndex = 0;
 		D3D12_GPU_DESCRIPTOR_HANDLE originalTable = {};
 		D3D12_CPU_DESCRIPTOR_HANDLE targetCpu = {};
@@ -383,4 +388,15 @@ public:
 			return;
 		customElementRecords.push_back(record);
 	}
+};
+class DX12DirectDrawBatch;
+
+class DX12OrderedDrawBatch
+{
+public:
+	DX12DrawSrvBindingSnapshot originalBindings;
+	ID3D12DescriptorHeap *heap = nullptr;
+	std::vector<UINT> roots;
+	std::array<std::vector<D3D12_GPU_DESCRIPTOR_HANDLE>, 2> tables;
+	std::shared_ptr<const DX12DirectDrawBatch> direct;
 };

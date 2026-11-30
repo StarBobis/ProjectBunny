@@ -25,6 +25,8 @@ run = CommandListApply
 | `local $变量 = 表达式` | 局部值 |
 | `if/else if/elif/else/endif` | 分支 |
 | `run = CommandList名称` | 调用 |
+| `run_draw_batch = CommandList名称` | 调用并成对准备连续两个显式索引绘制的 SRV 表 |
+| `run_direct_draw_batch = CommandList名称` | 优先用原堆的预留槽完成连续两个显式索引绘制的换绑 |
 | `run = CustomShader名称` | 调用自定义着色器元素 |
 | `CheckTextureOverride = ps-t0` | 检查固定槽的覆盖规则 |
 | `handling = skip` | 跳过原始 draw/dispatch |
@@ -45,6 +47,30 @@ run = CommandListApply
 用 `ps-t4 = ref ResourceNormalMap unless_null` 或 `vs-t4 = ref ResourceNormalMap unless_null` 做可选绑定。资源为空或无法解析时保留同一次绘制原有的绑定，包括前面命令已经选中的替换纹理。
 
 计算 `CustomShader` 可设置 `compute_ini_params = local`。此时该次调用的 `xN/yN/zN/wN` 从零开始，按执行顺序写入和读取，供其 `t120` 的 `IniParams` 使用。局部值在调用结束后释放，其他命令列表继续使用自己的参数。默认模式沿用全局 `IniParams`。
+
+## 两个绘制批量换绑
+
+`run_draw_batch` 用在匹配后的绘制命令列表里。先完成蒙皮并绑定输出 VB，再调用包含两个 `drawindexed` 的列表。每个子绘制前可以设置自己的贴图。加载器在录制第一个子绘制前准备好两个表，在同一个堆里共享相同的表。原生表版本和修改的槽位保持一致时可以复用已准备的表。
+
+    run_draw_batch = CommandListBodyPair
+
+    [CommandListBodyPair]
+    ps-t0 = ResourceBodyDiffuse
+    drawindexed = 28836, 0, 0
+    ps-t0 = ResourceTrimDiffuse
+    drawindexed = 576, 41178, 0
+
+当前批量路径覆盖同一个原生 Draw 下的两个显式索引绘制，沿用同一个原生图形根签名。无法批量准备时，继续按命令列表的原顺序执行。
+
+`run_direct_draw_batch` 使用相同的子列表格式。启动前在主 `d3dx.ini` 的 `[System]` 中设 `reserve_direct_draw_slots = 1`。兼容的固定 SRV 在原描述符堆的预留槽里写入一次，绘制时用同一份着色器和拆分后的根签名绑定。预留预算从 64 槽起步，使用量超过一半时为后续新堆翻倍，上限 4096 槽。动态索引数组、原生签名不兼容或当前堆的预留槽耗尽时回退到批量表路径。已有预留堆上的批量指令可通过 F10 切换。
+
+三个及以上的显式索引子绘制也可用 `run_direct_draw_batch` 一起录制，最多 16 条。子绘制共享当前 IB 和 VB，每条 Draw 前可以指定自己的固定贴图槽。可先用 `dx12_draw_plan` 从 F8 生成渲染阶段的着色器条件，再把这一组 Draw 写进配置。
+
+子列表也可以包含一次 `drawindexed = from_caller` 和固定的 VS／PS Texture2D 槽赋值。该形式可用于关闭逻辑记录和物理镜像后的直接绑定测试。它沿用调用方的几何和实例参数，准备成功就以新贴图录制一次。`[DX12Gates]` 的 `mod_draw_srv_direct` 和 `mod_draw_srv_legacy` 分别控制两条路线。开启 `mod_draw_srv_direct_strict` 时，直接绑定准备失败会拒绝该 Draw，并记录 `DirectDrawCallerRejected` 或 `DirectDrawPairRejected`。这三个开关支持 F10 热重载。依赖原描述符内容的查找和原生骨骼采集需要各自的记录路径。
+
+当前绘制的原生 VB 若为 40 字节的 `POSITION(float3) / NORMAL(float3) / TANGENT(float4)`，可用 `ResourcePose = sample vb0` 取得一份 GPU 顶点采样，供同一命令列表内的自定义计算读取。采样走 IA 和无光栅化的流输出，要求当前允许独立 GPU 命令且游戏未绑定流输出。需要继续绘制模型时，等采样与自定义计算成功后再执行 `handling = skip`。
+
+需要让一份 IB 配置兼容多种像素着色器时，可用 `draw_rt_count()` 读取当前 PSO 的颜色目标数量，用 `ps_declares_texture(3)` 判断 PS 是否在空间 0 声明了 `t3` 纹理。两项来自管线布局与着色器反射，关闭描述符逻辑记录和物理镜像时仍可使用。管线资料缺失时，颜色目标数返回 `-1`，纹理声明返回 `0`。
 
 ## pre / post
 

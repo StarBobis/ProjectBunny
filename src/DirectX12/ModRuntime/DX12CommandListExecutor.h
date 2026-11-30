@@ -1,5 +1,6 @@
 #pragma once
 #include "DX12CustomCompute.h"
+#include "DX12DirectDrawSrv.h"
 
 // DX12CommandListExecutor.h - part of DX12ModRuntimeInternal.h, included from it at the split position.
 // Not meant to be included directly.
@@ -439,6 +440,39 @@ public:
 		AppendOrderedDraw(std::move(draw));
 	}
 
+	void RunLinkedDrawList(const Bunny::CommandListAction &action, const Bunny::CommandListConfig &config,
+		int depth, bool includePost, const DX12TextureOverrideMatch *thisMatch)
+	{
+		if (!action.batchDraws || !mReplacement || includePost) {
+			RunCommandList(config, depth, includePost, thisMatch);
+			return;
+		}
+		const size_t first = mReplacement->draws.size();
+		const size_t dispatchCount = mReplacement->dispatches.size();
+		const bool previousDirectLayout = mUseDirectDrawLayout;
+		if (action.preferDirectDrawBatch && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
+			!DX12StageGates::CompleteLogical())
+			mUseDirectDrawLayout = true;
+		RunCommandList(config, depth, includePost, thisMatch);
+		mUseDirectDrawLayout = previousDirectLayout;
+		if (action.preferDirectDrawBatch && mReplacement->draws.size() > first + 2 &&
+			mReplacement->dispatches.size() == dispatchCount) {
+			mReplacement->draws[first].directBatchDrawCount = mReplacement->draws.size() - first;
+			return;
+		}
+		if (action.preferDirectDrawBatch && mReplacement->draws.size() == first + 1 &&
+			mReplacement->dispatches.size() == dispatchCount && mReplacement->draws[first].indexed &&
+			mReplacement->draws[first].fromCaller) {
+			mReplacement->draws[first].preferDirectBatch = true;
+			return;
+		}
+		if (mReplacement->draws.size() == first + 2 &&
+			mReplacement->dispatches.size() == dispatchCount) {
+			mReplacement->draws[first].batchWithNext = true;
+			mReplacement->draws[first].preferDirectBatch = action.preferDirectDrawBatch;
+		}
+	}
+
 	void AppendOrderedDraw(DX12ModIaReplacement::DrawCall draw)
 	{
 		draw.orderedSrvPatches = mOrderedGraphicsSrvPatches;
@@ -607,15 +641,12 @@ public:
 				return;
 			if (target.stage == Bunny::CommandListShaderStage::Pixel)
 				mPixelShaderResourceNames.erase(target.slot);
-			if (mOrderedGraphicsSrvPatches) {
-				using Patches = std::vector<DX12ModIaReplacement::DrawSrvTablePatch>;
-				auto patches = std::make_shared<Patches>(*mOrderedGraphicsSrvPatches);
-				const auto removed = std::erase_if(*patches, [&target](const auto &patch) {
+			const auto matchesTarget = [&target](const auto &patch) {
 					return DescriptorBindingMatchesTarget(patch.binding, target);
-				});
-				if (removed)
-					mOrderedGraphicsSrvPatches = std::move(patches);
-			}
+			};
+			if (mOrderedGraphicsSrvPatches &&
+				std::any_of(mOrderedGraphicsSrvPatches->begin(), mOrderedGraphicsSrvPatches->end(), matchesTarget))
+				std::erase_if(WritableOrderedSrvPatches(), matchesTarget);
 			if (mShaderResourceOverrideBindingsByTarget.erase(cacheKey)) {
 				InvalidateGraphicsSrvBindingCaches();
 				InvalidateTargetCaches();
@@ -625,6 +656,13 @@ public:
 			if (!preserveSrvOnNull)
 				clearOrderedSlot();
 			return true;
+		}
+		if (graphicsSrv && mUseDirectDrawLayout && mReplacement) {
+			if (DX12QueueDirectDrawTexture(mDevice, mCommandList, target, resourceName, WritableOrderedSrvPatches()))
+				return true;
+			if (!preserveSrvOnNull)
+				clearOrderedSlot();
+			return false;
 		}
 		std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
 		DX12LoadedResource *drawTexture = nullptr;
@@ -656,11 +694,9 @@ public:
 				}
 			}
 			if (!requests.empty()) {
-				using Patches = std::vector<DX12ModIaReplacement::DrawSrvTablePatch>;
-				auto patches = mOrderedGraphicsSrvPatches ?
-					std::make_shared<Patches>(*mOrderedGraphicsSrvPatches) : std::make_shared<Patches>();
-				if (DX12DrawSrvReplacementUtils::QueueRequests(requests, patches.get()))
-					mOrderedGraphicsSrvPatches = std::move(patches);
+				auto &patches = WritableOrderedSrvPatches();
+				if (!DX12DrawSrvReplacementUtils::QueueRequests(requests, &patches) && patches.empty())
+					mOrderedGraphicsSrvPatches.reset();
 			}
 		}
 		// UI-texture bookkeeping: pixel-stage shader-resource assignments in
@@ -673,6 +709,18 @@ public:
 		InvalidateGraphicsSrvBindingCaches();
 		InvalidateTargetCaches();
 		return true;
+	}
+
+	// Pin a patch snapshot at a draw boundary. Assignments before the next
+	// draw keep editing the same vector after the first copy-on-write.
+	std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &WritableOrderedSrvPatches()
+	{
+		using Patches = std::vector<DX12ModIaReplacement::DrawSrvTablePatch>;
+		if (!mOrderedGraphicsSrvPatches)
+			mOrderedGraphicsSrvPatches = std::make_shared<Patches>();
+		else if (mOrderedGraphicsSrvPatches.use_count() != 1)
+			mOrderedGraphicsSrvPatches = std::make_shared<Patches>(*mOrderedGraphicsSrvPatches);
+		return *mOrderedGraphicsSrvPatches;
 	}
 
 	// Runtime form of the "this = ResourceX" binding directive: replaces the
@@ -1230,6 +1278,16 @@ public:
 
 	UINT64 ReadOriginalPixelSrvProperty(UINT slot, MigotoCommandVmUtils::PixelSrvProperty property)
 	{
+		using Property = MigotoCommandVmUtils::PixelSrvProperty;
+		if (property == Property::ColorTargetCount || property == Property::DeclaredTexture) {
+			if (!mDirectPassLayout) {
+				const auto *runtime = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr;
+				mDirectPassLayout = DX12GetDirectDrawPassLayout(runtime ? runtime->pipelineState : nullptr);
+			}
+			if (property == Property::ColorTargetCount)
+				return mDirectPassLayout->colorTargets;
+			return mDirectPassLayout->pixelReflected && slot < 64 && ((mDirectPassLayout->pixelTextures >> slot) & 1) != 0;
+		}
 		auto &cache = mScratch->originalPixelSrvMetadata;
 		auto found = std::find_if(cache.begin(), cache.end(),
 			[slot](const auto &entry) { return entry.shaderRegister == slot; });
@@ -1257,12 +1315,13 @@ public:
 			cache.push_back(entry);
 			found = std::prev(cache.end());
 		}
-		using Property = MigotoCommandVmUtils::PixelSrvProperty;
 		switch (property) {
 		case Property::Format: return found->format;
 		case Property::Width: return found->width;
 		case Property::Height: return found->height;
 		case Property::Mips: return found->mips;
+		case Property::DeclaredTexture:
+		case Property::ColorTargetCount: break;
 		}
 		return 0;
 	}
@@ -1736,6 +1795,26 @@ public:
 			return;
 		}
 		const auto value = Bunny::IniDocumentText::Trim(action.value);
+		if (MigotoIniCommandListUtils::StartsWithI(value, L"sample ")) {
+			Bunny::CommandListTarget target;
+			const auto *runtime = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr;
+			if (!mExecuteCommands || !mDevice || !runtime ||
+				!Bunny::MigotoCommandListParser::ParseTarget(Bunny::IniDocumentText::Trim(value.substr(7)), &target) ||
+				target.kind != Bunny::CommandListTargetKind::VertexBuffer || target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+				return;
+			if (!mComputeSession)
+				mComputeSession = std::make_unique<DX12CustomComputeSession>();
+			const auto name = Bunny::IniDocumentText::Trim(action.resource);
+			if (runtime->ia.hasVertexBuffer[target.slot] && DX12SampleCustomComputeVertexBuffer(
+				mDevice, mCommandList, name, runtime->ia.vertexBuffers[target.slot], *mComputeSession)) {
+				observedDynamicCommandState = true;
+				mChanged = true;
+			} else {
+				mComputeSession->snapshots.insert_or_assign(Bunny::IniDocumentText::ToLower(name), DX12ComputeBufferSnapshot{});
+				DX12_PROF_COUNT("Rm.DirectDrawVertexStreamRejected");
+			}
+			return;
+		}
 		if (MigotoIniCommandListUtils::StartsWithI(value, L"copy ")) {
 			const auto name = Bunny::IniDocumentText::Trim(action.resource);
 			constexpr std::wstring_view unlessNull = L" unless_null";
@@ -1930,7 +2009,7 @@ public:
 				const std::shared_ptr<const Bunny::CommandListConfig> config =
 					SnapshotCommandListConfig(action.commandList);
 				if (config) {
-					RunCommandList(*config, depth + 1, includePost, thisMatch);
+					RunLinkedDrawList(action, *config, depth + 1, includePost, thisMatch);
 				}
 				else {
 					DX12_LOG("DX12PresentDiag",
@@ -2041,7 +2120,7 @@ public:
 				const std::shared_ptr<const Bunny::CommandListConfig> config =
 					SnapshotCommandListConfig(action.commandList);
 				if (config)
-					RunCommandList(*config, depth + 1, includePost, thisMatch);
+					RunLinkedDrawList(action, *config, depth + 1, includePost, thisMatch);
 				break;
 			}
 			case Bunny::CommandListActionKind::CheckTextureOverride: {
@@ -2190,6 +2269,8 @@ public:
 	bool mSkipDirectDescriptorTargetsActive = false;
 	bool mDescriptorTextureOverrideCachePrebuilt = false;
 	bool mGraphicsSrvBindingsResolved = false;
+	bool mUseDirectDrawLayout = false;
+	std::optional<DX12DirectDrawPassLayout> mDirectPassLayout;
 	bool mResolvedGraphicsSrvBindingsResolved = false;
 	bool mGraphicsSrvBindingsByTargetResolved = false;
 	bool mGraphicsSrvTextureOverrideCacheResolved = false;
@@ -2227,6 +2308,6 @@ public:
 	DX12ComputeResources mComputeResources;
 	std::unique_ptr<DX12CustomComputeSession> mComputeSession;
 	std::vector<const Bunny::DX12CustomShaderElementSpec *> mCallerGraphicsStates;
-	std::shared_ptr<const std::vector<DX12ModIaReplacement::DrawSrvTablePatch>> mOrderedGraphicsSrvPatches;
+	std::shared_ptr<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>> mOrderedGraphicsSrvPatches;
 	MigotoCommandVmUtils::State mVm;
 };

@@ -305,6 +305,8 @@ public:
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
 	IUnknown *commandListIdentity = nullptr;
 	bool independentComputeAllowed = true;
+	bool streamOutputTracked = false;
+	UINT streamOutputMask = 0;
 	std::shared_ptr<DX12RecordingBufferSnapshots> recordingBufferSnapshots;
 	std::shared_ptr<DX12RecordingComputeResources> recordingComputeResources;
 	DX12CallerOutputs callerOutputs;

@@ -47,6 +47,7 @@ hunting = 2
 | Draw 匹配、命令准备、替换提交、后置命令 | `mod_draw_match`、`mod_draw_commands`、`mod_draw_apply`、`mod_draw_post` |
 | Dispatch 规则、PreSkin 绑定探测、PreSkin 匹配和应用、PreSkin 预热、自定义计算 | `mod_dispatch`、`mod_preskin_probe`、`mod_preskin_apply`、`mod_preskin_preload`、`mod_custom_compute` |
 | 资源视图准备、绑定时静态模型替换、写入时静态贴图替换、Draw 的 SRV 应用 | `mod_resource_views`、`mod_static_ia`、`mod_static_srv`、`mod_draw_srv` |
+| Draw 的直接绑定、旧批量镜像、直接绑定失败时拒绝绘制 | `mod_draw_srv_direct`、`mod_draw_srv_legacy`、`mod_draw_srv_direct_strict` |
 | 描述符堆注册和逻辑记录总开关 | `descriptor_heap`、`descriptor_logical` |
 | 各类型逻辑写入 | `descriptor_cbv`、`descriptor_srv`、`descriptor_uav`、`descriptor_rtv`、`descriptor_dsv`、`descriptor_sampler`、`descriptor_feedback` |
 | 逻辑拷贝、版本快速比较、完整 F8 的描述符历史 | `descriptor_copy_ranges`、`descriptor_copy_simple`、`descriptor_version_probe`、`descriptor_history` |

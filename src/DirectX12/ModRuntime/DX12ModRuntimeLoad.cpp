@@ -908,7 +908,10 @@ bool TextureOverridesHaveDrawSrvReplacement(
 			if (!config.drawPsSrvResources.empty() ||
 			    !config.drawVsSrvResources.empty() ||
 			    !config.drawReplaceThisResource.empty() ||
-			    config.hasConditionalThisReplacement)
+			    config.hasConditionalThisReplacement ||
+			    std::any_of(config.actions.begin(), config.actions.end(), [](const auto &action) {
+				    return action.preferDirectDrawBatch;
+			    }))
 				return true;
 		}
 	}
@@ -2265,7 +2268,7 @@ void BuildCompiledShaderOverridePlanFromParts(
 	for (const Bunny::CommandListAction &action : actions) {
 		if (action.kind == Bunny::CommandListActionKind::Run) {
 			auto commandPlan = compiledCommandListPlans.find(action.commandList);
-			if (commandPlan == compiledCommandListPlans.end() ||
+			if (action.batchDraws || commandPlan == compiledCommandListPlans.end() ||
 			    commandPlan->second.unsupported) {
 				plan->unsupported = true;
 				return;
@@ -2325,7 +2328,7 @@ bool CompileCommandListPlanRecursive(
 		if (action.kind == Bunny::CommandListActionKind::Run)
 		{
 			DX12CompiledCommandListPlan childPlan;
-			if (!CompileCommandListPlanRecursive(
+			if (action.batchDraws || !CompileCommandListPlanRecursive(
 					action.commandList, commandLists, compiledPlans, visiting, &childPlan))
 			{
 				plan.unsupported = true;
@@ -2466,7 +2469,7 @@ void BuildDx12CompiledTextureOverridePlans(
 						switch (action.kind) {
 						case Bunny::CommandListActionKind::Run: {
 							auto commandPlan = compiledCommandListPlans.find(action.commandList);
-							if (commandPlan == compiledCommandListPlans.end() ||
+							if (action.batchDraws || commandPlan == compiledCommandListPlans.end() ||
 								commandPlan->second.unsupported) {
 								plan.hasUnsupportedCommandActions = true;
 								break;
