@@ -1841,7 +1841,8 @@ public:
 				DX12IaReplacementExecutor::RestoreStaticTemplateIa(
 					commandList, mutableRuntimeState, callbacks);
 			}
-			if (drawDecision->staticReplacementReady &&
+			if (DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply) &&
+			    drawDecision->staticReplacementReady &&
 			    drawDecision->staticReplacementSnapshot) {
 				DX12_PROF_CPU_STAGE(
 					"IaReplacement",
@@ -2759,6 +2760,11 @@ public:
 				mutableRuntimeState->drawDecision.staticReplacementReady = true;
 			}
 			if (preparedReplacement) {
+				if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply)) {
+					DX12_PROF_STAGE_END(DrawModPrepareOverride);
+					DX12_PROF_STAGE_END(DrawOverride);
+					return false;
+				}
 				DX12_PROF_CPU_STAGE(
 					"IaReplacement",
 					"prepare_shader_override_match",

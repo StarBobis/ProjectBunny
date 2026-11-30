@@ -384,6 +384,9 @@ LiveCall::~LiveCall()
 
 std::string LiveArm(const LiveSelector &selector)
 {
+	if (!DX12StageGates::CompleteLogical() &&
+		selector.binding != Binding::Ib && selector.binding != Binding::Vb)
+		return Error("This binding requires descriptor tracking. IB and VB capture are available.");
 	std::lock_guard lock(liveLock);
 	if (InFlight())
 		return Error("A live GPU capture is already in flight.");

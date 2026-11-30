@@ -163,6 +163,60 @@ def run_submit_wake(client, target, work):
         print(f"{object_type}: {len(waits)} waits, {len(signals)} matching signal calls, {len(events)} total events")
 
 
+
+def run_hunting_hud_only(client, target):
+    client.rpc("initialize", {"protocolVersion": "2025-11-25"})
+    until(lambda: client.tool("discover"), lambda value: target.pid in value["pids"] or target.poll() is not None)
+    require(target.poll() is None, f"workload exited during startup: {target.returncode}")
+
+    def call(tool, **kwargs):
+        return client.tool(tool, pid=target.pid, **kwargs)
+
+    status = call("status")
+    require(status["hunting_hud_only"] and not status["hunting"], status)
+    require(not call("timing_background")["hud"], "HUD stays off until requested")
+    require(not call("command_lists")["total"], "the test Mod must remain unloaded")
+    require(call("hotkey", action="reload_config")["reload_result"] == "ok",
+            "F10 reloads the primary configuration even with Mod loading disabled")
+    require(not call("command_lists")["total"], "F10 did not load the disabled Mod")
+    call("hotkey", action="analyse_frame", expect_error="requires descriptor tracking")
+    call("hotkey", action="monitor_performance")
+    require(call("timing_background")["hud"] and not call("status")["hunting"],
+            "the HUD works with Hunting off")
+    until(lambda: call("profiling"), lambda value: value["version"] > 0 and value["mode"] == "Overview")
+    for _ in range(4):
+        if not call("timing_background")["hud"]:
+            break
+        call("hotkey", action="monitor_performance")
+    require(not call("timing_background")["hud"], "the HUD cycles back to off")
+    status = call("hotkey", action="toggle_hunting")
+    require(status["hunting"] and not call("timing_background")["hud"],
+            "Hunting works with the HUD off")
+    # A hunting action must still see the actual native vertex-buffer binds.
+    call("hotkey", action="next_vertexbuffer")
+    hunted = until(lambda: call("hunting"), lambda value: value["enabled"] and "VB:1/" in value["text"])
+
+    trace = call("submit_wake_trace", thread="WakeProbeSemaphore", duration_ms=650,
+                 cpu_stages=True, descriptor_details=True)
+    finished = until(lambda: call("submit_wake_status"), lambda value: value["state"] == "complete")
+    stages = set()
+    offset = 0
+    while offset < finished["events"]:
+        page = call("submit_wake_events", trace_id=trace["trace_id"], offset=offset)
+        require(page["next_offset"] > offset, page)
+        offset = page["next_offset"]
+        stages.update(s["stage"] for row in page["events"] for s in row.get("cpu_stages", []) if s["calls"])
+    require("CopyDescriptors.Original" in stages, stages)
+    require(not any("Descriptors.Record" in stage or stage.startswith(("CbvDetail.", "CopyDetail."))
+                    or stage == "CreateConstantBufferView.Record" for stage in stages), stages)
+    call("hotkey", action="monitor_performance")
+    status = call("hotkey", action="toggle_hunting")
+    require(not status["hunting"] and call("timing_background")["hud"],
+            "turning off Hunting leaves the HUD enabled")
+    print(json.dumps({"hunting": hunted, "hud": call("profiling")["mode"], "descriptor_stages": sorted(stages)},
+                     ensure_ascii=False))
+
+
 def run(client, target, work):
     init = client.rpc("initialize", {"protocolVersion": "2025-11-25"})
     require(init["serverInfo"]["name"] == "projectbunny-dx12", init)
@@ -324,7 +378,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", required=True, type=Path)
     parser.add_argument("--workload", required=True, type=Path)
-    parser.add_argument("--submit-wake-only", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--submit-wake-only", action="store_true")
+    modes.add_argument("--hunting-hud-only", action="store_true")
+    parser.add_argument("--debug-layer", action="store_true")
     args = parser.parse_args()
     root = args.dll.resolve().parent
     client = Client()
@@ -333,12 +390,22 @@ if __name__ == "__main__":
         workload = work / args.workload.name
         shutil.copyfile(args.dll, work / "d3d12.dll")
         shutil.copyfile(args.workload, workload)
+        if args.debug_layer:
+            (work / "debug-layer").touch()
         (work / "d3dx.ini").write_text(
             "[System]\nmcp_enabled = 1\nmcp_trace_startup_frames = 6\ncheck_foreground_window = 1\n[Hunting]\nhunting = 2\n"
             "[Constants]\nglobal $probe = 0\n[KeyProbe]\nkey = Q\ntype = hold\n$probe = 1\n"
             "run = CommandListProbe\n[CommandListProbe]\n$probe = 7\n"
             "[ShaderRegexProbeTrigger]\nshader_model = ps_5_0\nCheckTextureOverride = ib\n", encoding="ascii")
-        if args.submit_wake_only:
+        if args.hunting_hud_only:
+            (work / "hunting-hud-only-test").touch()
+            (work / "submit-wake-test").touch()
+            (work / "d3dx.ini").write_text(
+                "[System]\nmcp_enabled = 1\nhunting_hud_only = 1\n[Hunting]\nhunting = 2\n"
+                "monitor_performance = ctrl no_shift no_alt F9\n"
+                "[CommandListUnexpectedMod]\nhandling = skip\n[Present]\nrun = CommandListUnexpectedMod\n",
+                encoding="ascii")
+        elif args.submit_wake_only:
             (work / "submit-wake-test").touch()
             (work / "d3dx.ini").write_text("[System]\nmcp_enabled = 1\n", encoding="ascii")
         else:
@@ -347,10 +414,23 @@ if __name__ == "__main__":
             target = subprocess.Popen([str(workload)], cwd=work, stdout=log, stderr=log,
                                       creationflags=subprocess.CREATE_NO_WINDOW)
             try:
-                if args.submit_wake_only:
-                    run_submit_wake(client, target, work)
+                if args.hunting_hud_only or args.submit_wake_only:
+                    if args.hunting_hud_only:
+                        run_hunting_hud_only(client, target)
+                    else:
+                        run_submit_wake(client, target, work)
                     (work / "stop").touch()
                     require(target.wait(timeout=8) == 0, f"workload failed to stop: {target.returncode}")
+                    if args.debug_layer:
+                        log.seek(0)
+                        debug_log = log.read()
+                        require("D3D12 debug layer enabled." in debug_log and "D3D12 error:" not in debug_log,
+                                debug_log[-6000:])
+                    if args.hunting_hud_only:
+                        proxy_log = (work / "d3d12_log.txt").read_text(encoding="utf-8", errors="replace")
+                        require("event=pipeline_ready format=24" in proxy_log and
+                                "event=overlay_submit records=0 text=1 submitted=1" in proxy_log,
+                                proxy_log[-6000:])
                 else:
                     run(client, target, work)
             except BaseException:

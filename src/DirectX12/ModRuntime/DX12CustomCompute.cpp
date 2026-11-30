@@ -961,7 +961,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	const Bunny::DX12CustomShaderElementSpec &spec, const DX12ComputeResources &resources,
 	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams)
 {
-	if (!device || !commandList ||
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModCustomCompute) || !device || !commandList ||
 		std::any_of(groups.begin(), groups.end(), [](UINT group) { return !group || group > 65535; }))
 		return false;
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(

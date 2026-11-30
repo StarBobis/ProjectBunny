@@ -673,7 +673,7 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(DescriptorCbvWrapper, Original);
 				mDevice->CreateConstantBufferView(pDesc, DestDescriptor);
 			}
-			{
+			if (DX12StageGates::DescriptorWriteWork(DX12StageGates::Gate::DescriptorCbv, DX12StageGates::Gate::MirrorCbv)) {
 				DX12_PROF_CREATE_SCOPE(DescriptorCbvWrapper, Record);
 				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::CbvRecord);
 				DX12ResourceTrackerHookRuntime::RecordCreatedConstantBufferView(
@@ -690,11 +690,16 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(DescriptorSrvWrapper, Prepare);
 				resource = DX12WrapperRuntimeUtils::UnwrapResource(pResource);
 			}
+			const bool record = DX12StageGates::DescriptorWriteWork(
+				DX12StageGates::Gate::DescriptorSrv, DX12StageGates::Gate::MirrorSrv);
+			if (record && DX12ResourceTrackerHookRuntime::TryWriteStaticShaderResourceView(
+				mDevice, resource, pDesc, DestDescriptor))
+				return;
 			{
 				DX12_PROF_CREATE_SCOPE(DescriptorSrvWrapper, Original);
 				mDevice->CreateShaderResourceView(resource, pDesc, DestDescriptor);
 			}
-			{
+			if (record) {
 				DX12_PROF_CREATE_SCOPE(DescriptorSrvWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(
 					mDevice, resource, pDesc, DestDescriptor);
@@ -714,14 +719,15 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(DescriptorUavWrapper, Prepare);
 				resource = DX12WrapperRuntimeUtils::UnwrapResource(pResource);
 				counterResource = DX12WrapperRuntimeUtils::UnwrapResource(pCounterResource);
-				descToUse = DX12ResourceTrackerHookRuntime::PrepareUavDesc(
-					resource, pDesc, &adjustedDesc, "CreateUnorderedAccessView");
+				if (DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinApply))
+					descToUse = DX12ResourceTrackerHookRuntime::PrepareUavDesc(
+						resource, pDesc, &adjustedDesc, "CreateUnorderedAccessView");
 			}
 			{
 				DX12_PROF_CREATE_SCOPE(DescriptorUavWrapper, Original);
 				mDevice->CreateUnorderedAccessView(resource, counterResource, descToUse, DestDescriptor);
 			}
-			{
+			if (DX12StageGates::DescriptorWriteWork(DX12StageGates::Gate::DescriptorUav, DX12StageGates::Gate::MirrorUav)) {
 				DX12_PROF_CREATE_SCOPE(DescriptorUavWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedUnorderedAccessView(
 					mDevice, resource, counterResource, descToUse, DestDescriptor);
@@ -741,7 +747,7 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(DescriptorRtvWrapper, Original);
 				mDevice->CreateRenderTargetView(resource, pDesc, DestDescriptor);
 			}
-			{
+			if (DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorRtv)) {
 				DX12_PROF_CREATE_SCOPE(DescriptorRtvWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedRenderTargetView(resource, pDesc, DestDescriptor);
 			}
@@ -760,7 +766,7 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(DescriptorDsvWrapper, Original);
 				mDevice->CreateDepthStencilView(resource, pDesc, DestDescriptor);
 			}
-			{
+			if (DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorDsv)) {
 				DX12_PROF_CREATE_SCOPE(DescriptorDsvWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedDepthStencilView(resource, pDesc, DestDescriptor);
 			}
@@ -773,7 +779,7 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(SamplerWrapper, Original);
 				mDevice->CreateSampler(pDesc, DestDescriptor);
 			}
-			{
+			if (DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorSampler)) {
 				DX12_PROF_CREATE_SCOPE(SamplerWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedSampler(pDesc, DestDescriptor);
 			}
@@ -793,7 +799,7 @@ class DeviceWrapper
 					NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes,
 					DescriptorHeapsType);
 			}
-			{
+			if (DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(DescriptorHeapsType)) {
 				DX12_PROF_CREATE_SCOPE(CopyDescriptorsWrapper, Record);
 				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::DescriptorCopyRecord);
 				DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
@@ -816,7 +822,7 @@ class DeviceWrapper
 			}
 			if (NumDescriptors &&
 					DestDescriptorRangeStart.ptr != SrcDescriptorRangeStart.ptr &&
-					DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(DescriptorHeapsType)) {
+					DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(DescriptorHeapsType, true)) {
 				DX12_PROF_CREATE_SCOPE(CopyDescriptorsSimpleWrapper, Record);
 				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::DescriptorCopySimpleRecord);
 				DX12ResourceTrackerHookRuntime::RecordCopiedDescriptorsSimple(

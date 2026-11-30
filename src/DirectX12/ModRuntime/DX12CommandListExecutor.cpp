@@ -147,6 +147,8 @@ bool IaTriggeredCandidatesDependOnActivePreSkin(
 
 void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
+		return;
 #if DX12_TIMING_BUILD
 	// Arm the freeze watchdog with the first frame boundary; cheap no-op
 	// afterwards (single interlocked check per frame).
@@ -172,7 +174,8 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 	// Without pre-skin candidates there is no active-producer set to clear
 	// and no idle tracking to maintain: skip the per-frame exclusive lock
 	// entirely instead of serializing recording threads on it for nothing.
-	if (gHasPreSkinTextureOverrideCandidates != 0) {
+	if (gHasPreSkinTextureOverrideCandidates != 0 &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinProbe)) {
 		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gPreSkinLock, "Lock.preSkinExclusive");
 		MarkFrameBoundaryStage("pre_skin_clear_locked");
 		// Track idle frames: if no active pre-skin overrides existed last frame, count idle.
@@ -211,7 +214,9 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 		static LONG sOutputResizePreloadIdleFrames = 0;
 		static UINT sOutputResizePreloadFrameBudget = 0;
 		const UINT64 preloadGeneration = DX12ModGetReloadGenerationFast();
-		if (gHasPreSkinTextureOverrideCandidates != 0 &&
+		const bool preloadPreSkin = gHasPreSkinTextureOverrideCandidates != 0 &&
+			DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinPreload);
+		if (preloadPreSkin &&
 			sPreSkinResourcesPreloadedGeneration != preloadGeneration)
 		{
 			ID3D12Device *preloadDevice = nullptr;
@@ -225,7 +230,7 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 				preloadDevice->Release();
 			}
 		}
-		if (gHasPreSkinTextureOverrideCandidates != 0)
+		if (preloadPreSkin)
 		{
 			if (sOutputResizePreloadGeneration != preloadGeneration)
 			{
@@ -293,6 +298,10 @@ bool DX12ModPreparePresentReplacement(
 	std::vector<DX12PendingResourceViewRequest> pendingResourceViews;
 	bool changed = RunNamedCommandList(
 		device, commandList, L"Present", replacement, &pendingResourceViews);
+	if (!pendingResourceViews.empty() && !DX12StageGates::Enabled(DX12StageGates::Gate::ModResourceViews)) {
+		device->Release();
+		return false;
+	}
 	DX12MarkStage("prepare_run_named_done");
 	DX12IaHashState emptyIa = EmptyIaHashState();
 	changed |= ApplyPendingResourceViewsForCommandList(
@@ -940,7 +949,8 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain)
 
 	std::vector<DX12ModIaReplacement::CustomElementRecord> records;
 	ID3D12Device *modDevice = nullptr;
-	const bool hasModOverlay = TakePendingPresentOverlay(swapChain, &records, &modDevice);
+	const bool hasModOverlay = DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent) &&
+		TakePendingPresentOverlay(swapChain, &records, &modDevice);
 	const bool hasOverlayText = DX12NativeOverlayHasContent();
 	if (!hasModOverlay && !hasOverlayText) {
 		if (modDevice)
@@ -1351,6 +1361,8 @@ bool ApplyPendingResourceViewsForCommandList(
 	const std::vector<DX12PendingResourceViewRequest> &requests,
 	DX12ModIaReplacement *replacement)
 {
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModResourceViews))
+		return false;
 	bool changed = false;
 	for (const DX12PendingResourceViewRequest &request : requests) {
 		changed |= AppendResourceViewsForCommandList(
@@ -1553,6 +1565,8 @@ static void DX12TraceFrameKeyVariables()
 
 void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
+		return;
 	if (gHasKeyBindings.load(std::memory_order_acquire))
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
 	else if (!MigotoCommandVmUtils::PersistDirty())
@@ -1562,6 +1576,8 @@ void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<
 
 void ProcessDx12KeyBindingsForFrame(const std::optional<DX12FrameInput> &input)
 {
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
+		return;
 #if DX12_TIMING_BUILD
 	// Register the key diagnostics sink lazily on the first frame so it is
 	// armed after the log file is already open.

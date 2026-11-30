@@ -535,7 +535,8 @@ public:
 				cpuHandle,
 				D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES,
 				&resolved);
-			if (resolvedKnownHeap && resolved.heap && resolved.heap->stateLocks &&
+			if (DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorReuse) &&
+				resolvedKnownHeap && resolved.heap && resolved.heap->stateLocks &&
 				resolved.heap->stateLocks->PublishedSlotValueEquals(
 					resolved.slot,
 					record.valueId)) {
@@ -677,7 +678,7 @@ public:
 		// per frame, and the published-value probe only needs the hash. The
 		// caller shares the heap resolution with the physical mirror write.
 		const bool resolvedKnownHeap = resolved.heap != nullptr;
-		{
+		if (DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorReuse)) {
 			DescriptorPart<Detail> part(sample, CpuStage::CbvVersionProbe);
 			if (resolvedKnownHeap && resolved.heap->stateLocks &&
 					resolved.heap->stateLocks->PublishedSlotValueEquals(resolved.slot, valueId))
@@ -849,7 +850,7 @@ public:
 		D3D12_CPU_DESCRIPTOR_HANDLE dest)
 	{
 		auto *heap = source.heap;
-		if (!heap || !heap->readable)
+		if (!heap || !heap->readable || !DX12StageGates::CompleteMirror())
 			return false;
 		return heap->readable->CopyTo(source.slot, count, dest,
 			[heap](UINT index, D3D12_CONSTANT_BUFFER_VIEW_DESC *desc) {

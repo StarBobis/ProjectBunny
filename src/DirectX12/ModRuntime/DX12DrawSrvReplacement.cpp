@@ -9,7 +9,8 @@ bool DX12ModApplyDrawSrvReplacement(
 	DX12ModIaReplacement *replacement,
 	bool executeOriginalDraw)
 {
-	if (!commandList || !replacement || replacement->drawSrvPatches.empty())
+	if (!commandList || !replacement || replacement->drawSrvPatches.empty() ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy))
 		return false;
 	ID3D12Device *device = AcquireModDevice(commandList);
 	if (!device)

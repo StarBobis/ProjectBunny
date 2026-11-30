@@ -99,6 +99,7 @@ std::string Status()
 	return "{\"pid\":" + std::to_string(pid) + ",\"target_id\":" +
 		Quote(std::to_string(pid) + ":" + startHex) +
 		",\"exe\":" + Quote(image) + ",\"module\":" + Quote(module) +
+		",\"hunting_hud_only\":" + (DX12RuntimeState::IsHuntingHudOnly() ? "true" : "false") +
 		",\"present\":" + std::to_string(DX12RuntimeState::GetPresentCount()) +
 		",\"hunting\":" + (DX12HuntIsEnabled() ? "true" : "false") +
 		",\"frame_analysis_active\":" + (DX12FrameAnalysis::IsActive() ? "true" : "false") +
@@ -108,15 +109,45 @@ std::string Status()
 		",\"reload_result\":" + Quote(reload > 0 ? "ok" : reload < 0 ? "failed" : "none") + "}";
 }
 
+std::string StageGates()
+{
+	using namespace DX12StageGates;
+	std::string result = "{\"section\":\"DX12Gates\",\"logical_descriptor_reads\":";
+	result += CompleteLogical() ? "true" : "false";
+	result += ",\"physical_mirror_reads\":";
+	result += CompleteMirror() ? "true" : "false";
+	result += ",\"items\":[";
+	for (const auto &spec : Specs) {
+		if (spec.id != Specs.front().id)
+			result += ',';
+		result += "{\"key\":" + Quote(spec.name) + ",\"requested\":";
+		result += Requested(spec.id) ? "true" : "false";
+		result += ",\"effective\":";
+		result += Enabled(spec.id) ? "true}" : "false}";
+	}
+	return result + "]}";
+}
+
 std::string Key(std::string_view key, std::string_view phase, unsigned trigger, bool confirm)
 {
 	const auto id = Wide(key);
 	const auto action = DX12HuntingHotkeys::FindAction(id);
+	if (!action && !DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
+		return Error("Mod key execution is disabled by the active DX12 gates.");
 	if (!action)
 		return ModKey(id, trigger, phase);
 	if (phase != "tap")
 		return Error("Built-in actions accept the tap phase.");
 	const auto bits = static_cast<DX12UiActionBits>(action);
+	if (bits == DX12UiActionBits::WipeUserConfig &&
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad))
+		return Error("Mod loading is disabled by the active DX12 gates.");
+	if (bits == DX12UiActionBits::WipeUserConfig &&
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModConstants))
+		return Error("Mod settings execution is disabled by the active DX12 gates.");
+	if (bits == DX12UiActionBits::FrameAnalysis &&
+		!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory))
+		return Error("Full frame analysis requires descriptor tracking.");
 	auto &hotkeys = DX12HuntingHotkeys::Instance();
 	const auto scope = hotkeys.RemoteScope();
 	if (bits != DX12UiActionBits::InputToggled &&
@@ -165,6 +196,8 @@ std::string Dispatch(std::string_view request)
 	UINT64 id = 0;
 	if (command == "STATUS" && fields.size() == 1)
 		return Status();
+	if (command == "STAGE_GATES" && fields.size() == 1)
+		return StageGates();
 	if (command == "TIMING_BACKGROUND" && (fields.size() == 1 ||
 		(fields.size() == 2 && unsignedArg(1, flag) && flag <= 1))) {
 		if (fields.size() == 2)
@@ -178,6 +211,8 @@ std::string Dispatch(std::string_view request)
 	if (command == "KEY" && fields.size() == 5 && unsignedArg(3, argument) && unsignedArg(4, flag) && flag <= 1)
 		return Key(fields[1], fields[2], argument, flag != 0);
 	if (command == "FRAME_METADATA" && fields.size() == 1) {
+		if (!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory))
+			return Error("Full frame analysis requires descriptor tracking.");
 		const auto scope = DX12HuntingHotkeys::Instance().RemoteScope();
 		if (migoto::InputBindingSuppressed(scope, migoto::InputDisableScope::ALL))
 			return Error("The current input settings block frame analysis.");

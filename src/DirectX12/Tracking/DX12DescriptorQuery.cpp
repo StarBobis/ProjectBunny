@@ -301,6 +301,10 @@ static void BuildResourceMetadataSnapshot(
 	std::vector<DX12PsoRootSummary> *psoRoots,
 	std::vector<DX12DescriptorHeapSummary> *descriptorHeaps)
 {
+	if (descriptors && !DX12StageGates::CompleteLogical()) {
+		descriptors->clear();
+		descriptors = nullptr;
+	}
 	AcquireSRWLockShared(&gResourceLock);
 	// Snapshot pointers must remain stable while sparse heap maps can rehash.
 	// This path is frame-analysis only, so take a coherent exclusive snapshot
@@ -579,7 +583,7 @@ bool DX12FindDescriptorSummaryByCpuHandle(
 bool DX12FindDescriptorSummaryByCpuHandleLight(
 	SIZE_T cpuHandle, DX12DescriptorSummary *summary)
 {
-	if (!cpuHandle || !summary)
+	if (!cpuHandle || !summary || !DX12StageGates::CompleteLogical())
 		return false;
 
 	// Try heap slot via ShadowUtils first (per-heap lock, no global contention)
@@ -754,6 +758,8 @@ void DX12FindDescriptorSummariesByCpuHandle(
 		return;
 
 	memset(found, 0, count * sizeof(uint8_t));
+	if (!DX12StageGates::CompleteLogical())
+		return;
 	AcquireSRWLockShared(&gDescriptorLock);
 	for (size_t i = 0; i < count; ++i) {
 		summaries[i] = DX12DescriptorSummary();
@@ -780,6 +786,8 @@ void DX12FindDescriptorSummariesByCpuHandleNoWait(
 	if (pending)
 		memset(pending, 0, count * sizeof(uint8_t));
 
+	if (!DX12StageGates::CompleteLogical())
+		return;
 	AcquireSRWLockShared(&gDescriptorLock);
 	for (size_t i = 0; i < count; ++i) {
 		summaries[i] = DX12DescriptorSummary();
@@ -806,6 +814,8 @@ void DX12FindDescriptorSummariesByHeapSlot(
 		return;
 
 	memset(found, 0, count * sizeof(uint8_t));
+	if (!DX12StageGates::CompleteLogical())
+		return;
 	AcquireSRWLockShared(&gDescriptorLock);
 	std::unordered_map<ID3D12DescriptorHeap*, size_t>::const_iterator heapIt =
 		gDescriptorHeapByPtr.find(heap);

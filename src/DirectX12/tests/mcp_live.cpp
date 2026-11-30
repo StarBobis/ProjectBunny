@@ -21,9 +21,9 @@ void Require(HRESULT result, const char *operation)
 	}
 }
 
-bool IsProxyFactory(IDXGIFactory4 *factory, HMODULE proxy)
+bool IsProxyObject(IUnknown *object, HMODULE proxy)
 {
-	const void *release = (*reinterpret_cast<void ***>(factory))[2];
+	const void *release = (*reinterpret_cast<void ***>(object))[2];
 	HMODULE owner = nullptr;
 	return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 		reinterpret_cast<LPCWSTR>(release), &owner) && owner == proxy;
@@ -96,6 +96,8 @@ void Transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource, D3D12
 int main()
 {
 	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+	const bool nativePassthrough = Requested(L"native-passthrough-test");
+	const bool huntingHudOnly = Requested(L"hunting-hud-only-test");
 	auto library = LoadLibraryW(L".\\d3d12.dll");
 	if (!library)
 		return 1;
@@ -108,8 +110,14 @@ int main()
 	const auto getDebug = reinterpret_cast<decltype(&D3D12GetDebugInterface)>(
 		GetProcAddress(library, "D3D12GetDebugInterface"));
 	ComPtr<ID3D12Debug> debug;
-	if (Requested(L"debug-layer") && getDebug && SUCCEEDED(getDebug(IID_PPV_ARGS(&debug))))
+	if (Requested(L"debug-layer")) {
+		if (!getDebug || FAILED(getDebug(IID_PPV_ARGS(&debug)))) {
+			std::fputs("D3D12 debug layer is unavailable.\n", stderr);
+			return 1;
+		}
 		debug->EnableDebugLayer();
+		std::puts("D3D12 debug layer enabled.");
+	}
 	ComPtr<IDXGIFactory4> factory;
 	ComPtr<IDXGIAdapter> adapter;
 	ComPtr<ID3D12Device> device;
@@ -118,7 +126,7 @@ int main()
 	const auto deadline = GetTickCount64() + 10000;
 	do {
 		Require(CreateDXGIFactory1(IID_PPV_ARGS(factory.ReleaseAndGetAddressOf())), "DXGI factory");
-		if (IsProxyFactory(factory.Get(), library))
+		if (IsProxyObject(factory.Get(), library) != nativePassthrough)
 			break;
 		factory.Reset();
 		Sleep(100);
@@ -129,6 +137,10 @@ int main()
 	}
 	Require(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "WARP adapter");
 	Require(createDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "proxy D3D12CreateDevice");
+	if (IsProxyObject(device.Get(), library) == nativePassthrough) {
+		std::fputs("D3D12 device did not follow the requested forwarding mode.\n", stderr);
+		return 1;
+	}
 
 	ComPtr<ID3D12InfoQueue1> messages;
 	DWORD cookie = 0;
@@ -136,7 +148,7 @@ int main()
 		messages->RegisterMessageCallback([](D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity,
 			D3D12_MESSAGE_ID, LPCSTR text, void *) {
 			if (severity <= D3D12_MESSAGE_SEVERITY_WARNING)
-				std::fprintf(stderr, "D3D12: %s\n", text);
+				std::fprintf(stderr, "D3D12 %s: %s\n", severity <= D3D12_MESSAGE_SEVERITY_ERROR ? "error" : "warning", text);
 		}, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
 	D3D12_COMMAND_QUEUE_DESC queueDesc{};
 	ComPtr<ID3D12CommandQueue> queue;
@@ -147,7 +159,7 @@ int main()
 		return 1;
 	DXGI_SWAP_CHAIN_DESC1 swapDesc{};
 	swapDesc.Width = swapDesc.Height = 64;
-	swapDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	swapDesc.Format = huntingHudOnly ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
 	swapDesc.SampleDesc.Count = 1;
 	swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 	swapDesc.BufferCount = 2;
@@ -165,6 +177,13 @@ int main()
 	auto createSwapChain = [&] {
 		Require(factory->CreateSwapChainForHwnd(queue.Get(), window, &swapDesc, nullptr, nullptr, &swap1), "swap chain");
 		Require(swap1.As(&swap), "swap chain3");
+		if (huntingHudOnly) {
+			constexpr auto hdr = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+			UINT support = 0;
+			if (SUCCEEDED(swap->CheckColorSpaceSupport(hdr, &support)) &&
+				(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+				Require(swap->SetColorSpace1(hdr), "forward HDR color space");
+		}
 		for (unsigned i = 0; i < 2; ++i) {
 			Require(swap->GetBuffer(i, IID_PPV_ARGS(&back[i])), "back buffer");
 			rtvs[i] = rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -254,11 +273,13 @@ int main()
 	device->CreateShaderResourceView(texture.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
 
 	const bool wakeTraceTest = Requested(L"submit-wake-test");
+	const bool stageGatesTest = Requested(L"stage-gates-test");
 	HANDLE wakeEvent = nullptr;
 	HANDLE wakeSemaphore = nullptr;
 	std::jthread eventWaiter;
 	std::jthread semaphoreWaiter;
 	ComPtr<ID3D12DescriptorHeap> wakeDescriptors;
+	ComPtr<ID3D12DescriptorHeap> wakeVisibleDescriptors;
 	if (wakeTraceTest) {
 		wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 		wakeSemaphore = CreateSemaphoreW(nullptr, 0, 1, nullptr);
@@ -269,6 +290,11 @@ int main()
 		semaphoreWaiter = std::jthread(WakeTraceWaiter, wakeSemaphore, L"WakeProbeSemaphore");
 		const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2};
 		Require(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&wakeDescriptors)), "CPU sampling descriptors");
+		if (stageGatesTest) {
+			const D3D12_DESCRIPTOR_HEAP_DESC visible{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+				D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+			Require(device->CreateDescriptorHeap(&visible, IID_PPV_ARGS(&wakeVisibleDescriptors)), "mirror test descriptors");
+		}
 	}
 
 	for (UINT64 frame = 1; !Requested(L"stop"); ++frame) {
@@ -282,11 +308,17 @@ int main()
 		if (wakeDescriptors) {
 			constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 			const auto src = wakeDescriptors->GetCPUDescriptorHandleForHeapStart();
-			const D3D12_CPU_DESCRIPTOR_HANDLE dst{src.ptr + device->GetDescriptorHandleIncrementSize(type)};
+			const D3D12_CPU_DESCRIPTOR_HANDLE dst = wakeVisibleDescriptors ?
+				wakeVisibleDescriptors->GetCPUDescriptorHandleForHeapStart() :
+				D3D12_CPU_DESCRIPTOR_HANDLE{src.ptr + device->GetDescriptorHandleIncrementSize(type)};
 			const D3D12_CONSTANT_BUFFER_VIEW_DESC view{upload->GetGPUVirtualAddress(), 256};
 			for (unsigned i = 0; i < 192; ++i) {
 				device->CreateConstantBufferView(&view, src);
 				device->CopyDescriptors(1, &dst, nullptr, 1, &src, nullptr, type);
+				if (stageGatesTest) {
+					device->CreateConstantBufferView(&view, dst);
+					device->CopyDescriptorsSimple(1, dst, src, type);
+				}
 			}
 		}
 		auto source = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -349,6 +381,10 @@ int main()
 		if (WaitForSingleObject(ready, 5000) != WAIT_OBJECT_0)
 			return 2;
 		Require(swap->Present(0, 0), "present");
+		if (nativePassthrough && frame == 16) {
+			std::puts("PASS native Device, DXGI and 16 Presents through passthrough profile");
+			break;
+		}
 		if (wakeTraceTest) {
 			SetEvent(wakeEvent);
 			ReleaseSemaphore(wakeSemaphore, 1, nullptr);
@@ -376,6 +412,13 @@ int main()
 		CloseHandle(wakeEvent);
 		CloseHandle(wakeSemaphore);
 	}
+	// The frame's fence precedes DXGI Present. Wait for a new fence after the
+	// last Present before the debug layer checks swap-chain GPU lifetimes.
+	constexpr UINT64 finish = UINT64{1} << 62;
+	Require(queue->Signal(fence.Get(), finish), "signal swap-chain shutdown fence");
+	Require(fence->SetEventOnCompletion(finish, ready), "wait for swap-chain shutdown fence");
+	if (WaitForSingleObject(ready, 5000) != WAIT_OBJECT_0)
+		return 2;
 	if (cookie)
 		messages->UnregisterMessageCallback(cookie);
 	CloseHandle(ready);

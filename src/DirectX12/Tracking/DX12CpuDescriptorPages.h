@@ -30,11 +30,28 @@ class DX12CpuDescriptorPages
 	const UINT blockSize;
 	const UINT blockShift;
 	const UINT blockMask;
+	std::mutex initialization;
+	std::atomic<bool> initialized{false};
 	std::unique_ptr<Block[]> blocks;
 	std::unique_ptr<std::atomic<uint64_t>[]> written;
 	// Rewriting a slot clears its lost bit after a successful mirror write.
 	std::unique_ptr<std::atomic<uint64_t>[]> lost;
 	std::unique_ptr<std::atomic<uint64_t>[]> deferredCbv;
+
+	void EnsureStorage()
+	{
+		if (initialized.load(std::memory_order_acquire))
+			return;
+		std::lock_guard lock(initialization);
+		if (initialized.load(std::memory_order_relaxed))
+			return;
+		const UINT words = capacity ? (capacity - 1) / 64 + 1 : 0;
+		blocks = std::make_unique<Block[]>(capacity ? ((capacity - 1) >> blockShift) + 1 : 0);
+		written = std::make_unique<std::atomic<uint64_t>[]>(words);
+		lost = std::make_unique<std::atomic<uint64_t>[]>(words);
+		deferredCbv = std::make_unique<std::atomic<uint64_t>[]>(words);
+		initialized.store(true, std::memory_order_release);
+	}
 
 	// Keep sparse allocation but cap native heap objects per application
 	// heap. Allocating one native heap per 256 slots costs thousands of
@@ -92,11 +109,7 @@ public:
 	DX12CpuDescriptorPages(ID3D12Device *owner, UINT stride, UINT slots, UINT node)
 		: device(owner), increment(stride), capacity(slots), nodeMask(node),
 		  blockSize(BlockSizeFor(slots)), blockShift(std::countr_zero(blockSize)),
-		  blockMask(blockSize - 1),
-		  blocks(std::make_unique<Block[]>(slots ? ((slots - 1) >> blockShift) + 1 : 0u)),
-		  written(std::make_unique<std::atomic<uint64_t>[]>(slots ? (slots - 1) / 64 + 1 : 0u)),
-		  lost(std::make_unique<std::atomic<uint64_t>[]>(slots ? (slots - 1) / 64 + 1 : 0u)),
-		  deferredCbv(std::make_unique<std::atomic<uint64_t>[]>(slots ? (slots - 1) / 64 + 1 : 0u)) {}
+		  blockMask(blockSize - 1) {}
 
 	ID3D12Device *Device() const { return device; }
 
@@ -104,6 +117,7 @@ public:
 	{
 		if (slot >= capacity)
 			return;
+		EnsureStorage();
 		const UINT word = slot / 64;
 		const uint64_t mask = UINT64_C(1) << (slot % 64);
 		if (!(deferredCbv[word].load(std::memory_order_relaxed) & mask))
@@ -113,6 +127,8 @@ public:
 	Footprint GetFootprint() const
 	{
 		Footprint result;
+		if (!initialized.load(std::memory_order_acquire))
+			return result;
 		for (UINT slot = 0; slot < capacity;) {
 			const UINT count = (std::min)(blockSize, capacity - slot);
 			if (blocks[slot >> blockShift].base.load(std::memory_order_acquire)) {
@@ -132,6 +148,7 @@ public:
 	{
 		if (slot >= capacity || count > capacity - slot)
 			return;
+		EnsureStorage();
 		if (count == 1) {
 			const SIZE_T base = EnsureBlock(slot >> blockShift);
 			if (base)
@@ -164,6 +181,8 @@ public:
 	{
 		if (slot >= capacity || count > capacity - slot)
 			return false;
+		if (!initialized.load(std::memory_order_acquire))
+			return true;
 		UINT offset = 0;
 		while (offset < count) {
 			const UINT current = slot + offset;

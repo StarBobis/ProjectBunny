@@ -522,7 +522,7 @@ public:
 		DX12_PROF_FRAME_ENTER("PresentWrapper", swapChain);
 		DX12_DIAG_QPC(sliceBegin);
 		// Load even on the skipAll path, before sampling keys under the new input policy.
-		DX12ModMaybeRunDeferredInitialLoad();
+		DX12Runtime::PreparePresent();
 		const auto input = DXGIHookRuntime::ConsumeUiActionsForFrame();
 
 		static volatile LONG firstPresentLog = 0;
@@ -665,7 +665,7 @@ public:
 		DX12_PROF_FRAME_ENTER("Present1Wrapper", swapChain);
 		DX12_DIAG_QPC(sliceBegin);
 		// Load even on the skipAll path, before sampling keys under the new input policy.
-		DX12ModMaybeRunDeferredInitialLoad();
+		DX12Runtime::PreparePresent();
 		const auto input = DXGIHookRuntime::ConsumeUiActionsForFrame();
 
 		static volatile LONG firstPresent1Log = 0;

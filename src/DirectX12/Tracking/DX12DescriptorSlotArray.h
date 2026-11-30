@@ -291,7 +291,8 @@ static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 	UINT srcSlot,
 	SIZE_T destCpuHandle,
 	UINT64 *publishedValueId,
-	UINT64 checkedSourceValueId)
+	UINT64 checkedSourceValueId,
+	bool reusePublishedVersion)
 {
 	if (publishedValueId)
 		*publishedValueId = 0;
@@ -315,7 +316,7 @@ static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 
 	// Every slot write uses the canonical CPU handle. An equal published value
 	// means the destination record already matches without touching its storage.
-	if (src.value->valueId != checkedSourceValueId && destHeap->stateLocks &&
+	if (reusePublishedVersion && src.value->valueId != checkedSourceValueId && destHeap->stateLocks &&
 			destHeap->stateLocks->PublishedSlotValueEquals(destSlot, src.value->valueId))
 		return CopyCurrentSlotResult::Unchanged;
 

@@ -827,6 +827,14 @@ void TestHuntingKeyBindings()
 		Require(poll(13000, {'A' + static_cast<int>(i)}) == mask(actions[i].second),
 			"configured Hunting name dispatches its own action");
 	poll(13001, {});
+
+	install(L"hunting=2\nmonitor_performance=ctrl no_shift no_alt F9\n", 0);
+	Require(!poll(14000, {VK_F11}) && poll(14001, {VK_F9}) == mask(A::ShaderDump) &&
+		!poll(14002, {}) && poll(14003, {VK_CONTROL, VK_F9}) == mask(A::ProfHudCycle),
+		"configured Ctrl+F9 opens the HUD independently of the shader dump");
+	Require(!poll(14004, {}) && poll(14005, {VK_NUMPAD0}) == mask(A::HuntToggle),
+		"soft-disabled Hunting keeps its independent toggle");
+	poll(14006, {});
 }
 
 void TestHuntingModes()
@@ -5057,6 +5065,7 @@ int main(int argc, char **argv)
 			return 0;
 		}
 		if (argc == 2 && !strcmp(argv[1], "--hunting-ia-navigation")) {
+			TestHuntingKeyBindings();
 			TestHuntingActiveIaBuffers(device.Get());
 			return 0;
 		}

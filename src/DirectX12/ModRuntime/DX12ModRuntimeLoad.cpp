@@ -1287,6 +1287,15 @@ bool DX12ModRuntimeLoad(
 	DX12ModLoadReason reason,
 	migoto::XInputReader controllerReader)
 {
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad)) {
+		if (statusMessage)
+			*statusMessage = L"Mod loading is disabled by the active DX12 gates";
+		if (hasWarnings)
+			*hasWarnings = false;
+		if (hasErrors)
+			*hasErrors = true;
+		return false;
+	}
 	// The deferred startup load can overlap a user reload from another swap
 	// chain. Publish settings, bindings and mod tables in the same load order.
 	std::lock_guard loadLock(gKeyFrameMutex);
@@ -1347,7 +1356,8 @@ bool DX12ModRuntimeLoad(
 	static constexpr Vm::RuntimeDiagnostics diagnostics{DX12HuntGetMode, DX12FrameAnalysisState::IsActive};
 	Vm::runtimeDiagnostics.store(&diagnostics, std::memory_order_release);
 	const bool wipe = reason == DX12ModLoadReason::WipeUserConfig;
-	const auto reload = reason == DX12ModLoadReason::Initial ?
+	const bool runConstants = DX12StageGates::Enabled(DX12StageGates::Gate::ModConstants);
+	const auto reload = reason == DX12ModLoadReason::Initial || !runConstants ?
 		Vm::SettingsReloadSnapshot{} : Vm::BeginSettingsReload(wipe);
 	if (wipe && reload.wipePath.empty()) {
 		if (statusMessage)
@@ -1394,10 +1404,10 @@ bool DX12ModRuntimeLoad(
 	});
 	Bunny::MigotoResourceParser::ParseSections(iniLoad.document, &resources);
 	Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists);
-	const auto settings = Bunny::DX12ConstantsVmUtils::Initialize(commandLists, iniLoad.userConfigPath,
+	const auto settings = runConstants ? Bunny::DX12ConstantsVmUtils::Initialize(commandLists, iniLoad.userConfigPath,
 		confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
 		confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe,
-		migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode())));
+		migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()))) : Vm::SettingsLoadResult{};
 	if (settings.status != Vm::SettingsPublishStatus::Applied) {
 		if (statusMessage) {
 			if (settings.status == Vm::SettingsPublishStatus::WipeFailed)
@@ -1748,7 +1758,8 @@ bool DX12ModRuntimeLoad(
 	iniLoad.document.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &bufferHashLifetime);
 	DX12HuntApplyConfiguration(configuredHunting, bufferHashLifetime);
 	ClearPreSkinRuntimeState();
-	DX12ConfigureNativePaletteTracking(nativePaletteTracking);
+	DX12ConfigureNativePaletteTracking(nativePaletteTracking &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinProbe));
 
 	DX12_LOG("DX12ModRuntime",
 		"\"status\":\"loaded\",\"path\":\"%S\",\"iniFiles\":%zu,\"errors\":%zu,\"warnings\":%zu,\"shaderOverrides\":%zu,\"shaderRegexes\":%zu,\"textureOverrides\":%zu,\"resources\":%zu,\"commandLists\":%zu,\"activeShaderOverrides\":%s,\"activeTextureOverrides\":%s,\"shaderTriggeredTextureOverrides\":%s,\"descriptorTextureOverrideTriggers\":%s,\"preSkinCandidates\":%s,\"preSkinProbeEnabled\":%s,\"presentRuntimeEffect\":%s,\"shaderFixes\":\"%S\",\"generation\":%llu",
@@ -1808,13 +1819,17 @@ bool DX12ModRuntimeLoad(
 }
 
 
-bool DX12ModRuntimeReload(DX12ModLoadReason reason)
+bool DX12ModRuntimeReload(DX12ModLoadReason reason, const wchar_t *mainConfigPath)
 {
 	const DWORD start = GetTickCount();
 	std::wstring configPath;
-	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	configPath = gConfigPath;
-	ReleaseSRWLockShared(&gModLock);
+	if (mainConfigPath && *mainConfigPath) {
+		configPath = mainConfigPath;
+	} else {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		configPath = gConfigPath;
+		ReleaseSRWLockShared(&gModLock);
+	}
 	if (configPath.empty()) {
 		DX12_LOG("DX12ModRuntimeReload", "\"status\":\"skipped\",\"reason\":\"empty_config_path\"");
 		return false;
@@ -1862,7 +1877,8 @@ void DX12ModSavePersistStateOnExit()
 	// whether anything is pending, so a session where no persist variable was
 	// ever touched (or where the last autosave already captured everything)
 	// leaves the file untouched.
-	DX12UserConfigSave::SavePending("exit");
+	if (DX12StageGates::Enabled(DX12StageGates::Gate::ModConstants))
+		DX12UserConfigSave::SavePending("exit");
 }
 
 

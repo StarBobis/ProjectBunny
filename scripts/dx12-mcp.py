@@ -108,6 +108,8 @@ class Dx12Bridge(bridge.Bridge):
         }
         self.add("discover", "List live DX12 process instances.", self.discover, pipe=False)
         self.add("status", "Read live frame, Hunting, configuration and dump state.", self.status)
+        self.add("stage_gates", "Read requested and effective switches from [DX12Gates].",
+                 lambda p: p.request("STAGE_GATES"))
         self.add("hotkeys", "List built-ins and paginated namespaced mod triggers.", self.hotkeys, {"offset": offset})
         self.add("hotkey", "Invoke a native or mod action. F8 through F12 are also accepted.",
                  self.hotkey, {"action": name, "phase": choice("Action phase.", "tap", "press", "release"),

@@ -23,7 +23,8 @@ bool DX12ModRuntimeLoad(
 	bool *hasErrors = nullptr,
 	DX12ModLoadReason reason = DX12ModLoadReason::Initial,
 	migoto::XInputReader controllerReader = nullptr);
-bool DX12ModRuntimeReload(DX12ModLoadReason reason = DX12ModLoadReason::UserReload);
+bool DX12ModRuntimeReload(DX12ModLoadReason reason = DX12ModLoadReason::UserReload,
+	const wchar_t *mainConfigPath = nullptr);
 // Flushes hotkey/command-list changes to the persist file (d3dx_user.ini) on
 // the way out, mirroring DX11's DestroyDLL() -> SavePersistentSettings(). Safe
 // to call when no mod config was ever loaded or nothing changed; it only reads
@@ -453,14 +454,16 @@ inline std::atomic<int> gHasStaticIaReplacements{0};
 // static replacement table is active.
 inline bool DX12HasStaticTextureReplacements()
 {
-	return gHasStaticTextureReplacements.load(std::memory_order_relaxed) != 0;
+	return gHasStaticTextureReplacements.load(std::memory_order_relaxed) != 0 &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModStaticSrv);
 }
 
 // Bind-time static IA replacement (plan step 3.2). Same gating idea for the
 // IASet bind hot path.
 inline bool DX12HasStaticIaReplacements()
 {
-	return gHasStaticIaReplacements.load(std::memory_order_relaxed) != 0;
+	return gHasStaticIaReplacements.load(std::memory_order_relaxed) != 0 &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModStaticIa);
 }
 // Resolves the static geometry replacement for a bound IB/VB content hash.
 // Fills the replacement view the same way the draw-time path does; returns

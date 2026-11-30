@@ -16,6 +16,9 @@
 #include <psapi.h>
 #endif
 
+using DX12StageGates::Enabled;
+using DX12StageGates::Gate;
+
 
 
 const D3D12_UNORDERED_ACCESS_VIEW_DESC *DX12ResourceTrackerHookRuntime::PrepareUavDesc(
@@ -72,9 +75,11 @@ bool DX12ResourceTrackerHookRuntime::ShouldRecordCreatedResource(const D3D12_RES
 void DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(
 	HRESULT hr, ID3D12Device *device, const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **heap)
 {
+	// Keep the heap identity resident so an F10 transition can start observing
+	// writes on existing heaps. Slot data and native mirrors are allocated on demand.
 	if (FAILED(hr)) {
 #if DX12_TIMING_BUILD
-		if (hr == E_OUTOFMEMORY && desc) {
+		if (Enabled(Gate::DescriptorHeap) && hr == E_OUTOFMEMORY && desc) {
 			MEMORYSTATUSEX memory{};
 			memory.dwLength = sizeof(memory);
 			PROCESS_MEMORY_COUNTERS_EX process{};
@@ -130,7 +135,8 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(
 	record.increment = device->GetDescriptorHandleIncrementSize(desc->Type);
 	DX12DescriptorHeapShadowUtils::CacheIncrementForType(
 		desc->Type, record.increment);
-	if (record.gpuStart && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && desc->NumDescriptors)
+	if (record.gpuStart &&
+		desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && desc->NumDescriptors)
 		record.readable = std::make_unique<DX12CpuDescriptorPages>(
 			device, record.increment, desc->NumDescriptors, desc->NodeMask);
 	InitializeDescriptorHeapRecord(&record);
@@ -190,8 +196,10 @@ static void WriteReadableView(
 }
 
 template<class Writer>
-static void WriteReadableView(D3D12_CPU_DESCRIPTOR_HANDLE dest, Writer write)
+static void WriteReadableView(D3D12_CPU_DESCRIPTOR_HANDLE dest, Gate mirrorGate, Writer write)
 {
+	if (!Enabled(mirrorGate))
+		return;
 	DX12DescriptorHeapShadowUtils::ResolvedHeapSlot slot;
 	if (DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(
 			dest.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &slot))
@@ -204,22 +212,26 @@ static void RecordConstantBufferView(ID3D12Device *device, const D3D12_CONSTANT_
 {
 	using namespace DX12SubmitWakeTrace;
 	DescriptorPart<Detail> whole(sample, CpuStage::CbvDetail, true);
+	const bool logical = Enabled(Gate::DescriptorCbv);
+	const bool mirror = Enabled(Gate::MirrorCbv);
 	DX12DescriptorHeapShadowUtils::ResolvedHeapSlot slot;
 	{
 		DescriptorPart<Detail> part(sample, CpuStage::CbvResolve);
 		DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(dest.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &slot);
 	}
-	if (desc && slot.heap && slot.heap->readable &&
+	if (desc && mirror && Enabled(Gate::MirrorDeferCbv) && slot.heap && slot.heap->readable &&
 		DX12DescriptorSlotArrayUtils::CanRecreateConstantBufferView(*desc)) {
 		DX12DescriptorHeapShadowUtils::RecordCreatedConstantBufferViewIfChanged<Detail>(desc, dest, slot, sample);
 		DescriptorPart<Detail> part(sample, CpuStage::CbvMirror);
 		slot.heap->readable->DeferConstantBufferView(slot.slot);
 		return;
 	}
-	{
+	if (mirror) {
 		DescriptorPart<Detail> part(sample, CpuStage::CbvMirror);
 		WriteReadableView(slot, [&](auto cpu) { device->CreateConstantBufferView(desc, cpu); });
 	}
+	if (!logical)
+		return;
 	if (desc)
 		DX12DescriptorHeapShadowUtils::RecordCreatedConstantBufferViewIfChanged<Detail>(desc, dest, slot, sample);
 	else {
@@ -241,7 +253,10 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedConstantBufferView(ID3D12Devic
 void DX12ResourceTrackerHookRuntime::RecordCreatedSamplerFeedbackView(
 	ID3D12Device8 *device, ID3D12Resource *target, ID3D12Resource *feedback, D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
-	WriteReadableView(dest, [&](auto cpu) { device->CreateSamplerFeedbackUnorderedAccessView(target, feedback, cpu); });
+	WriteReadableView(dest, Gate::MirrorFeedback,
+		[&](auto cpu) { device->CreateSamplerFeedbackUnorderedAccessView(target, feedback, cpu); });
+	if (!Enabled(Gate::DescriptorFeedback))
+		return;
 	DescriptorRecord record;
 	SetDescriptorKind(&record, DescriptorKind::UAV_ID);
 	record.cpuHandle = dest.ptr;
@@ -250,17 +265,13 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedSamplerFeedbackView(
 	DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(std::move(record));
 }
 
-static void ApplyStaticReplacementToRecordedSrv(
-	ID3D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor);
-
-void DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(
+static DescriptorRecord DescribeCreatedSrv(
 	ID3D12Device *device,
 	ID3D12Resource *resource,
 	const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
 	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
 {
 	DescriptorRecord record;
-	WriteReadableView(destDescriptor, [&](auto cpu) { device->CreateShaderResourceView(resource, desc, cpu); });
 	SetDescriptorKind(&record, DescriptorKind::SRV_ID);
 	record.cpuHandle = destDescriptor.ptr;
 	CaptureDescriptorResourcePointer(&record, resource);
@@ -273,8 +284,18 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(
 	// Cache the draw-time hunt hash at write time (see
 	// DX12ComputeDescriptorHuntHash); 0 disables the cache for this record.
 	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record);
-	DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(std::move(record));
-	ApplyStaticReplacementToRecordedSrv(device, destDescriptor);
+	return record;
+}
+
+void DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(ID3D12Device *device,
+	ID3D12Resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
+	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
+{
+	WriteReadableView(destDescriptor, Gate::MirrorSrv,
+		[&](auto cpu) { device->CreateShaderResourceView(resource, desc, cpu); });
+	if (Enabled(Gate::DescriptorSrv))
+		DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(
+			DescribeCreatedSrv(device, resource, desc, destDescriptor));
 }
 
 static UINT64 StaticReplacementDescriptorValueId(
@@ -291,40 +312,17 @@ static UINT64 StaticReplacementDescriptorValueId(
 	return value ? value : 1;
 }
 
-static void ApplyStaticReplacementToRecordedSrv(
-	ID3D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
+bool DX12ResourceTrackerHookRuntime::TryWriteStaticShaderResourceView(ID3D12Device *device,
+	ID3D12Resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
+	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
 {
-	if (!device || !destDescriptor.ptr || !DX12HasStaticTextureReplacements())
-		return;
-
-	DescriptorRecord record;
-	if (!DX12DescriptorHeapShadowUtils::FindLatestDescriptor(
-			destDescriptor.ptr, &record) ||
-		record.kindId != DescriptorKind::SRV_ID || !record.resource)
-		return;
-
+	if (!resource || !destDescriptor.ptr || !DX12HasStaticTextureReplacements())
+		return false;
 	uint32_t textureHash = 0;
-	if (!DX12TryGetTextureHash(record.resource, &textureHash)) {
-		// TIMING-build scene-switch diagnostic: this SRV-creation hook is the
-		// ONLY point where a static replacement is applied, and the texture's
-		// content hash is published by the async readback one frame after the
-		// upload. An SRV created before the hash lands permanently keeps the
-		// original texture. Log every texture SRV that skips so the affected
-		// resource is identifiable by its desc.
-		if (record.hasResourceDesc &&
-			record.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-			DX12_LOG("DX12StaticTextureReplacement",
-				"stage=skip_no_hash,resource=%p,dest=%llu,width=%llu,"
-				"height=%u,mips=%u,format=%u",
-				record.resource,
-				static_cast<unsigned long long>(destDescriptor.ptr),
-				static_cast<unsigned long long>(record.resourceDesc.Width),
-				record.resourceDesc.Height,
-				record.resourceDesc.MipLevels,
-				static_cast<UINT>(record.resourceDesc.Format));
-		}
-		return;
-	}
+	if (!DX12TryGetTextureHash(resource, &textureHash))
+		return false;
+
+	auto record = DescribeCreatedSrv(device, resource, desc, destDescriptor);
 	D3D12_CPU_DESCRIPTOR_HANDLE replacementSrv = {};
 	UINT64 replacementGeneration = 0;
 	if (!DX12ResolveStaticTextureReplacementSrv(
@@ -332,15 +330,15 @@ static void ApplyStaticReplacementToRecordedSrv(
 			&replacementGeneration) ||
 		!replacementSrv.ptr || replacementSrv.ptr == destDescriptor.ptr ||
 		!replacementGeneration)
-		return;
+		return false;
 
 	auto originalSimple = DX12ResourceTrackerHookRegistry::GetDeviceOriginal<
 		DX12ResourceTrackerHookSignatures::CopyDescriptorsSimple>(
 		device, DX12ResourceTrackerHookSlotTypes::ID3D12Device::CopyDescriptorsSimple,
 		nullptr, "ID3D12Device::CopyDescriptorsSimple");
 	if (!originalSimple)
-		return;
-	WriteReadableView(destDescriptor, [&](auto cpu) {
+		return false;
+	WriteReadableView(destDescriptor, Gate::MirrorSrv, [&](auto cpu) {
 		originalSimple(device, 1, cpu, replacementSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	});
 	originalSimple(device, 1, destDescriptor, replacementSrv,
@@ -359,6 +357,7 @@ static void ApplyStaticReplacementToRecordedSrv(
 		record.valueId, replacementGeneration);
 	DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(
 		std::move(record));
+	return true;
 }
 
 void DX12ResourceTrackerHookRuntime::RecordCreatedUnorderedAccessView(
@@ -368,8 +367,11 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedUnorderedAccessView(
 	const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc,
 	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
 {
+	WriteReadableView(destDescriptor, Gate::MirrorUav,
+		[&](auto cpu) { device->CreateUnorderedAccessView(resource, counterResource, desc, cpu); });
+	if (!Enabled(Gate::DescriptorUav))
+		return;
 	DescriptorRecord record;
-	WriteReadableView(destDescriptor, [&](auto cpu) { device->CreateUnorderedAccessView(resource, counterResource, desc, cpu); });
 	SetDescriptorKind(&record, DescriptorKind::UAV_ID);
 	record.cpuHandle = destDescriptor.ptr;
 	record.counterResource = counterResource;
@@ -605,6 +607,9 @@ struct DescriptorCopyCallScope : DescriptorCopyCounters
 	UINT increment = 0;
 	ReadableDescriptorCopies readableCopies;
 	bool serializeSlots = false;
+	bool recordLogical = true;
+	bool recordMirror = true;
+	bool reuseVersion = true;
 	DX12SubmitWakeTrace::Ticket sample;
 	// Changed slots publish their own seqlock identities immediately (readers
 	// rely on them), while the heap-wide invalidation token - which consumers
@@ -622,6 +627,8 @@ static void FinishCopiedDescriptorCall(DescriptorCopyCallScope &scope)
 		batch.Append(scope);
 	}
 	scope.readableCopies.Flush<Detail>(scope.sample);
+	if (!scope.recordLogical)
+		return;
 	DX12SubmitWakeTrace::DescriptorPart<Detail> part(scope.sample, DX12SubmitWakeTrace::CpuStage::CopyCommit);
 	scope.commitSet.CommitAll();
 }
@@ -637,7 +644,7 @@ static bool TryCopyCurrentDescriptorSlot(
 		++scope.directPathCalls;
 	DescriptorHeapRecord::StateLocks::SlotIdentity publishedSource;
 	UINT64 checkedSourceValueId = 0;
-	{
+	if (scope.reuseVersion) {
 		DescriptorPart<Detail> part(scope.sample, CpuStage::CopyVersionProbe);
 		if (source.stateLocks->ObserveSlotIdentity(srcSlot, &publishedSource)) {
 			checkedSourceValueId = publishedSource.valueId;
@@ -654,7 +661,7 @@ static bool TryCopyCurrentDescriptorSlot(
 	{
 		DescriptorPart<Detail> part(scope.sample, CpuStage::CopySlotStore);
 		result = DX12DescriptorSlotArrayUtils::CopyCurrentSlotIfChanged(
-			dest, destSlot, source, srcSlot, destHandle, &valueId, checkedSourceValueId);
+			dest, destSlot, source, srcSlot, destHandle, &valueId, checkedSourceValueId, scope.reuseVersion);
 	}
 	if (result == Result::LockRequired)
 		return false;
@@ -699,7 +706,7 @@ static void RecordCopiedDescriptorBlock(
 		destKnown = gCopyDestinationHeap.Resolve(destDescriptorRangeStart.ptr, scope.heapType, &destination);
 		resolvedBoth = destKnown && gCopySourceHeap.Resolve(srcDescriptorRangeStart.ptr, scope.heapType, &source);
 	}
-	if (auto *readable = destKnown ? destination.heap->readable.get() : nullptr) {
+	if (auto *readable = destKnown && scope.recordMirror ? destination.heap->readable.get() : nullptr) {
 		DescriptorPart<Detail> part(scope.sample, CpuStage::CopyMirrorSetup);
 		const auto *sourceHeap = resolvedBoth && numDescriptors <= source.heap->desc.NumDescriptors - source.slot
 			? source.heap : nullptr;
@@ -710,6 +717,8 @@ static void RecordCopiedDescriptorBlock(
 					sourceHeap, scope.sample);
 			});
 	}
+	if (!scope.recordLogical)
+		return;
 	// A failed resolve leaves that side at the default nullptr heap, so every
 	// heap access below is guarded: the stateLocks test precedes its own
 	// dereference, and the materialization flags are only read through a present
@@ -893,8 +902,11 @@ static void RecordCopiedDescriptorsImpl(
 	if constexpr (Detail)
 		scope.sample = sample;
 	scope.heapType = descriptorHeapsType;
-	if (!DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(descriptorHeapsType))
+	scope.recordLogical = DX12ResourceTrackingPolicyUtils::RecordsLogicalCopy(descriptorHeapsType, false);
+	scope.recordMirror = DX12ResourceTrackingPolicyUtils::RecordsMirrorCopy(descriptorHeapsType, false);
+	if (!scope.recordLogical && !scope.recordMirror)
 		return;
+	scope.reuseVersion = Enabled(Gate::DescriptorReuse);
 
 	scope.serializeSlots = DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess();
 	UINT destRange = 0, srcRange = 0, destOffset = 0, srcOffset = 0;
@@ -1000,6 +1012,11 @@ void DX12ResourceTrackerHookRuntime::RecordCopiedDescriptorsSimple(
 	DescriptorCopyCallScope scope;
 	scope.heapType = descriptorHeapsType;
 	scope.increment = increment;
+	scope.recordLogical = DX12ResourceTrackingPolicyUtils::RecordsLogicalCopy(descriptorHeapsType, true);
+	scope.recordMirror = DX12ResourceTrackingPolicyUtils::RecordsMirrorCopy(descriptorHeapsType, true);
+	if (!scope.recordLogical && !scope.recordMirror)
+		return;
+	scope.reuseVersion = Enabled(Gate::DescriptorReuse);
 	scope.serializeSlots = DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess();
 	if (DX12DiagProf::Enabled()) {
 		RecordCopiedDescriptorBlock<false, true>(scope, numDescriptors, destDescriptorRangeStart, srcDescriptorRangeStart);

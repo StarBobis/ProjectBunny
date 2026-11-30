@@ -29,6 +29,32 @@ hunting = 2
 
 `dx12_discover` 列出能接收运行时命令的进程。多个实例同时运行时，传入发现结果中的 `target_id`。控制命令在主交换链 Present 时执行。同一 Windows 账户可以连接。即使游戏停在后台，MCP 也可以调用已经启用的快捷键和抓帧。物理按键仍按 `check_foreground_window` 检查游戏窗口。
 
+无 Mod 的性能对照可以在 `[System]` 中设置 `native_passthrough = 1` 后重启游戏。该模式在进程启动时选定，直接转发 D3D12 接口，跳过运行时钩子、Mod 加载和 MCP 服务。用 PresentMon 从进程外采帧。恢复常规模组和抓帧功能时，将该项改回 `0` 并重启游戏。
+
+只使用狩猎和性能 HUD 时，在 `[System]` 中设置 `hunting_hud_only = 1` 并重启。该模式保留交换链的 HDR 调用、MCP 和着色器及 IB/VB 狩猎。性能 HUD 由 `[Hunting]` 的 `monitor_performance` 键控制。设为 `ctrl no_shift no_alt F9` 时用 Ctrl+F9。`hunting = 2` 会让狩猎在启动时保持关闭，可用 `toggle_hunting` 独立切换。该模式跳过 Mod 加载和描述符记录，完整 F8 抓帧与基于描述符的 SRV、UAV、CBV 捕获在常规模式中可用。
+
+## 逐阶段性能测试
+
+在加载器主 `d3dx.ini` 中使用 `[DX12Gates]`，每项设 `0` 或 `1`。改完按 F10 刷新，Mod 加载关闭时也能刷新门控。省略的设置沿用常规档或 `hunting_hud_only` 的默认值。`dx12_stage_gates` 显示每项请求值和依赖计算后的生效值。
+
+热开启描述符记录和镜像后，会从已有堆的后续写入开始采集。D3D12 无法补读已经错过的槽位内容。需要完整记录或镜像的替换和抓取要求从设备创建开始持续覆盖，MCP 的 `logical_descriptor_reads` 和 `physical_mirror_reads` 可核对。切换描述符写入与镜像时，加载器仍保留堆地址索引，用于定位已有堆。
+
+| 测试范围 | 开关 |
+| --- | --- |
+| 读取 Mod INI、构建规则 | `mod_load` |
+| Mod 执行总开关、常量和存档变量、Mod 按键 | `mod_execute`、`mod_constants`、`mod_keys` |
+| 帧末 Present 命令、着色器 PSO 替换 | `mod_present`、`mod_shader_pso` |
+| Draw 匹配、命令准备、替换提交、后置命令 | `mod_draw_match`、`mod_draw_commands`、`mod_draw_apply`、`mod_draw_post` |
+| Dispatch 规则、PreSkin 绑定探测、PreSkin 匹配和应用、PreSkin 预热、自定义计算 | `mod_dispatch`、`mod_preskin_probe`、`mod_preskin_apply`、`mod_preskin_preload`、`mod_custom_compute` |
+| 资源视图准备、绑定时静态模型替换、写入时静态贴图替换、Draw 的 SRV 应用 | `mod_resource_views`、`mod_static_ia`、`mod_static_srv`、`mod_draw_srv` |
+| 描述符堆注册和逻辑记录总开关 | `descriptor_heap`、`descriptor_logical` |
+| 各类型逻辑写入 | `descriptor_cbv`、`descriptor_srv`、`descriptor_uav`、`descriptor_rtv`、`descriptor_dsv`、`descriptor_sampler`、`descriptor_feedback` |
+| 逻辑拷贝、版本快速比较、完整 F8 的描述符历史 | `descriptor_copy_ranges`、`descriptor_copy_simple`、`descriptor_version_probe`、`descriptor_history` |
+| CPU 镜像分配和写入 | `descriptor_mirror`、`mirror_writes`、`mirror_cbv`、`mirror_srv`、`mirror_uav`、`mirror_feedback` |
+| 两种物理镜像拷贝、CBV 延后重建 | `mirror_copy_ranges`、`mirror_copy_simple`、`mirror_defer_cbv` |
+
+测「只加载、不执行」时，可以设 `mod_load = 1`、`mod_execute = 0`。单测逻辑记录和物理镜像时，先打开 `descriptor_heap`，再分别开 `descriptor_logical` 或 `descriptor_mirror`。关闭版本快速比较时，底层仍会避免发布没有变化的值。关闭任何一段逻辑记录后，依赖完整记录的抓帧和描述符读取会停用。关闭镜像子阶段后，需要完整镜像的 SRV 替换和 PreSkin 应用会停用。游戏原生 D3D12 调用仍照常提交。
+
 ## 快捷键、命令列表和抓取
 
 | 要做的事 | MCP 工具 |

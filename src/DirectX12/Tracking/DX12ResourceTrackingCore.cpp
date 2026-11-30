@@ -1493,6 +1493,8 @@ bool DX12GetDescriptorSlotVersions(
 		return false;
 	for (size_t index = 0; index < count; ++index)
 		versions[index] = 0;
+	if (!DX12StageGates::CompleteLogical())
+		return false;
 
 	bool foundHeap = false;
 	AcquireSRWLockShared(&gDescriptorLock);
@@ -1529,6 +1531,8 @@ bool DX12GetDescriptorSlotIdentities(
 		versions[index] = 0;
 		valueIds[index] = 0;
 	}
+	if (!DX12StageGates::CompleteLogical())
+		return false;
 
 	bool foundHeap = false;
 	AcquireSRWLockShared(&gDescriptorLock);
