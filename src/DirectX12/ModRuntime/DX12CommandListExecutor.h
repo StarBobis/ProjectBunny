@@ -94,6 +94,39 @@ inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 	}
 }
 
+inline bool ResolveDx12Draw(MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action, DX12ModIaReplacement::DrawCall &draw)
+{
+	if (action.drawExpressions.empty()) {
+		draw = DX12ModIaReplacement::DrawCall::FromAction(action, action.args);
+		return true;
+	}
+	auto args = std::to_array(action.args);
+	for (const auto &[index, text] : action.drawExpressions) {
+		using Parser = MigotoCommandVmUtils::ExpressionParser;
+		Parser parser(text, vm.Context(action.iniNamespace), Parser::Mode::Validated);
+		const double value = std::trunc(parser.Parse());
+		const bool baseVertex = action.argCount == 5 && index == 3;
+		if (!parser.ok || !std::isfinite(value) || value < (baseVertex ? INT32_MIN : 0) ||
+			value > (baseVertex ? static_cast<double>(INT32_MAX) : UINT32_MAX))
+			return false;
+		args[index] = static_cast<uint32_t>(static_cast<int64_t>(value));
+	}
+	draw = DX12ModIaReplacement::DrawCall::FromAction(action, args.data());
+	return true;
+}
+
+inline std::vector<float> SnapshotDx12ElementIniParams()
+{
+	std::unordered_map<std::wstring, double> globals;
+	MigotoCommandVmUtils::CopyGlobals(&globals);
+	return Bunny::DX12CustomShaderRegisters::PackFloat4(
+		Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count,
+		[&](const std::wstring &name) {
+			const auto found = globals.find(name);
+			return found == globals.end() ? 0.0 : found->second;
+		});
+}
+
 class DX12CommandListExecutorScratch
 {
 public:
@@ -466,24 +499,8 @@ public:
 
 	bool ResolveDraw(const Bunny::CommandListAction &action, DX12ModIaReplacement::DrawCall &draw)
 	{
-		if (action.drawExpressions.empty()) {
-			draw = DX12ModIaReplacement::DrawCall::FromAction(action, action.args);
-			return true;
-		}
-		observedDynamicCommandState = true;
-		auto args = std::to_array(action.args);
-		for (const auto &[index, text] : action.drawExpressions) {
-			using Parser = MigotoCommandVmUtils::ExpressionParser;
-			Parser parser(text, mVm.Context(action.iniNamespace), Parser::Mode::Validated);
-			const double value = std::trunc(parser.Parse());
-			const bool baseVertex = action.argCount == 5 && index == 3;
-			if (!parser.ok || !std::isfinite(value) || value < (baseVertex ? INT32_MIN : 0) ||
-				value > (baseVertex ? static_cast<double>(INT32_MAX) : UINT32_MAX))
-				return false;
-			args[index] = static_cast<uint32_t>(static_cast<int64_t>(value));
-		}
-		draw = DX12ModIaReplacement::DrawCall::FromAction(action, args.data());
-		return true;
+		observedDynamicCommandState |= !action.drawExpressions.empty();
+		return ResolveDx12Draw(mVm, action, draw);
 	}
 
 	void AppendDraw(const Bunny::CommandListAction &action)
@@ -1981,6 +1998,7 @@ public:
 			bool recorded = false;
 			if (mReplacement && spec) {
 				DX12ModIaReplacement::CustomElementRecord record;
+				record.generation = DX12ModGetReloadGenerationFast();
 				record.spec = *spec; // full copy: survives reloads
 				// Texture slots at the moment of the element run: the body's
 				// own ps-tN assignments plus whatever the caller bound right
@@ -2028,14 +2046,7 @@ public:
 				// globals are copied under one lock; the pack then resolves
 				// each register name against the snapshot instead of taking
 				// the VM globals mutex 2048 times per element.
-				std::unordered_map<std::wstring, double> vmGlobals;
-				MigotoCommandVmUtils::CopyGlobals(&vmGlobals);
-				record.iniParams = Bunny::DX12CustomShaderRegisters::PackFloat4(
-					Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count,
-					[&vmGlobals](const std::wstring &name) -> double {
-						auto found = vmGlobals.find(name);
-						return found == vmGlobals.end() ? 0.0 : found->second;
-					});
+				record.iniParams = SnapshotDx12ElementIniParams();
 				mReplacement->AddCustomElementRecord(record);
 				recorded = true;
 			}

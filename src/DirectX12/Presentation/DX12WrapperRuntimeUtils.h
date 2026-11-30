@@ -524,6 +524,8 @@ public:
 		DX12_DIAG_QPC(sliceBegin);
 		// Load even on the skipAll path, before sampling keys under the new input policy.
 		DX12Runtime::PreparePresent();
+		DX12PresentCall presentCall;
+		const bool composed = DX12ModRunPresentPhase(swapChain, presentCall, false);
 		const auto input = DXGIHookRuntime::ConsumeUiActionsForFrame();
 
 		static volatile LONG firstPresentLog = 0;
@@ -546,7 +548,7 @@ public:
 			// guarantee intact - nothing is ever created from this path - while
 			// still letting the HUD be read in a session with no mod loaded.
 			DX12_DIAG_QPC_RESET(sliceBegin);
-			if (DX12NativeOverlayReady(swapChain))
+			if (!composed && DX12NativeOverlayReady(swapChain))
 				DX12PresentOverlayCompose(swapChain);
 			DX12_PROF_ADD_US("Present.prof_hud_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_DIAG_QPC_RESET(sliceBegin);
@@ -572,6 +574,7 @@ public:
 			DX12HotPathState::Update();
 			DX12_PROF_ADD_US("Present.post_original_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_PROF_FRAME_LEAVE("PresentWrapper", swapChain, skipHr);
+			DX12ModRunPresentPhase(swapChain, presentCall, true);
 			return skipHr;
 		}
 
@@ -590,7 +593,8 @@ public:
 		// is composed into ONE command list and submitted with ONE
 		// ExecuteCommandLists, after the game's rendering and before the
 		// original Present (DX11 parity).
-		DX12PresentOverlayCompose(swapChain);
+		if (!composed)
+			DX12PresentOverlayCompose(swapChain);
 		DX12_PROF_ADD_US("Present.overlay_text", DX12_DIAG_ELAPSED_US(sliceBegin));
 				DX12_DIAG_QPC(presentBegin);
 		DX12_PROF_PAUSE(_profile_timer);
@@ -611,6 +615,7 @@ public:
 			DX12_PROF_FINISH(_profile_timer);
 			DX12_PROF_STAGE_END(Present);
 			DX12_PROF_FRAME_LEAVE("PresentWrapper", swapChain, hr);
+			DX12ModRunPresentPhase(swapChain, presentCall, true);
 			DX12MarkStage("present_leave");
 			return hr;
 		}
@@ -621,6 +626,7 @@ public:
 
 				DX12_DIAG_QPC_RESET(sliceBegin);
 		DX12ModBeginFrame(swapChain, input);
+		DX12ModRunPresentPhase(swapChain, presentCall, true);
 		DX12_PROF_ADD_US("Present.mod_begin_frame", DX12_DIAG_ELAPSED_US(sliceBegin));
 
 		DX12_DIAG_QPC_RESET(sliceBegin);
@@ -667,6 +673,8 @@ public:
 		DX12_DIAG_QPC(sliceBegin);
 		// Load even on the skipAll path, before sampling keys under the new input policy.
 		DX12Runtime::PreparePresent();
+		DX12PresentCall presentCall;
+		const bool composed = DX12ModRunPresentPhase(swapChain, presentCall, false);
 		const auto input = DXGIHookRuntime::ConsumeUiActionsForFrame();
 
 		static volatile LONG firstPresent1Log = 0;
@@ -680,7 +688,7 @@ public:
 			// out of skipAll, while the profiling HUD is admitted once its GPU
 			// objects already exist.
 			DX12_DIAG_QPC_RESET(sliceBegin);
-			if (DX12NativeOverlayReady(swapChain))
+			if (!composed && DX12NativeOverlayReady(swapChain))
 				DX12PresentOverlayCompose(swapChain);
 			DX12_PROF_ADD_US("Present.prof_hud_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_DIAG_QPC_RESET(sliceBegin);
@@ -706,6 +714,7 @@ public:
 			DX12HotPathState::Update();
 			DX12_PROF_ADD_US("Present.post_original_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_PROF_FRAME_LEAVE("Present1Wrapper", swapChain, skipHr);
+			DX12ModRunPresentPhase(swapChain, presentCall, true);
 			return skipHr;
 		}
 
@@ -723,7 +732,8 @@ public:
 		// is composed into ONE command list and submitted with ONE
 		// ExecuteCommandLists, after the game's rendering and before the
 		// original Present (DX11 parity).
-		DX12PresentOverlayCompose(swapChain);
+		if (!composed)
+			DX12PresentOverlayCompose(swapChain);
 		DX12_PROF_ADD_US("Present.overlay_text", DX12_DIAG_ELAPSED_US(sliceBegin));
 				DX12_DIAG_QPC(presentBegin);
 		DX12_PROF_PAUSE(_profile_timer);
@@ -743,6 +753,7 @@ public:
 			}
 			DX12_PROF_FINISH(_profile_timer);
 			DX12_PROF_FRAME_LEAVE("Present1Wrapper", swapChain, hr);
+			DX12ModRunPresentPhase(swapChain, presentCall, true);
 			DX12MarkStage("present_leave");
 			return hr;
 		}
@@ -753,6 +764,7 @@ public:
 
 				DX12_DIAG_QPC_RESET(sliceBegin);
 		DX12ModBeginFrame(swapChain, input);
+		DX12ModRunPresentPhase(swapChain, presentCall, true);
 		DX12_PROF_ADD_US("Present.mod_begin_frame", DX12_DIAG_ELAPSED_US(sliceBegin));
 
 		DX12_DIAG_QPC_RESET(sliceBegin);

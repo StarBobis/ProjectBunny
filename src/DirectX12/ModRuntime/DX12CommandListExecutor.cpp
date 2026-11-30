@@ -793,6 +793,10 @@ namespace
 		std::unique_lock lock(sPendingPresentOverlayLock);
 		if (sPendingPresentOverlay.records.empty())
 			return false;
+		if (sPendingPresentOverlay.records.front().generation != DX12ModGetReloadGenerationFast()) {
+			sPendingPresentOverlay.Reset();
+			return false;
+		}
 		ID3D12Device *chainDevice = nullptr;
 		if (FAILED(chain->GetDevice(IID_PPV_ARGS(&chainDevice))))
 			return false;
@@ -885,7 +889,7 @@ bool DX12ModRecordPresentOverlay(
 		for (const auto &slot : record.textureSlots) {
 			DX12LoadedResource *resource =
 				DX12DdsTextureLoadUtils::EnsureLoadedDrawTextureSrv(
-					device, commandList, slot.second);
+					device, commandList, slot.second, record.resolvedTextureSlots);
 			if (!resource || !resource->drawSrvCpu.ptr)
 				continue;
 			tableHeap->CopySrv(slot.first, resource->drawSrvCpu);
@@ -940,7 +944,8 @@ bool DX12ModRecordPresentOverlay(
 // ExecuteCommandLists calls and transitioned the back buffer twice. The
 // profiling HUD now rides along for the cost of a few more vertices in a draw
 // that was already happening.
-bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain)
+bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
+	std::vector<DX12ModIaReplacement::CustomElementRecord> records, bool includeHud)
 {
 	if (!swapChain)
 		return false;
@@ -952,11 +957,11 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain)
 	if (!RetireCustomShaderCachesForGeneration())
 		return false;
 
-	std::vector<DX12ModIaReplacement::CustomElementRecord> records;
 	ID3D12Device *modDevice = nullptr;
-	const bool hasModOverlay = DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent) &&
-		TakePendingPresentOverlay(swapChain, &records, &modDevice);
-	const bool hasOverlayText = DX12NativeOverlayHasContent();
+	const bool hasModOverlay = !records.empty() || (includeHud &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent) &&
+		TakePendingPresentOverlay(swapChain, &records, &modDevice));
+	const bool hasOverlayText = includeHud && DX12NativeOverlayHasContent();
 	if (!hasModOverlay && !hasOverlayText) {
 		if (modDevice)
 			modDevice->Release();

@@ -1152,7 +1152,7 @@ public:
 	static DX12LoadedResource *EnsureLoadedDrawTextureSrv(
 		ID3D12Device *device,
 		ID3D12GraphicsCommandList *commandList,
-		const std::wstring &name)
+		const std::wstring &name, bool resolved = false)
 	{
 		if (!device || !commandList || name.empty())
 			return nullptr;
@@ -1164,7 +1164,7 @@ public:
 		// mods register no aliases.
 		std::wstring resolvedName =
 			Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(name);
-		if (gResourceAliases.HasAny())
+		if (!resolved && gResourceAliases.HasAny())
 			resolvedName = gResourceAliases.Resolve(resolvedName);
 		if (resolvedName.empty())
 			return nullptr;

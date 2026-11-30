@@ -25,6 +25,7 @@
 #include "tests/IniKeyConditionCases.h"
 #include "tests/IniKeyAbortCases.h"
 #include "tests/IniConstantsAbortCases.h"
+#include "tests/IniPresentPhaseCases.h"
 #include "tests/IniHuntingModeCases.h"
 #include "tests/IniGraphicsConstantCases.h"
 #include <bit>
@@ -2620,6 +2621,130 @@ namespace DpiProbe {
 	}
 }
 
+void WriteSinglePixelDds(const std::filesystem::path &texturePath, uint32_t pixel)
+{
+	const uint32_t magic = DX12DdsTextureLoadUtils::MakeFourCc('D', 'D', 'S', ' ');
+	DX12DdsHeader header;
+	header.size = sizeof(header);
+	header.flags = 0x100f;
+	header.width = header.height = header.mipMapCount = 1;
+	header.pitchOrLinearSize = 4;
+	header.caps = 0x1000;
+	header.ddspf = {sizeof(DX12DdsPixelFormat), 0x41, 0, 32, 0xff, 0xff00, 0xff0000, 0xff000000};
+	std::ofstream image(texturePath, std::ios::binary);
+	image.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+	image.write(reinterpret_cast<const char *>(&header), sizeof(header));
+	image.write(reinterpret_cast<const char *>(&pixel), sizeof(pixel));
+	Require(image.good(), "write an actual replacement DDS");
+}
+
+std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain)
+{
+	ComPtr<ID3D12Resource> buffer;
+	Check(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&buffer)));
+	ComPtr<ID3D12Resource> unwrapped;
+	Check(DX12Wrapper::Unwrap(buffer.Get())->QueryInterface(IID_PPV_ARGS(&unwrapped)));
+	auto *native = unwrapped.Get();
+	const auto desc = native->GetDesc();
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+	UINT64 bytes = 0;
+	device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, bytes);
+	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Transition = {native, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	copy.list->ResourceBarrier(1, &barrier);
+	D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+	dst.PlacedFootprint = footprint;
+	D3D12_TEXTURE_COPY_LOCATION src{native, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+	copy.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	copy.list->ResourceBarrier(1, &barrier);
+	Check(copy.list->Close());
+	copy.Submit(queue);
+	Drain(device, queue);
+	void *data = nullptr;
+	Check(readback->Map(0, nullptr, &data));
+	const auto row = reinterpret_cast<const UINT *>(static_cast<const BYTE *>(data) + footprint.Offset + 32 * footprint.Footprint.RowPitch);
+	std::array<UINT, 2> pixels{row[8], row[55]};
+	D3D12_RANGE written{};
+	readback->Unmap(0, &written);
+	return pixels;
+}
+
+void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary)
+{
+	using Vm = MigotoCommandVmUtils;
+	const auto dir = std::filesystem::current_path() /
+		(L"present-phases-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+	Require(std::filesystem::create_directory(dir), "create Present fixture");
+	const auto root = dir / L"main.ini";
+	const auto load = [&](const std::string &ini) {
+		std::ofstream(root) << "[Constants]\n" << ini;
+		Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial), "load Present fixture");
+		DX12HotPathState::Update();
+	};
+	Vm::State vm;
+	DXGI_PRESENT_PARAMETERS parameters{};
+	for (const auto &sample : migoto::tests::presentPhaseCases) {
+		load(migoto::tests::PresentPhaseIni(sample.explicitRun));
+		Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "standalone Present is never claimed by a draw");
+		Vm::SetGlobal(L"$mode", sample.mode);
+		const LONG before = DX12RuntimeState::GetPresentCount();
+		Check(chain->Present(0, DXGI_PRESENT_TEST));
+		Check(secondary->Present1(0, 0, &parameters));
+		Require(vm.Evaluate(L"$a") == 0 && vm.Evaluate(L"$b") == 0 && DX12RuntimeState::GetPresentCount() == before,
+			"test and secondary presents leave both phases untouched");
+		if (sample.explicitRun)
+			Check(chain->Present1(0, 0, &parameters));
+		else
+			Check(chain->Present(0, 0));
+		for (size_t i = 0; i < sample.values.size(); ++i)
+			Require(vm.Evaluate(migoto::tests::presentPhaseNames[i]) == sample.values[i],
+				"drawless Present executes each phase and unwinds nested abort like DX11");
+		Require(vm.Evaluate(L"$before") == before && vm.Evaluate(L"$after") == before + 1,
+			"pre and post observe opposite sides of native Present");
+	}
+
+	WriteSinglePixelDds(dir / L"black.dds", 0xff000000);
+	WriteSinglePixelDds(dir / L"white.dds", 0xffffffff);
+	std::ofstream(dir / L"paint-vs.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position{"
+		"return float4(i==1?3:-1,i==2?3:-1,0,1);}";
+	std::ofstream(dir / L"paint-ps.hlsl") << "Texture1D<float4> p:register(t120);Texture2D<float4> tex:register(t3);"
+		"float4 main(float4 pos:SV_Position):SV_Target{float2 v=p.Load(int2(1,0)).xy;"
+		"if((pos.x>=32)!=(v.x>0))discard;if(tex.Load(int3(0,0,0)).r!=v.x)return float4(1,0,1,1);"
+		"if(v.y>0)return v.x>0?float4(0,0,1,1):float4(1,0,0,1);"
+		"return v.x>0?float4(1,1,0,1):float4(0,1,0,1);}";
+	load("global $paint=1\nglobal $runs=0\n[Present]\nif $paint\ny1=1\nrun=CustomShaderPaint\n"
+		"post y1=0\npost run=CustomShaderPaint\nendif\n[CustomShaderPaint]\nvs=paint-vs.hlsl\nps=paint-ps.hlsl\n"
+		"cull=none\no0=set_viewport bb\n$runs=$runs+1\nResourceBlack=null\nResourceTemp=ref ResourceBlack\n"
+		"ps-t3=ref ResourceTemp\nx1=0\ndraw=3,0\nResourceBlack=ref ResourceWhite\nps-t3=ref ResourceTemp\n"
+		"x1=1\ndrawinstanced=3,1,0,0\n[ResourceBlack]\nfilename=black.dds\n[ResourceWhite]\nfilename=white.dds\n");
+	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "standalone graphics uses the swap chain");
+	ComPtr<IDXGISwapChain3> chain3;
+	Check(chain->QueryInterface(IID_PPV_ARGS(&chain3)));
+	const auto previous = chain3->GetCurrentBackBufferIndex();
+	Check(chain->Present1(0, 0, &parameters));
+	Require(vm.Evaluate(L"$runs") == 2 && chain3->GetCurrentBackBufferIndex() != previous,
+		"implicit and explicit shader calls each execute once across a flip");
+	Require(ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{0xff00ff00,0xff00ffff},
+		"post renders both parameter snapshots to the new back buffer");
+	Vm::SetGlobal(L"$paint", 0);
+	Check(chain->Present(0, 0));
+	Require(chain3->GetCurrentBackBufferIndex() == previous && vm.Evaluate(L"$runs") == 2 &&
+		ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{0xff0000ff,0xffff0000},
+		"pre renders both draws into the previously presented flip-sequential buffer");
+	load("global $mixed=0\n[Present]\n$mixed=$mixed+1\nrun=CommandListHostIA\n"
+		"[CommandListHostIA]\nvb0=ResourceHost\ndraw=3,0\n");
+	Require(DX12ModPresentReplacementPendingForCurrentPresent(), "mixed graph retains its draw hook");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$mixed") == 0, "host-dependent graph is not partially executed at Present");
+	load("");
+	for (const auto *file : {L"paint-vs.hlsl", L"paint-ps.hlsl", L"black.dds", L"white.dds", L"main.ini"})
+		std::filesystem::remove(dir / file);
+	std::filesystem::remove(dir);
+}
+
 void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device)
 {
 	auto first = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -2629,7 +2754,7 @@ void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device)
 	desc.BufferCount = 2;
 	desc.SampleDesc.Count = 1;
 	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-	desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+	desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 	desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 	ComPtr<IDXGIFactory4> wrappedFactory = factory;
 	void *factoryResult = wrappedFactory.Detach();
@@ -2660,6 +2785,9 @@ void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device)
 	Require(vm.Evaluate(L"frame_number") == frameBeforePresent + 2 && vm.Evaluate(L"time") >= presentTime,
 		"wrapped Present1 publishes its clock and frame number");
 	try {
+		ComPtr<IDXGISwapChain1> secondary;
+		Check(wrappedFactory->CreateSwapChainForComposition(wrapped.Get(), &desc, nullptr, &secondary));
+		TestPresentCommandLists(device, first.Get(), chain.Get(), secondary.Get());
 		TestControllerFrameDispatch(chain.Get());
 		TestKeyCyclesOnPresent(chain.Get());
 		TestForegroundFrameInput(chain.Get());
@@ -3098,22 +3226,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 		shader.write(static_cast<const char *>(callerPixel->GetBufferPointer()), callerPixel->GetBufferSize());
 		Require(shader.good(), "write scoped pixel shader");
 	}
-	{
-		const uint32_t magic = DX12DdsTextureLoadUtils::MakeFourCc('D', 'D', 'S', ' ');
-		DX12DdsHeader header;
-		header.size = sizeof(header);
-		header.flags = 0x100f;
-		header.width = header.height = header.mipMapCount = 1;
-		header.pitchOrLinearSize = 4;
-		header.caps = 0x1000;
-		header.ddspf = {sizeof(DX12DdsPixelFormat), 0x41, 0, 32, 0xff, 0xff00, 0xff0000, 0xff000000};
-		const uint32_t greenPixel = 0xff00ff00;
-		std::ofstream image(texturePath, std::ios::binary);
-		image.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
-		image.write(reinterpret_cast<const char *>(&header), sizeof(header));
-		image.write(reinterpret_cast<const char *>(&greenPixel), sizeof(greenPixel));
-		Require(image.good(), "write an actual replacement DDS");
-	}
+	WriteSinglePixelDds(texturePath, 0xff00ff00);
 	{
 		std::ofstream ini(iniPath);
 		ini << "[ShaderOverrideOrderedSrv]\nhash=" << std::hex << shaderInfo.ps

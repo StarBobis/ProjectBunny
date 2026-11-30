@@ -11,6 +11,7 @@
 #include "tests/IniKeyConditionCases.h"
 #include "tests/IniKeyAbortCases.h"
 #include "tests/IniConstantsAbortCases.h"
+#include "tests/IniPresentPhaseCases.h"
 #include "HLSLDecompiler/DecompileHLSL.h"
 #include <array>
 #include <atomic>
@@ -551,6 +552,26 @@ void test_f176()
 }
 
 #include "ini_parameter_audit.inl"
+
+void test_present_phases()
+{
+    IniParameterStateScope state;
+    AuditConfigScope config;
+    BatchDevice device;
+    IniParameterDeviceResources resources(device);
+    for (const auto &sample : migoto::tests::presentPhaseCases) {
+        config.load(migoto::tests::PresentPhaseIni(sample.explicitRun).c_str(), 0, true);
+        device.wrapper->InitIniParams();
+        command_list_globals.at(L"$mode").fval = float(sample.mode);
+        RunCommandList(device.device, device.wrapper.get(), &G->present_command_list, nullptr, false);
+        RunCommandList(device.device, device.wrapper.get(), &G->post_present_command_list, nullptr, true);
+        for (size_t i = 0; i < sample.values.size(); ++i)
+            require_batch(command_list_globals.at(migoto::tests::presentPhaseNames[i]).fval == sample.values[i],
+                "Present stages run independently and propagate the child abort to the current root");
+    }
+    G->present_command_list.clear();
+    G->post_present_command_list.clear();
+}
 
 void test_constants_abort()
 {
@@ -3244,6 +3265,7 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"F-197", test_dx11_f197_override_lifetime_regression},
     {"F-193", test_f193},
     {"Constants-abort", test_constants_abort},
+    {"Present-phases", test_present_phases},
     {"F-195", test_f195},
     {"F-195-EXCLUDE", test_f195_exclude_lost_window},
     {"F-195-CONCURRENCY", test_f195_concurrent_guard},

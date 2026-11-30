@@ -1453,6 +1453,7 @@ bool DX12ModRuntimeLoad(
 		customShaderElements;
 	Bunny::DX12CustomShaderElementParser::BuildRegistry(
 		commandLists, &customShaderElements);
+	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements);
 #if DX12_TIMING_BUILD
 	// TIMING-build trace: dump every registered hotkey binding so the log
 	// proves whether a binding was parsed and armed (key, modifiers, type,
@@ -1728,7 +1729,8 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(
 		&gHasIaResidentStateRequirements,
 		hasIaResidentStateRequirements ? 1 : 0);
-	InterlockedExchange(&gHasPresentRuntimeEffect, presentRuntimeEffect ? 1 : 0);
+	InterlockedExchange(&gHasPresentRuntimeEffect, presentRuntimeEffect && !presentProgram ? 1 : 0);
+	PublishDx12PresentProgram(std::move(presentProgram));
 	gLoaded = true;
 	++gReloadGeneration;
 	const bool callerOutputTracking = std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),

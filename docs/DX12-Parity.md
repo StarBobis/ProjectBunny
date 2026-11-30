@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | ShaderRegex | 无 Pattern 的模型匹配，逐组排除着色器 Hash（`66848dd`） | Pattern、Replace、声明插入、临时寄存器、filter_index |
 | 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置 | 资源池运行时持久化、Preset 条件的解析和运行、其他二元运算含多个随机调用时的求值顺序 |
-| 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表与 `[Constants]` 标量初始化中的 `handling = abort` 及跨嵌套调用传播 | 其他命令入口的 abort（Present、绘制、计算及静态计划）、回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
+| 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
 | 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
 | 资源与匹配 | 基本文件资源、别名、固定槽捕获、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
 | 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、二进制着色器替换、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV | 其他阶段替换、图形状态合并、输入布局、流输出、同一命令列表逐绘制切换 IA 绑定、间接命令、Present 独立元素的索引绘制、文本补丁 |
@@ -49,6 +49,18 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-11-30 交接 · 第 33 轮
+
+基线为 `690aa48`。DX11 的 `HackerDXGI.cpp` 在原生 Present 或 Present1 前后分别运行一条命令列表。DX12 以主交换链为入口，标量列表和具备独立 VS/PS、显式非索引 draw 的元素可以在空帧执行。嵌套普通列表继承当前阶段，显式调用进入子列表的两个阶段；自定义着色器默认在 pre 调用一次。每次绘制单独保存 IniParams 和像素纹理绑定。代码复用按键与 Constants 的阶段执行器、DX11 的显式调用规则，以及原有的 DX12 绘制参数求值和后缓冲区提交路径。
+
+两端读取 `src/common/tests/IniPresentPhaseCases.h` 的六组样例，检查 pre/post、局部变量、父列表和两层嵌套 abort。DX12 的 `TestPresentCommandLists` 还调用 WARP 的 Present、Present1、测试呈现和次交换链。图形用例在双缓冲交换链连续翻转，分别读取左右像素，检查两个阶段选择的缓冲区、每阶段两条绘制、IniParams 和纹理别名变化。用法见[命令列表](../usage/dx12/command-lists.md)和[图形元素](../usage/dx12/custom-shaders.md)。
+
+DX11 上游检查仍为 `9c6b40d5`，新增提交为 0。DX11 Release 完整 CTest 为 17/17，共享样例也单独通过 `--audit-item Present-phases`。初次并行构建期间版本生成器子进程超过自带的 15 秒时限，完成构建后原样重跑通过。日志见 `build/r33-dx11-ctest.log` 和 `build/r33-final-dx11-ctest.log`。面向使用者的 VitePress 文档构建通过，见 `build/r33-docs.log`。
+
+DX12 Release 完整 CTest 为 17/17，见 `build/r33-verified-dx12-ctest.log`。x64 Release TIMING 打包成功，三个 DLL 与各自构建输出的 SHA-256 一致。包内 `d3d12.dll` 的 SHA-256 为 `CC00D8D6452AE2FBCFDC8A525B1CA18687CFA68E92D5E3A988E2148B5C0185E0`，启用调试层的独立 WARP 进程完成 Hunting 和 HUD 检查，见 `build/r33-package-hud.log`。
+
+下一轮可从显式绑定 Mod 自带索引缓冲区的图形元素接手。可复用 `DX12LoadedResources.cpp` 的加载结果及 `DX12CommandListExecutor.h` 中建立索引视图的规则，用 WARP 对照 R16/R32、起始索引和有符号基顶点。带 IA 绑定、索引绘制、调用者作用域或计算命令的整个 Present 仍由首个适用 draw 触发，当前回归检查该路径不会在交换链上重复执行标量部分。没有显式绘制的旧式图形元素也保留原有处理。目标游戏及硬件交换链待验证。
 
 ## 2026-11-30 交接 · 第 32 轮
 

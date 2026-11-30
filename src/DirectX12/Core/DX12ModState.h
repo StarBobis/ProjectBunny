@@ -248,7 +248,15 @@ bool DX12ModQueuePresentCustomElements(
 // One list, one barrier pair, one ExecuteCommandLists - the profiling HUD
 // therefore costs a few extra vertices in a draw that was already happening
 // rather than a submission of its own.
-bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain);
+struct DX12PresentCall {
+	uint64_t generation = 0;
+	std::vector<std::pair<UINT, std::wstring>> pixelTextures;
+};
+
+// True when the pre-phase already submitted the frame's overlay.
+bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bool post);
+bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
+	std::vector<DX12ModIaReplacement::CustomElementRecord> records = {}, bool includeHud = true);
 // Tracks the game's direct command queue from the ExecuteCommandLists
 // wrapper so the overlay submit lands on the same queue the game renders to.
 void DX12ModOnQueueSubmit();

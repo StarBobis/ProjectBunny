@@ -170,6 +170,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12CommandListExecutor.cpp
     ModRuntime/DX12CustomCompute.cpp
     ModRuntime/DX12KeyCommandLists.cpp
+    ModRuntime/DX12PresentCommandLists.cpp
     ModRuntime/DX12ShaderOverrideRuntime.cpp
 
     # 3Dmigoto config/runtime model used only by DX12
@@ -310,6 +311,12 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit"
         RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/audit"
         RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_BINARY_DIR}/audit")
+    # The swap-chain audit compiles real SM6 graphics elements with the shipped DXC pair.
+    add_custom_command(TARGET dx12_runtime_audit POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${PROJECT_SOURCE_DIR}/third_party/dxc/dxcompiler.dll"
+            "${PROJECT_SOURCE_DIR}/third_party/dxc/dxil.dll" "$<TARGET_FILE_DIR:dx12_runtime_audit>"
+        VERBATIM)
     add_test(NAME dx12_runtime_audit COMMAND dx12_runtime_audit)
     add_test(NAME dx12_gpu_timeline_reload COMMAND dx12_runtime_audit --gpu-timeline-reload)
     add_test(NAME dx12_early_configuration COMMAND dx12_runtime_audit --early-config)

@@ -77,7 +77,7 @@ drawindexed = from_caller
 
 在原绘制的替换命令列表内，两条实例绘制命令都接受整数和运行时数值表达式。例如 `drawindexedinstanced = 12, $copies, 0, -2, 4` 使用当前索引绑定，从实例 4 开始绘制。参数数量错误或数值越界会跳过该条命令。
 
-独立的 Present 图形元素可记录第一条非索引 `drawinstanced`。该路径尚缺索引缓冲绑定和间接绘制支持。
+独立的 Present 图形元素可以按顺序执行多条显式非索引 `draw` 和 `drawinstanced`。每次绘制使用抵达该行时的 IniParams 和已绑定的像素着色器纹理。`run = CustomShaderDraw` 默认在呈现前调用一次元素，`post run = CustomShaderDraw` 在呈现后绘制到新的当前后缓冲区。每次调用依次执行该元素自身的 pre 和 post。索引和间接绘制仍需其他执行路径。
 
 三种 `auto` 写法适用于普通替换命令列表。数量按实际绑定的视图计算，游戏绑定和 Mod 替换绑定都可用。未绑定、步长为零、索引格式不支持或数据不足一个元素时，跳过该次绘制。旧版 DX12 的 `drawindexed = auto` 会继承调用者的实例范围，依赖这一行为的 Mod 请改用 `drawindexedinstanced = auto`。
 

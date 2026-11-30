@@ -40,7 +40,14 @@ inline void PruneEmptyCpuBranches(std::vector<CommandListAction> &actions)
 	actions.resize(out);
 }
 
-inline CpuCommandLists CompileCpuCommandLists(const IniDocument &ini, std::vector<std::wstring> queue)
+inline bool IsCpuCustomShader(const std::wstring &name)
+{
+	return MigotoIniCommandListUtils::StartsWithI(name, L"CustomShader") ||
+		MigotoIniCommandListUtils::StartsWithI(name, L"BuiltInCustomShader");
+}
+
+inline CpuCommandLists CompileCpuCommandLists(const IniDocument &ini, std::vector<std::wstring> queue,
+	bool runCustomShaders = false)
 {
 	using Kind = CommandListActionKind;
 	CpuCommandLists lists;
@@ -79,7 +86,11 @@ inline CpuCommandLists CompileCpuCommandLists(const IniDocument &ini, std::vecto
 				if (explicitPhase)
 					action.key = key; // An explicit run calls both halves of the child.
 			}
-			if (!explicitPhase && (action.kind == Kind::ControlFlow || action.kind == Kind::Run || action.kind == Kind::HandlingAbort))
+			// A custom shader runs both of its own lists once, by default in pre.
+			const bool shaderRun = runCustomShaders && action.kind == Kind::Run &&
+				IsCpuCustomShader(action.commandList);
+			const bool inheritedRun = action.kind == Kind::Run && !shaderRun;
+			if (!explicitPhase && (action.kind == Kind::ControlFlow || inheritedRun || action.kind == Kind::HandlingAbort))
 				body.post.push_back(action);
 			(post ? body.post : body.pre).push_back(std::move(action));
 		}
@@ -100,9 +111,22 @@ private:
 	CpuCommandList &body;
 };
 
-template<class Allow, class Apply>
+struct RunNamedCpuChild {
+	template<class Run>
+	bool operator()(const CommandListAction &action, bool post, Run run) const
+	{
+		bool completed = true;
+		migoto::RunExplicitCommandListPhases(action.key != L"run", post, [&] {
+			if (completed)
+				completed = run(post);
+		});
+		return completed;
+	}
+};
+
+template<class Allow, class Apply, class Invoke = RunNamedCpuChild>
 bool RunCpuCommandPhase(CpuCommandLists &lists, const std::wstring &name, bool post,
-	const Allow &allow, const Apply &apply, unsigned depth = 0)
+	const Allow &allow, const Apply &apply, unsigned depth = 0, const Invoke &invoke = {})
 {
 	if (depth > 16 || !allow(name))
 		return true;
@@ -125,12 +149,10 @@ bool RunCpuCommandPhase(CpuCommandLists &lists, const std::wstring &name, bool p
 		if (action.kind == CommandListActionKind::HandlingAbort)
 			return false;
 		if (action.kind == CommandListActionKind::Run) {
-			bool completed = true;
-			migoto::RunExplicitCommandListPhases(action.key != L"run", post, [&] {
-				if (completed)
-					completed = RunCpuCommandPhase(lists, action.commandList, post, allow, apply, depth + 1);
-			});
-			if (!completed)
+			const auto run = [&](bool childPost) {
+				return RunCpuCommandPhase(lists, action.commandList, childPost, allow, apply, depth + 1, invoke);
+			};
+			if (!invoke(action, post, run))
 				return false;
 		} else {
 			apply(body.vm, action);

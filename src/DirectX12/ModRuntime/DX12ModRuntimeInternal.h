@@ -99,6 +99,11 @@ inline Bunny::MigotoKeyBindingUtils::FrameState gKeyFrame;
 
 inline Bunny::CpuCommandLists gKeyCommandLists;
 
+struct DX12PresentProgram;
+std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini,
+	const std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec> &elements);
+void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program);
+
 Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 	const std::vector<Bunny::MigotoKeyBindingUtils::Binding> &bindings);
 inline std::vector<Bunny::MigotoKeyBindingUtils::Binding> gKeyBindings;

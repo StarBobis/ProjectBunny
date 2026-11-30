@@ -15,7 +15,9 @@ endif
 run = CommandListApply
 ```
 
-`run` 调用已声明的列表；`[Present]` 每帧运行。嵌套深度受限，不能照搬 DX11 的 256 层递归设计。
+`run` 调用已声明的列表。上例在主交换链每次实际呈现前更新 `x0`，游戏在这一帧没有发出 draw 时也会执行。写成 `post x0 = ...` 则在原生 Present 或 Present1 返回后赋值。测试呈现（`DXGI_PRESENT_TEST`）和次交换链不会触发这两个阶段。
+
+这套时序适用于标量命令、命名资源引用及独立绘制到后缓冲区的 VS/PS 元素。如果调用链还依赖游戏当前的顶点或索引绑定、根参数或计算命令，整个 `[Present]` 仍由本帧首个适用 draw 触发。这样的配置在无绘制帧会跳过执行。
 
 ## 命令范围
 
@@ -30,7 +32,7 @@ run = CommandListApply
 | `run = CustomShader名称` | 调用自定义着色器元素 |
 | `CheckTextureOverride = ps-t0` | 检查固定槽的覆盖规则 |
 | `handling = skip` | 跳过原始 draw/dispatch |
-| `handling = abort` | 结束当前按键回调或 `[Constants]` 初始化阶段的命令列表调用链 |
+| `handling = abort` | 结束当前按键回调、`[Constants]` 初始化阶段或交换链上当前 `[Present]` 阶段的命令列表调用链 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |
 | `draw = auto`、`drawindexed = auto` | 按 VB0 或索引视图的容量绘制一个实例 |
