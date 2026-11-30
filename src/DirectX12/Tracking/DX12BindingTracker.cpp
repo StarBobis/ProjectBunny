@@ -4340,6 +4340,10 @@ bool DX12BindingTracker::SetRootConstantsLocked(
 	const UINT copyCount = min(count, 64 - destOffset);
 	bool changed = !constants->valid ||
 		constants->rootParameterIndex != rootParameterIndex;
+	if (changed) {
+		std::fill(std::begin(constants->valueValid), std::end(constants->valueValid), false);
+		constants->maxSet = 0;
+	}
 	constants->valid = true;
 	constants->rootParameterIndex = rootParameterIndex;
 	for (UINT i = 0; i < copyCount; ++i) {

@@ -368,6 +368,11 @@ public:
 	RootDescriptorState computeRootDescriptors[MaxRootParameters] = {};
 	RootConstantsState graphicsRootConstants[MaxRootParameters] = {};
 	RootConstantsState computeRootConstants[MaxRootParameters] = {};
+	// A mod can restore only words observed since tracking was enabled. A reload
+	// or an indirect command may leave the old values in the diagnostic shadow.
+	UINT64 inlineWriteGeneration = 0;
+	std::array<UINT64, MaxRootParameters> inlineConstantWrites{};
+
 
 	// Replacement PSO cache. First use may query global records; repeated use is direct.
 	UINT64 pipelineBindingGeneration = 0;

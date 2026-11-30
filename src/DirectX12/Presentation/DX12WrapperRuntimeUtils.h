@@ -1064,6 +1064,11 @@ public:
 			unwrappedCountBuffer,
 			countBufferOffset,
 			original ? original : DirectExecuteIndirect);
+		// The command signature may have reset compute root arguments. Wait
+		// for fresh setters before any mod tries to restore their old values.
+		if (DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & DX12HotPathState::FLAG_DISPATCH_BINDINGS)
+			if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList))
+				state->inlineWriteGeneration = 0;
 	}
 
 	static HRESULT QueueSignal(

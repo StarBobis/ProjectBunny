@@ -105,6 +105,7 @@ public:
 	UINT registerSpace = 0;
 	std::vector<DX12RootDescriptorRangeSummary> ranges;
 	UINT descriptorFlags = 0;
+	UINT num32BitValues = 0;
 };
 
 class DX12RootSignatureSummary

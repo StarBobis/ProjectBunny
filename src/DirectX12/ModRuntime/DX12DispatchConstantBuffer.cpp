@@ -25,6 +25,26 @@ ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device *device, UINT size, D3D12_HEAP_
 	return buffer;
 }
 
+bool ReadUploadBytes(ID3D12Resource *source, UINT64 offset, UINT bytes, void *destination)
+{
+	const auto desc = source->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || offset > desc.Width ||
+		bytes > desc.Width - offset || offset > SIZE_MAX - bytes)
+		return false;
+	void *src = nullptr;
+	const D3D12_RANGE range{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + bytes)};
+	if (FAILED(source->Map(0, &range, &src)))
+		return false;
+	std::memcpy(destination, static_cast<const unsigned char *>(src) + offset, bytes);
+	const D3D12_RANGE noWrite{0, 0};
+	source->Unmap(0, &noWrite);
+	return true;
+}
+
+constexpr UINT maxInlineWords = D3D12_MAX_ROOT_COST;
+using InlineWords = std::array<UINT, maxInlineWords>;
+std::map<std::pair<ID3D12Device *, std::wstring>, InlineWords> inlineUploads;
+
 ComPtr<ID3D12Resource> CreatePaddedUpload(ID3D12Device *device, ID3D12Resource *source, UINT64 offset, UINT bytes)
 {
 	auto buffer = CreateBuffer(device, maxBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -32,15 +52,9 @@ ComPtr<ID3D12Resource> CreatePaddedUpload(ID3D12Device *device, ID3D12Resource *
 	void *dst = nullptr;
 	if (!buffer || FAILED(buffer->Map(0, &noRead, &dst)))
 		return {};
-	if (source) {
-		void *src = nullptr;
-		const D3D12_RANGE range{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + bytes)};
-		if (FAILED(source->Map(0, &range, &src))) {
-			buffer->Unmap(0, &noRead);
-			return {};
-		}
-		std::memcpy(dst, static_cast<const unsigned char *>(src) + offset, bytes);
-		source->Unmap(0, &noRead);
+	if (source && !ReadUploadBytes(source, offset, bytes, dst)) {
+		buffer->Unmap(0, &noRead);
+		return {};
 	}
 	std::memset(static_cast<unsigned char *>(dst) + bytes, 0, maxBytes - bytes);
 	buffer->Unmap(0, nullptr);
@@ -64,6 +78,30 @@ ComPtr<ID3D12Resource> PaddedUpload(ID3D12Device *device, const std::wstring &na
 void DX12ClearDispatchConstantBuffers()
 {
 	uploads.clear();
+	inlineUploads.clear();
+}
+
+bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &name,
+	const DX12ComputeBufferSource &source, UINT *words, UINT count)
+{
+	const auto &view = source.view;
+	if (!view.resource || !count || count > maxInlineWords || (!source.residentUpload && !view.immutableUpload))
+		return false;
+	if (!source.residentUpload) {
+		const auto bytes = static_cast<UINT>((std::min)(view.byteWidth, UINT64{sizeof(UINT)} * count));
+		return ReadUploadBytes(view.resource.Get(), view.resourceOffset, bytes, words);
+	}
+	const auto key = std::make_pair(device, name);
+	auto it = inlineUploads.find(key);
+	if (it == inlineUploads.end()) {
+		InlineWords data{};
+		const auto bytes = static_cast<UINT>((std::min)(view.byteWidth, UINT64{sizeof(data)}));
+		if (!ReadUploadBytes(view.resource.Get(), view.resourceOffset, bytes, data.data()))
+			return false;
+		it = inlineUploads.emplace(key, data).first;
+	}
+	std::copy_n(it->second.data(), count, words);
+	return true;
 }
 
 bool DX12DispatchConstantBuffer::Prepare(ID3D12Device *device, const std::wstring &name,

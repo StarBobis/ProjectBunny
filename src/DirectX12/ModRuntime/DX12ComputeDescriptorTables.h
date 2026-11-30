@@ -29,15 +29,27 @@ public:
 		bool staticData = false;
 	};
 
-	bool Prepare(ID3D12Device *device, const DX12SimulateContext &state, const DX12DispatchSlotMap &resources)
+	struct InlinePatch {
+		UINT slot, root;
+		std::vector<UINT> original, replacement;
+	};
+
+	bool Prepare(ID3D12Device *device, const DX12SimulateContext &state, const DX12DispatchSlotMap &resources, UINT64 generation)
 	{
 		DX12RootSignatureSummary root;
 		if (!DX12GetRootSignatureSummary(state.computeRootSignature, &root) || !root.parsed)
 			return false;
 		for (const auto &parameter : root.parameters) {
-			if (parameter.registerSpace || parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL ||
-				(parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_SRV && parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_UAV &&
-				 parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_CBV))
+			if (parameter.registerSpace || parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
+				continue;
+			if (parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+				if (resources.contains({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, parameter.shaderRegister}) &&
+					!PrepareInline(state, parameter, generation))
+					return false;
+				continue;
+			}
+			if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_SRV && parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_UAV &&
+				 parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_CBV)
 				continue;
 			const auto type = parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
 				parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
@@ -51,7 +63,7 @@ public:
 			roots.push_back({type, parameter.shaderRegister, parameter.rootParameterIndex, bound.address, 0,
 				(parameter.descriptorFlags & D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC) != 0});
 		}
-		if (roots.size() == resources.size())
+		if (roots.size() + inlineConstants.size() == resources.size())
 			return true;
 		if (!state.cbvSrvUavHeap || !DX12StageGates::CompleteLogical() || !DX12StageGates::CompleteMirror() ||
 			(root.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED))
@@ -112,7 +124,7 @@ public:
 			tables.push_back({parameter.rootParameterIndex, total, count, source});
 			total += count;
 		}
-		return patches.size() + roots.size() == resources.size();
+		return patches.size() + roots.size() + inlineConstants.size() == resources.size();
 	}
 
 	bool CopyTables(ID3D12Device *device, ID3D12GraphicsCommandList *list)
@@ -133,6 +145,8 @@ public:
 	{
 		for (const auto &root : roots)
 			SetRoot(list, root, root.replacement);
+		for (const auto &patch : inlineConstants)
+			list->SetComputeRoot32BitConstants(patch.root, static_cast<UINT>(patch.replacement.size()), patch.replacement.data(), 0);
 		if (!heap)
 			return;
 		ID3D12DescriptorHeap *heaps[]{heap, state.samplerHeap};
@@ -148,6 +162,8 @@ public:
 	{
 		for (const auto &root : roots)
 			SetRoot(list, root, root.original);
+		for (const auto &patch : inlineConstants)
+			list->SetComputeRoot32BitConstants(patch.root, static_cast<UINT>(patch.original.size()), patch.original.data(), 0);
 		if (!heap)
 			return;
 		ID3D12DescriptorHeap *heaps[]{state.cbvSrvUavHeap, state.samplerHeap};
@@ -162,7 +178,23 @@ public:
 
 	std::vector<Patch> patches;
 	std::vector<RootPatch> roots;
+	std::vector<InlinePatch> inlineConstants;
 private:
+	bool PrepareInline(const DX12SimulateContext &state, const DX12RootParameterSummary &parameter, UINT64 generation)
+	{
+		const UINT index = parameter.rootParameterIndex;
+		const UINT count = parameter.num32BitValues;
+		if (index >= std::size(state.computeRootConstants) || !count || count > 64 ||
+			state.inlineWriteGeneration != generation)
+			return false;
+		const UINT64 mask = ~UINT64{0} >> (64 - count);
+		const auto &bound = state.computeRootConstants[index];
+		if (!bound.valid || (state.inlineConstantWrites[index] & mask) != mask)
+			return false;
+		inlineConstants.push_back({parameter.shaderRegister, index, {bound.values, bound.values + count}, std::vector<UINT>(count)});
+		return true;
+	}
+
 	static bool ReadOriginal(SIZE_T cpu, Patch &patch)
 	{
 		auto &record = patch.original;

@@ -964,6 +964,7 @@ static void ParseRootParameter(
 	case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
 		parameter.shaderRegister = source.Constants.ShaderRegister;
 		parameter.registerSpace = source.Constants.RegisterSpace;
+		parameter.num32BitValues = source.Constants.Num32BitValues;
 		break;
 	case D3D12_ROOT_PARAMETER_TYPE_CBV:
 	case D3D12_ROOT_PARAMETER_TYPE_SRV:
@@ -997,6 +998,7 @@ static void ParseRootParameter1(
 	case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
 		parameter.shaderRegister = source.Constants.ShaderRegister;
 		parameter.registerSpace = source.Constants.RegisterSpace;
+		parameter.num32BitValues = source.Constants.Num32BitValues;
 		break;
 	case D3D12_ROOT_PARAMETER_TYPE_CBV:
 	case D3D12_ROOT_PARAMETER_TYPE_SRV:

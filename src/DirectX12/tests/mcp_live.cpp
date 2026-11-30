@@ -212,15 +212,17 @@ int main()
 	D3D12_DESCRIPTOR_RANGE1 ranges[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, volatileRange, 0},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, volatileRange, 1},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 2}};
-	D3D12_ROOT_PARAMETER1 parameters[4]{};
+	D3D12_ROOT_PARAMETER1 parameters[5]{};
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[2].DescriptorTable = {3, ranges};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 	parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	parameters[4].Constants = {3, 0, 12};
 	D3D12_VERSIONED_ROOT_SIGNATURE_DESC computeRootDesc{};
 	computeRootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-	computeRootDesc.Desc_1_1 = {4, parameters};
+	computeRootDesc.Desc_1_1 = {static_cast<UINT>(std::size(parameters)), parameters};
 	ComPtr<ID3DBlob> computeSignature;
 	Require(serializeVersioned(&computeRootDesc, &computeSignature, nullptr), "serialize compute root");
 	ComPtr<ID3D12RootSignature> computeRoot;
@@ -235,10 +237,27 @@ int main()
 		"cbuffer Root:register(b0){uint4 rootMask:packoffset(c0);uint4 rootTail:packoffset(c15);};"
 		"cbuffer Table:register(b1){uint4 tableMask:packoffset(c0);uint4 tableTail:packoffset(c15);};"
 		"cbuffer Static:register(b2){uint4 staticHead:packoffset(c0);uint4 staticTail:packoffset(c32);};"
+		"cbuffer Inline:register(b3){uint4 inlineHead:packoffset(c0);uint4 inlineTail:packoffset(c2);};"
 		"[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID) {"
 		" if(id.y) return; uint4 value=src.Load4(id.x*16)^rootMask^tableMask^rootTail^tableTail^staticHead^staticTail;"
+		" value ^= inlineHead ^ inlineTail ^ uint4(2,4,8,16);"
 		" if(tex.Load(int3(0,0,0)).x<0.5) value=0;"
 		" dst.Store4(id.x*16,value); }", "cs_5_0");
+	D3D12_INDIRECT_ARGUMENT_DESC indirectArgs[2]{};
+	indirectArgs[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+	indirectArgs[0].Constant = {4, 0, 1};
+	indirectArgs[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+	const D3D12_COMMAND_SIGNATURE_DESC indirectDesc{16, 2, indirectArgs};
+	ComPtr<ID3D12CommandSignature> indirect;
+	Require(device->CreateCommandSignature(&indirectDesc, computeRoot.Get(), IID_PPV_ARGS(&indirect)), "inline indirect signature");
+	auto indirectBuffer = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+		D3D12_RESOURCE_FLAG_NONE, indirectDesc.ByteStride);
+	const UINT noGroups[]{17, 0, 1, 1};
+	const D3D12_RANGE noRead{0, 0};
+	void *indirectData = nullptr;
+	Require(indirectBuffer->Map(0, &noRead, &indirectData), "map indirect arguments");
+	std::memcpy(indirectData, noGroups, sizeof(noGroups));
+	indirectBuffer->Unmap(0, nullptr);
 	auto vs = Compile("float4 main(float4 p:POSITION):SV_Position { return p; }", "vs_5_0");
 	auto ps = Compile("float4 main():SV_Target { return float4(1,0,0,1); }", "ps_5_0");
 	D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc{};
@@ -408,6 +427,15 @@ int main()
 		list->SetComputeRootUnorderedAccessView(1, vertices->GetGPUVirtualAddress());
 		list->SetComputeRootDescriptorTable(2, srvHeap->GetGPUDescriptorHandleForHeapStart());
 		list->SetComputeRootConstantBufferView(3, constants->GetGPUVirtualAddress() + 256);
+		const UINT head[]{3, 6, 12, 24}, tail[]{1, 2, 4, 8};
+		list->SetComputeRoot32BitConstants(4, 4, tail, 8);
+		list->SetComputeRoot32BitConstants(4, 3, head, 4);
+		list->SetComputeRoot32BitConstants(4, 3, head + 1, 1);
+		list->SetComputeRoot32BitConstant(4, head[0], 0);
+		if (!Requested(L"partial-inline-constants"))
+			list->SetComputeRoot32BitConstant(4, 99, 7);
+		if (Requested(L"indirect-inline-constants"))
+			list->ExecuteIndirect(indirect.Get(), 1, indirectBuffer.Get(), 0, nullptr, 0);
 		list->Dispatch(1, 1, 1);
 		ComPtr<ID3D12Resource> restored;
 		if (Requested(L"dispatch-cbv-restore") && DeleteFileW(L"dispatch-cbv-restore")) {

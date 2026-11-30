@@ -5340,6 +5340,21 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	pipelineDesc.CS = {nativeCode->GetBufferPointer(), nativeCode->GetBufferSize()};
 	ComPtr<ID3D12PipelineState> nativePipeline;
 	Check(device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&nativePipeline)));
+	// The next recording writes only the last word first. Old validity bits
+	// must not make the other words appear restorable to custom shaders.
+	const std::array previousBias{1u, 2u, 3u, 4u};
+	recording.list->SetComputeRootSignature(nativeRoot.Get());
+	recording.list->SetComputeRoot32BitConstants(1, 4, previousBias.data(), 0);
+	Check(recording.list->Close());
+	Check(recording.allocator->Reset());
+	Check(recording.list->Reset(recording.allocator.Get(), nullptr));
+	recording.list->SetComputeRootSignature(nativeRoot.Get());
+	recording.list->SetComputeRoot32BitConstant(1, 17, 3);
+	const auto *partial = DX12CommandListRuntime::GetStatePtrFast(nativeList);
+	Require(partial && partial->computeRootConstants[1].maxSet == 4 &&
+		!partial->computeRootConstants[1].valueValid[0] && !partial->computeRootConstants[1].valueValid[1] &&
+		!partial->computeRootConstants[1].valueValid[2] && partial->computeRootConstants[1].valueValid[3] &&
+		partial->computeRootConstants[1].values[3] == 17, "partial root constants after command-list reset");
 	auto *input = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeInput");
 	auto *nativeOutput = EnsureLoadedResourceForPreSkin(device, L"ResourceNativeOutput");
 	Require(input && EnsureResourceSrvLocked(device, input, 0, 0, input->format) &&

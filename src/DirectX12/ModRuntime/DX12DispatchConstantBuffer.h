@@ -8,6 +8,11 @@ struct DX12ComputeBufferSource {
 	bool residentUpload = false;
 };
 
+// Reads the declared root window, applying the same short-input zero padding as a CBV.
+// Called under gDX12ComputeBindingMutex, with a zero-initialized output range.
+bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &name,
+	const DX12ComputeBufferSource &source, UINT *words, UINT count);
+
 // A root CBV has no bounds. A table CBV has a rounded descriptor size.
 // Keep every visible byte inside the source range or explicitly zero-filled.
 class DX12DispatchConstantBuffer {

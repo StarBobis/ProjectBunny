@@ -1202,7 +1202,7 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 		return false;
 	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 	DX12ComputeDescriptorTables tables;
-	if (!state || !tables.Prepare(device, *state, resources))
+	if (!state || !tables.Prepare(device, *state, resources, generation))
 		return false;
 	std::unique_lock bindingLock(gDX12ComputeBindingMutex);
 	if (generation != DX12ModGetReloadGenerationFast())
@@ -1212,6 +1212,15 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	std::vector<ComputeBinding> views(tables.patches.size());
 	ComputeUses working;
 	std::vector<DX12DispatchConstantBuffer> constants;
+	for (auto &patch : tables.inlineConstants) {
+		const auto &name = resources.at({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, patch.slot}).name;
+		if (!_wcsicmp(name.c_str(), L"null"))
+			continue;
+		DX12ComputeBufferSource source;
+		if (!ResolveComputeBufferSource(device, name, recording.get(), session, source) ||
+			!DX12ReadDispatchInlineConstants(device, name, source, patch.replacement.data(), static_cast<UINT>(patch.replacement.size())))
+			return false;
+	}
 	const auto prepareConstant = [&](const DX12ComputeResourceRef &reference, bool fullWindow, bool staticData, ResolvedBinding &slot,
 		D3D12_CONSTANT_BUFFER_VIEW_DESC &descriptor) {
 		DX12ComputeBufferSource source;

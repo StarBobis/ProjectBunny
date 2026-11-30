@@ -475,6 +475,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->computeRootTableValidCount = 0;
 	state->graphicsRootSignature = nullptr;
 	state->computeRootSignature = nullptr;
+	state->inlineWriteGeneration = 0;
 	state->streamOutputMask = 0;
 	for (UINT root = 0; root < MaxRootParameters; ++root) {
 		state->graphicsRootTables[root] = RootTableState();
@@ -1957,6 +1958,7 @@ bool DX12CommandListRuntime::RememberComputeRootSignature(
 		return false;
 
 	state->computeRootSignature = rootSignature;
+	state->inlineWriteGeneration = 0;
 	// Root signature change can rewrite every binding: mark all root
 	// parameters dirty (DXVK: bindingsDirty = all bits).
 	state->computeRootDirtyMask = ~0ull;
@@ -2362,6 +2364,17 @@ void DX12CommandListRuntime::RememberComputeRoot32BitConstants(
 {
 	if (!state || rootParameterIndex >= MaxRootParameters)
 		return;
+
+	if (values && count && destOffset < 64 &&
+		(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & DX12HotPathState::FLAG_DISPATCH_BINDINGS)) {
+		const UINT64 generation = DX12ModGetReloadGenerationFast();
+		if (state->inlineWriteGeneration != generation) {
+			state->inlineConstantWrites.fill(0);
+			state->inlineWriteGeneration = generation;
+		}
+		const UINT words = (std::min)(count, 64u - destOffset);
+		state->inlineConstantWrites[rootParameterIndex] |= (~UINT64{0} >> (64 - words)) << destOffset;
+	}
 
 	RootConstantsState &constants =
 		state->computeRootConstants[rootParameterIndex];

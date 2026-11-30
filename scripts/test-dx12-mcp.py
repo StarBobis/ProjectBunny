@@ -503,6 +503,34 @@ def run(client, target, work):
         return struct.pack("<12I", *(word ^ mask[i % 4] ^ 1 for i, word in enumerate(struct.unpack("<12I", expected))))
     (work / "dispatch-mask.buf").write_bytes(struct.pack("<4I", *masks))
     cb_resources = "\n[ResourceMask]\ntype=Buffer\nstride=4\nfilename=dispatch-mask.buf\n"
+    def inline_output(mask):
+        original = (2, 4, 8, 16)
+        return struct.pack("<12I", *(word ^ original[i % 4] ^ mask[i % 4]
+                                     for i, word in enumerate(struct.unpack("<12I", expected))))
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb3=ref ResourceMask") + cb_resources,
+                   inline_output(masks), 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-cb3=null\npost draw=from_caller"),
+                   inline_output((0,) * 4), 1234)
+    (work / "dispatch-mask.buf").write_bytes(bytes.fromhex("aa bb cc dd ee ff"))
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb3=ResourceMask") + cb_resources,
+                   inline_output((0xddccbbaa, 0xffee, 0, 0)), 1234)
+    tail_mask = (17, 19, 23, 29)
+    (work / "dispatch-mask.buf").write_bytes(struct.pack("<12I", *masks, 91, 92, 93, 94, *tail_mask) + bytes(256))
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb3=ResourceMask") + cb_resources,
+                   inline_output(tuple(a ^ b for a, b in zip(masks, tail_mask))), 1234)
+    (work / "dispatch-mask.buf").write_bytes(struct.pack("<4I", *masks))
+    # An unwritten padding word between two shader vectors follows a fully initialized recording. A game
+    # ExecuteIndirect resets word zero. Neither may restore stale CPU values.
+    for marker, fallback in (("partial-inline-constants", expected),
+                             ("indirect-inline-constants", inline_output((1, 4, 8, 16)))):
+        (work / marker).touch()
+        check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb3=ResourceMask") + cb_resources, fallback, 1234)
+        check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-cb3=null\npost draw=from_caller"),
+                       bytes(48), 1234)
+        (work / marker).unlink()
+    # GPU copies have no CPU value while the command list is recorded.
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\nResourceCopy=copy ResourceMask\n"
+                                          "cs-cb3=ResourceCopy\npost draw=from_caller") + cb_resources, bytes(48), 1234)
     for slot in ("cs-cb0", "cs-cb1"):
         check_dispatch(dispatch_rules.replace("handling=skip", f"{slot}=ref ResourceMask") + cb_resources,
                        masked_output(masks), 1234)
@@ -529,6 +557,14 @@ def run(client, target, work):
     both = struct.pack("<12I", *(word ^ masks[i % 4] for i, word in enumerate(struct.unpack("<12I", expected))))
     pair = restored.read_bytes()
     require(pair == both + expected, pair.hex())
+    restored.unlink()
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", "cs-cb1=null\ncs-cb3=ResourceMask") + cb_resources, encoding="utf-8")
+    call("reload")
+    (work / "dispatch-cbv-restore").touch()
+    until(restored.is_file, bool)
+    pair = restored.read_bytes()
+    require(pair == inline_output(tuple(word ^ 1 for word in masks)) + expected, pair.hex())
     # A 256-byte GPU snapshot is already aligned for a table. Read the same
     # allocation through both t0 and b1. c15 is the final vector of the view.
     tail = (17, 19, 23, 29)
