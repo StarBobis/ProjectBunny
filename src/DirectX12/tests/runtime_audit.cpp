@@ -6687,7 +6687,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	const decltype(recordedDraws) expectedCalls{
 		{3,3,1,1}, {65535,0,1,1}, {2,4,3,3},
 		{6,1,1,1}, {65535,0,1,1}, {5,2,1,2}, {5,2,1,3},
-		{2,1,1,1}, {65535,0,1,1}, {1,9,1,2}};
+		{2,1,1,1}, {65535,0,1,1}, {7,7,7,1}, {1,9,1,2}, {1,9,1,3}};
 	Require(recordedDraws == expectedCalls, "caller dispatch preserves groups, command position, skip, bounds and pending bindings");
 	const auto customPath = std::filesystem::current_path() / (stem + L".hlsl");
 	{
@@ -6726,22 +6726,66 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	native->ResourceBarrier(1, &toCopy);
 	std::filesystem::remove(iniPath);
 	std::filesystem::remove(customPath);
+	// Use the original copy shader and its real SRV/UAV table. Changing t0
+	// must preserve u0, then changing u0 must preserve the t0 replacement.
+	{
+		std::ofstream ini(iniPath);
+		ini << "[ResourceSource]\ntype=Buffer\nstride=4\nfilename=" << dataPath.filename().string()
+			<< "\n[ResourceTarget]\ntype=RWStructuredBuffer\nstride=4\narray=64\n"
+			   "[ShaderOverrideSlots]\nhash=" << std::hex << shaderInfo.cs
+			<< "\nResourceAlias=ref ResourceSource\ncs-t0=ref ResourceAlias\nResourceAlias=ref ResourceMissing\nif thread_group_count_y==1\ndraw=from_caller\ncs-u0=ResourceTarget\n"
+			   "else\ncs-t0=ResourceMissing\ndraw=from_caller\nendif\n";
+	}
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load ordinary compute slot overrides");
+	DX12ModRefreshRuntimeStateAfterReload();
+	Require((DX12ModGetHotPathFlags() & DX12_MOD_HOT_DISPATCH_BINDINGS) != 0,
+		"slot assignments enable compute binding tracking without live readback");
+	bind();
+	recordedDraws.clear();
+	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
+	captureOutput(17 * sizeof(UINT));
+	const auto *target = EnsureLoadedResourceForPreSkin(device, L"ResourceTarget");
+	Require(target && target->uavResource && recordedDraws.size() == 2, "host and replay used the assigned slots");
+	std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+	toCopy.Transition.pResource = target->uavResource;
+	native->ResourceBarrier(1, &toCopy);
+	native->CopyBufferRegion(readback.Get(), 18 * sizeof(UINT), target->uavResource, 0, sizeof(UINT));
+	std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+	native->ResourceBarrier(1, &toCopy);
+	// No rebinding between these calls. A missing resource prevents explicit
+	// replay but the game's dispatch retains its own input and output.
+	DX12WrapperRuntimeUtils::Dispatch(native, 1, 2, 1, dispatch);
+	Require(recordedDraws.size() == 3, "a missing mod SRV suppresses only the explicit dispatch");
+	captureOutput(19 * sizeof(UINT));
+	{
+		std::ofstream clean(iniPath);
+		clean << "[Constants]\nglobal $unbound=1\n";
+	}
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "remove dispatch bindings before GPU execution");
+	DX12ModRefreshRuntimeStateAfterReload();
+	Require((DX12ModGetHotPathFlags() & DX12_MOD_HOT_DISPATCH_BINDINGS) == 0,
+		"removing slot assignments releases compute binding tracking");
+	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
+	captureOutput(20 * sizeof(UINT));
+	std::filesystem::remove(iniPath);
 	Check(recording.list->Close());
 	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ID3D12CommandList *batch[]{native};
 	queue->ExecuteCommandLists(1, batch);
 	Drain(device, queue.Get());
 	void *mapped = nullptr;
-	D3D12_RANGE reads{0, 17 * sizeof(UINT)};
+	D3D12_RANGE reads{0, 21 * sizeof(UINT)};
 	Check(readback->Map(0, &reads, &mapped));
 	const auto *values = static_cast<const UINT*>(mapped);
+	const bool slotWrites = values[17] == 77 && values[18] == 77 && values[19] == 11 && values[20] == 11;
 	const bool customWrites = values[10] == values[7] + 2 && values[11] == 10 && values[12] == 11 &&
 		values[13] == 30 && values[14] == 31 && values[15] == 60 && values[16] == 61;
-	const bool replayed = values[5] == values[4] + 2 && values[6] == values[5] + 3 && values[7] == values[6] + 2;
+	const bool replayed = values[5] == values[4] + 2 && values[6] == values[5] + 3 && values[7] == values[6] + 1;
 	const bool correct = values[0] == 11 && values[1] == 77 && values[2] == 77 && values[3] == 11 && values[8] == 11 && values[9] == 11;
 	D3D12_RANGE noWrites{};
 	readback->Unmap(0, &noWrites);
 	std::filesystem::remove(dataPath);
+	Require(slotWrites, "scripted SRV and UAV target mod buffers and recover the original game table");
 	Require(customWrites, "independent pre/post shader writes and restored game PSO, heap and UAV");
 	Require(replayed, "ordered GPU writes include each injected dispatch and only the unskipped game calls");
 	Require(correct, "native CS reads original then replacement SRVs and preserves the live UAV across staging reuse");

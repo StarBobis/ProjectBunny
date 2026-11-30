@@ -220,7 +220,7 @@ int main()
 	auto cs = Compile("ByteAddressBuffer src:register(t0); Texture2D<float4> tex:register(t1);"
 		"RWByteAddressBuffer dst:register(u0);"
 		"[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID) {"
-		" uint4 value=src.Load4(id.x*16); if(tex.Load(int3(0,0,0)).x<0) value=0;"
+		" uint4 value=src.Load4(id.x*16); if(tex.Load(int3(0,0,0)).x<0.5) value=0;"
 		" dst.Store4(id.x*16,value); }", "cs_5_0");
 	auto vs = Compile("float4 main(float4 p:POSITION):SV_Position { return p; }", "vs_5_0");
 	auto ps = Compile("float4 main():SV_Target { return float4(1,0,0,1); }", "ps_5_0");

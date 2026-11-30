@@ -407,24 +407,31 @@ public:
 			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
-		const auto issueGame = [&] {
+		const auto issueGame = [&](const DX12BoundDispatch *bound) {
 			ExecuteGameDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ,
-				runtimeState, originalDispatch, dispatchDecision, needsPreSkinProbe);
+				runtimeState, originalDispatch, dispatchDecision, needsPreSkinProbe, bound);
 		};
 		if (hasShaderOverrides && dispatchDecision->commands) {
 			const auto commands = dispatchDecision->commands;
 			DX12RunDispatchCommands(*commands, commandList, runtimeState ? runtimeState->boundExplicitStages : 0,
 				threadGroupCountX, threadGroupCountY, threadGroupCountZ, originalDispatch, issueGame);
 		} else if (!hasShaderOverrides || !dispatchDecision->hasShaderOverrideSkip) {
-			issueGame();
+			issueGame(nullptr);
 		}
 	}
 
 	static void ExecuteGameDispatch(ID3D12GraphicsCommandList *commandList,
 		UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ,
 		DX12SimulateContext *runtimeState, DX12NativeDispatch originalDispatch,
-		const DX12CompiledDispatchDecision *dispatchDecision, bool needsPreSkinProbe)
+		const DX12CompiledDispatchDecision *dispatchDecision, bool needsPreSkinProbe,
+		const DX12BoundDispatch *bound)
 	{
+		const auto issue = [&](UINT x, UINT y, UINT z) {
+			if (bound)
+				(*bound)(x, y, z);
+			else
+				originalDispatch(commandList, x, y, z);
+		};
 		// Everything below this point is the PreSkin candidate path. Test the
 		// decision before touching the guard or the fallback state: the two
 		// guarded objects below are only observable on this path, and the
@@ -438,7 +445,7 @@ public:
 				DX12_PROF_COUNT("Rm.DispatchDecisionFastRejects");
 			DX12ModRestorePreSkinningUavReplacement(commandList);
 			DX12ModFlushDrawSrvReplacement(commandList);
-			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
 		DX12_PROF_COUNT("Rm.DispatchDecisionPreSkinCandidateDispatches");
@@ -446,7 +453,7 @@ public:
 		DX12DispatchHookFlowGuard guard(InDispatchHookFlow);
 		DX12ModFlushDrawSrvReplacement(commandList);
 		if (DX12ModTryCapturePaletteOnly(commandList, dispatchDecision->computeShaderHash)) {
-			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			DX12ModRestorePreSkinningUavReplacement(commandList);
 			return;
 		}
@@ -534,7 +541,7 @@ public:
 					effectiveState->resolvedCompute.bindingsRootSignature == effectiveState->computeRootSignature ? 1 : 0);
 			}
 			DX12ModRestorePreSkinningUavReplacement(commandList);
-			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
 		// Report the decision already evaluated above, rather than scanning
@@ -572,7 +579,7 @@ public:
 				// recorded on other lists still resolve the resized output.
 				DX12ModPublishPreSkinOutputResizeEarly(commandList);
 				DX12_DIAG_QPC(dispatchBegin);
-				originalDispatch(commandList, dispatchGroupX, dispatchGroupY, dispatchGroupZ);
+				issue(dispatchGroupX, dispatchGroupY, dispatchGroupZ);
 				DX12_PROF_CPU_STAGE(
 					"PreSkin",
 					"dispatch_override_original",
@@ -589,7 +596,7 @@ public:
 				// written skinning buffer (spherical geometry + broken UVs).
 				DX12ModRestorePreSkinningUavReplacement(commandList);
 				DX12ModFlushDrawSrvReplacement(commandList);
-				originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+				issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			}
 			DX12_DIAG_QPC(finishBegin);
 			FinishPreSkinProbe(commandList, vm);
@@ -604,7 +611,7 @@ public:
 		DX12_DIAG_QPC(dispatchOriginalBegin);
 		if (probe.applied)
 			DX12ModPublishPreSkinOutputResizeEarly(commandList);
-		originalDispatch(commandList, dispatchGroupX, dispatchGroupY, dispatchGroupZ);
+		issue(dispatchGroupX, dispatchGroupY, dispatchGroupZ);
 		DX12_PROF_CPU_STAGE(
 			"PreSkin",
 			"dispatch_original",

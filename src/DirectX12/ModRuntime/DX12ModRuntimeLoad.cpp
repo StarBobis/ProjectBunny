@@ -1569,7 +1569,9 @@ bool DX12ModRuntimeLoad(
 	bool hasDrawSrvTextureReplacementOverrides =
 		TextureOverridesHaveDrawSrvReplacement(textureOverrides);
 	bool computeRegexCommands = false;
-	auto dispatchPrograms = DX12CompileDispatchPrograms(iniLoad.document, shaderOverrides, shaderRegexes, customShaderElements, computeRegexCommands);
+	bool dispatchResourceBindings = false;
+	auto dispatchPrograms = DX12CompileDispatchPrograms(iniLoad.document, shaderOverrides, shaderRegexes,
+		customShaderElements, computeRegexCommands, dispatchResourceBindings);
 	bool hasExecutableShaderRegexes = computeRegexCommands ||
 		ShaderRegexesHaveExecutableGroup(shaderRegexes, !textureOverrides.empty());
 	bool hasShaderIaTextureOverrideTriggers =
@@ -1686,6 +1688,7 @@ bool DX12ModRuntimeLoad(
 	BuildDx12VlrResourceCandidates(
 		resources, explicitMatchCsResourceSections, &vlrResourceCandidates);
 
+	std::unique_lock computeBindings(gDX12ComputeBindingMutex);
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	SetBasePaths(configPath);
 	gShaderFixesDir = shaderFixes.directory.native();
@@ -1798,6 +1801,7 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(
 		&gHasShaderDescriptorTextureOverrideTriggers,
 		hasShaderDescriptorTextureOverrideTriggers ? 1 : 0);
+	InterlockedExchange(&gHasDispatchResourceBindings, dispatchResourceBindings ? 1 : 0);
 	InterlockedExchange(&gHasCustomCompute, hasCustomCompute ? 1 : 0);
 	InterlockedExchange(
 		&gHasDrawSrvTextureReplacementOverrides,
@@ -1841,6 +1845,7 @@ bool DX12ModRuntimeLoad(
 		item.second.skipGeneration = 0;
 	}
 	ReleaseSRWLockExclusive(&gModLock);
+	computeBindings.unlock();
 	bool mcpEnabled = false;
 	iniLoad.document.GetBool(L"System", L"mcp_enabled", &mcpEnabled);
 	DX12Mcp::Configure(mcpEnabled);

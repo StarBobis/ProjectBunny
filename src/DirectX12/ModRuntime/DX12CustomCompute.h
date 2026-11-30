@@ -3,8 +3,10 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 
@@ -14,6 +16,18 @@ enum class CommandListShaderStage;
 }
 
 using DX12ComputeResources = std::map<std::pair<D3D12_DESCRIPTOR_RANGE_TYPE, UINT>, std::wstring>;
+
+// A slot assignment captures the alias destination and keeps the requested
+// name for its view format. Later alias writes affect subsequent assignments.
+struct DX12ComputeResourceRef {
+	std::wstring view, name;
+	static DX12ComputeResourceRef Capture(const std::wstring &value);
+};
+using DX12DispatchSlotMap = std::map<std::pair<D3D12_DESCRIPTOR_RANGE_TYPE, UINT>, DX12ComputeResourceRef>;
+
+// Serializes preparation of mutable compute views with config publication.
+// GPU execution and the application's dispatch callback run outside it.
+extern std::mutex gDX12ComputeBindingMutex;
 
 struct DX12ComputeBufferSnapshot
 {
@@ -48,6 +62,10 @@ public:
 bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const Bunny::DX12CustomShaderElementSpec &spec, const DX12ComputeResources &resources,
 	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams, UINT64 generation = 0);
+
+bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12DispatchSlotMap &resources, DX12CustomComputeSession &session, UINT64 generation,
+	const std::function<void()> &issue);
 
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session);

@@ -487,6 +487,49 @@ def run(client, target, work):
                                           "dispatch=$x+0.75, thread_group_count_y, 1"), expected, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\npost draw=from_caller"), expected, 1234)
     check_dispatch(dispatch_rules.replace("== 1", "== 0"), expected, 1234)
+    replacement_input = struct.pack("<12f", -0.25, -0.25, 0, 1, 0, 0.25, 0, 1, 0.25, -0.25, 0, 1)
+    (work / "dispatch-input.buf").write_bytes(replacement_input)
+    slot_resources = ("\n[ResourceCmdInput]\ntype=Buffer\nstride=4\nfilename=dispatch-input.buf\n"
+                      "[ResourceCmdOutput]\ntype=RWStructuredBuffer\nstride=4\narray=12\n")
+    # This game's t0/u0 are root GPU addresses, while t1 stays in its own table.
+    # Check the real host call, an explicit replay and the redirection of writes.
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput") + slot_resources,
+                   replacement_input, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-t0=ResourceCmdInput\npost draw=from_caller")
+                   + slot_resources, replacement_input, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-u0=ResourceCmdOutput") + slot_resources, bytes(48), 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput") +
+                   slot_resources.replace("filename=dispatch-input.buf", "data=01000000"), expected, 1234)
+    # First write the mod's UAV with the game's shader. On later frames read
+    # that same allocation through t0 and let the game write its original u0.
+    cfg.write_text(base_config.replace("[Constants]", "[Constants]\nglobal persist $primed=0") +
+                   "\n[Include]\nuser_config=root-pair.ini\n"
+                   f"[ShaderOverrideRootPair]\nhash={int(dispatch['cs'], 16):016x}\n"
+                   "if $primed == 0\ncs-t0=ResourceCmdInput\ncs-u0=ResourceCmdOutput\n$primed=1\n"
+                   "else\ncs-t0=ResourceCmdOutput\nendif\n" + slot_resources, encoding="utf-8")
+    call("reload")
+    frame = call("status")["present"]
+    until(lambda: call("status")["present"], lambda current: current >= frame + 3)
+    root_pair = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    pair_before, pair_after = (captured_bytes(root_pair, phase) for phase in ("before", "after"))
+    cfg.write_text(base_config, encoding="utf-8")
+    call("reload")
+    pair_values = (work / "root-pair.ini").read_text(encoding="utf-8-sig").splitlines()
+    require(pair_before == bytes(48) and pair_after == replacement_input and "$primed = 1" in pair_values,
+            (root_pair, pair_before.hex(), pair_after.hex(), pair_values))
+    # t1 is a default Texture2D SRV. White passes the game's branch and
+    # black (or null) clears the output. A root t0 override remains active.
+    def texture_fixture(name, shade):
+        header = [124, 0x100F, 1, 1, 4, 0, 0] + [0] * 11
+        pixel_format = [32, 0x41, 0, 32, 0xff, 0xff00, 0xff0000, 0xff000000]
+        (work / name).write_bytes(b"DDS " + struct.pack("<31I", *(header + pixel_format + [0x1000, 0, 0, 0, 0]))
+                                  + bytes((shade, shade, shade, 255)))
+    for name, shade in (("white.dds", 255), ("black.dds", 0)):
+        texture_fixture(name, shade)
+        rules = dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput\ncs-t1=ResourceCmdTexture")
+        check_dispatch(rules + slot_resources + f"[ResourceCmdTexture]\nfilename={name}\n",
+                       replacement_input if shade else bytes(48), 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-t1=null"), bytes(48), 1234)
     # The independent shader writes its own UAV. Only a successful run enables
     # the host, which must still write the original 48 bytes to its own table.
     (work / "cmd-dispatch.hlsl").write_text(

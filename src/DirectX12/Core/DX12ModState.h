@@ -42,8 +42,10 @@ bool DX12ModCompileDrawDecision(
 std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 	ID3D12PipelineState *pipeline, const DX12PsoShaderInfo &shader, bool &unconditionalSkip);
 using DX12NativeDispatch = void(STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList *, UINT, UINT, UINT);
+using DX12BoundDispatch = std::function<void(UINT, UINT, UINT)>;
+using DX12GameDispatch = std::function<void(const DX12BoundDispatch *)>;
 void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
-	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const std::function<void()> &issueGame);
+	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const DX12GameDispatch &issueGame);
 bool DX12ModNeedsShaderDescriptorTracking();
 bool DX12ModGetPipelineStateSkipFlags(
 	ID3D12PipelineState *pipelineState,

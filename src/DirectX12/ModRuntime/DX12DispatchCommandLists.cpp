@@ -66,21 +66,37 @@ public:
 	DX12CommandListExecutor &Executor(const DrawCallParameters &call)
 	{
 		if (!executor) {
-			list->GetDevice(IID_PPV_ARGS(&device));
-			executor = std::make_unique<DX12CommandListExecutor>(device.Get(), list, emptyIa, call, nullptr);
+			executor = std::make_unique<DX12CommandListExecutor>(Device(), list, emptyIa, call, nullptr);
+			executor->mComputeSession = std::move(compute);
 		}
 		return *executor;
+	}
+
+	bool DispatchWithBindings(const DX12DispatchSlotMap &slots, UINT64 generation, const std::function<void()> &issue)
+	{
+		auto &session = executor ? executor->mComputeSession : compute;
+		if (!session)
+			session = std::make_unique<DX12CustomComputeSession>();
+		return DX12DispatchWithResourceBindings(Device(), list, slots, *session, generation, issue);
 	}
 
 	UINT64 ResourceSize(const std::wstring &name, std::wstring_view iniNamespace) const
 	{
 		const auto reference = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(iniNamespace));
-		return DX12CustomComputeBufferSnapshotSize(list, reference, executor ? executor->mComputeSession.get() : nullptr);
+		return DX12CustomComputeBufferSnapshotSize(list, reference, executor ? executor->mComputeSession.get() : compute.get());
 	}
 
 	ID3D12GraphicsCommandList *list;
 private:
+	ID3D12Device *Device()
+	{
+		if (!device)
+			list->GetDevice(IID_PPV_ARGS(&device));
+		return device.Get();
+	}
+
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	std::unique_ptr<DX12CustomComputeSession> compute;
 	DX12IaHashState emptyIa;
 	std::unique_ptr<DX12CommandListExecutor> executor;
 };
@@ -103,7 +119,8 @@ const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::ws
 
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,
-	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements, bool &computeRegexCommands)
+	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
+	bool &computeRegexCommands, bool &usesResourceBindings)
 {
 	std::vector<std::wstring> roots;
 	for (const auto &[hash, group] : overrides)
@@ -127,6 +144,14 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 		std::erase_if(body->second.pre, declaration);
 		std::erase_if(body->second.post, declaration);
 	}
+	// Capture the game tables and root addresses before Dispatch, including on frames without a live readback.
+	const auto bindsSlot = [](const auto &action) {
+		return action.kind == Bunny::CommandListActionKind::SetShaderResource ||
+			action.kind == Bunny::CommandListActionKind::SetUnorderedAccessView;
+	};
+	usesResourceBindings = std::ranges::any_of(programs->lists, [&](const auto &entry) {
+		return std::ranges::any_of(entry.second.pre, bindsSlot) || std::ranges::any_of(entry.second.post, bindsSlot);
+	});
 	computeRegexCommands = std::any_of(regexes.begin(), regexes.end(),
 		[&](const auto &entry) { return FindRoot(*programs, entry.second.section) != nullptr; });
 	return programs;
@@ -171,11 +196,11 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 }
 
 void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
-	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const std::function<void()> &issueGame)
+	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const DX12GameDispatch &issueGame)
 {
 	const bool linkRegex = (explicitStages & (1u << DX12ShaderFixIndex::compute)) == 0;
 	if (!plan.direct && !linkRegex) {
-		issueGame();
+		issueGame(nullptr);
 		return;
 	}
 	DispatchRecording recording(list);
@@ -206,6 +231,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		vm.computeDispatchSucceeded = computeSucceeded;
 		return it->second;
 	};
+	DX12DispatchSlotMap callerResources;
 	bool skip = false;
 	bool callerBindings = true;
 	bool pendingUavWrites = false;
@@ -219,8 +245,10 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		case Kind::SetUnorderedAccessView:
 			if (!plan.programs->shaders.empty())
 				recording.Executor(vm.call).RememberCustomComputeResource(action.target, action.resource);
-			if (!shader)
-				callerBindings = false;
+			if (!shader) {
+				const auto type = action.kind == Kind::SetShaderResource ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+				callerResources.insert_or_assign({type, action.target.slot}, DX12ComputeResourceRef::Capture(action.resource));
+			}
 			break;
 		case Kind::ResourceAssignment:
 			if (plan.generation == DX12ModGetReloadGenerationFast())
@@ -259,10 +287,16 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			const bool hasWork = groups[0] && groups[1] && groups[2];
 			if (hasWork)
 				OrderCallerUavs(list);
-			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
-				DX12Mcp::Record(DX12Mcp::Operation::Dispatch, list, nullptr, nullptr, 0, 0, 0,
-					groups[0], groups[1], groups[2]);
-			issueCommand(list, groups[0], groups[1], groups[2]);
+			const auto issue = [&] {
+				if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
+					DX12Mcp::Record(DX12Mcp::Operation::Dispatch, list, nullptr, nullptr, 0, 0, 0,
+						groups[0], groups[1], groups[2]);
+				issueCommand(list, groups[0], groups[1], groups[2]);
+			};
+			if (callerResources.empty())
+				issue();
+			else if (!recording.DispatchWithBindings(callerResources, plan.generation, issue))
+				break;
 			if (hasWork) {
 				pendingUavWrites = true;
 				if (DX12HotPathState::NeedsPreSkinProbe(DX12HotPathState::HookWorkFlags))
@@ -313,7 +347,16 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			OrderCallerUavs(list);
 			pendingUavWrites = false;
 		}
-		issueGame();
+		if (callerResources.empty() || !callerBindings) {
+			issueGame(nullptr);
+		} else {
+			const DX12BoundDispatch bound = [&](UINT gx, UINT gy, UINT gz) {
+				const auto issue = [&] { issueCommand(list, gx, gy, gz); };
+				if (!recording.DispatchWithBindings(callerResources, plan.generation, issue))
+					issue();
+			};
+			issueGame(&bound);
+		}
 	}
 	phase(true);
 	if (pendingUavWrites)

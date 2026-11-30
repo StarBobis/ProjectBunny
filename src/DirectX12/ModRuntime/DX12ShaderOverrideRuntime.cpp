@@ -232,6 +232,8 @@ UINT32 DX12ModGetHotPathFlags()
 	{
 		flags |= DX12_MOD_HOT_SHADER_DESCRIPTOR_TRACK;
 	}
+	if (gHasDispatchResourceBindings != 0 && Enabled(Gate::ModDispatch))
+		flags |= DX12_MOD_HOT_DISPATCH_BINDINGS;
 	if (gHasCustomCompute != 0 && Enabled(Gate::ModCustomCompute))
 		flags |= DX12_MOD_HOT_CUSTOM_COMPUTE;
 	// Plan step 3.2: bind-time static IA replacements keep their staleness

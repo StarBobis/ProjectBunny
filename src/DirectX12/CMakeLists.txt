@@ -168,6 +168,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12BundleSrvMirror.cpp
     ModRuntime/DX12TextureOverrideMatching.cpp
     ModRuntime/DX12CommandListExecutor.cpp
+    ModRuntime/DX12ComputeDescriptorTables.h
     ModRuntime/DX12CustomCompute.cpp
     ModRuntime/DX12KeyCommandLists.cpp
     ModRuntime/DX12DispatchCommandLists.cpp

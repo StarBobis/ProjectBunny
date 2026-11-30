@@ -40,7 +40,33 @@ handling = skip
 post draw = from_caller
 ```
 
-这个例子在 post 派发一次。将最后一行改成 `post dispatch = thread_group_count_x, 1, 1` 可以只沿 X 方向派发。F10 可重载这些命令。普通计算覆盖里逐条切换 CS、SRV、UAV 或常量缓冲区仍待接入。命中这类改绑后，本次覆盖会略过后续显式派发，以免写入游戏原来的资源。
+这个例子在 post 派发一次。将最后一行改成 `post dispatch = thread_group_count_x, 1, 1` 可以只沿 X 方向派发。F10 可重载这些命令。
+
+#### 替换游戏 CS 的输入和输出
+
+`cs-tN` 和 `cs-uN` 从赋值位置起生效。下面的游戏派发从 `ResourceNewInput` 读取，写到原来的 UAV。post 再把输出改到 `ResourceResult`，用同一游戏 CS 和组数再运行一次。下次游戏调用从游戏自己的绑定开始。
+
+```ini
+[ShaderOverrideComputeSlots]
+hash = 0123456789abcdef
+cs-t0 = ref ResourceNewInput
+post cs-u0 = ResourceResult
+post draw = from_caller
+
+[ResourceNewInput]
+type = Buffer
+stride = 4
+filename = input.buf
+
+[ResourceResult]
+type = RWStructuredBuffer
+stride = 4
+array = 1024
+```
+
+缓冲区的格式或结构步长应与游戏槽兼容。使用 GPU 地址直接绑定的缓冲区时，Mod 缓冲区至少要覆盖从游戏绑定地址到原缓冲区末尾的字节数。描述符表里的槽位还支持 `cs-tN = null`、`cs-uN = null` 和兼容的 Texture2D 文件。资源别名按赋值时的目标解析。
+
+找不到资源、根缓冲区过短或无法复制整组绑定时，显式派发会跳过，原本要执行的游戏派发继续使用原配置。`handling = skip` 仍然生效。直接 GPU 地址槽的 `null`、游戏常量缓冲区 `cs-cbN` 和逐条切换 `cs` 仍待接入。无界描述符表及直接索引资源堆的游戏管线目前只支持改绑独立的根缓冲区。
 
 要在同一次游戏派发中另运行一个计算着色器，可以从哈希段、计算正则组或命名 CommandList 调用带有独立 CS 的 CustomShader。例如下面的 Mod 按游戏的线程组数写入自己的缓冲区，游戏随后继续使用原管线和原 UAV。
 
