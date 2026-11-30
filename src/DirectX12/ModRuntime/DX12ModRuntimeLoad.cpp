@@ -1368,7 +1368,7 @@ bool DX12ModRuntimeLoad(
 	Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides);
 	Bunny::MigotoResourceParser::ParseSections(iniLoad.document, &resources);
 	Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists);
-	const auto settings = Bunny::DX12ConstantsVmUtils::Initialize(commandLists, iniLoad.userConfigPath,
+	const auto settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 		confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
 		confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe,
 		migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode())));

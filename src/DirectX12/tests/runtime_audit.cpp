@@ -21,6 +21,7 @@
 #include "tests/IniFileConditionCases.h"
 #include "tests/IniKeyConditionCases.h"
 #include "tests/IniKeyAbortCases.h"
+#include "tests/IniConstantsAbortCases.h"
 #include "tests/IniHuntingModeCases.h"
 #include "tests/IniGraphicsConstantCases.h"
 #include <bit>
@@ -209,7 +210,7 @@ void TestLockedVariables()
 		Require(Bunny::MigotoIniLoader::LoadWithIncludes(root.c_str(), &config) &&
 			config.errors.empty() && config.warnings.empty(), "load included variable configs and user save");
 		Bunny::MigotoCommandListParser::ParseSections(config.document, &lists);
-		Bunny::DX12ConstantsVmUtils::Initialize(lists, config.userConfigPath);
+		Bunny::DX12ConstantsVmUtils::Initialize(config.document, config.userConfigPath);
 		Keys::ParseSections(config.document, &bindings);
 	};
 	const auto before = GetExpressionRandomSampleCount();
@@ -261,6 +262,45 @@ void TestLockedVariables()
 	for (const auto *file : {L"main.ini", L"a.ini", L"b.ini", L"c.ini", L"saved.ini"})
 		std::filesystem::remove(dir / file);
 	std::filesystem::remove(dir);
+}
+
+void TestConstantsAbort()
+{
+	using Vm = MigotoCommandVmUtils;
+	const auto dir = std::filesystem::current_path() /
+		(L"constants-abort-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+	Require(std::filesystem::create_directory(dir), "create Constants fixture");
+	const auto root = dir / L"main.ini";
+	const auto settings = dir / L"saved.ini";
+	Vm::State vm;
+	for (const auto &sample : migoto::tests::constantsAbortCases) {
+		std::ofstream(root) << "[Include]\nuser_config=saved.ini\n[System]\nclear_unknown_settings=0\n[Constants]\n"
+			<< migoto::tests::ConstantsAbortIni(sample.mode, sample.explicitRun);
+		for (auto reason : {DX12ModLoadReason::Initial, DX12ModLoadReason::UserReload}) {
+			std::ofstream(settings) << migoto::tests::constantsAbortSettings;
+			bool errors = false;
+			Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, &errors, reason) && !errors, "load Constants fixture");
+			for (size_t i = 0; i < sample.expected.size(); ++i) {
+				const auto name = migoto::tests::constantsAbortNames[i];
+				const auto value = vm.Evaluate(name);
+				if (value != sample.expected[i])
+					std::fprintf(stderr, "Constants mode=%u explicit=%d %ls=%g expected=%d\n",
+						sample.mode, sample.explicitRun, name, value, sample.expected[i]);
+				Require(value == sample.expected[i], "Constants phases, nested abort and saved assignment");
+			}
+			Require(Vm::PersistDirty() == (sample.expected[3] != 0), "only executed post-phase writes dirty settings");
+			vm.Assign(L"$saved", L"90");
+			DX12ModSavePersistStateOnExit();
+			std::ifstream input(settings);
+			const std::string saved(std::istreambuf_iterator<char>(input), {});
+			Require(saved.find("$orphan = 87") != saved.npos && saved.find("$saved = 90") != saved.npos,
+				"unreached orphan in the user config survives a subsequent save");
+		}
+	}
+	std::filesystem::remove(settings);
+	std::filesystem::remove(root);
+	std::filesystem::remove(dir);
+	Vm::ClearGlobals();
 }
 
 void TestInactiveUserSettings()
@@ -952,10 +992,8 @@ void TestWipeUserConfig()
 	auto snapshot = Vm::BeginSettingsReload(true);
 	Bunny::MigotoIniLoadResult config;
 	Require(Bunny::MigotoIniLoader::LoadWithIncludes(root.c_str(), &config, snapshot.wipePath), "stage defaults");
-	Bunny::CommandListMap lists;
-	Bunny::MigotoCommandListParser::ParseSections(config.document, &lists);
 	vm.Assign(L"$choice", L"21");
-	auto stale = Bunny::DX12ConstantsVmUtils::Initialize(lists, config.userConfigPath, nullptr, snapshot);
+	auto stale = Bunny::DX12ConstantsVmUtils::Initialize(config.document, config.userConfigPath, nullptr, snapshot);
 	Require(stale.status == Vm::SettingsPublishStatus::ChangedDuringLoad && bytes(first) == before &&
 		vm.Evaluate(L"$choice") == 21, "concurrent edit cancels stale wipe");
 
@@ -1085,18 +1123,16 @@ void TestUnknownSettingsCleanup()
 	const auto revision = MigotoCommandVmUtils::BeginSettingsReload();
 	Bunny::MigotoIniLoadResult config;
 	Require(Bunny::MigotoIniLoader::LoadWithIncludes(root.c_str(), &config), "read candidate configuration");
-	Bunny::CommandListMap lists;
-	Bunny::MigotoCommandListParser::ParseSections(config.document, &lists);
 	vm.Assign(L"$active", L"42");
 	const auto dirtyRevision = MigotoCommandVmUtils::BeginSettingsReload();
 	DX12ModSavePersistStateOnExit();
 	const auto latest = bytes(second);
-	const auto stale = Bunny::DX12ConstantsVmUtils::Initialize(lists, config.userConfigPath,
+	const auto stale = Bunny::DX12ConstantsVmUtils::Initialize(config.document, config.userConfigPath,
 		&config.document, revision);
 	Require(stale.status == MigotoCommandVmUtils::SettingsPublishStatus::ChangedDuringLoad &&
 		vm.Evaluate(L"$active") == 42 && latest.find("$active = 42") != latest.npos &&
 		bytes(second) == latest, "stale reload cannot replace either live state or an intervening save");
-	const auto unsavedAtRead = Bunny::DX12ConstantsVmUtils::Initialize(lists, config.userConfigPath,
+	const auto unsavedAtRead = Bunny::DX12ConstantsVmUtils::Initialize(config.document, config.userConfigPath,
 		&config.document, dirtyRevision);
 	Require(unsavedAtRead.status == MigotoCommandVmUtils::SettingsPublishStatus::ChangedDuringLoad &&
 		vm.Evaluate(L"$active") == 42, "a save during the read also invalidates a previously dirty snapshot");
@@ -1238,9 +1274,7 @@ void TestGraphicsConstants()
 		L"[Constants]\nglobal $mask = d3d11_bind_render_target | D3D11_BIND_SHADER_RESOURCE\n"
 		L"if $mask & d3d11_bind_shader_resource\nx7 = dxgi_format_r32_float\nendif\n"),
 		"parse a file guarded by a named format");
-	Bunny::CommandListMap lists;
-	Bunny::MigotoCommandListParser::ParseSections(ini, &lists);
-	Bunny::DX12ConstantsVmUtils::Initialize(lists);
+	Bunny::DX12ConstantsVmUtils::Initialize(ini);
 	Require(vm.Evaluate(L"$mask") == 40 && vm.Evaluate(L"x7") == 41,
 		"named binding bits and format reach a Constants branch and assignment");
 	const auto samples = GetExpressionRandomSampleCount();
@@ -1261,9 +1295,7 @@ void TestExpressionNumbers()
 		L"global $tiny = 0.00000025\nif $tiny\nx7 = 1 / $tiny\nendif\n"
 		L"global $delta = -1\nif $large == $next\n$delta = $next - $large\nendif\n"),
 		"parse numeric expressions");
-	Bunny::CommandListMap lists;
-	Bunny::MigotoCommandListParser::ParseSections(ini, &lists);
-	Bunny::DX12ConstantsVmUtils::Initialize(lists);
+	Bunny::DX12ConstantsVmUtils::Initialize(ini);
 	MigotoCommandVmUtils::State vm;
 	Require(vm.Evaluate(L"$mask") == 11 && vm.Evaluate(L"$power") == 512 &&
 		vm.Evaluate(L"$neg") == 4.25, "binary literals and DX11 exponent precedence");
@@ -1361,9 +1393,7 @@ void TestFrameTiming()
 
 	Bunny::IniDocument ini;
 	Require(ini.Parse(L"[Constants]\nglobal $observed = frame_number + frame_time\n"), "parse frame operands");
-	Bunny::CommandListMap lists;
-	Bunny::MigotoCommandListParser::ParseSections(ini, &lists);
-	Bunny::DX12ConstantsVmUtils::Initialize(lists);
+	Bunny::DX12ConstantsVmUtils::Initialize(ini);
 	Require(vm.Evaluate(L"$observed") == 4 && vm.Evaluate(L"fps") == smoothedFps,
 		"reloading Constants preserves the frame sample");
 	DX12RuntimeState::BeginPresent(0);
@@ -1382,7 +1412,7 @@ void TestRandomExpression()
 	Bunny::MigotoCommandListParser::ParseSections(ini, &lists);
 	Require(lists.at(L"CommandListBadDraw").actions.empty() && GetExpressionRandomSampleCount() == before,
 		"invalid draw arguments do not sample random during load or playback");
-	Bunny::DX12ConstantsVmUtils::Initialize(lists);
+	Bunny::DX12ConstantsVmUtils::Initialize(ini);
 	MigotoCommandVmUtils::State vm;
 	const double sample = vm.Evaluate(L"$sample");
 	Require(GetExpressionRandomSampleCount() == before + 1 && sample <= 0 && sample > -8,
@@ -2799,6 +2829,7 @@ int main(int argc, char **argv)
 		TestFileConditions();
 		TestShaderRegexExclusions();
 		TestLockedVariables();
+		TestConstantsAbort();
 		TestInactiveUserSettings();
 		TestUnknownSettingsCleanup();
 		TestSettingsHotkeys();

@@ -1,18 +1,13 @@
 #pragma once
 
-#include "DX12Config.h"
+#include "DX12CpuCommandLists.h"
 
 #include "MigotoCommandVmUtils.hpp"
 
 // [Constants] replay and the persist registry that backs d3dx_user.ini.
 //
-// Kept free of D3D12/runtime dependencies (it only touches the parsed command
-// list model and the VM variable store) for two reasons:
-//   - the offline persistence test in dev_tests can drive the exact code the
-//     runtime drives instead of a copy of it, and
-//   - the save path, the loader and the test all agree on what a "persist"
-//     declaration is.
-//
+// Compile the merged INI and initialize a private variable store before
+// publishing a new configuration generation.
 // DX11 reference: CommandList.cpp's CommandListVariable/VariableFlags::PERSIST
 // plus ParseConstantsSection() and SavePersistentSettings() in IniHandler.cpp.
 
@@ -23,15 +18,15 @@ class DX12ConstantsVmUtils
 public:
 	using Vm = MigotoCommandVmUtils;
 
-	static Vm::SettingsLoadResult Initialize(const CommandListMap &commandLists, const std::wstring &userConfigPath = {},
+	static Vm::SettingsLoadResult Initialize(const IniDocument &ini, const std::wstring &userConfigPath = {},
 		const IniDocument *reloadConfig = nullptr, const Vm::SettingsReloadSnapshot &reload = {},
 		Vm::ShortcutPermission shortcuts = Vm::AllowShortcuts)
 	{
 		const auto policy = reloadConfig ? ReadCleanupPolicy(*reloadConfig) : Vm::UnknownSettingsPolicy::Observe;
-		return Initialize(commandLists, userConfigPath, reloadConfig, reload, shortcuts, policy);
+		return Initialize(ini, userConfigPath, reloadConfig, reload, shortcuts, policy);
 	}
 
-	static Vm::SettingsLoadResult Initialize(const CommandListMap &commandLists, const std::wstring &userConfigPath,
+	static Vm::SettingsLoadResult Initialize(const IniDocument &ini, const std::wstring &userConfigPath,
 		const IniDocument *reloadConfig, const Vm::SettingsReloadSnapshot &reload, Vm::ShortcutPermission shortcuts,
 		Vm::UnknownSettingsPolicy policy, std::optional<unsigned> huntingMode = {})
 	{
@@ -39,26 +34,50 @@ public:
 		globals.shortcuts = shortcuts;
 		globals.savePath = userConfigPath;
 		globals.saveOwner = migoto::NormalizePersistentConfigPath(userConfigPath);
-		if (const auto *constants = FindConstants(commandLists)) {
-			Vm::State state;
-			state.initializing = &globals;
-			state.huntingMode = huntingMode;
-			state.PushLocalScope();
-			for (const auto &action : constants->actions) {
-				if (action.kind == CommandListActionKind::VariableAssignment)
-					RegisterDeclaration(state, action);
+		auto lists = CompileCpuCommandLists(ini, {L"constants"});
+		if (const auto root = lists.find(L"constants"); root != lists.end()) {
+			for (auto &[name, body] : lists) {
+				body.vm.initializing = &globals;
+				body.vm.huntingMode = huntingMode;
 			}
+			auto &constants = root->second;
+			// Global declarations and orphaned user settings are discovered at
+			// parse time in DX11, even if runtime execution stops before them.
+			std::erase_if(constants.pre, [&](const CommandListAction &action) {
+				if (action.kind != CommandListActionKind::VariableAssignment ||
+					!migoto::VariableDeclaration::Parse(action.key).IsDx12Declaration())
+					return false;
+				RegisterDeclaration(constants.vm, action);
+				return true;
+			});
+			PruneEmptyCpuBranches(constants.pre);
 			std::wstring_view previousNamespace;
-			bool fromUserConfig = false;
-			for (const auto &action : constants->actions) {
+			bool userConfig = false;
+			auto fromUserConfig = [&](const CommandListAction &action) {
 				if (action.iniNamespace != previousNamespace) {
 					previousNamespace = action.iniNamespace;
-					fromUserConfig = !globals.saveOwner.empty() && !previousNamespace.empty() &&
+					userConfig = !globals.saveOwner.empty() && !previousNamespace.empty() &&
 						migoto::NormalizePersistentConfigPath(action.iniNamespace) == globals.saveOwner;
 				}
-				ApplyAction(state, action, fromUserConfig);
+				return userConfig;
+			};
+			if (!globals.saveOwner.empty()) {
+				for (const auto *phase : {&constants.pre, &constants.post})
+					for (const auto &action : *phase)
+						if (action.kind == CommandListActionKind::VariableAssignment && fromUserConfig(action))
+							RestoreSavedValue(constants.vm, action, false);
 			}
-			state.FlushPostAssignments();
+			auto allow = [](const std::wstring &name) {
+				return !MigotoIniCommandListUtils::StartsWithI(name, L"CustomShader") &&
+					!MigotoIniCommandListUtils::StartsWithI(name, L"BuiltInCustomShader");
+			};
+			auto apply = [&](Vm::State &vm, const CommandListAction &action) {
+				ApplyAction(vm, action, fromUserConfig(action));
+			};
+			// InitIniParams starts a fresh execution for each phase.
+			RunCpuCommandPhase(lists, L"constants", false, allow, apply);
+			globals.initializationPersistDirty = false; // DX11 clears the dirty bit between root phases.
+			RunCpuCommandPhase(lists, L"constants", true, allow, apply);
 		}
 		if (reloadConfig) {
 			for (const auto &[name, value] : globals.savedUnknowns) {
@@ -71,15 +90,6 @@ public:
 			}
 		}
 		return Vm::PublishGlobals(std::move(globals), policy, reload);
-	}
-
-	static const CommandListConfig *FindConstants(const CommandListMap &commandLists)
-	{
-		for (const auto &item : commandLists) {
-			if (IniDocumentText::ToLower(item.first) == L"constants")
-				return &item.second;
-		}
-		return nullptr;
 	}
 
 	static Vm::UnknownSettingsPolicy ReadCleanupPolicy(const IniDocument &ini)
@@ -133,7 +143,7 @@ private:
 
 	// Older DX12 saves wrote a single unqualified value for every mod sharing
 	// that leaf. Seed each matching mutable declaration until the first new save.
-	static bool RestoreLegacyValue(Vm::State &state, const CommandListAction &action)
+	static bool RestoreLegacyValue(Vm::State &state, const CommandListAction &action, bool apply)
 	{
 		const auto &key = action.key;
 		if (key.size() < 2 || key[0] != L'$' || key[1] == L'\\')
@@ -145,9 +155,11 @@ private:
 			const auto separator = name.rfind(L'\\');
 			if (separator == std::wstring::npos || std::wstring_view(name).substr(separator + 1) != leaf)
 				continue;
+			if (!apply)
+				return true;
 			if (!value)
 				value = state.Evaluate(action.value, action.iniNamespace);
-			globals.values.at(name) = *value;
+			Vm::SetScopedGlobal(state.Context(action.iniNamespace), name, *value);
 		}
 		if (value)
 			return true;
@@ -161,17 +173,20 @@ private:
 
 	// Preserve only literal settings owned by this user_config. Neither an absent
 	// declaration nor an active non-persistent variable is a writable save target.
-	static void RestoreSavedValue(Vm::State &state, const CommandListAction &action)
+	static void RestoreSavedValue(Vm::State &state, const CommandListAction &action, bool apply)
 	{
 		auto &globals = *state.initializing;
 		const auto found = Vm::FindGlobal(globals, action.key, action.iniNamespace);
 		if (found != globals.values.end() && globals.locked.count(found->first))
 			return;
 		if (found != globals.values.end() && globals.persistentKeys.count(found->first)) {
-			state.Assign(action.key, action.value, action.iniNamespace);
+			if (apply)
+				state.Assign(action.key, action.value, action.iniNamespace);
 			return;
 		}
-		if (found == globals.values.end() && RestoreLegacyValue(state, action))
+		if (found == globals.values.end() && RestoreLegacyValue(state, action, apply))
+			return;
+		if (apply)
 			return;
 		auto name = action.key;
 		float value;
@@ -183,23 +198,14 @@ private:
 	static void ApplyAction(Vm::State &state, const CommandListAction &action, bool fromUserConfig)
 	{
 		const auto &ns = action.iniNamespace;
-		if (action.kind == CommandListActionKind::ControlFlow) {
-			state.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, ns);
-			return;
-		}
-		if (!state.Active())
-			return;
 		switch (action.kind) {
 		case CommandListActionKind::VariableAssignment:
 			if (migoto::VariableDeclaration::Parse(action.key).IsDx12Declaration())
 				break;
 			if (fromUserConfig)
-				RestoreSavedValue(state, action);
+				RestoreSavedValue(state, action, true);
 			else
 				state.Assign(action.key, action.value, ns);
-			break;
-		case CommandListActionKind::PostVariableAssignment:
-			state.QueuePostAssign(action.key, action.value, ns);
 			break;
 		case CommandListActionKind::LocalVariableAssignment:
 			state.DeclareLocal(action.key, action.value, ns);

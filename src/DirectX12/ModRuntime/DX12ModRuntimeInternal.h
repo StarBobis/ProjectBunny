@@ -97,17 +97,9 @@ inline std::atomic<bool> gHasKeyBindings{ false };
 inline std::mutex gKeyFrameMutex;
 inline Bunny::MigotoKeyBindingUtils::FrameState gKeyFrame;
 
-struct DX12KeyCommandList
-{
-	std::vector<Bunny::CommandListAction> pre, post;
-	MigotoCommandVmUtils::State vm;
-	bool running = false;
-};
+inline Bunny::CpuCommandLists gKeyCommandLists;
 
-using DX12KeyCommandLists = std::unordered_map<std::wstring, DX12KeyCommandList>;
-inline DX12KeyCommandLists gKeyCommandLists;
-
-DX12KeyCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
+Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 	const std::vector<Bunny::MigotoKeyBindingUtils::Binding> &bindings);
 inline std::vector<Bunny::MigotoKeyBindingUtils::Binding> gKeyBindings;
 

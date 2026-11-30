@@ -10,6 +10,7 @@
 #include "tests/IniKeyTransitionCases.h"
 #include "tests/IniKeyConditionCases.h"
 #include "tests/IniKeyAbortCases.h"
+#include "tests/IniConstantsAbortCases.h"
 #include "HLSLDecompiler/DecompileHLSL.h"
 #include <array>
 #include <atomic>
@@ -550,6 +551,29 @@ void test_f176()
 }
 
 #include "ini_parameter_audit.inl"
+
+void test_constants_abort()
+{
+    IniParameterStateScope state;
+    AuditConfigScope config;
+    BatchDevice device;
+    IniParameterDeviceResources resources(device);
+    for (const auto &sample : migoto::tests::constantsAbortCases) {
+        std::ofstream(config.settings) << migoto::tests::constantsAbortSettings;
+        config.load(migoto::tests::ConstantsAbortIni(sample.mode, sample.explicitRun).c_str(), 0, true);
+        device.wrapper->InitIniParams();
+        require_batch(bool(G->user_config_dirty & 1) == (sample.expected[3] != 0),
+            "native Constants post changes mark settings dirty even after restoring the same value");
+        for (size_t i = 0; i < sample.expected.size(); ++i) {
+            const auto name = migoto::tests::constantsAbortNames[i];
+            const auto value = command_list_globals.at(name).fval;
+            if (value != sample.expected[i])
+                std::fprintf(stderr, "Constants mode=%u explicit=%d %ls=%g expected=%d\n",
+                    sample.mode, sample.explicitRun, name, value, sample.expected[i]);
+            require_batch(value == sample.expected[i], "native Constants phases, nested abort and saved assignment");
+        }
+    }
+}
 #include "key_cycle_audit.inl"
 #include "preset_trigger_state_audit.inl"
 
@@ -3219,6 +3243,7 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"F-109", test_dx11_initial_data_ownership_regression},
     {"F-197", test_dx11_f197_override_lifetime_regression},
     {"F-193", test_f193},
+    {"Constants-abort", test_constants_abort},
     {"F-195", test_f195},
     {"F-195-EXCLUDE", test_f195_exclude_lost_window},
     {"F-195-CONCURRENCY", test_f195_concurrent_guard},

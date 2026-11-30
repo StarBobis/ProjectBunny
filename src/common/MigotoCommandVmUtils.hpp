@@ -54,6 +54,7 @@ public:
 		std::wstring savePath;
 		std::wstring saveOwner;
 		bool referencedFrameVariable = false;
+		bool initializationPersistDirty = false;
 		ShortcutPermission shortcuts = AllowShortcuts;
 	};
 
@@ -1038,9 +1039,12 @@ public:
 			const auto &key = found == globals.values.end() ? name : found->first;
 			if (!globals.locked.empty() && globals.locked.count(key))
 				return;
-			if (!context.initializing && (found == globals.values.end() || found->second != value) &&
-				globals.persistentKeys.count(key))
-				MarkPersistChangedLocked();
+			if ((found == globals.values.end() || found->second != value) && globals.persistentKeys.count(key)) {
+				if (context.initializing)
+					globals.initializationPersistDirty = true;
+				else
+					MarkPersistChangedLocked();
+			}
 			globals.values[key] = value;
 		};
 		if (context.initializing) {
@@ -1143,7 +1147,7 @@ public:
 		VariableStore::frameVariableReferenced.store(live.referencedFrameVariable, std::memory_order_release);
 		runtimeShortcuts.store(live.shortcuts, std::memory_order_release);
 		hasLockedGlobals.store(!live.locked.empty(), std::memory_order_release);
-		ClearPersistDirty();
+		VariableStore::persistDirty.store(live.initializationPersistDirty, std::memory_order_release);
 		return result;
 	}
 
