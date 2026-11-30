@@ -904,7 +904,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::Pipeline, mCommandList,
 					DX12WrapperRuntimeUtils::UnwrapPipelineState(pPipelineState));
-			if (DX12HotPathState::skipAll && mOrigSetPipelineState && !mRuntimeState.boundReplacement) {
+			if (DX12HotPathState::skipAll && mOrigSetPipelineState &&
+				!mRuntimeState.boundReplacement && !DX12ModHasBinaryShaderFixes()) {
 				DX12_PROF_API_SCOPE(SetPipelineState);
 				// Wrapper mode hands the game wrapped child objects; the
 				// skip-all fast path must still unwrap them before the

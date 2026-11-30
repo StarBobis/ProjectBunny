@@ -18,6 +18,7 @@
 #include "HookedDevice.h"
 #include "FrameAnalysis.h"
 #include "ShaderHeader.h"
+#include "../common/ShaderBinaryCache.h"
 
 #include <D3Dcompiler.h>
 #include <wrl/client.h>
@@ -569,66 +570,6 @@ static void ExportOrigBinary(UINT64 hash, const wchar_t *pShaderType, const void
 }
 
 
-static bool GetFileLastWriteTime(wchar_t *path, FILETIME *ftWrite)
-{
-	HANDLE f;
-
-	f = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (f == INVALID_HANDLE_VALUE)
-		return false;
-
-	GetFileTime(f, NULL, NULL, ftWrite);
-	CloseHandle(f);
-	return true;
-}
-
-static bool CheckCacheTimestamp(HANDLE binHandle, wchar_t *binPath, FILETIME &pTimeStamp)
-{
-	FILETIME txtTime, binTime;
-	wchar_t txtPath[MAX_PATH], *end = NULL;
-
-	wcscpy_s(txtPath, MAX_PATH, binPath);
-	end = wcsstr(txtPath, L".bin");
-	wcscpy_s(end, sizeof(L".bin"), L".txt");
-	if (GetFileLastWriteTime(txtPath, &txtTime) && GetFileTime(binHandle, NULL, NULL, &binTime)) {
-		// We need to compare the timestamp on the .bin and .txt files.
-		// This needs to be an exact match to ensure that the .bin file
-		// corresponds to this .txt file (and we need to explicitly set
-		// this timestamp when creating the .bin file). Just checking
-		// for newer modification time is not enough, since the .txt
-		// files in the zip files that fixes are distributed in contain
-		// a timestamp that may be older than .bin files generated on
-		// an end-users system.
-		if (CompareFileTime(&binTime, &txtTime))
-			return false;
-
-		// It no longer matters which timestamp we save for later
-		// comparison, since they need to match, but we save the .txt
-		// file's timestamp since that is the one we are comparing
-		// against later.
-		pTimeStamp = txtTime;
-		return true;
-	}
-
-	// If we couldn't get the timestamps it probably means the
-	// corresponding .txt file no longer exists. This is actually a bit of
-	// an odd (but not impossible) situation to be in - if a user used
-	// uninstall.bat when updating a fix they should have removed any stale
-	// .bin files as well, and if they didn't use uninstall.bat then they
-	// should only be adding new files... so how did a shader that used to
-	// be present disappear but leave the cache next to it?
-	//
-	// A shaderhacker might hit this if they removed the .txt file but not
-	// the .bin file, but we could consider that to be user error, so it's
-	// not clear any policy here would be correct. Alternatively, a fix
-	// might have been shipped with only .bin files - historically we have
-	// allowed (but discouraged) that scenario, so for now we issue a
-	// warning but allow it.
-	LogInfo("    WARNING: Unable to validate timestamp of %S"
-			" - no corresponding .txt file?\n", binPath);
-	return true;
-}
-
 static bool LoadCachedShader(wchar_t *binPath, const wchar_t *pShaderType,
 	__out char* &pCode, SIZE_T &pCodeSize, string &pShaderModel, FILETIME &pTimeStamp)
 {
@@ -639,10 +580,14 @@ static bool LoadCachedShader(wchar_t *binPath, const wchar_t *pShaderType,
 	if (f == INVALID_HANDLE_VALUE)
 		return false;
 
-	if (!CheckCacheTimestamp(f, binPath, pTimeStamp)) {
+	const auto timestamp = migoto::CheckShaderCacheTimestamp(f, binPath, pTimeStamp);
+	if (timestamp == migoto::ShaderCacheTimestamp::Stale) {
 		LogInfoW(L"    Discarding stale cached shader: %s\n", binPath);
 		goto bail_close_handle;
 	}
+
+	if (timestamp == migoto::ShaderCacheTimestamp::Unavailable)
+		LogInfo("    WARNING: Unable to validate timestamp of %S - no corresponding .txt file?\n", binPath);
 
 	LogInfoW(L"    Replacement binary shader found: %s\n", binPath);
 	WarnIfConflictingShaderExists(binPath, end_user_conflicting_shader_msg);
@@ -680,13 +625,12 @@ static bool LoadBinaryShaders(__in UINT64 hash, const wchar_t *pShaderType,
 {
 	wchar_t path[MAX_PATH];
 
-	swprintf_s(path, MAX_PATH, L"%ls\\%016llx-%ls_replace.bin", G->SHADER_PATH, hash, pShaderType);
-	if (LoadCachedShader(path, pShaderType, pCode, pCodeSize, pShaderModel, pTimeStamp))
-		return true;
-
-	// If we can't find an HLSL compiled version, look for ASM assembled one.
-	swprintf_s(path, MAX_PATH, L"%ls\\%016llx-%ls.bin", G->SHADER_PATH, hash, pShaderType);
-	return LoadCachedShader(path, pShaderType, pCode, pCodeSize, pShaderModel, pTimeStamp);
+	for (const auto suffix : migoto::ShaderBinarySuffixes) {
+		swprintf_s(path, MAX_PATH, L"%ls\\%016llx-%ls%ls", G->SHADER_PATH, hash, pShaderType, suffix);
+		if (LoadCachedShader(path, pShaderType, pCode, pCodeSize, pShaderModel, pTimeStamp))
+			return true;
+	}
+	return false;
 }
 
 

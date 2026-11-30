@@ -5,6 +5,7 @@
 #include "../DX12HotPath.h"
 
 UINT64 DX12ModGetReloadGenerationFast();
+bool DX12ModHasBinaryShaderFixes();
 
 class DX12CommandListStateFlow
 {
@@ -34,7 +35,8 @@ public:
 		}
 		if (rs && rs->pipelineState == pipelineState &&
 			rs->pipelineBindingGeneration == DX12ModGetReloadGenerationFast() &&
-			rs->pipelineRetirementVersion == DX12PipelineRetirementVersion()) {
+			rs->pipelineRetirementVersion == DX12PipelineRetirementVersion() &&
+			(!rs->boundReplacement || DX12ModHasBinaryShaderFixes())) {
 			DX12_PROF_COUNT("FastForward");
 			return rs->BoundPipeline();
 		}

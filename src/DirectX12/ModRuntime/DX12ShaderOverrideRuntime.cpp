@@ -3,6 +3,8 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12CustomShaderCompile.h"
 #include "DX12CustomShaderPipeline.h"
+#include "DX12BinaryShaderIndex.h"
+#include <wrl/wrappers/corewrappers.h>
 
 
 void ReleaseStoredPso(DX12StoredPso *record)
@@ -147,6 +149,12 @@ uint64_t DX12ModHashShaderBytecode(const void *data, size_t size)
 	return hash;
 }
 
+
+bool DX12ModHasBinaryShaderFixes()
+{
+	return gHasBinaryShaderCandidates.load(std::memory_order_acquire) &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModShaderPso);
+}
 
 bool DX12ModHasActiveShaderOverrides()
 {
@@ -2032,33 +2040,63 @@ struct BinaryShaderFiles {
 	std::wstring compute;
 };
 
-static std::wstring ShaderFixPathLocked(const D3D12_SHADER_BYTECODE &source, const wchar_t *stage)
+static std::wstring ShaderFixStemLocked(const D3D12_SHADER_BYTECODE &source, size_t stage)
 {
 	if (!source.pShaderBytecode || !source.BytecodeLength)
 		return {};
 	const auto hash = DX12ModHashShaderBytecode(source.pShaderBytecode, source.BytecodeLength);
-	if (gShaderOverrides.find(hash) == gShaderOverrides.end())
+	if (!gBinaryShaderIndex.hashes[stage].contains(hash) && !gBinaryShaderIndex.scanError &&
+		!gShaderOverrides.contains(hash))
 		return {};
-	wchar_t name[32];
-	swprintf_s(name, L"%016llx-%ls.bin", static_cast<unsigned long long>(hash), stage);
-	return (std::filesystem::path(gShaderFixesDir) / name).wstring();
+	wchar_t name[24];
+	swprintf_s(name, L"%016llx-%ls", static_cast<unsigned long long>(hash), DX12BinaryShaderIndex::StageName(stage));
+	return (gBinaryShaderIndex.directory / name).wstring();
 }
 
-// Empty storage represents an absent fix or a dump identical to the game's bytes.
-// A temporary read failure without a usable shader is retried on a later bind.
-static bool ReadShaderFix(const std::wstring &path, const D3D12_SHADER_BYTECODE &source,
+enum class ShaderFixRead { MissingOrStale, Ready, Failed };
+
+static ShaderFixRead ReadBinaryCandidate(const std::wstring &path, std::vector<unsigned char> &bytes)
+{
+	Microsoft::WRL::Wrappers::FileHandle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+	if (!file.IsValid()) {
+		const auto error = GetLastError();
+		return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ?
+			ShaderFixRead::MissingOrStale : ShaderFixRead::Failed;
+	}
+	FILETIME time{};
+	if (migoto::CheckShaderCacheTimestamp(file.Get(), path.c_str(), time) == migoto::ShaderCacheTimestamp::Stale)
+		return ShaderFixRead::MissingOrStale;
+	LARGE_INTEGER size{};
+	if (!GetFileSizeEx(file.Get(), &size) || size.QuadPart <= 0 || size.QuadPart > MAXDWORD)
+		return ShaderFixRead::Failed;
+	bytes.resize(static_cast<size_t>(size.QuadPart));
+	DWORD read = 0;
+	if (!ReadFile(file.Get(), bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr) || read != bytes.size()) {
+		bytes.clear();
+		return ShaderFixRead::Failed;
+	}
+	return ShaderFixRead::Ready;
+}
+
+// A byte-identical preferred file still wins. If neither file is usable, only a
+// transient read failure needs a retry before the next configuration reload.
+static bool ReadShaderFix(const std::wstring &stem, const D3D12_SHADER_BYTECODE &source,
 	std::vector<unsigned char> &bytes)
 {
-	if (path.empty())
+	if (stem.empty())
 		return true;
-	if (!ReadFileBytes(path.c_str(), &bytes)) {
-		bytes.clear();
-		std::error_code error;
-		return !std::filesystem::exists(path, error) && !error;
+	bool failed = false;
+	for (const auto suffix : migoto::ShaderBinarySuffixes) {
+		const auto result = ReadBinaryCandidate(stem + suffix, bytes);
+		if (result == ShaderFixRead::Ready) {
+			if (bytes.size() == source.BytecodeLength && !memcmp(bytes.data(), source.pShaderBytecode, bytes.size()))
+				bytes.clear();
+			return true;
+		}
+		failed |= result == ShaderFixRead::Failed;
 	}
-	if (bytes.size() == source.BytecodeLength && !memcmp(bytes.data(), source.pShaderBytecode, bytes.size()))
-		bytes.clear();
-	return true;
+	return !failed;
 }
 
 static bool CreateGraphicsReplacement(const DX12StoredPso &record, const BinaryShaderFiles &files, DX12BinaryPipeline &replacement)
@@ -2250,8 +2288,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 {
 	if (retryBinding)
 		*retryBinding = false;
-	if (!pipelineState || !DX12ModHasActiveShaderOverrides() ||
-		!DX12StageGates::Enabled(DX12StageGates::Gate::ModShaderPso))
+	if (!pipelineState || !DX12ModHasBinaryShaderFixes())
 		return {};
 
 	DX12StoredPso snapshot;
@@ -2276,11 +2313,11 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	if (graphics) {
 		for (size_t i = 0; i < files.graphics.size(); ++i) {
 			const auto &field = DX12GraphicsShaderFields[i];
-			files.graphics[i] = ShaderFixPathLocked(source.graphicsDesc.*field.bytecode, field.name);
+			files.graphics[i] = ShaderFixStemLocked(source.graphicsDesc.*field.bytecode, i);
 			candidate |= !files.graphics[i].empty();
 		}
 	} else {
-		files.compute = ShaderFixPathLocked(source.computeDesc.CS, L"cs");
+		files.compute = ShaderFixStemLocked(source.computeDesc.CS, DX12BinaryShaderIndex::compute);
 		candidate = !files.compute.empty();
 	}
 	if (candidate) {

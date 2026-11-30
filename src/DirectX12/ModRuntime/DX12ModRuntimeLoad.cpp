@@ -4,6 +4,7 @@
 #include "DxgiFormatNames.h"
 #include "DX12ModRuntimeInternal.h"
 #include "bounded_path_format.h"
+#include "DX12BinaryShaderIndex.h"
 
 DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format)
 {
@@ -1434,7 +1435,12 @@ bool DX12ModRuntimeLoad(
 	}
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	SetBasePaths(configPath);
+	DX12BinaryShaderIndex binaryShaders;
+	binaryShaders.directory = gShaderFixesDir;
 	ReleaseSRWLockExclusive(&gModLock);
+	binaryShaders.Scan();
+	if (binaryShaders.scanError)
+		DX12_LOG("DX12ShaderFixes", "scan_error=%d directory=%S", binaryShaders.scanError.value(), binaryShaders.directory.c_str());
 	Bunny::MigotoKeyBindingUtils::ParseSections(iniLoad.document, &keyBindings, &iniLoad.warnings);
 	auto keyCommandLists = BuildKeyCommandLists(iniLoad.document, keyBindings);
 	for (const auto &binding : keyBindings) {
@@ -1616,6 +1622,8 @@ bool DX12ModRuntimeLoad(
 
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	gShaderOverrides.swap(shaderOverrides);
+	std::swap(gBinaryShaderIndex, binaryShaders);
+	gHasBinaryShaderCandidates.store(gBinaryShaderIndex.HasCandidates() || !gShaderOverrides.empty(), std::memory_order_release);
 	gShaderRegexes.swap(shaderRegexes);
 	gTextureOverrides.swap(textureOverrides);
 	gModResources.swap(resources);

@@ -25,7 +25,7 @@ class ShaderFilesScope {
     int old_fix = G->decompiler_settings.fixSvPosition, old_recompile = G->decompiler_settings.recompileVs;
 public:
     std::filesystem::path root, fixes;
-    ShaderFilesScope()
+    explicit ShaderFilesScope(const wchar_t *directory = L"fixes")
     {
         wchar_t executable[MAX_PATH]{};
         require_batch(GetModuleFileNameW(nullptr, executable, MAX_PATH) != 0, "F153: locate host");
@@ -33,7 +33,7 @@ public:
         bool build = false;
         for (const auto& part : base) build |= _wcsicmp(part.c_str(), L"build") == 0;
         require_batch(build, "F153: owned files remain under build");
-        root = base / L"shader-ownership"; fixes = root / L"fixes";
+        root = base / L"shader-ownership"; fixes = root / directory;
         require_batch(!std::filesystem::exists(root) && std::filesystem::create_directories(fixes) &&
             std::filesystem::create_directory(root / L"cache"), "F153: exclusive replacement/cache paths");
         wcscpy_s(G->SHADER_PATH, MAX_PATH, fixes.c_str());
@@ -111,7 +111,7 @@ public:
 void test_dx11_shader_replacement_ownership_regression()
 {
     using namespace dx11_slot_test;
-    BatchDevice device; ShaderFilesScope files;
+    BatchDevice device; ShaderFilesScope files(L"fixes.bin.directory");
     auto original = compile_ownership("float4 main():SV_Target{return float4(0,1,0,1);}", "ps_5_0");
     auto replacement = compile_ownership("float4 main():SV_Target{return float4(1,0,0,1);}", "ps_5_0");
     auto vertex_code = compile_ownership("float4 main(uint i:SV_VertexID):SV_Position{float2 p[3]={float2(-1,-1),float2(-1,3),float2(3,-1)};return float4(p[i],0,1);}", "vs_5_0");
@@ -138,7 +138,25 @@ void test_dx11_shader_replacement_ownership_regression()
     }
     std::fputs("F153: create shader from owned replacement array under allocator checks\n", stderr); std::fflush(stderr);
     create_and_render({255,0,0,255});
+    swprintf_s(stem, L"%016llx-ps.bin", fnv_64_buf(original->GetBufferPointer(), original->GetBufferSize()));
+    const auto plain = files.fixes / stem;
+    auto text = binary;
+    text.replace_extension(L".txt");
+    auto blue = compile_ownership("float4 main():SV_Target{return float4(0,0,1,1);}", "ps_5_0");
+    std::ofstream(plain, std::ios::binary).write(static_cast<const char*>(blue->GetBufferPointer()), blue->GetBufferSize());
+    std::ofstream(text) << "timestamp fixture";
+    const auto stamp = std::filesystem::last_write_time(binary);
+    std::filesystem::last_write_time(text, stamp);
+    create_and_render({255,0,0,255});
+    for (int delta : {-2, 2}) {
+        std::filesystem::last_write_time(text, stamp + std::chrono::seconds(delta));
+        create_and_render({0,0,255,255});
+    }
+    std::filesystem::remove(text);
+    create_and_render({255,0,0,255});
     std::filesystem::remove(binary);
+    create_and_render({0,0,255,255});
+    std::filesystem::remove(plain);
     create_and_render({0,255,0,255});
 }
 

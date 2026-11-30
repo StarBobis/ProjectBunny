@@ -3686,7 +3686,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 40;
+	constexpr UINT width = 51;
 	tex.Width = width;
 	tex.Height = tex.DepthOrArraySize = tex.MipLevels = tex.SampleDesc.Count = 1;
 	tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -3910,6 +3910,73 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		stage.Write(nullptr);
 	configurePatch("");
 	drawPatch(39);
+
+	// Exercise file-only fixes through the same reload used by the F10 binding.
+	std::ofstream(path) << "[Hunting]\nhunting=0\n";
+	const auto reloadFiles = [&] {
+		DX12Input::CompleteReload(DX12ModLoadReason::UserReload, path.c_str());
+		Require(DX12Input::LastReload.load() == 1, "reload standalone binary shader files");
+		Require(!DX12ModHasActiveShaderOverrides(), "standalone files do not enable draw command matching");
+	};
+	auto &geometry = stages[2];
+	const auto stem = geometry.file.parent_path() / geometry.file.stem();
+	const auto preferred = std::filesystem::path(stem.wstring() + L"_REPLACE.BIN");
+	const auto text = std::filesystem::path(stem.wstring() + L"_replace.txt");
+	geometry.Write(geometry.replacement.Get());
+	reloadFiles();
+	drawPatch(40);
+	std::ofstream(preferred, std::ios::binary).write(static_cast<const char *>(geometry.original->GetBufferPointer()),
+		geometry.original->GetBufferSize());
+	reloadFiles();
+	drawPatch(41); // Identical preferred bytecode still takes precedence.
+	std::ofstream(text) << "timestamp fixture";
+	const auto stamp = std::filesystem::last_write_time(preferred);
+	std::filesystem::last_write_time(text, stamp - std::chrono::seconds(2));
+	reloadFiles();
+	drawPatch(42);
+	std::filesystem::last_write_time(text, stamp + std::chrono::seconds(2));
+	reloadFiles();
+	drawPatch(43);
+	std::filesystem::last_write_time(text, stamp);
+	reloadFiles();
+	drawPatch(44);
+	const HANDLE lockedPreferred = CreateFileW(preferred.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+	Require(lockedPreferred != INVALID_HANDLE_VALUE, "hold preferred shader while the plain binary remains available");
+	reloadFiles();
+	drawPatch(45);
+	CloseHandle(lockedPreferred);
+	std::filesystem::remove(text);
+	std::filesystem::remove(preferred);
+	const auto plainText = std::filesystem::path(stem.wstring() + L".txt");
+	std::ofstream(plainText) << "stale plain cache";
+	std::filesystem::last_write_time(plainText, std::filesystem::last_write_time(geometry.file) + std::chrono::seconds(2));
+	reloadFiles();
+	drawPatch(46);
+	std::filesystem::remove(plainText);
+	reloadFiles();
+	drawPatch(47);
+	std::ofstream(path) << "[DX12Gates]\nmod_load=0\n";
+	reloadFiles(); // This changes the stage gates without publishing a configuration generation.
+	drawPatch(48);
+	std::ofstream(path) << "[Hunting]\nhunting=0\n";
+	reloadFiles();
+	drawPatch(49);
+	geometry.Write(nullptr);
+	const auto junk = fixes / L"g123456789abcdef-gs.bin";
+	const auto unknownStage = fixes / L"0123456789abcdef-xx.bin";
+	const auto subdir = fixes / L"nested";
+	std::filesystem::create_directory(subdir);
+	std::ofstream(subdir / preferred.filename()) << "nested";
+	std::ofstream(junk) << "not a hash";
+	std::ofstream(unknownStage) << "unknown stage";
+	reloadFiles();
+	drawPatch(50);
+	Require(!DX12ModHasBinaryShaderFixes(), "unrelated files leave binary pipeline tracking idle");
+	std::filesystem::remove(subdir / preferred.filename());
+	std::filesystem::remove(subdir);
+	std::filesystem::remove(junk);
+	std::filesystem::remove(unknownStage);
+	std::filesystem::remove(path);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto *copyList = copy.list.Get();
@@ -3960,7 +4027,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		0x80ff00ff, 0x80ff00ff, 0x80ff00ff, blue, red, 0x80ff0000, 0x8000ff00,
 		isStream ? 0u : 0x800000ffu, features.depthBounds ? 0u : 0x800000ffu, 0x800000ff, 0, 0x8000ff00,
 		red, 0xff00ffff, 0xffff00ff, 0x800000ff, 0x80ffffff, 0x80ffff00,
-		red, 0x80ffffff, 0, 0, 0, red, red};
+		red, 0x80ffffff, 0, 0, 0, red, red,
+		0x800000ff, red, 0x800000ff, 0x800000ff, red, 0x800000ff, red, 0x800000ff, red, 0x800000ff, red};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);
@@ -5559,7 +5627,9 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	Check(D3DCompile(changed, sizeof(changed) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &replacement, nullptr));
 	std::ofstream(dump, std::ios::binary).write(static_cast<const char *>(replacement->GetBufferPointer()),
 		replacement->GetBufferSize());
-	Require(DX12ModRuntimeLoad(config.c_str()), "reload the changed shader");
+	std::ofstream(config) << "[Hunting]\nhunting=0\n";
+	Require(DX12ModRuntimeReload(), "discover the changed compute shader without an INI declaration");
+	DX12ModRefreshRuntimeStateAfterReload();
 	Require(bool(DX12ModGetReplacementPipelineState(nativeLoaded)), "real shader bytecode differences still create a replacement PSO");
 	List lateObserved(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto *lateList = lateObserved.list.Get();
