@@ -3425,6 +3425,37 @@ void TestDrawCallParameters(ID3D12Device *device)
 	Check(wrapped->Close());
 }
 
+// Keep all unrelated validation errors visible to FinishGpuAudit.
+template<class Apply>
+void ExpectPipelineRejection(ID3D12Device *device, D3D12_MESSAGE_ID id, Apply apply)
+{
+	ComPtr<ID3D12InfoQueue> queue;
+	if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue)))) {
+		apply();
+		return;
+	}
+	D3D12_INFO_QUEUE_FILTER filter{};
+	filter.DenyList.NumIDs = 1;
+	filter.DenyList.pIDList = &id;
+	Check(queue->PushStorageFilter(&filter));
+	const auto before = queue->GetNumMessagesDeniedByStorageFilter();
+	const auto stored = queue->GetNumStoredMessages();
+	apply();
+	const bool rejected = queue->GetNumMessagesDeniedByStorageFilter() > before;
+	queue->PopStorageFilter();
+	if (!rejected) {
+		for (auto i = stored; i < queue->GetNumStoredMessages(); ++i) {
+			SIZE_T size = 0;
+			Check(queue->GetMessage(i, nullptr, &size));
+			std::vector<BYTE> data(size);
+			auto *message = reinterpret_cast<D3D12_MESSAGE *>(data.data());
+			Check(queue->GetMessage(i, message, &size));
+			fprintf(stderr, "unexpected diagnostic %u: %s\n", message->ID, message->pDescription);
+		}
+	}
+	Require(rejected, "the debug layer must report the expected native pipeline rejection");
+}
+
 enum class LayoutPipelinePath { Traditional, Stream, Library };
 
 template<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, class T>
@@ -3687,7 +3718,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 73;
+	constexpr UINT width = 85;
 	constexpr UINT readbackPitch = (width * sizeof(UINT) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
 		/ D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 	tex.Width = width;
@@ -4110,6 +4141,64 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	std::filesystem::remove(asmPath);
 	reloadFiles();
 	drawPatch(72);
+
+	writeFix(shaders.ps, "ps", "float4 main(float4 p:SV_Position,float4 c:COLOR):SV_Target{return c.brga;}");
+	reloadFiles();
+	drawPatch(73);
+	constexpr char incompatiblePixel[] = "cbuffer Missing:register(b0){float4 color;};"
+		"float4 main():SV_Target{return color;}";
+	writeFix(shaders.ps, "ps", incompatiblePixel);
+	geometry.Write(geometry.replacement.Get());
+	stages[0].Write(stages[0].replacement.Get());
+	const auto rejectedDraw = [&](UINT x) {
+		reloadFiles();
+		ExpectPipelineRejection(device, D3D12_MESSAGE_ID_CREATEGRAPHICSPIPELINESTATE_PS_ROOT_SIGNATURE_MISMATCH,
+			[&] { drawPatch(x); });
+	};
+	rejectedDraw(74); // Two new stages can run with the previous accepted PS.
+	drawPatch(80); // Rebinding the same generation must not ask the driver to reject it again.
+	stages[0].Write(nullptr);
+	rejectedDraw(75); // The fallback must also honor the deleted hull shader.
+	std::filesystem::remove(psFile);
+	reloadFiles();
+	drawPatch(76);
+	writeFix(shaders.ps, "ps", incompatiblePixel);
+	rejectedDraw(77); // With no PS history the game stage still composes with the GS.
+	geometry.Write(nullptr);
+	writeFix(shaders.ps, "ps", constantBlue);
+	reloadFiles();
+	drawPatch(78);
+	std::filesystem::remove(psFile);
+	reloadFiles();
+	drawPatch(79);
+
+	// The new GS and PS agree on TINT; neither links to its original partner.
+	constexpr char linkedGeometry[] =
+		"struct In{float4 p:SV_Position;float4 c:COLOR;};struct Out{float4 p:SV_Position;float4 c:TINT;};"
+		"[maxvertexcount(3)] void main(triangle In v[3],inout TriangleStream<Out> outStream){"
+		"[unroll] for(uint i=0;i<3;++i){Out o;o.p=v[i].p;o.c=v[i].c.brga;outStream.Append(o);}}";
+	writeFix(geometry.hash, "gs", linkedGeometry);
+	writeFix(shaders.ps, "ps", "float4 main(float4 p:SV_Position,float4 c:TINT):SV_Target{return c;}");
+	std::string incompatibleVertex = vertex;
+	incompatibleVertex.replace(incompatibleVertex.find("pad.x"), 5, "pad.x+offset");
+	writeFix(shaders.vs, "vs", "cbuffer Missing:register(b0){float offset;};" + incompatibleVertex);
+	reloadFiles();
+	ExpectPipelineRejection(device, D3D12_MESSAGE_ID_CREATEGRAPHICSPIPELINESTATE_VS_ROOT_SIGNATURE_MISMATCH,
+		[&] { drawPatch(81); });
+	std::filesystem::remove(vsFile);
+	geometry.Write(nullptr);
+	stages[0].Write(stages[0].replacement.Get());
+	reloadFiles();
+	ExpectPipelineRejection(device, D3D12_MESSAGE_ID_CREATEGRAPHICSPIPELINESTATE_SHADER_LINKAGE_SEMANTICNAME_NOT_FOUND,
+		[&] { drawPatch(82); }); // Removing the partner also invalidates the historical PS.
+	writeFix(geometry.hash, "gs", linkedGeometry);
+	reloadFiles();
+	drawPatch(83);
+	geometry.Write(nullptr);
+	stages[0].Write(nullptr);
+	std::filesystem::remove(psFile);
+	reloadFiles();
+	drawPatch(84);
 	std::filesystem::remove(path);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -4164,7 +4253,9 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		red, 0x80ffffff, 0, 0, 0, red, red,
 		0x800000ff, red, 0x800000ff, 0x800000ff, red, 0x800000ff, 0x800000ff, 0x800000ff, red, 0x800000ff, red,
 		green, blue, blue, blue, green, green, 0x800000ff, red, red, green, red,
-		blue, blue, green, blue, blue, red, blue, red, red, red, red};
+		blue, blue, green, blue, blue, red, blue, red, red, red, red,
+		green, 0x80ffff00, 0x8000ff00, 0x800000ff, 0x800000ff, blue, red, 0x80ffff00,
+		green, 0xff00ffff, 0xffffff00, red};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);
@@ -5790,7 +5881,7 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	auto *list = commands.list.Get();
 	auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
 	ComPtr<ID3D12QueryHeap> queries;
-	constexpr UINT64 expected[]{32, 32, 32, 64, 64, 64, 64, 8, 16, 7, 7, 13, 16, 64, 5, 5, 5, 64, 64, 9};
+	constexpr UINT64 expected[]{32, 32, 32, 64, 64, 64, 64, 8, 16, 7, 7, 13, 16, 64, 5, 5, 5, 64, 64, 9, 9, 64, 9, 11, 64};
 	D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, ARRAYSIZE(expected)};
 	Check(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)));
 	const auto results = Buffer(device, D3D12_HEAP_TYPE_READBACK, ARRAYSIZE(expected) * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
@@ -5923,6 +6014,8 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
 	Require(DX12GetShaderFixesDirectory() == fixes.native(), "omitting the option selects the existing INI-relative default");
 	bindAndDispatch(19);
+	const auto nineThreads = DX12ModGetReplacementPipelineState(DX12WrapperRuntimeUtils::UnwrapPipelineState(withFix.Get()));
+	Require(nineThreads && nineThreads->pipeline, "the current compute fix has a native PSO");
 
 	// Keep the arm, reload, and frame boundaries deterministic in this test.
 	// Use the actual captured PSO identity as the ledger input to the dump worker.
@@ -5940,7 +6033,25 @@ void TestCachedComputePipeline(ID3D12Device *device)
 		!std::filesystem::exists(fixes / filename), "an armed F9 dump finishes in its original directory across F10");
 	for (const auto &entry : std::filesystem::directory_iterator(custom))
 		std::filesystem::remove(entry.path());
+	std::ofstream(dxbcText) << "RWByteAddressBuffer unbound:register(u7);"
+		"[numthreads(3,1,1)] void main(uint id:SV_GroupIndex){unbound.Store(id*4,id);}";
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	ExpectPipelineRejection(device, D3D12_MESSAGE_ID_CREATECOMPUTEPIPELINESTATE_CS_ROOT_SIGNATURE_MISMATCH,
+		[&] { bindAndDispatch(20); });
+	ExpectPipelineRejection(device, D3D12_MESSAGE_ID_CREATECOMPUTEPIPELINESTATE_CS_ROOT_SIGNATURE_MISMATCH, [&] {
+		list->SetPipelineState(streamed.Get());
+		dispatch(21);
+	});
+	bindAndDispatch(22);
+	const auto restoredCompute = DX12ModGetReplacementPipelineState(DX12WrapperRuntimeUtils::UnwrapPipelineState(withFix.Get()));
+	Require(restoredCompute && restoredCompute->pipeline == nineThreads->pipeline && restoredCompute->generation != nineThreads->generation,
+		"rejection reuses the accepted native compute object and publishes it in the current generation");
+	std::ofstream(dxbcText) << "[numthreads(11,1,1)] void main() {}";
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	bindAndDispatch(23);
 	std::filesystem::remove(dxbcText);
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	bindAndDispatch(24);
 	std::filesystem::remove(custom);
 	std::filesystem::remove(blocked);
 	std::filesystem::remove(dxilGameFile);

@@ -9,7 +9,7 @@
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
 | 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
 | 资源与匹配 | 基本文件资源、别名、固定槽捕获、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
-| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、用 DX11 汇编器替换 DXBC 指令并保留或重建签名、通过 `override_directory` 同时选择替换、F9 和 MCP 的着色器目录、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留 | ShaderFixes 的 DXIL 汇编、驱动拒绝新管线后的回退、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
+| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、用 DX11 汇编器替换 DXBC 指令并保留或重建签名、在驱动拒绝替换时按游戏 PSO 保留上次可用的阶段组合、通过 `override_directory` 同时选择替换、F9 和 MCP 的着色器目录、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留 | ShaderFixes 的 DXIL 汇编、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
 | 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
 
 每轮用生产入口做功能回归，共享逻辑同时跑 DX11 回归。驱动特有能力按具体效果评估。WARP 或离线配置回归覆盖的阶段与实机游戏复测分别记录。
@@ -49,6 +49,18 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-12-01 交接 · 第 45 轮
+
+基线 `ad45eaf`。DX11 的 `Hunting.cpp::ReloadShader` 在设备成功创建新着色器后才更换旧对象。DX12 的各着色器阶段由驱动一起链接为管线状态对象（PSO）。在基线上把已经生效的计算补丁改为访问根签名中没有的 `u7`，HLSL 编译成功，驱动拒绝创建 PSO，同一游戏管线的两次派发都从预期的 9 个线程退回 64 个。图形测试中，一个引用未绑定 `b0` 的 PS 同时使可用的 GS 替换失效。包内旧 DLL 的 48 字节 GPU 读回也复现了计算问题。见 `build/r45-baseline-final.log`、`build/r45-package-baseline.log`。
+
+DX12 沿用原有着色器文件加载、缓存及共享 DX11 汇编逻辑。`DX12ShaderFixPipeline.cpp` 在锁外创建原生管线，成功时直接采用。驱动返回 `E_INVALIDARG` 或 `DXGI_ERROR_UNSUPPORTED` 后，按可共同使用的新阶段数从多到少验证组合。相邻阶段可以一起更改接口。回退按同目录、同一游戏 PSO 上次接受的阶段计算；已有原生 PSO 仍完全适用时直接复用。删除文件会先剔除对应历史，切换目录会清空历史。运行时在发布时核对当前代际，缓存到下一次 F10，并在日志与屏幕警告中标出退回上次替换或游戏代码的阶段。其他驱动创建错误留给后续绑定重试。
+
+WARP 图形回归通过普通设备入口、设备流和管线库流分别核对 85 个像素，包括失败重载、保留其他有效阶段、需要一起链接的 GS 与 PS、删除配对阶段，以及录好的命令列表重放。计算回归核对 25 次派发。新增五次依序得到 9、64、9、11、64 个线程，覆盖旧替换、首次失败、再次绑定、修正和删除。还核实回退复用了此前已成功执行的原生计算 PSO，并在新配置代际发布。定向回归 4/4，完整 DX12 CTest 20/20、DX11 CTest 17/17，VitePress 构建通过。DX11 上游仍为 `9c6b40d5`，新增提交数为 0。见 `build/r45-native-check.log`、`build/r45-dx12-final-ctest.log`、`build/r45-dx11-final-ctest.log`、`build/r45-docs.log` 和 `build/r45-upstream.log`。
+
+x64 Release TIMING 三个打包 DLL 的 SHA-256 均与构建产物一致，`d3d12.dll` 为 `4AB63AEDF26C0CEA1A597A37DFC9E02D9AA84AE03523413B6CDF088AA0200276`。独立 WARP 进程加载包内代理后，真实重载和调度读回 48 字节。拒绝后得到三组 `11,22,33,44`，修正后得到三组 `12,23,34,45`，日志包含对应 CS 哈希和 `(previous)`。Hunting HUD 回归另行通过。见 `build/r45-package-hashes.log`、`build/r45-package-warp.log`、`build/r45-package-hud.log`。本轮未在目标游戏或硬件 GPU 上运行，也未注入设备移除或显存耗尽。
+
+下一轮从 DXBC 的 `[ShaderRegex*.Pattern]` 匹配和命令列表触发继续。DX11 的 `ShaderRegexPattern::compile/matches` 和 `ShaderRegexGroup::apply_regex_patterns` 已有生产实现；DX12 的 `ShaderModelMatchesRegex` 和加载阶段仍跳过带 Pattern 的组。先用相同模型的两个真实着色器区分匹配与不匹配，并覆盖排除规则、多个 Pattern 和 F10；文本替换、声明插入和 DXIL 汇编仍在差距表中。
 
 ## 2026-12-01 交接 · 第 44 轮
 

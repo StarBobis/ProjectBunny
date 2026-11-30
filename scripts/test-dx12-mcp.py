@@ -419,6 +419,21 @@ def run(client, target, work):
     until(lambda: call("status"), lambda v: not v["shader_dump_busy"])
     require(existing_binary.read_bytes() == cached.read_bytes() and existing_binary.stat().st_mtime_ns == before_dump,
             "F9 must preserve an installed replacement")
+    # The source compiles, but the game's compute root signature has no u7.
+    existing_binary.unlink()
+    working_source = fix.read_text(encoding="ascii")
+    fix.write_text(working_source.replace("register(u0)", "register(u7)"), encoding="ascii")
+    cached.unlink()
+    call("reload")
+    driver_fallback = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(driver_fallback, "after") == struct.pack("<4I", 11, 22, 33, 44) * 3,
+            "the running game lost its previous dispatch shader after native PSO rejection")
+    require(cached.is_file(), "compilation succeeded before pipeline validation")
+    fix.write_text(working_source.replace("11,22,33,44", "12,23,34,45"), encoding="ascii")
+    cached.unlink()
+    call("reload")
+    repaired = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(repaired, "after") == struct.pack("<4I", 12, 23, 34, 45) * 3, repaired)
     # Switch to an absolute path while the old good fix is still installed.
     config_text = cfg.read_text(encoding="utf-8")
     long_directory = work / "Set B"
@@ -501,6 +516,9 @@ def run(client, target, work):
         require(exited["next_seq"] > seq, exited)
         seq = exited["next_seq"]
         exited = call("monitor_poll", after_seq=seq, limit=128)
+    with (work / "d3d12_log.txt").open(encoding="utf-8", errors="replace") as log:
+        require(any("DX12ShaderFixFallback" in line and f"{Path(cs_dump).stem} (previous)" in line for line in log),
+                "missing native pipeline rejection warning for the previous compute shader")
     crash_log = call("log_tail")["text"]
     require("DX12Crash" in crash_log, "missing crash report")
     dumps = call("crash_dumps")
@@ -523,6 +541,7 @@ def run(client, target, work):
               "dispatch_before_bytes": surrounding["before_bytes"], "dispatch_after_bytes": surrounding["after_bytes"],
               "asm_fix_readback_bytes": assembled["after_bytes"],
               "shader_fix_readback_bytes": compiled["after_bytes"], "restored_shader_bytes": restored["after_bytes"],
+              "driver_fallback_bytes": driver_fallback["after_bytes"], "repaired_shader_bytes": repaired["after_bytes"],
               "directory_switch_bytes": switched["after_bytes"], "standalone_bytes": standalone["after_bytes"], "exit_code": exited["sessions"][0]["exit_code"],
               "dump_captured_ranges": ranges["total"], "dump_stack_bytes": stack["bytes"]}
     print(json.dumps(report, indent=2))

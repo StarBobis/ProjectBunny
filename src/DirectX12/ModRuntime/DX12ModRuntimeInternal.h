@@ -1377,7 +1377,7 @@ public:
 	std::map<CallerPipelineKey, Microsoft::WRL::ComPtr<ID3D12PipelineState>> callerPipelines;
 	UINT64 callerPipelineGeneration = 0;
 	std::shared_ptr<const DX12BinaryPipeline> replacement;
-	std::unique_ptr<DX12FixedShaderStages> previousShaders;
+	std::shared_ptr<const DX12BinaryPipeline> previousReplacement;
 	UINT64 replacementNoopGeneration = 0;
 	bool skipDraw = false;
 	bool skipDispatch = false;

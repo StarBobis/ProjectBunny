@@ -1825,8 +1825,7 @@ bool DX12ModRuntimeLoad(
 	loadedVertexLimitRaiseConfigs = gVertexLimitRaiseConfigs;
 	loadedGeneration = gReloadGeneration;
 	for (auto &item : gPsoRecords) {
-		gShaderFixIndex.RetainPreviousShaders(item.second.previousShaders, item.second.replacement.get(), sameFixDirectory);
-		item.second.replacement.reset();
+		gShaderFixIndex.PrepareReload(item.second.previousReplacement, item.second.replacement, sameFixDirectory);
 		item.second.callerPipelines.clear();
 		item.second.callerPipelineGeneration = 0;
 		item.second.skipGeneration = 0;

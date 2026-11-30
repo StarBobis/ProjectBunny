@@ -177,6 +177,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12PipelineStream.cpp
     ModRuntime/DX12ShaderOverrideRuntime.cpp
     ModRuntime/DX12ShaderFixFiles.cpp
+    ModRuntime/DX12ShaderFixPipeline.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/Assembler.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/SignatureParser.cpp
 

@@ -60,26 +60,32 @@ struct DX12ShaderFixIndex {
 		}
 	}
 
-	void RetainPreviousShaders(std::unique_ptr<DX12FixedShaderStages> &previous,
-		const DX12BinaryPipeline *bound, bool sameDirectory) const
+	void PrepareReload(std::shared_ptr<const DX12BinaryPipeline> &previous,
+		std::shared_ptr<const DX12BinaryPipeline> &bound, bool sameDirectory) const
 	{
-		if (!sameDirectory) {
-			previous.reset();
-			return;
-		}
 		if (bound)
-			previous = std::make_unique<DX12FixedShaderStages>(bound->shaders);
+			previous = std::move(bound);
+		if (!sameDirectory)
+			previous.reset();
 		if (!previous || scanError)
 			return;
-		bool retained = false;
-		for (size_t i = 0; i < previous->size(); ++i) {
-			auto &shader = (*previous)[i];
-			if (shader && !hashes[i].contains(shader->hash))
-				shader.reset();
-			retained |= bool(shader);
+
+		std::shared_ptr<DX12BinaryPipeline> filtered;
+		for (size_t i = 0; i < hashes.size(); ++i) {
+			const auto &stage = previous->shaders[i];
+			if (!stage || hashes[i].contains(stage->hash))
+				continue;
+			if (!filtered)
+				filtered = std::make_shared<DX12BinaryPipeline>(*previous);
+			filtered->shaders[i].reset();
+			if (!stage->bytes.empty())
+				filtered->pipeline.Reset(); // Its native PSO still contains the removed code.
 		}
-		if (!retained)
-			previous.reset();
+		if (filtered) {
+			const bool any = std::any_of(filtered->shaders.begin(), filtered->shaders.end(),
+				[](const auto &stage) { return bool(stage); });
+			previous = any ? std::move(filtered) : nullptr;
+		}
 	}
 
 	bool HasCandidates() const

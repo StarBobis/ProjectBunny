@@ -2035,12 +2035,6 @@ void DX12ModRecordComputePipelineState(
 }
 
 
-struct PipelineShaderFixes {
-	std::array<DX12ShaderFixFile, DX12GraphicsShaderFields.size()> graphics;
-	DX12ShaderFixFile compute;
-	DX12ShaderFixOptions options;
-};
-
 static DX12ShaderFixFile ShaderFixFileLocked(const D3D12_SHADER_BYTECODE &source, size_t stage,
 	const DX12FixedShaderStages *previous)
 {
@@ -2055,23 +2049,6 @@ static DX12ShaderFixFile ShaderFixFileLocked(const D3D12_SHADER_BYTECODE &source
 	swprintf_s(name, L"%016llx-%ls", static_cast<unsigned long long>(hash), DX12ShaderFixIndex::StageName(stage));
 	return {(gShaderFixIndex.directory / name).wstring(), override == gShaderOverrides.end() ? "" : override->second.model,
 		hash, previous ? (*previous)[stage] : nullptr};
-}
-
-static bool CreateGraphicsReplacement(const DX12StoredPso &record, const PipelineShaderFixes &files, DX12BinaryPipeline &replacement)
-{
-	auto desc = record.graphicsDesc;
-	bool changed = false;
-	for (size_t i = 0; i < files.graphics.size(); ++i) {
-		auto &shader = replacement.shaders[i];
-		if (!DX12ReadShaderFix(files.graphics[i], files.options, desc.*DX12GraphicsShaderFields[i].bytecode, shader))
-			return false;
-		changed |= shader && !shader->bytes.empty();
-	}
-	if (!changed)
-		return true;
-	replacement.ApplyGraphicsShaders(desc);
-	desc.CachedPSO = {};
-	return SUCCEEDED(DX12CreateDerivedGraphicsPipeline(record, desc, replacement.pipeline.GetAddressOf()));
 }
 
 static void SetCallerLayoutValues(std::vector<D3D12_INPUT_ELEMENT_DESC> &elements,
@@ -2229,18 +2206,6 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 }
 
 
-static bool CreateComputeReplacement(const DX12StoredPso &record, const PipelineShaderFixes &files, DX12BinaryPipeline &replacement)
-{
-	auto desc = record.computeDesc;
-	auto &shader = replacement.shaders[DX12ShaderFixIndex::compute];
-	const bool read = DX12ReadShaderFix(files.compute, files.options, desc.CS, shader);
-	if (!shader || shader->bytes.empty())
-		return read;
-	desc.CS = {shader->bytes.data(), shader->bytes.size()};
-	desc.CachedPSO = {};
-	return SUCCEEDED(DX12DeviceHooks::CreateComputePipelineStateOriginal(record.device, &desc, IID_PPV_ARGS(&replacement.pipeline)));
-}
-
 std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	ID3D12PipelineState *pipelineState, bool *retryBinding)
 {
@@ -2266,18 +2231,22 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 		return cached;
 	}
 	const bool graphics = source.kind == DX12PsoKind::Graphics;
-	PipelineShaderFixes files;
-	files.options = {gShaderFixIndex.cacheShaders, gShaderFixIndex.assembleSignatureComments, gShaderFixIndex.includeMode, generation};
+	const auto previous = source.previousReplacement;
+	const auto *previousStages = previous ? &previous->shaders : nullptr;
+	DX12PipelineShaderFiles files;
+	const DX12ShaderFixOptions options{gShaderFixIndex.cacheShaders, gShaderFixIndex.assembleSignatureComments,
+		gShaderFixIndex.includeMode, generation};
 	bool candidate = false;
 	if (graphics) {
-		for (size_t i = 0; i < files.graphics.size(); ++i) {
+		for (size_t i = 0; i < DX12GraphicsShaderFields.size(); ++i) {
 			const auto &field = DX12GraphicsShaderFields[i];
-			files.graphics[i] = ShaderFixFileLocked(source.graphicsDesc.*field.bytecode, i, source.previousShaders.get());
-			candidate |= !files.graphics[i].stem.empty();
+			files[i] = ShaderFixFileLocked(source.graphicsDesc.*field.bytecode, i, previousStages);
+			candidate |= !files[i].stem.empty();
 		}
 	} else {
-		files.compute = ShaderFixFileLocked(source.computeDesc.CS, DX12ShaderFixIndex::compute, source.previousShaders.get());
-		candidate = !files.compute.stem.empty();
+		files[DX12ShaderFixIndex::compute] = ShaderFixFileLocked(source.computeDesc.CS,
+			DX12ShaderFixIndex::compute, previousStages);
+		candidate = !files[DX12ShaderFixIndex::compute].stem.empty();
 	}
 	if (candidate) {
 		CopyPsoCreationSnapshot(source, &snapshot);
@@ -2287,30 +2256,34 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	ReleaseSRWLockShared(&gModLock);
 
 	std::shared_ptr<DX12BinaryPipeline> created;
-	std::unique_ptr<DX12FixedShaderStages> originalStages;
+	std::shared_ptr<const DX12BinaryPipeline> originalStages;
+	auto resolution = DX12ShaderFixResolution::Ready;
+	std::wstring warning;
 	if (candidate) {
 		created = std::make_shared<DX12BinaryPipeline>();
 		created->generation = generation;
-		const bool resolved = graphics ? CreateGraphicsReplacement(snapshot, files, *created) :
-			CreateComputeReplacement(snapshot, files, *created);
-		if (!resolved) {
+		resolution = DX12CreateShaderFixPipeline(snapshot, files, options, previous.get(), *created, warning);
+		if (resolution != DX12ShaderFixResolution::Ready) {
 			if (retryBinding)
 				*retryBinding = true;
-			return {};
-		}
-		if (!created->pipeline) {
+			if (resolution == DX12ShaderFixResolution::Retry)
+				return {};
+		} else if (!created->pipeline) {
 			if (std::any_of(created->shaders.begin(), created->shaders.end(), [](const auto &stage) { return bool(stage); }))
-				originalStages = std::make_unique<DX12FixedShaderStages>(std::move(created->shaders));
+				originalStages = created;
 			created.reset();
 		}
 	}
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	const auto current = gPsoRecords.find(pipelineState);
 	std::shared_ptr<const DX12BinaryPipeline> result;
+	bool published = false;
 	if (current != gPsoRecords.end() && generation == gReloadGeneration) {
 		auto &target = current->second;
-		if (!target.replacement && target.replacementNoopGeneration != generation) {
-			target.previousShaders = std::move(originalStages);
+		if (target.previousReplacement == previous && !target.replacement && target.replacementNoopGeneration != generation &&
+			resolution == DX12ShaderFixResolution::Ready) {
+			published = true;
+			target.previousReplacement = std::move(originalStages);
 			if (created) {
 				target.replacement = std::move(created);
 				target.replacementNoopGeneration = 0;
@@ -2319,8 +2292,14 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 			}
 		}
 		result = target.replacement;
+		if (!result && resolution == DX12ShaderFixResolution::RetryWithPrevious && target.previousReplacement == previous)
+			result = previous;
 	}
 	ReleaseSRWLockExclusive(&gModLock);
+	if (published && !warning.empty()) {
+		DX12_LOG("DX12ShaderFixFallback", "pso=%p,generation=%llu,message=%S", pipelineState, generation, warning.c_str());
+		DX12OverlayStatusState::SetWarning(warning.c_str());
+	}
 	return result;
 }
 
