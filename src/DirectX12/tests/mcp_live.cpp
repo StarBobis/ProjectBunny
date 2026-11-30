@@ -280,6 +280,7 @@ int main()
 	std::jthread semaphoreWaiter;
 	ComPtr<ID3D12DescriptorHeap> wakeDescriptors;
 	ComPtr<ID3D12DescriptorHeap> wakeVisibleDescriptors;
+	ComPtr<ID3D12Fence> wakeLateFence;
 	if (wakeTraceTest) {
 		wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 		wakeSemaphore = CreateSemaphoreW(nullptr, 0, 1, nullptr);
@@ -295,6 +296,7 @@ int main()
 				D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 			Require(device->CreateDescriptorHeap(&visible, IID_PPV_ARGS(&wakeVisibleDescriptors)), "mirror test descriptors");
 		}
+		Require(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&wakeLateFence)), "delayed wait fence");
 	}
 
 	for (UINT64 frame = 1; !Requested(L"stop"); ++frame) {
@@ -303,6 +305,12 @@ int main()
 		if (Requested(L"crash"))
 			RaiseException(0xe0421234, EXCEPTION_NONCONTINUABLE, 0, nullptr);
 		const auto index = swap->GetCurrentBackBufferIndex();
+		if (wakeTraceTest) {
+			Require(queue->Wait(fence.Get(), frame - 1), "wait for already completed test frame");
+			Require(queue->Wait(wakeLateFence.Get(), frame), "enqueue pending test wait");
+			Sleep(2);
+			Require(wakeLateFence->Signal(frame), "release pending test wait");
+		}
 		auto upload = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
 			D3D12_RESOURCE_FLAG_NONE, 2560);
 		if (wakeDescriptors) {

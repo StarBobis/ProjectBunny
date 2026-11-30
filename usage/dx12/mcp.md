@@ -116,6 +116,14 @@ TIMING 构建中，调用 `dx12_submit_wake_trace` 按 Windows 线程名采集�
 
 TIMING 版默认保留帧时间，显示性能 HUD 时会记录 API 明细。需要在 HUD 关闭时采集这些明细，可调用 `dx12_timing_background`，或在 `[System]` 下设置 `timing_background = 1`。
 
+## 读取 GPU 命令时间戳
+
+`dx12_gpu_timeline` 在指定的 1 至 4 次 Present 内，对 Direct、Compute 和支持时间戳的 Copy 队列插入标记。Draw、Dispatch、拷贝、清屏、屏障等条目保留命令列表、提交编号、参数和起止 GPU tick。使用队列频率计算区间长度，支持时可用校准后的 QPC 对齐 CPU 提交。队列批次保留原本的命令列表顺序。
+
+`waits` 开启时，`QueueWait` 也有独立的 GPU 时间戳区间。其参数包含 Fence 目标值、CPU 入队时观察到的已完成值和调用结果。标记本身会经过 GPU 调度。可结合 `dx12_submit_wake_trace` 中同地址、同值的 Signal，核对生产队列和提交时刻。
+
+用 `dx12_gpu_timeline_status` 等待 GPU 回读完成，再用 `dx12_gpu_timeline_events` 分页读取。屏障数组和 ExecuteIndirect 请求各自保留原有批次边界。渲染通道内、受谓词门控、受保护或捕获前录完的列表可能只有批次时间。查看未计时列表和跳过条目的计数。各队列可以重叠执行，逐命令区间可用于定位延迟，帧级 GPU Busy 和 GPU Wait 以 PresentMon 的口径单独报告。
+
 ## 启动、卡死和闪退日志
 
 先调用 `dx12_monitor_start`，也可在桥参数中加入 `--monitor-exe 游戏.exe --monitor-level debug`。支持 `warning`、`info` 和 `debug`。`debug` 最详细，请用 TIMING 构建采集渲染、同步和崩溃诊断。加载、帧进度、失败和保留的日志由独立共享内存提供，游戏停止 Present 或退出后仍可用 `dx12_monitor_poll` 分页读取。以返回的 `next_seq` 接着读，并查看 `transport_dropped` 与 `history_lost`。

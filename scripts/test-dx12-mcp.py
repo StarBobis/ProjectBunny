@@ -162,6 +162,29 @@ def run_submit_wake(client, target, work):
         require(call("submit_wake_status")["events"] == len(events), status)
         print(f"{object_type}: {len(waits)} waits, {len(signals)} matching signal calls, {len(events)} total events")
 
+    gpu_trace = call("gpu_timeline", frames=3, waits=True)
+    trace_id = gpu_trace["trace_id"]
+    done = until(lambda: call("gpu_timeline_status"), lambda s: s["state"] == "complete")
+    gpu = []
+    while len(gpu) < done["rows"]:
+        page = call("gpu_timeline_events", trace_id=trace_id, offset=len(gpu))
+        require(page["items"] and page["next_offset"] > len(gpu), page)
+        gpu.extend(page["items"])
+    names = {event["kind"] for event in gpu}
+    require({"ExecuteCommandLists", "QueueWait", "DrawInstanced", "Dispatch", "ResourceBarrier", "CopyBufferRegion"}
+            <= names, (done, names))
+    require(all(event["gpu_frequency"] > 0 and event["gpu_end_ticks"] >= event["gpu_begin_ticks"]
+                for event in gpu), (done, gpu[:5]))
+    require(any(event["kind"] == "QueueWait" and event["args"][0] <= event["args"][1]
+                for event in gpu), (done, gpu[:5]))
+    require(any(event["kind"] == "QueueWait" and event["args"][0] > event["args"][1]
+                for event in gpu), (done, gpu[:5]))
+    require(done["invalid_results"] == 0, done)
+    print(f"GPU timeline: {len(gpu)} timestamped rows, {done['packets']} queue packets, {len(names)} entry kinds")
+    for label, satisfied in (("ready", True), ("pending", False)):
+        values = [(e["gpu_end_ticks"] - e["gpu_begin_ticks"]) * 1000 / e["gpu_frequency"]
+                  for e in gpu if e["kind"] == "QueueWait" and (e["args"][1] >= e["args"][0]) == satisfied]
+        print(f"GPU {label} fence brackets: {len(values)}, max {max(values):.3f} ms")
 
 
 def run_hunting_hud_only(client, target):

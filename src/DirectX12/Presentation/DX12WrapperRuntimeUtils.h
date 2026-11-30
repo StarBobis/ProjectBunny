@@ -5,6 +5,7 @@
 #include "DXGIHookRuntime.h"
 #include "../ModRuntime/DX12CustomCompute.h"
 #include "../Runtime/DX12SubmitWakeTrace.h"
+#include "../Runtime/DX12GpuTimeline.h"
 
 // Frame-boundary breadcrumb DX12MarkStage is declared in Core/Diag/DX12Diag.h
 // (TIMING: real store; RELEASE: inline no-op).
@@ -1078,8 +1079,9 @@ public:
 		ID3D12Fence *unwrappedFence = UnwrapFence(fence);
 		DX12_DIAG_QPC(begin);
 		const auto wakeTrace = DX12SubmitWakeTrace::Begin();
-		HRESULT hr = original ? original(queue, unwrappedFence, value) :
-			queue->Wait(unwrappedFence, value);
+		const HRESULT hr = DX12GpuTimeline::Active.load(std::memory_order_relaxed)
+			? DX12GpuTimeline::Wait(queue, unwrappedFence, value, original)
+			: (original ? original(queue, unwrappedFence, value) : queue->Wait(unwrappedFence, value));
 		DX12SubmitWakeTrace::End(wakeTrace, DX12SubmitWakeTrace::Operation::QueueWait,
 			queue, static_cast<DWORD>(hr), unwrappedFence, value);
 		if (SUCCEEDED(hr) && DX12Mcp::Tracing.load(std::memory_order_relaxed))

@@ -189,6 +189,16 @@ class Dx12Bridge(bridge.Bridge):
                  lambda p, frames=30, stacks=True, samples=False: p.request("TRACE_ARM", frames, int(stacks), int(samples)),
                  {"frames": integer("Number of Presents to observe.", 1, 300), "stacks": BOOL, "samples": BOOL})
         self.add("resource_trace_status", "Read trace progress and dropped event count.", lambda p: p.request("TRACE_STATUS"))
+        self.add("gpu_timeline", "Record hardware GPU timestamps for command entries, queue packets and optional Fence waits.",
+                 lambda p, frames=2, waits=True: p.request("GPU_TIMELINE_ARM", frames, int(waits)),
+                 {"frames": integer("Presents to instrument.", 1, 4), "waits": BOOL})
+        self.add("gpu_timeline_status", "Read GPU timeline coverage and check whether timestamp readback finished.",
+                 lambda p: p.request("GPU_TIMELINE_STATUS"))
+        self.add("gpu_timeline_stop", "Stop instrumenting new work and preserve the GPU timeline.",
+                 lambda p: p.request("GPU_TIMELINE_STOP"))
+        self.add("gpu_timeline_events", "Page GPU command, queue packet and Fence wait intervals.",
+                 lambda p, trace_id, offset=0: p.request("GPU_TIMELINE_EVENTS", trace_id, offset),
+                 {"trace_id": trace_id, "offset": offset}, ("trace_id",))
         self.add("submit_wake_trace", "Trace one named CPU thread's waits, matching signal calls, and original D3D12 queue calls. TIMING builds only.",
                  lambda p, thread="SRPSubmitThread", duration_ms=4000, cpu_stages=False, descriptor_details=False, worker="":
                      p.request("SUBMIT_WAKE_ARM", thread, duration_ms,

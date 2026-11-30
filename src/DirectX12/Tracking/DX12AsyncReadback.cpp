@@ -3,6 +3,7 @@
 #include "Runtime/DX12Mcp.h"
 #include "Runtime/DX12McpReadback.h"
 #include "Runtime/DX12SubmitWakeTrace.h"
+#include "Runtime/DX12GpuTimeline.h"
 #include "DX12Core.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
@@ -628,6 +629,7 @@ bool DX12Mcp::RecordLiveCopy(ID3D12GraphicsCommandList *list, const LiveSource &
 void DX12ReadbackForgetRecording(ID3D12CommandList *list)
 {
 	DX12Mcp::ForgetList(list);
+	DX12GpuTimeline::Forget(list);
 	if (!recordingCount.load(std::memory_order_acquire))
 		return;
 	std::shared_ptr<Recording> retired;
@@ -647,7 +649,11 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 {
 	const auto submit = [&] {
 		const auto ticket = DX12SubmitWakeTrace::Begin();
-		execute(queue, count, lists);
+		if (DX12GpuTimeline::Active.load(std::memory_order_relaxed) ||
+				DX12GpuTimeline::TaggedLists.load(std::memory_order_relaxed))
+			DX12GpuTimeline::Execute(queue, count, lists, execute);
+		else
+			execute(queue, count, lists);
 		DX12SubmitWakeTrace::End(ticket, DX12SubmitWakeTrace::Operation::Submit, queue, 0, nullptr, count);
 	};
 	DX12Mcp::Submit(queue, count, lists);

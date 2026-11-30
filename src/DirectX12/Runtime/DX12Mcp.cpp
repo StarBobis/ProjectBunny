@@ -2,6 +2,7 @@
 #include "Runtime/DX12Mcp.h"
 #include "Runtime/DX12McpReadback.h"
 #include "Runtime/DX12SubmitWakeTrace.h"
+#include "Runtime/DX12GpuTimeline.h"
 
 #include <sddl.h>
 #include <charconv>
@@ -326,6 +327,15 @@ std::string Dispatch(std::string_view request)
 		return DX12SubmitWakeTrace::Read(argument, offset);
 	if (command == "SUBMIT_WORKER_SAMPLES" && fields.size() == 3 && unsignedArg(1, argument) && unsignedArg(2, offset))
 		return DX12SubmitWakeTrace::ReadWorkerSamples(argument, offset);
+	if (command == "GPU_TIMELINE_ARM" && fields.size() == 3 && unsignedArg(1, argument) &&
+		unsignedArg(2, flag) && flag <= 1)
+		return DX12GpuTimeline::Arm(argument, flag != 0);
+	if (command == "GPU_TIMELINE_STATUS" && fields.size() == 1)
+		return DX12GpuTimeline::Status();
+	if (command == "GPU_TIMELINE_STOP" && fields.size() == 1)
+		return DX12GpuTimeline::Status(true);
+	if (command == "GPU_TIMELINE_EVENTS" && fields.size() == 3 && unsignedArg(1, argument) && unsignedArg(2, offset))
+		return DX12GpuTimeline::Read(argument, offset);
 	return Error("Unknown command or invalid arguments.");
 }
 
@@ -404,6 +414,7 @@ void Configure(bool active, unsigned startupTraceFrames)
 void Close()
 {
 	enabled.store(false, std::memory_order_release);
+	DX12GpuTimeline::Active.store(0, std::memory_order_release);
 	if (pipeLock.try_lock()) {
 		CloseLocked();
 		pipeLock.unlock();
@@ -423,6 +434,7 @@ void ServicePresent()
 	if (!lock)
 		return;
 	TickTrace();
+	DX12GpuTimeline::Tick();
 	LivePresent();
 	const auto now = GetTickCount64();
 	if (pipe == INVALID_HANDLE_VALUE) {

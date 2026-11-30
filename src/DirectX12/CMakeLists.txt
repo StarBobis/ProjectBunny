@@ -36,6 +36,7 @@ add_library(DirectX12 SHARED
     Runtime/DX12Mcp.h
     Runtime/DX12Mcp.cpp
     Runtime/DX12McpTrace.cpp
+    Runtime/DX12GpuTimeline.cpp
     Runtime/DX12McpReadback.h
     Runtime/DX12McpReadback.cpp
     ${CMAKE_SOURCE_DIR}/src/DirectX11/DHash64Gpu.cpp
