@@ -910,9 +910,11 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				// Wrapper mode hands the game wrapped child objects; the
 				// skip-all fast path must still unwrap them before the
 				// original call, or D3D12Core receives our proxy pointer.
-				mOrigSetPipelineState(
-					mCommandList,
-					DX12WrapperRuntimeUtils::UnwrapPipelineState(pPipelineState));
+				auto *gamePipeline = DX12WrapperRuntimeUtils::UnwrapPipelineState(pPipelineState);
+				mRuntimeState.boundGamePipeline = gamePipeline;
+				mRuntimeState.boundExplicitStages = 0;
+				mRuntimeState.pipelineBindingGeneration = 0;
+				mOrigSetPipelineState(mCommandList, gamePipeline);
 				return;
 			}
 			DX12WrapperRuntimeUtils::SetPipelineState(

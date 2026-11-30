@@ -244,6 +244,7 @@ ID3D12PipelineState *DX12CommandListStateCapture::PipelineState(
 		DX12HuntObservePipelineState(pipelineState);
 	if (runtimeState) {
 		runtimeState->pipelineBindingGeneration = tracking.trackPsoState && !retryBinding ? generation : 0;
+		runtimeState->boundGamePipeline = pipelineState;
 		runtimeState->boundReplacement = std::move(replacement);
 		runtimeState->boundExplicitStages = explicitStages;
 	}

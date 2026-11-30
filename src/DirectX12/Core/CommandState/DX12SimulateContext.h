@@ -372,6 +372,8 @@ public:
 	// Replacement PSO cache. First use may query global records; repeated use is direct.
 	UINT64 pipelineBindingGeneration = 0;
 	UINT64 pipelineRetirementVersion = 0;
+	// The game PSO installed on this recording even when draw-plan tracking is idle.
+	ID3D12PipelineState *boundGamePipeline = nullptr;
 	std::shared_ptr<const DX12BinaryPipeline> boundReplacement;
 	unsigned boundExplicitStages = 0;
 	ID3D12CommandAllocator *recordingAllocator = nullptr;

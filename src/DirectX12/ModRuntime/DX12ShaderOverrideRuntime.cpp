@@ -276,6 +276,78 @@ Bunny::ShaderOverrideConfig MakeShaderOverrideFromRegex(
 }
 
 
+static bool MatchesShaderRegexLocked(const Bunny::ShaderRegexConfig &group, UINT64 hash, const std::string &model)
+{
+	return !group.excludedHashes.contains(hash) && ShaderModelMatchesRegex(group, model) &&
+		(!group.pattern || DX12ShaderRegexMatchedLocked(hash, group.pattern.get()));
+}
+
+static float StageFilterValueLocked(UINT64 hash, const std::string &model, bool explicitFile)
+{
+	const auto direct = gShaderOverrides.find(hash);
+	bool matched = direct != gShaderOverrides.end();
+	float index = matched ? direct->second.filterIndex : migoto::UnsetShaderFilterIndex;
+	if (!explicitFile && index == migoto::UnsetShaderFilterIndex) {
+		for (const auto &[name, group] : gShaderRegexes) {
+			if (group.filterIndex == migoto::UnsetShaderFilterIndex &&
+				!ShaderRegexHasExecutableCommands(group, !gTextureOverrides.empty()))
+				continue;
+			if (!MatchesShaderRegexLocked(group, hash, model))
+				continue;
+			matched = true;
+			migoto::LinkShaderFilterIndex(index, group.filterIndex);
+			if (index != migoto::UnsetShaderFilterIndex)
+				break;
+		}
+	}
+	return matched ? migoto::MatchedShaderFilterValue(index) : 0.0f;
+}
+
+struct DX12ShaderFilterSnapshot {
+	ID3D12PipelineState *pipeline = nullptr;
+	UINT64 generation = 0;
+	UINT64 retirement = 0;
+	unsigned explicitStages = 0;
+	std::array<float, migoto::ShaderFilterStages.size()> values{};
+};
+
+// Evaluate only when a command actually reads a shader operand. Capture all
+// stages together so a partner query uses the same PSO, file sources and rules.
+float DX12ReadBoundShaderFilter(ID3D12GraphicsCommandList *commandList, size_t stage)
+{
+	const auto *state = commandList ? DX12CommandListRuntime::GetStatePtrFast(commandList) : nullptr;
+	if (!state || !state->boundGamePipeline || stage >= migoto::ShaderFilterStages.size())
+		return -0.0f;
+	auto *pipeline = state->boundGamePipeline;
+	const auto explicitStages = state->boundExplicitStages;
+	const auto retirement = DX12PipelineRetirementVersion();
+	static thread_local std::array<DX12ShaderFilterSnapshot, 32> cache{};
+	auto &entry = cache[((reinterpret_cast<uintptr_t>(pipeline) >> 4) ^ explicitStages) % cache.size()];
+	if (entry.pipeline == pipeline && entry.generation == DX12ModGetReloadGenerationFast() &&
+		entry.retirement == retirement && entry.explicitStages == explicitStages)
+		return entry.values[stage];
+
+	DX12AcquireShaderOverrideMatchLock(pipeline, true);
+	entry.pipeline = pipeline;
+	entry.generation = gReloadGeneration;
+	entry.retirement = retirement;
+	entry.explicitStages = explicitStages;
+	entry.values.fill(-0.0f);
+	DX12PsoShaderInfo info;
+	if (DX12GetPipelineStateShaderInfo(pipeline, &info)) {
+		const auto set = [&](size_t i, UINT64 hash, const std::string &model) {
+			entry.values[i] = StageFilterValueLocked(hash, model, (explicitStages & (1u << i)) != 0);
+		};
+		info.VisitGraphicsStages([&](migoto::GraphicsShaderStage shader, const char *, UINT64 hash, const std::string &model) {
+			set(static_cast<size_t>(shader), hash, model);
+		});
+		if (info.hasCS)
+			set(DX12ShaderFixIndex::compute, info.cs, info.csModel);
+	}
+	ReleaseSRWLockExclusive(&gModLock);
+	return entry.values[stage];
+}
+
 void AppendShaderRegexForShaderLocked(
 	uint64_t hash,
 	const std::string &shaderModel,
@@ -287,9 +359,7 @@ void AppendShaderRegexForShaderLocked(
 
 	for (const auto &item : gShaderRegexes) {
 		const Bunny::ShaderRegexConfig &regex = item.second;
-		if (regex.excludedHashes.contains(hash))
-			continue;
-		if (!ShaderModelMatchesRegex(regex, shaderModel) || (regex.pattern && !DX12ShaderRegexMatchedLocked(hash, regex.pattern.get())))
+		if (!MatchesShaderRegexLocked(regex, hash, shaderModel))
 			continue;
 		if (!seen->insert(regex.section).second)
 			continue;

@@ -153,10 +153,10 @@ bool DX12ShaderRegexMatchedLocked(uint64_t hash, const migoto::ShaderRegexCode *
 
 // Returns holding gModLock exclusively, with the shader matches ready for the
 // same configuration that the caller will use to build its PSO plan.
-void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState)
+void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState, bool needFilterValues)
 {
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	while (hasPatches || (hasPatterns && DX12ModHasActiveShaderOverrides())) {
+	while (hasPatches || (hasPatterns && (needFilterValues || DX12ModHasActiveShaderOverrides()))) {
 		DX12PsoShaderInfo info;
 		if (!DX12GetPipelineStateShaderInfo(pipelineState, &info))
 			return;

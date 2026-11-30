@@ -21,6 +21,7 @@
 
 #include "MigotoIniCommandListUtils.hpp"
 #include "IniExpressionNumbers.h"
+#include "ShaderFilter.h"
 #include "IniSavedSettings.h"
 #include "IniBitwise.h"
 #include "IniLogicalPlan.h"
@@ -113,6 +114,7 @@ public:
 		std::optional<unsigned> huntingMode;
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
+		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
 		void *pixelSrvContext = nullptr;
 		const float *localIniParams = nullptr;
@@ -607,6 +609,8 @@ public:
 		{
 			const auto name = MigotoIniCommandListUtils::ToLower(raw);
 			if (name.front() == L'$') {
+				if (const auto *globals = context.initializing)
+					return FindGlobal(*globals, name, context.iniNamespace) != globals->values.end();
 				std::lock_guard lock(VariableStore::globalsMutex);
 				const auto &globals = VariableStore::current;
 				return FindGlobal(globals, name, context.iniNamespace) != globals.values.end();
@@ -661,9 +665,10 @@ public:
 	}
 
 	static std::optional<float> ReadStaticIniExpression(const std::wstring &text, std::wstring_view iniNamespace = {},
-		std::optional<unsigned> huntingMode = {})
+		std::optional<unsigned> huntingMode = {}, GlobalVariables *declarations = nullptr)
 	{
 		ExpressionContext context;
+		context.initializing = declarations;
 		context.requireDeclaredVariables = true;
 		context.iniEvaluation = IniEvaluation::Setting;
 		context.huntingMode = huntingMode;
@@ -754,6 +759,7 @@ public:
 		GlobalVariables *initializing = nullptr;
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
+		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
 		void *pixelSrvContext = nullptr;
 		float *localIniParams = nullptr;
@@ -788,6 +794,7 @@ public:
 			context.huntingMode = huntingMode;
 			context.resourceContext = resourceContext;
 			context.resourceSize = resourceSize;
+			context.shaderFilter = shaderFilter;
 			context.pixelSrvProperty = pixelSrvProperty;
 			context.pixelSrvContext = pixelSrvContext;
 			context.localIniParams = localIniParams;
@@ -1041,6 +1048,8 @@ public:
 			}
 		}
 		if (!normalized.empty() && normalized.front() != L'$') {
+			if (const auto stage = migoto::ShaderFilterStage(normalized); stage != std::wstring_view::npos)
+				return context.shaderFilter ? context.shaderFilter(context.resourceContext, stage) : 0.0f;
 			static constexpr DrawCallParameters noCall{};
 			const auto &call = context.call ? *context.call : noCall;
 			if (normalized == L"draw_type") return static_cast<float>(call.type);

@@ -492,6 +492,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 		state->computeRootConstants[root].maxSet = 0;
 	}
 	state->boundReplacement.reset();
+	state->boundGamePipeline = nullptr;
 	state->boundExplicitStages = 0;
 	state->resolvedDraw.boundDrawResult.valid = false;
 	state->pipelineBindingGeneration = 0;

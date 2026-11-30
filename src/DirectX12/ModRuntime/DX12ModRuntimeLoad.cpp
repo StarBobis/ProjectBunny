@@ -825,24 +825,23 @@ bool ShaderRegexesHaveTextureOverrideTrigger(
 }
 
 
+bool ShaderRegexHasExecutableCommands(const Bunny::ShaderRegexConfig &group, bool hasTextureOverrides)
+{
+	if (group.handlingSkip || !group.commandLists.pre.empty() ||
+		!group.commandLists.main.empty() || !group.commandLists.post.empty())
+		return true;
+	// A lone CheckTextureOverride has no target until a reload adds texture overrides.
+	return std::any_of(group.actions.begin(), group.actions.end(), [hasTextureOverrides](const auto &action) {
+		return hasTextureOverrides || action.kind != Bunny::CommandListActionKind::CheckTextureOverride;
+	});
+}
+
 bool ShaderRegexesHaveExecutableGroup(
 	const Bunny::ShaderRegexMap &shaderRegexes, bool hasTextureOverrides)
 {
-	for (const auto &item : shaderRegexes) {
-		const auto &group = item.second;
-		if (group.handlingSkip || !group.commandLists.pre.empty() ||
-			!group.commandLists.main.empty() || !group.commandLists.post.empty())
-			return true;
-		// A lone CheckTextureOverride has no target until a reload adds
-		// texture overrides. Preserve other actions and linked commands.
-		if (std::any_of(group.actions.begin(), group.actions.end(),
-				[hasTextureOverrides](const Bunny::CommandListAction &action) {
-					return hasTextureOverrides ||
-						action.kind != Bunny::CommandListActionKind::CheckTextureOverride;
-				}))
-			return true;
-	}
-	return false;
+	return std::any_of(shaderRegexes.begin(), shaderRegexes.end(), [hasTextureOverrides](const auto &entry) {
+		return ShaderRegexHasExecutableCommands(entry.second, hasTextureOverrides);
+	});
 }
 
 
@@ -1420,8 +1419,6 @@ bool DX12ModRuntimeLoad(
 	huntingKeys.ReadHuntingSettings(iniLoad.document, iniLoad.warnings);
 	const auto configuredHunting = huntingKeys.configuredMode;
 	const bool hasIniErrors = !iniLoad.errors.empty();
-	Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides);
-	Bunny::MigotoShaderRegexParser::ParseSections(iniLoad.document, &shaderRegexes, iniLoad.warnings);
 	Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides);
 	const bool nativePaletteTracking = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
 		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
@@ -1431,10 +1428,21 @@ bool DX12ModRuntimeLoad(
 	});
 	Bunny::MigotoResourceParser::ParseSections(iniLoad.document, &resources);
 	Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists);
-	const auto settings = runConstants ? Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
-		confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
-		confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe,
-		migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()))) : Vm::SettingsLoadResult{};
+	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
+	auto parseShaderSections = [&](Vm::GlobalVariables &declarations) {
+		const Bunny::ShaderFilterParseContext context{huntingMode, &declarations};
+		Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides, &iniLoad.warnings, context);
+		Bunny::MigotoShaderRegexParser::ParseSections(iniLoad.document, &shaderRegexes, iniLoad.warnings, context);
+	};
+	Vm::SettingsLoadResult settings{};
+	if (runConstants) {
+		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
+			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
+			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseShaderSections);
+	} else {
+		Vm::GlobalVariables empty;
+		parseShaderSections(empty);
+	}
 	if (settings.status != Vm::SettingsPublishStatus::Applied) {
 		if (statusMessage) {
 			if (settings.status == Vm::SettingsPublishStatus::WipeFailed)

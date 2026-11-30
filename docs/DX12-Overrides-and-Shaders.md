@@ -380,7 +380,7 @@ DX12 侧与本文相关的拦截点（`src/DirectX12/Hooks/DX12HookRegistry.h:14
 
 绑定已有记录的游戏 PSO 时，`DX12ModGetReplacementPipelineState` 先检查当前配置代际的缓存。需要创建管线时，它保存游戏描述符、设备和根签名的快照，在 Mod 锁外选择各阶段的字节码，再交给 `DX12CreateShaderFixPipeline` 验证。成功发布前再检查一次配置代际。
 
-每个阶段先选有效的显式 ShaderFixes。驱动拒绝新文件时，在同一游戏管线上优先保留兼容的显式文件，再尝试本次配置生成的 ShaderRegex 字节码，最后回退到游戏阶段。相邻阶段可以一起参与链接。日志和屏幕警告会标出回退阶段的哈希和最终来源。 图形绘制只在本次绑定未采用显式文件的阶段链接 ShaderRegex 命令，按原始哈希指定的 ShaderOverride 继续执行。同一条游戏管线可在不同的命令列表上保有各自的绑定结果。
+每个阶段先选有效的显式 ShaderFixes。驱动拒绝新文件时，在同一游戏管线上优先保留兼容的显式文件，再尝试本次配置生成的 ShaderRegex 字节码，最后回退到游戏阶段。相邻阶段可以一起参与链接。日志和屏幕警告会标出回退阶段的哈希和最终来源。 图形绘制只在本次绑定未采用显式文件的阶段链接 ShaderRegex 命令，按原始哈希指定的 ShaderOverride 继续执行。同一条游戏管线可在不同的命令列表上保有各自的绑定结果。 `filter_index` 使用同样的阶段来源，命令列表可用 `vs`、`hs`、`ds`、`gs`、`ps`、`cs` 查询伙伴着色器。显式 ShaderOverride 的索引优先，首个有效的正则索引可填补未配置的阶段值。
 
 ### 5.4 缓存与失效
 
@@ -444,7 +444,7 @@ run = CommandListPixel
 | --- | --- |
 | `.InsertDeclarations` | Pattern 命中后按原顺序插入声明，完全相同的行保留一份。 |
 | `temps` | 检查与命名捕获的冲突。替换成功后按名称顺序分配临时寄存器，并更新或插入 `dcl_temps`。 |
-| `filter_index` | 待实现。 |
+| `filter_index` | 可从当前绑定的着色器阶段读取，支持带 Pattern 的组和仅按模型筛选的组。 |
 
 ---
 
@@ -580,7 +580,7 @@ ps = draw_ps.hlsl
 | `[ShaderRegex] .Pattern.Replace` | DXBC 图形与计算着色器 | PCRE2 首次替换、捕获引用、换行、空替换与 F10 重载。 |
 | `[ShaderRegex] .InsertDeclarations` | 支持 DXBC | 命中 Pattern 后插入声明。 |
 | `[ShaderRegex] temps` | 支持 DXBC | 申请命名临时寄存器，检查总数上限 4096。 |
-| `[ShaderRegex] filter_index` | 待实现 | |
+| `[ShaderRegex] filter_index` | 支持 | 显式覆盖索引优先；正则索引只在匹配且未采用显式文件的阶段生效。 |
 | `[CustomShader]` 只给 `vs` 或只给 `ps` | 不支持 | 阶段不全会导致 `EnsurePipeline` 返回 `nullptr`。 |
 | `[CustomShader]` 的 `cs =` | 解析但未接入 | 图形 PSO 路径只用 VS/PS。 |
 | `[CustomShader]` 的 `depth` / `stencil` / 采样器 / `blend1`… | 只记录不生效 | 见 8.4。 |

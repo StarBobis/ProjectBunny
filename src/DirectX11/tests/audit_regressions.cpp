@@ -595,6 +595,14 @@ void test_constants_abort()
             require_batch(value == sample.expected[i], "native Constants phases, nested abort and saved assignment");
         }
     }
+    config.load("global $bias=-4\n$bias=20\n"
+        "[ShaderOverrideAuditFilter]\nhash=123456789abcdef0\nfilter_index=$bias-2.25\n"
+        "[ShaderRegexAuditFilter]\nshader_model=ps_5_0\nfilter_index=$bias+3.5\n", 0, true);
+    device.wrapper->InitIniParams();
+    require_batch(command_list_globals.at(L"$bias").fval == 20 &&
+        G->mShaderOverrideMap.at(0x123456789abcdef0ULL).filter_index == -6.25f &&
+        shader_regex_groups.at(L"ShaderRegexAuditFilter").filter_index == -0.5f,
+        "shader settings use declaration values before Constants commands change the global");
 }
 #include "key_cycle_audit.inl"
 #include "preset_trigger_state_audit.inl"

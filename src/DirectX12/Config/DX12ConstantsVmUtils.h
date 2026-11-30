@@ -4,6 +4,8 @@
 
 #include "MigotoCommandVmUtils.hpp"
 
+#include <functional>
+
 // [Constants] replay and the persist registry that backs d3dx_user.ini.
 //
 // Compile the merged INI and initialize a private variable store before
@@ -28,14 +30,16 @@ public:
 
 	static Vm::SettingsLoadResult Initialize(const IniDocument &ini, const std::wstring &userConfigPath,
 		const IniDocument *reloadConfig, const Vm::SettingsReloadSnapshot &reload, Vm::ShortcutPermission shortcuts,
-		Vm::UnknownSettingsPolicy policy, std::optional<unsigned> huntingMode = {})
+		Vm::UnknownSettingsPolicy policy, std::optional<unsigned> huntingMode = {},
+		const std::function<void(Vm::GlobalVariables &)> &onDeclarations = {})
 	{
 		Vm::GlobalVariables globals;
 		globals.shortcuts = shortcuts;
 		globals.savePath = userConfigPath;
 		globals.saveOwner = migoto::NormalizePersistentConfigPath(userConfigPath);
 		auto lists = CompileCpuCommandLists(ini, {L"constants"});
-		if (const auto root = lists.find(L"constants"); root != lists.end()) {
+		const auto root = lists.find(L"constants");
+		if (root != lists.end()) {
 			for (auto &[name, body] : lists) {
 				body.vm.initializing = &globals;
 				body.vm.huntingMode = huntingMode;
@@ -51,6 +55,12 @@ public:
 				return true;
 			});
 			PruneEmptyCpuBranches(constants.pre);
+		}
+		// DX11 evaluates shader settings after declarations but before InitIniParams.
+		if (onDeclarations)
+			onDeclarations(globals);
+		if (root != lists.end()) {
+			auto &constants = root->second;
 			std::wstring_view previousNamespace;
 			bool userConfig = false;
 			auto fromUserConfig = [&](const CommandListAction &action) {

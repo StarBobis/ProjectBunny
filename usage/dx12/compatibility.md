@@ -16,6 +16,7 @@
 | ShaderRegex Pattern.Replace | DXBC 图形与计算着色器可用，支持捕获引用和 F10 重载 |
 | ShaderRegex InsertDeclarations 与 temps | DXBC SM4／SM5 支持逐行插入声明和分配临时寄存器 |
 | 显式 ShaderFixes 与 ShaderRegex 绘制命令 | 按实际绑定的着色器阶段决定优先级，支持 F10 和历史文件回退 |
+| 着色器 `filter_index` | 可从命令列表读取六个阶段的索引，支持 ShaderOverride 和 ShaderRegex |
 | ShaderRegex DXIL 指令匹配 | 待实现 |
 | Pool、Region、动态槽与槽范围 | 不支持 DX11 扩展语法 |
 | `@/#/->`、资源 getter、dHash | 不支持 DX11 表达式接口 |

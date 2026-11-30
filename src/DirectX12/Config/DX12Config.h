@@ -1265,6 +1265,37 @@ inline void MigotoCommandListParser::ParseSections(const IniDocument &ini, Comma
 
 
 
+inline void UpdateCommandBranchDepth(const CommandListAction &action, int &depth)
+{
+	if (action.kind != CommandListActionKind::ControlFlow)
+		return;
+	const auto line = IniDocumentText::Trim(action.key);
+	if (line.rfind(L"if ", 0) == 0)
+		++depth;
+	else if (line == L"endif" && depth > 0)
+		--depth;
+}
+
+struct ShaderFilterParseContext
+{
+	std::optional<unsigned> huntingMode;
+	MigotoCommandVmUtils::GlobalVariables *declarations = nullptr;
+};
+
+inline float ReadShaderFilterIndex(const IniEntry &entry, std::vector<std::wstring> *warnings,
+	const ShaderFilterParseContext &context)
+{
+	const auto text = IniDocumentText::Trim(entry.value);
+	float value;
+	if (migoto::ReadIniFloatLiteral(text.c_str(), value))
+		return value;
+	if (const auto expression = MigotoCommandVmUtils::ReadStaticIniExpression(text, entry.iniNamespace, context.huntingMode, context.declarations))
+		return *expression;
+	if (warnings)
+		warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) + L" invalid filter_index=" + text);
+	return migoto::UnsetShaderFilterIndex;
+}
+
 class ShaderOverrideConfig
 {
 public:
@@ -1275,6 +1306,7 @@ public:
 	std::wstring iniNamespace;
 	uint64_t hash = 0;
 	std::string model;
+	float filterIndex = migoto::UnsetShaderFilterIndex;
 	bool handlingSkip = false;
 	CommandListLinks commandLists;
 	std::vector<CommandListAction> actions;
@@ -1287,7 +1319,8 @@ class MigotoShaderOverrideParser
 public:
 	static bool ParseHash(const std::wstring &text, uint64_t *value);
 	static void ParseSections(
-		const IniDocument &ini, ShaderOverrideMap *shaderOverrides);
+		const IniDocument &ini, ShaderOverrideMap *shaderOverrides, std::vector<std::wstring> *warnings = nullptr,
+		const ShaderFilterParseContext &context = {});
 };
 
 
@@ -1334,7 +1367,8 @@ inline bool MigotoShaderOverrideParser::ParseHash(const std::wstring &text, uint
 }
 
 inline void MigotoShaderOverrideParser::ParseSections(
-	const IniDocument &ini, ShaderOverrideMap *shaderOverrides)
+	const IniDocument &ini, ShaderOverrideMap *shaderOverrides, std::vector<std::wstring> *warnings,
+	const ShaderFilterParseContext &context)
 {
 	if (!shaderOverrides)
 		return;
@@ -1351,11 +1385,14 @@ inline void MigotoShaderOverrideParser::ParseSections(
 		config.sourceDir = section.sourceDir;
 		config.iniNamespace = section.iniNamespace;
 		bool hasHash = false;
+		bool readFilterIndex = false;
+		int branchDepth = 0;
 
 			for (const IniEntry &entry : section.entries) {
 				CommandListAction rawAction;
 				if (MigotoCommandListParser::ParseActionFromRawLine(entry.rawLine, &rawAction) &&
 					(!entry.hasEquals || rawAction.kind == CommandListActionKind::ControlFlow)) {
+					UpdateCommandBranchDepth(rawAction, branchDepth);
 					MigotoCommandListParser::ResolveActionReferences(&rawAction, entry.iniNamespace);
 					config.actions.push_back(rawAction);
 					continue;
@@ -1374,6 +1411,13 @@ inline void MigotoShaderOverrideParser::ParseSections(
 				continue;
 			}
 
+			if (key == L"filter_index") {
+				if (!readFilterIndex)
+					config.filterIndex = ReadShaderFilterIndex(entry, warnings, context);
+				readFilterIndex = true;
+				continue;
+			}
+
 			if (key == L"model") {
 				const auto value = IniDocumentText::Trim(entry.value);
 				config.model.clear();
@@ -1385,7 +1429,7 @@ inline void MigotoShaderOverrideParser::ParseSections(
 			if (key == L"handling") {
 				std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				if (value == L"skip") {
-					config.handlingSkip = true;
+					config.handlingSkip |= branchDepth == 0;
 					CommandListAction action;
 					if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action)) {
 						MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
@@ -1754,16 +1798,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				CommandListAction rawAction;
 				if (MigotoCommandListParser::ParseActionFromRawLine(entry.rawLine, &rawAction) &&
 					(!entry.hasEquals || rawAction.kind == CommandListActionKind::ControlFlow)) {
-					if (rawAction.kind == CommandListActionKind::ControlFlow) {
-						// rawAction.key is already lower-cased by
-						// ParseActionFromRawLine, matching the VM's
-						// ApplyControlFlow view of the same line.
-						const std::wstring line = IniDocumentText::Trim(rawAction.key);
-						if (line.rfind(L"if ", 0) == 0)
-							++branchDepth;
-						else if (line == L"endif" && branchDepth > 0)
-							--branchDepth;
-					}
+					UpdateCommandBranchDepth(rawAction, branchDepth);
 					MigotoCommandListParser::ResolveActionReferences(&rawAction, entry.iniNamespace);
 					config.actions.push_back(rawAction);
 					continue;
@@ -2188,6 +2223,7 @@ public:
 	std::set<uint64_t> excludedHashes;
 	CommandListLinks commandLists;
 	std::vector<CommandListAction> actions;
+	float filterIndex = migoto::UnsetShaderFilterIndex;
 	bool handlingSkip = false;
 	std::shared_ptr<const migoto::ShaderRegexCode> pattern;
 	std::shared_ptr<const ShaderRegexEdits> edits;
@@ -2199,7 +2235,8 @@ class MigotoShaderRegexParser
 {
 public:
 	static void ParseSections(
-		const IniDocument &ini, ShaderRegexMap *shaderRegexes, std::vector<std::wstring> &warnings);
+		const IniDocument &ini, ShaderRegexMap *shaderRegexes, std::vector<std::wstring> &warnings,
+		const ShaderFilterParseContext &context = {});
 };
 
 
@@ -2268,7 +2305,8 @@ static void AppendShaderModels(
 };
 
 inline void MigotoShaderRegexParser::ParseSections(
-	const IniDocument &ini, ShaderRegexMap *shaderRegexes, std::vector<std::wstring> &warnings)
+	const IniDocument &ini, ShaderRegexMap *shaderRegexes, std::vector<std::wstring> &warnings,
+	const ShaderFilterParseContext &context)
 {
 	if (!shaderRegexes)
 		return;
@@ -2333,10 +2371,13 @@ inline void MigotoShaderRegexParser::ParseSections(
 		config.sourceDir = section.sourceDir;
 		config.iniNamespace = section.iniNamespace;
 		bool readTemps = false;
+		bool readFilterIndex = false;
+		int branchDepth = 0;
 		for (const IniEntry &entry : section.entries) {
 			CommandListAction rawAction;
 			if (MigotoCommandListParser::ParseActionFromRawLine(entry.rawLine, &rawAction) &&
 				(!entry.hasEquals || rawAction.kind == CommandListActionKind::ControlFlow)) {
+				UpdateCommandBranchDepth(rawAction, branchDepth);
 				MigotoCommandListParser::ResolveActionReferences(&rawAction, entry.iniNamespace);
 				config.actions.push_back(rawAction);
 				continue;
@@ -2369,13 +2410,17 @@ inline void MigotoShaderRegexParser::ParseSections(
 				}
 				continue;
 			}
-			if (key == L"filter_index")
+			if (key == L"filter_index") {
+				if (!readFilterIndex)
+					config.filterIndex = ReadShaderFilterIndex(entry, &warnings, context);
+				readFilterIndex = true;
 				continue;
+			}
 
 			if (key == L"handling") {
 				std::wstring handling = IniDocumentText::ToLower(IniDocumentText::Trim(value));
 				if (handling == L"skip") {
-					config.handlingSkip = true;
+					config.handlingSkip |= branchDepth == 0;
 					CommandListAction action;
 					if (MigotoCommandListParser::ParseActionFromEntry(key, handling, &action)) {
 						MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);

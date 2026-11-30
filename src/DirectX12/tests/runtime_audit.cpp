@@ -3778,7 +3778,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 143;
+	constexpr UINT width = 151;
 	constexpr UINT readbackPitch = (width * sizeof(UINT) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
 		/ D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 	tex.Width = width;
@@ -3959,10 +3959,14 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		for (size_t i = 0; i < stages.size(); ++i) {
 			body << "\n[ShaderOverridePatch" << stages[i].stage << "]\nhash=" << std::hex << stages[i].hash << "\n";
 			body << "$stage_order = $stage_order * 10 + " << (i+1) << "\n";
+			if (i < 2)
+				body << "filter_index=" << (i + 4) << ".25\n";
+			else
+				body << "$patch_indices = hs == 4.25 && ds == 5.25\n$geometry_index=gs\n";
 			if (static_cast<int>(i) == skipped)
 				body << "handling=skip\n";
 		}
-		body << "\n[ShaderRegexPatchGeometry]\nshader_model=gs_5_0\nrun=CommandListGeometryModel\n"
+		body << "\n[ShaderRegexPatchGeometry]\nshader_model=gs_5_0\nfilter_index=-9.5\nrun=CommandListGeometryModel\n"
 			"[CommandListGeometryModel]\n$matched_geometry_model = $matched_geometry_model + 1\n";
 		load(body.str().c_str());
 	};
@@ -3980,6 +3984,9 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		MigotoCommandVmUtils::SetGlobal(L"$matched_geometry_model", 0);
 		drawPatch(27+i);
 		const bool explicitGeometry = (masks[i] & 4) != 0;
+		Require(MigotoCommandVmUtils::State{}.Evaluate(L"$patch_indices") == 1 &&
+			MigotoCommandVmUtils::State{}.Evaluate(L"$geometry_index") == (explicitGeometry ? 1.0 : -9.5),
+			"HS, DS and GS can be queried from the same patch draw");
 		Require(MigotoCommandVmUtils::LookupVariable({}, L"$matched_geometry_model") == (explicitGeometry ? 0 : 1),
 			"model-only GS command follows the accepted geometry file independently of HS and DS");
 		Require(MigotoCommandVmUtils::LookupVariable({}, L"$stage_order") == 123,
@@ -4413,8 +4420,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	std::ostringstream stageRules;
 	stageRules << "[Constants]\nglobal $by_hash=0\nglobal $by_ps=0\nglobal $shared=0\n"
 		"[ShaderOverrideExact]\nhash=" << std::hex << shaders.ps << "\nrun=CommandListHash\n"
-		"[CommandListHash]\n$by_hash=$by_hash+1\n"
-		"[ShaderRegexPixel]\nshader_model=ps_5_0\nrun=CommandListPixel\n[ShaderRegexPixel.Pattern]\n" << vertexColor <<
+		"[CommandListHash]\n$by_hash=$by_hash+1\n$ps_index=ps\n$vs_index=vs\n$cs_missing=cs === -0.0\n"
+		"[ShaderRegexPixel]\nshader_model=ps_5_0\nfilter_index=-3.5\nrun=CommandListPixel\n[ShaderRegexPixel.Pattern]\n" << vertexColor <<
 		"\n[CommandListPixel]\n$by_ps=$by_ps+1\n"
 		"[ShaderRegexShared]\nshader_model=vs_5_0 ps_5_0\nrun=CommandListShared\n"
 		"[CommandListShared]\n$shared=$shared+1\n";
@@ -4425,6 +4432,9 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		commands->DrawInstanced(3, 1, 0, 0);
 		MigotoCommandVmUtils::State vm;
 		Require(vm.Evaluate(L"$by_hash", {}) == 1, "direct ShaderOverride stays active");
+		Require(vm.Evaluate(L"$ps_index", {}) == (psCommands ? -3.5 : 1.0), "bound stage sources select the current PS index");
+		Require(vm.Evaluate(L"$vs_index", {}) == (sharedCommands ? 1.0 : 0.0), "command-only regex links default index one");
+		Require(vm.Evaluate(L"$cs_missing", {}) == 1, "missing CS reads as negative zero during a draw");
 		Require(vm.Evaluate(L"$by_ps", {}) == psCommands, "only the eligible PS links its pattern command");
 		Require(vm.Evaluate(L"$shared", {}) == sharedCommands, "a shared VS/PS group runs once on an eligible stage");
 	};
@@ -4464,6 +4474,32 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	loadRules(skipRule);
 	drawRejectedFile(142, pipeline.Get()); // No usable explicit file: the regex skip is active.
 	std::filesystem::remove(psFile);
+	const auto partner = [&](UINT x, const std::string &condition, const std::string &groups) {
+		std::ostringstream rules;
+		rules << "[ShaderOverrideVertex]\nhash=" << std::hex << shaders.vs <<
+			"\nif " << condition << "\nhandling=skip\nendif\n" << groups;
+		loadRules(rules.str());
+		regexDraw(x, pipeline.Get());
+	};
+	const std::string matching = "[ShaderRegexA]\nshader_model=ps_5_0\nfilter_index=-0.0\n"
+		"[ShaderRegexA.Pattern]\n" + vertexColor + "\n";
+	const std::string second = "[ShaderRegexB]\nshader_model=ps_5_0\nfilter_index=99\n";
+	partner(143, "ps === -0.0 && vs == 1", second + matching);
+	partner(144, "ps === 0.0", matching); // A selected negative zero differs from positive zero.
+	partner(145, "ps == 99", second + "[ShaderRegexA]\nshader_model=ps_5_0\n" + excluded.str() + "filter_index=7\n");
+	partner(146, "ps === 0.0 && gs === -0.0", "[ShaderRegexMiss]\nshader_model=ps_5_0\nfilter_index=8\n"
+		"[ShaderRegexMiss.Pattern]\nnever_matches_this_shader\n");
+	partner(147, "ps == 1", "[ShaderRegexPatchOnly]\nshader_model=ps_5_0\n[ShaderRegexPatchOnly.Pattern]\n" +
+		vertexColor + "\n[ShaderRegexPatchOnly.Pattern.Replace]\n" + blueMov + "\n");
+	partner(148, "ps == 1", "[ShaderRegexBad]\nshader_model=ps_5_0\nfilter_index=$undeclared\n"
+		"filter_index=21\nrun=CommandListEmpty\n[CommandListEmpty]\n$marker=1\n");
+	std::ostringstream exactPixel;
+	exactPixel << "[ShaderOverridePixelFilter]\nhash=" << std::hex << shaders.ps << "\nfilter_index=17\n";
+	const std::string conditional = exactPixel.str() + "[ShaderRegexConditional]\nshader_model=vs_5_0\nif ps == ";
+	loadRules(conditional + "19\nhandling=skip\nendif\n");
+	regexDraw(149, pipeline.Get());
+	loadRules(conditional + "17\nhandling=skip\nendif\n");
+	regexDraw(150, pipeline.Get());
 	std::filesystem::remove(path);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -4526,7 +4562,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		blue, green, 0xff00ffff, 0xff00ffff, green, 0, green, red, blue, red, red, red, red, red,
 		blue, blue, red, 0, red, 0, red, red, blue, green, green, blue, blue, red,
 		red, red, blue, 0x80ff0000,
-		green, green, red, green, red, red, 0, red, red, 0, 0};
+		green, green, red, green, red, red, 0, red, red, 0, 0,
+		0, red, 0, 0, blue, 0, red, 0};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);
@@ -6347,6 +6384,33 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	D3D12_RANGE written{};
 	results->Unmap(0, &written);
 	Require(countsMatch, "binary and DXBC/DXIL text fixes, retry and compile failure execute expected thread counts");
+	// Evaluate a named command list on a real compute recording, including a
+	// config with only a metadata group and no ordinary dispatch commands.
+	const std::string filterCommands = "[Hunting]\nhunting=0\n[Rendering]\noverride_directory=\n"
+		"[Constants]\nglobal $filter=0\nglobal $absent=0\n[CommandListFilter]\n$filter=cs\n$absent=ps === -0.0\n";
+	std::ofstream(config) << filterCommands << "[ShaderRegexCompute]\nshader_model=cs_5_0\n"
+		"filter_index=12.25\n[ShaderRegexCompute.Pattern]\n^dcl_thread_group 64, 1, 1\n";
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	List filterRecording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+	filterRecording.list->SetPipelineState(loaded.Get());
+	auto *filterList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(filterRecording.list.Get()));
+	const auto readFilter = [&](float value) {
+		DX12ModIaReplacement effect;
+		std::vector<DX12PendingResourceViewRequest> views;
+		RunNamedCommandList(device, filterList, L"CommandListFilter", &effect, &views);
+		const auto actual = MigotoCommandVmUtils::State{}.Evaluate(L"$filter");
+		const auto absent = MigotoCommandVmUtils::State{}.Evaluate(L"$absent");
+		if (actual != value || absent != 1)
+			fprintf(stderr, "compute filter %g (expected %g), unbound PS %g (expected 1)\n", actual, value, absent);
+		Require(actual == value && absent == 1, "compute recording exposes CS and an unbound PS");
+	};
+	readFilter(12.25f);
+	std::ofstream(config) << filterCommands << "[ShaderOverrideCompute]\nhash=" << std::hex << directInfo.cs <<
+		"\nfilter_index=-7\n[ShaderRegexCompute]\nshader_model=cs_5_0\nfilter_index=12.25\n";
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	readFilter(-7); // Existing binding, new rule generation.
+	Check(filterRecording.list->Close());
+
 	auto *knownPipeline = DX12WrapperRuntimeUtils::UnwrapPipelineState(streamed.Get());
 	Require(gPsoRecords.contains(knownPipeline), "a complete compute stream has a creation record");
 	auto unknown = stream;

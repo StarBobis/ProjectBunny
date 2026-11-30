@@ -1380,12 +1380,7 @@ inline bool ConvertExpressionToFloat(float expr, float& out) noexcept
 
 bool ParseFloatValue(const wchar_t* section, const wchar_t* key, const wstring& val, float& out, bool warn = true, const wstring* ini_namespace_override = nullptr)
 {
-	wchar_t* end = nullptr;
-	errno = 0;
-	out = std::wcstof(val.c_str(), &end); // TODO: C++17: use std::from_chars.
-
-	// wcstof preserves overflow, underflow and signed zero.
-	if (end != val.c_str() && *end == L'\0')
+	if (migoto::ReadIniFloatLiteral(val.c_str(), out))
 		return true;
 	return ParseIniExpression(ini_namespace_override, section, key, val, out, warn, ConvertExpressionToFloat);
 }

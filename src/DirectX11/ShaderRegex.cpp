@@ -1,3 +1,4 @@
+#include "ShaderFilter.h"
 #include "ShaderRegex.h"
 #include "ShaderRegexAssembly.h"
 #include "ShaderRegexExclusions.h"
@@ -189,8 +190,7 @@ void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 	}
 
 	// Set the filter index for partner filtering:
-	if (shader_override->filter_index == FLT_MAX)
-		shader_override->filter_index = filter_index;
+	migoto::LinkShaderFilterIndex(shader_override->filter_index, filter_index);
 
 	// If we have previously linked a command list (on any matched shader)
 	// we will reuse the link command here, after checking that this

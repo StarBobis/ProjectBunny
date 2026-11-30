@@ -28,6 +28,15 @@ inline bool IniBooleanValue(float value) noexcept
 	return !std::isnan(value) && value != 0.0f;
 }
 
+// A complete literal preserves overflow, underflow and the sign of zero.
+inline bool ReadIniFloatLiteral(const wchar_t *text, float &out)
+{
+    wchar_t *end = nullptr;
+    errno = 0;
+    out = std::wcstof(text, &end);
+    return end != text && !*end;
+}
+
 inline bool ReadIniIntegerLiteral(const wchar_t *text, int &out)
 {
 	wchar_t *end = nullptr;

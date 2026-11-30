@@ -29,6 +29,8 @@
 // Entry points of this module, defined in DX12CommandListExecutor.cpp. They are
 // declared here rather than in the mod-runtime internal header, so this header
 // names its own interface instead of depending on its splice position.
+float DX12ReadBoundShaderFilter(ID3D12GraphicsCommandList *commandList, size_t stage);
+
 bool AppendResourceViewsForCommandList(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const DX12IaHashState &iaState,
@@ -322,6 +324,9 @@ public:
 	{
 		mVm.call = call;
 		mVm.resourceContext = this;
+		mVm.shaderFilter = [](const void *context, size_t stage) {
+			return DX12ReadBoundShaderFilter(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, stage);
+		};
 		mVm.pixelSrvContext = this;
 		mVm.pixelSrvProperty = [](void *context, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty property) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadOriginalPixelSrvProperty(slot, property);

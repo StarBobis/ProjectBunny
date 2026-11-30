@@ -32,6 +32,7 @@
 #include <wrl/client.h>
 #include "HackerDevice.h"
 #include "ShaderBindings.h"
+#include "ShaderFilter.h"
 #include "HackerContext.h"
 #include "McpAgent.h"
 #include "McpProvenance.h"
@@ -4173,7 +4174,7 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
             if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::SHADER) {
                 const auto override = lookup_shaderoverride(shader_hash);
                 if (override != G->mShaderOverrideMap.end())
-                    filter_value = override->second.filter_index != FLT_MAX ? override->second.filter_index : 1.0f;
+                    filter_value = migoto::MatchedShaderFilterValue(override->second.filter_index);
             }
         }
     }
@@ -8886,7 +8887,7 @@ IniParserResult SyntaxTarget::ParseTargetMember(
 
 IniParserResult ShaderTarget::ParseShaderPipelineSlot(const wchar_t*& target, size_t length, bool is_source)
 {
-    if (length != 2 || target[1] != L's' || !wcschr(L"vhdgpc", target[0]))
+    if (migoto::ShaderFilterStage({target, length}) == std::wstring_view::npos)
         return IniParserResult::TOKEN_NOT_FOUND;
     shader_type = target[0];
     return IniParserResult::TOKEN_FOUND;

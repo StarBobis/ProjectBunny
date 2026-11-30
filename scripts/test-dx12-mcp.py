@@ -475,11 +475,12 @@ def run(client, target, work):
     require(ps_file.is_file() and any(fixes.glob("*-vs.bin")), shaders)
     command_rules = (base_config + "\n[Include]\nuser_config=stage-results.ini\n[Constants]\n"
                      "global persist $by_hash=0\nglobal persist $by_ps=0\nglobal persist $by_vs=0\n"
-                     f"[ShaderOverrideExact]\nhash={int(draw['ps'], 16):016x}\nrun=CommandListHash\n"
-                     "[CommandListHash]\n$by_hash=37\n"
+                     "global $bias=-4\n$bias=20\nglobal persist $runtime_bias=0\nglobal persist $ps_index=0\nglobal persist $vs_index=0\nglobal persist $cs_unbound=0\n"
+                     f"[ShaderOverrideExact]\nhash={int(draw['ps'], 16):016x}\nfilter_index=$bias-2.25\nrun=CommandListHash\n"
+                     "[CommandListHash]\n$by_hash=37\n$runtime_bias=$bias\n$ps_index=ps\n$vs_index=vs\n$cs_unbound=cs === -0.0\n"
                      "[ShaderRegexPixel]\nshader_model=ps_5_0\nrun=CommandListPixel\n"
                      f"[ShaderRegexPixel.Pattern]\n{literal}\n[CommandListPixel]\n$by_ps=41\n"
-                     "[ShaderRegexVertex]\nshader_model=vs_5_0\nrun=CommandListVertex\n"
+                     "[ShaderRegexVertex]\nshader_model=vs_5_0\nfilter_index=8.5\nrun=CommandListVertex\n"
                      "[CommandListVertex]\n$by_vs=43\n")
     cfg.write_text(command_rules, encoding="utf-8")
     call("reload")
@@ -490,11 +491,20 @@ def run(client, target, work):
     stage_results = work / "stage-results.ini"
     masked = stage_results.read_text(encoding="utf-8-sig").splitlines()
     require(all(line in masked for line in ("$by_hash = 37", "$by_ps = 0", "$by_vs = 0")), masked)
+    require(all(line in masked for line in ("$ps_index = -6.25", "$runtime_bias = 20", "$vs_index = 0", "$cs_unbound = 1")), masked)
+    # With the PS dump removed and its direct index omitted, the first
+    # matching regex supplies the index even if that group has no commands.
+    cfg.write_text(command_rules.replace("filter_index=$bias-2.25", "") +
+                   "\n[ShaderRegexAIndex]\nshader_model=ps_5_0\nfilter_index=$bias+11.5\n"
+                   f"[ShaderRegexAIndex.Pattern]\n{literal}\n"
+                   "[ShaderRegexBIndex]\nshader_model=ps_5_0\nfilter_index=13\n", encoding="utf-8")
+    call("reload")
     wait_for_draws()
     cfg.write_text(base_config, encoding="utf-8")
     call("reload")
     unmasked = stage_results.read_text(encoding="utf-8-sig").splitlines()
     require(all(line in unmasked for line in ("$by_hash = 37", "$by_ps = 41", "$by_vs = 0")), unmasked)
+    require(all(line in unmasked for line in ("$ps_index = 7.5", "$vs_index = 0", "$cs_unbound = 1")), unmasked)
     ps_file.write_bytes(original_ps)
     fix = fixes / (Path(cs_dump).stem + "_replace.txt")
     fix.write_text("RWByteAddressBuffer dst:register(u7); [numthreads(3,1,1)] "
