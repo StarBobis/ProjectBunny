@@ -107,8 +107,9 @@ bool TextureOverrideIsStaticReplacement(
 }
 
 
-void BuildDx12PreSkinTextureOverrideIndex(
+static void BuildDx12PreSkinTextureOverrideIndex(
 	const Bunny::TextureOverrideMap &textureOverrides,
+	const std::unordered_map<std::wstring, uint32_t> &sectionIds, const DX12CommandExecutionRuntimeSnapshot &snapshot,
 	std::vector<DX12PreSkinTextureOverrideCandidate> *preSkinTextureOverrides,
 	std::unordered_map<uint32_t, std::vector<size_t>> *uavHashTextureOverrideIndex,
 	std::unordered_map<uint64_t, std::vector<size_t>> *matchCsTextureOverrideIndex)
@@ -135,8 +136,10 @@ void BuildDx12PreSkinTextureOverrideIndex(
 			if (!IsComputePreSkinTextureOverride(config))
 				continue;
 
+			// Match plans outlive gModLock and can overlap F10. Reuse the
+			// immutable parsed section already owned by the execution snapshot.
 			DX12PreSkinTextureOverrideCandidate candidate;
-			candidate.config = &config;
+			candidate.config = snapshot.textureOverridesBySectionId.at(sectionIds.at(config.section));
 			candidate.hash = bucket.first;
 			candidate.order = order++;
 			candidate.identity = DX12PreSkinCandidateIdentityUtils::Build(
@@ -1674,7 +1677,7 @@ bool DX12ModRuntimeLoad(
 		compiledTextureOverridePlans,
 		compiledShaderOverridePlans);
 	BuildDx12PreSkinTextureOverrideIndex(
-		textureOverrides,
+		textureOverrides, textureOverrideSectionIds, *commandExecutionRuntimeSnapshot,
 		&preSkinTextureOverrides,
 		&preSkinUavHashTextureOverrideIndex,
 		&preSkinMatchCsTextureOverrideIndex);
@@ -2199,6 +2202,8 @@ bool AppendActionToCompiledPlan(
 	}
 	case Bunny::CommandListActionKind::Dispatch:
 	{
+		if (!action.drawExpressions.empty())
+			return false;
 		DX12ModIaReplacement::DispatchCall dispatch;
 		dispatch.groupsX = action.args[0];
 		dispatch.groupsY = action.args[1];

@@ -19,12 +19,6 @@
 #include <optional>
 #include <thread>
 
-class DX12DispatchHookFlowDispatch
-{
-public:
-	using Fn = void(STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
-};
-
 class DX12DispatchPreSkinProbe
 {
 public:
@@ -239,7 +233,7 @@ public:
 		UINT threadGroupCountX,
 		UINT threadGroupCountY,
 		UINT threadGroupCountZ,
-		DX12DispatchHookFlowDispatch::Fn originalDispatch,
+		DX12NativeDispatch originalDispatch,
 		UINT64 flagsWord = DX12HotPathState::HookWorkFlags)
 	{
 		if (!originalDispatch)
@@ -271,12 +265,16 @@ public:
 		UINT threadGroupCountX,
 		UINT threadGroupCountY,
 		UINT threadGroupCountZ,
-		DX12DispatchHookFlowDispatch::Fn originalDispatch,
+		DX12NativeDispatch originalDispatch,
 		UINT64 flagsWord = DX12HotPathState::HookWorkFlags)
 	{
 		if (!originalDispatch)
 			return;
 
+		if (DX12InternalReplayState::IsActive()) {
+			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			return;
+		}
 		DX12_PROF_STAGE_SCOPE(DispatchHook);
 
 		const bool hasShaderOverrides =
@@ -394,7 +392,7 @@ public:
 		UINT threadGroupCountY,
 		UINT threadGroupCountZ,
 		DX12SimulateContext *runtimeState,
-		DX12DispatchHookFlowDispatch::Fn originalDispatch,
+		DX12NativeDispatch originalDispatch,
 		const DX12CompiledDispatchDecision *dispatchDecision)
 	{
 		if (!originalDispatch)
@@ -416,7 +414,7 @@ public:
 		if (hasShaderOverrides && dispatchDecision->commands) {
 			const auto commands = dispatchDecision->commands;
 			DX12RunDispatchCommands(*commands, commandList, runtimeState ? runtimeState->boundExplicitStages : 0,
-				threadGroupCountX, threadGroupCountY, threadGroupCountZ, issueGame);
+				threadGroupCountX, threadGroupCountY, threadGroupCountZ, originalDispatch, issueGame);
 		} else if (!hasShaderOverrides || !dispatchDecision->hasShaderOverrideSkip) {
 			issueGame();
 		}
@@ -424,7 +422,7 @@ public:
 
 	static void ExecuteGameDispatch(ID3D12GraphicsCommandList *commandList,
 		UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ,
-		DX12SimulateContext *runtimeState, DX12DispatchHookFlowDispatch::Fn originalDispatch,
+		DX12SimulateContext *runtimeState, DX12NativeDispatch originalDispatch,
 		const DX12CompiledDispatchDecision *dispatchDecision, bool needsPreSkinProbe)
 	{
 		// Everything below this point is the PreSkin candidate path. Test the
@@ -1376,7 +1374,7 @@ public:
 			return;
 		if (matchPhaseMiss && negativeMatchKey)
 			DX12ModStorePreSkinNegativeMatch(negativeMatchKey);
-		if (positiveCacheHit && probe->applied && !probe->dispatchOverride.hasDispatch &&
+		if (positiveCacheHit && probe->applied && !probe->dispatchOverride.handlingSkip && !probe->dispatchOverride.hasDispatch &&
 		    cachedDispatchOverride.hasDispatch) {
 			probe->dispatchOverride = cachedDispatchOverride;
 		}

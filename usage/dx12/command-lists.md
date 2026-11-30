@@ -32,7 +32,9 @@ run = CommandListApply
 | `run = CustomShader名称` | 调用自定义着色器元素 |
 | `CheckTextureOverride = ps-t0` | 检查固定槽的覆盖规则 |
 | `handling = skip` | 跳过原始 draw/dispatch |
-| `handling = abort` | 结束当前按键回调、`[Constants]` 初始化阶段或交换链上当前 `[Present]` 阶段的命令列表调用链 |
+| `dispatch = x, y, z` | 在普通计算覆盖里按三个表达式的组数派发 |
+| `draw = from_caller` | 在计算覆盖里按游戏调用的原始组数重放当前 CS |
+| `handling = abort` | 结束当前按键回调、`[Constants]`、`[Present]` 或普通计算覆盖当前阶段的命令列表调用链 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |
 | `draw = auto`、`drawindexed = auto` | 按 VB0 或索引视图的容量绘制一个实例 |

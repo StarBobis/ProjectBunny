@@ -3302,7 +3302,7 @@ bool FindMatchCsTextureOverrideLocked(
 			continue;
 		const DX12PreSkinTextureOverrideCandidate &candidate =
 			gPreSkinTextureOverrides[index];
-		const Bunny::TextureOverrideConfig *config = candidate.config;
+		const Bunny::TextureOverrideConfig *config = candidate.config.get();
 		if (!config || !IsComputePreSkinTextureOverride(*config) ||
 			GetPreSkinCsHash(*config) != csHash)
 			continue;
@@ -3314,7 +3314,7 @@ bool FindMatchCsTextureOverrideLocked(
 			continue;
 		if (match)
 		{
-			match->config = config;
+			match->config = candidate.config;
 			match->hash = candidate.hash;
 			BuildPreSkinSrvReplacementsFromConfigLocked(
 				*config, &match->srvReplacements);
@@ -3366,7 +3366,7 @@ static UINT64 NativePaletteOnlySrvMaskLocked(uint64_t shaderHash)
 	for (const size_t index : indexed->second) {
 		if (index >= gPreSkinTextureOverrides.size())
 			return 0;
-		const auto *config = gPreSkinTextureOverrides[index].config;
+		const auto *config = gPreSkinTextureOverrides[index].config.get();
 		if (!config || !config->nativePaletteDrawCapture || config->nativePaletteSrvSlot >= 64 ||
 			config->preSkinMatchCsSrvHashes.empty())
 			return 0;
@@ -3431,7 +3431,7 @@ size_t FindPreSkinTextureOverrideCandidateIndex(
 		return static_cast<size_t>(-1);
 	for (size_t i = 0; i < gPreSkinTextureOverrides.size(); ++i)
 	{
-		if (gPreSkinTextureOverrides[i].config == config)
+		if (gPreSkinTextureOverrides[i].config.get() == config)
 			return i;
 	}
 	return static_cast<size_t>(-1);
@@ -3515,13 +3515,13 @@ bool TryLoadPreSkinStickyMatch(
 		return false;
 	const DX12PreSkinTextureOverrideCandidate &candidate =
 		gPreSkinTextureOverrides[entry.candidateIndex];
-	const Bunny::TextureOverrideConfig *config = candidate.config;
+	const Bunny::TextureOverrideConfig *config = candidate.config.get();
 	if (!config || !IsComputePreSkinTextureOverride(*config) ||
 		GetPreSkinCsHash(*config) != csHash)
 		return false;
 	if (match)
 	{
-		match->config = config;
+		match->config = candidate.config;
 		match->hash = entry.hash;
 		match->resourceName = candidate.resourceName;
 		// A sticky hit must carry the replacement set like a fresh hit does:
@@ -3616,7 +3616,7 @@ bool FindPreSkinProducerByMatchCsLocked(
 	StorePreSkinStickyMatch(
 		csHash,
 		MakePreSkinStickyMatchUavKey(uavs),
-		FindPreSkinTextureOverrideCandidateIndex(candidateMatch.config),
+		FindPreSkinTextureOverrideCandidateIndex(candidateMatch.config.get()),
 		candidateMatch.hash);
 	return true;
 }
@@ -4574,29 +4574,20 @@ bool HasExplicitPreSkinDispatchOverride(
 	return false;
 }
 
-void FillPreSkinDispatchOverrideFromConfig(
-	const Bunny::TextureOverrideConfig &config,
-	DX12PreSkinDispatchOverride *dispatchOverride)
+// The match-only query has no recording VM. Only a fixed, unconditional
+// group count can be published by this preview.
+static void PreviewPreSkinDispatch(const Bunny::TextureOverrideConfig &config, DX12PreSkinDispatchOverride &dispatch)
 {
-	if (!dispatchOverride)
-		return;
-	dispatchOverride->handlingSkip = config.handlingSkip;
-	dispatchOverride->hasDispatch = false;
-	dispatchOverride->groupsX = 0;
-	dispatchOverride->groupsY = 0;
-	dispatchOverride->groupsZ = 0;
-	for (const Bunny::CommandListAction &action : config.actions)
-	{
-		if (action.kind != Bunny::CommandListActionKind::Dispatch ||
-			action.argCount < 3)
-			continue;
-		dispatchOverride->hasDispatch = true;
-		dispatchOverride->groupsX = action.args[0];
-		dispatchOverride->groupsY = action.args[1];
-		dispatchOverride->groupsZ = action.args[2];
+	dispatch = {config.handlingSkip};
+	for (const auto &action : config.actions) {
+		if (action.kind == Bunny::CommandListActionKind::ControlFlow || !action.drawExpressions.empty()) {
+			dispatch.hasDispatch = false;
+			return;
+		}
+		if (action.kind == Bunny::CommandListActionKind::Dispatch && action.argCount == 3)
+			dispatch = {config.handlingSkip, true, action.args[0], action.args[1], action.args[2]};
 	}
 }
-
 
 // Runs the VM-level actions (control flow + variable assignments) of a
 // matched pre-skin TextureOverride section. DX11 executes the whole section
@@ -4652,11 +4643,19 @@ static void TracePreSkinMatchVmValues(const Bunny::TextureOverrideConfig &config
 }
 #endif
 
-void RunPreSkinMatchVmActions(
-	const Bunny::TextureOverrideConfig &config, MigotoCommandVmUtils::State &vm)
+static void RunPreSkinMatchVmActions(const Bunny::TextureOverrideConfig &config, MigotoCommandVmUtils::State &vm,
+	DX12PreSkinDispatchOverride *dispatch)
 {
-	for (const auto &action : config.actions)
-		ApplyDx12CommandVmAction(vm, action, true);
+	if (dispatch)
+		*dispatch = {config.handlingSkip};
+	for (const auto &action : config.actions) {
+		if (ApplyDx12CommandVmAction(vm, action, true) || !vm.Active() || !dispatch ||
+			action.kind != Bunny::CommandListActionKind::Dispatch)
+			continue;
+		std::array<UINT, 3> groups;
+		if (ResolveDx12Dispatch(vm, action, groups))
+			*dispatch = {config.handlingSkip, true, groups[0], groups[1], groups[2]};
+	}
 #if DX12_TIMING_BUILD
 	TracePreSkinMatchVmValues(config, vm.Context(config.iniNamespace));
 #endif
@@ -5103,8 +5102,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 		// is how per-frame flags like "$active0 = 1" reach [Key] conditions.
 		// Replay the section's VM actions here so those conditions can ever
 		// become true; without this the cycle key is permanently dead.
-		if (hashMatch.config)
-			RunPreSkinMatchVmActions(*hashMatch.config, vm);
+		RunPreSkinMatchVmActions(config, vm, hasExplicitDispatch ? dispatchOverride : nullptr);
 		// DX11 BeforeDispatch semantics: a match_cs command list runs
 		// unconditionally, so cs-tN replacements apply with or without an
 		// explicit handling=skip + dispatch= override. Gating the table patch
@@ -5112,17 +5110,6 @@ bool DX12ModApplyPreSkinningUavReplacement(
 		// set match_cs + cs-tN: the skinning CS kept reading the original
 		// vertices while the IA side consumed the mod buffers.
 		{
-			// Fill the dispatch override unconditionally from the matched
-			// config BEFORE running the table patch. The override is a
-			// property of the config (handling=skip + dispatch=...), not of
-			// the patch result: if the patch succeeds but the override is
-			// missing, the dispatch flow below would either skip the CS
-			// entirely or run it with the game's original thread-group count
-			// while the SRV/CBV are already patched for the mod vertex count,
-			// leaving the skinning output partially written and the IA stage
-			// reading garbage (exploding/spherical geometry + broken UVs).
-			if (hasExplicitDispatch)
-				FillPreSkinDispatchOverrideFromConfig(*hashMatch.config, dispatchOverride);
 			if (!hashMatch.srvReplacements.empty())
 			{
 				DX12_DIAG_QPC(patchBegin);
@@ -5727,18 +5714,13 @@ bool DX12ModComputePreSkinMatchOnly(
 		vlrMatched = FindPreSkinProducerLocked(uavs, computeShaderHash, &producer, &vlr) &&
 					 FindReplacementResourceNameForVlrLocked(vlr, &vlrResourceName);
 	}
+	if (outDispatchOverride && hasExplicitDispatch)
+		PreviewPreSkinDispatch(*hashMatch.config, *outDispatchOverride);
 	ReleaseSRWLockShared(&gModLock);
 
-	bool matched = hashMatched || vlrMatched;
+	const bool matched = hashMatched || vlrMatched;
 	if (outMatched)
 		*outMatched = matched;
-	if (matched && outDispatchOverride && hashMatched && hasExplicitDispatch)
-	{
-		// MatchCs path: populate dispatch override from the matched config.
-		// VLR path sets matched=true but does not populate dispatchOverride;
-		// the apply phase handles VLR via resource loading and UAV setup.
-		FillPreSkinDispatchOverrideFromConfig(*hashMatch.config, outDispatchOverride);
-	}
 	return matched;
 }
 
@@ -6098,7 +6080,7 @@ bool PreloadPreSkinOutputResizeCache(ID3D12Device *device)
 		for (const DX12PreSkinTextureOverrideCandidate &overrideCandidate :
 				gPreSkinTextureOverrides)
 		{
-			const Bunny::TextureOverrideConfig *config = overrideCandidate.config;
+			const Bunny::TextureOverrideConfig *config = overrideCandidate.config.get();
 			if (!config || !IsComputePreSkinTextureOverride(*config))
 				continue;
 			for (const auto &entry : config->preSkinCsSrvResources)

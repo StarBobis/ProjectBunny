@@ -783,7 +783,7 @@ class DX12UavHashTextureOverrideMatch
 {
 
 public:
-	const Bunny::TextureOverrideConfig *config = nullptr;
+	std::shared_ptr<const Bunny::TextureOverrideConfig> config;
 	uint32_t hash = 0;
 	std::wstring resourceName;
 	std::vector<DX12PreSkinSrvReplacementBinding> srvReplacements;
@@ -795,7 +795,7 @@ class DX12PreSkinTextureOverrideCandidate
 {
 
 public:
-	const Bunny::TextureOverrideConfig *config = nullptr;
+	std::shared_ptr<const Bunny::TextureOverrideConfig> config;
 	uint32_t hash = 0;
 	UINT64 identity = 0;
 	std::wstring resourceName;
@@ -1628,11 +1628,6 @@ BuildDx12StaticIaReplacementTable(
 }
 
 
-void BuildDx12PreSkinTextureOverrideIndex(
-	const Bunny::TextureOverrideMap &textureOverrides,
-	std::vector<DX12PreSkinTextureOverrideCandidate> *preSkinTextureOverrides,
-	std::unordered_map<uint32_t, std::vector<size_t>> *uavHashTextureOverrideIndex,
-	std::unordered_map<uint64_t, std::vector<size_t>> *matchCsTextureOverrideIndex);
 
 
 void BuildDx12ExplicitMatchCsResourceIndex(
@@ -1779,11 +1774,6 @@ void BuildDx12CompiledCommandListPlans(
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, DX12CompiledCommandListPlan> *compiledPlans);
 
-void BuildDx12PreSkinTextureOverrideIndex(
-	const Bunny::TextureOverrideMap &textureOverrides,
-	std::vector<DX12PreSkinTextureOverrideCandidate> *preSkinTextureOverrides,
-	std::unordered_map<uint32_t, std::vector<size_t>> *uavHashTextureOverrideIndex,
-	std::unordered_map<uint64_t, std::vector<size_t>> *matchCsTextureOverrideIndex);
 
 void BuildDx12ExplicitMatchCsResourceIndex(
 	const Bunny::TextureOverrideMap &textureOverrides,
@@ -2756,13 +2746,6 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 
 
 bool HasExplicitPreSkinDispatchOverride(
-	const Bunny::TextureOverrideConfig &config);
-
-void FillPreSkinDispatchOverrideFromConfig(
-	const Bunny::TextureOverrideConfig &config,
-	DX12PreSkinDispatchOverride *dispatchOverride);
-
-void RunPreSkinMatchVmActions(
 	const Bunny::TextureOverrideConfig &config);
 
 bool ApplyPreSkinBindingPatchLocked(

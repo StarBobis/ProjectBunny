@@ -25,6 +25,14 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::Run:
 		return MigotoIniCommandListUtils::IsExplicitCommandListSection(action.commandList) &&
 			!Bunny::IsCpuCustomShader(action.commandList);
+	case Kind::SetShaderResource:
+	case Kind::SetUnorderedAccessView:
+	case Kind::SetConstantBuffer:
+		return action.target.stage == Bunny::CommandListShaderStage::Compute;
+	case Kind::SetShader:
+		return action.key == L"cs";
+	case Kind::Dispatch:
+	case Kind::DrawFromCaller:
 	case Kind::HandlingSkip:
 	case Kind::HandlingAbort:
 	case Kind::ControlFlow:
@@ -35,6 +43,15 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	default:
 		return false;
 	}
+}
+
+void OrderCallerUavs(ID3D12GraphicsCommandList *list)
+{
+	// The game root signature can expose several UAVs, including directly
+	// indexed descriptors. Their identities need not be known to replay.
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+	list->ResourceBarrier(1, &barrier);
 }
 
 const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::wstring &name)
@@ -102,7 +119,7 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 }
 
 void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
-	unsigned explicitStages, UINT x, UINT y, UINT z, const std::function<void()> &issueGame)
+	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const std::function<void()> &issueGame)
 {
 	const bool linkRegex = (explicitStages & (1u << DX12ShaderFixIndex::compute)) == 0;
 	if (!plan.direct && !linkRegex) {
@@ -127,11 +144,49 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		return it->second;
 	};
 	bool skip = false;
+	bool callerBindings = true;
+	bool pendingUavWrites = false;
 	const auto apply = [&](auto &vm, const Bunny::CommandListAction &action) {
-		if (action.kind == Bunny::CommandListActionKind::HandlingSkip)
+		using Kind = Bunny::CommandListActionKind;
+		switch (action.kind) {
+		case Kind::HandlingSkip:
 			skip = true;
-		else
+			break;
+		case Kind::SetShaderResource:
+		case Kind::SetUnorderedAccessView:
+		case Kind::SetConstantBuffer:
+		case Kind::SetShader:
+			// This path replays the caller pipeline. Never dispatch into a
+			// game UAV in place of a resource requested by the command list.
+			callerBindings = false;
+			break;
+		case Kind::Dispatch:
+		case Kind::DrawFromCaller: {
+			if (!callerBindings)
+				break;
+			std::array<UINT, 3> groups{x, y, z};
+			if (action.kind == Kind::Dispatch && !ResolveDx12Dispatch(vm, action, groups))
+				break;
+			DX12InternalReplayScope replay;
+			DX12ModRestorePreSkinningUavReplacement(list);
+			DX12ModFlushDrawSrvReplacement(list);
+			const bool hasWork = groups[0] && groups[1] && groups[2];
+			if (hasWork)
+				OrderCallerUavs(list);
+			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
+				DX12Mcp::Record(DX12Mcp::Operation::Dispatch, list, nullptr, nullptr, 0, 0, 0,
+					groups[0], groups[1], groups[2]);
+			issueCommand(list, groups[0], groups[1], groups[2]);
+			if (hasWork) {
+				pendingUavWrites = true;
+				if (DX12HotPathState::NeedsPreSkinProbe(DX12HotPathState::HookWorkFlags))
+					DX12CommandListRuntime::BumpIaContentEpoch(list);
+			}
+			break;
+		}
+		default:
 			ApplyDx12CommandVmAction(vm, action, false);
+		}
 	};
 	const auto phase = [&](bool post) {
 		const auto run = [&](const std::wstring &root) {
@@ -146,7 +201,14 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 					break;
 	};
 	phase(false);
-	if (!skip)
+	if (!skip) {
+		if (pendingUavWrites) {
+			OrderCallerUavs(list);
+			pendingUavWrites = false;
+		}
 		issueGame();
+	}
 	phase(true);
+	if (pendingUavWrites)
+		OrderCallerUavs(list);
 }

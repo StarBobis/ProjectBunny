@@ -104,13 +104,10 @@ inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 	}
 }
 
-inline bool ResolveDx12Draw(MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action, DX12ModIaReplacement::DrawCall &draw)
+inline bool ResolveDx12CommandArguments(MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action,
+	std::array<uint32_t, 5> &args)
 {
-	if (action.drawExpressions.empty()) {
-		draw = DX12ModIaReplacement::DrawCall::FromAction(action, action.args);
-		return true;
-	}
-	auto args = std::to_array(action.args);
+	args = std::to_array(action.args);
 	for (const auto &[index, text] : action.drawExpressions) {
 		using Parser = MigotoCommandVmUtils::ExpressionParser;
 		Parser parser(text, vm.Context(action.iniNamespace), Parser::Mode::Validated);
@@ -121,8 +118,30 @@ inline bool ResolveDx12Draw(MigotoCommandVmUtils::State &vm, const Bunny::Comman
 			return false;
 		args[index] = static_cast<uint32_t>(static_cast<int64_t>(value));
 	}
+	return true;
+}
+
+inline bool ResolveDx12Draw(MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action, DX12ModIaReplacement::DrawCall &draw)
+{
+	if (action.drawExpressions.empty()) {
+		draw = DX12ModIaReplacement::DrawCall::FromAction(action, action.args);
+		return true;
+	}
+	std::array<uint32_t, 5> args;
+	if (!ResolveDx12CommandArguments(vm, action, args))
+		return false;
 	draw = DX12ModIaReplacement::DrawCall::FromAction(action, args.data());
 	return true;
+}
+
+inline bool ResolveDx12Dispatch(MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action,
+	std::array<UINT, 3> &groups)
+{
+	std::array<uint32_t, 5> args;
+	if (action.argCount != groups.size() || !ResolveDx12CommandArguments(vm, action, args))
+		return false;
+	std::copy_n(args.begin(), groups.size(), groups.begin());
+	return std::all_of(groups.begin(), groups.end(), [](UINT n) { return n <= D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION; });
 }
 
 inline std::vector<float> SnapshotDx12ElementIniParams()
@@ -613,11 +632,11 @@ public:
 	{
 		if (!mReplacement)
 			return;
-		DX12ModIaReplacement::DispatchCall dispatch;
-		dispatch.groupsX = action.args[0];
-		dispatch.groupsY = action.args[1];
-		dispatch.groupsZ = action.args[2];
-		mReplacement->dispatches.push_back(dispatch);
+		observedDynamicCommandState |= !action.drawExpressions.empty();
+		std::array<UINT, 3> groups;
+		if (!ResolveDx12Dispatch(mVm, action, groups))
+			return;
+		mReplacement->dispatches.push_back({groups[0], groups[1], groups[2]});
 		MarkChanged();
 	}
 
@@ -1549,8 +1568,8 @@ public:
 			} else if (action.kind == Bunny::CommandListActionKind::Dispatch && action.argCount == 3) {
 				if (!mComputeSession)
 					mComputeSession = std::make_unique<DX12CustomComputeSession>();
-				const std::array groups{action.args[0], action.args[1], action.args[2]};
-				if (DX12RunCustomCompute(mDevice, mCommandList, found->second, mComputeResources,
+				std::array<UINT, 3> groups;
+				if (ResolveDx12Dispatch(mVm, action, groups) && DX12RunCustomCompute(mDevice, mCommandList, found->second, mComputeResources,
 					groups, *mComputeSession, mVm.localIniParams)) {
 					dispatched = true;
 					mChanged = true;

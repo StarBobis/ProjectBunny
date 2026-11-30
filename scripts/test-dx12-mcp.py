@@ -482,12 +482,21 @@ def run(client, target, work):
                                                 "$after = 111", "$cs_filter = 6.25")), values)
         dispatch_results.append({"uav_after": after.hex(), "variables": [line for line in values if line.startswith("$")]})
     check_dispatch(dispatch_rules, bytes(48), 1234)
+    # The host remains skipped. Only the command issued by the named list can write these bytes.
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\nlocal $x=thread_group_count_x\n"
+                                          "dispatch=$x+0.75, thread_group_count_y, 1"), expected, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\npost draw=from_caller"), expected, 1234)
     check_dispatch(dispatch_rules.replace("== 1", "== 0"), expected, 1234)
     # A phase-qualified regex command alone must enable the dispatch hook.
     cfg.write_text(base_config + "\n[ShaderRegexOnly]\nshader_model=cs_5_0\npre handling=skip\n", encoding="utf-8")
     call("reload")
     regex_only = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
     require(captured_bytes(regex_only, "after") == bytes(48), regex_only)
+    with cfg.open("a", encoding="utf-8") as config:
+        config.write("post dispatch=thread_group_count_x,1,1\n")
+    call("reload")
+    replayed = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(replayed, "after") == expected, replayed)
     cfg.write_text(base_config, encoding="utf-8")
     call("reload")
     removed = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))

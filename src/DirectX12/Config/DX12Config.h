@@ -750,7 +750,6 @@ static std::wstring ResolveCommandListReference(
 	const std::wstring &value, const std::wstring &iniNamespace);
 static std::wstring ResolveResourceReference(
 	const std::wstring &value, const std::wstring &iniNamespace);
-static bool ParseUInt(const std::wstring &text, uint32_t *value);
 static bool ParseDrawArgs(
 	const std::wstring &value, uint32_t expectedArgs, CommandListAction *action);
 static void ResolveCommandListVector(
@@ -851,38 +850,17 @@ inline std::wstring MigotoCommandListParserText::ResolveResourceReference(
 	return IniDocumentText::ResolveNamespacedSectionReference(value, L"Resource", iniNamespace);
 }
 
-inline bool MigotoCommandListParserText::ParseUInt(const std::wstring &text, uint32_t *value)
-{
-	if (!value)
-		return false;
-
-	std::wstring trimmed = IniDocumentText::Trim(text);
-	if (trimmed.empty())
-		return false;
-
-	wchar_t *end = nullptr;
-	unsigned long parsed = std::wcstoul(trimmed.c_str(), &end, 0);
-	if (!end || *IniDocumentText::Trim(end).c_str())
-		return false;
-
-	*value = static_cast<uint32_t>(parsed);
-	return true;
-}
-
 inline bool MigotoCommandListParserText::ParseDrawArgs(
 	const std::wstring &value, uint32_t expectedArgs, CommandListAction *action)
 {
 	if (!action || expectedArgs > 5)
 		return false;
 
-	const bool allowsExpressions = action->kind == CommandListActionKind::Draw || action->kind == CommandListActionKind::DrawIndexed;
 	const bool parsed = migoto::VisitDrawArguments(value, expectedArgs,
 		[&](size_t index, std::wstring_view argument) {
 			std::wstring token = IniDocumentText::Trim(std::wstring(argument));
 			if (token.empty())
 				return false;
-			if (!allowsExpressions)
-				return ParseUInt(token, &action->args[index]);
 
 			wchar_t *end = nullptr;
 			errno = 0;
@@ -891,6 +869,8 @@ inline bool MigotoCommandListParserText::ParseDrawArgs(
 				const bool baseVertex = action->IsBaseVertexArgument(index, expectedArgs);
 				// Three-argument drawindexed also accepts the original unsigned base-vertex bit pattern.
 				const long long maximum = baseVertex && expectedArgs == 5 ? INT32_MAX : static_cast<long long>(UINT32_MAX);
+				if (action->kind == CommandListActionKind::Dispatch && literal > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)
+					return false;
 				if (errno == ERANGE || literal < (baseVertex ? INT32_MIN : 0) ||
 					literal > maximum)
 					return false;

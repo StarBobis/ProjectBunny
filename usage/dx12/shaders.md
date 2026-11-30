@@ -29,7 +29,18 @@ endif
 post $last_groups = $groups
 ```
 
-`handling = skip` 生效后，post 仍会运行。`pre handling = abort` 会结束本次前置命令链，包括尚未执行的后续正则组。原始派发是否执行取决于此前是否已经执行过 `skip`。普通计算覆盖内逐条改绑资源、发起额外 GPU 派发，以及间接派发仍待支持。
+`handling = skip` 生效后，post 仍会运行。`pre handling = abort` 会结束本次前置命令链，包括尚未执行的后续正则组。原始派发是否执行取决于此前是否已经执行过 `skip`。
+
+要用游戏当前的 CS 和绑定资源再派发一次，可在上述哈希段、计算正则组或它们运行的 CommandList 中写 `dispatch = x, y, z`。三个参数按命令所在位置求值，小数向零取整，每个方向允许 0 到 65535。零组为空派发，越界和非有限值会跳过该条命令。`draw = from_caller` 会使用游戏原始的三个线程组数。
+
+```ini
+[ShaderOverrideReplay]
+hash = 0123456789abcdef
+handling = skip
+post draw = from_caller
+```
+
+这个例子在 post 派发一次。将最后一行改成 `post dispatch = thread_group_count_x, 1, 1` 可以只沿 X 方向派发。F10 可重载这些命令。普通计算覆盖里逐条切换 CS、SRV、UAV 或常量缓冲区仍待接入。命中这类改绑后，本次覆盖会略过后续显式派发，以免写入游戏原来的资源。
 
 ## 按着色器模型与指令匹配
 
@@ -135,7 +146,7 @@ mov ${scratch}.xyzw, l(0, 0, 1.000000, 1.000000)\nmov ${dst}, ${scratch}.xyzw
 
 要添加其他汇编声明，可在对应组下添加 `.InsertDeclarations`。每行写一条，例如在尚未使用 `x0` 的着色器中添加 `dcl_indexableTemp x0[1], 4`。Pattern 命中后，声明按书写顺序插到现有声明之后，已有的相同行会跳过。组可以只有 Pattern 和声明。省略 Pattern 时只执行模型和哈希筛选的命令。
 
-每组接受一个名为 `.Pattern` 的模式。DXIL 指令匹配和普通计算派发的命令列表仍待对齐。
+每组接受一个名为 `.Pattern` 的模式。DXIL 指令匹配仍待对齐。
 
 ## 导出与文件
 

@@ -5268,7 +5268,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"x87=50\nrun=CustomShaderComputeA\nrun=CustomShaderComputeB\n"
 			"[CustomShaderComputeA]\ncs=" << first.filename().string() <<
 			"\ncs-t0=ref ResourceVertexSnapshot\ncs-u0=ref ResourceComputeWriteView\n"
-			"dispatch=1,1,1\ncs-t0=null\ncs-u0=null\n"
+			"dispatch=1+0.75,1,1\ncs-t0=null\ncs-u0=null\n"
 			"[CustomShaderComputeB]\ncs=" << second.filename().string() <<
 			"\ncs-t0=ref ResourceComputeSnapshotAlias\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
 			"[CustomShaderComputeMissing]\ncs=" << second.filename().string() <<
@@ -6462,9 +6462,10 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	auto load = [&](uint32_t viewHash, bool supplyResource, bool requireSecondSrv = false) {
 		std::ofstream ini(iniPath);
 		ini << "[Constants]\nglobal $after = -1\n[ShaderOverrideCompute]\nhash=" << std::hex << shaderInfo.cs
-			<< "\nchecktextureoverride=cs-t0\n[TextureOverrideSkin]\nhash=01234567\ncs_hash="
+			<< "\nchecktextureoverride=cs-t0\nif thread_group_count_y == 11\npost draw=from_caller\nendif\n"
+			"[TextureOverrideSkin]\nhash=01234567\ncs_hash="
 			<< shaderInfo.cs << "\nmatch_cs_t0_hash=" << viewHash
-			<< "\ncs-t0=ResourceInput\nhandling=skip\ndispatch=2,3,4\n"
+			<< "\ncs-t0=ResourceInput\nhandling=skip\nlocal $gy=1+2*(thread_group_count_y == 8)\nif thread_group_count_y == 10\n$gy=65536\nendif\ndispatch=2,$gy,4\n"
 			"$visits=$visits+1\n$kind=draw_type\n$x=thread_group_count_x\n"
 			"local $y=thread_group_count_y\nif draw_type == 8\nx87=$y\nendif\n"
 			"post $after=$y + thread_group_count_z + $boundary\n";
@@ -6610,9 +6611,22 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 		"successful patch forwards replacement groups and exposes original groups in post");
 	captureOutput(sizeof(UINT));
 	DX12WrapperRuntimeUtils::Dispatch(native, 2, 5, 1, dispatch);
-	Require(value(L"$visits") == 2 && value(L"$x") == 2 && value(L"x87") == 5 && value(L"$after") == 16,
+	Require(recordedDraws.back()[1] == 1 && value(L"$visits") == 2 && value(L"$x") == 2 && value(L"x87") == 5 && value(L"$after") == 16,
 		"cached replacement executes commands with this dispatch's parameters");
 	captureOutput(2 * sizeof(UINT));
+	DX12WrapperRuntimeUtils::Dispatch(native, 2, 10, 1, dispatch);
+	Require(recordedDraws.back()[1] == 10, "out-of-range groups on a warm pre-skin match restore the original dispatch");
+	captureOutput(8 * sizeof(UINT));
+	const auto beforeReplay = recordedDraws.size();
+	DX12WrapperRuntimeUtils::Dispatch(native, 2, 11, 1, dispatch);
+	Require(recordedDraws.size() == beforeReplay + 2 && recordedDraws[beforeReplay][1] == 1 &&
+		recordedDraws.back()[1] == 11, "post replay sees the original caller after a successful pre-skin replacement");
+	captureOutput(9 * sizeof(UINT));
+	DX12UavHashTextureOverrideMatch retainedMatch;
+	AcquireSRWLockShared(&gModLock);
+	const bool matched = FindMatchCsTextureOverrideLocked(shaderInfo.cs, uavs, srvs, cbvs, constants, &retainedMatch);
+	ReleaseSRWLockShared(&gModLock);
+	Require(matched && retainedMatch.config, "recording retained its matched pre-skin section");
 	// Reload on this already-bound list. A nested abort in pre ends the linked
 	// shader chain before its skip. Post starts a fresh chain after native.
 	{
@@ -6624,6 +6638,8 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 			"[ShaderRegexTail]\nshader_model=cs_5_0\n$tail=$tail+1\npost $posttail=$posttail+1\n";
 	}
 	Require(DX12ModRuntimeLoad(iniPath.c_str()), "reload ordinary dispatch rules");
+	Require(retainedMatch.config->hash == 0x01234567 && HasExplicitPreSkinDispatchOverride(*retainedMatch.config),
+		"the previous recording still owns its dispatch program after F10 removes the whole section");
 	std::filesystem::remove(iniPath);
 	DX12ModRefreshRuntimeStateAfterReload();
 	recordedDraws.clear();
@@ -6636,19 +6652,58 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	DX12WrapperRuntimeUtils::Dispatch(native, 3, 4, 2, dispatch);
 	Require(recordedDraws.size() == 1 && value(L"$after") == 9 && value(L"$tail") == 1 && value(L"$posttail") == 2,
 		"cached ordinary dispatch evaluates skip at its script position and runs post with current groups");
+	// One thread increments the current UAV per non-empty dispatch. Read back
+	// after each invocation to check GPU ordering independently of the recorder.
+	constexpr char increment[] = "RWStructuredBuffer<uint> dst : register(u0);"
+		"[numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID) { if (all(id==0)) dst[0]=dst[0]+1; }";
+	ComPtr<ID3DBlob> incrementCode;
+	Check(D3DCompile(increment, sizeof(increment)-1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &incrementCode, nullptr));
+	desc.CS = {incrementCode->GetBufferPointer(), incrementCode->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> incrementPipeline;
+	Check(wrappedDevice->CreateComputePipelineState(&desc, IID_PPV_ARGS(&incrementPipeline)));
+	DX12ModRestorePreSkinningUavReplacement(native);
+	bind();
+	captureOutput(4 * sizeof(UINT));
+	recording.list->SetPipelineState(incrementPipeline.Get());
+	{
+		std::ofstream ini(iniPath);
+		ini << "[ShaderOverrideReplay]\nhash=" << std::hex << DX12ModHashShaderBytecode(desc.CS.pShaderBytecode, desc.CS.BytecodeLength)
+			<< "\n$after=1\nrun=CommandListCaller\n$after=2\nif thread_group_count_y == 4\nhandling=skip\nendif\n"
+			"post $after=3\npost draw=from_caller\n[CommandListCaller]\nlocal $n=thread_group_count_x+1.75\n"
+			"dispatch=$n,thread_group_count_z,1\ndispatch=65535,0,1\ndispatch=65536,1,1\n"
+			"dispatch=1,thread_group_count_y*65536,1\ndispatch=1,1,-$n\ndispatch=1,1,0/0\n"
+			"if thread_group_count_y == 9\ncs-u0=null\ndispatch=7,7,7\nendif\n";
+	}
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "reload caller dispatch rules");
+	std::filesystem::remove(iniPath);
+	DX12ModRefreshRuntimeStateAfterReload();
+	recordedDraws.clear();
+	DX12WrapperRuntimeUtils::Dispatch(native, 2, 4, 3, dispatch);
+	captureOutput(5 * sizeof(UINT));
+	DX12WrapperRuntimeUtils::Dispatch(native, 5, 2, 1, dispatch);
+	captureOutput(6 * sizeof(UINT));
+	DX12WrapperRuntimeUtils::Dispatch(native, 1, 9, 1, dispatch);
+	captureOutput(7 * sizeof(UINT));
+	const decltype(recordedDraws) expectedCalls{
+		{3,3,1,1}, {65535,0,1,1}, {2,4,3,3},
+		{6,1,1,1}, {65535,0,1,1}, {5,2,1,2}, {5,2,1,3},
+		{2,1,1,1}, {65535,0,1,1}, {1,9,1,2}};
+	Require(recordedDraws == expectedCalls, "caller dispatch preserves groups, command position, skip, bounds and pending bindings");
 	Check(recording.list->Close());
 	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ID3D12CommandList *batch[]{native};
 	queue->ExecuteCommandLists(1, batch);
 	Drain(device, queue.Get());
 	void *mapped = nullptr;
-	D3D12_RANGE reads{0, 4 * sizeof(UINT)};
+	D3D12_RANGE reads{0, 10 * sizeof(UINT)};
 	Check(readback->Map(0, &reads, &mapped));
 	const auto *values = static_cast<const UINT*>(mapped);
-	const bool correct = values[0] == 11 && values[1] == 77 && values[2] == 77 && values[3] == 11;
+	const bool replayed = values[5] == values[4] + 2 && values[6] == values[5] + 3 && values[7] == values[6] + 2;
+	const bool correct = values[0] == 11 && values[1] == 77 && values[2] == 77 && values[3] == 11 && values[8] == 11 && values[9] == 11;
 	D3D12_RANGE noWrites{};
 	readback->Unmap(0, &noWrites);
 	std::filesystem::remove(dataPath);
+	Require(replayed, "ordered GPU writes include each injected dispatch and only the unskipped game calls");
 	Require(correct, "native CS reads original then replacement SRVs and preserves the live UAV across staging reuse");
 }
 

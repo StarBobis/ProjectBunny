@@ -992,7 +992,7 @@ public:
 		UINT threadGroupCountX,
 		UINT threadGroupCountY,
 		UINT threadGroupCountZ,
-		DX12DispatchHookFlowDispatch::Fn original)
+		DX12NativeDispatch original)
 	{
 		DX12SimulateContext *runtimeState = nullptr;
 		const UINT64 dispatchFlags = DX12HotPathState::HookWorkFlags;
@@ -1014,7 +1014,7 @@ public:
 		UINT threadGroupCountX,
 		UINT threadGroupCountY,
 		UINT threadGroupCountZ,
-		DX12DispatchHookFlowDispatch::Fn original,
+		DX12NativeDispatch original,
 		UINT64 dispatchFlags)
 	{
 		DX12_PROF_API_SCOPE(Dispatch);
