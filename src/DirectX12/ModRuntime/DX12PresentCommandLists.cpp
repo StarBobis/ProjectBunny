@@ -21,6 +21,18 @@ bool StandaloneElement(const Bunny::DX12CustomShaderElementSpec &spec)
 	return _wcsicmp(spec.stageFiles[0].c_str(), L"null") && _wcsicmp(spec.stageFiles[4].c_str(), L"null");
 }
 
+bool IsPresentDraw(Bunny::CommandListActionKind kind)
+{
+	using Kind = Bunny::CommandListActionKind;
+	return kind == Kind::Draw || kind == Kind::DrawIndexed || kind == Kind::DrawIndexedAuto;
+}
+
+bool IsNamedBinding(const std::wstring &value)
+{
+	const auto name = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(value);
+	return !_wcsicmp(name.c_str(), L"null") || MigotoIniCommandListUtils::StartsWithI(name, L"Resource");
+}
+
 bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 {
 	using Kind = Bunny::CommandListActionKind;
@@ -35,13 +47,13 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 		return !action.batchDraws;
 	case Kind::ResourceAssignment:
 		return bool(action.preparedResourceReference);
-	case Kind::SetShaderResource: {
-		const auto name = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
+	case Kind::SetIndexBuffer:
+		return IsNamedBinding(action.resource);
+	case Kind::SetShaderResource:
 		return action.target.stage == Bunny::CommandListShaderStage::Pixel && !action.preserveSrvOnNull &&
 			action.target.slot < Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount &&
 			action.target.slot != Bunny::DX12CustomShaderRegisters::kIniParamsShaderRegister &&
-			(!_wcsicmp(name.c_str(), L"null") || MigotoIniCommandListUtils::StartsWithI(name, L"Resource"));
-	}
+			IsNamedBinding(action.resource);
 	case Kind::SetShader:
 		return element;
 	case Kind::SetRenderState:
@@ -51,7 +63,9 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 		}
 		return element;
 	case Kind::Draw:
-		return element && (action.argCount == 2 || action.argCount == 4);
+	case Kind::DrawIndexed:
+	case Kind::DrawIndexedAuto:
+		return element;
 	default:
 		return false;
 	}
@@ -89,6 +103,8 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 			program->elements.emplace(key, spec);
 		}
 	}
+	bool hasIndexBinding = false;
+	bool hasIndexedDraw = false;
 	for (const auto &[name, body] : lists) {
 		const bool element = program->elements.contains(name);
 		bool draws = false;
@@ -97,16 +113,24 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 				if (action.kind == Bunny::CommandListActionKind::Run &&
 					!lists.contains(Bunny::IniDocumentText::ToLower(action.commandList)))
 					return {};
-				if ((!element && program->elements.empty() && action.kind == Bunny::CommandListActionKind::SetShaderResource) ||
-					!CanRunAtPresent(action, element))
+				if (program->elements.empty() && (action.kind == Bunny::CommandListActionKind::SetShaderResource ||
+					action.kind == Bunny::CommandListActionKind::SetIndexBuffer))
 					return {};
-				draws |= action.kind == Bunny::CommandListActionKind::Draw;
+				if (!CanRunAtPresent(action, element))
+					return {};
+				hasIndexBinding |= action.kind == Bunny::CommandListActionKind::SetIndexBuffer;
+				hasIndexedDraw |= action.kind == Bunny::CommandListActionKind::DrawIndexed ||
+					action.kind == Bunny::CommandListActionKind::DrawIndexedAuto;
+				draws |= IsPresentDraw(action.kind);
 			}
 		}
 		// Preserve the historical implicit quad path for elements with no explicit draw.
 		if (element && !draws)
 			return {};
 	}
+	// An indexed program with no binding of its own needs the game recording context.
+	if (hasIndexedDraw && !hasIndexBinding)
+		return {};
 	program->lists = std::move(lists);
 	return program;
 }
@@ -128,6 +152,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	const auto generation = DX12ModGetReloadGenerationFast();
 	if (call.generation != generation) {
 		call.pixelTextures.clear();
+		call.indexResource.clear();
 		call.generation = generation;
 	}
 	if (!post || program.firstSample) {
@@ -150,13 +175,18 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		using Kind = Bunny::CommandListActionKind;
 		if (action.kind == Kind::SetShaderResource) {
 			BindPixelTexture(call, action);
+		} else if (action.kind == Kind::SetIndexBuffer) {
+			call.indexResource = gResourceAliases.Resolve(Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource));
+			if (!_wcsicmp(call.indexResource.c_str(), L"null"))
+				call.indexResource.clear();
 		} else if (action.kind == Kind::ResourceAssignment) {
 			DX12CommandListExecutor::RegisterResourceAlias(action);
-		} else if (action.kind == Kind::Draw && shader) {
+		} else if (IsPresentDraw(action.kind) && shader) {
 			DX12ModIaReplacement::DrawCall draw;
 			if (!ResolveDx12Draw(vm, action, draw))
 				return;
-			if (!draw.count || (draw.explicitInstances && !draw.instanceCount))
+			if ((draw.indexed && call.indexResource.empty()) || (!draw.count && !draw.autoCount) ||
+				(draw.explicitInstances && !draw.instanceCount))
 				return;
 			if (records.size() == Bunny::DX12CustomShaderRegisters::kMaxCustomElementsPerFrame) {
 				if (!overflowReported) {
@@ -171,6 +201,11 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			record.textureSlots = call.pixelTextures;
 			record.resolvedTextureSlots = true;
 			record.generation = generation;
+			if (draw.indexed) {
+				record.indexResource = call.indexResource;
+				record.baseVertex = draw.baseVertex;
+				record.autoIndexCount = draw.autoCount;
+			}
 			record.drawCount = draw.count;
 			record.drawStart = draw.start;
 			record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;

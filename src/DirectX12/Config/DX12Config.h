@@ -577,6 +577,12 @@ public:
 	std::shared_ptr<const PreparedResourceReference> preparedResourceReference;
 	// Literal arguments stay in args. Only script-valued operands need VM work at draw time.
 	std::vector<std::pair<uint32_t, std::wstring>> drawExpressions;
+
+	bool IsBaseVertexArgument(size_t index, unsigned count) const
+	{
+		return kind == CommandListActionKind::DrawIndexed &&
+			((count == 3 && index == 2) || (count == 5 && index == 3));
+	}
 };
 
 class CommandListConfig
@@ -857,22 +863,24 @@ inline bool MigotoCommandListParserText::ParseDrawArgs(
 	if (!action || expectedArgs > 5)
 		return false;
 
-	const bool instanced = expectedArgs >= 4;
+	const bool allowsExpressions = expectedArgs >= 4 || action->kind == CommandListActionKind::DrawIndexed;
 	const bool parsed = migoto::VisitDrawArguments(value, expectedArgs,
 		[&](size_t index, std::wstring_view argument) {
 			std::wstring token = IniDocumentText::Trim(std::wstring(argument));
 			if (token.empty())
 				return false;
-			if (!instanced)
+			if (!allowsExpressions)
 				return ParseUInt(token, &action->args[index]);
 
 			wchar_t *end = nullptr;
 			errno = 0;
 			const long long literal = std::wcstoll(token.c_str(), &end, 0);
 			if (*end == L'\0') {
-				const bool baseVertex = expectedArgs == 5 && index == 3;
+				const bool baseVertex = action->IsBaseVertexArgument(index, expectedArgs);
+				// Three-argument drawindexed also accepts the original unsigned base-vertex bit pattern.
+				const long long maximum = baseVertex && expectedArgs == 5 ? INT32_MAX : static_cast<long long>(UINT32_MAX);
 				if (errno == ERANGE || literal < (baseVertex ? INT32_MIN : 0) ||
-					literal > (baseVertex ? static_cast<long long>(INT32_MAX) : UINT32_MAX))
+					literal > maximum)
 					return false;
 				action->args[index] = static_cast<uint32_t>(literal);
 			} else {

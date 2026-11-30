@@ -3039,8 +3039,7 @@ void BuildDx12CompiledShaderOverridePlans(
 void ReleaseLoadedResourcesLocked();
 
 
-void MoveExpiredRetiredLoadedResourcesLocked(
-	std::vector<DX12RetiredLoadedResource> *expired);
+void RetireExpiredLoadedResources();
 
 
 DX12IaHashState EmptyIaHashState();

@@ -61,6 +61,7 @@ bool DX12ModNeedsPreSkinningUavProbe();
 bool DX12ModNeedsPreSkinningBindingTracking();
 bool DX12ModNeedsCommandListSubmissionNotifications();
 void DX12ModRunPresentMaintenance();
+void DX12ModRetirePresentResources();
 bool DX12ModMayNeedPreSkinIaViewExpansion(
 	const D3D12_VERTEX_BUFFER_VIEW *views, const bool *hasViews, UINT count);
 bool DX12ModShouldProbePreSkinningForCs(uint64_t computeShaderHash);
@@ -250,6 +251,7 @@ bool DX12ModQueuePresentCustomElements(
 // rather than a submission of its own.
 struct DX12PresentCall {
 	uint64_t generation = 0;
+	std::wstring indexResource;
 	std::vector<std::pair<UINT, std::wstring>> pixelTextures;
 };
 

@@ -2,6 +2,7 @@
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
 #include <tlhelp32.h>
+#include "IaBufferElementCount.h"
 #include "../Presentation/DX12SwapChainQueues.h"
 // Wrapper identity registry lock (DX12WrapperDetail::gWrapperLock), probed by
 // the freeze watchdog: a hang inside wrapper lookup (UnwrapResource and
@@ -174,7 +175,6 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 	ProcessDx12KeyBindingsForFrame(input);
 	MarkFrameBoundaryStage("pre_skin_clear");
 
-	std::vector<DX12RetiredLoadedResource> expired;
 	std::vector<ID3D12Resource*> releasePreSkinResources;
 	// Without pre-skin candidates there is no active-producer set to clear
 	// and no idle tracking to maintain: skip the per-frame exclusive lock
@@ -195,16 +195,6 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 		ClearActivePreSkinTextureOverridesLocked(&releasePreSkinResources);
 		ReleaseSRWLockExclusive(&gPreSkinLock);
 	}
-	// Best-effort: deferring expired-resource retirement by one frame is
-	// harmless, and the frame boundary must never block on the global mod
-	// lock while recording threads contend for shared acquisitions.
-	MarkFrameBoundaryStage("expired_retire");
-	if (TryAcquireSRWLockExclusive(&gModLock)) {
-		MoveExpiredRetiredLoadedResourcesLocked(&expired);
-		ReleaseSRWLockExclusive(&gModLock);
-	}
-	for (DX12RetiredLoadedResource &resource : expired)
-		ReleaseLoadedResourceObjects(&resource.resource);
 	MarkFrameBoundaryStage("pre_skin_release");
 	ReleaseMovedPreSkinResources(&releasePreSkinResources);
 
@@ -758,6 +748,8 @@ bool DX12ModQueuePresentCustomElements(
 
 namespace
 {
+	std::atomic<UINT64> sCustomShaderCacheGeneration{0};
+
 	// Lazily retire every custom-shader cache once per mod generation. Doing it
 	// at present time (the only consumer) avoids cross-thread deletion against
 	// the reload path; a stale PSO or bytecode would otherwise survive an
@@ -767,12 +759,12 @@ namespace
 	// because clearing those leaves the previously fetched pointers dangling.
 	bool RetireCustomShaderCachesForGeneration()
 	{
-		static std::atomic<UINT64> sCustomShaderCacheGeneration = 0;
 		const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 		if (sCustomShaderCacheGeneration.load(std::memory_order_acquire) == reloadGeneration)
 			return true;
 		if (!Bunny::DX12PresentOverlayChannel::AllRetired())
 			return false;
+		Bunny::DX12PresentOverlayChannel::ClearIndexBuffers();
 		Bunny::DX12CustomShaderPipelineCache::ClearAll();
 		Bunny::DX12IniParamsTexture::ClearAll();
 		Bunny::DX12CustomShaderTableHeap::ClearAll();
@@ -830,20 +822,32 @@ namespace
 	}
 }
 
+// Also runs on idle primary presents after the last mod or HUD is disabled.
+void DX12ModRetirePresentResources()
+{
+	const UINT64 generation = sCustomShaderCacheGeneration.load(std::memory_order_acquire);
+	if (generation && generation != DX12ModGetReloadGenerationFast()) {
+		std::unique_lock lock(Bunny::DX12PresentOverlayChannel::ComposeMutex(), std::try_to_lock);
+		if (!lock || !RetireCustomShaderCachesForGeneration())
+			return;
+	}
+	// The same submitted list may read scene-owned textures as well as its index buffer.
+	RetireExpiredLoadedResources();
+}
+
 // Replays the queued [Present] custom elements into an already-open list. The
 // caller owns the back-buffer barrier, the descriptor-heap state and the
 // submission, so every overlay source in a frame shares one list.
 bool DX12ModRecordPresentOverlay(
-	ID3D12GraphicsCommandList *commandList, UINT slotIndex,
+	ID3D12GraphicsCommandList *commandList, Bunny::DX12PresentOverlayChannel &channel,
 	ID3D12Device *device,
-	Bunny::DX12CustomShaderSurfaceCache *surfaceCache,
 	D3D12_CPU_DESCRIPTOR_HANDLE backBufferRtv,
 	DXGI_FORMAT backBufferFormat,
 	UINT backBufferWidth,
 	UINT backBufferHeight,
 	const std::vector<DX12ModIaReplacement::CustomElementRecord> &records)
 {
-	if (!commandList || !device || !surfaceCache || !backBufferRtv.ptr)
+	if (!commandList || !device || !backBufferRtv.ptr)
 		return false;
 
 	Bunny::DX12CustomShaderTableHeap *tableHeap =
@@ -854,6 +858,7 @@ bool DX12ModRecordPresentOverlay(
 		Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
 	if (!tableHeap || !iniParamsTexture || !rootSignature)
 		return false;
+	const UINT slotIndex = channel.RecordingSlot();
 	if (!tableHeap->BeginPresent(slotIndex))
 		return false;
 
@@ -864,6 +869,16 @@ bool DX12ModRecordPresentOverlay(
 			DX12_LOG("DX12CustomShaderDiag",
 				"event=replay_skip reason=invalid_spec");
 			continue;
+		}
+		D3D12_INDEX_BUFFER_VIEW indexView{};
+		UINT count = record.drawCount;
+		if (!record.indexResource.empty()) {
+			indexView = channel.IndexBufferView(record.indexResource);
+			const UINT available = migoto::IndexCount(indexView.SizeInBytes, 0, indexView.Format);
+			if (record.autoIndexCount)
+				count = available;
+			if (!indexView.BufferLocation || !count || record.drawStart > available || count > available - record.drawStart)
+				continue;
 		}
 		// Per-element table region + ini-params upload region (shared
 		// ordinal): CPU descriptor writes and upload memcpys land before
@@ -924,9 +939,12 @@ bool DX12ModRecordPresentOverlay(
 		scissor.right = static_cast<LONG>(backBufferWidth);
 		scissor.bottom = static_cast<LONG>(backBufferHeight);
 		commandList->RSSetScissorRects(1, &scissor);
-		commandList->DrawInstanced(
-			record.drawCount, record.drawInstanceCount,
-			record.drawStart, record.drawFirstInstance);
+		if (indexView.BufferLocation) {
+			commandList->IASetIndexBuffer(&indexView);
+			commandList->DrawIndexedInstanced(count, record.drawInstanceCount, record.drawStart, record.baseVertex, record.drawFirstInstance);
+		} else {
+			commandList->DrawInstanced(count, record.drawInstanceCount, record.drawStart, record.drawFirstInstance);
+		}
 		anyDrawn = true;
 		DX12_LOG_FLUSH("DX12CustomShaderDiag",
 			"event=element_drawn section=%S w=%u h=%u format=%d textures=%zu",
@@ -1021,7 +1039,7 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 			bool anyDrawn = false;
 			if (hasModOverlay)
 				anyDrawn |= DX12ModRecordPresentOverlay(
-					commandList, channel->RecordingSlot(), device, surfaceCache, rtv, format,
+					commandList, *channel, device, rtv, format,
 					width, height, records);
 			// Only the text/HUD record is timed separately: it is the part that
 			// does per-frame work of its own (a content-key compare, and a

@@ -377,6 +377,9 @@ public:
 		bool resolvedTextureSlots = false;
 		std::vector<float> iniParams; // kIniParamsFloat4Count * 4 floats
 		std::vector<std::pair<UINT, std::wstring>> textureSlots;
+		std::wstring indexResource;
+		INT baseVertex = 0;
+		bool autoIndexCount = false;
 		UINT drawCount = 4;
 		UINT drawStart = 0;
 		UINT drawInstanceCount = 1;

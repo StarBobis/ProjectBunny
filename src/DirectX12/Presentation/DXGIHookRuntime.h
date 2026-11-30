@@ -102,6 +102,7 @@ public:
 		DX12_DIAG_QPC(totalBegin);
 		DX12_DIAG_QPC(sliceBegin);
 		DX12ModRunPresentMaintenance();
+		DX12ModRetirePresentResources();
 		DX12_PROF_ADD_US("Present.present_maintenance", DX12_DIAG_ELAPSED_US(sliceBegin));
 
 		DX12_DIAG_QPC_RESET(sliceBegin);

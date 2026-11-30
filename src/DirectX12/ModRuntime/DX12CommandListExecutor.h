@@ -105,7 +105,7 @@ inline bool ResolveDx12Draw(MigotoCommandVmUtils::State &vm, const Bunny::Comman
 		using Parser = MigotoCommandVmUtils::ExpressionParser;
 		Parser parser(text, vm.Context(action.iniNamespace), Parser::Mode::Validated);
 		const double value = std::trunc(parser.Parse());
-		const bool baseVertex = action.argCount == 5 && index == 3;
+		const bool baseVertex = action.IsBaseVertexArgument(index, action.argCount);
 		if (!parser.ok || !std::isfinite(value) || value < (baseVertex ? INT32_MIN : 0) ||
 			value > (baseVertex ? static_cast<double>(INT32_MAX) : UINT32_MAX))
 			return false;
@@ -616,20 +616,10 @@ public:
 			DX12LoadedResource *resource =
 				EnsureLoadedResourceForPreSkin(mDevice, indexResource);
 			if (resource && resource->resource) {
-				const DXGI_FORMAT indexFormat =
-					resource->format == DXGI_FORMAT_R16_UINT ||
-					resource->format == DXGI_FORMAT_R32_UINT ?
-						resource->format :
-						(mCurrentIaState.hasIndexBuffer &&
-						 mCurrentIaState.indexView.Format != DXGI_FORMAT_UNKNOWN ?
-							mCurrentIaState.indexView.Format :
-							DXGI_FORMAT_R32_UINT);
+				const auto fallback = mCurrentIaState.hasIndexBuffer && mCurrentIaState.indexView.Format != DXGI_FORMAT_UNKNOWN ?
+					mCurrentIaState.indexView.Format : DXGI_FORMAT_R32_UINT;
+				mCurrentIaState.indexView = resource->IndexView(fallback);
 				mCurrentIaState.hasIndexBuffer = true;
-				mCurrentIaState.indexView.BufferLocation =
-					resource->resource->GetGPUVirtualAddress();
-				mCurrentIaState.indexView.SizeInBytes = static_cast<UINT>(
-					(std::min)(resource->byteWidth, static_cast<UINT64>(UINT_MAX)));
-				mCurrentIaState.indexView.Format = indexFormat;
 				// Must use the same hash function as Hunting/Dump/runtime
 				// matching (DX12HashIaBufferContentView, full-resource
 				// semantics): the state produced here feeds
@@ -639,7 +629,7 @@ public:
 					mCurrentIaState.indexView.BufferLocation,
 					mCurrentIaState.indexView.SizeInBytes,
 					0,
-					static_cast<UINT>(indexFormat),
+					static_cast<UINT>(mCurrentIaState.indexView.Format),
 					0);
 			}
 		}
@@ -2028,7 +2018,7 @@ public:
 				for (const Bunny::CommandListAction &action : commandList.actions) {
 					if (Bunny::IsAutomaticDraw(action.kind))
 						return;
-					if (action.kind == Bunny::CommandListActionKind::DrawIndexed && action.argCount == 5)
+					if (action.kind == Bunny::CommandListActionKind::DrawIndexed)
 						return;
 					if (action.kind == Bunny::CommandListActionKind::Draw &&
 					    action.argCount >= 2) {

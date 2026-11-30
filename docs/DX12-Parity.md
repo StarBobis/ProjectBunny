@@ -9,7 +9,7 @@
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
 | 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
 | 资源与匹配 | 基本文件资源、别名、固定槽捕获、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
-| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、二进制着色器替换、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV | 其他阶段替换、图形状态合并、输入布局、流输出、同一命令列表逐绘制切换 IA 绑定、间接命令、Present 独立元素的索引绘制、文本补丁 |
+| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、二进制着色器替换、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引并绘制 | 其他阶段替换、图形状态合并、顶点输入布局和流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
 | 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
 
 每轮用生产入口做功能回归，共享逻辑同时跑 DX11 回归。驱动特有能力按具体效果评估。WARP 或离线配置回归覆盖的阶段与实机游戏复测分别记录。
@@ -49,6 +49,18 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-11-30 交接 · 第 34 轮
+
+基线为 `3b786c9`。在主交换链的 `[Present]` 中，独立 VS/PS 元素可以使用 Mod 自带的 R16/R32 索引缓冲区，执行 `drawindexed`、`drawindexedinstanced` 和 `drawindexed = auto`。绑定时解析别名，每条绘制记录当时的绑定和参数。普通三参数索引绘制也支持用表达式计算起始索引和有符号基顶点。使用路径和 INI 示例见[图形元素](../usage/dx12/custom-shaders.md)。
+
+索引数量复用 DX11 和 DX12 共用的 `migoto::IndexCount`。DX12 的场景替换和 Present 使用相同的索引视图构造。设备通道持有该代绘制实际引用的资源，重载后等最后一次提交的 fence 完成再释放。空帧也执行到期清理。没有自有索引绑定的调用链保留原有首个游戏 draw 的触发时机。旧元素回放遇到显式索引绘制时跳过，避免用默认四顶点图形替代。
+
+DX12 Release 的 17 项 CTest 全部通过，见 `build/r34-dx12-ctest.log`。`TestPresentIndexBuffers` 在 WARP 的 Present/Present1 上读回左右像素，覆盖 R16/R32、跳过前置索引、绘制第二个实例、自动计数包含第二个三角形、逐条切换别名、空绑定、错误格式、超范围、零实例和缺失文件重载。另在绘制回调处核对三参数表达式产生的负基顶点。队列阻塞时卸载最后一个 Mod，推进超过八个 CPU 帧后，销毁回调仍未触发。放行 GPU 后读回原定画面，下一次空闲 Present 触发旧索引资源的销毁回调。目标游戏、硬件 GPU 和跨物理设备切换仍待验证。
+
+DX11 上游仍为 `9c6b40d5`，新增提交为 0。DX11 Release 完整 CTest 17/17 通过，日志为 `build/r34-dx11-ctest.log`。VitePress 文档构建通过。x64 Release TIMING 包的三个 DLL 与各自的构建输出逐个核对了 SHA-256。`d3d12.dll` 为 `F2AF73EBB8558A6C72DB1EF17DD7CA748DD0C88BA18DDFF0064639E95CDD6477`，包内 DLL 通过独立 WARP 进程的调试层、Hunting 和 HUD 检查。日志为 `build/r34-final-package.log` 和 `build/r34-package-hud.log`。
+
+下一轮可从顶点输入接手。DX11 的 `UpdateInputLayout` 修改当前已绑定布局，独立 DX12 元素的 `DX12CustomShaderPipeline` 当前创建空布局。应先区分两种使用场景，再分别核对 Mod 自带 VB 的步长、`draw = auto` 和游戏布局覆盖。依赖游戏 IA 状态的绘制、`from_caller` 和间接命令仍待对齐。
 
 ## 2026-11-30 交接 · 第 33 轮
 

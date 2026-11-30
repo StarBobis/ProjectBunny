@@ -11,6 +11,7 @@
 // code.
 #include "../DX12CommandFlow.h"
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -53,6 +54,14 @@ public:
 	D3D12_RESOURCE_STATES uavState = D3D12_RESOURCE_STATE_COPY_DEST;
 	std::wstring name;
 	std::wstring path;
+
+	D3D12_INDEX_BUFFER_VIEW IndexView(DXGI_FORMAT fallback = DXGI_FORMAT_R32_UINT) const
+	{
+		if (!resource)
+			return {};
+		const auto indexFormat = format == DXGI_FORMAT_R16_UINT || format == DXGI_FORMAT_R32_UINT ? format : fallback;
+		return {resource->GetGPUVirtualAddress(), static_cast<UINT>((std::min)(byteWidth, UINT64{UINT_MAX})), indexFormat};
+	}
 };
 
 

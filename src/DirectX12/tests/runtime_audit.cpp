@@ -2672,6 +2672,114 @@ std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *
 	return pixels;
 }
 
+template<class Load>
+void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain,
+	const std::filesystem::path &dir, const Load &load)
+{
+	const std::array<uint16_t, 4> narrow{0, 9, 10, 11};
+	const std::array<uint32_t, 5> wide{0, 0, 9, 10, 11};
+	const std::array<uint32_t, 6> automatic{9, 9, 9, 9, 10, 11};
+	const auto write = [&](const wchar_t *name, const auto &indices) {
+		std::ofstream file(dir / name, std::ios::binary);
+		file.write(reinterpret_cast<const char *>(indices.data()), sizeof(indices));
+		Require(file.good(), "write typed mod index buffer");
+	};
+	write(L"narrow.ib", narrow);
+	write(L"wide.ib", wide);
+	write(L"auto.ib", automatic);
+	std::ofstream(dir / L"indexed-vs.hlsl") <<
+		"Texture1D<float4> p:register(t120);float4 main(uint i:SV_VertexID,uint n:SV_InstanceID):SV_Position{"
+		"float4 v=p.Load(int2(2,0));if((v.z!=0 && i<3)||(v.w!=0 && n==0))return float4(-5,-5,0,1);"
+		"i%=3;return float4(i==1?3:-1,i==2?3:-1,0,1);}";
+	std::ofstream(dir / L"indexed-ps.hlsl") <<
+		"Texture1D<float4> p:register(t120);float4 main(float4 xy:SV_Position):SV_Target{"
+		"float2 v=p.Load(int2(2,0)).xy;if(v.x<2 && (v.x>0)!=(xy.x>=32))discard;"
+		"return float4(v.y==1||v.y==4,v.y==2||v.y==4,v.y==3||v.y==4,1);}";
+	const std::string ini =
+		"global $mode=0\nglobal $start=1\nglobal $base=3\n[Present]\n"
+		"ResourceChosen=ref ResourceNarrow\nib=ref ResourceChosen\nResourceChosen=ref ResourceWide\n"
+		"post run=CustomShaderIndexed\n[CustomShaderIndexed]\nvs=indexed-vs.hlsl\nps=indexed-ps.hlsl\ncull=none\n"
+		"x2=2\ny2=0\nz2=0\nw2=0\ndraw=3,0\nz2=1\n"
+		"if $mode==0\nx2=0\ny2=1\ndrawindexed=3,$start,-$base\n"
+		"ib=ResourceChosen\nx2=1\ny2=2\nw2=1\ndrawindexedinstanced=3,2,2,-3,4\n"
+		"else\nib=resourceauto\ny2=3\ndrawindexed=auto\nendif\n"
+		"x2=2\ny2=4\nw2=0\nib=ResourceWide\ndrawindexed=4,2,0\ndrawindexed=3,4294967295,0\n"
+		"drawindexedinstanced=3,0,2,0,0\nib=null\ndrawindexed=3,2,0\n"
+		"ib=ResourceBadFormat\ndrawindexed=3,2,0\nib=ResourceLate\nx2=1\ndrawindexed=3,2,0\n"
+		"[ResourceNarrow]\nformat=R16_UINT\nfilename=narrow.ib\n[ResourceWide]\nformat=R32_UINT\nfilename=wide.ib\n"
+		"[ResourceAuto]\nformat=R32_UINT\nfilename=auto.ib\n[ResourceBadFormat]\nformat=R32_FLOAT\nfilename=wide.ib\n"
+		"[ResourceLate]\nformat=R32_UINT\nfilename=late.ib\n";
+	load(ini);
+	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "owned index bindings run without a game draw");
+	DXGI_PRESENT_PARAMETERS parameters{};
+	Check(chain->Present1(0, 0, &parameters));
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xff0000ff,0xff00ff00},
+		"R16 and R32 index ranges and a second instance reach distinct halves, invalid draws preserve both");
+	MigotoCommandVmUtils::SetGlobal(L"$mode", 1);
+	write(L"late.ib", wide);
+	Check(chain->Present(0, 0));
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xffff0000,0xffff0000},
+		"auto includes the second triangle and the missing binding stays unavailable until reload");
+	write(L"narrow.ib", std::array<uint16_t, 4>{9, 9, 9, 9});
+	load(ini);
+	Check(chain->Present(0, 0));
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xff000000,0xffffffff},
+		"reload reads changed index bytes and retries a previously missing resource");
+	// Hold a real overlay submission while reloading. Advance the ordinary resource
+	// retirement clock without blocking DXGI on the deliberately stalled queue.
+	ComPtr<IDXGISwapChain3> native;
+	Check(DX12Wrapper::Unwrap(chain)->QueryInterface(IID_PPV_ARGS(&native)));
+	ComPtr<ID3D12Fence> gate;
+	Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+	MigotoCommandVmUtils::SetGlobal(L"$mode", 1);
+	static std::atomic<bool> indexBufferDestroyed{false};
+	indexBufferDestroyed.store(false);
+	Check(queue->Wait(gate.Get(), 1));
+	try {
+		DX12PresentCall call;
+		DX12ModRunPresentPhase(native.Get(), call, false);
+		Require(DX12ModRunPresentPhase(native.Get(), call, true), "submit indexed overlay behind a queue fence");
+		const auto buffer = std::find_if(gLoadedResources.begin(), gLoadedResources.end(),
+			[](const auto &entry) { return !_wcsicmp(entry.first.c_str(), L"ResourceAuto"); });
+		Require(buffer != gLoadedResources.end() && buffer->second.resource, "find the buffer consumed by the queued draw");
+		ComPtr<ID3DDestructionNotifier> notifier;
+		Check(buffer->second.resource->QueryInterface(IID_PPV_ARGS(&notifier)));
+		UINT callback = 0;
+		Check(notifier->RegisterDestructionCallback([](void *) { indexBufferDestroyed.store(true); }, nullptr, &callback));
+		notifier.Reset();
+		load("");
+		for (LONG i = 0; i <= RetiredLoadedResourcePresentDelay; ++i)
+			DX12RuntimeState::IncrementPresentCount(DX12RuntimeState::BeginPresent());
+		DX12ModRetirePresentResources();
+		Require(!gRetiredLoadedResources.empty() && !indexBufferDestroyed.load() && !Bunny::DX12PresentOverlayChannel::AllRetired(),
+			"resources remain alive past the CPU retirement delay while overlay work is pending");
+	} catch (...) {
+		gate->Signal(1);
+		Drain(device, queue);
+		throw;
+	}
+	Check(gate->Signal(1));
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xffff0000,0xffffffff},
+		"queued indexed draws retain their generation's automatic and explicit buffers through reload");
+	Check(chain->Present(0, 0));
+	Require(indexBufferDestroyed.load() && gRetiredLoadedResources.empty(),
+		"idle Present releases the old index buffer after GPU completion");
+	load("global $inherited=0\n[Present]\n$inherited=$inherited+1\nrun=CustomShaderHostIndex\n"
+		"[CustomShaderHostIndex]\nvs=indexed-vs.hlsl\nps=indexed-ps.hlsl\ndrawindexed=3,0,0\n");
+	Require(DX12ModPresentReplacementPendingForCurrentPresent(), "an inherited index binding stays on the game draw path");
+	Check(chain->Present(0, 0));
+	MigotoCommandVmUtils::State hostVm;
+	Require(hostVm.Evaluate(L"$inherited") == 0, "no partial execution of a host-indexed program");
+	List hostDraw(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	DX12ModIaReplacement replacement{};
+	DX12ModPreparePresentReplacement(hostDraw.list.Get(), &replacement);
+	Require(hostVm.Evaluate(L"$inherited") == 1 && replacement.customElementRecords.empty(),
+		"the game draw executes the list without substituting an implicit quad for the indexed element");
+	Check(hostDraw.list->Close());
+	for (const auto *name : {L"narrow.ib", L"wide.ib", L"auto.ib", L"late.ib", L"indexed-vs.hlsl", L"indexed-ps.hlsl"})
+		std::filesystem::remove(dir / name);
+}
+
 void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary)
 {
 	using Vm = MigotoCommandVmUtils;
@@ -2734,6 +2842,7 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Require(chain3->GetCurrentBackBufferIndex() == previous && vm.Evaluate(L"$runs") == 2 &&
 		ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{0xff0000ff,0xffff0000},
 		"pre renders both draws into the previously presented flip-sequential buffer");
+	TestPresentIndexBuffers(device, queue, chain3.Get(), dir, load);
 	load("global $mixed=0\n[Present]\n$mixed=$mixed+1\nrun=CommandListHostIA\n"
 		"[CommandListHostIA]\nvb0=ResourceHost\ndraw=3,0\n");
 	Require(DX12ModPresentReplacementPendingForCurrentPresent(), "mixed graph retains its draw hook");
@@ -3033,7 +3142,7 @@ void TestInstancedDraws(ID3D12Device *device)
 		L"draw=4,1\ndrawindexedinstanced=0,0,0,-2147483648,4294967295\n"
 		L"[CommandListDynamic]\nlocal $start = 2\n"
 		L"drawindexedinstanced=6, $instances+1, $start, -$start, 11\n"
-		L"drawinstanced=4,nan,0,0\ndrawinstanced=4,4294967296.0,0,0\n"
+		L"drawindexed=3,$start,-$start\ndrawinstanced=4,nan,0,0\ndrawinstanced=4,4294967296.0,0,0\n"
 		L"drawinstanced=4,1+,0,0\n"
 		L"[CommandListInvalid]\ndrawinstanced=2,1,0\ndrawindexedinstanced=1,2,3,4,5,6\n"
 		L"drawinstanced=2,-1,0,0\ndrawindexedinstanced=1,1,0,2147483648,0\n"
@@ -3067,7 +3176,7 @@ void TestInstancedDraws(ID3D12Device *device)
 	DX12IaReplacementDrawExecutor(native.list.Get(), callbacks).ExecuteReplacementDraws(replacement, activeIa, &original);
 	const std::vector<std::array<int64_t, 6>> expected{
 		{0,9,2,3,0,4}, {1,8,5,2,-3,7}, {0,4,13,1,0,21}, {1,0,0,0,INT32_MIN,UINT32_MAX},
-		{1,6,3,2,-2,11}, {1,6,7,2,-2,11}};
+		{1,6,3,2,-2,11}, {1,3,13,2,-2,21}, {1,6,7,2,-2,11}, {1,3,13,2,-2,21}};
 	Require(recordedDraws == expected, "explicit instance parameters, dynamic values and inherited legacy draw");
 	auto elements = std::make_shared<DX12CustomShaderElementMap>();
 	Bunny::DX12CustomShaderElementParser::BuildRegistry(lists, elements.get());

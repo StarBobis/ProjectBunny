@@ -22,6 +22,7 @@
 #include <Windows.h>
 #include <d3d12.h>
 #include <dxgi1_3.h>
+#include <wrl/client.h>
 
 #include <cstring>
 #include <mutex>
@@ -1094,6 +1095,17 @@ public:
 		return mutex;
 	}
 
+	// Accessed under ComposeMutex. Keep the buffer behind each GPU address alive until
+	// all submissions of this generation retire, including across a configuration reload.
+	D3D12_INDEX_BUFFER_VIEW IndexBufferView(const std::wstring &name);
+
+	static void ClearIndexBuffers()
+	{
+		std::lock_guard lock(Mutex());
+		for (auto &entry : Instances())
+			entry.second->mIndexBuffers.clear();
+	}
+
 	UINT RecordingSlot() const { return mCursor; }
 
 	bool Valid() const
@@ -1294,6 +1306,11 @@ private:
 
 	ID3D12Device *mDevice = nullptr;
 	UINT mSlotCount = 0;
+	struct IndexBuffer {
+		Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+		D3D12_INDEX_BUFFER_VIEW view{};
+	};
+	std::unordered_map<std::wstring, IndexBuffer> mIndexBuffers;
 	Slot mSlots[kSlots];
 	ID3D12CommandQueue *mQueue = nullptr;
 	bool mFaulted = false;

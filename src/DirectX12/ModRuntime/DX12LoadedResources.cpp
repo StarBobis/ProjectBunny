@@ -885,6 +885,48 @@ bool DX12ResolveStaticIaReplacement(
 }
 
 
+D3D12_INDEX_BUFFER_VIEW Bunny::DX12PresentOverlayChannel::IndexBufferView(const std::wstring &name)
+{
+	auto [entry, inserted] = mIndexBuffers.try_emplace(name);
+	auto &buffer = entry->second;
+	if (!inserted)
+		return buffer.view;
+
+	// The phased Present owns gKeyFrameMutex, which also serializes INI publication.
+	auto config = gModResources.find(name);
+	if (config == gModResources.end())
+		config = std::find_if(gModResources.begin(), gModResources.end(),
+			[&](const auto &item) { return !_wcsicmp(item.first.c_str(), name.c_str()); });
+	if (config == gModResources.end() || config->second.recordingComputeResource || !ResourceConfigLooksLikeBuffer(config->second))
+		return {};
+	const auto format = ParseDx12ResourceFormat(config->second.format);
+	if (!config->second.format.empty() && format != DXGI_FORMAT_R16_UINT && format != DXGI_FORMAT_R32_UINT)
+		return {};
+
+	const auto *loaded = EnsureLoadedResourceForPreSkin(mDevice, config->first);
+	if (!loaded || !loaded->resource)
+		return {};
+	Microsoft::WRL::ComPtr<ID3D12Device> owner;
+	if (FAILED(loaded->resource->GetDevice(IID_PPV_ARGS(&owner))))
+		return {};
+	if (DX12Wrapper::Unwrap(owner.Get()) == DX12Wrapper::Unwrap(mDevice)) {
+		buffer.view = loaded->IndexView();
+		buffer.resource = loaded->resource;
+	} else {
+		// A recreated primary chain can use another device with the same INI. The
+		// scene's resident buffer remains owned by its original device.
+		DX12ResidentResourceBuildResult local;
+		BuildLoadedBufferResource(mDevice, config->first, config->second, gBaseDir, &local);
+		if (local.available) {
+			buffer.view = local.resource.IndexView();
+			buffer.resource.Attach(local.resource.resource);
+		}
+	}
+	return buffer.view;
+}
+
+static std::atomic<bool> sHasRetiredLoadedResources{false};
+
 void ReleaseLoadedResourcesLocked()
 {
 	for (auto &item : gLoadedResources) {
@@ -895,27 +937,29 @@ void ReleaseLoadedResourcesLocked()
 		item.second = DX12LoadedResource();
 	}
 	gLoadedResources.clear();
+	sHasRetiredLoadedResources.store(!gRetiredLoadedResources.empty(), std::memory_order_relaxed);
 }
 
 
-void MoveExpiredRetiredLoadedResourcesLocked(
-	std::vector<DX12RetiredLoadedResource> *expired)
+void RetireExpiredLoadedResources()
 {
-	if (!expired)
+	if (!sHasRetiredLoadedResources.load(std::memory_order_relaxed) || !TryAcquireSRWLockExclusive(&gModLock))
 		return;
-	expired->clear();
-	if (gActiveLoadedResourceSnapshots != 0)
-		return;
-	const LONG present = DX12RuntimeState::GetPresentCount();
-	auto it = gRetiredLoadedResources.begin();
-	while (it != gRetiredLoadedResources.end()) {
-		if (present - it->retirePresent < RetiredLoadedResourcePresentDelay) {
-			++it;
-			continue;
-		}
-		expired->push_back(*it);
-		it = gRetiredLoadedResources.erase(it);
+	std::vector<DX12RetiredLoadedResource> expired;
+	if (!gActiveLoadedResourceSnapshots) {
+		const LONG present = DX12RuntimeState::GetPresentCount();
+		// ReleaseLoadedResourcesLocked appends each batch in Present order.
+		const auto firstLive = std::find_if(gRetiredLoadedResources.begin(), gRetiredLoadedResources.end(),
+			[present](const DX12RetiredLoadedResource &entry) {
+				return static_cast<UINT>(present) - static_cast<UINT>(entry.retirePresent) < RetiredLoadedResourcePresentDelay;
+			});
+		expired.assign(std::make_move_iterator(gRetiredLoadedResources.begin()), std::make_move_iterator(firstLive));
+		gRetiredLoadedResources.erase(gRetiredLoadedResources.begin(), firstLive);
 	}
+	sHasRetiredLoadedResources.store(!gRetiredLoadedResources.empty(), std::memory_order_relaxed);
+	ReleaseSRWLockExclusive(&gModLock);
+	for (auto &entry : expired)
+		ReleaseLoadedResourceObjects(&entry.resource);
 }
 
 
