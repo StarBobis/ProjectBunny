@@ -3,6 +3,9 @@
 #pragma once
 
 #include "DXGIHookRuntime.h"
+#include "../ModRuntime/DX12CustomCompute.h"
+#include "../Runtime/DX12SubmitWakeTrace.h"
+#include "../Runtime/DX12GpuTimeline.h"
 
 // Frame-boundary breadcrumb DX12MarkStage is declared in Core/Diag/DX12Diag.h
 // (TIMING: real store; RELEASE: inline no-op).
@@ -520,7 +523,7 @@ public:
 		DX12_PROF_FRAME_ENTER("PresentWrapper", swapChain);
 		DX12_DIAG_QPC(sliceBegin);
 		// Load even on the skipAll path, before sampling keys under the new input policy.
-		DX12ModMaybeRunDeferredInitialLoad();
+		DX12Runtime::PreparePresent();
 		const auto input = DXGIHookRuntime::ConsumeUiActionsForFrame();
 
 		static volatile LONG firstPresentLog = 0;
@@ -663,7 +666,7 @@ public:
 		DX12_PROF_FRAME_ENTER("Present1Wrapper", swapChain);
 		DX12_DIAG_QPC(sliceBegin);
 		// Load even on the skipAll path, before sampling keys under the new input policy.
-		DX12ModMaybeRunDeferredInitialLoad();
+		DX12Runtime::PreparePresent();
 		const auto input = DXGIHookRuntime::ConsumeUiActionsForFrame();
 
 		static volatile LONG firstPresent1Log = 0;
@@ -935,6 +938,13 @@ public:
 		UINT64 drawFlags)
 	{
 		DX12_PROF_API_SCOPE(DrawIndexedInstanced);
+		if (original && DX12DrawHookFlow::CanForwardBoundIndexedDraw(
+			runtimeState, drawFlags, indexCountPerInstance, startIndexLocation)) {
+			DX12SubmitWakeTrace::CpuScope pass(DX12SubmitWakeTrace::CpuStage::BoundIndexPassthrough);
+			original(commandList, indexCountPerInstance, instanceCount,
+				startIndexLocation, baseVertexLocation, startInstanceLocation);
+			return;
+		}
 		if (!(drawFlags & (DX12HotPathState::MASK_DRAW_WORK |
 				DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
@@ -1048,8 +1058,13 @@ public:
 		DX12_PROF_API_SCOPE(QueueSignal);
 		ID3D12Fence *unwrappedFence = UnwrapFence(fence);
 		DX12_DIAG_QPC(begin);
+		const auto wakeTrace = DX12SubmitWakeTrace::Begin();
 		HRESULT hr = original ? original(queue, unwrappedFence, value) :
 			queue->Signal(unwrappedFence, value);
+		DX12SubmitWakeTrace::End(wakeTrace, DX12SubmitWakeTrace::Operation::QueueSignal,
+			queue, static_cast<DWORD>(hr), unwrappedFence, value);
+		if (SUCCEEDED(hr) && DX12Mcp::Tracing.load(std::memory_order_relaxed))
+			DX12Mcp::Record(DX12Mcp::Operation::Signal, nullptr, queue, unwrappedFence, 0, 0, 0, value);
 		DX12_PROF_ADD_US("Fence.op", DX12_DIAG_ELAPSED_US(begin));
 		return hr;
 	}
@@ -1063,8 +1078,14 @@ public:
 		DX12_PROF_API_SCOPE(QueueWait);
 		ID3D12Fence *unwrappedFence = UnwrapFence(fence);
 		DX12_DIAG_QPC(begin);
-		HRESULT hr = original ? original(queue, unwrappedFence, value) :
-			queue->Wait(unwrappedFence, value);
+		const auto wakeTrace = DX12SubmitWakeTrace::Begin();
+		const HRESULT hr = DX12GpuTimeline::Active.load(std::memory_order_relaxed)
+			? DX12GpuTimeline::Wait(queue, unwrappedFence, value, original)
+			: (original ? original(queue, unwrappedFence, value) : queue->Wait(unwrappedFence, value));
+		DX12SubmitWakeTrace::End(wakeTrace, DX12SubmitWakeTrace::Operation::QueueWait,
+			queue, static_cast<DWORD>(hr), unwrappedFence, value);
+		if (SUCCEEDED(hr) && DX12Mcp::Tracing.load(std::memory_order_relaxed))
+			DX12Mcp::Record(DX12Mcp::Operation::Wait, nullptr, queue, unwrappedFence, 0, 0, 0, value);
 		DX12_PROF_ADD_US("Fence.op", DX12_DIAG_ELAPSED_US(begin));
 		return hr;
 	}
@@ -1107,9 +1128,12 @@ public:
 
 	static HRESULT CloseCommandList(
 		ID3D12GraphicsCommandList *commandList,
+		DX12SimulateContext &runtimeState,
 		DX12CommandListHookSignatures::CloseCommandList original)
 	{
 		DX12_PROF_API_SCOPE(CloseCommandList);
+		if (runtimeState.recordingComputeResources)
+			DX12FinishRecordingComputeResources(commandList, *runtimeState.recordingComputeResources);
 		return original ? original(commandList) : commandList->Close();
 	}
 
@@ -1167,17 +1191,27 @@ public:
 		std::vector<D3D12_RESOURCE_BARRIER> &unwrappedBarriers =
 			runtimeState ? runtimeState->barrierScratch : localBarriers;
 		DX12_PROF_STAGE_BEGIN(BarrierUnwrap);
-		UnwrapResourceBarrierArray(barriers, numBarriers, &unwrappedBarriers, &activeBarriers);
+		{
+			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::BarrierUnwrap);
+			UnwrapResourceBarrierArray(barriers, numBarriers, &unwrappedBarriers, &activeBarriers);
+		}
 		DX12_PROF_STAGE_END(BarrierUnwrap);
 		DX12_PROF_STAGE_BEGIN(BarrierCapture);
-		DX12CommandListStateFlow::CaptureResourceBarrier(commandList, numBarriers, activeBarriers);
+		{
+			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::BarrierCapture);
+			DX12CommandListRuntime::ObserveVertexBufferBarriers(runtimeState, numBarriers, activeBarriers);
+			DX12CommandListStateFlow::CaptureResourceBarrier(commandList, numBarriers, activeBarriers);
+		}
 		DX12_PROF_STAGE_END(BarrierCapture);
-		if (!skipReadback)
-			DX12ReadbackForwardBarriers(commandList, numBarriers, activeBarriers, original);
-		else if (original)
-			original(commandList, numBarriers, activeBarriers);
-		else
-			commandList->ResourceBarrier(numBarriers, activeBarriers);
+		{
+			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::BarrierForward);
+			if (!skipReadback)
+				DX12ReadbackForwardBarriers(commandList, numBarriers, activeBarriers, original);
+			else if (original)
+				original(commandList, numBarriers, activeBarriers);
+			else
+				commandList->ResourceBarrier(numBarriers, activeBarriers);
+		}
 		DX12_PROF_STAGE_END(ResourceBarrier);
 	}
 
@@ -1407,6 +1441,9 @@ public:
 		}
 		const bool changed = DX12CommandListStateFlow::CaptureIndexBuffer(
 			commandList, runtimeState, activeView);
+		if (runtimeState && runtimeState->drawDecision.indexedDrawCandidates &&
+			!DX12InternalReplayState::IsActive())
+			DX12CommandListRuntime::PrepareBoundIndexVerdict(runtimeState);
 		if (!changed)
 			return;
 		if (original)

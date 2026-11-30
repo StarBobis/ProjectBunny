@@ -17,7 +17,9 @@
 
 #include <Windows.h>
 #include <d3dcompiler.h>
+#include <d3d12shader.h>
 #include <dxcapi.h>
+#include <wrl/client.h>
 
 #include <Shlwapi.h>
 
@@ -139,6 +141,27 @@ public:
 			"vs_6_0", "hs_6_0", "ds_6_0", "gs_6_0", "ps_6_0", "cs_6_0"
 		};
 		return stage < 6 ? kProfiles[stage] : "";
+	}
+
+	static HRESULT Reflect(const void *bytes, SIZE_T size, ID3D12ShaderReflection **result)
+	{
+		if (!bytes || !size || !result)
+			return E_INVALIDARG;
+		*result = nullptr;
+		const HRESULT legacy = D3DReflect(bytes, size, IID_PPV_ARGS(result));
+		if (SUCCEEDED(legacy) || size > UINT_MAX || !EnsureDxcLoaded())
+			return legacy;
+		Microsoft::WRL::ComPtr<IDxcBlobEncoding> blob;
+		Microsoft::WRL::ComPtr<IDxcContainerReflection> container;
+		HRESULT hr = sUtils->CreateBlob(bytes, static_cast<UINT32>(size), DXC_CP_ACP, &blob);
+		if (SUCCEEDED(hr))
+			hr = sCreateInstance(CLSID_DxcContainerReflection, IID_PPV_ARGS(&container));
+		if (SUCCEEDED(hr))
+			hr = container->Load(blob.Get());
+		UINT32 part = 0;
+		if (SUCCEEDED(hr))
+			hr = container->FindFirstPartKind(DXC_PART_DXIL, &part);
+		return SUCCEEDED(hr) ? container->GetPartReflection(part, IID_PPV_ARGS(result)) : hr;
 	}
 
 	static const char *DefineForStage(size_t stage)

@@ -97,6 +97,7 @@ public:
 	inline static std::atomic<FrameTiming> frameTiming{FrameTiming{0, 0, 0, 0}};
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
+	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
 
 	class ExpressionContext
 	{
@@ -108,6 +109,13 @@ public:
 		bool requireDeclaredVariables = false;
 		IniEvaluation iniEvaluation = IniEvaluation::Runtime;
 		std::optional<unsigned> huntingMode;
+		const void *resourceContext = nullptr;
+		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
+		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
+		void *pixelSrvContext = nullptr;
+		const float *localIniParams = nullptr;
+		unsigned localIniParamSlots = 0;
+		bool computeDispatchSucceeded = false;
 	};
 
 	class ExpressionParser
@@ -417,6 +425,14 @@ public:
 			if (pos < text->size() && IsIdentifierStart((*text)[pos])) {
 				const std::wstring name = ParseIdentifier();
 				if (!Match(L"(")) {
+					if (pos < text->size() && (*text)[pos] == L'-' && Match(L"->size")) {
+						if (context.iniEvaluation != IniEvaluation::Runtime || name.front() == L'$') {
+							ok = false;
+							return 0.f;
+						}
+						return mode == Mode::Validate || !context.resourceSize ? 0.f :
+							static_cast<float>(context.resourceSize(context.resourceContext, name, context.iniNamespace));
+					}
 					float constant;
 					switch (migoto::ReadGraphicsConstant(name, constant)) {
 					case migoto::GraphicsConstant::Value:
@@ -441,6 +457,20 @@ public:
 					return mode == Mode::Validate ? 0.0f : LookupIdentifier(name);
 				}
 				const auto normalized = MigotoIniCommandListUtils::ToLower(name);
+				if (const auto property = GetPixelSrvProperty(normalized)) {
+					const float slot = *property == PixelSrvProperty::ColorTargetCount ? 0.0f : ParseOr();
+					if (!Match(L")") || context.iniEvaluation != IniEvaluation::Runtime)
+						ok = false;
+					if (analysis)
+						analysis->Operator(normalized);
+					if (!ok || mode == Mode::Validate || !context.pixelSrvProperty ||
+						!(slot >= 0 && slot < 4294967296.0f) || std::floor(slot) != slot)
+						return *property == PixelSrvProperty::ColorTargetCount ? -1.0f : 0.0f;
+					const auto value = context.pixelSrvProperty(context.pixelSrvContext, static_cast<unsigned>(slot), *property);
+					if (*property == PixelSrvProperty::ColorTargetCount && value == (std::numeric_limits<unsigned>::max)())
+						return -1.0f;
+					return static_cast<float>(value);
+				}
 				const bool random = normalized == L"random";
 				const auto *function = random ? nullptr : migoto::unary::Find(normalized);
 				if (!random && !function) {
@@ -517,6 +547,17 @@ public:
 		static bool IsNumberStart(wchar_t ch)
 		{
 			return (ch >= L'0' && ch <= L'9') || ch == L'.';
+		}
+
+		static std::optional<PixelSrvProperty> GetPixelSrvProperty(std::wstring_view name)
+		{
+			if (name == L"ps_srv_format") return PixelSrvProperty::Format;
+			if (name == L"ps_srv_width") return PixelSrvProperty::Width;
+			if (name == L"ps_srv_height") return PixelSrvProperty::Height;
+			if (name == L"ps_srv_mips") return PixelSrvProperty::Mips;
+			if (name == L"ps_declares_texture") return PixelSrvProperty::DeclaredTexture;
+			if (name == L"draw_rt_count") return PixelSrvProperty::ColorTargetCount;
+			return std::nullopt;
 		}
 
 		static bool IsIdentifierStart(wchar_t ch)
@@ -709,6 +750,13 @@ public:
 		DrawCallParameters call;
 		std::optional<unsigned> huntingMode;
 		GlobalVariables *initializing = nullptr;
+		const void *resourceContext = nullptr;
+		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
+		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
+		void *pixelSrvContext = nullptr;
+		float *localIniParams = nullptr;
+		unsigned localIniParamSlots = 0;
+		bool computeDispatchSucceeded = false;
 		std::vector<BranchFrame> branches;
 		std::vector<PostAssignment> postAssignments;
 
@@ -736,6 +784,13 @@ public:
 			context.iniNamespace = iniNamespace;
 			context.initializing = initializing;
 			context.huntingMode = huntingMode;
+			context.resourceContext = resourceContext;
+			context.resourceSize = resourceSize;
+			context.pixelSrvProperty = pixelSrvProperty;
+			context.pixelSrvContext = pixelSrvContext;
+			context.localIniParams = localIniParams;
+			context.localIniParamSlots = localIniParamSlots;
+			context.computeDispatchSucceeded = computeDispatchSucceeded;
 			return context;
 		}
 
@@ -777,6 +832,13 @@ public:
 		{
 			if (name.empty())
 				return;
+			migoto::IniParameterName parameter{};
+			if (localIniParams && migoto::ParseIniParameterName(name.c_str(), parameter)) {
+				if (static_cast<unsigned>(parameter.index) < localIniParamSlots)
+					localIniParams[IniParamComponentOffset(parameter)] = expression.empty() ? 0.f :
+						static_cast<float>(Evaluate(expression, iniNamespace));
+				return;
+			}
 			const auto context = Context(iniNamespace);
 			if (auto *local = FindLocal(context, name)) {
 				*local = expression.empty() ? 0.0 : Evaluate(expression, iniNamespace);
@@ -935,12 +997,22 @@ public:
 		return nullptr;
 	}
 
+	static unsigned IniParamComponentOffset(const migoto::IniParameterName &name)
+	{
+		return static_cast<unsigned>(name.index) * 4 +
+			static_cast<unsigned>(std::wstring_view(L"xyzw").find(name.component));
+	}
+
 	static double LookupVariable(ExpressionContext context, const std::wstring &name,
 		std::optional<FrameTiming> *timingSample = nullptr, bool *missing = nullptr)
 	{
 		std::wstring normalized = NormalizeVariableName(name);
 		if (auto *local = FindLocal(context, normalized))
 			return *local;
+		migoto::IniParameterName parameter{};
+		if (context.localIniParams && migoto::ParseIniParameterName(normalized.c_str(), parameter))
+			return static_cast<unsigned>(parameter.index) < context.localIniParamSlots ?
+				context.localIniParams[IniParamComponentOffset(parameter)] : 0.0;
 
 		if (normalized == L"hunting") {
 			if (context.huntingMode)
@@ -965,6 +1037,7 @@ public:
 			static constexpr DrawCallParameters noCall{};
 			const auto &call = context.call ? *context.call : noCall;
 			if (normalized == L"draw_type") return static_cast<float>(call.type);
+			if (normalized == L"compute_dispatch_succeeded") return context.computeDispatchSucceeded;
 			if (normalized == L"vertex_count") return static_cast<float>(call.VertexCount);
 			if (normalized == L"index_count") return static_cast<float>(call.IndexCount);
 			if (normalized == L"instance_count") return static_cast<float>(call.InstanceCount);
@@ -974,6 +1047,9 @@ public:
 			if (normalized == L"thread_group_count_x") return static_cast<float>(call.ThreadGroupCountX);
 			if (normalized == L"thread_group_count_y") return static_cast<float>(call.ThreadGroupCountY);
 			if (normalized == L"thread_group_count_z") return static_cast<float>(call.ThreadGroupCountZ);
+			if (normalized.size() == 8 && normalized.compare(0, 7, L"ps_hash") == 0 &&
+				normalized.back() >= L'0' && normalized.back() <= L'3')
+				return static_cast<std::uint16_t>(call.PixelShaderHash >> (16 * (normalized.back() - L'0')));
 		}
 		if (normalized == L"inf" || normalized == L"infinity")
 			return std::numeric_limits<double>::infinity();

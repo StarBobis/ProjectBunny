@@ -45,6 +45,8 @@ public:
 		bool reverse = false;
 		migoto::InputCombination combination;
 		bool wasDown = false;
+		bool physicalDown = false;
+		bool injectedDown = false;
 		migoto::InputDelayState delayState;
 	};
 
@@ -275,35 +277,59 @@ public:
 			if (migoto::InputBindingSuppressed(blocked, binding.inputScope))
 				continue;
 			for (Trigger &trigger : binding.triggers) {
-				const bool down = trigger.combination.Active(downKey, controllers);
-				if (!trigger.delayState.EventDue(down, trigger.wasDown, binding.delays, clock))
-					continue;
-				if (!down && (binding.type != BindingType::Hold || !binding.active))
-					continue;
-				if (binding.type == BindingType::Cycle && !SelectCycleStep(binding, state, trigger.reverse))
-					continue;
-				const bool allowed = !down || ConditionActive(binding);
-				if (allowed) {
-					const bool releases = !down || (binding.type == BindingType::Toggle && binding.active);
-					const bool saves = !binding.active && (binding.type == BindingType::Hold || binding.type == BindingType::Toggle);
-					const size_t index = binding.type == BindingType::Cycle ? binding.cycle.index : 0;
-					ScheduleVariables(binding, state, index, releases, saves, clock());
-					binding.active = !releases;
-					const auto &command = AtStep(binding.runCommandLists, index);
-					if (!command.empty()) {
-						run(command, releases);
-						if (!releases && !saves)
-							post.push_back(&command);
-					}
-				}
-				if (down && g_keyPressSink)
-					EmitKeyPressDiag(binding, trigger, allowed);
+				trigger.physicalDown = trigger.combination.Active(downKey, controllers);
+				const bool down = trigger.physicalDown || trigger.injectedDown;
+				if (trigger.delayState.EventDue(down, trigger.wasDown, binding.delays, clock))
+					ApplyTrigger(binding, trigger, state, down, run, clock, post);
 			}
 		}
 		if (!state.pending.empty())
 			state.Update(clock());
 		for (const auto *command : post)
 			run(*command, true);
+	}
+
+	template <class Run>
+	static void InjectBinding(Binding &binding, Trigger &trigger, FrameState &state, bool pressed, Run run)
+	{
+		const bool down = pressed || trigger.physicalDown;
+		trigger.injectedDown = pressed;
+		if (down == trigger.wasDown)
+			return;
+		trigger.wasDown = down;
+		trigger.delayState = {};
+		std::vector<const std::wstring *> post;
+		ApplyTrigger(binding, trigger, state, down, run, GetTickCount64, post);
+		if (!state.pending.empty())
+			state.Update(GetTickCount64());
+		for (const auto *command : post)
+			run(*command, true);
+	}
+
+	template <class Run, class Clock>
+	static void ApplyTrigger(Binding &binding, Trigger &trigger, FrameState &state, bool down, Run run, Clock clock,
+		std::vector<const std::wstring *> &post)
+	{
+		if (!down && (binding.type != BindingType::Hold || !binding.active))
+			return;
+		if (binding.type == BindingType::Cycle && !SelectCycleStep(binding, state, trigger.reverse))
+			return;
+		const bool allowed = !down || ConditionActive(binding);
+		if (allowed) {
+			const bool releases = !down || (binding.type == BindingType::Toggle && binding.active);
+			const bool saves = !binding.active && (binding.type == BindingType::Hold || binding.type == BindingType::Toggle);
+			const size_t index = binding.type == BindingType::Cycle ? binding.cycle.index : 0;
+			ScheduleVariables(binding, state, index, releases, saves, clock());
+			binding.active = !releases;
+			const auto &command = AtStep(binding.runCommandLists, index);
+			if (!command.empty()) {
+				run(command, releases);
+				if (!releases && !saves)
+					post.push_back(&command);
+			}
+		}
+		if (down && g_keyPressSink)
+			EmitKeyPressDiag(binding, trigger, allowed);
 	}
 
 	static bool StartsWithI(const std::wstring &value, const wchar_t *prefix)

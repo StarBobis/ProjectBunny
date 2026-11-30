@@ -47,7 +47,7 @@ public:
 		// the HUD off must not pay a shared atomic per submission. The gate is
 		// tested first so the HUD-less path is a single predicted-not-taken
 		// branch on an L1-resident flag, exactly like the DX12_PROF_* macros.
-		if (DX12DiagProf::Enabled() && numCommandLists)
+		if (DX12DiagProf::FrameTelemetryEnabled() && numCommandLists)
 			DX12RuntimeState::CountFrameWork();
 		DX12_DIAG_QPC(totalBegin);
 		// Submission-gap probe: wall clock and this thread's CPU time since the

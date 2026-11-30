@@ -12,6 +12,9 @@ public:
 	bool indexBufferHashValid = false;
 	uint32_t indexBufferHash = 0;
 	UINT64 indexBufferHashResolveGeneration = 0;
+	UINT64 indexCandidateReloadGeneration = 0;
+	uint32_t indexCandidateHash = 0;
+	bool indexCandidateAbsent = false;
 	bool indexBufferResolved = false;
 	DX12BufferResourceSummary indexBufferResource = {};
 	bool hasVertexBuffer[32] = {};
@@ -456,6 +459,7 @@ public:
 	DX12IaHashTargetPlan directTargetPlan;
 	DX12DrawMatchUsage targetDrawMatchUsage;
 	DX12DrawMatchUsage directTargetDrawMatchUsage;
+	std::shared_ptr<const std::vector<uint32_t>> indexedDrawCandidates;
 	std::shared_ptr<const DX12ModIaReplacement> staticReplacementSnapshot;
 	bool staticReplacementReady = false;
 
@@ -480,6 +484,7 @@ public:
 		directTargetPlan.ResetPreservingCapacity();
 		targetDrawMatchUsage = DX12DrawMatchUsage();
 		directTargetDrawMatchUsage = DX12DrawMatchUsage();
+		indexedDrawCandidates.reset();
 		staticReplacementSnapshot.reset();
 		staticReplacementReady = false;
 	}

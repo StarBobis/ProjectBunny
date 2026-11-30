@@ -89,16 +89,14 @@ bool FindTargetTextureOverride(
 	std::vector<DX12TextureOverrideMatch> *matches,
 	const std::vector<DX12CurrentShaderResourceBinding> *preResolvedGraphicsSrvs = nullptr);
 
-// Build the fully resolved graphics SRV bindings for one descriptor-target
-// resource override, layering the replacement descriptor over baseBindings (or
-// over the command list's current bindings when baseBindings is null).
+// Resolve one replacement resource for a descriptor target, with its draw texture when requested.
 bool BuildResolvedDescriptorBindingsForResourceOverride(
 	ID3D12Device *device,
 	ID3D12GraphicsCommandList *commandList,
 	const Bunny::CommandListTarget &target,
 	const std::wstring &resourceName,
-	const std::vector<DX12ResolvedGraphicsSrvBinding> *baseBindings,
-	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings);
+	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings,
+	DX12LoadedResource **drawTexture);
 
 // Resolve the command list's current graphics SRV bindings into replacement
 // bindings, and cache the result on the runtime state for the descriptor query

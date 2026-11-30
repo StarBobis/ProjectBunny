@@ -47,6 +47,9 @@ class PipeError(Exception):
 
 
 class Pipe:
+    prefix = PIPE_PREFIX
+    backend = "DX11"
+
     def __init__(self, pid, describe_target):
         self.pid = pid
         self.describe_target = describe_target
@@ -76,7 +79,7 @@ class Pipe:
         self.target = None
 
     def connect(self, target_id=None):
-        name = "\\\\.\\pipe\\" + PIPE_PREFIX + str(self.pid)
+        name = "\\\\.\\pipe\\" + self.prefix + str(self.pid)
         deadline = time.monotonic() + 2
         while True:
             handle = self.api.CreateFileW(name, 0xC0000000, 0, None, 3, 0, None)
@@ -84,7 +87,7 @@ class Pipe:
                 break
             code = ctypes.get_last_error()
             if code != 231 or time.monotonic() >= deadline:
-                raise PipeError(f"Could not connect to DX11 PID {self.pid} (Win32 {code}). Check mcp_enabled and Present.")
+                raise PipeError(f"Could not connect to {self.backend} PID {self.pid} (Win32 {code}). Check mcp_enabled and Present.")
             time.sleep(0.025)
         self.handle = handle
         peer = wintypes.DWORD()
@@ -128,24 +131,24 @@ class Pipe:
         if not self.api.WriteFile(self.handle, request, len(data), ctypes.byref(count), None) or count.value != len(data):
             code = ctypes.get_last_error()
             self.close()
-            raise PipeError(f"DX11 pipe write failed (Win32 {code}).")
+            raise PipeError(f"{self.backend} pipe write failed (Win32 {code}).")
         deadline = time.monotonic() + timeout
         while True:
             if not self.api.PeekNamedPipe(self.handle, None, 0, None, ctypes.byref(count), None):
                 code = ctypes.get_last_error()
                 self.close()
-                raise PipeError(f"DX11 pipe disconnected before the result (Win32 {code}).")
+                raise PipeError(f"{self.backend} pipe disconnected before the result (Win32 {code}).")
             if count.value:
                 break
             if time.monotonic() >= deadline:
                 self.close()
-                raise PipeError("DX11 did not return a result before the deadline. Check status before repeating actions.")
+                raise PipeError(f"{self.backend} did not return a result before the deadline. Check status before repeating actions.")
             time.sleep(0.005)
         response = ctypes.create_string_buffer(65536)
         if not self.api.ReadFile(self.handle, response, len(response), ctypes.byref(count), None):
             code = ctypes.get_last_error()
             self.close()
-            raise PipeError(f"DX11 pipe read failed (Win32 {code}).")
+            raise PipeError(f"{self.backend} pipe read failed (Win32 {code}).")
         payload = response.raw[:count.value]
         if payload.startswith(b"B"):
             return payload[1:]
@@ -158,8 +161,8 @@ class Pipe:
 class TargetConnection:
     """One FIFO queue and one pipe for each render endpoint."""
 
-    def __init__(self, pid, describe_target):
-        self.pipe = Pipe(pid, describe_target)
+    def __init__(self, pid, describe_target, pipe_class=Pipe):
+        self.pipe = pipe_class(pid, describe_target)
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"dx11-{pid}")
         self.last_request = None
 
@@ -177,12 +180,15 @@ class TargetConnection:
 
 
 class Bridge:
+    pipe_class = Pipe
+    backend = "dx11"
+
     def __init__(self, default_pid, output_dir):
         self.default_pid = default_pid
         self.output_dir = output_dir
         self.connections = {}
-        self.process_query = Transport()
-        self.monitor = Monitor()
+        self.process_query = Transport(self.backend.upper())
+        self.monitor = Monitor(self.backend.upper())
         self.monitor_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dx11-monitor-tools")
         self.tools = {}
         self._register()
@@ -191,7 +197,7 @@ class Bridge:
         if target_id:
             match = re.fullmatch(r"([1-9][0-9]{0,9}):([0-9a-fA-F]{16})", target_id)
             if not match or int(match[1]) > 0xFFFFFFFF or int(match[2], 16) == 0:
-                raise PipeError("Use a target_id returned by dx11_discover.", "TARGET_ID_INVALID")
+                raise PipeError(f"Use a target_id returned by {self.backend}_discover.", "TARGET_ID_INVALID")
             if pid is not None and pid != int(match[1]):
                 raise PipeError("pid and target_id refer to different processes.", "TARGET_CONFLICT")
             return int(match[1]), target_id.lower()
@@ -199,7 +205,7 @@ class Bridge:
         if pid is None:
             candidates = self.live_pids()
             if len(candidates) != 1:
-                raise PipeError(f"Select a pid or target_id from dx11_discover. Available PIDs: {candidates}",
+                raise PipeError(f"Select a pid or target_id from {self.backend}_discover. Available PIDs: {candidates}",
                                 "TARGET_REQUIRED")
             pid = candidates[0]
         return pid, None
@@ -210,11 +216,10 @@ class Bridge:
                 connection.close()
                 del self.connections[pid]
 
-    @staticmethod
-    def live_pids():
+    def live_pids(self):
         pids = []
         for name in os.listdir("\\\\.\\pipe\\"):
-            suffix = name.removeprefix(PIPE_PREFIX)
+            suffix = name.removeprefix(self.pipe_class.prefix)
             if suffix != name and suffix.isascii() and suffix.isdecimal():
                 pids.append(int(suffix))
         return sorted(pids)
@@ -234,9 +239,9 @@ class Bridge:
         props = dict(properties or {})
         if pipe:
             props["pid"] = integer("Game process ID. Optional when exactly one endpoint exists.", 1)
-            props["target_id"] = string("Stable process instance from dx11_discover, including PID and creation time.")
+            props["target_id"] = string(f"Stable process instance from {self.backend}_discover, including PID and creation time.")
         schema = {"type": "object", "properties": props, "required": list(required), "additionalProperties": False}
-        self.tools["dx11_" + name] = ({"name": "dx11_" + name, "description": description, "inputSchema": schema},
+        self.tools[self.backend + "_" + name] = ({"name": self.backend + "_" + name, "description": description, "inputSchema": schema},
                                       callback, pipe)
 
     def _register(self):
@@ -401,7 +406,7 @@ class Bridge:
                                             or not prop.get("minLength", 0) <= len(value) <= prop.get("maxLength", 1024)):
                 raise ValueError(f"{key} is outside its allowed string values.")
         if not pipe:
-            if name == "dx11_discover":
+            if name == f"{self.backend}_discover":
                 result = Future()
                 result.set_result(handler(**arguments))
                 return result
@@ -411,9 +416,9 @@ class Bridge:
             live = self.live_pids()
             self.prune_connections(live)
             if pid not in live:
-                raise PipeError(f"DX11 endpoint for PID {pid} is unavailable. Rediscover running instances.",
+                raise PipeError(f"{self.backend.upper()} endpoint for PID {pid} is unavailable. Rediscover running instances.",
                                 "TARGET_UNAVAILABLE")
-            self.connections[pid] = TargetConnection(pid, self.process_query.target)
+            self.connections[pid] = TargetConnection(pid, self.process_query.target, self.pipe_class)
         return self.connections[pid].submit(handler, target_id, arguments)
 
     def call(self, name, arguments):
@@ -644,7 +649,7 @@ def serve(bridge):
                 supported = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
                 version = params.get("protocolVersion")
                 result = {"protocolVersion": version if version in supported else "2025-11-25",
-                          "capabilities": {"tools": {}}, "serverInfo": {"name": "projectbunny-dx11", "version": "1.0"}}
+                          "capabilities": {"tools": {}}, "serverInfo": {"name": f"projectbunny-{bridge.backend}", "version": "1.0"}}
             elif method == "ping":
                 result = {}
             elif method == "tools/list":

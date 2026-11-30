@@ -124,6 +124,8 @@ public:
 	static bool Unregister(ID3D12GraphicsCommandList *commandList);
 	static void Reset(DX12SimulateContext *state, ID3D12PipelineState *initialState);
 	static void Reset(ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *initialState);
+	static void ObserveVertexBufferBarriers(
+		DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers);
 	static DX12CompiledDispatchDecision BuildDispatchDecision(
 		ID3D12PipelineState *pipelineState,
 		bool hasShaderOverrides,
@@ -169,6 +171,7 @@ public:
 	// Cross-TU cached per-view IA hash builders (DX11-style: hash saved at bind
 	// time, reused at draw time, invalidated by content generation).
 	static uint32_t GetOrBuildCachedIndexViewHash(DX12ActiveIaState *ia);
+	static void PrepareBoundIndexVerdict(DX12SimulateContext *state);
 	static uint32_t GetOrBuildCachedVertexViewHash(DX12ActiveIaState *ia, UINT slot);
 	static DX12IaHashStateCacheKey BuildIaHashStateCacheKeyForTargetsCached(DX12SimulateContext *state, UINT cacheSlot, const DX12IaHashTargetPlan &targetPlan, bool indexed, UINT vertexCount, UINT indexCount, UINT firstVertex, UINT firstIndex, INT baseVertex);
 	static ID3D12PipelineState *GetPipelineState(ID3D12GraphicsCommandList *commandList);

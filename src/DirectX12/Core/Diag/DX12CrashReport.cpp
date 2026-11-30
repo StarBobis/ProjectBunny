@@ -2,6 +2,7 @@
 // that leaves a readable report in d3d12_log.txt plus a minidump next to it.
 // See DX12CrashReport.h for why this exists and which question it answers.
 #include "DX12CrashReport.h"
+#include "Runtime/DX12McpMonitor.h"
 
 #if defined(DX12_RELEASE_TIMING)
 
@@ -89,8 +90,6 @@ namespace
 	// analysis scripts keep working on it.
 	void Report(const char *func, const char *format, ...)
 	{
-		if (gLogFd < 0)
-			return;
 		int length = snprintf(gLine, sizeof(gLine), "time=%llu,func=%s,",
 			static_cast<unsigned long long>(GetTickCount64()), func);
 		if (length < 0 || length >= static_cast<int>(sizeof(gLine)))
@@ -105,11 +104,14 @@ namespace
 		size_t total = static_cast<size_t>(length) + static_cast<size_t>(written);
 		if (total > sizeof(gLine) - 2)
 			total = sizeof(gLine) - 2;
+		gLine[total] = '\0';
+		DX12McpMonitor::Emit(DX12McpMonitor::Kind::Warning, gLine);
 		gLine[total++] = '\n';
 		// One unbuffered write per line: the process can die in the middle of
 		// its own report, and a buffered report that never reaches the disk is
 		// exactly the failure this file exists to remove.
-		_write(gLogFd, gLine, static_cast<unsigned>(total));
+		if (gLogFd >= 0)
+			_write(gLogFd, gLine, static_cast<unsigned>(total));
 	}
 
 	// dbghelp needs the unwind tables of every module on the stack, otherwise
@@ -229,6 +231,11 @@ namespace
 	BOOL CALLBACK DumpMemoryCallback(PVOID, const PMINIDUMP_CALLBACK_INPUT input,
 		PMINIDUMP_CALLBACK_OUTPUT output)
 	{
+		if (input->CallbackType == ReadMemoryFailureCallback) {
+			// DbgHelp identifies optional memory that disappeared during capture.
+			output->Status = S_OK;
+			return TRUE;
+		}
 		if (input->CallbackType != MemoryCallback)
 			return TRUE;
 		if (gCodePageCursor == gCodePageCount)
@@ -353,7 +360,12 @@ namespace
 		wchar_t path[MAX_PATH] = {};
 		swprintf(path, ARRAYSIZE(path), L"%s\\d3d12_crash_%s.dmp", directory, stamp);
 
-		HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+		wchar_t temporary[MAX_PATH] = {};
+		if (_snwprintf_s(temporary, _countof(temporary), _TRUNCATE, L"%s.%lu.tmp", path, GetCurrentProcessId()) < 0) {
+			Report("DX12CrashDump", "status=path_too_long");
+			return;
+		}
+		HANDLE file = CreateFileW(temporary, GENERIC_WRITE, 0, nullptr,
 			CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (file == INVALID_HANDLE_VALUE) {
 			Report("DX12CrashDump", "status=create_failed,error=%lu,path=%S",
@@ -370,25 +382,42 @@ namespace
 		// carries the symbolized stack, so the dump is a second opinion.
 		const MINIDUMP_TYPE type = static_cast<MINIDUMP_TYPE>(
 			MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory |
-			MiniDumpWithUnloadedModules);
+			MiniDumpWithUnloadedModules | MiniDumpWithFullMemoryInfo);
 		gCodePageCursor = 0;
 		MINIDUMP_CALLBACK_INFORMATION callback = {};
 		callback.CallbackRoutine = DumpMemoryCallback;
-		const BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(),
+		BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(),
 			file, type, &dumpInfo, nullptr, &callback);
+		DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+		if (!ok && (error == ERROR_PARTIAL_COPY || error == static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY)))) {
+			// Keep the exception, stacks and module inventory if optional pages
+			// cannot be captured by this version of DbgHelp.
+			Report("DX12CrashDump", "status=retry_core_streams,error=%lu", error);
+			LARGE_INTEGER start{};
+			const auto core = static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo |
+				MiniDumpWithUnloadedModules | MiniDumpWithFullMemoryInfo);
+			ok = SetFilePointerEx(file, start, nullptr, FILE_BEGIN) && SetEndOfFile(file) &&
+				MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, core, &dumpInfo, nullptr, nullptr);
+			error = ok ? ERROR_SUCCESS : GetLastError();
+		}
 		LARGE_INTEGER size = {};
 		GetFileSizeEx(file, &size);
 		CloseHandle(file);
-		if (ok)
+		if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING)) {
 			Report("DX12CrashDump", "status=ok,bytes=%lld,path=%S",
 				static_cast<long long>(size.QuadPart), path);
-		else
-			Report("DX12CrashDump", "status=write_failed,error=%lu,path=%S",
-				GetLastError(), path);
+			return;
+		}
+		if (ok)
+			error = GetLastError();
+		DeleteFileW(temporary);
+		Report("DX12CrashDump", "status=write_failed,error=%lu,path=%S", error, path);
 	}
 
 	void WriteReport(EXCEPTION_POINTERS *exception)
 	{
+		DX12McpMonitor::Emit(DX12McpMonitor::Kind::Failure, "unhandled_exception",
+			exception && exception->ExceptionRecord ? exception->ExceptionRecord->ExceptionCode : 0);
 		wchar_t directory[MAX_PATH] = {};
 		if (!ModuleDirectory(directory, ARRAYSIZE(directory)))
 			return;
@@ -421,9 +450,6 @@ namespace
 				_O_WRONLY | _O_APPEND | _O_CREAT | _O_BINARY, _SH_DENYNO,
 				_S_IREAD | _S_IWRITE) != 0)
 			gLogFd = -1;
-		if (gLogFd < 0)
-			return;
-
 		const DWORD threadId = GetCurrentThreadId();
 		Report("DX12Crash", "event=detected,threadId=%lu,mode=%s",
 			threadId, logIsFree ? "log" : "separate_file");
@@ -490,7 +516,8 @@ namespace
 
 		Report("DX12Crash", "event=report_done,file=%S,mode=%s", reportPath,
 			logIsFree ? "log" : "separate_file");
-		_close(gLogFd);
+		if (gLogFd >= 0)
+			_close(gLogFd);
 		gLogFd = -1;
 	}
 

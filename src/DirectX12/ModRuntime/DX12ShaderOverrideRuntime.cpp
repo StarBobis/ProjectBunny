@@ -1,6 +1,8 @@
 // DX12ShaderOverrideRuntime.cpp: shader override runtime: PSO records, override plans, caches and pipeline replacement.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
+#include "DX12CustomShaderCompile.h"
+#include "DX12CustomShaderPipeline.h"
 
 
 void ReleaseStoredPso(DX12StoredPso *record)
@@ -149,14 +151,15 @@ bool DX12ModNeedsShaderDescriptorTracking()
 
 bool DX12ModHasActiveTextureOverrides()
 {
-	return gHasTextureOverrides != 0 &&
+	return DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute) &&
+		   gHasTextureOverrides != 0 &&
 		   gHasShaderTriggeredTextureOverrides != 0;
 }
 
 
 bool DX12ModHasConfiguredTextureOverrides()
 {
-	return gHasTextureOverrides != 0;
+	return gHasTextureOverrides != 0 && DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute);
 }
 
 
@@ -169,22 +172,27 @@ bool DX12ModNeedsPresentReplacement()
 
 UINT32 DX12ModGetHotPathFlags()
 {
+	using namespace DX12StageGates;
+	if (!Enabled(Gate::ModExecute))
+		return 0;
 	UINT32 flags = 0;
 	const bool hasShaderOverrides =
 		gHasShaderOverrides != 0 || gHasShaderRegexes != 0;
 	const bool hasTextureOverrides =
 		gHasTextureOverrides != 0 &&
 		gHasShaderTriggeredTextureOverrides != 0;
-	const bool hasDrawOverrideWork =
-		hasShaderOverrides || hasTextureOverrides;
+	const bool hasDrawOverrideWork = Enabled(Gate::ModDrawMatch) &&
+		(hasShaderOverrides || hasTextureOverrides);
+	const bool present = gHasPresentRuntimeEffect != 0 && Enabled(Gate::ModPresent);
 
-	if (hasShaderOverrides)
+	if (hasShaderOverrides && (Enabled(Gate::ModDrawMatch) ||
+		Enabled(Gate::ModShaderPso) || Enabled(Gate::ModDispatch)))
 		flags |= DX12_MOD_HOT_SHADER_OVERRIDES;
-	if ((hasDrawOverrideWork || gHasPresentRuntimeEffect != 0) && gHasIaResidentStateRequirements != 0)
+	if ((hasDrawOverrideWork || present) && gHasIaResidentStateRequirements != 0)
 		flags |= DX12_MOD_HOT_IA_RESIDENT_STATE;
-	if (gHasPresentRuntimeEffect != 0)
+	if (present)
 		flags |= DX12_MOD_HOT_PRESENT_REPLACEMENT;
-	if (hasTextureOverrides &&
+	if (Enabled(Gate::ModPreskinProbe) && hasTextureOverrides &&
 		gHasPreSkinTextureOverrideCandidates != 0)
 	{
 		flags |= DX12_MOD_HOT_PRE_SKIN_PROBE;
@@ -196,13 +204,15 @@ UINT32 DX12ModGetHotPathFlags()
 			flags |= DX12_MOD_HOT_PRE_SKIN_BINDING_TRACK;
 		}
 	}
-	if (hasTextureOverrides &&
+	if (Enabled(Gate::ModDrawSrv) && hasTextureOverrides &&
 		gHasDrawSrvTextureReplacementOverrides != 0)
 		flags |= DX12_MOD_HOT_DRAW_SRV_SLOT_REPLACEMENT;
-	if (gHasShaderDescriptorTextureOverrideTriggers != 0)
+	if (CompleteLogical() && gHasShaderDescriptorTextureOverrideTriggers != 0)
 	{
 		flags |= DX12_MOD_HOT_SHADER_DESCRIPTOR_TRACK;
 	}
+	if (gHasCustomCompute != 0 && Enabled(Gate::ModCustomCompute))
+		flags |= DX12_MOD_HOT_CUSTOM_COMPUTE;
 	// Plan step 3.2: bind-time static IA replacements keep their staleness
 	// bookkeeping on DX12ActiveIaState (checked lazily by
 	// RestoreStaleStaticIaBindings once per content/resolve generation change).
@@ -210,7 +220,7 @@ UINT32 DX12ModGetHotPathFlags()
 	// is deliberately NOT forced here: static IA replacement is unrelated to
 	// shader overrides, and forcing the flag made every draw enter the full
 	// HandleDrawOverrides chain (plan fix B).
-	if (gHasStaticIaReplacements != 0)
+	if (DX12HasStaticIaReplacements())
 		flags |= DX12_MOD_HOT_IA_RESIDENT_STATE;
 	return flags;
 }
@@ -1103,7 +1113,8 @@ bool DX12ModCompileDrawDecision(
 
 	const bool activeShaderOverrides = DX12ModHasActiveShaderOverrides();
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
-	if (!pipelineState || !activeShaderOverrides) {
+	if (!pipelineState || !activeShaderOverrides ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawMatch)) {
 		decision->SetNoopNeverMatches(
 			pipelineState, reloadGeneration, activeShaderOverrides);
 		return true;
@@ -1202,7 +1213,7 @@ bool DX12ModCompileDrawDecision(
 	bool skipDispatch = false;
 	DX12ModGetPipelineStateSkipFlags(
 		pipelineState, nullptr, &skipDraw, &skipDispatch);
-	const bool shaderOverrideSkip = skipDraw;
+	const bool shaderOverrideSkip = skipDraw && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply);
 	const bool descriptorTrackingNeeded =
 		DX12ModNeedsShaderDescriptorTracking();
 	decision->SetFromTargetPlan(
@@ -1217,6 +1228,18 @@ bool DX12ModCompileDrawDecision(
 	// descriptors, so the draw path can skip SRV binding resolution entirely.
 	decision->descriptorTargetsStatic =
 		DX12StaticTextureReplacementAllDescriptorOverridesStatic();
+	const auto onlyIndexHash = [](const DX12IaHashTargetPlan &plan) {
+		return plan.hasTextureOverrideChecks && plan.requireIndexBuffer &&
+			!plan.requireAllIaBuffers && !plan.hasDescriptorTargets && !plan.requireVertexBufferMask;
+	};
+	if (decision->kind == DX12CompiledDrawDecisionKind::NeedsIaHash && directTextureChecksOnly &&
+		targetPlanResolved && directTargetPlanResolved &&
+		onlyIndexHash(targetPlan) && onlyIndexHash(directTargetPlan) &&
+		TryAcquireSRWLockShared(&gModLock)) {
+		if (gReloadGeneration == reloadGeneration)
+			decision->indexedDrawCandidates = gIndexedDrawCandidates;
+		ReleaseSRWLockShared(&gModLock);
+	}
 	return true;
 }
 
@@ -1692,14 +1715,20 @@ bool DX12ModPrepareShaderOverrideReplacement(
 			reloadGeneration,
 			configSnapshot);
 	}
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawCommands))
+		return false;
 
 	ID3D12Device *device = AcquireModDeviceFast(commandList, cachedDevice);
 	const bool deviceFromCache = (cachedDevice != nullptr);
 	if (!device)
 		return false;
 	std::vector<DX12PendingResourceViewRequest> pendingResourceViews;
+	DrawCallParameters vmCall = call;
+	DX12PsoShaderInfo shaderInfo{};
+	if (pipelineState && DX12GetPipelineStateShaderInfo(pipelineState, &shaderInfo) && shaderInfo.hasPS)
+		vmCall.PixelShaderHash = shaderInfo.ps;
 	DX12CommandListExecutor executor(
-		device, commandList, iaState, call,
+		device, commandList, iaState, vmCall,
 		replacement, &pendingResourceViews);
 	executor.SetExecutionMode(true, true);
 	executor.SetSkipDirectDescriptorTargets(skipDirectDescriptorTargets);
@@ -1711,11 +1740,19 @@ bool DX12ModPrepareShaderOverrideReplacement(
 			executor.PrimeDescriptorTextureOverrideCacheForTargets(
 				&executor.mDescriptorTargetScratch);
 		}
+		DX12_PROF_STAGE_SCOPE(DrawPrepareRunCompiledPlans);
 		for (const DX12CompiledShaderOverridePlan &plan : *compiledPlanSnapshot)
 			executor.RunCompiledShaderOverridePlan(plan);
 	} else {
+		DX12_PROF_STAGE_SCOPE(DrawPrepareRunFallbackPlans);
 		for (const Bunny::ShaderOverrideConfig &config : configSnapshot)
 			executor.RunShaderOverride(config);
+	}
+	if (!pendingResourceViews.empty() && !DX12StageGates::Enabled(DX12StageGates::Gate::ModResourceViews)) {
+		evaluatedDynamicCommands = executor.observedDynamicCommandState;
+		if (!deviceFromCache)
+			device->Release();
+		return false;
 	}
 	const bool resourcesChanged = ApplyPendingResourceViewsForCommandList(
 		device, commandList, iaState, pendingResourceViews, replacement);
@@ -1760,7 +1797,8 @@ void DX12ModRunPostShaderOverrideReplacement(
 	const DrawCallParameters &call,
 	DX12ModIaReplacement *replacement)
 {
-	if (!replacement || !commandList || !pipelineState || !DX12ModHasActiveShaderOverrides())
+	if (!replacement || !commandList || !pipelineState || !DX12ModHasActiveShaderOverrides() ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawPost))
 		return;
 	if (replacement->postCommandLists.empty() &&
 	    replacement->queuedPostTextureOverrides.empty())
@@ -1919,7 +1957,7 @@ void DX12ModRecordGraphicsPipelineState(
 
 	// Eagerly compile PSO configuration and store the precompiled plan.
 	// Eliminates per-draw lock+lookup+copy for subsequent draws.
-	if (DX12ModHasActiveShaderOverrides()) {
+	if (DX12ModHasActiveShaderOverrides() && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawMatch)) {
 		std::vector<const Bunny::ShaderOverrideConfig*> configs;
 		FindShaderOverridesForPsoLocked(pipelineState, false, &configs);
 		std::vector<Bunny::ShaderOverrideConfig> snapshot;
@@ -1969,7 +2007,7 @@ void DX12ModRecordComputePipelineState(
 		ReleaseStoredPso(&existing->second);
 
 	// Eagerly compile configuration for compute pipelines as well.
-	if (DX12ModHasActiveShaderOverrides()) {
+	if (DX12ModHasActiveShaderOverrides() && DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch)) {
 		std::vector<const Bunny::ShaderOverrideConfig*> configs;
 		FindShaderOverridesForPsoLocked(pipelineState, true, &configs);
 		std::vector<Bunny::ShaderOverrideConfig> snapshot;
@@ -2041,6 +2079,91 @@ ID3D12PipelineState *CreateGraphicsReplacement(DX12StoredPso *record)
 	return SUCCEEDED(hr) ? replacement : nullptr;
 }
 
+Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
+	ID3D12PipelineState *pipeline,
+	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states)
+{
+	if (!pipeline || states.empty())
+		return {};
+	std::vector<std::wstring> key;
+	key.reserve(states.size());
+	for (const auto *state : states)
+		key.push_back(state->section);
+	DX12StoredPso snapshot;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const auto generation = gReloadGeneration;
+	const auto found = gPsoRecords.find(pipeline);
+	if (found == gPsoRecords.end() || found->second.kind != DX12PsoKind::Graphics) {
+		ReleaseSRWLockShared(&gModLock);
+		return {};
+	}
+	const auto &source = found->second;
+	if (source.callerPipelineGeneration == generation) {
+		const auto cached = source.callerPipelines.find(key);
+		if (cached != source.callerPipelines.end()) {
+			auto result = cached->second;
+			ReleaseSRWLockShared(&gModLock);
+			return result;
+		}
+	}
+	CopyPsoCreationSnapshot(source, &snapshot);
+	device = source.device;
+	root = source.graphicsRootSignature;
+	ReleaseSRWLockShared(&gModLock);
+
+	auto &desc = snapshot.graphicsDesc;
+	desc.CachedPSO = {};
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> variant;
+	const Bunny::DX12CustomShaderElementSpec *pixelOverride = nullptr;
+	const bool merged = std::all_of(states.begin(), states.end(), [&](const auto *state) {
+		if (state->hasStage[4])
+			pixelOverride = state;
+		return Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(*state, desc);
+	});
+	Bunny::DX12CustomShaderBytecode compiledPixel;
+	std::vector<unsigned char> pixelBytes;
+	bool pixelAvailable = true;
+	if (merged && pixelOverride) {
+		const auto &file = pixelOverride->stageFiles[4];
+		desc.PS = {};
+		if (_wcsicmp(file.c_str(), L"null")) {
+			const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(file, pixelOverride->sourceDir, L"");
+			if (std::filesystem::path(path).extension() == L".hlsl") {
+				std::wstring error;
+				compiledPixel = Bunny::DX12CustomShaderCompile::CompileStage(path, 4, &error);
+				if (compiledPixel)
+					desc.PS = {compiledPixel.data, compiledPixel.size};
+			} else if (!path.empty() && ReadFileBytes(path.c_str(), &pixelBytes)) {
+				desc.PS = {pixelBytes.data(), pixelBytes.size()};
+			}
+			pixelAvailable = desc.PS.BytecodeLength != 0;
+		}
+	}
+	if (merged && pixelAvailable) {
+		DX12DeviceHooks::CreateGraphicsPipelineStateOriginal(device.Get(), &desc, IID_PPV_ARGS(&variant));
+	}
+	if (!variant)
+		DX12_LOG("DX12CallerGraphics", "status=pipeline_unavailable,section=%S", states.back()->section.c_str());
+
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	const auto current = gPsoRecords.find(pipeline);
+	if (current == gPsoRecords.end() || generation != gReloadGeneration) {
+		ReleaseSRWLockExclusive(&gModLock);
+		return {};
+	}
+	auto &target = current->second;
+	if (target.callerPipelineGeneration != generation) {
+		target.callerPipelines.clear();
+		target.callerPipelineGeneration = generation;
+	}
+	const auto [entry, _] = target.callerPipelines.try_emplace(std::move(key), std::move(variant));
+	auto result = entry->second;
+	ReleaseSRWLockExclusive(&gModLock);
+	return result;
+}
+
 
 ID3D12PipelineState *CreateComputeReplacement(DX12StoredPso *record)
 {
@@ -2060,7 +2183,8 @@ ID3D12PipelineState *CreateComputeReplacement(DX12StoredPso *record)
 
 ID3D12PipelineState *DX12ModGetReplacementPipelineState(ID3D12PipelineState *pipelineState)
 {
-	if (!pipelineState || !DX12ModHasActiveShaderOverrides())
+	if (!pipelineState || !DX12ModHasActiveShaderOverrides() ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModShaderPso))
 		return nullptr;
 
 	DX12StoredPso createRecord;

@@ -33,6 +33,16 @@ add_library(DirectX12 SHARED
     Runtime/DX12VmFrameVariablesUtils.h
     Runtime/DX12Overlay.h
     Runtime/DX12Input.h
+    Runtime/DX12Mcp.h
+    Runtime/DX12Mcp.cpp
+    Runtime/DX12McpTrace.cpp
+    Runtime/DX12GpuTimeline.cpp
+    Runtime/DX12McpReadback.h
+    Runtime/DX12McpReadback.cpp
+    ${CMAKE_SOURCE_DIR}/src/DirectX11/DHash64Gpu.cpp
+    Runtime/DX12McpMonitor.cpp
+    Runtime/DX12McpMonitor.h
+    ModRuntime/DX12McpMod.cpp
     DX12Resources.h
     Resources/DX12ResourceLifetime.h
     Resources/DX12PreSkinBindingCache.h
@@ -70,6 +80,7 @@ add_library(DirectX12 SHARED
     Core/CommandState/DX12IaHashCaches.h
     Core/CommandState/DX12SimulateContext.h
     Core/CommandState/DX12CommandListRuntime.h
+    Core/CommandState/DX12CallerOutputs.h
     Core/CommandState/DX12FrameAnalysisState.h
     Core/DX12HotPath.h
     Core/HotPath/DX12HotPathState.h
@@ -123,6 +134,7 @@ add_library(DirectX12 SHARED
     Presentation/DXGIHooks.cpp
     Presentation/DX12WaitHooks.cpp
     Presentation/DX12DbgHelpHooks.cpp
+    Runtime/DX12SubmitWakeTrace.cpp
 
     # Tracking and command execution modules
     Tracking/DX12CaptureLedger.cpp
@@ -137,6 +149,7 @@ add_library(DirectX12 SHARED
     Tracking/DX12DescriptorQuery.cpp
     Tracking/DX12AsyncReadback.cpp
     Core/CommandState/DX12CommandListRuntime.cpp
+    Core/CommandState/DX12CallerOutputs.cpp
     Core/CommandFlow/DX12CommandListStateCapture.cpp
     Tracking/DX12CommandListHookState.cpp
 
@@ -151,9 +164,11 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12PreSkinRuntime.cpp
     ModRuntime/DX12LoadedResources.cpp
     ModRuntime/DX12DrawSrvReplacement.cpp
+    ModRuntime/DX12DirectDrawSrv.cpp
     ModRuntime/DX12BundleSrvMirror.cpp
     ModRuntime/DX12TextureOverrideMatching.cpp
     ModRuntime/DX12CommandListExecutor.cpp
+    ModRuntime/DX12CustomCompute.cpp
     ModRuntime/DX12KeyCommandLists.cpp
     ModRuntime/DX12ShaderOverrideRuntime.cpp
 
@@ -187,6 +202,7 @@ target_link_libraries(DirectX12 PRIVATE
     ole32.lib
     XINPUT9_1_0.lib
     User32.lib
+    Advapi32.lib
     Gdi32.lib
     comctl32.lib
     Dwmapi.lib
@@ -217,6 +233,7 @@ target_compile_definitions(DirectX12 PRIVATE
 )
 
 if(DX12_RELEASE_TIMING)
+    target_link_libraries(DirectX12 PRIVATE minhook)
     target_compile_definitions(DirectX12 PRIVATE
         DX12_RELEASE_TIMING
     )
@@ -250,6 +267,20 @@ endif()
 option(DX12_AUDIT_TESTS "Build the DX12 audit test executables" OFF)
 
 if(BUILD_TESTING AND DX12_AUDIT_TESTS)
+    add_executable(dx12_mcp_live tests/mcp_live.cpp)
+    target_compile_features(dx12_mcp_live PRIVATE cxx_std_20)
+    target_link_libraries(dx12_mcp_live PRIVATE dxgi.lib d3dcompiler.lib user32.lib)
+    set_target_msvc_options(dx12_mcp_live)
+    if(DX12_RELEASE_TIMING)
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME dx12_mcp_live
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py"
+                --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live>)
+            set_tests_properties(dx12_mcp_live PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+        endif()
+    endif()
+
     add_executable(dx12_shader_model_audit tests/shader_model_bounds_audit.cpp)
     target_include_directories(dx12_shader_model_audit PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/ShaderTools
@@ -270,15 +301,34 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
         $<TARGET_PROPERTY:DirectX12,INCLUDE_DIRECTORIES>)
     target_link_libraries(dx12_runtime_audit PRIVATE
         $<TARGET_PROPERTY:DirectX12,LINK_LIBRARIES> d3d12.lib)
-    target_compile_definitions(dx12_runtime_audit PRIVATE MIGOTO_DX=12)
+    target_compile_definitions(dx12_runtime_audit PRIVATE MIGOTO_DX=12 PROJECTBUNNY_DX12_AUDIT)
     target_compile_features(dx12_runtime_audit PRIVATE cxx_std_20)
     set_target_msvc_options(dx12_runtime_audit)
     set_target_common_definitions(dx12_runtime_audit)
     target_compile_options(dx12_runtime_audit PRIVATE /bigobj)
     set_target_properties(dx12_runtime_audit PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit"
         RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/audit"
         RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_BINARY_DIR}/audit")
     add_test(NAME dx12_runtime_audit COMMAND dx12_runtime_audit)
+    add_test(NAME dx12_gpu_timeline_reload COMMAND dx12_runtime_audit --gpu-timeline-reload)
     add_test(NAME dx12_early_configuration COMMAND dx12_runtime_audit --early-config)
-    set_tests_properties(dx12_runtime_audit dx12_early_configuration PROPERTIES TIMEOUT 60)
+    add_test(NAME dx12_declared_mod_buffer_arrays COMMAND dx12_runtime_audit --declared-mod-buffer-arrays)
+    add_test(NAME dx12_named_compute_buffer_views COMMAND dx12_runtime_audit --named-compute-buffer-views)
+    add_test(NAME dx12_custom_compute_commands COMMAND dx12_runtime_audit --custom-compute-commands)
+    add_test(NAME dx12_ordered_graphics_srv COMMAND dx12_runtime_audit --ordered-graphics-srv)
+    add_test(NAME dx12_sparse_draw_scene COMMAND dx12_runtime_audit --sparse-draw-scene)
+    add_test(NAME dx12_preskin_reload_retirement COMMAND dx12_runtime_audit --preskin-reload-retirement)
+    add_test(NAME dx12_physical_descriptor_shadow COMMAND dx12_runtime_audit --physical-descriptor-shadow)
+    add_test(NAME dx12_hunting_descriptor_current COMMAND dx12_runtime_audit --hunting-descriptors)
+    add_test(NAME dx12_hunting_focus COMMAND dx12_runtime_audit --hunting-ia-navigation)
+    add_test(NAME dx12_shader_regex_runtime COMMAND dx12_runtime_audit --shader-regex-runtime)
+    add_test(NAME dx12_native_palette_uploads COMMAND dx12_runtime_audit --native-palette-uploads)
+    add_test(NAME dx12_cached_compute_pipeline COMMAND dx12_runtime_audit --cached-compute-pipeline)
+    add_test(NAME dx12_async_barrier_collect COMMAND dx12_runtime_audit --async-barrier-collect)
+    set_tests_properties(dx12_runtime_audit dx12_gpu_timeline_reload dx12_early_configuration dx12_declared_mod_buffer_arrays
+        dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_physical_descriptor_shadow
+        dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
+        dx12_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
+        dx12_sparse_draw_scene PROPERTIES TIMEOUT 60)
 endif()

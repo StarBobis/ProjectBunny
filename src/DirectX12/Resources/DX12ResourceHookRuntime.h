@@ -45,6 +45,8 @@ public:
 		ID3D12Resource *resource,
 		const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
 		D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor);
+	static bool TryWriteStaticShaderResourceView(ID3D12Device *device, ID3D12Resource *resource,
+		const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor);
 	static void RecordCreatedUnorderedAccessView(
 		ID3D12Device *device,
 		ID3D12Resource *resource,
@@ -125,7 +127,7 @@ public:
 		ID3D12Resource *resource, UINT subresource, const D3D12_RANGE *readRange, void **data);
 	static void WrappedResourceUnmap(
 		ID3D12Resource *resource, UINT subresource,
-		const D3D12_RANGE *writtenRange, const void *caller);
+		const D3D12_RANGE *writtenRange, UINT64 resourceWidth, const void *caller);
 };
 
 

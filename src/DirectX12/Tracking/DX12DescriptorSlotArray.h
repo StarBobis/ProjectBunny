@@ -276,13 +276,23 @@ enum class CopyCurrentSlotResult
 	LockRequired
 };
 
+static bool CanRecreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC &view)
+{
+	constexpr UINT alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+	constexpr UINT maxBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
+	return view.BufferLocation && view.BufferLocation % alignment == 0 &&
+		view.SizeInBytes && view.SizeInBytes <= maxBytes && view.SizeInBytes % alignment == 0;
+}
+
 static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 	DescriptorHeapRecord *destHeap,
 	UINT destSlot,
 	const DescriptorHeapRecord &srcHeap,
 	UINT srcSlot,
 	SIZE_T destCpuHandle,
-	UINT64 *publishedValueId = nullptr)
+	UINT64 *publishedValueId,
+	UINT64 checkedSourceValueId,
+	bool reusePublishedVersion)
 {
 	if (publishedValueId)
 		*publishedValueId = 0;
@@ -304,16 +314,10 @@ static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 	if (publishedValueId)
 		*publishedValueId = src.value->valueId;
 
-	// Flat-identity early-out: when the destination's post-publication
-	// snapshot still carries the source value, the copy would be a no-op
-	// (SameRecordValueAtSlot compares valueId and the canonical cpuHandle,
-	// which every slot write uses). Skip the record copy and the identity
-	// publication entirely - two relaxed loads instead of a full copy.
-	UINT64 flatValueId = 0;
-	if (destHeap->stateLocks &&
-			destHeap->stateLocks->ReadFlatValueId(destSlot, &flatValueId) &&
-			flatValueId != 0 &&
-			flatValueId == src.value->valueId)
+	// Every slot write uses the canonical CPU handle. An equal published value
+	// means the destination record already matches without touching its storage.
+	if (reusePublishedVersion && src.value->valueId != checkedSourceValueId && destHeap->stateLocks &&
+			destHeap->stateLocks->PublishedSlotValueEquals(destSlot, src.value->valueId))
 		return CopyCurrentSlotResult::Unchanged;
 
 	const CurrentSlotAccess dest = LoadCurrentSlotAccess(*destHeap, destSlot);

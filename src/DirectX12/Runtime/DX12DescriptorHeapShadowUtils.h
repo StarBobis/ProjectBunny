@@ -4,6 +4,7 @@
 
 #include "../DX12Tracking.h"
 #include "../Config/DX12Config.h"
+#include "DX12SubmitWakeTrace.h"
 #include "MigotoCommandVmUtils.hpp"
 
 // ---------------------------------------------------------------------------
@@ -534,7 +535,8 @@ public:
 				cpuHandle,
 				D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES,
 				&resolved);
-			if (resolvedKnownHeap && resolved.heap && resolved.heap->stateLocks &&
+			if (DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorReuse) &&
+				resolvedKnownHeap && resolved.heap && resolved.heap->stateLocks &&
 				resolved.heap->stateLocks->PublishedSlotValueEquals(
 					resolved.slot,
 					record.valueId)) {
@@ -573,7 +575,7 @@ public:
 		if (resolvedKnownHeap && resolved.heap &&
 				resolved.heap->stateLocks &&
 				resolved.heap->stateLocks->IsActive() &&
-				!DX12ResourceTrackingPolicyUtils::NeedsDumpOrHuntingTracking()) {
+				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess()) {
 			DescriptorHeapRecord &heap = *resolved.heap;
 			const DX12DescriptorSlotArrayUtils::StoreCurrentSlotResult result =
 				DX12DescriptorSlotArrayUtils::StoreCurrentRecordIfChanged(
@@ -655,31 +657,35 @@ public:
 
 	// Keep CBV recording on the common descriptor path so slot updates,
 	// deduplication, and heap-version invalidation have one implementation.
+	template<bool Detail = false>
 	static bool RecordCreatedConstantBufferViewIfChanged(
 		const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc,
-		D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
+		D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor,
+		const ResolvedHeapSlot &resolved,
+		DX12SubmitWakeTrace::Ticket sample = {})
 	{
+		using namespace DX12SubmitWakeTrace;
 		if (!desc || !destDescriptor.ptr)
 			return false;
 
-		const UINT64 valueId =
-			DX12DescriptorValueHashUtils::HashConstantBufferView(*desc);
+		UINT64 valueId;
+		{
+			DescriptorPart<Detail> part(sample, CpuStage::CbvHash);
+			valueId = DX12DescriptorValueHashUtils::HashConstantBufferView(*desc);
+		}
 		// Unchanged early-out without materializing the 264-byte record: the
 		// game re-creates identical CBVs into ring slots thousands of times
 		// per frame, and the published-value probe only needs the hash. The
-		// resolution is kept and handed to the store below, which used to repeat
-		// both this resolve and this probe.
-		ResolvedHeapSlot resolved;
-		const bool resolvedKnownHeap = ResolveHeapSlotFast(
-			destDescriptor.ptr,
-			D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES,
-			&resolved);
-		if (resolvedKnownHeap && resolved.heap && resolved.heap->stateLocks &&
-			resolved.heap->stateLocks->PublishedSlotValueEquals(
-				resolved.slot, valueId)) {
-			return false;
+		// caller shares the heap resolution with the physical mirror write.
+		const bool resolvedKnownHeap = resolved.heap != nullptr;
+		if (DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorReuse)) {
+			DescriptorPart<Detail> part(sample, CpuStage::CbvVersionProbe);
+			if (resolvedKnownHeap && resolved.heap->stateLocks &&
+					resolved.heap->stateLocks->PublishedSlotValueEquals(resolved.slot, valueId))
+				return false;
 		}
 
+		DescriptorPart<Detail> part(sample, CpuStage::CbvStore);
 		DescriptorRecord record;
 		SetDescriptorKind(&record, DescriptorKind::CBV_ID);
 		record.valueId = valueId;
@@ -688,8 +694,7 @@ public:
 		record.hasDesc = true;
 		record.gpuVirtualAddress = desc->BufferLocation;
 		record.viewSize = desc->SizeInBytes;
-		return RecordCreatedDescriptorIfChanged(
-			std::move(record), &resolved, resolvedKnownHeap);
+		return RecordCreatedDescriptorIfChanged(std::move(record), &resolved, resolvedKnownHeap);
 	}
 
 	static bool WriteDescriptorToSlot(
@@ -720,7 +725,7 @@ public:
 		// chunk yields LockRequired and falls through to the locked path.
 		if (heap.stateLocks &&
 				heap.stateLocks->IsActive() &&
-				!DX12ResourceTrackingPolicyUtils::NeedsDumpOrHuntingTracking()) {
+				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess()) {
 			const DX12DescriptorSlotArrayUtils::StoreCurrentSlotResult result =
 				DX12DescriptorSlotArrayUtils::StoreCurrentRecordIfChanged(
 					&heap, resolved.slot, record, cpuHandle);
@@ -804,10 +809,10 @@ public:
 
 		// Chunked lock-free read (normal Mod mode): writers publish the same
 		// per-slot seqlock identity, so the read needs no shard lock. Gated on
-		// !NeedsDumpOrHuntingTracking like the chunked write path so a
-		// whole-heap materialization can never race the chunked store.
+		// A capture can materialize this heap. Ordinary Hunting reads the
+		// same current slot store as Mod mode.
 		if (heap.stateLocks &&
-				!DX12ResourceTrackingPolicyUtils::NeedsDumpOrHuntingTracking() &&
+				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess() &&
 				heap.chunkedSlots.ChunkExists(resolved.slot)) {
 			for (UINT attempt = 0; attempt < 4; ++attempt) {
 				DescriptorHeapRecord::StateLocks::SlotIdentity before;
@@ -839,6 +844,26 @@ public:
 				*resolved.heap, resolved.slot, outRecord);
 		UnlockHeapSlot(resolved, false);
 		return found;
+	}
+
+	static bool CopyReadableDescriptors(const ResolvedHeapSlot &source, UINT count,
+		D3D12_CPU_DESCRIPTOR_HANDLE dest)
+	{
+		auto *heap = source.heap;
+		if (!heap || !heap->readable || !DX12StageGates::CompleteMirror())
+			return false;
+		return heap->readable->CopyTo(source.slot, count, dest,
+			[heap](UINT index, D3D12_CONSTANT_BUFFER_VIEW_DESC *desc) {
+				DescriptorRecord record;
+				if (!heap->stateLocks || !heap->stateLocks->IsActive() ||
+					!ReadDescriptorFromSlot(heap->cpuStart + SIZE_T(index) * heap->increment,
+						D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &record) ||
+					record.kindId != DescriptorKind::CBV_ID || !record.hasDesc ||
+					!DX12DescriptorSlotArrayUtils::CanRecreateConstantBufferView(record.cbv))
+					return false;
+				*desc = record.cbv;
+				return true;
+			});
 	}
 
 	// Variant for batched callers that already hold gDescriptorLock shared.
@@ -880,7 +905,7 @@ public:
 		// Chunked lock-free read (normal Mod mode); the caller already holds
 		// gDescriptorLock shared, but the seqlock read itself needs no lock.
 		if (heap.stateLocks &&
-				!DX12ResourceTrackingPolicyUtils::NeedsDumpOrHuntingTracking() &&
+				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess() &&
 				heap.chunkedSlots.ChunkExists(slot)) {
 			for (UINT attempt = 0; attempt < 4; ++attempt) {
 				DescriptorHeapRecord::StateLocks::SlotIdentity before;
@@ -950,7 +975,7 @@ public:
 			DescriptorHeapRecord &heap = *resolved.heap;
 			const bool chunkedErase = heap.stateLocks &&
 				heap.stateLocks->IsActive() &&
-				!DX12ResourceTrackingPolicyUtils::NeedsDumpOrHuntingTracking() &&
+				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess() &&
 				heap.chunkedSlots.ChunkExists(resolved.slot);
 			if (heap.IsMaterialized() || chunkedErase) {
 				const bool erased =

@@ -1,0 +1,440 @@
+#include <Windows.h>
+#include <d3d12.h>
+#include <d3d12sdklayers.h>
+#include <d3dcompiler.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include <cstdio>
+#include <cstring>
+#include <thread>
+
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+void Require(HRESULT result, const char *operation)
+{
+	if (FAILED(result)) {
+		std::fprintf(stderr, "%s: 0x%08lx\n", operation, static_cast<unsigned long>(result));
+		ExitProcess(1);
+	}
+}
+
+bool IsProxyObject(IUnknown *object, HMODULE proxy)
+{
+	const void *release = (*reinterpret_cast<void ***>(object))[2];
+	HMODULE owner = nullptr;
+	return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		reinterpret_cast<LPCWSTR>(release), &owner) && owner == proxy;
+}
+
+bool Requested(const wchar_t *name)
+{
+	return GetFileAttributesW(name) != INVALID_FILE_ATTRIBUTES;
+}
+
+void WakeTraceWaiter(std::stop_token stop, HANDLE handle, const wchar_t *name)
+{
+	Require(SetThreadDescription(GetCurrentThread(), name), "name the wait probe thread");
+	while (!stop.stop_requested()) {
+		const DWORD result = WaitForSingleObjectEx(handle, 500, FALSE);
+		if (result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT)
+			ExitProcess(3);
+	}
+}
+
+ComPtr<ID3DBlob> Compile(const char *source, const char *profile)
+{
+	ComPtr<ID3DBlob> code, errors;
+	auto hr = D3DCompile(source, strlen(source), nullptr, nullptr, nullptr, "main", profile, 0, 0, &code, &errors);
+	if (FAILED(hr) && errors)
+		std::fprintf(stderr, "%s\n", static_cast<const char *>(errors->GetBufferPointer()));
+	Require(hr, profile);
+	return code;
+}
+
+ComPtr<ID3D12RootSignature> Root(ID3D12Device *device, const D3D12_ROOT_SIGNATURE_DESC &desc,
+	decltype(&D3D12SerializeRootSignature) serialize)
+{
+	ComPtr<ID3DBlob> data, errors;
+	Require(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &data, &errors), "serialize root");
+	ComPtr<ID3D12RootSignature> root;
+	Require(device->CreateRootSignature(0, data->GetBufferPointer(), data->GetBufferSize(), IID_PPV_ARGS(&root)),
+		"create root");
+	return root;
+}
+
+void WaitForPresent(ID3D12Device *device, ID3D12CommandQueue *queue, HANDLE ready)
+{
+	// Present adds work after the application's frame fence. Use a separate
+	// timeline so recreating the swap chain cannot rewind that frame fence.
+	ComPtr<ID3D12Fence> fence;
+	Require(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "create Present fence");
+	Require(queue->Signal(fence.Get(), 1), "signal Present fence");
+	Require(fence->SetEventOnCompletion(1, ready), "arm Present fence");
+	Require(WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0 ? S_OK : E_FAIL, "drain Present");
+}
+
+ComPtr<ID3D12Resource> Buffer(ID3D12Device *device, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
+	D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE, UINT64 width = 48)
+{
+	D3D12_HEAP_PROPERTIES properties{heap};
+	properties.CreationNodeMask = properties.VisibleNodeMask = 1;
+	D3D12_RESOURCE_DESC desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	desc.Width = width;
+	desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	desc.Flags = flags;
+	ComPtr<ID3D12Resource> resource;
+	Require(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+		IID_PPV_ARGS(&resource)), "create buffer");
+	return resource;
+}
+
+void Transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource, D3D12_RESOURCE_STATES before,
+	D3D12_RESOURCE_STATES after)
+{
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+	list->ResourceBarrier(1, &barrier);
+}
+}
+
+int main()
+{
+	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+	const bool nativePassthrough = Requested(L"native-passthrough-test");
+	const bool huntingHudOnly = Requested(L"hunting-hud-only-test");
+	auto library = LoadLibraryW(L".\\d3d12.dll");
+	if (!library)
+		return 1;
+	auto createDevice = reinterpret_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(library, "D3D12CreateDevice"));
+	auto serialize = reinterpret_cast<decltype(&D3D12SerializeRootSignature)>(
+		GetProcAddress(library, "D3D12SerializeRootSignature"));
+	if (!createDevice || !serialize)
+		return 1;
+
+	const auto getDebug = reinterpret_cast<decltype(&D3D12GetDebugInterface)>(
+		GetProcAddress(library, "D3D12GetDebugInterface"));
+	ComPtr<ID3D12Debug> debug;
+	if (Requested(L"debug-layer")) {
+		if (!getDebug || FAILED(getDebug(IID_PPV_ARGS(&debug)))) {
+			std::fputs("D3D12 debug layer is unavailable.\n", stderr);
+			return 1;
+		}
+		debug->EnableDebugLayer();
+		std::puts("D3D12 debug layer enabled.");
+	}
+	ComPtr<IDXGIFactory4> factory;
+	ComPtr<IDXGIAdapter> adapter;
+	ComPtr<ID3D12Device> device;
+	// Using a native DXGI factory with a wrapped command queue bypasses the
+	// proxy's queue unwrapping. Wait for the real factory hook to be ready.
+	const auto deadline = GetTickCount64() + 10000;
+	do {
+		Require(CreateDXGIFactory1(IID_PPV_ARGS(factory.ReleaseAndGetAddressOf())), "DXGI factory");
+		if (IsProxyObject(factory.Get(), library) != nativePassthrough)
+			break;
+		factory.Reset();
+		Sleep(100);
+	} while (GetTickCount64() < deadline);
+	if (!factory) {
+		std::fputs("DXGI factory hook did not become ready.\n", stderr);
+		return 1;
+	}
+	Require(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "WARP adapter");
+	Require(createDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "proxy D3D12CreateDevice");
+	if (IsProxyObject(device.Get(), library) == nativePassthrough) {
+		std::fputs("D3D12 device did not follow the requested forwarding mode.\n", stderr);
+		return 1;
+	}
+
+	ComPtr<ID3D12InfoQueue1> messages;
+	DWORD cookie = 0;
+	if (SUCCEEDED(device.As(&messages)))
+		messages->RegisterMessageCallback([](D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity,
+			D3D12_MESSAGE_ID, LPCSTR text, void *) {
+			if (severity <= D3D12_MESSAGE_SEVERITY_WARNING)
+				std::fprintf(stderr, "D3D12 %s: %s\n", severity <= D3D12_MESSAGE_SEVERITY_ERROR ? "error" : "warning", text);
+		}, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
+	D3D12_COMMAND_QUEUE_DESC queueDesc{};
+	ComPtr<ID3D12CommandQueue> queue;
+	Require(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue)), "queue");
+	const HWND window = CreateWindowExW(0, L"STATIC", L"ProjectBunny DX12 MCP live audit",
+		WS_OVERLAPPEDWINDOW, 0, 0, 128, 128, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+	if (!window)
+		return 1;
+	DXGI_SWAP_CHAIN_DESC1 swapDesc{};
+	swapDesc.Width = swapDesc.Height = 64;
+	swapDesc.Format = huntingHudOnly ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+	swapDesc.SampleDesc.Count = 1;
+	swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	swapDesc.BufferCount = 2;
+	swapDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+	ComPtr<IDXGISwapChain1> swap1;
+	ComPtr<IDXGISwapChain3> swap;
+	D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+	heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+	heapDesc.NumDescriptors = 2;
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	Require(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvHeap)), "RTV heap");
+	const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	ComPtr<ID3D12Resource> back[2];
+	D3D12_CPU_DESCRIPTOR_HANDLE rtvs[2];
+	auto createSwapChain = [&] {
+		Require(factory->CreateSwapChainForHwnd(queue.Get(), window, &swapDesc, nullptr, nullptr, &swap1), "swap chain");
+		Require(swap1.As(&swap), "swap chain3");
+		if (huntingHudOnly) {
+			constexpr auto hdr = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+			UINT support = 0;
+			if (SUCCEEDED(swap->CheckColorSpaceSupport(hdr, &support)) &&
+				(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+				Require(swap->SetColorSpace1(hdr), "forward HDR color space");
+		}
+		for (unsigned i = 0; i < 2; ++i) {
+			Require(swap->GetBuffer(i, IID_PPV_ARGS(&back[i])), "back buffer");
+			rtvs[i] = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+			rtvs[i].ptr += i * stride;
+			device->CreateRenderTargetView(back[i].Get(), nullptr, rtvs[i]);
+		}
+	};
+	createSwapChain();
+	unsigned recreated = 0;
+
+	D3D12_DESCRIPTOR_RANGE textureRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0};
+	D3D12_ROOT_PARAMETER parameters[3]{};
+	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	parameters[2].DescriptorTable = {1, &textureRange};
+	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	D3D12_ROOT_SIGNATURE_DESC computeRootDesc{3, parameters};
+	auto computeRoot = Root(device.Get(), computeRootDesc, serialize);
+	D3D12_ROOT_SIGNATURE_DESC renderRootDesc{};
+	renderRootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+	auto renderRoot = Root(device.Get(), renderRootDesc, serialize);
+
+	auto cs = Compile("ByteAddressBuffer src:register(t0); Texture2D<float4> tex:register(t1);"
+		"RWByteAddressBuffer dst:register(u0);"
+		"[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID) {"
+		" uint4 value=src.Load4(id.x*16); if(tex.Load(int3(0,0,0)).x<0) value=0;"
+		" dst.Store4(id.x*16,value); }", "cs_5_0");
+	auto vs = Compile("float4 main(float4 p:POSITION):SV_Position { return p; }", "vs_5_0");
+	auto ps = Compile("float4 main():SV_Target { return float4(1,0,0,1); }", "ps_5_0");
+	D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc{};
+	computeDesc.pRootSignature = computeRoot.Get();
+	computeDesc.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> compute, render;
+	Require(device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&compute)), "compute PSO");
+	const D3D12_INPUT_ELEMENT_DESC input{"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT,
+		0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC renderDesc{};
+	renderDesc.pRootSignature = renderRoot.Get();
+	renderDesc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+	renderDesc.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+	auto &blend = renderDesc.BlendState.RenderTarget[0];
+	blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+	blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+	blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+	blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+	blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	renderDesc.SampleMask = UINT_MAX;
+	renderDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	renderDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	renderDesc.RasterizerState.DepthClipEnable = TRUE;
+	renderDesc.InputLayout = {&input, 1};
+	renderDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	renderDesc.NumRenderTargets = 1;
+	renderDesc.RTVFormats[0] = swapDesc.Format;
+	renderDesc.SampleDesc.Count = 1;
+	Require(device->CreateGraphicsPipelineState(&renderDesc, IID_PPV_ARGS(&render)), "graphics PSO");
+	ComPtr<ID3D12CommandAllocator> allocator;
+	ComPtr<ID3D12GraphicsCommandList> list;
+	ComPtr<ID3D12Fence> fence;
+	Require(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "allocator");
+	Require(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)), "list");
+	Require(list->Close(), "initial close");
+	Require(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "fence");
+	const auto ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+	D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
+	srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	srvDesc.NumDescriptors = 1;
+	srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	Require(device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap)), "SRV heap");
+
+	auto vertices = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	D3D12_HEAP_PROPERTIES textureHeap{D3D12_HEAP_TYPE_DEFAULT};
+	textureHeap.CreationNodeMask = textureHeap.VisibleNodeMask = 1;
+	D3D12_RESOURCE_DESC textureDesc{};
+	textureDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	textureDesc.Width = 16;
+	textureDesc.Height = 8;
+	textureDesc.DepthOrArraySize = textureDesc.MipLevels = 1;
+	textureDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	textureDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12Resource> texture;
+	Require(device->CreateCommittedResource(&textureHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)), "texture");
+	device->CreateShaderResourceView(texture.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	const bool wakeTraceTest = Requested(L"submit-wake-test");
+	const bool stageGatesTest = Requested(L"stage-gates-test");
+	HANDLE wakeEvent = nullptr;
+	HANDLE wakeSemaphore = nullptr;
+	std::jthread eventWaiter;
+	std::jthread semaphoreWaiter;
+	ComPtr<ID3D12DescriptorHeap> wakeDescriptors;
+	ComPtr<ID3D12DescriptorHeap> wakeVisibleDescriptors;
+	ComPtr<ID3D12Fence> wakeLateFence;
+	if (wakeTraceTest) {
+		wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		wakeSemaphore = CreateSemaphoreW(nullptr, 0, 1, nullptr);
+		if (!wakeEvent || !wakeSemaphore)
+			return 3;
+		Require(SetThreadDescription(GetCurrentThread(), L"WakeProbeProducer"), "name the signal probe thread");
+		eventWaiter = std::jthread(WakeTraceWaiter, wakeEvent, L"WakeProbeEvent");
+		semaphoreWaiter = std::jthread(WakeTraceWaiter, wakeSemaphore, L"WakeProbeSemaphore");
+		const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2};
+		Require(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&wakeDescriptors)), "CPU sampling descriptors");
+		if (stageGatesTest) {
+			const D3D12_DESCRIPTOR_HEAP_DESC visible{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+				D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+			Require(device->CreateDescriptorHeap(&visible, IID_PPV_ARGS(&wakeVisibleDescriptors)), "mirror test descriptors");
+		}
+		Require(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&wakeLateFence)), "delayed wait fence");
+	}
+
+	for (UINT64 frame = 1; !Requested(L"stop"); ++frame) {
+		while (Requested(L"stall") && !Requested(L"crash") && !Requested(L"stop"))
+			Sleep(10);
+		if (Requested(L"crash"))
+			RaiseException(0xe0421234, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+		const auto index = swap->GetCurrentBackBufferIndex();
+		if (wakeTraceTest) {
+			Require(queue->Wait(fence.Get(), frame - 1), "wait for already completed test frame");
+			Require(queue->Wait(wakeLateFence.Get(), frame), "enqueue pending test wait");
+			Sleep(2);
+			Require(wakeLateFence->Signal(frame), "release pending test wait");
+		}
+		auto upload = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+			D3D12_RESOURCE_FLAG_NONE, 2560);
+		if (wakeDescriptors) {
+			constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+			const auto src = wakeDescriptors->GetCPUDescriptorHandleForHeapStart();
+			const D3D12_CPU_DESCRIPTOR_HANDLE dst = wakeVisibleDescriptors ?
+				wakeVisibleDescriptors->GetCPUDescriptorHandleForHeapStart() :
+				D3D12_CPU_DESCRIPTOR_HANDLE{src.ptr + device->GetDescriptorHandleIncrementSize(type)};
+			const D3D12_CONSTANT_BUFFER_VIEW_DESC view{upload->GetGPUVirtualAddress(), 256};
+			for (unsigned i = 0; i < 192; ++i) {
+				device->CreateConstantBufferView(&view, src);
+				device->CopyDescriptors(1, &dst, nullptr, 1, &src, nullptr, type);
+				if (stageGatesTest) {
+					device->CreateConstantBufferView(&view, dst);
+					device->CopyDescriptorsSimple(1, dst, src, type);
+				}
+			}
+		}
+		auto source = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+		const float triangle[]{-0.6f, -0.6f, 0, 1, 0, 0.6f, 0, 1, 0.6f, -0.6f, 0, 1};
+		const D3D12_RANGE noRead{0, 0}, written{0, 2560};
+		void *mapped = nullptr;
+		Require(upload->Map(0, &noRead, &mapped), "map upload");
+		memcpy(mapped, triangle, sizeof(triangle));
+		memset(static_cast<char *>(mapped) + 48, 0, 48);
+		for (unsigned y = 0; y < 8; ++y)
+			for (unsigned x = 0; x < 16; ++x) {
+				auto *pixel = static_cast<unsigned char *>(mapped) + 512 + y * 256 + x * 4;
+				pixel[0] = pixel[1] = pixel[2] = static_cast<unsigned char>(255 - x * 16);
+				pixel[3] = 255;
+			}
+		upload->Unmap(0, &written);
+		Require(allocator->Reset(), "reset allocator");
+		Require(list->Reset(allocator.Get(), compute.Get()), "reset command list");
+		list->CopyBufferRegion(source.Get(), 0, upload.Get(), 0, sizeof(triangle));
+		Transition(list.Get(), source.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		list->CopyBufferRegion(vertices.Get(), 0, upload.Get(), 48, sizeof(triangle));
+		Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		D3D12_TEXTURE_COPY_LOCATION texSrc{}, texDst{};
+		texSrc.pResource = upload.Get();
+		texSrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		texSrc.PlacedFootprint = {512, {textureDesc.Format, 16, 8, 1, 256}};
+		texDst.pResource = texture.Get();
+		texDst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		list->CopyTextureRegion(&texDst, 0, 0, 0, &texSrc, nullptr);
+		Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		ID3D12DescriptorHeap *heaps[]{srvHeap.Get()};
+		list->SetDescriptorHeaps(1, heaps);
+		list->SetComputeRootSignature(computeRoot.Get());
+		list->SetComputeRootShaderResourceView(0, source->GetGPUVirtualAddress());
+		list->SetComputeRootUnorderedAccessView(1, vertices->GetGPUVirtualAddress());
+		list->SetComputeRootDescriptorTable(2, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		list->Dispatch(1, 1, 1);
+		Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+			D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		list->SetPipelineState(render.Get());
+		list->SetGraphicsRootSignature(renderRoot.Get());
+		const D3D12_VIEWPORT viewport{0, 0, 64, 64, 0, 1};
+		const D3D12_RECT scissor{0, 0, 64, 64};
+		list->RSSetViewports(1, &viewport);
+		list->RSSetScissorRects(1, &scissor);
+		list->OMSetRenderTargets(1, &rtvs[index], FALSE, nullptr);
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		const D3D12_VERTEX_BUFFER_VIEW vb{vertices->GetGPUVirtualAddress(), sizeof(triangle), 16};
+		list->IASetVertexBuffers(0, 1, &vb);
+		list->DrawInstanced(3, 1, 0, 0);
+		Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
+		Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+		Require(list->Close(), "close command list");
+		ID3D12CommandList *submitted[]{list.Get()};
+		queue->ExecuteCommandLists(1, submitted);
+		Require(queue->Signal(fence.Get(), frame), "signal");
+		Require(fence->SetEventOnCompletion(frame, ready), "fence completion");
+		if (WaitForSingleObject(ready, 5000) != WAIT_OBJECT_0)
+			return 2;
+		Require(swap->Present(0, 0), "present");
+		if (nativePassthrough && frame == 16) {
+			std::puts("PASS native Device, DXGI and 16 Presents through passthrough profile");
+			break;
+		}
+		if (wakeTraceTest) {
+			SetEvent(wakeEvent);
+			ReleaseSemaphore(wakeSemaphore, 1, nullptr);
+		}
+		if (Requested(L"recreate") && recreated < 4) {
+			WaitForPresent(device.Get(), queue.Get(), ready);
+			for (auto &resource : back)
+				resource.Reset();
+			swap.Reset();
+			swap1.Reset();
+			createSwapChain();
+			if (++recreated == 4) {
+				const auto done = CreateFileW(L"recreated", GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+					CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+				if (done != INVALID_HANDLE_VALUE)
+					CloseHandle(done);
+			}
+		}
+		Sleep(30);
+	}
+	if (wakeTraceTest) {
+		eventWaiter.request_stop();
+		semaphoreWaiter.request_stop();
+		eventWaiter.join();
+		semaphoreWaiter.join();
+		CloseHandle(wakeEvent);
+		CloseHandle(wakeSemaphore);
+	}
+	WaitForPresent(device.Get(), queue.Get(), ready);
+	if (cookie)
+		messages->UnregisterMessageCallback(cookie);
+	CloseHandle(ready);
+	return 0;
+}

@@ -22,6 +22,8 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <array>
+#include <cmath>
 #include <vector>
 
 #include "Config/DX12Config.h"
@@ -131,6 +133,11 @@ public:
 	std::vector<DX12CustomShaderBlendSlot> blendSlots; // index 0 = all-RT default
 	bool hasBlend = false;
 	bool blendDisabled = false; // "blend = disable"
+	bool hasAlphaBlend = false;
+	bool callerGraphics = false;
+	bool localComputeIniParams = false;
+	unsigned blendFactorMask = 0;
+	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
 	unsigned sampleMask = 0xffffffffu;
 
 	// Every render-state line in key order (blend/cull/topology/depth/...),
@@ -140,9 +147,20 @@ public:
 
 	// oN render-target assignments in the body ("o0 = set_viewport bb").
 	bool hasBackbufferTarget = false; // an oN value refers to the swap chain
+	bool hasOutputAssignment = false;
 
 	bool hasDrawCommand = false;   // body records Draw/DrawIndexed/...
 	bool hasControlFlow = false;   // body branches on VM state
+
+	bool IsComputeOnly() const
+	{
+		if (!hasStage[5] || !_wcsicmp(stageFiles[5].c_str(), L"null") || hasDrawCommand)
+			return false;
+		for (size_t stage = 0; stage < 5; ++stage)
+			if (hasStage[stage] && _wcsicmp(stageFiles[stage].c_str(), L"null"))
+				return false;
+		return true;
+	}
 };
 
 class DX12CustomShaderElementParser
@@ -382,6 +400,26 @@ private:
 		std::wstring k = MigotoIniCommandListUtils::ToLower(
 			MigotoIniCommandListUtils::Trim(key));
 		out->stateLines.emplace_back(k, MigotoIniCommandListUtils::Trim(value));
+		if (k == L"scope") {
+			out->callerGraphics = !_wcsicmp(out->stateLines.back().second.c_str(), L"caller");
+			return out->callerGraphics;
+		}
+		if (k == L"compute_ini_params") {
+			out->localComputeIniParams = !_wcsicmp(out->stateLines.back().second.c_str(), L"local");
+			return out->localComputeIniParams;
+		}
+		if (k.starts_with(L"blend_factor[") && k.size() == 15 && k[14] == L']' &&
+			k[13] >= L'0' && k[13] <= L'3') {
+			const auto &text = out->stateLines.back().second;
+			wchar_t *end = nullptr;
+			const float factor = std::wcstof(text.c_str(), &end);
+			if (end == text.c_str() || *end || !std::isfinite(factor))
+				return false;
+			const unsigned component = k[13] - L'0';
+			out->blendFactor[component] = factor;
+			out->blendFactorMask |= 1u << component;
+			return true;
+		}
 
 		if (k == L"blend") {
 			DX12CustomShaderBlendSlot slot;
@@ -404,6 +442,7 @@ private:
 			out->blendSlots[0].alphaOp = slot.op;
 			out->blendSlots[0].alphaSrc = slot.src;
 			out->blendSlots[0].alphaDst = slot.dst;
+			out->hasAlphaBlend = true;
 			return true;
 		}
 		if (k == L"fill") {
@@ -449,8 +488,7 @@ private:
 				out->sampleMask = static_cast<unsigned>(parsed);
 			return true;
 		}
-		if (k == L"o0" || k == L"o1" || k == L"o2" || k == L"o3" ||
-		    k == L"o4" || k == L"o5" || k == L"o6" || k == L"o7") {
+		if (k == L"od" || (k.size() == 2 && k[0] == L'o' && k[1] >= L'0' && k[1] <= L'7')) {
 			// Render target assignment/copy directive. It is still executed
 			// as a SetRenderState action at runtime; the spec only records
 			// that the element targets the back buffer so the draw path can
@@ -459,6 +497,7 @@ private:
 				MigotoIniCommandListUtils::Trim(value));
 			if (v.find(L"bb") != std::wstring::npos)
 				out->hasBackbufferTarget = true;
+			out->hasOutputAssignment = true;
 			return true;
 		}
 		// Other state keys (depth/stencil/sampler/blend[n]...) are stored in

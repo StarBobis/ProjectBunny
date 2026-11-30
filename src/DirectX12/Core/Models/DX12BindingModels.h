@@ -3,8 +3,10 @@
 // Resource summaries, frame/current binding state, and binding event models.
 // Split out of Core/DX12CoreModels.h; include that umbrella header from existing code.
 #include "../DX12Platform.h"
+#include <memory>
 
 class DX12ResourcePublishedState;
+struct DX12OutputDescriptor;
 
 class DX12BufferResourceSummary
 {
@@ -125,6 +127,7 @@ public:
 	SIZE_T cpuHandle = 0;
 	DX12DescriptorSummary descriptor;
 	bool hasDescriptor = false;
+	std::shared_ptr<const DX12OutputDescriptor> captured;
 };
 
 class DX12CurrentComputeUavBinding
@@ -161,7 +164,6 @@ public:
 
 constexpr UINT MaxRootParameters = 64;
 constexpr UINT MaxVertexBufferSlots = 32;
-constexpr UINT MaxRenderTargetSlots = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
 
 class RootTableState
 {
@@ -233,10 +235,6 @@ public:
 	bool indexBufferValid = false;
 	DX12BufferResourceSummary indexBufferResource = {};
 	bool indexBufferResolved = false;
-	D3D12_CPU_DESCRIPTOR_HANDLE renderTargets[MaxRenderTargetSlots] = {};
-	bool renderTargetValid[MaxRenderTargetSlots] = {};
-	D3D12_CPU_DESCRIPTOR_HANDLE depthStencil = {};
-	bool depthStencilValid = false;
 	D3D12_PRIMITIVE_TOPOLOGY primitiveTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	UINT64 drawSerial = 0;
 	UINT64 dispatchSerial = 0;
@@ -283,12 +281,6 @@ public:
 		indexBuffer = D3D12_INDEX_BUFFER_VIEW();
 		indexBufferValid = false;
 		indexBufferResolved = false;
-		for (UINT slot = 0; slot < MaxRenderTargetSlots; ++slot) {
-			renderTargets[slot] = D3D12_CPU_DESCRIPTOR_HANDLE();
-			renderTargetValid[slot] = false;
-		}
-		depthStencil = D3D12_CPU_DESCRIPTOR_HANDLE();
-		depthStencilValid = false;
 		primitiveTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 		drawSerial = 0;
 		dispatchSerial = 0;
@@ -399,6 +391,7 @@ public:
 	UINT64 dispatchId = 0;
 	UINT slot = 0;
 	SIZE_T cpuHandle = 0;
+	std::shared_ptr<const DX12OutputDescriptor> captured;
 };
 
 enum class CommandListRecordedEventKind

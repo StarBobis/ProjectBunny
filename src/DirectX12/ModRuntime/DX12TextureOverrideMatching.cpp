@@ -223,6 +223,14 @@ bool TextureOverrideMatchesIaBinding(
 
 	if (indexBuffer)
 	{
+		// A guarded direct batch can set its IA resources inside a linked
+		// command list. The explicit index selector identifies the IB before
+		// the VM evaluates the shader condition or queues any draws.
+		if ((config.hasMatchIndexCount || config.hasMatchFirstIndex) &&
+			std::any_of(config.actions.begin(), config.actions.end(), [](const auto &action) {
+				return action.preferDirectDrawBatch;
+			}))
+			return true;
 		if (config.indexBufferResource.empty() &&
 			!TextureOverrideHasDrawKind(config, Bunny::CommandListActionKind::DrawIndexed))
 			return false;
@@ -669,7 +677,11 @@ DX12IaTargetTextureOverrideCacheKey MakeIaTargetTextureOverrideCacheKey(
 {
 	DX12IaTargetTextureOverrideCacheKey key = {};
 	key.reloadGeneration = DX12ModGetReloadGenerationFast();
+	key.runtimeGeneration = gCommandExecutionRuntimeSnapshotGeneration.load(std::memory_order_acquire);
 	key.preSkinGeneration = CurrentPreSkinActiveGeneration();
+	// The primary and region IA hashes use resource metadata. Buffer content
+	// uploads leave their inputs intact, while a changed GPUVA mapping can alter them.
+	key.resolveGeneration = DX12GetIaHashResolveGeneration();
 	key.targetKind = static_cast<uint32_t>(target.kind);
 	key.slot = target.slot;
 	key.primaryHash = primaryHash;
@@ -686,48 +698,54 @@ DX12IaTargetTextureOverrideCacheKey MakeIaTargetTextureOverrideCacheKey(
 }
 
 
-bool TryLoadIaTargetTextureOverrideCache(
-	const DX12IaTargetTextureOverrideCacheKey &key,
-	std::vector<DX12TextureOverrideMatch> *matches)
+static auto &IaTargetTextureOverrideCache(const DX12IaTargetTextureOverrideCacheKey &key)
 {
 	static thread_local UINT64 tlsReloadGeneration = 0;
+	static thread_local UINT64 tlsRuntimeGeneration = 0;
 	static thread_local std::unordered_map<
 		DX12IaTargetTextureOverrideCacheKey,
 		std::vector<DX12TextureOverrideMatch>,
 		DX12IaTargetTextureOverrideCacheKeyHash> tlsCache;
 
-	if (tlsReloadGeneration != key.reloadGeneration) {
+	if (tlsReloadGeneration != key.reloadGeneration ||
+			tlsRuntimeGeneration != key.runtimeGeneration) {
 		tlsCache.clear();
 		tlsReloadGeneration = key.reloadGeneration;
+		tlsRuntimeGeneration = key.runtimeGeneration;
 	}
+	return tlsCache;
+}
 
-	auto cached = tlsCache.find(key);
-	if (cached == tlsCache.end())
-		return false;
-	if (matches)
-		*matches = cached->second;
-	return !cached->second.empty();
+
+const std::vector<DX12TextureOverrideMatch> *FindCachedIaTargetTextureOverrides(
+	const DX12IaTargetTextureOverrideCacheKey &key)
+{
+	const auto &cache = IaTargetTextureOverrideCache(key);
+	const auto found = cache.find(key);
+	if (found == cache.end()) {
+		DX12_PROF_COUNT("Rm.IaTargetTextureOverrideCacheMiss");
+		return nullptr;
+	}
+	DX12_PROF_COUNT("Rm.IaTargetTextureOverrideCacheHit");
+	return &found->second;
 }
 
 
 void StoreIaTargetTextureOverrideCache(
 	const DX12IaTargetTextureOverrideCacheKey &key,
-	const std::vector<DX12TextureOverrideMatch> &matches)
+	std::vector<DX12TextureOverrideMatch> matches)
 {
-	static thread_local UINT64 tlsReloadGeneration = 0;
-	static thread_local std::unordered_map<
-		DX12IaTargetTextureOverrideCacheKey,
-		std::vector<DX12TextureOverrideMatch>,
-		DX12IaTargetTextureOverrideCacheKeyHash> tlsCache;
-
-	if (tlsReloadGeneration != key.reloadGeneration) {
-		tlsCache.clear();
-		tlsReloadGeneration = key.reloadGeneration;
-	}
-
-	if (tlsCache.size() >= MaxTextureOverrideLookupCacheEntries)
-		tlsCache.clear();
-	tlsCache[key] = matches;
+	// Matching may resolve a previously unknown view. Publish only under
+	// generations that stayed valid for the whole lookup.
+	if (key.reloadGeneration != DX12ModGetReloadGenerationFast() ||
+			key.runtimeGeneration != gCommandExecutionRuntimeSnapshotGeneration.load(std::memory_order_acquire) ||
+			key.preSkinGeneration != CurrentPreSkinActiveGeneration() ||
+			key.resolveGeneration != DX12GetIaHashResolveGeneration())
+		return;
+	auto &cache = IaTargetTextureOverrideCache(key);
+	if (cache.size() >= MaxTextureOverrideLookupCacheEntries)
+		cache.clear();
+	cache.insert_or_assign(key, std::move(matches));
 }
 
 
@@ -1650,8 +1668,11 @@ bool FindTargetTextureOverride(
 				firstVertex,
 				firstIndex,
 				firstInstance);
-		if (TryLoadIaTargetTextureOverrideCache(cacheKey, matches))
-			return true;
+		if (const auto *cached = FindCachedIaTargetTextureOverrides(cacheKey)) {
+			if (matches)
+				*matches = *cached;
+			return !cached->empty();
+		}
 
 		std::vector<DX12TextureOverrideMatch> resolvedMatches;
 		std::unordered_set<const Bunny::TextureOverrideConfig*> seen;
@@ -1690,9 +1711,9 @@ bool FindTargetTextureOverride(
 		AppendTextureOverrideMatches(configs, matchedHash, &resolvedMatches, &seen);
 		SortTextureOverrideMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
-		StoreIaTargetTextureOverrideCache(cacheKey, resolvedMatches);
 		if (matches)
 			*matches = resolvedMatches;
+		StoreIaTargetTextureOverrideCache(cacheKey, std::move(resolvedMatches));
 		return found;
 	}
 
@@ -1713,8 +1734,11 @@ bool FindTargetTextureOverride(
 				firstVertex,
 				firstIndex,
 				firstInstance);
-		if (TryLoadIaTargetTextureOverrideCache(cacheKey, matches))
-			return true;
+		if (const auto *cached = FindCachedIaTargetTextureOverrides(cacheKey)) {
+			if (matches)
+				*matches = *cached;
+			return !cached->empty();
+		}
 
 		std::vector<DX12TextureOverrideMatch> resolvedMatches;
 		std::unordered_set<const Bunny::TextureOverrideConfig*> seen;
@@ -1753,9 +1777,9 @@ bool FindTargetTextureOverride(
 		AppendTextureOverrideMatches(configs, matchedHash, &resolvedMatches, &seen);
 		SortTextureOverrideMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
-		StoreIaTargetTextureOverrideCache(cacheKey, resolvedMatches);
 		if (matches)
 			*matches = resolvedMatches;
+		StoreIaTargetTextureOverrideCache(cacheKey, std::move(resolvedMatches));
 		return found;
 	}
 
@@ -2538,7 +2562,8 @@ void FillSyntheticBufferBinding(
 	const std::string &kind,
 	UINT64 viewBytes,
 	UINT stride,
-	DX12CurrentShaderResourceBinding *binding)
+	DX12CurrentShaderResourceBinding *binding,
+	DXGI_FORMAT format)
 {
 	if (!binding)
 		return;
@@ -2571,7 +2596,8 @@ void FillSyntheticBufferBinding(
 	binding->descriptor.viewSize = viewBytes;
 	binding->descriptor.bufferViewOffset = 0;
 	binding->descriptor.bufferViewBytes = viewBytes;
-	binding->descriptor.structureByteStride = stride;
+	binding->descriptor.viewFormat = static_cast<UINT>(format);
+	binding->descriptor.structureByteStride = format == DXGI_FORMAT_UNKNOWN ? stride : 0;
 	if (target.kind == Bunny::CommandListTargetKind::ConstantBuffer) {
 		binding->descriptor.viewDimension = 0;
 		binding->descriptor.cbvSize = static_cast<UINT>(
@@ -2599,9 +2625,11 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	ID3D12GraphicsCommandList *commandList,
 	const Bunny::CommandListTarget &target,
 	const std::wstring &resourceName,
-	const std::vector<DX12ResolvedGraphicsSrvBinding> *baseBindings,
-	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings)
+	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings,
+	DX12LoadedResource **drawTexture)
 {
+	if (drawTexture)
+		*drawTexture = nullptr;
 	if (!resolvedBindings)
 		return false;
 	resolvedBindings->clear();
@@ -2610,19 +2638,16 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 
 	if (target.kind == Bunny::CommandListTargetKind::ShaderResource) {
 		DX12MarkStage("drawsrv_resolve");
-#if DX12_TIMING_BUILD
-		// LogFlush on purpose: the first draw-time SRV load of a session
-		// does file I/O + GPU upload on the recording thread; if it deadlocks,
-		// TLS-buffered log lines would never publish and the trail would
-		// end without naming the resource.
-		DX12_LOG_FLUSH("DX12DrawSrvReplacement",
-			"stage=resolve_enter,resource=%S", resourceName.c_str());
-#endif
+		// The texture loader flushes its cold-load and failure events. Cache
+		// hits share the buffered draw diagnostics during a debug session.
+		DX12_LOG_DEBUG("DX12DrawSrvReplacement", "stage=resolve_enter,resource=%S", resourceName.c_str());
 		DX12LoadedResource *textureResource =
 			DX12DdsTextureLoadUtils::EnsureLoadedDrawTextureSrv(
 				device, commandList, resourceName);
+		if (drawTexture)
+			*drawTexture = textureResource;
 		DX12MarkStage("drawsrv_resolved");
-		DX12_LOG_FLUSH("DX12DrawSrvReplacement",
+		DX12_LOG_DEBUG("DX12DrawSrvReplacement",
 			"stage=resolve_done,resource=%S,ok=%d",
 			resourceName.c_str(),
 			(textureResource && textureResource->drawSrvCpu.ptr) ? 1 : 0);
@@ -2634,23 +2659,6 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 			if (texture &&
 			    DX12TryGetTextureHash(texture, &textureHash) &&
 			    textureHash) {
-				if (baseBindings && !baseBindings->empty()) {
-					for (const DX12ResolvedGraphicsSrvBinding &base : *baseBindings) {
-						DX12ResolvedGraphicsSrvBinding resolved = base;
-						resolved.resourceHash = textureHash;
-						resolved.descriptorHash = textureHash;
-						FillSyntheticTextureBinding(
-							target,
-							texture,
-							textureResource->drawSrvFormat,
-							textureResource->drawSrvWidth,
-							textureResource->drawSrvHeight,
-							&resolved.binding);
-						resolvedBindings->push_back(std::move(resolved));
-					}
-					return !resolvedBindings->empty();
-				}
-
 				DX12ResolvedGraphicsSrvBinding synthetic;
 				FillSyntheticTextureBinding(
 					target,
@@ -2670,24 +2678,32 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	DX12LoadedResource *resource = EnsureLoadedResourceForPreSkin(device, resourceName);
 	if (!resource)
 		return false;
-	const UINT stride = resource->stride ? resource->stride : 4;
+	UINT stride = resource->stride ? resource->stride : 4;
 	ID3D12Resource *bindingResource = resource->resource;
 	UINT64 viewBytes = resource->byteWidth;
+	SIZE_T cpuHandle = 0;
+	const DXGI_FORMAT viewFormat = target.stage == Bunny::CommandListShaderStage::Compute &&
+		target.kind != Bunny::CommandListTargetKind::ConstantBuffer ?
+		resource->format : DXGI_FORMAT_UNKNOWN;
 	std::string kind(DescriptorKind::SRV);
 
 	if (target.kind == Bunny::CommandListTargetKind::ShaderResource) {
-		if (!EnsureResourceSrvLocked(device, resource, stride))
+		if (!EnsureResourceSrvLocked(device, resource, stride, 0, viewFormat))
 			return false;
 		bindingResource = resource->srvResource ? resource->srvResource : resource->resource;
 		viewBytes = resource->srvByteWidth ? resource->srvByteWidth : resource->byteWidth;
+		stride = resource->srvStride;
+		cpuHandle = resource->srvCpu.ptr;
 		kind = std::string(DescriptorKind::SRV);
 	} else if (target.kind == Bunny::CommandListTargetKind::ConstantBuffer) {
 		kind = std::string(DescriptorKind::CBV);
 	} else if (target.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
-		if (!EnsureResourceUavLocked(device, commandList, resource, stride, 0, true, nullptr))
+		if (!EnsureResourceUavLocked(device, commandList, resource, stride, 0, true, nullptr, viewFormat))
 			return false;
 		bindingResource = resource->uavResource ? resource->uavResource : resource->resource;
 		viewBytes = resource->uavByteWidth ? resource->uavByteWidth : resource->byteWidth;
+		stride = resource->uavStride;
+		cpuHandle = resource->uavCpu.ptr;
 		kind = std::string(DescriptorKind::UAV);
 	} else {
 		return false;
@@ -2703,7 +2719,9 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 		kind,
 		viewBytes,
 		stride,
-		&synthetic.binding);
+		&synthetic.binding,
+		viewFormat);
+	synthetic.binding.descriptor.cpuHandle = cpuHandle;
 	synthetic.resourceHash = HashDescriptorBindingResource(synthetic.binding);
 	synthetic.descriptorHash =
 		HashDescriptorBinding(commandList, device, synthetic.binding);

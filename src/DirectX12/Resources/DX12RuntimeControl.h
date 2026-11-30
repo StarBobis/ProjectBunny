@@ -3,8 +3,11 @@
 #pragma once
 
 #include "DX12ResourceHookRuntime.h"
+#include "../Runtime/DX12Mcp.h"
+#include "../Runtime/DX12McpMonitor.h"
 #include "../Config/DX12HuntingHotkeys.h"
 #include "../Core/DX12Diagnostics.h"
+#include "../Core/DX12DirectDrawConfig.h"
 #include "../Core/Diag/DX12CrashReport.h"
 
 // Defined in ShaderTools/DX12NativeOverlay.cpp; the declaration also lives in
@@ -72,6 +75,8 @@ public:
 	inline static bool Initialized = false;
 	inline static Bunny::MigotoConfig Config;
 	inline static bool ConfigLoaded = false;
+	inline static bool NativePassthrough = false;
+	inline static std::atomic<bool> HuntingHudSetupPending{false};
 	inline static LoadRealD3D12Fn LoadRealD3D12 = nullptr;
 
 	static DWORD WINAPI WorkerThread(void*)
@@ -109,32 +114,60 @@ public:
 		Initialized = true;
 		LoadRealD3D12 = loadRealD3D12;
 
+		DX12McpMonitor::Attach();
+		DX12McpMonitor::Emit(DX12McpMonitor::Kind::Phase, "runtime_initialize");
 		DX12RuntimeState::SetModule(module);
+		const std::wstring configPath = Bunny::MigotoConfigLocator::FindDefaultConfigPath(module);
+		ConfigLoaded = Config.Load(configPath.c_str());
+		if (ConfigLoaded)
+			Config.Ini().GetBool(L"System", L"native_passthrough", &NativePassthrough);
+		bool huntingHudOnly = false;
+		if (ConfigLoaded && !NativePassthrough)
+			Config.Ini().GetBool(L"System", L"hunting_hud_only", &huntingHudOnly);
+		DX12RuntimeState::huntingHudOnly.store(huntingHudOnly, std::memory_order_relaxed);
+		bool reserveDirectSRV = false;
+		if (ConfigLoaded && !NativePassthrough)
+			Config.Ini().GetBool(L"System", L"reserve_direct_draw_slots", &reserveDirectSRV);
+		DX12DirectDraw::reserveSlotsAtCreation.store(reserveDirectSRV, std::memory_order_relaxed);
+		DX12DirectDraw::nextHeapReservation.store(DX12DirectDraw::MinimumReservation, std::memory_order_relaxed);
+		DX12StageGates::Configure(Config.Ini(), huntingHudOnly || NativePassthrough);
 #if DX12_TIMING_BUILD
 		DX12DiagLog::Open();
-		// Install the crash report filter before any D3D12 object exists, so a
-		// driver/engine fault on the next startup is diagnosed from inside the
-		// process (report + breadcrumbs + minidump in the log directory), and
-		// tell it how to park the log writer first: an appended report would
-		// otherwise be overwritten by the writer's next buffered flush.
-		DX12CrashReportInstall();
-		DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash);
+		if (!NativePassthrough) {
+			// The tracked runtime parks the log writer before appending a crash report.
+			DX12CrashReportInstall();
+			DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash);
+		}
 #endif
+		if (NativePassthrough) {
+			DX12_LOG_FLUSH("DX12NativePassthrough", "\"mode\":\"native\",\"config\":\"%S\"", Config.Path().c_str());
+			return;
+		}
 		DX12_LOG_TEXT(
 			"\n*** 3DMigoto DX12 runtime initialized - build swapchain-boundary-v1+crash-code-v2+pso-owned-storage-v3 ***\n");
 
-		std::wstring configPath = Bunny::MigotoConfigLocator::FindDefaultConfigPath(module);
-		ConfigLoaded = Config.Load(configPath.c_str());
 		if (ConfigLoaded) {
+			bool mcp = false;
+			bool backgroundTimings = false;
+			int traceFrames = 0;
+			Config.Ini().GetBool(L"System", L"mcp_enabled", &mcp);
+			Config.Ini().GetBool(L"System", L"timing_background", &backgroundTimings);
+			DX12DiagProf::SetBackgroundTimings(backgroundTimings);
+			Config.Ini().GetInt(L"System", L"mcp_trace_startup_frames", &traceFrames);
+			DX12Mcp::Configure(mcp, traceFrames > 0 && traceFrames <= 300 ? traceFrames : 0);
 			DX12_LOG("DX12Config",
 				"\"path\":\"%S\"",
 				Config.Path().c_str());
-			DX12ModScheduleInitialLoad(Config.Path().c_str());
-			DX12OverlayStatusState::SetStatus(
-				L"DX12 mod load deferred until startup reload");
-			DX12_LOG("DX12ModRuntimeDeferredLoad",
-				"\"status\":\"scheduled\",\"path\":\"%S\"",
-				Config.Path().c_str());
+			if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad)) {
+				HuntingHudSetupPending.store(true, std::memory_order_release);
+				DX12_LOG_FLUSH("DX12HuntingHudOnly", "status=scheduled,descriptor_tracking=%s",
+					DX12StageGates::CompleteLogical() ? "full" : "partial_or_off");
+			} else {
+				DX12ModScheduleInitialLoad(Config.Path().c_str());
+				DX12OverlayStatusState::SetStatus(L"DX12 mod load deferred until startup reload");
+				DX12_LOG("DX12ModRuntimeDeferredLoad",
+					"\"status\":\"scheduled\",\"path\":\"%S\"", Config.Path().c_str());
+			}
 		} else {
 			DX12_LOG("DX12Config",
 				"\"path\":\"%S\",\"status\":\"missing_or_invalid\",\"error\":\"%S\"",
@@ -153,9 +186,43 @@ public:
 		DX12HookRegistry::FinalizeHooks();
 	}
 
+	static void PreparePresent()
+	{
+		if (DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad)) {
+			DX12ModMaybeRunDeferredInitialLoad();
+			return;
+		}
+		if (!HuntingHudSetupPending.load(std::memory_order_acquire) ||
+			!HuntingHudSetupPending.exchange(false, std::memory_order_acq_rel))
+			return;
+
+		const auto &ini = Config.Ini();
+		std::vector<std::wstring> warnings;
+		auto keys = DX12HuntingHotkeys::Parse(ini, warnings);
+		keys.ReadForegroundSettings(ini, warnings);
+		keys.ReadInputSettings(ini, warnings, true);
+		const auto hunting = keys.configuredMode;
+		DX12HuntingHotkeys::Instance().Install(std::move(keys), DX12HuntingHotkeys::KeyDown);
+		int hashLifetime = -1;
+		ini.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &hashLifetime);
+		DX12HuntApplyConfiguration(hunting, hashLifetime);
+		for (const auto &warning : warnings)
+			DX12_LOG("DX12HuntingHudOnly", "warning=%S", warning.c_str());
+		DX12HotPathState::Update();
+		DX12_LOG_FLUSH("DX12HuntingHudOnly", "status=ready");
+	}
+
 	static void Shutdown()
 	{
 		DX12_LOG_TEXT("*** 3DMigoto DX12 runtime shutting down ***\n");
+		if (NativePassthrough) {
+			DX12DiagLog::Close();
+			DX12McpMonitor::Detach();
+			LoadRealD3D12 = nullptr;
+			Initialized = false;
+			return;
+		}
+		DX12Mcp::Close();
 		DX12NativeOverlayShutdown();
 #if DX12_TIMING_BUILD
 		DX12WaitHooks::Shutdown();
@@ -170,6 +237,7 @@ public:
 		DX12DiagLog::Close();
 		LoadRealD3D12 = nullptr;
 		Initialized = false;
+		DX12McpMonitor::Detach();
 	}
 };
 
@@ -204,7 +272,12 @@ public:
 		const LONG actions = InterlockedExchange(&PendingActions, 0);
 		if (!actions)
 			return false;
+		Apply(actions);
+		return true;
+	}
 
+	static void Apply(LONG actions)
+	{
 		if (HasAction(actions, DX12UiActionBits::InputToggled))
 			DX12OverlayStatusState::SetTemporary(DX12HuntingHotkeys::Instance().InputStatus(), 1500);
 
@@ -251,16 +324,15 @@ public:
 		if (HasAction(actions, DX12UiActionBits::ShaderDump))
 			DX12RequestShaderDump();
 		if (HasAction(actions, DX12UiActionBits::WipeUserConfig))
-			DX12Input::RequestModReload(DX12ModLoadReason::WipeUserConfig);
+			DX12Input::RequestModReload(DX12Runtime::Config.Path().c_str(), DX12ModLoadReason::WipeUserConfig);
 		else if (HasAction(actions, DX12UiActionBits::ModReload))
-			DX12Input::RequestModReload();
+			DX12Input::RequestModReload(DX12Runtime::Config.Path().c_str());
 		// Outside the hunting gate on purpose: the profiling HUD works with
 		// hunting off, and it never touches the hot-path gates.
 		if (HasAction(actions, DX12UiActionBits::ProfHudCycle))
 			HandleProfilingHudCycle();
 		if (HasAction(actions, DX12UiActionBits::ProfHudFreeze))
 			HandleProfilingHudFreeze();
-		return true;
 	}
 
 	static void HandleProfilingHudCycle()
@@ -300,21 +372,29 @@ public:
 		return (actions & static_cast<LONG>(action)) != 0;
 	}
 
-	static void RunFrameAnalysisRequest()
+	static bool RunFrameAnalysisRequest()
 	{
+		if (!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory)) {
+			DX12OverlayStatusState::SetWarning(L"Full frame analysis requires descriptor tracking");
+			return false;
+		}
 		DX12_LOG("DX12UiAction", "\"action\":\"FrameAnalysisRequest\"");
+		if (DX12FrameAnalysis::IsActive() || DX12ShaderDumpIsBusy())
+			return false;
 		if (!DX12RuntimeState::IsHuntingMode()) {
 			DX12_LOG("FrameAnalysisBeginFailed", "\"reason\":\"requires_hunting_mode\"");
 			DX12OverlayStatusState::SetWarning(L"Enable Hunting before Frame Dump");
-			return;
+			return false;
 		}
 		if (DX12FrameAnalysis::Begin()) {
 			DX12FrameAnalysis::LogJsonFunc("FrameAnalysisArmed", nullptr);
 			DX12FrameAnalysis::RequestCapture();
 			DX12OverlayStatusState::SetStatus(L"Frame analysis armed");
+			return true;
 		} else {
 			DX12_LOG("FrameAnalysisBeginFailed", "\"reason\":\"create_directory_failed\"");
 			DX12OverlayStatusState::SetError(L"Frame analysis failed: cannot create directory");
+			return false;
 		}
 	}
 };

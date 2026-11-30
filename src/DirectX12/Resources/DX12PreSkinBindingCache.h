@@ -55,7 +55,6 @@ class DX12PreSkinBindingCacheEntry
 {
 public:
 	bool valid = false;
-	UINT64 age = 0;
 	bool foundAny = false;
 	DX12PreSkinBindingCacheKey key;
 	std::vector<DX12CurrentComputeUavBinding> uavs;
@@ -67,10 +66,11 @@ public:
 class DX12PreSkinBindingTlsCache
 {
 public:
-	UINT64 clock = 0;
+	static constexpr size_t MaxEntries = 2048;
 	std::vector<DX12PreSkinBindingCacheEntry> entries;
 	std::unordered_multimap<UINT64, size_t> fingerprintIndex;
 	size_t growthBudget = 256;
+	size_t nextEviction = 0;
 };
 
 class DX12FeatureCacheGrowthUtils
@@ -132,15 +132,15 @@ public:
 		if (!key)
 			return;
 
-		*key = DX12PreSkinBindingCacheKey();
+		key->rootTables.clear();
+		key->rootDescriptors.clear();
+		key->rootConstants.clear();
 		key->fingerprint = 14695981039346656037ull;
 		key->computeRootSignature = snapshot.computeRootSignature;
 		key->cbvSrvUavHeap = snapshot.cbvSrvUavHeap;
 		key->cbvSrvUavHeapVersion = cbvSrvUavHeapVersion;
 		key->bufferResolveEpoch = bufferResolveEpoch;
 		key->rootTables.reserve(snapshot.computeTableValidCount);
-		key->rootDescriptors.reserve(MaxRootParameters);
-		key->rootConstants.reserve(MaxRootParameters);
 
 		DX12PreSkinBindingCacheUtils::MixPointer(key, key->computeRootSignature);
 		DX12PreSkinBindingCacheUtils::MixPointer(key, key->cbvSrvUavHeap);
@@ -483,7 +483,6 @@ public:
 						entry.key, key, bufferRangeValidator))
 				continue;
 			entry.key.bufferResolveEpoch = key.bufferResolveEpoch;
-			entry.age = ++cache->clock;
 			if (uavs) *uavs = entry.uavs;
 			if (srvs) *srvs = entry.srvs;
 			if (cbvs) *cbvs = entry.cbvs;
@@ -527,6 +526,20 @@ public:
 			break;
 		}
 		const bool hasExistingEntry = target != nullptr;
+		if (!target && cache->entries.size() == DX12PreSkinBindingTlsCache::MaxEntries) {
+			// Descriptor rings can generate a fresh key on every dispatch. Reuse
+			// one slot on a miss without growing or clearing the working set.
+			targetIndex = cache->nextEviction;
+			cache->nextEviction = (targetIndex + 1) % DX12PreSkinBindingTlsCache::MaxEntries;
+			target = &cache->entries[targetIndex];
+			const auto retired = cache->fingerprintIndex.equal_range(target->key.fingerprint);
+			for (auto mapping = retired.first; mapping != retired.second; ++mapping) {
+				if (mapping->second == targetIndex) {
+					cache->fingerprintIndex.erase(mapping);
+					break;
+				}
+			}
+		}
 		if (!target) {
 			const size_t required = cache->entries.size() + 1;
 			if (required > cache->growthBudget) {
@@ -543,7 +556,6 @@ public:
 		}
 
 		target->valid = true;
-		target->age = ++cache->clock;
 		target->foundAny = foundAny;
 		target->key = key;
 		target->uavs = uavs;

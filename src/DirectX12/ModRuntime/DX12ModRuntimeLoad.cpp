@@ -15,6 +15,12 @@ DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format)
 		return DXGI_FORMAT_R16_UINT;
 	if (value == L"r32_uint")
 		return DXGI_FORMAT_R32_UINT;
+	if (value == L"r32_float")
+		return DXGI_FORMAT_R32_FLOAT;
+	if (value == L"r32g32b32a32_float")
+		return DXGI_FORMAT_R32G32B32A32_FLOAT;
+	if (value == L"r32g32b32a32_uint")
+		return DXGI_FORMAT_R32G32B32A32_UINT;
 
 	wchar_t *end = nullptr;
 	unsigned long numeric = wcstoul(value.c_str(), &end, 10);
@@ -65,7 +71,7 @@ uint64_t GetPreSkinCsHash(const Bunny::TextureOverrideConfig &config)
 bool IsComputePreSkinTextureOverride(const Bunny::TextureOverrideConfig &config)
 {
 	return config.hasCsHash && !config.preSkinMatchCsSrvHashes.empty() &&
-		!config.preSkinCsSrvResources.empty();
+		(!config.preSkinCsSrvResources.empty() || config.nativePaletteDrawCapture);
 }
 
 
@@ -797,10 +803,22 @@ bool ShaderRegexesHaveTextureOverrideTrigger(
 
 
 bool ShaderRegexesHaveExecutableNoPatternGroup(
-	const Bunny::ShaderRegexMap &shaderRegexes)
+	const Bunny::ShaderRegexMap &shaderRegexes, bool hasTextureOverrides)
 {
 	for (const auto &item : shaderRegexes) {
-		if (!item.second.hasPattern)
+		const auto &group = item.second;
+		if (group.hasPattern)
+			continue;
+		if (group.handlingSkip || !group.commandLists.pre.empty() ||
+			!group.commandLists.main.empty() || !group.commandLists.post.empty())
+			return true;
+		// A lone CheckTextureOverride has no target until a reload adds
+		// texture overrides. Preserve other actions and linked commands.
+		if (std::any_of(group.actions.begin(), group.actions.end(),
+				[hasTextureOverrides](const Bunny::CommandListAction &action) {
+					return hasTextureOverrides ||
+						action.kind != Bunny::CommandListActionKind::CheckTextureOverride;
+				}))
 			return true;
 	}
 	return false;
@@ -890,7 +908,10 @@ bool TextureOverridesHaveDrawSrvReplacement(
 			if (!config.drawPsSrvResources.empty() ||
 			    !config.drawVsSrvResources.empty() ||
 			    !config.drawReplaceThisResource.empty() ||
-			    config.hasConditionalThisReplacement)
+			    config.hasConditionalThisReplacement ||
+			    std::any_of(config.actions.begin(), config.actions.end(), [](const auto &action) {
+				    return action.preferDirectDrawBatch;
+			    }))
 				return true;
 		}
 	}
@@ -1028,6 +1049,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::SetVertexBuffer:
 		case Bunny::CommandListActionKind::SetShaderResource:
 		case Bunny::CommandListActionKind::SetThisResource:
+		case Bunny::CommandListActionKind::ResourceAssignment:
 		case Bunny::CommandListActionKind::SetConstantBuffer:
 		case Bunny::CommandListActionKind::SetUnorderedAccessView:
 		case Bunny::CommandListActionKind::Dispatch:
@@ -1129,6 +1151,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::SetVertexBuffer:
 	case Bunny::CommandListActionKind::SetShaderResource:
 	case Bunny::CommandListActionKind::SetThisResource:
+	case Bunny::CommandListActionKind::ResourceAssignment:
 	case Bunny::CommandListActionKind::SetConstantBuffer:
 	case Bunny::CommandListActionKind::SetUnorderedAccessView:
 	case Bunny::CommandListActionKind::Draw:
@@ -1267,6 +1290,15 @@ bool DX12ModRuntimeLoad(
 	DX12ModLoadReason reason,
 	migoto::XInputReader controllerReader)
 {
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad)) {
+		if (statusMessage)
+			*statusMessage = L"Mod loading is disabled by the active DX12 gates";
+		if (hasWarnings)
+			*hasWarnings = false;
+		if (hasErrors)
+			*hasErrors = true;
+		return false;
+	}
 	// The deferred startup load can overlap a user reload from another swap
 	// chain. Publish settings, bindings and mod tables in the same load order.
 	std::lock_guard loadLock(gKeyFrameMutex);
@@ -1327,7 +1359,8 @@ bool DX12ModRuntimeLoad(
 	static constexpr Vm::RuntimeDiagnostics diagnostics{DX12HuntGetMode, DX12FrameAnalysisState::IsActive};
 	Vm::runtimeDiagnostics.store(&diagnostics, std::memory_order_release);
 	const bool wipe = reason == DX12ModLoadReason::WipeUserConfig;
-	const auto reload = reason == DX12ModLoadReason::Initial ?
+	const bool runConstants = DX12StageGates::Enabled(DX12StageGates::Gate::ModConstants);
+	const auto reload = reason == DX12ModLoadReason::Initial || !runConstants ?
 		Vm::SettingsReloadSnapshot{} : Vm::BeginSettingsReload(wipe);
 	if (wipe && reload.wipePath.empty()) {
 		if (statusMessage)
@@ -1366,12 +1399,18 @@ bool DX12ModRuntimeLoad(
 	Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides);
 	Bunny::MigotoShaderRegexParser::ParseSections(iniLoad.document, &shaderRegexes, iniLoad.warnings);
 	Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides);
+	const bool nativePaletteTracking = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
+		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
+			return config.nativePaletteDrawCapture &&
+				IsComputePreSkinTextureOverride(config);
+		});
+	});
 	Bunny::MigotoResourceParser::ParseSections(iniLoad.document, &resources);
 	Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists);
-	const auto settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
+	const auto settings = runConstants ? Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 		confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
 		confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe,
-		migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode())));
+		migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()))) : Vm::SettingsLoadResult{};
 	if (settings.status != Vm::SettingsPublishStatus::Applied) {
 		if (statusMessage) {
 			if (settings.status == Vm::SettingsPublishStatus::WipeFailed)
@@ -1461,7 +1500,7 @@ bool DX12ModRuntimeLoad(
 	bool hasDrawSrvTextureReplacementOverrides =
 		TextureOverridesHaveDrawSrvReplacement(textureOverrides);
 	bool hasExecutableShaderRegexes =
-		ShaderRegexesHaveExecutableNoPatternGroup(shaderRegexes);
+		ShaderRegexesHaveExecutableNoPatternGroup(shaderRegexes, !textureOverrides.empty());
 	bool hasShaderIaTextureOverrideTriggers =
 		!textureOverrides.empty() &&
 		(ShaderOverridesHaveIaTextureOverrideTrigger(shaderOverrides, commandLists) ||
@@ -1472,6 +1511,8 @@ bool DX12ModRuntimeLoad(
 		hasShaderTriggeredTextureOverrides &&
 		(ShaderOverridesHaveDescriptorTextureOverrideTrigger(shaderOverrides, commandLists) ||
 		 ShaderRegexesHaveDescriptorTextureOverrideTrigger(shaderRegexes, commandLists));
+	const bool hasCustomCompute = std::any_of(customShaderElements.begin(), customShaderElements.end(),
+		[](const auto &entry) { return entry.second.IsComputeOnly(); });
 	BuildDx12RuntimeEffectIndexes(
 		textureOverrides, commandLists,
 		&commandListRuntimeEffect,
@@ -1537,7 +1578,18 @@ bool DX12ModRuntimeLoad(
 		!iaAnyVertexTextureOverridePrefilterByVertexCount.empty() ||
 		!iaVertexTextureOverridePrefilterByVertexCount.empty() ||
 		!iaMergedVertexTextureOverridePrefilterByVertexCount.empty();
+	std::shared_ptr<const std::vector<uint32_t>> indexedDrawCandidates;
+	// Hash-zero rules can match a binding without consulting its view hash.
+	if (!iaIndexTextureOverrideIndex.empty() && !iaIndexTextureOverrideIndex.contains(0)) {
+		auto hashes = std::make_shared<std::vector<uint32_t>>();
+		hashes->reserve(iaIndexTextureOverrideIndex.size());
+		for (const auto &entry : iaIndexTextureOverrideIndex)
+			hashes->push_back(entry.first);
+		std::sort(hashes->begin(), hashes->end());
+		indexedDrawCandidates = std::move(hashes);
+	}
 	bool hasIaResidentStateRequirements =
+		nativePaletteTracking ||
 		hasShaderIaTextureOverrideTriggers ||
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
 		AutomaticDrawsNeedIaState(commandLists, shaderOverrides, textureOverrides, shaderRegexes);
@@ -1589,6 +1641,7 @@ bool DX12ModRuntimeLoad(
 	// their candidate vector. Swapping empty maps also removes stale indexes
 	// when a reload deletes all IA overrides.
 	gIaIndexTextureOverrideIndex.swap(iaIndexTextureOverrideIndex);
+	gIndexedDrawCandidates = std::move(indexedDrawCandidates);
 	gIaAnyVertexTextureOverrideIndex.swap(iaAnyVertexTextureOverrideIndex);
 	gIaMergedVertexTextureOverrideIndex.swap(iaMergedVertexTextureOverrideIndex);
 	gIaIndexTextureOverridePrefilterIndex.swap(iaIndexTextureOverridePrefilterIndex);
@@ -1667,6 +1720,7 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(
 		&gHasShaderDescriptorTextureOverrideTriggers,
 		hasShaderDescriptorTextureOverrideTriggers ? 1 : 0);
+	InterlockedExchange(&gHasCustomCompute, hasCustomCompute ? 1 : 0);
 	InterlockedExchange(
 		&gHasDrawSrvTextureReplacementOverrides,
 		hasDrawSrvTextureReplacementOverrides ? 1 : 0);
@@ -1676,6 +1730,9 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(&gHasPresentRuntimeEffect, presentRuntimeEffect ? 1 : 0);
 	gLoaded = true;
 	++gReloadGeneration;
+	const bool callerOutputTracking = std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
+		[](const auto &entry) { return entry.second.callerGraphics && entry.second.hasOutputAssignment; });
+	gDX12CallerOutputGeneration.store(callerOutputTracking ? gReloadGeneration : 0, std::memory_order_release);
 	DX12HuntingHotkeys::Instance().Install(std::move(huntingKeys), DX12HuntingHotkeys::KeyDown, controllerReader, gReloadGeneration);
 	InterlockedExchange64(
 		reinterpret_cast<volatile LONG64*>(&gShaderOverrideNegativeCacheGeneration),
@@ -1707,8 +1764,17 @@ bool DX12ModRuntimeLoad(
 		item.second.skipGeneration = 0;
 	}
 	ReleaseSRWLockExclusive(&gModLock);
-	DX12HuntApplyConfiguration(configuredHunting);
+	bool mcpEnabled = false;
+	iniLoad.document.GetBool(L"System", L"mcp_enabled", &mcpEnabled);
+	DX12Mcp::Configure(mcpEnabled);
+	DX12DiagLog::SetDebugEnabled(migoto::ReadIniLogVerbosity(configPath) == migoto::LogVerbosity::DEBUG);
+	DX12McpMonitor::Emit(DX12McpMonitor::Kind::Info, "mod_config_loaded");
+	int bufferHashLifetime = -1;
+	iniLoad.document.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &bufferHashLifetime);
+	DX12HuntApplyConfiguration(configuredHunting, bufferHashLifetime);
 	ClearPreSkinRuntimeState();
+	DX12ConfigureNativePaletteTracking(nativePaletteTracking &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinProbe));
 
 	DX12_LOG("DX12ModRuntime",
 		"\"status\":\"loaded\",\"path\":\"%S\",\"iniFiles\":%zu,\"errors\":%zu,\"warnings\":%zu,\"shaderOverrides\":%zu,\"shaderRegexes\":%zu,\"textureOverrides\":%zu,\"resources\":%zu,\"commandLists\":%zu,\"activeShaderOverrides\":%s,\"activeTextureOverrides\":%s,\"shaderTriggeredTextureOverrides\":%s,\"descriptorTextureOverrideTriggers\":%s,\"preSkinCandidates\":%s,\"preSkinProbeEnabled\":%s,\"presentRuntimeEffect\":%s,\"shaderFixes\":\"%S\",\"generation\":%llu",
@@ -1768,13 +1834,17 @@ bool DX12ModRuntimeLoad(
 }
 
 
-bool DX12ModRuntimeReload(DX12ModLoadReason reason)
+bool DX12ModRuntimeReload(DX12ModLoadReason reason, const wchar_t *mainConfigPath)
 {
 	const DWORD start = GetTickCount();
 	std::wstring configPath;
-	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	configPath = gConfigPath;
-	ReleaseSRWLockShared(&gModLock);
+	if (mainConfigPath && *mainConfigPath) {
+		configPath = mainConfigPath;
+	} else {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		configPath = gConfigPath;
+		ReleaseSRWLockShared(&gModLock);
+	}
 	if (configPath.empty()) {
 		DX12_LOG("DX12ModRuntimeReload", "\"status\":\"skipped\",\"reason\":\"empty_config_path\"");
 		return false;
@@ -1822,7 +1892,8 @@ void DX12ModSavePersistStateOnExit()
 	// whether anything is pending, so a session where no persist variable was
 	// ever touched (or where the last autosave already captured everything)
 	// leaves the file untouched.
-	DX12UserConfigSave::SavePending("exit");
+	if (DX12StageGates::Enabled(DX12StageGates::Gate::ModConstants))
+		DX12UserConfigSave::SavePending("exit");
 }
 
 
@@ -2010,6 +2081,7 @@ bool AppendActionToCompiledPlan(
 		op.kind = DX12CompiledCommandListPlan::Op::Kind::SetShaderResource;
 		op.target = action.target;
 		op.resource = action.resource;
+		op.preserveSrvOnNull = action.preserveSrvOnNull;
 		plan->ops.push_back(std::move(op));
 		return true;
 	}
@@ -2195,7 +2267,7 @@ void BuildCompiledShaderOverridePlanFromParts(
 	for (const Bunny::CommandListAction &action : actions) {
 		if (action.kind == Bunny::CommandListActionKind::Run) {
 			auto commandPlan = compiledCommandListPlans.find(action.commandList);
-			if (commandPlan == compiledCommandListPlans.end() ||
+			if (action.batchDraws || commandPlan == compiledCommandListPlans.end() ||
 			    commandPlan->second.unsupported) {
 				plan->unsupported = true;
 				return;
@@ -2255,7 +2327,7 @@ bool CompileCommandListPlanRecursive(
 		if (action.kind == Bunny::CommandListActionKind::Run)
 		{
 			DX12CompiledCommandListPlan childPlan;
-			if (!CompileCommandListPlanRecursive(
+			if (action.batchDraws || !CompileCommandListPlanRecursive(
 					action.commandList, commandLists, compiledPlans, visiting, &childPlan))
 			{
 				plan.unsupported = true;
@@ -2298,6 +2370,47 @@ void BuildDx12CompiledCommandListPlans(
 }
 
 
+DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
+	const std::vector<Bunny::CommandListAction> &actions)
+{
+	DX12InterpretedTextureActionsPlan plan;
+	plan.hasDescriptorChecks = std::any_of(actions.begin(), actions.end(), [](const auto &action) {
+		return action.kind == Bunny::CommandListActionKind::CheckTextureOverride &&
+			(action.target.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
+			 action.target.kind == Bunny::CommandListTargetKind::ShaderResource ||
+			 action.target.kind == Bunny::CommandListTargetKind::UnorderedAccessView);
+	});
+	std::vector<size_t> branches;
+	for (size_t index = 0; index < actions.size(); ++index) {
+		const auto &action = actions[index];
+		if (action.kind != Bunny::CommandListActionKind::ControlFlow)
+			continue;
+		const std::wstring line = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(
+			action.rawLine.empty() ? action.key : action.rawLine));
+		if (line.starts_with(L"if ")) {
+			if (plan.inactiveBranchTargets.empty())
+				plan.inactiveBranchTargets.resize(actions.size());
+			branches.push_back(index);
+			continue;
+		}
+		const bool end = line == L"endif";
+		if (branches.empty() || (!end && line != L"else" &&
+				!line.starts_with(L"elif ") && !line.starts_with(L"else if "))) {
+			plan.inactiveBranchTargets.clear();
+			return plan;
+		}
+		plan.inactiveBranchTargets[branches.back()] = index;
+		if (end)
+			branches.pop_back();
+		else
+			branches.back() = index;
+	}
+	if (!branches.empty())
+		plan.inactiveBranchTargets.clear();
+	return plan;
+}
+
+
 void BuildDx12CompiledTextureOverridePlans(
 	const Bunny::TextureOverrideMap &textureOverrides,
 	const std::unordered_map<std::wstring, uint32_t> &textureOverrideSectionIds,
@@ -2318,6 +2431,7 @@ void BuildDx12CompiledTextureOverridePlans(
 
 			DX12CompiledTextureOverridePlan plan;
 			plan.hash = config.hash;
+			plan.sectionId = sectionIdIt->second;
 			plan.drawSrvResources.reserve(
 				config.drawPsSrvResources.size() +
 				config.drawVsSrvResources.size());
@@ -2354,7 +2468,7 @@ void BuildDx12CompiledTextureOverridePlans(
 						switch (action.kind) {
 						case Bunny::CommandListActionKind::Run: {
 							auto commandPlan = compiledCommandListPlans.find(action.commandList);
-							if (commandPlan == compiledCommandListPlans.end() ||
+							if (action.batchDraws || commandPlan == compiledCommandListPlans.end() ||
 								commandPlan->second.unsupported) {
 								plan.hasUnsupportedCommandActions = true;
 								break;
@@ -2405,6 +2519,11 @@ void BuildDx12CompiledTextureOverridePlans(
 				}
 			}
 
+			if (plan.hasUnsupportedCommandActions && !config.actions.empty()) {
+				plan.interpretedActions = BuildDx12InterpretedTextureActionsPlan(config.actions);
+				DX12_LOG("DX12DrawModSection", "\"sectionId\":%u,\"section\":\"%S\",\"actions\":%zu",
+					plan.sectionId, config.section.c_str(), config.actions.size());
+			}
 			(*compiledPlans)[sectionIdIt->second] = std::move(plan);
 		}
 	}

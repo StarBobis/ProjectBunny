@@ -13,15 +13,10 @@
 // PreparePresentCommandList in this file. These used to be exported through the
 // mod-runtime internal header, which is what made the executor header appear to
 // need half of that header's interface.
-static bool RunNamedCommandList(
-	ID3D12Device *device,
-	ID3D12GraphicsCommandList *commandList,
-	const std::wstring &name,
-	DX12ModIaReplacement *replacement,
-	std::vector<DX12PendingResourceViewRequest> *pendingResourceViews);
-
 
 #if DX12_TIMING_BUILD
+#include "../Core/Diag/DX12WatchdogUnwind.h"
+
 // Frame-boundary breadcrumb. Everything that can block a user-visible freeze
 // lives inside DX12ModBeginFrame (the tail of the Present wrapper on the game's
 // present thread), so when the game stops dead the last stage marker left
@@ -157,6 +152,8 @@ bool IaTriggeredCandidatesDependOnActivePreSkin(
 
 void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
+		return;
 #if DX12_TIMING_BUILD
 	// Arm the freeze watchdog with the first frame boundary; cheap no-op
 	// afterwards (single interlocked check per frame).
@@ -182,7 +179,8 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 	// Without pre-skin candidates there is no active-producer set to clear
 	// and no idle tracking to maintain: skip the per-frame exclusive lock
 	// entirely instead of serializing recording threads on it for nothing.
-	if (gHasPreSkinTextureOverrideCandidates != 0) {
+	if (gHasPreSkinTextureOverrideCandidates != 0 &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinProbe)) {
 		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gPreSkinLock, "Lock.preSkinExclusive");
 		MarkFrameBoundaryStage("pre_skin_clear_locked");
 		// Track idle frames: if no active pre-skin overrides existed last frame, count idle.
@@ -221,7 +219,9 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 		static LONG sOutputResizePreloadIdleFrames = 0;
 		static UINT sOutputResizePreloadFrameBudget = 0;
 		const UINT64 preloadGeneration = DX12ModGetReloadGenerationFast();
-		if (gHasPreSkinTextureOverrideCandidates != 0 &&
+		const bool preloadPreSkin = gHasPreSkinTextureOverrideCandidates != 0 &&
+			DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinPreload);
+		if (preloadPreSkin &&
 			sPreSkinResourcesPreloadedGeneration != preloadGeneration)
 		{
 			ID3D12Device *preloadDevice = nullptr;
@@ -235,7 +235,7 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 				preloadDevice->Release();
 			}
 		}
-		if (gHasPreSkinTextureOverrideCandidates != 0)
+		if (preloadPreSkin)
 		{
 			if (sOutputResizePreloadGeneration != preloadGeneration)
 			{
@@ -303,6 +303,10 @@ bool DX12ModPreparePresentReplacement(
 	std::vector<DX12PendingResourceViewRequest> pendingResourceViews;
 	bool changed = RunNamedCommandList(
 		device, commandList, L"Present", replacement, &pendingResourceViews);
+	if (!pendingResourceViews.empty() && !DX12StageGates::Enabled(DX12StageGates::Gate::ModResourceViews)) {
+		device->Release();
+		return false;
+	}
 	DX12MarkStage("prepare_run_named_done");
 	DX12IaHashState emptyIa = EmptyIaHashState();
 	changed |= ApplyPendingResourceViewsForCommandList(
@@ -415,6 +419,41 @@ const char *DX12FreezeWatchdog::ProbeMutex(std::mutex *mutex)
 	return "HELD";
 }
 
+static void LogRemovedDeviceBreadcrumbs(ID3D12Device *device, HRESULT removedReason, LONG present)
+{
+	Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData1> dred;
+	const HRESULT query = device->QueryInterface(IID_PPV_ARGS(&dred));
+	if (FAILED(query)) {
+		DX12_LOG_FLUSH("DX12Dred", "present=%ld,removed=0x%lx,query=0x%lx",
+			present, static_cast<unsigned long>(removedReason), static_cast<unsigned long>(query));
+		return;
+	}
+	D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 breadcrumbs{};
+	D3D12_DRED_PAGE_FAULT_OUTPUT1 fault{};
+	const HRESULT breadcrumbResult = dred->GetAutoBreadcrumbsOutput1(&breadcrumbs);
+	const HRESULT faultResult = dred->GetPageFaultAllocationOutput1(&fault);
+	DX12_LOG_FLUSH("DX12Dred",
+		"present=%ld,removed=0x%lx,breadcrumbs=0x%lx,pageFault=0x%lx,pageFaultVa=0x%llx",
+		present, static_cast<unsigned long>(removedReason), static_cast<unsigned long>(breadcrumbResult),
+		static_cast<unsigned long>(faultResult), static_cast<unsigned long long>(fault.PageFaultVA));
+	if (FAILED(breadcrumbResult))
+		return;
+	UINT examined = 0;
+	UINT logged = 0;
+	for (const auto *node = breadcrumbs.pHeadAutoBreadcrumbNode;
+			node && examined < 256 && logged < 8; node = node->pNext, ++examined) {
+		if (!node->pLastBreadcrumbValue || !node->BreadcrumbCount)
+			continue;
+		const UINT completed = *node->pLastBreadcrumbValue;
+		if (completed >= node->BreadcrumbCount)
+			continue;
+		const UINT nextOperation = node->pCommandHistory ? static_cast<UINT>(node->pCommandHistory[completed]) : UINT_MAX;
+		DX12_LOG_FLUSH("DX12Dred", "event=incomplete_list,queue=%p,list=%p,completed=%u,total=%u,nextOperation=%u",
+			node->pCommandQueue, node->pCommandList, completed, node->BreadcrumbCount, nextOperation);
+		++logged;
+	}
+}
+
 void DX12FreezeWatchdog::Report(LONG present, ULONGLONG stalledMs)
 {
 	const char *stage = gFrameBoundaryStage.load(std::memory_order_relaxed);
@@ -441,8 +480,14 @@ void DX12FreezeWatchdog::Report(LONG present, ULONGLONG stalledMs)
 		ID3D12Device *watchdogDevice = nullptr;
 		if (SUCCEEDED(watchdogQueue->GetDevice(IID_PPV_ARGS(&watchdogDevice))) &&
 		    watchdogDevice) {
+			const HRESULT removedReason = watchdogDevice->GetDeviceRemovedReason();
 			snprintf(removedReasonText, sizeof(removedReasonText), "0x%lx",
-				static_cast<unsigned long>(watchdogDevice->GetDeviceRemovedReason()));
+				static_cast<unsigned long>(removedReason));
+			static LONG dredReportedPresent = -1; // Only the watchdog thread calls Report.
+			if (FAILED(removedReason) && dredReportedPresent != present) {
+				dredReportedPresent = present;
+				LogRemovedDeviceBreadcrumbs(watchdogDevice, removedReason, present);
+			}
 			watchdogDevice->Release();
 		}
 		watchdogQueue->Release();
@@ -514,6 +559,7 @@ namespace
 	{
 		unsigned long threadId = 0;
 		unsigned int frameCount = 0;
+		DWORD unwindException = 0;
 		SnapshotFrame frames[kSnapshotMaxFrames];
 	};
 
@@ -585,32 +631,25 @@ namespace
 	}
 
 #if defined(_M_X64)
-	// Walks one suspended thread's stack with the kernel's own unwind
-	// metadata - no dbghelp dependency, no symbol server, no locks. Frames
-	// beyond a leaf without unwind metadata are unknowable and stop the walk.
-	unsigned int UnwindSuspendedThread(CONTEXT &context, SnapshotFrame *frames,
-		unsigned int maxFrames, const SnapshotModule *modules,
-		unsigned int moduleCount)
+	// Keep the recorded prefix when the suspended thread cannot be unwound.
+	void UnwindSuspendedThread(CONTEXT &context, SnapshotThreadStack &stack,
+		const SnapshotModule *modules, unsigned int moduleCount)
 	{
-		unsigned int count = 0;
-		while (count < maxFrames) {
-			SnapshotFrame &frame = frames[count];
+		stack.frameCount = 0;
+		stack.unwindException = 0;
+		while (context.Rip && stack.frameCount < kSnapshotMaxFrames) {
+			SnapshotFrame &frame = stack.frames[stack.frameCount++];
+			frame = {};
 			frame.address = reinterpret_cast<void *>(context.Rip);
 			ResolveFrameModule(frame, modules, moduleCount);
-			++count;
-			DWORD64 imageBase = 0;
-			PRUNTIME_FUNCTION function =
-				RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
-			if (!function)
+			if (!frame.moduleBase)
 				break;
-			void *handlerData = nullptr;
-			DWORD64 establisherFrame = 0;
-			RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip,
-				function, &context, &handlerData, &establisherFrame, nullptr);
-			if (!context.Rip)
+			const auto stackPointer = context.Rsp;
+			const auto step = DX12TryUnwindWatchdogFrame(context);
+			stack.unwindException = step.exception;
+			if (!step.advanced || context.Rsp <= stackPointer)
 				break;
 		}
-		return count;
 	}
 #endif
 }
@@ -656,9 +695,7 @@ void DX12FreezeWatchdog::CaptureThreadStacks()
 				if (GetThreadContext(thread, &context)) {
 					SnapshotThreadStack &stack = sSnapshotStacks[stackCount];
 					stack.threadId = entry.th32ThreadID;
-					stack.frameCount = UnwindSuspendedThread(context,
-						stack.frames, kSnapshotMaxFrames,
-						sSnapshotModules, moduleCount);
+					UnwindSuspendedThread(context, stack, sSnapshotModules, moduleCount);
 					++stackCount;
 				}
 				ResumeThread(thread);
@@ -676,6 +713,11 @@ void DX12FreezeWatchdog::CaptureThreadStacks()
 		stackCount, seenCount, skippedCount, moduleCount);
 	for (unsigned int i = 0; i < stackCount; ++i) {
 		const SnapshotThreadStack &stack = sSnapshotStacks[i];
+		if (stack.unwindException) {
+			DX12_LOG_FLUSH("DX12ThreadStackTruncated",
+				"threadId=%lu,frames=%u,exception=0x%08lx",
+				stack.threadId, stack.frameCount, stack.unwindException);
+		}
 		for (unsigned int f = 0; f < stack.frameCount; ++f) {
 			const SnapshotFrame &frame = stack.frames[f];
 			DX12_LOG_FLUSH("DX12ThreadStack",
@@ -912,7 +954,8 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain)
 
 	std::vector<DX12ModIaReplacement::CustomElementRecord> records;
 	ID3D12Device *modDevice = nullptr;
-	const bool hasModOverlay = TakePendingPresentOverlay(swapChain, &records, &modDevice);
+	const bool hasModOverlay = DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent) &&
+		TakePendingPresentOverlay(swapChain, &records, &modDevice);
 	const bool hasOverlayText = DX12NativeOverlayHasContent();
 	if (!hasModOverlay && !hasOverlayText) {
 		if (modDevice)
@@ -958,7 +1001,9 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain)
 		Bunny::DX12PresentOverlayChannel::RecordScope recordScope(channel);
 		ID3D12GraphicsCommandList *commandList = channel->BeginRecord(hasModOverlay);
 		if (!commandList) {
-			if (hasModOverlay || strcmp(channel->LastFailure(), "slot_in_flight"))
+			if (!hasModOverlay && !strcmp(channel->LastFailure(), "slot_in_flight"))
+				DX12_PROF_COUNT("Rm.OverlayHudSlotInFlight");
+			else
 				DX12_LOG_FLUSH("DX12CustomShaderDiag",
 					"event=replay_skip reason=overlay_begin_record_failed detail=%s",
 					channel->LastFailure());
@@ -1211,15 +1256,17 @@ bool AppendResourceViewsForCommandList(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList, const DX12IaHashState &iaState,
 	const std::wstring &indexResource,
 	const std::vector<DX12CompiledVertexResourceBinding> &vertexResources,
-	DX12ModIaReplacement *replacement)
+	DX12ModIaReplacement *replacement, const DX12CustomComputeSession *computeSession)
 {
 	if (!device || !commandList || !replacement)
 		return false;
 
 	if (!indexResource.empty())
 		EnsureLoadedResourceForCommandList(device, indexResource);
-	for (const auto &item : vertexResources)
-		EnsureLoadedResourceForCommandList(device, item.resource);
+	for (const auto &item : vertexResources) {
+		if (!DX12FindWrittenComputeBuffer(computeSession, item.resource))
+			EnsureLoadedResourceForCommandList(device, item.resource);
+	}
 
 	bool changed = false;
 	if (!indexResource.empty()) {
@@ -1275,7 +1322,19 @@ bool AppendResourceViewsForCommandList(
 
 			for (const auto &item : vertexResources) {
 				DX12IaResourceViewSnapshot snapshot;
-				{
+				const DX12IaBufferHash *sourceSlot = FindIaVertexSlot(iaState, item.slot);
+				if (auto *written = DX12FindWrittenComputeBuffer(computeSession, item.resource)) {
+					const UINT stride = written->view.format == DXGI_FORMAT_UNKNOWN ? written->view.stride :
+						(sourceSlot ? sourceSlot->vertexView.StrideInBytes : 0);
+					if (!stride || written->view.byteWidth > UINT_MAX || written->view.byteWidth % stride)
+						continue;
+					snapshot.resource = written->view.resource.Get();
+					snapshot.byteWidth = static_cast<UINT>(written->view.byteWidth);
+					snapshot.stride = stride;
+					snapshot.stateBefore = written->state;
+					snapshot.transitionToVertex = written->state != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+					written->state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+				} else {
 					DX12LoadedResourceSnapshotReadScope scope;
 					SnapshotIaResourceViewForCommandList(item.resource, &snapshot);
 					AddRefIaResourceViewSnapshot(&snapshot);
@@ -1289,7 +1348,6 @@ bool AppendResourceViewsForCommandList(
 					replacement->vertexBuffers[item.slot - replacement->vertexBufferStartSlot];
 				view.BufferLocation = snapshot.resource->GetGPUVirtualAddress();
 				view.SizeInBytes = snapshot.byteWidth;
-				const DX12IaBufferHash *sourceSlot = FindIaVertexSlot(iaState, item.slot);
 				view.StrideInBytes = snapshot.stride ? snapshot.stride :
 					(sourceSlot ? sourceSlot->vertexView.StrideInBytes : 0);
 				replacement->RetainResource(snapshot.resource);
@@ -1308,6 +1366,8 @@ bool ApplyPendingResourceViewsForCommandList(
 	const std::vector<DX12PendingResourceViewRequest> &requests,
 	DX12ModIaReplacement *replacement)
 {
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModResourceViews))
+		return false;
 	bool changed = false;
 	for (const DX12PendingResourceViewRequest &request : requests) {
 		changed |= AppendResourceViewsForCommandList(
@@ -1432,7 +1492,7 @@ DX12IaHashState EmptyIaHashState()
 // File-local: the only caller is ExecuteCommandListActions in this file. It used
 // to be declared in the mod-runtime internal header, which is what made the
 // executor header look like it needed half of that header's interface.
-static bool RunNamedCommandList(
+bool RunNamedCommandList(
 	ID3D12Device *device,
 	ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name,
@@ -1513,6 +1573,8 @@ static void DX12TraceFrameKeyVariables()
 
 void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
+		return;
 	if (gHasKeyBindings.load(std::memory_order_acquire))
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
 	else if (!MigotoCommandVmUtils::PersistDirty())
@@ -1522,6 +1584,8 @@ void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<
 
 void ProcessDx12KeyBindingsForFrame(const std::optional<DX12FrameInput> &input)
 {
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
+		return;
 #if DX12_TIMING_BUILD
 	// Register the key diagnostics sink lazily on the first frame so it is
 	// armed after the log file is already open.

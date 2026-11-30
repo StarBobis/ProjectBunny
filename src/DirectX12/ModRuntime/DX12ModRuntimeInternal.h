@@ -128,6 +128,8 @@ inline std::vector<DX12IaTextureOverrideCandidate> gIaTextureOverrides;
 // under gModLock on every successful reload, including an empty configuration;
 // entries are offsets into that exact candidate vector, never owning configs.
 inline std::unordered_map<uint32_t, std::vector<size_t>> gIaIndexTextureOverrideIndex;
+// Immutable membership snapshot, published under gModLock with the IA index.
+inline std::shared_ptr<const std::vector<uint32_t>> gIndexedDrawCandidates;
 inline std::unordered_map<uint32_t, std::vector<size_t>> gIaAnyVertexTextureOverrideIndex;
 inline std::unordered_map<UINT64, std::vector<size_t>> gIaMergedVertexTextureOverrideIndex;
 
@@ -297,6 +299,7 @@ inline volatile LONG gHasShaderRegexes = 0;
 inline volatile LONG gHasTextureOverrides = 0;
 
 inline volatile LONG gHasShaderDescriptorTextureOverrideTriggers = 0;
+inline volatile LONG gHasCustomCompute = 0;
 
 inline volatile LONG gHasDrawSrvTextureReplacementOverrides = 0;
 
@@ -932,7 +935,7 @@ inline volatile LONG gHasActivePreSkinReplacement = 0;
 class DX12RetiredPreSkinResource
 {
 public:
-	ID3D12Resource *resource = nullptr;
+	IUnknown *resource = nullptr;
 	// GPU completion, rather than Present cadence, owns retired resources.
 	// retirePresent remains only as a conservative fallback when signaling the
 	// private queue fence is unavailable.
@@ -1102,7 +1105,7 @@ class DX12PreSkinPendingSubmission
 {
 
 public:
-	std::vector<ID3D12Resource*> resources;
+	std::vector<IUnknown*> resources;
 	std::vector<ID3D12DescriptorHeap*> descriptorHeaps;
 };
 
@@ -1120,7 +1123,7 @@ class DX12PreSkinReleaseBatch
 {
 
 public:
-	std::vector<ID3D12Resource*> resources;
+	std::vector<IUnknown*> resources;
 	std::vector<ID3D12DescriptorHeap*> descriptorHeaps;
 	std::vector<ID3D12Fence*> fences;
 	std::vector<ID3D12Device*> devices;
@@ -1206,11 +1209,6 @@ void MovePendingPreSkinSubmissionForCommandListLocked(
 	DX12PreSkinPendingSubmission *target);
 
 
-void MovePendingPreSkinSubmissionToReleaseBatch(
-	DX12PreSkinPendingSubmission *source,
-	DX12PreSkinReleaseBatch *batch);
-
-
 void CleanupRetiredPreSkinObjectsLocked(
 	DX12PreSkinReleaseBatch *releaseBatch);
 
@@ -1272,10 +1270,6 @@ void DX12ModTrackPreSkinOutputResizeCacheUse(
 void RetirePreSkinResource(ID3D12Resource *resource);
 
 
-void RetirePreSkinResourceForCommandList(
-	ID3D12GraphicsCommandList *commandList, ID3D12Resource *resource);
-
-
 
 // Ring-heap recycling helpers (defined in DX12PreSkinRuntime.cpp); the
 // bundle mirror sessions adopt retired heaps through the same drain checks.
@@ -1300,11 +1294,6 @@ bool DX12ModNeedsCommandListSubmissionNotifications();
 void DX12ModRunPresentMaintenance();
 
 
-void ReleasePreSkinDescriptorRingLocked(DX12PreSkinReleaseBatch *releaseBatch);
-
-
-// EnsurePreSkinDescriptorRingLocked is declared in
-// Core/ModState/DX12DrawSrvMirrorState.h with the rest of the ring interface.
 
 
 enum class DX12PsoKind
@@ -1375,6 +1364,8 @@ public:
 	std::vector<std::string> streamOutputSemantics;
 	std::vector<UINT> streamOutputStrides;
 	std::vector<unsigned char> cachedPsoBytes;
+	std::map<std::vector<std::wstring>, Microsoft::WRL::ComPtr<ID3D12PipelineState>> callerPipelines;
+	UINT64 callerPipelineGeneration = 0;
 	ID3D12PipelineState *replacement = nullptr;
 	UINT64 replacementGeneration = 0;
 	UINT64 replacementNoopGeneration = 0;
@@ -1394,6 +1385,7 @@ inline std::unordered_map<ID3D12PipelineState*, DX12StoredPso> gPsoRecords;
 void ReleaseLoadedResourcesLocked();
 
 bool ResourceConfigLooksLikeBuffer(const Bunny::ResourceConfig &config);
+bool SupportsModBufferView(ID3D12Device *device, DXGI_FORMAT format, bool writable);
 
 
 std::vector<DX12VertexLimitRaiseConfig> CollectVertexLimitRaiseConfigs(
@@ -1404,6 +1396,22 @@ uint64_t GetPreSkinCsHash(const Bunny::TextureOverrideConfig &config);
 
 
 bool IsComputePreSkinTextureOverride(const Bunny::TextureOverrideConfig &config);
+void DX12ConfigureNativePaletteTracking(bool enabled);
+bool DX12ObserveNativePalette(ID3D12GraphicsCommandList *commandList,
+	const Bunny::TextureOverrideConfig &config, const DX12CurrentComputeUavBinding &palette,
+	std::vector<unsigned char> &packet);
+struct DX12NativeDrawPaletteUpload
+{
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	UINT64 resourceOffset = 0;
+	UINT byteWidth = 0;
+	UINT stride = 0;
+};
+void DX12PublishNativeDrawPalette(
+	const DX12DescriptorSummary &output, UINT64 reloadGeneration, UINT stride,
+	std::vector<unsigned char> bytes);
+bool DX12AcquireNativeDrawPalette(ID3D12Device *device, const D3D12_VERTEX_BUFFER_VIEW &view,
+	DX12NativeDrawPaletteUpload *upload);
 
 
 class DX12PreSkinCandidateIdentityUtils
@@ -1741,6 +1749,9 @@ void BuildDx12CompiledTextureOverridePlans(
 	const std::unordered_map<std::wstring, DX12CompiledCommandListPlan> &compiledCommandListPlans,
 	std::unordered_map<uint32_t, DX12CompiledTextureOverridePlan> *compiledPlans);
 
+DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
+	const std::vector<Bunny::CommandListAction> &actions);
+
 void BuildDx12CompiledShaderOverridePlans(
 	const Bunny::ShaderOverrideMap &shaderOverrides,
 	const Bunny::ShaderRegexMap &shaderRegexes,
@@ -1916,7 +1927,7 @@ bool ShaderRegexesHaveTextureOverrideTrigger(
 
 
 bool ShaderRegexesHaveExecutableNoPatternGroup(
-	const Bunny::ShaderRegexMap &shaderRegexes);
+	const Bunny::ShaderRegexMap &shaderRegexes, bool hasTextureOverrides);
 
 
 bool ShaderRegexHasDescriptorTextureOverrideTrigger(
@@ -2304,12 +2315,13 @@ bool EnsureResourceUavLocked(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	DX12LoadedResource *resource, UINT elementStride, UINT64 minByteWidth = 0,
 	bool allowInactiveExplicitMatchCs = false,
-	const std::unordered_set<std::wstring> *activePreSkinSections = nullptr);
+	const std::unordered_set<std::wstring> *activePreSkinSections = nullptr,
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN);
 
 
 bool EnsureResourceSrvLocked(
 	ID3D12Device *device, DX12LoadedResource *resource, UINT elementStride,
-	UINT64 minByteWidth = 0);
+	UINT64 minByteWidth = 0, DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN);
 
 
 
@@ -3030,8 +3042,6 @@ DX12IaHashState EmptyIaHashState();
 
 // ApplyPendingResourceViewsForCommandList is declared in
 // ModRuntime/DX12CommandListExecutor.h, which owns it.
-// RunNamedCommandList / RunNamedCommandListVmOnly are file-local to
-// DX12CommandListExecutor.cpp and are not declared anywhere.
 
 bool TextureOverrideMatchCsSatisfied(
 	const Bunny::TextureOverrideConfig &config,
@@ -3113,7 +3123,9 @@ class DX12IaTargetTextureOverrideCacheKey
 
 public:
 	UINT64 reloadGeneration = 0;
+	UINT64 runtimeGeneration = 0;
 	UINT64 preSkinGeneration = 0;
+	UINT64 resolveGeneration = 0;
 	uint32_t targetKind = 0;
 	uint32_t slot = 0;
 	uint32_t primaryHash = 0;
@@ -3130,7 +3142,9 @@ public:
 	bool operator==(const DX12IaTargetTextureOverrideCacheKey &other) const
 	{
 		return reloadGeneration == other.reloadGeneration &&
+			runtimeGeneration == other.runtimeGeneration &&
 			preSkinGeneration == other.preSkinGeneration &&
+			resolveGeneration == other.resolveGeneration &&
 			targetKind == other.targetKind &&
 			slot == other.slot &&
 			primaryHash == other.primaryHash &&
@@ -3156,7 +3170,9 @@ public:
 	{
 		UINT64 hash = 0x9f4f2726179a98c3ull;
 		hash = HashCombine64(hash, key.reloadGeneration);
+		hash = HashCombine64(hash, key.runtimeGeneration);
 		hash = HashCombine64(hash, key.preSkinGeneration);
+		hash = HashCombine64(hash, key.resolveGeneration);
 		hash = HashCombine64(hash, key.targetKind);
 		hash = HashCombine64(hash, key.slot);
 		hash = HashCombine64(hash, key.primaryHash);
@@ -3188,14 +3204,13 @@ DX12IaTargetTextureOverrideCacheKey MakeIaTargetTextureOverrideCacheKey(
 	uint32_t firstInstance);
 
 
-bool TryLoadIaTargetTextureOverrideCache(
-	const DX12IaTargetTextureOverrideCacheKey &key,
-	std::vector<DX12TextureOverrideMatch> *matches);
+const std::vector<DX12TextureOverrideMatch> *FindCachedIaTargetTextureOverrides(
+	const DX12IaTargetTextureOverrideCacheKey &key);
 
 
 void StoreIaTargetTextureOverrideCache(
 	const DX12IaTargetTextureOverrideCacheKey &key,
-	const std::vector<DX12TextureOverrideMatch> &matches);
+	std::vector<DX12TextureOverrideMatch> matches);
 
 
 // FindIaVertexSlot is declared in ModRuntime/DX12CommandListExecutor.h, which
@@ -3575,7 +3590,8 @@ void FillSyntheticBufferBinding(
 	const std::string &kind,
 	UINT64 viewBytes,
 	UINT stride,
-	DX12CurrentShaderResourceBinding *binding);
+	DX12CurrentShaderResourceBinding *binding,
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN);
 
 
 // BuildResolvedDescriptorBindingsForResourceOverride is declared in

@@ -81,7 +81,7 @@ struct DescriptorRecord : public DX12DescriptorViewPayload
 class DX12DescriptorValueHashUtils
 {
 private:
-	static UINT64 Mix(UINT64 value)
+	static constexpr UINT64 Mix(UINT64 value)
 	{
 		value ^= value >> 30;
 		value *= 0xbf58476d1ce4e5b9ull;
@@ -147,10 +147,22 @@ public:
 	static UINT64 HashConstantBufferView(
 		const D3D12_CONSTANT_BUFFER_VIEW_DESC &desc)
 	{
+		constexpr UINT alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+		constexpr UINT entries = 1 + D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16 / alignment;
+		constexpr UINT64 salt = 0x9e3779b97f4a7c15ull;
+		// The aligned size component has only 257 possible values. Keep the
+		// exact hash for every descriptor, including values outside that range.
+		static constexpr auto sizes = [] {
+			std::array<UINT64, entries> values{};
+			for (UINT i = 0; i < values.size(); ++i)
+				values[i] = Mix(static_cast<UINT64>(i * alignment) ^ salt);
+			return values;
+		}();
+		const UINT sizeIndex = desc.SizeInBytes / alignment;
 		const UINT64 location = Mix(
 			desc.BufferLocation ^ 0x4342565f49445f31ull);
-		const UINT64 size = Mix(
-			static_cast<UINT64>(desc.SizeInBytes) ^ 0x9e3779b97f4a7c15ull);
+		const UINT64 size = sizeIndex < sizes.size() && desc.SizeInBytes % alignment == 0
+			? sizes[sizeIndex] : Mix(static_cast<UINT64>(desc.SizeInBytes) ^ salt);
 		return Finish(location ^ size);
 	}
 };

@@ -118,8 +118,6 @@ public:
 			for (typename VersionPage::SlotState &slot : page->slots) {
 				slot.version.store(2, std::memory_order_release);
 				slot.valueId.store(0, std::memory_order_release);
-				slot.flatValueId.store(0, std::memory_order_release);
-				slot.flatVersion.store(2, std::memory_order_release);
 			}
 		}
 	}
@@ -159,40 +157,7 @@ public:
 			const uint64_t completedVersion = (previous + 2ull) & ~1ull;
 			state.version.store(completedVersion,
 				std::memory_order_release);
-			// Flat snapshot: written after the version store completes so a
-			// reader that observes flatVersion == version also observes the
-			// matching flatValueId (same thread store order; relaxed loads
-			// on x86 observe stores in order).
-			state.flatValueId.store(valueId, std::memory_order_relaxed);
-			state.flatVersion.store(
-				completedVersion, std::memory_order_relaxed);
 		}
-	}
-
-	// Lock-free O(1) check: when the slot's version is unchanged since the
-	// last publication, flatValueIds[slot] is the authoritative valueId.
-	// Returns false when the slot was never published or has been republished
-	// (the caller then falls back to the seqlock path).
-	bool ReadFlatValueId(uint32_t slot, uint64_t *valueId) const
-	{
-		if (!valueId || !versionPages_ || slot >= maxSlots_)
-			return false;
-		VersionPage *page = versionPages_[slot / VersionPageSize].load(
-			std::memory_order_acquire);
-		if (!page)
-			return false;
-		const typename VersionPage::SlotState &state =
-			page->slots[slot & (VersionPageSize - 1)];
-		const uint64_t flatVersion =
-			state.flatVersion.load(std::memory_order_relaxed);
-		if (flatVersion == 0)
-			return false;
-		if (state.version.load(std::memory_order_acquire) !=
-			flatVersion)
-			return false;
-		*valueId =
-			state.flatValueId.load(std::memory_order_relaxed);
-		return true;
 	}
 
 	void BumpHeapVersion()
@@ -240,18 +205,17 @@ public:
 	// or touching the sparse descriptor store.
 	bool PublishedSlotValueEquals(uint32_t slot, uint64_t valueId) const
 	{
-		if (valueId == 0)
+		if (!valueId || !versionPages_ || slot >= maxSlots_)
 			return false;
-		// Flat snapshot fast path: the post-publication snapshot is
-		// authoritative whenever the live version still matches it - the
-		// common steady-state case for repeatedly re-created descriptors.
-		// Two relaxed loads instead of the seqlock's three-load protocol.
-		UINT64 flatValueId = 0;
-		if (ReadFlatValueId(slot, &flatValueId))
-			return flatValueId == valueId;
-		SlotIdentity identity;
-		return ObserveSlotIdentity(slot, &identity) &&
-			identity.valueId == valueId;
+		const VersionPage *page = versionPages_[slot / VersionPageSize].load(
+			std::memory_order_acquire);
+		if (!page)
+			return false;
+		const auto &identity = page->slots[slot & (VersionPageSize - 1)];
+		const uint64_t version = identity.version.load(std::memory_order_acquire);
+		if ((version & 1) || identity.valueId.load(std::memory_order_relaxed) != valueId)
+			return false;
+		return identity.version.load(std::memory_order_acquire) == version;
 	}
 
 	uint64_t ReadSlotVersion(uint32_t slot) const
@@ -275,32 +239,17 @@ private:
 	static_assert((VersionPageSize & (VersionPageSize - 1)) == 0,
 		"descriptor version page size must be a power of two");
 
-	// Per-slot publication state is interleaved so that one cache line holds
-	// the complete identity of two adjacent slots. The previous layout kept
-	// four parallel arrays, so every publish/validate touched up to four
-	// separate lines, and descriptor copy storms bounced all of them between
-	// cores.
+	// A cache line holds the version and value ID for four adjacent slots.
+	// Writers publish one identity, and readers validate the same pair.
 	struct alignas(CacheLineBytes) VersionPage
 	{
 		struct SlotState
 		{
 			std::atomic<uint64_t> version;
 			std::atomic<uint64_t> valueId;
-			// Flat post-publication snapshots, written after the seqlock
-			// version store completes. Readers compare flatVersion against
-			// the live version: when they match, the slot has not been
-			// republished since the snapshot, so flatValueId is the
-			// authoritative current valueId. This gives descriptor copy
-			// tracking (RecordCopiedDescriptorsSimple)
-			// a lock-free O(1) "is dest already identical to src" check
-			// indexed by slot - the same design as DXVK's
-			// views[slot] != resView compare - without the seqlock's
-			// three-load read protocol or any hash-table capacity limits.
-			std::atomic<uint64_t> flatValueId;
-			std::atomic<uint64_t> flatVersion;
 		};
-		static_assert(sizeof(SlotState) * 2 == CacheLineBytes,
-			"two slot states should fill one cache line");
+		static_assert(sizeof(SlotState) * 4 == CacheLineBytes,
+			"four slot identities should fill one cache line");
 		std::array<SlotState, VersionPageSize> slots;
 
 		VersionPage()
@@ -308,8 +257,6 @@ private:
 			for (SlotState &slot : slots) {
 				slot.version.store(2, std::memory_order_relaxed);
 				slot.valueId.store(0, std::memory_order_relaxed);
-				slot.flatValueId.store(0, std::memory_order_relaxed);
-				slot.flatVersion.store(2, std::memory_order_relaxed);
 			}
 		}
 	};

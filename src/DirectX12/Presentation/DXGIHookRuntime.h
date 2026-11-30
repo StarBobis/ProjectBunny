@@ -83,6 +83,8 @@ public:
 	static std::optional<DX12FrameInput> ConsumeUiActionsForFrame()
 	{
 		DX12_DIAG_QPC(sliceBegin);
+		DX12McpMonitor::Present(static_cast<unsigned>(DX12RuntimeState::GetPresentCount()));
+		DX12Mcp::ServicePresent();
 		const auto input = DX12UiActions::PollKeyboard();
 		const bool hadActions = DX12UiActions::Consume();
 		DX12_PROF_ADD_US("Present.consume_ui_actions_poll", DX12_DIAG_ELAPSED_US(sliceBegin));
@@ -115,7 +117,10 @@ public:
 		DX12FrameAnalysis::BeginCapture();
 		DX12CaptureLedger::BeginCapture(static_cast<UINT64>(present));
 		DX12CommandListRuntime::BumpTrackingGeneration();
-		DX12FrameAnalysis::LogJsonFunc("FrameCaptureBegin", "\"present\":%ld", present);
+		LARGE_INTEGER now{};
+		QueryPerformanceCounter(&now);
+		DX12FrameAnalysis::LogJsonFunc("FrameCaptureBegin",
+			"\"present\":%ld,\"mcp_qpc\":%lld", present, now.QuadPart);
 	}
 
 	static void BeginShaderDumpCapture()
@@ -129,8 +134,10 @@ public:
 	static void CompleteCaptureOrBeginNext(IDXGISwapChain *swapChain, bool dumpFrame, bool dumpShaders)
 	{
 		if (dumpFrame) {
+			LARGE_INTEGER now{};
+			QueryPerformanceCounter(&now);
 			DX12FrameAnalysis::LogJsonFunc("FrameCaptureEnd",
-				"\"present\":%ld", DX12RuntimeState::GetPresentCount());
+				"\"present\":%ld,\"mcp_qpc\":%lld", DX12RuntimeState::GetPresentCount(), now.QuadPart);
 			DX12BindingTracker::DrainPendingEvents("FrameCaptureEnd");
 			DX12CaptureLedger::EndCapture();
 			DX12DumpFrameAnalysis();

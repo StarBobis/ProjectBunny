@@ -44,6 +44,20 @@ bool gCleanupRegistered = false;
 UINT64 gResourcesRecordedFromCreate = 0;
 UINT64 gDescriptorEpoch = 0;
 
+UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource)
+{
+	UINT64 generation = 0;
+	AcquireSRWLockShared(&gResourceLock);
+	const auto found = gResourceByPtr.find(resource);
+	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
+		const auto &record = gResources[found->second];
+		if (record.resource && record.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+			generation = record.identityGeneration;
+	}
+	ReleaseSRWLockShared(&gResourceLock);
+	return generation;
+}
+
 // A buffer is registered in every 64KiB shard it spans (capped): views inside
 // a buffer (common for 100KB+ streaming vertex buffers) query their own
 // offset's shard, and a base-only registration made every such query miss the
@@ -240,8 +254,8 @@ static void ClearDescriptorHeapLocked(DescriptorHeapRecord *heap)
 		for (DescriptorRecord &record : history)
 			ReleaseDescriptorRecordResources(&record);
 	}
-	heap->slots.clear();
-	heap->occupied.clear();
+	std::vector<DescriptorRecord>().swap(heap->slots);
+	std::vector<uint8_t>().swap(heap->occupied);
 	// Chunked store: release any resources the records may carry (slot records
 	// normally do not own), then drop every chunk and the pointer table.
 	heap->chunkedSlots.ForEachOccupied(
@@ -250,8 +264,8 @@ static void ClearDescriptorHeapLocked(DescriptorHeapRecord *heap)
 		});
 	heap->chunkedSlots.Reset();
 	heap->readable.reset();
-	heap->slotHistory.clear();
-	heap->slotHistoryEpochs.clear();
+	std::vector<std::vector<DescriptorRecord>>().swap(heap->slotHistory);
+	std::vector<std::vector<UINT64>>().swap(heap->slotHistoryEpochs);
 	DX12DescriptorSlotArrayUtils::SetLiveSlots(heap, 0);
 }
 
@@ -1390,7 +1404,9 @@ void DX12RecordRootSignatureImmediate(
 
 void DX12PrimeDescriptorHistoryForHunting()
 {
-	if (!DX12HuntNeedsHotPath())
+	// Ordinary Hunting reads the current chunked descriptors. Only prime a
+	// capture that will consume historical values.
+	if (!DX12HuntNeedsHotPath() || !DX12ResourceTrackingPolicyUtils::NeedsFullDescriptorHistory())
 		return;
 
 	AcquireSRWLockExclusive(&gDescriptorLock);
@@ -1477,6 +1493,8 @@ bool DX12GetDescriptorSlotVersions(
 		return false;
 	for (size_t index = 0; index < count; ++index)
 		versions[index] = 0;
+	if (!DX12StageGates::CompleteLogical())
+		return false;
 
 	bool foundHeap = false;
 	AcquireSRWLockShared(&gDescriptorLock);
@@ -1513,6 +1531,8 @@ bool DX12GetDescriptorSlotIdentities(
 		versions[index] = 0;
 		valueIds[index] = 0;
 	}
+	if (!DX12StageGates::CompleteLogical())
+		return false;
 
 	bool foundHeap = false;
 	AcquireSRWLockShared(&gDescriptorLock);
@@ -1597,13 +1617,12 @@ void DX12RecordPsoRootSignatureImmediate(
 }
 void DX12RecordResourceBarrier(UINT numBarriers, const D3D12_RESOURCE_BARRIER *barriers)
 {
-	if (DX12ResourceCollectQueue::EnqueueResourceBarriers(
-			numBarriers,
-			barriers,
-			"DX12RecordResourceBarrier")) {
-		return;
-	}
+	if (!DX12ResourceCollectQueue::EnqueueResourceBarriers(numBarriers, barriers, "DX12RecordResourceBarrier"))
+		DX12RecordResourceBarrierImmediate(numBarriers, barriers);
+}
 
+void DX12RecordResourceBarrierImmediate(UINT numBarriers, const D3D12_RESOURCE_BARRIER *barriers)
+{
 	if (!barriers || numBarriers == 0)
 		return;
 

@@ -23,7 +23,8 @@ bool DX12ModRuntimeLoad(
 	bool *hasErrors = nullptr,
 	DX12ModLoadReason reason = DX12ModLoadReason::Initial,
 	migoto::XInputReader controllerReader = nullptr);
-bool DX12ModRuntimeReload(DX12ModLoadReason reason = DX12ModLoadReason::UserReload);
+bool DX12ModRuntimeReload(DX12ModLoadReason reason = DX12ModLoadReason::UserReload,
+	const wchar_t *mainConfigPath = nullptr);
 // Flushes hotkey/command-list changes to the persist file (d3dx_user.ini) on
 // the way out, mirroring DX11's DestroyDLL() -> SavePersistentSettings(). Safe
 // to call when no mod config was ever loaded or nothing changed; it only reads
@@ -63,6 +64,7 @@ void DX12ModRunPresentMaintenance();
 bool DX12ModMayNeedPreSkinIaViewExpansion(
 	const D3D12_VERTEX_BUFFER_VIEW *views, const bool *hasViews, UINT count);
 bool DX12ModShouldProbePreSkinningForCs(uint64_t computeShaderHash);
+bool DX12ModTryCapturePaletteOnly(ID3D12GraphicsCommandList *commandList, uint64_t computeShaderHash);
 bool DX12ModShouldTrackPreSkinBindingsForCs(uint64_t computeShaderHash);
 class DX12PreSkinDispatchOverride;
 void DX12ModStoreCachedPreSkinningUavMatch(
@@ -93,6 +95,22 @@ bool DX12ModApplyDrawSrvReplacement(
 	ID3D12GraphicsCommandList *commandList,
 	DX12ModIaReplacement *replacement,
 	bool executeOriginalDraw);
+bool DX12ModApplyOrderedDrawSrvReplacement(
+	ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base,
+	const DX12ModIaReplacement::DrawCall &draw,
+	DX12ModIaReplacement *state);
+bool DX12ModPrepareOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &first,
+	const DX12ModIaReplacement::DrawCall &second, DX12OrderedDrawBatch &batch);
+bool DX12ModPrepareDirectCallerDraw(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch);
+bool DX12ModPrepareDirectDrawGroup(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, size_t first, size_t count, DX12OrderedDrawBatch &batch);
+void DX12ModBindOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12OrderedDrawBatch &batch, size_t drawIndex);
+void DX12ModRestoreOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
+	const DX12OrderedDrawBatch &batch);
 bool DX12ModHasAnyDirectIaTextureOverrideCandidate(
 	const DX12IaHashState &iaState,
 	const DX12IaHashTargetPlan &targetPlan,
@@ -300,6 +318,9 @@ void DX12ModForgetPreSkinOutputResizesForCommandList(
 	ID3D12GraphicsCommandList *commandList);
 void DX12ModForgetPreSkinReplacementForCommandList(
 	ID3D12GraphicsCommandList *commandList);
+void DX12ModRecordNativePaletteCopy(ID3D12GraphicsCommandList *commandList,
+	ID3D12Resource *destination, UINT64 destinationOffset,
+	ID3D12Resource *source, UINT64 sourceOffset, UINT64 size);
 void DX12ModForgetPendingPreSkinSubmissionsForCommandList(
 	ID3D12GraphicsCommandList *commandList);
 void DX12ModAbandonPreSkinOutputResizeCacheUses(
@@ -322,8 +343,13 @@ void DX12RecordPsoRootSignature(
 	UINT64 psoIndex, const char *kind, ID3D12PipelineState *pipelineState,
 	ID3D12RootSignature *rootSignature);
 void DX12RecordResourceBarrier(UINT numBarriers, const D3D12_RESOURCE_BARRIER *barriers);
+void DX12RecordResourceBarrierImmediate(UINT numBarriers, const D3D12_RESOURCE_BARRIER *barriers);
 bool DX12ResolveBufferResourceByGpuVa(
 	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary);
+// Returns the allocation generation and heap metadata from the resource tracker.
+bool DX12ResolveTrackedBufferResourceByGpuVa(
+	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary);
+UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource);
 // Fast path: try GPU VA → ResourceWrapper lookup (sorted vector) before
 // falling back to the full gBufferResourceByGpuVa std::map search.
 bool DX12TryResolveFromGpuVaWrapper(
@@ -445,14 +471,16 @@ inline std::atomic<int> gHasStaticIaReplacements{0};
 // static replacement table is active.
 inline bool DX12HasStaticTextureReplacements()
 {
-	return gHasStaticTextureReplacements.load(std::memory_order_relaxed) != 0;
+	return gHasStaticTextureReplacements.load(std::memory_order_relaxed) != 0 &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModStaticSrv);
 }
 
 // Bind-time static IA replacement (plan step 3.2). Same gating idea for the
 // IASet bind hot path.
 inline bool DX12HasStaticIaReplacements()
 {
-	return gHasStaticIaReplacements.load(std::memory_order_relaxed) != 0;
+	return gHasStaticIaReplacements.load(std::memory_order_relaxed) != 0 &&
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModStaticIa);
 }
 // Resolves the static geometry replacement for a bound IB/VB content hash.
 // Fills the replacement view the same way the draw-time path does; returns

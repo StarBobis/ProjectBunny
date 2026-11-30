@@ -145,7 +145,8 @@ extern "C" HRESULT WINAPI D3D12CreateDevice(
 		GetCurrentThreadId(), adapter, minimumFeatureLevel, device ? "true" : "false");
 	HRESULT hr = D3D12ProxyState::OrigCreateDevice(adapter, minimumFeatureLevel, riid, device);
 	void *nativeDevice = SUCCEEDED(hr) && device ? *device : nullptr;
-	const bool wrapped = SUCCEEDED(hr) && DX12Wrapper::WrapD3D12DeviceResult(riid, device);
+	const bool wrapped = SUCCEEDED(hr) && !DX12Runtime::NativePassthrough &&
+		DX12Wrapper::WrapD3D12DeviceResult(riid, device);
 	DX12_LOG_FLUSH("D3D12CreateDevice",
 		"event=leave,threadId=%lu,hr=0x%lx,native=%p,returned=%p,wrapped=%s",
 		GetCurrentThreadId(), hr, nativeDevice, SUCCEEDED(hr) && device ? *device : nullptr,
@@ -162,7 +163,7 @@ extern "C" HRESULT WINAPI D3D12GetDebugInterface(REFIID riid, void **debug)
 	HRESULT hr = D3D12ProxyState::OrigGetDebugInterface(riid, debug);
 	DX12_LOG("D3D12GetDebugInterface",
 		"hr=0x%lx,debug=%p", hr, debug ? *debug : nullptr);
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !DX12Runtime::NativePassthrough)
 		DX12Wrapper::WrapD3D12DebugInterfaceResult(riid, debug);
 	return hr;
 }
@@ -249,7 +250,8 @@ extern "C" HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFIID riid, void **
 	DX12_LOG("D3D12GetInterface",
 		"clsid=%p,riid=%p,hr=0x%lx,object=%p",
 		&clsid, &riid, hr, object ? *object : nullptr);
-	if (SUCCEEDED(hr) && !DX12Wrapper::WrapD3D12DeviceFactoryResult(riid, object))
+	if (SUCCEEDED(hr) && !DX12Runtime::NativePassthrough &&
+		!DX12Wrapper::WrapD3D12DeviceFactoryResult(riid, object))
 		DX12Wrapper::WrapD3D12AuxiliaryResult(riid, object);
 	return hr;
 }
@@ -503,7 +505,8 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID)
 		}
 
 		D3D12ProxyRuntime::Initialize(module);
-		RedirectMainD3D12Imports();
+		if (!DX12Runtime::NativePassthrough)
+			RedirectMainD3D12Imports();
 		DX12_LOG_FLUSH("DX12Bootstrap",
 			"event=attach,threadId=%lu,proxy=\"%S\",process=\"%S\",reason=\"%S\"",
 			GetCurrentThreadId(), decision.modulePath, decision.processPath, decision.reason);
@@ -512,12 +515,12 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID)
 	}
 	case DLL_PROCESS_DETACH:
 		if (gD3D12ProxyRuntimeInitialized) {
-			RestoreMainD3D12Imports();
-			// DX11 parity: DestroyDLL() saves the persistent settings before the
-			// runtime tears down. A clean game exit is the last chance to
-			// capture hotkey state the autosave interval has not written yet.
-			DX12ModSavePersistStateOnExit();
-			DX12Wrapper::Shutdown();
+			if (!DX12Runtime::NativePassthrough) {
+				RestoreMainD3D12Imports();
+				// A clean exit saves settings the autosave has not written yet.
+				DX12ModSavePersistStateOnExit();
+				DX12Wrapper::Shutdown();
+			}
 			D3D12ProxyRuntime::Shutdown();
 			gD3D12ProxyRuntimeInitialized = false;
 		}

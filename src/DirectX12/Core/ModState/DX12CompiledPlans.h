@@ -82,6 +82,7 @@ public:
 		Kind kind = Kind::HandlingSkip;
 		Bunny::CommandListTarget target;
 		std::wstring resource;
+		bool preserveSrvOnNull = false;
 		DX12ModIaReplacement::DrawCall draw;
 		DX12ModIaReplacement::DispatchCall dispatch;
 	};
@@ -105,6 +106,14 @@ public:
 inline std::unordered_map<std::wstring, DX12CompiledCommandListPlan> gCompiledCommandListPlans;
 
 
+class DX12InterpretedTextureActionsPlan
+{
+public:
+	std::vector<size_t> inactiveBranchTargets;
+	bool hasDescriptorChecks = false;
+};
+
+
 class DX12CompiledTextureOverridePlan
 
 {
@@ -114,6 +123,7 @@ public:
 	// write-time static replacement short-circuit to look the section up in
 	// DX12StaticTextureReplacementTable without re-reading the config.
 	uint32_t hash = 0;
+	uint32_t sectionId = 0;
 	bool hasUnsupportedCommandActions = false;
 	bool hasPreCommandListPlan = false;
 	bool hasPostCommandListPlan = false;
@@ -122,6 +132,7 @@ public:
 	DX12CompiledCommandListPlan preCommandListPlan;
 	DX12CompiledCommandListPlan mainActionPlan;
 	DX12CompiledCommandListPlan postCommandListPlan;
+	DX12InterpretedTextureActionsPlan interpretedActions;
 	std::wstring indexResource;
 	std::vector<DX12CompiledVertexResourceBinding> vertexResources;
 	std::vector<DX12ModIaReplacement::DrawCall> draws;

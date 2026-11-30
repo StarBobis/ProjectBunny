@@ -21,6 +21,37 @@
 class DX12DrawHookFlow
 {
 public:
+	static bool CanForwardBoundIndexedDraw(
+		const DX12SimulateContext *state, UINT64 flags, UINT count, UINT first)
+	{
+		if (!state || first || !count || !state->ia.indexCandidateAbsent)
+			return false;
+		constexpr UINT64 blocked = DX12HotPathState::FLAG_HUNT_ENABLED |
+			DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
+			DX12HotPathState::FLAG_LIVE_READBACK | DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
+			DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE;
+		if ((flags & blocked) || !(flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) ||
+			DX12FrameAnalysisState::IsCaptureRequested() || DX12IaReplacementDrawScope::IsExecuting())
+			return false;
+
+		const auto &ia = state->ia;
+		const auto &decision = state->drawDecision;
+		if (!decision.indexedDrawCandidates || decision.staticReplacementReady ||
+			decision.pipelineState != state->pipelineState ||
+			decision.reloadGeneration != ia.indexCandidateReloadGeneration ||
+			decision.reloadGeneration != DX12ModGetReloadGenerationFast() ||
+			state->staticTemplateIaApplied || ia.indexBufferStaticReplaced || ia.vertexBufferStaticReplacedMask ||
+			!ia.hasIndexBuffer || !ia.indexBufferHashValid || ia.indexBufferHash != ia.indexCandidateHash ||
+			ia.indexBufferHashResolveGeneration != DX12GetIaHashResolveGeneration())
+			return false;
+
+		// A subrange can have its own override even when the whole-view hash
+		// misses. Let the existing draw matcher resolve those draws.
+		const auto format = ia.indexBuffer.Format;
+		if (format != DXGI_FORMAT_R16_UINT && format != DXGI_FORMAT_R32_UINT)
+			return false;
+		return UINT64(count) * DX12IaRegion::IndexFormatStride(format) == ia.indexBuffer.SizeInBytes;
+	}
 
 	// Per-PSO noop fast path for the command-list wrapper: when the compiled
 	// draw decision proves the current PSO can never match any override, the
@@ -181,10 +212,10 @@ public:
 
 		if (DX12HotPathState::skipBindings && huntEnabled && !needsModWork) {
 			DX12_PROF_COUNT("FastForward");
+			RecordHuntDraw(commandList, draw);
 			if (ShouldSkipHuntDraw(commandList, draw)) {
 				return;
 			}
-			RecordHuntDraw(commandList, draw);
 			DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw);
 			return;
 		}
@@ -197,9 +228,10 @@ public:
 		if (shouldRecordBindingEvents)
 			RecordBindingDraw(commandList, draw);
 		if (huntEnabled) {
+			// Keep bindings active while Hunting suppresses their draws.
+			RecordHuntDraw(commandList, draw);
 			if (ShouldSkipHuntDraw(commandList, draw))
 				return;
-			RecordHuntDraw(commandList, draw);
 		}
 		if (!needsModWork) {
 			DX12_PROF_COUNT("FastForward");

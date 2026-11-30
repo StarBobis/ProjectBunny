@@ -1138,8 +1138,8 @@ public:
 		return mLastFailure;
 	}
 
-	// HUD frames may be dropped. Required mod work can grow the ring through
-	// the fenced descriptor and upload slots before applying backpressure.
+	// HUD work can grow past the mod slots because it owns its descriptors and
+	// vertex uploads. Mod recording stays within its paired descriptor/upload slots.
 	ID3D12GraphicsCommandList *BeginRecord(bool required)
 	{
 		if (mFaulted)
@@ -1149,17 +1149,19 @@ public:
 			mLastFailure = "device_removed";
 			return nullptr;
 		}
-		const UINT next = (mCursor + 1) % mSlotCount;
+		const UINT slotLimit = required ? kModSlots : kSlots;
+		const UINT available = (std::min)(mSlotCount, slotLimit);
+		const UINT next = (mCursor + 1) % available;
 		mCursor = next;
-		for (UINT i = 0; i < mSlotCount; ++i) {
-			const UINT index = (next + i) % mSlotCount;
+		for (UINT i = 0; i < available; ++i) {
+			const UINT index = (next + i) % available;
 			if (mSlots[index].submittedFenceValue <= completed) {
 				mCursor = index;
 				break;
 			}
 		}
-		if (mSlots[mCursor].submittedFenceValue > completed && required &&
-			mSlotCount < kSlots && CreateSlot(mSlots[mSlotCount]))
+		if (mSlots[mCursor].submittedFenceValue > completed &&
+			mSlotCount < slotLimit && CreateSlot(mSlots[mSlotCount]))
 			mCursor = mSlotCount++;
 
 		Slot &slot = mSlots[mCursor];
@@ -1225,7 +1227,8 @@ public:
 	}
 
 private:
-	static constexpr UINT kSlots = DX12CustomShaderTableHeap::kHeapSlots;
+	static constexpr UINT kModSlots = DX12CustomShaderTableHeap::kHeapSlots;
+	static constexpr UINT kSlots = 2 * kModSlots;
 	static constexpr DWORD kSlotWaitMs = 2000;
 
 	struct Slot

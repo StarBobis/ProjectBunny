@@ -209,6 +209,27 @@ public:
 			NeedsShaderDumpTracking();
 	}
 
+	static bool RecordsLogicalCopy(D3D12_DESCRIPTOR_HEAP_TYPE type, bool simple)
+	{
+		using namespace DX12StageGates;
+		return Enabled(simple ? Gate::DescriptorCopySimple : Gate::DescriptorCopyRanges) &&
+			(type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+				type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV ||
+				NeedsDumpOrHuntingTracking());
+	}
+
+	static bool RecordsMirrorCopy(D3D12_DESCRIPTOR_HEAP_TYPE type, bool simple)
+	{
+		using namespace DX12StageGates;
+		return type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+			Enabled(simple ? Gate::MirrorCopySimple : Gate::MirrorCopyRanges);
+	}
+
+	static bool NeedsDescriptorCopyTracking(D3D12_DESCRIPTOR_HEAP_TYPE type, bool simple = false)
+	{
+		return RecordsLogicalCopy(type, simple) || RecordsMirrorCopy(type, simple);
+	}
+
 	static bool NeedsIaContentTracking()
 	{
 		return DX12ModHasConfiguredTextureOverrides();
@@ -216,7 +237,12 @@ public:
 
 	static bool NeedsFullDescriptorHistory()
 	{
-		return NeedsFrameDumpTracking();
+		return DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory) && NeedsFrameDumpTracking();
+	}
+
+	static bool NeedsSerializedDescriptorAccess()
+	{
+		return NeedsFrameDumpTracking() || NeedsShaderDumpTracking();
 	}
 
 	static bool NeedsFullResourceMetadata()

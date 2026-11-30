@@ -420,7 +420,12 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 {
 	if (!state)
 		return;
+	state->vertexBufferReads.clear();
+	state->recordingBufferSnapshots.reset();
+	state->callerOutputs.Invalidate();
+	state->vertexBufferReadConfigGeneration = 0;
 	state->pipelineState = nullptr;
+	state->blendFactor.fill(1.f);
 	state->computeBindingSerial = 0;
 	// The pre-skin per-slot redirect negative cache ("this view needs no
 	// redirect") is keyed by (generation, source view) and therefore survives
@@ -469,6 +474,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->computeRootTableValidCount = 0;
 	state->graphicsRootSignature = nullptr;
 	state->computeRootSignature = nullptr;
+	state->streamOutputMask = 0;
 	for (UINT root = 0; root < MaxRootParameters; ++root) {
 		state->graphicsRootTables[root] = RootTableState();
 		state->computeRootTables[root] = RootTableState();
@@ -500,6 +506,50 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 			state->resolvedDescriptorQueries)
 		query.valid = false;
 	state->resolvedGraphicsSrvs = DX12ResolvedGraphicsSrvRuntimeState();
+}
+
+void DX12CommandListRuntime::ObserveVertexBufferBarriers(
+	DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers)
+{
+	if (!state || !barriers || !count || DX12InternalReplayState::IsActive() ||
+		!DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags, DX12HotPathState::FLAG_CUSTOM_COMPUTE))
+		return;
+
+	const UINT64 generation = DX12ModGetReloadGenerationFast();
+	auto &known = state->vertexBufferReads;
+	if (state->vertexBufferReadConfigGeneration != generation) {
+		known.clear();
+		state->vertexBufferReadConfigGeneration = generation;
+	}
+	constexpr size_t maxEntries = 2048;
+	constexpr UINT readStates = D3D12_RESOURCE_STATE_GENERIC_READ;
+	for (UINT i = 0; i < count; ++i) {
+		const auto &barrier = barriers[i];
+		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+			known.clear();
+			continue;
+		}
+		if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+			continue;
+		const auto &transition = barrier.Transition;
+		auto *resource = transition.pResource;
+		if (!resource)
+			continue;
+		known.erase(resource);
+		const auto after = transition.StateAfter;
+		if (barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY ||
+			(transition.Subresource != 0 && transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ||
+			!(after & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) ||
+			(static_cast<UINT>(after) & ~readStates))
+			continue;
+
+		const UINT64 resourceGeneration = DX12TrackedBufferGeneration(resource);
+		if (!resourceGeneration)
+			continue;
+		if (known.size() >= maxEntries)
+			known.clear();
+		known.emplace(resource, DX12SimulateContext::VertexBufferRead{resourceGeneration, after});
+	}
 }
 
 void DX12CommandListRuntime::Reset(
@@ -857,6 +907,8 @@ void DX12CommandListRuntime::RememberPipelineState(
 		DX12CommandListRuntime::CompileDrawDecision(state, true);
 	else
 		state->drawDecision.Reset();
+	if (state->drawDecision.indexedDrawCandidates)
+		DX12CommandListRuntime::PrepareBoundIndexVerdict(state);
 	if (shaderOverrides || preSkinProbe) {
 		DX12CommandListRuntime::CompileDispatchDecision(
 			state, shaderOverrides, preSkinProbe);
@@ -1293,6 +1345,29 @@ uint32_t DX12CommandListRuntime::GetOrBuildCachedIndexViewHash(DX12ActiveIaState
 	ia->indexBufferHashValid = true;
 	ia->indexBufferHashResolveGeneration = resolveGeneration;
 	return ia->indexBufferHash;
+}
+
+void DX12CommandListRuntime::PrepareBoundIndexVerdict(DX12SimulateContext *state)
+{
+	const auto &decision = state->drawDecision;
+	auto &ia = state->ia;
+	if (!decision.indexedDrawCandidates || !ia.hasIndexBuffer || ia.indexBufferStaticReplaced ||
+		state->staticTemplateIaApplied || decision.staticReplacementReady ||
+		decision.pipelineState != state->pipelineState ||
+		decision.reloadGeneration != DX12ModGetReloadGenerationFast())
+		return;
+
+	const UINT64 resolveGeneration = DX12GetIaHashResolveGeneration();
+	if (ia.indexBufferHashValid && ia.indexBufferHashResolveGeneration == resolveGeneration &&
+		ia.indexCandidateReloadGeneration == decision.reloadGeneration &&
+		ia.indexCandidateHash == ia.indexBufferHash)
+		return;
+
+	const uint32_t hash = GetOrBuildCachedIndexViewHash(&ia);
+	const auto &candidates = *decision.indexedDrawCandidates;
+	ia.indexCandidateAbsent = hash && !std::binary_search(candidates.begin(), candidates.end(), hash);
+	ia.indexCandidateHash = hash;
+	ia.indexCandidateReloadGeneration = decision.reloadGeneration;
 }
 
 uint32_t DX12CommandListRuntime::GetOrBuildCachedVertexViewHash(
@@ -2406,6 +2481,8 @@ void DX12CommandListLifecycle::Reset(
 	DX12ModForgetPreSkinReplacementForCommandList(commandList);
 	DX12ModForgetDrawSrvReplacementForCommandList(commandList);
 	DX12ModForgetPendingPreSkinSubmissionsForCommandList(commandList);
+	if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList))
+		state->recordingComputeResources.reset();
 	DX12ModForgetBundleMirrorSession(commandList);
 	const DX12CommandListTrackingState tracking =
 		DX12CommandListStateCapture::GetTrackingState(commandList);

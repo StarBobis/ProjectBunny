@@ -67,6 +67,7 @@ export default defineConfig({
         { text: 'CustomShader', link: '/dx12/custom-shaders' }
       ] }, { text: '工具与兼容', collapsed: false, items: [
         { text: '帧分析与性能诊断', link: '/dx12/frame-analysis' },
+        { text: 'MCP 自动化与资源追踪', link: '/dx12/mcp' },
         { text: 'DX11 配置迁移范围', link: '/dx12/compatibility' }
       ] }]
     },

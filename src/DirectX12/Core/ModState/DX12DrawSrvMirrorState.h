@@ -151,6 +151,7 @@ ID3D12DescriptorHeap *heap = nullptr;
 // One GPU handle per plan table, in plan order; sampler tables keep
 // their original game handle (they are never mirrored).
 std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> tables;
+UINT64 insertionOrder = 0;
 
 void Clear()
 {
@@ -164,9 +165,16 @@ tables.clear();
 inline SRWLOCK gDrawSrvMirrorCacheLock = SRWLOCK_INIT;
 inline std::unordered_map<UINT64, DX12DrawSrvMirrorCacheEntry> gDrawSrvMirrorCache;
 inline UINT64 gDrawSrvMirrorCacheGeneration = 0;
+inline UINT64 gDrawSrvMirrorInsertionOrder = 0;
+class DX12DrawSrvMirrorPlanSighting
+{
+public:
+	LONG lastPresent = 0;
+	UINT framesSeen = 0;
+};
 // Promotion sightings per plan fingerprint; reset on reload generation and
 // capped so arena-churn fingerprints cannot grow it without bound.
-inline std::unordered_map<UINT64, UINT> gDrawSrvMirrorPlanSightings;
+inline std::unordered_map<UINT64, DX12DrawSrvMirrorPlanSighting> gDrawSrvMirrorPlanSightings;
 inline constexpr size_t MaxDrawSrvMirrorCacheEntries = 32;
 inline constexpr size_t MaxDrawSrvMirrorPlanSightings = 256;
 inline constexpr UINT DrawSrvMirrorPromotionSightings = 2;

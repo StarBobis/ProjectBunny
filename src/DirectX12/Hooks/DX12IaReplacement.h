@@ -85,6 +85,50 @@ public:
 	}
 };
 
+class DX12CallerPipelineScope
+{
+public:
+	DX12CallerPipelineScope(ID3D12GraphicsCommandList *list, const DX12ModIaReplacement::DrawCall &draw)
+		: commandList(list)
+	{
+		if (!draw.callerPipeline)
+			return;
+		const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+		if (!state || !state->pipelineState || state->cachedReplacementPso)
+			return;
+		original = state->pipelineState;
+		DX12InternalReplayScope replay;
+		list->SetPipelineState(draw.callerPipeline.Get());
+		draw.callerPipeline->AddRef();
+		RetirePreSkinResourceForCommandList(list, draw.callerPipeline.Get());
+		if (draw.blendFactorMask) {
+			originalFactor = state->blendFactor;
+			auto factor = *originalFactor;
+			for (unsigned i = 0; i < factor.size(); ++i) {
+				if (draw.blendFactorMask & (1u << i))
+					factor[i] = draw.blendFactor[i];
+			}
+			list->OMSetBlendFactor(factor.data());
+		}
+	}
+
+	~DX12CallerPipelineScope()
+	{
+		if (!original)
+			return;
+		DX12InternalReplayScope replay;
+		if (originalFactor)
+			commandList->OMSetBlendFactor(originalFactor->data());
+		commandList->SetPipelineState(original);
+	}
+	explicit operator bool() const { return original != nullptr; }
+
+private:
+	ID3D12GraphicsCommandList *commandList;
+	ID3D12PipelineState *original = nullptr;
+	std::optional<std::array<float, 4>> originalFactor;
+};
+
 class DX12IaReplacementDrawExecutor
 {
 public:
@@ -144,7 +188,8 @@ public:
 
 	void ExecuteReplacementDraws(
 		const DX12ModIaReplacement &replacement,
-		const DX12ActiveIaState &activeIa, const DX12IaDrawInvocation *originalDraw) const
+		const DX12ActiveIaState &activeIa, const DX12IaDrawInvocation *originalDraw,
+		bool orderedSrvPatches = false) const
 	{
 		if (!commandList || !callbacks)
 			return;
@@ -162,7 +207,11 @@ public:
 			callbacks->dispatch(commandList, dispatch.groupsX, dispatch.groupsY, dispatch.groupsZ);
 		}
 
-		for (const DX12ModIaReplacement::DrawCall &draw : replacement.draws) {
+		std::optional<DX12OrderedDrawBatch> batch;
+		size_t batchFirst = 0;
+		size_t batchLast = 0;
+		for (size_t index = 0; index < replacement.draws.size(); ++index) {
+			const auto &draw = replacement.draws[index];
 			UINT count = draw.count;
 			UINT start = draw.start;
 			INT baseVertex = draw.baseVertex;
@@ -191,11 +240,54 @@ public:
 					continue;
 			}
 
+			std::optional<DX12ModIaReplacement> drawSrvState;
+			if (!batch && draw.directBatchDrawCount) {
+				const size_t count = draw.directBatchDrawCount;
+				batch.emplace();
+				if (DX12ModPrepareDirectDrawGroup(commandList, replacement, index, count, *batch)) {
+					batchFirst = index;
+					batchLast = index + count - 1;
+				} else {
+					batch.reset();
+					DX12_PROF_COUNT("Rm.DirectDrawGroupRejected");
+					index += (std::min)(count, replacement.draws.size() - index) - 1;
+					continue;
+				}
+			} else if (!batch && draw.batchWithNext && index + 1 < replacement.draws.size() &&
+				(originalDraw || replacement.draws[index + 1].explicitInstances)) {
+				batch.emplace();
+				if (DX12ModPrepareOrderedDrawBatch(commandList, replacement, draw, replacement.draws[index + 1], *batch)) {
+					batchFirst = index;
+					batchLast = index + 1;
+				} else {
+					batch.reset();
+					if (draw.preferDirectBatch && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvStrict)) {
+						DX12_PROF_COUNT("Rm.DirectDrawPairRejected");
+						++index;
+						continue;
+					}
+				}
+			}
+			if (batch) {
+				DX12ModBindOrderedDrawBatch(commandList, *batch, index - batchFirst);
+			} else if (orderedSrvPatches) {
+				drawSrvState.emplace();
+				if (!DX12ModApplyOrderedDrawSrvReplacement(commandList, replacement, draw, &*drawSrvState))
+					DX12ModFlushDrawSrvReplacement(commandList);
+			}
 			DX12IaReplacementDrawScope replacementDrawScope;
+			const DX12CallerPipelineScope pipelineScope(commandList, draw);
+			if (draw.requiresCallerPipeline && !pipelineScope) {
+				if (drawSrvState)
+					DX12ModRestoreDrawSrvReplacement(commandList, &*drawSrvState);
+				continue;
+			}
 			const UINT instanceCount = draw.explicitInstances ? draw.instanceCount : (originalDraw ? originalDraw->instanceCount : 0);
 			const UINT firstInstance = draw.explicitInstances ? draw.firstInstance : (originalDraw ? originalDraw->firstInstance : 0);
 			if (draw.indexed) {
 				if (callbacks->drawIndexedInstanced) {
+					if (batch && replacement.draws[batchFirst].directBatchDrawCount)
+						DX12_PROF_COUNT("Rm.DirectDrawGroupDraws");
 					if (callbacks->recordReplacementDraw)
 						callbacks->recordReplacementDraw(true);
 					callbacks->drawIndexedInstanced(
@@ -206,6 +298,12 @@ public:
 					callbacks->recordReplacementDraw(false);
 				callbacks->drawInstanced(
 					commandList, count, instanceCount, start, firstInstance);
+			}
+			if (drawSrvState)
+				DX12ModRestoreDrawSrvReplacement(commandList, &*drawSrvState);
+			if (batch && index == batchLast) {
+				DX12ModRestoreOrderedDrawBatch(commandList, *batch);
+				batch.reset();
 			}
 		}
 	}
@@ -1277,37 +1375,77 @@ public:
 	{
 		if (!commandList || !replacement)
 			return false;
+		if (replacement->draws.size() == 1 && replacement->draws.front().fromCaller &&
+			replacement->draws.front().preferDirectBatch) {
+			const bool strictDirect = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvStrict);
+			DX12OrderedDrawBatch direct;
+			if (!draw.indexed || !draw.indexCount || !callbacks.drawIndexedInstanced ||
+				replacement->hasIndexBuffer || !replacement->vertexBuffers.empty() ||
+				!replacement->dispatches.empty() || !replacement->drawSrvPatches.empty() ||
+				!DX12ModPrepareDirectCallerDraw(commandList, replacement->draws.front(), direct)) {
+				if (strictDirect) {
+					DX12_PROF_COUNT("Rm.DirectDrawCallerRejected");
+					static thread_local UINT64 reportedGeneration = UINT64_MAX;
+					const UINT64 generation = DX12ModGetReloadGenerationFast();
+					if (reportedGeneration != generation) {
+						reportedGeneration = generation;
+						DX12_LOG_FLUSH("DX12DirectDrawCaller", "status=rejected,list=%p,first=%u,count=%u",
+							commandList, draw.firstIndex, draw.indexCount);
+					}
+					return true;
+				}
+				DX12_PROF_COUNT("Rm.DirectDrawCallerPassthrough");
+				return false;
+			}
+			DX12ModBindOrderedDrawBatch(commandList, direct, 0);
+			{
+				DX12IaReplacementDrawScope replacementDrawScope;
+				if (callbacks.recordReplacementDraw)
+					callbacks.recordReplacementDraw(true);
+				callbacks.drawIndexedInstanced(commandList, draw.indexCount, draw.instanceCount,
+					draw.firstIndex, draw.baseVertex, draw.firstInstance);
+			}
+			DX12ModRestoreOrderedDrawBatch(commandList, direct);
+			DX12_PROF_COUNT("Rm.DirectDrawCallerDraws");
+			return true;
+		}
+		if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrv) &&
+			(!replacement->drawSrvPatches.empty() ||
+				std::any_of(replacement->draws.begin(), replacement->draws.end(),
+					[](const auto &prepared) { return static_cast<bool>(prepared.orderedSrvPatches); })))
+			return false;
 		if (replacement->skip && replacement->draws.empty() &&
 		    replacement->dispatches.empty() && replacement->drawSrvPatches.empty()) {
 			return true;
 		}
-		// TIMING-build trace: dump the exact replacement state that is about
-		// to be executed (skip flag, replacement IB view and every queued
-		// draw), so "the ini appended the right branch but the picture did
-		// not change" cases can be distinguished between "original draw was
-		// not skipped", "replacement IB was not bound" and "GPU args were
-		// wrong". Compiled out of regular Release builds.
-		DX12_LOG("DX12IaReplayDiag",
-			"event=execute_match skip=%d hasIb=%d ibSize=%u ibFmt=%d draws=%zu dispatches=%zu origIdx=%u origFirst=%u origBase=%d origInst=%u",
-			replacement->skip ? 1 : 0,
-			replacement->hasIndexBuffer ? 1 : 0,
-			replacement->hasIndexBuffer ? replacement->indexBuffer.SizeInBytes : 0u,
-			replacement->hasIndexBuffer ? static_cast<int>(replacement->indexBuffer.Format) : 0,
-			replacement->draws.size(), replacement->dispatches.size(),
-			draw.indexCount, draw.firstIndex, draw.baseVertex, draw.instanceCount);
-		for (const DX12ModIaReplacement::DrawCall &queuedDraw : replacement->draws) {
+#if DX12_TIMING_BUILD
+		if (DX12DiagLog::DebugEnabled()) {
 			DX12_LOG("DX12IaReplayDiag",
-				"event=execute_draw indexed=%d count=%u start=%u base=%d fromCaller=%d autoCount=%d",
-				queuedDraw.indexed ? 1 : 0, queuedDraw.count, queuedDraw.start,
-				queuedDraw.baseVertex, queuedDraw.fromCaller ? 1 : 0,
-				queuedDraw.autoCount ? 1 : 0);
+				"event=execute_match skip=%d hasIb=%d ibSize=%u ibFmt=%d draws=%zu dispatches=%zu origIdx=%u origFirst=%u origBase=%d origInst=%u",
+				replacement->skip ? 1 : 0,
+				replacement->hasIndexBuffer ? 1 : 0,
+				replacement->hasIndexBuffer ? replacement->indexBuffer.SizeInBytes : 0u,
+				replacement->hasIndexBuffer ? static_cast<int>(replacement->indexBuffer.Format) : 0,
+				replacement->draws.size(), replacement->dispatches.size(),
+				draw.indexCount, draw.firstIndex, draw.baseVertex, draw.instanceCount);
+			for (const DX12ModIaReplacement::DrawCall &queuedDraw : replacement->draws) {
+				DX12_LOG("DX12IaReplayDiag",
+					"event=execute_draw indexed=%d count=%u start=%u base=%d fromCaller=%d autoCount=%d",
+					queuedDraw.indexed ? 1 : 0, queuedDraw.count, queuedDraw.start,
+					queuedDraw.baseVertex, queuedDraw.fromCaller ? 1 : 0,
+					queuedDraw.autoCount ? 1 : 0);
+			}
+			if (!replacement->skip)
+				DX12_LOG("DX12IaReplayDiag", "event=execute_original_draw");
 		}
-		if (!replacement->skip)
-			DX12_LOG("DX12IaReplayDiag", "event=execute_original_draw");
+#endif
 
 		const bool modifiesIaBindings = replacement->hasIndexBuffer ||
 			!replacement->vertexBuffers.empty();
 		const bool hasDrawSrvPatches = !replacement->drawSrvPatches.empty();
+		const bool orderedSrvPatches = std::any_of(replacement->draws.begin(), replacement->draws.end(),
+			[](const auto &draw) { return static_cast<bool>(draw.orderedSrvPatches); });
+		const bool applySharedSrvPatches = hasDrawSrvPatches && (!orderedSrvPatches || !replacement->skip);
 		const DX12ActiveIaState *restoreIa = &runtimeState.ia;
 		DX12ActiveIaState redirectedIa;
 		// Present clears the frame-local resize publish map, so its fast flag
@@ -1355,7 +1493,7 @@ public:
 			"IaReplacement", "apply_ia_bindings", draw.indexed ? 1u : 0u, 1,
 			DX12_DIAG_ELAPSED_US(applySegmentBegin));
 		DX12_DIAG_QPC_RESET(applySegmentBegin);
-		if (hasDrawSrvPatches)
+		if (applySharedSrvPatches)
 			DX12ModApplyDrawSrvReplacement(commandList, replacement, !replacement->skip);
 		DX12_PROF_CPU_STAGE(
 			"IaReplacement", "apply_draw_srv", draw.indexed ? 1u : 0u, 1,
@@ -1364,8 +1502,10 @@ public:
 		DX12_DIAG_QPC_RESET(applySegmentBegin);
 		if (!replacement->skip)
 			drawExecutor.ExecuteOriginalDraw(draw);
+		if (orderedSrvPatches && applySharedSrvPatches)
+			DX12ModRestoreDrawSrvReplacement(commandList, replacement);
 
-		drawExecutor.ExecuteReplacementDraws(*replacement, *restoreIa, &draw);
+		drawExecutor.ExecuteReplacementDraws(*replacement, *restoreIa, &draw, orderedSrvPatches);
 		DX12_PROF_CPU_STAGE(
 			"IaReplacement", "apply_execute_draws", draw.indexed ? 1u : 0u, 1,
 			DX12_DIAG_ELAPSED_US(applySegmentBegin));
@@ -1374,7 +1514,7 @@ public:
 			DX12IaReplacementBindingExecutor bindingExecutor(commandList, callbacks);
 			bindingExecutor.Restore(*replacement, *restoreIa);
 		}
-		if (hasDrawSrvPatches)
+		if (applySharedSrvPatches && !orderedSrvPatches)
 			DX12ModRestoreDrawSrvReplacement(commandList, replacement);
 		DX12_PROF_CPU_STAGE(
 			"IaReplacement", "apply_restore", draw.indexed ? 1u : 0u, 1,
@@ -1779,7 +1919,8 @@ public:
 				DX12IaReplacementExecutor::RestoreStaticTemplateIa(
 					commandList, mutableRuntimeState, callbacks);
 			}
-			if (drawDecision->staticReplacementReady &&
+			if (DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply) &&
+			    drawDecision->staticReplacementReady &&
 			    drawDecision->staticReplacementSnapshot) {
 				DX12_PROF_CPU_STAGE(
 					"IaReplacement",
@@ -2697,6 +2838,11 @@ public:
 				mutableRuntimeState->drawDecision.staticReplacementReady = true;
 			}
 			if (preparedReplacement) {
+				if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply)) {
+					DX12_PROF_STAGE_END(DrawModPrepareOverride);
+					DX12_PROF_STAGE_END(DrawOverride);
+					return false;
+				}
 				DX12_PROF_CPU_STAGE(
 					"IaReplacement",
 					"prepare_shader_override_match",

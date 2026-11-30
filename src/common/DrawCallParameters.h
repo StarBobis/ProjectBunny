@@ -29,4 +29,5 @@ struct DrawCallParameters
 	std::uint32_t ThreadGroupCountX = 0;
 	std::uint32_t ThreadGroupCountY = 0;
 	std::uint32_t ThreadGroupCountZ = 0;
+	std::uint64_t PixelShaderHash = 0;
 };

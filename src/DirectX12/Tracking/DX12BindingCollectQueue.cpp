@@ -46,6 +46,11 @@ static constexpr int64_t kBindingQueueSlowDrainUs = 1000;
 
 namespace {
 
+// The resource tracker registers its cleanup during startup. Construct this
+// map before that registration so Stop can release its IA references before
+// the map's destructor runs.
+std::unordered_map<ID3D12GraphicsCommandList *, CommandListBindingState> workerMaterialized;
+
 struct BindingRecorderTlsCache
 {
 	ID3D12GraphicsCommandList *commandList = nullptr;
@@ -603,6 +608,8 @@ bool DX12BindingCollectQueue::EnqueueDrawEvent(
 	task.startIndexLocation = startIndexLocation;
 	task.baseVertexLocation = baseVertexLocation;
 	task.startInstanceLocation = startInstanceLocation;
+	if (const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(commandList))
+		task.outputMetadata = runtime->callerOutputs.Metadata();
 	DX12_PROF_COUNT("Rm.BindingEventsRecorded");
 	DX12_PROF_COUNT("Rm.DescriptorEpochWrites");
 	return EnqueueTask(std::move(task), delta, fullState);
@@ -741,9 +748,8 @@ bool DX12BindingCollectQueue::EnqueueTask(
 std::unordered_map<ID3D12GraphicsCommandList*, CommandListBindingState> &
 DX12BindingCollectQueue::WorkerMaterialized()
 {
-	// Worker thread only; no synchronization required.
-	static std::unordered_map<ID3D12GraphicsCommandList*, CommandListBindingState> state;
-	return state;
+	// The worker owns the map until Stop has joined it.
+	return workerMaterialized;
 }
 
 CommandListBindingState &DX12BindingCollectQueue::MaterializedStateFor(
@@ -983,6 +989,7 @@ void DX12BindingCollectQueue::ProcessDeltaEventTask(
 		DX12BindingTracker::StoreCurrentOutputTargetsLocked(
 			task->commandList,
 			state,
+			task->outputMetadata,
 			task->captureSessionId,
 			task->drawId);
 		DX12_PROF_CPU_STAGE(

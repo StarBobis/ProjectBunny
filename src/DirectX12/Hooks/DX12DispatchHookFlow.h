@@ -280,7 +280,8 @@ public:
 		DX12_PROF_STAGE_SCOPE(DispatchHook);
 
 		const bool hasShaderOverrides =
-			(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
+			(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0 &&
+			DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch);
 		const bool needsPreSkinProbe = (flagsWord & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0;
 		const bool huntEnabled = (flagsWord & DX12HotPathState::FLAG_HUNT_ENABLED) != 0;
 		const bool shouldRecordBindingEvents =
@@ -400,7 +401,8 @@ public:
 			return;
 		const UINT64 flagsWord = DX12HotPathState::HookWorkFlags;
 		const bool hasShaderOverrides =
-			(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
+			(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0 &&
+			DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch);
 		const bool needsPreSkinProbe =
 			(flagsWord & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0;
 		if (InDispatchHookFlow) {
@@ -433,6 +435,12 @@ public:
 		DX12_PROF_COUNT("Rm.DispatchDecisionPreSkinCandidateDispatches");
 
 		DX12DispatchHookFlowGuard guard(InDispatchHookFlow);
+		DX12ModFlushDrawSrvReplacement(commandList);
+		if (DX12ModTryCapturePaletteOnly(commandList, dispatchDecision->computeShaderHash)) {
+			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			DX12ModRestorePreSkinningUavReplacement(commandList);
+			return;
+		}
 
 		// Only constructed when the command list really has no resident runtime
 		// state. Declaring it as a value here cost a full DX12SimulateContext
@@ -462,7 +470,6 @@ public:
 		// originalDispatch path in this function observes descriptor-heap
 		// state. One flush here covers the negative-cache, override and
 		// fail-safe forwards below.
-		DX12ModFlushDrawSrvReplacement(commandList);
 		const UINT64 outerReloadGeneration = DX12ModGetReloadGenerationFast();
 		// A proven negative verdict is reusable without re-collecting bindings
 		// only while nothing the match can observe has changed since it was
@@ -1327,7 +1334,8 @@ public:
 		DX12_PROF_STAGE_SCOPE(PreSkinMatch);
 		DX12_PROF_STAGE_SCOPE(PreSkinApply);
 		DX12_DIAG_QPC(applyBegin);
-		probe->applied = DX12ModApplyPreSkinningUavReplacement(
+		probe->applied = DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinApply) &&
+			DX12ModApplyPreSkinningUavReplacement(
 			commandList, probe->computeShaderHash, vm,
 			probe->uavsFound ? uavs : kEmptyComputeBindings,
 			srvs,

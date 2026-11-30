@@ -42,8 +42,10 @@ public:
 	bool uavBarrierPending = false;
 	UINT64 uavByteWidth = 0;
 	UINT uavStride = 0;
+	DXGI_FORMAT uavFormat = DXGI_FORMAT_UNKNOWN;
 	UINT64 srvByteWidth = 0;
 	UINT srvStride = 0;
+	DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
 	DXGI_FORMAT drawSrvFormat = DXGI_FORMAT_UNKNOWN;
 	UINT drawSrvWidth = 0;
 	UINT drawSrvHeight = 0;

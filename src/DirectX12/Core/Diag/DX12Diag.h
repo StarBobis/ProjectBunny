@@ -29,6 +29,7 @@
 
 #include "../DX12RuntimeState.h"
 #include "DX12CrashReport.h"
+#include "Runtime/DX12McpMonitor.h"
 #include "DX12ProfilingText.h"
 #include "bounded_path_format.h"
 
@@ -47,9 +48,8 @@
 // the numbers from the build they actually play.
 //
 // The two builds differ in *when* it samples, not in whether it exists:
-//   - TIMING builds sample unconditionally. Their purpose is the diagnostic
-//     log, so DX12DiagProf::Enabled() folds to a compile-time true and the
-//     recording path compiles to exactly what it always did.
+//   - TIMING builds keep the lightweight frame timeline available. Per-call
+//     timings run while the HUD or an explicit background capture is active.
 //   - Other builds sample only while the HUD is switched on, so a Release
 //     binary that never opens the HUD pays one predicted-not-taken branch per
 //     instrumentation site and nothing else.
@@ -84,12 +84,16 @@ public:
 	static bool EnsurePumpThread();
 	// Publishes the calling thread's buffered lines and wakes the writer.
 	static void Flush();
+	static void SetDebugEnabled(bool enabled) { sDebugEnabled.store(enabled, std::memory_order_relaxed); }
+	static bool DebugEnabled()
+	{
+		return sDebugEnabled.load(std::memory_order_relaxed) || DX12McpMonitor::WantsDebugLog();
+	}
 
 	static void Fields(const char *func, const char *fmt, ...);
 	static void FieldsV(const char *func, const char *fmt, va_list args, bool flush);
 	static void FieldsFlush(const char *func, const char *fmt, ...);
 	static void Text(const char *fmt, ...);
-
 	// Submission-gap probe for the ExecuteCommandLists hook: wall clock and
 	// this thread's CPU time since the previous submit on this thread.
 	static void LogExecuteGap()
@@ -184,6 +188,7 @@ private:
 	static constexpr DWORD kCrashQuiesceWaitMs = 500;
 
 	inline static FILE *sLog = nullptr;
+	inline static std::atomic<bool> sDebugEnabled{false};
 	inline static HANDLE sThread = nullptr;
 	inline static HANDLE sEvent = nullptr;
 	inline static SRWLOCK sQueueLock = SRWLOCK_INIT;
@@ -233,19 +238,33 @@ struct DX12DiagFrameRecord
 class DX12DiagProf
 {
 public:
-	// Sampling gate. A TIMING build samples unconditionally - its purpose is
-	// the log - so this folds to a compile-time true and every guarded call
-	// site compiles to exactly what it did before. Any other build samples
-	// only while the on-screen HUD is switched on, so the gate *is* the HUD
-	// mode: one L1-resident relaxed load, and the branch around the recording
-	// work is predicted-not-taken in a HUD-less session.
+	// Detailed counters and QPC scopes are separate from frame progress.
 	static bool Enabled()
+	{
+#if DX12_TIMING_BUILD
+		if (sBackgroundTimings.load(std::memory_order_relaxed))
+			return true;
+#endif
+		return DX12ProfilingHud::IsEnabled();
+	}
+
+	static bool FrameTelemetryEnabled()
 	{
 #if DX12_TIMING_BUILD
 		return true;
 #else
 		return DX12ProfilingHud::IsEnabled();
 #endif
+	}
+
+	static bool BackgroundTimings()
+	{
+		return DX12_TIMING_BUILD && sBackgroundTimings.load(std::memory_order_relaxed);
+	}
+
+	static void SetBackgroundTimings(bool enabled)
+	{
+		sBackgroundTimings.store(enabled, std::memory_order_relaxed);
 	}
 
 	struct Bucket
@@ -621,7 +640,7 @@ public:
 	// generated one in between.
 	static void FrameEnter(const char *api, void *swapChain)
 	{
-		if (!Enabled())
+		if (!FrameTelemetryEnabled())
 			return;
 		(void)api;
 		(void)swapChain;
@@ -642,12 +661,13 @@ public:
 		sCurrentFrameIntervalUs = previousEnter > 0 ? DeltaUs(previousEnter, now) : 0;
 		sCurrentOutsideUs = previousLeave > 0 ? DeltaUs(previousLeave, now) : 0;
 		InterlockedExchange64(&sCurrentPresentEnterQpc, now);
-		Count("Present.enter");
+		if (Enabled())
+			Count("Present.enter");
 	}
 
 	static void FrameLeave(const char *api, void *swapChain, HRESULT hr)
 	{
-		if (!Enabled())
+		if (!FrameTelemetryEnabled())
 			return;
 		const LONGLONG now = QpcNow();
 		const LONGLONG enter = InterlockedCompareExchange64(&sCurrentPresentEnterQpc, 0, 0);
@@ -669,18 +689,21 @@ public:
 		// the frame-wall maxima have to see the generated one too - but the
 		// record carries whether it counts as a frame, and the accumulator obeys
 		// it (see AccumulateWindow).
-		Count("Present.leave");
+		const bool timed = Enabled();
+		if (timed)
+			Count("Present.leave");
 		// The per-frame diagnostic plumbing is measured so the timeline's
 		// presentPerFrameCountersUs column reports something real: it used to
 		// look up a bucket nothing ever recorded, so it was always zero.
-		const LONGLONG plumbingStart = QpcNow();
+		const LONGLONG plumbingStart = timed ? QpcNow() : 0;
 		PushFrameRecord(record);
 		// Publish this thread's log lines before the writer drains the ring,
 		// so the frame's own lines precede its summary block in the file.
 		// Non-TIMING builds never queue lines, and Flush() only wakes the
 		// writer when something was actually published.
 		DX12DiagLog::Flush();
-		AddUs("Present.frame_counters", DeltaUs(plumbingStart, QpcNow()));
+		if (timed)
+			AddUs("Present.frame_counters", DeltaUs(plumbingStart, QpcNow()));
 	}
 
 	// --- writer-thread frame summaries --------------------------------------
@@ -941,6 +964,7 @@ private:
 	inline static volatile LONG sMergedFull = 0;
 	inline static thread_local ScopeStackEntry sScopeStack[kScopeStackDepth] = {};
 	inline static thread_local UINT sScopeDepth = 0;
+	inline static std::atomic<bool> sBackgroundTimings{false};
 	// Open RAII scopes on this thread. Separate from sScopeDepth because the
 	// two brackets nest through different mechanisms and both have to be zero
 	// for a sample to count as a root sample.
@@ -1296,6 +1320,7 @@ inline void DX12DiagLog::MakeTimePlain(char *buffer, size_t bufferSize)
 
 inline void DX12DiagLog::WriteFormatted(const char *func, const char *extra, bool flush)
 {
+	DX12McpMonitor::Log(func, extra ? extra : "", flush);
 	if (!sLog)
 		return;
 
@@ -1316,7 +1341,7 @@ inline void DX12DiagLog::WriteFormatted(const char *func, const char *extra, boo
 
 inline void DX12DiagLog::Text(const char *fmt, ...)
 {
-	if (!sLog)
+	if (!sLog && !DX12McpMonitor::WantsLog())
 		return;
 
 	va_list args;
@@ -1332,7 +1357,7 @@ inline void DX12DiagLog::Text(const char *fmt, ...)
 
 inline void DX12DiagLog::FieldsV(const char *func, const char *fmt, va_list args, bool flush)
 {
-	if (!sLog)
+	if (!sLog && !DX12McpMonitor::WantsLog())
 		return;
 
 	const char *safeFunc = func ? func : "Unknown";
@@ -1682,6 +1707,7 @@ inline DX12ProfilingWindow DX12DiagProf::BuildWindowReport(
 	w.droppedFrameSummaries = InterlockedExchange(&sFrameSummariesDropped, 0);
 
 	w.frameIntervalUs = sWindowFrameIntervalUs;
+	w.lastGameFrameIntervalUs = sWindowLastFrame.frameIntervalUs;
 	w.frameWallUs = sWindowFrameWallUs;
 	w.outsidePresentUs = sWindowOutsideUs;
 	w.presentWallUs = sWindowPresentWallUs;
@@ -2184,11 +2210,8 @@ inline UINT DX12DiagProf::BuildRankedRows(
 // ============================================================================
 // Public macro surface.
 //
-// Recording macros are present in every build. Each is guarded by
-// DX12DiagProf::Enabled(), which is a compile-time `true` in a TIMING build -
-// so there the branch folds away and the generated code is exactly what it
-// always was - and the HUD mode elsewhere, so a Release binary with the HUD off
-// pays one predicted-not-taken branch per site.
+// Detailed recording macros are present in every build. The HUD and explicit
+// TIMING background capture share the same sampling gate.
 //
 // Log macros stay TIMING-only: a non-TIMING build never formats a line and
 // never opens a file.
@@ -2197,13 +2220,15 @@ inline UINT DX12DiagProf::BuildRankedRows(
 #if DX12_TIMING_BUILD
 
 #define DX12_LOG(func, ...)             DX12DiagLog::Fields(func, __VA_ARGS__)
+#define DX12_LOG_DEBUG(func, ...)       do { if (DX12DiagLog::DebugEnabled()) DX12_LOG(func, __VA_ARGS__); } while (0)
 #define DX12_LOG_FLUSH(func, ...)       DX12DiagLog::FieldsFlush(func, __VA_ARGS__)
 #define DX12_LOG_TEXT(...)              DX12DiagLog::Text(__VA_ARGS__)
-#define DX12_LOG_EXECUTE_GAP()          DX12DiagLog::LogExecuteGap()
+#define DX12_LOG_EXECUTE_GAP()          do { if (DX12DiagLog::DebugEnabled()) DX12DiagLog::LogExecuteGap(); } while (0)
 
 #else
 
 #define DX12_LOG(func, ...)             do {} while (0)
+#define DX12_LOG_DEBUG(func, ...)       do {} while (0)
 #define DX12_LOG_FLUSH(func, ...)       do {} while (0)
 #define DX12_LOG_TEXT(...)              do {} while (0)
 #define DX12_LOG_EXECUTE_GAP()          do {} while (0)

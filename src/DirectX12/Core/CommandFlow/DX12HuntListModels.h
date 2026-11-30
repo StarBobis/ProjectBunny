@@ -33,7 +33,7 @@ bool DX12HuntShouldSkipDraw(
 	INT baseVertex);
 bool DX12HuntShouldSkipDispatch(ID3D12GraphicsCommandList *commandList);
 unsigned DX12HuntGetMode();
-void DX12HuntApplyConfiguration(std::optional<unsigned> configured);
+void DX12HuntApplyConfiguration(std::optional<unsigned> configured, int bufferHashLifetime = -1);
 bool DX12HuntIsEnabled();
 bool DX12HuntNeedsHotPath();
 void DX12HuntToggle();

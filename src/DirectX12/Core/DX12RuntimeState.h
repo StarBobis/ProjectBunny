@@ -3,6 +3,7 @@
 // Global DX12 runtime mode, module handle, and per-frame counter shards.
 // Split out of Core/DX12Diagnostics.h; include that umbrella header from existing code.
 #include "DX12CoreModels.h"
+#include "DX12StageGates.h"
 #include "FrameClock.h"
 
 enum class DX12RuntimeMode : LONG
@@ -18,6 +19,14 @@ public:
 	inline static std::atomic<LONG> presentCount{ 0 };
 	inline static std::atomic<LONG> frameWorkItems{ 0 };
 	inline static std::atomic<LONG> runtimeMode{ static_cast<LONG>(DX12RuntimeMode::Mod) };
+	// Selected at startup. Shader/IA observation remains available without a
+	// descriptor ledger or a loaded Mod runtime.
+	inline static std::atomic<bool> huntingHudOnly{false};
+
+	static bool IsHuntingHudOnly()
+	{
+		return huntingHudOnly.load(std::memory_order_relaxed);
+	}
 
 	// Per-frame draw/dispatch counters feed diagnostics logs only. Sharded by
 	// recording thread so the per-draw increment cannot ping-pong one cache
