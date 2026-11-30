@@ -72,12 +72,26 @@ public:
 		return *executor;
 	}
 
-	bool DispatchWithBindings(const DX12DispatchSlotMap &slots, UINT64 generation, const std::function<void()> &issue)
+	bool Dispatch(const DX12DispatchSlotMap &slots, UINT64 generation, const std::array<UINT, 3> &groups,
+		DX12NativeDispatch direct, bool explicitReplay)
 	{
+		const auto issue = [&](ID3D12CommandSignature *signature, ID3D12Resource *arguments) {
+			if (explicitReplay && DX12Mcp::Tracing.load(std::memory_order_relaxed))
+				DX12Mcp::Record(DX12Mcp::Operation::Dispatch, list, nullptr, nullptr, 0, 0, 0,
+					groups[0], groups[1], groups[2]);
+			if (signature)
+				list->ExecuteIndirect(signature, 1, arguments, 0, nullptr, 0);
+			else
+				direct(list, groups[0], groups[1], groups[2]);
+		};
+		if (slots.empty()) {
+			issue(nullptr, nullptr);
+			return true;
+		}
 		auto &session = executor ? executor->mComputeSession : compute;
 		if (!session)
 			session = std::make_unique<DX12CustomComputeSession>();
-		return DX12DispatchWithResourceBindings(Device(), list, slots, *session, generation, issue);
+		return DX12DispatchWithResourceBindings(Device(), list, slots, *session, generation, groups, issue);
 	}
 
 	UINT64 ResourceSize(const std::wstring &name, std::wstring_view iniNamespace) const
@@ -294,15 +308,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			const bool hasWork = groups[0] && groups[1] && groups[2];
 			if (hasWork)
 				OrderCallerUavs(list);
-			const auto issue = [&] {
-				if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
-					DX12Mcp::Record(DX12Mcp::Operation::Dispatch, list, nullptr, nullptr, 0, 0, 0,
-						groups[0], groups[1], groups[2]);
-				issueCommand(list, groups[0], groups[1], groups[2]);
-			};
-			if (callerResources.empty())
-				issue();
-			else if (!recording.DispatchWithBindings(callerResources, plan.generation, issue))
+			if (!recording.Dispatch(callerResources, plan.generation, groups, issueCommand, true))
 				break;
 			if (hasWork) {
 				pendingUavWrites = true;
@@ -358,9 +364,8 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			issueGame(nullptr);
 		} else {
 			const DX12BoundDispatch bound = [&](UINT gx, UINT gy, UINT gz) {
-				const auto issue = [&] { issueCommand(list, gx, gy, gz); };
-				if (!recording.DispatchWithBindings(callerResources, plan.generation, issue))
-					issue();
+				if (!recording.Dispatch(callerResources, plan.generation, {gx, gy, gz}, issueCommand, false))
+					issueCommand(list, gx, gy, gz);
 			};
 			issueGame(&bound);
 		}

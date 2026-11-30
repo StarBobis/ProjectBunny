@@ -63,9 +63,12 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	const Bunny::DX12CustomShaderElementSpec &spec, const DX12ComputeResources &resources,
 	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams, UINT64 generation = 0);
 
+// A null signature selects the original direct call. A non-null signature and
+// argument buffer issue the same groups with GPU-sourced root constants.
+using DX12DispatchIssuer = std::function<void(ID3D12CommandSignature *, ID3D12Resource *)>;
 bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12DispatchSlotMap &resources, DX12CustomComputeSession &session, UINT64 generation,
-	const std::function<void()> &issue);
+	const std::array<UINT, 3> &groups, const DX12DispatchIssuer &issue);
 
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session);

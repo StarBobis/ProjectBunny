@@ -146,7 +146,8 @@ public:
 		for (const auto &root : roots)
 			SetRoot(list, root, root.replacement);
 		for (const auto &patch : inlineConstants)
-			list->SetComputeRoot32BitConstants(patch.root, static_cast<UINT>(patch.replacement.size()), patch.replacement.data(), 0);
+			if (!patch.replacement.empty())
+				list->SetComputeRoot32BitConstants(patch.root, static_cast<UINT>(patch.replacement.size()), patch.replacement.data(), 0);
 		if (!heap)
 			return;
 		ID3D12DescriptorHeap *heaps[]{heap, state.samplerHeap};

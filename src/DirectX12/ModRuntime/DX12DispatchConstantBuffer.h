@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DX12CustomCompute.h"
+#include <vector>
 
 struct DX12ComputeBufferSource {
 	DX12ComputeBufferSnapshot view;
@@ -25,6 +26,28 @@ public:
 	D3D12_CONSTANT_BUFFER_VIEW_DESC descriptor{};
 	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_GENERIC_READ;
 	DX12ComputeBufferSource copy;
+};
+
+// Packed GPU constant blocks followed by the three dispatch dimensions.
+class DX12IndirectConstantDispatch {
+public:
+	bool Add(UINT root, UINT count, DX12ComputeBufferSource source);
+	bool Prepare(ID3D12Device *device, ID3D12RootSignature *root, const std::array<UINT, 3> &groups,
+		Microsoft::WRL::ComPtr<ID3D12Resource> &recordingScratch);
+	void RecordArguments(ID3D12GraphicsCommandList *list) const;
+	void RestoreScratch(ID3D12GraphicsCommandList *list) const;
+
+	struct Input {
+		UINT root, count;
+		DX12ComputeBufferSource source;
+	};
+	std::vector<Input> inputs;
+	Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
+	Microsoft::WRL::ComPtr<ID3D12Resource> arguments, upload;
+
+private:
+	UINT constantBytes = 0, maxPadding = 0;
+	UINT64 uploadOffset = 0;
 };
 
 // Called under gDX12ComputeBindingMutex when the configuration is replaced.

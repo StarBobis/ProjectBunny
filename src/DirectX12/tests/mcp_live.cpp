@@ -212,7 +212,7 @@ int main()
 	D3D12_DESCRIPTOR_RANGE1 ranges[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, volatileRange, 0},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, volatileRange, 1},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 2}};
-	D3D12_ROOT_PARAMETER1 parameters[5]{};
+	D3D12_ROOT_PARAMETER1 parameters[6]{};
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[2].DescriptorTable = {3, ranges};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -220,6 +220,8 @@ int main()
 	parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 	parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	parameters[4].Constants = {3, 0, 12};
+	parameters[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	parameters[5].Constants = {4, 0, 4};
 	D3D12_VERSIONED_ROOT_SIGNATURE_DESC computeRootDesc{};
 	computeRootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
 	computeRootDesc.Desc_1_1 = {static_cast<UINT>(std::size(parameters)), parameters};
@@ -238,9 +240,10 @@ int main()
 		"cbuffer Table:register(b1){uint4 tableMask:packoffset(c0);uint4 tableTail:packoffset(c15);};"
 		"cbuffer Static:register(b2){uint4 staticHead:packoffset(c0);uint4 staticTail:packoffset(c32);};"
 		"cbuffer Inline:register(b3){uint4 inlineHead:packoffset(c0);uint4 inlineTail:packoffset(c2);};"
+		"cbuffer Secondary:register(b4){uint4 secondMask;};"
 		"[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID) {"
 		" if(id.y) return; uint4 value=src.Load4(id.x*16)^rootMask^tableMask^rootTail^tableTail^staticHead^staticTail;"
-		" value ^= inlineHead ^ inlineTail ^ uint4(2,4,8,16);"
+		" value ^= inlineHead ^ inlineTail ^ secondMask ^ uint4(2,4,8,16);"
 		" if(tex.Load(int3(0,0,0)).x<0.5) value=0;"
 		" dst.Store4(id.x*16,value); }", "cs_5_0");
 	D3D12_INDIRECT_ARGUMENT_DESC indirectArgs[2]{};
@@ -428,6 +431,8 @@ int main()
 		list->SetComputeRootDescriptorTable(2, srvHeap->GetGPUDescriptorHandleForHeapStart());
 		list->SetComputeRootConstantBufferView(3, constants->GetGPUVirtualAddress() + 256);
 		const UINT head[]{3, 6, 12, 24}, tail[]{1, 2, 4, 8};
+		const UINT zeroMask[4]{};
+		list->SetComputeRoot32BitConstants(5, 4, zeroMask, 0);
 		list->SetComputeRoot32BitConstants(4, 4, tail, 8);
 		list->SetComputeRoot32BitConstants(4, 3, head, 4);
 		list->SetComputeRoot32BitConstants(4, 3, head + 1, 1);

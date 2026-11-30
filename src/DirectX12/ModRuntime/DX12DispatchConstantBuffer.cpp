@@ -1,4 +1,5 @@
 #include "DX12DispatchConstantBuffer.h"
+#include "DX12ImmutableUploadAllocator.h"
 #include <algorithm>
 #include <cstring>
 
@@ -43,6 +44,23 @@ bool ReadUploadBytes(ID3D12Resource *source, UINT64 offset, UINT bytes, void *de
 
 constexpr UINT maxInlineWords = D3D12_MAX_ROOT_COST;
 using InlineWords = std::array<UINT, maxInlineWords>;
+constexpr UINT dispatchBytes = sizeof(D3D12_DISPATCH_ARGUMENTS);
+constexpr UINT maxArgumentBytes = sizeof(InlineWords) + dispatchBytes;
+
+// The layout is fixed by the native root signature and the set of patched
+// roots, always ordered as declared. Keep only the most recently used layout.
+ComPtr<ID3D12RootSignature> cachedRoot;
+UINT64 cachedRootMask = 0;
+ComPtr<ID3D12CommandSignature> cachedSignature;
+DX12ImmutableUploadAllocator argumentUploads;
+
+D3D12_RESOURCE_BARRIER BufferTransition(ID3D12Resource *resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+{
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+	return barrier;
+}
+
 std::map<std::pair<ID3D12Device *, std::wstring>, InlineWords> inlineUploads;
 
 ComPtr<ID3D12Resource> CreatePaddedUpload(ID3D12Device *device, ID3D12Resource *source, UINT64 offset, UINT bytes)
@@ -79,6 +97,9 @@ void DX12ClearDispatchConstantBuffers()
 {
 	uploads.clear();
 	inlineUploads.clear();
+	cachedSignature.Reset();
+	cachedRoot.Reset();
+	argumentUploads.Reset();
 }
 
 bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &name,
@@ -168,4 +189,89 @@ void DX12DispatchConstantBuffer::RecordCopy(ID3D12GraphicsCommandList *list) con
 	after[0].Transition = {buffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, state};
 	after[1] = sourceBarrier;
 	list->ResourceBarrier(transition ? 2 : 1, after);
+}
+
+bool DX12IndirectConstantDispatch::Add(UINT root, UINT count, DX12ComputeBufferSource source)
+{
+	if (!count || root >= maxInlineWords || count > maxInlineWords - constantBytes / sizeof(UINT) || !source.view.resource)
+		return false;
+	const UINT blockBytes = count * sizeof(UINT);
+	auto &view = source.view;
+	view.byteWidth = (std::min)(view.byteWidth, UINT64{blockBytes});
+	const auto desc = view.resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !view.byteWidth ||
+		view.resourceOffset > desc.Width || view.byteWidth > desc.Width - view.resourceOffset)
+		return false;
+	constantBytes += blockBytes;
+	maxPadding = (std::max)(maxPadding, blockBytes - static_cast<UINT>(view.byteWidth));
+	inputs.push_back({root, count, std::move(source)});
+	return true;
+}
+
+bool DX12IndirectConstantDispatch::Prepare(ID3D12Device *device, ID3D12RootSignature *root,
+	const std::array<UINT, 3> &groups, ComPtr<ID3D12Resource> &recordingScratch)
+{
+	UINT64 mask = 0;
+	for (const auto &input : inputs)
+		mask |= UINT64{1} << input.root;
+	if (cachedRoot.Get() != root || cachedRootMask != mask || !cachedSignature) {
+		std::vector<D3D12_INDIRECT_ARGUMENT_DESC> layout(inputs.size() + 1);
+		for (size_t i = 0; i < inputs.size(); ++i) {
+			layout[i].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+			layout[i].Constant = {inputs[i].root, 0, inputs[i].count};
+		}
+		layout.back().Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+		const D3D12_COMMAND_SIGNATURE_DESC desc{constantBytes + dispatchBytes, static_cast<UINT>(layout.size()), layout.data()};
+		ComPtr<ID3D12CommandSignature> created;
+		if (FAILED(device->CreateCommandSignature(&desc, root, IID_PPV_ARGS(&created))))
+			return false;
+		cachedSignature = std::move(created);
+		cachedRoot = root;
+		cachedRootMask = mask;
+	}
+	signature = cachedSignature;
+	if (!recordingScratch) {
+		recordingScratch = CreateBuffer(device, maxArgumentBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+		if (!recordingScratch)
+			return false;
+	}
+	arguments = recordingScratch;
+	std::array<UINT, 3 + maxInlineWords> templateWords{groups[0], groups[1], groups[2]};
+	D3D12_GPU_VIRTUAL_ADDRESS address = 0;
+	if (!argumentUploads.Allocate(device, templateWords.data(), dispatchBytes + maxPadding, &upload, &address, sizeof(UINT)))
+		return false;
+	uploadOffset = address - upload->GetGPUVirtualAddress();
+	return true;
+}
+
+void DX12IndirectConstantDispatch::RecordArguments(ID3D12GraphicsCommandList *list) const
+{
+	UINT offset = 0;
+	for (const auto &input : inputs) {
+		const auto &view = input.source.view;
+		auto *source = view.resource.Get();
+		const bool transition = !(input.source.state & D3D12_RESOURCE_STATE_COPY_SOURCE);
+		auto barrier = BufferTransition(source, input.source.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		if (transition)
+			list->ResourceBarrier(1, &barrier);
+		list->CopyBufferRegion(arguments.Get(), offset, source, view.resourceOffset, view.byteWidth);
+		if (transition) {
+			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+			list->ResourceBarrier(1, &barrier);
+		}
+		const UINT blockBytes = input.count * sizeof(UINT);
+		if (view.byteWidth < blockBytes)
+			list->CopyBufferRegion(arguments.Get(), offset + view.byteWidth, upload.Get(), uploadOffset + dispatchBytes,
+				blockBytes - view.byteWidth);
+		offset += blockBytes;
+	}
+	list->CopyBufferRegion(arguments.Get(), constantBytes, upload.Get(), uploadOffset, dispatchBytes);
+	const auto barrier = BufferTransition(arguments.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+	list->ResourceBarrier(1, &barrier);
+}
+
+void DX12IndirectConstantDispatch::RestoreScratch(ID3D12GraphicsCommandList *list) const
+{
+	const auto barrier = BufferTransition(arguments.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
+	list->ResourceBarrier(1, &barrier);
 }

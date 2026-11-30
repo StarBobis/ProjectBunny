@@ -528,9 +528,29 @@ def run(client, target, work):
         check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-cb3=null\npost draw=from_caller"),
                        bytes(48), 1234)
         (work / marker).unlink()
-    # GPU copies have no CPU value while the command list is recorded.
-    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\nResourceCopy=copy ResourceMask\n"
-                                          "cs-cb3=ResourceCopy\npost draw=from_caller") + cb_resources, bytes(48), 1234)
+    gpu_inline = "ResourceCopy=copy ResourceMask\ncs-cb3=ResourceCopy"
+    check_dispatch(dispatch_rules.replace("handling=skip", gpu_inline) + cb_resources, inline_output(masks), 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\n" + gpu_inline + "\npost draw=from_caller")
+                   + cb_resources, inline_output(masks), 1234)
+    for groups in ("0,1,1", "1,0,1", "1,1,0"):
+        check_dispatch(dispatch_rules.replace("handling=skip", f"handling=skip\n{gpu_inline}\ndispatch={groups}")
+                       + cb_resources, bytes(48), 1234)
+    other = (13, 17, 19, 23)
+    (work / "dispatch-other.buf").write_bytes(struct.pack("<4I", *other))
+    other_resource = "\n[ResourceOther]\ntype=Buffer\nstride=4\nfilename=dispatch-other.buf\n"
+    combined = inline_output(tuple(a ^ b for a, b in zip(masks, other)))
+    for second in ("cs-cb4=ResourceOther", "ResourceSecond=copy ResourceOther\ncs-cb4=ResourceSecond"):
+        check_dispatch(dispatch_rules.replace("handling=skip", gpu_inline + "\n" + second)
+                       + cb_resources + other_resource, combined, 1234)
+    # Copy one resource ending partway through a 32-bit word. The same recording must place
+    # the following root's first word after the complete, zero-padded block.
+    (work / "dispatch-mask.buf").write_bytes(bytes.fromhex("aa bb cc dd ee ff"))
+    short_resources = cb_resources.replace("stride=4", "stride=1")
+    short_rules = gpu_inline.replace("ResourceCopy", "ResourceBytes")
+    check_dispatch(dispatch_rules.replace("handling=skip", short_rules + "\nResourceSecond=copy ResourceOther\ncs-cb4=ResourceSecond")
+                   + short_resources + other_resource + "\n[ResourceBytes]\ntype=Buffer\nstride=1\n",
+                   inline_output(tuple(a ^ b for a, b in zip((0xddccbbaa, 0xffee, 0, 0), other))), 1234)
+    (work / "dispatch-mask.buf").write_bytes(struct.pack("<4I", *masks))
     for slot in ("cs-cb0", "cs-cb1"):
         check_dispatch(dispatch_rules.replace("handling=skip", f"{slot}=ref ResourceMask") + cb_resources,
                        masked_output(masks), 1234)
@@ -565,6 +585,15 @@ def run(client, target, work):
     until(restored.is_file, bool)
     pair = restored.read_bytes()
     require(pair == inline_output(tuple(word ^ 1 for word in masks)) + expected, pair.hex())
+    restored.unlink()
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", gpu_inline + "\nResourceSecond=copy ResourceOther\ncs-cb4=ResourceSecond\ncs-cb1=null")
+                   + cb_resources + other_resource, encoding="utf-8")
+    call("reload")
+    (work / "dispatch-cbv-restore").touch()
+    until(restored.is_file, bool)
+    pair = restored.read_bytes()
+    require(pair == inline_output(tuple(a ^ b ^ 1 for a, b in zip(masks, other))) + expected, pair.hex())
     # A 256-byte GPU snapshot is already aligned for a table. Read the same
     # allocation through both t0 and b1. c15 is the final vector of the view.
     tail = (17, 19, 23, 29)
@@ -583,7 +612,9 @@ def run(client, target, work):
                    slot_resources.replace("filename=dispatch-input.buf", "data=01000000"), expected, 1234)
     # First write the mod UAV before a capture starts. Subsequent frames use
     # either its raw bytes or its first 16 bytes as constants, with c15 zero.
+    gpu_words = struct.unpack("<12I", replacement_input)
     for target_slot, output in (("cs-t0", replacement_input),
+                                ("cs-cb3", inline_output(tuple(a ^ b for a, b in zip(gpu_words[:4], gpu_words[8:])))),
                                 ("cs-cb0", masked_output(struct.unpack_from("<4I", replacement_input)))):
         user_file = f"root-pair-{target_slot}.ini"
         cfg.write_text(base_config.replace("[Constants]", "[Constants]\nglobal persist $primed=0") +

@@ -6448,11 +6448,13 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	D3D12_DESCRIPTOR_RANGE ranges[] = {
 		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
-	D3D12_ROOT_PARAMETER parameters[2]{};
+	D3D12_ROOT_PARAMETER parameters[3]{};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[0].DescriptorTable = {2, ranges};
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-	D3D12_ROOT_SIGNATURE_DESC rootDesc{2, parameters};
+	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	parameters[2].Constants = {1, 0, 1};
+	D3D12_ROOT_SIGNATURE_DESC rootDesc{3, parameters};
 	ComPtr<ID3DBlob> blob;
 	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
 	ComPtr<ID3D12RootSignature> root;
@@ -6460,7 +6462,9 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	constexpr char shader[] =
 		"StructuredBuffer<uint> src : register(t0); RWStructuredBuffer<uint> dst : register(u0);"
 		"cbuffer Params:register(b0) { uint bias; };"
-		"[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { if (all(id == 0)) dst[0] = src[0] + bias; }";
+		"cbuffer Inline:register(b1) { uint extra; };"
+		"[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {"
+		" if (extra ? all(id==uint3(1,2,3)) : all(id==0)) dst[0]=src[0]+bias+extra; }";
 	ComPtr<ID3DBlob> cs;
 	Check(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &cs, nullptr));
 	D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
@@ -6568,6 +6572,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 		recording.list->SetDescriptorHeaps(1, heaps);
 		recording.list->SetComputeRootDescriptorTable(0, gpu);
 		recording.list->SetComputeRootConstantBufferView(1, gameConstants->GetGPUVirtualAddress());
+		recording.list->SetComputeRoot32BitConstant(2, 0, 0);
 	};
 	bind();
 	std::vector<DX12CurrentComputeUavBinding> uavs, srvs, cbvs;
@@ -6806,6 +6811,34 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 		DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
 		captureOutput((21 + index) * sizeof(UINT));
 	}
+	// The producer, explicit replay, and host all execute on one list. Two
+	// reloads before submission must keep both argument records and sources alive.
+	for (UINT index = 0; index < 2; ++index) {
+		const UINT value = index ? 83 : 37;
+		{
+			std::ofstream data(dataPath, std::ios::binary);
+			data.write(reinterpret_cast<const char *>(&value), sizeof(value));
+			std::ofstream ini(iniPath);
+			ini << "[ShaderOverrideGPUConstants]\nhash=" << std::hex << shaderInfo.cs
+				<< "\nif thread_group_count_y==1\ncs-u0=ResourceProduced\ncs-cb0=ResourceSmall\n"
+				   "else if thread_group_count_y==2\nhandling=skip\nResourceCopy=copy ResourceProduced\n"
+				   "cs-cb1=ResourceCopy\ndispatch=2,3,4\nelse\ncs-cb1=ResourceProduced\n"
+				   "if thread_group_count_y==4\ncs-u0=ResourceProduced\nendif\nendif\n"
+				   "[ResourceProduced]\ntype=RWStructuredBuffer\nstride=4\narray=64\n"
+				   "[ResourceSmall]\ntype=Buffer\nfilename=" << dataPath.filename().string() << '\n';
+		}
+		Require(DX12ModRuntimeLoad(iniPath.c_str()), "reload GPU inline constant producer");
+		DX12ModRefreshRuntimeStateAfterReload();
+		bind();
+		DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
+		DX12WrapperRuntimeUtils::Dispatch(native, 1, 2, 1, dispatch);
+		captureOutput((24 + 2 * index) * sizeof(UINT));
+		DX12WrapperRuntimeUtils::Dispatch(native, 2, 3, 4, dispatch);
+		captureOutput((25 + 2 * index) * sizeof(UINT));
+		DX12WrapperRuntimeUtils::Dispatch(native, 2, 4, 4, dispatch);
+		DX12WrapperRuntimeUtils::Dispatch(native, 2, 3, 4, dispatch);
+		captureOutput((28 + index) * sizeof(UINT));
+	}
 	std::ofstream(iniPath) << "[Constants]\nglobal $done=1\n";
 	Require(DX12ModRuntimeLoad(iniPath.c_str()), "drop both constant cache entries before submit");
 	DX12ModRefreshRuntimeStateAfterReload();
@@ -6818,9 +6851,11 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	queue->ExecuteCommandLists(1, batch);
 	Drain(device, queue.Get());
 	void *mapped = nullptr;
-	D3D12_RANGE reads{0, 24 * sizeof(UINT)};
+	D3D12_RANGE reads{0, 30 * sizeof(UINT)};
 	Check(readback->Map(0, &reads, &mapped));
 	const auto *values = static_cast<const UINT*>(mapped);
+	const bool indirectWrites = values[24] == 59 && values[25] == 59 && values[26] == 105 && values[27] == 105;
+	const bool sameUavWrites = values[28] == 70 && values[29] == 116;
 	const bool constantWrites = values[21] == 48 && values[22] == 94 && values[23] == 11;
 	const bool slotWrites = values[17] == 77 && values[18] == 77 && values[19] == 11 && values[20] == 11;
 	const bool customWrites = values[10] == values[7] + 2 && values[11] == 10 && values[12] == 11 &&
@@ -6830,6 +6865,8 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	D3D12_RANGE noWrites{};
 	readback->Unmap(0, &noWrites);
 	std::filesystem::remove(dataPath);
+	Require(indirectWrites, "GPU-produced inline constants retain their groups, root signature and bytes across F10");
+	Require(sameUavWrites, "the dispatch reads its inline constants before writing the same UAV");
 	Require(constantWrites, "recorded constant bindings survive F10 before submission and restore the game address");
 	Require(slotWrites, "scripted SRV and UAV target mod buffers and recover the original game table");
 	Require(customWrites, "independent pre/post shader writes and restored game PSO, heap and UAV");

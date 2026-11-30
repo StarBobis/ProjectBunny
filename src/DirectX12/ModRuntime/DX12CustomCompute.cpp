@@ -40,6 +40,7 @@ public:
 	using Key = std::pair<UINT64, std::wstring>;
 	std::map<Key, std::shared_ptr<DX12RecordingComputeBuffer>> buffers;
 	std::map<Key, std::shared_ptr<DX12RecordingComputeTexture>> textures;
+	Microsoft::WRL::ComPtr<ID3D12Resource> indirectArguments;
 };
 
 namespace {
@@ -1195,12 +1196,12 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 
 bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12DispatchSlotMap &resources, DX12CustomComputeSession &session, UINT64 generation,
-	const std::function<void()> &issue)
+	const std::array<UINT, 3> &groups, const DX12DispatchIssuer &issue)
 {
 	list = FindBufferCopyList(list);
 	if (!device || !list)
 		return false;
-	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 	DX12ComputeDescriptorTables tables;
 	if (!state || !tables.Prepare(device, *state, resources, generation))
 		return false;
@@ -1212,14 +1213,24 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	std::vector<ComputeBinding> views(tables.patches.size());
 	ComputeUses working;
 	std::vector<DX12DispatchConstantBuffer> constants;
+	DX12IndirectConstantDispatch indirect;
 	for (auto &patch : tables.inlineConstants) {
 		const auto &name = resources.at({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, patch.slot}).name;
 		if (!_wcsicmp(name.c_str(), L"null"))
 			continue;
 		DX12ComputeBufferSource source;
-		if (!ResolveComputeBufferSource(device, name, recording.get(), session, source) ||
-			!DX12ReadDispatchInlineConstants(device, name, source, patch.replacement.data(), static_cast<UINT>(patch.replacement.size())))
+		if (!ResolveComputeBufferSource(device, name, recording.get(), session, source))
 			return false;
+		const UINT count = static_cast<UINT>(patch.replacement.size());
+		if (source.residentUpload || source.view.immutableUpload) {
+			if (!DX12ReadDispatchInlineConstants(device, name, source, patch.replacement.data(), count))
+				return false;
+		} else {
+			source.view.resource = DX12WrapperRuntimeUtils::UnwrapResource(source.view.resource.Get());
+			if (!indirect.Add(patch.root, count, std::move(source)))
+				return false;
+			patch.replacement.clear();
+		}
 	}
 	const auto prepareConstant = [&](const DX12ComputeResourceRef &reference, bool fullWindow, bool staticData, ResolvedBinding &slot,
 		D3D12_CONSTANT_BUFFER_VIEW_DESC &descriptor) {
@@ -1304,6 +1315,12 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 			return false;
 		root.replacement = slot.resource->GetGPUVirtualAddress() + slot.firstElement * 4;
 	}
+	if (!indirect.inputs.empty()) {
+		auto *storage = RecordingResources(list);
+		auto *root = DX12WrapperRuntimeUtils::UnwrapRootSignature(state->computeRootSignature);
+		if (!storage || !indirect.Prepare(device, root, groups, storage->indirectArguments))
+			return false;
+	}
 	bindingLock.unlock();
 	if (!tables.CopyTables(device, list))
 		return false;
@@ -1312,6 +1329,17 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 		const auto input = working.find(constant.copy.view.resource.Get());
 		if (input != working.end() && input->second.write)
 			return false;
+	}
+	if (indirect.signature) {
+		// Copies finish and sources regain their initial states before any UAV
+		// work. The shader may therefore write the same source in this dispatch.
+		for (const auto &input : indirect.inputs)
+			DX12RetainRecordedPipelineObject(list, state, input.source.view.resource.Get());
+		DX12RetainRecordedPipelineObject(list, state, indirect.arguments.Get());
+		DX12RetainRecordedPipelineObject(list, state, indirect.upload.Get());
+		DX12RetainRecordedPipelineObject(list, state, indirect.signature.Get());
+		DX12RetainRecordedPipelineObject(list, state, state->computeRootSignature);
+		indirect.RecordArguments(list);
 	}
 	for (const auto &constant : constants) {
 		constant.RecordCopy(list);
@@ -1341,7 +1369,9 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	for (const auto &slot : resolved)
 		Retain(list, session, slot.resource.Get());
 	tables.Bind(list, *state);
-	issue();
+	issue(indirect.signature.Get(), indirect.arguments.Get());
+	if (indirect.signature)
+		indirect.RestoreScratch(list);
 	if (!after.empty())
 		list->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
 	tables.Restore(list, *state);
