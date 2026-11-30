@@ -11,6 +11,7 @@
 //  HackerContext <- ID3D11DeviceContext1 <- ID3D11DeviceContext <- ID3D11DeviceChild <- IUnknown
 
 #include <algorithm>
+#include "../common/GraphicsShaderStages.h"
 
 #include "Hunting.h"
 
@@ -1099,20 +1100,16 @@ void HackerContext::BeforeDraw(DrawContext &data)
 
 	// Override settings?
 	if (!G->mShaderOverrideMap.empty()) {
-		const auto process = [&](unsigned stage, uint64_t hash, ShaderOverrideMiss& miss) {
-			if (auto* rule = FindDrawShaderOverride(hash, miss)) {
-				data.post_commands[stage] = &rule->post_command_list;
-				ProcessShaderOverride(rule, stage == 4, &data);
-			}
-		};
-		process(0, mCurrentVertexShader, vertex_override_miss);
-		if (mCurrentHullShader)
-			process(1, mCurrentHullShader, hull_override_miss);
-		if (mCurrentDomainShader)
-			process(2, mCurrentDomainShader, domain_override_miss);
-		if (mCurrentGeometryShader)
-			process(3, mCurrentGeometryShader, geometry_override_miss);
-		process(4, mCurrentPixelShader, pixel_override_miss);
+		ShaderOverrideMiss *const misses[] = { &vertex_override_miss, &hull_override_miss,
+			&domain_override_miss, &geometry_override_miss, &pixel_override_miss };
+		migoto::VisitDrawShaderHashes(mCurrentVertexShader, mCurrentHullShader, mCurrentDomainShader,
+			mCurrentGeometryShader, mCurrentPixelShader, [&](migoto::GraphicsShaderStage stage, uint64_t hash) {
+				const auto slot = static_cast<unsigned>(stage);
+				if (auto* rule = FindDrawShaderOverride(hash, *misses[slot])) {
+					data.post_commands[slot] = &rule->post_command_list;
+					ProcessShaderOverride(rule, stage == migoto::GraphicsShaderStage::Pixel, &data);
+				}
+			});
 	}
 
 	// Replacement-mode pass for configured slots that have no

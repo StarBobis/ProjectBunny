@@ -4046,7 +4046,6 @@ void DX12ModRecordComputePipelineState(
 	const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc);
 
 
-std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(ID3D12PipelineState *pipelineState);
 
 
 

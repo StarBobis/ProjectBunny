@@ -110,17 +110,6 @@ static bool ShaderIsDXIL(const ShaderRecord &record)
 	return ShaderHasChunk(record.bytecode, dx12_shader_parse::MakeFourCC('D', 'X', 'I', 'L'));
 }
 
-static uint64_t Fnv1a64(const void *data, size_t size)
-{
-	const uint8_t *bytes = static_cast<const uint8_t*>(data);
-	uint64_t hash = 14695981039346656037ull;
-	for (size_t i = 0; i < size; ++i) {
-		hash ^= bytes[i];
-		hash *= 1099511628211ull;
-	}
-	return hash;
-}
-
 static std::string MakeShaderKey(const char *stage, uint64_t hash)
 {
 	char key[64];
@@ -130,18 +119,7 @@ static std::string MakeShaderKey(const char *stage, uint64_t hash)
 
 static void RecordPsoShaderSummaryLocked(const DX12PsoShaderInfo &info)
 {
-	DX12PsoShaderSummary summary;
-	summary.psoIndex = info.psoIndex;
-	summary.hasVS = info.hasVS;
-	summary.hasPS = info.hasPS;
-	summary.hasCS = info.hasCS;
-	summary.vs = info.vs;
-	summary.ps = info.ps;
-	summary.cs = info.cs;
-	summary.vsModel = info.vsModel;
-	summary.psModel = info.psModel;
-	summary.csModel = info.csModel;
-	gPsoShaderSummaryByIndex[info.psoIndex] = summary;
+	gPsoShaderSummaryByIndex[info.psoIndex] = info;
 }
 
 static UINT AlignInputElementOffset(UINT offset, DXGI_FORMAT format)
@@ -213,31 +191,46 @@ static bool GetShaderFixesDirectory(wchar_t *path, size_t pathCount)
 
 static void RecordShaderLocked(
 	const D3D12_SHADER_BYTECODE &bytecode, const char *stage,
-	UINT64 psoIndex, PsoRecord &pso, DX12PsoShaderInfo *info)
+	UINT64 psoIndex, PsoRecord &pso, DX12PsoShaderInfo &info,
+	std::shared_ptr<DX12TessellationAndGeometryShaders> *extra = nullptr)
 {
 	if (!bytecode.pShaderBytecode || bytecode.BytecodeLength == 0)
 		return;
 
-	uint64_t hash = Fnv1a64(bytecode.pShaderBytecode, bytecode.BytecodeLength);
+	const uint64_t hash = DX12ModHashShaderBytecode(bytecode.pShaderBytecode, bytecode.BytecodeLength);
 	std::string key = MakeShaderKey(stage, hash);
 	pso.shaders.push_back(key);
-	if (info) {
-		std::string shaderModel;
-		GetShaderModel(bytecode, &shaderModel);
-		if (!strcmp(stage, "vs")) {
-			info->hasVS = true;
-			info->vs = hash;
-			info->vsModel = shaderModel;
-		} else if (!strcmp(stage, "ps")) {
-			info->hasPS = true;
-			info->ps = hash;
-			info->psModel = shaderModel;
-		} else if (!strcmp(stage, "cs")) {
-			info->hasCS = true;
-			info->cs = hash;
-			info->csModel = shaderModel;
+	std::string *model = nullptr;
+	if (!strcmp(stage, "vs")) {
+		info.hasVS = true;
+		info.vs = hash;
+		model = &info.vsModel;
+	} else if (!strcmp(stage, "ps")) {
+		info.hasPS = true;
+		info.ps = hash;
+		model = &info.psModel;
+	} else if (!strcmp(stage, "cs")) {
+		info.hasCS = true;
+		info.cs = hash;
+		model = &info.csModel;
+	} else if (extra) {
+		DX12ShaderIdentity DX12TessellationAndGeometryShaders::*member = nullptr;
+		if (!strcmp(stage, "hs"))
+			member = &DX12TessellationAndGeometryShaders::hull;
+		else if (!strcmp(stage, "ds"))
+			member = &DX12TessellationAndGeometryShaders::domain;
+		else if (!strcmp(stage, "gs"))
+			member = &DX12TessellationAndGeometryShaders::geometry;
+		if (member) {
+			if (!*extra)
+				*extra = std::make_shared<DX12TessellationAndGeometryShaders>();
+			auto &entry = (**extra).*member;
+			entry.hash = hash;
+			model = &entry.model;
 		}
 	}
+	if (model)
+		GetShaderModel(bytecode, model);
 
 	auto it = gShaders.find(key);
 	if (it == gShaders.end()) {
@@ -1147,15 +1140,17 @@ bool DX12RecordGraphicsPipelineState(
 	UINT64 psoIndex = ++gPsoSerial;
 	PsoRecord pso;
 	DX12PsoShaderInfo info = {};
+	std::shared_ptr<DX12TessellationAndGeometryShaders> extra;
 	info.psoIndex = psoIndex;
 	pso.kind = "graphics";
 	pso.index = psoIndex;
 	DX12RecordPsoRootSignature(psoIndex, pso.kind.c_str(), pipelineState, desc->pRootSignature);
-	RecordShaderLocked(desc->VS, "vs", psoIndex, pso, &info);
-	RecordShaderLocked(desc->PS, "ps", psoIndex, pso, &info);
-	RecordShaderLocked(desc->DS, "ds", psoIndex, pso, nullptr);
-	RecordShaderLocked(desc->HS, "hs", psoIndex, pso, nullptr);
-	RecordShaderLocked(desc->GS, "gs", psoIndex, pso, nullptr);
+	RecordShaderLocked(desc->VS, "vs", psoIndex, pso, info);
+	RecordShaderLocked(desc->PS, "ps", psoIndex, pso, info);
+	RecordShaderLocked(desc->DS, "ds", psoIndex, pso, info, &extra);
+	RecordShaderLocked(desc->HS, "hs", psoIndex, pso, info, &extra);
+	RecordShaderLocked(desc->GS, "gs", psoIndex, pso, info, &extra);
+	info.extraGraphics = std::move(extra);
 	RecordPsoInputLayoutLocked(psoIndex, desc->InputLayout);
 	const size_t shadersInPso = pso.shaders.size();
 	gPsos.push_back(std::move(pso));
@@ -1195,7 +1190,7 @@ bool DX12RecordComputePipelineState(
 	pso.kind = "compute";
 	pso.index = psoIndex;
 	DX12RecordPsoRootSignature(psoIndex, pso.kind.c_str(), pipelineState, desc->pRootSignature);
-	RecordShaderLocked(desc->CS, "cs", psoIndex, pso, &info);
+	RecordShaderLocked(desc->CS, "cs", psoIndex, pso, info);
 	gPsos.push_back(std::move(pso));
 	RecordPsoShaderSummaryLocked(info);
 	const bool tracked = DX12TrackPipelineLifetimeLocked(pipelineState, psoIndex);
@@ -1232,6 +1227,7 @@ void DX12RecordPipelineStateStream(
 	UINT64 psoIndex = ++gPsoSerial;
 	PsoRecord pso;
 	DX12PsoShaderInfo info = {};
+	std::shared_ptr<DX12TessellationAndGeometryShaders> extra;
 	info.psoIndex = psoIndex;
 	pso.kind = "stream";
 	pso.index = psoIndex;
@@ -1255,7 +1251,7 @@ void DX12RecordPipelineStateStream(
 		if (stage) {
 			const D3D12_SHADER_BYTECODE *bytecode =
 				reinterpret_cast<const D3D12_SHADER_BYTECODE*>(stream + payloadOffset);
-			RecordShaderLocked(*bytecode, stage, psoIndex, pso, &info);
+			RecordShaderLocked(*bytecode, stage, psoIndex, pso, info, &extra);
 		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) {
 			rootSignature = *reinterpret_cast<ID3D12RootSignature *const*>(stream + payloadOffset);
 		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) {
@@ -1266,6 +1262,7 @@ void DX12RecordPipelineStateStream(
 		offset = item.next;
 	}
 
+	info.extraGraphics = std::move(extra);
 	shadersInPso = pso.shaders.size();
 	DX12RecordPsoRootSignature(psoIndex, pso.kind.c_str(), pipelineState, rootSignature);
 	if (hasInputLayout)
@@ -1365,17 +1362,6 @@ bool DX12GetPsoInputLayout(UINT64 psoIndex, DX12PsoInputLayoutInfo *layout)
 }
 
 
-static bool ShaderInfoContainsHash(const DX12PsoShaderInfo &info, const ShaderRecord &shader)
-{
-	if (info.hasVS && shader.stage == "vs" && shader.hash == info.vs)
-		return true;
-	if (info.hasPS && shader.stage == "ps" && shader.hash == info.ps)
-		return true;
-	if (info.hasCS && shader.stage == "cs" && shader.hash == info.cs)
-		return true;
-	return false;
-}
-
 static void SnapshotShadersAndPsos(std::vector<ShaderRecord> *shaders, std::vector<PsoRecord> *psos)
 {
 	if (!shaders || !psos)
@@ -1401,8 +1387,14 @@ static void SnapshotFrameShadersAndPsos(
 	psos->clear();
 	std::unordered_set<UINT64> framePsoIndexes;
 	std::unordered_set<std::string> shaderKeys;
-	for (const DX12PsoShaderInfo &info : frameInfos)
+	for (const auto &info : frameInfos) {
 		framePsoIndexes.insert(info.psoIndex);
+		info.VisitGraphics([&](const char *stage, UINT64 hash, const std::string &) {
+			shaderKeys.insert(MakeShaderKey(stage, hash));
+		});
+		if (info.hasCS)
+			shaderKeys.insert(MakeShaderKey("cs", info.cs));
+	}
 
 	AcquireSRWLockShared(&gDumpLock);
 	for (const PsoRecord &pso : gPsos) {
@@ -1420,14 +1412,6 @@ static void SnapshotFrameShadersAndPsos(
 			shaders->push_back(it->second);
 	}
 
-	for (const DX12PsoShaderInfo &info : frameInfos) {
-		for (const auto &item : gShaders) {
-			if (!ShaderInfoContainsHash(info, item.second))
-				continue;
-			if (shaderKeys.insert(item.first).second)
-				shaders->push_back(item.second);
-		}
-	}
 	ReleaseSRWLockShared(&gDumpLock);
 }
 

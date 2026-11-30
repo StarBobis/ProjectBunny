@@ -639,6 +639,58 @@ void test_concurrent_cache(BindingDevice& device, BindingCacheScope& cache, ID3D
     check(good.load(), "concurrent real CreateShader publishes complete same/different hash cache snapshots");
 }
 
+class TraceDrawStage final : public CommandListCommand {
+    std::wstring &trace;
+    wchar_t marker;
+    const bool *unbind_geometry;
+public:
+    TraceDrawStage(std::wstring &trace, wchar_t marker, const bool *unbind_geometry = nullptr)
+        : trace(trace), marker(marker), unbind_geometry(unbind_geometry) {}
+    void run(CommandListState *state) override
+    {
+        trace += marker;
+        state->call_info->skip = true;
+        if (unbind_geometry && *unbind_geometry)
+            state->mHackerContext->GSSetShader(nullptr, nullptr, 0);
+    }
+};
+
+void audit_stage_binding(BindingDevice& device, wchar_t stage, ID3D11DeviceChild* expected, bool rebind);
+
+void test_draw_stage_order(BindingDevice &device, const std::vector<UINT64> &hashes)
+{
+    std::wstring trace;
+    bool unbind_geometry = false;
+    std::vector<std::unique_ptr<BindingFilterScope>> scopes;
+    for (size_t i = 0; i < hashes.size(); ++i) {
+        const auto &spec = stage_specs[i];
+        const UINT64 hash = hashes[i];
+        scopes.push_back(std::make_unique<BindingFilterScope>(hash));
+        auto &rule = G->mShaderOverrideMap[hash];
+        rule.command_list.commands.push_back(std::make_shared<TraceDrawStage>(
+            trace, spec.stage, spec.stage == L'h' ? &unbind_geometry : nullptr));
+        rule.post_command_list.commands.push_back(std::make_shared<TraceDrawStage>(trace, towupper(spec.stage)));
+    }
+    const bool saved_fix = G->fix_enabled;
+    G->fix_enabled = true;
+    for (size_t i = 0; i < hashes.size(); ++i) {
+        audit_stage_binding(device, stage_specs[i].stage, device.shaders[i].Get(), true);
+        check(device.wrapper->current_hash(stage_specs[i].stage) == hashes[i], "override installed before binding the registered shader");
+    }
+    device.wrapper->Draw(3, 0);
+    const auto full = trace;
+    trace.clear();
+    unbind_geometry = true;
+    device.wrapper->Draw(3, 0);
+    for (size_t i = 0; i < hashes.size(); ++i)
+        if (stage_specs[i].stage == L'g')
+            audit_stage_binding(device, L'g', device.shaders[i].Get(), true);
+    G->fix_enabled = saved_fix;
+    std::fprintf(stderr, "DX11 draw override order: %ls, after GS unbind: %ls\n", full.c_str(), trace.c_str());
+    check(full == L"vhdgpVHDGP", "actual DX11 draw runs all five graphics overrides in pre and post order");
+    check(trace == L"vhdpVHDP", "a hull pre-command unbinds geometry before its override lookup");
+}
+
 void run_shader_bindings_regression()
 {
     BindingEnvironment environment;
@@ -672,6 +724,7 @@ void run_shader_bindings_regression()
         test_stage_members(device, spec.stage);
         test_plain_shader_filter(device, spec.stage, hash);
     }
+    test_draw_stage_order(device, hashes);
     test_parser_failures(code[0].Get());
     test_dynamic_and_missing(device, hashes[0]);
     test_failed_cache_and_api(device, cache);

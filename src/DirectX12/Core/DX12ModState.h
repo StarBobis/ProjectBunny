@@ -193,7 +193,8 @@ void DX12ModRecordGraphicsPipelineState(
 void DX12ModRecordComputePipelineState(
 	ID3D12Device *device, ID3D12PipelineState *pipelineState,
 	const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc);
-std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(ID3D12PipelineState *pipelineState);
+std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
+	ID3D12PipelineState *pipelineState, bool *retryBinding = nullptr);
 #include "ModState/DX12PreSkinDispatchOverride.h"
 bool DX12ModGetCachedPreSkinProbeResult(
 	ID3D12GraphicsCommandList *commandList,

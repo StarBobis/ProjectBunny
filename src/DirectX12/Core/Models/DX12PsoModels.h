@@ -4,6 +4,7 @@
 // Split out of Core/DX12CoreModels.h; include that umbrella header from existing code.
 #include "../DX12Platform.h"
 #include "DX12PipelineLifetime.h"
+#include "../../../common/GraphicsShaderStages.h"
 
 class DX12PsoInputElementInfo
 {
@@ -26,6 +27,17 @@ public:
 	std::vector<DX12PsoInputElementInfo> elements;
 };
 
+struct DX12ShaderIdentity {
+	UINT64 hash = 0;
+	std::string model;
+};
+
+struct DX12TessellationAndGeometryShaders {
+	DX12ShaderIdentity hull;
+	DX12ShaderIdentity domain;
+	DX12ShaderIdentity geometry;
+};
+
 class DX12PsoShaderInfo
 {
 public:
@@ -39,23 +51,27 @@ public:
 	std::string vsModel;
 	std::string psModel;
 	std::string csModel;
+	std::shared_ptr<const DX12TessellationAndGeometryShaders> extraGraphics;
+
+	template<class Visit>
+	void VisitGraphics(Visit &&visit) const
+	{
+		using Stage = migoto::GraphicsShaderStage;
+		const auto *extra = extraGraphics.get();
+		migoto::VisitDrawShaderHashes(vs, extra ? extra->hull.hash : 0, extra ? extra->domain.hash : 0,
+			extra ? extra->geometry.hash : 0, ps, [&](Stage stage, UINT64 hash) {
+				switch (stage) {
+				case Stage::Vertex: if (hasVS) visit("vs", hash, vsModel); break;
+				case Stage::Hull: visit("hs", hash, extra->hull.model); break;
+				case Stage::Domain: visit("ds", hash, extra->domain.model); break;
+				case Stage::Geometry: visit("gs", hash, extra->geometry.model); break;
+				case Stage::Pixel: if (hasPS) visit("ps", hash, psModel); break;
+				}
+			});
+	}
 };
 
-class DX12PsoShaderSummary
-{
-public:
-	UINT64 psoIndex = 0;
-	bool hasVS = false;
-	bool hasPS = false;
-	bool hasCS = false;
-	UINT64 vs = 0;
-	UINT64 ps = 0;
-	UINT64 cs = 0;
-	std::string vsModel;
-	std::string psModel;
-	std::string csModel;
-};
-
+using DX12PsoShaderSummary = DX12PsoShaderInfo;
 
 class DX12RootDescriptorRangeSummary
 {

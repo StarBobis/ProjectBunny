@@ -3442,6 +3442,9 @@ struct AuditGraphicsStream {
 	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE> vs;
 	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> targets;
 	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC> input;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, D3D12_SHADER_BYTECODE> hs;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, D3D12_SHADER_BYTECODE> ds;
+	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE> gs;
 	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1> depth;
 	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> root;
 	AuditStreamField<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> raster;
@@ -3492,6 +3495,9 @@ ComPtr<ID3D12PipelineState> CreateLayoutPipeline(ID3D12Device *device, ID3D12Dev
 	stream.topology.value = desc.PrimitiveTopologyType;
 	stream.vs.value = desc.VS;
 	stream.ps.value = desc.PS;
+	stream.hs.value = desc.HS;
+	stream.ds.value = desc.DS;
+	stream.gs.value = desc.GS;
 	stream.raster.value = desc.RasterizerState;
 	stream.targets.value.NumRenderTargets = 1;
 	stream.targets.value.RTFormats[0] = desc.RTVFormats[0];
@@ -3535,6 +3541,67 @@ ComPtr<ID3D12PipelineState> CreateLayoutPipeline(ID3D12Device *device, ID3D12Dev
 	Require(stream.root.value == root.Get(), "the device and library preserve caller-owned stream memory");
 	return pipeline;
 }
+
+struct AuditTessellationShader {
+	const char *stage;
+	ComPtr<ID3DBlob> original, replacement;
+	UINT64 hash = 0;
+	std::filesystem::path file;
+
+	void Compile(const std::filesystem::path &directory)
+	{
+		static constexpr char source[] = R"(
+			struct Vertex { float4 p : SV_Position; float4 color : COLOR; };
+			struct Factors { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+			Factors factors(InputPatch<Vertex,3> patch) {
+				Factors f; f.edges[0] = f.edges[1] = f.edges[2] = f.inside = 1; return f;
+			}
+			[domain("tri")] [partitioning("integer")] [outputtopology("triangle_cw")]
+			[outputcontrolpoints(3)] [patchconstantfunc("factors")]
+			Vertex hs(InputPatch<Vertex,3> patch, uint i : SV_OutputControlPointID) {
+				Vertex v = patch[i]; v.color.g += FIX; return v;
+			}
+			[domain("tri")]
+			Vertex ds(Factors f, float3 w : SV_DomainLocation, const OutputPatch<Vertex,3> patch) {
+				Vertex v; v.p = w.x*patch[0].p + w.y*patch[1].p + w.z*patch[2].p;
+				v.color = patch[0].color; v.color.b += FIX; return v;
+			}
+			[maxvertexcount(3)]
+			void gs(triangle Vertex vertices[3], inout TriangleStream<Vertex> stream) {
+				[unroll] for (uint i = 0; i < 3; ++i) {
+					Vertex v = vertices[i]; v.color.a -= 0.5*FIX; stream.Append(v);
+				}
+			})";
+		const auto profile = std::string(stage) + "_5_0";
+		const auto compile = [&](const char *fix) {
+			const D3D_SHADER_MACRO macros[]{{"FIX", fix}, {}};
+			ComPtr<ID3DBlob> code, errors;
+			const auto hr = D3DCompile(source, sizeof(source)-1, nullptr, macros, nullptr, stage, profile.c_str(),
+				0, 0, &code, &errors);
+			if (FAILED(hr) && errors)
+				fprintf(stderr, "%s\n", static_cast<const char *>(errors->GetBufferPointer()));
+			Check(hr);
+			return code;
+		};
+		original = compile("0");
+		replacement = compile("1");
+		hash = DX12ModHashShaderBytecode(original->GetBufferPointer(), original->GetBufferSize());
+		wchar_t filename[40];
+		swprintf_s(filename, L"%016llx-%S.bin", static_cast<unsigned long long>(hash), stage);
+		file = directory / filename;
+	}
+
+	void Write(ID3DBlob *blob) const
+	{
+		if (!blob) {
+			std::filesystem::remove(file);
+			return;
+		}
+		std::ofstream output(file, std::ios::binary);
+		output.write(static_cast<const char *>(blob->GetBufferPointer()), blob->GetBufferSize());
+		Require(output.good(), "write tessellation or geometry shader binary");
+	}
+};
 
 void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath = LayoutPipelinePath::Traditional)
 {
@@ -3619,7 +3686,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 27;
+	constexpr UINT width = 40;
 	tex.Width = width;
 	tex.Height = tex.DepthOrArraySize = tex.MipLevels = tex.SampleDesc.Count = 1;
 	tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -3772,6 +3839,77 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	list->SetPipelineState(createdWithFixes.Get());
 	draw(18, 0, 0);
 	nativeDraw(19);
+
+	std::array<AuditTessellationShader, 3> stages{{{"hs"}, {"ds"}, {"gs"}}};
+	for (auto &stage : stages)
+		stage.Compile(fixes);
+	auto patchDesc = desc;
+	patchDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+	patchDesc.HS = {stages[0].original->GetBufferPointer(), stages[0].original->GetBufferSize()};
+	patchDesc.DS = {stages[1].original->GetBufferPointer(), stages[1].original->GetBufferSize()};
+	patchDesc.GS = {stages[2].original->GetBufferPointer(), stages[2].original->GetBufferSize()};
+	auto patch = CreateLayoutPipeline(device, wrapped.Get(), patchDesc, pipelinePath, features);
+	DX12PsoShaderSummary summary{};
+	const auto patchIndex = DX12GetPipelineIndex(DX12WrapperRuntimeUtils::UnwrapPipelineState(patch.Get()));
+	Require(DX12GetPsoShaderSummary(patchIndex, &summary), "published game pipeline stage summary");
+	std::vector<std::pair<UINT64, std::string>> identities;
+	summary.VisitGraphics([&](const char *, UINT64 hash, const std::string &model) {
+		identities.emplace_back(hash, model);
+	});
+	Require(identities == std::vector<std::pair<UINT64, std::string>>{
+		{shaders.vs, "vs_5_0"}, {stages[0].hash, "hs_5_0"}, {stages[1].hash, "ds_5_0"},
+		{stages[2].hash, "gs_5_0"}, {shaders.ps, "ps_5_0"}}, "archive all five original hashes and models in pipeline order");
+	const auto configurePatch = [&](const char *layout, int skipped = -1) {
+		std::ostringstream body;
+		body << layout;
+		for (size_t i = 0; i < stages.size(); ++i) {
+			body << "\n[ShaderOverridePatch" << stages[i].stage << "]\nhash=" << std::hex << stages[i].hash << "\n";
+			body << "$stage_order = $stage_order * 10 + " << (i+1) << "\n";
+			if (static_cast<int>(i) == skipped)
+				body << "handling=skip\n";
+		}
+		body << "\n[ShaderRegexPatchGeometry]\nshader_model=gs_5_0\nrun=CommandListGeometryModel\n"
+			"[CommandListGeometryModel]\n$matched_geometry_model = $matched_geometry_model + 1\n";
+		load(body.str().c_str());
+	};
+	const auto drawPatch = [&](UINT x) {
+		list->SetPipelineState(patch.Get());
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+		draw(x, 0, 0);
+	};
+	const std::array<unsigned, 5> masks{0, 1, 2, 4, 7};
+	for (UINT i = 0; i < masks.size(); ++i) {
+		for (size_t stage = 0; stage < stages.size(); ++stage)
+			stages[stage].Write((masks[i] & (1u << stage)) ? stages[stage].replacement.Get() : nullptr);
+		configurePatch("");
+		MigotoCommandVmUtils::SetGlobal(L"$stage_order", 0);
+		MigotoCommandVmUtils::SetGlobal(L"$matched_geometry_model", 0);
+		drawPatch(27+i);
+		Require(MigotoCommandVmUtils::LookupVariable({}, L"$matched_geometry_model") == 1,
+			"model-only ShaderRegex invokes the geometry command on the actual draw");
+		Require(MigotoCommandVmUtils::LookupVariable({}, L"$stage_order") == 123,
+			"draw executes hull, domain and geometry INI commands in DX11 stage order");
+	}
+	configurePatch("vb31->elementoffset(color,0)=8\nhandling=skip\nrun=CustomShaderLayoutPixel\n");
+	drawPatch(32);
+	const HANDLE held = CreateFileW(stages[0].file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+	Require(held != INVALID_HANDLE_VALUE, "hold the hull shader binary during the first bind");
+	configurePatch("");
+	drawPatch(33);
+	CloseHandle(held);
+	drawPatch(34); // Same PSO, same config, file available again.
+	for (UINT i = 0; i < stages.size(); ++i) {
+		configurePatch("", i);
+		drawPatch(35+i);
+	}
+	for (const auto &stage : stages)
+		stage.Write(stage.original.Get());
+	configurePatch("");
+	drawPatch(38);
+	for (const auto &stage : stages)
+		stage.Write(nullptr);
+	configurePatch("");
+	drawPatch(39);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto *copyList = copy.list.Get();
@@ -3820,7 +3958,9 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	const std::array<UINT, width> expected{green, red, red, red, red, blue, red, blue, red,
 		0x800000ff, 0x8000ff00, 0x80ff0000, 0x80ff0000, 0x80ff00ff, 0x80ffff00,
 		0x80ff00ff, 0x80ff00ff, 0x80ff00ff, blue, red, 0x80ff0000, 0x8000ff00,
-		isStream ? 0u : 0x800000ffu, features.depthBounds ? 0u : 0x800000ffu, 0x800000ff, 0, 0x8000ff00};
+		isStream ? 0u : 0x800000ffu, features.depthBounds ? 0u : 0x800000ffu, 0x800000ff, 0, 0x8000ff00,
+		red, 0xff00ffff, 0xffff00ff, 0x800000ff, 0x80ffffff, 0x80ffff00,
+		red, 0x80ffffff, 0, 0, 0, red, red};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);

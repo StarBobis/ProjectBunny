@@ -2,21 +2,35 @@
 
 #include <d3d12.h>
 #include <wrl/client.h>
+#include <array>
 #include <vector>
+
+struct DX12GraphicsShaderField {
+	const wchar_t *name;
+	D3D12_SHADER_BYTECODE D3D12_GRAPHICS_PIPELINE_STATE_DESC::*bytecode;
+};
+
+inline constexpr std::array DX12GraphicsShaderFields{
+	DX12GraphicsShaderField{L"vs", &D3D12_GRAPHICS_PIPELINE_STATE_DESC::VS},
+	DX12GraphicsShaderField{L"hs", &D3D12_GRAPHICS_PIPELINE_STATE_DESC::HS},
+	DX12GraphicsShaderField{L"ds", &D3D12_GRAPHICS_PIPELINE_STATE_DESC::DS},
+	DX12GraphicsShaderField{L"gs", &D3D12_GRAPHICS_PIPELINE_STATE_DESC::GS},
+	DX12GraphicsShaderField{L"ps", &D3D12_GRAPHICS_PIPELINE_STATE_DESC::PS}
+};
 
 // The exact replacement bytecode bound in this recording survives configuration reloads.
 struct DX12BinaryPipeline {
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
-	std::vector<unsigned char> vertex;
-	std::vector<unsigned char> pixel;
+	std::array<std::vector<unsigned char>, DX12GraphicsShaderFields.size()> graphics;
 	UINT64 generation = 0;
 
 	void ApplyGraphicsShaders(D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) const
 	{
-		if (!vertex.empty())
-			desc.VS = {vertex.data(), vertex.size()};
-		if (!pixel.empty())
-			desc.PS = {pixel.data(), pixel.size()};
+		for (size_t i = 0; i < graphics.size(); ++i) {
+			const auto &bytes = graphics[i];
+			if (!bytes.empty())
+				desc.*DX12GraphicsShaderFields[i].bytecode = {bytes.data(), bytes.size()};
+		}
 	}
 };
 

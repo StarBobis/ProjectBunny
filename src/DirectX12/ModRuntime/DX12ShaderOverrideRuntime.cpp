@@ -1068,18 +1068,10 @@ void FindShaderOverridesForPsoLocked(
 		return;
 	}
 
-	if (info.hasVS) {
-		AppendShaderOverrideForHashLocked(info.vs, &matchCache.drawConfigs, &seen);
-		AppendShaderRegexForShaderLocked(
-			info.vs, info.vsModel,
-			&matchCache.regexDrawConfigs, &regexSeen);
-	}
-	if (info.hasPS) {
-		AppendShaderOverrideForHashLocked(info.ps, &matchCache.drawConfigs, &seen);
-		AppendShaderRegexForShaderLocked(
-			info.ps, info.psModel,
-			&matchCache.regexDrawConfigs, &regexSeen);
-	}
+	info.VisitGraphics([&](const char *, UINT64 hash, const std::string &model) {
+		AppendShaderOverrideForHashLocked(hash, &matchCache.drawConfigs, &seen);
+		AppendShaderRegexForShaderLocked(hash, model, &matchCache.regexDrawConfigs, &regexSeen);
+	});
 	bool drawDirectHasNonTextureEffect = false;
 	matchCache.drawDirectTargetPlan =
 		DX12ShaderOverrideIaTargetPlanUtils::BuildDrawPlanLocked(
@@ -1852,9 +1844,8 @@ void UpdateStoredPsoSkipLocked(DX12StoredPso *record)
 	if (record->kind == DX12PsoKind::Compute) {
 		record->skipDispatch = ShaderBytecodeHasSkipLocked(record->computeDesc.CS);
 	} else {
-		record->skipDraw =
-			ShaderBytecodeHasSkipLocked(record->graphicsDesc.VS) ||
-			ShaderBytecodeHasSkipLocked(record->graphicsDesc.PS);
+		record->skipDraw = std::any_of(DX12GraphicsShaderFields.begin(), DX12GraphicsShaderFields.end(),
+			[&](const auto &field) { return ShaderBytecodeHasSkipLocked(record->graphicsDesc.*field.bytecode); });
 	}
 	record->skipGeneration = gReloadGeneration;
 }
@@ -1910,9 +1901,11 @@ bool DX12ModGetPipelineStateSkipFlags(
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	if (skipDispatch)
 		*skipDispatch = shaderInfo->hasCS && ShaderOverrideHasSkipLocked(shaderInfo->cs);
-	if (skipDraw)
-		*skipDraw = (shaderInfo->hasVS && ShaderOverrideHasSkipLocked(shaderInfo->vs)) ||
-			(shaderInfo->hasPS && ShaderOverrideHasSkipLocked(shaderInfo->ps));
+	if (skipDraw) {
+		shaderInfo->VisitGraphics([&](const char *, UINT64 hash, const std::string &) {
+			*skipDraw = *skipDraw || ShaderOverrideHasSkipLocked(hash);
+		});
+	}
 	ReleaseSRWLockShared(&gModLock);
 	return true;
 }
@@ -2035,8 +2028,7 @@ void DX12ModRecordComputePipelineState(
 
 
 struct BinaryShaderFiles {
-	std::wstring vertex;
-	std::wstring pixel;
+	std::array<std::wstring, DX12GraphicsShaderFields.size()> graphics;
 	std::wstring compute;
 };
 
@@ -2072,10 +2064,15 @@ static bool ReadShaderFix(const std::wstring &path, const D3D12_SHADER_BYTECODE 
 static bool CreateGraphicsReplacement(const DX12StoredPso &record, const BinaryShaderFiles &files, DX12BinaryPipeline &replacement)
 {
 	auto desc = record.graphicsDesc;
-	const bool vertexRead = ReadShaderFix(files.vertex, desc.VS, replacement.vertex);
-	const bool pixelRead = ReadShaderFix(files.pixel, desc.PS, replacement.pixel);
-	if (replacement.vertex.empty() && replacement.pixel.empty())
-		return vertexRead && pixelRead;
+	bool changed = false;
+	for (size_t i = 0; i < files.graphics.size(); ++i) {
+		auto &bytes = replacement.graphics[i];
+		if (!ReadShaderFix(files.graphics[i], desc.*DX12GraphicsShaderFields[i].bytecode, bytes))
+			return false;
+		changed |= !bytes.empty();
+	}
+	if (!changed)
+		return true;
 	replacement.ApplyGraphicsShaders(desc);
 	desc.CachedPSO = {};
 	return SUCCEEDED(DX12CreateDerivedGraphicsPipeline(record, desc, replacement.pipeline.GetAddressOf()));
@@ -2248,8 +2245,11 @@ static bool CreateComputeReplacement(const DX12StoredPso &record, const BinarySh
 	return SUCCEEDED(DX12DeviceHooks::CreateComputePipelineStateOriginal(record.device, &desc, IID_PPV_ARGS(&replacement.pipeline)));
 }
 
-std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(ID3D12PipelineState *pipelineState)
+std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
+	ID3D12PipelineState *pipelineState, bool *retryBinding)
 {
+	if (retryBinding)
+		*retryBinding = false;
 	if (!pipelineState || !DX12ModHasActiveShaderOverrides() ||
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModShaderPso))
 		return {};
@@ -2272,13 +2272,17 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(ID3
 	}
 	const bool graphics = source.kind == DX12PsoKind::Graphics;
 	BinaryShaderFiles files;
+	bool candidate = false;
 	if (graphics) {
-		files.vertex = ShaderFixPathLocked(source.graphicsDesc.VS, L"vs");
-		files.pixel = ShaderFixPathLocked(source.graphicsDesc.PS, L"ps");
+		for (size_t i = 0; i < files.graphics.size(); ++i) {
+			const auto &field = DX12GraphicsShaderFields[i];
+			files.graphics[i] = ShaderFixPathLocked(source.graphicsDesc.*field.bytecode, field.name);
+			candidate |= !files.graphics[i].empty();
+		}
 	} else {
 		files.compute = ShaderFixPathLocked(source.computeDesc.CS, L"cs");
+		candidate = !files.compute.empty();
 	}
-	const bool candidate = !files.vertex.empty() || !files.pixel.empty() || !files.compute.empty();
 	if (candidate) {
 		CopyPsoCreationSnapshot(source, &snapshot);
 		device = source.device;
@@ -2292,8 +2296,11 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(ID3
 		created->generation = generation;
 		const bool resolved = graphics ? CreateGraphicsReplacement(snapshot, files, *created) :
 			CreateComputeReplacement(snapshot, files, *created);
-		if (!resolved)
+		if (!resolved) {
+			if (retryBinding)
+				*retryBinding = true;
 			return {};
+		}
 		if (!created->pipeline)
 			created.reset();
 	}
