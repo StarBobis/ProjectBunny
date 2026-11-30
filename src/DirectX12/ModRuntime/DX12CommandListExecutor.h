@@ -49,9 +49,17 @@ bool RunNamedCommandList(
 	DX12ModIaReplacement *replacement,
 	std::vector<DX12PendingResourceViewRequest> *pendingResourceViews);
 
+// Canonical native layout values in descriptor order. Empty means the game's layout.
+using DX12CallerInputLayout = std::vector<std::pair<DXGI_FORMAT, UINT>>;
+
+void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline,
+	const std::vector<migoto::InputLayoutElementOverride> &pending, DX12CallerInputLayout &active,
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> &activePipeline);
+
 Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 	ID3D12PipelineState *pipeline,
-	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states);
+	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states,
+	const DX12CallerInputLayout &layout);
 
 // Look up one vertex-buffer slot in a recorded IA state. Defined in
 // DX12TextureOverrideMatching.cpp; declared here because the executor resolves
@@ -545,8 +553,29 @@ public:
 		}
 	}
 
+	void FlushInputLayout()
+	{
+		if (mPendingLayout.empty())
+			return;
+		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+		if (runtime && !runtime->cachedReplacementPso && mReplacement)
+			DX12UpdateCallerInputLayout(runtime->pipelineState, mPendingLayout, mActiveLayout,
+				mActiveLayoutPipeline);
+		mPendingLayout.clear();
+	}
+
+	void PrepareOriginalLayout()
+	{
+		if (mReplacement && !mReplacement->skip) {
+			FlushInputLayout();
+			mReplacement->originalLayoutPipeline = mActiveLayoutPipeline;
+		}
+	}
+
 	void AppendOrderedDraw(DX12ModIaReplacement::DrawCall draw)
 	{
+		FlushInputLayout();
+		draw.callerPipeline = mActiveLayoutPipeline;
 		draw.orderedSrvPatches = mOrderedGraphicsSrvPatches;
 		if (draw.orderedSrvPatches)
 			observedDynamicCommandState = true;
@@ -556,7 +585,7 @@ public:
 				[](const auto *state) { return state->hasStage[4]; });
 			const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
 			if (runtime && !runtime->cachedReplacementPso) {
-				draw.callerPipeline = DX12ResolveCallerGraphicsPipeline(runtime->pipelineState, mCallerGraphicsStates);
+				draw.callerPipeline = DX12ResolveCallerGraphicsPipeline(runtime->pipelineState, mCallerGraphicsStates, mActiveLayout);
 				if (draw.callerPipeline) {
 					for (const auto *state : mCallerGraphicsStates) {
 						for (unsigned i = 0; i < draw.blendFactor.size(); ++i) {
@@ -2244,6 +2273,19 @@ public:
 
 	bool ApplyVmAction(const Bunny::CommandListAction &action, bool includePost)
 	{
+		if (action.kind == Bunny::CommandListActionKind::SetInputLayoutElement) {
+			observedDynamicCommandState = true;
+			if (mReplacement && mCommandList && mVm.Active() && action.inputLayout) {
+				using Parser = MigotoCommandVmUtils::ExpressionParser;
+				Parser index(action.inputLayout->indexExpression, mVm.Context(action.iniNamespace), Parser::Mode::Validated);
+				const double value = index.Parse();
+				if (index.ok && migoto::IsInputLayoutIndex(value)) {
+					auto &rule = mPendingLayout.emplace_back(action.inputLayout->element);
+					rule.match.semantic_index = static_cast<UINT>(value);
+				}
+			}
+			return true;
+		}
 		if (!ApplyDx12CommandVmAction(mVm, action, includePost))
 			return false;
 		observedDynamicCommandState = true;
@@ -2363,6 +2405,9 @@ public:
 	std::unordered_map<UINT, std::wstring> mPixelShaderResourceNames;
 	DX12ComputeResources mComputeResources;
 	std::unique_ptr<DX12CustomComputeSession> mComputeSession;
+	std::vector<migoto::InputLayoutElementOverride> mPendingLayout;
+	DX12CallerInputLayout mActiveLayout;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> mActiveLayoutPipeline;
 	std::vector<const Bunny::DX12CustomShaderElementSpec *> mCallerGraphicsStates;
 	std::shared_ptr<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>> mOrderedGraphicsSrvPatches;
 	MigotoCommandVmUtils::State mVm;

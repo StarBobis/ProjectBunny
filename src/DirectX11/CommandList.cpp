@@ -313,36 +313,6 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 	_RunResolvedCommandList(command_list->ResolveCommandList(), state, recursive);
 }
 
-static bool MatchesInputLayoutOverride(const D3D11_INPUT_ELEMENT_DESC& element,
-	const InputLayoutElementOverride::Match& match)
-{
-	return (match.semantic_name.empty() || (element.SemanticName &&
-		!_stricmp(match.semantic_name.c_str(), element.SemanticName))) &&
-		(match.semantic_index == UINT32_MAX || match.semantic_index == element.SemanticIndex) &&
-		(match.input_slot == UINT32_MAX || match.input_slot == element.InputSlot) &&
-		(match.format == DXGI_FORMAT_UNKNOWN || match.format == element.Format) &&
-		(match.format_byte_size == UINT32_MAX || match.format_byte_size == dxgi_format_size(element.Format)) &&
-		(match.aligned_byte_offset == UINT32_MAX || match.aligned_byte_offset == element.AlignedByteOffset);
-}
-
-static bool RealignInputLayoutOffsets(std::vector<D3D11_INPUT_ELEMENT_DESC>& elements,
-	size_t modified_index, UINT original_offset, DXGI_FORMAT original_format, int64_t size_delta)
-{
-	const UINT input_slot = elements[modified_index].InputSlot;
-	const uint64_t boundary = uint64_t(original_offset) + dxgi_format_size(original_format);
-	for (size_t i = 0; i < elements.size(); ++i) {
-		auto& element = elements[i];
-		if (i == modified_index || element.InputSlot != input_slot ||
-			element.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT || element.AlignedByteOffset < boundary)
-			continue;
-		const int64_t offset = int64_t(element.AlignedByteOffset) + size_delta;
-		if (offset < 0 || offset >= UINT32_MAX)
-			return false;
-		element.AlignedByteOffset = static_cast<UINT>(offset);
-	}
-	return true;
-}
-
 static void UpdateInputLayout(const wchar_t* ini_section, CommandListState* state)
 {
 	// Always consume this invocation's overrides, including null/native layouts.
@@ -361,34 +331,10 @@ static void UpdateInputLayout(const wchar_t* ini_section, CommandListState* stat
 
 	std::vector<D3D11_INPUT_ELEMENT_DESC> elements(current->GetElements(),
 		current->GetElements() + current->GetElementCount());
-	bool modified = false;
-	for (size_t i = 0; i < elements.size(); ++i) {
-		auto& element = elements[i];
-		const DXGI_FORMAT original_format = element.Format;
-		const UINT original_offset = element.AlignedByteOffset;
-		for (const auto& item : overrides) {
-			if (!MatchesInputLayoutOverride(element, item.match))
-				continue;
-			const auto& replacement = item.replace;
-			if (!replacement.semantic_name.empty())
-				element.SemanticName = replacement.semantic_name.c_str();
-			if (replacement.semantic_index != UINT32_MAX)
-				element.SemanticIndex = replacement.semantic_index;
-			if (replacement.format != DXGI_FORMAT_UNKNOWN)
-				element.Format = replacement.format;
-			if (replacement.aligned_byte_offset != UINT32_MAX)
-				element.AlignedByteOffset = replacement.aligned_byte_offset;
-			modified = true;
-		}
-		if (element.Format != original_format && original_offset != D3D11_APPEND_ALIGNED_ELEMENT) {
-			const int64_t delta = int64_t(dxgi_format_size(element.Format)) - dxgi_format_size(original_format);
-			if (!RealignInputLayoutOffsets(elements, i, original_offset, original_format, delta)) {
-				LogOverlayW(LOG_WARNING, L"InputLayout offset adjustment out of range\n - [%ls]\n", ini_section);
-				return;
-			}
-		}
-	}
-	if (!modified)
+	const auto applied = migoto::ApplyInputLayoutOverrides(elements, overrides);
+	if (applied == migoto::InputLayoutResult::InvalidOffset)
+		LogOverlayW(LOG_WARNING, L"InputLayout offset adjustment out of range\n - [%ls]\n", ini_section);
+	if (applied != migoto::InputLayoutResult::Matched)
 		return;
 	Microsoft::WRL::ComPtr<ID3D11InputLayout> created;
 	const HRESULT result = state->mHackerDevice->CreateCustomInputLayout(elements.data(),
@@ -9783,18 +9729,14 @@ static CommandListCommand* parse_layout_operation(const wchar_t* section, Resour
 			return nullptr;
 		while (iswspace(*end))
 			++end;
-		if (*end || !std::isfinite(offset) || offset < 0 || offset >= UINT32_MAX || std::floor(offset) != offset)
+		if (*end || !migoto::IsInputLayoutIndex(offset))
 			return nullptr;
 		operation->element_override.replace.aligned_byte_offset = static_cast<UINT>(offset);
 	} else {
 		return nullptr;
 	}
-	std::wstring semantic = dst.member_args[0].GetString();
-	std::transform(semantic.begin(), semantic.end(), semantic.begin(), ::towupper);
-	if (semantic.empty() || semantic.size() > 256 ||
-		semantic.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") != std::wstring::npos)
+	if (!migoto::SetInputLayoutSemantic(dst.member_args[0].GetString(), operation->element_override.match.semantic_name))
 		return nullptr;
-	operation->element_override.match.semantic_name.assign(semantic.begin(), semantic.end());
 	operation->element_override.match.input_slot = dst.slot;
 	operation->dst = std::move(dst);
 	return operation.release();
@@ -9804,7 +9746,7 @@ void LayoutElementOperation::run(CommandListState* state)
 {
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 	const double index = dst.member_args[1].GetValue(state);
-	if (!std::isfinite(index) || index < 0 || index >= UINT32_MAX || std::floor(index) != index) {
+	if (!migoto::IsInputLayoutIndex(index)) {
 		LogOverlayW(LOG_WARNING, L"InputLayout semantic index out of range\n - %ls\n", ini_line.c_str());
 		return;
 	}

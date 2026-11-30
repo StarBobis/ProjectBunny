@@ -51,6 +51,24 @@ run = CommandListApply
 
 计算 `CustomShader` 可设置 `compute_ini_params = local`。此时该次调用的 `xN/yN/zN/wN` 从零开始，按执行顺序写入和读取，供其 `t120` 的 `IniParams` 使用。局部值在调用结束后释放，其他命令列表继续使用自己的参数。默认模式沿用全局 `IniParams`。
 
+## 修改游戏顶点输入布局
+
+在游戏的 `ShaderOverride` 或其调用的命令列表里，用固定的 `vb0` 至 `vb31` 选择输入槽。括号中的名称和索引对应游戏顶点着色器的输入语义，例如 `TEXCOORD1` 写作 `texcoord, 1`。
+
+```ini
+[ShaderOverrideMesh]
+hash = 0123456789abcdef
+run = CommandListMeshLayout
+
+[CommandListMeshLayout]
+vb0->elementformat(position, 0) = R32G32_FLOAT
+vb1->elementoffset(texcoord, 1) = 40
+```
+
+把示例哈希换成目标游戏着色器的哈希。第一行改变 `POSITION0` 的格式。如果元素缩短，同槽中位于其原始末尾之后的显式偏移也相应前移，自动排列的偏移交给 D3D12 计算。第二行把 `TEXCOORD1` 的起点设为 40 字节。语义索引可以使用变量或表达式，偏移需填写非负整数字节数。
+
+没有写 `draw` 时，覆盖作用于这次游戏绘制。命令列表显式绘制时，前面的布局指令在该条绘制前生效，后续指令可以继续修改。退出这次游戏绘制后恢复原 PSO。语义或槽号不匹配时保留当前布局；设备不支持所选顶点格式时沿用最近一次有效布局。已启用二进制着色器替换的 PSO 当前优先使用替换着色器。
+
 ## 两个绘制批量换绑
 
 `run_draw_batch` 用在匹配后的绘制命令列表里。先完成蒙皮并绑定输出 VB，再调用包含两个 `drawindexed` 的列表。每个子绘制前可以设置自己的贴图。加载器在录制第一个子绘制前准备好两个表，在同一个堆里共享相同的表。原生表版本和修改的槽位保持一致时可以复用已准备的表。

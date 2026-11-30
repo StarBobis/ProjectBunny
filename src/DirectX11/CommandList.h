@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../common/InputLayoutOverride.h"
 #include <memory>
 #include <array>
 #include <atomic>
@@ -41,22 +42,7 @@ struct PostDrawMissGuard;
 enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
 
-struct InputLayoutElementOverride {
-	struct Match {
-		std::string semantic_name;
-		UINT semantic_index = UINT32_MAX;
-		UINT input_slot = UINT32_MAX;
-		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-		UINT format_byte_size = UINT32_MAX;
-		UINT aligned_byte_offset = UINT32_MAX;
-	} match;
-	struct Replace {
-		std::string semantic_name;
-		UINT semantic_index = UINT32_MAX;
-		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-		UINT aligned_byte_offset = UINT32_MAX;
-	} replace;
-};
+using migoto::InputLayoutElementOverride;
 
 struct ShaderResourceBatchStats {
 	unsigned get_calls = 0;

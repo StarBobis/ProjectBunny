@@ -65,7 +65,10 @@ public:
 		for (size_t i = start; i < text.size(); ++i) {
 			if (text[i] < L'0' || text[i] > L'9')
 				return false;
-			parsed = parsed * 10 + static_cast<uint32_t>(text[i] - L'0');
+			const auto digit = static_cast<uint32_t>(text[i] - L'0');
+			if (parsed > (UINT32_MAX - digit) / 10)
+				return false;
+			parsed = parsed * 10 + digit;
 		}
 
 		*value = parsed;

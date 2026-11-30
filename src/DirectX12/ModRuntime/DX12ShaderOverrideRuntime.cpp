@@ -736,7 +736,7 @@ void ClearCompiledPsoPlans()
 
 bool ReplacementHasAnyEffect(const DX12ModIaReplacement &replacement)
 {
-	return replacement.skip ||
+	return replacement.skip || replacement.originalLayoutPipeline ||
 		!replacement.draws.empty() ||
 		!replacement.dispatches.empty() ||
 		!replacement.drawSrvPatches.empty() ||
@@ -1748,6 +1748,7 @@ bool DX12ModPrepareShaderOverrideReplacement(
 		for (const Bunny::ShaderOverrideConfig &config : configSnapshot)
 			executor.RunShaderOverride(config);
 	}
+	executor.PrepareOriginalLayout();
 	if (!pendingResourceViews.empty() && !DX12StageGates::Enabled(DX12StageGates::Gate::ModResourceViews)) {
 		evaluatedDynamicCommands = executor.observedDynamicCommandState;
 		if (!deviceFromCache)
@@ -2079,16 +2080,69 @@ ID3D12PipelineState *CreateGraphicsReplacement(DX12StoredPso *record)
 	return SUCCEEDED(hr) ? replacement : nullptr;
 }
 
+static void SetCallerLayoutValues(std::vector<D3D12_INPUT_ELEMENT_DESC> &elements,
+	const DX12CallerInputLayout &layout)
+{
+	for (size_t i = 0; i < layout.size(); ++i) {
+		elements[i].Format = layout[i].first;
+		elements[i].AlignedByteOffset = layout[i].second;
+	}
+}
+
+static bool BuildCallerInputLayout(const DX12StoredPso &source, const DX12CallerInputLayout &active,
+	const std::vector<migoto::InputLayoutElementOverride> &pending, DX12CallerInputLayout &next)
+{
+	auto elements = source.inputElements;
+	if (!active.empty()) {
+		if (active.size() != elements.size())
+			return false;
+		SetCallerLayoutValues(elements, active);
+	}
+	for (size_t i = 0; i < elements.size(); ++i)
+		elements[i].SemanticName = source.inputSemantics[i].c_str();
+	if (migoto::ApplyInputLayoutOverrides(elements, pending) != migoto::InputLayoutResult::Matched)
+		return false;
+	const bool original = std::equal(elements.begin(), elements.end(), source.inputElements.begin(),
+		[](const auto &a, const auto &b) { return a.Format == b.Format && a.AlignedByteOffset == b.AlignedByteOffset; });
+	if (!original) {
+		next.reserve(elements.size());
+		for (const auto &element : elements)
+			next.emplace_back(element.Format, element.AlignedByteOffset);
+	}
+	return true;
+}
+
+void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline,
+	const std::vector<migoto::InputLayoutElementOverride> &pending, DX12CallerInputLayout &active,
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> &activePipeline)
+{
+	DX12CallerInputLayout next;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const auto found = gPsoRecords.find(pipeline);
+	const bool matched = found != gPsoRecords.end() && found->second.kind == DX12PsoKind::Graphics &&
+		BuildCallerInputLayout(found->second, active, pending, next);
+	ReleaseSRWLockShared(&gModLock);
+	if (!matched || next == active)
+		return;
+	auto variant = DX12ResolveCallerGraphicsPipeline(pipeline, {}, next);
+	if (variant || next.empty()) {
+		active = std::move(next);
+		activePipeline = std::move(variant);
+	}
+}
+
 Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 	ID3D12PipelineState *pipeline,
-	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states)
+	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states,
+	const DX12CallerInputLayout &layout)
 {
-	if (!pipeline || states.empty())
+	if (!pipeline || (states.empty() && layout.empty()))
 		return {};
-	std::vector<std::wstring> key;
-	key.reserve(states.size());
+	DX12StoredPso::CallerPipelineKey key;
+	key.first.reserve(states.size());
 	for (const auto *state : states)
-		key.push_back(state->section);
+		key.first.push_back(state->section);
+	key.second = layout;
 	DX12StoredPso snapshot;
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
@@ -2117,7 +2171,21 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 	desc.CachedPSO = {};
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> variant;
 	const Bunny::DX12CustomShaderElementSpec *pixelOverride = nullptr;
-	const bool merged = std::all_of(states.begin(), states.end(), [&](const auto *state) {
+	bool layoutSupported = layout.empty() || layout.size() == snapshot.inputElements.size();
+	if (layoutSupported && !layout.empty()) {
+		for (size_t i = 0; i < layout.size(); ++i) {
+			if (layout[i].first == snapshot.inputElements[i].Format)
+				continue;
+			D3D12_FEATURE_DATA_FORMAT_SUPPORT support{layout[i].first};
+			if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+				!(support.Support1 & D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER)) {
+				layoutSupported = false;
+				break;
+			}
+		}
+		SetCallerLayoutValues(snapshot.inputElements, layout);
+	}
+	const bool merged = layoutSupported && std::all_of(states.begin(), states.end(), [&](const auto *state) {
 		if (state->hasStage[4])
 			pixelOverride = state;
 		return Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(*state, desc);
@@ -2145,7 +2213,7 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 		DX12DeviceHooks::CreateGraphicsPipelineStateOriginal(device.Get(), &desc, IID_PPV_ARGS(&variant));
 	}
 	if (!variant)
-		DX12_LOG("DX12CallerGraphics", "status=pipeline_unavailable,section=%S", states.back()->section.c_str());
+		DX12_LOG("DX12CallerGraphics", "status=pipeline_unavailable,section=%S", states.empty() ? L"input layout" : states.back()->section.c_str());
 
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	const auto current = gPsoRecords.find(pipeline);

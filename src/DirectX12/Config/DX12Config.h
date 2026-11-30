@@ -7,6 +7,8 @@
 #include "MigotoCommandVmUtils.hpp"
 #include "ShaderRegexExclusions.h"
 #include "IniDrawArguments.h"
+#include "InputLayoutOverride.h"
+#include "DxgiFormatNames.h"
 #include <cerrno>
 
 #include <algorithm>
@@ -542,7 +544,8 @@ enum class CommandListActionKind
 	// live in the action stream and resolve against the matched SRV at draw
 	// time (see MigotoTextureOverrideParser::ParseSections).
 	SetThisResource,
-	HandlingAbort
+	HandlingAbort,
+	SetInputLayoutElement
 };
 
 inline bool IsAutomaticDraw(CommandListActionKind kind)
@@ -558,6 +561,11 @@ public:
 	std::wstring target;
 };
 
+struct InputLayoutCommand {
+	migoto::InputLayoutElementOverride element;
+	std::wstring indexExpression;
+};
+
 class CommandListAction
 {
 public:
@@ -569,6 +577,7 @@ public:
 	std::wstring value;
 	std::wstring rawLine;
 	std::wstring iniNamespace;
+	std::shared_ptr<const InputLayoutCommand> inputLayout;
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
@@ -931,6 +940,48 @@ inline bool MigotoCommandListParser::ParseActionFromRawLine(
 	return false;
 }
 
+inline bool ParseInputLayoutCommand(const std::wstring &key, const std::wstring &value, CommandListAction *action)
+{
+	const auto arrow = key.find(L"->");
+	const auto open = key.find(L'(', arrow);
+	uint32_t slot;
+	if (open == std::wstring::npos || key.back() != L')' ||
+		!MigotoIniCommandListUtils::ParseVertexBufferTarget(key.substr(0, arrow), &slot) || slot >= 32)
+		return false;
+	const auto operation = IniDocumentText::Trim(key.substr(arrow + 2, open - arrow - 2));
+	InputLayoutCommand command;
+	if (operation == L"elementformat") {
+		const auto format = ParseFormatString(value.c_str(), true);
+		if (format == DXGI_FORMAT_UNKNOWN || format == static_cast<DXGI_FORMAT>(-1))
+			return false;
+		command.element.replace.format = format;
+	} else if (operation == L"elementoffset") {
+		wchar_t *end = nullptr;
+		const double offset = std::wcstod(value.c_str(), &end);
+		if (end == value.c_str() || *end || !migoto::IsInputLayoutIndex(offset))
+			return false;
+		command.element.replace.aligned_byte_offset = static_cast<UINT>(offset);
+	} else {
+		return false;
+	}
+
+	const auto comma = key.find(L',', open + 1);
+	if (comma == std::wstring::npos)
+		return false;
+	auto semantic = IniDocumentText::Trim(key.substr(open + 1, comma - open - 1));
+	if (semantic.size() >= 2 && semantic.front() == L'"' && semantic.back() == L'"')
+		semantic = semantic.substr(1, semantic.size() - 2);
+	if (!migoto::SetInputLayoutSemantic(semantic, command.element.match.semantic_name))
+		return false;
+	command.indexExpression = IniDocumentText::Trim(key.substr(comma + 1, key.size() - comma - 2));
+	if (command.indexExpression.empty() || !MigotoCommandVmUtils::ExpressionParser::ValidSyntax(command.indexExpression))
+		return false;
+	command.element.match.input_slot = slot;
+	action->kind = CommandListActionKind::SetInputLayoutElement;
+	action->inputLayout = std::make_shared<const InputLayoutCommand>(std::move(command));
+	return true;
+}
+
 inline bool MigotoCommandListParser::ParseActionFromEntry(
 	const std::wstring &key, const std::wstring &value, CommandListAction *action)
 {
@@ -940,6 +991,8 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	action->key = key;
 	action->value = value;
 
+	if (key.rfind(L"vb", 0) == 0 && key.find(L"->") != std::wstring::npos)
+		return ParseInputLayoutCommand(key, value, action);
 	if (key == L"run" || key == L"run_draw_batch" || key == L"run_direct_draw_batch") {
 		action->kind = CommandListActionKind::Run;
 		action->batchDraws = key != L"run";

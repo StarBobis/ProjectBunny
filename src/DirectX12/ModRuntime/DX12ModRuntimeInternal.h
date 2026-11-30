@@ -1369,7 +1369,8 @@ public:
 	std::vector<std::string> streamOutputSemantics;
 	std::vector<UINT> streamOutputStrides;
 	std::vector<unsigned char> cachedPsoBytes;
-	std::map<std::vector<std::wstring>, Microsoft::WRL::ComPtr<ID3D12PipelineState>> callerPipelines;
+	using CallerPipelineKey = std::pair<std::vector<std::wstring>, DX12CallerInputLayout>;
+	std::map<CallerPipelineKey, Microsoft::WRL::ComPtr<ID3D12PipelineState>> callerPipelines;
 	UINT64 callerPipelineGeneration = 0;
 	ID3D12PipelineState *replacement = nullptr;
 	UINT64 replacementGeneration = 0;

@@ -1038,6 +1038,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::LocalVariableAssignment:
 		case Bunny::CommandListActionKind::SetShaderConstant:
 		case Bunny::CommandListActionKind::SetIndexBuffer:
+		case Bunny::CommandListActionKind::SetInputLayoutElement:
 		case Bunny::CommandListActionKind::SetVertexBuffer:
 		case Bunny::CommandListActionKind::SetShaderResource:
 		case Bunny::CommandListActionKind::SetThisResource:
@@ -1140,6 +1141,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::LocalVariableAssignment:
 	case Bunny::CommandListActionKind::SetShaderConstant:
 	case Bunny::CommandListActionKind::SetIndexBuffer:
+	case Bunny::CommandListActionKind::SetInputLayoutElement:
 	case Bunny::CommandListActionKind::SetVertexBuffer:
 	case Bunny::CommandListActionKind::SetShaderResource:
 	case Bunny::CommandListActionKind::SetThisResource:

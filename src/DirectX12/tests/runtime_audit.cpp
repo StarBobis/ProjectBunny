@@ -3424,6 +3424,140 @@ void TestDrawCallParameters(ID3D12Device *device)
 	Check(wrapped->Close());
 }
 
+void TestCallerInputLayout(ID3D12Device *device)
+{
+	using Bunny::MigotoCommandListParser;
+	for (const wchar_t *key : {L"vb32->elementoffset(color,0)", L"vb4294967296->elementoffset(color,0)",
+		L"vb0->elementoffset(color)", L"vb0->elementoffset(color,0,1)", L"vb0->elementoffset(bad-name,0)"}) {
+		Bunny::CommandListAction ignored;
+		Require(!MigotoCommandListParser::ParseActionFromEntry(key, L"4", &ignored), "reject invalid layout target");
+	}
+	for (const wchar_t *value : {L"-1", L"1.5", L"4294967295", L"nan", L"4x"}) {
+		Bunny::CommandListAction ignored;
+		Require(!MigotoCommandListParser::ParseActionFromEntry(L"vb0->elementoffset(color,0)", value, &ignored),
+			"reject invalid layout byte offset");
+	}
+
+	ComPtr<ID3D12Device> wrapped = device;
+	void *pointer = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "wrap layout device");
+	wrapped.Attach(static_cast<ID3D12Device *>(pointer));
+	constexpr char vertex[] = "struct V{float4 p:SV_Position; float4 c:COLOR;};"
+		"V main(uint id:SV_VertexID,float4 pad:PAD,float4 c:COLOR){V o;"
+		"o.p=float4(id==1?3:-1,id==2?3:-1,pad.x,1);o.c=c;return o;}";
+	constexpr char pixel[] = "float4 main(float4 p:SV_Position,float4 c:COLOR):SV_Target{return c;}";
+	ComPtr<ID3DBlob> vs, ps;
+	Check(D3DCompile(vertex, sizeof(vertex)-1, nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs, nullptr));
+	Check(D3DCompile(pixel, sizeof(pixel)-1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps, nullptr));
+	const D3D12_INPUT_ELEMENT_DESC inputs[]{
+		{"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 31, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		{"PAD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 31, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+	Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc({}, DXGI_FORMAT_R8G8B8A8_UNORM, vs.Get(), ps.Get(), &desc);
+	desc.pRootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
+	desc.InputLayout = {inputs, ARRAYSIZE(inputs)};
+	desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	ComPtr<ID3D12PipelineState> pipeline;
+	Require(SUCCEEDED(wrapped->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline))), "create game input layout PSO");
+	DX12PsoShaderInfo shaders{};
+	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pipeline.Get()), &shaders)
+		&& shaders.hasVS, "registered layout shader");
+	const auto path = std::filesystem::current_path() / (L"input-layout-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	auto load = [&](const char *body) {
+		std::ofstream ini(path);
+		ini << "[ShaderOverrideLayout]\nhash=" << std::hex << shaders.vs
+			<< "\nrun=CommandListLayout\n[CommandListLayout]\n" << body;
+		ini.close();
+		Require(DX12ModRuntimeLoad(path.c_str()), "load game layout override");
+		std::filesystem::remove(path);
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	load("if $mode == 1\nvb31->elementformat(pad,$index)=R32_FLOAT\nendif\n"
+		"if $mode == 2\nhandling=skip\nvb31->elementoffset(\"color\",0)=8\ndraw=0,0\n"
+		"vb31->elementformat(color,0)=BC1_UNORM\ndraw=from_caller\nendif\n"
+		"if $mode == 3\nvb30->elementoffset(color,0)=8\nendif\n");
+	constexpr UINT red = 0xff0000ff, green = 0xff00ff00, blue = 0xffff0000;
+	const std::array<UINT, 5> vertexWords{0, green, blue, 0, red};
+	const auto vertices = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, 3 * sizeof(vertexWords));
+	void *mapped = nullptr;
+	Check(vertices->Map(0, nullptr, &mapped));
+	for (size_t i = 0; i < 3; ++i)
+		memcpy(static_cast<BYTE *>(mapped) + i * sizeof(vertexWords), vertexWords.data(), sizeof(vertexWords));
+	vertices->Unmap(0, nullptr);
+	const D3D12_VERTEX_BUFFER_VIEW vb{vertices->GetGPUVirtualAddress(), 3 * sizeof(vertexWords), sizeof(vertexWords)};
+	D3D12_HEAP_PROPERTIES heap{};
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC tex{};
+	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	tex.Width = 9;
+	tex.Height = tex.DepthOrArraySize = tex.MipLevels = tex.SampleDesc.Count = 1;
+	tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	tex.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> target;
+	Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &tex, D3D12_RESOURCE_STATE_RENDER_TARGET,
+		nullptr, IID_PPV_ARGS(&target)));
+	const D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	Check(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&rtvHeap)));
+	auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateRenderTargetView(target.Get(), nullptr, rtv);
+	List commands(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *list = commands.list.Get();
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+	list->SetPipelineState(pipeline.Get());
+	list->SetGraphicsRootSignature(desc.pRootSignature);
+	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	list->IASetVertexBuffers(31, 1, &vb);
+	list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+	const float black[4]{};
+	list->ClearRenderTargetView(rtv, black, 0, nullptr);
+	const D3D12_VIEWPORT viewport{0,0,9,1,0,1};
+	list->RSSetViewports(1, &viewport);
+	auto draw = [&](LONG x, int mode, double index) {
+		const D3D12_RECT rect{x,0,x+1,1};
+		list->RSSetScissorRects(1, &rect);
+		MigotoCommandVmUtils::SetGlobal(L"$mode", mode);
+		MigotoCommandVmUtils::SetGlobal(L"$index", index);
+		list->DrawInstanced(3, 1, 0, 0);
+	};
+	draw(0, 1, 0);
+	draw(1, 0, 0);
+	draw(2, 1, 1);
+	draw(3, 1, -1);
+	draw(4, 1, 0.5);
+	draw(5, 2, 0);
+	draw(6, 3, 0);
+	load("vb31->elementoffset(color,0)=8\n");
+	list->SetPipelineState(pipeline.Get());
+	draw(7, 0, 0);
+	const D3D12_RECT last{8,0,9,1};
+	native->RSSetScissorRects(1, &last);
+	native->DrawInstanced(3, 1, 0, 0);
+	auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	native->ResourceBarrier(1, &barrier);
+	D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+	dst.PlacedFootprint.Footprint = {tex.Format, 9, 1, 1, 256};
+	D3D12_TEXTURE_COPY_LOCATION src{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+	native->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+	Check(list->Close());
+	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	ID3D12CommandList *batch[]{native};
+	queue->ExecuteCommandLists(1, batch);
+	Drain(device, queue.Get());
+	Check(readback->Map(0, nullptr, &mapped));
+	std::array<UINT, 9> actual{};
+	memcpy(actual.data(), mapped, sizeof(actual));
+	D3D12_RANGE written{};
+	readback->Unmap(0, &written);
+	const std::array<UINT, 9> expected{green, red, red, red, red, blue, red, blue, red};
+	for (size_t i = 0; i < actual.size(); ++i)
+		if (actual[i] != expected[i])
+			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);
+	Require(actual == expected, "game and explicit draws read their scoped layout, including reload and restoration");
+}
+
 void TestOrderedGraphicsSrv(ID3D12Device *device)
 {
 	ComPtr<ID3D12Device> wrappedDevice = device;
@@ -5661,6 +5795,7 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--ordered-graphics-srv")) {
 			TestOrderedGraphicsSrv(device.Get());
+			TestCallerInputLayout(device.Get());
 			puts("PASS DX12 WARP ordered graphics SRV audit");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
@@ -5733,6 +5868,7 @@ int main(int argc, char **argv)
 		TestOverlay(device.Get());
 		TestDrawCallParameters(device.Get());
 		TestOrderedGraphicsSrv(device.Get());
+		TestCallerInputLayout(device.Get());
 		TestPreSkinDispatchParameters(device.Get());
 		TestImmutableUploadAllocator(device.Get());
 		TestNativePaletteUploads(device.Get());

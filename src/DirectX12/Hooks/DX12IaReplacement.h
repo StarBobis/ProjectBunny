@@ -89,24 +89,30 @@ class DX12CallerPipelineScope
 {
 public:
 	DX12CallerPipelineScope(ID3D12GraphicsCommandList *list, const DX12ModIaReplacement::DrawCall &draw)
+		: DX12CallerPipelineScope(list, draw.callerPipeline.Get(), &draw)
+	{
+	}
+
+	DX12CallerPipelineScope(ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline,
+		const DX12ModIaReplacement::DrawCall *draw = nullptr)
 		: commandList(list)
 	{
-		if (!draw.callerPipeline)
+		if (!pipeline)
 			return;
 		const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 		if (!state || !state->pipelineState || state->cachedReplacementPso)
 			return;
 		original = state->pipelineState;
 		DX12InternalReplayScope replay;
-		list->SetPipelineState(draw.callerPipeline.Get());
-		draw.callerPipeline->AddRef();
-		RetirePreSkinResourceForCommandList(list, draw.callerPipeline.Get());
-		if (draw.blendFactorMask) {
+		list->SetPipelineState(pipeline);
+		pipeline->AddRef();
+		RetirePreSkinResourceForCommandList(list, pipeline);
+		if (draw && draw->blendFactorMask) {
 			originalFactor = state->blendFactor;
 			auto factor = *originalFactor;
 			for (unsigned i = 0; i < factor.size(); ++i) {
-				if (draw.blendFactorMask & (1u << i))
-					factor[i] = draw.blendFactor[i];
+				if (draw->blendFactorMask & (1u << i))
+					factor[i] = draw->blendFactor[i];
 			}
 			list->OMSetBlendFactor(factor.data());
 		}
@@ -1500,8 +1506,10 @@ public:
 			DX12_DIAG_ELAPSED_US(applySegmentBegin));
 
 		DX12_DIAG_QPC_RESET(applySegmentBegin);
-		if (!replacement->skip)
+		if (!replacement->skip) {
+			const DX12CallerPipelineScope layoutScope(commandList, replacement->originalLayoutPipeline.Get());
 			drawExecutor.ExecuteOriginalDraw(draw);
+		}
 		if (orderedSrvPatches && applySharedSrvPatches)
 			DX12ModRestoreDrawSrvReplacement(commandList, replacement);
 
