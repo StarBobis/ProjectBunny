@@ -17,7 +17,7 @@ run = CommandListApply
 
 `run` 调用已声明的列表。上例在主交换链每次实际呈现前更新 `x0`，游戏在这一帧没有发出 draw 时也会执行。写成 `post x0 = ...` 则在原生 Present 或 Present1 返回后赋值。测试呈现（`DXGI_PRESENT_TEST`）和次交换链不会触发这两个阶段。
 
-这套时序适用于标量命令、命名资源引用及独立绘制到后缓冲区的 VS/PS 元素。独立元素可以用 `ib = Resource名称` 绑定自己的索引缓冲，再执行 `drawindexed`、`drawindexedinstanced` 或 `drawindexed = auto`。从调用者继承图形状态、使用游戏顶点绑定或运行计算命令的调用链，仍由本帧首个适用 draw 触发，在无绘制帧会跳过执行。
+这套时序适用于标量命令、命名资源引用及独立绘制到后缓冲区的 VS/PS 元素。独立元素可以绑定自己的 `ib`、`vb0` 等资源。`drawindexed = auto` 根据当前索引缓冲计算索引数，使用 `SV_VertexID` 生成顶点时还可用 `draw = auto` 根据 VB0 计算顶点数。依赖游戏输入布局、继承调用者图形状态或运行计算命令的调用链仍由本帧首个适用 draw 触发，在无绘制帧会跳过执行。
 
 ## 命令范围
 

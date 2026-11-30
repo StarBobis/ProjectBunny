@@ -750,13 +750,9 @@ namespace
 {
 	std::atomic<UINT64> sCustomShaderCacheGeneration{0};
 
-	// Lazily retire every custom-shader cache once per mod generation. Doing it
-	// at present time (the only consumer) avoids cross-thread deletion against
-	// the reload path; a stale PSO or bytecode would otherwise survive an
-	// F10-style reload forever because the pipeline cache keys never expire.
-	//
-	// It has to run BEFORE the composer resolves its channel and surface cache,
-	// because clearing those leaves the previously fetched pointers dangling.
+	// A reload changes the GPU objects the next draw may use. Retire the old
+	// generation before resolving channel/surface pointers and only after its
+	// last submission finishes. CPU shader blobs are invalidated at INI load.
 	bool RetireCustomShaderCachesForGeneration()
 	{
 		const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
@@ -764,12 +760,11 @@ namespace
 			return true;
 		if (!Bunny::DX12PresentOverlayChannel::AllRetired())
 			return false;
-		Bunny::DX12PresentOverlayChannel::ClearIndexBuffers();
+		Bunny::DX12PresentOverlayChannel::ClearInputBuffers();
 		Bunny::DX12CustomShaderPipelineCache::ClearAll();
 		Bunny::DX12IniParamsTexture::ClearAll();
 		Bunny::DX12CustomShaderTableHeap::ClearAll();
 		Bunny::DX12CustomShaderSurfaceCache::ClearAll();
-		Bunny::DX12CustomShaderCompile::ClearCache();
 		sCustomShaderCacheGeneration.store(reloadGeneration, std::memory_order_release);
 		return true;
 	}
@@ -863,6 +858,7 @@ bool DX12ModRecordPresentOverlay(
 		return false;
 
 	bool anyDrawn = false;
+	UINT previousVertexSlots = 0;
 	for (const DX12ModIaReplacement::CustomElementRecord &record : records) {
 		const Bunny::DX12CustomShaderElementSpec &spec = record.spec;
 		if (!spec.hasStage[0] || !spec.hasStage[4]) {
@@ -871,13 +867,18 @@ bool DX12ModRecordPresentOverlay(
 			continue;
 		}
 		D3D12_INDEX_BUFFER_VIEW indexView{};
+		const UINT vertices = channel.BindVertexBuffers(commandList, record.vertexBuffers, previousVertexSlots);
 		UINT count = record.drawCount;
 		if (!record.indexResource.empty()) {
-			indexView = channel.IndexBufferView(record.indexResource);
+			indexView = channel.ResolveInputBuffer(record.indexResource).index;
 			const UINT available = migoto::IndexCount(indexView.SizeInBytes, 0, indexView.Format);
-			if (record.autoIndexCount)
+			if (record.autoCount)
 				count = available;
 			if (!indexView.BufferLocation || !count || record.drawStart > available || count > available - record.drawStart)
+				continue;
+		} else if (record.autoCount) {
+			count = vertices;
+			if (!count)
 				continue;
 		}
 		// Per-element table region + ini-params upload region (shared

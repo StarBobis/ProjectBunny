@@ -863,7 +863,7 @@ inline bool MigotoCommandListParserText::ParseDrawArgs(
 	if (!action || expectedArgs > 5)
 		return false;
 
-	const bool allowsExpressions = expectedArgs >= 4 || action->kind == CommandListActionKind::DrawIndexed;
+	const bool allowsExpressions = action->kind == CommandListActionKind::Draw || action->kind == CommandListActionKind::DrawIndexed;
 	const bool parsed = migoto::VisitDrawArguments(value, expectedArgs,
 		[&](size_t index, std::wstring_view argument) {
 			std::wstring token = IniDocumentText::Trim(std::wstring(argument));

@@ -1,32 +1,24 @@
 // DX12ModRuntimeLoad.cpp: mod runtime ini load/reload, config-driven index builders and runtime snapshots.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "IniLogSettings.h"
+#include "DxgiFormatNames.h"
 #include "DX12ModRuntimeInternal.h"
 #include "bounded_path_format.h"
 
 DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format)
 {
-	std::wstring value = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(format));
+	auto value = Bunny::IniDocumentText::Trim(format);
+	if (value.size() >= 12 && !_wcsnicmp(value.c_str(), L"DXGI_FORMAT_", 12))
+		value.erase(0, 12);
 	if (value.empty())
 		return DXGI_FORMAT_UNKNOWN;
-	if (value.rfind(L"dxgi_format_", 0) == 0)
-		value = value.substr(12);
-	if (value == L"r16_uint")
-		return DXGI_FORMAT_R16_UINT;
-	if (value == L"r32_uint")
-		return DXGI_FORMAT_R32_UINT;
-	if (value == L"r32_float")
-		return DXGI_FORMAT_R32_FLOAT;
-	if (value == L"r32g32b32a32_float")
-		return DXGI_FORMAT_R32G32B32A32_FLOAT;
-	if (value == L"r32g32b32a32_uint")
-		return DXGI_FORMAT_R32G32B32A32_UINT;
-
+	// Keep decimal IDs (including the prefixed spelling) used in existing DX12 configs.
 	wchar_t *end = nullptr;
-	unsigned long numeric = wcstoul(value.c_str(), &end, 10);
-	if (end && *end == L'\0')
+	const auto numeric = std::wcstoul(value.c_str(), &end, 10);
+	if (end != value.c_str() && !*end)
 		return static_cast<DXGI_FORMAT>(numeric);
-	return DXGI_FORMAT_UNKNOWN;
+	const auto named = ParseFormatString(value.c_str(), false);
+	return named == static_cast<DXGI_FORMAT>(-1) ? DXGI_FORMAT_UNKNOWN : named;
 }
 
 
@@ -1453,6 +1445,8 @@ bool DX12ModRuntimeLoad(
 		customShaderElements;
 	Bunny::DX12CustomShaderElementParser::BuildRegistry(
 		commandLists, &customShaderElements);
+	// Reflection and PSO creation share owned bytecode for this configuration.
+	Bunny::DX12CustomShaderCompile::ClearCache();
 	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements);
 #if DX12_TIMING_BUILD
 	// TIMING-build trace: dump every registered hotkey binding so the log

@@ -9,7 +9,7 @@
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
 | 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
 | 资源与匹配 | 基本文件资源、别名、固定槽捕获、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
-| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、二进制着色器替换、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引并绘制 | 其他阶段替换、图形状态合并、顶点输入布局和流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
+| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、二进制着色器替换、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲并绘制 | 其他阶段替换、图形状态合并、游戏顶点输入布局覆盖和流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
 | 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
 
 每轮用生产入口做功能回归，共享逻辑同时跑 DX11 回归。驱动特有能力按具体效果评估。WARP 或离线配置回归覆盖的阶段与实机游戏复测分别记录。
@@ -49,6 +49,20 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-11-30 交接 · 第 35 轮
+
+基线为 `8a08857`。独立 Present 元素支持逐行改绑或清空 `vb0` 至 `vb31`，`draw = auto` 只取该次绘制的 VB0。Mod 的索引和顶点视图共用按设备和资源名管理的缓冲区，跨重载沿用第 34 轮的 GPU fence 释放机制。普通双参数 `draw` 也可计算数量和起始顶点，数量求值为零时保留显式零绘制语义。
+
+对照 DX11 的 `FillInMissingInfo` 和 `get_vertex_count_from_current_vb` 后，把命名缓冲的步长选择和两端原有的 77 项 DXGI 格式大小映射抽到了 `src/common`。已按基线源码逐项核对格式与字节数。对于带有顶点绑定的 Present，加载时检查 VS 的输入签名，依赖游戏顶点属性的调用链继续在游戏 draw 入口触发。独立着色器可以读取 `SV_VertexID`、`SV_InstanceID`。用法见[图形元素](../usage/dx12/custom-shaders.md)。
+
+WARP 的双槽几何测试发现，旧 DX12 资源加载器只识别五种格式名，导致 `R32G32_FLOAT` 位置缓冲的默认步长取了整个文件大小。本轮让 `ParseDx12ResourceFormat` 直接读取 DX11 的格式名称表，保留原有的十进制编号和 `DXGI_FORMAT_` 前缀。格式用途和设备支持仍由实际创建 IB、SRV 或 UAV 的接口各自检查。
+
+DX12 Release 完整 CTest 为 17/17。实际 Present/Present1 像素读回覆盖父阶段绑定、逐条别名快照、非整除步长、缺失文件、越界步长、显式零数量和重载后的顶点数量变化。另用已知输入布局走生产绑定函数，在槽 0 读取位置、槽 31 读取颜色，清空高槽后再次绘制，核对红、蓝两半的像素。回归还遍历 DX11 表中的全部 116 个格式名称。初次测试管线创建失败，补齐测试像素着色器的输入签名后暴露出资源格式解析缺陷，修复后整组通过。日志见 `build/r35-vertex-audit.log`、`build/r35-verified-vertex-audit.log`、`build/r35-dx12-ctest.log`。
+
+DX11 上游为 `9c6b40d5`，新增提交为 0。DX11 DLL、回归程序均已重新构建，17/17 CTest 和独立 F-155 WARP 用例通过。VitePress 构建通过。x64 Release TIMING 包的三个 DLL 与构建输出 SHA-256 一致，`d3d12.dll` 为 `2B9EB45F106F19ECC5A3DEE4E62BED85B69D4F7255D7629D3D0FC3BFF53CD7FF`，独立 WARP 进程的调试层、Hunting 和 HUD 检查通过。日志见 `build/r35-dx11-ctest.log`、`build/r35-dx11-f155.log`、`build/r35-format-package.log`、`build/r35-package-hud.log`。目标游戏与硬件 GPU 待验证。
+
+下一轮可从游戏布局覆盖接手。DX11 现有配置使用 `vb0->elementformat(position,0)` 和 `vb1->elementoffset(texcoord,0)` 修改已绑定布局。`src/DirectX11/tests/layout_override_regression.cpp` 覆盖动态语义索引、格式大小变化后的偏移修正和恢复原布局。DX12 已有 `DX12ResolveCallerGraphicsPipeline` 和 `DX12CallerPipelineScope` 管理调用者 PSO 变体与恢复，可沿此入口验证正常 draw、原生 PSO 创建失败和热重载。
 
 ## 2026-11-30 交接 · 第 34 轮
 

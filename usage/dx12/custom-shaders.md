@@ -99,6 +99,10 @@ run = CustomShaderPanel
 
 要绘制其中一段，可以写 `drawindexed = 6, $first, -2`，三个参数依次为索引数、首索引和有符号基顶点。`drawindexedinstanced` 还可指定实例数和首实例。文件缺失、`ib = null` 或索引范围超过视图时会跳过对应绘制。修改索引文件后按 F10 重载。
 
+如果顶点着色器用 `SV_VertexID` 生成顶点，可以用 Mod 缓冲区的长度控制顶点数。在上例的图形元素中设置 `vb0 = ResourceRows`，并将绘制命令改为 `draw = auto`。例如 `ResourceRows` 的 `stride = 12` 且文件为 74 字节时，绘制 6 个顶点。显式绘制也可以写成 `draw = $count, $first`。
+
+独立元素可以逐条改绑或清空 `vb0` 至 `vb31`。自动计数始终使用当前 VB0。优先采用资源的 `stride`，省略时按 `format` 的元素大小计算，两者均缺省时按整个缓冲区作为一个元素。VB0 缺失、数据不足一个元素或步长超过 2048 字节时，自动绘制会跳过。独立 Present 使用空输入布局。顶点着色器从 `POSITION`、`TEXCOORD` 等属性读取数据时需要游戏输入布局，相关调用链走游戏绘制入口。
+
 三种 `auto` 写法适用于普通替换命令列表。数量按实际绑定的视图计算，游戏绑定和 Mod 替换绑定都可用。未绑定、步长为零、索引格式不支持或数据不足一个元素时，跳过该次绘制。旧版 DX12 的 `drawindexed = auto` 会继承调用者的实例范围，依赖这一行为的 Mod 请改用 `drawindexedinstanced = auto`。
 
 完整图形文件结构见[常用写法](./recipes)。

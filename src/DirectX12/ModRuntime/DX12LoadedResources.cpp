@@ -2,6 +2,7 @@
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
+#include "IaBufferElementCount.h"
 
 
 // Exported upload-channel state for the ExecuteCommandLists wrapper: the game
@@ -885,12 +886,12 @@ bool DX12ResolveStaticIaReplacement(
 }
 
 
-D3D12_INDEX_BUFFER_VIEW Bunny::DX12PresentOverlayChannel::IndexBufferView(const std::wstring &name)
+const Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayChannel::ResolveInputBuffer(const std::wstring &name)
 {
-	auto [entry, inserted] = mIndexBuffers.try_emplace(name);
+	auto [entry, inserted] = mInputBuffers.try_emplace(name);
 	auto &buffer = entry->second;
 	if (!inserted)
-		return buffer.view;
+		return buffer;
 
 	// The phased Present owns gKeyFrameMutex, which also serializes INI publication.
 	auto config = gModResources.find(name);
@@ -898,31 +899,53 @@ D3D12_INDEX_BUFFER_VIEW Bunny::DX12PresentOverlayChannel::IndexBufferView(const 
 		config = std::find_if(gModResources.begin(), gModResources.end(),
 			[&](const auto &item) { return !_wcsicmp(item.first.c_str(), name.c_str()); });
 	if (config == gModResources.end() || config->second.recordingComputeResource || !ResourceConfigLooksLikeBuffer(config->second))
-		return {};
-	const auto format = ParseDx12ResourceFormat(config->second.format);
-	if (!config->second.format.empty() && format != DXGI_FORMAT_R16_UINT && format != DXGI_FORMAT_R32_UINT)
-		return {};
-
+		return buffer;
 	const auto *loaded = EnsureLoadedResourceForPreSkin(mDevice, config->first);
 	if (!loaded || !loaded->resource)
-		return {};
+		return buffer;
 	Microsoft::WRL::ComPtr<ID3D12Device> owner;
 	if (FAILED(loaded->resource->GetDevice(IID_PPV_ARGS(&owner))))
-		return {};
+		return buffer;
+	// Recreate the resource on this device when the scene cache belongs to a previous primary device.
+	DX12ResidentResourceBuildResult local;
 	if (DX12Wrapper::Unwrap(owner.Get()) == DX12Wrapper::Unwrap(mDevice)) {
-		buffer.view = loaded->IndexView();
 		buffer.resource = loaded->resource;
 	} else {
-		// A recreated primary chain can use another device with the same INI. The
-		// scene's resident buffer remains owned by its original device.
-		DX12ResidentResourceBuildResult local;
 		BuildLoadedBufferResource(mDevice, config->first, config->second, gBaseDir, &local);
-		if (local.available) {
-			buffer.view = local.resource.IndexView();
-			buffer.resource.Attach(local.resource.resource);
-		}
+		if (!local.available)
+			return buffer;
+		loaded = &local.resource;
+		buffer.resource.Attach(local.resource.resource);
 	}
-	return buffer.view;
+	const auto view = loaded->IndexView();
+	if (config->second.format.empty() || loaded->format == DXGI_FORMAT_R16_UINT || loaded->format == DXGI_FORMAT_R32_UINT)
+		buffer.index = view;
+	const UINT stride = migoto::BufferBindingStride(loaded->stride, loaded->format, view.SizeInBytes);
+	if (stride && stride <= D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
+		buffer.vertex = {view.BufferLocation, view.SizeInBytes, stride};
+	return buffer;
+}
+
+// Rebind the full prefix touched by either draw so null bindings clear old IA slots.
+// The count for draw=auto comes exclusively from VB0, as it does in DX11.
+UINT Bunny::DX12PresentOverlayChannel::BindVertexBuffers(ID3D12GraphicsCommandList *list,
+	const std::vector<std::pair<UINT, std::wstring>> &bindings, UINT &previousSlots)
+{
+	if (bindings.empty() && !previousSlots)
+		return 0;
+	std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> views{};
+	UINT slots = 0;
+	for (const auto &[slot, name] : bindings) {
+		if (slot >= views.size())
+			continue;
+		views[slot] = ResolveInputBuffer(name).vertex;
+		slots = (std::max)(slots, slot + 1);
+	}
+	const UINT count = (std::max)(slots, previousSlots);
+	if (count)
+		list->IASetVertexBuffers(0, count, views.data());
+	previousSlots = slots;
+	return migoto::BufferElementCount(views[0].SizeInBytes, 0, views[0].StrideInBytes);
 }
 
 static std::atomic<bool> sHasRetiredLoadedResources{false};

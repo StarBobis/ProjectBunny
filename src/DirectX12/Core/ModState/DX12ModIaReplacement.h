@@ -379,7 +379,8 @@ public:
 		std::vector<std::pair<UINT, std::wstring>> textureSlots;
 		std::wstring indexResource;
 		INT baseVertex = 0;
-		bool autoIndexCount = false;
+		bool autoCount = false;
+		std::vector<std::pair<UINT, std::wstring>> vertexBuffers;
 		UINT drawCount = 4;
 		UINT drawStart = 0;
 		UINT drawInstanceCount = 1;

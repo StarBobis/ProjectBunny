@@ -21,10 +21,28 @@ bool StandaloneElement(const Bunny::DX12CustomShaderElementSpec &spec)
 	return _wcsicmp(spec.stageFiles[0].c_str(), L"null") && _wcsicmp(spec.stageFiles[4].c_str(), L"null");
 }
 
+bool NeedsGameInputLayout(const Bunny::DX12CustomShaderElementSpec &spec)
+{
+	const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(spec.stageFiles[0], spec.sourceDir, L"");
+	const auto shader = Bunny::DX12CustomShaderCompile::CompileStage(path, 0, nullptr);
+	Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
+	D3D12_SHADER_DESC desc{};
+	if (!shader || FAILED(Bunny::DX12CustomShaderCompile::Reflect(shader.data, shader.size, &reflection)) ||
+		FAILED(reflection->GetDesc(&desc)))
+		return true;
+	for (UINT i = 0; i < desc.InputParameters; ++i) {
+		D3D12_SIGNATURE_PARAMETER_DESC input{};
+		if (FAILED(reflection->GetInputParameterDesc(i, &input)) ||
+			(input.SystemValueType != D3D_NAME_VERTEX_ID && input.SystemValueType != D3D_NAME_INSTANCE_ID))
+			return true;
+	}
+	return false;
+}
+
 bool IsPresentDraw(Bunny::CommandListActionKind kind)
 {
 	using Kind = Bunny::CommandListActionKind;
-	return kind == Kind::Draw || kind == Kind::DrawIndexed || kind == Kind::DrawIndexedAuto;
+	return kind == Kind::Draw || kind == Kind::DrawAuto || kind == Kind::DrawIndexed || kind == Kind::DrawIndexedAuto;
 }
 
 bool IsNamedBinding(const std::wstring &value)
@@ -47,6 +65,8 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 		return !action.batchDraws;
 	case Kind::ResourceAssignment:
 		return bool(action.preparedResourceReference);
+	case Kind::SetVertexBuffer:
+		return action.target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && IsNamedBinding(action.resource);
 	case Kind::SetIndexBuffer:
 		return IsNamedBinding(action.resource);
 	case Kind::SetShaderResource:
@@ -63,6 +83,7 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 		}
 		return element;
 	case Kind::Draw:
+	case Kind::DrawAuto:
 	case Kind::DrawIndexed:
 	case Kind::DrawIndexedAuto:
 		return element;
@@ -71,17 +92,24 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 	}
 }
 
-void BindPixelTexture(DX12PresentCall &call, const Bunny::CommandListAction &action)
+std::wstring ResolvePresentBinding(const std::wstring &resource)
 {
-	auto &textures = call.pixelTextures;
+	auto name = gResourceAliases.Resolve(Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(resource));
+	if (!_wcsicmp(name.c_str(), L"null"))
+		name.clear();
+	return name;
+}
+
+void BindPresentSlot(std::vector<std::pair<UINT, std::wstring>> &slots, const Bunny::CommandListAction &action)
+{
 	const auto slot = action.target.slot;
-	auto found = std::find_if(textures.begin(), textures.end(), [slot](const auto &item) { return item.first == slot; });
-	auto name = gResourceAliases.Resolve(Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource));
-	if (name.empty() || !_wcsicmp(name.c_str(), L"null")) {
-		if (found != textures.end())
-			textures.erase(found);
-	} else if (found == textures.end()) {
-		textures.emplace_back(slot, std::move(name));
+	auto found = std::find_if(slots.begin(), slots.end(), [slot](const auto &item) { return item.first == slot; });
+	auto name = ResolvePresentBinding(action.resource);
+	if (name.empty()) {
+		if (found != slots.end())
+			slots.erase(found);
+	} else if (found == slots.end()) {
+		slots.emplace_back(slot, std::move(name));
 	} else {
 		found->second = std::move(name);
 	}
@@ -103,6 +131,10 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 			program->elements.emplace(key, spec);
 		}
 	}
+	using Kind = Bunny::CommandListActionKind;
+	bool hasVertexBindings = false;
+	bool hasVertexBinding0 = false;
+	bool hasAutoVertexDraw = false;
 	bool hasIndexBinding = false;
 	bool hasIndexedDraw = false;
 	for (const auto &[name, body] : lists) {
@@ -110,17 +142,22 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 		bool draws = false;
 		for (const auto *actions : {&body.pre, &body.post}) {
 			for (const auto &action : *actions) {
-				if (action.kind == Bunny::CommandListActionKind::Run &&
+				if (action.kind == Kind::Run &&
 					!lists.contains(Bunny::IniDocumentText::ToLower(action.commandList)))
 					return {};
-				if (program->elements.empty() && (action.kind == Bunny::CommandListActionKind::SetShaderResource ||
-					action.kind == Bunny::CommandListActionKind::SetIndexBuffer))
+				if (program->elements.empty() && (action.kind == Kind::SetShaderResource ||
+					action.kind == Kind::SetIndexBuffer || action.kind == Kind::SetVertexBuffer))
 					return {};
 				if (!CanRunAtPresent(action, element))
 					return {};
-				hasIndexBinding |= action.kind == Bunny::CommandListActionKind::SetIndexBuffer;
-				hasIndexedDraw |= action.kind == Bunny::CommandListActionKind::DrawIndexed ||
-					action.kind == Bunny::CommandListActionKind::DrawIndexedAuto;
+				if (action.kind == Kind::SetVertexBuffer) {
+					hasVertexBindings = true;
+					hasVertexBinding0 |= action.target.slot == 0;
+				}
+				hasAutoVertexDraw |= action.kind == Kind::DrawAuto;
+				hasIndexBinding |= action.kind == Kind::SetIndexBuffer;
+				hasIndexedDraw |= action.kind == Kind::DrawIndexed ||
+					action.kind == Kind::DrawIndexedAuto;
 				draws |= IsPresentDraw(action.kind);
 			}
 		}
@@ -128,8 +165,11 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 		if (element && !draws)
 			return {};
 	}
-	// An indexed program with no binding of its own needs the game recording context.
-	if (hasIndexedDraw && !hasIndexBinding)
+	// Counts derived from a game binding need the original recording context.
+	if ((hasIndexedDraw && !hasIndexBinding) || (hasAutoVertexDraw && !hasVertexBinding0))
+		return {};
+	if (hasVertexBindings && std::any_of(program->elements.begin(), program->elements.end(),
+		[](const auto &entry) { return NeedsGameInputLayout(entry.second); }))
 		return {};
 	program->lists = std::move(lists);
 	return program;
@@ -153,6 +193,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	if (call.generation != generation) {
 		call.pixelTextures.clear();
 		call.indexResource.clear();
+		call.vertexBuffers.clear();
 		call.generation = generation;
 	}
 	if (!post || program.firstSample) {
@@ -174,11 +215,11 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
 		using Kind = Bunny::CommandListActionKind;
 		if (action.kind == Kind::SetShaderResource) {
-			BindPixelTexture(call, action);
+			BindPresentSlot(call.pixelTextures, action);
+		} else if (action.kind == Kind::SetVertexBuffer) {
+			BindPresentSlot(call.vertexBuffers, action);
 		} else if (action.kind == Kind::SetIndexBuffer) {
-			call.indexResource = gResourceAliases.Resolve(Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource));
-			if (!_wcsicmp(call.indexResource.c_str(), L"null"))
-				call.indexResource.clear();
+			call.indexResource = ResolvePresentBinding(action.resource);
 		} else if (action.kind == Kind::ResourceAssignment) {
 			DX12CommandListExecutor::RegisterResourceAlias(action);
 		} else if (IsPresentDraw(action.kind) && shader) {
@@ -204,8 +245,9 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			if (draw.indexed) {
 				record.indexResource = call.indexResource;
 				record.baseVertex = draw.baseVertex;
-				record.autoIndexCount = draw.autoCount;
 			}
+			record.vertexBuffers = call.vertexBuffers;
+			record.autoCount = draw.autoCount;
 			record.drawCount = draw.count;
 			record.drawStart = draw.start;
 			record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;

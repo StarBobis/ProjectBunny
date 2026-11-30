@@ -1,9 +1,18 @@
 #pragma once
 
 #include <cstdint>
-#include <dxgiformat.h>
+#include "DxgiFormatSize.h"
 
 namespace migoto {
+
+// A named buffer reference inherits its declared stride, typed format size, or full byte width.
+constexpr std::uint32_t BufferBindingStride(std::uint32_t stride, DXGI_FORMAT format, std::uint32_t bytes)
+{
+    if (stride)
+        return stride;
+    const auto typed = DxgiFormatSize(format);
+    return typed ? typed : bytes;
+}
 
 constexpr std::uint32_t BufferElementCount(std::uint32_t bytes, std::uint32_t offset, std::uint32_t stride)
 {

@@ -2992,11 +2992,7 @@ static void FillInMissingInfo(ResourceCopyTargetType type, ID3D11Resource* resou
     }
     if (*format == DXGI_FORMAT_UNKNOWN)
         *format = GetTextureFormat(resource, dimension);
-    if (!*stride) {
-        *stride = dxgi_format_size(*format);
-        if (!*stride)
-            *stride = *buf_size;
-    }
+    *stride = migoto::BufferBindingStride(*stride, *format, *buf_size);
 }
 
 static std::wstring DumpRangeLabel(double first, unsigned index)

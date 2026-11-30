@@ -1097,13 +1097,20 @@ public:
 
 	// Accessed under ComposeMutex. Keep the buffer behind each GPU address alive until
 	// all submissions of this generation retire, including across a configuration reload.
-	D3D12_INDEX_BUFFER_VIEW IndexBufferView(const std::wstring &name);
+	struct InputBuffer {
+		Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+		D3D12_INDEX_BUFFER_VIEW index{};
+		D3D12_VERTEX_BUFFER_VIEW vertex{};
+	};
+	const InputBuffer &ResolveInputBuffer(const std::wstring &name);
+	UINT BindVertexBuffers(ID3D12GraphicsCommandList *list,
+		const std::vector<std::pair<UINT, std::wstring>> &bindings, UINT &previousSlots);
 
-	static void ClearIndexBuffers()
+	static void ClearInputBuffers()
 	{
 		std::lock_guard lock(Mutex());
 		for (auto &entry : Instances())
-			entry.second->mIndexBuffers.clear();
+			entry.second->mInputBuffers.clear();
 	}
 
 	UINT RecordingSlot() const { return mCursor; }
@@ -1306,11 +1313,7 @@ private:
 
 	ID3D12Device *mDevice = nullptr;
 	UINT mSlotCount = 0;
-	struct IndexBuffer {
-		Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-		D3D12_INDEX_BUFFER_VIEW view{};
-	};
-	std::unordered_map<std::wstring, IndexBuffer> mIndexBuffers;
+	std::unordered_map<std::wstring, InputBuffer> mInputBuffers;
 	Slot mSlots[kSlots];
 	ID3D12CommandQueue *mQueue = nullptr;
 	bool mFaulted = false;

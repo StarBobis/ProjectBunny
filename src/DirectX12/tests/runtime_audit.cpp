@@ -2672,6 +2672,148 @@ std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *
 	return pixels;
 }
 
+// Supply a known IA layout to observe the bytes and slot clears produced by the
+// same binding routine used at Present. Standalone procedural shaders need no layout.
+void TestVertexSlotData(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain)
+{
+	constexpr char vsText[] = "struct V{float4 p:SV_Position;float4 c:COLOR;};"
+		"V main(float2 p:POSITION,float4 c:COLOR){V v;v.p=float4(p,0,1);v.c=c;return v;}";
+	constexpr char psText[] = "float4 main(float4 p:SV_Position,float4 c:COLOR):SV_Target{return float4(c.r,c.g,1-c.r-c.g,1);}";
+	ComPtr<ID3DBlob> vs, ps;
+	Check(D3DCompile(vsText, sizeof(vsText)-1, nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs, nullptr));
+	Check(D3DCompile(psText, sizeof(psText)-1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps, nullptr));
+	const D3D12_INPUT_ELEMENT_DESC inputs[]{
+		{"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		{"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 31, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
+	Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc({}, DXGI_FORMAT_R8G8B8A8_UNORM, vs.Get(), ps.Get(), &pipeline);
+	pipeline.pRootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
+	pipeline.InputLayout = {inputs, ARRAYSIZE(inputs)};
+	pipeline.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	ComPtr<ID3D12PipelineState> pso;
+	Require(SUCCEEDED(device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&pso))), "create the two-slot IA pipeline");
+	ComPtr<ID3D12Resource> wrapped, target;
+	Check(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&wrapped)));
+	Check(DX12Wrapper::Unwrap(wrapped.Get())->QueryInterface(IID_PPV_ARGS(&target)));
+	D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+	ComPtr<ID3D12DescriptorHeap> heap;
+	Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap)));
+	auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateRenderTargetView(target.Get(), nullptr, rtv);
+	List commands(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *list = commands.list.Get();
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET};
+	list->ResourceBarrier(1, &barrier);
+	const float background[]{0,1,0,1};
+	list->ClearRenderTargetView(rtv, background, 0, nullptr);
+	list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+	const D3D12_VIEWPORT viewport{0,0,64,64,0,1};
+	list->RSSetViewports(1, &viewport);
+	list->SetPipelineState(pso.Get());
+	list->SetGraphicsRootSignature(pipeline.pRootSignature);
+	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	auto *channel = Bunny::DX12PresentOverlayChannel::ForDevice(device);
+	UINT previousSlots = 0;
+	const D3D12_RECT left{0,0,32,64}, right{32,0,64,64};
+	list->RSSetScissorRects(1, &left);
+	const UINT first = channel->BindVertexBuffers(list, {{0,L"ResourcePositions"},{31,L"ResourceRed"}}, previousSlots);
+	Require(first == 3 && previousSlots == 32, "non-contiguous slots bind actual positions and colors");
+	list->DrawInstanced(first, 1, 0, 0);
+	list->RSSetScissorRects(1, &right);
+	list->DrawInstanced(channel->BindVertexBuffers(list, {{0,L"ResourcePositions"}}, previousSlots), 1, 0, 0);
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	list->ResourceBarrier(1, &barrier);
+	Check(list->Close());
+	commands.Submit(queue);
+	Drain(device, queue);
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xff0000ff, 0xffff0000},
+		"IA fetches vertex positions and slot-31 colors, then clears the stale color slot on the next draw");
+}
+
+template<class Load>
+void TestPresentVertexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain,
+	const std::filesystem::path &dir, const Load &load)
+{
+	for (UINT i = 0; i < std::size(DXGIFormats); ++i) {
+		const std::string_view name = DXGIFormats[i];
+		Require(ParseDx12ResourceFormat(std::wstring(name.begin(), name.end())) == static_cast<DXGI_FORMAT>(i),
+			"named DX12 resources use the same format IDs as DX11");
+	}
+	Require(ParseDx12ResourceFormat(L" DXGI_FORMAT_42 ") == DXGI_FORMAT_R32_UINT &&
+		ParseDx12ResourceFormat(L"42") == DXGI_FORMAT_R32_UINT &&
+		ParseDx12ResourceFormat(L"R32_FLOAT_typo") == DXGI_FORMAT_UNKNOWN, "numeric IDs, prefixes and malformed formats");
+	const auto writeBytes = [&](const char *name, size_t count) {
+		std::ofstream file(dir / name, std::ios::binary);
+		std::vector<char> bytes(count);
+		file.write(bytes.data(), count);
+		Require(file.good(), "write vertex buffer fixture");
+	};
+	const std::array<float, 6> positions{-1,-1, 3,-1, -1,3};
+	const std::array<uint32_t, 3> red{0xff0000ff, 0xff0000ff, 0xff0000ff};
+	std::ofstream(dir / "positions.vb", std::ios::binary).write(reinterpret_cast<const char *>(positions.data()), sizeof(positions));
+	std::ofstream(dir / "red.vb", std::ios::binary).write(reinterpret_cast<const char *>(red.data()), sizeof(red));
+	writeBytes("six.vb", 74);
+	writeBytes("three.vb", 13);
+	writeBytes("short.vb", 3);
+	std::ofstream(dir / "vertex-count.hlsl") <<
+		"struct V{float4 p:SV_Position;nointerpolation uint tri:TEXCOORD0;};"
+		"V main(uint i:SV_VertexID){V v;v.tri=i/3;i%=3;v.p=float4(i==1?3:-1,i==2?3:-1,0,1);return v;}";
+	std::ofstream(dir / "vertex-color.hlsl") <<
+		"Texture1D<float4> params:register(t120);float4 main(float4 p:SV_Position,nointerpolation uint tri:TEXCOORD0):SV_Target{"
+		"float4 v=params.Load(int2(4,0));if(v.y!=0 && tri!=(uint)(p.x>=32))discard;"
+		"return float4(v.x==1||v.x==4,v.x==2||v.x==4,v.x==4,1);}";
+	const std::string ini =
+		"global $count=3\nglobal $start=0\n[Present]\nResourceAlias=ref ResourceSix\nvb0=ref ResourceAlias\n"
+		"ResourceAlias=ref ResourceThree\npost run=CustomShaderVB\n"
+		"[CustomShaderVB]\nvs=vertex-count.hlsl\nps=vertex-color.hlsl\ncull=none\n"
+		"x4=0\ny4=0\ndraw=$count,$start\ny4=1\nx4=1\ndraw=auto\n"
+		"vb0=ResourceAlias\nx4=2\ndraw=auto\nx4=4\ny4=0\nvb31=ResourceSix\nvb0=null\ndraw=auto\n"
+		"vb0=ResourceShort\ndraw=auto\nvb0=ResourceRaw\ndraw=auto\nvb0=ResourceOversize\ndraw=auto\n"
+		"vb0=ResourceMissing\ndraw=auto\ndraw=$count-3,0\n"
+		"[ResourceSix]\ntype=Buffer\nstride=12\nformat=R32G32B32A32_FLOAT\nfilename=six.vb\n"
+		"[ResourceThree]\nformat=R32_FLOAT\nfilename=three.vb\n[ResourceRaw]\nfilename=three.vb\n"
+		"[ResourceShort]\nstride=4\nfilename=short.vb\n[ResourceOversize]\nstride=2049\nfilename=three.vb\n"
+		"[ResourceMissing]\nstride=4\nfilename=absent.vb\n"
+		"[ResourcePositions]\nformat=dxgi_format_R32g32_FLOAT\nfilename=positions.vb\n"
+		"[ResourceRed]\nformat=R8G8B8A8_UNORM\nfilename=red.vb\n";
+	load(ini);
+	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "self-contained vertex bindings run on the swap chain");
+	DXGI_PRESENT_PARAMETERS parameters{};
+	Check(chain->Present1(0, 0, &parameters));
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xff00ff00, 0xff0000ff},
+		"VB0 across phases draws two red triangles, the rebound typed buffer paints only the left triangle green");
+	auto *channel = Bunny::DX12PresentOverlayChannel::ForDevice(device);
+	Require(channel && channel->ResolveInputBuffer(L"ResourceRaw").vertex.StrideInBytes == 13 &&
+		!channel->ResolveInputBuffer(L"ResourceOversize").vertex.BufferLocation, "whole-buffer stride and native stride limit");
+	TestVertexSlotData(device, queue, chain);
+	writeBytes("six.vb", 36);
+	writeBytes("absent.vb", 12);
+	Check(chain->Present(0, 0));
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xff00ff00, 0xff0000ff},
+		"cached resident vertex buffers and missing files keep their generation");
+	load(ini);
+	Check(chain->Present(0, 0));
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xffffffff, 0xffffffff},
+		"reload retries a missing VB, whose explicit stride draws a full triangle");
+	std::filesystem::remove(dir / "absent.vb");
+	load(ini);
+	Check(chain->Present(0, 0));
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xff00ff00, 0xff000000},
+		"reloaded VB0 size removes the right triangle");
+	std::ofstream(dir / "game-layout.hlsl") << "float4 main(float2 p:POSITION):SV_Position{return float4(p,0,1);}";
+	load("global $runs=0\n[Present]\n$runs=$runs+1\npost run=CustomShaderVB\n"
+		"[CustomShaderVB]\nvs=game-layout.hlsl\nps=vertex-color.hlsl\nvb0=ResourceSix\ndraw=auto\n");
+	Require(DX12ModPresentReplacementPendingForCurrentPresent(), "a vertex shader reading POSITION needs the game layout");
+	Check(chain->Present(0, 0));
+	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$runs") == 0, "a game layout dependency preserves the whole list's timing");
+	load("global $runs=0\n[Present]\n$runs=$runs+1\nrun=CustomShaderVB\n"
+		"[CustomShaderVB]\nvs=vertex-count.hlsl\nps=vertex-color.hlsl\nvb31=ResourceSix\ndraw=auto\n");
+	Require(DX12ModPresentReplacementPendingForCurrentPresent(), "binding only VB31 cannot supply the game's VB0");
+	for (const char *name : {"positions.vb", "red.vb", "six.vb", "three.vb", "short.vb", "vertex-count.hlsl", "vertex-color.hlsl", "game-layout.hlsl"})
+		std::filesystem::remove(dir / name);
+}
+
 template<class Load>
 void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain,
 	const std::filesystem::path &dir, const Load &load)
@@ -2843,6 +2985,7 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{0xff0000ff,0xffff0000},
 		"pre renders both draws into the previously presented flip-sequential buffer");
 	TestPresentIndexBuffers(device, queue, chain3.Get(), dir, load);
+	TestPresentVertexBuffers(device, queue, chain3.Get(), dir, load);
 	load("global $mixed=0\n[Present]\n$mixed=$mixed+1\nrun=CommandListHostIA\n"
 		"[CommandListHostIA]\nvb0=ResourceHost\ndraw=3,0\n");
 	Require(DX12ModPresentReplacementPendingForCurrentPresent(), "mixed graph retains its draw hook");
@@ -3142,12 +3285,13 @@ void TestInstancedDraws(ID3D12Device *device)
 		L"draw=4,1\ndrawindexedinstanced=0,0,0,-2147483648,4294967295\n"
 		L"[CommandListDynamic]\nlocal $start = 2\n"
 		L"drawindexedinstanced=6, $instances+1, $start, -$start, 11\n"
-		L"drawindexed=3,$start,-$start\ndrawinstanced=4,nan,0,0\ndrawinstanced=4,4294967296.0,0,0\n"
+		L"draw=$instances+1,$start\ndrawindexed=3,$start,-$start\ndrawinstanced=4,nan,0,0\ndrawinstanced=4,4294967296.0,0,0\n"
 		L"drawinstanced=4,1+,0,0\n"
 		L"[CommandListInvalid]\ndrawinstanced=2,1,0\ndrawindexedinstanced=1,2,3,4,5,6\n"
 		L"drawinstanced=2,-1,0,0\ndrawindexedinstanced=1,1,0,2147483648,0\n"
 		L"[CustomShaderCopies]\nvs=copy-vs.hlsl\nps=copy-ps.hlsl\ndrawinstanced=0,$instances,3,9\n"
 		L"[CustomShaderIndexed]\nvs=copy-vs.hlsl\nps=copy-ps.hlsl\ndrawindexedinstanced=4,1,0,0,0\n"
+		L"[CustomShaderZero]\nvs=copy-vs.hlsl\nps=copy-ps.hlsl\ndraw=$instances-6,1\n"
 		L"[CustomShaderDefault]\nvs=copy-vs.hlsl\nps=copy-ps.hlsl\n"),
 		"instanced draw config");
 	Bunny::CommandListMap lists;
@@ -3176,21 +3320,23 @@ void TestInstancedDraws(ID3D12Device *device)
 	DX12IaReplacementDrawExecutor(native.list.Get(), callbacks).ExecuteReplacementDraws(replacement, activeIa, &original);
 	const std::vector<std::array<int64_t, 6>> expected{
 		{0,9,2,3,0,4}, {1,8,5,2,-3,7}, {0,4,13,1,0,21}, {1,0,0,0,INT32_MIN,UINT32_MAX},
-		{1,6,3,2,-2,11}, {1,3,13,2,-2,21}, {1,6,7,2,-2,11}, {1,3,13,2,-2,21}};
+		{1,6,3,2,-2,11}, {0,3,13,2,0,21}, {1,3,13,2,-2,21},
+		{1,6,7,2,-2,11}, {0,7,13,2,0,21}, {1,3,13,2,-2,21}};
 	Require(recordedDraws == expected, "explicit instance parameters, dynamic values and inherited legacy draw");
 	auto elements = std::make_shared<DX12CustomShaderElementMap>();
 	Bunny::DX12CustomShaderElementParser::BuildRegistry(lists, elements.get());
 	const auto previous = gCustomShaderElementSnapshot.exchange(elements);
-	for (const auto *section : {L"CustomShaderCopies", L"CustomShaderIndexed", L"CustomShaderDefault"})
+	for (const auto *section : {L"CustomShaderCopies", L"CustomShaderIndexed", L"CustomShaderDefault", L"CustomShaderZero"})
 		executor.RunCommandList(lists.at(section), 0, false, nullptr);
 	gCustomShaderElementSnapshot.store(previous);
 	const auto &records = replacement.customElementRecords;
-	Require(records.size() == 2, "standalone indexed draw without an index binding skips recording");
+	Require(records.size() == 3, "standalone indexed draw without an index binding skips recording");
 	Require(records[0].drawCount == 0 && records[0].drawStart == 3 &&
 		records[0].drawInstanceCount == 6 && records[0].drawFirstInstance == 9,
 		"standalone element preserves explicit zero count and evaluated instance range");
 	Require(records[1].drawCount == 4 && records[1].drawInstanceCount == 1 &&
 		records[1].drawFirstInstance == 0, "standalone element default quad");
+	Require(records[2].drawCount == 0 && records[2].drawStart == 1, "an explicit zero draw cannot turn into the implicit quad");
 	Check(native.list->Close());
 	MigotoCommandVmUtils::ClearGlobals();
 }

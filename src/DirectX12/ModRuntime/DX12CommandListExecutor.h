@@ -2013,8 +2013,8 @@ public:
 						continue;
 					addSlot(action.target.slot, action.resource);
 				}
-				// The standalone graph has no index binding. Never replay an
-				// explicit indexed instance request as the default overlay quad.
+				// The deferred path has no captured IA bindings. Only an element
+				// with no draw command gets the implicit quad.
 				for (const Bunny::CommandListAction &action : commandList.actions) {
 					if (Bunny::IsAutomaticDraw(action.kind))
 						return;
@@ -2025,7 +2025,7 @@ public:
 						DX12ModIaReplacement::DrawCall draw;
 						if (!ResolveDraw(action, draw))
 							return;
-						record.drawCount = draw.explicitInstances || draw.count ? draw.count : 4;
+						record.drawCount = draw.count;
 						record.drawStart = draw.start;
 						record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
 						record.drawFirstInstance = draw.firstInstance;
