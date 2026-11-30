@@ -674,11 +674,128 @@ def run(client, target, work):
     print(json.dumps(report, indent=2))
 
 
+def test_regex_cache(client, workload, work, debug):
+    cfg = work / "d3dx.ini"
+    cache = work / "正则缓存" / "records"
+    saved = work / "cache-results.ini"
+    store = r"(?<args>^[ \t]*store_raw\s+[^,\r\n]+,\s*[^,\r\n]+),[^\r\n]*"
+
+    def config(number, writing):
+        return ("[System]\nmcp_enabled=1\n[Rendering]\ncache_directory=正则缓存/records\n"
+                f"cache_shaders={int(writing)}\n[Include]\nuser_config=cache-results.ini\n"
+                "[Constants]\nglobal persist $observed=0\n[ShaderRegexPixel]\nshader_model=ps_5_0\n"
+                "filter_index=42\nrun=CommandListCacheProbe\n[CommandListCacheProbe]\n$observed=ps\n[ShaderRegexPixel.Pattern]\n^\\s*mov\\s+o0\\.xyzw,\\s*l\\(\n"
+                "[ShaderRegexVertex]\nshader_model=vs_5_0\n[ShaderRegexVertex.Pattern]\nnever_matches_here\n"
+                f"[ShaderRegexStore]\nshader_model=cs_5_0\n[ShaderRegexStore.Pattern]\n{store}\n"
+                f"[ShaderRegexStore.Pattern.Replace]\n${{args}}, l({number}, 8, 7, 6)\n")
+
+    def launch(number, writing, reload_number=None, directory=None):
+        text = config(number, writing)
+        if directory is not None:
+            text = text.replace("cache_directory=正则缓存/records", "cache_directory=" + str(directory))
+        cfg.write_text(text, encoding="utf-8")
+        saved.unlink(missing_ok=True)
+        (work / "stop").unlink(missing_ok=True)
+        proxy_log = work / "d3d12_log.txt"
+        proxy_log.unlink(missing_ok=True)
+        with (work / "workload.log").open("w+", encoding="utf-8") as log:
+            target = subprocess.Popen([str(workload)], cwd=work, stdout=log, stderr=log,
+                                      creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                until(lambda: client.tool("discover"), lambda v: target.pid in v["pids"] or target.poll() is not None)
+                require(target.poll() is None, "WARP workload exited during startup")
+
+                def call(name, **kwargs):
+                    return client.tool(name, pid=target.pid, **kwargs)
+
+                def capture(value):
+                    job = call("live_capture", call="dispatch", kind="uav", slot=0, length=48)
+                    identifier = job["capture_id"]
+                    result = until(lambda: call("live_capture_status", capture_id=identifier),
+                                   lambda v: v["state"] in ("ready", "failed", "timeout"), timeout=35)
+                    require(result["state"] == "ready", result)
+                    data = call("live_capture_bytes", capture_id=identifier, phase="after")["bytes_base64"]
+                    require(base64.b64decode(data) == struct.pack("<4I", value, 8, 7, 6) * 3, data)
+
+                until(lambda: call("command_lists"), lambda page: any(
+                    "cacheprobe" in row["name"].lower() for row in page["items"]))
+                capture(number)
+                frame = call("status")["present"]
+                until(lambda: call("status")["present"], lambda current: current >= frame + 3)
+                next_ini = config(reload_number, writing) if reload_number is not None else "[System]\nmcp_enabled=1\n"
+                cfg.write_text(next_ini, encoding="utf-8")
+                call("reload")
+                require("$observed = 42" in saved.read_text(encoding="utf-8-sig").splitlines(), saved)
+                if reload_number is not None:
+                    capture(reload_number)
+                (work / "stop").touch()
+                require(target.wait(timeout=10) == 0, target.returncode)
+                if debug:
+                    log.seek(0)
+                    messages = log.read()
+                    require("D3D12 debug layer enabled." in messages and "D3D12 error:" not in messages, messages[-2500:])
+            except BaseException:
+                if proxy_log.exists():
+                    with proxy_log.open(encoding="utf-8", errors="replace") as stream:
+                        details = [line.rstrip() for line in stream if any(tag in line for tag in
+                                   ("DX12ShaderRegex", "DX12ModLoad", "shader_regex", "Config", "ShaderFixes"))]
+                    print("\n".join(details[-40:]), file=sys.stderr)
+                raise
+            finally:
+                if target.poll() is None:
+                    target.kill()
+                target.wait(timeout=10)
+        hits = set()
+        with proxy_log.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if "disk_hit=" in line:
+                    fields = dict(field.split("=", 1) for field in line.strip().split(",") if "=" in field)
+                    hits.add((fields.get("stage"), fields["disk_hit"]))
+        return hits
+
+    client.rpc("initialize", {"protocolVersion": "2025-11-25"})
+    launch(9, True)
+    records = {stage: list(cache.glob(f"*-{stage}_dx12_regex.dat")) for stage in ("cs", "ps", "vs")}
+    require(all(records.values()), f"missing persisted shader match, miss or patch: {records}")
+    stamps = {path: path.stat().st_mtime_ns for files in records.values() for path in files}
+    hits = launch(9, False)
+    require({("cs", "patch"), ("ps", "match"), ("vs", "miss")} <= hits, hits)
+    require(all(path.stat().st_mtime_ns == old for path, old in stamps.items()), "read-only cache was rewritten")
+    cs, ps, vs = (records[stage][0] for stage in ("cs", "ps", "vs"))
+    pristine = {path: path.read_bytes() for path in (cs, ps, vs)}
+    cs.write_bytes(pristine[cs][:-1] + bytes([pristine[cs][-1] ^ 0xff]))
+    ps.write_bytes(pristine[ps][:12] + bytes([0xff]) * 4 + pristine[ps][16:])
+    vs.write_bytes(pristine[vs][:4])
+    launch(9, True)
+    require(all(path.read_bytes() == data for path, data in pristine.items()),
+            "bad checksum, match count or truncated record was not repaired")
+    launch(9, True, reload_number=23)
+    require(cs.read_bytes() != pristine[cs], "F10 kept the previous compute rule")
+    hits = launch(23, False)
+    require(("cs", "patch") in hits, "restarted workload did not reuse reloaded patch")
+    previous = cs.read_bytes()
+    with cs.open("rb") as locked:
+        launch(57, True)
+        require(locked.read() == previous, "failed publication replaced the old compute record")
+    hits = launch(23, False)
+    require(("cs", "patch") in hits, "previous cache lost after a failed write")
+    blocked = work / "blocked-cache"
+    blocked.write_bytes(b"unrelated file")
+    require(not launch(9, True, directory=blocked) and blocked.read_bytes() == b"unrelated file",
+            "unavailable cache directory interrupted the Mod or changed its contents")
+    for path in cache.glob("*_dx12_regex.dat"):
+        path.unlink()
+    launch(23, False)
+    require(not list(cache.glob("*_dx12_regex.dat")), "cache_shaders=0 wrote cold records")
+    print("ShaderRegex disk cache: fresh processes, match/miss/patch, F10, corruption and read-only mode passed.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", required=True, type=Path)
     parser.add_argument("--workload", required=True, type=Path)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--regex-cache-only", action="store_true")
     modes.add_argument("--submit-wake-only", action="store_true")
     modes.add_argument("--hunting-hud-only", action="store_true")
     parser.add_argument("--debug-layer", action="store_true")
@@ -694,6 +811,12 @@ if __name__ == "__main__":
         shutil.copyfile(args.workload, workload)
         if args.debug_layer:
             (work / "debug-layer").touch()
+        if args.regex_cache_only:
+            try:
+                test_regex_cache(client, workload, work, args.debug_layer)
+            finally:
+                client.close()
+            sys.exit(0)
         (work / "d3dx.ini").write_text(
             "[System]\nmcp_enabled = 1\nmcp_trace_startup_frames = 6\ncheck_foreground_window = 1\n[Hunting]\nhunting = 2\n"
             "[Constants]\nglobal $probe = 0\n[KeyProbe]\nkey = Q\ntype = hold\n$probe = 1\n"

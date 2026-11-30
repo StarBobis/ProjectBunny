@@ -4,7 +4,7 @@
 
 | 功能范围 | 当前已接入 | 待对齐 |
 | --- | --- | --- |
-| ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器，驱动拒绝显式文件时可回退到当前正则补丁，绘制命令按各阶段实际绑定的文件来源链接，命令列表可读取六阶段的 `filter_index` | 正则磁盘缓存、DXIL 指令匹配 |
+| ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器，驱动拒绝显式文件时可回退到当前正则补丁，绘制命令按各阶段实际绑定的文件来源链接，命令列表可读取六阶段的 `filter_index`，DXBC 正则结果可跨进程复用 | DXIL 指令匹配 |
 | 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置 | 资源池运行时持久化、Preset 条件的解析和运行、其他二元运算含多个随机调用时的求值顺序 |
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
 | 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
@@ -49,6 +49,19 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-12-01 交接 · 第 52 轮
+
+基线 `c8fad57`。DX11 在 `HackerContext.cpp` 处理延迟着色器替换时，已有缓存可以直接恢复未命中、匹配组或补丁。DX12 现在也从 `[Rendering] cache_directory` 读取这三类 DXBC 结果，`cache_shaders=1` 时写入。未配置目录时沿用内存缓存。相对目录和显式 ShaderFixes 一样，以代理 DLL 为基准。[使用示例](../usage/dx12/shaders.md#跨启动复用-shaderregex-结果)
+
+- DX11 和 DX12 共用原 DX11 的 16 字节元数据头和长度检查，DX11 保留 v3 文件布局。DX12 使用独立文件名，把规则指纹、按序的组编号、可选补丁及校验值一起原子发布。读取先核对版本、配置、当前阶段的候选组、文件长度和完整性，再恢复运行时的组和字节码。着色器哈希及阶段参与校验，F10 前已经开始计算的线程只能发布同一代配置的结果。
+- 旧包在真实 WARP 进程运行计算替换并读回像素命令变量后，三种阶段都没有留下缓存记录，见 `build/r52-before-cache.log`。复跑使用 `python scripts/test-dx12-mcp.py --dll x64/Release/d3d12.dll --workload build/dx12-goal-audit/src/DirectX12/dx12_mcp_live.exe --debug-layer --regex-cache-only`。脚本等待启动配置加载完成，从独立进程的首次加载日志核对 CS 补丁、PS 匹配及 VS 未命中。每次都从计算 UAV 回读 48 字节，并从绘制命令保存的用户文件核对 PS 索引。
+
+- 包内 `d3d12.dll` 的跨进程测试通过。关闭写入后使用已有缓存，文件时间保持。F10 改规则后 UAV 首个分量由 9 变为 23，新进程再次读到 23。损坏校验值、伪造超大匹配数和截短文件三种情况下，运行时分别重算并恢复了原记录。占用旧缓存文件时，新规则仍得到 57，解除占用后旧规则仍可命中 23。以普通文件作为缓存目录时，也得到正确画面命令变量和计算输出。见 `build/r52-final-cache.log`。
+
+DX12 CTest 20/20 和 DX11 CTest 17/17 通过。DX11 首次运行时上游主回归触及 60 秒时限，按相同命令完整复跑后该项用时 29.05 秒。记录见 `build/r52-ctest.log`、`build/r52-d11.log`、`build/r52-final-d11.log`。TIMING 包的 MCP 全流程、独立 Hunting HUD 及 VitePress 构建通过。三个打包 DLL 与构建输出的 SHA-256 一致，见 `build/r52-final-live.log`、`build/r52-final-hud.log`、`build/r52-docs.log`、`build/r52-hashes.log`。上游仍为 `9c6b40d5`，新增提交为 0。目标游戏与硬件显卡待验证。
+
+下一轮从普通计算派发的 ShaderOverride 命令接手。先对照 DX11 `HackerContext::BeforeDispatch`、`AfterDispatch` 和 DX12 `DX12DispatchHookFlow.h` 的实际派发路径，用没有计算蒙皮的 CS 验证 pre、post、组数、条件跳过和 F10。已有计算 ShaderRegex 字节码替换和着色器索引可提供对照。DXIL 指令匹配继续单列。
 
 ## 2026-12-01 交接 · 第 51 轮
 

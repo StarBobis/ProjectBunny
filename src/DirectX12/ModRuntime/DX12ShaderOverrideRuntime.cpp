@@ -276,12 +276,6 @@ Bunny::ShaderOverrideConfig MakeShaderOverrideFromRegex(
 }
 
 
-static bool MatchesShaderRegexLocked(const Bunny::ShaderRegexConfig &group, UINT64 hash, const std::string &model)
-{
-	return !group.excludedHashes.contains(hash) && ShaderModelMatchesRegex(group, model) &&
-		(!group.pattern || DX12ShaderRegexMatchedLocked(hash, group.pattern.get()));
-}
-
 static float StageFilterValueLocked(UINT64 hash, const std::string &model, bool explicitFile)
 {
 	const auto direct = gShaderOverrides.find(hash);
@@ -292,7 +286,7 @@ static float StageFilterValueLocked(UINT64 hash, const std::string &model, bool 
 			if (group.filterIndex == migoto::UnsetShaderFilterIndex &&
 				!ShaderRegexHasExecutableCommands(group, !gTextureOverrides.empty()))
 				continue;
-			if (!MatchesShaderRegexLocked(group, hash, model))
+			if (!DX12ShaderRegexMatchedLocked(group, hash, model))
 				continue;
 			matched = true;
 			migoto::LinkShaderFilterIndex(index, group.filterIndex);
@@ -359,7 +353,7 @@ void AppendShaderRegexForShaderLocked(
 
 	for (const auto &item : gShaderRegexes) {
 		const Bunny::ShaderRegexConfig &regex = item.second;
-		if (!MatchesShaderRegexLocked(regex, hash, shaderModel))
+		if (!DX12ShaderRegexMatchedLocked(regex, hash, shaderModel))
 			continue;
 		if (!seen->insert(regex.section).second)
 			continue;

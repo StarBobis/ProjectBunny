@@ -1,4 +1,5 @@
 #include "ShaderFilter.h"
+#include "ShaderRegexCache.h"
 #include "ShaderRegex.h"
 #include "ShaderRegexAssembly.h"
 #include "ShaderRegexExclusions.h"
@@ -276,12 +277,7 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 
 // Cached matches and misses depend on the regex engine as well as the INI.
 #define SHADER_REGEX_CACHE_VERSION 3
-struct ShaderRegexCacheHeader {
-	uint32_t version;
-	uint32_t shader_regex_hash;
-	uint32_t patched;
-	uint32_t num_matches;
-};
+using migoto::ShaderRegexCacheHeader;
 
 static bool shader_regex_cache_path_prefix_ok(const wchar_t *path, int n, const char *operation)
 {
@@ -336,11 +332,10 @@ ShaderRegexCache load_shader_regex_cache(UINT64 hash, const wchar_t *shader_type
 	header = (ShaderRegexCacheHeader*)buf;
 	match_ids = (uint32_t*)(buf + sizeof(ShaderRegexCacheHeader));
 
-	if (header->version != SHADER_REGEX_CACHE_VERSION
-	 || header->shader_regex_hash != shader_regex_hash)
+	if (!header->Matches(SHADER_REGEX_CACHE_VERSION, shader_regex_hash))
 		goto out;
 
-	if (size != sizeof(ShaderRegexCacheHeader) + header->num_matches * sizeof(uint32_t))
+	if (size != header->MetadataSize())
 		goto out;
 
 	// num_matches may be 0, which means the ShaderRegex didn't match the

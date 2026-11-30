@@ -2221,6 +2221,7 @@ public:
 	std::wstring iniNamespace;
 	std::vector<std::string> shaderModels;
 	std::set<uint64_t> excludedHashes;
+	uint32_t groupIndex = 0;
 	CommandListLinks commandLists;
 	std::vector<CommandListAction> actions;
 	float filterIndex = migoto::UnsetShaderFilterIndex;
@@ -2464,10 +2465,12 @@ inline void MigotoShaderRegexParser::ParseSections(
 			group.edits = std::make_shared<const ShaderRegexEdits>(std::move(edit));
 	}
 
+	uint32_t groupIndex = 0;
 	for (auto it = shaderRegexes->begin(); it != shaderRegexes->end();) {
 		if (it->second.shaderModels.empty() || disabled.contains(it->first)) {
 			it = shaderRegexes->erase(it);
 		} else {
+			it->second.groupIndex = groupIndex++;
 			++it;
 		}
 	}

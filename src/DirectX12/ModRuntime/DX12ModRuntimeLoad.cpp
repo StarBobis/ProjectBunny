@@ -5,6 +5,7 @@
 #include "DX12ModRuntimeInternal.h"
 #include "bounded_path_format.h"
 #include "DX12ShaderFixIndex.h"
+#include "DX12ShaderRegexCache.h"
 #include "Config/DX12ShaderDirectory.h"
 #include "ShaderDirectory.h"
 
@@ -1496,6 +1497,7 @@ bool DX12ModRuntimeLoad(
 		shaderFixes.includeMode = migoto::ReadIniBooleanAlias(lower, alias) ? int(alias) :
 			Vm::ReadEarlyIniInteger(lower).value_or(0);
 	}
+	auto regexCache = DX12ShaderRegexCache::FromIni(iniLoad.document, shaderFixes.cacheShaders, shaderFixes.assembleSignatureComments);
 	shaderFixes.Scan();
 	if (shaderFixes.scanError)
 		DX12_LOG("DX12ShaderFixes", "scan_error=%d directory=%S", shaderFixes.scanError.value(), shaderFixes.directory.c_str());
@@ -1684,7 +1686,7 @@ bool DX12ModRuntimeLoad(
 	gShaderOverrides.swap(shaderOverrides);
 	std::swap(gShaderFixIndex, shaderFixes);
 	gShaderRegexes.swap(shaderRegexes);
-	const bool regexPatches = DX12ResetShaderRegexMatchesLocked();
+	const bool regexPatches = DX12ResetShaderRegexMatchesLocked(std::move(regexCache));
 	gHasShaderFixCandidates.store(regexPatches || (!gShaderFixIndex.directory.empty() &&
 		(gShaderFixIndex.HasCandidates() || !gShaderOverrides.empty())), std::memory_order_release);
 	gTextureOverrides.swap(textureOverrides);

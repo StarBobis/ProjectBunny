@@ -178,6 +178,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12ShaderOverrideRuntime.cpp
     ModRuntime/DX12ShaderFixFiles.cpp
     ModRuntime/DX12ShaderFixPipeline.cpp
+    ModRuntime/DX12ShaderRegexCache.cpp
     ModRuntime/DX12ShaderRegexMatch.cpp
     ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexMatch.cpp
     ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexAssembly.cpp

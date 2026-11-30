@@ -580,6 +580,7 @@ ps = draw_ps.hlsl
 | `[ShaderRegex] .Pattern.Replace` | DXBC 图形与计算着色器 | PCRE2 首次替换、捕获引用、换行、空替换与 F10 重载。 |
 | `[ShaderRegex] .InsertDeclarations` | 支持 DXBC | 命中 Pattern 后插入声明。 |
 | `[ShaderRegex] temps` | 支持 DXBC | 申请命名临时寄存器，检查总数上限 4096。 |
+| `[Rendering] cache_directory` | 支持 DXBC 正则缓存 | `cache_shaders=1` 允许原子写入匹配组及补丁，关闭写入时仍读取有效记录。 |
 | `[ShaderRegex] filter_index` | 支持 | 显式覆盖索引优先；正则索引只在匹配且未采用显式文件的阶段生效。 |
 | `[CustomShader]` 只给 `vs` 或只给 `ps` | 不支持 | 阶段不全会导致 `EnsurePipeline` 返回 `nullptr`。 |
 | `[CustomShader]` 的 `cs =` | 解析但未接入 | 图形 PSO 路径只用 VS/PS。 |
