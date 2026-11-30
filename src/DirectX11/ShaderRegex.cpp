@@ -287,80 +287,18 @@ static void substitute_temp_regs(std::string &replacement, ShaderRegexTemps *tem
 
 bool ShaderRegexPattern::patch(std::string *asm_text, ShaderRegexTemps *temp_regs, unsigned dcl_temps)
 {
-	pcre2_match_data *match_data = NULL;
-	PCRE2_SIZE est_size, output_size;
-	std::string replace_copy;
-	PCRE2_UCHAR *buf = NULL;
-	bool patch = false;
-	uint32_t options;
-	int rc;
-
 	if (!temp_regs->empty() && (dcl_temps > D3D11_COMMONSHADER_TEMP_REGISTER_COUNT ||
 		temp_regs->size() > D3D11_COMMONSHADER_TEMP_REGISTER_COUNT - dcl_temps)) {
 		LogInfo("WARNING: ShaderRegex temporary-register allocation exceeds the shader limit\n");
 		return false;
 	}
 
-	static_assert(PCRE2_CODE_UNIT_WIDTH == 8, "Need to fix output buffer allocation for non-8bit pcre2");
-
-	// We operate on a copy of the replace string so that future shaders
-	// don't get our temporary register numbers:
-	replace_copy = replace;
+	std::string replace_copy = replace;
 	substitute_temp_regs(replace_copy, temp_regs, dcl_temps);
-
-	// TODO: Allow named capture groups from other patterns in the same
-	// regex group to be substituted in, and provide some simple arithmetic
-	// operators to e.g. allow a constant buffer byte offset to be divided
-	// by 16 to get the constant buffer index and vice versa
-
-	// At a minimum we want \n to be translated in the replace string,
-	// which needs extended substitution processing to be enabled:
-	options = PCRE2_SUBSTITUTE_EXTENDED;
-
-	match_data = pcre2_match_data_create_from_pattern(regex, NULL);
-
-	output_size = est_size = asm_text->length() + replace_copy.length() + 1024;
-	buf = new PCRE2_UCHAR[output_size];
-	rc = pcre2_substitute(regex,
-			(PCRE2_SPTR)asm_text->c_str(), asm_text->length(), 0,
-			options | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH,
-			match_data, NULL,
-			(PCRE2_SPTR)replace_copy.c_str(), replace_copy.length(),
-			buf, &output_size);
-
-	if (rc == PCRE2_ERROR_NOMEMORY) {
-		LogInfo("  NOTICE: regex replace requires a %u byte buffer\n", (unsigned)output_size);
-		LogInfo("  NOTICE: We underestimated by %u bytes and have to start over\n", (unsigned)(output_size - est_size));
-		LogInfo("  NOTICE: What kind of crazy are you doing to get down this code path?\n");
-		LogInfo("  NOTICE: You didn't inject a matrix inverse or two in assembly did you?\n");
-		LogInfo("  NOTICE: Once more, with passion!\n");
-
-		delete [] buf;
-		buf = new PCRE2_UCHAR[output_size];
-
-		rc = pcre2_substitute(regex,
-				(PCRE2_SPTR)asm_text->c_str(), asm_text->length(), 0,
-				options, // No PCRE2_SUBSTITUTE_OVERFLOW_LENGTH this time
-				match_data, NULL,
-				(PCRE2_SPTR)replace_copy.c_str(), replace_copy.length(),
-				buf, &output_size);
-	}
-
-	if (rc == 0)
-		goto out_free;
-	if (rc < 0) {
+	const int rc = migoto::ReplaceShaderRegex(regex, *asm_text, replace_copy);
+	if (rc < 0)
 		log_pcre2_error_nonl(rc, "  WARNING: regex replace error");
-		goto out_free;
-	}
-
-	*asm_text = (char*)buf;
-	patch = true;
-
-out_free:
-	pcre2_match_data_free(match_data);
-	delete [] buf;
-
-	return patch;
+	return rc > 0;
 }
 
 void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, bool *patch)

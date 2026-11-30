@@ -38,6 +38,26 @@ bool ShaderRegexHasNamedGroup(const ShaderRegexCode *code, const char *name)
 	return number > 0 || number == PCRE2_ERROR_NOUNIQUESUBSTRING;
 }
 
+int ReplaceShaderRegex(const ShaderRegexCode *code, std::string &assembly, const std::string &replacement)
+{
+	std::string output(assembly.size() + replacement.size() + 1024, '\0');
+	PCRE2_SIZE size = output.size();
+	const auto substitute = [&](uint32_t options) {
+		return pcre2_substitute(code, reinterpret_cast<PCRE2_SPTR>(assembly.data()), assembly.size(), 0,
+			PCRE2_SUBSTITUTE_EXTENDED | options, nullptr, nullptr,
+			reinterpret_cast<PCRE2_SPTR>(replacement.data()), replacement.size(),
+			reinterpret_cast<PCRE2_UCHAR *>(output.data()), &size);
+	};
+	int rc = substitute(PCRE2_SUBSTITUTE_OVERFLOW_LENGTH);
+	if (rc == PCRE2_ERROR_NOMEMORY && size != PCRE2_UNSET && size > output.size()) {
+		output.resize(size);
+		rc = substitute(0);
+	}
+	if (rc > 0)
+		assembly.assign(output.c_str()); // DX11 assembly is NUL-terminated text.
+	return rc;
+}
+
 int MatchShaderRegex(const ShaderRegexCode *code, std::string_view assembly)
 {
 	auto *data = pcre2_match_data_create_from_pattern(code, nullptr);

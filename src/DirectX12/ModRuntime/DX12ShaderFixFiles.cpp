@@ -153,6 +153,7 @@ ReadResult AssembleShader(const DX12ShaderFixFile &fix, const DX12ShaderFixOptio
 	std::vector<AssemblerParseError> warnings;
 	try {
 		// DX11 tolerates individual line errors on initial creation, but a live edit is all-or-nothing.
+		const std::lock_guard lock(gDX12ShaderAssemblyLock);
 		bytes = AssembleFluganWithOptionalSignatureParsing(&source, options.assembleSignatureComments,
 			original.pShaderBytecode, original.BytecodeLength, fix.previous ? nullptr : &warnings);
 		std::string assembledModel;

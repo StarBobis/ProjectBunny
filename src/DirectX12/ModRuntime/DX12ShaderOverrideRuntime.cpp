@@ -1166,7 +1166,7 @@ bool DX12ModCompileDrawDecision(
 	}
 
 	if (!cached) {
-		DX12AcquireShaderOverrideMatchLock(pipelineState, false);
+		DX12AcquireShaderOverrideMatchLock(pipelineState);
 		FindShaderOverridesForPsoLocked(pipelineState, false, &configs);
 		cached = TryFindCachedShaderOverridesForPsoLocked(
 			pipelineState, false, &configs);
@@ -1698,7 +1698,7 @@ bool DX12ModPrepareShaderOverrideReplacement(
 			return false;
 
 		if (!cached) {
-			DX12AcquireShaderOverrideMatchLock(pipelineState, false);
+			DX12AcquireShaderOverrideMatchLock(pipelineState);
 			FindShaderOverridesForPsoLocked(pipelineState, false, &configs);
 			CopyShaderOverrideConfigs(configs, configView.MutableFallbackSnapshot());
 			ReleaseSRWLockExclusive(&gModLock);
@@ -1958,7 +1958,7 @@ void DX12ModRecordGraphicsPipelineState(ID3D12Device *device, ID3D12PipelineStat
 	DeepCopyGraphicsDesc(desc, &record);
 
 	DX12StoredPso previous;
-	DX12AcquireShaderOverrideMatchLock(pipelineState, false);
+	DX12AcquireShaderOverrideMatchLock(pipelineState);
 	DX12DetachPipelineRecordLocked(pipelineState, previous);
 
 	// Eagerly compile PSO configuration and store the precompiled plan.
@@ -2009,7 +2009,7 @@ void DX12ModRecordComputePipelineState(
 	DeepCopyComputeDesc(desc, &record);
 
 	DX12StoredPso previous;
-	DX12AcquireShaderOverrideMatchLock(pipelineState, true);
+	DX12AcquireShaderOverrideMatchLock(pipelineState);
 	DX12DetachPipelineRecordLocked(pipelineState, previous);
 
 	// Eagerly compile configuration for compute pipelines as well.
@@ -2038,17 +2038,24 @@ void DX12ModRecordComputePipelineState(
 static DX12ShaderFixFile ShaderFixFileLocked(const D3D12_SHADER_BYTECODE &source, size_t stage,
 	const DX12FixedShaderStages *previous)
 {
-	if (gShaderFixIndex.directory.empty() || !source.pShaderBytecode || !source.BytecodeLength)
+	if (!source.pShaderBytecode || !source.BytecodeLength)
 		return {};
 	const auto hash = DX12ModHashShaderBytecode(source.pShaderBytecode, source.BytecodeLength);
+	DX12ShaderFixFile file;
+	file.hash = hash;
+	file.regexPatch = DX12ShaderRegexPatchLocked(hash);
 	const auto override = gShaderOverrides.find(hash);
-	if (!gShaderFixIndex.hashes[stage].contains(hash) && !gShaderFixIndex.scanError &&
-		override == gShaderOverrides.end())
-		return {};
-	wchar_t name[24];
-	swprintf_s(name, L"%016llx-%ls", static_cast<unsigned long long>(hash), DX12ShaderFixIndex::StageName(stage));
-	return {(gShaderFixIndex.directory / name).wstring(), override == gShaderOverrides.end() ? "" : override->second.model,
-		hash, previous ? (*previous)[stage] : nullptr};
+	if (!gShaderFixIndex.directory.empty() && (gShaderFixIndex.hashes[stage].contains(hash) ||
+			gShaderFixIndex.scanError || override != gShaderOverrides.end())) {
+		wchar_t name[24];
+		swprintf_s(name, L"%016llx-%ls", static_cast<unsigned long long>(hash), DX12ShaderFixIndex::StageName(stage));
+		file.stem = (gShaderFixIndex.directory / name).wstring();
+		if (override != gShaderOverrides.end())
+			file.model = override->second.model;
+		if (previous)
+			file.previous = (*previous)[stage];
+	}
+	return file;
 }
 
 static void SetCallerLayoutValues(std::vector<D3D12_INPUT_ELEMENT_DESC> &elements,
@@ -2217,7 +2224,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	DX12StoredPso snapshot;
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	DX12AcquireShaderFixSnapshotLock(pipelineState);
 	const UINT64 generation = gReloadGeneration;
 	const auto found = gPsoRecords.find(pipelineState);
 	if (found == gPsoRecords.end() || found->second.replacementNoopGeneration == generation) {
@@ -2241,12 +2248,13 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 		for (size_t i = 0; i < DX12GraphicsShaderFields.size(); ++i) {
 			const auto &field = DX12GraphicsShaderFields[i];
 			files[i] = ShaderFixFileLocked(source.graphicsDesc.*field.bytecode, i, previousStages);
-			candidate |= !files[i].stem.empty();
+			candidate |= !files[i].stem.empty() || bool(files[i].regexPatch);
 		}
 	} else {
 		files[DX12ShaderFixIndex::compute] = ShaderFixFileLocked(source.computeDesc.CS,
 			DX12ShaderFixIndex::compute, previousStages);
-		candidate = !files[DX12ShaderFixIndex::compute].stem.empty();
+		const auto &file = files[DX12ShaderFixIndex::compute];
+		candidate = !file.stem.empty() || bool(file.regexPatch);
 	}
 	if (candidate) {
 		CopyPsoCreationSnapshot(source, &snapshot);

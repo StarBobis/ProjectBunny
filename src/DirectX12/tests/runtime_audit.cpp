@@ -3719,7 +3719,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 100;
+	constexpr UINT width = 114;
 	constexpr UINT readbackPitch = (width * sizeof(UINT) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
 		/ D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 	tex.Width = width;
@@ -4236,7 +4236,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	regexDraw(91, pipeline.Get());
 	configureRegex(vertexColor + "\n[ShaderRegexColor.PatternA]\n.*");
 	regexDraw(92, pipeline.Get());
-	configureRegex(vertexColor + "\n[ShaderRegexColor.Pattern.Replace]\nret");
+	configureRegex(vertexColor + "\n[ShaderRegexColor.Pattern.Unknown]\nret");
 	regexDraw(93, pipeline.Get());
 	configureRegex(vertexColor);
 	regexDraw(94, pipeline.Get());
@@ -4260,6 +4260,53 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$sequence", L"Order.Mod") == 12,
 		"matching groups run in DX11 group-name order within a dotted namespace");
 	std::filesystem::remove(orderMod);
+	const auto loadRules = [&](const std::string &rules) {
+		std::ofstream(path) << rules;
+		DX12Input::CompleteReload(DX12ModLoadReason::UserReload, path.c_str());
+	};
+	const auto patchRule = [&](const std::string &replacement, const std::string &options = {}) {
+		// Replacement precedes its parent and Pattern in the INI.
+		return "[ShaderRegexA.Pattern.Replace]\n" + replacement +
+			"\n[ShaderRegexA]\nshader_model=ps_5_0\n" + options +
+			"[ShaderRegexA.Pattern]\n" + vertexColor + "\n";
+	};
+	const std::string blueMov = "mov ${output}, l(0, 0, 1.000000, 1.000000)";
+	const std::string greenMov = "mov o0.xyzw, l(0, 1.000000, 0, 1.000000)";
+	const std::string bluePattern = R"(^mov (o0\.xyzw), l\(0, 0, 1\.000000, 1\.000000\))";
+	const std::string secondRule = "[ShaderRegexB]\nshader_model=ps_5_0\n[ShaderRegexB.Pattern]\n" + bluePattern + "\n";
+	const auto blueRule = patchRule(blueMov);
+	loadRules("[Rendering]\noverride_directory=\n" + blueRule);
+	Require(DX12ModHasShaderFixes() && !DX12ModHasActiveShaderOverrides(), "regex-only binaries need only the PSO hook");
+	regexDraw(100, pipeline.Get());
+	regexDraw(101, greenPipeline.Get());
+	loadRules(secondRule + "[ShaderRegexB.Pattern.Replace]\nmov $1, l(1.000000, 1.000000, 0, 1.000000)\n" + blueRule);
+	regexDraw(102, pipeline.Get()); // B rewrites A's blue to yellow.
+	const auto newRegexPso = CreateLayoutPipeline(device, wrapped.Get(), desc, pipelinePath, features);
+	regexDraw(103, newRegexPso.Get());
+	loadRules(secondRule + "[ShaderRegexB.Pattern.Replace]\n\n" + patchRule(blueMov + "\\n" + greenMov));
+	regexDraw(104, pipeline.Get()); // B deletes the first instruction; the escaped newline introduced the second.
+	loadRules("[ShaderRegexB]\nshader_model=ps_5_0\nhandling=skip\n[ShaderRegexB.Pattern]\n" + bluePattern + "\n" + blueRule);
+	regexDraw(105, pipeline.Get());
+	writeFix(shaders.ps, "ps", greenShader);
+	loadRules(blueRule);
+	regexDraw(106, pipeline.Get());
+	std::ofstream(psFile, std::ios::binary).write(static_cast<const char *>(ps->GetBufferPointer()), ps->GetBufferSize());
+	loadRules(blueRule);
+	regexDraw(107, pipeline.Get()); // An explicit copy of the game bytecode also wins.
+	std::filesystem::remove(psFile);
+	loadRules(blueRule);
+	regexDraw(108, pipeline.Get());
+	loadRules(patchRule(blueMov, excluded.str()));
+	regexDraw(109, pipeline.Get());
+	loadRules(patchRule("mov ${missing}, l(0, 0, 1, 1)", "handling=skip\n"));
+	regexDraw(110, pipeline.Get()); // A failed substitution must not activate the command.
+	loadRules("[ShaderRegexA]\nshader_model=ps_5_0\nhandling=skip\n[ShaderRegexA.Pattern.Replace]\nret\n");
+	regexDraw(111, pipeline.Get());
+	loadRules(blueRule + "[ShaderRegexZ]\nshader_model=ps_5_0\n[ShaderRegexZ.Pattern]\n^ps_5_0$\n"
+		"[ShaderRegexZ.Pattern.Replace]\ninvalid_shader_model\n");
+	regexDraw(112, pipeline.Get()); // Signature assembly fails before publication.
+	loadRules("");
+	regexDraw(113, pipeline.Get());
 	std::filesystem::remove(path);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -4317,7 +4364,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		blue, blue, green, blue, blue, red, blue, red, red, red, red,
 		green, 0x80ffff00, 0x8000ff00, 0x800000ff, 0x800000ff, blue, red, 0x80ffff00,
 		green, 0xff00ffff, 0xffffff00, red,
-		0, green, 0, red, 0, red, red, red, red, 0, 0, red, red, 0, red};
+		0, green, 0, red, 0, red, red, red, red, 0, 0, red, red, 0, red,
+		blue, green, 0xff00ffff, 0xff00ffff, green, 0, green, red, blue, red, red, red, red, red};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);

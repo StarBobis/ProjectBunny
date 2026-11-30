@@ -1,5 +1,6 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12ShaderFixFiles.h"
+#include "DX12ShaderFixIndex.h"
 #include <bit>
 
 namespace {
@@ -86,12 +87,14 @@ DX12ShaderFixResolution DX12CreateShaderFixPipeline(const DX12StoredPso &source,
 	const DX12ShaderFixOptions &options, const DX12BinaryPipeline *history, DX12BinaryPipeline &result, std::wstring &warning)
 {
 	for (size_t i = 0; i < files.size(); ++i) {
-		if (files[i].stem.empty())
+		if (files[i].stem.empty() && !files[i].regexPatch)
 			continue;
 		const auto &original = i == computeStage ? source.computeDesc.CS :
 			source.graphicsDesc.*DX12GraphicsShaderFields[i].bytecode;
 		if (!DX12ReadShaderFix(files[i], options, original, result.shaders[i]))
 			return DX12ShaderFixResolution::Retry;
+		if (!result.shaders[i])
+			result.shaders[i] = files[i].regexPatch;
 	}
 	const auto hr = CreatePipeline(source, result);
 	if (SUCCEEDED(hr))
@@ -100,7 +103,7 @@ DX12ShaderFixResolution DX12CreateShaderFixPipeline(const DX12StoredPso &source,
 	const auto desired = result.shaders;
 	DX12FixedShaderStages previous{};
 	for (size_t i = 0; i < files.size(); ++i) {
-		if (desired[i])
+		if (desired[i] && !desired[i]->fromRegex)
 			previous[i] = files[i].previous;
 	}
 	const bool reuseNative = history && history->pipeline && ChangedStages(previous, history->shaders) == 0;
@@ -131,7 +134,12 @@ DX12ShaderFixResolution DX12CreateShaderFixPipeline(const DX12StoredPso &source,
 	const auto reverted = ChangedStages(desired, result.shaders);
 	for (size_t i = 0; i < files.size(); ++i) {
 		if (reverted & (1u << i)) {
-			warning += L" " + std::filesystem::path(files[i].stem).filename().wstring();
+			if (desired[i] && desired[i]->fromRegex) {
+				wchar_t name[48];
+				swprintf_s(name, L" ShaderRegex %016llx-%ls", files[i].hash, DX12ShaderFixIndex::StageName(i));
+				warning += name;
+			} else
+				warning += L" " + std::filesystem::path(files[i].stem).filename().wstring();
 			warning += result.shaders[i] && !result.shaders[i]->bytes.empty() ? L" (previous)" : L" (game)";
 		}
 	}

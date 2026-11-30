@@ -2,12 +2,17 @@
 
 #include "../Core/CommandState/DX12BinaryPipeline.h"
 #include <string>
+#include <mutex>
+
+// The shared DXBC tools have process-wide instruction tables.
+inline std::mutex gDX12ShaderAssemblyLock;
 
 struct DX12ShaderFixFile {
 	std::wstring stem;
 	std::string model;
 	UINT64 hash = 0;
 	std::shared_ptr<const DX12FixedShader> previous;
+	std::shared_ptr<const DX12FixedShader> regexPatch;
 };
 
 struct DX12ShaderFixOptions {

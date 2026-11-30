@@ -12,5 +12,7 @@ std::string NarrowShaderRegexText(std::wstring_view line);
 ShaderRegexCode *CompileShaderRegex(std::string_view pattern, int &error, size_t &offset);
 void FreeShaderRegex(ShaderRegexCode *code);
 bool ShaderRegexHasNamedGroup(const ShaderRegexCode *code, const char *name);
+// Returns one on substitution, zero on no match, or a PCRE2 error. Only success edits assembly.
+int ReplaceShaderRegex(const ShaderRegexCode *code, std::string &assembly, const std::string &replacement);
 int MatchShaderRegex(const ShaderRegexCode *code, std::string_view assembly);
 }

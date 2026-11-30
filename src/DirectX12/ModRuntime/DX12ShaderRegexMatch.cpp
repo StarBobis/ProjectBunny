@@ -1,20 +1,29 @@
 #include "DX12ModRuntimeInternal.h"
 #include "D3D_Shaders/stdafx.h"
-#include <mutex>
+#include "DX12ShaderFixFiles.h"
 
 namespace {
 using Pattern = std::shared_ptr<const migoto::ShaderRegexCode>;
-using Matches = std::vector<const migoto::ShaderRegexCode *>;
+struct ShaderRule {
+	Pattern pattern;
+	std::shared_ptr<const std::string> replacement;
+};
+
+struct ShaderMatches {
+	std::vector<const migoto::ShaderRegexCode *> groups;
+	std::shared_ptr<const DX12FixedShader> patch;
+};
 
 // Protected by gModLock. The loaded groups own the patterns until the next reload.
-std::unordered_map<UINT64, Matches> shaderMatches;
+std::unordered_map<UINT64, ShaderMatches> shaderMatches;
 bool hasPatterns = false;
+bool hasPatches = false;
 
 struct ShaderMatchWork {
 	const char *stage;
 	UINT64 hash;
-	std::vector<Pattern> patterns;
-	Matches matched;
+	std::vector<ShaderRule> rules;
+	ShaderMatches result;
 };
 
 void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &model, std::vector<ShaderMatchWork> &work)
@@ -24,9 +33,9 @@ void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &mode
 	ShaderMatchWork shader{stage, hash};
 	for (const auto &[name, group] : gShaderRegexes) {
 		if (group.pattern && !group.excludedHashes.contains(hash) && ShaderModelMatchesRegex(group, model))
-			shader.patterns.push_back(group.pattern);
+			shader.rules.push_back({group.pattern, group.replacement});
 	}
-	if (!shader.patterns.empty())
+	if (!shader.rules.empty())
 		work.push_back(std::move(shader));
 }
 
@@ -36,8 +45,7 @@ void MatchInstructions(ShaderMatchWork &shader)
 	std::vector<byte_t> assembly;
 	{
 		// The shared disassembler records unrecognised encodings in its process-wide lookup table.
-		static std::mutex disassemblyLock;
-		const std::lock_guard lock(disassemblyLock);
+		const std::lock_guard lock(gDX12ShaderAssemblyLock);
 		try {
 			const auto hr = disassembler(&bytes, &assembly, nullptr, 0, true);
 			if (FAILED(hr) || assembly.empty()) {
@@ -49,39 +57,82 @@ void MatchInstructions(ShaderMatchWork &shader)
 			return;
 		}
 	}
-	std::string_view text(reinterpret_cast<const char *>(assembly.data()), assembly.size());
-	for (const auto &pattern : shader.patterns) {
-		if (migoto::MatchShaderRegex(pattern.get(), text) >= 0)
-			shader.matched.push_back(pattern.get());
+	const std::string_view original(reinterpret_cast<const char *>(assembly.data()), assembly.size());
+	std::string edited;
+	bool patched = false;
+	for (const auto &rule : shader.rules) {
+		if (rule.replacement) {
+			if (!patched)
+				edited.assign(original);
+			const int rc = migoto::ReplaceShaderRegex(rule.pattern.get(), edited, *rule.replacement);
+			if (rc <= 0) {
+				if (rc < 0)
+					DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,substitute=%d", shader.stage, shader.hash, rc);
+				continue;
+			}
+			patched = true;
+		} else if (migoto::MatchShaderRegex(rule.pattern.get(), patched ? std::string_view(edited) : original) < 0)
+			continue;
+		shader.result.groups.push_back(rule.pattern.get());
 	}
+
+	if (!patched || edited == original)
+		return;
+	std::vector<char> source(edited.begin(), edited.end());
+	std::vector<byte_t> bytecode;
+	std::vector<AssemblerParseError> errors;
+	try {
+		const std::lock_guard lock(gDX12ShaderAssemblyLock);
+		const auto hr = AssembleFluganWithSignatureParsing(&source, &bytecode, &errors);
+		if (FAILED(hr) || bytecode.empty()) {
+			DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,assemble=0x%08lx", shader.stage, shader.hash, hr);
+			return;
+		}
+	} catch ([[maybe_unused]] const std::exception &error) {
+		DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,assemble=%s", shader.stage, shader.hash, error.what());
+		return;
+	}
+	for ([[maybe_unused]] const auto &error : errors)
+		DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,assembler warning=%s", shader.stage, shader.hash, error.what());
+	if (bytecode != bytes)
+		shader.result.patch = std::make_shared<DX12FixedShader>(shader.hash, std::move(bytecode), true);
 }
 }
 
-void DX12ResetShaderRegexMatchesLocked()
+bool DX12ResetShaderRegexMatchesLocked()
 {
 	shaderMatches.clear();
 	hasPatterns = std::any_of(gShaderRegexes.begin(), gShaderRegexes.end(),
 		[](const auto &entry) { return bool(entry.second.pattern); });
+	hasPatches = std::any_of(gShaderRegexes.begin(), gShaderRegexes.end(),
+		[](const auto &entry) { return bool(entry.second.replacement); });
+	return hasPatches;
+}
+
+std::shared_ptr<const DX12FixedShader> DX12ShaderRegexPatchLocked(UINT64 hash)
+{
+	const auto found = shaderMatches.find(hash);
+	return found == shaderMatches.end() ? nullptr : found->second.patch;
 }
 
 bool DX12ShaderRegexMatchedLocked(uint64_t hash, const migoto::ShaderRegexCode *pattern)
 {
 	const auto found = shaderMatches.find(hash);
 	return found != shaderMatches.end() &&
-		std::find(found->second.begin(), found->second.end(), pattern) != found->second.end();
+		std::find(found->second.groups.begin(), found->second.groups.end(), pattern) != found->second.groups.end();
 }
 
 // Returns holding gModLock exclusively, with the shader matches ready for the
 // same configuration that the caller will use to build its PSO plan.
-void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState, bool dispatch)
+void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState)
 {
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	while (hasPatterns && DX12ModHasActiveShaderOverrides()) {
+	while (hasPatches || (hasPatterns && DX12ModHasActiveShaderOverrides())) {
 		DX12PsoShaderInfo info;
 		if (!DX12GetPipelineStateShaderInfo(pipelineState, &info))
 			return;
 		std::vector<ShaderMatchWork> work;
-		if (dispatch)
+		if (info.hasCS)
 			CollectShaderLocked("cs", info.cs, info.csModel, work);
 		else
 			info.VisitGraphics([&](const char *stage, UINT64 hash, const std::string &model) {
@@ -96,7 +147,27 @@ void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState, bool
 		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 		if (generation == gReloadGeneration) {
 			for (auto &shader : work)
-				shaderMatches.try_emplace(shader.hash, std::move(shader.matched));
+				shaderMatches.try_emplace(shader.hash, std::move(shader.result));
 		}
+	}
+}
+
+// Return with the shared snapshot lock held. Only a cold PSO with replacement
+// rules needs exclusive access to populate the per-shader cache after F10.
+void DX12AcquireShaderFixSnapshotLock(ID3D12PipelineState *pipelineState)
+{
+	UINT64 prepared = 0;
+	for (;;) {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		if (!hasPatches || prepared == gReloadGeneration)
+			return;
+		const auto found = gPsoRecords.find(pipelineState);
+		if (found == gPsoRecords.end() || found->second.replacement ||
+			found->second.replacementNoopGeneration == gReloadGeneration)
+			return;
+		ReleaseSRWLockShared(&gModLock);
+		DX12AcquireShaderOverrideMatchLock(pipelineState);
+		prepared = gReloadGeneration;
+		ReleaseSRWLockExclusive(&gModLock);
 	}
 }

@@ -29,11 +29,30 @@ run = CommandListPixel
 x0 = 1
 ```
 
-匹配使用游戏原始字节码的反汇编。PCRE2 默认忽略大小写，`^` 和 `$` 可匹配各行。INI 会去掉模式行首尾的空白，跳过空行和 `;` 注释行，再直接拼接各行。要匹配换行请写 `\n`。省略 `.Pattern` 时，该组只按模型和哈希筛选；空的 `.Pattern` 会匹配所有通过筛选的 DXBC 指令文本。
+第一组从游戏原始字节码的反汇编开始匹配，后续组可以匹配前面替换过的指令。PCRE2 默认忽略大小写，`^` 和 `$` 可匹配各行。INI 会去掉模式行首尾的空白，跳过空行和 `;` 注释行，再直接拼接各行。要匹配换行请写 `\n`。省略 `.Pattern` 时，该组只按模型和哈希筛选；空的 `.Pattern` 会匹配所有通过筛选的 DXBC 指令文本。
 
 `exclude_hash` 每行排除一个着色器，只影响当前组。接受 1–16 位十六进制数，可带 `0x` 前缀。无效哈希或正则会产生配置警告并禁用整组。修改 INI 后按 F10，已创建的管线也会使用新条件。
 
-一个组接受一个 `.Pattern`，多个独立规则分别放在不同的 `[ShaderRegex名称]` 组中。`.PatternA`、`.PatternB`、`.Pattern.Replace` 或 `.InsertDeclarations` 会禁用含有该子节的组。DXIL 指令匹配、普通计算派发的命令列表、临时寄存器分配和 `filter_index` 尚待对齐。
+每组可以有一个 `.Pattern`。要先后应用两条规则，把它们分别放入两个组，按组名排序，例如 `ShaderRegexA` 和 `ShaderRegexB`。
+
+### 替换 DXBC 汇编指令
+
+下面的规则把原本直接输出输入颜色的像素着色器改成输出蓝色。`${dst}` 取自 Pattern 的命名捕获。图形和计算着色器都可使用替换，只有替换规则的组也会生效。
+
+```ini
+[ShaderRegexBlue]
+shader_model = ps_5_0
+
+[ShaderRegexBlue.Pattern]
+^[ \t]*mov\s+(?<dst>o0\.xyzw),\s*v\d+\.xyzw
+
+[ShaderRegexBlue.Pattern.Replace]
+mov ${dst}, l(0, 0, 1.000000, 1.000000)
+```
+
+每组替换第一处匹配。替换文本支持 `$1`、`${名称}` 和 `\n`；要删除匹配内容，保留空的 `.Pattern.Replace` 节。有效的显式 ShaderFixes 文件优先决定该阶段执行的字节码，移除文件后按 F10 可重新启用正则替换。替换结果按配置代际缓存在内存中。
+
+`.PatternA`、`.PatternB`、`.InsertDeclarations` 和带 `temps` 的替换组会产生配置警告并禁用整组。DXIL 指令匹配、普通计算派发的命令列表以及 `filter_index` 仍待对齐。
 
 ## 导出与文件
 

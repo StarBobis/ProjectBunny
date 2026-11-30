@@ -3625,8 +3625,10 @@ void AppendShaderOverrideForHashLocked(
 	std::unordered_set<std::wstring> *seen);
 
 
-void DX12ResetShaderRegexMatchesLocked();
-void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState, bool dispatch);
+bool DX12ResetShaderRegexMatchesLocked();
+std::shared_ptr<const DX12FixedShader> DX12ShaderRegexPatchLocked(UINT64 hash);
+void DX12AcquireShaderFixSnapshotLock(ID3D12PipelineState *pipelineState);
+void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState);
 bool DX12ShaderRegexMatchedLocked(uint64_t hash, const migoto::ShaderRegexCode *pattern);
 
 bool ShaderModelMatchesRegex(

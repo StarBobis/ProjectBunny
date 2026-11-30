@@ -57,7 +57,7 @@ Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists);
 
 | 标志 | 打开条件 | 置位位置 |
 | --- | --- | --- |
-| `DX12_MOD_HOT_SHADER_OVERRIDES` | 存在 `[ShaderOverride*]`（`gHasShaderOverrides`）**或**存在"可执行的无 Pattern ShaderRegex 组"（`gHasShaderRegexes`）。 | `DX12ShaderOverrideRuntime.cpp:181` |
+| `DX12_MOD_HOT_SHADER_OVERRIDES` | 存在 `[ShaderOverride*]`（`gHasShaderOverrides`）**或**存在"带可执行动作的 ShaderRegex 组"（`gHasShaderRegexes`）。 | `DX12ShaderOverrideRuntime.cpp:181` |
 | `DX12_MOD_HOT_IA_RESIDENT_STATE` | ① 有 Draw/Dispatch 侧覆盖工作且 `gHasIaResidentStateRequirements != 0`；② **或**存在绑定期静态 IA 替换（`gHasStaticIaReplacements != 0`，这是独立路径，源码刻意不把它挂到 `FLAG_SHADER_OVERRIDES`）。 | ① `:183-184`　② `:213-214` |
 | `DX12_MOD_HOT_PRESENT_REPLACEMENT` | `gHasPresentRuntimeEffect != 0`，即 `[Present]` 侧存在运行时效果。**这是第 8.6 节整条 `[Present]` 路径的总闸门。** | `:185-186` |
 | `DX12_MOD_HOT_PRE_SKIN_PROBE` | `gHasTextureOverrides != 0 && gHasShaderTriggeredTextureOverrides != 0`（存在被着色器触发的 TextureOverride）**且** `gHasPreSkinTextureOverrideCandidates != 0`（存在 PreSkin 候选）。 | `:187-190` |
@@ -145,14 +145,8 @@ CheckTextureOverride = ps-t0
 
 `FindShaderOverridesForPsoLocked`（`DX12ShaderOverrideRuntime.cpp:1031`）从 PSO 中取出着色器信息：
 
-- 图形 PSO：取 **VS 与 PS** 的哈希（`src/DirectX12/ModRuntime/DX12ShaderOverrideRuntime.cpp:1060-1071`）。
-- 计算 PSO：取 **CS** 的哈希（`DX12ShaderOverrideRuntime.cpp:1046-1052`）。
-
-也就是说：
-
-- 一个 `[ShaderOverride]` 只声明了 VS 哈希，它只在**绑定了含该 VS 的 PSO** 的绘制上生效；
-- 同一 PSO 上的 VS 与 PS 各自命中的章节**都会**执行；
-- **GS / HS / DS 的哈希不参与匹配**，即使章节里写了它们的哈希。
+- 图形绘制按 VS、HS、DS、GS、PS 顺序检查实际绑定的阶段，执行命中原始哈希的覆盖。
+- 计算派发检查 CS 的原始哈希。
 
 匹配结果按 PSO 指针缓存到 `gShaderOverridePsoMatchCache`，缓存带代际；代际不匹配时重新计算（`DX12ShaderOverrideRuntime.cpp:945`）。
 
@@ -213,8 +207,8 @@ CheckTextureOverride = ps-t0
 | 现象 | 原因 | 位置 |
 | --- | --- | --- |
 | 章节完全不生效 | 缺 `hash`，或 `hash` 含非十六进制字符 | `DX12Config.h:1160`、`DX12Config.h:1194` |
-| 改了哈希没反应 | 哈希不是该 PSO 的 VS/PS/CS 字节码哈希 | `DX12ShaderOverrideRuntime.cpp:1031` |
-| F10 后旧 PSO 仍用旧着色器 | **游戏自己创建出来的 PSO 对象不会被重建**：路径 A 的字节码替换只在 PSO *创建*时发生，路径 B 只额外产生一个替换 PSO。F10 能让替换 PSO 重建，但替换不了游戏手里那个已经含旧字节码的 PSO。要让全部 PSO 走新字节码，需要重启游戏。 | `DX12ShaderOverrideRuntime.cpp:2062` |
+| 改了哈希没反应 | 哈希与该 PSO 各阶段的原始着色器都不匹配 | `DX12ShaderOverrideRuntime.cpp:1031` |
+| F10 后仍看到旧着色器 | 已录制的命令列表重放时沿用录制时的管线。对有完整记录的游戏 PSO，新录制的绑定会按当前代际重新选择着色器。 | `DX12ModGetReplacementPipelineState` |
 | 命中章节但命令列表没跑 | 章节没有运行时效果（命令列表既无可执行动作也无 IO 效果），会被预检剔除 | `CommandListRuntimeEffectLocked`，`src/DirectX12/ModRuntime/DX12ShaderOverrideIaTargetPlanUtils.h:10` |
 
 ---
@@ -364,7 +358,7 @@ DX12 侧与本文相关的拦截点（`src/DirectX12/Hooks/DX12HookRegistry.h:14
 
 | 接口 | 槽位 | 作用 |
 | --- | --- | --- |
-| `ID3D12Device::CreateGraphicsPipelineState` | 设备包装器 | 着色器字节码替换 + PSO 记录（`src/DirectX12/Presentation/DX12DeviceWrapper.h:476`）。 |
+| `ID3D12Device::CreateGraphicsPipelineState` | 设备包装器 | 原始着色器与 PSO 记录（`src/DirectX12/Presentation/DX12DeviceWrapper.h:476`）。 |
 | `ID3D12Device::CreateComputePipelineState` | 设备包装器 | 同上（`DX12DeviceWrapper.h:527`）。 |
 | `ID3D12GraphicsCommandList::SetPipelineState` | 命令列表包装器 | 替换 PSO 代入（`src/DirectX12/Core/CommandFlow/DX12CommandListStateCapture.cpp:153`）。 |
 | `DrawInstanced` / `DrawIndexedInstanced` | 命令列表包装器 | 绘制覆盖解释器入口（`src/DirectX12/Hooks/DX12DrawHookFlow.h:88`）。 |
@@ -384,30 +378,13 @@ DX12 侧与本文相关的拦截点（`src/DirectX12/Hooks/DX12HookRegistry.h:14
 
 ### 5.3 替换管线的产生
 
-`DX12ModGetReplacementPipelineState`（`DX12ShaderOverrideRuntime.cpp:2062`）：
+绑定已有记录的游戏 PSO 时，`DX12ModGetReplacementPipelineState` 先检查当前配置代际的缓存。需要创建管线时，它保存游戏描述符、设备和根签名的快照，在 Mod 锁外选择各阶段的字节码，再交给 `DX12CreateShaderFixPipeline` 验证。成功发布前再检查一次配置代际。
 
-1. 若该 PSO 没有记录 → 返回 `nullptr`（未经过包装器的 PSO 无法替换）；
-2. 若缓存的替换 PSO 与当前代际一致 → 直接复用；
-3. 否则按记录重建描述符，调用 `CreateGraphicsReplacement` / `CreateComputeReplacement`（`DX12ShaderOverrideRuntime.cpp:2019`、`DX12ShaderOverrideRuntime.cpp:2046`），后者内部再调 `DX12ModReplaceShaderBytecode` 换掉 VS / PS / CS 字节码；
-4. 重建期间**不持有 `gModLock`**（先 AddRef device 与根签名，释放锁后再调用原生创建），避免长时间持锁；
-5. 创建失败（`HRESULT` 失败或返回空）→ 返回 `nullptr`，**静默不替换**，不崩溃。
-
-替换结果在 `SetPipelineState` 时代入游戏（`DX12CommandListStateCapture.cpp:158`），并在命令列表上按 `(pipelineState → replacement)` 做一层局部缓存（`cachedReplacementPsoKey` / `cachedReplacementPso`，`DX12CommandListStateCapture.cpp:161`）。
+每个阶段先选有效的显式 ShaderFixes。没有显式结果时，使用该阶段成功组装的 ShaderRegex 字节码。驱动拒绝不兼容的组合时，运行时检查哪些阶段仍能共同工作，并在日志和屏幕警告中标出回退的阶段。
 
 ### 5.4 缓存与失效
 
-| 缓存 | 键 | 失效条件 |
-| --- | --- | --- |
-| `gShaderOverridePsoMatchCache` | PSO 指针 | 代际不匹配即重算（`DX12ShaderOverrideRuntime.cpp:945`）。重载时整体清空（`DX12ModRuntimeLoad.cpp:1503`）。 |
-| `gPsoRecords[].replacement` | PSO 指针 + 代际 | 代际变化时 `replacementGeneration` 归零，重建（`DX12ModRuntimeLoad.cpp:1560`）。 |
-| 负缓存（`TryFindShaderOverrideNegativeCache`） | 线程局部 + 代际 | 代际变化时整体清空（`DX12ShaderOverrideRuntime.cpp:938`）。键包含 PSO 指针、绘制数量、IA 哈希等（`MakeShaderOverrideNegativeCacheKey`，`DX12ShaderOverrideRuntime.cpp:837`）。 |
-| 预编译 PSO 计划 | PSO 指针 + 代际 | `ClearCompiledPsoPlans()`（`DX12ShaderOverrideRuntime.cpp:2171`）。 |
-
-**重要**：路径 A 的字节码替换只发生在 PSO **被创建**的那一刻，游戏拿到的就是含替换字节码的 PSO；路径 B 产生的是一个**额外**的替换 PSO，游戏原来那个含旧字节码的 PSO 对象不会被就地改写。因此：
-
-- F10 之后，**替换 PSO 会按新代际重建**（`replacementGeneration` 归零），之后的 `SetPipelineState` 会绑到新字节码；
-- 但**游戏自己创建、且已经拿到引用的 PSO** 无法被改写。游戏若缓存了 PSO 对象并长期复用，F10 不足以让全部绘制走新字节码；
-- 稳妥做法是替换 `ShaderFixes` 字节码后**重启游戏**。
+F10 清空正则匹配与组装结果，更新文件索引和绘制计划。游戏重复绑定同一 PSO 时使用新代际。已经录好的命令列表保留原生管线和所需资源，可以在重载后重放。
 
 ### 5.5 根签名约束
 
@@ -417,7 +394,7 @@ DX12 侧与本文相关的拦截点（`src/DirectX12/Hooks/DX12HookRegistry.h:14
 - 常量缓冲的寄存器号、大小与绑定方式不能超出原根签名声明；
 - 原根签名的 visibility 决定新着色器能否看到某个资源。
 
-不兼容时 `CreateGraphicsPipelineState` 会失败，替换静默失效（第 5.3 节第 5 条）。**这是着色器二进制替换最常见的失败原因，且没有任何日志。**
+驱动拒绝后，可用 `DX12ShaderFixFallback` 日志核对阶段哈希、错误码，以及最终使用的字节码来源。
 
 ---
 
@@ -425,44 +402,19 @@ DX12 侧与本文相关的拦截点（`src/DirectX12/Hooks/DX12HookRegistry.h:14
 
 ### 6.1 目录与文件名
 
-| 项 | 值 | 来源 |
-| --- | --- | --- |
-| 目录 | `<d3dx.ini 所在目录>\ShaderFixes` | `SetBasePaths`（`src/DirectX12/ModRuntime/DX12PreSkinRuntime.cpp:2215`） |
-| 文件名 | `%016llx-<stage>.bin`，`stage` ∈ {`vs`, `ps`, `cs`} | `DX12ModReplaceShaderBytecode`（`DX12PreSkinRuntime.cpp:5501`） |
-
-示例：
-
-```text
-ShaderFixes/0123456789abcdef-vs.bin
-ShaderFixes/0123456789abcdef-ps.bin
-```
-
-哈希是**小写十六进制、不足 16 位补零**；哈希必须与着色器阶段对应（VS 的哈希只能配 `-vs.bin`）。
+主配置中的 `[Rendering] override_directory` 同时指定替换、编译缓存和 F9 导出目录。默认使用主 INI 旁的 `ShaderFixes`。用原始着色器的 16 位十六进制哈希和阶段命名，例如 `0123456789abcdef-ps.bin`。图形阶段包括 `vs`、`hs`、`ds`、`gs`、`ps`，计算阶段使用 `cs`。
 
 ### 6.2 生效路径
 
-字节码替换有两条路径，二者都以 `gShaderOverrides` 中**存在同哈希的章节**为前提：
-
-| 路径 | 触发点 | 效果 |
-| --- | --- | --- |
-| **A：创建期** | `ID3D12Device::CreateGraphicsPipelineState` / `CreateComputePipelineState`（`DX12DeviceWrapper.h:491`、`DX12DeviceWrapper.h:542`） | 替换后的字节码**直接进入游戏拿到的 PSO**。游戏永远看不到原字节码。 |
-| **B：绑定期** | `SetPipelineState` → `DX12ModGetReplacementPipelineState` → `CreateGraphicsReplacement`（`DX12ShaderOverrideRuntime.cpp:2028`、`DX12ShaderOverrideRuntime.cpp:2051`） | 保留原 PSO，另建一个替换 PSO 并在绑定时代入。 |
-
-路径 A 只在 PSO **由被包装的 `ID3D12Device` 创建**时生效；路径 B 依赖 `gPsoRecords` 里存在该 PSO 的记录（同样要求 PSO 经过包装器创建）。
+文件可独立生效。运行时先尝试有效的二进制文件，再尝试 HLSL `_replace.txt` 和 DXBC 汇编 `.txt`。没有选中的显式替换时，可执行第 7 节的正则替换结果。每阶段的文件优先顺序、时间戳规则和按 F10 重载的操作见[着色器覆盖与文件替换](../usage/dx12/shaders.md)。
 
 ### 6.3 约束
 
-1. **必须先声明章节**：`DX12ModReplaceShaderBytecode` 先查 `gShaderOverrides.find(hash)`，查不到直接返回 `false`（`DX12PreSkinRuntime.cpp:5491`）。只放 `.bin` 文件而不写 `[ShaderOverride<名字>] hash = ...` 不会有任何效果。
-2. **文件必须是该阶段可用的合法编译字节码**（DXIL）。运行时只做字节拷贝，**不校验、不反汇编**（`DX12PreSkinRuntime.cpp:5505`）。
-3. **根签名必须兼容**（见 5.5）。失败的返回是"静默不替换"。
-4. **不支持 DX11 的 `_replace.txt` / HLSL 文本替换**：DX12 只读二进制 `.bin`。
-5. 读取失败（文件不存在、被占用）→ `ReadFileBytes` 返回 false → 静默返回 `false`（`src/DirectX12/ModRuntime/DX12PreSkinRuntime.cpp:5505-5509`；路径拼接在同文件 `:5501-5503`）。
+替换需要和原阶段、相邻着色器接口以及游戏根签名兼容。显式文件编译或驱动验证失败时，可在同一目录保留该游戏管线此前可用的文件替换。正则匹配从当前代际的游戏原始字节码重新开始。
 
 ### 6.4 导出的着色器
 
-`F9` 会把 PSO 与着色器信息导出到 `ShaderFixes` 目录（`GetShaderFixesDirectory`，`src/DirectX12/ShaderTools/DX12ShaderDump.cpp:202`），文件名同样是 `%016llx-<stage>.bin`，因此**导出的字节码可以直接作为替换源**。导出的汇编（`.asm`）与使用摘要用于分析，不保证每个格式都能反编译成 HLSL。
-
-**目录差异（需注意）**：F9 导出用的是 **DLL 模块所在目录**下的 `ShaderFixes`（`GetModuleFileNameW(DX12RuntimeState::GetModule(), ...)`，`DX12ShaderDump.cpp:206`），而运行时读取用的是 **`d3dx.ini` 所在目录**下的 `ShaderFixes`（`DX12PreSkinRuntime.cpp:2228`）。标准部署中 `d3dx.ini` 与 DLL 同目录，两者相同；若把 INI 放在别处，需要手动把 `.bin` 放到 INI 目录下的 `ShaderFixes` 里。
+F9 保存原始字节码、反汇编和使用摘要。要编辑导出的 DXBC 汇编，可把 `<hash>-<stage>.asm.txt` 复制为 `<hash>-<stage>.txt`，编辑后按 F10。
 
 ---
 
@@ -484,13 +436,13 @@ run = CommandListPixel
 - 运行时用 PSO 里的实际着色器模型字符串比较，模型格式为 `ps_6_0` / `vs_6_0` / `cs_5_1` 这种 `前缀_主版本_次版本`（`FormatShaderModel`，`src/DirectX12/ShaderTools/DX12ShaderModelParse.h:53`；DXIL 优先于 DXBC，`DX12ShaderModelParse.h:141`）。
 - 匹配到后，组的 `pre` / `run` / `post` 与动作按与 `[ShaderOverride]` 相同的顺序执行（`MakeShaderOverrideFromRegex`，`DX12ShaderOverrideRuntime.cpp:232`）。
 
-精确的 `.Pattern` 子节使用与 DX11 相同的 PCRE2 编译和匹配规则。模型和排除哈希先筛选候选项，运行时在锁外反汇编，按着色器哈希缓存命中和未命中，F10 后重新匹配。空模式会匹配候选 DXBC 的全部指令文本。具体 INI 示例见[着色器覆盖与模型筛选](../usage/dx12/shaders.md)。
+精确的 `.Pattern` 子节使用与 DX11 相同的 PCRE2 编译和匹配规则。模型和排除哈希先筛选候选项，运行时在锁外反汇编，按着色器哈希缓存命中和未命中，F10 后重新匹配。在同一阶段，各组按组名顺序处理同一份汇编。`.Pattern.Replace` 替换首个命中，后续组读到改写后的指令。所有组处理完后组装一次，显式 ShaderFixes 优先决定实际字节码。具体 INI 示例见[着色器覆盖与模型筛选](../usage/dx12/shaders.md)。
 
 ### 7.2 待对齐的功能
 
 | DX11 语义 | DX12 状态 |
 | --- | --- |
-| `.Pattern.Replace`、`.InsertDeclarations` | 含这些子节的组会禁用并给出配置警告。 |
+| `.InsertDeclarations` | 含此子节的组会禁用并给出配置警告。 |
 | `temps` | 会检查与命名捕获的冲突。自动分配与修改寄存器声明待实现。 |
 | `filter_index` | 待实现。 |
 
@@ -604,9 +556,9 @@ ps = draw_ps.hlsl
 | --- | --- | --- | --- |
 | 进程启动 | `DX12Runtime::Initialize` | 只**预约**配置路径，不解析 | — |
 | `present > 2` 且 ≥ 2 s | `DX12ModMaybeRunDeferredInitialLoad` | 首次完整加载：`++gReloadGeneration` | 全部缓存建立 |
-| `CreateGraphicsPipelineState` | 设备包装器 | 字节码替换（路径 A）+ PSO 记录 + 预编译 PSO 计划 | `gPsoRecords` |
+| `CreateGraphicsPipelineState` | 设备包装器 | 保存原始 PSO 与着色器，预编译绘制计划 | `gPsoRecords` |
 | `CreateComputePipelineState` | 设备包装器 | 同上（CS） | `gPsoRecords` |
-| `SetPipelineState` | 命令列表包装器 | 代入替换 PSO（路径 B） | 命令列表局部缓存、`gPsoRecords[].replacement` |
+| `SetPipelineState` | 命令列表包装器 | 代入本代际选中的 PSO | 命令列表局部缓存、`gPsoRecords[].replacement` |
 | `DrawInstanced` / `DrawIndexedInstanced` | 绘制钩子 | 绘制决策 → 负缓存 → 覆盖解释器 → pre/main → 原绘制 → post；**本帧第一个被拦截的绘制**还会抢占并执行 `[Present]` 命令列表 | `gShaderOverridePsoMatchCache`、负缓存、预编译计划、`gPresentCommandListExecutedPresent` |
 | `Dispatch` | 计算钩子 | 计算侧覆盖解释器 | 同上（dispatch 计划） |
 | `Present` | `DX12PresentOverlayCompose` | 回放此前记录的自定义元素与调试文字 | 描述符表堆轮转、IniParams 上传环、PSO 缓存 |
@@ -621,11 +573,12 @@ ps = draw_ps.hlsl
 | 语法 | 状态 | 说明 |
 | --- | --- | --- |
 | `[ShaderOverride]` 省略 `hash` | 不支持 | 章节不会被注册。 |
-| `[ShaderOverride]` 的模糊匹配 / 绘制参数匹配 | 不支持 | 只按 VS/PS/CS 字节码哈希匹配。 |
-| `[ShaderOverride]` 匹配 GS / HS / DS | 不支持 | 只有 VS、PS（图形）和 CS（计算）参与匹配。 |
-| `_replace.txt` / HLSL 文本替换 | 不支持 | 只支持 `ShaderFixes\<hash>-<stage>.bin` 二进制。 |
+| `[ShaderOverride]` 的模糊匹配 / 绘制参数匹配 | 不支持 | 按游戏着色器的原始字节码哈希匹配。 |
+| `[ShaderOverride]` 匹配 GS / HS / DS | 支持 | 这些阶段均按绑定的原始着色器哈希匹配。 |
+| `_replace.txt` / HLSL 文本替换 | 支持 | 在配置的着色器目录中加载，使用 F10 重载。 |
 | `[ShaderRegex] .Pattern` | 支持 DXBC 图形着色器 | 检查原始指令，按命中结果触发绘制命令。 |
-| `[ShaderRegex] .Pattern.Replace`、`.InsertDeclarations` | 待实现 | 整组禁用。 |
+| `[ShaderRegex] .Pattern.Replace` | DXBC 图形与计算着色器 | PCRE2 首次替换、捕获引用、换行、空替换与 F10 重载。 |
+| `[ShaderRegex] .InsertDeclarations` | 待实现 | 整组禁用。 |
 | `[ShaderRegex] temps`、`filter_index` | 部分解析 | 检查捕获命名冲突，寄存器分配和过滤索引待实现。 |
 | `[CustomShader]` 只给 `vs` 或只给 `ps` | 不支持 | 阶段不全会导致 `EnsurePipeline` 返回 `nullptr`。 |
 | `[CustomShader]` 的 `cs =` | 解析但未接入 | 图形 PSO 路径只用 VS/PS。 |
@@ -661,7 +614,7 @@ ps = draw_ps.hlsl
 
 以下条目**在当前源码中可以确认解析与注册路径，但没有在目标游戏中实测**，使用前需按第 11 节逐项核对：
 
-1. `ShaderFixes\<hash>-<stage>.bin` 在**真实游戏根签名**下创建替换 PSO 的成功率。源码只在失败时静默返回 `nullptr`，没有区分"文件缺失"与"根签名不兼容"的日志。
+1. `ShaderFixes\<hash>-<stage>.bin` 在**真实游戏根签名**下创建替换 PSO 的成功率。可结合 `DX12ShaderFixFallback` 日志和实际画面核对。
 2. `[ShaderOverride] handling = skip` 的实际影响范围。源码按字节码哈希判定 PSO 级跳过，但"同一着色器被多少模型共用"取决于游戏。
 3. `[CustomShader]` 在真实游戏中的回放效果。回放发生在 Present、走 mod 自有命令列表与独立提交，是否与游戏的 present 模型冲突需要实机确认。
 4. PreSkin 相关的 `cs_hash` / `match_cs_tN_hash` / `cs-tN` / `match_uav_bytes` 组合。`match_uav_bytes` 的数值当前被解析器丢弃，其预期语义需要先补实现或改用其他筛选条件。

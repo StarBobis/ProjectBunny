@@ -1675,10 +1675,10 @@ bool DX12ModRuntimeLoad(
 	gShaderFixesDir = shaderFixes.directory.native();
 	gShaderOverrides.swap(shaderOverrides);
 	std::swap(gShaderFixIndex, shaderFixes);
-	gHasShaderFixCandidates.store(!gShaderFixIndex.directory.empty() &&
-		(gShaderFixIndex.HasCandidates() || !gShaderOverrides.empty()), std::memory_order_release);
 	gShaderRegexes.swap(shaderRegexes);
-	DX12ResetShaderRegexMatchesLocked();
+	const bool regexPatches = DX12ResetShaderRegexMatchesLocked();
+	gHasShaderFixCandidates.store(regexPatches || (!gShaderFixIndex.directory.empty() &&
+		(gShaderFixIndex.HasCandidates() || !gShaderOverrides.empty())), std::memory_order_release);
 	gTextureOverrides.swap(textureOverrides);
 	gModResources.swap(resources);
 	gCommandLists.swap(commandLists);

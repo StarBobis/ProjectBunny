@@ -1633,6 +1633,13 @@ void test_f199_review()
     bool didMatch = false, didPatch = false;
     shader_regex_groups.at(L"ShaderRegexRepl").apply_regex_patterns(&replaced, &didMatch, &didPatch);
     require_batch(didMatch && didPatch && replaced == "after", "mixed-case Replace resolves the declared Pattern");
+    config.load("[ShaderRegexGrow]\nshader_model=ps_5_0\n[ShaderRegexGrow.Pattern]\n(?<part>a+)\n"
+        "[ShaderRegexGrow.Pattern.Replace]\n${part}$1\\n$1\n", 0, true);
+    const std::string run(1700, 'a');
+    replaced = run + " a";
+    shader_regex_groups.at(L"ShaderRegexGrow").apply_regex_patterns(&replaced, &didMatch, &didPatch);
+    require_batch(didMatch && didPatch && replaced == run + run + "\n" + run + " a",
+        "retry with the PCRE2 output size, expand captures and newline, and only replace the first occurrence");
     config.load("[ShaderRegexAuditSingle]\nshader_model=ps_5_0\n[ShaderRegexAuditSingle.Pattern]\nbefore\n"
         "[ShaderRegexAuditSingle.Pattern.Replace]\nafter\n",0,true);
     require_batch(shader_regex_groups.size()==1 && shader_regex_groups.begin()->second.patterns.size()==1,

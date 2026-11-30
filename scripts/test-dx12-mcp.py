@@ -357,6 +357,29 @@ def run(client, target, work):
     idle_capture = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
     require(captured_bytes(idle_capture, "before") == bytes(48), idle_capture)
     require(captured_bytes(idle_capture, "after") == expected, idle_capture)
+    # Apply a CS instruction edit with no linked commands or shader file, then remove it via F10.
+    store_rule = r"(?<args>^[ \t]*store_raw\s+[^,\r\n]+,\s*[^,\r\n]+),[^\r\n]*"
+    cfg.write_text(base_config + "\n[ShaderRegexStore]\nshader_model=cs_5_0\n"
+                   f"[ShaderRegexStore.Pattern]\n{store_rule}\n"
+                   "[ShaderRegexStore.Pattern.Replace]\n${args}, l(9, 8, 7, 6)\n", encoding="utf-8")
+    call("reload")
+    patched = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    patch_bytes = captured_bytes(patched, "after")
+    require(patch_bytes == struct.pack("<4I", 9, 8, 7, 6) * 3, (patched, patch_bytes.hex()))
+    # Move both the edited store and its declaration to a UAV outside the game root signature.
+    invalid_slot = cfg.read_text(encoding="utf-8")
+    for name, opcode in (("Declaration", "dcl_uav_raw"), ("Write", "store_raw")):
+        invalid_slot += (f"\n[ShaderRegexZ{name}]\nshader_model=cs_5_0\n[ShaderRegexZ{name}.Pattern]\n"
+                         rf"^(?<op>[ \t]*{opcode}[ \t]+)u0\b" + f"\n[ShaderRegexZ{name}.Pattern.Replace]\n"
+                         "${op}u7\n")
+    cfg.write_text(invalid_slot, encoding="utf-8")
+    call("reload")
+    regex_rejected = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(regex_rejected, "after") == expected, regex_rejected)
+    cfg.write_text(base_config, encoding="utf-8")
+    call("reload")
+    game = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(game, "after") == expected, game)
     require(call("hotkey", action="toggle_hunting")["hunting"], "Hunting on")
     call("hotkey", action="next_pixelshader")
     hunt = until(lambda: call("hunting"),
@@ -546,6 +569,8 @@ def run(client, target, work):
         seq = exited["next_seq"]
         exited = call("monitor_poll", after_seq=seq, limit=128)
     with (work / "d3d12_log.txt").open(encoding="utf-8", errors="replace") as log:
+        require(any("DX12ShaderFixFallback" in line and f"ShaderRegex {Path(cs_dump).stem} (game)" in line for line in log),
+                "expected native validation and fallback for the incompatible regex shader")
         require(any("DX12ShaderFixFallback" in line and f"{Path(cs_dump).stem} (previous)" in line for line in log),
                 "missing native pipeline rejection warning for the previous compute shader")
     crash_log = call("log_tail")["text"]
@@ -570,6 +595,7 @@ def run(client, target, work):
               "regex_first_reload": [line for line in first_result if line.startswith("$regex_")],
               "regex_second_reload": [line for line in second_result if line.startswith("$regex_")],
               "dispatch_before_bytes": surrounding["before_bytes"], "dispatch_after_bytes": surrounding["after_bytes"],
+              "regex_store_u32": struct.unpack("<12I", patch_bytes), "regex_rejected_bytes": regex_rejected["after_bytes"],
               "asm_fix_readback_bytes": assembled["after_bytes"],
               "shader_fix_readback_bytes": compiled["after_bytes"], "restored_shader_bytes": restored["after_bytes"],
               "driver_fallback_bytes": driver_fallback["after_bytes"], "repaired_shader_bytes": repaired["after_bytes"],

@@ -23,6 +23,7 @@ struct DX12FixedShader {
 	UINT64 hash;
 	// An accepted file identical to the game stage needs reload history but no bytecode copy.
 	std::vector<unsigned char> bytes;
+	bool fromRegex = false;
 };
 
 using DX12FixedShaderStages = std::array<std::shared_ptr<const DX12FixedShader>, DX12GraphicsShaderFields.size() + 1>;
