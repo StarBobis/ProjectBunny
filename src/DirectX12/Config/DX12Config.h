@@ -541,7 +541,8 @@ enum class CommandListActionKind
 	// branch, so unlike the static drawReplaceThisResource fast path it must
 	// live in the action stream and resolve against the matched SRV at draw
 	// time (see MigotoTextureOverrideParser::ParseSections).
-	SetThisResource
+	SetThisResource,
+	HandlingAbort
 };
 
 inline bool IsAutomaticDraw(CommandListActionKind kind)

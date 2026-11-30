@@ -9,6 +9,7 @@
 #include "tests/IniKeyCycleCases.h"
 #include "tests/IniKeyTransitionCases.h"
 #include "tests/IniKeyConditionCases.h"
+#include "tests/IniKeyAbortCases.h"
 #include "HLSLDecompiler/DecompileHLSL.h"
 #include <array>
 #include <atomic>
@@ -44,6 +45,7 @@ void test_dx11_shader_diagnostic_failure_regression();
 void test_dx11_texture_initial_debug_regression();
 void test_dx11_texture_hash_layout_regression();
 void test_dx11_empty_hunting_present_regression();
+void test_dx11_versioned_swap_chain();
 void test_dx11_f113_swap_chain_fallback_regression();
 void test_dx11_f113_rc_regression();
 void test_dx11_f113_ra_regression();
@@ -3222,6 +3224,7 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"F-195-CONCURRENCY", test_f195_concurrent_guard},
     {"F-272", test_dx11_decompiler_swizzle_count_regression},
     {"F-179", test_dx11_empty_hunting_present_regression},
+    {"DXGI-versioned-present", test_dx11_versioned_swap_chain},
     {"F-113", test_dx11_f113_swap_chain_fallback_regression},
     {"F-113-RC", test_dx11_f113_rc_regression},
     {"F-113-RA", test_dx11_f113_ra_regression},

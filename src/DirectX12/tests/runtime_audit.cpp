@@ -21,6 +21,7 @@
 #include "tests/IniEarlySettingsCases.h"
 #include "tests/IniFileConditionCases.h"
 #include "tests/IniKeyConditionCases.h"
+#include "tests/IniKeyAbortCases.h"
 #include "tests/IniHuntingModeCases.h"
 #include "tests/IniGraphicsConstantCases.h"
 #include <bit>
@@ -2349,6 +2350,16 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 	auto &port = Source::hardware.slots[1];
 	port.connected = true;
 	Vm::State vm;
+	std::ofstream(root) << "[Constants]\n" << migoto::tests::keyAbortIni;
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial, Source::Read),
+		"load nested Key aborts on the WARP swap chain");
+	migoto::tests::CheckKeyAborts(Vm::SetGlobal, [&](bool explicitRun) {
+		port.state.Gamepad.wButtons = 0;
+		Check(chain->Present(0, 0));
+		port.state.Gamepad.wButtons = explicitRun ? XINPUT_GAMEPAD_B : XINPUT_GAMEPAD_A;
+		Check(chain->Present(0, 0));
+	}, [&](const wchar_t *name) { return vm.Evaluate(name); }, Require);
+	port.state.Gamepad.wButtons = 0;
 	std::ofstream(root) << "[Constants]\nglobal $hits=0\nglobal $blocked=0\nglobal $first_size=0\n"
 		"[KeyGeometry]\nkey=XB2_A\ncondition=res_width>0 && res_height>0\n$first_size=1\n"
 		"[KeyLogical]\nkey=XB2_A\ncondition=1 || $hits > 0\nrun=CommandListLogical\n"

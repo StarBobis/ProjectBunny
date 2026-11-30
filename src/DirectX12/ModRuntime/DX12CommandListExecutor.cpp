@@ -9,6 +9,11 @@
 #include "../Presentation/DX12WrapperCore.h"
 
 
+// Declared here, defined below, and file-local: the only caller is
+// PreparePresentCommandList in this file. These used to be exported through the
+// mod-runtime internal header, which is what made the executor header appear to
+// need half of that header's interface.
+
 #if DX12_TIMING_BUILD
 #include "../Core/Diag/DX12WatchdogUnwind.h"
 
@@ -1484,6 +1489,9 @@ DX12IaHashState EmptyIaHashState()
 }
 
 
+// File-local: the only caller is ExecuteCommandListActions in this file. It used
+// to be declared in the mod-runtime internal header, which is what made the
+// executor header look like it needed half of that header's interface.
 bool RunNamedCommandList(
 	ID3D12Device *device,
 	ID3D12GraphicsCommandList *commandList,
