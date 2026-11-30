@@ -6,6 +6,7 @@
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
+#include <bit>
 #include <chrono>
 #include <memory>
 #include <stdio.h>
@@ -1631,6 +1632,79 @@ public:
 			(cbvs && !cbvs->empty()) || (constants && !constants->empty());
 	}
 };
+
+bool DX12BindingTracker::CollectNativePaletteBindings(ID3D12GraphicsCommandList *commandList, UINT64 srvMask,
+	std::vector<DX12CurrentComputeUavBinding> &uavs, std::vector<DX12CurrentComputeUavBinding> &srvs)
+{
+	uavs.clear();
+	srvs.clear();
+	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(commandList);
+	if (!runtime || !runtime->computeRootSignature)
+		return false;
+	auto *signature = runtime->computeRootSignature;
+	static thread_local Microsoft::WRL::ComPtr<ID3D12RootSignature> retainedSignature;
+	static thread_local DX12RootSignatureSummary summary;
+	if (retainedSignature.Get() != signature) {
+		if (!DX12GetRootSignatureSummary(signature, &summary) || !summary.parsed)
+			return false;
+		retainedSignature = signature;
+	}
+
+	for (const auto &parameter : summary.parameters) {
+		const UINT root = parameter.rootParameterIndex;
+		if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
+			root >= MaxRootParameters)
+			continue;
+		const auto &table = runtime->computeRootTables[root];
+		if (!table.valid)
+			continue;
+		DX12DescriptorHeapSummary heap{};
+		if (!DX12BindingTrackerQueryCacheUtils::ResolveRuntimeTableHeap(*runtime, table, &heap))
+			return false;
+		const UINT64 base = (table.baseDescriptor.ptr - heap.gpuStart) / heap.increment;
+		for (const auto &range : parameter.ranges) {
+			const bool srv = range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+			if (!srv && range.rangeType != D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
+				continue;
+			const UINT count = DX12BindingTrackerQuery::DescriptorCountForRange(heap, base, range);
+
+			const auto append = [&](UINT offset) {
+				const UINT descriptorOffset = range.effectiveOffset + offset;
+				const SIZE_T handle = heap.cpuStart + static_cast<SIZE_T>(base + descriptorOffset) * heap.increment;
+				DX12CurrentComputeUavBinding binding{};
+				if (!DX12FindDescriptorSummaryByCpuHandle(handle, &binding.descriptor) ||
+					binding.descriptor.kind != (srv ? DescriptorKind::SRV : DescriptorKind::UAV))
+					return;
+				binding.rootParameterIndex = root;
+				binding.rangeIndex = range.rangeIndex;
+				binding.shaderRegister = range.baseShaderRegister + offset;
+				binding.registerSpace = range.registerSpace;
+				binding.descriptorOffset = descriptorOffset;
+				binding.descriptorIncrement = heap.increment;
+				binding.tableCpuStart = heap.cpuStart + static_cast<SIZE_T>(base) * heap.increment;
+				binding.tableGpuStart = table.baseDescriptor;
+				binding.tableHeap = heap.heap;
+				binding.hasDescriptor = true;
+				(srv ? srvs : uavs).push_back(std::move(binding));
+			};
+			if (srv) {
+				for (UINT64 slots = srvMask; slots; slots &= slots - 1) {
+					const UINT slot = std::countr_zero(slots);
+					if (slot >= range.baseShaderRegister && slot - range.baseShaderRegister < count)
+						append(slot - range.baseShaderRegister);
+				}
+			} else {
+				// A wide UAV range requires the general collector. Preserve its
+				// output selection on PSOs with more than a small UAV table.
+				if (count > 32)
+					return false;
+				for (UINT offset = 0; offset < count; ++offset)
+					append(offset);
+			}
+		}
+	}
+	return true;
+}
 
 // ============================================================================
 // CollectPreSkinBindings - lightweight replacement for GetCurrentComputeAll

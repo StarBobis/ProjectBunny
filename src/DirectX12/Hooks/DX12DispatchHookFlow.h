@@ -435,6 +435,12 @@ public:
 		DX12_PROF_COUNT("Rm.DispatchDecisionPreSkinCandidateDispatches");
 
 		DX12DispatchHookFlowGuard guard(InDispatchHookFlow);
+		DX12ModFlushDrawSrvReplacement(commandList);
+		if (DX12ModTryCapturePaletteOnly(commandList, dispatchDecision->computeShaderHash)) {
+			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			DX12ModRestorePreSkinningUavReplacement(commandList);
+			return;
+		}
 
 		// Only constructed when the command list really has no resident runtime
 		// state. Declaring it as a value here cost a full DX12SimulateContext
@@ -464,7 +470,6 @@ public:
 		// originalDispatch path in this function observes descriptor-heap
 		// state. One flush here covers the negative-cache, override and
 		// fail-safe forwards below.
-		DX12ModFlushDrawSrvReplacement(commandList);
 		const UINT64 outerReloadGeneration = DX12ModGetReloadGenerationFast();
 		// A proven negative verdict is reusable without re-collecting bindings
 		// only while nothing the match can observe has changed since it was

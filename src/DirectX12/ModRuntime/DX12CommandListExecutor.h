@@ -1764,10 +1764,19 @@ public:
 				bool copied = false;
 				if (copyVertex) {
 					const auto *vertex = FindIaVertexSlot(mCurrentIaState, target.slot);
-					if (vertex)
+					const auto *view = vertex ? &vertex->vertexView : nullptr;
+					if (!view && target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
+						// Index-only matching can omit VB views from the hashed
+						// draw snapshot. Copies need the resident
+						// view itself, only after this draw matched.
+						const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+						if (runtime && runtime->ia.hasVertexBuffer[target.slot])
+							view = &runtime->ia.vertexBuffers[target.slot];
+					}
+					if (view)
 						copied = palette ? DX12CopyCustomComputeNativePalette(
-							mDevice, mCommandList, name, vertex->vertexView, *mComputeSession, recording) :
-							DX12CopyCustomComputeVertexBuffer(mDevice, mCommandList, name, vertex->vertexView, *mComputeSession);
+							mDevice, mCommandList, name, *view, *mComputeSession, recording) :
+							DX12CopyCustomComputeVertexBuffer(mDevice, mCommandList, name, *view, *mComputeSession);
 				} else if (copyConstant) {
 					copied = DX12CopyCustomComputeConstantBuffer(
 						mDevice, mCommandList, name, target.stage, target.slot, *mComputeSession, recording);

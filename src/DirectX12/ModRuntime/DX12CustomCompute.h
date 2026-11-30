@@ -21,6 +21,8 @@ struct DX12ComputeBufferSnapshot
 	UINT64 byteWidth = 0;
 	UINT stride = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	UINT64 resourceOffset = 0;
+	bool immutableUpload = false;
 };
 
 struct DX12RecordingComputeBuffer

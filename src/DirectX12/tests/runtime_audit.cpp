@@ -3207,7 +3207,8 @@ void TestNativePaletteUploads(ID3D12Device *device)
 		std::ofstream ini(path);
 		ini << "[TextureOverrideLayout]\nhash=ab120230\n"
 			"cs_palette_srv_slot=7\ncs_palette_srv_space=1\ncs_palette_capture_draw=1\n"
-			"[CommandListNativePaletteTest]\nResourceOwnedPalette = copy recording palette vb0\n";
+			"[CommandListNativePaletteTest]\nResourceOwnedPalette = copy recording palette vb0\n"
+			"[ResourcePaletteResult]\ntype=RWStructuredBuffer\nstride=48\narray=2\ncompute_scope=recording\n";
 	}
 	const bool loaded = DX12ModRuntimeLoad(path.c_str());
 	std::filesystem::remove(path);
@@ -3274,6 +3275,10 @@ void TestNativePaletteUploads(ID3D12Device *device)
 		!DX12AcquireNativeDrawPalette(wrapped.Get(),
 			{vertexView.BufferLocation + vertexStride, vertexView.SizeInBytes - vertexStride, vertexStride}, &drawUpload),
 		"a matching allocation and IA layout are required to consume the palette");
+	DX12PublishNativeDrawPalette(outputDescriptor, generation, row, Bytes(row * 2, 0x34));
+	Require(DX12AcquireNativeDrawPalette(device, vertexView, &drawUpload),
+		"reserve a distinct first pose in the upload page");
+	DX12PublishNativeDrawPalette(outputDescriptor, generation, row, result);
 
 	List drawRecording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	DX12IaHashState iaState;
@@ -3290,24 +3295,78 @@ void TestNativePaletteUploads(ID3D12Device *device)
 	Require(DX12CopyCustomComputeNativePalette(device, drawRecording.list.Get(), L"ResourceOwnedPalette", vertexView, session),
 		"record a compute snapshot for a draw on a separate command list");
 	const auto &snapshot = session.snapshots.at(L"resourceownedpalette");
-	Require(snapshot.resource && snapshot.byteWidth == row * 2 && snapshot.stride == row,
+	Require(snapshot.resource && snapshot.byteWidth == row * 2 && snapshot.stride == row &&
+		snapshot.immutableUpload && snapshot.resourceOffset && snapshot.resourceOffset % row == 0,
 		"compute snapshot preserves its exact byte width and structure stride");
-	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, snapshot.byteWidth);
-	D3D12_RESOURCE_BARRIER barrier{};
-	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-	barrier.Transition = {snapshot.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+	constexpr char shader[] =
+		"struct Bone { uint4 a; uint4 b; uint4 c; };"
+		"StructuredBuffer<Bone> pose : register(t0); RWStructuredBuffer<Bone> result : register(u0);"
+		"[numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID) { result[id.x] = pose[id.x]; }";
+	ComPtr<ID3DBlob> compiled;
+	Check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &compiled, nullptr));
+	constexpr char idleShader[] = "[numthreads(1,1,1)] void main() {}";
+	ComPtr<ID3DBlob> idle, rootBytes;
+	Check(D3DCompile(idleShader, sizeof(idleShader) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &idle, nullptr));
+	const D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rootBytes, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(wrapped->CreateRootSignature(0, rootBytes->GetBufferPointer(), rootBytes->GetBufferSize(), IID_PPV_ARGS(&root)));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+	psoDesc.pRootSignature = root.Get();
+	psoDesc.CS = {idle->GetBufferPointer(), idle->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pso;
+	Check(wrapped->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso)));
+	drawRecording.list->SetPipelineState(pso.Get());
+	drawRecording.list->SetComputeRootSignature(root.Get());
+	auto *drawNative = static_cast<ID3D12GraphicsCommandList *>(
+		DX12WrapperRuntimeUtils::UnwrapCommandList(drawRecording.list.Get()));
+	DX12CommandListRuntime::RememberPipelineState(drawNative, DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()));
+	DX12CommandListRuntime::RememberComputeRootSignature(drawNative, DX12WrapperRuntimeUtils::UnwrapRootSignature(root.Get()));
+	auto shaderPath = path;
+	shaderPath.replace_extension(L".cso");
+	{
+		std::ofstream file(shaderPath, std::ios::binary);
+		file.write(static_cast<const char *>(compiled->GetBufferPointer()), compiled->GetBufferSize());
+		Require(file.good(), "write native palette compute fixture");
+	}
+	Bunny::DX12CustomShaderElementSpec spec;
+	spec.section = L"CustomShaderNativePaletteSliceTest";
+	spec.sourceDir = path.parent_path().wstring();
+	spec.stageFiles[5] = shaderPath.filename().wstring();
+	spec.hasStage[5] = true;
+	const DX12ComputeResources bindings{
+		{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0}, L"ResourceOwnedPalette"},
+		{{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0}, L"ResourcePaletteResult"}};
+	const bool ran = DX12RunCustomCompute(device, drawRecording.list.Get(), spec, bindings, {2, 1, 1}, session, nullptr);
+	std::filesystem::remove(shaderPath);
+	Require(ran, "bind the nonzero palette slice directly in the small compute table");
+	const auto *skinned = DX12FindWrittenComputeBuffer(&session, L"ResourcePaletteResult");
+	Require(skinned && skinned->view.byteWidth == snapshot.byteWidth, "write two GPU palette rows");
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, snapshot.byteWidth * 2);
+	// Copy by name exercises the same source offset and state that a later
+	// command uses when consuming the published recording-scope input.
+	Require(DX12CopyCustomComputeBuffer(device, drawRecording.list.Get(), L"CopiedPalette",
+		L"ResourceOwnedPalette", session), "copy the exact slice when a command explicitly requests a deep copy");
+	const auto &copied = session.snapshots.at(L"copiedpalette");
+	D3D12_RESOURCE_BARRIER toReadback[2]{};
+	toReadback[0].Transition = {copied.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
 		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE};
-	drawRecording.list->ResourceBarrier(1, &barrier);
-	drawRecording.list->CopyBufferRegion(readback.Get(), 0, snapshot.resource.Get(), 0, snapshot.byteWidth);
+	toReadback[1].Transition = {skinned->view.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	drawRecording.list->ResourceBarrier(2, toReadback);
+	drawRecording.list->CopyBufferRegion(readback.Get(), 0, copied.resource.Get(), 0, copied.byteWidth);
+	drawRecording.list->CopyBufferRegion(readback.Get(), copied.byteWidth,
+		skinned->view.resource.Get(), 0, skinned->view.byteWidth);
 	Check(recording.list->Close());
 	Check(drawRecording.list->Close());
 	const auto queue = Queue(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ID3D12CommandList *const batch[]{recording.list.Get(), drawRecording.list.Get()};
 	queue->ExecuteCommandLists(2, batch);
 	Drain(wrapped.Get(), queue.Get());
-	const D3D12_RANGE bytesToRead{0, static_cast<SIZE_T>(snapshot.byteWidth)};
+	const D3D12_RANGE bytesToRead{0, static_cast<SIZE_T>(snapshot.byteWidth * 2)};
 	Check(readback->Map(0, &bytesToRead, &data));
-	const bool bytesMatch = memcmp(data, result.data(), result.size()) == 0;
+	const bool bytesMatch = memcmp(data, result.data(), result.size()) == 0 &&
+		memcmp(static_cast<const unsigned char *>(data) + snapshot.byteWidth, result.data(), result.size()) == 0;
 	readback->Unmap(0, &noRead);
 	Require(bytesMatch, "GPU snapshot contains exactly the captured owner bytes");
 	DX12PublishNativeDrawPalette(outputDescriptor, generation, row, {});
@@ -4390,6 +4449,15 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	std::vector<DX12CurrentRootConstants> constants;
 	Require(DX12BindingTracker::GetCurrentComputeAll(native, &uavs, &srvs, &cbvs, &constants)
 		&& uavs.size() == 1 && srvs.size() == 1, "collect real compute views");
+	std::vector<DX12CurrentComputeUavBinding> paletteUavs, paletteSrvs;
+	Require(DX12BindingTracker::CollectNativePaletteBindings(native, UINT64{1}, paletteUavs, paletteSrvs) &&
+		paletteUavs.size() == 1 && paletteSrvs.size() == 1 &&
+		paletteUavs.front().descriptor.resource == uavs.front().descriptor.resource &&
+		paletteSrvs.front().descriptor.resource == srvs.front().descriptor.resource,
+		"the palette-only query resolves the same original SRV and output UAV");
+	Require(DX12BindingTracker::CollectNativePaletteBindings(native, UINT64{2}, paletteUavs, paletteSrvs) &&
+		paletteUavs.size() == 1 && paletteSrvs.empty(),
+		"excluding t0 from the palette mask skips the unrelated SRV");
 	const uint32_t viewHash = HashComputeBufferBinding(srvs.front());
 	Require(viewHash != 0 && viewHash != 1, "resolved live SRV hash");
 	const auto value = [](const wchar_t *name) { return MigotoCommandVmUtils::LookupVariable({}, name); };

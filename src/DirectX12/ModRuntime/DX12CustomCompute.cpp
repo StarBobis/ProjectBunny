@@ -148,6 +148,7 @@ struct ResolvedBinding
 	UINT stride = 0;
 	UINT elements = 0;
 	UINT slices = 0;
+	UINT64 firstElement = 0;
 	bool workingRead = false;
 	bool workingWrite = false;
 	std::shared_ptr<DX12RecordingComputeBuffer> recordingBuffer;
@@ -349,9 +350,13 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	if (gResourceAliases.HasAny())
 		resolvedName = gResourceAliases.Resolve(resolvedName);
 	if (const auto *copy = FindBufferSnapshot(recording, SnapshotKey(resolvedName), &session)) {
+		if (!copy->resource || binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+			!SetView(resolved, binding, DeclaredLayout(requested, {copy->format, copy->stride}), copy->byteWidth) ||
+			copy->resourceOffset % resolved.stride)
+			return false;
 		resolved.resource = copy->resource;
-		return copy->resource && binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV &&
-			SetView(resolved, binding, DeclaredLayout(requested, {copy->format, copy->stride}), copy->byteWidth);
+		resolved.firstElement = copy->resourceOffset / resolved.stride;
+		return true;
 	}
 	DX12ComputeBufferSnapshot localView;
 	if (RecordingBufferLayout(resolvedName, localView)) {
@@ -517,6 +522,7 @@ static void WriteComputeDescriptor(ID3D12Device *device, const ComputeBinding &b
 		view.Texture2DArray.ArraySize = slot.slices;
 	} else {
 		view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+		view.Buffer.FirstElement = slot.firstElement;
 		view.Buffer.NumElements = slot.elements;
 		view.Buffer.StructureByteStride = slot.format == DXGI_FORMAT_UNKNOWN ? slot.stride : 0;
 	}
@@ -708,7 +714,8 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 	const auto existing = session.snapshots.find(key);
 	DX12ComputeBufferSnapshot copy;
 	const bool reuse = existing != session.snapshots.end() &&
-		existing->second.resource != input.resource && existing->second.byteWidth == input.byteWidth;
+		!existing->second.immutableUpload && existing->second.resource != input.resource &&
+		existing->second.byteWidth == input.byteWidth;
 	if (reuse) {
 		copy = existing->second;
 	} else {
@@ -776,6 +783,8 @@ bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 	auto inputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	if (const auto *previous = FindBufferSnapshot(RecordingSnapshots(list, false), SnapshotKey(name), &session)) {
 		input = *previous;
+		if (input.immutableUpload)
+			inputState = D3D12_RESOURCE_STATE_GENERIC_READ;
 	} else if (const auto *buffer = DX12FindWrittenComputeBuffer(&session, name)) {
 		input = buffer->view;
 		inputState = buffer->state;
@@ -798,7 +807,7 @@ bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 			inputState = D3D12_RESOURCE_STATE_GENERIC_READ;
 		}
 	}
-	return RecordBufferSnapshot(device, list, destination, input, 0, inputState,
+	return RecordBufferSnapshot(device, list, destination, input, input.resourceOffset, inputState,
 		DeclaredLayout(source, {input.format, input.stride}), session);
 }
 
@@ -854,8 +863,29 @@ bool DX12CopyCustomComputeNativePalette(ID3D12Device *device, ID3D12GraphicsComm
 	if (!list || destination.empty() || !DX12AcquireNativeDrawPalette(device, view, &upload))
 		return false;
 	const DX12ComputeBufferSnapshot input{upload.resource, upload.byteWidth, upload.stride, DXGI_FORMAT_UNKNOWN};
-	return RecordBufferSnapshot(device, list, destination, input, upload.resourceOffset,
-		D3D12_RESOURCE_STATE_GENERIC_READ, {input.format, input.stride}, session, recording);
+	const auto layout = DeclaredLayout(destination, {input.format, input.stride});
+	if (!layout.stride || upload.byteWidth % layout.stride)
+		return false;
+	if (upload.resourceOffset % layout.stride) {
+		return RecordBufferSnapshot(device, list, destination, input, upload.resourceOffset,
+			D3D12_RESOURCE_STATE_GENERIC_READ, layout, session, recording);
+	}
+
+	// AcquireNativeDrawPalette publishes an append-only upload slice. The
+	// small compute table can read it directly for the same snapshot semantics.
+	auto *snapshots = recording ? RecordingSnapshots(list, true) : nullptr;
+	if (recording && !snapshots)
+		return false;
+	const auto key = SnapshotKey(destination);
+	DX12ComputeBufferSnapshot slice{
+		std::move(upload.resource), upload.byteWidth, layout.stride, layout.format, upload.resourceOffset, true};
+	Retain(list, session, slice.resource.Get());
+	if (snapshots)
+		snapshots->buffers.insert_or_assign(key, slice);
+	session.snapshots.insert_or_assign(key, std::move(slice));
+	gResourceAliases.Remove(destination);
+	DX12_PROF_COUNT("NativePaletteDirectView");
+	return true;
 }
 
 bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,

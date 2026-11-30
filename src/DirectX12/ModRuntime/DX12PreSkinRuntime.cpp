@@ -3352,6 +3352,81 @@ bool IsPreSkinMatchCsUavCandidate(const DX12CurrentComputeUavBinding &binding)
 	return true;
 }
 
+struct DX12PaletteOnlyProbePlan
+{
+	UINT64 generation = 0;
+	uint64_t shaderHash = 0;
+	UINT64 srvMask = 0;
+};
+
+static UINT64 NativePaletteOnlySrvMaskLocked(uint64_t shaderHash)
+{
+	if (gHasVertexLimitRaiseConfigs)
+		return 0;
+	const auto indexed = gPreSkinMatchCsTextureOverrideIndex.find(shaderHash);
+	if (indexed == gPreSkinMatchCsTextureOverrideIndex.end())
+		return 0;
+	UINT64 mask = 0;
+	for (const size_t index : indexed->second) {
+		if (index >= gPreSkinTextureOverrides.size())
+			return 0;
+		const auto *config = gPreSkinTextureOverrides[index].config;
+		if (!config || !config->nativePaletteDrawCapture || config->nativePaletteSrvSlot >= 64 ||
+			config->preSkinMatchCsSrvHashes.empty())
+			return 0;
+		mask |= UINT64{1} << config->nativePaletteSrvSlot;
+		for (const auto &requirement : config->preSkinMatchCsSrvHashes) {
+			if (requirement.first >= 64)
+				return 0;
+			mask |= UINT64{1} << requirement.first;
+		}
+	}
+	return mask;
+}
+
+bool DX12ModTryCapturePaletteOnly(ID3D12GraphicsCommandList *commandList, uint64_t computeShaderHash)
+{
+	// Pure capture leaves the native table alone, so it can run without a
+	// mirror. The explicit application switch still controls publication.
+	if (!gNativePaletteEnabled.load(std::memory_order_acquire) ||
+		!DX12StageGates::Requested(DX12StageGates::Gate::ModPreskinApply))
+		return false;
+	const auto generation = DX12ModGetReloadGenerationFast();
+	static thread_local std::array<DX12PaletteOnlyProbePlan, 8> plans;
+	auto &plan = plans[(computeShaderHash ^ (computeShaderHash >> 32)) % plans.size()];
+	if (plan.shaderHash != computeShaderHash || plan.generation != generation) {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		plan = {generation, computeShaderHash, NativePaletteOnlySrvMaskLocked(computeShaderHash)};
+		ReleaseSRWLockShared(&gModLock);
+	}
+	if (!plan.srvMask)
+		return false;
+	static thread_local std::vector<DX12CurrentComputeUavBinding> uavs;
+	static thread_local std::vector<DX12CurrentComputeUavBinding> srvs;
+	if (!DX12BindingTracker::CollectNativePaletteBindings(commandList, plan.srvMask, uavs, srvs))
+		return false;
+
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	if (generation != DX12ModGetReloadGenerationFast()) {
+		ReleaseSRWLockShared(&gModLock);
+		return false;
+	}
+	DX12CurrentComputeUavBinding output{};
+	DX12UavHashTextureOverrideMatch match{};
+	if (FindPreSkinProducerByMatchCsLocked(uavs, srvs, {}, {}, computeShaderHash, nullptr, &output, &match)) {
+		const auto &config = *match.config;
+		const auto *palette = FindNativePaletteSrv(srvs, config);
+		std::vector<unsigned char> bytes;
+		const bool ready = palette && MatchComputeInputSrvsTextureOverrideLocked(srvs, config) &&
+			DX12ObserveNativePalette(commandList, config, *palette, bytes);
+		DX12PublishNativeDrawPalette(output.descriptor, generation,
+			ready ? palette->descriptor.structureByteStride : 0, std::move(bytes));
+	}
+	ReleaseSRWLockShared(&gModLock);
+	DX12_PROF_COUNT("NativePaletteSparseProbe");
+	return true;
+}
+
 
 size_t FindPreSkinTextureOverrideCandidateIndex(
 	const Bunny::TextureOverrideConfig *config)

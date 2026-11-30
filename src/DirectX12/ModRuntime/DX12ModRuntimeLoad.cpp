@@ -1576,6 +1576,7 @@ bool DX12ModRuntimeLoad(
 		!iaVertexTextureOverridePrefilterByVertexCount.empty() ||
 		!iaMergedVertexTextureOverridePrefilterByVertexCount.empty();
 	bool hasIaResidentStateRequirements =
+		nativePaletteTracking ||
 		hasShaderIaTextureOverrideTriggers ||
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
 		AutomaticDrawsNeedIaState(commandLists, shaderOverrides, textureOverrides, shaderRegexes);
