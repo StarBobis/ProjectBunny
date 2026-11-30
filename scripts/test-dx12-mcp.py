@@ -498,25 +498,73 @@ def run(client, target, work):
     check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-t0=ResourceCmdInput\npost draw=from_caller")
                    + slot_resources, replacement_input, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-u0=ResourceCmdOutput") + slot_resources, bytes(48), 1234)
+    masks = (3, 5, 7, 11)
+    def masked_output(mask):
+        return struct.pack("<12I", *(word ^ mask[i % 4] ^ 1 for i, word in enumerate(struct.unpack("<12I", expected))))
+    (work / "dispatch-mask.buf").write_bytes(struct.pack("<4I", *masks))
+    cb_resources = "\n[ResourceMask]\ntype=Buffer\nstride=4\nfilename=dispatch-mask.buf\n"
+    for slot in ("cs-cb0", "cs-cb1"):
+        check_dispatch(dispatch_rules.replace("handling=skip", f"{slot}=ref ResourceMask") + cb_resources,
+                       masked_output(masks), 1234)
+        check_dispatch(dispatch_rules.replace("handling=skip", f"handling=skip\n{slot}=null\npost draw=from_caller"),
+                       masked_output((0,) * 4), 1234)
+        check_dispatch(dispatch_rules.replace("handling=skip", f"ResourceCopy=copy ResourceMask\n{slot}=ResourceCopy")
+                       + cb_resources, masked_output(masks), 1234)
+    static_masks = struct.pack("<12I", *(word ^ masks[i % 4] for i, word in enumerate(struct.unpack("<12I", expected))))
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb2=ResourceMask") + cb_resources, static_masks, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-cb2=null\npost draw=from_caller"), expected, 1234)
+    # The static-data range requires values initialized at recording time.
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\nResourceCopy=copy ResourceMask\n"
+                                          "cs-cb2=ResourceCopy\npost draw=from_caller") + cb_resources, bytes(48), 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb0=ResourceMissing\ndraw=from_caller"), expected, 1234)
+    # The workload issues the second Dispatch without resetting the root signature,
+    # root address or descriptor table. It consumes the original bindings.
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", "cs-cb0=ResourceMask\ncs-cb1=null") + cb_resources,
+                   encoding="utf-8")
+    call("reload")
+    (work / "dispatch-cbv-restore").touch()
+    restored = work / "dispatch-cbv-restore.bin"
+    until(restored.is_file, bool)
+    both = struct.pack("<12I", *(word ^ masks[i % 4] for i, word in enumerate(struct.unpack("<12I", expected))))
+    pair = restored.read_bytes()
+    require(pair == both + expected, pair.hex())
+    # A 256-byte GPU snapshot is already aligned for a table. Read the same
+    # allocation through both t0 and b1. c15 is the final vector of the view.
+    tail = (17, 19, 23, 29)
+    page = struct.pack("<4I", *masks) + bytes(224) + struct.pack("<4I", *tail)
+    (work / "dispatch-mask.buf").write_bytes(page)
+    visible_mask = tuple(a ^ b ^ 1 for a, b in zip(masks, tail))
+    shared = struct.pack("<12I", *(word ^ visible_mask[i % 4] for i, word in enumerate(struct.unpack_from("<12I", page))))
+    check_dispatch(dispatch_rules.replace("handling=skip", "ResourceCopy=copy ResourceMask\ncs-t0=ResourceCopy\ncs-cb1=ResourceCopy")
+                   + cb_resources, shared, 1234)
+    # A full root window can bind the original GPU allocation. F10 must
+    # pick up the new contents of a resource with the same section name.
+    (work / "dispatch-mask.buf").write_bytes(page + bytes(65536 - len(page)))
+    check_dispatch(dispatch_rules.replace("handling=skip", "ResourceCopy=copy ResourceMask\ncs-t0=ResourceCopy\ncs-cb0=ResourceCopy")
+                   + cb_resources, shared, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput") +
                    slot_resources.replace("filename=dispatch-input.buf", "data=01000000"), expected, 1234)
-    # First write the mod's UAV with the game's shader. On later frames read
-    # that same allocation through t0 and let the game write its original u0.
-    cfg.write_text(base_config.replace("[Constants]", "[Constants]\nglobal persist $primed=0") +
-                   "\n[Include]\nuser_config=root-pair.ini\n"
-                   f"[ShaderOverrideRootPair]\nhash={int(dispatch['cs'], 16):016x}\n"
-                   "if $primed == 0\ncs-t0=ResourceCmdInput\ncs-u0=ResourceCmdOutput\n$primed=1\n"
-                   "else\ncs-t0=ResourceCmdOutput\nendif\n" + slot_resources, encoding="utf-8")
-    call("reload")
-    frame = call("status")["present"]
-    until(lambda: call("status")["present"], lambda current: current >= frame + 3)
-    root_pair = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
-    pair_before, pair_after = (captured_bytes(root_pair, phase) for phase in ("before", "after"))
-    cfg.write_text(base_config, encoding="utf-8")
-    call("reload")
-    pair_values = (work / "root-pair.ini").read_text(encoding="utf-8-sig").splitlines()
-    require(pair_before == bytes(48) and pair_after == replacement_input and "$primed = 1" in pair_values,
-            (root_pair, pair_before.hex(), pair_after.hex(), pair_values))
+    # First write the mod UAV before a capture starts. Subsequent frames use
+    # either its raw bytes or its first 16 bytes as constants, with c15 zero.
+    for target_slot, output in (("cs-t0", replacement_input),
+                                ("cs-cb0", masked_output(struct.unpack_from("<4I", replacement_input)))):
+        user_file = f"root-pair-{target_slot}.ini"
+        cfg.write_text(base_config.replace("[Constants]", "[Constants]\nglobal persist $primed=0") +
+                       f"\n[Include]\nuser_config={user_file}\n"
+                       f"[ShaderOverrideRootPair]\nhash={int(dispatch['cs'], 16):016x}\n"
+                       "if $primed == 0\ncs-t0=ResourceCmdInput\ncs-u0=ResourceCmdOutput\n$primed=1\n"
+                       f"else\n{target_slot}=ResourceCmdOutput\nendif\n" + slot_resources, encoding="utf-8")
+        call("reload")
+        frame = call("status")["present"]
+        until(lambda: call("status")["present"], lambda current: current >= frame + 3)
+        root_pair = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+        pair_before, pair_after = (captured_bytes(root_pair, phase) for phase in ("before", "after"))
+        cfg.write_text(base_config, encoding="utf-8")
+        call("reload")
+        pair_values = (work / user_file).read_text(encoding="utf-8-sig").splitlines()
+        require(pair_before == bytes(48) and pair_after == output and "$primed = 1" in pair_values,
+                (target_slot, pair_before.hex(), pair_after.hex(), pair_values))
     # t1 is a default Texture2D SRV. White passes the game's branch and
     # black (or null) clears the output. A root t0 override remains active.
     def texture_fixture(name, shade):

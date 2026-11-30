@@ -1,6 +1,7 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12CustomCompute.h"
 #include "DX12ComputeDescriptorTables.h"
+#include "DX12DispatchConstantBuffer.h"
 #include "DX12CustomShaderCompile.h"
 #include "DX12DirectDrawSrv.h"
 #include "DX12ImmutableUploadAllocator.h"
@@ -165,6 +166,8 @@ struct ResolvedBinding
 	UINT64 firstElement = 0;
 	bool workingRead = false;
 	bool workingWrite = false;
+	D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	std::shared_ptr<DX12RecordingComputeBuffer> recordingBuffer;
 	std::shared_ptr<DX12RecordingComputeTexture> recordingTexture;
 	std::wstring recordingName;
@@ -186,7 +189,7 @@ struct ComputeBufferLayout
 struct WorkingResourceUse
 {
 	bool write;
-	const D3D12_RESOURCE_STATES *recordingState;
+	D3D12_RESOURCE_STATES initialState, readState;
 };
 
 std::wstring SnapshotKey(const std::wstring &name)
@@ -366,6 +369,8 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 			copy->resourceOffset % resolved.stride)
 			return false;
 		resolved.resource = copy->resource;
+		resolved.workingRead = true;
+		resolved.initialState = copy->immutableUpload ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 		resolved.firstElement = copy->resourceOffset / resolved.stride;
 		return true;
 	}
@@ -787,16 +792,12 @@ static bool IsUploadHeap(D3D12_HEAP_TYPE type)
 	return type == D3D12_HEAP_TYPE_UPLOAD || type == D3D12_HEAP_TYPE_GPU_UPLOAD;
 }
 
-bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
-	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session)
+static bool ResolveComputeBufferSource(ID3D12Device *device, const std::wstring &name,
+	const DX12RecordingBufferSnapshots *recording, const DX12CustomComputeSession &session, DX12ComputeBufferSource &result)
 {
-	auto *list = FindBufferCopyList(commandList);
-	if (!device || !list || destination.empty() || source.empty())
-		return false;
-	const auto name = gResourceAliases.HasAny() ? gResourceAliases.Resolve(source) : source;
-	DX12ComputeBufferSnapshot input;
-	auto inputState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-	if (const auto *previous = FindBufferSnapshot(RecordingSnapshots(list, false), SnapshotKey(name), &session)) {
+	auto &input = result.view;
+	auto &inputState = result.state;
+	if (const auto *previous = FindBufferSnapshot(recording, SnapshotKey(name), &session)) {
 		input = *previous;
 		if (input.immutableUpload)
 			inputState = D3D12_RESOURCE_STATE_GENERIC_READ;
@@ -820,10 +821,24 @@ bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 				!IsUploadHeap(properties.Type))
 				return false;
 			inputState = D3D12_RESOURCE_STATE_GENERIC_READ;
+			result.residentUpload = true;
 		}
 	}
-	return RecordBufferSnapshot(device, list, destination, input, input.resourceOffset, inputState,
-		DeclaredLayout(source, {input.format, input.stride}), session);
+	return input.resource && input.byteWidth;
+}
+
+bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session)
+{
+	auto *list = FindBufferCopyList(commandList);
+	if (!device || !list || destination.empty() || source.empty())
+		return false;
+	const auto name = gResourceAliases.HasAny() ? gResourceAliases.Resolve(source) : source;
+	DX12ComputeBufferSource input;
+	if (!ResolveComputeBufferSource(device, name, RecordingSnapshots(list, false), session, input))
+		return false;
+	return RecordBufferSnapshot(device, list, destination, input.view, input.view.resourceOffset, input.state,
+		DeclaredLayout(source, {input.view.format, input.view.stride}), session);
 }
 
 static bool GetBufferSnapshotReadState(ID3D12GraphicsCommandList *list,
@@ -1028,8 +1043,13 @@ static bool AddComputeUse(ComputeUses &working, const ResolvedBinding &slot)
 {
 	if (!slot.workingRead && !slot.workingWrite)
 		return true;
-	const auto [entry, inserted] = working.try_emplace(slot.resource.Get(), WorkingResourceUse{slot.workingWrite, slot.RecordingState()});
-	return inserted || (!entry->second.write && !slot.workingWrite);
+	const auto current = slot.RecordingState() ? *slot.RecordingState() : slot.initialState;
+	auto *resource = DX12WrapperRuntimeUtils::UnwrapResource(slot.resource.Get());
+	const auto [entry, inserted] = working.try_emplace(resource, WorkingResourceUse{slot.workingWrite, current, slot.readState});
+	if (!inserted && (entry->second.write || slot.workingWrite || entry->second.initialState != current))
+		return false;
+	entry->second.readState |= slot.readState;
+	return true;
 }
 
 static void BuildComputeBarriers(const ComputeUses &working, std::vector<D3D12_RESOURCE_BARRIER> &before,
@@ -1037,8 +1057,7 @@ static void BuildComputeBarriers(const ComputeUses &working, std::vector<D3D12_R
 {
 	for (const auto &[resource, use] : working) {
 		constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-		constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-		const auto current = use.recordingState ? *use.recordingState : uav;
+		const auto current = use.initialState;
 		if (use.write && current == uav) {
 			D3D12_RESOURCE_BARRIER order{};
 			order.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -1046,9 +1065,9 @@ static void BuildComputeBarriers(const ComputeUses &working, std::vector<D3D12_R
 			before.push_back(order);
 		} else if (use.write) {
 			before.push_back(Transition(resource, current, uav));
-		} else if (!(current & srv)) {
-			before.push_back(Transition(resource, current, srv));
-			after.push_back(Transition(resource, srv, current));
+		} else if ((current & use.readState) != use.readState) {
+			before.push_back(Transition(resource, current, use.readState));
+			after.push_back(Transition(resource, use.readState, current));
 		}
 	}
 }
@@ -1192,11 +1211,35 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	std::vector<ResolvedBinding> resolved(tables.patches.size() + tables.roots.size());
 	std::vector<ComputeBinding> views(tables.patches.size());
 	ComputeUses working;
+	std::vector<DX12DispatchConstantBuffer> constants;
+	const auto prepareConstant = [&](const DX12ComputeResourceRef &reference, bool fullWindow, bool staticData, ResolvedBinding &slot,
+		D3D12_CONSTANT_BUFFER_VIEW_DESC &descriptor) {
+		DX12ComputeBufferSource source;
+		const bool null = !_wcsicmp(reference.name.c_str(), L"null");
+		if (!null && !ResolveComputeBufferSource(device, reference.name, recording.get(), session, source))
+			return false;
+		if (source.view.resource)
+			source.view.resource = DX12WrapperRuntimeUtils::UnwrapResource(source.view.resource.Get());
+		auto &constant = constants.emplace_back();
+		if (!constant.Prepare(device, null ? std::wstring{} : reference.name, source, fullWindow, staticData))
+			return false;
+		descriptor = constant.descriptor;
+		slot.resource = constant.buffer;
+		slot.workingRead = slot.resource != nullptr;
+		slot.initialState = constant.state;
+		slot.readState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+		return AddComputeUse(working, slot);
+	};
 	for (size_t i = 0; i < tables.patches.size(); ++i) {
-		const auto &patch = tables.patches[i];
+		auto &patch = tables.patches[i];
 		const auto &original = patch.original;
 		const bool write = patch.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 		const auto &reference = resources.at({patch.type, patch.slot});
+		if (patch.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+			if (!prepareConstant(reference, patch.fullConstantWindow, patch.staticData, resolved[i], patch.original.cbv))
+				return false;
+			continue;
+		}
 		const auto &target = reference.name;
 		if (!_wcsicmp(target.c_str(), L"null"))
 			continue;
@@ -1236,6 +1279,13 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	for (size_t i = 0; i < tables.roots.size(); ++i) {
 		auto &root = tables.roots[i];
 		auto &slot = resolved[tables.patches.size() + i];
+		if (root.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+			D3D12_CONSTANT_BUFFER_VIEW_DESC descriptor{};
+			if (!prepareConstant(resources.at({root.type, root.slot}), true, root.staticData, slot, descriptor))
+				return false;
+			root.replacement = descriptor.BufferLocation;
+			continue;
+		}
 		const ComputeBinding binding{root.type, root.slot, false, false, D3D_SRV_DIMENSION_BUFFER, true};
 		DX12BufferResourceSummary original;
 		if (!DX12ResolveBufferResourceByGpuVa(root.original, 1, &original) || !original.hasResourceDesc ||
@@ -1249,6 +1299,16 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	if (!tables.CopyTables(device, list))
 		return false;
 	DX12InternalReplayScope replay;
+	for (const auto &constant : constants) {
+		const auto input = working.find(constant.copy.view.resource.Get());
+		if (input != working.end() && input->second.write)
+			return false;
+	}
+	for (const auto &constant : constants) {
+		constant.RecordCopy(list);
+		Retain(list, session, constant.copy.view.resource.Get());
+		Retain(list, session, constant.zero.Get());
+	}
 	std::vector<D3D12_RESOURCE_BARRIER> before, after;
 	BuildComputeBarriers(working, before, after);
 	if (!before.empty())
@@ -1256,7 +1316,9 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	for (size_t i = 0; i < tables.patches.size(); ++i) {
 		const auto &patch = tables.patches[i];
 		const auto cpu = tables.Cpu(patch.offset);
-		if (resolved[i].resource) {
+		if (patch.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+			device->CreateConstantBufferView(resolved[i].resource ? &patch.original.cbv : nullptr, cpu);
+		} else if (resolved[i].resource) {
 			WriteComputeDescriptor(device, views[i], resolved[i], cpu);
 		} else if (patch.type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV) {
 			device->CreateShaderResourceView(nullptr, &patch.original.srv, cpu);

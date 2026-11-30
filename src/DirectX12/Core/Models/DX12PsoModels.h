@@ -104,6 +104,7 @@ public:
 	UINT shaderRegister = 0;
 	UINT registerSpace = 0;
 	std::vector<DX12RootDescriptorRangeSummary> ranges;
+	UINT descriptorFlags = 0;
 };
 
 class DX12RootSignatureSummary

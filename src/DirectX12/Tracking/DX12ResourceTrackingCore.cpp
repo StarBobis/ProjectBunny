@@ -1003,6 +1003,7 @@ static void ParseRootParameter1(
 	case D3D12_ROOT_PARAMETER_TYPE_UAV:
 		parameter.shaderRegister = source.Descriptor.ShaderRegister;
 		parameter.registerSpace = source.Descriptor.RegisterSpace;
+		parameter.descriptorFlags = source.Descriptor.Flags;
 		break;
 	default:
 		break;

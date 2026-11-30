@@ -6,6 +6,7 @@
 #include "bounded_path_format.h"
 #include "DX12ShaderFixIndex.h"
 #include "DX12DispatchCommandLists.h"
+#include "DX12DispatchConstantBuffer.h"
 #include "DX12ShaderRegexCache.h"
 #include "Config/DX12ShaderDirectory.h"
 #include "ShaderDirectory.h"
@@ -1689,6 +1690,7 @@ bool DX12ModRuntimeLoad(
 		resources, explicitMatchCsResourceSections, &vlrResourceCandidates);
 
 	std::unique_lock computeBindings(gDX12ComputeBindingMutex);
+	DX12ClearDispatchConstantBuffers();
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	SetBasePaths(configPath);
 	gShaderFixesDir = shaderFixes.directory.native();

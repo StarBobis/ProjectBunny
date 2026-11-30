@@ -19,12 +19,14 @@ public:
 		D3D12_DESCRIPTOR_RANGE_TYPE type;
 		UINT slot, offset;
 		DescriptorRecord original;
+		bool fullConstantWindow = false, staticData = false;
 	};
 
 	struct RootPatch {
 		D3D12_DESCRIPTOR_RANGE_TYPE type;
 		UINT slot, root;
 		D3D12_GPU_VIRTUAL_ADDRESS original, replacement = 0;
+		bool staticData = false;
 	};
 
 	bool Prepare(ID3D12Device *device, const DX12SimulateContext &state, const DX12DispatchSlotMap &resources)
@@ -34,9 +36,11 @@ public:
 			return false;
 		for (const auto &parameter : root.parameters) {
 			if (parameter.registerSpace || parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL ||
-				(parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_SRV && parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_UAV))
+				(parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_SRV && parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_UAV &&
+				 parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_CBV))
 				continue;
-			const auto type = parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+			const auto type = parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
+				parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 			if (!resources.contains({type, parameter.shaderRegister}))
 				continue;
 			if (parameter.rootParameterIndex >= std::size(state.computeRootDescriptors))
@@ -44,7 +48,8 @@ public:
 			const auto &bound = state.computeRootDescriptors[parameter.rootParameterIndex];
 			if (!bound.valid || !bound.address || bound.type != parameter.parameterType)
 				return false;
-			roots.push_back({type, parameter.shaderRegister, parameter.rootParameterIndex, bound.address});
+			roots.push_back({type, parameter.shaderRegister, parameter.rootParameterIndex, bound.address, 0,
+				(parameter.descriptorFlags & D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC) != 0});
 		}
 		if (roots.size() == resources.size())
 			return true;
@@ -93,8 +98,15 @@ public:
 						continue;
 					const UINT offset = range.effectiveOffset + (slot - range.baseShaderRegister);
 					auto &patch = patches.emplace_back(Patch{type, slot, total + offset});
-					if (!ReadOriginal(cpu + SIZE_T(offset) * stride, patch))
+					// A CBV has no resource-specific format. Its range locates the slot even for a null game view.
+					if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+						constexpr UINT bounded = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE |
+							D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS;
+						patch.fullConstantWindow = root.version >= 0x11 && !(range.flags & bounded);
+						patch.staticData = (range.flags & D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC) != 0;
+					} else if (!ReadOriginal(cpu + SIZE_T(offset) * stride, patch)) {
 						return false;
+					}
 				}
 			}
 			tables.push_back({parameter.rootParameterIndex, total, count, source});
@@ -181,7 +193,9 @@ private:
 
 	static void SetRoot(ID3D12GraphicsCommandList *list, const RootPatch &root, D3D12_GPU_VIRTUAL_ADDRESS address)
 	{
-		if (root.type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV)
+		if (root.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
+			list->SetComputeRootConstantBufferView(root.root, address);
+		else if (root.type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV)
 			list->SetComputeRootShaderResourceView(root.root, address);
 		else
 			list->SetComputeRootUnorderedAccessView(root.root, address);

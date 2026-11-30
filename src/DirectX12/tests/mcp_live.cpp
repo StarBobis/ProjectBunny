@@ -5,6 +5,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -115,7 +116,9 @@ int main()
 	auto createDevice = reinterpret_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(library, "D3D12CreateDevice"));
 	auto serialize = reinterpret_cast<decltype(&D3D12SerializeRootSignature)>(
 		GetProcAddress(library, "D3D12SerializeRootSignature"));
-	if (!createDevice || !serialize)
+	auto serializeVersioned = reinterpret_cast<decltype(&D3D12SerializeVersionedRootSignature)>(
+		GetProcAddress(library, "D3D12SerializeVersionedRootSignature"));
+	if (!createDevice || !serialize || !serializeVersioned)
 		return 1;
 
 	const auto getDebug = reinterpret_cast<decltype(&D3D12GetDebugInterface)>(
@@ -205,22 +208,36 @@ int main()
 	createSwapChain();
 	unsigned recreated = 0;
 
-	D3D12_DESCRIPTOR_RANGE textureRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0};
-	D3D12_ROOT_PARAMETER parameters[3]{};
+	const auto volatileRange = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+	D3D12_DESCRIPTOR_RANGE1 ranges[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, volatileRange, 0},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, volatileRange, 1},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 2}};
+	D3D12_ROOT_PARAMETER1 parameters[4]{};
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-	parameters[2].DescriptorTable = {1, &textureRange};
+	parameters[2].DescriptorTable = {3, ranges};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-	D3D12_ROOT_SIGNATURE_DESC computeRootDesc{3, parameters};
-	auto computeRoot = Root(device.Get(), computeRootDesc, serialize);
+	parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	D3D12_VERSIONED_ROOT_SIGNATURE_DESC computeRootDesc{};
+	computeRootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+	computeRootDesc.Desc_1_1 = {4, parameters};
+	ComPtr<ID3DBlob> computeSignature;
+	Require(serializeVersioned(&computeRootDesc, &computeSignature, nullptr), "serialize compute root");
+	ComPtr<ID3D12RootSignature> computeRoot;
+	Require(device->CreateRootSignature(0, computeSignature->GetBufferPointer(), computeSignature->GetBufferSize(),
+		IID_PPV_ARGS(&computeRoot)), "create compute root");
 	D3D12_ROOT_SIGNATURE_DESC renderRootDesc{};
 	renderRootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 	auto renderRoot = Root(device.Get(), renderRootDesc, serialize);
 
 	auto cs = Compile("ByteAddressBuffer src:register(t0); Texture2D<float4> tex:register(t1);"
 		"RWByteAddressBuffer dst:register(u0);"
+		"cbuffer Root:register(b0){uint4 rootMask:packoffset(c0);uint4 rootTail:packoffset(c15);};"
+		"cbuffer Table:register(b1){uint4 tableMask:packoffset(c0);uint4 tableTail:packoffset(c15);};"
+		"cbuffer Static:register(b2){uint4 staticHead:packoffset(c0);uint4 staticTail:packoffset(c32);};"
 		"[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID) {"
-		" uint4 value=src.Load4(id.x*16); if(tex.Load(int3(0,0,0)).x<0.5) value=0;"
+		" if(id.y) return; uint4 value=src.Load4(id.x*16)^rootMask^tableMask^rootTail^tableTail^staticHead^staticTail;"
+		" if(tex.Load(int3(0,0,0)).x<0.5) value=0;"
 		" dst.Store4(id.x*16,value); }", "cs_5_0");
 	auto vs = Compile("float4 main(float4 p:POSITION):SV_Position { return p; }", "vs_5_0");
 	auto ps = Compile("float4 main():SV_Target { return float4(1,0,0,1); }", "ps_5_0");
@@ -262,7 +279,7 @@ int main()
 
 	D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
 	srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-	srvDesc.NumDescriptors = 1;
+	srvDesc.NumDescriptors = 3;
 	srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 	ComPtr<ID3D12DescriptorHeap> srvHeap;
 	Require(device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap)), "SRV heap");
@@ -282,6 +299,22 @@ int main()
 	Require(device->CreateCommittedResource(&textureHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
 		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)), "texture");
 	device->CreateShaderResourceView(texture.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
+	auto constants = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+		D3D12_RESOURCE_FLAG_NONE, 1792);
+	UINT *words = nullptr;
+	const D3D12_RANGE noConstantRead{0, 0};
+	Require(constants->Map(0, &noConstantRead, reinterpret_cast<void **>(&words)), "map game constants");
+	std::fill_n(words, 448, 0u);
+	for (UINT offset : {64u, 128u})
+		std::fill_n(words + offset, 4, 1u);
+	constants->Unmap(0, nullptr);
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC tableCb{constants->GetGPUVirtualAddress() + 512, 256};
+	auto tableCpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
+	tableCpu.ptr += device->GetDescriptorHandleIncrementSize(srvDesc.Type);
+	device->CreateConstantBufferView(&tableCb, tableCpu);
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC staticCb{constants->GetGPUVirtualAddress() + 1024, 768};
+	tableCpu.ptr += device->GetDescriptorHandleIncrementSize(srvDesc.Type);
+	device->CreateConstantBufferView(&staticCb, tableCpu);
 
 	const bool wakeTraceTest = Requested(L"submit-wake-test");
 	const bool stageGatesTest = Requested(L"stage-gates-test");
@@ -374,7 +407,21 @@ int main()
 		list->SetComputeRootShaderResourceView(0, source->GetGPUVirtualAddress());
 		list->SetComputeRootUnorderedAccessView(1, vertices->GetGPUVirtualAddress());
 		list->SetComputeRootDescriptorTable(2, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		list->SetComputeRootConstantBufferView(3, constants->GetGPUVirtualAddress() + 256);
 		list->Dispatch(1, 1, 1);
+		ComPtr<ID3D12Resource> restored;
+		if (Requested(L"dispatch-cbv-restore") && DeleteFileW(L"dispatch-cbv-restore")) {
+			restored = Buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+				D3D12_RESOURCE_FLAG_NONE, 2 * sizeof(triangle));
+			const auto readOutput = [&](UINT64 offset) {
+				Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+				list->CopyBufferRegion(restored.Get(), offset, vertices.Get(), 0, sizeof(triangle));
+				Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			};
+			readOutput(0);
+			list->Dispatch(1, 2, 1);
+			readOutput(sizeof(triangle));
+		}
 		Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 			D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -399,6 +446,19 @@ int main()
 		Require(fence->SetEventOnCompletion(frame, ready), "fence completion");
 		if (WaitForSingleObject(ready, 5000) != WAIT_OBJECT_0)
 			return 2;
+		if (restored) {
+			const D3D12_RANGE range{0, 2 * sizeof(triangle)};
+			void *result = nullptr;
+			Require(restored->Map(0, &range, &result), "read both dispatches");
+			FILE *out = nullptr;
+			if (fopen_s(&out, "dispatch-cbv-restore.tmp", "wb") || !out)
+				return 3;
+			const auto count = fwrite(result, 1, range.End, out);
+			fclose(out);
+			restored->Unmap(0, &noRead);
+			if (count != range.End || !MoveFileExW(L"dispatch-cbv-restore.tmp", L"dispatch-cbv-restore.bin", MOVEFILE_REPLACE_EXISTING))
+				return 3;
+		}
 		Require(swap->Present(0, 0), "present");
 		if (nativePassthrough && frame == 16) {
 			std::puts("PASS native Device, DXGI and 16 Presents through passthrough profile");

@@ -66,7 +66,23 @@ array = 1024
 
 缓冲区的格式或结构步长应与游戏槽兼容。使用 GPU 地址直接绑定的缓冲区时，Mod 缓冲区至少要覆盖从游戏绑定地址到原缓冲区末尾的字节数。描述符表里的槽位还支持 `cs-tN = null`、`cs-uN = null` 和兼容的 Texture2D 文件。资源别名按赋值时的目标解析。
 
-找不到资源、根缓冲区过短或无法复制整组绑定时，显式派发会跳过，原本要执行的游戏派发继续使用原配置。`handling = skip` 仍然生效。直接 GPU 地址槽的 `null`、游戏常量缓冲区 `cs-cbN` 和逐条切换 `cs` 仍待接入。无界描述符表及直接索引资源堆的游戏管线目前只支持改绑独立的根缓冲区。
+游戏 CS 的常量缓冲区用 `cs-cbN` 绑定，`N` 对应 HLSL 的 `register(bN)`。下面的游戏派发读取文件中的常量。post 重放时将同一槽清空，着色器读取到零。根 CBV 和有界描述符表内的 CBV 均支持这两种写法。
+
+```ini
+[ShaderOverrideComputeConstants]
+hash = 0123456789abcdef
+cs-cb0 = ref ResourceConstants
+post cs-cb0 = null
+post draw = from_caller
+
+[ResourceConstants]
+type = Buffer
+filename = constants.buf
+```
+
+按着色器的常量布局写入二进制文件即可。代理处理 256 字节对齐，可见范围最多为源数据的前 64 KiB，短数据的补齐部分读零。也可以绑定当前命令列表复制出来的缓冲区或已写入的 Mod UAV。如果游戏将该槽声明为 DATA_STATIC，则使用文件或其他录制时已确定的不可变上传数据。派发结束后恢复原来的根地址和描述符表。
+
+找不到资源、根 SRV/UAV 缓冲区过短或无法复制整组绑定时，显式派发会跳过，原本要执行的游戏派发继续使用原配置。`handling = skip` 仍然生效。根 SRV/UAV 的 `null`、直接嵌入根签名的 32 位常量、独立 CustomShader 的自定义常量缓冲区和逐条切换 `cs` 仍待接入。无界描述符表及直接索引资源堆的游戏管线目前只支持改绑独立的根缓冲区。
 
 要在同一次游戏派发中另运行一个计算着色器，可以从哈希段、计算正则组或命名 CommandList 调用带有独立 CS 的 CustomShader。例如下面的 Mod 按游戏的线程组数写入自己的缓冲区，游戏随后继续使用原管线和原 UAV。
 

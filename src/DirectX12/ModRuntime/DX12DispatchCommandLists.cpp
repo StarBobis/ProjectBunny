@@ -146,7 +146,8 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	}
 	// Capture the game tables and root addresses before Dispatch, including on frames without a live readback.
 	const auto bindsSlot = [](const auto &action) {
-		return action.kind == Bunny::CommandListActionKind::SetShaderResource ||
+		return action.kind == Bunny::CommandListActionKind::SetConstantBuffer ||
+			action.kind == Bunny::CommandListActionKind::SetShaderResource ||
 			action.kind == Bunny::CommandListActionKind::SetUnorderedAccessView;
 	};
 	usesResourceBindings = std::ranges::any_of(programs->lists, [&](const auto &entry) {
@@ -255,6 +256,12 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 				recording.Executor(vm.call).RegisterResourceAliasFromAction(action);
 			break;
 		case Kind::SetConstantBuffer:
+			if (shader)
+				shader->bindingsValid = false;
+			else
+				callerResources.insert_or_assign({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, action.target.slot},
+					DX12ComputeResourceRef::Capture(action.resource));
+			break;
 		case Kind::SetShader:
 			// This path replays the caller pipeline. Never dispatch into a
 			// game UAV in place of a resource requested by the command list.

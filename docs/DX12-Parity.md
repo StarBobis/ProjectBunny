@@ -7,7 +7,7 @@
 | ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器，驱动拒绝显式文件时可回退到当前正则补丁，绘制命令按各阶段实际绑定的文件来源链接，命令列表可读取六阶段的 `filter_index`，DXBC 正则结果可跨进程复用 | DXIL 指令匹配 |
 | 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置 | 资源池运行时持久化、Preset 条件的解析和运行、其他二元运算含多个随机调用时的求值顺序 |
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算资源命令及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
-| 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮和普通 CS 的直接派发类型和线程组数，普通 CS 哈希和正则命令的 pre/post、skip 与 abort，当前 CS 上的显式派发及原始组数重放，普通计算覆盖调用有独立 CS 和 Mod 资源的 CustomShader，游戏 CS 的逐条 SRV/UAV 改绑（有界描述符表、根缓冲区） | 游戏 CS 的常量缓冲区、无界表、继承游戏绑定的 CustomShader、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
+| 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮和普通 CS 的直接派发类型和线程组数，普通 CS 哈希和正则命令的 pre/post、skip 与 abort，当前 CS 上的显式派发及原始组数重放，普通计算覆盖调用有独立 CS 和 Mod 资源的 CustomShader，游戏 CS 的逐条 SRV/UAV/CBV 改绑（有界描述符表、根缓冲区） | 内联 32 位根常量、独立 CustomShader 的常量缓冲区、无界表、继承游戏绑定的 CustomShader、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
 | 资源与匹配 | 基本文件资源、别名、固定槽捕获、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
 | 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、用 DX11 汇编器替换 DXBC 指令并保留或重建签名、在驱动拒绝替换时按游戏 PSO 保留上次可用的阶段组合、通过 `override_directory` 同时选择替换、F9 和 MCP 的着色器目录、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、直接计算派发命令中的组数表达式、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留 | ShaderFixes 的 DXIL 汇编、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
 | 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
@@ -49,6 +49,20 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-12-01 交接 · 第 57 轮
+
+基线 `1c3399d`。对照 DX11 `ResourceCopyTarget::SetResource` 的整缓冲区绑定和按区域绑定，普通游戏计算覆盖支持 `cs-cbN = Resource名称`、`ref` 和 `null`。哈希段、计算正则及其调用的命名列表沿用原有命令解析和阶段顺序。根 CBV 与有界描述符表 CBV 共用命名资源、命令列表快照和已写 Mod UAV 的解析，原来的 CBV 地址、表和相邻槽在每次原生派发后恢复。[使用示例](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- 根 CBV 和允许驱动移除越界检查的静态表项提供完整的 64 KiB 常量窗口。其他表项按源范围向上对齐到 256 字节。短文件的不可变补零缓冲按设备和配置缓存。对齐且范围足够的 GPU 缓冲区直接绑定，需要补齐的动态来源每次派发会分配暂存并记录 GPU 复制。同一资源同时作为 SRV 和 CBV 时合并读取状态。已经录制的命令持有各自需要的资源。[D3D12 常量限制](https://learn.microsoft.com/en-us/windows/win32/direct3d12/constants)
+- 根 CBV 清空时绑定全零缓冲区。有界且保留越界检查的表可以使用空 CBV。显式声明 `DATA_STATIC` 的槽只接收录制时已确定的常量，只有 GPU 执行后才有值的来源按现有失败路径回退。[根签名 1.1 约定](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1)
+- 上一轮 TIMING DLL 运行新工作负载时，第一项根 CBV 替换仍输出游戏原有的 48 字节。见 `build/r57-old-live.log`。根绑定偏移 256 字节，表内绑定偏移 512 字节。恢复测试在一次录制中连续派发两次，每次都把 UAV 复制到独立的回读位置，等待同一提交的 fence 后核对 96 字节。
+
+WARP 原生回归在 GPU 提交前两次重载同名资源，再清除 Mod 配置。着色器以游戏输入 `11` 分别加上 `37`、`83` 和原常量 `0`，提交后读回 `48、94、11`。TIMING 包的独立进程覆盖了 16 字节输入的补零、同一 GPU 快照在 SRV/CBV 两种读取状态下共用、64 KiB 根缓冲区、GPU 写出的 UAV 作为下一帧常量，以及静态表项访问原文件末尾之外的 `c32`。早期恢复测试试图从下一个绘制抓取 VB，返回 `no_binding`。最终用同一工作负载原生复制两次派发输出，直接观察到改绑与恢复。
+
+最终 DX12 CTest 20/20、DX11 CTest 17/17、原生 D3D12 调试层、TIMING 包 MCP 全流程、Hunting HUD、ShaderRegex 跨进程缓存与 VitePress 构建通过。DX11 上游 `9c6b40d5` 新增 0 项。已核对包内三个 DLL 与构建输出的 SHA-256，`d3d12.dll` 为 `71D75FE63354C5089ADDC17F27DA3C77521AF19127DC4ACA26EAB8B3FAC119D4`。记录见 `build/r57-checked-native.log`、`build/r57-checked-ctest.log`、`build/r57-dx11.log`、`build/r57-checked-live.log`、`build/r57-checked-hud.log`、`build/r57-checked-regex.log`、`build/r57-final-docs.log` 和 `build/r57-hashes.log`。
+
+下一轮从 HLSL 同样显示为 `bN` 的内联 32 位根常量接手，核对已有根参数长度、部分更新、派发后的逐项恢复和不具备 CPU 可读数据的情况。独立 CustomShader 的自定义常量缓冲区、无界表、间接派发、目标游戏和硬件 GPU 仍待覆盖。[D3D12 内联根常量](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-constants-directly-in-the-root-signature)
 
 ## 2026-12-01 交接 · 第 56 轮
 
