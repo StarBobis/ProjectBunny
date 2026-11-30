@@ -242,7 +242,12 @@ static void RecordConstantBufferView(ID3D12Device *device, const D3D12_CONSTANT_
 		DX12DescriptorHeapShadowUtils::RecordCreatedConstantBufferViewIfChanged<Detail>(desc, dest, slot, sample);
 	else {
 		DescriptorPart<Detail> part(sample, CpuStage::CbvStore);
-		DX12DescriptorHeapShadowUtils::EraseDescriptor(dest.ptr);
+		DescriptorRecord record;
+		SetDescriptorKind(&record, DescriptorKind::CBV_ID);
+		record.cpuHandle = dest.ptr;
+		record.cbv = {};
+		record.valueId = DX12DescriptorValueHashUtils::HashConstantBufferView(record.cbv);
+		DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(std::move(record), &slot, slot.heap != nullptr);
 	}
 }
 

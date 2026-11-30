@@ -2,6 +2,7 @@
 #include "DX12CustomCompute.h"
 #include "DX12ComputeDescriptorTables.h"
 #include "DX12DispatchConstantBuffer.h"
+#include "DX12InheritedComputeConstants.h"
 #include "DX12CustomShaderCompile.h"
 #include "DX12DirectDrawSrv.h"
 #include "DX12ImmutableUploadAllocator.h"
@@ -562,10 +563,8 @@ static void WriteComputeDescriptor(ID3D12Device *device, const ComputeBinding &b
 
 void Retain(ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session, IUnknown *object)
 {
-	if (object && session.retained.insert(object).second) {
-		object->AddRef();
-		RetirePreSkinResourceForCommandList(list, object);
-	}
+	if (object && session.retained.insert(object).second)
+		DX12RetainRecordedPipelineObject(list, DX12CommandListRuntime::GetStatePtrFast(list), object);
 }
 
 D3D12_RESOURCE_BARRIER Transition(ID3D12Resource *resource,
@@ -1157,7 +1156,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		return false;
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(
 		DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
-	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 	if (!state || !state->pipelineState || !state->independentComputeAllowed ||
 		(list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT && list->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
 		DX12_LOG("DX12CustomCompute", "status=recording_state_unavailable,section=%S", spec.section.c_str());
@@ -1177,6 +1176,8 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	ComputeUses working;
 	const auto recording = CurrentRecordingSnapshots(state);
 	ComputeConstantBindings constants(device, recording.get(), session);
+	DX12InheritedComputeConstants gameConstants;
+	std::vector<std::pair<size_t, DX12InheritedConstantView>> inherited;
 	bool parameters = false;
 	for (size_t i = 0; i < program->bindings.size(); ++i) {
 		const auto &binding = program->bindings[i];
@@ -1186,8 +1187,13 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 			continue;
 		}
 		const auto named = resources.find({binding.type, binding.slot});
-		if (named == resources.end())
-			return false;
+		if (named == resources.end()) {
+			DX12InheritedConstantView game;
+			if (binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || !gameConstants.Resolve(device, *state, binding.slot, game))
+				return false;
+			inherited.emplace_back(i, game);
+			continue;
+		}
 		const auto &reference = named->second;
 		const bool bound = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ? constants.Prepare(reference.name, slot) :
 			binding.dimension == D3D_SRV_DIMENSION_BUFFER ?
@@ -1207,7 +1213,23 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
 	UINT increment = 0;
 	ID3D12DescriptorHeap *heap = nullptr;
-	if (!resolved.empty() && !EnsurePreSkinDescriptorRingLocked(device, list, static_cast<UINT>(resolved.size()),
+	DX12ConstantViewWrites writes;
+	if (!inherited.empty()) {
+		for (const auto &[resource, use] : working) {
+			if (!use.write)
+				continue;
+			const auto desc = resource->GetDesc();
+			if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+				writes.buffers.push_back({resource->GetGPUVirtualAddress(), desc.Width});
+		}
+		for (const auto &[index, game] : inherited)
+			if (writes.Overlaps(game.view.BufferLocation))
+				return false;
+		if (!DX12AllocateInheritedComputeTable(device, static_cast<UINT>(resolved.size()), cpu, gpu, increment, heap))
+			return false;
+		DX12RetainRecordedPipelineObject(list, state, heap);
+		DX12RetainRecordedPipelineObject(list, state, state->cbvSrvUavHeap);
+	} else if (!resolved.empty() && !EnsurePreSkinDescriptorRingLocked(device, list, static_cast<UINT>(resolved.size()),
 		&cpu, &gpu, &increment, &heap))
 		return false;
 
@@ -1218,9 +1240,19 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	if (parameters && !PrepareParameters(device, list, session, localIniParams))
 		return false;
 	constants.RecordCopies(list);
+	std::vector<DX12InheritedConstantView> liveViews;
+	auto nextInherited = inherited.begin();
 	for (size_t i = 0; i < program->bindings.size(); ++i) {
 		const auto &slot = resolved[i];
-		if (program->bindings[i].parameters)
+		if (nextInherited != inherited.end() && nextInherited->first == i) {
+			auto &game = nextInherited->second;
+			device->CreateConstantBufferView(game.view.BufferLocation ? &game.view : nullptr, cpu);
+			if (game.volatileDescriptor) {
+				game.destination = cpu;
+				liveViews.push_back(game);
+			}
+			++nextInherited;
+		} else if (program->bindings[i].parameters)
 			device->CreateShaderResourceView(session.parameters.Get(), nullptr, cpu);
 		else
 			WriteComputeDescriptor(device, program->bindings[i], slot, cpu);
@@ -1248,6 +1280,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	if (!after.empty())
 		list->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
 	saved.Restore(list);
+	DX12RecordLiveConstantViews(list, device, std::move(liveViews), std::move(writes));
 	PublishComputeWrites(resolved, session);
 	if (tracing)
 		DX12Mcp::Record(DX12Mcp::Operation::Pipeline, list, state->BoundPipeline());

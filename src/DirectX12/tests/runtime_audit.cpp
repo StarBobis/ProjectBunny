@@ -5264,9 +5264,11 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"[ResourceComputeSnapshot]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\n"
 			"[ResourceComputeSnapshotAlias]\n"
 			"[ResourceComputeOutput]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
-			"[ResourceCBResult]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
+			"[ResourceCBResult]\ntype=RWStructuredBuffer\nstride=16\narray=16\n"
 			"[CustomShaderConstantArray]\ncs=" << constantArray.filename().string() <<
 			"\ncs-cb2=ResourceComputeInput\ncs-cb3=ResourceComputeOutput\ncs-u0=ResourceCBResult\ndispatch=1,1,1\n"
+			"[CustomShaderInheritedArray]\ncs=" << constantArray.filename().string() <<
+			"\ncs-u0=ResourceCBResult\ndispatch=1,1,1\n"
 			"[ResourceNativeOutput]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=1\n"
 			"[CommandListComputePair]\nResourceVertexSnapshot=copy vb0\nResourceComputeWriteView=ref ResourceComputeWork\n"
 			"x87=0.5\ny87=2\nz87=3\nw87=4\nrun=CustomShaderComputeA\n"
@@ -5328,18 +5330,20 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		DX12WrapperRuntimeUtils::UnwrapCommandList(recording.list.Get()));
 	const D3D12_DESCRIPTOR_RANGE ranges[]{
 		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
-		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 2, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}};
 	D3D12_ROOT_PARAMETER parameters[2]{};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-	parameters[0].DescriptorTable = {2, ranges};
+	parameters[0].DescriptorTable = {ARRAYSIZE(ranges), ranges};
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	parameters[1].Constants = {0, 0, 4};
 	const D3D12_ROOT_SIGNATURE_DESC rootDesc{2, parameters};
 	ComPtr<ID3DBlob> serialized;
 	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr));
-	ComPtr<ID3D12RootSignature> nativeRoot;
-	Check(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
-		IID_PPV_ARGS(&nativeRoot)));
+	ComPtr<ID3D12RootSignature> trackedRoot;
+	Check(wrapped->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+		IID_PPV_ARGS(&trackedRoot)));
+	ComPtr<ID3D12RootSignature> nativeRoot = DX12WrapperRuntimeUtils::UnwrapRootSignature(trackedRoot.Get());
 	const auto nativeCode = compile(
 		"cbuffer Bias : register(b0) { float4 bias; }; Buffer<float4> src : register(t0);"
 		"RWBuffer<float4> outbuf : register(u0); [numthreads(1,1,1)] void main() { outbuf[0] = src[0] + bias; }");
@@ -5371,18 +5375,24 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	// These two buffers belong to the simulated game and outlive its submitted commands.
 	const ComPtr<ID3D12Resource> gameInput = input->resource;
 	const ComPtr<ID3D12Resource> gameOutput = nativeOutput->uavResource;
-	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5,
 		D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 	ComPtr<ID3D12DescriptorHeap> nativeHeap;
 	Check(wrapped->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&nativeHeap)));
 	auto cpu = nativeHeap->GetCPUDescriptorHandleForHeapStart();
+	const UINT stride = device->GetDescriptorHandleIncrementSize(heapDesc.Type);
+	cpu.ptr += stride;
 	device->CopyDescriptorsSimple(1, cpu, input->srvCpu, heapDesc.Type);
 	cpu.ptr += device->GetDescriptorHandleIncrementSize(heapDesc.Type);
 	device->CopyDescriptorsSimple(1, cpu, nativeOutput->uavCpu, heapDesc.Type);
+	const D3D12_CPU_DESCRIPTOR_HANDLE b2{cpu.ptr + stride}, b3{cpu.ptr + 2 * stride};
+	wrapped->CreateConstantBufferView(nullptr, b2);
+	wrapped->CreateConstantBufferView(nullptr, b3);
+	const D3D12_GPU_DESCRIPTOR_HANDLE tableStart{nativeHeap->GetGPUDescriptorHandleForHeapStart().ptr + stride};
 	ID3D12DescriptorHeap *heaps[]{nativeHeap.Get()};
 	recording.list->SetDescriptorHeaps(1, heaps);
 	recording.list->SetComputeRootSignature(nativeRoot.Get());
-	recording.list->SetComputeRootDescriptorTable(0, nativeHeap->GetGPUDescriptorHandleForHeapStart());
+	recording.list->SetComputeRootDescriptorTable(0, tableStart);
 	recording.list->SetPipelineState(nativePipeline.Get());
 	const std::array bias{10.f, 20.f, 30.f, 40.f};
 	recording.list->SetComputeRoot32BitConstants(1, 4, bias.data(), 0);
@@ -5491,6 +5501,30 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		"dispatch a compiled shader with two adjacent constant buffers from a draw command list");
 	auto *cbResult = EnsureLoadedResourceForPreSkin(device, L"ResourceCBResult");
 	Require(cbResult && cbResult->uavResource, "constant array shader published its output");
+	// Record once with two null CBVs, reload, then submit this exact list with different native views.
+	List repeat(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	repeat.list->SetPipelineState(nativePipeline.Get());
+	repeat.list->SetDescriptorHeaps(1, heaps);
+	repeat.list->SetComputeRootSignature(trackedRoot.Get());
+	repeat.list->SetComputeRootDescriptorTable(0, tableStart);
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC conflictCb{cbResult->uavResource->GetGPUVirtualAddress(), 256};
+	wrapped->CreateConstantBufferView(&conflictCb, b2);
+	DX12ModIaReplacement invalid;
+	Require(!RunNamedCommandList(device, repeat.list.Get(), L"CustomShaderInheritedArray", &invalid, &pending),
+		"reject an inherited constant buffer that aliases the custom shader output");
+	wrapped->CreateConstantBufferView(nullptr, b2);
+	DX12ModIaReplacement inherited;
+	Require(RunNamedCommandList(device, repeat.list.Get(), L"CustomShaderInheritedArray", &inherited, &pending),
+		"inherit a version 1.0 array from the game table at a nonzero heap offset");
+	const auto repeatedResult = Buffer(device, D3D12_HEAP_TYPE_READBACK, 16);
+	D3D12_RESOURCE_BARRIER copyResult{};
+	copyResult.Transition = {cbResult->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	repeat.list->ResourceBarrier(1, &copyResult);
+	repeat.list->CopyBufferRegion(repeatedResult.Get(), 0, cbResult->uavResource, 0, 16);
+	std::swap(copyResult.Transition.StateBefore, copyResult.Transition.StateAfter);
+	repeat.list->ResourceBarrier(1, &copyResult);
+	Check(repeat.list->Close());
 	std::filesystem::remove(constantArray);
 	std::filesystem::remove(first);
 	std::filesystem::remove(second);
@@ -5510,6 +5544,8 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
 		recording.list->ResourceBarrier(1, &barrier);
 		recording.list->CopyBufferRegion(readback.Get(), offset, resource, 0, 16);
+		if (resource == cbResult->uavResource)
+			recording.list->ResourceBarrier(1, &copyResult);
 		offset += 16;
 	}
 	vertexBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
@@ -5558,6 +5594,35 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			fprintf(stderr, "%g ", value);
 		fprintf(stderr, "\n");
 	}
+	using Vector = std::array<float, 4>;
+	const auto gameConstants = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, 512);
+	const Vector firstValue{1, 2, 3, 4}, secondValue{10, 20, 30, 40};
+	Check(gameConstants->Map(0, &noWrite, &mapped));
+	std::memset(mapped, 0, 512);
+	std::memcpy(mapped, firstValue.data(), 16);
+	std::memcpy(static_cast<unsigned char *>(mapped) + 256, secondValue.data(), 16);
+	gameConstants->Unmap(0, nullptr);
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC firstCb{gameConstants->GetGPUVirtualAddress(), 256};
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC secondCb{gameConstants->GetGPUVirtualAddress() + 256, 256};
+	const auto replay = [&](const Vector &expectedValue) {
+		ID3D12CommandList *batch[]{repeat.list.Get()};
+		queue->ExecuteCommandLists(1, batch);
+		Drain(device, queue.Get());
+		const D3D12_RANGE range{0, 16};
+		Check(repeatedResult->Map(0, &range, &mapped));
+		Vector value;
+		std::memcpy(value.data(), mapped, 16);
+		repeatedResult->Unmap(0, &noWrite);
+		Require(value == expectedValue, "repeated submissions read the current game views after F10");
+	};
+	wrapped->CreateConstantBufferView(&firstCb, b2);
+	wrapped->CreateConstantBufferView(&secondCb, b3);
+	replay({21, 42, 63, 84});
+	wrapped->CreateConstantBufferView(nullptr, b2);
+	replay({20, 40, 60, 80});
+	wrapped->CreateConstantBufferView(&conflictCb, b2);
+	replay({20, 40, 60, 80});
+	replay({20, 40, 60, 80});
 	Require(actual == expected,
 		"read back both scoped vertex results and preserve default-heap vertices, aliases, and original compute bindings");
 }

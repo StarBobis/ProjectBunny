@@ -691,6 +691,30 @@ def run(client, target, work):
     producer = "cs-cb5=null\nrun=CustomShaderProduce\ncs-cb2=ResourceProduced\n"
     custom_constants(producer + "cs-u0=ResourceCBOutput", (37, 0, 0, 0), nested)
     custom_constants(producer + "cs-u0=ResourceProduced", None, nested)
+    # The shader sees two native descriptor ranges via an offset table. Only b1 permits
+    # writes after Close. The host forwards the custom output with neutral constants.
+    (work / "inherited.hlsl").write_text(
+        "cbuffer V:register(b1){uint4 head:packoffset(c0);uint4 tail:packoffset(c15);uint4 beyond:packoffset(c16);};"
+        "cbuffer S:register(b2){uint4 stable:packoffset(c15);};RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+        "uint4 v=head+tail+beyond+stable+100;for(uint k=0;k<4;++k) dst[id.x*4+k]=v[k];}", encoding="ascii")
+    inherited = constants_rule.replace("cs-t0=ResourceCBOutput",
+        "cs-t0=ResourceCBOutput\ncs-cb0=null\ncs-cb1=null\ncs-cb2=null")
+    inherited += constant_sections.replace("custom-constants.hlsl", "inherited.hlsl")
+    def check_inherited(extra, words):
+        check_dispatch(inherited + extra + "\ndispatch=1,1,1\n", struct.pack("<4I", *words) * 3, 1234)
+    check_inherited("", (111, 112, 113, 114))
+    (work / "late-game-cbv").touch()
+    check_inherited("", (160, 163, 166, 169))
+    check_inherited("cs-cb1=null", (110, 111, 112, 113))
+    check_inherited("cs-cb1=ResourceOther", tuple(110 + i + word for i, word in enumerate(other)))
+    (work / "late-game-cbv").unlink()
+    (work / "null-game-cbv").touch()
+    check_inherited("", (110, 111, 112, 113))
+    (work / "null-game-cbv").unlink()
+    (work / "null-static-cbv").touch()
+    check_inherited("", (101, 101, 101, 101))
+    (work / "null-static-cbv").unlink()
     # A matching regex alone must be able to issue the same independent CS.
     for binding, output in (("ResourceAux", expected), ("null", bytes(48))):
         cfg.write_text(base_config + "\n[ShaderRegexAux]\nshader_model=cs_5_0\nrun=CustomShaderAux\n"

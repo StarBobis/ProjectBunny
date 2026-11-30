@@ -125,7 +125,11 @@ array = 1024
 
 `aux.hlsl` 的 `u0` 对应 `ResourceAux`，着色器应自行检查写入下标。也可以写 `dispatch = x, y, z` 指定组数。一次 `run` 会在调用处依次执行 CustomShader 的 pre 和 post。写成 `post run = CustomShaderAux` 可将整个调用移至游戏派发之后。随后可用 `if compute_dispatch_succeeded` 检查结果。至少一次派发成功、且该次调用的派发均成功时，结果为 1。着色器缺失、所需资源未绑定或组数无效时，结果为 0。
 
-如果 `aux.hlsl` 声明了 `cbuffer Settings : register(b2) { float4 tint; };`，文件开头的四个浮点数就是 `tint`。独立 CS 也能从 GPU 复制的缓冲区和此前派发写入的 Mod UAV 读取常量。每个反射到的常量槽都要赋值，需要全零时写 `cs-cb2 = null`。对于 `space0` 中从 `b2` 开始、长度为 2 的常量缓冲区数组，分别指定 `cs-cb2` 和 `cs-cb3`。同一次派发将同一缓冲区同时用作常量和可写 UAV 时，派发失败。
+如果 `aux.hlsl` 声明了 `cbuffer Settings : register(b2) { float4 tint; };`，文件开头的四个浮点数就是 `tint`。独立 CS 也能从 GPU 复制的缓冲区和此前派发写入的 Mod UAV 读取常量。对于 `space0` 中从 `b2` 开始、长度为 2 的常量缓冲区数组，`cs-cb2` 和 `cs-cb3` 分别控制两个元素。
+
+如果想让 `aux.hlsl` 读取游戏的常量，可以省略相应的 `cs-cbN` 赋值。游戏当前计算根签名须将同一 `bN` 声明在已绑定的描述符表中。独立着色器继承游戏视图的地址和可见长度，游戏在提交前合法更新的易变槽也会生效。显式赋值优先，需要固定读零时写 `cs-cbN = null`。游戏只通过根 CBV 或内联根常量提供的槽目前仍需显式赋值。
+
+同一次派发将同一缓冲区同时用作常量和可写 UAV 时，录制会跳过这次派发。如果游戏在录制结束后才将易变槽改到有冲突的缓冲区，该槽在此次执行中读零。
 
 ## 按着色器模型与指令匹配
 

@@ -322,22 +322,36 @@ int main()
 		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)), "texture");
 	device->CreateShaderResourceView(texture.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
 	auto constants = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
-		D3D12_RESOURCE_FLAG_NONE, 1792);
+		D3D12_RESOURCE_FLAG_NONE, 2560);
 	UINT *words = nullptr;
 	const D3D12_RANGE noConstantRead{0, 0};
 	Require(constants->Map(0, &noConstantRead, reinterpret_cast<void **>(&words)), "map game constants");
-	std::fill_n(words, 448, 0u);
+	std::fill_n(words, 640, 0u);
 	for (UINT offset : {64u, 128u})
 		std::fill_n(words + offset, 4, 1u);
+	for (UINT i = 0; i < 4; ++i) {
+		words[256 + 60 + i] = 10 + i; // c15 in the static b2 view
+		words[512 + i] = 20 + i;      // alternative b1 starts at byte 2048
+		words[512 + 60 + i] = 30 + i;
+		words[512 + 64 + i] = 40 + i; // outside a 256-byte view
+	}
 	constants->Unmap(0, nullptr);
 	const D3D12_CONSTANT_BUFFER_VIEW_DESC tableCb{constants->GetGPUVirtualAddress() + 512, 256};
 	auto tableCpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
 	tableCpu.ptr += device->GetDescriptorHandleIncrementSize(srvDesc.Type);
-	device->CreateConstantBufferView(&tableCb, tableCpu);
+	const auto volatileCpu = tableCpu;
+	device->CreateConstantBufferView(&tableCb, volatileCpu);
 	const D3D12_CONSTANT_BUFFER_VIEW_DESC staticCb{constants->GetGPUVirtualAddress() + 1024, 768};
 	tableCpu.ptr += device->GetDescriptorHandleIncrementSize(srvDesc.Type);
 	device->CreateConstantBufferView(&staticCb, tableCpu);
 
+	const D3D12_DESCRIPTOR_HEAP_DESC stagingDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
+	ComPtr<ID3D12DescriptorHeap> cbStaging;
+	Require(device->CreateDescriptorHeap(&stagingDesc, IID_PPV_ARGS(&cbStaging)), "inherited CBV copy source");
+	const D3D12_CONSTANT_BUFFER_VIEW_DESC alternateCb{constants->GetGPUVirtualAddress() + 2048, 256};
+	device->CreateConstantBufferView(&alternateCb, cbStaging->GetCPUDescriptorHandleForHeapStart());
+
+	bool restoreVolatileCb = false, staticCbNull = false;
 	const bool wakeTraceTest = Requested(L"submit-wake-test");
 	const bool stageGatesTest = Requested(L"stage-gates-test");
 	HANDLE wakeEvent = nullptr;
@@ -409,6 +423,15 @@ int main()
 				pixel[3] = 255;
 			}
 		upload->Unmap(0, &written);
+		const bool lateConstant = Requested(L"late-game-cbv"), nullConstant = Requested(L"null-game-cbv");
+		if (restoreVolatileCb)
+			device->CreateConstantBufferView(&tableCb, volatileCpu);
+		restoreVolatileCb = lateConstant || nullConstant;
+		const bool nullStatic = Requested(L"null-static-cbv");
+		if (staticCbNull != nullStatic) {
+			device->CreateConstantBufferView(nullStatic ? nullptr : &staticCb, tableCpu);
+			staticCbNull = nullStatic;
+		}
 		Require(allocator->Reset(), "reset allocator");
 		Require(list->Reset(allocator.Get(), compute.Get()), "reset command list");
 		list->CopyBufferRegion(source.Get(), 0, upload.Get(), 0, sizeof(triangle));
@@ -473,6 +496,10 @@ int main()
 		Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		Require(list->Close(), "close command list");
+		if (lateConstant)
+			device->CopyDescriptorsSimple(1, volatileCpu, cbStaging->GetCPUDescriptorHandleForHeapStart(), stagingDesc.Type);
+		else if (nullConstant)
+			device->CreateConstantBufferView(nullptr, volatileCpu);
 		ID3D12CommandList *submitted[]{list.Get()};
 		queue->ExecuteCommandLists(1, submitted);
 		Require(queue->Signal(fence.Get(), frame), "signal");
