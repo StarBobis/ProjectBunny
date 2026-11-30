@@ -1,3 +1,4 @@
+#include "../common/StagedFile.h"
 #include "IniIncludeCondition.h"
 #include "IniSavedSettings.h"
 #include "IniHandler.h"
@@ -5522,7 +5523,7 @@ static bool SavePersistentSettingsInternal(bool force, const std::unordered_set<
 		return true;
 	setlocale(LC_CTYPE, "en_US.UTF-8");
 
-	migoto::StagedSettingsFile staged;
+	migoto::StagedFile staged;
 	const auto opened = staged.Open(&f, G->user_config, wfopen_exclusive_ensuring_access);
 	if (opened || !f) {
 		LogWarning("Unable to stage settings in %S\n", G->user_config.c_str());

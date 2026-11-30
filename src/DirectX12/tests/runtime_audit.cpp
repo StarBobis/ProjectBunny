@@ -2,6 +2,7 @@
 #include "DX12Core.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
+#include "ShaderTools/DX12ShaderModelParse.h"
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
@@ -3686,7 +3687,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 51;
+	constexpr UINT width = 62;
 	tex.Width = width;
 	tex.Height = tex.DepthOrArraySize = tex.MipLevels = tex.SampleDesc.Count = 1;
 	tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -3971,11 +3972,78 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	std::ofstream(unknownStage) << "unknown stage";
 	reloadFiles();
 	drawPatch(50);
-	Require(!DX12ModHasBinaryShaderFixes(), "unrelated files leave binary pipeline tracking idle");
+	Require(!DX12ModHasShaderFixes(), "unrelated files leave binary pipeline tracking idle");
 	std::filesystem::remove(subdir / preferred.filename());
 	std::filesystem::remove(subdir);
 	std::filesystem::remove(junk);
 	std::filesystem::remove(unknownStage);
+	const auto psStem = (fixes / psFile.stem()).wstring();
+	const auto sourcePath = std::filesystem::path(psStem + L"_replace.txt");
+	const auto cached = std::filesystem::path(psStem + L"_replace.bin");
+	const auto nested = fixes / L"nested";
+	std::filesystem::create_directory(nested);
+	std::ofstream(nested / L"first.h") << "#include \"color.h\"\n";
+	std::ofstream(fixes / L"color.h") << "#define RGB float4(0,1,0,1)\n";
+	std::ofstream(nested / L"color.h") << "#define RGB float4(0,0,1,1)\n";
+	constexpr char pixelSource[] = "#include \"nested/first.h\"\nfloat4 main():SV_Target{return RGB;}\n";
+	std::ofstream(sourcePath) << pixelSource;
+	reloadFiles();
+	drawPatch(51);
+	Require(!std::filesystem::exists(cached), "cache writing defaults to off");
+	std::ofstream(path) << "[Rendering]\ncache_shaders=true\nrecursive_include=1\n";
+	reloadFiles();
+	drawPatch(52);
+	Require(std::filesystem::exists(cached) && std::filesystem::last_write_time(cached) ==
+		std::filesystem::last_write_time(sourcePath), "compiled HLSL cache carries the source timestamp");
+	const auto sourceStamp = std::filesystem::last_write_time(sourcePath);
+	std::ofstream(sourcePath) << "invalid replacement";
+	std::filesystem::last_write_time(sourcePath, sourceStamp);
+	reloadFiles();
+	drawPatch(53); // A valid binary wins even when the text would fail to compile.
+	std::filesystem::last_write_time(sourcePath, sourceStamp + std::chrono::seconds(2));
+	reloadFiles();
+	drawPatch(54); // Stale binary and invalid text retain the last working PS.
+	std::ofstream(sourcePath) << "float4 main():SV_Target{return float4(0,1,0,1);}";
+	std::filesystem::last_write_time(sourcePath, sourceStamp + std::chrono::seconds(4));
+	const auto blockedCache = CreateFileW(cached.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+	Require(blockedCache != INVALID_HANDLE_VALUE, "prevent replacement of stale cache on disk");
+	reloadFiles();
+	drawPatch(55);
+	CloseHandle(blockedCache);
+	Require(std::filesystem::last_write_time(cached) == sourceStamp, "failed cache publication preserves prior file");
+	std::ofstream(path) << "[Rendering]\ncache_shaders=true\n[ShaderOverrideModel]\nhash=" << std::hex << shaders.ps << "\nmodel=ps_4_0\n";
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, path.c_str());
+	drawPatch(56);
+	std::vector<unsigned char> cachedBytes;
+	std::string cachedModel;
+	Require(ReadFileBytes(cached.c_str(), &cachedBytes) && dx12_shader_parse::GetShaderModelFromBytes(
+		cachedBytes.data(), cachedBytes.size(), &cachedModel) && cachedModel == "ps_4_0", "ShaderOverride model selects compiler profile");
+	std::filesystem::remove(cached);
+	std::filesystem::remove(sourcePath);
+	std::filesystem::remove(nested / L"first.h");
+	std::filesystem::remove(nested / L"color.h");
+	std::filesystem::remove(nested);
+	std::filesystem::remove(fixes / L"color.h");
+	std::ofstream(path) << "[Hunting]\nhunting=0\n";
+	reloadFiles(); // Removal must clear the previous PS even when no bind happens in this generation.
+	std::ofstream(sourcePath) << "#error first compile after removal";
+	geometry.Write(geometry.replacement.Get());
+	reloadFiles();
+	drawPatch(57); // Bad PS with no history uses the original PS and the good GS.
+	geometry.Write(nullptr);
+	reloadFiles();
+	drawPatch(58);
+	writeFix(shaders.ps, "ps", "float4 main():SV_Target{return float4(0,1,0,1);}");
+	const auto lockedBinary = CreateFileW(psFile.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+	Require(lockedBinary != INVALID_HANDLE_VALUE, "hold binary with a broken text fallback");
+	reloadFiles();
+	drawPatch(59);
+	CloseHandle(lockedBinary);
+	drawPatch(60); // The broken text must not suppress a retry of the unreadable binary.
+	std::filesystem::remove(psFile);
+	std::filesystem::remove(sourcePath);
+	reloadFiles();
+	drawPatch(61);
 	std::filesystem::remove(path);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -4028,7 +4096,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		isStream ? 0u : 0x800000ffu, features.depthBounds ? 0u : 0x800000ffu, 0x800000ff, 0, 0x8000ff00,
 		red, 0xff00ffff, 0xffff00ff, 0x800000ff, 0x80ffffff, 0x80ffff00,
 		red, 0x80ffffff, 0, 0, 0, red, red,
-		0x800000ff, red, 0x800000ff, 0x800000ff, red, 0x800000ff, red, 0x800000ff, red, 0x800000ff, red};
+		0x800000ff, red, 0x800000ff, 0x800000ff, red, 0x800000ff, red, 0x800000ff, red, 0x800000ff, red,
+		green, blue, blue, blue, green, green, 0x800000ff, red, red, green, red};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);
@@ -5654,9 +5723,10 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	auto *list = commands.list.Get();
 	auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
 	ComPtr<ID3D12QueryHeap> queries;
-	D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 6};
+	constexpr UINT64 expected[]{32, 32, 32, 64, 64, 64, 64, 8, 16, 7, 7};
+	D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, ARRAYSIZE(expected)};
 	Check(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)));
-	const auto results = Buffer(device, D3D12_HEAP_TYPE_READBACK, 6 * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
+	const auto results = Buffer(device, D3D12_HEAP_TYPE_READBACK, ARRAYSIZE(expected) * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
 	list->SetComputeRootSignature(root.Get());
 	const auto dispatch = [&](UINT index) {
 		nativeList->BeginQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, index);
@@ -5676,7 +5746,55 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	dispatch(4);
 	list->SetPipelineState(withFix.Get());
 	dispatch(5);
-	nativeList->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 6, results.Get(), 0);
+
+	const auto dxbcText = std::filesystem::path((fixes / dump.stem()).wstring() + L"_replace.txt");
+	std::ofstream(dxbcText) << "[numthreads(8,1,1)] void main() {}";
+	const auto lock = CreateFileW(dxbcText.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+	Require(lock != INVALID_HANDLE_VALUE, "hold shader source across the first compute bind");
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	list->SetPipelineState(withFix.Get());
+	dispatch(6);
+	CloseHandle(lock);
+	list->SetPipelineState(withFix.Get());
+	dispatch(7);
+	std::filesystem::remove(dxbcText);
+
+	const auto dxilGameFile = fixture / L"game.hlsl";
+	std::ofstream(dxilGameFile) << "[numthreads(16,1,1)] void main() {}";
+	auto dxilCode = Bunny::DX12CustomShaderCompile::CompileStage(dxilGameFile.wstring(), 5, nullptr);
+	Require(bool(dxilCode), "compile the game's SM6 compute shader with the shipped DXC");
+	auto dxilDesc = desc;
+	dxilDesc.CS = {dxilCode.data, dxilCode.size};
+	ComPtr<ID3D12PipelineState> dxilGame;
+	Check(wrapped->CreateComputePipelineState(&dxilDesc, IID_PPV_ARGS(&dxilGame)));
+	list->SetPipelineState(dxilGame.Get());
+	dispatch(8);
+	wchar_t dxilName[40];
+	swprintf_s(dxilName, L"%016llx-cs_replace.txt", DX12ModHashShaderBytecode(dxilCode.data, dxilCode.size));
+	const auto dxilText = fixes / dxilName;
+	auto dxilBinary = dxilText;
+	dxilBinary.replace_extension(L".bin");
+	const auto included = fixes / L"threads.h";
+	std::ofstream(included) << "#define THREADS 7\n";
+	std::ofstream(dxilText) << "#include \"threads.h\"\n[numthreads(THREADS,1,1)] void main() {}";
+	std::ofstream(config) << "[Rendering]\ncache_shaders=1\n";
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	list->SetPipelineState(dxilGame.Get());
+	dispatch(9);
+	std::vector<unsigned char> dxilBytes;
+	std::string targetModel;
+	Require(ReadFileBytes(dxilBinary.c_str(), &dxilBytes) &&
+		dx12_shader_parse::GetDxilShaderModel(dxilBytes.data(), dxilBytes.size(), &targetModel) && targetModel == "cs_6_0",
+		"SM6 cache contains DXIL in the original shader model");
+	std::filesystem::remove(dxilBinary);
+	std::filesystem::remove(included);
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
+	list->SetPipelineState(dxilGame.Get());
+	dispatch(10);
+	Require(!std::filesystem::exists(dxilBinary), "DXC include error leaves no cache");
+	std::filesystem::remove(dxilText);
+	std::filesystem::remove(dxilGameFile);
+	nativeList->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, ARRAYSIZE(expected), results.Get(), 0);
 	Check(list->Close());
 	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ID3D12CommandList *batch[]{lateList, nativeList};
@@ -5688,11 +5806,15 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	Check(results->Map(0, nullptr, &mapped));
 	const auto *stats = static_cast<const D3D12_QUERY_DATA_PIPELINE_STATISTICS *>(mapped);
 	bool countsMatch = true;
-	for (size_t index = 0; index < 6; ++index)
-		countsMatch &= stats[index].CSInvocations == (index < 3 ? 32 : 64);
+	for (size_t index = 0; index < ARRAYSIZE(expected); ++index) {
+		if (stats[index].CSInvocations != expected[index]) {
+			fprintf(stderr, "compute query %zu: got %llu, expected %llu\n", index, stats[index].CSInvocations, expected[index]);
+			countsMatch = false;
+		}
+	}
 	D3D12_RANGE written{};
 	results->Unmap(0, &written);
-	Require(countsMatch, "traditional, streamed and cached compute pipelines each execute 32 then 64 shader invocations");
+	Require(countsMatch, "binary and DXBC/DXIL text fixes, retry and compile failure execute expected thread counts");
 	auto *knownPipeline = DX12WrapperRuntimeUtils::UnwrapPipelineState(streamed.Get());
 	Require(gPsoRecords.contains(knownPipeline), "a complete compute stream has a creation record");
 	auto unknown = stream;

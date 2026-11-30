@@ -134,7 +134,7 @@ bool DX12CommandListStateCapture::ShouldTrackHuntIa()
 bool DX12CommandListStateCapture::ShouldTrackPsoState()
 {
 	const bool shaderDumpActive = DX12ShaderDumpIsBusy();
-	return DX12HuntIsEnabled() || DX12ModHasActiveShaderOverrides() || DX12ModHasBinaryShaderFixes() ||
+	return DX12HuntIsEnabled() || DX12ModHasActiveShaderOverrides() || DX12ModHasShaderFixes() ||
 		DX12ModNeedsPreSkinningUavProbe() ||
 		DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags, DX12HotPathState::FLAG_CUSTOM_COMPUTE) ||
 		shaderDumpActive;
@@ -215,7 +215,7 @@ ID3D12PipelineState *DX12CommandListStateCapture::PipelineState(
 	const UINT64 generation = DX12ModGetReloadGenerationFast();
 	std::shared_ptr<const DX12BinaryPipeline> replacement;
 	bool retryBinding = false;
-	if (pipelineState && DX12ModHasBinaryShaderFixes()) {
+	if (pipelineState && DX12ModHasShaderFixes()) {
 		DX12_PROF_STAGE_SCOPE(PsoCacheLookup);
 		replacement = DX12ModGetReplacementPipelineState(pipelineState, &retryBinding);
 	}

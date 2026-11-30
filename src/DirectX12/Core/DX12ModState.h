@@ -34,7 +34,7 @@ void DX12ModSavePersistStateOnExit();
 void DX12ModRefreshRuntimeStateAfterReload();
 uint64_t DX12ModHashShaderBytecode(const void *data, size_t size);
 bool DX12ModHasActiveShaderOverrides();
-bool DX12ModHasBinaryShaderFixes();
+bool DX12ModHasShaderFixes();
 bool DX12ModCompileDrawDecision(
 	ID3D12PipelineState *pipelineState,
 	DX12CompiledDrawDecision *decision);

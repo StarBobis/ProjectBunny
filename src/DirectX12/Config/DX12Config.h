@@ -1271,6 +1271,7 @@ public:
 	std::wstring sourceDir;
 	std::wstring iniNamespace;
 	uint64_t hash = 0;
+	std::string model;
 	bool handlingSkip = false;
 	CommandListLinks commandLists;
 	std::vector<CommandListAction> actions;
@@ -1367,6 +1368,14 @@ inline void MigotoShaderOverrideParser::ParseSections(
 					continue;
 				config.hash = hash;
 				hasHash = true;
+				continue;
+			}
+
+			if (key == L"model") {
+				const auto value = IniDocumentText::Trim(entry.value);
+				config.model.clear();
+				for (const auto character : value)
+					config.model.push_back(character < 128 ? static_cast<char>(character) : '?');
 				continue;
 			}
 

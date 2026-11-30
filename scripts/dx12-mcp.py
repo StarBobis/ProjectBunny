@@ -185,9 +185,9 @@ class Dx12Bridge(bridge.Bridge):
                  {"offset": offset, "limit": limit})
         self.add("frame_analysis_read", "Read a chunk of a native F8 artifact.", self.frame_analysis_read,
                  {"name": name, "offset": offset, "length": length}, ("name",))
-        self.add("shaders", "List dumped native shader bytecode. Invoke F9 to capture current shaders.",
+        self.add("shaders", "List F9 shader dumps and ShaderFixes binaries.",
                  self.shaders, {"offset": offset, "limit": limit})
-        self.add("shader", "Read exported DXIL/DXBC bytecode or disassembly.", self.shader,
+        self.add("shader", "Read a shader dump, disassembly, or compiled ShaderFixes binary.", self.shader,
                  {"name": name, "offset": offset, "length": length}, ("name",))
         self.add("resource_trace", "Observe CPU resource calls, recordings and submissions for a bounded number of Presents.",
                  lambda p, frames=30, stacks=True, samples=False: p.request("TRACE_ARM", frames, int(stacks), int(samples)),
@@ -452,12 +452,15 @@ class Dx12Bridge(bridge.Bridge):
         return Path(self.status(pipe)["module"]).parent / "ShaderFixes"
 
     def shaders(self, pipe, offset=0, limit=32):
-        names = sorted(path.name for path in self.shader_root(pipe).glob("*.bin") if path.is_file())
+        names = sorted(path.name for path in self.shader_root(pipe).glob("*.bin")
+                       if path.is_file() and self.shader_name.fullmatch(path.name))
         return page(names, offset, limit)
 
+    shader_name = re.compile(r"[0-9a-f]{16}-[a-z]+(?:\.bin|_replace\.bin|\.asm\.txt)", re.IGNORECASE | re.ASCII)
+
     def shader(self, pipe, name, offset=0, length=CHUNK):
-        if not re.fullmatch(r"[0-9a-fA-F]{16}-[a-zA-Z]+\.(?:bin|asm\.txt)", name):
-            raise ValueError("Select dumped shader bytecode or its .asm.txt sidecar.")
+        if not self.shader_name.fullmatch(name):
+            raise ValueError("Select a shader .bin, _replace.bin, or .asm.txt file.")
         return file_bytes(safe_file(self.shader_root(pipe), name), offset, length)
 
     @staticmethod

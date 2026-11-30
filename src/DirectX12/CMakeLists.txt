@@ -176,6 +176,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12PipelineLifetime.cpp
     ModRuntime/DX12PipelineStream.cpp
     ModRuntime/DX12ShaderOverrideRuntime.cpp
+    ModRuntime/DX12ShaderFixFiles.cpp
 
     # 3Dmigoto config/runtime model used only by DX12
     ${CMAKE_SOURCE_DIR}/src/common/ini_parser_lite.cpp

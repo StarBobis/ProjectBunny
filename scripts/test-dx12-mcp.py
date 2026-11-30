@@ -387,6 +387,29 @@ def run(client, target, work):
     require(shaders, "F9 produced no shader bytecode")
     require(base64.b64decode(call("shader", name=shaders[0])["bytes_base64"]).startswith(b"DXBC"), shaders)
 
+    # Exercise ShaderFixes through the published proxy. F9's original binary
+    # would take precedence over source, so remove only this fixture's CS dump.
+    cs_dump = f"{int(dispatch['cs'], 16):016x}-cs.bin"
+    require(cs_dump in shaders, (dispatch, shaders))
+    fixes = work / "ShaderFixes"
+    (fixes / cs_dump).unlink()
+    fix = fixes / (Path(cs_dump).stem + "_replace.txt")
+    fix.write_text("RWByteAddressBuffer dst:register(u0); [numthreads(3,1,1)] "
+                   "void main(uint3 id:SV_DispatchThreadID){dst.Store4(id.x*16,uint4(11,22,33,44));}", encoding="ascii")
+    cfg.write_text(cfg.read_text(encoding="ascii") + "\n[Rendering]\ncache_shaders=1\n", encoding="ascii")
+    call("reload")
+    compiled = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(compiled, "after") == struct.pack("<4I", 11, 22, 33, 44) * 3, compiled)
+    cached = fix.with_suffix(".bin")
+    require(fix.stat().st_mtime_ns == cached.stat().st_mtime_ns, cached)
+    require(cached.name in call("shaders")["items"] and
+            base64.b64decode(call("shader", name=cached.name)["bytes_base64"]) == cached.read_bytes(), cached)
+    fix.unlink()
+    cached.unlink()
+    call("reload")
+    restored = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(restored, "after") == expected, restored)
+
     (work / "recreate").touch()
     until(lambda: (work / "recreated").exists(), bool)
     require(call("status")["present"] > 0, "Present stopped after rebuilding the swap chain")
@@ -425,6 +448,7 @@ def run(client, target, work):
     report = {"status": "passed", "trace_events": trace["events"], "captured_resource_bytes": len(decoded),
               "shader_files": len(shaders), "dhash": hash_job["dhash"],
               "dispatch_before_bytes": surrounding["before_bytes"], "dispatch_after_bytes": surrounding["after_bytes"],
+              "shader_fix_readback_bytes": compiled["after_bytes"], "restored_shader_bytes": restored["after_bytes"],
               "standalone_bytes": standalone["after_bytes"], "exit_code": exited["sessions"][0]["exit_code"],
               "dump_captured_ranges": ranges["total"], "dump_stack_bytes": stack["bytes"]}
     print(json.dumps(report, indent=2))

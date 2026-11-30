@@ -67,7 +67,7 @@ hunting = 2
 | 抓取一帧并筛选绘制、计算和资源 | `dx12_capture`、`dx12_capture_status`、`dx12_calls`、`dx12_bindings` |
 | 读取或另存导出的 buffer、DDS 和其他 F8 文件 | `dx12_capture_bytes`、`dx12_capture_save`、`dx12_frame_analysis_files`、`dx12_frame_analysis_read` |
 | 读取 Mod 资源及其已缓存字节 | `dx12_custom_buffers`、`dx12_custom_buffer` |
-| 导出和读取 DXIL/DXBC | `dx12_hotkey(action="F9")`、`dx12_shaders`、`dx12_shader` |
+| 导出和读取 DXIL/DXBC，也可读取 ShaderFixes 编译的 `_replace.bin` | `dx12_hotkey(action="F9")`、`dx12_shaders`、`dx12_shader` |
 
 Mod 键可以用 `tap`、`press` 和 `release`。对 Hold 键使用一对 press/release。`trigger` 是返回列表内从 0 开始的触发项索引，`reverse: true` 表示 cycle back。MCP 直接投递动作边沿，条件、变量过渡与命令列表仍使用当前运行时逻辑。物理输入的按下与释放延时用于本机轮询。清空用户设置需要显式传 `confirm_wipe: true`。
 

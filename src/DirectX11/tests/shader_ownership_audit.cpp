@@ -158,6 +158,17 @@ void test_dx11_shader_replacement_ownership_regression()
     create_and_render({0,0,255,255});
     std::filesystem::remove(plain);
     create_and_render({0,255,0,255});
+    std::ofstream(files.fixes / L"color.h") << "#define PIXEL float4(0,0,1,1)\n";
+    std::ofstream(text) << "#include \"color.h\"\nfloat4 main():SV_Target{return PIXEL;}";
+    create_and_render({0,0,255,255});
+    require_batch(!std::filesystem::exists(binary), "F153: DX11 HLSL works with caching disabled");
+    G->CACHE_SHADERS = true;
+    create_and_render({0,0,255,255});
+    require_batch(std::filesystem::last_write_time(binary) == std::filesystem::last_write_time(text),
+        "F153: DX11 compiler cache preserves source time");
+    std::filesystem::remove(files.fixes / L"color.h");
+    std::filesystem::last_write_time(text, std::filesystem::last_write_time(binary) + std::chrono::seconds(2));
+    create_and_render({0,255,0,255});
 }
 
 void test_dx11_shader_diagnostic_failure_regression()

@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 #include <array>
 #include <vector>
+#include <memory>
 
 struct DX12GraphicsShaderField {
 	const wchar_t *name;
@@ -18,18 +19,24 @@ inline constexpr std::array DX12GraphicsShaderFields{
 	DX12GraphicsShaderField{L"ps", &D3D12_GRAPHICS_PIPELINE_STATE_DESC::PS}
 };
 
+struct DX12FixedShader {
+	UINT64 hash;
+	std::vector<unsigned char> bytes;
+};
+
+using DX12FixedShaderStages = std::array<std::shared_ptr<const DX12FixedShader>, DX12GraphicsShaderFields.size() + 1>;
+
 // The exact replacement bytecode bound in this recording survives configuration reloads.
 struct DX12BinaryPipeline {
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
-	std::array<std::vector<unsigned char>, DX12GraphicsShaderFields.size()> graphics;
+	DX12FixedShaderStages shaders;
 	UINT64 generation = 0;
 
 	void ApplyGraphicsShaders(D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) const
 	{
-		for (size_t i = 0; i < graphics.size(); ++i) {
-			const auto &bytes = graphics[i];
-			if (!bytes.empty())
-				desc.*DX12GraphicsShaderFields[i].bytecode = {bytes.data(), bytes.size()};
+		for (size_t i = 0; i < DX12GraphicsShaderFields.size(); ++i) {
+			if (const auto &shader = shaders[i])
+				desc.*DX12GraphicsShaderFields[i].bytecode = {shader->bytes.data(), shader->bytes.size()};
 		}
 	}
 };

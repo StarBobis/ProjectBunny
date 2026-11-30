@@ -9,7 +9,7 @@
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
 | 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
 | 资源与匹配 | 基本文件资源、别名、固定槽捕获、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
-| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留 | ShaderFixes 文本编译及 override_directory 配置、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
+| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留 | ShaderFixes 汇编文本与 override_directory 配置、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
 | 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
 
 每轮用生产入口做功能回归，共享逻辑同时跑 DX11 回归。驱动特有能力按具体效果评估。WARP 或离线配置回归覆盖的阶段与实机游戏复测分别记录。
@@ -49,6 +49,25 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-11-30 交接 · 第 42 轮
+
+基线 `252596b`。在主配置仅包含 Rendering 设置时，向 ShaderFixes 添加 `<hash>-ps_replace.txt`。设备和管线库两个图形流入口都未生成预期的缓存，基线失败见 `build/r42-baseline.log`。DX11 的首次替换在 `HackerDevice::CreateShader` 中按二进制、HLSL、汇编依次尝试。重新加载已知着色器时，`Hunting.cpp` 的 `ReloadShader` 在新代码和着色器创建成功后才换掉旧对象。
+
+DX12 在两个二进制候选都不可用后编译同名 HLSL。默认使用原始字节码的阶段和模型，支持 ShaderOverride 的 `model`。SM4／SM5 复用 DX11 的 FXC Unicode 路径、包含文件及诊断处理。SM6 复用现有 DXC 加载器，传入原始目标、主文件路径和包含目录。`[Rendering] cache_shaders` 默认关闭，开启后先写完临时文件并设置源码时间，再核对配置代数并替换缓存。编译期间保持主文件的读句柄，缓存写入失败时仍可使用内存中的结果。FXC 的 `recursive_include` 控制嵌套头文件的基准目录，DXC 使用原生包含规则。
+
+每个有替换的 PSO 按阶段保留曾成功绑定的字节码。重载后的源码编译失败时只沿用该阶段的上次结果，首次失败保留游戏原始阶段。文件在一次重载中消失时随即清除对应历史，即便本次配置从未绑定该 PSO。已录制命令仍持有自己的管线。磁盘缓存只校验主文件修改时间，单独改头文件或切换编译模型时应更新主源文件时间或删除缓存。
+
+WARP 在传统图形 PSO、设备管线流、管线库三个入口各核对了 62 个像素，覆盖嵌套 include、缓存有效和过期、缓存写入失败、显式模型、编译失败后保留成功阶段，以及移除文件后清除历史。计算管线的 11 次派发依次返回 `32, 32, 32, 64, 64, 64, 64, 8, 16, 7, 7`，包含源码解锁后原 PSO 的重试，以及 SM6 替换和包含文件出错后的重载。D3D12 调试层检查通过。DX12 完整 CTest 20/20、DX11 完整 CTest 17/17；另单跑 DX11 的 F-153，验证真实 FXC 包含文件、缓存时间和像素结果。VitePress 构建通过，DX11 上游 `9c6b40d5` 无新增提交。本机记录分别见 `build/r42-dx12-ctest.log`、`build/r42-dx11-ctest.log`、`build/r42-dx11-f153.log`、`build/r42-vitepress.log` 和 `build/r42-upstream.log`。
+
+x64 Release TIMING 包的三个 DLL 均与构建输出逐个核对 SHA-256，包内 `d3d12.dll` 为 `06802A3E5E58C250AE636EF5AE6FC4B5BB34DC290EF99810543E67BC1E9E9941`。独立进程加载该 DLL 后，已通过 MCP 的着色器缓存读取、48 字节 UAV 替换与恢复、交换链重建、诊断转储和 Hunting HUD 检查。集成测试首跑在交换链重建时失败，所用工作负载缺少 PR #11 已合入的 Present 围栏等待。重新编译 `dx12_mcp_live` 后，使用同一 DLL 和调试层从头复跑通过。记录为 `build/r42-package.log`、`build/r42-package-live.log`、`build/r42-live-host-build.log`、`build/r42-package-live-final.log` 和 `build/r42-package-hud.log`。复跑前先在相应 MSVC 环境构建 `dx12_mcp_live`，再执行下列命令。目标游戏和硬件 GPU 尚待实测。
+
+```powershell
+python scripts/test-dx12-mcp.py --dll x64/Release/d3d12.dll --workload build/dx12-goal-audit/src/DirectX12/dx12_mcp_live.exe --debug-layer
+python scripts/test-dx12-mcp.py --dll x64/Release/d3d12.dll --workload build/dx12-goal-audit/src/DirectX12/dx12_mcp_live.exe --hunting-hud-only --debug-layer
+```
+
+下一轮处理 DX11 `ReplaceASMShader` 对应的 `<hash>-<stage>.txt` 路径。先核对 `src/D3D_Shaders/SignatureParser.cpp` 中 `AssembleFluganWithOptionalSignatureParsing` 的依赖、对原始 DXBC 签名和其他容器块的保留，以及 `[Rendering] assemble_signature_comments`。DXIL 汇编与 DXBC 使用不同格式，需分别验证。自定义 ShaderFixes 目录、Bundle 状态继承及游戏绘制内逐条切换 VB/IB 仍在差距表中跟踪。
 
 ## 2026-11-30 交接 · 第 41 轮
 

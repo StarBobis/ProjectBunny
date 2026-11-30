@@ -1,6 +1,7 @@
 #include "ComScope.h"
 #include "Hunting.h"
 #include "ShaderHeader.h"
+#include "../common/FxcShaderCompiler.h"
 
 #include <algorithm>
 #include <climits>
@@ -358,234 +359,20 @@ static string Decompile(ID3DBlob *pShaderByteCode, string *asmText)
 	return decompiledCode;
 }
 
-///////////////////////////////////////////////////////////////////////////////
-// Custom #include handler used to track which shaders need to be reloaded after an included file is modified
-class MigotoIncludeHandler : public ID3DInclude
-{
-	std::vector<std::wstring> dir_stack;
-	bool recursive;
-	bool legacy;
-
-	void push_dir(const std::wstring& path);
-public:
-	MigotoIncludeHandler(const wchar_t *path, bool forceLegacy);
-
-	STDMETHOD(Open)(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFileName, LPCVOID pParentData, LPCVOID *ppData, UINT *pBytes);
-	STDMETHOD(Close)(LPCVOID pData);
+namespace {
+struct ShaderCompilerLog {
+	template<class... Args> static void Debug(const char *format, Args... args) { LogDebug(format, args...); }
+	template<class... Args> static void Info(const char *format, Args... args) { LogInfo(format, args...); }
+	template<class... Args> static void Warning(const char *format, Args... args) { LogWarning(format, args...); }
 };
-
-// Custom #include handler used to track which shaders need to be reloaded
-// after an included file is modified. Doco for the ID3DInclude interface:
-//
-//   https://docs.microsoft.com/en-us/windows/desktop/api/d3dcommon/nn-d3dcommon-id3dinclude
-//   https://docs.microsoft.com/en-us/windows/desktop/direct3d11/d3d11-graphics-programming-guide-effects-compile#searching-for-include-files
-//   https://docs.microsoft.com/en-us/windows/desktop/api/d3dcompiler/nf-d3dcompiler-d3dcompile
-
-MigotoIncludeHandler::MigotoIncludeHandler(const wchar_t *path, bool forceLegacy)
-    : recursive(!forceLegacy && G->recursive_include > 0),
-      legacy(forceLegacy || G->recursive_include == -1)
-{
-	push_dir(path);
-}
-
-// This tracks any directories mentioned when including files, so that files in
-// those directories can include other files relative to themselves rather than
-// having to specify the include path relative to the initial source file.
-// For backwards compatibility with D3D_COMPILE_STANDARD_FILE_INCLUDE this has
-// to be enabled in the d3dx.ini
-//
-// The Open() and Close() calls work like a stack - if a includes b and c, and
-// b includes d then we would see Open(b), Open(d), Close(d), Close(b),
-// Open(c), Close(c). Therefore, by keeping this directory stack in sync with
-// them we can ensure that we are including the correct file. We never see an
-// Open or Close call for a - we have to pass the path for a into the handler
-// separately from the D3DCompile call, which we do via the above constructor.
-void MigotoIncludeHandler::push_dir(const std::wstring& path)
-{
-    const auto separator = path.find_last_of(L"\\/");
-    dir_stack.push_back(separator == std::wstring::npos ? L"" : path.substr(0, separator + 1));
-}
-
-namespace {
-std::wstring DecodeIncludeName(const char* name, UINT encoding)
-{
-    const int length = MultiByteToWideChar(encoding, MB_ERR_INVALID_CHARS, name, -1, nullptr, 0);
-    if (length <= 1) return {};
-    std::wstring result(length, L'\0');
-    if (!MultiByteToWideChar(encoding, MB_ERR_INVALID_CHARS, name, -1, result.data(), length))
-        return {};
-    result.pop_back();
-    return result;
-}
-}
-
-STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFileName, LPCVOID pParentData, LPCVOID *ppData, UINT *pBytes)
-{
-	char *buf = NULL;
-	DWORD size, read;
-	wstring wpath;
-	HANDLE f;
-
-	LogDebug("      MigotoIncludeHandler::Open(%p, %u, %s, %p)\n", this, IncludeType, pFileName, pParentData);
-
-	// For backwards compatibility with D3D_COMPILE_STANDARD_FILE_INCLUDE
-	// we only search for shaders relative to the *initial* source file by
-	// default. This is a bit silly, so we have a configuration option to
-	// search from the current source file instead. We can't simply default
-	// to the sensible behaviour, because there are some contrived
-	// scenarios where it might change behaviour, e.g.
-	//
-	// a: #include "b/c"
-	// b/c: #include "d"
-	// Where d exists in both the root and b.
-	//
-	// Sensibly we would want to include "b/d", but the standard include
-	// handler would include "d" from the root instead. This might be
-	// contrived enough to ignore it and drop the option, but its safer to
-	// include the option.
-	auto filename = DecodeIncludeName(pFileName, CP_UTF8);
-	if (filename.empty() && legacy)
-		filename = DecodeIncludeName(pFileName, CP_ACP);
-	if (filename.empty())
-		return E_INVALIDARG;
-	wpath = (recursive ? dir_stack.back() : dir_stack.front()) + filename;
-
-	f = CreateFile(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (f == INVALID_HANDLE_VALUE && !recursive) {
-		// If the included file is not found relative to the includer
-		// D3D_COMPILE_STANDARD_FILE_INCLUDE falls back to trying to
-		// open the file from the current working directory, so we do
-		// the same for backwards compatibility.
-		//
-		// I'm not a huge fan of this since we do not control the CWD
-		// and some games are known to use different working
-		// directories on different editions (e.g. FC4 / FCPrimal Steam
-		// vs UPlay), so we disallow this if recursive_include is
-		// enabled as that already disables backwards compatibility.
-		wpath = filename;
-		f = CreateFile(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	}
-	if (f == INVALID_HANDLE_VALUE) {
-		LogInfo("      Error opening included file: %s\n", pFileName);
-		return E_FAIL;
-	}
-
-	// standard include handler doesn't seem to care which are used, so for
-	// compatibility neither do we. If we ever add internal/generated
-	// headers we might consider requiring they use the system form, e.g.
-	// #include <3dmigoto.h>
-	switch (IncludeType) {
-		case D3D_INCLUDE_LOCAL:
-			LogInfo("      #include \"%s\"\n", pFileName);
-			break;
-		case D3D_INCLUDE_SYSTEM:
-		default:
-			LogInfo("      #include <%s>\n", pFileName);
-			break;
-	}
-
-	size = GetFileSize(f, 0);
-	buf = new char[size];
-
-	if (!ReadFile(f, buf, size, &read, 0) || size != read) {
-		LogInfo("      Error reading included file.\n");
-		goto err_free;
-	}
-	CloseHandle(f);
-
-	*pBytes = size;
-	*ppData = buf;
-	push_dir(wpath);
-	LogDebug("       -> %p\n", buf);
-
-	return S_OK;
-
-err_free:
-	delete [] buf;
-	CloseHandle(f);
-	return E_FAIL;
-}
-
-STDMETHODIMP MigotoIncludeHandler::Close(LPCVOID pData)
-{
-	LogDebug("      MigotoIncludeHandler::Close(%p, %p)\n", this, pData);
-	delete [] pData;
-	dir_stack.pop_back();
-	return S_OK;
-}
-
-namespace {
-std::string ShaderPathUtf8(const wchar_t* path)
-{
-    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, nullptr, 0, nullptr, nullptr);
-    if (!length) return {};
-    std::string text(length, '\0');
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, text.data(), length, nullptr, nullptr))
-        return {};
-    text.pop_back();
-    return text;
-}
-
-HRESULT NormalizeShaderDiagnostics(ID3DBlob** errors, const char* compilerPath, const std::string& path)
-{
-    const auto* bytes = static_cast<const char*>((*errors)->GetBufferPointer());
-    const size_t size = (*errors)->GetBufferSize();
-    const size_t length = size && bytes[size - 1] == '\0' ? size - 1 : size;
-    if (!length) return S_OK;
-    if (length > INT_MAX) return E_INVALIDARG;
-
-    // FXC accepts UTF-8 input but returns diagnostics in the system ANSI code page.
-    const int units = MultiByteToWideChar(CP_ACP, 0, bytes, static_cast<int>(length), nullptr, 0);
-    if (!units) return HRESULT_FROM_WIN32(GetLastError());
-    std::wstring wide(units, L'\0');
-    if (!MultiByteToWideChar(CP_ACP, 0, bytes, static_cast<int>(length), wide.data(), units))
-        return HRESULT_FROM_WIN32(GetLastError());
-    auto message = ShaderPathUtf8(wide.c_str());
-    if (message.empty()) return E_FAIL;
-
-    if (compilerPath) {
-        // Restore only source-location prefixes, leaving diagnostic message text intact.
-        const size_t nameLength = strlen(compilerPath);
-        for (size_t line = 0; line < message.size();) {
-            if (message.compare(line, nameLength, compilerPath) == 0 && line + nameLength < message.size() &&
-                message[line + nameLength] == '(') {
-                message.replace(line, nameLength, path);
-                line += path.size();
-            }
-            line = message.find('\n', line);
-            if (line == std::string::npos) break;
-            ++line;
-        }
-    }
-
-    Microsoft::WRL::ComPtr<ID3DBlob> utf8;
-    const HRESULT hr = D3DCreateBlob(message.size() + 1, utf8.GetAddressOf());
-    if (FAILED(hr)) return hr;
-    memcpy(utf8->GetBufferPointer(), message.c_str(), message.size() + 1);
-    (*errors)->Release();
-    *errors = utf8.Detach();
-    return S_OK;
-}
 }
 
 HRESULT CompileShaderWithUnicodePath(const void* source, SIZE_T size, const wchar_t* path,
-    const D3D_SHADER_MACRO* defines, const char* entry, const char* target,
-    UINT flags, UINT effectFlags, ID3DBlob** code, ID3DBlob** errors, bool forceLegacy)
+	const D3D_SHADER_MACRO* defines, const char* entry, const char* target,
+	UINT flags, UINT effectFlags, ID3DBlob** code, ID3DBlob** errors, bool forceLegacy)
 {
-    if (!path) return E_INVALIDARG;
-    const auto utf8 = ShaderPathUtf8(path);
-    if (utf8.empty()) return E_INVALIDARG;
-
-    MigotoIncludeHandler includes(path, forceLegacy);
-    const bool ascii = std::all_of(utf8.begin(), utf8.end(), [](unsigned char c) { return c < 128; });
-    // An ASCII source name prevents FXC from dropping characters outside the ANSI code page.
-    // The include handler uses the real path independently of this diagnostic name.
-    constexpr char diagnosticName[] = "C:\\__ProjectBunnyShader__.hlsl";
-    const HRESULT hr = D3DCompile(source, size, ascii ? utf8.c_str() : diagnosticName, defines, &includes,
-        entry, target, flags, effectFlags, code, errors);
-    if (errors && *errors && FAILED(NormalizeShaderDiagnostics(errors, ascii ? nullptr : diagnosticName, utf8)))
-        LogWarning("%s", "    Unable to normalize shader diagnostics to UTF-8\n");
-    return hr;
+	return migoto::CompileShaderWithUnicodePath<ShaderCompilerLog>(source, size, path, defines, entry,
+		target, flags, effectFlags, code, errors, forceLegacy ? -1 : G->recursive_include);
 }
 
 // Compile a new shader from  HLSL text input, and report on errors if any.

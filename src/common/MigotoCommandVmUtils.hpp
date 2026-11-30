@@ -1,5 +1,6 @@
 #pragma once
 
+#include "StagedFile.h"
 #include <math.h>
 #include <share.h>
 #include <stdio.h>
@@ -1344,7 +1345,7 @@ public:
 
 	static bool WriteSettingsFile(const GlobalVariables &globals, const std::wstring &path, bool includeUnknowns)
 	{
-		migoto::StagedSettingsFile staged;
+		migoto::StagedFile staged;
 		FILE *file = nullptr;
 		const int opened = staged.Open(&file, path, [](FILE **out, const wchar_t *candidate, const wchar_t *) {
 			*out = _wfsopen(candidate, L"wx", _SH_DENYRW);

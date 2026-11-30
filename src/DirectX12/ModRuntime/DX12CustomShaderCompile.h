@@ -25,6 +25,7 @@
 
 #include <cstdio>
 #include <cwchar>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -271,6 +272,13 @@ public:
 		return bytecode;
 	}
 
+	// ShaderFixes uses the game's profile and supplies its own cache policy.
+	static DX12CustomShaderBytecode CompileReplacementDxil(const std::string &source, const std::wstring &path,
+		const char *profile, std::string &diagnostics)
+	{
+		return CompileWithDxc(source, nullptr, profile, &path, &diagnostics);
+	}
+
 	// Discards cached bytecode; called on config reload so edited shaders
 	// recompile with the new generation.
 	static void ClearCache()
@@ -361,7 +369,8 @@ private:
 	};
 
 	static DX12CustomShaderBytecode CompileWithDxc(
-		const std::string &source, const char *define, const char *profile)
+		const std::string &source, const char *define, const char *profile,
+		const std::wstring *path = nullptr, std::string *diagnostics = nullptr)
 	{
 		// dxcompiler/dxil are loaded once per process and never unloaded:
 		// IDxcBlob results outlive the compile call (they are cached and
@@ -377,7 +386,7 @@ private:
 		    FAILED(sCreateInstance(CLSID_DxcCompiler, __uuidof(IDxcCompiler3),
 				reinterpret_cast<void **>(&compiler.p))))
 			return DX12CustomShaderBytecode();
-		return RunDxcCompiler(utils.p, compiler.p, source, define, profile);
+		return RunDxcCompiler(utils.p, compiler.p, source, define, profile, path, diagnostics);
 	}
 
 	static bool EnsureDxcLoaded()
@@ -424,30 +433,43 @@ private:
 
 	static DX12CustomShaderBytecode RunDxcCompiler(
 		IDxcUtils *utils, IDxcCompiler3 *compiler,
-		const std::string &source, const char *define, const char *profile)
+		const std::string &source, const char *define, const char *profile,
+		const std::wstring *path, std::string *diagnostics)
 	{
 		DxcBuffer sourceBuffer = {};
 		sourceBuffer.Ptr = source.data();
 		sourceBuffer.Size = source.size();
 		sourceBuffer.Encoding = DXC_CP_UTF8;
 
-		const std::wstring defineArg = L"-D" + WideFromAscii(define) + L"=1";
-		const std::wstring profileArg = WideFromAscii(profile);
-		const wchar_t *argv[] = {
-			L"-E", L"main",
-			L"-T", profileArg.c_str(),
-			defineArg.c_str()
-		};
-		(void)utils; // reserved for include handlers / blob helpers
+		const auto profileArg = WideFromAscii(profile);
+		const auto defineArg = define ? L"-D" + WideFromAscii(define) + L"=1" : L"";
+		const auto directory = path ? std::filesystem::path(*path).parent_path().wstring() : L"";
+		std::vector<const wchar_t *> args;
+		if (path)
+			args.push_back(path->c_str());
+		args.insert(args.end(), {L"-E", L"main", L"-T", profileArg.c_str()});
+		Microsoft::WRL::ComPtr<IDxcIncludeHandler> includes;
+		if (path) {
+			args.insert(args.end(), {L"-O3", L"-I", directory.c_str()});
+			if (FAILED(utils->CreateDefaultIncludeHandler(&includes)))
+				return {};
+		}
+		if (define)
+			args.push_back(defineArg.c_str());
 
 		DxcComPtr<IDxcResult> result;
 		const HRESULT hr = compiler->Compile(
-			&sourceBuffer, argv, static_cast<UINT32>(ARRAYSIZE(argv)),
-			nullptr, __uuidof(IDxcResult),
+			&sourceBuffer, args.data(), static_cast<UINT32>(args.size()),
+			includes.Get(), __uuidof(IDxcResult),
 			reinterpret_cast<void **>(&result.p));
 		if (FAILED(hr) || !result.p)
 			return DX12CustomShaderBytecode();
 
+		if (diagnostics) {
+			Microsoft::WRL::ComPtr<IDxcBlobUtf8> messages;
+			if (SUCCEEDED(result.p->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&messages), nullptr)) && messages && messages->GetStringLength())
+				diagnostics->assign(messages->GetStringPointer(), messages->GetStringLength());
+		}
 		HRESULT status = E_FAIL;
 		if (FAILED(result.p->GetStatus(&status)) || FAILED(status))
 			return DX12CustomShaderBytecode();

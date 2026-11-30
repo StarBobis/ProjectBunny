@@ -120,48 +120,4 @@ inline bool ReadSavedLiteral(std::wstring literal, float &parsed)
 	return true;
 }
 
-// Each backend supplies its own exclusive file opener and access attributes.
-// The destination is replaced only after its caller has closed a complete file.
-class StagedSettingsFile
-{
-public:
-	StagedSettingsFile() = default;
-	StagedSettingsFile(const StagedSettingsFile &) = delete;
-	StagedSettingsFile &operator=(const StagedSettingsFile &) = delete;
-
-	template<class OpenExclusive>
-	int Open(FILE **file, const std::wstring &destination, OpenExclusive openExclusive)
-	{
-		int error = EEXIST;
-		for (unsigned attempt = 0; attempt < 32 && error == EEXIST; ++attempt) {
-			auto candidate = destination + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
-				std::to_wstring(sequence.fetch_add(1, std::memory_order_relaxed));
-			error = openExclusive(file, candidate.c_str(), L"w");
-			if (error == 0) {
-				path.swap(candidate);
-				return 0;
-			}
-		}
-		return error;
-	}
-
-	DWORD Replace(const std::wstring &destination)
-	{
-		if (!MoveFileExW(path.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-			return GetLastError();
-		path.clear();
-		return ERROR_SUCCESS;
-	}
-
-	~StagedSettingsFile()
-	{
-		if (!path.empty())
-			DeleteFileW(path.c_str());
-	}
-
-private:
-	inline static std::atomic<unsigned long long> sequence{0};
-	std::wstring path;
-};
-
 } // namespace migoto

@@ -10,10 +10,12 @@
 
 // One index per published configuration. On an incomplete scan, probe the
 // canonical paths on first bind so a directory read error cannot hide a fix.
-struct DX12BinaryShaderIndex {
+struct DX12ShaderFixIndex {
 	static constexpr size_t compute = DX12GraphicsShaderFields.size();
 	std::filesystem::path directory;
 	std::array<std::unordered_set<UINT64>, compute + 1> hashes;
+	int includeMode = 0;
+	bool cacheShaders = false;
 	std::error_code scanError;
 
 	static const wchar_t *StageName(size_t stage)
@@ -26,7 +28,7 @@ struct DX12BinaryShaderIndex {
 		if (name.size() < 23 || name[16] != L'-')
 			return;
 		const auto *suffix = name.c_str() + 19;
-		if (std::none_of(std::begin(migoto::ShaderBinarySuffixes), std::end(migoto::ShaderBinarySuffixes),
+		if (_wcsicmp(suffix, L"_replace.txt") && std::none_of(std::begin(migoto::ShaderBinarySuffixes), std::end(migoto::ShaderBinarySuffixes),
 			[suffix](const wchar_t *candidate) { return !_wcsicmp(suffix, candidate); }))
 			return;
 		if (std::wcsspn(name.c_str(), L"0123456789abcdefABCDEF") != 16)
@@ -55,6 +57,28 @@ struct DX12BinaryShaderIndex {
 		}
 	}
 
+	void RetainPreviousShaders(std::unique_ptr<DX12FixedShaderStages> &previous,
+		const DX12BinaryPipeline *bound, bool sameDirectory) const
+	{
+		if (!sameDirectory) {
+			previous.reset();
+			return;
+		}
+		if (bound)
+			previous = std::make_unique<DX12FixedShaderStages>(bound->shaders);
+		if (!previous || scanError)
+			return;
+		bool retained = false;
+		for (size_t i = 0; i < previous->size(); ++i) {
+			auto &shader = (*previous)[i];
+			if (shader && !hashes[i].contains(shader->hash))
+				shader.reset();
+			retained |= bool(shader);
+		}
+		if (!retained)
+			previous.reset();
+	}
+
 	bool HasCandidates() const
 	{
 		for (const auto &stage : hashes)
@@ -65,5 +89,5 @@ struct DX12BinaryShaderIndex {
 };
 
 // Protected by gModLock, except for the flag read on the PSO binding path.
-inline DX12BinaryShaderIndex gBinaryShaderIndex;
-inline std::atomic<bool> gHasBinaryShaderCandidates{false};
+inline DX12ShaderFixIndex gShaderFixIndex;
+inline std::atomic<bool> gHasShaderFixCandidates{false};

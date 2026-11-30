@@ -4,7 +4,7 @@
 #include "DxgiFormatNames.h"
 #include "DX12ModRuntimeInternal.h"
 #include "bounded_path_format.h"
-#include "DX12BinaryShaderIndex.h"
+#include "DX12ShaderFixIndex.h"
 
 DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format)
 {
@@ -1435,12 +1435,21 @@ bool DX12ModRuntimeLoad(
 	}
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	SetBasePaths(configPath);
-	DX12BinaryShaderIndex binaryShaders;
-	binaryShaders.directory = gShaderFixesDir;
+	DX12ShaderFixIndex shaderFixes;
+	shaderFixes.directory = gShaderFixesDir;
 	ReleaseSRWLockExclusive(&gModLock);
-	binaryShaders.Scan();
-	if (binaryShaders.scanError)
-		DX12_LOG("DX12ShaderFixes", "scan_error=%d directory=%S", binaryShaders.scanError.value(), binaryShaders.directory.c_str());
+	std::wstring option;
+	if (iniLoad.document.GetString(L"Rendering", L"cache_shaders", &option))
+		shaderFixes.cacheShaders = Vm::ReadEarlyIniBoolean(option).value_or(false);
+	if (iniLoad.document.GetString(L"Rendering", L"recursive_include", &option)) {
+		bool alias = false;
+		const auto lower = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(option));
+		shaderFixes.includeMode = migoto::ReadIniBooleanAlias(lower, alias) ? int(alias) :
+			Vm::ReadEarlyIniInteger(lower).value_or(0);
+	}
+	shaderFixes.Scan();
+	if (shaderFixes.scanError)
+		DX12_LOG("DX12ShaderFixes", "scan_error=%d directory=%S", shaderFixes.scanError.value(), shaderFixes.directory.c_str());
 	Bunny::MigotoKeyBindingUtils::ParseSections(iniLoad.document, &keyBindings, &iniLoad.warnings);
 	auto keyCommandLists = BuildKeyCommandLists(iniLoad.document, keyBindings);
 	for (const auto &binding : keyBindings) {
@@ -1622,8 +1631,8 @@ bool DX12ModRuntimeLoad(
 
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	gShaderOverrides.swap(shaderOverrides);
-	std::swap(gBinaryShaderIndex, binaryShaders);
-	gHasBinaryShaderCandidates.store(gBinaryShaderIndex.HasCandidates() || !gShaderOverrides.empty(), std::memory_order_release);
+	std::swap(gShaderFixIndex, shaderFixes);
+	gHasShaderFixCandidates.store(gShaderFixIndex.HasCandidates() || !gShaderOverrides.empty(), std::memory_order_release);
 	gShaderRegexes.swap(shaderRegexes);
 	gTextureOverrides.swap(textureOverrides);
 	gModResources.swap(resources);
@@ -1763,7 +1772,9 @@ bool DX12ModRuntimeLoad(
 	loadedShaderFixesDir = gShaderFixesDir;
 	loadedVertexLimitRaiseConfigs = gVertexLimitRaiseConfigs;
 	loadedGeneration = gReloadGeneration;
+	const bool sameFixDirectory = shaderFixes.directory == gShaderFixIndex.directory;
 	for (auto &item : gPsoRecords) {
+		gShaderFixIndex.RetainPreviousShaders(item.second.previousShaders, item.second.replacement.get(), sameFixDirectory);
 		item.second.replacement.reset();
 		item.second.callerPipelines.clear();
 		item.second.callerPipelineGeneration = 0;
