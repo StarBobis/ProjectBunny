@@ -33,7 +33,8 @@ public:
 			rs = DX12CommandListRuntime::GetStatePtrFast(commandList);
 		}
 		if (rs && rs->pipelineState == pipelineState &&
-			rs->pipelineBindingGeneration == DX12ModGetReloadGenerationFast()) {
+			rs->pipelineBindingGeneration == DX12ModGetReloadGenerationFast() &&
+			rs->pipelineRetirementVersion == DX12PipelineRetirementVersion()) {
 			DX12_PROF_COUNT("FastForward");
 			return rs->BoundPipeline();
 		}

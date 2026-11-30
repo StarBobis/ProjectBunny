@@ -625,8 +625,11 @@ public:
 		// on every call even though a volatile generation read is enough.
 		static thread_local std::unordered_map<ID3D12PipelineState*, uint64_t> cache;
 		static thread_local UINT64 lastReloadGen = 0;
+		static thread_local UINT64 lastRetirement = 0;
+		const UINT64 retirement = DX12PipelineRetirementVersion();
 		const UINT64 reloadGen = DX12ModGetReloadGenerationFast();
-		if (reloadGen != lastReloadGen) {
+		if (reloadGen != lastReloadGen || retirement != lastRetirement) {
+			lastRetirement = retirement;
 			cache.clear();
 			lastReloadGen = reloadGen;
 		}

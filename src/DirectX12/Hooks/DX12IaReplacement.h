@@ -105,7 +105,7 @@ public:
 		original = state->BoundPipeline();
 		DX12InternalReplayScope replay;
 		list->SetPipelineState(pipeline);
-		DX12RetainRecordedPipeline(list, state, pipeline);
+		DX12RetainRecordedPipelineObject(list, state, pipeline);
 		if (draw && draw->blendFactorMask) {
 			originalFactor = state->blendFactor;
 			auto factor = *originalFactor;
@@ -785,6 +785,7 @@ class DX12PsoDrawFastRejectKey
 public:
 	ID3D12PipelineState *pipelineState = nullptr;
 	UINT64 reloadGeneration = 0;
+	UINT64 retirementVersion = 0;
 	UINT64 preSkinGeneration = 0;
 	UINT64 targetPlanFingerprint = 0;
 	UINT64 iaFingerprint = 0;
@@ -802,6 +803,7 @@ public:
 	{
 		return pipelineState == other.pipelineState &&
 			reloadGeneration == other.reloadGeneration &&
+			retirementVersion == other.retirementVersion &&
 			preSkinGeneration == other.preSkinGeneration &&
 			targetPlanFingerprint == other.targetPlanFingerprint &&
 			iaFingerprint == other.iaFingerprint &&
@@ -1168,6 +1170,7 @@ public:
 	{
 		DX12PsoDrawFastRejectKey key;
 		key.pipelineState = pipelineState;
+		key.retirementVersion = DX12PipelineRetirementVersion();
 		key.reloadGeneration = reloadGeneration;
 		key.preSkinGeneration = preSkinGeneration;
 		key.targetPlanFingerprint = targetPlan.Fingerprint();

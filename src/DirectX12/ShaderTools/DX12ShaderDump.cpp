@@ -1136,11 +1136,12 @@ static const char *PipelineStateStreamShaderStage(D3D12_PIPELINE_STATE_SUBOBJECT
 }
 
 
-void DX12RecordGraphicsPipelineState(
+bool DX12RecordGraphicsPipelineState(
 	ID3D12PipelineState *pipelineState, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc)
 {
 	if (!desc)
-		return;
+		return false;
+	DX12CollectRetiredPipelines();
 
 	AcquireSRWLockExclusive(&gDumpLock);
 	UINT64 psoIndex = ++gPsoSerial;
@@ -1159,11 +1160,14 @@ void DX12RecordGraphicsPipelineState(
 	const size_t shadersInPso = pso.shaders.size();
 	gPsos.push_back(std::move(pso));
 	RecordPsoShaderSummaryLocked(info);
+	const bool tracked = DX12TrackPipelineLifetimeLocked(pipelineState, psoIndex);
 	if (pipelineState)
 		gPsoShaderInfo[pipelineState] = info;
 	UINT64 shaderCount = gShaders.size();
 	UINT64 psoCount = gPsos.size();
 	ReleaseSRWLockExclusive(&gDumpLock);
+	if (!tracked)
+		DX12DiscardUntrackedPipeline(pipelineState, psoIndex);
 
 	DX12FrameAnalysis::LogJsonFunc("ID3D12Device::CreateGraphicsPipelineState",
 		"\"pso\":%llu,\"shaders\":%llu,\"cachedShaders\":%llu,\"cachedPsos\":%llu",
@@ -1173,13 +1177,15 @@ void DX12RecordGraphicsPipelineState(
 		static_cast<unsigned long long>(psoCount));
 	if (!DX12ShaderDumpIsBusy())
 		DX12OverlayStatusState::SetStatusOnce(L"3DMigoto DX12 hook alive | cached shaders ready");
+	return tracked;
 }
 
-void DX12RecordComputePipelineState(
+bool DX12RecordComputePipelineState(
 	ID3D12PipelineState *pipelineState, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc)
 {
 	if (!desc)
-		return;
+		return false;
+	DX12CollectRetiredPipelines();
 
 	AcquireSRWLockExclusive(&gDumpLock);
 	UINT64 psoIndex = ++gPsoSerial;
@@ -1192,11 +1198,14 @@ void DX12RecordComputePipelineState(
 	RecordShaderLocked(desc->CS, "cs", psoIndex, pso, &info);
 	gPsos.push_back(std::move(pso));
 	RecordPsoShaderSummaryLocked(info);
+	const bool tracked = DX12TrackPipelineLifetimeLocked(pipelineState, psoIndex);
 	if (pipelineState)
 		gPsoShaderInfo[pipelineState] = info;
 	UINT64 shaderCount = gShaders.size();
 	UINT64 psoCount = gPsos.size();
 	ReleaseSRWLockExclusive(&gDumpLock);
+	if (!tracked)
+		DX12DiscardUntrackedPipeline(pipelineState, psoIndex);
 
 	DX12FrameAnalysis::LogJsonFunc("ID3D12Device::CreateComputePipelineState",
 		"\"pso\":%llu,\"cachedShaders\":%llu,\"cachedPsos\":%llu",
@@ -1205,6 +1214,7 @@ void DX12RecordComputePipelineState(
 		static_cast<unsigned long long>(psoCount));
 	if (!DX12ShaderDumpIsBusy())
 		DX12OverlayStatusState::SetStatusOnce(L"3DMigoto DX12 hook alive | cached shaders ready");
+	return tracked;
 }
 
 void DX12RecordPipelineStateStream(
@@ -1213,6 +1223,7 @@ void DX12RecordPipelineStateStream(
 	if (!desc || !desc->pPipelineStateSubobjectStream || desc->SizeInBytes == 0)
 		return;
 
+	DX12CollectRetiredPipelines();
 	const uint8_t *stream = static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream);
 	size_t offset = 0;
 	size_t shadersInPso = 0;
@@ -1263,13 +1274,17 @@ void DX12RecordPipelineStateStream(
 		RecordPsoInputLayoutLocked(psoIndex, D3D12_INPUT_LAYOUT_DESC());
 	gPsos.push_back(std::move(pso));
 	RecordPsoShaderSummaryLocked(info);
+	const bool tracked = DX12TrackPipelineLifetimeLocked(pipelineState, psoIndex);
 	if (pipelineState)
 		gPsoShaderInfo[pipelineState] = info;
 	UINT64 shaderCount = gShaders.size();
 	UINT64 psoCount = gPsos.size();
 	ReleaseSRWLockExclusive(&gDumpLock);
+	if (!tracked)
+		DX12DiscardUntrackedPipeline(pipelineState, psoIndex);
 
-	dx12stream::RecordModPipeline(pipelineState, *desc);
+	if (tracked)
+		dx12stream::RecordModPipeline(pipelineState, *desc);
 
 	DX12FrameAnalysis::LogJsonFunc("ID3D12Device2::CreatePipelineState",
 		"\"pso\":%llu,\"shaders\":%llu,\"cachedShaders\":%llu,\"cachedPsos\":%llu",
@@ -1279,6 +1294,26 @@ void DX12RecordPipelineStateStream(
 		static_cast<unsigned long long>(psoCount));
 	if (!DX12ShaderDumpIsBusy())
 		DX12OverlayStatusState::SetStatusOnce(L"3DMigoto DX12 hook alive | cached shaders ready");
+}
+
+bool DX12ForgetPipelineShaderInfo(ID3D12PipelineState *pipeline, UINT64 index)
+{
+	AcquireSRWLockExclusive(&gDumpLock);
+	auto it = gPsoShaderInfo.find(pipeline);
+	const bool current = it != gPsoShaderInfo.end() && it->second.psoIndex == index;
+	if (current)
+		gPsoShaderInfo.erase(it);
+	ReleaseSRWLockExclusive(&gDumpLock);
+	return current;
+}
+
+UINT64 DX12GetPipelineIndex(ID3D12PipelineState *pipeline)
+{
+	AcquireSRWLockShared(&gDumpLock);
+	const auto it = gPsoShaderInfo.find(pipeline);
+	const UINT64 index = it != gPsoShaderInfo.end() ? it->second.psoIndex : 0;
+	ReleaseSRWLockShared(&gDumpLock);
+	return index;
 }
 
 bool DX12GetPipelineStateShaderInfo(ID3D12PipelineState *pipelineState, DX12PsoShaderInfo *info)

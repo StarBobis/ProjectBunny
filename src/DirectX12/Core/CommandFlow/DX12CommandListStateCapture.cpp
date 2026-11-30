@@ -24,16 +24,16 @@ public:
 	DX12RecordedPipelines() { pipelineOwners.fetch_add(1, std::memory_order_relaxed); }
 	~DX12RecordedPipelines() { pipelineOwners.fetch_sub(1, std::memory_order_relaxed); }
 
-	void Retain(ID3D12PipelineState *pipeline)
+	void Retain(IUnknown *pipeline)
 	{
 		pipelines.try_emplace(pipeline, pipeline);
 	}
 private:
-	std::unordered_map<ID3D12PipelineState *, Microsoft::WRL::ComPtr<ID3D12PipelineState>> pipelines;
+	std::unordered_map<IUnknown *, Microsoft::WRL::ComPtr<IUnknown>> pipelines;
 };
 
-void DX12RetainRecordedPipeline(ID3D12GraphicsCommandList *list, DX12SimulateContext *state,
-	ID3D12PipelineState *pipeline)
+void DX12RetainRecordedPipelineObject(ID3D12GraphicsCommandList *list, DX12SimulateContext *state,
+	IUnknown *pipeline)
 {
 	if (state && state->recordingAllocator) {
 		if (!state->recordingPipelines) {
@@ -219,7 +219,7 @@ ID3D12PipelineState *DX12CommandListStateCapture::PipelineState(
 		replacement = DX12ModGetReplacementPipelineState(pipelineState);
 	}
 	if (replacement)
-		DX12RetainRecordedPipeline(commandList, runtimeState, replacement->pipeline.Get());
+		DX12RetainRecordedPipelineObject(commandList, runtimeState, replacement->pipeline.Get());
 	auto *activePipelineState = replacement ? replacement->pipeline.Get() : pipelineState;
 
 	const DX12CommandListTrackingState tracking =

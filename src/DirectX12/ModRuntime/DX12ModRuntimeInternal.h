@@ -1675,6 +1675,7 @@ void DX12ModMaybeRunDeferredInitialLoad();
 
 
 void ReleaseStoredPso(DX12StoredPso *record);
+void DX12DetachPipelineRecordLocked(ID3D12PipelineState *pipeline, DX12StoredPso &previous);
 
 
 void StoreShaderBytecode(
@@ -3750,10 +3751,8 @@ inline std::unordered_map<ID3D12PipelineState*, DX12CompiledPsoOverridePlan> gPs
 
 inline SRWLOCK gPsoOverridePlansLock = SRWLOCK_INIT;
 
-inline UINT64 gPsoOverridePlansFormatVersion = 0;
 
 
-void ClearPsoOverridesIfFormatChanged();
 
 
 class DX12CompiledPsoPlanTlsCache
@@ -3761,16 +3760,11 @@ class DX12CompiledPsoPlanTlsCache
 public:
 	ID3D12PipelineState *pipelineState = nullptr;
 	UINT64 reloadGeneration = 0;
+	UINT64 retirementVersion = 0;
 	bool valid = false;
 	bool alwaysMiss = false;
 	std::shared_ptr<const std::vector<Bunny::ShaderOverrideConfig>> configSnapshot;
 	std::shared_ptr<const std::vector<DX12CompiledShaderOverridePlan>> compiledPlanSnapshot;
-
-	~DX12CompiledPsoPlanTlsCache()
-	{
-		if (pipelineState)
-			pipelineState->Release();
-	}
 
 	void Store(
 		ID3D12PipelineState *newPipelineState,
@@ -3779,13 +3773,8 @@ public:
 		const std::shared_ptr<const std::vector<Bunny::ShaderOverrideConfig>> &newConfigSnapshot,
 		const std::shared_ptr<const std::vector<DX12CompiledShaderOverridePlan>> &newCompiledPlanSnapshot)
 	{
-		if (pipelineState != newPipelineState) {
-			if (pipelineState)
-				pipelineState->Release();
-			pipelineState = newPipelineState;
-			if (pipelineState)
-				pipelineState->AddRef();
-		}
+		pipelineState = newPipelineState;
+		retirementVersion = DX12PipelineRetirementVersion();
 		reloadGeneration = newReloadGeneration;
 		valid = true;
 		alwaysMiss = newAlwaysMiss;

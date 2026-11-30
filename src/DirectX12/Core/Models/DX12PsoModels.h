@@ -3,6 +3,7 @@
 // Pipeline state, root signature, and descriptor summary data models.
 // Split out of Core/DX12CoreModels.h; include that umbrella header from existing code.
 #include "../DX12Platform.h"
+#include "DX12PipelineLifetime.h"
 
 class DX12PsoInputElementInfo
 {

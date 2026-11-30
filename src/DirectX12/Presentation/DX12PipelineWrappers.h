@@ -1014,7 +1014,8 @@ namespace DX12WrapperDetail
 
 		void RecordLoadedPipeline(ID3D12PipelineState *pipeline, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc)
 		{
-			DX12RecordGraphicsPipelineState(pipeline, desc);
+			if (!DX12RecordGraphicsPipelineState(pipeline, desc))
+				return;
 			Microsoft::WRL::ComPtr<ID3D12Device> device;
 			if (SUCCEEDED(mLibrary->GetDevice(IID_PPV_ARGS(&device))))
 				DX12ModRecordGraphicsPipelineState(device.Get(), pipeline, desc);
@@ -1022,7 +1023,8 @@ namespace DX12WrapperDetail
 
 		void RecordLoadedPipeline(ID3D12PipelineState *pipeline, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc)
 		{
-			DX12RecordComputePipelineState(pipeline, desc);
+			if (!DX12RecordComputePipelineState(pipeline, desc))
+				return;
 			Microsoft::WRL::ComPtr<ID3D12Device> device;
 			if (SUCCEEDED(mLibrary->GetDevice(IID_PPV_ARGS(&device))))
 				DX12ModRecordComputePipelineState(device.Get(), pipeline, desc);

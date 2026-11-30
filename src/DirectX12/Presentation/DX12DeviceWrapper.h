@@ -498,10 +498,11 @@ class DeviceWrapper
 			{
 				DX12_PROF_CREATE_SCOPE(GraphicsPsoWrapper, Record);
 				if (SUCCEEDED(hr) && activeDesc) {
-					ID3D12PipelineState *created =
-						ppPipelineState ? static_cast<ID3D12PipelineState*>(*ppPipelineState) : nullptr;
-					DX12RecordGraphicsPipelineState(created, activeDesc);
-					DX12ModRecordGraphicsPipelineState(mDevice, created, activeDesc);
+					Microsoft::WRL::ComPtr<ID3D12PipelineState> created;
+					if (ppPipelineState && *ppPipelineState)
+						static_cast<IUnknown *>(*ppPipelineState)->QueryInterface(IID_PPV_ARGS(&created));
+					if (DX12RecordGraphicsPipelineState(created.Get(), activeDesc))
+						DX12ModRecordGraphicsPipelineState(mDevice, created.Get(), activeDesc);
 				}
 			}
 			{
@@ -537,10 +538,11 @@ class DeviceWrapper
 			{
 				DX12_PROF_CREATE_SCOPE(ComputePsoWrapper, Record);
 				if (SUCCEEDED(hr) && activeDesc) {
-					ID3D12PipelineState *created =
-						ppPipelineState ? static_cast<ID3D12PipelineState*>(*ppPipelineState) : nullptr;
-					DX12RecordComputePipelineState(created, activeDesc);
-					DX12ModRecordComputePipelineState(mDevice, created, activeDesc);
+					Microsoft::WRL::ComPtr<ID3D12PipelineState> created;
+					if (ppPipelineState && *ppPipelineState)
+						static_cast<IUnknown *>(*ppPipelineState)->QueryInterface(IID_PPV_ARGS(&created));
+					if (DX12RecordComputePipelineState(created.Get(), activeDesc))
+						DX12ModRecordComputePipelineState(mDevice, created.Get(), activeDesc);
 				}
 			}
 			{

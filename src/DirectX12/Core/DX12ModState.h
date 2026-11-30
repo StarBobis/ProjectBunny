@@ -578,9 +578,9 @@ void DX12BeginFrameAnalysisMetadataCache();
 void DX12EndFrameAnalysisMetadataCache();
 
 
-void DX12RecordGraphicsPipelineState(
+bool DX12RecordGraphicsPipelineState(
 	ID3D12PipelineState *pipelineState, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc);
-void DX12RecordComputePipelineState(
+bool DX12RecordComputePipelineState(
 	ID3D12PipelineState *pipelineState, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc);
 void DX12RecordPipelineStateStream(
 	ID3D12PipelineState *pipelineState, const D3D12_PIPELINE_STATE_STREAM_DESC *desc);

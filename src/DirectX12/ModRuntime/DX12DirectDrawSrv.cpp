@@ -151,7 +151,9 @@ struct SplitSlot
 class Variant
 {
 public:
-	ComPtr<ID3D12PipelineState> original;
+	ID3D12PipelineState *original = nullptr;
+	UINT64 originalIndex = 0;
+	UINT64 retirementVersion = 0;
 	ComPtr<ID3D12RootSignature> originalRoot;
 	ComPtr<ID3D12RootSignature> root;
 	ComPtr<ID3D12PipelineState> pso;
@@ -354,24 +356,31 @@ bool BuildVariant(ID3D12Device *device, DX12StoredPso &native, Variant &variant)
 	return SUCCEEDED(DX12CreateDerivedGraphicsPipeline(native, native.graphicsDesc, variant.pso.GetAddressOf()));
 }
 
+std::mutex variantLock;
+std::vector<std::shared_ptr<Variant>> variants;
+UINT64 variantGeneration = 0;
+
 std::shared_ptr<const Variant> ResolveVariant(ID3D12Device *device, const CommandListBindingState &snapshot,
 	const std::vector<SlotKey> &keys, UINT64 generation)
 {
 	DX12_PROF_STAGE_SCOPE(DirectDrawResolveVariant);
-	static std::mutex mutex;
-	static UINT64 cacheGeneration = 0;
-	static std::vector<std::shared_ptr<Variant>> variants;
-	std::lock_guard lock(mutex);
-	if (cacheGeneration != generation) {
+	std::lock_guard lock(variantLock);
+	if (variantGeneration != generation) {
 		variants.clear();
-		cacheGeneration = generation;
+		variantGeneration = generation;
 	}
+	const UINT64 retirement = DX12PipelineRetirementVersion();
 	for (const auto &item : variants) {
-		if (item->original.Get() == snapshot.pipelineState && item->originalRoot.Get() == snapshot.graphicsRootSignature &&
+		if (item->original == snapshot.pipelineState && item->originalRoot.Get() == snapshot.graphicsRootSignature &&
 			item->slots.size() == keys.size() &&
 			std::equal(item->slots.begin(), item->slots.end(), keys.begin(), [](const auto &slot, const auto &key) {
 				return slot.key == key;
 			})) {
+			if (item->retirementVersion != retirement) {
+				if (item->originalIndex != DX12GetPipelineIndex(snapshot.pipelineState))
+					continue;
+				item->retirementVersion = retirement;
+			}
 			if (!item->pso)
 				CountDirectDrawRejection(item->failure);
 			return item->pso ? item : nullptr;
@@ -391,6 +400,8 @@ std::shared_ptr<const Variant> ResolveVariant(ID3D12Device *device, const Comman
 	ReleaseSRWLockShared(&gModLock);
 	auto variant = std::make_shared<Variant>();
 	variant->original = snapshot.pipelineState;
+	variant->originalIndex = DX12GetPipelineIndex(snapshot.pipelineState);
+	variant->retirementVersion = retirement;
 	variant->originalRoot = snapshot.graphicsRootSignature;
 	for (const auto &key : keys)
 		variant->slots.push_back({key});
@@ -540,7 +551,8 @@ DX12DirectDrawPassLayout ReadPassLayout(ID3D12PipelineState *pipeline)
 
 struct CachedPassLayout
 {
-	ComPtr<ID3D12PipelineState> pipeline;
+	ID3D12PipelineState *pipeline = nullptr;
+	UINT64 retirementVersion = 0;
 	DX12DirectDrawPassLayout layout;
 };
 
@@ -582,17 +594,29 @@ void TraceDirectTexturePass(const DX12SimulateContext *state, UINT slot, D3D12_S
 
 } // namespace
 
+void DX12ForgetDirectDrawVariants(ID3D12PipelineState *pipeline, UINT64 lastIndex)
+{
+	std::lock_guard lock(variantLock);
+	std::erase_if(variants, [=](const auto &variant) {
+		return variant->original == pipeline && variant->originalIndex <= lastIndex;
+	});
+}
+
 DX12DirectDrawPassLayout DX12GetDirectDrawPassLayout(ID3D12PipelineState *pipeline)
 {
 	if (!pipeline)
 		return {};
 	static thread_local std::array<CachedPassLayout, 16> cache;
 	static thread_local size_t cursor = 0;
-	const auto same = [pipeline](const CachedPassLayout &entry) { return entry.pipeline.Get() == pipeline; };
+	const UINT64 retirement = DX12PipelineRetirementVersion();
+	const auto same = [=](const CachedPassLayout &entry) {
+		return entry.pipeline == pipeline && entry.retirementVersion == retirement;
+	};
 	if (const auto found = std::find_if(cache.begin(), cache.end(), same); found != cache.end())
 		return found->layout;
 	auto &entry = cache[cursor++ % cache.size()];
 	entry.pipeline = pipeline;
+	entry.retirementVersion = retirement;
 	entry.layout = ReadPassLayout(pipeline);
 	return entry.layout;
 }
@@ -687,6 +711,7 @@ class DX12DirectDrawBatch
 {
 public:
 	std::shared_ptr<const Variant> pipeline;
+	ComPtr<ID3D12PipelineState> original;
 	std::vector<OriginalGraphicsTable> originalTables;
 	std::vector<RootDescriptorState> originalDescriptors;
 	std::vector<RootConstantsState> originalConstants;
@@ -815,7 +840,7 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 		return reject("Rm.DirectDrawSrvStartupDisabled");
 	if (DX12FrameAnalysisState::CapturesDraws() || DX12Mcp::Tracing.load(std::memory_order_relaxed))
 		return reject("Rm.DirectDrawSrvCaptureInProgress");
-	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+	auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
 	if (!runtime)
 		return reject("Rm.DirectDrawSrvNoRuntimeState");
 	if (runtime->boundReplacement)
@@ -869,6 +894,7 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	}
 	auto result = std::make_shared<DX12DirectDrawBatch>();
 	result->pipeline = pipeline;
+	result->original = snapshot.pipelineState;
 	result->replacements.resize(patches.size());
 	const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	for (size_t draw = 0; draw < patches.size(); ++draw) {
@@ -886,10 +912,8 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawRetainBindings);
 		RetainPreSkinDescriptorHeapForCommandList(list, snapshot.cbvSrvUavHeap);
-		pipeline->root->AddRef();
-		RetirePreSkinResourceForCommandList(list, pipeline->root.Get());
-		pipeline->pso->AddRef();
-		RetirePreSkinResourceForCommandList(list, pipeline->pso.Get());
+		DX12RetainRecordedPipelineObject(list, runtime, pipeline->root.Get());
+		DX12RetainRecordedPipelineObject(list, runtime, pipeline->pso.Get());
 	}
 	batch.direct = std::move(result);
 #ifdef PROJECTBUNNY_DX12_AUDIT
@@ -930,7 +954,7 @@ void DX12RestoreDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12Direc
 	DX12InternalReplayScope internalReplay;
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawRestorePipelineState);
-		list->SetPipelineState(batch.pipeline->original.Get());
+		list->SetPipelineState(batch.original.Get());
 	}
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawRestoreGraphicsRootSignature);

@@ -113,6 +113,7 @@ namespace DX12WrapperDetail
 
 		void STDMETHODCALLTYPE ExecuteCommandLists(UINT NumCommandLists, ID3D12CommandList *const *ppCommandLists) override
 		{
+			DX12CollectRetiredPipelines();
 			if (IsDirectQueue()) {
 				DX12WrapperRuntimeUtils::ExecuteCommandLists(
 					mQueue, NumCommandLists, ppCommandLists, nullptr);

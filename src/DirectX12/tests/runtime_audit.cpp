@@ -5182,6 +5182,179 @@ struct ComputePipelineStream
 	D3D12_SHADER_BYTECODE shader{};
 };
 
+void CountPipelineDestruction(ID3D12PipelineState *pipeline, std::atomic<UINT> &counter)
+{
+	ComPtr<ID3DDestructionNotifier> notifier;
+	Check(pipeline->QueryInterface(IID_PPV_ARGS(&notifier)));
+	UINT callback;
+	Check(notifier->RegisterDestructionCallback([](void *ptr) {
+		static_cast<std::atomic<UINT> *>(ptr)->fetch_add(1);
+	}, &counter, &callback));
+}
+
+void TestRecordedPipelineLifetime(ID3D12Device *device, ID3D12Device *wrapped,
+	ID3D12RootSignature *root, ID3DBlob *gameCode)
+{
+	D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+	desc.pRootSignature = root;
+	desc.CS = {gameCode->GetBufferPointer(), gameCode->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> game;
+	Check(wrapped->CreateComputePipelineState(&desc, IID_PPV_ARGS(&game)));
+	auto *nativeGame = DX12WrapperRuntimeUtils::UnwrapPipelineState(game.Get());
+	auto binary = DX12ModGetReplacementPipelineState(nativeGame);
+	Require(binary && binary->pipeline, "native game has the shader binary replacement");
+	static std::atomic<UINT> destroyedGame{}, destroyedBinary{};
+	destroyedGame = destroyedBinary = 0;
+	CountPipelineDestruction(nativeGame, destroyedGame);
+	CountPipelineDestruction(binary->pipeline.Get(), destroyedBinary);
+	// Warm both CPU caches that previously pinned the original COM object.
+	DX12GetDirectDrawPassLayout(nativeGame);
+	std::shared_ptr<const std::vector<Bunny::ShaderOverrideConfig>> configs;
+	std::shared_ptr<const std::vector<DX12CompiledShaderOverridePlan>> plans;
+	bool miss = false;
+	Require(gPsoOverridePlans.contains(nativeGame), "pipeline creation publishes the eager shader plan");
+	Require(TryLoadCompiledPsoPlan(nativeGame, DX12ModGetReloadGenerationFast(), &configs, &plans, &miss),
+		"warm the thread's compiled shader plan");
+	List commands(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *list = commands.list.Get();
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+	ComPtr<ID3D12QueryHeap> queries;
+	D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 1};
+	Check(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)));
+	const auto output = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
+	list->SetComputeRootSignature(root);
+	list->SetPipelineState(game.Get());
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(native);
+	Require(state && state->BoundPipeline() == binary->pipeline.Get() && state->recordingPipelines,
+		"the normal binding path records the physical pipeline with its allocator");
+	native->BeginQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+	list->Dispatch(1, 1, 1);
+	native->EndQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+	native->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, output.Get(), 0);
+	Check(list->Close());
+	binary.reset();
+	game.Reset();
+	auto queue = Queue(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	ComPtr<ID3D12Fence> gate;
+	ComPtr<ID3D12CommandAllocator> next;
+	Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+	Check(wrapped->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&next)));
+	Check(queue->Wait(gate.Get(), 1));
+	ID3D12CommandList *batch[]{list};
+	queue->ExecuteCommandLists(1, batch);
+	const HRESULT recycled = list->Reset(next.Get(), nullptr);
+	const HRESULT closed = SUCCEEDED(recycled) ? list->Close() : recycled;
+	const auto retainedRecords = gPsoRecords.count(nativeGame);
+	const bool held = destroyedGame == 1 && retainedRecords == 0 && destroyedBinary == 0;
+	fprintf(stderr, "Before fence: original destroyed=%u live records=%zu binary destroyed=%u\n",
+		destroyedGame.load(), retainedRecords, destroyedBinary.load());
+	Check(gate->Signal(1));
+	Drain(device, queue.Get());
+	Check(closed);
+	Require(held, "headless submission collects the original and keeps the recorded physical pipeline alive");
+	void *mapped = nullptr;
+	Check(output->Map(0, nullptr, &mapped));
+	const auto calls = static_cast<D3D12_QUERY_DATA_PIPELINE_STATISTICS *>(mapped)->CSInvocations;
+	D3D12_RANGE written{};
+	output->Unmap(0, &written);
+	Require(calls == 1, "GPU uses the one-thread replacement after the two-thread original is destroyed");
+	Check(commands.allocator->Reset());
+	Require(destroyedBinary == 1, "allocator reset releases the final replacement reference");
+	printf("After fence: CS invocations=%llu binary destroyed after allocator reset=%u\n",
+		static_cast<unsigned long long>(calls), destroyedBinary.load());
+}
+
+void TestPipelineLifetime(ID3D12Device *device)
+{
+	ComPtr<ID3D12Device> wrapped = device;
+	void *object = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &object), "wrap pipeline lifetime device");
+	wrapped.Attach(static_cast<ID3D12Device *>(object));
+	D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+	ComPtr<ID3DBlob> serialized;
+	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&root)));
+	std::array<ComPtr<ID3DBlob>, 2> code;
+	std::array<UINT64, 2> hashes;
+	for (size_t i = 0; i < code.size(); ++i) {
+		const std::string shader = "[numthreads(" + std::to_string(i + 1) + ",1,1)] void main() {}";
+		Check(D3DCompile(shader.data(), shader.size(), nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code[i], nullptr));
+		hashes[i] = DX12ModHashShaderBytecode(code[i]->GetBufferPointer(), code[i]->GetBufferSize());
+	}
+	const auto fixture = std::filesystem::current_path() / (L"lifetime-" + std::to_wstring(GetCurrentProcessId()) +
+		L"-" + std::to_wstring(GetTickCount64()));
+	const auto fixes = fixture / L"ShaderFixes";
+	Require(std::filesystem::create_directories(fixes), "create PSO lifetime fixture");
+	const auto config = fixture / L"d3dx.ini";
+	std::ofstream(config) << "[ShaderOverrideLifetime]\nhash=" << std::hex << hashes[0] << "\nhandling=skip\n"
+		<< "[ShaderOverrideLifetimeReplay]\nhash=" << hashes[1] << "\nchecktextureoverride=cs-t0\n";
+	Require(DX12ModRuntimeLoad(config.c_str()), "load PSO lifetime configuration");
+	DX12ModRefreshRuntimeStateAfterReload();
+
+	static std::atomic<UINT> destroyed{};
+	destroyed = 0;
+	std::unordered_map<ID3D12PipelineState *, UINT64> seen;
+	size_t reusedWithDifferentShader = 0;
+	const size_t baseline = gPsoRecords.size();
+	for (size_t round = 0; round < 12; ++round) {
+		std::vector<ComPtr<ID3D12PipelineState>> owners(16);
+		std::vector<ID3D12PipelineState *> address;
+		std::vector<UINT64> history;
+		for (size_t i = 0; i < owners.size(); ++i) {
+			const size_t stage = (round + i) % 2;
+			D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+			desc.pRootSignature = root.Get();
+			desc.CS = {code[stage]->GetBufferPointer(), code[stage]->GetBufferSize()};
+			Check(wrapped->CreateComputePipelineState(&desc, IID_PPV_ARGS(&owners[i])));
+			auto *native = DX12WrapperRuntimeUtils::UnwrapPipelineState(owners[i].Get());
+			CountPipelineDestruction(native, destroyed);
+			DX12PsoShaderInfo info;
+			Require(DX12GetPipelineStateShaderInfo(native, &info) && info.cs == hashes[stage], "live shader identity");
+			const auto decision = DX12CommandListRuntime::BuildDispatchDecision(native, true, false);
+			Require(decision.computeShaderHash == hashes[stage] && decision.hasShaderOverrideSkip == (stage == 0),
+				"recording thread selects the new shader and skip rule after address reuse");
+			auto old = seen.find(native);
+			if (old != seen.end() && old->second != info.cs)
+				++reusedWithDifferentShader;
+			seen[native] = info.cs;
+			address.push_back(native);
+			history.push_back(info.psoIndex);
+		}
+		ComPtr<ID3D12PipelineState> extraNative = address.front();
+		std::thread releaser([&] { owners.clear(); });
+		releaser.join();
+		DX12ModRunPresentMaintenance();
+		DX12PsoShaderInfo live;
+		Require(DX12GetPipelineStateShaderInfo(extraNative.Get(), &live) && live.psoIndex == history.front() &&
+			gPsoRecords.contains(extraNative.Get()), "releasing a wrapper preserves an independently retained native PSO");
+		extraNative.Reset();
+		DX12ModRunPresentMaintenance();
+		fprintf(stderr, "PSO round %zu: destroyed=%u stored=%zu baseline=%zu\n", round, destroyed.load(), gPsoRecords.size(), baseline);
+		Require(destroyed.load() == (round + 1) * address.size(), "all native game PSOs released");
+		for (size_t i = 0; i < address.size(); ++i) {
+			DX12PsoShaderSummary summary;
+			Require(!DX12GetPipelineStateShaderInfo(address[i], &live) && !gPsoRecords.contains(address[i]) &&
+				!gPsoOverridePlans.contains(address[i]) && !gShaderOverridePsoMatchCache.contains(address[i]),
+				"native destruction retires live identity, creation inputs, compiled plans and match caches");
+			Require(DX12GetPsoShaderSummary(history[i], &summary) && summary.hasCS, "archived shader summary survives release");
+		}
+		Require(gPsoRecords.size() == baseline, "live PSO registry returns to baseline");
+	}
+	printf("native PSOs=%u different-shader address reuses=%zu\n", destroyed.load(), reusedWithDifferentShader);
+	wchar_t filename[32];
+	swprintf_s(filename, L"%016llx-cs.bin", static_cast<unsigned long long>(hashes[1]));
+	const auto file = fixes / filename;
+	std::ofstream(file, std::ios::binary).write(static_cast<const char *>(code[0]->GetBufferPointer()), code[0]->GetBufferSize());
+	Require(DX12ModRuntimeLoad(config.c_str()), "reload a binary for the submitted command list");
+	DX12ModRefreshRuntimeStateAfterReload();
+	TestRecordedPipelineLifetime(device, wrapped.Get(), root.Get(), code[1].Get());
+	std::filesystem::remove(file);
+	std::filesystem::remove(fixes);
+	std::filesystem::remove(config);
+	std::filesystem::remove(fixture);
+}
+
 void TestCachedComputePipeline(ID3D12Device *device)
 {
 	ComPtr<ID3D12Device2> native;
@@ -6070,6 +6243,10 @@ int main(int argc, char **argv)
 		if (argc == 2 && !strcmp(argv[1], "--sparse-draw-scene")) {
 			TestSparseDrawScene(device.Get());
 			puts("PASS DX12 sparse draw scene");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--pipeline-lifetime")) {
+			TestPipelineLifetime(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--cached-compute-pipeline")) {

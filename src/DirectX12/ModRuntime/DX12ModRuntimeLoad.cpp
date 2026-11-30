@@ -1284,6 +1284,7 @@ bool DX12ModRuntimeLoad(
 	DX12ModLoadReason reason,
 	migoto::XInputReader controllerReader)
 {
+	DX12CollectRetiredPipelines();
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad)) {
 		if (statusMessage)
 			*statusMessage = L"Mod loading is disabled by the active DX12 gates";

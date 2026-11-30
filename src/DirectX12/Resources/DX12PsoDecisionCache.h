@@ -116,6 +116,7 @@ public:
 	// resident PSO decisions in thread-local generation arenas instead: reads are
 	// lock-free and a generation change discards the complete arena in O(1).
 	inline static thread_local UINT64 ReloadGeneration = 0;
+	inline static thread_local UINT64 retirementVersion = 0;
 	static constexpr UINT64 CacheFormatVersionCurrent = 5;
 	inline static thread_local UINT64 CacheFormatVersion = 0;
 	static constexpr size_t InitialEntriesPerKind = 4096;
@@ -132,9 +133,11 @@ public:
 
 	static void ClearIfReloadChanged(UINT64 reloadGeneration)
 	{
-		if (DX12PsoDecisionCacheUtils::ReloadGeneration != reloadGeneration ||
+		const UINT64 retired = DX12PipelineRetirementVersion();
+		if (retirementVersion != retired || DX12PsoDecisionCacheUtils::ReloadGeneration != reloadGeneration ||
 			DX12PsoDecisionCacheUtils::CacheFormatVersion !=
 				CacheFormatVersionCurrent) {
+			retirementVersion = retired;
 			DX12PsoDecisionCacheUtils::ReloadGeneration = reloadGeneration;
 			DX12PsoDecisionCacheUtils::CacheFormatVersion =
 				CacheFormatVersionCurrent;

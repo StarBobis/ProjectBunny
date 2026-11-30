@@ -25,6 +25,20 @@ void ReleaseStoredPso(DX12StoredPso *record)
 }
 
 
+// gModLock protects the live record and match cache. Release the detached
+// creation inputs and variants after unlocking, including on repeated library loads.
+void DX12DetachPipelineRecordLocked(ID3D12PipelineState *pipeline, DX12StoredPso &previous)
+{
+	if (auto it = gPsoRecords.find(pipeline); it != gPsoRecords.end()) {
+		previous = std::move(it->second);
+		gPsoRecords.erase(it);
+	}
+	gShaderOverridePsoMatchCache.erase(pipeline);
+	AcquireSRWLockExclusive(&gPsoOverridePlansLock);
+	gPsoOverridePlans.erase(pipeline);
+	ReleaseSRWLockExclusive(&gPsoOverridePlansLock);
+}
+
 void StoreShaderBytecode(
 	const D3D12_SHADER_BYTECODE &source, std::vector<unsigned char> *storage,
 	D3D12_SHADER_BYTECODE *target)
@@ -538,19 +552,6 @@ DX12DrawMatchUsage BuildDrawMatchUsageLocked(
 }
 
 
-void ClearPsoOverridesIfFormatChanged()
-{
-	if (gPsoOverridePlansFormatVersion !=
-		DX12PsoDecisionCacheUtils::CacheFormatVersionCurrent) {
-		AcquireSRWLockExclusive(&gPsoOverridePlansLock);
-		gPsoOverridePlans.clear();
-		gPsoOverridePlansFormatVersion =
-			DX12PsoDecisionCacheUtils::CacheFormatVersionCurrent;
-		ReleaseSRWLockExclusive(&gPsoOverridePlansLock);
-	}
-}
-
-
 bool TryLoadCompiledPsoPlan(
 	ID3D12PipelineState *pipelineState,
 	UINT64 reloadGeneration,
@@ -567,7 +568,8 @@ bool TryLoadCompiledPsoPlan(
 		return false;
 	if (gCompiledPsoPlanTlsCache.valid &&
 		gCompiledPsoPlanTlsCache.pipelineState == pipelineState &&
-		gCompiledPsoPlanTlsCache.reloadGeneration == reloadGeneration) {
+		gCompiledPsoPlanTlsCache.reloadGeneration == reloadGeneration &&
+		gCompiledPsoPlanTlsCache.retirementVersion == DX12PipelineRetirementVersion()) {
 		*alwaysMiss = gCompiledPsoPlanTlsCache.alwaysMiss;
 		if (!*alwaysMiss) {
 			*configSnapshot = gCompiledPsoPlanTlsCache.configSnapshot;
@@ -576,7 +578,6 @@ bool TryLoadCompiledPsoPlan(
 		return true;
 	}
 
-	ClearPsoOverridesIfFormatChanged();
 	AcquireSRWLockShared(&gPsoOverridePlansLock);
 	auto it = gPsoOverridePlans.find(pipelineState);
 	if (it == gPsoOverridePlans.end() || it->second.generation != reloadGeneration) {
@@ -1131,7 +1132,6 @@ bool DX12ModCompileDrawDecision(
 	DX12DrawMatchUsage drawMatchUsage;
 	DX12DrawMatchUsage directDrawMatchUsage;
 
-	ClearPsoOverridesIfFormatChanged();
 	compiledMetadataHit = TryLoadCompiledPsoDrawDecisionMetadata(
 		pipelineState,
 		reloadGeneration,
@@ -1956,10 +1956,9 @@ void DX12ModRecordGraphicsPipelineState(ID3D12Device *device, ID3D12PipelineStat
 	record.device->AddRef();
 	DeepCopyGraphicsDesc(desc, &record);
 
+	DX12StoredPso previous;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	auto existing = gPsoRecords.find(pipelineState);
-	if (existing != gPsoRecords.end())
-		ReleaseStoredPso(&existing->second);
+	DX12DetachPipelineRecordLocked(pipelineState, previous);
 
 	// Eagerly compile PSO configuration and store the precompiled plan.
 	// Eliminates per-draw lock+lookup+copy for subsequent draws.
@@ -1991,6 +1990,7 @@ void DX12ModRecordGraphicsPipelineState(ID3D12Device *device, ID3D12PipelineStat
 
 	gPsoRecords[pipelineState] = std::move(record);
 	ReleaseSRWLockExclusive(&gModLock);
+	ReleaseStoredPso(&previous);
 }
 
 
@@ -2007,10 +2007,9 @@ void DX12ModRecordComputePipelineState(
 	record.device->AddRef();
 	DeepCopyComputeDesc(desc, &record);
 
+	DX12StoredPso previous;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	auto existing = gPsoRecords.find(pipelineState);
-	if (existing != gPsoRecords.end())
-		ReleaseStoredPso(&existing->second);
+	DX12DetachPipelineRecordLocked(pipelineState, previous);
 
 	// Eagerly compile configuration for compute pipelines as well.
 	if (DX12ModHasActiveShaderOverrides() && DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch)) {
@@ -2031,6 +2030,7 @@ void DX12ModRecordComputePipelineState(
 
 	gPsoRecords[pipelineState] = std::move(record);
 	ReleaseSRWLockExclusive(&gModLock);
+	ReleaseStoredPso(&previous);
 }
 
 

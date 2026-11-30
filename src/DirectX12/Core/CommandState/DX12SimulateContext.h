@@ -371,6 +371,7 @@ public:
 
 	// Replacement PSO cache. First use may query global records; repeated use is direct.
 	UINT64 pipelineBindingGeneration = 0;
+	UINT64 pipelineRetirementVersion = 0;
 	std::shared_ptr<const DX12BinaryPipeline> boundReplacement;
 	ID3D12CommandAllocator *recordingAllocator = nullptr;
 	DX12RecordedPipelines *recordingPipelines = nullptr; // Owned by recordingAllocator until its next Reset.

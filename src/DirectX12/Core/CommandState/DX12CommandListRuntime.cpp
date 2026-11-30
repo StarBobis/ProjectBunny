@@ -874,7 +874,15 @@ void DX12CommandListRuntime::RememberPipelineState(
 	if (!state)
 		return;
 
-	const bool changed = state->pipelineState != pipelineState;
+	const UINT64 retirement = DX12PipelineRetirementVersion();
+	const bool retired = state->pipelineRetirementVersion != retirement;
+	if (retired) {
+		state->pipelineRetirementVersion = retirement;
+		for (auto &entry : state->resolvedDraw.residentDrawNegativeCache)
+			entry.valid = false;
+		state->resolvedDraw.boundDrawResult.valid = false;
+	}
+	const bool changed = retired || state->pipelineState != pipelineState;
 	DX12_PROF_COUNT("Rm.RuntimePsoCalls");
 	if (changed)
 		DX12_PROF_COUNT("Rm.RuntimePsoChanged");

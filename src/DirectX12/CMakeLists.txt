@@ -172,6 +172,8 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12KeyCommandLists.cpp
     ModRuntime/DX12PresentCommandLists.cpp
     Core/Models/DX12PipelineStream.h
+    Core/Models/DX12PipelineLifetime.h
+    ModRuntime/DX12PipelineLifetime.cpp
     ModRuntime/DX12PipelineStream.cpp
     ModRuntime/DX12ShaderOverrideRuntime.cpp
 
@@ -335,11 +337,12 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_hunting_focus COMMAND dx12_runtime_audit --hunting-ia-navigation)
     add_test(NAME dx12_shader_regex_runtime COMMAND dx12_runtime_audit --shader-regex-runtime)
     add_test(NAME dx12_native_palette_uploads COMMAND dx12_runtime_audit --native-palette-uploads)
+    add_test(NAME dx12_pipeline_lifetime COMMAND dx12_runtime_audit --pipeline-lifetime)
     add_test(NAME dx12_cached_compute_pipeline COMMAND dx12_runtime_audit --cached-compute-pipeline)
     add_test(NAME dx12_async_barrier_collect COMMAND dx12_runtime_audit --async-barrier-collect)
     set_tests_properties(dx12_runtime_audit dx12_gpu_timeline_reload dx12_early_configuration dx12_declared_mod_buffer_arrays
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_physical_descriptor_shadow
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
         dx12_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
-        dx12_sparse_draw_scene dx12_graphics_stream dx12_library_graphics_stream PROPERTIES TIMEOUT 60)
+        dx12_sparse_draw_scene dx12_graphics_stream dx12_library_graphics_stream dx12_pipeline_lifetime PROPERTIES TIMEOUT 60)
 endif()

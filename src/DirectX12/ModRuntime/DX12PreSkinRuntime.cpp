@@ -1920,6 +1920,7 @@ bool DX12ModNeedsCommandListSubmissionNotifications()
 
 void DX12ModRunPresentMaintenance()
 {
+	DX12CollectRetiredPipelines();
 	if (gHasRetiredPreSkinObjectsFast == 0)
 		return;
 	DX12PreSkinReleaseBatch releaseBatch;

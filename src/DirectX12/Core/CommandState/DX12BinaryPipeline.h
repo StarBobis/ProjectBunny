@@ -22,6 +22,6 @@ struct DX12BinaryPipeline {
 
 class DX12SimulateContext;
 class DX12RecordedPipelines;
-void DX12RetainRecordedPipeline(ID3D12GraphicsCommandList *list, DX12SimulateContext *state,
-	ID3D12PipelineState *pipeline);
+void DX12RetainRecordedPipelineObject(ID3D12GraphicsCommandList *list, DX12SimulateContext *state,
+	IUnknown *pipeline);
 void DX12ReleaseAllocatorPipelines(ID3D12CommandAllocator *allocator);

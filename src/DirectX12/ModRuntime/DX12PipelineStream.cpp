@@ -300,13 +300,7 @@ void dx12stream::RecordModPipeline(ID3D12PipelineState *pipeline, const D3D12_PI
 		// A new native PSO can reuse an address formerly occupied by a rebuildable one.
 		DX12StoredPso previous;
 		AcquireSRWLockExclusive(&gModLock);
-		if (auto it = gPsoRecords.find(pipeline); it != gPsoRecords.end()) {
-			previous = std::move(it->second);
-			gPsoRecords.erase(it);
-		}
-		AcquireSRWLockExclusive(&gPsoOverridePlansLock);
-		gPsoOverridePlans.erase(pipeline);
-		ReleaseSRWLockExclusive(&gPsoOverridePlansLock);
+		DX12DetachPipelineRecordLocked(pipeline, previous);
 		ReleaseSRWLockExclusive(&gModLock);
 		ReleaseStoredPso(&previous);
 		return;
