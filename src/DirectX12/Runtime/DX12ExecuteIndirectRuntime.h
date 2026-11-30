@@ -59,6 +59,7 @@ public:
 			for (UINT i = 0; i < MaxRootParameters; ++i)
 				if (state.computeRootDescriptors[i].valid || state.computeRootConstants[i].valid)
 					state.unknownIndirectRoots |= UINT64{1} << i;
+			state.inlineWriteGeneration = 0;
 			state.rootCbvGeneration = 0;
 			return;
 		}

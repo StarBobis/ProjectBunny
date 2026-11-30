@@ -5216,6 +5216,111 @@ void TestNamedComputeBufferViews(ID3D12Device *device)
 	Require(actual == Values{2, 4, 6, 8, 4, 5, 6, 7}, "named compute inputs and typed/structured outputs");
 }
 
+void TestRecordedInlineConstants(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &path,
+	const std::filesystem::path &shader, ID3DBlob *gameShader, ID3D12Resource *gameOutput)
+{
+	{
+		std::ofstream ini(path);
+		ini << "[ResourceInlineOut]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
+			"[CustomShaderInlineArray]\ncs=" << shader.filename().string() <<
+			"\ncs-u0=ResourceInlineOut\ndispatch=1,1,1\n";
+	}
+	const auto reload = [&] {
+		Require(DX12ModRuntimeLoad(path.c_str()), "reload independent inline constants");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	reload();
+	D3D12_ROOT_PARAMETER parameters[4]{};
+	parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	parameters[3].Constants = {9, 0, 1};
+	parameters[0].ParameterType = parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	parameters[0].Constants = {2, 0, 4};
+	parameters[1].Constants = {3, 0, 4};
+	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	const D3D12_ROOT_SIGNATURE_DESC layout{ARRAYSIZE(parameters), parameters};
+	ComPtr<ID3DBlob> blob;
+	Check(D3D12SerializeRootSignature(&layout, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(wrapped->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+	desc.pRootSignature = DX12WrapperRuntimeUtils::UnwrapRootSignature(root.Get());
+	desc.CS = {gameShader->GetBufferPointer(), gameShader->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+	List recording(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *list = recording.list.Get();
+	list->SetPipelineState(pipeline.Get());
+	list->SetComputeRootSignature(root.Get());
+	list->SetComputeRootUnorderedAccessView(2, gameOutput->GetGPUVirtualAddress());
+	list->SetComputeRoot32BitConstant(3, 0, 0);
+	using Vector = std::array<float, 4>;
+	const Vector a{1, 2, 3, 4}, b{10, 20, 30, 40};
+	list->SetComputeRoot32BitConstants(0, 4, a.data(), 0);
+	list->SetComputeRoot32BitConstants(1, 4, b.data(), 0);
+	const auto dispatch = [&] {
+		DX12ModIaReplacement result;
+		std::vector<DX12PendingResourceViewRequest> pending;
+		return RunNamedCommandList(device, list, L"CustomShaderInlineArray", &result, &pending);
+	};
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 4 * sizeof(Vector));
+	const auto capture = [&](ID3D12Resource *resource, UINT index) {
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		list->ResourceBarrier(1, &barrier);
+		list->CopyBufferRegion(readback.Get(), index * sizeof(Vector), resource, 0, sizeof(Vector));
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		list->ResourceBarrier(1, &barrier);
+	};
+	Require(dispatch(), "inherit both inline elements of the reflected array");
+	const auto firstOutput = EnsureLoadedResourceForPreSkin(device, L"ResourceInlineOut");
+	Require(firstOutput && firstOutput->uavResource, "capture the first inline result");
+	capture(firstOutput->uavResource, 0);
+	const float seven = 7;
+	list->SetComputeRoot32BitConstants(0, 1, &seven, 2);
+	Require(dispatch(), "capture the changed lane in a second immutable inline window");
+	capture(firstOutput->uavResource, 1);
+	const auto disabled = std::filesystem::path(path).replace_extension(L".disabled.ini");
+	{
+		std::ofstream ini(disabled);
+		ini << "[Constants]\n";
+	}
+	Require(DX12ModRuntimeLoad(disabled.c_str()), "disable independent compute while the game changes another inline slot");
+	std::filesystem::remove(disabled);
+	DX12ModRefreshRuntimeStateAfterReload();
+	const float nine = 9;
+	list->SetComputeRoot32BitConstants(3, 1, &nine, 0);
+	reload();
+	list->SetComputeRoot32BitConstants(1, 4, b.data(), 0);
+	list->SetComputeRoot32BitConstants(0, 1, a.data(), 0);
+	list->SetComputeRoot32BitConstants(0, 1, &seven, 2);
+	list->SetComputeRoot32BitConstants(0, 1, a.data() + 3, 3);
+	Require(!dispatch(), "avoid inheriting a word observed only before F10");
+	list->SetComputeRoot32BitConstants(0, 1, a.data() + 1, 1);
+	Require(!dispatch(), "wait for the unrelated game inline root after a gap in tracking");
+	list->SetComputeRoot32BitConstants(3, 1, &nine, 0);
+	Require(dispatch(), "observing the game roots again permits an independent dispatch after F10");
+	const auto nextOutput = EnsureLoadedResourceForPreSkin(device, L"ResourceInlineOut");
+	Require(nextOutput && nextOutput->uavResource, "allocate reloaded inline result");
+	capture(nextOutput->uavResource, 2);
+	list->Dispatch(1, 1, 1);
+	capture(gameOutput, 3);
+	Check(list->Close());
+	reload();
+	const auto queue = Queue(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const std::array<Vector, 4> expected{{{21, 42, 63, 84}, {21, 42, 67, 84}, {21, 42, 67, 84}, {20, 31, 46, 53}}};
+	for (UINT submission = 0; submission < 2; ++submission) {
+		recording.Submit(queue.Get());
+		Drain(device, queue.Get());
+		const D3D12_RANGE range{0, sizeof(expected)}, noWrite{};
+		void *data = nullptr;
+		Check(readback->Map(0, &range, &data));
+		const bool matches = std::memcmp(data, expected.data(), sizeof(expected)) == 0;
+		readback->Unmap(0, &noWrite);
+		Require(matches, "replay immutable per-dispatch constants and restore the game's original inline arguments");
+	}
+}
+
 void TestCustomComputeCommands(ID3D12Device *device)
 {
 	const auto compile = [](std::string_view source, const char *profile = "cs_5_0") {
@@ -5586,7 +5691,6 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	roots.list->Dispatch(1, 1, 1);
 	copyRootResult(16);
 	Check(roots.list->Close());
-	std::filesystem::remove(constantArray);
 	std::filesystem::remove(first);
 	std::filesystem::remove(second);
 	std::filesystem::remove(textureWrite);
@@ -5631,6 +5735,11 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	recording.list->CopyBufferRegion(readback.Get(), offset + 32, scopedBarrier.Transition.pResource, 0, 16);
 	std::swap(scopedBarrier.Transition.StateBefore, scopedBarrier.Transition.StateAfter);
 	recording.list->ResourceBarrier(1, &scopedBarrier);
+	const auto inlineCaller = compile("cbuffer A:register(b2){float4 a;};cbuffer B:register(b3){float4 b;};"
+		"cbuffer C:register(b9){float c;};RWStructuredBuffer<float4> dst:register(u0);"
+		"[numthreads(1,1,1)] void main(){dst[0]=a+b+c;}");
+	TestRecordedInlineConstants(device, wrapped.Get(), path, constantArray, inlineCaller.Get(), gameOutput.Get());
+	std::filesystem::remove(constantArray);
 	{
 		std::ofstream empty(path);
 		empty << "[Constants]\n";

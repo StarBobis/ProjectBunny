@@ -56,6 +56,7 @@ struct ComputeBinding
 	D3D_SRV_DIMENSION dimension;
 	bool raw = false;
 	UINT constantWindow = 0;
+	UINT64 usedInlineWords = ~UINT64{0};
 };
 
 struct ComputeProgram
@@ -70,6 +71,28 @@ UINT64 programGeneration = 0;
 std::map<std::pair<ID3D12Device *, std::wstring>, std::shared_ptr<const ComputeProgram>> programs;
 std::mutex uploadLock;
 DX12ImmutableUploadAllocator uploads;
+
+// Reflection marks whole used variables. Offsets include HLSL packing holes.
+UINT64 UsedInlineWords(ID3D12ShaderReflectionConstantBuffer *block, UINT variables)
+{
+	UINT64 mask = 0;
+	bool anyUsed = false;
+	for (UINT i = 0; i < variables; ++i) {
+		auto *variable = block->GetVariableByIndex(i);
+		D3D12_SHADER_VARIABLE_DESC desc{};
+		if (!variable || FAILED(variable->GetDesc(&desc)))
+			return ~UINT64{0};
+		if (!(desc.uFlags & D3D_SVF_USED))
+			continue;
+		anyUsed = true;
+		const UINT first = desc.StartOffset / sizeof(UINT);
+		const UINT64 endByte = UINT64(desc.StartOffset) + desc.Size;
+		const UINT last = static_cast<UINT>((std::min)(UINT64{64}, (endByte + sizeof(UINT) - 1) / sizeof(UINT)));
+		if (first < last)
+			mask |= (~UINT64{0} >> (64 - (last - first))) << first;
+	}
+	return anyUsed ? mask : ~UINT64{0};
+}
 
 std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 	const Bunny::DX12CustomShaderElementSpec &spec)
@@ -127,16 +150,20 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 		const bool structured = binding.Type == D3D_SIT_STRUCTURED ||
 			binding.Type == D3D_SIT_UAV_RWSTRUCTURED;
 		UINT constantWindow = 0;
+		UINT64 usedInlineWords = ~UINT64{0};
 		if (cbv) {
 			constexpr UINT alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 			constexpr UINT limit = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
 			auto *block = reflection->GetConstantBufferByName(binding.Name);
 			D3D12_SHADER_BUFFER_DESC desc{};
-			constantWindow = block && SUCCEEDED(block->GetDesc(&desc)) && desc.Size && desc.Size <= limit ?
-				(desc.Size + alignment - 1) / alignment * alignment : limit;
+			constantWindow = limit;
+			if (block && SUCCEEDED(block->GetDesc(&desc)) && desc.Size && desc.Size <= limit) {
+				constantWindow = (desc.Size + alignment - 1) / alignment * alignment;
+				usedInlineWords = UsedInlineWords(block, desc.Variables);
+			}
 		}
 		for (UINT element = 0; element < binding.BindCount; ++element)
-			program->bindings.push_back({type, binding.BindPoint + element, params, structured, binding.Dimension, false, constantWindow});
+			program->bindings.push_back({type, binding.BindPoint + element, params, structured, binding.Dimension, false, constantWindow, usedInlineWords});
 	}
 	D3D12_ROOT_PARAMETER table{};
 	table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -1238,7 +1265,8 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		const auto named = resources.find({binding.type, binding.slot});
 		if (named == resources.end()) {
 			DX12InheritedConstantView game;
-			if (binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || !gameConstants.Resolve(device, *state, binding.slot, game))
+			if (binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
+				!gameConstants.Resolve(device, *state, binding.slot, binding.usedInlineWords, game, slot.resource))
 				return false;
 			if (game.rootAddress) {
 				if (!constants.PrepareGameRoot(list, game.rootAddress, binding.constantWindow, slot))

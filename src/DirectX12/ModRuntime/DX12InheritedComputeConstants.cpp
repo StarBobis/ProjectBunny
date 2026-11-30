@@ -1,5 +1,6 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12InheritedComputeConstants.h"
+#include "DX12ImmutableUploadAllocator.h"
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -8,6 +9,7 @@ constexpr UINT pageSize = 4096;
 ComPtr<ID3D12DescriptorHeap> page;
 ID3D12Device *pageDevice = nullptr;
 UINT used = 0;
+DX12ImmutableUploadAllocator inlineUploads;
 
 struct Dispatch {
 	std::vector<DX12InheritedConstantView> views;
@@ -42,8 +44,35 @@ bool DX12ConstantViewWrites::Overlaps(D3D12_GPU_VIRTUAL_ADDRESS address) const
 	});
 }
 
-bool DX12InheritedComputeConstants::Resolve(ID3D12Device *device, const DX12SimulateContext &state,
-	UINT slot, DX12InheritedConstantView &result)
+const UINT *DX12ObservedComputeConstants(const DX12SimulateContext &state, const DX12RootParameterSummary &parameter,
+	UINT64 generation, UINT64 requiredWords)
+{
+	const UINT count = parameter.num32BitValues;
+	const UINT index = parameter.rootParameterIndex;
+	if (index >= std::size(state.computeRootConstants) || !count || count > D3D12_MAX_ROOT_COST ||
+		!state.computeRootConstants[index].valid || state.inlineWriteGeneration != generation)
+		return nullptr;
+	requiredWords &= ~UINT64{0} >> (64 - count);
+	return (state.inlineConstantWrites[index] & requiredWords) == requiredWords ? state.computeRootConstants[index].values : nullptr;
+}
+
+bool DX12InheritedComputeConstants::CanRestoreInlineRoots(DX12SimulateContext &state, UINT64 generation) const
+{
+	if (state.inlineLayoutGeneration == generation)
+		return true;
+	// F10 can enable tracking in the middle of a recording. A root unreferenced by
+	// the Mod shader can still contain game data that switching signatures would lose.
+	for (const auto &parameter : root.parameters)
+		if (parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
+			parameter.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL &&
+			!DX12ObservedComputeConstants(state, parameter, generation, ~UINT64{0}))
+			return false;
+	state.inlineLayoutGeneration = generation;
+	return true;
+}
+
+bool DX12InheritedComputeConstants::Resolve(ID3D12Device *device, DX12SimulateContext &state,
+	UINT slot, UINT64 requiredWords, DX12InheritedConstantView &result, ComPtr<ID3D12Resource> &upload)
 {
 	auto *heap = state.cbvSrvUavHeap;
 	if (!root.parsed && (!DX12GetRootSignatureSummary(state.computeRootSignature, &root) || !root.parsed))
@@ -52,6 +81,20 @@ bool DX12InheritedComputeConstants::Resolve(ID3D12Device *device, const DX12Simu
 		const UINT index = parameter.rootParameterIndex;
 		if (parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL || index >= std::size(state.computeRootTables))
 			continue;
+		if (parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && !parameter.registerSpace && parameter.shaderRegister == slot) {
+			const UINT64 generation = DX12ModGetReloadGenerationFast();
+			const UINT *values = DX12ObservedComputeConstants(state, parameter, generation, requiredWords);
+			if (!values || !CanRestoreInlineRoots(state, generation))
+				return false;
+			// Each recorded dispatch owns its immutable, zero-padded CBV window, even after F10.
+			std::array<UINT, D3D12_MAX_ROOT_COST> snapshot{};
+			static_assert(sizeof(snapshot) == D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+			for (UINT word = 0; word < parameter.num32BitValues; ++word)
+				if (state.inlineConstantWrites[index] & (UINT64{1} << word))
+					snapshot[word] = values[word];
+			result.view.SizeInBytes = sizeof(snapshot);
+			return inlineUploads.Allocate(device, snapshot.data(), sizeof(snapshot), &upload, &result.view.BufferLocation);
+		}
 		if (parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && !parameter.registerSpace && parameter.shaderRegister == slot) {
 			const auto &bound = state.computeRootDescriptors[index];
 			if (!bound.valid || bound.type != D3D12_ROOT_PARAMETER_TYPE_CBV ||
@@ -110,6 +153,7 @@ bool DX12AllocateInheritedComputeTable(ID3D12Device *device, UINT count, D3D12_C
 
 void DX12ClearInheritedComputePage()
 {
+	inlineUploads.Reset();
 	page.Reset();
 	pageDevice = nullptr;
 	used = 0;

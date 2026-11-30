@@ -475,6 +475,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->computeRootTableValidCount = 0;
 	state->graphicsRootSignature = nullptr;
 	state->computeRootSignature = nullptr;
+	state->inlineLayoutGeneration = 0;
 	state->rootCbvGeneration = 0;
 	state->unknownIndirectRoots = 0;
 	state->inlineWriteGeneration = 0;
@@ -1960,6 +1961,7 @@ bool DX12CommandListRuntime::RememberComputeRootSignature(
 		return false;
 
 	state->computeRootSignature = rootSignature;
+	state->inlineLayoutGeneration = DX12ModGetReloadGenerationFast();
 	state->rootCbvGeneration = 0;
 	state->unknownIndirectRoots = 0;
 	state->inlineWriteGeneration = 0;
@@ -2381,7 +2383,8 @@ void DX12CommandListRuntime::RememberComputeRoot32BitConstants(
 		return;
 
 	if (values && count && destOffset < 64 &&
-		(state->unknownIndirectRoots || (DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & DX12HotPathState::FLAG_DISPATCH_BINDINGS))) {
+		(state->unknownIndirectRoots || DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags,
+			DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_DISPATCH_BINDINGS))) {
 		const UINT64 generation = DX12ModGetReloadGenerationFast();
 		if (state->inlineWriteGeneration != generation) {
 			state->inlineConstantWrites.fill(0);

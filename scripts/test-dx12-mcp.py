@@ -519,14 +519,14 @@ def run(client, target, work):
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb3=ResourceMask") + cb_resources,
                    inline_output(tuple(a ^ b for a, b in zip(masks, tail_mask))), 1234)
     (work / "dispatch-mask.buf").write_bytes(struct.pack("<4I", *masks))
-    # An unwritten padding word between two shader vectors follows a fully initialized recording. A game
-    # ExecuteIndirect resets word zero. Neither may restore stale CPU values.
-    for marker, fallback in (("partial-inline-constants", expected),
-                             ("indirect-inline-constants", inline_output((1, 4, 8, 16)))):
+    # Replacing a game inline root requires enough state to restore the entire root.
+    # A known indirect signature resets only word zero. An unwritten padding word stays unknown.
+    for marker, filled, cleared in (("partial-inline-constants", expected, bytes(48)),
+                                    ("indirect-inline-constants", inline_output(masks), inline_output((0,) * 4))):
         (work / marker).touch()
-        check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb3=ResourceMask") + cb_resources, fallback, 1234)
+        check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb3=ResourceMask") + cb_resources, filled, 1234)
         check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-cb3=null\npost draw=from_caller"),
-                       bytes(48), 1234)
+                       cleared, 1234)
         (work / marker).unlink()
     gpu_inline = "ResourceCopy=copy ResourceMask\ncs-cb3=ResourceCopy"
     check_dispatch(dispatch_rules.replace("handling=skip", gpu_inline) + cb_resources, inline_output(masks), 1234)
@@ -741,6 +741,31 @@ def run(client, target, work):
             check_root("", root_result)
             (work / "rebind-root-cbv").unlink()
         (work / marker).unlink()
+    inline_shader = (
+        "cbuffer A:register(b3){uint4 head:packoffset(c0);uint4 mid:packoffset(c1);"
+        "uint4 tail:packoffset(c2);uint4 beyond:packoffset(c16);};"
+        "cbuffer B:register(b4){uint4 extra;};RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+        "uint4 v=100+head+tail+beyond+extra;for(uint k=0;k<4;++k) dst[id.x*4+k]=v[k];}")
+    (work / "inline.hlsl").write_text(inline_shader, encoding="ascii")
+    (work / "inline-mid.hlsl").write_text(inline_shader.replace("100+head", "100+mid+head"), encoding="ascii")
+    def check_inline(words, override="", middle=False):
+        filename = "inline-mid.hlsl" if middle else "inline.hlsl"
+        rules = inherited.replace("inherited.hlsl", filename) + override + "\ndispatch=1,1,1\n"
+        check_dispatch(rules, bytes(48) if words is None else struct.pack("<4I", *words) * 3, 1234)
+    original_inline = (104, 108, 116, 132)
+    check_inline(original_inline)
+    check_inline((107, 114, 128, 231), middle=True)
+    check_inline((100,) * 4, "cs-cb3=null")
+    check_inline(tuple(100 + n for n in other), "cs-cb3=ResourceOther")
+    (work / "partial-inline-constants").touch()
+    check_inline(original_inline)
+    check_inline(None, middle=True)
+    (work / "partial-inline-constants").unlink()
+    (work / "indirect-inline-constants").touch()
+    # The indirect signature clears only head.x. The restored host XORs that change into lane zero.
+    check_inline((101 ^ 3, 108, 116, 132))
+    (work / "indirect-inline-constants").unlink()
     # A matching regex alone must be able to issue the same independent CS.
     for binding, output in (("ResourceAux", expected), ("null", bytes(48))):
         cfg.write_text(base_config + "\n[ShaderRegexAux]\nshader_model=cs_5_0\nrun=CustomShaderAux\n"

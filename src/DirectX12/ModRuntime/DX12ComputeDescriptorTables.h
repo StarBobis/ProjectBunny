@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DX12CustomCompute.h"
+#include "DX12InheritedComputeConstants.h"
 #include "DX12Runtime.h"
 #include "Core/ModState/DX12DrawSrvMirrorState.h"
 
@@ -186,14 +187,10 @@ private:
 	{
 		const UINT index = parameter.rootParameterIndex;
 		const UINT count = parameter.num32BitValues;
-		if (index >= std::size(state.computeRootConstants) || !count || count > 64 ||
-			state.inlineWriteGeneration != generation)
+		const UINT *values = DX12ObservedComputeConstants(state, parameter, generation, ~UINT64{0});
+		if (!values)
 			return false;
-		const UINT64 mask = ~UINT64{0} >> (64 - count);
-		const auto &bound = state.computeRootConstants[index];
-		if (!bound.valid || (state.inlineConstantWrites[index] & mask) != mask)
-			return false;
-		inlineConstants.push_back({parameter.shaderRegister, index, {bound.values, bound.values + count}, std::vector<UINT>(count)});
+		inlineConstants.push_back({parameter.shaderRegister, index, {values, values + count}, std::vector<UINT>(count)});
 		return true;
 	}
 

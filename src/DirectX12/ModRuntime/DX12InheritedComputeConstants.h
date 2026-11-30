@@ -15,11 +15,16 @@ struct DX12ConstantViewWrites {
 	bool Overlaps(D3D12_GPU_VIRTUAL_ADDRESS address) const;
 };
 
+const UINT *DX12ObservedComputeConstants(const DX12SimulateContext &state, const DX12RootParameterSummary &parameter,
+	UINT64 generation, UINT64 requiredWords);
+
 class DX12InheritedComputeConstants {
 public:
-	bool Resolve(ID3D12Device *device, const DX12SimulateContext &state, UINT slot, DX12InheritedConstantView &result);
+	bool Resolve(ID3D12Device *device, DX12SimulateContext &state, UINT slot, UINT64 requiredWords,
+		DX12InheritedConstantView &result, Microsoft::WRL::ComPtr<ID3D12Resource> &upload);
 
 private:
+	bool CanRestoreInlineRoots(DX12SimulateContext &state, UINT64 generation) const;
 	DX12RootSignatureSummary root;
 };
 
