@@ -3636,6 +3636,65 @@ struct AuditTessellationShader {
 	}
 };
 
+std::string DisassembleRegexPixel(ID3D12PipelineState *pipeline)
+{
+	auto binary = DX12ModGetReplacementPipelineState(DX12WrapperRuntimeUtils::UnwrapPipelineState(pipeline));
+	Require(binary && binary->pipeline, "WARP accepted a native regex pipeline");
+	const auto &pixel = binary->shaders[DX12GraphicsShaderFields.size() - 1];
+	Require(pixel && pixel->fromRegex && !pixel->bytes.empty(), "patched pixel bytecode available for native decoding");
+	ComPtr<ID3DBlob> decoded;
+	Check(D3DDisassemble(pixel->bytes.data(), pixel->bytes.size(), 0, nullptr, &decoded));
+	return static_cast<const char *>(decoded->GetBufferPointer());
+}
+
+void TestShaderRegexDeclarations(ID3D12PipelineState *pipeline, const auto &load, const auto &draw)
+{
+	const std::string varying = migoto::tests::shader_regex::varyingPattern;
+	const auto declaration = [&](const std::string &lines) {
+		return "[shaderregexA.iNsErTDeclarations]\n" + lines + "\n[ShaderRegexA]\nshader_model=ps_5_0\n"
+			"[ShaderRegexA.Pattern]\n" + varying + "\n";
+	};
+	const std::string names = "temps=z a z\n";
+	const std::string output = R"(mov $a.xyzw, l(0, 0, 1.000000, 1.000000)\nmov ${z}.xyzw, $a.xyzw\nmov ${output}, ${z}.xyzw)";
+	const auto allocate = [&](const std::string &options) {
+		return "[ShaderRegexB]\nshader_model=ps_5_0\n" + options + "[ShaderRegexB.Pattern]\n" +
+			varying + "\n[ShaderRegexB.Pattern.Replace]\n" + output + "\n";
+	};
+
+	load(allocate(names));
+	draw(114, pipeline); // No original dcl_temps. Two unique names allocate r0 and r1.
+	const auto first = DisassembleRegexPixel(pipeline);
+	Require(first.find("dcl_temps 2\n") != first.npos && first.find("mov r1.xyzw, r0.xyzw") != first.npos,
+		"registers are allocated in name order, independent of declaration order");
+	load(allocate(names) + declaration("dcl_temps 4094"));
+	draw(115, pipeline);
+	const auto full = DisassembleRegexPixel(pipeline);
+	Require(full.find("dcl_temps 4096\n") != full.npos && full.find("mov r4095.xyzw, r4094.xyzw") != full.npos,
+		"the last two legal registers are present in the actual DXBC");
+	load(allocate(names + "handling=skip\n") + declaration("dcl_temps 4095"));
+	draw(116, pipeline); // Overflow leaves A's declaration intact, and B's skip inactive.
+	const auto preserved = DisassembleRegexPixel(pipeline);
+	Require(preserved.find("dcl_temps 4095\n") != preserved.npos && preserved.find("r4095.xyzw") == preserved.npos,
+		"allocation failure preserves the bytecode produced by earlier groups");
+	load(declaration("dcl_temps 4096") + "[ShaderRegexB]\nshader_model=ps_5_0\ntemps=a\nhandling=skip\n"
+		"[ShaderRegexB.Pattern]\n" + varying);
+	draw(117, pipeline); // A match-only group does not allocate.
+	load(declaration("dcl_indexableTemp x0[1], 4\n; comment\ndcl_indexableTemp x1[1], 4\ndcl_indexableTemp x0[1], 4"));
+	draw(118, pipeline);
+	const auto lines = DisassembleRegexPixel(pipeline);
+	const auto x0 = lines.find("x0[1]");
+	const auto x1 = lines.find("x1[1]");
+	Require(x0 != lines.npos && x1 != lines.npos && x0 < x1 && lines.find("x0[1]", x0 + 1) == lines.npos,
+		"declarations alone are assembled once, in INI order, with duplicates suppressed");
+	load("[ShaderRegexA]\nshader_model=ps_5_0\nhandling=skip\n[ShaderRegexA.InsertDeclarations]\ndcl_temps 7\n");
+	draw(119, pipeline);
+	Require(!DX12ModHasShaderFixes(), "a model-only group links commands without assembling declarations");
+	load(allocate("temps=output\nhandling=skip\n"));
+	draw(120, pipeline); // Temp collides with named capture; disable the whole group.
+	load("");
+	draw(121, pipeline);
+}
+
 void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath = LayoutPipelinePath::Traditional)
 {
 	using Bunny::MigotoCommandListParser;
@@ -3719,7 +3778,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 114;
+	constexpr UINT width = 122;
 	constexpr UINT readbackPitch = (width * sizeof(UINT) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
 		/ D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 	tex.Width = width;
@@ -4307,6 +4366,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	regexDraw(112, pipeline.Get()); // Signature assembly fails before publication.
 	loadRules("");
 	regexDraw(113, pipeline.Get());
+	TestShaderRegexDeclarations(pipeline.Get(), loadRules, regexDraw);
 	std::filesystem::remove(path);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -4365,7 +4425,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		green, 0x80ffff00, 0x8000ff00, 0x800000ff, 0x800000ff, blue, red, 0x80ffff00,
 		green, 0xff00ffff, 0xffffff00, red,
 		0, green, 0, red, 0, red, red, red, red, 0, 0, red, red, 0, red,
-		blue, green, 0xff00ffff, 0xff00ffff, green, 0, green, red, blue, red, red, red, red, red};
+		blue, green, 0xff00ffff, 0xff00ffff, green, 0, green, red, blue, red, red, red, red, red,
+		blue, blue, red, 0, red, 0, red, red};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);

@@ -27,7 +27,7 @@
 #include "Override.h"
 #include "Hunting.h"
 #include "ShaderRegex.h"
-#include "ShaderRegexMatch.h"
+#include "ShaderRegexAssembly.h"
 #include "cursor.h"
 #include "bounded_path_format.h"
 #include <chrono>
@@ -2971,7 +2971,7 @@ static bool parse_shader_regex_section_main(const std::wstring *section_id, Shad
     }
 
 	if (GetIniStringAndLog(section_id->c_str(), L"temps", NULL, &setting))
-		regex_group->temp_regs = vec_to_set(split_string(&setting, ' '));
+		regex_group->temp_regs = migoto::ParseShaderRegexTemps(setting);
 
 	regex_group->ini_section = *section_id;
 

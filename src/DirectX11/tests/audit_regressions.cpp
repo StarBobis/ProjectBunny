@@ -1640,6 +1640,13 @@ void test_f199_review()
     shader_regex_groups.at(L"ShaderRegexGrow").apply_regex_patterns(&replaced, &didMatch, &didPatch);
     require_batch(didMatch && didPatch && replaced == run + run + "\n" + run + " a",
         "retry with the PCRE2 output size, expand captures and newline, and only replace the first occurrence");
+    config.load("[ShaderRegexNames]\nshader_model=ps_5_0\ntemps=scratch\n[ShaderRegexNames.Pattern]\n^ret$\n"
+        "[ShaderRegexNames.Pattern.Replace]\n" R"(// \$scratch $$scratch ${scratch} \${scratch} $${scratch}\nret)" "\n", 0, true);
+    replaced = "ps_5_0\nret\n";
+    shader_regex_groups.at(L"ShaderRegexNames").apply_regex_patterns(&replaced, &didMatch, &didPatch);
+    require_batch(didMatch && didPatch && replaced ==
+        "ps_5_0\ndcl_temps 1\n// $scratch $scratch r0 ${scratch} ${scratch}\nret\n",
+        "escaped temporary references remain literal through DX11 register expansion and PCRE2 substitution");
     config.load("[ShaderRegexAuditSingle]\nshader_model=ps_5_0\n[ShaderRegexAuditSingle.Pattern]\nbefore\n"
         "[ShaderRegexAuditSingle.Pattern.Replace]\nafter\n",0,true);
     require_batch(shader_regex_groups.size()==1 && shader_regex_groups.begin()->second.patterns.size()==1,

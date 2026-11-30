@@ -4,7 +4,7 @@
 
 | 功能范围 | 当前已接入 | 待对齐 |
 | --- | --- | --- |
-| ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器 | 声明插入、临时寄存器、filter_index、DXIL 指令匹配 |
+| ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器 | 显式文件与正则命令联动、正则磁盘缓存、filter_index、DXIL 指令匹配 |
 | 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置 | 资源池运行时持久化、Preset 条件的解析和运行、其他二元运算含多个随机调用时的求值顺序 |
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
 | 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
@@ -49,6 +49,20 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-12-01 交接 · 第 48 轮
+
+基线 `55ce42e`。第 47 轮打包 DLL 遇到含 `temps` 或 `.InsertDeclarations` 的计算补丁会禁用组。独立 WARP 进程的 48 字节 UAV 抓取得到原来的三个顶点，预期写入的整数未出现。见 `build/r48-before.log`。
+
+两端现在编译同一份 `src/common/ShaderRegexAssembly.cpp`，共用名称解析与排序、临时寄存器引用展开、寄存器计数检查、声明位置查找和逐行去重。DX12 从命中的当前汇编读取 `dcl_temps`，只在成功替换后增加计数。没有计数声明时，在合法声明区末尾补上。`.InsertDeclarations` 也可独立配合 Pattern 使用，后续组能匹配或使用插入的声明。只有主节和声明子节时，沿用 DX11 的模型筛选和命令链接。F10 发布新的只读配置，旧命令列表仍保有录制时的管线。
+
+- DX11 的 F-296 验证无声明着色器、重复声明、较晚的 HS 阶段，以及四种带 Level9 兼容字节码的配置。F-297 实际在 WARP 执行 `0 → 1`、`1 → 2`、`4095 → 4096` 三种分配，像素均为 `(96, 159, 223, 255)`。F-199 补验反斜杠和双美元符号转义，命名引用经 PCRE2 后仍保留为字面量。见 `build/r48-F-296.log`、`build/r48-F-297.log`、`build/r48-F-199.log`。
+- DX12 在普通图形 PSO、设备管线流和管线库流三条路径分别读回 122 个像素。还用系统 `D3DDisassemble` 检查驱动已接受的 PS 字节码：两个不同名称按名称顺序分配，重复名称只占一个寄存器；从 4094 个开始时可读到 `r4094`、`r4095` 和 `dcl_temps 4096`；从 4095 个再申请两个时保留前一组的 `dcl_temps 4095`。另覆盖满额时只匹配、纯声明、顺序与去重、捕获重名和 F10 移除。DX12 全套通过 20/20，见 `build/r48-dx12-final.log`。
+- 独立进程加载 x64 Release TIMING 包，使用插入的 `x0[0]` 和两枚新分配的临时寄存器，经三次真实存储读回 48 字节，即三组 `(71, 72, 73, 74)`。移除规则按 F10 后恢复原顶点数据。Hunting HUD 和 VitePress 构建通过，三个 DLL 的 SHA-256 与构建目录逐一相符，`d3d12.dll` 为 `AC18FA91EB3043CB23AF1D41882FAC82E907E8B750440DFAABB3FC775CA14B27`。见 `build/r48-live.log`、`build/r48-hud.log`、`build/r48-docs.log`、`build/r48-hashes.log`。目标游戏和硬件显卡待验证。
+
+DX11 完整 CTest 在并行链接期间有一项达到既有 60 秒超时。链接结束后以原设置复跑，同一项用时 23.68 秒，全套 17/17 通过。上游仍为 `9c6b40d5`，检查报告新增提交数为 0。见 `build/r48-dx11-final.log`、`build/r48-dx11-verified.log`、`build/r48-upstream.log`。
+
+接下来核对显式 ShaderFixes 与 ShaderRegex 同时存在时的命令链接。DX11 在成功创建显式替换后把 `deferred_replacement_candidate` 设为 `false`，删除文件时恢复候选资格。DX12 的 `AppendShaderRegexForShaderLocked` 使用原始模型、哈希与正则命中缓存生成绘制计划，实际阶段字节码由 `DX12CreateShaderFixPipeline` 另行选择。应在同一游戏 PSO 上分别观察文件安装、文件内容与游戏相同、文件被驱动拒绝和移除后的实际像素与命令变量，并检查其他阶段的独立命中。`filter_index`、正则磁盘缓存、普通计算命令列表与 DXIL 继续跟踪。
 
 ## 2026-12-01 交接 · 第 47 轮
 

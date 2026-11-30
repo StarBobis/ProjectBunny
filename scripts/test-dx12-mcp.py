@@ -376,6 +376,20 @@ def run(client, target, work):
     call("reload")
     regex_rejected = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
     require(captured_bytes(regex_rejected, "after") == expected, regex_rejected)
+    # The existing CS already has live r-registers. Allocate two more and use an
+    # indexable temporary inserted by a separate matching group.
+    temp_config = (base_config + "\n[ShaderRegexADeclare]\nshader_model=cs_5_0\n"
+                   f"[ShaderRegexADeclare.Pattern]\n{store_rule}\n"
+                   "[ShaderRegexADeclare.InsertDeclarations]\ndcl_indexableTemp x0[1], 4\n"
+                   "[ShaderRegexBStore]\nshader_model=cs_5_0\ntemps=second first\n"
+                   f"[ShaderRegexBStore.Pattern]\n{store_rule}\n[ShaderRegexBStore.Pattern.Replace]\n"
+                   r"mov ${first}.xyzw, l(71, 72, 73, 74)\nmov $second.xyzw, ${first}.xyzw\n"
+                   r"mov x0[0].xyzw, $second.xyzw\n${args}, x0[0].xyzw" + "\n")
+    cfg.write_text(temp_config, encoding="utf-8")
+    call("reload")
+    allocated = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    temp_bytes = captured_bytes(allocated, "after")
+    require(temp_bytes == struct.pack("<4I", 71, 72, 73, 74) * 3, (allocated, temp_bytes.hex()))
     cfg.write_text(base_config, encoding="utf-8")
     call("reload")
     game = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
@@ -596,6 +610,7 @@ def run(client, target, work):
               "regex_second_reload": [line for line in second_result if line.startswith("$regex_")],
               "dispatch_before_bytes": surrounding["before_bytes"], "dispatch_after_bytes": surrounding["after_bytes"],
               "regex_store_u32": struct.unpack("<12I", patch_bytes), "regex_rejected_bytes": regex_rejected["after_bytes"],
+              "regex_temp_u32": struct.unpack("<12I", temp_bytes),
               "asm_fix_readback_bytes": assembled["after_bytes"],
               "shader_fix_readback_bytes": compiled["after_bytes"], "restored_shader_bytes": restored["after_bytes"],
               "driver_fallback_bytes": driver_fallback["after_bytes"], "repaired_shader_bytes": repaired["after_bytes"],

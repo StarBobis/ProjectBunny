@@ -1,14 +1,12 @@
 #include "ShaderRegex.h"
-#include "ShaderRegexMatch.h"
+#include "ShaderRegexAssembly.h"
 #include "ShaderRegexExclusions.h"
 #include "CommandList.h"
 #include "globals.h" // For ShaderOverride FIXME: This should be in a separate header
 #include "log.h"
 
 #include <algorithm>
-#include <charconv>
 #include <iterator>
-#include <string_view>
 
 ShaderRegexGroups shader_regex_groups;
 std::vector<ShaderRegexGroup*> shader_regex_group_index;
@@ -45,155 +43,14 @@ static bool get_shader_model(std::string *asm_text, std::string *shader_model)
 	return true;
 }
 
-static bool find_dcl_end(std::string *asm_text, size_t *dcl_end_pos)
+static_assert(migoto::ShaderRegexTempLimit == D3D11_COMMONSHADER_TEMP_REGISTER_COUNT);
+
+static void log_shader_regex_assembly(const char *format, ...)
 {
-	size_t anchor = std::string::npos;
-	bool level9_header = false;
-	char level9_stage = 0;
-	for (size_t pos = 0; pos < asm_text->size();) {
-		const size_t line_end = asm_text->find('\n', pos);
-		const size_t end = line_end == std::string::npos ? asm_text->size() : line_end;
-		std::string_view line(asm_text->data() + pos, end - pos);
-		const size_t raw_first = line.find_first_not_of(" \t\r");
-		if (anchor == std::string::npos && raw_first != std::string_view::npos) {
-			auto comment = line.substr(raw_first);
-			comment = comment.substr(0, comment.find_last_not_of(" \t\r") + 1);
-			if (comment == "// Level9 shader bytecode:") level9_header = true;
-		}
-		line = line.substr(0, line.find("//"));
-		const size_t first = line.find_first_not_of(" \t\r");
-		if (first != std::string_view::npos) {
-			line.remove_prefix(first);
-			line = line.substr(0, line.find_last_not_of(" \t\r") + 1);
-			if (anchor == std::string::npos) {
-				const bool compatibility_model = line == "vs_2_0" || line == "vs_2_x" ||
-					line == "ps_2_0" || line == "ps_2_x";
-				if (level9_header && first != 0 && (level9_stage || compatibility_model)) {
-					// Like the assembler, ignore the indented Level9 bytecode
-					// until its unindented DXBC model, never treating it as dcl_.
-					if (!level9_stage) level9_stage = line[0];
-				} else {
-					const bool model = line.size() == 6 &&
-						std::string_view("pvghdc").find(line[0]) != std::string_view::npos &&
-						line[1] == 's' && line[2] == '_' && line[4] == '_' &&
-						line[3] >= '4' && line[3] <= '5' && line[5] >= '0' && line[5] <= '9';
-					if (!model || line_end == std::string::npos || (level9_stage && line[0] != level9_stage))
-						break;
-					anchor = line_end;
-				}
-			} else if (line.substr(0, 4) == "dcl_") {
-				if (line_end == std::string::npos) {
-					anchor = std::string::npos;
-					break;
-				}
-				// Keep the last declaration, including later hull-shader phases.
-				anchor = line_end;
-			}
-		}
-		if (line_end == std::string::npos)
-			break;
-		pos = line_end + 1;
-	}
-
-	if (anchor != std::string::npos) {
-		*dcl_end_pos = anchor;
-		return true;
-	}
-	LogInfo("WARNING: Unable to locate end of shader declarations!\n");
-	return false;
-}
-
-static bool insert_declarations(std::string *asm_text, ShaderRegexDeclarations *declarations)
-{
-	ShaderRegexDeclarations::iterator i;
-	std::string insert_str;
-	size_t dcl_end;
-	bool patch = false;
-
-	if (!find_dcl_end(asm_text, &dcl_end))
-		return false;
-
-	for (i = declarations->begin(); i != declarations->end(); i++) {
-		insert_str = std::string("\n") + *i;
-
-		if (asm_text->find(insert_str + std::string("\n")) != std::string::npos)
-			continue;
-
-		asm_text->insert(dcl_end, insert_str);
-		dcl_end += insert_str.size();
-
-		patch = true;
-	}
-
-	return patch;
-}
-
-static bool find_dcl_temps(std::string *asm_text, size_t *dcl_temps_pos)
-{
-	// Could use regex for this as well, but given we only need to find a
-	// constant string it will be more efficient to just do this:
-	*dcl_temps_pos = asm_text->find("\ndcl_temps ", 0);
-
-	if (*dcl_temps_pos == std::string::npos)
-		return false;
-
-	return true;
-}
-
-static bool get_dcl_temps(std::string *asm_text, unsigned *tmp_regs)
-{
-	size_t dcl_temps;
-	*tmp_regs = 0;
-
-	if (!find_dcl_temps(asm_text, &dcl_temps))
-		return true;
-
-	size_t first = dcl_temps + 11;
-	size_t last = asm_text->find('\n', first);
-	if (last == std::string::npos)
-		last = asm_text->size();
-	while (first < last && ((*asm_text)[first] == ' ' || (*asm_text)[first] == '\t' || (*asm_text)[first] == '\r'))
-		first++;
-	while (last > first && ((*asm_text)[last - 1] == ' ' || (*asm_text)[last - 1] == '\t' || (*asm_text)[last - 1] == '\r'))
-		last--;
-
-	const auto parsed = std::from_chars(asm_text->data() + first, asm_text->data() + last, *tmp_regs);
-	if (first == last || parsed.ec != std::errc() || parsed.ptr != asm_text->data() + last ||
-		*tmp_regs > D3D11_COMMONSHADER_TEMP_REGISTER_COUNT) {
-		LogInfo("WARNING: Invalid dcl_temps count\n");
-		return false;
-	}
-	LogInfo("Found dcl_temps %u\n", *tmp_regs);
-	return true;
-}
-
-static bool update_dcl_temps(std::string *asm_text, size_t new_val)
-{
-	size_t dcl_temps, dcl_temps_end, dcl_end;
-	std::string insert_str;
-
-	if (new_val > D3D11_COMMONSHADER_TEMP_REGISTER_COUNT) {
-		LogInfo("WARNING: ShaderRegex temporary-register count exceeds the shader limit\n");
-		return false;
-	}
-
-	if (find_dcl_temps(asm_text, &dcl_temps)) {
-		dcl_temps += 11;
-		dcl_temps_end = asm_text->find("\n", dcl_temps);
-		LogInfo("Updating dcl_temps %Iu\n", new_val);
-		asm_text->replace(dcl_temps, dcl_temps_end - dcl_temps, std::to_string(new_val));
-		return true;
-	}
-
-	if (!find_dcl_end(asm_text, &dcl_end))
-		return false;
-
-	insert_str = std::string("\ndcl_temps ") + std::to_string(new_val);
-	LogInfo("Inserting dcl_temps %Iu\n", new_val);
-	asm_text->insert(dcl_end, insert_str);
-	dcl_end += insert_str.size();
-
-	return true;
+	va_list args;
+	va_start(args, format);
+	vLogInfo(format, args);
+	va_end(args);
 }
 
 ShaderRegexPattern::ShaderRegexPattern() :
@@ -256,46 +113,9 @@ bool ShaderRegexPattern::matches(std::string *asm_text)
 	return rc >= 0;
 }
 
-static void replacement_search_and_replace(std::string &str, std::string *search, std::string *replace)
-{
-	size_t pos;
-
-	for (pos = str.find(*search); pos != std::string::npos; pos = str.find(*search, pos + 1)) {
-		if (pos > 0 && (str[pos-1] == '$' || str[pos-1] == '\\'))
-			continue;
-
-		str.replace(pos, search->length(), *replace);
-	}
-}
-
-static void substitute_temp_regs(std::string &replacement, ShaderRegexTemps *temp_regs, unsigned dcl_temps)
-{
-	ShaderRegexTemps::iterator i;
-	unsigned tmp_reg = dcl_temps;
-	std::string search_str, repl_str;
-
-	for (i = temp_regs->begin(); i != temp_regs->end(); i++, tmp_reg++) {
-		repl_str = std::string("r") + std::to_string(tmp_reg);
-
-		search_str = std::string("$") + *i;
-		replacement_search_and_replace(replacement, &search_str, &repl_str);
-
-		search_str = std::string("${") + *i + std::string("}");
-		replacement_search_and_replace(replacement, &search_str, &repl_str);
-	}
-}
-
 bool ShaderRegexPattern::patch(std::string *asm_text, ShaderRegexTemps *temp_regs, unsigned dcl_temps)
 {
-	if (!temp_regs->empty() && (dcl_temps > D3D11_COMMONSHADER_TEMP_REGISTER_COUNT ||
-		temp_regs->size() > D3D11_COMMONSHADER_TEMP_REGISTER_COUNT - dcl_temps)) {
-		LogInfo("WARNING: ShaderRegex temporary-register allocation exceeds the shader limit\n");
-		return false;
-	}
-
-	std::string replace_copy = replace;
-	substitute_temp_regs(replace_copy, temp_regs, dcl_temps);
-	const int rc = migoto::ReplaceShaderRegex(regex, *asm_text, replace_copy);
+	const int rc = migoto::ReplaceShaderRegexWithTemps(regex, *asm_text, replace, *temp_regs, dcl_temps, log_shader_regex_assembly);
 	if (rc < 0)
 		log_pcre2_error_nonl(rc, "  WARNING: regex replace error");
 	return rc > 0;
@@ -313,7 +133,7 @@ void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, 
 	*match = true;
 	*patch = false;
 
-	if (!temp_regs.empty() && !get_dcl_temps(asm_text, &dcl_temps)) {
+	if (!temp_regs.empty() && !migoto::ReadShaderRegexTempCount(*asm_text, dcl_temps, log_shader_regex_assembly)) {
 		*match = false;
 		return;
 	}
@@ -332,15 +152,7 @@ void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, 
 		}
 	}
 
-	// Only update dcl_temps if we are patching:
-	if (*patch && !temp_regs.empty())
-		*patch = update_dcl_temps(asm_text, dcl_temps + temp_regs.size());
-
-	// But we can update declarations even if we aren't doing a regex
-	// replace in some cases, so long as the patterns all matched (e.g.
-	// globally disable the driver stereo cb):
-	if (!declarations.empty())
-		*patch = insert_declarations(asm_text, &declarations) || *patch;
+	*patch = migoto::FinishShaderRegexGroup(*asm_text, dcl_temps, temp_regs.size(), declarations, *patch, log_shader_regex_assembly);
 }
 
 bool ShaderRegexGroup::add_excluded_hash(const std::wstring& value)

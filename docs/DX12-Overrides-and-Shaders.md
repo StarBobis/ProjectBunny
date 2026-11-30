@@ -438,12 +438,12 @@ run = CommandListPixel
 
 精确的 `.Pattern` 子节使用与 DX11 相同的 PCRE2 编译和匹配规则。模型和排除哈希先筛选候选项，运行时在锁外反汇编，按着色器哈希缓存命中和未命中，F10 后重新匹配。在同一阶段，各组按组名顺序处理同一份汇编。`.Pattern.Replace` 替换首个命中，后续组读到改写后的指令。所有组处理完后组装一次，显式 ShaderFixes 优先决定实际字节码。具体 INI 示例见[着色器覆盖与模型筛选](../usage/dx12/shaders.md)。
 
-### 7.2 待对齐的功能
+### 7.2 寄存器、声明与过滤索引
 
 | DX11 语义 | DX12 状态 |
 | --- | --- |
-| `.InsertDeclarations` | 含此子节的组会禁用并给出配置警告。 |
-| `temps` | 会检查与命名捕获的冲突。自动分配与修改寄存器声明待实现。 |
+| `.InsertDeclarations` | Pattern 命中后按原顺序插入声明，完全相同的行保留一份。 |
+| `temps` | 检查与命名捕获的冲突。替换成功后按名称顺序分配临时寄存器，并更新或插入 `dcl_temps`。 |
 | `filter_index` | 待实现。 |
 
 ---
@@ -578,8 +578,9 @@ ps = draw_ps.hlsl
 | `_replace.txt` / HLSL 文本替换 | 支持 | 在配置的着色器目录中加载，使用 F10 重载。 |
 | `[ShaderRegex] .Pattern` | 支持 DXBC 图形着色器 | 检查原始指令，按命中结果触发绘制命令。 |
 | `[ShaderRegex] .Pattern.Replace` | DXBC 图形与计算着色器 | PCRE2 首次替换、捕获引用、换行、空替换与 F10 重载。 |
-| `[ShaderRegex] .InsertDeclarations` | 待实现 | 整组禁用。 |
-| `[ShaderRegex] temps`、`filter_index` | 部分解析 | 检查捕获命名冲突，寄存器分配和过滤索引待实现。 |
+| `[ShaderRegex] .InsertDeclarations` | 支持 DXBC | 命中 Pattern 后插入声明。 |
+| `[ShaderRegex] temps` | 支持 DXBC | 申请命名临时寄存器，检查总数上限 4096。 |
+| `[ShaderRegex] filter_index` | 待实现 | |
 | `[CustomShader]` 只给 `vs` 或只给 `ps` | 不支持 | 阶段不全会导致 `EnsurePipeline` 返回 `nullptr`。 |
 | `[CustomShader]` 的 `cs =` | 解析但未接入 | 图形 PSO 路径只用 VS/PS。 |
 | `[CustomShader]` 的 `depth` / `stencil` / 采样器 / `blend1`… | 只记录不生效 | 见 8.4。 |

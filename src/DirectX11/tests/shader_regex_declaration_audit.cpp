@@ -1,8 +1,7 @@
 #include "slot_range_test_support.h"
 #include "ShaderRegex.h"
+#include "ShaderRegexAssembly.h"
 #include "D3D_Shaders/stdafx.h"
-
-bool probe_dx11_shader_regex_declaration_anchor(std::string*, size_t*);
 
 namespace {
 using namespace dx11_slot_test;
@@ -62,8 +61,8 @@ void test_shader_regex_level9_declarations()
         const auto roundtrip = assembler(&roundtrip_text,binary);
         require_batch(roundtrip == binary, "F296v2: unchanged Level9 production assembly round-trips every byte");
         require_native_level9_shader(device,roundtrip,vertex);
-        size_t anchor = std::string::npos;
-        const bool located = probe_dx11_shader_regex_declaration_anchor(&original,&anchor);
+        const auto anchor = migoto::FindShaderDeclarationEnd(original);
+        const bool located = anchor != std::string::npos;
         std::fprintf(stderr,"F296v2 %s production locator: found=%d anchor=%zu\n",profile,located,anchor);
         all_paths &= located;
 
@@ -100,8 +99,7 @@ void test_shader_regex_level9_declarations()
         const auto last = text.find("dcl_hs_fork_phase_instance_count 1");
         const auto expected = last == std::string::npos ? text.find("dcl_temps 1") + std::strlen("dcl_temps 1") :
             last + std::strlen("dcl_hs_fork_phase_instance_count 1");
-        size_t anchor = std::string::npos;
-        require_batch(probe_dx11_shader_regex_declaration_anchor(&text,&anchor) && anchor == expected && text == control,
+        require_batch(migoto::FindShaderDeclarationEnd(text) == expected && text == control,
             "F296v2: ordinary indentation and last-declaration policy across later HS phases remain unchanged");
     }
 }
@@ -189,8 +187,7 @@ void test_dx11_shader_regex_declaration_regression()
         ShaderRegexGroup failure;
         failure.declarations.push_back("dcl_temps 2");
         std::string text = invalid;
-        size_t anchor = std::string::npos;
-        require_batch(!probe_dx11_shader_regex_declaration_anchor(&text,&anchor) && anchor == std::string::npos && text == invalid,
+        require_batch(migoto::FindShaderDeclarationEnd(text) == std::string::npos && text == invalid,
             "F296v2: malformed compatibility/missing-main text is rejected by the actual locator without mutation");
         failure.apply_regex_patterns(&text, &match, &patch);
         require_batch(match && !patch && text == invalid,

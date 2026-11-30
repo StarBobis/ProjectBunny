@@ -14,7 +14,8 @@
 | ShaderRegex 无 Pattern 的模型筛选 | 可用 |
 | ShaderRegex PCRE2 Pattern 指令匹配 | DXBC SM4／SM5 可用，支持 F10 重载 |
 | ShaderRegex Pattern.Replace | DXBC 图形与计算着色器可用，支持捕获引用和 F10 重载 |
-| ShaderRegex InsertDeclarations、临时寄存器分配与 DXIL 指令匹配 | 待实现 |
+| ShaderRegex InsertDeclarations 与 temps | DXBC SM4／SM5 支持逐行插入声明和分配临时寄存器 |
+| ShaderRegex DXIL 指令匹配 | 待实现 |
 | Pool、Region、动态槽与槽范围 | 不支持 DX11 扩展语法 |
 | `@/#/->`、资源 getter、dHash | 不支持 DX11 表达式接口 |
 | 一元数学函数、二进制字面量、幂、float32 位模式比较、位运算、位移 | 可用，见[表达式](./expressions) |

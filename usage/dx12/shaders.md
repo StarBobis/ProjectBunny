@@ -52,7 +52,27 @@ mov ${dst}, l(0, 0, 1.000000, 1.000000)
 
 每组替换第一处匹配。替换文本支持 `$1`、`${名称}` 和 `\n`；要删除匹配内容，保留空的 `.Pattern.Replace` 节。有效的显式 ShaderFixes 文件优先决定该阶段执行的字节码，移除文件后按 F10 可重新启用正则替换。替换结果按配置代际缓存在内存中。
 
-`.PatternA`、`.PatternB`、`.InsertDeclarations` 和带 `temps` 的替换组会产生配置警告并禁用整组。DXIL 指令匹配、普通计算派发的命令列表以及 `filter_index` 仍待对齐。
+### 临时寄存器与声明
+
+需要中间结果时，在主节用 `temps` 写入以空格分隔的名称。DX12 从当前 `dcl_temps` 之后按名称顺序分配，每个不同的名称占一个寄存器。下面的规则通过暂存寄存器写入蓝色，并保留游戏着色器原有的寄存器编号。
+
+```ini
+[ShaderRegexScratch]
+shader_model = ps_5_0
+temps = scratch
+
+[ShaderRegexScratch.Pattern]
+^[ \t]*mov\s+(?<dst>o0\.xyzw),\s*v\d+\.xyzw
+
+[ShaderRegexScratch.Pattern.Replace]
+mov ${scratch}.xyzw, l(0, 0, 1.000000, 1.000000)\nmov ${dst}, ${scratch}.xyzw
+```
+
+替换成功后，运行时更新 `dcl_temps`，缺少时会补上。申请后总数超过 4096 时，这个组跳过替换和命令，前面组的结果保留。临时寄存器名与 Pattern 命名捕获重名会禁用整组。
+
+要添加其他汇编声明，可在对应组下添加 `.InsertDeclarations`。每行写一条，例如在尚未使用 `x0` 的着色器中添加 `dcl_indexableTemp x0[1], 4`。Pattern 命中后，声明按书写顺序插到现有声明之后，已有的相同行会跳过。组可以只有 Pattern 和声明。省略 Pattern 时只执行模型和哈希筛选的命令。
+
+每组接受一个名为 `.Pattern` 的模式。DXIL 指令匹配、普通计算派发的命令列表和 `filter_index` 仍待对齐。
 
 ## 导出与文件
 

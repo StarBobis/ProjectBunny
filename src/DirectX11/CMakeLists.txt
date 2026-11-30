@@ -90,6 +90,7 @@ add_library(DirectX11 SHARED
     ${CMAKE_SOURCE_DIR}/src/common/FrameRate.cpp
     ${CMAKE_SOURCE_DIR}/src/common/util.cpp
     ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexMatch.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexAssembly.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/Assembler.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/SignatureParser.cpp
     ${CMAKE_SOURCE_DIR}/src/HLSLDecompiler/DecompileHLSL.cpp
@@ -219,10 +220,6 @@ if(BUILD_TESTING)
             COMPILE_OPTIONS "/GL-;/fsanitize=address;/Zi"
             COMPILE_DEFINITIONS "_DISABLE_VECTOR_ANNOTATION;_DISABLE_STRING_ANNOTATION")
     endif()
-    list(FILTER DX11_REGRESSION_SOURCES EXCLUDE REGEX "(^|/)ShaderRegex\\.cpp$")
-    list(APPEND DX11_REGRESSION_SOURCES tests/shader_regex_audit_regression.cpp)
-    set_source_files_properties(tests/shader_regex_audit_regression.cpp PROPERTIES
-        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ShaderRegex.cpp")
     list(FILTER DX11_REGRESSION_SOURCES EXCLUDE REGEX "(^|/)HackerDevice\\.cpp$")
     list(APPEND DX11_REGRESSION_SOURCES tests/hacker_device_audit_regression.cpp)
     set_source_files_properties(tests/hacker_device_audit_regression.cpp PROPERTIES

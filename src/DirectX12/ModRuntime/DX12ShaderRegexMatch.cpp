@@ -3,10 +3,22 @@
 #include "DX12ShaderFixFiles.h"
 
 namespace {
+static_assert(migoto::ShaderRegexTempLimit == D3D12_COMMONSHADER_TEMP_REGISTER_COUNT);
+
+void LogAssembly([[maybe_unused]] const char *format, ...)
+{
+#if DX12_TIMING_BUILD
+	va_list args;
+	va_start(args, format);
+	DX12DiagLog::FieldsV("DX12ShaderRegex", format, args, false);
+	va_end(args);
+#endif
+}
+
 using Pattern = std::shared_ptr<const migoto::ShaderRegexCode>;
 struct ShaderRule {
 	Pattern pattern;
-	std::shared_ptr<const std::string> replacement;
+	std::shared_ptr<const Bunny::ShaderRegexEdits> edits;
 };
 
 struct ShaderMatches {
@@ -33,10 +45,38 @@ void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &mode
 	ShaderMatchWork shader{stage, hash};
 	for (const auto &[name, group] : gShaderRegexes) {
 		if (group.pattern && !group.excludedHashes.contains(hash) && ShaderModelMatchesRegex(group, model))
-			shader.rules.push_back({group.pattern, group.replacement});
+			shader.rules.push_back({group.pattern, group.edits});
 	}
 	if (!shader.rules.empty())
 		work.push_back(std::move(shader));
+}
+
+bool ApplyRule(const ShaderRule &rule, std::string_view original, std::optional<std::string> &edited,
+	bool &patched, const ShaderMatchWork &shader)
+{
+	const std::string_view current = edited ? std::string_view(*edited) : original;
+	const auto *edit = rule.edits.get();
+	unsigned count = 0;
+	if (edit && !edit->temps.empty() && !migoto::ReadShaderRegexTempCount(current, count, LogAssembly))
+		return false;
+	const bool replace = edit && edit->replacement.has_value();
+	if (!replace && migoto::MatchShaderRegex(rule.pattern.get(), current) < 0)
+		return false;
+	if (!edit || !edit->ChangesBytecode())
+		return true;
+	if (!edited)
+		edited.emplace(original);
+	if (replace) {
+		const int rc = migoto::ReplaceShaderRegexWithTemps(rule.pattern.get(), *edited, *edit->replacement,
+			edit->temps, count, LogAssembly);
+		if (rc <= 0) {
+			if (rc < 0)
+				DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,substitute=%d", shader.stage, shader.hash, rc);
+			return false;
+		}
+	}
+	patched |= migoto::FinishShaderRegexGroup(*edited, count, edit->temps.size(), edit->declarations, replace, LogAssembly);
+	return true;
 }
 
 void MatchInstructions(ShaderMatchWork &shader)
@@ -58,27 +98,16 @@ void MatchInstructions(ShaderMatchWork &shader)
 		}
 	}
 	const std::string_view original(reinterpret_cast<const char *>(assembly.data()), assembly.size());
-	std::string edited;
+	std::optional<std::string> edited;
 	bool patched = false;
 	for (const auto &rule : shader.rules) {
-		if (rule.replacement) {
-			if (!patched)
-				edited.assign(original);
-			const int rc = migoto::ReplaceShaderRegex(rule.pattern.get(), edited, *rule.replacement);
-			if (rc <= 0) {
-				if (rc < 0)
-					DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,substitute=%d", shader.stage, shader.hash, rc);
-				continue;
-			}
-			patched = true;
-		} else if (migoto::MatchShaderRegex(rule.pattern.get(), patched ? std::string_view(edited) : original) < 0)
-			continue;
-		shader.result.groups.push_back(rule.pattern.get());
+		if (ApplyRule(rule, original, edited, patched, shader))
+			shader.result.groups.push_back(rule.pattern.get());
 	}
 
-	if (!patched || edited == original)
+	if (!patched || *edited == original)
 		return;
-	std::vector<char> source(edited.begin(), edited.end());
+	std::vector<char> source(edited->begin(), edited->end());
 	std::vector<byte_t> bytecode;
 	std::vector<AssemblerParseError> errors;
 	try {
@@ -105,7 +134,7 @@ bool DX12ResetShaderRegexMatchesLocked()
 	hasPatterns = std::any_of(gShaderRegexes.begin(), gShaderRegexes.end(),
 		[](const auto &entry) { return bool(entry.second.pattern); });
 	hasPatches = std::any_of(gShaderRegexes.begin(), gShaderRegexes.end(),
-		[](const auto &entry) { return bool(entry.second.replacement); });
+		[](const auto &entry) { return entry.second.edits && entry.second.edits->ChangesBytecode(); });
 	return hasPatches;
 }
 

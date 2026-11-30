@@ -180,6 +180,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12ShaderFixPipeline.cpp
     ModRuntime/DX12ShaderRegexMatch.cpp
     ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexMatch.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexAssembly.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/Assembler.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/SignatureParser.cpp
 
