@@ -7,6 +7,7 @@
 #include "../Core/Diag/DX12Diag.h"
 
 #include "../../common/MigotoCommandVmUtils.hpp"
+#include "../../common/EffectiveDpi.h"
 
 // Frame-boundary breadcrumb DX12MarkStage is declared in Core/Diag/DX12Diag.h
 // (TIMING: real store; RELEASE: inline no-op).
@@ -33,8 +34,13 @@ public:
 		double cursorShowing = 0.0;
 		double cursorHotspotX = 0.0;
 		double cursorHotspotY = 0.0;
-		double effectiveDpi = 96.0;
 	};
+
+	static unsigned ReadEffectiveDpi()
+	{
+		const auto dpi = sampledDpi.load(std::memory_order_relaxed);
+		return dpi ? dpi : migoto::EffectiveDpiApi::System().Read(nullptr);
+	}
 
 	static void UpdateForSwapChain(IDXGISwapChain *swapChain)
 	{
@@ -47,7 +53,9 @@ public:
 			return;
 		DX12MarkStage("frame_var_collect");
 		FrameSnapshot frame;
-		CollectFrameSnapshot(swapChain, &frame);
+		const bool available = CollectFrameSnapshot(swapChain, &frame);
+		sampledDpi.store(available ? migoto::EffectiveDpiApi::System().Read(frame.hwnd) : 0,
+			std::memory_order_relaxed);
 		DX12MarkStage("frame_var_apply");
 		ApplyGlobals(frame);
 	}
@@ -86,7 +94,6 @@ public:
 			frame->rtHeight = frame->resHeight;
 
 		CollectCursor(frame);
-		frame->effectiveDpi = ResolveEffectiveDpi(frame->hwnd);
 		return true;
 	}
 
@@ -111,7 +118,6 @@ public:
 		MigotoCommandVmUtils::SetGlobalIfChanged(L"cursor_visible", frame.cursorShowing);
 		MigotoCommandVmUtils::SetGlobalIfChanged(L"cursor_hotspot_x", frame.cursorHotspotX);
 		MigotoCommandVmUtils::SetGlobalIfChanged(L"cursor_hotspot_y", frame.cursorHotspotY);
-		MigotoCommandVmUtils::SetGlobalIfChanged(L"effective_dpi", frame.effectiveDpi);
 		MigotoCommandVmUtils::SetGlobalIfChanged(L"sli", 0.0);
 		MigotoCommandVmUtils::SetGlobalIfChanged(L"stereo_active", 0.0);
 		MigotoCommandVmUtils::SetGlobalIfChanged(L"stereo_available", 0.0);
@@ -256,46 +262,6 @@ public:
 		return 0.0;
 	}
 
-	static double ResolveEffectiveDpi(HWND hwnd)
-	{
-		typedef UINT(WINAPI *GetDpiForWindowFn)(HWND);
-		static GetDpiForWindowFn getDpiForWindow = LoadGetDpiForWindow();
-
-		UINT dpi = 0;
-		if (getDpiForWindow && hwnd)
-			dpi = getDpiForWindow(hwnd);
-		if (dpi < 96)
-			dpi = ResolveDeviceDpi(hwnd);
-		return dpi >= 96 ? static_cast<double>(dpi) : 96.0;
-	}
-
-	static UINT(WINAPI *LoadGetDpiForWindow())(HWND)
-	{
-		HMODULE user32 = GetModuleHandleW(L"user32.dll");
-		if (!user32)
-			user32 = LoadLibraryW(L"user32.dll");
-		return user32 ?
-			reinterpret_cast<UINT(WINAPI *)(HWND)>(GetProcAddress(user32, "GetDpiForWindow")) :
-			nullptr;
-	}
-
-	static UINT ResolveDeviceDpi(HWND hwnd)
-	{
-		HWND dcWindow = hwnd;
-		HDC dc = GetDC(dcWindow);
-		if (!dc)
-		{
-			dcWindow = nullptr;
-			dc = GetDC(nullptr);
-		}
-		if (!dc)
-			return 96;
-
-		const int dpi = GetDeviceCaps(dc, LOGPIXELSX);
-		ReleaseDC(dcWindow, dc);
-		return dpi >= 96 ? static_cast<UINT>(dpi) : 96;
-	}
-
 	static double PositiveDimension(UINT value)
 	{
 		return value > 0 ? static_cast<double>(value) : 0.0;
@@ -310,6 +276,8 @@ public:
 	{
 		return value < 0.0 ? -value : value;
 	}
+private:
+	inline static std::atomic<unsigned> sampledDpi{0};
 };
 
 

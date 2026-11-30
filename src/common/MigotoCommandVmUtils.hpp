@@ -39,6 +39,7 @@ public:
 	struct RuntimeDiagnostics {
 		unsigned (*huntingMode)();
 		bool (*frameAnalysis)();
+		unsigned (*effectiveDpi)();
 	};
 	inline static std::atomic<const RuntimeDiagnostics *> runtimeDiagnostics{nullptr};
 
@@ -1019,6 +1020,11 @@ public:
 				return *context.huntingMode;
 			const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
 			return read ? read->huntingMode() : 0;
+		}
+		if (normalized == L"effective_dpi") {
+			MarkFrameVariableReferenced(normalized, context.initializing);
+			const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);
+			return read ? read->effectiveDpi() : 96;
 		}
 		if (normalized == L"frame_analysis") {
 			const auto *read = runtimeDiagnostics.load(std::memory_order_acquire);

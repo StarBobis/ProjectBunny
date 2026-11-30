@@ -2433,14 +2433,16 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 		Check(chain->Present(0, 0));
 	}, [&](const wchar_t *name) { return vm.Evaluate(name); }, Require);
 	port.state.Gamepad.wButtons = 0;
-	std::ofstream(root) << "[Constants]\nglobal $hits=0\nglobal $blocked=0\nglobal $first_size=0\n"
-		"[KeyGeometry]\nkey=XB2_A\ncondition=res_width>0 && res_height>0\n$first_size=1\n"
+	std::ofstream(root) << "[Constants]\nglobal $hits=0\nglobal $blocked=0\nglobal $first_size=0\nglobal $initial_dpi=0\n$initial_dpi=effective_dpi\n"
+		"[KeyGeometry]\nkey=XB2_A\ncondition=res_width>0 && res_height>0 && effective_dpi==$initial_dpi\n$first_size=1\n"
 		"[KeyLogical]\nkey=XB2_A\ncondition=1 || $hits > 0\nrun=CommandListLogical\n"
 		"[CommandListLogical]\n$hits=$hits+1\n"
 		"[KeyBlocked]\nkey=XB2_A\ncondition=0 && random(1)\n$blocked=1\n";
 	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial, Source::Read),
 		"load logical key conditions on the WARP swap chain");
 	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
+	const auto dpi = migoto::EffectiveDpiApi::System().Read(nullptr);
+	Require(vm.Evaluate(L"$initial_dpi") == dpi, "Constants can read effective DPI before the key callback");
 	const auto before = GetExpressionRandomSampleCount();
 	Check(chain->Present(0, DXGI_PRESENT_TEST));
 	Require(vm.Evaluate(L"$hits") == 0 && GetExpressionRandomSampleCount() == before, "test Present skips key evaluation");
@@ -2567,6 +2569,55 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr), "uninstall test cycle reader and bindings");
 	std::filesystem::remove(root);
 	std::filesystem::remove(dir);
+}
+
+namespace DpiProbe {
+	DPI_AWARENESS_CONTEXT context, expectedContext;
+	HMONITOR expectedMonitor;
+	UINT reported;
+	HRESULT result;
+	unsigned switches;
+
+	DPI_AWARENESS_CONTEXT WINAPI SwitchContext(DPI_AWARENESS_CONTEXT next)
+	{
+		++switches;
+		return std::exchange(context, next);
+	}
+
+	HRESULT WINAPI ReadMonitor(HMONITOR monitor, MONITOR_DPI_TYPE type, UINT *x, UINT *y)
+	{
+		Require(context == expectedContext && monitor == expectedMonitor &&
+			type == MDT_EFFECTIVE_DPI, "read effective DPI in the per-monitor thread context");
+		*x = *y = reported;
+		return result;
+	}
+
+	void Test()
+	{
+		switches = 0;
+		context = DPI_AWARENESS_CONTEXT_UNAWARE;
+		expectedContext = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE;
+		expectedMonitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+		migoto::EffectiveDpiApi api{ReadMonitor, nullptr, SwitchContext};
+		reported = 144;
+		result = S_OK;
+		Require(api.Read(nullptr) == 144 && context == DPI_AWARENESS_CONTEXT_UNAWARE && switches == 2,
+			"150% primary display scaling and caller awareness restoration");
+		const HWND window = GetDesktopWindow();
+		expectedMonitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+		reported = 72;
+		Require(api.Read(window) == 96, "clamp an implausible monitor result");
+		reported = 192;
+		result = E_FAIL;
+		Require(api.Read(window) == 96 && context == DPI_AWARENESS_CONTEXT_UNAWARE && switches == 6,
+			"failed query restores caller awareness and uses 100% scaling");
+		api.threadContext = nullptr;
+		expectedContext = context;
+		result = S_OK;
+		Require(api.Read(window) == 192 && switches == 6, "older Windows uses the calling process awareness");
+		api.monitorDpi = nullptr;
+		Require(api.Read(nullptr) == 96 && switches == 6, "missing monitor API leaves thread awareness untouched");
+	}
 }
 
 void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device)
@@ -5292,6 +5343,7 @@ int main(int argc, char **argv)
 		TestGraphicsConstants();
 		TestExpressionNumbers();
 		TestUnaryMath();
+		DpiProbe::Test();
 		TestFrameTiming();
 		TestRandomExpression();
 		TestLatencyCaches(device.Get());

@@ -1,5 +1,6 @@
 #include "CommandList.h"
 #include "ExpressionFunctions.h"
+#include "EffectiveDpi.h"
 #include "tests/IniLogicalCases.h"
 #include "tests/IniFileConditionCases.h"
 #include "tests/IniKeyConditionCases.h"
@@ -42,6 +43,9 @@ static void test_logical_short_circuit(const std::wstring &ini_namespace, Comman
         expression.optimise(gpu.device);
         return expression.evaluate(&gpu.state);
     };
+
+    require_ini_expression(evaluate(L"effective_dpi") == migoto::EffectiveDpiApi::System().Read(G->hWnd),
+        "the runtime operand uses the effective DPI of the game monitor");
 
     const auto old_mode = Profiling::mode.exchange(Profiling::Mode::SUMMARY);
     const auto old_optimization = G->mod_runtime_optimizations.exchange(true);

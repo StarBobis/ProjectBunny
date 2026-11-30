@@ -19,7 +19,7 @@
 | `cursor_x/cursor_y` | 归一化位置 |
 | `cursor_showing/cursor_visible` | 光标显示状态 |
 | `cursor_hotspot_x/cursor_hotspot_y` | 光标热点 |
-| `effective_dpi` | 有效 DPI |
+| `effective_dpi` | 游戏窗口所在显示器的有效 DPI。100% 缩放为 96，150% 为 144。首次取得窗口前读取主显示器，查询失败时取 96 |
 | `frame_analysis` | 帧分析会话开启时为 1，关闭时为 0 |
 | `hunting` | 定位开启时为 1，正常关闭时为 2。切换热键生效后立刻更新 |
 

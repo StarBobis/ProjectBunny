@@ -1356,7 +1356,8 @@ bool DX12ModRuntimeLoad(
 	UINT64 loadedGeneration = 0;
 	
 	using Vm = MigotoCommandVmUtils;
-	static constexpr Vm::RuntimeDiagnostics diagnostics{DX12HuntGetMode, DX12FrameAnalysisState::IsActive};
+	static constexpr Vm::RuntimeDiagnostics diagnostics{DX12HuntGetMode, DX12FrameAnalysisState::IsActive,
+		DX12VmFrameVariablesUtils::ReadEffectiveDpi};
 	Vm::runtimeDiagnostics.store(&diagnostics, std::memory_order_release);
 	const bool wipe = reason == DX12ModLoadReason::WipeUserConfig;
 	const bool runConstants = DX12StageGates::Enabled(DX12StageGates::Gate::ModConstants);

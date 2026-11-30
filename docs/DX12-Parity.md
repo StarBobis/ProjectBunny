@@ -50,6 +50,18 @@
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
 
+## 2026-11-30 交接 · 第 32 轮
+
+以 `5e71b95` 为基线对齐 `effective_dpi`。DX11 和 DX12 共用 `src/common/EffectiveDpi.h`。两端都取窗口所在显示器的有效 DPI，有系统接口时临时切换线程的 DPI 感知上下文，查询结束后恢复。DX12 的 Constants 首次求值可以读取主显示器，实际 Present 采样后供按键和命令列表读取。用法见[运行时参数](../usage/dx12/runtime-values.md)。
+
+本轮上游仍为 `9c6b40d5`，新增提交为 0。回归包含 DX11 的实际表达式、DX12 的 Constants 与 WARP 交换链按键回调。监视器接口替身负责重现 150% 与 200% 缩放、低值、查询失败及系统接口缺失。本机枚举到一台 96 DPI 显示器，跨不同缩放显示器移动游戏窗口仍待实机验证。
+
+DX11、DX12 最终完整 CTest 均为 17/17。DX11 上游主回归早先数次触及 60 秒时限，复制同一测试程序、DLL 和图像夹具到独立目录后，以 `--fixture-isolated` 跑完用时 135.79 秒。最终原样复跑 CTest 时，该项用时 31.41 秒。两端结果见 `build/r32-dpi-final-dx11-ctest.log` 和 `build/r32-dpi-dx12-ctest.log`。
+
+VitePress 和 x64 Release TIMING 打包通过。包内三个 DLL 的 SHA-256 均与对应构建输出一致，包内 `d3d12.dll` 在启用调试层的 WARP 进程通过 Hunting HUD 检查。记录见 `build/r32-dpi-docs.log`、`build/r32-dpi-package.log` 和 `build/r32-dpi-package-hud.log`。
+
+下一项从 `HackerDXGI.cpp` 的 pre/post Present 独立回调接手。DX12 的 `DX12ModPreparePresentReplacement` 目前在帧内首个绘制记录命令，主交换链在 Present 前合成元素。需要核对无绘制帧、嵌套 abort、测试 Present 以及包含 GPU 命令的混合列表。
+
 ## 2026-11-30 · PR #11 集成
 
 基于主线 `36c9f36` 审核 [PR #11](https://github.com/StarBobis/ProjectBunny/pull/11) 的 `58825dd`。直接绘制替换、独立计算着色器和 MCP 诊断的用户入口见 [DX12 命令列表](../usage/dx12/command-lists.md) 和 [MCP](../usage/dx12/mcp.md)。合并保留第 31 轮的 Constants 初始化与新配置的执行开关。
