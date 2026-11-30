@@ -7,7 +7,7 @@
 | ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器，驱动拒绝显式文件时可回退到当前正则补丁，绘制命令按各阶段实际绑定的文件来源链接，命令列表可读取六阶段的 `filter_index`，DXBC 正则结果可跨进程复用 | DXIL 指令匹配 |
 | 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置 | 资源池运行时持久化、Preset 条件的解析和运行、其他二元运算含多个随机调用时的求值顺序 |
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算资源命令及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
-| 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮和普通 CS 的直接派发类型和线程组数，普通 CS 哈希和正则命令的 pre/post、skip 与 abort，当前 CS 上的显式派发及原始组数重放 | 普通计算覆盖中的资源改绑和 CustomShader 调用、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
+| 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮和普通 CS 的直接派发类型和线程组数，普通 CS 哈希和正则命令的 pre/post、skip 与 abort，当前 CS 上的显式派发及原始组数重放，普通计算覆盖调用有独立 CS 和 Mod 资源的 CustomShader | 游戏 CS 的逐条资源改绑、继承游戏绑定的 CustomShader、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
 | 资源与匹配 | 基本文件资源、别名、固定槽捕获、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
 | 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、用 DX11 汇编器替换 DXBC 指令并保留或重建签名、在驱动拒绝替换时按游戏 PSO 保留上次可用的阶段组合、通过 `override_directory` 同时选择替换、F9 和 MCP 的着色器目录、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、直接计算派发命令中的组数表达式、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留 | ShaderFixes 的 DXIL 汇编、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
 | 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
@@ -49,6 +49,21 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-12-01 交接 · 第 55 轮
+
+基线 `7a87925`。普通 CS 哈希段、计算 ShaderRegex 及它们调用的命名列表可以运行带独立 CS 的 CustomShader。对照 DX11 `RunCustomShaderCommand::run`，一次调用在当前位置执行子段的 pre 和 post，随后恢复调用者管线。`draw = from_caller` 使用本次游戏的组数，`dispatch` 在命令位置求值。配置示例见[计算派发的前后命令](../usage/dx12/shaders.md#计算派发的前后命令)。
+
+- 复用既有命令列表执行器的资源绑定、别名、快照和独立计算管线，只有遇到需要这些能力的命令才创建执行器。调用者可读取 `compute_dispatch_succeeded`。独立参数块归当前 CustomShader 调用所有，子命名列表共享该块。计算程序缓存按配置代次核对来源，跟踪记录恢复后实际绑定的 PSO。
+- 旧 TIMING 包在新用例的首次有效自定义调用后，游戏 UAV 的 48 字节读回全零。该配置仅在自定义派发成功时放行游戏调用。复现见 `build/r55-before.log`。
+
+WARP 原生审计使用两个独立 UAV 读回同一次录制。Mod UAV 的 6 个整数依次为 `10、11、30、31、60、61`，对应外层 pre、外层 post 和嵌套 CS 的独立参数。游戏 UAV 在通行一次游戏派发、一次 post 调用者重放后增加 2。缺少自定义 UAV 返回失败，原始参数和后续游戏派发仍然可用。入口为 `dx12_runtime_audit.exe --preskin-dispatch`，D3D12 调试层检查通过。
+
+TIMING 包的独立 WARP 进程分别经哈希段和单独的计算正则组调用自定义 CS。可用的 Mod UAV 让游戏派发恢复预期的 48 字节，空绑定按脚本跳过并保持全零。安装显式 CS 文件后，同一调用返回该替换着色器的 `11、22、33、44`，连续三组均一致。
+
+最终 DX12 CTest 20/20、DX11 CTest 17/17、TIMING 代理完整 MCP 流程、Hunting HUD、ShaderRegex 跨进程缓存和 VitePress 构建均通过。首次 DX11 整套运行中 `dx11_proxy_smoke` 的第三个子进程超时，原样复跑整套通过，该项用时 4.32 秒。DX11 上游 `9c6b40d5` 本轮新增 0 项。包内三个 DLL 均与对应构建产物的 SHA-256 一致，`d3d12.dll` 为 `F375E3556B6ED1F17480CAE13CBAAC4143017B13B826EAD1AA49D34ACDF35AAF`。复查记录见 `build/r55-checked-native.log`、`build/r55-checked-ctest.log`、`build/r55-dx11-final.log`、`build/r55-checked-live.log`、`build/r55-checked-hud.log`、`build/r55-checked-regex.log`、`build/r55-docs-final.log` 和 `build/r55-checked-hashes.log`。
+
+下一轮从游戏 CS 上的逐条资源改绑接手。先处理普通计算覆盖中的 `cs-tN` 或 `cs-uN = Resource...`，核对原表、单槽替换、额外派发、post 恢复、空槽和 F10，再扩展常量缓冲及根描述符。仍待覆盖间接派发、继承游戏绑定的自定义 CS，以及目标游戏和硬件显卡。
 
 ## 2026-12-01 交接 · 第 54 轮
 

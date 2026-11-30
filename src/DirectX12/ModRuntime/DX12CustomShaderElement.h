@@ -150,11 +150,12 @@ public:
 	bool hasOutputAssignment = false;
 
 	bool hasDrawCommand = false;   // body records Draw/DrawIndexed/...
+	bool replaysCaller = false;
 	bool hasControlFlow = false;   // body branches on VM state
 
-	bool IsComputeOnly() const
+	bool IsComputeOnly(bool callerIsDispatch = false) const
 	{
-		if (!hasStage[5] || !_wcsicmp(stageFiles[5].c_str(), L"null") || hasDrawCommand)
+		if (!hasStage[5] || !_wcsicmp(stageFiles[5].c_str(), L"null") || hasDrawCommand || (replaysCaller && !callerIsDispatch))
 			return false;
 		for (size_t stage = 0; stage < 5; ++stage)
 			if (hasStage[stage] && _wcsicmp(stageFiles[stage].c_str(), L"null"))
@@ -204,9 +205,11 @@ public:
 			case CommandListActionKind::DrawAuto:
 			case CommandListActionKind::DrawIndexedAuto:
 			case CommandListActionKind::DrawIndexedInstancedAuto:
-			case CommandListActionKind::DrawFromCaller:
 			case CommandListActionKind::DrawIndexedFromCaller:
 				out->hasDrawCommand = true;
+				break;
+			case CommandListActionKind::DrawFromCaller:
+				out->replaysCaller = true;
 				break;
 			case CommandListActionKind::Dispatch:
 				break;

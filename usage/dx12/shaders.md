@@ -42,6 +42,26 @@ post draw = from_caller
 
 这个例子在 post 派发一次。将最后一行改成 `post dispatch = thread_group_count_x, 1, 1` 可以只沿 X 方向派发。F10 可重载这些命令。普通计算覆盖里逐条切换 CS、SRV、UAV 或常量缓冲区仍待接入。命中这类改绑后，本次覆盖会略过后续显式派发，以免写入游戏原来的资源。
 
+要在同一次游戏派发中另运行一个计算着色器，可以从哈希段、计算正则组或命名 CommandList 调用带有独立 CS 的 CustomShader。例如下面的 Mod 按游戏的线程组数写入自己的缓冲区，游戏随后继续使用原管线和原 UAV。
+
+```ini
+[ShaderOverrideComputeAux]
+hash = 0123456789abcdef
+run = CustomShaderAux
+
+[CustomShaderAux]
+cs = aux.hlsl
+cs-u0 = ResourceAux
+draw = from_caller
+
+[ResourceAux]
+type = RWStructuredBuffer
+stride = 4
+array = 1024
+```
+
+`aux.hlsl` 的 `u0` 对应 `ResourceAux`，着色器应自行检查写入下标。也可以写 `dispatch = x, y, z` 指定组数。一次 `run` 会在调用处依次执行 CustomShader 的 pre 和 post。写成 `post run = CustomShaderAux` 可将整个调用移至游戏派发之后。随后可用 `if compute_dispatch_succeeded` 检查结果。至少一次派发成功、且该次调用的派发均成功时，结果为 1。着色器缺失、所需资源未绑定或组数无效时，结果为 0。
+
 ## 按着色器模型与指令匹配
 
 `shader_model` 选择候选模型。在图形绘制或直接计算派发时，对 SM4／SM5 的 DXBC 着色器可用 `.Pattern` 把命令限定到含有特定汇编指令的着色器。例如，下面的组只在像素着色器把输入寄存器直接写入 `o0.xyzw` 时运行命令列表。

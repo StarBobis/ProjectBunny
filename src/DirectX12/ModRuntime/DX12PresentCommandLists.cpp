@@ -203,9 +203,9 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	std::vector<DX12ModIaReplacement::CustomElementRecord> records;
 	bool overflowReported = false;
 	const Bunny::DX12CustomShaderElementSpec *shader = nullptr;
-	const auto runChild = [&](const Bunny::CommandListAction &action, bool childPost, const auto &run) {
+	const auto runChild = [&](const Bunny::CommandListAction &action, bool childPost, const auto &run, MigotoCommandVmUtils::State &vm) {
 		if (!Bunny::IsCpuCustomShader(action.commandList))
-			return Bunny::RunNamedCpuChild{}(action, childPost, run);
+			return Bunny::RunNamedCpuChild{}(action, childPost, run, vm);
 		const auto found = program.elements.find(Bunny::IniDocumentText::ToLower(action.commandList));
 		const auto parent = std::exchange(shader, found == program.elements.end() ? nullptr : &found->second);
 		const bool completed = run(false) && run(true);

@@ -47,7 +47,7 @@ public:
 
 bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const Bunny::DX12CustomShaderElementSpec &spec, const DX12ComputeResources &resources,
-	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams);
+	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams, UINT64 generation = 0);
 
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session);

@@ -130,7 +130,7 @@ private:
 
 struct RunNamedCpuChild {
 	template<class Run>
-	bool operator()(const CommandListAction &action, bool post, Run run) const
+	bool operator()(const CommandListAction &action, bool post, Run run, MigotoCommandVmUtils::State &) const
 	{
 		bool completed = true;
 		migoto::RunExplicitCommandListPhases(action.key != L"run", post, [&] {
@@ -171,7 +171,7 @@ bool RunPhasedCommandList(Lists &lists, const std::wstring &name, bool post, con
 			const auto run = [&](bool childPost) {
 				return RunPhasedCommandList(lists, action.commandList, childPost, executionFor, allow, apply, depth + 1, invoke);
 			};
-			if (!invoke(action, post, run))
+			if (!invoke(action, post, run, body.vm))
 				return false;
 		} else {
 			apply(body.vm, action);

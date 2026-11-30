@@ -6689,20 +6689,60 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 		{6,1,1,1}, {65535,0,1,1}, {5,2,1,2}, {5,2,1,3},
 		{2,1,1,1}, {65535,0,1,1}, {1,9,1,2}};
 	Require(recordedDraws == expectedCalls, "caller dispatch preserves groups, command position, skip, bounds and pending bindings");
+	const auto customPath = std::filesystem::current_path() / (stem + L".hlsl");
+	{
+		std::ofstream source(customPath);
+		source << "Texture1D<float4> params : register(t120); RWStructuredBuffer<uint> dst : register(u0);"
+			"[numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID) {"
+			" if (id.y==0 && id.z==0 && id.x<2) dst[(uint)params[87].y+id.x]=(uint)params[87].x+id.x; }";
+		std::ofstream ini(iniPath);
+		ini << "[ResourceResult]\ntype=RWStructuredBuffer\nstride=4\narray=6\n"
+			"[ShaderOverrideCustom]\nhash=" << std::hex << DX12ModHashShaderBytecode(desc.CS.pShaderBytecode, desc.CS.BytecodeLength)
+			<< "\nx87=97\nrun=CommandListOuter\n$ok=compute_dispatch_succeeded\npost run=CustomShaderMissing\n"
+			"post $failed=compute_dispatch_succeeded\npost draw=from_caller\n"
+			"[CommandListOuter]\nrun=CustomShaderWrite\n"
+			"[CustomShaderWrite]\ncs=" << customPath.filename().string() << "\ncompute_ini_params=local\n"
+			"cs-u0=ResourceResult\nx87=10\ny87=0\nrun=CustomShaderInner\ndraw=from_caller\npost x87=30\npost y87=2\n"
+			"post run=CommandListWrite\n[CommandListWrite]\ndispatch=thread_group_count_x,1,1\n"
+			"[CustomShaderInner]\ncs=" << customPath.filename().string() << "\ncompute_ini_params=local\n"
+			"x87=60\ny87=4\ndraw=from_caller\n"
+			"[CustomShaderMissing]\ncs=" << customPath.filename().string() << "\ncs-u0=null\ndispatch=1,1,1\n";
+	}
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load independent dispatch shader");
+	DX12ModRefreshRuntimeStateAfterReload();
+	recordedDraws.clear();
+	DX12WrapperRuntimeUtils::Dispatch(native, 2, 1, 1, dispatch);
+	Require(recordedDraws.size() == 2 && value(L"$ok") == 1 && value(L"$failed") == 0 &&
+		value(L"x87") == 97, "custom phases report success, isolate parameters and leave game dispatch available");
+	captureOutput(10 * sizeof(UINT));
+	const auto *result = EnsureLoadedResourceForPreSkin(device, L"ResourceResult");
+	Require(result && result->uavResource, "custom dispatch allocated its configured UAV");
+	D3D12_RESOURCE_BARRIER toCopy{};
+	toCopy.Transition = {result->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	native->ResourceBarrier(1, &toCopy);
+	native->CopyBufferRegion(readback.Get(), 11 * sizeof(UINT), result->uavResource, 0, 6 * sizeof(UINT));
+	std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+	native->ResourceBarrier(1, &toCopy);
+	std::filesystem::remove(iniPath);
+	std::filesystem::remove(customPath);
 	Check(recording.list->Close());
 	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ID3D12CommandList *batch[]{native};
 	queue->ExecuteCommandLists(1, batch);
 	Drain(device, queue.Get());
 	void *mapped = nullptr;
-	D3D12_RANGE reads{0, 10 * sizeof(UINT)};
+	D3D12_RANGE reads{0, 17 * sizeof(UINT)};
 	Check(readback->Map(0, &reads, &mapped));
 	const auto *values = static_cast<const UINT*>(mapped);
+	const bool customWrites = values[10] == values[7] + 2 && values[11] == 10 && values[12] == 11 &&
+		values[13] == 30 && values[14] == 31 && values[15] == 60 && values[16] == 61;
 	const bool replayed = values[5] == values[4] + 2 && values[6] == values[5] + 3 && values[7] == values[6] + 2;
 	const bool correct = values[0] == 11 && values[1] == 77 && values[2] == 77 && values[3] == 11 && values[8] == 11 && values[9] == 11;
 	D3D12_RANGE noWrites{};
 	readback->Unmap(0, &noWrites);
 	std::filesystem::remove(dataPath);
+	Require(customWrites, "independent pre/post shader writes and restored game PSO, heap and UAV");
 	Require(replayed, "ordered GPU writes include each injected dispatch and only the unskipped game calls");
 	Require(correct, "native CS reads original then replacement SRVs and preserves the live UAV across staging reuse");
 }

@@ -1530,11 +1530,21 @@ public:
 			mComputeResources.insert_or_assign({type, target.slot}, name);
 	}
 
+	bool DispatchCustomShader(const Bunny::DX12CustomShaderElementSpec &spec, const std::array<UINT, 3> &groups,
+		const float *localIniParams, UINT64 generation)
+	{
+		if (!mComputeSession)
+			mComputeSession = std::make_unique<DX12CustomComputeSession>();
+		return DX12RunCustomCompute(mDevice, mCommandList, spec, mComputeResources, groups, *mComputeSession,
+			localIniParams, generation);
+	}
+
 	bool RunCustomCompute(const Bunny::CommandListConfig &list, bool includePost)
 	{
 		if (!Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(list.section))
 			return false;
 		mVm.computeDispatchSucceeded = false;
+		const auto generation = DX12ModGetReloadGenerationFast();
 		const auto snapshot = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
 		if (!snapshot)
 			return false;
@@ -1566,11 +1576,9 @@ public:
 			} else if (action.kind == Bunny::CommandListActionKind::ResourceAssignment) {
 				RegisterResourceAliasFromAction(action);
 			} else if (action.kind == Bunny::CommandListActionKind::Dispatch && action.argCount == 3) {
-				if (!mComputeSession)
-					mComputeSession = std::make_unique<DX12CustomComputeSession>();
 				std::array<UINT, 3> groups;
-				if (ResolveDx12Dispatch(mVm, action, groups) && DX12RunCustomCompute(mDevice, mCommandList, found->second, mComputeResources,
-					groups, *mComputeSession, mVm.localIniParams)) {
+				if (ResolveDx12Dispatch(mVm, action, groups) &&
+					DispatchCustomShader(found->second, groups, mVm.localIniParams, generation)) {
 					dispatched = true;
 					mChanged = true;
 					observedDynamicCommandState = true;

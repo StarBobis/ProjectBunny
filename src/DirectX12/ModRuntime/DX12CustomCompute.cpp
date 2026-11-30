@@ -127,10 +127,11 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 }
 
 std::shared_ptr<const ComputeProgram> ProgramFor(ID3D12Device *device,
-	const Bunny::DX12CustomShaderElementSpec &spec)
+	const Bunny::DX12CustomShaderElementSpec &spec, UINT64 generation)
 {
 	std::lock_guard lock(programLock);
-	const auto generation = DX12ModGetReloadGenerationFast();
+	if (generation != DX12ModGetReloadGenerationFast())
+		return {};
 	if (programGeneration != generation) {
 		programs.clear();
 		programGeneration = generation;
@@ -1010,7 +1011,7 @@ void DX12FinishRecordingComputeResources(ID3D12GraphicsCommandList *list, DX12Re
 
 bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const Bunny::DX12CustomShaderElementSpec &spec, const DX12ComputeResources &resources,
-	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams)
+	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams, UINT64 generation)
 {
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModCustomCompute) || !device || !commandList ||
 		std::any_of(groups.begin(), groups.end(), [](UINT group) { return !group || group > 65535; }))
@@ -1023,8 +1024,8 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		DX12_LOG("DX12CustomCompute", "status=recording_state_unavailable,section=%S", spec.section.c_str());
 		return false;
 	}
-	const auto reloadGeneration = DX12ModGetReloadGenerationFast();
-	const auto program = ProgramFor(device, spec);
+	const auto reloadGeneration = generation ? generation : DX12ModGetReloadGenerationFast();
+	const auto program = ProgramFor(device, spec, reloadGeneration);
 	if (!program) {
 		DX12_LOG("DX12CustomCompute", "status=pipeline_unavailable,section=%S", spec.section.c_str());
 		return false;
@@ -1128,7 +1129,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		}
 	}
 	if (tracing)
-		DX12Mcp::Record(DX12Mcp::Operation::Pipeline, list, state->pipelineState);
+		DX12Mcp::Record(DX12Mcp::Operation::Pipeline, list, state->BoundPipeline());
 	Retain(list, session, program->root.Get());
 	Retain(list, session, program->pipeline.Get());
 	DX12_PROF_COUNT("CustomComputeDispatch");

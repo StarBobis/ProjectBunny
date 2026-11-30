@@ -5,10 +5,12 @@
 
 struct DX12DispatchPrograms {
 	std::unordered_map<std::wstring, Bunny::PhasedCommandList> lists;
+	DX12CustomShaderElementMap shaders;
 };
 
 struct DX12DispatchCommandPlan {
 	std::shared_ptr<const DX12DispatchPrograms> programs;
+	UINT64 generation;
 	const std::wstring *direct = nullptr;
 	std::vector<const std::wstring *> regex;
 };
@@ -24,7 +26,9 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	switch (action.kind) {
 	case Kind::Run:
 		return MigotoIniCommandListUtils::IsExplicitCommandListSection(action.commandList) &&
-			!Bunny::IsCpuCustomShader(action.commandList);
+			(!action.batchDraws || !Bunny::IsCpuCustomShader(action.commandList));
+	case Kind::ResourceAssignment:
+		return true;
 	case Kind::SetShaderResource:
 	case Kind::SetUnorderedAccessView:
 	case Kind::SetConstantBuffer:
@@ -45,6 +49,42 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	}
 }
 
+// Each invocation owns its parameter block. Named lists inside it inherit
+// that block, and nested shaders get their own dispatch result.
+struct DispatchShaderCall {
+	const Bunny::DX12CustomShaderElementSpec &spec;
+	std::vector<float> parameters;
+	bool issued = false;
+	bool complete = true;
+	bool bindingsValid = true;
+};
+
+class DispatchRecording {
+public:
+	explicit DispatchRecording(ID3D12GraphicsCommandList *list) : list(list) {}
+
+	DX12CommandListExecutor &Executor(const DrawCallParameters &call)
+	{
+		if (!executor) {
+			list->GetDevice(IID_PPV_ARGS(&device));
+			executor = std::make_unique<DX12CommandListExecutor>(device.Get(), list, emptyIa, call, nullptr);
+		}
+		return *executor;
+	}
+
+	UINT64 ResourceSize(const std::wstring &name, std::wstring_view iniNamespace) const
+	{
+		const auto reference = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(iniNamespace));
+		return DX12CustomComputeBufferSnapshotSize(list, reference, executor ? executor->mComputeSession.get() : nullptr);
+	}
+
+	ID3D12GraphicsCommandList *list;
+private:
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	DX12IaHashState emptyIa;
+	std::unique_ptr<DX12CommandListExecutor> executor;
+};
+
 void OrderCallerUavs(ID3D12GraphicsCommandList *list)
 {
 	// The game root signature can expose several UAVs, including directly
@@ -63,7 +103,7 @@ const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::ws
 
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,
-	const Bunny::ShaderRegexMap &regexes, bool &computeRegexCommands)
+	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements, bool &computeRegexCommands)
 {
 	std::vector<std::wstring> roots;
 	for (const auto &[hash, group] : overrides)
@@ -73,8 +113,20 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 			[](const auto &model) { return model.starts_with("cs_"); }))
 			roots.push_back(group.section);
 	auto programs = std::make_shared<DX12DispatchPrograms>();
-	programs->lists = Bunny::CompilePhasedCommandLists<decltype(programs->lists)>(ini, std::move(roots), false,
+	programs->lists = Bunny::CompilePhasedCommandLists<decltype(programs->lists)>(ini, std::move(roots), true,
 		[](const auto &) { return true; }, SupportsDispatchAction);
+	// The cs line declares the independent pipeline. Only reachable compute
+	// shaders can be invoked while recording an ordinary Dispatch.
+	for (const auto &[name, spec] : elements) {
+		const auto key = Bunny::IniDocumentText::ToLower(name);
+		const auto body = programs->lists.find(key);
+		if (body == programs->lists.end() || !spec.IsComputeOnly(true))
+			continue;
+		programs->shaders.emplace(key, spec);
+		const auto declaration = [](const auto &action) { return action.kind == Bunny::CommandListActionKind::SetShader; };
+		std::erase_if(body->second.pre, declaration);
+		std::erase_if(body->second.post, declaration);
+	}
 	computeRegexCommands = std::any_of(regexes.begin(), regexes.end(),
 		[&](const auto &entry) { return FindRoot(*programs, entry.second.section) != nullptr; });
 	return programs;
@@ -94,7 +146,7 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 	ID3D12PipelineState *pipeline, const DX12PsoShaderInfo &shader, bool &unconditionalSkip)
 {
 	DX12AcquireShaderOverrideMatchLock(pipeline);
-	DX12DispatchCommandPlan plan{activePrograms};
+	DX12DispatchCommandPlan plan{activePrograms, gReloadGeneration};
 	const auto direct = gShaderOverrides.find(shader.cs);
 	unconditionalSkip = direct != gShaderOverrides.end() && direct->second.handlingSkip;
 	if (plan.programs) {
@@ -126,9 +178,14 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		issueGame();
 		return;
 	}
+	DispatchRecording recording(list);
+	DispatchShaderCall *shader = nullptr;
+	bool computeSucceeded = false;
 	std::unordered_map<const Bunny::PhasedCommandList *, Bunny::CommandListExecution> frames;
 	const auto frameFor = [&](const Bunny::PhasedCommandList &body) -> Bunny::CommandListExecution & {
 		auto [it, inserted] = frames.try_emplace(&body);
+		if (it->second.running)
+			return it->second;
 		auto &vm = it->second.vm;
 		if (inserted) {
 			vm.PushLocalScope();
@@ -136,11 +193,17 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			vm.call.ThreadGroupCountX = x;
 			vm.call.ThreadGroupCountY = y;
 			vm.call.ThreadGroupCountZ = z;
-			vm.resourceContext = &list;
+			vm.resourceContext = &recording;
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
-				return DX12ReadBoundShaderFilter(*static_cast<ID3D12GraphicsCommandList *const *>(ctx), stage);
+				return DX12ReadBoundShaderFilter(static_cast<const DispatchRecording *>(ctx)->list, stage);
+			};
+			vm.resourceSize = [](const void *ctx, const std::wstring &name, std::wstring_view iniNamespace) {
+				return static_cast<const DispatchRecording *>(ctx)->ResourceSize(name, iniNamespace);
 			};
 		}
+		vm.localIniParams = shader && !shader->parameters.empty() ? shader->parameters.data() : nullptr;
+		vm.localIniParamSlots = vm.localIniParams ? Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count : 0;
+		vm.computeDispatchSucceeded = computeSucceeded;
 		return it->second;
 	};
 	bool skip = false;
@@ -154,18 +217,41 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			break;
 		case Kind::SetShaderResource:
 		case Kind::SetUnorderedAccessView:
+			if (!plan.programs->shaders.empty())
+				recording.Executor(vm.call).RememberCustomComputeResource(action.target, action.resource);
+			if (!shader)
+				callerBindings = false;
+			break;
+		case Kind::ResourceAssignment:
+			if (plan.generation == DX12ModGetReloadGenerationFast())
+				recording.Executor(vm.call).RegisterResourceAliasFromAction(action);
+			break;
 		case Kind::SetConstantBuffer:
 		case Kind::SetShader:
 			// This path replays the caller pipeline. Never dispatch into a
 			// game UAV in place of a resource requested by the command list.
-			callerBindings = false;
+			if (shader)
+				shader->bindingsValid = false;
+			else
+				callerBindings = false;
 			break;
 		case Kind::Dispatch:
 		case Kind::DrawFromCaller: {
-			if (!callerBindings)
-				break;
 			std::array<UINT, 3> groups{x, y, z};
-			if (action.kind == Kind::Dispatch && !ResolveDx12Dispatch(vm, action, groups))
+			if (action.kind == Kind::Dispatch && !ResolveDx12Dispatch(vm, action, groups)) {
+				if (shader)
+					shader->complete = false;
+				break;
+			}
+			if (shader) {
+				DX12ModRestorePreSkinningUavReplacement(list);
+				const bool issued = shader->bindingsValid && recording.Executor(vm.call).DispatchCustomShader(shader->spec, groups,
+					vm.localIniParams, plan.generation);
+				shader->issued |= issued;
+				shader->complete &= issued;
+				break;
+			}
+			if (!callerBindings)
 				break;
 			DX12InternalReplayScope replay;
 			DX12ModRestorePreSkinningUavReplacement(list);
@@ -188,10 +274,31 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			ApplyDx12CommandVmAction(vm, action, false);
 		}
 	};
+	const auto runChild = [&](const Bunny::CommandListAction &action, bool post, const auto &run,
+		MigotoCommandVmUtils::State &caller) {
+		bool completed = true;
+		if (Bunny::IsCpuCustomShader(action.commandList)) {
+			computeSucceeded = false;
+			const auto spec = plan.programs->shaders.find(Bunny::IniDocumentText::ToLower(action.commandList));
+			if (spec != plan.programs->shaders.end()) {
+				DispatchShaderCall child{spec->second};
+				if (child.spec.localComputeIniParams)
+					child.parameters.resize(Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 4);
+				const auto parent = std::exchange(shader, &child);
+				completed = run(false) && run(true);
+				shader = parent;
+				computeSucceeded = completed && child.issued && child.complete;
+			}
+		} else {
+			completed = Bunny::RunNamedCpuChild{}(action, post, run, caller);
+		}
+		caller.computeDispatchSucceeded = computeSucceeded;
+		return completed;
+	};
 	const auto phase = [&](bool post) {
 		const auto run = [&](const std::wstring &root) {
 			return Bunny::RunPhasedCommandList(plan.programs->lists, root, post, frameFor,
-				[](const auto &) { return true; }, apply, 0, Bunny::RunNamedCpuChild{});
+				[](const auto &) { return true; }, apply, 0, runChild);
 		};
 		if (plan.direct && !run(*plan.direct))
 			return;

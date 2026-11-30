@@ -1,10 +1,10 @@
 #pragma once
 
-#include "Config/DX12Config.h"
+#include "DX12CustomShaderElementState.h"
 
 struct DX12DispatchPrograms;
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,
-	const Bunny::ShaderRegexMap &regexes, bool &computeRegexCommands);
+	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements, bool &computeRegexCommands);
 void DX12PublishDispatchProgramsLocked(std::shared_ptr<const DX12DispatchPrograms> programs);
 bool DX12DispatchRegexHasCommandsLocked(const std::wstring &section);

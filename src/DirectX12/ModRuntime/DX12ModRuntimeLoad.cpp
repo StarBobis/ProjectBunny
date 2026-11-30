@@ -1550,7 +1550,7 @@ bool DX12ModRuntimeLoad(
 			spec.hasCull ? static_cast<int>(spec.cull) : -1,
 			spec.hasTopology ? static_cast<int>(spec.topology) : -1,
 			spec.hasBackbufferTarget ? 1 : 0,
-			spec.hasDrawCommand ? 1 : 0,
+			(spec.hasDrawCommand || spec.replaysCaller) ? 1 : 0,
 			spec.hasControlFlow ? 1 : 0,
 			spec.stateLines.size());
 	}
@@ -1569,7 +1569,7 @@ bool DX12ModRuntimeLoad(
 	bool hasDrawSrvTextureReplacementOverrides =
 		TextureOverridesHaveDrawSrvReplacement(textureOverrides);
 	bool computeRegexCommands = false;
-	auto dispatchPrograms = DX12CompileDispatchPrograms(iniLoad.document, shaderOverrides, shaderRegexes, computeRegexCommands);
+	auto dispatchPrograms = DX12CompileDispatchPrograms(iniLoad.document, shaderOverrides, shaderRegexes, customShaderElements, computeRegexCommands);
 	bool hasExecutableShaderRegexes = computeRegexCommands ||
 		ShaderRegexesHaveExecutableGroup(shaderRegexes, !textureOverrides.empty());
 	bool hasShaderIaTextureOverrideTriggers =
@@ -1583,7 +1583,7 @@ bool DX12ModRuntimeLoad(
 		(ShaderOverridesHaveDescriptorTextureOverrideTrigger(shaderOverrides, commandLists) ||
 		 ShaderRegexesHaveDescriptorTextureOverrideTrigger(shaderRegexes, commandLists));
 	const bool hasCustomCompute = std::any_of(customShaderElements.begin(), customShaderElements.end(),
-		[](const auto &entry) { return entry.second.IsComputeOnly(); });
+		[](const auto &entry) { return entry.second.IsComputeOnly(true); });
 	BuildDx12RuntimeEffectIndexes(
 		textureOverrides, commandLists,
 		&commandListRuntimeEffect,

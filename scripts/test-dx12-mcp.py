@@ -487,6 +487,25 @@ def run(client, target, work):
                                           "dispatch=$x+0.75, thread_group_count_y, 1"), expected, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\npost draw=from_caller"), expected, 1234)
     check_dispatch(dispatch_rules.replace("== 1", "== 0"), expected, 1234)
+    # The independent shader writes its own UAV. Only a successful run enables
+    # the host, which must still write the original 48 bytes to its own table.
+    (work / "cmd-dispatch.hlsl").write_text(
+        "RWStructuredBuffer<uint> outbuf : register(u0);"
+        "[numthreads(1,1,1)] void main() { outbuf[0]=37; }", encoding="ascii")
+    custom_section = ("[CustomShaderAux]\ncs=cmd-dispatch.hlsl\ncs-u0=ResourceAux\ndraw=from_caller\n"
+                      "post $order=$order*10+5\n[ResourceAux]\ntype=RWStructuredBuffer\nstride=4\narray=1\n")
+    custom_rules = dispatch_rules.replace("if thread_group_count_x == 1",
+                                          "run=CustomShaderAux\nif compute_dispatch_succeeded == 0") + custom_section
+    check_dispatch(custom_rules, expected, 15234)
+    check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=null"), bytes(48), 15234)
+    # A matching regex alone must be able to issue the same independent CS.
+    for binding, output in (("ResourceAux", expected), ("null", bytes(48))):
+        cfg.write_text(base_config + "\n[ShaderRegexAux]\nshader_model=cs_5_0\nrun=CustomShaderAux\n"
+                       "if compute_dispatch_succeeded == 0\nhandling=skip\nendif\n"
+                       + custom_section.replace("cs-u0=ResourceAux", f"cs-u0={binding}"), encoding="utf-8")
+        call("reload")
+        aux = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+        require(captured_bytes(aux, "after") == output, (binding, aux))
     # A phase-qualified regex command alone must enable the dispatch hook.
     cfg.write_text(base_config + "\n[ShaderRegexOnly]\nshader_model=cs_5_0\npre handling=skip\n", encoding="utf-8")
     call("reload")
@@ -573,6 +592,7 @@ def run(client, target, work):
     call("reload")
     compiled = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
     require(captured_bytes(compiled, "after") == struct.pack("<4I", 11, 22, 33, 44) * 3, compiled)
+    check_dispatch(custom_rules, struct.pack("<4I", 11, 22, 33, 44) * 3, 153)
     cached = fix.with_suffix(".bin")
     require(fix.stat().st_mtime_ns == cached.stat().st_mtime_ns, cached)
     require(cached.name in call("shaders")["items"] and
