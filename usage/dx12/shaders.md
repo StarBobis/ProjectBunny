@@ -12,9 +12,9 @@ Hash 使用 64 位着色器标识。也可用 `handling = skip` 跳过命中着�
 
 一次绘制同时命中多个图形着色器时，按 VS → HS → DS → GS → PS 执行对应的覆盖命令。计算派发按 CS 匹配。同一着色器可能被多个物体共用。要限定到部件，结合资源检查与 TextureOverride 的绘制条件。
 
-## ShaderRegex 的当前范围
+## 按着色器模型与指令匹配
 
-DX12 当前只运行**没有 Pattern 子节**的 shader-model 筛选路径：
+`shader_model` 选择候选模型。在图形绘制时，对 SM4／SM5 的 DXBC 着色器可用 `.Pattern` 把命令限定到含有特定汇编指令的着色器。例如，下面的组只在像素着色器把输入寄存器直接写入 `o0.xyzw` 时运行命令列表。
 
 ```ini
 [ShaderRegexPixel]
@@ -22,19 +22,18 @@ shader_model = ps_5_0
 exclude_hash = 0123456789abcdef
 run = CommandListPixel
 
+[ShaderRegexPixel.Pattern]
+^\s*mov\s+o0\.xyzw,\s*v\d+\.xyzw
+
 [CommandListPixel]
 x0 = 1
 ```
 
-它对匹配模型的候选着色器执行命令。`exclude_hash` 每行排除一个着色器，可重复填写，只影响当前组。值为 1–16 位十六进制数，可带 `0x` 前缀。无效值会产生配置警告并禁用整组。不要在未经限定时使用 `handling = skip`，否则可能隐藏大量内容。
+匹配使用游戏原始字节码的反汇编。PCRE2 默认忽略大小写，`^` 和 `$` 可匹配各行。INI 会去掉模式行首尾的空白，跳过空行和 `;` 注释行，再直接拼接各行。要匹配换行请写 `\n`。省略 `.Pattern` 时，该组只按模型和哈希筛选；空的 `.Pattern` 会匹配所有通过筛选的 DXBC 指令文本。
 
-以下 DX11 语义不适用：
+`exclude_hash` 每行排除一个着色器，只影响当前组。接受 1–16 位十六进制数，可带 `0x` 前缀。无效哈希或正则会产生配置警告并禁用整组。修改 INI 后按 F10，已创建的管线也会使用新条件。
 
-- `.Pattern` / `.Pattern.Replace` 的 PCRE2 汇编修补。
-- `.InsertDeclarations` 插入声明。
-- `temps` 自动临时寄存器与 `filter_index` 行为。
-
-存在 Pattern 子节的组不会进入当前模型筛选执行路径，不能通过添加空 Pattern 规避。
+一个组接受一个 `.Pattern`，多个独立规则分别放在不同的 `[ShaderRegex名称]` 组中。`.PatternA`、`.PatternB`、`.Pattern.Replace` 或 `.InsertDeclarations` 会禁用含有该子节的组。DXIL 指令匹配、普通计算派发的命令列表、临时寄存器分配和 `filter_index` 尚待对齐。
 
 ## 导出与文件
 

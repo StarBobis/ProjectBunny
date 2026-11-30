@@ -470,7 +470,7 @@ ShaderFixes/0123456789abcdef-ps.bin
 
 ### 7.1 当前支持的范围
 
-DX12 只实现了 **shader-model 筛选**，且只对**没有 `.Pattern` 子节**的组生效：
+DX12 可按模型筛选，DXBC SM4／SM5 的绘制还可按原始着色器指令匹配。下面的组只按模型和哈希筛选。
 
 ```ini
 [ShaderRegexPixel]
@@ -484,16 +484,15 @@ run = CommandListPixel
 - 运行时用 PSO 里的实际着色器模型字符串比较，模型格式为 `ps_6_0` / `vs_6_0` / `cs_5_1` 这种 `前缀_主版本_次版本`（`FormatShaderModel`，`src/DirectX12/ShaderTools/DX12ShaderModelParse.h:53`；DXIL 优先于 DXBC，`DX12ShaderModelParse.h:141`）。
 - 匹配到后，组的 `pre` / `run` / `post` 与动作按与 `[ShaderOverride]` 相同的顺序执行（`MakeShaderOverrideFromRegex`，`DX12ShaderOverrideRuntime.cpp:232`）。
 
-**判定"可执行"的硬条件**：`ShaderModelMatchesRegex` 在 `regex.hasPattern` 为真时**直接返回 false**（`DX12ShaderOverrideRuntime.cpp:222`）；加载期也只把无 Pattern 的组计入 `hasExecutableShaderRegexes`（`src/DirectX12/ModRuntime/DX12ModRuntimeLoad.cpp:798`）。**加一个空的 `.Pattern` 节就会让整组失效**，这不是可以绕过的限制。
+精确的 `.Pattern` 子节使用与 DX11 相同的 PCRE2 编译和匹配规则。模型和排除哈希先筛选候选项，运行时在锁外反汇编，按着色器哈希缓存命中和未命中，F10 后重新匹配。空模式会匹配候选 DXBC 的全部指令文本。具体 INI 示例见[着色器覆盖与模型筛选](../usage/dx12/shaders.md)。
 
-### 7.2 不支持
+### 7.2 待对齐的功能
 
 | DX11 语义 | DX12 状态 |
 | --- | --- |
-| `.Pattern` / `.Pattern.Replace` 的 PCRE2 汇编修补 | **不支持**。有 `.Pattern` 的组不进入任何执行路径。 |
-| `.InsertDeclarations` | **不支持**（解析器没有对应处理）。 |
-| `temps` 自动临时寄存器 | 键会被解析但**忽略**（`DX12Config.h:2071`）。 |
-| `filter_index` | 同上，被忽略。 |
+| `.Pattern.Replace`、`.InsertDeclarations` | 含这些子节的组会禁用并给出配置警告。 |
+| `temps` | 会检查与命名捕获的冲突。自动分配与修改寄存器声明待实现。 |
+| `filter_index` | 待实现。 |
 
 ---
 
@@ -625,9 +624,9 @@ ps = draw_ps.hlsl
 | `[ShaderOverride]` 的模糊匹配 / 绘制参数匹配 | 不支持 | 只按 VS/PS/CS 字节码哈希匹配。 |
 | `[ShaderOverride]` 匹配 GS / HS / DS | 不支持 | 只有 VS、PS（图形）和 CS（计算）参与匹配。 |
 | `_replace.txt` / HLSL 文本替换 | 不支持 | 只支持 `ShaderFixes\<hash>-<stage>.bin` 二进制。 |
-| `[ShaderRegex] .Pattern` / `.Pattern.Replace` | 不支持 | 有 `.Pattern` 的组完全不执行。 |
-| `[ShaderRegex] .InsertDeclarations` | 不支持 | 解析器无对应处理。 |
-| `[ShaderRegex] temps` / `filter_index` | 被忽略 | 键被识别但不产生行为。 |
+| `[ShaderRegex] .Pattern` | 支持 DXBC 图形着色器 | 检查原始指令，按命中结果触发绘制命令。 |
+| `[ShaderRegex] .Pattern.Replace`、`.InsertDeclarations` | 待实现 | 整组禁用。 |
+| `[ShaderRegex] temps`、`filter_index` | 部分解析 | 检查捕获命名冲突，寄存器分配和过滤索引待实现。 |
 | `[CustomShader]` 只给 `vs` 或只给 `ps` | 不支持 | 阶段不全会导致 `EnsurePipeline` 返回 `nullptr`。 |
 | `[CustomShader]` 的 `cs =` | 解析但未接入 | 图形 PSO 路径只用 VS/PS。 |
 | `[CustomShader]` 的 `depth` / `stencil` / 采样器 / `blend1`… | 只记录不生效 | 见 8.4。 |

@@ -4,7 +4,7 @@
 
 | 功能范围 | 当前已接入 | 待对齐 |
 | --- | --- | --- |
-| ShaderRegex | 无 Pattern 的模型匹配，逐组排除着色器 Hash（`66848dd`） | Pattern、Replace、声明插入、临时寄存器、filter_index |
+| ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表 | Pattern.Replace、声明插入、临时寄存器、filter_index、DXIL 指令匹配 |
 | 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置 | 资源池运行时持久化、Preset 条件的解析和运行、其他二元运算含多个随机调用时的求值顺序 |
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
 | 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
@@ -49,6 +49,20 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-12-01 交接 · 第 46 轮
+
+基线 `bd367f2`。使用旧包内代理，两个带 `.Pattern` 的 `ps_5_0` 组都没有写入持久变量，F10 后没有产生预期的 `regex-results.ini`。原生图形回归还复现了另一条路径：主节与子节只差大小写时，一个组退化为仅按模型匹配，导致原本应保留的绿色像素被跳过。见 `build/r46-package-baseline.log`、`build/r46-pattern-baseline.log`。
+
+DX11 和 DX12 共用 PCRE2 的编译、逐行锚点、大小写、匹配及模式文本窄字符转换。DX12 用仓库原有的 DXBC 反汇编器读取原始着色器。先检查模型和排除哈希，只有存在候选 Pattern 时才在 Mod 锁外反汇编并匹配。同一配置代际内，同一着色器的命中和未命中均可跨 PSO 复用。F10 清除两类结果，重新取得锁后按代际发布。无效正则、命名捕获与 `temps` 冲突、尚未接入的替换或声明子节会禁用当前组。DX11 的实际解析器只接受一个精确的 `.Pattern`；多个独立组都可匹配，`.PatternA`、`.PatternB` 不能作为同组的并列规则。
+
+DX11 的 INI 表接受大小写不同的父节名，ShaderRegex 运行时有序表则按声明拼写查找。用两个真实的 `ps_5_0` 着色器交叉测试时，旧查找丢掉 Pattern，原本不匹配的常量着色器也触发了组。现在解析器从 INI 表取父节的声明拼写，再链接 Pattern 和 Replace；有序表的执行顺序保留。对同一份配置做修改前后对照，规范拼写的缓存指纹均为 `2eedce53`，需要修正父节拼写的配置由 `765b3999` 变为 `7d5eb959`。F-199 验证两个着色器的命中与未命中、大小写、重复 Pattern 的首节优先、字面 `#`、命名多 Pattern 的拒绝及实际 Replace；F-186 用真实 DXBC 核对替换、重新组装和磁盘缓存。见 `build/r46-f199-checksum-before.log`、`build/r46-f199-after.log`、`build/r46-f186.log`。
+
+DX12 的普通图形 PSO、设备管线流和管线库流各读回 100 个像素。新增的 15 个绘制覆盖同模型的正反例、已创建与新建管线、重复绑定、F10 更换条件、排除哈希、非法正则、错误子节、重复 Pattern 首节优先、字面 `#`、`temps` 名称冲突与空 Pattern。两个命中组从含点号的命名空间加载，按 DX11 组名顺序执行后，运行时变量为 12。定向回归 3/3、完整 DX12 CTest 20/20、DX11 CTest 17/17 均通过。DX11 上游为 `9c6b40d5`，无新增提交；VitePress 构建通过。见 `build/r46-pattern-final.log`、`build/r46-dx12-final.log`、`build/r46-dx11-final.log`、`build/r46-upstream.log` 和 `build/r46-docs-final.log`。
+
+x64 Release TIMING 包的三个 DLL 与构建目录逐一核对 SHA-256，`d3d12.dll` 为 `ED44FE00B38ED17CA8F3971C2CD5CB2C0302D0A164A6DA43C99A72D3017126F5`。独立 WARP 进程加载打包 DLL，在真实绘制中测试两个图形命令列表。首次 F10 保存的变量对是 `(17, 0)`，互换正则后保存为 `(17, 91)`；第一组动作已改写为 31，此时未触发。相同包通过 Hunting HUD 回归。见 `build/r46-hashes.log`、`build/r46-published-warp.log`、`build/r46-published-hud.log`。本轮尚未在目标游戏或硬件显卡上复测。
+
+下一轮从 DXBC `.Pattern.Replace` 继续。DX11 的 `ShaderRegexPattern::patch` 负责 PCRE2 替换，`ShaderRegexGroup::apply_regex_patterns` 决定整组的命令是否链接。DX12 已有原始汇编、共享汇编器和第 45 轮的原生管线回退。先以两个实际像素着色器验证改写和不匹配，再覆盖多个组的顺序、显式 ShaderFixes 的优先级、替换失败和 F10 恢复。`.InsertDeclarations`、临时寄存器分配、`filter_index`、普通计算命令列表和 DXIL 继续单列。
 
 ## 2026-12-01 交接 · 第 45 轮
 

@@ -1,4 +1,5 @@
 #include "ShaderRegex.h"
+#include "ShaderRegexMatch.h"
 #include "ShaderRegexExclusions.h"
 #include "CommandList.h"
 #include "globals.h" // For ShaderOverride FIXME: This should be in a separate header
@@ -215,21 +216,11 @@ bool ShaderRegexPattern::compile(std::string *pattern)
 	PCRE2_SIZE err_off;
 	int err;
 
-	// CASELESS is for compatibility with d3dcompiler_46 & 47 without
-	// having to always remember to account for the dcl_constantbuffer
-	// differences:
-	regex = pcre2_compile((PCRE2_SPTR)pattern->c_str(),
-			pattern->length(), // or PCRE2_ZERO_TERMINATED
-			PCRE2_CASELESS | PCRE2_MULTILINE,
-			&err, &err_off, NULL);
+	regex = migoto::CompileShaderRegex(*pattern, err, err_off);
 	if (!regex) {
 		log_pcre2_error_nonl(err, "  WARNING: PCRE2 regex compilation failed at offset %u", (unsigned)err_off);
 		return false;
 	}
-
-	// TODO: Use callback to confirm that JIT does actually get used, as in
-	// some cases pcre2 can fall back to using the slower interpreter
-	pcre2_jit_compile(regex, 0);
 
 	pcre2_pattern_info(regex, PCRE2_INFO_NAMECOUNT, &name_table_count);
 	pcre2_pattern_info(regex, PCRE2_INFO_NAMEENTRYSIZE, &name_table_entry_size);
@@ -259,31 +250,10 @@ bool ShaderRegexPattern::named_group_overlaps(ShaderRegexTemps &other_set)
 
 bool ShaderRegexPattern::matches(std::string *asm_text)
 {
-	pcre2_match_data *match_data = NULL;
-	bool match = false;
-	int rc;
-
-	// TODO: Assign per-thread JIT stack if the default 32K turns out to be
-	// insufficient. Can probably store this in the context, as that is
-	// supposed to be per-thread, or use thread local storage.
-
-	match_data = pcre2_match_data_create_from_pattern(regex, NULL);
-
-	// TODO: Consider using pcre2_jit_match - doco claims 10% faster, but
-	// has less sanity checks. TODO: Use callback to confirm JIT was used
-	rc = pcre2_match(regex, (PCRE2_SPTR)asm_text->c_str(), asm_text->length(), 0, 0, match_data, NULL);
-	if (rc == PCRE2_ERROR_NOMATCH)
-		goto out_free;
-	if (rc < 0) {
+	const int rc = migoto::MatchShaderRegex(regex, *asm_text);
+	if (rc < 0 && rc != PCRE2_ERROR_NOMATCH)
 		log_pcre2_error_nonl(rc, "  WARNING: regex match error");
-		goto out_free;
-	}
-
-	match = true;
-
-out_free:
-	pcre2_match_data_free(match_data);
-	return match;
+	return rc >= 0;
 }
 
 static void replacement_search_and_replace(std::string &str, std::string *search, std::string *replace)

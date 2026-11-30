@@ -6,6 +6,7 @@
 #include "MigotoIniCommandListUtils.hpp"
 #include "MigotoCommandVmUtils.hpp"
 #include "ShaderRegexExclusions.h"
+#include "ShaderRegexMatch.h"
 #include "IniDrawArguments.h"
 #include "InputLayoutOverride.h"
 #include "DxgiFormatNames.h"
@@ -135,12 +136,6 @@ inline std::wstring IniDocumentText::Trim(const std::wstring &value)
 class IniDocumentParser
 {
 public:
-static bool IsCommentOrEmpty(const std::wstring &line)
-{
-	std::wstring trimmed = IniDocumentText::Trim(line);
-	return trimmed.empty() || trimmed[0] == L';' || trimmed[0] == L'#';
-}
-
 class SectionPrefixEntry {
 public:
 	const wchar_t *prefix;
@@ -316,7 +311,8 @@ inline bool IniDocument::AppendParse(
 
 	IniSection *current = nullptr;
 	IniSection *include = nullptr;
-	bool duplicateKey = false;
+	bool duplicateSection = false;
+	bool patternSection = false;
 	std::wstring currentNamespace = iniNamespace;
 	std::wistringstream stream(text);
 	std::wstring line;
@@ -333,18 +329,23 @@ inline bool IniDocument::AppendParse(
 			line.pop_back();
 
 		std::wstring trimmed = IniDocumentText::Trim(line);
-		if (IniDocumentParser::IsCommentOrEmpty(trimmed))
+		if (trimmed.empty() || trimmed.front() == L';' || (!patternSection && trimmed.front() == L'#'))
 			continue;
 
-		if (trimmed.size() >= 2 && trimmed.front() == L'[' && trimmed.back() == L']') {
-			std::wstring originalName = IniDocumentText::Trim(trimmed.substr(1, trimmed.size() - 2));
+		const bool regexHeader = trimmed.front() == L'[' && (patternSection ||
+			!_wcsnicmp(trimmed.c_str(), L"[ShaderRegex", std::size(L"[ShaderRegex") - 1));
+		if (regexHeader || (trimmed.front() == L'[' && trimmed.back() == L']')) {
+			// In a DX11 Pattern, a line starting with '[' opens another INI section.
+			const size_t end = regexHeader ? trimmed.find(L']') : trimmed.size() - 1;
+			std::wstring originalName = IniDocumentText::Trim(trimmed.substr(1, end == trimmed.npos ? end : end - 1));
 			std::wstring sectionName = IniDocumentText::MakeNamespacedSectionName(originalName, currentNamespace);
 			std::wstring sectionKey = IniDocumentText::ToLower(sectionName);
 			auto found = mSectionIndex.find(sectionKey);
-			// A later file with the same explicit namespace cannot append keys
-			// to the first listener or change which disable scope owns it.
-			duplicateKey = sectionKey.starts_with(L"key") && found != mSectionIndex.end();
-			if (duplicateKey) {
+			const bool regexSection = sectionKey.starts_with(L"shaderregex");
+			patternSection = regexSection && sectionKey.ends_with(L".pattern");
+			// Like DX11, a duplicate Key or ShaderRegex section keeps the first definition.
+			duplicateSection = (sectionKey.starts_with(L"key") || regexSection) && found != mSectionIndex.end();
+			if (duplicateSection) {
 				if (file)
 					file->warnings.push_back(sourcePath + L":" + std::to_wstring(lineNumber) + L": duplicate [" + sectionName + L"]");
 				continue;
@@ -371,7 +372,7 @@ inline bool IniDocument::AppendParse(
 			continue;
 		}
 
-		if (duplicateKey)
+		if (duplicateSection)
 			continue;
 		if (!current) {
 			size_t equals = line.find(L'=');
@@ -2178,10 +2179,10 @@ public:
 	CommandListLinks commandLists;
 	std::vector<CommandListAction> actions;
 	bool handlingSkip = false;
-	bool hasPattern = false;
+	std::shared_ptr<const migoto::ShaderRegexCode> pattern;
 };
 
-using ShaderRegexMap = std::unordered_map<std::wstring, ShaderRegexConfig>;
+using ShaderRegexMap = std::map<std::wstring, ShaderRegexConfig>;
 
 class MigotoShaderRegexParser
 {
@@ -2262,11 +2263,15 @@ inline void MigotoShaderRegexParser::ParseSections(
 		return;
 
 	shaderRegexes->clear();
+	std::set<std::wstring> disabled;
+	std::map<std::wstring, std::wstring> temps;
 	for (const IniSection &section : ini.Sections()) {
 		if (!MigotoShaderRegexParserText::StartsWithI(section.name, L"ShaderRegex"))
 			continue;
 
-		const std::wstring groupName = MigotoShaderRegexParserText::ShaderRegexGroupName(section.name);
+		std::wstring groupName = MigotoShaderRegexParserText::ShaderRegexGroupName(section.name);
+		if (const auto *main = ini.FindSection(groupName.c_str()))
+			groupName = main->name;
 		ShaderRegexConfig &config = (*shaderRegexes)[groupName];
 		if (config.section.empty()) {
 			config.section = groupName;
@@ -2278,10 +2283,28 @@ inline void MigotoShaderRegexParser::ParseSections(
 
 		const bool isMain = MigotoShaderRegexParserText::IsShaderRegexMainSection(section.name);
 		if (!isMain) {
-			config.hasPattern = true;
+			if (_wcsicmp(section.name.c_str() + groupName.size(), L".Pattern")) {
+				warnings.push_back(section.sourcePath + L" [" + section.name + L"] unsupported ShaderRegex subsection; group disabled");
+				disabled.insert(groupName);
+				continue;
+			}
+			std::string expression;
+			for (const auto &entry : section.entries) {
+				const auto line = IniDocumentText::Trim(entry.rawLine);
+				expression += migoto::NarrowShaderRegexText(line);
+			}
+			int error = 0;
+			size_t offset = 0;
+			config.pattern.reset(migoto::CompileShaderRegex(expression, error, offset), migoto::FreeShaderRegex);
+			if (!config.pattern) {
+				warnings.push_back(section.sourcePath + L" [" + section.name + L"] PCRE2 error " +
+					std::to_wstring(error) + L" at offset " + std::to_wstring(offset) + L"; group disabled");
+				disabled.insert(groupName);
+			}
 			continue;
 		}
 
+		config.section = section.name;
 		config.originalSection = section.originalName.empty() ? section.name : section.originalName;
 		config.sourcePath = section.sourcePath;
 		config.sourceDir = section.sourceDir;
@@ -2317,7 +2340,11 @@ inline void MigotoShaderRegexParser::ParseSections(
 				}
 				continue;
 			}
-			if (key == L"temps" || key == L"filter_index")
+			if (key == L"temps") {
+				temps.try_emplace(groupName, value);
+				continue;
+			}
+			if (key == L"filter_index")
 				continue;
 
 			if (key == L"handling") {
@@ -2346,8 +2373,22 @@ inline void MigotoShaderRegexParser::ParseSections(
 		MigotoCommandListParser::ResolveLinks(&config.commandLists, section.iniNamespace);
 	}
 
+	for (const auto &[name, value] : temps) {
+		const auto &group = shaderRegexes->at(name);
+		if (!group.pattern)
+			continue;
+		std::istringstream registers(migoto::NarrowShaderRegexText(value));
+		for (std::string reg; registers >> reg;) {
+			if (migoto::ShaderRegexHasNamedGroup(group.pattern.get(), reg.c_str())) {
+				warnings.push_back(group.sourcePath + L" [" + name + L"] named capture overlaps temps; group disabled");
+				disabled.insert(name);
+				break;
+			}
+		}
+	}
+
 	for (auto it = shaderRegexes->begin(); it != shaderRegexes->end();) {
-		if (it->second.shaderModels.empty()) {
+		if (it->second.shaderModels.empty() || disabled.contains(it->first)) {
 			it = shaderRegexes->erase(it);
 		} else {
 			++it;

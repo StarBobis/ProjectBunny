@@ -12,6 +12,7 @@
 #include "tests/IniKeyAbortCases.h"
 #include "tests/IniConstantsAbortCases.h"
 #include "tests/IniPresentPhaseCases.h"
+#include "tests/ShaderRegexPatternCases.h"
 #include "HLSLDecompiler/DecompileHLSL.h"
 #include <array>
 #include <atomic>
@@ -1594,6 +1595,44 @@ void test_dx11_f168_seen_rts_regression()
 void test_f199_review()
 {
     AuditConfigScope config;
+    namespace cases = migoto::tests::shader_regex;
+    const auto source = std::string("[ShaderRegexColor]\nshader_model=ps_5_0\n[shaderregexcolor.pAtTeRn]\n") +
+        cases::varyingPattern + "\n[ShaderRegexColor.PATTERN]\nnever_matches_this_shader\n[ShaderRegexConstant]\nshader_model=ps_5_0\n[ShaderRegexConstant.Pattern]\n" +
+        cases::constantPattern + "\n[ShaderRegexLiteralHash]\nshader_model=ps_5_0\n[ShaderRegexLiteralHash.Pattern]\n#a_literal_not_in_this_shader\n";
+    auto canonical = source;
+    canonical.replace(canonical.find("shaderregexcolor.pAtTeRn"), strlen("shaderregexcolor"), "ShaderRegexColor");
+    config.load(canonical.c_str(), 0, true);
+    const auto canonicalHash = shader_regex_hash;
+    config.load(source.c_str(), 0, true);
+    std::fprintf(stderr, "F199 cache fingerprints canonical=%08x mixed=%08x\n", canonicalHash, shader_regex_hash);
+    for (const auto *pixel : {cases::varyingPixel, cases::constantPixel}) {
+        ComPtr<ID3DBlob> code;
+        require_batch(SUCCEEDED(D3DCompile(pixel, strlen(pixel), nullptr, nullptr, nullptr,
+            "main", "ps_5_0", 0, 0, &code, nullptr)), "compile real pixel shader for Pattern matching");
+        const auto *data = static_cast<const unsigned char *>(code->GetBufferPointer());
+        std::vector<unsigned char> bytes(data, data + code->GetBufferSize()), assembly;
+        require_batch(SUCCEEDED(disassembler(&bytes, &assembly, nullptr, 0, true)), "disassemble original shader");
+        std::string text(assembly.begin(), assembly.end());
+        bool hashMatched = true, hashPatched = false;
+        shader_regex_groups.at(L"ShaderRegexLiteralHash").apply_regex_patterns(&text, &hashMatched, &hashPatched);
+        require_batch(!hashMatched && !hashPatched, "DX11 keeps a literal leading hash in a Pattern");
+        for (const auto *name : {L"ShaderRegexColor", L"ShaderRegexConstant"}) {
+            bool match = false, patch = false;
+            shader_regex_groups.at(name).apply_regex_patterns(&text, &match, &patch);
+            const bool varying = !wcscmp(name, L"ShaderRegexColor");
+            if (match != (varying == (pixel == cases::varyingPixel)) || patch)
+                std::fprintf(stderr, "F199 %ls source=%s patterns=%zu match=%d patch=%d assembly:\n%s\n",
+                    name, pixel, shader_regex_groups.at(name).patterns.size(), match, patch, text.c_str());
+            require_batch(match == (varying == (pixel == cases::varyingPixel)) && !patch,
+                "DX11 exact Pattern links only the group matching the original instructions");
+        }
+    }
+    config.load("[ShaderRegexRepl]\nshader_model=ps_5_0\n[shaderregexrepl.pAtTeRn]\nbefore\n"
+        "[SHADERREGEXREPL.PATTERN.Replace]\nafter\n", 0, true);
+    std::string replaced = "before";
+    bool didMatch = false, didPatch = false;
+    shader_regex_groups.at(L"ShaderRegexRepl").apply_regex_patterns(&replaced, &didMatch, &didPatch);
+    require_batch(didMatch && didPatch && replaced == "after", "mixed-case Replace resolves the declared Pattern");
     config.load("[ShaderRegexAuditSingle]\nshader_model=ps_5_0\n[ShaderRegexAuditSingle.Pattern]\nbefore\n"
         "[ShaderRegexAuditSingle.Pattern.Replace]\nafter\n",0,true);
     require_batch(shader_regex_groups.size()==1 && shader_regex_groups.begin()->second.patterns.size()==1,

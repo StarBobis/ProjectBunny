@@ -796,8 +796,6 @@ bool ShaderRegexHasTextureOverrideTrigger(
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, bool> *triggerCache)
 {
-	if (config.hasPattern)
-		return false;
 	std::set<std::wstring> visiting;
 	for (const Bunny::CommandListAction &action : config.actions) {
 		if (CommandListActionHasTextureOverrideTrigger(
@@ -827,13 +825,11 @@ bool ShaderRegexesHaveTextureOverrideTrigger(
 }
 
 
-bool ShaderRegexesHaveExecutableNoPatternGroup(
+bool ShaderRegexesHaveExecutableGroup(
 	const Bunny::ShaderRegexMap &shaderRegexes, bool hasTextureOverrides)
 {
 	for (const auto &item : shaderRegexes) {
 		const auto &group = item.second;
-		if (group.hasPattern)
-			continue;
 		if (group.handlingSkip || !group.commandLists.pre.empty() ||
 			!group.commandLists.main.empty() || !group.commandLists.post.empty())
 			return true;
@@ -855,8 +851,6 @@ bool ShaderRegexHasDescriptorTextureOverrideTrigger(
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, bool> *triggerCache)
 {
-	if (config.hasPattern)
-		return false;
 	std::set<std::wstring> visiting;
 	for (const Bunny::CommandListAction &action : config.actions) {
 		if (CommandListActionHasDescriptorTextureOverrideTrigger(
@@ -891,8 +885,6 @@ bool ShaderRegexHasIaTextureOverrideTrigger(
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, bool> *triggerCache)
 {
-	if (config.hasPattern)
-		return false;
 	std::set<std::wstring> visiting;
 	for (const Bunny::CommandListAction &action : config.actions) {
 		if (CommandListActionHasIaTextureOverrideTrigger(
@@ -974,7 +966,7 @@ bool AutomaticDrawsNeedIaState(const Bunny::CommandListMap &lists,
 			if (scanOverride(texture))
 				return true;
 	for (const auto &[name, regex] : regexes)
-		if (!regex.hasPattern && scanOverride(regex))
+		if (scanOverride(regex))
 			return true;
 
 	std::unordered_set<std::wstring> visited;
@@ -1563,7 +1555,7 @@ bool DX12ModRuntimeLoad(
 	bool hasDrawSrvTextureReplacementOverrides =
 		TextureOverridesHaveDrawSrvReplacement(textureOverrides);
 	bool hasExecutableShaderRegexes =
-		ShaderRegexesHaveExecutableNoPatternGroup(shaderRegexes, !textureOverrides.empty());
+		ShaderRegexesHaveExecutableGroup(shaderRegexes, !textureOverrides.empty());
 	bool hasShaderIaTextureOverrideTriggers =
 		!textureOverrides.empty() &&
 		(ShaderOverridesHaveIaTextureOverrideTrigger(shaderOverrides, commandLists) ||
@@ -1686,6 +1678,7 @@ bool DX12ModRuntimeLoad(
 	gHasShaderFixCandidates.store(!gShaderFixIndex.directory.empty() &&
 		(gShaderFixIndex.HasCandidates() || !gShaderOverrides.empty()), std::memory_order_release);
 	gShaderRegexes.swap(shaderRegexes);
+	DX12ResetShaderRegexMatchesLocked();
 	gTextureOverrides.swap(textureOverrides);
 	gModResources.swap(resources);
 	gCommandLists.swap(commandLists);

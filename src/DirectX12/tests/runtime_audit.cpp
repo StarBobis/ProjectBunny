@@ -27,6 +27,7 @@
 #include "tests/IniKeyAbortCases.h"
 #include "tests/IniConstantsAbortCases.h"
 #include "tests/IniPresentPhaseCases.h"
+#include "tests/ShaderRegexPatternCases.h"
 #include "tests/IniHuntingModeCases.h"
 #include "tests/IniGraphicsConstantCases.h"
 #include <bit>
@@ -156,7 +157,7 @@ void TestShaderRegexExclusions()
 	std::vector<std::wstring> warnings;
 	Bunny::MigotoShaderRegexParser::ParseSections(ini, &gShaderRegexes, warnings);
 	Require(warnings.size() == 1 && gShaderRegexes.size() == 2, "discard invalid group only");
-	Require(ShaderRegexesHaveExecutableNoPatternGroup(gShaderRegexes, false),
+	Require(ShaderRegexesHaveExecutableGroup(gShaderRegexes, false),
 		"shader skipping needs draw interception without texture overrides");
 	const auto &excluded = gShaderRegexes.at(L"ShaderRegexExcept").excludedHashes;
 	Require(excluded.size() == 2 && excluded.contains(UINT64_MAX), "full width and duplicate exclusions");
@@ -181,8 +182,8 @@ void TestShaderRegexExclusions()
 		"parse a trigger-only group");
 	Bunny::MigotoShaderRegexParser::ParseSections(ini, &gShaderRegexes, warnings);
 	Require(gShaderRegexes.size() == 1 &&
-		!ShaderRegexesHaveExecutableNoPatternGroup(gShaderRegexes, false) &&
-		ShaderRegexesHaveExecutableNoPatternGroup(gShaderRegexes, true),
+		!ShaderRegexesHaveExecutableGroup(gShaderRegexes, false) &&
+		ShaderRegexesHaveExecutableGroup(gShaderRegexes, true),
 		"trigger-only shader groups enable interception when texture overrides are loaded");
 	gShaderRegexes.clear();
 }
@@ -3656,7 +3657,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	constexpr char vertex[] = "struct V{float4 p:SV_Position; float4 c:COLOR;};"
 		"V main(uint id:SV_VertexID,float4 pad:PAD,float4 c:COLOR){V o;"
 		"o.p=float4(id==1?3:-1,id==2?3:-1,pad.x,1);o.c=c;return o;}";
-	constexpr char pixel[] = "float4 main(float4 p:SV_Position,float4 c:COLOR):SV_Target{return c;}";
+	constexpr auto &pixel = migoto::tests::shader_regex::varyingPixel;
 	ComPtr<ID3DBlob> vs, ps;
 	Check(D3DCompile(vertex, sizeof(vertex)-1, nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs, nullptr));
 	Check(D3DCompile(pixel, sizeof(pixel)-1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps, nullptr));
@@ -3718,7 +3719,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 85;
+	constexpr UINT width = 100;
 	constexpr UINT readbackPitch = (width * sizeof(UINT) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
 		/ D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 	tex.Width = width;
@@ -4199,6 +4200,66 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	std::filesystem::remove(psFile);
 	reloadFiles();
 	drawPatch(84);
+
+	// Mod selection must inspect the original instructions, including on the first
+	// bind of an existing PSO after F10 and when creating a new pipeline.
+	const auto configureRegex = [&](const std::string &pattern, const std::string &extra = {}) {
+		std::ofstream(path) << "[ShaderRegexColor]\nshader_model=ps_5_0\nrun=CommandListRegexSkip\n"
+			<< extra << "\n[shaderregexcolor.pAtTeRn]\n" << pattern
+			<< "\n[CommandListRegexSkip]\nhandling=skip\n";
+		DX12Input::CompleteReload(DX12ModLoadReason::UserReload, path.c_str());
+	};
+	const std::string vertexColor = migoto::tests::shader_regex::varyingPattern;
+	configureRegex(vertexColor);
+	ComPtr<ID3DBlob> greenCode;
+	constexpr auto &greenShader = migoto::tests::shader_regex::constantPixel;
+	Check(D3DCompile(greenShader, sizeof(greenShader)-1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &greenCode, nullptr));
+	auto greenDesc = desc;
+	greenDesc.PS = {greenCode->GetBufferPointer(), greenCode->GetBufferSize()};
+	auto greenPipeline = CreateLayoutPipeline(device, wrapped.Get(), greenDesc, pipelinePath, features);
+	bindGeometry(list);
+	const auto regexDraw = [&](UINT x, ID3D12PipelineState *pso) {
+		list->SetPipelineState(pso);
+		draw(x, 0, 0);
+	};
+	regexDraw(85, pipeline.Get());
+	regexDraw(86, greenPipeline.Get());
+	regexDraw(87, pipeline.Get());
+	configureRegex(migoto::tests::shader_regex::constantPattern);
+	regexDraw(88, pipeline.Get());
+	regexDraw(89, greenPipeline.Get());
+	std::ostringstream excluded;
+	excluded << "exclude_hash=" << std::hex << shaders.ps << "\n";
+	configureRegex(vertexColor, excluded.str());
+	regexDraw(90, pipeline.Get());
+	configureRegex("(?<bad");
+	regexDraw(91, pipeline.Get());
+	configureRegex(vertexColor + "\n[ShaderRegexColor.PatternA]\n.*");
+	regexDraw(92, pipeline.Get());
+	configureRegex(vertexColor + "\n[ShaderRegexColor.Pattern.Replace]\nret");
+	regexDraw(93, pipeline.Get());
+	configureRegex(vertexColor);
+	regexDraw(94, pipeline.Get());
+	configureRegex(vertexColor + "\n[ShaderRegexColor.PATTERN]\nnever_matches_this_shader");
+	regexDraw(95, pipeline.Get());
+	configureRegex("#a_literal_not_in_this_shader");
+	regexDraw(96, pipeline.Get());
+	configureRegex(vertexColor, "temps=output");
+	regexDraw(97, pipeline.Get());
+	configureRegex("");
+	regexDraw(98, pipeline.Get());
+	const auto orderMod = dir / L"groups.ini";
+	std::ofstream(path) << "[Include]\ninclude=groups.ini\n";
+	std::ofstream(orderMod) << "namespace=Order.Mod\n[Constants]\nglobal $sequence=0\n"
+		"[ShaderRegexalpha]\nshader_model=ps_5_0\nrun=CommandListSecond\n[ShaderRegexalpha.Pattern]\n" << vertexColor <<
+		"\n[CommandListSecond]\n$sequence=$sequence*10+2\n"
+		"[ShaderRegexZulu]\nshader_model=ps_5_0\nrun=CommandListFirst\n[ShaderRegexZulu.Pattern]\n" << vertexColor <<
+		"\n[CommandListFirst]\n$sequence=$sequence*10+1\n";
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, path.c_str());
+	regexDraw(99, pipeline.Get());
+	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$sequence", L"Order.Mod") == 12,
+		"matching groups run in DX11 group-name order within a dotted namespace");
+	std::filesystem::remove(orderMod);
 	std::filesystem::remove(path);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -4255,7 +4316,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		green, blue, blue, blue, green, green, 0x800000ff, red, red, green, red,
 		blue, blue, green, blue, blue, red, blue, red, red, red, red,
 		green, 0x80ffff00, 0x8000ff00, 0x800000ff, 0x800000ff, blue, red, 0x80ffff00,
-		green, 0xff00ffff, 0xffffff00, red};
+		green, 0xff00ffff, 0xffffff00, red,
+		0, green, 0, red, 0, red, red, red, red, 0, 0, red, red, 0, red};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);

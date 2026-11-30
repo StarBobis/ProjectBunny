@@ -178,6 +178,8 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12ShaderOverrideRuntime.cpp
     ModRuntime/DX12ShaderFixFiles.cpp
     ModRuntime/DX12ShaderFixPipeline.cpp
+    ModRuntime/DX12ShaderRegexMatch.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexMatch.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/Assembler.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/SignatureParser.cpp
 
@@ -204,6 +206,7 @@ target_include_directories(DirectX12 PRIVATE
 
 target_link_libraries(DirectX12 PRIVATE
     Nektra::NktHookLib
+    pcre2-8-static
     crc32c
     dxgi.lib
     d3dcompiler.lib

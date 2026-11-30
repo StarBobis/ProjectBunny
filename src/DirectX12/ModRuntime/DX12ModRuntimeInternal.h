@@ -1942,7 +1942,7 @@ bool ShaderRegexesHaveTextureOverrideTrigger(
 	const Bunny::CommandListMap &commandLists);
 
 
-bool ShaderRegexesHaveExecutableNoPatternGroup(
+bool ShaderRegexesHaveExecutableGroup(
 	const Bunny::ShaderRegexMap &shaderRegexes, bool hasTextureOverrides);
 
 
@@ -3624,6 +3624,10 @@ void AppendShaderOverrideForHashLocked(
 	uint64_t hash, std::vector<const Bunny::ShaderOverrideConfig*> *configs,
 	std::unordered_set<std::wstring> *seen);
 
+
+void DX12ResetShaderRegexMatchesLocked();
+void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState, bool dispatch);
+bool DX12ShaderRegexMatchedLocked(uint64_t hash, const migoto::ShaderRegexCode *pattern);
 
 bool ShaderModelMatchesRegex(
 	const Bunny::ShaderRegexConfig &regex, const std::string &shaderModel);

@@ -587,6 +587,7 @@ bool DX12RecordComputePipelineState(
 void DX12RecordPipelineStateStream(
 	ID3D12PipelineState *pipelineState, const D3D12_PIPELINE_STATE_STREAM_DESC *desc);
 bool DX12GetPipelineStateShaderInfo(ID3D12PipelineState *pipelineState, DX12PsoShaderInfo *info);
+std::vector<uint8_t> DX12CopyOriginalShaderBytecode(const char *stage, UINT64 hash);
 bool DX12GetPsoShaderSummary(UINT64 psoIndex, DX12PsoShaderSummary *summary);
 bool DX12GetPsoInputLayout(UINT64 psoIndex, DX12PsoInputLayoutInfo *layout);
 void DX12DumpFrameAnalysis();

@@ -89,6 +89,7 @@ add_library(DirectX11 SHARED
     ${CMAKE_SOURCE_DIR}/src/common/ExpressionFunctions.cpp
     ${CMAKE_SOURCE_DIR}/src/common/FrameRate.cpp
     ${CMAKE_SOURCE_DIR}/src/common/util.cpp
+    ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexMatch.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/Assembler.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/SignatureParser.cpp
     ${CMAKE_SOURCE_DIR}/src/HLSLDecompiler/DecompileHLSL.cpp

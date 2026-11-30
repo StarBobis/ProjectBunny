@@ -6,6 +6,7 @@
 #include "DX12Runtime.h"
 #include "Config/DX12ShaderDirectory.h"
 #include "StagedFile.h"
+#include <wrl/wrappers/corewrappers.h>
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "DX12ShaderModelParse.h"
@@ -1269,6 +1270,15 @@ UINT64 DX12GetPipelineIndex(ID3D12PipelineState *pipeline)
 	const UINT64 index = it != gPsoShaderInfo.end() ? it->second.psoIndex : 0;
 	ReleaseSRWLockShared(&gDumpLock);
 	return index;
+}
+
+std::vector<uint8_t> DX12CopyOriginalShaderBytecode(const char *stage, UINT64 hash)
+{
+	const auto key = MakeShaderKey(stage, hash);
+	const auto lock = Microsoft::WRL::Wrappers::SRWLock::LockShared(&gDumpLock);
+	if (const auto found = gShaders.find(key); found != gShaders.end())
+		return found->second.bytecode;
+	return {};
 }
 
 bool DX12GetPipelineStateShaderInfo(ID3D12PipelineState *pipelineState, DX12PsoShaderInfo *info)

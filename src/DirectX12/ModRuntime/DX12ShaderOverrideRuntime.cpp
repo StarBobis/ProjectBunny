@@ -249,7 +249,7 @@ UINT32 DX12ModGetHotPathFlags()
 bool ShaderModelMatchesRegex(
 	const Bunny::ShaderRegexConfig &regex, const std::string &shaderModel)
 {
-	if (regex.hasPattern || shaderModel.empty())
+	if (shaderModel.empty())
 		return false;
 	for (const std::string &model : regex.shaderModels) {
 		if (model == shaderModel)
@@ -289,7 +289,7 @@ void AppendShaderRegexForShaderLocked(
 		const Bunny::ShaderRegexConfig &regex = item.second;
 		if (regex.excludedHashes.contains(hash))
 			continue;
-		if (!ShaderModelMatchesRegex(regex, shaderModel))
+		if (!ShaderModelMatchesRegex(regex, shaderModel) || (regex.pattern && !DX12ShaderRegexMatchedLocked(hash, regex.pattern.get())))
 			continue;
 		if (!seen->insert(regex.section).second)
 			continue;
@@ -1166,7 +1166,7 @@ bool DX12ModCompileDrawDecision(
 	}
 
 	if (!cached) {
-		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+		DX12AcquireShaderOverrideMatchLock(pipelineState, false);
 		FindShaderOverridesForPsoLocked(pipelineState, false, &configs);
 		cached = TryFindCachedShaderOverridesForPsoLocked(
 			pipelineState, false, &configs);
@@ -1698,7 +1698,7 @@ bool DX12ModPrepareShaderOverrideReplacement(
 			return false;
 
 		if (!cached) {
-			DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+			DX12AcquireShaderOverrideMatchLock(pipelineState, false);
 			FindShaderOverridesForPsoLocked(pipelineState, false, &configs);
 			CopyShaderOverrideConfigs(configs, configView.MutableFallbackSnapshot());
 			ReleaseSRWLockExclusive(&gModLock);
@@ -1958,7 +1958,7 @@ void DX12ModRecordGraphicsPipelineState(ID3D12Device *device, ID3D12PipelineStat
 	DeepCopyGraphicsDesc(desc, &record);
 
 	DX12StoredPso previous;
-	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	DX12AcquireShaderOverrideMatchLock(pipelineState, false);
 	DX12DetachPipelineRecordLocked(pipelineState, previous);
 
 	// Eagerly compile PSO configuration and store the precompiled plan.
@@ -2009,7 +2009,7 @@ void DX12ModRecordComputePipelineState(
 	DeepCopyComputeDesc(desc, &record);
 
 	DX12StoredPso previous;
-	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	DX12AcquireShaderOverrideMatchLock(pipelineState, true);
 	DX12DetachPipelineRecordLocked(pipelineState, previous);
 
 	// Eagerly compile configuration for compute pipelines as well.

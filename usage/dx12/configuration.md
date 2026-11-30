@@ -42,7 +42,7 @@ global $enabled = 1
 | `[TextureOverride名称]` | 资源与绘制匹配 |
 | `[ShaderOverride名称]` | 按着色器 Hash 匹配 |
 | `[CustomShader名称]` | 自定义绘制/计算 |
-| `[ShaderRegex名称]` | 仅无 Pattern 的模型筛选命令路径 |
+| `[ShaderRegex名称]` | 按模型、哈希排除和可选的 DXBC 指令 Pattern 运行命令 |
 
 解析器识别部分 DX11 节名用于兼容，不等于运行时实现其功能。完整边界见[兼容范围](./compatibility)。
 

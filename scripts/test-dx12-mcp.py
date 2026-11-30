@@ -312,6 +312,35 @@ def run(client, target, work):
     entries = call("command_list", name=name)["actions"]["items"]
     require(any("11" in item["line"] or "11" in item["value"] for item in entries), entries)
 
+    # The workload PS returns a constant color. Save the command-list results
+    # through a real F10 so the proxy, draw hooks and persistence all participate.
+    base_config = cfg.read_text(encoding="utf-8")
+    literal = r"(?m)^\s*mov\s+o0\.xyzw,\s*l\("
+    varying = r"(?m)^\s*mov\s+o0\.xyzw,\s*v\d"
+    def regex_config(first, second, first_value):
+        return (base_config + "\n[Include]\nuser_config=regex-results.ini\n[Constants]\n"
+                "global persist $regex_first=0\nglobal persist $regex_second=0\n"
+                f"[ShaderRegexFirst]\nshader_model=ps_5_0\nrun=CommandListFirst\n"
+                f"[ShaderRegexFirst.Pattern]\n{first}\n[CommandListFirst]\n$regex_first={first_value}\n"
+                f"[ShaderRegexSecond]\nshader_model=ps_5_0\nrun=CommandListSecond\n"
+                f"[ShaderRegexSecond.Pattern]\n{second}\n[CommandListSecond]\n$regex_second=91\n")
+    def wait_for_draws():
+        frame = call("status")["present"]
+        until(lambda: call("status")["present"], lambda v: v >= frame + 3)
+    cfg.write_text(regex_config(literal, varying, 17), encoding="utf-8")
+    call("reload")
+    wait_for_draws()
+    cfg.write_text(regex_config(varying, literal, 31), encoding="utf-8")
+    call("reload")
+    saved = work / "regex-results.ini"
+    first_result = saved.read_text(encoding="utf-8-sig").splitlines()
+    require("$regex_first = 17" in first_result and "$regex_second = 0" in first_result, first_result)
+    wait_for_draws()
+    cfg.write_text(base_config, encoding="utf-8")
+    call("reload")
+    second_result = saved.read_text(encoding="utf-8-sig").splitlines()
+    require("$regex_first = 17" in second_result and "$regex_second = 91" in second_result, second_result)
+
     expected = struct.pack("<12f", -0.6, -0.6, 0, 1, 0, 0.6, 0, 1, 0.6, -0.6, 0, 1)
 
     def finish(job):
@@ -538,6 +567,8 @@ def run(client, target, work):
     call("crash_dump_state", name="../" + dump, expect_error="timestamped DX12 crash dump")
     report = {"status": "passed", "trace_events": trace["events"], "captured_resource_bytes": len(decoded),
               "shader_files": len(shaders), "dhash": hash_job["dhash"],
+              "regex_first_reload": [line for line in first_result if line.startswith("$regex_")],
+              "regex_second_reload": [line for line in second_result if line.startswith("$regex_")],
               "dispatch_before_bytes": surrounding["before_bytes"], "dispatch_after_bytes": surrounding["after_bytes"],
               "asm_fix_readback_bytes": assembled["after_bytes"],
               "shader_fix_readback_bytes": compiled["after_bytes"], "restored_shader_bytes": restored["after_bytes"],

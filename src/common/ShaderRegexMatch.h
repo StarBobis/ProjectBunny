@@ -1,0 +1,16 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+
+struct pcre2_real_code_8;
+
+namespace migoto {
+using ShaderRegexCode = pcre2_real_code_8;
+std::string NarrowShaderRegexText(std::wstring_view line);
+ShaderRegexCode *CompileShaderRegex(std::string_view pattern, int &error, size_t &offset);
+void FreeShaderRegex(ShaderRegexCode *code);
+bool ShaderRegexHasNamedGroup(const ShaderRegexCode *code, const char *name);
+int MatchShaderRegex(const ShaderRegexCode *code, std::string_view assembly);
+}

@@ -27,6 +27,7 @@
 #include "Override.h"
 #include "Hunting.h"
 #include "ShaderRegex.h"
+#include "ShaderRegexMatch.h"
 #include "cursor.h"
 #include "bounded_path_format.h"
 #include <chrono>
@@ -2995,7 +2996,7 @@ static bool parse_shader_regex_section_pattern(const std::wstring *section_id, c
 		// place to fix that, which is a large and risky refactoring
 		// job for another day
 		wline = &entry->raw_line;
-		aline = std::string(wline->begin(), wline->end());
+		aline = migoto::NarrowShaderRegexText(*wline);
 		LogInfo("  %s\n", aline.c_str());
 		pattern.append(aline);
 	}
@@ -3122,6 +3123,19 @@ static void delete_regex_group(std::wstring* regex_id)
 	shader_regex_groups.erase(i);
 }
 
+// INI section lookup ignores case, while the ordered runtime maps preserve the
+// declared spelling. Resolve each parent before linking its children.
+static void resolve_shader_regex_parent(std::wstring &name, const std::wstring &prefix, uint32_t &hash)
+{
+	const auto found = ini_sections.find(prefix + name);
+	if (found == ini_sections.end() || found->first.compare(prefix.size(), std::wstring::npos, name) == 0)
+		return;
+	name = found->first.substr(prefix.size());
+	// Old cache entries for this spelling may have linked the entire model or
+	// discarded a replacement. Preserve cache keys for already-resolved groups.
+	hash = crc32c_hw(hash, name.data(), name.size() * sizeof(wchar_t));
+}
+
 static void ParseShaderRegexSections()
 {
 	IniSections::iterator lower, upper, i;
@@ -3160,6 +3174,11 @@ static void ParseShaderRegexSections()
 			subsection_names[0] = section_prefix + subsection_names[0];
 		else
 			subsection_names.push_back(section_prefix);
+
+		if (subsection_names.size() > 1)
+			resolve_shader_regex_parent(subsection_names[0], L"", hash);
+		if (subsection_names.size() == 3)
+			resolve_shader_regex_parent(subsection_names[1], subsection_names[0] + L".", hash);
 
 		regex_group = get_regex_group(&subsection_names[0], subsection_names.size() == 1);
 		if (!regex_group)
