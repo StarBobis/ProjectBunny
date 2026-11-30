@@ -367,8 +367,8 @@ def run(client, target, work):
     patch_bytes = captured_bytes(patched, "after")
     require(patch_bytes == struct.pack("<4I", 9, 8, 7, 6) * 3, (patched, patch_bytes.hex()))
     # Move both the edited store and its declaration to a UAV outside the game root signature.
-    regex_config = cfg.read_text(encoding="utf-8")
-    invalid_slot = regex_config
+    compute_regex_config = cfg.read_text(encoding="utf-8")
+    invalid_slot = compute_regex_config
     for name, opcode in (("Declaration", "dcl_uav_raw"), ("Write", "store_raw")):
         invalid_slot += (f"\n[ShaderRegexZ{name}]\nshader_model=cs_5_0\n[ShaderRegexZ{name}.Pattern]\n"
                          rf"^(?<op>[ \t]*{opcode}[ \t]+)u0\b" + f"\n[ShaderRegexZ{name}.Pattern.Replace]\n"
@@ -469,10 +469,37 @@ def run(client, target, work):
                                                        "pso_log.txt", "PsoResourceSummaryDX12.txt")), fixes)
     require(not (work / "ShaderFixes").exists(), "F9 wrote to the default directory despite override_directory")
     (fixes / cs_dump).unlink()
+    # F9 exported original bytecode. Remove just the PS file and observe
+    # stage-specific command linkage through real draws and F10 persistence.
+    ps_file = fixes / f"{int(draw['ps'], 16):016x}-ps.bin"
+    require(ps_file.is_file() and any(fixes.glob("*-vs.bin")), shaders)
+    command_rules = (base_config + "\n[Include]\nuser_config=stage-results.ini\n[Constants]\n"
+                     "global persist $by_hash=0\nglobal persist $by_ps=0\nglobal persist $by_vs=0\n"
+                     f"[ShaderOverrideExact]\nhash={int(draw['ps'], 16):016x}\nrun=CommandListHash\n"
+                     "[CommandListHash]\n$by_hash=37\n"
+                     "[ShaderRegexPixel]\nshader_model=ps_5_0\nrun=CommandListPixel\n"
+                     f"[ShaderRegexPixel.Pattern]\n{literal}\n[CommandListPixel]\n$by_ps=41\n"
+                     "[ShaderRegexVertex]\nshader_model=vs_5_0\nrun=CommandListVertex\n"
+                     "[CommandListVertex]\n$by_vs=43\n")
+    cfg.write_text(command_rules, encoding="utf-8")
+    call("reload")
+    wait_for_draws()
+    original_ps = ps_file.read_bytes()
+    ps_file.unlink()
+    call("reload")
+    stage_results = work / "stage-results.ini"
+    masked = stage_results.read_text(encoding="utf-8-sig").splitlines()
+    require(all(line in masked for line in ("$by_hash = 37", "$by_ps = 0", "$by_vs = 0")), masked)
+    wait_for_draws()
+    cfg.write_text(base_config, encoding="utf-8")
+    call("reload")
+    unmasked = stage_results.read_text(encoding="utf-8-sig").splitlines()
+    require(all(line in unmasked for line in ("$by_hash = 37", "$by_ps = 41", "$by_vs = 0")), unmasked)
+    ps_file.write_bytes(original_ps)
     fix = fixes / (Path(cs_dump).stem + "_replace.txt")
     fix.write_text("RWByteAddressBuffer dst:register(u7); [numthreads(3,1,1)] "
                    "void main(uint3 id:SV_DispatchThreadID){dst.Store4(id.x*16,uint4(1,2,3,4));}", encoding="ascii")
-    cfg.write_text(regex_config, encoding="utf-8")
+    cfg.write_text(compute_regex_config, encoding="utf-8")
     call("reload")
     file_rejected = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
     require(captured_bytes(file_rejected, "after") == patch_bytes,

@@ -54,20 +54,28 @@ public:
 	std::shared_ptr<const DX12TessellationAndGeometryShaders> extraGraphics;
 
 	template<class Visit>
-	void VisitGraphics(Visit &&visit) const
+	void VisitGraphicsStages(Visit &&visit) const
 	{
 		using Stage = migoto::GraphicsShaderStage;
 		const auto *extra = extraGraphics.get();
 		migoto::VisitDrawShaderHashes(vs, extra ? extra->hull.hash : 0, extra ? extra->domain.hash : 0,
 			extra ? extra->geometry.hash : 0, ps, [&](Stage stage, UINT64 hash) {
 				switch (stage) {
-				case Stage::Vertex: if (hasVS) visit("vs", hash, vsModel); break;
-				case Stage::Hull: visit("hs", hash, extra->hull.model); break;
-				case Stage::Domain: visit("ds", hash, extra->domain.model); break;
-				case Stage::Geometry: visit("gs", hash, extra->geometry.model); break;
-				case Stage::Pixel: if (hasPS) visit("ps", hash, psModel); break;
+				case Stage::Vertex: if (hasVS) visit(stage, "vs", hash, vsModel); break;
+				case Stage::Hull: visit(stage, "hs", hash, extra->hull.model); break;
+				case Stage::Domain: visit(stage, "ds", hash, extra->domain.model); break;
+				case Stage::Geometry: visit(stage, "gs", hash, extra->geometry.model); break;
+				case Stage::Pixel: if (hasPS) visit(stage, "ps", hash, psModel); break;
 				}
 			});
+	}
+
+	template<class Visit>
+	void VisitGraphics(Visit &&visit) const
+	{
+		VisitGraphicsStages([&](migoto::GraphicsShaderStage, const char *name, UINT64 hash, const std::string &model) {
+			visit(name, hash, model);
+		});
 	}
 };
 

@@ -492,6 +492,8 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 		state->computeRootConstants[root].maxSet = 0;
 	}
 	state->boundReplacement.reset();
+	state->boundExplicitStages = 0;
+	state->resolvedDraw.boundDrawResult.valid = false;
 	state->pipelineBindingGeneration = 0;
 	state->cachedCsHash = 0;
 	state->cachedCsHashValid = false;
@@ -714,7 +716,7 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 static void BuildDrawDecisionInPlace(
 	ID3D12PipelineState *pipelineState,
 	bool hasShaderOverrides,
-	DX12CompiledDrawDecision &decision)
+	DX12CompiledDrawDecision &decision, unsigned explicitStages = 0)
 {
 	// Measured as a whole (cache load copy + build + store) so the cost of the
 	// per-PSO decision rebuild is visible in the TIMING log instead of guessed.
@@ -725,6 +727,7 @@ static void BuildDrawDecisionInPlace(
 			pipelineState,
 			reloadGeneration,
 			hasShaderOverrides,
+			explicitStages,
 			&decision)) {
 		DX12_PROF_COUNT("Rm.DrawDecisionPsoCacheHits");
 		return;
@@ -732,7 +735,7 @@ static void BuildDrawDecisionInPlace(
 
 	DX12_PROF_COUNT("Rm.DrawDecisionPsoCacheMisses");
 	DX12_PROF_COUNT("Rm.DrawDecisionBuilds");
-	if (!DX12ModCompileDrawDecision(pipelineState, &decision)) {
+	if (!DX12ModCompileDrawDecision(pipelineState, &decision, explicitStages)) {
 		DX12IaHashTargetPlan targetPlan;
 		targetPlan.ResetKnown();
 		decision.SetFromTargetPlan(
@@ -742,10 +745,9 @@ static void BuildDrawDecisionInPlace(
 			targetPlan, DX12DrawMatchUsage(), DX12DrawMatchUsage(), false,
 			DX12ModNeedsShaderDescriptorTracking());
 	}
-	decision.staticReplacementSnapshot =
-		DX12ModFindStaticReplacementSnapshotForPso(
-			pipelineState,
-			reloadGeneration);
+	decision.explicitStages = explicitStages;
+	if (!decision.boundShaderPlan)
+		decision.staticReplacementSnapshot = DX12ModFindStaticReplacementSnapshotForPso(pipelineState, reloadGeneration);
 	decision.staticReplacementReady =
 		decision.staticReplacementSnapshot != nullptr;
 
@@ -778,6 +780,7 @@ static void BuildDrawDecisionInPlace(
 		pipelineState,
 		reloadGeneration,
 		hasShaderOverrides,
+		explicitStages,
 		decision);
 }
 
@@ -857,7 +860,7 @@ void DX12CommandListRuntime::CompileDrawDecision(
 		return;
 	DX12_PROF_COUNT("Rm.DrawDecisionRebuilds");
 	BuildDrawDecisionInPlace(
-		state->pipelineState, hasShaderOverrides, state->drawDecision);
+		state->pipelineState, hasShaderOverrides, state->drawDecision, state->boundExplicitStages);
 }
 
 void DX12CommandListRuntime::InvalidateResolvedDrawPlan(
@@ -869,20 +872,23 @@ void DX12CommandListRuntime::InvalidateResolvedDrawPlan(
 }
 
 void DX12CommandListRuntime::RememberPipelineState(
-	DX12SimulateContext *state, ID3D12PipelineState *pipelineState)
+	DX12SimulateContext *state, ID3D12PipelineState *pipelineState, unsigned explicitStages)
 {
 	if (!state)
 		return;
 
 	const UINT64 retirement = DX12PipelineRetirementVersion();
 	const bool retired = state->pipelineRetirementVersion != retirement;
+	const bool stagesChanged = state->boundExplicitStages != explicitStages;
 	if (retired) {
 		state->pipelineRetirementVersion = retirement;
 		for (auto &entry : state->resolvedDraw.residentDrawNegativeCache)
 			entry.valid = false;
 		state->resolvedDraw.boundDrawResult.valid = false;
 	}
-	const bool changed = retired || state->pipelineState != pipelineState;
+	if (stagesChanged)
+		state->resolvedDraw.boundDrawResult.valid = false;
+	const bool changed = retired || stagesChanged || state->pipelineState != pipelineState;
 	DX12_PROF_COUNT("Rm.RuntimePsoCalls");
 	if (changed)
 		DX12_PROF_COUNT("Rm.RuntimePsoChanged");
@@ -892,6 +898,7 @@ void DX12CommandListRuntime::RememberPipelineState(
 		return;
 
 	state->boundReplacement.reset();
+	state->boundExplicitStages = explicitStages;
 	state->pipelineBindingGeneration = 0;
 	state->cachedCsHashValid = false;
 	state->cachedCsHash = 0;
@@ -929,21 +936,21 @@ void DX12CommandListRuntime::RememberPipelineState(
 }
 
 void DX12CommandListRuntime::RememberPipelineState(
-	ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState)
+	ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState, unsigned explicitStages)
 {
 	if (!commandList)
 		return;
 
 	DX12SimulateContext *fastState = DX12CommandListRuntime::GetStatePtrFast(commandList);
 	if (fastState) {
-		DX12CommandListRuntime::RememberPipelineState(fastState, pipelineState);
+		DX12CommandListRuntime::RememberPipelineState(fastState, pipelineState, explicitStages);
 		return;
 	}
 
 	DX12CommandListRuntimeShard &shard = DX12CommandListRuntime::ShardFor(commandList);
 	AcquireSRWLockExclusive(&shard.lock);
 	DX12SimulateContext &state = shard.states[commandList];
-	DX12CommandListRuntime::RememberPipelineState(&state, pipelineState);
+	DX12CommandListRuntime::RememberPipelineState(&state, pipelineState, explicitStages);
 	ReleaseSRWLockExclusive(&shard.lock);
 }
 

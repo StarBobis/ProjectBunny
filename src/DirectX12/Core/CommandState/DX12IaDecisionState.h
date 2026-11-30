@@ -433,12 +433,15 @@ enum class DX12CompiledDrawDecisionKind : uint32_t
 	SkipOriginal = 4
 };
 
+class DX12CompiledPsoOverridePlan;
+
 class DX12CompiledDrawDecision
 {
 public:
 	DX12CompiledDrawDecisionKind kind = DX12CompiledDrawDecisionKind::NoopNeverMatches;
 	ID3D12PipelineState *pipelineState = nullptr;
 	UINT64 reloadGeneration = 0;
+	unsigned explicitStages = 0;
 	bool resolved = false;
 	bool hasActiveShaderOverrides = false;
 	bool hasShaderOverrides = false;
@@ -460,6 +463,7 @@ public:
 	DX12DrawMatchUsage targetDrawMatchUsage;
 	DX12DrawMatchUsage directTargetDrawMatchUsage;
 	std::shared_ptr<const std::vector<uint32_t>> indexedDrawCandidates;
+	std::shared_ptr<const DX12CompiledPsoOverridePlan> boundShaderPlan;
 	std::shared_ptr<const DX12ModIaReplacement> staticReplacementSnapshot;
 	bool staticReplacementReady = false;
 
@@ -468,6 +472,7 @@ public:
 		kind = DX12CompiledDrawDecisionKind::NoopNeverMatches;
 		pipelineState = nullptr;
 		reloadGeneration = 0;
+		explicitStages = 0;
 		resolved = false;
 		hasActiveShaderOverrides = false;
 		hasShaderOverrides = false;
@@ -485,6 +490,7 @@ public:
 		targetDrawMatchUsage = DX12DrawMatchUsage();
 		directTargetDrawMatchUsage = DX12DrawMatchUsage();
 		indexedDrawCandidates.reset();
+		boundShaderPlan.reset();
 		staticReplacementSnapshot.reset();
 		staticReplacementReady = false;
 	}

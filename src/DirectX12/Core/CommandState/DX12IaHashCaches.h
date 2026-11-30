@@ -808,6 +808,7 @@ class DX12ResidentDrawNegativeEntry
 public:
 	ID3D12PipelineState *pipelineState = nullptr;
 	UINT64 reloadGeneration = 0;
+	unsigned explicitStages = 0;
 	UINT64 preSkinGeneration = 0;
 	UINT64 contentGeneration = 0;
 	UINT64 resolveGeneration = 0;

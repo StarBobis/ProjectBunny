@@ -4,7 +4,7 @@
 
 | 功能范围 | 当前已接入 | 待对齐 |
 | --- | --- | --- |
-| ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器，驱动拒绝显式文件时可回退到当前正则补丁 | 显式文件与正则命令联动、正则磁盘缓存、filter_index、DXIL 指令匹配 |
+| ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器，驱动拒绝显式文件时可回退到当前正则补丁，绘制命令按各阶段实际绑定的文件来源链接 | 正则磁盘缓存、filter_index、DXIL 指令匹配 |
 | 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置 | 资源池运行时持久化、Preset 条件的解析和运行、其他二元运算含多个随机调用时的求值顺序 |
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
 | 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
@@ -49,6 +49,16 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-12-01 交接 · 第 50 轮
+
+基线 `f8ec4ca`。按 DX11 `HackerDevice` 和 `HackerContext` 中的延迟替换条件修复图形 ShaderRegex 命令的链接。DX12 从显式文件、历史文件、正则和游戏字节码的最终选择记录每个阶段的来源。绑定真实 PSO 时把显式阶段掩码保存在命令列表，构建绘制计划时跳过这些阶段的正则。按哈希指定的 ShaderOverride 继续按阶段运行。共享组先筛选阶段再去重，因此只要有一个合格阶段就会执行一次。配置重载后两份命令列表可以各自使用实际绑定的来源，临时读取失败也能在同一配置代际内重新选择。
+
+- 在旧 TIMING 包上，用 F9 导出的原始 VS 和 PS 文件加载规则，按哈希的变量为 37，PS 和 VS 正则变量仍分别写入 41 和 43。修复后两个正则变量均为 0，删除 PS 文件并 F10 后仅 PS 写入 41，哈希命令始终生效。见 `build/r50-before.log`、`build/r50-live.log`。
+- 传统图形 PSO、设备流和管线库流均完成 143 像素 WARP 回读。逐次绘制还核对了多阶段匹配、与游戏相同的显式文件、非法文件的历史回退、动态命令和静态 `handling=skip`。两份命令列表使用同一游戏 PSO，在同一代配置里分别保留旧的显式绑定和新绑定，画面和变量均符合各自的状态。原有 GS 回归曾要求已替换的 GS 也执行正则命令，现对五组 HS／DS／GS 掩码分别断言，并增加临时文件锁解除后同代重试的检查。DX12 CTest 20/20 通过，见 `build/r50-ctest-final.log`。
+- DX11 CTest 17/17、TIMING 代理的完整 MCP 调试层回归、独立 Hunting HUD 和 VitePress 构建通过，见 `build/r50-dx11.log`、`build/r50-live.log`、`build/r50-hud.log`、`build/r50-docs.log`。另行尝试的非 TIMING 审计 DLL 通过了变量断言，在读 `log_tail` 时缺少日志文件。三个打包 DLL 已与构建目录逐一校验 SHA-256，TIMING `d3d12.dll` 为 `4A0F30D59B5CD3A734D9508C63B7DBF876231610EA1146FBBAAD2FF03740ADE0`。上游仍为 `9c6b40d5`，目标游戏和硬件显卡待验证。
+
+后续从 ShaderRegex 的 `filter_index` 继续。DX11 的 `ShaderRegexGroup::link_command_lists_and_filter_index` 仅在直接覆盖尚未指定索引时填充值，`CommandListOperand::process_shader_filter` 从当前绑定阶段查找。DX12 在 ShaderRegex 配置解析中跳过该键。应从真实 INI 表达式验证直接覆盖、多个正则、未绑定阶段和 F10，同时沿用本轮的显式文件优先级。正则磁盘缓存、普通计算命令列表和 DXIL 指令匹配仍在差距表中。
 
 ## 2026-12-01 交接 · 第 49 轮
 

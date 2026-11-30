@@ -671,6 +671,20 @@ std::shared_ptr<const DX12ModIaReplacement> DX12ModFindStaticReplacementSnapshot
 }
 
 
+static void CompileShaderPlanSnapshots(DX12CompiledPsoOverridePlan &plan,
+	std::vector<Bunny::ShaderOverrideConfig> configSnapshot)
+{
+	plan.configSnapshot = std::make_shared<const std::vector<Bunny::ShaderOverrideConfig>>(std::move(configSnapshot));
+	plan.compiledPlanSnapshot =
+		BuildCompiledShaderOverridePlanSnapshot(*plan.configSnapshot);
+	if (plan.compiledPlanSnapshot && !plan.compiledPlanSnapshot->empty()) {
+		plan.staticReplacementSnapshot =
+			BuildStaticReplacementSnapshotFromCompiledPlans(
+				*plan.compiledPlanSnapshot);
+		plan.staticReplacementReady = plan.staticReplacementSnapshot != nullptr;
+	}
+}
+
 void StoreCompiledPsoPlan(
 	ID3D12PipelineState *pipelineState,
 	UINT64 reloadGeneration,
@@ -691,7 +705,6 @@ void StoreCompiledPsoPlan(
 	plan.valid = true;
 	plan.alwaysMiss = false;
 	plan.generation = reloadGeneration;
-	plan.configSnapshot = std::make_shared<const std::vector<Bunny::ShaderOverrideConfig>>(configSnapshot);
 	if (drawTargetPlan && drawDirectTargetPlan && drawMatchUsage &&
 		drawDirectDrawMatchUsage && drawDirectTextureChecksOnly) {
 		plan.drawTargetPlan = *drawTargetPlan;
@@ -701,14 +714,7 @@ void StoreCompiledPsoPlan(
 		plan.drawDirectTextureChecksOnly = *drawDirectTextureChecksOnly;
 		plan.drawDecisionMetadataValid = true;
 	}
-	plan.compiledPlanSnapshot =
-		BuildCompiledShaderOverridePlanSnapshot(configSnapshot);
-	if (plan.compiledPlanSnapshot && !plan.compiledPlanSnapshot->empty()) {
-		plan.staticReplacementSnapshot =
-			BuildStaticReplacementSnapshotFromCompiledPlans(
-				*plan.compiledPlanSnapshot);
-		plan.staticReplacementReady = plan.staticReplacementSnapshot != nullptr;
-	}
+	CompileShaderPlanSnapshots(plan, configSnapshot);
 	gPsoOverridePlans[pipelineState] = plan;
 	ReleaseSRWLockExclusive(&gPsoOverridePlansLock);
 }
@@ -896,7 +902,7 @@ UINT64 HashShaderOverrideNegativeCacheKey(
 	hash = HashCombine64(hash, key.reloadGeneration);
 	hash = HashCombine64(hash, key.preSkinGeneration);
 	hash = HashCombine64(hash, reinterpret_cast<uintptr_t>(key.pipelineState));
-	hash = HashCombine64(hash, key.vertexCount);
+	hash = HashCombine64(hash, key.vertexCount | (UINT64{key.explicitStages} << 32));
 	hash = HashCombine64(hash, key.indexCount);
 	hash = HashCombine64(hash, key.instanceCount);
 	hash = HashCombine64(hash, key.firstVertex);
@@ -1047,38 +1053,15 @@ bool TryFindCachedShaderOverrideDrawMatchUsageForPsoLocked(
 }
 
 
-void FindShaderOverridesForPsoLocked(
-	ID3D12PipelineState *pipelineState, bool dispatch,
-	std::vector<const Bunny::ShaderOverrideConfig*> *configs)
+static void BuildGraphicsOverrideMatchLocked(const DX12PsoShaderInfo &info, unsigned explicitStages,
+	DX12ShaderOverridePsoMatchCache &matchCache)
 {
-	if (TryFindCachedShaderOverridesForPsoLocked(pipelineState, dispatch, configs))
-		return;
-
-	DX12PsoShaderInfo info = {};
-	if (!DX12GetPipelineStateShaderInfo(pipelineState, &info))
-		return;
-
 	std::unordered_set<std::wstring> seen;
 	std::unordered_set<std::wstring> regexSeen;
-	DX12ShaderOverridePsoMatchCache matchCache;
-	matchCache.generation = gReloadGeneration;
-	if (dispatch) {
-		if (info.hasCS) {
-			AppendShaderOverrideForHashLocked(info.cs, &matchCache.dispatchConfigs, &seen);
-			AppendShaderRegexForShaderLocked(
-				info.cs, info.csModel,
-				&matchCache.regexDispatchConfigs, &regexSeen);
-		}
-		DX12ShaderOverridePsoMatchCache &stored =
-			gShaderOverridePsoMatchCache[pipelineState];
-		stored = std::move(matchCache);
-		BuildShaderOverrideConfigPointers(&stored, dispatch, configs);
-		return;
-	}
-
-	info.VisitGraphics([&](const char *, UINT64 hash, const std::string &model) {
+	info.VisitGraphicsStages([&](migoto::GraphicsShaderStage stage, const char *, UINT64 hash, const std::string &model) {
 		AppendShaderOverrideForHashLocked(hash, &matchCache.drawConfigs, &seen);
-		AppendShaderRegexForShaderLocked(hash, model, &matchCache.regexDrawConfigs, &regexSeen);
+		if (!(explicitStages & (1u << static_cast<unsigned>(stage))))
+			AppendShaderRegexForShaderLocked(hash, model, &matchCache.regexDrawConfigs, &regexSeen);
 	});
 	bool drawDirectHasNonTextureEffect = false;
 	matchCache.drawDirectTargetPlan =
@@ -1097,15 +1080,69 @@ void FindShaderOverridesForPsoLocked(
 	// stream on actual matches, so globally unioning every reachable TO target
 	// here only inflates descriptor/IA requirements for negative draws.
 	matchCache.drawTargetPlan = matchCache.drawDirectTargetPlan;
+}
+
+void FindShaderOverridesForPsoLocked(
+	ID3D12PipelineState *pipelineState, bool dispatch,
+	std::vector<const Bunny::ShaderOverrideConfig*> *configs)
+{
+	if (TryFindCachedShaderOverridesForPsoLocked(pipelineState, dispatch, configs))
+		return;
+
+	DX12PsoShaderInfo info = {};
+	if (!DX12GetPipelineStateShaderInfo(pipelineState, &info))
+		return;
+
+	DX12ShaderOverridePsoMatchCache matchCache;
+	matchCache.generation = gReloadGeneration;
+	if (dispatch) {
+		if (info.hasCS) {
+			std::unordered_set<std::wstring> seen, regexSeen;
+			AppendShaderOverrideForHashLocked(info.cs, &matchCache.dispatchConfigs, &seen);
+			AppendShaderRegexForShaderLocked(
+				info.cs, info.csModel,
+				&matchCache.regexDispatchConfigs, &regexSeen);
+		}
+		DX12ShaderOverridePsoMatchCache &stored =
+			gShaderOverridePsoMatchCache[pipelineState];
+		stored = std::move(matchCache);
+		BuildShaderOverrideConfigPointers(&stored, dispatch, configs);
+		return;
+	}
+
+	BuildGraphicsOverrideMatchLocked(info, 0, matchCache);
 	gShaderOverridePsoMatchCache[pipelineState] = std::move(matchCache);
 	BuildShaderOverrideConfigPointers(
 		&gShaderOverridePsoMatchCache[pipelineState], dispatch, configs);
 }
 
 
+static std::shared_ptr<const DX12CompiledPsoOverridePlan> CompileBoundShaderPlan(
+	ID3D12PipelineState *pipelineState, unsigned explicitStages)
+{
+	DX12ShaderOverridePsoMatchCache match;
+	auto plan = std::make_shared<DX12CompiledPsoOverridePlan>();
+	DX12AcquireShaderOverrideMatchLock(pipelineState);
+	DX12PsoShaderInfo info;
+	if (DX12GetPipelineStateShaderInfo(pipelineState, &info))
+		BuildGraphicsOverrideMatchLocked(info, explicitStages, match);
+	std::vector<const Bunny::ShaderOverrideConfig*> configs;
+	BuildShaderOverrideConfigPointers(&match, false, &configs);
+	std::vector<Bunny::ShaderOverrideConfig> snapshot;
+	CopyShaderOverrideConfigs(configs, &snapshot);
+	CompileShaderPlanSnapshots(*plan, std::move(snapshot));
+	plan->drawTargetPlan = std::move(match.drawTargetPlan);
+	plan->drawDirectTargetPlan = std::move(match.drawDirectTargetPlan);
+	plan->drawMatchUsage = match.drawMatchUsage;
+	plan->drawDirectDrawMatchUsage = match.drawMatchUsage;
+	plan->drawDirectTextureChecksOnly = match.drawDirectTextureChecksOnly;
+	ReleaseSRWLockExclusive(&gModLock);
+	return plan;
+}
+
 bool DX12ModCompileDrawDecision(
 	ID3D12PipelineState *pipelineState,
-	DX12CompiledDrawDecision *decision)
+	DX12CompiledDrawDecision *decision, unsigned explicitStages)
 {
 	if (!decision)
 		return false;
@@ -1132,14 +1169,19 @@ bool DX12ModCompileDrawDecision(
 	DX12DrawMatchUsage drawMatchUsage;
 	DX12DrawMatchUsage directDrawMatchUsage;
 
-	compiledMetadataHit = TryLoadCompiledPsoDrawDecisionMetadata(
-		pipelineState,
-		reloadGeneration,
-		&targetPlan,
-		&directTargetPlan,
-		&drawMatchUsage,
-		&directDrawMatchUsage,
-		&directTextureChecksOnly);
+	std::shared_ptr<const DX12CompiledPsoOverridePlan> boundPlan;
+	if (explicitStages && gHasShaderRegexes) {
+		boundPlan = CompileBoundShaderPlan(pipelineState, explicitStages);
+		targetPlan = boundPlan->drawTargetPlan;
+		directTargetPlan = boundPlan->drawDirectTargetPlan;
+		drawMatchUsage = boundPlan->drawMatchUsage;
+		directDrawMatchUsage = boundPlan->drawDirectDrawMatchUsage;
+		directTextureChecksOnly = boundPlan->drawDirectTextureChecksOnly;
+		compiledMetadataHit = true;
+	} else {
+		compiledMetadataHit = TryLoadCompiledPsoDrawDecisionMetadata(pipelineState, reloadGeneration,
+			&targetPlan, &directTargetPlan, &drawMatchUsage, &directDrawMatchUsage, &directTextureChecksOnly);
+	}
 	if (compiledMetadataHit) {
 		targetPlanResolved = true;
 		directTargetPlanResolved = true;
@@ -1185,7 +1227,7 @@ bool DX12ModCompileDrawDecision(
 		ReleaseSRWLockExclusive(&gModLock);
 	}
 
-	const bool shaderOverrides = compiledMetadataHit ? true : !configs.empty();
+	const bool shaderOverrides = boundPlan ? !boundPlan->configSnapshot->empty() : (compiledMetadataHit || !configs.empty());
 	if (!compiledMetadataHit) {
 		if (!cached)
 			drawMatchUsage = BuildDrawMatchUsageLocked(configs);
@@ -1220,6 +1262,10 @@ bool DX12ModCompileDrawDecision(
 		drawMatchUsage, directDrawMatchUsage,
 		directTextureChecksOnly,
 		descriptorTrackingNeeded);
+	if (boundPlan) {
+		decision->staticReplacementSnapshot = boundPlan->staticReplacementSnapshot;
+		decision->boundShaderPlan = std::move(boundPlan);
+	}
 	// Plan step 3.1: when every descriptor-relevant hashed texture override is
 	// an unconditional static replacement handled at descriptor write time,
 	// this decision's descriptor targets are already satisfied by the patched
@@ -1634,7 +1680,7 @@ bool DX12ModPrepareShaderOverrideReplacement(
 	bool hasActiveShaderOverrides,
 	const DX12IaHashState &iaState,
 	const DrawCallParameters &call,
-	const DX12DrawMatchUsage &drawMatchUsage,
+	const DX12CompiledDrawDecision &decision,
 	DX12ModIaReplacement *replacement,
 	bool &evaluatedDynamicCommands,
 	bool allowDescriptorIndependentNegativeCache,
@@ -1660,7 +1706,8 @@ bool DX12ModPrepareShaderOverrideReplacement(
 			pipelineState, iaState,
 			call.VertexCount, call.IndexCount, call.InstanceCount,
 			call.FirstVertex, call.FirstIndex, call.FirstInstance,
-			drawMatchUsage);
+			decision.targetDrawMatchUsage);
+		negativeCacheKey.explicitStages = decision.explicitStages;
 		if (TryFindShaderOverrideNegativeCache(negativeCacheKey)) {
 			return false;
 		}
@@ -1672,9 +1719,16 @@ bool DX12ModPrepareShaderOverrideReplacement(
 	std::shared_ptr<const std::vector<Bunny::ShaderOverrideConfig>> compiledSnapshot;
 	std::shared_ptr<const std::vector<DX12CompiledShaderOverridePlan>> compiledPlanSnapshot;
 	bool alwaysMiss = false;
-	bool compiledPlanHit = TryLoadCompiledPsoPlan(
-		pipelineState, reloadGeneration,
-		&compiledSnapshot, &compiledPlanSnapshot, &alwaysMiss);
+	bool compiledPlanHit;
+	if (const auto &plan = decision.boundShaderPlan) {
+		compiledSnapshot = plan->configSnapshot;
+		compiledPlanSnapshot = plan->compiledPlanSnapshot;
+		alwaysMiss = compiledSnapshot->empty();
+		compiledPlanHit = true;
+	} else {
+		compiledPlanHit = TryLoadCompiledPsoPlan(pipelineState, reloadGeneration,
+			&compiledSnapshot, &compiledPlanSnapshot, &alwaysMiss);
+	}
 	if (compiledPlanHit && alwaysMiss)
 		return false;
 	if (compiledPlanHit) {
@@ -1766,10 +1820,8 @@ bool DX12ModPrepareShaderOverrideReplacement(
 			executor,
 			pendingResourceViews,
 			*replacement)) {
-		StoreStaticReplacementForPso(
-			pipelineState,
-			reloadGeneration,
-			*replacement);
+		if (!decision.boundShaderPlan)
+			StoreStaticReplacementForPso(pipelineState, reloadGeneration, *replacement);
 		if (generatedStaticReplacement) {
 			*generatedStaticReplacement =
 				std::make_shared<const DX12ModIaReplacement>(*replacement);
@@ -2213,9 +2265,23 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 }
 
 
-std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
-	ID3D12PipelineState *pipelineState, bool *retryBinding)
+// An accepted explicit copy of the game bytecode also suppresses ShaderRegex.
+static unsigned ExplicitShaderStages(const DX12BinaryPipeline *pipeline)
 {
+	unsigned mask = 0;
+	if (pipeline) {
+		for (size_t i = 0; i < pipeline->shaders.size(); ++i)
+			if (pipeline->shaders[i] && !pipeline->shaders[i]->fromRegex)
+				mask |= 1u << i;
+	}
+	return mask;
+}
+
+std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
+	ID3D12PipelineState *pipelineState, bool *retryBinding, unsigned *explicitStages)
+{
+	if (explicitStages)
+		*explicitStages = 0;
 	if (retryBinding)
 		*retryBinding = false;
 	if (!pipelineState || !DX12ModHasShaderFixes())
@@ -2228,12 +2294,16 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	const UINT64 generation = gReloadGeneration;
 	const auto found = gPsoRecords.find(pipelineState);
 	if (found == gPsoRecords.end() || found->second.replacementNoopGeneration == generation) {
+		if (explicitStages && found != gPsoRecords.end())
+			*explicitStages = ExplicitShaderStages(found->second.previousReplacement.get());
 		ReleaseSRWLockShared(&gModLock);
 		return {};
 	}
 	const auto &source = found->second;
 	if (source.replacement) {
 		auto cached = source.replacement;
+		if (explicitStages)
+			*explicitStages = ExplicitShaderStages(cached.get());
 		ReleaseSRWLockShared(&gModLock);
 		return cached;
 	}
@@ -2302,6 +2372,12 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 		result = target.replacement;
 		if (!result && resolution == DX12ShaderFixResolution::RetryWithPrevious && target.previousReplacement == previous)
 			result = previous;
+		if (explicitStages) {
+			const auto *bound = result.get();
+			if (!bound && target.replacementNoopGeneration == generation)
+				bound = target.previousReplacement.get();
+			*explicitStages = ExplicitShaderStages(bound);
+		}
 	}
 	ReleaseSRWLockExclusive(&gModLock);
 	if (published && !warning.empty()) {

@@ -215,9 +215,10 @@ ID3D12PipelineState *DX12CommandListStateCapture::PipelineState(
 	const UINT64 generation = DX12ModGetReloadGenerationFast();
 	std::shared_ptr<const DX12BinaryPipeline> replacement;
 	bool retryBinding = false;
+	unsigned explicitStages = 0;
 	if (pipelineState && DX12ModHasShaderFixes()) {
 		DX12_PROF_STAGE_SCOPE(PsoCacheLookup);
-		replacement = DX12ModGetReplacementPipelineState(pipelineState, &retryBinding);
+		replacement = DX12ModGetReplacementPipelineState(pipelineState, &retryBinding, &explicitStages);
 	}
 	if (replacement)
 		DX12RetainRecordedPipelineObject(commandList, runtimeState, replacement->pipeline.Get());
@@ -233,9 +234,9 @@ ID3D12PipelineState *DX12CommandListStateCapture::PipelineState(
 	}
 	if (tracking.trackPsoState) {
 		if (runtimeState) {
-			DX12CommandListRuntime::RememberPipelineState(runtimeState, pipelineState);
+			DX12CommandListRuntime::RememberPipelineState(runtimeState, pipelineState, explicitStages);
 		} else {
-			DX12CommandListRuntime::RememberPipelineState(commandList, pipelineState);
+			DX12CommandListRuntime::RememberPipelineState(commandList, pipelineState, explicitStages);
 			runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
 		}
 	}
@@ -244,6 +245,7 @@ ID3D12PipelineState *DX12CommandListStateCapture::PipelineState(
 	if (runtimeState) {
 		runtimeState->pipelineBindingGeneration = tracking.trackPsoState && !retryBinding ? generation : 0;
 		runtimeState->boundReplacement = std::move(replacement);
+		runtimeState->boundExplicitStages = explicitStages;
 	}
 	return activePipelineState;
 }

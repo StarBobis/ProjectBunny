@@ -74,12 +74,13 @@ public:
 	ID3D12PipelineState *pipelineState = nullptr;
 	UINT64 reloadGeneration = 0;
 	bool activeShaderOverrides = false;
+	unsigned explicitStages = 0;
 
 	bool operator==(const DX12PsoDecisionCacheDrawKey &other) const
 	{
 		return pipelineState == other.pipelineState &&
 			reloadGeneration == other.reloadGeneration &&
-			activeShaderOverrides == other.activeShaderOverrides;
+			activeShaderOverrides == other.activeShaderOverrides && explicitStages == other.explicitStages;
 	}
 };
 
@@ -91,7 +92,7 @@ public:
 		size_t hash = reinterpret_cast<size_t>(key.pipelineState);
 		hash ^= key.reloadGeneration + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
 		hash ^= static_cast<size_t>(key.activeShaderOverrides) * 0xff51afd7ed558ccdull;
-		return hash;
+		return hash ^ (static_cast<size_t>(key.explicitStages) * 0x9e3779b9u);
 	}
 };
 
@@ -203,6 +204,7 @@ public:
 		ID3D12PipelineState *pipelineState,
 		UINT64 reloadGeneration,
 		bool activeShaderOverrides,
+		unsigned explicitStages,
 		DX12CompiledDrawDecision *decision)
 	{
 		if (!decision)
@@ -212,6 +214,7 @@ public:
 		key.pipelineState = pipelineState;
 		key.reloadGeneration = reloadGeneration;
 		key.activeShaderOverrides = activeShaderOverrides;
+		key.explicitStages = explicitStages;
 
 		std::unordered_map<
 			DX12PsoDecisionCacheDrawKey,
@@ -229,12 +232,14 @@ public:
 		ID3D12PipelineState *pipelineState,
 		UINT64 reloadGeneration,
 		bool activeShaderOverrides,
+		unsigned explicitStages,
 		const DX12CompiledDrawDecision &decision)
 	{
 		DX12PsoDecisionCacheDrawKey key;
 		key.pipelineState = pipelineState;
 		key.reloadGeneration = reloadGeneration;
 		key.activeShaderOverrides = activeShaderOverrides;
+		key.explicitStages = explicitStages;
 
 		if (DX12PsoDecisionCacheUtils::DrawEntries.find(key) ==
 				DX12PsoDecisionCacheUtils::DrawEntries.end()) {

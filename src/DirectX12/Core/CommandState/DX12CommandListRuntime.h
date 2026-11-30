@@ -148,8 +148,8 @@ public:
 		DX12SimulateContext *state,
 		bool hasShaderOverrides);
 	static void InvalidateResolvedDrawPlan(DX12SimulateContext *state);
-	static void RememberPipelineState(DX12SimulateContext *state, ID3D12PipelineState *pipelineState);
-	static void RememberPipelineState(ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState);
+	static void RememberPipelineState(DX12SimulateContext *state, ID3D12PipelineState *pipelineState, unsigned explicitStages = 0);
+	static void RememberPipelineState(ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState, unsigned explicitStages = 0);
 	static void ResetIa(DX12SimulateContext *state);
 	static void ResetIa(ID3D12GraphicsCommandList *commandList);
 	// Full IA rebuild that preserves the pre-skin redirect negative cache

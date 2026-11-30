@@ -790,6 +790,7 @@ public:
 	UINT64 targetPlanFingerprint = 0;
 	UINT64 iaFingerprint = 0;
 	uint32_t fingerprintKind = 0;
+	unsigned explicitStages = 0;
 	bool indexed = false;
 	uint32_t vertexCount = 0;
 	uint32_t indexCount = 0;
@@ -807,7 +808,7 @@ public:
 			preSkinGeneration == other.preSkinGeneration &&
 			targetPlanFingerprint == other.targetPlanFingerprint &&
 			iaFingerprint == other.iaFingerprint &&
-			fingerprintKind == other.fingerprintKind &&
+			fingerprintKind == other.fingerprintKind && explicitStages == other.explicitStages &&
 			indexed == other.indexed &&
 			vertexCount == other.vertexCount &&
 			indexCount == other.indexCount &&
@@ -836,7 +837,7 @@ public:
 		hash = Mix(hash, key.preSkinGeneration);
 		hash = Mix(hash, key.targetPlanFingerprint);
 		hash = Mix(hash, key.iaFingerprint);
-		hash = Mix(hash, key.fingerprintKind);
+		hash = Mix(hash, key.fingerprintKind | (UINT64{key.explicitStages} << 32));
 		hash = Mix(hash, key.indexed ? 1 : 0);
 		hash = Mix(hash, key.vertexCount);
 		hash = Mix(hash, key.indexCount);
@@ -1073,7 +1074,7 @@ public:
 		const DX12IaDrawInvocation &draw)
 	{
 		const DX12DrawMatchUsage &usage = decision.directTargetDrawMatchUsage;
-		return entry.valid && entry.pipelineState == state.pipelineState &&
+		return entry.valid && entry.pipelineState == state.pipelineState && entry.explicitStages == decision.explicitStages &&
 			entry.reloadGeneration == decision.reloadGeneration &&
 			entry.preSkinGeneration == preSkinGeneration &&
 			entry.contentGeneration == contentGeneration &&
@@ -1130,6 +1131,7 @@ public:
 			state->resolvedDraw.residentDrawNegativeCache[ResidentNegativeSlot(draw)];
 		const DX12DrawMatchUsage &usage = decision.directTargetDrawMatchUsage;
 		entry.pipelineState = state->pipelineState;
+		entry.explicitStages = decision.explicitStages;
 		entry.reloadGeneration = decision.reloadGeneration;
 		entry.preSkinGeneration = preSkinGeneration;
 		entry.contentGeneration = contentGeneration;
@@ -2667,6 +2669,7 @@ public:
 				iaCacheKey.iaViewFingerprint,
 				0,
 				draw);
+			psoPreFilterKey.explicitStages = drawDecision->explicitStages;
 			psoPreFilterKeyValid = true;
 			if (DX12IaReplacementExecutor::TryFindPsoDrawFastReject(psoPreFilterKey)
 				&& !drawDecision->targetPlanHasDescriptorTargets) {
@@ -2793,6 +2796,7 @@ public:
 					drawDecision->targetDrawMatchUsage,
 					*activeIaState,
 					draw);
+				psoIaNegKey.explicitStages = drawDecision->explicitStages;
 				DX12_PROF_CPU_STAGE(
 					"IaReplacement",
 					"build_pso_ia_negative_key",
@@ -2836,7 +2840,7 @@ public:
 			const bool preparedReplacement = DX12ModPrepareShaderOverrideReplacement(
 				commandList, runtimeState.pipelineState, activeShaderOverrides,
 				*activeIaState, draw.Parameters(),
-				drawDecision->targetDrawMatchUsage,
+				*drawDecision,
 				&iaReplacement, evaluatedDynamicCommands,
 				shaderOverrideNegativeCacheAllowed,
 				runtimeState.device,

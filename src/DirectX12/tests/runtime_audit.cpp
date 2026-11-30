@@ -3778,7 +3778,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 132;
+	constexpr UINT width = 143;
 	constexpr UINT readbackPitch = (width * sizeof(UINT) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
 		/ D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 	tex.Width = width;
@@ -3979,8 +3979,9 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		MigotoCommandVmUtils::SetGlobal(L"$stage_order", 0);
 		MigotoCommandVmUtils::SetGlobal(L"$matched_geometry_model", 0);
 		drawPatch(27+i);
-		Require(MigotoCommandVmUtils::LookupVariable({}, L"$matched_geometry_model") == 1,
-			"model-only ShaderRegex invokes the geometry command on the actual draw");
+		const bool explicitGeometry = (masks[i] & 4) != 0;
+		Require(MigotoCommandVmUtils::LookupVariable({}, L"$matched_geometry_model") == (explicitGeometry ? 0 : 1),
+			"model-only GS command follows the accepted geometry file independently of HS and DS");
 		Require(MigotoCommandVmUtils::LookupVariable({}, L"$stage_order") == 123,
 			"draw executes hull, domain and geometry INI commands in DX11 stage order");
 	}
@@ -3989,9 +3990,14 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	const HANDLE held = CreateFileW(stages[0].file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
 	Require(held != INVALID_HANDLE_VALUE, "hold the hull shader binary during the first bind");
 	configurePatch("");
+	MigotoCommandVmUtils::SetGlobal(L"$matched_geometry_model", 0);
 	drawPatch(33);
+	Require(MigotoCommandVmUtils::LookupVariable({}, L"$matched_geometry_model") == 1,
+		"transient read failure leaves the bound game geometry shader eligible");
 	CloseHandle(held);
 	drawPatch(34); // Same PSO, same config, file available again.
+	Require(MigotoCommandVmUtils::LookupVariable({}, L"$matched_geometry_model") == 1,
+		"successful retry suppresses the GS regex without another reload");
 	for (UINT i = 0; i < stages.size(); ++i) {
 		configurePatch("", i);
 		drawPatch(35+i);
@@ -4403,6 +4409,61 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	drawRejectedFile(131, pipeline.Get()); // Alpha comes from the explicit VS; blue comes from the regex PS.
 	std::filesystem::remove(vsFile);
 	std::filesystem::remove(psFile);
+
+	std::ostringstream stageRules;
+	stageRules << "[Constants]\nglobal $by_hash=0\nglobal $by_ps=0\nglobal $shared=0\n"
+		"[ShaderOverrideExact]\nhash=" << std::hex << shaders.ps << "\nrun=CommandListHash\n"
+		"[CommandListHash]\n$by_hash=$by_hash+1\n"
+		"[ShaderRegexPixel]\nshader_model=ps_5_0\nrun=CommandListPixel\n[ShaderRegexPixel.Pattern]\n" << vertexColor <<
+		"\n[CommandListPixel]\n$by_ps=$by_ps+1\n"
+		"[ShaderRegexShared]\nshader_model=vs_5_0 ps_5_0\nrun=CommandListShared\n"
+		"[CommandListShared]\n$shared=$shared+1\n";
+	const auto commandDraw = [&](ID3D12GraphicsCommandList *commands, UINT x, unsigned psCommands, unsigned sharedCommands) {
+		for (const auto *variable : {L"$by_hash", L"$by_ps", L"$shared"})
+			MigotoCommandVmUtils::SetGlobal(variable, 0);
+		selectPixel(commands, x);
+		commands->DrawInstanced(3, 1, 0, 0);
+		MigotoCommandVmUtils::State vm;
+		Require(vm.Evaluate(L"$by_hash", {}) == 1, "direct ShaderOverride stays active");
+		Require(vm.Evaluate(L"$by_ps", {}) == psCommands, "only the eligible PS links its pattern command");
+		Require(vm.Evaluate(L"$shared", {}) == sharedCommands, "a shared VS/PS group runs once on an eligible stage");
+	};
+	writeFix(shaders.ps, "ps", greenShader);
+	loadRules(stageRules.str());
+	list->SetPipelineState(pipeline.Get());
+	commandDraw(list, 132, 0, 1);
+	writeFix(shaders.vs, "vs", halfAlpha);
+	loadRules(stageRules.str());
+	list->SetPipelineState(pipeline.Get());
+	commandDraw(list, 133, 0, 0);
+	std::filesystem::remove(psFile);
+	std::filesystem::remove(vsFile);
+	loadRules(stageRules.str());
+	List afterReload(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, pipeline.Get());
+	bindGeometry(afterReload.list.Get());
+	commandDraw(afterReload.list.Get(), 134, 1, 1);
+	commandDraw(list, 135, 0, 0); // Same PSO and generation, still bound to the explicit shaders.
+	commandDraw(afterReload.list.Get(), 136, 1, 1);
+	Check(afterReload.list->Close());
+	list->SetPipelineState(pipeline.Get());
+	commandDraw(list, 137, 1, 1);
+
+	const auto skipRule = patchRule(blueMov, "handling=skip\n");
+	loadRules(skipRule);
+	regexDraw(138, pipeline.Get());
+	std::ofstream(psFile, std::ios::binary).write(static_cast<const char *>(ps->GetBufferPointer()), ps->GetBufferSize());
+	loadRules(skipRule);
+	regexDraw(139, pipeline.Get()); // An identical explicit file suppresses the static skip.
+	writeFix(shaders.ps, "ps", incompatiblePixel);
+	loadRules(skipRule);
+	drawRejectedFile(140, pipeline.Get()); // The retained explicit copy still suppresses it.
+	std::filesystem::remove(psFile);
+	loadRules(skipRule);
+	regexDraw(141, pipeline.Get());
+	writeFix(shaders.ps, "ps", incompatiblePixel);
+	loadRules(skipRule);
+	drawRejectedFile(142, pipeline.Get()); // No usable explicit file: the regex skip is active.
+	std::filesystem::remove(psFile);
 	std::filesystem::remove(path);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -4420,7 +4481,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	Check(copyList->Close());
 	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ID3D12CommandList *batch[]{native, DX12WrapperRuntimeUtils::UnwrapCommandList(initial.list.Get()),
-		DX12WrapperRuntimeUtils::UnwrapCommandList(reset.list.Get()), copyList};
+		DX12WrapperRuntimeUtils::UnwrapCommandList(reset.list.Get()),
+		DX12WrapperRuntimeUtils::UnwrapCommandList(afterReload.list.Get()), copyList};
 	queue->ExecuteCommandLists(ARRAYSIZE(batch), batch);
 	Drain(device, queue.Get());
 
@@ -4463,7 +4525,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		0, green, 0, red, 0, red, red, red, red, 0, 0, red, red, 0, red,
 		blue, green, 0xff00ffff, 0xff00ffff, green, 0, green, red, blue, red, red, red, red, red,
 		blue, blue, red, 0, red, 0, red, red, blue, green, green, blue, blue, red,
-		red, red, blue, 0x80ff0000};
+		red, red, blue, 0x80ff0000,
+		green, green, red, green, red, red, 0, red, red, 0, 0};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);

@@ -37,7 +37,7 @@ bool DX12ModHasActiveShaderOverrides();
 bool DX12ModHasShaderFixes();
 bool DX12ModCompileDrawDecision(
 	ID3D12PipelineState *pipelineState,
-	DX12CompiledDrawDecision *decision);
+	DX12CompiledDrawDecision *decision, unsigned explicitStages);
 bool DX12ModNeedsShaderDescriptorTracking();
 bool DX12ModGetPipelineStateSkipFlags(
 	ID3D12PipelineState *pipelineState,
@@ -80,7 +80,7 @@ bool DX12ModPrepareShaderOverrideReplacement(
 	bool hasActiveShaderOverrides,
 	const DX12IaHashState &iaState,
 	const DrawCallParameters &call,
-	const DX12DrawMatchUsage &drawMatchUsage,
+	const DX12CompiledDrawDecision &decision,
 	DX12ModIaReplacement *replacement,
 	bool &evaluatedDynamicCommands,
 	bool allowNegativeCache = true,
@@ -195,7 +195,7 @@ void DX12ModRecordComputePipelineState(
 	ID3D12Device *device, ID3D12PipelineState *pipelineState,
 	const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc);
 std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
-	ID3D12PipelineState *pipelineState, bool *retryBinding = nullptr);
+	ID3D12PipelineState *pipelineState, bool *retryBinding = nullptr, unsigned *explicitStages = nullptr);
 #include "ModState/DX12PreSkinDispatchOverride.h"
 bool DX12ModGetCachedPreSkinProbeResult(
 	ID3D12GraphicsCommandList *commandList,

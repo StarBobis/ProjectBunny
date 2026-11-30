@@ -458,6 +458,7 @@ public:
 	UINT64 reloadGeneration = 0;
 	UINT64 preSkinGeneration = 0;
 	ID3D12PipelineState *pipelineState = nullptr;
+	unsigned explicitStages = 0;
 	uint32_t vertexCount = 0;
 	uint32_t indexCount = 0;
 	uint32_t instanceCount = 0;
@@ -479,7 +480,7 @@ public:
 	{
 		return reloadGeneration == other.reloadGeneration &&
 			preSkinGeneration == other.preSkinGeneration &&
-			pipelineState == other.pipelineState &&
+			pipelineState == other.pipelineState && explicitStages == other.explicitStages &&
 			vertexCount == other.vertexCount &&
 			indexCount == other.indexCount &&
 			instanceCount == other.instanceCount &&
@@ -3967,7 +3968,7 @@ void FindShaderOverridesForPsoLocked(
 
 bool DX12ModCompileDrawDecision(
 	ID3D12PipelineState *pipelineState,
-	DX12CompiledDrawDecision *decision);
+	DX12CompiledDrawDecision *decision, unsigned explicitStages);
 
 
 bool DX12ModHasAnyDirectIaTextureOverrideCandidate(
@@ -4004,7 +4005,7 @@ bool DX12ModPrepareShaderOverrideReplacement(
 	bool hasActiveShaderOverrides,
 	const DX12IaHashState &iaState,
 	const DrawCallParameters &call,
-	const DX12DrawMatchUsage &drawMatchUsage,
+	const DX12CompiledDrawDecision &decision,
 	DX12ModIaReplacement *replacement,
 	bool &evaluatedDynamicCommands,
 	bool allowDescriptorIndependentNegativeCache,
