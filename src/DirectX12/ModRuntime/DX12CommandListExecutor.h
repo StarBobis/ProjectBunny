@@ -1519,15 +1519,11 @@ public:
 
 	void RememberCustomComputeResource(const Bunny::CommandListTarget &target, const std::wstring &name)
 	{
-		if (target.kind != Bunny::CommandListTargetKind::ShaderResource &&
-			target.kind != Bunny::CommandListTargetKind::UnorderedAccessView)
-			return;
-		const auto type = target.kind == Bunny::CommandListTargetKind::ShaderResource ?
-			D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-		if (!_wcsicmp(name.c_str(), L"null"))
+		const auto type = DescriptorRangeTypeForTarget(target.kind);
+		if (type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV && !_wcsicmp(name.c_str(), L"null"))
 			mComputeResources.erase({type, target.slot});
 		else
-			mComputeResources.insert_or_assign({type, target.slot}, name);
+			mComputeResources.insert_or_assign({type, target.slot}, DX12ComputeResourceRef::Capture(name));
 	}
 
 	bool DispatchCustomShader(const Bunny::DX12CustomShaderElementSpec &spec, const std::array<UINT, 3> &groups,
@@ -1571,6 +1567,7 @@ public:
 				continue;
 			if (action.target.stage == Bunny::CommandListShaderStage::Compute &&
 				(action.kind == Bunny::CommandListActionKind::SetShaderResource ||
+				 action.kind == Bunny::CommandListActionKind::SetConstantBuffer ||
 				 action.kind == Bunny::CommandListActionKind::SetUnorderedAccessView)) {
 				RememberCustomComputeResource(action.target, action.resource);
 			} else if (action.kind == Bunny::CommandListActionKind::ResourceAssignment) {
@@ -2438,7 +2435,7 @@ public:
 	// Current pixel shader-resource assignments by slot ("ps-t100 = X" seen
 	// so far in this run), captured for custom element draws.
 	std::unordered_map<UINT, std::wstring> mPixelShaderResourceNames;
-	DX12ComputeResources mComputeResources;
+	DX12DispatchSlotMap mComputeResources;
 	std::unique_ptr<DX12CustomComputeSession> mComputeSession;
 	std::vector<migoto::InputLayoutElementOverride> mPendingLayout;
 	DX12CallerInputLayout mActiveLayout;

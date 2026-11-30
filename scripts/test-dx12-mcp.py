@@ -656,6 +656,41 @@ def run(client, target, work):
                                           "run=CustomShaderAux\nif compute_dispatch_succeeded == 0") + custom_section
     check_dispatch(custom_rules, expected, 15234)
     check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=null"), bytes(48), 15234)
+    # Feed the result of the independent shader into the game's t0. The captured game UAV
+    # now exposes the actual bytes read through both custom CBVs and the restored game constants.
+    (work / "custom-constants.hlsl").write_text(
+        "cbuffer First:register(b2){uint4 head:packoffset(c0);uint4 tail:packoffset(c15);};"
+        "cbuffer Second:register(b5){uint4 other;};RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+        "uint4 v=head^tail^other^uint4(1,2,3,4);"
+        "for(uint k=0;k<4;++k) dst[id.x*4+k]=v[k];}", encoding="ascii")
+    constants_rule = dispatch_rules.replace("handling=skip",
+        "run=CustomShaderCB\nif compute_dispatch_succeeded\ncs-t0=ResourceCBOutput\nelse\nhandling=skip\nendif")
+    constant_sections = (cb_resources + other_resource +
+        "[ResourceCBOutput]\ntype=RWStructuredBuffer\nstride=4\narray=12\n"
+        "[CustomShaderCB]\ncs=custom-constants.hlsl\ncs-u0=ResourceCBOutput\n")
+    def custom_constants(bindings, words, extra=""):
+        check_dispatch(constants_rule + constant_sections + bindings + "\ndispatch=1,1,1\n" + extra,
+                       bytes(48) if words is None else struct.pack("<4I", *(v ^ (k + 1) for k, v in enumerate(words))) * 3,
+                       1234)
+    zero_words = (0, 0, 0, 0)
+    (work / "dispatch-mask.buf").write_bytes(page)
+    custom_constants("ResourceAlias=ref ResourceMask\ncs-cb2=ref ResourceAlias\nResourceAlias=ref ResourceOther\n"
+                     "cs-cb5=ResourceOther", tuple(a ^ b ^ c for a, b, c in zip(masks, tail, other)))
+    custom_constants("ResourceCopy=copy ResourceMask\ncs-cb2=ResourceCopy\ncs-cb5=null",
+                     tuple(a ^ b for a, b in zip(masks, tail)))
+    (work / "dispatch-mask.buf").write_bytes(bytes.fromhex("aa bb cc dd ee ff"))
+    custom_constants("cs-cb2=ResourceMask\ncs-cb5=null", (0xddccbbaa, 0xffee, 0, 0))
+    custom_constants("cs-cb2=null\ncs-cb5=null", zero_words)
+    custom_constants("cs-cb2=ResourceMissing\ncs-cb5=null", None)
+    custom_constants("cs-cb2=ResourceMask", None)
+    # The nested shader first writes a short UAV, then the outer shader reads it as a CBV.
+    # A dispatch that binds that same UAV for writing as well must fail.
+    nested = ("[CustomShaderProduce]\ncs=cmd-dispatch.hlsl\ncs-u0=ResourceProduced\ndispatch=1,1,1\n"
+              "[ResourceProduced]\ntype=RWStructuredBuffer\nstride=4\narray=1\n")
+    producer = "cs-cb5=null\nrun=CustomShaderProduce\ncs-cb2=ResourceProduced\n"
+    custom_constants(producer + "cs-u0=ResourceCBOutput", (37, 0, 0, 0), nested)
+    custom_constants(producer + "cs-u0=ResourceProduced", None, nested)
     # A matching regex alone must be able to issue the same independent CS.
     for binding, output in (("ResourceAux", expected), ("null", bytes(48))):
         cfg.write_text(base_config + "\n[ShaderRegexAux]\nshader_model=cs_5_0\nrun=CustomShaderAux\n"

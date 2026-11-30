@@ -256,25 +256,19 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		case Kind::HandlingSkip:
 			skip = true;
 			break;
+		case Kind::SetConstantBuffer:
 		case Kind::SetShaderResource:
 		case Kind::SetUnorderedAccessView:
 			if (!plan.programs->shaders.empty())
 				recording.Executor(vm.call).RememberCustomComputeResource(action.target, action.resource);
 			if (!shader) {
-				const auto type = action.kind == Kind::SetShaderResource ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+				const auto type = DescriptorRangeTypeForTarget(action.target.kind);
 				callerResources.insert_or_assign({type, action.target.slot}, DX12ComputeResourceRef::Capture(action.resource));
 			}
 			break;
 		case Kind::ResourceAssignment:
 			if (plan.generation == DX12ModGetReloadGenerationFast())
 				recording.Executor(vm.call).RegisterResourceAliasFromAction(action);
-			break;
-		case Kind::SetConstantBuffer:
-			if (shader)
-				shader->bindingsValid = false;
-			else
-				callerResources.insert_or_assign({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, action.target.slot},
-					DX12ComputeResourceRef::Capture(action.resource));
 			break;
 		case Kind::SetShader:
 			// This path replays the caller pipeline. Never dispatch into a

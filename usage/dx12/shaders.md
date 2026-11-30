@@ -98,7 +98,7 @@ stride = 4
 filename = constants.buf
 ```
 
-找不到资源、根 SRV/UAV 缓冲区过短或无法复制整组绑定时，显式派发会跳过，原本要执行的游戏派发继续使用原配置。`handling = skip` 仍然生效。根 SRV/UAV 的 `null`、独立 CustomShader 的自定义常量缓冲区和逐条切换 `cs` 仍待接入。无界描述符表及直接索引资源堆的游戏管线目前可以单独改绑根缓冲区和内联根常量。
+找不到资源、根 SRV/UAV 缓冲区过短或无法复制整组绑定时，显式派发会跳过，原本要执行的游戏派发继续使用原配置。`handling = skip` 仍然生效。根 SRV/UAV 的 `null` 和逐条切换 `cs` 仍待接入。无界描述符表及直接索引资源堆的游戏管线目前可以单独改绑根缓冲区和内联根常量。
 
 要在同一次游戏派发中另运行一个计算着色器，可以从哈希段、计算正则组或命名 CommandList 调用带有独立 CS 的 CustomShader。例如下面的 Mod 按游戏的线程组数写入自己的缓冲区，游戏随后继续使用原管线和原 UAV。
 
@@ -109,8 +109,13 @@ run = CustomShaderAux
 
 [CustomShaderAux]
 cs = aux.hlsl
+cs-cb2 = ref ResourceAuxConstants
 cs-u0 = ResourceAux
 draw = from_caller
+
+[ResourceAuxConstants]
+type = Buffer
+filename = aux-constants.buf
 
 [ResourceAux]
 type = RWStructuredBuffer
@@ -119,6 +124,8 @@ array = 1024
 ```
 
 `aux.hlsl` 的 `u0` 对应 `ResourceAux`，着色器应自行检查写入下标。也可以写 `dispatch = x, y, z` 指定组数。一次 `run` 会在调用处依次执行 CustomShader 的 pre 和 post。写成 `post run = CustomShaderAux` 可将整个调用移至游戏派发之后。随后可用 `if compute_dispatch_succeeded` 检查结果。至少一次派发成功、且该次调用的派发均成功时，结果为 1。着色器缺失、所需资源未绑定或组数无效时，结果为 0。
+
+如果 `aux.hlsl` 声明了 `cbuffer Settings : register(b2) { float4 tint; };`，文件开头的四个浮点数就是 `tint`。独立 CS 也能从 GPU 复制的缓冲区和此前派发写入的 Mod UAV 读取常量。每个反射到的常量槽都要赋值，需要全零时写 `cs-cb2 = null`。对于 `space0` 中从 `b2` 开始、长度为 2 的常量缓冲区数组，分别指定 `cs-cb2` 和 `cs-cb3`。同一次派发将同一缓冲区同时用作常量和可写 UAV 时，派发失败。
 
 ## 按着色器模型与指令匹配
 

@@ -5005,9 +5005,9 @@ void TestNativePaletteUploads(ID3D12Device *device)
 	spec.sourceDir = path.parent_path().wstring();
 	spec.stageFiles[5] = shaderPath.filename().wstring();
 	spec.hasStage[5] = true;
-	const DX12ComputeResources bindings{
-		{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0}, L"ResourceOwnedPalette"},
-		{{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0}, L"ResourcePaletteResult"}};
+	const DX12DispatchSlotMap bindings{
+		{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0}, DX12ComputeResourceRef::Capture(L"ResourceOwnedPalette")},
+		{{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0}, DX12ComputeResourceRef::Capture(L"ResourcePaletteResult")}};
 	const bool ran = DX12RunCustomCompute(device, drawRecording.list.Get(), spec, bindings, {2, 1, 1}, session, nullptr);
 	std::filesystem::remove(shaderPath);
 	Require(ran, "bind the nonzero palette slice directly in the small compute table");
@@ -5218,10 +5218,10 @@ void TestNamedComputeBufferViews(ID3D12Device *device)
 
 void TestCustomComputeCommands(ID3D12Device *device)
 {
-	const auto compile = [](std::string_view source) {
+	const auto compile = [](std::string_view source, const char *profile = "cs_5_0") {
 		ComPtr<ID3DBlob> code;
 		Check(D3DCompile(source.data(), source.size(), nullptr, nullptr, nullptr,
-			"main", "cs_5_0", 0, 0, &code, nullptr));
+			"main", profile, 0, 0, &code, nullptr));
 		return code;
 	};
 	const auto prefix = L"custom-compute-" + std::to_wstring(GetCurrentProcessId());
@@ -5230,8 +5230,9 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	const auto second = std::filesystem::current_path() / (prefix + L"-b.cso");
 	const auto textureWrite = std::filesystem::current_path() / (prefix + L"-texture-write.cso");
 	const auto textureRead = std::filesystem::current_path() / (prefix + L"-texture-read.cso");
-	const auto writeShader = [&](const std::filesystem::path &file, std::string_view source) {
-		const auto code = compile(source);
+	const auto constantArray = std::filesystem::current_path() / (prefix + L"-constants.cso");
+	const auto writeShader = [&](const std::filesystem::path &file, std::string_view source, const char *profile = "cs_5_0") {
+		const auto code = compile(source, profile);
 		std::ofstream output(file, std::ios::binary);
 		output.write(static_cast<const char *>(code->GetBufferPointer()), code->GetBufferSize());
 	};
@@ -5240,6 +5241,10 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		"[numthreads(1,1,1)] void main() { work[0] = src[0] + params[87]; }");
 	writeShader(second, "Buffer<float4> src : register(t0); RWStructuredBuffer<float4> outbuf : register(u0);"
 		"[numthreads(1,1,1)] void main() { outbuf[0] = src[0] * 3; }");
+	writeShader(constantArray, "struct Values { float4 head; float4 pad[14]; float4 tail; };"
+		"ConstantBuffer<Values> blocks[2] : register(b2); RWStructuredBuffer<float4> dst : register(u0);"
+		"[numthreads(1,1,1)] void main() { dst[0] = blocks[0].head + blocks[0].tail + 2 * blocks[1].head + blocks[1].tail; }",
+		"cs_5_1");
 	writeShader(textureWrite, "RWTexture2D<uint> flat : register(u0); RWTexture2DArray<uint4> layers : register(u2);"
 		"[numthreads(2,1,2)] void main(uint3 thread : SV_DispatchThreadID) {"
 		" if (thread.z == 0) flat[thread.xy] = thread.x + 30;"
@@ -5259,6 +5264,9 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"[ResourceComputeSnapshot]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\n"
 			"[ResourceComputeSnapshotAlias]\n"
 			"[ResourceComputeOutput]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
+			"[ResourceCBResult]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
+			"[CustomShaderConstantArray]\ncs=" << constantArray.filename().string() <<
+			"\ncs-cb2=ResourceComputeInput\ncs-cb3=ResourceComputeOutput\ncs-u0=ResourceCBResult\ndispatch=1,1,1\n"
 			"[ResourceNativeOutput]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=1\n"
 			"[CommandListComputePair]\nResourceVertexSnapshot=copy vb0\nResourceComputeWriteView=ref ResourceComputeWork\n"
 			"x87=0.5\ny87=2\nz87=3\nw87=4\nrun=CustomShaderComputeA\n"
@@ -5360,6 +5368,9 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	Require(input && EnsureResourceSrvLocked(device, input, 0, 0, input->format) &&
 		nativeOutput && EnsureResourceUavLocked(device, nativeList, nativeOutput, 0, 0, true, nullptr,
 		nativeOutput->format), "build original compute descriptors");
+	// These two buffers belong to the simulated game and outlive its submitted commands.
+	const ComPtr<ID3D12Resource> gameInput = input->resource;
+	const ComPtr<ID3D12Resource> gameOutput = nativeOutput->uavResource;
 	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
 		D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 	ComPtr<ID3D12DescriptorHeap> nativeHeap;
@@ -5475,6 +5486,12 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	Require(RunNamedCommandList(device, other.list.Get(), L"CommandListComputeScoped", &isolated, &pending) &&
 		isolated.vertexBuffers.size() == 1 && isolated.vertexBuffers[0].BufferLocation != scoped.vertexBuffers[0].BufferLocation,
 		"different recordings have isolated mod vertex allocations");
+	DX12ModIaReplacement arrayResult;
+	Require(RunNamedCommandList(device, nativeList, L"CustomShaderConstantArray", &arrayResult, &pending),
+		"dispatch a compiled shader with two adjacent constant buffers from a draw command list");
+	auto *cbResult = EnsureLoadedResourceForPreSkin(device, L"ResourceCBResult");
+	Require(cbResult && cbResult->uavResource, "constant array shader published its output");
+	std::filesystem::remove(constantArray);
 	std::filesystem::remove(first);
 	std::filesystem::remove(second);
 	std::filesystem::remove(textureWrite);
@@ -5484,10 +5501,10 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeOutput");
 	Require(output && output->uavResource, "second shader created its output");
 
-	using Values = std::array<float, 20>;
+	using Values = std::array<float, 24>;
 	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(Values));
 	UINT64 offset = 0;
-	for (auto *resource : {output->uavResource, nativeOutput->uavResource}) {
+	for (auto *resource : {output->uavResource, gameOutput.Get(), cbResult->uavResource}) {
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -5517,6 +5534,13 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	recording.list->CopyBufferRegion(readback.Get(), offset + 32, scopedBarrier.Transition.pResource, 0, 16);
 	std::swap(scopedBarrier.Transition.StateBefore, scopedBarrier.Transition.StateAfter);
 	recording.list->ResourceBarrier(1, &scopedBarrier);
+	{
+		std::ofstream empty(path);
+		empty << "[Constants]\n";
+	}
+	Require(DX12ModRuntimeLoad(path.c_str()), "reload between recording the constant array and GPU submission");
+	std::filesystem::remove(path);
+	DX12ModRefreshRuntimeStateAfterReload();
 	Check(recording.list->Close());
 	const auto queue = Queue(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	recording.Submit(queue.Get());
@@ -5528,7 +5552,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	memcpy(actual.data(), mapped, sizeof(actual));
 	const D3D12_RANGE noWrite{};
 	readback->Unmap(0, &noWrite);
-	const Values expected{4.5, 12, 18, 24, 11, 22, 33, 44, 1, 2, 3, 4, 4.5, 12, 18, 12, 30, 31, 12, 21};
+	const Values expected{4.5, 12, 18, 24, 11, 22, 33, 44, 10, 26, 39, 52, 1, 2, 3, 4, 4.5, 12, 18, 12, 30, 31, 12, 21};
 	if (actual != expected) {
 		for (float value : actual)
 			fprintf(stderr, "%g ", value);
