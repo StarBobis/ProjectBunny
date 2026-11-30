@@ -455,6 +455,43 @@ def run(client, target, work):
     outputs = call("bindings", kind="RTV")
     require(any(row.get("bind") == "output" and row.get("draw_id") and row.get("dim") == "TEXTURE2D"
                 for row in outputs["items"]), outputs)
+    # A real dispatch writes this UAV every frame. Check a skip at the GPU,
+    # then read variables persisted by the same recording through F10.
+    dispatch_rules = (base_config + "\n[Include]\nuser_config=dispatch-results.ini\n[Constants]\n"
+                      "global persist $order=0\nglobal persist $kind=0\nglobal persist $groups=0\n"
+                      "global persist $after=0\nglobal persist $cs_filter=0\n"
+                      f"[ShaderOverrideOrdinary]\nhash={int(dispatch['cs'], 16):016x}\nfilter_index=6.25\n"
+                      "$order=1\n$kind=draw_type\n$cs_filter=cs\n"
+                      "local $xy=thread_group_count_x*10+thread_group_count_y\n"
+                      "run=CommandListCompute\npost $after=$xy*10+thread_group_count_z\n"
+                      "[CommandListCompute]\n$groups=thread_group_count_x+thread_group_count_y+thread_group_count_z\n"
+                      "if thread_group_count_x == 1\nhandling=skip\nendif\npost $order=$order*10+3\n"
+                      "[ShaderRegexCompute]\nshader_model=cs_5_0\n$order=$order*10+2\npost $order=$order*10+4\n"
+                      f"[ShaderRegexCompute.Pattern]\n{store_rule}\n")
+    dispatch_results = []
+    def check_dispatch(rules, output, order):
+        cfg.write_text(rules, encoding="utf-8")
+        call("reload")
+        job = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+        after = captured_bytes(job, "after")
+        require(captured_bytes(job, "before") == bytes(48) and after == output, (job, after.hex()))
+        cfg.write_text(base_config, encoding="utf-8")
+        call("reload")
+        values = (work / "dispatch-results.ini").read_text(encoding="utf-8-sig").splitlines()
+        require(all(line in values for line in (f"$order = {order}", "$kind = 8", "$groups = 3",
+                                                "$after = 111", "$cs_filter = 6.25")), values)
+        dispatch_results.append({"uav_after": after.hex(), "variables": [line for line in values if line.startswith("$")]})
+    check_dispatch(dispatch_rules, bytes(48), 1234)
+    check_dispatch(dispatch_rules.replace("== 1", "== 0"), expected, 1234)
+    # A phase-qualified regex command alone must enable the dispatch hook.
+    cfg.write_text(base_config + "\n[ShaderRegexOnly]\nshader_model=cs_5_0\npre handling=skip\n", encoding="utf-8")
+    call("reload")
+    regex_only = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(regex_only, "after") == bytes(48), regex_only)
+    cfg.write_text(base_config, encoding="utf-8")
+    call("reload")
+    removed = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(removed, "after") == expected, removed)
     call("hotkey", action="F9")
     until(lambda: call("status"), lambda v: not v["shader_dump_busy"])
     shaders = call("shaders")["items"]
@@ -468,6 +505,7 @@ def run(client, target, work):
     require(all((fixes / name).is_file() for name in (cs_dump, "ShaderUsage.txt", "ShaderAnalysis.txt",
                                                        "pso_log.txt", "PsoResourceSummaryDX12.txt")), fixes)
     require(not (work / "ShaderFixes").exists(), "F9 wrote to the default directory despite override_directory")
+    check_dispatch(dispatch_rules, bytes(48), 13)  # An explicit CS masks its regex commands only.
     (fixes / cs_dump).unlink()
     # F9 exported original bytecode. Remove just the PS file and observe
     # stage-specific command linkage through real draws and F10 persistence.
@@ -670,6 +708,7 @@ def run(client, target, work):
               "shader_fix_readback_bytes": compiled["after_bytes"], "restored_shader_bytes": restored["after_bytes"],
               "driver_fallback_bytes": driver_fallback["after_bytes"], "repaired_shader_bytes": repaired["after_bytes"],
               "directory_switch_bytes": switched["after_bytes"], "standalone_bytes": standalone["after_bytes"], "exit_code": exited["sessions"][0]["exit_code"],
+              "ordinary_dispatch": dispatch_results,
               "dump_captured_ranges": ranges["total"], "dump_stack_bytes": stack["bytes"]}
     print(json.dumps(report, indent=2))
 

@@ -409,13 +409,24 @@ public:
 			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
-		// ExecuteHook resolves the decision before entering this function: the
-		// hot path stays on the command-list-local immutable decision instead of
-		// falling back to DX12ModGetPipelineStateSkipFlags(), which takes gModLock
-		// again. The decision is non-null by construction at the only call site.
-		if (hasShaderOverrides && dispatchDecision->hasShaderOverrideSkip)
-			return;
+		const auto issueGame = [&] {
+			ExecuteGameDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ,
+				runtimeState, originalDispatch, dispatchDecision, needsPreSkinProbe);
+		};
+		if (hasShaderOverrides && dispatchDecision->commands) {
+			const auto commands = dispatchDecision->commands;
+			DX12RunDispatchCommands(*commands, commandList, runtimeState ? runtimeState->boundExplicitStages : 0,
+				threadGroupCountX, threadGroupCountY, threadGroupCountZ, issueGame);
+		} else if (!hasShaderOverrides || !dispatchDecision->hasShaderOverrideSkip) {
+			issueGame();
+		}
+	}
 
+	static void ExecuteGameDispatch(ID3D12GraphicsCommandList *commandList,
+		UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ,
+		DX12SimulateContext *runtimeState, DX12DispatchHookFlowDispatch::Fn originalDispatch,
+		const DX12CompiledDispatchDecision *dispatchDecision, bool needsPreSkinProbe)
+	{
 		// Everything below this point is the PreSkin candidate path. Test the
 		// decision before touching the guard or the fallback state: the two
 		// guarded objects below are only observable on this path, and the

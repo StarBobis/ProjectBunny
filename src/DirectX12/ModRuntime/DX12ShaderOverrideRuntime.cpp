@@ -5,6 +5,7 @@
 #include "DX12CustomShaderPipeline.h"
 #include "DX12ShaderFixIndex.h"
 #include "DX12ShaderFixFiles.h"
+#include "DX12DispatchCommandLists.h"
 
 
 void ReleaseStoredPso(DX12StoredPso *record)
@@ -284,7 +285,8 @@ static float StageFilterValueLocked(UINT64 hash, const std::string &model, bool 
 	if (!explicitFile && index == migoto::UnsetShaderFilterIndex) {
 		for (const auto &[name, group] : gShaderRegexes) {
 			if (group.filterIndex == migoto::UnsetShaderFilterIndex &&
-				!ShaderRegexHasExecutableCommands(group, !gTextureOverrides.empty()))
+				!ShaderRegexHasExecutableCommands(group, !gTextureOverrides.empty()) &&
+				!(model.starts_with("cs_") && DX12DispatchRegexHasCommandsLocked(group.section)))
 				continue;
 			if (!DX12ShaderRegexMatchedLocked(group, hash, model))
 				continue;

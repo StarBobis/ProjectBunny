@@ -6,8 +6,8 @@
 | --- | --- | --- |
 | ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器，驱动拒绝显式文件时可回退到当前正则补丁，绘制命令按各阶段实际绑定的文件来源链接，命令列表可读取六阶段的 `filter_index`，DXBC 正则结果可跨进程复用 | DXIL 指令匹配 |
 | 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置 | 资源池运行时持久化、Preset 条件的解析和运行、其他二元运算含多个随机调用时的求值顺序 |
-| 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
-| 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
+| 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算资源命令及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
+| 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮和普通 CS 的直接派发类型和线程组数，普通 CS 哈希和正则标量命令的 pre/post、skip 与 abort | 普通计算覆盖中的 GPU 命令、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
 | 资源与匹配 | 基本文件资源、别名、固定槽捕获、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
 | 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、用 DX11 汇编器替换 DXBC 指令并保留或重建签名、在驱动拒绝替换时按游戏 PSO 保留上次可用的阶段组合、通过 `override_directory` 同时选择替换、F9 和 MCP 的着色器目录、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留 | ShaderFixes 的 DXIL 汇编、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
 | 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
@@ -49,6 +49,19 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-12-01 交接 · 第 53 轮
+
+基线 `644ade4`。DX11 的 `BeforeDispatch` 和 `AfterDispatch` 在游戏直接派发的两侧运行 CS 覆盖命令。DX12 此前只处理直接哈希的静态 skip 和计算蒙皮。本轮把普通 CS 的哈希段和命中正则组的标量命令接入同一个 Dispatch 入口。配置与命名列表复用已有的分阶段编译器、DX11 的嵌套 run 阶段规则和 DX12 表达式 VM。每次录制单独保存局部变量、分支和递归状态，pre 与 post 持有同一代命令。显式 CS 文件只屏蔽该阶段的正则命令。
+
+- 旧包按 `thread_group_count_x == 1` 配置 skip，实际仍在 UAV 写入 48 字节。复现保存在 `build/r53-before.log`。发布代理的回归先清零 UAV，再从同一 WARP 工作负载读回派发前后各 48 字节，同时经 F10 保存变量。测试涵盖按条件跳过、正常执行、先哈希再正则的前后顺序、显式 CS、局部变量和过滤索引。
+- 原生回归使用含 SRV/UAV 的计算 PSO。保持绑定时重载配置，比较不同组数和零组派发，检查嵌套 pre abort 是否阻止后续 skip、同阶段的正则组，以及 post 是否能读到原生回调写入的值。
+
+最终 TIMING 包在 WARP 上通过带 D3D12 调试层的 MCP 全流程。条件成立时 UAV 保持全零，条件不成立时恢复原始 48 字节。直接哈希和正则均命中时，变量记录的前后执行顺序为 `1234`。绑定显式 CS 文件后顺序为 `13`。只保留一条 `pre handling=skip` 的计算正则也能跳过，F10 移除后恢复写入。普通 Release 审计 DLL 的额外 MCP 试跑在后续 `log_tail` 检查因缺少 TIMING 日志失败，包内 DLL 的同项检查通过。
+
+DX12 CTest 20/20、DX11 CTest 17/17、VitePress 和独立 Hunting HUD 回归通过。DX11 上游仍为 `9c6b40d5`，新增提交为 0。包内三个 DLL 均与对应构建输出的 SHA-256 一致。详见 `build/r53-ctest.log`、`build/r53-dx11.log`、`build/r53-live-final.log`、`build/r53-audit-live.log`、`build/r53-hud.log`、`build/r53-hashes.log` 和 `build/r53-docs.log`。目标游戏与硬件显卡尚未实测。
+
+下一轮可从普通 CS 命令内的 `dispatch = x, y, z` 和 `draw = from_caller` 接手。检查实际录制的组数、参数表达式、额外派发与游戏派发的顺序、skip 后仍能发起显式派发，以及 F10。通用 CS 资源绑定、CustomShader 调用、ExecuteIndirect 与硬件游戏验证仍需分别跟进。
 
 ## 2026-12-01 交接 · 第 52 轮
 

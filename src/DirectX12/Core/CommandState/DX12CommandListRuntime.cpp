@@ -655,12 +655,9 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 	}
 
 	const uint64_t csHash = shaderInfo.cs;
-	bool skipDraw = false;
-	bool skipDispatch = false;
-	if (hasShaderOverrides)
-		DX12ModGetPipelineStateSkipFlags(
-			pipelineState, &shaderInfo, &skipDraw, &skipDispatch);
-	const bool shaderOverrideSkip = skipDispatch;
+	bool shaderOverrideSkip = false;
+	auto commands = hasShaderOverrides ?
+		DX12ModCompileDispatchCommands(pipelineState, shaderInfo, shaderOverrideSkip) : nullptr;
 	const bool preSkinCandidate = needsPreSkinProbe && csHash != 0 ?
 		DX12ModShouldTrackPreSkinBindingsForCs(csHash) : false;
 
@@ -668,6 +665,7 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 		decision.SetNeedsPreSkinProbe(
 			pipelineState, reloadGeneration, csHash, shaderOverrideSkip,
 			hasShaderOverrides, needsPreSkinProbe);
+		decision.commands = std::move(commands);
 		DX12_PROF_COUNT("Rm.DispatchDecisionPreSkinCandidate");
 		DX12PsoDecisionCacheUtils::StoreDispatch(
 			pipelineState,
@@ -678,10 +676,11 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 		return decision;
 	}
 
-	if (shaderOverrideSkip) {
+	if (shaderOverrideSkip || commands) {
 		decision.SetNeedsShaderOverrideWork(
 			pipelineState, reloadGeneration, csHash, shaderOverrideSkip,
 			hasShaderOverrides, needsPreSkinProbe);
+		decision.commands = std::move(commands);
 		DX12_PROF_COUNT("Rm.DispatchDecisionShaderOverrideWork");
 		DX12PsoDecisionCacheUtils::StoreDispatch(
 			pipelineState,
@@ -802,9 +801,10 @@ const DX12CompiledDispatchDecision *DX12CommandListRuntime::EnsureDispatchDecisi
 	if (!state)
 		return nullptr;
 
+	auto *pipeline = state->boundGamePipeline ? state->boundGamePipeline : state->pipelineState;
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 	if (state->dispatchDecision.resolved &&
-	    state->dispatchDecision.pipelineState == state->pipelineState &&
+	    state->dispatchDecision.pipelineState == pipeline &&
 	    state->dispatchDecision.reloadGeneration == reloadGeneration &&
 	    state->dispatchDecision.MatchesGlobals(hasShaderOverrides, needsPreSkinProbe)) {
 		DX12_PROF_COUNT("Rm.DispatchDecisionCacheHits");
@@ -814,8 +814,7 @@ const DX12CompiledDispatchDecision *DX12CommandListRuntime::EnsureDispatchDecisi
 	}
 
 	DX12_PROF_COUNT("Rm.DispatchDecisionCacheMisses");
-	DX12CommandListRuntime::CompileDispatchDecision(
-		state, hasShaderOverrides, needsPreSkinProbe);
+	state->dispatchDecision = BuildDispatchDecision(pipeline, hasShaderOverrides, needsPreSkinProbe);
 	state->cachedCsHash = state->dispatchDecision.computeShaderHash;
 	state->cachedCsHashValid = state->dispatchDecision.hasComputeShader;
 	return &state->dispatchDecision;
@@ -840,17 +839,6 @@ const DX12CompiledDrawDecision *DX12CommandListRuntime::EnsureDrawDecision(
 	DX12_PROF_COUNT("Rm.DrawDecisionCacheMisses");
 	DX12CommandListRuntime::CompileDrawDecision(state, hasShaderOverrides);
 	return &state->drawDecision;
-}
-
-void DX12CommandListRuntime::CompileDispatchDecision(
-	DX12SimulateContext *state,
-	bool hasShaderOverrides,
-	bool needsPreSkinProbe)
-{
-	if (!state)
-		return;
-	state->dispatchDecision = DX12CommandListRuntime::BuildDispatchDecision(
-		state->pipelineState, hasShaderOverrides, needsPreSkinProbe);
 }
 
 void DX12CommandListRuntime::CompileDrawDecision(
@@ -927,8 +915,7 @@ void DX12CommandListRuntime::RememberPipelineState(
 	if (state->drawDecision.indexedDrawCandidates)
 		DX12CommandListRuntime::PrepareBoundIndexVerdict(state);
 	if (shaderOverrides || preSkinProbe) {
-		DX12CommandListRuntime::CompileDispatchDecision(
-			state, shaderOverrides, preSkinProbe);
+		state->dispatchDecision = BuildDispatchDecision(pipelineState, shaderOverrides, preSkinProbe);
 		state->cachedCsHash = state->dispatchDecision.computeShaderHash;
 		state->cachedCsHashValid = state->dispatchDecision.hasComputeShader;
 	} else {

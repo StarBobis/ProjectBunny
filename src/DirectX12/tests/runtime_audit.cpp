@@ -6613,6 +6613,29 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	Require(value(L"$visits") == 2 && value(L"$x") == 2 && value(L"x87") == 5 && value(L"$after") == 16,
 		"cached replacement executes commands with this dispatch's parameters");
 	captureOutput(2 * sizeof(UINT));
+	// Reload on this already-bound list. A nested abort in pre ends the linked
+	// shader chain before its skip. Post starts a fresh chain after native.
+	{
+		std::ofstream ini(iniPath);
+		ini << "[ShaderOverrideOrdinary]\nhash=" << std::hex << shaderInfo.cs
+			<< "\nlocal $xy=thread_group_count_x+thread_group_count_y\n"
+			"run=CommandListStop\nhandling=skip\npost $after=$xy+thread_group_count_z+$boundary\n"
+			"[CommandListStop]\nif thread_group_count_y == 7\npre handling=abort\nendif\n"
+			"[ShaderRegexTail]\nshader_model=cs_5_0\n$tail=$tail+1\npost $posttail=$posttail+1\n";
+	}
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "reload ordinary dispatch rules");
+	std::filesystem::remove(iniPath);
+	DX12ModRefreshRuntimeStateAfterReload();
+	recordedDraws.clear();
+	MigotoCommandVmUtils::SetGlobal(L"$boundary", 0);
+	DX12WrapperRuntimeUtils::Dispatch(native, 0, 7, 5, dispatch);
+	Require(recordedDraws.size() == 1 && recordedDraws.back()[0] == 0 &&
+		value(L"$after") == 22 && value(L"$tail") == 0 && value(L"$posttail") == 1,
+		"nested pre abort bypasses subsequent skip and regex, then post reads the native boundary");
+	MigotoCommandVmUtils::SetGlobal(L"$boundary", 0);
+	DX12WrapperRuntimeUtils::Dispatch(native, 3, 4, 2, dispatch);
+	Require(recordedDraws.size() == 1 && value(L"$after") == 9 && value(L"$tail") == 1 && value(L"$posttail") == 2,
+		"cached ordinary dispatch evaluates skip at its script position and runs post with current groups");
 	Check(recording.list->Close());
 	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ID3D12CommandList *batch[]{native};

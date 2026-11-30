@@ -37,9 +37,9 @@
 
 直接绘制的 ShaderOverride 和它调用的命令列表在 pre、post 阶段都能读到原绘制参数。即使顶点数或实例数为 0，`draw_type` 仍按实际入口取值。在 Constants、Present 和 Key 中，上表的绘制参数均为 0。和 DX11 一样，索引绘制的 `first_vertex` 先按 32 位无符号数解释，再转换成 float32，例如基顶点 −1 在表达式中读作 4294967296。
 
-在通过 `cs_hash` 和 `match_cs_tN_hash` 命中的蒙皮覆盖段内，三个线程组参数始终取自游戏的原始 `Dispatch`。即使覆盖段用 `dispatch` 改写实际组数，`post` 赋值也能在派发返回后读到原始组数。其他上下文中的线程组数为 0。
+在通过 `cs_hash` 和 `match_cs_tN_hash` 命中的蒙皮覆盖段内，三个线程组参数始终取自游戏的原始 `Dispatch`。即使覆盖段用 `dispatch` 改写实际组数，`post` 赋值也能在派发返回后读到原始组数。普通计算着色器的 ShaderOverride 和命中的 ShaderRegex 也能读取这些参数，包括它们调用的标量命令列表。图形绘制和独立 Present 中的线程组数为 0。
 
-普通计算 ShaderOverride 的命令列表、间接命令参数，以及 `draw_number` 和 `dispatch_number` 的逐调用计数仍待对齐。
+间接命令参数以及 `draw_number` 和 `dispatch_number` 的逐调用计数仍待对齐。
 
 ```ini
 [Constants]

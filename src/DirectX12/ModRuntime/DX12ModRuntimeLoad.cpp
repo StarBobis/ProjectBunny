@@ -5,6 +5,7 @@
 #include "DX12ModRuntimeInternal.h"
 #include "bounded_path_format.h"
 #include "DX12ShaderFixIndex.h"
+#include "DX12DispatchCommandLists.h"
 #include "DX12ShaderRegexCache.h"
 #include "Config/DX12ShaderDirectory.h"
 #include "ShaderDirectory.h"
@@ -1564,7 +1565,9 @@ bool DX12ModRuntimeLoad(
 		 ShaderRegexesHaveTextureOverrideTrigger(shaderRegexes, commandLists));
 	bool hasDrawSrvTextureReplacementOverrides =
 		TextureOverridesHaveDrawSrvReplacement(textureOverrides);
-	bool hasExecutableShaderRegexes =
+	bool computeRegexCommands = false;
+	auto dispatchPrograms = DX12CompileDispatchPrograms(iniLoad.document, shaderOverrides, shaderRegexes, computeRegexCommands);
+	bool hasExecutableShaderRegexes = computeRegexCommands ||
 		ShaderRegexesHaveExecutableGroup(shaderRegexes, !textureOverrides.empty());
 	bool hasShaderIaTextureOverrideTriggers =
 		!textureOverrides.empty() &&
@@ -1683,6 +1686,7 @@ bool DX12ModRuntimeLoad(
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	SetBasePaths(configPath);
 	gShaderFixesDir = shaderFixes.directory.native();
+	DX12PublishDispatchProgramsLocked(std::move(dispatchPrograms));
 	gShaderOverrides.swap(shaderOverrides);
 	std::swap(gShaderFixIndex, shaderFixes);
 	gShaderRegexes.swap(shaderRegexes);

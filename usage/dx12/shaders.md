@@ -12,9 +12,28 @@ Hash 使用 64 位着色器标识。也可用 `handling = skip` 跳过命中着�
 
 一次绘制同时命中多个图形着色器时，按 VS → HS → DS → GS → PS 执行对应的覆盖命令。计算派发按 CS 匹配。同一着色器可能被多个物体共用。要限定到部件，结合资源检查与 TextureOverride 的绘制条件。
 
+### 计算派发的前后命令
+
+普通游戏 `Dispatch` 会先运行 CS 哈希对应的 ShaderOverride，再按组顺序运行命中的计算 ShaderRegex。两者均可使用标量赋值、条件和命名 CommandList。如果实际绑定了显式 CS 替换文件，该 CS 只运行直接哈希段。下面的例子只跳过 X 方向恰好有一个线程组的派发，并在 post 中保存原始组数。
+
+```ini
+[Constants]
+global $last_groups = 0
+
+[ShaderOverrideCompute]
+hash = 0123456789abcdef
+local $groups = thread_group_count_x * thread_group_count_y * thread_group_count_z
+if thread_group_count_x == 1
+    handling = skip
+endif
+post $last_groups = $groups
+```
+
+`handling = skip` 生效后，post 仍会运行。`pre handling = abort` 会结束本次前置命令链，包括尚未执行的后续正则组。原始派发是否执行取决于此前是否已经执行过 `skip`。普通计算覆盖内逐条改绑资源、发起额外 GPU 派发，以及间接派发仍待支持。
+
 ## 按着色器模型与指令匹配
 
-`shader_model` 选择候选模型。在图形绘制时，对 SM4／SM5 的 DXBC 着色器可用 `.Pattern` 把命令限定到含有特定汇编指令的着色器。例如，下面的组只在像素着色器把输入寄存器直接写入 `o0.xyzw` 时运行命令列表。
+`shader_model` 选择候选模型。在图形绘制或直接计算派发时，对 SM4／SM5 的 DXBC 着色器可用 `.Pattern` 把命令限定到含有特定汇编指令的着色器。例如，下面的组只在像素着色器把输入寄存器直接写入 `o0.xyzw` 时运行命令列表。
 
 ```ini
 [ShaderRegexPixel]

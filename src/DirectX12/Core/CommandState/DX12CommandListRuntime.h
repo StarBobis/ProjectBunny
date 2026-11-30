@@ -140,10 +140,6 @@ public:
 	static const DX12CompiledDrawDecision *EnsureDrawDecision(
 		DX12SimulateContext *state,
 		bool hasShaderOverrides);
-	static void CompileDispatchDecision(
-		DX12SimulateContext *state,
-		bool hasShaderOverrides,
-		bool needsPreSkinProbe);
 	static void CompileDrawDecision(
 		DX12SimulateContext *state,
 		bool hasShaderOverrides);

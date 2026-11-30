@@ -2,6 +2,7 @@
 
 #include "DX12CommandFlow.h"
 #include "Config/DX12FrameInput.h"
+#include <functional>
 #include <optional>
 
 // Mod replacement interfaces, pre-skin state, and resource-runtime APIs.
@@ -38,6 +39,10 @@ bool DX12ModHasShaderFixes();
 bool DX12ModCompileDrawDecision(
 	ID3D12PipelineState *pipelineState,
 	DX12CompiledDrawDecision *decision, unsigned explicitStages);
+std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
+	ID3D12PipelineState *pipeline, const DX12PsoShaderInfo &shader, bool &unconditionalSkip);
+void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
+	unsigned explicitStages, UINT x, UINT y, UINT z, const std::function<void()> &issueGame);
 bool DX12ModNeedsShaderDescriptorTracking();
 bool DX12ModGetPipelineStateSkipFlags(
 	ID3D12PipelineState *pipelineState,
