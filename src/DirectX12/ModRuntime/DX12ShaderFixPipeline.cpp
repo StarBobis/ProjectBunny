@@ -32,6 +32,17 @@ bool IncompatiblePipeline(HRESULT hr)
 	return hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED;
 }
 
+using FixedShader = DX12FixedShaderStages::value_type;
+
+bool SameBytecode(const FixedShader &a, const FixedShader &b)
+{
+	if (a == b)
+		return true;
+	if (a && b)
+		return a->bytes == b->bytes;
+	return a ? a->bytes.empty() : b->bytes.empty();
+}
+
 // An accepted file identical to the game bytecode has an empty byte vector.
 // Preserve its reload history without testing the same native pipeline twice.
 unsigned ChangedStages(const DX12FixedShaderStages &desired, const DX12FixedShaderStages &base)
@@ -40,11 +51,7 @@ unsigned ChangedStages(const DX12FixedShaderStages &desired, const DX12FixedShad
 	for (size_t i = 0; i < desired.size(); ++i) {
 		const auto &a = desired[i];
 		const auto &b = base[i];
-		if (a == b)
-			continue;
-		const bool different = a && b ? a->bytes != b->bytes :
-			(a && !a->bytes.empty()) || (b && !b->bytes.empty());
-		if (different)
+		if (!SameBytecode(a, b))
 			mask |= 1u << i;
 	}
 	return mask;
@@ -81,6 +88,59 @@ bool RecoverStages(const DX12StoredPso &source, const DX12FixedShaderStages &des
 	result.pipeline = base.pipeline;
 	return true;
 }
+
+// An explicit file and a regex can both change a stage interface. Rank whole
+// pipeline combinations so a replacement can link with its new adjacent stage.
+struct PipelineChoice {
+	DX12FixedShaderStages stages{};
+	std::array<unsigned, 3> counts{}; // current explicit files, previous files, regex patches
+};
+
+bool RecoverWithRegex(const DX12StoredPso &source, const DX12PipelineShaderFiles &files,
+	const DX12FixedShaderStages &desired, const DX12FixedShaderStages &previous,
+	const DX12BinaryPipeline *history, DX12BinaryPipeline &result)
+{
+	std::vector<PipelineChoice> choices(1);
+	for (size_t i = 0; i < desired.size(); ++i) {
+		if (!desired[i])
+			continue;
+		const std::array<FixedShader, 4> alternatives{
+			desired[i]->fromRegex ? nullptr : desired[i], previous[i], files[i].regexPatch, nullptr};
+		std::vector<PipelineChoice> next;
+		for (size_t rank = 0; rank < alternatives.size(); ++rank) {
+			const auto &stage = alternatives[rank];
+			if (!stage && rank != alternatives.size() - 1)
+				continue;
+			if (std::any_of(alternatives.begin(), alternatives.begin() + rank,
+				[&](const auto &prior) { return prior && SameBytecode(prior, stage); }))
+				continue;
+			for (const auto &choice : choices) {
+				auto &added = next.emplace_back(choice);
+				added.stages[i] = stage;
+				if (stage)
+					++added.counts[rank];
+			}
+		}
+		choices.swap(next);
+	}
+	std::stable_sort(choices.begin(), choices.end(),
+		[](const auto &a, const auto &b) { return a.counts > b.counts; });
+	for (const auto &choice : choices) {
+		if (choice.stages == desired)
+			continue; // The driver already rejected this exact combination.
+		result.shaders = choice.stages;
+		if (history && history->pipeline && ChangedStages(choice.stages, history->shaders) == 0) {
+			result.pipeline = history->pipeline;
+			return true;
+		}
+		const auto hr = CreatePipeline(source, result);
+		if (SUCCEEDED(hr))
+			return true;
+		if (!IncompatiblePipeline(hr))
+			return false;
+	}
+	return false;
+}
 }
 
 DX12ShaderFixResolution DX12CreateShaderFixPipeline(const DX12StoredPso &source, const DX12PipelineShaderFiles &files,
@@ -102,9 +162,12 @@ DX12ShaderFixResolution DX12CreateShaderFixPipeline(const DX12StoredPso &source,
 
 	const auto desired = result.shaders;
 	DX12FixedShaderStages previous{};
+	bool hasRegexAlternative = false;
 	for (size_t i = 0; i < files.size(); ++i) {
-		if (desired[i] && !desired[i]->fromRegex)
+		if (desired[i] && !desired[i]->fromRegex) {
 			previous[i] = files[i].previous;
+			hasRegexAlternative |= bool(files[i].regexPatch);
+		}
 	}
 	const bool reuseNative = history && history->pipeline && ChangedStages(previous, history->shaders) == 0;
 	const auto retry = reuseNative ? DX12ShaderFixResolution::RetryWithPrevious : DX12ShaderFixResolution::Retry;
@@ -112,7 +175,10 @@ DX12ShaderFixResolution DX12CreateShaderFixPipeline(const DX12StoredPso &source,
 		return retry;
 
 	DX12BinaryPipeline game;
-	if (!reuseNative && ChangedStages(desired, previous) == 0) {
+	if (hasRegexAlternative) {
+		if (!RecoverWithRegex(source, files, desired, previous, history, result))
+			return retry;
+	} else if (!reuseNative && ChangedStages(desired, previous) == 0) {
 		if (!RecoverStages(source, desired, game, true, result))
 			return retry;
 	} else {
@@ -140,7 +206,10 @@ DX12ShaderFixResolution DX12CreateShaderFixPipeline(const DX12StoredPso &source,
 				warning += name;
 			} else
 				warning += L" " + std::filesystem::path(files[i].stem).filename().wstring();
-			warning += result.shaders[i] && !result.shaders[i]->bytes.empty() ? L" (previous)" : L" (game)";
+			if (result.shaders[i] && result.shaders[i]->fromRegex)
+				warning += L" (ShaderRegex)";
+			else
+				warning += result.shaders[i] ? L" (previous)" : L" (game)";
 		}
 	}
 	return DX12ShaderFixResolution::Ready;

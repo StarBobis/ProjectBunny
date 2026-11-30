@@ -3778,7 +3778,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 122;
+	constexpr UINT width = 132;
 	constexpr UINT readbackPitch = (width * sizeof(UINT) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
 		/ D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 	tex.Width = width;
@@ -4367,6 +4367,42 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	loadRules("");
 	regexDraw(113, pipeline.Get());
 	TestShaderRegexDeclarations(pipeline.Get(), loadRules, regexDraw);
+	const auto drawRejectedFile = [&](UINT x, ID3D12PipelineState *pso) {
+		ExpectPipelineRejection(device, D3D12_MESSAGE_ID_CREATEGRAPHICSPIPELINESTATE_PS_ROOT_SIGNATURE_MISMATCH,
+			[&] { regexDraw(x, pso); });
+	};
+	writeFix(shaders.ps, "ps", incompatiblePixel);
+	loadRules(blueRule);
+	drawRejectedFile(122, pipeline.Get()); // First explicit file fails; the regex still supplies blue.
+	writeFix(shaders.ps, "ps", greenShader);
+	loadRules(blueRule);
+	regexDraw(123, pipeline.Get());
+	writeFix(shaders.ps, "ps", incompatiblePixel);
+	loadRules(blueRule);
+	drawRejectedFile(124, pipeline.Get()); // The last working explicit file takes precedence.
+	auto fresh = CreateLayoutPipeline(device, wrapped.Get(), desc, pipelinePath, features);
+	drawRejectedFile(125, fresh.Get()); // Same hash, independent explicit history.
+	std::filesystem::remove(psFile);
+	loadRules(blueRule);
+	regexDraw(126, pipeline.Get());
+	loadRules("");
+	regexDraw(127, pipeline.Get());
+	std::ofstream(psFile, std::ios::binary).write(static_cast<const char *>(ps->GetBufferPointer()), ps->GetBufferSize());
+	loadRules(blueRule);
+	regexDraw(128, pipeline.Get());
+	writeFix(shaders.ps, "ps", incompatiblePixel);
+	loadRules(blueRule);
+	drawRejectedFile(129, pipeline.Get()); // Even a previous file identical to the game outranks regex.
+	std::filesystem::remove(psFile);
+	loadRules(blueRule);
+	regexDraw(130, pipeline.Get());
+	writeFix(shaders.vs, "vs", halfAlpha);
+	writeFix(shaders.ps, "ps", incompatiblePixel);
+	loadRules("[ShaderRegexSwap]\nshader_model=ps_5_0\n[ShaderRegexSwap.Pattern]\n"
+		R"(^\s*mov\s+o0\.xyzw,\s*(v[0-9]+)\.xyzw)" "\n[ShaderRegexSwap.Pattern.Replace]\nmov o0.xyzw, $1.zyxw\n");
+	drawRejectedFile(131, pipeline.Get()); // Alpha comes from the explicit VS; blue comes from the regex PS.
+	std::filesystem::remove(vsFile);
+	std::filesystem::remove(psFile);
 	std::filesystem::remove(path);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -4426,7 +4462,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		green, 0xff00ffff, 0xffffff00, red,
 		0, green, 0, red, 0, red, red, red, red, 0, 0, red, red, 0, red,
 		blue, green, 0xff00ffff, 0xff00ffff, green, 0, green, red, blue, red, red, red, red, red,
-		blue, blue, red, 0, red, 0, red, red};
+		blue, blue, red, 0, red, 0, red, red, blue, green, green, blue, blue, red,
+		red, red, blue, 0x80ff0000};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);

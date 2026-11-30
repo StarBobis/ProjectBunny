@@ -367,7 +367,8 @@ def run(client, target, work):
     patch_bytes = captured_bytes(patched, "after")
     require(patch_bytes == struct.pack("<4I", 9, 8, 7, 6) * 3, (patched, patch_bytes.hex()))
     # Move both the edited store and its declaration to a UAV outside the game root signature.
-    invalid_slot = cfg.read_text(encoding="utf-8")
+    regex_config = cfg.read_text(encoding="utf-8")
+    invalid_slot = regex_config
     for name, opcode in (("Declaration", "dcl_uav_raw"), ("Write", "store_raw")):
         invalid_slot += (f"\n[ShaderRegexZ{name}]\nshader_model=cs_5_0\n[ShaderRegexZ{name}.Pattern]\n"
                          rf"^(?<op>[ \t]*{opcode}[ \t]+)u0\b" + f"\n[ShaderRegexZ{name}.Pattern.Replace]\n"
@@ -469,6 +470,20 @@ def run(client, target, work):
     require(not (work / "ShaderFixes").exists(), "F9 wrote to the default directory despite override_directory")
     (fixes / cs_dump).unlink()
     fix = fixes / (Path(cs_dump).stem + "_replace.txt")
+    fix.write_text("RWByteAddressBuffer dst:register(u7); [numthreads(3,1,1)] "
+                   "void main(uint3 id:SV_DispatchThreadID){dst.Store4(id.x*16,uint4(1,2,3,4));}", encoding="ascii")
+    cfg.write_text(regex_config, encoding="utf-8")
+    call("reload")
+    file_rejected = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(file_rejected, "after") == patch_bytes,
+            "a rejected first explicit CS should use the matching ShaderRegex")
+    cfg.write_text(invalid_slot, encoding="utf-8")
+    call("reload")
+    both_rejected = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(both_rejected, "after") == expected,
+            "two incompatible compute shaders should fall back to the game")
+    fix.with_suffix(".bin").unlink()
+    cfg.write_text(base_config, encoding="utf-8")
     fix.write_text("RWByteAddressBuffer dst:register(u0); [numthreads(3,1,1)] "
                    "void main(uint3 id:SV_DispatchThreadID){dst.Store4(id.x*16,uint4(11,22,33,44));}", encoding="ascii")
     call("reload")
@@ -585,6 +600,8 @@ def run(client, target, work):
     with (work / "d3d12_log.txt").open(encoding="utf-8", errors="replace") as log:
         require(any("DX12ShaderFixFallback" in line and f"ShaderRegex {Path(cs_dump).stem} (game)" in line for line in log),
                 "expected native validation and fallback for the incompatible regex shader")
+        require(any("DX12ShaderFixFallback" in line and f"{Path(cs_dump).stem} (ShaderRegex)" in line for line in log),
+                "missing native pipeline fallback to the regex compute shader")
         require(any("DX12ShaderFixFallback" in line and f"{Path(cs_dump).stem} (previous)" in line for line in log),
                 "missing native pipeline rejection warning for the previous compute shader")
     crash_log = call("log_tail")["text"]
@@ -610,6 +627,7 @@ def run(client, target, work):
               "regex_second_reload": [line for line in second_result if line.startswith("$regex_")],
               "dispatch_before_bytes": surrounding["before_bytes"], "dispatch_after_bytes": surrounding["after_bytes"],
               "regex_store_u32": struct.unpack("<12I", patch_bytes), "regex_rejected_bytes": regex_rejected["after_bytes"],
+              "file_to_regex_bytes": file_rejected["after_bytes"], "both_rejected_bytes": both_rejected["after_bytes"],
               "regex_temp_u32": struct.unpack("<12I", temp_bytes),
               "asm_fix_readback_bytes": assembled["after_bytes"],
               "shader_fix_readback_bytes": compiled["after_bytes"], "restored_shader_bytes": restored["after_bytes"],
