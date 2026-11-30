@@ -2,6 +2,7 @@
 #include "HackerDXGI.h"
 #include "HookedDXGI.h"
 #include "Hunting.h"
+#include <dxgi1_5.h>
 #include <ctime>
 #include <algorithm>
 #include <cwchar>
@@ -115,6 +116,71 @@ static void exercise_empty_hunting_present()
 void test_dx11_empty_hunting_present_regression()
 {
     with_dx11_audit_hunting_configuration(&exercise_empty_hunting_present);
+}
+
+static void exercise_versioned_swap_chain()
+{
+    using namespace dx11_slot_test;
+    HuntingStateScope state;
+    BatchDevice device;
+    HuntingWindow window;
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory2> factory;
+    require_batch(SUCCEEDED(device.native.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+        SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory))), "get WARP DXGI factory");
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = desc.Height = 64;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<IDXGISwapChain1> native;
+    require_batch(SUCCEEDED(factory->CreateSwapChainForHwnd(device.native.Get(), window.handle,
+        &desc, nullptr, nullptr, &native)), "create versioned WARP swap chain");
+    ComPtr<IDXGISwapChain1> wrapper;
+    wrapper.Attach(new HackerSwapChain(native.Detach(), device.device, device.wrapper.get()));
+    ComPtr<IDXGISwapChain2> two;
+    ComPtr<IDXGISwapChain3> three;
+    require_batch(SUCCEEDED(wrapper.As(&three)) && SUCCEEDED(three.As(&two)), "query swap chains 3 and 2");
+
+    const auto frame = G->frame_no;
+    require_batch(SUCCEEDED(three->Present(0, DXGI_PRESENT_TEST)) && G->frame_no == frame,
+        "test presents must skip frame actions");
+    G->suppress_overlay = true;
+    require_batch(SUCCEEDED(three->Present(0, 0)) && G->frame_no == frame + 1,
+        "Present through IDXGISwapChain3 must run frame actions exactly once");
+    DXGI_PRESENT_PARAMETERS params{};
+    G->suppress_overlay = true;
+    require_batch(SUCCEEDED(two->Present1(0, 0, &params)) && G->frame_no == frame + 2,
+        "Present1 through IDXGISwapChain2 must run frame actions exactly once");
+
+    ComPtr<IUnknown> base_identity, extended_identity;
+    require_batch(SUCCEEDED(wrapper.As(&base_identity)) && SUCCEEDED(three.As(&extended_identity)) &&
+        base_identity.Get() == extended_identity.Get(), "all wrapped versions share COM identity");
+    ComPtr<IDXGISwapChain4> four;
+    require_batch(wrapper.As(&four) == E_NOINTERFACE && !four, "preserve swap chain 4 compatibility policy");
+    UINT width = 0, height = 0, support = 0;
+    require_batch(SUCCEEDED(two->SetSourceSize(32, 32)) && SUCCEEDED(two->GetSourceSize(&width, &height)) &&
+        width == 32 && height == 32, "swap chain 2 forwards source size");
+    require_batch(FAILED(two->SetSourceSize(65, 65)), "swap chain 2 propagates an invalid source size");
+    require_batch(three->GetCurrentBackBufferIndex() < desc.BufferCount &&
+        SUCCEEDED(three->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, &support)) &&
+        (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) &&
+        SUCCEEDED(three->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)),
+        "swap chain 3 forwards the back buffer index and color space");
+    extended_identity.Reset();
+    base_identity.Reset();
+    two.Reset();
+    wrapper.Reset();
+    require_batch(three.Reset() == 0 && device.device->GetHackerSwapChain() == nullptr,
+        "last extended interface releases the wrapper and its device association");
+}
+
+void test_dx11_versioned_swap_chain()
+{
+    with_dx11_audit_hunting_configuration(&exercise_versioned_swap_chain);
 }
 
 namespace {

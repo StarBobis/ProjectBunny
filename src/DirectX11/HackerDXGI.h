@@ -1,6 +1,6 @@
 #pragma once
 
-#include <dxgi1_2.h>
+#include <dxgi1_4.h>
 
 #include "HackerDevice.h"
 #include "HackerContext.h"
@@ -18,10 +18,7 @@ class Overlay;
 void InstallSetWindowPosHook();
 
 // -----------------------------------------------------------------------------
-// Hierarchy:
-//	HackerSwapChain -> IDXGISwapChain1 -> IDXGISwapChain -> IDXGIDeviceSubObject -> IDXGIObject -> IUnknown
-
-class HackerSwapChain : public IDXGISwapChain1
+class HackerSwapChain : public IDXGISwapChain3
 {
 protected:
 	IDXGISwapChain1 *mOrigSwapChain1;
@@ -186,6 +183,22 @@ public:
 	HRESULT STDMETHODCALLTYPE GetRotation(
 		/* [annotation][out] */
 		_Out_  DXGI_MODE_ROTATION *pRotation);
+
+	/** IDXGISwapChain2 **/
+	HRESULT STDMETHODCALLTYPE SetSourceSize(UINT width, UINT height) override;
+	HRESULT STDMETHODCALLTYPE GetSourceSize(UINT *width, UINT *height) override;
+	HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT latency) override;
+	HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT *latency) override;
+	HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override;
+	HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F *matrix) override;
+	HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F *matrix) override;
+
+	/** IDXGISwapChain3 **/
+	UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override;
+	HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE colorSpace, UINT *support) override;
+	HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE colorSpace) override;
+	HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format,
+		UINT flags, const UINT *nodeMasks, IUnknown *const *queues) override;
 };
 
 

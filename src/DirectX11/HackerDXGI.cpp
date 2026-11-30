@@ -46,13 +46,8 @@
 // and the new approach is to directly hook the CreateSwapChain and
 // CreateSwapChainForHwnd, which saves a lot of complexity.
 //
-// We are making an IDXGISwapChain1, as the obvious descendant of SwapChain,
-// and valid in platform_update scenarios.  It's only created by the
-// CreateSwapChainForHwnd, but all our functionality is the same regardless.
-// In the situation where the evil platform update is not installed, we will
-// only create an IDXGISwapChain, but still reference it via composition in
-// the HackerSwapChain.  The model is the same as that used in HackerDevice
-// and HackerContext.
+// The wrapper accepts legacy swap chains and exposes newer interfaces only
+// when the native chain supports them.
 
 // Include before util.h (or any header that includes util.h) to get pretty
 // version of LockResourceCreationMode:
@@ -74,6 +69,7 @@
 #include "McpAgent.h"
 #include "User32Hooks.h"
 #include <mutex>
+#include <wrl/client.h>
 
 
 // -----------------------------------------------------------------------------
@@ -310,86 +306,33 @@ void HackerSwapChain::RunFrameActions()
 // -----------------------------------------------------------------------------
 /** IUnknown **/
 
-// In the game Elex, we see them call do the unusual SwapChain->QueryInterface(SwapChain).  
-// We need to return This when that happens, because otherwise they disconnect us and
-// we never get calls to Present.  Rather than do just this one-off, let's always 
-// return This for any time this might happen, as we've seen it happen in HackerContext
-// too, for Mafia 3.  So any future instances cannot leak.
-//
-// From: https://msdn.microsoft.com/en-us/library/windows/desktop/ms682521(v=vs.85).aspx
-// And: https://blogs.msdn.microsoft.com/oldnewthing/20040326-00/?p=40033
-//
-//  For any one object, a specific query for the IUnknown interface on any of the object's 
-//	interfaces must always return the same pointer value. This enables a client to determine 
-//	whether two pointers point to the same component by calling QueryInterface with 
-//	IID_IUnknown and comparing the results. 
-//	It is specifically not the case that queries for interfaces other than IUnknown (even 
-//	the same interface through the same pointer) must return the same pointer value.
-//
-STDMETHODIMP HackerSwapChain::QueryInterface(THIS_
-	/* [in] */ REFIID riid,
-	/* [iid_is][out] */ _COM_Outptr_ void __RPC_FAR *__RPC_FAR *ppvObject)
+// Keep inherited Present/Present1 calls on this wrapper after querying a newer
+// swap chain. A shared IUnknown identity alone does not imply compatible vtables.
+STDMETHODIMP HackerSwapChain::QueryInterface(REFIID riid, void **ppvObject)
 {
 	LogInfo("HackerSwapChain::QueryInterface(%s@%p) called with IID: %s\n", type_name(this), this, NameFromIID(riid).c_str());
-
-	HRESULT hr = mOrigSwapChain1->QueryInterface(riid, ppvObject);
-	if (FAILED(hr) || !*ppvObject)
-	{
-		LogInfo("  failed result = %x for %p\n", hr, ppvObject);
-		return hr;
-	}
-
-	// For TheDivision, only upon Win10, it will request these.  Even though the object
-	// we would return is the exact same pointer in memory, it still calls into the object
-	// with a vtable entry that does not match what they expected. Somehow they decide
-	// they are on Win10, and know these APIs ought to exist.  Does not crash on Win7.
-	//
-	// Returning an E_NOINTERFACE here seems to work, but this does call into question our 
-	// entire wrapping strategy.  If the object we've wrapped is a superclass of the
-	// object they desire, the vtable is not going to match.
-
-	if (riid == __uuidof(IDXGISwapChain2))
-	{
-		// Return interface without wrapper to support Endfield's pipeline.
-		LogInfo("  return IDXGISwapChain2 interface (%p) without wrapper.\n", ppvObject);
-		LogInfo("  returns result = %x for %p\n", hr, ppvObject);
-		return hr;
-	}
-	if (riid == __uuidof(IDXGISwapChain3))
-	{
-		// Return interface without wrapper to support HDR color space setup.
-		LogInfo("  return IDXGISwapChain3 interface (%p) without wrapper.\n", ppvObject);
-		LogInfo("  returns result = %x for %p\n", hr, ppvObject);
-		return hr;
-	}
+	if (!ppvObject)
+		return E_POINTER;
+	*ppvObject = nullptr;
 	if (riid == __uuidof(IDXGISwapChain4))
-	{
-		LogInfo("***  returns E_NOINTERFACE as error for IDXGISwapChain4.\n");
-		reinterpret_cast<IUnknown*>(*ppvObject)->Release();
-		*ppvObject = NULL;
 		return E_NOINTERFACE;
-	}
 
-	IUnknown* unk_this;
-	HRESULT hr_this = mOrigSwapChain1->QueryInterface(__uuidof(IUnknown), (void**)&unk_this);
-
-	IUnknown* unk_ppvObject;
-	HRESULT hr_ppvObject = reinterpret_cast<IUnknown*>(*ppvObject)->QueryInterface(__uuidof(IUnknown), (void**)&unk_ppvObject);
-
-	if (SUCCEEDED(hr_this) && SUCCEEDED(hr_ppvObject))
-	{
-		// For an actual case of this->QueryInterface(this), just return our HackerSwapChain object.
-		if (unk_this == unk_ppvObject)
-			*ppvObject = this;
-
-		unk_this->Release();
-		unk_ppvObject->Release();
-
-		LogInfo("  return HackerSwapChain(%s@%p) wrapper of %p\n", type_name(this), this, mOrigSwapChain1);
+	// The native query also gates versions unavailable on older DXGI runtimes.
+	HRESULT hr = mOrigSwapChain1->QueryInterface(riid, ppvObject);
+	if (FAILED(hr))
 		return hr;
-	}
 
-	LogInfo("  returns result = %x for %p\n", hr, ppvObject);
+	if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) ||
+		riid == __uuidof(IDXGIDeviceSubObject) || riid == __uuidof(IDXGISwapChain) ||
+		riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
+		riid == __uuidof(IDXGISwapChain3)) {
+		// Release the exact interface DXGI returned. The caller's reference
+		// belongs to the original object used by our AddRef/Release pair.
+		AddRef();
+		static_cast<IUnknown*>(*ppvObject)->Release();
+		*ppvObject = static_cast<IDXGISwapChain3*>(this);
+		LogInfo("  returning wrapped swap chain %p\n", this);
+	}
 	return hr;
 }
 
@@ -972,6 +915,83 @@ STDMETHODIMP HackerSwapChain::GetRotation(THIS_
 
 // -----------------------------------------------------------------------------
 // -----------------------------------------------------------------------------
+
+// Query the exact interface for extended methods. DXGI can return a different
+// pointer for it, and keeping an extra native reference would prevent the
+// final Release on the original swap chain from destroying the wrapper.
+template<typename Interface, typename... Parameters, typename... Arguments>
+static HRESULT ForwardSwapChainMethod(IDXGISwapChain1 *original,
+	HRESULT (STDMETHODCALLTYPE Interface::*method)(Parameters...), Arguments... arguments)
+{
+	Microsoft::WRL::ComPtr<Interface> chain;
+	HRESULT hr = original->QueryInterface(IID_PPV_ARGS(&chain));
+	if (FAILED(hr))
+		return hr;
+	return (chain.Get()->*method)(arguments...);
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetSourceSize(UINT width, UINT height)
+{
+	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain2::SetSourceSize, width, height);
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetSourceSize(UINT *width, UINT *height)
+{
+	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain2::GetSourceSize, width, height);
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetMaximumFrameLatency(UINT latency)
+{
+	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain2::SetMaximumFrameLatency, latency);
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetMaximumFrameLatency(UINT *latency)
+{
+	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain2::GetMaximumFrameLatency, latency);
+}
+
+HANDLE STDMETHODCALLTYPE HackerSwapChain::GetFrameLatencyWaitableObject()
+{
+	Microsoft::WRL::ComPtr<IDXGISwapChain2> chain;
+	if (FAILED(mOrigSwapChain1->QueryInterface(IID_PPV_ARGS(&chain))))
+		return nullptr;
+	return chain->GetFrameLatencyWaitableObject();
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetMatrixTransform(const DXGI_MATRIX_3X2_F *matrix)
+{
+	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain2::SetMatrixTransform, matrix);
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetMatrixTransform(DXGI_MATRIX_3X2_F *matrix)
+{
+	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain2::GetMatrixTransform, matrix);
+}
+
+UINT STDMETHODCALLTYPE HackerSwapChain::GetCurrentBackBufferIndex()
+{
+	Microsoft::WRL::ComPtr<IDXGISwapChain3> chain;
+	if (FAILED(mOrigSwapChain1->QueryInterface(IID_PPV_ARGS(&chain))))
+		return 0;
+	return chain->GetCurrentBackBufferIndex();
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE colorSpace, UINT *support)
+{
+	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain3::CheckColorSpaceSupport, colorSpace, support);
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetColorSpace1(DXGI_COLOR_SPACE_TYPE colorSpace)
+{
+	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain3::SetColorSpace1, colorSpace);
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format,
+	UINT flags, const UINT *nodeMasks, IUnknown *const *queues)
+{
+	return ForwardSwapChainMethod(mOrigSwapChain1, &IDXGISwapChain3::ResizeBuffers1,
+		count, width, height, format, flags, nodeMasks, queues);
+}
 
 // HackerUpscalingSwapChain, to provide post-process upscaling to arbitrary
 // resolutions.  Particularly good for 4K passive 3D.
