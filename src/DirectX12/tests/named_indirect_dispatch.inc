@@ -108,4 +108,5 @@ void TestNamedIndirectDispatch(ID3D12Device *device, ID3D12Device *wrapped, cons
 	TestNamedBufferStore(device, wrapped, ini, counter, root.Get(), pipeline.Get(),
 		DX12ModHashShaderBytecode(caller->GetBufferPointer(), caller->GetBufferSize()));
 	TestBoundBufferStore(device, wrapped, ini, counter, caller);
+	TestGraphicsBufferStore(device, wrapped, ini);
 }
