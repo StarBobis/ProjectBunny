@@ -1,4 +1,5 @@
 #include "DX12DispatchConstantBuffer.h"
+#include "Runtime/DX12IndirectCommand.h"
 #include "DX12UploadPageAllocator.h"
 #include <algorithm>
 #include <cstring>
@@ -242,8 +243,7 @@ bool DX12GpuDispatchArguments::Prepare(ID3D12Device *device, DX12ComputeBufferSo
 {
 	auto &view = source.view;
 	ComPtr<ID3D12Device> owner;
-	if (!view.resource || byteOffset % sizeof(UINT) || byteOffset > view.byteWidth ||
-		dispatchBytes > view.byteWidth - byteOffset || FAILED(view.resource->GetDevice(IID_PPV_ARGS(&owner))) ||
+	if (!view.resource || !DX12IndirectCommand::Fits(view.byteWidth, byteOffset, dispatchBytes) || FAILED(view.resource->GetDevice(IID_PPV_ARGS(&owner))) ||
 		owner.Get() != device)
 		return false;
 	const auto desc = view.resource->GetDesc();

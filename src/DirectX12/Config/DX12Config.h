@@ -551,6 +551,8 @@ enum class CommandListActionKind
 	DrawIndexedFromCaller,
 	Dispatch,
 	DispatchIndirect,
+	DrawInstancedIndirect,
+	DrawIndexedInstancedIndirect,
 	ControlFlow,
 	VariableAssignment,
 	PostVariableAssignment,
@@ -573,6 +575,11 @@ enum class CommandListActionKind
 	SetInputLayoutElement,
 	ResetCustomShaderLimit
 };
+
+inline bool IsIndirectGraphicsDraw(CommandListActionKind kind)
+{
+	return kind == CommandListActionKind::DrawInstancedIndirect || kind == CommandListActionKind::DrawIndexedInstancedIndirect;
+}
 
 inline bool IsAutomaticDraw(CommandListActionKind kind)
 {
@@ -1188,15 +1195,22 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return MigotoCommandListParserText::ParseDrawArgs(value, 3, action);
 	}
 
-	if (key == L"dispatchindirect") {
+	if (key == L"dispatchindirect" || key == L"drawinstancedindirect" || key == L"drawindexedinstancedindirect") {
+		const bool graphics = key != L"dispatchindirect";
+		if (graphics)
+			action->kind = key == L"drawinstancedindirect" ? CommandListActionKind::DrawInstancedIndirect :
+				CommandListActionKind::DrawIndexedInstancedIndirect;
+		else
+			action->kind = CommandListActionKind::DispatchIndirect;
 		const auto comma = value.find(L',');
-		if (comma == std::wstring::npos)
-			return false;
-		action->resource = IniDocumentText::Trim(value.substr(0, comma));
-		if (!MigotoCommandListParserText::StartsWithI(action->resource, L"Resource"))
-			return false;
-		action->kind = CommandListActionKind::DispatchIndirect;
-		return MigotoCommandListParserText::ParseDrawArgs(value.substr(comma + 1), 1, action);
+		if (comma != std::wstring::npos) {
+			action->resource = IniDocumentText::Trim(value.substr(0, comma));
+			if (MigotoCommandListParserText::StartsWithI(action->resource, L"Resource") &&
+				MigotoCommandListParserText::ParseDrawArgs(value.substr(comma + 1), 1, action))
+				return true;
+		}
+		// Keep an invalid graphics draw explicit so the element cannot acquire an implicit quad.
+		return graphics;
 	}
 
 	if (key == L"dispatch") {
@@ -1335,7 +1349,8 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 			MigotoCommandListParserText::ResolveCommandListReference(action->value, iniNamespace));
 		action->value = IniDocumentText::ToLower(action->value);
 	}
-	else if (action->kind == CommandListActionKind::ClearUav || action->kind == CommandListActionKind::DispatchIndirect ||
+	else if (IsIndirectGraphicsDraw(action->kind) || action->kind == CommandListActionKind::ClearUav ||
+	         action->kind == CommandListActionKind::DispatchIndirect ||
 	         action->kind == CommandListActionKind::SetIndexBuffer ||
 	         action->kind == CommandListActionKind::SetVertexBuffer ||
 	         action->kind == CommandListActionKind::SetConstantBuffer ||

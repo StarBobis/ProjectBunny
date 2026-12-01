@@ -43,7 +43,8 @@ bool NeedsGameInputLayout(const Bunny::DX12CustomShaderElementSpec &spec)
 bool IsPresentDraw(Bunny::CommandListActionKind kind)
 {
 	using Kind = Bunny::CommandListActionKind;
-	return kind == Kind::Draw || kind == Kind::DrawAuto || kind == Kind::DrawIndexed || kind == Kind::DrawIndexedAuto;
+	return kind == Kind::Draw || kind == Kind::DrawAuto || kind == Kind::DrawIndexed || kind == Kind::DrawIndexedAuto ||
+		Bunny::IsIndirectGraphicsDraw(kind);
 }
 
 bool IsNamedBinding(const std::wstring &value)
@@ -85,6 +86,8 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 			return element && action.key == L"o0" && (value == L"bb" || value == L"set_viewport bb");
 		}
 		return element;
+	case Kind::DrawInstancedIndirect:
+	case Kind::DrawIndexedInstancedIndirect:
 	case Kind::Draw:
 	case Kind::DrawAuto:
 	case Kind::DrawIndexed:
@@ -160,7 +163,7 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 				hasAutoVertexDraw |= action.kind == Kind::DrawAuto;
 				hasIndexBinding |= action.kind == Kind::SetIndexBuffer;
 				hasIndexedDraw |= action.kind == Kind::DrawIndexed ||
-					action.kind == Kind::DrawIndexedAuto;
+					action.kind == Kind::DrawIndexedAuto || action.kind == Kind::DrawIndexedInstancedIndirect;
 				draws |= IsPresentDraw(action.kind);
 			}
 		}
@@ -244,10 +247,22 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			DX12CommandListExecutor::AssignNamedReference(action, getDevice());
 		} else if (IsPresentDraw(action.kind) && shader) {
 			DX12ModIaReplacement::DrawCall draw;
-			if (!ResolveDx12Draw(vm, action, draw))
+			std::wstring argumentBuffer;
+			UINT offset = 0;
+			if (Bunny::IsIndirectGraphicsDraw(action.kind)) {
+				std::array<uint32_t, 5> args;
+				if (action.argCount != 1 || !ResolveDx12CommandArguments(vm, action, args) || args[0] % sizeof(UINT))
+					return;
+				argumentBuffer = ResolvePresentBinding(action.resource);
+				if (argumentBuffer.empty())
+					return;
+				offset = args[0];
+				draw.indexed = action.kind == Kind::DrawIndexedInstancedIndirect;
+			} else if (!ResolveDx12Draw(vm, action, draw) || (!draw.count && !draw.autoCount) ||
+				(draw.explicitInstances && !draw.instanceCount)) {
 				return;
-			if ((draw.indexed && call.indexResource.empty()) || (!draw.count && !draw.autoCount) ||
-				(draw.explicitInstances && !draw.instanceCount))
+			}
+			if (draw.indexed && call.indexResource.empty())
 				return;
 			if (records.size() == Bunny::DX12CustomShaderRegisters::kMaxCustomElementsPerFrame) {
 				if (!overflowReported) {
@@ -258,6 +273,8 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			}
 			auto &record = records.emplace_back();
 			record.spec = *shader;
+			record.indirectResource = std::move(argumentBuffer);
+			record.indirectOffset = offset;
 			record.iniParams = SnapshotDx12ElementIniParams();
 			record.textureSlots = call.pixelTextures;
 			record.generation = generation;

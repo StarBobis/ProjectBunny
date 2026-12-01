@@ -50,6 +50,12 @@
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
 
+## 2026-12-01 交接 · 第 94 轮（并行）
+
+独立 [Present] 图形 CustomShader 可用 `drawinstancedindirect` 和 `drawindexedinstancedindirect`。DX12 从命名只读缓冲及其别名取 16 或 20 字节参数，接受可求值的字节偏移。参数不可用、索引窗口越界时跳过该条绘制。普通游戏图形替换和 GPU 写入的绘制参数待后续支持。[图形着色器用法](../usage/dx12/shaders.md)
+
+分支 `d71ef32` 的独立 WARP Present 回归读取到左红右绿，覆盖两种命令、非法偏移、短缓冲、空源、可写 UAV、宿主 IB 和越界索引。原队列被阻塞时执行 F10，已入队的绘制仍用旧参数，新配置的零实例绘制保持黑色。另四项图形及计算回归、VitePress 构建通过。[原生回归](../src/DirectX12/tests/runtime_audit.cpp)
+
 ## 2026-12-01 交接 · 第 93 轮（并行）
 
 SM6 ShaderRegex 的 Pattern 可匹配与 F9 导出一致的 DXIL 反汇编文本。命中后进入绘制或派发命令列表，支持阶段、模型小版本、排除哈希和 F10。DXIL 磁盘缓存区分产生文本的 DXC 版本和提交信息。此轮的 SM6 文本匹配不执行 Replace、声明插入或临时寄存器编辑。混合组中合法的 SM4/SM5 规则仍照常执行。[兼容性说明](../usage/dx12/compatibility.md)

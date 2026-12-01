@@ -2107,6 +2107,10 @@ public:
 			}
 			bool recorded = false;
 			if (mReplacement && spec) {
+				// Indirect graphics commands use a private Present list and cannot run on this fallback.
+				if (std::any_of(commandList.actions.begin(), commandList.actions.end(),
+					[](const auto &action) { return Bunny::IsIndirectGraphicsDraw(action.kind); }))
+					return;
 				DX12ModIaReplacement::CustomElementRecord record;
 				record.generation = DX12ModGetReloadGenerationFast();
 				record.spec = *spec; // full copy: survives reloads

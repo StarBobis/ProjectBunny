@@ -204,6 +204,8 @@ public:
 			case CommandListActionKind::DrawIndexed:
 			case CommandListActionKind::DrawAuto:
 			case CommandListActionKind::DrawIndexedAuto:
+			case CommandListActionKind::DrawInstancedIndirect:
+			case CommandListActionKind::DrawIndexedInstancedIndirect:
 			case CommandListActionKind::DrawIndexedInstancedAuto:
 			case CommandListActionKind::DrawIndexedFromCaller:
 				out->hasDrawCommand = true;

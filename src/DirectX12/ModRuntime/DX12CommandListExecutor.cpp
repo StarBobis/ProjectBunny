@@ -872,18 +872,24 @@ bool DX12ModRecordPresentOverlay(
 		D3D12_INDEX_BUFFER_VIEW indexView{};
 		const UINT vertices = channel.BindVertexBuffers(commandList, record.vertexBuffers, previousVertexSlots);
 		UINT count = record.drawCount;
+		UINT availableIndices = 0;
 		if (!record.indexResource.empty()) {
 			indexView = channel.ResolveInputBuffer(record.indexResource).index;
-			const UINT available = migoto::IndexCount(indexView.SizeInBytes, 0, indexView.Format);
+			availableIndices = migoto::IndexCount(indexView.SizeInBytes, 0, indexView.Format);
 			if (record.autoCount)
-				count = available;
-			if (!indexView.BufferLocation || !count || record.drawStart > available || count > available - record.drawStart)
+				count = availableIndices;
+			if (!indexView.BufferLocation || (record.indirectResource.empty() &&
+				(!count || record.drawStart > availableIndices || count > availableIndices - record.drawStart)))
 				continue;
 		} else if (record.autoCount) {
 			count = vertices;
 			if (!count)
 				continue;
 		}
+		Bunny::DX12PresentOverlayChannel::IndirectDraw indirect;
+		if (!record.indirectResource.empty() && !channel.PrepareIndirectDraw(record.indirectResource,
+			record.indirectOffset, indexView.BufferLocation != 0, availableIndices, indirect))
+			continue;
 		// Per-element table region + ini-params upload region (shared
 		// ordinal): CPU descriptor writes and upload memcpys land before
 		// submission, so two elements must never share a region within a
@@ -942,8 +948,14 @@ bool DX12ModRecordPresentOverlay(
 		scissor.right = static_cast<LONG>(backBufferWidth);
 		scissor.bottom = static_cast<LONG>(backBufferHeight);
 		commandList->RSSetScissorRects(1, &scissor);
-		if (indexView.BufferLocation) {
+		if (indexView.BufferLocation)
 			commandList->IASetIndexBuffer(&indexView);
+		if (indirect.signature) {
+			DX12InternalReplayScope replay;
+			auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+			native->ExecuteIndirect(DX12WrapperRuntimeUtils::UnwrapCommandSignature(indirect.signature), 1,
+				DX12WrapperRuntimeUtils::UnwrapResource(indirect.arguments), record.indirectOffset, nullptr, 0);
+		} else if (indexView.BufferLocation) {
 			commandList->DrawIndexedInstanced(count, record.drawInstanceCount, record.drawStart, record.baseVertex, record.drawFirstInstance);
 		} else {
 			commandList->DrawInstanced(count, record.drawInstanceCount, record.drawStart, record.drawFirstInstance);

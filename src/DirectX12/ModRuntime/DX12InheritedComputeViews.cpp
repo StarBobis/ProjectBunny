@@ -1,4 +1,5 @@
 #include "DX12CapturedTexture.h"
+#include "Runtime/DX12IndirectCommand.h"
 #include "DX12ModRuntimeInternal.h"
 #include "DX12InheritedComputeViews.h"
 #include "DX12UploadPageAllocator.h"
@@ -67,10 +68,8 @@ std::atomic<size_t> recordingCount{0};
 ComPtr<ID3D12CommandSignature> DispatchSignatureLocked(ID3D12Device *device)
 {
 	if (dispatchDevice != device || !dispatchSignature) {
-		const D3D12_INDIRECT_ARGUMENT_DESC dispatch{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
-		const D3D12_COMMAND_SIGNATURE_DESC desc{sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &dispatch};
-		ComPtr<ID3D12CommandSignature> signature;
-		if (FAILED(device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&signature))))
+		auto signature = DX12IndirectCommand::CreateSignature(device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(D3D12_DISPATCH_ARGUMENTS));
+		if (!signature)
 			return {};
 		dispatchSignature = std::move(signature);
 		dispatchDevice = device;
