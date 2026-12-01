@@ -313,6 +313,7 @@ public:
 		UINT groupsZ = 0;
 	};
 	struct GameShaderInvocation {
+		D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 		std::vector<DrawCall> draws;
 		std::vector<std::shared_ptr<const Bunny::PresetCommand>> presets;
 	};

@@ -47,11 +47,11 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		<< "\nrun=CustomShaderPre\npost run=CustomShaderPost\nrun=CustomShaderIndexed\nrun=CustomShaderMissing\n"
 		"[CustomShaderPre]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\nif $pre\npreset=Pair\ndraw=3,0\nendif\n"
 		"[CustomShaderPost]\nvs=custom-vs.hlsl\nps=post.hlsl\ncull=none\nif $post\npost preset=Pair\ndraw=3,0\nendif\n"
-		"[CustomShaderIndexed]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\nif $indexed\ndrawindexed=3,0,0\nendif\n"
+		"[CustomShaderIndexed]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\ntopology=triangle_strip\nif $indexed\ndrawindexed=4,0,0\nendif\n"
 		"[CustomShaderMissing]\nvs=custom-vs.hlsl\nps=missing-ps.hlsl\nif $missing\npreset=Wrong\ndraw=3,0\nendif\n";
 	const auto ini = dir / "main.ini";
 	LoadPresentFixture(ini, config.str());
-	constexpr UINT width = 6;
+	constexpr UINT width = 9;
 	D3D12_HEAP_PROPERTIES heaps{};
 	heaps.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC surface{};
@@ -68,24 +68,27 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	Check(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&rtvHeap)));
 	const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
 	device->CreateRenderTargetView(target.Get(), nullptr, rtv);
-	const auto indices = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, 3 * sizeof(UINT));
-	const std::array<UINT, 3> words{0, 1, 2};
+	const std::array<UINT, 4> words{0, 0, 1, 2};
+	const auto indices = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(words));
 	void *mapped = nullptr;
 	Check(indices->Map(0, nullptr, &mapped));
 	memcpy(mapped, words.data(), sizeof(words));
 	indices->Unmap(0, nullptr);
 	const D3D12_INDEX_BUFFER_VIEW ib{indices->GetGPUVirtualAddress(), sizeof(words), DXGI_FORMAT_R32_UINT};
 	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-	const auto record = [&](List &game) {
-		auto *list = game.list.Get();
-		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
-		list->SetPipelineState(pipeline.Get());
+	const auto begin = [&](ID3D12GraphicsCommandList *list, ID3D12PipelineState *pso) {
+		list->SetPipelineState(pso);
 		list->SetGraphicsRootSignature(root.Get());
-		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		list->IASetIndexBuffer(&ib);
 		list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
 		const float clear[4]{};
 		list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+	};
+	const auto record = [&](List &game) {
+		auto *list = game.list.Get();
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		begin(list, pipeline.Get());
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		list->IASetIndexBuffer(&ib);
 		const D3D12_VIEWPORT viewport{0,0,width,1,0,1};
 		list->RSSetViewports(1, &viewport);
 		const auto pixel = [&](LONG x, UINT hide, bool pre, bool post, bool indexed) {
@@ -108,6 +111,9 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		pixel(3, 0, false, false, false);
 		pixel(4, 0, false, false, false);
 		pixel(5, 1, false, false, true);
+	};
+	const auto finish = [&](List &game) {
+		auto *list = game.list.Get();
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 		barrier.Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -120,7 +126,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		list->ResourceBarrier(1, &barrier);
 		Check(list->Close());
 	};
-	const auto submit = [&](List &game, UINT postColor) {
+	const auto submit = [&](List &game) {
 		ID3D12CommandList *batch[]{game.list.Get()};
 		wrappedQueue->ExecuteCommandLists(1, batch);
 		Drain(device, queue);
@@ -133,12 +139,16 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		for (UINT pixel : pixels)
 			std::printf(" %08x", pixel);
 		std::printf("\n");
-		Require(pixels == std::array<UINT,width>{0xff0000ff, 0xff00ff00, postColor, 0xff00ff00, 0xff00ff00, 0xff0000ff},
+		return pixels;
+	};
+	const auto checkColors = [&](List &game, UINT postColor) {
+		Require(submit(game) == std::array<UINT,width>{0xff0000ff, 0xff00ff00, postColor, 0xff00ff00, 0xff00ff00, 0xff0000ff},
 			"custom stages respect the game target, pre/post order, original PSO and indexed bindings");
 	};
 	Vm::State vm;
 	List discarded(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	record(discarded);
+	finish(discarded);
 	Check(discarded.list->Reset(discarded.allocator.Get(), nullptr));
 	Check(discarded.list->Close());
 	ID3D12CommandList *emptyBatch[]{discarded.list.Get()};
@@ -146,25 +156,98 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	Drain(device, queue);
 	List old(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	record(old);
+	finish(old);
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$hit") == 0 && vm.Evaluate(L"$wrong") == 0, "recording alone cannot trigger an unsubmitted game shader");
-	submit(old, 0xffff0000);
+	checkColors(old, 0xffff0000);
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$hit") == 7 && vm.Evaluate(L"$wrong") == 0, "two submitted independent shaders trigger only the admitted preset");
 	setPost(true);
 	Require(DX12ModRuntimeReload(DX12ModLoadReason::UserReload, ini.c_str()), "reload game graphics shaders via F10");
 	DX12HotPathState::Update();
-	submit(old, 0xffff0000);
+	checkColors(old, 0xffff0000);
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$hit") == 0, "the previous recording retains its PSO and cannot signal the reloaded preset");
 	List fresh(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	record(fresh);
-	submit(fresh, 0xff00ffff);
+	finish(fresh);
+	checkColors(fresh, 0xff00ffff);
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$hit") == 7 && vm.Evaluate(L"$wrong") == 0, "newly recorded work uses the reloaded graphics and signals");
 	Drain(device, queue); // Present can queue a flip after the last draw fence.
+	// Only topology requires resident IA state in this configuration (no indexed draw).
+	std::ostringstream topologyConfig;
+	topologyConfig << "global $x=0\n[ShaderOverrideTopology]\nhash=" << std::hex
+		<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)
+		<< "\nrun=CustomShaderLine\npost run=CustomShaderPoint\nrun=CustomShaderStrip\n"
+		"post run=CustomShaderPatch\npost run=CustomShaderInvalid\n"
+		"[CustomShaderLine]\nvs=line.hlsl\nps=pre.hlsl\ntopology=line_strip\nif $x == 1\ndraw=3,0\nendif\n"
+		"[CustomShaderPoint]\nvs=point.hlsl\nps=post.hlsl\ntopology=point_list\nif $x == 0 || $x == 2 || $x >= 6\npost draw=1,0\nendif\n"
+		"[CustomShaderStrip]\nvs=strip.hlsl\nps=pre.hlsl\ntopology=triangle_strip\nif $x == 5\ndraw=4,0\nendif\n"
+		"[CustomShaderPatch]\nvs=custom-vs.hlsl\nps=pre.hlsl\ntopology=3_control_point_patch_list\nif $x == 4\ndraw=3,0\nendif\n"
+		"[CustomShaderInvalid]\nvs=custom-vs.hlsl\nps=pre.hlsl\ntopology=999999999999_control_point_patch_list\nif $x == 4\ndraw=3,0\nendif\n";
+	std::ofstream(dir / "line.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?1:-1,0,0,1);}";
+	std::ofstream(dir / "point.hlsl") << "float4 main():SV_Position{return float4(0,0,0,1);}";
+	std::ofstream(dir / "strip.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==3?3:-1,0,1);}";
+	LoadPresentFixture(ini, topologyConfig.str());
+	dx12stream::Layout layout(nullptr);
+	std::vector<std::byte> stream;
+	layout.Write(stream, dx12stream::Root, root.Get(), true);
+	layout.Write(stream, dx12stream::VS, desc.VS, true);
+	layout.Write(stream, dx12stream::PS, desc.PS, true);
+	layout.Write(stream, dx12stream::Topology, desc.PrimitiveTopologyType, true);
+	layout.Write(stream, dx12stream::Raster, desc.RasterizerState, true);
+	layout.Write(stream, dx12stream::Targets, D3D12_RT_FORMAT_ARRAY{{surface.Format}, 1}, true);
+	const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{stream.size(), stream.data()};
+	ComPtr<ID3D12Device2> device2;
+	Check(wrapped.As(&device2));
+	ComPtr<ID3D12PipelineState> streamPipeline;
+	Check(device2->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&streamPipeline)));
+	for (auto *gamePipeline : {pipeline.Get(), streamPipeline.Get()}) {
+		List bundle(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_BUNDLE);
+		bundle.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+		Check(bundle.list->Close());
+		List game(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = game.list.Get();
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		if (gamePipeline == streamPipeline.Get()) {
+			list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			LoadPresentFixture(ini, topologyConfig.str(), DX12ModLoadReason::UserReload);
+		}
+		begin(list, gamePipeline);
+		native->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		for (LONG x = 0; x < static_cast<LONG>(width); ++x) {
+			if (x == 1)
+				list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			if (x == 6) {
+				// The bundle leaves a strip on the GPU. Rebinding the game's
+				// pipeline and arguments cannot recover the parent's IA topology.
+				list->ExecuteBundle(bundle.list.Get());
+				list->SetPipelineState(gamePipeline);
+				list->SetGraphicsRootSignature(root.Get());
+				list->IASetIndexBuffer(&ib);
+			}
+			if (x == 7)
+				list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+			const D3D12_RECT clip{x,0,x+1,1};
+			const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
+			list->RSSetScissorRects(1, &clip);
+			list->RSSetViewports(1, &viewport);
+			const UINT data[]{x == 1 || x == 5, 1};
+			list->SetGraphicsRoot32BitConstants(0, 2, data, 0);
+			Vm::SetGlobal(L"$x", x);
+			if (x >= 6)
+				(x == 8 ? native : list)->DrawIndexedInstanced(4, 1, 0, 0, 0);
+			else
+				(x == 3 ? native : list)->DrawInstanced(3, 1, 0, 0);
+		}
+		finish(game);
+		std::printf("Explicit topology with %s PSO. ", gamePipeline == pipeline.Get() ? "traditional" : "stream");
+		Require(submit(game) == std::array<UINT,width>{0xff00ff00,0xff0000ff,0xff00ffff,0xff00ff00,0xff00ff00,0xff0000ff,
+			0xff00ff00,0xff00ffff,0xff00ff00}, "explicit topology, bundle invalidation, rebinding and native game restoration");
+	}
 	LoadPresentFixture(ini, "");
-	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl"})
+	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl", L"strip.hlsl"})
 		std::filesystem::remove(dir / name);
 	std::filesystem::remove(dir);
 }

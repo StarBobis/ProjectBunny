@@ -991,20 +991,20 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	for (const auto &[name, list] : lists)
 		byName.emplace(Bunny::IniDocumentText::ToLower(name), &list);
 	std::unordered_set<const Bunny::CommandListConfig *> visited;
-	std::unordered_set<std::wstring> indexedGameElements;
+	std::unordered_set<std::wstring> gameElementsNeedingIa;
 	if (elements) {
 		const auto isIndexed = [](const auto &action) { return action.kind == Bunny::CommandListActionKind::DrawIndexed; };
 		for (const auto &[name, element] : *elements) {
 			const auto &body = element.gameDrawBody;
-			if (body && (std::ranges::any_of(body->pre, isIndexed) || std::ranges::any_of(body->post, isIndexed)))
-				indexedGameElements.insert(Bunny::IniDocumentText::ToLower(name));
+			if (body && (element.hasTopology || std::ranges::any_of(body->pre, isIndexed) || std::ranges::any_of(body->post, isIndexed)))
+				gameElementsNeedingIa.insert(Bunny::IniDocumentText::ToLower(name));
 		}
 	}
 	const auto scanPending = [&](bool fromShaderOverride) {
 		while (!pending.empty()) {
 			const auto name = Bunny::IniDocumentText::ToLower(pending.back());
 			pending.pop_back();
-			if (fromShaderOverride && indexedGameElements.contains(name))
+			if (fromShaderOverride && gameElementsNeedingIa.contains(name))
 				result.drawNeedsIa = true;
 			const auto list = byName.find(name);
 			if (list != byName.end() && visited.insert(list->second).second)
@@ -1449,7 +1449,7 @@ void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 			return std::ranges::any_of(body.pre, match) || std::ranges::any_of(body.post, match);
 		};
 		const bool hasPreset = any([](const auto &action) { return action.kind == Kind::SignalPreset; });
-		const bool game = hasOverrides && !spec.hasOutputAssignment && !spec.hasTopology &&
+		const bool game = hasOverrides && !spec.hasOutputAssignment &&
 			!spec.hasStage[1] && !spec.hasStage[2] && !spec.hasStage[3] && !spec.hasStage[5] &&
 			_wcsicmp(spec.stageFiles[0].c_str(), L"null") && _wcsicmp(spec.stageFiles[4].c_str(), L"null") &&
 			any([](const auto &action) { return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed; }) &&

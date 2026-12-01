@@ -106,6 +106,7 @@ public:
 	UINT64 preSkinReplayIaFingerprint = 0;
 	bool preSkinReplayApplied = false;
 	D3D12_PRIMITIVE_TOPOLOGY primitiveTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	UINT64 topologyGeneration = 0;
 };
 
 class DX12DrawMatchUsage

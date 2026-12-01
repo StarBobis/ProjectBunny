@@ -190,7 +190,7 @@ public:
 
 	static bool MergeCallerDrawState(const DX12CustomShaderElementSpec &spec, D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc)
 	{
-		if ((!spec.callerGraphics && !spec.gameDrawBody) || spec.hasTopology || spec.hasStage[5] ||
+		if ((!spec.callerGraphics && !spec.gameDrawBody) || spec.hasStage[5] ||
 			(spec.callerGraphics && spec.hasStage[0]) || spec.hasStage[1] || spec.hasStage[2] || spec.hasStage[3])
 			return false;
 		if (spec.hasFill)
@@ -226,7 +226,12 @@ public:
 		}
 		for (const auto &[key, raw] : spec.stateLines) {
 			const auto value = MigotoIniCommandListUtils::ToLower(raw);
-			if (key == L"sample_mask") {
+			if (key == L"topology") {
+				// An independent VS/PS body has neither hull nor domain shaders.
+				if (!spec.gameDrawBody || !spec.hasTopology || spec.topology == DX12CustomShaderTopology::PatchList)
+					return false;
+				desc.PrimitiveTopologyType = TopologyTypeForPso(spec.topology);
+			} else if (key == L"sample_mask") {
 				desc.SampleMask = spec.sampleMask;
 			} else if (key == L"depth_write_mask") {
 				if (value != L"zero" && value != L"all")
