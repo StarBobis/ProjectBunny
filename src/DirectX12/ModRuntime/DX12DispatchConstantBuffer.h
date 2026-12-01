@@ -9,6 +9,9 @@ struct DX12ComputeBufferSource {
 	bool residentUpload = false;
 };
 
+// The caller must establish that this upload range is immutable.
+bool DX12ReadUploadBytes(ID3D12Resource *source, UINT64 offset, UINT bytes, void *destination);
+
 // Reads the declared root window, applying the same short-input zero padding as a CBV.
 // Called under gDX12ComputeBindingMutex, with a zero-initialized output range.
 bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &name,
@@ -28,6 +31,29 @@ public:
 	D3D12_CONSTANT_BUFFER_VIEW_DESC descriptor{};
 	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_GENERIC_READ;
 	DX12ComputeBufferSource copy;
+};
+
+namespace DX12IndirectCommand { struct Draw; }
+
+class DX12IndexedDrawBounds {
+public:
+	static std::shared_ptr<const DX12IndexedDrawBounds> ForDevice(ID3D12Device *device);
+	void Record(ID3D12GraphicsCommandList *list, ID3D12Resource *page, UINT offset, UINT capacity) const;
+
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+private:
+	Microsoft::WRL::ComPtr<ID3D12Device> owner;
+};
+
+// Each deferred graphics draw owns a distinct window until the recorded list retires.
+class DX12GpuDrawArgumentPage {
+public:
+	bool Capture(ID3D12GraphicsCommandList *list, DX12ComputeBufferSource source,
+		UINT byteOffset, DX12IndirectCommand::Draw &draw);
+private:
+	Microsoft::WRL::ComPtr<ID3D12Resource> page;
+	UINT used = 0;
 };
 
 // Preserve GPU-written arguments before the shader can overwrite their source.

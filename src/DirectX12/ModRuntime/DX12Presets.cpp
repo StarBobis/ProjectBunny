@@ -134,3 +134,74 @@ void ReadPresetSettings(Presets &presets, const IniDocument &ini, std::vector<st
 }
 
 } // namespace Bunny
+
+// Only draw-triggered elements with preset commands need to retain both phases.
+// The same parsed INI entries supply the signal identity to every executor.
+void BindDeferredPresetBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements)
+{
+	std::vector<std::wstring> roots;
+	for (const auto &[name, spec] : elements) {
+		const auto *section = ini.FindSection(name.c_str());
+		if (!spec.callerGraphics && spec.hasStage[0] && spec.hasStage[4] && section &&
+			std::ranges::any_of(section->entries, [](const auto &entry) { return bool(entry.presetCommand); }))
+			roots.push_back(name);
+	}
+	using Bodies = std::unordered_map<std::wstring, Bunny::PhasedCommandList>;
+	auto bodies = Bunny::CompilePhasedCommandLists<Bodies>(ini, std::move(roots), true,
+		[](const auto &) { return true; },
+		[](const auto &action) { return action.kind != Bunny::CommandListActionKind::Run; });
+	for (auto &[name, spec] : elements) {
+		if (const auto found = bodies.find(Bunny::IniDocumentText::ToLower(name)); found != bodies.end()) {
+			const auto isDraw = [](const auto &action) {
+				using Kind = Bunny::CommandListActionKind;
+				return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed || Bunny::IsAutomaticDraw(action.kind) ||
+					Bunny::IsIndirectGraphicsDraw(action.kind) ||
+					action.kind == Kind::DrawFromCaller || action.kind == Kind::DrawIndexedFromCaller;
+			};
+			spec.hasDrawCommand |= std::ranges::any_of(found->second.pre, isDraw) || std::ranges::any_of(found->second.post, isDraw);
+			spec.deferredPresetBody = std::make_shared<Bunny::PhasedCommandList>(found->second);
+		}
+	}
+}
+
+bool DX12CommandListExecutor::PrepareDeferredPresetDraw(const Bunny::PhasedCommandList &body,
+	DX12ModIaReplacement::CustomElementRecord &record)
+{
+	using Kind = Bunny::CommandListActionKind;
+	// The unphased game recorder already rejects indirect pre actions. The
+	// deferred body also owns explicit post actions, including post-only draws.
+	if (std::ranges::any_of(body.post, [](const auto &action) { return Bunny::IsIndirectGraphicsDraw(action.kind); }))
+		return false;
+	CommandVmRunScope scope(&mVm, false);
+	bool drew = false;
+	const auto runPhase = [&](const auto &actions) {
+		for (const auto &action : actions) {
+			if (action.kind == Kind::SignalPreset) {
+				if (mVm.Active() && action.presetCommand)
+					record.presetCommands.push_back(action.presetCommand);
+			} else if (action.kind == Kind::ControlFlow || action.kind == Kind::LocalVariableAssignment) {
+				ApplyDx12CommandVmAction(mVm, action, false);
+			} else if (!mVm.Active()) {
+				continue;
+			} else if (action.kind == Kind::VariableAssignment) {
+				const auto name = MigotoCommandVmUtils::ExtractVariableName(action.key);
+				if (MigotoCommandVmUtils::FindLocal(mVm.Context(action.iniNamespace), name))
+					mVm.Assign(action.key, action.value, action.iniNamespace);
+			} else if (action.kind == Kind::HandlingAbort) {
+				return false;
+			} else if (!drew && action.kind == Kind::Draw) {
+				DX12ModIaReplacement::DrawCall draw;
+				if (ResolveDraw(action, draw) && draw.count && (!draw.explicitInstances || draw.instanceCount)) {
+					record.drawCount = draw.count;
+					record.drawStart = draw.start;
+					record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
+					record.drawFirstInstance = draw.firstInstance;
+					drew = true;
+				}
+			}
+		}
+		return true;
+	};
+	const bool completed = runPhase(body.pre) && runPhase(body.post);
+	return drew || (completed && !record.spec.hasDrawCommand);
+}

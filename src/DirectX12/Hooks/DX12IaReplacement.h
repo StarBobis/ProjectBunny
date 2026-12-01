@@ -4,6 +4,7 @@
 // Split out of DX12Hooks.h; include that umbrella header from existing code.
 
 #include "../DX12Core.h"
+#include "Runtime/DX12IndirectCommand.h"
 
 #include "Nektra/NktHookLib.h"
 #include "util_min.h"
@@ -217,6 +218,9 @@ public:
 		size_t batchLast = 0;
 		for (size_t index = 0; index < replacement.draws.size(); ++index) {
 			const auto &draw = replacement.draws[index];
+			if (draw.indirect && draw.indexed &&
+				!draw.indirect->ValidateIndexRange(commandList, AutomaticDrawCount(true, replacement, activeIa)))
+				continue;
 			UINT count = draw.count;
 			UINT start = draw.start;
 			INT baseVertex = draw.baseVertex;
@@ -241,7 +245,7 @@ public:
 				if (!count)
 					continue;
 			} else {
-				if (!draw.count && !draw.explicitInstances)
+				if (!draw.count && !draw.explicitInstances && !draw.indirect)
 					continue;
 			}
 
@@ -289,7 +293,11 @@ public:
 			}
 			const UINT instanceCount = draw.explicitInstances ? draw.instanceCount : (originalDraw ? originalDraw->instanceCount : 0);
 			const UINT firstInstance = draw.explicitInstances ? draw.firstInstance : (originalDraw ? originalDraw->firstInstance : 0);
-			if (draw.indexed) {
+			if (draw.indirect) {
+				if (callbacks->recordReplacementDraw)
+					callbacks->recordReplacementDraw(draw.indexed);
+				draw.indirect->Execute(commandList);
+			} else if (draw.indexed) {
 				if (callbacks->drawIndexedInstanced) {
 					if (batch && replacement.draws[batchFirst].directBatchDrawCount)
 						DX12_PROF_COUNT("Rm.DirectDrawGroupDraws");
@@ -329,6 +337,16 @@ public:
 		: commandList(commandList),
 		  callbacks(&callbacks)
 	{
+	}
+
+	// Apply updates the live IA tracker as well as the native list. A later
+	// restore and automatic draw counts need the game views captured before it.
+	static void SaveViews(const DX12ActiveIaState &source, DX12ActiveIaState &saved)
+	{
+		saved.hasIndexBuffer = source.hasIndexBuffer;
+		saved.indexBuffer = source.indexBuffer;
+		std::copy_n(source.hasVertexBuffer, std::size(source.hasVertexBuffer), saved.hasVertexBuffer);
+		std::copy_n(source.vertexBuffers, std::size(source.vertexBuffers), saved.vertexBuffers);
 	}
 
 	void Apply(const DX12ModIaReplacement &replacement) const
@@ -1490,6 +1508,9 @@ public:
 				"IaReplacement", "replay_gated_call", draw.indexed ? 1u : 0u, 1,
 				DX12_DIAG_ELAPSED_US(replayGatedBegin));
 			restoreIa = &redirectedIa;
+		} else if (modifiesIaBindings) {
+			DX12IaReplacementBindingExecutor::SaveViews(runtimeState.ia, redirectedIa);
+			restoreIa = &redirectedIa;
 		}
 		DX12_PROF_CPU_STAGE(
 			"IaReplacement", "apply_replay_ia", draw.indexed ? 1u : 0u, 1,
@@ -1585,6 +1606,9 @@ public:
 			redirectedIa = runtimeState.ia;
 			DX12PreSkinIaRedirectUtils::ReplayActiveVertexBuffersGated(
 				commandList, callbacks, &redirectedIa, &runtimeState);
+			restoreIa = &redirectedIa;
+		} else if (modifiesIaBindings) {
+			DX12IaReplacementBindingExecutor::SaveViews(runtimeState.ia, redirectedIa);
 			restoreIa = &redirectedIa;
 		}
 		DX12IaReplacementDrawExecutor drawExecutor(commandList, callbacks);

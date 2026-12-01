@@ -234,13 +234,8 @@ class DX12DirectDescriptorPrefilterCache
 public:
 	UINT64 reloadGeneration = 0;
 	ID3D12GraphicsCommandList *commandList = nullptr;
-	UINT64 descriptorQuerySerial = 0;
-	bool usesGraphicsRootRevisions = false;
-	std::vector<UINT> graphicsRootParameters;
-	std::vector<UINT64> graphicsRootRevisions;
-	ID3D12DescriptorHeap *descriptorHeap = nullptr;
-	UINT64 descriptorHeapVersion = 0;
-	UINT64 textureHashGeneration = 0;
+	DX12GraphicsSrvCacheKey bindings;
+	UINT64 computeRootSerial = 0;
 	UINT64 targetPlanFingerprint = 0;
 	uint32_t vertexCount = 0;
 	uint32_t indexCount = 0;
@@ -258,13 +253,8 @@ public:
 	{
 		reloadGeneration = 0;
 		commandList = nullptr;
-		descriptorQuerySerial = 0;
-		usesGraphicsRootRevisions = false;
-		graphicsRootParameters.clear();
-		graphicsRootRevisions.clear();
-		descriptorHeap = nullptr;
-		descriptorHeapVersion = 0;
-		textureHashGeneration = 0;
+		bindings = {};
+		computeRootSerial = 0;
 		targetPlanFingerprint = 0;
 		vertexCount = 0;
 		indexCount = 0;
@@ -280,10 +270,7 @@ public:
 		UINT64 generation,
 		ID3D12GraphicsCommandList *list,
 		const DX12SimulateContext *runtimeState,
-		UINT64 currentDescriptorQuerySerial,
-		ID3D12DescriptorHeap *currentDescriptorHeap,
-		UINT64 currentDescriptorHeapVersion,
-		UINT64 currentTextureHashGeneration,
+		const DX12GraphicsSrvCacheKey &currentBindings,
 		UINT64 currentTargetPlanFingerprint,
 		uint32_t drawVertexCount,
 		uint32_t drawIndexCount,
@@ -296,10 +283,7 @@ public:
 				generation,
 				list,
 				runtimeState,
-				currentDescriptorQuerySerial,
-				currentDescriptorHeap,
-				currentDescriptorHeapVersion,
-				currentTextureHashGeneration,
+				currentBindings,
 				currentTargetPlanFingerprint,
 				drawVertexCount,
 				drawIndexCount,
@@ -311,13 +295,8 @@ public:
 		}
 		reloadGeneration = generation;
 		commandList = list;
-		descriptorQuerySerial = currentDescriptorQuerySerial;
-		usesGraphicsRootRevisions = false;
-		graphicsRootParameters.clear();
-		graphicsRootRevisions.clear();
-		descriptorHeap = currentDescriptorHeap;
-		descriptorHeapVersion = currentDescriptorHeapVersion;
-		textureHashGeneration = currentTextureHashGeneration;
+		bindings = currentBindings;
+		computeRootSerial = runtimeState ? runtimeState->computeDescriptorQuerySerial : 0;
 		targetPlanFingerprint = currentTargetPlanFingerprint;
 		vertexCount = drawVertexCount;
 		indexCount = drawIndexCount;
@@ -333,10 +312,7 @@ public:
 		UINT64 generation,
 		ID3D12GraphicsCommandList *list,
 		const DX12SimulateContext *runtimeState,
-		UINT64 currentDescriptorQuerySerial,
-		ID3D12DescriptorHeap *currentDescriptorHeap,
-		UINT64 currentDescriptorHeapVersion,
-		UINT64 currentTextureHashGeneration,
+		const DX12GraphicsSrvCacheKey &currentBindings,
 		UINT64 currentTargetPlanFingerprint,
 		uint32_t drawVertexCount,
 		uint32_t drawIndexCount,
@@ -345,74 +321,13 @@ public:
 		uint32_t drawFirstIndex,
 		uint32_t drawFirstInstance) const
 	{
-		if (reloadGeneration != generation ||
-			commandList != list ||
-			descriptorHeap != currentDescriptorHeap ||
-			descriptorHeapVersion != currentDescriptorHeapVersion ||
-			textureHashGeneration != currentTextureHashGeneration ||
-			targetPlanFingerprint != currentTargetPlanFingerprint ||
-			vertexCount != drawVertexCount ||
-			indexCount != drawIndexCount ||
-			instanceCount != drawInstanceCount ||
-			firstVertex != drawFirstVertex ||
-			firstIndex != drawFirstIndex ||
-			firstInstance != drawFirstInstance) {
-			return false;
-		}
-		if (!usesGraphicsRootRevisions)
-			return descriptorQuerySerial == currentDescriptorQuerySerial;
-		if (!runtimeState ||
-			graphicsRootParameters.size() != graphicsRootRevisions.size())
-			return false;
-		for (size_t index = 0; index < graphicsRootParameters.size(); ++index) {
-			const UINT root = graphicsRootParameters[index];
-			if (root >= runtimeState->graphicsRootBindingRevisions.size() ||
-				runtimeState->graphicsRootBindingRevisions[root] !=
-					graphicsRootRevisions[index])
-				return false;
-		}
-		return true;
-	}
-
-	void StoreGraphicsRootDependencies(
-		const DX12SimulateContext *runtimeState,
-		bool dependenciesKnown,
-		const std::array<bool, MaxRootParameters> &rootSeen)
-	{
-		usesGraphicsRootRevisions = dependenciesKnown && runtimeState;
-		graphicsRootParameters.clear();
-		graphicsRootRevisions.clear();
-		if (!usesGraphicsRootRevisions)
-			return;
-		for (UINT root = 0; root < rootSeen.size(); ++root) {
-			if (!rootSeen[root])
-				continue;
-			graphicsRootParameters.push_back(root);
-			graphicsRootRevisions.push_back(
-				runtimeState->graphicsRootBindingRevisions[root]);
-		}
-		if (graphicsRootParameters.empty())
-			usesGraphicsRootRevisions = false;
-	}
-
-	bool MatchesInvocation(
-		UINT64 generation,
-		ID3D12GraphicsCommandList *list,
-		uint32_t drawVertexCount,
-		uint32_t drawIndexCount,
-		uint32_t drawInstanceCount,
-		uint32_t drawFirstVertex,
-		uint32_t drawFirstIndex,
-		uint32_t drawFirstInstance) const
-	{
-		return reloadGeneration == generation &&
-			commandList == list &&
-			vertexCount == drawVertexCount &&
-			indexCount == drawIndexCount &&
-			instanceCount == drawInstanceCount &&
-			firstVertex == drawFirstVertex &&
-			firstIndex == drawFirstIndex &&
-			firstInstance == drawFirstInstance;
+		return runtimeState && reloadGeneration == generation &&
+			commandList == list && bindings == currentBindings &&
+			computeRootSerial == runtimeState->computeDescriptorQuerySerial &&
+			targetPlanFingerprint == currentTargetPlanFingerprint &&
+			vertexCount == drawVertexCount && indexCount == drawIndexCount &&
+			instanceCount == drawInstanceCount && firstVertex == drawFirstVertex &&
+			firstIndex == drawFirstIndex && firstInstance == drawFirstInstance;
 	}
 };
 

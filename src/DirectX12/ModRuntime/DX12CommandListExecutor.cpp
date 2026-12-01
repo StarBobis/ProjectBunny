@@ -756,23 +756,17 @@ namespace
 {
 	std::atomic<UINT64> sCustomShaderCacheGeneration{0};
 
-	// A reload changes the GPU objects the next draw may use. Retire the old
-	// generation before resolving channel/surface pointers and only after its
-	// last submission finishes. CPU shader blobs are invalidated at INI load.
-	bool RetireCustomShaderCachesForGeneration()
+	std::atomic<bool> sHasRetiredOverlayBindings{false};
+
+	void UpdateCustomShaderGeneration()
 	{
-		const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
-		if (sCustomShaderCacheGeneration.load(std::memory_order_acquire) == reloadGeneration)
-			return true;
-		if (!Bunny::DX12PresentOverlayChannel::AllRetired())
-			return false;
-		Bunny::DX12PresentOverlayChannel::ClearInputBuffers();
-		Bunny::DX12CustomShaderPipelineCache::ClearAll();
-		Bunny::DX12IniParamsTexture::ClearAll();
-		Bunny::DX12CustomShaderTableHeap::ClearAll();
-		Bunny::DX12CustomShaderSurfaceCache::ClearAll();
-		sCustomShaderCacheGeneration.store(reloadGeneration, std::memory_order_release);
-		return true;
+		const UINT64 generation = DX12ModGetReloadGenerationFast();
+		const bool reload = generation != sCustomShaderCacheGeneration.load(std::memory_order_acquire);
+		if (reload || sHasRetiredOverlayBindings.load(std::memory_order_acquire)) {
+			const bool pending = Bunny::DX12PresentOverlayChannel::RetireModBindings(reload);
+			sHasRetiredOverlayBindings.store(pending, std::memory_order_release);
+			sCustomShaderCacheGeneration.store(generation, std::memory_order_release);
+		}
 	}
 
 	// Moves the queued [Present] elements out of the hand-off slot. Returns
@@ -826,10 +820,13 @@ namespace
 // Also runs on idle primary presents after the last mod or HUD is disabled.
 void DX12ModRetirePresentResources()
 {
-	const UINT64 generation = sCustomShaderCacheGeneration.load(std::memory_order_acquire);
-	if (generation && generation != DX12ModGetReloadGenerationFast()) {
+	if (sCustomShaderCacheGeneration.load(std::memory_order_acquire) != DX12ModGetReloadGenerationFast() ||
+		sHasRetiredOverlayBindings.load(std::memory_order_acquire)) {
 		std::unique_lock lock(Bunny::DX12PresentOverlayChannel::ComposeMutex(), std::try_to_lock);
-		if (!lock || !RetireCustomShaderCachesForGeneration())
+		if (!lock)
+			return;
+		UpdateCustomShaderGeneration();
+		if (sHasRetiredOverlayBindings.load(std::memory_order_acquire))
 			return;
 	}
 	// The same submitted list may read scene-owned textures as well as its index buffer.
@@ -846,7 +843,8 @@ bool DX12ModRecordPresentOverlay(
 	DXGI_FORMAT backBufferFormat,
 	UINT backBufferWidth,
 	UINT backBufferHeight,
-	const std::vector<DX12ModIaReplacement::CustomElementRecord> &records)
+	const std::vector<DX12ModIaReplacement::CustomElementRecord> &records,
+	std::vector<const Bunny::PresetCommand *> &submittedSignals)
 {
 	if (!commandList || !device || !backBufferRtv.ptr)
 		return false;
@@ -875,18 +873,24 @@ bool DX12ModRecordPresentOverlay(
 		D3D12_INDEX_BUFFER_VIEW indexView{};
 		const UINT vertices = channel.BindVertexBuffers(commandList, record.vertexBuffers, previousVertexSlots);
 		UINT count = record.drawCount;
+		UINT availableIndices = 0;
 		if (!record.indexResource.empty()) {
 			indexView = channel.ResolveInputBuffer(record.indexResource).index;
-			const UINT available = migoto::IndexCount(indexView.SizeInBytes, 0, indexView.Format);
+			availableIndices = migoto::IndexCount(indexView.SizeInBytes, 0, indexView.Format);
 			if (record.autoCount)
-				count = available;
-			if (!indexView.BufferLocation || !count || record.drawStart > available || count > available - record.drawStart)
+				count = availableIndices;
+			if (!indexView.BufferLocation || (record.indirectResource.empty() &&
+				(!count || record.drawStart > availableIndices || count > availableIndices - record.drawStart)))
 				continue;
 		} else if (record.autoCount) {
 			count = vertices;
 			if (!count)
 				continue;
 		}
+		Bunny::DX12PresentOverlayChannel::IndirectDraw indirect;
+		if (!record.indirectResource.empty() && !channel.PrepareIndirectDraw(record.indirectResource,
+			record.indirectOffset, indexView.BufferLocation != 0, availableIndices, !record.presetCommands.empty(), indirect))
+			continue;
 		// Per-element table region + ini-params upload region (shared
 		// ordinal): CPU descriptor writes and upload memcpys land before
 		// submission, so two elements must never share a region within a
@@ -945,13 +949,22 @@ bool DX12ModRecordPresentOverlay(
 		scissor.right = static_cast<LONG>(backBufferWidth);
 		scissor.bottom = static_cast<LONG>(backBufferHeight);
 		commandList->RSSetScissorRects(1, &scissor);
-		if (indexView.BufferLocation) {
+		if (indexView.BufferLocation)
 			commandList->IASetIndexBuffer(&indexView);
+		if (indirect.signature) {
+			DX12InternalReplayScope replay;
+			auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+			native->ExecuteIndirect(DX12WrapperRuntimeUtils::UnwrapCommandSignature(indirect.signature), 1,
+				DX12WrapperRuntimeUtils::UnwrapResource(indirect.arguments), record.indirectOffset, nullptr, 0);
+		} else if (indexView.BufferLocation) {
 			commandList->DrawIndexedInstanced(count, record.drawInstanceCount, record.drawStart, record.baseVertex, record.drawFirstInstance);
 		} else {
 			commandList->DrawInstanced(count, record.drawInstanceCount, record.drawStart, record.drawFirstInstance);
 		}
 		anyDrawn = true;
+		if (indirect.hasWork)
+			for (const auto &command : record.presetCommands)
+				submittedSignals.push_back(command.get());
 		DX12_LOG_FLUSH("DX12CustomShaderDiag",
 			"event=element_drawn section=%S w=%u h=%u format=%d textures=%zu",
 			spec.section.c_str(), backBufferWidth, backBufferHeight,
@@ -978,8 +991,7 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 	// Present can run concurrently for different swap chains. Generation retirement
 	// and preparation must finish before another composer selects a cache slot.
 	std::lock_guard composeLock(Bunny::DX12PresentOverlayChannel::ComposeMutex());
-	if (!RetireCustomShaderCachesForGeneration())
-		return false;
+	UpdateCustomShaderGeneration();
 
 	ID3D12Device *modDevice = nullptr;
 	const bool hasModOverlay = !records.empty() || (includeHud &&
@@ -1043,10 +1055,11 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 				D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
 			bool anyDrawn = false;
+			std::vector<const Bunny::PresetCommand *> submittedSignals;
 			if (hasModOverlay)
 				anyDrawn |= DX12ModRecordPresentOverlay(
 					commandList, *channel, device, rtv, format,
-					width, height, records);
+					width, height, records, submittedSignals);
 			// Only the text/HUD record is timed separately: it is the part that
 			// does per-frame work of its own (a content-key compare, and a
 			// re-layout when the report moved), whereas everything else here is
@@ -1067,6 +1080,9 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 				DX12MarkStage("overlay_channel_submit");
 				DX12UploadChannelWaitOnQueue(queue);
 				submitted = channel->Submit(queue);
+				if (submitted)
+					for (const auto *command : submittedSignals)
+						command->Run();
 				// Only the text overlay owns a fence, and only its own draw
 				// reads the vertex slot: tag it after the submission that
 				// actually recorded that draw. The tag has to describe the
@@ -1604,7 +1620,8 @@ DX12IaHashState EmptyIaHashState()
 
 // A named texture reference keeps the current view even if the source name is rebound.
 bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device,
-	ID3D12GraphicsCommandList *list, DX12CustomComputeSession *session, std::optional<UINT64> generation)
+	ID3D12GraphicsCommandList *list, DX12CustomComputeSession *session, std::optional<UINT64> generation,
+	Bunny::ResourceCopyAdmission *admission)
 {
 	const auto reference = action.preparedResourceReference ? action.preparedResourceReference :
 		Bunny::MigotoCommandListParserText::PrepareNamedReference(action.resource, action.value, action.iniNamespace);
@@ -1621,16 +1638,32 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 	if (result != DX12NamedTextureResult::OtherResource) {
 		if (!clear && !view && reference->unlessNull)
 			return true;
+		if (view && view->resource && admission && !admission->Enter())
+			return true;
 		if (!DX12DrawTextureCaptureUtils::Save(action.resource, view, current))
 			return true;
 	} else {
-		if (reference->unlessNull) {
-			const bool recorded = (list && DX12CustomComputeBufferSnapshotSize(list, name, session)) ||
-				(session && session->writtenTextures.contains(Bunny::IniDocumentText::ToLower(name)));
-			if (!recorded && !EnsureLoadedResourceForCommandList(device, name))
+		// Unlimited aliases retain their lazy binding. A limited destination must distinguish
+		// a real buffer from an empty source before it claims an assignment.
+		const bool limited = admission && admission->limit;
+		const bool exists = limited ? DX12NamedBufferReferenceExists(device, list, name, session) :
+			!reference->unlessNull || (list && DX12CustomComputeBufferSnapshotSize(list, name, session)) ||
+			(session && session->writtenTextures.contains(Bunny::IniDocumentText::ToLower(name))) ||
+			EnsureLoadedResourceForCommandList(device, name);
+		if (!exists) {
+			if (reference->unlessNull || !DX12DrawTextureCaptureUtils::Save(action.resource, {}, current))
 				return true;
+		} else {
+			if (limited && !admission->Enter())
+				return true;
+			AcquireSRWLockShared(&gModLock);
+			if (current != gReloadGeneration) {
+				ReleaseSRWLockShared(&gModLock);
+				return true;
+			}
+			gResourceAliases.AddNormalized(reference->normalizedName, reference->target);
+			ReleaseSRWLockShared(&gModLock);
 		}
-		gResourceAliases.AddNormalized(reference->normalizedName, reference->target);
 	}
 	if (session)
 		session->snapshots.erase(reference->normalizedName);
@@ -1721,6 +1754,31 @@ static void DX12TraceFrameKeyVariables()
 #endif
 
 
+void DX12ModCaptureFrameKeyboard(std::optional<DX12FrameInput> &input, bool (*readKey)(int))
+{
+	if (!input)
+		return;
+	std::lock_guard lock(gKeyFrameMutex);
+	if (input->generation != gReloadGeneration)
+		return;
+	auto &sample = input->keyboard.emplace();
+	sample.tick = GetTickCount64();
+	if (!readKey)
+		readKey = DX12HuntingHotkeys::KeyDown;
+	migoto::VirtualKeySnapshot keyboard;
+	const auto observe = [&](int vk) {
+		const bool down = readKey(vk);
+		if (static_cast<unsigned>(vk) < sample.down.size())
+			sample.down.set(vk, down);
+		return down;
+	};
+	const auto down = [&](int vk) { return Bunny::MigotoKeyBindingUtils::ReadCombinedKey(keyboard, observe, vk); };
+	for (const auto &binding : gKeyBindings)
+		if (!migoto::InputBindingSuppressed(input->blocked, binding.inputScope))
+			for (const auto &trigger : binding.triggers)
+				trigger.combination.Active(down, input->controllers);
+}
+
 void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
@@ -1756,15 +1814,20 @@ void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::option
 			const auto run = [swapChain](const std::wstring &name, bool post) {
 				DX12CommandListExecutor::RunKeyCommandPhase(name, post, 0, swapChain);
 			};
-			const auto presets = [&] { Bunny::UpdatePresets(gPresets, gKeyFrame, run, GetTickCount64); };
+			const auto sampled = input && input->generation == gReloadGeneration && input->keyboard ? &*input->keyboard : nullptr;
+			const auto clock = [sampled] { return gKeyFrame.ObserveTime(sampled ? sampled->tick : GetTickCount64()); };
+			const auto keyDown = [sampled](int vk) {
+				return sampled ? (static_cast<unsigned>(vk) < sampled->down.size() && sampled->down.test(vk)) : DX12HuntingHotkeys::KeyDown(vk);
+			};
+			const auto presets = [&] { Bunny::UpdatePresets(gPresets, gKeyFrame, run, clock); };
 			if (input && input->generation == gReloadGeneration) {
-				Bunny::MigotoKeyBindingUtils::ProcessBindings(gKeyBindings, gKeyFrame, DX12HuntingHotkeys::KeyDown, input->controllers,
-					run, GetTickCount64, input->blocked, presets);
+				Bunny::MigotoKeyBindingUtils::ProcessBindings(gKeyBindings, gKeyFrame, keyDown, input->controllers,
+					run, clock, input->blocked, presets);
 			} else {
 				// Blocked or pre-reload input cannot deliver edges. Presets and transitions still advance.
 				presets();
 				if (!gKeyFrame.pending.empty())
-					gKeyFrame.Update(GetTickCount64());
+					gKeyFrame.Update(clock());
 			}
 			MarkFrameBoundaryStage("key_bindings_done");
 		}

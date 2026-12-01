@@ -3,6 +3,7 @@
 // Dump preparation (state snapshots) and prepare guard.
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
+#include "Tracking/DX12SubmittedTextureLayouts.h"
 #include <d3d11.h>
 
 class DX12ResourceDumpPrepare
@@ -76,7 +77,8 @@ static bool CreateReadbackForTask(
 
 	// The bound DSV describes a view. The depth texture may have transitioned to
 	// DEPTH_READ, shader access, or another state by the time the frame is dumped.
-	if (task->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+	if ((task->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+		!DX12SubmittedTextureLayouts::HasTextureHistory(task->source)) {
 		if (!DX12GetResourceCurrentState(task->source, &task->sourceState, &task->stateKnown, nullptr)) {
 			task->binding.descriptor.hasCurrentState = false;
 			task->skipNote = "unknown_depth_resource_state";

@@ -120,6 +120,16 @@ void TestDrawOverrideGate(ID3D12Device *wrappedDevice, ID3D12PipelineState *pipe
 			"an in-flight executor uses the same pre-reload slots and width rule on first evaluation");
 	}
 	draw(2, false);
+	// This physical SRV exposes a one-layer, one-mip Texture2D. Change one
+	// resource predicate at a time while the draw and binding stay identical.
+	load("ps-t3", 0, false, "match_array=1", "match_mips=1");
+	draw(2, true);
+	load("ps-t3", 0, false, "match_array=2", "match_mips=1");
+	draw(2, false);
+	load("ps-t3", 0, false, "match_array=1", "match_mips=2");
+	draw(2, false);
+	load("ps-t3", 0, false, "match_depth=! 4");
+	draw(2, false);
 	load("ps-t3", 0);
 	draw(2, false);
 	bool window = false;

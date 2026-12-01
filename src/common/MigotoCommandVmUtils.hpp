@@ -101,8 +101,10 @@ public:
 	inline static std::atomic<FrameTiming> frameTiming{FrameTiming{0, 0, 0, 0}};
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
+	enum class SrvStage : unsigned { Pixel = 1, Compute = 2 };
+	using BoundSrvFormatReader = float (*)(const void *, SrvStage, unsigned);
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
-	using ResourceExtentReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceExtent);
+	using ResourcePropertyReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceProperty);
 
 	class ExpressionContext
 	{
@@ -116,7 +118,8 @@ public:
 		std::optional<unsigned> huntingMode;
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
-		ResourceExtentReader resourceExtent = nullptr;
+		ResourcePropertyReader resourceProperty = nullptr;
+		BoundSrvFormatReader boundSrvFormat = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		bool (*drawHasOverride)(void *) = nullptr;
@@ -136,6 +139,7 @@ public:
 		ExpressionContext context;
 		bool ok = true;
 		bool usesWindowSnapshot = false;
+		unsigned boundSrvStages = 0;
 		Mode mode;
 		std::optional<FrameTiming> timingSample;
 	private:
@@ -259,6 +263,15 @@ public:
 
 		static bool ValidSyntax(const std::wstring &value) { return ValidSyntax(value, {}); }
 
+		static unsigned BoundSrvFormatStages(const std::wstring &value)
+		{
+			if (value.find(L"->") == value.npos)
+				return 0;
+			ExpressionParser parser(value, {}, Mode::Validate);
+			parser.Parse();
+			return parser.ok ? parser.boundSrvStages : 0;
+		}
+
 		float Parse()
 		{
 			if (mode != Mode::Validate && (text->find(L"&&") != text->npos || text->find(L"||") != text->npos ||
@@ -270,7 +283,7 @@ public:
 				}
 				// A cached plan contains only spellings. Resolve declarations in this
 				// namespace and generation before any operand can sample or load a file.
-				for (const auto &name : plan->namedResourceExtents) {
+				for (const auto &name : plan->namedResources) {
 					if (context.iniEvaluation != IniEvaluation::Runtime || !context.resourceDeclared ||
 						!context.resourceDeclared(name, context.iniNamespace)) {
 						ok = false;
@@ -509,6 +522,17 @@ public:
 			return ParsePrimaryValue();
 		}
 
+		static std::optional<migoto::ResourceProperty> ParseResourceProperty(std::wstring_view member)
+		{
+			using Property = migoto::ResourceProperty;
+			if (member == L"width") return Property::Width;
+			if (member == L"height") return Property::Height;
+			if (member == L"array") return Property::ArraySize;
+			if (member == L"mips") return Property::MipLevels;
+			if (member == L"format") return Property::Format;
+			return {};
+		}
+
 		float ParsePrimaryValue()
 		{
 			SkipSpaces();
@@ -532,17 +556,32 @@ public:
 						while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 							++pos;
 						const auto member = MigotoIniCommandListUtils::ToLower(text->substr(memberStart, pos - memberStart));
+						if (name.size() > 4 && name[2] == L'-') {
+							uint32_t slot;
+							if (member != L"format" || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 4, &slot) || slot >= 128) {
+								ok = false;
+								return 0;
+							}
+							const auto stage = towlower(name[0]) == L'p' ? SrvStage::Pixel : SrvStage::Compute;
+							if (mode == Mode::Validate) {
+								boundSrvStages |= static_cast<unsigned>(stage);
+								return 0;
+							}
+							return context.boundSrvFormat ? context.boundSrvFormat(context.resourceContext, stage, slot)
+								: ResourcePropertyResult::RESOURCE_NOT_FOUND;
+						}
 						if (member == L"size")
 							return mode == Mode::Validate || !context.resourceSize ? 0.f :
 								static_cast<float>(context.resourceSize(context.resourceContext, name, context.iniNamespace));
-						if ((member != L"width" && member != L"height") ||
+						const auto property = ParseResourceProperty(member);
+						if (!property ||
 							(!MigotoIniCommandListUtils::StartsWithI(name, L"Resource") && _wcsicmp(name.c_str(), L"null"))) {
 							ok = false;
 							return 0.f;
 						}
 						if (mode == Mode::Validate) {
 							if (analysis && _wcsicmp(name.c_str(), L"null")) {
-								auto &names = analysis->plan.namedResourceExtents;
+								auto &names = analysis->plan.namedResources;
 								const auto key = MigotoIniCommandListUtils::ToLower(name);
 								if (std::find(names.begin(), names.end(), key) == names.end())
 									names.push_back(key);
@@ -551,9 +590,8 @@ public:
 						}
 						if (!_wcsicmp(name.c_str(), L"null"))
 							return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-						if (ok && context.resourceExtent) {
-							const auto value = context.resourceExtent(context.resourceContext, name, context.iniNamespace,
-								member == L"width" ? migoto::ResourceExtent::Width : migoto::ResourceExtent::Height);
+						if (ok && context.resourceProperty) {
+							const auto value = context.resourceProperty(context.resourceContext, name, context.iniNamespace, *property);
 							if (value)
 								return *value;
 						}
@@ -716,6 +754,15 @@ public:
 			}
 			while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 				++pos;
+			// Consume the stage separator only for an actual register member, so subtraction still parses normally.
+			if (pos == start + 2 && pos + 2 < text->size() && (*text)[pos] == L'-' && towlower((*text)[pos + 1]) == L't' &&
+				(!_wcsnicmp(text->data() + start, L"ps", 2) || !_wcsnicmp(text->data() + start, L"cs", 2))) {
+				size_t end = pos + 2;
+				while (end < text->size() && (*text)[end] >= L'0' && (*text)[end] <= L'9')
+					++end;
+				if (end > pos + 2 && text->compare(end, 2, L"->") == 0)
+					pos = end;
+			}
 			// DX11 permits UTF and hyphens in resource section names. Consume
 			// an extended spelling only when it is followed by member access.
 			if (pos < text->size() && pos - start >= 8 && _wcsnicmp(text->data() + start, L"resource", 8) == 0) {
@@ -888,7 +935,8 @@ public:
 		GlobalVariables *initializing = nullptr;
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
-		ResourceExtentReader resourceExtent = nullptr;
+		ResourcePropertyReader resourceProperty = nullptr;
+		BoundSrvFormatReader boundSrvFormat = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		bool (*drawHasOverride)(void *) = nullptr;
@@ -926,7 +974,8 @@ public:
 			context.huntingMode = huntingMode;
 			context.resourceContext = resourceContext;
 			context.resourceSize = resourceSize;
-			context.resourceExtent = resourceExtent;
+			context.resourceProperty = resourceProperty;
+			context.boundSrvFormat = boundSrvFormat;
 			context.resourceDeclared = resourceDeclared;
 			context.shaderFilter = shaderFilter;
 			context.drawHasOverride = drawHasOverride;
@@ -1263,10 +1312,12 @@ public:
 		return test(VariableStore::current);
 	}
 
-	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value)
+	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value, bool requireDeclared = false)
 	{
 		auto write = [&](GlobalVariables &globals) {
 			const auto found = FindGlobal(globals, name, context.iniNamespace);
+			if (requireDeclared && found == globals.values.end())
+				return;
 			const auto &key = found == globals.values.end() ? name : found->first;
 			if (!globals.locked.empty() && globals.locked.count(key))
 				return;

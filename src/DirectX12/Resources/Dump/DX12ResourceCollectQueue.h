@@ -131,6 +131,7 @@ public:
 		bool ready = false;
 	bool copied = false;
 	bool stateKnown = false;
+	D3D12_BARRIER_LAYOUT enhancedLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
 	bool directMap = false;
 	bool keepReadbackAlive = false;
 	bool sourceRetained = false;

@@ -2,6 +2,7 @@
 #include "D3D_Shaders/stdafx.h"
 #include "DX12ShaderFixFiles.h"
 #include "DX12ShaderRegexCache.h"
+#include "ShaderTools/DX12DxilDisassembly.h"
 
 namespace {
 static_assert(migoto::ShaderRegexTempLimit == D3D12_COMMONSHADER_TEMP_REGISTER_COUNT);
@@ -26,6 +27,7 @@ struct ShaderRule {
 struct ShaderMatches {
 	std::vector<uint32_t> groups;
 	std::shared_ptr<const DX12FixedShader> patch;
+	std::optional<std::vector<uint32_t>> gameGroups;
 };
 
 // Protected by gModLock. Group IDs refer to the current configuration generation.
@@ -37,6 +39,7 @@ bool hasPatches = false;
 struct ShaderMatchWork {
 	const char *stage;
 	UINT64 hash;
+	bool dxil;
 	std::shared_ptr<const DX12ShaderRegexCache> cache;
 	std::vector<ShaderRule> rules;
 	ShaderMatches result;
@@ -44,9 +47,12 @@ struct ShaderMatchWork {
 
 void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &model, std::vector<ShaderMatchWork> &work)
 {
-	if (!hash || model.size() < 6 || (model[3] != '4' && model[3] != '5') || shaderMatches.contains(hash))
+	if (!hash || model.size() < 6 || shaderMatches.contains(hash))
 		return;
-	ShaderMatchWork shader{stage, hash, diskCache};
+	const bool dxil = model[3] == '6';
+	if (!dxil && model[3] != '4' && model[3] != '5')
+		return;
+	ShaderMatchWork shader{stage, hash, dxil, diskCache};
 	for (const auto &[name, group] : gShaderRegexes) {
 		if (!group.excludedHashes.contains(hash) && ShaderModelMatchesRegex(group, model))
 			shader.rules.push_back({group.groupIndex, group.pattern, group.edits});
@@ -89,11 +95,51 @@ bool ApplyRule(const ShaderRule &rule, std::string_view original, std::optional<
 	return true;
 }
 
-bool MatchInstructions(ShaderMatchWork &shader)
+// DXC re-encodes even an unedited disassembly. A change confined to F9's
+// comments must not produce a replacement PSO and link its edit commands.
+std::string_view NextDxilCodeLine(std::string_view &text)
 {
-	auto bytes = DX12CopyOriginalShaderBytecode(shader.stage, shader.hash);
+	while (!text.empty()) {
+		const auto end = text.find('\n');
+		auto line = text.substr(0, end);
+		text.remove_prefix(end == text.npos ? text.size() : end + 1);
+		bool quoted = false;
+		for (size_t i = 0; i < line.size(); ++i) {
+			if (line[i] == '"')
+				quoted = !quoted; // LLVM encodes a literal double quote inside a string as \22.
+			else if (line[i] == ';' && !quoted) {
+				line = line.substr(0, i);
+				break;
+			}
+		}
+		const auto first = line.find_first_not_of(" \t\r");
+		if (first != line.npos)
+			return line.substr(first, line.find_last_not_of(" \t\r") - first + 1);
+	}
+	return {};
+}
+
+bool DxilCodeChanged(std::string_view a, std::string_view b)
+{
+	while (!a.empty() || !b.empty())
+		if (NextDxilCodeLine(a) != NextDxilCodeLine(b))
+			return true;
+	return false;
+}
+
+bool MatchInstructions(ShaderMatchWork &shader, std::vector<byte_t> &bytes)
+{
 	std::vector<byte_t> assembly;
-	{
+	Microsoft::WRL::ComPtr<IDxcBlobUtf8> dxil;
+	std::string_view original;
+	if (shader.dxil) {
+		dxil = DX12DisassembleDxil(bytes);
+		if (!dxil) {
+			DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,dxil_disassembly_failed=1", shader.stage, shader.hash);
+			return false;
+		}
+		original = {dxil->GetStringPointer(), dxil->GetStringLength()};
+	} else {
 		// The shared disassembler records unrecognised encodings in its process-wide lookup table.
 		const std::lock_guard lock(gDX12ShaderAssemblyLock);
 		try {
@@ -106,8 +152,9 @@ bool MatchInstructions(ShaderMatchWork &shader)
 			DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,disassembly=%s", shader.stage, shader.hash, error.what());
 			return false;
 		}
+		original = {reinterpret_cast<const char *>(assembly.data()), assembly.size()};
 	}
-	const std::string_view original(reinterpret_cast<const char *>(assembly.data()), assembly.size());
+	const auto modelOnly = shader.result.groups.size();
 	std::optional<std::string> edited;
 	bool patched = false;
 	bool cacheable = true;
@@ -116,7 +163,36 @@ bool MatchInstructions(ShaderMatchWork &shader)
 			shader.result.groups.push_back(rule.index);
 	}
 
-	if (!patched || *edited == original)
+	if (!patched)
+		return cacheable;
+	if (shader.dxil) {
+		auto gameGroups = std::vector<uint32_t>(shader.result.groups.begin(), shader.result.groups.begin() + modelOnly);
+		for (const auto &rule : shader.rules) {
+			if (rule.pattern && !rule.edits && migoto::MatchShaderRegex(rule.pattern.get(), original) >= 0)
+				gameGroups.push_back(rule.index);
+		}
+		std::sort(gameGroups.begin(), gameGroups.end());
+		if (cacheable && *edited != original && DxilCodeChanged(original, *edited)) {
+			std::string diagnostics;
+			const auto result = DX12AssembleDxilReplacement(bytes, *edited, diagnostics);
+			if (result) {
+				const auto *begin = static_cast<const uint8_t *>(result->GetBufferPointer());
+				std::vector<uint8_t> bytecode(begin, begin + result->GetBufferSize());
+				if (bytecode != bytes) {
+					shader.result.patch = std::make_shared<DX12FixedShader>(shader.hash, std::move(bytecode), DX12ShaderFixSource::DxilRegex);
+					shader.result.gameGroups.emplace(std::move(gameGroups));
+					return cacheable;
+				}
+			} else {
+				DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,dxil_patch=%s", shader.stage, shader.hash, diagnostics.c_str());
+			}
+		}
+		// A failed or cancelled sequence of edits runs the game shader. Match-only
+		// commands must then see its original text, including groups after the edits.
+		shader.result.groups = std::move(gameGroups);
+		return false;
+	}
+	if (*edited == original)
 		return cacheable;
 	std::vector<char> source(edited->begin(), edited->end());
 	std::vector<byte_t> bytecode;
@@ -135,23 +211,12 @@ bool MatchInstructions(ShaderMatchWork &shader)
 	for ([[maybe_unused]] const auto &error : errors)
 		DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,assembler warning=%s", shader.stage, shader.hash, error.what());
 	if (bytecode != bytes)
-		shader.result.patch = std::make_shared<DX12FixedShader>(shader.hash, std::move(bytecode), true);
+		shader.result.patch = std::make_shared<DX12FixedShader>(shader.hash, std::move(bytecode), DX12ShaderFixSource::DxbcRegex);
 	return cacheable;
 }
 
 void ResolveShader(ShaderMatchWork &shader, uint64_t generation)
 {
-	if (shader.cache) {
-		std::vector<uint32_t> eligible;
-		for (const auto &rule : shader.rules)
-			eligible.push_back(rule.index);
-		std::vector<unsigned char> bytes;
-		if (shader.cache->Read(shader.hash, shader.stage, eligible, shader.result.groups, bytes)) {
-			if (!bytes.empty())
-				shader.result.patch = std::make_shared<DX12FixedShader>(shader.hash, std::move(bytes), true);
-			return;
-		}
-	}
 	bool needsAssembly = false;
 	for (const auto &rule : shader.rules) {
 		if (rule.pattern)
@@ -159,12 +224,52 @@ void ResolveShader(ShaderMatchWork &shader, uint64_t generation)
 		else
 			shader.result.groups.push_back(rule.index);
 	}
-	const bool complete = !needsAssembly || MatchInstructions(shader);
+	std::string_view renderer;
+	std::vector<byte_t> original;
+	if (shader.cache && shader.dxil) {
+		// Model-only SM6 rules need neither the DXC module nor instruction cache files.
+		const bool hasReplacement = std::any_of(shader.rules.begin(), shader.rules.end(),
+			[](const ShaderRule &rule) { return rule.edits && rule.edits->replacement.has_value(); });
+		if (needsAssembly)
+			renderer = DX12DxilDisassemblerVersion();
+		if (hasReplacement)
+			original = DX12CopyOriginalShaderBytecode(shader.stage, shader.hash);
+		if (renderer.empty() || (hasReplacement && original.empty()))
+			shader.cache.reset();
+	}
+	const auto cacheKey = shader.cache ? shader.cache->Key(renderer, original) : std::nullopt;
+	if (cacheKey) {
+		std::vector<uint32_t> eligible, gameEligible;
+		for (const auto &rule : shader.rules) {
+			eligible.push_back(rule.index);
+			if (!original.empty() && !rule.edits)
+				gameEligible.push_back(rule.index);
+		}
+		DX12ShaderRegexDiskResult record;
+		if (shader.cache->Read(shader.hash, shader.stage, *cacheKey, eligible, gameEligible, record) &&
+			(record.bytecode.empty() || !shader.dxil || DX12ValidateCachedDxilReplacement(original, record.bytecode))) {
+			if (!record.bytecode.empty()) {
+				if (shader.dxil)
+					shader.result.gameGroups.emplace(std::move(record.gameGroups));
+				shader.result.patch = std::make_shared<DX12FixedShader>(shader.hash, std::move(record.bytecode),
+					shader.dxil ? DX12ShaderFixSource::DxilRegex : DX12ShaderFixSource::DxbcRegex);
+			}
+			shader.result.groups = std::move(record.groups);
+			DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,disk_hit=%s", shader.stage, shader.hash,
+				shader.result.patch ? "patch" : (shader.result.groups.empty() ? "miss" : "match"));
+			return;
+		}
+	}
+	if (needsAssembly && original.empty())
+		original = DX12CopyOriginalShaderBytecode(shader.stage, shader.hash);
+	const bool complete = !needsAssembly || MatchInstructions(shader, original);
 	std::sort(shader.result.groups.begin(), shader.result.groups.end());
-	if (complete && shader.cache) {
+	if (complete && cacheKey) {
 		const auto bytes = shader.result.patch ? std::span<const unsigned char>(shader.result.patch->bytes) :
 			std::span<const unsigned char>{};
-		shader.cache->Store(shader.hash, shader.stage, shader.result.groups, bytes, generation);
+		const auto gameGroups = shader.result.gameGroups ? std::span<const uint32_t>(*shader.result.gameGroups) :
+			std::span<const uint32_t>{};
+		shader.cache->Store(shader.hash, shader.stage, *cacheKey, shader.result.groups, gameGroups, bytes, generation);
 	}
 }
 }
@@ -186,11 +291,13 @@ std::shared_ptr<const DX12FixedShader> DX12ShaderRegexPatchLocked(UINT64 hash)
 	return found == shaderMatches.end() ? nullptr : found->second.patch;
 }
 
-bool DX12ShaderRegexMatchedLocked(const Bunny::ShaderRegexConfig &group, uint64_t hash, const std::string &model)
+bool DX12ShaderRegexMatchedLocked(const Bunny::ShaderRegexConfig &group, uint64_t hash, const std::string &model, bool boundDxilPatch)
 {
 	const auto found = shaderMatches.find(hash);
-	if (found != shaderMatches.end())
-		return std::binary_search(found->second.groups.begin(), found->second.groups.end(), group.groupIndex);
+	if (found != shaderMatches.end()) {
+		const auto &groups = !boundDxilPatch && found->second.gameGroups ? *found->second.gameGroups : found->second.groups;
+		return std::binary_search(groups.begin(), groups.end(), group.groupIndex);
+	}
 	return !group.pattern && !group.excludedHashes.contains(hash) && ShaderModelMatchesRegex(group, model);
 }
 

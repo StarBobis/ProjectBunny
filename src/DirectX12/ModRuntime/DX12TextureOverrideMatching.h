@@ -96,15 +96,8 @@ void ResolveGraphicsSrvBindings(
 	const std::vector<DX12CurrentShaderResourceBinding> &bindings,
 	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings);
 
-bool TryLoadResolvedGraphicsSrvBindings(
-	DX12SimulateContext *runtimeState,
-	UINT64 descriptorQuerySerial,
-	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings);
-
-void StoreResolvedGraphicsSrvBindings(
-	DX12SimulateContext *runtimeState,
-	UINT64 descriptorQuerySerial,
-	const std::vector<DX12ResolvedGraphicsSrvBinding> &resolvedBindings);
+class DX12GraphicsSrvCacheKey;
+DX12GraphicsSrvCacheKey GetGraphicsSrvCacheKey(const DX12SimulateContext &state);
 
 // Look up the texture overrides that match a resolved binding set.
 bool FindDescriptorTextureOverridesFromResolvedBindings(

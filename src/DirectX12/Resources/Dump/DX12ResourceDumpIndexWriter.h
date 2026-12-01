@@ -26,7 +26,7 @@ static void WriteIndexRow(
 
 	DX12FrameAnalysisManifest::WriteResourceBinding(
 		task.binding, desc, sourceOffset, copyBytes, sourceState,
-		hasCurrentState, filePath, status, note, textPath);
+		hasCurrentState, filePath, status, note, textPath, task.enhancedLayout);
 }
 
 
