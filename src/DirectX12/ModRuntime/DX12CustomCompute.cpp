@@ -1025,6 +1025,65 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 	return true;
 }
 
+static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const DX12CustomComputeSession *session, UINT64 generation, const std::wstring &resource)
+{
+	if (generation != DX12ModGetReloadGenerationFast())
+		return {};
+	const auto reference = DX12ComputeResourceRef::Capture(resource);
+	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	const auto name = SnapshotKey(reference.name);
+	if (FindBufferSnapshot(RecordingSnapshots(list, false), name, session) ||
+		(session && (session->writtenBuffers.contains(name) || session->writtenTextures.contains(name))))
+		return {};
+
+	// A GPU-owned working buffer supersedes its initialization upload. Waiting
+	// for this list while recording would deadlock and reading the upload would
+	// publish stale contents. Only publish an authoritative immutable buffer.
+	if (!EnsureLoadedResourceForCommandList(device, reference.name))
+		return {};
+	DX12ComputeBufferSnapshot upload;
+	AcquireSRWLockShared(&gModLock);
+	const auto config = gModResources.find(reference.name);
+	const auto loaded = gLoadedResources.find(reference.name);
+	if (config != gModResources.end() && !config->second.recordingComputeResource &&
+		loaded != gLoadedResources.end() && !loaded->second.uavResource && !loaded->second.primaryTextureView) {
+		upload = {loaded->second.resource, loaded->second.byteWidth, loaded->second.stride, loaded->second.format};
+	}
+	ReleaseSRWLockShared(&gModLock);
+	ComPtr<ID3D12Device> owner;
+	if (!upload.resource || !upload.byteWidth || upload.resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+		FAILED(upload.resource->GetDevice(IID_PPV_ARGS(&owner))) ||
+		DX12Wrapper::Unwrap(owner.Get()) != DX12Wrapper::Unwrap(device))
+		return {};
+	return upload;
+}
+
+void DX12DumpNamedBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const DX12CustomComputeSession *session, UINT64 generation, const Bunny::CommandListAction &action)
+{
+	wchar_t directory[MAX_PATH];
+	UINT64 number = 0;
+	if (!device || !commandList || !action.dump || !DX12FrameAnalysisState::ReserveCommandDump(directory, number))
+		return;
+	DX12ComputeBufferSnapshot upload;
+	{
+		std::lock_guard bindings(gDX12ComputeBindingMutex);
+		upload = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, action.resource);
+	}
+	if (!upload.resource || upload.byteWidth > SIZE_MAX || upload.byteWidth > upload.resource->GetDesc().Width)
+		return;
+	const D3D12_RANGE range{0, static_cast<SIZE_T>(upload.byteWidth)}, noWrite{};
+	void *mapped = nullptr;
+	if (FAILED(upload.resource->Map(0, &range, &mapped)))
+		return;
+	const bool written = DX12FrameAnalysis::WriteCommandBuffer(directory, number, action.dump->label,
+		action.dump->binary, action.dump->text, mapped, upload.byteWidth, upload.stride);
+	upload.resource->Unmap(0, &noWrite);
+	if (!written)
+		DX12_LOG("DX12CommandDump", "event=write_failed directory=%S occurrence=%llu", directory, number);
+}
+
 void DX12StoreNamedBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const DX12CustomComputeSession *session, UINT64 generation, MigotoCommandVmUtils::State &vm,
 	const Bunny::CommandListAction &action)
@@ -1054,39 +1113,12 @@ void DX12StoreNamedBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *
 	if (!index.ok || !offset)
 		return;
 	std::lock_guard bindings(gDX12ComputeBindingMutex);
-	if (generation != DX12ModGetReloadGenerationFast())
-		return;
-	const auto reference = DX12ComputeResourceRef::Capture(action.resource);
-	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
-	const auto name = SnapshotKey(reference.name);
-	if (FindBufferSnapshot(RecordingSnapshots(list, false), name, session) ||
-		(session && (session->writtenBuffers.contains(name) || session->writtenTextures.contains(name))))
-		return;
-
-	// A GPU-owned working buffer supersedes its initialization upload. Waiting
-	// for this list while recording would deadlock and reading the upload would
-	// publish stale contents. Only publish an authoritative immutable buffer.
-	if (!EnsureLoadedResourceForCommandList(device, reference.name))
-		return;
-	ComPtr<ID3D12Resource> upload;
-	UINT64 bytes = 0;
-	AcquireSRWLockShared(&gModLock);
-	const auto config = gModResources.find(reference.name);
-	const auto loaded = gLoadedResources.find(reference.name);
-	if (config != gModResources.end() && !config->second.recordingComputeResource &&
-		loaded != gLoadedResources.end() && !loaded->second.uavResource && !loaded->second.primaryTextureView) {
-		upload = loaded->second.resource;
-		bytes = loaded->second.byteWidth;
-	}
-	ReleaseSRWLockShared(&gModLock);
-	ComPtr<ID3D12Device> owner;
-	if (!upload || !bytes || upload->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-		FAILED(upload->GetDevice(IID_PPV_ARGS(&owner))) ||
-		DX12Wrapper::Unwrap(owner.Get()) != DX12Wrapper::Unwrap(device))
+	const auto upload = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, action.resource);
+	if (!upload.resource)
 		return;
 	float value = 0;
-	if (*offset + sizeof(value) <= bytes)
-		DX12ReadUploadBytes(upload.Get(), *offset, sizeof(value), &value);
+	if (*offset + sizeof(value) <= upload.byteWidth)
+		DX12ReadUploadBytes(upload.resource.Get(), *offset, sizeof(value), &value);
 	if (local)
 		*local = value;
 	else

@@ -17,6 +17,7 @@ public:
 	inline static wchar_t path[MAX_PATH] = {};
 	inline static FILE *log = nullptr;
 	inline static unsigned long long lineNo = 0;
+	inline static UINT64 commandDumpNumber = 0;
 	inline static constexpr UINT CaptureFramesPerDump = 1;
 	static constexpr LONG FLAG_ACTIVE = 1 << 0;
 	static constexpr LONG FLAG_CAPTURE_REQUESTED = 1 << 1;
@@ -67,6 +68,7 @@ public:
 		CloseLogLocked();
 		wcsncpy_s(path, modulePath, _TRUNCATE);
 		lineNo = 0;
+		commandDumpNumber = 0;
 		active = true;
 		captureRequested = false;
 		capturing = false;
@@ -163,6 +165,20 @@ public:
 	{
 		return (GetFastFlags() &
 			(FLAG_CAPTURING | FLAG_CAPTURE_REQUESTED)) != 0;
+	}
+
+	// Pin the directory and allocate the occurrence number together. A concurrent
+	// End or a new F8 session cannot redirect an in-flight command to another capture.
+	static bool ReserveCommandDump(wchar_t (&directory)[MAX_PATH], UINT64 &number)
+	{
+		AcquireSRWLockExclusive(&lock);
+		const bool ready = capturing && path[0];
+		if (ready) {
+			wcscpy_s(directory, path);
+			number = ++commandDumpNumber;
+		}
+		ReleaseSRWLockExclusive(&lock);
+		return ready;
 	}
 
 	static bool GetPath(wchar_t *outPath, size_t pathCount)

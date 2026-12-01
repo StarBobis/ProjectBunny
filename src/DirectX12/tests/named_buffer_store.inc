@@ -109,4 +109,6 @@ void TestNamedBufferStore(ID3D12Device *device, ID3D12Device *wrapped, const std
 	result->Unmap(0, &noWrite);
 	Require(actual == std::array<UINT, 4>{3, 3, 3, 7}, "WARP consumed the scalar immediately on each recording and after reload");
 	std::filesystem::remove(file);
+	TestNamedBufferDump(device, wrapped, ini, root, drawPipeline.Get(),
+		DX12ModHashShaderBytecode(vertex->GetBufferPointer(), vertex->GetBufferSize()), caller, hash);
 }

@@ -28,6 +28,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::Run:
 		return MigotoIniCommandListUtils::IsExplicitCommandListSection(action.commandList) &&
 			(!action.batchDraws || !Bunny::IsCpuCustomShader(action.commandList));
+	case Kind::DumpBuffer:
 	case Kind::StoreBufferFloat:
 	case Kind::ClearUav:
 	case Kind::ResourceAssignment:
@@ -292,6 +293,12 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 				callerResources.insert_or_assign(slot, std::move(*reference));
 			break;
 		}
+		case Kind::DumpBuffer:
+			if (DX12FrameAnalysisState::IsCapturing()) {
+				auto &executor = recording.Executor(vm.call);
+				DX12DumpNamedBuffer(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, action);
+			}
+			break;
 		case Kind::StoreBufferFloat: {
 			auto &executor = recording.Executor(vm.call);
 			DX12StoreNamedBufferFloat(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, vm, action);

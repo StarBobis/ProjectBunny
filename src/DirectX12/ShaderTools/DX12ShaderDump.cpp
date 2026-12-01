@@ -173,6 +173,47 @@ static bool GetDumpDirectory(wchar_t *path, size_t pathCount)
 	return DX12FrameAnalysis::GetPath(path, pathCount);
 }
 
+template<class Write>
+static bool PublishNewDumpFile(const std::wstring &name, const wchar_t *mode, const Write &write, bool &skipped)
+{
+	migoto::StagedFile staged;
+	FILE *file = nullptr;
+	if (staged.Open(&file, name, _wfopen_s, mode))
+		return false;
+	const bool complete = write(file) && !ferror(file);
+	if (fclose(file) || !complete)
+		return false;
+	const auto error = staged.PublishNew(name);
+	skipped = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS;
+	return error == ERROR_SUCCESS || skipped;
+}
+
+bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
+	bool binary, bool text, const void *data, UINT64 bytes, UINT stride)
+{
+	wchar_t prefix[40];
+	swprintf_s(prefix, L"cmd-%06llu-", number);
+	std::wstring base = std::wstring(directory) + L"\\" + prefix;
+	// Leave room for the temporary suffix used by StagedFile. Retain the
+	// occurrence number even when the authored section/target exceeds MAX_PATH.
+	base += base.size() + label.size() + 40 < MAX_PATH ? label : L"...";
+	DumpTask task;
+	task.sourceKind = DumpTaskSource::Resource;
+	task.copyBytes = bytes;
+	task.binding.descriptor.structureByteStride = stride;
+	const auto write = [&](bool asText) {
+		const auto name = base + (asText ? L".txt" : L".buf");
+		bool skipped = false;
+		return PublishNewDumpFile(name, asText ? L"wx" : L"wbx", [&](FILE *file) {
+			return asText ? DX12ResourceDumpBufferTextUtils::WriteBufferTextFile(file, task, data) :
+				DX12ResourceDumpFileWriter::WriteBufferFileData(file, task, data);
+		}, skipped) && !skipped;
+	};
+	const bool binaryOk = !binary || write(false);
+	const bool textOk = !text || write(true);
+	return binaryOk && textOk;
+}
+
 static void RecordShaderLocked(
 	const D3D12_SHADER_BYTECODE &bytecode, const char *stage,
 	UINT64 psoIndex, PsoRecord &pso, DX12PsoShaderInfo &info,
@@ -241,16 +282,9 @@ static std::filesystem::path ShaderDumpPath(const wchar_t *dir, const ShaderReco
 // Publish the completed dump only if F10 or the user has not installed a fix.
 static bool WriteNewDumpFile(const std::filesystem::path &path, const void *data, size_t size, bool &skipped)
 {
-	migoto::StagedFile staged;
-	FILE *file = nullptr;
-	if (staged.Open(&file, path.native(), _wfopen_s, L"wbx"))
-		return false;
-	const bool written = fwrite(data, 1, size, file) == size;
-	if (fclose(file) || !written)
-		return false;
-	const auto error = staged.PublishNew(path.native());
-	skipped = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS;
-	return error == ERROR_SUCCESS || skipped;
+	return PublishNewDumpFile(path.native(), L"wbx", [&](FILE *file) {
+		return fwrite(data, 1, size, file) == size;
+	}, skipped);
 }
 
 static bool HaveDumpFile(const std::filesystem::path &path)
