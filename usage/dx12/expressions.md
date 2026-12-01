@@ -105,3 +105,21 @@ endif
 ```
 
 Resource 段显式设置的 `width`、`height` 优先，包括 0。省略字段时，读取整张纹理的基础尺寸。从指定 mip 或数组切片捕获的视图也返回整张纹理的尺寸。一维纹理高度为 1，缓冲返回 -4，已声明的空引用和缺失文件返回 -2。引用未声明的 Resource 段会使整条表达式失效，式中的随机函数也不会取样。名称先在当前 INI 命名空间查找，再查找全局名称。可以写 `Resource\命名空间\名称->width` 指定作用域。
+
+## 检查当前绘制是否可能命中纹理覆盖
+
+在 `[Rendering]` 的 `draw_has_override_slots` 中列出希望检查的槽。绘制命令列表中的 `draw_has_override` 在其中任一已绑定资源命中 `[TextureOverride]` 且符合该段的绘制条件时返回 1。可以借此跳过当前绘制用不到的命令。
+
+```ini
+[Rendering]
+draw_has_override_slots = ib vb[0:3] vs-t0 ps-t[0:7]
+
+[CommandListCheckMaterial]
+if draw_has_override
+    checktextureoverride = ps-t0
+endif
+```
+
+可检查 `ib`、`vb0`–`vb31` 和 PS、VS、CS 的 `t0`–`t127`，区间包含两端。各项以空白分隔。设置缺失、为空或含有无效项时，表达式返回 1，命令列表继续执行原有检查。一次绘制中的后续读取和 post 使用第一次读取的结果，下一次绘制重新检查。`[Constants]`、独立 Present 及计算派发中的值为 1。
+
+命中结果取决于是否有候选，`filter_index = 0` 的段也可以命中。启用 `[Rendering] track_region_hashes = true` 时，只要存在纹理覆盖，所选槽上已绑定的 VB 或 IB 就会使条件成立，后续 `checktextureoverride` 仍按 DX12 的资源与绘制条件决定是否执行覆盖。

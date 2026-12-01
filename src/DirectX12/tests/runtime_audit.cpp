@@ -31,6 +31,7 @@
 #include "tests/ShaderRegexPatternCases.h"
 #include "tests/IniHuntingModeCases.h"
 #include "tests/IniGraphicsConstantCases.h"
+#include <iomanip>
 #include <bit>
 #include <xmmintrin.h>
 #include <wrl/client.h>
@@ -1502,7 +1503,7 @@ void TestRandomExpression()
 	// Both effects expose its position relative to the two random draws.
 	std::vector<std::pair<unsigned, uint32_t>> queries;
 	auto context = vm.Context();
-	context.pixelSrvContext = &queries;
+	context.drawContext = &queries;
 	context.pixelSrvProperty = [](void *data, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty) -> uint64_t {
 		auto &observed = *static_cast<std::vector<std::pair<unsigned, uint32_t>> *>(data);
 		observed.emplace_back(slot, GetExpressionRandomSampleCount());
@@ -3041,6 +3042,11 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		Require(vm.Evaluate(L"$before") == before && vm.Evaluate(L"$after") == before + 1,
 			"pre and post observe opposite sides of native Present");
 	}
+
+	load("global $present_gate=0\n[Rendering]\ndraw_has_override_slots=ps-t3\n"
+		"[TextureOverrideGate]\nmatch_width=1\n[Present]\n$present_gate=draw_has_override\n");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$present_gate") == 1, "a standalone Present has no graphics draw to filter");
 
 	TestCustomShaderLimitConfiguration();
 	const std::string limitFixture =
@@ -4688,6 +4694,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	Require(actual == expected, "game and explicit draws read their scoped layout, including reload and restoration");
 }
 
+#include "draw_override_gate.inc"
+
 void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 {
 	ComPtr<ID3D12Device> wrappedDevice = device;
@@ -4748,8 +4756,9 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 	WriteSinglePixelDds(texturePath, 0xff008000);
 	{
 		std::ofstream ini(iniPath);
-		ini << "[ShaderOverrideOrderedSrv]\nhash=" << std::hex << shaderInfo.ps
-			<< "\nchecktextureoverride=ps-t3\n[TextureOverrideOrderedSrv]\n"
+		ini << "[Rendering]\ndraw_has_override_slots=ps-t3\n[ShaderOverrideOrderedSrv]\nhash=" << std::hex << shaderInfo.ps
+			<< (dimensionMatch ? "\nchecktextureoverride=ps-t3\n" : "\nif draw_has_override\nchecktextureoverride=ps-t3\nendif\n")
+			<< "[TextureOverrideOrderedSrv]\n"
 			<< (dimensionMatch ? "match_type=Texture2D\nmatch_width=height * array * 1 / 0\nmatch_height=res_height / 4\n"
 				: "hash=01234567\nmatch_width=>1000\n")
 			<< "draw=3,15\nps-t3=ResourceTestGreen\n"
@@ -5038,6 +5047,8 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 	Check(commands.list->Reset(commands.allocator.Get(), nullptr));
 	Require(!runtime->callerOutputs.RestorableViews(generation), "reset invalidates the prior output binding");
 	Check(commands.list->Close());
+	if (!dimensionMatch)
+		TestDrawOverrideGate(wrappedDevice.Get(), pipeline.Get(), root.Get(), visible.Get(), shaderInfo.ps);
 }
 
 void TestNativePaletteUploads(ID3D12Device *device)
@@ -7912,12 +7923,12 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	const auto dataPath = std::filesystem::current_path() / (stem + L".buf");
 	auto load = [&](uint32_t viewHash, bool supplyResource, bool requireSecondSrv = false) {
 		std::ofstream ini(iniPath);
-		ini << "[Constants]\nglobal $after = -1\n[ShaderOverrideCompute]\nhash=" << std::hex << shaderInfo.cs
+		ini << "[Rendering]\ndraw_has_override_slots=vb7\n[Constants]\nglobal $after = -1\n[ShaderOverrideCompute]\nhash=" << std::hex << shaderInfo.cs
 			<< "\nchecktextureoverride=cs-t0\nif thread_group_count_y == 11\npost draw=from_caller\nendif\n"
 			"[TextureOverrideSkin]\nhash=01234567\ncs_hash="
 			<< shaderInfo.cs << "\nmatch_cs_t0_hash=" << viewHash
 			<< "\ncs-t0=ResourceInput\nhandling=skip\nlocal $gy=1+2*(thread_group_count_y == 8)\nif thread_group_count_y == 10\n$gy=65536\nendif\ndispatch=2,$gy,4\n"
-			"$visits=$visits+1\n$kind=draw_type\n$x=thread_group_count_x\n"
+			"$visits=$visits+1\n$kind=draw_type\n$gate=draw_has_override\n$x=thread_group_count_x\n"
 			"local $y=thread_group_count_y\nif draw_type == 8\nx87=$y\nendif\n"
 			"post $after=$y + thread_group_count_z + $boundary\n";
 		if (requireSecondSrv)
@@ -8046,7 +8057,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 		MigotoCommandVmUtils::SetGlobal(L"$boundary", 0);
 		const auto previous = value(L"$after");
 		DX12WrapperRuntimeUtils::Dispatch(native, 0, y, 5, dispatch);
-		Require(value(L"$kind") == 8 && value(L"$x") == 0 && value(L"x87") == y &&
+		Require(value(L"$kind") == 8 && value(L"$gate") == 1 && value(L"$x") == 0 && value(L"x87") == y &&
 			value(L"$after") == y + 15 && recordedDraws.back()[3] == previous,
 			"pre and post resolve original groups across the native call on failed replacement");
 	}

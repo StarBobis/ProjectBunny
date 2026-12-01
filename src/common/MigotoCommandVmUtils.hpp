@@ -119,8 +119,9 @@ public:
 		ResourceExtentReader resourceExtent = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
+		bool (*drawHasOverride)(void *) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
-		void *pixelSrvContext = nullptr;
+		void *drawContext = nullptr;
 		const float *localIniParams = nullptr;
 		unsigned localIniParamSlots = 0;
 		bool computeDispatchSucceeded = false;
@@ -592,7 +593,7 @@ public:
 					if (!ok || mode == Mode::Validate || !context.pixelSrvProperty ||
 						!(slot >= 0 && slot < 4294967296.0f) || std::floor(slot) != slot)
 						return *property == PixelSrvProperty::ColorTargetCount ? -1.0f : 0.0f;
-					const auto value = context.pixelSrvProperty(context.pixelSrvContext, static_cast<unsigned>(slot), *property);
+					const auto value = context.pixelSrvProperty(context.drawContext, static_cast<unsigned>(slot), *property);
 					if (*property == PixelSrvProperty::ColorTargetCount && value == (std::numeric_limits<unsigned>::max)())
 						return -1.0f;
 					return static_cast<float>(value);
@@ -888,8 +889,9 @@ public:
 		ResourceExtentReader resourceExtent = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
+		bool (*drawHasOverride)(void *) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
-		void *pixelSrvContext = nullptr;
+		void *drawContext = nullptr;
 		float *localIniParams = nullptr;
 		unsigned localIniParamSlots = 0;
 		bool computeDispatchSucceeded = false;
@@ -925,8 +927,9 @@ public:
 			context.resourceExtent = resourceExtent;
 			context.resourceDeclared = resourceDeclared;
 			context.shaderFilter = shaderFilter;
+			context.drawHasOverride = drawHasOverride;
 			context.pixelSrvProperty = pixelSrvProperty;
-			context.pixelSrvContext = pixelSrvContext;
+			context.drawContext = drawContext;
 			context.localIniParams = localIniParams;
 			context.localIniParamSlots = localIniParamSlots;
 			context.computeDispatchSucceeded = computeDispatchSucceeded;
@@ -1182,6 +1185,10 @@ public:
 				return context.shaderFilter ? context.shaderFilter(context.resourceContext, stage) : 0.0f;
 			static constexpr DrawCallParameters noCall{};
 			const auto &call = context.call ? *context.call : noCall;
+			if (normalized == L"draw_has_override")
+				return !context.drawHasOverride || call.type == DrawCall::Invalid ||
+					call.type == DrawCall::Dispatch || call.type == DrawCall::DispatchIndirect ||
+					context.drawHasOverride(context.drawContext);
 			if (normalized == L"draw_type") return static_cast<float>(call.type);
 			if (normalized == L"compute_dispatch_succeeded") return context.computeDispatchSucceeded;
 			if (normalized == L"vertex_count") return static_cast<float>(call.VertexCount);

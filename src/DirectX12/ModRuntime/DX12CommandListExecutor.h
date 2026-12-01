@@ -358,7 +358,10 @@ public:
 		mVm.shaderFilter = [](const void *context, size_t stage) {
 			return DX12ReadBoundShaderFilter(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, stage);
 		};
-		mVm.pixelSrvContext = this;
+		mVm.drawContext = this;
+		mVm.drawHasOverride = [](void *context) {
+			return static_cast<DX12CommandListExecutor *>(context)->ReadDrawHasOverride();
+		};
 		mVm.pixelSrvProperty = [](void *context, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty property) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadOriginalPixelSrvProperty(slot, property);
 		};
@@ -1179,33 +1182,8 @@ public:
 				static_cast<uint32_t>(target.stage),
 				target.slot
 			};
-			auto overridden = mShaderResourceOverrideBindingsByTarget.find(cacheKey);
-			const std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindingsView = nullptr;
 			std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
-			if (overridden != mShaderResourceOverrideBindingsByTarget.end()) {
-				resolvedBindingsView = &overridden->second.bindings;
-			} else if (target.kind == Bunny::CommandListTargetKind::ShaderResource &&
-				(target.stage == Bunny::CommandListShaderStage::Vertex ||
-				 target.stage == Bunny::CommandListShaderStage::Pixel)) {
-				resolvedBindingsView = GetResolvedGraphicsSrvBindingsForTarget(target);
-			} else {
-				std::vector<DX12CurrentShaderResourceBinding> bindings;
-				if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
-						mCommandList,
-						target.stage == Bunny::CommandListShaderStage::Compute,
-						DescriptorRangeTypeForTarget(target.kind),
-						target.slot,
-						0,
-						&bindings) || bindings.empty()) {
-					return;
-				}
-				ResolveGraphicsSrvBindings(
-					!snapshot->textureOverridesByHash.empty(), mCommandList,
-					mDevice,
-					bindings,
-					&resolvedBindings);
-				resolvedBindingsView = &resolvedBindings;
-			}
+			const auto *resolvedBindingsView = ResolveTargetBindings(*snapshot, target, cacheKey, resolvedBindings);
 			if (!resolvedBindingsView || resolvedBindingsView->empty())
 				return;
 
@@ -1409,6 +1387,12 @@ public:
 		}
 		return &mGraphicsSrvBindings;
 	}
+
+	bool ReadDrawHasOverride();
+	bool SlotHasDrawOverride(const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target);
+	const std::vector<DX12ResolvedGraphicsSrvBinding> *ResolveTargetBindings(
+		const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target,
+		const DX12TextureOverrideTargetCacheKey &key, std::vector<DX12ResolvedGraphicsSrvBinding> &scratch);
 
 	UINT64 ReadOriginalPixelSrvProperty(UINT slot, MigotoCommandVmUtils::PixelSrvProperty property)
 	{
