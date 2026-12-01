@@ -548,7 +548,7 @@ static std::shared_ptr<DX12RecordingComputeTexture> CreateRecordingTexture(
 
 static bool ResolveTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &state, const ComputeBinding &binding, const DX12ComputeResourceRef &reference,
-	const DX12CustomComputeSession &session, UINT64 generation, DX12CapturedTextureReads &reads, ResolvedBinding &resolved)
+	const DX12CustomComputeSession *session, UINT64 generation, DX12CapturedTextureReads &reads, ResolvedBinding &resolved)
 {
 	if (const auto &view = reference.texture) {
 		if (view->device != device || !view->resource || binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
@@ -585,8 +585,10 @@ static bool ResolveTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list
 			texture = CreateRecordingTexture(device, name, binding.dimension);
 		resolved.recordingTexture = texture;
 	} else {
-		const auto previous = session.writtenTextures.find(key);
-		if (previous == session.writtenTextures.end())
+		if (!session)
+			return false;
+		const auto previous = session->writtenTextures.find(key);
+		if (previous == session->writtenTextures.end())
 			return false;
 		if (!state.recordingComputeResources)
 			return false;
@@ -1668,8 +1670,36 @@ static float GpuAddressSrvProperty(D3D12_GPU_VIRTUAL_ADDRESS address, migoto::Re
 	return ResourcePropertyResult::BufferSize(allocation.resourceDesc.Width);
 }
 
+static bool CompatibleCallerTextureFormat(DXGI_FORMAT assigned, DXGI_FORMAT original, bool write)
+{
+	return assigned == original || (!write && DX12TextureHashUtils::FormatsDifferOnlyBySrgb(assigned, original));
+}
+
+struct CallerTextureSource
+{
+	ID3D12Device *device;
+	const DX12ComputeResourceRef &reference;
+	const DX12CustomComputeSession *session;
+
+	std::optional<float> Property(ID3D12GraphicsCommandList *list, const DX12SimulateContext &state, UINT slot,
+		DescriptorRecord &original, migoto::ResourceProperty property) const
+	{
+		if (!DX12ComputeDescriptorTables::DescribeCallerView(original))
+			return {};
+		const auto dimension = static_cast<D3D_SRV_DIMENSION>(original.srv.ViewDimension);
+		const ComputeBinding binding{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot, false, false, dimension};
+		ResolvedBinding replacement;
+		DX12CapturedTextureReads reads;
+		if (dimension == D3D_SRV_DIMENSION_BUFFER ||
+			!ResolveTexture(device, list, state, binding, reference, session, DX12ModGetReloadGenerationFast(), reads, replacement) ||
+			!CompatibleCallerTextureFormat(replacement.format, original.srv.Format, false))
+			return {};
+		return DX12ViewProperty(replacement.resource.Get(), replacement.format, property);
+	}
+};
+
 static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot,
-	migoto::ResourceProperty property, std::optional<DX12BufferProperties> assignedBuffer)
+	migoto::ResourceProperty property, std::optional<DX12BufferProperties> assignedBuffer, const CallerTextureSource *texture = nullptr)
 {
 	const bool compute = stage == Bunny::CommandListShaderStage::Compute;
 	const auto [visibility, denied] = DX12ShaderStageAccess(stage);
@@ -1696,6 +1726,11 @@ static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandL
 		// The physical replacement and its SRV must come from the same descriptor write.
 		float result = ResourcePropertyResult::RESOURCE_NOT_FOUND;
 		if (record.kindId == DescriptorKind::SRV_ID) {
+			const auto assigned = texture ? texture->Property(list, *state, slot, record, property) : std::nullopt;
+			if (assigned) {
+				ReleaseDescriptorRecordResources(&record);
+				return *assigned;
+			}
 			ComPtr<ID3D12Resource> resource;
 			DXGI_FORMAT format = record.hasDesc ? record.srv.Format : DXGI_FORMAT_UNKNOWN;
 			if (record.staticReplacement) {
@@ -1734,8 +1769,14 @@ float DX12BoundSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListSh
 float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, migoto::ResourceProperty property, UINT callerSlot)
 {
+	const auto readTexture = [&](ID3D12Resource *resource, DXGI_FORMAT format) {
+		if (callerSlot == UINT_MAX)
+			return DX12ViewProperty(resource, format, property);
+		const CallerTextureSource texture{device, reference, session};
+		return CurrentSrvProperty(list, Bunny::CommandListShaderStage::Compute, callerSlot, property, std::nullopt, &texture);
+	};
 	if (reference.texture && reference.texture->resource)
-		return DX12ViewProperty(reference.texture->resource.Get(), reference.texture->desc.Format, property);
+		return readTexture(reference.texture->resource.Get(), reference.texture->desc.Format);
 	if (!_wcsicmp(reference.name.c_str(), L"null"))
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	const auto key = SnapshotKey(reference.name);
@@ -1745,7 +1786,7 @@ float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommand
 	if (session && !buffer) {
 		const auto texture = session->writtenTextures.find(key);
 		if (texture != session->writtenTextures.end())
-			return DX12ViewProperty(texture->second->resource.Get(), texture->second->format, property);
+			return readTexture(texture->second->resource.Get(), texture->second->format);
 		const auto written = session->writtenBuffers.find(key);
 		if (written != session->writtenBuffers.end())
 			buffer = &written->second->view;
@@ -2137,7 +2178,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		const bool bound = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ? buffers.Prepare(reference.name, slot) :
 			binding.dimension == D3D_SRV_DIMENSION_BUFFER ?
 			ResolveBuffer(device, list, binding, reference, session, recording.get(), slot) :
-			ResolveTexture(device, list, *state, binding, reference, session, reloadGeneration, capturedReads, slot);
+			ResolveTexture(device, list, *state, binding, reference, &session, reloadGeneration, capturedReads, slot);
 		if (!bound) {
 			DX12_LOG("DX12CustomCompute", "status=binding_unavailable,section=%S,kind=%u,slot=%u",
 				spec.section.c_str(), static_cast<UINT>(binding.type), binding.slot);
@@ -2379,9 +2420,9 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 				(stride && slot.stride != stride) || slot.format != format)
 				return false;
 		} else {
-			if (!ResolveTexture(device, list, *state, binding, reference, session, generation, capturedReads, slot))
+			if (!ResolveTexture(device, list, *state, binding, reference, &session, generation, capturedReads, slot))
 				return false;
-			if (slot.format != format && (write || !DX12TextureHashUtils::FormatsDifferOnlyBySrgb(slot.format, format)))
+			if (!CompatibleCallerTextureFormat(slot.format, format, write))
 				return false;
 		}
 		if (!AddComputeUse(working, slot))

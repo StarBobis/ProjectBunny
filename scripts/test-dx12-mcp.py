@@ -934,6 +934,15 @@ def run(client, target, work):
         rules = dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput\ncs-t1=ResourceCmdTexture")
         check_dispatch(rules + slot_resources + f"[ResourceCmdTexture]\nfilename={name}\n",
                        replacement_input if shade else bytes(48), 1234)
+    # A texture cannot replace the raw root buffer at t0. Read the retained host
+    # binding, then select a compatible buffer and verify the GPU consumes it.
+    texture_getters = slot_resources + "[ResourceCmdTexture]\nfilename=white.dds\n"
+    check_dispatch(dispatch_rules.replace("handling=skip",
+                   "cs-t0=ResourceCmdTexture\nif cs-t0->size == 48\ncs-t0=ResourceCmdInput\nendif") +
+                   texture_getters, replacement_input, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip",
+                   "cs-t1=ResourceCmdTexture\nif cs-t1->width == 1\ncs-t0=ResourceCmdInput\nendif") +
+                   texture_getters, replacement_input, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-t1=null"), bytes(48), 1234)
     # The independent shader writes its own UAV. Only a successful run enables
     # the host, which must still write the original 48 bytes to its own table.
@@ -1186,6 +1195,15 @@ def run(client, target, work):
             jpeg_segment(218, bytes.fromhex("03 0100 0200 0300 003f00")) + b"\x03\xff\xd9")
 
     (work / "bgra.dds").write_bytes(header + struct.pack("<5I", 91, 3, 0, 1, 0) + bytes([0, 0, 128, 128]))
+    (work / "rgba-line.dds").write_bytes(header + struct.pack("<5I", 28, 2, 0, 1, 0) + bytes([255]) * 4)
+    for incompatible in ("bgra.dds", "rgba-line.dds"):
+        repair_slot = ("cs-t1=ResourceIncompatible\nif cs-t1->width == 16\n"
+                       "cs-t1=ResourceCmdTexture\ncs-t0=ResourceCmdInput\nendif")
+        check_dispatch(dispatch_rules.replace("handling=skip", repair_slot) + texture_getters +
+                       f"[ResourceIncompatible]\nfilename={incompatible}\n", replacement_input, 1234)
+    srgb_slot = "cs-t1=ResourceCmdTexture\nif cs-t1->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB\ncs-t0=ResourceCmdInput\nendif"
+    check_dispatch(dispatch_rules.replace("handling=skip", srgb_slot) + texture_getters + "color_space=sRGB\n",
+                   replacement_input, 1234)
     # RGB565 endpoint 0x8410 has R=16/31. The first block covers (0,0).
     gray_blocks = bytearray((work / "blocks.dds").read_bytes())
     struct.pack_into("<HHI", gray_blocks, 128, 0x8410, 0, 0)

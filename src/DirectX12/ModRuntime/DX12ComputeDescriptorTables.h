@@ -29,6 +29,31 @@ public:
 		bool fullConstantWindow = false, staticData = false;
 	};
 
+	// A descriptor written without an explicit view uses its resource's default layout.
+	static bool DescribeCallerView(DescriptorRecord &record)
+	{
+		if (record.hasDesc)
+			return true;
+		auto desc = record.resourceDesc;
+		if (!record.hasResourceDesc) {
+			Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+			resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.viewResourceGeneration));
+			if (!resource)
+				return false;
+			desc = resource->GetDesc();
+		}
+		if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1)
+			return false;
+		if (record.kindId == DescriptorKind::SRV_ID)
+			record.srv = DX12DefaultTextureSrv(desc);
+		else {
+			record.uav = {};
+			record.uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+			record.uav.Format = desc.Format;
+		}
+		return true;
+	}
+
 	struct RootPatch {
 		D3D12_DESCRIPTOR_RANGE_TYPE type;
 		UINT slot, root;
@@ -252,25 +277,7 @@ private:
 		if (!DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &record) ||
 			record.kindId != (srv ? DescriptorKind::SRV_ID : DescriptorKind::UAV_ID))
 			return false;
-		if (record.hasDesc)
-			return true;
-		DX12DescriptorSummary summary;
-		if (!DX12FindDescriptorSummaryByCpuHandle(cpu, &summary) || summary.resource != record.resource ||
-			!summary.hasResourceDesc || summary.resourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-			summary.resourceDesc.SampleDesc.Count != 1 || summary.resourceDesc.DepthOrArraySize != 1)
-			return false;
-		if (srv) {
-			record.srv = {};
-			record.srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-			record.srv.Format = summary.resourceDesc.Format;
-			record.srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			record.srv.Texture2D.MipLevels = summary.resourceDesc.MipLevels;
-		} else {
-			record.uav = {};
-			record.uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-			record.uav.Format = summary.resourceDesc.Format;
-		}
-		return true;
+		return DescribeCallerView(record);
 	}
 
 	static void SetRoot(ID3D12GraphicsCommandList *list, const RootPatch &root, D3D12_GPU_VIRTUAL_ADDRESS address)
