@@ -17,7 +17,8 @@ enum DX12ModHotPathFlagBits : UINT32
 	DX12_MOD_HOT_DRAW_SRV_SLOT_REPLACEMENT = 1u << 6,
 	DX12_MOD_HOT_CUSTOM_COMPUTE = 1u << 7,
 	DX12_MOD_HOT_DISPATCH_BINDINGS = 1u << 8,
-	DX12_MOD_HOT_TEXTURE_CAPTURE = 1u << 9
+	DX12_MOD_HOT_TEXTURE_CAPTURE = 1u << 9,
+	DX12_MOD_HOT_STORE_CBV = 1u << 10
 };
 UINT32 DX12ModGetHotPathFlags();
 // Owned by the draw-SRV deferred restore (DX12DrawSrvReplacementUtils.h):
@@ -71,6 +72,7 @@ public:
 	static constexpr UINT64 FLAG_CUSTOM_COMPUTE = 1ull << 13;
 	static constexpr UINT64 FLAG_DISPATCH_BINDINGS = 1ull << 14;
 	static constexpr UINT64 FLAG_TEXTURE_CAPTURE = 1ull << 15;
+	static constexpr UINT64 FLAG_STORE_CBV = 1ull << 16;
 
 	// Combined masks allow one branch for draw or dispatch hook work.
 	static constexpr UINT64 MASK_DRAW_WORK =
@@ -97,6 +99,7 @@ public:
 		bool customCompute = false;
 		bool dispatchBindings = false;
 		bool textureCapture = false;
+		bool storeCbv = false;
 
 		static SourceState Capture()
 		{
@@ -124,6 +127,7 @@ public:
 			state.customCompute = (modFlags & DX12_MOD_HOT_CUSTOM_COMPUTE) != 0;
 			state.dispatchBindings = (modFlags & DX12_MOD_HOT_DISPATCH_BINDINGS) != 0;
 			state.textureCapture = (modFlags & DX12_MOD_HOT_TEXTURE_CAPTURE) != 0;
+			state.storeCbv = (modFlags & DX12_MOD_HOT_STORE_CBV) != 0;
 			return state;
 		}
 
@@ -162,6 +166,8 @@ public:
 				flags |= FLAG_DISPATCH_BINDINGS;
 			if (textureCapture)
 				flags |= FLAG_TEXTURE_CAPTURE;
+			if (storeCbv)
+				flags |= FLAG_STORE_CBV;
 			return flags;
 		}
 
@@ -172,7 +178,7 @@ public:
 
 		bool NeedsRecordWork() const
 		{
-			return liveReadback || huntEnabled || presentReplacement || customCompute || textureCapture || NeedsModDrawWork();
+			return liveReadback || huntEnabled || presentReplacement || customCompute || textureCapture || storeCbv || NeedsModDrawWork();
 		}
 
 		bool NeedsModDrawWork() const
@@ -192,7 +198,7 @@ public:
 
 		bool NeedsGraphicsBindingState() const
 		{
-			return NeedsHeavyTracking() || shaderDescriptorTrack || customCompute || dispatchBindings || textureCapture ||
+			return NeedsHeavyTracking() || shaderDescriptorTrack || customCompute || dispatchBindings || textureCapture || storeCbv ||
 				drawSrvSlotReplacement;
 		}
 
@@ -219,7 +225,7 @@ public:
 			FLAG_DRAW_SRV_SLOT_REPLACEMENT |
 			FLAG_SHADER_DESCRIPTOR_TRACK |
 			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS | FLAG_TEXTURE_CAPTURE |
-			FLAG_LIVE_READBACK |
+			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -232,7 +238,7 @@ public:
 		return HasAnyFlag(
 			flags,
 			FLAG_SHADER_DESCRIPTOR_TRACK |
-			FLAG_LIVE_READBACK |
+			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -261,7 +267,7 @@ public:
 	{
 		return HasAnyFlag(
 			flags,
-			FLAG_LIVE_READBACK |
+			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
 			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS |
 			FLAG_PRE_SKIN_PROBE |
 			FLAG_PRE_SKIN_BINDING_TRACK |
@@ -273,7 +279,7 @@ public:
 	{
 		return HasAnyFlag(
 			flags,
-			FLAG_LIVE_READBACK |
+			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
 			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS |
 			FLAG_PRE_SKIN_PROBE |
 			FLAG_PRE_SKIN_BINDING_TRACK |

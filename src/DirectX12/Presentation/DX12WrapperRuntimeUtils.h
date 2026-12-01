@@ -1087,9 +1087,16 @@ public:
 			countBufferOffset,
 			original ? original : DirectExecuteIndirect);
 		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		if (unwrappedCommandSignature && (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_DISPATCH_BINDINGS)))
-			if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList))
-				DX12ExecuteIndirectRuntime::ObserveComputeChanges(unwrappedCommandSignature, *state);
+		if (unwrappedCommandSignature && (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE |
+			DX12HotPathState::FLAG_DISPATCH_BINDINGS | DX12HotPathState::FLAG_STORE_CBV))) {
+			if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
+				// Indirect arguments may replace root descriptors. Require new explicit
+				// bindings before another Store reads game buffers.
+				state->storeCbv.reset();
+				if (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_DISPATCH_BINDINGS))
+					DX12ExecuteIndirectRuntime::ObserveComputeChanges(unwrappedCommandSignature, *state);
+			}
+		}
 	}
 
 	static HRESULT QueueSignal(
@@ -1167,8 +1174,10 @@ public:
 			DX12CommandListLifecycle::Reset(commandList, unwrappedInitialState);
 			if (!runtimeState)
 				runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
-			if (runtimeState)
+			if (runtimeState) {
+				runtimeState->recordingClosed = false;
 				runtimeState->recordingAllocator = unwrappedAllocator;
+			}
 			DX12CommandListStateCapture::ApplyInitialPipeline(commandList, runtimeState, unwrappedInitialState);
 		}
 		return hr;
@@ -1182,7 +1191,12 @@ public:
 		DX12_PROF_API_SCOPE(CloseCommandList);
 		if (runtimeState.recordingComputeResources)
 			DX12FinishRecordingComputeResources(commandList, *runtimeState.recordingComputeResources);
-		return original ? original(commandList) : commandList->Close();
+		const HRESULT result = original ? original(commandList) : commandList->Close();
+		if (SUCCEEDED(result)) {
+			runtimeState.recordingClosed = true;
+			runtimeState.storeCbv.reset();
+		}
+		return result;
 	}
 
 	static void SetPipelineState(

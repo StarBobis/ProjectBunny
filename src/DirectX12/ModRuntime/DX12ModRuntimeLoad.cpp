@@ -1660,9 +1660,15 @@ bool DX12ModRuntimeLoad(
 		 ShaderRegexesHaveDescriptorTextureOverrideTrigger(shaderRegexes, commandLists));
 	const bool hasCustomCompute = std::any_of(customShaderElements.begin(), customShaderElements.end(),
 		[](const auto &entry) { return entry.second.IsComputeOnly(true); });
-	bool capturesSlot = false, copiesSlot = false, copiesName = false;
+	bool capturesSlot = false, copiesSlot = false, copiesName = false, storeCbv = false;
 	for (const auto &section : iniLoad.document.Sections()) {
 		for (const auto &entry : section.entries) {
+			if (!storeCbv && entry.hasEquals && (!_wcsicmp(entry.key.c_str(), L"store") ||
+				!_wcsicmp(entry.key.c_str(), L"pre store") || !_wcsicmp(entry.key.c_str(), L"post store"))) {
+				Bunny::CommandListAction action;
+				storeCbv = Bunny::MigotoCommandListParser::ParseActionFromEntry(L"store", entry.value, &action) &&
+					action.target.kind == Bunny::CommandListTargetKind::ConstantBuffer;
+			}
 			if (!entry.hasEquals || !Bunny::MigotoCommandListParserText::IsResourceAssignmentKey(entry.key))
 				continue;
 			if (const auto source = DX12GraphicsTextureSource::Parse(entry.value)) {
@@ -1905,6 +1911,7 @@ bool DX12ModRuntimeLoad(
 		hasShaderDescriptorTextureOverrideTriggers ? 1 : 0);
 	InterlockedExchange(&gHasDispatchResourceBindings, dispatchResourceBindings ? 1 : 0);
 	DX12TextureTransitions::enabled.store(usesCapturedTextures, std::memory_order_release);
+	DX12StoreCbv::enabled.store(storeCbv, std::memory_order_relaxed);
 	InterlockedExchange(&gHasCustomCompute, hasCustomCompute ? 1 : 0);
 	InterlockedExchange(
 		&gHasDrawSrvTextureReplacementOverrides,

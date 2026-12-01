@@ -1028,7 +1028,112 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 	return true;
 }
 
-void DX12StoreNamedBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+static DX12StoreCbv::Recording &StoreRecording(DX12SimulateContext &state)
+{
+	const auto generation = DX12ModGetReloadGenerationFast();
+	auto &record = state.storeCbv;
+	if (!record || record->generation != generation) {
+		record = std::make_shared<DX12StoreCbv::Recording>();
+		record->generation = generation;
+	}
+	return *record;
+}
+
+void DX12StoreCbv::ObserveHeap(DX12SimulateContext &state, ID3D12DescriptorHeap *heap)
+{
+	if (!state.recordingClosed)
+		StoreRecording(state).heap = heap;
+}
+
+void DX12StoreCbv::Observe(DX12SimulateContext &state, bool graphics, UINT rootIndex, UINT64 identity)
+{
+	if (state.recordingClosed || rootIndex >= MaxRootParameters)
+		return;
+	auto &record = StoreRecording(state);
+	(graphics ? record.graphics : record.compute)[rootIndex] = identity;
+}
+
+static ComPtr<ID3D12Resource> BoundStoreUpload(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const Bunny::CommandListTarget &target, UINT64 generation, UINT64 &bytes)
+{
+	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+	if (!state || state->recordingClosed || !state->storeCbv || state->storeCbv->generation != generation)
+		return {};
+	const bool graphics = target.stage == Bunny::CommandListShaderStage::Vertex;
+	const auto &observed = graphics ? state->storeCbv->graphics : state->storeCbv->compute;
+	DX12RootSignatureSummary root;
+	if (!DX12GetRootSignatureSummary(graphics ? state->graphicsRootSignature : state->computeRootSignature, &root) || !root.parsed ||
+		(graphics && (root.flags & D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS)))
+		return {};
+	UINT64 address = 0, identity = 0;
+	UINT required = 1;
+	for (const auto &parameter : root.parameters) {
+		const auto index = parameter.rootParameterIndex;
+		if (index >= observed.size() || !observed[index] ||
+			(parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && !(graphics && parameter.shaderVisibility == D3D12_SHADER_VISIBILITY_VERTEX)))
+			continue;
+		if (parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && parameter.shaderRegister == target.slot && !parameter.registerSpace) {
+			const auto &binding = graphics ? state->graphicsRootDescriptors[index] : state->computeRootDescriptors[index];
+			if (identity || observed[index] == DX12StoreCbv::Table || !binding.valid || binding.type != D3D12_ROOT_PARAMETER_TYPE_CBV)
+				return {};
+			address = binding.address;
+			identity = observed[index];
+			continue;
+		}
+		if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || observed[index] != DX12StoreCbv::Table)
+			continue;
+		for (const auto &range : parameter.ranges) {
+			if (range.rangeType != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || range.registerSpace || target.slot < range.baseShaderRegister ||
+				target.slot - range.baseShaderRegister >= range.numDescriptors)
+				continue;
+			D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+			DescriptorRecord descriptor;
+			if (identity || !state->storeCbv->heap || state->storeCbv->heap.Get() != state->cbvSrvUavHeap ||
+				!DX12BoundTableSource(device, *state, range, target.slot, cpu, graphics) ||
+				!DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(cpu.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &descriptor) ||
+				descriptor.kindId != DescriptorKind::CBV_ID || !descriptor.viewResourceGeneration ||
+				!DX12DescriptorSlotArrayUtils::CanRecreateConstantBufferView(descriptor.cbv))
+				return {};
+			address = descriptor.cbv.BufferLocation;
+			required = descriptor.cbv.SizeInBytes;
+			identity = descriptor.viewResourceGeneration;
+		}
+	}
+	if (!identity || !address || address % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
+		return {};
+	// DX11 Store indexes the underlying allocation from byte zero, even when a
+	// CBV begins later or covers only part of the resource.
+	return DX12StoreCbv::AcquireUpload(address, required, identity, bytes);
+}
+
+static ComPtr<ID3D12Resource> NamedStoreUpload(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const std::wstring &resourceName, UINT64 &bytes)
+{
+	const auto reference = DX12ComputeResourceRef::Capture(resourceName);
+	const auto name = SnapshotKey(reference.name);
+	if (FindBufferSnapshot(RecordingSnapshots(list, false), name, session) ||
+		(session && (session->writtenBuffers.contains(name) || session->writtenTextures.contains(name))))
+		return {};
+
+	// A GPU-owned working buffer supersedes its initialization upload. Waiting
+	// for this list while recording would deadlock and reading the upload would
+	// publish stale contents. Only publish an authoritative immutable buffer.
+	if (!EnsureLoadedResourceForCommandList(device, reference.name))
+		return {};
+	ComPtr<ID3D12Resource> upload;
+	AcquireSRWLockShared(&gModLock);
+	const auto config = gModResources.find(reference.name);
+	const auto loaded = gLoadedResources.find(reference.name);
+	if (config != gModResources.end() && !config->second.recordingComputeResource &&
+		loaded != gLoadedResources.end() && !loaded->second.uavResource && !loaded->second.primaryTextureView) {
+		upload = loaded->second.resource;
+		bytes = loaded->second.byteWidth;
+	}
+	ReleaseSRWLockShared(&gModLock);
+	return upload;
+}
+
+void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const DX12CustomComputeSession *session, UINT64 generation, MigotoCommandVmUtils::State &vm,
 	const Bunny::CommandListAction &action)
 {
@@ -1059,37 +1164,18 @@ void DX12StoreNamedBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *
 	std::lock_guard bindings(gDX12ComputeBindingMutex);
 	if (generation != DX12ModGetReloadGenerationFast())
 		return;
-	const auto reference = DX12ComputeResourceRef::Capture(action.resource);
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
-	const auto name = SnapshotKey(reference.name);
-	if (FindBufferSnapshot(RecordingSnapshots(list, false), name, session) ||
-		(session && (session->writtenBuffers.contains(name) || session->writtenTextures.contains(name))))
-		return;
-
-	// A GPU-owned working buffer supersedes its initialization upload. Waiting
-	// for this list while recording would deadlock and reading the upload would
-	// publish stale contents. Only publish an authoritative immutable buffer.
-	if (!EnsureLoadedResourceForCommandList(device, reference.name))
-		return;
-	ComPtr<ID3D12Resource> upload;
 	UINT64 bytes = 0;
-	AcquireSRWLockShared(&gModLock);
-	const auto config = gModResources.find(reference.name);
-	const auto loaded = gLoadedResources.find(reference.name);
-	if (config != gModResources.end() && !config->second.recordingComputeResource &&
-		loaded != gLoadedResources.end() && !loaded->second.uavResource && !loaded->second.primaryTextureView) {
-		upload = loaded->second.resource;
-		bytes = loaded->second.byteWidth;
-	}
-	ReleaseSRWLockShared(&gModLock);
+	const auto upload = action.target.kind == Bunny::CommandListTargetKind::ConstantBuffer ?
+		BoundStoreUpload(device, list, action.target, generation, bytes) : NamedStoreUpload(device, list, session, action.resource, bytes);
 	ComPtr<ID3D12Device> owner;
 	if (!upload || !bytes || upload->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
 		FAILED(upload->GetDevice(IID_PPV_ARGS(&owner))) ||
 		DX12Wrapper::Unwrap(owner.Get()) != DX12Wrapper::Unwrap(device))
 		return;
 	float value = 0;
-	if (*offset + sizeof(value) <= bytes)
-		DX12ReadUploadBytes(upload.Get(), *offset, sizeof(value), &value);
+	if (*offset + sizeof(value) <= bytes && !DX12ReadUploadBytes(upload.Get(), *offset, sizeof(value), &value))
+		return;
 	if (local)
 		*local = value;
 	else

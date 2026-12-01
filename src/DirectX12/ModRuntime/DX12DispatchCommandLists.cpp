@@ -303,7 +303,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		}
 		case Kind::StoreBufferFloat: {
 			auto &executor = recording.Executor(vm.call);
-			DX12StoreNamedBufferFloat(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, vm, action);
+			DX12StoreBufferFloat(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, vm, action);
 			break;
 		}
 		case Kind::ClearUav:

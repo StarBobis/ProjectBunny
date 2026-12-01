@@ -237,6 +237,8 @@ UINT32 DX12ModGetHotPathFlags()
 	if (DX12TextureTransitions::enabled.load(std::memory_order_relaxed) &&
 		(Enabled(Gate::ModDrawMatch) || Enabled(Gate::ModPresent) || Enabled(Gate::ModCustomCompute)))
 		flags |= DX12_MOD_HOT_TEXTURE_CAPTURE;
+	if (DX12StoreCbv::enabled.load(std::memory_order_relaxed) && (Enabled(Gate::ModDrawMatch) || Enabled(Gate::ModDispatch)))
+		flags |= DX12_MOD_HOT_STORE_CBV;
 	if (gHasCustomCompute != 0 && Enabled(Gate::ModCustomCompute))
 		flags |= DX12_MOD_HOT_CUSTOM_COMPUTE;
 	// Plan step 3.2: bind-time static IA replacements keep their staleness

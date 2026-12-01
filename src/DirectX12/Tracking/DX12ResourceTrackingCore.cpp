@@ -205,6 +205,45 @@ bool DX12TryResolveFromGpuVaWrapper(
 	ReleaseSRWLockShared(&shard.lock);
 	return true;
 }
+
+UINT64 DX12StoreCbv::UploadIdentity(D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes)
+{
+	// Wrapper-local VA records do not carry the global creation identity or heap metadata.
+	DX12BufferResourceSummary allocation;
+	if (!address || !bytes || !DX12ResolveTrackedBufferResourceByGpuVa(address, bytes, &allocation) ||
+		!allocation.hasResourceDesc || allocation.resourceOffset >= allocation.resourceDesc.Width ||
+		bytes > allocation.resourceDesc.Width - allocation.resourceOffset || !allocation.hasResourceHeapType ||
+		(allocation.resourceHeapType != D3D12_HEAP_TYPE_UPLOAD &&
+		allocation.resourceHeapType != D3D12_HEAP_TYPE_GPU_UPLOAD))
+		return 0;
+	return allocation.resourceGeneration;
+}
+
+Microsoft::WRL::ComPtr<ID3D12Resource> DX12StoreCbv::AcquireUpload(
+	D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes, UINT64 identity, UINT64 &width)
+{
+	DX12BufferResourceSummary allocation;
+	if (!DX12ResolveTrackedBufferResourceByGpuVa(address, bytes, &allocation) || allocation.resourceGeneration != identity)
+		return {};
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	AcquireSRWLockShared(&gResourceLock);
+	const auto found = gResourceByPtr.find(allocation.resource);
+	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
+		const auto &record = gResources[found->second];
+		// Placed allocation aliases can share the same VA while both objects are
+		// live. A root CBV alone cannot identify their physical byte origin.
+		if (record.identityGeneration == identity && !record.hasPlacedHeapRange &&
+			record.hasHeapType && (record.heapType == D3D12_HEAP_TYPE_UPLOAD || record.heapType == D3D12_HEAP_TYPE_GPU_UPLOAD) &&
+			address >= record.gpuVirtualAddress && address < record.gpuVirtualAddressRealEnd &&
+			bytes <= record.gpuVirtualAddressRealEnd - address && DX12ResourceSnapshotUtils::TryAddRef(record.resource)) {
+			width = record.desc.Width;
+			resource.Attach(record.resource);
+		}
+	}
+	ReleaseSRWLockShared(&gResourceLock);
+	return resource;
+}
+
 UINT64 gBufferResolveInvalidationEpoch = 0;
 std::atomic<UINT64> gBufferResolveInvalidationEpochAtomic{0};
 DX12BufferResolveInvalidatedRange gBufferResolveInvalidatedRanges[kDX12BufferResolveInvalidationHistoryCapacity] = {};
