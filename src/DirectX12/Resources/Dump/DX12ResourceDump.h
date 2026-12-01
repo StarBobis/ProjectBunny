@@ -1,6 +1,5 @@
 #pragma once
 
-#include "../../Config/DX12HuntingHotkeys.h"
 
 // Top-level resource dump orchestrator.
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
@@ -98,7 +97,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 	}
 
 	const auto selection = DX12AnalysisOptions::Snapshot();
-	if (!selection.masks[0].empty() || !selection.masks[1].empty()) {
+	if (selection.settings.options != DX12AnalysisOptions::DefaultOptions || !selection.masks[0].empty() || !selection.masks[1].empty()) {
 		using namespace DX12AnalysisOptions;
 		std::erase_if(iaBuffers, [&](const auto &buffer) {
 			const unsigned opts = selection.Options(buffer.drawId, 0);
@@ -134,7 +133,6 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 	wchar_t dedupeDir[MAX_PATH];
 	DX12ResourceDumpCore::GetDedupedDirectory(dir, dedupeDir, ARRAYSIZE(dedupeDir));
 
-	const bool dumpMipmaps = DX12HuntingHotkeys::Instance().DumpMipmaps();
 	const UINT64 frameReadbackBudget = DX12ResourceDumpCore::FrameReadbackBudgetBytes();
 	UINT64 frameReadbackBytes = 0;
 	const char *dumpMode = DX12RuntimeState::IsModMode() ? "Mod" : "Hunting";
@@ -289,7 +287,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 		}
 
 		DumpTask task;
-		task.dumpMipmaps = dumpMipmaps;
+		task.dumpMipmaps = selection.settings.dumpMipmaps;
 		if (DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(device, binding, &task, &frameReadbackBytes, frameReadbackBudget)) {
 			wchar_t fileName[MAX_PATH];
 			DX12ResourceDumpNaming::BuildFileName(task, fileName, ARRAYSIZE(fileName));
@@ -477,7 +475,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 		}
 
 		DumpTask task;
-		task.dumpMipmaps = dumpMipmaps;
+		task.dumpMipmaps = selection.settings.dumpMipmaps;
 		if (DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(device, binding, &task, &frameReadbackBytes, frameReadbackBudget)) {
 			task.sourceKind = DumpTaskSource::Output;
 			task.outputBinding = output;

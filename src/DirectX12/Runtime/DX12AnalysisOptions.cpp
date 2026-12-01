@@ -7,7 +7,9 @@ namespace DX12AnalysisOptions {
 namespace {
 std::mutex selectionMutex;
 std::uint64_t activeSession = 0;
-std::atomic<unsigned> persistent = DefaultOptions;
+// No explicit persistent mask. The capture uses the settings sampled at its start.
+constexpr unsigned InheritSettings = ~0u;
+std::atomic<unsigned> persistent = InheritSettings;
 Selection recording;
 }
 
@@ -15,14 +17,15 @@ unsigned Selection::Options(std::uint64_t draw, std::uint64_t dispatch) const
 {
 	const auto &calls = masks[dispatch != 0];
 	const auto found = calls.find(dispatch ? dispatch : draw);
-	return found == calls.end() ? DefaultOptions : found->second;
+	return found == calls.end() ? settings.options : found->second;
 }
 
-void Reset(std::uint64_t session)
+void Reset(std::uint64_t session, CaptureSettings settings)
 {
 	std::lock_guard lock(selectionMutex);
 	recording = {};
-	persistent.store(DefaultOptions, std::memory_order_relaxed);
+	recording.settings = settings;
+	persistent.store(InheritSettings, std::memory_order_relaxed);
 	activeSession = session;
 }
 
@@ -43,12 +46,12 @@ Call::Call() : parent(std::exchange(current, this)) {}
 Call::~Call()
 {
 	current = parent;
-	// Captures with default options do not need a per-call entry or a shared lock.
-	if (!id || (!oneShot && persistent.load(std::memory_order_relaxed) == DefaultOptions))
+	// Calls inheriting the capture settings need neither an entry nor the selection lock.
+	if (!id || (!oneShot && persistent.load(std::memory_order_relaxed) == InheritSettings))
 		return;
 	std::lock_guard lock(selectionMutex);
 	const auto mask = oneShot.value_or(persistent.load(std::memory_order_relaxed));
-	if (activeSession == session && mask != DefaultOptions)
+	if (activeSession == session && mask != InheritSettings && mask != recording.settings.options)
 		recording.masks[dispatch].emplace(id, mask);
 }
 
@@ -67,8 +70,10 @@ void Call::Trigger(unsigned options)
 		return;
 	if (options & Persist) {
 		std::lock_guard lock(selectionMutex);
-		if (activeSession == current->session)
-			persistent.store(options & ~Persist, std::memory_order_relaxed);
+		if (activeSession == current->session) {
+			const auto mask = options & ~Persist;
+			persistent.store(mask == recording.settings.options ? InheritSettings : mask, std::memory_order_relaxed);
+		}
 	} else {
 		current->oneShot = current->oneShot.value_or(0) | options;
 	}

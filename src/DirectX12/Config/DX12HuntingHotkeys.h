@@ -183,12 +183,23 @@ public:
 		}
 
 		std::optional<unsigned> configuredMode;
-		bool dumpMipmaps = true;
+		DX12AnalysisOptions::CaptureSettings capture;
 		void ReadHuntingSettings(const Bunny::IniDocument &ini, std::vector<std::wstring> &warnings)
 		{
 			std::wstring text;
-			ini.GetBool(L"Hunting", L"dump_mips", &dumpMipmaps);
 			const auto *hunting = ini.FindSection(L"Hunting");
+			if (const auto *mips = hunting ? hunting->FindGlobalSetting(L"dump_mips") : nullptr) {
+				const auto enabled = MigotoCommandVmUtils::ReadEarlyIniBoolean(mips->value);
+				capture.dumpMipmaps = enabled.value_or(true);
+				if (!enabled)
+					warnings.push_back(L"Invalid [Hunting] dump_mips: " + mips->value);
+			}
+			if (const auto *options = hunting ? hunting->FindGlobalSetting(L"analyse_options") : nullptr) {
+				std::wstring unknown;
+				capture.options = DX12AnalysisOptions::Parse(options->value, &unknown) & ~DX12AnalysisOptions::Persist;
+				if (!unknown.empty())
+					warnings.push_back(L"[Hunting] unsupported analyse_options token: " + unknown);
+			}
 			if (const auto *mode = hunting ? hunting->FindGlobalSetting(L"hunting") : nullptr) {
 				const auto value = MigotoCommandVmUtils::ReadEarlyIniInteger(mode->value);
 				configuredMode = static_cast<unsigned>(value.value_or(0));
@@ -297,10 +308,10 @@ public:
 		return actions;
 	}
 
-	bool DumpMipmaps()
+	DX12AnalysisOptions::CaptureSettings FrameCaptureSettings()
 	{
 		std::lock_guard lock(mutex);
-		return current.dumpMipmaps;
+		return current.capture;
 	}
 
 	bool NeedsInitialInputSetting()

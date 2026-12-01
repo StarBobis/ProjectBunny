@@ -2196,6 +2196,38 @@ void TestBarrierGroups(ID3D12Device *device)
 
 #include "analysis_resource_lifetime.inc"
 
+void TestFrameAnalysisCaptureDefaults()
+{
+	using namespace DX12AnalysisOptions;
+	Reset(81, {Depth, false});
+	const auto draw = [](unsigned id, unsigned options) {
+		Call call;
+		Call::Bind(81, id, false);
+		if (options)
+			Call::Trigger(options);
+	};
+	draw(1, 0);
+	draw(2, Persist | DefaultOptions);
+	draw(3, Ib | Binary);
+	draw(4, 0);
+	draw(5, Persist | Depth);
+	const auto capture = Snapshot();
+	Require(!capture.settings.dumpMipmaps && capture.Options(1, 0) == Depth &&
+		capture.Options(2, 0) == DefaultOptions && capture.Options(3, 0) == (Ib | Binary) &&
+		capture.Options(4, 0) == DefaultOptions && capture.Options(5, 0) == Depth &&
+		capture.masks[0].size() == 3, "global defaults, persistent all, one-shot and return to inherited defaults");
+	{
+		Call stale;
+		Call::Bind(81, 6, false);
+		Reset(82, {Srv, true});
+		Call::Trigger(Persist | Ib);
+	}
+	const auto next = Snapshot();
+	Require(capture.Options(7, 0) == Depth && next.settings.dumpMipmaps && next.Options(6, 0) == Srv &&
+		next.masks[0].empty(), "the next capture keeps its own settings across a late recording");
+	Reset(0);
+}
+
 void TestFrameAnalysisDumpHash()
 {
 	const uint16_t indices[] = {0, 1, 2};
@@ -2309,6 +2341,7 @@ void TestFrameAnalysisDdsArray(ID3D12Device *device)
 
 void TestAsyncBarrierCollect(ID3D12Device *device)
 {
+	TestFrameAnalysisCaptureDefaults();
 	TestFrameAnalysisDumpHash();
 	TestFrameAnalysisDdsArray(device);
 	TestAnalysisResourceLifetime(device);

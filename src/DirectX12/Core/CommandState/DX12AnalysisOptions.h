@@ -38,12 +38,18 @@ inline unsigned Parse(std::wstring_view value, std::wstring *unknown = nullptr)
 	return options;
 }
 
+struct CaptureSettings {
+	unsigned options = DefaultOptions;
+	bool dumpMipmaps = true;
+};
+
 struct Selection {
+	CaptureSettings settings;
 	std::array<std::unordered_map<std::uint64_t, unsigned>, 2> masks;
 	unsigned Options(std::uint64_t draw, std::uint64_t dispatch) const;
 };
 
-void Reset(std::uint64_t session);
+void Reset(std::uint64_t session, CaptureSettings settings = {});
 void EndCapture();
 Selection Snapshot();
 

@@ -1,7 +1,7 @@
 ﻿// DX12CaptureLedger: capture-session ledger event storage.
 // Split from DX12BindingTracking.cpp; implementation unit for its module.
 #include "DX12Core.h"
-#include "../Core/CommandState/DX12AnalysisOptions.h"
+#include "../Config/DX12HuntingHotkeys.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
 #include "DX12Runtime.h"
@@ -30,6 +30,7 @@ std::vector<OutputBindingEvent> DX12CaptureLedger::OutputEvents;
 
 void DX12CaptureLedger::BeginCapture(UINT64 present)
 {
+	const auto settings = DX12HuntingHotkeys::Instance().FrameCaptureSettings();
 	AcquireSRWLockExclusive(&Lock);
 	DX12CaptureLedger::ReleaseEventsLocked();
 	Events.clear();
@@ -46,7 +47,7 @@ void DX12CaptureLedger::BeginCapture(UINT64 present)
 	CaptureSessionId.store(captureSessionId, std::memory_order_relaxed);
 	// Publish last: a lock-free reader that observes a non-zero
 	// ActiveSessionId must see the fully-initialized session above.
-	DX12AnalysisOptions::Reset(captureSessionId);
+	DX12AnalysisOptions::Reset(captureSessionId, settings);
 	ActiveSessionId.store(captureSessionId, std::memory_order_release);
 	const UINT64 epoch = LedgerEpoch;
 	ReleaseSRWLockExclusive(&Lock);

@@ -304,9 +304,11 @@ def run_analysis_options(client, target, work):
     until(lambda: client.tool("command_lists", pid=pid), lambda page: any(
         row["name"].lower() == "commandlistanalysisready" for row in page["items"]))
 
-    def capture(rules, formats=None, dump_mips=None, verify_mips=False):
+    def capture(rules, formats=None, dump_mips=None, verify_mips=False, global_options=None):
         formats = formats or {}
         config = base if dump_mips is None else base.replace("[Hunting]", f"[Hunting]\ndump_mips={dump_mips}")
+        if global_options is not None:
+            config = config.replace("[Hunting]", f"[Hunting]\nanalyse_options={global_options}")
         cfg.write_text(config + rules, encoding="utf-8")
         client.tool("reload", pid=pid)
         # Wait for the reload to take effect. Capture directory names have one-second resolution.
@@ -421,6 +423,20 @@ def run_analysis_options(client, target, work):
     ps = int(calls["call.draw"]["ps"], 16)
     shader = f"\n[ShaderOverrideAnalysisCompute]\nhash={cs:016x}\n"
     graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
+    _, compute, graphics, ia = capture("", global_options="dump_depth unknown_global_capture\nanalyse_options=dump_rt")
+    require(not compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    log = work / "d3d12_log.txt"
+    if log.is_file():
+        require("[Hunting] unsupported analyse_options token: unknown_global_capture" in log.read_text(encoding="utf-8", errors="replace"),
+                "global capture option diagnostic")
+    _, compute, graphics, ia = capture(shader + "analyse_options=dump_cb_txt\n", {"CBV": "txt"},
+        global_options="dump_depth")
+    require(compute == {"CBV"} and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    _, compute, graphics, ia = capture(shader + "pre analyse_options=dump_tex_dds\npost analyse_options=persist dump_ib buf\n",
+        {"SRV": "buf", "IB": "buf"}, global_options="dump_depth", verify_mips=True)
+    require(compute == {"SRV"} and not graphics and ia == {"IB"}, (compute, graphics, ia))
+    _, compute, graphics, ia = capture("", global_options="dds")
+    require(not compute and not graphics and not ia, (compute, graphics, ia))
     # DX11's legacy DDS selectors include binary buffers for the chosen bindings.
     _, compute, graphics, ia = capture(shader + "analyse_options=DuMp_TeX_DdS\n" +
         graphics_shader + "analyse_options=dump_depth_dds\n", {"SRV": "buf"}, verify_mips=True)
@@ -489,7 +505,7 @@ def run_analysis_options(client, target, work):
     (work / "analysis-mixed-depth").touch()
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
-    print("PASS DX12 analysis options in fourteen WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
+    print("PASS DX12 analysis options in eighteen WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
 
 
 def run(client, target, work):
