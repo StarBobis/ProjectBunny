@@ -777,6 +777,14 @@ def run(client, target, work):
         words = tuple(start + i * step for i in range(4))
         check_dispatch(srv_rules + override + "\ndispatch=1,1,1\n" + sections, struct.pack("<4I", *words) * 3, 1234)
     check_srv(335, 3)
+    # The 16x8 game gradient plus its DX11-style texture description hashes to c1d31cff.
+    (work / "rewrite-game-texture").touch()
+    for shade in (153, 204):
+        filename = f"replacement-{shade}.dds"
+        texture_fixture(filename, shade)
+        check_srv(80 + shade, 3, sections="[TextureOverrideGameImage]\nhash=c1d31cff\nthis=ResourceGameImage\n"
+                                          f"[ResourceGameImage]\nfilename={filename}\n")
+    (work / "rewrite-game-texture").unlink()
     check_srv(315, 2, "cs-t3=null")
     (work / "srv-input.buf").write_bytes(struct.pack("<4I", 90, 91, 92, 93))
     check_srv(405, 3, "cs-t3=ResourceSrvInput",

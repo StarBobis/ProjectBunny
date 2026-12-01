@@ -310,10 +310,10 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(ID3D12Devic
 }
 
 static UINT64 StaticReplacementDescriptorValueId(
-	UINT64 logicalValueId, UINT64 replacementGeneration)
+	UINT64 logicalValueId, UINT64 physicalIdentity)
 {
 	UINT64 value = logicalValueId ^ 0x9e3779b97f4a7c15ull;
-	value ^= replacementGeneration + 0x517cc1b727220a95ull + (value << 6) +
+	value ^= physicalIdentity + 0x517cc1b727220a95ull + (value << 6) +
 		(value >> 2);
 	value ^= value >> 30;
 	value *= 0xbf58476d1ce4e5b9ull;
@@ -334,38 +334,22 @@ bool DX12ResourceTrackerHookRuntime::TryWriteStaticShaderResourceView(ID3D12Devi
 		return false;
 
 	auto record = DescribeCreatedSrv(device, resource, desc, destDescriptor);
-	D3D12_CPU_DESCRIPTOR_HANDLE replacementSrv = {};
-	UINT64 replacementGeneration = 0;
-	if (!DX12ResolveStaticTextureReplacementSrv(
-			device, textureHash, &record, &replacementSrv, nullptr,
-			&replacementGeneration) ||
-		!replacementSrv.ptr || replacementSrv.ptr == destDescriptor.ptr ||
-		!replacementGeneration)
+	record.staticReplacement = DX12ResolveStaticTextureReplacementSrv(device, textureHash, record);
+	if (!record.staticReplacement)
 		return false;
-
-	auto originalSimple = DX12ResourceTrackerHookRegistry::GetDeviceOriginal<
-		DX12ResourceTrackerHookSignatures::CopyDescriptorsSimple>(
-		device, DX12ResourceTrackerHookSlotTypes::ID3D12Device::CopyDescriptorsSimple,
-		nullptr, "ID3D12Device::CopyDescriptorsSimple");
-	if (!originalSimple)
-		return false;
-	WriteReadableView(destDescriptor, Gate::MirrorSrv, [&](auto cpu) {
-		originalSimple(device, 1, cpu, replacementSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	});
-	originalSimple(device, 1, destDescriptor, replacementSrv,
-		D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	const auto &physical = *record.staticReplacement;
+	const auto write = [&](D3D12_CPU_DESCRIPTOR_HANDLE cpu) {
+		device->CopyDescriptorsSimple(1, cpu, physical.cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	};
+	WriteReadableView(destDescriptor, Gate::MirrorSrv, write);
+	write(destDescriptor);
 	DX12_LOG("DX12StaticTextureReplacement",
-		"stage=applied,resource=%p,hash=%08x,dest=%llu,generation=%llu",
-		record.resource, textureHash,
-		static_cast<unsigned long long>(destDescriptor.ptr),
-		static_cast<unsigned long long>(replacementGeneration));
+		"stage=applied,resource=%p,hash=%08x,dest=%llu,replacement=%p",
+		record.resource, textureHash, static_cast<unsigned long long>(destDescriptor.ptr), physical.resource.Get());
 
-	// Keep the original resource in shadow state, but publish that its physical
-	// descriptor bytes already match this static-rule generation. Future copies
-	// can then propagate both states without resolving the texture again.
-	record.staticReplacementGeneration = replacementGeneration;
-	record.valueId = StaticReplacementDescriptorValueId(
-		record.valueId, replacementGeneration);
+	// The live record retains the physical view; equal logical descriptors can
+	// still differ after F10 or a new capture of the same resource section.
+	record.valueId = StaticReplacementDescriptorValueId(record.valueId, physical.identity);
 	DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(
 		std::move(record));
 	return true;

@@ -455,17 +455,9 @@ bool DX12GetResourceCurrentState(
 // hooks; this TU (resource queries) provides the texture hash cache the
 // resolution is keyed on.
 struct DescriptorRecord;
-// Resolves the write-time replacement SRV descriptor for an original texture
-// hash. With sourceRecord the SRV is made view-compatible with the
-// descriptor the game originally wrote; otherwise the DDS default SRV is
-// used. Returns false when no unconditional static replacement exists.
-bool DX12ResolveStaticTextureReplacementSrv(
-	ID3D12Device *device,
-	uint32_t originalHash,
-	const DescriptorRecord *sourceRecord,
-	D3D12_CPU_DESCRIPTOR_HANDLE *outSrv,
-	ID3D12Resource **outResource,
-	UINT64 *outTableGeneration = nullptr);
+struct DX12StaticTextureView;
+std::shared_ptr<const DX12StaticTextureView> DX12ResolveStaticTextureReplacementSrv(
+	ID3D12Device *device, uint32_t originalHash, const DescriptorRecord &source);
 // True when every descriptor-relevant hashed texture override is an
 // unconditional static replacement; gates the draw-path descriptor skip.
 bool DX12StaticTextureReplacementAllDescriptorOverridesStatic();

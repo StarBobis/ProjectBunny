@@ -836,53 +836,22 @@ public:
 		return submitted;
 	}
 
-	static DX12LoadedResource *EnsureTextureResourceRecord(
-		const std::wstring &name)
+	// Caller holds gModLock exclusively.
+	static DX12LoadedResource *FindTextureRecordLocked(const std::wstring &name)
 	{
-		if (name.empty())
+		if (auto it = gLoadedResources.find(name); it != gLoadedResources.end())
+			return it->second.failed ? nullptr : &it->second;
+		const auto config = gModResources.find(name);
+		if (config == gModResources.end() || !ResourceConfigLooksLikeTexture(config->second))
 			return nullptr;
-		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-		std::unordered_map<std::wstring, DX12LoadedResource>::iterator loadedIt =
-			gLoadedResources.find(name);
-		if (loadedIt != gLoadedResources.end()) {
-			DX12LoadedResource *resource = loadedIt->second.failed ? nullptr : &loadedIt->second;
-			ReleaseSRWLockExclusive(&gModLock);
-			return resource;
-		}
-		Bunny::ResourceMap::iterator configIt = gModResources.find(name);
-		if (configIt == gModResources.end() ||
-		    !DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(configIt->second)) {
-			ReleaseSRWLockExclusive(&gModLock);
+		auto &record = gLoadedResources.try_emplace(name).first->second;
+		record.name = name;
+		// Empty sections are capture destinations. A later capture fills the record.
+		record.failed = config->second.filename.empty() && config->second.data.empty();
+		if (record.failed)
 			return nullptr;
-		}
-		// Empty placeholder sections ("[ResourceX]" with no filename) are
-		// capture containers in DX11: they never load bytes, they are filled
-		// by "X = ref ps-tN" at draw time (DX12DrawTextureCaptureUtils).
-		// Until a capture lands, mark them failed quietly so nothing attempts
-		// a meaningless load and the failure reason is explicit.
-		if (configIt->second.filename.empty() && configIt->second.data.empty()) {
-			DX12LoadedResource placeholder;
-			placeholder.name = name;
-			placeholder.failed = true;
-			gLoadedResources.emplace(name, placeholder);
-			ReleaseSRWLockExclusive(&gModLock);
-			DX12_LOG("DX12ResourceAliasDiag",
-				"event=capture_placeholder_unloaded name=%S (no draw-time capture yet)",
-				name.c_str());
-			return nullptr;
-		}
-		DX12LoadedResource placeholder;
-		placeholder.name = name;
-		// Resolved against the published gBaseDir. This call site holds
-		// gModLock, which is the contract for reading it; there used to be a
-		// one-line ResolveResourcePathLocked wrapper whose only purpose was to
-		// name that fact.
-		placeholder.path = ResolveResourcePath(configIt->second, gBaseDir, false);
-		std::pair<std::unordered_map<std::wstring, DX12LoadedResource>::iterator, bool> inserted =
-			gLoadedResources.emplace(name, placeholder);
-		DX12LoadedResource *resource = inserted.first->second.failed ? nullptr : &inserted.first->second;
-		ReleaseSRWLockExclusive(&gModLock);
-		return resource;
+		record.path = ResolveResourcePath(config->second, gBaseDir, false);
+		return &record;
 	}
 
 	static bool EnsureTextureSrv(
@@ -1149,6 +1118,8 @@ public:
 		return true;
 	}
 
+	static DX12LoadedResource *EnsureResidentTexture(ID3D12Device *device, const std::wstring &name, bool allowBuffer = false);
+
 	static DX12LoadedResource *EnsureLoadedDrawTextureSrv(
 		ID3D12Device *device,
 		ID3D12GraphicsCommandList *commandList,
@@ -1168,40 +1139,6 @@ public:
 			resolvedName = gResourceAliases.Resolve(resolvedName);
 		if (resolvedName.empty())
 			return nullptr;
-		DX12LoadedResource *resource =
-			EnsureLoadedResourceForPreSkin(device, resolvedName);
-		if (!resource)
-			resource = DX12DdsTextureLoadUtils::EnsureTextureResourceRecord(resolvedName);
-		if (!resource)
-			return nullptr;
-		if (!DX12DdsTextureLoadUtils::EnsureTextureSrv(device, commandList, resource))
-			return nullptr;
-		return resource;
-	}
-
-	// Device-only variant for the descriptor write-time patch path (plan step
-	// 3.1), where no command list exists. EnsureTextureSrv uploads on the
-	// private channel and only requires the device.
-	static DX12LoadedResource *EnsureLoadedDrawTextureSrvDeviceOnly(
-		ID3D12Device *device,
-		const std::wstring &name)
-	{
-		if (!device || name.empty())
-			return nullptr;
-		// Same alias throat as EnsureLoadedDrawTextureSrv: a name that was
-		// registered as an alias must resolve identically on every path.
-		std::wstring resolvedName =
-			Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(name);
-		if (gResourceAliases.HasAny())
-			resolvedName = gResourceAliases.Resolve(resolvedName);
-		if (resolvedName.empty())
-			return nullptr;
-		DX12LoadedResource *resource =
-			DX12DdsTextureLoadUtils::EnsureTextureResourceRecord(resolvedName);
-		if (!resource)
-			return nullptr;
-		if (!DX12DdsTextureLoadUtils::EnsureTextureSrv(device, nullptr, resource))
-			return nullptr;
-		return resource;
+		return EnsureResidentTexture(device, resolvedName, true);
 	}
 };

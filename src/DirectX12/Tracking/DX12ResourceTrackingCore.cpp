@@ -339,12 +339,13 @@ bool EnsureDescriptorHeapStorageLocked(DescriptorHeapRecord *record)
 	// Every access prefers the materialized vectors once they exist.
 	size_t denseCount = 0;
 	record->chunkedSlots.ForEachOccupied(
-		[record, &denseCount](uint32_t slot, const DescriptorRecord &value) {
+		[record, &denseCount](uint32_t slot, DescriptorRecord &value) {
 			if (slot >= record->slots.size())
 				return;
 			DX12DescriptorSlotArrayUtils::CopyRecordValueForSlot(
 				&record->slots[slot], value, value.cpuHandle);
 			record->occupied[slot] = 1;
+			value.staticReplacement.reset();
 			++denseCount;
 		});
 	DX12DescriptorSlotArrayUtils::SetLiveSlots(
@@ -380,7 +381,10 @@ static void AppendDescriptorHistoryLocked(DescriptorHeapRecord *heap, UINT slot,
 	// Hunting needs RenderDoc-like event granularity: later descriptor heap
 	// reuse must not rewrite what an earlier dispatch saw.
 	++gDescriptorEpoch;
-	heap->slotHistory[slot].push_back(CloneDescriptorRecord(record));
+	auto historical = CloneDescriptorRecord(record);
+	// Historical queries use the logical resource and view, never the DDS.
+	historical.staticReplacement.reset();
+	heap->slotHistory[slot].push_back(std::move(historical));
 	heap->slotHistoryEpochs[slot].push_back(gDescriptorEpoch);
 }
 

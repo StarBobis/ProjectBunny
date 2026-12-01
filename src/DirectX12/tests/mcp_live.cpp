@@ -209,7 +209,7 @@ int main()
 	unsigned recreated = 0;
 
 	const auto volatileRange = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
-	D3D12_DESCRIPTOR_RANGE1 ranges[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, volatileRange, 0},
+	D3D12_DESCRIPTOR_RANGE1 ranges[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 0},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, volatileRange, 1},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 2},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 3, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 3},
@@ -398,6 +398,7 @@ int main()
 	Require(rootArguments->Map(0, &noRead, &indirectData), "map indirect CBV arguments");
 	std::memcpy(indirectData, arguments, sizeof(arguments));
 	rootArguments->Unmap(0, nullptr);
+	bool refreshGameTexture = false;
 	bool restoreVolatileCb = false, staticCbNull = false, restoreRawSrv = false, staticSrvNull = false;
 	const bool wakeTraceTest = Requested(L"submit-wake-test");
 	const bool stageGatesTest = Requested(L"stage-gates-test");
@@ -471,6 +472,10 @@ int main()
 			}
 		upload->Unmap(0, &written);
 		const bool lateSrv = Requested(L"late-game-srv"), wrongSrv = Requested(L"wrong-game-srv");
+		const bool rewrite = Requested(L"rewrite-game-texture");
+		if (rewrite || refreshGameTexture)
+			device->CreateShaderResourceView(texture.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
+		refreshGameTexture = rewrite;
 		const bool nullSrv = Requested(L"null-static-srv");
 		if (staticSrvNull != nullSrv)
 			device->CreateShaderResourceView(nullSrv ? nullptr : constants.Get(), &typed, typedCpu);

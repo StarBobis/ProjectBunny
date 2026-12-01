@@ -5360,6 +5360,72 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 	bufferView.Buffer.FirstElement = 1;
 	wrapped->CreateShaderResourceView(upload.Get(), &bufferView, secondSlot);
 	replay({119, 121, 123, 129});
+	// Seed the hash lookup for this isolated fixture. The wrapper still loads
+	// real DDS files and writes and copies the native descriptors used by WARP.
+	const auto replacementPath = iniPath.parent_path() / (iniPath.stem().wstring() + L"-replacement.dds");
+	const auto replace = [&](uint32_t pixel) {
+		WriteSinglePixelDds(replacementPath, pixel);
+		{
+			std::ofstream ini(iniPath);
+			ini << "[TextureOverrideGameImage]\nhash=c5deb001\nthis=ResourceGameImage\n"
+				"[ResourceGameImage]\nfilename=" << replacementPath.filename().string() << "\n";
+		}
+		Require(DX12ModRuntimeLoad(iniPath.c_str()), "reload a static texture replacement");
+		DX12ModRefreshRuntimeStateAfterReload();
+		Require(DX12CacheTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(texture.Get()), 0xc5deb001, &image, "audit"), "publish the fixture texture hash");
+	};
+	const D3D12_DESCRIPTOR_HEAP_DESC stagingDesc{heapDesc.Type, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+	ComPtr<ID3D12DescriptorHeap> staging;
+	Check(wrapped->CreateDescriptorHeap(&stagingDesc, IID_PPV_ARGS(&staging)));
+	const auto srcSlot = staging->GetCPUDescriptorHandleForHeapStart();
+	textureView.Texture2DArray = {0, 1, 0, 1};
+	replace(0xff0000ff);
+	wrapped->CreateShaderResourceView(texture.Get(), &textureView, srcSlot);
+	const D3D12_CPU_DESCRIPTOR_HANDLE savedRed{srcSlot.ptr + stride};
+	wrapped->CopyDescriptors(1, &savedRed, nullptr, 1, &srcSlot, nullptr, heapDesc.Type);
+	wrapped->CopyDescriptorsSimple(1, textureSlot, savedRed, heapDesc.Type);
+	D3D12_SHADER_RESOURCE_VIEW_DESC flat{};
+	flat.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	flat.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	flat.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	flat.Texture2D.MipLevels = 1;
+	auto sameFlat = flat;
+	memset(reinterpret_cast<char *>(&sameFlat.Texture2D) + sizeof(sameFlat.Texture2D), 0xa5,
+		sizeof(sameFlat) - offsetof(D3D12_SHADER_RESOURCE_VIEW_DESC, Texture2D) - sizeof(sameFlat.Texture2D));
+	Require(DX12DrawTextureSrvViewUtils::HashSrvDesc(flat) == DX12DrawTextureSrvViewUtils::HashSrvDesc(sameFlat),
+		"unused SRV union bytes do not allocate another physical view");
+	std::weak_ptr<const DX12StaticTextureView> oldView;
+	{
+		DescriptorRecord copied;
+		Require(DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(textureSlot.ptr, heapDesc.Type, &copied) &&
+			copied.staticReplacement && copied.resource == DX12WrapperRuntimeUtils::UnwrapResource(texture.Get()),
+			"the copied game SRV retains its physical DDS and original logical identity");
+		oldView = copied.staticReplacement;
+	}
+	replace(0xffff0000);
+	wrapped->CreateShaderResourceView(nullptr, &textureView, srcSlot);
+	for (LONG frame = 0; frame <= RetiredLoadedResourcePresentDelay; ++frame)
+		DX12RuntimeState::IncrementPresentCount(DX12RuntimeState::BeginPresent());
+	RetireExpiredLoadedResources();
+	// First encounter the red view after F10 and after its loader cache retired.
+	replay({115, 117, 120, 124});
+	wrapped->CreateShaderResourceView(texture.Get(), &textureView, srcSlot);
+	wrapped->CopyDescriptorsSimple(1, textureSlot, srcSlot, heapDesc.Type);
+	wrapped->CreateShaderResourceView(nullptr, &textureView, srcSlot);
+	replay({114, 117, 121, 124});
+	wrapped->CopyDescriptors(1, &textureSlot, nullptr, 1, &savedRed, nullptr, heapDesc.Type);
+	replay({115, 117, 120, 124});
+	wrapped->CreateShaderResourceView(nullptr, &textureView, savedRed);
+	wrapped->CreateShaderResourceView(texture.Get(), &textureView, textureSlot);
+	replay({114, 117, 121, 124});
+	RetireExpiredLoadedResources();
+	Require(oldView.expired(), "release the retired DDS view after its last descriptor is overwritten");
+	textureView.Texture2DArray = {1, 1, 1, 1};
+	wrapped->CreateShaderResourceView(texture.Get(), &textureView, textureSlot);
+	// The one-slice DDS cannot provide slice 1. The original game view survives.
+	replay({119, 121, 123, 129});
+	wrapped->CreateShaderResourceView(nullptr, &textureView, textureSlot);
+	std::filesystem::remove(replacementPath);
 }
 
 void TestRecordedInlineConstants(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &path,

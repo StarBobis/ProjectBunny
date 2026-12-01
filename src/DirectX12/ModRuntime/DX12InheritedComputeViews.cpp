@@ -137,28 +137,28 @@ bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &bindi
 	if (!Shadow::ReadDescriptorFromSlot(binding.source.ptr, heapType, &record) ||
 		record.kindId != DescriptorKind::SRV_ID || record.valueId != identity.valueId)
 		return clear();
-	const auto isOutput = [&](ID3D12Resource *resource) {
-		return std::ranges::find(writes.resources, resource) != writes.resources.end();
-	};
-	// A write-time DDS replacement is tracked under the original game resource.
-	// Its physical texture may already belong to a retired configuration.
-	if (record.staticReplacementGeneration)
-		return clear();
-	if (record.resource && isOutput(record.resource))
-		return !recording && clear();
 	ComPtr<ID3D12Resource> resource;
 	auto view = record.srv;
-	if (record.resource) {
+	if (record.staticReplacement) {
+		resource = record.staticReplacement->resource;
+		view = record.staticReplacement->desc;
+	} else if (record.resource) {
+		if (std::ranges::find(writes.resources, record.resource) != writes.resources.end())
+			return !recording && clear();
 		resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.srvResourceGeneration));
 		if (!resource)
-			return clear();
-		if (binding.srv.sampleCount && resource->GetDesc().SampleDesc.Count != binding.srv.sampleCount)
 			return clear();
 		if (!record.hasDesc) {
 			const auto desc = resource->GetDesc();
 			view.ViewDimension = DefaultSrvDimension(desc);
 			view.Format = desc.Format;
 		}
+	}
+	if (resource) {
+		if (record.staticReplacement && std::ranges::find(writes.resources, resource.Get()) != writes.resources.end())
+			return !recording && clear();
+		if (binding.srv.sampleCount && resource->GetDesc().SampleDesc.Count != binding.srv.sampleCount)
+			return clear();
 		if (view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
 			writes.Overlaps(resource->GetGPUVirtualAddress(), resource->GetDesc().Width))
 			return !recording && clear();

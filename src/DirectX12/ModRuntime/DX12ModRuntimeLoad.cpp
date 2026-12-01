@@ -1761,7 +1761,6 @@ bool DX12ModRuntimeLoad(
 	// and reload generation published just above it.
 	gHasStaticTextureReplacements.store(
 		staticTextureReplacements->enabled ? 1 : 0, std::memory_order_release);
-	DX12NoteStaticTextureReplacementTablePublished();
 	gStaticIaReplacementSnapshot.store(
 		std::shared_ptr<const DX12StaticIaReplacementTable>(
 			staticIaReplacements),

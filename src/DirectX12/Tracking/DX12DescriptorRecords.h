@@ -48,6 +48,15 @@ public:
 	}
 };
 
+struct DX12StaticTextureView {
+	UINT64 identity = 0;
+	ID3D12Device *device = nullptr; // Owned by the texture and descriptor heap.
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+};
+
 struct DescriptorRecord : public DX12DescriptorViewPayload
 {
 	std::string kind;
@@ -55,7 +64,7 @@ struct DescriptorRecord : public DX12DescriptorViewPayload
 	UINT64 valueId = 0;
 	// Physical descriptor bytes may have been replaced while this record keeps
 	// the game's original logical resource for matching and diagnostics.
-	UINT64 staticReplacementGeneration = 0;
+	std::shared_ptr<const DX12StaticTextureView> staticReplacement;
 	UINT64 srvResourceGeneration = 0;
 	// Draw-time hunt/override content hash, computed once at write time
 	// (Create*View) and reused by the draw prefilter. 0 = not cached (the

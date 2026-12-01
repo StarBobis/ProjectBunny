@@ -269,7 +269,6 @@ LoadStaticTextureReplacementSnapshot()
 
 // Defined in DX12ModResources.inl (same TU); resets the resolved
 // descriptor handle cache when a new table is published.
-void DX12NoteStaticTextureReplacementTablePublished();
 
 
 class DX12VertexLimitRaiseConfig
@@ -2359,43 +2358,6 @@ bool ResourceMatchesVlrTarget(
 // replacement SRV descriptor handle and is called from the tracking TU hooks
 // through the non-static interface declared in Mods/DX12ModInterfaces.hpp.
 // ---------------------------------------------------------------------------
-
-class DX12StaticTextureReplacementResolveCacheEntry
-{
-public:
-	UINT64 tableGeneration = 0;
-	D3D12_CPU_DESCRIPTOR_HANDLE defaultSrv = {};
-	bool hasDefaultSrv = false;
-};
-
-
-// Keyed by original texture hash. Only the lookup result (descriptor handle)
-// is cached; the DX12LoadedResource owns the descriptor heap that backs it.
-inline std::unordered_map<uint32_t, DX12StaticTextureReplacementResolveCacheEntry>
-	gStaticTextureReplacementResolveCache;
-
-inline SRWLOCK gStaticTextureReplacementResolveLock = SRWLOCK_INIT;
-
-
-void DX12NoteStaticTextureReplacementTablePublished();
-
-
-// Resolves the write-time replacement for an original texture hash. When
-// sourceRecord is provided, the replacement SRV is made view-compatible with
-// the descriptor the game originally wrote (mirrors the draw-time
-// EnsureCompatibleSrv contract); otherwise the DDS default SRV is used.
-// Returns true and fills outSrv on success; outResource receives the loaded
-// mod resource when requested. This is deliberately non-static so the
-// tracking TU (DX12ResourceTracking.cpp) can call it from the
-// CreateShaderResourceView / CopyDescriptors hooks.
-bool DX12ResolveStaticTextureReplacementSrv(
-	ID3D12Device *device,
-	uint32_t originalHash,
-	const DescriptorRecord *sourceRecord,
-	D3D12_CPU_DESCRIPTOR_HANDLE *outSrv,
-	ID3D12Resource **outResource,
-	UINT64 *outTableGeneration);
-
 
 bool DX12StaticTextureReplacementAllDescriptorOverridesStatic();
 

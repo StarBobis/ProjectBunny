@@ -13,8 +13,11 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
+
+struct DX12StaticTextureView;
 
 class DX12LoadedResource
 {
@@ -29,6 +32,7 @@ public:
 	ID3D12DescriptorHeap *drawSrvHeap = nullptr;
 	std::map<UINT64, ID3D12DescriptorHeap*> drawSrvCompatibleHeaps;
 	std::map<UINT64, D3D12_CPU_DESCRIPTOR_HANDLE> drawSrvCompatibleCpus;
+	std::map<UINT64, std::shared_ptr<const DX12StaticTextureView>> staticViews;
 	bool failed = false;
 	UINT64 byteWidth = 0;
 	UINT stride = 0;
