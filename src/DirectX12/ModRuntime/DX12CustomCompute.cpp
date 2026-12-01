@@ -17,18 +17,6 @@ DX12ComputeResourceRef DX12ComputeResourceRef::Capture(const std::wstring &value
 	return {std::move(view), std::move(name)};
 }
 
-DX12ComputeResourceRef DX12ComputeResourceRef::CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const std::wstring &value,
-	ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12CustomComputeSession *session)
-{
-	auto reference = Capture(value);
-	if (type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && device) {
-		const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, reference.name, reference.texture);
-		if (result == DX12NamedTextureResult::Resolved && !reference.texture)
-			reference.name = L"null";
-	}
-	return reference;
-}
-
 class DX12RecordingBufferSnapshots
 {
 public:
@@ -1134,6 +1122,36 @@ DX12RecordingComputeBuffer *DX12FindWrittenComputeBuffer(
 	const auto key = SnapshotKey(gResourceAliases.HasAny() ? gResourceAliases.Resolve(resource) : resource);
 	const auto it = session->writtenBuffers.find(key);
 	return it == session->writtenBuffers.end() ? nullptr : it->second.get();
+}
+
+std::optional<DX12ComputeResourceRef> DX12ComputeResourceRef::CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type,
+	const std::wstring &value, ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, bool unlessNull)
+{
+	auto reference = Capture(value);
+	if (type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV || !_wcsicmp(reference.view.c_str(), L"null"))
+		return reference; // DX11 processes an explicit EMPTY before checking unless_null.
+	if (unlessNull) {
+		const auto key = SnapshotKey(reference.name);
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		if (const auto *copy = FindBufferSnapshot(RecordingSnapshots(native, false), key, session)) {
+			if (!copy->resource)
+				return {};
+			return reference;
+		}
+	}
+	const auto source = DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, reference.name, reference.texture);
+	if (source == DX12NamedTextureResult::Resolved && !reference.texture)
+		reference.name = L"null";
+	if (unlessNull && (!reference.texture || source != DX12NamedTextureResult::Resolved)) {
+		if (source != DX12NamedTextureResult::OtherResource)
+			return {};
+		const auto key = SnapshotKey(reference.name);
+		if (!(session && (session->writtenTextures.contains(key) || session->writtenBuffers.contains(key))) &&
+			!EnsureLoadedResourceForCommandList(device, reference.name))
+			return {};
+	}
+	return reference;
 }
 
 void DX12FinishRecordingComputeResources(ID3D12GraphicsCommandList *list, DX12RecordingComputeResources &recording)

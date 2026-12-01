@@ -872,8 +872,10 @@ inline std::wstring MigotoCommandListParserText::ResolveResourceReference(
 		return L"null";
 	if (trimmed.size() > 4 &&
 	    IniDocumentText::ToLower(trimmed.substr(0, 4)) == L"ref ") {
-		return L"ref " + IniDocumentText::ResolveNamespacedSectionReference(
-			IniDocumentText::Trim(trimmed.substr(4)), L"Resource", iniNamespace);
+		const auto source = IniDocumentText::Trim(trimmed.substr(4));
+		if (!_wcsicmp(source.c_str(), L"null"))
+			return L"null";
+		return L"ref " + IniDocumentText::ResolveNamespacedSectionReference(source, L"Resource", iniNamespace);
 	}
 	return IniDocumentText::ResolveNamespacedSectionReference(value, L"Resource", iniNamespace);
 }
@@ -1132,12 +1134,9 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		}
 		action->target = target;
 		action->resource = value;
-		if (target.kind == CommandListTargetKind::ShaderResource &&
-			(target.stage == CommandListShaderStage::Pixel || target.stage == CommandListShaderStage::Vertex) &&
-			MigotoCommandListParserText::HasUnlessNullSuffix(value)) {
-			action->preserveSrvOnNull = true;
-			action->resource = IniDocumentText::Trim(value.substr(0, value.size() - std::wstring_view(L" unless_null").size()));
-		}
+		if (target.kind == CommandListTargetKind::ShaderResource && (target.stage == CommandListShaderStage::Pixel ||
+			target.stage == CommandListShaderStage::Vertex || target.stage == CommandListShaderStage::Compute))
+			action->preserveSrvOnNull = MigotoCommandListParserText::StripUnlessNull(action->resource);
 		return !action->resource.empty();
 	}
 	return false;
@@ -1741,14 +1740,7 @@ inline bool MigotoTextureOverrideParserText::ParseVertexBufferKey(const std::wst
 inline std::wstring MigotoTextureOverrideParserText::ResolveResourceReference(
 	const std::wstring &value, const std::wstring &iniNamespace)
 {
-	// Same "ref " handling as the command-list variant.
-	const std::wstring trimmed = IniDocumentText::Trim(value);
-	if (trimmed.size() > 4 &&
-	    IniDocumentText::ToLower(trimmed.substr(0, 4)) == L"ref ") {
-		return L"ref " + IniDocumentText::ResolveNamespacedSectionReference(
-			IniDocumentText::Trim(trimmed.substr(4)), L"Resource", iniNamespace);
-	}
-	return IniDocumentText::ResolveNamespacedSectionReference(value, L"Resource", iniNamespace);
+	return MigotoCommandListParserText::ResolveResourceReference(value, iniNamespace);
 }
 
 inline void MigotoTextureOverrideParser::ParseSections(

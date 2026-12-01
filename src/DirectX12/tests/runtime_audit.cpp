@@ -6288,7 +6288,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"[CustomShaderTextureWrongDimension]\ncs=" << textureWrite.filename().string() <<
 			"\ncs-u0=ResourceComputeLayers\ncs-u2=ResourceComputeLayers\ndispatch=1,1,1\n"
 			"[CustomShaderTextureRead]\ncs=" << textureRead.filename().string() <<
-			"\ncs-t20=ref ResourceComputeImageAlias\ncs-t21=ResourceComputeLayers\n"
+			"\ncs-t20=ref ResourceComputeImageAlias unless_null\ncs-t21=ResourceComputeLayers unless_null\ncs-t21=ResourceMissing unless_null\n"
 			"cs-u0=ResourceTextureVertices\ndispatch=1,1,1\n"
 			"[CommandListComputeTextures]\nResourceComputeImageAlias=ref ResourceComputeImage\n"
 			"run=CustomShaderTextureWrite\nrun=CustomShaderTextureWrite\nrun=CustomShaderTextureRead\n"

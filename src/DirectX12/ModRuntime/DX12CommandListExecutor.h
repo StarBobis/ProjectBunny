@@ -781,8 +781,11 @@ public:
 			return false;
 		}
 		DX12_PROF_STAGE_SCOPE(DrawModSetDescriptorResource);
-		if (target.stage == Bunny::CommandListShaderStage::Compute)
-			RememberCustomComputeResource(target, resourceName);
+		if (target.stage == Bunny::CommandListShaderStage::Compute) {
+			observedDynamicCommandState |= preserveSrvOnNull;
+			if (!RememberCustomComputeResource(target, resourceName, preserveSrvOnNull))
+				return true;
+		}
 		const DX12TextureOverrideTargetCacheKey cacheKey = {
 			static_cast<uint32_t>(target.kind),
 			static_cast<uint32_t>(target.stage),
@@ -1518,12 +1521,16 @@ public:
 		return found != snapshot->end() && found->second.IsComputeOnly();
 	}
 
-	void RememberCustomComputeResource(const Bunny::CommandListTarget &target, const std::wstring &name)
+	bool RememberCustomComputeResource(const Bunny::CommandListTarget &target, const std::wstring &name, bool unlessNull)
 	{
+		if (!mExecuteCommands)
+			return true;
 		const auto type = DescriptorRangeTypeForTarget(target.kind);
-		if (mExecuteCommands)
-			mComputeResources.insert_or_assign({type, target.slot},
-				DX12ComputeResourceRef::CaptureSlot(type, name, mDevice, mCommandList, mComputeSession.get()));
+		auto reference = DX12ComputeResourceRef::CaptureSlot(type, name, mDevice, mCommandList, mComputeSession.get(), unlessNull);
+		if (!reference)
+			return false;
+		mComputeResources.insert_or_assign({type, target.slot}, std::move(*reference));
+		return true;
 	}
 
 	bool DispatchCustomShader(const Bunny::DX12CustomShaderElementSpec &spec, const std::array<UINT, 3> &groups,
@@ -1569,7 +1576,7 @@ public:
 				(action.kind == Bunny::CommandListActionKind::SetShaderResource ||
 				 action.kind == Bunny::CommandListActionKind::SetConstantBuffer ||
 				 action.kind == Bunny::CommandListActionKind::SetUnorderedAccessView)) {
-				RememberCustomComputeResource(action.target, action.resource);
+				RememberCustomComputeResource(action.target, action.resource, action.preserveSrvOnNull);
 			} else if (action.kind == Bunny::CommandListActionKind::ResourceAssignment) {
 				ApplyResourceAssignment(action);
 			} else if (action.kind == Bunny::CommandListActionKind::Dispatch && action.argCount == 3) {
