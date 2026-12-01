@@ -1,5 +1,9 @@
-void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &ini)
+enum class DxilCachePass { None, Write, Read };
+
+void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &ini,
+	DxilCachePass cachePass = DxilCachePass::None)
 {
+	const auto cacheDirectory = ini.parent_path() / L"cache";
 	std::string diagnostics;
 	const auto code = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
 		"RWByteAddressBuffer output : register(u0); [RootSignature(\"UAV(u0)\")] "
@@ -56,6 +60,8 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		};
 		{
 			std::ofstream file(ini);
+			if (cachePass != DxilCachePass::None)
+				file << "[Rendering]\ncache_directory=" << cacheDirectory.string() << "\ncache_shaders=1\n";
 			file << "[Constants]\nglobal $edited=0\nglobal $original=0\nglobal $changed=0\nglobal $which=0\n"
 				"[ShaderRegexAEdit]\nshader_model=cs_6_0\nfilter_index=9\n$edited=$edited+1\n[ShaderRegexAEdit.Pattern]\n"
 				<< pattern << "\n[ShaderRegexAEdit.Pattern.Replace]\n" << replacement << "\n"
@@ -107,6 +113,81 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		expect(value == expected, "SM6 dispatch wrote the expected constant into the GPU UAV");
 	};
 	constexpr auto constant = "(i32 undef, i32 )17(, i32 undef)";
+	if (cachePass != DxilCachePass::None) {
+		const auto *data = static_cast<const uint8_t *>(game->GetBufferPointer());
+		const std::span<const uint8_t> input(data, game->GetBufferSize());
+		const auto hash = DX12ModHashShaderBytecode(input.data(), input.size());
+		wchar_t filename[64];
+		swprintf_s(filename, L"%016llx-cs_dx12_regex.dat", hash);
+		const auto path = cacheDirectory / filename;
+		const auto stamp = [&] {
+			std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - std::chrono::hours(48));
+			return std::filesystem::last_write_time(path);
+		};
+		const auto valid = [&] { dispatch(constant, "${1}53${2}", 53, true); };
+		if (cachePass == DxilCachePass::Write) {
+			Require(!std::filesystem::exists(path), "first process starts with an empty cache");
+			valid();
+			Require(std::filesystem::file_size(path) > game->GetBufferSize() / 2, "persist the validated CS replacement");
+			stamp();
+			return;
+		}
+		const auto firstProcessStamp = std::filesystem::last_write_time(path);
+		Require(firstProcessStamp < std::filesystem::file_time_type::clock::now() - std::chrono::hours(24),
+			"second process sees the first process's record");
+		valid();
+		Require(std::filesystem::last_write_time(path) == firstProcessStamp, "second process reuses the signed patch");
+		dispatch(constant, "invalid LLVM IR", 17, false);
+		Require(std::filesystem::last_write_time(path) == firstProcessStamp, "invalid F10 configuration leaves the old record intact");
+		valid();
+		Require(std::filesystem::last_write_time(path) == firstProcessStamp, "restoring the original rules reuses their record");
+		std::ofstream(path, std::ios::binary | std::ios::trunc).put('x');
+		valid();
+		Require(std::filesystem::file_size(path) > game->GetBufferSize() / 2, "truncated cache is rebuilt on F10");
+
+		Bunny::IniDocument doc;
+		Require(doc.LoadFromFile(ini.c_str()), "load the exact active cache configuration");
+		const auto cache = DX12ShaderRegexCache::FromIni(doc, true, false);
+		const auto key = cache->Key(DX12DxilDisassemblerVersion(), input);
+		Require(key.has_value(), "identify the original shader, rules and actual toolchain pair");
+		std::vector<uint32_t> eligible, gameEligible;
+		for (const auto &[name, group] : gShaderRegexes) {
+			eligible.push_back(group.groupIndex);
+			if (!group.edits)
+				gameEligible.push_back(group.groupIndex);
+		}
+		DX12ShaderRegexDiskResult record;
+		Require(cache->Read(hash, "cs", *key, eligible, gameEligible, record) && !record.bytecode.empty() &&
+			!record.gameGroups.empty() && record.groups != record.gameGroups, "record retains distinct edited and game command groups");
+		for (size_t i = 0; i < key->patch.size(); ++i) {
+			auto other = *key;
+			other.patch[i][0] ^= 1;
+			cache->Store(hash, "cs", other, record.groups, record.gameGroups, record.bytecode, DX12ModGetReloadGenerationFast());
+			const auto previous = stamp();
+			valid();
+			Require(std::filesystem::last_write_time(path) != previous, "reject a checksum-valid record for a different source, rules or toolchain");
+		}
+		const auto alien = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+			"RWByteAddressBuffer output:register(u0); [RootSignature(\"UAV(u0), CBV(b2)\")] "
+			"[numthreads(2,1,1)] void main() { output.Store(0,17); }", (ini.parent_path() / L"alien.hlsl").wstring(), "cs_6_0", diagnostics);
+		Require(bool(alien), diagnostics.c_str());
+		cache->Store(hash, "cs", *key, record.groups, record.gameGroups,
+			{static_cast<const uint8_t *>(alien.data), alien.size}, DX12ModGetReloadGenerationFast());
+		const auto alienStamp = stamp();
+		valid();
+		Require(std::filesystem::last_write_time(path) != alienStamp, "even a valid signed SM6 shader with a different interface is rebuilt");
+		auto badSignature = record.bytecode;
+		badSignature[4] ^= 0x80;
+		cache->Store(hash, "cs", *key, record.groups, record.gameGroups, badSignature, DX12ModGetReloadGenerationFast());
+		const auto badStamp = stamp();
+		valid();
+		Require(std::filesystem::last_write_time(path) != badStamp, "re-signing detects a damaged nonzero digest despite a matching record checksum");
+		dispatch("different_instruction", "unused", 17, false);
+		const auto miss = stamp();
+		dispatch("different_instruction", "unused", 17, false);
+		Require(std::filesystem::last_write_time(path) == miss, "an eligible replacement that misses reuses its match-only result");
+		return;
+	}
 	dispatch("not_present", "wrong", 17, false);
 	dispatch(constant, "${1}53${2}", 53, true);
 	dispatch(constant, "${1}53${2}", 17, false, true);
@@ -117,12 +198,16 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	dispatch(constant, "${1}53${2}", 53, true);
 }
 
-void TestDxilShaderRegex(ID3D12Device *device)
+void TestDxilShaderRegex(ID3D12Device *device, DxilCachePass cachePass = DxilCachePass::None)
 {
 	ComPtr<ID3D12Device> wrapped = device;
 	void *pointer = wrapped.Detach();
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "wrap DXIL regex device");
 	wrapped.Attach(static_cast<ID3D12Device *>(pointer));
+	if (cachePass != DxilCachePass::None) {
+		TestDxilRegexReplacement(device, wrapped.Get(), std::filesystem::current_path() / L"d3dx.ini", cachePass);
+		return;
+	}
 	const auto directory = std::filesystem::current_path() /
 		(L"dxil-regex-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
 	const auto cache = directory / L"cache";

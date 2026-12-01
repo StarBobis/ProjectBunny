@@ -14,3 +14,4 @@ Microsoft::WRL::ComPtr<IDxcBlobUtf8> DX12DisassembleDxil(std::span<const uint8_t
 std::string_view DX12DxilDisassemblerVersion();
 Microsoft::WRL::ComPtr<IDxcBlob> DX12AssembleDxilReplacement(std::span<const uint8_t> original,
 	std::string_view listing, std::string &diagnostics);
+bool DX12ValidateCachedDxilReplacement(std::span<const uint8_t> original, std::span<const uint8_t> cached);
