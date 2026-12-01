@@ -1,5 +1,6 @@
 // DX12ResourceTrackerHooks: hook-runtime recording of created/copied resources and descriptors.
 // Split from DX12ResourceTracking.cpp; implementation unit for its module.
+#include "DX12SubmittedTextureLayouts.h"
 #include "DX12Core.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
@@ -1130,6 +1131,9 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedResourceWithLayout(
 	const PlacedResourceInfo *placedInfo,
 	D3D12_BARRIER_LAYOUT initialLayout)
 {
+	if (SUCCEEDED(hr) && resource && *resource && desc)
+		DX12SubmittedTextureLayouts::Created(static_cast<IUnknown *>(*resource), *desc, initialLayout,
+			heapProperties != nullptr && placedInfo == nullptr);
 	RecordCreatedResource(hr, resource, desc, heapProperties, placedInfo,
 		DX12ResourceStateTracker::FromBarrierLayout(initialLayout));
 }

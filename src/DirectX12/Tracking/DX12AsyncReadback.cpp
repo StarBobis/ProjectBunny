@@ -1,5 +1,6 @@
 // Copies are recorded in the producer list. A recording owns its readback
 // pages until Reset/Release AND the last GPU submission/CPU reader retire.
+#include "DX12SubmittedTextureLayouts.h"
 #include "Runtime/DX12Mcp.h"
 #include "Runtime/DX12McpReadback.h"
 #include "Runtime/DX12SubmitWakeTrace.h"
@@ -649,12 +650,19 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 	void (STDMETHODCALLTYPE *execute)(ID3D12CommandQueue*, UINT, ID3D12CommandList *const *))
 {
 	const auto submit = [&] {
+		std::optional<DX12SubmittedTextureLayouts::SubmissionScope> submission;
+		if (DX12SubmittedTextureLayouts::NeedsSubmission(queue)) {
+			submission.emplace();
+			submission->BeforeSubmit(queue);
+		}
 		const auto ticket = DX12SubmitWakeTrace::Begin();
 		if (DX12GpuTimeline::Active.load(std::memory_order_relaxed) ||
 				DX12GpuTimeline::TaggedLists.load(std::memory_order_relaxed))
 			DX12GpuTimeline::Execute(queue, count, lists, execute);
 		else
 			execute(queue, count, lists);
+		if (submission)
+			submission->Submitted(queue, count, lists);
 		DX12SubmitWakeTrace::End(ticket, DX12SubmitWakeTrace::Operation::Submit, queue, 0, nullptr, count);
 	};
 	DX12RefreshLiveComputeViews(count, lists);

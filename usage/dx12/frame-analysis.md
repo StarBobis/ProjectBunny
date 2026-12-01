@@ -34,7 +34,7 @@ post analyse_options = persist dump_vb
 
 图形绘制可以直接在 pre 使用 `analyse_options`。要在图形 post 中筛选，使用已有的 `post = CommandList...` 链接，并在目标列表中写筛选命令。post 对当前绘制生效。计算派发支持示例中的内联 `pre` 和 `post` 写法。
 
-使用传统 ResourceBarrier 的深度目标按抓帧结束时的物理资源状态读回。增强屏障的布局跟踪仍待补齐。若只观察到部分子资源的转换，无法确认整张纹理的状态，绑定记录会标记 `unknown_depth_resource_state`。标记会保留对应的绘制和 DSV 信息。
+使用传统 ResourceBarrier 的深度目标按抓帧结束时的物理资源状态读回。若只观察到部分子资源的转换，无法确认整张纹理的状态，绑定记录会标记 `unknown_depth_resource_state`。标记会保留对应的绘制和 DSV 信息。
 
 ### 在命令列表中导出命名缓冲
 
@@ -65,6 +65,8 @@ dump = txt ResourceWeights
 | 实际资源文件 | 检查导出数据，不只依赖屏幕 Hash |
 
 同一资源可有多个视图，Hash 相同不等于视图、偏移和用途相同。缺少某个资源文件时检查跳过/失败记录，不当作该资源内容为空。
+
+F8 导出增强屏障纹理时，清单的 `enhanced_layout` 记录用于复制和恢复的 D3D12 布局。在只提交过一个 Direct 队列的设备上，F8 可读回默认堆上的独立、非共享纹理，包括颜色与深度目标。读回要求已知整张纹理的布局。布局只覆盖部分子资源、处于拆分屏障中，或设备有多个队列提交过命令列表时，可在 `BindResource` 行看到 `unresolved_texture_layout`，该行保留绑定信息，文件字段为空。
 
 ## 着色器
 

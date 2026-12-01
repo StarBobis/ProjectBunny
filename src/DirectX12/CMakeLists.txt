@@ -19,6 +19,8 @@ add_library(DirectX12 SHARED
     Tracking/DX12CommandListHookState.h
     Tracking/DX12CommandQueueExecution.h
     Tracking/DX12DescriptorArena.h
+    Tracking/DX12SubmittedTextureLayouts.h
+    Tracking/DX12SubmittedTextureLayouts.cpp
     Tracking/DX12FrameAnalysisTracking.h
     Tracking/DX12DescriptorHeapShard.h
     Tracking/DX12DescriptorRecords.h
@@ -314,8 +316,22 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py"
                 --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live>)
             set_tests_properties(dx12_mcp_live PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+            add_test(NAME dx12_enhanced_frame_rtv
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py"
+                --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live> --enhanced-frame-rtv-only)
+            set_tests_properties(dx12_enhanced_frame_rtv PROPERTIES RUN_SERIAL TRUE TIMEOUT 60 SKIP_RETURN_CODE 77)
         endif()
     endif()
+
+    add_executable(dx12_submitted_texture_layouts tests/submitted_texture_layouts.cpp Tracking/DX12SubmittedTextureLayouts.cpp)
+    target_compile_features(dx12_submitted_texture_layouts PRIVATE cxx_std_20)
+    target_compile_definitions(dx12_submitted_texture_layouts PRIVATE PROJECTBUNNY_DX12_AUDIT)
+    target_link_libraries(dx12_submitted_texture_layouts PRIVATE dxgi.lib d3d12.lib)
+    set_target_msvc_options(dx12_submitted_texture_layouts)
+    set_target_properties(dx12_submitted_texture_layouts PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit")
+    add_test(NAME dx12_submitted_texture_layouts COMMAND dx12_submitted_texture_layouts)
+    add_test(NAME dx12_preexisting_texture_queue COMMAND dx12_submitted_texture_layouts --preexisting-queue)
+    set_tests_properties(dx12_submitted_texture_layouts dx12_preexisting_texture_queue PROPERTIES TIMEOUT 60)
 
     add_executable(dx12_shader_model_audit tests/shader_model_bounds_audit.cpp)
     target_include_directories(dx12_shader_model_audit PRIVATE
