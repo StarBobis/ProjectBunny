@@ -18,8 +18,9 @@ enum DX12ModHotPathFlagBits : UINT32
 	DX12_MOD_HOT_CUSTOM_COMPUTE = 1u << 7,
 	DX12_MOD_HOT_DISPATCH_BINDINGS = 1u << 8,
 	DX12_MOD_HOT_TEXTURE_CAPTURE = 1u << 9,
-	DX12_MOD_HOT_PIXEL_SRV_FORMAT = 1u << 10,
-	DX12_MOD_HOT_COMPUTE_SRV_FORMAT = 1u << 11
+	DX12_MOD_HOT_STORE_CBV = 1u << 10,
+	DX12_MOD_HOT_PIXEL_SRV_FORMAT = 1u << 11,
+	DX12_MOD_HOT_COMPUTE_SRV_FORMAT = 1u << 12
 };
 UINT32 DX12ModGetHotPathFlags();
 // Owned by the draw-SRV deferred restore (DX12DrawSrvReplacementUtils.h):
@@ -73,8 +74,9 @@ public:
 	static constexpr UINT64 FLAG_CUSTOM_COMPUTE = 1ull << 13;
 	static constexpr UINT64 FLAG_DISPATCH_BINDINGS = 1ull << 14;
 	static constexpr UINT64 FLAG_TEXTURE_CAPTURE = 1ull << 15;
-	static constexpr UINT64 FLAG_PIXEL_SRV_FORMAT = 1ull << 16;
-	static constexpr UINT64 FLAG_COMPUTE_SRV_FORMAT = 1ull << 17;
+	static constexpr UINT64 FLAG_STORE_CBV = 1ull << 16;
+	static constexpr UINT64 FLAG_PIXEL_SRV_FORMAT = 1ull << 17;
+	static constexpr UINT64 FLAG_COMPUTE_SRV_FORMAT = 1ull << 18;
 	// Odd epochs mean that the stage has been observed continuously since its last activation.
 	inline static std::atomic<UINT64> srvFormatEpoch[2]{};
 
@@ -103,6 +105,7 @@ public:
 		bool customCompute = false;
 		bool dispatchBindings = false;
 		bool textureCapture = false;
+		bool storeCbv = false;
 		bool pixelSrvFormat = false, computeSrvFormat = false;
 
 		static SourceState Capture()
@@ -133,6 +136,7 @@ public:
 			state.pixelSrvFormat = (modFlags & DX12_MOD_HOT_PIXEL_SRV_FORMAT) != 0;
 			state.computeSrvFormat = (modFlags & DX12_MOD_HOT_COMPUTE_SRV_FORMAT) != 0;
 			state.textureCapture = (modFlags & DX12_MOD_HOT_TEXTURE_CAPTURE) != 0;
+			state.storeCbv = (modFlags & DX12_MOD_HOT_STORE_CBV) != 0;
 			return state;
 		}
 
@@ -175,6 +179,8 @@ public:
 				flags |= FLAG_COMPUTE_SRV_FORMAT;
 			if (textureCapture)
 				flags |= FLAG_TEXTURE_CAPTURE;
+			if (storeCbv)
+				flags |= FLAG_STORE_CBV;
 			return flags;
 		}
 
@@ -185,7 +191,7 @@ public:
 
 		bool NeedsRecordWork() const
 		{
-			return liveReadback || huntEnabled || presentReplacement || customCompute || textureCapture || NeedsModDrawWork();
+			return liveReadback || huntEnabled || presentReplacement || customCompute || textureCapture || storeCbv || NeedsModDrawWork();
 		}
 
 		bool NeedsModDrawWork() const
@@ -205,7 +211,7 @@ public:
 
 		bool NeedsGraphicsBindingState() const
 		{
-			return NeedsHeavyTracking() || shaderDescriptorTrack || customCompute || dispatchBindings || textureCapture || pixelSrvFormat ||
+			return NeedsHeavyTracking() || shaderDescriptorTrack || customCompute || dispatchBindings || textureCapture || storeCbv || pixelSrvFormat ||
 				drawSrvSlotReplacement;
 		}
 
@@ -232,7 +238,7 @@ public:
 			FLAG_DRAW_SRV_SLOT_REPLACEMENT |
 			FLAG_SHADER_DESCRIPTOR_TRACK | FLAG_PIXEL_SRV_FORMAT |
 			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS | FLAG_TEXTURE_CAPTURE |
-			FLAG_LIVE_READBACK |
+			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -245,7 +251,7 @@ public:
 		return HasAnyFlag(
 			flags,
 			FLAG_SHADER_DESCRIPTOR_TRACK | FLAG_PIXEL_SRV_FORMAT |
-			FLAG_LIVE_READBACK |
+			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -274,7 +280,7 @@ public:
 	{
 		return HasAnyFlag(
 			flags,
-			FLAG_LIVE_READBACK |
+			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
 			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS | FLAG_COMPUTE_SRV_FORMAT |
 			FLAG_PRE_SKIN_PROBE |
 			FLAG_PRE_SKIN_BINDING_TRACK |
@@ -286,7 +292,7 @@ public:
 	{
 		return HasAnyFlag(
 			flags,
-			FLAG_LIVE_READBACK |
+			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
 			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS | FLAG_COMPUTE_SRV_FORMAT |
 			FLAG_PRE_SKIN_PROBE |
 			FLAG_PRE_SKIN_BINDING_TRACK |

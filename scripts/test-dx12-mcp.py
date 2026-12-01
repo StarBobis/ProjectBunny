@@ -278,6 +278,116 @@ def run_hunting_hud_only(client, target, work):
                      ensure_ascii=False))
 
 
+def run_analysis_options(client, target, work):
+    from importlib import import_module
+
+    manifest = import_module("dx12-mcp")
+    client.rpc("initialize", {"protocolVersion": "2025-11-25"})
+    pid = target.pid
+    until(lambda: client.tool("discover"), lambda reply: pid in reply["pids"] or target.poll() is not None, 55)
+    require(target.poll() is None, "WARP workload exited during startup")
+    cfg = work / "d3dx.ini"
+    base = cfg.read_text(encoding="utf-8")
+    # Startup can load the INI on a later Present and reset Hunting. Wait for
+    # the configured command to become visible before testing capture controls.
+    until(lambda: client.tool("command_lists", pid=pid), lambda page: any(
+        row["name"].lower() == "commandlistanalysisready" for row in page["items"]))
+
+    def capture(rules):
+        cfg.write_text(base + rules, encoding="utf-8")
+        client.tool("reload", pid=pid)
+        # Wait for the reload to take effect. Capture directory names have one-second resolution.
+        time.sleep(1.1)
+        if client.tool("status", pid=pid)["hunting"]:
+            require(not client.tool("hotkey", pid=pid, action="toggle_hunting")["hunting"], "reset Hunting")
+        require(client.tool("hotkey", pid=pid, action="toggle_hunting")["hunting"], "enable Hunting")
+        previous = set(work.glob("FrameAnalysis-*"))
+        client.tool("capture", pid=pid)
+
+        def completed_directory():
+            # F8 exports on the render thread. MCP status can time out while that
+            # thread is writing files, so wait for the native completion record.
+            for root in set(work.glob("FrameAnalysis-*")) - previous:
+                if (root / "log.jsonl").is_file():
+                    try:
+                        if any(row.get("func") in ("FrameAnalysisComplete", "McpCaptureCancelled")
+                               for row in manifest.read_manifest(root)):
+                            return root
+                    except PermissionError:
+                        continue
+            require(target.poll() is None, "WARP workload exited during capture")
+            return None
+
+        root = until(completed_directory, bool, 90)
+        status = until(lambda: client.tool("capture_status", pid=pid), lambda reply: reply["state"] != "pending", 15)
+        require(status["state"] == "ready" and Path(status["path"]) == root, status)
+        rows = list(manifest.read_manifest(root))
+        calls = {row["type"]: row for row in rows if row.get("type") in ("call.draw", "call.dispatch")}
+        require(set(calls) == {"call.draw", "call.dispatch"}, list(calls))
+        compute = {row["kind"] for row in rows if row.get("func") == "BindResource" and row.get("dispatch_id")}
+        graphics = {row["kind"] for row in rows if row.get("func") == "BindResource" and row.get("draw_id")}
+        ia = {row["role"]: row for row in rows if row.get("func") == "BindIA"}
+        expected = {"VB": struct.pack("<12f", -0.6, -0.6, 0, 1, 0, 0.6, 0, 1, 0.6, -0.6, 0, 1),
+                    "IB": struct.pack("<3H", 0, 1, 2)}
+        for role, row in ia.items():
+            data = manifest.artifact_file(root, row["file"]).read_bytes()
+            require(data == expected[role], (row, data[:48]))
+        for row in (row for row in rows if row.get("func") == "BindResource" and row.get("kind") == "DSV"):
+            if (work / "analysis-mixed-depth").exists():
+                require(not row["file"] and not row["state_known"] and row["note"] == "unknown_depth_resource_state", row)
+                continue
+            readonly = (work / "analysis-read-only-depth").exists()
+            data = manifest.artifact_file(root, row["file"]).read_bytes()
+            require(row["state_known"] and int(row["state"], 16) == (0x20 if readonly else 0x10), row)
+            require(data[:4] == b"DDS " and struct.unpack_from("<2I", data, 12) == (64, 64), row)
+            pixels = 148 if data[84:88] == b"DX10" else 128
+            require(struct.unpack_from("<f", data, pixels)[0] == 1 and
+                    struct.unpack_from("<f", data, pixels + (32 * 64 + 32) * 4)[0] == (1 if readonly else 0), row)
+        return calls, compute, graphics, set(ia)
+
+    calls, default_compute, default_graphics, default_ia = capture("")
+    require(default_compute == {"SRV", "UAV", "CBV"} and default_graphics == {"RTV", "DSV"}
+            and default_ia == {"VB", "IB"}, (default_compute, default_graphics, default_ia))
+    cs = int(calls["call.dispatch"]["cs"], 16)
+    ps = int(calls["call.draw"]["ps"], 16)
+    shader = f"\n[ShaderOverrideAnalysisCompute]\nhash={cs:016x}\n"
+    graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
+    # The ordinary command and explicit post select this dispatch. The next game draw uses its defaults.
+    _, compute, graphics, ia = capture(shader + "run=CommandListSelect\n[CommandListSelect]\n"
+        "if thread_group_count_y == 1\nanalyse_options=DuMp_TeX  mystery\npost analyse_options=dump_cb\nendif\n")
+    require(compute == {"SRV", "CBV"} and graphics == default_graphics and ia == default_ia, (compute, graphics, ia))
+    diagnostic_log = work / "d3d12_log.txt"
+    if diagnostic_log.is_file():
+        require("unsupported analyse_options token: mystery" in diagnostic_log.read_text(encoding="utf-8", errors="replace"),
+                "missing warning for unsupported token next to a valid selector")
+    # The post persists last even though it appears first in the INI. The one-shot still wins for this dispatch.
+    _, compute, graphics, ia = capture(shader + "post analyse_options=persist dump_vb\n"
+        "pre analyse_options=persist dump_depth\npre analyse_options=dump_rt\n")
+    require(compute == {"UAV"} and not graphics and ia == {"VB"}, (compute, graphics, ia))
+    # The capture starts with defaults again. Outside F8 the same dispatch cannot install a persistent mask.
+    inactive = shader + "if !frame_analysis\nanalyse_options=persist dump_depth\nendif\n"
+    _, compute, graphics, ia = capture(inactive + graphics_shader + "post=CommandListOutputOnly\n"
+        "[CommandListOutputOnly]\nif index_count == 3\nanalyse_options=dump_rt\nendif\n")
+    require(compute == default_compute and graphics == {"RTV"} and not ia, (compute, graphics, ia))
+    _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_ib\npost=CommandListDepth\n"
+        "[CommandListDepth]\nanalyse_options=dump_depth\n")
+    require(compute == default_compute and graphics == {"DSV"} and ia == {"IB"}, (compute, graphics, ia))
+    _, compute, graphics, ia = capture(shader + "analyse_options=invalid_only\n")
+    require(not compute and graphics == default_graphics and ia == default_ia, (compute, graphics, ia))
+    (work / "analysis-nonindexed").touch()
+    _, compute, graphics, ia = capture(graphics_shader + "if vertex_count == 3\nanalyse_options=dump_vb\nendif\n")
+    require(compute == default_compute and not graphics and ia == {"VB"}, (compute, graphics, ia))
+    (work / "analysis-nonindexed").unlink()
+    (work / "analysis-read-only-depth").touch()
+    _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
+    require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    (work / "analysis-read-only-depth").unlink()
+    (work / "analysis-mixed-depth").touch()
+    _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
+    require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    print("PASS DX12 analysis options in nine WARP captures, exact IA data and writable/read-only/mixed depth states")
+
+
 def run(client, target, work):
     init = client.rpc("initialize", {"protocolVersion": "2025-11-25"})
     require(init["serverInfo"]["name"] == "projectbunny-dx12", init)
@@ -417,9 +527,16 @@ def run(client, target, work):
     require(hash_job["dhash"] == "ffffffffffffffff" and hash_job["mip"] == 0, hash_job)
 
     call("resource_trace", frames=120, stacks=True)
+    workload_log = work / "workload.log"
+    log_offset = workload_log.stat().st_size
     call("capture", kind="VB")
     done = until(lambda: call("capture_status"), lambda value: value["state"] != "pending")
     require(done["state"] == "ready" and done["items"], done)
+    if (work / "debug-layer").exists():
+        with workload_log.open("rb") as log:
+            log.seek(log_offset)
+            mismatches = [line for line in log if b"ResourceBarrier: Before state" in line]
+        require(not mismatches, mismatches)
     row = next(item for item in done["items"] if item.get("file"))
     files = call("frame_analysis_files", limit=128)
     require(row["artifact"] in files["items"], (row, files))
@@ -502,6 +619,18 @@ def run(client, target, work):
     check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-t0=ResourceCmdInput\npost draw=from_caller")
                    + slot_resources, replacement_input, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-u0=ResourceCmdOutput") + slot_resources, bytes(48), 1234)
+    # The game consumes the clear through the original pipeline and root SRV.
+    clear_input = "\n[ResourceClearInput]\ntype=RWBuffer\nformat=R32_UINT\narray=12\n"
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", "clear=ResourceClearInput 0xfedcba98\ncs-t0=ResourceClearInput")
+                   + clear_input, encoding="utf-8")
+    call("reload")
+    (work / "dispatch-cbv-restore").touch()
+    clear_pair = work / "dispatch-cbv-restore.bin"
+    until(clear_pair.is_file, bool)
+    pair = clear_pair.read_bytes()
+    require(pair == struct.pack("<12I", *([0xfedcba98] * 12)) + expected, pair.hex())
+    clear_pair.unlink()
     masks = (3, 5, 7, 11)
     def masked_output(mask):
         return struct.pack("<12I", *(word ^ mask[i % 4] ^ 1 for i, word in enumerate(struct.unpack("<12I", expected))))
@@ -678,11 +807,11 @@ def run(client, target, work):
                    resources="[ResourceCmdGroups]\ntype=Buffer\nformat=R32_UINT\ndata=00000000030000000100000001000000\n",
                    dispatch_command="dispatchindirect=ResourceCmdGroups, 2+2")
 
-    def check_uncaptured_uav(custom_bytes, override="", resources="", capture_previous_draw=False):
+    def check_uncaptured_uav(custom_bytes, override="", resources="", capture_previous_draw=False, dispatch_command="dispatch=1,1,1"):
         # Read both the injected dispatch and the restored game dispatch without arming MCP capture.
         cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
                        .replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
-                       + "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + resources, encoding="utf-8")
+                       + f"[CustomShaderGameOutput]\ncs=game-output.hlsl\n{override}\n{dispatch_command}\n" + resources, encoding="utf-8")
         call("reload")
         if capture_previous_draw:
             wait_for_draws()
@@ -692,6 +821,25 @@ def run(client, target, work):
         pair = restored.read_bytes()
         require(pair == custom_bytes + expected, pair.hex())
         restored.unlink()
+
+    # Each indirect call reads the GPU buffer after the preceding clear through its alias.
+    (work / "game-output.hlsl").write_text(
+        "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)]"
+        "void main(){uint old;dst.InterlockedAdd(0,1,old);}", encoding="ascii")
+    clear_groups = "[ResourceClearGroups]\ntype=RWBuffer\nformat=R32G32B32A32_UINT\narray=1\n"
+    indirect_calls = ("clear=ResourceClearAlias 3 2 1 0\ndispatchindirect=ResourceClearGroups,0\n"
+                      "clear=ResourceClearAlias 2 1 1 0\ndispatchindirect=ResourceClearGroups,0")
+    for scope in ("", "compute_scope=recording\n"):
+        check_uncaptured_uav(struct.pack("<I", 8) + bytes(44), "ResourceClearAlias=ref ResourceClearGroups",
+                             clear_groups + scope + "[ResourceClearAlias]\n", dispatch_command=indirect_calls)
+
+    # The store must affect the next dispatch in this invocation, including after F10.
+    store_source = "[ResourceStoreFile]\ntype=Buffer\nformat=R32_UINT\nfilename=store-floats.buf\n"
+    for value in (3.5, 7.25):
+        (work / "store-floats.buf").write_bytes(struct.pack("<3f", 1.25, value, -17))
+        check_uncaptured_uav(struct.pack("<I", int(value)) + bytes(44),
+                             "local $groups=1\nstore=$groups, ResourceStoreFile, 1.75", store_source,
+                             dispatch_command="dispatch=$groups,1,1")
 
     # Use the same name for multiple physical textures. A slot selects its
     # texture on assignment, even when the name changes before Dispatch.
@@ -1311,10 +1459,12 @@ def run(client, target, work):
     ps_file = fixes / f"{int(draw['ps'], 16):016x}-ps.bin"
     require(ps_file.is_file() and any(fixes.glob("*-vs.bin")), shaders)
     command_rules = (base_config + "\n[Include]\nuser_config=stage-results.ini\n[Constants]\n"
-                     "global persist $by_hash=0\nglobal persist $by_ps=0\nglobal persist $by_vs=0\n"
+                     "global persist $by_hash=0\nglobal persist $by_ps=0\nglobal persist $by_vs=0\nglobal $pair=2\nglobal persist $gpu_pair_seen=0\n"
                      "global $bias=-4\n$bias=20\nglobal persist $runtime_bias=0\nglobal persist $ps_index=0\nglobal persist $vs_index=0\nglobal persist $cs_unbound=0\n"
                      f"[ShaderOverrideExact]\nhash={int(draw['ps'], 16):016x}\nfilter_index=$bias-2.25\nrun=CommandListHash\n"
-                     "[CommandListHash]\n$by_hash=37\n$runtime_bias=$bias\n$ps_index=ps\n$vs_index=vs\n$cs_unbound=cs === -0.0\n"
+                     "[CommandListHash]\npreset=FromDrawAndDispatch\n$by_hash=37\n$runtime_bias=$bias\n$ps_index=ps\n$vs_index=vs\n$cs_unbound=cs === -0.0\n"
+                     f"[ShaderOverridePresetCompute]\nhash={int(dispatch['cs'], 16):016x}\npreset=PresetFromDrawAndDispatch\n"
+                     "[PresetFromDrawAndDispatch]\nunique_triggers_required=2\n$pair=13\n[Present]\n$gpu_pair_seen=$pair\n"
                      "[ShaderRegexPixel]\nshader_model=ps_5_0\nrun=CommandListPixel\n"
                      f"[ShaderRegexPixel.Pattern]\n{literal}\n[CommandListPixel]\n$by_ps=41\n"
                      "[ShaderRegexVertex]\nshader_model=vs_5_0\nfilter_index=8.5\nrun=CommandListVertex\n"
@@ -1327,6 +1477,7 @@ def run(client, target, work):
     call("reload")
     stage_results = work / "stage-results.ini"
     masked = stage_results.read_text(encoding="utf-8-sig").splitlines()
+    require("$gpu_pair_seen = 13" in masked, f"draw and compute commands must both signal the preset: {masked}")
     require(all(line in masked for line in ("$by_hash = 37", "$by_ps = 0", "$by_vs = 0")), masked)
     require(all(line in masked for line in ("$ps_index = -6.25", "$runtime_bias = 20", "$vs_index = 0", "$cs_unbound = 1")), masked)
     # With the PS dump removed and its direct index omitted, the first
@@ -1635,6 +1786,7 @@ if __name__ == "__main__":
     parser.add_argument("--workload", required=True, type=Path)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--regex-cache-only", action="store_true")
+    modes.add_argument("--analysis-options-only", action="store_true")
     modes.add_argument("--submit-wake-only", action="store_true")
     modes.add_argument("--hunting-hud-only", action="store_true")
     parser.add_argument("--debug-layer", action="store_true")
@@ -1645,7 +1797,7 @@ if __name__ == "__main__":
     client = Client()
     with TemporaryDirectory(prefix="mcp-live-", dir=root) as directory:
         work = Path(directory)
-        workload = work / args.workload.name
+        workload = work / ("analysis_options_workload.exe" if args.analysis_options_only else args.workload.name)
         shutil.copyfile(args.dll, work / "d3d12.dll")
         shutil.copyfile(args.workload, workload)
         if args.debug_layer:
@@ -1662,7 +1814,12 @@ if __name__ == "__main__":
             "run = CommandListProbe\n[CommandListProbe]\n$probe = 7\n"
             "[Rendering]\noverride_directory=补丁 A/Shaders\ncache_shaders=1\n"
             "[ShaderRegexProbeTrigger]\nshader_model = ps_5_0\nCheckTextureOverride = ib\n", encoding="utf-8")
-        if args.hunting_hud_only:
+        if args.analysis_options_only:
+            (work / "analysis-options-bindings").touch()
+            (work / "d3dx.ini").write_text(
+                "[System]\nmcp_enabled=1\n[Hunting]\nhunting=2\n[Constants]\nglobal $analysis_ready=0\n"
+                "[CommandListAnalysisReady]\n$analysis_ready=1\n", encoding="ascii")
+        elif args.hunting_hud_only:
             (work / "hunting-hud-only-test").touch()
             (work / "submit-wake-test").touch()
             (work / "d3dx.ini").write_text(
@@ -1674,14 +1831,16 @@ if __name__ == "__main__":
         elif args.submit_wake_only:
             (work / "submit-wake-test").touch()
             (work / "d3dx.ini").write_text("[System]\nmcp_enabled = 1\n", encoding="ascii")
-        else:
+        elif not args.analysis_options_only:
             client.tool("monitor_start", target_exe=workload.name, level="debug", stall_ms=2000)
         with (work / "workload.log").open("w+", encoding="utf-8") as log:
             target = subprocess.Popen([str(workload)], cwd=work, stdout=log, stderr=log,
                                       creationflags=subprocess.CREATE_NO_WINDOW)
             try:
-                if args.hunting_hud_only or args.submit_wake_only:
-                    if args.hunting_hud_only:
+                if args.analysis_options_only or args.hunting_hud_only or args.submit_wake_only:
+                    if args.analysis_options_only:
+                        run_analysis_options(client, target, work)
+                    elif args.hunting_hud_only:
                         run_hunting_hud_only(client, target, work)
                     else:
                         run_submit_wake(client, target, work)

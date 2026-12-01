@@ -116,7 +116,7 @@ public:
 		// tens of thousands of descriptor writes per frame, so avoid feeding
 		// their duplicated fields through the Debug /Od byte-at-a-time path.
 		if (record.kindId == DescriptorKind::CBV_ID && record.hasDesc)
-			return HashConstantBufferView(record.cbv);
+			return HashConstantBufferView(record.cbv, record.viewResourceGeneration);
 		UINT64 hash = 14695981039346656037ull;
 		Append(&hash, &record.kindId, sizeof(record.kindId));
 		Append(&hash, &record.resource, sizeof(record.resource));
@@ -155,7 +155,7 @@ public:
 	}
 
 	static UINT64 HashConstantBufferView(
-		const D3D12_CONSTANT_BUFFER_VIEW_DESC &desc)
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC &desc, UINT64 identity = 0)
 	{
 		constexpr UINT alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 		constexpr UINT entries = 1 + D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16 / alignment;
@@ -173,7 +173,7 @@ public:
 			desc.BufferLocation ^ 0x4342565f49445f31ull);
 		const UINT64 size = sizeIndex < sizes.size() && desc.SizeInBytes % alignment == 0
 			? sizes[sizeIndex] : Mix(static_cast<UINT64>(desc.SizeInBytes) ^ salt);
-		return Finish(location ^ size);
+		return Finish(location ^ size ^ (identity ? Mix(identity) : 0));
 	}
 };
 

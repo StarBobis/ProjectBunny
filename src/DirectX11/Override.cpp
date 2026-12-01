@@ -518,48 +518,12 @@ void KeyOverride::UpEvent(HackerDevice *device)
 		return Deactivate(device);
 }
 
-void PresetOverride::Trigger(CommandListCommand *triggered_from)
-{
-	std::lock_guard<std::mutex> lock(trigger_state_mutex);
-	if (unique_triggers_required) {
-		triggers_this_frame.insert(triggered_from);
-		if (triggers_this_frame.size() >= unique_triggers_required)
-			triggered = true;
-	} else {
-		triggered = true;
-	}
-}
-
-void PresetOverride::Exclude()
-{
-	std::lock_guard<std::mutex> lock(trigger_state_mutex);
-	excluded = true;
-}
-
-// Called on present to update the activation status. If the preset was
-// triggered this frame it will remain active, otherwise it will deactivate.
 void PresetOverride::Update(HackerDevice *wrapper)
 {
-	bool activate = false, deactivate = false;
-
-	// Consume the complete trigger state before acting on it. Activate and
-	// Deactivate run command lists, which can trigger or exclude this same
-	// preset; those writes must land after the consumption point and belong
-	// to the next frame. Holding the lock across them would self-deadlock.
-	{
-		std::lock_guard<std::mutex> lock(trigger_state_mutex);
-		activate = !active && triggered && !excluded;
-		deactivate = active && (!triggered || excluded);
-
-		if (unique_triggers_required)
-			triggers_this_frame.clear();
-		triggered = false;
-		excluded = false;
-	}
-
-	if (activate)
+	const bool requested = Consume();
+	if (requested && !active)
 		Override::Activate(wrapper, true);
-	else if (deactivate)
+	else if (!requested && active)
 		Override::Deactivate(wrapper);
 }
 

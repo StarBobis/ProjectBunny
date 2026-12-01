@@ -7,6 +7,8 @@
 #include "IniVariableNames.h"
 #include "IniBitwise.h"
 #include "IniDrawArguments.h"
+#include "IniClearValues.h"
+#include "IniStoreIndex.h"
 #include "IaBufferElementCount.h"
 #include "IniUnaryMath.h"
 // Include before util.h (or any header that includes util.h) to get pretty
@@ -739,52 +741,21 @@ static bool ParseClearView(const wchar_t *section,
 		CommandList *post_command_list,
 		const wstring *ini_namespace)
 {
-	CustomResources::iterator res;
-	CustomShaders::iterator shader;
 	wistringstream token_stream(*val);
 	wstring token;
-	int ret, len1;
-	int idx = 0;
-	unsigned uval;
-	float fval;
+	unsigned idx = 0;
 
 	ClearViewCommand *operation = new ClearViewCommand();
 
 	while (getline(token_stream, token, L' ')) {
 		if (operation->target.type == ResourceCopyTargetType::INVALID) {
-			ret = operation->target.ParseTarget(token.c_str(), true, ini_namespace, pre_command_list->scope);
-			if (ret)
+			if (operation->target.ParseTarget(token.c_str(), true, ini_namespace, pre_command_list->scope))
 				continue;
 		}
 
-		if (idx < 4) {
-			// Try parsing value as a hex string. If this matches
-			// we know the user didn't intend to use floats. This
-			// is necessary to allow integer values that require
-			// more than 24 significant bits to be used, which
-			// would be lost if we only parsed the string as a
-			// float, e.g. 0xffffffff cannot be stored as a float
-			ret = swscanf_s(token.c_str(), L"0x%x%n", &uval, &len1);
-			if (ret != 0 && ret != EOF && len1 == token.length()) {
-				operation->uval[idx] = uval;
-				operation->fval[idx] = *(float*)&uval;
-				operation->clear_uav_uint = true;
-				idx++;
-				continue;
-			}
-
-			// On the other hand, if parsing the value as a float
-			// matches the user might have intended it to be a
-			// float or an integer. We will assume they want floats
-			// by default, but store it in both arrays in case we
-			// later determine that we need to use an integer clear.
-			ret = swscanf_s(token.c_str(), L"%f%n", &fval, &len1);
-			if (ret != 0 && ret != EOF && len1 == token.length()) {
-				operation->fval[idx] = fval;
-				operation->uval[idx] = (UINT)fval;
-				idx++;
-				continue;
-			}
+		if (idx < 4 && migoto::ReadClearValue(token, operation->fval[idx], operation->uval[idx], operation->clear_uav_uint)) {
+			++idx;
+			continue;
 		}
 		if (!wcscmp(token.c_str(), L"int")) {
 			operation->clear_uav_uint = true;
@@ -817,10 +788,7 @@ static bool ParseClearView(const wchar_t *section,
 	// allows a single value to be specified to clear all channels in RTVs
 	// and UAVs. Note that this is done after noting the DSV values because
 	// we never want to propagate the depth value to the stencil value:
-	for (idx = max(1, idx); idx < 4; idx++) {
-		operation->uval[idx] = operation->uval[idx - 1];
-		operation->fval[idx] = operation->fval[idx - 1];
-	}
+	migoto::FinishClearValues(idx, operation->fval, operation->uval);
 
 	return AddCommandToList(operation, explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
 
@@ -2631,12 +2599,10 @@ void StoreCommand::run(CommandListState* state)
 		!state->mHackerDevice || !state->mHackerContext || !state->mOrigContext1 || !state->mOrigDevice1 ||
 		state->mOrigContext1->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
 		return;
-	const double index = offset_expression->evaluate(state);
-	if (!std::isfinite(index) || index < 0 || index > UINT32_MAX)
+	const auto offset = migoto::StoreByteOffset(offset_expression->evaluate(state));
+	if (!offset)
 		return;
-	// Preserve the INI API's original unit and truncation: an absolute float
-	// index into the backing buffer, irrespective of a CB/SRV view's offset.
-	const uint64_t byte_offset = static_cast<uint64_t>(index) * sizeof(float);
+	const uint64_t byte_offset = *offset;
 	ResourceCopyTarget source = src;
 	CustomResource* custom_source = nullptr;
 	if (src.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {

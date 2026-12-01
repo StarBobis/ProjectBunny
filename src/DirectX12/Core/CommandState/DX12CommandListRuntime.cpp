@@ -424,6 +424,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->computeBufferStates.clear();
 	state->capturedTextureStates.Clear();
 	state->recordingPipelines = nullptr;
+	state->storeCbv.reset();
 	state->recordingBufferSnapshots.reset();
 	state->callerOutputs.Invalidate();
 	state->computeBufferStateGeneration = 0;
@@ -1913,6 +1914,8 @@ void DX12CommandListRuntime::SetDescriptorHeaps(
 {
 	if (!state)
 		return;
+	if (DX12StoreCbv::enabled.load(std::memory_order_relaxed))
+		DX12StoreCbv::ObserveHeap(*state, cbvSrvUavHeap);
 	const bool changed =
 		state->cbvSrvUavHeap != cbvSrvUavHeap ||
 		state->samplerHeap != samplerHeap;
@@ -2165,6 +2168,8 @@ bool DX12CommandListRuntime::RememberRootDescriptorTable(
 		firstObservation = !(observed->roots & bit);
 		observed->roots |= bit;
 	}
+	if (DX12StoreCbv::enabled.load(std::memory_order_relaxed))
+		DX12StoreCbv::Observe(*state, graphics, rootParameterIndex, baseDescriptor.ptr ? DX12StoreCbv::Table : 0);
 	RootTableState &table = graphics ?
 		state->graphicsRootTables[rootParameterIndex] :
 		state->computeRootTables[rootParameterIndex];
@@ -2254,6 +2259,8 @@ void DX12CommandListRuntime::RememberGraphicsRootDescriptor(
 		if (auto *observed = state->srvObservations[0].Observe(DX12HotPathState::srvFormatEpoch[0].load(std::memory_order_relaxed)))
 			observed->roots |= UINT64{1} << rootParameterIndex;
 	}
+	if (type == D3D12_ROOT_PARAMETER_TYPE_CBV && DX12StoreCbv::enabled.load(std::memory_order_relaxed))
+		DX12StoreCbv::Observe(*state, true, rootParameterIndex, DX12StoreCbv::UploadIdentity(address, 1));
 	RootDescriptorState &descriptor =
 		state->graphicsRootDescriptors[rootParameterIndex];
 	const bool newValid = address != 0;
@@ -2326,6 +2333,8 @@ void DX12CommandListRuntime::RememberComputeRootDescriptor(
 		if (auto *observed = state->srvObservations[1].Observe(DX12HotPathState::srvFormatEpoch[1].load(std::memory_order_relaxed)))
 			observed->roots |= UINT64{1} << rootParameterIndex;
 	}
+	if (type == D3D12_ROOT_PARAMETER_TYPE_CBV && DX12StoreCbv::enabled.load(std::memory_order_relaxed))
+		DX12StoreCbv::Observe(*state, false, rootParameterIndex, DX12StoreCbv::UploadIdentity(address, 1));
 	RootDescriptorState &descriptor =
 		state->computeRootDescriptors[rootParameterIndex];
 	const bool newValid = address != 0;

@@ -1,0 +1,15 @@
+# Isolate the on-disk record from previous runs and concurrent CTests.
+string(RANDOM LENGTH 24 ALPHABET 0123456789abcdef suffix)
+set(fixture "${CMAKE_CURRENT_BINARY_DIR}/dxil-cache-${suffix}")
+if(EXISTS "${fixture}")
+    message(FATAL_ERROR "DXIL cache fixture already exists")
+endif()
+file(MAKE_DIRECTORY "${fixture}")
+foreach(step IN ITEMS write read)
+    execute_process(COMMAND "${AUDIT}" "--dxil-patch-cache-${step}"
+        WORKING_DIRECTORY "${fixture}" RESULT_VARIABLE status)
+    if(NOT status STREQUAL "0")
+        message(FATAL_ERROR "DXIL cache ${step} failed (${status}). Fixture: ${fixture}")
+    endif()
+endforeach()
+file(REMOVE_RECURSE "${fixture}")

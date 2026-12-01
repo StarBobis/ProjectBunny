@@ -21,11 +21,15 @@ drawindexed = 300, 0, 0
 | `match_vertex_count/match_index_count/match_instance_count` | 绘制数量 |
 | `match_first_vertex/match_first_index/match_first_instance` | 绘制起点 |
 | `match_width`、`match_height` | 按绑定纹理的资源宽度、高度筛选，单位为像素 |
+| `match_depth` | 三维纹理第 0 级 mip 的深度 |
+| `match_array` | 一维或二维纹理的数组层数，普通非数组纹理取 1，立方体的每个面计为一层 |
+| `match_mips` | 一维、二维或三维纹理的完整 mip 级数，单级纹理取 1 |
+| `match_format` | 原始纹理资源的 DXGI 格式，按相等匹配 |
 | `match_priority` | 匹配优先级 |
 
 数值匹配支持比较形式。资源 Hash 匹配范围过宽时，先加 draw 条件，不用碰运气的目录排序解决。
 
-### 按纹理尺寸匹配
+### 按纹理尺寸或格式匹配
 
 在着色器段对目标槽执行 `checktextureoverride`，然后在无 `hash` 的纹理段中填写尺寸条件。以下规则匹配宽高比为 2∶1 且高度至少 256 像素的二维纹理。宽高取自原始资源，选择其他 mip 的视图也使用同一组尺寸。
 
@@ -41,13 +45,19 @@ match_height = >= 256
 this = ResourceWideImage
 ```
 
-把示例中的 shader hash、目标槽和资源名换成模组实际使用的值。可以单独匹配宽或高，也可以叠加 draw 条件。缓冲不会命中尺寸规则，一维纹理只支持宽度条件。`match_type` 可限定 `Texture1D`、`Texture2D` 或 `Texture3D`。
+把示例中的 shader hash、目标槽和资源名换成模组实际使用的值。五个尺寸字段与格式字段均可单独使用，同段中的字段和 draw 条件须同时满足。有效的纹理格式及尺寸条件均排除缓冲。一维纹理可以匹配宽、数组层数、mip 级数及格式。`match_type` 可限定 `Texture1D`、`Texture2D` 或 `Texture3D`。
 
-比较符支持 `=`、`!`、`<`、`<=`、`>` 和 `>=`，省略时取相等。右侧可写十进制整数，或写 `width`、`height`、`depth`、`array`、`res_width`、`res_height`。字段可以再乘另一个字段或整数，并除以整数，运算符与字段之间使用空格。除法取整数商。例如 `match_width = res_width / 2` 匹配主交换链半宽的纹理，主交换链首次 Present 后提供分辨率，成功调整缓冲尺寸后更新。
+例如，在二维数组纹理段中写 `match_array = 4` 和 `match_mips = 3`，可以命中四层、三级的底层资源，即使当前 SRV 只选择第 2 层的一个 mip。对三维纹理使用 `match_depth`。零级深度为 8 的纹理在当前 SRV 选择更小的 mip 时仍满足 `match_depth = 8`。字段须适用于底层资源类型；`match_depth = ! 4` 仅筛选深度不等于 4 的三维纹理，`match_array = ! 4` 则只筛选一维和二维纹理。
+
+例如，一张以 `R8G8B8A8_TYPELESS` 创建的纹理，即使用 `R8G8B8A8_UNORM_SRGB` 视图读取，仍应写 `match_format = R8G8B8A8_TYPELESS`。格式名称不分大小写，可带 `DXGI_FORMAT_` 前缀，也可写十进制枚举值，如 `match_format = 27`。`UNKNOWN` 和 `0` 均为合法的精确格式值，普通有格式纹理及缓冲都不会命中。
+
+无法识别的格式名称会产生配置警告，并按 DX11 行为忽略这一项。空的 `match_format =` 行会被跳过，单独一行不能建立匹配规则。若段中还写有 `match_width = 2`，宽度条件仍会筛选。若拼错的格式是唯一条件，这一段会命中所有可检查的默认堆纹理和缓冲。`draw_has_override` 在配置的 SRV 槽上使用相同的规则。
+
+尺寸比较符支持 `=`、`!`、`<`、`<=`、`>` 和 `>=`，省略时取相等。右侧可写十进制整数，或写 `width`、`height`、`depth`、`array`、`res_width`、`res_height`。字段可以再乘另一个字段或整数，并除以整数，运算符与字段之间使用空格。除法取整数商。例如 `match_width = res_width / 2` 匹配主交换链半宽的纹理，主交换链首次 Present 后提供分辨率，成功调整缓冲尺寸后更新。
 
 尺寸表达式的除数写成 `0` 时按 DX11 的约定用 `1` 计算。空表达式、残缺表达式、无效绘制条件、额外的未支持 `match_*` 资源条件会使整个无哈希尺寸段失效。`match_usage` 当前支持 `default`，表示普通 GPU 纹理。
 
-同一段同时写 `hash` 和尺寸时，按 `hash` 匹配。要让两类规则各自生效，请写成两个段。执行 `checktextureoverride` 时先处理精确哈希段，再按 `match_priority` 从低到高处理命中的尺寸段。精确哈希段的无条件 `this` 替换可以在创建 SRV 时生效。尺寸段在检查绑定槽时执行，允许同一纹理按绘制条件选择不同操作。
+同一段同时写 `hash` 与尺寸或格式时，按 `hash` 匹配。要让两类规则各自生效，请写成两个段。执行 `checktextureoverride` 时先处理精确哈希段，再按 `match_priority` 从低到高处理命中的资源描述段。精确哈希段的无条件 `this` 替换可以在创建 SRV 时生效。尺寸和格式段在检查绑定槽时执行，允许同一纹理按绘制条件选择不同操作。
 
 ## 替换字段
 

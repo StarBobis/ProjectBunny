@@ -103,9 +103,63 @@ run = CustomShaderPanel
 
 独立元素可以逐条改绑或清空 `vb0` 至 `vb31`。自动计数始终使用当前 VB0。优先采用资源的 `stride`，省略时按 `format` 的元素大小计算，两者均缺省时按整个缓冲区作为一个元素。VB0 缺失、数据不足一个元素或步长超过 2048 字节时，自动绘制会跳过。独立 Present 使用空输入布局。顶点着色器从 `POSITION`、`TEXCOORD` 等属性读取数据时需要游戏输入布局，相关调用链走游戏绘制入口。
 
+### Present 间接绘制
+
+在 `[Present]` 调用的独立图形 CustomShader 中，可以把绘制参数写入 Mod 的只读 `Buffer`。例如，以下文件在偏移 0 存放非索引绘制参数，在偏移 16 存放索引绘制参数。
+
+```ini
+[ResourceDrawArgs]
+type = Buffer
+filename = draw-args.buf
+
+[Present]
+run = CustomShaderPanel
+
+[CustomShaderPanel]
+vs = panel-vs.hlsl
+ps = panel-ps.hlsl
+drawinstancedindirect = ResourceDrawArgs, 0
+ib = ResourcePanelIndices
+drawindexedinstancedindirect = ResourceDrawArgs, 16
+```
+
+| 命令 | 按文件顺序排列的 32 位小端整数 |
+| --- | --- |
+| `drawinstancedindirect`（16 字节） | 每实例顶点数、实例数、首顶点、首实例 |
+| `drawindexedinstancedindirect`（20 字节） | 每实例索引数、实例数、首索引、有符号基顶点、首实例 |
+
+字节偏移可用变量或表达式，须为 4 的非负整数倍，并留足一整条记录。索引绘制还需要当前 `ib` 覆盖指定的首索引和索引数。计数或实例数为零时，此次绘制不产生图元。
+
+参数可来自 `filename`、内联 `data` 或指向它们的 `ref` 别名。当前实现会跳过空别名、无效的参数窗口、越界索引范围、已作为 GPU 输出的缓冲和 `compute_scope=recording` 资源。F10 重载后，新绘制使用新配置，先前已提交的绘制继续使用提交时的参数。
+
 三种 `auto` 写法适用于普通替换命令列表。数量按实际绑定的视图计算，游戏绑定和 Mod 替换绑定都可用。未绑定、步长为零、索引格式不支持或数据不足一个元素时，跳过该次绘制。旧版 DX12 的 `drawindexed = auto` 会继承调用者的实例范围，依赖这一行为的 Mod 请改用 `drawindexedinstanced = auto`。
 
 完整图形文件结构见[常用写法](./recipes)。
+
+### GPU 写入的绘制参数
+
+游戏绘制替换可以接续同一次调用中的独立计算着色器。下面的 CS 使用 `RWBuffer<uint>` 写出四个 32 位无符号整数，依次是每实例顶点数、实例数、首顶点、首实例。写入和绘制在同一张 DIRECT 命令列表中执行。
+
+```ini
+[ResourceDrawArgs]
+type = RWBuffer
+format = R32_UINT
+array = 4
+compute_scope = recording
+
+[CustomShaderWriteArgs]
+cs = write-args.hlsl
+cs-u0 = ResourceDrawArgs
+dispatch = 1, 1, 1
+
+[CommandListDrawFromGPU]
+run = CustomShaderWriteArgs
+drawinstancedindirect = ResourceDrawArgs, 0
+```
+
+在目标绘制的覆盖中调用 `run = CommandListDrawFromGPU`。要替代原绘制可同时设置 `handling = skip`。运行到每条间接绘制时会复制当前 16 字节参数。随后再次写入同一缓冲时，已记录的绘制继续使用先前的副本。使用别名或字节偏移表达式时，偏移须按 4 字节对齐，并且资源必须覆盖全部参数。
+
+每次调用需要先由独立 CS 的直接 `dispatch` 写满该记录。未提交的其他命令列表、前一次游戏调用、线程组数来自 GPU 的间接派发、可被提交时采样器或 UAV 计数器检查取消的派发，都不能为此路径提供参数。重新录制的游戏命令列表使用新配置。已关闭的命令列表重播时继续运行原来的生产者和绘制。`drawindexedinstancedindirect` 目前仅支持前述 Present 只读参数路径。
 
 ## 计算着色器的临时纹理
 

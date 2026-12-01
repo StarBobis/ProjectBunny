@@ -66,6 +66,7 @@ public:
 	UINT64 bindingQuerySerial = 0;
 	ID3D12DescriptorHeap *cbvSrvUavHeap = nullptr;
 	UINT64 cbvSrvUavHeapVersion = 0;
+	UINT64 heapLifetimeSerial = 0;
 	std::vector<DX12CurrentComputeUavBinding> bindings;
 };
 

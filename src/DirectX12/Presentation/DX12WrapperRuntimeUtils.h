@@ -14,6 +14,28 @@
 class DX12WrapperRuntimeUtils
 {
 public:
+	// DX11 consumes presets after input callbacks but before [Present] pre.
+	// Configurations without presets retain the existing input sampling point.
+	static bool RunPresentPre(IDXGISwapChain *swapChain, DX12PresentCall &call,
+		std::optional<DX12FrameInput> &input, bool &keysProcessed)
+	{
+		keysProcessed = DX12ModHasPresets();
+		// A mixed [Present] has already run its caller on a game draw. Sample
+		// its signals together with the elements that actually reach the queue.
+		call.settlePresetsAfterOverlay = keysProcessed && DX12ModHasDrawTriggeredPresentPresets();
+		if (keysProcessed) {
+			input = DXGIHookRuntime::ConsumeUiActionsForFrame();
+			if (call.settlePresetsAfterOverlay)
+				DX12ModCaptureFrameKeyboard(input);
+			else
+				DX12ModProcessIdleFrameKeys(swapChain, input);
+		}
+		const bool composed = DX12ModRunPresentPhase(swapChain, call, false);
+		if (!keysProcessed)
+			input = DXGIHookRuntime::ConsumeUiActionsForFrame();
+		return composed;
+	}
+
 	static IUnknown *UnwrapD3D12Child(IUnknown *object)
 	{
 		return DX12Wrapper::Unwrap(object);
@@ -526,8 +548,9 @@ public:
 		// Load even on the skipAll path, before sampling keys under the new input policy.
 		DX12Runtime::PreparePresent();
 		DX12PresentCall presentCall;
-		const bool composed = DX12ModRunPresentPhase(swapChain, presentCall, false);
-		const auto input = DXGIHookRuntime::ConsumeUiActionsForFrame();
+		std::optional<DX12FrameInput> input;
+		bool keysProcessed;
+		const bool composed = RunPresentPre(swapChain, presentCall, input, keysProcessed);
 
 		static volatile LONG firstPresentLog = 0;
 		if (InterlockedCompareExchange(&firstPresentLog, 1, 0) == 0)
@@ -551,6 +574,8 @@ public:
 			DX12_DIAG_QPC_RESET(sliceBegin);
 			if (!composed && DX12NativeOverlayReady(swapChain))
 				DX12PresentOverlayCompose(swapChain);
+			if (presentCall.settlePresetsAfterOverlay)
+				DX12ModProcessIdleFrameKeys(swapChain, input);
 			DX12_PROF_ADD_US("Present.prof_hud_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_DIAG_QPC_RESET(sliceBegin);
 			DX12_PROF_PAUSE(_profile_timer);
@@ -571,7 +596,8 @@ public:
 			DX12RuntimeState::IncrementPresentCount(frameTicks);
 			DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 			if (SUCCEEDED(skipHr))
-				DX12ModProcessIdleFrameKeys(swapChain, input);
+				if (!keysProcessed)
+					DX12ModProcessIdleFrameKeys(swapChain, input);
 			DX12HotPathState::Update();
 			DX12_PROF_ADD_US("Present.post_original_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_PROF_FRAME_LEAVE("PresentWrapper", swapChain, skipHr);
@@ -596,6 +622,8 @@ public:
 		// original Present (DX11 parity).
 		if (!composed)
 			DX12PresentOverlayCompose(swapChain);
+		if (presentCall.settlePresetsAfterOverlay)
+			DX12ModProcessIdleFrameKeys(swapChain, input);
 		DX12_PROF_ADD_US("Present.overlay_text", DX12_DIAG_ELAPSED_US(sliceBegin));
 				DX12_DIAG_QPC(presentBegin);
 		DX12_PROF_PAUSE(_profile_timer);
@@ -628,7 +656,7 @@ public:
 		DX12_PROF_ADD_US("Present.post_original_runtime", DX12_DIAG_ELAPSED_US(sliceBegin));
 
 				DX12_DIAG_QPC_RESET(sliceBegin);
-		DX12ModBeginFrame(swapChain, input);
+		DX12ModBeginFrame(swapChain, input, keysProcessed);
 		DX12ModRunPresentPhase(swapChain, presentCall, true);
 		DX12_PROF_ADD_US("Present.mod_begin_frame", DX12_DIAG_ELAPSED_US(sliceBegin));
 
@@ -677,8 +705,9 @@ public:
 		// Load even on the skipAll path, before sampling keys under the new input policy.
 		DX12Runtime::PreparePresent();
 		DX12PresentCall presentCall;
-		const bool composed = DX12ModRunPresentPhase(swapChain, presentCall, false);
-		const auto input = DXGIHookRuntime::ConsumeUiActionsForFrame();
+		std::optional<DX12FrameInput> input;
+		bool keysProcessed;
+		const bool composed = RunPresentPre(swapChain, presentCall, input, keysProcessed);
 
 		static volatile LONG firstPresent1Log = 0;
 		if (InterlockedCompareExchange(&firstPresent1Log, 1, 0) == 0)
@@ -693,6 +722,8 @@ public:
 			DX12_DIAG_QPC_RESET(sliceBegin);
 			if (!composed && DX12NativeOverlayReady(swapChain))
 				DX12PresentOverlayCompose(swapChain);
+			if (presentCall.settlePresetsAfterOverlay)
+				DX12ModProcessIdleFrameKeys(swapChain, input);
 			DX12_PROF_ADD_US("Present.prof_hud_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_DIAG_QPC_RESET(sliceBegin);
 			DX12_PROF_PAUSE(_profile_timer);
@@ -713,7 +744,8 @@ public:
 			DX12RuntimeState::IncrementPresentCount(frameTicks);
 			DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 			if (SUCCEEDED(skipHr))
-				DX12ModProcessIdleFrameKeys(swapChain, input);
+				if (!keysProcessed)
+					DX12ModProcessIdleFrameKeys(swapChain, input);
 			DX12HotPathState::Update();
 			DX12_PROF_ADD_US("Present.post_original_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_PROF_FRAME_LEAVE("Present1Wrapper", swapChain, skipHr);
@@ -737,6 +769,8 @@ public:
 		// original Present (DX11 parity).
 		if (!composed)
 			DX12PresentOverlayCompose(swapChain);
+		if (presentCall.settlePresetsAfterOverlay)
+			DX12ModProcessIdleFrameKeys(swapChain, input);
 		DX12_PROF_ADD_US("Present.overlay_text", DX12_DIAG_ELAPSED_US(sliceBegin));
 				DX12_DIAG_QPC(presentBegin);
 		DX12_PROF_PAUSE(_profile_timer);
@@ -768,7 +802,7 @@ public:
 		DX12_PROF_ADD_US("Present.post_original_runtime", DX12_DIAG_ELAPSED_US(sliceBegin));
 
 				DX12_DIAG_QPC_RESET(sliceBegin);
-		DX12ModBeginFrame(swapChain, input);
+		DX12ModBeginFrame(swapChain, input, keysProcessed);
 		DX12ModRunPresentPhase(swapChain, presentCall, true);
 		DX12_PROF_ADD_US("Present.mod_begin_frame", DX12_DIAG_ELAPSED_US(sliceBegin));
 
@@ -1068,9 +1102,16 @@ public:
 			original ? original : DirectExecuteIndirect);
 		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 		if (unwrappedCommandSignature && (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE |
-			DX12HotPathState::FLAG_DISPATCH_BINDINGS | DX12HotPathState::FLAG_COMPUTE_SRV_FORMAT)))
-			if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList))
-				DX12ExecuteIndirectRuntime::ObserveComputeChanges(unwrappedCommandSignature, *state);
+			DX12HotPathState::FLAG_DISPATCH_BINDINGS | DX12HotPathState::FLAG_STORE_CBV | DX12HotPathState::FLAG_COMPUTE_SRV_FORMAT))) {
+			if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
+				// Indirect arguments may replace root descriptors. Require new explicit
+				// bindings before another Store reads game buffers.
+				state->storeCbv.reset();
+				if (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_DISPATCH_BINDINGS |
+					DX12HotPathState::FLAG_COMPUTE_SRV_FORMAT))
+					DX12ExecuteIndirectRuntime::ObserveComputeChanges(unwrappedCommandSignature, *state);
+			}
+		}
 	}
 
 	static HRESULT QueueSignal(
@@ -1148,8 +1189,10 @@ public:
 			DX12CommandListLifecycle::Reset(commandList, unwrappedInitialState);
 			if (!runtimeState)
 				runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
-			if (runtimeState)
+			if (runtimeState) {
+				runtimeState->recordingClosed = false;
 				runtimeState->recordingAllocator = unwrappedAllocator;
+			}
 			DX12CommandListStateCapture::ApplyInitialPipeline(commandList, runtimeState, unwrappedInitialState);
 		}
 		return hr;
@@ -1163,7 +1206,12 @@ public:
 		DX12_PROF_API_SCOPE(CloseCommandList);
 		if (runtimeState.recordingComputeResources)
 			DX12FinishRecordingComputeResources(commandList, *runtimeState.recordingComputeResources);
-		return original ? original(commandList) : commandList->Close();
+		const HRESULT result = original ? original(commandList) : commandList->Close();
+		if (SUCCEEDED(result)) {
+			runtimeState.recordingClosed = true;
+			runtimeState.storeCbv.reset();
+		}
+		return result;
 	}
 
 	static void SetPipelineState(

@@ -122,8 +122,9 @@ public:
 		BoundSrvFormatReader boundSrvFormat = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
+		bool (*drawHasOverride)(void *) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
-		void *pixelSrvContext = nullptr;
+		void *drawContext = nullptr;
 		const float *localIniParams = nullptr;
 		unsigned localIniParamSlots = 0;
 		bool computeDispatchSucceeded = false;
@@ -630,7 +631,7 @@ public:
 					if (!ok || mode == Mode::Validate || !context.pixelSrvProperty ||
 						!(slot >= 0 && slot < 4294967296.0f) || std::floor(slot) != slot)
 						return *property == PixelSrvProperty::ColorTargetCount ? -1.0f : 0.0f;
-					const auto value = context.pixelSrvProperty(context.pixelSrvContext, static_cast<unsigned>(slot), *property);
+					const auto value = context.pixelSrvProperty(context.drawContext, static_cast<unsigned>(slot), *property);
 					if (*property == PixelSrvProperty::ColorTargetCount && value == (std::numeric_limits<unsigned>::max)())
 						return -1.0f;
 					return static_cast<float>(value);
@@ -825,9 +826,11 @@ public:
 		}
 	};
 
-	static bool ValidKeyCondition(const std::wstring &text, std::wstring_view iniNamespace, bool &usesWindowSnapshot)
+	static bool ValidKeyCondition(const std::wstring &text, std::wstring_view iniNamespace, bool &usesWindowSnapshot,
+		GlobalVariables *declarations = nullptr)
 	{
 		ExpressionContext context;
+		context.initializing = declarations;
 		context.iniNamespace = iniNamespace;
 		context.iniEvaluation = IniEvaluation::KeyCondition;
 		ExpressionParser syntax(text, context, ExpressionParser::Mode::Validate);
@@ -936,8 +939,9 @@ public:
 		BoundSrvFormatReader boundSrvFormat = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
+		bool (*drawHasOverride)(void *) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
-		void *pixelSrvContext = nullptr;
+		void *drawContext = nullptr;
 		float *localIniParams = nullptr;
 		unsigned localIniParamSlots = 0;
 		bool computeDispatchSucceeded = false;
@@ -974,8 +978,9 @@ public:
 			context.boundSrvFormat = boundSrvFormat;
 			context.resourceDeclared = resourceDeclared;
 			context.shaderFilter = shaderFilter;
+			context.drawHasOverride = drawHasOverride;
 			context.pixelSrvProperty = pixelSrvProperty;
-			context.pixelSrvContext = pixelSrvContext;
+			context.drawContext = drawContext;
 			context.localIniParams = localIniParams;
 			context.localIniParamSlots = localIniParamSlots;
 			context.computeDispatchSucceeded = computeDispatchSucceeded;
@@ -1231,6 +1236,10 @@ public:
 				return context.shaderFilter ? context.shaderFilter(context.resourceContext, stage) : 0.0f;
 			static constexpr DrawCallParameters noCall{};
 			const auto &call = context.call ? *context.call : noCall;
+			if (normalized == L"draw_has_override")
+				return !context.drawHasOverride || call.type == DrawCall::Invalid ||
+					call.type == DrawCall::Dispatch || call.type == DrawCall::DispatchIndirect ||
+					context.drawHasOverride(context.drawContext);
 			if (normalized == L"draw_type") return static_cast<float>(call.type);
 			if (normalized == L"compute_dispatch_succeeded") return context.computeDispatchSucceeded;
 			if (normalized == L"vertex_count") return static_cast<float>(call.VertexCount);
@@ -1303,10 +1312,12 @@ public:
 		return test(VariableStore::current);
 	}
 
-	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value)
+	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value, bool requireDeclared = false)
 	{
 		auto write = [&](GlobalVariables &globals) {
 			const auto found = FindGlobal(globals, name, context.iniNamespace);
+			if (requireDeclared && found == globals.values.end())
+				return;
 			const auto &key = found == globals.values.end() ? name : found->first;
 			if (!globals.locked.empty() && globals.locked.count(key))
 				return;

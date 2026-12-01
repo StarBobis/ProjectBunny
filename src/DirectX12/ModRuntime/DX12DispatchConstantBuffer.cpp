@@ -1,4 +1,5 @@
 #include "DX12DispatchConstantBuffer.h"
+#include "Runtime/DX12IndirectCommand.h"
 #include "DX12UploadPageAllocator.h"
 #include <algorithm>
 #include <cstring>
@@ -26,22 +27,6 @@ ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device *device, UINT64 size, D3D12_HEA
 	if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&buffer))))
 		return {};
 	return buffer;
-}
-
-bool ReadUploadBytes(ID3D12Resource *source, UINT64 offset, UINT bytes, void *destination)
-{
-	const auto desc = source->GetDesc();
-	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || offset > desc.Width ||
-		bytes > desc.Width - offset || offset > SIZE_MAX - bytes)
-		return false;
-	void *src = nullptr;
-	const D3D12_RANGE range{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + bytes)};
-	if (FAILED(source->Map(0, &range, &src)))
-		return false;
-	std::memcpy(destination, static_cast<const unsigned char *>(src) + offset, bytes);
-	const D3D12_RANGE noWrite{0, 0};
-	source->Unmap(0, &noWrite);
-	return true;
 }
 
 constexpr UINT maxInlineWords = D3D12_MAX_ROOT_COST;
@@ -72,7 +57,7 @@ ComPtr<ID3D12Resource> CreatePaddedUpload(ID3D12Device *device, ID3D12Resource *
 	void *dst = nullptr;
 	if (!buffer || FAILED(buffer->Map(0, &noRead, &dst)))
 		return {};
-	if (source && !ReadUploadBytes(source, offset, bytes, dst)) {
+	if (source && !DX12ReadUploadBytes(source, offset, bytes, dst)) {
 		buffer->Unmap(0, &noRead);
 		return {};
 	}
@@ -95,6 +80,22 @@ ComPtr<ID3D12Resource> PaddedUpload(ID3D12Device *device, const std::wstring &na
 }
 }
 
+bool DX12ReadUploadBytes(ID3D12Resource *source, UINT64 offset, UINT bytes, void *destination)
+{
+	const auto desc = source->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || offset > desc.Width ||
+		bytes > desc.Width - offset || offset > SIZE_MAX - bytes)
+		return false;
+	void *src = nullptr;
+	const D3D12_RANGE range{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + bytes)};
+	if (FAILED(source->Map(0, &range, &src)))
+		return false;
+	std::memcpy(destination, static_cast<const unsigned char *>(src) + offset, bytes);
+	const D3D12_RANGE noWrite{0, 0};
+	source->Unmap(0, &noWrite);
+	return true;
+}
+
 void DX12ClearDispatchConstantBuffers()
 {
 	uploads.clear();
@@ -112,14 +113,14 @@ bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &n
 		return false;
 	if (!source.residentUpload) {
 		const auto bytes = static_cast<UINT>((std::min)(view.byteWidth, UINT64{sizeof(UINT)} * count));
-		return ReadUploadBytes(view.resource.Get(), view.resourceOffset, bytes, words);
+		return DX12ReadUploadBytes(view.resource.Get(), view.resourceOffset, bytes, words);
 	}
 	const auto key = std::make_pair(device, name);
 	auto it = inlineUploads.find(key);
 	if (it == inlineUploads.end()) {
 		InlineWords data{};
 		const auto bytes = static_cast<UINT>((std::min)(view.byteWidth, UINT64{sizeof(data)}));
-		if (!ReadUploadBytes(view.resource.Get(), view.resourceOffset, bytes, data.data()))
+		if (!DX12ReadUploadBytes(view.resource.Get(), view.resourceOffset, bytes, data.data()))
 			return false;
 		it = inlineUploads.emplace(key, data).first;
 	}
@@ -237,13 +238,46 @@ static void CopyArgumentBytes(ID3D12GraphicsCommandList *list, ID3D12Resource *d
 	}
 }
 
+bool DX12GpuDrawArgumentPage::Capture(ID3D12GraphicsCommandList *list,
+	DX12ComputeBufferSource source, UINT byteOffset, DX12IndirectCommand::Draw &draw)
+{
+	constexpr UINT bytes = sizeof(D3D12_DRAW_ARGUMENTS);
+	constexpr UINT pageSize = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+	auto &view = source.view;
+	if (!view.resource || !DX12IndirectCommand::Fits(view.byteWidth, byteOffset, bytes))
+		return false;
+	const auto desc = view.resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view.resourceOffset > desc.Width ||
+		view.byteWidth > desc.Width - view.resourceOffset)
+		return false;
+	if (!page || used == pageSize) {
+		ComPtr<ID3D12Device> device;
+		if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
+			return false;
+		auto next = CreateBuffer(device.Get(), pageSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+		if (!next)
+			return false;
+		page = std::move(next);
+		used = 0;
+	}
+	view.resourceOffset += byteOffset;
+	auto barrier = BufferTransition(page.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
+	list->ResourceBarrier(1, &barrier);
+	CopyArgumentBytes(list, page.Get(), used, source, bytes);
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	list->ResourceBarrier(1, &barrier);
+	draw.arguments = page;
+	draw.offset = used;
+	used += bytes;
+	return true;
+}
+
 bool DX12GpuDispatchArguments::Prepare(ID3D12Device *device, DX12ComputeBufferSource source, UINT byteOffset,
 	ComPtr<ID3D12Resource> &recordingScratch)
 {
 	auto &view = source.view;
 	ComPtr<ID3D12Device> owner;
-	if (!view.resource || byteOffset % sizeof(UINT) || byteOffset > view.byteWidth ||
-		dispatchBytes > view.byteWidth - byteOffset || FAILED(view.resource->GetDevice(IID_PPV_ARGS(&owner))) ||
+	if (!view.resource || !DX12IndirectCommand::Fits(view.byteWidth, byteOffset, dispatchBytes) || FAILED(view.resource->GetDevice(IID_PPV_ARGS(&owner))) ||
 		owner.Get() != device)
 		return false;
 	const auto desc = view.resource->GetDesc();

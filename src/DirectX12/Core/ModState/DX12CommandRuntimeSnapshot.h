@@ -57,12 +57,18 @@ struct DX12NamedResourcePropertyConfig {
 	}
 };
 
+struct DX12DrawOverrideGateConfig {
+	std::vector<Bunny::CommandListTarget> slots;
+	bool regionHashes = false;
+};
+
 class DX12CommandExecutionRuntimeSnapshot
 
 {
 
 public:
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits;
+	DX12DrawOverrideGateConfig drawOverrideGate;
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 	std::unordered_map<std::wstring, DX12NamedResourcePropertyConfig> resourceProperties;
 	bool anyTextureOverridePreRuntimeEffect = false;
 	bool anyTextureOverridePostRuntimeEffect = false;

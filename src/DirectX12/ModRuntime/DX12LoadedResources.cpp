@@ -1,6 +1,7 @@
 // DX12LoadedResources.cpp: mod resource upload channel, GPU resource construction and static replacement resolve.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
+#include "Runtime/DX12IndirectCommand.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
 #include "IaBufferElementCount.h"
 
@@ -424,7 +425,8 @@ bool EnsureResourceUavLocked(
 	}
 	resource->uavCpu = cpu;
 	resource->uavHeap = heap;
-	resource->uavResource = uavResource;
+	// A Present draw can concurrently check whether the immutable upload is still authoritative.
+	std::atomic_ref(resource->uavResource).store(uavResource, std::memory_order_release);
 	resource->uavByteWidth = capacity;
 	resource->uavStride = elementStride;
 	resource->uavFormat = format;
@@ -1025,7 +1027,7 @@ bool DX12ResolveStaticIaReplacement(
 }
 
 
-const Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayChannel::ResolveInputBuffer(const std::wstring &name)
+Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayChannel::ResolveInputBuffer(const std::wstring &name)
 {
 	auto [entry, inserted] = mInputBuffers.try_emplace(name);
 	auto &buffer = entry->second;
@@ -1039,30 +1041,100 @@ const Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayCh
 			[&](const auto &item) { return !_wcsicmp(item.first.c_str(), name.c_str()); });
 	if (config == gModResources.end() || config->second.recordingComputeResource || !ResourceConfigLooksLikeBuffer(config->second))
 		return buffer;
-	const auto *loaded = EnsureLoadedResourceForPreSkin(mDevice, config->first);
-	if (!loaded || !loaded->resource)
+	if (!EnsureLoadedResourceForPreSkin(mDevice, config->first))
+		return buffer;
+	UINT elementStride = 0;
+	UINT64 byteWidth = 0;
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	D3D12_INDEX_BUFFER_VIEW view{};
+	AcquireSRWLockShared(&gModLock);
+	const auto found = gLoadedResources.find(config->first);
+	if (found != gLoadedResources.end()) {
+		buffer.resource = found->second.resource;
+		elementStride = found->second.stride;
+		view = found->second.IndexView();
+		byteWidth = found->second.byteWidth;
+		format = found->second.format;
+	}
+	ReleaseSRWLockShared(&gModLock);
+	if (!buffer.resource)
 		return buffer;
 	Microsoft::WRL::ComPtr<ID3D12Device> owner;
-	if (FAILED(loaded->resource->GetDevice(IID_PPV_ARGS(&owner))))
+	if (FAILED(buffer.resource->GetDevice(IID_PPV_ARGS(&owner))))
 		return buffer;
 	// Recreate the resource on this device when the scene cache belongs to a previous primary device.
-	DX12ResidentResourceBuildResult local;
-	if (DX12Wrapper::Unwrap(owner.Get()) == DX12Wrapper::Unwrap(mDevice)) {
-		buffer.resource = loaded->resource;
-	} else {
+	if (DX12Wrapper::Unwrap(owner.Get()) != DX12Wrapper::Unwrap(mDevice)) {
+		DX12ResidentResourceBuildResult local;
 		BuildLoadedBufferResource(mDevice, config->first, config->second, gBaseDir, &local);
 		if (!local.available)
 			return buffer;
-		loaded = &local.resource;
 		buffer.resource.Attach(local.resource.resource);
+		elementStride = local.resource.stride;
+		view = local.resource.IndexView();
+		byteWidth = local.resource.byteWidth;
+		format = local.resource.format;
 	}
-	const auto view = loaded->IndexView();
-	if (config->second.format.empty() || loaded->format == DXGI_FORMAT_R16_UINT || loaded->format == DXGI_FORMAT_R32_UINT)
+	if ((!config->second.filename.empty() || !config->second.data.empty()) &&
+		!MigotoIniCommandListUtils::StartsWithI(config->second.type, L"RW")) {
+		buffer.argumentSource = config->first;
+		buffer.argumentBytes = byteWidth;
+	}
+	if (config->second.format.empty() || format == DXGI_FORMAT_R16_UINT || format == DXGI_FORMAT_R32_UINT)
 		buffer.index = view;
-	const UINT stride = migoto::BufferBindingStride(loaded->stride, loaded->format, view.SizeInBytes);
+	const auto stride = migoto::BufferBindingStride(elementStride, format, view.SizeInBytes);
 	if (stride && stride <= D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
 		buffer.vertex = {view.BufferLocation, view.SizeInBytes, stride};
 	return buffer;
+}
+
+bool Bunny::DX12PresentOverlayChannel::PrepareIndirectDraw(const std::wstring &name, UINT offset, bool indexed,
+	UINT availableIndices, bool inspectWork, IndirectDraw &draw)
+{
+	const UINT bytes = indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS);
+	auto &input = ResolveInputBuffer(name);
+	if (input.argumentSource.empty() || !DX12IndirectCommand::Fits(input.argumentBytes, offset, bytes))
+		return false;
+	// A buffer that acquired a separate GPU-writable allocation no longer has
+	// authoritative argument bytes in the Present channel's immutable upload.
+	{
+		AcquireSRWLockShared(&gModLock);
+		const auto source = gLoadedResources.find(input.argumentSource);
+		const bool usable = source != gLoadedResources.end() && source->second.resource &&
+			!source->second.primaryTextureView && !std::atomic_ref(source->second.uavResource).load(std::memory_order_acquire);
+		ReleaseSRWLockShared(&gModLock);
+		if (!usable)
+			return false;
+	}
+	const auto readArguments = [&](auto &args, UINT64 &cachedOffset) {
+		if (cachedOffset == offset)
+			return true;
+		void *data = nullptr;
+		const D3D12_RANGE read{offset, SIZE_T(offset) + sizeof(args)}, noWrite{};
+		if (FAILED(input.resource->Map(0, &read, &data)))
+			return false;
+		std::memcpy(&args, static_cast<const BYTE *>(data) + offset, sizeof(args));
+		input.resource->Unmap(0, &noWrite);
+		cachedOffset = offset;
+		return true;
+	};
+	bool hasWork = true;
+	if (indexed) {
+		auto &args = input.indexedArguments;
+		if (!readArguments(args, input.lastIndexedOffset) || args.StartIndexLocation > availableIndices ||
+			args.IndexCountPerInstance > availableIndices - args.StartIndexLocation)
+			return false;
+		hasWork = args.IndexCountPerInstance && args.InstanceCount;
+	} else if (inspectWork) {
+		// Only elements with preset commands need the non-indexed counts.
+		auto &args = input.drawArguments;
+		hasWork = readArguments(args, input.lastDrawOffset) && args.VertexCountPerInstance && args.InstanceCount;
+	}
+	auto &signature = indexed ? mIndexedDrawSignature : mDrawSignature;
+	if (!signature)
+		signature = DX12IndirectCommand::CreateSignature(mDevice, indexed ?
+			D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, bytes);
+	draw = {signature.Get(), input.resource.Get(), hasWork};
+	return draw.signature != nullptr;
 }
 
 // Rebind the full prefix touched by either draw so null bindings clear old IA slots.
@@ -1171,7 +1243,7 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 	}
 	if (resource->uavResource) {
 		RetirePreSkinResource(resource->uavResource);
-		resource->uavResource = nullptr;
+		std::atomic_ref(resource->uavResource).store(nullptr, std::memory_order_release);
 	}
 	if (resource->uavHeap) {
 		RetirePreSkinDescriptorHeap(resource->uavHeap);

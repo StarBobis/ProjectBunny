@@ -6,7 +6,7 @@
 struct DX12DispatchPrograms {
 	std::unordered_map<std::wstring, Bunny::PhasedCommandList> lists;
 	DX12CustomShaderElementMap shaders;
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits;
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 };
 
 struct DX12DispatchCommandPlan {
@@ -14,6 +14,7 @@ struct DX12DispatchCommandPlan {
 	UINT64 generation;
 	const std::wstring *direct = nullptr;
 	std::vector<const std::wstring *> regex;
+	std::optional<std::vector<const std::wstring *>> dxilPatchRegex;
 };
 
 namespace {
@@ -28,6 +29,8 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::Run:
 		return MigotoIniCommandListUtils::IsExplicitCommandListSection(action.commandList) &&
 			(!action.batchDraws || !Bunny::IsCpuCustomShader(action.commandList));
+	case Kind::StoreBufferFloat:
+	case Kind::ClearUav:
 	case Kind::ResourceAssignment:
 		return true;
 	case Kind::SetShaderResource:
@@ -41,7 +44,9 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::DrawFromCaller:
 	case Kind::HandlingSkip:
 	case Kind::HandlingAbort:
-	case Kind::ResetCustomShaderLimit:
+	case Kind::SignalPreset:
+	case Kind::AnalyseOptions:
+	case Kind::ResetPerFrameLimit:
 	case Kind::ControlFlow:
 	case Kind::VariableAssignment:
 	case Kind::LocalVariableAssignment:
@@ -162,7 +167,7 @@ const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::ws
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,
 	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings)
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings)
 {
 	std::vector<std::wstring> roots;
 	for (const auto &[hash, group] : overrides)
@@ -219,22 +224,28 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 	const auto direct = gShaderOverrides.find(shader.cs);
 	unconditionalSkip = direct != gShaderOverrides.end() && direct->second.handlingSkip;
 	if (plan.programs) {
+		const auto patch = DX12ShaderRegexPatchLocked(shader.cs);
+		if (patch && patch->source == DX12ShaderFixSource::DxilRegex)
+			plan.dxilPatchRegex.emplace();
 		if (direct != gShaderOverrides.end())
 			plan.direct = FindRoot(*plan.programs, direct->second.section);
 		for (const auto &[name, group] : gShaderRegexes) {
 			const auto *root = FindRoot(*plan.programs, group.section);
 			if (root && DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel))
 				plan.regex.push_back(root);
+			if (root && plan.dxilPatchRegex && DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel, true))
+				plan.dxilPatchRegex->push_back(root);
 		}
 	}
 	// Preserve the original constant-time skip path when it is the sole command.
-	if (plan.direct && plan.regex.empty() && unconditionalSkip) {
+	const bool hasRegex = !plan.regex.empty() || (plan.dxilPatchRegex && !plan.dxilPatchRegex->empty());
+	if (plan.direct && !hasRegex && unconditionalSkip) {
 		const auto &body = plan.programs->lists.at(*plan.direct);
 		if (body.pre.size() == 1 && body.pre.front().kind == Bunny::CommandListActionKind::HandlingSkip && body.post.empty())
 			plan.direct = nullptr;
 	}
 	ReleaseSRWLockExclusive(&gModLock);
-	if (!plan.direct && plan.regex.empty())
+	if (!plan.direct && !hasRegex)
 		return {};
 	return std::make_shared<const DX12DispatchCommandPlan>(std::move(plan));
 }
@@ -243,7 +254,9 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const DX12GameDispatch &issueGame)
 {
 	const bool linkRegex = (explicitStages & (1u << DX12ShaderFixIndex::compute)) == 0;
-	if (!plan.direct && !linkRegex) {
+	const auto &regex = (explicitStages & DX12BoundDxilRegexBit(DX12ShaderFixIndex::compute)) && plan.dxilPatchRegex ?
+		*plan.dxilPatchRegex : plan.regex;
+	if (!plan.direct && (!linkRegex || regex.empty())) {
 		issueGame(nullptr);
 		return;
 	}
@@ -306,9 +319,17 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 				callerResources.insert_or_assign(slot, std::move(*reference));
 			break;
 		}
+		case Kind::StoreBufferFloat: {
+			auto &executor = recording.Executor(vm.call);
+			DX12StoreBufferFloat(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, vm, action);
+			break;
+		}
+		case Kind::ClearUav:
+			recording.Executor(vm.call).ApplyUavClear(action, plan.generation);
+			break;
 		case Kind::ResourceAssignment:
 			if (plan.generation == DX12ModGetReloadGenerationFast())
-				recording.Executor(vm.call).ApplyResourceAssignment(action);
+				recording.Executor(vm.call).ApplyResourceAssignment(action, plan.programs->frameLimits.get());
 			break;
 		case Kind::SetShader:
 			// This path replays the caller pipeline. Never dispatch into a
@@ -365,7 +386,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			computeSucceeded = false;
 			const auto name = Bunny::IniDocumentText::ToLower(action.commandList);
 			const auto spec = plan.programs->shaders.find(name);
-			auto *limit = Bunny::FindCustomShaderFrameLimit(plan.programs->frameLimits.get(), name);
+			auto *limit = Bunny::FindCommandFrameLimit(plan.programs->frameLimits.get(), name);
 			if (spec != plan.programs->shaders.end() && (!limit || limit->Enter())) {
 				DispatchShaderCall child{spec->second};
 				if (child.spec.localComputeIniParams)
@@ -389,7 +410,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		if (plan.direct && !run(*plan.direct))
 			return;
 		if (linkRegex)
-			for (const auto *root : plan.regex)
+			for (const auto *root : regex)
 				if (!run(*root))
 					break;
 	};

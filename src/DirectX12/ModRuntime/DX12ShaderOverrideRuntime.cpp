@@ -244,6 +244,8 @@ UINT32 DX12ModGetHotPathFlags()
 	if (DX12TextureTransitions::enabled.load(std::memory_order_relaxed) &&
 		(Enabled(Gate::ModDrawMatch) || Enabled(Gate::ModPresent) || Enabled(Gate::ModCustomCompute)))
 		flags |= DX12_MOD_HOT_TEXTURE_CAPTURE;
+	if (DX12StoreCbv::enabled.load(std::memory_order_relaxed) && (Enabled(Gate::ModDrawMatch) || Enabled(Gate::ModDispatch)))
+		flags |= DX12_MOD_HOT_STORE_CBV;
 	if (gHasCustomCompute != 0 && Enabled(Gate::ModCustomCompute))
 		flags |= DX12_MOD_HOT_CUSTOM_COMPUTE;
 	// Plan step 3.2: bind-time static IA replacements keep their staleness
@@ -289,7 +291,7 @@ Bunny::ShaderOverrideConfig MakeShaderOverrideFromRegex(
 }
 
 
-static float StageFilterValueLocked(UINT64 hash, const std::string &model, bool explicitFile)
+static float StageFilterValueLocked(UINT64 hash, const std::string &model, bool explicitFile, bool boundDxilPatch)
 {
 	const auto direct = gShaderOverrides.find(hash);
 	bool matched = direct != gShaderOverrides.end();
@@ -300,7 +302,7 @@ static float StageFilterValueLocked(UINT64 hash, const std::string &model, bool 
 				!ShaderRegexHasExecutableCommands(group, !gTextureOverrides.empty()) &&
 				!(model.starts_with("cs_") && DX12DispatchRegexHasCommandsLocked(group.section)))
 				continue;
-			if (!DX12ShaderRegexMatchedLocked(group, hash, model))
+			if (!DX12ShaderRegexMatchedLocked(group, hash, model, boundDxilPatch))
 				continue;
 			matched = true;
 			migoto::LinkShaderFilterIndex(index, group.filterIndex);
@@ -344,7 +346,8 @@ float DX12ReadBoundShaderFilter(ID3D12GraphicsCommandList *commandList, size_t s
 	DX12PsoShaderInfo info;
 	if (DX12GetPipelineStateShaderInfo(pipeline, &info)) {
 		const auto set = [&](size_t i, UINT64 hash, const std::string &model) {
-			entry.values[i] = StageFilterValueLocked(hash, model, (explicitStages & (1u << i)) != 0);
+			entry.values[i] = StageFilterValueLocked(hash, model, (explicitStages & (1u << i)) != 0,
+				(explicitStages & DX12BoundDxilRegexBit(i)) != 0);
 		};
 		info.VisitGraphicsStages([&](migoto::GraphicsShaderStage shader, const char *, UINT64 hash, const std::string &model) {
 			set(static_cast<size_t>(shader), hash, model);
@@ -360,14 +363,14 @@ void AppendShaderRegexForShaderLocked(
 	uint64_t hash,
 	const std::string &shaderModel,
 	std::vector<Bunny::ShaderOverrideConfig> *regexConfigs,
-	std::unordered_set<std::wstring> *seen)
+	std::unordered_set<std::wstring> *seen, bool boundDxilPatch)
 {
 	if (!hash || shaderModel.empty() || !regexConfigs || !seen)
 		return;
 
 	for (const auto &item : gShaderRegexes) {
 		const Bunny::ShaderRegexConfig &regex = item.second;
-		if (!DX12ShaderRegexMatchedLocked(regex, hash, shaderModel))
+		if (!DX12ShaderRegexMatchedLocked(regex, hash, shaderModel, boundDxilPatch))
 			continue;
 		if (!seen->insert(regex.section).second)
 			continue;
@@ -1140,7 +1143,8 @@ static void BuildGraphicsOverrideMatchLocked(const DX12PsoShaderInfo &info, unsi
 	info.VisitGraphicsStages([&](migoto::GraphicsShaderStage stage, const char *, UINT64 hash, const std::string &model) {
 		AppendShaderOverrideForHashLocked(hash, &matchCache.drawConfigs, &seen);
 		if (!(explicitStages & (1u << static_cast<unsigned>(stage))))
-			AppendShaderRegexForShaderLocked(hash, model, &matchCache.regexDrawConfigs, &regexSeen);
+			AppendShaderRegexForShaderLocked(hash, model, &matchCache.regexDrawConfigs, &regexSeen,
+				(explicitStages & DX12BoundDxilRegexBit(static_cast<size_t>(stage))) != 0);
 	});
 	bool drawDirectHasNonTextureEffect = false;
 	matchCache.drawDirectTargetPlan =
@@ -1482,23 +1486,13 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 	DX12SimulateContext *runtimeState =
 		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	const UINT64 descriptorQuerySerial =
-		runtimeState && runtimeState->graphicsDescriptorQuerySerial ?
-			runtimeState->graphicsDescriptorQuerySerial : 1;
-	ID3D12DescriptorHeap *descriptorHeap =
-		runtimeState ? runtimeState->cbvSrvUavHeap : nullptr;
-	const UINT64 descriptorHeapVersion =
-		DX12GetDescriptorHeapVersion(descriptorHeap);
-	const UINT64 textureHashGeneration = DX12GetTextureMatchGeneration();
+	const auto bindingsKey = runtimeState ? GetGraphicsSrvCacheKey(*runtimeState) : DX12GraphicsSrvCacheKey{};
 	const UINT64 targetPlanFingerprint = targetPlan.Fingerprint();
 	tlsDirectDescriptorPrefilterCache.SetInvocation(
 		reloadGeneration,
 		commandList,
 		runtimeState,
-		descriptorQuerySerial,
-		descriptorHeap,
-		descriptorHeapVersion,
-		textureHashGeneration,
+		bindingsKey,
 		targetPlanFingerprint,
 		vertexCount,
 		indexCount,
@@ -1512,10 +1506,7 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 			reloadGeneration,
 			commandList,
 			runtimeState,
-			descriptorQuerySerial,
-			descriptorHeap,
-			descriptorHeapVersion,
-			textureHashGeneration,
+			bindingsKey,
 			targetPlanFingerprint,
 			vertexCount,
 			indexCount,
@@ -1558,8 +1549,6 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 	std::vector<DX12ResolvedGraphicsSrvBinding> hashedBindings[2][3];
 	bool resolvedBindingsLoaded[2][3] = {};
 	bool resolvedBindingsFound[2][3] = {};
-	bool graphicsRootDependenciesKnown = runtimeState != nullptr;
-	std::array<bool, MaxRootParameters> graphicsRootSeen = {};
 	std::vector<DX12TextureOverrideMatch> matches;
 	bool hasCandidate = false;
 	for (const DX12IaHashTargetPlan::DescriptorTarget &descriptorTarget :
@@ -1591,31 +1580,18 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 		if (!resolvedBindingsLoaded[stageIndex][rangeIndex]) {
 			resolvedBindingsLoaded[stageIndex][rangeIndex] = true;
 			// SRV-range graphics targets: reuse the cached resolution when the
-			// root tables and observed descriptor slots are unchanged. The
+			// root bindings and bound heap contents are unchanged. The
 			// cached result is PSO/draw-argument independent - the compiled
 			// target plan is applied below, per draw.
 			const bool srvGraphicsCacheable =
 				!compute && rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-			if (srvGraphicsCacheable &&
-			    PrefilterSrvCacheTryLoad(
-				    commandList,
-				    runtimeState,
-				    stageIndex,
-				    reloadGeneration,
-				    &hashedBindings[stageIndex][rangeIndex])) {
+			auto &srvCache = tlsPrefilterSrvResolutionCache;
+			if (srvGraphicsCacheable && runtimeState && srvCache.valid && srvCache.commandList == commandList &&
+				srvCache.reloadGeneration == reloadGeneration && srvCache.key == bindingsKey) {
+				hashedBindings[stageIndex][rangeIndex] = srvCache.bindings;
 				resolvedBindingsFound[stageIndex][rangeIndex] =
 					!hashedBindings[stageIndex][rangeIndex].empty();
 				if (resolvedBindingsFound[stageIndex][rangeIndex]) {
-					for (const DX12ResolvedGraphicsSrvBinding &resolved :
-					     hashedBindings[stageIndex][rangeIndex]) {
-						if (resolved.binding.rootParameterIndex >=
-						    graphicsRootSeen.size()) {
-							graphicsRootDependenciesKnown = false;
-							break;
-						}
-						graphicsRootSeen[
-							resolved.binding.rootParameterIndex] = true;
-					}
 					AppendResolvedBindingsToDescriptorTextureOverrideCache(
 						snapshot,
 						hashedBindings[stageIndex][rangeIndex],
@@ -1623,8 +1599,6 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						compute,
 						tlsAllowedSectionIds,
 						&candidateMatchesByTarget);
-				} else {
-					graphicsRootDependenciesKnown = false;
 				}
 			} else {
 				resolvedBindingsFound[stageIndex][rangeIndex] =
@@ -1635,31 +1609,17 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						&resolvedBindings[stageIndex][rangeIndex]) &&
 					!resolvedBindings[stageIndex][rangeIndex].empty();
 				if (resolvedBindingsFound[stageIndex][rangeIndex]) {
-					if (compute) {
-						graphicsRootDependenciesKnown = false;
-					} else {
-						for (const DX12CurrentShaderResourceBinding &binding :
-						     resolvedBindings[stageIndex][rangeIndex]) {
-							if (binding.rootParameterIndex >= graphicsRootSeen.size()) {
-								graphicsRootDependenciesKnown = false;
-								break;
-							}
-							graphicsRootSeen[binding.rootParameterIndex] = true;
-						}
-					}
 					ResolveGraphicsSrvBindings(
 						!snapshot->textureOverridesByHash.empty(), commandList,
 						cachedDevice,
 						resolvedBindings[stageIndex][rangeIndex],
 						&hashedBindings[stageIndex][rangeIndex]);
-					if (srvGraphicsCacheable) {
-						PrefilterSrvCacheStore(
-							commandList,
-							runtimeState,
-							stageIndex,
-							reloadGeneration,
-							resolvedBindings[stageIndex][rangeIndex],
-							hashedBindings[stageIndex][rangeIndex]);
+					if (srvGraphicsCacheable && runtimeState && GetGraphicsSrvCacheKey(*runtimeState) == bindingsKey) {
+						srvCache.commandList = commandList;
+						srvCache.reloadGeneration = reloadGeneration;
+						srvCache.key = bindingsKey;
+						srvCache.bindings = hashedBindings[stageIndex][rangeIndex];
+						srvCache.valid = true;
 					}
 					AppendResolvedBindingsToDescriptorTextureOverrideCache(
 						snapshot,
@@ -1668,8 +1628,6 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						compute,
 						tlsAllowedSectionIds,
 						&candidateMatchesByTarget);
-				} else {
-					graphicsRootDependenciesKnown = false;
 				}
 			}
 		}
@@ -1708,10 +1666,6 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 		tlsDirectDescriptorPrefilterCache.matchesByTarget[cacheKey] = matches;
 	}
 
-	tlsDirectDescriptorPrefilterCache.StoreGraphicsRootDependencies(
-		runtimeState,
-		graphicsRootDependenciesKnown,
-		graphicsRootSeen);
 	return hasCandidate;
 }
 
@@ -2345,13 +2299,15 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 
 
 // An accepted explicit copy of the game bytecode also suppresses ShaderRegex.
-static unsigned ExplicitShaderStages(const DX12BinaryPipeline *pipeline)
+static unsigned BoundShaderStages(const DX12BinaryPipeline *pipeline)
 {
 	unsigned mask = 0;
 	if (pipeline) {
 		for (size_t i = 0; i < pipeline->shaders.size(); ++i)
-			if (pipeline->shaders[i] && !pipeline->shaders[i]->fromRegex)
+			if (pipeline->shaders[i] && !pipeline->shaders[i]->FromRegex())
 				mask |= 1u << i;
+			else if (pipeline->shaders[i] && pipeline->shaders[i]->source == DX12ShaderFixSource::DxilRegex)
+				mask |= DX12BoundDxilRegexBit(i);
 	}
 	return mask;
 }
@@ -2374,7 +2330,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	const auto found = gPsoRecords.find(pipelineState);
 	if (found == gPsoRecords.end() || found->second.replacementNoopGeneration == generation) {
 		if (explicitStages && found != gPsoRecords.end())
-			*explicitStages = ExplicitShaderStages(found->second.previousReplacement.get());
+			*explicitStages = BoundShaderStages(found->second.previousReplacement.get());
 		ReleaseSRWLockShared(&gModLock);
 		return {};
 	}
@@ -2382,7 +2338,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	if (source.replacement) {
 		auto cached = source.replacement;
 		if (explicitStages)
-			*explicitStages = ExplicitShaderStages(cached.get());
+			*explicitStages = BoundShaderStages(cached.get());
 		ReleaseSRWLockShared(&gModLock);
 		return cached;
 	}
@@ -2455,7 +2411,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 			const auto *bound = result.get();
 			if (!bound && target.replacementNoopGeneration == generation)
 				bound = target.previousReplacement.get();
-			*explicitStages = ExplicitShaderStages(bound);
+			*explicitStages = BoundShaderStages(bound);
 		}
 	}
 	ReleaseSRWLockExclusive(&gModLock);

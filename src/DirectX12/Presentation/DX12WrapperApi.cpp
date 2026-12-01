@@ -294,21 +294,6 @@ void Shutdown()
 	DX12_LOG("DX12Wrapper", "stage=shutdown");
 }
 
-ResourceRecord *FindWrapperResourceRecord(ID3D12Resource *resource)
-{
-	if (!resource)
-		return nullptr;
-	// Use FindByIdentity because barrier hooks unwrap resources first -
-	// the pointer we receive is the raw resource, not the wrapper.
-	WrapperBase *base = WrapperBase::FindByIdentity(
-		static_cast<IUnknown*>(resource));
-	if (!base)
-		return nullptr;
-	ResourceRecord *rec = base->GetResourceRecord();
-	base->ReleaseLookupReference();
-	return rec;
-}
-
 static ResourceWrapper *FindWrapperCoveringGpuVaInShard(
 	GpuVaWrapperShard &shard, UINT64 gpuVa)
 {
@@ -431,9 +416,16 @@ void StoreWrapperIaHash(
 
 } // namespace DX12Wrapper
 
-ResourceRecord *DX12FindWrapperResourceRecord(ID3D12Resource *resource)
+DX12WrapperResourceRecord DX12AcquireWrapperResourceRecord(ID3D12Resource *resource)
 {
-	return DX12Wrapper::FindWrapperResourceRecord(resource);
+	DX12WrapperResourceRecord result;
+	// Barrier hooks unwrap first. FindByIdentity retains the primary wrapper
+	// interface under the registry lock; transfer that reference to the reader.
+	if (auto *wrapper = DX12WrapperDetail::WrapperBase::FindByIdentity(resource)) {
+		result.owner.Attach(wrapper->mWrapperPointers.front());
+		result.record = wrapper->GetResourceRecord();
+	}
+	return result;
 }
 
 bool DX12TryGetWrapperIaHash(

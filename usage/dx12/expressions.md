@@ -106,7 +106,7 @@ if ResourceAlbedo->width == 2048 && ResourceAlbedo->mips > 1
 endif
 ```
 
-Resource 段用整数显式填写的 `width`、`height`、`array` 和 `mips` 各自优先，包括 0。字段省略或填 -1 时读取实际资源。即使捕获的视图只包含一个 mip 或数组切片，getter 也会读取完整分配。
+Resource 段的 `width`、`height`、`array` 和 `mips` 接受整数和静态表达式，例如 `width = $base * 2`。加载 INI 和按 F10 重载时，先读取本次 `[Constants]` 的变量声明，按各资源段所在的命名空间求值，随后才执行普通赋值命令。小数向零截断，显式填写的 0 有效。字段省略、结果为 -1 或表达式无效时，getter 读取实际资源。即使捕获的视图只包含一个 mip 或数组切片，getter 也会读取完整分配。
 
 | 实际资源 | `->array` | `->mips` |
 | --- | --- | --- |
@@ -135,3 +135,21 @@ endif
 格式取自当前视图。例如，同一张无类型纹理分别绑定 UINT 和 sRGB 视图，两次读取会得到各自的 DXGI 格式编号。命令列表中的重新绑定和清空也会影响后续读取。已绑定的无格式结构化缓冲或根 SRV 返回 -1。空槽、已清空的视图或当前阶段无法访问的槽返回 -2。F10 首次启用或重新启用槽位读取时，正在录制的命令列表会在游戏重新绑定根签名、描述符堆和槽位后提供视图格式。
 
 `ps_srv_format(N)` 读取绘制开始时原始二维纹理的格式，缺失时返回 0。需要判断命令列表内的重新绑定时，使用 `ps-tN->format`。
+
+## 检查当前绘制是否可能命中纹理覆盖
+
+在 `[Rendering]` 的 `draw_has_override_slots` 中列出希望检查的槽。绘制命令列表中的 `draw_has_override` 在其中任一已绑定资源命中 `[TextureOverride]` 且符合该段的绘制条件时返回 1。可以借此跳过当前绘制用不到的命令。
+
+```ini
+[Rendering]
+draw_has_override_slots = ib vb[0:3] vs-t0 ps-t[0:7]
+
+[CommandListCheckMaterial]
+if draw_has_override
+    checktextureoverride = ps-t0
+endif
+```
+
+可检查 `ib`、`vb0`–`vb31` 和 PS、VS、CS 的 `t0`–`t127`，区间包含两端。各项以空白分隔。设置缺失、为空或含有无效项时，表达式返回 1，命令列表继续执行原有检查。一次绘制中的后续读取和 post 使用第一次读取的结果，下一次绘制重新检查。`[Constants]`、独立 Present 及计算派发中的值为 1。
+
+命中结果取决于是否有候选，`filter_index = 0` 的段也可以命中。启用 `[Rendering] track_region_hashes = true` 时，只要存在纹理覆盖，所选槽上已绑定的 VB 或 IB 就会使条件成立，后续 `checktextureoverride` 仍按 DX12 的资源与绘制条件决定是否执行覆盖。

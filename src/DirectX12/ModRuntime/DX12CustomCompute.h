@@ -15,11 +15,15 @@
 
 namespace Bunny {
 class DX12CustomShaderElementSpec;
+class ResourceCopyAdmission;
 enum class CommandListShaderStage;
 }
 
+namespace migoto { struct UavClearValues; }
+
 struct DX12TextureView;
 class DX12CustomComputeSession;
+namespace DX12IndirectCommand { struct Draw; }
 
 // Keep the requested buffer layout and the resolved name. Texture SRVs also
 // own their selected physical view until their descriptor has been recorded.
@@ -50,6 +54,7 @@ struct DX12RecordingComputeBuffer
 {
 	DX12ComputeBufferSnapshot view;
 	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+	bool unconditionalWrite = false;
 };
 
 struct DX12RecordingComputeTexture;
@@ -58,6 +63,7 @@ class DX12CustomComputeSession
 {
 public:
 	Microsoft::WRL::ComPtr<ID3D12Resource> parameters;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> clearCpuHeap;
 	std::unordered_set<IUnknown *> retained;
 	std::map<std::wstring, DX12ComputeBufferSnapshot> snapshots;
 	std::map<std::wstring, std::shared_ptr<DX12RecordingComputeBuffer>> writtenBuffers;
@@ -83,25 +89,30 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	const DX12DispatchSlotMap &resources, DX12CustomComputeSession &session, UINT64 generation,
 	const std::array<UINT, 3> &groups, const DX12DispatchIssuer &issue);
 
+bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list, const std::wstring &name,
+	const migoto::UavClearValues &values, DX12CustomComputeSession &session, UINT64 generation);
+
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
-	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session);
+	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr);
 
 bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
-	DX12CustomComputeSession &session);
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr);
 bool DX12SampleCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
-	DX12CustomComputeSession &session);
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr);
 bool DX12CopyCustomComputeNativePalette(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
-	DX12CustomComputeSession &session, bool recording = false);
+	DX12CustomComputeSession &session, bool recording = false, Bunny::ResourceCopyAdmission *admission = nullptr);
 
 bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, Bunny::CommandListShaderStage stage, UINT slot,
-	DX12CustomComputeSession &session, bool recording = false);
+	DX12CustomComputeSession &session, bool recording = false, Bunny::ResourceCopyAdmission *admission = nullptr);
 
 void DX12ForgetRecordingBufferSnapshot(
 	ID3D12GraphicsCommandList *commandList, const std::wstring &name, bool normalized = false);
+bool DX12NamedBufferReferenceExists(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const std::wstring &name, const DX12CustomComputeSession *session);
 UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session);
 float DX12BoundSrvFormat(ID3D12GraphicsCommandList *list, bool compute, UINT slot);
@@ -113,5 +124,8 @@ std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12G
 	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceProperty property);
 DX12RecordingComputeBuffer *DX12FindWrittenComputeBuffer(
 	const DX12CustomComputeSession *session, const std::wstring &name);
+std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session, const std::wstring &source, UINT byteOffset);
+
 class DX12RecordingComputeResources;
 void DX12FinishRecordingComputeResources(ID3D12GraphicsCommandList *list, DX12RecordingComputeResources &recording);

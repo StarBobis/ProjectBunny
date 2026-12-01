@@ -1,5 +1,6 @@
 // DX12BindingTracker: sharded binding state, runtime snapshots and query caches.
 // Split from DX12BindingTracking.cpp; implementation unit for its module.
+#include "../Core/CommandState/DX12AnalysisOptions.h"
 #include "DX12Core.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
@@ -722,13 +723,11 @@ static bool TryLoadRuntimeDescriptorBindings(
 	DX12SimulateContext *runtimeState,
 	bool compute,
 	D3D12_DESCRIPTOR_RANGE_TYPE rangeType,
-	UINT64 bindingQuerySerial,
 	std::vector<DX12CurrentComputeUavBinding> *bindings,
 	bool *foundAny)
 {
 	if (!runtimeState || !bindings)
 		return false;
-	(void)bindingQuerySerial;
 
 	const UINT cacheSlot =
 		BindingTlsDescriptorQueryCache::CacheSlotIndex(compute, rangeType);
@@ -781,47 +780,46 @@ static bool TryLoadRuntimeDescriptorBindings(
 			observedCount != cache.observedSlotValueIds.size())
 		return false;
 
-	if (observedCount) {
-		if (!cache.bindingsHeap)
+	const UINT64 heapLifetimeSerial = CurrentDescriptorQuerySerial();
+	if (cache.descriptorQuerySerial != heapLifetimeSerial)
+		return false;
+	const UINT64 heapVersion = DX12GetDescriptorHeapVersion(cache.bindingsHeap);
+	if (cache.heapVersion != heapVersion) {
+		if (!observedCount || !cache.bindingsHeap)
 			return false;
-		const UINT64 descriptorQuerySerialBefore =
-			CurrentDescriptorQuerySerial();
-		if (cache.descriptorQuerySerial != descriptorQuerySerialBefore) {
-			constexpr size_t StackIdentityCount = 64;
-			std::array<UINT64, StackIdentityCount> stackSlotVersions;
-			std::array<UINT64, StackIdentityCount> stackSlotValueIds;
-			std::vector<UINT64> heapSlotVersions;
-			std::vector<UINT64> heapSlotValueIds;
-			UINT64 *currentSlotVersions = stackSlotVersions.data();
-			UINT64 *currentSlotValueIds = stackSlotValueIds.data();
-			if (observedCount > StackIdentityCount) {
-				heapSlotVersions.resize(observedCount);
-				heapSlotValueIds.resize(observedCount);
-				currentSlotVersions = heapSlotVersions.data();
-				currentSlotValueIds = heapSlotValueIds.data();
-			}
-			if (!DX12GetDescriptorSlotIdentities(
-					cache.bindingsHeap,
-					cache.observedSlots.data(),
-					observedCount,
-					currentSlotVersions,
-					currentSlotValueIds))
-				return false;
-			for (size_t index = 0; index < observedCount; ++index) {
-				if (!RuntimeSlotIdentityMatches(
-						currentSlotVersions[index],
-						currentSlotValueIds[index],
-						cache.observedSlotVersions[index],
-						cache.observedSlotValueIds[index])) {
-					return false;
-				}
-			}
-			const UINT64 descriptorQuerySerialAfter =
-				CurrentDescriptorQuerySerial();
-			if (descriptorQuerySerialAfter != descriptorQuerySerialBefore)
-				return false;
-			cache.descriptorQuerySerial = descriptorQuerySerialAfter;
+		constexpr size_t StackIdentityCount = 64;
+		std::array<UINT64, StackIdentityCount> stackSlotVersions;
+		std::array<UINT64, StackIdentityCount> stackSlotValueIds;
+		std::vector<UINT64> heapSlotVersions;
+		std::vector<UINT64> heapSlotValueIds;
+		UINT64 *currentSlotVersions = stackSlotVersions.data();
+		UINT64 *currentSlotValueIds = stackSlotValueIds.data();
+		if (observedCount > StackIdentityCount) {
+			heapSlotVersions.resize(observedCount);
+			heapSlotValueIds.resize(observedCount);
+			currentSlotVersions = heapSlotVersions.data();
+			currentSlotValueIds = heapSlotValueIds.data();
 		}
+		if (!DX12GetDescriptorSlotIdentities(
+				cache.bindingsHeap,
+				cache.observedSlots.data(),
+				observedCount,
+				currentSlotVersions,
+				currentSlotValueIds))
+			return false;
+		for (size_t index = 0; index < observedCount; ++index) {
+			if (!RuntimeSlotIdentityMatches(
+					currentSlotVersions[index],
+					currentSlotValueIds[index],
+					cache.observedSlotVersions[index],
+					cache.observedSlotValueIds[index])) {
+				return false;
+			}
+		}
+		if (CurrentDescriptorQuerySerial() != heapLifetimeSerial ||
+			DX12GetDescriptorHeapVersion(cache.bindingsHeap) != heapVersion)
+			return false;
+		cache.heapVersion = heapVersion;
 	}
 
 	*bindings = cache.bindings;
@@ -834,7 +832,8 @@ static void StoreRuntimeDescriptorBindings(
 	DX12SimulateContext *runtimeState,
 	bool compute,
 	D3D12_DESCRIPTOR_RANGE_TYPE rangeType,
-	UINT64 bindingQuerySerial,
+	UINT64 heapVersion,
+	UINT64 heapLifetimeSerial,
 	bool foundAny,
 	const std::vector<UINT> &observedSlots,
 	const std::vector<UINT64> &observedSlotVersions,
@@ -856,8 +855,8 @@ static void StoreRuntimeDescriptorBindings(
 	cache.foundAny = foundAny;
 	cache.compute = compute;
 	cache.rangeType = static_cast<UINT>(rangeType);
-	cache.bindingQuerySerial = bindingQuerySerial;
-	cache.descriptorQuerySerial = CurrentDescriptorQuerySerial();
+	cache.heapVersion = heapVersion;
+	cache.descriptorQuerySerial = heapLifetimeSerial;
 	cache.bindingsHeap = runtimeState->cbvSrvUavHeap;
 	// Snapshot the exact root-binding identity for validation (see
 	// TryLoadRuntimeDescriptorBindings): revisions/serial bump on every
@@ -3673,14 +3672,11 @@ bool DX12BindingTracker::GetCurrentDescriptors(
 			DX12CommandListTrackingState();
 	const bool preferRuntimeSnapshot = runtimeState && !tracking.trackBindings;
 	if (preferRuntimeSnapshot) {
-		const UINT64 runtimeBindingQuerySerial =
-			GetRuntimeDescriptorQuerySerial(runtimeState, compute);
 		bool cachedFoundAny = false;
 		if (TryLoadRuntimeDescriptorBindings(
 				runtimeState,
 				compute,
 				rangeType,
-				runtimeBindingQuerySerial,
 				uavs,
 				&cachedFoundAny)) {
 			return cachedFoundAny;
@@ -3706,7 +3702,9 @@ bool DX12BindingTracker::GetCurrentDescriptors(
 	if (cacheSlot == UINT_MAX)
 		return false;
 	BindingTlsDescriptorQueryCache &queryCache = tlsDescriptorQueryCaches[cacheSlot];
+	const UINT64 heapLifetimeSerial = CurrentDescriptorQuerySerial();
 	if (queryCache.commandList == commandList &&
+		queryCache.heapLifetimeSerial == heapLifetimeSerial &&
 		queryCache.compute == compute &&
 		queryCache.rangeType == static_cast<UINT>(rangeType) &&
 		queryCache.bindingQuerySerial == bindingQuerySerial &&
@@ -3715,7 +3713,7 @@ bool DX12BindingTracker::GetCurrentDescriptors(
 		*uavs = queryCache.bindings;
 		const UINT64 heapVersionAfterHit = DX12GetDescriptorHeapVersion(
 			snapshot.cbvSrvUavHeap);
-		if (heapVersionAfterHit != cbvSrvUavHeapVersion) {
+		if (heapVersionAfterHit != cbvSrvUavHeapVersion || CurrentDescriptorQuerySerial() != heapLifetimeSerial) {
 			uavs->clear();
 		} else {
 			return !uavs->empty();
@@ -3735,7 +3733,10 @@ bool DX12BindingTracker::GetCurrentDescriptors(
 		&observedSlots);
 	const UINT64 cbvSrvUavHeapVersionAfter = DX12GetDescriptorHeapVersion(
 		snapshot.cbvSrvUavHeap);
-	if (cbvSrvUavHeapVersionAfter == cbvSrvUavHeapVersion) {
+	const bool stable = cbvSrvUavHeapVersionAfter == cbvSrvUavHeapVersion &&
+		CurrentDescriptorQuerySerial() == heapLifetimeSerial;
+	if (stable) {
+		queryCache.heapLifetimeSerial = heapLifetimeSerial;
 		queryCache.commandList = commandList;
 		queryCache.compute = compute;
 		queryCache.rangeType = static_cast<UINT>(rangeType);
@@ -3748,8 +3749,7 @@ bool DX12BindingTracker::GetCurrentDescriptors(
 	}
 	if (preferRuntimeSnapshot &&
 			runtimeState &&
-			bindingQuerySerial != 0 &&
-			cbvSrvUavHeapVersionAfter == cbvSrvUavHeapVersion) {
+			bindingQuerySerial != 0 && stable) {
 		std::vector<UINT64> observedSlotVersions(observedSlots.size());
 		std::vector<UINT64> observedSlotValueIds(observedSlots.size());
 		bool observedSlotsValid = true;
@@ -3763,12 +3763,15 @@ bool DX12BindingTracker::GetCurrentDescriptors(
 					observedSlotVersions.data(),
 					observedSlotValueIds.data());
 		}
-		if (observedSlotsValid) {
+		if (observedSlotsValid &&
+				DX12GetDescriptorHeapVersion(snapshot.cbvSrvUavHeap) == cbvSrvUavHeapVersionAfter &&
+				CurrentDescriptorQuerySerial() == heapLifetimeSerial) {
 			StoreRuntimeDescriptorBindings(
 				runtimeState,
 				compute,
 				rangeType,
-				bindingQuerySerial,
+				cbvSrvUavHeapVersionAfter,
+				heapLifetimeSerial,
 				foundAny,
 				observedSlots,
 				observedSlotVersions,
@@ -3990,6 +3993,7 @@ void DX12BindingTracker::RecordDrawInstanced(
 	const UINT64 captureSessionId = DX12BindingTracker::CurrentCaptureSessionId();
 	if (captureSessionId == 0)
 		return;
+	DX12AnalysisOptions::Call::Bind(captureSessionId, drawSerial, false);
 
 	// Async path: the recording thread only bundles the accumulated state
 	// changes into a compact packet (no shard lock, no 60KB snapshot); the
@@ -4072,6 +4076,7 @@ void DX12BindingTracker::RecordDrawIndexedInstanced(
 	const UINT64 captureSessionId = DX12BindingTracker::CurrentCaptureSessionId();
 	if (captureSessionId == 0)
 		return;
+	DX12AnalysisOptions::Call::Bind(captureSessionId, drawSerial, false);
 
 	std::vector<DX12BindingDeltaEntry> packet;
 	std::unique_ptr<CommandListBindingState> fullState;
@@ -4147,6 +4152,7 @@ void DX12BindingTracker::RecordDispatch(
 	const UINT64 captureSessionId = DX12BindingTracker::CurrentCaptureSessionId();
 	if (captureSessionId == 0)
 		return;
+	DX12AnalysisOptions::Call::Bind(captureSessionId, dispatchSerial, true);
 
 	std::vector<DX12BindingDeltaEntry> packet;
 	std::unique_ptr<CommandListBindingState> fullState;
