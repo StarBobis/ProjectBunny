@@ -562,6 +562,7 @@ class PreparedResourceReference
 public:
 	std::wstring normalizedName;
 	std::wstring target;
+	bool unlessNull = false;
 };
 
 struct InputLayoutCommand {
@@ -662,6 +663,33 @@ static bool HasUnlessNullSuffix(const std::wstring &value)
 	return value.size() > suffix.size() &&
 		_wcsicmp(value.c_str() + value.size() - suffix.size(), suffix.data()) == 0;
 }
+
+static bool StripUnlessNull(std::wstring &value)
+{
+	if (!HasUnlessNullSuffix(value))
+		return false;
+	value = IniDocumentText::Trim(value.substr(0, value.size() - std::wstring_view(L" unless_null").size()));
+	return true;
+}
+
+static std::shared_ptr<const PreparedResourceReference> PrepareNamedReference(
+	const std::wstring &name, const std::wstring &value, const std::wstring &iniNamespace)
+{
+	auto text = IniDocumentText::Trim(value);
+	const bool reference = StartsWithI(text, L"ref ");
+	if (reference || StartsWithI(text, L"copy "))
+		text = IniDocumentText::Trim(text.substr(reference ? 4 : 5));
+	const bool unlessNull = StripUnlessNull(text);
+	std::wstring target;
+	if (!EqualsI(text, L"null")) {
+		if (!reference || !StartsWithI(text, L"Resource"))
+			return {};
+		target = ResolveResourceReference(text, iniNamespace);
+	}
+	return std::make_shared<const PreparedResourceReference>(PreparedResourceReference{
+		IniDocumentText::ToLower(IniDocumentText::Trim(name)), std::move(target), unlessNull});
+}
+
 
 	static bool IsExplicitCommandListSection(const std::wstring &section)
 	{
@@ -1175,19 +1203,8 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 		// namespaced one); resolve it so the registration and the lookup
 		// side agree on the exact string.
 		action->resource = MigotoCommandListParserText::ResolveResourceReference(action->resource, iniNamespace);
-		const auto value = IniDocumentText::Trim(action->value);
-		std::wstring target;
-		if (_wcsicmp(value.c_str(), L"null")) {
-			if (!MigotoIniCommandListUtils::StartsWithI(value, L"ref "))
-				return;
-			target = IniDocumentText::Trim(value.substr(4));
-			if (!MigotoIniCommandListUtils::StartsWithI(target, L"Resource"))
-				return;
-			target = MigotoCommandListParserText::ResolveResourceReference(target, iniNamespace);
-		}
-		action->preparedResourceReference = std::make_shared<const PreparedResourceReference>(
-			PreparedResourceReference{IniDocumentText::ToLower(IniDocumentText::Trim(action->resource)),
-				std::move(target)});
+		action->preparedResourceReference = MigotoCommandListParserText::PrepareNamedReference(
+			action->resource, action->value, iniNamespace);
 	}
 }
 

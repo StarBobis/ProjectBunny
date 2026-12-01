@@ -446,7 +446,7 @@ public:
 	}
 
 	// False propagates handling=abort to the caller of a nested run.
-	static bool RunKeyCommandPhase(const std::wstring &name, bool post, unsigned depth = 0);
+	static bool RunKeyCommandPhase(const std::wstring &name, bool post, unsigned depth = 0, IDXGISwapChain *swapChain = nullptr);
 
 	void RunShaderOverride(const Bunny::ShaderOverrideConfig &config)
 	{
@@ -1569,7 +1569,7 @@ public:
 				 action.kind == Bunny::CommandListActionKind::SetUnorderedAccessView)) {
 				RememberCustomComputeResource(action.target, action.resource);
 			} else if (action.kind == Bunny::CommandListActionKind::ResourceAssignment) {
-				RegisterResourceAliasFromAction(action);
+				ApplyResourceAssignment(action);
 			} else if (action.kind == Bunny::CommandListActionKind::Dispatch && action.argCount == 3) {
 				std::array<UINT, 3> groups;
 				if (ResolveDx12Dispatch(mVm, action, groups) &&
@@ -1877,82 +1877,53 @@ public:
 		return false;
 	}
 
-	bool TryCaptureResourceFromAction(const Bunny::CommandListAction &action)
+	bool TryAssignTexture(const Bunny::CommandListAction &action)
 	{
 		const auto source = DX12GraphicsTextureSource::Parse(action.value);
-		if (!source || !mDevice)
+		if (!source)
 			return false;
-		observedDynamicCommandState = true;
-		if (!mExecuteCommands)
-			return true;
 		std::shared_ptr<const DX12TextureView> view;
-		if (!ReadGraphicsTexture(source->target, view))
-			return false;
-		if (source->copy && view && view->resource) {
-			view = DX12DrawTextureCaptureUtils::Copy(mDevice, mCommandList, *view, mReloadGeneration);
-			if (!view)
-				return false;
+		if (!source->resource.empty()) {
+			const auto name = Bunny::MigotoCommandListParserText::ResolveResourceReference(source->resource, action.iniNamespace);
+			const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+			const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(mDevice, mCommandList, mComputeSession.get(), resolved, view);
+			if (result != DX12NamedTextureResult::Resolved)
+				return result == DX12NamedTextureResult::Unavailable; // Other resources use the buffer path.
+		} else if (!ReadGraphicsTexture(source->target, view)) {
+			DX12_LOG_DEBUG("DX12TextureCopy", "event=slot_unavailable source=%S", action.value.c_str());
+			return true;
 		}
 		if ((!view || !view->resource) && source->unlessNull)
 			return true;
-		const auto name = Bunny::IniDocumentText::Trim(action.resource);
-		if (!DX12DrawTextureCaptureUtils::Save(name, view, mReloadGeneration))
-			return false;
-		if (mComputeSession)
-			mComputeSession->snapshots.erase(Bunny::IniDocumentText::ToLower(name));
-		DX12ForgetRecordingBufferSnapshot(mCommandList, name);
-		return true;
-	}
-
-	// Phase 3 resource alias registration: "ResourceX = ref ResourceY"
-	// directives executed at draw time map X onto Y for every later name
-	// resolution. Capture-style "ref ps-tN" values take the capture path
-	// above; anything else (plain copies) is logged once as unsupported.
-	static bool RegisterResourceAlias(const Bunny::CommandListAction &action)
-	{
-		if (const auto &reference = action.preparedResourceReference) {
-			if (reference->target.empty()) {
-				gResourceAliases.RemoveNormalized(reference->normalizedName);
-			} else if (gResourceAliases.AddNormalized(reference->normalizedName, reference->target)) {
-				DX12_LOG_DEBUG("DX12ResourceAliasDiag", "event=alias_added name=%S target=%S",
-					action.resource.c_str(), reference->target.c_str());
+		if (source->copy && view && view->resource) {
+			view = DX12DrawTextureCaptureUtils::Copy(mDevice, mCommandList, *view, mReloadGeneration);
+			if (!view) {
+				DX12_LOG_DEBUG("DX12TextureCopy", "event=copy_unavailable source=%S", action.value.c_str());
+				return true;
 			}
-			return true;
 		}
-		const auto name = Bunny::IniDocumentText::Trim(action.resource);
-		if (!_wcsicmp(Bunny::IniDocumentText::Trim(action.value).c_str(), L"null")) {
-			gResourceAliases.Remove(name);
-			return true;
+		const auto &name = action.resource;
+		if (DX12DrawTextureCaptureUtils::Save(name, view, mReloadGeneration)) {
+			if (mComputeSession)
+				mComputeSession->snapshots.erase(Bunny::IniDocumentText::ToLower(name));
+			DX12ForgetRecordingBufferSnapshot(mCommandList, name);
 		}
-		const auto target = Bunny::DX12ResourceAliasStore::AliasTarget(action.value);
-		if (!MigotoIniCommandListUtils::StartsWithI(target, L"Resource"))
-			return false;
-		gResourceAliases.Add(name, Bunny::MigotoCommandListParserText::ResolveResourceReference(
-			target, action.iniNamespace));
-		DX12_LOG_DEBUG("DX12ResourceAliasDiag", "event=alias_added name=%S target=%S", name.c_str(), target.c_str());
 		return true;
 	}
 
-	void RegisterResourceAliasFromAction(const Bunny::CommandListAction &action)
+	static bool AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device = nullptr,
+		ID3D12GraphicsCommandList *list = nullptr, DX12CustomComputeSession *session = nullptr,
+		std::optional<UINT64> generation = {});
+
+	void ApplyResourceAssignment(const Bunny::CommandListAction &action)
 	{
 		if (action.kind != Bunny::CommandListActionKind::ResourceAssignment || action.value.empty())
 			return;
 		DX12_PROF_STAGE_SCOPE(DrawModResourceAssignment);
-		if (RegisterResourceAlias(action)) {
-			if (const auto &reference = action.preparedResourceReference) {
-				if (mComputeSession)
-					mComputeSession->snapshots.erase(reference->normalizedName);
-				if (mExecuteCommands && mCommandList)
-					DX12ForgetRecordingBufferSnapshot(mCommandList, reference->normalizedName, true);
-			} else {
-				const auto name = Bunny::IniDocumentText::Trim(action.resource);
-				if (mComputeSession)
-					mComputeSession->snapshots.erase(Bunny::IniDocumentText::ToLower(name));
-				if (mExecuteCommands && mCommandList)
-					DX12ForgetRecordingBufferSnapshot(mCommandList, name);
-			}
+		observedDynamicCommandState = true;
+		if (!mExecuteCommands || AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(), mReloadGeneration) ||
+			TryAssignTexture(action))
 			return;
-		}
 		const auto value = Bunny::IniDocumentText::Trim(action.value);
 		if (MigotoIniCommandListUtils::StartsWithI(value, L"sample ")) {
 			Bunny::CommandListTarget target;
@@ -1974,10 +1945,11 @@ public:
 			}
 			return;
 		}
-		if (MigotoIniCommandListUtils::StartsWithI(value, L"copy ")) {
+		const bool explicitCopy = MigotoIniCommandListUtils::StartsWithI(value, L"copy ");
+		if (explicitCopy || MigotoIniCommandListUtils::StartsWithI(value, L"Resource")) {
 			const auto name = Bunny::IniDocumentText::Trim(action.resource);
 			constexpr std::wstring_view unlessNull = L" unless_null";
-			auto source = Bunny::IniDocumentText::Trim(value.substr(5));
+			auto source = explicitCopy ? Bunny::IniDocumentText::Trim(value.substr(5)) : value;
 			const auto normalized = Bunny::IniDocumentText::ToLower(source);
 			const bool keepOnFailure = normalized.ends_with(unlessNull);
 			if (keepOnFailure)
@@ -2035,8 +2007,7 @@ public:
 				}
 			}
 		}
-		if (!TryCaptureResourceFromAction(action))
-			DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S", action.value.c_str());
+		DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S", action.value.c_str());
 	}
 
 	void RunCommandList(
@@ -2091,8 +2062,8 @@ public:
 				// own ps-tN assignments plus whatever the caller bound right
 				// before the element ("ps-t100 = X; run = CustomShaderFoo" is
 				// how this mod's UI feeds each element). Deduplicated by
-				// slot; "ref" entries are resolved at replay.
-				auto addSlot = [&record](UINT slot, const std::wstring &resource) {
+				// slot. Pin the chosen view before a later assignment can replace it.
+				auto addSlot = [&](UINT slot, const std::wstring &resource, bool caller) {
 					if (resource.empty())
 						return;
 					for (const auto &existing : record.textureSlots) {
@@ -2100,15 +2071,22 @@ public:
 							return;
 						}
 					}
-					record.textureSlots.emplace_back(slot, resource);
+					std::shared_ptr<const DX12TextureView> view;
+					Bunny::CommandListTarget target;
+					target.kind = Bunny::CommandListTargetKind::ShaderResource;
+					target.stage = Bunny::CommandListShaderStage::Pixel;
+					target.slot = slot;
+					if (!caller || !ReadGraphicsTexture(target, view))
+						view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resource);
+					record.textureSlots.emplace_back(slot, std::move(view));
 				};
 				for (const auto &entry : mPixelShaderResourceNames)
-					addSlot(entry.first, entry.second);
+					addSlot(entry.first, entry.second, true);
 				for (const Bunny::CommandListAction &action : commandList.actions) {
 					if (action.kind != Bunny::CommandListActionKind::SetShaderResource ||
 					    action.target.stage != Bunny::CommandListShaderStage::Pixel)
 						continue;
-					addSlot(action.target.slot, action.resource);
+					addSlot(action.target.slot, action.resource, false);
 				}
 				// The deferred path has no captured IA bindings. Only an element
 				// with no draw command gets the implicit quad.
@@ -2205,7 +2183,7 @@ public:
 					ApplySetThisResourceAction(action.resource, thisMatch);
 				break;
 			case Bunny::CommandListActionKind::ResourceAssignment:
-				RegisterResourceAliasFromAction(action);
+				ApplyResourceAssignment(action);
 				break;
 			case Bunny::CommandListActionKind::Draw:
 			case Bunny::CommandListActionKind::DrawIndexed:
@@ -2304,7 +2282,7 @@ public:
 					ApplySetThisResourceAction(action.resource, thisMatch);
 				break;
 			case Bunny::CommandListActionKind::ResourceAssignment:
-				RegisterResourceAliasFromAction(action);
+				ApplyResourceAssignment(action);
 				break;
 			case Bunny::CommandListActionKind::SetConstantBuffer:
 				ApplySetDescriptorResourceAction(action.target, action.resource);

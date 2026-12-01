@@ -260,7 +260,7 @@ struct DX12PresentCall {
 	uint64_t generation = 0;
 	std::wstring indexResource;
 	std::vector<std::pair<UINT, std::wstring>> vertexBuffers;
-	std::vector<std::pair<UINT, std::wstring>> pixelTextures;
+	std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> pixelTextures;
 };
 
 // True when the pre-phase already submitted the frame's overlay.

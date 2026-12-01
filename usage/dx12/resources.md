@@ -49,7 +49,9 @@ filename = variant_a.dds
 ResourceSelected = ref ResourceVariantA
 ```
 
-别名指向源资源，不复制像素。可由条件选择不同文件资源，再让覆盖规则绑定别名。
+对于文件纹理和从图形槽捕获的纹理，`ref` 保存这一行执行时的视图。上例执行后，即使将 `ResourceVariantA` 改绑到另一张图或设为 `null`，`ResourceSelected` 仍能读取原图。游戏写入原纹理后，这个引用也能看到新内容。
+
+`ResourceSelected = null` 清空名称，即使该资源段声明了文件也会保持为空。若要从可能为空的来源赋值，写 `ResourceSelected = ref ResourceOptional unless_null`，来源为空时会保留已有视图。直接写 `null unless_null` 仍然清空目标。
 
 ## 捕获当前纹理
 
@@ -104,6 +106,17 @@ ps-t1 = ResourceSnapshot
 ```
 
 在绘制命令中运行 `CommandListSaveImageCopy` 时，GPU 会复制当前像素着色器 `t3` 对应的整张纹理。游戏随后写入源纹理时，副本保留复制时的内容。也可以从 `vs-tN` 复制，或将副本绑定到独立计算着色器的 `cs-tN`。如果源是一个只展示部分 mip 或数组层的视图，副本仍包含完整资源。副本使用源视图的格式、全范围和默认分量映射。`ref` 适合需要保留原视图范围和分量映射的情况。
+
+命名纹理也可以作为复制源。下面三行依次取得当前视图、复制像素并清空临时名称。游戏随后修改原纹理时，`ResourceSnapshot` 仍保留复制时的内容。
+
+```ini
+[CommandListKeepFrame]
+ResourceSource = ref ps-t3
+ResourceSnapshot = ResourceSource
+ResourceSource = null
+```
+
+目标为命名纹理时，`ResourceSnapshot = ResourceSource` 等价于 `ResourceSnapshot = copy ResourceSource`。`ResourceSnapshot = ps-t3` 也会复制整张图。复制需要正在录制的直接命令列表，可以放在游戏的绘制覆盖中。独立 `[Present]` 和按键命令可以选择纹理引用，内容复制应放到绘制路径。
 
 使用游戏纹理时，代理须在当前直接命令列表上确认所有子资源的状态，再执行复制和恢复。活动原生 render pass、未完成的分离屏障或未知状态会使本次复制跳过，原有副本继续可用。当槽确实为空时，`unless_null` 保留旧副本，省略它会将目标设为空。在另一条队列上使用副本时，消费队列需要等待生成副本的 GPU 工作完成。
 

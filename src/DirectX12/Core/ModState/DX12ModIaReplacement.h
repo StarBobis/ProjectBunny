@@ -381,9 +381,8 @@ public:
 	public:
 		Bunny::DX12CustomShaderElementSpec spec;
 		UINT64 generation = 0;
-		bool resolvedTextureSlots = false;
 		std::vector<float> iniParams; // kIniParamsFloat4Count * 4 floats
-		std::vector<std::pair<UINT, std::wstring>> textureSlots;
+		std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
 		std::wstring indexResource;
 		INT baseVertex = 0;
 		bool autoCount = false;

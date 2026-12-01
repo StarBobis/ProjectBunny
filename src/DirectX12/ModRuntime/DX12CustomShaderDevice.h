@@ -1114,6 +1114,7 @@ public:
 	}
 
 	UINT RecordingSlot() const { return mCursor; }
+	void RetainTexture(ID3D12Resource *resource) { mSlots[mCursor].textures.emplace_back(resource); }
 
 	bool Valid() const
 	{
@@ -1205,6 +1206,7 @@ public:
 			mLastFailure = "list_reset_failed";
 			return nullptr;
 		}
+		slot.textures.clear(); // The previous submission using this descriptor region has retired.
 		mLastFailure = "none";
 		return slot.list;
 	}
@@ -1255,6 +1257,7 @@ private:
 		ID3D12CommandAllocator *allocator = nullptr;
 		ID3D12GraphicsCommandList *list = nullptr;
 		UINT64 submittedFenceValue = 0;
+		std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> textures;
 	};
 
 	bool CreateSlot(Slot &slot)

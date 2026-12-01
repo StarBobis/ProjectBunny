@@ -70,7 +70,7 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 	case Kind::SetIndexBuffer:
 		return IsNamedBinding(action.resource);
 	case Kind::SetShaderResource:
-		return action.target.stage == Bunny::CommandListShaderStage::Pixel && !action.preserveSrvOnNull &&
+		return action.target.stage == Bunny::CommandListShaderStage::Pixel &&
 			action.target.slot < Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount &&
 			action.target.slot != Bunny::DX12CustomShaderRegisters::kIniParamsShaderRegister &&
 			IsNamedBinding(action.resource);
@@ -100,18 +100,17 @@ std::wstring ResolvePresentBinding(const std::wstring &resource)
 	return name;
 }
 
-void BindPresentSlot(std::vector<std::pair<UINT, std::wstring>> &slots, const Bunny::CommandListAction &action)
+template<typename T>
+void BindPresentSlot(std::vector<std::pair<UINT, T>> &slots, UINT slot, T value)
 {
-	const auto slot = action.target.slot;
 	auto found = std::find_if(slots.begin(), slots.end(), [slot](const auto &item) { return item.first == slot; });
-	auto name = ResolvePresentBinding(action.resource);
-	if (name.empty()) {
+	if (value == T{}) {
 		if (found != slots.end())
 			slots.erase(found);
 	} else if (found == slots.end()) {
-		slots.emplace_back(slot, std::move(name));
+		slots.emplace_back(slot, std::move(value));
 	} else {
-		found->second = std::move(name);
+		found->second = std::move(value);
 	}
 }
 } // namespace
@@ -212,16 +211,29 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		shader = parent;
 		return completed;
 	};
+	Microsoft::WRL::ComPtr<ID3D12Device> textureDevice;
+	const auto getDevice = [&]() {
+		if (!textureDevice && swapChain)
+			swapChain->GetDevice(IID_PPV_ARGS(&textureDevice));
+		return textureDevice.Get();
+	};
 	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
 		using Kind = Bunny::CommandListActionKind;
 		if (action.kind == Kind::SetShaderResource) {
-			BindPresentSlot(call.pixelTextures, action);
+			const auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
+			const auto name = gResourceAliases.Resolve(source);
+			std::shared_ptr<const DX12TextureView> view;
+			if (!name.empty() && DX12DrawTextureCaptureUtils::ReadNamedView(getDevice(), nullptr, nullptr, name, view)
+				!= DX12NamedTextureResult::Resolved)
+				view.reset();
+			if (view || !action.preserveSrvOnNull || !_wcsicmp(source.c_str(), L"null"))
+				BindPresentSlot(call.pixelTextures, action.target.slot, std::move(view));
 		} else if (action.kind == Kind::SetVertexBuffer) {
-			BindPresentSlot(call.vertexBuffers, action);
+			BindPresentSlot(call.vertexBuffers, action.target.slot, ResolvePresentBinding(action.resource));
 		} else if (action.kind == Kind::SetIndexBuffer) {
 			call.indexResource = ResolvePresentBinding(action.resource);
 		} else if (action.kind == Kind::ResourceAssignment) {
-			DX12CommandListExecutor::RegisterResourceAlias(action);
+			DX12CommandListExecutor::AssignNamedReference(action, getDevice());
 		} else if (IsPresentDraw(action.kind) && shader) {
 			DX12ModIaReplacement::DrawCall draw;
 			if (!ResolveDx12Draw(vm, action, draw))
@@ -240,7 +252,6 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			record.spec = *shader;
 			record.iniParams = SnapshotDx12ElementIniParams();
 			record.textureSlots = call.pixelTextures;
-			record.resolvedTextureSlots = true;
 			record.generation = generation;
 			if (draw.indexed) {
 				record.indexResource = call.indexResource;

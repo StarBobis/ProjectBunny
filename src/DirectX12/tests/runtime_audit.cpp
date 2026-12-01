@@ -2964,13 +2964,14 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		"return float4(i==1?3:-1,i==2?3:-1,0,1);}";
 	std::ofstream(dir / L"paint-ps.hlsl") << "Texture1D<float4> p:register(t120);Texture2D<float4> tex:register(t3);"
 		"float4 main(float4 pos:SV_Position):SV_Target{float2 v=p.Load(int2(1,0)).xy;"
-		"if((pos.x>=32)!=(v.x>0))discard;if(tex.Load(int3(0,0,0)).r!=v.x)return float4(1,0,1,1);"
+		"if((pos.x>=32)!=(v.x>0))discard;float4 sampleColor=tex.Load(int3(0,0,0));if(sampleColor.r!=v.x||sampleColor.a!=1)return float4(1,0,1,1);"
 		"if(v.y>0)return v.x>0?float4(0,0,1,1):float4(1,0,0,1);"
 		"return v.x>0?float4(1,1,0,1):float4(0,1,0,1);}";
 	load("global $paint=1\nglobal $runs=0\n[Present]\nif $paint\ny1=1\nrun=CustomShaderPaint\n"
 		"post y1=0\npost run=CustomShaderPaint\nendif\n[CustomShaderPaint]\nvs=paint-vs.hlsl\nps=paint-ps.hlsl\n"
-		"cull=none\no0=set_viewport bb\n$runs=$runs+1\nResourceBlack=null\nResourceTemp=ref ResourceBlack\n"
-		"ps-t3=ref ResourceTemp\nx1=0\ndraw=3,0\nResourceBlack=ref ResourceWhite\nps-t3=ref ResourceTemp\n"
+		"cull=none\no0=set_viewport bb\n$runs=$runs+1\nResourceChoice=ref ResourceWhite\nResourceTemp=ref ResourceChoice\n"
+		"ResourceChoice=ref ResourceBlack\nps-t3=ref ResourceChoice\nResourceChoice=null\nps-t3=ResourceChoice unless_null\nx1=0\ndraw=3,0\n"
+		"ps-t3=ref ResourceTemp\nResourceTemp=null\n"
 		"x1=1\ndrawinstanced=3,1,0,0\n[ResourceBlack]\nfilename=black.dds\n[ResourceWhite]\nfilename=white.dds\n");
 	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "standalone graphics uses the swap chain");
 	ComPtr<IDXGISwapChain3> chain3;
@@ -3248,16 +3249,17 @@ void TestLatencyCommandRouting(ID3D12Device *device)
 	Require(references.size() == 4 && references[0].preparedResourceReference &&
 		references[1].preparedResourceReference && references[2].preparedResourceReference &&
 		!references[3].preparedResourceReference, "compile named ref and null operands, keep native copies dynamic");
-	Require(DX12CommandListExecutor::RegisterResourceAlias(references[0]) &&
-		DX12CommandListExecutor::RegisterResourceAlias(references[1]) &&
+	Require(DX12CommandListExecutor::AssignNamedReference(references[0]) &&
+		DX12CommandListExecutor::AssignNamedReference(references[1]) &&
 		gResourceAliases.Resolve(L"ResourceAliasA") == L"ResourceTexture",
 		"prepared references preserve late-bound alias chains");
 	Require(!gResourceAliases.AddNormalized(L"resourcealiasb", L"ResourceTexture") &&
 		gResourceAliases.AddNormalized(L"resourcealiasb", L"ResourceOtherTexture") &&
 		gResourceAliases.Resolve(L"ResourceAliasA") == L"ResourceOtherTexture" &&
-		DX12CommandListExecutor::RegisterResourceAlias(references[2]) &&
-		gResourceAliases.Resolve(L"ResourceAliasA") == L"ResourceAliasA",
-		"unchanged writes are elided, changed targets and explicit removal remain visible");
+		DX12CommandListExecutor::AssignNamedReference(references[2]) &&
+		gResourceAliases.Resolve(L"ResourceAliasA") == L"null",
+		"unchanged writes are elided, changed targets and an explicitly empty destination remain visible");
+	gResourceAliases.Remove(L"ResourceAliasA");
 	gResourceAliases.Remove(L"ResourceAliasB");
 	List native(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	const DX12IaHashState ia{};
@@ -5565,10 +5567,10 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	wrapped->CreateShaderResourceView(texture.Get(), &view, firstSlot);
 	constexpr UINT all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 	const std::string copyRules = "[CommandListSnapshot]\nResourceImage=copy ps-t3\n"
-		"[CommandListCopyVertex]\nResourceImage=copy vs-t3\n"
 		"[CommandListCopyAssigned]\nvs-t3=ResourceImage\nResourceImage=copy vs-t3\n"
 		"vs-t3=null\nResourceImage=copy vs-t3 unless_null\n";
-	std::ofstream(iniPath) << "[ResourceImage]\n" << copyRules;
+	std::ofstream(iniPath) << "[ResourceImage]\n[ResourceOperand]\n[CommandListCopyVertex]\n"
+		"ResourceOperand=ref vs-t3\nResourceImage=ResourceOperand\n";
 	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load graphics-only copy configuration");
 	DX12ModRefreshRuntimeStateAfterReload();
 	List graphicsOnly(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);

@@ -1310,7 +1310,7 @@ enum class DX12PsoKind
 };
 
 
-void ProcessDx12KeyBindingsForFrame(const std::optional<DX12FrameInput> &input);
+void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input);
 
 
 class DX12GraphicsStreamState;
@@ -3555,7 +3555,7 @@ void FillSyntheticBufferBinding(
 
 
 
-void ProcessDx12KeyBindingsForFrame(const std::optional<DX12FrameInput> &input);
+void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input);
 
 
 void AppendShaderOverrideForHashLocked(

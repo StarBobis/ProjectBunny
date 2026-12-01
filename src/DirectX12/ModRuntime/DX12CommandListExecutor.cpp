@@ -172,7 +172,7 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 	if (gHasCommandLists.load(std::memory_order_relaxed) || gHasKeyBindings.load(std::memory_order_relaxed))
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
 	MarkFrameBoundaryStage("key_bindings");
-	ProcessDx12KeyBindingsForFrame(input);
+	ProcessDx12KeyBindingsForFrame(swapChain, input);
 	MarkFrameBoundaryStage("pre_skin_clear");
 
 	std::vector<ID3D12Resource*> releasePreSkinResources;
@@ -902,13 +902,12 @@ bool DX12ModRecordPresentOverlay(
 			continue;
 		}
 		tableHeap->FillDefault(iniParamsTexture->SrvCpuHandle());
-		for (const auto &slot : record.textureSlots) {
-			DX12LoadedResource *resource =
-				DX12DdsTextureLoadUtils::EnsureLoadedDrawTextureSrv(
-					device, commandList, slot.second, record.resolvedTextureSlots);
-			if (!resource || !resource->drawSrvCpu.ptr)
+		for (const auto &[slot, view] : record.textureSlots) {
+			if (!view || view->device != device)
 				continue;
-			tableHeap->CopySrv(slot.first, resource->drawSrvCpu);
+			tableHeap->CopySrv(slot, view->cpu);
+			if (view->resource)
+				channel.RetainTexture(view->resource.Get());
 		}
 
 		ID3D12PipelineState *pipeline =
@@ -1513,6 +1512,43 @@ DX12IaHashState EmptyIaHashState()
 }
 
 
+// A named texture reference keeps the current view even if the source name is rebound.
+bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, DX12CustomComputeSession *session, std::optional<UINT64> generation)
+{
+	const auto reference = action.preparedResourceReference ? action.preparedResourceReference :
+		Bunny::MigotoCommandListParserText::PrepareNamedReference(action.resource, action.value, action.iniNamespace);
+	if (!reference)
+		return false;
+	const auto current = generation.value_or(DX12ModGetReloadGenerationFast());
+	const bool clear = reference->target.empty();
+	const auto name = clear ? std::wstring{} : gResourceAliases.Resolve(reference->target);
+	std::shared_ptr<const DX12TextureView> view;
+	const auto result = clear ? DX12NamedTextureResult::Resolved :
+		DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, name, view);
+	if (result == DX12NamedTextureResult::Unavailable)
+		return true;
+	if (result == DX12NamedTextureResult::Resolved) {
+		if (!clear && !view && reference->unlessNull)
+			return true;
+		if (!DX12DrawTextureCaptureUtils::Save(action.resource, view, current))
+			return true;
+	} else {
+		if (reference->unlessNull) {
+			const bool recorded = (list && DX12CustomComputeBufferSnapshotSize(list, name, session)) ||
+				(session && session->writtenTextures.contains(Bunny::IniDocumentText::ToLower(name)));
+			if (!recorded && !EnsureLoadedResourceForCommandList(device, name))
+				return true;
+		}
+		gResourceAliases.AddNormalized(reference->normalizedName, reference->target);
+	}
+	if (session)
+		session->snapshots.erase(reference->normalizedName);
+	if (list)
+		DX12ForgetRecordingBufferSnapshot(list, reference->normalizedName, true);
+	return true;
+}
+
 // File-local: the only caller is ExecuteCommandListActions in this file. It used
 // to be declared in the mod-runtime internal header, which is what made the
 // executor header look like it needed half of that header's interface.
@@ -1603,10 +1639,10 @@ void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
 	else if (!MigotoCommandVmUtils::PersistDirty())
 		return;
-	ProcessDx12KeyBindingsForFrame(input);
+	ProcessDx12KeyBindingsForFrame(swapChain, input);
 }
 
-void ProcessDx12KeyBindingsForFrame(const std::optional<DX12FrameInput> &input)
+void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
 		return;
@@ -1627,7 +1663,7 @@ void ProcessDx12KeyBindingsForFrame(const std::optional<DX12FrameInput> &input)
 			MarkFrameBoundaryStage("key_bindings_locked");
 			if (input && input->generation == gReloadGeneration) {
 				Bunny::MigotoKeyBindingUtils::ProcessBindings(gKeyBindings, gKeyFrame, DX12HuntingHotkeys::KeyDown, input->controllers,
-					[](const std::wstring &name, bool post) { DX12CommandListExecutor::RunKeyCommandPhase(name, post); },
+					[swapChain](const std::wstring &name, bool post) { DX12CommandListExecutor::RunKeyCommandPhase(name, post, 0, swapChain); },
 					GetTickCount64, input->blocked);
 			} else if (!gKeyFrame.pending.empty()) {
 				// Blocked or pre-reload input cannot deliver edges. Active transitions still advance.

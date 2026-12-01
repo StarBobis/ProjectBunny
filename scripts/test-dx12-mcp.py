@@ -874,7 +874,36 @@ def run(client, target, work):
     both = copied_image.replace("[ResourceGameImage]", "ResourceLive=ref ps-t3\n[ResourceGameImage]\n[ResourceLive]")
     check_uncaptured_uav(struct.pack("<2I", 207, 239) + bytes(40), "cs-t8=ResourceGameImage\ncs-t9=ResourceLive",
                          both, capture_previous_draw=True)
+    # Both implicit assignments take independent copies. The explicit named
+    # reference sees the new pixels even after its source name is cleared.
+    named = captured_image.replace("ResourceGameImage=ref ps-t3",
+        "ResourceSlot=ps-t3\nResourceLive=ref ps-t3\nResourceChoice=ref ResourceLive\n"
+        "ResourceSaved=copy ResourceChoice\nResourceGameImage=ResourceSaved\n"
+        "ResourceHeld=ref ResourceChoice\nResourceChoice=null\nResourceSaved=null\n"
+        "ResourceGameImage=copy ResourceSaved unless_null\nResourceSlot=ResourceChoice unless_null\n"
+        "ResourceCleared=ref ResourceSlot\nResourceCleared=ResourceChoice\n")
+    named += "[ResourceSlot]\n[ResourceSaved]\n[ResourceLive]\n[ResourceChoice]\n[ResourceHeld]\n[ResourceCleared]\n"
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> images[5]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){[unroll]for(uint i=0;i<5;i++)"
+        "dst.Store(4*i,(uint)round(255*images[i].Load(int3(3,0,0)).r));}", encoding="ascii")
+    check_uncaptured_uav(struct.pack("<5I", 207, 207, 239, 0, 0) + bytes(28),
+                         "cs-t8=ResourceSlot\ncs-t9=ResourceGameImage\ncs-t10=ResourceHeld\n"
+                         "cs-t11=ResourceSaved\ncs-t12=ResourceCleared", named, capture_previous_draw=True)
     mutate.unlink()
+    files = "[Constants]\nglobal $file_init=0\n" + captured_image.replace("ResourceGameImage=ref ps-t3",
+        "if $file_init == 0\n$file_init=1\nResourceWork=ref ResourceLinear\nResourceHeld=ref ResourceWork\nResourceWork=ref ResourceGamma\n"
+        "ResourceGameImage=copy ResourceWork\nResourceWork=null\nResourceHeld=ref ResourceEmpty unless_null\nResourceBefore=ref ResourceEmpty\n"
+        "ResourceEmpty=ref ResourceGamma\n"
+        "ResourceHeld=ref ResourceMissing unless_null\nResourceCleared=ref ResourceGamma\nResourceCleared=null unless_null\nendif")
+    files += ("[ResourceLinear]\nfilename=gray.dds\ncolor_space=Linear\n[ResourceGamma]\nfilename=gray.dds\n"
+              "color_space=sRGB\n[ResourceWork]\n[ResourceHeld]\n[ResourceBefore]\n[ResourceEmpty]\ntype=Texture2D\n[ResourceCleared]\n")
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> images[4]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){[unroll]for(uint i=0;i<4;i++)"
+        "dst.Store(4*i,(uint)round(255*images[i].Load(int3(0,0,0)).r));}", encoding="ascii")
+    check_uncaptured_uav(struct.pack("<4I", 128, 55, 0, 0) + bytes(32),
+                         "cs-t8=ResourceHeld\ncs-t9=ResourceGameImage\ncs-t10=ResourceCleared\ncs-t11=ResourceBefore", files, capture_previous_draw=True)
     # Write an independent graphics descriptor on each frame. The proxy matches
     # the real game texture hash at CreateShaderResourceView, then the workload
     # copies the physical SRV twice. The original compute t1 stays untouched.

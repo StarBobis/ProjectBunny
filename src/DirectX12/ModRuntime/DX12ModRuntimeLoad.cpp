@@ -1583,13 +1583,19 @@ bool DX12ModRuntimeLoad(
 		 ShaderRegexesHaveDescriptorTextureOverrideTrigger(shaderRegexes, commandLists));
 	const bool hasCustomCompute = std::any_of(customShaderElements.begin(), customShaderElements.end(),
 		[](const auto &entry) { return entry.second.IsComputeOnly(true); });
-	// A graphics texture copy reads game states even when the INI has no custom CS.
-	const bool usesCapturedTextures = std::ranges::any_of(iniLoad.document.Sections(), [hasCustomCompute](const auto &section) {
-		return std::ranges::any_of(section.entries, [hasCustomCompute](const auto &entry) {
-			const auto source = DX12GraphicsTextureSource::Parse(entry.value);
-			return source && (source->copy || hasCustomCompute);
-		});
-	});
+	bool capturesSlot = false, copiesSlot = false, copiesName = false;
+	for (const auto &section : iniLoad.document.Sections()) {
+		for (const auto &entry : section.entries) {
+			if (!entry.hasEquals || !Bunny::MigotoCommandListParserText::IsResourceAssignmentKey(entry.key))
+				continue;
+			if (const auto source = DX12GraphicsTextureSource::Parse(entry.value)) {
+				capturesSlot |= source->resource.empty();
+				copiesSlot |= source->resource.empty() && source->copy;
+				copiesName |= !source->resource.empty() && source->copy;
+			}
+		}
+	}
+	const bool usesCapturedTextures = copiesSlot || (capturesSlot && (hasCustomCompute || copiesName));
 	BuildDx12RuntimeEffectIndexes(
 		textureOverrides, commandLists,
 		&commandListRuntimeEffect,

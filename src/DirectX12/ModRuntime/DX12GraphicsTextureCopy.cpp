@@ -4,13 +4,15 @@
 std::optional<DX12GraphicsTextureSource> DX12GraphicsTextureSource::Parse(const std::wstring &value)
 {
 	DX12GraphicsTextureSource source;
-	source.copy = !_wcsnicmp(value.c_str(), L"copy ", 5);
-	if (!source.copy && _wcsnicmp(value.c_str(), L"ref ", 4))
-		return {};
-	auto text = Bunny::IniDocumentText::Trim(value.substr(source.copy ? 5 : 4));
-	source.unlessNull = Bunny::MigotoCommandListParserText::HasUnlessNullSuffix(text);
-	if (source.unlessNull)
-		text = Bunny::IniDocumentText::Trim(text.substr(0, text.size() - std::wstring_view(L" unless_null").size()));
+	const bool explicitCopy = !_wcsnicmp(value.c_str(), L"copy ", 5);
+	const bool reference = !_wcsnicmp(value.c_str(), L"ref ", 4);
+	source.copy = !reference; // A DX11 custom resource destination defaults to a full copy.
+	auto text = Bunny::IniDocumentText::Trim(value.substr(explicitCopy ? 5 : reference ? 4 : 0));
+	source.unlessNull = Bunny::MigotoCommandListParserText::StripUnlessNull(text);
+	if (!_wcsicmp(text.c_str(), L"null") || MigotoIniCommandListUtils::StartsWithI(text, L"Resource")) {
+		source.resource = std::move(text);
+		return source;
+	}
 	if (!Bunny::MigotoCommandListParser::ParseTarget(text, &source.target) ||
 		source.target.kind != Bunny::CommandListTargetKind::ShaderResource ||
 		(source.target.stage != Bunny::CommandListShaderStage::Pixel && source.target.stage != Bunny::CommandListShaderStage::Vertex))

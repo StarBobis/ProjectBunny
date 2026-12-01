@@ -9,13 +9,17 @@ Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 	return Bunny::CompileCpuCommandLists(ini, std::move(roots));
 }
 
-bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool post, unsigned depth)
+bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool post, unsigned depth, IDXGISwapChain *swapChain)
 {
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
 	return Bunny::RunCpuCommandPhase(gKeyCommandLists, name, post,
 		[](const std::wstring &section) { return !IsRegisteredCustomShaderElement(section); },
-		[](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
-			if (!ApplyDx12CommandVmAction(vm, action, false) &&
-				action.kind == Bunny::CommandListActionKind::ResourceAssignment && !RegisterResourceAlias(action))
+		[&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
+			if (ApplyDx12CommandVmAction(vm, action, false) || action.kind != Bunny::CommandListActionKind::ResourceAssignment)
+				return;
+			if (!device && swapChain && action.preparedResourceReference && !action.preparedResourceReference->target.empty())
+				swapChain->GetDevice(IID_PPV_ARGS(&device));
+			if (!AssignNamedReference(action, device.Get()))
 				DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S (no GPU context in Key)", action.value.c_str());
 		}, depth);
 }

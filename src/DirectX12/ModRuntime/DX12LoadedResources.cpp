@@ -658,6 +658,37 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 	return record;
 }
 
+DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const std::wstring &name, std::shared_ptr<const DX12TextureView> &view)
+{
+	if (!_wcsicmp(name.c_str(), L"null"))
+		return DX12NamedTextureResult::Resolved;
+	// A same-recording buffer snapshot takes precedence over the section's static type.
+	if (list && DX12CustomComputeBufferSnapshotSize(list, name, session))
+		return DX12NamedTextureResult::OtherResource;
+	AcquireSRWLockShared(&gModLock);
+	const auto loaded = gLoadedResources.find(name);
+	if (loaded != gLoadedResources.end())
+		view = loaded->second.primaryTextureView;
+	const auto config = gModResources.find(name);
+	const bool staticSection = !view && config != gModResources.end() && !config->second.recordingComputeResource;
+	const bool textureSection = staticSection && DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(config->second);
+	const bool fileTexture = textureSection && (!config->second.filename.empty() || !config->second.data.empty());
+	const bool empty = staticSection && config->second.filename.empty() && config->second.data.empty() &&
+		(textureSection || (config->second.type.empty() && !config->second.hasByteWidth && !config->second.hasStride && !config->second.hasArraySize)) &&
+		(loaded == gLoadedResources.end() || (!loaded->second.resource && !loaded->second.uavResource && !loaded->second.srvResource));
+	ReleaseSRWLockShared(&gModLock);
+	if (view)
+		return !device || view->device == device ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::Unavailable;
+	if (fileTexture && device) {
+		DX12DdsTextureLoadUtils::EnsureResidentTexture(device, name, false, &view);
+		if (view && view->device != device)
+			return DX12NamedTextureResult::Unavailable;
+		return DX12NamedTextureResult::Resolved; // An unavailable file yields an empty source, including for unless_null.
+	}
+	return empty ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::OtherResource;
+}
+
 bool DX12DrawTextureCaptureUtils::ReadView(ID3D12Device *device, SIZE_T cpuHandle,
 	std::shared_ptr<const DX12TextureView> &view)
 {
@@ -733,6 +764,11 @@ bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shar
 		return false;
 	}
 	auto &entry = gLoadedResources[name];
+	if (entry.primaryTextureView == pinned) {
+		gResourceAliases.Remove(name);
+		ReleaseSRWLockExclusive(&gModLock);
+		return true;
+	}
 	ReleaseLoadedResourceObjects(&entry);
 	entry = DX12LoadedResource();
 	entry.name = name;
