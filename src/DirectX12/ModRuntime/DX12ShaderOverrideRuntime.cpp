@@ -282,7 +282,7 @@ Bunny::ShaderOverrideConfig MakeShaderOverrideFromRegex(
 }
 
 
-static float StageFilterValueLocked(UINT64 hash, const std::string &model, bool explicitFile)
+static float StageFilterValueLocked(UINT64 hash, const std::string &model, bool explicitFile, bool boundDxilPatch)
 {
 	const auto direct = gShaderOverrides.find(hash);
 	bool matched = direct != gShaderOverrides.end();
@@ -293,7 +293,7 @@ static float StageFilterValueLocked(UINT64 hash, const std::string &model, bool 
 				!ShaderRegexHasExecutableCommands(group, !gTextureOverrides.empty()) &&
 				!(model.starts_with("cs_") && DX12DispatchRegexHasCommandsLocked(group.section)))
 				continue;
-			if (!DX12ShaderRegexMatchedLocked(group, hash, model))
+			if (!DX12ShaderRegexMatchedLocked(group, hash, model, boundDxilPatch))
 				continue;
 			matched = true;
 			migoto::LinkShaderFilterIndex(index, group.filterIndex);
@@ -337,7 +337,8 @@ float DX12ReadBoundShaderFilter(ID3D12GraphicsCommandList *commandList, size_t s
 	DX12PsoShaderInfo info;
 	if (DX12GetPipelineStateShaderInfo(pipeline, &info)) {
 		const auto set = [&](size_t i, UINT64 hash, const std::string &model) {
-			entry.values[i] = StageFilterValueLocked(hash, model, (explicitStages & (1u << i)) != 0);
+			entry.values[i] = StageFilterValueLocked(hash, model, (explicitStages & (1u << i)) != 0,
+				(explicitStages & DX12BoundDxilRegexBit(i)) != 0);
 		};
 		info.VisitGraphicsStages([&](migoto::GraphicsShaderStage shader, const char *, UINT64 hash, const std::string &model) {
 			set(static_cast<size_t>(shader), hash, model);
@@ -353,14 +354,14 @@ void AppendShaderRegexForShaderLocked(
 	uint64_t hash,
 	const std::string &shaderModel,
 	std::vector<Bunny::ShaderOverrideConfig> *regexConfigs,
-	std::unordered_set<std::wstring> *seen)
+	std::unordered_set<std::wstring> *seen, bool boundDxilPatch)
 {
 	if (!hash || shaderModel.empty() || !regexConfigs || !seen)
 		return;
 
 	for (const auto &item : gShaderRegexes) {
 		const Bunny::ShaderRegexConfig &regex = item.second;
-		if (!DX12ShaderRegexMatchedLocked(regex, hash, shaderModel))
+		if (!DX12ShaderRegexMatchedLocked(regex, hash, shaderModel, boundDxilPatch))
 			continue;
 		if (!seen->insert(regex.section).second)
 			continue;
@@ -1133,7 +1134,8 @@ static void BuildGraphicsOverrideMatchLocked(const DX12PsoShaderInfo &info, unsi
 	info.VisitGraphicsStages([&](migoto::GraphicsShaderStage stage, const char *, UINT64 hash, const std::string &model) {
 		AppendShaderOverrideForHashLocked(hash, &matchCache.drawConfigs, &seen);
 		if (!(explicitStages & (1u << static_cast<unsigned>(stage))))
-			AppendShaderRegexForShaderLocked(hash, model, &matchCache.regexDrawConfigs, &regexSeen);
+			AppendShaderRegexForShaderLocked(hash, model, &matchCache.regexDrawConfigs, &regexSeen,
+				(explicitStages & DX12BoundDxilRegexBit(static_cast<size_t>(stage))) != 0);
 	});
 	bool drawDirectHasNonTextureEffect = false;
 	matchCache.drawDirectTargetPlan =
@@ -2338,13 +2340,15 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 
 
 // An accepted explicit copy of the game bytecode also suppresses ShaderRegex.
-static unsigned ExplicitShaderStages(const DX12BinaryPipeline *pipeline)
+static unsigned BoundShaderStages(const DX12BinaryPipeline *pipeline)
 {
 	unsigned mask = 0;
 	if (pipeline) {
 		for (size_t i = 0; i < pipeline->shaders.size(); ++i)
-			if (pipeline->shaders[i] && !pipeline->shaders[i]->fromRegex)
+			if (pipeline->shaders[i] && !pipeline->shaders[i]->FromRegex())
 				mask |= 1u << i;
+			else if (pipeline->shaders[i] && pipeline->shaders[i]->source == DX12ShaderFixSource::DxilRegex)
+				mask |= DX12BoundDxilRegexBit(i);
 	}
 	return mask;
 }
@@ -2367,7 +2371,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	const auto found = gPsoRecords.find(pipelineState);
 	if (found == gPsoRecords.end() || found->second.replacementNoopGeneration == generation) {
 		if (explicitStages && found != gPsoRecords.end())
-			*explicitStages = ExplicitShaderStages(found->second.previousReplacement.get());
+			*explicitStages = BoundShaderStages(found->second.previousReplacement.get());
 		ReleaseSRWLockShared(&gModLock);
 		return {};
 	}
@@ -2375,7 +2379,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	if (source.replacement) {
 		auto cached = source.replacement;
 		if (explicitStages)
-			*explicitStages = ExplicitShaderStages(cached.get());
+			*explicitStages = BoundShaderStages(cached.get());
 		ReleaseSRWLockShared(&gModLock);
 		return cached;
 	}
@@ -2448,7 +2452,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 			const auto *bound = result.get();
 			if (!bound && target.replacementNoopGeneration == generation)
 				bound = target.previousReplacement.get();
-			*explicitStages = ExplicitShaderStages(bound);
+			*explicitStages = BoundShaderStages(bound);
 		}
 	}
 	ReleaseSRWLockExclusive(&gModLock);

@@ -74,7 +74,7 @@ struct DX12ShaderFixIndex {
 		for (size_t i = 0; i < hashes.size(); ++i) {
 			const auto &stage = previous->shaders[i];
 			// Regex stages are recomputed from the original under the new configuration.
-			if (!stage || (!stage->fromRegex && (scanError || hashes[i].contains(stage->hash))))
+			if (!stage || (!stage->FromRegex() && (scanError || hashes[i].contains(stage->hash))))
 				continue;
 			if (!filtered)
 				filtered = std::make_shared<DX12BinaryPipeline>(*previous);

@@ -155,6 +155,7 @@ add_library(DirectX12 SHARED
 
     # Shader dump & hunt
     ShaderTools/DX12ShaderDump.cpp
+    ShaderTools/DX12DxilAssembly.cpp
     ShaderTools/DX12ShaderModelParse.h
     ShaderTools/DX12ShaderHunt.cpp
     ShaderTools/DX12NativeOverlay.cpp

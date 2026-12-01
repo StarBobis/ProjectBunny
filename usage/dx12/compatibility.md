@@ -13,17 +13,17 @@
 | Present、CommandList | 可用；post 和嵌套边界不同 |
 | ShaderRegex 无 Pattern 的模型筛选 | 可用 |
 | ShaderRegex PCRE2 Pattern 指令匹配 | DXBC SM4／SM5、DXIL SM6 可用，支持 F10 重载 |
-| ShaderRegex Pattern.Replace | DXBC 图形与计算着色器可用，支持捕获引用和 F10 重载 |
+| ShaderRegex Pattern.Replace | DXBC 和保持原管线接口的 DXIL 图形与计算着色器可用，支持捕获引用和 F10 重载 |
 | ShaderRegex InsertDeclarations 与 temps | DXBC SM4／SM5 支持逐行插入声明和分配临时寄存器 |
 | 显式 ShaderFixes 与 ShaderRegex 绘制命令 | 按实际绑定的着色器阶段决定优先级，支持 F10 和历史文件回退 |
 | 着色器 `filter_index` | 可从命令列表读取六个阶段的索引，支持 ShaderOverride 和 ShaderRegex |
 | ShaderRegex 磁盘缓存 | DXBC 支持跨启动复用命中、未命中和补丁，DXIL 支持复用命中和未命中，见[缓存配置](./shaders#跨启动复用-shaderregex-结果) |
-| ShaderRegex DXIL 指令改写 | 可用 HLSL 或编译后的二进制替换整个着色器，DXIL 文本改写待实现 |
+| ShaderRegex DXIL 指令改写 | 从 F9 导出的 DXIL 文本改写指令，保留根签名，使用 DXC 重新汇编和签名验证 |
 | Pool、Region、动态槽与槽范围 | 不支持 DX11 扩展语法 |
 | 资源 getter、`@/#`、dHash | 绘制和派发命令列表可读取命名资源的 `->width`、`->height`、`->array`、`->mips`，用法见[表达式](./expressions#读取命名资源的纹理属性) |
 | 一元数学函数、二进制字面量、幂、float32 位模式比较、位运算、位移 | 可用，见[表达式](./expressions) |
 | `random(上限)` | 可用，支持变量、负上限和嵌套表达式 |
-| `locked` | 待实现 |
+| `locked` | 支持只读全局标量，声明和持久化规则见[表达式](./expressions) |
 | clear | 可清除命名的可写计算缓冲区，见[命令列表](./command-lists) |
 | store | 绘制和派发命令列表可从命名上传缓冲区读取 float32 到标量，见[命令列表](./command-lists#从命名缓冲区读取标量) |
 | dump、analyse_options | 无同等通用命令，抓取用 F8/F9 |

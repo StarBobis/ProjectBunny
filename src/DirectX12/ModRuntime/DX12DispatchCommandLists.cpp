@@ -14,6 +14,7 @@ struct DX12DispatchCommandPlan {
 	UINT64 generation;
 	const std::wstring *direct = nullptr;
 	std::vector<const std::wstring *> regex;
+	std::optional<std::vector<const std::wstring *>> dxilPatchRegex;
 };
 
 namespace {
@@ -208,22 +209,28 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 	const auto direct = gShaderOverrides.find(shader.cs);
 	unconditionalSkip = direct != gShaderOverrides.end() && direct->second.handlingSkip;
 	if (plan.programs) {
+		const auto patch = DX12ShaderRegexPatchLocked(shader.cs);
+		if (patch && patch->source == DX12ShaderFixSource::DxilRegex)
+			plan.dxilPatchRegex.emplace();
 		if (direct != gShaderOverrides.end())
 			plan.direct = FindRoot(*plan.programs, direct->second.section);
 		for (const auto &[name, group] : gShaderRegexes) {
 			const auto *root = FindRoot(*plan.programs, group.section);
 			if (root && DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel))
 				plan.regex.push_back(root);
+			if (root && plan.dxilPatchRegex && DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel, true))
+				plan.dxilPatchRegex->push_back(root);
 		}
 	}
 	// Preserve the original constant-time skip path when it is the sole command.
-	if (plan.direct && plan.regex.empty() && unconditionalSkip) {
+	const bool hasRegex = !plan.regex.empty() || (plan.dxilPatchRegex && !plan.dxilPatchRegex->empty());
+	if (plan.direct && !hasRegex && unconditionalSkip) {
 		const auto &body = plan.programs->lists.at(*plan.direct);
 		if (body.pre.size() == 1 && body.pre.front().kind == Bunny::CommandListActionKind::HandlingSkip && body.post.empty())
 			plan.direct = nullptr;
 	}
 	ReleaseSRWLockExclusive(&gModLock);
-	if (!plan.direct && plan.regex.empty())
+	if (!plan.direct && !hasRegex)
 		return {};
 	return std::make_shared<const DX12DispatchCommandPlan>(std::move(plan));
 }
@@ -232,7 +239,9 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const DX12GameDispatch &issueGame)
 {
 	const bool linkRegex = (explicitStages & (1u << DX12ShaderFixIndex::compute)) == 0;
-	if (!plan.direct && !linkRegex) {
+	const auto &regex = (explicitStages & DX12BoundDxilRegexBit(DX12ShaderFixIndex::compute)) && plan.dxilPatchRegex ?
+		*plan.dxilPatchRegex : plan.regex;
+	if (!plan.direct && (!linkRegex || regex.empty())) {
 		issueGame(nullptr);
 		return;
 	}
@@ -383,7 +392,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		if (plan.direct && !run(*plan.direct))
 			return;
 		if (linkRegex)
-			for (const auto *root : plan.regex)
+			for (const auto *root : regex)
 				if (!run(*root))
 					break;
 	};

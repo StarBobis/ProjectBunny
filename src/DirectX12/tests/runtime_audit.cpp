@@ -4004,7 +4004,7 @@ std::string DisassembleRegexPixel(ID3D12PipelineState *pipeline)
 	auto binary = DX12ModGetReplacementPipelineState(DX12WrapperRuntimeUtils::UnwrapPipelineState(pipeline));
 	Require(binary && binary->pipeline, "WARP accepted a native regex pipeline");
 	const auto &pixel = binary->shaders[DX12GraphicsShaderFields.size() - 1];
-	Require(pixel && pixel->fromRegex && !pixel->bytes.empty(), "patched pixel bytecode available for native decoding");
+	Require(pixel && pixel->FromRegex() && !pixel->bytes.empty(), "patched pixel bytecode available for native decoding");
 	ComPtr<ID3DBlob> decoded;
 	Check(D3DDisassemble(pixel->bytes.data(), pixel->bytes.size(), 0, nullptr, &decoded));
 	return static_cast<const char *>(decoded->GetBufferPointer());
