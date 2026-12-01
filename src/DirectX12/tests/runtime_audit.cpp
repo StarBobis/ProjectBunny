@@ -29,6 +29,9 @@
 #include "tests/IniConstantsAbortCases.h"
 #include "tests/IniPresentPhaseCases.h"
 #include "tests/ShaderRegexPatternCases.h"
+#include "ModRuntime/DX12CustomShaderCompile.h"
+#include "ShaderRegexCache.h"
+#include "ShaderTools/DX12DxilDisassembly.h"
 #include "tests/IniHuntingModeCases.h"
 #include "tests/IniGraphicsConstantCases.h"
 #include <iomanip>
@@ -7766,6 +7769,8 @@ void TestPipelineLifetime(ID3D12Device *device)
 	std::filesystem::remove(fixture);
 }
 
+#include "dxil_shader_regex.inc"
+
 void TestCachedComputePipeline(ID3D12Device *device)
 {
 	ComPtr<ID3D12Device2> native;
@@ -9086,6 +9091,10 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--pipeline-lifetime")) {
 			TestPipelineLifetime(device.Get());
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--dxil-shader-regex")) {
+			TestDxilShaderRegex(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--cached-compute-pipeline")) {

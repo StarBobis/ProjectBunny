@@ -2,6 +2,7 @@
 #include "D3D_Shaders/stdafx.h"
 #include "DX12ShaderFixFiles.h"
 #include "DX12ShaderRegexCache.h"
+#include "ShaderTools/DX12DxilDisassembly.h"
 
 namespace {
 static_assert(migoto::ShaderRegexTempLimit == D3D12_COMMONSHADER_TEMP_REGISTER_COUNT);
@@ -37,6 +38,7 @@ bool hasPatches = false;
 struct ShaderMatchWork {
 	const char *stage;
 	UINT64 hash;
+	bool dxil;
 	std::shared_ptr<const DX12ShaderRegexCache> cache;
 	std::vector<ShaderRule> rules;
 	ShaderMatches result;
@@ -44,9 +46,12 @@ struct ShaderMatchWork {
 
 void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &model, std::vector<ShaderMatchWork> &work)
 {
-	if (!hash || model.size() < 6 || (model[3] != '4' && model[3] != '5') || shaderMatches.contains(hash))
+	if (!hash || model.size() < 6 || shaderMatches.contains(hash))
 		return;
-	ShaderMatchWork shader{stage, hash, diskCache};
+	const bool dxil = model[3] == '6';
+	if (!dxil && model[3] != '4' && model[3] != '5')
+		return;
+	ShaderMatchWork shader{stage, hash, dxil, diskCache};
 	for (const auto &[name, group] : gShaderRegexes) {
 		if (!group.excludedHashes.contains(hash) && ShaderModelMatchesRegex(group, model))
 			shader.rules.push_back({group.groupIndex, group.pattern, group.edits});
@@ -93,7 +98,16 @@ bool MatchInstructions(ShaderMatchWork &shader)
 {
 	auto bytes = DX12CopyOriginalShaderBytecode(shader.stage, shader.hash);
 	std::vector<byte_t> assembly;
-	{
+	Microsoft::WRL::ComPtr<IDxcBlobUtf8> dxil;
+	std::string_view original;
+	if (shader.dxil) {
+		dxil = DX12DisassembleDxil(bytes);
+		if (!dxil) {
+			DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,dxil_disassembly_failed=1", shader.stage, shader.hash);
+			return false;
+		}
+		original = {dxil->GetStringPointer(), dxil->GetStringLength()};
+	} else {
 		// The shared disassembler records unrecognised encodings in its process-wide lookup table.
 		const std::lock_guard lock(gDX12ShaderAssemblyLock);
 		try {
@@ -106,8 +120,8 @@ bool MatchInstructions(ShaderMatchWork &shader)
 			DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,disassembly=%s", shader.stage, shader.hash, error.what());
 			return false;
 		}
+		original = {reinterpret_cast<const char *>(assembly.data()), assembly.size()};
 	}
-	const std::string_view original(reinterpret_cast<const char *>(assembly.data()), assembly.size());
 	std::optional<std::string> edited;
 	bool patched = false;
 	bool cacheable = true;
@@ -141,17 +155,6 @@ bool MatchInstructions(ShaderMatchWork &shader)
 
 void ResolveShader(ShaderMatchWork &shader, uint64_t generation)
 {
-	if (shader.cache) {
-		std::vector<uint32_t> eligible;
-		for (const auto &rule : shader.rules)
-			eligible.push_back(rule.index);
-		std::vector<unsigned char> bytes;
-		if (shader.cache->Read(shader.hash, shader.stage, eligible, shader.result.groups, bytes)) {
-			if (!bytes.empty())
-				shader.result.patch = std::make_shared<DX12FixedShader>(shader.hash, std::move(bytes), true);
-			return;
-		}
-	}
 	bool needsAssembly = false;
 	for (const auto &rule : shader.rules) {
 		if (rule.pattern)
@@ -159,12 +162,31 @@ void ResolveShader(ShaderMatchWork &shader, uint64_t generation)
 		else
 			shader.result.groups.push_back(rule.index);
 	}
+	std::string_view renderer;
+	if (shader.cache && shader.dxil) {
+		// Model-only SM6 rules need neither the DXC module nor instruction cache files.
+		if (needsAssembly)
+			renderer = DX12DxilDisassemblerVersion();
+		if (renderer.empty())
+			shader.cache.reset();
+	}
+	if (shader.cache) {
+		std::vector<uint32_t> eligible;
+		for (const auto &rule : shader.rules)
+			eligible.push_back(rule.index);
+		std::vector<unsigned char> bytes;
+		if (shader.cache->Read(shader.hash, shader.stage, eligible, shader.result.groups, bytes, renderer)) {
+			if (!bytes.empty())
+				shader.result.patch = std::make_shared<DX12FixedShader>(shader.hash, std::move(bytes), true);
+			return;
+		}
+	}
 	const bool complete = !needsAssembly || MatchInstructions(shader);
 	std::sort(shader.result.groups.begin(), shader.result.groups.end());
 	if (complete && shader.cache) {
 		const auto bytes = shader.result.patch ? std::span<const unsigned char>(shader.result.patch->bytes) :
 			std::span<const unsigned char>{};
-		shader.cache->Store(shader.hash, shader.stage, shader.result.groups, bytes, generation);
+		shader.cache->Store(shader.hash, shader.stage, shader.result.groups, bytes, generation, renderer);
 	}
 }
 }

@@ -50,6 +50,12 @@
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
 
+## 2026-12-01 交接 · 第 93 轮（并行）
+
+SM6 ShaderRegex 的 Pattern 可匹配与 F9 导出一致的 DXIL 反汇编文本。命中后进入绘制或派发命令列表，支持阶段、模型小版本、排除哈希和 F10。DXIL 磁盘缓存区分产生文本的 DXC 版本和提交信息。此轮的 SM6 文本匹配不执行 Replace、声明插入或临时寄存器编辑。混合组中合法的 SM4/SM5 规则仍照常执行。[兼容性说明](../usage/dx12/compatibility.md)
+
+分支 `33a87e6` 的四项 Release CTest 通过。真实 DXC 编译 CS、VS 和 PS 后在 WARP 执行，验证派发 pre/post、图形两个阶段触发一次、排除与重载后命中及失配、磁盘缓存和未改写标记。跨 DXC 版本及实机游戏尚待验证。
+
 ## 2026-12-01 交接 · 第 92 轮（并行）
 
 TextureOverride 可以用 `match_depth`、`match_array`、`match_mips` 匹配底层纹理。深度适用于 3D，数组层数适用于 1D 和 2D，mip 数适用于所有纹理。仅暴露少量层或 mip 的视图仍按完整资源匹配。创建时请求完整 mip 链，会从基础维度还原实际级数。[纹理覆盖用法](../usage/dx12/texture-overrides.md)

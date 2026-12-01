@@ -42,7 +42,7 @@ global $enabled = 1
 | `[TextureOverride名称]` | 资源与绘制匹配 |
 | `[ShaderOverride名称]` | 按着色器 Hash 匹配 |
 | `[CustomShader名称]` | 自定义绘制/计算 |
-| `[ShaderRegex名称]` | 按模型、排除哈希和 DXBC 指令匹配运行绘制命令，或用 Pattern.Replace 改写图形与计算着色器 |
+| `[ShaderRegex名称]` | 按模型、排除哈希和 DXBC／DXIL 指令匹配运行绘制或派发命令，在 DXBC 上还可用 Pattern.Replace 改写图形与计算着色器 |
 
 解析器识别部分 DX11 节名用于兼容，不等于运行时实现其功能。完整边界见[兼容范围](./compatibility)。
 

@@ -10,6 +10,9 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "DX12ShaderModelParse.h"
+#include "DX12DxilDisassembly.h"
+#include "ShaderDirectory.h"
+#include <mutex>
 #include "Core/Models/DX12PipelineStream.h"
 
 #include <Windows.h>
@@ -67,10 +70,6 @@ typedef HRESULT(WINAPI *PFN_D3D_DISASSEMBLE)(
 
 static HMODULE gD3DCompiler = nullptr;
 static PFN_D3D_DISASSEMBLE gD3DDisassemble = nullptr;
-
-static HMODULE gDXCompiler = nullptr;
-static DxcCreateInstanceProc gDxcCreateInstance = nullptr;
-static IDxcCompiler3 *gDxcCompiler = nullptr;
 
 // Shader-model container parsing lives in DX12ShaderModelParse.h: pure C++,
 // no D3D12 dependency, so the F-201b audit binary exercises the same rules.
@@ -298,40 +297,40 @@ static bool EnsureD3DDisassemble()
 	return true;
 }
 
-static bool EnsureDXILDisassemble()
+static DxcCreateInstanceProc DxilDisassemblerFactory()
 {
-	if (gDxcCompiler)
-		return true;
-
-	if (!gDXCompiler) {
+	static std::mutex mutex;
+	static HMODULE module = nullptr;
+	static DxcCreateInstanceProc create = nullptr;
+	const std::lock_guard lock(mutex);
+	if (!module) {
 		const wchar_t *sdkPath =
 			L"C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64\\dxcompiler.dll";
 		if (PathFileExistsW(sdkPath))
-			gDXCompiler = LoadLibraryW(sdkPath);
-		if (!gDXCompiler)
-			gDXCompiler = LoadLibraryW(L"dxcompiler.dll");
+			module = LoadLibraryW(sdkPath);
+		if (!module)
+			module = LoadLibraryW(L"dxcompiler.dll");
+		if (!module) {
+			const auto bundled = migoto::ResolveShaderDirectory(DX12RuntimeState::GetModule(), L"dxcompiler.dll");
+			module = LoadLibraryW(bundled.c_str());
+		}
 	}
+	if (module && !create)
+		create = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(module, "DxcCreateInstance"));
+	return create;
+}
 
-	if (!gDXCompiler) {
-		DX12_LOG_TEXT("Failed to load dxcompiler.dll for DXIL disassembly, error=%lu\n",
-			GetLastError());
-		return false;
+static IDxcCompiler3 *DxilDisassembler()
+{
+	// DXC objects are created and used on the same thread. F9 and different
+	// PSO recording threads can disassemble independently using the same DLL.
+	static thread_local Microsoft::WRL::ComPtr<IDxcCompiler3> compiler;
+	if (!compiler) {
+		const auto create = DxilDisassemblerFactory();
+		if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
+			return nullptr;
 	}
-
-	gDxcCreateInstance = reinterpret_cast<DxcCreateInstanceProc>(
-		GetProcAddress(gDXCompiler, "DxcCreateInstance"));
-	if (!gDxcCreateInstance) {
-		DX12_LOG_TEXT("Failed to find DxcCreateInstance in dxcompiler.dll\n");
-		return false;
-	}
-
-	HRESULT hr = gDxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&gDxcCompiler));
-	if (FAILED(hr) || !gDxcCompiler) {
-		DX12_LOG_TEXT("Failed to create IDxcCompiler3 for DXIL disassembly hr=0x%lx\n", hr);
-		return false;
-	}
-
-	return true;
+	return compiler.Get();
 }
 
 static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const ShaderRecord &record, bool &skipped)
@@ -354,46 +353,49 @@ static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const Sh
 	return written;
 }
 
-static bool WriteDXILDisassemblyFile(const std::filesystem::path &path, const ShaderRecord &record, bool &skipped)
+Microsoft::WRL::ComPtr<IDxcBlobUtf8> DX12DisassembleDxil(std::span<const uint8_t> bytecode)
 {
-	if (!EnsureDXILDisassemble())
-		return false;
-
-	DxcBuffer buffer = {};
-	buffer.Ptr = record.bytecode.data();
-	buffer.Size = record.bytecode.size();
-	buffer.Encoding = DXC_CP_ACP;
-
-	IDxcResult *result = nullptr;
-	HRESULT hr = gDxcCompiler->Disassemble(&buffer, IID_PPV_ARGS(&result));
-	if (FAILED(hr) || !result) {
-		DX12_LOG_TEXT("DXIL Disassemble failed for %016llx-%s.bin hr=0x%lx\n",
-			static_cast<unsigned long long>(record.hash), record.stage.c_str(), hr);
-		return false;
+	auto *compiler = DxilDisassembler();
+	if (bytecode.empty() || !compiler)
+		return {};
+	const DxcBuffer buffer{bytecode.data(), bytecode.size(), DXC_CP_ACP};
+	Microsoft::WRL::ComPtr<IDxcResult> result;
+	HRESULT hr = compiler->Disassemble(&buffer, IID_PPV_ARGS(&result));
+	HRESULT status = E_FAIL;
+	Microsoft::WRL::ComPtr<IDxcBlobUtf8> text;
+	if (SUCCEEDED(hr) && result) {
+		hr = result->GetStatus(&status);
+		if (SUCCEEDED(hr) && SUCCEEDED(status))
+			hr = result->GetOutput(DXC_OUT_DISASSEMBLY, IID_PPV_ARGS(&text), nullptr);
 	}
-
-	HRESULT status = S_OK;
-	result->GetStatus(&status);
-	if (FAILED(status)) {
-		DX12_LOG_TEXT("DXIL Disassemble status failed for %016llx-%s.bin status=0x%lx\n",
-			static_cast<unsigned long long>(record.hash), record.stage.c_str(), status);
-		result->Release();
-		return false;
+	if (FAILED(hr) || !text || !text->GetStringLength()) {
+		DX12_LOG_TEXT("DXIL disassembly failed hr=0x%lx status=0x%lx\n", hr, status);
+		return {};
 	}
+	return text;
+}
 
-	IDxcBlobUtf8 *disassembly = nullptr;
-	hr = result->GetOutput(DXC_OUT_DISASSEMBLY, IID_PPV_ARGS(&disassembly), nullptr);
-	if (FAILED(hr) || !disassembly) {
-		DX12_LOG_TEXT("DXIL Disassemble output missing for %016llx-%s.bin hr=0x%lx\n",
-			static_cast<unsigned long long>(record.hash), record.stage.c_str(), hr);
-		result->Release();
-		return false;
-	}
-
-	const bool written = WriteNewDumpFile(path, disassembly->GetStringPointer(), disassembly->GetStringLength(), skipped);
-	disassembly->Release();
-	result->Release();
-	return written;
+std::string_view DX12DxilDisassemblerVersion()
+{
+	auto *compiler = DxilDisassembler();
+	if (!compiler)
+		return {};
+	// Text formatting can change with DXC. Use persistent matches only when
+	// the actual renderer identifies its build; otherwise keep process-local results.
+	static const std::string revision = [compiler] {
+		Microsoft::WRL::ComPtr<IDxcVersionInfo2> version;
+		UINT32 major = 0, minor = 0, count = 0, flags = 0;
+		char *commit = nullptr;
+		std::string key;
+		if (SUCCEEDED(compiler->QueryInterface(IID_PPV_ARGS(&version))) &&
+			SUCCEEDED(version->GetVersion(&major, &minor)) && SUCCEEDED(version->GetFlags(&flags)) &&
+			SUCCEEDED(version->GetCommitInfo(&count, &commit)) && commit && *commit) {
+			key = std::to_string(major) + "." + std::to_string(minor) + "/" + std::to_string(count) + "/" + commit + "/" + std::to_string(flags);
+		}
+		CoTaskMemFree(commit);
+		return key;
+	}();
+	return revision;
 }
 
 static bool WriteShaderDisassemblyFile(const wchar_t *dir, const ShaderRecord &record, bool &skipped)
@@ -402,8 +404,15 @@ static bool WriteShaderDisassemblyFile(const wchar_t *dir, const ShaderRecord &r
 	skipped = HaveDumpFile(path);
 	if (skipped)
 		return true;
-	if (ShaderIsDXIL(record))
-		return WriteDXILDisassemblyFile(path, record, skipped);
+	if (ShaderIsDXIL(record)) {
+		const auto text = DX12DisassembleDxil(record.bytecode);
+		if (!text) {
+			DX12_LOG_TEXT("DXIL listing unavailable for %016llx-%s.bin\n",
+				static_cast<unsigned long long>(record.hash), record.stage.c_str());
+			return false;
+		}
+		return WriteNewDumpFile(path, text->GetStringPointer(), text->GetStringLength(), skipped);
+	}
 	return WriteDXBCDisassemblyFile(path, record, skipped);
 }
 

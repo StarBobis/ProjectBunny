@@ -2713,6 +2713,12 @@ inline void MigotoShaderRegexParser::ParseSections(
 
 	for (auto &[name, edit] : edits) {
 		auto &group = shaderRegexes->at(name);
+		const bool hasEdits = edit.ChangesBytecode() || !edit.temps.empty();
+		if (hasEdits && std::erase_if(group.shaderModels, [](const std::string &model) {
+			return model.size() >= 6 && model.compare(2, 3, "_6_") == 0;
+		})) {
+			warnings.push_back(group.sourcePath + L" [" + name + L"] DXIL supports match-only patterns; SM6 edits disabled");
+		}
 		if (!group.pattern) {
 			if (edit.replacement && !disabled.contains(name)) {
 				warnings.push_back(group.sourcePath + L" [" + name + L"] replacement requires .Pattern; group disabled");
@@ -2728,7 +2734,7 @@ inline void MigotoShaderRegexParser::ParseSections(
 				break;
 			}
 		}
-		if (edit.ChangesBytecode() || !edit.temps.empty())
+		if (hasEdits)
 			group.edits = std::make_shared<const ShaderRegexEdits>(std::move(edit));
 	}
 
