@@ -82,6 +82,7 @@ public:
 	std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>
 		textureOverridesByHash;
 	std::vector<DX12TriggeredTextureOverride> textureOverridesByDimensions;
+bool hasBufferDimensionRules = false;
 	std::vector<DX12TriggeredTextureOverride>
 		textureOverridesWithoutDrawContext;
 	std::vector<DX12TriggeredTextureOverride>

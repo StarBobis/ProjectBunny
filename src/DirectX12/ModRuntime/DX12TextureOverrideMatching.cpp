@@ -882,7 +882,7 @@ static void AppendDescriptorCandidates(
 	const DX12CurrentShaderResourceBinding &binding,
 	bool compute,
 	const std::vector<uint32_t> &allowedSectionIds,
-	uint64_t resolution,
+	const D3D12_RESOURCE_DESC *resourceDesc, uint64_t resolution,
 	std::vector<DX12TextureOverrideMatch> *matches)
 {
 	for (const DX12TriggeredTextureOverride &triggered : triggers) {
@@ -890,16 +890,8 @@ static void AppendDescriptorCandidates(
 		if (!config)
 			continue;
 		if constexpr (matchDimensions) {
-			if (!config->dimensions->Matches(binding.descriptor.resourceDesc, resolution))
+			if (!config->dimensions->Matches(*resourceDesc, resolution))
 				continue;
-			// An ignored format can leave a rule matching buffers of DEFAULT usage.
-			// Synthetic buffer views do not carry the physical descriptor's heap type.
-			if (binding.descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-				!binding.descriptor.hasResourceHeapType) {
-				D3D12_HEAP_PROPERTIES heap{};
-				if (FAILED(binding.descriptor.resource->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT)
-					continue;
-			}
 		}
 		if (triggered.sectionId &&
 		    !std::binary_search(
@@ -923,6 +915,18 @@ static void AppendDescriptorCandidates(
 }
 
 
+static bool RootBufferUsesDefaultHeap(const DX12BufferResourceSummary &allocation)
+{
+	if (allocation.hasResourceHeapType)
+		return allocation.resourceHeapType == D3D12_HEAP_TYPE_DEFAULT;
+	// Placed buffers historically omit heap type from their public hashes.
+	// Pin the matching creation generation before inspecting the native resource.
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	resource.Attach(DX12AcquireTrackedViewResource(allocation.resource, allocation.resourceGeneration));
+	D3D12_HEAP_PROPERTIES heap{};
+	return resource && SUCCEEDED(resource->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_DEFAULT;
+}
+
 static void AppendBindingTextureOverrideCandidates(
 	const DX12CommandExecutionRuntimeSnapshot &snapshot,
 	const DX12CurrentShaderResourceBinding &binding,
@@ -936,16 +940,44 @@ static void AppendBindingTextureOverrideCandidates(
 		const auto bucket = snapshot.textureOverridesByHash.find(hash);
 		if (bucket != snapshot.textureOverridesByHash.end())
 			AppendDescriptorCandidates<false>(bucket->second, hash, resourceHash, descriptorHash,
-				binding, compute, allowedSectionIds, 0, matches);
+				binding, compute, allowedSectionIds, nullptr, 0, matches);
 	};
 	appendHash(resourceHash);
 	if (descriptorHash != resourceHash)
 		appendHash(descriptorHash);
-	if (!snapshot.textureOverridesByDimensions.empty() && binding.hasDescriptor &&
-		binding.descriptor.hasResourceDesc && binding.descriptor.resource && !binding.rootDescriptor &&
-		(!binding.descriptor.hasResourceHeapType || binding.descriptor.resourceHeapType == D3D12_HEAP_TYPE_DEFAULT))
+	if (snapshot.textureOverridesByDimensions.empty())
+		return;
+
+	const auto appendDimensions = [&](const D3D12_RESOURCE_DESC &allocation) {
 		AppendDescriptorCandidates<true>(snapshot.textureOverridesByDimensions, 0, resourceHash, descriptorHash,
-			binding, compute, allowedSectionIds, DX12GetTextureMatchResolution(), matches);
+			binding, compute, allowedSectionIds, &allocation, DX12GetTextureMatchResolution(), matches);
+	};
+	if (binding.rootDescriptor) {
+		if (!snapshot.hasBufferDimensionRules || !binding.gpuVirtualAddress)
+			return;
+		DX12BufferResourceSummary rootBuffer{};
+		// Wrapper-local VA records lack heap metadata; use the authoritative creation record.
+		if (DX12ResolveTrackedBufferResourceByGpuVa(binding.gpuVirtualAddress, 1, &rootBuffer) &&
+			rootBuffer.hasResourceDesc && rootBuffer.resourceOffset < rootBuffer.resourceDesc.Width &&
+			RootBufferUsesDefaultHeap(rootBuffer))
+			appendDimensions(rootBuffer.resourceDesc);
+		return;
+	}
+	const auto &descriptor = binding.descriptor;
+	if (!binding.hasDescriptor || !descriptor.hasResourceDesc || !descriptor.resource ||
+		(descriptor.hasResourceHeapType && descriptor.resourceHeapType != D3D12_HEAP_TYPE_DEFAULT))
+		return;
+	if (descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+		if (!snapshot.hasBufferDimensionRules)
+			return;
+		if (!descriptor.hasResourceHeapType) {
+			// Named buffer views retain the resource but do not record the heap type.
+			D3D12_HEAP_PROPERTIES heap{};
+			if (FAILED(descriptor.resource->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT)
+				return;
+		}
+	}
+	appendDimensions(descriptor.resourceDesc);
 }
 
 
@@ -1400,6 +1432,7 @@ bool FindDescriptorTextureOverrides(
 		tlsDescriptorCandidateCacheGeneration = reloadGeneration;
 	}
 
+	const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
 	DX12DescriptorTextureOverrideCandidateCacheKey cacheKey = {};
 	const bool canUseSerialCache =
 		BuildDescriptorTextureOverrideCandidateCacheKey(
@@ -1411,6 +1444,8 @@ bool FindDescriptorTextureOverrides(
 			vertexCount,
 			indexCount,
 			&cacheKey);
+	if (canUseSerialCache && snapshot && snapshot->hasBufferDimensionRules)
+		cacheKey.bufferRangeGeneration = DX12GetIaHashResolveGeneration();
 	if (canUseSerialCache) {
 		auto cachedCandidates = tlsDescriptorCandidateCache.find(cacheKey);
 		if (cachedCandidates != tlsDescriptorCandidateCache.end()) {
@@ -1435,8 +1470,6 @@ bool FindDescriptorTextureOverrides(
 		}
 	}
 
-	const DX12CommandExecutionRuntimeSnapshot *snapshot =
-		LoadTextureOverrideRuntimeSnapshot();
 	if (!snapshot) {
 		DX12LogDescriptorOverrideMatchStage(
 			DX12DescOverrideStage_NoSnapshot,
@@ -2124,10 +2157,11 @@ void ResolveGraphicsSrvBindings(
 }
 
 
-DX12GraphicsSrvCacheKey GetGraphicsSrvCacheKey(const DX12SimulateContext &state)
+DX12GraphicsSrvCacheKey GetGraphicsSrvCacheKey(const DX12SimulateContext &state, bool matchRootBuffers)
 {
 	return {state.cbvSrvUavHeap, DX12GetDescriptorHeapVersion(state.cbvSrvUavHeap),
-		CurrentDescriptorQuerySerial(), DX12GetTextureMatchGeneration(), state.graphicsDescriptorQuerySerial};
+		CurrentDescriptorQuerySerial(), DX12GetTextureMatchGeneration(), state.graphicsDescriptorQuerySerial,
+		matchRootBuffers ? DX12GetIaHashResolveGeneration() : 0};
 }
 
 void FillSyntheticTextureBinding(

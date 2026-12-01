@@ -406,11 +406,15 @@ int main()
 	Require(device->CreateRootSignature(0, computeSignature->GetBufferPointer(), computeSignature->GetBufferSize(),
 		IID_PPV_ARGS(&computeRoot)), "create compute root");
 	D3D12_DESCRIPTOR_RANGE pixelRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3};
-	D3D12_ROOT_PARAMETER pixelTable{};
+	D3D12_ROOT_PARAMETER pixelBindings[2]{};
+	auto &pixelTable = pixelBindings[0];
 	pixelTable.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	pixelTable.DescriptorTable = {1, &pixelRange};
 	pixelTable.ShaderVisibility = analysisOptions ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL;
-	D3D12_ROOT_SIGNATURE_DESC renderRootDesc{1, &pixelTable};
+	pixelBindings[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+	pixelBindings[1].Descriptor.ShaderRegister = 4;
+	pixelBindings[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC renderRootDesc{analysisOptions ? 2u : 1u, pixelBindings};
 	renderRootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 	auto renderRoot = Root(device.Get(), renderRootDesc, serialize);
 
@@ -856,6 +860,8 @@ int main()
 		list->SetGraphicsRootSignature(renderRoot.Get());
 		const bool captureTexture = Requested(L"captured-graphics-texture");
 		const auto sampledState = analysisOptions ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+		if (analysisOptions && Requested(L"captured-root-buffer"))
+			list->SetGraphicsRootShaderResourceView(1, captureBuffer->GetGPUVirtualAddress() + 32);
 		if (analysisOptions && Requested(L"captured-graphics-buffer")) {
 			auto window = typed;
 			window.Buffer = {4, 4};

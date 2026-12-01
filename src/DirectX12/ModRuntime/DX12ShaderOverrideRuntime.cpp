@@ -1486,7 +1486,9 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 	DX12SimulateContext *runtimeState =
 		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	const auto bindingsKey = runtimeState ? GetGraphicsSrvCacheKey(*runtimeState) : DX12GraphicsSrvCacheKey{};
+	const auto *snapshot = LoadTextureOverrideRuntimeSnapshot();
+	const bool matchRootBuffers = snapshot && snapshot->hasBufferDimensionRules;
+	const auto bindingsKey = runtimeState ? GetGraphicsSrvCacheKey(*runtimeState, matchRootBuffers) : DX12GraphicsSrvCacheKey{};
 	const UINT64 targetPlanFingerprint = targetPlan.Fingerprint();
 	tlsDirectDescriptorPrefilterCache.SetInvocation(
 		reloadGeneration,
@@ -1521,8 +1523,6 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 		}
 	}
 
-	const DX12CommandExecutionRuntimeSnapshot *snapshot =
-		LoadTextureOverrideRuntimeSnapshot();
 	if (!snapshot ||
 		!HasPotentialResolvedDescriptorPrefilterCandidates(
 			*snapshot,
@@ -1614,7 +1614,7 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						cachedDevice,
 						resolvedBindings[stageIndex][rangeIndex],
 						&hashedBindings[stageIndex][rangeIndex]);
-					if (srvGraphicsCacheable && runtimeState && GetGraphicsSrvCacheKey(*runtimeState) == bindingsKey) {
+					if (srvGraphicsCacheable && runtimeState && GetGraphicsSrvCacheKey(*runtimeState, matchRootBuffers) == bindingsKey) {
 						srvCache.commandList = commandList;
 						srvCache.reloadGeneration = reloadGeneration;
 						srvCache.key = bindingsKey;

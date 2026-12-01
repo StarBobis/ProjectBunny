@@ -1,3 +1,90 @@
+// Reuse the same placed GPU address without rebinding its root descriptors.
+void TestRootBufferByteWidth(ID3D12Device *wrapped, ID3D12PipelineState *pipeline, ID3D12Resource *upload)
+{
+	using Kind = Bunny::CommandListTargetKind;
+	List recording(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT, pipeline);
+	auto *list = recording.list.Get();
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+	D3D12_ROOT_PARAMETER roots[3]{};
+	roots[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+	roots[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	roots[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	for (auto &root : roots) {
+		root.Descriptor.ShaderRegister = 3;
+		root.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	}
+	const D3D12_ROOT_SIGNATURE_DESC layout{3, roots};
+	ComPtr<ID3DBlob> blob;
+	Check(D3D12SerializeRootSignature(&layout, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
+	ComPtr<ID3D12RootSignature> signature;
+	Check(wrapped->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&signature)));
+	list->SetGraphicsRootSignature(signature.Get());
+
+	D3D12_HEAP_DESC heapDesc{};
+	heapDesc.SizeInBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+	heapDesc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+	heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+	ComPtr<ID3D12Heap> heap;
+	Check(wrapped->CreateHeap(&heapDesc, IID_PPV_ARGS(&heap)));
+	const auto placed = [&](ID3D12Heap *owner, UINT64 width, bool writable) {
+		auto desc = upload->GetDesc();
+		desc.Width = width;
+		desc.Flags = writable ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+		ComPtr<ID3D12Resource> resource;
+		Check(wrapped->CreatePlacedResource(owner, 0, &desc, writable ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+			IID_PPV_ARGS(&resource)));
+		return resource;
+	};
+	const auto expect = [&](Kind kind, bool expected) {
+		const Bunny::CommandListTarget target{kind, Bunny::CommandListShaderStage::Pixel, 3};
+		std::vector<DX12TextureOverrideMatch> matches;
+		const bool found = FindTargetTextureOverride(native, {}, target, 3, 0, 1, 0, 0, 0, &matches);
+		Require(found == expected, "root buffer matches the currently tracked allocation");
+		if (expected)
+			Require(matches.size() == 1 && matches.front().config->originalSection == L"TextureOverrideRootBytes" &&
+				!matches.front().hasThisSrvTarget && matches.front().thisSrvBinding.rootDescriptor,
+				"root byte-width match preserves the GPU address without a table descriptor");
+	};
+	auto resource = placed(heap.Get(), 256, true);
+	const auto address = resource->GetGPUVirtualAddress();
+	DX12BufferResourceSummary allocation{};
+	Require(DX12ResolveTrackedBufferResourceByGpuVa(address + 32, 1, &allocation) &&
+		allocation.resourceOffset == 32 && allocation.hasResourceDesc && allocation.resourceDesc.Width == 256,
+		"root address resolves to the interior of the placed buffer");
+	DX12BufferResourceSummary previousHashInput{};
+	previousHashInput.hasResourceDesc = true;
+	previousHashInput.resourceDesc = allocation.resourceDesc;
+	const auto previousHash = DX12HashBufferResourceView(&previousHashInput, address + 32, 224);
+	list->SetGraphicsRootShaderResourceView(0, address + 32);
+	list->SetGraphicsRootConstantBufferView(1, address);
+	list->SetGraphicsRootUnorderedAccessView(2, address + 32);
+	for (Kind kind : {Kind::ShaderResource, Kind::ConstantBuffer, Kind::UnorderedAccessView})
+		expect(kind, true);
+	auto *runtime = DX12CommandListRuntime::GetStatePtrFast(native);
+	const auto before = GetGraphicsSrvCacheKey(*runtime, true);
+	Require(DX12ResolveTrackedBufferResourceByGpuVa(address + 32, 1, &allocation) &&
+		DX12HashBufferResourceView(&allocation, address + 32, 224) == previousHash,
+		"dimension matching preserves the historical placed buffer hash");
+	resource.Reset();
+	resource = placed(heap.Get(), 512, true);
+	Require(resource->GetGPUVirtualAddress() == address, "placed buffer reuses the same heap range");
+	const auto after = GetGraphicsSrvCacheKey(*runtime, true);
+	Require(before.rootSerial == after.rootSerial && before.bufferRangeGeneration != after.bufferRangeGeneration,
+		"range replacement invalidates cached matches with unchanged root parameters");
+	for (Kind kind : {Kind::ShaderResource, Kind::ConstantBuffer, Kind::UnorderedAccessView})
+		expect(kind, false);
+	list->SetGraphicsRootShaderResourceView(0, upload->GetGPUVirtualAddress());
+	expect(Kind::ShaderResource, false);
+	heapDesc.Properties.Type = D3D12_HEAP_TYPE_UPLOAD;
+	ComPtr<ID3D12Heap> uploadHeap;
+	Check(wrapped->CreateHeap(&heapDesc, IID_PPV_ARGS(&uploadHeap)));
+	const auto staged = placed(uploadHeap.Get(), 256, false);
+	const auto stagedAddress = staged->GetGPUVirtualAddress();
+	list->SetGraphicsRootShaderResourceView(0, stagedAddress + 32);
+	expect(Kind::ShaderResource, false);
+	Check(list->Close());
+}
+
 // Probe the same bound native SRV through both runtime lookup paths. The
 // restricted views expose one mip (and one slice for arrays) of a larger resource.
 void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
@@ -327,6 +414,10 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 	largeMatch.byteWidth.op = migoto::FuzzyMatchOp::GREATER;
 	largeMatch.byteWidth.val = UINT32_MAX;
 	Require(largeMatch.Matches(large, 0), "large buffer orders above the largest DX11 literal");
+	loadFormats("[TextureOverrideRootBytes]\nmatch_byte_width=256\n"
+		"[TextureOverrideViewTail]\nmatch_byte_width=224\n", false, "ps-t3",
+		"checktextureoverride=ps-t3\nchecktextureoverride=ps-cb3\nchecktextureoverride=ps-u3\n");
+	TestRootBufferByteWidth(wrapped, pipeline, buffer.Get());
 	DX12SetTextureMatchResolution(static_cast<UINT>(previousResolution >> 32), static_cast<UINT>(previousResolution));
 	Check(commands.list->Close());
 	Require(DX12GetDescriptorHeapVersion(oldHeap) != 0, "alternate heap version is live");

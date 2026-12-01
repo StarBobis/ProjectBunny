@@ -443,11 +443,12 @@ public:
 		if (tlsDirectDescriptorPrefilterCache.matchesByTarget.empty())
 			return;
 		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
 		if (!runtime || !tlsDirectDescriptorPrefilterCache.MatchesInvocation(
 				reloadGeneration,
 				mCommandList,
 				runtime,
-				GetGraphicsSrvCacheKey(*runtime),
+				GetGraphicsSrvCacheKey(*runtime, snapshot && snapshot->hasBufferDimensionRules),
 				tlsDirectDescriptorPrefilterCache.targetPlanFingerprint,
 				mVm.call.VertexCount,
 				mVm.call.IndexCount,
@@ -1696,12 +1697,12 @@ public:
 			// fully hashed bindings while the heap contents and root bindings agree.
 			auto *cache = runtimeState && needHashes && mShaderResourceOverrideBindingsByTarget.empty() ?
 				&runtimeState->resolvedGraphicsSrvs : nullptr;
-			const auto before = cache ? GetGraphicsSrvCacheKey(*runtimeState) : DX12GraphicsSrvCacheKey{};
+			const auto before = cache ? GetGraphicsSrvCacheKey(*runtimeState, snapshot->hasBufferDimensionRules) : DX12GraphicsSrvCacheKey{};
 			if (cache && cache->valid && cache->key == before) {
 				mResolvedGraphicsSrvBindings = cache->bindings;
 			} else if (const auto *bindings = GetGraphicsSrvBindings()) {
 				ResolveGraphicsSrvBindings(needHashes, mCommandList, mDevice, *bindings, &mResolvedGraphicsSrvBindings);
-				if (cache && GetGraphicsSrvCacheKey(*runtimeState) == before) {
+				if (cache && GetGraphicsSrvCacheKey(*runtimeState, snapshot->hasBufferDimensionRules) == before) {
 					cache->key = before;
 					cache->bindings = mResolvedGraphicsSrvBindings;
 					cache->valid = true;

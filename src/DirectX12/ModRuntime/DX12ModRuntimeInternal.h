@@ -2137,9 +2137,10 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 				LookupRuntimeEffect(textureOverridePostRuntimeEffect, config.section),
 				false,
 				0);
-			if (config.dimensions)
+			if (config.dimensions) {
 				snapshot->textureOverridesByDimensions.push_back(triggered);
-			else if (config.hash)
+				snapshot->hasBufferDimensionRules |= config.dimensions->SupportsType(D3D12_RESOURCE_DIMENSION_BUFFER);
+			} else if (config.hash)
 				snapshot->textureOverridesByHash[config.hash].push_back(triggered);
 
 			const bool hasDrawContextMatch = hasDrawContext(config);
@@ -3228,6 +3229,7 @@ public:
 	UINT64 descriptorHeapVersion = 0;
 	UINT64 heapLifetimeSerial = 0;
 	UINT64 textureHashGeneration = 0;
+	UINT64 bufferRangeGeneration = 0;
 
 	bool operator==(const DX12DescriptorTextureOverrideCandidateCacheKey &other) const
 	{
@@ -3242,6 +3244,7 @@ public:
 			descriptorHeap == other.descriptorHeap &&
 			descriptorHeapVersion == other.descriptorHeapVersion &&
 			heapLifetimeSerial == other.heapLifetimeSerial &&
+			bufferRangeGeneration == other.bufferRangeGeneration &&
 			textureHashGeneration == other.textureHashGeneration;
 	}
 };
@@ -3264,6 +3267,7 @@ public:
 		hash = HashCombine64(hash, reinterpret_cast<uintptr_t>(key.descriptorHeap));
 		hash = HashCombine64(hash, key.descriptorHeapVersion);
 		hash = HashCombine64(hash, key.heapLifetimeSerial);
+		hash = HashCombine64(hash, key.bufferRangeGeneration);
 		hash = HashCombine64(hash, key.textureHashGeneration);
 		return static_cast<size_t>(hash ^ (hash >> 32));
 	}

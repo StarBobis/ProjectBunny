@@ -294,6 +294,7 @@ public:
 	UINT64 heapLifetimeSerial = 0;
 	UINT64 textureHashGeneration = 0;
 	UINT64 rootSerial = 0;
+	UINT64 bufferRangeGeneration = 0;
 
 	bool operator==(const DX12GraphicsSrvCacheKey &) const = default;
 };
