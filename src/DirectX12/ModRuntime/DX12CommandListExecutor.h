@@ -351,7 +351,10 @@ public:
 		mVm.shaderFilter = [](const void *context, size_t stage) {
 			return DX12ReadBoundShaderFilter(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, stage);
 		};
-		mVm.pixelSrvContext = this;
+		mVm.drawContext = this;
+		mVm.drawHasOverride = [](void *context) {
+			return static_cast<DX12CommandListExecutor *>(context)->ReadDrawHasOverride();
+		};
 		mVm.pixelSrvProperty = [](void *context, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty property) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadOriginalPixelSrvProperty(slot, property);
 		};
@@ -1394,6 +1397,9 @@ public:
 		}
 		return &mGraphicsSrvBindings;
 	}
+
+	bool ReadDrawHasOverride();
+	bool SlotHasDrawOverride(const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target);
 
 	UINT64 ReadOriginalPixelSrvProperty(UINT slot, MigotoCommandVmUtils::PixelSrvProperty property)
 	{

@@ -2053,6 +2053,7 @@ void BuildDx12TextureOverrideSectionIds(
 
 inline std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot>
 BuildDx12CommandExecutionRuntimeSnapshot(
+	DX12DrawOverrideGateConfig drawOverrideGate,
 	const Bunny::CommandListMap &commandLists,
 	const std::unordered_map<std::wstring, bool> &commandListRuntimeEffect,
 	const std::unordered_map<std::wstring, bool> &commandListPreRuntimeEffect,
@@ -2067,6 +2068,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 {
 	std::shared_ptr<DX12CommandExecutionRuntimeSnapshot> snapshot =
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
+	snapshot->drawOverrideGate = std::move(drawOverrideGate);
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =
@@ -2127,13 +2129,14 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 			if (!hasDrawContextMatch) {
 				snapshot->textureOverridesWithoutDrawContext.push_back(triggered);
 			} else {
-				if (config.hasMatchIndexCount &&
+				// Zero counts are valid draw inputs and skip the nonzero lookup buckets.
+				if (config.hasMatchIndexCount && config.matchIndexCount.value != 0 &&
 				    config.matchIndexCount.op == Bunny::NumericMatchOp::Equal) {
 					snapshot->textureOverridesByIndexCount[config.matchIndexCount.value]
 						.push_back(triggered);
 					indexedByExactCount = true;
 				}
-				if (config.hasMatchVertexCount &&
+				if (config.hasMatchVertexCount && config.matchVertexCount.value != 0 &&
 				    config.matchVertexCount.op == Bunny::NumericMatchOp::Equal) {
 					snapshot->textureOverridesByVertexCount[config.matchVertexCount.value]
 						.push_back(triggered);

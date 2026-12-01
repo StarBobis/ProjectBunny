@@ -90,3 +90,21 @@ post x87 = $saved_x
 同名标量按 INI 命名空间区分。例如两个 Mod 都声明了 `$variant`，它们各自的热键只更改本 Mod 的值。跨 Mod 读取时写 `$\Example\variant`。旧 DX12 存档使用短名，加载时优先匹配根变量。没有根变量时，用旧值初始化各个同名的可写持久变量。下一次保存会分别写入完整名称。
 
 持久值恢复默认的方法见[管理 Mod](./mods)。
+
+## 检查当前绘制是否可能命中纹理覆盖
+
+在 `[Rendering]` 的 `draw_has_override_slots` 中列出希望检查的槽。绘制命令列表中的 `draw_has_override` 在其中任一已绑定资源命中 `[TextureOverride]` 且符合该段的绘制条件时返回 1。可以借此跳过当前绘制用不到的命令。
+
+```ini
+[Rendering]
+draw_has_override_slots = ib vb[0:3] vs-t0 ps-t[0:7]
+
+[CommandListCheckMaterial]
+if draw_has_override
+    checktextureoverride = ps-t0
+endif
+```
+
+可检查 `ib`、`vb0`–`vb31` 和 PS、VS、CS 的 `t0`–`t127`，区间包含两端。各项以空白分隔。设置缺失、为空或含有无效项时，表达式返回 1，命令列表继续执行原有检查。一次绘制中的后续读取和 post 使用第一次读取的结果，下一次绘制重新检查。`[Constants]`、独立 Present 及计算派发中的值为 1。
+
+命中结果取决于是否有候选，`filter_index = 0` 的段也可以命中。启用 `[Rendering] track_region_hashes = true` 时，只要存在纹理覆盖，所选槽上已绑定的 VB 或 IB 就会使条件成立，后续 `checktextureoverride` 再判断具体区域。

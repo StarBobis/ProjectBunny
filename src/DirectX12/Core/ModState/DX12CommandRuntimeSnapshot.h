@@ -39,11 +39,17 @@ public:
 };
 
 
+struct DX12DrawOverrideGateConfig {
+	std::vector<Bunny::CommandListTarget> slots;
+	bool regionHashes = false;
+};
+
 class DX12CommandExecutionRuntimeSnapshot
 
 {
 
 public:
+	DX12DrawOverrideGateConfig drawOverrideGate;
 	bool anyTextureOverridePreRuntimeEffect = false;
 	bool anyTextureOverridePostRuntimeEffect = false;
 	std::unordered_map<std::wstring, bool> commandListRuntimeEffect;

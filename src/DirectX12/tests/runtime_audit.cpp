@@ -30,6 +30,7 @@
 #include "tests/ShaderRegexPatternCases.h"
 #include "tests/IniHuntingModeCases.h"
 #include "tests/IniGraphicsConstantCases.h"
+#include <iomanip>
 #include <bit>
 #include <xmmintrin.h>
 #include <wrl/client.h>
@@ -4575,6 +4576,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	Require(actual == expected, "game and explicit draws read their scoped layout, including reload and restoration");
 }
 
+#include "draw_override_gate.inc"
+
 void TestOrderedGraphicsSrv(ID3D12Device *device)
 {
 	ComPtr<ID3D12Device> wrappedDevice = device;
@@ -4893,6 +4896,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 	Check(commands.list->Reset(commands.allocator.Get(), nullptr));
 	Require(!runtime->callerOutputs.RestorableViews(generation), "reset invalidates the prior output binding");
 	Check(commands.list->Close());
+	TestDrawOverrideGate(wrappedDevice.Get(), pipeline.Get(), root.Get(), visible.Get(), shaderInfo.ps);
 }
 
 void TestNativePaletteUploads(ID3D12Device *device)
