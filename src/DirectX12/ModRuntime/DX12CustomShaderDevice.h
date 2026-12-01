@@ -1101,8 +1101,17 @@ public:
 		Microsoft::WRL::ComPtr<ID3D12Resource> resource;
 		D3D12_INDEX_BUFFER_VIEW index{};
 		D3D12_VERTEX_BUFFER_VIEW vertex{};
+		std::wstring argumentSource;
+		UINT64 argumentBytes = 0;
+		UINT64 lastIndexedOffset = UINT64_MAX;
+		D3D12_DRAW_INDEXED_ARGUMENTS indexedArguments{};
 	};
-	const InputBuffer &ResolveInputBuffer(const std::wstring &name);
+	InputBuffer &ResolveInputBuffer(const std::wstring &name);
+	struct IndirectDraw {
+		ID3D12CommandSignature *signature = nullptr;
+		ID3D12Resource *arguments = nullptr;
+	};
+	bool PrepareIndirectDraw(const std::wstring &name, UINT offset, bool indexed, UINT availableIndices, IndirectDraw &draw);
 	UINT BindVertexBuffers(ID3D12GraphicsCommandList *list,
 		const std::vector<std::pair<UINT, std::wstring>> &bindings, UINT &previousSlots);
 
@@ -1317,6 +1326,7 @@ private:
 	ID3D12Device *mDevice = nullptr;
 	UINT mSlotCount = 0;
 	std::unordered_map<std::wstring, InputBuffer> mInputBuffers;
+	Microsoft::WRL::ComPtr<ID3D12CommandSignature> mDrawSignature, mIndexedDrawSignature;
 	Slot mSlots[kSlots];
 	ID3D12CommandQueue *mQueue = nullptr;
 	bool mFaulted = false;

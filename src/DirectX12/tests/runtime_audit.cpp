@@ -2870,6 +2870,8 @@ void TestPresentVertexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, I
 		std::filesystem::remove(dir / name);
 }
 
+#include "present_indirect_draws.inc"
+
 template<class Load>
 void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain,
 	const std::filesystem::path &dir, const Load &load)
@@ -2974,6 +2976,7 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Require(hostVm.Evaluate(L"$inherited") == 1 && replacement.customElementRecords.empty(),
 		"the game draw executes the list without substituting an implicit quad for the indexed element");
 	Check(hostDraw.list->Close());
+	TestPresentIndirectDraws(device, queue, chain, dir, load);
 	for (const auto *name : {L"narrow.ib", L"wide.ib", L"auto.ib", L"late.ib", L"indexed-vs.hlsl", L"indexed-ps.hlsl"})
 		std::filesystem::remove(dir / name);
 }
@@ -8781,6 +8784,11 @@ int main(int argc, char **argv)
 		Check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
 		ComPtr<ID3D12Device> device;
 		Check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+		if (argc == 2 && !strcmp(argv[1], "--present-command-lists")) {
+			TestSwapChain(factory.Get(), device.Get());
+			puts("PASS WARP Present, Present1, direct and indirect graphics command lists");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--gpu-timeline-reload")) {
 			TestGpuTimelineReload(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);

@@ -103,6 +103,35 @@ run = CustomShaderPanel
 
 独立元素可以逐条改绑或清空 `vb0` 至 `vb31`。自动计数始终使用当前 VB0。优先采用资源的 `stride`，省略时按 `format` 的元素大小计算，两者均缺省时按整个缓冲区作为一个元素。VB0 缺失、数据不足一个元素或步长超过 2048 字节时，自动绘制会跳过。独立 Present 使用空输入布局。顶点着色器从 `POSITION`、`TEXCOORD` 等属性读取数据时需要游戏输入布局，相关调用链走游戏绘制入口。
 
+### Present 间接绘制
+
+在 `[Present]` 调用的独立图形 CustomShader 中，可以把绘制参数写入 Mod 的只读 `Buffer`。例如，以下文件在偏移 0 存放非索引绘制参数，在偏移 16 存放索引绘制参数。
+
+```ini
+[ResourceDrawArgs]
+type = Buffer
+filename = draw-args.buf
+
+[Present]
+run = CustomShaderPanel
+
+[CustomShaderPanel]
+vs = panel-vs.hlsl
+ps = panel-ps.hlsl
+drawinstancedindirect = ResourceDrawArgs, 0
+ib = ResourcePanelIndices
+drawindexedinstancedindirect = ResourceDrawArgs, 16
+```
+
+| 命令 | 按文件顺序排列的 32 位小端整数 |
+| --- | --- |
+| `drawinstancedindirect`（16 字节） | 每实例顶点数、实例数、首顶点、首实例 |
+| `drawindexedinstancedindirect`（20 字节） | 每实例索引数、实例数、首索引、有符号基顶点、首实例 |
+
+字节偏移可用变量或表达式，须为 4 的非负整数倍，并留足一整条记录。索引绘制还需要当前 `ib` 覆盖指定的首索引和索引数。计数或实例数为零时，此次绘制不产生图元。
+
+参数可来自 `filename`、内联 `data` 或指向它们的 `ref` 别名。当前实现会跳过空别名、无效的参数窗口、越界索引范围、已作为 GPU 输出的缓冲和 `compute_scope=recording` 资源。F10 重载后，新绘制使用新配置，先前已提交的绘制继续使用提交时的参数。
+
 三种 `auto` 写法适用于普通替换命令列表。数量按实际绑定的视图计算，游戏绑定和 Mod 替换绑定都可用。未绑定、步长为零、索引格式不支持或数据不足一个元素时，跳过该次绘制。旧版 DX12 的 `drawindexed = auto` 会继承调用者的实例范围，依赖这一行为的 Mod 请改用 `drawindexedinstanced = auto`。
 
 完整图形文件结构见[常用写法](./recipes)。

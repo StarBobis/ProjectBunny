@@ -384,6 +384,8 @@ public:
 		std::vector<float> iniParams; // kIniParamsFloat4Count * 4 floats
 		std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
 		std::wstring indexResource;
+		std::wstring indirectResource;
+		UINT indirectOffset = 0;
 		INT baseVertex = 0;
 		bool autoCount = false;
 		std::vector<std::pair<UINT, std::wstring>> vertexBuffers;
