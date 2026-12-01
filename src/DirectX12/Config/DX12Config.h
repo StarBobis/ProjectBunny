@@ -1136,7 +1136,12 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		action->resource = IniDocumentText::Trim(value.substr(first + 1, second - first - 1));
 		action->value = IniDocumentText::Trim(value.substr(second + 1));
 		action->kind = CommandListActionKind::StoreBufferFloat;
-		return migoto::ValidVariableName(action->key) && MigotoIniCommandListUtils::IsResourceAssignmentKey(action->resource) &&
+		const bool named = MigotoIniCommandListUtils::IsResourceAssignmentKey(action->resource);
+		if (!named && (!MigotoCommandListParser::ParseTarget(action->resource, &action->target) ||
+			action->target.kind != CommandListTargetKind::ConstantBuffer || action->target.slot >= 14 ||
+			(action->target.stage != CommandListShaderStage::Vertex && action->target.stage != CommandListShaderStage::Compute)))
+			return false;
+		return migoto::ValidVariableName(action->key) &&
 			!action->value.empty() && MigotoCommandVmUtils::ExpressionParser::ValidSyntax(action->value);
 	}
 	if (key == L"clear" || key == L"pre clear")
@@ -1347,7 +1352,8 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 			MigotoCommandListParserText::ResolveCommandListReference(action->value, iniNamespace));
 		action->value = IniDocumentText::ToLower(action->value);
 	}
-	else if (action->kind == CommandListActionKind::StoreBufferFloat || action->kind == CommandListActionKind::ClearUav ||
+	else if ((action->kind == CommandListActionKind::StoreBufferFloat && action->target.kind == CommandListTargetKind::Unknown) ||
+	         action->kind == CommandListActionKind::ClearUav ||
 	         action->kind == CommandListActionKind::DispatchIndirect ||
 	         action->kind == CommandListActionKind::SetIndexBuffer ||
 	         action->kind == CommandListActionKind::SetVertexBuffer ||

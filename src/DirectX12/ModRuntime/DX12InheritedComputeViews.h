@@ -55,8 +55,8 @@ private:
 
 // These tables may be refreshed and replayed after a fence or a config reload.
 // Allocate append-only slots under gDX12ComputeBindingMutex and retain the page on the allocator.
-bool DX12ComputeTableSource(ID3D12Device *device, const DX12SimulateContext &state,
-	const DX12RootDescriptorRangeSummary &range, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE &source);
+bool DX12BoundTableSource(ID3D12Device *device, const DX12SimulateContext &state,
+	const DX12RootDescriptorRangeSummary &range, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE &source, bool graphics = false);
 bool DX12AllocateInheritedComputeTable(ID3D12Device *device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE &cpu,
 	D3D12_GPU_DESCRIPTOR_HANDLE &gpu, UINT &stride, ID3D12DescriptorHeap *&heap);
 void DX12ClearInheritedComputePage();

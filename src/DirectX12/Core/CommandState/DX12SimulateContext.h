@@ -10,6 +10,8 @@
 #include <memory>
 #include <unordered_map>
 
+#include "DX12StoreCbv.h"
+
 class DX12RecordingBufferSnapshots;
 class DX12RecordingComputeResources;
 
@@ -310,6 +312,8 @@ public:
 	bool streamOutputTracked = false;
 	UINT streamOutputMask = 0;
 	std::shared_ptr<DX12RecordingBufferSnapshots> recordingBufferSnapshots;
+	std::shared_ptr<DX12StoreCbv::Recording> storeCbv;
+	bool recordingClosed = false;
 	std::shared_ptr<DX12RecordingComputeResources> recordingComputeResources;
 	DX12CallerOutputs callerOutputs;
 	// Reused barrier scratch storage avoids one allocation/free cycle per API call.

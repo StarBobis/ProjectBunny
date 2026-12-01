@@ -439,14 +439,14 @@ const DX12RootSignatureSummary *DX12InheritedComputeViews::Root(const DX12Simula
 	return root.parsed || (DX12GetRootSignatureSummary(state.computeRootSignature, &root) && root.parsed) ? &root : nullptr;
 }
 
-bool DX12ComputeTableSource(ID3D12Device *device, const DX12SimulateContext &state,
-	const DX12RootDescriptorRangeSummary &range, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE &source)
+bool DX12BoundTableSource(ID3D12Device *device, const DX12SimulateContext &state,
+	const DX12RootDescriptorRangeSummary &range, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE &source, bool graphics)
 {
 	const bool sampler = range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
 	auto *heap = sampler ? state.samplerHeap : state.cbvSrvUavHeap;
 	if (!heap || range.rootParameterIndex >= std::size(state.computeRootTables) || !DX12StageGates::CompleteLogical())
 		return false;
-	const auto &bound = state.computeRootTables[range.rootParameterIndex];
+	const auto &bound = graphics ? state.graphicsRootTables[range.rootParameterIndex] : state.computeRootTables[range.rootParameterIndex];
 	const auto start = heap->GetGPUDescriptorHandleForHeapStart().ptr;
 	const UINT stride = device->GetDescriptorHandleIncrementSize(sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : heapType);
 	if (!bound.valid || !stride || bound.baseDescriptor.ptr < start || (bound.baseDescriptor.ptr - start) % stride)
@@ -501,7 +501,7 @@ bool DX12InheritedComputeViews::Resolve(ID3D12Device *device, DX12SimulateContex
 			if (range.rangeType != type || range.registerSpace || slot < range.baseShaderRegister ||
 				slot - range.baseShaderRegister >= range.numDescriptors)
 				continue;
-			if (!DX12ComputeTableSource(device, state, range, slot, result.source))
+			if (!DX12BoundTableSource(device, state, range, slot, result.source))
 				return false;
 			result.volatileDescriptor = root.version < 0x11 || (range.flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
 			// Volatile ranges may be initialized for the first time after Close.
