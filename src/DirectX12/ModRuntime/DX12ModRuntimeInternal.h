@@ -103,7 +103,7 @@ inline Bunny::MigotoKeyBindingUtils::FrameState gKeyFrame;
 inline Bunny::CpuCommandLists gKeyCommandLists;
 
 struct DX12PresentProgram;
-void BindDeferredPresetBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements);
+void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements, bool hasOverrides);
 std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini,
 	const std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec> &elements,
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &hasElementPresets);

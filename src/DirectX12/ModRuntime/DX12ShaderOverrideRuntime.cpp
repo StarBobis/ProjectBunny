@@ -821,7 +821,7 @@ void ClearCompiledPsoPlans()
 
 bool ReplacementHasAnyEffect(const DX12ModIaReplacement &replacement)
 {
-	return replacement.skip || replacement.originalDraw.callerPipeline || replacement.originalDraw.orderedSrvPatches ||
+	return replacement.skip || !replacement.gameShaders.empty() || replacement.originalDraw.callerPipeline || replacement.originalDraw.orderedSrvPatches ||
 		!replacement.draws.empty() ||
 		!replacement.dispatches.empty() ||
 		!replacement.drawSrvPatches.empty() ||
@@ -1855,6 +1855,7 @@ bool DX12ModPrepareShaderOverrideReplacement(
 		device, commandList, iaState, vmCall,
 		replacement, &pendingResourceViews);
 	executor.SetExecutionMode(true, true);
+	executor.EnableGameShaderOverrides();
 	executor.SetSkipDirectDescriptorTargets(skipDirectDescriptorTargets);
 	executor.AdoptDirectDescriptorPrefilterCache();
 	if (compiledPlanSnapshot && !compiledPlanSnapshot->empty()) {
@@ -1936,6 +1937,7 @@ void DX12ModRunPostShaderOverrideReplacement(
 		device, commandList, iaState, call,
 		replacement, &pendingResourceViews);
 	executor.SetExecutionMode(true, true);
+	executor.EnableGameShaderOverrides();
 	for (const std::wstring &list : replacement->postCommandLists)
 		executor.RunCommandListLinks(Bunny::CommandListLinks{ {}, { list }, {} }, true);
 	for (const DX12ModIaReplacement::QueuedTextureOverridePost &queued :
@@ -2214,6 +2216,51 @@ static bool BuildCallerInputLayout(const DX12StoredPso &source, const DX12Caller
 	return true;
 }
 
+void DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderElementSpec &spec)
+{
+	FlushInputLayout();
+	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+	if (!runtime || !runtime->pipelineState || !mDevice)
+		return;
+	const auto pipeline = DX12ResolveCallerGraphicsPipeline(runtime->pipelineState, runtime->boundReplacement.get(), { &spec }, mActiveLayout, mReloadGeneration);
+	if (!pipeline)
+		return;
+	using Kind = Bunny::CommandListActionKind;
+	DX12ModIaReplacement::GameShaderInvocation invocation;
+	CommandVmRunScope scope(&mVm, false);
+	const auto runPhase = [&](const auto &actions) {
+		for (const auto &action : actions) {
+			if (action.kind == Kind::ControlFlow || action.kind == Kind::LocalVariableAssignment) {
+				ApplyDx12CommandVmAction(mVm, action, false);
+			} else if (!mVm.Active()) {
+				continue;
+			} else if (action.kind == Kind::HandlingAbort) {
+				return false;
+			} else if (action.kind == Kind::SignalPreset && action.presetCommand) {
+				invocation.presets.push_back(action.presetCommand);
+			} else if (action.kind == Kind::Draw || action.kind == Kind::DrawIndexed) {
+				DX12ModIaReplacement::DrawCall draw;
+				if (!ResolveDraw(action, draw) || !draw.count || (draw.explicitInstances && !draw.instanceCount))
+					continue;
+				if (!draw.explicitInstances)
+					draw.instanceCount = 1;
+				draw.explicitInstances = true;
+				draw.callerPipeline = pipeline;
+				draw.blendFactor = spec.blendFactor;
+				draw.blendFactorMask = spec.blendFactorMask;
+				invocation.draws.push_back(std::move(draw));
+			}
+		}
+		return true;
+	};
+	if (runPhase(spec.gameDrawBody->pre))
+		runPhase(spec.gameDrawBody->post);
+	if (!invocation.draws.empty()) {
+		mReplacement->gameShaders.push_back(std::move(invocation));
+		MarkChanged();
+	}
+}
+
 void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline, const DX12BinaryPipeline *binary,
 	const std::vector<migoto::InputLayoutElementOverride> &pending, DX12CallerInputLayout &active,
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> &activePipeline)
@@ -2236,7 +2283,7 @@ void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline, const DX12Binary
 Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 	ID3D12PipelineState *pipeline, const DX12BinaryPipeline *binary,
 	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states,
-	const DX12CallerInputLayout &layout)
+	const DX12CallerInputLayout &layout, UINT64 expectedGeneration)
 {
 	if (!pipeline || (states.empty() && layout.empty()))
 		return {};
@@ -2251,7 +2298,7 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	const auto generation = gReloadGeneration;
 	const auto found = gPsoRecords.find(pipeline);
-	if (found == gPsoRecords.end() || found->second.kind != DX12PsoKind::Graphics) {
+	if ((expectedGeneration && expectedGeneration != generation) || found == gPsoRecords.end() || found->second.kind != DX12PsoKind::Graphics) {
 		ReleaseSRWLockShared(&gModLock);
 		return {};
 	}
@@ -2274,6 +2321,7 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 	if (binary)
 		binary->ApplyGraphicsShaders(desc);
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> variant;
+	const Bunny::DX12CustomShaderElementSpec *vertexOverride = nullptr;
 	const Bunny::DX12CustomShaderElementSpec *pixelOverride = nullptr;
 	bool layoutSupported = layout.empty() || layout.size() == snapshot.inputElements.size();
 	if (layoutSupported && !layout.empty()) {
@@ -2290,32 +2338,38 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 		SetCallerLayoutValues(snapshot.inputElements, layout);
 	}
 	const bool merged = layoutSupported && std::all_of(states.begin(), states.end(), [&](const auto *state) {
+		if (state->hasStage[0]) {
+			if (desc.HS.BytecodeLength || desc.DS.BytecodeLength || desc.GS.BytecodeLength)
+				return false;
+			vertexOverride = state;
+		}
 		if (state->hasStage[4])
 			pixelOverride = state;
 		return Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(*state, desc);
 	});
-	Bunny::DX12CustomShaderBytecode compiledPixel;
-	std::vector<unsigned char> pixelBytes;
-	bool pixelAvailable = true;
-	if (merged && pixelOverride) {
-		const auto &file = pixelOverride->stageFiles[4];
-		desc.PS = {};
-		if (_wcsicmp(file.c_str(), L"null")) {
-			const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(file, pixelOverride->sourceDir, L"");
-			if (std::filesystem::path(path).extension() == L".hlsl") {
-				std::wstring error;
-				compiledPixel = Bunny::DX12CustomShaderCompile::CompileStage(path, 4, &error);
-				if (compiledPixel)
-					desc.PS = {compiledPixel.data, compiledPixel.size};
-			} else if (!path.empty() && ReadFileBytes(path.c_str(), &pixelBytes)) {
-				desc.PS = {pixelBytes.data(), pixelBytes.size()};
-			}
-			pixelAvailable = desc.PS.BytecodeLength != 0;
+	std::array<Bunny::DX12CustomShaderBytecode, 2> compiled;
+	std::array<std::vector<unsigned char>, 2> bytes;
+	const auto setStage = [&](const Bunny::DX12CustomShaderElementSpec *state, unsigned stage,
+		unsigned slot, D3D12_SHADER_BYTECODE &bytecode) {
+		if (!state)
+			return true;
+		const auto &file = state->stageFiles[stage];
+		bytecode = {};
+		if (!_wcsicmp(file.c_str(), L"null"))
+			return true;
+		const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(file, state->sourceDir, L"");
+		if (std::filesystem::path(path).extension() == L".hlsl") {
+			std::wstring error;
+			compiled[slot] = Bunny::DX12CustomShaderCompile::CompileStage(path, stage, &error);
+			if (compiled[slot])
+				bytecode = {compiled[slot].data, compiled[slot].size};
+		} else if (!path.empty() && ReadFileBytes(path.c_str(), &bytes[slot])) {
+			bytecode = {bytes[slot].data(), bytes[slot].size()};
 		}
-	}
-	if (merged && pixelAvailable) {
+		return bytecode.BytecodeLength != 0;
+	};
+	if (merged && setStage(vertexOverride, 0, 0, desc.VS) && setStage(pixelOverride, 4, 1, desc.PS))
 		DX12CreateDerivedGraphicsPipeline(snapshot, desc, variant.GetAddressOf());
-	}
 	if (!variant)
 		DX12_LOG("DX12CallerGraphics", "status=pipeline_unavailable,section=%S", states.empty() ? L"input layout" : states.back()->section.c_str());
 

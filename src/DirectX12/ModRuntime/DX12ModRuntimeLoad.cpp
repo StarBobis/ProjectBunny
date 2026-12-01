@@ -941,13 +941,13 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 
 
-bool AutomaticDrawsNeedIaState(const Bunny::CommandListMap &lists,
+static bool ReachableDrawsNeedIaState(const Bunny::CommandListMap &lists,
 	const Bunny::ShaderOverrideMap &shaders, const Bunny::TextureOverrideMap &textures,
-	const Bunny::ShaderRegexMap &regexes)
+	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap *elements)
 {
 	// Inspect reachable source actions at reload. An unsupported compiled plan may
 	// still execute an automatic draw through the VM when its condition is true.
-	std::vector<std::wstring> pending{L"Present"};
+	std::vector<std::wstring> pending;
 	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions) {
 		for (const auto &action : actions) {
 			if (Bunny::IsAutomaticDraw(action.kind))
@@ -962,9 +962,34 @@ bool AutomaticDrawsNeedIaState(const Bunny::CommandListMap &lists,
 			pending.insert(pending.end(), links->begin(), links->end());
 		return scan(config.actions);
 	};
+	std::unordered_set<std::wstring> visited;
+	const auto scanPending = [&](bool gameShaders) {
+		while (!pending.empty()) {
+			auto name = std::move(pending.back());
+			pending.pop_back();
+			if (!visited.insert(name).second)
+				continue;
+			if (gameShaders && elements) {
+				const auto found = elements->find(name);
+				if (found != elements->end() && found->second.gameDrawBody) {
+					const auto &body = *found->second.gameDrawBody;
+					const auto indexed = [](const auto &action) { return action.kind == Bunny::CommandListActionKind::DrawIndexed; };
+					if (std::ranges::any_of(body.pre, indexed) || std::ranges::any_of(body.post, indexed))
+						return true;
+				}
+			}
+			const auto list = lists.find(name);
+			if (list != lists.end() && scan(list->second.actions))
+				return true;
+		}
+		return false;
+	};
 	for (const auto &[hash, shader] : shaders)
 		if (scanOverride(shader))
 			return true;
+	if (scanPending(true))
+		return true;
+	pending.emplace_back(L"Present");
 	for (const auto &[hash, group] : textures)
 		for (const auto &texture : group)
 			if (scanOverride(texture))
@@ -973,17 +998,14 @@ bool AutomaticDrawsNeedIaState(const Bunny::CommandListMap &lists,
 		if (scanOverride(regex))
 			return true;
 
-	std::unordered_set<std::wstring> visited;
-	while (!pending.empty()) {
-		auto name = std::move(pending.back());
-		pending.pop_back();
-		if (!visited.insert(name).second)
-			continue;
-		const auto list = lists.find(name);
-		if (list != lists.end() && scan(list->second.actions))
-			return true;
-	}
-	return false;
+	return scanPending(false);
+}
+
+bool AutomaticDrawsNeedIaState(const Bunny::CommandListMap &lists,
+	const Bunny::ShaderOverrideMap &shaders, const Bunny::TextureOverrideMap &textures,
+	const Bunny::ShaderRegexMap &regexes)
+{
+	return ReachableDrawsNeedIaState(lists, shaders, textures, regexes, nullptr);
 }
 
 bool CompiledShaderOverridePlansNeedResidentIaState(
@@ -1370,6 +1392,58 @@ static bool ReferencesDrawOverrideOperand(const Bunny::IniDocument &ini)
 	return false;
 }
 
+// Compile phased actions once per INI generation. Both the game and Present
+// executors retain the original INI statement's identity when a preset is signalled.
+void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements, bool hasOverrides)
+{
+	std::vector<std::wstring> roots;
+	for (const auto &[name, spec] : elements) {
+		const auto *section = ini.FindSection(name.c_str());
+		if (!spec.callerGraphics && spec.hasStage[0] && spec.hasStage[4] && section &&
+			(hasOverrides || std::ranges::any_of(section->entries, [](const auto &entry) { return bool(entry.presetCommand); })))
+			roots.push_back(name);
+	}
+	using Bodies = std::unordered_map<std::wstring, Bunny::PhasedCommandList>;
+	auto bodies = Bunny::CompilePhasedCommandLists<Bodies>(ini, std::move(roots), true,
+		Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName, [](const auto &) { return true; });
+	for (auto &[name, spec] : elements) {
+		const auto found = bodies.find(Bunny::IniDocumentText::ToLower(name));
+		if (found == bodies.end() || spec.callerGraphics)
+			continue;
+		using Kind = Bunny::CommandListActionKind;
+		const auto &body = found->second;
+		const auto any = [&](auto match) {
+			return std::ranges::any_of(body.pre, match) || std::ranges::any_of(body.post, match);
+		};
+		const bool hasPreset = any([](const auto &action) { return action.kind == Kind::SignalPreset; });
+		const bool game = hasOverrides && !spec.hasOutputAssignment && !spec.hasTopology &&
+			!spec.hasStage[1] && !spec.hasStage[2] && !spec.hasStage[3] && !spec.hasStage[5] &&
+			_wcsicmp(spec.stageFiles[0].c_str(), L"null") && _wcsicmp(spec.stageFiles[4].c_str(), L"null") &&
+			any([](const auto &action) { return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed; }) &&
+			!any([](const auto &action) {
+				switch (action.kind) {
+				case Kind::Draw: case Kind::DrawIndexed: case Kind::SetShader: case Kind::SetRenderState:
+				case Kind::ControlFlow: case Kind::HandlingAbort: case Kind::SignalPreset: case Kind::LocalVariableAssignment:
+					return false;
+				default:
+					return true;
+				}
+			});
+		if (!hasPreset && !game)
+			continue;
+		auto compiled = std::make_shared<Bunny::PhasedCommandList>(body);
+		if (game)
+			spec.gameDrawBody = compiled;
+		if (hasPreset) {
+			spec.hasDrawCommand |= any([](const auto &action) {
+				return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed || Bunny::IsAutomaticDraw(action.kind) ||
+					Bunny::IsIndirectGraphicsDraw(action.kind) || action.kind == Kind::DrawFromCaller || action.kind == Kind::DrawIndexedFromCaller;
+			});
+			spec.deferredPresetBody = std::move(compiled);
+		}
+	}
+}
+
 bool DX12ModRuntimeLoad(
 	const wchar_t *configPath,
 	std::wstring *statusMessage,
@@ -1588,8 +1662,8 @@ bool DX12ModRuntimeLoad(
 		customShaderElements;
 	Bunny::DX12CustomShaderElementParser::BuildRegistry(
 		commandLists, &customShaderElements);
-	if (!presets.empty())
-		BindDeferredPresetBodies(iniLoad.document, customShaderElements);
+	if (!presets.empty() || !shaderOverrides.empty())
+		BindGraphicsShaderBodies(iniLoad.document, customShaderElements, !shaderOverrides.empty());
 	// Reflection and PSO creation share owned bytecode for this configuration.
 	Bunny::DX12CustomShaderCompile::ClearCache();
 	bool presentHasElementPresets = false;
@@ -1763,7 +1837,7 @@ bool DX12ModRuntimeLoad(
 		nativePaletteTracking ||
 		hasShaderIaTextureOverrideTriggers ||
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
-		AutomaticDrawsNeedIaState(commandLists, shaderOverrides, textureOverrides, shaderRegexes);
+		ReachableDrawsNeedIaState(commandLists, shaderOverrides, textureOverrides, shaderRegexes, &customShaderElements);
 	commandExecutionRuntimeSnapshot = BuildDx12CommandExecutionRuntimeSnapshot(
 		resources, std::move(drawOverrideGate), commandLists,
 		commandListRuntimeEffect,
