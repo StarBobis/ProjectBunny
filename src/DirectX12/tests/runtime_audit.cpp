@@ -6966,8 +6966,9 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 		vm.Evaluate(L"ResourceEmpty->width", L"Extent-Mod") == ResourcePropertyResult::RESOURCE_NOT_FOUND,
 		"the cached expression binds to this namespace and distinguishes a declared empty resource");
 	const Vm::ExpressionContext runtime;
+	Require(Vm::ExpressionParser::ValidSyntax(L"ps-t3->height", runtime), "pixel SRV height is a runtime expression");
 	for (const auto *malformed : {L"ResourceLocal->", L"ResourceLocal->widthx", L"ResourceLocal->width->height",
-			L"$var->width", L"ps-t3->height", L"ResourceLocal-> height", L"ResourceLocal->mip", L"ResourceLocal->arrays",
+			L"$var->width", L"ps-t3->heights", L"ResourceLocal-> height", L"ResourceLocal->mip", L"ResourceLocal->arrays",
 			L"ResourceLocal->array->mips", L"ps-t0->arrays", L"ResourceLocal->formats", L"cs-t128->format", L"xs-t0->format", L"ps-t0->formatxx"})
 		Require(!Vm::ExpressionParser::ValidSyntax(malformed, runtime), "reject malformed or unsupported resource getters");
 	Vm::ExpressionContext unscoped;
