@@ -2052,6 +2052,8 @@ inline void MigotoTextureOverrideParser::ParseSections(
 // Resource and ShaderRegex sections use the same INI model.
 
 
+enum class TextureColorSpace { Automatic, ScanPng, Srgb, Linear };
+
 class ResourceConfig
 {
 public:
@@ -2065,6 +2067,7 @@ public:
 	std::wstring iniNamespace;
 	std::wstring format;
 	std::wstring data;
+	TextureColorSpace colorSpace = TextureColorSpace::Automatic;
 	uint32_t stride = 0;
 	uint32_t arraySize = 0;
 	uint32_t byteWidth = 0;
@@ -2081,7 +2084,7 @@ using ResourceMap = std::unordered_map<std::wstring, ResourceConfig>;
 class MigotoResourceParser
 {
 public:
-	static void ParseSections(const IniDocument &ini, ResourceMap *resources);
+	static void ParseSections(const IniDocument &ini, ResourceMap *resources, std::vector<std::wstring> *warnings = nullptr);
 };
 
 
@@ -2116,17 +2119,27 @@ static bool ParseUInt(const std::wstring &text, uint32_t *value)
 
 };
 
-inline void MigotoResourceParser::ParseSections(const IniDocument &ini, ResourceMap *resources)
+inline void MigotoResourceParser::ParseSections(const IniDocument &ini, ResourceMap *resources, std::vector<std::wstring> *warnings)
 {
 	if (!resources)
 		return;
 
 	resources->clear();
+	bool scanPng = false;
+	const auto *system = ini.FindSection(L"System");
+	if (const auto *option = system ? system->FindGlobalSetting(L"force_detect_color_space") : nullptr) {
+		const auto value = MigotoCommandVmUtils::ReadEarlyIniBoolean(option->value);
+		scanPng = value.value_or(false);
+		if (!value && warnings)
+			warnings->push_back(L"Invalid [System] force_detect_color_space: " + option->value);
+	}
+	const auto automatic = scanPng ? TextureColorSpace::ScanPng : TextureColorSpace::Automatic;
 	for (const IniSection &section : ini.Sections()) {
 		if (!MigotoResourceParserText::StartsWithI(section.name, L"Resource"))
 			continue;
 
 		ResourceConfig config;
+		config.colorSpace = automatic;
 		config.section = section.name;
 		config.name = section.name;
 		config.originalSection = section.originalName.empty() ? section.name : section.originalName;
@@ -2143,6 +2156,17 @@ inline void MigotoResourceParser::ParseSections(const IniDocument &ini, Resource
 				config.type = IniDocumentText::Trim(entry.value);
 			} else if (key == L"filename" || key == L"file") {
 				config.filename = IniDocumentText::Trim(entry.value);
+			} else if (key == L"color_space") {
+				const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				if (value == L"srgb")
+					config.colorSpace = TextureColorSpace::Srgb;
+				else if (value == L"linear")
+					config.colorSpace = TextureColorSpace::Linear;
+				else {
+					config.colorSpace = automatic;
+					if (!value.empty() && warnings)
+						warnings->push_back(L"Unknown color_space in [" + config.originalSection + L"]: " + entry.value);
+				}
 			} else if (key == L"format") {
 				config.format = IniDocumentText::Trim(entry.value);
 			} else if (key == L"data") {

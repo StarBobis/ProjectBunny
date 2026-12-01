@@ -1668,8 +1668,11 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 			if ((write && original.counterResource) || !ResolveBuffer(device, list, binding, reference, session, recording.get(), slot) ||
 				(stride && slot.stride != stride) || slot.format != format)
 				return false;
-		} else if (!ResolveTexture(device, list, *state, binding, target, session, generation, slot) || slot.format != format) {
-			return false;
+		} else {
+			if (!ResolveTexture(device, list, *state, binding, target, session, generation, slot))
+				return false;
+			if (slot.format != format && (write || !DX12TextureHashUtils::FormatsDifferOnlyBySrgb(slot.format, format)))
+				return false;
 		}
 		if (!AddComputeUse(working, slot))
 			return false;

@@ -472,13 +472,9 @@ public:
 
 	static bool EnsureTextureSrv(
 		ID3D12Device *device,
-		ID3D12GraphicsCommandList *commandList,
+		Bunny::TextureColorSpace colorSpace,
 		DX12LoadedResource *resource)
 	{
-		// commandList is accepted for call-site symmetry but never used: the
-		// upload is recorded and executed on the private upload channel, so a
-		// null command list is fine (descriptor write-time patch path has no
-		// command list in scope).
 		if (!device || !resource)
 			return false;
 		if (resource->drawSrvTextureResource && resource->drawSrvCpu.ptr)
@@ -510,11 +506,15 @@ public:
 		std::vector<unsigned char> decodedPixels;
 		const unsigned char *pixels = bytes.data();
 		DX12MarkStage("tex_parse_or_wic");
-		if (!info.Parse(bytes, parseReason)) {
+		if (info.Parse(bytes, parseReason)) {
+			if (colorSpace == Bunny::TextureColorSpace::Srgb || colorSpace == Bunny::TextureColorSpace::Linear)
+				info.SetSrgb(colorSpace == Bunny::TextureColorSpace::Srgb);
+		} else {
+			bool srgb = false;
 			unsigned decodedWidth = 0, decodedHeight = 0;
 			const bool flat = info.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && info.arraySize == 1 && info.mipLevels == 1;
 			if ((parseReason != "not_dds" && !(flat && parseReason == "unsupported_format")) ||
-				!DX12WicTextureDecodeUtils::DecodeToRgba32(bytes, &decodedPixels, &decodedWidth, &decodedHeight, &parseReason)) {
+				!DX12WicTextureDecodeUtils::DecodeToRgba32(bytes, &decodedPixels, &decodedWidth, &decodedHeight, colorSpace, srgb, &parseReason)) {
 				DX12_LOG_FLUSH("DX12DrawSrvReplacement",
 					"stage=texture_load_fail,reason=%s,resource=%S,path=%S,bytes=%zu",
 					parseReason.c_str(), resource->name.c_str(), path.c_str(), bytes.size());
@@ -529,7 +529,7 @@ public:
 			info.width = decodedWidth;
 			info.height = decodedHeight;
 			info.mipLevels = 1;
-			info.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			info.format = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
 			pixels = decodedPixels.data();
 			DX12_LOG_FLUSH("DX12DrawSrvReplacement",
 				"stage=wic_decoded,resource=%S,path=%S,width=%u,height=%u",

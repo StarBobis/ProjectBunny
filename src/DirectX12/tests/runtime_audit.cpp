@@ -4630,7 +4630,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 		shader.write(static_cast<const char *>(callerPixel->GetBufferPointer()), callerPixel->GetBufferSize());
 		Require(shader.good(), "write scoped pixel shader");
 	}
-	WriteSinglePixelDds(texturePath, 0xff00ff00);
+	WriteSinglePixelDds(texturePath, 0xff008000);
 	{
 		std::ofstream ini(iniPath);
 		ini << "[ShaderOverrideOrderedSrv]\nhash=" << std::hex << shaderInfo.ps
@@ -4641,7 +4641,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 			"[CustomShaderTestInheritedBlend]\nscope=caller\nblend=ADD BLEND_FACTOR INV_BLEND_FACTOR\n"
 			"alpha=ADD ONE ZERO\ndraw=3,9\n"
 			"[CustomShaderTestCaptureOutput]\nscope=caller\no0=ref ResourceCaptureColor\nod=ref ResourceCaptureDepth\n"
-			"[ResourceTestGreen]\nfilename=" << texturePath.filename().string() <<
+			"[ResourceTestGreen]\ncolor_space=sRGB\nfilename=" << texturePath.filename().string() <<
 			"\n[CommandListTestPixelSrvMetadata]\n"
 			"draw=3,0\n"
 			"if ps_srv_format(3) == DXGI_FORMAT_R8G8B8A8_UNORM && ps_srv_width(3) == 1 && ps_srv_height(3) == 1 && ps_srv_mips(3) == 1 && ps_srv_format(4) == 0\n"
@@ -4837,7 +4837,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 			std::abs(static_cast<int>(value & 0xffu) - expectedRed) <= 1 &&
 			std::abs(static_cast<int>((value >> 16) & 0xffu) - expectedBlue) <= 1;
 	};
-	const bool correct = colors[0] == 0xff0000ffu && colors[1] == 0xff00ff00u &&
+	const bool correct = colors[0] == 0xff0000ffu && colors[1] == 0xff003700u &&
 		mixed(colors[2], 128, 128) && mixed(colors[3], 64, 191) && colors[4] == 0xff0000ffu &&
 		colors[512 / sizeof(uint32_t)] == 0xff00ff00u;
 	if (!correct) {
@@ -5220,16 +5220,22 @@ void TestRecordedFileTexture(ID3D12Device *device, ID3D12Device *wrapped, const 
 	const std::filesystem::path &shader, ID3D12RootSignature *root, ID3D12PipelineState *pipeline)
 {
 	const auto file = iniPath.parent_path() / (shader.stem().wstring() + L".dds");
-	{
-		std::ofstream ini(iniPath);
-		ini << "[ResourceFileIn]\ntype=Texture2D\nfilename=" << file.filename().string() <<
-			"\n[ResourceFileOut]\ntype=RWBuffer\nformat=R32_UINT\narray=1\n[CustomShaderReadFile]\ncs=" <<
-			shader.filename().string() << "\ncs-t1=ResourceFileIn\ncs-u0=ResourceFileOut\ndispatch=1,1,1\n";
-	}
 	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(UINT));
-	const auto record = [&](List &commands, UINT pixel) {
+	const auto record = [&](List &commands, UINT pixel, const char *colorSpace, bool scanPng) {
 		WriteSinglePixelDds(file, pixel);
-		Require(DX12ModRuntimeLoad(iniPath.c_str()), "reload named DDS input");
+		{
+			std::ofstream ini(iniPath);
+			ini << "[System]\nforce_detect_color_space=" << (scanPng ? "1 + 1" : "invalid_flag")
+				<< "\n[ResourceAutomatic]\n[ResourceFileIn]\ntype=Texture2D\nfilename=" << file.filename().string()
+				<< "\ncolor_space=" << colorSpace
+				<< "\n[ResourceFileOut]\ntype=RWBuffer\nformat=R32_UINT\narray=1\n[CustomShaderReadFile]\ncs="
+				<< shader.filename().string() << "\ncs-t1=ResourceFileIn\ncs-u0=ResourceFileOut\ndispatch=1,1,1\n";
+		}
+		bool warnings = false;
+		Require(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, &warnings), "reload named DDS input");
+		Require(gModResources.at(L"ResourceAutomatic").colorSpace == (scanPng ?
+			Bunny::TextureColorSpace::ScanPng : Bunny::TextureColorSpace::Automatic) && (scanPng || warnings),
+			"evaluate the global PNG option on reload and warn on an invalid expression");
 		DX12ModRefreshRuntimeStateAfterReload();
 		auto *list = commands.list.Get();
 		list->SetPipelineState(pipeline);
@@ -5248,8 +5254,8 @@ void TestRecordedFileTexture(ID3D12Device *device, ID3D12Device *wrapped, const 
 		Check(list->Close());
 	};
 	List old(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), fresh(wrapped, D3D12_COMMAND_LIST_TYPE_COMPUTE);
-	record(old, 0xff0000ff);
-	record(fresh, 0xff00ff00);
+	record(old, 0x80000080, "linear", true);
+	record(fresh, 0x80008000, "sRGB", false);
 	std::filesystem::remove(file);
 	std::ofstream(iniPath) << "[Constants]\n";
 	Require(DX12ModRuntimeLoad(iniPath.c_str()), "retire both named texture generations before submitting");
@@ -5268,9 +5274,9 @@ void TestRecordedFileTexture(ID3D12Device *device, ID3D12Device *wrapped, const 
 		readback->Unmap(0, &noWrite);
 		Require(actual == expected, "each recorded command list retains its own DDS after F10");
 	};
-	replay(old, graphics.Get(), 0xff0000ff);
-	replay(fresh, compute.Get(), 0xff00ff00);
-	replay(old, graphics.Get(), 0xff0000ff);
+	replay(old, graphics.Get(), 0x80000080);
+	replay(fresh, compute.Get(), 0x80003700);
+	replay(old, graphics.Get(), 0x80000080);
 }
 
 void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
@@ -5474,7 +5480,7 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 		{
 			std::ofstream ini(iniPath);
 			ini << "[TextureOverrideGameImage]\nhash=c5deb001\nthis=ResourceGameImage\n"
-				"[ResourceGameImage]\nfilename=" << replacementPath.filename().string() << "\n";
+				"[ResourceGameImage]\ncolor_space=sRGB\nfilename=" << replacementPath.filename().string() << "\n";
 		}
 		Require(DX12ModRuntimeLoad(iniPath.c_str()), "reload a static texture replacement");
 		DX12ModRefreshRuntimeStateAfterReload();
@@ -5506,6 +5512,9 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 		Require(DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(textureSlot.ptr, heapDesc.Type, &copied) &&
 			copied.staticReplacement && copied.resource == DX12WrapperRuntimeUtils::UnwrapResource(texture.Get()),
 			"the copied game SRV retains its physical DDS and original logical identity");
+		Require(copied.staticReplacement->resource->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+			copied.staticReplacement->desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+			"the static array SRV preserves the file color space over a linear game view");
 		oldView = copied.staticReplacement;
 	}
 	replace(0xffff0000);

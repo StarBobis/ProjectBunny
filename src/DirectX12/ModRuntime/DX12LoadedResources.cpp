@@ -622,9 +622,11 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 	const auto generation = DX12ModGetReloadGenerationFast();
 	staged.name = name;
 	staged.path = record->path;
+	const auto config = gModResources.find(name);
+	const auto colorSpace = config != gModResources.end() ? config->second.colorSpace : Bunny::TextureColorSpace::Automatic;
 	ReleaseSRWLockExclusive(&gModLock);
 
-	if (!EnsureTextureSrv(device, nullptr, &staged))
+	if (!EnsureTextureSrv(device, colorSpace, &staged))
 		return nullptr;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	const auto found = gLoadedResources.find(name);

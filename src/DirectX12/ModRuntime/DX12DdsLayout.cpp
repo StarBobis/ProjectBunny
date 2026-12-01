@@ -112,6 +112,11 @@ bool DX12DdsTextureInfo::Parse(const std::vector<unsigned char> &bytes, std::str
 	return true;
 }
 
+void DX12DdsTextureInfo::SetSrgb(bool srgb)
+{
+	format = srgb ? DirectX::LoaderHelpers::MakeSRGB(format) : DirectX::LoaderHelpers::MakeLinear(format);
+}
+
 D3D12_SHADER_RESOURCE_VIEW_DESC DX12DdsTextureInfo::View() const
 {
 	D3D12_SHADER_RESOURCE_VIEW_DESC view{};

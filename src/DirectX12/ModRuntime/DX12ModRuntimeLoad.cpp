@@ -1420,6 +1420,7 @@ bool DX12ModRuntimeLoad(
 	// Preserve DX11 load order when multiple valid options sample random().
 	DX12HuntingHotkeys::Bindings huntingKeys;
 	huntingKeys.ReadForegroundSettings(iniLoad.document, iniLoad.warnings);
+	Bunny::MigotoResourceParser::ParseSections(iniLoad.document, &resources, &iniLoad.warnings);
 	const auto cleanup = Bunny::DX12ConstantsVmUtils::ReadCleanupPolicy(iniLoad.document);
 	huntingKeys.ReadInputSettings(iniLoad.document, iniLoad.warnings, DX12HuntingHotkeys::Instance().NeedsInitialInputSetting());
 	const auto shortcuts = ReadExpressionShortcutPolicy(iniLoad.document, configPath);
@@ -1433,7 +1434,6 @@ bool DX12ModRuntimeLoad(
 				IsComputePreSkinTextureOverride(config);
 		});
 	});
-	Bunny::MigotoResourceParser::ParseSections(iniLoad.document, &resources);
 	Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists);
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
 	auto parseShaderSections = [&](Vm::GlobalVariables &declarations) {

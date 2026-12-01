@@ -14,6 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
+import zlib
 
 
 def require(condition, detail):
@@ -657,9 +658,11 @@ def run(client, target, work):
     check_dispatch(custom_rules, expected, 15234)
     check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=null"), expected, 15234)
     check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=ResourceMissing"), bytes(48), 15234)
-    def write_game_uav(shader, override, first, words, resources=""):
+    def write_game_uav(shader, override, first, words, resources="", system_options=""):
         (work / "game-output.hlsl").write_text(shader, encoding="ascii")
         rules = dispatch_rules.replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
+        if system_options:
+            rules = rules.replace("[System]\n", "[System]\n" + system_options + "\n", 1)
         rules += "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + slot_resources + resources
         data = [0] * 12
         data[first:first + len(words)] = words
@@ -731,6 +734,7 @@ def run(client, target, work):
     file_slots = ("ResourceFileAlias=ref ResourceFlat\ncs-t8=ResourceLine\ncs-t9=ResourceStripes\n"
                   "cs-t10=ref ResourceFileAlias\ncs-t11=ResourceFlat\ncs-t12=ResourceLayers\n"
                   "cs-t13=ResourceVolume\ncs-t14=ResourceCube\ncs-t15=ResourceCubes")
+    file_resources = file_resources.replace("filename=Flat.dds\n", "filename=Flat.dds\ncolor_space=sRGB\n")  # R32_UINT has no sRGB pair.
     file_resources += "[ResourceFileAlias]\n"
     file_shader = ("Texture1D<uint> one:register(t8);Texture1DArray<uint> stripes:register(t9);"
                    "Texture2D<uint> flats[2]:register(t10);Texture2DArray<uint> layers:register(t12);"
@@ -781,6 +785,71 @@ def run(client, target, work):
                "images[0].Load(int3(1,1,2)).b,images[1].Load(int3(0,0,0)).r)));}")
     write_game_uav(encoded, "cs-t8=ResourceBlocks\ncs-t9=ResourcePixel", 0, [255, 255, 255, 31],
                    "[ResourceBlocks]\nfilename=blocks.dds\n[ResourcePixel]\nfilename=pixel.bmp\n")
+
+    # The same mid-gray pixel distinguishes a linear SRV (128) from an sRGB
+    # SRV (55) when the GPU samples RGB. Alpha remains a linear channel.
+    def png_chunk(kind, payload):
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+
+    def gray_png(name, metadata):
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+        (work / name).write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + metadata +
+                                  png_chunk(b"IDAT", zlib.compress(b"\0" + bytes([128]) * 4)) + png_chunk(b"IEND", b""))
+
+    gray_png("plain.png", b"")
+    gray_png("tagged.png", png_chunk(b"sRGB", b"\x01"))
+    gray_png("gamma.png", png_chunk(b"gAMA", struct.pack(">I", 45455)))
+    gray_png("linear.png", png_chunk(b"gAMA", struct.pack(">I", 100000)))
+    texture_fixture("gray.dds", 128)
+    header = bytearray((work / "gray.dds").read_bytes()[:128])
+    struct.pack_into("<8I", header, 76, 32, 4, int.from_bytes(b"DX10", "little"), 0, 0, 0, 0, 0)
+    (work / "tagged.dds").write_bytes(header + struct.pack("<5I", 29, 3, 0, 1, 0) + bytes([128]) * 4)
+    (work / "gray.bmp").write_bytes(bmp + bytes([128, 128, 128, 0]))
+
+    # One constant RGB JPEG block. Both files use the same scan and differ only
+    # in the ColorSpace SHORT in the Exif sub-IFD (1=sRGB, 65535=uncalibrated).
+    def jpeg_segment(marker, payload):
+        return b"\xff" + bytes([marker]) + struct.pack(">H", len(payload) + 2) + payload
+
+    for tag in (1, 65535):
+        exif = (b"Exif\0\0II*\0\x08\0\0\0" + struct.pack("<HHHIII", 1, 34665, 4, 1, 26, 0) +
+                struct.pack("<HHHIHHI", 1, 40961, 3, 1, tag, 0, 0))
+        huffman = b"\x01" + bytes(16)
+        (work / f"gray-{tag}.jpg").write_bytes(b"\xff\xd8" + jpeg_segment(225, exif) +
+            jpeg_segment(219, b"\0" + b"\1" * 64) + jpeg_segment(192, bytes.fromhex("08 0001 0001 03 011100 021100 031100")) +
+            jpeg_segment(196, b"\0" + huffman + b"\x10" + huffman) +
+            jpeg_segment(218, bytes.fromhex("03 0100 0200 0300 003f00")) + b"\x03\xff\xd9")
+
+    (work / "bgra.dds").write_bytes(header + struct.pack("<5I", 91, 3, 0, 1, 0) + bytes([0, 0, 128, 128]))
+    # RGB565 endpoint 0x8410 has R=16/31. The first block covers (0,0).
+    gray_blocks = bytearray((work / "blocks.dds").read_bytes())
+    struct.pack_into("<HHI", gray_blocks, 128, 0x8410, 0, 0)
+    (work / "gray-bc1.dds").write_bytes(gray_blocks)
+
+    def read_colors(cases, system_options=""):
+        count = len(cases)
+        shader = (f"Texture2D<float4> colors[{count}]:register(t8);RWByteAddressBuffer dst:register(u0);"
+                  "[numthreads(1,1,1)]void main(){"
+                  + "".join(f"dst.Store2({8*i},(uint2)round(255*colors[{i}].Load(int3(0,0,0)).ra));" for i in range(count)) + "}")
+        slots = "\n".join(f"cs-t{8+i}=ResourceColor{i}" for i in range(count))
+        resources = "".join(f"[ResourceColor{i}]\nfilename={name}\n" + (f"COLOR_SPACE={mode}\n" if mode else "")
+                            for i, (name, mode, _, _) in enumerate(cases))
+        words = [channel for _, _, red, alpha in cases for channel in (red, alpha)]
+        write_game_uav(shader, slots, 0, words, resources, system_options)
+
+    read_colors([("gray.dds", "", 128, 255), ("gray.dds", "sRgB", 55, 255), ("tagged.dds", "", 55, 128),
+                 ("tagged.dds", "LINEAR", 128, 128), ("gray.bmp", "", 128, 255), ("gray.bmp", "sRGB", 55, 255)])
+    read_colors([("gray-1.jpg", "", 55, 255), ("gray-65535.jpg", "", 128, 255),
+                 ("bgra.dds", "", 55, 128), ("bgra.dds", "Linear", 128, 128),
+                 ("gray-bc1.dds", "", 132, 255), ("gray-bc1.dds", "sRGB", 59, 255)])
+    png_cases = [("plain.png", "", 128, 128), ("tagged.png", "", 55, 128), ("gamma.png", "", 55, 128),
+                 ("linear.png", "", 128, 128), ("tagged.png", "Linear", 128, 128), ("tagged.png", "invalid", 55, 128)]
+    for mode in ("off", "on"):
+        read_colors(png_cases, f"force_detect_color_space={mode}")
+    # The game dispatch has a linear t1, and zeros its UAV when sampled red < 0.5.
+    rules = dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput\ncs-t1=ResourceCmdTexture")
+    for mode, result in (("linear", replacement_input), ("sRGB", bytes(48))):
+        check_dispatch(rules + slot_resources + f"[ResourceCmdTexture]\nfilename=gray.dds\ncolor_space={mode}\n", result, 1234)
 
     typed_output = ("RWBuffer<uint> dst:register(u1);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"
                     "{uint n;dst.GetDimensions(n);dst[id.x]=40+n+id.x;}")

@@ -19,6 +19,7 @@ struct DX12DdsTextureInfo {
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 	std::vector<DX12DdsSubresourceInfo> subresources;
 
+	void SetSrgb(bool srgb);
 	bool Parse(const std::vector<unsigned char> &bytes, std::string &reason);
 	D3D12_SHADER_RESOURCE_VIEW_DESC View() const;
 };
