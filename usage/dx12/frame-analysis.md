@@ -36,6 +36,24 @@ post analyse_options = persist dump_vb
 
 使用传统 ResourceBarrier 的深度目标按抓帧结束时的物理资源状态读回。增强屏障的布局跟踪仍待补齐。若只观察到部分子资源的转换，无法确认整张纹理的状态，绑定记录会标记 `unknown_depth_resource_state`。标记会保留对应的绘制和 DSV 信息。
 
+### 在命令列表中导出命名缓冲
+
+在绘制或派发覆盖中写 `dump = Resource名称`，F8 实际采集的那一帧会把当前上传缓冲写入捕获目录。省略格式时同时生成 `.buf` 和 `.txt`。只需要一种格式时，在目标前写 `buf` 或 `txt`。二进制保存全部资源字节，文本按完整的 16 字节寄存器显示浮点分量。
+
+```ini
+[ShaderOverrideCapture]
+hash = 0123456789abcdef
+dump = buf ResourceWeights
+post run = CommandListCaptureAfter
+
+[CommandListCaptureAfter]
+dump = txt ResourceWeights
+```
+
+默认和 `pre dump` 在调用前执行。图形覆盖使用上面的 `post run` 写法在绘制后导出。普通 Dispatch 还可直接写 `post dump = ResourceWeights`。使用 `ref` 别名时读取该次执行时指向的资源，文件名保留命令中写的目标。每次执行都有独立序号，例如 `cmd-000001-[ShaderOverrideCapture]-ResourceWeights.buf`。段名或目标中的 Windows 文件名保留字符会替换成下划线。
+
+当前支持命名资源的驻留上传缓冲，包括从 `filename` 或 `data` 加载的内容。空资源、纹理、绑定槽、资源区间和已有 GPU 写入或命令列表快照的缓冲均跳过。文件在记录命令列表时写出，随后重放同一份已录制列表不会重复导出。
+
 ## 读数据
 
 | 数据 | 用途 |
