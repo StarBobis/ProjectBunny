@@ -1088,7 +1088,7 @@ Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayChannel:
 }
 
 bool Bunny::DX12PresentOverlayChannel::PrepareIndirectDraw(const std::wstring &name, UINT offset, bool indexed,
-	UINT availableIndices, IndirectDraw &draw)
+	UINT availableIndices, bool inspectWork, IndirectDraw &draw)
 {
 	const UINT bytes = indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS);
 	auto &input = ResolveInputBuffer(name);
@@ -1105,25 +1105,35 @@ bool Bunny::DX12PresentOverlayChannel::PrepareIndirectDraw(const std::wstring &n
 		if (!usable)
 			return false;
 	}
-	if (indexed) {
-		if (input.lastIndexedOffset != offset) {
-			void *data = nullptr;
-			const D3D12_RANGE read{offset, SIZE_T(offset) + bytes}, noWrite{};
-			if (FAILED(input.resource->Map(0, &read, &data)))
-				return false;
-			std::memcpy(&input.indexedArguments, static_cast<const BYTE *>(data) + offset, bytes);
-			input.resource->Unmap(0, &noWrite);
-			input.lastIndexedOffset = offset;
-		}
-		const auto &args = input.indexedArguments;
-		if (args.StartIndexLocation > availableIndices || args.IndexCountPerInstance > availableIndices - args.StartIndexLocation)
+	const auto readArguments = [&](auto &args, UINT64 &cachedOffset) {
+		if (cachedOffset == offset)
+			return true;
+		void *data = nullptr;
+		const D3D12_RANGE read{offset, SIZE_T(offset) + sizeof(args)}, noWrite{};
+		if (FAILED(input.resource->Map(0, &read, &data)))
 			return false;
+		std::memcpy(&args, static_cast<const BYTE *>(data) + offset, sizeof(args));
+		input.resource->Unmap(0, &noWrite);
+		cachedOffset = offset;
+		return true;
+	};
+	bool hasWork = true;
+	if (indexed) {
+		auto &args = input.indexedArguments;
+		if (!readArguments(args, input.lastIndexedOffset) || args.StartIndexLocation > availableIndices ||
+			args.IndexCountPerInstance > availableIndices - args.StartIndexLocation)
+			return false;
+		hasWork = args.IndexCountPerInstance && args.InstanceCount;
+	} else if (inspectWork) {
+		// Only elements with preset commands need the non-indexed counts.
+		auto &args = input.drawArguments;
+		hasWork = readArguments(args, input.lastDrawOffset) && args.VertexCountPerInstance && args.InstanceCount;
 	}
 	auto &signature = indexed ? mIndexedDrawSignature : mDrawSignature;
 	if (!signature)
 		signature = DX12IndirectCommand::CreateSignature(mDevice, indexed ?
 			D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, bytes);
-	draw = {signature.Get(), input.resource.Get()};
+	draw = {signature.Get(), input.resource.Get(), hasWork};
 	return draw.signature != nullptr;
 }
 

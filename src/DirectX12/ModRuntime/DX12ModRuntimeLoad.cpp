@@ -1611,9 +1611,12 @@ bool DX12ModRuntimeLoad(
 		customShaderElements;
 	Bunny::DX12CustomShaderElementParser::BuildRegistry(
 		commandLists, &customShaderElements);
+	if (!presets.empty())
+		BindDeferredPresetBodies(iniLoad.document, customShaderElements);
 	// Reflection and PSO creation share owned bytecode for this configuration.
 	Bunny::DX12CustomShaderCompile::ClearCache();
-	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements, frameLimits);
+	bool presentHasElementPresets = false;
+	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements, frameLimits, presentHasElementPresets);
 #if DX12_TIMING_BUILD
 	// TIMING-build trace: dump every registered hotkey binding so the log
 	// proves whether a binding was parsed and armed (key, modifiers, type,
@@ -1939,7 +1942,7 @@ bool DX12ModRuntimeLoad(
 		&gHasIaResidentStateRequirements,
 		hasIaResidentStateRequirements ? 1 : 0);
 	InterlockedExchange(&gHasPresentRuntimeEffect, presentRuntimeEffect && !presentProgram ? 1 : 0);
-	PublishDx12PresentProgram(std::move(presentProgram));
+	PublishDx12PresentProgram(std::move(presentProgram), presentHasElementPresets);
 	gLoaded = true;
 	++gReloadGeneration;
 	const bool callerOutputTracking = std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),

@@ -843,7 +843,8 @@ bool DX12ModRecordPresentOverlay(
 	DXGI_FORMAT backBufferFormat,
 	UINT backBufferWidth,
 	UINT backBufferHeight,
-	const std::vector<DX12ModIaReplacement::CustomElementRecord> &records)
+	const std::vector<DX12ModIaReplacement::CustomElementRecord> &records,
+	std::vector<const Bunny::PresetCommand *> &submittedSignals)
 {
 	if (!commandList || !device || !backBufferRtv.ptr)
 		return false;
@@ -888,7 +889,7 @@ bool DX12ModRecordPresentOverlay(
 		}
 		Bunny::DX12PresentOverlayChannel::IndirectDraw indirect;
 		if (!record.indirectResource.empty() && !channel.PrepareIndirectDraw(record.indirectResource,
-			record.indirectOffset, indexView.BufferLocation != 0, availableIndices, indirect))
+			record.indirectOffset, indexView.BufferLocation != 0, availableIndices, !record.presetCommands.empty(), indirect))
 			continue;
 		// Per-element table region + ini-params upload region (shared
 		// ordinal): CPU descriptor writes and upload memcpys land before
@@ -961,6 +962,9 @@ bool DX12ModRecordPresentOverlay(
 			commandList->DrawInstanced(count, record.drawInstanceCount, record.drawStart, record.drawFirstInstance);
 		}
 		anyDrawn = true;
+		if (indirect.hasWork)
+			for (const auto &command : record.presetCommands)
+				submittedSignals.push_back(command.get());
 		DX12_LOG_FLUSH("DX12CustomShaderDiag",
 			"event=element_drawn section=%S w=%u h=%u format=%d textures=%zu",
 			spec.section.c_str(), backBufferWidth, backBufferHeight,
@@ -1051,10 +1055,11 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 				D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
 			bool anyDrawn = false;
+			std::vector<const Bunny::PresetCommand *> submittedSignals;
 			if (hasModOverlay)
 				anyDrawn |= DX12ModRecordPresentOverlay(
 					commandList, *channel, device, rtv, format,
-					width, height, records);
+					width, height, records, submittedSignals);
 			// Only the text/HUD record is timed separately: it is the part that
 			// does per-frame work of its own (a content-key compare, and a
 			// re-layout when the report moved), whereas everything else here is
@@ -1075,6 +1080,9 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 				DX12MarkStage("overlay_channel_submit");
 				DX12UploadChannelWaitOnQueue(queue);
 				submitted = channel->Submit(queue);
+				if (submitted)
+					for (const auto *command : submittedSignals)
+						command->Run();
 				// Only the text overlay owns a fence, and only its own draw
 				// reads the vertex slot: tag it after the submission that
 				// actually recorded that draw. The tag has to describe the
@@ -1746,6 +1754,31 @@ static void DX12TraceFrameKeyVariables()
 #endif
 
 
+void DX12ModCaptureFrameKeyboard(std::optional<DX12FrameInput> &input, bool (*readKey)(int))
+{
+	if (!input)
+		return;
+	std::lock_guard lock(gKeyFrameMutex);
+	if (input->generation != gReloadGeneration)
+		return;
+	auto &sample = input->keyboard.emplace();
+	sample.tick = GetTickCount64();
+	if (!readKey)
+		readKey = DX12HuntingHotkeys::KeyDown;
+	migoto::VirtualKeySnapshot keyboard;
+	const auto observe = [&](int vk) {
+		const bool down = readKey(vk);
+		if (static_cast<unsigned>(vk) < sample.down.size())
+			sample.down.set(vk, down);
+		return down;
+	};
+	const auto down = [&](int vk) { return Bunny::MigotoKeyBindingUtils::ReadCombinedKey(keyboard, observe, vk); };
+	for (const auto &binding : gKeyBindings)
+		if (!migoto::InputBindingSuppressed(input->blocked, binding.inputScope))
+			for (const auto &trigger : binding.triggers)
+				trigger.combination.Active(down, input->controllers);
+}
+
 void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
 {
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
@@ -1781,15 +1814,20 @@ void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::option
 			const auto run = [swapChain](const std::wstring &name, bool post) {
 				DX12CommandListExecutor::RunKeyCommandPhase(name, post, 0, swapChain);
 			};
-			const auto presets = [&] { Bunny::UpdatePresets(gPresets, gKeyFrame, run, GetTickCount64); };
+			const auto sampled = input && input->generation == gReloadGeneration && input->keyboard ? &*input->keyboard : nullptr;
+			const auto clock = [sampled] { return gKeyFrame.ObserveTime(sampled ? sampled->tick : GetTickCount64()); };
+			const auto keyDown = [sampled](int vk) {
+				return sampled ? (static_cast<unsigned>(vk) < sampled->down.size() && sampled->down.test(vk)) : DX12HuntingHotkeys::KeyDown(vk);
+			};
+			const auto presets = [&] { Bunny::UpdatePresets(gPresets, gKeyFrame, run, clock); };
 			if (input && input->generation == gReloadGeneration) {
-				Bunny::MigotoKeyBindingUtils::ProcessBindings(gKeyBindings, gKeyFrame, DX12HuntingHotkeys::KeyDown, input->controllers,
-					run, GetTickCount64, input->blocked, presets);
+				Bunny::MigotoKeyBindingUtils::ProcessBindings(gKeyBindings, gKeyFrame, keyDown, input->controllers,
+					run, clock, input->blocked, presets);
 			} else {
 				// Blocked or pre-reload input cannot deliver edges. Presets and transitions still advance.
 				presets();
 				if (!gKeyFrame.pending.empty())
-					gKeyFrame.Update(GetTickCount64());
+					gKeyFrame.Update(clock());
 			}
 			MarkFrameBoundaryStage("key_bindings_done");
 		}

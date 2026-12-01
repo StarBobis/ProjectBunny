@@ -777,6 +777,8 @@ void TestKeyTransitionClock()
 		return vm.Evaluate(L"$v");
 	};
 	Require(frame(100, 'A') == 0 && frame(125, 0) == 2.5, "linear transition publishes an intermediate float");
+	Require(frame(90, 0) == 2.5 && state.ObserveTime(100) == 125,
+		"an older deferred keyboard sample preserves the latest transition update");
 	Require(frame(150, 'A') == 2.5 && state.pending.at(L"$v").target == 20,
 		"smart cycle matches the target and retargets from the last published value");
 	const double expected = 2.5 + (20.0 - 2.5) * (1.0 - std::cos(3.141592653589793 / 4)) / 2.0;
@@ -3027,6 +3029,194 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		std::filesystem::remove(dir / name);
 }
 
+ComPtr<ID3D12PipelineState> MakeVertexOnlyAuditPipeline(ID3D12Device *device)
+{
+	constexpr char shader[] = "float4 main(uint id:SV_VertexID):SV_Position{return float4(id,0,0,1);}";
+	ComPtr<ID3DBlob> vs;
+	Check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "main", "vs_5_0",
+		0, 0, &vs, nullptr));
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+	Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc(
+		{}, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, nullptr, &desc);
+	desc.pRootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
+	desc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+	desc.NumRenderTargets = 0;
+	desc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+	DX12RecordGraphicsPipelineState(pipeline.Get(), &desc);
+	return pipeline;
+}
+
+void LoadPresentFixture(const std::filesystem::path &root, const std::string &ini)
+{
+	std::ofstream(root) << "[Constants]\n" << ini;
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial), "load Present fixture");
+	DX12HotPathState::Update();
+}
+
+void TestDeferredGraphicsPresetSignals(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain)
+{
+	using Vm = MigotoCommandVmUtils;
+	Vm::State vm;
+	const auto dir = std::filesystem::current_path() /
+		(L"graphics-presets-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+	Require(std::filesystem::create_directory(dir), "create graphics preset fixture");
+	const auto root = dir / L"main.ini";
+	const auto load = [&](const std::string &ini) { LoadPresentFixture(root, ini); };
+	std::ofstream(dir / L"preset-vs.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position{"
+		"return float4(i==1?3:-1,i==2?3:-1,0,1);}";
+	std::ofstream(dir / L"preset-red.hlsl") << "float4 main():SV_Target{return float4(1,0,0,1);}";
+	std::ofstream(dir / L"preset-blue.hlsl") << "float4 main():SV_Target{return float4(0,0,1,1);}";
+	const std::string config =
+		"global $draw=1\nglobal $veto=0\nglobal $duplicate=0\nglobal $gate=0\nglobal $body=0\nglobal $wrong=0\n"
+		"[PresetPair]\nunique_triggers_required=2\n$gate=7\n[PresetPostBody]\n$body=9\n[PresetWrong]\n$wrong=1\n"
+		"[Present]\nif 0\nchecktextureoverride=vb0\nendif\npreset=Pair\nrun=CustomShaderUnder\n"
+		"$duplicate=0\nrun=CustomShaderOver\n$duplicate=1\nrun=CustomShaderOver\nrun=CustomShaderMissing\n"
+		"[CustomShaderUnder]\nvs=preset-vs.hlsl\nps=preset-red.hlsl\ncull=none\ndraw=3,0\n"
+		"[CustomShaderOver]\nmax_executions_per_frame=1\nvs=preset-vs.hlsl\nps=preset-blue.hlsl\ncull=none\n"
+		"local $visible=$draw\nif $visible\npreset=Pair\npost preset=PostBody\nif $veto || $duplicate\npost exclude_preset=Pair\nendif\ndraw=3,0\nendif\n"
+		"[CustomShaderMissing]\nvs=preset-vs.hlsl\nps=missing-preset-ps.hlsl\npreset=Wrong\ndraw=3,0\n";
+	load("global $physical=0\nglobal $other=0\n[KeyHeld]\nkey=CTRL F24\ntype=hold\n$physical=1\n"
+		"[KeyAlsoHeld]\nkey=CTRL F24\ntype=hold\n$other=1\n");
+	static bool physical = false;
+	static unsigned rightCtrlReads = 0;
+	const auto sampleInput = [&](bool beforeSubmit) {
+		std::optional<DX12FrameInput> input(std::in_place);
+		input->generation = DX12ModGetReloadGenerationFast();
+		physical = beforeSubmit;
+		rightCtrlReads = 0;
+		DX12ModCaptureFrameKeyboard(input, [](int vk) {
+			if (vk == VK_RCONTROL)
+				++rightCtrlReads;
+			return physical && (vk == VK_RCONTROL || vk == VK_F24);
+		});
+		Require(rightCtrlReads == 1, "two bindings share the same physical right-control read");
+		physical = !beforeSubmit;
+		DX12ModProcessIdleFrameKeys(chain, input);
+		const double expected = beforeSubmit ? 1.0 : 0.0;
+		Require(vm.Evaluate(L"$physical") == expected && vm.Evaluate(L"$other") == expected,
+			"key activation and release use the primary entry snapshot across an intervening physical change");
+	};
+	sampleInput(true);
+	sampleInput(false);
+	load(config);
+	Require(DX12ModPresentReplacementPendingForCurrentPresent(), "the mixed Present waits for a game draw");
+	auto pipeline = MakeVertexOnlyAuditPipeline(device);
+	const auto gameDraw = [&] {
+		List recording(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+		ComPtr<ID3D12GraphicsCommandList> wrapped = recording.list;
+		void *pointer = wrapped.Detach();
+		Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12GraphicsCommandList), &pointer), "wrap actual game draw");
+		wrapped.Attach(static_cast<ID3D12GraphicsCommandList *>(pointer));
+		wrapped->SetPipelineState(pipeline.Get());
+		wrapped->SetGraphicsRootSignature(Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device));
+		wrapped->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		const D3D12_VIEWPORT viewport{0, 0, 64, 64, 0, 1};
+		const D3D12_RECT rect{0, 0, 64, 64};
+		wrapped->RSSetViewports(1, &viewport);
+		wrapped->RSSetScissorRects(1, &rect);
+		wrapped->DrawInstanced(3, 1, 0, 0);
+		Check(wrapped->Close());
+		recording.Submit(queue);
+		Drain(device, queue);
+	};
+	const auto present = [&] { Check(chain->Present(0, 0)); };
+	present();
+	Require(vm.Evaluate(L"$body") == 0, "without a game draw the mixed shader has no invocation");
+	const auto before = chain->GetCurrentBackBufferIndex();
+	gameDraw();
+	gameDraw();
+	Check(chain->Present(0, DXGI_PRESENT_TEST));
+	Require(vm.Evaluate(L"$gate") == 0 && vm.Evaluate(L"$body") == 0, "a test Present keeps the pending signal group");
+	Vm::SetGlobal(L"$draw", 0); // The valid branches were selected at the actual game draw.
+	present();
+	std::printf("Mixed graphics preset pair=%g post=%g failed-pipeline=%g\n",
+		vm.Evaluate(L"$gate"), vm.Evaluate(L"$body"), vm.Evaluate(L"$wrong"));
+	Require(vm.Evaluate(L"$gate") == 7 && vm.Evaluate(L"$body") == 9 && vm.Evaluate(L"$wrong") == 0,
+		"one submitted element joins its caller and both phases before Preset sampling; an unavailable pipeline stays silent");
+	present();
+	const auto pixels = ReadPresentPixels(device, queue, chain);
+	std::printf("Mixed red/blue overlap pixels %08x %08x\n", pixels[0], pixels[1]);
+	Require(chain->GetCurrentBackBufferIndex() == before && pixels == std::array<UINT, 2>{0xffff0000,0xffff0000},
+		"the second submitted fullscreen element paints blue over the first red element");
+	Require(vm.Evaluate(L"$gate") == 0 && vm.Evaluate(L"$body") == 0, "a later frame without a game draw releases both presets");
+	gameDraw();
+	present();
+	Require(vm.Evaluate(L"$gate") == 0 && vm.Evaluate(L"$body") == 0, "an inactive body draw leaves only the caller signal");
+	Vm::SetGlobal(L"$draw", 1);
+	Vm::SetGlobal(L"$veto", 1);
+	gameDraw();
+	present();
+	Require(vm.Evaluate(L"$gate") == 0 && vm.Evaluate(L"$body") == 9, "post exclude vetoes only its own preset");
+	Drain(device, queue);
+	gameDraw();
+	load(config);
+	present();
+	Require(vm.Evaluate(L"$gate") == 0 && vm.Evaluate(L"$body") == 0, "reload discards pending elements and signals of the old generation");
+	std::string standalone = config;
+	standalone.erase(standalone.find("if 0\n"), std::string("if 0\nchecktextureoverride=vb0\nendif\n").size());
+	load(standalone);
+	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "the same shader can run on a standalone Present");
+	present();
+	Require(vm.Evaluate(L"$gate") == 0, "standalone Present signals after this frame's Preset sample");
+	present();
+	Require(vm.Evaluate(L"$gate") == 7 && vm.Evaluate(L"$body") == 9 && vm.Evaluate(L"$wrong") == 0,
+		"standalone Present joins caller and submitted body in the next Preset sample");
+	Drain(device, queue);
+	const std::array<UINT, 15> arguments{3,1,0,0,0, 3,0,0,0,0, 0,1,0,0,0};
+	const std::array<UINT, 3> indices{0,1,2};
+	const auto writeBuffer = [&](const wchar_t *name, const auto &data) {
+		std::ofstream out(dir / name, std::ios::binary);
+		out.write(reinterpret_cast<const char *>(data.data()), sizeof(data));
+		Require(out.good(), "write immutable indirect Preset inputs");
+	};
+	writeBuffer(L"preset-args.buf", arguments);
+	writeBuffer(L"preset-indices.ib", indices);
+	const std::string indirect =
+		"global $offset=0\nglobal $pair=0\nglobal $indexed=0\nglobal $invalid=0\n"
+		"[PresetPair]\nunique_triggers_required=2\n$pair=7\n[PresetIndexed]\n$indexed=9\n[PresetInvalid]\n$invalid=8\n"
+		"[Present]\npreset=Pair\nib=ResourceIndices\nrun=CustomShaderIndirect\nrun=CustomShaderIndexed\nrun=CustomShaderInvalid\n"
+		"[CustomShaderIndirect]\nvs=preset-vs.hlsl\nps=preset-red.hlsl\ncull=none\npreset=Pair\ndrawinstancedindirect=ResourceArgs,$offset\n"
+		"[CustomShaderIndexed]\nvs=preset-vs.hlsl\nps=preset-blue.hlsl\ncull=none\npost preset=Indexed\ndrawindexedinstancedindirect=ResourceArgs,$offset\n"
+		"[CustomShaderInvalid]\nvs=preset-vs.hlsl\nps=preset-red.hlsl\nexclude_preset=Pair\npreset=Invalid\n"
+		"drawinstancedindirect=ResourceArgs,2\ndrawindexedinstancedindirect=ResourceArgs,60\n"
+		"[ResourceArgs]\ntype=Buffer\nformat=R32_UINT\nfilename=preset-args.buf\n"
+		"[ResourceIndices]\nformat=R32_UINT\nfilename=preset-indices.ib\n";
+	load(indirect);
+	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "indirect preset graphics run on the standalone Present");
+	const auto checkIndirect = [&](UINT offset, bool hasWork) {
+		Vm::SetGlobal(L"$offset", offset);
+		present();
+		present();
+		Require(vm.Evaluate(L"$pair") == (hasWork ? 7 : 0) && vm.Evaluate(L"$indexed") == (hasWork ? 9 : 0) &&
+			vm.Evaluate(L"$invalid") == 0, "only validated nonempty indirect and indexed draws signal their presets");
+		std::printf("Indirect graphics preset offset=%u pair=%g indexed=%g invalid=%g\n", offset,
+			vm.Evaluate(L"$pair"), vm.Evaluate(L"$indexed"), vm.Evaluate(L"$invalid"));
+	};
+	checkIndirect(0, true);
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xffff0000, 0xffff0000},
+		"valid indexed indirect draw paints blue over the non-indexed red draw");
+	checkIndirect(20, false); // zero instances
+	checkIndirect(40, false); // zero vertices or indices
+	checkIndirect(0, true);
+	auto mixedIndirect = indirect;
+	mixedIndirect.insert(mixedIndirect.find("[Present]\n") + std::string("[Present]\n").size(),
+		"if 0\nchecktextureoverride=vb0\nendif\nrun=CustomShaderPostIndirect\n");
+	mixedIndirect += "[CustomShaderPostIndirect]\nvs=preset-vs.hlsl\nps=preset-red.hlsl\npreset=Invalid\n"
+		"draw=3,0\npost drawinstancedindirect=ResourceArgs,0\n";
+	load(mixedIndirect);
+	gameDraw();
+	present();
+	Require(vm.Evaluate(L"$pair") == 0 && vm.Evaluate(L"$indexed") == 0 && vm.Evaluate(L"$invalid") == 0,
+		"unsupported game-dependent indirect graphics do not signal");
+	Drain(device, queue);
+	load("");
+	for (const auto *name : {L"preset-vs.hlsl", L"preset-red.hlsl", L"preset-blue.hlsl", L"preset-args.buf", L"preset-indices.ib", L"main.ini"})
+		std::filesystem::remove(dir / name);
+	std::filesystem::remove(dir);
+}
+
 void TestPresetsOnPresent(ID3D12Device *device, IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary,
 	const std::filesystem::path &dir, const std::function<void(const std::string &)> &load)
 {
@@ -3102,6 +3292,9 @@ void TestPresetsOnPresent(ID3D12Device *device, IDXGISwapChain1 *chain, IDXGISwa
 		const DX12IaHashState ia{};
 		DX12ModIaReplacement replacement;
 		DX12CommandListExecutor executor(device, recording.list.Get(), ia, {}, &replacement);
+		executor.SetExecutionMode(false, false);
+		executor.RunCommandList(gCommandLists.at(L"CustomShaderDeferred"), 0, false, nullptr);
+		Require(replacement.customElementRecords.empty(), "a cache pre-scan never records or signals the graphics element");
 		executor.SetExecutionMode(true, true);
 		executor.RunCommandList(gCommandLists.at(L"CommandListIssueElement"), 0, false, nullptr);
 		Require(replacement.customElementRecords.size() == 1 && replacement.customElementRecords[0].drawCount == 3,
@@ -3109,8 +3302,7 @@ void TestPresetsOnPresent(ID3D12Device *device, IDXGISwapChain1 *chain, IDXGISwa
 	}
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$caller_signal") == 5, "the drawing caller can signal a preset before recording a deferred element");
-	std::printf("Deferred VS/PS preset signal from caller %.0f, from element body %.0f\n",
-		vm.Evaluate(L"$caller_signal"), vm.Evaluate(L"$body_signal"));
+	Require(vm.Evaluate(L"$body_signal") == 0, "an unsubmitted element recording cannot signal a preset");
 
 	load("global $fade=2\npreset=Fade\n[PresetFade]\n$fade=10\n$invalid=4\n"
 		"transition=100\ntransition_type=cosine\nrelease_transition=100\n");
@@ -3257,11 +3449,7 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		(L"present-phases-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
 	Require(std::filesystem::create_directory(dir), "create Present fixture");
 	const auto root = dir / L"main.ini";
-	const auto load = [&](const std::string &ini) {
-		std::ofstream(root) << "[Constants]\n" << ini;
-		Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial), "load Present fixture");
-		DX12HotPathState::Update();
-	};
+	const auto load = [&](const std::string &ini) { LoadPresentFixture(root, ini); };
 	Vm::State vm;
 	DXGI_PRESENT_PARAMETERS parameters{};
 	for (const auto &sample : migoto::tests::presentPhaseCases) {
@@ -3364,7 +3552,7 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	std::filesystem::remove(dir);
 }
 
-void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device)
+void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device, bool onlyGraphicsPresets = false)
 {
 	auto first = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto second = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -3388,6 +3576,18 @@ void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device)
 	ComPtr<ID3D12CommandQueue> held;
 	held.Attach(DX12SwapChainQueues::Acquire(chain.Get()));
 	Require(held.Get() == first.Get(), "creation queue");
+	if (onlyGraphicsPresets) {
+		Check(chain->Present(0, 0));
+		ComPtr<IDXGISwapChain3> current;
+		Check(chain.As(&current));
+		try {
+			TestDeferredGraphicsPresetSignals(device, first.Get(), current.Get());
+		} catch (...) {
+			Drain(device, first.Get());
+			throw;
+		}
+		return;
+	}
 	const LONG frameBeforePresent = DX12RuntimeState::GetPresentCount();
 	const auto samplesBeforePresent = GetExpressionRandomSampleCount();
 	Check(chain->Present(0, 0));
@@ -3714,20 +3914,7 @@ void TestInstancedDraws(ID3D12Device *device)
 
 void TestDrawCallParameters(ID3D12Device *device)
 {
-	constexpr char shader[] = "float4 main(uint id:SV_VertexID):SV_Position{return float4(id,0,0,1);}";
-	ComPtr<ID3DBlob> vs;
-	Check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "main", "vs_5_0",
-		0, 0, &vs, nullptr));
-	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-	Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc(
-		{}, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, nullptr, &desc);
-	desc.pRootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
-	desc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
-	desc.NumRenderTargets = 0;
-	desc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
-	ComPtr<ID3D12PipelineState> pipeline;
-	Check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
-	DX12RecordGraphicsPipelineState(pipeline.Get(), &desc);
+	auto pipeline = MakeVertexOnlyAuditPipeline(device);
 	DX12PsoShaderInfo shaderInfo{};
 	Require(DX12GetPipelineStateShaderInfo(pipeline.Get(), &shaderInfo) && shaderInfo.hasVS,
 		"registered vertex shader");
@@ -9266,6 +9453,11 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--gpu-timeline-reload")) {
 			TestGpuTimelineReload(device.Get());
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--graphics-preset-signals")) {
+			TestSwapChain(factory.Get(), device.Get(), true);
+			puts("PASS DX12 drawn graphics preset signals");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--sparse-draw-scene")) {

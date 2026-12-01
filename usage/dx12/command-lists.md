@@ -218,6 +218,10 @@ release_transition_type = cosine
 
 `unique_triggers_required = 2` 要求同一帧至少有两条不同的 `preset` 语句命中。重复调用同一条语句只计一次。`run = CommandListName` 在激活时运行该列表的 pre 阶段，释放时运行 post 阶段。两个回调均可在过渡更新前读到旧值，也可为下一帧重新触发本 Preset。
 
-从游戏绘制调用同时声明 VS 和 PS、且没有 `scope = caller` 的独立 CustomShader 时，DX12 先记录这个图形元素，稍后绘制。元素内部的 `preset` 和 `exclude_preset` 不会发出信号。可以在绘制的调用方依次写 `preset = Night` 和 `run = CustomShaderPaint`，让信号和本次元素记录一起生效。
+独立的 `[Present]` 在交换链上执行。它调用带 VS 和 PS 的 CustomShader 时，元素内直接写的 `preset`、`post preset` 和 `exclude_preset` 随成功提交的绘制生效。和调用方的其他信号一样，它们在下一次主交换链 Present 检查。独立的间接绘制还要求参数缓冲区、偏移和索引范围有效，并且实例数以及顶点数或索引数都大于零。
+
+需要游戏绑定的混合 `[Present]` 则在本帧首个游戏绘制时记录元素。元素内的条件在记录时读取，信号在交换链真正提交对应绘制时发出。同次主交换链 Present 会把元素与调用方的信号一起计入 `unique_triggers_required`。键盘组合和控制器沿用进入该次 Present 时的输入状态。不可用的着色器、未进入的绘制分支和只记录后丢弃的元素都不会发出元素信号。
+
+普通游戏 `[ShaderOverride]` 中，没有 `scope = caller` 的独立 VS+PS 元素目前缺少提交绘制的路径。需要在游戏绘制命令执行时触发 Preset，可将 `preset = Night` 写在调用方的命令列表中。
 
 Preset 的命名回调可以运行没有 GPU 着色器阶段的 CustomShader，并和 Key、其他命令列表、独立 `[Present]` 共用该着色器的 `max_executions_per_frame`。需要绑定 VS、PS 或 CS 等 GPU 阶段的着色器，请从相应的绘制或派发入口调用。
