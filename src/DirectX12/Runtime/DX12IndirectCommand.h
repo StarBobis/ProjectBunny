@@ -2,12 +2,17 @@
 
 #include <d3d12.h>
 #include <wrl/client.h>
+#include <memory>
+
+class DX12IndexedDrawBounds;
 
 namespace DX12IndirectCommand {
 struct Draw {
 	Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
 	Microsoft::WRL::ComPtr<ID3D12Resource> arguments;
 	UINT offset = 0;
+	std::shared_ptr<const DX12IndexedDrawBounds> bounds;
+	bool ValidateIndexRange(ID3D12GraphicsCommandList *list, UINT capacity) const;
 	void Execute(ID3D12GraphicsCommandList *list) const;
 };
 

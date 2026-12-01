@@ -8917,10 +8917,10 @@ void TestAutomaticDraws(ID3D12Device *device)
 		L"draw=auto\ndrawindexed=auto\ndrawindexedinstanced=auto\n"), "automatic draw config");
 	Bunny::CommandListMap lists;
 	Bunny::MigotoCommandListParser::ParseSections(ini, &lists);
-	const bool needsIa = AutomaticDrawsNeedIaState(lists, {}, {}, {});
+	const bool needsIa = DrawCommandsNeedIaState(lists, {}, {}, {});
 	Require(needsIa, "Present-only mod needs resident IA through a nested list");
 	lists.erase(L"Present");
-	Require(!AutomaticDrawsNeedIaState(lists, {}, {}, {}), "unused automatic draws leave IA tracking idle");
+	Require(!DrawCommandsNeedIaState(lists, {}, {}, {}), "unused automatic draws leave IA tracking idle");
 	std::unordered_map<std::wstring, DX12CompiledCommandListPlan> plans;
 	BuildDx12CompiledCommandListPlans(lists, &plans);
 	const auto &plan = plans.at(L"CommandListAuto");
@@ -9449,8 +9449,8 @@ int main(int argc, char **argv)
 		Check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
 		ComPtr<ID3D12Device> device;
 		Check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
-		if (argc == 2 && !strcmp(argv[1], "--gpu-draw-arguments")) {
-			TestGpuDrawArguments(device.Get());
+		if (argc == 2 && (!strcmp(argv[1], "--gpu-draw-arguments") || !strcmp(argv[1], "--gpu-indexed-draw-arguments"))) {
+			TestGpuDrawArguments(device.Get(), !strcmp(argv[1], "--gpu-indexed-draw-arguments"));
 			puts("PASS WARP same-list GPU-written indirect graphics arguments, F10 and replay");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}

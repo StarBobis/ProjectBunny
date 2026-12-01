@@ -31,7 +31,7 @@
 | Preset 标量覆盖、激活条件、逐帧触发与排除 | 支持命名空间、命令去重、线性和余弦过渡，见[命令列表](./command-lists#用-preset-按帧覆盖变量) |
 | 输入暂停模式、DX11 全局 Device/Rendering/Logging | 不按 DX11 语义执行 |
 | 显式实例绘制 | 替换绘制支持 `drawinstanced` 和 `drawindexedinstanced`。独立 Present 图形元素支持前者 |
-| 间接绘制与间接派发命令 | [独立 Present 图形元素](./custom-shaders.md#present-间接绘制)支持 `drawinstancedindirect` 和 `drawindexedinstancedindirect`，参数来自 Mod 只读缓冲。游戏绘制替换支持 `drawinstancedindirect` 读取同次独立计算写入的参数。该入口的索引间接绘制仍待支持。独立计算 CustomShader 支持 [`dispatchindirect`](./shaders.md)。 |
+| 间接绘制与间接派发命令 | [独立 Present 图形元素](./custom-shaders.md#present-间接绘制)支持 `drawinstancedindirect` 和 `drawindexedinstancedindirect`，参数来自 Mod 只读缓冲。游戏绘制替换也支持这两条命令读取同次独立计算写入的参数，索引绘制按当前索引视图校验。独立计算 CustomShader 支持 [`dispatchindirect`](./shaders.md)。 |
 | DX11 输入布局设置器、Stream Output | 不直接迁移 |
 | DX11 立体驱动配置 | 不适用 |
 

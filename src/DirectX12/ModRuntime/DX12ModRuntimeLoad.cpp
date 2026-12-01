@@ -942,7 +942,7 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 
 struct RecordingRequirements {
-	bool automaticDraw = false;
+	bool drawNeedsIa = false;
 	unsigned boundSrvStages = 0;
 };
 
@@ -974,7 +974,8 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	std::vector<std::wstring> pending{L"Present"};
 	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions) {
 		for (const auto &action : actions) {
-			result.automaticDraw |= Bunny::IsAutomaticDraw(action.kind);
+			result.drawNeedsIa |= Bunny::IsAutomaticDraw(action.kind) ||
+				action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect;
 			result.boundSrvStages |= BoundSrvStages(action);
 			if (action.kind == Bunny::CommandListActionKind::Run)
 				pending.push_back(action.commandList);
@@ -1007,10 +1008,10 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	return result;
 }
 
-bool AutomaticDrawsNeedIaState(const Bunny::CommandListMap &lists, const Bunny::ShaderOverrideMap &shaders,
+bool DrawCommandsNeedIaState(const Bunny::CommandListMap &lists, const Bunny::ShaderOverrideMap &shaders,
 	const Bunny::TextureOverrideMap &textures, const Bunny::ShaderRegexMap &regexes)
 {
-	return FindRecordingRequirements(lists, shaders, textures, regexes).automaticDraw;
+	return FindRecordingRequirements(lists, shaders, textures, regexes).drawNeedsIa;
 }
 
 bool CompiledShaderOverridePlansNeedResidentIaState(
@@ -1047,6 +1048,7 @@ bool CommandListActionHasRuntimeEffect(
 	case Bunny::CommandListActionKind::DrawIndexedAuto:
 	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 	case Bunny::CommandListActionKind::DrawFromCaller:
+	case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 	case Bunny::CommandListActionKind::Dispatch:
@@ -1118,6 +1120,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::DrawIndexedAuto:
 		case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 		case Bunny::CommandListActionKind::DrawFromCaller:
+		case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
 		case Bunny::CommandListActionKind::DrawInstancedIndirect:
 		case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 			if (executeDrawActions)
@@ -1223,6 +1226,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::DrawIndexedAuto:
 	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 	case Bunny::CommandListActionKind::DrawFromCaller:
+	case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 	case Bunny::CommandListActionKind::Dispatch:
@@ -1822,7 +1826,7 @@ bool DX12ModRuntimeLoad(
 		nativePaletteTracking ||
 		hasShaderIaTextureOverrideTriggers ||
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
-		requirements.automaticDraw;
+		requirements.drawNeedsIa;
 	commandExecutionRuntimeSnapshot = BuildDx12CommandExecutionRuntimeSnapshot(
 		resources, std::move(drawOverrideGate), commandLists,
 		commandListRuntimeEffect,

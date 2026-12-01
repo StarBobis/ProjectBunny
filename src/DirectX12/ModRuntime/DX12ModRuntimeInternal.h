@@ -1970,7 +1970,7 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 
 
-bool AutomaticDrawsNeedIaState(const Bunny::CommandListMap &lists,
+bool DrawCommandsNeedIaState(const Bunny::CommandListMap &lists,
 	const Bunny::ShaderOverrideMap &shaders, const Bunny::TextureOverrideMap &textures,
 	const Bunny::ShaderRegexMap &regexes);
 

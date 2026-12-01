@@ -44,8 +44,9 @@ public:
 	std::map<Key, std::shared_ptr<DX12RecordingComputeBuffer>> buffers;
 	std::map<Key, std::shared_ptr<DX12RecordingComputeTexture>> textures;
 	Microsoft::WRL::ComPtr<ID3D12Resource> indirectArguments;
-	DX12GpuDrawArgumentPage drawArguments;
-	Microsoft::WRL::ComPtr<ID3D12CommandSignature> drawSignature;
+	DX12GpuDrawArgumentPage drawArguments, indexedDrawArguments;
+	std::shared_ptr<const DX12IndexedDrawBounds> indexedDrawBounds;
+	Microsoft::WRL::ComPtr<ID3D12CommandSignature> drawSignature, indexedDrawSignature;
 };
 
 namespace {
@@ -757,14 +758,14 @@ bool PrepareParameters(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 class SavedComputeBindings
 {
 public:
-	enum class Scope { ComputePipeline, DescriptorHeaps };
+	enum class Scope { ComputePipelineAndHeaps, ComputePipeline, DescriptorHeaps };
 
-	explicit SavedComputeBindings(const DX12SimulateContext &state, Scope scope = Scope::ComputePipeline)
+	explicit SavedComputeBindings(const DX12SimulateContext &state, Scope scope = Scope::ComputePipelineAndHeaps)
 		: scope(scope), pipeline(state.BoundPipeline()), root(state.computeRootSignature),
 		  resourceHeap(state.cbvSrvUavHeap), samplerHeap(state.samplerHeap)
 	{
 		for (UINT i = 0; i < std::size(state.graphicsRootTables); ++i) {
-			if (state.graphicsRootTables[i].valid)
+			if (scope != Scope::ComputePipeline && state.graphicsRootTables[i].valid)
 				graphics.push_back(state.graphicsRootTables[i]);
 			if (state.computeRootTables[i].valid)
 				compute.push_back(state.computeRootTables[i]);
@@ -785,8 +786,9 @@ public:
 			heaps[count++] = resourceHeap;
 		if (samplerHeap)
 			heaps[count++] = samplerHeap;
-		list->SetDescriptorHeaps(count, heaps.data());
-		if (scope == Scope::ComputePipeline)
+		if (scope != Scope::ComputePipeline)
+			list->SetDescriptorHeaps(count, heaps.data());
+		if (scope != Scope::DescriptorHeaps)
 			list->SetComputeRootSignature(root);
 		for (const auto &table : graphics)
 			list->SetGraphicsRootDescriptorTable(table.rootParameterIndex, table.baseDescriptor);
@@ -1480,7 +1482,7 @@ DX12RecordingComputeBuffer *DX12FindWrittenComputeBuffer(
 }
 
 std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12Device *device,
-	ID3D12GraphicsCommandList *commandList, DX12CustomComputeSession &session, const std::wstring &name, UINT byteOffset)
+	ID3D12GraphicsCommandList *commandList, DX12CustomComputeSession &session, const std::wstring &name, UINT byteOffset, bool indexed)
 {
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
 	if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || session.writtenBuffers.empty())
@@ -1494,30 +1496,71 @@ std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12D
 	auto *storage = RecordingResources(list);
 	if (!storage)
 		return {};
-	if (!storage->drawSignature) {
-		storage->drawSignature = DX12IndirectCommand::CreateSignature(device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(D3D12_DRAW_ARGUMENTS));
-		if (!storage->drawSignature)
+	auto &signature = indexed ? storage->indexedDrawSignature : storage->drawSignature;
+	if (!signature) {
+		signature = indexed ?
+			DX12IndirectCommand::CreateSignature(device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, sizeof(D3D12_DRAW_INDEXED_ARGUMENTS)) :
+			DX12IndirectCommand::CreateSignature(device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(D3D12_DRAW_ARGUMENTS));
+		if (!signature)
 			return {};
 	}
 	auto draw = std::make_shared<DX12IndirectCommand::Draw>();
-	draw->signature = storage->drawSignature;
+	draw->signature = signature;
+	if (indexed && !storage->indexedDrawBounds) {
+		ComPtr<ID3D12Device> native;
+		if (FAILED(list->GetDevice(IID_PPV_ARGS(&native))))
+			return {};
+		storage->indexedDrawBounds = DX12IndexedDrawBounds::ForDevice(native.Get());
+		if (!storage->indexedDrawBounds)
+			return {};
+	}
+	if (indexed)
+		draw->bounds = storage->indexedDrawBounds;
 	DX12InternalReplayScope replay;
 	DX12ComputeBufferSource source{written->view, written->state};
 	source.view.resource = DX12WrapperRuntimeUtils::UnwrapResource(source.view.resource.Get());
-	if (!storage->drawArguments.Capture(list, std::move(source), byteOffset, *draw))
+	auto &page = indexed ? storage->indexedDrawArguments : storage->drawArguments;
+	if (!page.Capture(list, std::move(source), byteOffset, *draw))
 		return {};
+	if (indexed) {
+		Retain(list, session, draw->bounds->pipeline.Get());
+		Retain(list, session, draw->bounds->root.Get());
+	}
 	Retain(list, session, written->view.resource.Get());
 	Retain(list, session, draw->arguments.Get());
 	Retain(list, session, draw->signature.Get());
 	return draw;
 }
 
+bool DX12IndirectCommand::Draw::ValidateIndexRange(ID3D12GraphicsCommandList *commandList, UINT capacity) const
+{
+	if (!bounds || !capacity)
+		return false;
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	const auto *state = DX12CommandListRuntime::GetStatePtrFast(native);
+	if (!state || !state->BoundPipeline() || !state->independentComputeAllowed || state->unknownIndirectRoots)
+		return false;
+	// Ordered graphics patches can own the current heaps. The guard uses root
+	// descriptors only, before this draw's caller PSO/graphics patches are bound.
+	SavedComputeBindings saved(*state, SavedComputeBindings::Scope::ComputePipeline);
+	DX12InternalReplayScope replay;
+	auto *buffer = DX12WrapperRuntimeUtils::UnwrapResource(arguments.Get());
+	auto barrier = Transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	native->ResourceBarrier(1, &barrier);
+	bounds->Record(native, buffer, offset, capacity);
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	native->ResourceBarrier(1, &barrier);
+	saved.Restore(native);
+	return true;
+}
+
 void DX12IndirectCommand::Draw::Execute(ID3D12GraphicsCommandList *commandList) const
 {
 	DX12InternalReplayScope replay;
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
-	native->ExecuteIndirect(DX12WrapperRuntimeUtils::UnwrapCommandSignature(signature.Get()), 1,
-		DX12WrapperRuntimeUtils::UnwrapResource(arguments.Get()), offset, nullptr, 0);
+	auto *buffer = DX12WrapperRuntimeUtils::UnwrapResource(arguments.Get());
+	native->ExecuteIndirect(DX12WrapperRuntimeUtils::UnwrapCommandSignature(signature.Get()), 1, buffer, offset,
+		bounds ? buffer : nullptr, bounds ? offset + sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : 0);
 }
 
 std::optional<DX12ComputeResourceRef> DX12ComputeResourceRef::CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type,

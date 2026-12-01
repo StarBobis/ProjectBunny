@@ -1,4 +1,5 @@
 #pragma once
+
 #include "DX12CustomCompute.h"
 #include "DX12DirectDrawSrv.h"
 
@@ -598,7 +599,8 @@ public:
 		if (!ResolveDx12CommandArguments(mVm, action, args))
 			return;
 		DX12ModIaReplacement::DrawCall draw;
-		draw.indirect = DX12CaptureIndirectDraw(mDevice, mCommandList, *mComputeSession, action.resource, args[0]);
+		draw.indexed = action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect;
+		draw.indirect = DX12CaptureIndirectDraw(mDevice, mCommandList, *mComputeSession, action.resource, args[0], draw.indexed);
 		if (draw.indirect)
 			AppendOrderedDraw(std::move(draw));
 	}
@@ -2343,6 +2345,7 @@ public:
 					AppendDraw(action);
 				break;
 			case Bunny::CommandListActionKind::DrawInstancedIndirect:
+			case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
 				if (mReplacement)
 					AppendIndirectDraw(action);
 				break;
@@ -2452,6 +2455,7 @@ public:
 					AppendDraw(action);
 				break;
 			case Bunny::CommandListActionKind::DrawInstancedIndirect:
+			case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
 				if (executeActions)
 					AppendIndirectDraw(action);
 				break;

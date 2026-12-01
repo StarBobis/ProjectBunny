@@ -35,6 +35,17 @@ public:
 
 namespace DX12IndirectCommand { struct Draw; }
 
+class DX12IndexedDrawBounds {
+public:
+	static std::shared_ptr<const DX12IndexedDrawBounds> ForDevice(ID3D12Device *device);
+	void Record(ID3D12GraphicsCommandList *list, ID3D12Resource *page, UINT offset, UINT capacity) const;
+
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+private:
+	Microsoft::WRL::ComPtr<ID3D12Device> owner;
+};
+
 // Each deferred graphics draw owns a distinct window until the recorded list retires.
 class DX12GpuDrawArgumentPage {
 public:
