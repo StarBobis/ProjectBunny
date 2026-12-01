@@ -83,6 +83,7 @@ static bool CompleteDescriptorSummaryBufferGpuVaInfo(
 	}
 
 	summary->resource = resource.resource;
+	summary->viewResourceGeneration = resource.resourceGeneration;
 	summary->resourceDesc = resource.resourceDesc;
 	summary->hasResourceDesc = resource.hasResourceDesc;
 	summary->resourceHeapType = resource.resourceHeapType;
@@ -108,6 +109,7 @@ static void FillDescriptorSummary(
 	summary->cpuHandle = record.cpuHandle;
 	summary->huntHash = record.descriptorHuntHash;
 	summary->resource = record.resource;
+	summary->viewResourceGeneration = record.viewResourceGeneration;
 	summary->counterResource = record.counterResource;
 	summary->resourceDesc = record.resourceDesc;
 	summary->hasResourceDesc = record.hasResourceDesc;

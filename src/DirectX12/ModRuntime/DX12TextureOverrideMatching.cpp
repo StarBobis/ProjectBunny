@@ -915,16 +915,19 @@ static void AppendDescriptorCandidates(
 }
 
 
-static bool RootBufferUsesDefaultHeap(const DX12BufferResourceSummary &allocation)
+static bool ResourceUsesDefaultHeap(ID3D12Resource *resource)
 {
-	if (allocation.hasResourceHeapType)
-		return allocation.resourceHeapType == D3D12_HEAP_TYPE_DEFAULT;
-	// Placed buffers historically omit heap type from their public hashes.
-	// Pin the matching creation generation before inspecting the native resource.
-	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-	resource.Attach(DX12AcquireTrackedViewResource(allocation.resource, allocation.resourceGeneration));
 	D3D12_HEAP_PROPERTIES heap{};
 	return resource && SUCCEEDED(resource->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_DEFAULT;
+}
+
+static bool TrackedResourceUsesDefaultHeap(ID3D12Resource *resource, UINT64 generation)
+{
+	// Placed resources omit heap type from historical hashes. Pin the recorded
+	// creation generation while inspecting the allocation for a fuzzy rule.
+	Microsoft::WRL::ComPtr<ID3D12Resource> live;
+	live.Attach(DX12AcquireTrackedViewResource(resource, generation));
+	return ResourceUsesDefaultHeap(live.Get());
 }
 
 static void AppendBindingTextureOverrideCandidates(
@@ -959,7 +962,8 @@ static void AppendBindingTextureOverrideCandidates(
 		// Wrapper-local VA records lack heap metadata; use the authoritative creation record.
 		if (DX12ResolveTrackedBufferResourceByGpuVa(binding.gpuVirtualAddress, 1, &rootBuffer) &&
 			rootBuffer.hasResourceDesc && rootBuffer.resourceOffset < rootBuffer.resourceDesc.Width &&
-			RootBufferUsesDefaultHeap(rootBuffer))
+			(rootBuffer.hasResourceHeapType ? rootBuffer.resourceHeapType == D3D12_HEAP_TYPE_DEFAULT :
+				TrackedResourceUsesDefaultHeap(rootBuffer.resource, rootBuffer.resourceGeneration)))
 			appendDimensions(rootBuffer.resourceDesc);
 		return;
 	}
@@ -967,15 +971,16 @@ static void AppendBindingTextureOverrideCandidates(
 	if (!binding.hasDescriptor || !descriptor.hasResourceDesc || !descriptor.resource ||
 		(descriptor.hasResourceHeapType && descriptor.resourceHeapType != D3D12_HEAP_TYPE_DEFAULT))
 		return;
-	if (descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-		if (!snapshot.hasBufferDimensionRules)
+	if (descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !snapshot.hasBufferDimensionRules)
+		return;
+	if (!descriptor.hasResourceHeapType) {
+		// Logical views borrow their owner's retained resource. A game table
+		// descriptor can outlive its resource and must validate its generation.
+		const bool isDefault = binding.tableHeap ?
+			TrackedResourceUsesDefaultHeap(descriptor.resource, descriptor.viewResourceGeneration) :
+			ResourceUsesDefaultHeap(descriptor.resource);
+		if (!isDefault)
 			return;
-		if (!descriptor.hasResourceHeapType) {
-			// Named buffer views retain the resource but do not record the heap type.
-			D3D12_HEAP_PROPERTIES heap{};
-			if (FAILED(descriptor.resource->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT)
-				return;
-		}
 	}
 	appendDimensions(descriptor.resourceDesc);
 }

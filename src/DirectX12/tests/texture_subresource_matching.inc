@@ -418,6 +418,59 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 		"[TextureOverrideViewTail]\nmatch_byte_width=224\n", false, "ps-t3",
 		"checktextureoverride=ps-t3\nchecktextureoverride=ps-cb3\nchecktextureoverride=ps-u3\n");
 	TestRootBufferByteWidth(wrapped, pipeline, buffer.Get());
+	loadFormats("[TextureOverrideDefault]\nmatch_usage=D3D11_USAGE_DEFAULT\n"
+		"[TextureOverrideBufferType]\nmatch_type=D3D11_RESOURCE_DIMENSION_BUFFER\n"
+		"[TextureOverrideLineType]\nmatch_type=Texture1D\n"
+		"[TextureOverrideFlatType]\nmatch_type=Texture2D\n"
+		"[TextureOverrideVolumeType]\nmatch_type=Texture3D\n"
+		"[TextureOverrideUnsupportedUsage]\nmatch_usage=staging\n", false);
+	view = {};
+	view.Format = DXGI_FORMAT_R32_UINT;
+	view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	view.Buffer.NumElements = 4;
+	bind(defaultBuffer.Get(), view);
+	expect({L"TextureOverrideDefault", L"TextureOverrideBufferType"});
+	bind(buffer.Get(), view);
+	expect({});
+	view = {};
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+	view.Texture1DArray = {0, 1, 0, 1};
+	bind(line.Get(), view);
+	expect({L"TextureOverrideDefault", L"TextureOverrideLineType"});
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Texture2D = {0, 1};
+	bind(flat.Get(), view);
+	expect({L"TextureOverrideDefault", L"TextureOverrideFlatType"});
+	const auto textureDesc = flat->GetDesc();
+	D3D12_HEAP_DESC textureHeap{};
+	textureHeap.SizeInBytes = wrapped->GetResourceAllocationInfo(1, 1, &textureDesc).SizeInBytes;
+	textureHeap.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+	for (bool useDefault : {true, false}) {
+		textureHeap.Properties = wrapped->GetCustomHeapProperties(1, D3D12_HEAP_TYPE_DEFAULT);
+		if (useDefault) {
+			textureHeap.Properties = {};
+			textureHeap.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+		}
+		ComPtr<ID3D12Heap> owner;
+		ComPtr<ID3D12Resource> placed;
+		Check(wrapped->CreateHeap(&textureHeap, IID_PPV_ARGS(&owner)));
+		Check(wrapped->CreatePlacedResource(owner.Get(), 0, &textureDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+			nullptr, IID_PPV_ARGS(&placed)));
+		bind(placed.Get(), view);
+		if (useDefault)
+			expect({L"TextureOverrideDefault", L"TextureOverrideFlatType"});
+		else
+			expect({});
+		DX12ResolvedGraphicsSrvBinding logical;
+		FillSyntheticTextureBinding(target, DX12WrapperRuntimeUtils::UnwrapResource(placed.Get()), view.Format, &logical.binding);
+		Require(FindDescriptorTextureOverridesFromResolvedBindings(snapshot.get(), target, {logical},
+			3, 0, 1, 0, 0, 0, nullptr) == useDefault, "named texture respects the actual heap usage");
+	}
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+	view.Texture3D = {0, 1};
+	bind(volume.Get(), view);
+	expect({L"TextureOverrideDefault", L"TextureOverrideVolumeType"});
 	DX12SetTextureMatchResolution(static_cast<UINT>(previousResolution >> 32), static_cast<UINT>(previousResolution));
 	Check(commands.list->Close());
 	Require(DX12GetDescriptorHeapVersion(oldHeap) != 0, "alternate heap version is live");

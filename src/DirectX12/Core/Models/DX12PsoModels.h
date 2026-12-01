@@ -157,6 +157,7 @@ public:
 	std::string kind;
 	SIZE_T cpuHandle = 0;
 	ID3D12Resource *resource = nullptr;
+	UINT64 viewResourceGeneration = 0;
 	ID3D12Resource *counterResource = nullptr;
 	D3D12_RESOURCE_DESC resourceDesc = {};
 	bool hasResourceDesc = false;

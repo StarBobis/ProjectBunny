@@ -2268,6 +2268,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 			if (key == L"match_type") {
+				hasDimension = true;
 				auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				constexpr std::wstring_view prefix = L"d3d11_resource_dimension_";
 				if (value.starts_with(prefix))
@@ -2280,6 +2281,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 			if (key == L"match_usage") {
+				hasDimension = true;
 				const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				if (value != L"default" && value != L"d3d11_usage_default" && value != L"0")
 					validDimensions = false;
