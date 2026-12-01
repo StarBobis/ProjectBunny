@@ -1067,7 +1067,8 @@ public:
 			countBufferOffset,
 			original ? original : DirectExecuteIndirect);
 		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		if (unwrappedCommandSignature && (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_DISPATCH_BINDINGS)))
+		if (unwrappedCommandSignature && (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE |
+			DX12HotPathState::FLAG_DISPATCH_BINDINGS | DX12HotPathState::FLAG_COMPUTE_SRV_FORMAT)))
 			if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList))
 				DX12ExecuteIndirectRuntime::ObserveComputeChanges(unwrappedCommandSignature, *state);
 	}

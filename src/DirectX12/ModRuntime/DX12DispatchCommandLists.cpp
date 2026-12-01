@@ -108,6 +108,20 @@ public:
 		return DX12ReadNamedResourceProperty(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), name, ns, property);
 	}
 
+	float BoundSrvFormat(MigotoCommandVmUtils::SrvStage stage, UINT slot) const
+	{
+		if (stage == MigotoCommandVmUtils::SrvStage::Pixel)
+			return executor ? executor->ReadBoundSrvFormat(stage, slot) : DX12BoundSrvFormat(list, false, slot);
+		const auto &slots = shader && executor ? executor->mComputeResources : callerResources;
+		const auto found = slots.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
+		if (found == slots.end())
+			return DX12BoundSrvFormat(list, true, slot);
+		return DX12AssignedComputeSrvFormat(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), found->second, shader ? UINT_MAX : slot);
+	}
+
+	DX12DispatchSlotMap callerResources;
+	DispatchShaderCall *shader = nullptr;
+
 	UINT64 ResourceSize(const std::wstring &name, std::wstring_view iniNamespace) const
 	{
 		const auto reference = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(iniNamespace));
@@ -234,7 +248,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		return;
 	}
 	DispatchRecording recording(list);
-	DispatchShaderCall *shader = nullptr;
+	auto &shader = recording.shader;
 	bool computeSucceeded = false;
 	std::unordered_map<const Bunny::PhasedCommandList *, Bunny::CommandListExecution> frames;
 	const auto frameFor = [&](const Bunny::PhasedCommandList &body) -> Bunny::CommandListExecution & {
@@ -252,6 +266,9 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
 				return DX12ReadBoundShaderFilter(static_cast<const DispatchRecording *>(ctx)->list, stage);
 			};
+			vm.boundSrvFormat = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot) {
+				return static_cast<const DispatchRecording *>(ctx)->BoundSrvFormat(stage, slot);
+			};
 			vm.resourceDeclared = DX12NamedResourceDeclared;
 			vm.resourceProperty = [](const void *ctx, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {
 				return static_cast<const DispatchRecording *>(ctx)->ResourceProperty(name, ns, property);
@@ -265,7 +282,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		vm.computeDispatchSucceeded = computeSucceeded;
 		return it->second;
 	};
-	DX12DispatchSlotMap callerResources;
+	auto &callerResources = recording.callerResources;
 	bool skip = false;
 	bool callerBindings = true;
 	bool pendingUavWrites = false;

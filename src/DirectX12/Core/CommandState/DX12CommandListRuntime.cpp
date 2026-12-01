@@ -420,6 +420,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 {
 	if (!state)
 		return;
+	state->srvObservations[0] = state->srvObservations[1] = {};
 	state->computeBufferStates.clear();
 	state->capturedTextureStates.Clear();
 	state->recordingPipelines = nullptr;
@@ -1992,8 +1993,11 @@ bool DX12CommandListRuntime::RememberComputeRootSignature(
 {
 	if (!state)
 		return true;
+	bool firstObservation = false;
+	if (auto *observed = state->srvObservations[1].Observe(DX12HotPathState::srvFormatEpoch[1].load(std::memory_order_relaxed)))
+		firstObservation = !std::exchange(observed->signature, true);
 	if (state->computeRootSignature == rootSignature)
-		return false;
+		return firstObservation;
 
 	state->computeRootSignature = rootSignature;
 	state->inlineLayoutGeneration = DX12ModGetReloadGenerationFast();
@@ -2063,8 +2067,11 @@ bool DX12CommandListRuntime::RememberGraphicsRootSignature(
 {
 	if (!state)
 		return true;
+	bool firstObservation = false;
+	if (auto *observed = state->srvObservations[0].Observe(DX12HotPathState::srvFormatEpoch[0].load(std::memory_order_relaxed)))
+		firstObservation = !std::exchange(observed->signature, true);
 	if (state->graphicsRootSignature == rootSignature)
-		return false;
+		return firstObservation;
 
 	state->graphicsRootSignature = rootSignature;
 	for (UINT root = 0; root < MaxRootParameters; ++root) {
@@ -2151,12 +2158,18 @@ bool DX12CommandListRuntime::RememberRootDescriptorTable(
 {
 	if (!state || rootParameterIndex >= MaxRootParameters)
 		return true;
+	const unsigned stage = graphics ? 0 : 1;
+	bool firstObservation = false;
+	if (auto *observed = state->srvObservations[stage].Observe(DX12HotPathState::srvFormatEpoch[stage].load(std::memory_order_relaxed))) {
+		const UINT64 bit = UINT64{1} << rootParameterIndex;
+		firstObservation = !(observed->roots & bit);
+		observed->roots |= bit;
+	}
 	RootTableState &table = graphics ?
 		state->graphicsRootTables[rootParameterIndex] :
 		state->computeRootTables[rootParameterIndex];
-	if (table.valid && table.baseDescriptor.ptr == baseDescriptor.ptr) {
-		return false;
-	}
+	if (table.valid && table.baseDescriptor.ptr == baseDescriptor.ptr)
+		return firstObservation;
 	if (!table.valid) {
 		if (graphics)
 			++state->graphicsRootTableValidCount;
@@ -2237,6 +2250,10 @@ void DX12CommandListRuntime::RememberGraphicsRootDescriptor(
 	if (!state || rootParameterIndex >= MaxRootParameters)
 		return;
 
+	if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+		if (auto *observed = state->srvObservations[0].Observe(DX12HotPathState::srvFormatEpoch[0].load(std::memory_order_relaxed)))
+			observed->roots |= UINT64{1} << rootParameterIndex;
+	}
 	RootDescriptorState &descriptor =
 		state->graphicsRootDescriptors[rootParameterIndex];
 	const bool newValid = address != 0;
@@ -2304,6 +2321,10 @@ void DX12CommandListRuntime::RememberComputeRootDescriptor(
 			state->rootBufferGeneration = generation;
 		}
 		state->observedRootBuffers |= UINT64{1} << rootParameterIndex;
+	}
+	if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+		if (auto *observed = state->srvObservations[1].Observe(DX12HotPathState::srvFormatEpoch[1].load(std::memory_order_relaxed)))
+			observed->roots |= UINT64{1} << rootParameterIndex;
 	}
 	RootDescriptorState &descriptor =
 		state->computeRootDescriptors[rootParameterIndex];

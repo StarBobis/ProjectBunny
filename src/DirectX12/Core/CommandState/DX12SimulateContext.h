@@ -294,6 +294,25 @@ public:
 	std::vector<DX12ResolvedGraphicsSrvBinding> bindings;
 };
 
+struct DX12BoundSrvObservations {
+	UINT64 epoch = 0;
+	UINT64 roots = 0;
+	bool signature = false, heap = false;
+
+	DX12BoundSrvObservations *Observe(UINT64 current) {
+		if (!(current & 1))
+			return nullptr;
+		if (epoch != current)
+			*this = {current};
+		return this;
+	}
+
+	bool CanRead(UINT64 current, UINT root, bool rootDescriptor) const {
+		return (current & 1) && current == epoch && signature && (rootDescriptor || heap) &&
+			root < 64 && (roots & (UINT64{1} << root));
+	}
+};
+
 class DX12SimulateContext
 {
 public:
@@ -374,6 +393,7 @@ public:
 	// or an indirect command may leave the old values in the diagnostic shadow.
 	UINT64 rootBufferGeneration = 0, observedRootBuffers = 0;
 	UINT64 unknownIndirectRoots = 0;
+	DX12BoundSrvObservations srvObservations[2]{};
 	UINT64 inlineLayoutGeneration = 0, inlineWriteGeneration = 0;
 	std::array<UINT64, MaxRootParameters> inlineConstantWrites{};
 

@@ -4753,7 +4753,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 			<< (dimensionMatch ? "match_type=Texture2D\nmatch_width=height * array * 1 / 0\nmatch_height=res_height / 4\n"
 				: "hash=01234567\nmatch_width=>1000\n")
 			<< "draw=3,15\nps-t3=ResourceTestGreen\n"
-			"run=CommandListTestBoundDraw\nps-t3=null unless_null\ndraw=3,21\nps-t3=ResourceTestLinear\n"
+			"run=CommandListTestBoundDraw\nps-t3=null unless_null\nif ps-t3->format == -2\ndraw=3,21\nendif\nps-t3=ResourceTestLinear\n"
 			"[CommandListTestBoundDraw]\ndraw=3,18\n[ResourceTestLinear]\ncolor_space=Linear\nfilename="
 			<< texturePath.filename().string() << "\n"
 			"[CommandListLimitedDraw]\nrun=CommandListLimitedDrawInner\nrun=CommandListLimitedDrawInner\n"
@@ -4768,10 +4768,10 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 			"[ResourceTestGreen]\ncolor_space=sRGB\nfilename=" << texturePath.filename().string() <<
 			"\n[CommandListTestPixelSrvMetadata]\n"
 			"draw=3,0\n"
-			"if ps_srv_format(3) == DXGI_FORMAT_R8G8B8A8_UNORM && ps_srv_width(3) == 1 && ps_srv_height(3) == 1 && ps_srv_mips(3) == 1 && ps_srv_format(4) == 0\n"
+			"if ps_srv_format(3) == DXGI_FORMAT_R8G8B8A8_UNORM && ps_srv_width(3) == 1 && ps_srv_height(3) == 1 && ps_srv_mips(3) == 1 && ps_srv_format(4) == 0 && ps-t3->format == DXGI_FORMAT_R8G8B8A8_UNORM && ps-t4->format == -2\n"
 			"ps-t3=ref ResourceTestGreen unless_null\n"
 			"run=CommandListTestOptionalTexture\n"
-			"draw=3,3\nendif\n"
+			"if ps-t3->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB\ndraw=3,3\nendif\nendif\n"
 			"[CommandListTestOptionalTexture]\nps-t3=ref ResourceTestMissing unless_null\n";
 		if (dimensionMatch)
 			ini << "[TextureOverrideWrongSize]\nmatch_width=>1\ndraw=3,60\n"
@@ -5445,9 +5445,9 @@ void TestCallerCapturedTexture(ID3D12Device *device, ID3D12Device *wrapped, cons
 	std::ofstream(iniPath) << "[CommandListCaptureImage]\nResourceImage=ref ps-t3\n[ResourceImage]\n"
 		"[ShaderOverrideReadImage]\nhash=" << std::hex << DX12ModHashShaderBytecode(code.data(), code.size())
 		<< "\nResourceBound=ref ResourceImage\nif resourcebound->width == 4 && ResourceBound->HEIGHT == 4"
-		" && ResourceBound->Array == 3 && ResourceBound->MIPS == 3 && ResourceBound->Format == DXGI_FORMAT_R8G8B8A8_UNORM\n"
+		" && ResourceBound->Array == 3 && ResourceBound->MIPS == 3 && ResourceBound->Format == DXGI_FORMAT_R8G8B8A8_UNORM && cs-t1->format == -2\n"
 		"cs-t1=ResourceBound\nendif\nResourceBound=null\nif ResourceBound->width == -2 && ResourceImage->height == 4"
-		" && ResourceBound->array == -2 && ResourceBound->mips == -2 && ResourceBound->format == -2 && ResourceImage->mips == 3\n"
+		" && ResourceBound->array == -2 && ResourceBound->mips == -2 && ResourceBound->format == -2 && ResourceImage->mips == 3 && cs-t1->format == DXGI_FORMAT_R8G8B8A8_UNORM && cs-t2->format == -2\n"
 		"cs-t2=ResourceImage\nendif\n[ResourceBound]\n";
 	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load caller bindings without a custom compute shader");
 	DX12ModRefreshRuntimeStateAfterReload();
@@ -6398,6 +6398,7 @@ void TestRecordedInlineConstants(ID3D12Device *device, ID3D12Device *wrapped, co
 #include "inherited_compute_counters.inc"
 
 #include "named_indirect_dispatch.inc"
+#include "bound_srv_formats.inc"
 
 void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &path)
 {
@@ -6468,7 +6469,7 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	const Vm::ExpressionContext runtime;
 	for (const auto *malformed : {L"ResourceLocal->", L"ResourceLocal->widthx", L"ResourceLocal->width->height",
 			L"$var->width", L"ps-t3->height", L"ResourceLocal-> height", L"ResourceLocal->mip", L"ResourceLocal->arrays",
-			L"ResourceLocal->array->mips", L"ps-t0->array", L"ResourceLocal->formats", L"cs-t0->format"})
+			L"ResourceLocal->array->mips", L"ps-t0->array", L"ResourceLocal->formats", L"cs-t128->format", L"vs-t0->format", L"ps-t0->formatxx"})
 		Require(!Vm::ExpressionParser::ValidSyntax(malformed, runtime), "reject malformed or unsupported resource getters");
 	Vm::ExpressionContext unscoped;
 	unscoped.iniEvaluation = Vm::IniEvaluation::Setting;
@@ -9022,6 +9023,11 @@ int main(int argc, char **argv)
 			puts("PASS DX12 WARP hashless texture dimension matching");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--bound-srv-formats")) {
+			TestBoundSrvFormats(device.Get());
+			puts("PASS DX12 WARP bound SRV formats");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--ordered-graphics-srv")) {
 			TestOrderedGraphicsSrv(device.Get());
 			TestCallerInputLayout(device.Get());
@@ -9096,6 +9102,7 @@ int main(int argc, char **argv)
 		TestSwapChain(factory.Get(), device.Get());
 		TestOverlay(device.Get());
 		TestDrawCallParameters(device.Get());
+		TestBoundSrvFormats(device.Get());
 		TestOrderedGraphicsSrv(device.Get());
 		TestCallerInputLayout(device.Get());
 		TestPreSkinDispatchParameters(device.Get());

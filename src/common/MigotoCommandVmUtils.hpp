@@ -101,6 +101,8 @@ public:
 	inline static std::atomic<FrameTiming> frameTiming{FrameTiming{0, 0, 0, 0}};
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
+	enum class SrvStage : unsigned { Pixel = 1, Compute = 2 };
+	using BoundSrvFormatReader = float (*)(const void *, SrvStage, unsigned);
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
 	using ResourcePropertyReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceProperty);
 
@@ -117,6 +119,7 @@ public:
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
 		ResourcePropertyReader resourceProperty = nullptr;
+		BoundSrvFormatReader boundSrvFormat = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
@@ -135,6 +138,7 @@ public:
 		ExpressionContext context;
 		bool ok = true;
 		bool usesWindowSnapshot = false;
+		unsigned boundSrvStages = 0;
 		Mode mode;
 		std::optional<FrameTiming> timingSample;
 	private:
@@ -257,6 +261,15 @@ public:
 		}
 
 		static bool ValidSyntax(const std::wstring &value) { return ValidSyntax(value, {}); }
+
+		static unsigned BoundSrvFormatStages(const std::wstring &value)
+		{
+			if (value.find(L"->") == value.npos)
+				return 0;
+			ExpressionParser parser(value, {}, Mode::Validate);
+			parser.Parse();
+			return parser.ok ? parser.boundSrvStages : 0;
+		}
 
 		float Parse()
 		{
@@ -542,6 +555,20 @@ public:
 						while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 							++pos;
 						const auto member = MigotoIniCommandListUtils::ToLower(text->substr(memberStart, pos - memberStart));
+						if (name.size() > 4 && name[2] == L'-') {
+							uint32_t slot;
+							if (member != L"format" || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 4, &slot) || slot >= 128) {
+								ok = false;
+								return 0;
+							}
+							const auto stage = towlower(name[0]) == L'p' ? SrvStage::Pixel : SrvStage::Compute;
+							if (mode == Mode::Validate) {
+								boundSrvStages |= static_cast<unsigned>(stage);
+								return 0;
+							}
+							return context.boundSrvFormat ? context.boundSrvFormat(context.resourceContext, stage, slot)
+								: ResourcePropertyResult::RESOURCE_NOT_FOUND;
+						}
 						if (member == L"size")
 							return mode == Mode::Validate || !context.resourceSize ? 0.f :
 								static_cast<float>(context.resourceSize(context.resourceContext, name, context.iniNamespace));
@@ -726,6 +753,15 @@ public:
 			}
 			while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 				++pos;
+			// Consume the stage separator only for an actual register member, so subtraction still parses normally.
+			if (pos == start + 2 && pos + 2 < text->size() && (*text)[pos] == L'-' && towlower((*text)[pos + 1]) == L't' &&
+				(!_wcsnicmp(text->data() + start, L"ps", 2) || !_wcsnicmp(text->data() + start, L"cs", 2))) {
+				size_t end = pos + 2;
+				while (end < text->size() && (*text)[end] >= L'0' && (*text)[end] <= L'9')
+					++end;
+				if (end > pos + 2 && text->compare(end, 2, L"->") == 0)
+					pos = end;
+			}
 			// DX11 permits UTF and hyphens in resource section names. Consume
 			// an extended spelling only when it is followed by member access.
 			if (pos < text->size() && pos - start >= 8 && _wcsnicmp(text->data() + start, L"resource", 8) == 0) {
@@ -897,6 +933,7 @@ public:
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
 		ResourcePropertyReader resourceProperty = nullptr;
+		BoundSrvFormatReader boundSrvFormat = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
@@ -934,6 +971,7 @@ public:
 			context.resourceContext = resourceContext;
 			context.resourceSize = resourceSize;
 			context.resourceProperty = resourceProperty;
+			context.boundSrvFormat = boundSrvFormat;
 			context.resourceDeclared = resourceDeclared;
 			context.shaderFilter = shaderFilter;
 			context.pixelSrvProperty = pixelSrvProperty;

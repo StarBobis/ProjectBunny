@@ -20,7 +20,7 @@
 | ShaderRegex 磁盘缓存 | DXBC 支持跨启动复用未命中、命中和补丁结果，见[缓存配置](./shaders#跨启动复用-shaderregex-结果) |
 | ShaderRegex DXIL 指令匹配 | 待实现 |
 | Pool、Region、动态槽与槽范围 | 不支持 DX11 扩展语法 |
-| 资源 getter、`@/#`、dHash | 绘制和派发命令列表可读取命名资源的 `->width`、`->height`、`->array`、`->mips`、`->format`，用法见[表达式](./expressions#读取命名资源的纹理属性) |
+| 资源 getter、`@/#`、dHash | 绘制和派发命令列表可读取命名资源的 `->width`、`->height`、`->array`、`->mips`、`->format`，见[命名资源](./expressions#读取命名资源的纹理属性)。另支持 [PS 和 CS 槽的格式](./expressions#读取-ps-和-cs-槽的格式) |
 | 一元数学函数、二进制字面量、幂、float32 位模式比较、位运算、位移 | 可用，见[表达式](./expressions) |
 | `random(上限)` | 可用，支持变量、负上限和嵌套表达式 |
 | `locked` | 待实现 |

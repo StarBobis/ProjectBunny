@@ -113,6 +113,12 @@ public:
 			return;
 		}
 
+		// Record a repeated heap binding as well when F10 has just enabled a getter.
+		if (runtimeState && (flags & (DX12HotPathState::FLAG_PIXEL_SRV_FORMAT | DX12HotPathState::FLAG_COMPUTE_SRV_FORMAT))) {
+			for (unsigned stage = 0; stage < 2; ++stage)
+				if (auto *observed = runtimeState->srvObservations[stage].Observe(DX12HotPathState::srvFormatEpoch[stage].load(std::memory_order_relaxed)))
+					observed->heap = true;
+		}
 		// Fast path: identical heap set as the last resident capture and no
 		// tracked binding recording needed. The resident heap state already
 		// reflects this exact input, so skip the per-heap GetDesc resolution

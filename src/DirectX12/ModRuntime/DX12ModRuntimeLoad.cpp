@@ -940,49 +940,76 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 
 
-bool AutomaticDrawsNeedIaState(const Bunny::CommandListMap &lists,
+struct RecordingRequirements {
+	bool automaticDraw = false;
+	unsigned boundSrvStages = 0;
+};
+
+static unsigned BoundSrvStages(const Bunny::CommandListAction &action)
+{
+	using Kind = Bunny::CommandListActionKind;
+	using Parser = MigotoCommandVmUtils::ExpressionParser;
+	if (action.kind == Kind::ControlFlow) {
+		for (const std::wstring_view prefix : {L"if ", L"elif ", L"else if "})
+			if (action.key.starts_with(prefix))
+				return Parser::BoundSrvFormatStages(action.key.substr(prefix.size()));
+	} else if (action.kind == Kind::VariableAssignment || action.kind == Kind::LocalVariableAssignment ||
+		action.kind == Kind::SetShaderConstant) {
+		return Parser::BoundSrvFormatStages(action.value);
+	}
+	unsigned stages = action.inputLayout ? Parser::BoundSrvFormatStages(action.inputLayout->indexExpression) : 0;
+	for (const auto &argument : action.drawExpressions)
+		stages |= Parser::BoundSrvFormatStages(argument.second);
+	return stages;
+}
+
+static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListMap &lists,
 	const Bunny::ShaderOverrideMap &shaders, const Bunny::TextureOverrideMap &textures,
 	const Bunny::ShaderRegexMap &regexes)
 {
 	// Inspect reachable source actions at reload. An unsupported compiled plan may
 	// still execute an automatic draw through the VM when its condition is true.
+	RecordingRequirements result;
 	std::vector<std::wstring> pending{L"Present"};
 	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions) {
 		for (const auto &action : actions) {
-			if (Bunny::IsAutomaticDraw(action.kind))
-				return true;
+			result.automaticDraw |= Bunny::IsAutomaticDraw(action.kind);
+			result.boundSrvStages |= BoundSrvStages(action);
 			if (action.kind == Bunny::CommandListActionKind::Run)
 				pending.push_back(action.commandList);
 		}
-		return false;
 	};
 	const auto scanOverride = [&](const auto &config) {
 		for (const auto *links : {&config.commandLists.pre, &config.commandLists.main, &config.commandLists.post})
 			pending.insert(pending.end(), links->begin(), links->end());
-		return scan(config.actions);
+		scan(config.actions);
 	};
 	for (const auto &[hash, shader] : shaders)
-		if (scanOverride(shader))
-			return true;
+		scanOverride(shader);
 	for (const auto &[hash, group] : textures)
 		for (const auto &texture : group)
-			if (scanOverride(texture))
-				return true;
+			scanOverride(texture);
 	for (const auto &[name, regex] : regexes)
-		if (scanOverride(regex))
-			return true;
+		scanOverride(regex);
 
-	std::unordered_set<std::wstring> visited;
+	std::unordered_map<std::wstring, const Bunny::CommandListConfig *> byName;
+	byName.reserve(lists.size());
+	for (const auto &[name, list] : lists)
+		byName.emplace(Bunny::IniDocumentText::ToLower(name), &list);
+	std::unordered_set<const Bunny::CommandListConfig *> visited;
 	while (!pending.empty()) {
-		auto name = std::move(pending.back());
+		const auto list = byName.find(Bunny::IniDocumentText::ToLower(pending.back()));
 		pending.pop_back();
-		if (!visited.insert(name).second)
-			continue;
-		const auto list = lists.find(name);
-		if (list != lists.end() && scan(list->second.actions))
-			return true;
+		if (list != byName.end() && visited.insert(list->second).second)
+			scan(list->second->actions);
 	}
-	return false;
+	return result;
+}
+
+bool AutomaticDrawsNeedIaState(const Bunny::CommandListMap &lists, const Bunny::ShaderOverrideMap &shaders,
+	const Bunny::TextureOverrideMap &textures, const Bunny::ShaderRegexMap &regexes)
+{
+	return FindRecordingRequirements(lists, shaders, textures, regexes).automaticDraw;
 }
 
 bool CompiledShaderOverridePlansNeedResidentIaState(
@@ -1676,11 +1703,12 @@ bool DX12ModRuntimeLoad(
 		std::sort(hashes->begin(), hashes->end());
 		indexedDrawCandidates = std::move(hashes);
 	}
+	const auto requirements = FindRecordingRequirements(commandLists, shaderOverrides, textureOverrides, shaderRegexes);
 	bool hasIaResidentStateRequirements =
 		nativePaletteTracking ||
 		hasShaderIaTextureOverrideTriggers ||
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
-		AutomaticDrawsNeedIaState(commandLists, shaderOverrides, textureOverrides, shaderRegexes);
+		requirements.automaticDraw;
 	commandExecutionRuntimeSnapshot = BuildDx12CommandExecutionRuntimeSnapshot(
 		resources, commandLists,
 		commandListRuntimeEffect,
@@ -1817,6 +1845,7 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(
 		&gHasShaderDescriptorTextureOverrideTriggers,
 		hasShaderDescriptorTextureOverrideTriggers ? 1 : 0);
+	InterlockedExchange(&gBoundSrvFormatStages, requirements.boundSrvStages);
 	InterlockedExchange(&gHasDispatchResourceBindings, dispatchResourceBindings ? 1 : 0);
 	DX12TextureTransitions::enabled.store(usesCapturedTextures, std::memory_order_release);
 	InterlockedExchange(&gHasCustomCompute, hasCustomCompute ? 1 : 0);
