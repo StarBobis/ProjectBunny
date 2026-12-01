@@ -1021,6 +1021,7 @@ bool CommandListActionHasRuntimeEffect(
 	case Bunny::CommandListActionKind::DrawFromCaller:
 	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 	case Bunny::CommandListActionKind::Dispatch:
+	case Bunny::CommandListActionKind::DispatchIndirect:
 		return true;
 	}
 	return true;
@@ -1184,6 +1185,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::DrawFromCaller:
 	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 	case Bunny::CommandListActionKind::Dispatch:
+	case Bunny::CommandListActionKind::DispatchIndirect:
 		return true;
 	default:
 		return false;

@@ -533,6 +533,7 @@ enum class CommandListActionKind
 	DrawFromCaller,
 	DrawIndexedFromCaller,
 	Dispatch,
+	DispatchIndirect,
 	ControlFlow,
 	VariableAssignment,
 	PostVariableAssignment,
@@ -1134,6 +1135,17 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return MigotoCommandListParserText::ParseDrawArgs(value, 3, action);
 	}
 
+	if (key == L"dispatchindirect") {
+		const auto comma = value.find(L',');
+		if (comma == std::wstring::npos)
+			return false;
+		action->resource = IniDocumentText::Trim(value.substr(0, comma));
+		if (!MigotoCommandListParserText::StartsWithI(action->resource, L"Resource"))
+			return false;
+		action->kind = CommandListActionKind::DispatchIndirect;
+		return MigotoCommandListParserText::ParseDrawArgs(value.substr(comma + 1), 1, action);
+	}
+
 	if (key == L"dispatch") {
 		action->kind = CommandListActionKind::Dispatch;
 		return MigotoCommandListParserText::ParseDrawArgs(value, 3, action);
@@ -1270,7 +1282,8 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 			MigotoCommandListParserText::ResolveCommandListReference(action->value, iniNamespace));
 		action->value = IniDocumentText::ToLower(action->value);
 	}
-	else if (action->kind == CommandListActionKind::SetIndexBuffer ||
+	else if (action->kind == CommandListActionKind::DispatchIndirect ||
+	         action->kind == CommandListActionKind::SetIndexBuffer ||
 	         action->kind == CommandListActionKind::SetVertexBuffer ||
 	         action->kind == CommandListActionKind::SetConstantBuffer ||
 	         action->kind == CommandListActionKind::SetShaderResource ||

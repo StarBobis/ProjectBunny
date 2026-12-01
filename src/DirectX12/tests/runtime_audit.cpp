@@ -6346,6 +6346,8 @@ void TestRecordedInlineConstants(ID3D12Device *device, ID3D12Device *wrapped, co
 #include "inherited_compute_uavs.inc"
 #include "inherited_compute_counters.inc"
 
+#include "named_indirect_dispatch.inc"
+
 void TestCustomComputeCommands(ID3D12Device *device)
 {
 	const auto compile = [](std::string_view source, const char *profile = "cs_5_0") {
@@ -6790,13 +6792,24 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		"uint i=c.IncrementCounter();c[i]=v;a.Append(100+v);}");
 	const auto counterCaller = compile("AppendStructuredBuffer<uint> a:register(u2);RWStructuredBuffer<uint> c:register(u4);"
 		"[numthreads(1,1,1)] void main(){a.Append(777);c[2]=c.DecrementCounter();}");
-	TestInheritedCounters(device, wrapped.Get(), path, uavShader, counterCaller.Get());
+	for (bool indirect : {false, true})
+		TestInheritedCounters(device, wrapped.Get(), path, uavShader, counterCaller.Get(), indirect);
 	std::filesystem::remove(uavShader);
 	const auto inlineCaller = compile("cbuffer A:register(b2){float4 a;};cbuffer B:register(b3){float4 b;};"
 		"cbuffer C:register(b9){float c;};RWStructuredBuffer<float4> dst:register(u0);"
 		"[numthreads(1,1,1)] void main(){dst[0]=a+b+c;}");
 	TestRecordedInlineConstants(device, wrapped.Get(), path, constantArray, inlineCaller.Get(), gameOutput.Get());
 	std::filesystem::remove(constantArray);
+	const auto argumentWriter = path.parent_path() / (prefix + L"-arguments.cso");
+	const auto argumentCounter = path.parent_path() / (prefix + L"-argument-count.cso");
+	writeShader(argumentWriter, "RWBuffer<uint> args:register(u0);RWBuffer<uint> count:register(u1);"
+		"[numthreads(1,1,1)] void main(){args[0]=0;args[1]=3;args[2]=2;args[3]=2;count[0]=0;}");
+	writeShader(argumentCounter, "RWBuffer<uint> count:register(u0);"
+		"[numthreads(1,1,1)] void main(){InterlockedAdd(count[0],1);}");
+	const auto indirectCaller = compile("[numthreads(1,1,1)] void main(){}");
+	TestNamedIndirectDispatch(device, wrapped.Get(), path, argumentWriter, argumentCounter, indirectCaller.Get());
+	std::filesystem::remove(argumentWriter);
+	std::filesystem::remove(argumentCounter);
 	const auto fileShader = path.parent_path() / (prefix + L"-file.cso");
 	writeShader(fileShader, "Texture2D<float4> tex:register(t1);RWBuffer<uint> dst:register(u0);"
 		"[numthreads(1,1,1)] void main(){uint4 c=(uint4)round(255*tex.Load(int3(0,0,0)));"

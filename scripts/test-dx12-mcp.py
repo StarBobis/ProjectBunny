@@ -661,15 +661,22 @@ def run(client, target, work):
     check_dispatch(custom_rules, expected, 15234)
     check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=null"), expected, 15234)
     check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=ResourceMissing"), bytes(48), 15234)
-    def write_game_uav(shader, override, first, words, resources="", system_options=""):
+    def write_game_uav(shader, override, first, words, resources="", system_options="", dispatch_command="dispatch=1,1,1"):
         (work / "game-output.hlsl").write_text(shader, encoding="ascii")
         rules = dispatch_rules.replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
         if system_options:
             rules = rules.replace("[System]\n", "[System]\n" + system_options + "\n", 1)
-        rules += "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + slot_resources + resources
+        rules += f"[CustomShaderGameOutput]\ncs=game-output.hlsl\n{override}\n{dispatch_command}\n" + slot_resources + resources
         data = [0] * 12
         data[first:first + len(words)] = words
         check_dispatch(rules, struct.pack("<12I", *data), 1234)
+
+    # The host dispatches one group. The custom shader reads three from the final
+    # twelve bytes, and writes exactly three elements into the inherited game UAV.
+    write_game_uav("RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)]"
+                   "void main(uint3 id:SV_GroupID){dst.Store(4*id.x,13+id.x);}", "", 0, (13, 14, 15),
+                   resources="[ResourceCmdGroups]\ntype=Buffer\nformat=R32_UINT\ndata=00000000030000000100000001000000\n",
+                   dispatch_command="dispatchindirect=ResourceCmdGroups, 2+2")
 
     def check_uncaptured_uav(custom_bytes, override="", resources="", capture_previous_draw=False):
         # Read both the injected dispatch and the restored game dispatch without arming MCP capture.

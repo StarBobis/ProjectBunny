@@ -36,6 +36,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 		return action.target.stage == Bunny::CommandListShaderStage::Compute;
 	case Kind::SetShader:
 		return action.key == L"cs";
+	case Kind::DispatchIndirect:
 	case Kind::Dispatch:
 	case Kind::DrawFromCaller:
 	case Kind::HandlingSkip:
@@ -291,6 +292,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			else
 				callerBindings = false;
 			break;
+		case Kind::DispatchIndirect:
 		case Kind::Dispatch:
 		case Kind::DrawFromCaller: {
 			std::array<UINT, 3> groups{x, y, z};
@@ -301,13 +303,15 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			}
 			if (shader) {
 				DX12ModRestorePreSkinningUavReplacement(list);
-				const bool issued = shader->bindingsValid && recording.Executor(vm.call).DispatchCustomShader(shader->spec, groups,
-					vm.localIniParams, plan.generation);
+				auto &executor = recording.Executor(vm.call);
+				const bool issued = shader->bindingsValid && (action.kind == Kind::DispatchIndirect ?
+					executor.DispatchCustomShaderAction(shader->spec, action, vm, plan.generation) :
+					executor.DispatchCustomShader(shader->spec, groups, vm.localIniParams, plan.generation));
 				shader->issued |= issued;
 				shader->complete &= issued;
 				break;
 			}
-			if (!callerBindings)
+			if (action.kind == Kind::DispatchIndirect || !callerBindings)
 				break;
 			DX12InternalReplayScope replay;
 			DX12ModRestorePreSkinningUavReplacement(list);

@@ -64,9 +64,15 @@ public:
 	bool parametersWritten = false;
 };
 
+struct DX12NamedDispatchOffset {
+	const std::wstring &resource;
+	UINT byteOffset;
+};
+
 bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const Bunny::DX12CustomShaderElementSpec &spec, const DX12DispatchSlotMap &resources,
-	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams, UINT64 generation = 0);
+	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams, UINT64 generation = 0,
+	const DX12NamedDispatchOffset *indirect = nullptr);
 
 // A null signature selects the original direct call. A non-null signature and
 // argument buffer issue the same groups with GPU-sourced root constants.

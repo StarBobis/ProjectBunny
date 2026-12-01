@@ -1551,12 +1551,26 @@ public:
 	}
 
 	bool DispatchCustomShader(const Bunny::DX12CustomShaderElementSpec &spec, const std::array<UINT, 3> &groups,
-		const float *localIniParams, UINT64 generation)
+		const float *localIniParams, UINT64 generation, const DX12NamedDispatchOffset *indirect = nullptr)
 	{
 		if (!mComputeSession)
 			mComputeSession = std::make_unique<DX12CustomComputeSession>();
 		return DX12RunCustomCompute(mDevice, mCommandList, spec, mComputeResources, groups, *mComputeSession,
-			localIniParams, generation);
+			localIniParams, generation, indirect);
+	}
+
+	bool DispatchCustomShaderAction(const Bunny::DX12CustomShaderElementSpec &spec, const Bunny::CommandListAction &action,
+		MigotoCommandVmUtils::State &vm, UINT64 generation)
+	{
+		if (action.kind == Bunny::CommandListActionKind::DispatchIndirect) {
+			std::array<uint32_t, 5> args;
+			if (action.argCount != 1 || !ResolveDx12CommandArguments(vm, action, args))
+				return false;
+			const DX12NamedDispatchOffset indirect{action.resource, args[0]};
+			return DispatchCustomShader(spec, {}, vm.localIniParams, generation, &indirect);
+		}
+		std::array<UINT, 3> groups;
+		return ResolveDx12Dispatch(vm, action, groups) && DispatchCustomShader(spec, groups, vm.localIniParams, generation);
 	}
 
 	bool RunCustomCompute(const Bunny::CommandListConfig &list, bool includePost)
@@ -1596,10 +1610,8 @@ public:
 				RememberCustomComputeResource(action.target, action.resource, action.preserveSrvOnNull);
 			} else if (action.kind == Bunny::CommandListActionKind::ResourceAssignment) {
 				ApplyResourceAssignment(action);
-			} else if (action.kind == Bunny::CommandListActionKind::Dispatch && action.argCount == 3) {
-				std::array<UINT, 3> groups;
-				if (ResolveDx12Dispatch(mVm, action, groups) &&
-					DispatchCustomShader(found->second, groups, mVm.localIniParams, generation)) {
+			} else if (action.kind == Bunny::CommandListActionKind::Dispatch || action.kind == Bunny::CommandListActionKind::DispatchIndirect) {
+				if (DispatchCustomShaderAction(found->second, action, mVm, generation)) {
 					dispatched = true;
 					mChanged = true;
 					observedDynamicCommandState = true;
