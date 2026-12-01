@@ -2601,7 +2601,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	const Bunny::CommandListTarget &target,
 	const std::wstring &resourceName,
 	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings,
-	std::shared_ptr<const DX12TextureView> *drawTexture, std::wstring *selectedName)
+	std::shared_ptr<const DX12TextureView> *drawTexture, std::wstring *selectedName, bool resolvedName)
 {
 	if (drawTexture)
 		*drawTexture = nullptr;
@@ -2616,7 +2616,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 		// The texture loader flushes its cold-load and failure events. Cache
 		// hits share the buffered draw diagnostics during a debug session.
 		DX12_LOG_DEBUG("DX12DrawSrvReplacement", "stage=resolve_enter,resource=%S", resourceName.c_str());
-		const auto view = DX12DdsTextureLoadUtils::LoadDrawTextureView(device, commandList, resourceName, selectedName);
+		const auto view = DX12DdsTextureLoadUtils::LoadDrawTextureView(device, commandList, resourceName, selectedName, resolvedName);
 		DX12MarkStage("drawsrv_resolved");
 		DX12_LOG_DEBUG("DX12DrawSrvReplacement", "stage=resolve_done,resource=%S,ok=%d",
 			resourceName.c_str(), view ? 1 : 0);

@@ -659,7 +659,7 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 }
 
 bool DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
-	ID3D12Device *device, const std::wstring &name, SIZE_T cpuHandle, UINT64 generation)
+	ID3D12Device *device, const std::wstring &name, SIZE_T cpuHandle, UINT64 generation, bool unlessNull)
 {
 	if (!device || name.empty() || !cpuHandle)
 		return false;
@@ -675,7 +675,12 @@ bool DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
 		if (!pinned)
 			texture.Attach(DX12AcquireTrackedViewResource(slot.resource, slot.viewResourceGeneration));
 	}
+	// A raytracing SRV also has no resource pointer, but addresses a live GPU allocation.
+	const bool nullSrv = slot.kindId == DescriptorKind::SRV_ID && !slot.resource && !pinned && slot.hasDesc &&
+		slot.srv.ViewDimension >= D3D12_SRV_DIMENSION_TEXTURE1D && slot.srv.ViewDimension <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
 	ReleaseDescriptorRecordResources(&slot);
+	if (nullSrv)
+		return Save(name, {}, generation, unlessNull);
 	if (!pinned) {
 		if (!texture)
 			return false;
@@ -693,8 +698,27 @@ bool DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
 }
 
 bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shared_ptr<const DX12TextureView> &pinned,
-	UINT64 generation)
+	UINT64 generation, bool unlessNull)
 {
+	if (!pinned || !pinned->resource) {
+		if (unlessNull)
+			return true;
+		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+		const bool current = generation == gReloadGeneration;
+		if (current) {
+			// The terminal name also lets independent CS use its own reflected
+			// dimension when this empty reference is bound to another register.
+			const auto found = gLoadedResources.find(name);
+			if (found != gLoadedResources.end()) {
+				ReleaseLoadedResourceObjects(&found->second);
+				found->second = DX12LoadedResource{};
+				found->second.name = name;
+			}
+			gResourceAliases.Add(name, L"null");
+		}
+		ReleaseSRWLockExclusive(&gModLock);
+		return current;
+	}
 	const auto physical = pinned->resource->GetDesc();
 	const auto &view = pinned->desc;
 	DX12CapturedTextureRange range;
@@ -1057,6 +1081,7 @@ static void CollectRetiredStaticViews()
 
 void ReleaseLoadedResourcesLocked()
 {
+	DX12DrawTextureCaptureUtils::ClearNullViewsLocked();
 	const LONG present = DX12RuntimeState::GetPresentCount();
 	for (auto &[name, resource] : gLoadedResources)
 		gRetiredLoadedResources.push_back({std::move(resource), present});

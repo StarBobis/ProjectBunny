@@ -622,7 +622,7 @@ DX12DirectDrawPassLayout DX12GetDirectDrawPassLayout(ID3D12PipelineState *pipeli
 }
 
 bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const Bunny::CommandListTarget &target, const std::wstring &resourceName, std::vector<Patch> &patches)
+	const Bunny::CommandListTarget &target, const std::wstring &resourceName, UINT64 generation, std::vector<Patch> &patches)
 {
 	DX12_PROF_STAGE_SCOPE(DirectDrawQueueTextureByLayout);
 	if (!device || target.kind != Bunny::CommandListTargetKind::ShaderResource ||
@@ -684,11 +684,13 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 	}
 	if (!binding.tableHeap)
 		return reject(slotDeclared ? "slot_table_unbound" : "slot_not_declared");
-	const auto view = DX12DdsTextureLoadUtils::LoadDrawTextureView(device, list, resourceName);
+	const auto view = !_wcsicmp(resourceName.c_str(), L"null") ?
+		DX12DrawTextureCaptureUtils::NullView(device, list, target, nullptr, generation) :
+		DX12DdsTextureLoadUtils::LoadDrawTextureView(device, list, resourceName, nullptr, true);
 	if (!view)
 		return reject("mod_texture_unavailable");
-	const auto desc = view->resource->GetDesc();
-	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1)
+	if (view->desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+		(view->resource && view->resource->GetDesc().DepthOrArraySize != 1))
 		return reject("mod_texture_layout_unsupported");
 	Patch patch;
 	patch.binding = binding;

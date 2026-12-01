@@ -881,8 +881,8 @@ def run(client, target, work):
     # Assignment, capture and consumption span two frames. The helper changes
     # its alias AFTER binding it, then restores the game slot after capture.
     ordered = (f"[ShaderOverrideOrderedImage]\nhash={int(draw['ps'], 16):016x}\nrun=CommandListBindImage\n"
-               "[CommandListBindImage]\nResourceChoice=ref ResourceLinear\nps-t3=ref ResourceChoice\n"
-               "ResourceChoice=ref ResourceGamma\nrun=CommandListSaveImage\nps-t3=null\n"
+               "[CommandListBindImage]\nResourceOriginal=ref ps-t3\nResourceChoice=ref ResourceLinear\nps-t3=ref ResourceChoice\n"
+               "ResourceChoice=ref ResourceGamma\nrun=CommandListSaveImage\nps-t3=ResourceOriginal\n"
                "ResourceOriginal=ref ps-t3\n[CommandListSaveImage]\nResourceGameImage=ref ResourceGamma\n"
                "ResourceGameImage=ref ps-t3\n[ResourceChoice]\n[ResourceGameImage]\n[ResourceOriginal]\n"
                "[ResourceLinear]\nfilename=gray.dds\ncolor_space=Linear\n[ResourceGamma]\nfilename=gray.dds\ncolor_space=sRGB\n")
@@ -898,17 +898,20 @@ def run(client, target, work):
     top_level = (f"[ShaderOverrideOrderedSlots]\nhash={int(draw['ps'], 16):016x}\nchecktextureoverride=ps-t3\n"
                  "[TextureOverrideOrderedSlots]\nhash=c1d31cff\nResourceBefore=ref ps-t3\nps-t3=ResourceLinear\n"
                  "run=CommandListSaveFirst\nps-t3=ResourceGamma\nps-t3=ResourceMissing unless_null\n"
-                 "ResourceSecond=ref ps-t3\nps-t3=null\nResourceAfter=ref ps-t3\n"
+                 "ResourceSecond=ref ps-t3\nResourceAfter=ref ResourceLinear\nResourceKeep=ref ps-t3\nps-t3=null\n"
+                 "ResourceAfter=ref ps-t3\nResourceKeep=ref ps-t3 unless_null\nps-t3=ResourceBefore\n"
+                 "ps-t3=ResourceAfter unless_null\nResourceOptional=ref ps-t3\nps-t3=ResourceAfter\nResourceRebound=ref ps-t3\n"
                  "[CommandListSaveFirst]\nResourceFirst=ref ps-t3\n"
-                 "[ResourceBefore]\n[ResourceFirst]\n[ResourceSecond]\n[ResourceAfter]\n"
+                 "[ResourceBefore]\n[ResourceFirst]\n[ResourceSecond]\n[ResourceAfter]\n[ResourceKeep]\n[ResourceOptional]\n[ResourceRebound]\n"
                  "[ResourceLinear]\nfilename=gray.dds\ncolor_space=Linear\n[ResourceGamma]\nfilename=gray.dds\ncolor_space=sRGB\n")
     (work / "game-output.hlsl").write_text(
-        "Texture2D<float4> image[4]:register(t8);RWByteAddressBuffer dst:register(u0);"
-        "[numthreads(1,1,1)]void main(){[unroll]for(uint i=0;i<4;i++)"
+        "Texture2D<float4> image[7]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){[unroll]for(uint i=0;i<7;i++)"
         "dst.Store(4*i,(uint)round(255*image[i].Load(int3(0,0,0)).r));}", encoding="ascii")
-    for restore in ("null", "ResourceBefore"):
-        check_uncaptured_uav(struct.pack("<4I", 255, 128, 55, 255) + bytes(32),
-                             "cs-t8=ResourceBefore\ncs-t9=ResourceFirst\ncs-t10=ResourceSecond\ncs-t11=ResourceAfter",
+    for restore, last, kept in (("null", 0, 55), ("null unless_null", 0, 55), ("ResourceBefore", 255, 255)):
+        check_uncaptured_uav(struct.pack("<7I", 255, 128, 55, last, kept, 255, last) + bytes(20),
+                             "cs-t8=ResourceBefore\ncs-t9=ResourceFirst\ncs-t10=ResourceSecond\ncs-t11=ResourceAfter\n"
+                             "cs-t12=ResourceKeep\ncs-t13=ResourceOptional\ncs-t14=ResourceRebound",
                              top_level.replace("ps-t3=null", f"ps-t3={restore}"), capture_previous_draw=True)
     capture_marker.unlink()
 

@@ -16,7 +16,7 @@ DX12DirectDrawPassLayout DX12GetDirectDrawPassLayout(ID3D12PipelineState *pipeli
 Microsoft::WRL::ComPtr<ID3D12Resource> DX12SampleDrawVertexRows(ID3D12Device *device,
 	ID3D12GraphicsCommandList *list, const D3D12_VERTEX_BUFFER_VIEW &view);
 bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const Bunny::CommandListTarget &target, const std::wstring &resourceName,
+	const Bunny::CommandListTarget &target, const std::wstring &resourceName, UINT64 generation,
 	std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &patches);
 bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	std::span<const DX12DirectDrawPatches> patches,

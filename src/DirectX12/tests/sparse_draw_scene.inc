@@ -36,8 +36,8 @@ void TestSparseDrawScene(ID3D12Device *device)
 		" uint row=id/6; float4 z=bones.Load(int3(2,row,0));"
 		" v.pos=float4(dot(bones.Load(int3(0,row,0)),p),dot(bones.Load(int3(1,row,0)),p),"
 		" dot(z,p),dot(bones.Load(int3(3,row,0)),p));"
-		" v.data=float2((id%6)>=3,(id%6)>=3 ? marker : z.w);"
-		" v.mat=z.w*nativeKeep.Load(int3(3,17,0)).w; return v;}";
+		" v.mat=z.w*nativeKeep.Load(int3(3,17,0)).w;"
+		" v.data=float2((id%6)>=3,(id%6)>=3 ? marker : v.mat); return v;}";
 	constexpr char pixel[] =
 		"struct V{float4 pos:SV_Position; nointerpolation float2 data:COLOR0; nointerpolation float mat:COLOR1;};"
 		"float4 main(V v):SV_Target{if(v.data.x>0) return float4(.25,.5+v.data.y,v.mat,.5);"
@@ -279,7 +279,8 @@ void TestSparseDrawScene(ID3D12Device *device)
 						<< "[ResourceBones]\nfilename=" << name << (directCaller ? "-caller.dds\n" : ".dds\n");
 				if (directCaller)
 					ini << "[ResourceSavedPalette]\n[CommandListSparseDirectCaller]\nvs-t0=ResourceBones\n"
-						"run=CommandListSavePalette\nvs-t0=null\nvs-t0=ResourceSavedPalette\ndrawindexed=from_caller\n"
+						"run=CommandListSavePalette\nvs-t0=null\nvs-t0=ResourceSavedPalette\n"
+						<< (rejectOne ? "vs-t1=null\n" : "") << "drawindexed=from_caller\n"
 						"[CommandListSavePalette]\nResourceSavedPalette=ref vs-t0\n";
 				if (rejectOne)
 					ini << "[CommandListSparseInvalidCaller]\nvs-t63=ResourceBones\ndrawindexed=from_caller\n";
@@ -460,7 +461,8 @@ void TestSparseDrawScene(ID3D12Device *device)
 			};
 			const bool pairOutput = channelMatches(0, 48) && channelMatches(8, 191) &&
 				channelMatches(16, 64) && channelMatches(24, 128);
-			const bool callerOutput = pixelValue == 0xff8000ffu || pixelValue == 0xff7f00ffu;
+			const bool callerOutput = rejectOne ? pixelValue == 0xff0000ffu :
+				(pixelValue == 0xff8000ffu || pixelValue == 0xff7f00ffu);
 			const bool legacyOutput = pixelValue == 0xff80ff40u || pixelValue == 0xff7fff40u;
 			if (rejectOne && object == 0 && pixelValue == 0)
 				continue;
@@ -508,7 +510,7 @@ void TestSparseDrawScene(ID3D12Device *device)
 			const UINT writes = DX12DirectDraw::auditedSlotWrites.load(std::memory_order_relaxed) - writesBefore;
 			printf("without descriptor ledgers: %u direct calls, %u Mod slot writes; %llu primitives per frame\n",
 				direct, writes, primitives);
-			Require(direct == 28 * expectedReplaced && writes == 1,
+			Require(direct == 28 * expectedReplaced && writes == (rejectOne ? 2u : 1u),
 				"guarded direct draws skip invalid slots and leave other shader passes native");
 		}
 		if (diagnosticLog)

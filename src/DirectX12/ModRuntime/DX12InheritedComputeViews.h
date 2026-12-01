@@ -8,6 +8,7 @@ struct DX12ComputeViewLayout {
 	UINT stride = 0;
 	UINT sampleCount = 0;
 	bool requiresCounter = false;
+	static DX12ComputeViewLayout FromReflection(const D3D12_SHADER_INPUT_BIND_DESC &binding, bool structured, bool raw, bool counter = false);
 	D3D12_SHADER_RESOURCE_VIEW_DESC NullView() const;
 	D3D12_UNORDERED_ACCESS_VIEW_DESC NullUav() const;
 	bool Matches(D3D12_SRV_DIMENSION viewDimension, DXGI_FORMAT format, UINT structureStride, bool raw) const;

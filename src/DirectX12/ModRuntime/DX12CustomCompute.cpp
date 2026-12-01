@@ -179,19 +179,7 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 				usedInlineWords = UsedInlineWords(block, desc.Variables);
 			}
 		}
-		DX12ComputeViewLayout layout{};
-		if (srv || uav) {
-			layout.requiresCounter = counter;
-			layout.dimension = static_cast<D3D12_SRV_DIMENSION>(binding.Dimension);
-			layout.nullFormat = raw ? DXGI_FORMAT_R32_TYPELESS : structured ? DXGI_FORMAT_UNKNOWN :
-				binding.ReturnType == D3D_RETURN_TYPE_UINT ? DXGI_FORMAT_R32_UINT :
-				binding.ReturnType == D3D_RETURN_TYPE_SINT ? DXGI_FORMAT_R32_SINT : DXGI_FORMAT_R32_FLOAT;
-			if (structured && binding.NumSamples <= D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
-				layout.stride = binding.NumSamples;
-			if ((binding.Dimension == D3D_SRV_DIMENSION_TEXTURE2DMS || binding.Dimension == D3D_SRV_DIMENSION_TEXTURE2DMSARRAY) &&
-				binding.NumSamples != UINT_MAX)
-				layout.sampleCount = binding.NumSamples;
-		}
+		const auto layout = srv || uav ? DX12ComputeViewLayout::FromReflection(binding, structured, raw, counter) : DX12ComputeViewLayout{};
 		for (UINT element = 0; element < binding.BindCount; ++element)
 			program->bindings.push_back({type, binding.BindPoint + element, params, structured, binding.Dimension, raw, constantWindow, usedInlineWords, layout});
 	}

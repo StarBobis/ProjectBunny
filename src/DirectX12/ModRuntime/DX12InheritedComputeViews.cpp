@@ -124,6 +124,23 @@ DXGI_FORMAT SrvNumberType(DXGI_FORMAT format)
 
 }
 
+DX12ComputeViewLayout DX12ComputeViewLayout::FromReflection(const D3D12_SHADER_INPUT_BIND_DESC &binding,
+	bool structured, bool raw, bool counter)
+{
+	DX12ComputeViewLayout layout;
+	layout.requiresCounter = counter;
+	layout.dimension = static_cast<D3D12_SRV_DIMENSION>(binding.Dimension);
+	layout.nullFormat = raw ? DXGI_FORMAT_R32_TYPELESS : structured ? DXGI_FORMAT_UNKNOWN :
+		binding.ReturnType == D3D_RETURN_TYPE_UINT ? DXGI_FORMAT_R32_UINT :
+		binding.ReturnType == D3D_RETURN_TYPE_SINT ? DXGI_FORMAT_R32_SINT : DXGI_FORMAT_R32_FLOAT;
+	if (structured && binding.NumSamples <= D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
+		layout.stride = binding.NumSamples;
+	if ((binding.Dimension == D3D_SRV_DIMENSION_TEXTURE2DMS || binding.Dimension == D3D_SRV_DIMENSION_TEXTURE2DMSARRAY) &&
+		binding.NumSamples != UINT_MAX)
+		layout.sampleCount = binding.NumSamples;
+	return layout;
+}
+
 D3D12_SHADER_RESOURCE_VIEW_DESC DX12ComputeViewLayout::NullView() const
 {
 	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};

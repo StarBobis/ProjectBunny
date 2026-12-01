@@ -777,10 +777,10 @@ public:
 	}
 
 	static std::shared_ptr<const DX12TextureView> LoadDrawTextureView(ID3D12Device *device,
-		ID3D12GraphicsCommandList *list, const std::wstring &name, std::wstring *selectedName = nullptr)
+		ID3D12GraphicsCommandList *list, const std::wstring &name, std::wstring *selectedName = nullptr, bool resolved = false)
 	{
 		std::shared_ptr<const DX12TextureView> view;
-		EnsureLoadedDrawTextureSrv(device, list, name, false, &view, selectedName);
+		EnsureLoadedDrawTextureSrv(device, list, name, resolved, &view, selectedName);
 		return view && view->device == device ? view : nullptr;
 	}
 };

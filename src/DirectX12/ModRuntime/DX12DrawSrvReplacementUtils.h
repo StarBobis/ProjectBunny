@@ -1021,7 +1021,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 	{
 		auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 		for (const auto &patch : patches)
-			if (patch.textureView)
+			if (patch.textureView && patch.textureView->resource)
 				DX12RetainRecordedPipelineObject(list, state, patch.textureView->resource.Get());
 	}
 

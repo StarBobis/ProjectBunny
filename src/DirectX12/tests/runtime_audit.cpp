@@ -4635,7 +4635,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 		std::ofstream ini(iniPath);
 		ini << "[ShaderOverrideOrderedSrv]\nhash=" << std::hex << shaderInfo.ps
 			<< "\nchecktextureoverride=ps-t3\n[TextureOverrideOrderedSrv]\nhash=01234567\ndraw=3,15\nps-t3=ResourceTestGreen\n"
-			"run=CommandListTestBoundDraw\nps-t3=null\ndraw=3,21\nps-t3=ResourceTestLinear\n"
+			"run=CommandListTestBoundDraw\nps-t3=null unless_null\ndraw=3,21\nps-t3=ResourceTestLinear\n"
 			"[CommandListTestBoundDraw]\ndraw=3,18\n[ResourceTestLinear]\ncolor_space=Linear\nfilename="
 			<< texturePath.filename().string() << "\n"
 			"[CommandListTestScopedBlend]\nrun=CustomShaderTestScopedBlend\nrun=CustomShaderTestInheritedBlend\ndraw=3,12\n"
@@ -4651,7 +4651,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 			"ps-t3=ref ResourceTestGreen unless_null\n"
 			"run=CommandListTestOptionalTexture\n"
 			"draw=3,3\nendif\n"
-			"[CommandListTestOptionalTexture]\nps-t3=ref ResourceTestMissing unless_null\nps-t3=null unless_null\n";
+			"[CommandListTestOptionalTexture]\nps-t3=ref ResourceTestMissing unless_null\n";
 		ini << "[CommandListTestCallerPixel]\nrun=CustomShaderTestCallerPixel\nrun=CustomShaderTestUnavailablePixel\n"
 			"[CustomShaderTestCallerPixel]\nscope=caller\nps=" << callerPixelPath.filename().string() << "\ndraw=3,0\n"
 			"[CustomShaderTestUnavailablePixel]\nscope=caller\nps=" << callerPixelPath.filename().string() << ".missing\ndraw=3,0\n";
@@ -4861,7 +4861,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 			std::abs(static_cast<int>((value >> 16) & 0xffu) - expectedBlue) <= 1;
 	};
 	const bool orderedPixels = colors[5] == 0xff0000ffu && colors[6] == 0xff003700u &&
-		colors[7] == 0xff0000ffu && colors[8] == 0xff008000u;
+		colors[7] == 0u && colors[8] == 0xff008000u;
 	if (!orderedPixels)
 		fprintf(stderr, "TextureOverride ordered pixels: %08x %08x %08x %08x\n", colors[5], colors[6], colors[7], colors[8]);
 	const bool correct = colors[0] == 0xff0000ffu && colors[1] == 0xff003700u &&
@@ -5525,7 +5525,7 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	view.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 1, 0, 3);
 	wrapped->CreateShaderResourceView(texture.Get(), &view, firstSlot);
 	List ordered(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), cleared(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
-	const auto recordOrdered = [&](List &commands, const wchar_t *section, bool pre = false) {
+	const auto recordOrdered = [&](List &commands, const wchar_t *section, bool pre, bool empty) {
 		prepare(commands);
 		bindView(commands, 0);
 		if (pre) {
@@ -5536,20 +5536,28 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 		} else {
 			run(commands, section);
 		}
-		Require(!run(commands, L"CustomShaderCaptured"), "ordered capture of a game view still checks its allocation state");
+		Require(run(commands, L"CustomShaderCaptured") == empty, "only an empty view can dispatch before observing the game texture state");
 		transition(commands, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, copyDst, copySrc);
 		dispatch(commands);
 		transition(commands, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, copySrc, copyDst);
 		Check(commands.list->Close());
 	};
-	recordOrdered(ordered, L"CommandListOrderedCapture");
-	recordOrdered(cleared, L"CommandListClearCapture");
+	recordOrdered(ordered, L"CommandListOrderedCapture", false, false);
+	recordOrdered(cleared, L"CommandListClearCapture", false, true);
 	List topLevelVs(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
-	recordOrdered(topLevelVs, L"CommandListTopLevelVs", true);
+	recordOrdered(topLevelVs, L"CommandListTopLevelVs", true, false);
+	// Replace a populated named capture with a null array SRV written by the game.
+	D3D12_SHADER_RESOURCE_VIEW_DESC empty = view;
+	empty.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	empty.Texture2DArray = {0, 1, 0, 1};
+	wrapped->CreateShaderResourceView(nullptr, &empty, firstSlot);
+	List nativeNull(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordOrdered(nativeNull, L"CommandListCaptureImage", false, true);
 	reload();
+	replay(nativeNull, graphics.Get(), 0);
 	replay(topLevelVs, graphics.Get(), 0x0d0c0b0a);
 	replay(ordered, graphics.Get(), 0x0d0c0b0a);
-	replay(cleared, graphics.Get(), 0x04030201);
+	replay(cleared, graphics.Get(), 0);
 	replay(ordered, graphics.Get(), 0x0d0c0b0a);
 }
 
