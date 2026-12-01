@@ -28,6 +28,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::Run:
 		return MigotoIniCommandListUtils::IsExplicitCommandListSection(action.commandList) &&
 			(!action.batchDraws || !Bunny::IsCpuCustomShader(action.commandList));
+	case Kind::ClearUav:
 	case Kind::ResourceAssignment:
 		return true;
 	case Kind::SetShaderResource:
@@ -290,6 +291,9 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 				callerResources.insert_or_assign(slot, std::move(*reference));
 			break;
 		}
+		case Kind::ClearUav:
+			recording.Executor(vm.call).ApplyUavClear(action, plan.generation);
+			break;
 		case Kind::ResourceAssignment:
 			if (plan.generation == DX12ModGetReloadGenerationFast())
 				recording.Executor(vm.call).ApplyResourceAssignment(action);

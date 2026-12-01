@@ -144,9 +144,21 @@ post $value = 3
 
 不要将 DX11 任意 `post <资源命令>` 或自定义资源复制语义整体迁移。需要恢复时先确认该类型命令的执行路径。
 
+## 清除可写缓冲区
+
+在绘制或计算命令列表中，`clear` 可以清除整个命名的 `RWStructuredBuffer`，或使用 1、2、4 个 32 位分量的 `RWBuffer`（`FLOAT`、`UINT`、`SINT`）。支持 `compute_scope=recording` 和解析到这些缓冲区的资源别名。后续派发可以立即读取结果。若用 `clear` 写入 `dispatchindirect` 的参数缓冲区，每条间接派发都会读到上一次清除所写的线程组数。
+
+```ini
+[CommandListPrepare]
+clear = ResourceFloatPairs 0.5 1
+clear = ResourceCounters 0xffffffff
+```
+
+省略数值时写零。对于带格式的缓冲区，可提供最多四个数值，未填写的分量沿用最后一个值。任何一个十六进制值或 `int` 都会选用整数清除。十六进制保留原始 32 位，十进制按整数清除时截去小数部分。结构化缓冲区的每个 32 位字都使用第一个值。此命令目前只接受命名缓冲区，普通纹理、绑定槽和区域留待支持。
+
 ## 不可套用的命令
 
-当前没有 DX11 通用的 `store`、`dump`、`clear`、`analyse_options`、命令列表 `ref` 回调、池重置等功能。导出使用内置 F8/F9。
+当前没有 DX11 通用的 `store`、`dump`、`analyse_options`、命令列表 `ref` 回调、池重置等功能。导出使用内置 F8/F9。
 
 
 ## 用 Preset 按帧覆盖变量

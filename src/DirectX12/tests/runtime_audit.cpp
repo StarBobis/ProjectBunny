@@ -6629,6 +6629,21 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"\ncs-t0=ref ResourceComputeSnapshotAlias\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
 			"[CustomShaderComputeMissing]\nmax_executions_per_frame=1\n$missing_attempts=$missing_attempts+1\ncs=" << second.filename().string() <<
 			"\ncs-t0=ref ResourceNeverDeclared\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
+			"[ResourceClearFloat]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=2\ncompute_scope=recording\n"
+			"[ResourceClearOut]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
+			"[ResourceClearInvalidStride]\ntype=RWStructuredBuffer\nstride=3\narray=4\ncompute_scope=recording\n"
+			"[CommandListRejectClear]\nclear=ResourceClearInvalidStride 9\nclear=ResourceComputeInput 9\n"
+			"[ResourceClearWords]\ntype=RWStructuredBuffer\nstride=16\narray=2\n"
+			"[ResourceClearInt]\ntype=RWBuffer\nformat=R32G32B32A32_UINT\narray=2\n"
+			"[ResourceClearAlias]\n"
+			"[CommandListClearBuffers]\nResourceClearAlias=ref ResourceClearFloat\n"
+			"clear=ResourceClearAlias 2.5 -3 4\nrun=CustomShaderReadClear\n"
+			"clear=ResourceClearWords 0xf1234567 0xffffffff\nclear=ResourceClearInt int 7.75 13 0XFEDCBA98\n"
+			"if 0\nclear=ResourceClearInt\nendif\nclear=ResourceUnknown\nclear=ResourceComputeInput 3\n"
+			"clear=ResourceClearInt 1 2 3 4 5\n"
+			"[CommandListClearZero]\nclear=ResourceClearInt\n"
+			"[CustomShaderReadClear]\ncs=" << second.filename().string() <<
+			"\ncs-t0=ResourceClearFloat\ncs-u0=ResourceClearOut\ndispatch=1,1,1\n"
 			"[ResourceScopedScratch]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=1\ncompute_scope=recording\n"
 			"[ResourceScopedVertices]\ntype=RWStructuredBuffer\nstride=16\narray=1\ncompute_scope=recording\n"
 			"[CustomShaderScopedScratch]\ncs=" << first.filename().string() <<
@@ -6821,6 +6836,30 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	Require(ran && !ranWithoutInput && replacement.dispatches.empty(),
 		"named custom PSOs dispatch only with resolved inputs");
 	std::vector<DX12PendingResourceViewRequest> pending;
+	DX12ModIaReplacement cleared;
+	Require(RunNamedCommandList(device, nativeList, L"CommandListClearBuffers", &cleared, &pending),
+		"run ordered clears and a shader consuming a recording-scoped clear");
+	const auto clearReadback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 64);
+	const auto captureClear = [&](const wchar_t *name, UINT sourceOffset, UINT destOffset) {
+		const auto *buffer = EnsureLoadedResourceForPreSkin(device, name);
+		Require(buffer && buffer->uavResource, "named clear produced a writable buffer");
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Transition = {buffer->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		recording.list->ResourceBarrier(1, &barrier);
+		recording.list->CopyBufferRegion(clearReadback.Get(), destOffset, buffer->uavResource, sourceOffset, 16);
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		recording.list->ResourceBarrier(1, &barrier);
+	};
+	captureClear(L"ResourceClearOut", 0, 0);
+	captureClear(L"ResourceClearWords", 16, 16);
+	captureClear(L"ResourceClearInt", 16, 32);
+	Require(RunNamedCommandList(device, nativeList, L"CommandListClearZero", &cleared, &pending),
+		"an omitted clear value overwrites a nonzero resource");
+	captureClear(L"ResourceClearInt", 16, 48);
+	DX12ModIaReplacement rejectedClear;
+	Require(!RunNamedCommandList(device, nativeList, L"CommandListRejectClear", &rejectedClear, &pending),
+		"unsupported structured strides and read-only buffers produce no clear");
 	DX12ModIaReplacement scoped;
 	Require(RunNamedCommandList(device, nativeList, L"CommandListComputeScoped", &scoped, &pending) &&
 		scoped.skip && scoped.vertexBuffers.size() == 1 && scoped.vertexBuffers[0].StrideInBytes == 16 &&
@@ -7057,6 +7096,15 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	memcpy(actual.data(), mapped, sizeof(actual));
 	const D3D12_RANGE noWrite{};
 	readback->Unmap(0, &noWrite);
+	const D3D12_RANGE clearRange{0, 64};
+	Check(clearReadback->Map(0, &clearRange, &mapped));
+	const std::array clearFloats{7.5f, -9.f, 12.f, 12.f};
+	const std::array<unsigned, 12> clearWords{0xf1234567, 0xf1234567, 0xf1234567, 0xf1234567,
+		7, 13, 0xfedcba98, 0xfedcba98, 0, 0, 0, 0};
+	const bool clearsMatch = !memcmp(mapped, clearFloats.data(), 16) &&
+		!memcmp(static_cast<const char *>(mapped) + 16, clearWords.data(), sizeof(clearWords));
+	clearReadback->Unmap(0, &noWrite);
+	Require(clearsMatch, "GPU readback matched float, structured, exact integer and default-zero clear values after reload");
 	const Values expected{4.5, 12, 18, 24, 11, 22, 33, 44, 10, 26, 39, 52, 1, 2, 3, 4, 4.5, 12, 18, 12, 30, 31, 12, 21};
 	if (actual != expected) {
 		for (float value : actual)

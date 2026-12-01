@@ -23,6 +23,11 @@ void TestNamedIndirectDispatch(ID3D12Device *device, ID3D12Device *wrapped, cons
 		addConsumer("Short", "ResourceUploadedArgs, 8");
 		addConsumer("Empty", "ResourceEmpty, 0");
 		addConsumer("Missing", "ResourceUnknown, 0");
+		addConsumer("ClearedGroups", "ResourceClearGroups,0");
+		config << "[ResourceClearGroups]\ntype=RWBuffer\nformat=R32G32B32A32_UINT\narray=1\ncompute_scope=recording\n"
+			"[ResourceClearAlias]\n[CommandListClearGroups]\nResourceClearAlias=ref ResourceClearGroups\nclear=ResourceCount\n"
+			"clear=ResourceClearAlias 3 2 1 0\nrun=CustomShaderClearedGroups\n"
+			"clear=ResourceClearAlias 2 1 1 0\nrun=CustomShaderClearedGroups\n";
 		config << "[CommandListIndirect]\nrun=CustomShaderWriteArgs\nResourceAlias=ref ResourceGpuArgs\n"
 			"ResourceSaved=copy ResourceGpuArgs\nrun=CustomShaderGpu\nrun=CustomShaderGpu\nrun=CustomShaderSnapshot\n"
 			"run=CustomShaderUpload\nrun=CustomShaderZero\n"
@@ -56,7 +61,7 @@ void TestNamedIndirectDispatch(ID3D12Device *device, ID3D12Device *wrapped, cons
 		Require(!run(name), "invalid arguments suppress their dispatch");
 	auto *loaded = EnsureLoadedResourceForPreSkin(device, L"ResourceCount");
 	Require(loaded && loaded->uavResource, "publish the counter output");
-	const auto result = Buffer(device, D3D12_HEAP_TYPE_READBACK, 2 * sizeof(UINT));
+	const auto result = Buffer(device, D3D12_HEAP_TYPE_READBACK, 3 * sizeof(UINT));
 	const auto read = [&](UINT offset) {
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Transition = {loaded->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -71,6 +76,8 @@ void TestNamedIndirectDispatch(ID3D12Device *device, ID3D12Device *wrapped, cons
 	Require(run(L"CustomShaderWriteArgs"), "clear the result before the wrapped game Dispatch");
 	commands.list->Dispatch(1, 1, 1);
 	read(sizeof(UINT));
+	Require(run(L"CommandListClearGroups"), "clear and consume the same live argument buffer twice");
+	read(2 * sizeof(UINT));
 	Check(commands.list->Close());
 	std::ofstream(ini) << "[Constants]\n";
 	Require(DX12ModRuntimeLoad(ini.c_str()), "drop the mod generation before submitting indirect work");
@@ -80,13 +87,14 @@ void TestNamedIndirectDispatch(ID3D12Device *device, ID3D12Device *wrapped, cons
 		commands.Submit(queue.Get());
 		Drain(device, queue.Get());
 		void *mapped = nullptr;
-		const D3D12_RANGE bytes{0, 2 * sizeof(UINT)}, noWrite{};
+		const D3D12_RANGE bytes{0, 3 * sizeof(UINT)}, noWrite{};
 		Check(result->Map(0, &bytes, &mapped));
-		std::array<UINT, 2> counts{};
+		std::array<UINT, 3> counts{};
 		std::memcpy(counts.data(), mapped, sizeof(counts));
 		result->Unmap(0, &noWrite);
-		if (counts != std::array<UINT, 2>{42, 42})
-			fprintf(stderr, "indirect GPU counts: draw=%u, dispatched=%u\n", counts[0], counts[1]);
-		Require(counts == std::array<UINT, 2>{42, 42}, "both paths dispatch twice from GPU arguments, once from their copy and once from upload");
+		if (counts != std::array<UINT, 3>{42, 42, 8})
+			fprintf(stderr, "indirect GPU counts: draw=%u, dispatched=%u, cleared=%u\n", counts[0], counts[1], counts[2]);
+		Require(counts[2] == 8, "both aliased clears feed the next indirect dispatch on each replay");
+		Require(counts[0] == 42 && counts[1] == 42, "both paths dispatch twice from GPU arguments, once from their copy and once from upload");
 	}
 }

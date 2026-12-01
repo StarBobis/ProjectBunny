@@ -10,6 +10,7 @@
 #include <optional>
 #include "IniDrawArguments.h"
 #include "IniPresetTrigger.h"
+#include "IniClearValues.h"
 #include "InputLayoutOverride.h"
 #include "FuzzyNumericMatch.h"
 #include "DxgiFormatNames.h"
@@ -554,6 +555,7 @@ enum class CommandListActionKind
 	PostVariableAssignment,
 	LocalVariableAssignment,
 	ResourceAssignment,
+	ClearUav,
 	SetConstantBuffer,
 	SetShaderResource,
 	SetUnorderedAccessView,
@@ -603,6 +605,7 @@ public:
 	std::wstring iniNamespace;
 	std::shared_ptr<const PresetCommand> presetCommand;
 	std::shared_ptr<const InputLayoutCommand> inputLayout;
+	std::shared_ptr<const migoto::UavClearValues> clearValues;
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
@@ -1084,6 +1087,31 @@ inline bool ParseInputLayoutCommand(const std::wstring &key, const std::wstring 
 	return true;
 }
 
+inline bool ParseNamedUavClear(const std::wstring &value, CommandListAction &action)
+{
+	migoto::UavClearValues clear;
+	std::wistringstream tokens(value);
+	std::wstring token;
+	unsigned count = 0;
+	while (std::getline(tokens, token, L' ')) {
+		if (action.resource.empty() && MigotoIniCommandListUtils::IsResourceAssignmentKey(token)) {
+			action.resource = token;
+		} else if (count < 4 && migoto::ReadClearValue(token, clear.floating[count], clear.integer[count], clear.useInteger)) {
+			++count;
+		} else if (!_wcsicmp(token.c_str(), L"int")) {
+			clear.useInteger = true;
+		} else {
+			return false;
+		}
+	}
+	if (action.resource.empty())
+		return false;
+	migoto::FinishClearValues(count, clear.floating, clear.integer);
+	action.clearValues = std::make_shared<const migoto::UavClearValues>(clear);
+	action.kind = CommandListActionKind::ClearUav;
+	return true;
+}
+
 inline bool MigotoCommandListParser::ParseActionFromEntry(
 	const std::wstring &key, const std::wstring &value, CommandListAction *action, const IniEntry *entry)
 {
@@ -1098,6 +1126,8 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		action->presetCommand = entry ? entry->presetCommand : nullptr;
 		return bool(action->presetCommand);
 	}
+	if (key == L"clear" || key == L"pre clear")
+		return ParseNamedUavClear(value, *action);
 	if (key == L"reset_per_frame_limits" || key == L"pre reset_per_frame_limits") {
 		action->kind = CommandListActionKind::ResetCustomShaderLimit;
 		return IsCustomShaderName(value);
@@ -1304,7 +1334,7 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 			MigotoCommandListParserText::ResolveCommandListReference(action->value, iniNamespace));
 		action->value = IniDocumentText::ToLower(action->value);
 	}
-	else if (action->kind == CommandListActionKind::DispatchIndirect ||
+	else if (action->kind == CommandListActionKind::ClearUav || action->kind == CommandListActionKind::DispatchIndirect ||
 	         action->kind == CommandListActionKind::SetIndexBuffer ||
 	         action->kind == CommandListActionKind::SetVertexBuffer ||
 	         action->kind == CommandListActionKind::SetConstantBuffer ||

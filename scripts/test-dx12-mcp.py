@@ -502,6 +502,18 @@ def run(client, target, work):
     check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-t0=ResourceCmdInput\npost draw=from_caller")
                    + slot_resources, replacement_input, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-u0=ResourceCmdOutput") + slot_resources, bytes(48), 1234)
+    # The game consumes the clear through the original pipeline and root SRV.
+    clear_input = "\n[ResourceClearInput]\ntype=RWBuffer\nformat=R32_UINT\narray=12\n"
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", "clear=ResourceClearInput 0xfedcba98\ncs-t0=ResourceClearInput")
+                   + clear_input, encoding="utf-8")
+    call("reload")
+    (work / "dispatch-cbv-restore").touch()
+    clear_pair = work / "dispatch-cbv-restore.bin"
+    until(clear_pair.is_file, bool)
+    pair = clear_pair.read_bytes()
+    require(pair == struct.pack("<12I", *([0xfedcba98] * 12)) + expected, pair.hex())
+    clear_pair.unlink()
     masks = (3, 5, 7, 11)
     def masked_output(mask):
         return struct.pack("<12I", *(word ^ mask[i % 4] ^ 1 for i, word in enumerate(struct.unpack("<12I", expected))))
@@ -678,11 +690,11 @@ def run(client, target, work):
                    resources="[ResourceCmdGroups]\ntype=Buffer\nformat=R32_UINT\ndata=00000000030000000100000001000000\n",
                    dispatch_command="dispatchindirect=ResourceCmdGroups, 2+2")
 
-    def check_uncaptured_uav(custom_bytes, override="", resources="", capture_previous_draw=False):
+    def check_uncaptured_uav(custom_bytes, override="", resources="", capture_previous_draw=False, dispatch_command="dispatch=1,1,1"):
         # Read both the injected dispatch and the restored game dispatch without arming MCP capture.
         cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
                        .replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
-                       + "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + resources, encoding="utf-8")
+                       + f"[CustomShaderGameOutput]\ncs=game-output.hlsl\n{override}\n{dispatch_command}\n" + resources, encoding="utf-8")
         call("reload")
         if capture_previous_draw:
             wait_for_draws()
@@ -692,6 +704,17 @@ def run(client, target, work):
         pair = restored.read_bytes()
         require(pair == custom_bytes + expected, pair.hex())
         restored.unlink()
+
+    # Each indirect call reads the GPU buffer after the preceding clear through its alias.
+    (work / "game-output.hlsl").write_text(
+        "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)]"
+        "void main(){uint old;dst.InterlockedAdd(0,1,old);}", encoding="ascii")
+    clear_groups = "[ResourceClearGroups]\ntype=RWBuffer\nformat=R32G32B32A32_UINT\narray=1\n"
+    indirect_calls = ("clear=ResourceClearAlias 3 2 1 0\ndispatchindirect=ResourceClearGroups,0\n"
+                      "clear=ResourceClearAlias 2 1 1 0\ndispatchindirect=ResourceClearGroups,0")
+    for scope in ("", "compute_scope=recording\n"):
+        check_uncaptured_uav(struct.pack("<I", 8) + bytes(44), "ResourceClearAlias=ref ResourceClearGroups",
+                             clear_groups + scope + "[ResourceClearAlias]\n", dispatch_command=indirect_calls)
 
     # Use the same name for multiple physical textures. A slot selects its
     # texture on assignment, even when the name changes before Dispatch.
