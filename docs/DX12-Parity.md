@@ -50,6 +50,12 @@
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
 
+## 2026-12-01 交接 · 第 91 轮
+
+F8 / MCP 从真实 UPLOAD 顶点缓冲区抓帧时保留 GENERIC_READ。绑定记录未携带堆信息时，抓帧准备阶段在已保活的源缓冲上查询物理堆类型，避免发出 COMMON → COPY_SOURCE 屏障。默认堆和纹理仍按跟踪状态执行原有屏障。[抓帧准备](../src/DirectX12/Resources/Dump/DX12ResourceDumpPrepare.h) · [微软的 UPLOAD 堆状态要求](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_heap_type)
+
+在带调试层的原生 WARP 工作负载上，旧 TIMING DLL 与分支 `2a67c70` 的 VB 导出均为同一组三角形的 48 个字节。旧版报告一次状态不匹配，修复版为零。正式代理回归现在同时检查抓帧文件内容及抓帧期间的原生屏障错误。第 90 轮的主线代码还通过全部 22 项 DX12 原生 CTest，其中稀疏绘制场景用时 31.72 秒。[打包代理回归](../scripts/test-dx12-mcp.py)
+
 ## 2026-12-01 交接 · 第 90 轮
 
 修复配置重载后首帧丢绘制。旧版实测在 GPU 上一批工作未结束时放弃新配置的 8 条顶点绘制记录，两侧像素保留旧蓝色；另一次连同 pre 与 post 一起丢失，读回全零。现在立即切换命名输入缓冲和图形 PSO 查找表，按设备保留旧对象至切换时已提交的 fence 值。后续提交不会延长旧对象寿命。IniParams 纹理、描述符堆、固定根签名和交换链视图可跨重载使用。即使着色器编译失败而整个录制被丢弃，下一次参数纹理上传仍从正确状态开始。[绘制执行器](../src/DirectX12/ModRuntime/DX12CommandListExecutor.cpp) · [设备资源](../src/DirectX12/ModRuntime/DX12CustomShaderDevice.h)
