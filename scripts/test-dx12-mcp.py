@@ -457,7 +457,8 @@ def run_analysis_options(client, target, work):
     (work / "captured-graphics-texture").touch()
     stage_formats = " && ".join(f"{stage}-t3->format == DXGI_FORMAT_R8G8B8A8_UNORM"
                                 for stage in ("vs", "hs", "ds", "gs", "ps"))
-    _, compute, graphics, ia = capture(graphics_shader + f"if {stage_formats}\nanalyse_options=dump_depth\nendif\n")
+    dimensions = "vs-t3->width == 16 && hs-t3->height == 8 && ds-t3->array == 1 && gs-t3->mips == 1"
+    _, compute, graphics, ia = capture(graphics_shader + f"if {stage_formats} && {dimensions}\nanalyse_options=dump_depth\nendif\n")
     (work / "captured-graphics-texture").unlink()
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     (work / "analysis-read-only-depth").unlink()

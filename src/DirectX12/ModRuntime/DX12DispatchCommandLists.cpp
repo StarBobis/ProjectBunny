@@ -114,15 +114,15 @@ public:
 		return DX12ReadNamedResourceProperty(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), name, ns, property);
 	}
 
-	float BoundSrvFormat(MigotoCommandVmUtils::SrvStage stage, UINT slot) const
+	float BoundSrvProperty(MigotoCommandVmUtils::SrvStage stage, UINT slot, migoto::ResourceProperty property) const
 	{
 		if (stage != MigotoCommandVmUtils::SrvStage::Compute)
-			return executor ? executor->ReadBoundSrvFormat(stage, slot) : DX12BoundSrvFormat(list, stage, slot);
+			return executor ? executor->ReadBoundSrvProperty(stage, slot, property) : DX12BoundSrvProperty(list, stage, slot, property);
 		const auto &slots = shader && executor ? executor->mComputeResources : callerResources;
 		const auto found = slots.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
 		if (found == slots.end())
-			return DX12BoundSrvFormat(list, stage, slot);
-		return DX12AssignedComputeSrvFormat(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), found->second, shader ? UINT_MAX : slot);
+			return DX12BoundSrvProperty(list, stage, slot, property);
+		return DX12AssignedComputeSrvProperty(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), found->second, property, shader ? UINT_MAX : slot);
 	}
 
 	DX12DispatchSlotMap callerResources;
@@ -280,8 +280,8 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
 				return DX12ReadBoundShaderFilter(static_cast<const DispatchRecording *>(ctx)->list, stage);
 			};
-			vm.boundSrvFormat = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot) {
-				return static_cast<const DispatchRecording *>(ctx)->BoundSrvFormat(stage, slot);
+			vm.boundSrvProperty = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property) {
+				return static_cast<const DispatchRecording *>(ctx)->BoundSrvProperty(stage, slot, property);
 			};
 			vm.resourceDeclared = DX12NamedResourceDeclared;
 			vm.resourceProperty = [](const void *ctx, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {

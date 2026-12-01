@@ -1603,13 +1603,40 @@ static float ResourceFormatResult(DXGI_FORMAT format)
 		? ResourcePropertyResult::UNKNOWN : static_cast<float>(format);
 }
 
-static float CurrentSrvFormat(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot,
-	std::optional<DXGI_FORMAT> assignedBuffer)
+float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto::ResourceProperty property)
+{
+	if (!resource)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	// A typed view can interpret a typeless allocation. Dimensions always describe the allocation.
+	if (property == migoto::ResourceProperty::Format && viewFormat != DXGI_FORMAT_UNKNOWN)
+		return ResourceFormatResult(viewFormat);
+	const auto desc = resource->GetDesc();
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && property != migoto::ResourceProperty::Format)
+		return ResourcePropertyResult::NOT_A_TEXTURE;
+	switch (property) {
+	case migoto::ResourceProperty::Width: return static_cast<float>(desc.Width);
+	case migoto::ResourceProperty::Height: return static_cast<float>(desc.Height);
+	case migoto::ResourceProperty::ArraySize:
+		return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+			? ResourcePropertyResult::NOT_A_TEXTURE : static_cast<float>(desc.DepthOrArraySize);
+	case migoto::ResourceProperty::MipLevels: return static_cast<float>(desc.MipLevels);
+	case migoto::ResourceProperty::Format: return ResourceFormatResult(desc.Format);
+	}
+	return ResourcePropertyResult::UNKNOWN;
+}
+
+static float BufferViewProperty(DXGI_FORMAT format, migoto::ResourceProperty property)
+{
+	return property == migoto::ResourceProperty::Format ? ResourceFormatResult(format) : ResourcePropertyResult::NOT_A_TEXTURE;
+}
+
+static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot,
+	migoto::ResourceProperty property, std::optional<DXGI_FORMAT> assignedBuffer)
 {
 	const bool compute = stage == Bunny::CommandListShaderStage::Compute;
 	const auto [visibility, denied] = DX12ShaderStageAccess(stage);
 	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
-	const UINT64 epoch = DX12HotPathState::srvFormatEpoch[compute].load(std::memory_order_relaxed);
+	const UINT64 epoch = DX12HotPathState::srvPropertyEpoch[compute].load(std::memory_order_relaxed);
 	if (!state || !(epoch & 1) || state->srvObservations[compute].epoch != epoch)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	std::vector<DX12CurrentShaderResourceBinding> bindings;
@@ -1624,7 +1651,7 @@ static float CurrentSrvFormat(ID3D12GraphicsCommandList *list, Bunny::CommandLis
 			(compute && (state->unknownIndirectRoots & (UINT64{1} << binding.rootParameterIndex))))
 			continue;
 		if (binding.rootDescriptor)
-			return binding.gpuVirtualAddress ? ResourcePropertyResult::UNKNOWN : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			return binding.gpuVirtualAddress ? BufferViewProperty(DXGI_FORMAT_UNKNOWN, property) : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 		DescriptorRecord record;
 		if (!binding.hasDescriptor || !DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding.descriptor.cpuHandle, &record))
 			continue;
@@ -1644,14 +1671,14 @@ static float CurrentSrvFormat(ID3D12GraphicsCommandList *list, Bunny::CommandLis
 				const DXGI_FORMAT replacement = record.srv.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW
 					? DXGI_FORMAT_R32_TYPELESS : *assignedBuffer;
 				if (replacement == format)
-					result = ResourceFormatResult(replacement);
+					result = BufferViewProperty(replacement, property);
 				else if (resource)
-					result = ResourceFormatResult(format);
+					result = BufferViewProperty(format, property);
 			} else if (resource)
-				result = ResourceFormatResult(format == DXGI_FORMAT_UNKNOWN ? resource->GetDesc().Format : format);
+				result = DX12ViewProperty(resource.Get(), format, property);
 			else if (record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
 				record.srv.RaytracingAccelerationStructure.Location)
-				result = ResourcePropertyResult::UNKNOWN;
+				result = BufferViewProperty(DXGI_FORMAT_UNKNOWN, property);
 		}
 		ReleaseDescriptorRecordResources(&record);
 		return result;
@@ -1659,16 +1686,16 @@ static float CurrentSrvFormat(ID3D12GraphicsCommandList *list, Bunny::CommandLis
 	return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 }
 
-float DX12BoundSrvFormat(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot)
+float DX12BoundSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot, migoto::ResourceProperty property)
 {
-	return CurrentSrvFormat(list, stage, slot, std::nullopt);
+	return CurrentSrvProperty(list, stage, slot, property, std::nullopt);
 }
 
-float DX12AssignedComputeSrvFormat(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, UINT callerSlot)
+float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, migoto::ResourceProperty property, UINT callerSlot)
 {
 	if (reference.texture && reference.texture->resource)
-		return ResourceFormatResult(reference.texture->desc.Format);
+		return DX12ViewProperty(reference.texture->resource.Get(), reference.texture->desc.Format, property);
 	if (!_wcsicmp(reference.name.c_str(), L"null"))
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	const auto key = SnapshotKey(reference.name);
@@ -1678,7 +1705,7 @@ float DX12AssignedComputeSrvFormat(ID3D12Device *device, ID3D12GraphicsCommandLi
 	if (session && !buffer) {
 		const auto texture = session->writtenTextures.find(key);
 		if (texture != session->writtenTextures.end())
-			return ResourceFormatResult(texture->second->format);
+			return DX12ViewProperty(texture->second->resource.Get(), texture->second->format, property);
 		const auto written = session->writtenBuffers.find(key);
 		if (written != session->writtenBuffers.end())
 			buffer = &written->second->view;
@@ -1691,32 +1718,15 @@ float DX12AssignedComputeSrvFormat(ID3D12Device *device, ID3D12GraphicsCommandLi
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	}
 	format = DeclaredLayout(reference.view, {format, 0}).format;
-	return callerSlot == UINT_MAX ? ResourceFormatResult(format) : CurrentSrvFormat(list, Bunny::CommandListShaderStage::Compute, callerSlot, format);
+	return callerSlot == UINT_MAX ? BufferViewProperty(format, property) :
+		CurrentSrvProperty(list, Bunny::CommandListShaderStage::Compute, callerSlot, property, format);
 }
 
 static float ReadBufferProperty(const DX12ComputeBufferSnapshot &buffer, migoto::ResourceProperty property)
 {
 	if (!buffer.resource)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	return property == migoto::ResourceProperty::Format ? ResourceFormatResult(buffer.format) : ResourcePropertyResult::NOT_A_TEXTURE;
-}
-
-static float ReadTextureProperty(ID3D12Resource *texture, DXGI_FORMAT viewFormat, migoto::ResourceProperty property)
-{
-	// A typed view can interpret a typeless allocation. Dimensions always describe the allocation.
-	if (property == migoto::ResourceProperty::Format && viewFormat != DXGI_FORMAT_UNKNOWN)
-		return ResourceFormatResult(viewFormat);
-	const auto desc = texture->GetDesc();
-	switch (property) {
-	case migoto::ResourceProperty::Width: return static_cast<float>(desc.Width);
-	case migoto::ResourceProperty::Height: return static_cast<float>(desc.Height);
-	case migoto::ResourceProperty::ArraySize:
-		return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
-			? ResourcePropertyResult::NOT_A_TEXTURE : static_cast<float>(desc.DepthOrArraySize);
-	case migoto::ResourceProperty::MipLevels: return static_cast<float>(desc.MipLevels);
-	case migoto::ResourceProperty::Format: return ResourceFormatResult(desc.Format);
-	}
-	return ResourcePropertyResult::UNKNOWN;
+	return BufferViewProperty(buffer.format, property);
 }
 
 std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
@@ -1754,12 +1764,12 @@ std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12G
 			return ReadBufferProperty(buffer->second->view, property);
 		const auto texture = session->writtenTextures.find(key);
 		if (texture != session->writtenTextures.end())
-			return ReadTextureProperty(texture->second->resource.Get(), texture->second->format, property);
+			return DX12ViewProperty(texture->second->resource.Get(), texture->second->format, property);
 	}
 	std::shared_ptr<const DX12TextureView> view;
 	const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(device, nullptr, nullptr, resource, view);
 	if (result == DX12NamedTextureResult::Resolved && view)
-		return ReadTextureProperty(view->resource.Get(), view->desc.Format, property);
+		return DX12ViewProperty(view->resource.Get(), view->desc.Format, property);
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 	if (result != DX12NamedTextureResult::OtherResource || !EnsureLoadedResourceForCommandList(device, resource, &format))
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;

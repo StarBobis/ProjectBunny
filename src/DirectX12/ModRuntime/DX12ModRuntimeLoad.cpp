@@ -953,14 +953,14 @@ static unsigned BoundSrvStages(const Bunny::CommandListAction &action)
 	if (action.kind == Kind::ControlFlow) {
 		for (const std::wstring_view prefix : {L"if ", L"elif ", L"else if "})
 			if (action.key.starts_with(prefix))
-				return Parser::BoundSrvFormatStages(action.key.substr(prefix.size()));
+				return Parser::BoundSrvPropertyStages(action.key.substr(prefix.size()));
 	} else if (action.kind == Kind::VariableAssignment || action.kind == Kind::LocalVariableAssignment ||
 		action.kind == Kind::SetShaderConstant) {
-		return Parser::BoundSrvFormatStages(action.value);
+		return Parser::BoundSrvPropertyStages(action.value);
 	}
-	unsigned stages = action.inputLayout ? Parser::BoundSrvFormatStages(action.inputLayout->indexExpression) : 0;
+	unsigned stages = action.inputLayout ? Parser::BoundSrvPropertyStages(action.inputLayout->indexExpression) : 0;
 	for (const auto &argument : action.drawExpressions)
-		stages |= Parser::BoundSrvFormatStages(argument.second);
+		stages |= Parser::BoundSrvPropertyStages(argument.second);
 	return stages;
 }
 
@@ -2034,7 +2034,7 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(
 		&gHasShaderDescriptorTextureOverrideTriggers,
 		hasShaderDescriptorTextureOverrideTriggers ? 1 : 0);
-	InterlockedExchange(&gBoundSrvFormatStages, requirements.boundSrvStages);
+	InterlockedExchange(&gBoundSrvPropertyStages, requirements.boundSrvStages);
 	InterlockedExchange(&gHasDispatchResourceBindings, dispatchResourceBindings ? 1 : 0);
 	DX12TextureTransitions::enabled.store(usesCapturedTextures, std::memory_order_release);
 	DX12StoreCbv::enabled.store(storeCbv, std::memory_order_relaxed);

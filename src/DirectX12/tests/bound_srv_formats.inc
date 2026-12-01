@@ -1,7 +1,7 @@
-void TestBoundSrvFormats(ID3D12Device *device)
+void TestBoundSrvProperties(ID3D12Device *device)
 {
 	const auto ini = std::filesystem::current_path() / (L"bound-srv-formats-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
-	constexpr UINT stages = DX12_MOD_HOT_GRAPHICS_SRV_FORMAT | DX12_MOD_HOT_COMPUTE_SRV_FORMAT;
+	constexpr UINT stages = DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY | DX12_MOD_HOT_COMPUTE_SRV_PROPERTY;
 	const auto reload = [&](std::string_view condition, UINT expected) {
 		std::ofstream(ini) << "[ShaderOverrideBoundFormats]\nhash=0123456789abcdef\nrun=commandlistFORMAT\n"
 			"[CommandListFormat]\nif " << condition << "\nhandling=skip\nendif\n"
@@ -16,10 +16,13 @@ void TestBoundSrvFormats(ID3D12Device *device)
 	reload("ps-t128->format", 0);
 	reload("xs-t3->format", 0);
 	reload("gs-t128->format", 0);
+	reload("ds-t3->width", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
+	reload("cs-t3->mips", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
+	reload("ds-t3->unknown", 0);
 	for (const auto *getter : {"vs-t3->format", "HS-T3->format", "ds-t3->format", "gs-t3->format"})
-		reload(getter, DX12_MOD_HOT_GRAPHICS_SRV_FORMAT);
-	reload("ps-t3->format", DX12_MOD_HOT_GRAPHICS_SRV_FORMAT);
-	reload("cs-t127->format", DX12_MOD_HOT_COMPUTE_SRV_FORMAT);
+		reload(getter, DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
+	reload("ps-t3->format", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
+	reload("cs-t127->format", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
 	reload("ps-t3->format || cs-t3->format", stages);
 
 	ComPtr<ID3D12Device> wrapped = device;
@@ -65,15 +68,22 @@ void TestBoundSrvFormats(ID3D12Device *device)
 	props.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC image{};
 	image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	image.Width = image.Height = image.DepthOrArraySize = image.MipLevels = image.SampleDesc.Count = 1;
+	image.Width = 16;
+	image.Height = 8;
+	image.DepthOrArraySize = 2;
+	image.MipLevels = 3;
+	image.SampleDesc.Count = 1;
 	image.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
 	ComPtr<ID3D12Resource> texture;
 	Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &image, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture)));
 	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
 	view.Format = DXGI_FORMAT_R8G8B8A8_UINT;
-	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
 	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-	view.Texture2D.MipLevels = 1;
+	view.Texture2DArray.MostDetailedMip = 1;
+	view.Texture2DArray.MipLevels = 1;
+	view.Texture2DArray.FirstArraySlice = 1;
+	view.Texture2DArray.ArraySize = 1;
 	wrapped->CreateShaderResourceView(texture.Get(), &view, first);
 	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 	wrapped->CreateShaderResourceView(texture.Get(), &view, second);
@@ -102,6 +112,11 @@ void TestBoundSrvFormats(ID3D12Device *device)
 	check(L"Vs-t3->format", DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
 	check(L"HS-T3->format", DXGI_FORMAT_R8G8B8A8_UINT);
 	check(L"ds-t3->format", DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+	check(L"vs-t3->width", 16);
+	check(L"hs-t3->height", 8);
+	check(L"ds-t3->array", 2);
+	check(L"cs-t3->mips", 3);
+	check(L"gs-t3->width", -2);
 	check(L"gs-t3->format", -2);
 	list->SetGraphicsRootDescriptorTable(4, gpu);
 	check(L"gs-t3->format", DXGI_FORMAT_R8G8B8A8_UINT);
@@ -131,12 +146,20 @@ void TestBoundSrvFormats(ID3D12Device *device)
 	wrapped->CreateShaderResourceView(nullptr, &view, second);
 	check(L"cs-t3->format", -2);
 	check(L"ps-t3->format", -2);
+	check(L"cs-t3->array", -2);
+	image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+	image.DepthOrArraySize = 4;
 	image.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	ComPtr<ID3D12Resource> typedTexture;
 	Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &image, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&typedTexture)));
 	wrapped->CreateShaderResourceView(typedTexture.Get(), nullptr, second);
 	check(L"cs-t3->format", DXGI_FORMAT_R8G8B8A8_UNORM);
+	check(L"cs-t3->width", 16);
+	check(L"ps-t3->height", 8);
+	check(L"cs-t3->mips", 3);
+	check(L"ps-t3->array", -4);
 	typedTexture.Reset();
+	check(L"cs-t3->mips", -2);
 	check(L"cs-t3->format", -2);
 	const auto buffer = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_DEFAULT);
 	view = {};
@@ -146,6 +169,8 @@ void TestBoundSrvFormats(ID3D12Device *device)
 	view.Format = DXGI_FORMAT_R32_FLOAT;
 	wrapped->CreateShaderResourceView(buffer.Get(), &view, second);
 	check(L"cs-t3->format", DXGI_FORMAT_R32_FLOAT);
+	check(L"ps-t3->width", -4);
+	check(L"cs-t3->mips", -4);
 	view.Format = DXGI_FORMAT_R32_TYPELESS;
 	view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
 	wrapped->CreateShaderResourceView(buffer.Get(), &view, second);
@@ -158,6 +183,7 @@ void TestBoundSrvFormats(ID3D12Device *device)
 	check(L"cs-t127->format", -2);
 	list->SetComputeRootShaderResourceView(1, buffer->GetGPUVirtualAddress());
 	check(L"cs-t127->format", -1);
+	check(L"cs-t127->height", -4);
 	const auto samples = GetExpressionRandomSampleCount();
 	check(L"ps-t128->format + random(1)", 0);
 	Require(GetExpressionRandomSampleCount() == samples, "invalid register rejected before sampling");
@@ -168,17 +194,17 @@ void TestBoundSrvFormats(ID3D12Device *device)
 	// the binding to the first view made while neither getter was tracking.
 	reload("1", 0);
 	list->SetComputeRootDescriptorTable(0, gpu);
-	reload("cs-t3->format", DX12_MOD_HOT_COMPUTE_SRV_FORMAT);
+	reload("cs-t3->format", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
 	check(L"cs-t3->format", -2);
 	list->SetDescriptorHeaps(1, heap.GetAddressOf());
 	list->SetComputeRootSignature(compute.Get());
 	list->SetComputeRootDescriptorTable(0, gpu);
 	check(L"cs-t3->format", DXGI_FORMAT_R8G8B8A8_UINT);
-	reload("cs-t3->format == DXGI_FORMAT_R8G8B8A8_UINT", DX12_MOD_HOT_COMPUTE_SRV_FORMAT);
+	reload("cs-t3->format == DXGI_FORMAT_R8G8B8A8_UINT", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
 	check(L"cs-t3->format", DXGI_FORMAT_R8G8B8A8_UINT);
 	Check(list->Close());
 	reload("1", 0);
-	reload("cs-t3->format", DX12_MOD_HOT_COMPUTE_SRV_FORMAT);
+	reload("cs-t3->format", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
 	List reloaded(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto *after = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(reloaded.list.Get()));
 	DX12CommandListExecutor nextExecutor(device, after, {}, {}, &replacement);

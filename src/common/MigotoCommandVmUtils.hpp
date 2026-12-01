@@ -103,8 +103,8 @@ public:
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
 	using SrvStage = Bunny::CommandListShaderStage;
-	static constexpr unsigned GraphicsSrvFormats = 1, ComputeSrvFormats = 2;
-	using BoundSrvFormatReader = float (*)(const void *, SrvStage, unsigned);
+	static constexpr unsigned GraphicsSrvProperties = 1, ComputeSrvProperties = 2;
+	using BoundSrvPropertyReader = float (*)(const void *, SrvStage, unsigned, migoto::ResourceProperty);
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
 	using ResourcePropertyReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceProperty);
 
@@ -121,7 +121,7 @@ public:
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
 		ResourcePropertyReader resourceProperty = nullptr;
-		BoundSrvFormatReader boundSrvFormat = nullptr;
+		BoundSrvPropertyReader boundSrvProperty = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		bool (*drawHasOverride)(void *) = nullptr;
@@ -265,7 +265,7 @@ public:
 
 		static bool ValidSyntax(const std::wstring &value) { return ValidSyntax(value, {}); }
 
-		static unsigned BoundSrvFormatStages(const std::wstring &value)
+		static unsigned BoundSrvPropertyStages(const std::wstring &value)
 		{
 			if (value.find(L"->") == value.npos)
 				return 0;
@@ -558,24 +558,24 @@ public:
 						while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 							++pos;
 						const auto member = MigotoIniCommandListUtils::ToLower(text->substr(memberStart, pos - memberStart));
+						const auto property = ParseResourceProperty(member);
 						if (name.size() > 4 && name[2] == L'-') {
 							uint32_t slot;
-							if (member != L"format" || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 4, &slot) || slot >= 128) {
+							if (!property || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 4, &slot) || slot >= 128) {
 								ok = false;
 								return 0;
 							}
 							const auto stage = Bunny::ShaderStageFromInitial(towlower(name[0]));
 							if (mode == Mode::Validate) {
-								boundSrvStages |= stage == SrvStage::Compute ? ComputeSrvFormats : GraphicsSrvFormats;
+								boundSrvStages |= stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties;
 								return 0;
 							}
-							return context.boundSrvFormat ? context.boundSrvFormat(context.resourceContext, stage, slot)
+							return context.boundSrvProperty ? context.boundSrvProperty(context.resourceContext, stage, slot, *property)
 								: ResourcePropertyResult::RESOURCE_NOT_FOUND;
 						}
 						if (member == L"size")
 							return mode == Mode::Validate || !context.resourceSize ? 0.f :
 								static_cast<float>(context.resourceSize(context.resourceContext, name, context.iniNamespace));
-						const auto property = ParseResourceProperty(member);
 						if (!property ||
 							(!MigotoIniCommandListUtils::StartsWithI(name, L"Resource") && _wcsicmp(name.c_str(), L"null"))) {
 							ok = false;
@@ -938,7 +938,7 @@ public:
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
 		ResourcePropertyReader resourceProperty = nullptr;
-		BoundSrvFormatReader boundSrvFormat = nullptr;
+		BoundSrvPropertyReader boundSrvProperty = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		bool (*drawHasOverride)(void *) = nullptr;
@@ -977,7 +977,7 @@ public:
 			context.resourceContext = resourceContext;
 			context.resourceSize = resourceSize;
 			context.resourceProperty = resourceProperty;
-			context.boundSrvFormat = boundSrvFormat;
+			context.boundSrvProperty = boundSrvProperty;
 			context.resourceDeclared = resourceDeclared;
 			context.shaderFilter = shaderFilter;
 			context.drawHasOverride = drawHasOverride;

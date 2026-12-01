@@ -1102,13 +1102,13 @@ public:
 			original ? original : DirectExecuteIndirect);
 		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 		if (unwrappedCommandSignature && (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE |
-			DX12HotPathState::FLAG_DISPATCH_BINDINGS | DX12HotPathState::FLAG_STORE_CBV | DX12HotPathState::FLAG_COMPUTE_SRV_FORMAT))) {
+			DX12HotPathState::FLAG_DISPATCH_BINDINGS | DX12HotPathState::FLAG_STORE_CBV | DX12HotPathState::FLAG_COMPUTE_SRV_PROPERTY))) {
 			if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
 				// Indirect arguments may replace root descriptors. Require new explicit
 				// bindings before another Store reads game buffers.
 				state->storeCbv.reset();
 				if (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_DISPATCH_BINDINGS |
-					DX12HotPathState::FLAG_COMPUTE_SRV_FORMAT))
+					DX12HotPathState::FLAG_COMPUTE_SRV_PROPERTY))
 					DX12ExecuteIndirectRuntime::ObserveComputeChanges(unwrappedCommandSignature, *state);
 			}
 		}

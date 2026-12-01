@@ -382,8 +382,8 @@ public:
 		mVm.pixelSrvProperty = [](void *context, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty property) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadOriginalPixelSrvProperty(slot, property);
 		};
-		mVm.boundSrvFormat = [](const void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot) {
-			return static_cast<const DX12CommandListExecutor *>(context)->ReadBoundSrvFormat(stage, slot);
+		mVm.boundSrvProperty = [](const void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property) {
+			return static_cast<const DX12CommandListExecutor *>(context)->ReadBoundSrvProperty(stage, slot, property);
 		};
 		mVm.resourceDeclared = DX12NamedResourceDeclared;
 		mVm.resourceProperty = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {
@@ -1919,33 +1919,34 @@ public:
 			DescriptorBindingMatchesTarget(patch.binding, target);
 	}
 
-	float ReadBoundSrvFormat(MigotoCommandVmUtils::SrvStage stage, UINT slot) const
+	float ReadBoundSrvProperty(MigotoCommandVmUtils::SrvStage stage, UINT slot, migoto::ResourceProperty property) const
 	{
 		if (stage == MigotoCommandVmUtils::SrvStage::Compute) {
 			const auto found = mComputeResources.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
 			if (found != mComputeResources.end())
-				return DX12AssignedComputeSrvFormat(mDevice, mCommandList, mComputeSession.get(), found->second);
-			return DX12BoundSrvFormat(mCommandList, stage, slot);
+				return DX12AssignedComputeSrvProperty(mDevice, mCommandList, mComputeSession.get(), found->second, property);
+			return DX12BoundSrvProperty(mCommandList, stage, slot, property);
 		}
 		const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
 		if (mOrderedGraphicsSrvPatches) {
 			for (const auto &patch : *mOrderedGraphicsSrvPatches) {
 				if (patch.textureView && OrderedPatchMatches(patch, target))
-					return patch.textureView->resource ? static_cast<float>(patch.textureView->desc.Format)
-						: ResourcePropertyResult::RESOURCE_NOT_FOUND;
+					return DX12ViewProperty(patch.textureView->resource.Get(), patch.textureView->desc.Format, property);
 			}
 		}
 		const DX12TextureOverrideTargetCacheKey key{static_cast<uint32_t>(target.kind), static_cast<uint32_t>(target.stage), slot};
 		const auto assigned = mShaderResourceOverrideBindingsByTarget.find(key);
 		if (assigned != mShaderResourceOverrideBindingsByTarget.end()) {
 			if (assigned->second.texture)
-				return static_cast<float>(assigned->second.texture->desc.Format);
+				return DX12ViewProperty(assigned->second.texture->resource.Get(), assigned->second.texture->desc.Format, property);
 			if (assigned->second.bindings.empty())
 				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			if (property != migoto::ResourceProperty::Format)
+				return ResourcePropertyResult::NOT_A_TEXTURE;
 			const auto format = assigned->second.bindings.front().binding.descriptor.viewFormat;
 			return format ? static_cast<float>(format) : ResourcePropertyResult::UNKNOWN;
 		}
-		return DX12BoundSrvFormat(mCommandList, stage, slot);
+		return DX12BoundSrvProperty(mCommandList, stage, slot, property);
 	}
 
 	bool ReadGraphicsTexture(const Bunny::CommandListTarget &target, std::shared_ptr<const DX12TextureView> &view)
