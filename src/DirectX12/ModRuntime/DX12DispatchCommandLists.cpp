@@ -45,6 +45,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::HandlingSkip:
 	case Kind::HandlingAbort:
 	case Kind::SignalPreset:
+	case Kind::AnalyseOptions:
 	case Kind::ResetPerFrameLimit:
 	case Kind::ControlFlow:
 	case Kind::VariableAssignment:

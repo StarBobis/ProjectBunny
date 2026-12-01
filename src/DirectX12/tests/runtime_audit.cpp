@@ -2192,8 +2192,11 @@ void TestBarrierGroups(ID3D12Device *device)
 		"mixed barrier unwrapping");
 }
 
+#include "analysis_resource_lifetime.inc"
+
 void TestAsyncBarrierCollect(ID3D12Device *device)
 {
+	TestAnalysisResourceLifetime(device);
 	const auto a = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
 	const auto b = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
 	const auto aDesc = a->GetDesc();

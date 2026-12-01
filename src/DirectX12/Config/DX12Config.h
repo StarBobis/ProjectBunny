@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../Core/CommandState/DX12AnalysisOptions.h"
 #include "IniInputScope.h"
 
 #include "Core/DX12Diagnostics.h"
@@ -583,7 +584,8 @@ enum class CommandListActionKind
 	SignalPreset,
 	HandlingAbort,
 	SetInputLayoutElement,
-	ResetPerFrameLimit
+	ResetPerFrameLimit,
+	AnalyseOptions
 };
 
 inline bool IsIndirectGraphicsDraw(CommandListActionKind kind)
@@ -1210,6 +1212,11 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 			return false;
 		return migoto::ValidVariableName(action->key) &&
 			!action->value.empty() && MigotoCommandVmUtils::ExpressionParser::ValidSyntax(action->value);
+	}
+	if (key == L"analyse_options" || key == L"pre analyse_options") {
+		action->kind = CommandListActionKind::AnalyseOptions;
+		action->args[0] = DX12AnalysisOptions::Parse(value);
+		return true;
 	}
 	if (key == L"clear" || key == L"pre clear")
 		return ParseNamedUavClear(value, *action);

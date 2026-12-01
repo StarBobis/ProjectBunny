@@ -74,6 +74,18 @@ static bool CreateReadbackForTask(
 		return false;
 	}
 
+	// The bound DSV describes a view. The depth texture may have transitioned to
+	// DEPTH_READ, shader access, or another state by the time the frame is dumped.
+	if (task->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+		if (!DX12GetResourceCurrentState(task->source, &task->sourceState, &task->stateKnown, nullptr)) {
+			task->binding.descriptor.hasCurrentState = false;
+			task->skipNote = "unknown_depth_resource_state";
+			return false;
+		}
+		task->binding.descriptor.currentState = task->sourceState;
+		task->binding.descriptor.hasCurrentState = task->stateKnown;
+	}
+
 	// Binding snapshots may omit heap metadata for an upload buffer.
 	if (task->needsBarrier && task->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
 		D3D12_HEAP_PROPERTIES heap{};

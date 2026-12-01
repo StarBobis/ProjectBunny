@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <unordered_set>
+#include <array>
 #include <intrin.h>
 
 
@@ -1703,52 +1704,43 @@ void DX12RecordResourceBarrierImmediate(UINT numBarriers, const D3D12_RESOURCE_B
 	if (!barriers || numBarriers == 0)
 		return;
 
+	// Acquire wrapper references outside the batch lock. Most barrier batches
+	// fit on the stack; all references outlive the lock and are released after it.
+	std::array<DX12WrapperResourceRecord, 8> local;
+	std::vector<DX12WrapperResourceRecord> overflow(numBarriers > local.size() ? numBarriers : 0);
+	auto *wrappers = overflow.empty() ? local.data() : overflow.data();
+	for (UINT i = 0; i < numBarriers; ++i) {
+		if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barriers[i].Transition.pResource)
+			wrappers[i] = DX12AcquireWrapperResourceRecord(barriers[i].Transition.pResource);
+	}
+
 	AcquireSRWLockExclusive(&gResourceLock);
 	for (UINT i = 0; i < numBarriers; ++i) {
-		const D3D12_RESOURCE_BARRIER &barrier = barriers[i];
-		if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
-			!barrier.Transition.pResource)
+		const auto &barrier = barriers[i];
+		if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !barrier.Transition.pResource)
 			continue;
-
-		// Fast path: wrapper-cached record (no gResourceByPtr hash map lookup).
-		ResourceRecord *fastRecord =
-			DX12FindWrapperResourceRecord(barrier.Transition.pResource);
-		if (fastRecord) {
-			if (barrier.Transition.Subresource ==
-					D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
-				fastRecord->desc.Dimension ==
-					D3D12_RESOURCE_DIMENSION_BUFFER) {
-				fastRecord->currentState = barrier.Transition.StateAfter;
-				fastRecord->hasCurrentState = true;
-				fastRecord->stateTrackedByBarrier = true;
-			} else {
-				fastRecord->hasCurrentState = false;
-				fastRecord->stateTrackedByBarrier = true;
-			}
-			if (fastRecord->publishedState)
-				fastRecord->publishedState->PublishState(*fastRecord);
-			continue;
+		ResourceRecord *wrapper = wrappers[i].record;
+		ResourceRecord *physical = nullptr;
+		// A capture retains the native texture and may outlive its application
+		// wrapper. Keep the depth resource's native record current as well.
+		if (!wrapper || (wrapper->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+			const size_t *index = FindTrackedResourceIndexLocked(barrier.Transition.pResource);
+			if (index && *index < gResources.size())
+				physical = &gResources[*index];
 		}
-
-		size_t *index = FindTrackedResourceIndexLocked(barrier.Transition.pResource);
-		if (!index || *index >= gResources.size())
-			continue;
-
-		ResourceRecord &record = gResources[*index];
-		if (barrier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
-			record.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-			record.currentState = barrier.Transition.StateAfter;
-			record.hasCurrentState = true;
-			record.stateTrackedByBarrier = true;
-		} else {
-			// DX12 state is resource/subresource state, not descriptor state.
-			// Keep the hot path O(barriers); dump/query code joins descriptors
-			// with ResourceRecord when it needs a current state snapshot.
-			record.hasCurrentState = false;
-			record.stateTrackedByBarrier = true;
-		}
-		if (record.publishedState)
-			record.publishedState->PublishState(record);
+		const auto updateState = [&](ResourceRecord *record) {
+			if (!record)
+				return;
+			record->hasCurrentState = barrier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
+				record->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+			if (record->hasCurrentState)
+				record->currentState = barrier.Transition.StateAfter;
+			record->stateTrackedByBarrier = true;
+			if (record->publishedState)
+				record->publishedState->PublishState(*record);
+		};
+		updateState(wrapper);
+		updateState(physical);
 	}
 	ReleaseSRWLockExclusive(&gResourceLock);
 }
@@ -1775,40 +1767,25 @@ bool DX12GetResourceCurrentState(
 	if (!resource)
 		return false;
 
-	// Fast path: wrapper-cached record (no gResourceLock, mirrors the barrier
-	// recorder's hot path). The wrapper record only carries states observed
-	// from barriers; before the first barrier (or for resources created
-	// before tracking enabled) it has no state, so fall through to the
-	// tracked record which holds the creation initialState.
-	if (ResourceRecord *fastRecord = DX12FindWrapperResourceRecord(resource)) {
-		if (fastRecord->hasCurrentState) {
-			if (stateOut)
-				*stateOut = fastRecord->currentState;
-			if (knownOut)
-				*knownOut = true;
-			if (barrierTrackedOut)
-				*barrierTrackedOut = fastRecord->stateTrackedByBarrier;
-			return true;
-		}
-	}
-
+	auto wrapper = DX12AcquireWrapperResourceRecord(resource);
 	AcquireSRWLockShared(&gResourceLock);
-	size_t *index = FindTrackedResourceIndexLocked(resource);
-	bool found = false;
-	if (index && *index < gResources.size()) {
-		const ResourceRecord &record = gResources[*index];
-		if (record.resource && record.hasCurrentState) {
-			if (stateOut)
-				*stateOut = record.currentState;
-			if (knownOut)
-				*knownOut = true;
-			if (barrierTrackedOut)
-				*barrierTrackedOut = record.stateTrackedByBarrier;
-			found = true;
-		}
+	const ResourceRecord *record = wrapper.record;
+	// A wrapper with no barrier history can use the creation record. After a
+	// partial transition the whole-resource state is unknown, including when
+	// the creation record still contains the old initial state.
+	if (!record || (!record->hasCurrentState && !record->stateTrackedByBarrier)) {
+		const size_t *index = FindTrackedResourceIndexLocked(resource);
+		record = index && *index < gResources.size() ? &gResources[*index] : nullptr;
 	}
+	const bool known = record && record->resource && record->hasCurrentState;
+	if (known && stateOut)
+		*stateOut = record->currentState;
+	if (knownOut)
+		*knownOut = known;
+	if (barrierTrackedOut && record)
+		*barrierTrackedOut = record->stateTrackedByBarrier;
 	ReleaseSRWLockShared(&gResourceLock);
-	return found;
+	return known;
 }
 
 bool DX12GetRootSignatureSummary(

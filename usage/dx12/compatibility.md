@@ -26,7 +26,8 @@
 | `locked` | 支持只读全局标量，声明和持久化规则见[表达式](./expressions) |
 | clear | 可清除命名的可写计算缓冲区，见[命令列表](./command-lists) |
 | store | 绘制和派发命令列表可从命名上传缓冲区或游戏绑定的 `vs-cbN`、`cs-cbN` 上传缓冲区读取 float32 到标量，见[命令列表](./command-lists#从缓冲区读取标量) |
-| dump、analyse_options | 无同等通用命令，抓取用 F8/F9 |
+| analyse_options | F8 捕获支持按绑定选取资源和 `persist`，见[帧分析](./frame-analysis#按调用选择导出资源) |
+| 通用 dump 命令 | 可用 F8/F9 抓取资源与着色器 |
 | Preset 标量覆盖、激活条件、逐帧触发与排除 | 支持命名空间、命令去重、线性和余弦过渡，见[命令列表](./command-lists#用-preset-按帧覆盖变量) |
 | 输入暂停模式、DX11 全局 Device/Rendering/Logging | 不按 DX11 语义执行 |
 | 显式实例绘制 | 替换绘制支持 `drawinstanced` 和 `drawindexedinstanced`。独立 Present 图形元素支持前者 |
