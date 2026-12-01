@@ -137,7 +137,11 @@ array = 1024
 
 游戏通过根地址绑定 UAV 时，独立 CS 可以用同号的 `RWByteAddressBuffer` 或 `RWStructuredBuffer<T>` 读写从该地址起的完整元素。例如，游戏的 `u4` 指向 48 字节缓冲区的第 16 字节，`RWStructuredBuffer<uint3>` 的两个元素分别从第 16、28 字节开始。此时起点无法用 12 字节的整数倍表示，代理会在每次执行时复制这两个元素，派发后写回原位置；前 16 字节和末尾 8 字节保留。需要复制时，代理须在当前录制中观察到该缓冲区进入 UAV 状态，否则独立派发跳过。如果起点满足描述符对齐要求，则直接读写原缓冲区。[D3D12 根描述符支持的类型](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-descriptors-directly-in-the-root-signature)
 
-游戏资源需处于允许 UAV 访问的状态。静态输出以录制时的视图为准，易变输出在每次提交时核对。同一缓冲区在录制时同时作为输入和输出，或同时绑定到两个输出时，独立派发跳过。易变输出在提交前才变成空槽、视图类型不兼容或与输入冲突时，该槽丢弃写入。后续提交恢复有效绑定后可继续写入。`AppendStructuredBuffer`、`ConsumeStructuredBuffer` 和需要 UAV 计数器的着色器仍待接入。
+游戏资源需处于允许 UAV 访问的状态。静态输出以录制时的视图为准，易变输出在每次提交时核对。同一缓冲区在录制时同时作为输入和输出，或同时绑定到两个输出时，独立派发跳过。普通易变输出在提交前才变成空槽、视图类型不兼容或与输入冲突时，该槽丢弃写入。后续提交恢复有效绑定后可继续写入。
+
+如果游戏的描述符表 UAV 带有计数器，可以省略对应的 `cs-uN`，在独立 CS 中使用 `AppendStructuredBuffer<T>`、`ConsumeStructuredBuffer<T>` 或 `RWStructuredBuffer<T>` 的 `IncrementCounter()`、`DecrementCounter()`。Mod 沿用游戏当前的计数值。例如游戏已向 `u3` 追加一个元素，独立 CS 的下一次 `Append` 会写第二个元素，随后游戏可以接着写第三个。数据和计数器都需要允许 UAV 访问。多个槽可使用同一计数器缓冲区内的不同计数位置。[D3D12 UAV 计数器](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters)
+
+计数器着色器需要游戏描述符表提供有效的计数器。静态槽缺少计数器、改用根地址、显式赋普通 Mod 资源或 `null` 时，独立派发跳过。对于易变槽，游戏可在关闭命令列表后设置计数器。代理在每次提交时核对，计数器缺失或与其他绑定冲突时整次独立派发跳过，恢复有效绑定后，同一条命令列表即可继续执行。这种情况下，`compute_dispatch_succeeded` 表示录制成功，最终是否执行取决于提交时的槽。
 
 如果 `TextureOverride` 通过 `this = Resource名称` 在游戏写入描述符时替换了纹理，独立 CS 会读取该描述符实际指向的替换图。F10 后，旧描述符及其副本仍指向旧图。游戏重新写入槽后，后续录制或易变槽的下一次提交才能读到新图。若替换图无法提供游戏请求的数组切片，则保留原游戏视图。
 

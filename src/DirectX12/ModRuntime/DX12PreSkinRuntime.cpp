@@ -1,7 +1,7 @@
 // DX12PreSkinRuntime.cpp: pre-skinning state, descriptor patches, caches, retirement and output resize tracking.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
-#include "DX12ImmutableUploadAllocator.h"
+#include "DX12UploadPageAllocator.h"
 #include "DX12NativePaletteUploads.h"
 #include <bitset>
 #include <cstring>
@@ -20,7 +20,7 @@ static std::atomic<bool> gNativePaletteEnabled{false};
 static std::mutex gNativePaletteLock;
 static std::unordered_map<ID3D12Resource *, NativePaletteTag> gNativePaletteTags;
 static std::unordered_map<ID3D12GraphicsCommandList *, DX12NativePaletteUploads> gNativePaletteLists;
-static DX12ImmutableUploadAllocator gNativePaletteStorage;
+static DX12UploadPageAllocator gNativePaletteStorage;
 
 struct NativeDrawPalette
 {
@@ -2605,7 +2605,7 @@ static UINT gPreSkinCbvPatchPoolIncrement = 0;
 static UINT gPreSkinCbvPatchPoolUsed = 0;
 // The mod lock serializes allocation. Pages are append-only, not a frame ring:
 // FG may keep an earlier command list alive while later constants are patched.
-static DX12ImmutableUploadAllocator gPreSkinCbvPatchUploads;
+static DX12UploadPageAllocator gPreSkinCbvPatchUploads;
 
 // Caller holds the mod lock (every caller of the patch cache does).
 static D3D12_CPU_DESCRIPTOR_HANDLE AcquirePreSkinCbvPatchDescriptor(

@@ -88,6 +88,7 @@ static void CopyRecordValueForSlot(DescriptorRecord *dest, const DescriptorRecor
 	// COM references.
 	dest->ownsResource = false;
 	dest->counterResource = src.counterResource;
+	dest->counterResourceGeneration = src.counterResourceGeneration;
 	dest->ownsCounterResource = false;
 	dest->resourceDesc = src.resourceDesc;
 	dest->hasResourceDesc = src.hasResourceDesc;

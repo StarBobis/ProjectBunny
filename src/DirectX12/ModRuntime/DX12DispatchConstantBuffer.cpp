@@ -1,5 +1,5 @@
 #include "DX12DispatchConstantBuffer.h"
-#include "DX12ImmutableUploadAllocator.h"
+#include "DX12UploadPageAllocator.h"
 #include <algorithm>
 #include <cstring>
 
@@ -54,7 +54,7 @@ constexpr UINT maxArgumentBytes = sizeof(InlineWords) + dispatchBytes;
 ComPtr<ID3D12RootSignature> cachedRoot;
 UINT64 cachedRootMask = 0;
 ComPtr<ID3D12CommandSignature> cachedSignature;
-DX12ImmutableUploadAllocator argumentUploads;
+DX12UploadPageAllocator argumentUploads;
 
 D3D12_RESOURCE_BARRIER BufferTransition(ID3D12Resource *resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
 {

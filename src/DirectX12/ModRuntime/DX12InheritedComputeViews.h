@@ -7,6 +7,7 @@ struct DX12ComputeViewLayout {
 	DXGI_FORMAT nullFormat = DXGI_FORMAT_UNKNOWN;
 	UINT stride = 0;
 	UINT sampleCount = 0;
+	bool requiresCounter = false;
 	D3D12_SHADER_RESOURCE_VIEW_DESC NullView() const;
 	D3D12_UNORDERED_ACCESS_VIEW_DESC NullUav() const;
 	bool Matches(D3D12_SRV_DIMENSION viewDimension, DXGI_FORMAT format, UINT structureStride, bool raw) const;
@@ -19,6 +20,8 @@ struct DX12InheritedComputeView {
 	bool volatileDescriptor = false;
 	DX12ComputeViewLayout layout{};
 	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	Microsoft::WRL::ComPtr<ID3D12Resource> counter;
+	D3D12_GPU_VIRTUAL_ADDRESS counterAddress = 0;
 	UINT64 version = UINT64_MAX;
 };
 
@@ -55,6 +58,10 @@ bool DX12AllocateInheritedComputeTable(ID3D12Device *device, UINT count, D3D12_C
 void DX12ClearInheritedComputePage();
 bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &binding, const DX12ComputeResourceSet &writes, bool recording);
 void DX12AddInheritedRead(DX12ComputeResourceSet &reads, const DX12InheritedComputeView &view);
+class DX12CounterDispatch;
 bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Device *device,
 	std::vector<DX12InheritedComputeView> inputs, std::vector<DX12InheritedComputeView> outputs,
-	DX12ComputeViewAccess fixed, std::vector<D3D12_RESOURCE_BARRIER> &ordering);
+	DX12ComputeViewAccess fixed, std::vector<D3D12_RESOURCE_BARRIER> &ordering, const std::array<UINT, 3> &groups,
+	std::shared_ptr<DX12CounterDispatch> &conditional);
+void DX12IssueCustomDispatch(ID3D12GraphicsCommandList *list, const std::array<UINT, 3> &groups,
+	const std::shared_ptr<DX12CounterDispatch> &conditional);

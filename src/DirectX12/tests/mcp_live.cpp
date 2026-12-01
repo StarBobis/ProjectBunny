@@ -379,10 +379,10 @@ int main()
 	device->CreateUnorderedAccessView(vertices.Get(), nullptr, &typedOutput, volatileOutput);
 	device->CreateUnorderedAccessView(vertices.Get(), nullptr, &rawOutput, staticOutput);
 	auto counter = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 4096);
+		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT + 4);
 	auto structuredOutput = typedOutput;
 	structuredOutput.Format = DXGI_FORMAT_UNKNOWN;
-	structuredOutput.Buffer = {2, 2, 8};
+	structuredOutput.Buffer = {2, 2, 8, D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT};
 	device->CreateUnorderedAccessView(vertices.Get(), counter.Get(), &structuredOutput, {staticOutput.ptr + srvStride});
 	bool resetOutput = false;
 	device->CreateShaderResourceView(constants.Get(), &typed, typedCpu);
@@ -487,6 +487,8 @@ int main()
 		Require(upload->Map(0, &noRead, &mapped), "map upload");
 		memcpy(mapped, triangle, sizeof(triangle));
 		memset(static_cast<char *>(mapped) + 48, 0, 48);
+		const UINT counterSeed = 1;
+		memcpy(static_cast<char *>(mapped) + 96, &counterSeed, sizeof(counterSeed));
 		for (unsigned y = 0; y < 8; ++y)
 			for (unsigned x = 0; x < 16; ++x) {
 				auto *pixel = static_cast<unsigned char *>(mapped) + 512 + y * 256 + x * 4;
@@ -495,9 +497,12 @@ int main()
 			}
 		upload->Unmap(0, &written);
 		const bool lateOutput = Requested(L"late-game-uav"), nullOutput = Requested(L"null-game-uav");
-		if (resetOutput)
+		const bool counterMode = Requested(L"counter-game-uav");
+		if (counterMode)
+			device->CreateUnorderedAccessView(vertices.Get(), counter.Get(), &structuredOutput, volatileOutput);
+		else if (resetOutput)
 			device->CreateUnorderedAccessView(vertices.Get(), nullptr, &typedOutput, volatileOutput);
-		resetOutput = lateOutput || nullOutput;
+		resetOutput = lateOutput || nullOutput || counterMode;
 		const bool lateSrv = Requested(L"late-game-srv"), wrongSrv = Requested(L"wrong-game-srv");
 		const bool rewrite = Requested(L"rewrite-game-texture");
 		if (rewrite || refreshGameTexture)
@@ -525,6 +530,10 @@ int main()
 		Transition(list.Get(), source.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 		list->CopyBufferRegion(vertices.Get(), 0, upload.Get(), 48, sizeof(triangle));
 		Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		Transition(list.Get(), counter.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+		list->CopyBufferRegion(counter.Get(), 0, upload.Get(), 48, 4);
+		list->CopyBufferRegion(counter.Get(), D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT, upload.Get(), 96, 4);
+		Transition(list.Get(), counter.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 		D3D12_TEXTURE_COPY_LOCATION texSrc{}, texDst{};
 		texSrc.pResource = upload.Get();
 		texSrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -607,7 +616,11 @@ int main()
 		Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		Require(list->Close(), "close command list");
-		if (lateOutput) {
+		if (counterMode && (lateOutput || nullOutput)) {
+			auto view = structuredOutput;
+			view.Buffer.CounterOffsetInBytes = 0;
+			device->CreateUnorderedAccessView(vertices.Get(), nullOutput ? nullptr : counter.Get(), &view, volatileOutput);
+		} else if (lateOutput) {
 			auto shifted = typedOutput;
 			shifted.Buffer.FirstElement = 7;
 			device->CreateUnorderedAccessView(vertices.Get(), nullptr, &shifted, volatileOutput);

@@ -1,7 +1,36 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12InheritedComputeViews.h"
-#include "DX12ImmutableUploadAllocator.h"
+#include "DX12UploadPageAllocator.h"
 #include <wrl/implements.h>
+
+// A counter intrinsic must never execute with a data-only or null descriptor.
+// For volatile counter slots the submission-time decision lives beside the
+// dispatch arguments. Each recording has its own range through allocator reset.
+class DX12CounterDispatch {
+public:
+	Microsoft::WRL::ComPtr<ID3D12Resource> arguments;
+	Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
+	UINT64 offset = 0;
+	UINT *count = nullptr;
+	bool enabled = false;
+
+	DX12CounterDispatch() = default;
+	DX12CounterDispatch(const DX12CounterDispatch &) = delete;
+	DX12CounterDispatch &operator=(const DX12CounterDispatch &) = delete;
+	~DX12CounterDispatch() {
+		if (count) {
+			const SIZE_T start = static_cast<SIZE_T>(offset) + sizeof(D3D12_DISPATCH_ARGUMENTS);
+			const D3D12_RANGE written{start, start + sizeof(UINT)};
+			arguments->Unmap(0, &written);
+		}
+	}
+	void SetEnabled(bool next) {
+		if (enabled != next) {
+			*count = next ? 1u : 0u;
+			enabled = next;
+		}
+	}
+};
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -10,12 +39,16 @@ constexpr UINT pageSize = 4096;
 ComPtr<ID3D12DescriptorHeap> page;
 ID3D12Device *pageDevice = nullptr;
 UINT used = 0;
-DX12ImmutableUploadAllocator inlineUploads;
+DX12UploadPageAllocator inlineUploads;
+DX12UploadPageAllocator counterArguments;
+ComPtr<ID3D12CommandSignature> counterSignature;
+ID3D12Device *counterDevice = nullptr;
 
 struct Dispatch {
 	std::vector<DX12InheritedComputeView> views;
 	std::vector<DX12InheritedComputeView> outputs;
 	DX12ComputeViewAccess fixed;
+	std::shared_ptr<DX12CounterDispatch> conditional;
 };
 struct Recording : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
 	ComPtr<ID3D12Device> device;
@@ -24,6 +57,35 @@ struct Recording : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlag
 std::mutex recordingsLock;
 std::unordered_map<ID3D12CommandList *, ComPtr<Recording>> recordings;
 std::atomic<size_t> recordingCount{0};
+
+// Called under recordingsLock. A second Map keeps this range CPU-accessible
+// after the page allocator advances or F10 releases the current page.
+std::shared_ptr<DX12CounterDispatch> MakeCounterDispatch(ID3D12Device *device, const std::array<UINT, 3> &groups, bool enabled)
+{
+	if (counterDevice != device || !counterSignature) {
+		const D3D12_INDIRECT_ARGUMENT_DESC dispatch{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+		const D3D12_COMMAND_SIGNATURE_DESC desc{sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &dispatch};
+		ComPtr<ID3D12CommandSignature> signature;
+		if (FAILED(device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&signature))))
+			return {};
+		counterSignature = std::move(signature);
+		counterDevice = device;
+	}
+	auto command = std::make_shared<DX12CounterDispatch>();
+	const UINT words[]{groups[0], groups[1], groups[2], enabled ? 1u : 0u};
+	D3D12_GPU_VIRTUAL_ADDRESS address = 0;
+	if (!counterArguments.Allocate(device, words, sizeof(words), &command->arguments, &address, sizeof(UINT)))
+		return {};
+	command->offset = address - command->arguments->GetGPUVirtualAddress();
+	void *mapped = nullptr;
+	const D3D12_RANGE noRead{};
+	if (FAILED(command->arguments->Map(0, &noRead, &mapped)))
+		return {};
+	command->count = reinterpret_cast<UINT *>(static_cast<BYTE *>(mapped) + command->offset + sizeof(D3D12_DISPATCH_ARGUMENTS));
+	command->enabled = enabled;
+	command->signature = counterSignature;
+	return command;
+}
 
 bool ReadView(D3D12_CPU_DESCRIPTOR_HANDLE source, D3D12_CONSTANT_BUFFER_VIEW_DESC &view)
 {
@@ -197,8 +259,6 @@ bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &bindi
 	return true;
 }
 
-// Only ordinary RW declarations reach this path. They cannot access a hidden
-// counter, so their private descriptor needs only the data resource.
 static bool WriteInheritedUav(ID3D12Device *device, DX12InheritedComputeView &binding, const DX12ComputeViewAccess &access, bool recording)
 {
 	using Shadow = DX12DescriptorHeapShadowUtils;
@@ -209,22 +269,25 @@ static bool WriteInheritedUav(ID3D12Device *device, DX12InheritedComputeView &bi
 			const auto null = binding.layout.NullUav();
 			device->CreateUnorderedAccessView(nullptr, nullptr, &null, binding.destination);
 			binding.resource.Reset();
+			binding.counter.Reset();
+			binding.counterAddress = 0;
 			binding.version = 0;
 		}
 		return true;
 	};
-	const auto conflicts = [&](ID3D12Resource *resource) {
-		return access.reads.Contains(resource) || access.writes.Contains(resource);
+	const auto conflicts = [&](ID3D12Resource *resource, D3D12_GPU_VIRTUAL_ADDRESS counter) {
+		return access.reads.Contains(resource) || access.writes.Contains(resource) ||
+			access.reads.Overlaps(counter, sizeof(UINT)) || access.writes.Overlaps(counter, sizeof(UINT));
 	};
 	if (binding.rootAddress)
-		return !conflicts(binding.resource.Get());
+		return !conflicts(binding.resource.Get(), 0);
 	Shadow::ResolvedHeapSlot slot;
 	DescriptorHeapRecord::StateLocks::SlotIdentity identity;
 	if (!DX12StageGates::CompleteLogical() || !Shadow::ResolveHeapSlotFast(binding.source.ptr, heapType, &slot) ||
 		!slot.heap->stateLocks || !slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &identity) || !identity.valueId)
 		return clear();
 	if (binding.version == identity.version)
-		return !conflicts(binding.resource.Get()) || (!recording && clear());
+		return !conflicts(binding.resource.Get(), binding.counterAddress) || (!recording && clear());
 	DescriptorRecord record;
 	if (!Shadow::ReadDescriptorFromSlot(binding.source.ptr, heapType, &record) || record.valueId != identity.valueId ||
 		record.kindId != DescriptorKind::UAV_ID)
@@ -235,8 +298,6 @@ static bool WriteInheritedUav(ID3D12Device *device, DX12InheritedComputeView &bi
 		resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.viewResourceGeneration));
 		if (!resource)
 			return clear();
-		if (conflicts(resource.Get()))
-			return !recording && clear();
 		if (!record.hasDesc) {
 			const auto desc = resource->GetDesc();
 			view.ViewDimension = static_cast<D3D12_UAV_DIMENSION>(DefaultSrvDimension(desc));
@@ -247,12 +308,37 @@ static bool WriteInheritedUav(ID3D12Device *device, DX12InheritedComputeView &bi
 	if (!binding.layout.Matches(static_cast<D3D12_SRV_DIMENSION>(view.ViewDimension), view.Format,
 		buffer ? view.Buffer.StructureByteStride : 0, buffer && (view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW)))
 		return clear();
-	if (buffer)
+	ComPtr<ID3D12Resource> counter;
+	D3D12_GPU_VIRTUAL_ADDRESS counterAddress = 0;
+	if (binding.layout.requiresCounter) {
+		if (!buffer || !resource || !record.hasDesc || !view.Buffer.StructureByteStride)
+			return clear();
+		counter.Attach(DX12AcquireTrackedViewResource(record.counterResource, record.counterResourceGeneration));
+		if (!counter)
+			return clear();
+		const auto offset = view.Buffer.CounterOffsetInBytes;
+		const auto width = counter->GetDesc().Width;
+		if (offset % D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT || offset > width || width - offset < sizeof(UINT))
+			return clear();
+		counterAddress = counter->GetGPUVirtualAddress() + offset;
+	} else if (buffer) {
 		view.Buffer.CounterOffsetInBytes = 0;
-	device->CreateUnorderedAccessView(resource.Get(), nullptr, record.hasDesc ? &view : nullptr, binding.destination);
+	}
+	if (conflicts(resource.Get(), counterAddress))
+		return !recording && clear();
+	device->CreateUnorderedAccessView(resource.Get(), counter.Get(), record.hasDesc ? &view : nullptr, binding.destination);
 	binding.resource = std::move(resource);
+	binding.counter = std::move(counter);
+	binding.counterAddress = counterAddress;
 	binding.version = identity.version;
 	return true;
+}
+
+static void AddInheritedWrite(DX12ComputeResourceSet &writes, const DX12InheritedComputeView &view)
+{
+	writes.Add(view.resource.Get());
+	if (view.counterAddress)
+		writes.buffers.push_back({view.counterAddress, sizeof(UINT)});
 }
 
 static bool WriteInheritedUavs(ID3D12Device *device, std::vector<DX12InheritedComputeView> &outputs,
@@ -266,9 +352,9 @@ static bool WriteInheritedUavs(ID3D12Device *device, std::vector<DX12InheritedCo
 	for (auto &output : outputs) {
 		if (!WriteInheritedUav(device, output, access, recording))
 			return false;
-		access.writes.Add(output.resource.Get());
+		AddInheritedWrite(access.writes, output);
 		if (recording && !output.volatileDescriptor)
-			fixed.writes.Add(output.resource.Get());
+			AddInheritedWrite(fixed.writes, output);
 	}
 	return true;
 }
@@ -423,11 +509,21 @@ void DX12ClearInheritedComputePage()
 	page.Reset();
 	pageDevice = nullptr;
 	used = 0;
+	std::lock_guard lock(recordingsLock);
+	counterArguments.Reset();
+	counterSignature.Reset();
+	counterDevice = nullptr;
+}
+
+static bool CountersReady(const std::vector<DX12InheritedComputeView> &outputs)
+{
+	return std::ranges::all_of(outputs, [](const auto &view) { return !view.layout.requiresCounter || view.counter; });
 }
 
 bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Device *device,
 	std::vector<DX12InheritedComputeView> inputs, std::vector<DX12InheritedComputeView> outputs,
-	DX12ComputeViewAccess fixed, std::vector<D3D12_RESOURCE_BARRIER> &ordering)
+	DX12ComputeViewAccess fixed, std::vector<D3D12_RESOURCE_BARRIER> &ordering, const std::array<UINT, 3> &groups,
+	std::shared_ptr<DX12CounterDispatch> &conditional)
 {
 	if (!WriteInheritedUavs(device, outputs, inputs, fixed, true))
 		return false;
@@ -438,19 +534,29 @@ bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Devi
 	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
 	if (volatileOutput)
 		ordering.push_back(barrier);
-	for (const auto &output : outputs) {
-		if (!output.volatileDescriptor && output.resource) {
-			DX12RetainRecordedPipelineObject(list, DX12CommandListRuntime::GetStatePtrFast(list), output.resource.Get());
-			if (!volatileOutput) {
-				barrier.UAV.pResource = output.resource.Get();
-				ordering.push_back(barrier);
-			}
+	const auto retainOutput = [&](ID3D12Resource *resource) {
+		DX12RetainRecordedPipelineObject(list, DX12CommandListRuntime::GetStatePtrFast(list), resource);
+		if (!volatileOutput) {
+			barrier.UAV.pResource = resource;
+			ordering.push_back(barrier);
 		}
+	};
+	for (const auto &output : outputs) {
+		if (output.volatileDescriptor || !output.resource)
+			continue;
+		retainOutput(output.resource.Get());
+		if (output.counter && output.counter != output.resource)
+			retainOutput(output.counter.Get());
 	}
 	std::erase_if(outputs, [](const auto &output) { return !output.volatileDescriptor; });
 	if (inputs.empty() && outputs.empty())
 		return true;
 	std::lock_guard lock(recordingsLock);
+	if (std::ranges::any_of(outputs, [](const auto &view) { return view.layout.requiresCounter; })) {
+		conditional = MakeCounterDispatch(device, groups, CountersReady(outputs));
+		if (!conditional)
+			return false;
+	}
 	auto &recording = recordings[list];
 	if (!recording) {
 		recording = Microsoft::WRL::Make<Recording>();
@@ -461,9 +567,19 @@ bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Devi
 		recording->device = device;
 		DX12RetainRecordedPipelineObject(list, DX12CommandListRuntime::GetStatePtrFast(list), recording.Get());
 	}
-	recording->dispatches.push_back({std::move(inputs), std::move(outputs), std::move(fixed)});
+	recording->dispatches.push_back({std::move(inputs), std::move(outputs), std::move(fixed), conditional});
 	recordingCount.store(recordings.size(), std::memory_order_release);
 	return true;
+}
+
+void DX12IssueCustomDispatch(ID3D12GraphicsCommandList *list, const std::array<UINT, 3> &groups,
+	const std::shared_ptr<DX12CounterDispatch> &conditional)
+{
+	if (conditional)
+		list->ExecuteIndirect(conditional->signature.Get(), 1, conditional->arguments.Get(), conditional->offset,
+			conditional->arguments.Get(), conditional->offset + sizeof(D3D12_DISPATCH_ARGUMENTS));
+	else
+		list->Dispatch(groups[0], groups[1], groups[2]);
 }
 
 void DX12ForgetLiveComputeViews(ID3D12CommandList *list)
@@ -504,6 +620,8 @@ void DX12RefreshLiveComputeViews(UINT count, ID3D12CommandList *const *lists)
 				binding.view = next;
 			}
 			WriteInheritedUavs(it->second->device.Get(), dispatch.outputs, dispatch.views, dispatch.fixed, false);
+			if (dispatch.conditional)
+				dispatch.conditional->SetEnabled(CountersReady(dispatch.outputs));
 		}
 	}
 }

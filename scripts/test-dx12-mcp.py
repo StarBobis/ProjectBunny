@@ -696,6 +696,26 @@ def run(client, target, work):
     structured_output = ("RWStructuredBuffer<uint2> dst:register(u3);[numthreads(1,1,1)] void main()"
                          "{uint n,s;dst.GetDimensions(n,s);dst[1]=uint2(n,s);}")
     write_game_uav(structured_output, "", 6, [2, 8])
+    append = ("AppendStructuredBuffer<uint2> dst:register(u3);[numthreads(1,1,1)] void main()"
+              "{dst.Append(uint2(69,70));}")
+    write_game_uav(append, "", 6, [69, 70])
+    decrement = ("RWStructuredBuffer<uint2> dst:register(u3);[numthreads(1,1,1)] void main()"
+                 "{uint i=dst.DecrementCounter();dst[i]=uint2(71,72);}")
+    write_game_uav(decrement, "", 4, [71, 72])
+    write_game_uav(append, "cs-u3=null", 0, [])
+    write_game_uav(append.replace("register(u3)", "register(u4)"), "", 0, [])
+    (work / "counter-game-uav").touch()
+    live_append = append.replace("register(u3)", "register(u1)")
+    write_game_uav(live_append, "", 6, [69, 70])
+    (work / "late-game-uav").touch()
+    write_game_uav(live_append, "", 4, [69, 70])
+    check_uncaptured_uav(bytes(16) + struct.pack("<2I", 69, 70) + bytes(24))
+    (work / "late-game-uav").unlink()
+    (work / "null-game-uav").touch()
+    write_game_uav(live_append, "", 0, [])
+    check_uncaptured_uav(bytes(48))
+    (work / "null-game-uav").unlink()
+    (work / "counter-game-uav").unlink()
     root_raw = ("RWByteAddressBuffer dst:register(u4);[numthreads(1,1,1)] void main()"
                 "{uint n;dst.GetDimensions(n);dst.Store2(4,uint2(n,68));}")
     write_game_uav(root_raw, "", 5, [32, 68])

@@ -5,7 +5,7 @@
 #include "DX12InheritedComputeViews.h"
 #include "DX12CustomShaderCompile.h"
 #include "DX12DirectDrawSrv.h"
-#include "DX12ImmutableUploadAllocator.h"
+#include "DX12UploadPageAllocator.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
 
 std::mutex gDX12ComputeBindingMutex;
@@ -71,7 +71,7 @@ std::mutex programLock;
 UINT64 programGeneration = 0;
 std::map<std::pair<ID3D12Device *, std::wstring>, std::shared_ptr<const ComputeProgram>> programs;
 std::mutex uploadLock;
-DX12ImmutableUploadAllocator uploads;
+DX12UploadPageAllocator uploads;
 
 // Reflection marks whole used variables. Offsets include HLSL packing holes.
 UINT64 UsedInlineWords(ID3D12ShaderReflectionConstantBuffer *block, UINT variables)
@@ -140,17 +140,19 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 			binding.Dimension == D3D_SRV_DIMENSION_TEXTURE2D || binding.Dimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY ||
 			binding.Dimension == D3D_SRV_DIMENSION_TEXTURE3D;
 		const bool raw = binding.Type == D3D_SIT_BYTEADDRESS || binding.Type == D3D_SIT_UAV_RWBYTEADDRESS;
+		const bool counter = binding.Type == D3D_SIT_UAV_APPEND_STRUCTURED || binding.Type == D3D_SIT_UAV_CONSUME_STRUCTURED ||
+			binding.Type == D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER;
 		const bool srv = (binding.Type == D3D_SIT_TEXTURE && binding.Dimension >= D3D_SRV_DIMENSION_BUFFER &&
 			binding.Dimension <= D3D_SRV_DIMENSION_TEXTURECUBEARRAY) || (buffer && (binding.Type == D3D_SIT_BYTEADDRESS || binding.Type == D3D_SIT_STRUCTURED));
 		const bool uav = ((buffer || texture) && binding.Type == D3D_SIT_UAV_RWTYPED) ||
-			(buffer && (binding.Type == D3D_SIT_UAV_RWSTRUCTURED || binding.Type == D3D_SIT_UAV_RWBYTEADDRESS));
+			(buffer && (counter || binding.Type == D3D_SIT_UAV_RWSTRUCTURED || binding.Type == D3D_SIT_UAV_RWBYTEADDRESS));
 		const bool cbv = binding.Type == D3D_SIT_CBUFFER;
 		if (!cbv && !srv && !uav)
 			return {};
 		const auto type = cbv ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
 			srv ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 		ranges.push_back({type, binding.BindCount, binding.BindPoint, 0, static_cast<UINT>(program->bindings.size())});
-		const bool structured = binding.Type == D3D_SIT_STRUCTURED ||
+		const bool structured = counter || binding.Type == D3D_SIT_STRUCTURED ||
 			binding.Type == D3D_SIT_UAV_RWSTRUCTURED;
 		UINT constantWindow = 0;
 		UINT64 usedInlineWords = ~UINT64{0};
@@ -167,6 +169,7 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 		}
 		DX12ComputeViewLayout layout{};
 		if (srv || uav) {
+			layout.requiresCounter = counter;
 			layout.dimension = static_cast<D3D12_SRV_DIMENSION>(binding.Dimension);
 			layout.nullFormat = raw ? DXGI_FORMAT_R32_TYPELESS : structured ? DXGI_FORMAT_UNKNOWN :
 				binding.ReturnType == D3D_RETURN_TYPE_UINT ? DXGI_FORMAT_R32_UINT :
@@ -1372,7 +1375,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 			if (!gameViews.Resolve(device, *state, binding.type, binding.slot, binding.usedInlineWords, game, slot.resource))
 				return false;
 			if (game.rootAddress) {
-				if (!buffers.PrepareGameRoot(list, game, binding, slot))
+				if (binding.layout.requiresCounter || !buffers.PrepareGameRoot(list, game, binding, slot))
 					return false;
 				game.view = slot.cbv;
 			}
@@ -1380,6 +1383,9 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 			continue;
 		}
 		const auto &reference = named->second;
+		// Named Mod resources currently expose data-only UAVs.
+		if (binding.layout.requiresCounter)
+			return false;
 		if (binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV && !_wcsicmp(reference.name.c_str(), L"null"))
 			continue;
 		const bool bound = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ? buffers.Prepare(reference.name, slot) :
@@ -1502,7 +1508,8 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 				use.readState |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	}
 	std::vector<D3D12_RESOURCE_BARRIER> before;
-	if (!DX12RecordInheritedComputeViews(list, device, std::move(liveViews), std::move(outputs), std::move(fixed), before))
+	std::shared_ptr<DX12CounterDispatch> conditional;
+	if (!DX12RecordInheritedComputeViews(list, device, std::move(liveViews), std::move(outputs), std::move(fixed), before, groups, conditional))
 		return false;
 	auto after = before;
 	buffers.RecordCopies(list);
@@ -1523,7 +1530,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		DX12Mcp::Record(DX12Mcp::Operation::Dispatch, list, nullptr, nullptr, 0, 0, 0,
 			groups[0], groups[1], groups[2]);
 	}
-	list->Dispatch(groups[0], groups[1], groups[2]);
+	DX12IssueCustomDispatch(list, groups, conditional);
 	if (!after.empty())
 		list->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
 	buffers.WriteBackOutputs(list);

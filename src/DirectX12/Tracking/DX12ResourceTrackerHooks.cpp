@@ -370,6 +370,8 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedUnorderedAccessView(
 	SetDescriptorKind(&record, DescriptorKind::UAV_ID);
 	record.cpuHandle = destDescriptor.ptr;
 	record.counterResource = counterResource;
+	if (counterResource)
+		record.counterResourceGeneration = DX12TrackedBufferGeneration(counterResource);
 	CaptureDescriptorResourcePointer(&record, resource);
 	if (desc) {
 		record.uav = *desc;

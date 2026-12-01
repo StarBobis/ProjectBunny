@@ -7,7 +7,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"
-#include "ModRuntime/DX12ImmutableUploadAllocator.h"
+#include "ModRuntime/DX12UploadPageAllocator.h"
 #include "Presentation/DX12SwapChainQueues.h"
 #include "Runtime/DX12GpuTimeline.h"
 #include "Runtime/DX12Mcp.h"
@@ -5562,6 +5562,7 @@ void TestRecordedInlineConstants(ID3D12Device *device, ID3D12Device *wrapped, co
 }
 
 #include "inherited_compute_uavs.inc"
+#include "inherited_compute_counters.inc"
 
 void TestCustomComputeCommands(ID3D12Device *device)
 {
@@ -5999,6 +6000,12 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	const auto uavCaller = compile("RWBuffer<uint> dst:register(u2);RWByteAddressBuffer root:register(u6);"
 		"[numthreads(1,1,1)] void main(){dst[1]=2*dst[0]+1;root.Store(12,root.Load(0)+1);}");
 	TestInheritedUavArray(device, wrapped.Get(), path, uavShader, uavCaller.Get());
+	writeShader(uavShader, "AppendStructuredBuffer<uint> a:register(u2);ConsumeStructuredBuffer<uint> b:register(u3);"
+		"RWStructuredBuffer<uint> c:register(u4);[numthreads(1,1,1)] void main(){uint v=b.Consume();"
+		"uint i=c.IncrementCounter();c[i]=v;a.Append(100+v);}");
+	const auto counterCaller = compile("AppendStructuredBuffer<uint> a:register(u2);RWStructuredBuffer<uint> c:register(u4);"
+		"[numthreads(1,1,1)] void main(){a.Append(777);c[2]=c.DecrementCounter();}");
+	TestInheritedCounters(device, wrapped.Get(), path, uavShader, counterCaller.Get());
 	std::filesystem::remove(uavShader);
 	const auto inlineCaller = compile("cbuffer A:register(b2){float4 a;};cbuffer B:register(b3){float4 b;};"
 		"cbuffer C:register(b9){float c;};RWStructuredBuffer<float4> dst:register(u0);"
@@ -6469,7 +6476,7 @@ void TestRecordedClothFixture(ID3D12Device *device, const std::filesystem::path 
 void TestImmutableUploadAllocator(ID3D12Device *device)
 {
 	std::array<unsigned char, 80> vertices{};
-	DX12ImmutableUploadAllocator uploads;
+	DX12UploadPageAllocator uploads;
 	ComPtr<ID3D12Resource> first, second;
 	D3D12_GPU_VIRTUAL_ADDRESS firstAddress = 0, secondAddress = 0;
 	Require(uploads.Allocate(device, vertices.data(), 80, first.GetAddressOf(), &firstAddress, 40, 128 * 1024) &&

@@ -74,6 +74,7 @@ struct DescriptorRecord : public DX12DescriptorViewPayload
 	ID3D12Resource *resource = nullptr;
 	bool ownsResource = false;
 	ID3D12Resource *counterResource = nullptr;
+	UINT64 counterResourceGeneration = 0;
 	bool ownsCounterResource = false;
 	D3D12_RESOURCE_DESC resourceDesc = {};
 	bool hasResourceDesc = false;
@@ -140,6 +141,8 @@ public:
 		else if (record.kindId == DescriptorKind::UAV_ID) {
 			Append(&hash, &record.uav, sizeof(record.uav));
 			Append(&hash, &record.viewResourceGeneration, sizeof(record.viewResourceGeneration));
+			if (record.counterResource)
+				Append(&hash, &record.counterResourceGeneration, sizeof(record.counterResourceGeneration));
 		}
 		else if (record.kindId == DescriptorKind::RTV_ID)
 			Append(&hash, &record.rtv, sizeof(record.rtv));
