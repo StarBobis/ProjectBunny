@@ -1547,6 +1547,18 @@ UINT64 DX12GetDescriptorHeapVersion(ID3D12DescriptorHeap *heap)
 	if (!heap)
 		return 0;
 
+	// Draws usually reuse the same heap. Only its atomic version is retained,
+	// and destruction marks that token zero before the address can be reused.
+	static thread_local ID3D12DescriptorHeap *cachedHeap;
+	static thread_local std::shared_ptr<const DX12DescriptorHeapVersion> cachedVersion;
+	if (cachedHeap == heap && cachedVersion) {
+		const auto version = cachedVersion->value.load(std::memory_order_acquire);
+		if (version)
+			return version;
+	}
+
+	cachedHeap = nullptr;
+	cachedVersion.reset();
 	UINT64 version = 0;
 	AcquireSRWLockShared(&gDescriptorLock);
 	std::unordered_map<ID3D12DescriptorHeap*, size_t>::const_iterator found =
@@ -1554,8 +1566,11 @@ UINT64 DX12GetDescriptorHeapVersion(ID3D12DescriptorHeap *heap)
 	if (found != gDescriptorHeapByPtr.end() &&
 		found->second < gDescriptorHeaps.size()) {
 		const DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
-		if (record.heap == heap)
-				version = DX12DescriptorHeapStateUtils::ReadVersion(record);
+		if (record.heap == heap && record.stateLocks) {
+			cachedVersion = record.stateLocks->VersionToken();
+			cachedHeap = heap;
+			version = cachedVersion->value.load(std::memory_order_acquire);
+		}
 	}
 	ReleaseSRWLockShared(&gDescriptorLock);
 	return version;

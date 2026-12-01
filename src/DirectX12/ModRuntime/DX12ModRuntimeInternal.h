@@ -3225,6 +3225,7 @@ public:
 	UINT64 descriptorQuerySerial = 0;
 	ID3D12DescriptorHeap *descriptorHeap = nullptr;
 	UINT64 descriptorHeapVersion = 0;
+	UINT64 heapLifetimeSerial = 0;
 	UINT64 textureHashGeneration = 0;
 
 	bool operator==(const DX12DescriptorTextureOverrideCandidateCacheKey &other) const
@@ -3239,6 +3240,7 @@ public:
 			descriptorQuerySerial == other.descriptorQuerySerial &&
 			descriptorHeap == other.descriptorHeap &&
 			descriptorHeapVersion == other.descriptorHeapVersion &&
+			heapLifetimeSerial == other.heapLifetimeSerial &&
 			textureHashGeneration == other.textureHashGeneration;
 	}
 };
@@ -3260,6 +3262,7 @@ public:
 		hash = HashCombine64(hash, key.descriptorQuerySerial);
 		hash = HashCombine64(hash, reinterpret_cast<uintptr_t>(key.descriptorHeap));
 		hash = HashCombine64(hash, key.descriptorHeapVersion);
+		hash = HashCombine64(hash, key.heapLifetimeSerial);
 		hash = HashCombine64(hash, key.textureHashGeneration);
 		return static_cast<size_t>(hash ^ (hash >> 32));
 	}
@@ -3478,53 +3481,17 @@ DX12IaHashState EmptyIaHashState();
 // DX12TextureOverrideMatch values they cache.
 
 
-// Draw-prefilter SRV resolution cache. Collecting and hashing the current
-// graphics SRV bindings is the dominant per-draw cost of descriptor-target
-// overrides. The collection result depends only on the bound root tables and
-// the referenced descriptor contents - NOT on the PSO or draw arguments
-// (the compiled target plan is applied afterwards, per draw). The cache is
-// validated per draw against (a) the root signature (its register mapping
-// defines the collection), (b) the resident root-table GPU handles, and
-// (c) the observed descriptor slots' published identities. All three come
-// from the wrapper's own tracking, so a hit is exactly as correct as a fresh
-// collection; this mirrors the DX11 model of bind-time state instead of a
-// per-draw rebuild.
+// Resolved graphics SRVs shared by repeated prefilter calls on this thread.
 struct PrefilterSrvResolutionCacheEntry
 {
 	bool valid = false;
 	ID3D12GraphicsCommandList *commandList = nullptr;
 	UINT64 reloadGeneration = 0;
-	UINT64 textureHashGeneration = 0;
-	ID3D12RootSignature *graphicsRootSignature = nullptr;
-	UINT64 descriptorQuerySerial = 0;
-	// stageIndex 0 = graphics (all SRV bindings), 1 = compute (unused here).
-	std::vector<DX12CurrentShaderResourceBinding> bindings[2];
-	std::vector<DX12ResolvedGraphicsSrvBinding> hashed[2];
-	ID3D12DescriptorHeap *observedHeap = nullptr;
-	std::vector<UINT> observedSlots;
-	std::vector<UINT64> observedSlotVersions;
-	std::vector<UINT64> observedSlotValueIds;
+	DX12GraphicsSrvCacheKey key;
+	std::vector<DX12ResolvedGraphicsSrvBinding> bindings;
 };
 
 inline thread_local PrefilterSrvResolutionCacheEntry tlsPrefilterSrvResolutionCache;
-
-
-bool PrefilterSrvCacheTryLoad(
-	ID3D12GraphicsCommandList *commandList,
-	DX12SimulateContext *runtimeState,
-	UINT stageIndex,
-	UINT64 reloadGeneration,
-	std::vector<DX12ResolvedGraphicsSrvBinding> *outHashed);
-
-
-void PrefilterSrvCacheStore(
-	ID3D12GraphicsCommandList *commandList,
-	DX12SimulateContext *runtimeState,
-	UINT stageIndex,
-	UINT64 reloadGeneration,
-	const std::vector<DX12CurrentShaderResourceBinding> &bindings,
-	const std::vector<DX12ResolvedGraphicsSrvBinding> &hashed);
-
 
 void FillSyntheticTextureBinding(
 	const Bunny::CommandListTarget &target,

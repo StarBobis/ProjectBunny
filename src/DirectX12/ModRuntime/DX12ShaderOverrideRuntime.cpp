@@ -1479,23 +1479,13 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 	DX12SimulateContext *runtimeState =
 		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	const UINT64 descriptorQuerySerial =
-		runtimeState && runtimeState->graphicsDescriptorQuerySerial ?
-			runtimeState->graphicsDescriptorQuerySerial : 1;
-	ID3D12DescriptorHeap *descriptorHeap =
-		runtimeState ? runtimeState->cbvSrvUavHeap : nullptr;
-	const UINT64 descriptorHeapVersion =
-		DX12GetDescriptorHeapVersion(descriptorHeap);
-	const UINT64 textureHashGeneration = DX12GetTextureMatchGeneration();
+	const auto bindingsKey = runtimeState ? GetGraphicsSrvCacheKey(*runtimeState) : DX12GraphicsSrvCacheKey{};
 	const UINT64 targetPlanFingerprint = targetPlan.Fingerprint();
 	tlsDirectDescriptorPrefilterCache.SetInvocation(
 		reloadGeneration,
 		commandList,
 		runtimeState,
-		descriptorQuerySerial,
-		descriptorHeap,
-		descriptorHeapVersion,
-		textureHashGeneration,
+		bindingsKey,
 		targetPlanFingerprint,
 		vertexCount,
 		indexCount,
@@ -1509,10 +1499,7 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 			reloadGeneration,
 			commandList,
 			runtimeState,
-			descriptorQuerySerial,
-			descriptorHeap,
-			descriptorHeapVersion,
-			textureHashGeneration,
+			bindingsKey,
 			targetPlanFingerprint,
 			vertexCount,
 			indexCount,
@@ -1555,8 +1542,6 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 	std::vector<DX12ResolvedGraphicsSrvBinding> hashedBindings[2][3];
 	bool resolvedBindingsLoaded[2][3] = {};
 	bool resolvedBindingsFound[2][3] = {};
-	bool graphicsRootDependenciesKnown = runtimeState != nullptr;
-	std::array<bool, MaxRootParameters> graphicsRootSeen = {};
 	std::vector<DX12TextureOverrideMatch> matches;
 	bool hasCandidate = false;
 	for (const DX12IaHashTargetPlan::DescriptorTarget &descriptorTarget :
@@ -1588,31 +1573,18 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 		if (!resolvedBindingsLoaded[stageIndex][rangeIndex]) {
 			resolvedBindingsLoaded[stageIndex][rangeIndex] = true;
 			// SRV-range graphics targets: reuse the cached resolution when the
-			// root tables and observed descriptor slots are unchanged. The
+			// root bindings and bound heap contents are unchanged. The
 			// cached result is PSO/draw-argument independent - the compiled
 			// target plan is applied below, per draw.
 			const bool srvGraphicsCacheable =
 				!compute && rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-			if (srvGraphicsCacheable &&
-			    PrefilterSrvCacheTryLoad(
-				    commandList,
-				    runtimeState,
-				    stageIndex,
-				    reloadGeneration,
-				    &hashedBindings[stageIndex][rangeIndex])) {
+			auto &srvCache = tlsPrefilterSrvResolutionCache;
+			if (srvGraphicsCacheable && runtimeState && srvCache.valid && srvCache.commandList == commandList &&
+				srvCache.reloadGeneration == reloadGeneration && srvCache.key == bindingsKey) {
+				hashedBindings[stageIndex][rangeIndex] = srvCache.bindings;
 				resolvedBindingsFound[stageIndex][rangeIndex] =
 					!hashedBindings[stageIndex][rangeIndex].empty();
 				if (resolvedBindingsFound[stageIndex][rangeIndex]) {
-					for (const DX12ResolvedGraphicsSrvBinding &resolved :
-					     hashedBindings[stageIndex][rangeIndex]) {
-						if (resolved.binding.rootParameterIndex >=
-						    graphicsRootSeen.size()) {
-							graphicsRootDependenciesKnown = false;
-							break;
-						}
-						graphicsRootSeen[
-							resolved.binding.rootParameterIndex] = true;
-					}
 					AppendResolvedBindingsToDescriptorTextureOverrideCache(
 						snapshot,
 						hashedBindings[stageIndex][rangeIndex],
@@ -1620,8 +1592,6 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						compute,
 						tlsAllowedSectionIds,
 						&candidateMatchesByTarget);
-				} else {
-					graphicsRootDependenciesKnown = false;
 				}
 			} else {
 				resolvedBindingsFound[stageIndex][rangeIndex] =
@@ -1632,31 +1602,17 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						&resolvedBindings[stageIndex][rangeIndex]) &&
 					!resolvedBindings[stageIndex][rangeIndex].empty();
 				if (resolvedBindingsFound[stageIndex][rangeIndex]) {
-					if (compute) {
-						graphicsRootDependenciesKnown = false;
-					} else {
-						for (const DX12CurrentShaderResourceBinding &binding :
-						     resolvedBindings[stageIndex][rangeIndex]) {
-							if (binding.rootParameterIndex >= graphicsRootSeen.size()) {
-								graphicsRootDependenciesKnown = false;
-								break;
-							}
-							graphicsRootSeen[binding.rootParameterIndex] = true;
-						}
-					}
 					ResolveGraphicsSrvBindings(
 						!snapshot->textureOverridesByHash.empty(), commandList,
 						cachedDevice,
 						resolvedBindings[stageIndex][rangeIndex],
 						&hashedBindings[stageIndex][rangeIndex]);
-					if (srvGraphicsCacheable) {
-						PrefilterSrvCacheStore(
-							commandList,
-							runtimeState,
-							stageIndex,
-							reloadGeneration,
-							resolvedBindings[stageIndex][rangeIndex],
-							hashedBindings[stageIndex][rangeIndex]);
+					if (srvGraphicsCacheable && runtimeState && GetGraphicsSrvCacheKey(*runtimeState) == bindingsKey) {
+						srvCache.commandList = commandList;
+						srvCache.reloadGeneration = reloadGeneration;
+						srvCache.key = bindingsKey;
+						srvCache.bindings = hashedBindings[stageIndex][rangeIndex];
+						srvCache.valid = true;
 					}
 					AppendResolvedBindingsToDescriptorTextureOverrideCache(
 						snapshot,
@@ -1665,8 +1621,6 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						compute,
 						tlsAllowedSectionIds,
 						&candidateMatchesByTarget);
-				} else {
-					graphicsRootDependenciesKnown = false;
 				}
 			}
 		}
@@ -1705,10 +1659,6 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 		tlsDirectDescriptorPrefilterCache.matchesByTarget[cacheKey] = matches;
 	}
 
-	tlsDirectDescriptorPrefilterCache.StoreGraphicsRootDependencies(
-		runtimeState,
-		graphicsRootDependenciesKnown,
-		graphicsRootSeen);
 	return hasCandidate;
 }
 

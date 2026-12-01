@@ -1729,6 +1729,7 @@ class TextureDimensionMatch
 {
 public:
 	migoto::FuzzyNumericMatch width, height, depth, array, mips;
+	std::optional<DXGI_FORMAT> format;
 	D3D12_RESOURCE_DIMENSION type = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 
 	migoto::FuzzyNumericMatch *FindField(std::wstring_view key)
@@ -1747,6 +1748,9 @@ public:
 			return false;
 		using Op = migoto::FuzzyMatchOp;
 		switch (dimension) {
+		case D3D12_RESOURCE_DIMENSION_BUFFER:
+			return !format && width.op == Op::ALWAYS && height.op == Op::ALWAYS &&
+				depth.op == Op::ALWAYS && array.op == Op::ALWAYS && mips.op == Op::ALWAYS;
 		case D3D12_RESOURCE_DIMENSION_TEXTURE1D: return height.op == Op::ALWAYS && depth.op == Op::ALWAYS;
 		case D3D12_RESOURCE_DIMENSION_TEXTURE2D: return depth.op == Op::ALWAYS;
 		case D3D12_RESOURCE_DIMENSION_TEXTURE3D: return array.op == Op::ALWAYS;
@@ -1756,7 +1760,7 @@ public:
 
 	bool Matches(const D3D12_RESOURCE_DESC &desc, uint64_t resolution) const
 	{
-		if (!SupportsType(desc.Dimension))
+		if (!SupportsType(desc.Dimension) || (format && desc.Format != *format))
 			return false;
 		const auto operand = [&](migoto::FuzzyMatchOperandType field, unsigned value) {
 			using Field = migoto::FuzzyMatchOperandType;
@@ -1856,7 +1860,7 @@ class MigotoTextureOverrideParser
 public:
 	static bool ParseHash(const std::wstring &text, uint32_t *value);
 	static void ParseSections(
-		const IniDocument &ini, TextureOverrideMap *textureOverrides);
+		const IniDocument &ini, TextureOverrideMap *textureOverrides, std::vector<std::wstring> *warnings = nullptr);
 };
 
 
@@ -2064,7 +2068,7 @@ inline std::wstring MigotoTextureOverrideParserText::ResolveResourceReference(
 }
 
 inline void MigotoTextureOverrideParser::ParseSections(
-	const IniDocument &ini, TextureOverrideMap *textureOverrides)
+	const IniDocument &ini, TextureOverrideMap *textureOverrides, std::vector<std::wstring> *warnings)
 {
 	if (!textureOverrides)
 		return;
@@ -2085,6 +2089,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 		bool hasDimension = false;
 		bool validDimensions = true;
 		TextureDimensionMatch dimensions;
+		const IniEntry *formatEntry = nullptr;
 		const auto parseDrawMatch = [&](const std::wstring &value, NumericMatch &match, bool &hasMatch) {
 			if (MigotoTextureOverrideParserText::ParseNumericMatch(value, &match))
 				hasMatch = true;
@@ -2177,6 +2182,18 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 
+			if (key == L"match_format") {
+				if (entry.value.empty()) {
+					if (warnings)
+						warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+							L" empty match_format in [" + config.originalSection + L"]");
+					continue;
+				}
+				if (!formatEntry)
+					formatEntry = &entry;
+				hasDimension = true;
+				continue;
+			}
 			if (auto *expr = dimensions.FindField(key)) {
 				hasDimension = true;
 				const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
@@ -2199,7 +2216,8 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				constexpr std::wstring_view prefix = L"d3d11_resource_dimension_";
 				if (value.starts_with(prefix))
 					value.erase(0, prefix.size());
-				if (value == L"texture1d") dimensions.type = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+				if (value == L"buffer") dimensions.type = D3D12_RESOURCE_DIMENSION_BUFFER;
+				else if (value == L"texture1d") dimensions.type = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
 				else if (value == L"texture2d") dimensions.type = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 				else if (value == L"texture3d") dimensions.type = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
 				else validDimensions = false;
@@ -2368,8 +2386,20 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			MigotoCommandListParser::ParseLinksFromEntry(key, entry.value, &config.commandLists);
 		}
 
+		if (formatEntry && !hasHash) {
+			const auto &value = formatEntry->value;
+			const auto format = ParseFormatString(value.c_str(), true);
+			if (format != static_cast<DXGI_FORMAT>(-1))
+				dimensions.format = format;
+			else if (warnings)
+				warnings->push_back(formatEntry->sourcePath + L":" + std::to_wstring(formatEntry->lineNumber) +
+					L" unknown match_format=" + value + L" in [" + config.originalSection + L"]; ignoring the format predicate");
+		} else if (formatEntry && warnings) {
+			warnings->push_back(L"Both hash and match_format in [" + config.originalSection + L"]; using hash");
+		}
 		if (hasDimension && !hasHash) {
-			const bool hasMatchingType = dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE1D) ||
+			const bool hasMatchingType = dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_BUFFER) ||
+				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE1D) ||
 				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
 				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE3D);
 			if (!hasMatchingType || !validDimensions || hasHashKey || config.hasVertexLimitRaise || !config.preSkinCsSrvResources.empty()) {

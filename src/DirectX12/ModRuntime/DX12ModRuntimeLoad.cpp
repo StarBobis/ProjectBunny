@@ -1513,7 +1513,7 @@ bool DX12ModRuntimeLoad(
 	const auto configuredHunting = huntingKeys.configuredMode;
 	const bool hasIniErrors = !iniLoad.errors.empty();
 	auto presets = Bunny::BindPresetCommands(iniLoad.document, iniLoad.warnings);
-	Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides);
+	Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides, &iniLoad.warnings);
 	const bool nativePaletteTracking = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
 		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
 			return config.nativePaletteDrawCapture &&
