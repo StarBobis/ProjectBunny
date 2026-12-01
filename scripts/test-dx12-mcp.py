@@ -417,9 +417,16 @@ def run(client, target, work):
     require(hash_job["dhash"] == "ffffffffffffffff" and hash_job["mip"] == 0, hash_job)
 
     call("resource_trace", frames=120, stacks=True)
+    workload_log = work / "workload.log"
+    log_offset = workload_log.stat().st_size
     call("capture", kind="VB")
     done = until(lambda: call("capture_status"), lambda value: value["state"] != "pending")
     require(done["state"] == "ready" and done["items"], done)
+    if (work / "debug-layer").exists():
+        with workload_log.open("rb") as log:
+            log.seek(log_offset)
+            mismatches = [line for line in log if b"ResourceBarrier: Before state" in line]
+        require(not mismatches, mismatches)
     row = next(item for item in done["items"] if item.get("file"))
     files = call("frame_analysis_files", limit=128)
     require(row["artifact"] in files["items"], (row, files))
@@ -715,6 +722,14 @@ def run(client, target, work):
     for scope in ("", "compute_scope=recording\n"):
         check_uncaptured_uav(struct.pack("<I", 8) + bytes(44), "ResourceClearAlias=ref ResourceClearGroups",
                              clear_groups + scope + "[ResourceClearAlias]\n", dispatch_command=indirect_calls)
+
+    # The store must affect the next dispatch in this invocation, including after F10.
+    store_source = "[ResourceStoreFile]\ntype=Buffer\nformat=R32_UINT\nfilename=store-floats.buf\n"
+    for value in (3.5, 7.25):
+        (work / "store-floats.buf").write_bytes(struct.pack("<3f", 1.25, value, -17))
+        check_uncaptured_uav(struct.pack("<I", int(value)) + bytes(44),
+                             "local $groups=1\nstore=$groups, ResourceStoreFile, 1.75", store_source,
+                             dispatch_command="dispatch=$groups,1,1")
 
     # Use the same name for multiple physical textures. A slot selects its
     # texture on assignment, even when the name changes before Dispatch.

@@ -74,6 +74,17 @@ static bool CreateReadbackForTask(
 		return false;
 	}
 
+	// Binding snapshots may omit heap metadata for an upload buffer.
+	if (task->needsBarrier && task->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+		D3D12_HEAP_PROPERTIES heap{};
+		D3D12_HEAP_FLAGS flags{};
+		if (SUCCEEDED(task->source->GetHeapProperties(&heap, &flags)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) {
+			task->sourceState = D3D12_RESOURCE_STATE_GENERIC_READ;
+			task->stateKnown = true;
+			task->needsBarrier = false;
+		}
+	}
+
 	D3D12_HEAP_PROPERTIES heapProps = {};
 	heapProps.Type = D3D12_HEAP_TYPE_READBACK;
 	D3D12_RESOURCE_DESC readbackDesc = {};

@@ -155,6 +155,7 @@ void BindDeferredPresetBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 			const auto isDraw = [](const auto &action) {
 				using Kind = Bunny::CommandListActionKind;
 				return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed || Bunny::IsAutomaticDraw(action.kind) ||
+					Bunny::IsIndirectGraphicsDraw(action.kind) ||
 					action.kind == Kind::DrawFromCaller || action.kind == Kind::DrawIndexedFromCaller;
 			};
 			spec.hasDrawCommand |= std::ranges::any_of(found->second.pre, isDraw) || std::ranges::any_of(found->second.post, isDraw);
@@ -167,6 +168,10 @@ bool DX12CommandListExecutor::PrepareDeferredPresetDraw(const Bunny::PhasedComma
 	DX12ModIaReplacement::CustomElementRecord &record)
 {
 	using Kind = Bunny::CommandListActionKind;
+	// The unphased game recorder already rejects indirect pre actions. The
+	// deferred body also owns explicit post actions, including post-only draws.
+	if (std::ranges::any_of(body.post, [](const auto &action) { return Bunny::IsIndirectGraphicsDraw(action.kind); }))
+		return false;
 	CommandVmRunScope scope(&mVm, false);
 	bool drew = false;
 	const auto runPhase = [&](const auto &actions) {

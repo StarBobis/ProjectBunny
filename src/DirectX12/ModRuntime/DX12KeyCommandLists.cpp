@@ -33,7 +33,7 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 		const auto shader = Bunny::IniDocumentText::ToLower(action.commandList);
 		if (!gKeyCommandLists.contains(shader))
 			return true;
-		auto *limit = Bunny::FindCustomShaderFrameLimit(limits, shader);
+		auto *limit = Bunny::FindCommandFrameLimit(limits, shader);
 		if (limit && !limit->Enter())
 			return true;
 		return run(false) && run(true);
@@ -45,7 +45,8 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 				return;
 			if (!device && swapChain && action.preparedResourceReference && !action.preparedResourceReference->target.empty())
 				swapChain->GetDevice(IID_PPV_ARGS(&device));
-			if (!AssignNamedReference(action, device.Get()))
+			Bunny::ResourceCopyAdmission admission(limits, action.resource);
+			if (!AssignNamedReference(action, device.Get(), nullptr, nullptr, {}, &admission))
 				DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S (no GPU context in Key)", action.value.c_str());
 		}, depth, runChild);
 }

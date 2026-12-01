@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace Bunny { class IniDocument; }
@@ -15,9 +16,9 @@ public:
 		bool writeEnabled, bool assembleSignatureComments);
 
 	bool Read(std::uint64_t hash, const char *stage, std::span<const std::uint32_t> eligible,
-		std::vector<std::uint32_t> &matched, std::vector<unsigned char> &bytecode) const;
+		std::vector<std::uint32_t> &matched, std::vector<unsigned char> &bytecode, std::string_view dxilRenderer) const;
 	void Store(std::uint64_t hash, const char *stage, std::span<const std::uint32_t> matched,
-		std::span<const unsigned char> bytecode, std::uint64_t generation) const;
+		std::span<const unsigned char> bytecode, std::uint64_t generation, std::string_view dxilRenderer) const;
 
 private:
 	std::filesystem::path Path(std::uint64_t hash, const char *stage) const;

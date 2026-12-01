@@ -106,7 +106,7 @@ struct DX12PresentProgram;
 void BindDeferredPresetBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements);
 std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini,
 	const std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec> &elements,
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits, bool &hasElementPresets);
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &hasElementPresets);
 void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program, bool hasElementPresets);
 
 Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
@@ -2072,7 +2072,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	const std::unordered_map<std::wstring, DX12CompiledCommandListPlan> &compiledCommandListPlans,
 	const std::unordered_map<uint32_t, DX12CompiledTextureOverridePlan> &compiledTextureOverridePlans,
 	const std::unordered_map<std::wstring, DX12CompiledShaderOverridePlan> &compiledShaderOverridePlans,
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits = {})
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits = {})
 {
 	std::shared_ptr<DX12CommandExecutionRuntimeSnapshot> snapshot =
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
@@ -2081,7 +2081,8 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	snapshot->resourceExtents.reserve(resources.size());
 	for (const auto &[name, config] : resources)
 		snapshot->resourceExtents.emplace(Bunny::IniDocumentText::ToLower(name),
-			DX12NamedResourceExtentConfig{name, config.textureWidth, config.textureHeight});
+			DX12NamedResourceExtentConfig{name, config.textureWidth, config.textureHeight,
+				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels});
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =

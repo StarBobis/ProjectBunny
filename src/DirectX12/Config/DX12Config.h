@@ -17,6 +17,7 @@
 #include <cerrno>
 
 #include <algorithm>
+#include <bit>
 #include <cwctype>
 #include <fstream>
 #include <iterator>
@@ -550,12 +551,15 @@ enum class CommandListActionKind
 	DrawIndexedFromCaller,
 	Dispatch,
 	DispatchIndirect,
+	DrawInstancedIndirect,
+	DrawIndexedInstancedIndirect,
 	ControlFlow,
 	VariableAssignment,
 	PostVariableAssignment,
 	LocalVariableAssignment,
 	ResourceAssignment,
 	ClearUav,
+	StoreBufferFloat,
 	SetConstantBuffer,
 	SetShaderResource,
 	SetUnorderedAccessView,
@@ -570,8 +574,13 @@ enum class CommandListActionKind
 	SignalPreset,
 	HandlingAbort,
 	SetInputLayoutElement,
-	ResetCustomShaderLimit
+	ResetPerFrameLimit
 };
+
+inline bool IsIndirectGraphicsDraw(CommandListActionKind kind)
+{
+	return kind == CommandListActionKind::DrawInstancedIndirect || kind == CommandListActionKind::DrawIndexedInstancedIndirect;
+}
 
 inline bool IsAutomaticDraw(CommandListActionKind kind)
 {
@@ -622,11 +631,11 @@ public:
 	}
 };
 
-// Copies of a shader configuration share one allowance, including across recording threads.
+// Copies of a named shader or resource configuration share one allowance, including across recording threads.
 // The frame is sampled under the same lock as the count so a delayed worker cannot rewind it.
-class CustomShaderFrameLimit {
+class CommandFrameLimit {
 public:
-	explicit CustomShaderFrameLimit(int maximum) : maximum(maximum) {}
+	explicit CommandFrameLimit(int maximum) : maximum(maximum) {}
 
 	bool Enter()
 	{
@@ -656,6 +665,19 @@ private:
 	std::mutex mutex;
 };
 
+inline std::shared_ptr<CommandFrameLimit> ReadFrameLimit(const IniSection &section, const wchar_t *key,
+	std::optional<unsigned> huntingMode, MigotoCommandVmUtils::GlobalVariables *declarations, std::vector<std::wstring> *warnings)
+{
+	const auto *entry = section.FindGlobalSetting(key);
+	if (!entry)
+		return {};
+	const auto value = MigotoCommandVmUtils::ReadStaticIniInteger(
+		IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)), entry->iniNamespace, huntingMode, declarations);
+	if (!value && warnings)
+		warnings->push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) + L" invalid " + key + L"=" + entry->value);
+	return value && *value ? std::make_shared<CommandFrameLimit>(*value) : nullptr;
+}
+
 inline bool IsCustomShaderName(const std::wstring &name)
 {
 	return MigotoIniCommandListUtils::StartsWithI(name, L"CustomShader") ||
@@ -665,7 +687,7 @@ inline bool IsCustomShaderName(const std::wstring &name)
 class CommandListConfig
 {
 public:
-	std::shared_ptr<CustomShaderFrameLimit> frameLimit;
+	std::shared_ptr<CommandFrameLimit> frameLimit;
 	std::wstring section;
 	std::wstring originalSection;
 	std::wstring sourcePath;
@@ -684,30 +706,80 @@ public:
 
 using CommandListMap = std::unordered_map<std::wstring, CommandListConfig>;
 
-// Null entries preserve namespace shadowing when a local shader has no limit.
-using CustomShaderFrameLimits = std::unordered_map<std::wstring, std::shared_ptr<CustomShaderFrameLimit>>;
+// Null entries preserve namespace shadowing when a local declaration has no limit.
+using NamedFrameLimits = std::unordered_map<std::wstring, std::shared_ptr<CommandFrameLimit>>;
 
-inline std::shared_ptr<const CustomShaderFrameLimits> CollectCustomShaderFrameLimits(const CommandListMap &lists)
+struct CommandFrameLimits {
+	NamedFrameLimits shaders;
+	NamedFrameLimits resources;
+};
+
+inline NamedFrameLimits ReadResourceFrameLimits(const IniDocument &ini, unsigned huntingMode,
+	MigotoCommandVmUtils::GlobalVariables &declarations, std::vector<std::wstring> &warnings)
 {
-	if (std::none_of(lists.begin(), lists.end(), [](const auto &item) { return bool(item.second.frameLimit); }))
+	NamedFrameLimits limits;
+	for (const auto &section : ini.Sections()) {
+		if (!MigotoIniCommandListUtils::StartsWithI(section.name, L"Resource"))
+			continue;
+		auto limit = ReadFrameLimit(section, L"max_copies_per_frame", huntingMode, &declarations, &warnings);
+		if (limit)
+			limits.emplace(IniDocumentText::ToLower(section.name), std::move(limit));
+	}
+	if (!limits.empty()) {
+		for (const auto &section : ini.Sections())
+			if (MigotoIniCommandListUtils::StartsWithI(section.name, L"Resource"))
+				limits.try_emplace(IniDocumentText::ToLower(section.name));
+	}
+	return limits;
+}
+
+inline std::shared_ptr<const CommandFrameLimits> CollectCommandFrameLimits(const CommandListMap &lists,
+	NamedFrameLimits resources = {})
+{
+	const bool shaders = std::any_of(lists.begin(), lists.end(), [](const auto &item) { return bool(item.second.frameLimit); });
+	if (!shaders && resources.empty())
 		return {};
-	auto result = std::make_shared<CustomShaderFrameLimits>();
-	for (const auto &[name, config] : lists)
-		if (IsCustomShaderName(name))
-			result->emplace(IniDocumentText::ToLower(name), config.frameLimit);
+	auto result = std::make_shared<CommandFrameLimits>();
+	result->resources = std::move(resources);
+	if (shaders)
+		for (const auto &[name, config] : lists)
+			if (IsCustomShaderName(name))
+				result->shaders.emplace(IniDocumentText::ToLower(name), config.frameLimit);
 	return result;
 }
 
-inline CustomShaderFrameLimit *FindCustomShaderFrameLimit(const CustomShaderFrameLimits *limits,
+inline CommandFrameLimit *FindCommandFrameLimit(const CommandFrameLimits *limits,
 	const std::wstring &name, const std::wstring *fallback = nullptr)
 {
 	if (!limits)
 		return nullptr;
-	auto found = limits->find(name);
-	if (found == limits->end() && fallback)
-		found = limits->find(*fallback);
-	return found == limits->end() ? nullptr : found->second.get();
+	const auto &names = name.starts_with(L"resource") ? limits->resources : limits->shaders;
+	auto found = names.find(name);
+	if (found == names.end() && fallback)
+		found = names.find(*fallback);
+	return found == names.end() ? nullptr : found->second.get();
 }
+
+// Distinguish quota rejection from a missing source: a rejected copy must preserve its destination.
+class ResourceCopyAdmission {
+public:
+	ResourceCopyAdmission(const CommandFrameLimits *limits, const std::wstring &destination)
+		: limit(limits && !limits->resources.empty() ?
+			FindCommandFrameLimit(limits, IniDocumentText::ToLower(destination)) : nullptr) {}
+
+	bool Enter()
+	{
+		sourceResolved = true;
+		return !limit || limit->Enter();
+	}
+
+	bool PreserveOnFailure() const { return limit && sourceResolved; }
+
+	CommandFrameLimit *const limit;
+
+private:
+	bool sourceResolved = false;
+};
 
 class MigotoCommandListParser
 {
@@ -1126,11 +1198,23 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		action->presetCommand = entry ? entry->presetCommand : nullptr;
 		return bool(action->presetCommand);
 	}
+	if (key == L"store" || key == L"pre store") {
+		const auto first = value.find(L',');
+		const auto second = first == std::wstring::npos ? first : value.find(L',', first + 1);
+		if (second == std::wstring::npos)
+			return false;
+		action->key = IniDocumentText::ToLower(IniDocumentText::Trim(value.substr(0, first)));
+		action->resource = IniDocumentText::Trim(value.substr(first + 1, second - first - 1));
+		action->value = IniDocumentText::Trim(value.substr(second + 1));
+		action->kind = CommandListActionKind::StoreBufferFloat;
+		return migoto::ValidVariableName(action->key) && MigotoIniCommandListUtils::IsResourceAssignmentKey(action->resource) &&
+			!action->value.empty() && MigotoCommandVmUtils::ExpressionParser::ValidSyntax(action->value);
+	}
 	if (key == L"clear" || key == L"pre clear")
 		return ParseNamedUavClear(value, *action);
 	if (key == L"reset_per_frame_limits" || key == L"pre reset_per_frame_limits") {
-		action->kind = CommandListActionKind::ResetCustomShaderLimit;
-		return IsCustomShaderName(value);
+		action->kind = CommandListActionKind::ResetPerFrameLimit;
+		return IsCustomShaderName(value) || MigotoCommandListParserText::StartsWithI(value, L"Resource");
 	}
 	if (key.rfind(L"vb", 0) == 0 && key.find(L"->") != std::wstring::npos)
 		return ParseInputLayoutCommand(key, value, action);
@@ -1187,15 +1271,22 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return MigotoCommandListParserText::ParseDrawArgs(value, 3, action);
 	}
 
-	if (key == L"dispatchindirect") {
+	if (key == L"dispatchindirect" || key == L"drawinstancedindirect" || key == L"drawindexedinstancedindirect") {
+		const bool graphics = key != L"dispatchindirect";
+		if (graphics)
+			action->kind = key == L"drawinstancedindirect" ? CommandListActionKind::DrawInstancedIndirect :
+				CommandListActionKind::DrawIndexedInstancedIndirect;
+		else
+			action->kind = CommandListActionKind::DispatchIndirect;
 		const auto comma = value.find(L',');
-		if (comma == std::wstring::npos)
-			return false;
-		action->resource = IniDocumentText::Trim(value.substr(0, comma));
-		if (!MigotoCommandListParserText::StartsWithI(action->resource, L"Resource"))
-			return false;
-		action->kind = CommandListActionKind::DispatchIndirect;
-		return MigotoCommandListParserText::ParseDrawArgs(value.substr(comma + 1), 1, action);
+		if (comma != std::wstring::npos) {
+			action->resource = IniDocumentText::Trim(value.substr(0, comma));
+			if (MigotoCommandListParserText::StartsWithI(action->resource, L"Resource") &&
+				MigotoCommandListParserText::ParseDrawArgs(value.substr(comma + 1), 1, action))
+				return true;
+		}
+		// Keep an invalid graphics draw explicit so the element cannot acquire an implicit quad.
+		return graphics;
 	}
 
 	if (key == L"dispatch") {
@@ -1329,12 +1420,16 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	action->iniNamespace = iniNamespace;
 	if (action->kind == CommandListActionKind::Run)
 		action->commandList = MigotoCommandListParserText::ResolveCommandListReference(action->commandList, iniNamespace);
-	else if (action->kind == CommandListActionKind::ResetCustomShaderLimit) {
+	else if (action->kind == CommandListActionKind::ResetPerFrameLimit) {
 		action->commandList = IniDocumentText::ToLower(
+			MigotoCommandListParserText::StartsWithI(action->value, L"Resource") ?
+			MigotoCommandListParserText::ResolveResourceReference(action->value, iniNamespace) :
 			MigotoCommandListParserText::ResolveCommandListReference(action->value, iniNamespace));
 		action->value = IniDocumentText::ToLower(action->value);
 	}
-	else if (action->kind == CommandListActionKind::ClearUav || action->kind == CommandListActionKind::DispatchIndirect ||
+	else if (IsIndirectGraphicsDraw(action->kind) || action->kind == CommandListActionKind::StoreBufferFloat ||
+	         action->kind == CommandListActionKind::ClearUav ||
+	         action->kind == CommandListActionKind::DispatchIndirect ||
 	         action->kind == CommandListActionKind::SetIndexBuffer ||
 	         action->kind == CommandListActionKind::SetVertexBuffer ||
 	         action->kind == CommandListActionKind::SetConstantBuffer ||
@@ -1386,17 +1481,8 @@ inline void MigotoCommandListParser::ParseSections(const IniDocument &ini, Comma
 			continue;
 
 		CommandListConfig config;
-		if (IsCustomShaderName(section.name)) {
-			if (const auto *entry = section.FindGlobalSetting(L"max_executions_per_frame")) {
-				const auto value = MigotoCommandVmUtils::ReadStaticIniInteger(
-					IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)), entry->iniNamespace, huntingMode, declarations);
-				if (value && *value)
-					config.frameLimit = std::make_shared<CustomShaderFrameLimit>(*value);
-				else if (!value && warnings)
-					warnings->push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
-						L" invalid max_executions_per_frame=" + entry->value);
-			}
-		}
+		if (IsCustomShaderName(section.name))
+			config.frameLimit = ReadFrameLimit(section, L"max_executions_per_frame", huntingMode, declarations, warnings);
 		config.section = section.name;
 		config.originalSection = section.originalName.empty() ? section.name : section.originalName;
 		config.sourcePath = section.sourcePath;
@@ -1633,14 +1719,35 @@ public:
 class TextureDimensionMatch
 {
 public:
-	migoto::FuzzyNumericMatch width, height;
+	migoto::FuzzyNumericMatch width, height, depth, array, mips;
 	D3D12_RESOURCE_DIMENSION type = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+
+	migoto::FuzzyNumericMatch *FindField(std::wstring_view key)
+	{
+		if (key == L"match_width") return &width;
+		if (key == L"match_height") return &height;
+		if (key == L"match_depth") return &depth;
+		if (key == L"match_array") return &array;
+		if (key == L"match_mips") return &mips;
+		return nullptr;
+	}
+
+	bool SupportsType(D3D12_RESOURCE_DIMENSION dimension) const
+	{
+		if (type != D3D12_RESOURCE_DIMENSION_UNKNOWN && dimension != type)
+			return false;
+		using Op = migoto::FuzzyMatchOp;
+		switch (dimension) {
+		case D3D12_RESOURCE_DIMENSION_TEXTURE1D: return height.op == Op::ALWAYS && depth.op == Op::ALWAYS;
+		case D3D12_RESOURCE_DIMENSION_TEXTURE2D: return depth.op == Op::ALWAYS;
+		case D3D12_RESOURCE_DIMENSION_TEXTURE3D: return array.op == Op::ALWAYS;
+		default: return false;
+		}
+	}
 
 	bool Matches(const D3D12_RESOURCE_DESC &desc, uint64_t resolution) const
 	{
-		if (desc.Dimension < D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
-			(type != D3D12_RESOURCE_DIMENSION_UNKNOWN && desc.Dimension != type) ||
-			(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && height.op != migoto::FuzzyMatchOp::ALWAYS))
+		if (!SupportsType(desc.Dimension))
 			return false;
 		const auto operand = [&](migoto::FuzzyMatchOperandType field, unsigned value) {
 			using Field = migoto::FuzzyMatchOperandType;
@@ -1661,7 +1768,18 @@ public:
 				return false;
 			return expr.matches_common(value, operand(expr.rhs_type1, expr.val) * operand(expr.rhs_type2, 1));
 		};
-		return matches(width, static_cast<unsigned>(desc.Width)) && matches(height, desc.Height);
+		if (!matches(width, static_cast<unsigned>(desc.Width)) || !matches(height, desc.Height))
+			return false;
+		const auto &slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? depth : array;
+		if (!matches(slices, desc.DepthOrArraySize))
+			return false;
+		if (mips.op == migoto::FuzzyMatchOp::ALWAYS || desc.MipLevels)
+			return matches(mips, desc.MipLevels);
+		// The tracker can retain the creation request. Zero requested the full
+		// chain; array length never contributes to its number of levels.
+		const unsigned volumeDepth = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? desc.DepthOrArraySize : 1;
+		const auto largest = (std::max)({static_cast<unsigned>(desc.Width), desc.Height, volumeDepth});
+		return matches(mips, static_cast<unsigned>(std::bit_width(largest)));
 	}
 };
 
@@ -2050,12 +2168,11 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 
-			if (key == L"match_width" || key == L"match_height") {
+			if (auto *expr = dimensions.FindField(key)) {
 				hasDimension = true;
-				auto &expr = key == L"match_width" ? dimensions.width : dimensions.height;
 				const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				const wchar_t *error = nullptr;
-				const auto parsed = migoto::ParseFuzzyNumericMatch(value.c_str(), &expr, error);
+				const auto parsed = migoto::ParseFuzzyNumericMatch(value.c_str(), expr, error);
 				if (value.empty() || value.find_last_of(L" =!<>*/") == value.size() - 1 ||
 					parsed == migoto::FuzzyParseResult::Invalid)
 					validDimensions = false;
@@ -2243,7 +2360,10 @@ inline void MigotoTextureOverrideParser::ParseSections(
 		}
 
 		if (hasDimension && !hasHash) {
-			if (!validDimensions || hasHashKey || config.hasVertexLimitRaise || !config.preSkinCsSrvResources.empty()) {
+			const bool hasMatchingType = dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE1D) ||
+				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
+				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+			if (!hasMatchingType || !validDimensions || hasHashKey || config.hasVertexLimitRaise || !config.preSkinCsSrvResources.empty()) {
 				DX12_LOG("TextureOverride", "section=%ls,invalid_dimension_rule", config.section.c_str());
 				continue;
 			}
@@ -2301,6 +2421,7 @@ public:
 	// UINT32_MAX is the DX11 -1 fallback to the physical texture extent.
 	uint32_t textureWidth = UINT32_MAX;
 	uint32_t textureHeight = UINT32_MAX;
+	uint32_t textureMipLevels = UINT32_MAX;
 	bool hasStride = false;
 	bool hasArraySize = false;
 	bool hasByteWidth = false;
@@ -2410,8 +2531,8 @@ inline void MigotoResourceParser::ParseSections(const IniDocument &ini, Resource
 			} else if (key == L"array" || key == L"array_size") {
 				uint32_t value = 0;
 				if (MigotoResourceParserText::ParseUInt(entry.value, &value)) {
-					config.arraySize = value;
-					config.hasArraySize = true;
+					config.hasArraySize = value != UINT32_MAX;
+					config.arraySize = config.hasArraySize ? value : 0;
 				}
 			} else if (key == L"byte_width" || key == L"width") {
 				uint32_t value = 0;
@@ -2423,6 +2544,8 @@ inline void MigotoResourceParser::ParseSections(const IniDocument &ini, Resource
 				}
 			} else if (key == L"height") {
 				MigotoResourceParserText::ParseUInt(entry.value, &config.textureHeight);
+			} else if (key == L"mips") {
+				MigotoResourceParserText::ParseUInt(entry.value, &config.textureMipLevels);
 			}
 		}
 
@@ -2678,6 +2801,12 @@ inline void MigotoShaderRegexParser::ParseSections(
 
 	for (auto &[name, edit] : edits) {
 		auto &group = shaderRegexes->at(name);
+		const bool hasEdits = edit.ChangesBytecode() || !edit.temps.empty();
+		if (hasEdits && std::erase_if(group.shaderModels, [](const std::string &model) {
+			return model.size() >= 6 && model.compare(2, 3, "_6_") == 0;
+		})) {
+			warnings.push_back(group.sourcePath + L" [" + name + L"] DXIL supports match-only patterns; SM6 edits disabled");
+		}
 		if (!group.pattern) {
 			if (edit.replacement && !disabled.contains(name)) {
 				warnings.push_back(group.sourcePath + L" [" + name + L"] replacement requires .Pattern; group disabled");
@@ -2693,7 +2822,7 @@ inline void MigotoShaderRegexParser::ParseSections(
 				break;
 			}
 		}
-		if (edit.ChangesBytecode() || !edit.temps.empty())
+		if (hasEdits)
 			group.edits = std::make_shared<const ShaderRegexEdits>(std::move(edit));
 	}
 

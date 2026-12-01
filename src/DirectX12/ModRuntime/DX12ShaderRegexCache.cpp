@@ -10,7 +10,8 @@ namespace {
 using Header = migoto::ShaderRegexCacheHeader;
 // Bump when matching, disassembly or assembly semantics change. A single
 // atomic record holds the group's IDs, optional DXBC, and their checksum.
-constexpr uint32_t formatVersion = 1;
+constexpr uint32_t dxbcFormatVersion = 1;
+constexpr uint32_t dxilFormatVersion = 2;
 constexpr uint64_t maxCachedBytecode = 128ull << 20;
 
 uint32_t Append(uint32_t seed, const void *data, size_t bytes)
@@ -75,7 +76,7 @@ std::filesystem::path DX12ShaderRegexCache::Path(uint64_t hash, const char *stag
 }
 
 bool DX12ShaderRegexCache::Read(uint64_t hash, const char *stage, std::span<const uint32_t> eligible,
-	std::vector<uint32_t> &matched, std::vector<unsigned char> &bytecode) const
+	std::vector<uint32_t> &matched, std::vector<unsigned char> &bytecode, std::string_view dxilRenderer) const
 {
 	std::ifstream file(Path(hash, stage), std::ios::binary | std::ios::ate);
 	const std::streamoff length = file.tellg();
@@ -83,8 +84,11 @@ bool DX12ShaderRegexCache::Read(uint64_t hash, const char *stage, std::span<cons
 		return false;
 	Header header{};
 	file.seekg(0);
-	if (!file.read(reinterpret_cast<char *>(&header), sizeof(header)) || !header.Matches(formatVersion, rules) ||
-		header.patched > 1 || header.num_matches > eligible.size())
+	const bool dxil = !dxilRenderer.empty();
+	const auto key = Append(rules, dxilRenderer.data(), dxilRenderer.size());
+	const auto version = dxil ? dxilFormatVersion : dxbcFormatVersion;
+	if (!file.read(reinterpret_cast<char *>(&header), sizeof(header)) || !header.Matches(version, key) ||
+		header.patched > 1 || (dxil && header.patched) || header.num_matches > eligible.size())
 		return false;
 	const auto prefix = header.MetadataSize() + sizeof(uint32_t);
 	if (static_cast<uint64_t>(length) < prefix)
@@ -115,7 +119,7 @@ bool DX12ShaderRegexCache::Read(uint64_t hash, const char *stage, std::span<cons
 }
 
 void DX12ShaderRegexCache::Store(uint64_t hash, const char *stage, std::span<const uint32_t> matched,
-	std::span<const unsigned char> bytes, uint64_t generation) const
+	std::span<const unsigned char> bytes, uint64_t generation, std::string_view dxilRenderer) const
 {
 	if (!writable || matched.size() > UINT32_MAX || bytes.size() > maxCachedBytecode)
 		return;
@@ -124,7 +128,9 @@ void DX12ShaderRegexCache::Store(uint64_t hash, const char *stage, std::span<con
 	FILE *file = nullptr;
 	if (staged.Open(&file, path, _wfopen_s, L"wbx"))
 		return;
-	const Header header{formatVersion, rules, !bytes.empty(), static_cast<uint32_t>(matched.size())};
+	const auto key = Append(rules, dxilRenderer.data(), dxilRenderer.size());
+	const auto version = dxilRenderer.empty() ? dxbcFormatVersion : dxilFormatVersion;
+	const Header header{version, key, !bytes.empty(), static_cast<uint32_t>(matched.size())};
 	const auto sum = Checksum(hash, stage, header, matched, bytes);
 	const bool written = fwrite(&header, sizeof(header), 1, file) == 1 &&
 		(matched.empty() || fwrite(matched.data(), sizeof(uint32_t), matched.size(), file) == matched.size()) &&

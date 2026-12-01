@@ -9,6 +9,9 @@ struct DX12ComputeBufferSource {
 	bool residentUpload = false;
 };
 
+// The caller must establish that this upload range is immutable.
+bool DX12ReadUploadBytes(ID3D12Resource *source, UINT64 offset, UINT bytes, void *destination);
+
 // Reads the declared root window, applying the same short-input zero padding as a CBV.
 // Called under gDX12ComputeBindingMutex, with a zero-initialized output range.
 bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &name,

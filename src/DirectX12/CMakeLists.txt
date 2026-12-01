@@ -349,6 +349,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_graphics_preset_signals COMMAND dx12_runtime_audit --graphics-preset-signals)
     add_test(NAME dx12_random_expression COMMAND dx12_runtime_audit --random-expression)
     add_test(NAME dx12_gpu_timeline_reload COMMAND dx12_runtime_audit --gpu-timeline-reload)
+    add_test(NAME dx12_present_command_lists COMMAND dx12_runtime_audit --present-command-lists)
     add_test(NAME dx12_early_configuration COMMAND dx12_runtime_audit --early-config)
     add_test(NAME dx12_declared_mod_buffer_arrays COMMAND dx12_runtime_audit --declared-mod-buffer-arrays)
     add_test(NAME dx12_named_compute_buffer_views COMMAND dx12_runtime_audit --named-compute-buffer-views)
@@ -363,11 +364,12 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_hunting_descriptor_current COMMAND dx12_runtime_audit --hunting-descriptors)
     add_test(NAME dx12_hunting_focus COMMAND dx12_runtime_audit --hunting-ia-navigation)
     add_test(NAME dx12_shader_regex_runtime COMMAND dx12_runtime_audit --shader-regex-runtime)
+    add_test(NAME dx12_dxil_shader_regex COMMAND dx12_runtime_audit --dxil-shader-regex)
     add_test(NAME dx12_native_palette_uploads COMMAND dx12_runtime_audit --native-palette-uploads)
     add_test(NAME dx12_pipeline_lifetime COMMAND dx12_runtime_audit --pipeline-lifetime)
     add_test(NAME dx12_cached_compute_pipeline COMMAND dx12_runtime_audit --cached-compute-pipeline)
     add_test(NAME dx12_async_barrier_collect COMMAND dx12_runtime_audit --async-barrier-collect)
-    set_tests_properties(dx12_runtime_audit dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_early_configuration dx12_declared_mod_buffer_arrays
+    set_tests_properties(dx12_runtime_audit dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_early_configuration dx12_declared_mod_buffer_arrays
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_physical_descriptor_shadow
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
         dx12_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
