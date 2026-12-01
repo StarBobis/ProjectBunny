@@ -1,10 +1,54 @@
 #include "DX12ModRuntimeInternal.h"
 
+class DX12PresentInputs;
+
 struct DX12PresentProgram {
 	Bunny::CpuCommandLists lists;
 	DX12CustomShaderElementMap elements;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
+	DX12PresentInputs *inputs = nullptr;
 	bool firstSample = true;
+};
+
+// List-local variables survive pre/post, while the inputs belong to one swap
+// chain call. Every nested VM refers to the program throughout its lifetime.
+class DX12PresentInputs {
+public:
+	DX12PresentInputs(DX12PresentProgram &program, const DX12PresentCall &bindings, IDXGISwapChain *chain)
+		: program(program), bindings(bindings), chain(chain) { program.inputs = this; }
+	~DX12PresentInputs() { program.inputs = nullptr; }
+
+	ID3D12Device *Device()
+	{
+		if (!device && chain)
+			chain->GetDevice(IID_PPV_ARGS(&device));
+		return device.Get();
+	}
+
+	static float IaProperty(const void *context, std::optional<unsigned> vertexSlot, migoto::ResourceProperty property,
+		const DrawCallParameters &call)
+	{
+		auto *inputs = static_cast<const DX12PresentProgram *>(context)->inputs;
+		if (!inputs)
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		const auto &bindings = inputs->bindings;
+		const std::wstring *name = &bindings.indexResource;
+		if (vertexSlot) {
+			const auto it = std::ranges::find(bindings.vertexBuffers, *vertexSlot,
+				&std::pair<UINT, std::wstring>::first);
+			if (it == bindings.vertexBuffers.end())
+				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			name = &it->second;
+		}
+		return name->empty() ? ResourcePropertyResult::RESOURCE_NOT_FOUND :
+			DX12PresentIaProperty(inputs->Device(), *name, vertexSlot.has_value(), property, call);
+	}
+
+private:
+	DX12PresentProgram &program;
+	const DX12PresentCall &bindings;
+	IDXGISwapChain *chain;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
 };
 
 namespace {
@@ -48,9 +92,17 @@ bool IsPresentDraw(Bunny::CommandListActionKind kind)
 		Bunny::IsIndirectGraphicsDraw(kind);
 }
 
-bool IsNamedBinding(const std::wstring &value)
+bool IsNamedBinding(const Bunny::CommandListAction &action)
 {
-	const auto name = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(value);
+	// Namespace resolution prefixes a bare source with "Resource". Check the
+	// original spelling so a game slot never becomes an owned Mod binding.
+	auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.value);
+	if (action.preserveSrvOnNull)
+		Bunny::MigotoCommandListParserText::StripUnlessNull(source);
+	Bunny::CommandListTarget gameSlot;
+	if (Bunny::MigotoCommandListParser::ParseTarget(source, &gameSlot))
+		return false;
+	const auto name = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
 	return !_wcsicmp(name.c_str(), L"null") || MigotoIniCommandListUtils::StartsWithI(name, L"Resource");
 }
 
@@ -72,14 +124,14 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::ResourceAssignment:
 		return bool(action.preparedResourceReference);
 	case Kind::SetVertexBuffer:
-		return action.target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && IsNamedBinding(action.resource);
+		return action.target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && IsNamedBinding(action);
 	case Kind::SetIndexBuffer:
-		return IsNamedBinding(action.resource);
+		return IsNamedBinding(action);
 	case Kind::SetShaderResource:
 		return action.target.stage == Bunny::CommandListShaderStage::Pixel &&
 			action.target.slot < Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount &&
 			action.target.slot != static_cast<UINT>(iniParamsRegister) &&
-			IsNamedBinding(action.resource);
+			IsNamedBinding(action);
 	case Kind::SetShader:
 		return element;
 	case Kind::SetRenderState:
@@ -121,16 +173,170 @@ void BindPresentSlot(std::vector<std::pair<UINT, T>> &slots, UINT slot, T value)
 		found->second = std::move(value);
 	}
 }
+// Calculate which IA slots must already be owned when a phase starts. Slot
+// writes persist through calls and explicit null bindings. An abort exits the
+// whole phase; native Present still starts post after an aborted pre.
+using IaSlots = std::optional<UINT64>;
+
+void IntersectExits(IaSlots &allPaths, IaSlots path)
+{
+	if (path)
+		allPaths = allPaths ? *allPaths & *path : *path;
+}
+
+struct PresentIaFlow {
+	UINT64 readsBeforeWrite = 0;
+	IaSlots normal = 0, aborted;
+
+	void Append(const PresentIaFlow &next)
+	{
+		if (!normal)
+			return;
+		readsBeforeWrite |= next.readsBeforeWrite & ~*normal;
+		if (next.aborted)
+			IntersectExits(aborted, *normal | *next.aborted);
+		normal = next.normal ? IaSlots(*normal | *next.normal) : std::nullopt;
+	}
+
+	void Merge(const PresentIaFlow &other)
+	{
+		readsBeforeWrite |= other.readsBeforeWrite;
+		IntersectExits(normal, other.normal);
+		IntersectExits(aborted, other.aborted);
+	}
+};
+
+struct PresentIaBranch {
+	PresentIaFlow prefix;
+	PresentIaFlow alternatives{0, std::nullopt, std::nullopt};
+	bool hasElse = false;
+};
+
+class PresentIaAnalysis {
+public:
+	using Reads = std::unordered_map<const Bunny::CommandListAction *, UINT64>;
+
+	static Reads CollectReads(const Bunny::CpuCommandLists &lists)
+	{
+		Reads reads;
+		for (const auto &[name, list] : lists) {
+			for (const auto *phase : {&list.pre, &list.post}) {
+				for (const auto &action : *phase) {
+					UINT64 slots = 0;
+					Dx12CommandBindingProperties(action, &slots);
+					if (slots)
+						reads.emplace(&action, slots);
+				}
+			}
+		}
+		return reads;
+	}
+
+	PresentIaAnalysis(const Bunny::CpuCommandLists &lists, const Bunny::CommandFrameLimits *limits, const Reads &reads)
+		: lists(lists), limits(limits), reads(reads) {}
+
+	bool IsSelfContained()
+	{
+		auto pre = Phase(L"present", false, 0);
+		IntersectExits(pre.normal, pre.aborted);
+		pre.Append(Phase(L"present", true, 0));
+		return valid && !pre.readsBeforeWrite;
+	}
+
+private:
+	const Bunny::CpuCommandLists &lists;
+	const Bunny::CommandFrameLimits *limits;
+	const Reads &reads;
+	// A list can be reached from several parents. Analyze each phase at most
+	// once per call depth. Recursive graphs retain the game recording path.
+	std::unordered_map<const Bunny::CpuCommandList *, std::unordered_map<unsigned, PresentIaFlow>> cache;
+	std::unordered_set<const Bunny::CpuCommandList *> active;
+	bool valid = true;
+
+	PresentIaFlow Phase(const std::wstring &name, bool post, unsigned depth)
+	{
+		using Kind = Bunny::CommandListActionKind;
+		const auto &list = lists.at(name);
+		const auto &actions = post ? list.post : list.pre;
+		if (actions.empty() || !valid)
+			return {};
+		if (depth > Bunny::MaxCommandListDepth || active.contains(&list)) {
+			valid = false;
+			return {};
+		}
+		auto &phases = cache[&list];
+		const unsigned key = 2 * depth + static_cast<unsigned>(post);
+		if (const auto it = phases.find(key); it != phases.end())
+			return it->second;
+		active.insert(&list);
+		std::vector<PresentIaBranch> branches;
+		PresentIaFlow flow;
+		for (const auto &action : actions) {
+			const auto found = reads.find(&action);
+			PresentIaFlow step;
+			if (found != reads.end())
+				step.readsBeforeWrite = found->second;
+			if (action.kind == Kind::ControlFlow) {
+				if (action.key.starts_with(L"if ")) {
+					flow.Append(step);
+					branches.push_back({flow});
+					flow = {};
+				} else if (!branches.empty()) {
+					auto &branch = branches.back();
+					branch.alternatives.Merge(flow);
+					if (action.key == L"endif") {
+						if (!branch.hasElse)
+							branch.alternatives.Merge({});
+						flow = branch.prefix;
+						flow.Append(branch.alternatives);
+						branches.pop_back();
+					} else {
+						branch.hasElse |= action.key == L"else";
+						flow = step;
+					}
+				}
+				continue;
+			}
+			if (action.kind == Kind::HandlingAbort) {
+				step.normal.reset();
+				step.aborted = 0;
+			} else if (action.kind == Kind::SetIndexBuffer) {
+				step.normal = DX12ActiveIaState::IndexPropertyBit;
+			} else if (action.kind == Kind::SetVertexBuffer) {
+				step.normal = UINT64{1} << action.target.slot;
+			} else if (action.kind == Kind::Run && flow.normal) {
+				const auto child = Bunny::IniDocumentText::ToLower(action.commandList);
+				const bool shader = Bunny::IsCpuCustomShader(child);
+				bool childPost = post;
+				migoto::RunExplicitCommandListPhases(shader || action.key != L"run", childPost, [&] {
+					if (step.normal)
+						step.Append(Phase(child, childPost, depth + 1));
+				});
+				if (shader && Bunny::FindCommandFrameLimit(limits, child))
+					step.Merge({}); // A shader over its quota executes neither phase.
+			}
+			flow.Append(step);
+		}
+		valid &= branches.empty();
+		active.erase(&list);
+		phases.emplace(key, flow);
+		return flow;
+	}
+};
+
 } // namespace
 
 std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini, const DX12CustomShaderElementMap &elements,
-	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, int iniParamsRegister, bool &hasElementPresets)
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, int iniParamsRegister, bool &hasElementPresets, bool &readsGameIa)
 {
 	hasElementPresets = false;
+	readsGameIa = false;
 	auto lists = Bunny::CompileCpuCommandLists(ini, {L"Present"}, true);
 	const auto root = lists.find(L"present");
 	if (root == lists.end() || (root->second.pre.empty() && root->second.post.empty()))
 		return {};
+	const auto iaReads = PresentIaAnalysis::CollectReads(lists);
+	readsGameIa = !iaReads.empty(); // Any early fallback can still reach explicit post calls.
 	// The first game draw can arrive concurrently with Present. Choose the
 	// sampling point from the reachable configuration, never a racy queue probe.
 	hasElementPresets = std::ranges::any_of(elements, [&](const auto &item) {
@@ -162,8 +368,7 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 				if (program->elements.empty() && (action.kind == Kind::SetShaderResource ||
 					action.kind == Kind::SetIndexBuffer || action.kind == Kind::SetVertexBuffer))
 					return {};
-				if (!CanRunAtPresent(action, element, iniParamsRegister) ||
-					(Dx12CommandBindingProperties(action) & MigotoCommandVmUtils::IaProperties))
+				if (!CanRunAtPresent(action, element, iniParamsRegister))
 					return {};
 				if (action.kind == Kind::SetVertexBuffer) {
 					hasVertexBindings = true;
@@ -186,6 +391,15 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 	if (hasVertexBindings && std::any_of(program->elements.begin(), program->elements.end(),
 		[](const auto &entry) { return NeedsGameInputLayout(entry.second); }))
 		return {};
+	if (!iaReads.empty()) {
+		if (!PresentIaAnalysis(lists, frameLimits.get(), iaReads).IsSelfContained())
+			return {};
+		for (auto &[name, list] : lists) {
+			list.vm.resourceContext = program.get();
+			list.vm.iaProperty = DX12PresentInputs::IaProperty;
+		}
+	}
+	readsGameIa = false;
 	program->frameLimits = std::move(frameLimits);
 	program->lists = std::move(lists);
 	return program;
@@ -246,12 +460,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		shader = parent;
 		return completed;
 	};
-	Microsoft::WRL::ComPtr<ID3D12Device> textureDevice;
-	const auto getDevice = [&]() {
-		if (!textureDevice && swapChain)
-			swapChain->GetDevice(IID_PPV_ARGS(&textureDevice));
-		return textureDevice.Get();
-	};
+	DX12PresentInputs inputs(program, call, swapChain);
 	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
 		using Kind = Bunny::CommandListActionKind;
 		if (action.kind == Kind::SignalPreset && elementSignals) {
@@ -261,7 +470,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			const auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
 			const auto name = gResourceAliases.Resolve(source);
 			std::shared_ptr<const DX12TextureView> view;
-			if (!name.empty() && DX12DrawTextureCaptureUtils::ReadNamedView(getDevice(), nullptr, nullptr, name, view)
+			if (!name.empty() && DX12DrawTextureCaptureUtils::ReadNamedView(inputs.Device(), nullptr, nullptr, name, view)
 				!= DX12NamedTextureResult::Resolved)
 				view.reset();
 			if (view || !action.preserveSrvOnNull || !_wcsicmp(source.c_str(), L"null"))
@@ -272,7 +481,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			call.indexResource = ResolvePresentBinding(action.resource);
 		} else if (action.kind == Kind::ResourceAssignment) {
 			Bunny::ResourceCopyAdmission admission(program.frameLimits.get(), action.resource);
-			DX12CommandListExecutor::AssignNamedReference(action, getDevice(), nullptr, nullptr, generation, &admission);
+			DX12CommandListExecutor::AssignNamedReference(action, inputs.Device(), nullptr, nullptr, generation, &admission);
 		} else if (IsPresentDraw(action.kind) && shader) {
 			DX12ModIaReplacement::DrawCall draw;
 			std::wstring argumentBuffer;

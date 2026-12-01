@@ -8,6 +8,8 @@ namespace Bunny {
 // Standalone scalar lists share local variables across pre and post. Each
 // root callback starts a fresh abort chain. Compiling only reachable sections
 // keeps unrelated draw-time lists out of these CPU paths.
+inline constexpr unsigned MaxCommandListDepth = 16;
+
 struct PhasedCommandList {
 	std::vector<CommandListAction> pre, post;
 };
@@ -144,7 +146,7 @@ template<class Lists, class ExecutionFor, class Allow, class Apply, class Invoke
 bool RunPhasedCommandList(Lists &lists, const std::wstring &name, bool post, const ExecutionFor &executionFor,
 	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke)
 {
-	if (depth > 16 || !allow(name))
+	if (depth > MaxCommandListDepth || !allow(name))
 		return true;
 	const auto it = lists.find(IniDocumentText::ToLower(name));
 	if (it == lists.end())

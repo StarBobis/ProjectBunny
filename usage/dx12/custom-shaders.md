@@ -103,6 +103,8 @@ run = CustomShaderPanel
 
 独立元素可以逐条改绑或清空 `vb0` 至 `vb31`。自动计数始终使用当前 VB0。优先采用资源的 `stride`，省略时按 `format` 的元素大小计算，两者均缺省时按整个缓冲区作为一个元素。VB0 缺失、数据不足一个元素或步长超过 2048 字节时，自动绘制会跳过。独立 Present 使用空输入布局。顶点着色器从 `POSITION`、`TEXCOORD` 等属性读取数据时需要游戏输入布局，相关调用链走游戏绘制入口。
 
+在独立元素内，可用 `ib->size` 或 `vb0->stride` 等表达式检查当前绑定。先在 `[Present]` 中指定缓冲区，再在 `post run` 调用的 CustomShader 中读取即可。属性和返回值见[读取当前顶点和索引缓冲](./expressions.md#读取当前顶点和索引缓冲)。
+
 ### Present 间接绘制
 
 在 `[Present]` 调用的独立图形 CustomShader 中，可以把绘制参数写入 Mod 的只读 `Buffer`。例如，以下文件在偏移 0 存放非索引绘制参数，在偏移 16 存放索引绘制参数。

@@ -1055,6 +1055,23 @@ bool DX12ModRecordPresentOverlay(
 	return anyDrawn;
 }
 
+float DX12PresentIaProperty(ID3D12Device *device, const std::wstring &name, bool vertex, migoto::ResourceProperty property,
+	const DrawCallParameters &call)
+{
+	if (!device || name.empty())
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	std::lock_guard lock(Bunny::DX12PresentOverlayChannel::ComposeMutex());
+	UpdateCustomShaderGeneration();
+	auto *channel = Bunny::DX12PresentOverlayChannel::ForDevice(device);
+	if (!channel)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	const auto &buffer = channel->ResolveInputBuffer(name);
+	if (!buffer.resource)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	const UINT64 bytes = property == migoto::ResourceProperty::ByteSize ? buffer.resource->GetDesc().Width : 0;
+	return vertex ? IaViewProperty(buffer.vertex, property, call, bytes) : IaViewProperty(buffer.index, property, call, bytes);
+}
+
 // Composes every overlay source for one frame into a single command list and
 // submits it exactly once, bracketed by one back-buffer barrier pair.
 //

@@ -3105,6 +3105,65 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		"[ResourceNarrow]\nformat=R16_UINT\nfilename=narrow.ib\n[ResourceWide]\nformat=R32_UINT\nfilename=wide.ib\n"
 		"[ResourceAuto]\nformat=R32_UINT\nfilename=auto.ib\n[ResourceBadFormat]\nformat=R32_FLOAT\nfilename=wide.ib\n"
 		"[ResourceLate]\nformat=R32_UINT\nfilename=late.ib\n";
+	load("[Present]\nResourceChosen=ref ResourceNarrow\nib=ResourceChosen\nvb31=ResourceWide\n"
+		"ResourceChosen=ref ResourceWide\npost run=CustomShaderOwned\n"
+		"[CustomShaderOwned]\nvs=indexed-vs.hlsl\nps=indexed-ps.hlsl\ncull=none\nx2=2\ny2=1\nz2=0\nw2=0\n"
+		"if ib->size == 8 && ib->stride == 2 && ib->format == DXGI_FORMAT_R16_UINT && ib->offset == 0"
+		" && vb31->size == 20 && vb31->stride == 4 && vb31->format == -1 && vb31->offset == 0\n"
+		"y2=4\nendif\ndraw=3,0\n"
+		"[ResourceNarrow]\nformat=R16_UINT\nfilename=narrow.ib\n[ResourceWide]\nformat=R32_UINT\nfilename=wide.ib\n");
+	Check(chain->Present(0, 0));
+	const auto ownedPixels = ReadPresentPixels(device, queue, chain);
+	if (ownedPixels != std::array<UINT, 2>{0xffffffff, 0xffffffff})
+		std::fprintf(stderr, "Present IA getter pixels %08x %08x, draw hook pending %u\n",
+			ownedPixels[0], ownedPixels[1], DX12ModPresentReplacementPendingForCurrentPresent() ? 1u : 0u);
+	Require(ownedPixels == std::array<UINT, 2>{0xffffffff, 0xffffffff} && !DX12ModPresentReplacementPendingForCurrentPresent(),
+		"standalone Present reads its pre-bound index and vertex resources across the native Present");
+	const std::string routeShader = "[CustomShaderRoute]\nvs=indexed-vs.hlsl\nps=indexed-ps.hlsl\ncull=none\n"
+		"x2=2\nz2=0\nw2=0\ny2=1\nif ib->stride==2\ny2=2\nelse if ib->size==20\ny2=3\nelse if ib->format==-2\ny2=4\nendif\ndraw=3,0\n"
+		"[ResourceNarrow]\nformat=R16_UINT\nfilename=narrow.ib\n[ResourceWide]\nformat=R32_UINT\nfilename=wide.ib\n"
+		"[ShaderOverrideUnrelated]\nhash=0123456789abcdef\nhandling=skip\n";
+	const std::string choose = "global $variant=0\n[Present]\nrun=CommandListChoose\npost run=CustomShaderRoute\n"
+		"[CommandListChoose]\nif $variant==0\nib=ResourceNarrow\nelse if $variant==1\nib=ResourceWide\n"
+		"else\nib=null\nendif\n";
+	load(choose + routeShader);
+	Require(!DX12ModPresentReplacementPendingForCurrentPresent() && !(DX12ModGetHotPathFlags() & DX12_MOD_HOT_IA_PROPERTY),
+		"every branch owns the index binding, so an unrelated game override needs no IA observations");
+	const std::array<UINT, 3> colors{0xff00ff00, 0xffff0000, 0xffffffff};
+	for (UINT i = 0; i < colors.size(); ++i) {
+		MigotoCommandVmUtils::SetGlobal(L"$variant", i);
+		Check(chain->Present(0, 0));
+		Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{colors[i], colors[i]},
+			"each branch supplies its own R16, R32, or null index view");
+	}
+	MigotoCommandVmUtils::SetGlobal(L"$variant", 0);
+	DX12PresentCall interrupted;
+	ComPtr<IDXGISwapChain3> native;
+	Check(DX12Wrapper::Unwrap(chain)->QueryInterface(IID_PPV_ARGS(&native)));
+	DX12ModRunPresentPhase(native.Get(), interrupted, false);
+	Require(!interrupted.indexResource.empty(), "pre assigned its index binding before reload");
+	load("global $interrupted=0\n[Present]\nib=ResourceWide\npost $interrupted=ib->size\npost run=CustomShaderRoute\n" + routeShader);
+	DX12ModRunPresentPhase(native.Get(), interrupted, true);
+	MigotoCommandVmUtils::State vm;
+	Require(interrupted.indexResource.empty() && vm.Evaluate(L"$interrupted") == -2,
+		"post following a reload never reads a previous generation's pre binding");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$interrupted") == 20, "the next complete Present reads the new generation's binding");
+	const auto routesToGame = [&](const std::string &source) {
+		load(source + routeShader);
+		if (!DX12ModPresentReplacementPendingForCurrentPresent() || !(DX12ModGetHotPathFlags() & DX12_MOD_HOT_IA_PROPERTY))
+			std::fprintf(stderr, "Unexpected Present route (pending=%u, flags=%x) for %s\n",
+				DX12ModPresentReplacementPendingForCurrentPresent() ? 1u : 0u, DX12ModGetHotPathFlags(), source.c_str());
+		Require(DX12ModPresentReplacementPendingForCurrentPresent() && (DX12ModGetHotPathFlags() & DX12_MOD_HOT_IA_PROPERTY),
+			"a possible read before an owned binding keeps the game draw context");
+	};
+	routesToGame("global $take=0\n[Present]\nif $take\nib=ResourceNarrow\nendif\npost run=CustomShaderRoute\n");
+	routesToGame("[Present]\nvb31=ResourceWide\npost run=CustomShaderRoute\n");
+	routesToGame("[Present]\nib=ResourceNarrow\nps-t0=ps-t1\npost run=CustomShaderRoute\n");
+	routesToGame("[Present]\nib=ref vb3\npost run=CustomShaderRoute\n");
+	routesToGame("global $stop=0\n[Present]\nif $stop\nhandling=abort\nendif\nib=ResourceNarrow\npost run=CustomShaderRoute\n");
+	routesToGame("[Present]\nrun=CustomShaderLimited\npost run=CustomShaderRoute\n[CustomShaderLimited]\n"
+		"max_executions_per_frame=1\nvs=indexed-vs.hlsl\nps=indexed-ps.hlsl\nib=ResourceNarrow\ndraw=3,0\n");
 	load(ini);
 	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "owned index bindings run without a game draw");
 	DXGI_PRESENT_PARAMETERS parameters{};
@@ -3123,8 +3182,6 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		"reload reads changed index bytes and retries a previously missing resource");
 	// Hold a real overlay submission while reloading. Advance the ordinary resource
 	// retirement clock without blocking DXGI on the deliberately stalled queue.
-	ComPtr<IDXGISwapChain3> native;
-	Check(DX12Wrapper::Unwrap(chain)->QueryInterface(IID_PPV_ARGS(&native)));
 	ComPtr<ID3D12Fence> gate;
 	Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
 	MigotoCommandVmUtils::SetGlobal(L"$mode", 1);

@@ -144,6 +144,7 @@ public:
 		bool ok = true;
 		bool usesWindowSnapshot = false;
 		unsigned bindingProperties = 0;
+		std::uint64_t iaSlots = 0;
 		Mode mode;
 		std::optional<FrameTiming> timingSample;
 	private:
@@ -267,12 +268,14 @@ public:
 
 		static bool ValidSyntax(const std::wstring &value) { return ValidSyntax(value, {}); }
 
-		static unsigned BindingProperties(const std::wstring &value)
+		static unsigned BindingProperties(const std::wstring &value, std::uint64_t *readIaSlots = nullptr)
 		{
 			if (value.find(L"->") == value.npos)
 				return 0;
 			ExpressionParser parser(value, {}, Mode::Validate);
 			parser.Parse();
+			if (parser.ok && readIaSlots)
+				*readIaSlots |= parser.iaSlots;
 			return parser.ok ? parser.bindingProperties : 0;
 		}
 
@@ -573,6 +576,7 @@ public:
 							}
 							if (mode == Mode::Validate) {
 								bindingProperties |= IaProperties;
+								iaSlots |= std::uint64_t{1} << (index ? 32u : slot);
 								return 0;
 							}
 							return context.iaProperty && context.call ? context.iaProperty(context.resourceContext,

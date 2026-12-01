@@ -559,6 +559,49 @@ def run_analysis_options(client, target, work):
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     print("PASS DX12 analysis options in twenty-eight WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
+    check_present_only_ia(client, pid, work, cfg, base)
+
+
+def check_present_only_ia(client, pid, work, cfg, base):
+    marker = work / "present-only"
+    sample = work / "present-only.sample"
+    done = work / "present-only.done"
+
+    def wait_for_present():
+        sample.touch()
+        until(done.is_file, bool)
+        done.unlink()
+
+    (work / "present-ia-vs.hlsl").write_text(
+        "float4 main(uint i:SV_VertexID):SV_Position{return float4(i==1?3:-1,i==2?3:-1,0,1);}", encoding="ascii")
+    (work / "present-ia-ps.hlsl").write_text("float4 main():SV_Target{return 1;}", encoding="ascii")
+    index = work / "present-index.ib"
+    index.write_bytes(bytes(8))
+    (work / "present-vertex.vb").write_bytes(bytes(48))
+    rules = ("\n[Include]\nuser_config=present-ia.ini\n[Constants]\nglobal persist $index_bytes=0\n"
+             "global persist $vertex_stride=0\nglobal persist $index_format=0\n"
+             "[ResourcePresentIndex]\nformat=R16_UINT\nfilename=present-index.ib\n"
+             "[ResourcePresentVertex]\nstride=12\nfilename=present-vertex.vb\n"
+             "[Present]\nib=ResourcePresentIndex\nvb31=ResourcePresentVertex\npost run=CustomShaderPresentIa\n"
+             "[CustomShaderPresentIa]\nvs=present-ia-vs.hlsl\nps=present-ia-ps.hlsl\n"
+             "$index_bytes=ib->size\n$vertex_stride=vb31->stride\n$index_format=ib->format\ndraw=3,0\n")
+    marker.touch()
+    try:
+        wait_for_present()
+        cfg.write_text(base + rules, encoding="utf-8")
+        client.tool("reload", pid=pid)
+        for width in (8, 16):
+            wait_for_present()
+            index.write_bytes(bytes(16))
+            client.tool("reload", pid=pid)
+            values = (work / "present-ia.ini").read_text(encoding="utf-8-sig").splitlines()
+            require(all(value in values for value in (
+                f"$index_bytes = {width}", "$vertex_stride = 12", "$index_format = 57")), values)
+    finally:
+        cfg.write_text(base, encoding="utf-8")
+        marker.unlink()
+    print("PASS standalone Present reads IA buffers with no game draw and observes changed allocation size after F10")
+
 
 
 def run(client, target, work):

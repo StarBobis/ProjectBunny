@@ -946,27 +946,27 @@ struct RecordingRequirements {
 	unsigned bindingProperties = 0;
 };
 
-unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action)
+unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UINT64 *readIaSlots)
 {
 	using Kind = Bunny::CommandListActionKind;
 	using Parser = MigotoCommandVmUtils::ExpressionParser;
 	if (action.kind == Kind::ControlFlow) {
 		for (const std::wstring_view prefix : {L"if ", L"elif ", L"else if "})
 			if (action.key.starts_with(prefix))
-				return Parser::BindingProperties(action.key.substr(prefix.size()));
+				return Parser::BindingProperties(action.key.substr(prefix.size()), readIaSlots);
 	} else if (action.kind == Kind::VariableAssignment || action.kind == Kind::LocalVariableAssignment ||
 		action.kind == Kind::SetShaderConstant) {
-		return Parser::BindingProperties(action.value);
+		return Parser::BindingProperties(action.value, readIaSlots);
 	}
-	unsigned stages = action.inputLayout ? Parser::BindingProperties(action.inputLayout->indexExpression) : 0;
+	unsigned stages = action.inputLayout ? Parser::BindingProperties(action.inputLayout->indexExpression, readIaSlots) : 0;
 	for (const auto &argument : action.drawExpressions)
-		stages |= Parser::BindingProperties(argument.second);
+		stages |= Parser::BindingProperties(argument.second, readIaSlots);
 	return stages;
 }
 
 static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListMap &lists,
 	const Bunny::ShaderOverrideMap &shaders, const Bunny::TextureOverrideMap &textures,
-	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap *elements = nullptr)
+	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap *elements = nullptr, bool gamePresent = true)
 {
 	// Inspect reachable source actions at reload. An unsupported compiled plan may
 	// still execute an automatic draw through the VM when its condition is true.
@@ -1014,7 +1014,8 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	for (const auto &[hash, shader] : shaders)
 		scanOverride(shader);
 	scanPending(true);
-	pending.emplace_back(L"Present");
+	if (gamePresent)
+		pending.emplace_back(L"Present");
 	for (const auto &[hash, group] : textures)
 		for (const auto &texture : group)
 			scanOverride(texture);
@@ -1724,8 +1725,9 @@ bool DX12ModRuntimeLoad(
 		BindGraphicsShaderBodies(iniLoad.document, customShaderElements, !shaderOverrides.empty());
 	// Reflection and PSO creation share owned bytecode for this configuration.
 	Bunny::DX12CustomShaderCompile::ClearCache();
-	bool presentHasElementPresets = false;
-	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements, frameLimits, iniParamsRegister, presentHasElementPresets);
+	bool presentHasElementPresets = false, presentReadsGameIa = false;
+	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements, frameLimits,
+		iniParamsRegister, presentHasElementPresets, presentReadsGameIa);
 #if DX12_TIMING_BUILD
 	// TIMING-build trace: dump every registered hotkey binding so the log
 	// proves whether a binding was parsed and armed (key, modifiers, type,
@@ -1885,7 +1887,12 @@ bool DX12ModRuntimeLoad(
 		std::sort(hashes->begin(), hashes->end());
 		indexedDrawCandidates = std::move(hashes);
 	}
-	const auto requirements = FindRecordingRequirements(commandLists, shaderOverrides, textureOverrides, shaderRegexes, &customShaderElements);
+	auto requirements = FindRecordingRequirements(commandLists, shaderOverrides, textureOverrides, shaderRegexes,
+		&customShaderElements, !presentProgram);
+	// Explicit post calls belong to the phased Present graph. It can require
+	// the game IA even when the legacy recording list has no unqualified run.
+	if (presentReadsGameIa)
+		requirements.bindingProperties |= MigotoCommandVmUtils::IaProperties;
 	auto drawOverrideGate = ReadDrawOverrideGate(iniLoad.document, iniLoad.warnings);
 	bool gateNeedsIa = false;
 	if (!textureOverrides.empty() && !drawOverrideGate.slots.empty() && ReferencesDrawOverrideOperand(iniLoad.document)) {

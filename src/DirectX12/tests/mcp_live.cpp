@@ -683,6 +683,13 @@ int main()
 			Sleep(10);
 		if (Requested(L"crash"))
 			RaiseException(0xe0421234, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+		while (analysisOptions && Requested(L"present-only") && !Requested(L"stop")) {
+			const bool sample = Requested(L"present-only.sample");
+			Require(swap->Present(0, 0), "present without recording a game draw");
+			if (sample)
+				Require(MoveFileW(L"present-only.sample", L"present-only.done") ? S_OK : E_FAIL, "acknowledge Present");
+			Sleep(30);
+		}
 		const auto index = swap->GetCurrentBackBufferIndex();
 		if (wakeTraceTest) {
 			Require(queue->Wait(fence.Get(), frame - 1), "wait for already completed test frame");
