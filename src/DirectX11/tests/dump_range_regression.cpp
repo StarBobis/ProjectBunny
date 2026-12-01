@@ -103,6 +103,10 @@ void dumped_bytes(const std::filesystem::path& folder, const std::wstring& targe
 
 void exercise_dump(DumpFixture& fixture)
 {
+    std::wstring legacy_formats = L"dump_rt_dds dump_depth_dds dump_tex_dds";
+    FrameAnalysisChangeOptionsCommand options(&legacy_formats);
+    require_batch(static_cast<unsigned>(options.analyse_options) == 0x307,
+        "analyse_options: legacy DDS selectors include binary and all three requested bindings");
     auto& device = fixture.device; Registry registry;
     auto a = buffer(device, 64, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE);
     auto b = buffer(device, 64, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE);
@@ -144,7 +148,7 @@ void exercise_dump(DumpFixture& fixture)
         SUCCEEDED(device.native->CreateShaderResourceView(b.Get(), &desc, &vb)), "dump: native slot source views");
     set_slot(device, L'p', 3, va.Get()); set_slot(device, L'p', 4, vb.Get());
     CommandList slots;
-    require_batch(parse_dump(slots, L"buf ps-t[3:4]"), "dump: parser accepts slot range"); execute(slots, device);
+    require_batch(parse_dump(slots, L"dump_tex_dds ps-t[3:4]"), "dump: parser accepts slot range"); execute(slots, device);
     dumped_bytes(fixture.output.path, L"ps-t[3_4]-3", bytes_a);
     dumped_bytes(fixture.output.path, L"ps-t[3_4]-4", bytes_b);
     CommandList huge;

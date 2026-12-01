@@ -1946,7 +1946,7 @@ void ParseHuntingSection()
 
 	G->frame_analysis_registered = RegisterIniKeyBinding(L"Hunting", L"analyse_frame", AnalyseFrame, AnalyseFrameStop, noRepeat, NULL);
 	if (GetIniStringAndLog(L"Hunting", L"analyse_options", 0, buf, MAX_PATH)) {
-		G->def_analyse_options = parse_enum_option_string<wchar_t *, FrameAnalysisOptions>
+		G->def_analyse_options = parse_enum_option_string<const wchar_t *, FrameAnalysisOptions, wchar_t *>
 			(FrameAnalysisOptionNames, buf, NULL);
 	} else
 		G->def_analyse_options = FrameAnalysisOptions::INVALID;

@@ -421,6 +421,13 @@ def run_analysis_options(client, target, work):
     ps = int(calls["call.draw"]["ps"], 16)
     shader = f"\n[ShaderOverrideAnalysisCompute]\nhash={cs:016x}\n"
     graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
+    # DX11's legacy DDS selectors include binary buffers for the chosen bindings.
+    _, compute, graphics, ia = capture(shader + "analyse_options=DuMp_TeX_DdS\n" +
+        graphics_shader + "analyse_options=dump_depth_dds\n", {"SRV": "buf"}, verify_mips=True)
+    require(compute == {"SRV"} and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    _, compute, graphics, ia = capture(shader + "analyse_options=dump_rt_dds\n" +
+        graphics_shader + "analyse_options=dump_rt dDs\n", {"UAV": "buf"})
+    require(compute == {"UAV"} and graphics == {"RTV"} and not ia, (compute, graphics, ia))
     # The ordinary command and explicit post select this dispatch. The next game draw uses its defaults.
     _, compute, graphics, ia = capture(shader + "run=CommandListSelect\n[CommandListSelect]\n"
         "if thread_group_count_y == 1\nanalyse_options=DuMp_TeX  mystery\npost analyse_options=dump_cb\nendif\n"
@@ -460,7 +467,7 @@ def run_analysis_options(client, target, work):
     _, compute, graphics, ia = capture(shader + "analyse_options=dump_tex dump_rt\n" + graphics_shader +
         "analyse_options=dump_rt\n", {"SRV": "none", "UAV": "none"})
     require("UAV" not in compute and graphics == {"RTV"} and not ia, (compute, graphics, ia))
-    _, compute, graphics, ia = capture(shader + "analyse_options=buf txt\n" + graphics_shader +
+    _, compute, graphics, ia = capture(shader + "analyse_options=buf txt dds\n" + graphics_shader +
         "analyse_options=dump_vb buf txt\n")
     require(not compute and not graphics and ia == {"VB"}, (compute, graphics, ia))
     (work / "analysis-format-aliases").touch()
@@ -482,7 +489,7 @@ def run_analysis_options(client, target, work):
     (work / "analysis-mixed-depth").touch()
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
-    print("PASS DX12 analysis options in twelve WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
+    print("PASS DX12 analysis options in fourteen WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
 
 
 def run(client, target, work):

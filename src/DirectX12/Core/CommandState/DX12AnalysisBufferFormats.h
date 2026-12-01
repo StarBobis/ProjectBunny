@@ -1,9 +1,22 @@
 #pragma once
 
+#include "FrameAnalysisOptions.h"
+
 namespace DX12AnalysisOptions {
-// DX11 bind-selection bits. dump_rt includes both RTV and UAV bindings.
-enum Binding : unsigned { Rt = 1, Depth = 2, Srv = 4, Cb = 8, Vb = 16, Ib = 32, All = 63, Persist = 0x8000 };
-constexpr unsigned Binary = 0x200, Text = 0x400, BothFormats = Binary | Text;
+constexpr unsigned Bits(FrameAnalysisOptions option) { return static_cast<unsigned>(option); }
+
+constexpr unsigned Rt = Bits(FrameAnalysisOptions::DUMP_RT);
+constexpr unsigned Depth = Bits(FrameAnalysisOptions::DUMP_DEPTH);
+constexpr unsigned Srv = Bits(FrameAnalysisOptions::DUMP_SRV);
+constexpr unsigned Cb = Bits(FrameAnalysisOptions::DUMP_CB);
+constexpr unsigned Vb = Bits(FrameAnalysisOptions::DUMP_VB);
+constexpr unsigned Ib = Bits(FrameAnalysisOptions::DUMP_IB);
+constexpr unsigned All = Rt | Depth | Srv | Cb | Vb | Ib;
+constexpr unsigned Persist = Bits(FrameAnalysisOptions::PERSIST);
+constexpr unsigned Binary = Bits(FrameAnalysisOptions::FMT_BUF_BIN);
+constexpr unsigned Text = Bits(FrameAnalysisOptions::FMT_BUF_TXT);
+constexpr unsigned BothFormats = Binary | Text;
+constexpr unsigned Supported = All | Persist | BothFormats | Bits(FrameAnalysisOptions::FMT_2D_DDS);
 constexpr unsigned DefaultOptions = All | BothFormats;
 
 constexpr unsigned BufferFormats(unsigned options, bool draw)

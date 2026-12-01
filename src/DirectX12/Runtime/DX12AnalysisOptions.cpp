@@ -68,7 +68,7 @@ void Call::Trigger(unsigned options)
 	if (options & Persist) {
 		std::lock_guard lock(selectionMutex);
 		if (activeSession == current->session)
-			persistent.store(options & DefaultOptions, std::memory_order_relaxed);
+			persistent.store(options & ~Persist, std::memory_order_relaxed);
 	} else {
 		current->oneShot = current->oneShot.value_or(0) | options;
 	}
