@@ -454,7 +454,11 @@ def run_analysis_options(client, target, work):
     require(compute == {"CBV"} and not graphics and ia == {"IB"}, (compute, graphics, ia))
     (work / "analysis-format-aliases").unlink()
     (work / "analysis-read-only-depth").touch()
-    _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
+    (work / "captured-graphics-texture").touch()
+    stage_formats = " && ".join(f"{stage}-t3->format == DXGI_FORMAT_R8G8B8A8_UNORM"
+                                for stage in ("vs", "hs", "ds", "gs", "ps"))
+    _, compute, graphics, ia = capture(graphics_shader + f"if {stage_formats}\nanalyse_options=dump_depth\nendif\n")
+    (work / "captured-graphics-texture").unlink()
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     (work / "analysis-read-only-depth").unlink()
     (work / "analysis-mixed-depth").touch()

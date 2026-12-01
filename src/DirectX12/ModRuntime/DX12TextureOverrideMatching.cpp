@@ -1,6 +1,7 @@
 // DX12TextureOverrideMatching.cpp: texture override matching: IA/descriptor candidate lookup and resolved bindings.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
+#include "../Core/Models/DX12ShaderStageAccess.h"
 #include <bit>
 
 
@@ -774,13 +775,8 @@ bool DescriptorBindingMatchesTarget(
 		return false;
 	if (binding.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL)
 		return true;
-	if (target.stage == Bunny::CommandListShaderStage::Vertex)
-		return binding.shaderVisibility == D3D12_SHADER_VISIBILITY_VERTEX;
-	if (target.stage == Bunny::CommandListShaderStage::Pixel)
-		return binding.shaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL;
-	if (target.stage == Bunny::CommandListShaderStage::Compute)
-		return true;
-	return false;
+	return target.stage == Bunny::CommandListShaderStage::Compute ||
+		binding.shaderVisibility == DX12ShaderStageAccess(target.stage).first;
 }
 
 

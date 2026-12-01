@@ -21,6 +21,7 @@
 
 #include "MigotoIniCommandListUtils.hpp"
 #include "IniExpressionNumbers.h"
+#include "IniShaderStage.h"
 #include "ShaderFilter.h"
 #include "IniSavedSettings.h"
 #include "IniBitwise.h"
@@ -101,7 +102,8 @@ public:
 	inline static std::atomic<FrameTiming> frameTiming{FrameTiming{0, 0, 0, 0}};
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
-	enum class SrvStage : unsigned { Pixel = 1, Compute = 2 };
+	using SrvStage = Bunny::CommandListShaderStage;
+	static constexpr unsigned GraphicsSrvFormats = 1, ComputeSrvFormats = 2;
 	using BoundSrvFormatReader = float (*)(const void *, SrvStage, unsigned);
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
 	using ResourcePropertyReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceProperty);
@@ -562,9 +564,9 @@ public:
 								ok = false;
 								return 0;
 							}
-							const auto stage = towlower(name[0]) == L'p' ? SrvStage::Pixel : SrvStage::Compute;
+							const auto stage = Bunny::ShaderStageFromInitial(towlower(name[0]));
 							if (mode == Mode::Validate) {
-								boundSrvStages |= static_cast<unsigned>(stage);
+								boundSrvStages |= stage == SrvStage::Compute ? ComputeSrvFormats : GraphicsSrvFormats;
 								return 0;
 							}
 							return context.boundSrvFormat ? context.boundSrvFormat(context.resourceContext, stage, slot)
@@ -756,7 +758,7 @@ public:
 				++pos;
 			// Consume the stage separator only for an actual register member, so subtraction still parses normally.
 			if (pos == start + 2 && pos + 2 < text->size() && (*text)[pos] == L'-' && towlower((*text)[pos + 1]) == L't' &&
-				(!_wcsnicmp(text->data() + start, L"ps", 2) || !_wcsnicmp(text->data() + start, L"cs", 2))) {
+				towlower((*text)[start + 1]) == L's' && Bunny::ShaderStageFromInitial(towlower((*text)[start])) != SrvStage::Unknown) {
 				size_t end = pos + 2;
 				while (end < text->size() && (*text)[end] >= L'0' && (*text)[end] <= L'9')
 					++end;

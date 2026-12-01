@@ -1,7 +1,7 @@
 void TestBoundSrvFormats(ID3D12Device *device)
 {
 	const auto ini = std::filesystem::current_path() / (L"bound-srv-formats-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
-	constexpr UINT stages = DX12_MOD_HOT_PIXEL_SRV_FORMAT | DX12_MOD_HOT_COMPUTE_SRV_FORMAT;
+	constexpr UINT stages = DX12_MOD_HOT_GRAPHICS_SRV_FORMAT | DX12_MOD_HOT_COMPUTE_SRV_FORMAT;
 	const auto reload = [&](std::string_view condition, UINT expected) {
 		std::ofstream(ini) << "[ShaderOverrideBoundFormats]\nhash=0123456789abcdef\nrun=commandlistFORMAT\n"
 			"[CommandListFormat]\nif " << condition << "\nhandling=skip\nendif\n"
@@ -14,7 +14,11 @@ void TestBoundSrvFormats(ID3D12Device *device)
 		Require(actual == expected, "only reachable, valid slot expressions request stage tracking");
 	};
 	reload("ps-t128->format", 0);
-	reload("ps-t3->format", DX12_MOD_HOT_PIXEL_SRV_FORMAT);
+	reload("xs-t3->format", 0);
+	reload("gs-t128->format", 0);
+	for (const auto *getter : {"vs-t3->format", "HS-T3->format", "ds-t3->format", "gs-t3->format"})
+		reload(getter, DX12_MOD_HOT_GRAPHICS_SRV_FORMAT);
+	reload("ps-t3->format", DX12_MOD_HOT_GRAPHICS_SRV_FORMAT);
 	reload("cs-t127->format", DX12_MOD_HOT_COMPUTE_SRV_FORMAT);
 	reload("ps-t3->format || cs-t3->format", stages);
 
@@ -23,23 +27,27 @@ void TestBoundSrvFormats(ID3D12Device *device)
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "wrap bound SRV test device");
 	wrapped.Attach(static_cast<ID3D12Device *>(pointer));
 	const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, 0};
-	D3D12_ROOT_PARAMETER parameters[2]{};
+	D3D12_ROOT_PARAMETER parameters[5]{};
 	for (auto &p : parameters) {
 		p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 		p.DescriptorTable = {1, &range};
 	}
 	parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
 	parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-	const auto root = [&](UINT count) {
-		const D3D12_ROOT_SIGNATURE_DESC desc{count, parameters};
+	parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_HULL;
+	parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_DOMAIN;
+	parameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_GEOMETRY;
+	const auto root = [&](UINT count, D3D12_ROOT_SIGNATURE_FLAGS flags = D3D12_ROOT_SIGNATURE_FLAG_NONE) {
+		const D3D12_ROOT_SIGNATURE_DESC desc{count, parameters, 0, nullptr, flags};
 		ComPtr<ID3DBlob> encoded;
 		ComPtr<ID3D12RootSignature> signature;
 		Check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &encoded, nullptr));
 		Check(wrapped->CreateRootSignature(0, encoded->GetBufferPointer(), encoded->GetBufferSize(), IID_PPV_ARGS(&signature)));
 		return signature;
 	};
-	const auto graphics = root(2);
+	const auto graphics = root(5);
 	parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	const auto denyHull = root(1, D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS);
 	parameters[1] = {};
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 	parameters[1].Descriptor.ShaderRegister = 127;
@@ -88,7 +96,21 @@ void TestBoundSrvFormats(ID3D12Device *device)
 	list->SetComputeRootDescriptorTable(0, next);
 	check(L"ps-t3->format", -2);
 	list->SetGraphicsRootDescriptorTable(1, gpu);
+	list->SetGraphicsRootDescriptorTable(2, gpu);
+	list->SetGraphicsRootDescriptorTable(3, next);
 	check(L"PS-T3->FORMAT", DXGI_FORMAT_R8G8B8A8_UINT);
+	check(L"Vs-t3->format", DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+	check(L"HS-T3->format", DXGI_FORMAT_R8G8B8A8_UINT);
+	check(L"ds-t3->format", DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+	check(L"gs-t3->format", -2);
+	list->SetGraphicsRootDescriptorTable(4, gpu);
+	check(L"gs-t3->format", DXGI_FORMAT_R8G8B8A8_UINT);
+	list->SetGraphicsRootSignature(denyHull.Get());
+	list->SetGraphicsRootDescriptorTable(0, gpu);
+	check(L"gs-t3->format", DXGI_FORMAT_R8G8B8A8_UINT);
+	check(L"hs-t3->format", -2);
+	list->SetGraphicsRootSignature(graphics.Get());
+	list->SetGraphicsRootDescriptorTable(0, next);
 	check(L"cs-t3->format", DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
 	list->SetGraphicsRootDescriptorTable(1, next);
 	check(L"ps-t3->format", DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);

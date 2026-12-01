@@ -1,0 +1,18 @@
+#pragma once
+
+#include "IniShaderStage.h"
+#include <d3d12.h>
+#include <utility>
+
+inline std::pair<D3D12_SHADER_VISIBILITY, D3D12_ROOT_SIGNATURE_FLAGS> DX12ShaderStageAccess(Bunny::CommandListShaderStage stage)
+{
+	using Stage = Bunny::CommandListShaderStage;
+	switch (stage) {
+	case Stage::Vertex:   return {D3D12_SHADER_VISIBILITY_VERTEX, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS};
+	case Stage::Hull:     return {D3D12_SHADER_VISIBILITY_HULL, D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS};
+	case Stage::Domain:   return {D3D12_SHADER_VISIBILITY_DOMAIN, D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS};
+	case Stage::Geometry: return {D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS};
+	case Stage::Pixel:    return {D3D12_SHADER_VISIBILITY_PIXEL, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS};
+	default:              return {D3D12_SHADER_VISIBILITY_ALL, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+	}
+}

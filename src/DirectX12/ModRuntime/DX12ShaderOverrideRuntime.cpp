@@ -234,9 +234,9 @@ UINT32 DX12ModGetHotPathFlags()
 	}
 	if (CompleteLogical() && (hasDrawOverrideWork || present || (hasShaderOverrides && Enabled(Gate::ModDispatch)))) {
 		const unsigned stages = gBoundSrvFormatStages;
-		if (stages & static_cast<unsigned>(MigotoCommandVmUtils::SrvStage::Pixel))
-			flags |= DX12_MOD_HOT_PIXEL_SRV_FORMAT;
-		if (stages & static_cast<unsigned>(MigotoCommandVmUtils::SrvStage::Compute))
+		if (stages & MigotoCommandVmUtils::GraphicsSrvFormats)
+			flags |= DX12_MOD_HOT_GRAPHICS_SRV_FORMAT;
+		if (stages & MigotoCommandVmUtils::ComputeSrvFormats)
 			flags |= DX12_MOD_HOT_COMPUTE_SRV_FORMAT;
 	}
 	if (gHasDispatchResourceBindings != 0 && Enabled(Gate::ModDispatch))

@@ -17,6 +17,7 @@
 
 #include "CommandList.h"
 #include "ResourcePropertyResult.h"
+#include "IniShaderStage.h"
 #include <type_traits>
 
 #include <DDSTextureLoader.h>
@@ -9164,12 +9165,7 @@ IniParserResult ResourceCopyTarget::ParseTargetPool(const wchar_t*& target, size
 }
 
 static constexpr bool is_shader_resource(wchar_t shader_type) {
-	switch (shader_type) {
-		case L'v': case L'h': case L'd': case L'g': case L'p': case L'c':
-		return true;
-	default:
-		return false;
-	}
+	return Bunny::ShaderStageFromInitial(shader_type) != Bunny::CommandListShaderStage::Unknown;
 }
 
 constexpr bool token_equals(const wchar_t* str, size_t len, const wchar_t* token, size_t token_len)

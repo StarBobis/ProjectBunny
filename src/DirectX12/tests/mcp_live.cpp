@@ -409,7 +409,7 @@ int main()
 	D3D12_ROOT_PARAMETER pixelTable{};
 	pixelTable.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	pixelTable.DescriptorTable = {1, &pixelRange};
-	pixelTable.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	pixelTable.ShaderVisibility = analysisOptions ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL;
 	D3D12_ROOT_SIGNATURE_DESC renderRootDesc{1, &pixelTable};
 	renderRootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 	auto renderRoot = Root(device.Get(), renderRootDesc, serialize);
@@ -837,8 +837,9 @@ int main()
 		list->SetPipelineState(readOnlyDepth ? renderReadOnly.Get() : render.Get());
 		list->SetGraphicsRootSignature(renderRoot.Get());
 		const bool captureTexture = Requested(L"captured-graphics-texture");
+		const auto sampledState = analysisOptions ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 		if (captureTexture) {
-			Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+			Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sampledState);
 			auto graphicsSrv = srvHeap->GetGPUDescriptorHandleForHeapStart();
 			if (Requested(L"capture-copied-texture")) {
 				auto src = captureStaging->GetCPUDescriptorHandleForHeapStart();
@@ -876,7 +877,7 @@ int main()
 			list->DrawInstanced(3, 1, 0, 0);
 		}
 		Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
-		Transition(list.Get(), texture.Get(), captureTexture ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE :
+		Transition(list.Get(), texture.Get(), captureTexture ? sampledState :
 			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);

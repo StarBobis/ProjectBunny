@@ -1,5 +1,6 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12CustomCompute.h"
+#include "../Core/Models/DX12ShaderStageAccess.h"
 #include "Runtime/DX12IndirectCommand.h"
 #include "DX12ComputeDescriptorTables.h"
 #include "IniStoreIndex.h"
@@ -1055,19 +1056,6 @@ void DX12StoreCbv::Observe(DX12SimulateContext &state, bool graphics, UINT rootI
 	(graphics ? record.graphics : record.compute)[rootIndex] = identity;
 }
 
-static std::pair<D3D12_SHADER_VISIBILITY, D3D12_ROOT_SIGNATURE_FLAGS> StoreStageAccess(Bunny::CommandListShaderStage stage)
-{
-	using Stage = Bunny::CommandListShaderStage;
-	switch (stage) {
-	case Stage::Vertex:   return {D3D12_SHADER_VISIBILITY_VERTEX, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS};
-	case Stage::Hull:     return {D3D12_SHADER_VISIBILITY_HULL, D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS};
-	case Stage::Domain:   return {D3D12_SHADER_VISIBILITY_DOMAIN, D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS};
-	case Stage::Geometry: return {D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS};
-	case Stage::Pixel:    return {D3D12_SHADER_VISIBILITY_PIXEL, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS};
-	default:              return {D3D12_SHADER_VISIBILITY_ALL, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-	}
-}
-
 static ComPtr<ID3D12Resource> BoundStoreUpload(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const Bunny::CommandListTarget &target, UINT64 generation, UINT64 &bytes)
 {
@@ -1075,7 +1063,7 @@ static ComPtr<ID3D12Resource> BoundStoreUpload(ID3D12Device *device, ID3D12Graph
 	if (!state || state->recordingClosed || !state->storeCbv || state->storeCbv->generation != generation)
 		return {};
 	const bool graphics = target.stage != Bunny::CommandListShaderStage::Compute;
-	const auto [visibility, denyAccess] = StoreStageAccess(target.stage);
+	const auto [visibility, denyAccess] = DX12ShaderStageAccess(target.stage);
 	const auto &observed = graphics ? state->storeCbv->graphics : state->storeCbv->compute;
 	DX12RootSignatureSummary root;
 	if (!DX12GetRootSignatureSummary(graphics ? state->graphicsRootSignature : state->computeRootSignature, &root) || !root.parsed ||
@@ -1615,20 +1603,22 @@ static float ResourceFormatResult(DXGI_FORMAT format)
 		? ResourcePropertyResult::UNKNOWN : static_cast<float>(format);
 }
 
-static float CurrentSrvFormat(ID3D12GraphicsCommandList *list, bool compute, UINT slot,
+static float CurrentSrvFormat(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot,
 	std::optional<DXGI_FORMAT> assignedBuffer)
 {
+	const bool compute = stage == Bunny::CommandListShaderStage::Compute;
+	const auto [visibility, denied] = DX12ShaderStageAccess(stage);
 	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
 	const UINT64 epoch = DX12HotPathState::srvFormatEpoch[compute].load(std::memory_order_relaxed);
 	if (!state || !(epoch & 1) || state->srvObservations[compute].epoch != epoch)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	std::vector<DX12CurrentShaderResourceBinding> bindings;
 	if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(list, compute,
-		D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot, 0, &bindings))
+		D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot, 0, &bindings, denied))
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	for (const auto &binding : bindings) {
 		if (binding.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
-			(compute || binding.shaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL))
+			binding.shaderVisibility != visibility)
 			continue;
 		if (!state->srvObservations[compute].CanRead(epoch, binding.rootParameterIndex, binding.rootDescriptor) ||
 			(compute && (state->unknownIndirectRoots & (UINT64{1} << binding.rootParameterIndex))))
@@ -1669,9 +1659,9 @@ static float CurrentSrvFormat(ID3D12GraphicsCommandList *list, bool compute, UIN
 	return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 }
 
-float DX12BoundSrvFormat(ID3D12GraphicsCommandList *list, bool compute, UINT slot)
+float DX12BoundSrvFormat(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot)
 {
-	return CurrentSrvFormat(list, compute, slot, std::nullopt);
+	return CurrentSrvFormat(list, stage, slot, std::nullopt);
 }
 
 float DX12AssignedComputeSrvFormat(ID3D12Device *device, ID3D12GraphicsCommandList *list,
@@ -1701,7 +1691,7 @@ float DX12AssignedComputeSrvFormat(ID3D12Device *device, ID3D12GraphicsCommandLi
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	}
 	format = DeclaredLayout(reference.view, {format, 0}).format;
-	return callerSlot == UINT_MAX ? ResourceFormatResult(format) : CurrentSrvFormat(list, true, callerSlot, format);
+	return callerSlot == UINT_MAX ? ResourceFormatResult(format) : CurrentSrvFormat(list, Bunny::CommandListShaderStage::Compute, callerSlot, format);
 }
 
 static float ReadBufferProperty(const DX12ComputeBufferSnapshot &buffer, migoto::ResourceProperty property)

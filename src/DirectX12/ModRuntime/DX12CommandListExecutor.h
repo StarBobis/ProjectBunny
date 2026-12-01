@@ -2,6 +2,7 @@
 
 #include "DX12CustomCompute.h"
 #include "DX12DirectDrawSrv.h"
+#include "../Core/Models/DX12ShaderStageAccess.h"
 
 // Mod command-list execution: run a [CommandList] section's actions against the
 // game's command list, resolving texture-override targets as it goes.
@@ -1913,8 +1914,7 @@ public:
 	static bool OrderedPatchMatches(const DX12ModIaReplacement::DrawSrvTablePatch &patch,
 		const Bunny::CommandListTarget &target)
 	{
-		const auto stage = target.stage == Bunny::CommandListShaderStage::Vertex ?
-			D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
+		const auto stage = DX12ShaderStageAccess(target.stage).first;
 		return !patch.compute && (patch.layoutOnlyStage == D3D12_SHADER_VISIBILITY_ALL || patch.layoutOnlyStage == stage) &&
 			DescriptorBindingMatchesTarget(patch.binding, target);
 	}
@@ -1925,9 +1925,9 @@ public:
 			const auto found = mComputeResources.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
 			if (found != mComputeResources.end())
 				return DX12AssignedComputeSrvFormat(mDevice, mCommandList, mComputeSession.get(), found->second);
-			return DX12BoundSrvFormat(mCommandList, true, slot);
+			return DX12BoundSrvFormat(mCommandList, stage, slot);
 		}
-		const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, slot};
+		const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
 		if (mOrderedGraphicsSrvPatches) {
 			for (const auto &patch : *mOrderedGraphicsSrvPatches) {
 				if (patch.textureView && OrderedPatchMatches(patch, target))
@@ -1945,7 +1945,7 @@ public:
 			const auto format = assigned->second.bindings.front().binding.descriptor.viewFormat;
 			return format ? static_cast<float>(format) : ResourcePropertyResult::UNKNOWN;
 		}
-		return DX12BoundSrvFormat(mCommandList, false, slot);
+		return DX12BoundSrvFormat(mCommandList, stage, slot);
 	}
 
 	bool ReadGraphicsTexture(const Bunny::CommandListTarget &target, std::shared_ptr<const DX12TextureView> &view)

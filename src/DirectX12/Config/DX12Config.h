@@ -5,6 +5,7 @@
 
 #include "Core/DX12Diagnostics.h"
 #include "MigotoIniCommandListUtils.hpp"
+#include "IniShaderStage.h"
 #include "MigotoCommandVmUtils.hpp"
 #include "ShaderRegexExclusions.h"
 #include "ShaderRegexAssembly.h"
@@ -529,17 +530,6 @@ enum class CommandListTargetKind
 	UnorderedAccessView
 };
 
-enum class CommandListShaderStage
-{
-	Unknown,
-	Vertex,
-	Pixel,
-	Compute,
-	Hull,
-	Domain,
-	Geometry
-};
-
 class CommandListTarget
 {
 public:
@@ -910,17 +900,9 @@ static bool ParseStoreConstantBuffer(const std::wstring &operand, CommandListTar
 	if (text.size() < 6 || text.compare(1, 4, L"s-cb") ||
 		!ParseTargetSlot(text, 5, &slot) || slot >= 14)
 		return false;
-	using Stage = CommandListShaderStage;
-	Stage stage;
-	switch (text.front()) {
-	case L'v': stage = Stage::Vertex; break;
-	case L'h': stage = Stage::Hull; break;
-	case L'd': stage = Stage::Domain; break;
-	case L'g': stage = Stage::Geometry; break;
-	case L'p': stage = Stage::Pixel; break;
-	case L'c': stage = Stage::Compute; break;
-	default: return false;
-	}
+	const auto stage = ShaderStageFromInitial(text.front());
+	if (stage == CommandListShaderStage::Unknown)
+		return false;
 	target = {CommandListTargetKind::ConstantBuffer, stage, slot};
 	return true;
 }

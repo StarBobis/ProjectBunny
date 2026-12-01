@@ -116,12 +116,12 @@ public:
 
 	float BoundSrvFormat(MigotoCommandVmUtils::SrvStage stage, UINT slot) const
 	{
-		if (stage == MigotoCommandVmUtils::SrvStage::Pixel)
-			return executor ? executor->ReadBoundSrvFormat(stage, slot) : DX12BoundSrvFormat(list, false, slot);
+		if (stage != MigotoCommandVmUtils::SrvStage::Compute)
+			return executor ? executor->ReadBoundSrvFormat(stage, slot) : DX12BoundSrvFormat(list, stage, slot);
 		const auto &slots = shader && executor ? executor->mComputeResources : callerResources;
 		const auto found = slots.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
 		if (found == slots.end())
-			return DX12BoundSrvFormat(list, true, slot);
+			return DX12BoundSrvFormat(list, stage, slot);
 		return DX12AssignedComputeSrvFormat(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), found->second, shader ? UINT_MAX : slot);
 	}
 

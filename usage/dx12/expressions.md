@@ -122,9 +122,9 @@ Resource 段的 `width`、`height`、`array` 和 `mips` 接受整数和静态表
 
 一维纹理的 `->height` 为 1。缓冲的宽、高返回 -4，空资源的宽、高返回 -2。引用未声明的 Resource 段会使整条表达式失效，式中的随机函数也不会取样。名称先在当前 INI 命名空间查找，再查找全局名称。可以写 `Resource\命名空间\名称->array` 指定作用域。
 
-## 读取 PS 和 CS 槽的格式
+## 读取各阶段 SRV 槽的格式
 
-绘制或派发命令列表可以用 `ps-tN->format` 和 `cs-tN->format` 读取像素着色器和计算着色器的 SRV 格式。`N` 是寄存器空间 0 中的十进制槽号，范围为 0 到 127。
+绘制或派发命令列表可以用 `vs-tN->format`、`hs-tN->format`、`ds-tN->format`、`gs-tN->format`、`ps-tN->format` 和 `cs-tN->format` 读取对应着色阶段的 SRV 格式。相同槽号可以在不同阶段绑定不同视图。根签名禁止某个阶段访问时，读取该阶段的游戏槽返回 -2。`N` 是寄存器空间 0 中的十进制槽号，范围为 0 到 127。
 
 ```ini
 if ps-t3->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB

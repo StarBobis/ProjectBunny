@@ -114,7 +114,7 @@ public:
 		}
 
 		// Record a repeated heap binding as well when F10 has just enabled a getter.
-		if (runtimeState && (flags & (DX12HotPathState::FLAG_PIXEL_SRV_FORMAT | DX12HotPathState::FLAG_COMPUTE_SRV_FORMAT))) {
+		if (runtimeState && (flags & (DX12HotPathState::FLAG_GRAPHICS_SRV_FORMAT | DX12HotPathState::FLAG_COMPUTE_SRV_FORMAT))) {
 			for (unsigned stage = 0; stage < 2; ++stage)
 				if (auto *observed = runtimeState->srvObservations[stage].Observe(DX12HotPathState::srvFormatEpoch[stage].load(std::memory_order_relaxed)))
 					observed->heap = true;
