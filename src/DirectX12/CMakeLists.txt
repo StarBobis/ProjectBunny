@@ -309,6 +309,10 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py"
                 --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live>)
             set_tests_properties(dx12_mcp_live PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+            add_test(NAME dx12_enhanced_frame_rtv
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py"
+                --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live> --enhanced-frame-rtv-only)
+            set_tests_properties(dx12_enhanced_frame_rtv PROPERTIES RUN_SERIAL TRUE TIMEOUT 60 SKIP_RETURN_CODE 77)
         endif()
     endif()
 

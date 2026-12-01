@@ -506,6 +506,12 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 		&readbackCopyOk,
 		&copyBatchAborted));
 	for (DumpTask &task : tasks) {
+		if (task.isTexture && !task.ready && task.skipNote) {
+			DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "skipped", task, task.desc, task.sourceOffset,
+				task.copyBytes, task.sourceState, task.stateKnown, L"", L"", task.skipNote);
+			skipped++;
+			continue;
+		}
 		bool ok = task.directMap || task.copied;
 		if (task.directMap)
 			directMapTasks++;
@@ -560,6 +566,19 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 			continue;
 		}
 
+		const auto canonical = canonicalTaskByKey.find(task.dedupeKey);
+		if (task.isTexture && canonical != canonicalTaskByKey.end()) {
+			const DumpTask &source = tasks[canonical->second];
+			task.enhancedLayout = source.enhancedLayout;
+			task.sourceState = source.sourceState;
+			task.stateKnown = source.stateKnown;
+			if (!source.ready && source.skipNote) {
+				DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "skipped", task, task.desc, task.sourceOffset,
+					task.copyBytes, task.sourceState, task.stateKnown, L"", L"", source.skipNote);
+				skipped++;
+				continue;
+			}
+		}
 		auto dedupeIt = dedupePathByKey.find(task.dedupeKey);
 		if (dedupeIt == dedupePathByKey.end()) {
 			if (copyBatchAborted) {

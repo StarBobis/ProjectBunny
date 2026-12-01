@@ -1670,6 +1670,46 @@ def test_regex_cache(client, workload, work, debug):
     print("ShaderRegex disk cache: fresh processes, match/miss/patch, F10, corruption and read-only mode passed.")
 
 
+def run_enhanced_frame_rtv(client, target, work):
+    def call(tool, **args):
+        return client.tool(tool, pid=target.pid, **args)
+
+    until(lambda: client.tool("discover"), lambda r: target.pid in r["pids"] or target.poll() is not None, 45)
+    if target.poll() == 77:
+        raise SystemExit(77)
+    require(target.poll() is None, "enhanced frame workload exited before startup")
+    until(lambda: call("status"), lambda r: r["present"] >= 4)
+    if call("hunting")["enabled"]:
+        require(not call("hotkey", action="toggle_hunting")["hunting"], "reset Hunting")
+    require(call("hotkey", action="toggle_hunting")["hunting"], "enable Hunting")
+    for capture_index in range(2):
+        if capture_index:
+            # F8 directory names have one-second resolution.
+            time.sleep(1.05)
+        call("capture", kind="RTV")
+        done = until(lambda: call("capture_status"), lambda r: r["state"] != "pending", 40)
+        require(done["state"] == "ready", done)
+        row = next(row for row in done["items"] if row["kind"] == "RTV" and row.get("file"))
+        data = base64.b64decode(call("capture_bytes", name=row["file"])["bytes_base64"])
+        require(data[:4] == b"DDS " and struct.unpack_from("<II", data, 12) == (64, 64), row)
+        require(row.get("enhanced_layout") == 2 and not row["state_known"], row)
+        pixels = 148 if data[84:88] == b"DX10" else 128
+        center = pixels + 4 * (32 * 64 + 32)
+        require(data[pixels:pixels+4] == bytes((0, 255, 255, 255)) and
+                data[center:center+4] == bytes((255, 0, 0, 255)), row)
+        frame = call("status")["present"]
+        until(lambda: call("status"), lambda r: r["present"] >= frame + 3)
+    (work / "enhanced-frame-second-queue").touch()
+    until(lambda: (work / "enhanced-second-queue-submitted").exists(), bool)
+    time.sleep(1.05)
+    call("capture", kind="RTV")
+    done = until(lambda: call("capture_status"), lambda r: r["state"] != "pending", 40)
+    require(done["state"] == "ready", done)
+    skipped = next(row for row in done["items"] if row["kind"] == "RTV")
+    require(not skipped["file"] and not skipped["state_known"] and skipped["note"] == "unresolved_texture_layout", skipped)
+    print("Enhanced RTV: two captures preserved color and later draws, and a second queue left an explicit metadata row.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", required=True, type=Path)
@@ -1677,6 +1717,7 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--regex-cache-only", action="store_true")
     modes.add_argument("--submit-wake-only", action="store_true")
+    modes.add_argument("--enhanced-frame-rtv-only", action="store_true")
     modes.add_argument("--hunting-hud-only", action="store_true")
     parser.add_argument("--debug-layer", action="store_true")
     args = parser.parse_args()
@@ -1712,6 +1753,9 @@ if __name__ == "__main__":
                 "[Rendering]\noverride_directory=HUD Fixes\n"
                 "[CommandListUnexpectedMod]\nhandling = skip\n[Present]\nrun = CommandListUnexpectedMod\n",
                 encoding="ascii")
+        elif args.enhanced_frame_rtv_only:
+            (work / "enhanced-frame-rtv").touch()
+            (work / "d3dx.ini").write_text("[System]\nmcp_enabled=1\n[Hunting]\nhunting=2\n", encoding="ascii")
         elif args.submit_wake_only:
             (work / "submit-wake-test").touch()
             (work / "d3dx.ini").write_text("[System]\nmcp_enabled = 1\n", encoding="ascii")
@@ -1721,9 +1765,11 @@ if __name__ == "__main__":
             target = subprocess.Popen([str(workload)], cwd=work, stdout=log, stderr=log,
                                       creationflags=subprocess.CREATE_NO_WINDOW)
             try:
-                if args.hunting_hud_only or args.submit_wake_only:
+                if args.hunting_hud_only or args.submit_wake_only or args.enhanced_frame_rtv_only:
                     if args.hunting_hud_only:
                         run_hunting_hud_only(client, target, work)
+                    elif args.enhanced_frame_rtv_only:
+                        run_enhanced_frame_rtv(client, target, work)
                     else:
                         run_submit_wake(client, target, work)
                     (work / "stop").touch()

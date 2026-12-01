@@ -95,6 +95,55 @@ ComPtr<ID3D12Resource> Buffer(ID3D12Device *device, D3D12_HEAP_TYPE heap, D3D12_
 	return resource;
 }
 
+ComPtr<ID3D12Resource> CreateEnhancedFrameTarget(ID3D12Device *device, const DXGI_SWAP_CHAIN_DESC1 &swapDesc,
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv)
+{
+	ComPtr<ID3D12Device10> device10;
+	D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
+	if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options, sizeof(options))) ||
+		!options.EnhancedBarriersSupported) {
+		std::puts("Enhanced barriers unavailable on this WARP device.");
+		ExitProcess(77);
+	}
+	Require(device->QueryInterface(IID_PPV_ARGS(&device10)), "enhanced frame device");
+	D3D12_RESOURCE_DESC1 desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = swapDesc.Width;
+	desc.Height = swapDesc.Height;
+	desc.MipLevels = desc.DepthOrArraySize = desc.SampleDesc.Count = 1;
+	desc.Format = swapDesc.Format;
+	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+	heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+	D3D12_CLEAR_VALUE clear{desc.Format, {0, 1, 1, 1}};
+	ComPtr<ID3D12Resource> target;
+	Require(device10->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON,
+		&clear, nullptr, 0, nullptr, IID_PPV_ARGS(&target)), "enhanced frame texture");
+	target->SetName(L"EnhancedFrameColor");
+	device->CreateRenderTargetView(target.Get(), nullptr, rtv);
+	return target;
+}
+
+void BeginEnhancedFrameTarget(ID3D12GraphicsCommandList *list, ID3D12Resource *target)
+{
+	ComPtr<ID3D12GraphicsCommandList7> list7;
+	Require(list->QueryInterface(IID_PPV_ARGS(&list7)), "enhanced frame command list");
+	D3D12_TEXTURE_BARRIER barrier{};
+	barrier.SyncBefore = D3D12_BARRIER_SYNC_NONE;
+	barrier.SyncAfter = D3D12_BARRIER_SYNC_RENDER_TARGET;
+	barrier.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
+	barrier.AccessAfter = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+	barrier.LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON;
+	barrier.LayoutAfter = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+	barrier.pResource = target;
+	barrier.Subresources.IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	D3D12_BARRIER_GROUP group{};
+	group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+	group.NumBarriers = 1;
+	group.pTextureBarriers = &barrier;
+	list7->Barrier(1, &group);
+}
+
 void Transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource, D3D12_RESOURCE_STATES before,
 	D3D12_RESOURCE_STATES after)
 {
@@ -182,7 +231,8 @@ int main()
 	ComPtr<IDXGISwapChain3> swap;
 	D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
 	heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-	heapDesc.NumDescriptors = 2;
+	const bool testEnhancedFrame = Requested(L"enhanced-frame-rtv");
+	heapDesc.NumDescriptors = testEnhancedFrame ? 3 : 2;
 	ComPtr<ID3D12DescriptorHeap> rtvHeap;
 	Require(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvHeap)), "RTV heap");
 	const auto stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -206,6 +256,12 @@ int main()
 		}
 	};
 	createSwapChain();
+	ComPtr<ID3D12Resource> enhancedTarget;
+	D3D12_CPU_DESCRIPTOR_HANDLE enhancedRtv{rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr + 2 * stride};
+	if (testEnhancedFrame)
+		enhancedTarget = CreateEnhancedFrameTarget(device.Get(), swapDesc, enhancedRtv);
+	bool enhancedInitialized = false;
+	ComPtr<ID3D12CommandQueue> extraQueue;
 	unsigned recreated = 0;
 
 	const auto volatileRange = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
@@ -695,7 +751,15 @@ int main()
 		const D3D12_RECT scissor{0, 0, 64, 64};
 		list->RSSetViewports(1, &viewport);
 		list->RSSetScissorRects(1, &scissor);
-		list->OMSetRenderTargets(1, &rtvs[index], FALSE, nullptr);
+		if (enhancedTarget) {
+			if (!enhancedInitialized) {
+				BeginEnhancedFrameTarget(list.Get(), enhancedTarget.Get());
+				enhancedInitialized = true;
+			}
+			const float clear[]{0, 1, 1, 1};
+			list->ClearRenderTargetView(enhancedRtv, clear, 0, nullptr);
+		}
+		list->OMSetRenderTargets(1, enhancedTarget ? &enhancedRtv : &rtvs[index], FALSE, nullptr);
 		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		const D3D12_VERTEX_BUFFER_VIEW vb{vertices->GetGPUVirtualAddress(), sizeof(triangle), 16};
 		list->IASetVertexBuffers(0, 1, &vb);
@@ -749,6 +813,23 @@ int main()
 			restored->Unmap(0, &noRead);
 			if (count != range.End || !MoveFileExW(L"dispatch-cbv-restore.tmp", L"dispatch-cbv-restore.bin", MOVEFILE_REPLACE_EXISTING))
 				return 3;
+		}
+		if (testEnhancedFrame && !extraQueue && Requested(L"enhanced-frame-second-queue")) {
+			D3D12_COMMAND_QUEUE_DESC queueDesc{};
+			queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+			Require(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&extraQueue)), "second frame queue");
+			ComPtr<ID3D12CommandAllocator> extraAllocator;
+			ComPtr<ID3D12GraphicsCommandList> extraList;
+			Require(device->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(&extraAllocator)), "second allocator");
+			Require(device->CreateCommandList(0, queueDesc.Type, extraAllocator.Get(), nullptr,
+				IID_PPV_ARGS(&extraList)), "second command list");
+			Require(extraList->Close(), "close second command list");
+			ID3D12CommandList *lists[]{extraList.Get()};
+			extraQueue->ExecuteCommandLists(1, lists);
+			WaitForPresent(device.Get(), extraQueue.Get(), ready);
+			FILE *done = nullptr;
+			Require(fopen_s(&done, "enhanced-second-queue-submitted", "wb") == 0 ? S_OK : E_FAIL, "acknowledge queue");
+			fclose(done);
 		}
 		Require(swap->Present(0, 0), "present");
 		if (nativePassthrough && frame == 16) {
