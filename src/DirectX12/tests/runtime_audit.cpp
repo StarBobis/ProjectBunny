@@ -3154,7 +3154,9 @@ void TestCustomShaderLimitConfiguration()
 	std::vector<std::wstring> warnings;
 	Bunny::MigotoCommandListParser::ParseSections(ini, &lists, {}, &warnings);
 	MigotoCommandVmUtils::GlobalVariables declarations;
-	const auto limits = Bunny::CollectCommandFrameLimits(lists, Bunny::ReadResourceFrameLimits(ini, 0, declarations, warnings));
+	Bunny::ResourceMap resources;
+	const auto limits = Bunny::CollectCommandFrameLimits(lists, Bunny::MigotoResourceParser::ParseSections(ini, resources,
+		Bunny::TextureColorSpace::Automatic, 0, declarations, warnings));
 	auto *firstResource = Bunny::FindCommandFrameLimit(limits.get(), L"resourcea");
 	auto *secondResource = Bunny::FindCommandFrameLimit(limits.get(), L"resourceb");
 	Require(firstResource && firstResource->Enter() && secondResource && secondResource->Enter(), "parse independent resource limits");
@@ -6656,6 +6658,8 @@ void TestRecordedInlineConstants(ID3D12Device *device, ID3D12Device *wrapped, co
 #include "named_buffer_store.inc"
 #include "named_indirect_dispatch.inc"
 
+#include "resource_setting_expressions.inc"
+
 void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &path)
 {
 	using Vm = MigotoCommandVmUtils;
@@ -6849,8 +6853,8 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"vb0=ref ResourceScopedVertices\nhandling=skip\ndraw=1,0\nendif\nendif\n"
 			"[CommandListComputeScopedMissing]\nrun=CustomShaderScopedVertices\n"
 			"if compute_dispatch_succeeded\nhandling=skip\nvb0=ResourceScopedVertices\nendif\n"
-			"[ResourceComputeImage]\ntype=RWTexture2D\nwidth=2\nheight=1\nformat=R32_UINT\ncompute_scope=recording\n"
-			"[ResourceComputeLayers]\ntype=RWTexture2DArray\nwidth=2\nheight=1\narray=2\n"
+			"[ResourceComputeImage]\ntype=RWTexture2D\nwidth=1+1\nheight=2-1\nformat=R32_UINT\ncompute_scope=recording\n"
+			"[ResourceComputeLayers]\ntype=RWTexture2DArray\nwidth=1+1\nheight=2-1\narray=1+1\n"
 			"format=R32G32B32A32_UINT\ncompute_scope=recording\n"
 			"[ResourceComputeImageAlias]\n"
 			"[ResourceTextureVertices]\ntype=RWStructuredBuffer\nstride=16\narray=1\ncompute_scope=recording\n"
@@ -7360,6 +7364,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	Require(actual == expected,
 		"read back both scoped vertex results and preserve default-heap vertices, aliases, and original compute bindings");
 	TestNamedResourceExtents(device, wrapped.Get(), path);
+	TestResourceSettingExpressions(device, wrapped.Get(), path);
 }
 
 void TestRecordedSkinFixture(ID3D12Device *device, const std::filesystem::path &config)
