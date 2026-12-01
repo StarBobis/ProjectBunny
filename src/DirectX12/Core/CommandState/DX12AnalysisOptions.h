@@ -1,4 +1,5 @@
 #pragma once
+#include "DX12AnalysisBufferFormats.h"
 #include <array>
 #include <cwchar>
 #include <utility>
@@ -9,13 +10,12 @@
 #include <unordered_map>
 
 namespace DX12AnalysisOptions {
-// DX11 bind-selection bits. dump_rt includes both RTV and UAV bindings.
-enum Binding : unsigned { Rt = 1, Depth = 2, Srv = 4, Cb = 8, Vb = 16, Ib = 32, All = 63, Persist = 0x8000 };
 inline unsigned Parse(std::wstring_view value, std::wstring *unknown = nullptr)
 {
 	static constexpr std::pair<std::wstring_view, unsigned> names[] = {
 		{L"dump_rt", Rt}, {L"dump_depth", Depth}, {L"dump_tex", Srv}, {L"dump_cb", Cb},
-		{L"dump_vb", Vb}, {L"dump_ib", Ib}, {L"persist", Persist}
+		{L"dump_vb", Vb}, {L"dump_ib", Ib}, {L"persist", Persist}, {L"buf", Binary}, {L"txt", Text},
+		{L"dump_cb_txt", Cb | Text}, {L"dump_vb_txt", Vb | Text}, {L"dump_ib_txt", Ib | Text}
 	};
 	unsigned options = 0;
 	while (!value.empty()) {
@@ -42,7 +42,7 @@ inline unsigned Parse(std::wstring_view value, std::wstring *unknown = nullptr)
 
 struct Selection {
 	std::array<std::unordered_map<std::uint64_t, unsigned>, 2> masks;
-	bool Includes(std::uint64_t draw, std::uint64_t dispatch, unsigned kind) const;
+	unsigned Options(std::uint64_t draw, std::uint64_t dispatch) const;
 };
 
 void Reset(std::uint64_t session);

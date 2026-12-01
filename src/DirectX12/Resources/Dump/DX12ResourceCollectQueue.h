@@ -134,6 +134,9 @@ public:
 	bool directMap = false;
 	bool keepReadbackAlive = false;
 	bool sourceRetained = false;
+	unsigned bufferFormats = 0;
+	std::wstring primaryFile;
+	std::wstring textFile;
 	std::wstring fileName;
 	std::string dedupeKey;
 	const char *skipNote = nullptr;

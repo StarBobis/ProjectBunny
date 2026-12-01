@@ -162,6 +162,10 @@ public:
 		} else {
 			list->IASetIndexBuffer(&ib);
 			list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+			if (Requested(L"analysis-format-aliases")) {
+				list->DrawIndexedInstanced(2, 1, 1, 0, 0);
+				list->DrawIndexedInstanced(1, 1, 2, 0, 0);
+			}
 		}
 		if (mixMips)
 			Transition(list, depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE, 1);

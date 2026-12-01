@@ -301,26 +301,20 @@ public:
 		DX12FrameAnalysis::LogJsonFields(buffer);
 	}
 
+	static void FormatTextFile(const wchar_t *textPath, char *json, size_t size)
+	{
+		if (textPath && textPath[0])
+			DX12JsonUtils::EscapeWString(json, size, DX12FrameAnalysisManifestFormatUtils::DedupedFileName(textPath));
+		else
+			strcpy_s(json, size, "null");
+	}
+
 	static void WriteFileDump(
-		const wchar_t *filePath, bool isTexture, UINT64 bytes, const char *status,
+		const wchar_t *filePath, const wchar_t *textPath, bool isTexture, UINT64 bytes, const char *status,
 		const char *note)
 	{
 		char hash[16];
-		wchar_t textPath[MAX_PATH];
 		DX12FrameAnalysisManifestFormatUtils::FormatFileHash(filePath, hash, ARRAYSIZE(hash));
-		textPath[0] = L'\0';
-		if (!isTexture) {
-			const wchar_t *name = DX12FrameAnalysisManifestFormatUtils::DedupedFileName(filePath);
-			const wchar_t *dot = name ? wcsrchr(name, L'.') : nullptr;
-			if (dot) {
-				const size_t prefixLength = static_cast<size_t>(dot - name);
-				wcsncpy_s(textPath, ARRAYSIZE(textPath), name, prefixLength);
-			} else if (name) {
-				wcsncpy_s(textPath, ARRAYSIZE(textPath), name, _TRUNCATE);
-			}
-			wcscat_s(textPath, ARRAYSIZE(textPath), L".txt");
-		}
-
 		char statusJson[64], kindJson[16], hashJson[32], noteJson[128];
 		char fileJson[512], textJson[512];
 		DX12JsonUtils::EscapeString(statusJson, sizeof(statusJson), status);
@@ -329,11 +323,7 @@ public:
 		DX12JsonUtils::EscapeString(noteJson, sizeof(noteJson), note);
 		DX12JsonUtils::EscapeWString(fileJson, sizeof(fileJson),
 			DX12FrameAnalysisManifestFormatUtils::DedupedFileName(filePath));
-		if (isTexture) {
-			strcpy_s(textJson, sizeof(textJson), "null");
-		} else {
-			DX12JsonUtils::EscapeWString(textJson, sizeof(textJson), textPath);
-		}
+		FormatTextFile(textPath, textJson, sizeof(textJson));
 
 		char buffer[1024];
 		sprintf_s(buffer, sizeof(buffer),
@@ -360,7 +350,7 @@ public:
 		const DX12FrameIaBufferBinding &buffer,
 		const D3D12_RESOURCE_DESC &desc, UINT64 sourceOffset, UINT64 copyBytes,
 		D3D12_RESOURCE_STATES sourceState, bool hasCurrentState,
-		const wchar_t *filePath)
+		const wchar_t *filePath, const wchar_t *textPath = nullptr)
 	{
 		char vs[32], ps[32], cs[32], hash[16];
 		char huntHash[16];
@@ -391,7 +381,8 @@ public:
 		char vsJson[64], psJson[64], csJson[64], producerCsJson[64];
 		char roleJson[32], dimJson[32], fmtNameJson[64], skinSourceJson[64];
 		char producerBindJson[64], hashJson[32], huntHashJson[32], fileHashJson[32];
-		char fileJson[512], resourceJson[32];
+		char fileJson[512], textJson[512], resourceJson[32];
+		FormatTextFile(textPath, textJson, sizeof(textJson));
 		DX12JsonUtils::EscapeString(vsJson, sizeof(vsJson), vs);
 		DX12JsonUtils::EscapeString(psJson, sizeof(psJson), ps);
 		DX12JsonUtils::EscapeString(csJson, sizeof(csJson), cs);
@@ -453,7 +444,7 @@ public:
 			"\"producer_bind\":%s,"
 			"\"producer_root\":%u,"
 			"\"producer_reg\":%u,"
-			"\"file\":%s,"
+			"\"file\":%s,\"text\":%s,"
 			"\"hunt_hash\":%s,"
 			"\"hash\":%s,"
 			"\"file_hash\":%s",
@@ -494,7 +485,7 @@ public:
 			producerBindJson,
 			buffer.producerRootParameterIndex,
 			buffer.producerShaderRegister,
-			fileJson,
+			fileJson, textJson,
 			huntHashJson,
 			hashJson,
 			fileHashJson);
@@ -506,7 +497,7 @@ public:
 		const DX12FrameResourceBinding &binding,
 		const D3D12_RESOURCE_DESC &desc, UINT64 sourceOffset, UINT64 copyBytes,
 		D3D12_RESOURCE_STATES sourceState, bool hasCurrentState,
-		const wchar_t *filePath, const char *status = "", const char *note = "")
+		const wchar_t *filePath, const char *status = "", const char *note = "", const wchar_t *textPath = nullptr)
 	{
 		DX12PsoShaderSummary shaders;
 		const bool hasShaders = DX12GetPsoShaderSummary(binding.psoIndex, &shaders);
@@ -545,7 +536,8 @@ public:
 		char vsJson[64], psJson[64], csJson[64];
 		char bindJson[64], kindJson[32], dimJson[32], fmtNameJson[64], statusJson[64], noteJson[128];
 		char hashJson[32], huntHashJson[32], fileHashJson[32], descriptorHashJson[32];
-		char contentHashJson[32], hashSourceJson[32], fileJson[512], resourceJson[32];
+		char contentHashJson[32], hashSourceJson[32], fileJson[512], textJson[512], resourceJson[32];
+		FormatTextFile(textPath, textJson, sizeof(textJson));
 		const char *kind = descriptor.kind.empty() && binding.rootDescriptor ?
 			DX12FrameAnalysisManifestFormatUtils::RootDescriptorKindName(binding.rangeType) :
 			descriptor.kind.c_str();
@@ -606,7 +598,7 @@ public:
 			"\"bytes\":%llu,"
 			"\"state\":\"0x%x\","
 			"\"state_known\":%s,"
-			"\"file\":%s,"
+			"\"file\":%s,\"text\":%s,"
 			"\"status\":%s,"
 			"\"note\":%s,"
 			"\"hash\":%s,"
@@ -647,7 +639,7 @@ public:
 			static_cast<unsigned long long>(copyBytes),
 			static_cast<UINT>(sourceState),
 			hasCurrentState ? "true" : "false",
-			fileJson,
+			fileJson, textJson,
 			statusJson,
 			noteJson,
 			hashJson,
