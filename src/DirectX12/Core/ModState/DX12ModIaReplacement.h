@@ -41,7 +41,7 @@ class DX12ModIaReplacement
 public:
 	DX12ModIaReplacement() = default;
 	DX12ModIaReplacement(const DX12ModIaReplacement &other)
-		: drawHasOverride(other.drawHasOverride), skip(other.skip),
+		: drawHasOverride(other.drawHasOverride), skip(other.skip), hasBeforeDraws(other.hasBeforeDraws),
 		  hasIndexBuffer(other.hasIndexBuffer),
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
@@ -65,7 +65,7 @@ public:
 		}
 	}
 	DX12ModIaReplacement(DX12ModIaReplacement &&other) noexcept
-		: drawHasOverride(other.drawHasOverride), skip(other.skip),
+		: drawHasOverride(other.drawHasOverride), skip(other.skip), hasBeforeDraws(other.hasBeforeDraws),
 		  hasIndexBuffer(other.hasIndexBuffer),
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
@@ -95,6 +95,7 @@ public:
 		ClearRetainedResources();
 		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
+		hasBeforeDraws = other.hasBeforeDraws;
 		hasIndexBuffer = other.hasIndexBuffer;
 		indexBuffer = other.indexBuffer;
 		vertexBufferStartSlot = other.vertexBufferStartSlot;
@@ -124,6 +125,7 @@ public:
 		ClearRetainedResources();
 		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
+		hasBeforeDraws = other.hasBeforeDraws;
 		hasIndexBuffer = other.hasIndexBuffer;
 		indexBuffer = other.indexBuffer;
 		vertexBufferStartSlot = other.vertexBufferStartSlot;
@@ -229,6 +231,7 @@ public:
 		ClearRetainedResources();
 		drawHasOverride.reset();
 		skip = false;
+		hasBeforeDraws = false;
 		hasIndexBuffer = false;
 		indexBuffer = D3D12_INDEX_BUFFER_VIEW();
 		vertexBufferStartSlot = 0;
@@ -246,6 +249,7 @@ public:
 
 	std::optional<bool> drawHasOverride;
 	bool skip = false;
+	bool hasBeforeDraws = false;
 	bool hasIndexBuffer = false;
 	D3D12_INDEX_BUFFER_VIEW indexBuffer = {};
 	UINT vertexBufferStartSlot = 0;
@@ -275,11 +279,13 @@ public:
 		bool requiresCallerPipeline = false;
 		std::array<float, 4> blendFactor{};
 		unsigned blendFactorMask = 0;
+		bool beforeOriginal = false;
 
 		static DrawCall FromAction(const Bunny::CommandListAction &action, const uint32_t *args)
 		{
 			using Kind = Bunny::CommandListActionKind;
 			DrawCall draw;
+			draw.beforeOriginal = action.beforeOriginalDraw;
 			draw.indexed = action.kind == Kind::DrawIndexed || action.kind == Kind::DrawIndexedAuto ||
 				action.kind == Kind::DrawIndexedInstancedAuto ||
 				action.kind == Kind::DrawIndexedFromCaller;

@@ -13,6 +13,111 @@
 #include "Config/DX12ShaderDirectory.h"
 #include "ShaderDirectory.h"
 
+namespace {
+// A branch-free draw list can be reduced once, including aborts returned by its
+// children. Keep other commands on the normal executor: resource reads, local
+// scopes and CustomShader state must be resolved at their own execution point.
+bool IsStaticDrawSection(const Bunny::IniSection &section)
+{
+	const bool shader = Bunny::MigotoCommandListParserText::StartsWithI(section.name, L"ShaderOverride");
+	if (!shader && !Bunny::MigotoCommandListParserText::StartsWithI(section.name, L"CommandList"))
+		return false;
+	for (const auto &entry : section.entries) {
+		if (!entry.hasEquals)
+			return false;
+		auto key = Bunny::IniDocumentText::ToLower(entry.key);
+		if (shader && (key == L"hash" || key == L"filter_index" || key == L"model"))
+			continue;
+		if (key.starts_with(L"pre "))
+			key = Bunny::IniDocumentText::Trim(key.substr(4));
+		else if (key.starts_with(L"post "))
+			key = Bunny::IniDocumentText::Trim(key.substr(5));
+		if (key != L"handling" && key != L"run" && key != L"draw" && key != L"drawindexed" &&
+			key != L"drawinstanced" && key != L"drawindexedinstanced")
+			return false;
+	}
+	return true;
+}
+
+void FoldStaticShaderDrawAborts(const Bunny::IniDocument &ini, Bunny::ShaderOverrideMap &overrides)
+{
+	using Kind = Bunny::CommandListActionKind;
+	const auto hasAbort = [](const Bunny::IniSection &section) {
+		return std::any_of(section.entries.begin(), section.entries.end(), [](const Bunny::IniEntry &entry) {
+			return entry.hasEquals && !_wcsicmp(entry.value.c_str(), L"abort") &&
+				(!_wcsicmp(entry.key.c_str(), L"handling") || !_wcsicmp(entry.key.c_str(), L"pre handling") ||
+				 !_wcsicmp(entry.key.c_str(), L"post handling"));
+		});
+	};
+	if (overrides.empty() || !std::any_of(ini.Sections().begin(), ini.Sections().end(), hasAbort))
+		return;
+	std::vector<std::wstring> roots;
+	for (const auto &[hash, config] : overrides)
+		roots.push_back(config.section);
+	auto lists = Bunny::CompilePhasedCommandLists<Bunny::CpuCommandLists>(ini, std::move(roots), false,
+		[&](const auto &name) { return IsStaticDrawSection(*ini.FindSection(name.c_str())); },
+		[](const auto &) { return true; });
+	std::unordered_multimap<std::wstring, std::wstring> callers;
+	std::vector<std::wstring> pending;
+	for (const auto &[name, body] : lists) {
+		for (const auto *phase : {&body.pre, &body.post}) {
+			for (const auto &action : *phase) {
+				if (action.kind == Kind::HandlingAbort)
+					pending.push_back(name);
+				else if (action.kind == Kind::Run)
+					callers.emplace(Bunny::IniDocumentText::ToLower(action.commandList), name);
+			}
+		}
+	}
+	std::unordered_set<std::wstring> affected;
+	while (!pending.empty()) {
+		auto name = std::move(pending.back());
+		pending.pop_back();
+		if (!affected.insert(name).second)
+			continue;
+		const auto [first, last] = callers.equal_range(name);
+		for (auto it = first; it != last; ++it)
+			pending.push_back(it->second);
+	}
+	// Initialization and F10 publish the stage gates before loading this generation.
+	const bool postDrawsEnabled = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawPost);
+	for (auto &[hash, config] : overrides) {
+		if (!affected.contains(Bunny::IniDocumentText::ToLower(config.section)))
+			continue;
+		std::vector<Bunny::CommandListAction> reachable;
+		bool supported = true, aborted = false, skip = false;
+		const auto allow = [&](const std::wstring &name) {
+			if (!lists.contains(Bunny::IniDocumentText::ToLower(name)) && ini.FindSection(name.c_str()))
+				supported = false;
+			return supported;
+		};
+		for (bool post : {false, true}) {
+			const auto emit = [&](auto &, const Bunny::CommandListAction &action) {
+				if (action.kind == Kind::HandlingSkip) {
+					if (!post) {
+						skip = true;
+						reachable.push_back(action);
+					}
+				} else if ((action.kind == Kind::Draw || action.kind == Kind::DrawIndexed) && action.drawExpressions.empty()) {
+					if (!post || postDrawsEnabled) {
+						reachable.push_back(action);
+						reachable.back().beforeOriginalDraw = !post;
+					}
+				} else {
+					supported = false;
+				}
+			};
+			aborted |= !Bunny::RunCpuCommandPhase(lists, config.section, post, allow, emit);
+		}
+		if (supported && aborted) {
+			config.commandLists = {};
+			config.actions = std::move(reachable);
+			config.handlingSkip = skip;
+		}
+	}
+}
+}
+
 DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format)
 {
 	auto value = Bunny::IniDocumentText::Trim(format);
@@ -1657,6 +1762,7 @@ bool DX12ModRuntimeLoad(
 		return false;
 	}
 	const auto frameLimits = Bunny::CollectCommandFrameLimits(commandLists, std::move(resourceLimits));
+	FoldStaticShaderDrawAborts(iniLoad.document, shaderOverrides);
 	std::wstring settingsNotice;
 	if (settings.removed)
 		settingsNotice = L"Cleared " + std::to_wstring(settings.removed) + L" unknown user settings.";

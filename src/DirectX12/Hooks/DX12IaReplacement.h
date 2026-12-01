@@ -225,7 +225,7 @@ public:
 	void ExecuteReplacementDraws(
 		const DX12ModIaReplacement &replacement,
 		const DX12ActiveIaState &activeIa, const DX12IaDrawInvocation *originalDraw,
-		bool orderedSrvPatches = false) const
+		bool orderedSrvPatches = false, bool beforeOriginal = false) const
 	{
 		if (!commandList || !callbacks)
 			return;
@@ -235,12 +235,14 @@ public:
 		// patched mirror. Probe is a no-op after a successful apply.
 		DX12ModFlushDrawSrvReplacement(commandList);
 
-		for (const DX12ModIaReplacement::DispatchCall &dispatch : replacement.dispatches) {
-			if (!dispatch.groupsX || !dispatch.groupsY || !dispatch.groupsZ || !callbacks->dispatch)
-				continue;
-			if (callbacks->recordReplacementDispatch)
-				callbacks->recordReplacementDispatch();
-			callbacks->dispatch(commandList, dispatch.groupsX, dispatch.groupsY, dispatch.groupsZ);
+		if (!beforeOriginal) {
+			for (const DX12ModIaReplacement::DispatchCall &dispatch : replacement.dispatches) {
+				if (!dispatch.groupsX || !dispatch.groupsY || !dispatch.groupsZ || !callbacks->dispatch)
+					continue;
+				if (callbacks->recordReplacementDispatch)
+					callbacks->recordReplacementDispatch();
+				callbacks->dispatch(commandList, dispatch.groupsX, dispatch.groupsY, dispatch.groupsZ);
+			}
 		}
 
 		std::optional<DX12OrderedDrawBatch> batch;
@@ -248,6 +250,8 @@ public:
 		size_t batchLast = 0;
 		for (size_t index = 0; index < replacement.draws.size(); ++index) {
 			const auto &draw = replacement.draws[index];
+			if (draw.beforeOriginal != beforeOriginal)
+				continue;
 			if (draw.indirect && draw.indexed &&
 				!draw.indirect->ValidateIndexRange(commandList, AutomaticDrawCount(true, replacement, activeIa)))
 				continue;
@@ -1565,6 +1569,8 @@ public:
 		DX12_DIAG_QPC_RESET(applySegmentBegin);
 		if (!replacement->gameShaders.empty())
 			drawExecutor.ExecuteGameShaders(*replacement, *restoreIa);
+		if (replacement->hasBeforeDraws)
+			drawExecutor.ExecuteReplacementDraws(*replacement, *restoreIa, &draw, orderedSrvPatches, true);
 		if (!replacement->skip) {
 			const auto &original = replacement->originalDraw;
 			std::optional<DX12ModIaReplacement> originalSrvs;
@@ -1651,6 +1657,8 @@ public:
 			DX12IaReplacementBindingExecutor bindingExecutor(commandList, callbacks);
 			bindingExecutor.Apply(replacement);
 		}
+		if (replacement.hasBeforeDraws)
+			drawExecutor.ExecuteReplacementDraws(replacement, *restoreIa, &draw, false, true);
 		if (!replacement.skip)
 			drawExecutor.ExecuteOriginalDraw(draw);
 		drawExecutor.ExecuteReplacementDraws(replacement, *restoreIa, &draw);
@@ -1698,6 +1706,8 @@ public:
 		}
 
 		DX12IaReplacementDrawExecutor drawExecutor(commandList, callbacks);
+		if (replacement.hasBeforeDraws)
+			drawExecutor.ExecuteReplacementDraws(replacement, runtimeState->ia, &draw, false, true);
 		if (!replacement.skip)
 			drawExecutor.ExecuteOriginalDraw(draw);
 		drawExecutor.ExecuteReplacementDraws(replacement, runtimeState->ia, &draw);

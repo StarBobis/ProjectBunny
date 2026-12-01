@@ -697,6 +697,7 @@ public:
 				}
 			}
 		}
+		mReplacement->hasBeforeDraws |= draw.beforeOriginal;
 		mReplacement->draws.push_back(std::move(draw));
 		MarkChanged();
 	}

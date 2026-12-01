@@ -4133,6 +4133,92 @@ void TestInstancedDraws(ID3D12Device *device)
 	MigotoCommandVmUtils::ClearGlobals();
 }
 
+void TestStaticDrawAbort(ID3D12Device *device)
+{
+	const auto path = std::filesystem::current_path() /
+		(L"static-draw-abort-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	auto pipeline = MakeVertexOnlyAuditPipeline(device);
+	DX12PsoShaderInfo shader{};
+	Require(DX12GetPipelineStateShaderInfo(pipeline.Get(), &shader) && shader.hasVS, "draw abort VS hash");
+	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	List native(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	ComPtr<ID3D12GraphicsCommandList> wrapped = native.list;
+	void *pointer = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12GraphicsCommandList), &pointer), "draw abort wrapper");
+	wrapped.Attach(static_cast<ID3D12GraphicsCommandList *>(pointer));
+	wrapped->SetGraphicsRootSignature(Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device));
+	wrapped->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	const D3D12_VIEWPORT viewport{0, 0, 1, 1, 0, 1};
+	const D3D12_RECT scissor{0, 0, 1, 1};
+	wrapped->RSSetViewports(1, &viewport);
+	wrapped->RSSetScissorRects(1, &scissor);
+	ComPtr<ID3D12QueryHeap> query;
+	D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 1};
+	Check(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&query)));
+	auto result = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
+	native.list->BeginQuery(query.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+	UINT64 vertices = 0;
+	const auto check = [&](const char *body, std::initializer_list<UINT> expected) {
+		std::ofstream(path) << "[ShaderOverrideDraw]\nhash=" << std::hex << shader.vs << '\n' << body;
+		Require(DX12ModRuntimeLoad(path.c_str()), "load static draw abort fixture");
+		DX12ModRefreshRuntimeStateAfterReload();
+		wrapped->SetPipelineState(pipeline.Get());
+		auto *state = DX12CommandListRuntime::GetStatePtrFast(native.list.Get());
+		const auto flags = DX12HotPathState::SourceState::Capture().BuildHookWorkFlags();
+		for (unsigned repeat = 0; repeat < 2; ++repeat) {
+			recordedDraws.clear();
+			DX12WrapperRuntimeUtils::DrawInstanced(native.list.Get(), state, 9, 1, 0, 0,
+				[](ID3D12GraphicsCommandList *list, UINT count, UINT instances, UINT start, UINT first) {
+					recordedDraws.push_back({0, count, instances, start, 0, first});
+					list->DrawInstanced(count, instances, start, first);
+				}, flags);
+			std::vector<UINT> actual;
+			for (const auto &draw : recordedDraws)
+				actual.push_back(static_cast<UINT>(draw[1]));
+			if (!std::ranges::equal(actual, expected)) {
+				fprintf(stderr, "%sRecorded vertex counts:", body);
+				for (const auto count : actual)
+					fprintf(stderr, " %u", count);
+				fputc('\n', stderr);
+				Require(false, "pre, original and post draws in source order");
+			}
+			for (const auto count : expected)
+				vertices += count;
+		}
+	};
+	check("draw=3,0\nrun=CommandListParent\nhandling=skip\npost draw=18,0\n"
+		"[CommandListParent]\nrun=CommandListStop\ndraw=24,0\npost draw=15,0\n"
+		"[CommandListStop]\ndraw=6,0\npre handling=abort\npost draw=12,0\n", {3,6,9,12,15,18});
+	check("handling=skip\npre run=CommandListBoth\ndraw=24,0\npost draw=18,0\n"
+		"[CommandListBoth]\ndraw=3,0\npost draw=6,0\npost handling=abort\npost draw=12,0\n", {3,6,18});
+	check("pre run=CommandListBoth\nhandling=skip\npost draw=18,0\n"
+		"[CommandListBoth]\ndraw=3,0\npost draw=6,0\npost handling=abort\n", {3,6,9,18});
+	check("post run=CommandListStop\npost draw=24,0\n"
+		"[CommandListStop]\ndraw=3,0\nhandling=abort\npost draw=6,0\n", {9,3});
+	check("run=CommandListMissing\npre handling=abort\nhandling=skip\n", {9});
+	check("handling=skip\n", {});
+	check("run=CommandListSideEffect\n[CommandListSideEffect]\n$untouched=57\n"
+		"[CommandListUnrelated]\nhandling=abort\n", {9});
+	Require(MigotoCommandVmUtils::LookupVariable({}, L"$untouched") == 57, "unrelated dynamic list remains executable");
+	Bunny::IniDocument gates;
+	Require(gates.Parse(L"[DX12Gates]\nmod_draw_post=0\n"), "disable post-draw work");
+	DX12StageGates::Configure(gates, false, true);
+	check("draw=3,0\npre handling=abort\npost draw=6,0\n", {3,9});
+	std::filesystem::remove(path);
+	native.list->EndQuery(query.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+	native.list->ResolveQueryData(query.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, result.Get(), 0);
+	Check(wrapped->Close());
+	native.Submit(queue.Get());
+	Drain(device, queue.Get());
+	void *mapped = nullptr;
+	Check(result->Map(0, nullptr, &mapped));
+	const auto actual = static_cast<const D3D12_QUERY_DATA_PIPELINE_STATISTICS *>(mapped)->IAVertices;
+	D3D12_RANGE noWrites{};
+	result->Unmap(0, &noWrites);
+	Require(actual == vertices, "WARP executed exactly the surviving game and override vertices");
+	printf("PASS static draw abort: %llu WARP IA vertices\n", static_cast<unsigned long long>(actual));
+}
+
 void TestDrawCallParameters(ID3D12Device *device)
 {
 	auto pipeline = MakeVertexOnlyAuditPipeline(device);
@@ -9702,6 +9788,10 @@ int main(int argc, char **argv)
 		if (argc == 2 && (!strcmp(argv[1], "--gpu-draw-arguments") || !strcmp(argv[1], "--gpu-indexed-draw-arguments"))) {
 			TestGpuDrawArguments(device.Get(), !strcmp(argv[1], "--gpu-indexed-draw-arguments"));
 			puts("PASS WARP same-list GPU-written indirect graphics arguments, F10 and replay");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--static-draw-abort")) {
+			TestStaticDrawAbort(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--present-command-lists")) {
