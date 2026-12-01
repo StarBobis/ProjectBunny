@@ -27,6 +27,7 @@
 #include "IniLogicalPlan.h"
 #include "IniIncludeCondition.h"
 #include "IniGraphicsConstants.h"
+#include "ResourcePropertyResult.h"
 #include "IniExpressionOperands.h"
 #include "IniUnaryMath.h"
 #include "ExpressionFunctions.h"
@@ -101,6 +102,7 @@ public:
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
+	using ResourceExtentReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceExtent);
 
 	class ExpressionContext
 	{
@@ -114,6 +116,8 @@ public:
 		std::optional<unsigned> huntingMode;
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
+		ResourceExtentReader resourceExtent = nullptr;
+		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
 		void *pixelSrvContext = nullptr;
@@ -257,11 +261,20 @@ public:
 		float Parse()
 		{
 			if (mode != Mode::Validate && (text->find(L"&&") != text->npos || text->find(L"||") != text->npos ||
-				HasRandomCall(*text))) {
+				HasRandomCall(*text) || text->find(L"->") != text->npos)) {
 				plan = GetPlan();
 				if (!plan->valid) {
 					ok = false;
 					return 0;
+				}
+				// A cached plan contains only spellings. Resolve declarations in this
+				// namespace and generation before any operand can sample or load a file.
+				for (const auto &name : plan->namedResourceExtents) {
+					if (context.iniEvaluation != IniEvaluation::Runtime || !context.resourceDeclared ||
+						!context.resourceDeclared(name, context.iniNamespace)) {
+						ok = false;
+						return 0;
+					}
 				}
 				// Strict declarations must bind all variables before a random call
 				// can consume a sample. Values are still read in operand order.
@@ -509,13 +522,42 @@ public:
 			if (pos < text->size() && IsIdentifierStart((*text)[pos])) {
 				const std::wstring name = ParseIdentifier();
 				if (!Match(L"(")) {
-					if (pos < text->size() && (*text)[pos] == L'-' && Match(L"->size")) {
+					if (pos < text->size() && (*text)[pos] == L'-' && Match(L"->")) {
 						if (context.iniEvaluation != IniEvaluation::Runtime || name.front() == L'$') {
 							ok = false;
 							return 0.f;
 						}
-						return mode == Mode::Validate || !context.resourceSize ? 0.f :
-							static_cast<float>(context.resourceSize(context.resourceContext, name, context.iniNamespace));
+						const size_t memberStart = pos;
+						while (pos < text->size() && IsIdentifierChar((*text)[pos]))
+							++pos;
+						const auto member = MigotoIniCommandListUtils::ToLower(text->substr(memberStart, pos - memberStart));
+						if (member == L"size")
+							return mode == Mode::Validate || !context.resourceSize ? 0.f :
+								static_cast<float>(context.resourceSize(context.resourceContext, name, context.iniNamespace));
+						if ((member != L"width" && member != L"height") ||
+							(!MigotoIniCommandListUtils::StartsWithI(name, L"Resource") && _wcsicmp(name.c_str(), L"null"))) {
+							ok = false;
+							return 0.f;
+						}
+						if (mode == Mode::Validate) {
+							if (analysis && _wcsicmp(name.c_str(), L"null")) {
+								auto &names = analysis->plan.namedResourceExtents;
+								const auto key = MigotoIniCommandListUtils::ToLower(name);
+								if (std::find(names.begin(), names.end(), key) == names.end())
+									names.push_back(key);
+							}
+							return 0.f;
+						}
+						if (!_wcsicmp(name.c_str(), L"null"))
+							return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+						if (ok && context.resourceExtent) {
+							const auto value = context.resourceExtent(context.resourceContext, name, context.iniNamespace,
+								member == L"width" ? migoto::ResourceExtent::Width : migoto::ResourceExtent::Height);
+							if (value)
+								return *value;
+						}
+						ok = false;
+						return 0.f;
 					}
 					float constant;
 					switch (migoto::ReadGraphicsConstant(name, constant)) {
@@ -673,6 +715,19 @@ public:
 			}
 			while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 				++pos;
+			// DX11 permits UTF and hyphens in resource section names. Consume
+			// an extended spelling only when it is followed by member access.
+			if (pos < text->size() && pos - start >= 8 && _wcsnicmp(text->data() + start, L"resource", 8) == 0) {
+				for (size_t end = pos; end < text->size(); ++end) {
+					const wchar_t c = (*text)[end];
+					if (c == L'-' && end + 1 < text->size() && (*text)[end + 1] == L'>') {
+						pos = end;
+						break;
+					}
+					if (iswspace(c) || wcschr(L"[]()+*/%=<>!&|^~$@#", c))
+						break;
+				}
+			}
 			return text->substr(start, pos - start);
 		}
 
@@ -830,6 +885,8 @@ public:
 		GlobalVariables *initializing = nullptr;
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
+		ResourceExtentReader resourceExtent = nullptr;
+		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
 		void *pixelSrvContext = nullptr;
@@ -865,6 +922,8 @@ public:
 			context.huntingMode = huntingMode;
 			context.resourceContext = resourceContext;
 			context.resourceSize = resourceSize;
+			context.resourceExtent = resourceExtent;
+			context.resourceDeclared = resourceDeclared;
 			context.shaderFilter = shaderFilter;
 			context.pixelSrvProperty = pixelSrvProperty;
 			context.pixelSrvContext = pixelSrvContext;

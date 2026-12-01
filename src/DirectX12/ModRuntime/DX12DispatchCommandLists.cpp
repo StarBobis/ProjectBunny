@@ -102,6 +102,11 @@ public:
 			list, executor ? executor->mComputeSession.get() : compute.get(), action.preserveSrvOnNull);
 	}
 
+	std::optional<float> ResourceExtent(const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent axis) const
+	{
+		return DX12ReadNamedResourceExtent(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), name, ns, axis);
+	}
+
 	UINT64 ResourceSize(const std::wstring &name, std::wstring_view iniNamespace) const
 	{
 		const auto reference = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(iniNamespace));
@@ -110,14 +115,14 @@ public:
 
 	ID3D12GraphicsCommandList *list;
 private:
-	ID3D12Device *Device()
+	ID3D12Device *Device() const
 	{
 		if (!device)
 			list->GetDevice(IID_PPV_ARGS(&device));
 		return device.Get();
 	}
 
-	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	mutable Microsoft::WRL::ComPtr<ID3D12Device> device;
 	std::unique_ptr<DX12CustomComputeSession> compute;
 	DX12IaHashState emptyIa;
 	std::unique_ptr<DX12CommandListExecutor> executor;
@@ -245,6 +250,10 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			vm.resourceContext = &recording;
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
 				return DX12ReadBoundShaderFilter(static_cast<const DispatchRecording *>(ctx)->list, stage);
+			};
+			vm.resourceDeclared = DX12NamedExtentResourceDeclared;
+			vm.resourceExtent = [](const void *ctx, const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent axis) {
+				return static_cast<const DispatchRecording *>(ctx)->ResourceExtent(name, ns, axis);
 			};
 			vm.resourceSize = [](const void *ctx, const std::wstring &name, std::wstring_view iniNamespace) {
 				return static_cast<const DispatchRecording *>(ctx)->ResourceSize(name, iniNamespace);

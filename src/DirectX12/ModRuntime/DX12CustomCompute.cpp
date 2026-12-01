@@ -1154,6 +1154,72 @@ std::optional<DX12ComputeResourceRef> DX12ComputeResourceRef::CaptureSlot(D3D12_
 	return reference;
 }
 
+static auto FindExtentDeclaration(const DX12CommandExecutionRuntimeSnapshot &config,
+	const std::wstring &name, std::wstring_view iniNamespace)
+{
+	const auto scoped = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(iniNamespace));
+	auto entry = config.resourceExtents.find(SnapshotKey(scoped));
+	if (entry == config.resourceExtents.end() && scoped != name)
+		entry = config.resourceExtents.find(SnapshotKey(name));
+	return entry;
+}
+
+bool DX12NamedExtentResourceDeclared(const std::wstring &name, std::wstring_view iniNamespace)
+{
+	const auto *config = LoadCommandExecutionRuntimeSnapshot();
+	return config && FindExtentDeclaration(*config, name, iniNamespace) != config->resourceExtents.end();
+}
+
+// The getter describes the named resource, even if its selected SRV exposes just one mip.
+std::optional<float> DX12ReadNamedResourceExtent(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceExtent axis)
+{
+	const auto config = CommandExecutionRuntimeSnapshotTlsRef();
+	if (!config)
+		return {};
+	const auto entry = FindExtentDeclaration(*config, name, iniNamespace);
+	if (entry == config->resourceExtents.end())
+		return {}; // DX11 rejects a resource section that was never declared.
+	const bool height = axis == migoto::ResourceExtent::Height;
+	const uint32_t declared = height ? entry->second.height : entry->second.width;
+	if (declared != UINT32_MAX)
+		return static_cast<float>(static_cast<int32_t>(declared));
+
+	// A failed recording-local buffer copy masks an older referent of the same name.
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+	const auto *copies = RecordingSnapshots(native, false);
+	if (const auto *copy = FindBufferSnapshot(copies, entry->first, session))
+		return copy->resource ? ResourcePropertyResult::NOT_A_TEXTURE : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	auto resource = gResourceAliases.Resolve(entry->second.name);
+	if (!_wcsicmp(resource.c_str(), L"null"))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	const auto key = SnapshotKey(resource);
+	if (resource != entry->second.name) {
+		const auto target = config->resourceExtents.find(key);
+		if (target != config->resourceExtents.end())
+			resource = target->second.name;
+		if (const auto *copy = FindBufferSnapshot(copies, key, session))
+			return copy->resource ? ResourcePropertyResult::NOT_A_TEXTURE : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	}
+	if (session) {
+		if (session->writtenBuffers.contains(key))
+			return ResourcePropertyResult::NOT_A_TEXTURE;
+		const auto texture = session->writtenTextures.find(key);
+		if (texture != session->writtenTextures.end()) {
+			const auto desc = texture->second->resource->GetDesc();
+			return height ? static_cast<float>(desc.Height) : static_cast<float>(desc.Width);
+		}
+	}
+	std::shared_ptr<const DX12TextureView> view;
+	const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(device, nullptr, nullptr, resource, view);
+	if (result == DX12NamedTextureResult::Resolved && view) {
+		const auto desc = view->resource->GetDesc();
+		return height ? static_cast<float>(desc.Height) : static_cast<float>(desc.Width);
+	}
+	return result == DX12NamedTextureResult::OtherResource && EnsureLoadedResourceForCommandList(device, resource)
+		? ResourcePropertyResult::NOT_A_TEXTURE : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+}
+
 void DX12FinishRecordingComputeResources(ID3D12GraphicsCommandList *list, DX12RecordingComputeResources &recording)
 {
 	std::vector<D3D12_RESOURCE_BARRIER> barriers;

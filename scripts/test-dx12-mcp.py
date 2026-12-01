@@ -784,6 +784,12 @@ def run(client, target, work):
                   "cs-t13=ResourceVolume\ncs-t14=ResourceCube\ncs-t15=ResourceCubes")
     file_resources = file_resources.replace("filename=Flat.dds\n", "filename=Flat.dds\ncolor_space=sRGB\n")  # R32_UINT has no sRGB pair.
     file_resources += "[ResourceFileAlias]\n"
+    # File metadata is read from whole resources, including 1D arrays and volumes.
+    extents = ("ResourceLine->width == 4 && ResourceLine->height == 1 && ResourceStripes->height == 1"
+               " && ResourceFlat->height == 2 && ResourceLayers->width == 4"
+               " && ResourceVolume->width == 2 && ResourceVolume->height == 2")
+    extent_slots = f"if {extents}\n{file_slots}\nendif"
+
     file_shader = ("Texture1D<uint> one:register(t8);Texture1DArray<uint> stripes:register(t9);"
                    "Texture2D<uint> flats[2]:register(t10);Texture2DArray<uint> layers:register(t12);"
                    "Texture3D<uint> vol:register(t13);TextureCube<float> sky:register(t14);"
@@ -797,7 +803,7 @@ def run(client, target, work):
                    "dst.Store4(32,uint4(skies.SampleLevel(s,float4(0,-1,0,1),1),d,m,71));}")
     file_words = [13, 1121, 131, 34, 2141, 115, 170, 5160, 9170, 2, 2, 71]
     write_game_uav(file_shader, file_slots, 0, file_words, file_resources)
-    check_uncaptured_uav(struct.pack("<12I", *file_words), file_slots, file_resources)
+    check_uncaptured_uav(struct.pack("<12I", *file_words), extent_slots, file_resources)
     dds_file("Flat", 3, 4, 2, 1, 1, 80)
     file_words[2:4] = [181, 84]
     write_game_uav(file_shader, file_slots, 0, file_words, file_resources)

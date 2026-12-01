@@ -2141,8 +2141,9 @@ public:
 	uint32_t stride = 0;
 	uint32_t arraySize = 0;
 	uint32_t byteWidth = 0;
-	uint32_t textureWidth = 0;
-	uint32_t textureHeight = 0;
+	// UINT32_MAX is the DX11 -1 fallback to the physical texture extent.
+	uint32_t textureWidth = UINT32_MAX;
+	uint32_t textureHeight = UINT32_MAX;
 	bool hasStride = false;
 	bool hasArraySize = false;
 	bool hasByteWidth = false;

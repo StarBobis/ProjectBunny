@@ -14,6 +14,7 @@
 #include "lock.h"
 
 #include "CommandList.h"
+#include "ResourcePropertyResult.h"
 #include <type_traits>
 
 #include <DDSTextureLoader.h>
@@ -11791,13 +11792,6 @@ float ResourceCopyTarget::GetPoolId()
 
 	// Encode 64-bit hash as float30 to preserve as much precision as possible at low cost.
 	return EncodeFloat30((uint32_t)hash);
-}
-
-namespace ResourcePropertyResult {
-	constexpr float UNKNOWN             = -1.0f;
-	constexpr float RESOURCE_NOT_FOUND  = -2.0f;
-	constexpr float NOT_A_BUFFER        = -3.0f;
-	constexpr float NOT_A_TEXTURE       = -4.0f;
 }
 
 float ResourceCopyTarget::GetResolvedResourceProperty(CommandListState* state,
