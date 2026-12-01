@@ -2,6 +2,7 @@
 
 #include <d3d11_1.h>
 #include <stdint.h>
+#include "../common/FuzzyNumericMatch.h"
 #include <tuple>
 #include <map>
 #include <set>
@@ -839,44 +840,11 @@ static EnumName_t<const wchar_t *, ResourceMiscFlags> ResourceMiscFlagNames[] = 
 	{NULL, ResourceMiscFlags::INVALID} // End of list marker
 };
 
-enum class FuzzyMatchOp {
-	ALWAYS,
-	EQUAL,
-	LESS,
-	LESS_EQUAL,
-	GREATER,
-	GREATER_EQUAL,
-	NOT_EQUAL,
-};
+using migoto::FuzzyMatchOp;
+using migoto::FuzzyMatchOperandType;
 
-enum class FuzzyMatchOperandType {
-	VALUE,
-	WIDTH,      // Width, Height & Depth useful for checking
-	HEIGHT,     // for square/cube/rectangular textures.
-	DEPTH,
-	ARRAY,      // Probably not useful, but similar to depth
-	RES_WIDTH,  // Useful for detecting full screen buffers
-	RES_HEIGHT, // including arbitrary multiples of the resolution
-};
-
-class FuzzyMatch {
-	bool matches_common(UINT lhs, UINT effective) const;
+class FuzzyMatch : public migoto::FuzzyNumericMatch {
 public:
-	FuzzyMatchOp op;
-	FuzzyMatchOperandType rhs_type1;
-	FuzzyMatchOperandType rhs_type2;
-
-	// TODO: Support more operand types, such as texture/resolution
-	// width/height. Maybe for advanced usage even allow an operand to be
-	// an ini param so it can be changed on the fly (might be useful for
-	// MEA to replace the mid-game profile switch, but I'd be surprised if
-	// there isn't a better way to achieve that).
-	UINT val;
-	UINT mask;
-	UINT numerator;
-	UINT denominator;
-
-	FuzzyMatch();
 	template <typename DescType>
 	bool matches(UINT lhs, const DescType *desc) const;
 	bool matches_uint(UINT lhs) const;

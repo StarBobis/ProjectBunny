@@ -3165,7 +3165,10 @@ void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device)
 	Check(chain.As(&chain3));
 	UINT masks[] = {1, 1};
 	IUnknown *queues[] = {second.Get(), second.Get()};
+	Check(chain->ResizeBuffers(2, 96, 48, desc.Format, 0));
+	Require(DX12GetTextureMatchResolution() == (UINT64(96) << 32 | 48), "plain ResizeBuffers publishes texture match dimensions");
 	Check(chain3->ResizeBuffers1(2, 64, 64, desc.Format, 0, masks, queues));
+	Require(DX12GetTextureMatchResolution() == (UINT64(64) << 32 | 64), "ResizeBuffers1 publishes texture match dimensions");
 	ComPtr<ID3D12CommandQueue> current;
 	current.Attach(DX12SwapChainQueues::Acquire(chain.Get()));
 	Require(current.Get() == second.Get() && held.Get() == first.Get(), "back-buffer queue ownership");
@@ -4685,7 +4688,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	Require(actual == expected, "game and explicit draws read their scoped layout, including reload and restoration");
 }
 
-void TestOrderedGraphicsSrv(ID3D12Device *device)
+void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 {
 	ComPtr<ID3D12Device> wrappedDevice = device;
 	void *pointer = wrappedDevice.Detach();
@@ -4746,7 +4749,10 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 	{
 		std::ofstream ini(iniPath);
 		ini << "[ShaderOverrideOrderedSrv]\nhash=" << std::hex << shaderInfo.ps
-			<< "\nchecktextureoverride=ps-t3\n[TextureOverrideOrderedSrv]\nhash=01234567\ndraw=3,15\nps-t3=ResourceTestGreen\n"
+			<< "\nchecktextureoverride=ps-t3\n[TextureOverrideOrderedSrv]\n"
+			<< (dimensionMatch ? "match_type=Texture2D\nmatch_width=height * array * 1 / 0\nmatch_height=res_height / 4\n"
+				: "hash=01234567\nmatch_width=>1000\n")
+			<< "draw=3,15\nps-t3=ResourceTestGreen\n"
 			"run=CommandListTestBoundDraw\nps-t3=null unless_null\ndraw=3,21\nps-t3=ResourceTestLinear\n"
 			"[CommandListTestBoundDraw]\ndraw=3,18\n[ResourceTestLinear]\ncolor_space=Linear\nfilename="
 			<< texturePath.filename().string() << "\n"
@@ -4767,6 +4773,15 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 			"run=CommandListTestOptionalTexture\n"
 			"draw=3,3\nendif\n"
 			"[CommandListTestOptionalTexture]\nps-t3=ref ResourceTestMissing unless_null\n";
+		if (dimensionMatch)
+			ini << "[TextureOverrideWrongSize]\nmatch_width=>1\ndraw=3,60\n"
+				"[TextureOverrideMalformed]\nmatch_width=1\nmatch_height=height * bogus\ndraw=3,60\n"
+				"[TextureOverrideWrongType]\nmatch_width=1\nmatch_type=Texture3D\ndraw=3,60\n"
+				"[TextureOverrideUnknownPredicate]\nmatch_width=1\nmatch_format=R32_FLOAT\ndraw=3,60\n"
+				"[TextureOverrideWrongDraw]\nmatch_width=1\nmatch_vertex_count=99\ndraw=3,60\n"
+				"[TextureOverrideMalformedDraw]\nmatch_width=1\nmatch_first_index=invalid\ndraw=3,60\n"
+				"[TextureOverrideWrongUsage]\nmatch_width=1\nmatch_usage=dynamic\ndraw=3,60\n"
+				"[TextureOverrideDanglingOperand]\nmatch_width=height *\ndraw=3,60\n";
 		ini << "[CommandListTestCallerPixel]\nrun=CustomShaderTestCallerPixel\nrun=CustomShaderTestUnavailablePixel\n"
 			"[CustomShaderTestCallerPixel]\nscope=caller\nps=" << callerPixelPath.filename().string() << "\ndraw=3,0\n"
 			"[CustomShaderTestUnavailablePixel]\nscope=caller\nps=" << callerPixelPath.filename().string() << ".missing\ndraw=3,0\n";
@@ -4789,7 +4804,8 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 	Check(wrappedDevice->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &texture,
 		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&red)));
 	auto *nativeRed = DX12WrapperRuntimeUtils::UnwrapResource(red.Get());
-	Require(DX12CacheTextureHash(nativeRed, 0x01234567, &texture, "audit"), "register the game texture match");
+	if (!dimensionMatch)
+		Require(DX12CacheTextureHash(nativeRed, 0x01234567, &texture, "audit"), "register the game texture match");
 	texture.Width = 9;
 	Check(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &texture,
 		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&target)));
@@ -4940,6 +4956,19 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 	const auto game = DX12IaDrawInvocation::ForDrawInstanced(3, 1, 24, 0);
 	DX12ModIaReplacement ordered;
 	bool dynamic = false;
+	if (dimensionMatch) {
+		const auto matchingDraws = [&](UINT height) {
+			DX12SetTextureMatchResolution(8, height);
+			DX12ModIaReplacement candidate{};
+			bool runtimeDependent = false;
+			DX12ModPrepareShaderOverrideReplacement(native, runtime->pipelineState, true,
+				{}, game.Parameters(), {}, &candidate, runtimeDependent, false, device);
+			return candidate.draws.size();
+		};
+		Require(matchingDraws(8) == 0 && matchingDraws(4) == 3 && matchingDraws(8) == 0,
+			"a cached descriptor hit and miss follow resolution changes on the same command list");
+		DX12SetTextureMatchResolution(8, 4);
+	}
 	const bool prepared = DX12ModPrepareShaderOverrideReplacement(native, runtime->pipelineState, true,
 		{}, game.Parameters(), {}, &ordered, dynamic, false, device);
 	if (!prepared || ordered.draws.size() != 3 || !ordered.originalDraw.orderedSrvPatches) {
@@ -6142,11 +6171,14 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 		WriteSinglePixelDds(replacementPath, pixel);
 		{
 			std::ofstream ini(iniPath);
-			ini << "[TextureOverrideGameImage]\nhash=c5deb001\nthis=ResourceGameImage\n"
+			ini << "[TextureOverrideGameImage]\nhash=c5deb001\nmatch_width=999\nthis=ResourceGameImage\n"
+				"[TextureOverrideDimensionGameImage]\nmatch_width=1\nthis=ResourceGameImage\n"
 				"[ResourceGameImage]\ncolor_space=sRGB\nfilename=" << replacementPath.filename().string() << "\n";
 		}
 		Require(DX12ModRuntimeLoad(iniPath.c_str()), "reload a static texture replacement");
 		DX12ModRefreshRuntimeStateAfterReload();
+		Require(DX12HasStaticTextureReplacements() && !DX12StaticTextureReplacementAllDescriptorOverridesStatic(),
+			"a hash replacement can patch a descriptor while a dimension rule still needs a draw-time check");
 		Require(DX12CacheTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(texture.Get()), 0xc5deb001, &image, "audit"), "publish the fixture texture hash");
 	};
 	const D3D12_DESCRIPTOR_HEAP_DESC stagingDesc{heapDesc.Type, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
@@ -8815,6 +8847,11 @@ int main(int argc, char **argv)
 			TestCallerInputLayout(device.Get(), !strcmp(argv[1], "--graphics-stream") ?
 				LayoutPipelinePath::Stream : LayoutPipelinePath::Library);
 			puts("PASS DX12 pipeline stream layout and shader replay");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--texture-dimensions")) {
+			TestOrderedGraphicsSrv(device.Get(), true);
+			puts("PASS DX12 WARP hashless texture dimension matching");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--ordered-graphics-srv")) {

@@ -1545,17 +1545,6 @@ ULONG STDMETHODCALLTYPE ResourceReleaseTracker::Release(void)
 //                       Fuzzy Texture Override Matching Support
 // -----------------------------------------------------------------------------------------------
 
-FuzzyMatch::FuzzyMatch()
-{
-	op = FuzzyMatchOp::ALWAYS;
-	rhs_type1 = FuzzyMatchOperandType::VALUE;
-	rhs_type2 = FuzzyMatchOperandType::VALUE;
-	val = 0;
-	mask = 0xffffffff;
-	numerator = 1;
-	denominator = 1;
-}
-
 static UINT get_resource_width(const D3D11_BUFFER_DESC *desc)    { return 0; }
 static UINT get_resource_width(const D3D11_TEXTURE1D_DESC *desc) { return desc->Width; }
 static UINT get_resource_width(const D3D11_TEXTURE2D_DESC *desc) { return desc->Width; }
@@ -1630,34 +1619,6 @@ bool FuzzyMatch::matches_uint(UINT lhs) const
 	return matches_common(lhs, val);
 }
 
-bool FuzzyMatch::matches_common(UINT lhs, UINT effective) const
-{
-	// For now just supporting a single integer numerator and denominator,
-	// which should be sufficient to match most aspect ratios, downsampled
-	// textures and so on. TODO: Add a full expression evaluator.
-	if (!denominator)
-		return false;
-	effective = effective * numerator / denominator;
-
-	switch (op) {
-		case FuzzyMatchOp::EQUAL:
-			// Only case that the mask applies to, for flags fields
-			return ((lhs & mask) == effective);
-		case FuzzyMatchOp::LESS:
-			return (lhs < effective);
-		case FuzzyMatchOp::LESS_EQUAL:
-			return (lhs <= effective);
-		case FuzzyMatchOp::GREATER:
-			return (lhs > effective);
-		case FuzzyMatchOp::GREATER_EQUAL:
-			return (lhs >= effective);
-		case FuzzyMatchOp::NOT_EQUAL:
-			return (lhs != effective);
-	};
-
-	return false;
-}
-
 FuzzyMatchResourceDesc::FuzzyMatchResourceDesc(std::wstring section) :
 	matches_buffer(true),
 	matches_tex1d(true),
@@ -1680,8 +1641,7 @@ bool FuzzyMatchResourceDesc::UsesDynamicResolution() const noexcept
         &StructureByteStride, &MipLevels, &Format, &Width, &Height, &Depth, &ArraySize,
         &SampleDesc_Count, &SampleDesc_Quality};
     for (const auto* field : fields)
-        if (field->rhs_type1 == FuzzyMatchOperandType::RES_WIDTH || field->rhs_type1 == FuzzyMatchOperandType::RES_HEIGHT ||
-            field->rhs_type2 == FuzzyMatchOperandType::RES_WIDTH || field->rhs_type2 == FuzzyMatchOperandType::RES_HEIGHT)
+        if (field->uses_resolution())
             return true;
     return false;
 }

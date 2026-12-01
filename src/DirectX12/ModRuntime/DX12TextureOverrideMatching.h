@@ -90,6 +90,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 // bindings, and cache the result on the runtime state for the descriptor query
 // serial so repeated draws on the same bindings skip the work.
 void ResolveGraphicsSrvBindings(
+	bool needHashes,
 	ID3D12GraphicsCommandList *commandList,
 	ID3D12Device *cachedDevice,
 	const std::vector<DX12CurrentShaderResourceBinding> &bindings,

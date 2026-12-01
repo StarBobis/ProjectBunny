@@ -1195,7 +1195,7 @@ public:
 					return;
 				}
 				ResolveGraphicsSrvBindings(
-					mCommandList,
+					!snapshot->textureOverridesByHash.empty(), mCommandList,
 					mDevice,
 					bindings,
 					&resolvedBindings);
@@ -1645,7 +1645,10 @@ public:
 			const UINT64 descriptorQuerySerial =
 				(runtimeState && runtimeState->graphicsDescriptorQuerySerial) ?
 					runtimeState->graphicsDescriptorQuerySerial : 1;
-			if (!mShaderResourceOverrideBindingsByTarget.empty() || !TryLoadResolvedGraphicsSrvBindings(
+			const auto snapshot = GetTextureOverrideRuntimeSnapshot();
+			const bool needHashes = snapshot && !snapshot->textureOverridesByHash.empty();
+			// Across executors only fully hashed bindings may enter the shared cache.
+			if (!needHashes || !mShaderResourceOverrideBindingsByTarget.empty() || !TryLoadResolvedGraphicsSrvBindings(
 					runtimeState,
 					descriptorQuerySerial,
 					&mResolvedGraphicsSrvBindings)) {
@@ -1653,11 +1656,11 @@ public:
 					GetGraphicsSrvBindings();
 				if (bindings) {
 					ResolveGraphicsSrvBindings(
-						mCommandList,
+						needHashes, mCommandList,
 						mDevice,
 						*bindings,
 						&mResolvedGraphicsSrvBindings);
-					if (mShaderResourceOverrideBindingsByTarget.empty())
+					if (needHashes && mShaderResourceOverrideBindingsByTarget.empty())
 						StoreResolvedGraphicsSrvBindings(runtimeState, descriptorQuerySerial, mResolvedGraphicsSrvBindings);
 				}
 			}
@@ -1776,7 +1779,7 @@ public:
 
 			std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
 			ResolveGraphicsSrvBindings(
-				mCommandList,
+				!snapshot->textureOverridesByHash.empty(), mCommandList,
 				mDevice,
 				bindings,
 				&resolvedBindings);
