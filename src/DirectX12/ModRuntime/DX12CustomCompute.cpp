@@ -1048,24 +1048,38 @@ void DX12StoreCbv::Observe(DX12SimulateContext &state, bool graphics, UINT rootI
 	(graphics ? record.graphics : record.compute)[rootIndex] = identity;
 }
 
+static std::pair<D3D12_SHADER_VISIBILITY, D3D12_ROOT_SIGNATURE_FLAGS> StoreStageAccess(Bunny::CommandListShaderStage stage)
+{
+	using Stage = Bunny::CommandListShaderStage;
+	switch (stage) {
+	case Stage::Vertex:   return {D3D12_SHADER_VISIBILITY_VERTEX, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS};
+	case Stage::Hull:     return {D3D12_SHADER_VISIBILITY_HULL, D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS};
+	case Stage::Domain:   return {D3D12_SHADER_VISIBILITY_DOMAIN, D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS};
+	case Stage::Geometry: return {D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS};
+	case Stage::Pixel:    return {D3D12_SHADER_VISIBILITY_PIXEL, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS};
+	default:              return {D3D12_SHADER_VISIBILITY_ALL, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+	}
+}
+
 static ComPtr<ID3D12Resource> BoundStoreUpload(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const Bunny::CommandListTarget &target, UINT64 generation, UINT64 &bytes)
 {
 	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 	if (!state || state->recordingClosed || !state->storeCbv || state->storeCbv->generation != generation)
 		return {};
-	const bool graphics = target.stage == Bunny::CommandListShaderStage::Vertex;
+	const bool graphics = target.stage != Bunny::CommandListShaderStage::Compute;
+	const auto [visibility, denyAccess] = StoreStageAccess(target.stage);
 	const auto &observed = graphics ? state->storeCbv->graphics : state->storeCbv->compute;
 	DX12RootSignatureSummary root;
 	if (!DX12GetRootSignatureSummary(graphics ? state->graphicsRootSignature : state->computeRootSignature, &root) || !root.parsed ||
-		(graphics && (root.flags & D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS)))
+		(root.flags & denyAccess))
 		return {};
 	UINT64 address = 0, identity = 0;
 	UINT required = 1;
 	for (const auto &parameter : root.parameters) {
 		const auto index = parameter.rootParameterIndex;
 		if (index >= observed.size() || !observed[index] ||
-			(parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && !(graphics && parameter.shaderVisibility == D3D12_SHADER_VISIBILITY_VERTEX)))
+			(parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && parameter.shaderVisibility != visibility))
 			continue;
 		if (parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && parameter.shaderRegister == target.slot && !parameter.registerSpace) {
 			const auto &binding = graphics ? state->graphicsRootDescriptors[index] : state->computeRootDescriptors[index];

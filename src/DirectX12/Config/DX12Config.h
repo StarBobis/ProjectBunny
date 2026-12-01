@@ -523,7 +523,10 @@ enum class CommandListShaderStage
 	Unknown,
 	Vertex,
 	Pixel,
-	Compute
+	Compute,
+	Hull,
+	Domain,
+	Geometry
 };
 
 class CommandListTarget
@@ -819,6 +822,30 @@ static bool ParseShaderStagePrefix(
 		return true;
 	}
 	return false;
+}
+
+// Store reads the underlying buffer and can address every DX11 shader stage.
+// Other commands retain their own supported operand grammar.
+static bool ParseStoreConstantBuffer(const std::wstring &operand, CommandListTarget &target)
+{
+	const auto text = IniDocumentText::ToLower(IniDocumentText::Trim(operand));
+	uint32_t slot;
+	if (text.size() < 6 || text.compare(1, 4, L"s-cb") ||
+		!ParseTargetSlot(text, 5, &slot) || slot >= 14)
+		return false;
+	using Stage = CommandListShaderStage;
+	Stage stage;
+	switch (text.front()) {
+	case L'v': stage = Stage::Vertex; break;
+	case L'h': stage = Stage::Hull; break;
+	case L'd': stage = Stage::Domain; break;
+	case L'g': stage = Stage::Geometry; break;
+	case L'p': stage = Stage::Pixel; break;
+	case L'c': stage = Stage::Compute; break;
+	default: return false;
+	}
+	target = {CommandListTargetKind::ConstantBuffer, stage, slot};
+	return true;
 }
 
 static bool StartsWithTokenI(const std::wstring &value, const wchar_t *prefix)
@@ -1137,9 +1164,7 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		action->value = IniDocumentText::Trim(value.substr(second + 1));
 		action->kind = CommandListActionKind::StoreBufferFloat;
 		const bool named = MigotoIniCommandListUtils::IsResourceAssignmentKey(action->resource);
-		if (!named && (!MigotoCommandListParser::ParseTarget(action->resource, &action->target) ||
-			action->target.kind != CommandListTargetKind::ConstantBuffer || action->target.slot >= 14 ||
-			(action->target.stage != CommandListShaderStage::Vertex && action->target.stage != CommandListShaderStage::Compute)))
+		if (!named && !MigotoCommandListParserText::ParseStoreConstantBuffer(action->resource, action->target))
 			return false;
 		return migoto::ValidVariableName(action->key) &&
 			!action->value.empty() && MigotoCommandVmUtils::ExpressionParser::ValidSyntax(action->value);
