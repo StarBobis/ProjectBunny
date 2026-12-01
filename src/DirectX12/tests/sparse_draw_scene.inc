@@ -278,7 +278,9 @@ void TestSparseDrawScene(ID3D12Device *device)
 					<< "[ResourceIndices]\ntype=Buffer\nformat=R32_UINT\nfilename=" << name << ".ib\n"
 						<< "[ResourceBones]\nfilename=" << name << (directCaller ? "-caller.dds\n" : ".dds\n");
 				if (directCaller)
-					ini << "[CommandListSparseDirectCaller]\nvs-t0=ResourceBones\ndrawindexed=from_caller\n";
+					ini << "[ResourceSavedPalette]\n[CommandListSparseDirectCaller]\nvs-t0=ResourceBones\n"
+						"run=CommandListSavePalette\nvs-t0=null\nvs-t0=ResourceSavedPalette\ndrawindexed=from_caller\n"
+						"[CommandListSavePalette]\nResourceSavedPalette=ref vs-t0\n";
 				if (rejectOne)
 					ini << "[CommandListSparseInvalidCaller]\nvs-t63=ResourceBones\ndrawindexed=from_caller\n";
 				if (smallPaletteTable) {

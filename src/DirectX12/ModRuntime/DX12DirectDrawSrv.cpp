@@ -28,7 +28,7 @@ class ReservedSrvEntry
 {
 public:
 	UINT64 generation = 0;
-	SIZE_T source = 0;
+	UINT64 viewIdentity = 0;
 	ComPtr<ID3D12Resource> resource;
 };
 
@@ -63,12 +63,12 @@ public:
 		D3D12_GPU_DESCRIPTOR_HANDLE &handle)
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawResolveReservedSlot);
-		if (!patch.directResource || !patch.replacementCpu.ptr)
+		if (!patch.textureView || !patch.replacementCpu.ptr)
 			return false;
 		std::lock_guard lock(mutex);
 		const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto &item) {
-			return item.generation == generation && item.source == patch.replacementCpu.ptr &&
-				item.resource.Get() == patch.directResource.Get();
+			return item.generation == generation && item.viewIdentity == patch.textureView->identity &&
+				item.resource.Get() == patch.textureView->resource.Get();
 		});
 		const UINT index = static_cast<UINT>(found - entries.begin());
 		const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -78,7 +78,7 @@ public:
 			const auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
 			device->CopyDescriptorsSimple(1, {cpu.ptr + SIZE_T(firstSlot + index) * stride},
 				patch.replacementCpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-			entries.push_back({generation, patch.replacementCpu.ptr, patch.directResource});
+			entries.push_back({generation, patch.textureView->identity, patch.textureView->resource});
 			DX12DirectDraw::ObserveReservationUse(index + 1);
 #ifdef PROJECTBUNNY_DX12_AUDIT
 			DX12DirectDraw::auditedSlotWrites.fetch_add(1, std::memory_order_relaxed);
@@ -684,17 +684,17 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 	}
 	if (!binding.tableHeap)
 		return reject(slotDeclared ? "slot_table_unbound" : "slot_not_declared");
-	const auto *loaded = DX12DdsTextureLoadUtils::EnsureLoadedDrawTextureSrv(device, list, resourceName);
-	if (!loaded || !loaded->drawSrvCpu.ptr || !loaded->drawSrvTextureResource)
+	const auto view = DX12DdsTextureLoadUtils::LoadDrawTextureView(device, list, resourceName);
+	if (!view)
 		return reject("mod_texture_unavailable");
-	const auto desc = loaded->drawSrvTextureResource->GetDesc();
+	const auto desc = view->resource->GetDesc();
 	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1)
 		return reject("mod_texture_layout_unsupported");
 	Patch patch;
 	patch.binding = binding;
-	patch.replacementCpu = loaded->drawSrvCpu;
-	patch.directResource = loaded->drawSrvTextureResource;
-	patch.replacementViewFormat = loaded->drawSrvFormat;
+	patch.replacementCpu = view->cpu;
+	patch.textureView = view;
+	patch.replacementViewFormat = view->desc.Format;
 	patch.layoutOnlyStage = stage;
 	const auto found = std::find_if(patches.begin(), patches.end(), [&](const auto &existing) {
 		return KeyFor(existing) == KeyFor(patch);
@@ -869,7 +869,7 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 			if (patch.compute || patch.binding.rootDescriptor ||
 				patch.binding.rootParameterIndex >= MaxRootParameters)
 				return reject("Rm.DirectDrawSrvUnsupportedBinding");
-			if (!patch.directResource)
+			if (!patch.textureView)
 				return reject("Rm.DirectDrawSrvMissingResource");
 			if (patch.binding.tableHeap != snapshot.cbvSrvUavHeap)
 				return reject("Rm.DirectDrawSrvHeapChanged");

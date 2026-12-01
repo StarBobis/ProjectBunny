@@ -5,6 +5,7 @@
 // Mod IA replacement interface and pre-skin producer summary.
 // Split out of Core/DX12ModState.h; include that umbrella header from existing code.
 #include "../DX12CommandFlow.h"
+#include "DX12TextureView.h"
 
 // Custom shader element spec model. Records carry a full copy so a reload
 // that swaps the element snapshot can never invalidate an element while its
@@ -306,7 +307,7 @@ public:
 	public:
 		DX12CurrentShaderResourceBinding binding;
 		D3D12_CPU_DESCRIPTOR_HANDLE replacementCpu = {};
-		Microsoft::WRL::ComPtr<ID3D12Resource> directResource;
+		std::shared_ptr<const DX12TextureView> textureView;
 		DXGI_FORMAT replacementViewFormat = DXGI_FORMAT_UNKNOWN;
 		std::wstring resourceName;
 		std::string source;

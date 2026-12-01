@@ -5281,7 +5281,9 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameter.DescriptorTable = {1, &range};
 	parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-	const D3D12_ROOT_SIGNATURE_DESC rootDesc{1, &parameter};
+	D3D12_ROOT_PARAMETER tables[]{parameter, parameter};
+	tables[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+	const D3D12_ROOT_SIGNATURE_DESC rootDesc{2, tables};
 	ComPtr<ID3DBlob> blob;
 	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
 	ComPtr<ID3D12RootSignature> graphicsRoot;
@@ -5319,6 +5321,7 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 		auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
 		gpu.ptr += UINT64(slot) * stride;
 		commands.list->SetGraphicsRootDescriptorTable(0, gpu);
+		commands.list->SetGraphicsRootDescriptorTable(1, {heap->GetGPUDescriptorHandleForHeapStart().ptr + stride});
 	};
 	const auto captureView = [&](List &commands, UINT slot) {
 		bindView(commands, slot);
@@ -5478,6 +5481,32 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	replay(linear, graphics.Get(), 0xa0a0a0a0);
 	replay(chained, graphics.Get(), 0x04030201);
 	replay(srgb, graphics.Get(), 0x37373737);
+
+	// PS and VS both declare t3. Capture the PS swizzle, bind it to VS,
+	// then overwrite the named source before the nested list reads VS.
+	reload("[ResourceSelected]\n[ResourceDefault]\n[CommandListOrderedCapture]\nResourceDefault=ref vs-t3\n"
+		"ResourceSelected=ref ps-t3\nvs-t3=ResourceSelected\nps-t3=ResourceDefault\nrun=CommandListOverwriteSource\n"
+		"[CommandListOverwriteSource]\nResourceSelected=ref ps-t3\nvs-t3=ResourceMissing unless_null\nResourceImage=ref vs-t3\n"
+		"[CommandListClearCapture]\nvs-t3=ResourceImage\nvs-t3=null\nResourceImage=ref vs-t3\n");
+	view.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 1, 0, 3);
+	wrapped->CreateShaderResourceView(texture.Get(), &view, firstSlot);
+	List ordered(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), cleared(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto recordOrdered = [&](List &commands, const wchar_t *section) {
+		prepare(commands);
+		bindView(commands, 0);
+		run(commands, section);
+		Require(!run(commands, L"CustomShaderCaptured"), "ordered capture of a game view still checks its allocation state");
+		transition(commands, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, copyDst, copySrc);
+		dispatch(commands);
+		transition(commands, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, copySrc, copyDst);
+		Check(commands.list->Close());
+	};
+	recordOrdered(ordered, L"CommandListOrderedCapture");
+	recordOrdered(cleared, L"CommandListClearCapture");
+	reload();
+	replay(ordered, graphics.Get(), 0x0d0c0b0a);
+	replay(cleared, graphics.Get(), 0x04030201);
+	replay(ordered, graphics.Get(), 0x0d0c0b0a);
 }
 
 void TestRecordedFileTexture(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
@@ -5770,7 +5799,7 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 		sizeof(sameFlat) - offsetof(D3D12_SHADER_RESOURCE_VIEW_DESC, Texture2D) - sizeof(sameFlat.Texture2D));
 	Require(DX12DrawTextureSrvViewUtils::HashSrvDesc(flat) == DX12DrawTextureSrvViewUtils::HashSrvDesc(sameFlat),
 		"unused SRV union bytes do not allocate another physical view");
-	std::weak_ptr<const DX12StaticTextureView> oldView;
+	std::weak_ptr<const DX12TextureView> oldView;
 	{
 		DescriptorRecord copied;
 		Require(DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(textureSlot.ptr, heapDesc.Type, &copied) &&

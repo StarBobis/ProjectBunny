@@ -11,14 +11,13 @@
 // code.
 #include "../DX12CommandFlow.h"
 #include "ModRuntime/DX12CapturedTexture.h"
+#include "DX12TextureView.h"
 
 #include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
-
-struct DX12StaticTextureView;
 
 class DX12LoadedResource
 {
@@ -33,7 +32,7 @@ public:
 	ID3D12DescriptorHeap *drawSrvHeap = nullptr;
 	std::map<UINT64, ID3D12DescriptorHeap*> drawSrvCompatibleHeaps;
 	std::map<UINT64, D3D12_CPU_DESCRIPTOR_HANDLE> drawSrvCompatibleCpus;
-	std::map<UINT64, std::shared_ptr<const DX12StaticTextureView>> staticViews;
+	std::map<UINT64, std::shared_ptr<const DX12TextureView>> staticViews;
 	bool failed = false;
 	UINT64 byteWidth = 0;
 	UINT stride = 0;
@@ -58,6 +57,7 @@ public:
 	UINT drawSrvHeight = 0;
 	UINT drawSrvMipLevels = 0;
 	DX12CapturedTextureRange capturedTexture;
+	std::shared_ptr<const DX12TextureView> primaryTextureView;
 	D3D12_RESOURCE_STATES uavState = D3D12_RESOURCE_STATE_COPY_DEST;
 	std::wstring name;
 	std::wstring path;

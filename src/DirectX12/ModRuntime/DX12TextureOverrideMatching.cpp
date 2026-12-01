@@ -2618,7 +2618,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	const Bunny::CommandListTarget &target,
 	const std::wstring &resourceName,
 	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings,
-	DX12LoadedResource **drawTexture)
+	std::shared_ptr<const DX12TextureView> *drawTexture, std::wstring *selectedName)
 {
 	if (drawTexture)
 		*drawTexture = nullptr;
@@ -2633,35 +2633,20 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 		// The texture loader flushes its cold-load and failure events. Cache
 		// hits share the buffered draw diagnostics during a debug session.
 		DX12_LOG_DEBUG("DX12DrawSrvReplacement", "stage=resolve_enter,resource=%S", resourceName.c_str());
-		DX12LoadedResource *textureResource =
-			DX12DdsTextureLoadUtils::EnsureLoadedDrawTextureSrv(
-				device, commandList, resourceName);
-		if (drawTexture)
-			*drawTexture = textureResource;
+		const auto view = DX12DdsTextureLoadUtils::LoadDrawTextureView(device, commandList, resourceName, selectedName);
 		DX12MarkStage("drawsrv_resolved");
-		DX12_LOG_DEBUG("DX12DrawSrvReplacement",
-			"stage=resolve_done,resource=%S,ok=%d",
-			resourceName.c_str(),
-			(textureResource && textureResource->drawSrvCpu.ptr) ? 1 : 0);
-		if (textureResource) {
-			ID3D12Resource *texture = textureResource->drawSrvTextureResource ?
-				textureResource->drawSrvTextureResource :
-				textureResource->resource;
+		DX12_LOG_DEBUG("DX12DrawSrvReplacement", "stage=resolve_done,resource=%S,ok=%d",
+			resourceName.c_str(), view ? 1 : 0);
+		if (view) {
+			if (drawTexture)
+				*drawTexture = view;
 			uint32_t textureHash = 0;
-			if (texture &&
-			    DX12TryGetTextureHash(texture, &textureHash) &&
-			    textureHash) {
-				DX12ResolvedGraphicsSrvBinding synthetic;
-				FillSyntheticTextureBinding(
-					target,
-					texture,
-					textureResource->drawSrvFormat,
-					&synthetic.binding);
-				synthetic.resourceHash = textureHash;
-				synthetic.descriptorHash = textureHash;
-				resolvedBindings->push_back(std::move(synthetic));
-				return true;
-			}
+			DX12TryGetTextureHash(view->resource.Get(), &textureHash);
+			DX12ResolvedGraphicsSrvBinding synthetic;
+			FillSyntheticTextureBinding(target, view->resource.Get(), view->desc.Format, &synthetic.binding);
+			synthetic.resourceHash = synthetic.descriptorHash = textureHash;
+			resolvedBindings->push_back(std::move(synthetic));
+			return true;
 		}
 	}
 

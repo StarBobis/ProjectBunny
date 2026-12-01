@@ -96,7 +96,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	const Bunny::CommandListTarget &target,
 	const std::wstring &resourceName,
 	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings,
-	DX12LoadedResource **drawTexture);
+	std::shared_ptr<const DX12TextureView> *drawTexture, std::wstring *selectedName = nullptr);
 
 // Resolve the command list's current graphics SRV bindings into replacement
 // bindings, and cache the result on the runtime state for the descriptor query

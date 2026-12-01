@@ -701,6 +701,7 @@ public:
 		const auto view = info.View();
 		resource->drawSrvDimension = view.ViewDimension;
 		device->CreateShaderResourceView(texture, &view, srvCpu);
+		resource->primaryTextureView = std::make_shared<DX12TextureView>(device, texture, view, srvHeap, 0);
 #if DX12_TIMING_BUILD
 		DX12MarkStage("tex_srv_created");
 		DX12_LOG_FLUSH("DX12TextureUpload",
@@ -746,12 +747,14 @@ public:
 		return true;
 	}
 
-	static DX12LoadedResource *EnsureResidentTexture(ID3D12Device *device, const std::wstring &name, bool allowBuffer = false);
+	static DX12LoadedResource *EnsureResidentTexture(ID3D12Device *device, const std::wstring &name, bool allowBuffer = false,
+		std::shared_ptr<const DX12TextureView> *view = nullptr);
 
 	static DX12LoadedResource *EnsureLoadedDrawTextureSrv(
 		ID3D12Device *device,
 		ID3D12GraphicsCommandList *commandList,
-		const std::wstring &name, bool resolved = false)
+		const std::wstring &name, bool resolved = false, std::shared_ptr<const DX12TextureView> *view = nullptr,
+		std::wstring *selectedName = nullptr)
 	{
 		if (!device || !commandList || name.empty())
 			return nullptr;
@@ -767,6 +770,17 @@ public:
 			resolvedName = gResourceAliases.Resolve(resolvedName);
 		if (resolvedName.empty())
 			return nullptr;
-		return EnsureResidentTexture(device, resolvedName, true);
+		auto *record = EnsureResidentTexture(device, resolvedName, true, view);
+		if (record && selectedName)
+			*selectedName = std::move(resolvedName);
+		return record;
+	}
+
+	static std::shared_ptr<const DX12TextureView> LoadDrawTextureView(ID3D12Device *device,
+		ID3D12GraphicsCommandList *list, const std::wstring &name, std::wstring *selectedName = nullptr)
+	{
+		std::shared_ptr<const DX12TextureView> view;
+		EnsureLoadedDrawTextureSrv(device, list, name, false, &view, selectedName);
+		return view && view->device == device ? view : nullptr;
 	}
 };

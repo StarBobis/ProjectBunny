@@ -598,13 +598,16 @@ bool ResourceMatchesVlrTarget(
 
 // Decode and upload into a private record. F10 or a texture capture can replace
 // the resident entry while the upload is in progress.
-DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device *device, const std::wstring &name, bool allowBuffer)
+DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device *device, const std::wstring &name, bool allowBuffer,
+	std::shared_ptr<const DX12TextureView> *view)
 {
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	auto existing = gLoadedResources.find(name);
 	if (existing != gLoadedResources.end() && (existing->second.failed ||
 		(existing->second.drawSrvTextureResource && existing->second.drawSrvCpu.ptr))) {
 		auto *ready = existing->second.failed ? nullptr : &existing->second;
+		if (view && ready)
+			*view = ready->primaryTextureView;
 		ReleaseSRWLockShared(&gModLock);
 		return ready;
 	}
@@ -616,6 +619,8 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	auto *record = FindTextureRecordLocked(name);
 	if (!record || (record->drawSrvTextureResource && record->drawSrvCpu.ptr)) {
+		if (view && record)
+			*view = record->primaryTextureView;
 		ReleaseSRWLockExclusive(&gModLock);
 		return record;
 	}
@@ -636,6 +641,7 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 		std::swap(record->drawSrvTextureResource, staged.drawSrvTextureResource);
 		std::swap(record->drawSrvUploadResource, staged.drawSrvUploadResource);
 		std::swap(record->drawSrvHeap, staged.drawSrvHeap);
+		record->primaryTextureView = std::move(staged.primaryTextureView);
 		record->drawSrvCpu = staged.drawSrvCpu;
 		record->drawSrvDimension = staged.drawSrvDimension;
 		record->drawSrvFormat = staged.drawSrvFormat;
@@ -644,6 +650,8 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 		record->drawSrvMipLevels = staged.drawSrvMipLevels;
 		record->path = std::move(staged.path);
 	}
+	if (view && record)
+		*view = record->primaryTextureView;
 	ReleaseSRWLockExclusive(&gModLock);
 	if (staged.drawSrvTextureResource)
 		ReleaseLoadedResourceObjects(&staged);
@@ -651,52 +659,47 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 }
 
 bool DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
-	ID3D12Device *device, const std::wstring &name, SIZE_T cpuHandle)
+	ID3D12Device *device, const std::wstring &name, SIZE_T cpuHandle, UINT64 generation)
 {
 	if (!device || name.empty() || !cpuHandle)
 		return false;
-	const UINT64 generation = DX12ModGetReloadGenerationFast();
 	DescriptorRecord slot;
 	if (!DX12DescriptorHeapShadowUtils::FindLatestDescriptor(cpuHandle, &slot))
 		return false;
 	// Resolve resource and descriptor from one slot version. The logical game
 	// resource can already be gone while the slot still owns the physical DDS.
+	std::shared_ptr<const DX12TextureView> pinned;
 	Microsoft::WRL::ComPtr<ID3D12Resource> texture;
-	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
-	D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
-	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-	auto allocation = slot.viewResourceGeneration;
 	if (slot.kindId == DescriptorKind::SRV_ID) {
-		const auto &replacement = slot.staticReplacement;
-		if (!replacement) {
-			texture.Attach(DX12AcquireTrackedViewResource(slot.resource, allocation));
-			if (slot.hasDesc)
-				view = slot.srv;
-		} else if (replacement->device == device) {
-			texture = replacement->resource;
-			heap = replacement->heap;
-			cpu = replacement->cpu;
-			view = replacement->desc;
-			allocation = replacement->gameAllocation;
-		}
+		pinned = slot.staticReplacement;
+		if (!pinned)
+			texture.Attach(DX12AcquireTrackedViewResource(slot.resource, slot.viewResourceGeneration));
 	}
 	ReleaseDescriptorRecordResources(&slot);
-	if (!texture)
-		return false;
-	const auto physical = texture->GetDesc();
-	if (physical.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-		return false;
-	if (!heap && !slot.hasDesc)
-		view = DX12DefaultTextureSrv(physical);
-	DX12CapturedTextureRange range;
-	if (view.Format == DXGI_FORMAT_UNKNOWN || !range.Set(physical, view, allocation))
-		return false;
-	if (!heap) {
+	if (!pinned) {
+		if (!texture)
+			return false;
+		const auto physical = texture->GetDesc();
+		if (physical.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+			return false;
+		const auto desc = slot.hasDesc ? slot.srv : DX12DefaultTextureSrv(physical);
+		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 		if (!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
 			return false;
-		cpu = heap->GetCPUDescriptorHandleForHeapStart();
-		device->CreateShaderResourceView(texture.Get(), slot.hasDesc ? &view : nullptr, cpu);
+		device->CreateShaderResourceView(texture.Get(), slot.hasDesc ? &desc : nullptr, heap->GetCPUDescriptorHandleForHeapStart());
+		pinned = std::make_shared<DX12TextureView>(device, texture.Get(), desc, heap.Get(), slot.viewResourceGeneration);
 	}
+	return pinned->device == device && Save(name, pinned, generation);
+}
+
+bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shared_ptr<const DX12TextureView> &pinned,
+	UINT64 generation)
+{
+	const auto physical = pinned->resource->GetDesc();
+	const auto &view = pinned->desc;
+	DX12CapturedTextureRange range;
+	if (view.Format == DXGI_FORMAT_UNKNOWN || !range.Set(physical, view, pinned->gameAllocation))
+		return false;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	if (generation != gReloadGeneration) {
 		ReleaseSRWLockExclusive(&gModLock);
@@ -713,19 +716,21 @@ bool DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
 	entry.drawSrvFormat = view.Format;
 	entry.drawSrvDimension = view.ViewDimension;
 	entry.capturedTexture = range;
-	auto *saved = texture.Get();
-	entry.drawSrvTextureResource = texture.Detach();
-	entry.drawSrvHeap = heap.Detach();
-	entry.drawSrvCpu = cpu;
+	entry.primaryTextureView = pinned;
+	pinned->resource.CopyTo(&entry.drawSrvTextureResource);
+	pinned->heap.CopyTo(&entry.drawSrvHeap);
+	entry.drawSrvCpu = pinned->cpu;
+	if (gResourceAliases.HasAny())
+		gResourceAliases.Remove(name);
 	ReleaseSRWLockExclusive(&gModLock);
 	DX12_LOG("DX12ResourceAliasDiag",
 		"event=capture_saved name=%S resource=%p format=%u width=%u height=%u mips=%u",
-		name.c_str(), saved, static_cast<UINT>(view.Format), static_cast<UINT>(physical.Width),
+		name.c_str(), pinned->resource.Get(), static_cast<UINT>(view.Format), static_cast<UINT>(physical.Width),
 		physical.Height, physical.MipLevels);
 	return true;
 }
 
-std::shared_ptr<const DX12StaticTextureView> DX12ResolveStaticTextureReplacementSrv(
+std::shared_ptr<const DX12TextureView> DX12ResolveStaticTextureReplacementSrv(
 	ID3D12Device *device, uint32_t originalHash, const DescriptorRecord &source)
 {
 	const auto table = LoadStaticTextureReplacementSnapshot();
@@ -775,9 +780,7 @@ std::shared_ptr<const DX12StaticTextureView> DX12ResolveStaticTextureReplacement
 	Microsoft::WRL::ComPtr<ID3D12Device> owner;
 	if (FAILED(texture->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != device)
 		return {};
-	auto view = std::make_shared<DX12StaticTextureView>();
-	static std::atomic<UINT64> nextViewIdentity{1};
-	view->identity = nextViewIdentity.fetch_add(1, std::memory_order_relaxed);
+	auto view = std::make_shared<DX12TextureView>();
 	view->device = device;
 	view->gameAllocation = gameAllocation;
 	view->resource = std::move(texture);
@@ -786,7 +789,7 @@ std::shared_ptr<const DX12StaticTextureView> DX12ResolveStaticTextureReplacement
 		return {};
 	view->cpu = view->heap->GetCPUDescriptorHandleForHeapStart();
 	device->CreateShaderResourceView(view->resource.Get(), &view->desc, view->cpu);
-	std::shared_ptr<const DX12StaticTextureView> result;
+	std::shared_ptr<const DX12TextureView> result;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	resident = gLoadedResources.find(name);
 	if (gReloadGeneration == table->reloadGeneration && resident != gLoadedResources.end() &&
@@ -1018,7 +1021,7 @@ static std::atomic<bool> sHasRetiredLoadedResources{false};
 // Keep one owner until every descriptor copy has gone and release it outside
 // descriptor and mod locks, including when F10 retires a loader generation.
 static std::mutex retiredViewsLock;
-static std::vector<std::shared_ptr<const DX12StaticTextureView>> retiredViews;
+static std::vector<std::shared_ptr<const DX12TextureView>> retiredViews;
 static std::atomic<bool> hasRetiredViews{false};
 
 static void RetireStaticViews(DX12LoadedResource &resource)
@@ -1039,7 +1042,7 @@ static void CollectRetiredStaticViews()
 {
 	if (!hasRetiredViews.load(std::memory_order_acquire))
 		return;
-	std::vector<std::shared_ptr<const DX12StaticTextureView>> expired;
+	std::vector<std::shared_ptr<const DX12TextureView>> expired;
 	std::unique_lock lock(retiredViewsLock, std::try_to_lock);
 	if (!lock)
 		return;
@@ -1130,5 +1133,6 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 	resource->drawSrvCompatibleHeaps.clear();
 	resource->drawSrvCompatibleCpus.clear();
 	RetireStaticViews(*resource);
+	resource->primaryTextureView.reset();
 	resource->drawSrvCpu = {};
 }

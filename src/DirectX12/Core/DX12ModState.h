@@ -456,8 +456,8 @@ bool DX12GetResourceCurrentState(
 // hooks; this TU (resource queries) provides the texture hash cache the
 // resolution is keyed on.
 struct DescriptorRecord;
-struct DX12StaticTextureView;
-std::shared_ptr<const DX12StaticTextureView> DX12ResolveStaticTextureReplacementSrv(
+struct DX12TextureView;
+std::shared_ptr<const DX12TextureView> DX12ResolveStaticTextureReplacementSrv(
 	ID3D12Device *device, uint32_t originalHash, const DescriptorRecord &source);
 // True when every descriptor-relevant hashed texture override is an
 // unconditional static replacement; gates the draw-path descriptor skip.

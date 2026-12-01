@@ -877,6 +877,21 @@ def run(client, target, work):
         check_uncaptured_uav(struct.pack("<I", red) + bytes(44), "cs-t8=ResourceGameImage", captured_image + replace,
                              capture_previous_draw=True)
     copied_marker.unlink()
+
+    # Assignment, capture and consumption span two frames. The helper changes
+    # its alias AFTER binding it, then restores the game slot after capture.
+    ordered = (f"[ShaderOverrideOrderedImage]\nhash={int(draw['ps'], 16):016x}\nrun=CommandListBindImage\n"
+               "[CommandListBindImage]\nResourceChoice=ref ResourceLinear\nps-t3=ref ResourceChoice\n"
+               "ResourceChoice=ref ResourceGamma\nrun=CommandListSaveImage\nps-t3=null\n"
+               "ResourceOriginal=ref ps-t3\n[CommandListSaveImage]\nResourceGameImage=ref ResourceGamma\n"
+               "ResourceGameImage=ref ps-t3\n[ResourceChoice]\n[ResourceGameImage]\n[ResourceOriginal]\n"
+               "[ResourceLinear]\nfilename=gray.dds\ncolor_space=Linear\n[ResourceGamma]\nfilename=gray.dds\ncolor_space=sRGB\n")
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> image[2]:register(t8); RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){dst.Store2(0,(uint2)round(255*float2("
+        "image[0].Load(int3(0,0,0)).r,image[1].Load(int3(0,0,0)).r)));}", encoding="ascii")
+    check_uncaptured_uav(struct.pack("<2I", 128, 255) + bytes(40), "cs-t8=ResourceGameImage\ncs-t9=ResourceOriginal",
+                         ordered, capture_previous_draw=True)
     capture_marker.unlink()
 
     typed_output = ("RWBuffer<uint> dst:register(u1);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"

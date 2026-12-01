@@ -156,6 +156,11 @@ inline std::vector<float> SnapshotDx12ElementIniParams()
 		});
 }
 
+struct DX12AssignedDescriptor {
+	std::vector<DX12ResolvedGraphicsSrvBinding> bindings;
+	std::shared_ptr<const DX12TextureView> texture;
+};
+
 class DX12CommandListExecutorScratch
 {
 public:
@@ -184,7 +189,7 @@ public:
 		DX12TextureOverrideTargetCacheKeyHash> graphicsSrvTextureOverrideCache;
 	std::unordered_map<
 		DX12TextureOverrideTargetCacheKey,
-		std::vector<DX12ResolvedGraphicsSrvBinding>,
+		DX12AssignedDescriptor,
 		DX12TextureOverrideTargetCacheKeyHash> shaderResourceOverrideBindingsByTarget;
 	std::unordered_map<
 		DX12TextureOverrideTargetCacheKey,
@@ -760,7 +765,7 @@ public:
 			if (target.stage == Bunny::CommandListShaderStage::Pixel)
 				mPixelShaderResourceNames.erase(target.slot);
 			const auto matchesTarget = [&target](const auto &patch) {
-					return DescriptorBindingMatchesTarget(patch.binding, target);
+					return OrderedPatchMatches(patch, target);
 			};
 			if (mOrderedGraphicsSrvPatches &&
 				std::any_of(mOrderedGraphicsSrvPatches->begin(), mOrderedGraphicsSrvPatches->end(), matchesTarget))
@@ -783,20 +788,20 @@ public:
 			return false;
 		}
 		std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
-		DX12LoadedResource *drawTexture = nullptr;
+		std::shared_ptr<const DX12TextureView> drawTexture;
+		std::wstring selectedName;
 		if (!BuildResolvedDescriptorBindingsForResourceOverride(
 				mDevice,
 				mCommandList,
 				target,
 				resourceName,
 				&resolvedBindings,
-				&drawTexture)) {
+				&drawTexture, &selectedName)) {
 			if (!preserveSrvOnNull)
 				clearOrderedSlot();
 			return false;
 		}
-		mShaderResourceOverrideBindingsByTarget[cacheKey] =
-			std::move(resolvedBindings);
+		mShaderResourceOverrideBindingsByTarget[cacheKey] = {std::move(resolvedBindings), drawTexture};
 		if (graphicsSrv && mReplacement && drawTexture) {
 			const bool pixel = target.stage == Bunny::CommandListShaderStage::Pixel;
 			// The logical binding used by later INI checks is already resolved.
@@ -807,7 +812,7 @@ public:
 					D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &nativeBindings)) {
 				for (const auto &binding : nativeBindings) {
 					if (DescriptorBindingMatchesTarget(binding, target))
-						DX12DrawSrvReplacementUtils::AddOrReplaceRequest(mDevice, binding, drawTexture,
+						DX12DrawSrvReplacementUtils::AddOrReplaceRequest(binding, drawTexture, selectedName,
 							false, pixel ? "ps-t" : "vs-t", &requests);
 				}
 			}
@@ -1167,7 +1172,7 @@ public:
 			const std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindingsView = nullptr;
 			std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
 			if (overridden != mShaderResourceOverrideBindingsByTarget.end()) {
-				resolvedBindingsView = &overridden->second;
+				resolvedBindingsView = &overridden->second.bindings;
 			} else if (target.kind == Bunny::CommandListTargetKind::ShaderResource &&
 				(target.stage == Bunny::CommandListShaderStage::Vertex ||
 				 target.stage == Bunny::CommandListShaderStage::Pixel)) {
@@ -1387,7 +1392,7 @@ public:
 							return DescriptorBindingMatchesTarget(binding, target);
 						}),
 					mGraphicsSrvBindings.end());
-				for (const DX12ResolvedGraphicsSrvBinding &resolved : overrideEntry.second)
+				for (const DX12ResolvedGraphicsSrvBinding &resolved : overrideEntry.second.bindings)
 					mGraphicsSrvBindings.push_back(resolved.binding);
 			}
 		}
@@ -1618,7 +1623,7 @@ public:
 			const UINT64 descriptorQuerySerial =
 				(runtimeState && runtimeState->graphicsDescriptorQuerySerial) ?
 					runtimeState->graphicsDescriptorQuerySerial : 1;
-			if (!TryLoadResolvedGraphicsSrvBindings(
+			if (!mShaderResourceOverrideBindingsByTarget.empty() || !TryLoadResolvedGraphicsSrvBindings(
 					runtimeState,
 					descriptorQuerySerial,
 					&mResolvedGraphicsSrvBindings)) {
@@ -1630,10 +1635,8 @@ public:
 						mDevice,
 						*bindings,
 						&mResolvedGraphicsSrvBindings);
-					StoreResolvedGraphicsSrvBindings(
-						runtimeState,
-						descriptorQuerySerial,
-						mResolvedGraphicsSrvBindings);
+					if (mShaderResourceOverrideBindingsByTarget.empty())
+						StoreResolvedGraphicsSrvBindings(runtimeState, descriptorQuerySerial, mResolvedGraphicsSrvBindings);
 				}
 			}
 		}
@@ -1797,11 +1800,11 @@ public:
 			target.stage = static_cast<Bunny::CommandListShaderStage>(overrideEntry.first.stage);
 			target.slot = overrideEntry.first.slot;
 			std::vector<DX12TextureOverrideMatch> resolvedMatches;
-			if (!overrideEntry.second.empty()) {
+			if (!overrideEntry.second.bindings.empty()) {
 				FindDescriptorTextureOverridesFromResolvedBindings(
 					snapshot.get(),
 					target,
-					overrideEntry.second,
+					overrideEntry.second.bindings,
 					mVm.call.VertexCount,
 					mVm.call.IndexCount,
 					mVm.call.InstanceCount,
@@ -1840,6 +1843,15 @@ public:
 	// Phase 3 capture mode: "ResourceX = ref ps-tN"/"ref vs-tN" executed at
 	// draw time snapshots the texture currently bound at that slot into the
 	// placeholder resource X (live reference, see DX12DrawTextureCaptureUtils).
+	static bool OrderedPatchMatches(const DX12ModIaReplacement::DrawSrvTablePatch &patch,
+		const Bunny::CommandListTarget &target)
+	{
+		const auto stage = target.stage == Bunny::CommandListShaderStage::Vertex ?
+			D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
+		return !patch.compute && (patch.layoutOnlyStage == D3D12_SHADER_VISIBILITY_ALL || patch.layoutOnlyStage == stage) &&
+			DescriptorBindingMatchesTarget(patch.binding, target);
+	}
+
 	bool TryCaptureResourceFromAction(const Bunny::CommandListAction &action)
 	{
 		if (!mDevice)
@@ -1848,18 +1860,31 @@ public:
 		const std::wstring targetText =
 			Bunny::DX12ResourceAliasStore::AliasTarget(action.value);
 		if (!Bunny::MigotoCommandListParser::ParseTarget(targetText, &target) ||
-		    target.kind != Bunny::CommandListTargetKind::ShaderResource)
+		    target.kind != Bunny::CommandListTargetKind::ShaderResource ||
+			(target.stage != Bunny::CommandListShaderStage::Pixel && target.stage != Bunny::CommandListShaderStage::Vertex))
 			return false;
-		const std::vector<DX12ResolvedGraphicsSrvBinding> *bindings =
-			GetResolvedGraphicsSrvBindingsForTarget(target);
-		if (!bindings)
-			return false;
+		observedDynamicCommandState = true;
+		if (!mExecuteCommands)
+			return true;
 		const std::wstring name = Bunny::IniDocumentText::Trim(action.resource);
-		for (const DX12ResolvedGraphicsSrvBinding &resolved : *bindings) {
-			if (!resolved.binding.hasDescriptor)
-				continue;
-			if (DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
-					mDevice, name, resolved.binding.descriptor.cpuHandle))
+		if (mOrderedGraphicsSrvPatches) {
+			for (const auto &patch : *mOrderedGraphicsSrvPatches) {
+				if (patch.textureView && OrderedPatchMatches(patch, target))
+					return DX12DrawTextureCaptureUtils::Save(name, patch.textureView, mReloadGeneration);
+			}
+		}
+		const DX12TextureOverrideTargetCacheKey key{static_cast<uint32_t>(target.kind),
+			static_cast<uint32_t>(target.stage), target.slot};
+		const auto assigned = mShaderResourceOverrideBindingsByTarget.find(key);
+		if (assigned != mShaderResourceOverrideBindingsByTarget.end())
+			return assigned->second.texture && DX12DrawTextureCaptureUtils::Save(name, assigned->second.texture, mReloadGeneration);
+		std::vector<DX12CurrentShaderResourceBinding> bindings;
+		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList, false,
+			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &bindings))
+			return false;
+		for (const auto &binding : bindings) {
+			if (binding.hasDescriptor && DescriptorBindingMatchesTarget(binding, target) &&
+				DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(mDevice, name, binding.descriptor.cpuHandle, mReloadGeneration))
 				return true;
 		}
 		return false;
@@ -2390,6 +2415,7 @@ public:
 	DX12ModIaReplacement *mReplacement = nullptr;
 	std::vector<DX12PendingResourceViewRequest> *mPendingResourceViews = nullptr;
 	bool mChanged = false;
+	const UINT64 mReloadGeneration = DX12ModGetReloadGenerationFast();
 	bool mExecuteCommands = true;
 	bool mExecuteDrawActions = true;
 	bool mSkipDirectDescriptorTargets = false;
@@ -2421,7 +2447,7 @@ public:
 		DX12TextureOverrideTargetCacheKeyHash> &mGraphicsSrvTextureOverrideCache;
 	std::unordered_map<
 		DX12TextureOverrideTargetCacheKey,
-		std::vector<DX12ResolvedGraphicsSrvBinding>,
+		DX12AssignedDescriptor,
 		DX12TextureOverrideTargetCacheKeyHash> &mShaderResourceOverrideBindingsByTarget;
 	std::unordered_map<
 		DX12TextureOverrideTargetCacheKey,
