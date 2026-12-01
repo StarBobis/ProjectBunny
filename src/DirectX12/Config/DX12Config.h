@@ -1773,12 +1773,13 @@ public:
 class TextureDimensionMatch
 {
 public:
-	migoto::FuzzyNumericMatch width, height, depth, array, mips, samples, sampleQuality;
+	migoto::FuzzyNumericMatch width, height, depth, array, mips, samples, sampleQuality, byteWidth;
 	std::optional<DXGI_FORMAT> format;
 	D3D12_RESOURCE_DIMENSION type = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 
 	migoto::FuzzyNumericMatch *FindField(std::wstring_view key)
 	{
+		if (key == L"match_byte_width") return &byteWidth;
 		if (key == L"match_width") return &width;
 		if (key == L"match_height") return &height;
 		if (key == L"match_depth") return &depth;
@@ -1794,6 +1795,8 @@ public:
 		if (type != D3D12_RESOURCE_DIMENSION_UNKNOWN && dimension != type)
 			return false;
 		using Op = migoto::FuzzyMatchOp;
+		if (dimension != D3D12_RESOURCE_DIMENSION_BUFFER && byteWidth.op != Op::ALWAYS)
+			return false;
 		if (dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
 				(samples.op != Op::ALWAYS || sampleQuality.op != Op::ALWAYS))
 			return false;
@@ -1815,22 +1818,24 @@ public:
 		const auto operand = [&](migoto::FuzzyMatchOperandType field, unsigned value) {
 			using Field = migoto::FuzzyMatchOperandType;
 			switch (field) {
-			case Field::WIDTH: return static_cast<unsigned>(desc.Width);
-			case Field::HEIGHT: return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 0u : desc.Height;
+			case Field::WIDTH: return desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 0u : static_cast<unsigned>(desc.Width);
+			case Field::HEIGHT: return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? desc.Height : 0u;
 			case Field::DEPTH: return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? unsigned(desc.DepthOrArraySize) : 0u;
-			case Field::ARRAY: return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 0u : unsigned(desc.DepthOrArraySize);
+			case Field::ARRAY: return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D || desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ? unsigned(desc.DepthOrArraySize) : 0u;
 			case Field::RES_WIDTH: return static_cast<unsigned>(resolution >> 32);
 			case Field::RES_HEIGHT: return static_cast<unsigned>(resolution);
 			default: return value;
 			}
 		};
-		const auto matches = [&](const migoto::FuzzyNumericMatch &expr, unsigned value) {
+		const auto matches = [&](const migoto::FuzzyNumericMatch &expr, auto value) {
 			if (expr.op == migoto::FuzzyMatchOp::ALWAYS)
 				return true;
 			if (!resolution && expr.uses_resolution())
 				return false;
 			return expr.matches_common(value, operand(expr.rhs_type1, expr.val) * operand(expr.rhs_type2, 1));
 		};
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+			return matches(byteWidth, desc.Width);
 		if (!matches(width, static_cast<unsigned>(desc.Width)) || !matches(height, desc.Height) ||
 				!matches(samples, desc.SampleDesc.Count) || !matches(sampleQuality, desc.SampleDesc.Quality))
 			return false;

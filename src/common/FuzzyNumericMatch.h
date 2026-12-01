@@ -40,13 +40,21 @@ public:
 		return resolution(rhs_type1) || resolution(rhs_type2);
 	}
 
-	bool matches_common(unsigned lhs, unsigned effective) const
+	template <typename UInt>
+	bool matches_common(UInt lhs, unsigned effective) const
 	{
 		if (!denominator)
 			return false;
 		effective = effective * numerator / denominator;
 		switch (op) {
-		case FuzzyMatchOp::EQUAL: return (lhs & mask) == effective;
+		case FuzzyMatchOp::EQUAL:
+			// Numeric selectors have no mask. A DX12 allocation can exceed the
+			// 32-bit expression range even when its low bits equal the operand.
+			if constexpr (sizeof(UInt) > sizeof(mask)) {
+				if (mask == UINT32_MAX)
+					return lhs == effective;
+			}
+			return (lhs & mask) == effective;
 		case FuzzyMatchOp::LESS: return lhs < effective;
 		case FuzzyMatchOp::LESS_EQUAL: return lhs <= effective;
 		case FuzzyMatchOp::GREATER: return lhs > effective;

@@ -573,6 +573,9 @@ int main()
 	device->CreateConstantBufferView(&staticCb, tableCpu);
 
 	const UINT srvStride = device->GetDescriptorHandleIncrementSize(srvDesc.Type);
+	ComPtr<ID3D12Resource> captureBuffer;
+	if (analysisOptions)
+		captureBuffer = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE, 256);
 	const D3D12_DESCRIPTOR_HEAP_DESC captureStagingDesc{srvDesc.Type, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
 	ComPtr<ID3D12DescriptorHeap> captureStaging;
 	Require(device->CreateDescriptorHeap(&captureStagingDesc, IID_PPV_ARGS(&captureStaging)), "capture SRV copy source");
@@ -853,7 +856,14 @@ int main()
 		list->SetGraphicsRootSignature(renderRoot.Get());
 		const bool captureTexture = Requested(L"captured-graphics-texture");
 		const auto sampledState = analysisOptions ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-		if (captureTexture) {
+		if (analysisOptions && Requested(L"captured-graphics-buffer")) {
+			auto window = typed;
+			window.Buffer = {4, 4};
+			const D3D12_CPU_DESCRIPTOR_HANDLE cpu{srvHeap->GetCPUDescriptorHandleForHeapStart().ptr + 10 * srvStride};
+			const D3D12_GPU_DESCRIPTOR_HANDLE gpu{srvHeap->GetGPUDescriptorHandleForHeapStart().ptr + 10 * srvStride};
+			device->CreateShaderResourceView(captureBuffer.Get(), &window, cpu);
+			list->SetGraphicsRootDescriptorTable(0, gpu);
+		} else if (captureTexture) {
 			Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sampledState);
 			auto graphicsSrv = srvHeap->GetGPUDescriptorHandleForHeapStart();
 			if (Requested(L"capture-copied-texture")) {

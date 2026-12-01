@@ -494,6 +494,12 @@ def run_analysis_options(client, target, work):
     require(compute == {"CBV"} and not graphics and ia == {"IB"}, (compute, graphics, ia))
     (work / "analysis-format-aliases").unlink()
     (work / "analysis-read-only-depth").touch()
+    (work / "captured-graphics-buffer").touch()
+    _, compute, graphics, ia = capture(graphics_shader + "checktextureoverride=ps-t3\n" +
+        "[TextureOverrideAllocation]\nmatch_byte_width=256\nanalyse_options=dump_depth\n"
+        "[TextureOverrideView]\nmatch_byte_width=16\nanalyse_options=dump_ib\n")
+    require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    (work / "captured-graphics-buffer").unlink()
     (work / "captured-graphics-texture").touch()
     # The same single-sample game SRV must satisfy only the matching TextureOverride.
     _, compute, graphics, ia = capture(graphics_shader + "checktextureoverride=ps-t3\n" +
@@ -510,7 +516,7 @@ def run_analysis_options(client, target, work):
     (work / "analysis-mixed-depth").touch()
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
-    print("PASS DX12 analysis options in nineteen WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
+    print("PASS DX12 analysis options in twenty WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
 
 
 def run(client, target, work):

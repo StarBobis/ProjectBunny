@@ -24,6 +24,7 @@ drawindexed = 300, 0, 0
 | `match_depth` | 三维纹理第 0 级 mip 的深度 |
 | `match_array` | 一维或二维纹理的数组层数，普通非数组纹理取 1，立方体的每个面计为一层 |
 | `match_mips` | 一维、二维或三维纹理的完整 mip 级数，单级纹理取 1 |
+| `match_byte_width` | DEFAULT 堆缓冲区的完整分配字节数，可用数值比较或 `res_width * res_height` 等表达式。支持描述符表和命名缓冲绑定 |
 | `match_msaa` | 二维纹理的每像素采样数，单采样为 1 |
 | `match_msaa_quality` | 二维纹理创建时指定的多重采样质量索引，普通单采样为 0 |
 | `match_format` | 原始纹理资源的 DXGI 格式，按相等匹配 |
@@ -47,7 +48,7 @@ match_height = >= 256
 this = ResourceWideImage
 ```
 
-把示例中的 shader hash、目标槽和资源名换成模组实际使用的值。五个尺寸字段与格式字段均可单独使用，同段中的字段和 draw 条件须同时满足。有效的纹理格式及尺寸条件均排除缓冲。一维纹理可以匹配宽、数组层数、mip 级数及格式。`match_type` 可限定 `Texture1D`、`Texture2D` 或 `Texture3D`。
+把示例中的 shader hash、目标槽和资源名换成模组实际使用的值。资源描述字段均可单独使用，同段中的字段和 draw 条件须同时满足。有效的纹理格式及尺寸条件均排除缓冲。一维纹理可以匹配宽、数组层数、mip 级数及格式。`match_type` 可限定 `Buffer`、`Texture1D`、`Texture2D` 或 `Texture3D`。对于 DEFAULT 堆上的 256 字节缓冲，即使 SRV 只绑定其中 16 字节，仍使用 `match_byte_width = 256`。
 
 例如，在二维数组纹理段中写 `match_array = 4` 和 `match_mips = 3`，可以命中四层、三级的底层资源，即使当前 SRV 只选择第 2 层的一个 mip。对三维纹理使用 `match_depth`。零级深度为 8 的纹理在当前 SRV 选择更小的 mip 时仍满足 `match_depth = 8`。字段须适用于底层资源类型；`match_depth = ! 4` 仅筛选深度不等于 4 的三维纹理，`match_array = ! 4` 则只筛选一维和二维纹理。
 
@@ -57,7 +58,7 @@ this = ResourceWideImage
 
 尺寸比较符支持 `=`、`!`、`<`、`<=`、`>` 和 `>=`，省略时取相等。右侧可写十进制整数，或写 `width`、`height`、`depth`、`array`、`res_width`、`res_height`。字段可以再乘另一个字段或整数，并除以整数，运算符与字段之间使用空格。除法取整数商。例如 `match_width = res_width / 2` 匹配主交换链半宽的纹理，主交换链首次 Present 后提供分辨率，成功调整缓冲尺寸后更新。
 
-尺寸表达式的除数写成 `0` 时按 DX11 的约定用 `1` 计算。空表达式、残缺表达式、无效绘制条件、额外的未支持 `match_*` 资源条件会使整个无哈希尺寸段失效。`match_usage` 当前支持 `default`，表示普通 GPU 纹理。
+尺寸表达式的除数写成 `0` 时按 DX11 的约定用 `1` 计算。空表达式、残缺表达式、无效绘制条件、额外的未支持 `match_*` 资源条件会使整个无哈希尺寸段失效。`match_usage` 当前支持 `default`，适用于默认堆的纹理和缓冲。
 
 同一段同时写 `hash` 与尺寸或格式时，按 `hash` 匹配。要让两类规则各自生效，请写成两个段。执行 `checktextureoverride` 时先处理精确哈希段，再按 `match_priority` 从低到高处理命中的资源描述段。精确哈希段的无条件 `this` 替换可以在创建 SRV 时生效。尺寸和格式段在检查绑定槽时执行，允许同一纹理按绘制条件选择不同操作。
 

@@ -293,6 +293,40 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 	};
 	checkBuffer(defaultBuffer.Get(), true);
 	checkBuffer(buffer.Get(), false);
+	loadFormats("[TextureOverrideBytes]\nmatch_byte_width=256\n"
+		"[TextureOverrideScreenBytes]\nmatch_byte_width=res_width * res_height * 4\n"
+		"[TextureOverrideViewBytes]\nmatch_byte_width=16\n"
+		"[TextureOverrideTextureWidth]\nmatch_byte_width=width\n"
+		"[TextureOverrideNotZero]\nmatch_byte_width=! 0\n", false);
+	view.Buffer.FirstElement = 4;
+	view.Buffer.NumElements = 4;
+	bind(defaultBuffer.Get(), view);
+	expect({L"TextureOverrideBytes", L"TextureOverrideScreenBytes", L"TextureOverrideNotZero"});
+	DX12ResolvedGraphicsSrvBinding logicalBuffer;
+	FillSyntheticBufferBinding(target, DX12WrapperRuntimeUtils::UnwrapResource(defaultBuffer.Get()),
+		std::string(DescriptorKind::SRV), 16, 4, &logicalBuffer.binding, DXGI_FORMAT_R32_UINT);
+	std::vector<DX12TextureOverrideMatch> logicalMatches;
+	Require(FindDescriptorTextureOverridesFromResolvedBindings(snapshot.get(), target, {logicalBuffer},
+		3, 0, 1, 0, 0, 0, &logicalMatches) && logicalMatches.size() == 3 &&
+		logicalBuffer.binding.descriptor.resourceDesc.Width == 256 && logicalBuffer.binding.descriptor.viewSize == 16,
+		"logical buffer preserves both the allocation extent and the independent SRV window");
+	bind(buffer.Get(), view);
+	expect({});
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	view.Texture2D = {0, 1};
+	bind(flat.Get(), view);
+	expect({});
+	// Exercise the production predicate on a large descriptor without allocating 4 GiB on WARP.
+	auto large = defaultBuffer->GetDesc();
+	large.Width = (UINT64{1} << 32) + 256;
+	Bunny::TextureDimensionMatch largeMatch;
+	largeMatch.byteWidth.op = migoto::FuzzyMatchOp::EQUAL;
+	largeMatch.byteWidth.val = 256;
+	Require(!largeMatch.Matches(large, 0), "buffer byte width never wraps to a smaller equality");
+	largeMatch.byteWidth.op = migoto::FuzzyMatchOp::GREATER;
+	largeMatch.byteWidth.val = UINT32_MAX;
+	Require(largeMatch.Matches(large, 0), "large buffer orders above the largest DX11 literal");
 	DX12SetTextureMatchResolution(static_cast<UINT>(previousResolution >> 32), static_cast<UINT>(previousResolution));
 	Check(commands.list->Close());
 	Require(DX12GetDescriptorHeapVersion(oldHeap) != 0, "alternate heap version is live");

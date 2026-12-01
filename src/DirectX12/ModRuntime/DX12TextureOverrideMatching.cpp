@@ -2336,7 +2336,7 @@ void FillSyntheticBufferBinding(
 	binding->descriptor.hasResourceDesc = true;
 	binding->descriptor.resourceDesc.Dimension =
 		D3D12_RESOURCE_DIMENSION_BUFFER;
-	binding->descriptor.resourceDesc.Width = viewBytes;
+	binding->descriptor.resourceDesc.Width = resource->GetDesc().Width;
 	binding->descriptor.resourceDesc.Height = 1;
 	binding->descriptor.resourceDesc.DepthOrArraySize = 1;
 	binding->descriptor.resourceDesc.MipLevels = 1;
