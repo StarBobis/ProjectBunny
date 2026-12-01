@@ -258,7 +258,12 @@ int main()
 	ComPtr<ID3D12RootSignature> computeRoot;
 	Require(device->CreateRootSignature(0, computeSignature->GetBufferPointer(), computeSignature->GetBufferSize(),
 		IID_PPV_ARGS(&computeRoot)), "create compute root");
-	D3D12_ROOT_SIGNATURE_DESC renderRootDesc{};
+	D3D12_DESCRIPTOR_RANGE pixelRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3};
+	D3D12_ROOT_PARAMETER pixelTable{};
+	pixelTable.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	pixelTable.DescriptorTable = {1, &pixelRange};
+	pixelTable.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC renderRootDesc{1, &pixelTable};
 	renderRootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 	auto renderRoot = Root(device.Get(), renderRootDesc, serialize);
 
@@ -665,6 +670,11 @@ int main()
 		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		list->SetPipelineState(render.Get());
 		list->SetGraphicsRootSignature(renderRoot.Get());
+		const bool captureTexture = Requested(L"captured-graphics-texture");
+		if (captureTexture) {
+			Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+			list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		}
 		const D3D12_VIEWPORT viewport{0, 0, 64, 64, 0, 1};
 		const D3D12_RECT scissor{0, 0, 64, 64};
 		list->RSSetViewports(1, &viewport);
@@ -675,7 +685,8 @@ int main()
 		list->IASetVertexBuffers(0, 1, &vb);
 		list->DrawInstanced(3, 1, 0, 0);
 		Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
-		Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+		Transition(list.Get(), texture.Get(), captureTexture ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE :
+			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		Require(list->Close(), "close command list");

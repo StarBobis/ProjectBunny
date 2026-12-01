@@ -105,6 +105,7 @@ static void FillDescriptorSummary(
 		return;
 
 	summary->kind = record.kind;
+	summary->viewResourceGeneration = record.viewResourceGeneration;
 	summary->cpuHandle = record.cpuHandle;
 	summary->huntHash = record.descriptorHuntHash;
 	summary->resource = record.resource;

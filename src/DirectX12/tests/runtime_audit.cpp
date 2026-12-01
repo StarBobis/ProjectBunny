@@ -5216,6 +5216,198 @@ void TestNamedComputeBufferViews(ID3D12Device *device)
 	Require(actual == Values{2, 4, 6, 8, 4, 5, 6, 7}, "named compute inputs and typed/structured outputs");
 }
 
+void TestCapturedTextureRanges()
+{
+	D3D12_RESOURCE_DESC image{};
+	image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	image.MipLevels = 4;
+	image.DepthOrArraySize = 18;
+	image.SampleDesc.Count = 1;
+	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+	view.TextureCubeArray = {2, UINT_MAX, 6, UINT_MAX};
+	DX12CapturedTextureRange range;
+	Require(range.Set(image, view, 7) && range.allocation == 7 && range.firstSubresource == 26 &&
+		range.mipCount == 2 && range.sliceCount == 12 && range.sliceStride == 4,
+		"cube array captures the remaining complete faces and mips");
+	view.TextureCubeArray.NumCubes = 3;
+	Require(!range.Set(image, view, 7), "cube array rejects a view ending past the allocation");
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+	view.Texture2DArray = {1, 1, 3, 2, 1};
+	Require(range.Set(image, view, 7) && range.firstSubresource == 85 && range.sliceCount == 2,
+		"the plane index lies outside all slices of the preceding plane");
+	view.Texture2DArray.MostDetailedMip = 4;
+	Require(!range.Set(image, view, 7), "out-of-range base mip is rejected");
+	image.MipLevels = 1;
+	image.SampleDesc.Count = 4;
+	view = DX12DefaultTextureSrv(image);
+	Require(view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY && range.Set(image, view, 7) &&
+		range.mipCount == 1 && range.sliceCount == 18, "a default multisample array selects each slice");
+	image.SampleDesc.Count = 1;
+	image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+	image.MipLevels = 4;
+	view = DX12DefaultTextureSrv(image);
+	Require(view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D && range.Set(image, view, 7) &&
+		range.mipCount == 4 && range.sliceCount == 1, "volume depth slices share a subresource for each mip");
+}
+
+void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
+	const std::filesystem::path &shader, ID3D12RootSignature *computeRoot, ID3D12PipelineState *pipeline)
+{
+	{
+		std::ofstream ini(iniPath);
+		ini << "[CommandListCaptureImage]\nResourceImage=ref ps-t3\n[ResourceImage]\n"
+			"[ResourcePixels]\ntype=RWBuffer\nformat=R32_UINT\narray=1\n[CustomShaderCaptured]\ncs="
+			<< shader.filename().string() << "\ncs-t1=ResourceImage\ncs-t2=ResourceImage\ncs-u0=ResourcePixels\ndispatch=1,1,1\n";
+	}
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load named game texture configuration");
+	DX12ModRefreshRuntimeStateAfterReload();
+	D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT};
+	D3D12_RESOURCE_DESC image{};
+	image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	image.Width = image.Height = 4;
+	image.DepthOrArraySize = image.MipLevels = 3;
+	image.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	image.SampleDesc.Count = 1;
+	image.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> texture;
+	Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &image,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)));
+
+	const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3};
+	D3D12_ROOT_PARAMETER parameter{};
+	parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	parameter.DescriptorTable = {1, &range};
+	parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	const D3D12_ROOT_SIGNATURE_DESC rootDesc{1, &parameter};
+	ComPtr<ID3DBlob> blob;
+	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
+	ComPtr<ID3D12RootSignature> graphicsRoot;
+	Check(wrapped->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&graphicsRoot)));
+	const D3D12_DESCRIPTOR_HEAP_DESC visible{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	const D3D12_DESCRIPTOR_HEAP_DESC targets{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4};
+	ComPtr<ID3D12DescriptorHeap> heap, rtv;
+	Check(wrapped->CreateDescriptorHeap(&visible, IID_PPV_ARGS(&heap)));
+	Check(wrapped->CreateDescriptorHeap(&targets, IID_PPV_ARGS(&rtv)));
+	const UINT stride = device->GetDescriptorHandleIncrementSize(visible.Type);
+	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+	view.Format = image.Format;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+	view.Texture2DArray = {1, 2, 1, 2};
+	view.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 1, 0, 3);
+	auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+	wrapped->CreateShaderResourceView(texture.Get(), &view, cpu);
+	cpu.ptr += stride;
+	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	wrapped->CreateShaderResourceView(texture.Get(), &view, cpu);
+
+	List old(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), capture(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT),
+		fresh(wrapped, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(UINT));
+	const auto run = [&](List &commands, const wchar_t *name) {
+		DX12ModIaReplacement result;
+		std::vector<DX12PendingResourceViewRequest> pending;
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commands.list.Get()));
+		return RunNamedCommandList(device, native, name, &result, &pending);
+	};
+	const auto captureView = [&](List &commands, UINT slot) {
+		ID3D12DescriptorHeap *heaps[]{heap.Get()};
+		commands.list->SetDescriptorHeaps(1, heaps);
+		commands.list->SetGraphicsRootSignature(graphicsRoot.Get());
+		auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
+		gpu.ptr += UINT64(slot) * stride;
+		commands.list->SetGraphicsRootDescriptorTable(0, gpu);
+		run(commands, L"CommandListCaptureImage");
+		const auto found = gLoadedResources.find(L"ResourceImage");
+		Require(found != gLoadedResources.end() && found->second.capturedTexture.allocation,
+			"capture the actual graphics root table through the INI ref command");
+	};
+	const auto prepare = [&](List &commands) {
+		commands.list->SetComputeRootSignature(computeRoot);
+		commands.list->SetPipelineState(pipeline);
+	};
+	const auto transition = [&](List &commands, UINT sub, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after,
+		D3D12_RESOURCE_BARRIER_FLAGS flags = D3D12_RESOURCE_BARRIER_FLAG_NONE) {
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Flags = flags;
+		barrier.Transition = {texture.Get(), sub, before, after};
+		commands.list->ResourceBarrier(1, &barrier);
+	};
+	const auto dispatch = [&](List &commands) {
+		Require(run(commands, L"CustomShaderCaptured"), "dispatch from two overlapping named texture views");
+		const auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourcePixels");
+		Require(output && output->uavResource, "find the named captured-texture output");
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Transition = {output->uavResource, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		commands.list->ResourceBarrier(1, &barrier);
+		commands.list->CopyBufferRegion(readback.Get(), 0, output->uavResource, 0, sizeof(UINT));
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		commands.list->ResourceBarrier(1, &barrier);
+	};
+	constexpr auto copyDst = D3D12_RESOURCE_STATE_COPY_DEST, rt = D3D12_RESOURCE_STATE_RENDER_TARGET,
+		ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, cs = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+		copySrc = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	constexpr UINT subs[]{4, 5, 7, 8};
+	prepare(old);
+	captureView(old, 0);
+	Require(!run(old, L"CustomShaderCaptured"), "unknown local subresource states suppress dispatch");
+	transition(old, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, copyDst, rt);
+	for (UINT i = 0; i < ARRAYSIZE(subs); ++i) {
+		D3D12_RENDER_TARGET_VIEW_DESC target{};
+		target.Format = image.Format;
+		target.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+		target.Texture2DArray = {subs[i] % 3, subs[i] / 3, 1, 0};
+		auto handle = rtv->GetCPUDescriptorHandleForHeapStart();
+		handle.ptr += i * device->GetDescriptorHandleIncrementSize(targets.Type);
+		wrapped->CreateRenderTargetView(texture.Get(), &target, handle);
+		const float color[]{float(i + 1) / 255, 0, float(10 + i) / 255, 1};
+		old.list->ClearRenderTargetView(handle, color, 0, nullptr);
+	}
+	transition(old, 4, rt, ps, D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY);
+	Require(!run(old, L"CustomShaderCaptured"), "an unfinished split prevents reading the view");
+	transition(old, 4, rt, ps, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
+	transition(old, 5, rt, cs);
+	transition(old, 7, rt, copySrc);
+	dispatch(old);
+	transition(old, 4, ps, rt);
+	transition(old, 5, cs, rt);
+	transition(old, 7, copySrc, rt);
+	transition(old, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, rt, copyDst);
+	Check(old.list->Close());
+
+	captureView(capture, 1);
+	Check(capture.list->Close());
+	prepare(fresh);
+	for (UINT sub : {4u, 5u, 7u})
+		transition(fresh, sub, copyDst, copySrc);
+	Require(!run(fresh, L"CustomShaderCaptured"), "another recording cannot supply the missing fourth subresource");
+	transition(fresh, 8, copyDst, copySrc);
+	dispatch(fresh);
+	for (UINT sub : subs)
+		transition(fresh, sub, copySrc, copyDst);
+	Check(fresh.list->Close());
+	std::ofstream(iniPath) << "[Constants]\n";
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "retire the recaptured name before any submission");
+	DX12ModRefreshRuntimeStateAfterReload();
+	for (LONG frame = 0; frame <= RetiredLoadedResourcePresentDelay; ++frame)
+		DX12RuntimeState::IncrementPresentCount(DX12RuntimeState::BeginPresent());
+	RetireExpiredLoadedResources();
+	const auto graphics = Queue(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), compute = Queue(wrapped, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+	const auto replay = [&](List &commands, ID3D12CommandQueue *queue, UINT expected) {
+		commands.Submit(queue);
+		Drain(device, queue);
+		UINT *pixel = nullptr;
+		const D3D12_RANGE read{0, sizeof(UINT)}, noWrite{};
+		Check(readback->Map(0, &read, reinterpret_cast<void **>(&pixel)));
+		const UINT actual = *pixel;
+		readback->Unmap(0, &noWrite);
+		Require(actual == expected, "captured mip, slice, and component mapping survive recapture and F10");
+	};
+	replay(old, graphics.Get(), 0x0d0c0b0a);
+	replay(fresh, compute.Get(), 0x04030201);
+	replay(old, graphics.Get(), 0x0d0c0b0a);
+}
+
 void TestRecordedFileTexture(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
 	const std::filesystem::path &shader, ID3D12RootSignature *root, ID3D12PipelineState *pipeline)
 {
@@ -6104,6 +6296,12 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		"[numthreads(1,1,1)] void main(){uint4 c=(uint4)round(255*tex.Load(int3(0,0,0)));"
 		"dst[0]=c.r|(c.g<<8)|(c.b<<16)|(c.a<<24);}");
 	TestRecordedFileTexture(device, wrapped.Get(), path, fileShader, nativeRoot.Get(), nativePipeline.Get());
+	writeShader(fileShader, "Texture2DArray<float4> img[2]:register(t1);RWBuffer<uint> dst:register(u0);"
+		"[numthreads(1,1,1)] void main(){uint4 v=(uint4)round(255*float4(img[0].Load(int4(0,0,0,0)).r,"
+		"img[1].Load(int4(0,0,0,1)).r,img[0].Load(int4(0,0,1,0)).r,img[1].Load(int4(0,0,1,1)).r));"
+		"dst[0]=v.x|(v.y<<8)|(v.z<<16)|(v.w<<24);}");
+	TestCapturedTextureRanges();
+	TestCapturedComputeTexture(device, wrapped.Get(), path, fileShader, nativeRoot.Get(), nativePipeline.Get());
 	std::filesystem::remove(fileShader);
 	{
 		std::ofstream empty(path);

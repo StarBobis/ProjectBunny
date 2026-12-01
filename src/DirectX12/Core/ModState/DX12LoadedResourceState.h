@@ -10,6 +10,7 @@
 // Include Core/DX12ModState.h (or its umbrella Core/DX12Core.h) from existing
 // code.
 #include "../DX12CommandFlow.h"
+#include "ModRuntime/DX12CapturedTexture.h"
 
 #include <algorithm>
 #include <map>
@@ -56,6 +57,7 @@ public:
 	UINT drawSrvWidth = 0;
 	UINT drawSrvHeight = 0;
 	UINT drawSrvMipLevels = 0;
+	DX12CapturedTextureRange capturedTexture;
 	D3D12_RESOURCE_STATES uavState = D3D12_RESOURCE_STATE_COPY_DEST;
 	std::wstring name;
 	std::wstring path;

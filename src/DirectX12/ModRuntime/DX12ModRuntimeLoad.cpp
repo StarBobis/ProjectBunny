@@ -1588,6 +1588,15 @@ bool DX12ModRuntimeLoad(
 		 ShaderRegexesHaveDescriptorTextureOverrideTrigger(shaderRegexes, commandLists));
 	const bool hasCustomCompute = std::any_of(customShaderElements.begin(), customShaderElements.end(),
 		[](const auto &entry) { return entry.second.IsComputeOnly(true); });
+	// File-only compute mods need no texture-state entries on game barriers.
+	const bool usesCapturedTextures = hasCustomCompute && std::ranges::any_of(iniLoad.document.Sections(), [](const auto &section) {
+		return std::ranges::any_of(section.entries, [](const auto &entry) {
+			if (_wcsnicmp(entry.value.c_str(), L"ref ", 4))
+				return false;
+			const auto target = Bunny::DX12ResourceAliasStore::AliasTarget(entry.value);
+			return !_wcsnicmp(target.c_str(), L"ps-t", 4) || !_wcsnicmp(target.c_str(), L"vs-t", 4);
+		});
+	});
 	BuildDx12RuntimeEffectIndexes(
 		textureOverrides, commandLists,
 		&commandListRuntimeEffect,
@@ -1805,6 +1814,7 @@ bool DX12ModRuntimeLoad(
 		&gHasShaderDescriptorTextureOverrideTriggers,
 		hasShaderDescriptorTextureOverrideTriggers ? 1 : 0);
 	InterlockedExchange(&gHasDispatchResourceBindings, dispatchResourceBindings ? 1 : 0);
+	DX12TextureTransitions::enabled.store(usesCapturedTextures, std::memory_order_release);
 	InterlockedExchange(&gHasCustomCompute, hasCustomCompute ? 1 : 0);
 	InterlockedExchange(
 		&gHasDrawSrvTextureReplacementOverrides,

@@ -421,6 +421,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	if (!state)
 		return;
 	state->computeBufferStates.clear();
+	state->capturedTextureStates.Clear();
 	state->recordingPipelines = nullptr;
 	state->recordingBufferSnapshots.reset();
 	state->callerOutputs.Invalidate();
@@ -516,7 +517,29 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->resolvedGraphicsSrvs = DX12ResolvedGraphicsSrvRuntimeState();
 }
 
-void DX12CommandListRuntime::ObserveComputeBufferBarriers(
+void DX12TextureTransitions::Observe(UINT64 allocation, const D3D12_RESOURCE_TRANSITION_BARRIER &transition, bool pending)
+{
+	const auto sub = transition.Subresource;
+	if (sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+		states.erase(states.lower_bound({allocation, 0}), states.upper_bound({allocation, sub}));
+	if (states.size() >= 8192)
+		Clear();
+	// COMMON can be promoted by an intervening game command without a barrier.
+	states.insert_or_assign({allocation, sub}, pending ? D3D12_RESOURCE_STATE_COMMON : transition.StateAfter);
+}
+
+bool DX12TextureTransitions::Find(UINT64 allocation, UINT subresource, D3D12_RESOURCE_STATES &state) const
+{
+	auto it = states.find({allocation, subresource});
+	if (it == states.end())
+		it = states.find({allocation, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES});
+	if (it == states.end() || it->second == D3D12_RESOURCE_STATE_COMMON)
+		return false;
+	state = it->second;
+	return true;
+}
+
+void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 	DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers)
 {
 	if (!state || !barriers || !count || DX12InternalReplayState::IsActive() ||
@@ -527,14 +550,17 @@ void DX12CommandListRuntime::ObserveComputeBufferBarriers(
 	auto &known = state->computeBufferStates;
 	if (state->computeBufferStateGeneration != generation) {
 		known.clear();
+		state->capturedTextureStates.Clear();
 		state->computeBufferStateGeneration = generation;
 	}
+	const bool trackTextures = DX12TextureTransitions::enabled.load(std::memory_order_relaxed);
 	constexpr size_t maxEntries = 2048;
 	constexpr UINT readStates = D3D12_RESOURCE_STATE_GENERIC_READ;
 	for (UINT i = 0; i < count; ++i) {
 		const auto &barrier = barriers[i];
 		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
 			known.clear();
+			state->capturedTextureStates.Clear();
 			continue;
 		}
 		if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
@@ -547,13 +573,20 @@ void DX12CommandListRuntime::ObserveComputeBufferBarriers(
 		const auto after = transition.StateAfter;
 		const bool readable = (after & (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) &&
 			!(static_cast<UINT>(after) & ~readStates);
-		if (barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY ||
+		const bool pending = barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+		const bool relevantBuffer = !(pending ||
 			(transition.Subresource != 0 && transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ||
-			(!readable && after != D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+			(!readable && after != D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+		if (!relevantBuffer && !trackTextures)
 			continue;
-
-		const UINT64 resourceGeneration = DX12TrackedBufferGeneration(resource);
-		if (!resourceGeneration)
+		D3D12_RESOURCE_DIMENSION dimension;
+		const UINT64 resourceGeneration = DX12TrackedResourceGeneration(resource, dimension);
+		if (dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+			if (trackTextures && resourceGeneration)
+				state->capturedTextureStates.Observe(resourceGeneration, transition, pending);
+			continue;
+		}
+		if (!relevantBuffer || !resourceGeneration)
 			continue;
 		if (known.size() >= maxEntries)
 			known.clear();

@@ -367,6 +367,7 @@ bool DX12ResolveBufferResourceByGpuVa(
 // Returns the allocation generation and heap metadata from the resource tracker.
 bool DX12ResolveTrackedBufferResourceByGpuVa(
 	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary);
+UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension);
 UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource);
 // Fast path: try GPU VA → ResourceWrapper lookup (sorted vector) before
 // falling back to the full gBufferResourceByGpuVa std::map search.

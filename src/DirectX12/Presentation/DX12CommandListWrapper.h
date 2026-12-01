@@ -1777,6 +1777,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				&activeBarrierGroups);
 			mMcpRecording.Invalidate();
 			mRuntimeState.computeBufferStates.clear();
+			mRuntimeState.capturedTextureStates.Clear();
 			if (!CanReadback())
 				commandList7->Barrier(NumBarrierGroups, activeBarrierGroups);
 			else

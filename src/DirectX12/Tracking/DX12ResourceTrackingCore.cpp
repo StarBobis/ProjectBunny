@@ -44,18 +44,28 @@ bool gCleanupRegistered = false;
 UINT64 gResourcesRecordedFromCreate = 0;
 UINT64 gDescriptorEpoch = 0;
 
-UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource)
+UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension)
 {
+	dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 	UINT64 generation = 0;
 	AcquireSRWLockShared(&gResourceLock);
 	const auto found = gResourceByPtr.find(resource);
 	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
 		const auto &record = gResources[found->second];
-		if (record.resource && record.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		if (record.resource) {
+			dimension = record.desc.Dimension;
 			generation = record.identityGeneration;
+		}
 	}
 	ReleaseSRWLockShared(&gResourceLock);
 	return generation;
+}
+
+UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource)
+{
+	D3D12_RESOURCE_DIMENSION dimension;
+	const auto generation = DX12TrackedResourceGeneration(resource, dimension);
+	return dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? generation : 0;
 }
 
 // A buffer is registered in every 64KiB shard it spans (capped): views inside

@@ -1225,7 +1225,7 @@ public:
 		DX12_PROF_STAGE_BEGIN(BarrierCapture);
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::BarrierCapture);
-			DX12CommandListRuntime::ObserveComputeBufferBarriers(runtimeState, numBarriers, activeBarriers);
+			DX12CommandListRuntime::ObserveComputeResourceBarriers(runtimeState, numBarriers, activeBarriers);
 			DX12CommandListStateFlow::CaptureResourceBarrier(commandList, numBarriers, activeBarriers);
 		}
 		DX12_PROF_STAGE_END(BarrierCapture);

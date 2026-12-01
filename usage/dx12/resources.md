@@ -58,11 +58,16 @@ ResourceSelected = ref ResourceVariantA
 
 [CommandListCapture]
 ResourceCaptured = ref ps-t0
+
+[CustomShaderReadImage]
+cs = read-image.hlsl
+cs-t4 = ResourceCaptured
+dispatch = 1, 1, 1
 ```
 
-在能解析当前图形 SRV 的 draw 上下文调用。捕获的是活动资源引用，不是 GPU 内容快照；后续更新仍会影响它。
+从绘制命令调用 `CommandListCapture`，保存像素着色器 `t0` 的游戏纹理视图。用 `ref vs-t0` 可捕获顶点着色器的槽。随后在计算覆盖中调用 `CustomShaderReadImage`，HLSL 从 `register(t4)` 读取同一资源。捕获保留视图格式、分量映射、mip 和数组切片，游戏后续写入的内容在队列同步后可见。
 
-不能把捕获扩展为任意缓冲/槽位复制。通用 `copy/copy_desc`、DX11 Region、动态槽和范围并未在此实现。
+独立 CS 读取前，代理需要在本次命令列表录制中观察到传统资源屏障，确认视图覆盖的每个子资源的状态。需要时会在派发前转换，并在派发后恢复。状态未知、仅观察到 `COMMON`、分离屏障尚未结束，或队列无法执行所需转换时，本次独立派发跳过。别名屏障、增强屏障和 F10 会使先前的状态记录失效。重新捕获或 F10 后，已录制的派发仍持有当时的资源和视图。
 
 ## 绑定
 

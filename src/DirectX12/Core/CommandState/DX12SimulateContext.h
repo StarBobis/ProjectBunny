@@ -4,6 +4,7 @@
 // Split out of Core/DX12CommandState.h; include that umbrella header from existing code.
 #include "../DX12Diagnostics.h"
 #include "DX12CallerOutputs.h"
+#include "DX12TextureTransitions.h"
 #include "DX12BinaryPipeline.h"
 #include "DX12IaHashCaches.h"
 #include <memory>
@@ -314,6 +315,7 @@ public:
 	// Reused barrier scratch storage avoids one allocation/free cycle per API call.
 	std::vector<D3D12_RESOURCE_BARRIER> barrierScratch;
 	std::unordered_map<ID3D12Resource *, ObservedBufferState> computeBufferStates;
+	DX12TextureTransitions capturedTextureStates;
 	UINT64 computeBufferStateGeneration = 0;
 	volatile UINT64 computeBindingSerial = 0;
 	DX12ActiveIaState ia;

@@ -1,3 +1,4 @@
+#include "DX12CapturedTexture.h"
 #include "DX12ModRuntimeInternal.h"
 #include "DX12InheritedComputeViews.h"
 #include "DX12UploadPageAllocator.h"
@@ -121,22 +122,6 @@ DXGI_FORMAT SrvNumberType(DXGI_FORMAT format)
 	}
 }
 
-D3D12_SRV_DIMENSION DefaultSrvDimension(const D3D12_RESOURCE_DESC &resource)
-{
-	const bool array = resource.DepthOrArraySize > 1;
-	switch (resource.Dimension) {
-	case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
-		return array ? D3D12_SRV_DIMENSION_TEXTURE1DARRAY : D3D12_SRV_DIMENSION_TEXTURE1D;
-	case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
-		if (resource.SampleDesc.Count > 1)
-			return array ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY : D3D12_SRV_DIMENSION_TEXTURE2DMS;
-		return array ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY : D3D12_SRV_DIMENSION_TEXTURE2D;
-	case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
-		return D3D12_SRV_DIMENSION_TEXTURE3D;
-	default:
-		return D3D12_SRV_DIMENSION_UNKNOWN;
-	}
-}
 }
 
 D3D12_SHADER_RESOURCE_VIEW_DESC DX12ComputeViewLayout::NullView() const
@@ -235,7 +220,7 @@ bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &bindi
 			return clear();
 		if (!record.hasDesc) {
 			const auto desc = resource->GetDesc();
-			view.ViewDimension = DefaultSrvDimension(desc);
+			view.ViewDimension = DX12DefaultTextureViewDimension(desc);
 			view.Format = desc.Format;
 		}
 	}
@@ -303,7 +288,7 @@ static bool WriteInheritedUav(ID3D12Device *device, DX12InheritedComputeView &bi
 			return clear();
 		if (!record.hasDesc) {
 			const auto desc = resource->GetDesc();
-			view.ViewDimension = static_cast<D3D12_UAV_DIMENSION>(DefaultSrvDimension(desc));
+			view.ViewDimension = static_cast<D3D12_UAV_DIMENSION>(DX12DefaultTextureViewDimension(desc));
 			view.Format = desc.Format;
 		}
 	}

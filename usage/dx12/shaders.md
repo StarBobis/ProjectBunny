@@ -147,6 +147,8 @@ dispatch = 1, 1, 1
 
 DDS 支持 `Texture1D`、`Texture1DArray`、`Texture2D`、`Texture2DArray`、`Texture3D`、`TextureCube` 和 `TextureCubeArray`。按文件实际布局声明 HLSL 类型。立方体须包含全部六个面，体纹理的深度随 mip 缩小。寄存器数组中的每个元素可指定不同文件。UINT 格式使用 `uint`，SINT 使用 `int`，浮点和归一化格式使用 `float`。普通 BMP、PNG 等 WIC 图像按单层 RGBA 的 `Texture2D<float4>` 读取。所需文件缺失、DDS 数据截断或声明与视图不匹配时，本次独立派发跳过。修改文件并按 F10 后，新录制的命令使用新内容，已录制的命令可继续读取原图。
 
+要让独立 CS 读取先前绘制绑定的游戏纹理，可在绘制时用 `ResourceImage = ref ps-t3` 保存视图，再在 CustomShader 中写 `cs-t8 = ResourceImage`。HLSL 的 `t8` 应与捕获视图的维度、数值类型和采样数兼容。命令列表内的状态要求见[捕获当前纹理](./resources.md#捕获当前纹理)。
+
 独立 CS 可以直接声明采样器。例如，`SamplerState surface : register(s1);` 配合 `tex.SampleLevel(surface, uv, 0)` 会沿用游戏计算阶段 `s1` 的过滤、寻址、边框颜色和 LOD 设置。支持根签名中的静态采样器、游戏采样器描述符表和有界采样器数组（寄存器空间 0）。如果游戏没有声明这个普通采样槽，使用 DX11 的默认线性过滤和 clamp 寻址。[DX11 计算阶段默认采样器](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-cssetsamplers)
 
 `SamplerComparisonState` 需要游戏同号槽提供比较过滤器。静态采样器类型不匹配或已声明的采样器表未绑定时，该独立派发跳过。易变槽可以在命令列表关闭后填写或更换。每次提交按当时的描述符决定是否执行，`compute_dispatch_succeeded` 表示录制成功。INI 中的 `sampler =` 属于图形像素阶段设置。

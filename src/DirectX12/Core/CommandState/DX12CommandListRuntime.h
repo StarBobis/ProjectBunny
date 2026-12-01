@@ -124,7 +124,7 @@ public:
 	static bool Unregister(ID3D12GraphicsCommandList *commandList);
 	static void Reset(DX12SimulateContext *state, ID3D12PipelineState *initialState);
 	static void Reset(ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *initialState);
-	static void ObserveComputeBufferBarriers(
+	static void ObserveComputeResourceBarriers(
 		DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers);
 	static DX12CompiledDispatchDecision BuildDispatchDecision(
 		ID3D12PipelineState *pipelineState,

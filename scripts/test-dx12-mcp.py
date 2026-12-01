@@ -668,12 +668,14 @@ def run(client, target, work):
         data[first:first + len(words)] = words
         check_dispatch(rules, struct.pack("<12I", *data), 1234)
 
-    def check_uncaptured_uav(custom_bytes, override="", resources=""):
+    def check_uncaptured_uav(custom_bytes, override="", resources="", capture_previous_draw=False):
         # Read both the injected dispatch and the restored game dispatch without arming MCP capture.
         cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
                        .replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
                        + "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + resources, encoding="utf-8")
         call("reload")
+        if capture_previous_draw:
+            wait_for_draws()
         restored.unlink(missing_ok=True)
         (work / "dispatch-cbv-restore").touch()
         until(restored.is_file, bool)
@@ -850,6 +852,18 @@ def run(client, target, work):
     rules = dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput\ncs-t1=ResourceCmdTexture")
     for mode, result in (("linear", replacement_input), ("sRGB", bytes(48))):
         check_dispatch(rules + slot_resources + f"[ResourceCmdTexture]\nfilename=gray.dds\ncolor_space={mode}\n", result, 1234)
+
+    # Capture the game's default SRV at draw time, then read it from a
+    # differently numbered register in the next frame's independent dispatch.
+    capture_marker = work / "captured-graphics-texture"
+    capture_marker.touch()
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> gameImage:register(t8); RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){dst.Store(0,(uint)round(255*gameImage.Load(int3(3,0,0)).r));}", encoding="ascii")
+    captured_image = (f"[ShaderOverrideCaptureImage]\nhash={int(draw['ps'], 16):016x}\nrun=CommandListCaptureImage\n"
+                      "[CommandListCaptureImage]\nResourceGameImage=ref ps-t3\n[ResourceGameImage]\n")
+    check_uncaptured_uav(struct.pack("<I", 207) + bytes(44), "cs-t8=ResourceGameImage", captured_image, capture_previous_draw=True)
+    capture_marker.unlink()
 
     typed_output = ("RWBuffer<uint> dst:register(u1);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"
                     "{uint n;dst.GetDimensions(n);dst[id.x]=40+n+id.x;}")
