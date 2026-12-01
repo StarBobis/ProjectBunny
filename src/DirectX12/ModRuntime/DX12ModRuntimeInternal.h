@@ -30,7 +30,7 @@
 #include <vector>
 #include "util.h"
 #include "MigotoCommandVmUtils.hpp"
-#include "MigotoKeyBindingUtils.hpp"
+#include "DX12Presets.h"
 #include "DX12ConstantsVmUtils.h"
 #include "DX12ConfigLoader.h"
 #include "DX12CustomShaderElement.h"
@@ -91,6 +91,8 @@ inline Bunny::CommandListMap gCommandLists;
 // when command lists exist, so hot-path code gates on this instead of
 // touching gCommandLists itself.
 inline std::atomic<bool> gHasCommandLists{ false };
+inline std::atomic<bool> gHasPresets{false};
+inline Bunny::Presets gPresets;
 inline std::atomic<bool> gHasKeyBindings{ false };
 
 // Serializes key callbacks and their variable updates with settings publication.
@@ -106,7 +108,7 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program);
 
 Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
-	const std::vector<Bunny::MigotoKeyBindingUtils::Binding> &bindings);
+	const std::vector<Bunny::MigotoKeyBindingUtils::Binding> &bindings, const Bunny::Presets &presets = {});
 inline std::vector<Bunny::MigotoKeyBindingUtils::Binding> gKeyBindings;
 
 // gCustomShaderElements, DX12CustomShaderElementMap and
@@ -3021,7 +3023,7 @@ bool PreloadPreSkinReplacementResources(ID3D12Device *device);
 bool PreloadPreSkinOutputResizeCache(ID3D12Device *device);
 
 
-void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input);
+void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input, bool keysProcessed);
 
 
 bool DX12ModPreparePresentReplacement(

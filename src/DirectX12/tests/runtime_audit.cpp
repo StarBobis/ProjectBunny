@@ -2426,6 +2426,19 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 	auto &port = Source::hardware.slots[1];
 	port.connected = true;
 	Vm::State vm;
+	std::ofstream(root) << "[Constants]\nglobal $tone=2\nglobal $seen=0\n"
+		"[KeyTone]\nkey=XB2_A\ntype=hold\n$tone=5\nrun=CommandListTone\n"
+		"[CommandListTone]\npreset=Tone\n[PresetTone]\n$tone=9\n[Present]\n$seen=$tone\n";
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial, Source::Read),
+		"load overlapping Key and Preset on the WARP swap chain");
+	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$seen") == 9, "a key callback signals its preset before transition update and Present pre");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$seen") == 5, "preset release restores the held key transition target");
+	port.state.Gamepad.wButtons = 0;
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$seen") == 2, "the last Key or Preset owner restores the original scalar");
 	std::ofstream(root) << "[Constants]\n" << migoto::tests::keyAbortIni;
 	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial, Source::Read),
 		"load nested Key aborts on the WARP swap chain");
@@ -2924,6 +2937,69 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		std::filesystem::remove(dir / name);
 }
 
+void TestPresetsOnPresent(IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary,
+	const std::filesystem::path &dir, const std::function<void(const std::string &)> &load)
+{
+	using Vm = MigotoCommandVmUtils;
+	Vm::State vm;
+	DXGI_PRESENT_PARAMETERS parameters{};
+	std::ofstream(dir / L"preset-mod.ini") << "namespace=wardrobe\n[Constants]\nglobal $local=3\npreset=Palette\n"
+		"[PresetPalette]\n$local=8\n[CommandListTriggerGlobal]\npreset=Pair\n";
+	const std::string ini =
+		"global $mode=1\nglobal $allow=1\nglobal $value=2\nglobal $entered=0\nglobal $left=0\n"
+		"global $seen=0\nglobal $param_seen=0\nglobal locked $fixed=11\nglobal $root=0\n"
+		"global $threshold=2\nx31=5\n[Include]\ninclude=preset-mod.ini\n"
+		"[PresetPalette]\n$root=1\n"
+		"[PresetPair]\nunique_triggers_required=$threshold\ncondition=$allow && res_width>0\n"
+		"$value=3+4\nx31=9\n$fixed=20\nrun=CommandListCallback\n"
+		"[CommandListCallback]\n$entered=$value\npost $left=$value\n"
+		"post preset=PresetPair\npost preset=Pair\n"
+		"[CommandListFirst]\npreset=pAiR\n"
+		"[Present]\n$seen=$value\n$param_seen=x31\nif $mode>0\nrun=CommandListFirst\nrun=CommandListFirst\nendif\n"
+		"if $mode>1\npost run=CommandList\\wardrobe\\TriggerGlobal\nendif\n"
+		"if $mode>2\npost exclude_preset=PresetPair\nendif\n";
+	load(ini);
+	const auto frame = [&](int mode) {
+		Vm::SetGlobal(L"$mode", mode);
+		Check(chain->Present1(0, 0, &parameters));
+	};
+	frame(1);
+	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$\\wardrobe\\local") == 8 && vm.Evaluate(L"$root") == 0,
+		"Constants signals a local preset for the first primary Present, with local priority over the global name");
+	frame(2);
+	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$\\wardrobe\\local") == 3,
+		"repeated calls to a single preset statement count once, and an untriggered preset restores its target");
+	Check(chain->Present(0, DXGI_PRESENT_TEST));
+	Check(secondary->Present(0, 0));
+	Require(vm.Evaluate(L"$entered") == 0, "test and secondary presents do not consume pending preset signals");
+	frame(2);
+	Require(vm.Evaluate(L"$entered") == 2 && vm.Evaluate(L"$seen") == 7 && vm.Evaluate(L"$param_seen") == 9 &&
+		vm.Evaluate(L"$fixed") == 11, "two distinct commands activate before Present pre, after callbacks see the previous values");
+	Vm::SetGlobal(L"$allow", 0);
+	frame(3);
+	Require(vm.Evaluate(L"$seen") == 7, "preset condition gates activation only");
+	frame(0);
+	Require(vm.Evaluate(L"$left") == 7 && vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$param_seen") == 5,
+		"exclusion overrides both triggers and restores named and IniParams scalars");
+	frame(2);
+	Require(vm.Evaluate(L"$seen") == 2, "a failed activation condition consumes the current signals");
+	Vm::SetGlobal(L"$allow", 1);
+	frame(0);
+	Require(vm.Evaluate(L"$seen") == 7, "a fresh pair of triggers retries a condition that previously failed");
+	frame(0);
+	frame(0);
+	Require(vm.Evaluate(L"$seen") == 7, "a release callback can supply distinct signals for the following frame");
+	frame(2);
+	const auto stale = gPresets.at(L"presetpair").triggers;
+	load(ini);
+	stale->Trigger(&ini);
+	stale->Trigger(&vm);
+	frame(0);
+	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$entered") == 0,
+		"reloading clears the old signals and old recordings cannot affect a new preset");
+	std::filesystem::remove(dir / L"preset-mod.ini");
+}
+
 void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary)
 {
 	using Vm = MigotoCommandVmUtils;
@@ -2957,6 +3033,8 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		Require(vm.Evaluate(L"$before") == before && vm.Evaluate(L"$after") == before + 1,
 			"pre and post observe opposite sides of native Present");
 	}
+
+	TestPresetsOnPresent(chain, secondary, dir, load);
 
 	WriteSinglePixelDds(dir / L"black.dds", 0xff000000);
 	WriteSinglePixelDds(dir / L"white.dds", 0xffffffff);

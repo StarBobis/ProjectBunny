@@ -140,4 +140,29 @@ post $value = 3
 
 ## 不可套用的命令
 
-当前没有 DX11 通用的 `store`、`dump`、`clear`、`analyse_options`、`preset/exclude_preset`、命令列表 `ref` 回调、池重置等功能。导出使用内置 F8/F9。
+当前没有 DX11 通用的 `store`、`dump`、`clear`、`analyse_options`、命令列表 `ref` 回调、池重置等功能。导出使用内置 F8/F9。
+
+
+## 用 Preset 按帧覆盖变量
+
+在命令列表中写 `preset = Night` 或 `preset = PresetNight`，两者都会向同一命名空间的 `[PresetNight]` 发出本帧信号。主交换链进入下一次 Present 时，运行时先处理输入，再检查 Preset，然后更新过渡并执行 `[Present]` 的 pre 阶段。`[Present]` 本身发出的信号留给下一帧。测试呈现和次交换链不消耗信号。
+
+```ini
+[Constants]
+global $brightness = 1
+global $enabled = 1
+
+[CommandListDetectNight]
+preset = Night
+
+[PresetNight]
+condition = $enabled
+$brightness = 0.4
+transition = 100
+release_transition = 250
+release_transition_type = cosine
+```
+
+在绘制或派发命令中调用 `CommandListDetectNight`。本帧取得信号时，Preset 检查激活条件，并覆盖已声明的标量变量或 CPU 端 IniParams 分量。后续帧维持激活只需要继续触发。在图形覆盖中，可以用 `post run = CommandListName` 让命名列表在绘制后发出信号。独立 `[Present]` 和普通计算覆盖也可直接写 `post preset = Night`。当一帧没有触发，或执行了 `exclude_preset = Night`，就按释放过渡恢复保存的值。多个 Preset 可以覆盖同一变量，最后一个释放后恢复原值。
+
+`unique_triggers_required = 2` 要求同一帧至少有两条不同的 `preset` 语句命中。重复调用同一条语句只计一次。`run = CommandListName` 在激活时运行该列表的 pre 阶段，释放时运行 post 阶段。两个回调均可在过渡更新前读到旧值，也可为下一帧重新触发本 Preset。

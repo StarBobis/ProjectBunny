@@ -7,6 +7,7 @@
 
 #include "util.h"
 #include "IniKeyCycle.h"
+#include "IniPresetTrigger.h"
 #include "IniOverrideTransition.h"
 #include "Input.h"
 #include "HackerDevice.h"
@@ -186,31 +187,10 @@ public:
 	void DownEvent(HackerDevice *device);
 };
 
-class PresetOverride : public Override
+class PresetOverride : public Override, public migoto::PresetTriggerState
 {
-private:
-	// Serialises the whole trigger decision: Trigger, Exclude and Update all
-	// take this lock, and Update consumes triggered/excluded/triggers_this_frame
-	// as one unit before it calls Activate/Deactivate. The lock is a leaf: it is
-	// never held across command list execution, D3D calls or another lock.
-	std::mutex trigger_state_mutex;
-	bool triggered;
-	bool excluded;
-	unordered_set<CommandListCommand*> triggers_this_frame;
-
 public:
-	PresetOverride() :
-		Override(),
-		triggered(false),
-		excluded(false),
-		unique_triggers_required(0)
-	{}
-
-	void Trigger(CommandListCommand *triggered_from);
-	void Exclude();
 	void Update(HackerDevice *device);
-
-	unsigned unique_triggers_required;
 };
 
 // Sorted map so that if multiple presets affect the same thing the results

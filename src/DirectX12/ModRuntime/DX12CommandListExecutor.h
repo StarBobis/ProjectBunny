@@ -74,6 +74,10 @@ inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 	const Bunny::CommandListAction &action, bool includePost)
 {
 	switch (action.kind) {
+	case Bunny::CommandListActionKind::SignalPreset:
+		if (vm.Active() && action.presetCommand)
+			action.presetCommand->Run();
+		return true;
 	case Bunny::CommandListActionKind::ControlFlow: {
 		DX12_PROF_STAGE_SCOPE(ModVmEvaluateBranch);
 		vm.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
@@ -2332,6 +2336,10 @@ public:
 					rule.match.semantic_index = static_cast<UINT>(value);
 				}
 			}
+			return true;
+		}
+		if (action.kind == Bunny::CommandListActionKind::SignalPreset && !mExecuteCommands) {
+			observedDynamicCommandState = true;
 			return true;
 		}
 		if (!ApplyDx12CommandVmAction(mVm, action, includePost))

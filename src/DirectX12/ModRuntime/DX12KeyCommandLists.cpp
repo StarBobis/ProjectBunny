@@ -1,11 +1,13 @@
 #include "DX12ModRuntimeInternal.h"
 
 Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
-	const std::vector<Bunny::MigotoKeyBindingUtils::Binding> &bindings)
+	const std::vector<Bunny::MigotoKeyBindingUtils::Binding> &bindings, const Bunny::Presets &presets)
 {
 	std::vector<std::wstring> roots;
 	for (const auto &binding : bindings)
 		roots.insert(roots.end(), binding.runCommandLists.begin(), binding.runCommandLists.end());
+	for (const auto &[name, preset] : presets)
+		roots.insert(roots.end(), preset.binding.runCommandLists.begin(), preset.binding.runCommandLists.end());
 	return Bunny::CompileCpuCommandLists(ini, std::move(roots));
 }
 
