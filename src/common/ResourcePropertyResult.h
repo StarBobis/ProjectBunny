@@ -8,5 +8,5 @@ namespace ResourcePropertyResult {
 }
 
 namespace migoto {
-enum class ResourceExtent { Width, Height };
+enum class ResourceExtent { Width, Height, ArraySize, MipLevels };
 }

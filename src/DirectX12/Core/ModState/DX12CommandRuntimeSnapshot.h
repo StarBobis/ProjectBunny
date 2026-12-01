@@ -41,7 +41,18 @@ public:
 
 struct DX12NamedResourceExtentConfig {
 	std::wstring name;
-	uint32_t width, height;
+	uint32_t width, height, arraySize, mipLevels;
+
+	uint32_t DeclaredExtent(migoto::ResourceExtent extent) const
+	{
+		switch (extent) {
+		case migoto::ResourceExtent::Width: return width;
+		case migoto::ResourceExtent::Height: return height;
+		case migoto::ResourceExtent::ArraySize: return arraySize;
+		case migoto::ResourceExtent::MipLevels: return mipLevels;
+		}
+		return UINT32_MAX;
+	}
 };
 
 struct DX12DrawOverrideGateConfig {

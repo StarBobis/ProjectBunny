@@ -370,9 +370,9 @@ public:
 			return static_cast<DX12CommandListExecutor *>(context)->ReadOriginalPixelSrvProperty(slot, property);
 		};
 		mVm.resourceDeclared = DX12NamedExtentResourceDeclared;
-		mVm.resourceExtent = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent axis) {
+		mVm.resourceExtent = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent extent) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
-			return DX12ReadNamedResourceExtent(executor.mDevice, executor.mCommandList, executor.mComputeSession.get(), name, ns, axis);
+			return DX12ReadNamedResourceExtent(executor.mDevice, executor.mCommandList, executor.mComputeSession.get(), name, ns, extent);
 		};
 		mVm.resourceSize = [](const void *context, const std::wstring &name, std::wstring_view iniNamespace) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);

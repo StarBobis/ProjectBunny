@@ -105,9 +105,9 @@ public:
 			list, executor ? executor->mComputeSession.get() : compute.get(), action.preserveSrvOnNull);
 	}
 
-	std::optional<float> ResourceExtent(const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent axis) const
+	std::optional<float> ResourceExtent(const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent extent) const
 	{
-		return DX12ReadNamedResourceExtent(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), name, ns, axis);
+		return DX12ReadNamedResourceExtent(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), name, ns, extent);
 	}
 
 	UINT64 ResourceSize(const std::wstring &name, std::wstring_view iniNamespace) const
@@ -255,8 +255,8 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 				return DX12ReadBoundShaderFilter(static_cast<const DispatchRecording *>(ctx)->list, stage);
 			};
 			vm.resourceDeclared = DX12NamedExtentResourceDeclared;
-			vm.resourceExtent = [](const void *ctx, const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent axis) {
-				return static_cast<const DispatchRecording *>(ctx)->ResourceExtent(name, ns, axis);
+			vm.resourceExtent = [](const void *ctx, const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent extent) {
+				return static_cast<const DispatchRecording *>(ctx)->ResourceExtent(name, ns, extent);
 			};
 			vm.resourceSize = [](const void *ctx, const std::wstring &name, std::wstring_view iniNamespace) {
 				return static_cast<const DispatchRecording *>(ctx)->ResourceSize(name, iniNamespace);

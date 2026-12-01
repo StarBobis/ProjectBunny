@@ -28,7 +28,8 @@ filename = diffuse.dds
 | `data` | 内联数据，受实际加载路径限制 |
 | `stride` | 字节步长 |
 | `byte_width` 或 `width` | 字节数配置；不是 DX11 纹理尺寸覆盖语义 |
-| `array` 或 `array_size` | 数组大小配置 |
+| `array` 或 `array_size` | 数组大小配置，表达式可通过 `->array` 读取 |
+| `mips` | 设置 `->mips` 的声明值。文件纹理仍使用文件自带的 mip 链 |
 
 DDS 默认采用文件格式。对同时提供线性和 sRGB 视图的格式，例如 RGBA8、BGRA8、BC1 和 BC7，可以用 `color_space` 覆盖。R32_UINT 等只有一种取样方式的格式保留原类型。
 
@@ -36,7 +37,7 @@ PNG 默认读取 sRGB 标记或值为 45455 的 gAMA 块。其他 WIC 图像读�
 
 例如，颜色贴图可以指定 `color_space = sRGB`，数值贴图可以指定 `color_space = Linear`。文件中取值为 128 的 8 位 RGB 分量分别会读成约 0.216 和 0.502。替换游戏纹理时同样使用文件资源选定的颜色空间。填入无法识别的值会产生配置警告，并回到自动判断。按 F10 重载后，新录制的命令使用更新后的设置。
 
-DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。DX11 的 `mips`、`bind_flags`、`original_dhash` 等字段仍待支持。
+DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。DX11 的 `bind_flags`、`original_dhash` 等字段仍待支持。
 
 ## 资源别名
 

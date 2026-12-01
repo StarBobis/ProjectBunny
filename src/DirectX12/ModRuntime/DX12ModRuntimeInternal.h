@@ -2080,7 +2080,8 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	snapshot->resourceExtents.reserve(resources.size());
 	for (const auto &[name, config] : resources)
 		snapshot->resourceExtents.emplace(Bunny::IniDocumentText::ToLower(name),
-			DX12NamedResourceExtentConfig{name, config.textureWidth, config.textureHeight});
+			DX12NamedResourceExtentConfig{name, config.textureWidth, config.textureHeight,
+				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels});
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =

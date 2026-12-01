@@ -112,7 +112,7 @@ UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandLis
 	const std::wstring &name, const DX12CustomComputeSession *session);
 bool DX12NamedExtentResourceDeclared(const std::wstring &name, std::wstring_view iniNamespace);
 std::optional<float> DX12ReadNamedResourceExtent(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceExtent axis);
+	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceExtent extent);
 DX12RecordingComputeBuffer *DX12FindWrittenComputeBuffer(
 	const DX12CustomComputeSession *session, const std::wstring &name);
 class DX12RecordingComputeResources;
