@@ -124,6 +124,8 @@ public:
 		    (count == 0 ||
 		     (runtimeState->lastSetHeapsInput[0] == heaps[0] &&
 		      (count < 2 || runtimeState->lastSetHeapsInput[1] == heaps[1])))) {
+			if (flags & DX12HotPathState::FLAG_STORE_CBV)
+				DX12StoreCbv::ObserveHeap(*runtimeState, runtimeState->cbvSrvUavHeap);
 			DX12_PROF_COUNT("FastForward");
 			DX12_PROF_COUNT("Rm.DescriptorRecordFastSkips");
 			return;

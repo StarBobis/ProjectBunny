@@ -1020,6 +1020,7 @@ bool CommandListActionHasRuntimeEffect(
 	case Bunny::CommandListActionKind::DrawIndexedAuto:
 	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 	case Bunny::CommandListActionKind::DrawFromCaller:
+	case Bunny::CommandListActionKind::DrawInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 	case Bunny::CommandListActionKind::Dispatch:
 	case Bunny::CommandListActionKind::DispatchIndirect:
@@ -1069,6 +1070,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::LocalVariableAssignment:
 		case Bunny::CommandListActionKind::SetShaderConstant:
 		case Bunny::CommandListActionKind::SetIndexBuffer:
+		case Bunny::CommandListActionKind::AnalyseOptions:
 		case Bunny::CommandListActionKind::ResetPerFrameLimit:
 		case Bunny::CommandListActionKind::SetInputLayoutElement:
 		case Bunny::CommandListActionKind::SetVertexBuffer:
@@ -1088,6 +1090,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::DrawIndexedAuto:
 		case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 		case Bunny::CommandListActionKind::DrawFromCaller:
+		case Bunny::CommandListActionKind::DrawInstancedIndirect:
 		case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 			if (executeDrawActions)
 				return true;
@@ -1174,6 +1177,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::LocalVariableAssignment:
 	case Bunny::CommandListActionKind::SetShaderConstant:
 	case Bunny::CommandListActionKind::SetIndexBuffer:
+	case Bunny::CommandListActionKind::AnalyseOptions:
 	case Bunny::CommandListActionKind::ResetPerFrameLimit:
 	case Bunny::CommandListActionKind::SetInputLayoutElement:
 	case Bunny::CommandListActionKind::SetVertexBuffer:
@@ -1190,6 +1194,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::DrawIndexedAuto:
 	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 	case Bunny::CommandListActionKind::DrawFromCaller:
+	case Bunny::CommandListActionKind::DrawInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 	case Bunny::CommandListActionKind::Dispatch:
 	case Bunny::CommandListActionKind::DispatchIndirect:
@@ -1482,8 +1487,25 @@ bool DX12ModRuntimeLoad(
 		iniLoad.errors.empty() && iniLoad.includesComplete;
 	// Preserve DX11 load order when multiple valid options sample random().
 	DX12HuntingHotkeys::Bindings huntingKeys;
+	for (const auto &section : iniLoad.document.Sections()) {
+		using Text = MigotoIniCommandListUtils;
+		if (!Text::IsExplicitCommandListSection(section.name) && !Text::StartsWithI(section.name, L"ShaderOverride") &&
+			!Text::StartsWithI(section.name, L"TextureOverride") && !(Text::StartsWithI(section.name, L"ShaderRegex") &&
+			Bunny::MigotoShaderRegexParserText::IsShaderRegexMainSection(section.name)))
+			continue;
+		for (const auto &entry : section.entries) {
+			const auto key = Bunny::IniDocumentText::ToLower(entry.key);
+			if (key != L"analyse_options" && key != L"pre analyse_options" && key != L"post analyse_options")
+				continue;
+			std::wstring unknown;
+			DX12AnalysisOptions::Parse(entry.value, &unknown);
+			if (!unknown.empty())
+				iniLoad.warnings.push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+					L" unsupported analyse_options token: " + unknown);
+		}
+	}
 	huntingKeys.ReadForegroundSettings(iniLoad.document, iniLoad.warnings);
-	Bunny::MigotoResourceParser::ParseSections(iniLoad.document, &resources, &iniLoad.warnings);
+	const auto resourceColorSpace = Bunny::MigotoResourceParser::ReadDefaultColorSpace(iniLoad.document, iniLoad.warnings);
 	const auto cleanup = Bunny::DX12ConstantsVmUtils::ReadCleanupPolicy(iniLoad.document);
 	huntingKeys.ReadInputSettings(iniLoad.document, iniLoad.warnings, DX12HuntingHotkeys::Instance().NeedsInitialInputSetting());
 	const auto shortcuts = ReadExpressionShortcutPolicy(iniLoad.document, configPath);
@@ -1500,8 +1522,9 @@ bool DX12ModRuntimeLoad(
 	});
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
 	Bunny::NamedFrameLimits resourceLimits;
-	auto parseShaderSections = [&](Vm::GlobalVariables &declarations) {
-		resourceLimits = Bunny::ReadResourceFrameLimits(iniLoad.document, huntingMode, declarations, iniLoad.warnings);
+	auto parseDeclaredSections = [&](Vm::GlobalVariables &declarations) {
+		resourceLimits = Bunny::MigotoResourceParser::ParseSections(iniLoad.document, resources, resourceColorSpace,
+			huntingMode, declarations, iniLoad.warnings);
 		Bunny::ReadPresetSettings(presets, iniLoad.document, iniLoad.warnings, huntingMode, declarations);
 		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings, &declarations);
 		const Bunny::ShaderFilterParseContext context{huntingMode, &declarations};
@@ -1512,10 +1535,10 @@ bool DX12ModRuntimeLoad(
 	if (runConstants) {
 		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
-			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseShaderSections);
+			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections);
 	} else {
 		Vm::GlobalVariables empty;
-		parseShaderSections(empty);
+		parseDeclaredSections(empty);
 	}
 	if (settings.status != Vm::SettingsPublishStatus::Applied) {
 		if (statusMessage) {
@@ -1588,9 +1611,12 @@ bool DX12ModRuntimeLoad(
 		customShaderElements;
 	Bunny::DX12CustomShaderElementParser::BuildRegistry(
 		commandLists, &customShaderElements);
+	if (!presets.empty())
+		BindDeferredPresetBodies(iniLoad.document, customShaderElements);
 	// Reflection and PSO creation share owned bytecode for this configuration.
 	Bunny::DX12CustomShaderCompile::ClearCache();
-	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements, frameLimits);
+	bool presentHasElementPresets = false;
+	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements, frameLimits, presentHasElementPresets);
 #if DX12_TIMING_BUILD
 	// TIMING-build trace: dump every registered hotkey binding so the log
 	// proves whether a binding was parsed and armed (key, modifiers, type,
@@ -1656,9 +1682,15 @@ bool DX12ModRuntimeLoad(
 		 ShaderRegexesHaveDescriptorTextureOverrideTrigger(shaderRegexes, commandLists));
 	const bool hasCustomCompute = std::any_of(customShaderElements.begin(), customShaderElements.end(),
 		[](const auto &entry) { return entry.second.IsComputeOnly(true); });
-	bool capturesSlot = false, copiesSlot = false, copiesName = false;
+	bool capturesSlot = false, copiesSlot = false, copiesName = false, storeCbv = false;
 	for (const auto &section : iniLoad.document.Sections()) {
 		for (const auto &entry : section.entries) {
+			if (!storeCbv && entry.hasEquals && (!_wcsicmp(entry.key.c_str(), L"store") ||
+				!_wcsicmp(entry.key.c_str(), L"pre store") || !_wcsicmp(entry.key.c_str(), L"post store"))) {
+				Bunny::CommandListAction action;
+				storeCbv = Bunny::MigotoCommandListParser::ParseActionFromEntry(L"store", entry.value, &action) &&
+					action.target.kind == Bunny::CommandListTargetKind::ConstantBuffer;
+			}
 			if (!entry.hasEquals || !Bunny::MigotoCommandListParserText::IsResourceAssignmentKey(entry.key))
 				continue;
 			if (const auto source = DX12GraphicsTextureSource::Parse(entry.value)) {
@@ -1901,6 +1933,7 @@ bool DX12ModRuntimeLoad(
 		hasShaderDescriptorTextureOverrideTriggers ? 1 : 0);
 	InterlockedExchange(&gHasDispatchResourceBindings, dispatchResourceBindings ? 1 : 0);
 	DX12TextureTransitions::enabled.store(usesCapturedTextures, std::memory_order_release);
+	DX12StoreCbv::enabled.store(storeCbv, std::memory_order_relaxed);
 	InterlockedExchange(&gHasCustomCompute, hasCustomCompute ? 1 : 0);
 	InterlockedExchange(
 		&gHasDrawSrvTextureReplacementOverrides,
@@ -1909,7 +1942,7 @@ bool DX12ModRuntimeLoad(
 		&gHasIaResidentStateRequirements,
 		hasIaResidentStateRequirements ? 1 : 0);
 	InterlockedExchange(&gHasPresentRuntimeEffect, presentRuntimeEffect && !presentProgram ? 1 : 0);
-	PublishDx12PresentProgram(std::move(presentProgram));
+	PublishDx12PresentProgram(std::move(presentProgram), presentHasElementPresets);
 	gLoaded = true;
 	++gReloadGeneration;
 	const bool callerOutputTracking = std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),

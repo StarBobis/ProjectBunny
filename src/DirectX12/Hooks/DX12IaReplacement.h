@@ -4,6 +4,7 @@
 // Split out of DX12Hooks.h; include that umbrella header from existing code.
 
 #include "../DX12Core.h"
+#include "Runtime/DX12IndirectCommand.h"
 
 #include "Nektra/NktHookLib.h"
 #include "util_min.h"
@@ -241,7 +242,7 @@ public:
 				if (!count)
 					continue;
 			} else {
-				if (!draw.count && !draw.explicitInstances)
+				if (!draw.count && !draw.explicitInstances && !draw.indirect)
 					continue;
 			}
 
@@ -289,7 +290,11 @@ public:
 			}
 			const UINT instanceCount = draw.explicitInstances ? draw.instanceCount : (originalDraw ? originalDraw->instanceCount : 0);
 			const UINT firstInstance = draw.explicitInstances ? draw.firstInstance : (originalDraw ? originalDraw->firstInstance : 0);
-			if (draw.indexed) {
+			if (draw.indirect) {
+				if (callbacks->recordReplacementDraw)
+					callbacks->recordReplacementDraw(false);
+				draw.indirect->Execute(commandList);
+			} else if (draw.indexed) {
 				if (callbacks->drawIndexedInstanced) {
 					if (batch && replacement.draws[batchFirst].directBatchDrawCount)
 						DX12_PROF_COUNT("Rm.DirectDrawGroupDraws");

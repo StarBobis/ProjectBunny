@@ -33,6 +33,18 @@ public:
 	DX12ComputeBufferSource copy;
 };
 
+namespace DX12IndirectCommand { struct Draw; }
+
+// Each deferred graphics draw owns a distinct window until the recorded list retires.
+class DX12GpuDrawArgumentPage {
+public:
+	bool Capture(ID3D12GraphicsCommandList *list, DX12ComputeBufferSource source,
+		UINT byteOffset, DX12IndirectCommand::Draw &draw);
+private:
+	Microsoft::WRL::ComPtr<ID3D12Resource> page;
+	UINT used = 0;
+};
+
 // Preserve GPU-written arguments before the shader can overwrite their source.
 class DX12GpuDispatchArguments {
 public:

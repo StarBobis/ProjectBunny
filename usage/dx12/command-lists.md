@@ -37,7 +37,7 @@ run = CommandListApply
 | `dispatch = x, y, z` | 在普通计算覆盖里按三个表达式的组数派发 |
 | `draw = from_caller` | 在计算覆盖里按游戏调用的原始组数重放当前 CS |
 | `dispatchindirect = ResourceArgs, 字节偏移` | 独立 CustomShader 从命名缓冲的连续三个整数读取 X、Y、Z 组数 |
-| `drawinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 从只读缓冲读取 16 字节的实例绘制参数 |
+| `drawinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次调用内独立 CS 写出的 16 字节参数。见[GPU 写入的绘制参数](./custom-shaders.md#gpu-写入的绘制参数) |
 | `drawindexedinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 从只读缓冲读取 20 字节的实例绘制参数，使用当前 `ib` |
 | `handling = abort` | 结束当前按键回调、`[Constants]`、`[Present]` 或普通计算覆盖当前阶段的命令列表调用链 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
@@ -146,7 +146,7 @@ post $value = 3
 
 不要将 DX11 任意 `post <资源命令>` 或自定义资源复制语义整体迁移。需要恢复时先确认该类型命令的执行路径。
 
-## 从命名缓冲区读取标量
+## 从缓冲区读取标量
 
 绘制和派发命令列表可以用 `store` 从已加载的命名缓冲区读取一个 32 位浮点数。目标是已声明的全局或局部标量，下一条命令就能使用它。资源可以通过 `ref` 别名指定。
 
@@ -168,6 +168,15 @@ endif
 
 本路径读取当前驻留的上传缓冲区。F10 重新加载资源后，后续命令读取新内容。对于已创建 GPU 可写副本、录制范围资源或 GPU 拷贝快照，`store` 保留变量原值。
 
+游戏通过顶点或计算着色器绑定的上传缓冲区也可以读取。用 `vs-cb0` 至 `vs-cb13` 或 `cs-cb0` 至 `cs-cb13` 指定空间 0 的槽位，可以是根 CBV 或描述符表 CBV。例如两行命令分别读取顶点常量缓冲区里的第一个 float 和计算常量缓冲区里的第三个 float。
+
+```ini
+store = $first, vs-cb0, 0
+store = $third, cs-cb1, 2
+```
+
+下标始终从底层缓冲区字节 0 开始，即使绑定窗口从字节 256 开始，或所读位置超出窗口。命令读取录制当时 CPU 可访问的上传内存。空槽、已释放资源、默认堆、可别名的 placed resource 和内联根常量会保留标量原值。F10 后需要重新绑定，描述符必须在启用此功能后创建或重写。执行间接命令或 bundle 后也需重新绑定。
+
 ## 清除可写缓冲区
 
 在绘制或计算命令列表中，`clear` 可以清除整个命名的 `RWStructuredBuffer`，或使用 1、2、4 个 32 位分量的 `RWBuffer`（`FLOAT`、`UINT`、`SINT`）。支持 `compute_scope=recording` 和解析到这些缓冲区的资源别名。后续派发可以立即读取结果。若用 `clear` 写入 `dispatchindirect` 的参数缓冲区，每条间接派发都会读到上一次清除所写的线程组数。
@@ -182,7 +191,7 @@ clear = ResourceCounters 0xffffffff
 
 ## 不可套用的命令
 
-当前没有 DX11 通用的 `dump`、`analyse_options`、命令列表 `ref` 回调、池重置等功能。导出使用内置 F8/F9。
+F8 录制期间可用 `analyse_options` 控制当前绘制、派发及后续调用导出的资源，见[帧分析](./frame-analysis#按调用选择导出资源)。通用 `dump`、命令列表 `ref` 回调和池重置仍待实现。
 
 
 ## 用 Preset 按帧覆盖变量
@@ -209,6 +218,10 @@ release_transition_type = cosine
 
 `unique_triggers_required = 2` 要求同一帧至少有两条不同的 `preset` 语句命中。重复调用同一条语句只计一次。`run = CommandListName` 在激活时运行该列表的 pre 阶段，释放时运行 post 阶段。两个回调均可在过渡更新前读到旧值，也可为下一帧重新触发本 Preset。
 
-从游戏绘制调用同时声明 VS 和 PS、且没有 `scope = caller` 的独立 CustomShader 时，DX12 先记录这个图形元素，稍后绘制。元素内部的 `preset` 和 `exclude_preset` 不会发出信号。可以在绘制的调用方依次写 `preset = Night` 和 `run = CustomShaderPaint`，让信号和本次元素记录一起生效。
+独立的 `[Present]` 在交换链上执行。它调用带 VS 和 PS 的 CustomShader 时，元素内直接写的 `preset`、`post preset` 和 `exclude_preset` 随成功提交的绘制生效。和调用方的其他信号一样，它们在下一次主交换链 Present 检查。独立的间接绘制还要求参数缓冲区、偏移和索引范围有效，并且实例数以及顶点数或索引数都大于零。
+
+需要游戏绑定的混合 `[Present]` 则在本帧首个游戏绘制时记录元素。元素内的条件在记录时读取，信号在交换链真正提交对应绘制时发出。同次主交换链 Present 会把元素与调用方的信号一起计入 `unique_triggers_required`。键盘组合和控制器沿用进入该次 Present 时的输入状态。不可用的着色器、未进入的绘制分支和只记录后丢弃的元素都不会发出元素信号。
+
+普通游戏 `[ShaderOverride]` 中，没有 `scope = caller` 的独立 VS+PS 元素目前缺少提交绘制的路径。需要在游戏绘制命令执行时触发 Preset，可将 `preset = Night` 写在调用方的命令列表中。
 
 Preset 的命名回调可以运行没有 GPU 着色器阶段的 CustomShader，并和 Key、其他命令列表、独立 `[Present]` 共用该着色器的 `max_executions_per_frame`。需要绑定 VS、PS 或 CS 等 GPU 阶段的着色器，请从相应的绘制或派发入口调用。

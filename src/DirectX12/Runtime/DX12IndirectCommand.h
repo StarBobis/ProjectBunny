@@ -4,6 +4,13 @@
 #include <wrl/client.h>
 
 namespace DX12IndirectCommand {
+struct Draw {
+	Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
+	Microsoft::WRL::ComPtr<ID3D12Resource> arguments;
+	UINT offset = 0;
+	void Execute(ID3D12GraphicsCommandList *list) const;
+};
+
 inline bool Fits(UINT64 width, UINT64 offset, UINT bytes)
 {
 	return offset % sizeof(UINT) == 0 && offset <= width && bytes <= width - offset;

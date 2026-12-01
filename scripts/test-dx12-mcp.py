@@ -278,6 +278,112 @@ def run_hunting_hud_only(client, target, work):
                      ensure_ascii=False))
 
 
+def run_analysis_options(client, target, work):
+    from importlib import import_module
+
+    manifest = import_module("dx12-mcp")
+    client.rpc("initialize", {"protocolVersion": "2025-11-25"})
+    pid = target.pid
+    until(lambda: client.tool("discover"), lambda reply: pid in reply["pids"] or target.poll() is not None, 55)
+    require(target.poll() is None, "WARP workload exited during startup")
+    cfg = work / "d3dx.ini"
+    base = cfg.read_text(encoding="utf-8")
+
+    def capture(rules):
+        cfg.write_text(base + rules, encoding="utf-8")
+        client.tool("reload", pid=pid)
+        # Wait for the reload to take effect. Capture directory names have one-second resolution.
+        time.sleep(1.1)
+        if client.tool("status", pid=pid)["hunting"]:
+            require(not client.tool("hotkey", pid=pid, action="toggle_hunting")["hunting"], "reset Hunting")
+        require(client.tool("hotkey", pid=pid, action="toggle_hunting")["hunting"], "enable Hunting")
+        previous = set(work.glob("FrameAnalysis-*"))
+        client.tool("capture", pid=pid)
+
+        def completed_directory():
+            # F8 exports on the render thread. MCP status can time out while that
+            # thread is writing files, so wait for the native completion record.
+            for root in set(work.glob("FrameAnalysis-*")) - previous:
+                if (root / "log.jsonl").is_file():
+                    try:
+                        if any(row.get("func") in ("FrameAnalysisComplete", "McpCaptureCancelled")
+                               for row in manifest.read_manifest(root)):
+                            return root
+                    except PermissionError:
+                        continue
+            require(target.poll() is None, "WARP workload exited during capture")
+            return None
+
+        root = until(completed_directory, bool, 90)
+        status = until(lambda: client.tool("capture_status", pid=pid), lambda reply: reply["state"] != "pending", 15)
+        require(status["state"] == "ready" and Path(status["path"]) == root, status)
+        rows = list(manifest.read_manifest(root))
+        calls = {row["type"]: row for row in rows if row.get("type") in ("call.draw", "call.dispatch")}
+        require(set(calls) == {"call.draw", "call.dispatch"}, list(calls))
+        compute = {row["kind"] for row in rows if row.get("func") == "BindResource" and row.get("dispatch_id")}
+        graphics = {row["kind"] for row in rows if row.get("func") == "BindResource" and row.get("draw_id")}
+        ia = {row["role"]: row for row in rows if row.get("func") == "BindIA"}
+        expected = {"VB": struct.pack("<12f", -0.6, -0.6, 0, 1, 0, 0.6, 0, 1, 0.6, -0.6, 0, 1),
+                    "IB": struct.pack("<3H", 0, 1, 2)}
+        for role, row in ia.items():
+            data = manifest.artifact_file(root, row["file"]).read_bytes()
+            require(data == expected[role], (row, data[:48]))
+        for row in (row for row in rows if row.get("func") == "BindResource" and row.get("kind") == "DSV"):
+            if (work / "analysis-mixed-depth").exists():
+                require(not row["file"] and not row["state_known"] and row["note"] == "unknown_depth_resource_state", row)
+                continue
+            readonly = (work / "analysis-read-only-depth").exists()
+            data = manifest.artifact_file(root, row["file"]).read_bytes()
+            require(row["state_known"] and int(row["state"], 16) == (0x20 if readonly else 0x10), row)
+            require(data[:4] == b"DDS " and struct.unpack_from("<2I", data, 12) == (64, 64), row)
+            pixels = 148 if data[84:88] == b"DX10" else 128
+            require(struct.unpack_from("<f", data, pixels)[0] == 1 and
+                    struct.unpack_from("<f", data, pixels + (32 * 64 + 32) * 4)[0] == (1 if readonly else 0), row)
+        return calls, compute, graphics, set(ia)
+
+    calls, default_compute, default_graphics, default_ia = capture("")
+    require(default_compute == {"SRV", "UAV", "CBV"} and default_graphics == {"RTV", "DSV"}
+            and default_ia == {"VB", "IB"}, (default_compute, default_graphics, default_ia))
+    cs = int(calls["call.dispatch"]["cs"], 16)
+    ps = int(calls["call.draw"]["ps"], 16)
+    shader = f"\n[ShaderOverrideAnalysisCompute]\nhash={cs:016x}\n"
+    graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
+    # The ordinary command and explicit post select this dispatch. The next game draw uses its defaults.
+    _, compute, graphics, ia = capture(shader + "run=CommandListSelect\n[CommandListSelect]\n"
+        "if thread_group_count_y == 1\nanalyse_options=DuMp_TeX  mystery\npost analyse_options=dump_cb\nendif\n")
+    require(compute == {"SRV", "CBV"} and graphics == default_graphics and ia == default_ia, (compute, graphics, ia))
+    diagnostic_log = work / "d3d12_log.txt"
+    if diagnostic_log.is_file():
+        require("unsupported analyse_options token: mystery" in diagnostic_log.read_text(encoding="utf-8", errors="replace"),
+                "missing warning for unsupported token next to a valid selector")
+    # The post persists last even though it appears first in the INI. The one-shot still wins for this dispatch.
+    _, compute, graphics, ia = capture(shader + "post analyse_options=persist dump_vb\n"
+        "pre analyse_options=persist dump_depth\npre analyse_options=dump_rt\n")
+    require(compute == {"UAV"} and not graphics and ia == {"VB"}, (compute, graphics, ia))
+    # The capture starts with defaults again. Outside F8 the same dispatch cannot install a persistent mask.
+    inactive = shader + "if !frame_analysis\nanalyse_options=persist dump_depth\nendif\n"
+    _, compute, graphics, ia = capture(inactive + graphics_shader + "post=CommandListOutputOnly\n"
+        "[CommandListOutputOnly]\nif index_count == 3\nanalyse_options=dump_rt\nendif\n")
+    require(compute == default_compute and graphics == {"RTV"} and not ia, (compute, graphics, ia))
+    _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_ib\npost=CommandListDepth\n"
+        "[CommandListDepth]\nanalyse_options=dump_depth\n")
+    require(compute == default_compute and graphics == {"DSV"} and ia == {"IB"}, (compute, graphics, ia))
+    _, compute, graphics, ia = capture(shader + "analyse_options=invalid_only\n")
+    require(not compute and graphics == default_graphics and ia == default_ia, (compute, graphics, ia))
+    (work / "analysis-nonindexed").touch()
+    _, compute, graphics, ia = capture(graphics_shader + "if vertex_count == 3\nanalyse_options=dump_vb\nendif\n")
+    require(compute == default_compute and not graphics and ia == {"VB"}, (compute, graphics, ia))
+    (work / "analysis-nonindexed").unlink()
+    (work / "analysis-read-only-depth").touch()
+    _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
+    require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    (work / "analysis-read-only-depth").unlink()
+    (work / "analysis-mixed-depth").touch()
+    _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
+    require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    print("PASS DX12 analysis options in nine WARP captures, exact IA data and writable/read-only/mixed depth states")
+
+
 def run(client, target, work):
     init = client.rpc("initialize", {"protocolVersion": "2025-11-25"})
     require(init["serverInfo"]["name"] == "projectbunny-dx12", init)
@@ -1716,6 +1822,7 @@ if __name__ == "__main__":
     parser.add_argument("--workload", required=True, type=Path)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--regex-cache-only", action="store_true")
+    modes.add_argument("--analysis-options-only", action="store_true")
     modes.add_argument("--submit-wake-only", action="store_true")
     modes.add_argument("--enhanced-frame-rtv-only", action="store_true")
     modes.add_argument("--hunting-hud-only", action="store_true")
@@ -1727,7 +1834,7 @@ if __name__ == "__main__":
     client = Client()
     with TemporaryDirectory(prefix="mcp-live-", dir=root) as directory:
         work = Path(directory)
-        workload = work / args.workload.name
+        workload = work / ("analysis_options_workload.exe" if args.analysis_options_only else args.workload.name)
         shutil.copyfile(args.dll, work / "d3d12.dll")
         shutil.copyfile(args.workload, workload)
         if args.debug_layer:
@@ -1744,7 +1851,10 @@ if __name__ == "__main__":
             "run = CommandListProbe\n[CommandListProbe]\n$probe = 7\n"
             "[Rendering]\noverride_directory=补丁 A/Shaders\ncache_shaders=1\n"
             "[ShaderRegexProbeTrigger]\nshader_model = ps_5_0\nCheckTextureOverride = ib\n", encoding="utf-8")
-        if args.hunting_hud_only:
+        if args.analysis_options_only:
+            (work / "analysis-options-bindings").touch()
+            (work / "d3dx.ini").write_text("[System]\nmcp_enabled=1\n[Hunting]\nhunting=2\n", encoding="ascii")
+        elif args.hunting_hud_only:
             (work / "hunting-hud-only-test").touch()
             (work / "submit-wake-test").touch()
             (work / "d3dx.ini").write_text(
@@ -1759,14 +1869,17 @@ if __name__ == "__main__":
         elif args.submit_wake_only:
             (work / "submit-wake-test").touch()
             (work / "d3dx.ini").write_text("[System]\nmcp_enabled = 1\n", encoding="ascii")
-        else:
+        elif not args.analysis_options_only:
             client.tool("monitor_start", target_exe=workload.name, level="debug", stall_ms=2000)
         with (work / "workload.log").open("w+", encoding="utf-8") as log:
             target = subprocess.Popen([str(workload)], cwd=work, stdout=log, stderr=log,
                                       creationflags=subprocess.CREATE_NO_WINDOW)
             try:
-                if args.hunting_hud_only or args.submit_wake_only or args.enhanced_frame_rtv_only:
-                    if args.hunting_hud_only:
+                if (args.analysis_options_only or args.hunting_hud_only or args.submit_wake_only or
+                        args.enhanced_frame_rtv_only):
+                    if args.analysis_options_only:
+                        run_analysis_options(client, target, work)
+                    elif args.hunting_hud_only:
                         run_hunting_hud_only(client, target, work)
                     elif args.enhanced_frame_rtv_only:
                         run_enhanced_frame_rtv(client, target, work)

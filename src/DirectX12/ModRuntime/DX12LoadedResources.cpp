@@ -201,9 +201,18 @@ void BuildLoadedBufferResource(
 }
 
 
+static bool ReadLoadedBuffer(const DX12LoadedResource &buffer, DXGI_FORMAT *format)
+{
+	if (!buffer.resource || buffer.failed)
+		return false;
+	if (format)
+		*format = buffer.format;
+	return true;
+}
+
 bool StoreLoadedResourceResultLocked(
 	const std::wstring &name, UINT64 generation, DX12LoadedResource *loadedResource,
-	ID3D12Resource **discardResource)
+	ID3D12Resource **discardResource, DXGI_FORMAT *format)
 {
 	if (discardResource)
 		*discardResource = nullptr;
@@ -219,11 +228,11 @@ bool StoreLoadedResourceResultLocked(
 		if (discardResource)
 			*discardResource = loadedResource->resource;
 	}
-	return inserted.first->second.resource && !inserted.first->second.failed;
+	return ReadLoadedBuffer(inserted.first->second, format);
 }
 
 
-bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name)
+bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DXGI_FORMAT *format)
 {
 	if (!device || name.empty())
 		return false;
@@ -238,7 +247,7 @@ bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	auto loaded = gLoadedResources.find(name);
 	if (loaded != gLoadedResources.end()) {
-		const bool available = loaded->second.resource && !loaded->second.failed;
+		const bool available = ReadLoadedBuffer(loaded->second, format);
 		ReleaseSRWLockShared(&gModLock);
 		return available;
 	}
@@ -249,7 +258,7 @@ bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring
 	// acquisitions; re-check before doing the (expensive) load.
 	loaded = gLoadedResources.find(name);
 	if (loaded != gLoadedResources.end()) {
-		const bool available = loaded->second.resource && !loaded->second.failed;
+		const bool available = ReadLoadedBuffer(loaded->second, format);
 		ReleaseSRWLockExclusive(&gModLock);
 		return available;
 	}
@@ -271,7 +280,7 @@ bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	ID3D12Resource *discardResource = nullptr;
 	const bool available = StoreLoadedResourceResultLocked(
-		name, generation, &result.resource, &discardResource);
+		name, generation, &result.resource, &discardResource, format);
 	ReleaseSRWLockExclusive(&gModLock);
 	if (discardResource)
 		discardResource->Release();
@@ -1079,7 +1088,7 @@ Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayChannel:
 }
 
 bool Bunny::DX12PresentOverlayChannel::PrepareIndirectDraw(const std::wstring &name, UINT offset, bool indexed,
-	UINT availableIndices, IndirectDraw &draw)
+	UINT availableIndices, bool inspectWork, IndirectDraw &draw)
 {
 	const UINT bytes = indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS);
 	auto &input = ResolveInputBuffer(name);
@@ -1096,25 +1105,35 @@ bool Bunny::DX12PresentOverlayChannel::PrepareIndirectDraw(const std::wstring &n
 		if (!usable)
 			return false;
 	}
-	if (indexed) {
-		if (input.lastIndexedOffset != offset) {
-			void *data = nullptr;
-			const D3D12_RANGE read{offset, SIZE_T(offset) + bytes}, noWrite{};
-			if (FAILED(input.resource->Map(0, &read, &data)))
-				return false;
-			std::memcpy(&input.indexedArguments, static_cast<const BYTE *>(data) + offset, bytes);
-			input.resource->Unmap(0, &noWrite);
-			input.lastIndexedOffset = offset;
-		}
-		const auto &args = input.indexedArguments;
-		if (args.StartIndexLocation > availableIndices || args.IndexCountPerInstance > availableIndices - args.StartIndexLocation)
+	const auto readArguments = [&](auto &args, UINT64 &cachedOffset) {
+		if (cachedOffset == offset)
+			return true;
+		void *data = nullptr;
+		const D3D12_RANGE read{offset, SIZE_T(offset) + sizeof(args)}, noWrite{};
+		if (FAILED(input.resource->Map(0, &read, &data)))
 			return false;
+		std::memcpy(&args, static_cast<const BYTE *>(data) + offset, sizeof(args));
+		input.resource->Unmap(0, &noWrite);
+		cachedOffset = offset;
+		return true;
+	};
+	bool hasWork = true;
+	if (indexed) {
+		auto &args = input.indexedArguments;
+		if (!readArguments(args, input.lastIndexedOffset) || args.StartIndexLocation > availableIndices ||
+			args.IndexCountPerInstance > availableIndices - args.StartIndexLocation)
+			return false;
+		hasWork = args.IndexCountPerInstance && args.InstanceCount;
+	} else if (inspectWork) {
+		// Only elements with preset commands need the non-indexed counts.
+		auto &args = input.drawArguments;
+		hasWork = readArguments(args, input.lastDrawOffset) && args.VertexCountPerInstance && args.InstanceCount;
 	}
 	auto &signature = indexed ? mIndexedDrawSignature : mDrawSignature;
 	if (!signature)
 		signature = DX12IndirectCommand::CreateSignature(mDevice, indexed ?
 			D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, bytes);
-	draw = {signature.Get(), input.resource.Get()};
+	draw = {signature.Get(), input.resource.Get(), hasWork};
 	return draw.signature != nullptr;
 }
 

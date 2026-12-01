@@ -14,6 +14,7 @@ struct DX12DispatchCommandPlan {
 	UINT64 generation;
 	const std::wstring *direct = nullptr;
 	std::vector<const std::wstring *> regex;
+	std::optional<std::vector<const std::wstring *>> dxilPatchRegex;
 };
 
 namespace {
@@ -44,6 +45,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::HandlingSkip:
 	case Kind::HandlingAbort:
 	case Kind::SignalPreset:
+	case Kind::AnalyseOptions:
 	case Kind::ResetPerFrameLimit:
 	case Kind::ControlFlow:
 	case Kind::VariableAssignment:
@@ -106,9 +108,9 @@ public:
 			list, executor ? executor->mComputeSession.get() : compute.get(), action.preserveSrvOnNull);
 	}
 
-	std::optional<float> ResourceExtent(const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent extent) const
+	std::optional<float> ResourceProperty(const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) const
 	{
-		return DX12ReadNamedResourceExtent(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), name, ns, extent);
+		return DX12ReadNamedResourceProperty(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), name, ns, property);
 	}
 
 	UINT64 ResourceSize(const std::wstring &name, std::wstring_view iniNamespace) const
@@ -208,22 +210,28 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 	const auto direct = gShaderOverrides.find(shader.cs);
 	unconditionalSkip = direct != gShaderOverrides.end() && direct->second.handlingSkip;
 	if (plan.programs) {
+		const auto patch = DX12ShaderRegexPatchLocked(shader.cs);
+		if (patch && patch->source == DX12ShaderFixSource::DxilRegex)
+			plan.dxilPatchRegex.emplace();
 		if (direct != gShaderOverrides.end())
 			plan.direct = FindRoot(*plan.programs, direct->second.section);
 		for (const auto &[name, group] : gShaderRegexes) {
 			const auto *root = FindRoot(*plan.programs, group.section);
 			if (root && DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel))
 				plan.regex.push_back(root);
+			if (root && plan.dxilPatchRegex && DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel, true))
+				plan.dxilPatchRegex->push_back(root);
 		}
 	}
 	// Preserve the original constant-time skip path when it is the sole command.
-	if (plan.direct && plan.regex.empty() && unconditionalSkip) {
+	const bool hasRegex = !plan.regex.empty() || (plan.dxilPatchRegex && !plan.dxilPatchRegex->empty());
+	if (plan.direct && !hasRegex && unconditionalSkip) {
 		const auto &body = plan.programs->lists.at(*plan.direct);
 		if (body.pre.size() == 1 && body.pre.front().kind == Bunny::CommandListActionKind::HandlingSkip && body.post.empty())
 			plan.direct = nullptr;
 	}
 	ReleaseSRWLockExclusive(&gModLock);
-	if (!plan.direct && plan.regex.empty())
+	if (!plan.direct && !hasRegex)
 		return {};
 	return std::make_shared<const DX12DispatchCommandPlan>(std::move(plan));
 }
@@ -232,7 +240,9 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const DX12GameDispatch &issueGame)
 {
 	const bool linkRegex = (explicitStages & (1u << DX12ShaderFixIndex::compute)) == 0;
-	if (!plan.direct && !linkRegex) {
+	const auto &regex = (explicitStages & DX12BoundDxilRegexBit(DX12ShaderFixIndex::compute)) && plan.dxilPatchRegex ?
+		*plan.dxilPatchRegex : plan.regex;
+	if (!plan.direct && (!linkRegex || regex.empty())) {
 		issueGame(nullptr);
 		return;
 	}
@@ -255,9 +265,9 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
 				return DX12ReadBoundShaderFilter(static_cast<const DispatchRecording *>(ctx)->list, stage);
 			};
-			vm.resourceDeclared = DX12NamedExtentResourceDeclared;
-			vm.resourceExtent = [](const void *ctx, const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent extent) {
-				return static_cast<const DispatchRecording *>(ctx)->ResourceExtent(name, ns, extent);
+			vm.resourceDeclared = DX12NamedResourceDeclared;
+			vm.resourceProperty = [](const void *ctx, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {
+				return static_cast<const DispatchRecording *>(ctx)->ResourceProperty(name, ns, property);
 			};
 			vm.resourceSize = [](const void *ctx, const std::wstring &name, std::wstring_view iniNamespace) {
 				return static_cast<const DispatchRecording *>(ctx)->ResourceSize(name, iniNamespace);
@@ -294,7 +304,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		}
 		case Kind::StoreBufferFloat: {
 			auto &executor = recording.Executor(vm.call);
-			DX12StoreNamedBufferFloat(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, vm, action);
+			DX12StoreBufferFloat(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, vm, action);
 			break;
 		}
 		case Kind::ClearUav:
@@ -383,7 +393,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		if (plan.direct && !run(*plan.direct))
 			return;
 		if (linkRegex)
-			for (const auto *root : plan.regex)
+			for (const auto *root : regex)
 				if (!run(*root))
 					break;
 	};

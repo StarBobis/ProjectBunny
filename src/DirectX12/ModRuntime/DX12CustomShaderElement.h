@@ -104,6 +104,8 @@ public:
 	bool enabled = false; // "blend = disable" or no blend key
 };
 
+struct PhasedCommandList;
+
 class DX12CustomShaderElementSpec
 {
 public:
@@ -111,6 +113,7 @@ public:
 	std::wstring originalSection;
 	std::wstring sourceDir;       // ini directory the section was loaded from
 	std::wstring iniNamespace;
+	std::shared_ptr<const PhasedCommandList> deferredPresetBody;
 
 	// Optional per-stage shader files (vs =/ps =/... lines as written).
 	std::wstring stageFiles[6];   // order: vs, hs, ds, gs, ps, cs

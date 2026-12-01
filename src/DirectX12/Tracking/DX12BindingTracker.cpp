@@ -1,5 +1,6 @@
 // DX12BindingTracker: sharded binding state, runtime snapshots and query caches.
 // Split from DX12BindingTracking.cpp; implementation unit for its module.
+#include "../Core/CommandState/DX12AnalysisOptions.h"
 #include "DX12Core.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
@@ -3990,6 +3991,7 @@ void DX12BindingTracker::RecordDrawInstanced(
 	const UINT64 captureSessionId = DX12BindingTracker::CurrentCaptureSessionId();
 	if (captureSessionId == 0)
 		return;
+	DX12AnalysisOptions::Call::Bind(captureSessionId, drawSerial, false);
 
 	// Async path: the recording thread only bundles the accumulated state
 	// changes into a compact packet (no shard lock, no 60KB snapshot); the
@@ -4072,6 +4074,7 @@ void DX12BindingTracker::RecordDrawIndexedInstanced(
 	const UINT64 captureSessionId = DX12BindingTracker::CurrentCaptureSessionId();
 	if (captureSessionId == 0)
 		return;
+	DX12AnalysisOptions::Call::Bind(captureSessionId, drawSerial, false);
 
 	std::vector<DX12BindingDeltaEntry> packet;
 	std::unique_ptr<CommandListBindingState> fullState;
@@ -4147,6 +4150,7 @@ void DX12BindingTracker::RecordDispatch(
 	const UINT64 captureSessionId = DX12BindingTracker::CurrentCaptureSessionId();
 	if (captureSessionId == 0)
 		return;
+	DX12AnalysisOptions::Call::Bind(captureSessionId, dispatchSerial, true);
 
 	std::vector<DX12BindingDeltaEntry> packet;
 	std::unique_ptr<CommandListBindingState> fullState;

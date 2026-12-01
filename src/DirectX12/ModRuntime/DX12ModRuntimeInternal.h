@@ -103,10 +103,11 @@ inline Bunny::MigotoKeyBindingUtils::FrameState gKeyFrame;
 inline Bunny::CpuCommandLists gKeyCommandLists;
 
 struct DX12PresentProgram;
+void BindDeferredPresetBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements);
 std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini,
 	const std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec> &elements,
-	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits);
-void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program);
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &hasElementPresets);
+void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program, bool hasElementPresets);
 
 Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 	const std::vector<Bunny::MigotoKeyBindingUtils::Binding> &bindings, const Bunny::Presets &presets = {});
@@ -2077,11 +2078,11 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
 	snapshot->drawOverrideGate = std::move(drawOverrideGate);
 	snapshot->frameLimits = std::move(frameLimits);
-	snapshot->resourceExtents.reserve(resources.size());
+	snapshot->resourceProperties.reserve(resources.size());
 	for (const auto &[name, config] : resources)
-		snapshot->resourceExtents.emplace(Bunny::IniDocumentText::ToLower(name),
-			DX12NamedResourceExtentConfig{name, config.textureWidth, config.textureHeight,
-				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels});
+		snapshot->resourceProperties.emplace(Bunny::IniDocumentText::ToLower(name),
+			DX12NamedResourcePropertyConfig{name, config.textureWidth, config.textureHeight,
+				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels, ParseDx12ResourceFormat(config.format)});
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =
@@ -2333,10 +2334,10 @@ void BuildLoadedBufferResource(
 
 bool StoreLoadedResourceResultLocked(
 	const std::wstring &name, UINT64 generation, DX12LoadedResource *loadedResource,
-	ID3D12Resource **discardResource);
+	ID3D12Resource **discardResource, DXGI_FORMAT *format);
 
 
-bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name);
+bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DXGI_FORMAT *format = nullptr);
 
 
 DX12LoadedResource *EnsureLoadedResourceForPreSkin(
@@ -3583,7 +3584,7 @@ bool DX12ResetShaderRegexMatchesLocked(std::shared_ptr<const DX12ShaderRegexCach
 std::shared_ptr<const DX12FixedShader> DX12ShaderRegexPatchLocked(UINT64 hash);
 void DX12AcquireShaderFixSnapshotLock(ID3D12PipelineState *pipelineState);
 void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState, bool needFilterValues = false);
-bool DX12ShaderRegexMatchedLocked(const Bunny::ShaderRegexConfig &group, uint64_t hash, const std::string &model);
+bool DX12ShaderRegexMatchedLocked(const Bunny::ShaderRegexConfig &group, uint64_t hash, const std::string &model, bool boundDxilPatch = false);
 
 bool ShaderModelMatchesRegex(
 	const Bunny::ShaderRegexConfig &regex, const std::string &shaderModel);
@@ -3597,7 +3598,7 @@ void AppendShaderRegexForShaderLocked(
 	uint64_t hash,
 	const std::string &shaderModel,
 	std::vector<Bunny::ShaderOverrideConfig> *regexConfigs,
-	std::unordered_set<std::wstring> *seen);
+	std::unordered_set<std::wstring> *seen, bool boundDxilPatch = false);
 
 
 void BuildShaderOverrideConfigPointers(
