@@ -183,9 +183,11 @@ public:
 		}
 
 		std::optional<unsigned> configuredMode;
+		bool dumpMipmaps = true;
 		void ReadHuntingSettings(const Bunny::IniDocument &ini, std::vector<std::wstring> &warnings)
 		{
 			std::wstring text;
+			ini.GetBool(L"Hunting", L"dump_mips", &dumpMipmaps);
 			const auto *hunting = ini.FindSection(L"Hunting");
 			if (const auto *mode = hunting ? hunting->FindGlobalSetting(L"hunting") : nullptr) {
 				const auto value = MigotoCommandVmUtils::ReadEarlyIniInteger(mode->value);
@@ -293,6 +295,12 @@ public:
 				actions |= static_cast<LONG>(specs[i].action);
 		}
 		return actions;
+	}
+
+	bool DumpMipmaps()
+	{
+		std::lock_guard lock(mutex);
+		return current.dumpMipmaps;
 	}
 
 	bool NeedsInitialInputSetting()

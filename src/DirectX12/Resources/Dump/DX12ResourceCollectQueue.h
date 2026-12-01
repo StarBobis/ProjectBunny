@@ -135,6 +135,7 @@ public:
 	bool directMap = false;
 	bool keepReadbackAlive = false;
 	bool sourceRetained = false;
+	bool dumpMipmaps = true;
 	unsigned bufferFormats = 0;
 	std::wstring primaryFile;
 	std::wstring textFile;

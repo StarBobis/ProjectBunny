@@ -2226,9 +2226,91 @@ void TestFrameAnalysisDumpHash()
 	Require(hash(changed) != original, "F8 file hash omitted index bytes");
 }
 
+void TestFrameAnalysisDdsArray(ID3D12Device *device)
+{
+	// WARP supplies the same placed footprints used by capture. Tag each
+	// compressed row separately so padding, mip and face order are observable.
+	DumpTask task;
+	task.isTexture = task.hasContentHash = true;
+	task.contentHash = 1;
+	auto &desc = task.desc;
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = desc.Height = 8;
+	desc.DepthOrArraySize = 12;
+	desc.MipLevels = 3;
+	desc.SampleDesc.Count = 1;
+	desc.Format = DXGI_FORMAT_BC1_TYPELESS;
+	const UINT count = desc.DepthOrArraySize * desc.MipLevels;
+	task.textureLayouts.resize(count);
+	task.textureRows.resize(count);
+	task.textureRowSizes.resize(count);
+	device->GetCopyableFootprints(&desc, 0, count, 0, task.textureLayouts.data(),
+		task.textureRows.data(), task.textureRowSizes.data(), &task.copyBytes);
+	Require(task.copyBytes && task.copyBytes < 65536, "valid BC cube array footprints");
+	std::vector<uint8_t> mapped(static_cast<size_t>(task.copyBytes), 0xcd);
+	for (UINT i = 0; i < count; ++i) {
+		auto &layout = task.textureLayouts[i];
+		for (UINT y = 0; y < task.textureRows[i]; ++y)
+			memset(mapped.data() + layout.Offset + y * layout.Footprint.RowPitch, i * 3 + y, task.textureRowSizes[i]);
+	}
+	task.binding.hasDescriptor = true;
+	task.binding.descriptor.hasSrvDesc = true;
+	task.binding.descriptor.viewFormat = DXGI_FORMAT_BC1_UNORM;
+	task.binding.descriptor.srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+	auto cube = task;
+	cube.binding.descriptor.srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+	cube.binding.descriptor.viewFormat = DXGI_FORMAT_BC1_UNORM_SRGB;
+	const auto dir = std::filesystem::absolute(L"dds-array-" + std::to_wstring(GetCurrentProcessId()));
+	Require(std::filesystem::create_directory(dir), "create isolated DDS audit directory");
+	using Writer = DX12ResourceDumpFileWriter;
+	Writer::TextViews textViews;
+	Writer::WriteMappedBindings(dir.c_str(), task, {&cube}, mapped.data(), textViews);
+	auto verify = [&](const DumpTask &view, UINT items, UINT levels, bool cubemap) {
+		DirectX::ScratchImage decoded;
+		const auto path = dir / view.primaryFile;
+		Require(!view.primaryFile.empty() && SUCCEEDED(DirectX::LoadFromDDSFile(path.c_str(),
+			DirectX::DDS_FLAGS_NONE, nullptr, decoded)), "reload F8 DDS with DirectXTex");
+		const auto &metadata = decoded.GetMetadata();
+		Require(metadata.arraySize == items && metadata.mipLevels == levels && metadata.IsCubemap() == cubemap &&
+			metadata.format == view.binding.descriptor.viewFormat, "each alias preserves its dimensions and typed format");
+		for (UINT item = 0; item < items; ++item) {
+			for (UINT mip = 0; mip < levels; ++mip) {
+				const UINT i = item * desc.MipLevels + mip;
+				const auto *img = decoded.GetImage(mip, item, 0);
+				Require(img && img->rowPitch == task.textureRowSizes[i] && img->slicePitch == img->rowPitch * task.textureRows[i],
+					"exact BC block layout");
+				for (UINT y = 0; y < task.textureRows[i]; ++y)
+					Require(!memcmp(img->pixels + y * img->rowPitch, mapped.data() + task.textureLayouts[i].Offset +
+						y * task.textureLayouts[i].Footprint.RowPitch, img->rowPitch), "DDS mip and array row bytes");
+			}
+		}
+	};
+	verify(task, 12, 3, false);
+	verify(cube, 12, 3, true);
+	Require(task.primaryFile != cube.primaryFile, "array and typed cube views use separate DDS files");
+	const auto full = task.primaryFile;
+	const auto fullHash = Writer::HashDumpTaskData(task, mapped.data());
+	task.dumpMipmaps = false;
+	const auto topHash = Writer::HashDumpTaskData(task, mapped.data());
+	mapped[task.textureLayouts.back().Offset] ^= 0xff;
+	Require(Writer::HashDumpTaskData(task, mapped.data()) == topHash &&
+		Writer::HashDumpTaskData(cube, mapped.data()) != fullHash, "only full captures include lower mip changes");
+	Writer::WriteMappedBindings(dir.c_str(), task, {}, mapped.data(), textViews);
+	verify(task, 1, 1, false);
+	Require(task.primaryFile != full, "top and full captures use distinct files");
+	cube.copyBytes = cube.textureLayouts.back().Offset;
+	const auto truncated = dir / L"truncated.dds";
+	Require(!Writer::WritePrimaryFile(truncated.c_str(), cube, mapped.data()) && !std::filesystem::exists(truncated),
+		"an incomplete last mip discards the partial DDS");
+	for (const auto &name : {full, cube.primaryFile, task.primaryFile})
+		std::filesystem::remove(dir / name);
+	std::filesystem::remove(dir);
+}
+
 void TestAsyncBarrierCollect(ID3D12Device *device)
 {
 	TestFrameAnalysisDumpHash();
+	TestFrameAnalysisDdsArray(device);
 	TestAnalysisResourceLifetime(device);
 	const auto a = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
 	const auto b = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);

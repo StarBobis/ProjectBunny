@@ -4,6 +4,7 @@
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
 #include <d3d11.h>
+#include "DirectXTex/DirectXTex.h"
 
 #pragma pack(push, 1)
 class DX12ResourceDumpDdsPixelFormat
@@ -409,16 +410,53 @@ public:
 		return true;
 	}
 
-	static DXGI_FORMAT ResolveTextureFormat(const DumpTask &task)
+	// Use the same DDS encoder as DX11 frame analysis. D3D12 footprints
+	// supply the mapped offsets and GPU pitches, while DDS stores packed rows.
+	static bool WriteAllSurfaces(FILE *file, const DumpTask &task, const void *mappedData, DXGI_FORMAT format)
 	{
-		UINT viewFormat = 0;
-		if (task.sourceKind == DumpTaskSource::Output &&
-				task.outputBinding.hasDescriptor &&
-				task.outputBinding.descriptor.viewFormat)
-			viewFormat = task.outputBinding.descriptor.viewFormat;
-		else if (task.binding.hasDescriptor && task.binding.descriptor.viewFormat)
-			viewFormat = task.binding.descriptor.viewFormat;
-		return viewFormat ? static_cast<DXGI_FORMAT>(viewFormat) : task.desc.Format;
+		using Naming = DX12ResourceDumpDedupedNamingUtils;
+		DirectX::TexMetadata metadata{};
+		metadata.width = static_cast<size_t>(task.desc.Width);
+		metadata.height = task.desc.Height;
+		metadata.depth = 1;
+		metadata.mipLevels = task.desc.MipLevels;
+		metadata.arraySize = task.desc.DepthOrArraySize;
+		metadata.format = format;
+		metadata.dimension = DirectX::TEX_DIMENSION_TEXTURE2D;
+		if (Naming::IsCube(task))
+			metadata.miscFlags = DirectX::TEX_MISC_TEXTURECUBE;
+		const size_t count = metadata.arraySize * metadata.mipLevels;
+		// Multi-plane copies require interleaving the planes for a DDS.
+		if (!count || task.textureLayouts.size() != count ||
+				task.textureRows.size() != count || task.textureRowSizes.size() != count)
+			return false;
+
+		uint8_t header[sizeof(DDS_MAGIC) + sizeof(DX12ResourceDumpDdsHeader) + sizeof(DX12ResourceDumpDdsHeaderDxt10)];
+		size_t headerSize = 0;
+		if (FAILED(DirectX::EncodeDDSHeader(metadata, DirectX::DDS_FLAGS_NONE, header, sizeof(header), headerSize)) ||
+				fwrite(header, 1, headerSize, file) != headerSize)
+			return false;
+		for (size_t index = 0; index < count; ++index) {
+			const size_t mip = index % metadata.mipLevels;
+			const size_t width = (std::max)(size_t{1}, metadata.width >> mip);
+			const size_t height = (std::max)(size_t{1}, metadata.height >> mip);
+			const auto &layout = task.textureLayouts[index];
+			size_t rowBytes = 0, imageBytes = 0;
+			if (FAILED(DirectX::ComputePitch(format, width, height, rowBytes, imageBytes)) || !rowBytes)
+				return false;
+			const size_t rows = imageBytes / rowBytes;
+			const UINT pitch = layout.Footprint.RowPitch;
+			if (!rows || rows != task.textureRows[index] || rowBytes > task.textureRowSizes[index] ||
+					rowBytes > pitch || layout.Offset > task.copyBytes ||
+					(rows - 1) * UINT64(pitch) + rowBytes > task.copyBytes - layout.Offset)
+				return false;
+			const auto *pixels = static_cast<const uint8_t *>(mappedData) + layout.Offset;
+			for (size_t row = 0; row < rows; ++row) {
+				if (fwrite(pixels + row * pitch, 1, rowBytes, file) != rowBytes)
+					return false;
+			}
+		}
+		return true;
 	}
 
 	static bool BuildHeader(
@@ -448,7 +486,7 @@ public:
 		*hasDx10Header = false;
 
 		header->size = sizeof(DX12ResourceDumpDdsHeader);
-		header->flags = DDS_HEADER_FLAGS_TEXTURE | DDS_HEADER_FLAGS_MIPMAP;
+		header->flags = DDS_HEADER_FLAGS_TEXTURE;
 		header->height = task.desc.Height;
 		header->width = static_cast<uint32_t>(task.desc.Width);
 		header->mipMapCount = 1;
@@ -493,7 +531,10 @@ public:
 		if (task.textureLayouts.empty() || task.textureRows.empty() || task.textureRowSizes.empty())
 			return false;
 
-		const DXGI_FORMAT format = ResolveTextureFormat(task);
+		using Naming = DX12ResourceDumpDedupedNamingUtils;
+		const DXGI_FORMAT format = Naming::TextureFormatForTask(task);
+		if (task.dumpMipmaps && Naming::HasMultipleSurfaces(task))
+			return WriteAllSurfaces(file, task, mappedData, format);
 		DX12ResourceDumpDdsHeader header;
 		DX12ResourceDumpDdsHeaderDxt10 dx10Header;
 		bool hasDx10Header = false;

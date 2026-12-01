@@ -532,7 +532,8 @@ int main()
 	textureDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 	textureDesc.Width = 16;
 	textureDesc.Height = 8;
-	textureDesc.DepthOrArraySize = textureDesc.MipLevels = 1;
+	textureDesc.DepthOrArraySize = 1;
+	textureDesc.MipLevels = analysisOptions ? 3 : 1;
 	textureDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	textureDesc.SampleDesc.Count = 1;
 	ComPtr<ID3D12Resource> texture;
@@ -540,7 +541,7 @@ int main()
 		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)), "texture");
 	device->CreateShaderResourceView(texture.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
 	auto depthDesc = textureDesc;
-	depthDesc.Width = depthDesc.Height = 1;
+	depthDesc.Width = depthDesc.Height = depthDesc.MipLevels = 1;
 	depthDesc.Format = DXGI_FORMAT_R32_FLOAT;
 	ComPtr<ID3D12Resource> depth;
 	Require(device->CreateCommittedResource(&textureHeap, D3D12_HEAP_FLAG_NONE, &depthDesc,
@@ -683,8 +684,9 @@ int main()
 			Require(wakeLateFence->Signal(frame), "release pending test wait");
 		}
 		const bool readDispatchPair = Requested(L"dispatch-cbv-restore") && DeleteFileW(L"dispatch-cbv-restore");
+		const UINT uploadBytes = analysisOptions ? 4096 : 2560;
 		auto upload = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
-			D3D12_RESOURCE_FLAG_NONE, 2560);
+			D3D12_RESOURCE_FLAG_NONE, uploadBytes);
 		if (wakeDescriptors) {
 			constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 			const auto src = wakeDescriptors->GetCPUDescriptorHandleForHeapStart();
@@ -703,7 +705,7 @@ int main()
 		}
 		auto source = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
 		const float triangle[]{-0.6f, -0.6f, 0, 1, 0, 0.6f, 0, 1, 0.6f, -0.6f, 0, 1};
-		const D3D12_RANGE noRead{0, 0}, written{0, 2560};
+		const D3D12_RANGE noRead{0, 0}, written{0, uploadBytes};
 		void *mapped = nullptr;
 		Require(upload->Map(0, &noRead, &mapped), "map upload");
 		memcpy(mapped, triangle, sizeof(triangle));
@@ -716,6 +718,10 @@ int main()
 				pixel[0] = pixel[1] = pixel[2] = static_cast<unsigned char>(255 - x * 16);
 				pixel[3] = 255;
 			}
+		if (analysisOptions) {
+			memset(static_cast<char *>(mapped) + 2560, 0x51, 1024);
+			memset(static_cast<char *>(mapped) + 3584, 0xa7, 512);
+		}
 		if (readDispatchPair && Requested(L"write-after-texture-copy"))
 			static_cast<unsigned char *>(mapped)[512 + 3 * 4] = 239;
 		upload->Unmap(0, &written);
@@ -768,6 +774,15 @@ int main()
 		texDst.pResource = texture.Get();
 		texDst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 		list->CopyTextureRegion(&texDst, 0, 0, 0, &texSrc, nullptr);
+		if (analysisOptions) {
+			texDst.SubresourceIndex = 1;
+			texSrc.PlacedFootprint = {2560, {textureDesc.Format, 8, 4, 1, 256}};
+			list->CopyTextureRegion(&texDst, 0, 0, 0, &texSrc, nullptr);
+			texDst.SubresourceIndex = 2;
+			texSrc.PlacedFootprint = {3584, {textureDesc.Format, 4, 2, 1, 256}};
+			list->CopyTextureRegion(&texDst, 0, 0, 0, &texSrc, nullptr);
+			texDst.SubresourceIndex = 0;
+		}
 		Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 		texSrc.PlacedFootprint = {0, {depthDesc.Format, 1, 1, 1, 256}};
 		texDst.pResource = depth.Get();

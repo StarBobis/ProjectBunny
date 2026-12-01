@@ -226,6 +226,19 @@ static bool FillDescriptorDumpTask(
 			task->skipNote = "format_info_exception";
 			return false;
 		}
+		if (task->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+			// Separate depth/stencil or video planes need format-specific packing.
+			// Keep the first-surface export until that format is supported.
+			if (task->dumpMipmaps && formatInfo.PlaneCount > 1 &&
+					DX12ResourceDumpDedupedNamingUtils::HasMultipleSurfaces(*task)) {
+				DX12FrameAnalysis::LogJsonFunc("TextureDumpTopSurface",
+					"\"reason\":\"separate_planes\",\"format\":%u,\"planes\":%u",
+					static_cast<UINT>(copyDesc.Format), formatInfo.PlaneCount);
+				task->dumpMipmaps = false;
+			}
+			if (!task->dumpMipmaps)
+				subresourceCount = 1;
+		}
 		task->textureLayouts.resize(subresourceCount);
 		task->textureRows.resize(subresourceCount);
 		task->textureRowSizes.resize(subresourceCount);

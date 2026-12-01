@@ -239,7 +239,8 @@ static uint32_t HashDumpTaskData(const DumpTask &task, const void *mappedData)
 
 	if (task.isTexture) {
 		const uint8_t *mapped = static_cast<const uint8_t*>(mappedData);
-		for (size_t subresource = 0; subresource < task.textureLayouts.size(); ++subresource) {
+		const size_t count = task.dumpMipmaps ? task.textureLayouts.size() : (std::min)(size_t{1}, task.textureLayouts.size());
+		for (size_t subresource = 0; subresource < count; ++subresource) {
 			const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &layout = task.textureLayouts[subresource];
 			hash = DX12ResourceDumpCore::HashBytes(hash, &layout.Footprint.RowPitch, sizeof(layout.Footprint.RowPitch));
 			hash = DX12ResourceDumpCore::HashBytes(hash, &task.textureRows[subresource], sizeof(task.textureRows[subresource]));
@@ -392,14 +393,24 @@ static void WriteMappedBindings(const wchar_t *dedupeDir, DumpTask &task,
 	UpdateTextureContentHashFromMappedData(&task, mapped);
 	const uint32_t fileHash = HashDumpTaskData(task, mapped);
 	wchar_t name[MAX_PATH];
-	DX12ResourceDumpDedupedNamingUtils::BuildDedupedFileName(
-		task, HuntHashForTask(task), fileHash, name, ARRAYSIZE(name));
+	using Naming = DX12ResourceDumpDedupedNamingUtils;
+	const uint32_t huntHash = HuntHashForTask(task);
+	Naming::BuildDedupedFileName(task, huntHash, fileHash, name, ARRAYSIZE(name));
 	const std::wstring directory = std::wstring(dedupeDir) + L"\\";
 	bool primaryReady = false;
 	WriteBindingFiles(directory, name, fileHash, task, mapped, textViews, primaryReady);
 	for (DumpTask *alias : aliases) {
 		alias->readbackOffset = task.readbackOffset;
-		WriteBindingFiles(directory, name, fileHash, *alias, mapped, textViews, primaryReady);
+		// Hunting can share one GPU readback across typed, array and cube views.
+		if (task.isTexture && (Naming::TextureFormatForTask(task) != Naming::TextureFormatForTask(*alias) ||
+				Naming::IsCube(task) != Naming::IsCube(*alias))) {
+			wchar_t aliasName[MAX_PATH];
+			Naming::BuildDedupedFileName(*alias, huntHash, fileHash, aliasName, ARRAYSIZE(aliasName));
+			bool aliasReady = false;
+			WriteBindingFiles(directory, aliasName, fileHash, *alias, mapped, textViews, aliasReady);
+		} else {
+			WriteBindingFiles(directory, name, fileHash, *alias, mapped, textViews, primaryReady);
+		}
 	}
 }
 

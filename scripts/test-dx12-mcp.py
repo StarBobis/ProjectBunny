@@ -304,9 +304,10 @@ def run_analysis_options(client, target, work):
     until(lambda: client.tool("command_lists", pid=pid), lambda page: any(
         row["name"].lower() == "commandlistanalysisready" for row in page["items"]))
 
-    def capture(rules, formats=None):
+    def capture(rules, formats=None, dump_mips=None, verify_mips=False):
         formats = formats or {}
-        cfg.write_text(base + rules, encoding="utf-8")
+        config = base if dump_mips is None else base.replace("[Hunting]", f"[Hunting]\ndump_mips={dump_mips}")
+        cfg.write_text(config + rules, encoding="utf-8")
         client.tool("reload", pid=pid)
         # Wait for the reload to take effect. Capture directory names have one-second resolution.
         time.sleep(1.1)
@@ -395,9 +396,25 @@ def run_analysis_options(client, target, work):
             pixels = 148 if data[84:88] == b"DX10" else 128
             require(struct.unpack_from("<f", data, pixels)[0] == 1 and
                     struct.unpack_from("<f", data, pixels + (32 * 64 + 32) * 4)[0] == (1 if readonly else 0), row)
+        if verify_mips:
+            top = b"".join(bytes([255 - x * 16] * 3 + [255]) for y in range(8) for x in range(16))
+            expected = top if dump_mips == 0 else top + bytes([0x51]) * 128 + bytes([0xa7]) * 32
+            files = set()
+            for row in rows:
+                if row.get("func") != "BindResource" or row.get("kind") != "SRV" or not (row.get("file") or "").endswith(".dds"):
+                    continue
+                data = manifest.artifact_file(root, row["file"]).read_bytes()
+                if struct.unpack_from("<II", data, 12) != (8, 16):
+                    continue
+                offset = 148 if data[84:88] == b"DX10" else 128
+                levels = struct.unpack_from("<I", data, 28)[0]
+                require(levels == (1 if dump_mips == 0 else 3) and data[offset:] == expected,
+                        (row["file"], levels, len(data) - offset, len(expected)))
+                files.add(row["file"])
+            require(len(files) == 1, ("missing or duplicate captured mip chain", files))
         return calls, compute, graphics, set(ia)
 
-    calls, default_compute, default_graphics, default_ia = capture("")
+    calls, default_compute, default_graphics, default_ia = capture("", verify_mips=True)
     require(default_compute == {"SRV", "UAV", "CBV"} and default_graphics == {"RTV", "DSV"}
             and default_ia == {"VB", "IB"}, (default_compute, default_graphics, default_ia))
     cs = int(calls["call.dispatch"]["cs"], 16)
@@ -428,10 +445,10 @@ def run_analysis_options(client, target, work):
     # The capture starts with defaults again. Outside F8 the same dispatch cannot install a persistent mask.
     inactive = shader + "if !frame_analysis\nanalyse_options=persist dump_depth\nendif\n"
     _, compute, graphics, ia = capture(inactive + graphics_shader + "post=CommandListOutputOnly\n"
-        "[CommandListOutputOnly]\nif index_count == 3\nanalyse_options=dump_rt\nendif\n")
+        "[CommandListOutputOnly]\nif index_count == 3\nanalyse_options=dump_rt\nendif\n", dump_mips=0, verify_mips=True)
     require(compute == default_compute and graphics == {"RTV"} and not ia, (compute, graphics, ia))
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_ib\npost=CommandListDepth\n"
-        "[CommandListDepth]\nanalyse_options=dump_depth\n", {"IB": "txt"})
+        "[CommandListDepth]\nanalyse_options=dump_depth\n", {"IB": "txt"}, verify_mips=True)
     require(compute == default_compute and graphics == {"DSV"} and ia == {"IB"}, (compute, graphics, ia))
     _, compute, graphics, ia = capture(shader + "analyse_options=invalid_only\n")
     require(not compute and graphics == default_graphics and ia == default_ia, (compute, graphics, ia))
@@ -457,7 +474,7 @@ def run_analysis_options(client, target, work):
     (work / "captured-graphics-texture").touch()
     stage_formats = " && ".join(f"{stage}-t3->format == DXGI_FORMAT_R8G8B8A8_UNORM"
                                 for stage in ("vs", "hs", "ds", "gs", "ps"))
-    dimensions = "vs-t3->width == 16 && hs-t3->height == 8 && ds-t3->array == 1 && gs-t3->mips == 1"
+    dimensions = "vs-t3->width == 16 && hs-t3->height == 8 && ds-t3->array == 1 && gs-t3->mips == 3"
     _, compute, graphics, ia = capture(graphics_shader + f"if {stage_formats} && {dimensions}\nanalyse_options=dump_depth\nendif\n")
     (work / "captured-graphics-texture").unlink()
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))

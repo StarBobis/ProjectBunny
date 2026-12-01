@@ -226,6 +226,7 @@ set_source_files_properties(ModRuntime/DX12DdsLayout.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/DirectXTK/Inc")
 
 target_link_libraries(DirectX12 PRIVATE
+    DirectXTex
     Nektra::NktHookLib
     pcre2-8-static
     crc32c

@@ -26,6 +26,21 @@ public:
 		return viewFormat ? static_cast<DXGI_FORMAT>(viewFormat) : task.desc.Format;
 	}
 
+	static bool HasMultipleSurfaces(const DumpTask &task)
+	{
+		return task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+			(task.desc.MipLevels > 1 || task.desc.DepthOrArraySize > 1);
+	}
+
+	static bool IsCube(const DumpTask &task)
+	{
+		const auto &descriptor = task.binding.descriptor;
+		return task.sourceKind != DumpTaskSource::Output && descriptor.hasSrvDesc &&
+			(descriptor.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE ||
+			 descriptor.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY) &&
+			task.desc.Width == task.desc.Height && task.desc.DepthOrArraySize % 6 == 0;
+	}
+
 	static const wchar_t *TextureFormatName(DXGI_FORMAT format)
 	{
 		switch (format) {
@@ -173,10 +188,12 @@ public:
 		if (task.isTexture) {
 			wchar_t formatName[96];
 			BuildTextureFormatName(TextureFormatForTask(task), formatName, ARRAYSIZE(formatName));
-			swprintf_s(fileName, fileNameCount, L"%08x_%08x-%s.%s",
+			const wchar_t *surfaces = !HasMultipleSurfaces(task) ? L"" :
+				!task.dumpMipmaps ? L"-top" : IsCube(task) ? L"-cube" : L"-full";
+			swprintf_s(fileName, fileNameCount, L"%08x_%08x-%s%s.%s",
 				static_cast<UINT>(huntHash),
 				static_cast<UINT>(fileHash),
-				formatName,
+				formatName, surfaces,
 				extension);
 			return;
 		}
