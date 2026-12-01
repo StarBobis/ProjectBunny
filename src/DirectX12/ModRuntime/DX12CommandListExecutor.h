@@ -422,9 +422,15 @@ public:
 	void AdoptDirectDescriptorPrefilterCache()
 	{
 		const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
-		if (!tlsDirectDescriptorPrefilterCache.MatchesInvocation(
+		if (tlsDirectDescriptorPrefilterCache.matchesByTarget.empty())
+			return;
+		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+		if (!runtime || !tlsDirectDescriptorPrefilterCache.MatchesInvocation(
 				reloadGeneration,
 				mCommandList,
+				runtime,
+				GetGraphicsSrvCacheKey(*runtime),
+				tlsDirectDescriptorPrefilterCache.targetPlanFingerprint,
 				mVm.call.VertexCount,
 				mVm.call.IndexCount,
 				mVm.call.InstanceCount,
@@ -1647,26 +1653,21 @@ public:
 				mCommandList ?
 					DX12CommandListRuntime::GetStatePtrFast(mCommandList) :
 					nullptr;
-			const UINT64 descriptorQuerySerial =
-				(runtimeState && runtimeState->graphicsDescriptorQuerySerial) ?
-					runtimeState->graphicsDescriptorQuerySerial : 1;
 			const auto snapshot = GetTextureOverrideRuntimeSnapshot();
 			const bool needHashes = snapshot && !snapshot->textureOverridesByHash.empty();
-			// Across executors only fully hashed bindings may enter the shared cache.
-			if (!needHashes || !mShaderResourceOverrideBindingsByTarget.empty() || !TryLoadResolvedGraphicsSrvBindings(
-					runtimeState,
-					descriptorQuerySerial,
-					&mResolvedGraphicsSrvBindings)) {
-				const std::vector<DX12CurrentShaderResourceBinding> *bindings =
-					GetGraphicsSrvBindings();
-				if (bindings) {
-					ResolveGraphicsSrvBindings(
-						needHashes, mCommandList,
-						mDevice,
-						*bindings,
-						&mResolvedGraphicsSrvBindings);
-					if (needHashes && mShaderResourceOverrideBindingsByTarget.empty())
-						StoreResolvedGraphicsSrvBindings(runtimeState, descriptorQuerySerial, mResolvedGraphicsSrvBindings);
+			// Logical replacements belong to this executor. Share only physical,
+			// fully hashed bindings while the heap contents and root bindings agree.
+			auto *cache = runtimeState && needHashes && mShaderResourceOverrideBindingsByTarget.empty() ?
+				&runtimeState->resolvedGraphicsSrvs : nullptr;
+			const auto before = cache ? GetGraphicsSrvCacheKey(*runtimeState) : DX12GraphicsSrvCacheKey{};
+			if (cache && cache->valid && cache->key == before) {
+				mResolvedGraphicsSrvBindings = cache->bindings;
+			} else if (const auto *bindings = GetGraphicsSrvBindings()) {
+				ResolveGraphicsSrvBindings(needHashes, mCommandList, mDevice, *bindings, &mResolvedGraphicsSrvBindings);
+				if (cache && GetGraphicsSrvCacheKey(*runtimeState) == before) {
+					cache->key = before;
+					cache->bindings = mResolvedGraphicsSrvBindings;
+					cache->valid = true;
 				}
 			}
 		}

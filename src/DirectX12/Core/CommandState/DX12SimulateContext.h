@@ -252,7 +252,7 @@ public:
 	bool compute = false;
 	bool usesRootRevisions = false;
 	UINT rangeType = UINT_MAX;
-	UINT64 bindingQuerySerial = 0;
+	UINT64 heapVersion = 0;
 	UINT64 descriptorQuerySerial = 0;
 	ID3D12DescriptorHeap *bindingsHeap = nullptr;
 	// Root-binding snapshot used for cache validation. Revisions/serial bump
@@ -283,14 +283,23 @@ public:
 	uint32_t descriptorHash = 0;
 };
 
+class DX12GraphicsSrvCacheKey
+{
+public:
+	ID3D12DescriptorHeap *heap = nullptr;
+	UINT64 heapVersion = 0;
+	UINT64 heapLifetimeSerial = 0;
+	UINT64 textureHashGeneration = 0;
+	UINT64 rootSerial = 0;
+
+	bool operator==(const DX12GraphicsSrvCacheKey &) const = default;
+};
+
 class DX12ResolvedGraphicsSrvRuntimeState
 {
 public:
 	bool valid = false;
-	bool usesRootRevisions = false;
-	UINT64 descriptorQuerySerial = 0;
-	std::vector<UINT> rootParameters;
-	std::vector<UINT64> rootRevisions;
+	DX12GraphicsSrvCacheKey key;
 	std::vector<DX12ResolvedGraphicsSrvBinding> bindings;
 };
 
@@ -326,10 +335,8 @@ public:
 
 	ID3D12DescriptorHeap *cbvSrvUavHeap = nullptr;
 	ID3D12DescriptorHeap *samplerHeap = nullptr;
-	// Cached CBV/SRV/UAV heap content version.  Re-read on every SetDescriptorHeaps
-	// instead of on every draw: DX12GetDescriptorHeapVersion takes the global
-	// descriptor lock plus a hash-map lookup, and draws outnumber heap changes by
-	// ~250x (988 vs 4 per frame in the target game).
+	// Heap version at SetDescriptorHeaps. Consumers of live descriptor contents
+	// use DX12GetDescriptorHeapVersion to observe later writes to the bound heap.
 	UINT64 cbvSrvUavHeapVersion = 0;
 	// Last raw SetDescriptorHeaps input. Lets CaptureDescriptorHeaps skip
 	// redundant GetDesc resolution when the game re-binds the identical heap
