@@ -18,6 +18,8 @@ add_library(DirectX12 SHARED
     Tracking/DX12CommandListHookState.h
     Tracking/DX12CommandQueueExecution.h
     Tracking/DX12DescriptorArena.h
+    Tracking/DX12SubmittedTextureLayouts.h
+    Tracking/DX12SubmittedTextureLayouts.cpp
     Tracking/DX12FrameAnalysisTracking.h
     Tracking/DX12DescriptorHeapShard.h
     Tracking/DX12DescriptorRecords.h
