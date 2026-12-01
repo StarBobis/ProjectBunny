@@ -574,7 +574,7 @@ enum class CommandListActionKind
 	SignalPreset,
 	HandlingAbort,
 	SetInputLayoutElement,
-	ResetCustomShaderLimit
+	ResetPerFrameLimit
 };
 
 inline bool IsIndirectGraphicsDraw(CommandListActionKind kind)
@@ -631,11 +631,11 @@ public:
 	}
 };
 
-// Copies of a shader configuration share one allowance, including across recording threads.
+// Copies of a named shader or resource configuration share one allowance, including across recording threads.
 // The frame is sampled under the same lock as the count so a delayed worker cannot rewind it.
-class CustomShaderFrameLimit {
+class CommandFrameLimit {
 public:
-	explicit CustomShaderFrameLimit(int maximum) : maximum(maximum) {}
+	explicit CommandFrameLimit(int maximum) : maximum(maximum) {}
 
 	bool Enter()
 	{
@@ -665,6 +665,19 @@ private:
 	std::mutex mutex;
 };
 
+inline std::shared_ptr<CommandFrameLimit> ReadFrameLimit(const IniSection &section, const wchar_t *key,
+	std::optional<unsigned> huntingMode, MigotoCommandVmUtils::GlobalVariables *declarations, std::vector<std::wstring> *warnings)
+{
+	const auto *entry = section.FindGlobalSetting(key);
+	if (!entry)
+		return {};
+	const auto value = MigotoCommandVmUtils::ReadStaticIniInteger(
+		IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)), entry->iniNamespace, huntingMode, declarations);
+	if (!value && warnings)
+		warnings->push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) + L" invalid " + key + L"=" + entry->value);
+	return value && *value ? std::make_shared<CommandFrameLimit>(*value) : nullptr;
+}
+
 inline bool IsCustomShaderName(const std::wstring &name)
 {
 	return MigotoIniCommandListUtils::StartsWithI(name, L"CustomShader") ||
@@ -674,7 +687,7 @@ inline bool IsCustomShaderName(const std::wstring &name)
 class CommandListConfig
 {
 public:
-	std::shared_ptr<CustomShaderFrameLimit> frameLimit;
+	std::shared_ptr<CommandFrameLimit> frameLimit;
 	std::wstring section;
 	std::wstring originalSection;
 	std::wstring sourcePath;
@@ -693,30 +706,80 @@ public:
 
 using CommandListMap = std::unordered_map<std::wstring, CommandListConfig>;
 
-// Null entries preserve namespace shadowing when a local shader has no limit.
-using CustomShaderFrameLimits = std::unordered_map<std::wstring, std::shared_ptr<CustomShaderFrameLimit>>;
+// Null entries preserve namespace shadowing when a local declaration has no limit.
+using NamedFrameLimits = std::unordered_map<std::wstring, std::shared_ptr<CommandFrameLimit>>;
 
-inline std::shared_ptr<const CustomShaderFrameLimits> CollectCustomShaderFrameLimits(const CommandListMap &lists)
+struct CommandFrameLimits {
+	NamedFrameLimits shaders;
+	NamedFrameLimits resources;
+};
+
+inline NamedFrameLimits ReadResourceFrameLimits(const IniDocument &ini, unsigned huntingMode,
+	MigotoCommandVmUtils::GlobalVariables &declarations, std::vector<std::wstring> &warnings)
 {
-	if (std::none_of(lists.begin(), lists.end(), [](const auto &item) { return bool(item.second.frameLimit); }))
+	NamedFrameLimits limits;
+	for (const auto &section : ini.Sections()) {
+		if (!MigotoIniCommandListUtils::StartsWithI(section.name, L"Resource"))
+			continue;
+		auto limit = ReadFrameLimit(section, L"max_copies_per_frame", huntingMode, &declarations, &warnings);
+		if (limit)
+			limits.emplace(IniDocumentText::ToLower(section.name), std::move(limit));
+	}
+	if (!limits.empty()) {
+		for (const auto &section : ini.Sections())
+			if (MigotoIniCommandListUtils::StartsWithI(section.name, L"Resource"))
+				limits.try_emplace(IniDocumentText::ToLower(section.name));
+	}
+	return limits;
+}
+
+inline std::shared_ptr<const CommandFrameLimits> CollectCommandFrameLimits(const CommandListMap &lists,
+	NamedFrameLimits resources = {})
+{
+	const bool shaders = std::any_of(lists.begin(), lists.end(), [](const auto &item) { return bool(item.second.frameLimit); });
+	if (!shaders && resources.empty())
 		return {};
-	auto result = std::make_shared<CustomShaderFrameLimits>();
-	for (const auto &[name, config] : lists)
-		if (IsCustomShaderName(name))
-			result->emplace(IniDocumentText::ToLower(name), config.frameLimit);
+	auto result = std::make_shared<CommandFrameLimits>();
+	result->resources = std::move(resources);
+	if (shaders)
+		for (const auto &[name, config] : lists)
+			if (IsCustomShaderName(name))
+				result->shaders.emplace(IniDocumentText::ToLower(name), config.frameLimit);
 	return result;
 }
 
-inline CustomShaderFrameLimit *FindCustomShaderFrameLimit(const CustomShaderFrameLimits *limits,
+inline CommandFrameLimit *FindCommandFrameLimit(const CommandFrameLimits *limits,
 	const std::wstring &name, const std::wstring *fallback = nullptr)
 {
 	if (!limits)
 		return nullptr;
-	auto found = limits->find(name);
-	if (found == limits->end() && fallback)
-		found = limits->find(*fallback);
-	return found == limits->end() ? nullptr : found->second.get();
+	const auto &names = name.starts_with(L"resource") ? limits->resources : limits->shaders;
+	auto found = names.find(name);
+	if (found == names.end() && fallback)
+		found = names.find(*fallback);
+	return found == names.end() ? nullptr : found->second.get();
 }
+
+// Distinguish quota rejection from a missing source: a rejected copy must preserve its destination.
+class ResourceCopyAdmission {
+public:
+	ResourceCopyAdmission(const CommandFrameLimits *limits, const std::wstring &destination)
+		: limit(limits && !limits->resources.empty() ?
+			FindCommandFrameLimit(limits, IniDocumentText::ToLower(destination)) : nullptr) {}
+
+	bool Enter()
+	{
+		sourceResolved = true;
+		return !limit || limit->Enter();
+	}
+
+	bool PreserveOnFailure() const { return limit && sourceResolved; }
+
+	CommandFrameLimit *const limit;
+
+private:
+	bool sourceResolved = false;
+};
 
 class MigotoCommandListParser
 {
@@ -1150,8 +1213,8 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	if (key == L"clear" || key == L"pre clear")
 		return ParseNamedUavClear(value, *action);
 	if (key == L"reset_per_frame_limits" || key == L"pre reset_per_frame_limits") {
-		action->kind = CommandListActionKind::ResetCustomShaderLimit;
-		return IsCustomShaderName(value);
+		action->kind = CommandListActionKind::ResetPerFrameLimit;
+		return IsCustomShaderName(value) || MigotoCommandListParserText::StartsWithI(value, L"Resource");
 	}
 	if (key.rfind(L"vb", 0) == 0 && key.find(L"->") != std::wstring::npos)
 		return ParseInputLayoutCommand(key, value, action);
@@ -1357,8 +1420,10 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	action->iniNamespace = iniNamespace;
 	if (action->kind == CommandListActionKind::Run)
 		action->commandList = MigotoCommandListParserText::ResolveCommandListReference(action->commandList, iniNamespace);
-	else if (action->kind == CommandListActionKind::ResetCustomShaderLimit) {
+	else if (action->kind == CommandListActionKind::ResetPerFrameLimit) {
 		action->commandList = IniDocumentText::ToLower(
+			MigotoCommandListParserText::StartsWithI(action->value, L"Resource") ?
+			MigotoCommandListParserText::ResolveResourceReference(action->value, iniNamespace) :
 			MigotoCommandListParserText::ResolveCommandListReference(action->value, iniNamespace));
 		action->value = IniDocumentText::ToLower(action->value);
 	}
@@ -1416,17 +1481,8 @@ inline void MigotoCommandListParser::ParseSections(const IniDocument &ini, Comma
 			continue;
 
 		CommandListConfig config;
-		if (IsCustomShaderName(section.name)) {
-			if (const auto *entry = section.FindGlobalSetting(L"max_executions_per_frame")) {
-				const auto value = MigotoCommandVmUtils::ReadStaticIniInteger(
-					IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)), entry->iniNamespace, huntingMode, declarations);
-				if (value && *value)
-					config.frameLimit = std::make_shared<CustomShaderFrameLimit>(*value);
-				else if (!value && warnings)
-					warnings->push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
-						L" invalid max_executions_per_frame=" + entry->value);
-			}
-		}
+		if (IsCustomShaderName(section.name))
+			config.frameLimit = ReadFrameLimit(section, L"max_executions_per_frame", huntingMode, declarations, warnings);
 		config.section = section.name;
 		config.originalSection = section.originalName.empty() ? section.name : section.originalName;
 		config.sourcePath = section.sourcePath;

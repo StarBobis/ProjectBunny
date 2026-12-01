@@ -949,7 +949,7 @@ bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const std::wstring &destination, const DX12ComputeBufferSnapshot &input, UINT64 inputOffset,
 	D3D12_RESOURCE_STATES inputState, ComputeBufferLayout layout, DX12CustomComputeSession &session,
-	bool publish = false)
+	bool publish = false, Bunny::ResourceCopyAdmission *admission = nullptr)
 {
 	if (!input.resource || !input.byteWidth)
 		return false;
@@ -958,6 +958,8 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 		input.byteWidth > sourceDesc.Width - inputOffset)
 		return false;
 
+	if (admission && !admission->Enter())
+		return false;
 	const auto key = SnapshotKey(destination);
 	layout = DeclaredLayout(destination, layout);
 	if (!layout.stride || input.byteWidth % layout.stride)
@@ -1132,7 +1134,7 @@ static bool ResolveComputeBufferSource(ID3D12Device *device, const std::wstring 
 }
 
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
-	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session)
+	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission)
 {
 	auto *list = FindBufferCopyList(commandList);
 	if (!device || !list || destination.empty() || source.empty())
@@ -1142,7 +1144,7 @@ bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 	if (!ResolveComputeBufferSource(device, name, RecordingSnapshots(list, false), session, input))
 		return false;
 	return RecordBufferSnapshot(device, list, destination, input.view, input.view.resourceOffset, input.state,
-		DeclaredLayout(source, {input.view.format, input.view.stride}), session);
+		DeclaredLayout(source, {input.view.format, input.view.stride}), session, false, admission);
 }
 
 static bool GetBufferCopyState(ID3D12GraphicsCommandList *list,
@@ -1173,7 +1175,7 @@ static bool GetBufferCopyState(ID3D12GraphicsCommandList *list,
 
 bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
-	DX12CustomComputeSession &session)
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission)
 {
 	auto *list = FindBufferCopyList(commandList);
 	if (!device || !list || destination.empty() || !view.BufferLocation || !view.SizeInBytes)
@@ -1186,15 +1188,17 @@ bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsComma
 	const DX12ComputeBufferSnapshot input{
 		source.resource, view.SizeInBytes, view.StrideInBytes, DXGI_FORMAT_UNKNOWN};
 	return RecordBufferSnapshot(device, list, destination, input, source.resourceOffset,
-		sourceState, {input.format, input.stride}, session);
+		sourceState, {input.format, input.stride}, session, false, admission);
 }
 
 bool DX12SampleCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
-	DX12CustomComputeSession &session)
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission)
 {
 	auto *list = FindBufferCopyList(commandList);
 	if (!device || !list || destination.empty() || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+		return false;
+	if (!view.BufferLocation || !view.SizeInBytes || (admission && !admission->Enter()))
 		return false;
 	const auto layout = DeclaredLayout(destination, {DXGI_FORMAT_UNKNOWN, view.StrideInBytes});
 	if (layout.stride != view.StrideInBytes || layout.format != DXGI_FORMAT_UNKNOWN)
@@ -1211,13 +1215,15 @@ bool DX12SampleCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCom
 
 bool DX12CopyCustomComputeNativePalette(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
-	DX12CustomComputeSession &session, bool recording)
+	DX12CustomComputeSession &session, bool recording, Bunny::ResourceCopyAdmission *admission)
 {
 	auto *list = FindBufferCopyList(commandList);
 	DX12NativeDrawPaletteUpload upload;
 	if (!list || destination.empty() || !DX12AcquireNativeDrawPalette(device, view, &upload))
 		return false;
 	const DX12ComputeBufferSnapshot input{upload.resource, upload.byteWidth, upload.stride, DXGI_FORMAT_UNKNOWN};
+	if (admission && !admission->Enter())
+		return false;
 	const auto layout = DeclaredLayout(destination, {input.format, input.stride});
 	if (!layout.stride || upload.byteWidth % layout.stride)
 		return false;
@@ -1245,7 +1251,7 @@ bool DX12CopyCustomComputeNativePalette(ID3D12Device *device, ID3D12GraphicsComm
 
 bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, Bunny::CommandListShaderStage stage, UINT slot,
-	DX12CustomComputeSession &session, bool recording)
+	DX12CustomComputeSession &session, bool recording, Bunny::ResourceCopyAdmission *admission)
 {
 	using Stage = Bunny::CommandListShaderStage;
 	auto *list = FindBufferCopyList(commandList);
@@ -1281,7 +1287,7 @@ bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCom
 		return false;
 	const DX12ComputeBufferSnapshot input{source.resource, size, 16, DXGI_FORMAT_R32G32B32A32_FLOAT};
 	return RecordBufferSnapshot(device, list, destination, input, source.resourceOffset,
-		sourceState, {input.format, input.stride}, session, recording);
+		sourceState, {input.format, input.stride}, session, recording, admission);
 }
 
 void DX12ForgetRecordingBufferSnapshot(ID3D12GraphicsCommandList *commandList,
@@ -1294,6 +1300,18 @@ void DX12ForgetRecordingBufferSnapshot(ID3D12GraphicsCommandList *commandList,
 		else
 			recording->buffers.erase(SnapshotKey(name));
 	}
+}
+
+bool DX12NamedBufferReferenceExists(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &name, const DX12CustomComputeSession *session)
+{
+	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	const auto key = SnapshotKey(name);
+	if (const auto *snapshot = FindBufferSnapshot(RecordingSnapshots(list, false), key, session))
+		return bool(snapshot->resource);
+	if (DX12FindWrittenComputeBuffer(session, name) || (session && session->writtenTextures.contains(key)))
+		return true;
+	return EnsureLoadedResourceForCommandList(device, name);
 }
 
 UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandList,

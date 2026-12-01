@@ -66,7 +66,7 @@ class DX12CommandExecutionRuntimeSnapshot
 
 public:
 	DX12DrawOverrideGateConfig drawOverrideGate;
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits;
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 	std::unordered_map<std::wstring, DX12NamedResourceExtentConfig> resourceExtents;
 	bool anyTextureOverridePreRuntimeEffect = false;
 	bool anyTextureOverridePostRuntimeEffect = false;

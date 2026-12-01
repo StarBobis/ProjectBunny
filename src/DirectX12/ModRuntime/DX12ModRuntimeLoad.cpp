@@ -1069,7 +1069,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::LocalVariableAssignment:
 		case Bunny::CommandListActionKind::SetShaderConstant:
 		case Bunny::CommandListActionKind::SetIndexBuffer:
-		case Bunny::CommandListActionKind::ResetCustomShaderLimit:
+		case Bunny::CommandListActionKind::ResetPerFrameLimit:
 		case Bunny::CommandListActionKind::SetInputLayoutElement:
 		case Bunny::CommandListActionKind::SetVertexBuffer:
 		case Bunny::CommandListActionKind::SetShaderResource:
@@ -1174,7 +1174,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::LocalVariableAssignment:
 	case Bunny::CommandListActionKind::SetShaderConstant:
 	case Bunny::CommandListActionKind::SetIndexBuffer:
-	case Bunny::CommandListActionKind::ResetCustomShaderLimit:
+	case Bunny::CommandListActionKind::ResetPerFrameLimit:
 	case Bunny::CommandListActionKind::SetInputLayoutElement:
 	case Bunny::CommandListActionKind::SetVertexBuffer:
 	case Bunny::CommandListActionKind::SetShaderResource:
@@ -1499,7 +1499,9 @@ bool DX12ModRuntimeLoad(
 		});
 	});
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
+	Bunny::NamedFrameLimits resourceLimits;
 	auto parseShaderSections = [&](Vm::GlobalVariables &declarations) {
+		resourceLimits = Bunny::ReadResourceFrameLimits(iniLoad.document, huntingMode, declarations, iniLoad.warnings);
 		Bunny::ReadPresetSettings(presets, iniLoad.document, iniLoad.warnings, huntingMode, declarations);
 		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings, &declarations);
 		const Bunny::ShaderFilterParseContext context{huntingMode, &declarations};
@@ -1529,7 +1531,7 @@ bool DX12ModRuntimeLoad(
 			*hasErrors = true;
 		return false;
 	}
-	const auto frameLimits = Bunny::CollectCustomShaderFrameLimits(commandLists);
+	const auto frameLimits = Bunny::CollectCommandFrameLimits(commandLists, std::move(resourceLimits));
 	std::wstring settingsNotice;
 	if (settings.removed)
 		settingsNotice = L"Cleared " + std::to_wstring(settings.removed) + L" unknown user settings.";

@@ -3,7 +3,7 @@
 struct DX12PresentProgram {
 	Bunny::CpuCommandLists lists;
 	DX12CustomShaderElementMap elements;
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits;
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 	bool firstSample = true;
 };
 
@@ -60,7 +60,7 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 	case Kind::SignalPreset:
 	case Kind::ControlFlow:
 	case Kind::HandlingAbort:
-	case Kind::ResetCustomShaderLimit:
+	case Kind::ResetPerFrameLimit:
 	case Kind::VariableAssignment:
 	case Kind::LocalVariableAssignment:
 	case Kind::SetShaderConstant:
@@ -122,7 +122,7 @@ void BindPresentSlot(std::vector<std::pair<UINT, T>> &slots, UINT slot, T value)
 } // namespace
 
 std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini, const DX12CustomShaderElementMap &elements,
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits)
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits)
 {
 	auto lists = Bunny::CompileCpuCommandLists(ini, {L"Present"}, true);
 	const auto root = lists.find(L"present");
@@ -214,7 +214,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		if (!Bunny::IsCpuCustomShader(action.commandList))
 			return Bunny::RunNamedCpuChild{}(action, childPost, run, vm);
 		const auto name = Bunny::IniDocumentText::ToLower(action.commandList);
-		if (auto *limit = Bunny::FindCustomShaderFrameLimit(program.frameLimits.get(), name); limit && !limit->Enter())
+		if (auto *limit = Bunny::FindCommandFrameLimit(program.frameLimits.get(), name); limit && !limit->Enter())
 			return true;
 		const auto found = program.elements.find(name);
 		const auto parent = std::exchange(shader, found == program.elements.end() ? nullptr : &found->second);
@@ -244,7 +244,8 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		} else if (action.kind == Kind::SetIndexBuffer) {
 			call.indexResource = ResolvePresentBinding(action.resource);
 		} else if (action.kind == Kind::ResourceAssignment) {
-			DX12CommandListExecutor::AssignNamedReference(action, getDevice());
+			Bunny::ResourceCopyAdmission admission(program.frameLimits.get(), action.resource);
+			DX12CommandListExecutor::AssignNamedReference(action, getDevice(), nullptr, nullptr, generation, &admission);
 		} else if (IsPresentDraw(action.kind) && shader) {
 			DX12ModIaReplacement::DrawCall draw;
 			std::wstring argumentBuffer;

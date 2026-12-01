@@ -1612,7 +1612,8 @@ DX12IaHashState EmptyIaHashState()
 
 // A named texture reference keeps the current view even if the source name is rebound.
 bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device,
-	ID3D12GraphicsCommandList *list, DX12CustomComputeSession *session, std::optional<UINT64> generation)
+	ID3D12GraphicsCommandList *list, DX12CustomComputeSession *session, std::optional<UINT64> generation,
+	Bunny::ResourceCopyAdmission *admission)
 {
 	const auto reference = action.preparedResourceReference ? action.preparedResourceReference :
 		Bunny::MigotoCommandListParserText::PrepareNamedReference(action.resource, action.value, action.iniNamespace);
@@ -1629,16 +1630,32 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 	if (result != DX12NamedTextureResult::OtherResource) {
 		if (!clear && !view && reference->unlessNull)
 			return true;
+		if (view && view->resource && admission && !admission->Enter())
+			return true;
 		if (!DX12DrawTextureCaptureUtils::Save(action.resource, view, current))
 			return true;
 	} else {
-		if (reference->unlessNull) {
-			const bool recorded = (list && DX12CustomComputeBufferSnapshotSize(list, name, session)) ||
-				(session && session->writtenTextures.contains(Bunny::IniDocumentText::ToLower(name)));
-			if (!recorded && !EnsureLoadedResourceForCommandList(device, name))
+		// Unlimited aliases retain their lazy binding. A limited destination must distinguish
+		// a real buffer from an empty source before it claims an assignment.
+		const bool limited = admission && admission->limit;
+		const bool exists = limited ? DX12NamedBufferReferenceExists(device, list, name, session) :
+			!reference->unlessNull || (list && DX12CustomComputeBufferSnapshotSize(list, name, session)) ||
+			(session && session->writtenTextures.contains(Bunny::IniDocumentText::ToLower(name))) ||
+			EnsureLoadedResourceForCommandList(device, name);
+		if (!exists) {
+			if (reference->unlessNull || !DX12DrawTextureCaptureUtils::Save(action.resource, {}, current))
 				return true;
+		} else {
+			if (limited && !admission->Enter())
+				return true;
+			AcquireSRWLockShared(&gModLock);
+			if (current != gReloadGeneration) {
+				ReleaseSRWLockShared(&gModLock);
+				return true;
+			}
+			gResourceAliases.AddNormalized(reference->normalizedName, reference->target);
+			ReleaseSRWLockShared(&gModLock);
 		}
-		gResourceAliases.AddNormalized(reference->normalizedName, reference->target);
 	}
 	if (session)
 		session->snapshots.erase(reference->normalizedName);

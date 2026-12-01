@@ -76,16 +76,16 @@ const DX12IaBufferHash *FindIaVertexSlot(
 
 inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 	const Bunny::CommandListAction &action, bool includePost,
-	const Bunny::CustomShaderFrameLimits *frameLimits = nullptr)
+	const Bunny::CommandFrameLimits *frameLimits = nullptr)
 {
 	switch (action.kind) {
 	case Bunny::CommandListActionKind::SignalPreset:
 		if (vm.Active() && action.presetCommand)
 			action.presetCommand->Run();
 		return true;
-	case Bunny::CommandListActionKind::ResetCustomShaderLimit:
+	case Bunny::CommandListActionKind::ResetPerFrameLimit:
 		if (vm.Active()) {
-			if (auto *limit = Bunny::FindCustomShaderFrameLimit(frameLimits, action.commandList, &action.value))
+			if (auto *limit = Bunny::FindCommandFrameLimit(frameLimits, action.commandList, &action.value))
 				limit->Reset();
 		}
 		return true;
@@ -1915,7 +1915,7 @@ public:
 		return false;
 	}
 
-	bool TryAssignTexture(const Bunny::CommandListAction &action)
+	bool TryAssignTexture(const Bunny::CommandListAction &action, Bunny::ResourceCopyAdmission &admission)
 	{
 		const auto source = DX12GraphicsTextureSource::Parse(action.value);
 		if (!source)
@@ -1932,6 +1932,8 @@ public:
 			return true;
 		}
 		if ((!view || !view->resource) && source->unlessNull)
+			return true;
+		if (view && view->resource && !admission.Enter())
 			return true;
 		if (source->copy && view && view->resource) {
 			view = DX12DrawTextureCaptureUtils::Copy(mDevice, mCommandList, *view, mReloadGeneration);
@@ -1951,7 +1953,7 @@ public:
 
 	static bool AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device = nullptr,
 		ID3D12GraphicsCommandList *list = nullptr, DX12CustomComputeSession *session = nullptr,
-		std::optional<UINT64> generation = {});
+		std::optional<UINT64> generation = {}, Bunny::ResourceCopyAdmission *admission = nullptr);
 
 	void ApplyUavClear(const Bunny::CommandListAction &action, UINT64 generation)
 	{
@@ -1966,12 +1968,19 @@ public:
 
 	void ApplyResourceAssignment(const Bunny::CommandListAction &action)
 	{
+		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+		ApplyResourceAssignment(action, snapshot ? snapshot->frameLimits.get() : nullptr);
+	}
+
+	void ApplyResourceAssignment(const Bunny::CommandListAction &action, const Bunny::CommandFrameLimits *limits)
+	{
 		if (action.kind != Bunny::CommandListActionKind::ResourceAssignment || action.value.empty())
 			return;
 		DX12_PROF_STAGE_SCOPE(DrawModResourceAssignment);
 		observedDynamicCommandState = true;
-		if (!mExecuteCommands || AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(), mReloadGeneration) ||
-			TryAssignTexture(action))
+		Bunny::ResourceCopyAdmission admission(limits, action.resource);
+		if (!mExecuteCommands || AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, &admission) ||
+			TryAssignTexture(action, admission))
 			return;
 		const auto value = Bunny::IniDocumentText::Trim(action.value);
 		if (MigotoIniCommandListUtils::StartsWithI(value, L"sample ")) {
@@ -1985,10 +1994,10 @@ public:
 				mComputeSession = std::make_unique<DX12CustomComputeSession>();
 			const auto name = Bunny::IniDocumentText::Trim(action.resource);
 			if (runtime->ia.hasVertexBuffer[target.slot] && DX12SampleCustomComputeVertexBuffer(
-				mDevice, mCommandList, name, runtime->ia.vertexBuffers[target.slot], *mComputeSession)) {
+				mDevice, mCommandList, name, runtime->ia.vertexBuffers[target.slot], *mComputeSession, &admission)) {
 				observedDynamicCommandState = true;
 				mChanged = true;
-			} else {
+			} else if (!admission.PreserveOnFailure()) {
 				mComputeSession->snapshots.insert_or_assign(Bunny::IniDocumentText::ToLower(name), DX12ComputeBufferSnapshot{});
 				DX12_PROF_COUNT("Rm.DirectDrawVertexStreamRejected");
 			}
@@ -2034,21 +2043,30 @@ public:
 					}
 					if (view)
 						copied = palette ? DX12CopyCustomComputeNativePalette(
-							mDevice, mCommandList, name, *view, *mComputeSession, recording) :
-							DX12CopyCustomComputeVertexBuffer(mDevice, mCommandList, name, *view, *mComputeSession);
+							mDevice, mCommandList, name, *view, *mComputeSession, recording, &admission) :
+							DX12CopyCustomComputeVertexBuffer(mDevice, mCommandList, name, *view, *mComputeSession, &admission);
 				} else if (copyConstant) {
 					copied = DX12CopyCustomComputeConstantBuffer(
-						mDevice, mCommandList, name, target.stage, target.slot, *mComputeSession, recording);
+						mDevice, mCommandList, name, target.stage, target.slot, *mComputeSession, recording, &admission);
 				} else {
 					source = Bunny::MigotoCommandListParserText::ResolveResourceReference(source, action.iniNamespace);
-					copied = DX12CopyCustomComputeBuffer(mDevice, mCommandList, name, source, *mComputeSession);
+					copied = DX12CopyCustomComputeBuffer(mDevice, mCommandList, name, source, *mComputeSession, &admission);
 				}
 				if (copied) {
 					observedDynamicCommandState = true;
 					mChanged = true;
 					return;
 				}
+				if (admission.PreserveOnFailure())
+					return;
 				if (!keepOnFailure) {
+					if (admission.limit && copyNamed) {
+						const auto terminal = gResourceAliases.Resolve(source);
+						if (DX12NamedBufferReferenceExists(mDevice, mCommandList, terminal, mComputeSession.get()) ||
+							!DX12DrawTextureCaptureUtils::Save(name, {}, mReloadGeneration))
+							return;
+						DX12ForgetRecordingBufferSnapshot(mCommandList, name);
+					}
 					mComputeSession->snapshots.insert_or_assign(Bunny::IniDocumentText::ToLower(name),
 						DX12ComputeBufferSnapshot{});
 					if (recording)
@@ -2390,7 +2408,7 @@ public:
 				ApplyUavClear(action, mReloadGeneration);
 			return true;
 		}
-		if (action.kind == Bunny::CommandListActionKind::ResetCustomShaderLimit) {
+		if (action.kind == Bunny::CommandListActionKind::ResetPerFrameLimit) {
 			observedDynamicCommandState = true;
 			const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
 			if (mExecuteCommands && snapshot)

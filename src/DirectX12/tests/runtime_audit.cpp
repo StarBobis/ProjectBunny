@@ -3144,17 +3144,23 @@ void TestCustomShaderLimitConfiguration()
 {
 	Bunny::IniDocument ini;
 	Require(ini.Parse(L"[CustomShaderA]\nmax_executions_per_frame=2\n"
+		L"[ResourceA]\nmax_copies_per_frame=1\n[ResourceB]\nmax_copies_per_frame=1\n"
 		L"[CustomShaderB]\nmax_executions_per_frame=1\n[CustomShaderInvalid]\nmax_executions_per_frame=bogus\n") &&
 		ini.AppendParse(L"[CustomShaderA]\nmax_executions_per_frame=0\n"
-			L"[CommandListReset]\nreset_per_frame_limits=cUsToMsHaDeRa\nreset_per_frame_limits=customshaderB\n",
+			L"[ResourceA]\nmax_copies_per_frame=0\n[CommandListReset]\nreset_per_frame_limits=rEsOuRcEa\nreset_per_frame_limits=resourceb\n"
+			L"reset_per_frame_limits=cUsToMsHaDeRa\nreset_per_frame_limits=customshaderB\n",
 			L"mod.ini", L"", L"mod"), "parse root and namespaced shader limits");
 	Bunny::CommandListMap lists;
 	std::vector<std::wstring> warnings;
 	Bunny::MigotoCommandListParser::ParseSections(ini, &lists, {}, &warnings);
-	const auto limits = Bunny::CollectCustomShaderFrameLimits(lists);
-	auto *a = Bunny::FindCustomShaderFrameLimit(limits.get(), L"customshadera");
-	auto *b = Bunny::FindCustomShaderFrameLimit(limits.get(), L"customshaderb");
-	Require(a && b && warnings.size() == 1 && !Bunny::FindCustomShaderFrameLimit(limits.get(), L"customshaderinvalid"),
+	MigotoCommandVmUtils::GlobalVariables declarations;
+	const auto limits = Bunny::CollectCommandFrameLimits(lists, Bunny::ReadResourceFrameLimits(ini, 0, declarations, warnings));
+	auto *firstResource = Bunny::FindCommandFrameLimit(limits.get(), L"resourcea");
+	auto *secondResource = Bunny::FindCommandFrameLimit(limits.get(), L"resourceb");
+	Require(firstResource && firstResource->Enter() && secondResource && secondResource->Enter(), "parse independent resource limits");
+	auto *a = Bunny::FindCommandFrameLimit(limits.get(), L"customshadera");
+	auto *b = Bunny::FindCommandFrameLimit(limits.get(), L"customshaderb");
+	Require(a && b && warnings.size() == 1 && !Bunny::FindCommandFrameLimit(limits.get(), L"customshaderinvalid"),
 		"invalid limits use the unlimited default and report a warning");
 	std::atomic<unsigned> admitted = 0;
 	{
@@ -3167,7 +3173,75 @@ void TestCustomShaderLimitConfiguration()
 	MigotoCommandVmUtils::State vm;
 	for (const auto &action : resets)
 		ApplyDx12CommandVmAction(vm, action, false, limits.get());
+	Require(!firstResource->Enter() && secondResource->Enter(), "resource reset respects local shadowing and global fallback");
 	Require(!a->Enter() && b->Enter(), "an unlimited local shader shadows its global namesake and missing local targets fall back");
+}
+
+template<class Load>
+void TestNamedResourceFrameLimits(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain, const Load &load)
+{
+	const std::string fixture =
+		"global $budget=2\nglobal $step=0\n[ResourceDest]\nmax_copies_per_frame=$budget\n"
+		"[ResourceFailed]\nstride=8\nmax_copies_per_frame=1\n[ResourceEmpty]\n[ResourceA]\ntype=Buffer\nformat=R32_UINT\ndata=07000000\n"
+		"[ResourceB]\ntype=Buffer\nformat=R32_UINT\ndata=09000000\n"
+		"[Present]\nif $step==1\nResourceDest=ref ResourceA\nResourceDest=ref ResourceA\nResourceDest=ref ResourceB\n"
+		"else if $step==2\nResourceDest=ref ResourceEmpty unless_null\nelse if $step==3\nResourceDest=null unless_null\n"
+		"else if $step==4\nreset_per_frame_limits=ResourceDest\nResourceDest=ref ResourceEmpty unless_null\nResourceDest=ref ResourceEmpty\nResourceDest=ref ResourceB\n"
+		"else if $step==5\nResourceDest=ref ResourceA\nendif\n"
+		"[CommandListCopyTwice]\nResourceDest=copy ResourceA\nResourceDest=copy ResourceB\n"
+		"ResourceFailed=null\nResourceFailed=copy ResourceA\nResourceFailed=ref ResourceB\n";
+	load(fixture);
+	DX12PresentCall present;
+	const auto run = [&](unsigned step) {
+		MigotoCommandVmUtils::SetGlobal(L"$step", step);
+		DX12ModRunPresentPhase(chain, present, false);
+		return gResourceAliases.Resolve(L"ResourceDest");
+	};
+	Require(run(1) == L"ResourceA", "a repeated nonnull reference consumes another assignment");
+	Require(run(2) == L"ResourceA", "an empty source with unless_null preserves an exhausted destination");
+	Require(run(3) == L"null", "literal null clears an exhausted destination even with unless_null");
+	Require(run(4) == L"ResourceB", "reset opens the destination and an empty runtime source clears without charging it");
+	ComPtr<ID3D12Device> wrapped = device;
+	void *pointer = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "wrap named copy test device");
+	wrapped.Attach(static_cast<ID3D12Device *>(pointer));
+	List commands(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commands.list.Get()));
+	auto ia = EmptyIaHashState();
+	DX12ModIaReplacement replacement;
+	DX12CommandListExecutor executor(device, native, ia, {}, &replacement);
+	executor.RunCommandListLinks(Bunny::CommandListLinks{{}, {L"CommandListCopyTwice"}, {}}, true);
+	Require(bool(executor.mComputeSession), "record named buffer copies");
+	Require(gResourceAliases.Resolve(L"ResourceFailed") == L"null",
+		"a nonnull copy consumes its allowance before incompatible destination stride fails");
+	const auto &copies = executor.mComputeSession->snapshots;
+	const auto first = copies.find(L"resourcedest");
+	Require(first != copies.end() && first->second.resource && first->second.byteWidth == sizeof(UINT),
+		"an exhausted copy preserves the preceding snapshot");
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK);
+	auto *source = DX12WrapperRuntimeUtils::UnwrapResource(first->second.resource.Get());
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Transition = {source, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	native->ResourceBarrier(1, &barrier);
+	native->CopyBufferRegion(readback.Get(), 0, source, first->second.resourceOffset, sizeof(UINT));
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	native->ResourceBarrier(1, &barrier);
+	Check(commands.list->Close());
+	ID3D12CommandList *batch[]{native};
+	queue->ExecuteCommandLists(1, batch);
+	Drain(device, queue);
+	const D3D12_RANGE bytes{0, sizeof(UINT)}, noWrite{};
+	void *mapped = nullptr;
+	Check(readback->Map(0, &bytes, &mapped));
+	const auto value = *static_cast<const UINT *>(mapped);
+	readback->Unmap(0, &noWrite);
+	Require(value == 7, "Present reference and GPU copies share one destination allowance");
+	MigotoCommandVmUtils::SetGlobal(L"$step", 0);
+	Check(chain->Present(0, 0));
+	Require(run(5) == L"ResourceA", "native Present renews the destination allowance");
+	load(fixture);
+	Require(run(1) == L"ResourceA", "reload creates a fresh resource allowance in the same frame");
 }
 
 void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary)
@@ -3204,6 +3278,7 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 			"pre and post observe opposite sides of native Present");
 	}
 
+	TestNamedResourceFrameLimits(device, queue, chain, load);
 	load("global $present_gate=0\n[Rendering]\ndraw_has_override_slots=ps-t3\n"
 		"[TextureOverrideGate]\nmatch_width=1\n[Present]\n$present_gate=draw_has_override\n");
 	Check(chain->Present(0, 0));
