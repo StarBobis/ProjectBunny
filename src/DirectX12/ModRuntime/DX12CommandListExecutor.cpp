@@ -1275,6 +1275,26 @@ void ApplyIaResourceBarriers(
 }
 
 
+const std::vector<DX12ResolvedGraphicsSrvBinding> *DX12CommandListExecutor::ResolveTargetBindings(
+	const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target,
+	const DX12TextureOverrideTargetCacheKey &key, std::vector<DX12ResolvedGraphicsSrvBinding> &scratch)
+{
+	const auto overridden = mShaderResourceOverrideBindingsByTarget.find(key);
+	if (overridden != mShaderResourceOverrideBindingsByTarget.end())
+		return &overridden->second.bindings;
+	if (target.kind == Bunny::CommandListTargetKind::ShaderResource &&
+		(target.stage == Bunny::CommandListShaderStage::Pixel || target.stage == Bunny::CommandListShaderStage::Vertex))
+		return GetResolvedGraphicsSrvBindingsForTarget(target);
+
+	std::vector<DX12CurrentShaderResourceBinding> bindings;
+	if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList,
+			target.stage == Bunny::CommandListShaderStage::Compute, DescriptorRangeTypeForTarget(target.kind),
+			target.slot, 0, &bindings) || bindings.empty())
+		return nullptr;
+	ResolveGraphicsSrvBindings(!snapshot.textureOverridesByHash.empty(), mCommandList, mDevice, bindings, &scratch);
+	return &scratch;
+}
+
 bool DX12CommandListExecutor::ReadDrawHasOverride()
 {
 	observedDynamicCommandState = true;
@@ -1296,12 +1316,10 @@ bool DX12CommandListExecutor::SlotHasDrawOverride(const DX12CommandExecutionRunt
 	const auto &call = mVm.call;
 	if (target.kind == Bunny::CommandListTargetKind::ShaderResource) {
 		const DX12TextureOverrideTargetCacheKey key{static_cast<UINT>(target.kind), static_cast<UINT>(target.stage), target.slot};
-		const auto override = mShaderResourceOverrideBindingsByTarget.find(key);
-		if (override != mShaderResourceOverrideBindingsByTarget.end())
-			return FindDescriptorTextureOverridesFromResolvedBindings(&snapshot, target, override->second.bindings,
-				call.VertexCount, call.IndexCount, call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance, nullptr);
-		return FindDescriptorTextureOverrides(mCommandList, target, call.VertexCount, call.IndexCount, call.InstanceCount,
-			call.FirstVertex, call.FirstIndex, call.FirstInstance, nullptr);
+		std::vector<DX12ResolvedGraphicsSrvBinding> scratch;
+		const auto *bindings = ResolveTargetBindings(snapshot, target, key, scratch);
+		return bindings && FindDescriptorTextureOverridesFromResolvedBindings(&snapshot, target, *bindings,
+			call.VertexCount, call.IndexCount, call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance, nullptr);
 	}
 
 	// The gate checks the bound resource even if its matching override has no IA action.

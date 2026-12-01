@@ -109,4 +109,4 @@ endif
 
 可检查 `ib`、`vb0`–`vb31` 和 PS、VS、CS 的 `t0`–`t127`，区间包含两端。各项以空白分隔。设置缺失、为空或含有无效项时，表达式返回 1，命令列表继续执行原有检查。一次绘制中的后续读取和 post 使用第一次读取的结果，下一次绘制重新检查。`[Constants]`、独立 Present 及计算派发中的值为 1。
 
-命中结果取决于是否有候选，`filter_index = 0` 的段也可以命中。启用 `[Rendering] track_region_hashes = true` 时，只要存在纹理覆盖，所选槽上已绑定的 VB 或 IB 就会使条件成立，后续 `checktextureoverride` 再判断具体区域。
+命中结果取决于是否有候选，`filter_index = 0` 的段也可以命中。启用 `[Rendering] track_region_hashes = true` 时，只要存在纹理覆盖，所选槽上已绑定的 VB 或 IB 就会使条件成立，后续 `checktextureoverride` 仍按 DX12 的资源与绘制条件决定是否执行覆盖。

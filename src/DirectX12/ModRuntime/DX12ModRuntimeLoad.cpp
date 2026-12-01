@@ -1342,7 +1342,10 @@ static bool ReferencesDrawOverrideOperand(const Bunny::IniDocument &ini)
 {
 	constexpr std::wstring_view name = L"draw_has_override";
 	for (const auto &section : ini.Sections()) {
-		if (!_wcsicmp(section.name.c_str(), L"Rendering"))
+		using Text = MigotoIniCommandListUtils;
+		if (!Text::IsExplicitCommandListSection(section.name) && !Text::StartsWithI(section.name, L"TextureOverride") &&
+			!Text::StartsWithI(section.name, L"ShaderOverride") && !(Text::StartsWithI(section.name, L"ShaderRegex") &&
+			Bunny::MigotoShaderRegexParserText::IsShaderRegexMainSection(section.name)))
 			continue;
 		for (const auto &entry : section.entries) {
 			const auto line = Bunny::IniDocumentText::ToLower(entry.rawLine);

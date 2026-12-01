@@ -55,8 +55,9 @@ void TestDrawOverrideGate(ID3D12Device *wrappedDevice, ID3D12PipelineState *pipe
 		}
 		DX12WrapperRuntimeUtils::DrawInstanced(native, state, 3, instances, 0, 0, callbacks.drawInstanced,
 			DX12HotPathState::SourceState::Capture().BuildHookWorkFlags());
-		const bool correct = value(L"$gate_pre") == expected && value(L"$gate_post") == expected &&
-			value(L"$gate_visits") == visits + expected;
+		const double expectedValue = expected ? 1.0 : 0.0;
+		const bool correct = value(L"$gate_pre") == expectedValue && value(L"$gate_post") == expectedValue &&
+			value(L"$gate_visits") == visits + expectedValue;
 		if (!correct)
 			fprintf(stderr, "draw gate %u: expected %d, pre %.0f, post %.0f, visits %.0f -> %.0f\n",
 				drawNumber, expected, value(L"$gate_pre"), value(L"$gate_post"), visits, value(L"$gate_visits"));
@@ -84,8 +85,10 @@ void TestDrawOverrideGate(ID3D12Device *wrappedDevice, ID3D12PipelineState *pipe
 	draw(2, false);
 	load("vs-t3 ps-t[4:6]", 0x01234567);
 	draw(2, false);
-	load("CS-t3 PS-t[2:4]", 0x01234567);
+	load("CS-t3 PS-t[2:4]", 0x01234567, false, "match_instance_count=2\nfilter_index=0\n$gate_candidate=1");
 	draw(2, true);
+	Require(MigotoCommandVmUtils::LookupVariable({}, L"$gate_candidate") == 0,
+		"a zero filter index is still a candidate and the query never runs its commands");
 	draw(3, false);
 	load("cs-t3", 0x01234567);
 	draw(2, false);
@@ -106,7 +109,16 @@ void TestDrawOverrideGate(ID3D12Device *wrappedDevice, ID3D12PipelineState *pipe
 	load("ps-t3", 0, false, "match_instance_count=2", "match_width=1\nmatch_height=1");
 	draw(2, true);
 	draw(1, false);
-	load("ps-t3", 0, false, "match_instance_count=2", "match_width=2");
+	{
+		const DX12IaHashState ia{};
+		DX12ModIaReplacement replacement;
+		const auto call = DX12IaDrawInvocation::ForDrawInstanced(3, 2, 0, 0);
+		DX12CommandListExecutor old(wrappedDevice, native, ia, call.Parameters(), &replacement);
+		const auto retained = old.GetTextureOverrideRuntimeSnapshot();
+		load("ps-t3", 0, false, "match_instance_count=2", "match_width=2");
+		Require(retained && retained != SnapshotCommandExecutionRuntimeShared() && old.ReadDrawHasOverride(),
+			"an in-flight executor uses the same pre-reload slots and width rule on first evaluation");
+	}
 	draw(2, false);
 	load("ps-t3", 0);
 	draw(2, false);
@@ -114,8 +126,22 @@ void TestDrawOverrideGate(ID3D12Device *wrappedDevice, ID3D12PipelineState *pipe
 	Require(!MigotoCommandVmUtils::ValidKeyCondition(L"draw_has_override", {}, window),
 		"draw gate is only valid within command lists");
 	auto dispatch = MigotoCommandVmUtils::State{};
-	dispatch.call.type = DrawCall::Dispatch;
+	dispatch.call.type = DrawCall::DispatchIndirect;
+	dispatch.drawHasOverride = [](void *) { return false; };
 	Require(MigotoCommandVmUtils::LookupVariable(dispatch.Context(), L"draw_has_override") == 1,
-		"ordinary dispatch does not run a graphics check");
+		"indirect dispatch does not run a graphics check");
+	// Declaring slots alone does not turn on resident IA / descriptor tracking.
+	{
+		std::ofstream ini(path);
+		ini << "[Rendering]\ndraw_has_override_slots=ib vb[0:31] ps-t3 cs-t3\n"
+			"[Constants]\nglobal $draw_has_override=1\n[ResourceUnused]\nfilename=assets/draw_has_override.dds\n"
+			"[TextureOverrideUnused]\nhash=01234567\n"
+			"[ShaderOverrideGate]\nhash=" << std::hex << psHash << "\n$unused=$draw_has_override\n";
+	}
+	Require(DX12ModRuntimeLoad(path.c_str()), "load unused draw gate slots");
+	std::filesystem::remove(path);
+	DX12ModRefreshRuntimeStateAfterReload();
+	Require(!(DX12ModGetHotPathFlags() & (DX12_MOD_HOT_IA_RESIDENT_STATE | DX12_MOD_HOT_SHADER_DESCRIPTOR_TRACK |
+		DX12_MOD_HOT_DISPATCH_BINDINGS)), "unused draw gate slots do not request binding tracking");
 	Check(commands.list->Close());
 }
