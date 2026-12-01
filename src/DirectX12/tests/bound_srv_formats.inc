@@ -19,6 +19,8 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	reload("ds-t3->width", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
 	reload("cs-t3->mips", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
 	reload("ds-t3->unknown", 0);
+	reload("ds-t3->stride", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
+	reload("cs-cb13->stride", 0);
 	for (const auto *getter : {"vs-t3->format", "HS-T3->format", "ds-t3->format", "gs-t3->format"})
 		reload(getter, DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
 	reload("ps-t3->format", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
@@ -148,6 +150,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	check(L"ps-t3->format", -2);
 	check(L"cs-t3->array", -2);
 	check(L"ps-t3->size", -2);
+	check(L"ps-t3->stride", -2);
 	image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
 	image.DepthOrArraySize = 4;
 	image.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -160,6 +163,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	check(L"cs-t3->mips", 3);
 	check(L"ps-t3->array", -4);
 	check(L"ps-t3->size", -3);
+	check(L"ps-t3->stride", -3);
 	typedTexture.Reset();
 	check(L"cs-t3->mips", -2);
 	check(L"cs-t3->format", -2);
@@ -174,6 +178,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	check(L"ps-t3->width", -4);
 	check(L"ps-t3->size", 256);
 	check(L"cs-t3->size", 256);
+	check(L"ps-t3->stride", -1);
 	check(L"cs-t3->mips", -4);
 	view.Format = DXGI_FORMAT_R32_TYPELESS;
 	view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
@@ -184,13 +189,18 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	view.Buffer.StructureByteStride = 4;
 	wrapped->CreateShaderResourceView(buffer.Get(), &view, second);
 	check(L"ps-t3->format", -1);
+	check(L"ps-t3->stride", 4);
 	check(L"cs-t127->format", -2);
 	list->SetComputeRootShaderResourceView(1, buffer->GetGPUVirtualAddress() + 32);
 	check(L"cs-t127->format", -1);
 	check(L"cs-t127->height", -4);
 	check(L"cs-t127->size", 256);
+	check(L"cs-t127->stride", -1);
+	check(L"vs-cb0->stride", 16);
+	check(L"CS-CB13->stride", 16);
 	const auto samples = GetExpressionRandomSampleCount();
 	check(L"ps-t128->format + random(1)", 0);
+	check(L"ps-cb14->stride + random(1)", 0);
 	Require(GetExpressionRandomSampleCount() == samples, "invalid register rejected before sampling");
 	MigotoCommandVmUtils::ExpressionContext setting;
 	setting.iniEvaluation = MigotoCommandVmUtils::IniEvaluation::Setting;

@@ -19,6 +19,13 @@
 #include <string>
 #include <unordered_map>
 
+struct DX12BufferProperties
+{
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	UINT64 byteWidth = 0;
+	UINT stride = 0;
+};
+
 class DX12LoadedResource
 {
 public:

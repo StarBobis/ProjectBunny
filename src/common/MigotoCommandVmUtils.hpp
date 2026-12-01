@@ -533,6 +533,7 @@ public:
 			if (member == L"mips") return Property::MipLevels;
 			if (member == L"format") return Property::Format;
 			if (member == L"size") return Property::ByteSize;
+			if (member == L"stride") return Property::Stride;
 			return {};
 		}
 
@@ -562,6 +563,13 @@ public:
 						const auto property = ParseResourceProperty(member);
 						if (name.size() > 4 && name[2] == L'-') {
 							uint32_t slot;
+							if (!_wcsnicmp(name.c_str() + 3, L"cb", 2)) {
+								if (property != migoto::ResourceProperty::Stride || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 5, &slot) || slot >= 14) {
+									ok = false;
+									return 0;
+								}
+								return ResourcePropertyResult::ConstantBufferStride;
+							}
 							if (!property || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 4, &slot) || slot >= 128) {
 								ok = false;
 								return 0;
@@ -754,13 +762,18 @@ public:
 			}
 			while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 				++pos;
-			// Consume the stage separator only for an actual register member, so subtraction still parses normally.
-			if (pos == start + 2 && pos + 2 < text->size() && (*text)[pos] == L'-' && towlower((*text)[pos + 1]) == L't' &&
+			// Consume the stage separator only for a register followed by member access.
+			if (pos == start + 2 && pos + 2 < text->size() && (*text)[pos] == L'-' &&
 				towlower((*text)[start + 1]) == L's' && Bunny::ShaderStageFromInitial(towlower((*text)[start])) != SrvStage::Unknown) {
-				size_t end = pos + 2;
+				size_t digits = pos + 1;
+				if (towlower((*text)[digits]) == L't')
+					++digits;
+				else if (!_wcsnicmp(text->c_str() + digits, L"cb", 2))
+					digits += 2;
+				size_t end = digits;
 				while (end < text->size() && (*text)[end] >= L'0' && (*text)[end] <= L'9')
 					++end;
-				if (end > pos + 2 && text->compare(end, 2, L"->") == 0)
+				if (digits > pos + 1 && end > digits && text->compare(end, 2, L"->") == 0)
 					pos = end;
 			}
 			// DX11 permits UTF and hyphens in resource section names. Consume

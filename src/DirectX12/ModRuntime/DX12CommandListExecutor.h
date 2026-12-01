@@ -1938,6 +1938,8 @@ public:
 			const auto &descriptor = assigned->second.bindings.front().binding.descriptor;
 			if (property == migoto::ResourceProperty::ByteSize)
 				return ResourcePropertyResult::BufferSize(descriptor.resourceDesc.Width);
+			if (property == migoto::ResourceProperty::Stride)
+				return descriptor.structureByteStride ? static_cast<float>(descriptor.structureByteStride) : ResourcePropertyResult::UNKNOWN;
 			if (property != migoto::ResourceProperty::Format)
 				return ResourcePropertyResult::NOT_A_TEXTURE;
 			const auto format = descriptor.viewFormat;

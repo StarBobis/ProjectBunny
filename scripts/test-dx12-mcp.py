@@ -510,6 +510,10 @@ def run_analysis_options(client, target, work):
         "if ps-t3->size == 256 && ResourceMeasure->size == 4 && null->size == -2\n"
         "analyse_options=dump_depth\nendif\n[ResourceMeasure]\ntype=Buffer\nformat=R32_UINT\ndata=01000000\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    _, compute, graphics, ia = capture(graphics_shader +
+        "if ps-t3->stride == -1 && hs-cb13->stride == 16 && ResourceStride->stride == 4\n"
+        "analyse_options=dump_depth\nendif\n[ResourceStride]\ntype=Buffer\nstride=4\nformat=R32G32_UINT\n")
+    require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     (work / "captured-graphics-buffer").unlink()
     (work / "captured-root-buffer").touch()
     _, compute, graphics, ia = capture(graphics_shader + "checktextureoverride=ps-t4\n" +
@@ -533,7 +537,7 @@ def run_analysis_options(client, target, work):
     (work / "analysis-mixed-depth").touch()
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
-    print("PASS DX12 analysis options in twenty-four WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
+    print("PASS DX12 analysis options in twenty-five WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
 
 
 def run(client, target, work):

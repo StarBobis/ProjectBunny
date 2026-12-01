@@ -2083,7 +2083,8 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	for (const auto &[name, config] : resources)
 		snapshot->resourceProperties.emplace(Bunny::IniDocumentText::ToLower(name),
 			DX12NamedResourcePropertyConfig{name, config.textureWidth, config.textureHeight,
-				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels, ParseDx12ResourceFormat(config.format)});
+				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels,
+				config.hasStride ? config.stride : UINT32_MAX, ParseDx12ResourceFormat(config.format)});
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =
@@ -2336,10 +2337,10 @@ void BuildLoadedBufferResource(
 
 bool StoreLoadedResourceResultLocked(
 	const std::wstring &name, UINT64 generation, DX12LoadedResource *loadedResource,
-	ID3D12Resource **discardResource, DXGI_FORMAT *format, UINT64 *byteWidth);
+	ID3D12Resource **discardResource, DX12BufferProperties *properties);
 
 
-bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DXGI_FORMAT *format = nullptr, UINT64 *byteWidth = nullptr);
+bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DX12BufferProperties *properties = nullptr);
 
 
 DX12LoadedResource *EnsureLoadedResourceForPreSkin(

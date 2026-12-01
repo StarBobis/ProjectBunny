@@ -99,6 +99,14 @@ static void test_parser()
     require(custom.GetResourceSize(nullptr) == 256, "actual custom size getter");
     resource.override_stride = 32;
     require(custom.GetResourceStride(nullptr) == 32, "actual custom stride getter");
+    const auto original_format = resource.override_format;
+    resource.override_stride = 0;
+    resource.override_format = DXGI_FORMAT_R32G32_UINT;
+    require(custom.GetResourceStride(nullptr) == 0, "explicit zero stride takes precedence over typed format");
+    resource.override_stride = -1;
+    require(custom.GetResourceStride(nullptr) == 8, "typed format supplies the undeclared stride");
+    resource.override_stride = 32;
+    resource.override_format = original_format;
     ResourceCopyTarget missing;
     require(!missing.ParseTarget(L"resourcemissing", true, &ini_namespace, nullptr), "missing custom rejected");
 
@@ -328,7 +336,7 @@ static void test_input_layout(CommandListState& state)
     bytecode->Release();
 }
 
-static void test_shader_resource_buffer_size(CommandListState &state)
+static void test_shader_resource_buffer_properties(CommandListState &state)
 {
     D3D11_BUFFER_DESC desc{};
     desc.ByteWidth = 256;
@@ -347,10 +355,22 @@ static void test_shader_resource_buffer_size(CommandListState &state)
     target.shader_type = L'p';
     target.slot = 3;
     state.mOrigContext1->PSSetShaderResources(3, 1, &srv);
-    require(target.GetResourceSize(&state) == 256, "SRV size describes the full buffer");
+    require(target.GetResourceSize(&state) == 256 && target.GetResourceStride(&state) == -1,
+        "typed SRV reports allocation size and an unknown structure stride");
     ID3D11ShaderResourceView *empty = nullptr;
     state.mOrigContext1->PSSetShaderResources(3, 1, &empty);
     require(target.GetResourceSize(&state) == -2, "unbound SRV reports a missing resource");
+    srv->Release();
+    buffer->Release();
+    desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    desc.StructureByteStride = 16;
+    require(SUCCEEDED(state.mOrigDevice1->CreateBuffer(&desc, nullptr, &buffer)), "create structured buffer");
+    view.Format = DXGI_FORMAT_UNKNOWN;
+    require(SUCCEEDED(state.mOrigDevice1->CreateShaderResourceView(buffer, &view, &srv)), "create structured SRV");
+    state.mOrigContext1->PSSetShaderResources(3, 1, &srv);
+    require(target.GetResourceStride(&state) == 16, "structured SRV reads the native buffer stride");
+    state.mOrigContext1->PSSetShaderResources(3, 1, &empty);
+    require(target.GetResourceStride(&state) == -2, "unbound structured SRV reports a missing resource");
     srv->Release();
     buffer->Release();
 }
@@ -373,7 +393,7 @@ static void test_constant_buffer_windows()
         "query D3D11.1 context");
     auto hash_context = std::make_unique<HackerContext>(state.mOrigDevice1, state.mOrigContext1);
     state.mHackerContext = hash_context.get();
-    test_shader_resource_buffer_size(state);
+    test_shader_resource_buffer_properties(state);
     test_input_layout(state);
     test_input_layout_followups(state.mOrigDevice1, state.mOrigContext1);
     test_spatial_hash(state);
@@ -462,6 +482,7 @@ static void test_constant_buffer_windows()
         target.type = ResourceCopyTargetType::CONSTANT_BUFFER;
         target.shader_type = shader;
         target.slot = 0;
+        require(target.GetResourceStride(&state) == 16, "unbound constant buffer also has a fixed stride");
         target.SetResource(&state, buffer, nullptr, 16, 256, DXGI_FORMAT_UNKNOWN, 512);
         UINT offset = 0, size = 0;
         ID3D11View* view = nullptr;

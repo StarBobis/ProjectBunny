@@ -1603,7 +1603,17 @@ static float ResourceFormatResult(DXGI_FORMAT format)
 		? ResourcePropertyResult::UNKNOWN : static_cast<float>(format);
 }
 
-float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto::ResourceProperty property)
+static float BufferViewProperty(const DX12BufferProperties &buffer, migoto::ResourceProperty property)
+{
+	switch (property) {
+	case migoto::ResourceProperty::ByteSize: return ResourcePropertyResult::BufferSize(buffer.byteWidth);
+	case migoto::ResourceProperty::Stride: return buffer.stride ? static_cast<float>(buffer.stride) : ResourcePropertyResult::UNKNOWN;
+	case migoto::ResourceProperty::Format: return ResourceFormatResult(buffer.format);
+	default: return ResourcePropertyResult::NOT_A_TEXTURE;
+	}
+}
+
+float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto::ResourceProperty property, UINT structureStride)
 {
 	if (!resource)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
@@ -1611,9 +1621,8 @@ float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto:
 	if (property == migoto::ResourceProperty::Format && viewFormat != DXGI_FORMAT_UNKNOWN)
 		return ResourceFormatResult(viewFormat);
 	const auto desc = resource->GetDesc();
-	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && property != migoto::ResourceProperty::Format)
-		return property == migoto::ResourceProperty::ByteSize ?
-			ResourcePropertyResult::BufferSize(desc.Width) : ResourcePropertyResult::NOT_A_TEXTURE;
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		return BufferViewProperty({viewFormat, desc.Width, structureStride}, property);
 	switch (property) {
 	case migoto::ResourceProperty::Width: return static_cast<float>(desc.Width);
 	case migoto::ResourceProperty::Height: return static_cast<float>(desc.Height);
@@ -1622,22 +1631,10 @@ float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto:
 			? ResourcePropertyResult::NOT_A_TEXTURE : static_cast<float>(desc.DepthOrArraySize);
 	case migoto::ResourceProperty::MipLevels: return static_cast<float>(desc.MipLevels);
 	case migoto::ResourceProperty::Format: return ResourceFormatResult(desc.Format);
-	case migoto::ResourceProperty::ByteSize: return ResourcePropertyResult::NOT_A_BUFFER;
+	case migoto::ResourceProperty::ByteSize:
+	case migoto::ResourceProperty::Stride: return ResourcePropertyResult::NOT_A_BUFFER;
 	}
 	return ResourcePropertyResult::UNKNOWN;
-}
-
-struct BufferPropertySource
-{
-	DXGI_FORMAT format;
-	UINT64 byteWidth;
-};
-
-static float BufferViewProperty(BufferPropertySource buffer, migoto::ResourceProperty property)
-{
-	if (property == migoto::ResourceProperty::ByteSize)
-		return ResourcePropertyResult::BufferSize(buffer.byteWidth);
-	return property == migoto::ResourceProperty::Format ? ResourceFormatResult(buffer.format) : ResourcePropertyResult::NOT_A_TEXTURE;
 }
 
 static float GpuAddressSrvProperty(D3D12_GPU_VIRTUAL_ADDRESS address, migoto::ResourceProperty property)
@@ -1654,7 +1651,7 @@ static float GpuAddressSrvProperty(D3D12_GPU_VIRTUAL_ADDRESS address, migoto::Re
 }
 
 static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot,
-	migoto::ResourceProperty property, std::optional<BufferPropertySource> assignedBuffer)
+	migoto::ResourceProperty property, std::optional<DX12BufferProperties> assignedBuffer)
 {
 	const bool compute = stage == Bunny::CommandListShaderStage::Compute;
 	const auto [visibility, denied] = DX12ShaderStageAccess(stage);
@@ -1689,16 +1686,18 @@ static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandL
 			} else {
 				resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.viewResourceGeneration));
 			}
-			if (assignedBuffer && record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+			const bool bufferView = record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && !record.staticReplacement;
+			const UINT structureStride = bufferView ? record.srv.Buffer.StructureByteStride : 0;
+			if (assignedBuffer && bufferView) {
 				// The caller keeps its buffer SRV layout, including raw views and typed null templates.
 				const DXGI_FORMAT replacement = record.srv.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW
 					? DXGI_FORMAT_R32_TYPELESS : assignedBuffer->format;
-				if (replacement == format)
-					result = BufferViewProperty({replacement, assignedBuffer->byteWidth}, property);
+				if (replacement == format && (!structureStride || structureStride == assignedBuffer->stride))
+					result = BufferViewProperty({replacement, assignedBuffer->byteWidth, structureStride}, property);
 				else if (resource)
-					result = DX12ViewProperty(resource.Get(), format, property);
+					result = DX12ViewProperty(resource.Get(), format, property, structureStride);
 			} else if (resource)
-				result = DX12ViewProperty(resource.Get(), format, property);
+				result = DX12ViewProperty(resource.Get(), format, property, structureStride);
 			else if (record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
 				record.srv.RaytracingAccelerationStructure.Location)
 				result = GpuAddressSrvProperty(record.srv.RaytracingAccelerationStructure.Location, property);
@@ -1724,7 +1723,7 @@ float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommand
 	const auto key = SnapshotKey(reference.name);
 	const auto *copies = RecordingSnapshots(list, false);
 	const auto *buffer = FindBufferSnapshot(copies, key, session);
-	BufferPropertySource source{DXGI_FORMAT_UNKNOWN, 0};
+	DX12BufferProperties source;
 	if (session && !buffer) {
 		const auto texture = session->writtenTextures.find(key);
 		if (texture != session->writtenTextures.end())
@@ -1736,11 +1735,13 @@ float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommand
 	if (buffer) {
 		if (!buffer->resource)
 			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		source = {buffer->format, buffer->byteWidth};
-	} else if (!EnsureLoadedResourceForCommandList(device, reference.name, &source.format, &source.byteWidth)) {
+		source = {buffer->format, buffer->byteWidth, buffer->stride};
+	} else if (!EnsureLoadedResourceForCommandList(device, reference.name, &source)) {
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	}
-	source.format = DeclaredLayout(reference.view, {source.format, 0}).format;
+	const auto layout = DeclaredLayout(reference.view, {source.format, source.stride ? source.stride : 4});
+	source.format = layout.format;
+	source.stride = layout.format == DXGI_FORMAT_UNKNOWN ? layout.stride : 0;
 	return callerSlot == UINT_MAX ? BufferViewProperty(source, property) :
 		CurrentSrvProperty(list, Bunny::CommandListShaderStage::Compute, callerSlot, property, source);
 }
@@ -1749,7 +1750,7 @@ static float ReadBufferProperty(const DX12ComputeBufferSnapshot &buffer, migoto:
 {
 	if (!buffer.resource)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	return BufferViewProperty({buffer.format, buffer.byteWidth}, property);
+	return BufferViewProperty({buffer.format, buffer.byteWidth, buffer.stride}, property);
 }
 
 std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
@@ -1793,9 +1794,11 @@ std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12G
 	const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(device, nullptr, nullptr, resource, view);
 	if (result == DX12NamedTextureResult::Resolved && view)
 		return DX12ViewProperty(view->resource.Get(), view->desc.Format, property);
-	BufferPropertySource source{DXGI_FORMAT_UNKNOWN, 0};
-	if (result != DX12NamedTextureResult::OtherResource || !EnsureLoadedResourceForCommandList(device, resource, &source.format, &source.byteWidth))
+	DX12BufferProperties source;
+	if (result != DX12NamedTextureResult::OtherResource || !EnsureLoadedResourceForCommandList(device, resource, &source))
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	if (property == migoto::ResourceProperty::Stride && !source.stride && source.format != DXGI_FORMAT_UNKNOWN)
+		source.stride = migoto::DxgiFormatSize(source.format);
 	return BufferViewProperty(source, property);
 }
 

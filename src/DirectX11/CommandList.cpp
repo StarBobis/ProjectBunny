@@ -11776,12 +11776,9 @@ float ResourceCopyTarget::GetResourceStride(CommandListState* state)
 		case ResourceCopyTargetType::CUSTOM_RESOURCE:
 		{
 			if (auto custom_resource = GetCustomResource(state)) {
-				if (custom_resource->override_stride != -1)
-					return (float)custom_resource->override_stride;
-
-				if (custom_resource->override_format != (DXGI_FORMAT)-1 &&
-					custom_resource->override_format != DXGI_FORMAT_UNKNOWN)
-					return (float)dxgi_format_size(custom_resource->override_format);
+				const auto stride = ResourcePropertyResult::DeclaredStride(custom_resource->override_stride, custom_resource->override_format);
+				if (stride != UINT32_MAX)
+					return static_cast<float>(static_cast<int32_t>(stride));
 			} else {
 				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 			}
@@ -11790,7 +11787,7 @@ float ResourceCopyTarget::GetResourceStride(CommandListState* state)
 		case ResourceCopyTargetType::CONSTANT_BUFFER:
 		{
 			// Constant Buffers have fixed stride of 16 bytes (4 x 32-bit values).
-			return 16.0f;
+			return ResourcePropertyResult::ConstantBufferStride;
 		}
 	}
 

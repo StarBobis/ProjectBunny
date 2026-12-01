@@ -1,12 +1,22 @@
 #pragma once
 
 #include <cstdint>
+#include "DxgiFormatSize.h"
 
 namespace ResourcePropertyResult {
 	constexpr float UNKNOWN             = -1.0f;
 	constexpr float RESOURCE_NOT_FOUND  = -2.0f;
 	constexpr float NOT_A_BUFFER        = -3.0f;
 	constexpr float NOT_A_TEXTURE       = -4.0f;
+
+	constexpr unsigned ConstantBufferStride = 16;
+
+	constexpr std::uint32_t DeclaredStride(std::uint32_t stride, DXGI_FORMAT format)
+	{
+		if (stride != UINT32_MAX || format == DXGI_FORMAT_UNKNOWN || format == DXGI_FORMAT_FORCE_UINT)
+			return stride;
+		return migoto::DxgiFormatSize(format);
+	}
 
 	constexpr float BufferSize(std::uint64_t bytes)
 	{
@@ -15,5 +25,5 @@ namespace ResourcePropertyResult {
 }
 
 namespace migoto {
-enum class ResourceProperty { Width, Height, ArraySize, MipLevels, Format, ByteSize };
+enum class ResourceProperty { Width, Height, ArraySize, MipLevels, Format, ByteSize, Stride };
 }

@@ -42,12 +42,14 @@ public:
 struct DX12NamedResourcePropertyConfig {
 	std::wstring name;
 	uint32_t width, height, arraySize, mipLevels;
+	uint32_t stride;
 	DXGI_FORMAT format;
 
 	uint32_t DeclaredProperty(migoto::ResourceProperty property) const
 	{
 		switch (property) {
 		case migoto::ResourceProperty::ByteSize: return UINT32_MAX;
+		case migoto::ResourceProperty::Stride: return ResourcePropertyResult::DeclaredStride(stride, format);
 		case migoto::ResourceProperty::Width: return width;
 		case migoto::ResourceProperty::Height: return height;
 		case migoto::ResourceProperty::ArraySize: return arraySize;
