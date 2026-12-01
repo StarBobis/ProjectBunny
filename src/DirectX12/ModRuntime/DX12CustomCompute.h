@@ -107,7 +107,7 @@ UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandLis
 DX12RecordingComputeBuffer *DX12FindWrittenComputeBuffer(
 	const DX12CustomComputeSession *session, const std::wstring &name);
 std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12Device *device,
-	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session, const std::wstring &source, UINT byteOffset);
+	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session, const std::wstring &source, UINT byteOffset, bool indexed);
 
 class DX12RecordingComputeResources;
 void DX12FinishRecordingComputeResources(ID3D12GraphicsCommandList *list, DX12RecordingComputeResources &recording);

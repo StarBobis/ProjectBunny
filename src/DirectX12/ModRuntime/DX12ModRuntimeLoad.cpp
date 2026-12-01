@@ -940,16 +940,16 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 
 
-bool AutomaticDrawsNeedIaState(const Bunny::CommandListMap &lists,
+bool DrawCommandsNeedIaState(const Bunny::CommandListMap &lists,
 	const Bunny::ShaderOverrideMap &shaders, const Bunny::TextureOverrideMap &textures,
 	const Bunny::ShaderRegexMap &regexes)
 {
-	// Inspect reachable source actions at reload. An unsupported compiled plan may
-	// still execute an automatic draw through the VM when its condition is true.
+	// An interpreted draw can need the live IA view even if its compiled plan
+	// is unsupported. Inspect only actions reachable from a configured entry point.
 	std::vector<std::wstring> pending{L"Present"};
 	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions) {
 		for (const auto &action : actions) {
-			if (Bunny::IsAutomaticDraw(action.kind))
+			if (Bunny::IsAutomaticDraw(action.kind) || action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect)
 				return true;
 			if (action.kind == Bunny::CommandListActionKind::Run)
 				pending.push_back(action.commandList);
@@ -1019,6 +1019,7 @@ bool CommandListActionHasRuntimeEffect(
 	case Bunny::CommandListActionKind::DrawIndexedAuto:
 	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 	case Bunny::CommandListActionKind::DrawFromCaller:
+	case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 	case Bunny::CommandListActionKind::Dispatch:
@@ -1085,6 +1086,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::DrawIndexedAuto:
 		case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 		case Bunny::CommandListActionKind::DrawFromCaller:
+		case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
 		case Bunny::CommandListActionKind::DrawInstancedIndirect:
 		case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 			if (executeDrawActions)
@@ -1185,6 +1187,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::DrawIndexedAuto:
 	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 	case Bunny::CommandListActionKind::DrawFromCaller:
+	case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 	case Bunny::CommandListActionKind::Dispatch:
@@ -1683,7 +1686,7 @@ bool DX12ModRuntimeLoad(
 		nativePaletteTracking ||
 		hasShaderIaTextureOverrideTriggers ||
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
-		AutomaticDrawsNeedIaState(commandLists, shaderOverrides, textureOverrides, shaderRegexes);
+		DrawCommandsNeedIaState(commandLists, shaderOverrides, textureOverrides, shaderRegexes);
 	commandExecutionRuntimeSnapshot = BuildDx12CommandExecutionRuntimeSnapshot(
 		commandLists,
 		commandListRuntimeEffect,
