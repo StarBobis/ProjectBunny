@@ -23,6 +23,7 @@ namespace migoto { struct UavClearValues; }
 
 struct DX12TextureView;
 class DX12CustomComputeSession;
+namespace DX12IndirectCommand { struct Draw; }
 
 // Keep the requested buffer layout and the resolved name. Texture SRVs also
 // own their selected physical view until their descriptor has been recorded.
@@ -53,6 +54,7 @@ struct DX12RecordingComputeBuffer
 {
 	DX12ComputeBufferSnapshot view;
 	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+	bool unconditionalWrite = false;
 };
 
 struct DX12RecordingComputeTexture;
@@ -118,5 +120,8 @@ std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12G
 	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceProperty property);
 DX12RecordingComputeBuffer *DX12FindWrittenComputeBuffer(
 	const DX12CustomComputeSession *session, const std::wstring &name);
+std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session, const std::wstring &source, UINT byteOffset);
+
 class DX12RecordingComputeResources;
 void DX12FinishRecordingComputeResources(ID3D12GraphicsCommandList *list, DX12RecordingComputeResources &recording);

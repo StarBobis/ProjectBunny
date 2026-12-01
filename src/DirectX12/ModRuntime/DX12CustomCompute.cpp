@@ -1,5 +1,6 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12CustomCompute.h"
+#include "Runtime/DX12IndirectCommand.h"
 #include "DX12ComputeDescriptorTables.h"
 #include "IniStoreIndex.h"
 #include "DX12DispatchConstantBuffer.h"
@@ -43,6 +44,8 @@ public:
 	std::map<Key, std::shared_ptr<DX12RecordingComputeBuffer>> buffers;
 	std::map<Key, std::shared_ptr<DX12RecordingComputeTexture>> textures;
 	Microsoft::WRL::ComPtr<ID3D12Resource> indirectArguments;
+	DX12GpuDrawArgumentPage drawArguments;
+	Microsoft::WRL::ComPtr<ID3D12CommandSignature> drawSignature;
 };
 
 namespace {
@@ -1336,6 +1339,47 @@ DX12RecordingComputeBuffer *DX12FindWrittenComputeBuffer(
 	return it == session->writtenBuffers.end() ? nullptr : it->second.get();
 }
 
+std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12Device *device,
+	ID3D12GraphicsCommandList *commandList, DX12CustomComputeSession &session, const std::wstring &name, UINT byteOffset)
+{
+	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || session.writtenBuffers.empty())
+		return {};
+	const auto key = SnapshotKey(DX12ComputeResourceRef::Capture(name).name);
+	const auto entry = session.writtenBuffers.find(key);
+	if (entry == session.writtenBuffers.end() || !entry->second->unconditionalWrite ||
+		FindBufferSnapshot(RecordingSnapshots(list, false), key, &session))
+		return {};
+	const auto &written = entry->second;
+	auto *storage = RecordingResources(list);
+	if (!storage)
+		return {};
+	if (!storage->drawSignature) {
+		storage->drawSignature = DX12IndirectCommand::CreateSignature(device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(D3D12_DRAW_ARGUMENTS));
+		if (!storage->drawSignature)
+			return {};
+	}
+	auto draw = std::make_shared<DX12IndirectCommand::Draw>();
+	draw->signature = storage->drawSignature;
+	DX12InternalReplayScope replay;
+	DX12ComputeBufferSource source{written->view, written->state};
+	source.view.resource = DX12WrapperRuntimeUtils::UnwrapResource(source.view.resource.Get());
+	if (!storage->drawArguments.Capture(list, std::move(source), byteOffset, *draw))
+		return {};
+	Retain(list, session, written->view.resource.Get());
+	Retain(list, session, draw->arguments.Get());
+	Retain(list, session, draw->signature.Get());
+	return draw;
+}
+
+void DX12IndirectCommand::Draw::Execute(ID3D12GraphicsCommandList *commandList) const
+{
+	DX12InternalReplayScope replay;
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	native->ExecuteIndirect(DX12WrapperRuntimeUtils::UnwrapCommandSignature(signature.Get()), 1,
+		DX12WrapperRuntimeUtils::UnwrapResource(arguments.Get()), offset, nullptr, 0);
+}
+
 std::optional<DX12ComputeResourceRef> DX12ComputeResourceRef::CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type,
 	const std::wstring &value, ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, bool unlessNull)
@@ -1682,13 +1726,14 @@ static void BuildComputeBarriers(const ComputeUses &working, std::vector<D3D12_R
 	}
 }
 
-static void PublishComputeWrites(const std::vector<ResolvedBinding> &resolved, DX12CustomComputeSession &session)
+static void PublishComputeWrites(const std::vector<ResolvedBinding> &resolved, DX12CustomComputeSession &session, bool unconditional)
 {
 	for (const auto &slot : resolved) {
 		if (!slot.workingWrite)
 			continue;
 		if (slot.recordingBuffer) {
 			slot.recordingBuffer->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+			slot.recordingBuffer->unconditionalWrite = unconditional;
 			session.writtenBuffers.insert_or_assign(slot.recordingName, slot.recordingBuffer);
 		} else if (slot.recordingTexture) {
 			slot.recordingTexture->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -1943,7 +1988,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		list->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
 	buffers.WriteBackOutputs(list);
 	saved.Restore(list);
-	PublishComputeWrites(resolved, session);
+	PublishComputeWrites(resolved, session, !arguments && !conditional);
 	if (tracing)
 		DX12Mcp::Record(DX12Mcp::Operation::Pipeline, list, state->BoundPipeline());
 	Retain(list, session, program->root.Get());
@@ -2097,6 +2142,6 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	if (!after.empty())
 		list->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
 	tables.Restore(list, *state);
-	PublishComputeWrites(resolved, session);
+	PublishComputeWrites(resolved, session, false);
 	return true;
 }

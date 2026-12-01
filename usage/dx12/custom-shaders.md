@@ -136,6 +136,31 @@ drawindexedinstancedindirect = ResourceDrawArgs, 16
 
 完整图形文件结构见[常用写法](./recipes)。
 
+### GPU 写入的绘制参数
+
+游戏绘制替换可以接续同一次调用中的独立计算着色器。下面的 CS 使用 `RWBuffer<uint>` 写出四个 32 位无符号整数，依次是每实例顶点数、实例数、首顶点、首实例。写入和绘制在同一张 DIRECT 命令列表中执行。
+
+```ini
+[ResourceDrawArgs]
+type = RWBuffer
+format = R32_UINT
+array = 4
+compute_scope = recording
+
+[CustomShaderWriteArgs]
+cs = write-args.hlsl
+cs-u0 = ResourceDrawArgs
+dispatch = 1, 1, 1
+
+[CommandListDrawFromGPU]
+run = CustomShaderWriteArgs
+drawinstancedindirect = ResourceDrawArgs, 0
+```
+
+在目标绘制的覆盖中调用 `run = CommandListDrawFromGPU`。要替代原绘制可同时设置 `handling = skip`。运行到每条间接绘制时会复制当前 16 字节参数。随后再次写入同一缓冲时，已记录的绘制继续使用先前的副本。使用别名或字节偏移表达式时，偏移须按 4 字节对齐，并且资源必须覆盖全部参数。
+
+每次调用需要先由独立 CS 的直接 `dispatch` 写满该记录。未提交的其他命令列表、前一次游戏调用、线程组数来自 GPU 的间接派发、可被提交时采样器或 UAV 计数器检查取消的派发，都不能为此路径提供参数。重新录制的游戏命令列表使用新配置。已关闭的命令列表重播时继续运行原来的生产者和绘制。`drawindexedinstancedindirect` 目前仅支持前述 Present 只读参数路径。
+
 ## 计算着色器的临时纹理
 
 用 `compute_scope = recording` 为当前命令列表声明可由计算着色器写入的纹理。以下示例先写入两层纹理，再在同一次命令列表调用中通过 SRV 读取。着色器分别声明 `RWTexture2DArray<uint> : register(u0)` 与 `Texture2DArray<uint> : register(t0)`。
