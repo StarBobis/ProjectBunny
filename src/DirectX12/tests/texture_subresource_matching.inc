@@ -158,7 +158,8 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 		verify(found, matches);
 	};
 	const auto texture = [&](D3D12_RESOURCE_DIMENSION type, UINT width, UINT height, UINT16 slices, UINT16 mips,
-		DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC samples = {1, 0}) {
+		DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC samples = {1, 0},
+		D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
 		D3D12_HEAP_PROPERTIES properties{};
 		properties.Type = D3D12_HEAP_TYPE_DEFAULT;
 		D3D12_RESOURCE_DESC desc{};
@@ -169,8 +170,9 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 		desc.MipLevels = mips;
 		desc.Format = format;
 		desc.SampleDesc = samples;
+		desc.Flags = flags;
 		if (samples.Count > 1)
-			desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+			desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 		ComPtr<ID3D12Resource> result;
 		Check(wrapped->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
 			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&result)));
@@ -471,6 +473,75 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 	view.Texture3D = {0, 1};
 	bind(volume.Get(), view);
 	expect({L"TextureOverrideDefault", L"TextureOverrideVolumeType"});
+
+	// Reuse one SRV slot for textures with different creation capabilities.
+	view = {};
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Texture2D.MipLevels = 1;
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	const auto targetTexture = texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 1, 1, 1, view.Format, {1, 0},
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+	const auto writableTexture = texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 1, 1, 1, view.Format, {1, 0},
+		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	const auto depthTexture = texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 1, 1, 1, DXGI_FORMAT_R32_TYPELESS, {1, 0},
+		D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+	loadFormats("[TextureOverrideColor]\nmatch_bind_flags=+ReNdEr_TaRgEt -depth_stencil\n"
+		"[TextureOverrideWritable]\nmatch_bind_flags=0x80 / 0xe0\n"
+		"[TextureOverrideDepth]\nmatch_bind_flags=+depth_stencil -unordered_access\n"
+		"[TextureOverrideNoColor]\nmatch_bind_flags=-render_target\n"
+		"[TextureOverrideAny]\nmatch_bind_flags=0x0 / 0x0\n", false);
+	bind(targetTexture.Get(), view);
+	expect({L"TextureOverrideColor", L"TextureOverrideAny"});
+	bind(writableTexture.Get(), view);
+	expect({L"TextureOverrideWritable", L"TextureOverrideNoColor", L"TextureOverrideAny"});
+	bind(flat.Get(), view);
+	expect({L"TextureOverrideNoColor", L"TextureOverrideAny"});
+	view.Format = DXGI_FORMAT_R32_FLOAT;
+	bind(depthTexture.Get(), view);
+	expect({L"TextureOverrideDepth", L"TextureOverrideNoColor", L"TextureOverrideAny"});
+
+	view = {};
+	view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	view.Format = DXGI_FORMAT_R32_UINT;
+	view.Buffer.NumElements = 4;
+	bind(defaultBuffer.Get(), view);
+	expect({L"TextureOverrideNoColor", L"TextureOverrideAny"});
+	bind(buffer.Get(), view);
+	expect({});
+	view = {};
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Texture2D.MipLevels = 1;
+
+	loadFormats("[TextureOverrideWrite]\nmatch_bind_flags=+unordered_access -depth_stencil\n$format_visits=$format_visits+1\n",
+		false, "ps-t3", "$format_visits=0\nchecktextureoverride=ps-t3\n");
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	bind(writableTexture.Get(), view);
+	drawGate(true, true);
+	bind(targetTexture.Get(), view);
+	drawGate(false, true);
+	loadFormats("[TextureOverrideWrite]\nmatch_bind_flags=0x20 / 0xa0\n$format_visits=$format_visits+1\n",
+		false, "ps-t3", "$format_visits=0\nchecktextureoverride=ps-t3\n");
+	drawGate(true, true);
+
+	loadFormats("[TextureOverrideUnknownBit]\nmatch_width=1\nmatch_bind_flags=+render_target -shader_resource\n"
+		"[TextureOverrideExactField]\nmatch_width=1\nmatch_bind_flags=render_target\n"
+		"[TextureOverrideUnknownMask]\nmatch_width=1\nmatch_bind_flags=0x20 / 0x28\n"
+		"[TextureOverrideDuplicate]\nmatch_width=1\nmatch_bind_flags=+render_target -render_target\n"
+		"[TextureOverrideImpossibleBits]\nmatch_width=1\nmatch_bind_flags=0x80 / 0x20\n"
+		"[TextureOverrideMalformed]\nmatch_vertex_count=3\nmatch_bind_flags=0x20 / rubbish\n"
+		"[TextureOverrideExact]\nhash=5a0182ad\nmatch_bind_flags=+vertex_buffer\n", true);
+	Require(!snapshot->textureOverridesByVertexCount.contains(3),
+		"an invalid bind mask must not register a draw-count-only override");
+	bind(targetTexture.Get(), view);
+	expect({});
+	drawGate(false);
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+	view.Texture2DArray = {1, 1, 2, 1};
+	bind(image.Get(), view);
+	expect({L"TextureOverrideExact"}, true);
+	// A valid hash wins regardless of the field order or the requested flags.
+	loadFormats("[TextureOverrideExact]\nmatch_bind_flags=+render_target\nhash=5a0182ad\n", true);
+	expect({L"TextureOverrideExact"}, true);
 	DX12SetTextureMatchResolution(static_cast<UINT>(previousResolution >> 32), static_cast<UINT>(previousResolution));
 	Check(commands.list->Close());
 	Require(DX12GetDescriptorHeapVersion(oldHeap) != 0, "alternate heap version is live");
