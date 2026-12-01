@@ -96,7 +96,7 @@ ComPtr<ID3D12Resource> Buffer(ID3D12Device *device, D3D12_HEAP_TYPE heap, D3D12_
 }
 
 ComPtr<ID3D12Resource> CreateEnhancedFrameTarget(ID3D12Device *device, const DXGI_SWAP_CHAIN_DESC1 &swapDesc,
-	D3D12_CPU_DESCRIPTOR_HANDLE rtv)
+	D3D12_CPU_DESCRIPTOR_HANDLE view, bool depth)
 {
 	ComPtr<ID3D12Device10> device10;
 	D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
@@ -111,30 +111,35 @@ ComPtr<ID3D12Resource> CreateEnhancedFrameTarget(ID3D12Device *device, const DXG
 	desc.Width = swapDesc.Width;
 	desc.Height = swapDesc.Height;
 	desc.MipLevels = desc.DepthOrArraySize = desc.SampleDesc.Count = 1;
-	desc.Format = swapDesc.Format;
-	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	desc.Format = depth ? DXGI_FORMAT_D32_FLOAT : swapDesc.Format;
+	desc.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 	D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
 	heap.CreationNodeMask = heap.VisibleNodeMask = 1;
 	D3D12_CLEAR_VALUE clear{desc.Format, {0, 1, 1, 1}};
+	if (depth)
+		clear.DepthStencil = {0.375f, 0};
 	ComPtr<ID3D12Resource> target;
 	Require(device10->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON,
 		&clear, nullptr, 0, nullptr, IID_PPV_ARGS(&target)), "enhanced frame texture");
-	target->SetName(L"EnhancedFrameColor");
-	device->CreateRenderTargetView(target.Get(), nullptr, rtv);
+	target->SetName(depth ? L"EnhancedFrameDepth" : L"EnhancedFrameColor");
+	if (depth)
+		device->CreateDepthStencilView(target.Get(), nullptr, view);
+	else
+		device->CreateRenderTargetView(target.Get(), nullptr, view);
 	return target;
 }
 
-void BeginEnhancedFrameTarget(ID3D12GraphicsCommandList *list, ID3D12Resource *target)
+void BeginEnhancedFrameTarget(ID3D12GraphicsCommandList *list, ID3D12Resource *target, bool depth)
 {
 	ComPtr<ID3D12GraphicsCommandList7> list7;
 	Require(list->QueryInterface(IID_PPV_ARGS(&list7)), "enhanced frame command list");
 	D3D12_TEXTURE_BARRIER barrier{};
 	barrier.SyncBefore = D3D12_BARRIER_SYNC_NONE;
-	barrier.SyncAfter = D3D12_BARRIER_SYNC_RENDER_TARGET;
+	barrier.SyncAfter = depth ? D3D12_BARRIER_SYNC_DEPTH_STENCIL : D3D12_BARRIER_SYNC_RENDER_TARGET;
 	barrier.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
-	barrier.AccessAfter = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+	barrier.AccessAfter = depth ? D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE : D3D12_BARRIER_ACCESS_RENDER_TARGET;
 	barrier.LayoutBefore = D3D12_BARRIER_LAYOUT_COMMON;
-	barrier.LayoutAfter = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+	barrier.LayoutAfter = depth ? D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE : D3D12_BARRIER_LAYOUT_RENDER_TARGET;
 	barrier.pResource = target;
 	barrier.Subresources.IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 	D3D12_BARRIER_GROUP group{};
@@ -332,8 +337,16 @@ int main()
 	createSwapChain();
 	ComPtr<ID3D12Resource> enhancedTarget;
 	D3D12_CPU_DESCRIPTOR_HANDLE enhancedRtv{rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr + 2 * stride};
-	if (testEnhancedFrame)
-		enhancedTarget = CreateEnhancedFrameTarget(device.Get(), swapDesc, enhancedRtv);
+	ComPtr<ID3D12DescriptorHeap> enhancedDepthHeap;
+	ComPtr<ID3D12Resource> enhancedDepth;
+	D3D12_CPU_DESCRIPTOR_HANDLE enhancedDsv{};
+	if (testEnhancedFrame) {
+		D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+		Require(device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&enhancedDepthHeap)), "enhanced DSV heap");
+		enhancedDsv = enhancedDepthHeap->GetCPUDescriptorHandleForHeapStart();
+		enhancedTarget = CreateEnhancedFrameTarget(device.Get(), swapDesc, enhancedRtv, false);
+		enhancedDepth = CreateEnhancedFrameTarget(device.Get(), swapDesc, enhancedDsv, true);
+	}
 	bool enhancedInitialized = false;
 	ComPtr<ID3D12CommandQueue> extraQueue;
 	unsigned recreated = 0;
@@ -453,10 +466,10 @@ int main()
 	renderDesc.NumRenderTargets = 1;
 	renderDesc.RTVFormats[0] = swapDesc.Format;
 	renderDesc.SampleDesc.Count = 1;
-	if (analysisOptions) {
+	if (analysisOptions || testEnhancedFrame) {
 		renderDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
 		renderDesc.DepthStencilState.DepthEnable = TRUE;
-		renderDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+		renderDesc.DepthStencilState.DepthWriteMask = testEnhancedFrame ? D3D12_DEPTH_WRITE_MASK_ZERO : D3D12_DEPTH_WRITE_MASK_ALL;
 		renderDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
 	}
 	Require(device->CreateGraphicsPipelineState(&renderDesc, IID_PPV_ARGS(&render)), "graphics PSO");
@@ -840,14 +853,16 @@ int main()
 		list->RSSetScissorRects(1, &scissor);
 		if (enhancedTarget) {
 			if (!enhancedInitialized) {
-				BeginEnhancedFrameTarget(list.Get(), enhancedTarget.Get());
+				BeginEnhancedFrameTarget(list.Get(), enhancedTarget.Get(), false);
+				BeginEnhancedFrameTarget(list.Get(), enhancedDepth.Get(), true);
 				enhancedInitialized = true;
 			}
 			const float clear[]{0, 1, 1, 1};
 			list->ClearRenderTargetView(enhancedRtv, clear, 0, nullptr);
+			list->ClearDepthStencilView(enhancedDsv, D3D12_CLEAR_FLAG_DEPTH, 0.375f, 0, 0, nullptr);
 		}
 		if (!analysisOptions)
-			list->OMSetRenderTargets(1, enhancedTarget ? &enhancedRtv : &rtvs[index], FALSE, nullptr);
+			list->OMSetRenderTargets(1, enhancedTarget ? &enhancedRtv : &rtvs[index], FALSE, enhancedDepth ? &enhancedDsv : nullptr);
 		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		const D3D12_VERTEX_BUFFER_VIEW vb{vertices->GetGPUVirtualAddress(), sizeof(triangle), 16};
 		list->IASetVertexBuffers(0, 1, &vb);

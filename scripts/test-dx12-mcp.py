@@ -1784,7 +1784,8 @@ def run_enhanced_frame_rtv(client, target, work):
     if target.poll() == 77:
         raise SystemExit(77)
     require(target.poll() is None, "enhanced frame workload exited before startup")
-    until(lambda: call("status"), lambda r: r["present"] >= 4)
+    until(lambda: call("command_lists"), lambda page: any(
+        row["name"].lower() == "commandlistenhancedframeready" for row in page["items"]))
     if call("hunting")["enabled"]:
         require(not call("hotkey", action="toggle_hunting")["hunting"], "reset Hunting")
     require(call("hotkey", action="toggle_hunting")["hunting"], "enable Hunting")
@@ -1805,6 +1806,16 @@ def run_enhanced_frame_rtv(client, target, work):
                 data[center:center+4] == bytes((255, 0, 0, 255)), row)
         frame = call("status")["present"]
         until(lambda: call("status"), lambda r: r["present"] >= frame + 3)
+    time.sleep(1.05)
+    call("capture", kind="DSV")
+    done = until(lambda: call("capture_status"), lambda r: r["state"] != "pending", 40)
+    require(done["state"] == "ready", done)
+    depth = next(row for row in done["items"] if row["kind"] == "DSV")
+    require(depth.get("enhanced_layout") == 4 and not depth["state_known"] and depth["file"], depth)
+    data = base64.b64decode(call("capture_bytes", name=depth["file"])["bytes_base64"])
+    require(data[:4] == b"DDS " and struct.unpack_from("<II", data, 12) == (64, 64), depth)
+    start = 148 if data[84:88] == b"DX10" else 128
+    require(data[start:] == struct.pack("<f", 0.375) * (64 * 64), depth)
     (work / "enhanced-frame-second-queue").touch()
     until(lambda: (work / "enhanced-second-queue-submitted").exists(), bool)
     time.sleep(1.05)
@@ -1813,7 +1824,7 @@ def run_enhanced_frame_rtv(client, target, work):
     require(done["state"] == "ready", done)
     skipped = next(row for row in done["items"] if row["kind"] == "RTV")
     require(not skipped["file"] and not skipped["state_known"] and skipped["note"] == "unresolved_texture_layout", skipped)
-    print("Enhanced RTV: two captures preserved color and later draws, and a second queue left an explicit metadata row.")
+    print("Two enhanced color captures and one D32 capture kept the original pixels and layouts. A second queue produced a skipped binding.")
 
 
 if __name__ == "__main__":
@@ -1865,7 +1876,9 @@ if __name__ == "__main__":
                 encoding="ascii")
         elif args.enhanced_frame_rtv_only:
             (work / "enhanced-frame-rtv").touch()
-            (work / "d3dx.ini").write_text("[System]\nmcp_enabled=1\n[Hunting]\nhunting=2\n", encoding="ascii")
+            (work / "d3dx.ini").write_text(
+                "[System]\nmcp_enabled=1\n[Hunting]\nhunting=2\n[Constants]\nglobal $frame_ready=0\n"
+                "[CommandListEnhancedFrameReady]\n$frame_ready=1\n", encoding="ascii")
         elif args.submit_wake_only:
             (work / "submit-wake-test").touch()
             (work / "d3dx.ini").write_text("[System]\nmcp_enabled = 1\n", encoding="ascii")
