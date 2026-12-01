@@ -214,7 +214,7 @@ int main()
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 2},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 3, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 3},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, volatileRange, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}};
-	D3D12_ROOT_PARAMETER1 parameters[7]{};
+	D3D12_ROOT_PARAMETER1 parameters[8]{};
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[2].DescriptorTable = {static_cast<UINT>(std::size(ranges)), ranges};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -226,6 +226,8 @@ int main()
 	parameters[5].Constants = {4, 0, 4};
 	parameters[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 	parameters[6].Descriptor.ShaderRegister = 6;
+	parameters[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+	parameters[7].Descriptor.ShaderRegister = 6;
 	D3D12_VERSIONED_ROOT_SIGNATURE_DESC computeRootDesc{};
 	computeRootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
 	computeRootDesc.Desc_1_1 = {static_cast<UINT>(std::size(parameters)), parameters};
@@ -510,6 +512,8 @@ int main()
 		list->SetDescriptorHeaps(1, heaps);
 		list->SetComputeRootSignature(computeRoot.Get());
 		list->SetComputeRootShaderResourceView(0, source->GetGPUVirtualAddress());
+		if (!Requested(L"omit-root-srv"))
+			list->SetComputeRootShaderResourceView(7, source->GetGPUVirtualAddress() + 16);
 		list->SetComputeRootUnorderedAccessView(1, vertices->GetGPUVirtualAddress());
 		list->SetComputeRootDescriptorTable(2, srvHeap->GetGPUDescriptorHandleForHeapStart());
 		list->SetComputeRootConstantBufferView(3, constants->GetGPUVirtualAddress() + 256);

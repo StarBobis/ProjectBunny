@@ -10,7 +10,7 @@ constexpr UINT alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 constexpr UINT maxBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
 std::map<std::pair<ID3D12Device *, std::wstring>, ComPtr<ID3D12Resource>> uploads;
 
-ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device *device, UINT size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state)
+ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device *device, UINT64 size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state)
 {
 	D3D12_HEAP_PROPERTIES heap{};
 	heap.Type = type;
@@ -125,7 +125,15 @@ bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &n
 	return true;
 }
 
-bool DX12DispatchConstantBuffer::Prepare(ID3D12Device *device, const std::wstring &name,
+bool DX12DispatchBuffer::PrepareSrvCopy(ID3D12Device *device, DX12ComputeBufferSource source)
+{
+	buffer = CreateBuffer(device, source.view.byteWidth, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+	state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	copy = std::move(source);
+	return buffer != nullptr;
+}
+
+bool DX12DispatchBuffer::PrepareConstant(ID3D12Device *device, const std::wstring &name,
 	const DX12ComputeBufferSource &source, bool fullWindow, bool staticData)
 {
 	const auto &view = source.view;
@@ -171,7 +179,7 @@ bool DX12DispatchConstantBuffer::Prepare(ID3D12Device *device, const std::wstrin
 	return descriptor.BufferLocation && descriptor.BufferLocation % alignment == 0;
 }
 
-void DX12DispatchConstantBuffer::RecordCopy(ID3D12GraphicsCommandList *list) const
+void DX12DispatchBuffer::RecordCopy(ID3D12GraphicsCommandList *list) const
 {
 	if (!copy.view.resource)
 		return;

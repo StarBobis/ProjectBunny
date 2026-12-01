@@ -798,6 +798,41 @@ def run(client, target, work):
     (work / "wrong-game-srv").touch()
     check_srv(295, 2)
     (work / "wrong-game-srv").unlink()
+    # The same native t0 address can back either untyped HLSL declaration.
+    for declaration, load in (("ByteAddressBuffer", "src.Load(i*4)"), ("StructuredBuffer<uint>", "src[i]")):
+        (work / "root-srv.hlsl").write_text(
+            f"{declaration} src:register(t0);RWStructuredBuffer<uint> dst:register(u0);"
+            "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+            f"for(uint k=0;k<4;++k){{uint i=id.x*4+k;dst[i]=1+{load};}}}}", encoding="ascii")
+        root_srv_rules = inherited.replace("inherited.hlsl", "root-srv.hlsl")
+        for override, data in (("", expected), ("cs-t0=null", bytes(48)), ("cs-t0=ResourceCmdInput", replacement_input)):
+            result = struct.pack("<12I", *(word + 1 for word in struct.unpack("<12I", data)))
+            check_dispatch(root_srv_rules + override + "\ndispatch=1,1,1\n" + slot_resources, result, 1234)
+    (work / "root-typed.hlsl").write_text(
+        "Buffer<uint> src:register(t0);RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){dst[4*id.x]=src[id.x]+1;}", encoding="ascii")
+    check_dispatch(inherited.replace("inherited.hlsl", "root-typed.hlsl") + "dispatch=1,1,1\n", bytes(48), 1234)
+    (work / "root-offset.hlsl").write_text(
+        "StructuredBuffer<uint3> src:register(t6);RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){uint count,stride;src.GetDimensions(count,stride);"
+        "uint3 xyz=src[1];dst[4*id.x]=count;dst[4*id.x+1]=stride;dst[4*id.x+2]=xyz.y;dst[4*id.x+3]=xyz.z;}",
+        encoding="ascii")
+    offset_rules = inherited.replace("inherited.hlsl", "root-offset.hlsl") + "dispatch=1,1,1\n"
+    check_dispatch(offset_rules, (struct.pack("<2I", 2, 12) + expected[32:40]) * 3, 1234)
+    (work / "omit-root-srv").touch()
+    check_dispatch(offset_rules, bytes(48), 1234)
+    (work / "omit-root-srv").unlink()
+    cfg.write_text(base_config.replace("[Constants]", "[Constants]\nglobal persist $root_read=0") +
+                   f"\n[Include]\nuser_config=root-read.ini\n[ShaderOverrideNormalRoot]\nhash={int(dispatch['cs'], 16):016x}\n"
+                   "run=CustomShaderCB\nif compute_dispatch_succeeded\n$root_read=1\nendif\n" +
+                   constant_sections.replace("custom-constants.hlsl", "root-offset.hlsl") + "dispatch=1,1,1\n", encoding="utf-8")
+    call("reload")
+    frame = call("status")["present"]
+    until(lambda: call("status")["present"], lambda current: current >= frame + 3)
+    cfg.write_text(base_config, encoding="utf-8")
+    call("reload")
+    require("$root_read = 1" in (work / "root-read.ini").read_text(encoding="utf-8-sig").splitlines(),
+            "inherit the offset default-heap root with live capture disabled")
     # A matching regex alone must be able to issue the same independent CS.
     for binding, output in (("ResourceAux", expected), ("null", bytes(48))):
         cfg.write_text(base_config + "\n[ShaderRegexAux]\nshader_model=cs_5_0\nrun=CustomShaderAux\n"

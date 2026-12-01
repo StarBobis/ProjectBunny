@@ -60,7 +60,7 @@ public:
 				if (state.computeRootDescriptors[i].valid || state.computeRootConstants[i].valid)
 					state.unknownIndirectRoots |= UINT64{1} << i;
 			state.inlineWriteGeneration = 0;
-			state.rootCbvGeneration = 0;
+			state.rootBufferGeneration = 0;
 			return;
 		}
 		constexpr std::array<UINT, 64> zeros{};

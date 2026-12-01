@@ -371,7 +371,7 @@ UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource);
 // Fast path: try GPU VA → ResourceWrapper lookup (sorted vector) before
 // falling back to the full gBufferResourceByGpuVa std::map search.
 bool DX12TryResolveFromGpuVaWrapper(
-	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary);
+	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary, ID3D12Resource **retained = nullptr);
 const char *DX12DiagnoseBufferResolveByGpuVa(
 	UINT64 gpuVirtualAddress, UINT64 size,
 	UINT64 *nearestBegin, UINT64 *nearestEnd, UINT64 *nearestResource);

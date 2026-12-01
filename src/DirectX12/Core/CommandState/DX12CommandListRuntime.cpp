@@ -476,7 +476,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->graphicsRootSignature = nullptr;
 	state->computeRootSignature = nullptr;
 	state->inlineLayoutGeneration = 0;
-	state->rootCbvGeneration = 0;
+	state->rootBufferGeneration = 0;
 	state->unknownIndirectRoots = 0;
 	state->inlineWriteGeneration = 0;
 	state->streamOutputMask = 0;
@@ -547,7 +547,7 @@ void DX12CommandListRuntime::ObserveVertexBufferBarriers(
 		const auto after = transition.StateAfter;
 		if (barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY ||
 			(transition.Subresource != 0 && transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ||
-			!(after & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) ||
+			!(after & (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) ||
 			(static_cast<UINT>(after) & ~readStates))
 			continue;
 
@@ -1962,7 +1962,7 @@ bool DX12CommandListRuntime::RememberComputeRootSignature(
 
 	state->computeRootSignature = rootSignature;
 	state->inlineLayoutGeneration = DX12ModGetReloadGenerationFast();
-	state->rootCbvGeneration = 0;
+	state->rootBufferGeneration = 0;
 	state->unknownIndirectRoots = 0;
 	state->inlineWriteGeneration = 0;
 	// Root signature change can rewrite every binding: mark all root
@@ -2262,14 +2262,14 @@ void DX12CommandListRuntime::RememberComputeRootDescriptor(
 
 	if (state->unknownIndirectRoots)
 		state->unknownIndirectRoots &= ~(UINT64{1} << rootParameterIndex);
-	if (type == D3D12_ROOT_PARAMETER_TYPE_CBV &&
+	if ((type == D3D12_ROOT_PARAMETER_TYPE_CBV || type == D3D12_ROOT_PARAMETER_TYPE_SRV) &&
 		DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags, DX12HotPathState::FLAG_CUSTOM_COMPUTE)) {
 		const UINT64 generation = DX12ModGetReloadGenerationFast();
-		if (state->rootCbvGeneration != generation) {
-			state->observedRootCbvs = 0;
-			state->rootCbvGeneration = generation;
+		if (state->rootBufferGeneration != generation) {
+			state->observedRootBuffers = 0;
+			state->rootBufferGeneration = generation;
 		}
-		state->observedRootCbvs |= UINT64{1} << rootParameterIndex;
+		state->observedRootBuffers |= UINT64{1} << rootParameterIndex;
 	}
 	RootDescriptorState &descriptor =
 		state->computeRootDescriptors[rootParameterIndex];

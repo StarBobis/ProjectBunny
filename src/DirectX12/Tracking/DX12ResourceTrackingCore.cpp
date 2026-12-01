@@ -125,8 +125,10 @@ void UnregisterGpuVaWrapper(UINT64 gpuVa, void *wrapper, UINT64 size)
 // (e.g. a query offset that crosses a shard boundary) falls through to the
 // gBufferResourceByGpuVa / resolve-cache paths.
 bool DX12TryResolveFromGpuVaWrapper(
-	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary)
+	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary, ID3D12Resource **retained)
 {
+	if (retained)
+		*retained = nullptr;
 	if (!summary || gpuVirtualAddress == 0)
 		return false;
 
@@ -166,11 +168,13 @@ bool DX12TryResolveFromGpuVaWrapper(
 		}
 	}
 
-	if (!best) {
+	if (!best || (retained && !DX12ResourceSnapshotUtils::TryAddRef(best->resource))) {
 		ReleaseSRWLockShared(&shard.lock);
 		return false;
 	}
 
+	if (retained)
+		*retained = best->resource;
 	summary->resource = best->resource;
 	summary->resourceGeneration = best->identityGeneration;
 	summary->publishedState = best->publishedState;

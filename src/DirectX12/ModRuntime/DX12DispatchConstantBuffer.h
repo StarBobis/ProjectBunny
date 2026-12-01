@@ -14,11 +14,12 @@ struct DX12ComputeBufferSource {
 bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &name,
 	const DX12ComputeBufferSource &source, UINT *words, UINT count);
 
-// A root CBV has no bounds. A table CBV has a rounded descriptor size.
-// Keep every visible byte inside the source range or explicitly zero-filled.
-class DX12DispatchConstantBuffer {
+// A table CBV may need zero padding and a structured SRV may need a new byte origin.
+// Both GPU copies execute on each replay and restore the original source state.
+class DX12DispatchBuffer {
 public:
-	bool Prepare(ID3D12Device *device, const std::wstring &name, const DX12ComputeBufferSource &source,
+	bool PrepareSrvCopy(ID3D12Device *device, DX12ComputeBufferSource source);
+	bool PrepareConstant(ID3D12Device *device, const std::wstring &name, const DX12ComputeBufferSource &source,
 		bool fullWindow, bool staticData);
 	void RecordCopy(ID3D12GraphicsCommandList *list) const;
 

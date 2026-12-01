@@ -233,10 +233,12 @@ bool DX12InheritedComputeViews::Resolve(ID3D12Device *device, DX12SimulateContex
 			result.view.SizeInBytes = sizeof(snapshot);
 			return inlineUploads.Allocate(device, snapshot.data(), sizeof(snapshot), &upload, &result.view.BufferLocation);
 		}
-		if (type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && !parameter.registerSpace && parameter.shaderRegister == slot) {
+		const bool rootCbv = type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_CBV;
+		const bool rootSrv = type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_SRV;
+		if ((rootCbv || rootSrv) && !parameter.registerSpace && parameter.shaderRegister == slot) {
 			const auto &bound = state.computeRootDescriptors[index];
-			if (!bound.valid || bound.type != D3D12_ROOT_PARAMETER_TYPE_CBV ||
-				state.rootCbvGeneration != DX12ModGetReloadGenerationFast() || !(state.observedRootCbvs & (UINT64{1} << index)))
+			if (!bound.valid || bound.type != parameter.parameterType ||
+				state.rootBufferGeneration != DX12ModGetReloadGenerationFast() || !(state.observedRootBuffers & (UINT64{1} << index)))
 				return false;
 			result.rootAddress = bound.address;
 			return true;
