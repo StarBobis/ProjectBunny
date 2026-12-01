@@ -2625,14 +2625,14 @@ namespace DpiProbe {
 
 void WriteSinglePixelDds(const std::filesystem::path &texturePath, uint32_t pixel)
 {
-	const uint32_t magic = DX12DdsTextureLoadUtils::MakeFourCc('D', 'D', 'S', ' ');
-	DX12DdsHeader header;
+	const uint32_t magic = DX12ResourceDumpDdsUtils::DDS_MAGIC;
+	DX12ResourceDumpDdsHeader header{};
 	header.size = sizeof(header);
 	header.flags = 0x100f;
 	header.width = header.height = header.mipMapCount = 1;
 	header.pitchOrLinearSize = 4;
 	header.caps = 0x1000;
-	header.ddspf = {sizeof(DX12DdsPixelFormat), 0x41, 0, 32, 0xff, 0xff00, 0xff0000, 0xff000000};
+	header.ddspf = {sizeof(DX12ResourceDumpDdsPixelFormat), 0x41, 0, 32, 0xff, 0xff00, 0xff0000, 0xff000000};
 	std::ofstream image(texturePath, std::ios::binary);
 	image.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
 	image.write(reinterpret_cast<const char *>(&header), sizeof(header));
@@ -5216,6 +5216,63 @@ void TestNamedComputeBufferViews(ID3D12Device *device)
 	Require(actual == Values{2, 4, 6, 8, 4, 5, 6, 7}, "named compute inputs and typed/structured outputs");
 }
 
+void TestRecordedFileTexture(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
+	const std::filesystem::path &shader, ID3D12RootSignature *root, ID3D12PipelineState *pipeline)
+{
+	const auto file = iniPath.parent_path() / (shader.stem().wstring() + L".dds");
+	{
+		std::ofstream ini(iniPath);
+		ini << "[ResourceFileIn]\ntype=Texture2D\nfilename=" << file.filename().string() <<
+			"\n[ResourceFileOut]\ntype=RWBuffer\nformat=R32_UINT\narray=1\n[CustomShaderReadFile]\ncs=" <<
+			shader.filename().string() << "\ncs-t1=ResourceFileIn\ncs-u0=ResourceFileOut\ndispatch=1,1,1\n";
+	}
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(UINT));
+	const auto record = [&](List &commands, UINT pixel) {
+		WriteSinglePixelDds(file, pixel);
+		Require(DX12ModRuntimeLoad(iniPath.c_str()), "reload named DDS input");
+		DX12ModRefreshRuntimeStateAfterReload();
+		auto *list = commands.list.Get();
+		list->SetPipelineState(pipeline);
+		list->SetComputeRootSignature(root);
+		DX12ModIaReplacement result;
+		std::vector<DX12PendingResourceViewRequest> pending;
+		Require(RunNamedCommandList(device, list, L"CustomShaderReadFile", &result, &pending), "bind the Mod DDS without a game SRV");
+		const auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourceFileOut");
+		Require(output && output->uavResource, "read the named texture result");
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Transition = {output->uavResource, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		list->ResourceBarrier(1, &barrier);
+		list->CopyBufferRegion(readback.Get(), 0, output->uavResource, 0, sizeof(UINT));
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		list->ResourceBarrier(1, &barrier);
+		Check(list->Close());
+	};
+	List old(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), fresh(wrapped, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+	record(old, 0xff0000ff);
+	record(fresh, 0xff00ff00);
+	std::filesystem::remove(file);
+	std::ofstream(iniPath) << "[Constants]\n";
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "retire both named texture generations before submitting");
+	DX12ModRefreshRuntimeStateAfterReload();
+	for (LONG frame = 0; frame <= RetiredLoadedResourcePresentDelay; ++frame)
+		DX12RuntimeState::IncrementPresentCount(DX12RuntimeState::BeginPresent());
+	RetireExpiredLoadedResources();
+	const auto graphics = Queue(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), compute = Queue(wrapped, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+	const auto replay = [&](List &commands, ID3D12CommandQueue *queue, UINT expected) {
+		commands.Submit(queue);
+		Drain(device, queue);
+		UINT *pixel = nullptr;
+		const D3D12_RANGE read{0, sizeof(UINT)}, noWrite{};
+		Check(readback->Map(0, &read, reinterpret_cast<void **>(&pixel)));
+		const UINT actual = *pixel;
+		readback->Unmap(0, &noWrite);
+		Require(actual == expected, "each recorded command list retains its own DDS after F10");
+	};
+	replay(old, graphics.Get(), 0xff0000ff);
+	replay(fresh, compute.Get(), 0xff00ff00);
+	replay(old, graphics.Get(), 0xff0000ff);
+}
+
 void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
 	const std::filesystem::path &shader, ID3DBlob *gameShader, ID3D12Resource *gameOutput)
 {
@@ -6033,6 +6090,12 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		"[numthreads(1,1,1)] void main(){dst[0]=a+b+c;}");
 	TestRecordedInlineConstants(device, wrapped.Get(), path, constantArray, inlineCaller.Get(), gameOutput.Get());
 	std::filesystem::remove(constantArray);
+	const auto fileShader = path.parent_path() / (prefix + L"-file.cso");
+	writeShader(fileShader, "Texture2D<float4> tex:register(t1);RWBuffer<uint> dst:register(u0);"
+		"[numthreads(1,1,1)] void main(){uint4 c=(uint4)round(255*tex.Load(int3(0,0,0)));"
+		"dst[0]=c.r|(c.g<<8)|(c.b<<16)|(c.a<<24);}");
+	TestRecordedFileTexture(device, wrapped.Get(), path, fileShader, nativeRoot.Get(), nativePipeline.Get());
+	std::filesystem::remove(fileShader);
 	{
 		std::ofstream empty(path);
 		empty << "[Constants]\n";

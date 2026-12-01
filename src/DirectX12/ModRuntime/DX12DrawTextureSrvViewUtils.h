@@ -96,7 +96,7 @@ public:
 		return DXGI_FORMAT_UNKNOWN;
 	}
 
-	// File textures and captured texture resources are 2D. Use the union member
+	// Game 2D texture overrides use the union member
 	// selected by the shader view: FirstArraySlice occupies the same offset as
 	// PlaneSlice in a plain Texture2D view.
 	static bool BuildViewContractSrvDesc(DX12LoadedResource *resource, const DX12DescriptorSummary &original,
@@ -183,26 +183,6 @@ public:
 		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 		*out = view;
 		return true;
-	}
-
-	static void CreateTexture2DSrv(
-		ID3D12Device *device,
-		DX12LoadedResource *resource,
-		DXGI_FORMAT format,
-		D3D12_CPU_DESCRIPTOR_HANDLE cpu)
-	{
-		if (!device || !resource || !resource->drawSrvTextureResource || !cpu.ptr)
-			return;
-		D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-		srvDesc.Format = format;
-		srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-		srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-		srvDesc.Texture2D.MostDetailedMip = 0;
-		srvDesc.Texture2D.MipLevels = resource->drawSrvMipLevels;
-		srvDesc.Texture2D.PlaneSlice = 0;
-		srvDesc.Texture2D.ResourceMinLODClamp = 0.0f;
-		device->CreateShaderResourceView(
-			resource->drawSrvTextureResource, &srvDesc, cpu);
 	}
 
 	static void CreateSrvFromDesc(

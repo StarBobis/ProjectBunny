@@ -2334,8 +2334,6 @@ void FillSyntheticTextureBinding(
 	const Bunny::CommandListTarget &target,
 	ID3D12Resource *resource,
 	DXGI_FORMAT format,
-	UINT width,
-	UINT height,
 	DX12CurrentShaderResourceBinding *binding)
 {
 	if (!binding)
@@ -2356,13 +2354,7 @@ void FillSyntheticTextureBinding(
 	binding->descriptor.kind = "SRV";
 	binding->descriptor.resource = resource;
 	binding->descriptor.hasResourceDesc = true;
-	binding->descriptor.resourceDesc.Dimension =
-		D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	binding->descriptor.resourceDesc.Width = width;
-	binding->descriptor.resourceDesc.Height = height;
-	binding->descriptor.resourceDesc.DepthOrArraySize = 1;
-	binding->descriptor.resourceDesc.MipLevels = 1;
-	binding->descriptor.resourceDesc.Format = format;
+	binding->descriptor.resourceDesc = resource->GetDesc();
 	binding->descriptor.viewFormat = static_cast<UINT>(format);
 }
 
@@ -2664,8 +2656,6 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 					target,
 					texture,
 					textureResource->drawSrvFormat,
-					textureResource->drawSrvWidth,
-					textureResource->drawSrvHeight,
 					&synthetic.binding);
 				synthetic.resourceHash = textureHash;
 				synthetic.descriptorHash = textureHash;

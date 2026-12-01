@@ -83,6 +83,7 @@ public:
 			srvDesc = DX12DrawTextureSrvViewUtils::BuildFallbackTexture2DSrvDesc(
 				&entry, viewFormat);
 		}
+		entry.drawSrvDimension = srvDesc.ViewDimension;
 		DX12DrawTextureSrvViewUtils::CreateSrvFromDesc(
 			device, &entry, srvDesc, entry.drawSrvCpu);
 		entry.failed = false;

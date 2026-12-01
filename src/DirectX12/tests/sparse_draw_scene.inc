@@ -220,8 +220,8 @@ void TestSparseDrawScene(ID3D12Device *device)
 	float newBones[]{1,0,0,0, 0,1,0,0, 0,0,1,0.5f, 0,0,0,1};
 	writeBinary(name + ".ib", newIndices, sizeof(newIndices));
 	const auto writeBones = [&](const std::string &suffix, UINT imageRows = 1) {
-		const uint32_t magic = DX12DdsTextureLoadUtils::MakeFourCc('D', 'D', 'S', ' ');
-		DX12DdsHeader dds;
+		const uint32_t magic = DX12ResourceDumpDdsUtils::DDS_MAGIC;
+		DX12ResourceDumpDdsHeader dds{};
 		dds.size = sizeof(dds);
 		dds.flags = 0x100fu;
 		dds.width = 4;
@@ -229,7 +229,7 @@ void TestSparseDrawScene(ID3D12Device *device)
 		dds.mipMapCount = 1;
 		dds.pitchOrLinearSize = sizeof(newBones);
 		dds.caps = 0x1000;
-		dds.ddspf = {sizeof(DX12DdsPixelFormat), 0x4, 116, 0, 0, 0, 0, 0};
+		dds.ddspf = {sizeof(DX12ResourceDumpDdsPixelFormat), 0x4, 116, 0, 0, 0, 0, 0};
 		std::ofstream image(name + suffix, std::ios::binary);
 		image.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
 		image.write(reinterpret_cast<const char *>(&dds), sizeof(dds));

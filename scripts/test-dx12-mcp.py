@@ -657,19 +657,19 @@ def run(client, target, work):
     check_dispatch(custom_rules, expected, 15234)
     check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=null"), expected, 15234)
     check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=ResourceMissing"), bytes(48), 15234)
-    def write_game_uav(shader, override, first, words):
+    def write_game_uav(shader, override, first, words, resources=""):
         (work / "game-output.hlsl").write_text(shader, encoding="ascii")
         rules = dispatch_rules.replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
-        rules += "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + slot_resources
+        rules += "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + slot_resources + resources
         data = [0] * 12
         data[first:first + len(words)] = words
         check_dispatch(rules, struct.pack("<12I", *data), 1234)
 
-    def check_uncaptured_uav(custom_bytes):
+    def check_uncaptured_uav(custom_bytes, override="", resources=""):
         # Read both the injected dispatch and the restored game dispatch without arming MCP capture.
         cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
                        .replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
-                       + "[CustomShaderGameOutput]\ncs=game-output.hlsl\ndispatch=1,1,1\n", encoding="utf-8")
+                       + "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + resources, encoding="utf-8")
         call("reload")
         restored.unlink(missing_ok=True)
         (work / "dispatch-cbv-restore").touch()
@@ -703,6 +703,84 @@ def run(client, target, work):
     (work / "wrong-game-sampler").touch()
     write_game_uav(comparison.replace("register(s2)", "register(s1)"), "", 0, [70, 1, 0])
     (work / "wrong-game-sampler").unlink()
+
+    def dds_file(name, dimension, width, height, depth, count, base, cube=False):
+        # Distinct values for every array slice, cube face, mip, depth slice and texel.
+        flags = 0x2100f | (0x800000 if dimension == 4 else 0)
+        header = [124, flags, height, width, 4 * width, depth if dimension == 4 else 0, 2] + [0] * 11
+        pf = [32, 4, int.from_bytes(b"DX10", "little"), 0, 0, 0, 0, 0]
+        layout = [41 if cube else 42, dimension, 4 if cube else 0, count, 0]  # R32_FLOAT or R32_UINT
+        caps2 = 0xfe00 if cube else 0x200000 if dimension == 4 else 0
+        data = bytearray(b"DDS " + struct.pack("<36I", *(header + pf + [0x401008, caps2, 0, 0, 0] + layout)))
+        for item in range(count * (6 if cube else 1)):
+            for mip in range(2):
+                for z in range(max(1, depth >> mip)):
+                    for y in range(max(1, height >> mip)):
+                        for x in range(max(1, width >> mip)):
+                            value = base + 1000 * item + 100 * mip + 20 * z + 4 * y + x
+                            data.extend(struct.pack("<f" if cube else "<I", value))
+        (work / (name + ".dds")).write_bytes(data)
+
+    fixtures = (("Line", 2, 4, 1, 1, 1, 10), ("Stripes", 2, 4, 1, 1, 2, 20),
+                ("Flat", 3, 4, 2, 1, 1, 30), ("Layers", 3, 4, 2, 1, 3, 40),
+                ("Volume", 4, 2, 2, 4, 1, 50), ("Cube", 3, 2, 2, 1, 1, 60),
+                ("Cubes", 3, 2, 2, 1, 2, 70))
+    for fixture in fixtures:
+        dds_file(*fixture, cube=fixture[0] in ("Cube", "Cubes"))
+    file_resources = "".join(f"[Resource{name}]\nfilename={name}.dds\n" for name, *_ in fixtures)
+    file_slots = ("ResourceFileAlias=ref ResourceFlat\ncs-t8=ResourceLine\ncs-t9=ResourceStripes\n"
+                  "cs-t10=ref ResourceFileAlias\ncs-t11=ResourceFlat\ncs-t12=ResourceLayers\n"
+                  "cs-t13=ResourceVolume\ncs-t14=ResourceCube\ncs-t15=ResourceCubes")
+    file_resources += "[ResourceFileAlias]\n"
+    file_shader = ("Texture1D<uint> one:register(t8);Texture1DArray<uint> stripes:register(t9);"
+                   "Texture2D<uint> flats[2]:register(t10);Texture2DArray<uint> layers:register(t12);"
+                   "Texture3D<uint> vol:register(t13);TextureCube<float> sky:register(t14);"
+                   "TextureCubeArray<float> skies:register(t15);SamplerState s:register(s0);"
+                   "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)] void main(){"
+                   "dst.Store4(0,uint4(one.Load(int2(3,0)),stripes.Load(int3(1,1,1)),"
+                   "flats[0].Load(int3(1,0,1)),flats[1].Load(int3(0,1,0))));"
+                   "dst.Store4(16,uint4(layers.Load(int4(1,0,2,1)),vol.Load(int4(1,1,3,0)),"
+                   "vol.Load(int4(0,0,1,1)),sky.SampleLevel(s,float3(0,0,-1),1)));"
+                   "uint w,h,d,m;vol.GetDimensions(1,w,h,d,m);"
+                   "dst.Store4(32,uint4(skies.SampleLevel(s,float4(0,-1,0,1),1),d,m,71));}")
+    file_words = [13, 1121, 131, 34, 2141, 115, 170, 5160, 9170, 2, 2, 71]
+    write_game_uav(file_shader, file_slots, 0, file_words, file_resources)
+    check_uncaptured_uav(struct.pack("<12I", *file_words), file_slots, file_resources)
+    dds_file("Flat", 3, 4, 2, 1, 1, 80)
+    file_words[2:4] = [181, 84]
+    write_game_uav(file_shader, file_slots, 0, file_words, file_resources)
+    write_game_uav(file_shader, file_slots.replace("cs-t8=ResourceLine", "cs-t8=ResourceFlat"), 0, [], file_resources)
+    write_game_uav(file_shader.replace("Texture2D<uint>", "Texture2D<int>"), file_slots, 0, [], file_resources)
+    # Legacy cubes carry the face mask in caps2 and have no DX10 extension.
+    cube_file = work / "Cube.dds"
+    legacy_cube = bytearray(cube_file.read_bytes())
+    del legacy_cube[128:148]
+    struct.pack_into("<I", legacy_cube, 84, 114)  # D3DFMT_R32F
+    cube_file.write_bytes(legacy_cube)
+    write_game_uav(file_shader, file_slots, 0, file_words, file_resources)
+    struct.pack_into("<I", legacy_cube, 112, 0x7e00)  # Negative Z is missing.
+    cube_file.write_bytes(legacy_cube)
+    write_game_uav(file_shader, file_slots, 0, [], file_resources)
+    dds_file(*fixtures[5], cube=True)
+    volume_file = work / "Volume.dds"
+    volume_file.write_bytes(volume_file.read_bytes()[:-1])
+    write_game_uav(file_shader, file_slots, 0, [], file_resources)
+    volume_file.unlink()
+    write_game_uav(file_shader, file_slots, 0, [], file_resources)
+
+    # Legacy BC1 has four blocks at mip 0 and one each at mips 1 and 2.
+    header = [124, 0xa1007, 8, 8, 32, 0, 3] + [0] * 11
+    pf = [32, 4, int.from_bytes(b"DXT1", "little"), 0, 0, 0, 0, 0]
+    blocks = b"".join(struct.pack("<HHI", color, 0, 0) for color in (0xf800, 0x7e0, 31, 0xffff, 0x7e0, 31))
+    (work / "blocks.dds").write_bytes(b"DDS " + struct.pack("<31I", *(header + pf + [0x401008, 0, 0, 0, 0])) + blocks)
+    bmp = struct.pack("<2sIHHI", b"BM", 58, 0, 0, 54) + struct.pack("<IiiHHIIiiII", 40, 1, 1, 1, 24, 0, 4, 0, 0, 0, 0)
+    (work / "pixel.bmp").write_bytes(bmp + bytes([11, 21, 31, 0]))
+    encoded = ("Texture2D<float4> images[2]:register(t8);RWByteAddressBuffer dst:register(u0);"
+               "[numthreads(1,1,1)] void main(){dst.Store4(0,(uint4)round(255*float4("
+               "images[0].Load(int3(0,0,0)).r,images[0].Load(int3(0,0,1)).g,"
+               "images[0].Load(int3(1,1,2)).b,images[1].Load(int3(0,0,0)).r)));}")
+    write_game_uav(encoded, "cs-t8=ResourceBlocks\ncs-t9=ResourcePixel", 0, [255, 255, 255, 31],
+                   "[ResourceBlocks]\nfilename=blocks.dds\n[ResourcePixel]\nfilename=pixel.bmp\n")
 
     typed_output = ("RWBuffer<uint> dst:register(u1);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"
                     "{uint n;dst.GetDimensions(n);dst[id.x]=40+n+id.x;}")

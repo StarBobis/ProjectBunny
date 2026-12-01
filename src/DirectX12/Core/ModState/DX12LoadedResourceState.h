@@ -51,6 +51,7 @@ public:
 	UINT64 srvByteWidth = 0;
 	UINT srvStride = 0;
 	DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
+	D3D12_SRV_DIMENSION drawSrvDimension = D3D12_SRV_DIMENSION_UNKNOWN;
 	DXGI_FORMAT drawSrvFormat = DXGI_FORMAT_UNKNOWN;
 	UINT drawSrvWidth = 0;
 	UINT drawSrvHeight = 0;

@@ -133,6 +133,20 @@ array = 1024
 
 游戏通过根地址绑定缓冲区时，独立 CS 可以用同号的 `StructuredBuffer<T>` 或 `ByteAddressBuffer` 读取它。例如，游戏的 `t5` 指向某个缓冲区内的第 16 字节，则 `StructuredBuffer<float3>` 的第一个元素从第 16 字节开始，下一个从第 28 字节开始。可见长度按分配末尾的完整元素计算。如果起点无法表示为整数个元素，代理会在每次执行时把这段数据复制到临时 GPU 缓冲区。此时需能确认源缓冲区的复制状态。地址未绑定、与输出 UAV 冲突或所需状态未知时，独立派发跳过。显式赋值和 `null` 仍然优先。
 
+要读取 Mod 自带的纹理，可以给独立 CS 的 `cs-tN` 指定文件资源。例如，下面的 `sky_filter.hlsl` 从 `TextureCube<float4> sky : register(t4);` 读取六个面及其 mip。运行这段命令时，游戏可以没有绑定 `t4`。
+
+```ini
+[ResourceSky]
+filename = sky.dds
+
+[CustomShaderSkyFilter]
+cs = sky_filter.hlsl
+cs-t4 = ResourceSky
+dispatch = 1, 1, 1
+```
+
+DDS 支持 `Texture1D`、`Texture1DArray`、`Texture2D`、`Texture2DArray`、`Texture3D`、`TextureCube` 和 `TextureCubeArray`。按文件实际布局声明 HLSL 类型。立方体须包含全部六个面，体纹理的深度随 mip 缩小。寄存器数组中的每个元素可指定不同文件。UINT 格式使用 `uint`，SINT 使用 `int`，浮点和归一化格式使用 `float`。普通 BMP、PNG 等 WIC 图像按单层 RGBA 的 `Texture2D<float4>` 读取。所需文件缺失、DDS 数据截断或声明与视图不匹配时，本次独立派发跳过。修改文件并按 F10 后，新录制的命令使用新内容，已录制的命令可继续读取原图。
+
 独立 CS 可以直接声明采样器。例如，`SamplerState surface : register(s1);` 配合 `tex.SampleLevel(surface, uv, 0)` 会沿用游戏计算阶段 `s1` 的过滤、寻址、边框颜色和 LOD 设置。支持根签名中的静态采样器、游戏采样器描述符表和有界采样器数组（寄存器空间 0）。如果游戏没有声明这个普通采样槽，使用 DX11 的默认线性过滤和 clamp 寻址。[DX11 计算阶段默认采样器](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-cssetsamplers)
 
 `SamplerComparisonState` 需要游戏同号槽提供比较过滤器。静态采样器类型不匹配或已声明的采样器表未绑定时，该独立派发跳过。易变槽可以在命令列表关闭后填写或更换。每次提交按当时的描述符决定是否执行，`compute_dispatch_succeeded` 表示录制成功。INI 中的 `sampler =` 属于图形像素阶段设置。

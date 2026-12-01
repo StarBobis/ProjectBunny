@@ -171,6 +171,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12DispatchConstantBuffer.cpp
     ModRuntime/DX12InheritedComputeViews.cpp
     ModRuntime/DX12ComputeSamplers.cpp
+    ModRuntime/DX12DdsLayout.cpp
     ModRuntime/DX12DispatchConstantBuffer.h
     ModRuntime/DX12ComputeDescriptorTables.h
     ModRuntime/DX12CustomCompute.cpp
@@ -211,6 +212,9 @@ target_include_directories(DirectX12 PRIVATE
     ${CMAKE_SOURCE_DIR}/3rdparty
     ${CMAKE_SOURCE_DIR}/3rdparty/crc32c-hw-1.0.5/include
 )
+
+set_source_files_properties(ModRuntime/DX12DdsLayout.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/DirectXTK/Inc")
 
 target_link_libraries(DirectX12 PRIVATE
     Nektra::NktHookLib

@@ -550,15 +550,42 @@ static std::shared_ptr<DX12RecordingComputeTexture> CreateRecordingTexture(
 	return texture;
 }
 
+static bool ResolveResidentTexture(ID3D12Device *device, const ComputeBinding &binding, const std::wstring &name,
+	UINT64 generation, ResolvedBinding &resolved)
+{
+	if (!DX12DdsTextureLoadUtils::EnsureResidentTexture(device, name, true))
+		return false;
+	// A capture can replace a resident entry during recording. Take both COM
+	// references under the same lock before copying its CPU descriptor.
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const auto found = gLoadedResources.find(name);
+	if (found != gLoadedResources.end() && gReloadGeneration == generation) {
+		const auto &entry = found->second;
+		const bool independent = binding.layout.dimension != D3D12_SRV_DIMENSION_UNKNOWN;
+		if (!entry.failed && entry.drawSrvCpu.ptr && entry.drawSrvHeap && entry.drawSrvTextureResource &&
+			entry.drawSrvDimension == static_cast<D3D12_SRV_DIMENSION>(binding.dimension) &&
+			(!independent || (entry.drawSrvUploadResource &&
+				binding.layout.Matches(entry.drawSrvDimension, entry.drawSrvFormat, 0, false)))) {
+			resolved.resource = entry.drawSrvTextureResource;
+			resolved.descriptorHeap = entry.drawSrvHeap;
+			resolved.cpu = entry.drawSrvCpu;
+			resolved.format = entry.drawSrvFormat;
+		}
+	}
+	ReleaseSRWLockShared(&gModLock);
+	ComPtr<ID3D12Device> owner;
+	return resolved.resource && SUCCEEDED(resolved.resource->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get() == device;
+}
+
 static bool ResolveTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &state, const ComputeBinding &binding, const std::wstring &name,
 	const DX12CustomComputeSession &session, UINT64 generation, ResolvedBinding &resolved)
 {
-	if (binding.dimension != D3D_SRV_DIMENSION_TEXTURE2D && binding.dimension != D3D_SRV_DIMENSION_TEXTURE2DARRAY)
-		return false;
 	const auto key = SnapshotKey(name);
 	const bool write = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 	if (write) {
+		if (binding.dimension != D3D_SRV_DIMENSION_TEXTURE2D && binding.dimension != D3D_SRV_DIMENSION_TEXTURE2DARRAY)
+			return false;
 		auto *recording = RecordingResources(list);
 		if (!recording)
 			return false;
@@ -568,7 +595,9 @@ static bool ResolveTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list
 		resolved.recordingTexture = texture;
 	} else {
 		const auto previous = session.writtenTextures.find(key);
-		if (previous == session.writtenTextures.end() || !state.recordingComputeResources)
+		if (previous == session.writtenTextures.end())
+			return ResolveResidentTexture(device, binding, name, generation, resolved);
+		if (!state.recordingComputeResources)
 			return false;
 		const auto &textures = state.recordingComputeResources->textures;
 		const auto owned = textures.find({generation, key});
@@ -1455,14 +1484,15 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 						D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 			}
 		}
-		if (!DX12AllocateInheritedComputeTable(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, static_cast<UINT>(resolved.size()), cpu, gpu, increment, heap))
-			return false;
-		DX12RetainRecordedPipelineObject(list, state, heap);
 		if (state->cbvSrvUavHeap)
 			DX12RetainRecordedPipelineObject(list, state, state->cbvSrvUavHeap);
-	} else if (!resolved.empty() && !EnsurePreSkinDescriptorRingLocked(device, list, static_cast<UINT>(resolved.size()),
-		&cpu, &gpu, &increment, &heap))
-		return false;
+	}
+	if (!resolved.empty()) {
+		if (!DX12AllocateInheritedComputeTable(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+			static_cast<UINT>(resolved.size()), cpu, gpu, increment, heap))
+			return false;
+		DX12RetainRecordedPipelineObject(list, state, heap);
+	}
 
 	DX12ComputeSamplerTable samplers;
 	if (!program->samplers.empty()) {
@@ -1638,21 +1668,7 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 			if ((write && original.counterResource) || !ResolveBuffer(device, list, binding, reference, session, recording.get(), slot) ||
 				(stride && slot.stride != stride) || slot.format != format)
 				return false;
-		} else if (dimension == D3D_SRV_DIMENSION_TEXTURE2D || dimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY) {
-			if (!ResolveTexture(device, list, *state, binding, target, session, generation, slot)) {
-				if (write || dimension != D3D_SRV_DIMENSION_TEXTURE2D)
-					return false;
-				const auto *file = DX12DdsTextureLoadUtils::EnsureLoadedDrawTextureSrv(device, list, target, true);
-				if (!file || !file->drawSrvCpu.ptr || !file->drawSrvTextureResource)
-					return false;
-				slot.resource = file->drawSrvTextureResource;
-				slot.descriptorHeap = file->drawSrvHeap;
-				slot.cpu = file->drawSrvCpu;
-				slot.format = file->drawSrvFormat;
-			}
-			if (slot.format != format)
-				return false;
-		} else {
+		} else if (!ResolveTexture(device, list, *state, binding, target, session, generation, slot) || slot.format != format) {
 			return false;
 		}
 		if (!AddComputeUse(working, slot))

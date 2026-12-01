@@ -635,6 +635,7 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 		std::swap(record->drawSrvUploadResource, staged.drawSrvUploadResource);
 		std::swap(record->drawSrvHeap, staged.drawSrvHeap);
 		record->drawSrvCpu = staged.drawSrvCpu;
+		record->drawSrvDimension = staged.drawSrvDimension;
 		record->drawSrvFormat = staged.drawSrvFormat;
 		record->drawSrvWidth = staged.drawSrvWidth;
 		record->drawSrvHeight = staged.drawSrvHeight;

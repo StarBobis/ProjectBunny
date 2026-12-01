@@ -3522,8 +3522,6 @@ void FillSyntheticTextureBinding(
 	const Bunny::CommandListTarget &target,
 	ID3D12Resource *resource,
 	DXGI_FORMAT format,
-	UINT width,
-	UINT height,
 	DX12CurrentShaderResourceBinding *binding);
 
 
