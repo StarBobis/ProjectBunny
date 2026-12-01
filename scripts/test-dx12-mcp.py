@@ -723,6 +723,14 @@ def run(client, target, work):
         check_uncaptured_uav(struct.pack("<I", 8) + bytes(44), "ResourceClearAlias=ref ResourceClearGroups",
                              clear_groups + scope + "[ResourceClearAlias]\n", dispatch_command=indirect_calls)
 
+    # The store must affect the next dispatch in this invocation, including after F10.
+    store_source = "[ResourceStoreFile]\ntype=Buffer\nformat=R32_UINT\nfilename=store-floats.buf\n"
+    for value in (3.5, 7.25):
+        (work / "store-floats.buf").write_bytes(struct.pack("<3f", 1.25, value, -17))
+        check_uncaptured_uav(struct.pack("<I", int(value)) + bytes(44),
+                             "local $groups=1\nstore=$groups, ResourceStoreFile, 1.75", store_source,
+                             dispatch_command="dispatch=$groups,1,1")
+
     # Use the same name for multiple physical textures. A slot selects its
     # texture on assignment, even when the name changes before Dispatch.
     choices = ("[ResourceChoice]\n[ResourceWhite]\nfilename=white.dds\n"

@@ -97,4 +97,6 @@ void TestNamedIndirectDispatch(ID3D12Device *device, ID3D12Device *wrapped, cons
 		Require(counts[2] == 8, "both aliased clears feed the next indirect dispatch on each replay");
 		Require(counts[0] == 42 && counts[1] == 42, "both paths dispatch twice from GPU arguments, once from their copy and once from upload");
 	}
+	TestNamedBufferStore(device, wrapped, ini, counter, root.Get(), pipeline.Get(),
+		DX12ModHashShaderBytecode(caller->GetBufferPointer(), caller->GetBufferSize()));
 }

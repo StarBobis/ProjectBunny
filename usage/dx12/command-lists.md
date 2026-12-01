@@ -146,6 +146,28 @@ post $value = 3
 
 不要将 DX11 任意 `post <资源命令>` 或自定义资源复制语义整体迁移。需要恢复时先确认该类型命令的执行路径。
 
+## 从命名缓冲区读取标量
+
+绘制和派发命令列表可以用 `store` 从已加载的命名缓冲区读取一个 32 位浮点数。目标是已声明的全局或局部标量，下一条命令就能使用它。资源可以通过 `ref` 别名指定。
+
+```ini
+[ResourceSamples]
+type = Buffer
+format = R32_FLOAT
+filename = samples.buf
+
+[CommandListRead]
+local $sample = 0
+store = $sample, ResourceSamples, 1
+if $sample > 0.5
+    handling = skip
+endif
+```
+
+下标从底层缓冲区的第一个 float 开始。例中的 `1` 读取字节 4 至 7；`1.75` 读取相同位置。有效下标超出缓冲末尾时写入 0。空资源、负数、非有限或超过 32 位无符号整数范围的下标会保留原值。锁定变量也保留原值。
+
+本路径读取当前驻留的上传缓冲区。F10 重新加载资源后，后续命令读取新内容。对于已创建 GPU 可写副本、录制范围资源或 GPU 拷贝快照，`store` 保留变量原值。
+
 ## 清除可写缓冲区
 
 在绘制或计算命令列表中，`clear` 可以清除整个命名的 `RWStructuredBuffer`，或使用 1、2、4 个 32 位分量的 `RWBuffer`（`FLOAT`、`UINT`、`SINT`）。支持 `compute_scope=recording` 和解析到这些缓冲区的资源别名。后续派发可以立即读取结果。若用 `clear` 写入 `dispatchindirect` 的参数缓冲区，每条间接派发都会读到上一次清除所写的线程组数。
@@ -160,7 +182,7 @@ clear = ResourceCounters 0xffffffff
 
 ## 不可套用的命令
 
-当前没有 DX11 通用的 `store`、`dump`、`analyse_options`、命令列表 `ref` 回调、池重置等功能。导出使用内置 F8/F9。
+当前没有 DX11 通用的 `dump`、`analyse_options`、命令列表 `ref` 回调、池重置等功能。导出使用内置 F8/F9。
 
 
 ## 用 Preset 按帧覆盖变量

@@ -1,6 +1,7 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12CustomCompute.h"
 #include "DX12ComputeDescriptorTables.h"
+#include "IniStoreIndex.h"
 #include "DX12DispatchConstantBuffer.h"
 #include "DX12InheritedComputeViews.h"
 #include "DX12CustomShaderCompile.h"
@@ -1020,6 +1021,74 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 	session.snapshots.insert_or_assign(key, std::move(copy));
 	gResourceAliases.Remove(destination);
 	return true;
+}
+
+void DX12StoreNamedBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const DX12CustomComputeSession *session, UINT64 generation, MigotoCommandVmUtils::State &vm,
+	const Bunny::CommandListAction &action)
+{
+	if (!device || !commandList)
+		return;
+	const auto context = vm.Context(action.iniNamespace);
+	auto *local = MigotoCommandVmUtils::FindLocal(context, action.key);
+	if (!local) {
+		bool missing = false;
+		MigotoCommandVmUtils::LookupVariable(context, action.key, nullptr, &missing);
+		if (missing || MigotoCommandVmUtils::IsLockedGlobal(context, action.key))
+			return;
+	}
+	// DX11 binds every variable in the index before executing the command.
+	// Validate names without evaluating an operand (which may sample random).
+	for (auto pos = action.value.find(L'$'); pos != std::wstring::npos; pos = action.value.find(L'$', pos)) {
+		const auto end = migoto::VariableTokenEnd(action.value, pos + 1, true);
+		bool missing = false;
+		MigotoCommandVmUtils::LookupVariable(context, action.value.substr(pos, end - pos), nullptr, &missing);
+		if (missing)
+			return;
+		pos = end;
+	}
+	MigotoCommandVmUtils::ExpressionParser index(action.value, context);
+	const auto offset = migoto::StoreByteOffset(index.Parse());
+	if (!index.ok || !offset)
+		return;
+	std::lock_guard bindings(gDX12ComputeBindingMutex);
+	if (generation != DX12ModGetReloadGenerationFast())
+		return;
+	const auto reference = DX12ComputeResourceRef::Capture(action.resource);
+	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	const auto name = SnapshotKey(reference.name);
+	if (FindBufferSnapshot(RecordingSnapshots(list, false), name, session) ||
+		(session && (session->writtenBuffers.contains(name) || session->writtenTextures.contains(name))))
+		return;
+
+	// A GPU-owned working buffer supersedes its initialization upload. Waiting
+	// for this list while recording would deadlock and reading the upload would
+	// publish stale contents. Only publish an authoritative immutable buffer.
+	if (!EnsureLoadedResourceForCommandList(device, reference.name))
+		return;
+	ComPtr<ID3D12Resource> upload;
+	UINT64 bytes = 0;
+	AcquireSRWLockShared(&gModLock);
+	const auto config = gModResources.find(reference.name);
+	const auto loaded = gLoadedResources.find(reference.name);
+	if (config != gModResources.end() && !config->second.recordingComputeResource &&
+		loaded != gLoadedResources.end() && !loaded->second.uavResource && !loaded->second.primaryTextureView) {
+		upload = loaded->second.resource;
+		bytes = loaded->second.byteWidth;
+	}
+	ReleaseSRWLockShared(&gModLock);
+	ComPtr<ID3D12Device> owner;
+	if (!upload || !bytes || upload->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+		FAILED(upload->GetDevice(IID_PPV_ARGS(&owner))) ||
+		DX12Wrapper::Unwrap(owner.Get()) != DX12Wrapper::Unwrap(device))
+		return;
+	float value = 0;
+	if (*offset + sizeof(value) <= bytes)
+		DX12ReadUploadBytes(upload.Get(), *offset, sizeof(value), &value);
+	if (local)
+		*local = value;
+	else
+		MigotoCommandVmUtils::SetScopedGlobal(context, action.key, value, true);
 }
 
 static bool IsUploadHeap(D3D12_HEAP_TYPE type)

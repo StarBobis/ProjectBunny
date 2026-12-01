@@ -6574,6 +6574,7 @@ void TestRecordedInlineConstants(ID3D12Device *device, ID3D12Device *wrapped, co
 #include "inherited_compute_uavs.inc"
 #include "inherited_compute_counters.inc"
 
+#include "named_buffer_store.inc"
 #include "named_indirect_dispatch.inc"
 
 void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &path)

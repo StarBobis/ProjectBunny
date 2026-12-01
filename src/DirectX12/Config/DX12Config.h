@@ -559,6 +559,7 @@ enum class CommandListActionKind
 	LocalVariableAssignment,
 	ResourceAssignment,
 	ClearUav,
+	StoreBufferFloat,
 	SetConstantBuffer,
 	SetShaderResource,
 	SetUnorderedAccessView,
@@ -1134,6 +1135,18 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		action->presetCommand = entry ? entry->presetCommand : nullptr;
 		return bool(action->presetCommand);
 	}
+	if (key == L"store" || key == L"pre store") {
+		const auto first = value.find(L',');
+		const auto second = first == std::wstring::npos ? first : value.find(L',', first + 1);
+		if (second == std::wstring::npos)
+			return false;
+		action->key = IniDocumentText::ToLower(IniDocumentText::Trim(value.substr(0, first)));
+		action->resource = IniDocumentText::Trim(value.substr(first + 1, second - first - 1));
+		action->value = IniDocumentText::Trim(value.substr(second + 1));
+		action->kind = CommandListActionKind::StoreBufferFloat;
+		return migoto::ValidVariableName(action->key) && MigotoIniCommandListUtils::IsResourceAssignmentKey(action->resource) &&
+			!action->value.empty() && MigotoCommandVmUtils::ExpressionParser::ValidSyntax(action->value);
+	}
 	if (key == L"clear" || key == L"pre clear")
 		return ParseNamedUavClear(value, *action);
 	if (key == L"reset_per_frame_limits" || key == L"pre reset_per_frame_limits") {
@@ -1349,7 +1362,8 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 			MigotoCommandListParserText::ResolveCommandListReference(action->value, iniNamespace));
 		action->value = IniDocumentText::ToLower(action->value);
 	}
-	else if (IsIndirectGraphicsDraw(action->kind) || action->kind == CommandListActionKind::ClearUav ||
+	else if (IsIndirectGraphicsDraw(action->kind) || action->kind == CommandListActionKind::StoreBufferFloat ||
+	         action->kind == CommandListActionKind::ClearUav ||
 	         action->kind == CommandListActionKind::DispatchIndirect ||
 	         action->kind == CommandListActionKind::SetIndexBuffer ||
 	         action->kind == CommandListActionKind::SetVertexBuffer ||
