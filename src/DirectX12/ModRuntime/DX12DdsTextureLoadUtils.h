@@ -701,7 +701,9 @@ public:
 		const auto view = info.View();
 		resource->drawSrvDimension = view.ViewDimension;
 		device->CreateShaderResourceView(texture, &view, srvCpu);
-		resource->primaryTextureView = std::make_shared<DX12TextureView>(device, texture, view, srvHeap, 0);
+		auto primary = std::make_shared<DX12TextureView>(device, texture, view, srvHeap, 0);
+		primary->fileUpload = upload;
+		resource->primaryTextureView = std::move(primary);
 #if DX12_TIMING_BUILD
 		DX12MarkStage("tex_srv_created");
 		DX12_LOG_FLUSH("DX12TextureUpload",

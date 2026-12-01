@@ -224,10 +224,10 @@ public:
 		}
 	}
 
-	static void LogJsonFields(const char *fields)
+	static void LogJsonFields(const char *fields, const wchar_t *expectedDirectory = nullptr)
 	{
 		AcquireSRWLockExclusive(&lock);
-		if (!active || !OpenLogLocked()) {
+		if (!active || (expectedDirectory && wcscmp(expectedDirectory, path)) || !OpenLogLocked()) {
 			ReleaseSRWLockExclusive(&lock);
 			return;
 		}

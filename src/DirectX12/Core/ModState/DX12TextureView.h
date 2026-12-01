@@ -11,6 +11,9 @@ struct DX12TextureView {
 	const UINT64 identity = nextIdentity.fetch_add(1, std::memory_order_relaxed);
 	ID3D12Device *device = nullptr; // Owned by the resource and descriptor heap.
 	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	// Only a file loader's full, immutable view can supply command-dump pixels.
+	// References keep the exact upload alive across reassignment of the source name.
+	Microsoft::WRL::ComPtr<ID3D12Resource> fileUpload;
 	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 	D3D12_CPU_DESCRIPTOR_HANDLE cpu{};

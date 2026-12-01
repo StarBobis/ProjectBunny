@@ -887,7 +887,13 @@ int main()
 				auto src = captureStaging->GetCPUDescriptorHandleForHeapStart();
 				const D3D12_CPU_DESCRIPTOR_HANDLE copy{src.ptr + srvStride};
 				const D3D12_CPU_DESCRIPTOR_HANDLE dst{srvHeap->GetCPUDescriptorHandleForHeapStart().ptr + 10 * srvStride};
-				device->CreateShaderResourceView(texture.Get(), nullptr, src);
+				D3D12_SHADER_RESOURCE_VIEW_DESC mipView{};
+				mipView.Format = textureDesc.Format;
+				mipView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+				mipView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+				mipView.Texture2D.MostDetailedMip = 1;
+				mipView.Texture2D.MipLevels = 1;
+				device->CreateShaderResourceView(texture.Get(), analysisOptions && Requested(L"capture-mip-subview") ? &mipView : nullptr, src);
 				device->CopyDescriptors(1, &copy, nullptr, 1, &src, nullptr, srvDesc.Type);
 				device->CopyDescriptorsSimple(1, dst, copy, srvDesc.Type);
 				graphicsSrv.ptr += 10 * srvStride;

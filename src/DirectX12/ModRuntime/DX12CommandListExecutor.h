@@ -31,7 +31,7 @@
 // Entry points of this module, defined in DX12CommandListExecutor.cpp. They are
 // declared here rather than in the mod-runtime internal header, so this header
 // names its own interface instead of depending on its splice position.
-void DX12DumpNamedBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const DX12CustomComputeSession *session, UINT64 generation, const Bunny::CommandListAction &action);
 
 void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
@@ -2497,10 +2497,10 @@ public:
 
 	bool ApplyVmAction(const Bunny::CommandListAction &action, bool includePost)
 	{
-		if (action.kind == Bunny::CommandListActionKind::DumpBuffer) {
+		if (action.kind == Bunny::CommandListActionKind::DumpResource) {
 			observedDynamicCommandState = true;
 			if (mExecuteCommands && mVm.Active() && DX12FrameAnalysisState::IsCapturing())
-				DX12DumpNamedBuffer(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action);
+				DX12DumpNamedResource(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action);
 			return true;
 		}
 		if (action.kind == Bunny::CommandListActionKind::StoreBufferFloat) {

@@ -289,6 +289,75 @@ def run_hunting_hud_only(client, target, work):
                      ensure_ascii=False))
 
 
+def check_named_texture_dumps(client, pid, work, shader, graphics_shader, capture, read_manifest):
+    source = work / "named-mips.dds"
+    header = [124, 0x2100f, 2, 3, 12, 0, 2] + [0] * 11
+    rgba = [32, 0x41, 0, 32, 0xff, 0xff00, 0xff0000, 0xff000000]
+    header = b"DDS " + struct.pack("<31I", *(header + rgba + [0x401008, 0, 0, 0, 0]))
+    dark = bytes.fromhex("0a2233ff 142337ff 0f333aff 104144ff 114448ff 124951ff 213141ff")
+    light = bytes.fromhex("ff1352ff ef1446ff df2542ff c53412ff d62521ff ed452aff 417191ff")
+    source.write_bytes(header + dark)
+    cube = bytes(range(96))  # Six faces, two mips of one BC1 block each.
+    bc1 = [32, 4, int.from_bytes(b"DXT1", "little"), 0, 0, 0, 0, 0]
+    cube_header = [124, 0xa1007, 4, 4, 8, 0, 2] + [0] * 11 + bc1 + [0x401008, 0xfe00, 0, 0, 0]
+    (work / "named-cube.dds").write_bytes(b"DDS " + struct.pack("<31I", *cube_header) + cube)
+    rules = (shader + "if thread_group_count_y == 1\nResourceCursor=ref ResourceImage\nResourceAlias=ref ResourceCursor\n"
+             "ResourceCursor=ref ResourceCube\ncs-t1=ResourceAlias\nendif\n"
+             "dump=DdS ResourceAlias\npost dump=ResourceImage\ndump=ResourceMissing\n" + graphics_shader +
+             "dump=ResourceImage\ndump=ResourceCursor\nif frame_analysis\nResourceCopy=copy ResourceImage\ndump=ResourceCopy\n"
+             "ResourceNative=ref ps-t3\ndump=ResourceNative\nendif\n"
+             "[ResourceImage]\nfilename=named-mips.dds\ncolor_space=sRGB\n[ResourceAlias]\n[ResourceCursor]\n[ResourceCopy]\n[ResourceNative]\n"
+             "[ResourceCube]\nfilename=named-cube.dds\n[ResourceMissing]\nfilename=missing-dump.dds\n")
+    original = struct.pack("<12f", -0.6, -0.6, 0, 1, 0, 0.6, 0, 1, 0.6, -0.6, 0, 1)
+
+    def gpu_sample(expected):
+        before = {p: p.stat().st_mtime_ns for p in work.glob("FrameAnalysis-*/cmd-*")}
+        output = work / "dispatch-cbv-restore.bin"
+        output.unlink(missing_ok=True)
+        (work / "dispatch-cbv-restore").touch()
+        pair = read_published_bytes(output)
+        require(pair == expected + original, ("named texture sample and restored host SRV", pair.hex()))
+        require(before == {p: p.stat().st_mtime_ns for p in work.glob("FrameAnalysis-*/cmd-*")}, "dump emitted outside F8")
+
+    def replace_resident_file():
+        gpu_sample(bytes(48))
+        source.write_bytes(header + light)
+
+    (work / "captured-graphics-texture").touch()
+    (work / "capture-copied-texture").touch()
+    for mips, pixels, before_capture in ((1, dark, replace_resident_file), (0, light[:-4], lambda: gpu_sample(original))):
+        if not mips:
+            (work / "capture-mip-subview").touch()
+        capture(rules, dump_mips=mips, global_options="dds", before_capture=before_capture)
+        root = Path(client.tool("capture_status", pid=pid)["path"])
+        files = sorted(root.glob("cmd-*"))
+        names = {p.name.lower().split("-", 2)[2] for p in files}
+        require(names == {"[shaderoverrideanalysiscompute]-resourcealias.dds",
+                          "[shaderoverrideanalysiscompute]-resourceimage.dds",
+                          "[shaderoverrideanalysisgraphics]-resourcecursor.dds",
+                          "[shaderoverrideanalysisgraphics]-resourceimage.dds"}, names)
+        skipped = {row["target"].lower(): row["reason"] for row in read_manifest(root)
+                   if row.get("func") == "CommandDumpSkipped"}
+        require(skipped == {"[shaderoverrideanalysisgraphics]-resourcecopy": "no_immutable_texture_upload",
+                            "[shaderoverrideanalysisgraphics]-resourcenative": "no_immutable_texture_upload" if mips else "partial_or_reinterpreted_view",
+                            "[shaderoverrideanalysiscompute]-resourcemissing": "no_immutable_upload"}, skipped)
+        for path in files:
+            data = path.read_bytes()
+            if path.name.lower().endswith("-resourcecursor.dds"):
+                require(data[:4] == b"DDS " and data[84:88] == b"DXT1" and struct.unpack_from("<II", data, 12) == (4, 4)
+                        and struct.unpack_from("<I", data, 28)[0] == 1 + mips
+                        and struct.unpack_from("<I", data, 112)[0] == (0xfe00 if mips else 0)
+                        and data[128:] == (cube if mips else cube[:8]), (path.name, data.hex()))
+                continue
+            require(data[:4] == b"DDS " and struct.unpack_from("<II", data, 12) == (2, 3)
+                    and struct.unpack_from("<I", data, 28)[0] == 1 + mips
+                    and data[84:88] == b"DX10" and struct.unpack_from("<I", data, 128)[0] == 29
+                    and data[148:] == pixels, (path.name, data.hex()))
+    (work / "captured-graphics-texture").unlink()
+    (work / "capture-copied-texture").unlink()
+    (work / "capture-mip-subview").unlink()
+
+
 def run_analysis_options(client, target, work):
     from importlib import import_module
 
@@ -304,7 +373,7 @@ def run_analysis_options(client, target, work):
     until(lambda: client.tool("command_lists", pid=pid), lambda page: any(
         row["name"].lower() == "commandlistanalysisready" for row in page["items"]))
 
-    def capture(rules, formats=None, dump_mips=None, verify_mips=False, global_options=None):
+    def capture(rules, formats=None, dump_mips=None, verify_mips=False, global_options=None, before_capture=None):
         formats = formats or {}
         config = base if dump_mips is None else base.replace("[Hunting]", f"[Hunting]\ndump_mips={dump_mips}")
         if global_options is not None:
@@ -316,6 +385,8 @@ def run_analysis_options(client, target, work):
         if client.tool("status", pid=pid)["hunting"]:
             require(not client.tool("hotkey", pid=pid, action="toggle_hunting")["hunting"], "reset Hunting")
         require(client.tool("hotkey", pid=pid, action="toggle_hunting")["hunting"], "enable Hunting")
+        if before_capture:
+            before_capture()
         previous = set(work.glob("FrameAnalysis-*"))
         client.tool("capture", pid=pid)
 
@@ -423,6 +494,7 @@ def run_analysis_options(client, target, work):
     ps = int(calls["call.draw"]["ps"], 16)
     shader = f"\n[ShaderOverrideAnalysisCompute]\nhash={cs:016x}\n"
     graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
+    check_named_texture_dumps(client, pid, work, shader, graphics_shader, capture, manifest.read_manifest)
     ia_properties = ("vb0->stride == 16 && ib->stride == 2 && ib->format == DXGI_FORMAT_R16_UINT"
                      " && vb31->stride == -2 && ib->size == 6 && vb0->offset == 0 && ib->offset == 0")
     _, compute, graphics, ia = capture(graphics_shader + f"if {ia_properties}\nanalyse_options=dump_depth\nendif\n")
@@ -558,7 +630,8 @@ def run_analysis_options(client, target, work):
     (work / "analysis-mixed-depth").touch()
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
-    print("PASS DX12 analysis options in twenty-eight WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
+    count = sum(1 for path in work.glob("FrameAnalysis-*") if path.is_dir())
+    print(f"PASS {count} WARP captures, named texture dumps, exact IA bytes and typed text, per-draw format aliases and depth states")
 
 
 def run(client, target, work):
