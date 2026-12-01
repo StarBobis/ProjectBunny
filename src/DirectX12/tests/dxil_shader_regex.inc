@@ -1,3 +1,122 @@
+void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &ini)
+{
+	std::string diagnostics;
+	const auto code = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+		"RWByteAddressBuffer output : register(u0); [RootSignature(\"UAV(u0)\")] "
+		"[numthreads(1,1,1)] void main(){output.Store(0,17);}", (ini.parent_path() / L"write.hlsl").wstring(),
+		"cs_6_0", diagnostics);
+	Require(bool(code), diagnostics.c_str());
+	constexpr std::string_view privateData = "game metadata";
+	ComPtr<ID3DBlob> tagged;
+	Check(D3DSetBlobPart(code.data, code.size, D3D_BLOB_PRIVATE_DATA, 0, privateData.data(), privateData.size(), &tagged));
+	ComPtr<IDxcUtils> utils;
+	Check(DX12DxilToolFactory()(CLSID_DxcUtils, IID_PPV_ARGS(&utils)));
+	ComPtr<IDxcBlobEncoding> gameBlob;
+	Check(utils->CreateBlobFromPinned(tagged->GetBufferPointer(), static_cast<UINT32>(tagged->GetBufferSize()), DXC_CP_ACP, &gameBlob));
+	ComPtr<IDxcValidator> validator;
+	Check(DX12DxilToolFactory(true)(CLSID_DxcValidator, IID_PPV_ARGS(&validator)));
+	ComPtr<IDxcOperationResult> validation;
+	Check(validator->Validate(gameBlob.Get(), DxcValidatorFlags_Default, &validation));
+	HRESULT status;
+	Check(validation->GetStatus(&status));
+	Check(status);
+	ComPtr<IDxcBlob> game;
+	Check(validation->GetResult(&game));
+	ComPtr<ID3D12RootSignature> root;
+	Check(device->CreateRootSignature(0, game->GetBufferPointer(), game->GetBufferSize(), IID_PPV_ARGS(&root)));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+	desc.pRootSignature = root.Get();
+	desc.CS = {game->GetBufferPointer(), game->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(wrapped->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+	auto *native = DX12WrapperRuntimeUtils::UnwrapPipelineState(pipeline.Get());
+	const auto rb = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(UINT));
+	const auto sentinel = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(UINT));
+	Write(sentinel.Get(), 0xdeadbeef);
+	auto bufferDesc = rb->GetDesc();
+	bufferDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+	ComPtr<ID3D12Resource> output;
+	Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&output)));
+	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+	const auto partBytes = [&](const void *data, size_t size, UINT32 kind) {
+		DxcBuffer container{data, size, DXC_CP_ACP};
+		void *part = nullptr;
+		UINT32 length = 0;
+		Check(utils->GetDxilContainerPart(&container, kind, &part, &length));
+		Require(part && length, "DXIL retains a nonempty game container part");
+		return std::string(static_cast<const char *>(part), length);
+	};
+	const auto expectedRoot = partBytes(code.data, code.size, DXC_PART_ROOT_SIGNATURE);
+	const auto dispatch = [&](const char *pattern, const char *replacement, UINT expected, bool edited, bool invalidCapture = false) {
+		const auto expect = [&](bool passed, const char *message) {
+			if (!passed)
+				Require(false, (std::string(message) + " [" + pattern + " -> " + replacement + "]").c_str());
+		};
+		{
+			std::ofstream file(ini);
+			file << "[Constants]\nglobal $edited=0\nglobal $original=0\nglobal $changed=0\nglobal $which=0\n"
+				"[ShaderRegexAEdit]\nshader_model=cs_6_0\nfilter_index=9\n$edited=$edited+1\n[ShaderRegexAEdit.Pattern]\n"
+				<< pattern << "\n[ShaderRegexAEdit.Pattern.Replace]\n" << replacement << "\n"
+				"[ShaderRegexBOriginal]\nshader_model=cs_6_0\nfilter_index=3\n$original=$original+1\n$which=cs\n[ShaderRegexBOriginal.Pattern]\n"
+				"i32 undef, i32 17, i32 undef\n"
+				"[ShaderRegexCChanged]\nshader_model=cs_6_0\n$changed=$changed+1\n$which=cs\n[ShaderRegexCChanged.Pattern]\n"
+				"i32 undef, i32 53, i32 undef\n";
+			if (invalidCapture)
+				file << "[ShaderRegexDError]\nshader_model=cs_6_0\n[ShaderRegexDError.Pattern]\ni32 53\n"
+					"[ShaderRegexDError.Pattern.Replace]\n${undefined_capture}\n";
+		}
+		DX12Input::CompleteReload(DX12ModLoadReason::UserReload, ini.c_str());
+		List recording(wrapped, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+		recording.list->CopyBufferRegion(output.Get(), 0, sentinel.Get(), 0, sizeof(UINT));
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Transition = {output.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+		recording.list->ResourceBarrier(1, &barrier);
+		recording.list->SetComputeRootSignature(root.Get());
+		recording.list->SetComputeRootUnorderedAccessView(0, output->GetGPUVirtualAddress());
+		recording.list->SetPipelineState(pipeline.Get());
+		const auto selected = DX12ModGetReplacementPipelineState(native);
+		expect(bool(selected) == edited, "the bound compute PSO reflects DXIL acceptance or rollback");
+		if (edited) {
+			const auto &stage = selected->shaders.back();
+			Require(stage && stage->FromRegex() &&
+				partBytes(stage->bytes.data(), stage->bytes.size(), DXC_PART_ROOT_SIGNATURE) == expectedRoot &&
+				partBytes(stage->bytes.data(), stage->bytes.size(), DXC_PART_PRIVATE_DATA) == privateData,
+				"validated DXIL preserves the exact embedded root signature and private application bytes");
+		}
+		MigotoCommandVmUtils::State vm;
+		const auto previous = vm.Evaluate(L"$edited"), original = vm.Evaluate(L"$original"), patch = vm.Evaluate(L"$changed");
+		recording.list->Dispatch(1, 1, 1);
+		expect(vm.Evaluate(L"$edited") == previous + edited && vm.Evaluate(L"$changed") == patch + edited &&
+			vm.Evaluate(L"$original") == original + !edited && vm.Evaluate(L"$which") == (edited ? 9 : 3),
+			"linked commands and filter_index follow the accepted instruction text");
+		barrier.Transition = {output.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		recording.list->ResourceBarrier(1, &barrier);
+		recording.list->CopyBufferRegion(rb.Get(), 0, output.Get(), 0, sizeof(UINT));
+		barrier.Transition = {output.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+		recording.list->ResourceBarrier(1, &barrier);
+		Check(recording.list->Close());
+		ID3D12CommandList *batch[]{DX12WrapperRuntimeUtils::UnwrapCommandList(recording.list.Get())};
+		queue->ExecuteCommandLists(1, batch);
+		Drain(device, queue.Get());
+		void *mapped = nullptr;
+		Check(rb->Map(0, nullptr, &mapped));
+		const auto value = *static_cast<const UINT *>(mapped);
+		rb->Unmap(0, nullptr);
+		expect(value == expected, "SM6 dispatch wrote the expected constant into the GPU UAV");
+	};
+	constexpr auto constant = "(i32 undef, i32 )17(, i32 undef)";
+	dispatch("not_present", "wrong", 17, false);
+	dispatch(constant, "${1}53${2}", 53, true);
+	dispatch(constant, "${1}53${2}", 17, false, true);
+	dispatch("BufferStore\\(uav,", "comment-only(uav,", 17, false);
+	dispatch(constant, "invalid LLVM IR", 17, false);
+	dispatch("i32 undef, i8 1\\)", "i32 undef, i8 0)", 17, false); // valid LLVM, invalid DXIL UAV write mask
+	dispatch("i32 1, i32 1, i32 1}", "i32 2, i32 1, i32 1}", 17, false); // changed PSV thread group size
+	dispatch(constant, "${1}53${2}", 53, true);
+}
+
 void TestDxilShaderRegex(ID3D12Device *device)
 {
 	ComPtr<ID3D12Device> wrapped = device;
@@ -51,7 +170,7 @@ void TestDxilShaderRegex(ID3D12Device *device)
 			"[ShaderRegexWrongStage]\nshader_model=ps_6_0 cs_6_1\n$unexpected=1\n[ShaderRegexWrongStage.Pattern]\n.*\n"
 			"[ShaderRegexExcluded]\nshader_model=cs_6_0\nexclude_hash=" << std::hex << info.cs <<
 			"\n$unexpected=2\n[ShaderRegexExcluded.Pattern]\n.*\n"
-			"[ShaderRegexEdit]\nshader_model=cs_5_0 cs_6_0\n$unexpected=3\n[ShaderRegexEdit.Pattern]\n.*\n"
+			"[ShaderRegexEdit]\nshader_model=cs_5_0 cs_6_0\ntemps=tmp\n$unexpected=3\n[ShaderRegexEdit.Pattern]\n.*\n"
 			"[ShaderRegexEdit.Pattern.Replace]\nret\n"
 			"[ShaderRegexDecl]\nshader_model=cs_6_0\n$unexpected=4\n[ShaderRegexDecl.Pattern]\n.*\n"
 			"[ShaderRegexDecl.InsertDeclarations]\ndcl_temps 1\n";
@@ -131,6 +250,23 @@ void TestDxilShaderRegex(ID3D12Device *device)
 	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$draw_hits") == 1,
 		"matching SM6 VS and PS link one command group on the real draw path");
 	Check(draw.list->Close());
+	std::ofstream(ini) << "[Constants]\nglobal $draw_edits=0\n[ShaderRegexGraphics]\nshader_model=vs_6_0 ps_6_0\n"
+		"$draw_edits=$draw_edits+1\nhandling=skip\n"
+		"[ShaderRegexGraphics.Pattern]\nfloat 1\\.000000e\\+00\\)\n"
+		"[ShaderRegexGraphics.Pattern.Replace]\nfloat 5.000000e-01)\n";
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, ini.c_str());
+	const auto selected = DX12ModGetReplacementPipelineState(DX12WrapperRuntimeUtils::UnwrapPipelineState(graphicsPipeline.Get()));
+	Require(selected && selected->pipeline && selected->shaders[0] && selected->shaders[0]->FromRegex() &&
+		selected->shaders[4] && selected->shaders[4]->FromRegex(), "driver creates graphics PSO with edited VS and PS DXIL");
+	List editedDraw(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	editedDraw.list->SetGraphicsRootSignature(root.Get());
+	editedDraw.list->SetPipelineState(graphicsPipeline.Get());
+	editedDraw.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	editedDraw.list->DrawInstanced(3, 1, 0, 0);
+	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$draw_edits") == 1,
+		"VS and PS with accepted DXIL replacements link one command group");
+	Check(editedDraw.list->Close());
+	TestDxilRegexReplacement(device, wrapped.Get(), ini);
 	std::filesystem::remove(record);
 	std::filesystem::remove(cache);
 	std::filesystem::remove(ini);

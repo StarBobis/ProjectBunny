@@ -3572,7 +3572,7 @@ bool DX12ResetShaderRegexMatchesLocked(std::shared_ptr<const DX12ShaderRegexCach
 std::shared_ptr<const DX12FixedShader> DX12ShaderRegexPatchLocked(UINT64 hash);
 void DX12AcquireShaderFixSnapshotLock(ID3D12PipelineState *pipelineState);
 void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState, bool needFilterValues = false);
-bool DX12ShaderRegexMatchedLocked(const Bunny::ShaderRegexConfig &group, uint64_t hash, const std::string &model);
+bool DX12ShaderRegexMatchedLocked(const Bunny::ShaderRegexConfig &group, uint64_t hash, const std::string &model, bool boundDxilPatch = false);
 
 bool ShaderModelMatchesRegex(
 	const Bunny::ShaderRegexConfig &regex, const std::string &shaderModel);
@@ -3586,7 +3586,7 @@ void AppendShaderRegexForShaderLocked(
 	uint64_t hash,
 	const std::string &shaderModel,
 	std::vector<Bunny::ShaderOverrideConfig> *regexConfigs,
-	std::unordered_set<std::wstring> *seen);
+	std::unordered_set<std::wstring> *seen, bool boundDxilPatch = false);
 
 
 void BuildShaderOverrideConfigPointers(

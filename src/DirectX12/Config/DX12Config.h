@@ -2626,10 +2626,10 @@ inline void MigotoShaderRegexParser::ParseSections(
 	for (auto &[name, edit] : edits) {
 		auto &group = shaderRegexes->at(name);
 		const bool hasEdits = edit.ChangesBytecode() || !edit.temps.empty();
-		if (hasEdits && std::erase_if(group.shaderModels, [](const std::string &model) {
+		if ((!edit.temps.empty() || !edit.declarations.empty()) && std::erase_if(group.shaderModels, [](const std::string &model) {
 			return model.size() >= 6 && model.compare(2, 3, "_6_") == 0;
 		})) {
-			warnings.push_back(group.sourcePath + L" [" + name + L"] DXIL supports match-only patterns; SM6 edits disabled");
+			warnings.push_back(group.sourcePath + L" [" + name + L"] temps and InsertDeclarations require DXBC; SM6 models disabled");
 		}
 		if (!group.pattern) {
 			if (edit.replacement && !disabled.contains(name)) {
