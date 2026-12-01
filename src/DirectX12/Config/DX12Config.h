@@ -15,6 +15,8 @@
 #include "IniClearValues.h"
 #include "InputLayoutOverride.h"
 #include "FuzzyNumericMatch.h"
+#include "IniMaskedFlags.h"
+#include "IniGraphicsConstants.h"
 #include "DxgiFormatNames.h"
 #include <cerrno>
 
@@ -1779,6 +1781,34 @@ public:
 	std::optional<DXGI_FORMAT> format;
 	D3D12_RESOURCE_DIMENSION type = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 
+	D3D12_RESOURCE_FLAGS bindMask = D3D12_RESOURCE_FLAG_NONE;
+	D3D12_RESOURCE_FLAGS bindValue = D3D12_RESOURCE_FLAG_NONE;
+
+	bool SetBindFlags(const std::wstring &setting)
+	{
+		unsigned value, mask;
+		std::wstring token;
+		if (migoto::ParseMaskedFlags(setting, value, mask, CustomResourceBindFlagNames, token) !=
+				migoto::MaskedFlagsResult::Parsed || (value & ~mask))
+			return false;
+
+		// Only these bind capabilities have explicit resource creation bits in
+		// both APIs. Looking at the currently bound view would lose other bits.
+		using Bind = CustomResourceBindFlags;
+		static constexpr std::pair<Bind, D3D12_RESOURCE_FLAGS> flags[] = {
+			{Bind::RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET},
+			{Bind::DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL},
+			{Bind::UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS},
+		};
+		for (const auto &[bind, native] : flags) {
+			const auto bit = static_cast<unsigned>(bind);
+			if (mask & bit) bindMask |= native;
+			if (value & bit) bindValue |= native;
+			mask &= ~bit;
+		}
+		return mask == 0;
+	}
+
 	migoto::FuzzyNumericMatch *FindField(std::wstring_view key)
 	{
 		if (key == L"match_byte_width") return &byteWidth;
@@ -1815,7 +1845,8 @@ public:
 
 	bool Matches(const D3D12_RESOURCE_DESC &desc, uint64_t resolution) const
 	{
-		if (!SupportsType(desc.Dimension) || (format && desc.Format != *format))
+		if (!SupportsType(desc.Dimension) || (format && desc.Format != *format) ||
+				(desc.Flags & bindMask) != bindValue)
 			return false;
 		const auto operand = [&](migoto::FuzzyMatchOperandType field, unsigned value) {
 			using Field = migoto::FuzzyMatchOperandType;
@@ -2148,6 +2179,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 		bool validDimensions = true;
 		TextureDimensionMatch dimensions;
 		const IniEntry *formatEntry = nullptr;
+		const IniEntry *bindFlagsEntry = nullptr;
 		const auto parseDrawMatch = [&](const std::wstring &value, NumericMatch &match, bool &hasMatch) {
 			if (MigotoTextureOverrideParserText::ParseNumericMatch(value, &match))
 				hasMatch = true;
@@ -2240,6 +2272,12 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 
+			if (key == L"match_bind_flags") {
+				hasDimension = true;
+				if (!bindFlagsEntry)
+					bindFlagsEntry = &entry;
+				continue;
+			}
 			if (key == L"match_format") {
 				if (entry.value.empty()) {
 					if (warnings)
@@ -2446,6 +2484,17 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			MigotoCommandListParser::ParseLinksFromEntry(key, entry.value, &config.commandLists);
 		}
 
+		if (bindFlagsEntry && !hasHash) {
+			if (!dimensions.SetBindFlags(IniDocumentText::ToLower(IniDocumentText::Trim(bindFlagsEntry->value)))) {
+				validDimensions = false;
+				if (warnings)
+					warnings->push_back(bindFlagsEntry->sourcePath + L":" + std::to_wstring(bindFlagsEntry->lineNumber) +
+						L" invalid or unsupported match_bind_flags=" + bindFlagsEntry->value + L" in [" + config.originalSection +
+						L"]; use a mask of render_target, depth_stencil or unordered_access");
+			}
+		} else if (bindFlagsEntry && warnings) {
+			warnings->push_back(L"Both hash and match_bind_flags in [" + config.originalSection + L"]; using hash");
+		}
 		if (formatEntry && !hasHash) {
 			const auto &value = formatEntry->value;
 			const auto format = ParseFormatString(value.c_str(), true);

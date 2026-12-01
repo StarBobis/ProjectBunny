@@ -26,6 +26,7 @@ drawindexed = 300, 0, 0
 | `match_mips` | 一维、二维或三维纹理的完整 mip 级数，单级纹理取 1 |
 | `match_type` | 只按资源类型筛选，可写 `Buffer`、`Texture1D`、`Texture2D` 或 `Texture3D` |
 | `match_usage` | 单独写 `default` 即可匹配目标槽中位于 DEFAULT 堆的纹理或缓冲 |
+| `match_bind_flags` | 按 DEFAULT 堆资源创建时声明的渲染目标、深度模板或无序访问能力筛选 |
 | `match_byte_width` | DEFAULT 堆缓冲区的完整分配字节数，可用数值比较或 `res_width * res_height` 等表达式。支持描述符表、命名缓冲绑定以及 GPU 地址可解析的根 CBV、SRV、UAV |
 | `match_msaa` | 二维纹理的每像素采样数，单采样为 1 |
 | `match_msaa_quality` | 二维纹理创建时指定的多重采样质量索引，普通单采样为 0 |
@@ -62,7 +63,11 @@ this = ResourceWideImage
 
 尺寸表达式的除数写成 `0` 时按 DX11 的约定用 `1` 计算。空表达式、残缺表达式、无效绘制条件、额外的未支持 `match_*` 资源条件会使整个无哈希尺寸段失效。`match_usage = default` 也可写为 `D3D11_USAGE_DEFAULT`。上传堆及自定义堆上的资源会跳过。
 
-同一段同时写 `hash` 与尺寸或格式时，按 `hash` 匹配。要让两类规则各自生效，请写成两个段。执行 `checktextureoverride` 时先处理精确哈希段，再按 `match_priority` 从低到高处理命中的资源描述段。精确哈希段的无条件 `this` 替换可以在创建 SRV 时生效。尺寸和格式段在检查绑定槽时执行，允许同一纹理按绘制条件选择不同操作。
+例如，`match_bind_flags = +render_target -unordered_access` 匹配可用作渲染目标、且没有无序访问能力的资源，即使当前通过 SRV 读取也能命中。用 `+` 要求该位为 1，用 `-` 要求为 0。可用的名称是 `render_target`（`0x20`）、`depth_stencil`（`0x40`）和 `unordered_access`（`0x80`）。十六进制按 DX11 的“值 / 掩码”书写，上例也可写成 `0x20 / 0xa0`。
+
+仅写裸名称或不带掩码的十六进制数，会要求比较全部 DX11 绑定位。DX12 无法还原完整的 DX11 绑定位，因此这种写法、包含其他位的掩码或拼写有误的标志会使整个无哈希段失效，并给出配置警告。
+
+同一段同时写 `hash` 与尺寸、格式或 `match_bind_flags` 时，按 `hash` 匹配。要让两类规则各自生效，请写成两个段。执行 `checktextureoverride` 时先处理精确哈希段，再按 `match_priority` 从低到高处理命中的资源描述段。精确哈希段的无条件 `this` 替换可以在创建 SRV 时生效。尺寸和格式段在检查绑定槽时执行，允许同一纹理按绘制条件选择不同操作。
 
 ## 替换字段
 

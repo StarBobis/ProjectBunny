@@ -5,6 +5,7 @@
 #include "IniSavedSettings.h"
 #include "IniHandler.h"
 #include "IniExpressionNumbers.h"
+#include "IniMaskedFlags.h"
 #include "User32Hooks.h"
 #include "McpAgent.h"
 
@@ -3429,75 +3430,21 @@ static bool texture_override_section_has_fuzzy_match_keys(const wchar_t *section
 }
 
 template <class T>
-static bool parse_masked_flags_field(const wstring setting, unsigned *val, unsigned *mask,
+static bool parse_masked_flags_field(const wstring &setting, unsigned *val, unsigned *mask,
 		struct EnumName_t<const wchar_t *, T> *enum_names)
 {
-	std::vector<std::wstring> tokens;
 	std::wstring token;
-	int ret, len1 = -1, len2 = -1;
-	unsigned i;
-	bool use_mask = false;
-	bool set;
-	unsigned tmp;
-
-	// Allow empty strings and 0 to indicate it matches 0 / 0xffffffff:
-	if (!setting.size() || !setting.compare(L"0")) {
-		*val = 0;
-		*mask = 0xffffffff;
+	switch (migoto::ParseMaskedFlags(setting, *val, *mask, enum_names, token)) {
+	case migoto::MaskedFlagsResult::Invalid:
+		IniWarningW(L"Invalid flag %ls\n", token.c_str());
+		return false;
+	case migoto::MaskedFlagsResult::Duplicate:
+		IniWarningW(L"Duplicate flag %ls\n", token.c_str());
+		return false;
+	default:
 		LogInfo("    Using: 0x%08x / 0x%08x\n", *val, *mask);
 		return true;
 	}
-
-	// Try parsing the field as a hex string with an optional mask:
-	ret = swscanf_s(setting.c_str(), L"0x%x%n / 0x%x%n", val, &len1, mask, &len2);
-	if ((ret == 1 && len1 == setting.length()) || (ret == 2 && len2 == setting.length())) {
-		if (ret == 1)
-			*mask = 0xffffffff;
-		LogInfo("    Using: 0x%08x / 0x%08x\n", *val, *mask);
-		return true;
-	}
-
-	tokens = split_string(&setting, L' ');
-	*val = 0;
-	*mask = 0;
-
-	for (i = 0; i < tokens.size(); i++) {
-		if (tokens[i][0] == L'+') {
-			token = tokens[i].substr(1);
-			use_mask = true;
-			set = true;
-		} else if (tokens[i][0] == L'-') {
-			token = tokens[i].substr(1);
-			use_mask = true;
-			set = false;
-		} else {
-			token = tokens[i];
-			set = true;
-		}
-
-		tmp = (unsigned)lookup_enum_val<const wchar_t*, T>
-			(enum_names, token.c_str(), (T)0);
-
-		if (!tmp) {
-			IniWarningW(L"Invalid flag %ls\n", token.c_str());
-			return false;
-		}
-
-		if ((*mask & tmp) == tmp) {
-			IniWarningW(L"Duplicate flag %ls\n", token.c_str());
-			return false;
-		}
-
-		*mask |= tmp;
-		if (set)
-			*val |= tmp;
-	}
-
-	if (!use_mask)
-		*mask = 0xffffffff;
-	LogInfo("    Using: 0x%08x / 0x%08x\n", *val, *mask);
-
-	return true;
 }
 
 static void parse_texture_override_fuzzy_match(const wchar_t *section)

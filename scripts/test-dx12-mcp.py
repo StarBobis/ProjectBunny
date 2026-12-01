@@ -617,7 +617,9 @@ def run_analysis_options(client, target, work):
     (work / "captured-graphics-texture").touch()
     # The same single-sample game SRV must satisfy only the matching TextureOverride.
     _, compute, graphics, ia = capture(graphics_shader + "checktextureoverride=ps-t3\n" +
-        "[TextureOverrideSingleSample]\nmatch_width=16\nmatch_msaa=1\nmatch_msaa_quality=0\nanalyse_options=dump_depth\n"
+        "[TextureOverrideSingleSample]\nmatch_width=16\nmatch_msaa=1\nmatch_msaa_quality=0\n"
+        "match_bind_flags=-depth_stencil -unordered_access\nanalyse_options=dump_depth\n"
+        "[TextureOverrideRequiresUav]\nmatch_width=16\nmatch_bind_flags=+unordered_access\nanalyse_options=dump_ib\n"
         "[TextureOverrideMultisampled]\nmatch_width=16\nmatch_msaa=> 1\nanalyse_options=dump_ib\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     stage_formats = " && ".join(f"{stage}-t3->format == DXGI_FORMAT_R8G8B8A8_UNORM"
