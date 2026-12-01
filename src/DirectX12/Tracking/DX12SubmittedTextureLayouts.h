@@ -33,7 +33,24 @@ private:
 
 // Called after the dump's own completion fence has been waited. Releases any completed hand-off.
 void RetireCopies(ID3D12CommandQueue *nativeQueue, UINT64 completedTicket = 0);
-void Created(ID3D12Resource *resource, const D3D12_RESOURCE_DESC &desc, D3D12_BARRIER_LAYOUT layout, bool committed);
+void Created(IUnknown *createdObject, const D3D12_RESOURCE_DESC &desc, D3D12_BARRIER_LAYOUT layout, bool committed);
+
+class QueueUse {
+public:
+	void Attach(ID3D12CommandQueue *queue);
+	void Observe() const;
+private:
+	Microsoft::WRL::ComPtr<IUnknown> identity;
+};
+
+bool HasTextureHistory(ID3D12Resource *nativeResource);
+bool NeedsSubmission(ID3D12CommandQueue *nativeQueue);
+
+#ifdef PROJECTBUNNY_DX12_AUDIT
+struct Activity { UINT64 scopes, listReads, recordingLocks, signalRetries, queueWaits; };
+Activity GetActivity();
+void FailNextCopySignal();
+#endif
 
 class Recording {
 public:
