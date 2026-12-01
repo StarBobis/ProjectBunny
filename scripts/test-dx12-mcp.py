@@ -288,6 +288,10 @@ def run_analysis_options(client, target, work):
     require(target.poll() is None, "WARP workload exited during startup")
     cfg = work / "d3dx.ini"
     base = cfg.read_text(encoding="utf-8")
+    # Startup can load the INI on a later Present and reset Hunting. Wait for
+    # the configured command to become visible before testing capture controls.
+    until(lambda: client.tool("command_lists", pid=pid), lambda page: any(
+        row["name"].lower() == "commandlistanalysisready" for row in page["items"]))
 
     def capture(rules):
         cfg.write_text(base + rules, encoding="utf-8")
@@ -1812,7 +1816,9 @@ if __name__ == "__main__":
             "[ShaderRegexProbeTrigger]\nshader_model = ps_5_0\nCheckTextureOverride = ib\n", encoding="utf-8")
         if args.analysis_options_only:
             (work / "analysis-options-bindings").touch()
-            (work / "d3dx.ini").write_text("[System]\nmcp_enabled=1\n[Hunting]\nhunting=2\n", encoding="ascii")
+            (work / "d3dx.ini").write_text(
+                "[System]\nmcp_enabled=1\n[Hunting]\nhunting=2\n[Constants]\nglobal $analysis_ready=0\n"
+                "[CommandListAnalysisReady]\n$analysis_ready=1\n", encoding="ascii")
         elif args.hunting_hud_only:
             (work / "hunting-hud-only-test").touch()
             (work / "submit-wake-test").touch()
