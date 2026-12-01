@@ -50,6 +50,12 @@
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
 
+## 2026-12-01 交接 · 第 92 轮（并行）
+
+TextureOverride 可以用 `match_depth`、`match_array`、`match_mips` 匹配底层纹理。深度适用于 3D，数组层数适用于 1D 和 2D，mip 数适用于所有纹理。仅暴露少量层或 mip 的视图仍按完整资源匹配。创建时请求完整 mip 链，会从基础维度还原实际级数。[纹理覆盖用法](../usage/dx12/texture-overrides.md)
+
+分支 `6b81074` 在集成第 89 轮代码后完成 WARP 验证，纹理尺寸、图形 SRV、计算命令三项均通过。对同一实际绘制，维持一层、一级 mip 的同一 2D 资源绑定，数组和 mip 条件均为 1 才命中，把其中一个改成 2 或为 2D 添加否定深度条件均使 `draw_has_override` 返回 0。另查验了 3D 深度、受限视图、重新绑定、resize 和离屏像素。[原生回归](../src/DirectX12/tests/texture_subresource_matching.inc)
+
 ## 2026-12-01 交接 · 第 91 轮
 
 F8 / MCP 从真实 UPLOAD 顶点缓冲区抓帧时保留 GENERIC_READ。绑定记录未携带堆信息时，抓帧准备阶段在已保活的源缓冲上查询物理堆类型，避免发出 COMMON → COPY_SOURCE 屏障。默认堆和纹理仍按跟踪状态执行原有屏障。[抓帧准备](../src/DirectX12/Resources/Dump/DX12ResourceDumpPrepare.h) · [微软的 UPLOAD 堆状态要求](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_heap_type)

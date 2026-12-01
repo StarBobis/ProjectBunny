@@ -4856,6 +4856,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 }
 
 #include "draw_override_gate.inc"
+#include "texture_subresource_matching.inc"
 
 void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 {
@@ -4920,7 +4921,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 		ini << "[Rendering]\ndraw_has_override_slots=ps-t3\n[ShaderOverrideOrderedSrv]\nhash=" << std::hex << shaderInfo.ps
 			<< (dimensionMatch ? "\nchecktextureoverride=ps-t3\n" : "\nif draw_has_override\nchecktextureoverride=ps-t3\nendif\n")
 			<< "[TextureOverrideOrderedSrv]\n"
-			<< (dimensionMatch ? "match_type=Texture2D\nmatch_width=height * array * 1 / 0\nmatch_height=res_height / 4\n"
+			<< (dimensionMatch ? "match_type=Texture2D\nmatch_width=height * array * 1 / 0\nmatch_height=res_height / 4\nmatch_array=1\nmatch_mips=1\n"
 				: "hash=01234567\nmatch_width=>1000\n")
 			<< "draw=3,15\nps-t3=ResourceTestGreen\n"
 			"run=CommandListTestBoundDraw\nps-t3=null unless_null\ndraw=3,21\nps-t3=ResourceTestLinear\n"
@@ -5208,7 +5209,9 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 	Check(commands.list->Reset(commands.allocator.Get(), nullptr));
 	Require(!runtime->callerOutputs.RestorableViews(generation), "reset invalidates the prior output binding");
 	Check(commands.list->Close());
-	if (!dimensionMatch)
+	if (dimensionMatch)
+		TestTextureSubresourceMatching(device, wrappedDevice.Get(), pipeline.Get(), root.Get(), shaderInfo.ps);
+	else
 		TestDrawOverrideGate(wrappedDevice.Get(), pipeline.Get(), root.Get(), visible.Get(), shaderInfo.ps);
 }
 

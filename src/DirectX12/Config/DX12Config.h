@@ -17,6 +17,7 @@
 #include <cerrno>
 
 #include <algorithm>
+#include <bit>
 #include <cwctype>
 #include <fstream>
 #include <iterator>
@@ -1633,14 +1634,35 @@ public:
 class TextureDimensionMatch
 {
 public:
-	migoto::FuzzyNumericMatch width, height;
+	migoto::FuzzyNumericMatch width, height, depth, array, mips;
 	D3D12_RESOURCE_DIMENSION type = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+
+	migoto::FuzzyNumericMatch *FindField(std::wstring_view key)
+	{
+		if (key == L"match_width") return &width;
+		if (key == L"match_height") return &height;
+		if (key == L"match_depth") return &depth;
+		if (key == L"match_array") return &array;
+		if (key == L"match_mips") return &mips;
+		return nullptr;
+	}
+
+	bool SupportsType(D3D12_RESOURCE_DIMENSION dimension) const
+	{
+		if (type != D3D12_RESOURCE_DIMENSION_UNKNOWN && dimension != type)
+			return false;
+		using Op = migoto::FuzzyMatchOp;
+		switch (dimension) {
+		case D3D12_RESOURCE_DIMENSION_TEXTURE1D: return height.op == Op::ALWAYS && depth.op == Op::ALWAYS;
+		case D3D12_RESOURCE_DIMENSION_TEXTURE2D: return depth.op == Op::ALWAYS;
+		case D3D12_RESOURCE_DIMENSION_TEXTURE3D: return array.op == Op::ALWAYS;
+		default: return false;
+		}
+	}
 
 	bool Matches(const D3D12_RESOURCE_DESC &desc, uint64_t resolution) const
 	{
-		if (desc.Dimension < D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
-			(type != D3D12_RESOURCE_DIMENSION_UNKNOWN && desc.Dimension != type) ||
-			(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && height.op != migoto::FuzzyMatchOp::ALWAYS))
+		if (!SupportsType(desc.Dimension))
 			return false;
 		const auto operand = [&](migoto::FuzzyMatchOperandType field, unsigned value) {
 			using Field = migoto::FuzzyMatchOperandType;
@@ -1661,7 +1683,18 @@ public:
 				return false;
 			return expr.matches_common(value, operand(expr.rhs_type1, expr.val) * operand(expr.rhs_type2, 1));
 		};
-		return matches(width, static_cast<unsigned>(desc.Width)) && matches(height, desc.Height);
+		if (!matches(width, static_cast<unsigned>(desc.Width)) || !matches(height, desc.Height))
+			return false;
+		const auto &slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? depth : array;
+		if (!matches(slices, desc.DepthOrArraySize))
+			return false;
+		if (mips.op == migoto::FuzzyMatchOp::ALWAYS || desc.MipLevels)
+			return matches(mips, desc.MipLevels);
+		// The tracker can retain the creation request. Zero requested the full
+		// chain; array length never contributes to its number of levels.
+		const unsigned volumeDepth = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? desc.DepthOrArraySize : 1;
+		const auto largest = (std::max)({static_cast<unsigned>(desc.Width), desc.Height, volumeDepth});
+		return matches(mips, static_cast<unsigned>(std::bit_width(largest)));
 	}
 };
 
@@ -2050,12 +2083,11 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 
-			if (key == L"match_width" || key == L"match_height") {
+			if (auto *expr = dimensions.FindField(key)) {
 				hasDimension = true;
-				auto &expr = key == L"match_width" ? dimensions.width : dimensions.height;
 				const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				const wchar_t *error = nullptr;
-				const auto parsed = migoto::ParseFuzzyNumericMatch(value.c_str(), &expr, error);
+				const auto parsed = migoto::ParseFuzzyNumericMatch(value.c_str(), expr, error);
 				if (value.empty() || value.find_last_of(L" =!<>*/") == value.size() - 1 ||
 					parsed == migoto::FuzzyParseResult::Invalid)
 					validDimensions = false;
@@ -2243,7 +2275,10 @@ inline void MigotoTextureOverrideParser::ParseSections(
 		}
 
 		if (hasDimension && !hasHash) {
-			if (!validDimensions || hasHashKey || config.hasVertexLimitRaise || !config.preSkinCsSrvResources.empty()) {
+			const bool hasMatchingType = dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE1D) ||
+				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
+				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+			if (!hasMatchingType || !validDimensions || hasHashKey || config.hasVertexLimitRaise || !config.preSkinCsSrvResources.empty()) {
 				DX12_LOG("TextureOverride", "section=%ls,invalid_dimension_rule", config.section.c_str());
 				continue;
 			}
