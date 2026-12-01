@@ -4983,12 +4983,12 @@ void LoadConfigFile()
 	G->EXPORT_BINARY = GetIniBool(L"Rendering", L"export_binary", false, NULL);
 	G->DumpUsage = GetIniBool(L"Rendering", L"dump_usage", false, NULL);
 
-	G->IniParamsReg = GetIniInt(L"Rendering", L"ini_params", 120, NULL);
-	G->decompiler_settings.IniParamsReg = G->IniParamsReg;
-	if (G->IniParamsReg >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) {
-		IniWarningW(L"Option ini_params=%i out of range\n - [%ls]\n", G->IniParamsReg, INI_FILENAME);
-		G->IniParamsReg = -1;
-	}
+	static_assert(migoto::ShaderResourceSlotCount == D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+	const int iniParamsRegister = GetIniInt(L"Rendering", L"ini_params", migoto::DefaultIniParamsRegister, NULL);
+	G->decompiler_settings.IniParamsReg = iniParamsRegister;
+	G->IniParamsReg = migoto::IniParamsBindingRegister(iniParamsRegister);
+	if (iniParamsRegister != G->IniParamsReg)
+		IniWarningW(L"Option ini_params=%i out of range\n - [%ls]\n", iniParamsRegister, INI_FILENAME);
 
 	// Automatic section
 	G->decompiler_settings.fixSvPosition = GetIniBool(L"Rendering", L"fix_sv_position", false, NULL);

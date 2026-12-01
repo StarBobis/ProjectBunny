@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "Config/DX12Config.h"
+#include "ConfiguredTextureSlots.h"
 
 namespace Bunny {
 
@@ -140,6 +141,7 @@ public:
 	bool hasAlphaBlend = false;
 	bool callerGraphics = false;
 	bool localComputeIniParams = false;
+	int iniParamsRegister = migoto::DefaultIniParamsRegister;
 	unsigned blendFactorMask = 0;
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
 	unsigned sampleMask = 0xffffffffu;
@@ -228,7 +230,8 @@ public:
 
 	static void BuildRegistry(
 		const CommandListMap &commandLists,
-		std::unordered_map<std::wstring, DX12CustomShaderElementSpec> *registry)
+		std::unordered_map<std::wstring, DX12CustomShaderElementSpec> *registry,
+		int iniParamsRegister = migoto::DefaultIniParamsRegister)
 	{
 		if (!registry)
 			return;
@@ -237,8 +240,10 @@ public:
 			if (!IsCustomShaderSectionName(item.first))
 				continue;
 			DX12CustomShaderElementSpec spec;
-			if (BuildSpec(item.second, &spec))
+			if (BuildSpec(item.second, &spec)) {
+				spec.iniParamsRegister = iniParamsRegister;
 				(*registry)[item.first] = std::move(spec);
+			}
 		}
 	}
 

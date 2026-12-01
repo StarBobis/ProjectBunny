@@ -1711,8 +1711,15 @@ bool DX12ModRuntimeLoad(
 	// bodies can never diverge.
 	std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec>
 		customShaderElements;
-	Bunny::DX12CustomShaderElementParser::BuildRegistry(
-		commandLists, &customShaderElements);
+	int iniParamsRegister = migoto::DefaultIniParamsRegister;
+	if (iniLoad.document.GetString(L"Rendering", L"ini_params", &option)) {
+		const auto requested = Vm::ReadEarlyIniInteger(option, huntingMode);
+		if (requested)
+			iniParamsRegister = migoto::IniParamsBindingRegister(*requested);
+		if (!requested || *requested != iniParamsRegister)
+			iniLoad.warnings.push_back(L"Invalid [Rendering] ini_params = " + option);
+	}
+	Bunny::DX12CustomShaderElementParser::BuildRegistry(commandLists, &customShaderElements, iniParamsRegister);
 	if (!presets.empty() || !shaderOverrides.empty())
 		BindGraphicsShaderBodies(iniLoad.document, customShaderElements, !shaderOverrides.empty());
 	// Reflection and PSO creation share owned bytecode for this configuration.

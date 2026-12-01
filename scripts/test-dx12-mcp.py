@@ -966,6 +966,25 @@ def run(client, target, work):
         data[first:first + len(words)] = words
         check_dispatch(rules, struct.pack("<12I", *data), 1234)
 
+    # Keep every ordinary slot explicitly null so only the configured IniParams
+    # register can return the value written by this CustomShader after F10.
+    param_shader = ("Texture1D<float4> old:register(t120);Texture1D<float4> pair[2]:register(t12);"
+                    "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)]void main(){"
+                    "dst.Store4(0,uint4(11,old.Load(int2(7,0)).x,pair[0].Load(int2(7,0)).x,pair[1].Load(int2(7,0)).x));}")
+    param_slots = "cs-t120=null\ncs-t12=null\ncs-t13=null\nx7=19"
+    for setting, scope, values in (("6+7", "compute_ini_params=local\n", [11, 0, 0, 19]),
+                                    ("12", "", [11, 0, 19, 0]), ("-1", "", [11, 0, 0, 0]),
+                                    ("128", "", [11, 0, 0, 0]), ("$missing", "", [11, 19, 0, 0]),
+                                    (None, "", [11, 19, 0, 0])):
+        rendering = f"[Rendering]\nini_params={setting}\n" if setting is not None else ""
+        write_game_uav(param_shader, scope + param_slots, 0, values, rendering)
+
+    edge_shader = ("Texture1D<float4> first:register(t0);Texture1D<float4> last:register(t127);"
+                   "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)]void main(){"
+                   "dst.Store3(0,uint3(17,first.Load(int2(0,0)).y,last.Load(int2(0,0)).y));}")
+    for register, output in ((0, [17, 23, 0]), (127, [17, 0, 23])):
+        write_game_uav(edge_shader, "cs-t0=null\ncs-t127=null\ny=23", 0, output, f"[Rendering]\nini_params={register}\n")
+
     # The host dispatches one group. The custom shader reads three from the final
     # twelve bytes, and writes exactly three elements into the inherited game UAV.
     write_game_uav("RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)]"
@@ -1104,6 +1123,9 @@ def run(client, target, work):
                   "cs-t13=ResourceVolume\ncs-t14=ResourceCube\ncs-t15=ResourceCubes")
     file_resources = file_resources.replace("filename=Flat.dds\n", "filename=Flat.dds\ncolor_space=sRGB\n")  # R32_UINT has no sRGB pair.
     file_resources += "[ResourceFileAlias]\n"
+    write_game_uav("Texture1D<uint> ordinary:register(t13);RWByteAddressBuffer dst:register(u0);"
+                   "[numthreads(1,1,1)]void main(){dst.Store(0,ordinary.Load(int2(3,0)));}",
+                   "cs-t13=ResourceLine", 0, [13], file_resources + "[Rendering]\nini_params=13\n")
     # File metadata is read from whole resources, including 1D arrays and volumes.
     extents = ("ResourceLine->width == 4 && ResourceLine->height == 1 && ResourceStripes->height == 1"
                " && ResourceFlat->height == 2 && ResourceLayers->width == 4"

@@ -60,7 +60,9 @@ run = CommandListApply
 
 独立 Present 和普通 Dispatch 可以写 `post reset_per_frame_limits = CustomShader名称`。在绘制覆盖的 post 阶段，用 `post run = CommandList重置` 调用含有 `reset_per_frame_limits` 的命令列表。
 
-计算 `CustomShader` 可设置 `compute_ini_params = local`。此时该次调用的 `xN/yN/zN/wN` 从零开始，按执行顺序写入和读取，供其 `t120` 的 `IniParams` 使用。局部值在调用结束后释放，其他命令列表继续使用自己的参数。默认模式沿用全局 `IniParams`。
+计算 `CustomShader` 可设置 `compute_ini_params = local`。此时该次调用的 `xN/yN/zN/wN` 从零开始，按执行顺序写入和读取，供该计算着色器的 `IniParams` 使用。局部值在调用结束后释放，其他命令列表继续使用自己的参数。默认模式沿用全局 `IniParams`。
+
+独立计算着色器默认从 `t120` 读取一维 `float4` 参数纹理。`[Rendering]` 中的 `ini_params = 13` 把它移到 `t13`，对应 HLSL 声明为 `Texture1D<float4> IniParams : register(t13);`。若该槽位于一组纹理寄存器中，只替换该元素。可用槽位为 0–127，负数关闭自动绑定，128 及以上同样关闭并产生配置告警。F10 后生效。
 
 ## 修改游戏顶点输入布局
 

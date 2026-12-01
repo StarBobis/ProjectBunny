@@ -8,6 +8,15 @@
 
 namespace migoto {
 
+inline constexpr int DefaultIniParamsRegister = 120;
+inline constexpr unsigned ShaderResourceSlotCount = 128;
+
+// DX11 retains negative values as disabled and warns when an upper bound is exceeded.
+constexpr int IniParamsBindingRegister(int configured)
+{
+	return configured < static_cast<int>(ShaderResourceSlotCount) ? configured : -1;
+}
+
 enum class TextureSlotKind { IndexBuffer, VertexBuffer, PixelSrv, VertexSrv, ComputeSrv };
 
 struct ConfiguredTextureSlot {
@@ -39,7 +48,7 @@ inline bool ParseTextureSlotToken(std::wstring token, std::vector<ConfiguredText
 		kind = TextureSlotKind::IndexBuffer;
 	} else {
 		std::wstring_view index(token);
-		unsigned limit = 128;
+		unsigned limit = ShaderResourceSlotCount;
 		if (index.substr(0, 2) == L"vb") {
 			kind = TextureSlotKind::VertexBuffer;
 			index.remove_prefix(2);

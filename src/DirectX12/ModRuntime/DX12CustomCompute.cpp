@@ -151,8 +151,8 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 		}
 		if (binding.BindCount > maxBindings - program->bindings.size())
 			return {};
-		const bool params = binding.Type == D3D_SIT_TEXTURE && binding.BindCount == 1 && binding.BindPoint == 120 &&
-			binding.Dimension == D3D_SRV_DIMENSION_TEXTURE1D;
+		const bool iniParamsType = binding.Type == D3D_SIT_TEXTURE && binding.Dimension == D3D_SRV_DIMENSION_TEXTURE1D &&
+			binding.ReturnType == D3D_RETURN_TYPE_FLOAT;
 		const bool buffer = binding.Dimension == D3D_SRV_DIMENSION_BUFFER;
 		const bool texture = binding.Dimension == D3D_SRV_DIMENSION_TEXTURE1D || binding.Dimension == D3D_SRV_DIMENSION_TEXTURE1DARRAY ||
 			binding.Dimension == D3D_SRV_DIMENSION_TEXTURE2D || binding.Dimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY ||
@@ -186,8 +186,11 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 			}
 		}
 		const auto layout = srv || uav ? DX12ComputeViewLayout::FromReflection(binding, structured, raw, counter) : DX12ComputeViewLayout{};
-		for (UINT element = 0; element < binding.BindCount; ++element)
-			program->bindings.push_back({type, binding.BindPoint + element, params, structured, binding.Dimension, raw, constantWindow, usedInlineWords, layout});
+		for (UINT element = 0; element < binding.BindCount; ++element) {
+			const UINT slot = binding.BindPoint + element;
+			const bool params = iniParamsType && spec.iniParamsRegister >= 0 && slot == static_cast<UINT>(spec.iniParamsRegister);
+			program->bindings.push_back({type, slot, params, structured, binding.Dimension, raw, constantWindow, usedInlineWords, layout});
+		}
 	}
 	std::array<D3D12_ROOT_PARAMETER, 2> tables{};
 	UINT tableCount = 0;

@@ -2,6 +2,8 @@
 class IniParameterStateScope {
     decltype(G->iniParams) old_params = G->iniParams;
     int old_reserved = G->iniParamsReserved;
+    int old_register = G->IniParamsReg;
+    decltype(G->decompiler_settings.IniParamsReg) old_decompiler_register = G->decompiler_settings.IniParamsReg;
     bool old_run = G->constants_run;
 public:
     IniParameterStateScope()
@@ -13,6 +15,7 @@ public:
     ~IniParameterStateScope()
     {
         OverrideSave.Reset(nullptr); pending_post_command_lists.clear();
+        G->IniParamsReg = old_register; G->decompiler_settings.IniParamsReg = old_decompiler_register;
         G->iniParams = std::move(old_params); G->iniParamsReserved = old_reserved; G->constants_run = old_run;
     }
 };
@@ -76,11 +79,14 @@ void test_f007()
         !ParseIniParamName(L"x", &index, nullptr), "F007: reject missing parser inputs/outputs");
 
     IniParameterStateScope state; AuditConfigScope config;
+    config.load("", 0, true, "", "ini_params=128\n");
+    require_batch(G->IniParamsReg == -1 && G->decompiler_settings.IniParamsReg == 128,
+        "F007: out-of-range IniParams disables binding while preserving the decompiler's requested register");
     config.load("x-1=100\ny4294967295=100\nz2147483647=100\nw999999999999999999999999=100\n"
         "x=3\ny=9\nx3=5\n"
         "[PresetParamBounds]\nx-1=7\ny4294967295=7\nx3=8\n"
         "[PresetPendingLarge]\nx3=30\ntransition=100000\n"
-        "[KeyParamBounds]\nkey=VK_F24\ntype=cycle\nx-1=1,2\ny4294967295=1,2\nx3=2,4\n", 0, true);
+        "[KeyParamBounds]\nkey=VK_F24\ntype=cycle\nx-1=1,2\ny4294967295=1,2\nx3=2,4\n", 0, true, "", "ini_params=6+7\n");
     require_batch(G->iniParamsReserved == 4, "F007: Constants, presets and cycle parsing reserve only valid indices");
     auto& preset = presetOverrides.at(L"presetparambounds");
     require_batch(preset.mOverrideParams.size() == 1 && preset.mOverrideParams.begin()->first.idx == 3,
@@ -88,6 +94,11 @@ void test_f007()
     BatchDevice device; IniParameterDeviceResources resources(device);
     require_batch(SUCCEEDED(device.device->CreateIniParamResources()), "F007: actual production parameter allocation");
     device.wrapper->Bind3DMigotoResources(); device.wrapper->InitIniParams();
+    ComPtr<ID3D11ShaderResourceView> at13, at120;
+    device.context->CSGetShaderResources(13, 1, &at13);
+    device.context->CSGetShaderResources(120, 1, &at120);
+    require_batch(G->IniParamsReg == 13 && at13.Get() == device.device->mIniResourceView && !at120,
+        "F007: computed ini_params relocates the actual CS binding and leaves the old slot free");
     require_batch(G->iniParams.size() == 4 && G->iniParams[0].x == 3 && G->iniParams[3].x == 5,
         "F007: actual Constants list executes valid assignments after rejecting malformed names");
 
@@ -127,6 +138,7 @@ void test_f007()
     output.close(); require_batch(output.good(), "F007: write corrected smaller configuration");
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, config.config.c_str());
     ReloadConfig(device.device);
+    require_batch(G->IniParamsReg == 120, "F007: reload without ini_params restores the default register");
     require_batch(G->iniParamsReserved == 1 && G->iniParams.size() == 1 && CurrentTransition.params.empty() && OverrideSave.params.empty(),
         "F007: production reload clears old transitions/saves before shrinking CPU/GPU storage");
     CurrentTransition.UpdateTransitions(device.device);
