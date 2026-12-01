@@ -106,7 +106,7 @@ if ResourceAlbedo->width == 2048 && ResourceAlbedo->mips > 1
 endif
 ```
 
-Resource 段用整数显式填写的 `width`、`height`、`array` 和 `mips` 各自优先，包括 0。字段省略或填 -1 时读取实际资源。即使捕获的视图只包含一个 mip 或数组切片，getter 也会读取完整分配。
+Resource 段的 `width`、`height`、`array` 和 `mips` 接受整数和静态表达式，例如 `width = $base * 2`。加载 INI 和按 F10 重载时，先读取本次 `[Constants]` 的变量声明，按各资源段所在的命名空间求值，随后才执行普通赋值命令。小数向零截断，显式填写的 0 有效。字段省略、结果为 -1 或表达式无效时，getter 读取实际资源。即使捕获的视图只包含一个 mip 或数组切片，getter 也会读取完整分配。
 
 | 实际资源 | `->array` | `->mips` |
 | --- | --- | --- |

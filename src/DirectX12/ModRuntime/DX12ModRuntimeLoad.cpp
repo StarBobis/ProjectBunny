@@ -1483,7 +1483,7 @@ bool DX12ModRuntimeLoad(
 	// Preserve DX11 load order when multiple valid options sample random().
 	DX12HuntingHotkeys::Bindings huntingKeys;
 	huntingKeys.ReadForegroundSettings(iniLoad.document, iniLoad.warnings);
-	Bunny::MigotoResourceParser::ParseSections(iniLoad.document, &resources, &iniLoad.warnings);
+	const auto resourceColorSpace = Bunny::MigotoResourceParser::ReadDefaultColorSpace(iniLoad.document, iniLoad.warnings);
 	const auto cleanup = Bunny::DX12ConstantsVmUtils::ReadCleanupPolicy(iniLoad.document);
 	huntingKeys.ReadInputSettings(iniLoad.document, iniLoad.warnings, DX12HuntingHotkeys::Instance().NeedsInitialInputSetting());
 	const auto shortcuts = ReadExpressionShortcutPolicy(iniLoad.document, configPath);
@@ -1500,8 +1500,9 @@ bool DX12ModRuntimeLoad(
 	});
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
 	Bunny::NamedFrameLimits resourceLimits;
-	auto parseShaderSections = [&](Vm::GlobalVariables &declarations) {
-		resourceLimits = Bunny::ReadResourceFrameLimits(iniLoad.document, huntingMode, declarations, iniLoad.warnings);
+	auto parseDeclaredSections = [&](Vm::GlobalVariables &declarations) {
+		resourceLimits = Bunny::MigotoResourceParser::ParseSections(iniLoad.document, resources, resourceColorSpace,
+			huntingMode, declarations, iniLoad.warnings);
 		Bunny::ReadPresetSettings(presets, iniLoad.document, iniLoad.warnings, huntingMode, declarations);
 		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings, &declarations);
 		const Bunny::ShaderFilterParseContext context{huntingMode, &declarations};
@@ -1512,10 +1513,10 @@ bool DX12ModRuntimeLoad(
 	if (runConstants) {
 		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
-			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseShaderSections);
+			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections);
 	} else {
 		Vm::GlobalVariables empty;
-		parseShaderSections(empty);
+		parseDeclaredSections(empty);
 	}
 	if (settings.status != Vm::SettingsPublishStatus::Applied) {
 		if (statusMessage) {
