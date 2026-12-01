@@ -1116,7 +1116,8 @@ static ComPtr<ID3D12Resource> BoundStoreUpload(ID3D12Device *device, ID3D12Graph
 }
 
 static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
-	const DX12CustomComputeSession *session, UINT64 generation, const std::wstring &resource)
+	const DX12CustomComputeSession *session, UINT64 generation, const std::wstring &resource,
+	std::shared_ptr<const DX12TextureView> *texture = nullptr)
 {
 	if (generation != DX12ModGetReloadGenerationFast())
 		return {};
@@ -1127,18 +1128,29 @@ static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *
 		(session && (session->writtenBuffers.contains(name) || session->writtenTextures.contains(name))))
 		return {};
 
-	// A GPU-owned working buffer supersedes its initialization upload. Waiting
-	// for this list while recording would deadlock and reading the upload would
-	// publish stale contents. Only publish an authoritative immutable buffer.
-	if (!EnsureLoadedResourceForCommandList(device, reference.name))
+	// A GPU-owned working resource supersedes its initialization upload. Only
+	// pin authoritative immutable bytes, never wait for this recording to execute.
+	std::shared_ptr<const DX12TextureView> view;
+	if (texture) {
+		// Recording/session overrides were checked above. A file view can also
+		// be the pinned value of a reference whose source name has since changed.
+		const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(device, nullptr, nullptr, reference.name, view);
+		if (result != DX12NamedTextureResult::OtherResource &&
+			(result != DX12NamedTextureResult::Resolved || !view || !view->resource))
+			return {};
+	}
+	if (!view && !EnsureLoadedResourceForCommandList(device, reference.name))
 		return {};
 	DX12ComputeBufferSnapshot upload;
 	AcquireSRWLockShared(&gModLock);
 	const auto config = gModResources.find(reference.name);
 	const auto loaded = gLoadedResources.find(reference.name);
-	if (config != gModResources.end() && !config->second.recordingComputeResource &&
-		loaded != gLoadedResources.end() && !loaded->second.uavResource && !loaded->second.primaryTextureView) {
-		upload = {loaded->second.resource, loaded->second.byteWidth, loaded->second.stride, loaded->second.format};
+	if (generation == gReloadGeneration && config != gModResources.end() && !config->second.recordingComputeResource &&
+		loaded != gLoadedResources.end() && !loaded->second.uavResource) {
+		if (view && view == loaded->second.primaryTextureView)
+			*texture = std::move(view);
+		else if (!view && !loaded->second.primaryTextureView)
+			upload = {loaded->second.resource, loaded->second.byteWidth, loaded->second.stride, loaded->second.format};
 	}
 	ReleaseSRWLockShared(&gModLock);
 	ComPtr<ID3D12Device> owner;
@@ -1149,7 +1161,29 @@ static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *
 	return upload;
 }
 
-void DX12DumpNamedBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+static const char *TextureDumpSkipReason(const DX12TextureView &view)
+{
+	const auto desc = view.resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
+		return "unsupported_texture_dimension";
+	DX12CapturedTextureRange range;
+	if (!range.Set(desc, view.desc, view.gameAllocation) || range.firstSubresource ||
+		range.mipCount != desc.MipLevels || range.sliceCount != desc.DepthOrArraySize || view.desc.Format != desc.Format)
+		return "partial_or_reinterpreted_view";
+	if (!view.fileUpload || view.gameAllocation || desc.Flags != D3D12_RESOURCE_FLAG_NONE)
+		return "no_immutable_texture_upload";
+	return nullptr;
+}
+
+static void LogCommandDumpSkip(const wchar_t *directory, UINT64 number, const std::wstring &label, const char *reason)
+{
+	char fields[4096];
+	sprintf_s(fields, "\"func\":\"CommandDumpSkipped\",\"occurrence\":%llu,\"reason\":\"%s\"", number, reason);
+	DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "target", label.c_str());
+	DX12FrameAnalysisState::LogJsonFields(fields, directory);
+}
+
+void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const DX12CustomComputeSession *session, UINT64 generation, const Bunny::CommandListAction &action)
 {
 	wchar_t directory[MAX_PATH];
@@ -1157,12 +1191,22 @@ void DX12DumpNamedBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *comman
 	if (!device || !commandList || !action.dump || !DX12FrameAnalysisState::ReserveCommandDump(directory, number))
 		return;
 	DX12ComputeBufferSnapshot upload;
+	std::shared_ptr<const DX12TextureView> texture;
 	{
 		std::lock_guard bindings(gDX12ComputeBindingMutex);
-		upload = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, action.resource);
+		upload = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, action.resource, &texture);
 	}
-	if (!upload.resource || upload.byteWidth > SIZE_MAX || upload.byteWidth > upload.resource->GetDesc().Width)
+	if (texture) {
+		if (const char *reason = TextureDumpSkipReason(*texture))
+			LogCommandDumpSkip(directory, number, action.dump->label, reason);
+		else if (!DX12FrameAnalysis::WriteCommandTexture(directory, number, action.dump->label, *texture))
+			LogCommandDumpSkip(directory, number, action.dump->label, "texture_write_failed");
 		return;
+	}
+	if (!upload.resource || upload.byteWidth > SIZE_MAX || upload.byteWidth > upload.resource->GetDesc().Width) {
+		LogCommandDumpSkip(directory, number, action.dump->label, "no_immutable_upload");
+		return;
+	}
 	const D3D12_RANGE range{0, static_cast<SIZE_T>(upload.byteWidth)}, noWrite{};
 	void *mapped = nullptr;
 	if (FAILED(upload.resource->Map(0, &range, &mapped)))

@@ -44,14 +44,17 @@ post analyse_options = persist dump_vb
 
 使用传统 ResourceBarrier 的深度目标按抓帧结束时的物理资源状态读回。若只观察到部分子资源的转换，无法确认整张纹理的状态，绑定记录会标记 `unknown_depth_resource_state`。标记会保留对应的绘制和 DSV 信息。
 
-### 在命令列表中导出命名缓冲
+### 在命令列表中导出命名资源
 
-在绘制或派发覆盖中写 `dump = Resource名称`，F8 实际采集的那一帧会把当前上传缓冲写入捕获目录。省略格式时同时生成 `.buf` 和 `.txt`。只需要一种格式时，在目标前写 `buf` 或 `txt`。二进制保存全部资源字节，文本按完整的 16 字节寄存器显示浮点分量。
+在绘制或派发覆盖中写 `dump = Resource名称`，F8 实际采集的那一帧会把资源写入捕获目录。命名上传缓冲默认同时生成 `.buf` 和 `.txt`。只需要一种缓冲格式时，在目标前写 `buf` 或 `txt`。二进制保存全部资源字节，文本按完整的 16 字节寄存器显示浮点分量。
+
+对从 DDS 或其他受支持图像加载的二维纹理，`dump = dds Resource名称` 和 `dump = Resource名称` 都会生成 DDS。导出使用加载后的像素及其颜色空间。抓帧前修改磁盘文件时，已驻留的纹理仍导出原内容，F10 重新加载后才会使用新图像。在 `[Hunting]` 中设置 `dump_mips = 1` 会保留全部 mip、数组切片与立方体面。设为 `0` 只导出第一面的最高分辨率图像。
 
 ```ini
 [ShaderOverrideCapture]
 hash = 0123456789abcdef
 dump = buf ResourceWeights
+dump = dds ResourceAlbedo
 post run = CommandListCaptureAfter
 
 [CommandListCaptureAfter]
@@ -60,7 +63,7 @@ dump = txt ResourceWeights
 
 默认和 `pre dump` 在调用前执行。图形覆盖使用上面的 `post run` 写法在绘制后导出。普通 Dispatch 还可直接写 `post dump = ResourceWeights`。使用 `ref` 别名时读取该次执行时指向的资源，文件名保留命令中写的目标。每次执行都有独立序号，例如 `cmd-000001-[ShaderOverrideCapture]-ResourceWeights.buf`。段名或目标中的 Windows 文件名保留字符会替换成下划线。
 
-当前支持命名资源的驻留上传缓冲，包括从 `filename` 或 `data` 加载的内容。空资源、纹理、绑定槽、资源区间和已有 GPU 写入或命令列表快照的缓冲均跳过。文件在记录命令列表时写出，随后重放同一份已录制列表不会重复导出。
+可导出的纹理必须是文件加载器创建的完整只读视图，或对该视图的命名引用。GPU 复制得到的新纹理、截取的游戏纹理、部分视图以及 1D 和 3D 纹理会跳过。`log.jsonl` 的 `CommandDumpSkipped` 行给出段名、目标和原因。命名缓冲已有 GPU 写入或命令列表快照时也会跳过。绑定槽和资源区间暂不支持。文件在录制命令列表时写出，随后重放同一份已录制列表不会重复导出。
 
 ## 读数据
 

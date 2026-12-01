@@ -4,6 +4,8 @@
 
 #include "DX12DescriptorArena.h"
 
+struct DX12TextureView;
+
 class DX12FrameAnalysis
 {
 public:
@@ -51,6 +53,8 @@ public:
 
 	static bool WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
 		unsigned formats, const void *data, UINT64 bytes, UINT stride);
+	static bool WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
+		const DX12TextureView &texture);
 
 	static bool GetPath(wchar_t *path, size_t pathCount)
 	{

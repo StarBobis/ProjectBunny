@@ -5,6 +5,7 @@
 #include "DX12Tracking.h"
 #include "DX12Runtime.h"
 #include "Config/DX12ShaderDirectory.h"
+#include "Config/DX12HuntingHotkeys.h"
 #include "StagedFile.h"
 #include <wrl/wrappers/corewrappers.h>
 #include "DX12Resources.h"
@@ -188,8 +189,7 @@ static bool PublishNewDumpFile(const std::wstring &name, const wchar_t *mode, co
 	return error == ERROR_SUCCESS || skipped;
 }
 
-bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
-	unsigned formats, const void *data, UINT64 bytes, UINT stride)
+static std::wstring CommandDumpBase(const wchar_t *directory, UINT64 number, const std::wstring &label)
 {
 	wchar_t prefix[40];
 	swprintf_s(prefix, L"cmd-%06llu-", number);
@@ -197,6 +197,44 @@ bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 numb
 	// Leave room for the temporary suffix used by StagedFile. Retain the
 	// occurrence number even when the authored section/target exceeds MAX_PATH.
 	base += base.size() + label.size() + 40 < MAX_PATH ? label : L"...";
+	return base;
+}
+
+bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
+	const DX12TextureView &texture)
+{
+	DumpTask task;
+	task.isTexture = true;
+	task.desc = texture.resource->GetDesc();
+	task.binding.descriptor.hasSrvDesc = true;
+	task.binding.descriptor.srvDesc = texture.desc;
+	task.dumpMipmaps = DX12HuntingHotkeys::Instance().FrameCaptureSettings().dumpMipmaps;
+	const UINT count = task.dumpMipmaps ? UINT(task.desc.DepthOrArraySize) * task.desc.MipLevels : 1;
+	task.textureLayouts.resize(count);
+	task.textureRows.resize(count);
+	task.textureRowSizes.resize(count);
+	texture.device->GetCopyableFootprints(&task.desc, 0, count, 0, task.textureLayouts.data(),
+		task.textureRows.data(), task.textureRowSizes.data(), &task.copyBytes);
+	if (!task.copyBytes || task.copyBytes > SIZE_MAX || task.copyBytes > texture.fileUpload->GetDesc().Width)
+		return false;
+
+	const std::wstring name = CommandDumpBase(directory, number, label) + L".dds";
+	const D3D12_RANGE read{0, static_cast<SIZE_T>(task.copyBytes)}, noWrite{};
+	void *mapped = nullptr;
+	if (FAILED(texture.fileUpload->Map(0, &read, &mapped)))
+		return false;
+	bool skipped = false;
+	const bool written = PublishNewDumpFile(name, L"wbx", [&](FILE *file) {
+		return DX12ResourceDumpDdsUtils::WriteTexture2DFile(file, task, mapped);
+	}, skipped);
+	texture.fileUpload->Unmap(0, &noWrite);
+	return written && !skipped;
+}
+
+bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
+	unsigned formats, const void *data, UINT64 bytes, UINT stride)
+{
+	const auto base = CommandDumpBase(directory, number, label);
 	DumpTask task;
 	task.sourceKind = DumpTaskSource::Resource;
 	task.copyBytes = bytes;

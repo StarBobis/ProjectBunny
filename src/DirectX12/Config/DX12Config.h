@@ -579,7 +579,7 @@ enum class CommandListActionKind
 	SetInputLayoutElement,
 	ResetPerFrameLimit,
 	AnalyseOptions,
-	DumpBuffer
+	DumpResource
 };
 
 inline bool IsIndirectGraphicsDraw(CommandListActionKind kind)
@@ -606,7 +606,7 @@ struct InputLayoutCommand {
 	std::wstring indexExpression;
 };
 
-struct NamedBufferDump {
+struct NamedResourceDump {
 	std::wstring label;
 	unsigned formats = 0;
 };
@@ -625,7 +625,7 @@ public:
 	std::shared_ptr<const PresetCommand> presetCommand;
 	std::shared_ptr<const InputLayoutCommand> inputLayout;
 	std::shared_ptr<const migoto::UavClearValues> clearValues;
-	std::shared_ptr<const NamedBufferDump> dump;
+	std::shared_ptr<const NamedResourceDump> dump;
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
@@ -1199,9 +1199,9 @@ inline bool ParseNamedUavClear(const std::wstring &value, CommandListAction &act
 	return true;
 }
 
-inline bool ParseNamedBufferDump(const std::wstring &value, const std::wstring &section, CommandListAction &action)
+inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring &section, CommandListAction &action)
 {
-	NamedBufferDump dump;
+	NamedResourceDump dump;
 	for (size_t pos = value.find_first_not_of(L" \t"); pos != std::wstring::npos;) {
 		const auto end = value.find_first_of(L" \t", pos);
 		const auto option = IniDocumentText::ToLower(value.substr(pos, end - pos));
@@ -1209,6 +1209,8 @@ inline bool ParseNamedBufferDump(const std::wstring &value, const std::wstring &
 			dump.formats |= DX12AnalysisOptions::Binary;
 		else if (option == L"txt")
 			dump.formats |= DX12AnalysisOptions::Text;
+		else if (option == L"dds")
+			dump.formats |= DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_DDS);
 		else {
 			action.resource = value.substr(pos);
 			if (section.empty() || !MigotoIniCommandListUtils::IsResourceAssignmentKey(action.resource))
@@ -1218,8 +1220,8 @@ inline bool ParseNamedBufferDump(const std::wstring &value, const std::wstring &
 			for (auto &ch : dump.label)
 				if (ch < 32 || wcschr(L"<>:\"/\\|?*", ch))
 					ch = L'_';
-			action.dump = std::make_shared<const NamedBufferDump>(std::move(dump));
-			action.kind = CommandListActionKind::DumpBuffer;
+			action.dump = std::make_shared<const NamedResourceDump>(std::move(dump));
+			action.kind = CommandListActionKind::DumpResource;
 			return true;
 		}
 		pos = value.find_first_not_of(L" \t", end);
@@ -1242,7 +1244,7 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return bool(action->presetCommand);
 	}
 	if (key == L"dump" || key == L"pre dump")
-		return ParseNamedBufferDump(value, section, *action);
+		return ParseNamedResourceDump(value, section, *action);
 	if (key == L"store" || key == L"pre store") {
 		const auto first = value.find(L',');
 		const auto second = first == std::wstring::npos ? first : value.find(L',', first + 1);
@@ -1482,7 +1484,7 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	}
 	else if (IsIndirectGraphicsDraw(action->kind) ||
 	         (action->kind == CommandListActionKind::StoreBufferFloat && action->target.kind == CommandListTargetKind::Unknown) ||
-	         action->kind == CommandListActionKind::DumpBuffer || action->kind == CommandListActionKind::ClearUav ||
+	         action->kind == CommandListActionKind::DumpResource || action->kind == CommandListActionKind::ClearUav ||
 	         action->kind == CommandListActionKind::DispatchIndirect ||
 	         action->kind == CommandListActionKind::SetIndexBuffer ||
 	         action->kind == CommandListActionKind::SetVertexBuffer ||
