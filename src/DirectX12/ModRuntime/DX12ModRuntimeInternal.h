@@ -30,7 +30,7 @@
 #include <vector>
 #include "util.h"
 #include "MigotoCommandVmUtils.hpp"
-#include "MigotoKeyBindingUtils.hpp"
+#include "DX12Presets.h"
 #include "DX12ConstantsVmUtils.h"
 #include "DX12ConfigLoader.h"
 #include "DX12CustomShaderElement.h"
@@ -91,6 +91,8 @@ inline Bunny::CommandListMap gCommandLists;
 // when command lists exist, so hot-path code gates on this instead of
 // touching gCommandLists itself.
 inline std::atomic<bool> gHasCommandLists{ false };
+inline std::atomic<bool> gHasPresets{false};
+inline Bunny::Presets gPresets;
 inline std::atomic<bool> gHasKeyBindings{ false };
 
 // Serializes key callbacks and their variable updates with settings publication.
@@ -107,7 +109,7 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program);
 
 Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
-	const std::vector<Bunny::MigotoKeyBindingUtils::Binding> &bindings);
+	const std::vector<Bunny::MigotoKeyBindingUtils::Binding> &bindings, const Bunny::Presets &presets = {});
 inline std::vector<Bunny::MigotoKeyBindingUtils::Binding> gKeyBindings;
 
 // gCustomShaderElements, DX12CustomShaderElementMap and
@@ -2056,6 +2058,8 @@ void BuildDx12TextureOverrideSectionIds(
 
 inline std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot>
 BuildDx12CommandExecutionRuntimeSnapshot(
+	const Bunny::ResourceMap &resources,
+	DX12DrawOverrideGateConfig drawOverrideGate,
 	const Bunny::CommandListMap &commandLists,
 	const std::unordered_map<std::wstring, bool> &commandListRuntimeEffect,
 	const std::unordered_map<std::wstring, bool> &commandListPreRuntimeEffect,
@@ -2071,7 +2075,12 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 {
 	std::shared_ptr<DX12CommandExecutionRuntimeSnapshot> snapshot =
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
+	snapshot->drawOverrideGate = std::move(drawOverrideGate);
 	snapshot->frameLimits = std::move(frameLimits);
+	snapshot->resourceExtents.reserve(resources.size());
+	for (const auto &[name, config] : resources)
+		snapshot->resourceExtents.emplace(Bunny::IniDocumentText::ToLower(name),
+			DX12NamedResourceExtentConfig{name, config.textureWidth, config.textureHeight});
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =
@@ -2135,13 +2144,14 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 			if (!hasDrawContextMatch) {
 				snapshot->textureOverridesWithoutDrawContext.push_back(triggered);
 			} else {
-				if (config.hasMatchIndexCount &&
+				// Zero counts are valid draw inputs and skip the nonzero lookup buckets.
+				if (config.hasMatchIndexCount && config.matchIndexCount.value != 0 &&
 				    config.matchIndexCount.op == Bunny::NumericMatchOp::Equal) {
 					snapshot->textureOverridesByIndexCount[config.matchIndexCount.value]
 						.push_back(triggered);
 					indexedByExactCount = true;
 				}
-				if (config.hasMatchVertexCount &&
+				if (config.hasMatchVertexCount && config.matchVertexCount.value != 0 &&
 				    config.matchVertexCount.op == Bunny::NumericMatchOp::Equal) {
 					snapshot->textureOverridesByVertexCount[config.matchVertexCount.value]
 						.push_back(triggered);
@@ -3036,7 +3046,7 @@ bool PreloadPreSkinReplacementResources(ID3D12Device *device);
 bool PreloadPreSkinOutputResizeCache(ID3D12Device *device);
 
 
-void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input);
+void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input, bool keysProcessed);
 
 
 bool DX12ModPreparePresentReplacement(

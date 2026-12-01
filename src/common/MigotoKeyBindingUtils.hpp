@@ -6,6 +6,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <type_traits>
 
 #include "DirectX12/DX12Runtime.h"
 #include "MigotoCommandVmUtils.hpp"
@@ -36,6 +37,7 @@ public:
 		std::vector<std::wstring> values;
 		std::wstring target;
 		std::optional<float> savedValue;
+		std::optional<float> fixedTarget; // Preset scalar values are evaluated during configuration loading.
 	};
 
 	class Trigger
@@ -256,10 +258,10 @@ public:
 		}
 	}
 
-	template <class ReadKey, class Run, class Clock = decltype(&GetTickCount64)>
+	template <class ReadKey, class Run, class Clock = decltype(&GetTickCount64), class BeforeTransitions = std::nullptr_t>
 	static void ProcessBindings(std::vector<Binding> &bindings, FrameState &state,
 		ReadKey read, const migoto::XInputSnapshot &controllers, Run run, Clock clock = GetTickCount64,
-		migoto::InputDisableScope blocked = migoto::InputDisableScope::NONE)
+		migoto::InputDisableScope blocked = migoto::InputDisableScope::NONE, BeforeTransitions beforeTransitions = nullptr)
 	{
 		std::vector<const std::wstring *> post;
 		migoto::VirtualKeySnapshot keyboard;
@@ -283,6 +285,8 @@ public:
 					ApplyTrigger(binding, trigger, state, down, run, clock, post);
 			}
 		}
+		if constexpr (!std::is_same_v<BeforeTransitions, std::nullptr_t>)
+			beforeTransitions();
 		if (!state.pending.empty())
 			state.Update(clock());
 		for (const auto *command : post)
@@ -394,7 +398,8 @@ public:
 	}
 
 	static void ReadTransitions(Binding &binding, const std::wstring &key, const std::wstring &text,
-		const std::wstring &iniNamespace, std::vector<std::wstring> *warnings)
+		const std::wstring &iniNamespace, std::vector<std::wstring> *warnings,
+		std::optional<unsigned> huntingMode = {}, MigotoCommandVmUtils::GlobalVariables *declarations = nullptr)
 	{
 		auto &settings = key.starts_with(L"release_") ? binding.release : binding.press;
 		const bool curve = key.ends_with(L"_type");
@@ -420,7 +425,7 @@ public:
 					valid = value.empty() || end != value.c_str();
 					duration = static_cast<int>(parsed);
 				} else if (!value.empty()) {
-					const auto number = MigotoCommandVmUtils::ReadStaticIniInteger(value, iniNamespace);
+					const auto number = MigotoCommandVmUtils::ReadStaticIniInteger(value, iniNamespace, huntingMode, declarations);
 					valid = number.has_value();
 					duration = number.value_or(0);
 				}
@@ -438,7 +443,7 @@ public:
 		const auto curve = settings.curves.empty() ? migoto::TransitionType::LINEAR : settings.curves[(std::min)(index, settings.curves.size() - 1)];
 		for (auto &variable : binding.variables) {
 			const auto &expression = AtStep(variable.values, index);
-			if (expression.empty() || MigotoCommandVmUtils::IsLockedGlobal({}, variable.target))
+			if ((!variable.fixedTarget && expression.empty()) || MigotoCommandVmUtils::IsLockedGlobal({}, variable.target))
 				continue;
 			float target;
 			if (release) {
@@ -456,7 +461,8 @@ public:
 				}
 				MigotoCommandVmUtils::ExpressionContext context;
 				context.iniNamespace = variable.iniNamespace;
-				target = static_cast<float>(MigotoCommandVmUtils::EvaluateExpression(context, expression));
+				target = variable.fixedTarget ? *variable.fixedTarget :
+					static_cast<float>(MigotoCommandVmUtils::EvaluateExpression(context, expression));
 			}
 			const float current = static_cast<float>(MigotoCommandVmUtils::LookupVariable({}, variable.target));
 			state.pending[variable.target].Schedule(current, target, now, duration, curve);

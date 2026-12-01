@@ -217,6 +217,10 @@ private:
 			else
 				state.Assign(action.key, action.value, ns);
 			break;
+		case CommandListActionKind::SignalPreset:
+			if (action.presetCommand)
+				action.presetCommand->Run();
+			break;
 		case CommandListActionKind::LocalVariableAssignment:
 			state.DeclareLocal(action.key, action.value, ns);
 			break;

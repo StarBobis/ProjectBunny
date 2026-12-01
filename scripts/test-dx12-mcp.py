@@ -502,6 +502,18 @@ def run(client, target, work):
     check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-t0=ResourceCmdInput\npost draw=from_caller")
                    + slot_resources, replacement_input, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-u0=ResourceCmdOutput") + slot_resources, bytes(48), 1234)
+    # The game consumes the clear through the original pipeline and root SRV.
+    clear_input = "\n[ResourceClearInput]\ntype=RWBuffer\nformat=R32_UINT\narray=12\n"
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", "clear=ResourceClearInput 0xfedcba98\ncs-t0=ResourceClearInput")
+                   + clear_input, encoding="utf-8")
+    call("reload")
+    (work / "dispatch-cbv-restore").touch()
+    clear_pair = work / "dispatch-cbv-restore.bin"
+    until(clear_pair.is_file, bool)
+    pair = clear_pair.read_bytes()
+    require(pair == struct.pack("<12I", *([0xfedcba98] * 12)) + expected, pair.hex())
+    clear_pair.unlink()
     masks = (3, 5, 7, 11)
     def masked_output(mask):
         return struct.pack("<12I", *(word ^ mask[i % 4] ^ 1 for i, word in enumerate(struct.unpack("<12I", expected))))
@@ -678,11 +690,11 @@ def run(client, target, work):
                    resources="[ResourceCmdGroups]\ntype=Buffer\nformat=R32_UINT\ndata=00000000030000000100000001000000\n",
                    dispatch_command="dispatchindirect=ResourceCmdGroups, 2+2")
 
-    def check_uncaptured_uav(custom_bytes, override="", resources="", capture_previous_draw=False):
+    def check_uncaptured_uav(custom_bytes, override="", resources="", capture_previous_draw=False, dispatch_command="dispatch=1,1,1"):
         # Read both the injected dispatch and the restored game dispatch without arming MCP capture.
         cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
                        .replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
-                       + "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + resources, encoding="utf-8")
+                       + f"[CustomShaderGameOutput]\ncs=game-output.hlsl\n{override}\n{dispatch_command}\n" + resources, encoding="utf-8")
         call("reload")
         if capture_previous_draw:
             wait_for_draws()
@@ -692,6 +704,17 @@ def run(client, target, work):
         pair = restored.read_bytes()
         require(pair == custom_bytes + expected, pair.hex())
         restored.unlink()
+
+    # Each indirect call reads the GPU buffer after the preceding clear through its alias.
+    (work / "game-output.hlsl").write_text(
+        "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)]"
+        "void main(){uint old;dst.InterlockedAdd(0,1,old);}", encoding="ascii")
+    clear_groups = "[ResourceClearGroups]\ntype=RWBuffer\nformat=R32G32B32A32_UINT\narray=1\n"
+    indirect_calls = ("clear=ResourceClearAlias 3 2 1 0\ndispatchindirect=ResourceClearGroups,0\n"
+                      "clear=ResourceClearAlias 2 1 1 0\ndispatchindirect=ResourceClearGroups,0")
+    for scope in ("", "compute_scope=recording\n"):
+        check_uncaptured_uav(struct.pack("<I", 8) + bytes(44), "ResourceClearAlias=ref ResourceClearGroups",
+                             clear_groups + scope + "[ResourceClearAlias]\n", dispatch_command=indirect_calls)
 
     # Use the same name for multiple physical textures. A slot selects its
     # texture on assignment, even when the name changes before Dispatch.
@@ -791,6 +814,12 @@ def run(client, target, work):
                   "cs-t13=ResourceVolume\ncs-t14=ResourceCube\ncs-t15=ResourceCubes")
     file_resources = file_resources.replace("filename=Flat.dds\n", "filename=Flat.dds\ncolor_space=sRGB\n")  # R32_UINT has no sRGB pair.
     file_resources += "[ResourceFileAlias]\n"
+    # File metadata is read from whole resources, including 1D arrays and volumes.
+    extents = ("ResourceLine->width == 4 && ResourceLine->height == 1 && ResourceStripes->height == 1"
+               " && ResourceFlat->height == 2 && ResourceLayers->width == 4"
+               " && ResourceVolume->width == 2 && ResourceVolume->height == 2")
+    extent_slots = f"if {extents}\n{file_slots}\nendif"
+
     file_shader = ("Texture1D<uint> one:register(t8);Texture1DArray<uint> stripes:register(t9);"
                    "Texture2D<uint> flats[2]:register(t10);Texture2DArray<uint> layers:register(t12);"
                    "Texture3D<uint> vol:register(t13);TextureCube<float> sky:register(t14);"
@@ -804,7 +833,7 @@ def run(client, target, work):
                    "dst.Store4(32,uint4(skies.SampleLevel(s,float4(0,-1,0,1),1),d,m,71));}")
     file_words = [13, 1121, 131, 34, 2141, 115, 170, 5160, 9170, 2, 2, 71]
     write_game_uav(file_shader, file_slots, 0, file_words, file_resources)
-    check_uncaptured_uav(struct.pack("<12I", *file_words), file_slots, file_resources)
+    check_uncaptured_uav(struct.pack("<12I", *file_words), extent_slots, file_resources)
     dds_file("Flat", 3, 4, 2, 1, 1, 80)
     file_words[2:4] = [181, 84]
     write_game_uav(file_shader, file_slots, 0, file_words, file_resources)
@@ -1305,10 +1334,12 @@ def run(client, target, work):
     ps_file = fixes / f"{int(draw['ps'], 16):016x}-ps.bin"
     require(ps_file.is_file() and any(fixes.glob("*-vs.bin")), shaders)
     command_rules = (base_config + "\n[Include]\nuser_config=stage-results.ini\n[Constants]\n"
-                     "global persist $by_hash=0\nglobal persist $by_ps=0\nglobal persist $by_vs=0\n"
+                     "global persist $by_hash=0\nglobal persist $by_ps=0\nglobal persist $by_vs=0\nglobal $pair=2\nglobal persist $gpu_pair_seen=0\n"
                      "global $bias=-4\n$bias=20\nglobal persist $runtime_bias=0\nglobal persist $ps_index=0\nglobal persist $vs_index=0\nglobal persist $cs_unbound=0\n"
                      f"[ShaderOverrideExact]\nhash={int(draw['ps'], 16):016x}\nfilter_index=$bias-2.25\nrun=CommandListHash\n"
-                     "[CommandListHash]\n$by_hash=37\n$runtime_bias=$bias\n$ps_index=ps\n$vs_index=vs\n$cs_unbound=cs === -0.0\n"
+                     "[CommandListHash]\npreset=FromDrawAndDispatch\n$by_hash=37\n$runtime_bias=$bias\n$ps_index=ps\n$vs_index=vs\n$cs_unbound=cs === -0.0\n"
+                     f"[ShaderOverridePresetCompute]\nhash={int(dispatch['cs'], 16):016x}\npreset=PresetFromDrawAndDispatch\n"
+                     "[PresetFromDrawAndDispatch]\nunique_triggers_required=2\n$pair=13\n[Present]\n$gpu_pair_seen=$pair\n"
                      "[ShaderRegexPixel]\nshader_model=ps_5_0\nrun=CommandListPixel\n"
                      f"[ShaderRegexPixel.Pattern]\n{literal}\n[CommandListPixel]\n$by_ps=41\n"
                      "[ShaderRegexVertex]\nshader_model=vs_5_0\nfilter_index=8.5\nrun=CommandListVertex\n"
@@ -1321,6 +1352,7 @@ def run(client, target, work):
     call("reload")
     stage_results = work / "stage-results.ini"
     masked = stage_results.read_text(encoding="utf-8-sig").splitlines()
+    require("$gpu_pair_seen = 13" in masked, f"draw and compute commands must both signal the preset: {masked}")
     require(all(line in masked for line in ("$by_hash = 37", "$by_ps = 0", "$by_vs = 0")), masked)
     require(all(line in masked for line in ("$ps_index = -6.25", "$runtime_bias = 20", "$vs_index = 0", "$cs_unbound = 1")), masked)
     # With the PS dump removed and its direct index omitted, the first

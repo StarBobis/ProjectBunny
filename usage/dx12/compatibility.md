@@ -20,12 +20,14 @@
 | ShaderRegex 磁盘缓存 | DXBC 支持跨启动复用未命中、命中和补丁结果，见[缓存配置](./shaders#跨启动复用-shaderregex-结果) |
 | ShaderRegex DXIL 指令匹配 | 待实现 |
 | Pool、Region、动态槽与槽范围 | 不支持 DX11 扩展语法 |
-| `@/#/->`、资源 getter、dHash | 不支持 DX11 表达式接口 |
+| 资源 getter、`@/#`、dHash | 绘制和派发命令列表可读取命名资源的 `->width`、`->height`，用法见[表达式](./expressions#读取命名资源的宽高) |
 | 一元数学函数、二进制字面量、幂、float32 位模式比较、位运算、位移 | 可用，见[表达式](./expressions) |
 | `random(上限)` | 可用，支持变量、负上限和嵌套表达式 |
 | `locked` | 待实现 |
-| store、dump、clear、analyse_options | 无同等通用命令，抓取用 F8/F9 |
-| Preset、输入暂停模式、DX11 全局 Device/Rendering/Logging | 不按 DX11 语义执行 |
+| clear | 可清除命名的可写计算缓冲区，见[命令列表](./command-lists) |
+| store、dump、analyse_options | 无同等通用命令，抓取用 F8/F9 |
+| Preset 标量覆盖、激活条件、逐帧触发与排除 | 支持命名空间、命令去重、线性和余弦过渡，见[命令列表](./command-lists#用-preset-按帧覆盖变量) |
+| 输入暂停模式、DX11 全局 Device/Rendering/Logging | 不按 DX11 语义执行 |
 | 显式实例绘制 | 替换绘制支持 `drawinstanced` 和 `drawindexedinstanced`。独立 Present 图形元素支持前者 |
 | 间接绘制与间接派发命令 | 独立 CustomShader 可从命名缓冲执行 `dispatchindirect`，见[着色器](./shaders)。间接绘制待实现 |
 | DX11 输入布局设置器、Stream Output | 不直接迁移 |

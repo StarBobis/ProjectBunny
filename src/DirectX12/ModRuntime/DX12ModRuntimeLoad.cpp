@@ -1,5 +1,6 @@
 // DX12ModRuntimeLoad.cpp: mod runtime ini load/reload, config-driven index builders and runtime snapshots.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
+#include "ConfiguredTextureSlots.h"
 #include "IniLogSettings.h"
 #include "DxgiFormatNames.h"
 #include "DX12ModRuntimeInternal.h"
@@ -1063,6 +1064,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 			break;
 		case Bunny::CommandListActionKind::CheckTextureOverride:
 		case Bunny::CommandListActionKind::ControlFlow:
+		case Bunny::CommandListActionKind::SignalPreset:
 		case Bunny::CommandListActionKind::VariableAssignment:
 		case Bunny::CommandListActionKind::LocalVariableAssignment:
 		case Bunny::CommandListActionKind::SetShaderConstant:
@@ -1072,6 +1074,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::SetVertexBuffer:
 		case Bunny::CommandListActionKind::SetShaderResource:
 		case Bunny::CommandListActionKind::SetThisResource:
+		case Bunny::CommandListActionKind::ClearUav:
 		case Bunny::CommandListActionKind::ResourceAssignment:
 		case Bunny::CommandListActionKind::SetConstantBuffer:
 		case Bunny::CommandListActionKind::SetUnorderedAccessView:
@@ -1165,6 +1168,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 			anyTextureOverridePreEffect;
 	case Bunny::CommandListActionKind::HandlingSkip:
 	case Bunny::CommandListActionKind::ControlFlow:
+	case Bunny::CommandListActionKind::SignalPreset:
 	case Bunny::CommandListActionKind::VariableAssignment:
 	case Bunny::CommandListActionKind::LocalVariableAssignment:
 	case Bunny::CommandListActionKind::SetShaderConstant:
@@ -1174,6 +1178,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::SetVertexBuffer:
 	case Bunny::CommandListActionKind::SetShaderResource:
 	case Bunny::CommandListActionKind::SetThisResource:
+	case Bunny::CommandListActionKind::ClearUav:
 	case Bunny::CommandListActionKind::ResourceAssignment:
 	case Bunny::CommandListActionKind::SetConstantBuffer:
 	case Bunny::CommandListActionKind::SetUnorderedAccessView:
@@ -1306,6 +1311,63 @@ static MigotoCommandVmUtils::ShortcutPermission ReadExpressionShortcutPolicy(
 	return [] { return !DX12FrameAnalysis::IsActive(); };
 }
 
+static DX12DrawOverrideGateConfig ReadDrawOverrideGate(const Bunny::IniDocument &ini,
+	std::vector<std::wstring> &warnings)
+{
+	const auto *rendering = ini.FindSection(L"Rendering");
+	const auto *entry = rendering ? rendering->FindGlobalSetting(L"draw_has_override_slots") : nullptr;
+	if (!entry)
+		return {};
+	std::vector<migoto::ConfiguredTextureSlot> slots;
+	std::wstring invalid;
+	if (!migoto::ParseConfiguredTextureSlots(entry->value, slots, invalid)) {
+		warnings.push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
+			L" invalid draw_has_override_slots entry: " + invalid);
+		return {};
+	}
+
+	DX12DrawOverrideGateConfig gate;
+	if (const auto *region = rendering->FindGlobalSetting(L"track_region_hashes"))
+		gate.regionHashes = MigotoCommandVmUtils::ReadEarlyIniBoolean(region->value).value_or(false);
+	for (const auto &slot : slots) {
+		using Kind = migoto::TextureSlotKind;
+		using Target = Bunny::CommandListTargetKind;
+		using Stage = Bunny::CommandListShaderStage;
+		switch (slot.kind) {
+		case Kind::IndexBuffer: gate.slots.push_back({Target::IndexBuffer, Stage::Unknown, 0}); break;
+		case Kind::VertexBuffer: gate.slots.push_back({Target::VertexBuffer, Stage::Unknown, slot.slot}); break;
+		case Kind::VertexSrv: gate.slots.push_back({Target::ShaderResource, Stage::Vertex, slot.slot}); break;
+		case Kind::PixelSrv: gate.slots.push_back({Target::ShaderResource, Stage::Pixel, slot.slot}); break;
+		case Kind::ComputeSrv: gate.slots.push_back({Target::ShaderResource, Stage::Compute, slot.slot}); break;
+		}
+	}
+	return gate;
+}
+
+static bool ReferencesDrawOverrideOperand(const Bunny::IniDocument &ini)
+{
+	constexpr std::wstring_view name = L"draw_has_override";
+	for (const auto &section : ini.Sections()) {
+		using Text = MigotoIniCommandListUtils;
+		if (!Text::IsExplicitCommandListSection(section.name) && !Text::StartsWithI(section.name, L"TextureOverride") &&
+			!Text::StartsWithI(section.name, L"ShaderOverride") && !(Text::StartsWithI(section.name, L"ShaderRegex") &&
+			Bunny::MigotoShaderRegexParserText::IsShaderRegexMainSection(section.name)))
+			continue;
+		for (const auto &entry : section.entries) {
+			const auto line = Bunny::IniDocumentText::ToLower(entry.rawLine);
+			size_t pos = line.find(name);
+			while (pos != line.npos) {
+				const auto identifier = [](wchar_t ch) { return iswalnum(ch) || ch == L'_' || ch == L'$' || ch == L'\\'; };
+				const size_t end = pos + name.size();
+				if ((!pos || !identifier(line[pos - 1])) && (end == line.size() || !identifier(line[end])))
+					return true;
+				pos = line.find(name, end);
+			}
+		}
+	}
+	return false;
+}
+
 bool DX12ModRuntimeLoad(
 	const wchar_t *configPath,
 	std::wstring *statusMessage,
@@ -1426,6 +1488,7 @@ bool DX12ModRuntimeLoad(
 	huntingKeys.ReadHuntingSettings(iniLoad.document, iniLoad.warnings);
 	const auto configuredHunting = huntingKeys.configuredMode;
 	const bool hasIniErrors = !iniLoad.errors.empty();
+	auto presets = Bunny::BindPresetCommands(iniLoad.document, iniLoad.warnings);
 	Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides);
 	const bool nativePaletteTracking = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
 		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
@@ -1435,6 +1498,7 @@ bool DX12ModRuntimeLoad(
 	});
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
 	auto parseShaderSections = [&](Vm::GlobalVariables &declarations) {
+		Bunny::ReadPresetSettings(presets, iniLoad.document, iniLoad.warnings, huntingMode, declarations);
 		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings, &declarations);
 		const Bunny::ShaderFilterParseContext context{huntingMode, &declarations};
 		Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides, &iniLoad.warnings, context);
@@ -1508,7 +1572,7 @@ bool DX12ModRuntimeLoad(
 	if (shaderFixes.scanError)
 		DX12_LOG("DX12ShaderFixes", "scan_error=%d directory=%S", shaderFixes.scanError.value(), shaderFixes.directory.c_str());
 	Bunny::MigotoKeyBindingUtils::ParseSections(iniLoad.document, &keyBindings, &iniLoad.warnings);
-	auto keyCommandLists = BuildKeyCommandLists(iniLoad.document, keyBindings);
+	auto keyCommandLists = BuildKeyCommandLists(iniLoad.document, keyBindings, presets);
 	for (const auto &binding : keyBindings) {
 		for (const auto &trigger : binding.triggers)
 			huntingKeys.IncludeDevices(trigger.combination);
@@ -1676,13 +1740,25 @@ bool DX12ModRuntimeLoad(
 		std::sort(hashes->begin(), hashes->end());
 		indexedDrawCandidates = std::move(hashes);
 	}
-	bool hasIaResidentStateRequirements =
+	auto drawOverrideGate = ReadDrawOverrideGate(iniLoad.document, iniLoad.warnings);
+	bool gateNeedsIa = false;
+	if (!textureOverrides.empty() && !drawOverrideGate.slots.empty() && ReferencesDrawOverrideOperand(iniLoad.document)) {
+		for (const auto &target : drawOverrideGate.slots) {
+			if (target.kind != Bunny::CommandListTargetKind::ShaderResource)
+				gateNeedsIa = true;
+			else if (target.stage == Bunny::CommandListShaderStage::Compute)
+				dispatchResourceBindings = true;
+			else
+				hasShaderDescriptorTextureOverrideTriggers = true;
+		}
+	}
+	bool hasIaResidentStateRequirements = gateNeedsIa ||
 		nativePaletteTracking ||
 		hasShaderIaTextureOverrideTriggers ||
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
 		AutomaticDrawsNeedIaState(commandLists, shaderOverrides, textureOverrides, shaderRegexes);
 	commandExecutionRuntimeSnapshot = BuildDx12CommandExecutionRuntimeSnapshot(
-		commandLists,
+		resources, std::move(drawOverrideGate), commandLists,
 		commandListRuntimeEffect,
 		commandListPreRuntimeEffect,
 		commandListPostRuntimeEffect,
@@ -1721,6 +1797,8 @@ bool DX12ModRuntimeLoad(
 	gCommandLists.swap(commandLists);
 	gHasCommandLists.store(!gCommandLists.empty(), std::memory_order_release);
 	gKeyFrame = {};
+	gPresets.swap(presets);
+	gHasPresets.store(!gPresets.empty(), std::memory_order_release);
 	gKeyCommandLists.swap(keyCommandLists);
 	gKeyBindings.swap(keyBindings);
 	gHasKeyBindings.store(!gKeyBindings.empty(), std::memory_order_release);

@@ -9,12 +9,16 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include "ResourcePropertyResult.h"
 #include <unordered_set>
 
 namespace Bunny {
 class DX12CustomShaderElementSpec;
 enum class CommandListShaderStage;
 }
+
+namespace migoto { struct UavClearValues; }
 
 struct DX12TextureView;
 class DX12CustomComputeSession;
@@ -56,6 +60,7 @@ class DX12CustomComputeSession
 {
 public:
 	Microsoft::WRL::ComPtr<ID3D12Resource> parameters;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> clearCpuHeap;
 	std::unordered_set<IUnknown *> retained;
 	std::map<std::wstring, DX12ComputeBufferSnapshot> snapshots;
 	std::map<std::wstring, std::shared_ptr<DX12RecordingComputeBuffer>> writtenBuffers;
@@ -81,6 +86,9 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	const DX12DispatchSlotMap &resources, DX12CustomComputeSession &session, UINT64 generation,
 	const std::array<UINT, 3> &groups, const DX12DispatchIssuer &issue);
 
+bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list, const std::wstring &name,
+	const migoto::UavClearValues &values, DX12CustomComputeSession &session, UINT64 generation);
+
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session);
 
@@ -102,6 +110,9 @@ void DX12ForgetRecordingBufferSnapshot(
 	ID3D12GraphicsCommandList *commandList, const std::wstring &name, bool normalized = false);
 UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session);
+bool DX12NamedExtentResourceDeclared(const std::wstring &name, std::wstring_view iniNamespace);
+std::optional<float> DX12ReadNamedResourceExtent(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceExtent axis);
 DX12RecordingComputeBuffer *DX12FindWrittenComputeBuffer(
 	const DX12CustomComputeSession *session, const std::wstring &name);
 class DX12RecordingComputeResources;

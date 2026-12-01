@@ -9,6 +9,8 @@
 #include "ShaderRegexAssembly.h"
 #include <optional>
 #include "IniDrawArguments.h"
+#include "IniPresetTrigger.h"
+#include "IniClearValues.h"
 #include "InputLayoutOverride.h"
 #include "FuzzyNumericMatch.h"
 #include "DxgiFormatNames.h"
@@ -34,6 +36,19 @@ namespace Bunny {
 
 
 
+struct PresetCommand {
+	std::shared_ptr<migoto::PresetTriggerState> target;
+	bool exclude;
+
+	void Run() const
+	{
+		if (exclude)
+			target->Exclude();
+		else
+			target->Trigger(this);
+	}
+};
+
 class IniEntry {
 public:
 	std::wstring key;
@@ -44,6 +59,7 @@ public:
 	std::wstring iniNamespace;
 	int lineNumber = 0;
 	bool hasEquals = false;
+	std::shared_ptr<const PresetCommand> presetCommand;
 };
 
 class IniSection {
@@ -540,6 +556,7 @@ enum class CommandListActionKind
 	PostVariableAssignment,
 	LocalVariableAssignment,
 	ResourceAssignment,
+	ClearUav,
 	SetConstantBuffer,
 	SetShaderResource,
 	SetUnorderedAccessView,
@@ -551,6 +568,7 @@ enum class CommandListActionKind
 	// live in the action stream and resolve against the matched SRV at draw
 	// time (see MigotoTextureOverrideParser::ParseSections).
 	SetThisResource,
+	SignalPreset,
 	HandlingAbort,
 	SetInputLayoutElement,
 	ResetCustomShaderLimit
@@ -586,7 +604,9 @@ public:
 	std::wstring value;
 	std::wstring rawLine;
 	std::wstring iniNamespace;
+	std::shared_ptr<const PresetCommand> presetCommand;
 	std::shared_ptr<const InputLayoutCommand> inputLayout;
+	std::shared_ptr<const migoto::UavClearValues> clearValues;
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
@@ -697,7 +717,7 @@ public:
 	static bool ParseTarget(const std::wstring &text, CommandListTarget *target);
 	static bool ParseActionFromRawLine(const std::wstring &rawLine, CommandListAction *action);
 	static bool ParseActionFromEntry(
-		const std::wstring &key, const std::wstring &value, CommandListAction *action);
+		const std::wstring &key, const std::wstring &value, CommandListAction *action, const IniEntry *entry = nullptr);
 	static void ParseLinksFromEntry(
 		const std::wstring &key, const std::wstring &value, CommandListLinks *links);
 	static void ResolveLinks(
@@ -1068,8 +1088,33 @@ inline bool ParseInputLayoutCommand(const std::wstring &key, const std::wstring 
 	return true;
 }
 
+inline bool ParseNamedUavClear(const std::wstring &value, CommandListAction &action)
+{
+	migoto::UavClearValues clear;
+	std::wistringstream tokens(value);
+	std::wstring token;
+	unsigned count = 0;
+	while (std::getline(tokens, token, L' ')) {
+		if (action.resource.empty() && MigotoIniCommandListUtils::IsResourceAssignmentKey(token)) {
+			action.resource = token;
+		} else if (count < 4 && migoto::ReadClearValue(token, clear.floating[count], clear.integer[count], clear.useInteger)) {
+			++count;
+		} else if (!_wcsicmp(token.c_str(), L"int")) {
+			clear.useInteger = true;
+		} else {
+			return false;
+		}
+	}
+	if (action.resource.empty())
+		return false;
+	migoto::FinishClearValues(count, clear.floating, clear.integer);
+	action.clearValues = std::make_shared<const migoto::UavClearValues>(clear);
+	action.kind = CommandListActionKind::ClearUav;
+	return true;
+}
+
 inline bool MigotoCommandListParser::ParseActionFromEntry(
-	const std::wstring &key, const std::wstring &value, CommandListAction *action)
+	const std::wstring &key, const std::wstring &value, CommandListAction *action, const IniEntry *entry)
 {
 	if (!action)
 		return false;
@@ -1077,6 +1122,13 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	action->key = key;
 	action->value = value;
 
+	if (key == L"preset" || key == L"exclude_preset" || key == L"pre preset" || key == L"pre exclude_preset") {
+		action->kind = CommandListActionKind::SignalPreset;
+		action->presetCommand = entry ? entry->presetCommand : nullptr;
+		return bool(action->presetCommand);
+	}
+	if (key == L"clear" || key == L"pre clear")
+		return ParseNamedUavClear(value, *action);
 	if (key == L"reset_per_frame_limits" || key == L"pre reset_per_frame_limits") {
 		action->kind = CommandListActionKind::ResetCustomShaderLimit;
 		return IsCustomShaderName(value);
@@ -1283,7 +1335,7 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 			MigotoCommandListParserText::ResolveCommandListReference(action->value, iniNamespace));
 		action->value = IniDocumentText::ToLower(action->value);
 	}
-	else if (action->kind == CommandListActionKind::DispatchIndirect ||
+	else if (action->kind == CommandListActionKind::ClearUav || action->kind == CommandListActionKind::DispatchIndirect ||
 	         action->kind == CommandListActionKind::SetIndexBuffer ||
 	         action->kind == CommandListActionKind::SetVertexBuffer ||
 	         action->kind == CommandListActionKind::SetConstantBuffer ||
@@ -1315,7 +1367,7 @@ inline bool MigotoCommandListParser::ParseSectionAction(const IniEntry &entry, C
 		action = std::move(raw);
 	} else {
 		if (!entry.hasEquals || !ParseActionFromEntry(IniDocumentText::ToLower(IniDocumentText::Trim(entry.key)),
-			IniDocumentText::Trim(entry.value), &action))
+			IniDocumentText::Trim(entry.value), &action, &entry))
 			return false;
 		PreserveResourceAssignmentName(entry, &action);
 	}
@@ -1533,7 +1585,7 @@ inline void MigotoShaderOverrideParser::ParseSections(
 				if (value == L"skip") {
 					config.handlingSkip |= branchDepth == 0;
 					CommandListAction action;
-					if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action)) {
+					if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action, &entry)) {
 						MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
 						config.actions.push_back(action);
 					}
@@ -1542,7 +1594,7 @@ inline void MigotoShaderOverrideParser::ParseSections(
 			}
 
 			CommandListAction action;
-			if (MigotoCommandListParser::ParseActionFromEntry(key, IniDocumentText::Trim(entry.value), &action)) {
+			if (MigotoCommandListParser::ParseActionFromEntry(key, IniDocumentText::Trim(entry.value), &action, &entry)) {
 				MigotoCommandListParser::PreserveResourceAssignmentName(entry, &action);
 				MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
 				config.actions.push_back(action);
@@ -1957,7 +2009,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 		// same way).
 		auto appendBindingAction = [&config](const IniEntry &entry, const std::wstring &key) {
 			CommandListAction action;
-			if (MigotoCommandListParser::ParseActionFromEntry(key, IniDocumentText::Trim(entry.value), &action)) {
+			if (MigotoCommandListParser::ParseActionFromEntry(key, IniDocumentText::Trim(entry.value), &action, &entry)) {
 				MigotoCommandListParser::PreserveResourceAssignmentName(entry, &action);
 				MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
 				config.actions.push_back(action);
@@ -1993,7 +2045,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				if (value == L"skip") {
 					config.handlingSkip = true;
 					CommandListAction action;
-					if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action)) {
+					if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action, &entry)) {
 						MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
 						config.actions.push_back(action);
 					}
@@ -2209,7 +2261,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 
 			CommandListAction action;
-			if (MigotoCommandListParser::ParseActionFromEntry(key, IniDocumentText::Trim(entry.value), &action)) {
+			if (MigotoCommandListParser::ParseActionFromEntry(key, IniDocumentText::Trim(entry.value), &action, &entry)) {
 				MigotoCommandListParser::PreserveResourceAssignmentName(entry, &action);
 				MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
 				config.actions.push_back(action);
@@ -2281,8 +2333,9 @@ public:
 	uint32_t stride = 0;
 	uint32_t arraySize = 0;
 	uint32_t byteWidth = 0;
-	uint32_t textureWidth = 0;
-	uint32_t textureHeight = 0;
+	// UINT32_MAX is the DX11 -1 fallback to the physical texture extent.
+	uint32_t textureWidth = UINT32_MAX;
+	uint32_t textureHeight = UINT32_MAX;
 	bool hasStride = false;
 	bool hasArraySize = false;
 	bool hasByteWidth = false;
@@ -2637,7 +2690,7 @@ inline void MigotoShaderRegexParser::ParseSections(
 				if (handling == L"skip") {
 					config.handlingSkip |= branchDepth == 0;
 					CommandListAction action;
-					if (MigotoCommandListParser::ParseActionFromEntry(key, handling, &action)) {
+					if (MigotoCommandListParser::ParseActionFromEntry(key, handling, &action, &entry)) {
 						MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
 						config.actions.push_back(action);
 					}
@@ -2646,7 +2699,7 @@ inline void MigotoShaderRegexParser::ParseSections(
 			}
 
 			CommandListAction action;
-			if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action)) {
+			if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action, &entry)) {
 				MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
 				config.actions.push_back(action);
 				continue;

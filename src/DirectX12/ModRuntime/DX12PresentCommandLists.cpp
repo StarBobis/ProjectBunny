@@ -56,6 +56,7 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 {
 	using Kind = Bunny::CommandListActionKind;
 	switch (action.kind) {
+	case Kind::SignalPreset:
 	case Kind::ControlFlow:
 	case Kind::HandlingAbort:
 	case Kind::ResetCustomShaderLimit:

@@ -144,6 +144,47 @@ post $value = 3
 
 不要将 DX11 任意 `post <资源命令>` 或自定义资源复制语义整体迁移。需要恢复时先确认该类型命令的执行路径。
 
+## 清除可写缓冲区
+
+在绘制或计算命令列表中，`clear` 可以清除整个命名的 `RWStructuredBuffer`，或使用 1、2、4 个 32 位分量的 `RWBuffer`（`FLOAT`、`UINT`、`SINT`）。支持 `compute_scope=recording` 和解析到这些缓冲区的资源别名。后续派发可以立即读取结果。若用 `clear` 写入 `dispatchindirect` 的参数缓冲区，每条间接派发都会读到上一次清除所写的线程组数。
+
+```ini
+[CommandListPrepare]
+clear = ResourceFloatPairs 0.5 1
+clear = ResourceCounters 0xffffffff
+```
+
+省略数值时写零。对于带格式的缓冲区，可提供最多四个数值，未填写的分量沿用最后一个值。任何一个十六进制值或 `int` 都会选用整数清除。十六进制保留原始 32 位，十进制按整数清除时截去小数部分。结构化缓冲区的每个 32 位字都使用第一个值。此命令目前只接受命名缓冲区，普通纹理、绑定槽和区域留待支持。
+
 ## 不可套用的命令
 
-当前没有 DX11 通用的 `store`、`dump`、`clear`、`analyse_options`、`preset/exclude_preset`、命令列表 `ref` 回调、池重置等功能。导出使用内置 F8/F9。
+当前没有 DX11 通用的 `store`、`dump`、`analyse_options`、命令列表 `ref` 回调、池重置等功能。导出使用内置 F8/F9。
+
+
+## 用 Preset 按帧覆盖变量
+
+在命令列表中写 `preset = Night` 或 `preset = PresetNight`，两者都会向同一命名空间的 `[PresetNight]` 发出本帧信号。主交换链进入下一次 Present 时，运行时先处理输入，再检查 Preset，然后更新过渡并执行 `[Present]` 的 pre 阶段。`[Present]` 本身发出的信号留给下一帧。测试呈现和次交换链不消耗信号。
+
+```ini
+[Constants]
+global $brightness = 1
+global $enabled = 1
+
+[CommandListDetectNight]
+preset = Night
+
+[PresetNight]
+condition = $enabled
+$brightness = 0.4
+transition = 100
+release_transition = 250
+release_transition_type = cosine
+```
+
+在绘制或派发命令中调用 `CommandListDetectNight`。本帧取得信号时，Preset 检查激活条件，并覆盖已声明的标量变量或 CPU 端 IniParams 分量。后续帧维持激活只需要继续触发。在图形覆盖中，可以用 `post run = CommandListName` 让命名列表在绘制后发出信号。独立 `[Present]` 和普通计算覆盖也可直接写 `post preset = Night`。当一帧没有触发，或执行了 `exclude_preset = Night`，就按释放过渡恢复保存的值。多个 Preset 可以覆盖同一变量，最后一个释放后恢复原值。
+
+`unique_triggers_required = 2` 要求同一帧至少有两条不同的 `preset` 语句命中。重复调用同一条语句只计一次。`run = CommandListName` 在激活时运行该列表的 pre 阶段，释放时运行 post 阶段。两个回调均可在过渡更新前读到旧值，也可为下一帧重新触发本 Preset。
+
+从游戏绘制调用同时声明 VS 和 PS、且没有 `scope = caller` 的独立 CustomShader 时，DX12 先记录这个图形元素，稍后绘制。元素内部的 `preset` 和 `exclude_preset` 不会发出信号。可以在绘制的调用方依次写 `preset = Night` 和 `run = CustomShaderPaint`，让信号和本次元素记录一起生效。
+
+Preset 的命名回调可以运行没有 GPU 着色器阶段的 CustomShader，并和 Key、其他命令列表、独立 `[Present]` 共用该着色器的 `max_executions_per_frame`。需要绑定 VS、PS 或 CS 等 GPU 阶段的着色器，请从相应的绘制或派发入口调用。
