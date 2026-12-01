@@ -44,6 +44,7 @@ class DX12CommandExecutionRuntimeSnapshot
 {
 
 public:
+	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits;
 	bool anyTextureOverridePreRuntimeEffect = false;
 	bool anyTextureOverridePostRuntimeEffect = false;
 	std::unordered_map<std::wstring, bool> commandListRuntimeEffect;

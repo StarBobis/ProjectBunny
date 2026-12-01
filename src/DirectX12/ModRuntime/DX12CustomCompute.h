@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -24,8 +25,8 @@ struct DX12ComputeResourceRef {
 	std::wstring view, name;
 	std::shared_ptr<const DX12TextureView> texture;
 	static DX12ComputeResourceRef Capture(const std::wstring &value);
-	static DX12ComputeResourceRef CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const std::wstring &value,
-		ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12CustomComputeSession *session);
+	static std::optional<DX12ComputeResourceRef> CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const std::wstring &value,
+		ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12CustomComputeSession *session, bool unlessNull);
 };
 using DX12DispatchSlotMap = std::map<std::pair<D3D12_DESCRIPTOR_RANGE_TYPE, UINT>, DX12ComputeResourceRef>;
 
