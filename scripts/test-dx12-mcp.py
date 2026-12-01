@@ -109,6 +109,17 @@ def until(callback, predicate, timeout=15):
         time.sleep(0.15)
 
 
+def read_published_bytes(path):
+    # The published name can be visible before Windows allows a reader to open it.
+    def read():
+        try:
+            return path.read_bytes()
+        except (FileNotFoundError, PermissionError) as error:
+            return error
+
+    return until(read, lambda result: isinstance(result, bytes))
+
+
 def abandon_pipe_connection(pid):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
@@ -691,8 +702,7 @@ def run(client, target, work):
     call("reload")
     (work / "dispatch-cbv-restore").touch()
     clear_pair = work / "dispatch-cbv-restore.bin"
-    until(clear_pair.is_file, bool)
-    pair = clear_pair.read_bytes()
+    pair = read_published_bytes(clear_pair)
     require(pair == struct.pack("<12I", *([0xfedcba98] * 12)) + expected, pair.hex())
     clear_pair.unlink()
     masks = (3, 5, 7, 11)
@@ -770,17 +780,15 @@ def run(client, target, work):
     call("reload")
     (work / "dispatch-cbv-restore").touch()
     restored = work / "dispatch-cbv-restore.bin"
-    until(restored.is_file, bool)
     both = struct.pack("<12I", *(word ^ masks[i % 4] for i, word in enumerate(struct.unpack("<12I", expected))))
-    pair = restored.read_bytes()
+    pair = read_published_bytes(restored)
     require(pair == both + expected, pair.hex())
     restored.unlink()
     cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
                    .replace("handling=skip", "cs-cb1=null\ncs-cb3=ResourceMask") + cb_resources, encoding="utf-8")
     call("reload")
     (work / "dispatch-cbv-restore").touch()
-    until(restored.is_file, bool)
-    pair = restored.read_bytes()
+    pair = read_published_bytes(restored)
     require(pair == inline_output(tuple(word ^ 1 for word in masks)) + expected, pair.hex())
     restored.unlink()
     cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
@@ -788,8 +796,7 @@ def run(client, target, work):
                    + cb_resources + other_resource, encoding="utf-8")
     call("reload")
     (work / "dispatch-cbv-restore").touch()
-    until(restored.is_file, bool)
-    pair = restored.read_bytes()
+    pair = read_published_bytes(restored)
     require(pair == inline_output(tuple(a ^ b ^ 1 for a, b in zip(masks, other))) + expected, pair.hex())
     # A 256-byte GPU snapshot is already aligned for a table. Read the same
     # allocation through both t0 and b1. c15 is the final vector of the view.
@@ -881,8 +888,7 @@ def run(client, target, work):
             wait_for_draws()
         restored.unlink(missing_ok=True)
         (work / "dispatch-cbv-restore").touch()
-        until(restored.is_file, bool)
-        pair = restored.read_bytes()
+        pair = read_published_bytes(restored)
         require(pair == custom_bytes + expected, pair.hex())
         restored.unlink()
 
