@@ -3,6 +3,9 @@
 #include "Core/CommandState/DX12TextureTransitions.h"
 #include <vector>
 
+// File textures and owned snapshots can be sampled and copied without changing their shared read state.
+inline constexpr auto DX12ModTextureReadState = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+
 struct DX12CapturedTextureRange {
 	UINT64 allocation = 0;
 	UINT mipCount = 0, sliceCount = 0, firstSubresource = 0, sliceStride = 0;

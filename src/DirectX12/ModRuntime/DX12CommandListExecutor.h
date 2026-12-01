@@ -1848,45 +1848,60 @@ public:
 			DescriptorBindingMatchesTarget(patch.binding, target);
 	}
 
-	bool TryCaptureResourceFromAction(const Bunny::CommandListAction &action)
+	bool ReadGraphicsTexture(const Bunny::CommandListTarget &target, std::shared_ptr<const DX12TextureView> &view)
 	{
-		if (!mDevice)
-			return false;
-		Bunny::CommandListTarget target;
-		auto targetText = Bunny::DX12ResourceAliasStore::AliasTarget(action.value);
-		const bool unlessNull = Bunny::MigotoCommandListParserText::HasUnlessNullSuffix(targetText);
-		if (unlessNull)
-			targetText = Bunny::IniDocumentText::Trim(targetText.substr(0, targetText.size() - std::wstring_view(L" unless_null").size()));
-		if (!Bunny::MigotoCommandListParser::ParseTarget(targetText, &target) ||
-		    target.kind != Bunny::CommandListTargetKind::ShaderResource ||
-			(target.stage != Bunny::CommandListShaderStage::Pixel && target.stage != Bunny::CommandListShaderStage::Vertex))
-			return false;
-		observedDynamicCommandState = true;
-		if (!mExecuteCommands)
-			return true;
-		const std::wstring name = Bunny::IniDocumentText::Trim(action.resource);
 		if (mOrderedGraphicsSrvPatches) {
 			for (const auto &patch : *mOrderedGraphicsSrvPatches) {
-				if (patch.textureView && OrderedPatchMatches(patch, target))
-					return DX12DrawTextureCaptureUtils::Save(name, patch.textureView, mReloadGeneration, unlessNull);
+				if (patch.textureView && OrderedPatchMatches(patch, target)) {
+					view = patch.textureView;
+					return true;
+				}
 			}
 		}
 		const DX12TextureOverrideTargetCacheKey key{static_cast<uint32_t>(target.kind),
 			static_cast<uint32_t>(target.stage), target.slot};
 		const auto assigned = mShaderResourceOverrideBindingsByTarget.find(key);
-		if (assigned != mShaderResourceOverrideBindingsByTarget.end())
-			return (assigned->second.texture || assigned->second.bindings.empty()) &&
-				DX12DrawTextureCaptureUtils::Save(name, assigned->second.texture, mReloadGeneration, unlessNull);
+		if (assigned != mShaderResourceOverrideBindingsByTarget.end()) {
+			view = assigned->second.texture;
+			return view || assigned->second.bindings.empty();
+		}
 		std::vector<DX12CurrentShaderResourceBinding> bindings;
 		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList, false,
 			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &bindings))
 			return false;
 		for (const auto &binding : bindings) {
 			if (binding.hasDescriptor && DescriptorBindingMatchesTarget(binding, target) &&
-				DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(mDevice, name, binding.descriptor.cpuHandle, mReloadGeneration, unlessNull))
+				DX12DrawTextureCaptureUtils::ReadView(mDevice, binding.descriptor.cpuHandle, view))
 				return true;
 		}
 		return false;
+	}
+
+	bool TryCaptureResourceFromAction(const Bunny::CommandListAction &action)
+	{
+		const auto source = DX12GraphicsTextureSource::Parse(action.value);
+		if (!source || !mDevice)
+			return false;
+		observedDynamicCommandState = true;
+		if (!mExecuteCommands)
+			return true;
+		std::shared_ptr<const DX12TextureView> view;
+		if (!ReadGraphicsTexture(source->target, view))
+			return false;
+		if (source->copy && view && view->resource) {
+			view = DX12DrawTextureCaptureUtils::Copy(mDevice, mCommandList, *view, mReloadGeneration);
+			if (!view)
+				return false;
+		}
+		if ((!view || !view->resource) && source->unlessNull)
+			return true;
+		const auto name = Bunny::IniDocumentText::Trim(action.resource);
+		if (!DX12DrawTextureCaptureUtils::Save(name, view, mReloadGeneration))
+			return false;
+		if (mComputeSession)
+			mComputeSession->snapshots.erase(Bunny::IniDocumentText::ToLower(name));
+		DX12ForgetRecordingBufferSnapshot(mCommandList, name);
+		return true;
 	}
 
 	// Phase 3 resource alias registration: "ResourceX = ref ResourceY"

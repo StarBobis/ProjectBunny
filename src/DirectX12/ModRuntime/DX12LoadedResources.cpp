@@ -658,10 +658,10 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 	return record;
 }
 
-bool DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
-	ID3D12Device *device, const std::wstring &name, SIZE_T cpuHandle, UINT64 generation, bool unlessNull)
+bool DX12DrawTextureCaptureUtils::ReadView(ID3D12Device *device, SIZE_T cpuHandle,
+	std::shared_ptr<const DX12TextureView> &view)
 {
-	if (!device || name.empty() || !cpuHandle)
+	if (!device || !cpuHandle)
 		return false;
 	DescriptorRecord slot;
 	if (!DX12DescriptorHeapShadowUtils::FindLatestDescriptor(cpuHandle, &slot))
@@ -679,8 +679,10 @@ bool DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
 	const bool nullSrv = slot.kindId == DescriptorKind::SRV_ID && !slot.resource && !pinned && slot.hasDesc &&
 		slot.srv.ViewDimension >= D3D12_SRV_DIMENSION_TEXTURE1D && slot.srv.ViewDimension <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
 	ReleaseDescriptorRecordResources(&slot);
-	if (nullSrv)
-		return Save(name, {}, generation, unlessNull);
+	if (nullSrv) {
+		view.reset();
+		return true;
+	}
 	if (!pinned) {
 		if (!texture)
 			return false;
@@ -694,15 +696,16 @@ bool DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
 		device->CreateShaderResourceView(texture.Get(), slot.hasDesc ? &desc : nullptr, heap->GetCPUDescriptorHandleForHeapStart());
 		pinned = std::make_shared<DX12TextureView>(device, texture.Get(), desc, heap.Get(), slot.viewResourceGeneration);
 	}
-	return pinned->device == device && Save(name, pinned, generation);
+	if (pinned->device != device)
+		return false;
+	view = std::move(pinned);
+	return true;
 }
 
 bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shared_ptr<const DX12TextureView> &pinned,
-	UINT64 generation, bool unlessNull)
+	UINT64 generation)
 {
 	if (!pinned || !pinned->resource) {
-		if (unlessNull)
-			return true;
 		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 		const bool current = generation == gReloadGeneration;
 		if (current) {

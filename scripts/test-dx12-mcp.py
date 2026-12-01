@@ -863,6 +863,18 @@ def run(client, target, work):
     captured_image = (f"[ShaderOverrideCaptureImage]\nhash={int(draw['ps'], 16):016x}\nrun=CommandListCaptureImage\n"
                       "[CommandListCaptureImage]\nResourceGameImage=ref ps-t3\n[ResourceGameImage]\n")
     check_uncaptured_uav(struct.pack("<I", 207) + bytes(44), "cs-t8=ResourceGameImage", captured_image, capture_previous_draw=True)
+    copied_image = captured_image.replace("=ref ps-t3", "=copy ps-t3")
+    check_uncaptured_uav(struct.pack("<I", 207) + bytes(44), "cs-t8=ResourceGameImage", copied_image, capture_previous_draw=True)
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> images[2]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){dst.Store2(0,(uint2)round(255*float2("
+        "images[0].Load(int3(3,0,0)).r,images[1].Load(int3(3,0,0)).r)));}", encoding="ascii")
+    mutate = work / "write-after-texture-copy"
+    mutate.touch()
+    both = copied_image.replace("[ResourceGameImage]", "ResourceLive=ref ps-t3\n[ResourceGameImage]\n[ResourceLive]")
+    check_uncaptured_uav(struct.pack("<2I", 207, 239) + bytes(40), "cs-t8=ResourceGameImage\ncs-t9=ResourceLive",
+                         both, capture_previous_draw=True)
+    mutate.unlink()
     # Write an independent graphics descriptor on each frame. The proxy matches
     # the real game texture hash at CreateShaderResourceView, then the workload
     # copies the physical SRV twice. The original compute t1 stays untouched.
@@ -875,6 +887,8 @@ def run(client, target, work):
         replace = (f"[TextureOverrideGamePhysical]\nhash=c1d31cff\nthis=ResourceFile\n"
                    f"[ResourceFile]\nfilename=gray.dds\ncolor_space={mode}\n") if mode else ""
         check_uncaptured_uav(struct.pack("<I", red) + bytes(44), "cs-t8=ResourceGameImage", captured_image + replace,
+                             capture_previous_draw=True)
+        check_uncaptured_uav(struct.pack("<I", red) + bytes(44), "cs-t8=ResourceGameImage", copied_image + replace,
                              capture_previous_draw=True)
     copied_marker.unlink()
 
@@ -908,11 +922,15 @@ def run(client, target, work):
         "Texture2D<float4> image[7]:register(t8);RWByteAddressBuffer dst:register(u0);"
         "[numthreads(1,1,1)]void main(){[unroll]for(uint i=0;i<7;i++)"
         "dst.Store(4*i,(uint)round(255*image[i].Load(int3(0,0,0)).r));}", encoding="ascii")
+    captured_inputs = ("cs-t8=ResourceBefore\ncs-t9=ResourceFirst\ncs-t10=ResourceSecond\ncs-t11=ResourceAfter\n"
+                       "cs-t12=ResourceKeep\ncs-t13=ResourceOptional\ncs-t14=ResourceRebound")
     for restore, last, kept in (("null", 0, 55), ("null unless_null", 0, 55), ("ResourceBefore", 255, 255)):
         check_uncaptured_uav(struct.pack("<7I", 255, 128, 55, last, kept, 255, last) + bytes(20),
-                             "cs-t8=ResourceBefore\ncs-t9=ResourceFirst\ncs-t10=ResourceSecond\ncs-t11=ResourceAfter\n"
-                             "cs-t12=ResourceKeep\ncs-t13=ResourceOptional\ncs-t14=ResourceRebound",
-                             top_level.replace("ps-t3=null", f"ps-t3={restore}"), capture_previous_draw=True)
+                             captured_inputs, top_level.replace("ps-t3=null", f"ps-t3={restore}"), capture_previous_draw=True)
+    copy_empty = top_level.replace("ResourceAfter=ref ps-t3", "ResourceAfter=copy ps-t3").replace(
+        "ResourceKeep=ref ps-t3 unless_null", "ResourceKeep=copy ps-t3 unless_null")
+    check_uncaptured_uav(struct.pack("<7I", 255, 128, 55, 0, 55, 255, 0) + bytes(20),
+                         captured_inputs, copy_empty, capture_previous_draw=True)
     capture_marker.unlink()
 
     typed_output = ("RWBuffer<uint> dst:register(u1);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"

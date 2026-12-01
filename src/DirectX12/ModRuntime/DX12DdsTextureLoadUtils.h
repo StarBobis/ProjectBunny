@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DX12CapturedTexture.h"
+
 // DDS decode and the texture-load throat for [ResourceX] sections: decode a DDS
 // blob into a D3D12 texture, and build the SRV/UAV views a loaded record owns.
 //
@@ -410,9 +412,7 @@ public:
 		barrier.Transition.pResource = texture;
 		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 		barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-		barrier.Transition.StateAfter =
-			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+		barrier.Transition.StateAfter = DX12ModTextureReadState;
 		slot.list->ResourceBarrier(1, &barrier);
 		const HRESULT closeHr = slot.list->Close();
 		if (FAILED(closeHr)) {

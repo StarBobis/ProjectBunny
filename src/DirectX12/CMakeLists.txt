@@ -176,6 +176,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12ComputeDescriptorTables.h
     ModRuntime/DX12NullGraphicsSrv.cpp
     ModRuntime/DX12CapturedTexture.cpp
+    ModRuntime/DX12GraphicsTextureCopy.cpp
     ModRuntime/DX12CustomCompute.cpp
     ModRuntime/DX12KeyCommandLists.cpp
     ModRuntime/DX12DispatchCommandLists.cpp

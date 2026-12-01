@@ -5559,6 +5559,94 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	replay(ordered, graphics.Get(), 0x0d0c0b0a);
 	replay(cleared, graphics.Get(), 0);
 	replay(ordered, graphics.Get(), 0x0d0c0b0a);
+
+	// A copy uses all physical subresources and creates a fresh SRV. A reference
+	// keeps the narrower PS view, including its channel mapping.
+	wrapped->CreateShaderResourceView(texture.Get(), &view, firstSlot);
+	constexpr UINT all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	const std::string copyRules = "[CommandListSnapshot]\nResourceImage=copy ps-t3\n"
+		"[CommandListCopyVertex]\nResourceImage=copy vs-t3\n"
+		"[CommandListCopyAssigned]\nvs-t3=ResourceImage\nResourceImage=copy vs-t3\n"
+		"vs-t3=null\nResourceImage=copy vs-t3 unless_null\n";
+	std::ofstream(iniPath) << "[ResourceImage]\n" << copyRules;
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load graphics-only copy configuration");
+	DX12ModRefreshRuntimeStateAfterReload();
+	List graphicsOnly(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	bindView(graphicsOnly, 0);
+	transition(graphicsOnly, all, copyDst, copySrc);
+	auto *onlyList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(graphicsOnly.list.Get()));
+	const auto *onlyState = DX12CommandListRuntime::GetStatePtrFast(onlyList);
+	D3D12_RESOURCE_DIMENSION onlyDimension{};
+	const auto allocation = DX12TrackedResourceGeneration(DX12WrapperRuntimeUtils::UnwrapResource(texture.Get()), onlyDimension);
+	D3D12_RESOURCE_STATES onlySourceState{};
+	Require(onlyState && onlyState->capturedTextureStates.Find(allocation, 0, onlySourceState) && onlySourceState == copySrc,
+		"a graphics-only INI tracks explicit source barriers without enabling custom compute");
+	run(graphicsOnly, L"CommandListCopyVertex");
+	const auto only = gLoadedResources.find(L"ResourceImage");
+	Require(only != gLoadedResources.end() && only->second.primaryTextureView &&
+		only->second.primaryTextureView->resource.Get() != DX12WrapperRuntimeUtils::UnwrapResource(texture.Get()),
+		"a VS copy without a custom CS owns an independent texture");
+	transition(graphicsOnly, all, copySrc, copyDst);
+	Check(graphicsOnly.list->Close());
+
+	reload(copyRules);
+	List producer(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), observer(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	prepare(producer);
+	captureView(producer, 0);
+	const auto original = gLoadedResources.at(L"ResourceImage").primaryTextureView;
+	const auto paint = [&](UINT base) {
+		for (UINT sub = 0; sub < UINT(image.DepthOrArraySize) * image.MipLevels; ++sub) {
+			D3D12_RENDER_TARGET_VIEW_DESC target{};
+			target.Format = image.Format;
+			target.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+			target.Texture2DArray = {sub % image.MipLevels, sub / image.MipLevels, 1, 0};
+			const auto handle = rtv->GetCPUDescriptorHandleForHeapStart();
+			wrapped->CreateRenderTargetView(texture.Get(), &target, handle);
+			const float color[]{float(base + sub) / 255, 0, float(base + 20 + sub) / 255, 1};
+			producer.list->ClearRenderTargetView(handle, color, 0, nullptr);
+		}
+	};
+	transition(producer, all, copyDst, rt);
+	paint(1);
+	ComPtr<ID3D12GraphicsCommandList4> pass;
+	Check(producer.list.As(&pass));
+	pass->BeginRenderPass(0, nullptr, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+	run(producer, L"CommandListSnapshot");
+	pass->EndRenderPass();
+	Require(gLoadedResources.at(L"ResourceImage").primaryTextureView == original,
+		"a native render pass preserves the old destination");
+	// Subresource zero is outside the narrow SRV and is still part of CopyResource.
+	transition(producer, 0, rt, ps, D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY);
+	run(producer, L"CommandListSnapshot");
+	Require(gLoadedResources.at(L"ResourceImage").primaryTextureView == original,
+		"a split pending outside the source view preserves the previous destination");
+	transition(producer, 0, rt, ps, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
+	transition(producer, 4, rt, copySrc);
+	run(producer, L"CommandListSnapshot");
+	const auto firstCopyId = gLoadedResources.at(L"ResourceImage").primaryTextureView->identity;
+	Require(firstCopyId != original->identity, "copy the mixed-state mip chain");
+	run(producer, L"CommandListCopyAssigned");
+	const auto &secondCopy = gLoadedResources.at(L"ResourceImage").primaryTextureView;
+	Require(secondCopy && secondCopy->identity != firstCopyId, "copy the assigned VS texture before an optional null source");
+	transition(producer, 0, ps, rt);
+	transition(producer, 4, copySrc, rt);
+	paint(50);
+	dispatch(producer);
+	transition(producer, all, rt, copyDst);
+	Check(producer.list->Close());
+
+	prepare(observer);
+	captureView(observer, 0);
+	transition(observer, all, copyDst, copySrc);
+	dispatch(observer);
+	transition(observer, all, copySrc, copyDst);
+	Check(observer.list->Close());
+	reload();
+	graphicsOnly.Submit(graphics.Get());
+	Drain(device, graphics.Get());
+	replay(producer, graphics.Get(), 0x05040201);
+	replay(observer, graphics.Get(), 0x4e4d4b4a);
+	replay(producer, graphics.Get(), 0x05040201);
 }
 
 void TestRecordedFileTexture(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,

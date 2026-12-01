@@ -542,8 +542,10 @@ bool DX12TextureTransitions::Find(UINT64 allocation, UINT subresource, D3D12_RES
 void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 	DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers)
 {
-	if (!state || !barriers || !count || DX12InternalReplayState::IsActive() ||
-		!DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags, DX12HotPathState::FLAG_CUSTOM_COMPUTE))
+	const auto flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+	const bool trackBuffers = flags & DX12HotPathState::FLAG_CUSTOM_COMPUTE;
+	const bool trackTextures = flags & DX12HotPathState::FLAG_TEXTURE_CAPTURE;
+	if ((!trackBuffers && !trackTextures) || !state || !barriers || !count || DX12InternalReplayState::IsActive())
 		return;
 
 	const UINT64 generation = DX12ModGetReloadGenerationFast();
@@ -553,7 +555,6 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 		state->capturedTextureStates.Clear();
 		state->computeBufferStateGeneration = generation;
 	}
-	const bool trackTextures = DX12TextureTransitions::enabled.load(std::memory_order_relaxed);
 	constexpr size_t maxEntries = 2048;
 	constexpr UINT readStates = D3D12_RESOURCE_STATE_GENERIC_READ;
 	for (UINT i = 0; i < count; ++i) {
@@ -574,7 +575,7 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 		const bool readable = (after & (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) &&
 			!(static_cast<UINT>(after) & ~readStates);
 		const bool pending = barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
-		const bool relevantBuffer = !(pending ||
+		const bool relevantBuffer = trackBuffers && !(pending ||
 			(transition.Subresource != 0 && transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ||
 			(!readable && after != D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
 		if (!relevantBuffer && !trackTextures)

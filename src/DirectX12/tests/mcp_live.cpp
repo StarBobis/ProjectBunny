@@ -523,6 +523,7 @@ int main()
 			Sleep(2);
 			Require(wakeLateFence->Signal(frame), "release pending test wait");
 		}
+		const bool readDispatchPair = Requested(L"dispatch-cbv-restore") && DeleteFileW(L"dispatch-cbv-restore");
 		auto upload = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
 			D3D12_RESOURCE_FLAG_NONE, 2560);
 		if (wakeDescriptors) {
@@ -556,6 +557,8 @@ int main()
 				pixel[0] = pixel[1] = pixel[2] = static_cast<unsigned char>(255 - x * 16);
 				pixel[3] = 255;
 			}
+		if (readDispatchPair && Requested(L"write-after-texture-copy"))
+			static_cast<unsigned char *>(mapped)[512 + 3 * 4] = 239;
 		upload->Unmap(0, &written);
 		const bool lateOutput = Requested(L"late-game-uav"), nullOutput = Requested(L"null-game-uav");
 		const bool lateSampler = Requested(L"late-game-sampler"), wrongSampler = Requested(L"wrong-game-sampler");
@@ -656,7 +659,7 @@ int main()
 		if (gpuRoot)
 			Transition(list.Get(), shortDefault.Get(), cbRead, D3D12_RESOURCE_STATE_COPY_DEST);
 		ComPtr<ID3D12Resource> restored;
-		if (Requested(L"dispatch-cbv-restore") && DeleteFileW(L"dispatch-cbv-restore")) {
+		if (readDispatchPair) {
 			restored = Buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
 				D3D12_RESOURCE_FLAG_NONE, 2 * sizeof(triangle));
 			const auto readOutput = [&](UINT64 offset) {

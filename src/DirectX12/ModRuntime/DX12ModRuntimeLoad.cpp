@@ -1583,13 +1583,11 @@ bool DX12ModRuntimeLoad(
 		 ShaderRegexesHaveDescriptorTextureOverrideTrigger(shaderRegexes, commandLists));
 	const bool hasCustomCompute = std::any_of(customShaderElements.begin(), customShaderElements.end(),
 		[](const auto &entry) { return entry.second.IsComputeOnly(true); });
-	// File-only compute mods need no texture-state entries on game barriers.
-	const bool usesCapturedTextures = hasCustomCompute && std::ranges::any_of(iniLoad.document.Sections(), [](const auto &section) {
-		return std::ranges::any_of(section.entries, [](const auto &entry) {
-			if (_wcsnicmp(entry.value.c_str(), L"ref ", 4))
-				return false;
-			const auto target = Bunny::DX12ResourceAliasStore::AliasTarget(entry.value);
-			return !_wcsnicmp(target.c_str(), L"ps-t", 4) || !_wcsnicmp(target.c_str(), L"vs-t", 4);
+	// A graphics texture copy reads game states even when the INI has no custom CS.
+	const bool usesCapturedTextures = std::ranges::any_of(iniLoad.document.Sections(), [hasCustomCompute](const auto &section) {
+		return std::ranges::any_of(section.entries, [hasCustomCompute](const auto &entry) {
+			const auto source = DX12GraphicsTextureSource::Parse(entry.value);
+			return source && (source->copy || hasCustomCompute);
 		});
 	});
 	BuildDx12RuntimeEffectIndexes(
