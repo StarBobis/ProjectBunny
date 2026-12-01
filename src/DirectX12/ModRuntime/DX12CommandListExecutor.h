@@ -593,11 +593,20 @@ public:
 		mPendingLayout.clear();
 	}
 
-	void PrepareOriginalLayout()
+	void PrepareOriginalDraw()
 	{
 		if (mReplacement && !mReplacement->skip) {
 			FlushInputLayout();
-			mReplacement->originalLayoutPipeline = mActiveLayoutPipeline;
+			auto &draw = mReplacement->originalDraw;
+			draw.callerPipeline = mActiveLayoutPipeline;
+			if (mOrderedGraphicsSrvPatches && !mOrderedGraphicsSrvPatches->empty()) {
+				// With a single game draw the normal mirror path can consume the
+				// final vector directly. Explicit draws keep their own snapshots.
+				if (mReplacement->draws.empty() && mReplacement->drawSrvPatches.empty() && mOrderedGraphicsSrvPatches.use_count() == 1)
+					mReplacement->drawSrvPatches = std::move(*mOrderedGraphicsSrvPatches);
+				else
+					draw.orderedSrvPatches = mOrderedGraphicsSrvPatches;
+			}
 		}
 	}
 
@@ -759,6 +768,8 @@ public:
 		const bool graphicsSrv = target.kind == Bunny::CommandListTargetKind::ShaderResource &&
 			(target.stage == Bunny::CommandListShaderStage::Pixel ||
 			 target.stage == Bunny::CommandListShaderStage::Vertex);
+		if (graphicsSrv)
+			observedDynamicCommandState = true;
 		const auto clearOrderedSlot = [&] {
 			if (!graphicsSrv)
 				return;
@@ -846,39 +857,33 @@ public:
 		return *mOrderedGraphicsSrvPatches;
 	}
 
-	// Runtime form of the "this = ResourceX" binding directive: replaces the
-	// SRV that matched the current override (thisMatch->thisSrvBinding) with
-	// the branch-selected resource. This mirrors what the static fast path
-	// (DX12DrawSrvReplacementUtils::ApplyConfig) does for top-level "this =",
-	// but runs inside the VM action stream so if/else branches choose which
-	// resource is applied. Without a matched this-target (descriptor-matched
-	// sections only) the action degrades to a no-op with a diagnostic.
+	// Apply a texture override to the descriptor that triggered its match.
 	bool ApplySetThisResourceAction(
-		const Bunny::CommandListAction &action,
+		const std::wstring &resourceName,
 		const DX12TextureOverrideMatch *thisMatch)
 	{
 		if (!mDevice || !mCommandList || !mReplacement)
 			return false;
-		if (!thisMatch || !thisMatch->hasThisSrvTarget || action.resource.empty()) {
+		if (!thisMatch || !thisMatch->hasThisSrvTarget || resourceName.empty()) {
 			// TIMING-build trace: conditional this= executed without a
 			// descriptor-matched target (e.g. the override fired on an IA
 			// binding, where "this" has no meaning) - the branch intent is
 			// visible even though nothing was replaced.
 			DX12_LOG("DX12SetThisResourceDiag",
 				"event=skipped_no_target resource=%S thisTarget=%d",
-				action.resource.c_str(), thisMatch ? (thisMatch->hasThisSrvTarget ? 1 : 0) : -1);
+				resourceName.c_str(), thisMatch ? (thisMatch->hasThisSrvTarget ? 1 : 0) : -1);
 			return false;
 		}
 		std::vector<DX12DrawSrvPatchRequest> requests;
 		const UINT added = DX12DrawSrvReplacementUtils::AddThisRequestFromMatch(
-			mDevice, mCommandList, thisMatch, action.resource, &requests);
+			mDevice, mCommandList, thisMatch, resourceName, &requests);
 		if (!added)
 			return false;
 		if (!DX12DrawSrvReplacementUtils::QueueRequests(requests, mReplacement))
 			return false;
 		DX12_LOG("DX12SetThisResourceDiag",
 			"event=applied resource=%S",
-			action.resource.c_str());
+			resourceName.c_str());
 		MarkChanged();
 		return true;
 	}
@@ -1036,40 +1041,8 @@ public:
 #endif
 		}
 
-		ApplyTextureOverrideDrawSrvResources(*config, compiledPlanView, match);
-	}
-
-	void ApplyTextureOverrideDrawSrvResources(
-		const Bunny::TextureOverrideConfig &config,
-		const DX12CompiledTextureOverridePlan *compiledPlan,
-		const DX12TextureOverrideMatch &match)
-	{
-		// Match the apply helpers' no-work gates before resolving all graphics
-		// descriptors. VM/IA actions above still execute on every invocation;
-		// this is not a cache of a positive override or of dynamic resources.
-		if (!mDevice || !mCommandList || !mReplacement)
-			return;
-		if (compiledPlan) {
-			if (compiledPlan->drawSrvResources.empty() &&
-				compiledPlan->drawReplaceThisResource.empty())
-				return;
-		} else if (config.drawPsSrvResources.empty() &&
-			config.drawVsSrvResources.empty() &&
-			config.drawReplaceThisResource.empty()) {
-			return;
-		}
-		DX12_PROF_STAGE_SCOPE(DrawPrepareSrvRequests);
-		const std::vector<DX12CurrentShaderResourceBinding> *graphicsSrvBindings =
-			GetGraphicsSrvBindings();
-		const bool drawSrvChanged = compiledPlan ?
-			DX12DrawSrvReplacementUtils::ApplyCompiledPlan(
-				mDevice, mCommandList, *compiledPlan, &match, mReplacement,
-				graphicsSrvBindings) :
-			DX12DrawSrvReplacementUtils::ApplyConfig(
-				mDevice, mCommandList, config, &match, mReplacement,
-				graphicsSrvBindings);
-		if (drawSrvChanged)
-			MarkChanged();
+		if (!config->drawReplaceThisResource.empty())
+			ApplySetThisResourceAction(config->drawReplaceThisResource, &match);
 	}
 
 	bool RunCompiledTextureOverridePlan(
@@ -2188,7 +2161,7 @@ public:
 				break;
 			case Bunny::CommandListActionKind::SetThisResource:
 				if (mReplacement)
-					ApplySetThisResourceAction(action, thisMatch);
+					ApplySetThisResourceAction(action.resource, thisMatch);
 				break;
 			case Bunny::CommandListActionKind::ResourceAssignment:
 				RegisterResourceAliasFromAction(action);
@@ -2287,7 +2260,7 @@ public:
 				break;
 			case Bunny::CommandListActionKind::SetThisResource:
 				if (mReplacement)
-					ApplySetThisResourceAction(action, thisMatch);
+					ApplySetThisResourceAction(action.resource, thisMatch);
 				break;
 			case Bunny::CommandListActionKind::ResourceAssignment:
 				RegisterResourceAliasFromAction(action);

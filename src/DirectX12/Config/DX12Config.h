@@ -1482,9 +1482,6 @@ public:
 	bool nativePaletteDrawCapture = false;
 	uint32_t nativePaletteSrvSlot = 2;
 	uint32_t nativePaletteSrvSpace = 0;
-	// Draw-call texture slot replacement (ps-tN/vs-tN/this=).
-	std::map<uint32_t, std::wstring> drawPsSrvResources;
-	std::map<uint32_t, std::wstring> drawVsSrvResources;
 	// Unconditional replacement resource for "this = X" written at the top
 	// level of the section (fast path). "this =" lines nested inside if/else
 	// never land here: they are branch-dependent, so the parser records them
@@ -1939,33 +1936,6 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			if (MigotoTextureOverrideParserText::ParseSrvIndexedKey(key, L"srv", L"", &srvIndex)) {
 				config.preSkinCsSrvResources[srvIndex] =
 					MigotoTextureOverrideParserText::ResolveResourceReference(IniDocumentText::Trim(entry.value), entry.iniNamespace);
-				continue;
-			}
-
-			// Draw-call texture slot replacement: ps-tN / vs-tN / this=
-			if (MigotoTextureOverrideParserText::ParseSrvIndexedKey(key, L"ps-t", L"", &srvIndex)) {
-				if (branchDepth == 0 && !MigotoCommandListParserText::HasUnlessNullSuffix(IniDocumentText::Trim(entry.value))) {
-					// Top-level binding: unconditional, keep the static fast
-					// path (applied without VM involvement).
-					config.drawPsSrvResources[srvIndex] =
-						MigotoTextureOverrideParserText::ResolveResourceReference(IniDocumentText::Trim(entry.value), entry.iniNamespace);
-				} else {
-					// Nested inside if/else: branch-dependent, so it belongs
-					// to the runtime action stream where the VM gate decides
-					// whether the binding happens (SetShaderResource is
-					// already VM-gated in the executor).
-					appendBindingAction(entry, key);
-				}
-				continue;
-			}
-
-			if (MigotoTextureOverrideParserText::ParseSrvIndexedKey(key, L"vs-t", L"", &srvIndex)) {
-				if (branchDepth == 0 && !MigotoCommandListParserText::HasUnlessNullSuffix(IniDocumentText::Trim(entry.value))) {
-					config.drawVsSrvResources[srvIndex] =
-						MigotoTextureOverrideParserText::ResolveResourceReference(IniDocumentText::Trim(entry.value), entry.iniNamespace);
-				} else {
-					appendBindingAction(entry, key);
-				}
 				continue;
 			}
 

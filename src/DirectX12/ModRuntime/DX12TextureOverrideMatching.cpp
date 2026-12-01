@@ -185,23 +185,6 @@ std::vector<DX12CompiledVertexResourceBinding> CompileVertexResourceBindings(
 }
 
 
-void AppendCompiledDrawSrvResourceBindings(
-	std::vector<DX12CompiledDrawSrvResourceBinding> *bindings,
-	const std::map<uint32_t, std::wstring> &resources,
-	bool pixelStage)
-{
-	if (!bindings)
-		return;
-	for (const auto &item : resources) {
-		DX12CompiledDrawSrvResourceBinding binding;
-		binding.slot = item.first;
-		binding.resource = item.second;
-		binding.pixelStage = pixelStage;
-		bindings->push_back(std::move(binding));
-	}
-}
-
-
 bool TextureOverrideMatchesIaBinding(
 	const Bunny::TextureOverrideConfig &config, bool indexBuffer, uint32_t vertexSlot)
 {

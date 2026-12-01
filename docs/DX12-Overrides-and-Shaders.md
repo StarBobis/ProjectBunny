@@ -262,12 +262,11 @@ if (hasHash || config.hasVertexLimitRaise || config.hasCsHash || hasDrawContextM
 | --- | --- | --- |
 | `ib = X` | 记入 `indexBufferResource`，同时产生一条运行时动作 | 只产生运行时动作（分支依赖） |
 | `vbN = X` | 记入 `vertexBufferResources[N]`，同时产生运行时动作 | 只产生运行时动作 |
-| `ps-tN = X` | 记入 `drawPsSrvResources[N]`，走"静态快路径" | 只产生运行时动作，由 VM 判定分支 |
-| `vs-tN = X` | 记入 `drawVsSrvResources[N]` | 只产生运行时动作 |
+| `ps-tN = X` / `vs-tN = X` | 按源行顺序执行，嵌套命令与显式绘制可观察到当前槽 | 同一动作，由 VM 判定分支 |
 | `this = X` | 记入 `drawReplaceThisResource`，静态快路径 | 置 `hasConditionalThisReplacement = true`，产生 `SetThisResource` 动作 |
 | `ib = null` / `vbN = null` | 置 `explicitNullBindings = true`，**不**产生指向 `Resourcenull` 的动作 | 同左 |
 
-原因写在源码注释里：顶层绑定是无条件的，可以在加载期静态捕获；分支内的绑定依赖运行时分支，静态捕获表达不了（`DX12Config.h:1515`）。
+顶层 IB、VB 和 `this` 保留加载时可以判定的字段。PS/VS 槽赋值由命令列表在绘制时执行，同槽多次赋值之间可以插入捕获、嵌套调用和绘制。
 
 注意 `else` **不会**改变 `branchDepth`——只有 `if ` 与 `endif` 会。所以 `if`/`else`/`endif` 结构里，绑定行一律处于分支内。
 

@@ -4634,7 +4634,10 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 	{
 		std::ofstream ini(iniPath);
 		ini << "[ShaderOverrideOrderedSrv]\nhash=" << std::hex << shaderInfo.ps
-			<< "\nchecktextureoverride=ps-t3\n[TextureOverrideOrderedSrv]\nhash=01234567\nps-t3=ResourceReplacement\n"
+			<< "\nchecktextureoverride=ps-t3\n[TextureOverrideOrderedSrv]\nhash=01234567\ndraw=3,15\nps-t3=ResourceTestGreen\n"
+			"run=CommandListTestBoundDraw\nps-t3=null\ndraw=3,21\nps-t3=ResourceTestLinear\n"
+			"[CommandListTestBoundDraw]\ndraw=3,18\n[ResourceTestLinear]\ncolor_space=Linear\nfilename="
+			<< texturePath.filename().string() << "\n"
 			"[CommandListTestScopedBlend]\nrun=CustomShaderTestScopedBlend\nrun=CustomShaderTestInheritedBlend\ndraw=3,12\n"
 			"[CustomShaderTestScopedBlend]\nscope=caller\nblend=ADD BLEND_FACTOR INV_BLEND_FACTOR\n"
 			"alpha=ADD ONE ZERO\nblend_factor[0]=0.5\nblend_factor[2]=0.5\ndraw=3,6\n"
@@ -4671,7 +4674,8 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 	Check(wrappedDevice->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &texture,
 		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&red)));
 	auto *nativeRed = DX12WrapperRuntimeUtils::UnwrapResource(red.Get());
-	texture.Width = 5;
+	Require(DX12CacheTextureHash(nativeRed, 0x01234567, &texture, "audit"), "register the game texture match");
+	texture.Width = 9;
 	Check(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &texture,
 		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&target)));
 	Check(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &texture,
@@ -4796,7 +4800,6 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 		promotedBatch.tables[0][0].ptr == reusedBatch.tables[0][0].ptr &&
 		promotedBatch.tables[1][0].ptr == reusedBatch.tables[1][0].ptr,
 		"an unchanged pair reuses both table versions without copying descriptors");
-	std::filesystem::remove(texturePath);
 	DX12IaReplacementExecutorCallbacks callbacks{};
 	callbacks.drawInstanced = [](ID3D12GraphicsCommandList *list, UINT count, UINT instances, UINT start, UINT first) {
 		const D3D12_VIEWPORT viewport{static_cast<float>(start / 3),0,1,1,0,1};
@@ -4812,12 +4815,32 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 		"INI caller scopes attach blend state only to their own draws");
 	DX12IaReplacementDrawExecutor(native, callbacks).ExecuteReplacementDraws(blendPasses, {}, &original);
 	DX12ModFlushDrawSrvReplacement(native);
+	// Use the normal draw preparation and replay, with the callback above
+	// assigning a separate one-pixel viewport to each draw's start vertex.
+	const D3D12_RECT orderedScissor{5,0,9,1};
+	native->RSSetScissorRects(1, &orderedScissor);
+	const auto game = DX12IaDrawInvocation::ForDrawInstanced(3, 1, 24, 0);
+	DX12ModIaReplacement ordered;
+	bool dynamic = false;
+	const bool prepared = DX12ModPrepareShaderOverrideReplacement(native, runtime->pipelineState, true,
+		{}, game.Parameters(), {}, &ordered, dynamic, false, device);
+	if (!prepared || ordered.draws.size() != 3 || !ordered.originalDraw.orderedSrvPatches) {
+		uint32_t actualHash = 0;
+		DX12TryGetTextureHash(nativeRed, &actualHash);
+		fprintf(stderr, "TextureOverride preparation: matched=%d draws=%zu original=%d texture=%08x\n",
+			prepared, ordered.draws.size(), !!ordered.originalDraw.orderedSrvPatches, actualHash);
+	}
+	Require(prepared && ordered.draws.size() == 3 && ordered.originalDraw.orderedSrvPatches,
+		"prepare three TextureOverride draws and the final game binding");
+	Require(DX12IaReplacementExecutor::ApplyAndExecute(native, game, {}, &ordered, *runtime, callbacks),
+		"record the ordered TextureOverride and game draws");
+	std::filesystem::remove(texturePath);
 	barriers[0].Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
 	barriers[1].Transition = {redirected.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
 	native->ResourceBarrier(2, barriers);
 	auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 768);
 	D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-	dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, 5, 1, 1, 256};
+	dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, 9, 1, 1, 256};
 	const D3D12_TEXTURE_COPY_LOCATION src{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
 	native->CopyTextureRegion(&dst, 0,0,0, &src, nullptr);
 	dst.PlacedFootprint.Offset = 512;
@@ -4837,6 +4860,10 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 			std::abs(static_cast<int>(value & 0xffu) - expectedRed) <= 1 &&
 			std::abs(static_cast<int>((value >> 16) & 0xffu) - expectedBlue) <= 1;
 	};
+	const bool orderedPixels = colors[5] == 0xff0000ffu && colors[6] == 0xff003700u &&
+		colors[7] == 0xff0000ffu && colors[8] == 0xff008000u;
+	if (!orderedPixels)
+		fprintf(stderr, "TextureOverride ordered pixels: %08x %08x %08x %08x\n", colors[5], colors[6], colors[7], colors[8]);
 	const bool correct = colors[0] == 0xff0000ffu && colors[1] == 0xff003700u &&
 		mixed(colors[2], 128, 128) && mixed(colors[3], 64, 191) && colors[4] == 0xff0000ffu &&
 		colors[512 / sizeof(uint32_t)] == 0xff00ff00u;
@@ -4858,6 +4885,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 	}
 	D3D12_RANGE noWrite{};
 	readback->Unmap(0, &noWrite);
+	Require(orderedPixels, "top-level slot assignments select distinct textures for explicit draws and the original draw");
 	Require(correct, "offscreen redirection restores caller color and depth after descriptor reuse");
 	Check(commands.allocator->Reset());
 	Check(commands.list->Reset(commands.allocator.Get(), nullptr));
@@ -5409,6 +5437,8 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 		Check(readback->Map(0, &read, reinterpret_cast<void **>(&pixel)));
 		const UINT actual = *pixel;
 		readback->Unmap(0, &noWrite);
+		if (actual != expected)
+			fprintf(stderr, "Captured texture GPU value %08x, expected %08x\n", actual, expected);
 		Require(actual == expected, "captured mip, slice, and component mapping survive recapture and F10");
 	};
 	replay(old, graphics.Get(), 0x0d0c0b0a);
@@ -5487,14 +5517,25 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	reload("[ResourceSelected]\n[ResourceDefault]\n[CommandListOrderedCapture]\nResourceDefault=ref vs-t3\n"
 		"ResourceSelected=ref ps-t3\nvs-t3=ResourceSelected\nps-t3=ResourceDefault\nrun=CommandListOverwriteSource\n"
 		"[CommandListOverwriteSource]\nResourceSelected=ref ps-t3\nvs-t3=ResourceMissing unless_null\nResourceImage=ref vs-t3\n"
-		"[CommandListClearCapture]\nvs-t3=ResourceImage\nvs-t3=null\nResourceImage=ref vs-t3\n");
+		"[CommandListClearCapture]\nvs-t3=ResourceImage\nvs-t3=null\nResourceImage=ref vs-t3\n"
+		"[CommandListTopLevelVs]\nchecktextureoverride=vs-t3\n[TextureOverrideStageView]\nhash=c5de0076\n"
+		"ResourceSelected=ref ps-t3\nvs-t3=ResourceSelected\nrun=CommandListOverwriteSource\n");
+	Require(DX12CacheTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(texture.Get()), 0xc5de0076, &image, "audit"),
+		"register the vertex texture match");
 	view.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 1, 0, 3);
 	wrapped->CreateShaderResourceView(texture.Get(), &view, firstSlot);
 	List ordered(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), cleared(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
-	const auto recordOrdered = [&](List &commands, const wchar_t *section) {
+	const auto recordOrdered = [&](List &commands, const wchar_t *section, bool pre = false) {
 		prepare(commands);
 		bindView(commands, 0);
-		run(commands, section);
+		if (pre) {
+			auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commands.list.Get()));
+			DX12ModIaReplacement result;
+			DX12CommandListExecutor executor(device, native, {}, {}, &result, nullptr);
+			executor.RunCommandListLinks(Bunny::CommandListLinks{{}, {section}, {}}, false);
+		} else {
+			run(commands, section);
+		}
 		Require(!run(commands, L"CustomShaderCaptured"), "ordered capture of a game view still checks its allocation state");
 		transition(commands, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, copyDst, copySrc);
 		dispatch(commands);
@@ -5503,7 +5544,10 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	};
 	recordOrdered(ordered, L"CommandListOrderedCapture");
 	recordOrdered(cleared, L"CommandListClearCapture");
+	List topLevelVs(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordOrdered(topLevelVs, L"CommandListTopLevelVs", true);
 	reload();
+	replay(topLevelVs, graphics.Get(), 0x0d0c0b0a);
 	replay(ordered, graphics.Get(), 0x0d0c0b0a);
 	replay(cleared, graphics.Get(), 0x04030201);
 	replay(ordered, graphics.Get(), 0x0d0c0b0a);

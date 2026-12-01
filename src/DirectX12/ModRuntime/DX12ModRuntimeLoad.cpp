@@ -101,9 +101,7 @@ bool TextureOverrideIsStaticReplacement(
 	// Sections that also replace IB/VB or draw extra calls are not pure texture
 	// swaps; keep those on the draw-time path.
 	if (!config.indexBufferResource.empty() ||
-	    !config.vertexBufferResources.empty() ||
-	    !config.drawPsSrvResources.empty() ||
-	    !config.drawVsSrvResources.empty())
+	    !config.vertexBufferResources.empty())
 		return false;
 	return true;
 }
@@ -928,12 +926,11 @@ bool TextureOverridesHaveDrawSrvReplacement(
 		const Bunny::TextureOverrideList &configs = bucket->second;
 		for (size_t index = 0; index < configs.size(); ++index) {
 			const Bunny::TextureOverrideConfig &config = configs[index];
-			if (!config.drawPsSrvResources.empty() ||
-			    !config.drawVsSrvResources.empty() ||
-			    !config.drawReplaceThisResource.empty() ||
+			if (!config.drawReplaceThisResource.empty() ||
 			    config.hasConditionalThisReplacement ||
 			    std::any_of(config.actions.begin(), config.actions.end(), [](const auto &action) {
-				    return action.preferDirectDrawBatch;
+				    return action.preferDirectDrawBatch || (action.kind == Bunny::CommandListActionKind::SetShaderResource &&
+					    (action.target.stage == Bunny::CommandListShaderStage::Pixel || action.target.stage == Bunny::CommandListShaderStage::Vertex));
 			    }))
 				return true;
 		}
@@ -1117,8 +1114,6 @@ void BuildDx12RuntimeEffectIndexes(
 	for (const auto &bucket : textureOverrides) {
 		for (const Bunny::TextureOverrideConfig &config : bucket.second) {
 			const bool preEffect =
-				!config.drawPsSrvResources.empty() ||
-				!config.drawVsSrvResources.empty() ||
 				!config.drawReplaceThisResource.empty() ||
 				CommandListLinksHaveRuntimeEffect(
 					config.commandLists.pre, commandLists, commandListEffect) ||
@@ -2529,15 +2524,6 @@ void BuildDx12CompiledTextureOverridePlans(
 			DX12CompiledTextureOverridePlan plan;
 			plan.hash = config.hash;
 			plan.sectionId = sectionIdIt->second;
-			plan.drawSrvResources.reserve(
-				config.drawPsSrvResources.size() +
-				config.drawVsSrvResources.size());
-			AppendCompiledDrawSrvResourceBindings(
-				&plan.drawSrvResources, config.drawPsSrvResources, true);
-			AppendCompiledDrawSrvResourceBindings(
-				&plan.drawSrvResources, config.drawVsSrvResources, false);
-			plan.drawReplaceThisResource = config.drawReplaceThisResource;
-
 			if (!config.commandLists.pre.empty()) {
 				plan.hasPreCommandListPlan = true;
 				if (!AppendCompiledCommandListLinksPlan(

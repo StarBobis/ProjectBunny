@@ -817,7 +817,7 @@ void ClearCompiledPsoPlans()
 
 bool ReplacementHasAnyEffect(const DX12ModIaReplacement &replacement)
 {
-	return replacement.skip || replacement.originalLayoutPipeline ||
+	return replacement.skip || replacement.originalDraw.callerPipeline || replacement.originalDraw.orderedSrvPatches ||
 		!replacement.draws.empty() ||
 		!replacement.dispatches.empty() ||
 		!replacement.drawSrvPatches.empty() ||
@@ -1868,7 +1868,7 @@ bool DX12ModPrepareShaderOverrideReplacement(
 		for (const Bunny::ShaderOverrideConfig &config : configSnapshot)
 			executor.RunShaderOverride(config);
 	}
-	executor.PrepareOriginalLayout();
+	executor.PrepareOriginalDraw();
 	if (!pendingResourceViews.empty() && !DX12StageGates::Enabled(DX12StageGates::Gate::ModResourceViews)) {
 		evaluatedDynamicCommands = executor.observedDynamicCommandState;
 		if (!deviceFromCache)

@@ -1419,8 +1419,9 @@ public:
 			DX12_PROF_COUNT("Rm.DirectDrawCallerDraws");
 			return true;
 		}
+		const bool originalHasOrderedSrvs = static_cast<bool>(replacement->originalDraw.orderedSrvPatches);
 		if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrv) &&
-			(!replacement->drawSrvPatches.empty() ||
+			(originalHasOrderedSrvs || !replacement->drawSrvPatches.empty() ||
 				std::any_of(replacement->draws.begin(), replacement->draws.end(),
 					[](const auto &prepared) { return static_cast<bool>(prepared.orderedSrvPatches); })))
 			return false;
@@ -1453,9 +1454,9 @@ public:
 		const bool modifiesIaBindings = replacement->hasIndexBuffer ||
 			!replacement->vertexBuffers.empty();
 		const bool hasDrawSrvPatches = !replacement->drawSrvPatches.empty();
-		const bool orderedSrvPatches = std::any_of(replacement->draws.begin(), replacement->draws.end(),
+		const bool orderedSrvPatches = originalHasOrderedSrvs || std::any_of(replacement->draws.begin(), replacement->draws.end(),
 			[](const auto &draw) { return static_cast<bool>(draw.orderedSrvPatches); });
-		const bool applySharedSrvPatches = hasDrawSrvPatches && (!orderedSrvPatches || !replacement->skip);
+		const bool applySharedSrvPatches = hasDrawSrvPatches && !orderedSrvPatches;
 		const DX12ActiveIaState *restoreIa = &runtimeState.ia;
 		DX12ActiveIaState redirectedIa;
 		// Present clears the frame-local resize publish map, so its fast flag
@@ -1511,11 +1512,21 @@ public:
 
 		DX12_DIAG_QPC_RESET(applySegmentBegin);
 		if (!replacement->skip) {
-			const DX12CallerPipelineScope layoutScope(commandList, replacement->originalLayoutPipeline.Get());
+			const auto &original = replacement->originalDraw;
+			std::optional<DX12ModIaReplacement> originalSrvs;
+			if (orderedSrvPatches) {
+				// Restore consumes its patch vector. Keep shared bindings intact for
+				// subsequent explicit draws, including those recorded before a clear.
+				if (hasDrawSrvPatches || originalHasOrderedSrvs)
+					originalSrvs.emplace();
+				if (!originalSrvs || !DX12ModApplyOrderedDrawSrvReplacement(commandList, *replacement, original, &*originalSrvs))
+					DX12ModFlushDrawSrvReplacement(commandList);
+			}
+			const DX12CallerPipelineScope layoutScope(commandList, original.callerPipeline.Get());
 			drawExecutor.ExecuteOriginalDraw(draw);
+			if (originalSrvs)
+				DX12ModRestoreDrawSrvReplacement(commandList, &*originalSrvs);
 		}
-		if (orderedSrvPatches && applySharedSrvPatches)
-			DX12ModRestoreDrawSrvReplacement(commandList, replacement);
 
 		drawExecutor.ExecuteReplacementDraws(*replacement, *restoreIa, &draw, orderedSrvPatches);
 		DX12_PROF_CPU_STAGE(
@@ -1526,7 +1537,7 @@ public:
 			DX12IaReplacementBindingExecutor bindingExecutor(commandList, callbacks);
 			bindingExecutor.Restore(*replacement, *restoreIa);
 		}
-		if (applySharedSrvPatches && !orderedSrvPatches)
+		if (applySharedSrvPatches)
 			DX12ModRestoreDrawSrvReplacement(commandList, replacement);
 		DX12_PROF_CPU_STAGE(
 			"IaReplacement", "apply_restore", draw.indexed ? 1u : 0u, 1,

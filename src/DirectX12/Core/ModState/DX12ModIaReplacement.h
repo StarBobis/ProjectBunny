@@ -45,7 +45,7 @@ public:
 		  vertexBuffers(other.vertexBuffers),
 		  queuedPostTextureOverrides(other.queuedPostTextureOverrides),
 		  postCommandLists(other.postCommandLists),
-		  originalLayoutPipeline(other.originalLayoutPipeline),
+		  originalDraw(other.originalDraw),
 		  draws(other.draws),
 		  dispatches(other.dispatches),
 		  drawSrvPatches(other.drawSrvPatches),
@@ -68,7 +68,7 @@ public:
 		  vertexBuffers(std::move(other.vertexBuffers)),
 		  queuedPostTextureOverrides(std::move(other.queuedPostTextureOverrides)),
 		  postCommandLists(std::move(other.postCommandLists)),
-		  originalLayoutPipeline(std::move(other.originalLayoutPipeline)),
+		  originalDraw(std::move(other.originalDraw)),
 		  draws(std::move(other.draws)),
 		  dispatches(std::move(other.dispatches)),
 		  drawSrvPatches(std::move(other.drawSrvPatches)),
@@ -95,7 +95,7 @@ public:
 		vertexBuffers = other.vertexBuffers;
 		queuedPostTextureOverrides = other.queuedPostTextureOverrides;
 		postCommandLists = other.postCommandLists;
-		originalLayoutPipeline = other.originalLayoutPipeline;
+		originalDraw = other.originalDraw;
 		draws = other.draws;
 		dispatches = other.dispatches;
 		drawSrvPatches = other.drawSrvPatches;
@@ -122,7 +122,7 @@ public:
 		vertexBuffers = std::move(other.vertexBuffers);
 		queuedPostTextureOverrides = std::move(other.queuedPostTextureOverrides);
 		postCommandLists = std::move(other.postCommandLists);
-		originalLayoutPipeline = std::move(other.originalLayoutPipeline);
+		originalDraw = std::move(other.originalDraw);
 		draws = std::move(other.draws);
 		dispatches = std::move(other.dispatches);
 		drawSrvPatches = std::move(other.drawSrvPatches);
@@ -225,7 +225,7 @@ public:
 		vertexBuffers.clear();
 		queuedPostTextureOverrides.clear();
 		postCommandLists.clear();
-		originalLayoutPipeline.Reset();
+		originalDraw = {};
 		draws.clear();
 		dispatches.clear();
 		drawSrvPatches.clear();
@@ -299,7 +299,7 @@ public:
 		UINT groupsY = 0;
 		UINT groupsZ = 0;
 	};
-	Microsoft::WRL::ComPtr<ID3D12PipelineState> originalLayoutPipeline;
+	DrawCall originalDraw;
 	std::vector<DrawCall> draws;
 	std::vector<DispatchCall> dispatches;
 	class DrawSrvTablePatch

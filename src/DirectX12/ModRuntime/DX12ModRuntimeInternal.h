@@ -169,7 +169,7 @@ inline volatile LONG gIaPrefilterCountSensitive = 0;
 
 
 // The compiled-plan types (DX12CompiledVertexResourceBinding /
-// DX12CompiledDrawSrvResourceBinding / DX12CompiledCommandListPlan /
+// DX12CompiledCommandListPlan /
 // DX12CompiledTextureOverridePlan / DX12CompiledShaderOverridePlan,
 // gCompiledCommandListPlans, the target-cache key types and HashCombine64) are
 // declared in Core/ModState/DX12CompiledPlans.h, reached through DX12Core.h at
@@ -1580,8 +1580,6 @@ BuildDx12StaticIaReplacementTable(
 				config.commandLists.main.empty() &&
 				config.commandLists.post.empty() &&
 				!hasNonGeometryAction &&
-				config.drawPsSrvResources.empty() &&
-				config.drawVsSrvResources.empty() &&
 				config.drawReplaceThisResource.empty();
 			if (!hasIaSwap || !clean) {
 				// Any non-static override on this hash makes the hash ambiguous:
@@ -2893,12 +2891,6 @@ void SetCompiledVertexResourceBinding(
 
 std::vector<DX12CompiledVertexResourceBinding> CompileVertexResourceBindings(
 	const std::map<uint32_t, std::wstring> &vertexResources);
-
-
-void AppendCompiledDrawSrvResourceBindings(
-	std::vector<DX12CompiledDrawSrvResourceBinding> *bindings,
-	const std::map<uint32_t, std::wstring> &resources,
-	bool pixelStage);
 
 
 bool TextureOverrideMatchesIaBinding(

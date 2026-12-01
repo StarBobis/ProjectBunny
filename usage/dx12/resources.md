@@ -69,14 +69,14 @@ dispatch = 1, 1, 1
 
 如果 `TextureOverride` 已在游戏创建 SRV 时把它替换为 Mod 文件，捕获得到实际绑定的替换图，保留替换视图的颜色空间。即使游戏把描述符复制到另一个堆再绑定，结果也相同。F10 后，游戏仍可绑定旧描述符。捕获该槽会取得旧图，等游戏重写描述符并再次捕获后，才会取得新图。
 
-如果在同一次绘制的命令列表中先改绑槽，再捕获它，捕获使用赋值时选定的视图。下面的子列表将 `ResourceDiffuse` 保存为 `ResourceSaved`。稍后清除本次改绑，`ResourceOriginal` 就取得游戏的视图。
+如果在同一次绘制的命令列表中先改绑槽，再捕获它，捕获使用赋值时选定的视图。下面的子列表将 `ResourceDiffuse` 保存为 `ResourceSaved`。示例先保存游戏槽，最后按名称恢复它。这种写法也适用于 DX11。
 
 ```ini
 [CommandListSelectImage]
+ResourceOriginal = ref ps-t3
 ps-t3 = ResourceDiffuse
 run = CommandListSaveImage
-ps-t3 = null
-ResourceOriginal = ref ps-t3
+ps-t3 = ResourceOriginal
 
 [CommandListSaveImage]
 ResourceSaved = ref ps-t3
@@ -85,7 +85,7 @@ ResourceSaved = ref ps-t3
 [ResourceOriginal]
 ```
 
-此后改写源资源名称或别名，已保存的视图仍可绑定到独立 CS 的 `cs-tN`。目标名称原先指向别名时，成功捕获会覆盖这项引用。可选赋值 `ps-t3 = ResourceOptional unless_null` 找不到源时保留前一次绑定。对顶点着色器使用 `vs-tN`。需要按顺序改绑和捕获时，把这两条指令写在 `[CommandList]` 中，再从覆盖节用 `run` 调用。`[TextureOverride]` 顶层的无条件槽赋值仍按静态表处理。
+此后改写源资源名称或别名，已保存的视图仍可绑定到独立 CS 的 `cs-tN`。目标名称原先指向别名时，成功捕获会覆盖这项引用。可选赋值 `ps-t3 = ResourceOptional unless_null` 找不到源时保留前一次绑定。对顶点着色器使用 `vs-tN`。在 `[TextureOverride]` 中也可以直接写这些指令。同一槽多次赋值时，捕获和显式绘制使用各自所在行的视图。继续执行原游戏绘制时使用最后一次生效的绑定。
 
 读取游戏管理的纹理时，代理需要在本次命令列表录制中观察到传统资源屏障，确认视图覆盖的每个子资源的状态。需要时会在派发前转换，并在派发后恢复。状态未知、仅观察到 `COMMON`、分离屏障尚未结束，或队列无法执行所需转换时，本次独立派发跳过。别名屏障、增强屏障和 F10 会使先前的状态记录失效。替换源是另一张已捕获的游戏纹理时，按那张纹理的状态检查。替换源是 Mod 文件时，代理会同步文件上传。重新捕获或 F10 后，已录制的派发仍持有当时的资源和视图。
 

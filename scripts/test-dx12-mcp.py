@@ -892,6 +892,24 @@ def run(client, target, work):
         "image[0].Load(int3(0,0,0)).r,image[1].Load(int3(0,0,0)).r)));}", encoding="ascii")
     check_uncaptured_uav(struct.pack("<2I", 128, 255) + bytes(40), "cs-t8=ResourceGameImage\ncs-t9=ResourceOriginal",
                          ordered, capture_previous_draw=True)
+
+    # Enter through checktextureoverride. Each capture observes its source line,
+    # including nested run, an optional miss, and clearing a previous binding.
+    top_level = (f"[ShaderOverrideOrderedSlots]\nhash={int(draw['ps'], 16):016x}\nchecktextureoverride=ps-t3\n"
+                 "[TextureOverrideOrderedSlots]\nhash=c1d31cff\nResourceBefore=ref ps-t3\nps-t3=ResourceLinear\n"
+                 "run=CommandListSaveFirst\nps-t3=ResourceGamma\nps-t3=ResourceMissing unless_null\n"
+                 "ResourceSecond=ref ps-t3\nps-t3=null\nResourceAfter=ref ps-t3\n"
+                 "[CommandListSaveFirst]\nResourceFirst=ref ps-t3\n"
+                 "[ResourceBefore]\n[ResourceFirst]\n[ResourceSecond]\n[ResourceAfter]\n"
+                 "[ResourceLinear]\nfilename=gray.dds\ncolor_space=Linear\n[ResourceGamma]\nfilename=gray.dds\ncolor_space=sRGB\n")
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> image[4]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){[unroll]for(uint i=0;i<4;i++)"
+        "dst.Store(4*i,(uint)round(255*image[i].Load(int3(0,0,0)).r));}", encoding="ascii")
+    for restore in ("null", "ResourceBefore"):
+        check_uncaptured_uav(struct.pack("<4I", 255, 128, 55, 255) + bytes(32),
+                             "cs-t8=ResourceBefore\ncs-t9=ResourceFirst\ncs-t10=ResourceSecond\ncs-t11=ResourceAfter",
+                             top_level.replace("ps-t3=null", f"ps-t3={restore}"), capture_previous_draw=True)
     capture_marker.unlink()
 
     typed_output = ("RWBuffer<uint> dst:register(u1);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"

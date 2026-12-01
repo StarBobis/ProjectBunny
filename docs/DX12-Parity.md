@@ -8,7 +8,7 @@
 | 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置 | 资源池运行时持久化、Preset 条件的解析和运行、其他二元运算含多个随机调用时的求值顺序 |
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算资源命令及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
 | 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮和普通 CS 的直接派发类型和线程组数，普通 CS 哈希和正则命令的 pre/post、skip 与 abort，当前 CS 上的显式派发及原始组数重放，普通计算覆盖调用有独立 CS 和 Mod 资源的 CustomShader，游戏 CS 的逐条 SRV/UAV/CBV 改绑（有界描述符表、根缓冲区和内联常量，支持文件与 GPU 缓冲区）、独立 CustomShader 的显式常量缓冲区、有界常量缓冲区数组，以及游戏描述符表 CBV/SRV（含写入时替换的 DDS）、游戏表 UAV 的有界数组及追加、消费和显式增减计数器、根 CBV、内联根常量及结构化和原始缓冲区根 SRV/UAV 的继承，独立 CS 的静态和表采样器、有界采样器数组与比较取样、命名 DDS 的一维、二维、体纹理、数组、立方体与完整 mip 输入，以及从图形 SRV 捕获的游戏纹理输入 | 游戏 CS 整个无界表的改绑、短尾根 CBV 的未知默认堆状态、内联常量的向量分量级用量、无界采样器数组、无法确认复制状态的非整元素根 SRV/UAV、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
-| 资源与匹配 | 基本文件资源、DDS 与 WIC 纹理的颜色空间、别名、固定 PS/VS 槽的纹理视图捕获（含命名命令列表中的顺序改绑）、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
+| 资源与匹配 | 基本文件资源、DDS 与 WIC 纹理的颜色空间、别名、固定 PS/VS 槽的纹理视图捕获（含命名命令列表和 TextureOverride 顶层的顺序改绑）、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
 | 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、用 DX11 汇编器替换 DXBC 指令并保留或重建签名、在驱动拒绝替换时按游戏 PSO 保留上次可用的阶段组合、通过 `override_directory` 同时选择替换、F9 和 MCP 的着色器目录、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、直接计算派发命令中的组数表达式、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留 | ShaderFixes 的 DXIL 汇编、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
 | 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
 
@@ -49,6 +49,18 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-12-01 交接 · 第 76 轮
+
+基线 `12a0404`。`[TextureOverride]` 顶层和分支内的 `ps-tN`、`vs-tN` 现共用命名命令列表的解析、资源解析及执行路径。已移除按槽折叠的两份配置表和对应的编译计划。可编译的命令仍按序写入计划，包含捕获或动态控制流的列表由运行时逐条执行。每次显式绘制保留当时的视图，未跳过的游戏绘制使用最终绑定。旧的 `this` 描述符写入时替换及 IB、VB 的加载期判断继续独立工作。[执行器](../src/DirectX12/ModRuntime/DX12CommandListExecutor.h) · [绘制回放](../src/DirectX12/Hooks/DX12IaReplacement.h)
+
+打包 TIMING 代理通过真实 ShaderOverride 的 `checktextureoverride = ps-t3` 进入纹理覆盖，按游戏上传的纹理 Hash `c1d31cff` 命中。下一帧的独立 CS 依次采样改绑前、嵌套列表内、第二次改绑后和恢复后的四个视图。第 75 轮 DLL 全部读出 255，本轮读出 `(255, 128, 55, 255)`。用保存的原图名称恢复和按现有 DX12 规则清除改绑，两组都逐字节核对了随后游戏派发的 48 字节。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+原生 WARP 用例注入已知纹理 Hash，以生产绘制准备和回放入口执行 INI，绘制回调把四次调用定位到不同像素。三次显式绘制得到游戏红色、sRGB 绿色（G=55）、游戏红色，原游戏绘制得到最后绑定的线性绿色（G=128）。另在 PS 和 VS 分别声明 t3 的根签名上，从绘制前阶段进入顶层 VS 改绑，嵌套捕获在重载后重放读到 `0x0d0c0b0a`。两项独立回归均通过 D3D12 调试层检查。用例核对每次绘制所见的视图，重叠像素的绘制先后另行验证。[原生回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+完整 DX12 CTest 通过 20/20，DX11 CTest 通过 17/17。打包代理 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存和 VitePress 构建通过。三个打包 DLL 的 SHA-256 均与构建产物一致，`d3d12.dll` 为 `AE0760211F8726FE8A954955E49769854E3050203FD90031B7E0DCB4C6648998`。两套构建首次并发链接时以退出码 `1073807364` 中止，分开链接后完成。日志见 `build/r76-{baseline,ordered,custom-compute,verified-build,verified-package,live-final,hud,regex,ctest,dx11,docs}.log`。DX11 源码无修改。
+
+下一轮优先对齐显式空槽。DX11 的 `ResourceCopyOperation::RunWithBinding` 遇到 `EMPTY` 时发布空视图，现有 DX12 的 `ps-tN = null` 会撤销本次槽替换，重新露出游戏绑定。恢复原图应使用跨后端写法，先把原槽保存到命名资源，再显式绑定回去。还需验证空槽捕获覆盖旧名称、`unless_null`、占位空 SRV 的维度、图形与独立 CS 的读取结果及游戏绑定恢复。其后的资源工作包括 `ResourceB = copy ps-tN` 的内容快照。当前 DX12 回放会先提交原游戏绘制，再提交显式绘制，仍需对齐 DX11 的绘制前后阶段。增强屏障、跨队列状态及硬件游戏复测尚待进行。七个功能域约完成 55%，剩余约 45%。[DX11 复制执行](../src/DirectX11/CommandList.cpp) · [用法](../usage/dx12/resources.md#捕获当前纹理)
 
 ## 2026-12-01 交接 · 第 75 轮
 
