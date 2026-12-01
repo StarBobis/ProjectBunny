@@ -5216,6 +5216,152 @@ void TestNamedComputeBufferViews(ID3D12Device *device)
 	Require(actual == Values{2, 4, 6, 8, 4, 5, 6, 7}, "named compute inputs and typed/structured outputs");
 }
 
+void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
+	const std::filesystem::path &shader, ID3DBlob *gameShader, ID3D12Resource *gameOutput)
+{
+	using Vector = std::array<float, 4>;
+	{
+		std::ofstream ini(iniPath);
+		ini << "[ResourceSrvOut]\ntype=RWStructuredBuffer\nstride=16\narray=1\n[CustomShaderSrvArray]\ncs="
+			<< shader.filename().string() << "\ncs-u0=ResourceSrvOut\ndispatch=1,1,1\n";
+	}
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load the independent SRV array");
+	DX12ModRefreshRuntimeStateAfterReload();
+	const D3D12_DESCRIPTOR_RANGE ranges[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 2, 0, 1},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 4, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}};
+	D3D12_ROOT_PARAMETER parameters[2]{};
+	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	parameters[0].DescriptorTable = {ARRAYSIZE(ranges), ranges};
+	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	const D3D12_ROOT_SIGNATURE_DESC desc{ARRAYSIZE(parameters), parameters};
+	ComPtr<ID3DBlob> blob;
+	Check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(wrapped->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+	pipelineDesc.pRootSignature = DX12WrapperRuntimeUtils::UnwrapRootSignature(root.Get());
+	pipelineDesc.CS = {gameShader->GetBufferPointer(), gameShader->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&pipeline)));
+	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 6, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	ComPtr<ID3D12DescriptorHeap> heap;
+	Check(wrapped->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap)));
+	const UINT stride = device->GetDescriptorHandleIncrementSize(heapDesc.Type);
+	const SIZE_T cpu = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+	const D3D12_CPU_DESCRIPTOR_HANDLE firstSlot{cpu + 3 * stride}, secondSlot{cpu + 4 * stride}, textureSlot{cpu + 5 * stride};
+	D3D12_SHADER_RESOURCE_VIEW_DESC bufferView{};
+	bufferView.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	bufferView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	bufferView.Buffer = {1, 1, sizeof(Vector)};
+	const Vector a{1, 2, 3, 4}, b{10, 20, 30, 40}, texel{3, 4, 5, 6};
+	const auto upload = Buffer(wrapped, D3D12_HEAP_TYPE_UPLOAD, 768);
+	void *bytes = nullptr;
+	Check(upload->Map(0, nullptr, &bytes));
+	memcpy(static_cast<char *>(bytes) + 16, a.data(), 16);
+	memcpy(static_cast<char *>(bytes) + 32, b.data(), 16);
+	memcpy(static_cast<char *>(bytes) + 512, texel.data(), 16);
+	upload->Unmap(0, nullptr);
+	wrapped->CreateShaderResourceView(upload.Get(), &bufferView, firstSlot);
+	DescriptorRecord recorded;
+	Require(DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(firstSlot.ptr, heapDesc.Type, &recorded) &&
+		recorded.srvResourceGeneration, "the game SRV records its resource generation");
+	ComPtr<ID3D12Resource> obsolete;
+	obsolete.Attach(DX12AcquireTrackedViewResource(recorded.resource, recorded.srvResourceGeneration + 1));
+	Require(!obsolete, "a recycled native address cannot acquire a different resource generation");
+	bufferView.Buffer.FirstElement = 2;
+	wrapped->CreateShaderResourceView(upload.Get(), &bufferView, secondSlot);
+	D3D12_RESOURCE_DESC image{};
+	image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	image.Width = image.Height = image.DepthOrArraySize = image.MipLevels = 2;
+	image.SampleDesc.Count = 1;
+	image.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+	D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT};
+	props.CreationNodeMask = props.VisibleNodeMask = 1;
+	ComPtr<ID3D12Resource> texture;
+	Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &image, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)));
+	D3D12_SHADER_RESOURCE_VIEW_DESC textureView{};
+	textureView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+	textureView.Format = image.Format;
+	textureView.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 1, 0, 3);
+	textureView.Texture2DArray = {1, 1, 1, 1};
+	wrapped->CreateShaderResourceView(texture.Get(), &textureView, textureSlot);
+	List recording(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *list = recording.list.Get();
+	D3D12_TEXTURE_COPY_LOCATION dst{texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+	dst.SubresourceIndex = 3;
+	D3D12_TEXTURE_COPY_LOCATION src{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+	src.PlacedFootprint = {512, {image.Format, 1, 1, 1, 256}};
+	list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+	D3D12_RESOURCE_BARRIER transition{};
+	transition.Transition = {texture.Get(), 3, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+	list->ResourceBarrier(1, &transition);
+	list->SetPipelineState(pipeline.Get());
+	list->SetComputeRootSignature(root.Get());
+	ID3D12DescriptorHeap *heaps[]{heap.Get()};
+	list->SetDescriptorHeaps(1, heaps);
+	list->SetComputeRootDescriptorTable(0, {heap->GetGPUDescriptorHandleForHeapStart().ptr + 2 * stride});
+	list->SetComputeRootUnorderedAccessView(1, gameOutput->GetGPUVirtualAddress());
+	const auto dispatch = [&] {
+		DX12ModIaReplacement result;
+		std::vector<DX12PendingResourceViewRequest> pending;
+		return RunNamedCommandList(device, list, L"CustomShaderSrvArray", &result, &pending);
+	};
+	auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourceSrvOut");
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+	Require(output && EnsureResourceUavLocked(device, native, output, 16, 0, true, nullptr, DXGI_FORMAT_UNKNOWN), "create the mod output UAV");
+	ComPtr<ID3D12Resource> modOutput = output->uavResource;
+	bufferView.Buffer.FirstElement = 0;
+	wrapped->CreateShaderResourceView(modOutput.Get(), &bufferView, secondSlot);
+	Require(!dispatch(), "reject a game SRV that aliases the independent UAV");
+	bufferView.Buffer.FirstElement = 2;
+	wrapped->CreateShaderResourceView(upload.Get(), &bufferView, secondSlot);
+	Require(dispatch(), "inherit both structured SRVs and a swizzled single-slice mip view");
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 32);
+	const auto capture = [&](ID3D12Resource *resource, UINT offset) {
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		list->ResourceBarrier(1, &barrier);
+		list->CopyBufferRegion(readback.Get(), offset, resource, 0, sizeof(Vector));
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		list->ResourceBarrier(1, &barrier);
+	};
+	capture(modOutput.Get(), 0);
+	list->Dispatch(1, 1, 1);
+	capture(gameOutput, 16);
+	std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+	list->ResourceBarrier(1, &transition);
+	Check(list->Close());
+	{
+		std::ofstream ini(iniPath);
+		ini << "[Constants]\n";
+	}
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "reload after recording the inherited SRV array");
+	DX12ModRefreshRuntimeStateAfterReload();
+	const auto queue = Queue(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto replay = [&](const Vector &expected) {
+		ID3D12CommandList *batch[]{list};
+		queue->ExecuteCommandLists(1, batch);
+		Drain(device, queue.Get());
+		const D3D12_RANGE read{0, 32}, noWrite{};
+		void *mapped = nullptr;
+		Check(readback->Map(0, &read, &mapped));
+		std::array<Vector, 2> values{};
+		memcpy(values.data(), mapped, sizeof(values));
+		readback->Unmap(0, &noWrite);
+		Require(values[0] == expected && values[1] == a, "read the latest game SRVs and restore the original game table after F10");
+	};
+	replay({137, 157, 177, 201});
+	bufferView.Buffer.FirstElement = 0;
+	wrapped->CreateShaderResourceView(nullptr, &bufferView, secondSlot);
+	replay({117, 117, 117, 121});
+	wrapped->CreateShaderResourceView(modOutput.Get(), &bufferView, secondSlot);
+	replay({117, 117, 117, 121});
+	bufferView.Buffer.FirstElement = 1;
+	wrapped->CreateShaderResourceView(upload.Get(), &bufferView, secondSlot);
+	replay({119, 121, 123, 129});
+}
+
 void TestRecordedInlineConstants(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &path,
 	const std::filesystem::path &shader, ID3DBlob *gameShader, ID3D12Resource *gameOutput)
 {
@@ -5387,7 +5533,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"[CustomShaderComputeB]\ncs=" << second.filename().string() <<
 			"\ncs-t0=ref ResourceComputeSnapshotAlias\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
 			"[CustomShaderComputeMissing]\ncs=" << second.filename().string() <<
-			"\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
+			"\ncs-t0=ref ResourceNeverDeclared\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
 			"[ResourceScopedScratch]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=1\ncompute_scope=recording\n"
 			"[ResourceScopedVertices]\ntype=RWStructuredBuffer\nstride=16\narray=1\ncompute_scope=recording\n"
 			"[CustomShaderScopedScratch]\ncs=" << first.filename().string() <<
@@ -5735,6 +5881,14 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	recording.list->CopyBufferRegion(readback.Get(), offset + 32, scopedBarrier.Transition.pResource, 0, 16);
 	std::swap(scopedBarrier.Transition.StateBefore, scopedBarrier.Transition.StateAfter);
 	recording.list->ResourceBarrier(1, &scopedBarrier);
+	const auto srvShader = std::filesystem::current_path() / (prefix + L"-srv-array.cso");
+	writeShader(srvShader, "StructuredBuffer<float4> inputs[2]:register(t2); Texture2DArray<float4> image:register(t4);"
+		"RWStructuredBuffer<float4> dst:register(u0);[numthreads(1,1,1)] void main(){uint w,h,n;image.GetDimensions(w,h,n);"
+		"dst[0]=inputs[0][0]+2*inputs[1][0]+image.Load(int4(0,0,0,0))+100*w+10*h+n;}", "cs_5_1");
+	const auto srvCaller = compile("StructuredBuffer<float4> src:register(t2);RWStructuredBuffer<float4> dst:register(u0);"
+		"[numthreads(1,1,1)] void main(){dst[0]=src[0];}");
+	TestInheritedSrvArray(device, wrapped.Get(), path, srvShader, srvCaller.Get(), gameOutput.Get());
+	std::filesystem::remove(srvShader);
 	const auto inlineCaller = compile("cbuffer A:register(b2){float4 a;};cbuffer B:register(b3){float4 b;};"
 		"cbuffer C:register(b9){float c;};RWStructuredBuffer<float4> dst:register(u0);"
 		"[numthreads(1,1,1)] void main(){dst[0]=a+b+c;}");

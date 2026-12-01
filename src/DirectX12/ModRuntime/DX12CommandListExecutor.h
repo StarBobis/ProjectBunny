@@ -1520,7 +1520,7 @@ public:
 	void RememberCustomComputeResource(const Bunny::CommandListTarget &target, const std::wstring &name)
 	{
 		const auto type = DescriptorRangeTypeForTarget(target.kind);
-		if (type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV && !_wcsicmp(name.c_str(), L"null"))
+		if (type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && !_wcsicmp(name.c_str(), L"null"))
 			mComputeResources.erase({type, target.slot});
 		else
 			mComputeResources.insert_or_assign({type, target.slot}, DX12ComputeResourceRef::Capture(name));

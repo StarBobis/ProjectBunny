@@ -78,6 +78,7 @@ static void CopyRecordValueForSlot(DescriptorRecord *dest, const DescriptorRecor
 	dest->kindId = src.kindId;
 	dest->valueId = src.valueId;
 	dest->staticReplacementGeneration = src.staticReplacementGeneration;
+	dest->srvResourceGeneration = src.srvResourceGeneration;
 	dest->descriptorHuntHash = src.descriptorHuntHash;
 	dest->cpuHandle = destCpuHandle;
 	dest->resource = src.resource;

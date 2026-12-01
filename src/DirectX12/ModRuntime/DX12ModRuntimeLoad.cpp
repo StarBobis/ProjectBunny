@@ -7,7 +7,7 @@
 #include "DX12ShaderFixIndex.h"
 #include "DX12DispatchCommandLists.h"
 #include "DX12DispatchConstantBuffer.h"
-#include "DX12InheritedComputeConstants.h"
+#include "DX12InheritedComputeViews.h"
 #include "DX12ShaderRegexCache.h"
 #include "Config/DX12ShaderDirectory.h"
 #include "ShaderDirectory.h"

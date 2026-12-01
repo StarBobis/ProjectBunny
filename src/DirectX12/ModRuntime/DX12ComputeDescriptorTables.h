@@ -1,7 +1,7 @@
 #pragma once
 
 #include "DX12CustomCompute.h"
-#include "DX12InheritedComputeConstants.h"
+#include "DX12InheritedComputeViews.h"
 #include "DX12Runtime.h"
 #include "Core/ModState/DX12DrawSrvMirrorState.h"
 

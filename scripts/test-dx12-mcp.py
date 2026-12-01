@@ -766,6 +766,30 @@ def run(client, target, work):
     # The indirect signature clears only head.x. The restored host XORs that change into lane zero.
     check_inline((101 ^ 3, 108, 116, 132))
     (work / "indirect-inline-constants").unlink()
+    (work / "inherited-srv.hlsl").write_text(
+        "Texture2D<float4> tex:register(t1);Buffer<uint> typed:register(t3);"
+        "StructuredBuffer<uint4> blocks:register(t4);ByteAddressBuffer raw:register(t5);"
+        "RWStructuredBuffer<uint> dst:register(u0);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+        "uint4 v=uint(255*tex.Load(int3(0,0,0)).r)+blocks[0]+blocks[1]+raw.Load4(0)+raw.Load4(16);"
+        "for(uint k=0;k<4;++k) dst[id.x*4+k]=v[k]+typed[k]+typed[4];}", encoding="ascii")
+    srv_rules = inherited.replace("inherited.hlsl", "inherited-srv.hlsl")
+    def check_srv(start, step, override="", sections=""):
+        words = tuple(start + i * step for i in range(4))
+        check_dispatch(srv_rules + override + "\ndispatch=1,1,1\n" + sections, struct.pack("<4I", *words) * 3, 1234)
+    check_srv(335, 3)
+    check_srv(315, 2, "cs-t3=null")
+    (work / "srv-input.buf").write_bytes(struct.pack("<4I", 90, 91, 92, 93))
+    check_srv(405, 3, "cs-t3=ResourceSrvInput",
+              "[ResourceSrvInput]\ntype=Buffer\nformat=R32_UINT\nfilename=srv-input.buf\n")
+    (work / "late-game-srv").touch()
+    check_srv(325, 3)
+    (work / "late-game-srv").unlink()
+    (work / "null-static-srv").touch()
+    check_srv(315, 2)
+    (work / "null-static-srv").unlink()
+    (work / "wrong-game-srv").touch()
+    check_srv(295, 2)
+    (work / "wrong-game-srv").unlink()
     # A matching regex alone must be able to issue the same independent CS.
     for binding, output in (("ResourceAux", expected), ("null", bytes(48))):
         cfg.write_text(base_config + "\n[ShaderRegexAux]\nshader_model=cs_5_0\nrun=CustomShaderAux\n"

@@ -425,8 +425,8 @@ void DX12ReadbackForwardBarriers(ID3D12GraphicsCommandList *list, UINT count,
 	void (STDMETHODCALLTYPE *original)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*));
 void DX12ReadbackForwardEnhancedBarriers(ID3D12GraphicsCommandList *owner, ID3D12GraphicsCommandList7 *list, UINT count,
 	const D3D12_BARRIER_GROUP *groups);
-void DX12RefreshLiveConstantViews(UINT count, ID3D12CommandList *const *lists);
-void DX12ForgetLiveConstantViews(ID3D12CommandList *list);
+void DX12RefreshLiveComputeViews(UINT count, ID3D12CommandList *const *lists);
+void DX12ForgetLiveComputeViews(ID3D12CommandList *list);
 void DX12ReadbackForgetRecording(ID3D12CommandList *list);
 void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists,
 	void (STDMETHODCALLTYPE *execute)(ID3D12CommandQueue*, UINT, ID3D12CommandList *const *));
@@ -521,7 +521,7 @@ uint32_t DX12HashDescriptorBufferView(
 	const DX12DescriptorSummary *descriptor, UINT64 fallbackGpuVirtualAddress,
 	UINT64 fallbackSize);
 uint32_t DX12ComputeDescriptorHuntHash(
-	ID3D12Device *device, const DescriptorRecord &record);
+	ID3D12Device *device, const DescriptorRecord &record, UINT64 *resourceGeneration = nullptr);
 bool DX12GetRootSignatureSummary(
 	ID3D12RootSignature *rootSignature, DX12RootSignatureSummary *summary);
 bool DX12GetPsoRootSignature(UINT64 psoIndex, ID3D12RootSignature **rootSignature);
@@ -535,6 +535,7 @@ void DX12GetResourceMetadataSnapshot(
 	std::vector<DX12PsoRootSummary> *psoRoots,
 	std::vector<DX12DescriptorHeapSummary> *descriptorHeaps);
 void DX12GetTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources);
+ID3D12Resource *DX12AcquireTrackedViewResource(ID3D12Resource *resource, UINT64 generation);
 void DX12GetRetainedTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources);
 void DX12ReleaseTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources);
 bool DX12RetainResource(ID3D12Resource *resource);

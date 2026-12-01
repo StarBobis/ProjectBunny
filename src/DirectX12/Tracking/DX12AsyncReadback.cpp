@@ -628,7 +628,7 @@ bool DX12Mcp::RecordLiveCopy(ID3D12GraphicsCommandList *list, const LiveSource &
 
 void DX12ReadbackForgetRecording(ID3D12CommandList *list)
 {
-	DX12ForgetLiveConstantViews(list);
+	DX12ForgetLiveComputeViews(list);
 	DX12Mcp::ForgetList(list);
 	DX12GpuTimeline::Forget(list);
 	if (!recordingCount.load(std::memory_order_acquire))
@@ -657,7 +657,7 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 			execute(queue, count, lists);
 		DX12SubmitWakeTrace::End(ticket, DX12SubmitWakeTrace::Operation::Submit, queue, 0, nullptr, count);
 	};
-	DX12RefreshLiveConstantViews(count, lists);
+	DX12RefreshLiveComputeViews(count, lists);
 	DX12Mcp::Submit(queue, count, lists);
 	if (!recordingCount.load(std::memory_order_acquire) || !lists) {
 		submit();

@@ -1,0 +1,51 @@
+#pragma once
+
+#include "Core/DX12ModState.h"
+
+struct DX12ComputeSrvLayout {
+	D3D12_SRV_DIMENSION dimension = D3D12_SRV_DIMENSION_UNKNOWN;
+	DXGI_FORMAT nullFormat = DXGI_FORMAT_UNKNOWN;
+	UINT stride = 0;
+	UINT sampleCount = 0;
+	D3D12_SHADER_RESOURCE_VIEW_DESC NullView() const;
+	bool Matches(const D3D12_SHADER_RESOURCE_VIEW_DESC &view) const;
+};
+
+struct DX12InheritedComputeView {
+	D3D12_CPU_DESCRIPTOR_HANDLE source{}, destination{};
+	D3D12_CONSTANT_BUFFER_VIEW_DESC view{};
+	D3D12_GPU_VIRTUAL_ADDRESS rootAddress = 0;
+	bool volatileDescriptor = false;
+	DX12ComputeSrvLayout srv{};
+	Microsoft::WRL::ComPtr<ID3D12Resource> srvResource;
+	UINT64 srvVersion = UINT64_MAX;
+};
+
+struct DX12ComputeViewWrites {
+	struct Buffer { D3D12_GPU_VIRTUAL_ADDRESS address; UINT64 bytes; };
+	std::vector<Buffer> buffers;
+	std::vector<ID3D12Resource *> resources;
+	bool Overlaps(D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes = 1) const;
+};
+
+const UINT *DX12ObservedComputeConstants(const DX12SimulateContext &state, const DX12RootParameterSummary &parameter,
+	UINT64 generation, UINT64 requiredWords);
+
+class DX12InheritedComputeViews {
+public:
+	bool Resolve(ID3D12Device *device, DX12SimulateContext &state, D3D12_DESCRIPTOR_RANGE_TYPE type, UINT slot, UINT64 requiredWords,
+		DX12InheritedComputeView &result, Microsoft::WRL::ComPtr<ID3D12Resource> &upload);
+
+private:
+	bool CanRestoreInlineRoots(DX12SimulateContext &state, UINT64 generation) const;
+	DX12RootSignatureSummary root;
+};
+
+// These tables may be refreshed and replayed after a fence or a config reload.
+// Allocate append-only slots under gDX12ComputeBindingMutex and retain the page on the allocator.
+bool DX12AllocateInheritedComputeTable(ID3D12Device *device, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE &cpu,
+	D3D12_GPU_DESCRIPTOR_HANDLE &gpu, UINT &stride, ID3D12DescriptorHeap *&heap);
+void DX12ClearInheritedComputePage();
+bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &binding, const DX12ComputeViewWrites &writes, bool recording);
+bool DX12RecordLiveComputeViews(ID3D12GraphicsCommandList *list, ID3D12Device *device,
+	std::vector<DX12InheritedComputeView> views, DX12ComputeViewWrites writes);

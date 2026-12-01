@@ -291,10 +291,10 @@ static DescriptorRecord DescribeCreatedSrv(
 		record.hasDesc = true;
 		FillSrvBufferView(&record);
 	}
-	PrepareDescriptorValueId(&record);
 	// Cache the draw-time hunt hash at write time (see
 	// DX12ComputeDescriptorHuntHash); 0 disables the cache for this record.
-	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record);
+	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record, &record.srvResourceGeneration);
+	PrepareDescriptorValueId(&record);
 	return record;
 }
 

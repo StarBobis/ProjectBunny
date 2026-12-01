@@ -211,10 +211,12 @@ int main()
 	const auto volatileRange = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
 	D3D12_DESCRIPTOR_RANGE1 ranges[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, volatileRange, 0},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, volatileRange, 1},
-		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 2}};
+		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 2},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 3, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 3},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, volatileRange, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}};
 	D3D12_ROOT_PARAMETER1 parameters[7]{};
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-	parameters[2].DescriptorTable = {3, ranges};
+	parameters[2].DescriptorTable = {static_cast<UINT>(std::size(ranges)), ranges};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 	parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -303,7 +305,7 @@ int main()
 
 	D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
 	srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-	srvDesc.NumDescriptors = 3;
+	srvDesc.NumDescriptors = 6;
 	srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 	ComPtr<ID3D12DescriptorHeap> srvHeap;
 	Require(device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap)), "SRV heap");
@@ -347,11 +349,32 @@ int main()
 	tableCpu.ptr += device->GetDescriptorHandleIncrementSize(srvDesc.Type);
 	device->CreateConstantBufferView(&staticCb, tableCpu);
 
-	const D3D12_DESCRIPTOR_HEAP_DESC stagingDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
+	const UINT srvStride = device->GetDescriptorHandleIncrementSize(srvDesc.Type);
+	D3D12_CPU_DESCRIPTOR_HANDLE typedCpu{tableCpu.ptr + srvStride}, structCpu{typedCpu.ptr + srvStride}, rawCpu{structCpu.ptr + srvStride};
+	D3D12_SHADER_RESOURCE_VIEW_DESC typed{};
+	typed.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	typed.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	typed.Format = DXGI_FORMAT_R32_UINT;
+	typed.Buffer = {512, 4};
+	auto structured = typed;
+	structured.Format = DXGI_FORMAT_UNKNOWN;
+	structured.Buffer = {128, 1, 16};
+	auto raw = typed;
+	raw.Format = DXGI_FORMAT_R32_TYPELESS;
+	raw.Buffer = {576, 4, 0, D3D12_BUFFER_SRV_FLAG_RAW};
+	device->CreateShaderResourceView(constants.Get(), &typed, typedCpu);
+	device->CreateShaderResourceView(constants.Get(), &structured, structCpu);
+	device->CreateShaderResourceView(constants.Get(), &raw, rawCpu);
+
+	const D3D12_DESCRIPTOR_HEAP_DESC stagingDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2};
 	ComPtr<ID3D12DescriptorHeap> cbStaging;
 	Require(device->CreateDescriptorHeap(&stagingDesc, IID_PPV_ARGS(&cbStaging)), "inherited CBV copy source");
 	const D3D12_CONSTANT_BUFFER_VIEW_DESC alternateCb{constants->GetGPUVirtualAddress() + 2048, 256};
 	device->CreateConstantBufferView(&alternateCb, cbStaging->GetCPUDescriptorHandleForHeapStart());
+	const D3D12_CPU_DESCRIPTOR_HANDLE alternateSrvCpu{cbStaging->GetCPUDescriptorHandleForHeapStart().ptr + srvStride};
+	auto alternateRaw = raw;
+	alternateRaw.Buffer.FirstElement = 572;
+	device->CreateShaderResourceView(constants.Get(), &alternateRaw, alternateSrvCpu);
 
 	auto shortRoot = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, 262);
 	auto shortDefault = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE, 262);
@@ -375,7 +398,7 @@ int main()
 	Require(rootArguments->Map(0, &noRead, &indirectData), "map indirect CBV arguments");
 	std::memcpy(indirectData, arguments, sizeof(arguments));
 	rootArguments->Unmap(0, nullptr);
-	bool restoreVolatileCb = false, staticCbNull = false;
+	bool restoreVolatileCb = false, staticCbNull = false, restoreRawSrv = false, staticSrvNull = false;
 	const bool wakeTraceTest = Requested(L"submit-wake-test");
 	const bool stageGatesTest = Requested(L"stage-gates-test");
 	HANDLE wakeEvent = nullptr;
@@ -447,6 +470,14 @@ int main()
 				pixel[3] = 255;
 			}
 		upload->Unmap(0, &written);
+		const bool lateSrv = Requested(L"late-game-srv"), wrongSrv = Requested(L"wrong-game-srv");
+		const bool nullSrv = Requested(L"null-static-srv");
+		if (staticSrvNull != nullSrv)
+			device->CreateShaderResourceView(nullSrv ? nullptr : constants.Get(), &typed, typedCpu);
+		staticSrvNull = nullSrv;
+		if (restoreRawSrv)
+			device->CreateShaderResourceView(constants.Get(), &raw, rawCpu);
+		restoreRawSrv = lateSrv || wrongSrv;
 		const bool lateConstant = Requested(L"late-game-cbv"), nullConstant = Requested(L"null-game-cbv");
 		if (restoreVolatileCb)
 			device->CreateConstantBufferView(&tableCb, volatileCpu);
@@ -540,6 +571,10 @@ int main()
 		Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		Require(list->Close(), "close command list");
+		if (lateSrv)
+			device->CopyDescriptorsSimple(1, rawCpu, alternateSrvCpu, srvDesc.Type);
+		if (wrongSrv)
+			device->CreateShaderResourceView(constants.Get(), &typed, rawCpu);
 		if (shortUpload || gpuRoot)
 			setShort(7, 13);
 		if (lateConstant)
