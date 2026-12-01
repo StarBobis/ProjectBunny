@@ -151,6 +151,7 @@ public:
 	bool bindingsUseRootValues = false;
 	UINT64 bindingsDescriptorVersion = 0;
 	UINT64 bindingsDescriptorQuerySerial = 0;
+	UINT64 bindingsHeapVersion = 0;
 	UINT64 bindingsDependencyFingerprint = 0;
 	ID3D12DescriptorHeap *bindingsHeap = nullptr;
 	ID3D12RootSignature *bindingsRootSignature = nullptr;
@@ -182,8 +183,8 @@ public:
 	};
 	std::vector<RuntimeObservedSlot> bindingsObservedSlots;
 	// Table GPU base pointer captured at store time. Validation may skip the
-	// slot identity read when the descriptor query serial is unchanged AND
-	// every observed table still points at the same base; a moved table means
+	// slot identity read when the heap lifetime and write version match and
+	// every observed table still points at the same base. A moved table means
 	// the ring rotated and the new slots must be re-validated even if no
 	// descriptor write happened since the last check.
 	std::array<UINT64, MaxRootParameters> bindingsRootTableBases = {};

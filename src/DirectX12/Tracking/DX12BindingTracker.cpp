@@ -433,13 +433,8 @@ static bool TryGetRuntimePreSkinBindings(
 			DX12_PROF_COUNT("Rm.PreSkinValidateNoObservedHeap");
 			return false;
 		}
-		// A rotated table invalidates the "no descriptor writes since last
-		// check" shortcut: the new slots were never validated, so their
-		// content must be read even when the global serial is unchanged. The
-		// same applies to a heap migration: the cached slots are locations on
-		// the *old* heap, so they must be re-read at the current locations even
-		// if a table base happens to land on the cached address again (GPU
-		// ranges of distinct heaps may coincide).
+		// A table may move without a descriptor write, and its slots may be
+		// overwritten without moving the table. Both require per-slot validation.
 		bool tablesUnchanged = true;
 		for (size_t index = 0; index < observedCount; ++index) {
 			const UINT root = cache.bindingsObservedSlots[index].root;
@@ -454,12 +449,11 @@ static bool TryGetRuntimePreSkinBindings(
 				break;
 			}
 		}
-		const UINT64 descriptorQuerySerialBefore =
-			CurrentDescriptorQuerySerial();
-		if (heapMigrated ||
-				cache.bindingsDescriptorQuerySerial !=
-					descriptorQuerySerialBefore ||
-				!tablesUnchanged) {
+		const UINT64 descriptorQuerySerialBefore = CurrentDescriptorQuerySerial();
+		const UINT64 heapVersion = DX12GetDescriptorHeapVersion(runtimeState->cbvSrvUavHeap);
+		if (!heapVersion || cache.bindingsDescriptorQuerySerial != descriptorQuerySerialBefore)
+			return false;
+		if (heapMigrated || cache.bindingsHeapVersion != heapVersion || !tablesUnchanged) {
 			std::array<DescriptorHeapRecord::StateLocks*,
 				MaxRootParameters> stateLocksByRoot = {};
 			for (size_t index = 0; index < observedCount; ++index) {
@@ -518,12 +512,12 @@ static bool TryGetRuntimePreSkinBindings(
 			}
 			const UINT64 descriptorQuerySerialAfter =
 				CurrentDescriptorQuerySerial();
-			if (descriptorQuerySerialAfter != descriptorQuerySerialBefore) {
+			if (descriptorQuerySerialAfter != descriptorQuerySerialBefore ||
+					DX12GetDescriptorHeapVersion(runtimeState->cbvSrvUavHeap) != heapVersion) {
 				DX12_PROF_COUNT("Rm.PreSkinValidateSerialChurn");
 				return false;
 			}
-			cache.bindingsDescriptorQuerySerial =
-				descriptorQuerySerialAfter;
+			cache.bindingsHeapVersion = heapVersion;
 			for (size_t index = 0; index < observedCount; ++index) {
 				const UINT root = cache.bindingsObservedSlots[index].root;
 				cache.bindingsRootTableBases[root] =
@@ -535,7 +529,7 @@ static bool TryGetRuntimePreSkinBindings(
 			// every later validation would migrate again for nothing.
 			if (heapMigrated)
 				cache.bindingsHeap = runtimeState->cbvSrvUavHeap;
-			}
+		}
 	}
 
 	// The ring may have rotated since the collection. The cached bindings are
@@ -598,6 +592,7 @@ static void StoreRuntimePreSkinBindings(
 	DX12SimulateContext *runtimeState,
 	UINT64 computeBindingSerial,
 	UINT64 descriptorQuerySerial,
+	UINT64 heapVersion,
 	UINT64 dependencyFingerprint,
 	bool usesRootValues,
 	bool foundAny,
@@ -618,8 +613,8 @@ static void StoreRuntimePreSkinBindings(
 	runtimeState->resolvedCompute.bindingsUseRootValues = usesRootValues;
 	runtimeState->resolvedCompute.bindingsDescriptorVersion =
 		runtimeState->computeDescriptorBindingVersion;
-	runtimeState->resolvedCompute.bindingsDescriptorQuerySerial =
-		descriptorQuerySerial;
+	runtimeState->resolvedCompute.bindingsDescriptorQuerySerial = descriptorQuerySerial;
+	runtimeState->resolvedCompute.bindingsHeapVersion = heapVersion;
 	runtimeState->resolvedCompute.bindingsDependencyFingerprint =
 		dependencyFingerprint;
 	runtimeState->resolvedCompute.bindingsHeap = runtimeState->cbvSrvUavHeap;
@@ -1845,13 +1840,8 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	}
 	const bool hasParsedRootSignatureSummary =
 		cachedSummary && cachedSummary->parsed;
-	// The runtime state caches the heap content version at SetDescriptorHeaps
-	// time, so the runtime path does not need the global descriptor lock to
-	// re-read it here.
-	const UINT64 descriptorHeapVersionBefore =
-		preferRuntimeSnapshot ?
-			runtimeState->cbvSrvUavHeapVersion :
-			DX12GetDescriptorHeapVersion(snapshot.cbvSrvUavHeap);
+	const UINT64 heapLifetime = CurrentDescriptorQuerySerial();
+	const UINT64 descriptorHeapVersionBefore = DX12GetDescriptorHeapVersion(snapshot.cbvSrvUavHeap);
 	const UINT64 bufferResolveEpoch =
 		gBufferResolveGeneration.load(std::memory_order_relaxed);
 	DX12_DIAG_QPC(cacheKeyBegin);
@@ -1878,7 +1868,9 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 			srvs,
 			cbvs,
 			constants,
-			&contentCachedFoundAny)) {
+			&contentCachedFoundAny) &&
+			DX12GetDescriptorHeapVersion(snapshot.cbvSrvUavHeap) == descriptorHeapVersionBefore &&
+			CurrentDescriptorQuerySerial() == heapLifetime) {
 		if (dependencyFingerprint)
 			*dependencyFingerprint = bindingCacheKey.fingerprint;
 		DX12_PROF_COUNT("Rm.PreSkinBindingCacheHits");
@@ -2218,20 +2210,12 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 
 	const bool foundAny = !localUavs.empty() || !localSrvs.empty() ||
 		!localCbvs.empty() || !localConstants.empty();
-	const UINT64 descriptorHeapVersionAfter =
-		preferRuntimeSnapshot ?
-			runtimeState->cbvSrvUavHeapVersion :
-			DX12GetDescriptorHeapVersion(snapshot.cbvSrvUavHeap);
-	const UINT64 descriptorQuerySerialAfter = CurrentDescriptorQuerySerial();
-	// The global descriptor-query serial bumps on any descriptor write anywhere
-	// in the process, including slots this dispatch never observes. Requiring it
-	// to stay constant across the collect pass made the cache un-storeable in
-	// descriptor-churn games (observed 0% hit rate): the serial changed mid-collect
-	// even when every observed slot was stable. The load path already re-reads each
-	// observed slot's version/value-id to prove correctness, so keep only the
-	// heap-structure stability check here.
-	const bool descriptorStateStable =
-		descriptorHeapVersionAfter == descriptorHeapVersionBefore;
+	// Never publish identities observed after a rewrite alongside descriptors
+	// resolved before it. Unrelated writes can still reuse an existing entry
+	// after its observed slots have been validated.
+	const UINT64 descriptorHeapVersionAfter = DX12GetDescriptorHeapVersion(snapshot.cbvSrvUavHeap);
+	const bool descriptorStateStable = descriptorHeapVersionBefore == descriptorHeapVersionAfter &&
+		CurrentDescriptorQuerySerial() == heapLifetime;
 	if (allRuntimeDescriptorsStable && descriptorStateStable) {
 		DX12_PROF_STAGE_SCOPE(PreSkinStoreTlsBindingCache);
 		DX12PreSkinBindingCacheUtils::Store(
@@ -2286,7 +2270,8 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 						observedSlotValueIds.data());
 			}
 		}
-		if (observedSlotsValid) {
+		if (observedSlotsValid && CurrentDescriptorQuerySerial() == heapLifetime &&
+				DX12GetDescriptorHeapVersion(snapshot.cbvSrvUavHeap) == descriptorHeapVersionBefore) {
 			const UINT64 runtimeDependencyFingerprint = bindingCacheKey.fingerprint;
 			observedSlotsRelative.resize(observedSlots.size());
 			for (size_t slotIndex = 0;
@@ -2301,7 +2286,8 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 			StoreRuntimePreSkinBindings(
 				runtimeState,
 				computeBindingSerial,
-				descriptorQuerySerialAfter,
+				heapLifetime,
+				descriptorHeapVersionBefore,
 				runtimeDependencyFingerprint,
 				usesRootValues,
 				foundAny,

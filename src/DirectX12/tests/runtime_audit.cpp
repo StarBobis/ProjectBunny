@@ -8658,6 +8658,30 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	Require(DX12BindingTracker::CollectNativePaletteBindings(native, UINT64{2}, paletteUavs, paletteSrvs) &&
 		paletteUavs.size() == 1 && paletteSrvs.empty(),
 		"excluding t0 from the palette mask skips the unrelated SRV");
+	// Reuse the same shader-visible table. Neither the root address nor the
+	// descriptor-heap lifetime changes when the application rewrites a slot.
+	const std::vector<DX12CurrentComputeUavBinding> *residentSrvs = nullptr;
+	const auto resident = [&] {
+		return DX12BindingTracker::GetSimulateContextPreSkinBindings(native, nullptr, &residentSrvs,
+			nullptr, nullptr, nullptr, nullptr);
+	};
+	const auto collect = [&] {
+		return DX12BindingTracker::CollectPreSkinBindings(native, nullptr, &paletteSrvs, nullptr, nullptr);
+	};
+	Require(collect() && resident() && residentSrvs && residentSrvs->size() == 1 &&
+		residentSrvs->front().descriptor.resource == srvs.front().descriptor.resource,
+		"pre-skin resident snapshot holds the original table SRV");
+	wrappedDevice->CreateShaderResourceView(gameConstants.Get(), &srv, heap->GetCPUDescriptorHandleForHeapStart());
+	Require(resident(), "an unrelated write on the same heap keeps the original pre-skin bindings");
+	wrappedDevice->CreateShaderResourceView(gameConstants.Get(), &srv, cpu);
+	Require(!resident(), "pre-skin snapshot reused a rewritten SRV at an unchanged table address");
+	Require(collect() && paletteSrvs.size() == 1 &&
+		paletteSrvs.front().descriptor.resource == DX12WrapperRuntimeUtils::UnwrapResource(gameConstants.Get()),
+		"pre-skin collection did not resolve the replacement SRV");
+	wrappedDevice->CreateShaderResourceView(input.Get(), &srv, cpu);
+	Require(collect() && paletteSrvs.size() == 1 &&
+		paletteSrvs.front().descriptor.resource == srvs.front().descriptor.resource,
+		"pre-skin collection failed to restore the original SRV");
 	const uint32_t viewHash = HashComputeBufferBinding(srvs.front());
 	Require(viewHash != 0 && viewHash != 1, "resolved live SRV hash");
 	const auto value = [](const wchar_t *name) { return MigotoCommandVmUtils::LookupVariable({}, name); };
