@@ -1917,6 +1917,17 @@ public:
 		ID3D12GraphicsCommandList *list = nullptr, DX12CustomComputeSession *session = nullptr,
 		std::optional<UINT64> generation = {});
 
+	void ApplyUavClear(const Bunny::CommandListAction &action, UINT64 generation)
+	{
+		observedDynamicCommandState = true;
+		if (!mExecuteCommands || !action.clearValues || !mDevice || !mCommandList)
+			return;
+		if (!mComputeSession)
+			mComputeSession = std::make_unique<DX12CustomComputeSession>();
+		if (DX12ClearNamedComputeBuffer(mDevice, mCommandList, action.resource, *action.clearValues, *mComputeSession, generation))
+			mChanged = true;
+	}
+
 	void ApplyResourceAssignment(const Bunny::CommandListAction &action)
 	{
 		if (action.kind != Bunny::CommandListActionKind::ResourceAssignment || action.value.empty())
@@ -2321,6 +2332,11 @@ public:
 
 	bool ApplyVmAction(const Bunny::CommandListAction &action, bool includePost)
 	{
+		if (action.kind == Bunny::CommandListActionKind::ClearUav) {
+			if (mVm.Active())
+				ApplyUavClear(action, mReloadGeneration);
+			return true;
+		}
 		if (action.kind == Bunny::CommandListActionKind::SetInputLayoutElement) {
 			observedDynamicCommandState = true;
 			if (mReplacement && mCommandList && mVm.Active() && action.inputLayout) {

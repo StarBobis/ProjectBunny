@@ -9,6 +9,7 @@
 #include "ShaderRegexAssembly.h"
 #include <optional>
 #include "IniDrawArguments.h"
+#include "IniClearValues.h"
 #include "InputLayoutOverride.h"
 #include "DxgiFormatNames.h"
 #include <cerrno>
@@ -536,6 +537,7 @@ enum class CommandListActionKind
 	PostVariableAssignment,
 	LocalVariableAssignment,
 	ResourceAssignment,
+	ClearUav,
 	SetConstantBuffer,
 	SetShaderResource,
 	SetUnorderedAccessView,
@@ -582,6 +584,7 @@ public:
 	std::wstring rawLine;
 	std::wstring iniNamespace;
 	std::shared_ptr<const InputLayoutCommand> inputLayout;
+	std::shared_ptr<const migoto::UavClearValues> clearValues;
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
@@ -993,6 +996,31 @@ inline bool ParseInputLayoutCommand(const std::wstring &key, const std::wstring 
 	return true;
 }
 
+inline bool ParseNamedUavClear(const std::wstring &value, CommandListAction &action)
+{
+	migoto::UavClearValues clear;
+	std::wistringstream tokens(value);
+	std::wstring token;
+	unsigned count = 0;
+	while (std::getline(tokens, token, L' ')) {
+		if (action.resource.empty() && MigotoIniCommandListUtils::IsResourceAssignmentKey(token)) {
+			action.resource = token;
+		} else if (count < 4 && migoto::ReadClearValue(token, clear.floating[count], clear.integer[count], clear.useInteger)) {
+			++count;
+		} else if (!_wcsicmp(token.c_str(), L"int")) {
+			clear.useInteger = true;
+		} else {
+			return false;
+		}
+	}
+	if (action.resource.empty())
+		return false;
+	migoto::FinishClearValues(count, clear.floating, clear.integer);
+	action.clearValues = std::make_shared<const migoto::UavClearValues>(clear);
+	action.kind = CommandListActionKind::ClearUav;
+	return true;
+}
+
 inline bool MigotoCommandListParser::ParseActionFromEntry(
 	const std::wstring &key, const std::wstring &value, CommandListAction *action)
 {
@@ -1002,6 +1030,8 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	action->key = key;
 	action->value = value;
 
+	if (key == L"clear" || key == L"pre clear")
+		return ParseNamedUavClear(value, *action);
 	if (key.rfind(L"vb", 0) == 0 && key.find(L"->") != std::wstring::npos)
 		return ParseInputLayoutCommand(key, value, action);
 	if (key == L"run" || key == L"run_draw_batch" || key == L"run_direct_draw_batch") {
@@ -1191,7 +1221,7 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	action->iniNamespace = iniNamespace;
 	if (action->kind == CommandListActionKind::Run)
 		action->commandList = MigotoCommandListParserText::ResolveCommandListReference(action->commandList, iniNamespace);
-	else if (action->kind == CommandListActionKind::SetIndexBuffer ||
+	else if (action->kind == CommandListActionKind::ClearUav || action->kind == CommandListActionKind::SetIndexBuffer ||
 	         action->kind == CommandListActionKind::SetVertexBuffer ||
 	         action->kind == CommandListActionKind::SetConstantBuffer ||
 	         action->kind == CommandListActionKind::SetShaderResource ||

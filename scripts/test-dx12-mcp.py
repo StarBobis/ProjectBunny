@@ -501,6 +501,18 @@ def run(client, target, work):
     check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-t0=ResourceCmdInput\npost draw=from_caller")
                    + slot_resources, replacement_input, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-u0=ResourceCmdOutput") + slot_resources, bytes(48), 1234)
+    # The game consumes the clear through the original pipeline and root SRV.
+    clear_input = "\n[ResourceClearInput]\ntype=RWBuffer\nformat=R32_UINT\narray=12\n"
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", "clear=ResourceClearInput 0xfedcba98\ncs-t0=ResourceClearInput")
+                   + clear_input, encoding="utf-8")
+    call("reload")
+    (work / "dispatch-cbv-restore").touch()
+    clear_pair = work / "dispatch-cbv-restore.bin"
+    until(clear_pair.is_file, bool)
+    pair = clear_pair.read_bytes()
+    require(pair == struct.pack("<12I", *([0xfedcba98] * 12)) + expected, pair.hex())
+    clear_pair.unlink()
     masks = (3, 5, 7, 11)
     def masked_output(mask):
         return struct.pack("<12I", *(word ^ mask[i % 4] ^ 1 for i, word in enumerate(struct.unpack("<12I", expected))))

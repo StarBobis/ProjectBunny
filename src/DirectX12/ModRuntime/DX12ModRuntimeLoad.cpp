@@ -1070,6 +1070,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::SetVertexBuffer:
 		case Bunny::CommandListActionKind::SetShaderResource:
 		case Bunny::CommandListActionKind::SetThisResource:
+		case Bunny::CommandListActionKind::ClearUav:
 		case Bunny::CommandListActionKind::ResourceAssignment:
 		case Bunny::CommandListActionKind::SetConstantBuffer:
 		case Bunny::CommandListActionKind::SetUnorderedAccessView:
@@ -1171,6 +1172,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::SetVertexBuffer:
 	case Bunny::CommandListActionKind::SetShaderResource:
 	case Bunny::CommandListActionKind::SetThisResource:
+	case Bunny::CommandListActionKind::ClearUav:
 	case Bunny::CommandListActionKind::ResourceAssignment:
 	case Bunny::CommandListActionKind::SetConstantBuffer:
 	case Bunny::CommandListActionKind::SetUnorderedAccessView:
