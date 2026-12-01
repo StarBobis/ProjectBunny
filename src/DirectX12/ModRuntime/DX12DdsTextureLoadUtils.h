@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DX12CapturedTexture.h"
+
 // DDS decode and the texture-load throat for [ResourceX] sections: decode a DDS
 // blob into a D3D12 texture, and build the SRV/UAV views a loaded record owns.
 //
@@ -9,6 +11,7 @@
 #include "../Config/DX12Config.h"
 #include "../DX12Core.h"
 #include "DX12DrawTextureSrvViewUtils.h"
+#include "DX12DdsLayout.h"
 #include "DX12ResourceAliasStore.h"
 #include "DX12WicTextureDecodeUtils.h"
 
@@ -18,91 +21,9 @@
 #include <vector>
 
 
-class DX12DdsPixelFormat
-{
-public:
-	uint32_t size = 0;
-	uint32_t flags = 0;
-	uint32_t fourCc = 0;
-	uint32_t rgbBitCount = 0;
-	uint32_t rBitMask = 0;
-	uint32_t gBitMask = 0;
-	uint32_t bBitMask = 0;
-	uint32_t aBitMask = 0;
-};
-
-
-class DX12DdsHeader
-{
-public:
-	uint32_t size = 0;
-	uint32_t flags = 0;
-	uint32_t height = 0;
-	uint32_t width = 0;
-	uint32_t pitchOrLinearSize = 0;
-	uint32_t depth = 0;
-	uint32_t mipMapCount = 0;
-	uint32_t reserved1[11] = {};
-	DX12DdsPixelFormat ddspf;
-	uint32_t caps = 0;
-	uint32_t caps2 = 0;
-	uint32_t caps3 = 0;
-	uint32_t caps4 = 0;
-	uint32_t reserved2 = 0;
-};
-
-
-class DX12DdsHeaderDxt10
-{
-public:
-	uint32_t dxgiFormat = 0;
-	uint32_t resourceDimension = 0;
-	uint32_t miscFlag = 0;
-	uint32_t arraySize = 0;
-	uint32_t miscFlags2 = 0;
-};
-
-
-class DX12DdsSubresourceInfo
-{
-public:
-	UINT width = 0;
-	UINT height = 0;
-	UINT64 rowBytes = 0;
-	UINT64 numRows = 0;
-	UINT64 dataOffset = 0;
-};
-
-
-class DX12DdsTextureInfo
-{
-public:
-	UINT width = 0;
-	UINT height = 0;
-	UINT mipLevels = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	std::vector<DX12DdsSubresourceInfo> subresources;
-};
-
-
-static_assert(sizeof(DX12DdsPixelFormat) == 32, "DDS pixel format layout mismatch");
-
-static_assert(sizeof(DX12DdsHeader) == 124, "DDS header layout mismatch");
-
-static_assert(sizeof(DX12DdsHeaderDxt10) == 20, "DDS DX10 header layout mismatch");
-
-
 class DX12DdsTextureLoadUtils
 {
 public:
-	static uint32_t MakeFourCc(char a, char b, char c, char d)
-	{
-		return static_cast<uint32_t>(static_cast<unsigned char>(a)) |
-			(static_cast<uint32_t>(static_cast<unsigned char>(b)) << 8) |
-			(static_cast<uint32_t>(static_cast<unsigned char>(c)) << 16) |
-			(static_cast<uint32_t>(static_cast<unsigned char>(d)) << 24);
-	}
-
 	static bool PathLooksLikeDds(const std::wstring &path)
 	{
 		std::wstring lower = Bunny::IniDocumentText::ToLower(path);
@@ -110,7 +31,7 @@ public:
 	}
 
 	// Image formats the loader can actually turn into an SRV: DDS goes
-	// through ParseDds, everything else through the WIC decode path.
+	// through the DDS layout reader, everything else through the WIC decode path.
 	static bool PathLooksLikeLoadableImage(const std::wstring &path)
 	{
 		if (PathLooksLikeDds(path))
@@ -133,309 +54,6 @@ public:
 		if (type == L"texture" || type == L"texture2d")
 			return true;
 		return DX12DdsTextureLoadUtils::PathLooksLikeLoadableImage(config.filename);
-	}
-
-	static bool IsBlockCompressed(DXGI_FORMAT format)
-	{
-		switch (format) {
-		case DXGI_FORMAT_BC1_TYPELESS:
-		case DXGI_FORMAT_BC1_UNORM:
-		case DXGI_FORMAT_BC1_UNORM_SRGB:
-		case DXGI_FORMAT_BC2_TYPELESS:
-		case DXGI_FORMAT_BC2_UNORM:
-		case DXGI_FORMAT_BC2_UNORM_SRGB:
-		case DXGI_FORMAT_BC3_TYPELESS:
-		case DXGI_FORMAT_BC3_UNORM:
-		case DXGI_FORMAT_BC3_UNORM_SRGB:
-		case DXGI_FORMAT_BC4_TYPELESS:
-		case DXGI_FORMAT_BC4_UNORM:
-		case DXGI_FORMAT_BC4_SNORM:
-		case DXGI_FORMAT_BC5_TYPELESS:
-		case DXGI_FORMAT_BC5_UNORM:
-		case DXGI_FORMAT_BC5_SNORM:
-		case DXGI_FORMAT_BC6H_TYPELESS:
-		case DXGI_FORMAT_BC6H_UF16:
-		case DXGI_FORMAT_BC6H_SF16:
-		case DXGI_FORMAT_BC7_TYPELESS:
-		case DXGI_FORMAT_BC7_UNORM:
-		case DXGI_FORMAT_BC7_UNORM_SRGB:
-			return true;
-		default:
-			return false;
-		}
-	}
-
-	static UINT BlockBytes(DXGI_FORMAT format)
-	{
-		switch (format) {
-		case DXGI_FORMAT_BC1_TYPELESS:
-		case DXGI_FORMAT_BC1_UNORM:
-		case DXGI_FORMAT_BC1_UNORM_SRGB:
-		case DXGI_FORMAT_BC4_TYPELESS:
-		case DXGI_FORMAT_BC4_UNORM:
-		case DXGI_FORMAT_BC4_SNORM:
-			return 8;
-		default:
-			return 16;
-		}
-	}
-
-	static UINT BitsPerPixel(DXGI_FORMAT format)
-	{
-		switch (format) {
-		case DXGI_FORMAT_R32G32B32A32_FLOAT:
-		case DXGI_FORMAT_R32G32B32A32_UINT:
-		case DXGI_FORMAT_R32G32B32A32_SINT:
-			return 128;
-		case DXGI_FORMAT_R32G32B32_FLOAT:
-		case DXGI_FORMAT_R32G32B32_UINT:
-		case DXGI_FORMAT_R32G32B32_SINT:
-			return 96;
-		case DXGI_FORMAT_R16G16B16A16_FLOAT:
-		case DXGI_FORMAT_R16G16B16A16_UNORM:
-		case DXGI_FORMAT_R16G16B16A16_UINT:
-		case DXGI_FORMAT_R16G16B16A16_SNORM:
-		case DXGI_FORMAT_R16G16B16A16_SINT:
-		case DXGI_FORMAT_R32G32_FLOAT:
-		case DXGI_FORMAT_R32G32_UINT:
-		case DXGI_FORMAT_R32G32_SINT:
-			return 64;
-		case DXGI_FORMAT_R8G8B8A8_UNORM:
-		case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-		case DXGI_FORMAT_R8G8B8A8_UINT:
-		case DXGI_FORMAT_R8G8B8A8_SNORM:
-		case DXGI_FORMAT_R8G8B8A8_SINT:
-		case DXGI_FORMAT_B8G8R8A8_UNORM:
-		case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-		case DXGI_FORMAT_B8G8R8X8_UNORM:
-		case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-		case DXGI_FORMAT_R32_FLOAT:
-		case DXGI_FORMAT_R32_UINT:
-		case DXGI_FORMAT_R32_SINT:
-		case DXGI_FORMAT_R16G16_FLOAT:
-		case DXGI_FORMAT_R16G16_UNORM:
-		case DXGI_FORMAT_R16G16_UINT:
-		case DXGI_FORMAT_R16G16_SNORM:
-		case DXGI_FORMAT_R16G16_SINT:
-			return 32;
-		case DXGI_FORMAT_R8G8_UNORM:
-		case DXGI_FORMAT_R8G8_UINT:
-		case DXGI_FORMAT_R8G8_SNORM:
-		case DXGI_FORMAT_R8G8_SINT:
-		case DXGI_FORMAT_R16_FLOAT:
-		case DXGI_FORMAT_R16_UNORM:
-		case DXGI_FORMAT_R16_UINT:
-		case DXGI_FORMAT_R16_SNORM:
-		case DXGI_FORMAT_R16_SINT:
-		case DXGI_FORMAT_B5G6R5_UNORM:
-		case DXGI_FORMAT_B5G5R5A1_UNORM:
-		case DXGI_FORMAT_B4G4R4A4_UNORM:
-			return 16;
-		case DXGI_FORMAT_R8_UNORM:
-		case DXGI_FORMAT_R8_UINT:
-		case DXGI_FORMAT_R8_SNORM:
-		case DXGI_FORMAT_R8_SINT:
-		case DXGI_FORMAT_A8_UNORM:
-			return 8;
-		default:
-			return 0;
-		}
-	}
-
-	static bool GetSurfaceInfo(
-		UINT width, UINT height, DXGI_FORMAT format,
-		UINT64 *rowBytes, UINT64 *numRows, UINT64 *numBytes)
-	{
-		if (!width || !height || !rowBytes || !numRows || !numBytes)
-			return false;
-		if (DX12DdsTextureLoadUtils::IsBlockCompressed(format)) {
-			const UINT64 blocksWide = (std::max<UINT64>)(1, (static_cast<UINT64>(width) + 3) / 4);
-			const UINT64 blocksHigh = (std::max<UINT64>)(1, (static_cast<UINT64>(height) + 3) / 4);
-			*rowBytes = blocksWide * DX12DdsTextureLoadUtils::BlockBytes(format);
-			*numRows = blocksHigh;
-			*numBytes = (*rowBytes) * (*numRows);
-			return true;
-		}
-		const UINT bitsPerPixel = DX12DdsTextureLoadUtils::BitsPerPixel(format);
-		if (!bitsPerPixel)
-			return false;
-		*rowBytes = (static_cast<UINT64>(width) * bitsPerPixel + 7) / 8;
-		*numRows = height;
-		*numBytes = (*rowBytes) * (*numRows);
-		return true;
-	}
-
-	static DXGI_FORMAT FormatFromLegacyPixelFormat(const DX12DdsPixelFormat &format)
-	{
-		const uint32_t fourCcFlag = 0x00000004;
-		const uint32_t rgbFlag = 0x00000040;
-		const uint32_t luminanceFlag = 0x00020000;
-		const uint32_t alphaFlag = 0x00000002;
-		if ((format.flags & fourCcFlag) != 0) {
-			if (format.fourCc == DX12DdsTextureLoadUtils::MakeFourCc('D', 'X', 'T', '1'))
-				return DXGI_FORMAT_BC1_UNORM;
-			if (format.fourCc == DX12DdsTextureLoadUtils::MakeFourCc('D', 'X', 'T', '3'))
-				return DXGI_FORMAT_BC2_UNORM;
-			if (format.fourCc == DX12DdsTextureLoadUtils::MakeFourCc('D', 'X', 'T', '5'))
-				return DXGI_FORMAT_BC3_UNORM;
-			if (format.fourCc == DX12DdsTextureLoadUtils::MakeFourCc('A', 'T', 'I', '1') ||
-			    format.fourCc == DX12DdsTextureLoadUtils::MakeFourCc('B', 'C', '4', 'U'))
-				return DXGI_FORMAT_BC4_UNORM;
-			if (format.fourCc == DX12DdsTextureLoadUtils::MakeFourCc('B', 'C', '4', 'S'))
-				return DXGI_FORMAT_BC4_SNORM;
-			if (format.fourCc == DX12DdsTextureLoadUtils::MakeFourCc('A', 'T', 'I', '2') ||
-			    format.fourCc == DX12DdsTextureLoadUtils::MakeFourCc('B', 'C', '5', 'U'))
-				return DXGI_FORMAT_BC5_UNORM;
-			if (format.fourCc == DX12DdsTextureLoadUtils::MakeFourCc('B', 'C', '5', 'S'))
-				return DXGI_FORMAT_BC5_SNORM;
-			if (format.fourCc == 36)
-				return DXGI_FORMAT_R16G16B16A16_UNORM;
-			if (format.fourCc == 110)
-				return DXGI_FORMAT_R16G16B16A16_SNORM;
-			if (format.fourCc == 111)
-				return DXGI_FORMAT_R16_FLOAT;
-			if (format.fourCc == 112)
-				return DXGI_FORMAT_R16G16_FLOAT;
-			if (format.fourCc == 113)
-				return DXGI_FORMAT_R16G16B16A16_FLOAT;
-			if (format.fourCc == 114)
-				return DXGI_FORMAT_R32_FLOAT;
-			if (format.fourCc == 115)
-				return DXGI_FORMAT_R32G32_FLOAT;
-			if (format.fourCc == 116)
-				return DXGI_FORMAT_R32G32B32A32_FLOAT;
-		}
-		if ((format.flags & rgbFlag) != 0) {
-			if (format.rgbBitCount == 32) {
-				if (format.rBitMask == 0x000000ff && format.gBitMask == 0x0000ff00 &&
-				    format.bBitMask == 0x00ff0000 && format.aBitMask == 0xff000000)
-					return DXGI_FORMAT_R8G8B8A8_UNORM;
-				if (format.rBitMask == 0x00ff0000 && format.gBitMask == 0x0000ff00 &&
-				    format.bBitMask == 0x000000ff && format.aBitMask == 0xff000000)
-					return DXGI_FORMAT_B8G8R8A8_UNORM;
-				if (format.rBitMask == 0x00ff0000 && format.gBitMask == 0x0000ff00 &&
-				    format.bBitMask == 0x000000ff && format.aBitMask == 0x00000000)
-					return DXGI_FORMAT_B8G8R8X8_UNORM;
-			}
-			if (format.rgbBitCount == 16) {
-				if (format.rBitMask == 0x0000f800 && format.gBitMask == 0x000007e0 &&
-				    format.bBitMask == 0x0000001f)
-					return DXGI_FORMAT_B5G6R5_UNORM;
-				if (format.rBitMask == 0x00007c00 && format.gBitMask == 0x000003e0 &&
-				    format.bBitMask == 0x0000001f && format.aBitMask == 0x00008000)
-					return DXGI_FORMAT_B5G5R5A1_UNORM;
-				if (format.rBitMask == 0x00000f00 && format.gBitMask == 0x000000f0 &&
-				    format.bBitMask == 0x0000000f && format.aBitMask == 0x0000f000)
-					return DXGI_FORMAT_B4G4R4A4_UNORM;
-			}
-		}
-		if ((format.flags & luminanceFlag) != 0 && format.rgbBitCount == 8)
-			return DXGI_FORMAT_R8_UNORM;
-		if ((format.flags & alphaFlag) != 0 && format.rgbBitCount == 8)
-			return DXGI_FORMAT_A8_UNORM;
-		return DXGI_FORMAT_UNKNOWN;
-	}
-
-	static bool ParseDds(
-		const std::vector<unsigned char> &bytes,
-		DX12DdsTextureInfo *info,
-		std::string *reason)
-	{
-		if (info)
-			*info = DX12DdsTextureInfo();
-		if (reason)
-			reason->clear();
-		if (!info) {
-			if (reason)
-				*reason = "missing_info";
-			return false;
-		}
-		if (bytes.size() < sizeof(uint32_t) + sizeof(DX12DdsHeader)) {
-			if (reason)
-				*reason = "too_small";
-			return false;
-		}
-		uint32_t magic = 0;
-		memcpy(&magic, bytes.data(), sizeof(magic));
-		if (magic != DX12DdsTextureLoadUtils::MakeFourCc('D', 'D', 'S', ' ')) {
-			if (reason)
-				*reason = "bad_magic";
-			return false;
-		}
-		DX12DdsHeader header;
-		memcpy(&header, bytes.data() + sizeof(uint32_t), sizeof(header));
-		if (header.size != 124 || header.ddspf.size != 32 || !header.width || !header.height) {
-			if (reason)
-				*reason = "bad_header";
-			return false;
-		}
-		const uint32_t cubemapFlag = 0x00000200;
-		if ((header.caps2 & cubemapFlag) != 0 || header.depth > 1) {
-			if (reason)
-				*reason = "unsupported_dimension";
-			return false;
-		}
-
-		size_t dataOffset = sizeof(uint32_t) + sizeof(DX12DdsHeader);
-		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-		if ((header.ddspf.flags & 0x00000004) != 0 &&
-		    header.ddspf.fourCc == DX12DdsTextureLoadUtils::MakeFourCc('D', 'X', '1', '0')) {
-			if (bytes.size() < dataOffset + sizeof(DX12DdsHeaderDxt10)) {
-				if (reason)
-					*reason = "missing_dx10_header";
-				return false;
-			}
-			DX12DdsHeaderDxt10 dx10;
-			memcpy(&dx10, bytes.data() + dataOffset, sizeof(dx10));
-			dataOffset += sizeof(dx10);
-			if (dx10.resourceDimension != 3 || dx10.arraySize != 1) {
-				if (reason)
-					*reason = "unsupported_dx10_dimension";
-				return false;
-			}
-			format = static_cast<DXGI_FORMAT>(dx10.dxgiFormat);
-		} else {
-			format = DX12DdsTextureLoadUtils::FormatFromLegacyPixelFormat(header.ddspf);
-		}
-		if (format == DXGI_FORMAT_UNKNOWN) {
-			if (reason)
-				*reason = "unsupported_format";
-			return false;
-		}
-		const UINT mipLevels = header.mipMapCount ? header.mipMapCount : 1;
-		UINT width = header.width;
-		UINT height = header.height;
-		UINT64 cursor = static_cast<UINT64>(dataOffset);
-		for (UINT mip = 0; mip < mipLevels; ++mip) {
-			UINT64 rowBytes = 0;
-			UINT64 numRows = 0;
-			UINT64 numBytes = 0;
-			if (!DX12DdsTextureLoadUtils::GetSurfaceInfo(width, height, format, &rowBytes, &numRows, &numBytes)) {
-				if (reason)
-					*reason = "surface_info_failed";
-				return false;
-			}
-			if (cursor + numBytes > bytes.size()) {
-				if (reason)
-					*reason = "truncated_data";
-				return false;
-			}
-			DX12DdsSubresourceInfo subresource;
-			subresource.width = width;
-			subresource.height = height;
-			subresource.rowBytes = rowBytes;
-			subresource.numRows = numRows;
-			subresource.dataOffset = cursor;
-			info->subresources.push_back(subresource);
-			cursor += numBytes;
-			width = width > 1 ? width >> 1 : 1;
-			height = height > 1 ? height >> 1 : 1;
-		}
-		info->width = header.width;
-		info->height = header.height;
-		info->mipLevels = mipLevels;
-		info->format = format;
-		return true;
 	}
 
 	static bool LoadTextureBytesForResource(
@@ -794,9 +412,7 @@ public:
 		barrier.Transition.pResource = texture;
 		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 		barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-		barrier.Transition.StateAfter =
-			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+		barrier.Transition.StateAfter = DX12ModTextureReadState;
 		slot.list->ResourceBarrier(1, &barrier);
 		const HRESULT closeHr = slot.list->Close();
 		if (FAILED(closeHr)) {
@@ -836,64 +452,29 @@ public:
 		return submitted;
 	}
 
-	static DX12LoadedResource *EnsureTextureResourceRecord(
-		const std::wstring &name)
+	// Caller holds gModLock exclusively.
+	static DX12LoadedResource *FindTextureRecordLocked(const std::wstring &name)
 	{
-		if (name.empty())
+		if (auto it = gLoadedResources.find(name); it != gLoadedResources.end())
+			return it->second.failed ? nullptr : &it->second;
+		const auto config = gModResources.find(name);
+		if (config == gModResources.end() || !ResourceConfigLooksLikeTexture(config->second))
 			return nullptr;
-		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-		std::unordered_map<std::wstring, DX12LoadedResource>::iterator loadedIt =
-			gLoadedResources.find(name);
-		if (loadedIt != gLoadedResources.end()) {
-			DX12LoadedResource *resource = loadedIt->second.failed ? nullptr : &loadedIt->second;
-			ReleaseSRWLockExclusive(&gModLock);
-			return resource;
-		}
-		Bunny::ResourceMap::iterator configIt = gModResources.find(name);
-		if (configIt == gModResources.end() ||
-		    !DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(configIt->second)) {
-			ReleaseSRWLockExclusive(&gModLock);
+		auto &record = gLoadedResources.try_emplace(name).first->second;
+		record.name = name;
+		// Empty sections are capture destinations. A later capture fills the record.
+		record.failed = config->second.filename.empty() && config->second.data.empty();
+		if (record.failed)
 			return nullptr;
-		}
-		// Empty placeholder sections ("[ResourceX]" with no filename) are
-		// capture containers in DX11: they never load bytes, they are filled
-		// by "X = ref ps-tN" at draw time (DX12DrawTextureCaptureUtils).
-		// Until a capture lands, mark them failed quietly so nothing attempts
-		// a meaningless load and the failure reason is explicit.
-		if (configIt->second.filename.empty() && configIt->second.data.empty()) {
-			DX12LoadedResource placeholder;
-			placeholder.name = name;
-			placeholder.failed = true;
-			gLoadedResources.emplace(name, placeholder);
-			ReleaseSRWLockExclusive(&gModLock);
-			DX12_LOG("DX12ResourceAliasDiag",
-				"event=capture_placeholder_unloaded name=%S (no draw-time capture yet)",
-				name.c_str());
-			return nullptr;
-		}
-		DX12LoadedResource placeholder;
-		placeholder.name = name;
-		// Resolved against the published gBaseDir. This call site holds
-		// gModLock, which is the contract for reading it; there used to be a
-		// one-line ResolveResourcePathLocked wrapper whose only purpose was to
-		// name that fact.
-		placeholder.path = ResolveResourcePath(configIt->second, gBaseDir, false);
-		std::pair<std::unordered_map<std::wstring, DX12LoadedResource>::iterator, bool> inserted =
-			gLoadedResources.emplace(name, placeholder);
-		DX12LoadedResource *resource = inserted.first->second.failed ? nullptr : &inserted.first->second;
-		ReleaseSRWLockExclusive(&gModLock);
-		return resource;
+		record.path = ResolveResourcePath(config->second, gBaseDir, false);
+		return &record;
 	}
 
 	static bool EnsureTextureSrv(
 		ID3D12Device *device,
-		ID3D12GraphicsCommandList *commandList,
+		Bunny::TextureColorSpace colorSpace,
 		DX12LoadedResource *resource)
 	{
-		// commandList is accepted for call-site symmetry but never used: the
-		// upload is recorded and executed on the private upload channel, so a
-		// null command list is fine (descriptor write-time patch path has no
-		// command list in scope).
 		if (!device || !resource)
 			return false;
 		if (resource->drawSrvTextureResource && resource->drawSrvCpu.ptr)
@@ -925,20 +506,22 @@ public:
 		std::vector<unsigned char> decodedPixels;
 		const unsigned char *pixels = bytes.data();
 		DX12MarkStage("tex_parse_or_wic");
-		if (!DX12DdsTextureLoadUtils::ParseDds(bytes, &info, &parseReason)) {
-			unsigned decodedWidth = 0;
-			unsigned decodedHeight = 0;
-			if (!DX12WicTextureDecodeUtils::DecodeToRgba32(
-				    bytes, &decodedPixels, &decodedWidth, &decodedHeight,
-				    &parseReason)) {
+		if (info.Parse(bytes, parseReason)) {
+			if (colorSpace == Bunny::TextureColorSpace::Srgb || colorSpace == Bunny::TextureColorSpace::Linear)
+				info.SetSrgb(colorSpace == Bunny::TextureColorSpace::Srgb);
+		} else {
+			bool srgb = false;
+			unsigned decodedWidth = 0, decodedHeight = 0;
+			const bool flat = info.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && info.arraySize == 1 && info.mipLevels == 1;
+			if ((parseReason != "not_dds" && !(flat && parseReason == "unsupported_format")) ||
+				!DX12WicTextureDecodeUtils::DecodeToRgba32(bytes, &decodedPixels, &decodedWidth, &decodedHeight, colorSpace, srgb, &parseReason)) {
 				DX12_LOG_FLUSH("DX12DrawSrvReplacement",
 					"stage=texture_load_fail,reason=%s,resource=%S,path=%S,bytes=%zu",
 					parseReason.c_str(), resource->name.c_str(), path.c_str(), bytes.size());
 				return false;
 			}
 			DX12DdsSubresourceInfo subresource = {};
-			subresource.width = decodedWidth;
-			subresource.height = decodedHeight;
+			info = {};
 			subresource.rowBytes = static_cast<UINT64>(decodedWidth) * 4;
 			subresource.numRows = decodedHeight;
 			subresource.dataOffset = 0;
@@ -946,7 +529,7 @@ public:
 			info.width = decodedWidth;
 			info.height = decodedHeight;
 			info.mipLevels = 1;
-			info.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			info.format = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
 			pixels = decodedPixels.data();
 			DX12_LOG_FLUSH("DX12DrawSrvReplacement",
 				"stage=wic_decoded,resource=%S,path=%S,width=%u,height=%u",
@@ -954,17 +537,24 @@ public:
 		}
 
 		D3D12_RESOURCE_DESC textureDesc = {};
-		textureDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		textureDesc.Dimension = info.dimension;
 		textureDesc.Alignment = 0;
 		textureDesc.Width = info.width;
 		textureDesc.Height = info.height;
-		textureDesc.DepthOrArraySize = 1;
+		textureDesc.DepthOrArraySize = static_cast<UINT16>((std::max)(info.depth, info.arraySize));
 		textureDesc.MipLevels = static_cast<UINT16>(info.mipLevels);
 		textureDesc.Format = info.format;
 		textureDesc.SampleDesc.Count = 1;
 		textureDesc.SampleDesc.Quality = 0;
 		textureDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 		textureDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+		D3D12_FEATURE_DATA_FORMAT_INFO planes{info.format};
+		D3D12_FEATURE_DATA_FORMAT_SUPPORT support{info.format};
+		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &planes, sizeof(planes))) || planes.PlaneCount != 1 ||
+			FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+			!(support.Support1 & (D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_SHADER_LOAD)))
+			return false;
 
 		D3D12_HEAP_PROPERTIES defaultHeap = {};
 		defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -991,10 +581,16 @@ public:
 		device->GetCopyableFootprints(
 			&textureDesc, 0, subresourceCount, 0,
 			layouts.data(), rowCounts.data(), rowSizes.data(), &uploadBytes);
-		if (!uploadBytes) {
+		bool layoutMatches = uploadBytes && uploadBytes <= SIZE_MAX && uploadBytes != UINT64_MAX;
+		for (UINT i = 0; layoutMatches && i < subresourceCount; ++i) {
+			const auto &source = info.subresources[i];
+			layoutMatches = source.rowBytes == rowSizes[i] && source.numRows == rowCounts[i] &&
+				source.depth == layouts[i].Footprint.Depth;
+		}
+		if (!layoutMatches) {
 			texture->Release();
 			DX12_LOG_FLUSH("DX12DrawSrvReplacement",
-				"stage=texture_load_fail,reason=empty_upload_footprint,resource=%S",
+				"stage=texture_load_fail,reason=incompatible_upload_footprint,resource=%S",
 				resource->name.c_str());
 			return false;
 		}
@@ -1044,7 +640,7 @@ public:
 			const unsigned char *src = pixels + subresource.dataOffset;
 			unsigned char *dst = uploadBase + layouts[index].Offset;
 			const UINT64 dstRowPitch = layouts[index].Footprint.RowPitch;
-			for (UINT64 row = 0; row < subresource.numRows; ++row) {
+			for (UINT64 row = 0; row < subresource.numRows * subresource.depth; ++row) {
 				memcpy(
 					dst + row * dstRowPitch,
 					src + row * subresource.rowBytes,
@@ -1102,14 +698,16 @@ public:
 		resource->drawSrvMipLevels = info.mipLevels;
 		resource->path = path;
 		DX12MarkStage("tex_srv_create");
-		DX12DrawTextureSrvViewUtils::CreateTexture2DSrv(
-			device, resource, info.format, srvCpu);
+		const auto view = info.View();
+		resource->drawSrvDimension = view.ViewDimension;
+		device->CreateShaderResourceView(texture, &view, srvCpu);
+		resource->primaryTextureView = std::make_shared<DX12TextureView>(device, texture, view, srvHeap, 0);
 #if DX12_TIMING_BUILD
 		DX12MarkStage("tex_srv_created");
 		DX12_LOG_FLUSH("DX12TextureUpload",
 			"stage=tail_srv_created,resource=%S", resource->name.c_str());
 #endif
-		if (!info.subresources.empty()) {
+		if (info.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && !info.subresources.empty()) {
 			const DX12DdsSubresourceInfo &topMip = info.subresources.front();
 			uint32_t textureHash = 0;
 			// Hash the uploadable rows via `pixels`, NEVER bytes.data(): for
@@ -1149,10 +747,14 @@ public:
 		return true;
 	}
 
+	static DX12LoadedResource *EnsureResidentTexture(ID3D12Device *device, const std::wstring &name, bool allowBuffer = false,
+		std::shared_ptr<const DX12TextureView> *view = nullptr);
+
 	static DX12LoadedResource *EnsureLoadedDrawTextureSrv(
 		ID3D12Device *device,
 		ID3D12GraphicsCommandList *commandList,
-		const std::wstring &name, bool resolved = false)
+		const std::wstring &name, bool resolved = false, std::shared_ptr<const DX12TextureView> *view = nullptr,
+		std::wstring *selectedName = nullptr)
 	{
 		if (!device || !commandList || name.empty())
 			return nullptr;
@@ -1168,40 +770,17 @@ public:
 			resolvedName = gResourceAliases.Resolve(resolvedName);
 		if (resolvedName.empty())
 			return nullptr;
-		DX12LoadedResource *resource =
-			EnsureLoadedResourceForPreSkin(device, resolvedName);
-		if (!resource)
-			resource = DX12DdsTextureLoadUtils::EnsureTextureResourceRecord(resolvedName);
-		if (!resource)
-			return nullptr;
-		if (!DX12DdsTextureLoadUtils::EnsureTextureSrv(device, commandList, resource))
-			return nullptr;
-		return resource;
+		auto *record = EnsureResidentTexture(device, resolvedName, true, view);
+		if (record && selectedName)
+			*selectedName = std::move(resolvedName);
+		return record;
 	}
 
-	// Device-only variant for the descriptor write-time patch path (plan step
-	// 3.1), where no command list exists. EnsureTextureSrv uploads on the
-	// private channel and only requires the device.
-	static DX12LoadedResource *EnsureLoadedDrawTextureSrvDeviceOnly(
-		ID3D12Device *device,
-		const std::wstring &name)
+	static std::shared_ptr<const DX12TextureView> LoadDrawTextureView(ID3D12Device *device,
+		ID3D12GraphicsCommandList *list, const std::wstring &name, std::wstring *selectedName = nullptr, bool resolved = false)
 	{
-		if (!device || name.empty())
-			return nullptr;
-		// Same alias throat as EnsureLoadedDrawTextureSrv: a name that was
-		// registered as an alias must resolve identically on every path.
-		std::wstring resolvedName =
-			Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(name);
-		if (gResourceAliases.HasAny())
-			resolvedName = gResourceAliases.Resolve(resolvedName);
-		if (resolvedName.empty())
-			return nullptr;
-		DX12LoadedResource *resource =
-			DX12DdsTextureLoadUtils::EnsureTextureResourceRecord(resolvedName);
-		if (!resource)
-			return nullptr;
-		if (!DX12DdsTextureLoadUtils::EnsureTextureSrv(device, nullptr, resource))
-			return nullptr;
-		return resource;
+		std::shared_ptr<const DX12TextureView> view;
+		EnsureLoadedDrawTextureSrv(device, list, name, resolved, &view, selectedName);
+		return view && view->device == device ? view : nullptr;
 	}
 };

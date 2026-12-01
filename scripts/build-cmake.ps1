@@ -161,16 +161,16 @@ $tmpBuildScript = Join-Path $tempDir "cmake_build_$PID.bat"
 $configureContent = @"
 @echo off
 call "$vcvars" > nul
-if errorlevel 1 exit /b 1
+if not "%errorlevel%"=="0" exit /b %errorlevel%
 "$cmake" -S "$root" -B "$buildDir" -G "Ninja" -DCMAKE_MAKE_PROGRAM="$ninja" -DCMAKE_BUILD_TYPE="$Configuration" -DDX12_RELEASE_TIMING=$(if ($ReleaseTiming) { 'ON' } else { 'OFF' })
-if errorlevel 1 exit /b 1
+exit /b %errorlevel%
 "@
 $buildContent = @"
 @echo off
 call "$vcvars" > nul
-if errorlevel 1 exit /b 1
+if not "%errorlevel%"=="0" exit /b %errorlevel%
 "$cmake" --build "$buildDir" --target $(if ($ReleasePackage) { "DirectX11 DirectX12 D3DCompiler_46" } else { "DirectX12" })
-if errorlevel 1 exit /b 1
+exit /b %errorlevel%
 "@
 
 Write-Host "===== Configuring CMake ($Configuration|$Platform) =====" -ForegroundColor Cyan
@@ -213,11 +213,18 @@ $files = @(
     "src/D3DCompiler_46/d3dcompiler_47.dll",
     "src/DirectXGI/dxgi.dll"
 )
+$required = if ($ReleasePackage) { $files[0..2] } else { "src/DirectX12/d3d12.dll" }
+foreach ($f in $required) {
+    if (-not (Test-Path -LiteralPath "$buildDir/$f" -PathType Leaf)) {
+        Write-Error "Missing required build output $buildDir/$f"
+        exit 1
+    }
+}
 foreach ($f in $files) {
     $src = "$buildDir/$f"
     $dst = "$outDir/$(Split-Path -Leaf $f)"
     if (Test-Path $src) {
-        Copy-Item $src $dst -Force
+        Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
         Write-Host "  Copied: $dst" -ForegroundColor Gray
     }
 }

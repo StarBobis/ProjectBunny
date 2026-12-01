@@ -4,13 +4,13 @@
 
 | 功能范围 | 当前已接入 | 待对齐 |
 | --- | --- | --- |
-| ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器，驱动拒绝显式文件时可回退到当前正则补丁，绘制命令按各阶段实际绑定的文件来源链接，命令列表可读取六阶段的 `filter_index`，DXBC 正则结果可跨进程复用 | DXIL 指令匹配 |
-| 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置 | 资源池运行时持久化、Preset 条件的解析和运行、其他二元运算含多个随机调用时的求值顺序 |
-| 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧 | 依赖游戏绑定的 Present、绘制、计算及静态计划中的 abort，回调和代理、每帧限制、资源命令的 pre/post、清理事件 |
-| 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮匹配时的直接派发类型和线程组数 | 普通计算 ShaderOverride 命令列表、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
-| 资源与匹配 | 基本文件资源、别名、固定槽捕获、Hash 和绘制条件 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、描述匹配、dHash Filter、贴图快照、store |
-| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、用 DX11 汇编器替换 DXBC 指令并保留或重建签名、在驱动拒绝替换时按游戏 PSO 保留上次可用的阶段组合、通过 `override_directory` 同时选择替换、F9 和 MCP 的着色器目录、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留 | ShaderFixes 的 DXIL 汇编、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、间接命令、文本补丁 |
-| 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
+| ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器，驱动拒绝显式文件时可回退到当前正则补丁，绘制命令按各阶段实际绑定的文件来源链接，命令列表可读取六阶段的 `filter_index`，DXBC 正则结果可跨进程复用，SM6 可匹配、改写 F9 的 DXIL 文本，并按实际绑定的阶段运行命令，验证过的 DXIL 补丁可跨进程复用 | DXIL 声明和临时寄存器改写 |
+| 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、含随机调用时二元运算的求值顺序、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置，Preset 的激活、排除及每帧去重，命名纹理的数组层数和 mip 总数、命名资源的 DXGI 格式、PS 和 CS 绑定槽的当前 SRV 格式，已提交的独立和混合 Present 图形元素的 Preset 信号 | 资源池运行时持久化、普通游戏绘制内的独立图形元素 |
+| 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧。绘制、普通 Dispatch 和独立 Present 共享 CustomShader 的每帧执行额度，支持按名称重置，绘制与派发支持把命名上传缓冲及六个着色阶段绑定的常量缓冲中的 float32 读入标量，命名资源的每帧复制限制及重置 | 依赖游戏绑定的 Present、绘制、计算资源命令及静态计划中的 abort，回调和代理、资源命令的 pre/post、清理事件 |
+| 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮和普通 CS 的直接派发类型和线程组数，普通 CS 哈希和正则命令的 pre/post、skip 与 abort，当前 CS 上的显式派发及原始组数重放，普通计算覆盖调用有独立 CS 和 Mod 资源的 CustomShader，游戏 CS 的逐条 SRV/UAV/CBV 改绑（有界描述符表、根缓冲区和内联常量，支持文件与 GPU 缓冲区）、独立 CustomShader 的显式常量缓冲区、有界常量缓冲区数组，以及游戏描述符表 CBV/SRV（含写入时替换的 DDS）、游戏表 UAV 的有界数组及追加、消费和显式增减计数器、根 CBV、内联根常量及结构化和原始缓冲区根 SRV/UAV 的继承，独立 CS 的静态和表采样器、有界采样器数组与比较取样、命名 DDS 的一维、二维、体纹理、数组、立方体与完整 mip 输入，以及从图形 SRV 捕获的游戏纹理输入。独立 CS 与游戏派发均按赋值时的视图读取命名纹理，并支持计算 SRV 的 unless_null 可选赋值 | 游戏 CS 整个无界表的改绑、短尾根 CBV 的未知默认堆状态、内联常量的向量分量级用量、无界采样器数组、无法确认复制状态的非整元素根 SRV/UAV、间接调用上下文、draw_has_override、绘制与派发计数、IniParams 绑定、Preset、IniParams 过渡、暂停 |
+| 资源与匹配 | 基本文件资源、DDS 与 WIC 纹理的颜色空间、别名、固定 PS/VS 槽的纹理视图捕获、命名命令列表和 TextureOverride 顶层的顺序改绑、显式解绑与空槽捕获、从 PS/VS 槽或命名纹理复制整张资源（支持省略 copy）、保存命名纹理当前视图、按名称清空、Present 按赋值时的视图绘制、Hash 和绘制条件、无哈希的纹理宽高与分辨率匹配、绘制和计算命令列表中的命名资源宽高 getter、按指定槽读取 draw_has_override、清除命名的可写计算缓冲区，纹理深度、数组层数、mip 数及底层 DXGI 格式的条件匹配 | 通用复制、创建选项、资源池、区域、动态槽、范围、资源和着色器 getter、其余描述匹配、dHash Filter、贴图快照、GPU 写入缓冲的同步 store |
+| 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、用 DX11 汇编器替换 DXBC 指令并保留或重建签名、在驱动拒绝替换时按游戏 PSO 保留上次可用的阶段组合、通过 `override_directory` 同时选择替换、F9 和 MCP 的着色器目录、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、独立 CS 的命名缓冲区间接派发、直接计算派发命令中的组数表达式、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留，独立 Present 的命名只读缓冲间接绘制、同列表内计算写入的非索引间接绘制参数 | ShaderFixes 的 DXIL 汇编、新 SDK 子对象、图形状态合并、流输出、游戏绘制命令列表内逐条切换 IA 绑定、游戏绘制回调中的索引间接命令和跨列表 GPU 参数、文本补丁 |
+| 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线，上传堆 VB 抓帧避免非法状态转换，F8 可按绘制或派发选择六种绑定类别、沿用选项并读取深度纹理，F8 帧内按命令导出驻留的命名上传缓冲，单 Direct 队列的增强屏障纹理读回与布局恢复 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
 
 每轮用生产入口做功能回归，共享逻辑同时跑 DX11 回归。驱动特有能力按具体效果评估。WARP 或离线配置回归覆盖的阶段与实机游戏复测分别记录。
 
@@ -49,6 +49,598 @@
 | 自动绘制数量 | DX11 的 `dx11_upstream_regression --audit-item F-155` 核对 WARP 上的偏移、步长和空绑定。DX12 的 `dx12_runtime_audit` 经命令列表包装器记录真实缓冲视图，在绘制回调处核对原绑定、替换绑定及失效后的数量和实例范围 |
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
+
+## 2026-12-01 交接 · 第 110 轮（增强屏障抓帧）
+
+- 原有 F8 在增强屏障的渲染目标上能导出像素，但 D3D12 调试层同时报告非法的 legacy 状态转换及后续清屏布局错误。合入布局跟踪 `c685b63`、读回与恢复 `907390a` 和深度用例 `c9969ae`。布局按实际提交顺序更新。读回在单次队列提交中以增强屏障切换至 COPY_SOURCE，复制所有选中视图后恢复原布局。
+- 已确认支持默认堆上的独立、非共享、非同时访问纹理，设备此前只有一个实际提交过命令列表的 Direct 队列。第二个队列首次提交时等待尚未完成的抓帧恢复。无法确认整张纹理的布局时保留绑定、原因和空文件名。诊断分别记录增强布局及传统状态的有效性。
+- 使用调试层，连续两次 F8 读回 64×64 色图，角落为青色、三角形中心为红色，后续绘制正常。D32 深度图全部 4096 个值均为 0.375。实际提交第二个队列后 F8 给出 `unresolved_texture_layout`。两个独立 WARP 进程覆盖未提交或重播列表、部分与拆分屏障、别名失效、Signal 失败重试及跨队列 GPU 等待。未创建增强纹理时，64 次列表录制、提交、重置没有进入布局跟踪锁或读取列表私有数据。物理显卡、多队列纹理定向读回仍待验证或实现。
+
+## 2026-12-01 交接 · 第 109 轮（并行）
+
+- 合入 `2fdf8af`。F8 采集期间，绘制与派发的命令列表可用 `dump = Resource名称` 导出驻留的命名上传缓冲。支持 `buf`、`txt` 和默认双格式。图形可通过 `post run` 在绘制后执行，普通 Dispatch 也支持直接写 `post dump`。
+- 导出与 `store` 共用命名上传缓冲查找。分支 WARP 用 17 字节输入验证尾字节，替换磁盘源文件后导出仍得到原有驻留数据。重复命令、post 重绑、采集关闭、空资源、目标文件冲突和恢复均已覆盖。完整运行审计及六项专项、VitePress 通过。绑定槽、GPU 写入后的数据、资源区间、纹理和按顶点布局解码待补齐。
+
+## 2026-12-01 交接 · 第 108 轮（并行）
+
+- 合入 `51a4901`。在游戏绘制或派发中，可以读取空间 0、0 至 127 号槽位的 `ps-tN->format`、`cs-tN->format`。结果是当前 SRV 的格式，已绑定的无格式资源返回 -1，空槽返回 -2。分别记录 PS、CS 的根签名、描述符堆和已观察的表或根 SRV，F10 停用后不沿用旧绑定。
+- 分支八项针对性回归及 WARP 完整审计通过。图形像素和计算读回覆盖 typeless 纹理的不同视图、typed/structured/raw 缓冲、直接根 SRV、原址改写与复制、释放、F10。集成时为两阶段格式查询及常量缓冲 store 分配独立的热路径标志，并保留各自的重绑判定。图形间接命令和 bundle 隐式改写的根 SRV 仍待验证。
+
+### 第 104、105 轮合并验证
+
+TIMING 发布包在调试层完成九次 F8 抓帧，包含可写、只读和部分子资源未知的深度目标。首次启动时延迟加载曾重置 Hunting，回归现等待初始配置中的命令可见后再抓帧，修正为 `1b82705`。普通代理、HUD 和跨进程着色器缓存测试通过；独立的混合 Present 图形 Preset 实读 5、7。发布包与构建目录三个 DLL 的散列逐一相同，d3d12.dll 为 `00a9f0c6e817b7ac8b315984e459043ef5586b142597d71d2714101bce8b8fe2`。DX12 原生 27 项中 Present 首跑超时、原时限复跑通过。DX11 的 17 项分项通过，完整项在 60 秒内未退出，直接运行相同的隔离子程序通过。文档构建通过，DX11 上游新增 0 条，游戏实机待验证。
+
+## 2026-12-01 交接 · 第 107 轮（并行）
+
+- 合入 `cd48940`。图形命令列表的 `store` 支持 PS、HS、DS、GS 的常量缓冲，与 VS、CS 共用已有的绑定追踪和标量读取。读取遵循根签名的阶段可见性，也支持根 CBV 和描述符表。
+- WARP 用 VS、HS、DS、GS、PS 同时读取各自的 b0，并由 PS 写回五项。两种绑定方式、同槽覆盖、256 字节偏移和禁止像素阶段访问均有读回断言。分支 21 项 CTest 在同一二进制的较短路径通过，原路径既有 Present 用例曾读到零像素。实机 GPU_UPLOAD 路径待验证。
+
+## 2026-12-01 交接 · 第 106 轮（并行）
+
+- 合入 `de1c282`。无 Hash 的 `TextureOverride.match_format` 从底层资源读取格式，复用现有 DXGI 格式解析。与 DX11 实测一致，无法识别的格式名告警，同段的其他条件仍生效。
+- 同一类型重建堆、堆地址复用、同槽描述符改写及第二个槽从空变为有效后，绘制、派发和间接路径均重新检查匹配结果。WARP 实测 typeless 纹理以 UNORM、UNORM_SRGB 视图绑定时仍命中，改为 UNORM 底层资源后两个查询均失配。
+- 分支原生 22 项 CTest 通过，两项核心 WARP 另各重复五遍。独立 pre-skin 计算模板的描述符更新判定尚需核对，游戏实机待验证。
+
+## 2026-12-01 交接 · 第 105 轮（并行）
+
+- 合入 `9aab3cf`。独立与混合 `[Present]` 图形 CustomShader 只在实际提交的有效绘制上采纳 `preset`、`exclude_preset`。共用同一原始键盘采样以及原有的每帧额度，保持绘制先后。间接绘制的参数无效或实际工作量为零时跳过信号。
+- 独立 WARP 原生用例及其 25 项全量 CTest 通过。有效非索引与索引绘制分别得到 7、9，错位、越界、错误 PSO 或零顶点/索引/实例均为零，修正后恢复。两块重叠像素最终都是后画的蓝色，调试层通过。普通游戏 ShaderOverride 中无 `scope=caller` 的独立 VS+PS 绘制另外实现。
+
+### 第 100–103 轮合并验证
+
+DX12 原生测试首跑 24/26，完整审计在原时限内复跑通过。稀疏绘制独立运行通过，3000 个物体中应替换的 8 个正确，错误替换 0，120 字节顶点数据完整。该项两次 CTest 达到 60 秒时限。DX11 首跑 15/18，三个失败项分别为全量回归、代理加载和映射重载，在原时限内重跑 3/3 通过。TIMING 包通过常规 MCP、HUD 和跨进程正则缓存三组测试，三份 DLL 与构建产物哈希相等，`d3d12.dll` 为 `8d636830d9cdb9d0fa954dd0cb9d6774e6fcde4b01a47d107bf1e3a4a4e55b9c`。VitePress 构建通过。
+
+## 2026-12-01 交接 · 第 104 轮（并行）
+
+- 合入 `ae505a5`。F8 捕获期间，`analyse_options` 能按绘制和派发选择六类资源绑定并用 `persist` 跨调用沿用。计算支持内联 pre/post，图形 post 可通过命名命令列表执行。已修正传统深度状态和 wrapper 查找引用的生命周期。
+- 独立 Release 模式实际抓取九次，启用 D3D12 调试层再抓九次。IB/VB 数据、可写与只读 D32 深度图的角落和中心像素均按预期；部分 mip 状态不一致时记录跳过。跨线程释放 wrapper、超过八个屏障的异步收集及引用平衡通过专项回归。增强屏障纹理和用户选择缓冲导出格式另行实现。
+
+## 2026-12-01 交接 · 第 103 轮（并行）
+
+- 合入 `6f18520`。在游戏绘制与派发的命令列表中，`store` 可从空间 0 的 `vs-cb0..13` 和 `cs-cb0..13` 读取已确认上传缓冲中的 float32。按 DX11 从底层缓冲开头计算下标，支持根 CBV 和描述符表。空槽、无效身份、默认堆和可别名资源保留目标变量。
+- WARP 调试层实读五个 GPU 输出 9、10、8、3、11。覆盖 256 字节偏移、视图窗口及底层边界、描述符重写、资源释放和复用、F10、Close 和 Reset。独立 DX12 原生测试 21/21、DX11 Store 三项及 VitePress 通过。物理设备的 GPU_UPLOAD、其他图形阶段的绑定读取待验证。
+
+### 第 98、99 轮合并验证
+
+合并时统一了资源属性表与第 97 轮的每帧额度类型。首次集成编译发现快照缺少额度字段，补齐后 DX12 的 24 项 CTest 全部通过，耗时 47.06 秒。TIMING 发布包的常规、HUD、跨进程 ShaderRegex 三项通过，三个发布 DLL 的 SHA-256 均与对应构建产物相等，`d3d12.dll` 为 `32f182e68f7240755f6cb84562cf53dfcfe51baf5b631657221498ccb4fba26a`。DX11 分项 17/18，完整回归在 60 秒时限内未结束，相同二进制和数据单独运行退出码为 0。文档构建通过，DX11 上游新增 0 条。游戏实机待验证。
+
+## 2026-12-01 交接 · 第 102 轮（并行）
+
+- 合入 `f3c6f28`。游戏 ShaderOverride 内的直接计算派发可在同一 DIRECT 命令列表写入非索引间接绘制参数。每次绘制保留自己的 16 字节参数快照。未提交的其他列表、缺少有效写入以及无效偏移不会提供参数。
+- 隔离 WARP 实读两条 GPU 参数为 `{3,1,0,0}` 和 `{3,1,3,0}`。真实顶点缓冲画出红绿两块，F10 将第二条顶点数改为零后变为红黑，重播旧命令列表恢复红绿。专项和六项相邻测试及 VitePress 构建通过。GPU 写入的索引参数和跨队列数据仍待对齐。
+
+## 2026-12-01 交接 · 第 101 轮（并行）
+
+- 合入 `844a2fd`。DXIL 补丁缓存记录绑定原容器、规则、命名空间和实际加载的 DXC、验证器及 PCRE2 版本。读取时核对签名、管线接口和附带数据，同时保留旧版 DXBC 和 DXIL 纯匹配记录的读取方式。
+- 七项 Release x64 原生测试和 VitePress 构建通过。两个独立进程共享同一缓存，第二个进程命中时文件时间戳保持不变，WARP 读出 53、索引 9。F10 加载非法改写后分别为 17 和 3，修正后复用原补丁。测试还覆盖截断、错误工具身份、损坏签名及变更的根签名和 PSV0。版本失配通过构造具有不同工具身份的记录验证。
+
+## 2026-12-01 交接 · 第 100 轮（并行）
+
+- 合入 `5d17d08`。`[Resource]` 的 `width`、`height`、`mips`、`array` 和每帧复制额度在同一次资源段解析中按 DX11 顺序求值，可引用本次 INI 的声明。首次加载和 F10 都使用当前声明集合。
+- 通过 `dx12_runtime_audit --custom-compute-commands`，D3D12 调试层已启用。每次加载逐值核对九个随机样本。用真实 DDS、可写二维纹理及其数组验证声明、命名空间、文件回退和 GPU 写读。`mips` 控制 getter，文件沿用自身 mip 链，录制期间创建的可写纹理仍分配一级 mip。
+
+## 2026-12-01 交接 · 第 99 轮（并行）
+
+- 合入 `155cf3c`。绘制和派发命令列表可读命名资源的 `->format`。优先使用资源声明中的具体格式，再读已保存的缓冲布局或纹理视图格式。资源存在但格式未知时返回 −1，资源缺失或为 null 时返回 −2。
+- 隔离 Release x64 在真实 WARP 上验证无类型 1D、2D 立方数组和 3D 纹理的 UINT、sRGB、SNORM 视图，格式表达式控制实际采样与类型化缓冲派发。覆盖同字节宽度的拷贝、空引用、声明优先、文件失效和 F10。完整审计、三项专项测试和 VitePress 构建通过，首次完整 CTest 曾达到 60 秒时限。
+- 整合时保留第 97 轮共用的资源与着色器每帧额度。直接绑定槽的格式与游戏实机效果待验证。
+
+### 第 91–97 轮合并验证
+
+Release x64 DX12 全套 WARP、Present 专项和 DX11 全量回归的相同可执行文件分别单独运行，退出码均为 0。原时限下的 DX12 分项首跑 22/24，复跑 Present 通过，完整审计仍超过 60 秒。DX11 分项为 17/18，超时项为全量回归。TIMING 发布包通过常规 MCP、HUD 和跨进程 ShaderRegex 缓存验证。缓存第一次在已验证命中后等待进程退出时超过 10 秒，独立复跑通过。三个 DLL 的 SHA-256 均与对应构建产物相等，`d3d12.dll` 为 `638b75a5b85bc0a80cc1ad8a1f660c5d8b73c9e14ef0f860b9270cd677b22dde`。VitePress 构建通过，DX11 上游检查新增 0 条。七个合并提交已分别推送到 `main` 并核对，各自工作分支及工作树已清理。目标游戏实测待进行。
+
+## 2026-12-01 交接 · 第 98 轮（并行）
+
+- 合入 `c2412ca`。SM6 的 ShaderRegex `.Pattern.Replace` 使用与 F9 相同的 DXIL 文本，沿用共享 PCRE2 捕获替换，经 DXC 汇编、接口核对和外部验证器签名后创建 PSO。保留原容器的根签名和私有数据。命令与 `filter_index` 跟随各阶段实际绑定的着色器。
+- 隔离 Release x64 的六项原生测试通过。WARP 从同一计算管线实读 17、53、17、53，覆盖原始着色器、成功改写、F10 加载非法改写及修正。另验证 VS 和 PS 同时改写时驱动创建成功、同组命令只执行一次。VitePress 构建通过。
+- DXIL 改写结果当前按配置代次在内存复用。跨进程补丁缓存、DXIL 声明和临时寄存器改写及游戏实机验证仍待完成。
+
+## 2026-12-01 交接 · 第 97 轮（并行）
+
+命名资源可设置 `max_copies_per_frame` 限制每帧向该资源的赋值次数，命令列表可以按资源名执行 `reset_per_frame_limits`。与 CustomShader 的每帧执行次数共用配置代际和计数机制。达到限额时保留目标前值。单独的 `clear` 动作不消耗复制次数。[资源用法](../usage/dx12/resources.md)
+
+独立分支的完整 WARP 审计及两项图形、计算专项通过。合入第 89 轮后，分支 `fbc4146` 又通过 `--custom-compute-commands` 与 D3D12 调试层。两次重放的读回均为 42、42、8、19，其中 19 来自清除写入的 3、首个被准许复制的 5，以及重置后可复制的 11。第二次未获准的覆盖没有改写前值。
+
+## 2026-12-01 交接 · 第 96 轮（并行）
+
+DX12 绘制和普通计算命令列表支持 `store = $变量, Resource名称, 下标`，从可确认内容仍有效的命名上传缓冲或其别名读取 float32，紧接的 INI 命令即可使用该值。与 DX11 共用底层缓冲绝对浮点索引和转换规则。实际已提升为 UAV 的数据、GPU 快照和录制期专用 GPU 缓冲仍需同步读回，这些情况保留原标量。[store 用法](../usage/dx12/command-lists.md)
+
+分支 `4b933f8` 的 21 项 DX12 CTest 与 DX11 的 staging、缓存及结构化缓冲真实回归通过。同一组 WARP 命令先录两次绘制、一次派发，F10 后再录一次绘制，最后才提交四条列表。脚本读取 3.5、3.5、3.5、7.25，GPU 线程组计数依次为 3、3、3、7。正式 TIMING 代理的同类断言已接入。[代理回归](../scripts/test-dx12-mcp.py)
+
+## 2026-12-01 交接 · 第 95 轮（并行）
+
+绘制和派发可读取命名资源的 `->array` 和 `->mips`。显式整数优先，包括 0；省略或填 -1 时查询完整资源。立方体按面计数，3D 纹理的 array 为 -4。空资源与未声明名称沿用宽高 getter 的 DX11 规则。配置字段的一般静态表达式及直接读取绑定槽仍待处理。[资源属性](../usage/dx12/expressions.md)
+
+分支 `8f52732` 经受限视图 WARP 回归验证真实 1D 数组 5 层、两个立方体 12 面以及 3D 体纹理。另覆盖录制资源与 UserReload 清空。最终原生全量直接运行和原 CTest 均通过，CTest 用时 58 秒。较早一次独立图形像素断言和一次 60 秒超时未在这两次最终全量验证中复现。文档新、旧锚点与 VitePress 构建通过。
+
+## 2026-12-01 交接 · 第 94 轮（并行）
+
+独立 [Present] 图形 CustomShader 可用 `drawinstancedindirect` 和 `drawindexedinstancedindirect`。DX12 从命名只读缓冲及其别名取 16 或 20 字节参数，接受可求值的字节偏移。参数不可用、索引窗口越界时跳过该条绘制。普通游戏图形替换和 GPU 写入的绘制参数待后续支持。[图形着色器用法](../usage/dx12/custom-shaders.md#present-间接绘制)
+
+分支 `d71ef32` 的独立 WARP Present 回归读取到左红右绿，覆盖两种命令、非法偏移、短缓冲、空源、可写 UAV、宿主 IB 和越界索引。原队列被阻塞时执行 F10，已入队的绘制仍用旧参数，新配置的零实例绘制保持黑色。另四项图形及计算回归、VitePress 构建通过。[原生回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+## 2026-12-01 交接 · 第 93 轮（并行）
+
+SM6 ShaderRegex 的 Pattern 可匹配与 F9 导出一致的 DXIL 反汇编文本。命中后进入绘制或派发命令列表，支持阶段、模型小版本、排除哈希和 F10。DXIL 磁盘缓存区分产生文本的 DXC 版本和提交信息。此轮的 SM6 文本匹配不执行 Replace、声明插入或临时寄存器编辑。混合组中合法的 SM4/SM5 规则仍照常执行。[兼容性说明](../usage/dx12/compatibility.md)
+
+分支 `33a87e6` 的四项 Release CTest 通过。真实 DXC 编译 CS、VS 和 PS 后在 WARP 执行，验证派发 pre/post、图形两个阶段触发一次、排除与重载后命中及失配、磁盘缓存和未改写标记。跨 DXC 版本及实机游戏尚待验证。
+
+## 2026-12-01 交接 · 第 92 轮（并行）
+
+TextureOverride 可以用 `match_depth`、`match_array`、`match_mips` 匹配底层纹理。深度适用于 3D，数组层数适用于 1D 和 2D，mip 数适用于所有纹理。仅暴露少量层或 mip 的视图仍按完整资源匹配。创建时请求完整 mip 链，会从基础维度还原实际级数。[纹理覆盖用法](../usage/dx12/texture-overrides.md)
+
+分支 `6b81074` 在集成第 89 轮代码后完成 WARP 验证，纹理尺寸、图形 SRV、计算命令三项均通过。对同一实际绘制，维持一层、一级 mip 的同一 2D 资源绑定，数组和 mip 条件均为 1 才命中，把其中一个改成 2 或为 2D 添加否定深度条件均使 `draw_has_override` 返回 0。另查验了 3D 深度、受限视图、重新绑定、resize 和离屏像素。[原生回归](../src/DirectX12/tests/texture_subresource_matching.inc)
+
+## 2026-12-01 交接 · 第 91 轮
+
+F8 / MCP 从真实 UPLOAD 顶点缓冲区抓帧时保留 GENERIC_READ。绑定记录未携带堆信息时，抓帧准备阶段在已保活的源缓冲上查询物理堆类型，避免发出 COMMON → COPY_SOURCE 屏障。默认堆和纹理仍按跟踪状态执行原有屏障。[抓帧准备](../src/DirectX12/Resources/Dump/DX12ResourceDumpPrepare.h) · [微软的 UPLOAD 堆状态要求](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_heap_type)
+
+在带调试层的原生 WARP 工作负载上，旧 TIMING DLL 与分支 `2a67c70` 的 VB 导出均为同一组三角形的 48 个字节。旧版报告一次状态不匹配，修复版为零。正式代理回归现在同时检查抓帧文件内容及抓帧期间的原生屏障错误。第 90 轮的主线代码还通过全部 22 项 DX12 原生 CTest，其中稀疏绘制场景用时 31.72 秒。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+## 2026-12-01 交接 · 第 90 轮
+
+修复配置重载后首帧丢绘制。旧版实测在 GPU 上一批工作未结束时放弃新配置的 8 条顶点绘制记录，两侧像素保留旧蓝色；另一次连同 pre 与 post 一起丢失，读回全零。现在立即切换命名输入缓冲和图形 PSO 查找表，按设备保留旧对象至切换时已提交的 fence 值。后续提交不会延长旧对象寿命。IniParams 纹理、描述符堆、固定根签名和交换链视图可跨重载使用。即使着色器编译失败而整个录制被丢弃，下一次参数纹理上传仍从正确状态开始。[绘制执行器](../src/DirectX12/ModRuntime/DX12CommandListExecutor.cpp) · [设备资源](../src/DirectX12/ModRuntime/DX12CustomShaderDevice.h)
+
+分支 `5a8ca71` 的定向 WARP 测试连续通过两次，完整 `dx12_runtime_audit` 在原 CTest 的 60 秒限时内以 44.06 秒通过。定向用例把旧绘制阻塞在未发信号的队列，在另一个交换链上录制坏着色器、重载修好的同名着色器并提交，再放行原队列。旧目标仍是蓝、白，新目标两个像素均为青色，调试层通过。旧索引缓冲的销毁回调仅在 GPU 完成后的空闲 Present 触发。[WARP 回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+第 87–89 轮合并代码的 TIMING 包通过完整 MCP、HUD 和 ShaderRegex 三种模式。DX12 DLL 的 SHA-256 为 `D8E7365E4882C3D0C05808DB36581142939E9E28C63AF011F305605E7207F8FF`。DX11 重新构建生产 DLL，F-195、F-195-EXCLUDE、F-195-CONCURRENCY、P-AUTO-TEX 与 P-TO-DRAW-GATE 五项通过。并行构建期间，DX11 全套首跑 16/18，代理冒烟在原限时下复测通过，聚合回归在原 CTest 60 秒处超时，随后使用同一二进制和 DLL 在隔离目录执行完整断言，退出码为 0。VitePress 构建通过。游戏内验证待进行。
+
+## 2026-12-01 交接 · 第 89 轮（并行）
+
+`clear` 可以按配置顺序清除命名的可写计算缓冲及其别名。与 DX11 共用浮点及整数清除值的解析，支持默认零、重复分量和高位。只读资源或不对齐的范围按失败路径处理。[使用方法](../usage/dx12/command-lists.md)
+
+集成分支 `501f70a` 的六项 WARP 测试和 DX11 清除回归通过。真实代理将两组间接参数依次设为 (3,2,1) 和 (2,1,1)，两次派发后 GPU 计数为 8，原始游戏派发的 48 字节输出完整恢复。共享和录制专用的命名缓冲均已覆盖。重载后重放同一命令列表两次均得到 (42,42,8)。[生产入口回归](../scripts/test-dx12-mcp.py)
+
+## 2026-12-01 交接 · 第 88 轮（并行）
+
+命令列表可以用 `preset` 和 `exclude_preset` 控制预设。Key 与 Preset 复用 DX11 的激活、排除和同帧触发去重逻辑，下一次 Present 应用过渡和停用。CPU 回调运行无着色阶段的 CustomShader 时遵守同一代的每帧次数限制。实际组合 VS/PS 绘制体内的延迟预设信号仍待支持，可把信号写在调用该绘制的命令列表中。[预设用法](../usage/dx12/command-lists.md)
+
+分支 `c50792c` 的 20 项 DX12 原生测试及文档构建通过，包含多次独立运行的 WARP 回归。打包代理用实际绘制及派发写出 INI 状态，检查预设生效、排除与阶段信号。DX11 与 DX12 共用的部分另由集成版 DX11 的 F-195、F-195-EXCLUDE、F-195-CONCURRENCY 复核。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+## 2026-12-01 交接 · 第 87 轮（并行）
+
+绘制回调可通过 `draw_has_override` 判断所选 IB、VB、VS/PS/CS 纹理槽是否存在符合当前绘制条件的覆盖。多次读取和 post 读取共用本次绘制的结果。执行器在 F10 后继续使用录制时的配置快照。候选的 `filter_index = 0` 也能命中；空设置、无效设置、独立 Present 和派发按 DX11 的默认值返回 1。[使用方法](../usage/dx12/expressions.md)
+
+分支 `d1e8c12` 通过三项 DX12 原生回归，含 WARP 像素读回、无候选、绘制条件、选槽与重载。DX11 生产 DLL 的 P-AUTO-TEX 和 P-TO-DRAW-GATE 两项回归通过。上一轮主线 `a4a1fb0` 的 22 项 DX12 原生测试、DX11 表达式回归、VitePress 构建以及 TIMING 包的完整 MCP、HUD 和 ShaderRegex 三组验证均通过。该 DLL 的 SHA-256 为 `0710C6FACDE0FE5331FAB25C574038DF59310108984A867B0264A4420895F298`。目标游戏尚待验证。
+
+## 2026-12-01 交接 · 第 86 轮（并行）
+
+绘制和计算命令列表可以读取命名资源的 `->width` 和 `->height`。声明显式覆盖的尺寸优先，包括 0。实际纹理使用完整资源尺寸，一维纹理高度为 1，普通缓冲返回 -4，已声明的空源返回 -2。引用未声明的资源时，在含随机取样的表达式执行前检查本次配置代际和命名空间。已缓存的同一个表达式在重载后重新绑定声明。[表达式用法](../usage/dx12/expressions.md)
+
+旧包在真实绘制回调中将声明宽度 23 读成 0。分支 `448dec6` 经 WARP 普通派发验证 mip 受限的 4×4 纹理视图仍返回整资源尺寸，配置、重载、空资源和严格声明的随机样本数均已覆盖。独立分支四项 DX12 回归和 VitePress 构建通过，DX11 生产翻译单元以 Release C++17 编译通过。[原生测试](../src/DirectX12/tests/runtime_audit.cpp) · [共享资源返回值](../src/common/ResourcePropertyResult.h)
+
+## 2026-12-01 交接 · 第 85 轮（并行）
+
+独立 CustomShader 可用 `dispatchindirect = ResourceArgs, 字节偏移` 从命名缓冲区读取三个线程组数。游戏绘制和普通计算派发触发的独立 CS 共用实现，支持静态上传缓冲、本次录制的 GPU 输出及其快照。偏移须对齐，源缓冲必须覆盖 12 字节。录制成功后，实际 GPU 执行仍取决于提交时有效的计数器和参数。[用户用法](../usage/dx12/shaders.md)
+
+旧版 TIMING 代理用直接派发读回 13、14、15，相同着色器换成间接派发后全部为零。分支 `201ab50` 的四项原生回归通过。两个独立 CS 入口均回读 42，两次重放得到相同结果。用例还覆盖间接偏移超界、不对齐、空源、零组、F10 后提交，以及提交时才确定的 UAV 计数器。普通游戏 CS 上直接执行该命令、间接绘制和重放游戏原有 ExecuteIndirect 仍待实现。[原生回归](../src/DirectX12/tests/named_indirect_dispatch.inc) · [打包代理回归](../scripts/test-dx12-mcp.py)
+
+第 82–85 轮合并到 `ccd0334` 后，从主工作树重编了 DX12、DX11 和 TIMING 包。DX12 CTest 22/22 通过，额外的 pre-skin 派发也通过 D3D12 调试层检查。DX11 首次 17/18，全量宿主触及 60 秒上限，同一项目按原时限单独重跑用时 43.01 秒，通过。打包代理的新间接派发回归读到了 13、14、15。第一次运行全流程在 F9 导出后等待状态回复超时，同一 DLL 完整复跑通过，HUD 和跨进程 ShaderRegex 缓存也通过。VitePress 构建通过。三个 DLL 打包前后的 SHA-256 一致，`d3d12.dll` 为 `F7003769F6024D1B97A29AE1AF96B59E3DF824D02D8FB14C3E4A690941AAE083`。验证日志在 `build/r82-85-*`，分支测试日志保存在 `build/parity-branch-evidence/`。
+
+打包宿主失败日志还记录了一个早于本组提交的状态屏障诊断。代码指定的旧状态为 COMMON，调试层观察到 GENERIC_READ。第 80 轮基线日志也有相同诊断。该资源身份和触发命令仍待定位。[打包宿主](../src/DirectX12/tests/mcp_live.cpp)
+
+## 2026-12-01 交接 · 第 84 轮（并行）
+
+`checktextureoverride` 可按纹理的 `match_width` 和 `match_height` 匹配，无须预先取得内容哈希。比较、字段乘除和整数截断与 DX11 复用同一解析和数值逻辑。尺寸可结合绘制条件，调整主交换链大小会使已有查询缓存失效。段中同时提供哈希时，保留已有的精确哈希语义。无哈希规则中的未知匹配项、非法绘制条件和不支持的 usage 会阻止该规则命中。[用户用法](../usage/dx12/texture-overrides.md)
+
+分支 `3e8013c` 的 WARP 测试在同一条命令列表上检查尺寸未命中、命中和再次未命中，并对替换像素做 GPU 回读。已有精确哈希的静态描述符替换同样覆盖。DX12 该分支构建的 20 个审计分项全部通过。DX11 的全量回归、两项纹理回归以及四项专项均通过。全量宿主曾在并行编译期间达到 60 秒上限，按原时限单独复跑通过。上游检查 `9c6b40d5` 新增 0 项。游戏内窗口与纹理缩放仍待复测。[共享匹配器](../src/common/FuzzyNumericMatch.h) · [原生用例](../src/DirectX12/tests/runtime_audit.cpp)
+
+## 2026-12-01 交接 · 第 83 轮（并行）
+
+含 `random()` 的非逻辑二元表达式按 Windows x64 版 DX11 的求值顺序执行。先读取右侧操作数，再使用原运算符和 float32 规则组合结果。表达式计划保存源文本位置，各次求值读取当前变量和资源。带逻辑运算的嵌套表达式继续遵守已有短路规则。[用户用法](../usage/dx12/expressions.md)
+
+分支 `5fd52b5` 在旧版上复现固定种子下 `random(1) - random(1)` 的差异。DX11 和 DX12 对照了 17 类用例的结果位模式和取样次数，包括严格声明、重复调用及资源回调重入。最终两个原生目标构建成功，表达式和早期配置三个 CTest 通过。完整 DX12 WARP 审核在并行构建期间单独运行 64.1 秒并通过，CTest 的 60 秒包装曾超时。DX11 同二进制在独立测试目录运行全量断言通过。本轮覆盖表达式显式含随机调用的场景。[共享用例](../src/common/tests/IniEagerRandomCases.h)
+
+## 2026-12-01 交接 · 第 82 轮（并行）
+
+CustomShader 的 `max_executions_per_frame` 和 `reset_per_frame_limits` 已接入游戏绘制、普通计算派发和独立 Present。配置代际内同名着色器共享计数。一次调用中的 pre 和 post 合计扣一次，执行失败也消耗本次额度。命名空间中的无限额着色器会遮蔽全局同名着色器。重载创建新计数，旧快照继续使用原有计数。绘制覆盖在 post 阶段可以通过 `post run` 调用带 reset 的命令列表。[用户用法](../usage/dx12/command-lists.md)
+
+分支提交 `b126074` 的 Release 回归通过完整运行时审计、自定义计算、顺序 SRV 三个 CTest 和独立的 `--preskin-dispatch`。WARP 交换链覆盖真实 Present 换帧、同帧重载和跨入口计数。并发测试让八个线程竞争同一着色器的两次额度。资源复制次数限制仍待实现，游戏环境待实测。[回归入口](../src/DirectX12/tests/runtime_audit.cpp)
+
+## 2026-12-01 交接 · 第 81 轮
+
+基线 `39d213c`。DX11 的资源命令会先处理字面量 `null`，对其他来源则在取得指针后判断 `unless_null`。本轮将已有的后缀解析和这个赋值规则接到 DX12 计算 SRV。空名称、缺失文件及失败的缓冲复制不会覆盖槽中的已有绑定。槽尚未显式赋值时，独立 CS 和游戏派发继续读取原游戏输入。有效的文件纹理、缓冲或本次录制已产生的资源仍按赋值位置选用，字面量 `null unless_null` 会解绑描述符表槽。打包测试还发现带前缀的 `ref null` 原会被补成资源段名 `ResourceNull`，现在普通命令和 TextureOverride 共用同一个来源名称解析入口。[DX11 资源命令](../src/DirectX11/CommandList.cpp#L13931) · [用户用法](../usage/dx12/shaders.md)
+
+打包代理的回归从独立 CS 同时读取四个输入，覆盖游戏继承的渐变纹理、嵌套命令中保留的黑图、保留的白图和显式清空的槽。第 80 轮 DLL 的四项结果均为 0。普通游戏 CS 另测可选的根缓冲区 SRV 与表纹理组合，并用同名文件作为失败缓冲快照的后备声明，检查该文件不会重新占用槽。绘制命令中的独立 CS 还使用录制期二维纹理与数组作为可选输入。[打包代理回归](../scripts/test-dx12-mcp.py) · [原生回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+最终 Release 的 DX12 原生回归通过 20/20。DX11 的 17 项 CTest 中 16 项通过，全量回归进程两次触及 CTest 的 60 秒上限。将同一 EXE、DLL 和 PNG 放进独立目录，以项目的 `--fixture-isolated` 入口运行后，全量断言通过，退出码为 0。日志见 `build/r81-final-ctest.log`、`build/r81-dx11.log`、`build/r81-dx11-retry.log` 及 `build/r81-dx11-private.log`。
+
+TIMING 包的 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存回归和 VitePress 文档构建通过。独立 CS 四个槽的 GPU 读回依次为 `207、65280、65535、0`，随后游戏派发恢复原有 48 字节。三个 DLL 的打包 SHA-256 与对应构建产物一致，`d3d12.dll` 为 `95D38204E25040085A19863B58A52C566CE9D3C6739B9991779FC8118FBD5FC8`。记录见 `build/r81-final-{package,proxy,hud,regex}.log` 和 `build/r81-docs.log`。游戏实机复测、计算纹理的命名复制与跨队列状态仍待完成。
+
+## 2026-12-01 交接 · 第 80 轮
+
+基线 `0298b94`。DX11 在计算槽赋值时将实际 SRV 交给 `CSSetShaderResources`。DX12 的独立 CS 与游戏派发替换现在也在执行 `cs-tN = Resource名称` 的那一行保存文件或图形捕获纹理的视图。之后改写或清空名称，已绑定槽继续持有原资源、格式、分量映射和 mip／数组范围。两条路径共享已有的纹理捕获、子资源状态检查和录制引用保留机制。DX11 源码无改动。[DX11 计算槽绑定](../src/DirectX11/CommandList.cpp#L11378) · [计算纹理用法](../usage/dx12/shaders.md)
+
+打包代理在第 79 轮 DLL 上先绑定白图、空引用、黑图，再清空来源名称，三个槽的 alpha 都读到 0。本轮在同一位置同时采样红色和 alpha，按 `R | (A << 8)` 编码，分别读到 `0xffff`、`0x0000`、`0xff00`。紧随其后的原游戏派发逐字节恢复 48 字节预期输出。普通游戏 CS 另测白图绑定后改黑、黑图绑定后改白，以及读取前一帧从图形槽捕获的纹理。[打包代理用例](../scripts/test-dx12-mcp.py)
+
+游戏派发读取捕获纹理时按视图覆盖的子资源转换状态，派发后恢复。对有 UAV 能力的游戏纹理，复制描述符表之前检查继承的 UAV，复制后确认所检查的描述符没有被改写。原生 WARP 通过真实着色器覆盖、游戏派发和 GPU 回读，分别检查状态未知、UAV 覆盖同一 mip、覆盖不同 mip 和空 UAV。独立 CS 用例在派发前清空两个槽共用的命名来源，验证不同录制之间的视图选择、子资源状态、F10 后提交及重放。[原生用例](../src/DirectX12/tests/runtime_audit.cpp) · [计算资源绑定](../src/DirectX12/ModRuntime/DX12CustomCompute.cpp)
+
+最终的完整 DX12 CTest 通过 20/20，DX11 隔离回归通过 17/17。WARP 在未知状态与 UAV 重叠时回读 0，在 UAV 仅写另一个 mip 或为空时回读 `0x0d0c0b0a`。最终 TIMING 包的 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存及用户文档构建均通过，缺失 DDS 的游戏派发使用了原始绑定。三个 DLL 的打包与构建 SHA-256 一致，`d3d12.dll` 为 `AD957008CD1D4F322380BEFF03F38372713F46A12DB5CDA2DE46F2E9991D7204`。本地日志为 `build/r80-baseline.log`、`build/r80-final-{audit-build,ctest,package,proxy,hud,regex}.log`、`build/r80-{dx11,docs}.log`。
+
+下一轮优先核对 `cs-tN = ResourceOptional unless_null`。现有 INI 解析仅为 PS／VS 的 SRV 槽识别此后缀。计算侧需要覆盖已有显式绑定与继承游戏槽、普通空源与字面量 null、嵌套命令及后续派发。纹理资源池、录制期 RWTexture 的命名复制、增强屏障、跨队列状态和游戏实机验证仍待完成。按既有七域评分，整体估计仍约 55%。
+
+## 2026-12-01 交接 · 第 79 轮
+
+基线 `e31d05b`。DX11 在目标为自定义资源、没有显式指定方式时选择完整复制。本轮把该规则接到 DX12 已有的纹理复制路径。绘制覆盖中的 `ResourceB = ps-t3`、`ResourceB = ResourceA` 和显式 `copy` 都能保存独立像素。对文件纹理和从图形槽取得的纹理，`ref ResourceA` 保留赋值当时的资源与 SRV，允许源名称稍后改绑或清空。普通空源遇到 `unless_null` 时保留目标，显式 `null` 清空目标。[DX11 默认复制规则](../src/DirectX11/CommandList.cpp#L9654) · [用户示例](../usage/dx12/resources.md#保存纹理副本)
+
+独立 Present 在执行像素纹理槽赋值时取得视图。此后的清空或改绑只影响后续赋值，已录制的叠加绘制持有纹理到队列 fence 完成。原生 WARP 通过交换链 Present 的 pre/post 各画两次，读取实际像素和 alpha，区分黑色文件纹理与空槽，并验证可选赋值保留当前槽。仅有图形复制的配置还验证了先从 VS 槽取引用、再通过名称复制，无需独立计算着色器触发状态记录。[Present 实现](../src/DirectX12/ModRuntime/DX12PresentCommandLists.cpp) · [WARP 回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+打包代理在第 78 轮 DLL 上新增的五项采样全部为 0。本轮实测为 `(207, 207, 239, 0, 0)`，前两项是修改前的副本，第三项引用看到修改后的像素，末两项为空。文件纹理用例读回 `(128, 55, 0, 0)`，包含线性图和 sRGB 图、空资源上的可选赋值、未声明的可选源和显式清空。两项用例都逐字节核对了随后原游戏派发的 48 字节。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+完整 DX12 CTest 通过 20/20。DX11 首轮出现一项超时和一项 MCP 多目标响应读取失败。编译和其他测试结束后，保持相同配置单独运行全部 17 项并通过。打包 TIMING 代理通过 MCP 全流程、Hunting HUD 和跨进程 ShaderRegex 缓存，VitePress 构建通过。三个发布目录 DLL 的 SHA-256 与实际构建产物一致，`d3d12.dll` 为 `0ABB78F1FBA7D2021435328E37C90E72D9D1444FCD10DAD5244FCF43E6855A78`。本地记录见 `build/r79-{baseline,audit-build,ctest,package,proxy,hud,regex,dx11,dx11-isolated,docs}.log`。
+
+下一轮优先核对计算槽的赋值顺序。独立 CS 和原游戏派发替换使用的 `DX12ComputeResourceRef` 缓存名称，应通过“先绑定纹理、再改写名称、最后派发”的 GPU 回读确定各自所见的视图。录制期 RWTexture 的命名复制、纹理资源池、增强屏障与跨队列状态、原游戏绘制与显式绘制的顺序仍在差距清单内。七个功能域按既有标准为 16/28 分，整体估计约完成 55%，目标游戏与硬件显卡复测待进行。
+
+## 2026-12-01 交接 · 第 78 轮
+
+基线 `a5aa5cc`。图形命令列表中的 `ResourceB = copy ps-tN` 和 `copy vs-tN` 按 DX11 普通纹理复制规则取得整个资源，建立独立存储和全范围 SRV。像素格式取自当前视图，分量映射重置为默认值。显式 `ref` 继续保留原视图的范围和映射。原游戏槽、命令链中已改绑的槽及已被 Mod 文件替换的描述符，共用现有槽解析；空槽支持 `unless_null`。[DX11 复制执行](../src/DirectX11/CommandList.cpp) · [DX12 纹理复制](../src/DirectX12/ModRuntime/DX12GraphicsTextureCopy.cpp) · [使用示例](../usage/dx12/resources.md#保存纹理副本)
+
+游戏纹理由当前直接命令列表上已知的传统屏障状态决定能否复制。复制先检查全部 mip、数组层及格式平面，只转换需要的子资源，复制后恢复。已录制列表持有源和目标分配，可在名称被覆盖或 F10 后提交和重放。Mod 文件和副本的稳定读取状态同时允许 SRV 和复制源访问。仅有图形复制时也需要记录绑定和纹理屏障，无需配置自定义 CS。活动原生 render pass、未知状态及未完成的分离屏障会跳过本次复制。增强屏障及跨队列状态推导仍待实现。
+
+打包代理基线在游戏纹理坐标 (3,0) 上执行显式复制后，独立 CS 读到 0，预期为 207。本轮在同一游戏绘制上同时执行 `copy` 和 `ref`，下一帧先把该像素写成 239 再派发。GPU 回读依次为 207 和 239，随后原游戏派发的 48 字节也与预期一致。用实际复制过的描述符绑定线性和 sRGB 文件纹理时，副本分别读到 128 和 55。[集成测试](../scripts/test-dx12-mcp.py)
+
+原生 WARP 测试从三层 mip、三个数组切片的游戏纹理取一个带通道重映射的局部 SRV。复制后游戏改写全部子资源，再用独立 CS 分别采样副本和引用。副本从完整范围和默认映射读出 `0x05040201`，引用从原视图读出 `0x4e4d4b4a`。同一命令列表在 F10 后再次提交，副本仍读出原值。用例还检查活动原生 render pass 中保持旧目标、同一资源存在多种原始状态、源视图外存在未完成的分离屏障、仅配置图形复制时的 VS 入口，以及从已改绑的 VS 槽再次复制。[WARP 回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+完整 DX12 CTest 通过 20/20，DX11 CTest 通过 17/17。打包 TIMING 代理通过 MCP 全流程、Hunting HUD 和跨进程 ShaderRegex 缓存，VitePress 构建通过。三个打包 DLL 的 SHA-256 与实际构建产物相同，`d3d12.dll` 为 `59A27CF18064148CCA5266812083E68116C6614B42439EE70C25CB952E0B260C`。复现和验证日志见 `build/r78-{baseline,texture,final-texture,verified-audit,final-package,final-proxy,final-hud,final-regex,ctest,dx11,docs}.log`。本轮未修改 DX11 源码。
+
+下一轮继续核对 DX11 命名纹理间的 `ResourceB = copy ResourceA`、默认复制语法和清空命名资源的行为。DX11 在目标为自定义资源且未指定方式时默认执行完整复制，应覆盖 `ResourceB = ps-t3`。涉及物理顺序的显式绘制、增强屏障和跨队列同步仍需独立验证。当前每次成功复制都会分配独立资源，尚未实现 DX11 的纹理复制资源池。七个功能域等权估计仍约完成 55%，目标游戏及硬件复测待进行。
+
+## 2026-12-01 交接 · 第 77 轮
+
+基线 `ec606ae`。对照 DX11 `ResourceCopyOperation::RunWithBinding` 对 `EMPTY` 的处理，以及普通源为空时对 `UNLESS_NULL` 的判断，DX12 的 PS/VS 纹理描述符表现在支持显式解绑。常规路径从游戏视图取得类型，缺少描述符跟踪时可从当前着色器声明取得类型。绘制镜像和直接绘制共用按设备、维度、格式及结构步长缓存的空 SRV。缓存随配置重载清理，已录制的绘制保留自己的描述符。创建空描述符复用独立计算路径的视图布局。[DX11 复制执行](../src/DirectX11/CommandList.cpp) · [DX12 空视图](../src/DirectX12/ModRuntime/DX12NullGraphicsSrv.cpp)
+
+从显式空槽捕获可覆盖文件或旧引用，独立 CS 按消费槽的声明读取零。源是空命名资源时，`unless_null` 保留目标原值。显式 `null` 解绑后，可用先前保存的原图名称恢复。实机游戏复测待进行。根描述符形式的缓冲区 SRV 尚未接入这条解绑路径。七个功能域估计完成约 55%，剩余约 45%。[用户用法](../usage/dx12/resources.md#捕获当前纹理)
+
+原生 WARP 回归验证了三个入口。PS 在显式绘制中读到透明黑，随后的原游戏绘制读到最后绑定的线性绿色（G=128）。VS 从游戏创建的空 Texture2DArray 捕获到同一名称，F10 后重放已录制的命令列表，独立 CS 读到零。关闭描述符跟踪和镜像时，同一保留堆在 28 帧执行 224 次直接绘制，合计写入两个 Mod 描述符，所有目标和未命中对象的像素均符合预期。[原生回归](../src/DirectX12/tests/runtime_audit.cpp) · [直接绘制回归](../src/DirectX12/tests/sparse_draw_scene.inc)
+
+打包代理按纹理 Hash 命中顶层覆盖。基线 DLL 的七个采样值为 `(255,128,55,255,55,255,255)`。本轮的显式空槽和带 `unless_null` 的显式空槽均得到 `(255,128,55,0,55,255,0)`，用保存的游戏视图恢复时得到 `(255,128,55,255,255,255,255)`，三种情况下原游戏派发的 48 字节均与期望相同。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+完整 DX12 CTest 通过 20/20，DX11 CTest 通过 17/17。打包 TIMING DLL 通过 MCP 全流程、Hunting HUD 和跨进程 ShaderRegex 缓存测试，VitePress 构建通过。三个打包 DLL 的 SHA-256 均与构建产物一致，`d3d12.dll` 为 `1A03AC14797BFBA0081923F73531CF1B9FFF1629F2E364E4996D437522BF4767`。日志位于 `build/r77-{baseline,final-build,verified-package,ctest,dx11,proxy,hud,regex,docs}.log`。本轮未修改 DX11 源码。
+
+后续优先处理 `ResourceB = copy ps-tN` 的纹理内容快照，区分引用和独立副本。应覆盖复制后游戏改写源资源、子资源屏障恢复及命令列表重放。原游戏绘制与 Mod 显式绘制的前后顺序、增强屏障和跨队列状态也仍待对齐。
+
+## 2026-12-01 交接 · 第 76 轮
+
+基线 `12a0404`。`[TextureOverride]` 顶层和分支内的 `ps-tN`、`vs-tN` 现共用命名命令列表的解析、资源解析及执行路径。已移除按槽折叠的两份配置表和对应的编译计划。可编译的命令仍按序写入计划，包含捕获或动态控制流的列表由运行时逐条执行。每次显式绘制保留当时的视图，未跳过的游戏绘制使用最终绑定。旧的 `this` 描述符写入时替换及 IB、VB 的加载期判断继续独立工作。[执行器](../src/DirectX12/ModRuntime/DX12CommandListExecutor.h) · [绘制回放](../src/DirectX12/Hooks/DX12IaReplacement.h)
+
+打包 TIMING 代理通过真实 ShaderOverride 的 `checktextureoverride = ps-t3` 进入纹理覆盖，按游戏上传的纹理 Hash `c1d31cff` 命中。下一帧的独立 CS 依次采样改绑前、嵌套列表内、第二次改绑后和恢复后的四个视图。第 75 轮 DLL 全部读出 255，本轮读出 `(255, 128, 55, 255)`。用保存的原图名称恢复和按现有 DX12 规则清除改绑，两组都逐字节核对了随后游戏派发的 48 字节。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+原生 WARP 用例注入已知纹理 Hash，以生产绘制准备和回放入口执行 INI，绘制回调把四次调用定位到不同像素。三次显式绘制得到游戏红色、sRGB 绿色（G=55）、游戏红色，原游戏绘制得到最后绑定的线性绿色（G=128）。另在 PS 和 VS 分别声明 t3 的根签名上，从绘制前阶段进入顶层 VS 改绑，嵌套捕获在重载后重放读到 `0x0d0c0b0a`。两项独立回归均通过 D3D12 调试层检查。用例核对每次绘制所见的视图，重叠像素的绘制先后另行验证。[原生回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+完整 DX12 CTest 通过 20/20，DX11 CTest 通过 17/17。打包代理 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存和 VitePress 构建通过。三个打包 DLL 的 SHA-256 均与构建产物一致，`d3d12.dll` 为 `AE0760211F8726FE8A954955E49769854E3050203FD90031B7E0DCB4C6648998`。两套构建首次并发链接时以退出码 `1073807364` 中止，分开链接后完成。日志见 `build/r76-{baseline,ordered,custom-compute,verified-build,verified-package,live-final,hud,regex,ctest,dx11,docs}.log`。DX11 源码无修改。
+
+下一轮优先对齐显式空槽。DX11 的 `ResourceCopyOperation::RunWithBinding` 遇到 `EMPTY` 时发布空视图，现有 DX12 的 `ps-tN = null` 会撤销本次槽替换，重新露出游戏绑定。恢复原图应使用跨后端写法，先把原槽保存到命名资源，再显式绑定回去。还需验证空槽捕获覆盖旧名称、`unless_null`、占位空 SRV 的维度、图形与独立 CS 的读取结果及游戏绑定恢复。其后的资源工作包括 `ResourceB = copy ps-tN` 的内容快照。当前 DX12 回放会先提交原游戏绘制，再提交显式绘制，仍需对齐 DX11 的绘制前后阶段。增强屏障、跨队列状态及硬件游戏复测尚待进行。七个功能域约完成 55%，剩余约 45%。[DX11 复制执行](../src/DirectX11/CommandList.cpp) · [用法](../usage/dx12/resources.md#捕获当前纹理)
+
+## 2026-12-01 交接 · 第 75 轮
+
+基线 `39edb71`。绘制命令链中的 `ResourceB = ref ps-tN` 和 `ref vs-tN` 读取该位置已生效的纹理赋值。后续改写源名称、嵌套调用、覆盖目标别名都保留先前选定的资源与 SRV。清除本次槽替换后，从游戏当前的描述符表读取原视图。普通图形槽、静态描述符替换及直接绘制使用同一种不可变视图，包含实际资源、CPU 描述符堆、完整视图描述和游戏分配代际。文件与命名捕获在驻留表加锁时取得引用。独立派发继续复用上一轮的子资源状态转换。[命令执行](../src/DirectX12/ModRuntime/DX12CommandListExecutor.h) · [资源用法](../usage/dx12/resources.md#捕获当前纹理)
+
+带捕获副作用的命令每次执行。命令内合成的槽匹配结果只用于本次求值，供物理绘制使用的镜像表按视图身份复用。命令分配器保留已录制绘制引用的实际纹理。DX11 源码无修改。
+
+原生 WARP 回归在相同的寄存器编号上分别绑定 PS 与 VS 视图。嵌套命令改写源名称、再尝试缺失的可选赋值后，独立 CS 仍从 VS 捕获结果读到 `0x0d0c0b0a`。清除替换后读到游戏槽的 `0x04030201`，再重放旧列表恢复前一个值。直接绘制回归关闭描述符跟踪，从嵌套列表捕获顶点调色板再改绑到原槽。每帧 3,000 个物体的完整场景录得 280 次直接调用、1 次 Mod 描述符写入，GPU 顶点采样的 120 字节全部匹配。计算命令、顺序图形槽、计算蒙皮和直接绘制四项独立运行均通过 D3D12 调试层检查，DX12 CTest 为 20/20。[原生回归](../src/DirectX12/tests/runtime_audit.cpp) · [直接绘制回归](../src/DirectX12/tests/sparse_draw_scene.inc)
+
+打包 TIMING DLL 的 MCP 回归由 ShaderOverride 进入命名命令列表。在绑定线性 DDS 后切换源别名，再从嵌套列表覆盖已有的目标别名，最后清除 PS 槽替换并保存游戏原图。下一次独立 CS 同时采样两个资源。基线 DLL 读出 `(0, 0)`，本轮读出 `(128, 255)`，随后的游戏派发与预期 48 字节逐字节一致。三个打包 DLL 的 SHA-256 与各自构建输出一致，`d3d12.dll` 为 `BF67424F1EAB49EE9A509153C88FFC08BA45CF581964C21F9727B683FC52640B`。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+DX11 完整 CTest 通过 17/17。打包代理 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存及 VitePress 构建均通过。验证日志在 `build/r75-baseline.log`、`build/r75-verified-*.log`、`build/r75-{live-final,hud,regex,dx11,docs-final}.log`。硬件 GPU 和目标游戏尚未复测。
+
+下一轮先处理 `[TextureOverride]` 顶层无条件 `ps-tN` / `vs-tN` 赋值与捕获的穿插顺序。解析器当前把这些赋值折叠到按槽索引的静态表，再由执行器在命令动作之后应用。需要同时验证赋值前后捕获、同槽多次改绑、嵌套调用和原游戏绘制。其后处理 `ResourceB = copy ps-tN` 的纹理内容快照，覆盖游戏改写源纹理、复制所需的子资源状态和已录制列表重放。增强屏障、跨队列初始状态和硬件游戏复测仍在差距清单内。七个功能域暂估完成约 55%，剩余约 45%。
+
+## 2026-12-01 交接 · 第 74 轮
+
+基线 `db9db1e`。图形槽的 `ref` 捕获现在从实际绑定的描述符槽取得纹理和视图。写入时已被 TextureOverride 替换的 SRV 沿用该物理视图的资源、CPU 描述符堆和格式，描述符复制与 F10 后继续使用原槽也遵循这一规则。普通游戏纹理仍按分配代际取得引用。现有的两级槽查询、静态替换视图、文件上传同步、命令列表保留机制以及 INI 解析均沿用原实现。[捕获实现](../src/DirectX12/ModRuntime/DX12LoadedResources.cpp) · [Mod 用法](../usage/dx12/resources.md#捕获当前纹理)
+
+替换来源也可以是另一个已捕获的游戏资源。写入静态描述符时保存该物理资源的分配代际，再次捕获时根据最终视图重新计算子资源范围。独立 CS 据此检查和恢复实际被读取的纹理状态。文件上传产生的纹理由上传队列同步，不依赖游戏原图在当前列表上的屏障。用于 Hunting 和 TextureOverride 匹配的逻辑资源标识仍取自游戏。
+
+WARP 原生回归为隔离样例提供了逻辑纹理的 Hash，随后由真实 INI、DDS 加载器、设备包装器和 GPU 执行。旧 sRGB 视图先复制到 CPU 堆，F10 换文件后再复制到可见堆并捕获。旧列表读出 `0x37373737`，直接写入的新线性视图读出 `0xa0a0a0a0`。另将原图替换为此前捕获的游戏纹理，验证未观察到源纹理状态时跳过，补齐源纹理状态后读出 `0x04030201`。删除 DDS、清除描述符、重载配置并清理延迟引用后，重放旧列表仍取得原值。[原生回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+打包 TIMING DLL 的 MCP 回归使用工作负载实际上传的渐变纹理，按原图 Hash `c1d31cff` 匹配。在图形 SRV 先后经过 `CopyDescriptors` 和 `CopyDescriptorsSimple` 后从 PS 捕获，由下一帧的独立 CS 读取。第 73 轮 DLL 在新增线性 DDS 用例读回原图 255。本轮分别读回线性 DDS 的 128、sRGB DDS 的 55，移除覆盖并重写描述符后回到原图的 255。三次均逐字节验证了随后游戏派发的 48 字节输出。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+最终 DX12 CTest 通过 20/20。独立计算、计算蒙皮均通过 D3D12 调试层检查。TIMING 包 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存和 VitePress 构建通过。三个打包 DLL 的 SHA-256 均与构建输出一致，`d3d12.dll` 为 `79EA1ED82C5EC328EF0B00AB9C610024735F2335F15CD93871BF38BC2A69D715`。日志见 `build/r74-{baseline,verified-build,verified-native-final,verified-preskin,verified-ctest,package,live-final,hud,regex,docs}.log`。
+
+DX11 源码无修改。完整 CTest 首跑时 `dx11_upstream_regression` 达到 60 秒上限。单独复跑整套，保持原超时与断言，17/17 通过，其中该项耗时 38.91 秒。两次结果分别见 `build/r74-dx11.log` 和 `build/r74-dx11-verified.log`。
+
+下一轮优先处理同一条绘制命令链内先执行 `ps-tN = ResourceA`，再执行 `ResourceB = ref ps-tN` 的顺序语义。该路径暂存待应用的绘制替换，与本轮验证的描述符写入时替换属于不同入口。应分别验证直接绘制、嵌套 CommandList、失效与恢复，再由独立 CS 读取 B。七个功能域整体仍估约完成 55%，剩余约 45%，硬件 GPU 与目标游戏复测待进行。
+
+## 2026-12-01 交接 · 第 73 轮
+
+基线 `5954132`。独立 CustomShader 可以用 `cs-tN = Resource名称` 读取先前从 `ps-tM` 或 `vs-tM` 保存的游戏纹理。图形捕获沿用现有命令解析和引用赋值入口，按分配代际取得活动资源，保留 SRV 的格式、分量映射、mip、数组切片和采样数。重新捕获成功后替换该名称的引用，已录制的派发继续持有原资源及描述符。DX11 后端无修改。[Mod 用法](../usage/dx12/resources.md#捕获当前纹理) · [计算绑定](../src/DirectX12/ModRuntime/DX12CustomCompute.cpp)
+
+当前命令列表按资源分配代际和子资源记录传统屏障。派发前检查整个视图，只转换需要切换的子资源，派发后恢复各自的原状态。多个槽引用同一子资源时共用一对屏障。缺少任何子资源状态、处于 COMMON 或未结束的 split、或队列不支持所需转换时跳过本次派发。Reset、配置代际变化、别名屏障和增强屏障使先前记录失效。只有同时配置图形捕获和独立 CS 时才启用纹理状态记录。[状态记录](../src/DirectX12/Core/CommandState/DX12CommandListRuntime.cpp) · [视图范围与屏障](../src/DirectX12/ModRuntime/DX12CapturedTexture.cpp)
+
+WARP 在三层 mip、三个数组切片的纹理中选择四个子资源，分别从不同的游戏状态读取。两个 CS 槽引用同一视图。旧 DIRECT 列表读回 `0x0d0c0b0a`，更换颜色分量映射后录制的 COMPUTE 列表读回 `0x04030201`。F10 和延迟回收后，首次提交和旧列表重放均保留录制时的视图。另覆盖未观察到转换、未完成的 split，以及第二个列表只确认了四个子资源中的三个。打包代理通过 PS 哈希覆盖从游戏 `t3` 捕获默认 SRV，在下一帧用独立 CS 的 `t8` 读取像素值 207，并逐字节核对游戏后续派发的原输出。[原生回归](../src/DirectX12/tests/runtime_audit.cpp) · [打包代理回归](../scripts/test-dx12-mcp.py)
+
+最终构建的 DX12 CTest 通过 20/20，DX11 CTest 通过 17/17。独立 CS 和计算蒙皮均通过 D3D12 调试层检查。范围计算另用生产函数核对立方体数组剩余面与 mip、第二平面、默认多重采样数组、体纹理及越界拒绝。TIMING 包 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存回归和 VitePress 构建通过。三份打包 DLL 的 SHA-256 与构建输出逐一相同，`d3d12.dll` 为 `48B48646F6181664BC9CEB79D0E9FEBA25EBEA24404D627AE3A514A960BED4B6`。日志见 `build/r73-{verify-build,verify-package,native-final,preskin,ctest,dx11,live-final,hud,regex,docs}.log`。
+
+整体按七个功能域仍估约完成 55%，剩余约 45%。下一轮优先核对游戏 SRV 在描述符写入时已被 Mod 的 DDS 替换的情形。当前命名捕获读取跟踪器中的游戏逻辑资源，而物理槽可能已指向替换图。可用两个不同的像素值覆盖原图、替换图，以及描述符复制后的捕获。跨列表初始状态、增强屏障状态推导和目标游戏硬件验证也仍待处理。
+
+## 2026-12-01 交接 · 第 72 轮
+
+基线 `a91d8f9`。文件纹理支持资源段的 `color_space = sRGB` 和 `Linear`，未识别值进入重载告警并采用自动判断。DDS 默认取文件格式，两种显式模式复用 DX11 DirectXTK 的格式映射。WIC 使用两端共享的首帧元数据判断，处理 PNG 的 sRGB 和 gAMA，以及其他容器的 Windows 颜色空间属性。DX12 解码仍输出单层、直通 Alpha 的 RGBA8。[文件资源](../usage/dx12/resources.md) · [WIC 元数据](../3rdparty/DirectXTK/Src/WICColorSpace.h)
+
+`[System] force_detect_color_space` 使用早期配置布尔表达式，按 DX11 的顺序在输入设置前求值。启用后，DX12 从本次解码所用的同一份字节检查首个 IDAT 前的 sRGB 标记。DX11 仍按文件偏移读取，两端共用块边界、长度和渲染意图检查，以及加载线程的 COM 初始化与释放逻辑。[PNG 块检查](../src/common/PngSrgbChunk.h) · [COM 生命周期](../src/common/ComScope.h)
+
+文件上传在同一配置代际中选定格式并创建纹理和 SRV。绘制和按哈希替换保留该格式，同时使用兼容的游戏 mip 和切片范围。游戏 CS 的纹理 SRV 可以绑定同格式族的线性或 sRGB 视图，UAV 和缓冲区沿用原有格式检查。[绘制视图](../src/DirectX12/ModRuntime/DX12DrawTextureSrvViewUtils.h) · [计算绑定](../src/DirectX12/ModRuntime/DX12CustomCompute.cpp)
+
+原生 WARP 在图形绘制中从线性游戏槽读取 sRGB 文件的中灰，8 位颜色目标回读 55。独立 CS 先录制线性红，再录制 sRGB 绿。删除 DDS、清空配置并经过回收期后，按旧、新、旧顺序提交，回读 `0x80000080`、`0x80003700`、`0x80000080`。三个结果的 Alpha 都是 128。按哈希创建的静态数组视图也核对了物理资源与描述符的 sRGB 格式。DX12 CTest 20/20，独立 CS 和计算蒙皮均通过 D3D12 调试层检查。[原生回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+TIMING 包经真实 INI、着色器及 UAV 回读覆盖线性与 sRGB DDS、BGRA、BC1、无 sRGB 配对的整数格式、BMP、两种 EXIF ColorSpace 的 JPEG，以及带 sRGB、带两种 gAMA 或无标记的 PNG。开启和关闭 PNG 扫描时分别验证资源覆盖、无效枚举回退和 Alpha。游戏 CS 从同一张 DDS 读出不同的分支结果。首次 MCP 全流程曾在查询捕获状态时超时，记录时上传围栏已完成，设备未报告移除。随后两次完整运行通过。首次超时根因尚未确认。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+DX11 完整 CTest 最终 17/17，耗时 81.96 秒，包含 PNG 块边界、颜色配置、WIC 加载和 COM 生命周期回归。此前总回归和 overlay 子进程曾达到等待上限；复跑使用原有超时和断言。DX11 上游新增 0 项。VitePress、TIMING 包 Hunting HUD 和跨进程 ShaderRegex 缓存回归通过。三个打包 DLL 的 SHA-256 均与构建输出一致，`d3d12.dll` 为 `A81E0F54C089EB27456B074ABD3DFF2C1DBA22FD5359A9C8259C7583BCC9FF97`。构建使用 `scripts/build-cmake.ps1 -Configuration Release -Platform x64 -ReleaseTiming -ReleasePackage`。日志位于 `build/r72-{final-build,final-package,native,preskin,ctest,dx11-verified,final-live,hud,regex,docs,upstream}.log`，首次 MCP 超时日志为 `build/r72-live.log`。
+
+整体沿用七个功能域的估算，约完成 55%，剩余约 45%。下一轮优先处理独立 CS 读取命名捕获的游戏纹理。现有文件输入由加载器控制上传与状态，捕获输入另需核对游戏视图子资源、派发时的可读状态、状态恢复和重录前的所有权。硬件 GPU 与目标游戏的显示效果和重载验证仍待进行。
+
+## 2026-12-01 交接 · 第 71 轮
+
+基线 `25deff1`。独立 CustomShader 的 `cs-tN = Resource名称` 可以绑定 Mod 自带的 DDS，也可使用现有的 WIC 加载入口读取普通二维图像。通过反射核对寄存器的视图维度和返回数值类型。资源别名在命令赋值时解析，有界数组的寄存器可分别赋值。计算命令复用已有文件驻留、私有上传队列和提交前的 GPU 等待。CPU 描述符与资源在同一把锁下取得引用，录制分配器持有独立派发使用的堆和纹理。[计算绑定](../src/DirectX12/ModRuntime/DX12CustomCompute.cpp) · [Mod 用法](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+DDS 加载复用了本仓库 DX11 所用的 DirectXTK 文件头读取、旧格式映射、行距计算和类型转换。DX12 处理 D3D12 设备限制、视图和上传足迹，覆盖一维和二维纹理及数组、三维纹理、立方体和立方体数组。上传包含全部 mip，并按每一层的实际行距复制压缩块和深度切片。无效尺寸、残缺的立方体、越界的 mip 数、截断像素或设备不支持的单平面采样格式会拒绝加载。[DDS 布局](../src/DirectX12/ModRuntime/DX12DdsLayout.cpp)
+
+原生 WARP 先把旧 DDS 录入直接命令列表，再把同名的新 DDS 录入计算命令列表。删除文件、F10 清空配置并经过资源回收期后，依次提交旧、新、旧三次，GPU 分别读回红、绿、红。两次独立派发的输入和输出全部显式命名。原生独立 CS 与计算蒙皮回归均通过调试层检查。[跨重载原生回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+打包 DLL 经 INI 和 HLSL 同时绑定七种纹理视图，并用应用读回核对 Mod 和后续游戏派发的 96 字节。数组第二项、立方体的负 Z 面、第二个立方体的负 Y 面和体纹理深度切片均读取各自的值。覆盖旧式完整和缺面的立方体、BC1 的三个 mip、WIC BMP、同名文件重载、数值类型不匹配、维度不匹配、截断和缺失文件。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+DX12 CTest 20/20、DX11 CTest 17/17、VitePress 构建通过。TIMING 包通过启用调试层的 MCP 全流程、Hunting HUD 和跨进程 ShaderRegex 缓存回归。三个 DLL 的 SHA-256 与构建输出一致，`d3d12.dll` 为 `F0421EC76F289B4F2E8AADD3B8E0CBA1CF1B9B7D095A114C4D4FB45A0E766B13`。DX11 上游新增 0 项。验证日志在 `build/r71-{verified-build,verified-package,native,preskin,ctest,dx11,final-live,hud,regex,docs,upstream}.log`。
+
+下一轮处理文件资源的 `color_space`。DX11 对 DDS 和 WIC 分别处理强制 sRGB 与强制线性，WIC 的默认行为另外考虑文件元数据和配置。在 DX12 使用中灰像素验证 GPU 取样的线性值，同时核对文件资源重载和旧命令列表重放。命名游戏纹理捕获的通用状态转换、多平面文件视图、硬件 GPU 和目标游戏复测仍待处理。
+
+## 2026-12-01 交接 · 第 70 轮
+
+基线 `9f9afee`。DX11 的独立 CS 沿用游戏绑定的采样器，INI 的 `sampler =` 通过 `PSSetSamplers` 应用于像素阶段。DX12 复用现有的独立 CS 编译、绑定解析、命令列表状态恢复和提交前刷新机制，按独立 CS 的反射信息解析游戏空间 0 的 `sN`。静态与描述符表中的采样器可以出现在同一个有界数组中。游戏根签名没有声明普通槽时，使用 DX11 的默认线性过滤和 clamp 寻址。[DX11 命令实现](../src/DirectX11/CommandList.cpp) · [Mod 用法](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+采样器描述与游戏描述符的复制一同追踪，支持在开启 Mod 前创建的槽。代理在私有采样器堆中保留录制时的静态描述，对易变槽在提交前更新。关闭命令列表后才设置的易变槽仍可使用。提交时类型不兼容或描述缺失会令本次独立派发执行零次，游戏命令继续执行。私有堆随录制的分配器保活，允许 F10 后重新提交。[采样器实现](../src/DirectX12/ModRuntime/DX12ComputeSamplers.cpp) · [D3D12 描述符规则](https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html)
+
+原生 WARP 在关闭命令列表并重载配置后才首次写入易变采样器。同一条命令列表先执行独立 CS，再执行游戏 CS。把普通过滤器换为比较过滤器后，Mod 的输出保留上一次结果，游戏读到了刚更新的输入。换回普通过滤器，两个着色器均读到新值。测试使用 SM 5.1 动态索引的有界采样器数组。[原生回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+打包 TIMING DLL 在渐变纹理上读回四个红色通道值。静态 wrap、表中 clamp、默认线性过滤和游戏点过滤分别得到 255、15、247、239。在 Close 后将表中 clamp 换为边框取样，第二个值变为 64。测试同时覆盖静态及易变比较采样器、比较函数的两种结果、普通与比较类型不符、关闭抓帧时从应用直接回读连续两次派发的 96 字节。[代理回归](../scripts/test-dx12-mcp.py)
+
+DX12 CTest 20/20，DX11 CTest 17/17。独立 CS 和计算蒙皮的原生回归均通过调试层检查。TIMING 包通过 MCP 全流程、Hunting HUD 和跨进程 ShaderRegex 缓存回归。另用普通 Release 审计 DLL 运行 MCP 全流程时，采样用例通过，后续停滞监控用例读取日志失败。该构建的 `DX12_RELEASE_TIMING` 为 OFF。VitePress 构建通过，打包的三个 DLL 与构建输出的 SHA-256 均一致，TIMING `d3d12.dll` 为 `14B607A1B5309369983C3CDFCD9A24A988BA3A900F80FAB1BC35F45F9D3BA2EE`。验证日志在 `build/r70-*.log`。
+
+下一轮优先处理独立 CS 通过 `cs-tN = Resource名称` 直接读取 DDS 文件。当前独立 CS 的显式纹理绑定检查同次运行中写过的纹理，游戏 CS 的槽替换已有 DDS 驻留入口可复用。仍待验证的环境包括硬件 GPU、目标游戏，以及新设备接口的扩展采样器标志。按页首七个功能域等权粗估，整体约完成 55%，剩余约 45%。
+
+## 2026-12-01 交接 · 第 69 轮
+
+基线 `a5f4c2d`。独立 CustomShader 可从游戏计算描述符表继承带计数器的 UAV。`Append`、`Consume`、`IncrementCounter`、`DecrementCounter` 都访问游戏保存在 GPU 上的计数值。DX11 的 CustomShader 切换 CS 时保留游戏 UAV，重绑槽时传入保留计数的初始值。DX12 继续复用现有命令解析和资源绑定逻辑，后端按游戏描述符重建数据视图及计数器关联。[DX11 命令实现](../src/DirectX11/CommandList.cpp) · [Mod 用法](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- 描述符复制同时保留数据和计数器的分配代次。私有视图持有原生资源，沿用数据的起始元素、步长、元素数和计数器的字节偏移。多个 UAV 可使用同一缓冲区中不同的 4 字节计数值。使用同一计数地址的两个计数输出会触发冲突检查。普通 RW 声明继续只使用数据视图。
+- 静态计数器缺失时拒绝录制该派发。易变计数器可在 Close 后首次设置或更换，代理在每次提交时更新私有描述符。仅对这类派发使用间接命令计数，有效时执行一次，缺失或冲突时执行零次，其他游戏命令照常执行。已录制的命令在 F10 后仍可重放。[D3D12 计数器约束](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters)
+- 本仓库 DX11 创建命名缓冲区 UAV 时仍将 append/counter 创建标志列作待办。DX12 当前的命名 Mod 资源只提供数据 UAV，需要计数器的着色器应继承游戏描述符表中的槽。根 UAV 本身无法携带计数器。[D3D12 根描述符](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-descriptors-directly-in-the-root-signature)
+
+原生 WARP 在 F10 后重放同一命令列表七次，每次核对 52 字节的数据和计数值。有效时 Mod 消费到 30，追加 130，随后游戏追加 777，追加计数从 1 变为 3。更换计数器资源或选用同一分配内的另一偏移时，Mod 改为消费 20。易变槽缺失计数器或改指已被占用的计数位置时，只有游戏追加，计数变为 2。用例也覆盖计数器与数据位于同一分配、游戏通过显式递减读到 Mod 的递增结果，以及经暂存描述符复制后保留计数器分配代次。[原生 GPU 回归](../src/DirectX12/tests/inherited_compute_counters.inc)
+
+TIMING DLL 经 Mod 配置验证静态计数器追加和递减。易变槽在 Close 后只更换计数器偏移时，同样的追加值 `(69, 70)` 从第 24 字节移到第 16 字节。关闭实时抓帧后，应用直接核对 96 字节的 Mod 和游戏输出，分别验证了有效计数器和提交前移除计数器的情形。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+最终 DX12 CTest 20/20、DX11 CTest 17/17。DX11 首次与全量编译并行时，`dx11_upstream_regression` 超过 60 秒时限，全套按原时限重跑后通过。独立计算和蒙皮原生 WARP 回归均检查了调试层。TIMING 包通过 MCP 全流程、Hunting HUD 和跨进程 ShaderRegex 缓存回归，三个打包 DLL 的 SHA-256 均与构建输出一致，`d3d12.dll` 为 `A654518C7F851BE4504D00FCED436855FDDC68AABBD7D471B47D877DCDBB7B0D`。VitePress 构建通过，DX11 上游新增 0 项。详见 `build/r69-verified-{package,native,preskin,ctest,live,hud,regex}.log` 和 `build/r69-{hashes,dx11,final-dx11,docs,upstream}.log`。
+
+下一轮优先处理独立 CS 的采样器，核对游戏静态采样器与采样器描述符表，从 Mod 内实际取样验证寻址、过滤和切回游戏后的结果。无界数组及需要复制但无法确认状态的根缓冲区仍待处理。目标游戏和硬件 GPU 待实测。
+
+## 2026-12-01 交接 · 第 68 轮
+
+基线 `02770ab`。独立 CustomShader 在省略 `cs-uN` 时可以继承游戏的根 UAV。普通 `RWStructuredBuffer<T>` 和 `RWByteAddressBuffer` 从游戏设置的 GPU 地址开始读写，只公开到分配末尾的完整元素。有界着色器数组的各元素可以分别对应游戏的不同根参数。显式 Mod 资源与 `null` 继续优先。[用法](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- 根 SRV/UAV 共用原生分配查找、反射步长、元素范围计算以及 GPU 复制逻辑。起点能用表描述符表示时直接使用游戏资源。根 UAV 的起点无法直接表示时，每次执行都先从游戏资源复制完整元素，派发后把同一范围写回并恢复 UAV 状态。根地址、录制代次或必要的 UAV 转换记录缺失时跳过独立派发。
+- 冲突判定使用原始游戏分配。即使某个根 UAV 在临时缓冲区上执行，别的输出也不能写同一游戏缓冲区。易变输入在提交前改指该根输出时读零，根输出仍可写入。DX11 生产代码沿用原样。
+
+原生 WARP 在配置重载后连续提交同一命令列表六次，每次更换上传数据。两个 72 字节缓冲区分别从第 16、48 字节起绑定为 12 字节结构。独立 CS 看到 4、2 个完整元素，测试逐字核对原数据、写入值和前后相邻字。恢复的游戏 CS 通过原根地址读到第一个 Mod 写入并据此更新下一个元素。另覆盖未绑定、只剩 8 字节、缺少复制所需状态、两个根输出冲突、根输出与表输出冲突，以及提交前重新绑定易变输入。[原生 GPU 回归](../src/DirectX12/tests/inherited_compute_uavs.inc)
+
+TIMING DLL 经真实 Mod 配置继承 48 字节缓冲区内偏移 16 的根 UAV。原始缓冲区报告 32 个可见字节，12 字节结构报告元素数 2、步长 12。关闭抓帧后，应用直接读回两次派发的 96 字节，前半段在第 28 字节起得到 `(2, 12, 69)`，后半段得到游戏原输出。命名覆盖测试将 Mod 写出的 `(3, 5, 7, 11)` 交给后续游戏派发读取。还覆盖了显式清空、类型不匹配、根地址缺失、根与表指向同一缓冲区。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+DX12 CTest 20/20、DX11 CTest 17/17、独立计算和计算蒙皮的 WARP 调试层回归、TIMING 包 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存与 VitePress 构建通过。三个打包 DLL 与构建输出的 SHA-256 均一致，`d3d12.dll` 为 `98F7BF2BE70E41D3ACB047D2673175B7B09A4F46B2F4372B6F53356546F894A5`。DX11 上游新增 0 项。详见 `build/r68-{package,hashes,native,preskin,ctest,dx11,docs,upstream}.log` 和 `build/r68-final-{live,hud,regex}.log`。
+
+下一轮优先接独立 CS 继承游戏描述符表中的 UAV 计数器，检查数据和计数器的实际资源、偏移、提交时变更以及派发后的计数。采样器、无界数组和未知状态下需要改起点的根缓冲区仍待处理。目标游戏和硬件 GPU 待实测。
+
+## 2026-12-01 交接 · 第 67 轮
+
+基线 `06bf2bb`。独立 CustomShader 现在沿用游戏计算描述符表里省略赋值的 `uN`，与 DX11 切换 CS 时保留已绑定 UAV 的用法一致。继续使用现有命令解析、显式资源解析、根签名映射和命令列表恢复。DX12 按反射匹配普通类型化、结构化、原始缓冲区及纹理输出，静态视图保留录制时的原生资源，易变输出按每次提交时的游戏槽赋值。[用法](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- 地址复用检查和描述符复制使用原生资源代次。普通 RW 声明只访问数据，私有视图保留数据资源的完整视图范围。带计数器的游戏视图供普通 RW 声明使用时，游戏计数器留在原视图中。需要 Append、Consume 或显式增减计数器的着色器尚待实现。[D3D12 UAV 计数器](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters)
+- 独立派发前后添加 UAV 屏障。静态目标使用指向该资源的屏障，可能在提交时更换的目标使用全局 UAV 屏障。录制时检查已绑定的读写资源冲突，提交时先刷新易变输入，再检查每个输出，即使输出描述符本身没有变化也会重新核对。[D3D12 资源屏障](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12)
+- 显式 `cs-uN = null` 会丢弃该槽的写入，其他着色器操作仍执行。旧版把显式清空当作缺失资源，导致整次独立派发失败。配置要控制整次派发时可以用 `if` 条件包住 `dispatch`。
+
+原生 WARP 使用 SM5.1 的两个 UAV 数组元素、一个易变输入和二维数组纹理。关闭命令列表后触发配置重载，同一录制连续提交五次。第二个输出先写入 25，改指输入缓冲区时丢弃写入，只更换输入后即在原先冲突的位置写入 25，显式空视图和恢复有效槽也分别通过。首个输出始终为 15，恢复后的游戏 CS 从原槽读回 15 并写入 31，纹理切片 1 的 mip 1 为 35。录制时的重复写入和读写冲突均使独立派发失败。[原生 GPU 用例](../src/DirectX12/tests/inherited_compute_uavs.inc)
+
+TIMING 包经 Mod 配置触发独立派发，类型化 UAV 写出 `43, 44, 45`。关闭命令列表后重绑槽，写入位置随之从第 4 字节移到第 28 字节。关闭实时抓帧后，测试直接从应用读回 96 字节，同时核对独立派发写入新位置以及随后游戏派发的原始输出。原始缓冲区回报 16 字节，带游戏计数器的结构化视图经普通 RW 声明回报 2 个元素、步长 8。还核对了命名覆盖、显式空槽、两个输出冲突，以及清空其中一个槽后另一个仍能写入。[代理回归](../scripts/test-dx12-mcp.py)
+
+最终 DX12 CTest 20/20、DX11 CTest 17/17 通过。独立计算和计算蒙皮原生回归均启用 D3D12 调试层。TIMING 包通过 MCP 全流程、Hunting HUD 和跨进程 ShaderRegex 缓存回归。三个打包 DLL 的 SHA-256 均与构建输出一致，`d3d12.dll` 为 `A4AB733229ADD23E83DC3154B03D6B212130CF50A46CD4734D8B8AF2CF803964`。VitePress 构建通过，DX11 上游检查新增 0 项。验证日志见 `build/r67-final-{package,native,preskin,ctest}.log` 和 `build/r67-{live,hud,regex,dx11,hashes,docs,upstream}.log`。
+
+下一轮接游戏根 UAV 的原生地址、非零偏移、写入范围和后续游戏访问。有冲突的纹理暂按整个资源判断。计数器着色器、采样器和无界着色器数组仍待推进。目标游戏和硬件 GPU 待实测。
+
+## 2026-12-01 交接 · 第 66 轮
+
+基线 `2ee3d82`。本仓库 DX11 的 `RunCustomShaderCommand::run` 切换 CS 时，省略的资源槽沿用调用方绑定。DX12 的独立 CustomShader 现可从游戏计算根签名的 `tN` 继承结构化或原始缓冲区，沿用已有命令解析、显式资源优先级和派发后的游戏状态恢复。[用法](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出) · [D3D12 根描述符适用类型](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-descriptors-directly-in-the-root-signature)
+
+- 按录制位置和配置代次读取游戏最后绑定的地址，并持有对应的原生分配。私有 SRV 从该地址起，只公开到缓冲区末尾的完整元素。有界数组逐项组成描述符表。纹理和需要类型转换的 `Buffer<T>` 无法从根 SRV 继承。
+- 起点能用 `FirstElement` 表达时直接使用源资源。否则复用 GPU 缓冲区复制及状态恢复逻辑，上传堆可直接复制，默认堆须有本次录制中观察到的可读状态。源数据在每次重放时读取。若缺少地址、无法取得分配、与输出 UAV 冲突或无法恢复必要的复制状态，独立派发跳过。
+- 总体进度按页首 7 个功能域等权估算，当前约完成 55%，剩余约 45%，估算范围为完成 50%–60%。粗估采用 0–4 档。0 表示尚未接入，1 表示基础入口可用，2 表示主要路径可用且仍缺成组功能，3 表示多数路径已覆盖，4 表示对照项已验收。按表中顺序分别给 3、3、2、3、1、2、2，共 16/28 分，约 57%，按 5 个百分点取整为 55%。各档为工程判断，工作量会随资源生命周期和状态验证而变化。该数值用于安排开发顺序，目标游戏和硬件验证另行记录。
+
+原生 WARP 的 SM5.1 用例把同一有界数组的两个元素分别接到游戏根地址。一个从 768 字节缓冲区的第 16 字节开始读取 12 字节结构，可见 62 个完整元素。另一个从缓冲区起点读取。独立 CS 还从第 32 字节读取原始缓冲区。F10 后重放读回 `(137,157,177,201)`。修改上传缓冲区后，同一录制读回 `(140,160,180,207)`，其后游戏派发读回 `(1,2,3,7)`。用例另检查缺少根地址、与输出冲突、默认堆复制状态未知、末尾只剩 6 字节。[原生 GPU 回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+TIMING 包的 WARP 代理回归分别让 `ByteAddressBuffer` 和 `StructuredBuffer<uint>` 继承同一根地址、显式赋值或显式清空，每组逐字节核对 48 字节输出。48 字节默认堆缓冲区从第 16 字节起继承为 `uint3` 时，回读的元素数为 2、步长为 12。另在关闭实时抓帧后经过至少三次 Present，核对普通游戏派发成功执行这段独立 CS。`Buffer<uint>` 和缺失根地址的失败用例均保持输出全零。[代理回归](../scripts/test-dx12-mcp.py)
+
+最终构建通过 DX12 CTest 20/20 和 DX11 CTest 17/17。独立计算和计算蒙皮原生用例均检查了 D3D12 调试层。TIMING 包通过 MCP 全流程、Hunting HUD 和跨进程 ShaderRegex 缓存回归，三个 DLL 的 SHA-256 均与构建输出一致，`d3d12.dll` 为 `7100A07E7ED14EE1D71DED175AF74C82478A2DD2040A9E640837F6418F3FE013`。VitePress 构建通过。DX11 上游检查新增 0 项。详见 `build/r66-{final-package,hashes,native,preskin,ctest,dx11,live,hud,regex,docs,upstream}.log`。目标游戏和硬件 GPU 待实测。
+
+下一轮优先处理独立 CS 继承游戏 UAV，先覆盖有界表的缓冲区写入、显式覆盖、同一资源读写冲突与原调用恢复。根 UAV、采样器和无界数组仍待推进。
+
+## 2026-12-01 交接 · 第 65 轮
+
+基线 `07b9fcd`。独立计算着色器继承游戏 SRV 时可以读取静态 `TextureOverride` 在描述符写入时选定的 DDS。纹理匹配、Hunting 和历史查询继续使用原游戏资源，独立派发按真实替换视图检查格式、维度和 UAV 冲突。DDS 的默认颜色分量映射与 DX11 的资源加载行为一致。[用法](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- 已写出的视图及其副本各自保留实际 DDS。F10 后新写的描述符使用新配置，旧录制仍可读取先前的纹理。解码和上传在私有记录中完成，发布时核对配置代次和当前资源。相同物理视图共用一个 CPU 描述符，缓存键只读取对应视图类型的有效字段。
+- 游戏请求的切片必须存在于替换资源，mip 数量限制在实际范围内。二维数组使用自身的字段记录起始切片和层数。已过期的视图在最后一个活动描述符释放后回收，历史快照只保存诊断使用的逻辑字段。[D3D12 二维数组视图](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_tex2d_array_srv)
+- 普通游戏描述符和替换图都可能比加载它们的配置活得更久。早期实现曾在进程退出时向已析构的队列归还纹理，原生审计以 `0xC0000005` 结束。现有活动描述符各自持有物理视图，卸载后仍被引用的视图留到 Present 检查，在描述符跟踪锁外释放。崩溃栈见 `build/r65-stack.log`。
+- 打包时还复现了 Windows 批处理漏报负错误码。原脚本在链接失败后复制了另两个 DLL 并返回成功。修复后，隔离测试让 CMake 替身分别返回 `-1` 和 `1`，并在返回零时省略一个必需 DLL。三种失败均保留原包。提供齐全的三个文件后，脚本才成功复制。见 `build/r65-verified-package-guards.log`。
+
+原生 WARP 用例显式提供测试纹理哈希，经真实的描述符写入、两种复制 API、配置重载和旧加载记录回收，在同一条已关闭的命令列表上依次读取红、蓝、红、蓝，随后验证旧视图释放。替换图没有切片 1 时读回原游戏视图 `(119,121,123,129)`。TIMING 代理用例由真实上传的 16×8 游戏纹理产生哈希 `c1d31cff`，按根签名 1.1 的静态 SRV 读取两份 DDS，每次核对 48 字节。灰度 153 的每组为 `(233,236,239,242)`，灰度 204 的每组为 `(284,287,290,293)`。原生用例验证易变槽的重放，代理用例验证静态槽录制和显式清空。
+
+最终构建通过 DX12 CTest 20/20、DX11 CTest 17/17，原生独立计算及计算蒙皮通过 D3D12 调试层检查。TIMING 包通过 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存，VitePress 构建通过。DX11 上游 `9c6b40d5` 新增 0 项。三个打包 DLL 的 SHA-256 与构建输出逐个匹配，`d3d12.dll` 为 `243A7CA3D957CC92ED1FDEA04250B5B49BF71EFBA482119AA5F7F0D482F2127C`。日志见 `build/r65-release-{build,package,native,preskin,live,hud,regex,ctest,hashes}.log`、`build/r65-dx11.log`、`build/r65-docs.log` 和 `build/r65-upstream.log`。
+
+下一轮从独立 CS 的游戏根 SRV 接手，核对原始地址、非零偏移、结构化步长和原始字节缓冲区，继续处理游戏 UAV、采样器和无界数组。目标游戏与硬件 GPU 待实测。
+
+## 2026-12-01 交接 · 第 64 轮
+
+基线 `843e259`。独立计算 CustomShader 可以从游戏计算根签名的 `space0` 描述符表继承未显式赋值的 SRV。沿用 CBV 的根表定位、私有描述符页和提交时刷新路径。读取游戏 SRV 的 CPU 镜像，保留原视图的格式、元素窗口、分量映射、mip 和切片。有界数组的每个元素单独选择来源。[用法](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- DX11 的 `RunCustomShaderCommand::run` 通过 `CSSetShader` 切换计算着色器，游戏的资源槽继续有效。DX12 切换根签名后需要重新绑定，用现有命令解析和 CBV 根表定位实现同一行为。显式 `cs-tN = null` 现在会保留清空标记。`cs-uN = null` 仍清除输出，缺少必需输出时跳过派发。
+- 静态描述符保留录制时的资源。易变槽按提交检查版本，仅在视图变化时更新。资源地址和创建代次必须同时匹配，录制时的 SRV/UAV 别名会阻止派发，提交前才发生的冲突只令该槽读零。读取同一命名缓冲区的 CBV 和继承 SRV 可以共用临时可读状态。
+- TIMING 包通过真实代理入口派发。旧 DLL 的新增测试读回 48 字节全零。新版用例同时读取有偏移的类型化缓冲区、结构化缓冲区、原始字节缓冲区和默认二维纹理视图，得到 `(335,338,341,344)`，每组重复三次。另核对显式空槽、显式文件资源、提交前复制新视图、静态空描述符和错误类型的易变描述符。见 `build/r64-before.log` 和 `scripts/test-dx12-mcp.py`。
+- 原生 WARP 使用 SM5.1 结构化缓冲区数组，加上只读取 mip 1、切片 1 且交换红蓝分量的纹理视图。关闭命令列表后重载配置，先回读 `(137,157,177,201)`，换为空或与输出冲突的视图后均为 `(117,117,117,121)`，换为有效视图后为 `(119,121,123,129)`。四次重放中游戏着色器均读回 `(1,2,3,4)`。见 `src/DirectX12/tests/runtime_audit.cpp` 中的 `TestInheritedSrvArray`。
+
+DX12 CTest 20/20，原生独立计算与计算蒙皮均通过 D3D12 调试层检查。TIMING 包的 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存和 VitePress 构建通过。DX11 首次整组测试有一个代理子进程超时，完整重跑 17/17 通过，其中代理冒烟测试耗时 4.48 秒。DX11 上游 `9c6b40d5` 新增 0 项。三个 DLL 的打包文件与构建输出逐个匹配，`d3d12.dll` 的 SHA-256 为 `C2FFE1DA508CE6D7734A54B64A7C283AE62D91C557B7C32DC2E456826B55DF92`。证据在 `build/r64-native-final.log`、`build/r64-preskin.log`、`build/r64-ctest.log`、`build/r64-dx11.log`、`build/r64-dx11-repeat.log`、`build/r64-checked-*.log`、`build/r64-docs.log` 和 `build/r64-hashes.log`。
+
+写入时已被静态 DDS 替换的游戏 SRV 当前仍记录原游戏资源。独立派发无法据此持有实际 DDS，在这种槽上按静态跳过、易变读零处理。下一轮优先补上实际 DDS 资源跨描述符复制、F10 和命令列表重放的生命周期验证，再接游戏根 SRV。游戏 UAV、采样器、无界着色器数组、硬件 GPU 和目标游戏复测仍待推进。
+
+## 2026-12-01 交接 · 第 63 轮
+
+基线 `a037430`。独立计算 CustomShader 的未赋值 `bN` 现在也可以继承游戏计算根签名上的内联 32 位常量。复用普通游戏 CS 的逐字写入记录、着色器反射和已有的上传页分配器。每次独立派发将当时的值放入单独的 256 字节窗口，未声明的尾部补零。显式资源和 `null` 保持优先。[使用说明](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- 游戏可以乱序分批写入。独立 CS 根据着色器反射使用的变量按字验证，允许跳过未用变量和填充。反射只描述整项变量的使用情况，使用向量的一个分量时会保守检查该向量在游戏根参数范围内的所有字。普通游戏 CS 整槽替换仍要求能恢复整个根参数。[D3D12 内联根常量](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-constants-directly-in-the-root-signature)
+- 已知间接命令按签名更新发生变化的字，其余字继续有效。识别不了签名时等待游戏重写。命令列表重置、切换根签名和配置重载都会使旧写入失效。若配置在录制中途重载而游戏沿用根签名，继承内联常量前会等待该签名的所有计算内联参数重新写全，以保护只有游戏使用的槽。
+- 上轮 TIMING DLL 在新增的第一个继承用例中读回 48 字节全零。新版从游戏 `b3`、`b4` 取值，三组结果都是 `(104, 108, 116, 132)`。改用读取中段的着色器，结果变为 `(107, 114, 128, 231)`。仅去掉中段第 4 个字的写入后，前者继续执行，后者跳过派发。见 `build/r63-before.log`、`build/r63-checked-live.log`。
+- 原生 WARP 用例用两个内联槽给已编译的常量缓冲区数组供值。在同一命令列表上只改写一个分量，两次独立派发分别读回 `(21, 42, 63, 84)` 和 `(21, 42, 67, 84)`。在录制中途停用 Mod，改写只有游戏读取的另一个槽，再启用 Mod。重新确认该槽和两个输入后，原游戏管线读回 `(20, 31, 46, 53)`。关闭命令列表后重载并提交两次，逐次核对了四组回读。见 `build/r63-native.log`。
+- 回归期间发现，将重载检查应用到全部独立派发会拦住原有计算蒙皮用例。检查现位于继承内联常量的分支。使用显式 Mod 资源的旧用例及新增内联用例均通过 D3D12 调试层检查。
+
+DX12 CTest 20/20、DX11 CTest 17/17、TIMING 包的 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存和 VitePress 构建均通过。DX11 上游 `9c6b40d5` 新增 0 项。三个打包 DLL 的 SHA-256 与各自构建输出相同，`d3d12.dll` 为 `099367C87B5576B9C2A3D1D965406F39214CEB7B3AF7C1C066CEFC4511FEA281`。见 `build/r63-ctest.log`、`build/r63-dx11.log`、`build/r63-checked-hud.log`、`build/r63-checked-regex.log`、`build/r63-docs.log` 和 `build/r63-hashes.log`。
+
+下一轮从独立计算着色器继承游戏 SRV 入手，按实际根签名、描述符类型和窗口核对读取，并验证提交前合法更新的易变描述符、显式覆盖与 UAV 别名冲突。游戏 UAV 继承、根缓冲区的视图推导、硬件 GPU 和目标游戏复测仍待推进。
+
+## 2026-12-01 交接 · 第 62 轮
+
+基线 `9c8a5db`。独立计算 CustomShader 的未赋值 `bN` 可以从游戏计算根签名的同号根 CBV 取值。根地址没有长度，后端用着色器反射得到所需窗口，再根据游戏资源和根地址偏移限制可读范围。显式文件与 `null` 仍优先。游戏同时使用根 CBV 和描述符表、或只使用根参数时，走同一继承路径。[配置说明](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- 长度满足 256 字节对齐的窗口直接引用原 GPU 地址。短尾使用已有的 GPU 常量缓冲区复制路径，在执行时取值并补零。上传堆及已观察到完整读取状态的默认堆支持短尾复制。默认堆状态未知时跳过该独立派发，避免在录制中改变游戏资源的未知状态。
+- 命令签名记录受间接派发影响的根参数。执行后按签名清除对应绑定。遇到来源未知的命令签名，会等待游戏重新设置先前有效的根参数，再允许切换独立管线。[D3D12 间接命令](https://learn.microsoft.com/en-us/windows/win32/direct3d12/indirect-drawing)
+- 原生 WARP 用例用无游戏描述符堆的根签名读取两个常量槽。重载后首次提交，独立 CS 和恢复后的游戏 CS 分别读回 `(21, 42, 63, 84)`、`(11, 22, 33, 44)`。改写短源并重提同一录制后分别得到 `(28, 47, 66, 85)`、`(18, 27, 36, 45)`。独立计算和计算蒙皮均通过 D3D12 调试层检查。见 `build/r62-native.log`。
+- 对新工作负载运行上一轮 DLL，首次继承根 CBV 时 48 字节全零。新版 TIMING DLL 从偏移 2048 处读取游戏根 CBV，并与两个表槽混用，输出三组 `(192, 195, 198, 201)`。分别换成仅剩 6 字节的上传堆和默认堆后，提交前的更新及尾部补零得到 `(109, 115, 102, 102)`。还覆盖了显式文件、显式清空、间接命令清除与重新绑定。见 `build/r62-before.log`、`build/r62-live.log`。
+
+DX12 CTest 20/20、DX11 CTest 17/17、TIMING 包的 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存和 VitePress 构建均通过。DX11 上游 `9c6b40d5` 新增 0 项。三个打包 DLL 的 SHA-256 与构建输出逐一相同，`d3d12.dll` 为 `E43E7573BF9DE403447CCA92BB31D0F3F6B6BD71291D3D009415EF17320B8E02`。见 `build/r62-ctest.log`、`build/r62-dx11.log`、`build/r62-hud.log`、`build/r62-regex.log`、`build/r62-docs.log` 和 `build/r62-hashes.log`。
+
+下一轮从独立计算继承游戏内联根常量接手，覆盖分批写入、部分有效、重载和间接命令失效。游戏 SRV/UAV 继承、短尾默认堆的未知状态、目标游戏与硬件 GPU 验证仍待推进。
+
+## 2026-12-01 交接 · 第 61 轮
+
+基线 `97dae41`。对照 DX11 的 `RunCustomShaderCommand::run`，独立计算着色器未赋值的 `bN` 现在能继承当前游戏计算根签名中同一寄存器的描述符表 CBV。解析使用游戏实际绑定的堆、根表起点、范围偏移和寄存器空间，保留视图的 GPU 地址与长度。数组的每个元素独立选择来源，显式 Mod 资源和 `null` 优先。图形绘制命令列表和普通游戏计算覆盖共用该实现。[配置示例](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+1. 根签名 1.1 的静态描述符在录制时确定。1.0 或 1.1 的易变描述符在每次提交时核对，包括已经关闭并重载过配置的录制。每份含继承槽的私有表使用只追加的描述符页，分配器持有该页及派发对象到重置。成功重置或释放命令列表时移除提交记录。[D3D12 描述符更新时序](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1)
+2. 原生 WARP 测试使用非零堆起点、追加偏移和 SM 5.1 常量缓冲区数组。录制时两个游戏槽均为空，重载后才填写。首次提交读回 `(21, 42, 63, 84)`，清空第一个槽后再次提交读回 `(20, 40, 60, 80)`。录制时已与输出 UAV 冲突的输入使派发失败，提交前才改成冲突地址的槽读零。见 `build/r61-native.log`。
+3. 旧版 TIMING DLL 在首个继承用例读回 48 字节全零。新版 MCP 工作负载从游戏 1.1 表同时继承静态 `b2` 和易变 `b1`，初始输出的每组四个字为 `(111, 112, 113, 114)`。在 `Close` 后将另一个 256 字节视图复制到 `b1`，输出变为 `(160, 163, 166, 169)`，紧邻视图末尾的非零数据仍被边界检查挡住。用例还核对了游戏静态和易变空描述符、显式文件和显式清零的优先级。见 `build/r61-before.log`、`build/r61-live.log`。
+
+DX12 CTest 20/20、DX11 CTest 17/17、TIMING 包的 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存和 VitePress 构建均通过。DX11 上游 `9c6b40d5` 新增 0 项。三个打包 DLL 的 SHA-256 与构建输出相同，`d3d12.dll` 为 `93F337DB48C35C9735699DB22E7172F8F778762D13C8AA043CC5492F70F741F6`。日志位于 `build/r61-ctest.log`、`build/r61-dx11.log`、`build/r61-hud.log`、`build/r61-regex.log`、`build/r61-docs.log` 和 `build/r61-hashes.log`。
+
+下一轮接手游戏根 CBV 的继承。根地址没有描述符长度，需要核对资源范围、非零偏移、短缓冲区和与显式槽混用时的行为。随后处理内联根常量的完整写入、部分写入及失效。游戏 SRV/UAV 继承、间接派发的命令上下文、目标游戏和硬件 GPU 验证仍待推进。
+
+## 2026-12-01 交接 · 第 60 轮
+
+基线 `e9b1ffa`。独立计算 CustomShader 支持 `cs-cbN = ref Resource名称` 和 `cs-cbN = null`。HLSL 或编译后的着色器通过反射确定所需的常量槽，支持 `space0` 内的单槽及有界常量缓冲区数组。普通计算覆盖和绘制命令列表调用的独立元素共用这条绑定路径。配置沿用原有命令解析，缓冲区解析、256 字节对齐、短数据补零、GPU 状态转换和录制期资源保留均复用游戏 CS 已有的实现。[配置示例](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- 资源别名在槽位赋值时解析。改写别名后，已赋值的槽仍引用当时的目标。显式 `null` 读零，缺少反射要求的槽、找不到输入或对同一缓冲区同时请求常量读取与 UAV 写入时，独立派发失败。
+- 旧版 TIMING DLL 在第一个新增用例读回 48 字节全零。新版由独立 CS 读取 `b2` 和 `b5` 写入 Mod UAV，再由游戏 CS 把结果写入捕获目标。逐字节验证了文件首尾常量、赋值后改写别名、GPU 快照、6 字节短文件补零、显式清空和缺少绑定。嵌套着色器写入的 `37` 可在同一录制的后续独立派发中作为常量读回。见 `build/r60-baseline-mcp.log` 和 `build/r60-live.log`。
+- 原生 WARP 用例从绘制命令列表入口执行已编译的 SM 5.1 着色器，将文件和前次 GPU 派发的结果分别绑定到数组的 `b2`、`b3`。录制完成、提交前重载配置，回读结果仍为 `(10, 26, 39, 52)`。随后录制的原游戏 CS 也读回预期的 `(11, 22, 33, 44)`。独立计算和计算蒙皮用例均通过 D3D12 调试层检查。见 `build/r60-native.log`。
+
+DX12 CTest 20/20、DX11 CTest 17/17、TIMING 包的 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存和 VitePress 构建均通过。DX11 上游 `9c6b40d5` 新增 0 项。三个打包 DLL 的 SHA-256 与对应构建输出一致，`d3d12.dll` 为 `08E366011864A5D572912B311AE4A329FAA7C27C7D2AC6DD29E1F0A1FE983992`。见 `build/r60-ctest.log`、`build/r60-dx11.log`、`build/r60-live.log`、`build/r60-hud.log`、`build/r60-regex.log`、`build/r60-docs.log` 和 `build/r60-hashes.log`。
+
+下一轮处理独立计算 CustomShader 继承游戏实际绑定的常量缓冲区。优先核对有界描述符表中 CBV 的偏移、可见范围和空描述符，再逐类覆盖根 CBV 与内联常量。需验证显式 Mod 赋值和清零的优先级、游戏状态恢复，以及录制后重新写入游戏描述符的行为。无界表、游戏间接派发的命令上下文、硬件 GPU 与目标游戏验证仍待后续处理。
+
+## 2026-12-01 交接 · 第 59 轮
+
+基线 `e280b6b`。游戏计算着色器的 `cs-cbN` 内联根常量现可读取 GPU 缓冲区快照和已写入的 Mod UAV。配置沿用 DX11 命令解析与上一轮的槽位、别名和完整性检查。只要一次派发含有 GPU 来源的内联槽，代理就按根签名顺序准备这些常量块，在末尾写入本次实际派发的 X、Y、Z 组数，随后执行一条间接计算命令。文件常量仍可直接写入根槽，原有 SRV、UAV、CBV 绑定可以配合使用。[使用示例](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出) · [D3D12 间接命令布局](https://learn.microsoft.com/en-us/windows/win32/direct3d12/indirect-drawing)
+
+- 每个块只复制可见的源字节，声明范围内的其余字节补零。数据和组数使用互不重叠的区间。GPU 复制完成后，源缓冲区回到之前的状态，当前派发可以继续写这个 UAV。完成派发后恢复游戏根常量、根描述符和描述符表。
+- 同一份录制内复用参数缓冲，每次调用都在使用前填充，并在使用后转回复制目标状态。组数和补零字节写入只追加的上传页。原生根签名与需要 GPU 常量的根槽组合确定命令签名，配置重载清空缓存，已录制命令的引用由命令分配器持有。
+- 第 58 轮 TIMING DLL 在首个 GPU 快照替换用例中仍返回游戏原始的 48 字节。同一份工作负载已先验证原有文件替换、清零和不完整写入的回退，见 `build/r59-before.log`。
+
+WARP 原生用例在同一录制里让游戏 CS 先将 `11 + 37` 写进 Mod UAV，再从 GPU 快照显式派发、直接从 UAV 做游戏派发。两次读取的输出都是 `59`。当内联输入和 UAV 输出指向同一资源时，再次消费它读回 `70`。提交前重载同名资源并将 `37` 改为 `83`，第二组结果分别为 `105、105、116`。着色器在三维线程坐标 `(1,2,3)` 写出结果，测试使用 `(2,3,4)` 个组。删除覆盖后读回游戏原值 `11`。
+
+TIMING 包的 MCP 独立进程还核对了 GPU 与文件常量混用、两个 GPU 内联槽、6 字节输入跨 32 位字末尾补零、X/Y/Z 各自为零时跳过写入，以及上一帧写入的 Mod UAV。两次连续派发共回读 96 字节，第一份同时使用两个 GPU 内联槽和已清零的表 CBV，第二份使用原游戏绑定。
+
+最终 DX12 CTest 20/20、DX11 CTest 17/17、原生 WARP 派发、TIMING 包 MCP 全流程、Hunting HUD、ShaderRegex 跨进程缓存和 VitePress 构建通过。DX11 上游 `9c6b40d5` 新增 0 项。三个打包 DLL 均已逐个核对 SHA-256，`d3d12.dll` 为 `A24412213962C07D860449D29DF2A74A481999DD6DA948B4173420902C8AED8B`。记录见 `build/r59-final-native.log`、`build/r59-final-ctest.log`、`build/r59-dx11.log`、`build/r59-live.log`、`build/r59-hud.log`、`build/r59-regex.log`、`build/r59-docs.log` 和 `build/r59-hashes.log`。
+
+下一轮从独立 CustomShader 的常量缓冲区接手。现有反射只接入 SRV、UAV 和 IniParams，独立 CS 中的 `cs-cbN` 尚未进入描述符准备流程。应复用普通 CS 的常量缓冲区解析、补零和 GPU 状态转换，覆盖哈希命令与独立元素入口的派发、清零、嵌套和重载。游戏本身发起的间接调用的命令列表语义、硬件 GPU 和目标游戏验证仍待完成。
+
+## 2026-12-01 交接 · 第 58 轮
+
+基线 `c3f8a9d`。游戏 CS 使用内联根常量实现 HLSL 的 `bN` 时，普通计算覆盖可以用 `cs-cbN = ref Resource名称` 替换不可变上传数据，也可以用 `null` 清零。哈希段、计算正则和命名列表沿用第 57 轮接入的同一套命令解析与资源解析。1.0 和 1.1 两条根签名解析路径都保存声明的字数，按该长度截断或逐字节补零。不可变文件最多缓存根签名可容纳的 256 字节，按设备和配置代际复用。[使用示例](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- 游戏可以用单值或多值接口写入任意偏移。只有当前录制、当前根签名及当前配置下完整观察到该槽的写入，才替换并恢复原值。游戏执行间接命令后，等该槽再次写全才允许替换。单个命令的多个绑定一起准备，任一失败时，游戏按原绑定执行，显式额外派发跳过。[内联根常量的部分更新](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-constants-directly-in-the-root-signature) · [间接命令后的根参数](https://learn.microsoft.com/en-us/windows/win32/direct3d12/indirect-drawing)
+- 修复了根常量追踪中一个独立的有效性错误。命令列表重置或更换根签名时只清除槽位标志，首次部分写入现在同时清理上一轮的逐字标志。原生回归先写满四个字，关闭并重置列表，随后只写最后一个字，直接检查代理记录的值和四个有效标志。
+- 对照第 57 轮 DLL 与本轮工作负载，第一次 `cs-cb3` 文件替换仍返回游戏原来的 48 字节。最终工作负载在 `b3` 声明 12 个字，着色器读取首尾两个向量。中间故意留出填充字，可检验写入范围中间出现缺口时的回退。见 `build/r58-old-final-live.log`。
+
+WARP 调试层下，TIMING 包的独立进程核对了 6 字节文件的末字补零、长文件按根参数长度截断、F10 更换同名文件、清零后显式重放，以及直接游戏派发和额外派发的失败路径。工作负载实际执行修改首字的游戏间接命令，后续直接派发读取驱动重置后的值。同一命令列表内连续两次派发，首次同时替换表 CBV 和内联常量，第二次沿用游戏绑定，两次 UAV 输出各 48 字节都符合预期。
+
+DX12 CTest 20/20、DX11 CTest 17/17、原生计算蒙皮派发、TIMING 包 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存和 VitePress 均通过。DX11 上游 `9c6b40d5` 新增 0 项。包内三个 DLL 的 SHA-256 已与构建输出逐个核对，`d3d12.dll` 为 `9FC7F1624155478105925C5E5CEC1646D970E4E4B370FB6B450CD219678983C7`。记录见 `build/r58-ctest.log`、`build/r58-dx11.log`、`build/r58-native.log`、`build/r58-live.log`、`build/r58-hud.log`、`build/r58-regex.log`、`build/r58-docs.log` 及 `build/r58-hashes.log`。
+
+下一轮处理 GPU 生成的内联常量，覆盖 GPU 复制快照和已写 Mod UAV。准备间接派发时需要保留游戏的实际组数、同一调用内的其他绑定和派发后的游戏状态，并验证配置重载至 GPU 提交之间的资源寿命。独立 CustomShader 的自定义常量缓冲区、游戏间接派发命令列表、目标游戏与硬件 GPU 仍待验证或实现。
+
+## 2026-12-01 交接 · 第 57 轮
+
+基线 `1c3399d`。对照 DX11 `ResourceCopyTarget::SetResource` 的整缓冲区绑定和按区域绑定，普通游戏计算覆盖支持 `cs-cbN = Resource名称`、`ref` 和 `null`。哈希段、计算正则及其调用的命名列表沿用原有命令解析和阶段顺序。根 CBV 与有界描述符表 CBV 共用命名资源、命令列表快照和已写 Mod UAV 的解析，原来的 CBV 地址、表和相邻槽在每次原生派发后恢复。[使用示例](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- 根 CBV 和允许驱动移除越界检查的静态表项提供完整的 64 KiB 常量窗口。其他表项按源范围向上对齐到 256 字节。短文件的不可变补零缓冲按设备和配置缓存。对齐且范围足够的 GPU 缓冲区直接绑定，需要补齐的动态来源每次派发会分配暂存并记录 GPU 复制。同一资源同时作为 SRV 和 CBV 时合并读取状态。已经录制的命令持有各自需要的资源。[D3D12 常量限制](https://learn.microsoft.com/en-us/windows/win32/direct3d12/constants)
+- 根 CBV 清空时绑定全零缓冲区。有界且保留越界检查的表可以使用空 CBV。显式声明 `DATA_STATIC` 的槽只接收录制时已确定的常量，只有 GPU 执行后才有值的来源按现有失败路径回退。[根签名 1.1 约定](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1)
+- 上一轮 TIMING DLL 运行新工作负载时，第一项根 CBV 替换仍输出游戏原有的 48 字节。见 `build/r57-old-live.log`。根绑定偏移 256 字节，表内绑定偏移 512 字节。恢复测试在一次录制中连续派发两次，每次都把 UAV 复制到独立的回读位置，等待同一提交的 fence 后核对 96 字节。
+
+WARP 原生回归在 GPU 提交前两次重载同名资源，再清除 Mod 配置。着色器以游戏输入 `11` 分别加上 `37`、`83` 和原常量 `0`，提交后读回 `48、94、11`。TIMING 包的独立进程覆盖了 16 字节输入的补零、同一 GPU 快照在 SRV/CBV 两种读取状态下共用、64 KiB 根缓冲区、GPU 写出的 UAV 作为下一帧常量，以及静态表项访问原文件末尾之外的 `c32`。早期恢复测试试图从下一个绘制抓取 VB，返回 `no_binding`。最终用同一工作负载原生复制两次派发输出，直接观察到改绑与恢复。
+
+最终 DX12 CTest 20/20、DX11 CTest 17/17、原生 D3D12 调试层、TIMING 包 MCP 全流程、Hunting HUD、ShaderRegex 跨进程缓存与 VitePress 构建通过。DX11 上游 `9c6b40d5` 新增 0 项。已核对包内三个 DLL 与构建输出的 SHA-256，`d3d12.dll` 为 `71D75FE63354C5089ADDC17F27DA3C77521AF19127DC4ACA26EAB8B3FAC119D4`。记录见 `build/r57-checked-native.log`、`build/r57-checked-ctest.log`、`build/r57-dx11.log`、`build/r57-checked-live.log`、`build/r57-checked-hud.log`、`build/r57-checked-regex.log`、`build/r57-final-docs.log` 和 `build/r57-hashes.log`。
+
+下一轮从 HLSL 同样显示为 `bN` 的内联 32 位根常量接手，核对已有根参数长度、部分更新、派发后的逐项恢复和不具备 CPU 可读数据的情况。独立 CustomShader 的自定义常量缓冲区、无界表、间接派发、目标游戏和硬件 GPU 仍待覆盖。[D3D12 内联根常量](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-constants-directly-in-the-root-signature)
+
+## 2026-12-01 交接 · 第 56 轮
+
+基线 `12e1249`。普通游戏计算派发与 `dispatch`、`draw = from_caller` 共用逐槽绑定。pre 指定的 SRV/UAV 供后续命令和游戏调用使用，post 可以改绑后再派发。每次原生调用结束即恢复对应游戏状态。同一个调用中，外层游戏绑定和独立 CustomShader 绑定分别保存，继续共用资源解析、记录级缓冲区、GPU 状态转换和释放路径。[使用示例](../usage/dx12/shaders.md#替换游戏-cs-的输入和输出)
+
+- 有界表从可读描述符副本构建，保留原表的范围偏移及同一计算根签名的其他有效表。切换堆后重绑采样器表，并在结束时恢复图形和计算表。根 SRV/UAV 直接替换 GPU 地址，仅更改根槽时保留原堆。按原地址剩余字节数检查替换缓冲区容量。[D3D12 描述符堆规则](https://learn.microsoft.com/en-us/windows/win32/direct3d12/setting-descriptor-heaps) · [根描述符类型](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-descriptors-directly-in-the-root-signature)
+- 缓冲区支持结构化、定型和原始视图，普通 Texture2D 文件复用既有纹理加载器。有界表支持显式 null，根地址槽的 null 仍待处理。表复制与地址检查失败时，游戏调用沿原路径执行，额外派发跳过。描述符副本反映录制时的绑定，录制后至提交之间的易变描述符更新仍待覆盖。
+- 上一轮 TIMING DLL 在第一项根 SRV 改绑用例中仍输出游戏三角形的原始 48 字节。见 `build/r56-before.log`。
+
+WARP 原生回归使用游戏自己的计算着色器，在同一张表里依次替换输入和输出。游戏 UAV 与 Mod UAV 均读回 `77`，随后缺失资源的游戏派发和移除配置后的派发均读回原输入 `11`。测试在 GPU 提交前用 F10 清掉配置，另外在绑定后重定向资源别名，覆盖了已录制命令的资源生命周期。入口为 `dx12_runtime_audit.exe --preskin-dispatch`。
+
+跨帧回归还发现，只安装普通 CS 资源改绑时，实时抓取以外的帧可能没有记录游戏根槽。复现时一次性写入分支已执行，`$primed` 保存为 `1`，之后读回的 48 字节仍全零。见 `build/r56-pair-live.log`。配置加载现在检查实际可达的命令列表，遇到 CS 资源赋值就启用根绑定和描述符表跟踪，卸载配置时同步更新。
+
+修复后的 TIMING 包在无实时抓取时先将替换输入写入 Mod UAV，经过至少三次 Present 后，游戏 CS 通过根 SRV 读取同一缓冲区。此时开始抓取，游戏 UAV 的 48 字节由全零变为预期的三角形数据。另测了根缓冲区过短、同一派发同时使用根缓冲区和表内 Texture2D、白色和黑色 DDS 及显式 null，结果均符合各自的回读断言。入口为 `scripts/test-dx12-mcp.py`，传入 TIMING 包的 `d3d12.dll` 和 `dx12_mcp_live.exe`，加 `--debug-layer`。
+
+最终构建通过 DX12 CTest 20/20、DX11 CTest 17/17、WARP 原生调试层回归、TIMING 包 MCP 全流程、Hunting HUD、ShaderRegex 跨进程缓存和 VitePress 构建。DX11 上游 `9c6b40d5` 新增 0 项。包内三个 DLL 的 SHA-256 与构建输出一致，`d3d12.dll` 为 `CCBAD707334B708A7FC92648175129EDDE0F898777D61B3C36254619D21C92C9`。本地复查记录见 `build/r56-final-native.log`、`build/r56-final-ctest.log`、`build/r56-dx11.log`、`build/r56-final-live.log`、`build/r56-final-hud.log`、`build/r56-final-regex.log`、`build/r56-docs.log` 和 `build/r56-final-hashes.log`。
+
+下一轮从游戏 CS 常量缓冲区 `cs-cbN` 接手，分别验证描述符表 CBV 与根 CBV 的偏移、容量、256 字节对齐、局部替换以及派发结束后的恢复。无界表、录制后修改描述符、与计算蒙皮私有堆叠加、间接派发及目标游戏和硬件 GPU 仍待验证。
+
+## 2026-12-01 交接 · 第 55 轮
+
+基线 `7a87925`。普通 CS 哈希段、计算 ShaderRegex 及它们调用的命名列表可以运行带独立 CS 的 CustomShader。对照 DX11 `RunCustomShaderCommand::run`，一次调用在当前位置执行子段的 pre 和 post，随后恢复调用者管线。`draw = from_caller` 使用本次游戏的组数，`dispatch` 在命令位置求值。配置示例见[计算派发的前后命令](../usage/dx12/shaders.md#计算派发的前后命令)。
+
+- 复用既有命令列表执行器的资源绑定、别名、快照和独立计算管线，只有遇到需要这些能力的命令才创建执行器。调用者可读取 `compute_dispatch_succeeded`。独立参数块归当前 CustomShader 调用所有，子命名列表共享该块。计算程序缓存按配置代次核对来源，跟踪记录恢复后实际绑定的 PSO。
+- 旧 TIMING 包在新用例的首次有效自定义调用后，游戏 UAV 的 48 字节读回全零。该配置仅在自定义派发成功时放行游戏调用。复现见 `build/r55-before.log`。
+
+WARP 原生审计使用两个独立 UAV 读回同一次录制。Mod UAV 的 6 个整数依次为 `10、11、30、31、60、61`，对应外层 pre、外层 post 和嵌套 CS 的独立参数。游戏 UAV 在通行一次游戏派发、一次 post 调用者重放后增加 2。缺少自定义 UAV 返回失败，原始参数和后续游戏派发仍然可用。入口为 `dx12_runtime_audit.exe --preskin-dispatch`，D3D12 调试层检查通过。
+
+TIMING 包的独立 WARP 进程分别经哈希段和单独的计算正则组调用自定义 CS。可用的 Mod UAV 让游戏派发恢复预期的 48 字节，空绑定按脚本跳过并保持全零。安装显式 CS 文件后，同一调用返回该替换着色器的 `11、22、33、44`，连续三组均一致。
+
+最终 DX12 CTest 20/20、DX11 CTest 17/17、TIMING 代理完整 MCP 流程、Hunting HUD、ShaderRegex 跨进程缓存和 VitePress 构建均通过。首次 DX11 整套运行中 `dx11_proxy_smoke` 的第三个子进程超时，原样复跑整套通过，该项用时 4.32 秒。DX11 上游 `9c6b40d5` 本轮新增 0 项。包内三个 DLL 均与对应构建产物的 SHA-256 一致，`d3d12.dll` 为 `F375E3556B6ED1F17480CAE13CBAAC4143017B13B826EAD1AA49D34ACDF35AAF`。复查记录见 `build/r55-checked-native.log`、`build/r55-checked-ctest.log`、`build/r55-dx11-final.log`、`build/r55-checked-live.log`、`build/r55-checked-hud.log`、`build/r55-checked-regex.log`、`build/r55-docs-final.log` 和 `build/r55-checked-hashes.log`。
+
+下一轮从游戏 CS 上的逐条资源改绑接手。先处理普通计算覆盖中的 `cs-tN` 或 `cs-uN = Resource...`，核对原表、单槽替换、额外派发、post 恢复、空槽和 F10，再扩展常量缓冲及根描述符。仍待覆盖间接派发、继承游戏绑定的自定义 CS，以及目标游戏和硬件显卡。
+
+## 2026-12-01 交接 · 第 54 轮
+
+基线 `b9769a3`。对照 DX11 `CommandList.cpp` 的 `DrawCommand::run` 和 `eval_three_args`，普通 CS 哈希覆盖、命中的计算正则组及其命名列表现在能在命令所在位置发起 `dispatch` 或 `draw = from_caller`。`handling = skip` 只影响本次游戏调用。显式派发使用当时的绑定和变量，重放使用原始调用参数。DX11 和 DX12 继续共用参数拆分和命名列表的阶段规则。[配置示例](../usage/dx12/shaders.md#计算派发的前后命令)
+
+- 绘制和派发共用 DX12 表达式求值器。固定参数可编入静态计划，动态组数在录制时求值。自定义计算和蒙皮匹配也走这个入口。缓存命中后仍按当前调用求值，无效的蒙皮组数会恢复原绑定和原始派发。蒙皮匹配结果持有共享的只读配置，F10 替换段表后，已经取得匹配的录制仍能读取旧段。
+- 命令列表发起的派发通过原生入口录制。相邻派发对未知游戏 UAV 的读写由 UAV 屏障排序。命中尚未支持的普通 CS 改绑时，略过之后依赖该绑定的显式派发。复现用上一轮的 TIMING 包，跳过游戏调用后，额外派发未执行，48 字节读回仍全零，见 `build/r54-before.log`。[D3D12 UAV 屏障语义](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_uav_barrier)
+
+WARP 原生回归通过。对同一个 UAV 连续执行读、改、写，三次调用的增量分别为 2、3、2。原生回调还逐项核对了前置命令、游戏调用和后置重放的组数，覆盖小数取整、65535 和零组、越界、负数、非有限值，以及已请求未支持的资源改绑。蒙皮回归在相同绑定上改变游戏组数，确认动态组数重新求值、超限时恢复原资源，成功替换后的 post 重放也恢复原始 SRV。保留的匹配在 F10 移除旧段后仍能读取。独立运行 `dx12_runtime_audit.exe --preskin-dispatch`，D3D12 调试层检查通过。见 `build/r54-native.log`。
+
+最终 TIMING 包在独立 WARP 进程中通过 MCP 全流程。游戏调用保持 skip 时，用命名列表中的表达式派发、post 原始组数重放、只有计算正则组的 post 派发，三者均恢复预期的 48 字节。DX12 CTest 20/20、DX11 CTest 17/17、Hunting HUD、ShaderRegex 跨进程缓存及 VitePress 构建通过。包内三个 DLL 的 SHA-256 均与构建产物一致。DX11 上游 `9c6b40d5`，新增提交为 0。记录见 `build/r54-ctest.log`、`build/r54-dx11.log`、`build/r54-checked-live.log`、`build/r54-checked-hud.log`、`build/r54-regex-cache.log`、`build/r54-hashes.log` 和 `build/r54-checked-docs.log`。目标游戏与硬件显卡尚未验证。
+
+下一轮可从计算哈希覆盖内的 `run = CustomShader...` 接手。已有 `DX12RunCustomCompute` 负责创建管线、资源绑定和恢复。应在计算触发的 pre/post 中接入其真实命名空间、命令顺序和原始组数，验证自定义写入与随后游戏派发读取各自的绑定，再处理普通覆盖的逐条 CS 资源改绑。
+
+## 2026-12-01 交接 · 第 53 轮
+
+基线 `644ade4`。DX11 的 `BeforeDispatch` 和 `AfterDispatch` 在游戏直接派发的两侧运行 CS 覆盖命令。DX12 此前只处理直接哈希的静态 skip 和计算蒙皮。本轮把普通 CS 的哈希段和命中正则组的标量命令接入同一个 Dispatch 入口。配置与命名列表复用已有的分阶段编译器、DX11 的嵌套 run 阶段规则和 DX12 表达式 VM。每次录制单独保存局部变量、分支和递归状态，pre 与 post 持有同一代命令。显式 CS 文件只屏蔽该阶段的正则命令。
+
+- 旧包按 `thread_group_count_x == 1` 配置 skip，实际仍在 UAV 写入 48 字节。复现保存在 `build/r53-before.log`。发布代理的回归先清零 UAV，再从同一 WARP 工作负载读回派发前后各 48 字节，同时经 F10 保存变量。测试涵盖按条件跳过、正常执行、先哈希再正则的前后顺序、显式 CS、局部变量和过滤索引。
+- 原生回归使用含 SRV/UAV 的计算 PSO。保持绑定时重载配置，比较不同组数和零组派发，检查嵌套 pre abort 是否阻止后续 skip、同阶段的正则组，以及 post 是否能读到原生回调写入的值。
+
+最终 TIMING 包在 WARP 上通过带 D3D12 调试层的 MCP 全流程。条件成立时 UAV 保持全零，条件不成立时恢复原始 48 字节。直接哈希和正则均命中时，变量记录的前后执行顺序为 `1234`。绑定显式 CS 文件后顺序为 `13`。只保留一条 `pre handling=skip` 的计算正则也能跳过，F10 移除后恢复写入。普通 Release 审计 DLL 的额外 MCP 试跑在后续 `log_tail` 检查因缺少 TIMING 日志失败，包内 DLL 的同项检查通过。
+
+DX12 CTest 20/20、DX11 CTest 17/17、VitePress 和独立 Hunting HUD 回归通过。DX11 上游仍为 `9c6b40d5`，新增提交为 0。包内三个 DLL 均与对应构建输出的 SHA-256 一致。详见 `build/r53-ctest.log`、`build/r53-dx11.log`、`build/r53-live-final.log`、`build/r53-audit-live.log`、`build/r53-hud.log`、`build/r53-hashes.log` 和 `build/r53-docs.log`。目标游戏与硬件显卡尚未实测。
+
+下一轮可从普通 CS 命令内的 `dispatch = x, y, z` 和 `draw = from_caller` 接手。检查实际录制的组数、参数表达式、额外派发与游戏派发的顺序、skip 后仍能发起显式派发，以及 F10。通用 CS 资源绑定、CustomShader 调用、ExecuteIndirect 与硬件游戏验证仍需分别跟进。
 
 ## 2026-12-01 交接 · 第 52 轮
 

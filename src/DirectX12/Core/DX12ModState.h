@@ -2,6 +2,7 @@
 
 #include "DX12CommandFlow.h"
 #include "Config/DX12FrameInput.h"
+#include <functional>
 #include <optional>
 
 // Mod replacement interfaces, pre-skin state, and resource-runtime APIs.
@@ -38,6 +39,13 @@ bool DX12ModHasShaderFixes();
 bool DX12ModCompileDrawDecision(
 	ID3D12PipelineState *pipelineState,
 	DX12CompiledDrawDecision *decision, unsigned explicitStages);
+std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
+	ID3D12PipelineState *pipeline, const DX12PsoShaderInfo &shader, bool &unconditionalSkip);
+using DX12NativeDispatch = void(STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList *, UINT, UINT, UINT);
+using DX12BoundDispatch = std::function<void(UINT, UINT, UINT)>;
+using DX12GameDispatch = std::function<void(const DX12BoundDispatch *)>;
+void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
+	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const DX12GameDispatch &issueGame);
 bool DX12ModNeedsShaderDescriptorTracking();
 bool DX12ModGetPipelineStateSkipFlags(
 	ID3D12PipelineState *pipelineState,
@@ -230,13 +238,16 @@ bool DX12ModApplyPreSkinningUavReplacement(
 void DX12ModRestorePreSkinningUavReplacement(ID3D12GraphicsCommandList *commandList);
 void DX12ModNotifyCommandListsSubmitted(
 	ID3D12CommandQueue *queue, UINT numCommandLists, ID3D12CommandList *const *commandLists);
-void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input);
+bool DX12ModHasPresets();
+void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input, bool keysProcessed = false);
+void DX12ModCaptureFrameKeyboard(std::optional<DX12FrameInput> &input, bool (*readKey)(int) = nullptr);
 void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input);
 bool DX12ModPresentReplacementPendingForCurrentPresent();
 bool DX12ModPreparePresentReplacement(
 	ID3D12GraphicsCommandList *commandList, DX12ModIaReplacement *replacement);
 // Parks the custom shader element invocations recorded while the [Present]
 // command list ran (phase 2.4). The replay itself happens at Present time.
+bool DX12ModHasDrawTriggeredPresentPresets();
 bool DX12ModQueuePresentCustomElements(
 	ID3D12GraphicsCommandList *commandList, DX12ModIaReplacement *replacement);
 // Composes and submits EVERY overlay source for one frame in a single
@@ -249,10 +260,11 @@ bool DX12ModQueuePresentCustomElements(
 // therefore costs a few extra vertices in a draw that was already happening
 // rather than a submission of its own.
 struct DX12PresentCall {
+	bool settlePresetsAfterOverlay = false;
 	uint64_t generation = 0;
 	std::wstring indexResource;
 	std::vector<std::pair<UINT, std::wstring>> vertexBuffers;
-	std::vector<std::pair<UINT, std::wstring>> pixelTextures;
+	std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> pixelTextures;
 };
 
 // True when the pre-phase already submitted the frame's overlay.
@@ -359,11 +371,12 @@ bool DX12ResolveBufferResourceByGpuVa(
 // Returns the allocation generation and heap metadata from the resource tracker.
 bool DX12ResolveTrackedBufferResourceByGpuVa(
 	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary);
+UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension);
 UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource);
 // Fast path: try GPU VA → ResourceWrapper lookup (sorted vector) before
 // falling back to the full gBufferResourceByGpuVa std::map search.
 bool DX12TryResolveFromGpuVaWrapper(
-	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary);
+	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary, ID3D12Resource **retained = nullptr);
 const char *DX12DiagnoseBufferResolveByGpuVa(
 	UINT64 gpuVirtualAddress, UINT64 size,
 	UINT64 *nearestBegin, UINT64 *nearestEnd, UINT64 *nearestResource);
@@ -395,7 +408,11 @@ void DX12InvalidateBufferContent(ID3D12Resource *resource);
 bool DX12CacheTextureHash(
 	ID3D12Resource *resource, uint32_t hash, const D3D12_RESOURCE_DESC *desc, const char *source);
 bool DX12TryGetTextureHash(ID3D12Resource *resource, uint32_t *hash);
-UINT64 DX12GetTextureHashGeneration();
+// Descriptor match caches depend on both published content hashes and the
+// primary swap chain dimensions used by res_width / res_height.
+UINT64 DX12GetTextureMatchGeneration();
+UINT64 DX12GetTextureMatchResolution();
+void DX12SetTextureMatchResolution(UINT width, UINT height);
 void DX12InvalidateTextureHash(ID3D12Resource *resource);
 void DX12SetReadbackPending(ID3D12Resource *resource, bool texture, bool begin);
 
@@ -417,6 +434,8 @@ void DX12ReadbackForwardBarriers(ID3D12GraphicsCommandList *list, UINT count,
 	void (STDMETHODCALLTYPE *original)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*));
 void DX12ReadbackForwardEnhancedBarriers(ID3D12GraphicsCommandList *owner, ID3D12GraphicsCommandList7 *list, UINT count,
 	const D3D12_BARRIER_GROUP *groups);
+void DX12RefreshLiveComputeViews(UINT count, ID3D12CommandList *const *lists);
+void DX12ForgetLiveComputeViews(ID3D12CommandList *list);
 void DX12ReadbackForgetRecording(ID3D12CommandList *list);
 void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists,
 	void (STDMETHODCALLTYPE *execute)(ID3D12CommandQueue*, UINT, ID3D12CommandList *const *));
@@ -445,17 +464,9 @@ bool DX12GetResourceCurrentState(
 // hooks; this TU (resource queries) provides the texture hash cache the
 // resolution is keyed on.
 struct DescriptorRecord;
-// Resolves the write-time replacement SRV descriptor for an original texture
-// hash. With sourceRecord the SRV is made view-compatible with the
-// descriptor the game originally wrote; otherwise the DDS default SRV is
-// used. Returns false when no unconditional static replacement exists.
-bool DX12ResolveStaticTextureReplacementSrv(
-	ID3D12Device *device,
-	uint32_t originalHash,
-	const DescriptorRecord *sourceRecord,
-	D3D12_CPU_DESCRIPTOR_HANDLE *outSrv,
-	ID3D12Resource **outResource,
-	UINT64 *outTableGeneration = nullptr);
+struct DX12TextureView;
+std::shared_ptr<const DX12TextureView> DX12ResolveStaticTextureReplacementSrv(
+	ID3D12Device *device, uint32_t originalHash, const DescriptorRecord &source);
 // True when every descriptor-relevant hashed texture override is an
 // unconditional static replacement; gates the draw-path descriptor skip.
 bool DX12StaticTextureReplacementAllDescriptorOverridesStatic();
@@ -511,7 +522,7 @@ uint32_t DX12HashDescriptorBufferView(
 	const DX12DescriptorSummary *descriptor, UINT64 fallbackGpuVirtualAddress,
 	UINT64 fallbackSize);
 uint32_t DX12ComputeDescriptorHuntHash(
-	ID3D12Device *device, const DescriptorRecord &record);
+	ID3D12Device *device, const DescriptorRecord &record, UINT64 *resourceGeneration = nullptr);
 bool DX12GetRootSignatureSummary(
 	ID3D12RootSignature *rootSignature, DX12RootSignatureSummary *summary);
 bool DX12GetPsoRootSignature(UINT64 psoIndex, ID3D12RootSignature **rootSignature);
@@ -525,6 +536,7 @@ void DX12GetResourceMetadataSnapshot(
 	std::vector<DX12PsoRootSummary> *psoRoots,
 	std::vector<DX12DescriptorHeapSummary> *descriptorHeaps);
 void DX12GetTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources);
+ID3D12Resource *DX12AcquireTrackedViewResource(ID3D12Resource *resource, UINT64 generation);
 void DX12GetRetainedTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources);
 void DX12ReleaseTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources);
 bool DX12RetainResource(ID3D12Resource *resource);

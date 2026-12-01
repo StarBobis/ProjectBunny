@@ -4,6 +4,7 @@
 
 #include "DX12ResourcePublishedState.h"
 #include <algorithm>
+#include <wrl/client.h>
 
 struct BufferResolveCacheEntry
 {
@@ -102,9 +103,15 @@ inline GpuVaWrapperShard &GpuVaWrapperShardFor(UINT64 gpuVa)
 	return gGpuVaWrapperShards[index];
 }
 void RegisterGpuVaWrapper(UINT64 gpuVa, void *wrapper, const ResourceRecord *record);
-void UnregisterGpuVaWrapper(UINT64 gpuVa, void *wrapper, UINT64 size);// Returns the cached ResourceRecord for a resource that has an active wrapper,
-// or nullptr.  Skips the gResourceByPtr hash map and gResources array lookup.
-ResourceRecord *DX12FindWrapperResourceRecord(ID3D12Resource *resource);
+void UnregisterGpuVaWrapper(UINT64 gpuVa, void *wrapper, UINT64 size);
+
+// The COM reference keeps the wrapper's in-place record alive. Drop it after
+// releasing resource/descriptor locks, since the last Release can destroy the wrapper.
+struct DX12WrapperResourceRecord {
+	Microsoft::WRL::ComPtr<IUnknown> owner;
+	ResourceRecord *record = nullptr;
+};
+DX12WrapperResourceRecord DX12AcquireWrapperResourceRecord(ID3D12Resource *resource);
 // Locked variants for Tracking TUs whose callers already hold gResourceLock
 // (defined in DX12ResourceContentHashing.cpp).
 bool DX12FillBufferSummaryFromRecordLocked(

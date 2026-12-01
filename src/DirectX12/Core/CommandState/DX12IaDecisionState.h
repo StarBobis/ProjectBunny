@@ -120,6 +120,8 @@ enum class DX12CompiledDispatchDecisionKind : uint32_t
 	NeedsShaderOverrideWork = 3
 };
 
+struct DX12DispatchCommandPlan;
+
 class DX12CompiledDispatchDecision
 {
 public:
@@ -127,6 +129,7 @@ public:
 	ID3D12PipelineState *pipelineState = nullptr;
 	UINT64 reloadGeneration = 0;
 	uint64_t computeShaderHash = 0;
+	std::shared_ptr<const DX12DispatchCommandPlan> commands;
 	bool resolved = false;
 	bool hasComputeShader = false;
 	bool hasPreSkinCandidate = false;
@@ -140,6 +143,7 @@ public:
 		pipelineState = nullptr;
 		reloadGeneration = 0;
 		computeShaderHash = 0;
+		commands.reset();
 		resolved = false;
 		hasComputeShader = false;
 		hasPreSkinCandidate = false;
@@ -231,7 +235,7 @@ public:
 	bool NeedsShaderOverrideWork() const
 	{
 		return kind == DX12CompiledDispatchDecisionKind::NeedsShaderOverrideWork ||
-			hasShaderOverrideSkip;
+			hasShaderOverrideSkip || commands != nullptr;
 	}
 
 	bool IsPreSkinRejected() const

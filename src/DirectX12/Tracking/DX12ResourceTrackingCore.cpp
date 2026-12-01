@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <unordered_set>
+#include <array>
 #include <intrin.h>
 
 
@@ -44,18 +45,28 @@ bool gCleanupRegistered = false;
 UINT64 gResourcesRecordedFromCreate = 0;
 UINT64 gDescriptorEpoch = 0;
 
-UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource)
+UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension)
 {
+	dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 	UINT64 generation = 0;
 	AcquireSRWLockShared(&gResourceLock);
 	const auto found = gResourceByPtr.find(resource);
 	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
 		const auto &record = gResources[found->second];
-		if (record.resource && record.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		if (record.resource) {
+			dimension = record.desc.Dimension;
 			generation = record.identityGeneration;
+		}
 	}
 	ReleaseSRWLockShared(&gResourceLock);
 	return generation;
+}
+
+UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource)
+{
+	D3D12_RESOURCE_DIMENSION dimension;
+	const auto generation = DX12TrackedResourceGeneration(resource, dimension);
+	return dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? generation : 0;
 }
 
 // A buffer is registered in every 64KiB shard it spans (capped): views inside
@@ -125,8 +136,10 @@ void UnregisterGpuVaWrapper(UINT64 gpuVa, void *wrapper, UINT64 size)
 // (e.g. a query offset that crosses a shard boundary) falls through to the
 // gBufferResourceByGpuVa / resolve-cache paths.
 bool DX12TryResolveFromGpuVaWrapper(
-	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary)
+	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary, ID3D12Resource **retained)
 {
+	if (retained)
+		*retained = nullptr;
 	if (!summary || gpuVirtualAddress == 0)
 		return false;
 
@@ -166,11 +179,13 @@ bool DX12TryResolveFromGpuVaWrapper(
 		}
 	}
 
-	if (!best) {
+	if (!best || (retained && !DX12ResourceSnapshotUtils::TryAddRef(best->resource))) {
 		ReleaseSRWLockShared(&shard.lock);
 		return false;
 	}
 
+	if (retained)
+		*retained = best->resource;
 	summary->resource = best->resource;
 	summary->resourceGeneration = best->identityGeneration;
 	summary->publishedState = best->publishedState;
@@ -191,6 +206,45 @@ bool DX12TryResolveFromGpuVaWrapper(
 	ReleaseSRWLockShared(&shard.lock);
 	return true;
 }
+
+UINT64 DX12StoreCbv::UploadIdentity(D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes)
+{
+	// Wrapper-local VA records do not carry the global creation identity or heap metadata.
+	DX12BufferResourceSummary allocation;
+	if (!address || !bytes || !DX12ResolveTrackedBufferResourceByGpuVa(address, bytes, &allocation) ||
+		!allocation.hasResourceDesc || allocation.resourceOffset >= allocation.resourceDesc.Width ||
+		bytes > allocation.resourceDesc.Width - allocation.resourceOffset || !allocation.hasResourceHeapType ||
+		(allocation.resourceHeapType != D3D12_HEAP_TYPE_UPLOAD &&
+		allocation.resourceHeapType != D3D12_HEAP_TYPE_GPU_UPLOAD))
+		return 0;
+	return allocation.resourceGeneration;
+}
+
+Microsoft::WRL::ComPtr<ID3D12Resource> DX12StoreCbv::AcquireUpload(
+	D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes, UINT64 identity, UINT64 &width)
+{
+	DX12BufferResourceSummary allocation;
+	if (!DX12ResolveTrackedBufferResourceByGpuVa(address, bytes, &allocation) || allocation.resourceGeneration != identity)
+		return {};
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	AcquireSRWLockShared(&gResourceLock);
+	const auto found = gResourceByPtr.find(allocation.resource);
+	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
+		const auto &record = gResources[found->second];
+		// Placed allocation aliases can share the same VA while both objects are
+		// live. A root CBV alone cannot identify their physical byte origin.
+		if (record.identityGeneration == identity && !record.hasPlacedHeapRange &&
+			record.hasHeapType && (record.heapType == D3D12_HEAP_TYPE_UPLOAD || record.heapType == D3D12_HEAP_TYPE_GPU_UPLOAD) &&
+			address >= record.gpuVirtualAddress && address < record.gpuVirtualAddressRealEnd &&
+			bytes <= record.gpuVirtualAddressRealEnd - address && DX12ResourceSnapshotUtils::TryAddRef(record.resource)) {
+			width = record.desc.Width;
+			resource.Attach(record.resource);
+		}
+	}
+	ReleaseSRWLockShared(&gResourceLock);
+	return resource;
+}
+
 UINT64 gBufferResolveInvalidationEpoch = 0;
 std::atomic<UINT64> gBufferResolveInvalidationEpochAtomic{0};
 DX12BufferResolveInvalidatedRange gBufferResolveInvalidatedRanges[kDX12BufferResolveInvalidationHistoryCapacity] = {};
@@ -339,12 +393,13 @@ bool EnsureDescriptorHeapStorageLocked(DescriptorHeapRecord *record)
 	// Every access prefers the materialized vectors once they exist.
 	size_t denseCount = 0;
 	record->chunkedSlots.ForEachOccupied(
-		[record, &denseCount](uint32_t slot, const DescriptorRecord &value) {
+		[record, &denseCount](uint32_t slot, DescriptorRecord &value) {
 			if (slot >= record->slots.size())
 				return;
 			DX12DescriptorSlotArrayUtils::CopyRecordValueForSlot(
 				&record->slots[slot], value, value.cpuHandle);
 			record->occupied[slot] = 1;
+			value.staticReplacement.reset();
 			++denseCount;
 		});
 	DX12DescriptorSlotArrayUtils::SetLiveSlots(
@@ -380,7 +435,10 @@ static void AppendDescriptorHistoryLocked(DescriptorHeapRecord *heap, UINT slot,
 	// Hunting needs RenderDoc-like event granularity: later descriptor heap
 	// reuse must not rewrite what an earlier dispatch saw.
 	++gDescriptorEpoch;
-	heap->slotHistory[slot].push_back(CloneDescriptorRecord(record));
+	auto historical = CloneDescriptorRecord(record);
+	// Historical queries use the logical resource and view, never the DDS.
+	historical.staticReplacement.reset();
+	heap->slotHistory[slot].push_back(std::move(historical));
 	heap->slotHistoryEpochs[slot].push_back(gDescriptorEpoch);
 }
 
@@ -882,6 +940,8 @@ static UINT RootSignatureVersionNumber(D3D_ROOT_SIGNATURE_VERSION version)
 		return 0x10;
 	case D3D_ROOT_SIGNATURE_VERSION_1_1:
 		return 0x11;
+	case D3D_ROOT_SIGNATURE_VERSION_1_2:
+		return 0x12;
 	default:
 		return static_cast<UINT>(version);
 	}
@@ -964,6 +1024,7 @@ static void ParseRootParameter(
 	case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
 		parameter.shaderRegister = source.Constants.ShaderRegister;
 		parameter.registerSpace = source.Constants.RegisterSpace;
+		parameter.num32BitValues = source.Constants.Num32BitValues;
 		break;
 	case D3D12_ROOT_PARAMETER_TYPE_CBV:
 	case D3D12_ROOT_PARAMETER_TYPE_SRV:
@@ -997,17 +1058,42 @@ static void ParseRootParameter1(
 	case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
 		parameter.shaderRegister = source.Constants.ShaderRegister;
 		parameter.registerSpace = source.Constants.RegisterSpace;
+		parameter.num32BitValues = source.Constants.Num32BitValues;
 		break;
 	case D3D12_ROOT_PARAMETER_TYPE_CBV:
 	case D3D12_ROOT_PARAMETER_TYPE_SRV:
 	case D3D12_ROOT_PARAMETER_TYPE_UAV:
 		parameter.shaderRegister = source.Descriptor.ShaderRegister;
 		parameter.registerSpace = source.Descriptor.RegisterSpace;
+		parameter.descriptorFlags = source.Descriptor.Flags;
 		break;
 	default:
 		break;
 	}
 	record->parameters.push_back(std::move(parameter));
+}
+
+template<class Desc>
+static void RecordRootLayout(RootSignatureRecord *record, const Desc &desc)
+{
+	record->flags = static_cast<UINT>(desc.Flags);
+	record->parameters.reserve(desc.NumParameters);
+	for (UINT i = 0; i < desc.NumParameters; ++i) {
+		if constexpr (std::is_same_v<Desc, D3D12_ROOT_SIGNATURE_DESC>)
+			ParseRootParameter(record, i, desc.pParameters[i]);
+		else
+			ParseRootParameter1(record, i, desc.pParameters[i]);
+	}
+	if (desc.NumStaticSamplers) {
+		auto samplers = std::make_shared<std::vector<D3D12_STATIC_SAMPLER_DESC1>>(desc.NumStaticSamplers);
+		for (UINT i = 0; i < desc.NumStaticSamplers; ++i) {
+			const auto &sampler = desc.pStaticSamplers[i];
+			static_assert(sizeof(D3D12_STATIC_SAMPLER_DESC) == offsetof(D3D12_STATIC_SAMPLER_DESC1, Flags));
+			memcpy(&(*samplers)[i], &sampler, sizeof(sampler));
+		}
+		record->staticSamplers = std::move(samplers);
+	}
+	record->parsed = true;
 }
 
 void ParseRootSignatureBlob(RootSignatureRecord *record, const void *blob, SIZE_T blobLength)
@@ -1022,24 +1108,20 @@ void ParseRootSignatureBlob(RootSignatureRecord *record, const void *blob, SIZE_
 		gCreateVersionedRootSignatureDeserializer(blob, blobLength, IID_PPV_ARGS(&versioned)) :
 		E_NOINTERFACE;
 	if (SUCCEEDED(hr) && versioned) {
-		const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc = nullptr;
-		hr = versioned->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &desc);
-		if (FAILED(hr))
-			hr = versioned->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_0, &desc);
+		const auto *desc = versioned->GetUnconvertedRootSignatureDesc();
+		if (!desc || desc->Version != D3D_ROOT_SIGNATURE_VERSION_1_2) {
+			hr = versioned->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &desc);
+			if (FAILED(hr))
+				hr = versioned->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_0, &desc);
+		}
 		if (SUCCEEDED(hr) && desc) {
 			record->version = RootSignatureVersionNumber(desc->Version);
-			if (desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
-				record->flags = static_cast<UINT>(desc->Desc_1_1.Flags);
-				record->parameters.reserve(desc->Desc_1_1.NumParameters);
-				for (UINT i = 0; i < desc->Desc_1_1.NumParameters; ++i)
-					ParseRootParameter1(record, i, desc->Desc_1_1.pParameters[i]);
-			} else {
-				record->flags = static_cast<UINT>(desc->Desc_1_0.Flags);
-				record->parameters.reserve(desc->Desc_1_0.NumParameters);
-				for (UINT i = 0; i < desc->Desc_1_0.NumParameters; ++i)
-					ParseRootParameter(record, i, desc->Desc_1_0.pParameters[i]);
-			}
-			record->parsed = true;
+			if (desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_2)
+				RecordRootLayout(record, desc->Desc_1_2);
+			else if (desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1)
+				RecordRootLayout(record, desc->Desc_1_1);
+			else
+				RecordRootLayout(record, desc->Desc_1_0);
 		}
 		versioned->Release();
 		return;
@@ -1055,11 +1137,7 @@ void ParseRootSignatureBlob(RootSignatureRecord *record, const void *blob, SIZE_
 	const D3D12_ROOT_SIGNATURE_DESC *desc = legacy->GetRootSignatureDesc();
 	if (desc) {
 		record->version = RootSignatureVersionNumber(D3D_ROOT_SIGNATURE_VERSION_1_0);
-		record->flags = static_cast<UINT>(desc->Flags);
-		record->parameters.reserve(desc->NumParameters);
-		for (UINT i = 0; i < desc->NumParameters; ++i)
-			ParseRootParameter(record, i, desc->pParameters[i]);
-		record->parsed = true;
+		RecordRootLayout(record, *desc);
 	}
 	legacy->Release();
 }
@@ -1469,6 +1547,18 @@ UINT64 DX12GetDescriptorHeapVersion(ID3D12DescriptorHeap *heap)
 	if (!heap)
 		return 0;
 
+	// Draws usually reuse the same heap. Only its atomic version is retained,
+	// and destruction marks that token zero before the address can be reused.
+	static thread_local ID3D12DescriptorHeap *cachedHeap;
+	static thread_local std::shared_ptr<const DX12DescriptorHeapVersion> cachedVersion;
+	if (cachedHeap == heap && cachedVersion) {
+		const auto version = cachedVersion->value.load(std::memory_order_acquire);
+		if (version)
+			return version;
+	}
+
+	cachedHeap = nullptr;
+	cachedVersion.reset();
 	UINT64 version = 0;
 	AcquireSRWLockShared(&gDescriptorLock);
 	std::unordered_map<ID3D12DescriptorHeap*, size_t>::const_iterator found =
@@ -1476,8 +1566,11 @@ UINT64 DX12GetDescriptorHeapVersion(ID3D12DescriptorHeap *heap)
 	if (found != gDescriptorHeapByPtr.end() &&
 		found->second < gDescriptorHeaps.size()) {
 		const DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
-		if (record.heap == heap)
-				version = DX12DescriptorHeapStateUtils::ReadVersion(record);
+		if (record.heap == heap && record.stateLocks) {
+			cachedVersion = record.stateLocks->VersionToken();
+			cachedHeap = heap;
+			version = cachedVersion->value.load(std::memory_order_acquire);
+		}
 	}
 	ReleaseSRWLockShared(&gDescriptorLock);
 	return version;
@@ -1626,52 +1719,43 @@ void DX12RecordResourceBarrierImmediate(UINT numBarriers, const D3D12_RESOURCE_B
 	if (!barriers || numBarriers == 0)
 		return;
 
+	// Acquire wrapper references outside the batch lock. Most barrier batches
+	// fit on the stack; all references outlive the lock and are released after it.
+	std::array<DX12WrapperResourceRecord, 8> local;
+	std::vector<DX12WrapperResourceRecord> overflow(numBarriers > local.size() ? numBarriers : 0);
+	auto *wrappers = overflow.empty() ? local.data() : overflow.data();
+	for (UINT i = 0; i < numBarriers; ++i) {
+		if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barriers[i].Transition.pResource)
+			wrappers[i] = DX12AcquireWrapperResourceRecord(barriers[i].Transition.pResource);
+	}
+
 	AcquireSRWLockExclusive(&gResourceLock);
 	for (UINT i = 0; i < numBarriers; ++i) {
-		const D3D12_RESOURCE_BARRIER &barrier = barriers[i];
-		if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
-			!barrier.Transition.pResource)
+		const auto &barrier = barriers[i];
+		if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !barrier.Transition.pResource)
 			continue;
-
-		// Fast path: wrapper-cached record (no gResourceByPtr hash map lookup).
-		ResourceRecord *fastRecord =
-			DX12FindWrapperResourceRecord(barrier.Transition.pResource);
-		if (fastRecord) {
-			if (barrier.Transition.Subresource ==
-					D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
-				fastRecord->desc.Dimension ==
-					D3D12_RESOURCE_DIMENSION_BUFFER) {
-				fastRecord->currentState = barrier.Transition.StateAfter;
-				fastRecord->hasCurrentState = true;
-				fastRecord->stateTrackedByBarrier = true;
-			} else {
-				fastRecord->hasCurrentState = false;
-				fastRecord->stateTrackedByBarrier = true;
-			}
-			if (fastRecord->publishedState)
-				fastRecord->publishedState->PublishState(*fastRecord);
-			continue;
+		ResourceRecord *wrapper = wrappers[i].record;
+		ResourceRecord *physical = nullptr;
+		// A capture retains the native texture and may outlive its application
+		// wrapper. Keep the depth resource's native record current as well.
+		if (!wrapper || (wrapper->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+			const size_t *index = FindTrackedResourceIndexLocked(barrier.Transition.pResource);
+			if (index && *index < gResources.size())
+				physical = &gResources[*index];
 		}
-
-		size_t *index = FindTrackedResourceIndexLocked(barrier.Transition.pResource);
-		if (!index || *index >= gResources.size())
-			continue;
-
-		ResourceRecord &record = gResources[*index];
-		if (barrier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
-			record.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-			record.currentState = barrier.Transition.StateAfter;
-			record.hasCurrentState = true;
-			record.stateTrackedByBarrier = true;
-		} else {
-			// DX12 state is resource/subresource state, not descriptor state.
-			// Keep the hot path O(barriers); dump/query code joins descriptors
-			// with ResourceRecord when it needs a current state snapshot.
-			record.hasCurrentState = false;
-			record.stateTrackedByBarrier = true;
-		}
-		if (record.publishedState)
-			record.publishedState->PublishState(record);
+		const auto updateState = [&](ResourceRecord *record) {
+			if (!record)
+				return;
+			record->hasCurrentState = barrier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
+				record->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+			if (record->hasCurrentState)
+				record->currentState = barrier.Transition.StateAfter;
+			record->stateTrackedByBarrier = true;
+			if (record->publishedState)
+				record->publishedState->PublishState(*record);
+		};
+		updateState(wrapper);
+		updateState(physical);
 	}
 	ReleaseSRWLockExclusive(&gResourceLock);
 }
@@ -1698,40 +1782,25 @@ bool DX12GetResourceCurrentState(
 	if (!resource)
 		return false;
 
-	// Fast path: wrapper-cached record (no gResourceLock, mirrors the barrier
-	// recorder's hot path). The wrapper record only carries states observed
-	// from barriers; before the first barrier (or for resources created
-	// before tracking enabled) it has no state, so fall through to the
-	// tracked record which holds the creation initialState.
-	if (ResourceRecord *fastRecord = DX12FindWrapperResourceRecord(resource)) {
-		if (fastRecord->hasCurrentState) {
-			if (stateOut)
-				*stateOut = fastRecord->currentState;
-			if (knownOut)
-				*knownOut = true;
-			if (barrierTrackedOut)
-				*barrierTrackedOut = fastRecord->stateTrackedByBarrier;
-			return true;
-		}
-	}
-
+	auto wrapper = DX12AcquireWrapperResourceRecord(resource);
 	AcquireSRWLockShared(&gResourceLock);
-	size_t *index = FindTrackedResourceIndexLocked(resource);
-	bool found = false;
-	if (index && *index < gResources.size()) {
-		const ResourceRecord &record = gResources[*index];
-		if (record.resource && record.hasCurrentState) {
-			if (stateOut)
-				*stateOut = record.currentState;
-			if (knownOut)
-				*knownOut = true;
-			if (barrierTrackedOut)
-				*barrierTrackedOut = record.stateTrackedByBarrier;
-			found = true;
-		}
+	const ResourceRecord *record = wrapper.record;
+	// A wrapper with no barrier history can use the creation record. After a
+	// partial transition the whole-resource state is unknown, including when
+	// the creation record still contains the old initial state.
+	if (!record || (!record->hasCurrentState && !record->stateTrackedByBarrier)) {
+		const size_t *index = FindTrackedResourceIndexLocked(resource);
+		record = index && *index < gResources.size() ? &gResources[*index] : nullptr;
 	}
+	const bool known = record && record->resource && record->hasCurrentState;
+	if (known && stateOut)
+		*stateOut = record->currentState;
+	if (knownOut)
+		*knownOut = known;
+	if (barrierTrackedOut && record)
+		*barrierTrackedOut = record->stateTrackedByBarrier;
 	ReleaseSRWLockShared(&gResourceLock);
-	return found;
+	return known;
 }
 
 bool DX12GetRootSignatureSummary(
@@ -1757,6 +1826,7 @@ bool DX12GetRootSignatureSummary(
 	summary->flags = record.flags;
 	summary->parsed = record.parsed;
 	summary->parameters = record.parameters;
+	summary->staticSamplers = record.staticSamplers;
 	ReleaseSRWLockShared(&gDescriptorLock);
 	return true;
 }

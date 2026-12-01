@@ -1,6 +1,7 @@
 // DX12LoadedResources.cpp: mod resource upload channel, GPU resource construction and static replacement resolve.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
+#include "Runtime/DX12IndirectCommand.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
 #include "IaBufferElementCount.h"
 
@@ -200,9 +201,18 @@ void BuildLoadedBufferResource(
 }
 
 
+static bool ReadLoadedBuffer(const DX12LoadedResource &buffer, DXGI_FORMAT *format)
+{
+	if (!buffer.resource || buffer.failed)
+		return false;
+	if (format)
+		*format = buffer.format;
+	return true;
+}
+
 bool StoreLoadedResourceResultLocked(
 	const std::wstring &name, UINT64 generation, DX12LoadedResource *loadedResource,
-	ID3D12Resource **discardResource)
+	ID3D12Resource **discardResource, DXGI_FORMAT *format)
 {
 	if (discardResource)
 		*discardResource = nullptr;
@@ -218,11 +228,11 @@ bool StoreLoadedResourceResultLocked(
 		if (discardResource)
 			*discardResource = loadedResource->resource;
 	}
-	return inserted.first->second.resource && !inserted.first->second.failed;
+	return ReadLoadedBuffer(inserted.first->second, format);
 }
 
 
-bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name)
+bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DXGI_FORMAT *format)
 {
 	if (!device || name.empty())
 		return false;
@@ -237,7 +247,7 @@ bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	auto loaded = gLoadedResources.find(name);
 	if (loaded != gLoadedResources.end()) {
-		const bool available = loaded->second.resource && !loaded->second.failed;
+		const bool available = ReadLoadedBuffer(loaded->second, format);
 		ReleaseSRWLockShared(&gModLock);
 		return available;
 	}
@@ -248,7 +258,7 @@ bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring
 	// acquisitions; re-check before doing the (expensive) load.
 	loaded = gLoadedResources.find(name);
 	if (loaded != gLoadedResources.end()) {
-		const bool available = loaded->second.resource && !loaded->second.failed;
+		const bool available = ReadLoadedBuffer(loaded->second, format);
 		ReleaseSRWLockExclusive(&gModLock);
 		return available;
 	}
@@ -270,7 +280,7 @@ bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	ID3D12Resource *discardResource = nullptr;
 	const bool available = StoreLoadedResourceResultLocked(
-		name, generation, &result.resource, &discardResource);
+		name, generation, &result.resource, &discardResource, format);
 	ReleaseSRWLockExclusive(&gModLock);
 	if (discardResource)
 		discardResource->Release();
@@ -415,7 +425,8 @@ bool EnsureResourceUavLocked(
 	}
 	resource->uavCpu = cpu;
 	resource->uavHeap = heap;
-	resource->uavResource = uavResource;
+	// A Present draw can concurrently check whether the immutable upload is still authoritative.
+	std::atomic_ref(resource->uavResource).store(uavResource, std::memory_order_release);
 	resource->uavByteWidth = capacity;
 	resource->uavStride = elementStride;
 	resource->uavFormat = format;
@@ -596,141 +607,271 @@ bool ResourceMatchesVlrTarget(
 }
 
 
-void DX12NoteStaticTextureReplacementTablePublished()
+// Decode and upload into a private record. F10 or a texture capture can replace
+// the resident entry while the upload is in progress.
+DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device *device, const std::wstring &name, bool allowBuffer,
+	std::shared_ptr<const DX12TextureView> *view)
 {
-	AcquireSRWLockExclusive(&gStaticTextureReplacementResolveLock);
-	gStaticTextureReplacementResolveCache.clear();
-	ReleaseSRWLockExclusive(&gStaticTextureReplacementResolveLock);
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	auto existing = gLoadedResources.find(name);
+	if (existing != gLoadedResources.end() && (existing->second.failed ||
+		(existing->second.drawSrvTextureResource && existing->second.drawSrvCpu.ptr))) {
+		auto *ready = existing->second.failed ? nullptr : &existing->second;
+		if (view && ready)
+			*view = ready->primaryTextureView;
+		ReleaseSRWLockShared(&gModLock);
+		return ready;
+	}
+	ReleaseSRWLockShared(&gModLock);
+	if (allowBuffer)
+		EnsureLoadedResourceForPreSkin(device, name);
+
+	DX12LoadedResource staged;
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	auto *record = FindTextureRecordLocked(name);
+	if (!record || (record->drawSrvTextureResource && record->drawSrvCpu.ptr)) {
+		if (view && record)
+			*view = record->primaryTextureView;
+		ReleaseSRWLockExclusive(&gModLock);
+		return record;
+	}
+	const auto generation = DX12ModGetReloadGenerationFast();
+	staged.name = name;
+	staged.path = record->path;
+	const auto config = gModResources.find(name);
+	const auto colorSpace = config != gModResources.end() ? config->second.colorSpace : Bunny::TextureColorSpace::Automatic;
+	ReleaseSRWLockExclusive(&gModLock);
+
+	if (!EnsureTextureSrv(device, colorSpace, &staged))
+		return nullptr;
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	const auto found = gLoadedResources.find(name);
+	record = generation == DX12ModGetReloadGenerationFast() && found != gLoadedResources.end() &&
+		!found->second.failed ? &found->second : nullptr;
+	if (record && !record->drawSrvTextureResource) {
+		std::swap(record->drawSrvTextureResource, staged.drawSrvTextureResource);
+		std::swap(record->drawSrvUploadResource, staged.drawSrvUploadResource);
+		std::swap(record->drawSrvHeap, staged.drawSrvHeap);
+		record->primaryTextureView = std::move(staged.primaryTextureView);
+		record->drawSrvCpu = staged.drawSrvCpu;
+		record->drawSrvDimension = staged.drawSrvDimension;
+		record->drawSrvFormat = staged.drawSrvFormat;
+		record->drawSrvWidth = staged.drawSrvWidth;
+		record->drawSrvHeight = staged.drawSrvHeight;
+		record->drawSrvMipLevels = staged.drawSrvMipLevels;
+		record->path = std::move(staged.path);
+	}
+	if (view && record)
+		*view = record->primaryTextureView;
+	ReleaseSRWLockExclusive(&gModLock);
+	if (staged.drawSrvTextureResource)
+		ReleaseLoadedResourceObjects(&staged);
+	return record;
 }
 
-
-// Resolves the write-time replacement for an original texture hash. When
-// sourceRecord is provided, the replacement SRV is made view-compatible with
-// the descriptor the game originally wrote (mirrors the draw-time
-// EnsureCompatibleSrv contract); otherwise the DDS default SRV is used.
-// Returns true and fills outSrv on success; outResource receives the loaded
-// mod resource when requested. This is deliberately non-static so the
-// tracking TU (DX12ResourceTracking.cpp) can call it from the
-// CreateShaderResourceView / CopyDescriptors hooks.
-bool DX12ResolveStaticTextureReplacementSrv(
-	ID3D12Device *device,
-	uint32_t originalHash,
-	const DescriptorRecord *sourceRecord,
-	D3D12_CPU_DESCRIPTOR_HANDLE *outSrv,
-	ID3D12Resource **outResource,
-	UINT64 *outTableGeneration)
+DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const std::wstring &name, std::shared_ptr<const DX12TextureView> &view)
 {
-	if (outSrv)
-		*outSrv = {};
-	if (outResource)
-		*outResource = nullptr;
-	if (outTableGeneration)
-		*outTableGeneration = 0;
-	if (!device || !originalHash || !outSrv)
-		return false;
-
-	const std::shared_ptr<const DX12StaticTextureReplacementTable> table =
-		LoadStaticTextureReplacementSnapshot();
-	if (!table || !table->enabled || table->byHash.empty())
-		return false;
-	auto entryIt = table->byHash.find(originalHash);
-	if (entryIt == table->byHash.end())
-		return false;
-	const DX12StaticTextureReplacementEntry &entry = entryIt->second;
-	if (outTableGeneration)
-		*outTableGeneration = table->reloadGeneration;
-	if (entry.resourceName.empty()) {
-		// TIMING-build diagnostic: the hash IS a configured replacement
-		// target, so every failure past this point silently loses a mod.
-		DX12_LOG("DX12StaticTextureReplacement",
-			"stage=resolve_fail,reason=no_resource_name,hash=%08x",
-			originalHash);
-		return false;
+	if (!_wcsicmp(name.c_str(), L"null"))
+		return DX12NamedTextureResult::Resolved;
+	// A same-recording buffer snapshot takes precedence over the section's static type.
+	if (list && DX12CustomComputeBufferSnapshotSize(list, name, session))
+		return DX12NamedTextureResult::OtherResource;
+	AcquireSRWLockShared(&gModLock);
+	const auto loaded = gLoadedResources.find(name);
+	if (loaded != gLoadedResources.end())
+		view = loaded->second.primaryTextureView;
+	const auto config = gModResources.find(name);
+	const bool staticSection = !view && config != gModResources.end() && !config->second.recordingComputeResource;
+	const bool textureSection = staticSection && DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(config->second);
+	const bool fileTexture = textureSection && (!config->second.filename.empty() || !config->second.data.empty());
+	const bool empty = staticSection && config->second.filename.empty() && config->second.data.empty() &&
+		(textureSection || (config->second.type.empty() && !config->second.hasByteWidth && !config->second.hasStride && !config->second.hasArraySize)) &&
+		(loaded == gLoadedResources.end() || (!loaded->second.resource && !loaded->second.uavResource && !loaded->second.srvResource));
+	ReleaseSRWLockShared(&gModLock);
+	if (view)
+		return !device || view->device == device ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::Unavailable;
+	if (fileTexture && device) {
+		DX12DdsTextureLoadUtils::EnsureResidentTexture(device, name, false, &view);
+		if (view && view->device != device)
+			return DX12NamedTextureResult::Unavailable;
+		return view ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::MissingFile;
 	}
+	return empty ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::OtherResource;
+}
 
-	// Device-only texture load: uploads execute on the private channel, so
-	// this stays callable from descriptor-write hooks that have no command
-	// list in scope.
-	DX12LoadedResource *resource =
-		DX12DdsTextureLoadUtils::EnsureLoadedDrawTextureSrvDeviceOnly(
-			device, entry.resourceName);
-	if (!resource) {
-		DX12_LOG("DX12StaticTextureReplacement",
-			"stage=resolve_fail,reason=load_failed,hash=%08x,resource=%S",
-			originalHash, entry.resourceName.c_str());
+bool DX12DrawTextureCaptureUtils::ReadView(ID3D12Device *device, SIZE_T cpuHandle,
+	std::shared_ptr<const DX12TextureView> &view)
+{
+	if (!device || !cpuHandle)
 		return false;
+	DescriptorRecord slot;
+	if (!DX12DescriptorHeapShadowUtils::FindLatestDescriptor(cpuHandle, &slot))
+		return false;
+	// Resolve resource and descriptor from one slot version. The logical game
+	// resource can already be gone while the slot still owns the physical DDS.
+	std::shared_ptr<const DX12TextureView> pinned;
+	Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+	if (slot.kindId == DescriptorKind::SRV_ID) {
+		pinned = slot.staticReplacement;
+		if (!pinned)
+			texture.Attach(DX12AcquireTrackedViewResource(slot.resource, slot.viewResourceGeneration));
 	}
-
-	if (sourceRecord) {
-		DX12DescriptorSummary originalDescriptor = {};
-		originalDescriptor.resource = sourceRecord->resource;
-		originalDescriptor.resourceDesc = sourceRecord->resourceDesc;
-		originalDescriptor.hasResourceDesc = sourceRecord->hasResourceDesc;
-		originalDescriptor.hasDesc = sourceRecord->hasDesc;
-		if (sourceRecord->hasDesc) {
-			originalDescriptor.srvDesc = sourceRecord->srv;
-			originalDescriptor.hasSrvDesc = true;
-		}
-		originalDescriptor.viewFormat =
-			sourceRecord->hasDesc ?
-				static_cast<UINT>(sourceRecord->srv.Format) :
-				(sourceRecord->hasResourceDesc ?
-					static_cast<UINT>(sourceRecord->resourceDesc.Format) : 0);
-		originalDescriptor.viewDimension =
-			sourceRecord->hasDesc ?
-				static_cast<UINT>(sourceRecord->srv.ViewDimension) : 0;
-		D3D12_CPU_DESCRIPTOR_HANDLE compatible =
-			DX12DrawTextureSrvViewUtils::EnsureCompatibleSrv(
-				device, resource, originalDescriptor, nullptr);
-		if (!compatible.ptr) {
-			DX12_LOG("DX12StaticTextureReplacement",
-				"stage=resolve_fail,reason=compatible_srv_failed,hash=%08x,"
-				"resource=%S,viewFormat=%u,viewDimension=%u",
-				originalHash, entry.resourceName.c_str(),
-				originalDescriptor.viewFormat,
-				originalDescriptor.viewDimension);
+	// A raytracing SRV also has no resource pointer, but addresses a live GPU allocation.
+	const bool nullSrv = slot.kindId == DescriptorKind::SRV_ID && !slot.resource && !pinned && slot.hasDesc &&
+		slot.srv.ViewDimension >= D3D12_SRV_DIMENSION_TEXTURE1D && slot.srv.ViewDimension <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+	ReleaseDescriptorRecordResources(&slot);
+	if (nullSrv) {
+		view.reset();
+		return true;
+	}
+	if (!pinned) {
+		if (!texture)
 			return false;
-		}
-		*outSrv = compatible;
-		if (outResource)
-			*outResource = resource->drawSrvTextureResource;
-		return true;
+		const auto physical = texture->GetDesc();
+		if (physical.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+			return false;
+		const auto desc = slot.hasDesc ? slot.srv : DX12DefaultTextureSrv(physical);
+		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+		if (!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
+			return false;
+		device->CreateShaderResourceView(texture.Get(), slot.hasDesc ? &desc : nullptr, heap->GetCPUDescriptorHandleForHeapStart());
+		pinned = std::make_shared<DX12TextureView>(device, texture.Get(), desc, heap.Get(), slot.viewResourceGeneration);
 	}
-
-	// Default-view path: cache the lookup per table generation.
-	AcquireSRWLockShared(&gStaticTextureReplacementResolveLock);
-	auto cached = gStaticTextureReplacementResolveCache.find(originalHash);
-	if (cached != gStaticTextureReplacementResolveCache.end() &&
-	    cached->second.tableGeneration == table->reloadGeneration &&
-	    cached->second.hasDefaultSrv) {
-		*outSrv = cached->second.defaultSrv;
-		if (outResource)
-			*outResource = resource->drawSrvTextureResource;
-		ReleaseSRWLockShared(&gStaticTextureReplacementResolveLock);
-		return true;
-	}
-	ReleaseSRWLockShared(&gStaticTextureReplacementResolveLock);
-
-	if (!resource->drawSrvCpu.ptr) {
-		DX12_LOG("DX12StaticTextureReplacement",
-			"stage=resolve_fail,reason=no_draw_srv,hash=%08x,resource=%S",
-			originalHash, entry.resourceName.c_str());
+	if (pinned->device != device)
 		return false;
-	}
-	AcquireSRWLockExclusive(&gStaticTextureReplacementResolveLock);
-	DX12StaticTextureReplacementResolveCacheEntry &stored =
-		gStaticTextureReplacementResolveCache[originalHash];
-	stored.tableGeneration = table->reloadGeneration;
-	stored.defaultSrv = resource->drawSrvCpu;
-	stored.hasDefaultSrv = true;
-	ReleaseSRWLockExclusive(&gStaticTextureReplacementResolveLock);
-
-	*outSrv = resource->drawSrvCpu;
-	if (outResource)
-		*outResource = resource->drawSrvTextureResource;
+	view = std::move(pinned);
 	return true;
 }
 
+bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shared_ptr<const DX12TextureView> &pinned,
+	UINT64 generation)
+{
+	if (!pinned || !pinned->resource) {
+		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+		const bool current = generation == gReloadGeneration;
+		if (current) {
+			// The terminal name also lets independent CS use its own reflected
+			// dimension when this empty reference is bound to another register.
+			const auto found = gLoadedResources.find(name);
+			if (found != gLoadedResources.end()) {
+				ReleaseLoadedResourceObjects(&found->second);
+				found->second = DX12LoadedResource{};
+				found->second.name = name;
+			}
+			gResourceAliases.Add(name, L"null");
+		}
+		ReleaseSRWLockExclusive(&gModLock);
+		return current;
+	}
+	const auto physical = pinned->resource->GetDesc();
+	const auto &view = pinned->desc;
+	DX12CapturedTextureRange range;
+	if (view.Format == DXGI_FORMAT_UNKNOWN || !range.Set(physical, view, pinned->gameAllocation))
+		return false;
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	if (generation != gReloadGeneration) {
+		ReleaseSRWLockExclusive(&gModLock);
+		return false;
+	}
+	auto &entry = gLoadedResources[name];
+	if (entry.primaryTextureView == pinned) {
+		gResourceAliases.Remove(name);
+		ReleaseSRWLockExclusive(&gModLock);
+		return true;
+	}
+	ReleaseLoadedResourceObjects(&entry);
+	entry = DX12LoadedResource();
+	entry.name = name;
+	entry.path = L"<captured>";
+	entry.drawSrvWidth = static_cast<UINT>(physical.Width);
+	entry.drawSrvHeight = physical.Height;
+	entry.drawSrvMipLevels = physical.MipLevels;
+	entry.drawSrvFormat = view.Format;
+	entry.drawSrvDimension = view.ViewDimension;
+	entry.capturedTexture = range;
+	entry.primaryTextureView = pinned;
+	pinned->resource.CopyTo(&entry.drawSrvTextureResource);
+	pinned->heap.CopyTo(&entry.drawSrvHeap);
+	entry.drawSrvCpu = pinned->cpu;
+	if (gResourceAliases.HasAny())
+		gResourceAliases.Remove(name);
+	ReleaseSRWLockExclusive(&gModLock);
+	DX12_LOG("DX12ResourceAliasDiag",
+		"event=capture_saved name=%S resource=%p format=%u width=%u height=%u mips=%u",
+		name.c_str(), pinned->resource.Get(), static_cast<UINT>(view.Format), static_cast<UINT>(physical.Width),
+		physical.Height, physical.MipLevels);
+	return true;
+}
+
+std::shared_ptr<const DX12TextureView> DX12ResolveStaticTextureReplacementSrv(
+	ID3D12Device *device, uint32_t originalHash, const DescriptorRecord &source)
+{
+	const auto table = LoadStaticTextureReplacementSnapshot();
+	if (!device || !table || !table->enabled)
+		return {};
+	const auto entry = table->byHash.find(originalHash);
+	if (entry == table->byHash.end())
+		return {};
+	auto name = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(entry->second.resourceName);
+	if (gResourceAliases.HasAny())
+		name = gResourceAliases.Resolve(name);
+	if (name.empty() || !DX12DdsTextureLoadUtils::EnsureResidentTexture(device, name))
+		return {};
+
+	DX12DescriptorSummary original{};
+	original.hasSrvDesc = source.hasDesc;
+	if (source.hasDesc)
+		original.srvDesc = source.srv;
+	original.resourceDesc = source.resource->GetDesc();
+	original.hasResourceDesc = true;
+	original.viewFormat = source.hasDesc ? source.srv.Format : original.resourceDesc.Format;
+
+	Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+	UINT64 key = 0, gameAllocation = 0;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	auto resident = gLoadedResources.find(name);
+	if (gReloadGeneration == table->reloadGeneration && resident != gLoadedResources.end() &&
+		resident->second.drawSrvTextureResource) {
+		auto &loaded = resident->second;
+		if (DX12DrawTextureSrvViewUtils::BuildViewContractSrvDesc(&loaded, original, &desc, nullptr)) {
+			key = DX12DrawTextureSrvViewUtils::HashSrvDesc(desc);
+			auto cached = loaded.staticViews.find(key);
+			if (cached != loaded.staticViews.end()) {
+				auto result = cached->second->device == device ? cached->second : nullptr;
+				ReleaseSRWLockShared(&gModLock);
+				return result;
+			}
+			texture = loaded.drawSrvTextureResource;
+			gameAllocation = loaded.capturedTexture.allocation;
+		}
+	}
+	ReleaseSRWLockShared(&gModLock);
+	if (!texture)
+		return {};
+
+	Microsoft::WRL::ComPtr<ID3D12Device> owner;
+	if (FAILED(texture->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != device)
+		return {};
+	auto view = std::make_shared<DX12TextureView>();
+	view->device = device;
+	view->gameAllocation = gameAllocation;
+	view->resource = std::move(texture);
+	view->desc = desc;
+	if (!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, view->heap.GetAddressOf()))
+		return {};
+	view->cpu = view->heap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateShaderResourceView(view->resource.Get(), &view->desc, view->cpu);
+	std::shared_ptr<const DX12TextureView> result;
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	resident = gLoadedResources.find(name);
+	if (gReloadGeneration == table->reloadGeneration && resident != gLoadedResources.end() &&
+		resident->second.drawSrvTextureResource == view->resource.Get())
+		result = resident->second.staticViews.try_emplace(key, view).first->second;
+	ReleaseSRWLockExclusive(&gModLock);
+	return result;
+}
 
 bool DX12StaticTextureReplacementAllDescriptorOverridesStatic()
 {
@@ -886,7 +1027,7 @@ bool DX12ResolveStaticIaReplacement(
 }
 
 
-const Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayChannel::ResolveInputBuffer(const std::wstring &name)
+Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayChannel::ResolveInputBuffer(const std::wstring &name)
 {
 	auto [entry, inserted] = mInputBuffers.try_emplace(name);
 	auto &buffer = entry->second;
@@ -900,30 +1041,100 @@ const Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayCh
 			[&](const auto &item) { return !_wcsicmp(item.first.c_str(), name.c_str()); });
 	if (config == gModResources.end() || config->second.recordingComputeResource || !ResourceConfigLooksLikeBuffer(config->second))
 		return buffer;
-	const auto *loaded = EnsureLoadedResourceForPreSkin(mDevice, config->first);
-	if (!loaded || !loaded->resource)
+	if (!EnsureLoadedResourceForPreSkin(mDevice, config->first))
+		return buffer;
+	UINT elementStride = 0;
+	UINT64 byteWidth = 0;
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	D3D12_INDEX_BUFFER_VIEW view{};
+	AcquireSRWLockShared(&gModLock);
+	const auto found = gLoadedResources.find(config->first);
+	if (found != gLoadedResources.end()) {
+		buffer.resource = found->second.resource;
+		elementStride = found->second.stride;
+		view = found->second.IndexView();
+		byteWidth = found->second.byteWidth;
+		format = found->second.format;
+	}
+	ReleaseSRWLockShared(&gModLock);
+	if (!buffer.resource)
 		return buffer;
 	Microsoft::WRL::ComPtr<ID3D12Device> owner;
-	if (FAILED(loaded->resource->GetDevice(IID_PPV_ARGS(&owner))))
+	if (FAILED(buffer.resource->GetDevice(IID_PPV_ARGS(&owner))))
 		return buffer;
 	// Recreate the resource on this device when the scene cache belongs to a previous primary device.
-	DX12ResidentResourceBuildResult local;
-	if (DX12Wrapper::Unwrap(owner.Get()) == DX12Wrapper::Unwrap(mDevice)) {
-		buffer.resource = loaded->resource;
-	} else {
+	if (DX12Wrapper::Unwrap(owner.Get()) != DX12Wrapper::Unwrap(mDevice)) {
+		DX12ResidentResourceBuildResult local;
 		BuildLoadedBufferResource(mDevice, config->first, config->second, gBaseDir, &local);
 		if (!local.available)
 			return buffer;
-		loaded = &local.resource;
 		buffer.resource.Attach(local.resource.resource);
+		elementStride = local.resource.stride;
+		view = local.resource.IndexView();
+		byteWidth = local.resource.byteWidth;
+		format = local.resource.format;
 	}
-	const auto view = loaded->IndexView();
-	if (config->second.format.empty() || loaded->format == DXGI_FORMAT_R16_UINT || loaded->format == DXGI_FORMAT_R32_UINT)
+	if ((!config->second.filename.empty() || !config->second.data.empty()) &&
+		!MigotoIniCommandListUtils::StartsWithI(config->second.type, L"RW")) {
+		buffer.argumentSource = config->first;
+		buffer.argumentBytes = byteWidth;
+	}
+	if (config->second.format.empty() || format == DXGI_FORMAT_R16_UINT || format == DXGI_FORMAT_R32_UINT)
 		buffer.index = view;
-	const UINT stride = migoto::BufferBindingStride(loaded->stride, loaded->format, view.SizeInBytes);
+	const auto stride = migoto::BufferBindingStride(elementStride, format, view.SizeInBytes);
 	if (stride && stride <= D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
 		buffer.vertex = {view.BufferLocation, view.SizeInBytes, stride};
 	return buffer;
+}
+
+bool Bunny::DX12PresentOverlayChannel::PrepareIndirectDraw(const std::wstring &name, UINT offset, bool indexed,
+	UINT availableIndices, bool inspectWork, IndirectDraw &draw)
+{
+	const UINT bytes = indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS);
+	auto &input = ResolveInputBuffer(name);
+	if (input.argumentSource.empty() || !DX12IndirectCommand::Fits(input.argumentBytes, offset, bytes))
+		return false;
+	// A buffer that acquired a separate GPU-writable allocation no longer has
+	// authoritative argument bytes in the Present channel's immutable upload.
+	{
+		AcquireSRWLockShared(&gModLock);
+		const auto source = gLoadedResources.find(input.argumentSource);
+		const bool usable = source != gLoadedResources.end() && source->second.resource &&
+			!source->second.primaryTextureView && !std::atomic_ref(source->second.uavResource).load(std::memory_order_acquire);
+		ReleaseSRWLockShared(&gModLock);
+		if (!usable)
+			return false;
+	}
+	const auto readArguments = [&](auto &args, UINT64 &cachedOffset) {
+		if (cachedOffset == offset)
+			return true;
+		void *data = nullptr;
+		const D3D12_RANGE read{offset, SIZE_T(offset) + sizeof(args)}, noWrite{};
+		if (FAILED(input.resource->Map(0, &read, &data)))
+			return false;
+		std::memcpy(&args, static_cast<const BYTE *>(data) + offset, sizeof(args));
+		input.resource->Unmap(0, &noWrite);
+		cachedOffset = offset;
+		return true;
+	};
+	bool hasWork = true;
+	if (indexed) {
+		auto &args = input.indexedArguments;
+		if (!readArguments(args, input.lastIndexedOffset) || args.StartIndexLocation > availableIndices ||
+			args.IndexCountPerInstance > availableIndices - args.StartIndexLocation)
+			return false;
+		hasWork = args.IndexCountPerInstance && args.InstanceCount;
+	} else if (inspectWork) {
+		// Only elements with preset commands need the non-indexed counts.
+		auto &args = input.drawArguments;
+		hasWork = readArguments(args, input.lastDrawOffset) && args.VertexCountPerInstance && args.InstanceCount;
+	}
+	auto &signature = indexed ? mIndexedDrawSignature : mDrawSignature;
+	if (!signature)
+		signature = DX12IndirectCommand::CreateSignature(mDevice, indexed ?
+			D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, bytes);
+	draw = {signature.Get(), input.resource.Get(), hasWork};
+	return draw.signature != nullptr;
 }
 
 // Rebind the full prefix touched by either draw so null bindings clear old IA slots.
@@ -950,15 +1161,50 @@ UINT Bunny::DX12PresentOverlayChannel::BindVertexBuffers(ID3D12GraphicsCommandLi
 
 static std::atomic<bool> sHasRetiredLoadedResources{false};
 
+// The last strong reference to a captured game texture can run tracking callbacks.
+// Keep one owner until every descriptor copy has gone and release it outside
+// descriptor and mod locks, including when F10 retires a loader generation.
+static std::mutex retiredViewsLock;
+static std::vector<std::shared_ptr<const DX12TextureView>> retiredViews;
+static std::atomic<bool> hasRetiredViews{false};
+
+static void RetireStaticViews(DX12LoadedResource &resource)
+{
+	if (resource.staticViews.empty())
+		return;
+	{
+		std::lock_guard lock(retiredViewsLock);
+		for (auto &[key, view] : resource.staticViews)
+			if (view.use_count() > 1)
+				retiredViews.push_back(std::move(view));
+		hasRetiredViews.store(!retiredViews.empty(), std::memory_order_release);
+	}
+	resource.staticViews.clear();
+}
+
+static void CollectRetiredStaticViews()
+{
+	if (!hasRetiredViews.load(std::memory_order_acquire))
+		return;
+	std::vector<std::shared_ptr<const DX12TextureView>> expired;
+	std::unique_lock lock(retiredViewsLock, std::try_to_lock);
+	if (!lock)
+		return;
+	std::erase_if(retiredViews, [&](auto &view) {
+		if (view.use_count() != 1)
+			return false;
+		expired.push_back(std::move(view));
+		return true;
+	});
+	hasRetiredViews.store(!retiredViews.empty(), std::memory_order_release);
+}
+
 void ReleaseLoadedResourcesLocked()
 {
-	for (auto &item : gLoadedResources) {
-		DX12RetiredLoadedResource retired;
-		retired.resource = item.second;
-		retired.retirePresent = DX12RuntimeState::GetPresentCount();
-		gRetiredLoadedResources.push_back(retired);
-		item.second = DX12LoadedResource();
-	}
+	DX12DrawTextureCaptureUtils::ClearNullViewsLocked();
+	const LONG present = DX12RuntimeState::GetPresentCount();
+	for (auto &[name, resource] : gLoadedResources)
+		gRetiredLoadedResources.push_back({std::move(resource), present});
 	gLoadedResources.clear();
 	sHasRetiredLoadedResources.store(!gRetiredLoadedResources.empty(), std::memory_order_relaxed);
 }
@@ -966,6 +1212,7 @@ void ReleaseLoadedResourcesLocked()
 
 void RetireExpiredLoadedResources()
 {
+	CollectRetiredStaticViews();
 	if (!sHasRetiredLoadedResources.load(std::memory_order_relaxed) || !TryAcquireSRWLockExclusive(&gModLock))
 		return;
 	std::vector<DX12RetiredLoadedResource> expired;
@@ -996,7 +1243,7 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 	}
 	if (resource->uavResource) {
 		RetirePreSkinResource(resource->uavResource);
-		resource->uavResource = nullptr;
+		std::atomic_ref(resource->uavResource).store(nullptr, std::memory_order_release);
 	}
 	if (resource->uavHeap) {
 		RetirePreSkinDescriptorHeap(resource->uavHeap);
@@ -1030,5 +1277,7 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 	}
 	resource->drawSrvCompatibleHeaps.clear();
 	resource->drawSrvCompatibleCpus.clear();
+	RetireStaticViews(*resource);
+	resource->primaryTextureView.reset();
 	resource->drawSrvCpu = {};
 }

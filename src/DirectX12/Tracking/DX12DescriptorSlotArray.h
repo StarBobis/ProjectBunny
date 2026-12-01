@@ -77,7 +77,9 @@ static void CopyRecordValueForSlot(DescriptorRecord *dest, const DescriptorRecor
 		dest->kind = src.kind;
 	dest->kindId = src.kindId;
 	dest->valueId = src.valueId;
-	dest->staticReplacementGeneration = src.staticReplacementGeneration;
+	if (dest->staticReplacement != src.staticReplacement)
+		dest->staticReplacement = src.staticReplacement;
+	dest->viewResourceGeneration = src.viewResourceGeneration;
 	dest->descriptorHuntHash = src.descriptorHuntHash;
 	dest->cpuHandle = destCpuHandle;
 	dest->resource = src.resource;
@@ -86,6 +88,7 @@ static void CopyRecordValueForSlot(DescriptorRecord *dest, const DescriptorRecor
 	// COM references.
 	dest->ownsResource = false;
 	dest->counterResource = src.counterResource;
+	dest->counterResourceGeneration = src.counterResourceGeneration;
 	dest->ownsCounterResource = false;
 	dest->resourceDesc = src.resourceDesc;
 	dest->hasResourceDesc = src.hasResourceDesc;

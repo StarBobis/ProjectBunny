@@ -29,6 +29,13 @@
 // Entry points of this module, defined in DX12CommandListExecutor.cpp. They are
 // declared here rather than in the mod-runtime internal header, so this header
 // names its own interface instead of depending on its splice position.
+void DX12DumpNamedBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const DX12CustomComputeSession *session, UINT64 generation, const Bunny::CommandListAction &action);
+
+void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const DX12CustomComputeSession *session, UINT64 generation, MigotoCommandVmUtils::State &vm,
+	const Bunny::CommandListAction &action);
+
 float DX12ReadBoundShaderFilter(ID3D12GraphicsCommandList *commandList, size_t stage);
 
 bool AppendResourceViewsForCommandList(
@@ -71,9 +78,24 @@ const DX12IaBufferHash *FindIaVertexSlot(
 
 
 inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
-	const Bunny::CommandListAction &action, bool includePost)
+	const Bunny::CommandListAction &action, bool includePost,
+	const Bunny::CommandFrameLimits *frameLimits = nullptr)
 {
 	switch (action.kind) {
+	case Bunny::CommandListActionKind::AnalyseOptions:
+		if (vm.Active())
+			DX12AnalysisOptions::Call::Trigger(action.args[0]);
+		return true;
+	case Bunny::CommandListActionKind::SignalPreset:
+		if (vm.Active() && action.presetCommand)
+			action.presetCommand->Run();
+		return true;
+	case Bunny::CommandListActionKind::ResetPerFrameLimit:
+		if (vm.Active()) {
+			if (auto *limit = Bunny::FindCommandFrameLimit(frameLimits, action.commandList, &action.value))
+				limit->Reset();
+		}
+		return true;
 	case Bunny::CommandListActionKind::ControlFlow: {
 		DX12_PROF_STAGE_SCOPE(ModVmEvaluateBranch);
 		vm.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
@@ -104,13 +126,10 @@ inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 	}
 }
 
-inline bool ResolveDx12Draw(MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action, DX12ModIaReplacement::DrawCall &draw)
+inline bool ResolveDx12CommandArguments(MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action,
+	std::array<uint32_t, 5> &args)
 {
-	if (action.drawExpressions.empty()) {
-		draw = DX12ModIaReplacement::DrawCall::FromAction(action, action.args);
-		return true;
-	}
-	auto args = std::to_array(action.args);
+	args = std::to_array(action.args);
 	for (const auto &[index, text] : action.drawExpressions) {
 		using Parser = MigotoCommandVmUtils::ExpressionParser;
 		Parser parser(text, vm.Context(action.iniNamespace), Parser::Mode::Validated);
@@ -121,8 +140,30 @@ inline bool ResolveDx12Draw(MigotoCommandVmUtils::State &vm, const Bunny::Comman
 			return false;
 		args[index] = static_cast<uint32_t>(static_cast<int64_t>(value));
 	}
+	return true;
+}
+
+inline bool ResolveDx12Draw(MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action, DX12ModIaReplacement::DrawCall &draw)
+{
+	if (action.drawExpressions.empty()) {
+		draw = DX12ModIaReplacement::DrawCall::FromAction(action, action.args);
+		return true;
+	}
+	std::array<uint32_t, 5> args;
+	if (!ResolveDx12CommandArguments(vm, action, args))
+		return false;
 	draw = DX12ModIaReplacement::DrawCall::FromAction(action, args.data());
 	return true;
+}
+
+inline bool ResolveDx12Dispatch(MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action,
+	std::array<UINT, 3> &groups)
+{
+	std::array<uint32_t, 5> args;
+	if (action.argCount != groups.size() || !ResolveDx12CommandArguments(vm, action, args))
+		return false;
+	std::copy_n(args.begin(), groups.size(), groups.begin());
+	return std::all_of(groups.begin(), groups.end(), [](UINT n) { return n <= D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION; });
 }
 
 inline std::vector<float> SnapshotDx12ElementIniParams()
@@ -136,6 +177,11 @@ inline std::vector<float> SnapshotDx12ElementIniParams()
 			return found == globals.end() ? 0.0 : found->second;
 		});
 }
+
+struct DX12AssignedDescriptor {
+	std::vector<DX12ResolvedGraphicsSrvBinding> bindings;
+	std::shared_ptr<const DX12TextureView> texture;
+};
 
 class DX12CommandListExecutorScratch
 {
@@ -165,7 +211,7 @@ public:
 		DX12TextureOverrideTargetCacheKeyHash> graphicsSrvTextureOverrideCache;
 	std::unordered_map<
 		DX12TextureOverrideTargetCacheKey,
-		std::vector<DX12ResolvedGraphicsSrvBinding>,
+		DX12AssignedDescriptor,
 		DX12TextureOverrideTargetCacheKeyHash> shaderResourceOverrideBindingsByTarget;
 	std::unordered_map<
 		DX12TextureOverrideTargetCacheKey,
@@ -327,9 +373,20 @@ public:
 		mVm.shaderFilter = [](const void *context, size_t stage) {
 			return DX12ReadBoundShaderFilter(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, stage);
 		};
-		mVm.pixelSrvContext = this;
+		mVm.drawContext = this;
+		mVm.drawHasOverride = [](void *context) {
+			return static_cast<DX12CommandListExecutor *>(context)->ReadDrawHasOverride();
+		};
 		mVm.pixelSrvProperty = [](void *context, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty property) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadOriginalPixelSrvProperty(slot, property);
+		};
+		mVm.boundSrvFormat = [](const void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot) {
+			return static_cast<const DX12CommandListExecutor *>(context)->ReadBoundSrvFormat(stage, slot);
+		};
+		mVm.resourceDeclared = DX12NamedResourceDeclared;
+		mVm.resourceProperty = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {
+			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
+			return DX12ReadNamedResourceProperty(executor.mDevice, executor.mCommandList, executor.mComputeSession.get(), name, ns, property);
 		};
 		mVm.resourceSize = [](const void *context, const std::wstring &name, std::wstring_view iniNamespace) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
@@ -379,9 +436,15 @@ public:
 	void AdoptDirectDescriptorPrefilterCache()
 	{
 		const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
-		if (!tlsDirectDescriptorPrefilterCache.MatchesInvocation(
+		if (tlsDirectDescriptorPrefilterCache.matchesByTarget.empty())
+			return;
+		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+		if (!runtime || !tlsDirectDescriptorPrefilterCache.MatchesInvocation(
 				reloadGeneration,
 				mCommandList,
+				runtime,
+				GetGraphicsSrvCacheKey(*runtime),
+				tlsDirectDescriptorPrefilterCache.targetPlanFingerprint,
 				mVm.call.VertexCount,
 				mVm.call.IndexCount,
 				mVm.call.InstanceCount,
@@ -422,7 +485,7 @@ public:
 	}
 
 	// False propagates handling=abort to the caller of a nested run.
-	static bool RunKeyCommandPhase(const std::wstring &name, bool post, unsigned depth = 0);
+	static bool RunKeyCommandPhase(const std::wstring &name, bool post, unsigned depth = 0, IDXGISwapChain *swapChain = nullptr);
 
 	void RunShaderOverride(const Bunny::ShaderOverrideConfig &config)
 	{
@@ -525,6 +588,21 @@ public:
 		AppendOrderedDraw(std::move(draw));
 	}
 
+	void AppendIndirectDraw(const Bunny::CommandListAction &action)
+	{
+		observedDynamicCommandState = true;
+		if (!mDevice || !mCommandList || !mComputeSession || action.argCount != 1 ||
+			mVm.call.type == DrawCall::Dispatch || mVm.call.type == DrawCall::DispatchIndirect)
+			return;
+		std::array<uint32_t, 5> args;
+		if (!ResolveDx12CommandArguments(mVm, action, args))
+			return;
+		DX12ModIaReplacement::DrawCall draw;
+		draw.indirect = DX12CaptureIndirectDraw(mDevice, mCommandList, *mComputeSession, action.resource, args[0]);
+		if (draw.indirect)
+			AppendOrderedDraw(std::move(draw));
+	}
+
 	void RunLinkedDrawList(const Bunny::CommandListAction &action, const Bunny::CommandListConfig &config,
 		int depth, bool includePost, const DX12TextureOverrideMatch *thisMatch)
 	{
@@ -540,6 +618,9 @@ public:
 			mUseDirectDrawLayout = true;
 		RunCommandList(config, depth, includePost, thisMatch);
 		mUseDirectDrawLayout = previousDirectLayout;
+		if (mComputeSession && std::any_of(mReplacement->draws.begin() + first, mReplacement->draws.end(),
+			[](const auto &draw) { return bool(draw.indirect); }))
+			return;
 		if (action.preferDirectDrawBatch && mReplacement->draws.size() > first + 2 &&
 			mReplacement->dispatches.size() == dispatchCount) {
 			mReplacement->draws[first].directBatchDrawCount = mReplacement->draws.size() - first;
@@ -569,11 +650,20 @@ public:
 		mPendingLayout.clear();
 	}
 
-	void PrepareOriginalLayout()
+	void PrepareOriginalDraw()
 	{
 		if (mReplacement && !mReplacement->skip) {
 			FlushInputLayout();
-			mReplacement->originalLayoutPipeline = mActiveLayoutPipeline;
+			auto &draw = mReplacement->originalDraw;
+			draw.callerPipeline = mActiveLayoutPipeline;
+			if (mOrderedGraphicsSrvPatches && !mOrderedGraphicsSrvPatches->empty()) {
+				// With a single game draw the normal mirror path can consume the
+				// final vector directly. Explicit draws keep their own snapshots.
+				if (mReplacement->draws.empty() && mReplacement->drawSrvPatches.empty() && mOrderedGraphicsSrvPatches.use_count() == 1)
+					mReplacement->drawSrvPatches = std::move(*mOrderedGraphicsSrvPatches);
+				else
+					draw.orderedSrvPatches = mOrderedGraphicsSrvPatches;
+			}
 		}
 	}
 
@@ -613,11 +703,11 @@ public:
 	{
 		if (!mReplacement)
 			return;
-		DX12ModIaReplacement::DispatchCall dispatch;
-		dispatch.groupsX = action.args[0];
-		dispatch.groupsY = action.args[1];
-		dispatch.groupsZ = action.args[2];
-		mReplacement->dispatches.push_back(dispatch);
+		observedDynamicCommandState |= !action.drawExpressions.empty();
+		std::array<UINT, 3> groups;
+		if (!ResolveDx12Dispatch(mVm, action, groups))
+			return;
+		mReplacement->dispatches.push_back({groups[0], groups[1], groups[2]});
 		MarkChanged();
 	}
 
@@ -713,6 +803,29 @@ public:
 		}
 	}
 
+	// A null assignment needs a real descriptor of the destination's type.
+	void QueueGraphicsSrv(const Bunny::CommandListTarget &target, const std::wstring &name,
+		const std::shared_ptr<const DX12TextureView> &view)
+	{
+		if (!mReplacement)
+			return;
+		std::vector<DX12CurrentShaderResourceBinding> native;
+		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList, false,
+			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &native))
+			return;
+		std::vector<DX12DrawSrvPatchRequest> requests;
+		const bool pixel = target.stage == Bunny::CommandListShaderStage::Pixel;
+		for (const auto &binding : native) {
+			if (!DescriptorBindingMatchesTarget(binding, target) || !DX12DrawSrvReplacementUtils::BindingCanBePatched(binding))
+				continue;
+			auto selected = view ? view : DX12DrawTextureCaptureUtils::NullView(mDevice, mCommandList,
+				target, binding.hasDescriptor ? &binding.descriptor : nullptr, mReloadGeneration);
+			DX12DrawSrvReplacementUtils::AddOrReplaceRequest(binding, selected, name, false, pixel ? "ps-t" : "vs-t", &requests);
+		}
+		if (!requests.empty())
+			DX12DrawSrvReplacementUtils::QueueRequests(requests, &WritableOrderedSrvPatches());
+	}
+
 	bool ApplySetDescriptorResourceAction(
 		const Bunny::CommandListTarget &target,
 		const std::wstring &resourceName,
@@ -725,8 +838,11 @@ public:
 			return false;
 		}
 		DX12_PROF_STAGE_SCOPE(DrawModSetDescriptorResource);
-		if (target.stage == Bunny::CommandListShaderStage::Compute)
-			RememberCustomComputeResource(target, resourceName);
+		if (target.stage == Bunny::CommandListShaderStage::Compute) {
+			observedDynamicCommandState |= preserveSrvOnNull;
+			if (!RememberCustomComputeResource(target, resourceName, preserveSrvOnNull))
+				return true;
+		}
 		const DX12TextureOverrideTargetCacheKey cacheKey = {
 			static_cast<uint32_t>(target.kind),
 			static_cast<uint32_t>(target.stage),
@@ -735,69 +851,71 @@ public:
 		const bool graphicsSrv = target.kind == Bunny::CommandListTargetKind::ShaderResource &&
 			(target.stage == Bunny::CommandListShaderStage::Pixel ||
 			 target.stage == Bunny::CommandListShaderStage::Vertex);
-		const auto clearOrderedSlot = [&] {
+		if (graphicsSrv)
+			observedDynamicCommandState = true;
+		const auto reference = graphicsSrv ? DX12ComputeResourceRef::Capture(resourceName) : DX12ComputeResourceRef{};
+		const auto &source = graphicsSrv ? reference.name : resourceName;
+		const auto discardSlotPatch = [&] {
 			if (!graphicsSrv)
 				return;
-			if (target.stage == Bunny::CommandListShaderStage::Pixel)
-				mPixelShaderResourceNames.erase(target.slot);
-			const auto matchesTarget = [&target](const auto &patch) {
-					return DescriptorBindingMatchesTarget(patch.binding, target);
-			};
-			if (mOrderedGraphicsSrvPatches &&
-				std::any_of(mOrderedGraphicsSrvPatches->begin(), mOrderedGraphicsSrvPatches->end(), matchesTarget))
-				std::erase_if(WritableOrderedSrvPatches(), matchesTarget);
-			if (mShaderResourceOverrideBindingsByTarget.erase(cacheKey)) {
-				InvalidateGraphicsSrvBindingCaches();
-				InvalidateTargetCaches();
-			}
+			const auto matches = [&target](const auto &p) { return OrderedPatchMatches(p, target); };
+			if (mOrderedGraphicsSrvPatches && std::any_of(mOrderedGraphicsSrvPatches->begin(), mOrderedGraphicsSrvPatches->end(), matches))
+				std::erase_if(WritableOrderedSrvPatches(), matches);
 		};
-		if (graphicsSrv && !_wcsicmp(resourceName.c_str(), L"null")) {
-			if (!preserveSrvOnNull)
-				clearOrderedSlot();
+		const auto unbind = [&] {
+			discardSlotPatch();
+			if (mUseDirectDrawLayout && mReplacement)
+				DX12QueueDirectDrawTexture(mDevice, mCommandList, target, L"null", mReloadGeneration, WritableOrderedSrvPatches());
+			else
+				QueueGraphicsSrv(target, L"null", {});
+			mShaderResourceOverrideBindingsByTarget[cacheKey] = {};
+			if (target.stage == Bunny::CommandListShaderStage::Pixel)
+				mPixelShaderResourceNames[target.slot] = L"null";
+			InvalidateGraphicsSrvBindingCaches();
+			InvalidateTargetCaches();
+		};
+		if (graphicsSrv && !_wcsicmp(source.c_str(), L"null")) {
+			// DX11 handles a literal EMPTY source before testing unless_null.
+			if (!preserveSrvOnNull || !_wcsicmp(reference.view.c_str(), L"null"))
+				unbind();
 			return true;
 		}
 		if (graphicsSrv && mUseDirectDrawLayout && mReplacement) {
-			if (DX12QueueDirectDrawTexture(mDevice, mCommandList, target, resourceName, WritableOrderedSrvPatches()))
-				return true;
-			if (!preserveSrvOnNull)
-				clearOrderedSlot();
-			return false;
+			const bool queued = DX12QueueDirectDrawTexture(mDevice, mCommandList, target, source,
+				mReloadGeneration, WritableOrderedSrvPatches());
+			if (queued || !preserveSrvOnNull) {
+				if (!queued)
+					discardSlotPatch();
+				if (target.stage == Bunny::CommandListShaderStage::Pixel) {
+					if (queued)
+						mPixelShaderResourceNames[target.slot] = source;
+					else
+						mPixelShaderResourceNames.erase(target.slot);
+				}
+				if (mShaderResourceOverrideBindingsByTarget.erase(cacheKey)) {
+					InvalidateGraphicsSrvBindingCaches();
+					InvalidateTargetCaches();
+				}
+			}
+			return queued;
 		}
 		std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
-		DX12LoadedResource *drawTexture = nullptr;
+		std::shared_ptr<const DX12TextureView> drawTexture;
+		std::wstring selectedName;
 		if (!BuildResolvedDescriptorBindingsForResourceOverride(
 				mDevice,
 				mCommandList,
 				target,
-				resourceName,
+				source,
 				&resolvedBindings,
-				&drawTexture)) {
-			if (!preserveSrvOnNull)
-				clearOrderedSlot();
+				&drawTexture, &selectedName, graphicsSrv)) {
+			if (graphicsSrv && !preserveSrvOnNull)
+				unbind();
 			return false;
 		}
-		mShaderResourceOverrideBindingsByTarget[cacheKey] =
-			std::move(resolvedBindings);
-		if (graphicsSrv && mReplacement && drawTexture) {
-			const bool pixel = target.stage == Bunny::CommandListShaderStage::Pixel;
-			// The logical binding used by later INI checks is already resolved.
-			// Read only this native register to locate its physical descriptor.
-			std::vector<DX12CurrentShaderResourceBinding> nativeBindings;
-			std::vector<DX12DrawSrvPatchRequest> requests;
-			if (DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList, false,
-					D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &nativeBindings)) {
-				for (const auto &binding : nativeBindings) {
-					if (DescriptorBindingMatchesTarget(binding, target))
-						DX12DrawSrvReplacementUtils::AddOrReplaceRequest(mDevice, binding, drawTexture,
-							false, pixel ? "ps-t" : "vs-t", &requests);
-				}
-			}
-			if (!requests.empty()) {
-				auto &patches = WritableOrderedSrvPatches();
-				if (!DX12DrawSrvReplacementUtils::QueueRequests(requests, &patches) && patches.empty())
-					mOrderedGraphicsSrvPatches.reset();
-			}
-		}
+		mShaderResourceOverrideBindingsByTarget[cacheKey] = {std::move(resolvedBindings), drawTexture};
+		if (graphicsSrv && drawTexture)
+			QueueGraphicsSrv(target, selectedName, drawTexture);
 		// UI-texture bookkeeping: pixel-stage shader-resource assignments in
 		// the current run ("ps-t100 = ResourceFoo") are recorded by name so a
 		// following custom element draw can reproduce DX11's "current SRV
@@ -822,39 +940,33 @@ public:
 		return *mOrderedGraphicsSrvPatches;
 	}
 
-	// Runtime form of the "this = ResourceX" binding directive: replaces the
-	// SRV that matched the current override (thisMatch->thisSrvBinding) with
-	// the branch-selected resource. This mirrors what the static fast path
-	// (DX12DrawSrvReplacementUtils::ApplyConfig) does for top-level "this =",
-	// but runs inside the VM action stream so if/else branches choose which
-	// resource is applied. Without a matched this-target (descriptor-matched
-	// sections only) the action degrades to a no-op with a diagnostic.
+	// Apply a texture override to the descriptor that triggered its match.
 	bool ApplySetThisResourceAction(
-		const Bunny::CommandListAction &action,
+		const std::wstring &resourceName,
 		const DX12TextureOverrideMatch *thisMatch)
 	{
 		if (!mDevice || !mCommandList || !mReplacement)
 			return false;
-		if (!thisMatch || !thisMatch->hasThisSrvTarget || action.resource.empty()) {
+		if (!thisMatch || !thisMatch->hasThisSrvTarget || resourceName.empty()) {
 			// TIMING-build trace: conditional this= executed without a
 			// descriptor-matched target (e.g. the override fired on an IA
 			// binding, where "this" has no meaning) - the branch intent is
 			// visible even though nothing was replaced.
 			DX12_LOG("DX12SetThisResourceDiag",
 				"event=skipped_no_target resource=%S thisTarget=%d",
-				action.resource.c_str(), thisMatch ? (thisMatch->hasThisSrvTarget ? 1 : 0) : -1);
+				resourceName.c_str(), thisMatch ? (thisMatch->hasThisSrvTarget ? 1 : 0) : -1);
 			return false;
 		}
 		std::vector<DX12DrawSrvPatchRequest> requests;
 		const UINT added = DX12DrawSrvReplacementUtils::AddThisRequestFromMatch(
-			mDevice, mCommandList, thisMatch, action.resource, &requests);
+			mDevice, mCommandList, thisMatch, resourceName, &requests);
 		if (!added)
 			return false;
 		if (!DX12DrawSrvReplacementUtils::QueueRequests(requests, mReplacement))
 			return false;
 		DX12_LOG("DX12SetThisResourceDiag",
 			"event=applied resource=%S",
-			action.resource.c_str());
+			resourceName.c_str());
 		MarkChanged();
 		return true;
 	}
@@ -1012,40 +1124,8 @@ public:
 #endif
 		}
 
-		ApplyTextureOverrideDrawSrvResources(*config, compiledPlanView, match);
-	}
-
-	void ApplyTextureOverrideDrawSrvResources(
-		const Bunny::TextureOverrideConfig &config,
-		const DX12CompiledTextureOverridePlan *compiledPlan,
-		const DX12TextureOverrideMatch &match)
-	{
-		// Match the apply helpers' no-work gates before resolving all graphics
-		// descriptors. VM/IA actions above still execute on every invocation;
-		// this is not a cache of a positive override or of dynamic resources.
-		if (!mDevice || !mCommandList || !mReplacement)
-			return;
-		if (compiledPlan) {
-			if (compiledPlan->drawSrvResources.empty() &&
-				compiledPlan->drawReplaceThisResource.empty())
-				return;
-		} else if (config.drawPsSrvResources.empty() &&
-			config.drawVsSrvResources.empty() &&
-			config.drawReplaceThisResource.empty()) {
-			return;
-		}
-		DX12_PROF_STAGE_SCOPE(DrawPrepareSrvRequests);
-		const std::vector<DX12CurrentShaderResourceBinding> *graphicsSrvBindings =
-			GetGraphicsSrvBindings();
-		const bool drawSrvChanged = compiledPlan ?
-			DX12DrawSrvReplacementUtils::ApplyCompiledPlan(
-				mDevice, mCommandList, *compiledPlan, &match, mReplacement,
-				graphicsSrvBindings) :
-			DX12DrawSrvReplacementUtils::ApplyConfig(
-				mDevice, mCommandList, config, &match, mReplacement,
-				graphicsSrvBindings);
-		if (drawSrvChanged)
-			MarkChanged();
+		if (!config->drawReplaceThisResource.empty())
+			ApplySetThisResourceAction(config->drawReplaceThisResource, &match);
 	}
 
 	bool RunCompiledTextureOverridePlan(
@@ -1144,33 +1224,8 @@ public:
 				static_cast<uint32_t>(target.stage),
 				target.slot
 			};
-			auto overridden = mShaderResourceOverrideBindingsByTarget.find(cacheKey);
-			const std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindingsView = nullptr;
 			std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
-			if (overridden != mShaderResourceOverrideBindingsByTarget.end()) {
-				resolvedBindingsView = &overridden->second;
-			} else if (target.kind == Bunny::CommandListTargetKind::ShaderResource &&
-				(target.stage == Bunny::CommandListShaderStage::Vertex ||
-				 target.stage == Bunny::CommandListShaderStage::Pixel)) {
-				resolvedBindingsView = GetResolvedGraphicsSrvBindingsForTarget(target);
-			} else {
-				std::vector<DX12CurrentShaderResourceBinding> bindings;
-				if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
-						mCommandList,
-						target.stage == Bunny::CommandListShaderStage::Compute,
-						DescriptorRangeTypeForTarget(target.kind),
-						target.slot,
-						0,
-						&bindings) || bindings.empty()) {
-					return;
-				}
-				ResolveGraphicsSrvBindings(
-					mCommandList,
-					mDevice,
-					bindings,
-					&resolvedBindings);
-				resolvedBindingsView = &resolvedBindings;
-			}
+			const auto *resolvedBindingsView = ResolveTargetBindings(*snapshot, target, cacheKey, resolvedBindings);
 			if (!resolvedBindingsView || resolvedBindingsView->empty())
 				return;
 
@@ -1368,12 +1423,18 @@ public:
 							return DescriptorBindingMatchesTarget(binding, target);
 						}),
 					mGraphicsSrvBindings.end());
-				for (const DX12ResolvedGraphicsSrvBinding &resolved : overrideEntry.second)
+				for (const DX12ResolvedGraphicsSrvBinding &resolved : overrideEntry.second.bindings)
 					mGraphicsSrvBindings.push_back(resolved.binding);
 			}
 		}
 		return &mGraphicsSrvBindings;
 	}
+
+	bool ReadDrawHasOverride();
+	bool SlotHasDrawOverride(const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target);
+	const std::vector<DX12ResolvedGraphicsSrvBinding> *ResolveTargetBindings(
+		const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target,
+		const DX12TextureOverrideTargetCacheKey &key, std::vector<DX12ResolvedGraphicsSrvBinding> &scratch);
 
 	UINT64 ReadOriginalPixelSrvProperty(UINT slot, MigotoCommandVmUtils::PixelSrvProperty property)
 	{
@@ -1433,6 +1494,16 @@ public:
 			mTextureOverrideRuntimeSnapshot = SnapshotCommandExecutionRuntimeShared();
 		}
 		return mTextureOverrideRuntimeSnapshot;
+	}
+
+	// A nested run and a reset must consult the same load generation as this executor's plans.
+	std::shared_ptr<const Bunny::CommandListConfig> SnapshotCommandListConfig(const std::wstring &name)
+	{
+		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+		if (!snapshot)
+			return {};
+		const auto found = snapshot->commandLists.find(name);
+		return found == snapshot->commandLists.end() ? nullptr : found->second;
 	}
 
 	std::shared_ptr<const DX12CompiledTextureOverridePlan>
@@ -1498,17 +1569,39 @@ public:
 		return found != snapshot->end() && found->second.IsComputeOnly();
 	}
 
-	void RememberCustomComputeResource(const Bunny::CommandListTarget &target, const std::wstring &name)
+	bool RememberCustomComputeResource(const Bunny::CommandListTarget &target, const std::wstring &name, bool unlessNull)
 	{
-		if (target.kind != Bunny::CommandListTargetKind::ShaderResource &&
-			target.kind != Bunny::CommandListTargetKind::UnorderedAccessView)
-			return;
-		const auto type = target.kind == Bunny::CommandListTargetKind::ShaderResource ?
-			D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-		if (!_wcsicmp(name.c_str(), L"null"))
-			mComputeResources.erase({type, target.slot});
-		else
-			mComputeResources.insert_or_assign({type, target.slot}, name);
+		if (!mExecuteCommands)
+			return true;
+		const auto type = DescriptorRangeTypeForTarget(target.kind);
+		auto reference = DX12ComputeResourceRef::CaptureSlot(type, name, mDevice, mCommandList, mComputeSession.get(), unlessNull);
+		if (!reference)
+			return false;
+		mComputeResources.insert_or_assign({type, target.slot}, std::move(*reference));
+		return true;
+	}
+
+	bool DispatchCustomShader(const Bunny::DX12CustomShaderElementSpec &spec, const std::array<UINT, 3> &groups,
+		const float *localIniParams, UINT64 generation, const DX12NamedDispatchOffset *indirect = nullptr)
+	{
+		if (!mComputeSession)
+			mComputeSession = std::make_unique<DX12CustomComputeSession>();
+		return DX12RunCustomCompute(mDevice, mCommandList, spec, mComputeResources, groups, *mComputeSession,
+			localIniParams, generation, indirect);
+	}
+
+	bool DispatchCustomShaderAction(const Bunny::DX12CustomShaderElementSpec &spec, const Bunny::CommandListAction &action,
+		MigotoCommandVmUtils::State &vm, UINT64 generation)
+	{
+		if (action.kind == Bunny::CommandListActionKind::DispatchIndirect) {
+			std::array<uint32_t, 5> args;
+			if (action.argCount != 1 || !ResolveDx12CommandArguments(vm, action, args))
+				return false;
+			const DX12NamedDispatchOffset indirect{action.resource, args[0]};
+			return DispatchCustomShader(spec, {}, vm.localIniParams, generation, &indirect);
+		}
+		std::array<UINT, 3> groups;
+		return ResolveDx12Dispatch(vm, action, groups) && DispatchCustomShader(spec, groups, vm.localIniParams, generation);
 	}
 
 	bool RunCustomCompute(const Bunny::CommandListConfig &list, bool includePost)
@@ -1516,6 +1609,7 @@ public:
 		if (!Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(list.section))
 			return false;
 		mVm.computeDispatchSucceeded = false;
+		const auto generation = DX12ModGetReloadGenerationFast();
 		const auto snapshot = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
 		if (!snapshot)
 			return false;
@@ -1542,16 +1636,13 @@ public:
 				continue;
 			if (action.target.stage == Bunny::CommandListShaderStage::Compute &&
 				(action.kind == Bunny::CommandListActionKind::SetShaderResource ||
+				 action.kind == Bunny::CommandListActionKind::SetConstantBuffer ||
 				 action.kind == Bunny::CommandListActionKind::SetUnorderedAccessView)) {
-				RememberCustomComputeResource(action.target, action.resource);
+				RememberCustomComputeResource(action.target, action.resource, action.preserveSrvOnNull);
 			} else if (action.kind == Bunny::CommandListActionKind::ResourceAssignment) {
-				RegisterResourceAliasFromAction(action);
-			} else if (action.kind == Bunny::CommandListActionKind::Dispatch && action.argCount == 3) {
-				if (!mComputeSession)
-					mComputeSession = std::make_unique<DX12CustomComputeSession>();
-				const std::array groups{action.args[0], action.args[1], action.args[2]};
-				if (DX12RunCustomCompute(mDevice, mCommandList, found->second, mComputeResources,
-					groups, *mComputeSession, mVm.localIniParams)) {
+				ApplyResourceAssignment(action);
+			} else if (action.kind == Bunny::CommandListActionKind::Dispatch || action.kind == Bunny::CommandListActionKind::DispatchIndirect) {
+				if (DispatchCustomShaderAction(found->second, action, mVm, generation)) {
 					dispatched = true;
 					mChanged = true;
 					observedDynamicCommandState = true;
@@ -1594,25 +1685,21 @@ public:
 				mCommandList ?
 					DX12CommandListRuntime::GetStatePtrFast(mCommandList) :
 					nullptr;
-			const UINT64 descriptorQuerySerial =
-				(runtimeState && runtimeState->graphicsDescriptorQuerySerial) ?
-					runtimeState->graphicsDescriptorQuerySerial : 1;
-			if (!TryLoadResolvedGraphicsSrvBindings(
-					runtimeState,
-					descriptorQuerySerial,
-					&mResolvedGraphicsSrvBindings)) {
-				const std::vector<DX12CurrentShaderResourceBinding> *bindings =
-					GetGraphicsSrvBindings();
-				if (bindings) {
-					ResolveGraphicsSrvBindings(
-						mCommandList,
-						mDevice,
-						*bindings,
-						&mResolvedGraphicsSrvBindings);
-					StoreResolvedGraphicsSrvBindings(
-						runtimeState,
-						descriptorQuerySerial,
-						mResolvedGraphicsSrvBindings);
+			const auto snapshot = GetTextureOverrideRuntimeSnapshot();
+			const bool needHashes = snapshot && !snapshot->textureOverridesByHash.empty();
+			// Logical replacements belong to this executor. Share only physical,
+			// fully hashed bindings while the heap contents and root bindings agree.
+			auto *cache = runtimeState && needHashes && mShaderResourceOverrideBindingsByTarget.empty() ?
+				&runtimeState->resolvedGraphicsSrvs : nullptr;
+			const auto before = cache ? GetGraphicsSrvCacheKey(*runtimeState) : DX12GraphicsSrvCacheKey{};
+			if (cache && cache->valid && cache->key == before) {
+				mResolvedGraphicsSrvBindings = cache->bindings;
+			} else if (const auto *bindings = GetGraphicsSrvBindings()) {
+				ResolveGraphicsSrvBindings(needHashes, mCommandList, mDevice, *bindings, &mResolvedGraphicsSrvBindings);
+				if (cache && GetGraphicsSrvCacheKey(*runtimeState) == before) {
+					cache->key = before;
+					cache->bindings = mResolvedGraphicsSrvBindings;
+					cache->valid = true;
 				}
 			}
 		}
@@ -1730,7 +1817,7 @@ public:
 
 			std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
 			ResolveGraphicsSrvBindings(
-				mCommandList,
+				!snapshot->textureOverridesByHash.empty(), mCommandList,
 				mDevice,
 				bindings,
 				&resolvedBindings);
@@ -1776,11 +1863,11 @@ public:
 			target.stage = static_cast<Bunny::CommandListShaderStage>(overrideEntry.first.stage);
 			target.slot = overrideEntry.first.slot;
 			std::vector<DX12TextureOverrideMatch> resolvedMatches;
-			if (!overrideEntry.second.empty()) {
+			if (!overrideEntry.second.bindings.empty()) {
 				FindDescriptorTextureOverridesFromResolvedBindings(
 					snapshot.get(),
 					target,
-					overrideEntry.second,
+					overrideEntry.second.bindings,
 					mVm.call.VertexCount,
 					mVm.call.IndexCount,
 					mVm.call.InstanceCount,
@@ -1819,80 +1906,140 @@ public:
 	// Phase 3 capture mode: "ResourceX = ref ps-tN"/"ref vs-tN" executed at
 	// draw time snapshots the texture currently bound at that slot into the
 	// placeholder resource X (live reference, see DX12DrawTextureCaptureUtils).
-	bool TryCaptureResourceFromAction(const Bunny::CommandListAction &action)
+	static bool OrderedPatchMatches(const DX12ModIaReplacement::DrawSrvTablePatch &patch,
+		const Bunny::CommandListTarget &target)
 	{
-		if (!mDevice)
+		const auto stage = target.stage == Bunny::CommandListShaderStage::Vertex ?
+			D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
+		return !patch.compute && (patch.layoutOnlyStage == D3D12_SHADER_VISIBILITY_ALL || patch.layoutOnlyStage == stage) &&
+			DescriptorBindingMatchesTarget(patch.binding, target);
+	}
+
+	float ReadBoundSrvFormat(MigotoCommandVmUtils::SrvStage stage, UINT slot) const
+	{
+		if (stage == MigotoCommandVmUtils::SrvStage::Compute) {
+			const auto found = mComputeResources.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
+			if (found != mComputeResources.end())
+				return DX12AssignedComputeSrvFormat(mDevice, mCommandList, mComputeSession.get(), found->second);
+			return DX12BoundSrvFormat(mCommandList, true, slot);
+		}
+		const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, slot};
+		if (mOrderedGraphicsSrvPatches) {
+			for (const auto &patch : *mOrderedGraphicsSrvPatches) {
+				if (patch.textureView && OrderedPatchMatches(patch, target))
+					return patch.textureView->resource ? static_cast<float>(patch.textureView->desc.Format)
+						: ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			}
+		}
+		const DX12TextureOverrideTargetCacheKey key{static_cast<uint32_t>(target.kind), static_cast<uint32_t>(target.stage), slot};
+		const auto assigned = mShaderResourceOverrideBindingsByTarget.find(key);
+		if (assigned != mShaderResourceOverrideBindingsByTarget.end()) {
+			if (assigned->second.texture)
+				return static_cast<float>(assigned->second.texture->desc.Format);
+			if (assigned->second.bindings.empty())
+				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			const auto format = assigned->second.bindings.front().binding.descriptor.viewFormat;
+			return format ? static_cast<float>(format) : ResourcePropertyResult::UNKNOWN;
+		}
+		return DX12BoundSrvFormat(mCommandList, false, slot);
+	}
+
+	bool ReadGraphicsTexture(const Bunny::CommandListTarget &target, std::shared_ptr<const DX12TextureView> &view)
+	{
+		if (mOrderedGraphicsSrvPatches) {
+			for (const auto &patch : *mOrderedGraphicsSrvPatches) {
+				if (patch.textureView && OrderedPatchMatches(patch, target)) {
+					view = patch.textureView;
+					return true;
+				}
+			}
+		}
+		const DX12TextureOverrideTargetCacheKey key{static_cast<uint32_t>(target.kind),
+			static_cast<uint32_t>(target.stage), target.slot};
+		const auto assigned = mShaderResourceOverrideBindingsByTarget.find(key);
+		if (assigned != mShaderResourceOverrideBindingsByTarget.end()) {
+			view = assigned->second.texture;
+			return view || assigned->second.bindings.empty();
+		}
+		std::vector<DX12CurrentShaderResourceBinding> bindings;
+		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList, false,
+			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &bindings))
 			return false;
-		Bunny::CommandListTarget target;
-		const std::wstring targetText =
-			Bunny::DX12ResourceAliasStore::AliasTarget(action.value);
-		if (!Bunny::MigotoCommandListParser::ParseTarget(targetText, &target) ||
-		    target.kind != Bunny::CommandListTargetKind::ShaderResource)
-			return false;
-		const std::vector<DX12ResolvedGraphicsSrvBinding> *bindings =
-			GetResolvedGraphicsSrvBindingsForTarget(target);
-		if (!bindings)
-			return false;
-		const std::wstring name = Bunny::IniDocumentText::Trim(action.resource);
-		for (const DX12ResolvedGraphicsSrvBinding &resolved : *bindings) {
-			if (!resolved.binding.hasDescriptor)
-				continue;
-			if (DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
-					mDevice, name, resolved.binding.descriptor))
+		for (const auto &binding : bindings) {
+			if (binding.hasDescriptor && DescriptorBindingMatchesTarget(binding, target) &&
+				DX12DrawTextureCaptureUtils::ReadView(mDevice, binding.descriptor.cpuHandle, view))
 				return true;
 		}
 		return false;
 	}
 
-	// Phase 3 resource alias registration: "ResourceX = ref ResourceY"
-	// directives executed at draw time map X onto Y for every later name
-	// resolution. Capture-style "ref ps-tN" values take the capture path
-	// above; anything else (plain copies) is logged once as unsupported.
-	static bool RegisterResourceAlias(const Bunny::CommandListAction &action)
+	bool TryAssignTexture(const Bunny::CommandListAction &action, Bunny::ResourceCopyAdmission &admission)
 	{
-		if (const auto &reference = action.preparedResourceReference) {
-			if (reference->target.empty()) {
-				gResourceAliases.RemoveNormalized(reference->normalizedName);
-			} else if (gResourceAliases.AddNormalized(reference->normalizedName, reference->target)) {
-				DX12_LOG_DEBUG("DX12ResourceAliasDiag", "event=alias_added name=%S target=%S",
-					action.resource.c_str(), reference->target.c_str());
-			}
-			return true;
-		}
-		const auto name = Bunny::IniDocumentText::Trim(action.resource);
-		if (!_wcsicmp(Bunny::IniDocumentText::Trim(action.value).c_str(), L"null")) {
-			gResourceAliases.Remove(name);
-			return true;
-		}
-		const auto target = Bunny::DX12ResourceAliasStore::AliasTarget(action.value);
-		if (!MigotoIniCommandListUtils::StartsWithI(target, L"Resource"))
+		const auto source = DX12GraphicsTextureSource::Parse(action.value);
+		if (!source)
 			return false;
-		gResourceAliases.Add(name, Bunny::MigotoCommandListParserText::ResolveResourceReference(
-			target, action.iniNamespace));
-		DX12_LOG_DEBUG("DX12ResourceAliasDiag", "event=alias_added name=%S target=%S", name.c_str(), target.c_str());
+		std::shared_ptr<const DX12TextureView> view;
+		if (!source->resource.empty()) {
+			const auto name = Bunny::MigotoCommandListParserText::ResolveResourceReference(source->resource, action.iniNamespace);
+			const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+			const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(mDevice, mCommandList, mComputeSession.get(), resolved, view);
+			if (result == DX12NamedTextureResult::OtherResource || result == DX12NamedTextureResult::Unavailable)
+				return result == DX12NamedTextureResult::Unavailable; // Other resources use the buffer path.
+		} else if (!ReadGraphicsTexture(source->target, view)) {
+			DX12_LOG_DEBUG("DX12TextureCopy", "event=slot_unavailable source=%S", action.value.c_str());
+			return true;
+		}
+		if ((!view || !view->resource) && source->unlessNull)
+			return true;
+		if (view && view->resource && !admission.Enter())
+			return true;
+		if (source->copy && view && view->resource) {
+			view = DX12DrawTextureCaptureUtils::Copy(mDevice, mCommandList, *view, mReloadGeneration);
+			if (!view) {
+				DX12_LOG_DEBUG("DX12TextureCopy", "event=copy_unavailable source=%S", action.value.c_str());
+				return true;
+			}
+		}
+		const auto &name = action.resource;
+		if (DX12DrawTextureCaptureUtils::Save(name, view, mReloadGeneration)) {
+			if (mComputeSession)
+				mComputeSession->snapshots.erase(Bunny::IniDocumentText::ToLower(name));
+			DX12ForgetRecordingBufferSnapshot(mCommandList, name);
+		}
 		return true;
 	}
 
-	void RegisterResourceAliasFromAction(const Bunny::CommandListAction &action)
+	static bool AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device = nullptr,
+		ID3D12GraphicsCommandList *list = nullptr, DX12CustomComputeSession *session = nullptr,
+		std::optional<UINT64> generation = {}, Bunny::ResourceCopyAdmission *admission = nullptr);
+
+	void ApplyUavClear(const Bunny::CommandListAction &action, UINT64 generation)
+	{
+		observedDynamicCommandState = true;
+		if (!mExecuteCommands || !action.clearValues || !mDevice || !mCommandList)
+			return;
+		if (!mComputeSession)
+			mComputeSession = std::make_unique<DX12CustomComputeSession>();
+		if (DX12ClearNamedComputeBuffer(mDevice, mCommandList, action.resource, *action.clearValues, *mComputeSession, generation))
+			mChanged = true;
+	}
+
+	void ApplyResourceAssignment(const Bunny::CommandListAction &action)
+	{
+		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+		ApplyResourceAssignment(action, snapshot ? snapshot->frameLimits.get() : nullptr);
+	}
+
+	void ApplyResourceAssignment(const Bunny::CommandListAction &action, const Bunny::CommandFrameLimits *limits)
 	{
 		if (action.kind != Bunny::CommandListActionKind::ResourceAssignment || action.value.empty())
 			return;
 		DX12_PROF_STAGE_SCOPE(DrawModResourceAssignment);
-		if (RegisterResourceAlias(action)) {
-			if (const auto &reference = action.preparedResourceReference) {
-				if (mComputeSession)
-					mComputeSession->snapshots.erase(reference->normalizedName);
-				if (mExecuteCommands && mCommandList)
-					DX12ForgetRecordingBufferSnapshot(mCommandList, reference->normalizedName, true);
-			} else {
-				const auto name = Bunny::IniDocumentText::Trim(action.resource);
-				if (mComputeSession)
-					mComputeSession->snapshots.erase(Bunny::IniDocumentText::ToLower(name));
-				if (mExecuteCommands && mCommandList)
-					DX12ForgetRecordingBufferSnapshot(mCommandList, name);
-			}
+		observedDynamicCommandState = true;
+		Bunny::ResourceCopyAdmission admission(limits, action.resource);
+		if (!mExecuteCommands || AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, &admission) ||
+			TryAssignTexture(action, admission))
 			return;
-		}
 		const auto value = Bunny::IniDocumentText::Trim(action.value);
 		if (MigotoIniCommandListUtils::StartsWithI(value, L"sample ")) {
 			Bunny::CommandListTarget target;
@@ -1905,19 +2052,20 @@ public:
 				mComputeSession = std::make_unique<DX12CustomComputeSession>();
 			const auto name = Bunny::IniDocumentText::Trim(action.resource);
 			if (runtime->ia.hasVertexBuffer[target.slot] && DX12SampleCustomComputeVertexBuffer(
-				mDevice, mCommandList, name, runtime->ia.vertexBuffers[target.slot], *mComputeSession)) {
+				mDevice, mCommandList, name, runtime->ia.vertexBuffers[target.slot], *mComputeSession, &admission)) {
 				observedDynamicCommandState = true;
 				mChanged = true;
-			} else {
+			} else if (!admission.PreserveOnFailure()) {
 				mComputeSession->snapshots.insert_or_assign(Bunny::IniDocumentText::ToLower(name), DX12ComputeBufferSnapshot{});
 				DX12_PROF_COUNT("Rm.DirectDrawVertexStreamRejected");
 			}
 			return;
 		}
-		if (MigotoIniCommandListUtils::StartsWithI(value, L"copy ")) {
+		const bool explicitCopy = MigotoIniCommandListUtils::StartsWithI(value, L"copy ");
+		if (explicitCopy || MigotoIniCommandListUtils::StartsWithI(value, L"Resource")) {
 			const auto name = Bunny::IniDocumentText::Trim(action.resource);
 			constexpr std::wstring_view unlessNull = L" unless_null";
-			auto source = Bunny::IniDocumentText::Trim(value.substr(5));
+			auto source = explicitCopy ? Bunny::IniDocumentText::Trim(value.substr(5)) : value;
 			const auto normalized = Bunny::IniDocumentText::ToLower(source);
 			const bool keepOnFailure = normalized.ends_with(unlessNull);
 			if (keepOnFailure)
@@ -1953,21 +2101,30 @@ public:
 					}
 					if (view)
 						copied = palette ? DX12CopyCustomComputeNativePalette(
-							mDevice, mCommandList, name, *view, *mComputeSession, recording) :
-							DX12CopyCustomComputeVertexBuffer(mDevice, mCommandList, name, *view, *mComputeSession);
+							mDevice, mCommandList, name, *view, *mComputeSession, recording, &admission) :
+							DX12CopyCustomComputeVertexBuffer(mDevice, mCommandList, name, *view, *mComputeSession, &admission);
 				} else if (copyConstant) {
 					copied = DX12CopyCustomComputeConstantBuffer(
-						mDevice, mCommandList, name, target.stage, target.slot, *mComputeSession, recording);
+						mDevice, mCommandList, name, target.stage, target.slot, *mComputeSession, recording, &admission);
 				} else {
 					source = Bunny::MigotoCommandListParserText::ResolveResourceReference(source, action.iniNamespace);
-					copied = DX12CopyCustomComputeBuffer(mDevice, mCommandList, name, source, *mComputeSession);
+					copied = DX12CopyCustomComputeBuffer(mDevice, mCommandList, name, source, *mComputeSession, &admission);
 				}
 				if (copied) {
 					observedDynamicCommandState = true;
 					mChanged = true;
 					return;
 				}
+				if (admission.PreserveOnFailure())
+					return;
 				if (!keepOnFailure) {
+					if (admission.limit && copyNamed) {
+						const auto terminal = gResourceAliases.Resolve(source);
+						if (DX12NamedBufferReferenceExists(mDevice, mCommandList, terminal, mComputeSession.get()) ||
+							!DX12DrawTextureCaptureUtils::Save(name, {}, mReloadGeneration))
+							return;
+						DX12ForgetRecordingBufferSnapshot(mCommandList, name);
+					}
 					mComputeSession->snapshots.insert_or_assign(Bunny::IniDocumentText::ToLower(name),
 						DX12ComputeBufferSnapshot{});
 					if (recording)
@@ -1975,9 +2132,10 @@ public:
 				}
 			}
 		}
-		if (!TryCaptureResourceFromAction(action))
-			DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S", action.value.c_str());
+		DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S", action.value.c_str());
 	}
+
+	bool PrepareDeferredPresetDraw(const Bunny::PhasedCommandList &body, DX12ModIaReplacement::CustomElementRecord &record);
 
 	void RunCommandList(
 		const Bunny::CommandListConfig &commandList, int depth, bool includePost,
@@ -1986,6 +2144,13 @@ public:
 		if (depth > 16)
 			return;
 		DX12_PROF_STAGE_SCOPE(DrawModRunCommandList);
+		if (commandList.frameLimit) {
+			observedDynamicCommandState = true;
+			if (!mExecuteCommands || !commandList.frameLimit->Enter()) {
+				mVm.computeDispatchSucceeded = false;
+				return;
+			}
+		}
 		if (RunCustomCompute(commandList, includePost))
 			return;
 		const CallerGraphicsScope graphicsScope(mCallerGraphicsStates, commandList.section);
@@ -2009,9 +2174,8 @@ public:
 		// a plain command list would append its Draw= calls to the
 		// replacement stream and replay them against whatever PSO is bound
 		// at the Present point - at best wrong, at worst a draw with no PSO
-		// at all. Instead the element is recorded as a unit (spec + texture
-		// slots + ini params snapshot) for the Present replay, and its body
-		// is never interpreted here.
+		// at all. Record the element for Present replay. Preset statements
+		// retain their draw-time branch decisions until that replay submits.
 		if (IsRegisteredCustomShaderElement(commandList.section)) {
 			DX12MarkStage("element_record");
 			const auto snapshot = gCustomShaderElementSnapshot.load(
@@ -2024,6 +2188,15 @@ public:
 			}
 			bool recorded = false;
 			if (mReplacement && spec) {
+				// Indirect graphics commands use a private Present list and cannot run on this fallback.
+				if (std::any_of(commandList.actions.begin(), commandList.actions.end(),
+					[](const auto &action) { return Bunny::IsIndirectGraphicsDraw(action.kind); }))
+					return;
+				if (spec->deferredPresetBody) {
+					observedDynamicCommandState = true;
+					if (!mExecuteCommands || !mExecuteDrawActions)
+						return;
+				}
 				DX12ModIaReplacement::CustomElementRecord record;
 				record.generation = DX12ModGetReloadGenerationFast();
 				record.spec = *spec; // full copy: survives reloads
@@ -2031,8 +2204,8 @@ public:
 				// own ps-tN assignments plus whatever the caller bound right
 				// before the element ("ps-t100 = X; run = CustomShaderFoo" is
 				// how this mod's UI feeds each element). Deduplicated by
-				// slot; "ref" entries are resolved at replay.
-				auto addSlot = [&record](UINT slot, const std::wstring &resource) {
+				// slot. Pin the chosen view before a later assignment can replace it.
+				auto addSlot = [&](UINT slot, const std::wstring &resource, bool caller) {
 					if (resource.empty())
 						return;
 					for (const auto &existing : record.textureSlots) {
@@ -2040,33 +2213,45 @@ public:
 							return;
 						}
 					}
-					record.textureSlots.emplace_back(slot, resource);
+					std::shared_ptr<const DX12TextureView> view;
+					Bunny::CommandListTarget target;
+					target.kind = Bunny::CommandListTargetKind::ShaderResource;
+					target.stage = Bunny::CommandListShaderStage::Pixel;
+					target.slot = slot;
+					if (!caller || !ReadGraphicsTexture(target, view))
+						view = DX12DdsTextureLoadUtils::LoadDrawTextureView(mDevice, mCommandList, resource);
+					record.textureSlots.emplace_back(slot, std::move(view));
 				};
 				for (const auto &entry : mPixelShaderResourceNames)
-					addSlot(entry.first, entry.second);
+					addSlot(entry.first, entry.second, true);
 				for (const Bunny::CommandListAction &action : commandList.actions) {
 					if (action.kind != Bunny::CommandListActionKind::SetShaderResource ||
 					    action.target.stage != Bunny::CommandListShaderStage::Pixel)
 						continue;
-					addSlot(action.target.slot, action.resource);
+					addSlot(action.target.slot, action.resource, false);
 				}
 				// The deferred path has no captured IA bindings. Only an element
 				// with no draw command gets the implicit quad.
-				for (const Bunny::CommandListAction &action : commandList.actions) {
-					if (Bunny::IsAutomaticDraw(action.kind))
+				if (spec->deferredPresetBody) {
+					if (!PrepareDeferredPresetDraw(*spec->deferredPresetBody, record))
 						return;
-					if (action.kind == Bunny::CommandListActionKind::DrawIndexed)
-						return;
-					if (action.kind == Bunny::CommandListActionKind::Draw &&
-					    action.argCount >= 2) {
-						DX12ModIaReplacement::DrawCall draw;
-						if (!ResolveDraw(action, draw))
+				} else {
+					for (const Bunny::CommandListAction &action : commandList.actions) {
+						if (Bunny::IsAutomaticDraw(action.kind))
 							return;
-						record.drawCount = draw.count;
-						record.drawStart = draw.start;
-						record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
-						record.drawFirstInstance = draw.firstInstance;
-						break;
+						if (action.kind == Bunny::CommandListActionKind::DrawIndexed)
+							return;
+						if (action.kind == Bunny::CommandListActionKind::Draw &&
+						    action.argCount >= 2) {
+							DX12ModIaReplacement::DrawCall draw;
+							if (!ResolveDraw(action, draw))
+								return;
+							record.drawCount = draw.count;
+							record.drawStart = draw.start;
+							record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
+							record.drawFirstInstance = draw.firstInstance;
+							break;
+						}
 					}
 				}
 				// Ini params snapshot at the moment of the element run. The
@@ -2142,10 +2327,10 @@ public:
 				break;
 			case Bunny::CommandListActionKind::SetThisResource:
 				if (mReplacement)
-					ApplySetThisResourceAction(action, thisMatch);
+					ApplySetThisResourceAction(action.resource, thisMatch);
 				break;
 			case Bunny::CommandListActionKind::ResourceAssignment:
-				RegisterResourceAliasFromAction(action);
+				ApplyResourceAssignment(action);
 				break;
 			case Bunny::CommandListActionKind::Draw:
 			case Bunny::CommandListActionKind::DrawIndexed:
@@ -2156,6 +2341,10 @@ public:
 			case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 				if (mReplacement)
 					AppendDraw(action);
+				break;
+			case Bunny::CommandListActionKind::DrawInstancedIndirect:
+				if (mReplacement)
+					AppendIndirectDraw(action);
 				break;
 			case Bunny::CommandListActionKind::Dispatch:
 				if (mReplacement)
@@ -2241,10 +2430,10 @@ public:
 				break;
 			case Bunny::CommandListActionKind::SetThisResource:
 				if (mReplacement)
-					ApplySetThisResourceAction(action, thisMatch);
+					ApplySetThisResourceAction(action.resource, thisMatch);
 				break;
 			case Bunny::CommandListActionKind::ResourceAssignment:
-				RegisterResourceAliasFromAction(action);
+				ApplyResourceAssignment(action);
 				break;
 			case Bunny::CommandListActionKind::SetConstantBuffer:
 				ApplySetDescriptorResourceAction(action.target, action.resource);
@@ -2261,6 +2450,10 @@ public:
 			case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 				if (executeActions)
 					AppendDraw(action);
+				break;
+			case Bunny::CommandListActionKind::DrawInstancedIndirect:
+				if (executeActions)
+					AppendIndirectDraw(action);
 				break;
 			case Bunny::CommandListActionKind::Dispatch:
 				if (executeActions)
@@ -2281,6 +2474,30 @@ public:
 
 	bool ApplyVmAction(const Bunny::CommandListAction &action, bool includePost)
 	{
+		if (action.kind == Bunny::CommandListActionKind::DumpBuffer) {
+			observedDynamicCommandState = true;
+			if (mExecuteCommands && mVm.Active() && DX12FrameAnalysisState::IsCapturing())
+				DX12DumpNamedBuffer(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action);
+			return true;
+		}
+		if (action.kind == Bunny::CommandListActionKind::StoreBufferFloat) {
+			observedDynamicCommandState = true;
+			if (mExecuteCommands && mVm.Active())
+				DX12StoreBufferFloat(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, mVm, action);
+			return true;
+		}
+		if (action.kind == Bunny::CommandListActionKind::ClearUav) {
+			if (mVm.Active())
+				ApplyUavClear(action, mReloadGeneration);
+			return true;
+		}
+		if (action.kind == Bunny::CommandListActionKind::ResetPerFrameLimit) {
+			observedDynamicCommandState = true;
+			const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+			if (mExecuteCommands && snapshot)
+				ApplyDx12CommandVmAction(mVm, action, includePost, snapshot->frameLimits.get());
+			return true;
+		}
 		if (action.kind == Bunny::CommandListActionKind::SetInputLayoutElement) {
 			observedDynamicCommandState = true;
 			if (mReplacement && mCommandList && mVm.Active() && action.inputLayout) {
@@ -2292,6 +2509,11 @@ public:
 					rule.match.semantic_index = static_cast<UINT>(value);
 				}
 			}
+			return true;
+		}
+		if ((action.kind == Bunny::CommandListActionKind::SignalPreset ||
+			action.kind == Bunny::CommandListActionKind::AnalyseOptions) && !mExecuteCommands) {
+			observedDynamicCommandState = true;
 			return true;
 		}
 		if (!ApplyDx12CommandVmAction(mVm, action, includePost))
@@ -2369,6 +2591,7 @@ public:
 	DX12ModIaReplacement *mReplacement = nullptr;
 	std::vector<DX12PendingResourceViewRequest> *mPendingResourceViews = nullptr;
 	bool mChanged = false;
+	const UINT64 mReloadGeneration = DX12ModGetReloadGenerationFast();
 	bool mExecuteCommands = true;
 	bool mExecuteDrawActions = true;
 	bool mSkipDirectDescriptorTargets = false;
@@ -2400,7 +2623,7 @@ public:
 		DX12TextureOverrideTargetCacheKeyHash> &mGraphicsSrvTextureOverrideCache;
 	std::unordered_map<
 		DX12TextureOverrideTargetCacheKey,
-		std::vector<DX12ResolvedGraphicsSrvBinding>,
+		DX12AssignedDescriptor,
 		DX12TextureOverrideTargetCacheKeyHash> &mShaderResourceOverrideBindingsByTarget;
 	std::unordered_map<
 		DX12TextureOverrideTargetCacheKey,
@@ -2411,7 +2634,7 @@ public:
 	// Current pixel shader-resource assignments by slot ("ps-t100 = X" seen
 	// so far in this run), captured for custom element draws.
 	std::unordered_map<UINT, std::wstring> mPixelShaderResourceNames;
-	DX12ComputeResources mComputeResources;
+	DX12DispatchSlotMap mComputeResources;
 	std::unique_ptr<DX12CustomComputeSession> mComputeSession;
 	std::vector<migoto::InputLayoutElementOverride> mPendingLayout;
 	DX12CallerInputLayout mActiveLayout;

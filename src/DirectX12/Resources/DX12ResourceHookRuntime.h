@@ -64,6 +64,9 @@ public:
 	static void RecordCreatedSampler(
 		const D3D12_SAMPLER_DESC *desc,
 		D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor);
+	static void RecordCreatedSampler(
+		const D3D12_SAMPLER_DESC2 *desc,
+		D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor);
 	static void RecordCopiedDescriptors(
 		ID3D12Device *device,
 		UINT numDestDescriptorRanges,

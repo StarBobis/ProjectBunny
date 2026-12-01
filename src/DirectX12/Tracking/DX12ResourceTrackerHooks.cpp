@@ -1,5 +1,6 @@
 // DX12ResourceTrackerHooks: hook-runtime recording of created/copied resources and descriptors.
 // Split from DX12ResourceTracking.cpp; implementation unit for its module.
+#include "DX12SubmittedTextureLayouts.h"
 #include "DX12Core.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
@@ -242,7 +243,12 @@ static void RecordConstantBufferView(ID3D12Device *device, const D3D12_CONSTANT_
 		DX12DescriptorHeapShadowUtils::RecordCreatedConstantBufferViewIfChanged<Detail>(desc, dest, slot, sample);
 	else {
 		DescriptorPart<Detail> part(sample, CpuStage::CbvStore);
-		DX12DescriptorHeapShadowUtils::EraseDescriptor(dest.ptr);
+		DescriptorRecord record;
+		SetDescriptorKind(&record, DescriptorKind::CBV_ID);
+		record.cpuHandle = dest.ptr;
+		record.cbv = {};
+		record.valueId = DX12DescriptorValueHashUtils::HashConstantBufferView(record.cbv);
+		DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(std::move(record), &slot, slot.heap != nullptr);
 	}
 }
 
@@ -286,10 +292,10 @@ static DescriptorRecord DescribeCreatedSrv(
 		record.hasDesc = true;
 		FillSrvBufferView(&record);
 	}
-	PrepareDescriptorValueId(&record);
 	// Cache the draw-time hunt hash at write time (see
 	// DX12ComputeDescriptorHuntHash); 0 disables the cache for this record.
-	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record);
+	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record, &record.viewResourceGeneration);
+	PrepareDescriptorValueId(&record);
 	return record;
 }
 
@@ -305,10 +311,10 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(ID3D12Devic
 }
 
 static UINT64 StaticReplacementDescriptorValueId(
-	UINT64 logicalValueId, UINT64 replacementGeneration)
+	UINT64 logicalValueId, UINT64 physicalIdentity)
 {
 	UINT64 value = logicalValueId ^ 0x9e3779b97f4a7c15ull;
-	value ^= replacementGeneration + 0x517cc1b727220a95ull + (value << 6) +
+	value ^= physicalIdentity + 0x517cc1b727220a95ull + (value << 6) +
 		(value >> 2);
 	value ^= value >> 30;
 	value *= 0xbf58476d1ce4e5b9ull;
@@ -329,38 +335,22 @@ bool DX12ResourceTrackerHookRuntime::TryWriteStaticShaderResourceView(ID3D12Devi
 		return false;
 
 	auto record = DescribeCreatedSrv(device, resource, desc, destDescriptor);
-	D3D12_CPU_DESCRIPTOR_HANDLE replacementSrv = {};
-	UINT64 replacementGeneration = 0;
-	if (!DX12ResolveStaticTextureReplacementSrv(
-			device, textureHash, &record, &replacementSrv, nullptr,
-			&replacementGeneration) ||
-		!replacementSrv.ptr || replacementSrv.ptr == destDescriptor.ptr ||
-		!replacementGeneration)
+	record.staticReplacement = DX12ResolveStaticTextureReplacementSrv(device, textureHash, record);
+	if (!record.staticReplacement)
 		return false;
-
-	auto originalSimple = DX12ResourceTrackerHookRegistry::GetDeviceOriginal<
-		DX12ResourceTrackerHookSignatures::CopyDescriptorsSimple>(
-		device, DX12ResourceTrackerHookSlotTypes::ID3D12Device::CopyDescriptorsSimple,
-		nullptr, "ID3D12Device::CopyDescriptorsSimple");
-	if (!originalSimple)
-		return false;
-	WriteReadableView(destDescriptor, Gate::MirrorSrv, [&](auto cpu) {
-		originalSimple(device, 1, cpu, replacementSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	});
-	originalSimple(device, 1, destDescriptor, replacementSrv,
-		D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	const auto &physical = *record.staticReplacement;
+	const auto write = [&](D3D12_CPU_DESCRIPTOR_HANDLE cpu) {
+		device->CopyDescriptorsSimple(1, cpu, physical.cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	};
+	WriteReadableView(destDescriptor, Gate::MirrorSrv, write);
+	write(destDescriptor);
 	DX12_LOG("DX12StaticTextureReplacement",
-		"stage=applied,resource=%p,hash=%08x,dest=%llu,generation=%llu",
-		record.resource, textureHash,
-		static_cast<unsigned long long>(destDescriptor.ptr),
-		static_cast<unsigned long long>(replacementGeneration));
+		"stage=applied,resource=%p,hash=%08x,dest=%llu,replacement=%p",
+		record.resource, textureHash, static_cast<unsigned long long>(destDescriptor.ptr), physical.resource.Get());
 
-	// Keep the original resource in shadow state, but publish that its physical
-	// descriptor bytes already match this static-rule generation. Future copies
-	// can then propagate both states without resolving the texture again.
-	record.staticReplacementGeneration = replacementGeneration;
-	record.valueId = StaticReplacementDescriptorValueId(
-		record.valueId, replacementGeneration);
+	// The live record retains the physical view; equal logical descriptors can
+	// still differ after F10 or a new capture of the same resource section.
+	record.valueId = StaticReplacementDescriptorValueId(record.valueId, physical.identity);
 	DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(
 		std::move(record));
 	return true;
@@ -381,16 +371,18 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedUnorderedAccessView(
 	SetDescriptorKind(&record, DescriptorKind::UAV_ID);
 	record.cpuHandle = destDescriptor.ptr;
 	record.counterResource = counterResource;
+	if (counterResource)
+		record.counterResourceGeneration = DX12TrackedBufferGeneration(counterResource);
 	CaptureDescriptorResourcePointer(&record, resource);
 	if (desc) {
 		record.uav = *desc;
 		record.hasDesc = true;
 		FillUavBufferView(&record);
 	}
-	PrepareDescriptorValueId(&record);
 	// Cache the draw-time hunt hash at write time (see
 	// DX12ComputeDescriptorHuntHash); 0 disables the cache for this record.
-	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record);
+	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record, &record.viewResourceGeneration);
+	PrepareDescriptorValueId(&record);
 	DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(std::move(record));
 }
 
@@ -434,7 +426,18 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedSampler(
 	const D3D12_SAMPLER_DESC *desc,
 	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
 {
-	if (!desc || !DX12ResourceTrackingPolicyUtils::NeedsDumpOrHuntingTracking())
+	if (!desc)
+		return;
+	D3D12_SAMPLER_DESC2 full{};
+	static_assert(sizeof(*desc) == offsetof(D3D12_SAMPLER_DESC2, Flags));
+	memcpy(&full, desc, sizeof(*desc));
+	RecordCreatedSampler(&full, destDescriptor);
+}
+
+void DX12ResourceTrackerHookRuntime::RecordCreatedSampler(
+	const D3D12_SAMPLER_DESC2 *desc, D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
+{
+	if (!desc)
 		return;
 	DescriptorRecord record;
 	SetDescriptorKind(&record, DescriptorKind::Sampler_ID);
@@ -1128,6 +1131,9 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedResourceWithLayout(
 	const PlacedResourceInfo *placedInfo,
 	D3D12_BARRIER_LAYOUT initialLayout)
 {
+	if (SUCCEEDED(hr) && resource && *resource && desc)
+		DX12SubmittedTextureLayouts::Created(static_cast<IUnknown *>(*resource), *desc, initialLayout,
+			heapProperties != nullptr && placedInfo == nullptr);
 	RecordCreatedResource(hr, resource, desc, heapProperties, placedInfo,
 		DX12ResourceStateTracker::FromBarrierLayout(initialLayout));
 }

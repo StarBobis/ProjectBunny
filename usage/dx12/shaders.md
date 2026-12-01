@@ -12,9 +12,189 @@ Hash 使用 64 位着色器标识。也可用 `handling = skip` 跳过命中着�
 
 一次绘制同时命中多个图形着色器时，按 VS → HS → DS → GS → PS 执行对应的覆盖命令。计算派发按 CS 匹配。同一着色器可能被多个物体共用。要限定到部件，结合资源检查与 TextureOverride 的绘制条件。
 
+### 计算派发的前后命令
+
+普通游戏 `Dispatch` 会先运行 CS 哈希对应的 ShaderOverride，再按组顺序运行命中的计算 ShaderRegex。两者均可使用标量赋值、条件和命名 CommandList。如果实际绑定了显式 CS 替换文件，该 CS 只运行直接哈希段。下面的例子只跳过 X 方向恰好有一个线程组的派发，并在 post 中保存原始组数。
+
+```ini
+[Constants]
+global $last_groups = 0
+
+[ShaderOverrideCompute]
+hash = 0123456789abcdef
+local $groups = thread_group_count_x * thread_group_count_y * thread_group_count_z
+if thread_group_count_x == 1
+    handling = skip
+endif
+post $last_groups = $groups
+```
+
+`handling = skip` 生效后，post 仍会运行。`pre handling = abort` 会结束本次前置命令链，包括尚未执行的后续正则组。原始派发是否执行取决于此前是否已经执行过 `skip`。
+
+要用游戏当前的 CS 和绑定资源再派发一次，可在上述哈希段、计算正则组或它们运行的 CommandList 中写 `dispatch = x, y, z`。三个参数按命令所在位置求值，小数向零取整，每个方向允许 0 到 65535。零组为空派发，越界和非有限值会跳过该条命令。`draw = from_caller` 会使用游戏原始的三个线程组数。
+
+```ini
+[ShaderOverrideReplay]
+hash = 0123456789abcdef
+handling = skip
+post draw = from_caller
+```
+
+这个例子在 post 派发一次。将最后一行改成 `post dispatch = thread_group_count_x, 1, 1` 可以只沿 X 方向派发。F10 可重载这些命令。
+
+#### 替换游戏 CS 的输入和输出
+
+`cs-tN` 和 `cs-uN` 从赋值位置起生效。下面的游戏派发从 `ResourceNewInput` 读取，写到原来的 UAV。post 再把输出改到 `ResourceResult`，用同一游戏 CS 和组数再运行一次。下次游戏调用从游戏自己的绑定开始。
+
+```ini
+[ShaderOverrideComputeSlots]
+hash = 0123456789abcdef
+cs-t0 = ref ResourceNewInput
+post cs-u0 = ResourceResult
+post draw = from_caller
+
+[ResourceNewInput]
+type = Buffer
+stride = 4
+filename = input.buf
+
+[ResourceResult]
+type = RWStructuredBuffer
+stride = 4
+array = 1024
+```
+
+缓冲区的格式或结构步长应与游戏槽兼容。使用 GPU 地址直接绑定的缓冲区时，Mod 缓冲区至少要覆盖从游戏绑定地址到原缓冲区末尾的字节数。描述符表里的槽位还支持 `cs-tN = null`、`cs-uN = null` 和兼容的 Texture2D 文件。资源别名按赋值时的目标解析。
+
+游戏 CS 的常量缓冲区用 `cs-cbN` 绑定，`N` 对应 HLSL 的 `register(bN)`。下面的游戏派发读取文件中的常量。post 重放时将同一槽清空，着色器读取到零。根 CBV、有界描述符表内的 CBV 和内联 32 位根常量均支持文件替换和清零。
+
+```ini
+[ShaderOverrideComputeConstants]
+hash = 0123456789abcdef
+cs-cb0 = ref ResourceConstants
+post cs-cb0 = null
+post draw = from_caller
+
+[ResourceConstants]
+type = Buffer
+filename = constants.buf
+```
+
+按着色器的常量布局写入二进制文件。对于根 CBV 和描述符表 CBV，代理处理 256 字节对齐，可见范围最多为源数据的前 64 KiB，短数据的补齐部分读零。也可以绑定当前命令列表复制出来的缓冲区或已写入的 Mod UAV。如果游戏将该槽声明为 DATA_STATIC，则使用文件或其他录制时已确定的不可变上传数据。派发结束后恢复原来的根地址和描述符表。
+
+对于内联根常量，文件前 4 个字节对应根参数的第一个 32 位值，最多读取根签名声明的长度。数据过短时，末尾的字节读零。游戏可以分次写入常量。代理要观察到该槽的所有字都已写入，才能在派发后恢复它。换根签名、重置命令列表或 F10 重载后，需要重新观察完整写入。对于游戏的间接派发，代理按命令签名将受影响的字恢复为零，并保留其余字。如果命令签名无法识别，需要等游戏重新写入。内联槽可以读取文件、当前命令列表复制出的缓冲区，或前一次派发已经写入的 Mod UAV。后两种来源由 GPU 在派发前读取。一次派发可以同时替换多个内联槽，也可以一起更改根缓冲区或描述符表中的槽。
+
+例如下面的配置在记录游戏派发时复制缓冲区，用复制结果替换 `b3`，沿用游戏的线程组数。游戏随后在其他命令中读取 `b3` 时仍可见原值。
+
+```ini
+[ShaderOverrideInlineConstants]
+hash = 0123456789abcdef
+ResourceConstantsCopy = copy ResourceConstants
+cs-cb3 = ResourceConstantsCopy
+
+[ResourceConstants]
+type = Buffer
+stride = 4
+filename = constants.buf
+```
+
+找不到资源、根 SRV/UAV 缓冲区过短或无法复制整组绑定时，显式派发会跳过，原本要执行的游戏派发继续使用原配置。`handling = skip` 仍然生效。根 SRV/UAV 的 `null` 和逐条切换 `cs` 仍待接入。无界描述符表及直接索引资源堆的游戏管线目前可以单独改绑根缓冲区和内联根常量。
+
+要在同一次游戏派发中另运行一个计算着色器，可以从哈希段、计算正则组或命名 CommandList 调用带有独立 CS 的 CustomShader。例如下面的 Mod 按游戏的线程组数写入自己的缓冲区，游戏随后继续使用原管线和原 UAV。
+
+```ini
+[ShaderOverrideComputeAux]
+hash = 0123456789abcdef
+run = CustomShaderAux
+
+[CustomShaderAux]
+cs = aux.hlsl
+cs-cb2 = ref ResourceAuxConstants
+cs-u0 = ResourceAux
+draw = from_caller
+
+[ResourceAuxConstants]
+type = Buffer
+filename = aux-constants.buf
+
+[ResourceAux]
+type = RWStructuredBuffer
+stride = 4
+array = 1024
+```
+
+`aux.hlsl` 的 `u0` 对应 `ResourceAux`，着色器应自行检查写入下标。也可以写 `dispatch = x, y, z` 指定组数。一次 `run` 会在调用处依次执行 CustomShader 的 pre 和 post。写成 `post run = CustomShaderAux` 可将整个调用移至游戏派发之后。随后可用 `if compute_dispatch_succeeded` 检查结果。至少一次派发成功、且该次调用的派发均成功时，结果为 1。着色器缺失、所需资源未绑定或组数无效时，结果为 0。
+
+在带独立 `cs` 的 `[CustomShader]` 中，`dispatchindirect = ResourceArgs, $offset` 从参数缓冲读取 X、Y、Z 三个连续的 32 位无符号线程组数。第二个参数是字节偏移，可写整数或表达式，须按 4 字节对齐且剩余至少 12 字节。可以使用文件缓冲、命名别名、命令列表复制的缓冲或本次录制中先前着色器写入的缓冲。缓冲中的组数须符合 D3D12 限制，每个方向最大 65535。`compute_dispatch_succeeded` 表示这次调用已成功录制。任一维为零，或提交时所需的易变采样器或 UAV 计数器失效，GPU 可以执行零个线程组。来源无效、录制期缓冲尚未写入或偏移越界会使录制失败。绘制命令列表和普通游戏 Dispatch 均可调用此类 CustomShader。[D3D12 派发参数](https://learn.microsoft.com/zh-cn/windows/win32/api/d3d12/ns-d3d12-d3d12_dispatch_arguments)
+
+如果 `aux.hlsl` 声明了 `cbuffer Settings : register(b2) { float4 tint; };`，文件开头的四个浮点数就是 `tint`。独立 CS 也能从 GPU 复制的缓冲区和此前派发写入的 Mod UAV 读取常量。对于 `space0` 中从 `b2` 开始、长度为 2 的常量缓冲区数组，`cs-cb2` 和 `cs-cb3` 分别控制两个元素。
+
+如果 `aux.hlsl` 声明了 `Texture2D<float4> color : register(t1);`，省略 `cs-t1` 就可以读取游戏计算描述符表中同号的纹理。缓冲区同样保留游戏视图的起点和元素数量，纹理保留格式、分量映射、mip 和数组切片。对于有界 SRV 数组，每个寄存器分别继承，也可以用 `cs-tN = Resource名称` 显式赋值，或用 `cs-tN = null` 让该元素读零。
+
+在计算命令中，`cs-tN = Resource名称` 会绑定这一行选定的文件纹理或已捕获的游戏纹理。即使派发前清空或改写该名称，已经绑定的槽仍使用原视图。下面的例子让同一次派发从 `t1` 读取原图，从 `t2` 读取替换图。
+
+```ini
+[CustomShaderCompare]
+cs = compare.hlsl
+ResourceChoice = ref ResourceOriginal
+cs-t1 = ResourceChoice
+ResourceChoice = ref ResourceReplacement
+cs-t2 = ResourceChoice
+ResourceChoice = null
+dispatch = 1, 1, 1
+```
+
+如需让空源保留计算输入，可以写 `cs-t1 = ResourceOptional unless_null`。资源为空、文件缺失或本次录制尚未产生所需缓冲时，`t1` 保持之前的显式绑定。若之前没有给 `t1` 赋值，它继续继承游戏槽。存在的纹理或缓冲仍会替换 `t1`，其维度、格式和状态须满足消费方要求。直接写 `cs-t1 = null unless_null` 仍会解绑。
+
+游戏 CS 的 `[ShaderOverride]` 中也可以这样改绑纹理。读取从图形槽捕获的游戏资源时，DX12 需要在当前列表上确认视图覆盖的子资源状态，并在派发后恢复。若状态未知，或游戏继承的 UAV 与读取视图覆盖同一子资源，原游戏派发使用原有绑定。独立 CS 的失败可通过 `compute_dispatch_succeeded` 检查。
+
+版本 1.1 的静态描述符按录制时的视图绑定。易变描述符在每次提交时核对，游戏在 `Close` 之后合法更换的视图会在当次执行生效。录制时若同一资源同时作为继承输入和 Mod 输出 UAV，独立派发会跳过。易变槽在提交前才变得不兼容、被清空或与输出冲突时，该槽读零。如果跟踪器无法确认游戏资源的生命周期，静态槽会使派发跳过，易变槽读零。如需显式提供纹理，可绑定同一命令序列中由独立 CS 写出的兼容二维纹理。
+
+游戏通过根地址绑定缓冲区时，独立 CS 可以用同号的 `StructuredBuffer<T>` 或 `ByteAddressBuffer` 读取它。例如，游戏的 `t5` 指向某个缓冲区内的第 16 字节，则 `StructuredBuffer<float3>` 的第一个元素从第 16 字节开始，下一个从第 28 字节开始。可见长度按分配末尾的完整元素计算。如果起点无法表示为整数个元素，代理会在每次执行时把这段数据复制到临时 GPU 缓冲区。此时需能确认源缓冲区的复制状态。地址未绑定、与输出 UAV 冲突或所需状态未知时，独立派发跳过。显式赋值和 `null` 仍然优先。
+
+要读取 Mod 自带的纹理，可以给独立 CS 的 `cs-tN` 指定文件资源。例如，下面的 `sky_filter.hlsl` 从 `TextureCube<float4> sky : register(t4);` 读取六个面及其 mip。运行这段命令时，游戏可以没有绑定 `t4`。
+
+```ini
+[ResourceSky]
+filename = sky.dds
+
+[CustomShaderSkyFilter]
+cs = sky_filter.hlsl
+cs-t4 = ResourceSky
+dispatch = 1, 1, 1
+```
+
+DDS 支持 `Texture1D`、`Texture1DArray`、`Texture2D`、`Texture2DArray`、`Texture3D`、`TextureCube` 和 `TextureCubeArray`。按文件实际布局声明 HLSL 类型。立方体须包含全部六个面，体纹理的深度随 mip 缩小。寄存器数组中的每个元素可指定不同文件。UINT 格式使用 `uint`，SINT 使用 `int`，浮点和归一化格式使用 `float`。普通 BMP、PNG 等 WIC 图像按单层 RGBA 的 `Texture2D<float4>` 读取。所需文件缺失、DDS 数据截断或声明与视图不匹配时，本次独立派发跳过。修改文件并按 F10 后，新录制的命令使用新内容，已录制的命令可继续读取原图。
+
+要让独立 CS 读取先前绘制绑定的游戏纹理，可在绘制时用 `ResourceImage = ref ps-t3` 保存视图，再在 CustomShader 中写 `cs-t8 = ResourceImage`。HLSL 的 `t8` 应与捕获视图的维度、数值类型和采样数兼容。命令列表内的状态要求见[捕获当前纹理](./resources.md#捕获当前纹理)。
+
+独立 CS 可以直接声明采样器。例如，`SamplerState surface : register(s1);` 配合 `tex.SampleLevel(surface, uv, 0)` 会沿用游戏计算阶段 `s1` 的过滤、寻址、边框颜色和 LOD 设置。支持根签名中的静态采样器、游戏采样器描述符表和有界采样器数组（寄存器空间 0）。如果游戏没有声明这个普通采样槽，使用 DX11 的默认线性过滤和 clamp 寻址。[DX11 计算阶段默认采样器](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-cssetsamplers)
+
+`SamplerComparisonState` 需要游戏同号槽提供比较过滤器。静态采样器类型不匹配或已声明的采样器表未绑定时，该独立派发跳过。易变槽可以在命令列表关闭后填写或更换。每次提交按当时的描述符决定是否执行，`compute_dispatch_succeeded` 表示录制成功。INI 中的 `sampler =` 属于图形像素阶段设置。
+
+独立 CS 也可以省略 `cs-uN`，直接写入游戏计算描述符表中同号的 UAV。例如，`RWBuffer<uint> dst : register(u1);` 会沿用游戏 `u1` 的格式、起始元素和元素数量。纹理 UAV 保留游戏视图的 mip 与切片。有界数组中的每个槽可以分别继承、指定 Mod 资源，或用 `cs-uN = null` 丢弃该槽的写入。显式清空一个输出后，其余输出继续工作，派发仍可成功。
+
+游戏通过根地址绑定 UAV 时，独立 CS 可以用同号的 `RWByteAddressBuffer` 或 `RWStructuredBuffer<T>` 读写从该地址起的完整元素。例如，游戏的 `u4` 指向 48 字节缓冲区的第 16 字节，`RWStructuredBuffer<uint3>` 的两个元素分别从第 16、28 字节开始。此时起点无法用 12 字节的整数倍表示，代理会在每次执行时复制这两个元素，派发后写回原位置；前 16 字节和末尾 8 字节保留。需要复制时，代理须在当前录制中观察到该缓冲区进入 UAV 状态，否则独立派发跳过。如果起点满足描述符对齐要求，则直接读写原缓冲区。[D3D12 根描述符支持的类型](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-descriptors-directly-in-the-root-signature)
+
+游戏资源需处于允许 UAV 访问的状态。静态输出以录制时的视图为准，易变输出在每次提交时核对。同一缓冲区在录制时同时作为输入和输出，或同时绑定到两个输出时，独立派发跳过。普通易变输出在提交前才变成空槽、视图类型不兼容或与输入冲突时，该槽丢弃写入。后续提交恢复有效绑定后可继续写入。
+
+如果游戏的描述符表 UAV 带有计数器，可以省略对应的 `cs-uN`，在独立 CS 中使用 `AppendStructuredBuffer<T>`、`ConsumeStructuredBuffer<T>` 或 `RWStructuredBuffer<T>` 的 `IncrementCounter()`、`DecrementCounter()`。Mod 沿用游戏当前的计数值。例如游戏已向 `u3` 追加一个元素，独立 CS 的下一次 `Append` 会写第二个元素，随后游戏可以接着写第三个。数据和计数器都需要允许 UAV 访问。多个槽可使用同一计数器缓冲区内的不同计数位置。[D3D12 UAV 计数器](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters)
+
+计数器着色器需要游戏描述符表提供有效的计数器。静态槽缺少计数器、改用根地址、显式赋普通 Mod 资源或 `null` 时，独立派发跳过。对于易变槽，游戏可在关闭命令列表后设置计数器。代理在每次提交时核对，计数器缺失或与其他绑定冲突时整次独立派发跳过，恢复有效绑定后，同一条命令列表即可继续执行。这种情况下，`compute_dispatch_succeeded` 表示录制成功，最终是否执行取决于提交时的槽。
+
+如果 `TextureOverride` 通过 `this = Resource名称` 在游戏写入描述符时替换了纹理，独立 CS 会读取该描述符实际指向的替换图。F10 后，旧描述符及其副本仍指向旧图。游戏重新写入槽后，后续录制或易变槽的下一次提交才能读到新图。若替换图无法提供游戏请求的数组切片，则保留原游戏视图。
+
+如果想让 `aux.hlsl` 读取游戏的常量，可以省略相应的 `cs-cbN` 赋值。当前游戏计算根签名可通过描述符表、根 CBV 或内联根常量提供同一 `bN`。描述符表保留游戏视图的地址和可见长度，游戏在提交前合法更新的易变槽也会生效。显式赋值优先，需要固定读零时写 `cs-cbN = null`。
+
+游戏使用内联根常量时，每次独立派发读取录制到该处时的值。游戏可以分多次设置一个槽。代理根据独立 CS 的反射信息检查它使用的变量，未写入的填充字可以略过。所需变量在根参数范围内缺少任何一个字时，`compute_dispatch_succeeded` 为 0。无法获取变量用量时按整个根参数检查。独立 CS 读取超出游戏根参数长度的部分会得到零。如果 F10 发生在同一条命令列表的录制过程中，并且游戏沿用之前的根签名，需要等游戏重新写全该签名的计算内联根参数，独立着色器才可继承内联常量。这也包括只有游戏使用的内联槽。已录制的派发在 F10 后再次提交仍使用原值。
+
+根 CBV 从游戏最近绑定的 GPU 地址开始读取，保留它在缓冲区内的偏移，可见数据最多 64 KiB。若视图末尾不足 256 字节且着色器会用到这部分，代理在 GPU 执行派发时复制有效字节并补零。上传堆可以直接作为复制源。对于默认堆的短尾，代理需要在当前录制中观察到源缓冲区进入可读的常量缓冲区状态，才能在复制后恢复它。未绑定根地址、无法定位缓冲区或无法确定必要的复制状态时，`compute_dispatch_succeeded` 为 0。游戏重新设置被间接命令清除的根 CBV 后，后续独立派发可以继续继承它。
+
+同一次派发将同一缓冲区同时用作常量和可写 UAV 时，录制会跳过这次派发。如果游戏在录制结束后才将易变槽改到有冲突的缓冲区，该槽在此次执行中读零。
+
 ## 按着色器模型与指令匹配
 
-`shader_model` 选择候选模型。在图形绘制时，对 SM4／SM5 的 DXBC 着色器可用 `.Pattern` 把命令限定到含有特定汇编指令的着色器。例如，下面的组只在像素着色器把输入寄存器直接写入 `o0.xyzw` 时运行命令列表。
+`shader_model` 选择候选模型。在图形绘制或直接计算派发时，对 SM4／SM5 的 DXBC 着色器可用 `.Pattern` 把命令限定到含有特定汇编指令的着色器。例如，下面的组只在像素着色器把输入寄存器直接写入 `o0.xyzw` 时运行命令列表。
 
 ```ini
 [ShaderRegexPixel]
@@ -29,11 +209,40 @@ run = CommandListPixel
 x0 = 1
 ```
 
-第一组从游戏原始字节码的反汇编开始匹配，后续组可以匹配前面替换过的指令。PCRE2 默认忽略大小写，`^` 和 `$` 可匹配各行。INI 会去掉模式行首尾的空白，跳过空行和 `;` 注释行，再直接拼接各行。要匹配换行请写 `\n`。省略 `.Pattern` 时，该组只按模型和哈希筛选；空的 `.Pattern` 会匹配所有通过筛选的 DXBC 指令文本。
+第一组从游戏原始字节码的反汇编开始匹配，后续组可以匹配前面替换过的指令。PCRE2 默认忽略大小写，`^` 和 `$` 可匹配各行。INI 会去掉模式行首尾的空白，跳过空行和 `;` 注释行，再直接拼接各行。要匹配换行请写 `\n`。省略 `.Pattern` 时，该组只按模型和哈希筛选；空的 `.Pattern` 会匹配所有通过筛选的指令文本。
 
 `exclude_hash` 每行排除一个着色器，只影响当前组。接受 1–16 位十六进制数，可带 `0x` 前缀。无效哈希或正则会产生配置警告并禁用整组。修改 INI 后按 F10，已创建的管线也会使用新条件。
 
 显式文件被接受后，该阶段的 ShaderRegex 命令会停用，即使文件内容与游戏原始着色器完全相同。例如，安装 PS 文件后，VS 仍可触发同一个正则组，每次绘制该组最多运行一次。按原始哈希指定的 `[ShaderOverride]` 仍然生效。删除文件并按 F10，下一次绑定管线时会恢复该阶段的正则命令。若驱动拒绝新文件，是否执行正则命令取决于最终采用的着色器来源。
+
+对于 VS、HS、DS、GS、PS 和 CS 的 SM6 着色器，`.Pattern` 使用 DXC 的 UTF-8 反汇编文本。先按 F9 导出游戏着色器，再从对应的 `.asm.txt` 选择指令。例如，下面的规则在命中计算着色器中的屏障调用时执行命令列表。
+
+```ini
+[ShaderRegexBarrier]
+shader_model = cs_6_0
+run = CommandListBarrier
+
+[ShaderRegexBarrier.Pattern]
+^\s*call void @dx\.op\.barrier\(
+
+[CommandListBarrier]
+x0 = 1
+```
+
+SM6 可以用 `.Pattern.Replace` 改写 F9 文本中的 DXIL 指令，支持 PCRE2 捕获引用。例如，以下规则将一次整数写入的值从 17 改为 53。请按你的 F9 文本缩小匹配范围。
+
+```ini
+[ShaderRegexWriteValue]
+shader_model = cs_6_0
+
+[ShaderRegexWriteValue.Pattern]
+(i32 undef, i32 )17(, i32 undef)
+
+[ShaderRegexWriteValue.Pattern.Replace]
+${1}53${2}
+```
+
+DX12 用 DXC 重新汇编并验证完整容器，保留嵌入的根签名和私有数据。着色器模型、输入输出签名、管线验证数据和其他随附区块必须相容。如果改写改变接口、丢失游戏区块或无法通过汇编和签名验证，该阶段回到游戏着色器，纯匹配组按原文执行。修正规则后按 F10 即可重试。组内配置 `.InsertDeclarations` 或 `temps` 会产生警告，同时停用该组的 SM6 模型。同组列出的 SM4／SM5 模型继续使用 DXBC 的临时寄存器和声明语法。
 
 每组可以有一个 `.Pattern`。要先后应用两条规则，把它们分别放入两个组，按组名排序，例如 `ShaderRegexA` 和 `ShaderRegexB`。
 
@@ -84,7 +293,7 @@ mov ${dst}, l(0, 0, 1.000000, 1.000000)
 
 ### 跨启动复用 ShaderRegex 结果
 
-要让游戏下次启动时复用 DXBC 的指令匹配和替换结果，可在 `d3dx.ini` 中配置缓存目录。相对路径以 `d3d12.dll` 所在目录为基准，也可以使用绝对路径。
+要让游戏下次启动时复用 DXBC 或 DXIL 的匹配与替换结果，可在 `d3dx.ini` 中配置缓存目录。相对路径以 `d3d12.dll` 所在目录为基准，也可以使用绝对路径。
 
 ```ini
 [Rendering]
@@ -92,7 +301,9 @@ cache_directory = ShaderCache
 cache_shaders = 1
 ```
 
-首次遇到着色器时，DX12 保存匹配的组和生成的字节码，也记录没有命中的结果。下次启动或按 F10 时，规则一致即可直接读取。修改正则或替换内容后，遇到该着色器会重新计算。缓存文件损坏或目录不可用时，Mod 仍按当前配置执行。
+首次遇到着色器时，DX12 保存匹配组和成功生成的补丁，也记录未命中的结果。下次启动或按 F10 时，DXIL 纯匹配会核对 DXC 构建版本。DXIL 替换还会核对游戏原始容器、当前 ShaderRegex 配置、PCRE2 版本，以及实际加载的 DXC 编译器和签名器版本。命中时，DLL 会再次校验补丁签名和管线接口，省去反汇编、正则替换和重新汇编。命令与 `filter_index` 随实际采用的着色器一起切换。
+
+更换游戏着色器、规则或 DXC 工具链后，匹配和替换会重新计算。文件损坏会触发重建。当前改写失败时，游戏继续用原着色器，修正规则后按 F10 即可重试。工具链版本无法核实时，DXIL 替换仅在本次配置加载期间复用。
 
 `cache_shaders = 0` 允许读取已有结果，只在内存中保留新结果。省略 `cache_directory` 则只用内存。每个着色器在目录中对应一个 `<哈希>-<阶段>_dx12_regex.dat` 文件，可以和 DX11 缓存共用目录。
 
@@ -116,7 +327,7 @@ mov ${scratch}.xyzw, l(0, 0, 1.000000, 1.000000)\nmov ${dst}, ${scratch}.xyzw
 
 要添加其他汇编声明，可在对应组下添加 `.InsertDeclarations`。每行写一条，例如在尚未使用 `x0` 的着色器中添加 `dcl_indexableTemp x0[1], 4`。Pattern 命中后，声明按书写顺序插到现有声明之后，已有的相同行会跳过。组可以只有 Pattern 和声明。省略 Pattern 时只执行模型和哈希筛选的命令。
 
-每组接受一个名为 `.Pattern` 的模式。DXIL 指令匹配和普通计算派发的命令列表仍待对齐。
+每组接受一个名为 `.Pattern` 的模式。寄存器分配与声明插入适用于 DXBC SM4／SM5。
 
 ## 导出与文件
 
@@ -181,6 +392,6 @@ F9 会导出 `<原始哈希>-<阶段>.asm.txt`。若游戏着色器使用 DXBC�
 
 默认只替换游戏容器中的指令，保留输入、输出签名和其他区块。需要连同签名一起修改时，在 `[Rendering]` 设置 `assemble_signature_comments = true`，并在汇编文本中保留完整的反汇编签名注释。开启 `cache_shaders` 后，成功汇编的结果写入同名 `.bin`。更改签名选项后，删除之前生成的缓存再按 F10。
 
-首次加载遇到个别无法解析的指令行时，DLL 会显示警告并尝试使用其余指令，跳过这次缓存写入。已经成功加载的阶段在热重载时遇到指令错误，会沿用上一次的结果。TIMING 日志记录错误行。SM6 游戏着色器使用 DXIL，目前可通过 HLSL 或编译后的二进制替换。
+首次加载遇到个别无法解析的指令行时，DLL 会显示警告并尝试使用其余指令，跳过这次缓存写入。已经成功加载的阶段在热重载时遇到指令错误，会沿用上一次的结果。TIMING 日志记录错误行。SM6 游戏着色器可用 HLSL 或编译后的二进制替换整个阶段，也可用上面的 `.Pattern.Replace` 局部改写 DXIL 指令。
 
 独立自定义绘制的配置见[自定义着色器](./custom-shaders)。

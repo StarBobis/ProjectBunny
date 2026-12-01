@@ -29,18 +29,6 @@ SnapshotCommandExecutionRuntimeShared()
 	return CommandExecutionRuntimeSnapshotTlsRef();
 }
 
-// Owning copy of one command list's config from the published snapshot.
-inline std::shared_ptr<const Bunny::CommandListConfig>
-SnapshotCommandListConfig(const std::wstring &name)
-{
-	const DX12CommandExecutionRuntimeSnapshot *snapshot =
-		LoadCommandExecutionRuntimeSnapshot();
-	if (!snapshot)
-		return nullptr;
-	auto it = snapshot->commandLists.find(name);
-	return it == snapshot->commandLists.end() ? nullptr : it->second;
-}
-
 // Does any command list in the snapshot have a pre/post runtime effect? Gates
 // whether a named command list needs to be walked at all.
 bool CommandListRuntimeEffectLocked(
@@ -96,26 +84,20 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	const Bunny::CommandListTarget &target,
 	const std::wstring &resourceName,
 	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings,
-	DX12LoadedResource **drawTexture);
+	std::shared_ptr<const DX12TextureView> *drawTexture, std::wstring *selectedName = nullptr, bool resolvedName = false);
 
 // Resolve the command list's current graphics SRV bindings into replacement
 // bindings, and cache the result on the runtime state for the descriptor query
 // serial so repeated draws on the same bindings skip the work.
 void ResolveGraphicsSrvBindings(
+	bool needHashes,
 	ID3D12GraphicsCommandList *commandList,
 	ID3D12Device *cachedDevice,
 	const std::vector<DX12CurrentShaderResourceBinding> &bindings,
 	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings);
 
-bool TryLoadResolvedGraphicsSrvBindings(
-	DX12SimulateContext *runtimeState,
-	UINT64 descriptorQuerySerial,
-	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings);
-
-void StoreResolvedGraphicsSrvBindings(
-	DX12SimulateContext *runtimeState,
-	UINT64 descriptorQuerySerial,
-	const std::vector<DX12ResolvedGraphicsSrvBinding> &resolvedBindings);
+class DX12GraphicsSrvCacheKey;
+DX12GraphicsSrvCacheKey GetGraphicsSrvCacheKey(const DX12SimulateContext &state);
 
 // Look up the texture overrides that match a resolved binding set.
 bool FindDescriptorTextureOverridesFromResolvedBindings(

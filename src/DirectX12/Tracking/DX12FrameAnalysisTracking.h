@@ -49,6 +49,9 @@ public:
 		return DX12FrameAnalysisState::IsCapturing();
 	}
 
+	static bool WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
+		bool binary, bool text, const void *data, UINT64 bytes, UINT stride);
+
 	static bool GetPath(wchar_t *path, size_t pathCount)
 	{
 		return DX12FrameAnalysisState::GetPath(path, pathCount);
@@ -214,7 +217,7 @@ public:
 		using namespace DX12StageGates;
 		return Enabled(simple ? Gate::DescriptorCopySimple : Gate::DescriptorCopyRanges) &&
 			(type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-				type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV ||
+				type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV || type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ||
 				NeedsDumpOrHuntingTracking());
 	}
 

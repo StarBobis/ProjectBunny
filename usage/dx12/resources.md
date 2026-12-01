@@ -23,13 +23,22 @@ filename = diffuse.dds
 | --- | --- |
 | `type` | 资源类型说明 |
 | `filename` 或 `file` | 初始数据路径 |
-| `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写 |
+| `color_space` | 文件纹理的 RGB 取样方式。可填 `sRGB` 或 `Linear`，忽略大小写。省略时按文件判断 |
+| `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写。`->format` 可读取声明的具体格式 |
 | `data` | 内联数据，受实际加载路径限制 |
 | `stride` | 字节步长 |
-| `byte_width` 或 `width` | 字节数配置；不是 DX11 纹理尺寸覆盖语义 |
-| `array` 或 `array_size` | 数组大小配置 |
+| `byte_width` | 缓冲区字节数 |
+| `width`、`height` | 纹理宽高的声明值。录制期间创建的可写二维纹理也使用这些尺寸。`width` 可用作缓冲区字节数 |
+| `array` 或 `array_size` | 数组大小配置，表达式可通过 `->array` 读取 |
+| `mips` | 设置 `->mips` 的声明值。文件纹理仍使用文件自带的 mip 链 |
 
-DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。DX11 的 `mips`、`color_space`、`bind_flags`、`original_dhash` 等字段不能按同义参数使用。
+DDS 默认采用文件格式。对同时提供线性和 sRGB 视图的格式，例如 RGBA8、BGRA8、BC1 和 BC7，可以用 `color_space` 覆盖。R32_UINT 等只有一种取样方式的格式保留原类型。
+
+PNG 默认读取 sRGB 标记或值为 45455 的 gAMA 块。其他 WIC 图像读取 Windows 提供的颜色空间元数据。缺少可识别标记时使用线性取样。在 `[System]` 中启用 `force_detect_color_space = 1` 后，加载器还会在第一个 IDAT 之前查找 PNG 的 sRGB 块。资源段显式填写的 `color_space` 优先。Alpha 始终按线性值读取。
+
+例如，颜色贴图可以指定 `color_space = sRGB`，数值贴图可以指定 `color_space = Linear`。文件中取值为 128 的 8 位 RGB 分量分别会读成约 0.216 和 0.502。替换游戏纹理时同样使用文件资源选定的颜色空间。填入无法识别的值会产生配置警告，并回到自动判断。按 F10 重载后，新录制的命令使用更新后的设置。
+
+DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。DX11 的 `bind_flags`、`original_dhash` 等字段仍待支持。
 
 ## 资源别名
 
@@ -42,7 +51,22 @@ filename = variant_a.dds
 ResourceSelected = ref ResourceVariantA
 ```
 
-别名指向源资源，不复制像素。可由条件选择不同文件资源，再让覆盖规则绑定别名。
+对于文件纹理和从图形槽捕获的纹理，`ref` 保存这一行执行时的视图。上例执行后，即使将 `ResourceVariantA` 改绑到另一张图或设为 `null`，`ResourceSelected` 仍能读取原图。游戏写入原纹理后，这个引用也能看到新内容。
+
+用 `max_copies_per_frame` 限制同一帧内向一个命名资源赋值的次数。例如，下列配置每帧只允许一次非空来源的引用或复制，多处命令共用这个次数。
+
+```ini
+[ResourceSelected]
+max_copies_per_frame = 1
+
+[CommandListChoose]
+ResourceSelected = ref ResourceFirst
+ResourceSelected = ref ResourceSecond
+```
+
+第一次引用取得 `ResourceFirst` 后，本帧第二次引用保留原值。重复引用同一个非空来源也会用掉一次。值为 `0` 或省略时不限次数。运行到 `reset_per_frame_limits = ResourceSelected` 时立即恢复该资源的本帧额度。主交换链完成 Present 或重新加载配置后会获得新的额度。用 `clear` 写入可写缓冲区后，本帧仍可使用原有的赋值额度。来源为空时按下面的规则处理，也不会消耗次数。
+
+`ResourceSelected = null` 清空名称，即使该资源段声明了文件也会保持为空。若要从可能为空的来源赋值，写 `ResourceSelected = ref ResourceOptional unless_null`，来源为空时会保留已有视图。直接写 `null unless_null` 仍然清空目标。
 
 ## 捕获当前纹理
 
@@ -51,11 +75,65 @@ ResourceSelected = ref ResourceVariantA
 
 [CommandListCapture]
 ResourceCaptured = ref ps-t0
+
+[CustomShaderReadImage]
+cs = read-image.hlsl
+cs-t4 = ResourceCaptured
+dispatch = 1, 1, 1
 ```
 
-在能解析当前图形 SRV 的 draw 上下文调用。捕获的是活动资源引用，不是 GPU 内容快照；后续更新仍会影响它。
+从绘制命令调用 `CommandListCapture`，保存像素着色器 `t0` 的游戏纹理视图。用 `ref vs-t0` 可捕获顶点着色器的槽。随后在计算覆盖中调用 `CustomShaderReadImage`，HLSL 从 `register(t4)` 读取同一资源。捕获保留视图格式、分量映射、mip 和数组切片，游戏后续写入的内容在队列同步后可见。
 
-不能把捕获扩展为任意缓冲/槽位复制。通用 `copy/copy_desc`、DX11 Region、动态槽和范围并未在此实现。
+如果 `TextureOverride` 已在游戏创建 SRV 时把它替换为 Mod 文件，捕获得到实际绑定的替换图，保留替换视图的颜色空间。即使游戏把描述符复制到另一个堆再绑定，结果也相同。F10 后，游戏仍可绑定旧描述符。捕获该槽会取得旧图，等游戏重写描述符并再次捕获后，才会取得新图。
+
+如果在同一次绘制的命令列表中先改绑槽，再捕获它，捕获使用赋值时选定的视图。下面的子列表将 `ResourceDiffuse` 保存为 `ResourceSaved`。示例先保存游戏槽，最后按名称恢复它。这种写法也适用于 DX11。
+
+```ini
+[CommandListSelectImage]
+ResourceOriginal = ref ps-t3
+ps-t3 = ResourceDiffuse
+run = CommandListSaveImage
+ps-t3 = ResourceOriginal
+
+[CommandListSaveImage]
+ResourceSaved = ref ps-t3
+
+[ResourceSaved]
+[ResourceOriginal]
+```
+
+此后改写源资源名称或别名，已保存的视图仍可绑定到独立 CS 的 `cs-tN`。目标名称原先指向别名时，成功捕获会覆盖这项引用。可选赋值 `ps-t3 = ResourceOptional unless_null` 找不到源时保留前一次绑定。对顶点着色器使用 `vs-tN`。在 `[TextureOverride]` 中也可以直接写这些指令。同一槽多次赋值时，捕获和显式绘制使用各自所在行的视图。继续执行原游戏绘制时使用最后一次生效的绑定。
+
+在图形描述符表上，`ps-t3 = null` 会解绑纹理，后续着色器从该槽读取零。`ResourceSaved = ref ps-t3` 会把空引用保存到目标名称，覆盖此前保存的图像。若希望空槽保留原有目标，写 `ResourceSaved = ref ps-t3 unless_null`。绑定命名资源时，`ps-t3 = ResourceSaved unless_null` 会在源为空时保留当前槽。`ps-t3 = null unless_null` 的源是显式解绑指令，仍会解绑。恢复游戏纹理可使用上例中预先保存的 `ResourceOriginal`。
+
+读取游戏管理的纹理时，代理需要在本次命令列表录制中观察到传统资源屏障，确认视图覆盖的每个子资源的状态。需要时会在派发前转换，并在派发后恢复。状态未知、仅观察到 `COMMON`、分离屏障尚未结束，或队列无法执行所需转换时，本次独立派发跳过。别名屏障、增强屏障和 F10 会使先前的状态记录失效。替换源是另一张已捕获的游戏纹理时，按那张纹理的状态检查。替换源是 Mod 文件时，代理会同步文件上传。重新捕获或 F10 后，已录制的派发仍持有当时的资源和视图。
+
+## 保存纹理副本
+
+```ini
+[ResourceSnapshot]
+
+[CommandListSaveImageCopy]
+ResourceSnapshot = copy ps-t3 unless_null
+
+[CommandListUseCopy]
+ps-t1 = ResourceSnapshot
+```
+
+在绘制命令中运行 `CommandListSaveImageCopy` 时，GPU 会复制当前像素着色器 `t3` 对应的整张纹理。游戏随后写入源纹理时，副本保留复制时的内容。也可以从 `vs-tN` 复制，或将副本绑定到独立计算着色器的 `cs-tN`。如果源是一个只展示部分 mip 或数组层的视图，副本仍包含完整资源。副本使用源视图的格式、全范围和默认分量映射。`ref` 适合需要保留原视图范围和分量映射的情况。
+
+命名纹理也可以作为复制源。下面三行依次取得当前视图、复制像素并清空临时名称。游戏随后修改原纹理时，`ResourceSnapshot` 仍保留复制时的内容。
+
+```ini
+[CommandListKeepFrame]
+ResourceSource = ref ps-t3
+ResourceSnapshot = ResourceSource
+ResourceSource = null
+```
+
+目标为命名纹理时，`ResourceSnapshot = ResourceSource` 等价于 `ResourceSnapshot = copy ResourceSource`。`ResourceSnapshot = ps-t3` 也会复制整张图。复制需要正在录制的直接命令列表，可以放在游戏的绘制覆盖中。独立 `[Present]` 和按键命令可以选择纹理引用，内容复制应放到绘制路径。
+
+使用游戏纹理时，代理须在当前直接命令列表上确认所有子资源的状态，再执行复制和恢复。活动原生 render pass、未完成的分离屏障或未知状态会使本次复制跳过，原有副本继续可用。当槽确实为空时，`unless_null` 保留旧副本，省略它会将目标设为空。在另一条队列上使用副本时，消费队列需要等待生成副本的 GPU 工作完成。
 
 ## 绑定
 

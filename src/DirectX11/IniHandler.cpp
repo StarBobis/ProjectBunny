@@ -1,3 +1,4 @@
+#include "ConfiguredTextureSlots.h"
 #include "../common/StagedFile.h"
 #include "../common/ShaderDirectory.h"
 #include "IniIncludeCondition.h"
@@ -3296,133 +3297,19 @@ static void parse_fuzzy_numeric_match_expression_error(const wchar_t *text)
 	           "    Parse error on text: \"%ls\"\n", text);
 }
 
-static bool parse_fuzzy_field_name(const wchar_t **ptr, FuzzyMatchOperandType *field_type)
-{
-	bool ret;
-
-	// whitespace
-	for (; **ptr == L' '; ++*ptr);
-
-	if (!wcsncmp(*ptr, L"width", 5)) {
-		*field_type = FuzzyMatchOperandType::WIDTH;
-		*ptr += 5;
-	} else if (!wcsncmp(*ptr, L"height", 6)) {
-		*field_type = FuzzyMatchOperandType::HEIGHT;
-		*ptr += 6;
-	} else if (!wcsncmp(*ptr, L"depth", 5)) {
-		*field_type = FuzzyMatchOperandType::DEPTH;
-		*ptr += 5;
-	} else if (!wcsncmp(*ptr, L"array", 5)) {
-		*field_type = FuzzyMatchOperandType::ARRAY;
-		*ptr += 5;
-	} else if (!wcsncmp(*ptr, L"res_width", 9)) {
-		*field_type = FuzzyMatchOperandType::RES_WIDTH;
-		*ptr += 9;
-	} else if (!wcsncmp(*ptr, L"res_height", 10)) {
-		*field_type = FuzzyMatchOperandType::RES_HEIGHT;
-		*ptr += 10;
-	}
-
-	// Check field name terminated by whitespace
-	ret = (**ptr == L'\0' || **ptr == L' ');
-
-	// whitespace
-	for (; **ptr == L' '; ++*ptr);
-
-	return ret;
-}
-
 static void parse_fuzzy_numeric_match_expression(const wchar_t *setting, FuzzyMatch *matcher)
 {
-	const wchar_t *ptr = setting;
-	int ret, len;
-
-	// For now we're just supporting fairly simple expressions in the form:
-	//
-	//   [ operator ] ( value | ( field_name [ * multiplier ] [ / divider ] ) )
-	//
-	//     operator   =   "=" | "!" | "<" | ">" | "<=" | ">="
-	//     field_name =   "width" | "height" | "depth" | "array" | "res_width" | "res_height"
-	//     value, multiplier and divider are integers.
-	//
-	// That should be enough to match most things we need, including aspect
-	// ratios, downsampled resources, etc. We can add a full expression
-	// parser later if we really want.
-
-	// operator. Make sure to check <= before < because of overlapping prefix:
-	if (!wcsncmp(ptr, L"<=", 2)) {
-		matcher->op = FuzzyMatchOp::LESS_EQUAL;
-		ptr += 2;
-	} else if (!wcsncmp(ptr, L">=", 2)) {
-		matcher->op = FuzzyMatchOp::GREATER_EQUAL;
-		ptr += 2;
-	} else if (!wcsncmp(ptr, L"=", 1)) {
-		matcher->op = FuzzyMatchOp::EQUAL;
-		ptr++;
-	} else if (!wcsncmp(ptr, L"!", 1)) {
-		matcher->op = FuzzyMatchOp::NOT_EQUAL;
-		ptr++;
-	} else if (!wcsncmp(ptr, L"<", 1)) {
-		matcher->op = FuzzyMatchOp::LESS;
-		ptr++;
-	} else if (!wcsncmp(ptr, L">", 1)) {
-		matcher->op = FuzzyMatchOp::GREATER;
-		ptr++;
-	} else {
-		matcher->op = FuzzyMatchOp::EQUAL;
+	const wchar_t *error = setting;
+	switch (migoto::ParseFuzzyNumericMatch(setting, matcher, error)) {
+	case migoto::FuzzyParseResult::Invalid:
+		parse_fuzzy_numeric_match_expression_error(error);
+		break;
+	case migoto::FuzzyParseResult::ZeroDivisor:
+		IniWarningW(L"Denominator is zero: %ls\n", error);
+		break;
+	default:
+		break;
 	}
-
-	// whitespace
-	for (; *ptr == L' '; ptr++);
-
-	// Try parsing remaining string as integer. Has to reach end of string.
-	ret = swscanf_s(ptr, L"%u%n", &matcher->val, &len);
-	if (ret != 0 && ret != EOF && len == wcslen(ptr))
-		return;
-
-	// field_name
-	if (!parse_fuzzy_field_name(&ptr, &matcher->rhs_type1))
-		return parse_fuzzy_numeric_match_expression_error(ptr);
-
-	// numerator
-	if (*ptr == L'*') {
-		ret = swscanf_s(++ptr, L"%u%n", &matcher->numerator, &len);
-		if (ret != 0 && ret != EOF) {
-			ptr += len;
-		} else {
-			// No numerator (yet?). Check for 2nd named field? In
-			// RE7: 'match_byte_width = res_width * res_height'
-			if (!parse_fuzzy_field_name(&ptr, &matcher->rhs_type2))
-				return parse_fuzzy_numeric_match_expression_error(ptr);
-
-			// numerator?
-			if (*ptr == L'*') {
-				ret = swscanf_s(++ptr, L"%u%n", &matcher->numerator, &len);
-				if (ret == 0 || ret == EOF)
-					return parse_fuzzy_numeric_match_expression_error(ptr);
-				ptr += len;
-			}
-		}
-	}
-
-	// whitespace
-	for (; *ptr == L' '; ptr++);
-
-	// denominator
-	if (*ptr == L'/') {
-		ret = swscanf_s(++ptr, L"%u%n", &matcher->denominator, &len);
-		if (ret == 0 || ret == EOF)
-			return parse_fuzzy_numeric_match_expression_error(ptr);
-		if (matcher->denominator == 0) {
-			matcher->denominator = 1;
-			IniWarningW(L"Denominator is zero: %ls\n", ptr);
-			return;
-		}
-		ptr += len;
-	}
-
-	if (*ptr)
-		return parse_fuzzy_numeric_match_expression_error(ptr);
 }
 
 static void parse_texture_override_common(const wchar_t *id, TextureOverride *override, bool register_command_lists)
@@ -4772,151 +4659,32 @@ static void ParseDepthTextureParameter(const wchar_t *value, const wchar_t *key,
 	component = start[length - 1];
 }
 
-static bool ParseAutoCheckSlotIndex(const std::wstring& text, unsigned* value)
-{
-	if (!value || text.empty())
-		return false;
-
-	uint64_t parsed = 0;
-	for (const wchar_t c : text) {
-		if (c < L'0' || c > L'9')
-			return false;
-		parsed = parsed * 10 + static_cast<unsigned>(c - L'0');
-		if (parsed > UINT_MAX)
-			return false;
-	}
-
-	*value = static_cast<unsigned>(parsed);
-	return true;
-}
-
-static bool ParseAutoCheckSlotRange(const std::wstring& text, unsigned limit, unsigned* first, unsigned* last)
-{
-	const size_t colon = text.find(L':');
-	if (colon == std::wstring::npos)
-		return false;
-
-	unsigned start = 0, end = 0;
-	if (!ParseAutoCheckSlotIndex(text.substr(0, colon), &start) ||
-	    !ParseAutoCheckSlotIndex(text.substr(colon + 1), &end))
-		return false;
-	if (start > end || end >= limit)
-		return false;
-
-	*first = start;
-	*last = end;
-	return true;
-}
-
-static void AppendAutoCheckSlot(std::vector<AutoCheckTextureSlot>* slots, ResourceCopyTargetType type,
-		wchar_t shader_type, unsigned slot)
-{
-	for (const auto& existing : *slots) {
-		if (existing.type == type && existing.slot == slot &&
-		    (type != ResourceCopyTargetType::SHADER_RESOURCE || existing.shader_type == shader_type))
-			return;
-	}
-	AutoCheckTextureSlot entry;
-	entry.type = type;
-	entry.shader_type = shader_type;
-	entry.slot = slot;
-	slots->push_back(entry);
-}
-
-static bool ParseAutoCheckTextureSlotToken(const std::wstring& token, std::vector<AutoCheckTextureSlot>* slots)
-{
-	std::wstring lower = token;
-	std::transform(lower.begin(), lower.end(), lower.begin(), towlower);
-
-	ResourceCopyTargetType type = ResourceCopyTargetType::INVALID;
-	wchar_t shader_type = L'\0';
-	unsigned limit = 0;
-	size_t pos = 0;
-
-	if (lower.compare(0, 3, L"ps-") == 0) {
-		type = ResourceCopyTargetType::SHADER_RESOURCE;
-		shader_type = L'p';
-		limit = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
-		pos = 3;
-	} else if (lower.compare(0, 3, L"vs-") == 0) {
-		type = ResourceCopyTargetType::SHADER_RESOURCE;
-		shader_type = L'v';
-		limit = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
-		pos = 3;
-	} else if (lower.compare(0, 3, L"cs-") == 0) {
-		type = ResourceCopyTargetType::SHADER_RESOURCE;
-		shader_type = L'c';
-		limit = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
-		pos = 3;
-	} else if (lower.compare(0, 2, L"vb") == 0) {
-		type = ResourceCopyTargetType::VERTEX_BUFFER;
-		limit = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
-		pos = 2;
-	} else if (lower == L"ib") {
-		AppendAutoCheckSlot(slots, ResourceCopyTargetType::INDEX_BUFFER, L'\0', 0);
-		return true;
-	} else {
-		return false;
-	}
-
-	if (pos >= lower.size())
-		return false;
-
-	// Shader resources spell the pipeline target as ps-tN / ps-t[a:b],
-	// vs-tN / vs-t[a:b], cs-tN / cs-t[a:b]. Consume the 't' first so the
-	// bracket check below applies to the slot index, not to the stage letter.
-	if (type == ResourceCopyTargetType::SHADER_RESOURCE) {
-		if (lower[pos] != L't')
-			return false;
-		++pos;
-		if (pos >= lower.size())
-			return false;
-	}
-
-	if (lower[pos] == L'[') {
-		if (lower.back() != L']' || lower.size() < pos + 3)
-			return false;
-		unsigned first = 0, last = 0;
-		if (!ParseAutoCheckSlotRange(lower.substr(pos + 1, lower.size() - pos - 2), limit, &first, &last))
-			return false;
-		for (unsigned slot = first; slot <= last; ++slot)
-			AppendAutoCheckSlot(slots, type, shader_type, slot);
-		return true;
-	}
-
-	unsigned slot = 0;
-	if (!ParseAutoCheckSlotIndex(lower.substr(pos), &slot) || slot >= limit)
-		return false;
-	AppendAutoCheckSlot(slots, type, shader_type, slot);
-	return true;
-}
-
 static bool ParseConfiguredTextureSlots(const wchar_t* setting, const std::wstring& value,
 		std::vector<AutoCheckTextureSlot>* slots)
 {
 	if (!slots)
 		return false;
-
-	std::vector<AutoCheckTextureSlot> parsed;
-	size_t pos = 0;
-	while (pos < value.size()) {
-		while (pos < value.size() && iswspace(value[pos]))
-			++pos;
-		if (pos >= value.size())
-			break;
-
-		const size_t start = pos;
-		while (pos < value.size() && !iswspace(value[pos]))
-			++pos;
-		const std::wstring token = value.substr(start, pos - start);
-		if (!ParseAutoCheckTextureSlotToken(token, &parsed)) {
-			IniWarningW(L"Invalid %ls entry \"%ls\"\n - [Rendering]\n", setting, token.c_str());
-			slots->clear();
-			return false;
-		}
+	std::vector<migoto::ConfiguredTextureSlot> parsed;
+	std::wstring invalid;
+	slots->clear();
+	if (!migoto::ParseConfiguredTextureSlots(value, parsed, invalid)) {
+		IniWarningW(L"Invalid %ls entry \"%ls\"\n - [Rendering]\n", setting, invalid.c_str());
+		return false;
 	}
-
-	slots->swap(parsed);
+	using Kind = migoto::TextureSlotKind;
+	for (const auto& slot : parsed) {
+		AutoCheckTextureSlot entry{};
+		entry.slot = slot.slot;
+		switch (slot.kind) {
+		case Kind::IndexBuffer: entry.type = ResourceCopyTargetType::INDEX_BUFFER; break;
+		case Kind::VertexBuffer: entry.type = ResourceCopyTargetType::VERTEX_BUFFER; break;
+		default:
+			entry.type = ResourceCopyTargetType::SHADER_RESOURCE;
+			entry.shader_type = slot.kind == Kind::VertexSrv ? L'v' : slot.kind == Kind::PixelSrv ? L'p' : L'c';
+			break;
+		}
+		slots->push_back(entry);
+	}
 	return true;
 }
 

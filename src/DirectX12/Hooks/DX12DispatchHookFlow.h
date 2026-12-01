@@ -3,6 +3,7 @@
 // Dispatch hook flow: pre-skin probes, fingerprint cache, guards.
 // Split out of DX12Hooks.h; include that umbrella header from existing code.
 
+#include "../Core/CommandState/DX12AnalysisOptions.h"
 #include "../DX12Core.h"
 
 #include "Nektra/NktHookLib.h"
@@ -18,12 +19,6 @@
 #include <mutex>
 #include <optional>
 #include <thread>
-
-class DX12DispatchHookFlowDispatch
-{
-public:
-	using Fn = void(STDMETHODCALLTYPE *)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
-};
 
 class DX12DispatchPreSkinProbe
 {
@@ -239,7 +234,7 @@ public:
 		UINT threadGroupCountX,
 		UINT threadGroupCountY,
 		UINT threadGroupCountZ,
-		DX12DispatchHookFlowDispatch::Fn originalDispatch,
+		DX12NativeDispatch originalDispatch,
 		UINT64 flagsWord = DX12HotPathState::HookWorkFlags)
 	{
 		if (!originalDispatch)
@@ -271,12 +266,16 @@ public:
 		UINT threadGroupCountX,
 		UINT threadGroupCountY,
 		UINT threadGroupCountZ,
-		DX12DispatchHookFlowDispatch::Fn originalDispatch,
+		DX12NativeDispatch originalDispatch,
 		UINT64 flagsWord = DX12HotPathState::HookWorkFlags)
 	{
 		if (!originalDispatch)
 			return;
 
+		if (DX12InternalReplayState::IsActive()) {
+			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			return;
+		}
 		DX12_PROF_STAGE_SCOPE(DispatchHook);
 
 		const bool hasShaderOverrides =
@@ -297,6 +296,9 @@ public:
 			return;
 		}
 
+		std::optional<DX12AnalysisOptions::Call> analysisCall;
+		if ((flagsWord & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) && DX12FrameAnalysisState::IsCapturing())
+			analysisCall.emplace();
 		// Match DX11's compute path: when dispatch only needs logging/hunting or
 		// capture, stay on the straight-through path and skip PSO policy rebuilds.
 		if (!needsDispatchDecision) {
@@ -394,7 +396,7 @@ public:
 		UINT threadGroupCountY,
 		UINT threadGroupCountZ,
 		DX12SimulateContext *runtimeState,
-		DX12DispatchHookFlowDispatch::Fn originalDispatch,
+		DX12NativeDispatch originalDispatch,
 		const DX12CompiledDispatchDecision *dispatchDecision)
 	{
 		if (!originalDispatch)
@@ -409,13 +411,31 @@ public:
 			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
-		// ExecuteHook resolves the decision before entering this function: the
-		// hot path stays on the command-list-local immutable decision instead of
-		// falling back to DX12ModGetPipelineStateSkipFlags(), which takes gModLock
-		// again. The decision is non-null by construction at the only call site.
-		if (hasShaderOverrides && dispatchDecision->hasShaderOverrideSkip)
-			return;
+		const auto issueGame = [&](const DX12BoundDispatch *bound) {
+			ExecuteGameDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ,
+				runtimeState, originalDispatch, dispatchDecision, needsPreSkinProbe, bound);
+		};
+		if (hasShaderOverrides && dispatchDecision->commands) {
+			const auto commands = dispatchDecision->commands;
+			DX12RunDispatchCommands(*commands, commandList, runtimeState ? runtimeState->boundExplicitStages : 0,
+				threadGroupCountX, threadGroupCountY, threadGroupCountZ, originalDispatch, issueGame);
+		} else if (!hasShaderOverrides || !dispatchDecision->hasShaderOverrideSkip) {
+			issueGame(nullptr);
+		}
+	}
 
+	static void ExecuteGameDispatch(ID3D12GraphicsCommandList *commandList,
+		UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ,
+		DX12SimulateContext *runtimeState, DX12NativeDispatch originalDispatch,
+		const DX12CompiledDispatchDecision *dispatchDecision, bool needsPreSkinProbe,
+		const DX12BoundDispatch *bound)
+	{
+		const auto issue = [&](UINT x, UINT y, UINT z) {
+			if (bound)
+				(*bound)(x, y, z);
+			else
+				originalDispatch(commandList, x, y, z);
+		};
 		// Everything below this point is the PreSkin candidate path. Test the
 		// decision before touching the guard or the fallback state: the two
 		// guarded objects below are only observable on this path, and the
@@ -429,7 +449,7 @@ public:
 				DX12_PROF_COUNT("Rm.DispatchDecisionFastRejects");
 			DX12ModRestorePreSkinningUavReplacement(commandList);
 			DX12ModFlushDrawSrvReplacement(commandList);
-			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
 		DX12_PROF_COUNT("Rm.DispatchDecisionPreSkinCandidateDispatches");
@@ -437,7 +457,7 @@ public:
 		DX12DispatchHookFlowGuard guard(InDispatchHookFlow);
 		DX12ModFlushDrawSrvReplacement(commandList);
 		if (DX12ModTryCapturePaletteOnly(commandList, dispatchDecision->computeShaderHash)) {
-			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			DX12ModRestorePreSkinningUavReplacement(commandList);
 			return;
 		}
@@ -525,7 +545,7 @@ public:
 					effectiveState->resolvedCompute.bindingsRootSignature == effectiveState->computeRootSignature ? 1 : 0);
 			}
 			DX12ModRestorePreSkinningUavReplacement(commandList);
-			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
 		// Report the decision already evaluated above, rather than scanning
@@ -563,7 +583,7 @@ public:
 				// recorded on other lists still resolve the resized output.
 				DX12ModPublishPreSkinOutputResizeEarly(commandList);
 				DX12_DIAG_QPC(dispatchBegin);
-				originalDispatch(commandList, dispatchGroupX, dispatchGroupY, dispatchGroupZ);
+				issue(dispatchGroupX, dispatchGroupY, dispatchGroupZ);
 				DX12_PROF_CPU_STAGE(
 					"PreSkin",
 					"dispatch_override_original",
@@ -580,7 +600,7 @@ public:
 				// written skinning buffer (spherical geometry + broken UVs).
 				DX12ModRestorePreSkinningUavReplacement(commandList);
 				DX12ModFlushDrawSrvReplacement(commandList);
-				originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+				issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			}
 			DX12_DIAG_QPC(finishBegin);
 			FinishPreSkinProbe(commandList, vm);
@@ -595,7 +615,7 @@ public:
 		DX12_DIAG_QPC(dispatchOriginalBegin);
 		if (probe.applied)
 			DX12ModPublishPreSkinOutputResizeEarly(commandList);
-		originalDispatch(commandList, dispatchGroupX, dispatchGroupY, dispatchGroupZ);
+		issue(dispatchGroupX, dispatchGroupY, dispatchGroupZ);
 		DX12_PROF_CPU_STAGE(
 			"PreSkin",
 			"dispatch_original",
@@ -1365,7 +1385,7 @@ public:
 			return;
 		if (matchPhaseMiss && negativeMatchKey)
 			DX12ModStorePreSkinNegativeMatch(negativeMatchKey);
-		if (positiveCacheHit && probe->applied && !probe->dispatchOverride.hasDispatch &&
+		if (positiveCacheHit && probe->applied && !probe->dispatchOverride.handlingSkip && !probe->dispatchOverride.hasDispatch &&
 		    cachedDispatchOverride.hasDispatch) {
 			probe->dispatchOverride = cachedDispatchOverride;
 		}

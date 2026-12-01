@@ -40,11 +40,10 @@ class DX12DrawSrvPatchRequest
 {
 public:
 	DX12CurrentShaderResourceBinding binding;
-	DX12LoadedResource *resource = nullptr;
+	std::shared_ptr<const DX12TextureView> view;
+	std::wstring resourceName;
 	bool compute = false;
 	const char *source = "";
-	D3D12_CPU_DESCRIPTOR_HANDLE replacementCpu = {};
-	DXGI_FORMAT replacementViewFormat = DXGI_FORMAT_UNKNOWN;
 };
 
 
@@ -235,7 +234,7 @@ public:
 			append(patch.compute ? 1ull : 0ull);
 			append(patch.binding.rootParameterIndex);
 			append(patch.binding.descriptorOffset);
-			append(patch.replacementCpu.ptr);
+			append(patch.textureView ? patch.textureView->identity : patch.replacementCpu.ptr);
 			append(static_cast<UINT64>(patch.replacementViewFormat));
 		}
 		return hash;
@@ -666,22 +665,6 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		return true;
 	}
 
-	static bool ShaderVisibilityMatchesPixel(UINT visibility, bool compute)
-	{
-		if (compute)
-			return true;
-		return visibility == D3D12_SHADER_VISIBILITY_ALL ||
-			visibility == D3D12_SHADER_VISIBILITY_PIXEL;
-	}
-
-	static bool ShaderVisibilityMatchesVertex(UINT visibility, bool compute)
-	{
-		if (compute)
-			return true;
-		return visibility == D3D12_SHADER_VISIBILITY_ALL ||
-			visibility == D3D12_SHADER_VISIBILITY_VERTEX;
-	}
-
 	static bool BindingCanBePatched(const DX12CurrentShaderResourceBinding &binding)
 	{
 		return !binding.rootDescriptor &&
@@ -700,111 +683,24 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		return key;
 	}
 
-	static void AddOrReplaceRequest(
-		ID3D12Device *device,
-		const DX12CurrentShaderResourceBinding &binding,
-		DX12LoadedResource *resource,
-		bool compute,
-		const char *source,
-		std::vector<DX12DrawSrvPatchRequest> *requests)
+	static void AddOrReplaceRequest(const DX12CurrentShaderResourceBinding &binding,
+		const std::shared_ptr<const DX12TextureView> &view, const std::wstring &name, bool compute,
+		const char *source, std::vector<DX12DrawSrvPatchRequest> *requests)
 	{
-		if (!requests || !resource || !resource->drawSrvCpu.ptr)
+		if (!requests || !view || !BindingCanBePatched(binding))
 			return;
-		if (!DX12DrawSrvReplacementUtils::BindingCanBePatched(binding))
-			return;
-		// Use the DDS default SRV directly. This matches DX11 behavior:
-		// DirectX::CreateDDSTextureFromFileEx creates the replacement SRV
-		// with DEFAULT component mapping, and PSSetShaderResources uses it
-		// as-is without any "compatibility" conversion.
-		D3D12_CPU_DESCRIPTOR_HANDLE replacementCpu = resource->drawSrvCpu;
-		DXGI_FORMAT replacementViewFormat = resource->drawSrvFormat;
-		const uint64_t key = DX12DrawSrvReplacementUtils::BindingKey(binding, compute);
-		for (DX12DrawSrvPatchRequest &request : *requests) {
-			if (DX12DrawSrvReplacementUtils::BindingKey(request.binding, request.compute) == key) {
-				request.resource = resource;
-				request.source = source ? source : "";
-				request.replacementCpu = replacementCpu;
-				request.replacementViewFormat = replacementViewFormat;
-				return;
-			}
-		}
-		DX12DrawSrvPatchRequest request;
+		const uint64_t key = BindingKey(binding, compute);
+		const auto found = std::find_if(requests->begin(), requests->end(), [&](const auto &request) {
+			return BindingKey(request.binding, request.compute) == key;
+		});
+		auto &request = found == requests->end() ? requests->emplace_back() : *found;
 		request.binding = binding;
-		request.resource = resource;
+		request.view = view;
+		request.resourceName = name;
 		request.compute = compute;
 		request.source = source ? source : "";
-		request.replacementCpu = replacementCpu;
-		request.replacementViewFormat = replacementViewFormat;
-		requests->push_back(request);
 	}
 
-	static UINT AddSlotRequestsFromBindings(
-		ID3D12Device *device,
-		ID3D12GraphicsCommandList *commandList,
-		const std::vector<DX12CurrentShaderResourceBinding> &bindings,
-		bool compute,
-		UINT slot,
-		const std::wstring &resourceName,
-		bool pixelStage,
-		const char *source,
-		std::vector<DX12DrawSrvPatchRequest> *requests)
-	{
-		if (!device || !commandList || !requests || resourceName.empty())
-			return 0;
-		UINT added = 0;
-		DX12LoadedResource *resource = nullptr;
-		for (const DX12CurrentShaderResourceBinding &binding : bindings) {
-			if (binding.shaderRegister != slot || binding.registerSpace != 0)
-				continue;
-			const bool visibilityMatches = pixelStage ?
-				DX12DrawSrvReplacementUtils::ShaderVisibilityMatchesPixel(binding.shaderVisibility, compute) :
-				DX12DrawSrvReplacementUtils::ShaderVisibilityMatchesVertex(binding.shaderVisibility, compute);
-			if (!visibilityMatches)
-				continue;
-			if (!resource)
-				resource = DX12DdsTextureLoadUtils::EnsureLoadedDrawTextureSrv(
-					device, commandList, resourceName);
-			if (!resource)
-				return added;
-			DX12DrawSrvReplacementUtils::AddOrReplaceRequest(
-				device, binding, resource, compute, source, requests);
-			++added;
-		}
-		return added;
-	}
-
-	static UINT AddSlotRequestsByRegister(
-		ID3D12Device *device,
-		ID3D12GraphicsCommandList *commandList,
-		bool compute,
-		UINT slot,
-		const std::wstring &resourceName,
-		bool pixelStage,
-		const char *source,
-		std::vector<DX12DrawSrvPatchRequest> *requests,
-		size_t *bindingCount = nullptr)
-	{
-		if (bindingCount)
-			*bindingCount = 0;
-		if (!device || !commandList || !requests || resourceName.empty())
-			return 0;
-
-		std::vector<DX12CurrentShaderResourceBinding> bindings;
-		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
-				commandList,
-				compute,
-				D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-				slot,
-				0,
-				&bindings)) {
-			return 0;
-		}
-		if (bindingCount)
-			*bindingCount = bindings.size();
-		return DX12DrawSrvReplacementUtils::AddSlotRequestsFromBindings(
-			device, commandList, bindings, compute, slot, resourceName,
-			pixelStage, source, requests);
-	}
 
 	static UINT AddThisRequestFromMatch(
 		ID3D12Device *device,
@@ -821,13 +717,13 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 				resourceName.c_str());
 			return 0;
 		}
-		DX12LoadedResource *resource =
-			DX12DdsTextureLoadUtils::EnsureLoadedDrawTextureSrv(
-				device, commandList, resourceName);
+		std::wstring selectedName;
+		const auto resource = DX12DdsTextureLoadUtils::LoadDrawTextureView(
+			device, commandList, resourceName, &selectedName);
 		if (!resource)
 			return 0;
 		DX12DrawSrvReplacementUtils::AddOrReplaceRequest(
-			device, match->thisSrvBinding, resource, match->compute, "this", requests);
+			match->thisSrvBinding, resource, selectedName, match->compute, "this", requests);
 		return 1;
 	}
 
@@ -838,11 +734,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		if (!patches || requests.empty())
 			return false;
 		for (const DX12DrawSrvPatchRequest &request : requests) {
-			if (!request.resource)
-				continue;
-			D3D12_CPU_DESCRIPTOR_HANDLE replacementCpu = request.replacementCpu.ptr ?
-				request.replacementCpu : request.resource->drawSrvCpu;
-			if (!replacementCpu.ptr)
+			if (!request.view)
 				continue;
 			const uint64_t key = BindingKey(request.binding, request.compute);
 			DX12ModIaReplacement::DrawSrvTablePatch *queued = nullptr;
@@ -859,11 +751,10 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 				queued = &patches->back();
 			}
 			queued->binding = request.binding;
-			queued->replacementCpu = replacementCpu;
-			if (DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed))
-				queued->directResource = request.resource->drawSrvTextureResource;
-			queued->replacementViewFormat = request.replacementViewFormat;
-			queued->resourceName = request.resource->name;
+			queued->textureView = request.view;
+			queued->replacementCpu = request.view->cpu;
+			queued->replacementViewFormat = request.view->desc.Format;
+			queued->resourceName = request.resourceName;
 			queued->source = request.source ? request.source : "";
 			queued->compute = request.compute;
 			queued->rootParameterIndex = request.binding.rootParameterIndex;
@@ -1125,6 +1016,15 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 	// Draw*. Mirror every active graphics table into a command-list-lived heap,
 	// patch that mirror, and temporarily bind it for the draw. This prevents the
 	// game's descriptor ring from overwriting the replacement before submission.
+	static void RetainPatchTextures(ID3D12GraphicsCommandList *list,
+		const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &patches)
+	{
+		auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+		for (const auto &patch : patches)
+			if (patch.textureView && patch.textureView->resource)
+				DX12RetainRecordedPipelineObject(list, state, patch.textureView->resource.Get());
+	}
+
 	static bool PrepareOrderedBatch(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 		const std::array<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>, 2> &patches,
 		DX12OrderedDrawBatch &batch)
@@ -1268,6 +1168,8 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		batch.tables[0].assign(handles.begin(), halfway);
 		batch.tables[1].assign(halfway, handles.end());
 		batch.heap = heap;
+		for (const auto &variant : patches)
+			RetainPatchTextures(commandList, variant);
 		return true;
 	}
 
@@ -1430,6 +1332,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		// could have changed that physical state would have flushed or dropped
 		// the entry. The draw executes with exactly that state: emit nothing,
 		// skip the mirror copy, the heap switch and every root-table rebind.
+		RetainPatchTextures(commandList, replacement->drawSrvPatches);
 		const UINT64 planFingerprint =
 			ComputePlanFingerprint(snapshot, tables, replacement->drawSrvPatches);
 		const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
@@ -1662,133 +1565,6 @@ return true;
 		// state the old entry covered. Drop it without emitting anything.
 		ReleasePendingRestoreEntry(&takenPending);
 		return true;
-	}
-
-	static bool ApplyConfig(
-		ID3D12Device *device,
-		ID3D12GraphicsCommandList *commandList,
-		const Bunny::TextureOverrideConfig &config,
-		const DX12TextureOverrideMatch *match,
-		DX12ModIaReplacement *replacement,
-		const std::vector<DX12CurrentShaderResourceBinding> *graphicsSrvs = nullptr)
-	{
-		if (!device || !commandList || !replacement)
-			return false;
-		if (config.drawPsSrvResources.empty() &&
-		    config.drawVsSrvResources.empty() &&
-		    config.drawReplaceThisResource.empty())
-			return false;
-
-		const std::vector<DX12CurrentShaderResourceBinding> *bindingsView =
-			graphicsSrvs;
-
-		std::vector<DX12DrawSrvPatchRequest> requests;
-		for (std::map<uint32_t, std::wstring>::const_iterator it = config.drawPsSrvResources.begin();
-		     it != config.drawPsSrvResources.end(); ++it) {
-			size_t bindingCount = 0;
-			UINT added = bindingsView ?
-				DX12DrawSrvReplacementUtils::AddSlotRequestsFromBindings(
-					device, commandList, *bindingsView, false, it->first, it->second,
-					true, "ps-t", &requests) :
-				DX12DrawSrvReplacementUtils::AddSlotRequestsByRegister(
-					device, commandList, false, it->first, it->second,
-					true, "ps-t", &requests, &bindingCount);
-			if (!added) {
-				DX12_LOG("DX12DrawSrvReplacement",
-					"stage=slot_patch_fail,source=ps-t,reason=graphics_binding_missing,slot=%u,resource=%S,graphicsCount=%zu",
-					it->first, it->second.c_str(),
-					bindingsView ? bindingsView->size() : bindingCount);
-			}
-		}
-
-		for (std::map<uint32_t, std::wstring>::const_iterator it = config.drawVsSrvResources.begin();
-		     it != config.drawVsSrvResources.end(); ++it) {
-			size_t bindingCount = 0;
-			UINT added = bindingsView ?
-				DX12DrawSrvReplacementUtils::AddSlotRequestsFromBindings(
-					device, commandList, *bindingsView, false, it->first, it->second,
-					false, "vs-t", &requests) :
-				DX12DrawSrvReplacementUtils::AddSlotRequestsByRegister(
-					device, commandList, false, it->first, it->second,
-					false, "vs-t", &requests, &bindingCount);
-			if (!added) {
-				DX12_LOG("DX12DrawSrvReplacement",
-					"stage=slot_patch_fail,source=vs-t,reason=graphics_binding_missing,slot=%u,resource=%S,graphicsCount=%zu",
-					it->first, it->second.c_str(),
-					bindingsView ? bindingsView->size() : bindingCount);
-			}
-		}
-
-		if (!config.drawReplaceThisResource.empty()) {
-			UINT added = DX12DrawSrvReplacementUtils::AddThisRequestFromMatch(
-				device, commandList, match,
-				config.drawReplaceThisResource, &requests);
-			if (!added) {
-				DX12_LOG("DX12DrawSrvReplacement",
-					"stage=slot_patch_fail,source=this,reason=no_matched_target,hash=%08x,resource=%S,graphicsCount=%zu",
-					static_cast<uint32_t>(config.hash),
-					config.drawReplaceThisResource.c_str(),
-					bindingsView ? bindingsView->size() : 0);
-			}
-		}
-
-		return DX12DrawSrvReplacementUtils::QueueRequests(requests, replacement);
-	}
-
-	static bool ApplyCompiledPlan(
-		ID3D12Device *device,
-		ID3D12GraphicsCommandList *commandList,
-		const DX12CompiledTextureOverridePlan &plan,
-		const DX12TextureOverrideMatch *match,
-		DX12ModIaReplacement *replacement,
-		const std::vector<DX12CurrentShaderResourceBinding> *graphicsSrvs = nullptr)
-	{
-		if (!device || !commandList || !replacement)
-			return false;
-		if (plan.drawSrvResources.empty() &&
-		    plan.drawReplaceThisResource.empty())
-			return false;
-
-		const std::vector<DX12CurrentShaderResourceBinding> *bindingsView =
-			graphicsSrvs;
-
-		std::vector<DX12DrawSrvPatchRequest> requests;
-		for (const DX12CompiledDrawSrvResourceBinding &binding :
-				plan.drawSrvResources) {
-			const char *source = binding.pixelStage ? "ps-t" : "vs-t";
-			size_t bindingCount = 0;
-			UINT added = bindingsView ?
-				DX12DrawSrvReplacementUtils::AddSlotRequestsFromBindings(
-					device, commandList, *bindingsView, false,
-					binding.slot, binding.resource,
-					binding.pixelStage, source, &requests) :
-				DX12DrawSrvReplacementUtils::AddSlotRequestsByRegister(
-					device, commandList, false,
-					binding.slot, binding.resource,
-					binding.pixelStage, source, &requests, &bindingCount);
-			if (!added) {
-				DX12_LOG("DX12DrawSrvReplacement",
-					"stage=slot_patch_fail,source=%s,reason=graphics_binding_missing,slot=%u,resource=%S,graphicsCount=%zu",
-					source,
-					binding.slot,
-					binding.resource.c_str(),
-					bindingsView ? bindingsView->size() : bindingCount);
-			}
-		}
-
-		if (!plan.drawReplaceThisResource.empty()) {
-			UINT added = DX12DrawSrvReplacementUtils::AddThisRequestFromMatch(
-				device, commandList, match,
-				plan.drawReplaceThisResource, &requests);
-			if (!added) {
-				DX12_LOG("DX12DrawSrvReplacement",
-					"stage=slot_patch_fail,source=this,reason=no_matched_target,resource=%S,graphicsCount=%zu",
-					plan.drawReplaceThisResource.c_str(),
-					bindingsView ? bindingsView->size() : 0);
-			}
-		}
-
-		return DX12DrawSrvReplacementUtils::QueueRequests(requests, replacement);
 	}
 
 	static void Restore(

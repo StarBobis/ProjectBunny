@@ -1,15 +1,19 @@
 #pragma once
 
 #include <wrl/client.h>
+#include <optional>
 
 // Mod IA replacement interface and pre-skin producer summary.
 // Split out of Core/DX12ModState.h; include that umbrella header from existing code.
 #include "../DX12CommandFlow.h"
+#include "DX12TextureView.h"
 
 // Custom shader element spec model. Records carry a full copy so a reload
 // that swaps the element snapshot can never invalidate an element while its
 // replacement is still pending.
 #include "../../ModRuntime/DX12CustomShaderElement.h"
+
+namespace DX12IndirectCommand { struct Draw; }
 
 void RetirePreSkinResourceForCommandList(ID3D12GraphicsCommandList *commandList, IUnknown *resource);
 
@@ -37,14 +41,14 @@ class DX12ModIaReplacement
 public:
 	DX12ModIaReplacement() = default;
 	DX12ModIaReplacement(const DX12ModIaReplacement &other)
-		: skip(other.skip),
+		: drawHasOverride(other.drawHasOverride), skip(other.skip),
 		  hasIndexBuffer(other.hasIndexBuffer),
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
 		  vertexBuffers(other.vertexBuffers),
 		  queuedPostTextureOverrides(other.queuedPostTextureOverrides),
 		  postCommandLists(other.postCommandLists),
-		  originalLayoutPipeline(other.originalLayoutPipeline),
+		  originalDraw(other.originalDraw),
 		  draws(other.draws),
 		  dispatches(other.dispatches),
 		  drawSrvPatches(other.drawSrvPatches),
@@ -60,14 +64,14 @@ public:
 		}
 	}
 	DX12ModIaReplacement(DX12ModIaReplacement &&other) noexcept
-		: skip(other.skip),
+		: drawHasOverride(other.drawHasOverride), skip(other.skip),
 		  hasIndexBuffer(other.hasIndexBuffer),
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
 		  vertexBuffers(std::move(other.vertexBuffers)),
 		  queuedPostTextureOverrides(std::move(other.queuedPostTextureOverrides)),
 		  postCommandLists(std::move(other.postCommandLists)),
-		  originalLayoutPipeline(std::move(other.originalLayoutPipeline)),
+		  originalDraw(std::move(other.originalDraw)),
 		  draws(std::move(other.draws)),
 		  dispatches(std::move(other.dispatches)),
 		  drawSrvPatches(std::move(other.drawSrvPatches)),
@@ -87,6 +91,7 @@ public:
 		if (this == &other)
 			return *this;
 		ClearRetainedResources();
+		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
 		hasIndexBuffer = other.hasIndexBuffer;
 		indexBuffer = other.indexBuffer;
@@ -94,7 +99,7 @@ public:
 		vertexBuffers = other.vertexBuffers;
 		queuedPostTextureOverrides = other.queuedPostTextureOverrides;
 		postCommandLists = other.postCommandLists;
-		originalLayoutPipeline = other.originalLayoutPipeline;
+		originalDraw = other.originalDraw;
 		draws = other.draws;
 		dispatches = other.dispatches;
 		drawSrvPatches = other.drawSrvPatches;
@@ -114,6 +119,7 @@ public:
 		if (this == &other)
 			return *this;
 		ClearRetainedResources();
+		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
 		hasIndexBuffer = other.hasIndexBuffer;
 		indexBuffer = other.indexBuffer;
@@ -121,7 +127,7 @@ public:
 		vertexBuffers = std::move(other.vertexBuffers);
 		queuedPostTextureOverrides = std::move(other.queuedPostTextureOverrides);
 		postCommandLists = std::move(other.postCommandLists);
-		originalLayoutPipeline = std::move(other.originalLayoutPipeline);
+		originalDraw = std::move(other.originalDraw);
 		draws = std::move(other.draws);
 		dispatches = std::move(other.dispatches);
 		drawSrvPatches = std::move(other.drawSrvPatches);
@@ -217,6 +223,7 @@ public:
 	void ResetForDraw()
 	{
 		ClearRetainedResources();
+		drawHasOverride.reset();
 		skip = false;
 		hasIndexBuffer = false;
 		indexBuffer = D3D12_INDEX_BUFFER_VIEW();
@@ -224,7 +231,7 @@ public:
 		vertexBuffers.clear();
 		queuedPostTextureOverrides.clear();
 		postCommandLists.clear();
-		originalLayoutPipeline.Reset();
+		originalDraw = {};
 		draws.clear();
 		dispatches.clear();
 		drawSrvPatches.clear();
@@ -232,6 +239,7 @@ public:
 		customElementRecords.clear();
 	}
 
+	std::optional<bool> drawHasOverride;
 	bool skip = false;
 	bool hasIndexBuffer = false;
 	D3D12_INDEX_BUFFER_VIEW indexBuffer = {};
@@ -253,6 +261,7 @@ public:
 		bool fromCaller = false;
 		// Resolved from the effective buffer view at playback, including on cache hits.
 		bool autoCount = false;
+		std::shared_ptr<const DX12IndirectCommand::Draw> indirect;
 		bool batchWithNext = false;
 		bool preferDirectBatch = false;
 		size_t directBatchDrawCount = 0;
@@ -298,7 +307,7 @@ public:
 		UINT groupsY = 0;
 		UINT groupsZ = 0;
 	};
-	Microsoft::WRL::ComPtr<ID3D12PipelineState> originalLayoutPipeline;
+	DrawCall originalDraw;
 	std::vector<DrawCall> draws;
 	std::vector<DispatchCall> dispatches;
 	class DrawSrvTablePatch
@@ -306,7 +315,7 @@ public:
 	public:
 		DX12CurrentShaderResourceBinding binding;
 		D3D12_CPU_DESCRIPTOR_HANDLE replacementCpu = {};
-		Microsoft::WRL::ComPtr<ID3D12Resource> directResource;
+		std::shared_ptr<const DX12TextureView> textureView;
 		DXGI_FORMAT replacementViewFormat = DXGI_FORMAT_UNKNOWN;
 		std::wstring resourceName;
 		std::string source;
@@ -379,11 +388,13 @@ public:
 	{
 	public:
 		Bunny::DX12CustomShaderElementSpec spec;
+		std::vector<std::shared_ptr<const Bunny::PresetCommand>> presetCommands;
 		UINT64 generation = 0;
-		bool resolvedTextureSlots = false;
 		std::vector<float> iniParams; // kIniParamsFloat4Count * 4 floats
-		std::vector<std::pair<UINT, std::wstring>> textureSlots;
+		std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
 		std::wstring indexResource;
+		std::wstring indirectResource;
+		UINT indirectOffset = 0;
 		INT baseVertex = 0;
 		bool autoCount = false;
 		std::vector<std::pair<UINT, std::wstring>> vertexBuffers;

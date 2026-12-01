@@ -420,11 +420,14 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 {
 	if (!state)
 		return;
-	state->vertexBufferReads.clear();
+	state->srvObservations[0] = state->srvObservations[1] = {};
+	state->computeBufferStates.clear();
+	state->capturedTextureStates.Clear();
 	state->recordingPipelines = nullptr;
+	state->storeCbv.reset();
 	state->recordingBufferSnapshots.reset();
 	state->callerOutputs.Invalidate();
-	state->vertexBufferReadConfigGeneration = 0;
+	state->computeBufferStateGeneration = 0;
 	state->pipelineState = nullptr;
 	state->blendFactor.fill(1.f);
 	state->computeBindingSerial = 0;
@@ -475,6 +478,10 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->computeRootTableValidCount = 0;
 	state->graphicsRootSignature = nullptr;
 	state->computeRootSignature = nullptr;
+	state->inlineLayoutGeneration = 0;
+	state->rootBufferGeneration = 0;
+	state->unknownIndirectRoots = 0;
+	state->inlineWriteGeneration = 0;
 	state->streamOutputMask = 0;
 	for (UINT root = 0; root < MaxRootParameters; ++root) {
 		state->graphicsRootTables[root] = RootTableState();
@@ -512,18 +519,43 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->resolvedGraphicsSrvs = DX12ResolvedGraphicsSrvRuntimeState();
 }
 
-void DX12CommandListRuntime::ObserveVertexBufferBarriers(
+void DX12TextureTransitions::Observe(UINT64 allocation, const D3D12_RESOURCE_TRANSITION_BARRIER &transition, bool pending)
+{
+	const auto sub = transition.Subresource;
+	if (sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+		states.erase(states.lower_bound({allocation, 0}), states.upper_bound({allocation, sub}));
+	if (states.size() >= 8192)
+		Clear();
+	// COMMON can be promoted by an intervening game command without a barrier.
+	states.insert_or_assign({allocation, sub}, pending ? D3D12_RESOURCE_STATE_COMMON : transition.StateAfter);
+}
+
+bool DX12TextureTransitions::Find(UINT64 allocation, UINT subresource, D3D12_RESOURCE_STATES &state) const
+{
+	auto it = states.find({allocation, subresource});
+	if (it == states.end())
+		it = states.find({allocation, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES});
+	if (it == states.end() || it->second == D3D12_RESOURCE_STATE_COMMON)
+		return false;
+	state = it->second;
+	return true;
+}
+
+void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 	DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers)
 {
-	if (!state || !barriers || !count || DX12InternalReplayState::IsActive() ||
-		!DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags, DX12HotPathState::FLAG_CUSTOM_COMPUTE))
+	const auto flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+	const bool trackBuffers = flags & DX12HotPathState::FLAG_CUSTOM_COMPUTE;
+	const bool trackTextures = flags & DX12HotPathState::FLAG_TEXTURE_CAPTURE;
+	if ((!trackBuffers && !trackTextures) || !state || !barriers || !count || DX12InternalReplayState::IsActive())
 		return;
 
 	const UINT64 generation = DX12ModGetReloadGenerationFast();
-	auto &known = state->vertexBufferReads;
-	if (state->vertexBufferReadConfigGeneration != generation) {
+	auto &known = state->computeBufferStates;
+	if (state->computeBufferStateGeneration != generation) {
 		known.clear();
-		state->vertexBufferReadConfigGeneration = generation;
+		state->capturedTextureStates.Clear();
+		state->computeBufferStateGeneration = generation;
 	}
 	constexpr size_t maxEntries = 2048;
 	constexpr UINT readStates = D3D12_RESOURCE_STATE_GENERIC_READ;
@@ -531,6 +563,7 @@ void DX12CommandListRuntime::ObserveVertexBufferBarriers(
 		const auto &barrier = barriers[i];
 		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
 			known.clear();
+			state->capturedTextureStates.Clear();
 			continue;
 		}
 		if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
@@ -541,18 +574,26 @@ void DX12CommandListRuntime::ObserveVertexBufferBarriers(
 			continue;
 		known.erase(resource);
 		const auto after = transition.StateAfter;
-		if (barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY ||
+		const bool readable = (after & (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) &&
+			!(static_cast<UINT>(after) & ~readStates);
+		const bool pending = barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+		const bool relevantBuffer = trackBuffers && !(pending ||
 			(transition.Subresource != 0 && transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) ||
-			!(after & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) ||
-			(static_cast<UINT>(after) & ~readStates))
+			(!readable && after != D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+		if (!relevantBuffer && !trackTextures)
 			continue;
-
-		const UINT64 resourceGeneration = DX12TrackedBufferGeneration(resource);
-		if (!resourceGeneration)
+		D3D12_RESOURCE_DIMENSION dimension;
+		const UINT64 resourceGeneration = DX12TrackedResourceGeneration(resource, dimension);
+		if (dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+			if (trackTextures && resourceGeneration)
+				state->capturedTextureStates.Observe(resourceGeneration, transition, pending);
+			continue;
+		}
+		if (!relevantBuffer || !resourceGeneration)
 			continue;
 		if (known.size() >= maxEntries)
 			known.clear();
-		known.emplace(resource, DX12SimulateContext::VertexBufferRead{resourceGeneration, after});
+		known.emplace(resource, DX12SimulateContext::ObservedBufferState{resourceGeneration, after});
 	}
 }
 
@@ -655,12 +696,9 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 	}
 
 	const uint64_t csHash = shaderInfo.cs;
-	bool skipDraw = false;
-	bool skipDispatch = false;
-	if (hasShaderOverrides)
-		DX12ModGetPipelineStateSkipFlags(
-			pipelineState, &shaderInfo, &skipDraw, &skipDispatch);
-	const bool shaderOverrideSkip = skipDispatch;
+	bool shaderOverrideSkip = false;
+	auto commands = hasShaderOverrides ?
+		DX12ModCompileDispatchCommands(pipelineState, shaderInfo, shaderOverrideSkip) : nullptr;
 	const bool preSkinCandidate = needsPreSkinProbe && csHash != 0 ?
 		DX12ModShouldTrackPreSkinBindingsForCs(csHash) : false;
 
@@ -668,6 +706,7 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 		decision.SetNeedsPreSkinProbe(
 			pipelineState, reloadGeneration, csHash, shaderOverrideSkip,
 			hasShaderOverrides, needsPreSkinProbe);
+		decision.commands = std::move(commands);
 		DX12_PROF_COUNT("Rm.DispatchDecisionPreSkinCandidate");
 		DX12PsoDecisionCacheUtils::StoreDispatch(
 			pipelineState,
@@ -678,10 +717,11 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 		return decision;
 	}
 
-	if (shaderOverrideSkip) {
+	if (shaderOverrideSkip || commands) {
 		decision.SetNeedsShaderOverrideWork(
 			pipelineState, reloadGeneration, csHash, shaderOverrideSkip,
 			hasShaderOverrides, needsPreSkinProbe);
+		decision.commands = std::move(commands);
 		DX12_PROF_COUNT("Rm.DispatchDecisionShaderOverrideWork");
 		DX12PsoDecisionCacheUtils::StoreDispatch(
 			pipelineState,
@@ -802,9 +842,10 @@ const DX12CompiledDispatchDecision *DX12CommandListRuntime::EnsureDispatchDecisi
 	if (!state)
 		return nullptr;
 
+	auto *pipeline = state->boundGamePipeline ? state->boundGamePipeline : state->pipelineState;
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 	if (state->dispatchDecision.resolved &&
-	    state->dispatchDecision.pipelineState == state->pipelineState &&
+	    state->dispatchDecision.pipelineState == pipeline &&
 	    state->dispatchDecision.reloadGeneration == reloadGeneration &&
 	    state->dispatchDecision.MatchesGlobals(hasShaderOverrides, needsPreSkinProbe)) {
 		DX12_PROF_COUNT("Rm.DispatchDecisionCacheHits");
@@ -814,8 +855,7 @@ const DX12CompiledDispatchDecision *DX12CommandListRuntime::EnsureDispatchDecisi
 	}
 
 	DX12_PROF_COUNT("Rm.DispatchDecisionCacheMisses");
-	DX12CommandListRuntime::CompileDispatchDecision(
-		state, hasShaderOverrides, needsPreSkinProbe);
+	state->dispatchDecision = BuildDispatchDecision(pipeline, hasShaderOverrides, needsPreSkinProbe);
 	state->cachedCsHash = state->dispatchDecision.computeShaderHash;
 	state->cachedCsHashValid = state->dispatchDecision.hasComputeShader;
 	return &state->dispatchDecision;
@@ -840,17 +880,6 @@ const DX12CompiledDrawDecision *DX12CommandListRuntime::EnsureDrawDecision(
 	DX12_PROF_COUNT("Rm.DrawDecisionCacheMisses");
 	DX12CommandListRuntime::CompileDrawDecision(state, hasShaderOverrides);
 	return &state->drawDecision;
-}
-
-void DX12CommandListRuntime::CompileDispatchDecision(
-	DX12SimulateContext *state,
-	bool hasShaderOverrides,
-	bool needsPreSkinProbe)
-{
-	if (!state)
-		return;
-	state->dispatchDecision = DX12CommandListRuntime::BuildDispatchDecision(
-		state->pipelineState, hasShaderOverrides, needsPreSkinProbe);
 }
 
 void DX12CommandListRuntime::CompileDrawDecision(
@@ -927,8 +956,7 @@ void DX12CommandListRuntime::RememberPipelineState(
 	if (state->drawDecision.indexedDrawCandidates)
 		DX12CommandListRuntime::PrepareBoundIndexVerdict(state);
 	if (shaderOverrides || preSkinProbe) {
-		DX12CommandListRuntime::CompileDispatchDecision(
-			state, shaderOverrides, preSkinProbe);
+		state->dispatchDecision = BuildDispatchDecision(pipelineState, shaderOverrides, preSkinProbe);
 		state->cachedCsHash = state->dispatchDecision.computeShaderHash;
 		state->cachedCsHashValid = state->dispatchDecision.hasComputeShader;
 	} else {
@@ -1886,6 +1914,8 @@ void DX12CommandListRuntime::SetDescriptorHeaps(
 {
 	if (!state)
 		return;
+	if (DX12StoreCbv::enabled.load(std::memory_order_relaxed))
+		DX12StoreCbv::ObserveHeap(*state, cbvSrvUavHeap);
 	const bool changed =
 		state->cbvSrvUavHeap != cbvSrvUavHeap ||
 		state->samplerHeap != samplerHeap;
@@ -1966,10 +1996,17 @@ bool DX12CommandListRuntime::RememberComputeRootSignature(
 {
 	if (!state)
 		return true;
+	bool firstObservation = false;
+	if (auto *observed = state->srvObservations[1].Observe(DX12HotPathState::srvFormatEpoch[1].load(std::memory_order_relaxed)))
+		firstObservation = !std::exchange(observed->signature, true);
 	if (state->computeRootSignature == rootSignature)
-		return false;
+		return firstObservation;
 
 	state->computeRootSignature = rootSignature;
+	state->inlineLayoutGeneration = DX12ModGetReloadGenerationFast();
+	state->rootBufferGeneration = 0;
+	state->unknownIndirectRoots = 0;
+	state->inlineWriteGeneration = 0;
 	// Root signature change can rewrite every binding: mark all root
 	// parameters dirty (DXVK: bindingsDirty = all bits).
 	state->computeRootDirtyMask = ~0ull;
@@ -2033,8 +2070,11 @@ bool DX12CommandListRuntime::RememberGraphicsRootSignature(
 {
 	if (!state)
 		return true;
+	bool firstObservation = false;
+	if (auto *observed = state->srvObservations[0].Observe(DX12HotPathState::srvFormatEpoch[0].load(std::memory_order_relaxed)))
+		firstObservation = !std::exchange(observed->signature, true);
 	if (state->graphicsRootSignature == rootSignature)
-		return false;
+		return firstObservation;
 
 	state->graphicsRootSignature = rootSignature;
 	for (UINT root = 0; root < MaxRootParameters; ++root) {
@@ -2121,12 +2161,20 @@ bool DX12CommandListRuntime::RememberRootDescriptorTable(
 {
 	if (!state || rootParameterIndex >= MaxRootParameters)
 		return true;
+	const unsigned stage = graphics ? 0 : 1;
+	bool firstObservation = false;
+	if (auto *observed = state->srvObservations[stage].Observe(DX12HotPathState::srvFormatEpoch[stage].load(std::memory_order_relaxed))) {
+		const UINT64 bit = UINT64{1} << rootParameterIndex;
+		firstObservation = !(observed->roots & bit);
+		observed->roots |= bit;
+	}
+	if (DX12StoreCbv::enabled.load(std::memory_order_relaxed))
+		DX12StoreCbv::Observe(*state, graphics, rootParameterIndex, baseDescriptor.ptr ? DX12StoreCbv::Table : 0);
 	RootTableState &table = graphics ?
 		state->graphicsRootTables[rootParameterIndex] :
 		state->computeRootTables[rootParameterIndex];
-	if (table.valid && table.baseDescriptor.ptr == baseDescriptor.ptr) {
-		return false;
-	}
+	if (table.valid && table.baseDescriptor.ptr == baseDescriptor.ptr)
+		return firstObservation;
 	if (!table.valid) {
 		if (graphics)
 			++state->graphicsRootTableValidCount;
@@ -2207,6 +2255,12 @@ void DX12CommandListRuntime::RememberGraphicsRootDescriptor(
 	if (!state || rootParameterIndex >= MaxRootParameters)
 		return;
 
+	if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+		if (auto *observed = state->srvObservations[0].Observe(DX12HotPathState::srvFormatEpoch[0].load(std::memory_order_relaxed)))
+			observed->roots |= UINT64{1} << rootParameterIndex;
+	}
+	if (type == D3D12_ROOT_PARAMETER_TYPE_CBV && DX12StoreCbv::enabled.load(std::memory_order_relaxed))
+		DX12StoreCbv::Observe(*state, true, rootParameterIndex, DX12StoreCbv::UploadIdentity(address, 1));
 	RootDescriptorState &descriptor =
 		state->graphicsRootDescriptors[rootParameterIndex];
 	const bool newValid = address != 0;
@@ -2265,6 +2319,22 @@ void DX12CommandListRuntime::RememberComputeRootDescriptor(
 	if (!state || rootParameterIndex >= MaxRootParameters)
 		return;
 
+	if (state->unknownIndirectRoots)
+		state->unknownIndirectRoots &= ~(UINT64{1} << rootParameterIndex);
+	if (DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags, DX12HotPathState::FLAG_CUSTOM_COMPUTE)) {
+		const UINT64 generation = DX12ModGetReloadGenerationFast();
+		if (state->rootBufferGeneration != generation) {
+			state->observedRootBuffers = 0;
+			state->rootBufferGeneration = generation;
+		}
+		state->observedRootBuffers |= UINT64{1} << rootParameterIndex;
+	}
+	if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+		if (auto *observed = state->srvObservations[1].Observe(DX12HotPathState::srvFormatEpoch[1].load(std::memory_order_relaxed)))
+			observed->roots |= UINT64{1} << rootParameterIndex;
+	}
+	if (type == D3D12_ROOT_PARAMETER_TYPE_CBV && DX12StoreCbv::enabled.load(std::memory_order_relaxed))
+		DX12StoreCbv::Observe(*state, false, rootParameterIndex, DX12StoreCbv::UploadIdentity(address, 1));
 	RootDescriptorState &descriptor =
 		state->computeRootDescriptors[rootParameterIndex];
 	const bool newValid = address != 0;
@@ -2375,6 +2445,29 @@ void DX12CommandListRuntime::RememberComputeRoot32BitConstants(
 {
 	if (!state || rootParameterIndex >= MaxRootParameters)
 		return;
+
+	if (values && count && destOffset < 64 &&
+		(state->unknownIndirectRoots || DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags,
+			DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_DISPATCH_BINDINGS))) {
+		const UINT64 generation = DX12ModGetReloadGenerationFast();
+		if (state->inlineWriteGeneration != generation) {
+			state->inlineConstantWrites.fill(0);
+			state->inlineWriteGeneration = generation;
+		}
+		const UINT words = (std::min)(count, 64u - destOffset);
+		state->inlineConstantWrites[rootParameterIndex] |= (~UINT64{0} >> (64 - words)) << destOffset;
+		if (state->unknownIndirectRoots & (UINT64{1} << rootParameterIndex)) {
+			DX12RootSignatureSummary layout;
+			if (DX12GetRootSignatureSummary(state->computeRootSignature, &layout) && rootParameterIndex < layout.parameters.size()) {
+				const UINT required = layout.parameters[rootParameterIndex].num32BitValues;
+				if (required && required <= 64) {
+					const UINT64 mask = ~UINT64{0} >> (64 - required);
+					if ((state->inlineConstantWrites[rootParameterIndex] & mask) == mask)
+						state->unknownIndirectRoots &= ~(UINT64{1} << rootParameterIndex);
+				}
+			}
+		}
+	}
 
 	RootConstantsState &constants =
 		state->computeRootConstants[rootParameterIndex];

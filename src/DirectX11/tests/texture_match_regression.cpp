@@ -334,8 +334,11 @@ void exercise_match(bool hooked = false)
 }
 }
 
+void test_dx11_fuzzy_dimensions_regression();
+
 void test_dx11_texture_match_regression()
 {
+    test_dx11_fuzzy_dimensions_regression();
     exercise_match();
     std::puts("PASS: real MatchTextures parser/GPU matching, confidence, exact restore, sparse/null/high slots, copy/ref, failures and invalidation");
 }

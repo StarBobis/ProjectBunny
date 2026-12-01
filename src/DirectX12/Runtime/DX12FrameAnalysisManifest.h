@@ -506,10 +506,14 @@ public:
 		const DX12FrameResourceBinding &binding,
 		const D3D12_RESOURCE_DESC &desc, UINT64 sourceOffset, UINT64 copyBytes,
 		D3D12_RESOURCE_STATES sourceState, bool hasCurrentState,
-		const wchar_t *filePath, const char *status = "", const char *note = "")
+		const wchar_t *filePath, const char *status = "", const char *note = "",
+		D3D12_BARRIER_LAYOUT enhancedLayout = D3D12_BARRIER_LAYOUT_UNDEFINED)
 	{
 		DX12PsoShaderSummary shaders;
 		const bool hasShaders = DX12GetPsoShaderSummary(binding.psoIndex, &shaders);
+		char layoutField[48]{};
+		if (enhancedLayout != D3D12_BARRIER_LAYOUT_UNDEFINED)
+			sprintf_s(layoutField, "\"enhanced_layout\":%d,", static_cast<int>(enhancedLayout));
 		char vs[32], ps[32], cs[32], hash[16];
 		char fileHash[16];
 		const bool hasVS = binding.shaderInfo.hasVS || (hasShaders && shaders.hasVS);
@@ -605,7 +609,7 @@ public:
 			"\"offset\":%llu,"
 			"\"bytes\":%llu,"
 			"\"state\":\"0x%x\","
-			"\"state_known\":%s,"
+			"\"state_known\":%s,%s"
 			"\"file\":%s,"
 			"\"status\":%s,"
 			"\"note\":%s,"
@@ -646,7 +650,7 @@ public:
 			static_cast<unsigned long long>(sourceOffset),
 			static_cast<unsigned long long>(copyBytes),
 			static_cast<UINT>(sourceState),
-			hasCurrentState ? "true" : "false",
+			hasCurrentState ? "true" : "false", layoutField,
 			fileJson,
 			statusJson,
 			noteJson,

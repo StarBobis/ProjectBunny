@@ -7,6 +7,11 @@
 // needs (matching the DX11 WIC loader's 32bpp RGBA default).
 #pragma once
 
+#include "../Config/DX12Config.h"
+#include "ComScope.h"
+#include "DirectXTK/Src/WICColorSpace.h"
+#include "PngSrgbChunk.h"
+
 #include <wincodec.h>
 
 #include <string>
@@ -23,6 +28,8 @@ public:
 		std::vector<unsigned char> *rgbaBytes,
 		unsigned *width,
 		unsigned *height,
+		Bunny::TextureColorSpace colorSpace,
+		bool &srgb,
 		std::string *reason)
 	{
 		if (reason)
@@ -33,15 +40,18 @@ public:
 			return false;
 		}
 		rgbaBytes->clear();
-		if (fileBytes.size() < 8) {
+		if (fileBytes.size() < 8 || fileBytes.size() > MAXDWORD) {
 			if (reason)
-				*reason = "too_small";
+				*reason = "invalid_wic_stream_size";
 			return false;
 		}
 
-		// WIC needs COM; the game may not have initialised it on the loading
-		// thread. Repeated CoInitializeEx is safe (S_FALSE when already up).
-		CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		ComScope apartment;
+		if (!apartment) {
+			if (reason)
+				*reason = "wic_com_unavailable";
+			return false;
+		}
 
 		IWICImagingFactory *factory = nullptr;
 		HRESULT hr = CoCreateInstance(
@@ -103,6 +113,13 @@ public:
 			}
 		}
 
+		if (ok) {
+			using Bunny::TextureColorSpace;
+			srgb = colorSpace == TextureColorSpace::Srgb ||
+				(colorSpace != TextureColorSpace::Linear &&
+				 ((colorSpace == TextureColorSpace::ScanPng && migoto::PngHasSrgbChunk(fileBytes.data(), fileBytes.size())) ||
+				  DirectX::LoaderHelpers::WICFrameIsSRGB(frame, false)));
+		}
 		if (converter)
 			converter->Release();
 		if (frame)

@@ -35,17 +35,6 @@ public:
 };
 
 
-class DX12CompiledDrawSrvResourceBinding
-
-{
-
-public:
-	uint32_t slot = 0;
-	std::wstring resource;
-	bool pixelStage = true;
-};
-
-
 // A batch of IA resource views the command-list executor queued for a later
 // ApplyPendingResourceViewsForCommandList call on the same list.
 class DX12PendingResourceViewRequest
@@ -137,8 +126,6 @@ public:
 	std::vector<DX12CompiledVertexResourceBinding> vertexResources;
 	std::vector<DX12ModIaReplacement::DrawCall> draws;
 	std::vector<DX12ModIaReplacement::DispatchCall> dispatches;
-	std::vector<DX12CompiledDrawSrvResourceBinding> drawSrvResources;
-	std::wstring drawReplaceThisResource;
 
 	bool NeedsResidentIaState() const
 	{

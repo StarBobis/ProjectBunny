@@ -16,18 +16,20 @@
 //    (shared by every element) and per-element ID3D12PipelineState (keyed by
 //    section + RTV format). Compiles the element's stage files on first use.
 //
-// Both are process-lifetime singletons keyed by device, owned by the cache
-// (callers borrow and must not release) and cleared on mod reload.
+// Device objects are shared across reloads. Configuration-dependent pipelines
+// and named input buffers remain alive until their last submitted overlay retires.
 
 #include <Windows.h>
 #include <d3d12.h>
 #include <dxgi1_3.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "Config/DX12Config.h"
 #include "DX12CustomShaderCompile.h"
@@ -42,9 +44,7 @@ class DX12IniParamsTexture
 public:
 	static constexpr UINT kUploadSlots = 4;
 
-	// Per-device singleton; never released while the process lives. Cleared
-	// together with the other caches on mod reload so a new generation
-	// re-creates everything (devices stay valid across reloads).
+	// The register layout and upload slots belong to the device, across INI reloads.
 	static DX12IniParamsTexture *ForDevice(ID3D12Device *device)
 	{
 		if (!device)
@@ -102,11 +102,8 @@ public:
 			float4, kUploadBytes);
 		ID3D12Resource *upload = mUploads[slot];
 
-		if (mState == TextureState::ShaderRead) {
-			Transition(commandList, kIniParamsReadState,
-				D3D12_RESOURCE_STATE_COPY_DEST);
-			mState = TextureState::CopyDest;
-		}
+		// A discarded recording must leave the same initial state for its successor.
+		Transition(commandList, kIniParamsReadState, D3D12_RESOURCE_STATE_COPY_DEST);
 
 		D3D12_TEXTURE_COPY_LOCATION source = {};
 		source.pResource = upload;
@@ -119,11 +116,7 @@ public:
 		destination.SubresourceIndex = 0;
 		commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
 
-		if (mState == TextureState::CopyDest) {
-			Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST,
-				kIniParamsReadState);
-			mState = TextureState::ShaderRead;
-		}
+		Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST, kIniParamsReadState);
 		return true;
 	}
 
@@ -146,12 +139,6 @@ private:
 
 	static constexpr UINT kUploadBytes =
 		DX12CustomShaderRegisters::kIniParamsFloat4Count * 16u;
-
-	enum class TextureState
-	{
-		CopyDest,
-		ShaderRead
-	};
 
 	explicit DX12IniParamsTexture(ID3D12Device *device)
 		: mDevice(device)
@@ -217,7 +204,7 @@ private:
 		const D3D12_RESOURCE_DESC textureDesc = MakeTextureDesc();
 		HRESULT hr = device->CreateCommittedResource(
 			&defaultHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
-			D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+			kIniParamsReadState, nullptr,
 			IID_PPV_ARGS(&mTexture));
 		if (FAILED(hr) || !mTexture)
 			return false;
@@ -260,7 +247,6 @@ private:
 				return false;
 			}
 		}
-		mState = TextureState::CopyDest;
 		return true;
 	}
 
@@ -284,7 +270,6 @@ private:
 			mTexture->Release();
 			mTexture = nullptr;
 		}
-		mState = TextureState::CopyDest;
 	}
 
 	void Transition(
@@ -320,7 +305,6 @@ private:
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT mUploadFootprint = {};
 	ID3D12Resource *mUploads[kUploadSlots] = {};
 	void *mUploadMap[kUploadSlots] = {};
-	TextureState mState = TextureState::CopyDest;
 };
 
 // Root signature + pipeline state cache for custom elements.
@@ -417,7 +401,22 @@ public:
 		return pipeline;
 	}
 
-	// Drops all device caches on mod reload.
+	static std::vector<Microsoft::WRL::ComPtr<ID3D12PipelineState>> TakePipelines(ID3D12Device *device)
+	{
+		std::lock_guard lock(Mutex());
+		std::vector<Microsoft::WRL::ComPtr<ID3D12PipelineState>> retired;
+		const auto it = DeviceSets().find(device);
+		if (it != DeviceSets().end()) {
+			auto &pipelines = it->second->pipelines;
+			retired.reserve(pipelines.size());
+			for (const auto &entry : pipelines)
+				retired.emplace_back().Attach(entry.second);
+			pipelines.clear();
+		}
+		return retired;
+	}
+
+	// Releases all device caches at shutdown.
 	static void ClearAll()
 	{
 		std::lock_guard<std::mutex> lock(Mutex());
@@ -1101,19 +1100,52 @@ public:
 		Microsoft::WRL::ComPtr<ID3D12Resource> resource;
 		D3D12_INDEX_BUFFER_VIEW index{};
 		D3D12_VERTEX_BUFFER_VIEW vertex{};
+		std::wstring argumentSource;
+		UINT64 argumentBytes = 0;
+		UINT64 lastDrawOffset = UINT64_MAX;
+		D3D12_DRAW_ARGUMENTS drawArguments{};
+		UINT64 lastIndexedOffset = UINT64_MAX;
+		D3D12_DRAW_INDEXED_ARGUMENTS indexedArguments{};
 	};
-	const InputBuffer &ResolveInputBuffer(const std::wstring &name);
+	InputBuffer &ResolveInputBuffer(const std::wstring &name);
+	struct IndirectDraw {
+		ID3D12CommandSignature *signature = nullptr;
+		ID3D12Resource *arguments = nullptr;
+		bool hasWork = true;
+	};
+	bool PrepareIndirectDraw(const std::wstring &name, UINT offset, bool indexed, UINT availableIndices, bool inspectWork, IndirectDraw &draw);
 	UINT BindVertexBuffers(ID3D12GraphicsCommandList *list,
 		const std::vector<std::pair<UINT, std::wstring>> &bindings, UINT &previousSlots);
 
-	static void ClearInputBuffers()
+	// Called under ComposeMutex. The channel's fence orders submissions even when
+	// the swap chain changes queues. Later frames cannot delay an older batch.
+	static bool RetireModBindings(bool reload)
 	{
 		std::lock_guard lock(Mutex());
-		for (auto &entry : Instances())
-			entry.second->mInputBuffers.clear();
+		bool pending = false;
+		for (const auto &[device, channel] : Instances()) {
+			if (!channel || !channel->mFence)
+				continue;
+			const UINT64 completed = channel->mFence->GetCompletedValue();
+			auto &retired = channel->mRetiredBindings;
+			std::erase_if(retired, [completed](const RetiredBindings &batch) {
+				return batch.fenceValue <= completed;
+			});
+			if (reload) {
+				RetiredBindings old;
+				old.fenceValue = channel->mNextFenceValue - 1;
+				old.inputs.swap(channel->mInputBuffers);
+				old.pipelines = DX12CustomShaderPipelineCache::TakePipelines(device);
+				if (old.fenceValue > completed && (!old.inputs.empty() || !old.pipelines.empty()))
+					retired.push_back(std::move(old));
+			}
+			pending |= !retired.empty();
+		}
+		return pending;
 	}
 
 	UINT RecordingSlot() const { return mCursor; }
+	void RetainTexture(ID3D12Resource *resource) { mSlots[mCursor].textures.emplace_back(resource); }
 
 	bool Valid() const
 	{
@@ -1205,6 +1237,7 @@ public:
 			mLastFailure = "list_reset_failed";
 			return nullptr;
 		}
+		slot.textures.clear(); // The previous submission using this descriptor region has retired.
 		mLastFailure = "none";
 		return slot.list;
 	}
@@ -1255,6 +1288,7 @@ private:
 		ID3D12CommandAllocator *allocator = nullptr;
 		ID3D12GraphicsCommandList *list = nullptr;
 		UINT64 submittedFenceValue = 0;
+		std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> textures;
 	};
 
 	bool CreateSlot(Slot &slot)
@@ -1313,7 +1347,15 @@ private:
 
 	ID3D12Device *mDevice = nullptr;
 	UINT mSlotCount = 0;
+	struct RetiredBindings
+	{
+		UINT64 fenceValue = 0;
+		std::unordered_map<std::wstring, InputBuffer> inputs;
+		std::vector<Microsoft::WRL::ComPtr<ID3D12PipelineState>> pipelines;
+	};
+	std::vector<RetiredBindings> mRetiredBindings;
 	std::unordered_map<std::wstring, InputBuffer> mInputBuffers;
+	Microsoft::WRL::ComPtr<ID3D12CommandSignature> mDrawSignature, mIndexedDrawSignature;
 	Slot mSlots[kSlots];
 	ID3D12CommandQueue *mQueue = nullptr;
 	bool mFaulted = false;

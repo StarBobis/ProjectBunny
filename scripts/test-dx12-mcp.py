@@ -14,6 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
+import zlib
 
 
 def require(condition, detail):
@@ -277,6 +278,116 @@ def run_hunting_hud_only(client, target, work):
                      ensure_ascii=False))
 
 
+def run_analysis_options(client, target, work):
+    from importlib import import_module
+
+    manifest = import_module("dx12-mcp")
+    client.rpc("initialize", {"protocolVersion": "2025-11-25"})
+    pid = target.pid
+    until(lambda: client.tool("discover"), lambda reply: pid in reply["pids"] or target.poll() is not None, 55)
+    require(target.poll() is None, "WARP workload exited during startup")
+    cfg = work / "d3dx.ini"
+    base = cfg.read_text(encoding="utf-8")
+    # Startup can load the INI on a later Present and reset Hunting. Wait for
+    # the configured command to become visible before testing capture controls.
+    until(lambda: client.tool("command_lists", pid=pid), lambda page: any(
+        row["name"].lower() == "commandlistanalysisready" for row in page["items"]))
+
+    def capture(rules):
+        cfg.write_text(base + rules, encoding="utf-8")
+        client.tool("reload", pid=pid)
+        # Wait for the reload to take effect. Capture directory names have one-second resolution.
+        time.sleep(1.1)
+        if client.tool("status", pid=pid)["hunting"]:
+            require(not client.tool("hotkey", pid=pid, action="toggle_hunting")["hunting"], "reset Hunting")
+        require(client.tool("hotkey", pid=pid, action="toggle_hunting")["hunting"], "enable Hunting")
+        previous = set(work.glob("FrameAnalysis-*"))
+        client.tool("capture", pid=pid)
+
+        def completed_directory():
+            # F8 exports on the render thread. MCP status can time out while that
+            # thread is writing files, so wait for the native completion record.
+            for root in set(work.glob("FrameAnalysis-*")) - previous:
+                if (root / "log.jsonl").is_file():
+                    try:
+                        if any(row.get("func") in ("FrameAnalysisComplete", "McpCaptureCancelled")
+                               for row in manifest.read_manifest(root)):
+                            return root
+                    except PermissionError:
+                        continue
+            require(target.poll() is None, "WARP workload exited during capture")
+            return None
+
+        root = until(completed_directory, bool, 90)
+        status = until(lambda: client.tool("capture_status", pid=pid), lambda reply: reply["state"] != "pending", 15)
+        require(status["state"] == "ready" and Path(status["path"]) == root, status)
+        rows = list(manifest.read_manifest(root))
+        calls = {row["type"]: row for row in rows if row.get("type") in ("call.draw", "call.dispatch")}
+        require(set(calls) == {"call.draw", "call.dispatch"}, list(calls))
+        compute = {row["kind"] for row in rows if row.get("func") == "BindResource" and row.get("dispatch_id")}
+        graphics = {row["kind"] for row in rows if row.get("func") == "BindResource" and row.get("draw_id")}
+        ia = {row["role"]: row for row in rows if row.get("func") == "BindIA"}
+        expected = {"VB": struct.pack("<12f", -0.6, -0.6, 0, 1, 0, 0.6, 0, 1, 0.6, -0.6, 0, 1),
+                    "IB": struct.pack("<3H", 0, 1, 2)}
+        for role, row in ia.items():
+            data = manifest.artifact_file(root, row["file"]).read_bytes()
+            require(data == expected[role], (row, data[:48]))
+        for row in (row for row in rows if row.get("func") == "BindResource" and row.get("kind") == "DSV"):
+            if (work / "analysis-mixed-depth").exists():
+                require(not row["file"] and not row["state_known"] and row["note"] == "unknown_depth_resource_state", row)
+                continue
+            readonly = (work / "analysis-read-only-depth").exists()
+            data = manifest.artifact_file(root, row["file"]).read_bytes()
+            require(row["state_known"] and int(row["state"], 16) == (0x20 if readonly else 0x10), row)
+            require(data[:4] == b"DDS " and struct.unpack_from("<2I", data, 12) == (64, 64), row)
+            pixels = 148 if data[84:88] == b"DX10" else 128
+            require(struct.unpack_from("<f", data, pixels)[0] == 1 and
+                    struct.unpack_from("<f", data, pixels + (32 * 64 + 32) * 4)[0] == (1 if readonly else 0), row)
+        return calls, compute, graphics, set(ia)
+
+    calls, default_compute, default_graphics, default_ia = capture("")
+    require(default_compute == {"SRV", "UAV", "CBV"} and default_graphics == {"RTV", "DSV"}
+            and default_ia == {"VB", "IB"}, (default_compute, default_graphics, default_ia))
+    cs = int(calls["call.dispatch"]["cs"], 16)
+    ps = int(calls["call.draw"]["ps"], 16)
+    shader = f"\n[ShaderOverrideAnalysisCompute]\nhash={cs:016x}\n"
+    graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
+    # The ordinary command and explicit post select this dispatch. The next game draw uses its defaults.
+    _, compute, graphics, ia = capture(shader + "run=CommandListSelect\n[CommandListSelect]\n"
+        "if thread_group_count_y == 1\nanalyse_options=DuMp_TeX  mystery\npost analyse_options=dump_cb\nendif\n")
+    require(compute == {"SRV", "CBV"} and graphics == default_graphics and ia == default_ia, (compute, graphics, ia))
+    diagnostic_log = work / "d3d12_log.txt"
+    if diagnostic_log.is_file():
+        require("unsupported analyse_options token: mystery" in diagnostic_log.read_text(encoding="utf-8", errors="replace"),
+                "missing warning for unsupported token next to a valid selector")
+    # The post persists last even though it appears first in the INI. The one-shot still wins for this dispatch.
+    _, compute, graphics, ia = capture(shader + "post analyse_options=persist dump_vb\n"
+        "pre analyse_options=persist dump_depth\npre analyse_options=dump_rt\n")
+    require(compute == {"UAV"} and not graphics and ia == {"VB"}, (compute, graphics, ia))
+    # The capture starts with defaults again. Outside F8 the same dispatch cannot install a persistent mask.
+    inactive = shader + "if !frame_analysis\nanalyse_options=persist dump_depth\nendif\n"
+    _, compute, graphics, ia = capture(inactive + graphics_shader + "post=CommandListOutputOnly\n"
+        "[CommandListOutputOnly]\nif index_count == 3\nanalyse_options=dump_rt\nendif\n")
+    require(compute == default_compute and graphics == {"RTV"} and not ia, (compute, graphics, ia))
+    _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_ib\npost=CommandListDepth\n"
+        "[CommandListDepth]\nanalyse_options=dump_depth\n")
+    require(compute == default_compute and graphics == {"DSV"} and ia == {"IB"}, (compute, graphics, ia))
+    _, compute, graphics, ia = capture(shader + "analyse_options=invalid_only\n")
+    require(not compute and graphics == default_graphics and ia == default_ia, (compute, graphics, ia))
+    (work / "analysis-nonindexed").touch()
+    _, compute, graphics, ia = capture(graphics_shader + "if vertex_count == 3\nanalyse_options=dump_vb\nendif\n")
+    require(compute == default_compute and not graphics and ia == {"VB"}, (compute, graphics, ia))
+    (work / "analysis-nonindexed").unlink()
+    (work / "analysis-read-only-depth").touch()
+    _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
+    require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    (work / "analysis-read-only-depth").unlink()
+    (work / "analysis-mixed-depth").touch()
+    _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
+    require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    print("PASS DX12 analysis options in nine WARP captures, exact IA data and writable/read-only/mixed depth states")
+
+
 def run(client, target, work):
     init = client.rpc("initialize", {"protocolVersion": "2025-11-25"})
     require(init["serverInfo"]["name"] == "projectbunny-dx12", init)
@@ -416,9 +527,16 @@ def run(client, target, work):
     require(hash_job["dhash"] == "ffffffffffffffff" and hash_job["mip"] == 0, hash_job)
 
     call("resource_trace", frames=120, stacks=True)
+    workload_log = work / "workload.log"
+    log_offset = workload_log.stat().st_size
     call("capture", kind="VB")
     done = until(lambda: call("capture_status"), lambda value: value["state"] != "pending")
     require(done["state"] == "ready" and done["items"], done)
+    if (work / "debug-layer").exists():
+        with workload_log.open("rb") as log:
+            log.seek(log_offset)
+            mismatches = [line for line in log if b"ResourceBarrier: Before state" in line]
+        require(not mismatches, mismatches)
     row = next(item for item in done["items"] if item.get("file"))
     files = call("frame_analysis_files", limit=128)
     require(row["artifact"] in files["items"], (row, files))
@@ -455,6 +573,872 @@ def run(client, target, work):
     outputs = call("bindings", kind="RTV")
     require(any(row.get("bind") == "output" and row.get("draw_id") and row.get("dim") == "TEXTURE2D"
                 for row in outputs["items"]), outputs)
+    # A real dispatch writes this UAV every frame. Check a skip at the GPU,
+    # then read variables persisted by the same recording through F10.
+    dispatch_rules = (base_config + "\n[Include]\nuser_config=dispatch-results.ini\n[Constants]\n"
+                      "global persist $order=0\nglobal persist $kind=0\nglobal persist $groups=0\n"
+                      "global persist $after=0\nglobal persist $cs_filter=0\n"
+                      f"[ShaderOverrideOrdinary]\nhash={int(dispatch['cs'], 16):016x}\nfilter_index=6.25\n"
+                      "$order=1\n$kind=draw_type\n$cs_filter=cs\n"
+                      "local $xy=thread_group_count_x*10+thread_group_count_y\n"
+                      "run=CommandListCompute\npost $after=$xy*10+thread_group_count_z\n"
+                      "[CommandListCompute]\n$groups=thread_group_count_x+thread_group_count_y+thread_group_count_z\n"
+                      "if thread_group_count_x == 1\nhandling=skip\nendif\npost $order=$order*10+3\n"
+                      "[ShaderRegexCompute]\nshader_model=cs_5_0\n$order=$order*10+2\npost $order=$order*10+4\n"
+                      f"[ShaderRegexCompute.Pattern]\n{store_rule}\n")
+    dispatch_results = []
+    def check_dispatch(rules, output, order, capture_previous_draw=False):
+        cfg.write_text(rules, encoding="utf-8")
+        call("reload")
+        if capture_previous_draw:
+            wait_for_draws()
+        job = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+        after = captured_bytes(job, "after")
+        before = captured_bytes(job, "before")
+        require(before == bytes(48) and after == output, (job, before.hex(), after.hex(), output.hex(), rules))
+        cfg.write_text(base_config, encoding="utf-8")
+        call("reload")
+        values = (work / "dispatch-results.ini").read_text(encoding="utf-8-sig").splitlines()
+        require(all(line in values for line in (f"$order = {order}", "$kind = 8", "$groups = 3",
+                                                "$after = 111", "$cs_filter = 6.25")), values)
+        dispatch_results.append({"uav_after": after.hex(), "variables": [line for line in values if line.startswith("$")]})
+    check_dispatch(dispatch_rules, bytes(48), 1234)
+    # The host remains skipped. Only the command issued by the named list can write these bytes.
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\nlocal $x=thread_group_count_x\n"
+                                          "dispatch=$x+0.75, thread_group_count_y, 1"), expected, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\npost draw=from_caller"), expected, 1234)
+    check_dispatch(dispatch_rules.replace("== 1", "== 0"), expected, 1234)
+    replacement_input = struct.pack("<12f", -0.25, -0.25, 0, 1, 0, 0.25, 0, 1, 0.25, -0.25, 0, 1)
+    (work / "dispatch-input.buf").write_bytes(replacement_input)
+    slot_resources = ("\n[ResourceCmdInput]\ntype=Buffer\nstride=4\nfilename=dispatch-input.buf\n"
+                      "[ResourceCmdOutput]\ntype=RWStructuredBuffer\nstride=4\narray=12\n")
+    # This game's t0/u0 are root GPU addresses, while t1 stays in its own table.
+    # Check the real host call, an explicit replay and the redirection of writes.
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput") + slot_resources,
+                   replacement_input, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-t0=ResourceCmdInput\npost draw=from_caller")
+                   + slot_resources, replacement_input, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-u0=ResourceCmdOutput") + slot_resources, bytes(48), 1234)
+    # The game consumes the clear through the original pipeline and root SRV.
+    clear_input = "\n[ResourceClearInput]\ntype=RWBuffer\nformat=R32_UINT\narray=12\n"
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", "clear=ResourceClearInput 0xfedcba98\ncs-t0=ResourceClearInput")
+                   + clear_input, encoding="utf-8")
+    call("reload")
+    (work / "dispatch-cbv-restore").touch()
+    clear_pair = work / "dispatch-cbv-restore.bin"
+    until(clear_pair.is_file, bool)
+    pair = clear_pair.read_bytes()
+    require(pair == struct.pack("<12I", *([0xfedcba98] * 12)) + expected, pair.hex())
+    clear_pair.unlink()
+    masks = (3, 5, 7, 11)
+    def masked_output(mask):
+        return struct.pack("<12I", *(word ^ mask[i % 4] ^ 1 for i, word in enumerate(struct.unpack("<12I", expected))))
+    (work / "dispatch-mask.buf").write_bytes(struct.pack("<4I", *masks))
+    cb_resources = "\n[ResourceMask]\ntype=Buffer\nstride=4\nfilename=dispatch-mask.buf\n"
+    def inline_output(mask):
+        original = (2, 4, 8, 16)
+        return struct.pack("<12I", *(word ^ original[i % 4] ^ mask[i % 4]
+                                     for i, word in enumerate(struct.unpack("<12I", expected))))
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb3=ref ResourceMask") + cb_resources,
+                   inline_output(masks), 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-cb3=null\npost draw=from_caller"),
+                   inline_output((0,) * 4), 1234)
+    (work / "dispatch-mask.buf").write_bytes(bytes.fromhex("aa bb cc dd ee ff"))
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb3=ResourceMask") + cb_resources,
+                   inline_output((0xddccbbaa, 0xffee, 0, 0)), 1234)
+    tail_mask = (17, 19, 23, 29)
+    (work / "dispatch-mask.buf").write_bytes(struct.pack("<12I", *masks, 91, 92, 93, 94, *tail_mask) + bytes(256))
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb3=ResourceMask") + cb_resources,
+                   inline_output(tuple(a ^ b for a, b in zip(masks, tail_mask))), 1234)
+    (work / "dispatch-mask.buf").write_bytes(struct.pack("<4I", *masks))
+    # Replacing a game inline root requires enough state to restore the entire root.
+    # A known indirect signature resets only word zero. An unwritten padding word stays unknown.
+    for marker, filled, cleared in (("partial-inline-constants", expected, bytes(48)),
+                                    ("indirect-inline-constants", inline_output(masks), inline_output((0,) * 4))):
+        (work / marker).touch()
+        check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb3=ResourceMask") + cb_resources, filled, 1234)
+        check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-cb3=null\npost draw=from_caller"),
+                       cleared, 1234)
+        (work / marker).unlink()
+    gpu_inline = "ResourceCopy=copy ResourceMask\ncs-cb3=ResourceCopy"
+    check_dispatch(dispatch_rules.replace("handling=skip", gpu_inline) + cb_resources, inline_output(masks), 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\n" + gpu_inline + "\npost draw=from_caller")
+                   + cb_resources, inline_output(masks), 1234)
+    for groups in ("0,1,1", "1,0,1", "1,1,0"):
+        check_dispatch(dispatch_rules.replace("handling=skip", f"handling=skip\n{gpu_inline}\ndispatch={groups}")
+                       + cb_resources, bytes(48), 1234)
+    other = (13, 17, 19, 23)
+    (work / "dispatch-other.buf").write_bytes(struct.pack("<4I", *other))
+    other_resource = "\n[ResourceOther]\ntype=Buffer\nstride=4\nfilename=dispatch-other.buf\n"
+    combined = inline_output(tuple(a ^ b for a, b in zip(masks, other)))
+    for second in ("cs-cb4=ResourceOther", "ResourceSecond=copy ResourceOther\ncs-cb4=ResourceSecond"):
+        check_dispatch(dispatch_rules.replace("handling=skip", gpu_inline + "\n" + second)
+                       + cb_resources + other_resource, combined, 1234)
+    # Copy one resource ending partway through a 32-bit word. The same recording must place
+    # the following root's first word after the complete, zero-padded block.
+    (work / "dispatch-mask.buf").write_bytes(bytes.fromhex("aa bb cc dd ee ff"))
+    short_resources = cb_resources.replace("stride=4", "stride=1")
+    short_rules = gpu_inline.replace("ResourceCopy", "ResourceBytes")
+    check_dispatch(dispatch_rules.replace("handling=skip", short_rules + "\nResourceSecond=copy ResourceOther\ncs-cb4=ResourceSecond")
+                   + short_resources + other_resource + "\n[ResourceBytes]\ntype=Buffer\nstride=1\n",
+                   inline_output(tuple(a ^ b for a, b in zip((0xddccbbaa, 0xffee, 0, 0), other))), 1234)
+    (work / "dispatch-mask.buf").write_bytes(struct.pack("<4I", *masks))
+    for slot in ("cs-cb0", "cs-cb1"):
+        check_dispatch(dispatch_rules.replace("handling=skip", f"{slot}=ref ResourceMask") + cb_resources,
+                       masked_output(masks), 1234)
+        check_dispatch(dispatch_rules.replace("handling=skip", f"handling=skip\n{slot}=null\npost draw=from_caller"),
+                       masked_output((0,) * 4), 1234)
+        check_dispatch(dispatch_rules.replace("handling=skip", f"ResourceCopy=copy ResourceMask\n{slot}=ResourceCopy")
+                       + cb_resources, masked_output(masks), 1234)
+    static_masks = struct.pack("<12I", *(word ^ masks[i % 4] for i, word in enumerate(struct.unpack("<12I", expected))))
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb2=ResourceMask") + cb_resources, static_masks, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-cb2=null\npost draw=from_caller"), expected, 1234)
+    # The static-data range requires values initialized at recording time.
+    check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\nResourceCopy=copy ResourceMask\n"
+                                          "cs-cb2=ResourceCopy\npost draw=from_caller") + cb_resources, bytes(48), 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-cb0=ResourceMissing\ndraw=from_caller"), expected, 1234)
+    # The workload issues the second Dispatch without resetting the root signature,
+    # root address or descriptor table. It consumes the original bindings.
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", "cs-cb0=ResourceMask\ncs-cb1=null") + cb_resources,
+                   encoding="utf-8")
+    call("reload")
+    (work / "dispatch-cbv-restore").touch()
+    restored = work / "dispatch-cbv-restore.bin"
+    until(restored.is_file, bool)
+    both = struct.pack("<12I", *(word ^ masks[i % 4] for i, word in enumerate(struct.unpack("<12I", expected))))
+    pair = restored.read_bytes()
+    require(pair == both + expected, pair.hex())
+    restored.unlink()
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", "cs-cb1=null\ncs-cb3=ResourceMask") + cb_resources, encoding="utf-8")
+    call("reload")
+    (work / "dispatch-cbv-restore").touch()
+    until(restored.is_file, bool)
+    pair = restored.read_bytes()
+    require(pair == inline_output(tuple(word ^ 1 for word in masks)) + expected, pair.hex())
+    restored.unlink()
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", gpu_inline + "\nResourceSecond=copy ResourceOther\ncs-cb4=ResourceSecond\ncs-cb1=null")
+                   + cb_resources + other_resource, encoding="utf-8")
+    call("reload")
+    (work / "dispatch-cbv-restore").touch()
+    until(restored.is_file, bool)
+    pair = restored.read_bytes()
+    require(pair == inline_output(tuple(a ^ b ^ 1 for a, b in zip(masks, other))) + expected, pair.hex())
+    # A 256-byte GPU snapshot is already aligned for a table. Read the same
+    # allocation through both t0 and b1. c15 is the final vector of the view.
+    tail = (17, 19, 23, 29)
+    page = struct.pack("<4I", *masks) + bytes(224) + struct.pack("<4I", *tail)
+    (work / "dispatch-mask.buf").write_bytes(page)
+    visible_mask = tuple(a ^ b ^ 1 for a, b in zip(masks, tail))
+    shared = struct.pack("<12I", *(word ^ visible_mask[i % 4] for i, word in enumerate(struct.unpack_from("<12I", page))))
+    check_dispatch(dispatch_rules.replace("handling=skip", "ResourceCopy=copy ResourceMask\ncs-t0=ResourceCopy\ncs-cb1=ResourceCopy")
+                   + cb_resources, shared, 1234)
+    # A full root window can bind the original GPU allocation. F10 must
+    # pick up the new contents of a resource with the same section name.
+    (work / "dispatch-mask.buf").write_bytes(page + bytes(65536 - len(page)))
+    check_dispatch(dispatch_rules.replace("handling=skip", "ResourceCopy=copy ResourceMask\ncs-t0=ResourceCopy\ncs-cb0=ResourceCopy")
+                   + cb_resources, shared, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput") +
+                   slot_resources.replace("filename=dispatch-input.buf", "data=01000000"), expected, 1234)
+    # First write the mod UAV before a capture starts. Subsequent frames use
+    # either its raw bytes or its first 16 bytes as constants, with c15 zero.
+    gpu_words = struct.unpack("<12I", replacement_input)
+    for target_slot, output in (("cs-t0", replacement_input),
+                                ("cs-cb3", inline_output(tuple(a ^ b for a, b in zip(gpu_words[:4], gpu_words[8:])))),
+                                ("cs-cb0", masked_output(struct.unpack_from("<4I", replacement_input)))):
+        user_file = f"root-pair-{target_slot}.ini"
+        cfg.write_text(base_config.replace("[Constants]", "[Constants]\nglobal persist $primed=0") +
+                       f"\n[Include]\nuser_config={user_file}\n"
+                       f"[ShaderOverrideRootPair]\nhash={int(dispatch['cs'], 16):016x}\n"
+                       "if $primed == 0\ncs-t0=ResourceCmdInput\ncs-u0=ResourceCmdOutput\n$primed=1\n"
+                       f"else\n{target_slot}=ResourceCmdOutput\nendif\n" + slot_resources, encoding="utf-8")
+        call("reload")
+        frame = call("status")["present"]
+        until(lambda: call("status")["present"], lambda current: current >= frame + 3)
+        root_pair = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+        pair_before, pair_after = (captured_bytes(root_pair, phase) for phase in ("before", "after"))
+        cfg.write_text(base_config, encoding="utf-8")
+        call("reload")
+        pair_values = (work / user_file).read_text(encoding="utf-8-sig").splitlines()
+        require(pair_before == bytes(48) and pair_after == output and "$primed = 1" in pair_values,
+                (target_slot, pair_before.hex(), pair_after.hex(), pair_values))
+    # t1 is a default Texture2D SRV. White passes the game's branch and
+    # black (or null) clears the output. A root t0 override remains active.
+    def texture_fixture(name, shade):
+        header = [124, 0x100F, 1, 1, 4, 0, 0] + [0] * 11
+        pixel_format = [32, 0x41, 0, 32, 0xff, 0xff00, 0xff0000, 0xff000000]
+        (work / name).write_bytes(b"DDS " + struct.pack("<31I", *(header + pixel_format + [0x1000, 0, 0, 0, 0]))
+                                  + bytes((shade, shade, shade, 255)))
+    for name, shade in (("white.dds", 255), ("black.dds", 0)):
+        texture_fixture(name, shade)
+        rules = dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput\ncs-t1=ResourceCmdTexture")
+        check_dispatch(rules + slot_resources + f"[ResourceCmdTexture]\nfilename={name}\n",
+                       replacement_input if shade else bytes(48), 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-t1=null"), bytes(48), 1234)
+    # The independent shader writes its own UAV. Only a successful run enables
+    # the host, which must still write the original 48 bytes to its own table.
+    (work / "cmd-dispatch.hlsl").write_text(
+        "RWStructuredBuffer<uint> outbuf : register(u0);"
+        "[numthreads(1,1,1)] void main() { outbuf[0]=37; }", encoding="ascii")
+    custom_section = ("[CustomShaderAux]\ncs=cmd-dispatch.hlsl\ncs-u0=ResourceAux\ndraw=from_caller\n"
+                      "post $order=$order*10+5\n[ResourceAux]\ntype=RWStructuredBuffer\nstride=4\narray=1\n")
+    custom_rules = dispatch_rules.replace("if thread_group_count_x == 1",
+                                          "run=CustomShaderAux\nif compute_dispatch_succeeded == 0") + custom_section
+    check_dispatch(custom_rules, expected, 15234)
+    check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=null"), expected, 15234)
+    check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=ResourceMissing"), bytes(48), 15234)
+    def write_game_uav(shader, override, first, words, resources="", system_options="", dispatch_command="dispatch=1,1,1"):
+        (work / "game-output.hlsl").write_text(shader, encoding="ascii")
+        rules = dispatch_rules.replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
+        if system_options:
+            rules = rules.replace("[System]\n", "[System]\n" + system_options + "\n", 1)
+        rules += f"[CustomShaderGameOutput]\ncs=game-output.hlsl\n{override}\n{dispatch_command}\n" + slot_resources + resources
+        data = [0] * 12
+        data[first:first + len(words)] = words
+        check_dispatch(rules, struct.pack("<12I", *data), 1234)
+
+    # The host dispatches one group. The custom shader reads three from the final
+    # twelve bytes, and writes exactly three elements into the inherited game UAV.
+    write_game_uav("RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)]"
+                   "void main(uint3 id:SV_GroupID){dst.Store(4*id.x,13+id.x);}", "", 0, (13, 14, 15),
+                   resources="[ResourceCmdGroups]\ntype=Buffer\nformat=R32_UINT\ndata=00000000030000000100000001000000\n",
+                   dispatch_command="dispatchindirect=ResourceCmdGroups, 2+2")
+
+    def check_uncaptured_uav(custom_bytes, override="", resources="", capture_previous_draw=False, dispatch_command="dispatch=1,1,1"):
+        # Read both the injected dispatch and the restored game dispatch without arming MCP capture.
+        cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                       .replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
+                       + f"[CustomShaderGameOutput]\ncs=game-output.hlsl\n{override}\n{dispatch_command}\n" + resources, encoding="utf-8")
+        call("reload")
+        if capture_previous_draw:
+            wait_for_draws()
+        restored.unlink(missing_ok=True)
+        (work / "dispatch-cbv-restore").touch()
+        until(restored.is_file, bool)
+        pair = restored.read_bytes()
+        require(pair == custom_bytes + expected, pair.hex())
+        restored.unlink()
+
+    # Each indirect call reads the GPU buffer after the preceding clear through its alias.
+    (work / "game-output.hlsl").write_text(
+        "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)]"
+        "void main(){uint old;dst.InterlockedAdd(0,1,old);}", encoding="ascii")
+    clear_groups = "[ResourceClearGroups]\ntype=RWBuffer\nformat=R32G32B32A32_UINT\narray=1\n"
+    indirect_calls = ("clear=ResourceClearAlias 3 2 1 0\ndispatchindirect=ResourceClearGroups,0\n"
+                      "clear=ResourceClearAlias 2 1 1 0\ndispatchindirect=ResourceClearGroups,0")
+    for scope in ("", "compute_scope=recording\n"):
+        check_uncaptured_uav(struct.pack("<I", 8) + bytes(44), "ResourceClearAlias=ref ResourceClearGroups",
+                             clear_groups + scope + "[ResourceClearAlias]\n", dispatch_command=indirect_calls)
+
+    # The store must affect the next dispatch in this invocation, including after F10.
+    store_source = "[ResourceStoreFile]\ntype=Buffer\nformat=R32_UINT\nfilename=store-floats.buf\n"
+    for value in (3.5, 7.25):
+        (work / "store-floats.buf").write_bytes(struct.pack("<3f", 1.25, value, -17))
+        check_uncaptured_uav(struct.pack("<I", int(value)) + bytes(44),
+                             "local $groups=1\nstore=$groups, ResourceStoreFile, 1.75", store_source,
+                             dispatch_command="dispatch=$groups,1,1")
+
+    # Use the same name for multiple physical textures. A slot selects its
+    # texture on assignment, even when the name changes before Dispatch.
+    choices = ("[ResourceChoice]\n[ResourceWhite]\nfilename=white.dds\n"
+               "[ResourceBlack]\nfilename=black.dds\n")
+    select_white = "ResourceChoice=ref ResourceWhite\n"
+    select_black = "ResourceChoice=ref ResourceBlack\n"
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> images[3]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){[unroll]for(uint i=0;i<3;i++)"
+        "{uint4 c=(uint4)round(255*images[i].Load(int3(0,0,0)));dst.Store(4*i,c.r|(c.a<<8));}}", encoding="ascii")
+    select = (select_white + "cs-t8=ResourceChoice\nResourceChoice=null\ncs-t9=ResourceChoice\n"
+              + select_black + "cs-t10=ref ResourceChoice\nResourceChoice=null")
+    check_uncaptured_uav(struct.pack("<3I", 65535, 0, 65280) + bytes(36), select, choices)
+    for source, change, output in ((select_white, select_black, replacement_input), (select_black, select_white, bytes(48))):
+        bind = source + "cs-t0=ResourceCmdInput\ncs-t1=ref ResourceChoice\n" + change
+        check_dispatch(dispatch_rules.replace("handling=skip", bind) + slot_resources + choices, output, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput\ncs-t1=ResourceBrokenFile")
+                   + slot_resources + "[ResourceBrokenFile]\nfilename=absent-choice.dds\n", expected, 1234)
+
+    # Missing optional assignments preserve explicit and inherited SRVs.
+    # A literal null still unbinds; a valid buffer or texture still replaces.
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> game:register(t1);Texture2D<float4> slots[3]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){dst.Store(0,(uint)round(255*game.Load(int3(3,0,0)).r));"
+        "[unroll]for(uint i=0;i<3;i++){uint4 c=(uint4)round(255*slots[i].Load(int3(0,0,0)));dst.Store(4+4*i,c.r|(c.a<<8));}}",
+        encoding="ascii")
+    optional = ("cs-t1=ResourceMissing unless_null\ncs-t8=ResourceWhite\ncs-t8=ResourceBlack unless_null\n"
+                "run=CommandListKeepSlots\ncs-t9=ResourceWhite\nResourceChoice=null\ncs-t9=ref ResourceChoice unless_null\n"
+                "cs-t10=ResourceWhite\ncs-t10=null unless_null")
+    keep_slots = "[CommandListKeepSlots]\ncs-t8=ResourceBrokenFile unless_null\n[ResourceBrokenFile]\nfilename=absent-choice.dds\n"
+    check_uncaptured_uav(struct.pack("<4I", 207, 65280, 65535, 0) + bytes(32), optional, choices + keep_slots)
+    for bind, output in (("cs-t1=ResourceMissing unless_null", replacement_input),
+                         ("cs-t1=ResourceBlack\ncs-t1=ResourceMissing unless_null", bytes(48)),
+                         ("cs-t1=ResourceBlack\ncs-t1=ref ResourceWhite unless_null", replacement_input),
+                         ("cs-t1=ResourceWhite\ncs-t1=ref null unless_null", bytes(48))):
+        bind = "cs-t0=ResourceCmdInput unless_null\ncs-t0=ResourceUnknownBuffer unless_null\n" + bind
+        check_dispatch(dispatch_rules.replace("handling=skip", bind) + slot_resources + choices, output, 1234)
+
+    copies = ("ResourceKept=copy ResourceCmdInput\ncs-t0=ResourceKept unless_null\n"
+              "ResourceUnavailable=copy ResourceUnknownBuffer\ncs-t0=ResourceUnavailable unless_null")
+    stale_file = "[ResourceKept]\n[ResourceUnavailable]\ntype=Buffer\nstride=16\nfilename=dispatch-input.buf\n"
+    check_dispatch(dispatch_rules.replace("handling=skip", copies) + slot_resources + stale_file, replacement_input, 1234)
+
+    samples = ("Texture2D<float4> tex:register(t1);SamplerState pair[2]:register(s0);"
+               "SamplerState fallback:register(s3);SamplerState game:register(s5);"
+               "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)] void main(){"
+               "float2 edge=float2(1.03125,0.5),mid=float2(0.0625,0.5);"
+               "dst.Store4(0,(uint4)round(255*float4(tex.SampleLevel(pair[0],edge,0).r,"
+               "tex.SampleLevel(pair[1],edge,0).r,tex.SampleLevel(fallback,mid,0).r,"
+               "tex.SampleLevel(game,mid,0).r)));}")
+    for marker, words in ((None, [255, 15, 247, 239]), ("late-game-sampler", [255, 64, 247, 239]),
+                          ("wrong-game-sampler", [])):
+        if marker:
+            (work / marker).touch()
+        write_game_uav(samples, "", 0, words)
+        check_uncaptured_uav(struct.pack(f"<{len(words)}I", *words).ljust(48, b"\0"))
+        if marker:
+            (work / marker).unlink()
+    comparison = ("Texture2D<float> depth:register(t7);SamplerComparisonState cmp:register(s2);"
+                  "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)] void main(){"
+                  "dst.Store3(0,uint3(70,depth.SampleCmpLevelZero(cmp,float2(0.5,0.5),-0.75),"
+                  "depth.SampleCmpLevelZero(cmp,float2(0.5,0.5),-0.25)));}")
+    write_game_uav(comparison, "", 0, [70, 1, 0])
+    write_game_uav(comparison.replace("register(s2)", "register(s0)"), "", 0, [])
+    write_game_uav(comparison.replace("register(s2)", "register(s3)"), "", 0, [])
+    (work / "wrong-game-sampler").touch()
+    write_game_uav(comparison.replace("register(s2)", "register(s1)"), "", 0, [70, 1, 0])
+    (work / "wrong-game-sampler").unlink()
+
+    def dds_file(name, dimension, width, height, depth, count, base, cube=False):
+        # Distinct values for every array slice, cube face, mip, depth slice and texel.
+        flags = 0x2100f | (0x800000 if dimension == 4 else 0)
+        header = [124, flags, height, width, 4 * width, depth if dimension == 4 else 0, 2] + [0] * 11
+        pf = [32, 4, int.from_bytes(b"DX10", "little"), 0, 0, 0, 0, 0]
+        layout = [41 if cube else 42, dimension, 4 if cube else 0, count, 0]  # R32_FLOAT or R32_UINT
+        caps2 = 0xfe00 if cube else 0x200000 if dimension == 4 else 0
+        data = bytearray(b"DDS " + struct.pack("<36I", *(header + pf + [0x401008, caps2, 0, 0, 0] + layout)))
+        for item in range(count * (6 if cube else 1)):
+            for mip in range(2):
+                for z in range(max(1, depth >> mip)):
+                    for y in range(max(1, height >> mip)):
+                        for x in range(max(1, width >> mip)):
+                            value = base + 1000 * item + 100 * mip + 20 * z + 4 * y + x
+                            data.extend(struct.pack("<f" if cube else "<I", value))
+        (work / (name + ".dds")).write_bytes(data)
+
+    fixtures = (("Line", 2, 4, 1, 1, 1, 10), ("Stripes", 2, 4, 1, 1, 2, 20),
+                ("Flat", 3, 4, 2, 1, 1, 30), ("Layers", 3, 4, 2, 1, 3, 40),
+                ("Volume", 4, 2, 2, 4, 1, 50), ("Cube", 3, 2, 2, 1, 1, 60),
+                ("Cubes", 3, 2, 2, 1, 2, 70))
+    for fixture in fixtures:
+        dds_file(*fixture, cube=fixture[0] in ("Cube", "Cubes"))
+    file_resources = "".join(f"[Resource{name}]\nfilename={name}.dds\n" for name, *_ in fixtures)
+    file_slots = ("ResourceFileAlias=ref ResourceFlat\ncs-t8=ResourceLine\ncs-t9=ResourceStripes\n"
+                  "cs-t10=ref ResourceFileAlias\ncs-t11=ResourceFlat\ncs-t12=ResourceLayers\n"
+                  "cs-t13=ResourceVolume\ncs-t14=ResourceCube\ncs-t15=ResourceCubes")
+    file_resources = file_resources.replace("filename=Flat.dds\n", "filename=Flat.dds\ncolor_space=sRGB\n")  # R32_UINT has no sRGB pair.
+    file_resources += "[ResourceFileAlias]\n"
+    # File metadata is read from whole resources, including 1D arrays and volumes.
+    extents = ("ResourceLine->width == 4 && ResourceLine->height == 1 && ResourceStripes->height == 1"
+               " && ResourceFlat->height == 2 && ResourceLayers->width == 4"
+               " && ResourceVolume->width == 2 && ResourceVolume->height == 2")
+    extent_slots = f"if {extents}\n{file_slots}\nendif"
+
+    file_shader = ("Texture1D<uint> one:register(t8);Texture1DArray<uint> stripes:register(t9);"
+                   "Texture2D<uint> flats[2]:register(t10);Texture2DArray<uint> layers:register(t12);"
+                   "Texture3D<uint> vol:register(t13);TextureCube<float> sky:register(t14);"
+                   "TextureCubeArray<float> skies:register(t15);SamplerState s:register(s0);"
+                   "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)] void main(){"
+                   "dst.Store4(0,uint4(one.Load(int2(3,0)),stripes.Load(int3(1,1,1)),"
+                   "flats[0].Load(int3(1,0,1)),flats[1].Load(int3(0,1,0))));"
+                   "dst.Store4(16,uint4(layers.Load(int4(1,0,2,1)),vol.Load(int4(1,1,3,0)),"
+                   "vol.Load(int4(0,0,1,1)),sky.SampleLevel(s,float3(0,0,-1),1)));"
+                   "uint w,h,d,m;vol.GetDimensions(1,w,h,d,m);"
+                   "dst.Store4(32,uint4(skies.SampleLevel(s,float4(0,-1,0,1),1),d,m,71));}")
+    file_words = [13, 1121, 131, 34, 2141, 115, 170, 5160, 9170, 2, 2, 71]
+    write_game_uav(file_shader, file_slots, 0, file_words, file_resources)
+    check_uncaptured_uav(struct.pack("<12I", *file_words), extent_slots, file_resources)
+    dds_file("Flat", 3, 4, 2, 1, 1, 80)
+    file_words[2:4] = [181, 84]
+    write_game_uav(file_shader, file_slots, 0, file_words, file_resources)
+    write_game_uav(file_shader, file_slots.replace("cs-t8=ResourceLine", "cs-t8=ResourceFlat"), 0, [], file_resources)
+    write_game_uav(file_shader.replace("Texture2D<uint>", "Texture2D<int>"), file_slots, 0, [], file_resources)
+    # Legacy cubes carry the face mask in caps2 and have no DX10 extension.
+    cube_file = work / "Cube.dds"
+    legacy_cube = bytearray(cube_file.read_bytes())
+    del legacy_cube[128:148]
+    struct.pack_into("<I", legacy_cube, 84, 114)  # D3DFMT_R32F
+    cube_file.write_bytes(legacy_cube)
+    write_game_uav(file_shader, file_slots, 0, file_words, file_resources)
+    struct.pack_into("<I", legacy_cube, 112, 0x7e00)  # Negative Z is missing.
+    cube_file.write_bytes(legacy_cube)
+    write_game_uav(file_shader, file_slots, 0, [], file_resources)
+    dds_file(*fixtures[5], cube=True)
+    volume_file = work / "Volume.dds"
+    volume_file.write_bytes(volume_file.read_bytes()[:-1])
+    write_game_uav(file_shader, file_slots, 0, [], file_resources)
+    volume_file.unlink()
+    write_game_uav(file_shader, file_slots, 0, [], file_resources)
+
+    # Legacy BC1 has four blocks at mip 0 and one each at mips 1 and 2.
+    header = [124, 0xa1007, 8, 8, 32, 0, 3] + [0] * 11
+    pf = [32, 4, int.from_bytes(b"DXT1", "little"), 0, 0, 0, 0, 0]
+    blocks = b"".join(struct.pack("<HHI", color, 0, 0) for color in (0xf800, 0x7e0, 31, 0xffff, 0x7e0, 31))
+    (work / "blocks.dds").write_bytes(b"DDS " + struct.pack("<31I", *(header + pf + [0x401008, 0, 0, 0, 0])) + blocks)
+    bmp = struct.pack("<2sIHHI", b"BM", 58, 0, 0, 54) + struct.pack("<IiiHHIIiiII", 40, 1, 1, 1, 24, 0, 4, 0, 0, 0, 0)
+    (work / "pixel.bmp").write_bytes(bmp + bytes([11, 21, 31, 0]))
+    encoded = ("Texture2D<float4> images[2]:register(t8);RWByteAddressBuffer dst:register(u0);"
+               "[numthreads(1,1,1)] void main(){dst.Store4(0,(uint4)round(255*float4("
+               "images[0].Load(int3(0,0,0)).r,images[0].Load(int3(0,0,1)).g,"
+               "images[0].Load(int3(1,1,2)).b,images[1].Load(int3(0,0,0)).r)));}")
+    write_game_uav(encoded, "cs-t8=ResourceBlocks\ncs-t9=ResourcePixel", 0, [255, 255, 255, 31],
+                   "[ResourceBlocks]\nfilename=blocks.dds\n[ResourcePixel]\nfilename=pixel.bmp\n")
+
+    # The same mid-gray pixel distinguishes a linear SRV (128) from an sRGB
+    # SRV (55) when the GPU samples RGB. Alpha remains a linear channel.
+    def png_chunk(kind, payload):
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+
+    def gray_png(name, metadata):
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+        (work / name).write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + metadata +
+                                  png_chunk(b"IDAT", zlib.compress(b"\0" + bytes([128]) * 4)) + png_chunk(b"IEND", b""))
+
+    gray_png("plain.png", b"")
+    gray_png("tagged.png", png_chunk(b"sRGB", b"\x01"))
+    gray_png("gamma.png", png_chunk(b"gAMA", struct.pack(">I", 45455)))
+    gray_png("linear.png", png_chunk(b"gAMA", struct.pack(">I", 100000)))
+    texture_fixture("gray.dds", 128)
+    header = bytearray((work / "gray.dds").read_bytes()[:128])
+    struct.pack_into("<8I", header, 76, 32, 4, int.from_bytes(b"DX10", "little"), 0, 0, 0, 0, 0)
+    (work / "tagged.dds").write_bytes(header + struct.pack("<5I", 29, 3, 0, 1, 0) + bytes([128]) * 4)
+    (work / "gray.bmp").write_bytes(bmp + bytes([128, 128, 128, 0]))
+
+    # One constant RGB JPEG block. Both files use the same scan and differ only
+    # in the ColorSpace SHORT in the Exif sub-IFD (1=sRGB, 65535=uncalibrated).
+    def jpeg_segment(marker, payload):
+        return b"\xff" + bytes([marker]) + struct.pack(">H", len(payload) + 2) + payload
+
+    for tag in (1, 65535):
+        exif = (b"Exif\0\0II*\0\x08\0\0\0" + struct.pack("<HHHIII", 1, 34665, 4, 1, 26, 0) +
+                struct.pack("<HHHIHHI", 1, 40961, 3, 1, tag, 0, 0))
+        huffman = b"\x01" + bytes(16)
+        (work / f"gray-{tag}.jpg").write_bytes(b"\xff\xd8" + jpeg_segment(225, exif) +
+            jpeg_segment(219, b"\0" + b"\1" * 64) + jpeg_segment(192, bytes.fromhex("08 0001 0001 03 011100 021100 031100")) +
+            jpeg_segment(196, b"\0" + huffman + b"\x10" + huffman) +
+            jpeg_segment(218, bytes.fromhex("03 0100 0200 0300 003f00")) + b"\x03\xff\xd9")
+
+    (work / "bgra.dds").write_bytes(header + struct.pack("<5I", 91, 3, 0, 1, 0) + bytes([0, 0, 128, 128]))
+    # RGB565 endpoint 0x8410 has R=16/31. The first block covers (0,0).
+    gray_blocks = bytearray((work / "blocks.dds").read_bytes())
+    struct.pack_into("<HHI", gray_blocks, 128, 0x8410, 0, 0)
+    (work / "gray-bc1.dds").write_bytes(gray_blocks)
+
+    def read_colors(cases, system_options=""):
+        count = len(cases)
+        shader = (f"Texture2D<float4> colors[{count}]:register(t8);RWByteAddressBuffer dst:register(u0);"
+                  "[numthreads(1,1,1)]void main(){"
+                  + "".join(f"dst.Store2({8*i},(uint2)round(255*colors[{i}].Load(int3(0,0,0)).ra));" for i in range(count)) + "}")
+        slots = "\n".join(f"cs-t{8+i}=ResourceColor{i}" for i in range(count))
+        resources = "".join(f"[ResourceColor{i}]\nfilename={name}\n" + (f"COLOR_SPACE={mode}\n" if mode else "")
+                            for i, (name, mode, _, _) in enumerate(cases))
+        words = [channel for _, _, red, alpha in cases for channel in (red, alpha)]
+        write_game_uav(shader, slots, 0, words, resources, system_options)
+
+    read_colors([("gray.dds", "", 128, 255), ("gray.dds", "sRgB", 55, 255), ("tagged.dds", "", 55, 128),
+                 ("tagged.dds", "LINEAR", 128, 128), ("gray.bmp", "", 128, 255), ("gray.bmp", "sRGB", 55, 255)])
+    read_colors([("gray-1.jpg", "", 55, 255), ("gray-65535.jpg", "", 128, 255),
+                 ("bgra.dds", "", 55, 128), ("bgra.dds", "Linear", 128, 128),
+                 ("gray-bc1.dds", "", 132, 255), ("gray-bc1.dds", "sRGB", 59, 255)])
+    png_cases = [("plain.png", "", 128, 128), ("tagged.png", "", 55, 128), ("gamma.png", "", 55, 128),
+                 ("linear.png", "", 128, 128), ("tagged.png", "Linear", 128, 128), ("tagged.png", "invalid", 55, 128)]
+    for mode in ("off", "on"):
+        read_colors(png_cases, f"force_detect_color_space={mode}")
+    # The game dispatch has a linear t1, and zeros its UAV when sampled red < 0.5.
+    rules = dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput\ncs-t1=ResourceCmdTexture")
+    for mode, result in (("linear", replacement_input), ("sRGB", bytes(48))):
+        check_dispatch(rules + slot_resources + f"[ResourceCmdTexture]\nfilename=gray.dds\ncolor_space={mode}\n", result, 1234)
+
+    # Capture the game's default SRV at draw time, then read it from a
+    # differently numbered register in the next frame's independent dispatch.
+    capture_marker = work / "captured-graphics-texture"
+    capture_marker.touch()
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> gameImage:register(t8); RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){dst.Store(0,(uint)round(255*gameImage.Load(int3(3,0,0)).r));}", encoding="ascii")
+    captured_image = (f"[ShaderOverrideCaptureImage]\nhash={int(draw['ps'], 16):016x}\nrun=CommandListCaptureImage\n"
+                      "[CommandListCaptureImage]\nResourceGameImage=ref ps-t3\n[ResourceGameImage]\n")
+    check_uncaptured_uav(struct.pack("<I", 207) + bytes(44), "cs-t8=ResourceGameImage", captured_image, capture_previous_draw=True)
+    # The ordinary game CS consumes a captured SRV without an independent CS.
+    # Its root input distinguishes a successful replacement from fallback.
+    game_bind = "ResourceBound=ref ResourceGameImage\ncs-t0=ResourceCmdInput\ncs-t1=ResourceBound\nResourceBound=null"
+    check_dispatch(dispatch_rules.replace("handling=skip", game_bind) + slot_resources + captured_image,
+                   replacement_input, 1234, capture_previous_draw=True)
+    copied_image = captured_image.replace("=ref ps-t3", "=copy ps-t3")
+    check_uncaptured_uav(struct.pack("<I", 207) + bytes(44), "cs-t8=ResourceGameImage", copied_image, capture_previous_draw=True)
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> images[2]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){dst.Store2(0,(uint2)round(255*float2("
+        "images[0].Load(int3(3,0,0)).r,images[1].Load(int3(3,0,0)).r)));}", encoding="ascii")
+    mutate = work / "write-after-texture-copy"
+    mutate.touch()
+    both = copied_image.replace("[ResourceGameImage]", "ResourceLive=ref ps-t3\n[ResourceGameImage]\n[ResourceLive]")
+    check_uncaptured_uav(struct.pack("<2I", 207, 239) + bytes(40), "cs-t8=ResourceGameImage\ncs-t9=ResourceLive",
+                         both, capture_previous_draw=True)
+    # Both implicit assignments take independent copies. The explicit named
+    # reference sees the new pixels even after its source name is cleared.
+    named = captured_image.replace("ResourceGameImage=ref ps-t3",
+        "ResourceSlot=ps-t3\nResourceLive=ref ps-t3\nResourceChoice=ref ResourceLive\n"
+        "ResourceSaved=copy ResourceChoice\nResourceGameImage=ResourceSaved\n"
+        "ResourceHeld=ref ResourceChoice\nResourceChoice=null\nResourceSaved=null\n"
+        "ResourceGameImage=copy ResourceSaved unless_null\nResourceSlot=ResourceChoice unless_null\n"
+        "ResourceCleared=ref ResourceSlot\nResourceCleared=ResourceChoice\n")
+    named += "[ResourceSlot]\n[ResourceSaved]\n[ResourceLive]\n[ResourceChoice]\n[ResourceHeld]\n[ResourceCleared]\n"
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> images[5]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){[unroll]for(uint i=0;i<5;i++)"
+        "dst.Store(4*i,(uint)round(255*images[i].Load(int3(3,0,0)).r));}", encoding="ascii")
+    check_uncaptured_uav(struct.pack("<5I", 207, 207, 239, 0, 0) + bytes(28),
+                         "cs-t8=ResourceSlot\ncs-t9=ResourceGameImage\ncs-t10=ResourceHeld\n"
+                         "cs-t11=ResourceSaved\ncs-t12=ResourceCleared", named, capture_previous_draw=True)
+    mutate.unlink()
+    files = "[Constants]\nglobal $file_init=0\n" + captured_image.replace("ResourceGameImage=ref ps-t3",
+        "if $file_init == 0\n$file_init=1\nResourceWork=ref ResourceLinear\nResourceHeld=ref ResourceWork\nResourceWork=ref ResourceGamma\n"
+        "ResourceGameImage=copy ResourceWork\nResourceWork=null\nResourceHeld=ref ResourceEmpty unless_null\nResourceBefore=ref ResourceEmpty\n"
+        "ResourceEmpty=ref ResourceGamma\n"
+        "ResourceHeld=ref ResourceMissing unless_null\nResourceCleared=ref ResourceGamma\nResourceCleared=null unless_null\nendif")
+    files += ("[ResourceLinear]\nfilename=gray.dds\ncolor_space=Linear\n[ResourceGamma]\nfilename=gray.dds\n"
+              "color_space=sRGB\n[ResourceWork]\n[ResourceHeld]\n[ResourceBefore]\n[ResourceEmpty]\ntype=Texture2D\n[ResourceCleared]\n")
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> images[4]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){[unroll]for(uint i=0;i<4;i++)"
+        "dst.Store(4*i,(uint)round(255*images[i].Load(int3(0,0,0)).r));}", encoding="ascii")
+    check_uncaptured_uav(struct.pack("<4I", 128, 55, 0, 0) + bytes(32),
+                         "cs-t8=ResourceHeld\ncs-t9=ResourceGameImage\ncs-t10=ResourceCleared\ncs-t11=ResourceBefore", files, capture_previous_draw=True)
+    # Write an independent graphics descriptor on each frame. The proxy matches
+    # the real game texture hash at CreateShaderResourceView, then the workload
+    # copies the physical SRV twice. The original compute t1 stays untouched.
+    copied_marker = work / "capture-copied-texture"
+    copied_marker.touch()
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> image:register(t8); RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){dst.Store(0,(uint)round(255*image.Load(int3(0,0,0)).r));}", encoding="ascii")
+    for mode, red in (("Linear", 128), ("sRGB", 55), (None, 255)):
+        replace = (f"[TextureOverrideGamePhysical]\nhash=c1d31cff\nthis=ResourceFile\n"
+                   f"[ResourceFile]\nfilename=gray.dds\ncolor_space={mode}\n") if mode else ""
+        check_uncaptured_uav(struct.pack("<I", red) + bytes(44), "cs-t8=ResourceGameImage", captured_image + replace,
+                             capture_previous_draw=True)
+        check_uncaptured_uav(struct.pack("<I", red) + bytes(44), "cs-t8=ResourceGameImage", copied_image + replace,
+                             capture_previous_draw=True)
+    copied_marker.unlink()
+
+    # Assignment, capture and consumption span two frames. The helper changes
+    # its alias AFTER binding it, then restores the game slot after capture.
+    ordered = (f"[ShaderOverrideOrderedImage]\nhash={int(draw['ps'], 16):016x}\nrun=CommandListBindImage\n"
+               "[CommandListBindImage]\nResourceOriginal=ref ps-t3\nResourceChoice=ref ResourceLinear\nps-t3=ref ResourceChoice\n"
+               "ResourceChoice=ref ResourceGamma\nrun=CommandListSaveImage\nps-t3=ResourceOriginal\n"
+               "ResourceOriginal=ref ps-t3\n[CommandListSaveImage]\nResourceGameImage=ref ResourceGamma\n"
+               "ResourceGameImage=ref ps-t3\n[ResourceChoice]\n[ResourceGameImage]\n[ResourceOriginal]\n"
+               "[ResourceLinear]\nfilename=gray.dds\ncolor_space=Linear\n[ResourceGamma]\nfilename=gray.dds\ncolor_space=sRGB\n")
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> image[2]:register(t8); RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){dst.Store2(0,(uint2)round(255*float2("
+        "image[0].Load(int3(0,0,0)).r,image[1].Load(int3(0,0,0)).r)));}", encoding="ascii")
+    check_uncaptured_uav(struct.pack("<2I", 128, 255) + bytes(40), "cs-t8=ResourceGameImage\ncs-t9=ResourceOriginal",
+                         ordered, capture_previous_draw=True)
+
+    # Enter through checktextureoverride. Each capture observes its source line,
+    # including nested run, an optional miss, and clearing a previous binding.
+    top_level = (f"[ShaderOverrideOrderedSlots]\nhash={int(draw['ps'], 16):016x}\nchecktextureoverride=ps-t3\n"
+                 "[TextureOverrideOrderedSlots]\nhash=c1d31cff\nResourceBefore=ref ps-t3\nps-t3=ResourceLinear\n"
+                 "run=CommandListSaveFirst\nps-t3=ResourceGamma\nps-t3=ResourceMissing unless_null\n"
+                 "ResourceSecond=ref ps-t3\nResourceAfter=ref ResourceLinear\nResourceKeep=ref ps-t3\nps-t3=null\n"
+                 "ResourceAfter=ref ps-t3\nResourceKeep=ref ps-t3 unless_null\nps-t3=ResourceBefore\n"
+                 "ps-t3=ResourceAfter unless_null\nResourceOptional=ref ps-t3\nps-t3=ResourceAfter\nResourceRebound=ref ps-t3\n"
+                 "[CommandListSaveFirst]\nResourceFirst=ref ps-t3\n"
+                 "[ResourceBefore]\n[ResourceFirst]\n[ResourceSecond]\n[ResourceAfter]\n[ResourceKeep]\n[ResourceOptional]\n[ResourceRebound]\n"
+                 "[ResourceLinear]\nfilename=gray.dds\ncolor_space=Linear\n[ResourceGamma]\nfilename=gray.dds\ncolor_space=sRGB\n")
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> image[7]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){[unroll]for(uint i=0;i<7;i++)"
+        "dst.Store(4*i,(uint)round(255*image[i].Load(int3(0,0,0)).r));}", encoding="ascii")
+    captured_inputs = ("cs-t8=ResourceBefore\ncs-t9=ResourceFirst\ncs-t10=ResourceSecond\ncs-t11=ResourceAfter\n"
+                       "cs-t12=ResourceKeep\ncs-t13=ResourceOptional\ncs-t14=ResourceRebound")
+    for restore, last, kept in (("null", 0, 55), ("null unless_null", 0, 55), ("ResourceBefore", 255, 255)):
+        check_uncaptured_uav(struct.pack("<7I", 255, 128, 55, last, kept, 255, last) + bytes(20),
+                             captured_inputs, top_level.replace("ps-t3=null", f"ps-t3={restore}"), capture_previous_draw=True)
+    copy_empty = top_level.replace("ResourceAfter=ref ps-t3", "ResourceAfter=copy ps-t3").replace(
+        "ResourceKeep=ref ps-t3 unless_null", "ResourceKeep=copy ps-t3 unless_null")
+    check_uncaptured_uav(struct.pack("<7I", 255, 128, 55, 0, 55, 255, 0) + bytes(20),
+                         captured_inputs, copy_empty, capture_previous_draw=True)
+    capture_marker.unlink()
+
+    typed_output = ("RWBuffer<uint> dst:register(u1);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"
+                    "{uint n;dst.GetDimensions(n);dst[id.x]=40+n+id.x;}")
+    write_game_uav(typed_output, "", 1, [43, 44, 45])
+    (work / "late-game-uav").touch()
+    write_game_uav(typed_output, "", 7, [43, 44, 45])
+    check_uncaptured_uav(bytes(28) + struct.pack("<3I", 43, 44, 45) + bytes(8))
+    (work / "late-game-uav").unlink()
+    (work / "null-game-uav").touch()
+    write_game_uav(typed_output, "", 0, [])
+    (work / "null-game-uav").unlink()
+    write_game_uav(typed_output, "cs-u1=null", 0, [])
+    raw_output = ("RWByteAddressBuffer dst:register(u2);[numthreads(1,1,1)] void main()"
+                  "{uint n;dst.GetDimensions(n);dst.Store2(4,uint2(n,67));}")
+    write_game_uav(raw_output, "", 5, [16, 67])
+    write_game_uav(raw_output, "cs-u2=ResourceCmdOutput", 0, [])
+    structured_output = ("RWStructuredBuffer<uint2> dst:register(u3);[numthreads(1,1,1)] void main()"
+                         "{uint n,s;dst.GetDimensions(n,s);dst[1]=uint2(n,s);}")
+    write_game_uav(structured_output, "", 6, [2, 8])
+    append = ("AppendStructuredBuffer<uint2> dst:register(u3);[numthreads(1,1,1)] void main()"
+              "{dst.Append(uint2(69,70));}")
+    write_game_uav(append, "", 6, [69, 70])
+    decrement = ("RWStructuredBuffer<uint2> dst:register(u3);[numthreads(1,1,1)] void main()"
+                 "{uint i=dst.DecrementCounter();dst[i]=uint2(71,72);}")
+    write_game_uav(decrement, "", 4, [71, 72])
+    write_game_uav(append, "cs-u3=null", 0, [])
+    write_game_uav(append.replace("register(u3)", "register(u4)"), "", 0, [])
+    (work / "counter-game-uav").touch()
+    live_append = append.replace("register(u3)", "register(u1)")
+    write_game_uav(live_append, "", 6, [69, 70])
+    (work / "late-game-uav").touch()
+    write_game_uav(live_append, "", 4, [69, 70])
+    check_uncaptured_uav(bytes(16) + struct.pack("<2I", 69, 70) + bytes(24))
+    (work / "late-game-uav").unlink()
+    (work / "null-game-uav").touch()
+    write_game_uav(live_append, "", 0, [])
+    check_uncaptured_uav(bytes(48))
+    (work / "null-game-uav").unlink()
+    (work / "counter-game-uav").unlink()
+    root_raw = ("RWByteAddressBuffer dst:register(u4);[numthreads(1,1,1)] void main()"
+                "{uint n;dst.GetDimensions(n);dst.Store2(4,uint2(n,68));}")
+    write_game_uav(root_raw, "", 5, [32, 68])
+    write_game_uav(root_raw, "cs-u4=null", 0, [])
+    (work / "omit-root-uav").touch()
+    write_game_uav(root_raw, "", 0, [])
+    (work / "omit-root-uav").unlink()
+    write_game_uav(typed_output.replace("register(u1)", "register(u4)"), "", 0, [])
+    aliasing_outputs = ("RWByteAddressBuffer root:register(u4);RWBuffer<uint> table:register(u1);"
+                        "[numthreads(1,1,1)] void main(){root.Store(0,77);table[0]=88;}")
+    write_game_uav(aliasing_outputs, "", 0, [])
+    write_game_uav(aliasing_outputs, "cs-u4=null", 1, [88])
+    root_triples = ("RWStructuredBuffer<uint3> dst:register(u4);[numthreads(1,1,1)] void main()"
+                    "{uint n,s;dst.GetDimensions(n,s);dst[1]=uint3(n,s,69);}")
+    write_game_uav(root_triples, "", 7, [2, 12, 69])
+    check_uncaptured_uav(bytes(28) + struct.pack("<3I", 2, 12, 69) + bytes(8))
+    two_outputs = ("RWBuffer<uint> a:register(u1);RWByteAddressBuffer b:register(u2);"
+                   "[numthreads(1,1,1)] void main(){a[0]=99;b.Store(4,55);}")
+    write_game_uav(two_outputs, "", 0, [])
+    write_game_uav(two_outputs, "cs-u1=null", 5, [55])
+    redirected = dispatch_rules.replace("handling=skip",
+        "run=CustomShaderGameOutput\nif compute_dispatch_succeeded\ncs-t0=ResourceCmdOutput\nelse\nhandling=skip\nendif")
+    for slot in ("u2", "u4"):
+        (work / "game-output.hlsl").write_text(
+            f"RWByteAddressBuffer dst:register({slot});[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"
+            "{dst.Store4(id.x*16,uint4(3,5,7,11));}", encoding="ascii")
+        check_dispatch(redirected + f"[CustomShaderGameOutput]\ncs=game-output.hlsl\ncs-{slot}=ResourceCmdOutput\ndispatch=1,1,1\n"
+                       + slot_resources, struct.pack("<4I", 3, 5, 7, 11) * 3, 1234)
+    # Feed the result of the independent shader into the game's t0. The captured game UAV
+    # now exposes the actual bytes read through both custom CBVs and the restored game constants.
+    (work / "custom-constants.hlsl").write_text(
+        "cbuffer First:register(b2){uint4 head:packoffset(c0);uint4 tail:packoffset(c15);};"
+        "cbuffer Second:register(b5){uint4 other;};RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+        "uint4 v=head^tail^other^uint4(1,2,3,4);"
+        "for(uint k=0;k<4;++k) dst[id.x*4+k]=v[k];}", encoding="ascii")
+    constants_rule = dispatch_rules.replace("handling=skip",
+        "run=CustomShaderCB\nif compute_dispatch_succeeded\ncs-t0=ResourceCBOutput\nelse\nhandling=skip\nendif")
+    constant_sections = (cb_resources + other_resource +
+        "[ResourceCBOutput]\ntype=RWStructuredBuffer\nstride=4\narray=12\n"
+        "[CustomShaderCB]\ncs=custom-constants.hlsl\ncs-u0=ResourceCBOutput\n")
+    def custom_constants(bindings, words, extra=""):
+        check_dispatch(constants_rule + constant_sections + bindings + "\ndispatch=1,1,1\n" + extra,
+                       bytes(48) if words is None else struct.pack("<4I", *(v ^ (k + 1) for k, v in enumerate(words))) * 3,
+                       1234)
+    zero_words = (0, 0, 0, 0)
+    (work / "dispatch-mask.buf").write_bytes(page)
+    custom_constants("ResourceAlias=ref ResourceMask\ncs-cb2=ref ResourceAlias\nResourceAlias=ref ResourceOther\n"
+                     "cs-cb5=ResourceOther", tuple(a ^ b ^ c for a, b, c in zip(masks, tail, other)))
+    custom_constants("ResourceCopy=copy ResourceMask\ncs-cb2=ResourceCopy\ncs-cb5=null",
+                     tuple(a ^ b for a, b in zip(masks, tail)))
+    (work / "dispatch-mask.buf").write_bytes(bytes.fromhex("aa bb cc dd ee ff"))
+    custom_constants("cs-cb2=ResourceMask\ncs-cb5=null", (0xddccbbaa, 0xffee, 0, 0))
+    custom_constants("cs-cb2=null\ncs-cb5=null", zero_words)
+    custom_constants("cs-cb2=ResourceMissing\ncs-cb5=null", None)
+    custom_constants("cs-cb2=ResourceMask", None)
+    # The nested shader first writes a short UAV, then the outer shader reads it as a CBV.
+    # A dispatch that binds that same UAV for writing as well must fail.
+    nested = ("[CustomShaderProduce]\ncs=cmd-dispatch.hlsl\ncs-u0=ResourceProduced\ndispatch=1,1,1\n"
+              "[ResourceProduced]\ntype=RWStructuredBuffer\nstride=4\narray=1\n")
+    producer = "cs-cb5=null\nrun=CustomShaderProduce\ncs-cb2=ResourceProduced\n"
+    custom_constants(producer + "cs-u0=ResourceCBOutput", (37, 0, 0, 0), nested)
+    custom_constants(producer + "cs-u0=ResourceProduced", None, nested)
+    # The shader sees two native descriptor ranges via an offset table. Only b1 permits
+    # writes after Close. The host forwards the custom output with neutral constants.
+    (work / "inherited.hlsl").write_text(
+        "cbuffer V:register(b1){uint4 head:packoffset(c0);uint4 tail:packoffset(c15);uint4 beyond:packoffset(c16);};"
+        "cbuffer S:register(b2){uint4 stable:packoffset(c15);};RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+        "uint4 v=head+tail+beyond+stable+100;for(uint k=0;k<4;++k) dst[id.x*4+k]=v[k];}", encoding="ascii")
+    inherited = constants_rule.replace("cs-t0=ResourceCBOutput",
+        "cs-t0=ResourceCBOutput\ncs-cb0=null\ncs-cb1=null\ncs-cb2=null")
+    inherited += constant_sections.replace("custom-constants.hlsl", "inherited.hlsl")
+    def check_inherited(extra, words):
+        check_dispatch(inherited + extra + "\ndispatch=1,1,1\n", struct.pack("<4I", *words) * 3, 1234)
+    check_inherited("", (111, 112, 113, 114))
+    (work / "late-game-cbv").touch()
+    check_inherited("", (160, 163, 166, 169))
+    check_inherited("cs-cb1=null", (110, 111, 112, 113))
+    check_inherited("cs-cb1=ResourceOther", tuple(110 + i + word for i, word in enumerate(other)))
+    (work / "late-game-cbv").unlink()
+    (work / "null-game-cbv").touch()
+    check_inherited("", (110, 111, 112, 113))
+    (work / "null-game-cbv").unlink()
+    (work / "null-static-cbv").touch()
+    check_inherited("", (101, 101, 101, 101))
+    (work / "null-static-cbv").unlink()
+    (work / "inherited-root.hlsl").write_text(
+        "cbuffer Base:register(b0){uint4 base;};cbuffer Other:register(b1){uint4 table;};"
+        "cbuffer Root:register(b6){uint4 head:packoffset(c0);uint4 tail:packoffset(c15);"
+        "uint4 next:packoffset(c16);uint4 beyond:packoffset(c32);};RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+        "uint4 v=100+base+table+head+tail+next+beyond;for(uint k=0;k<4;++k) dst[id.x*4+k]=v[k];}", encoding="ascii")
+    root_rules = inherited.replace("inherited.hlsl", "inherited-root.hlsl")
+    def check_root(extra, words):
+        check_dispatch(root_rules + extra + "\ndispatch=1,1,1\n",
+                       bytes(48) if words is None else struct.pack("<4I", *words) * 3, 1234)
+    root_result = (192, 195, 198, 201)
+    check_root("", root_result)
+    check_root("cs-cb6=null", (102,) * 4)
+    check_root("cs-cb6=ResourceOther", tuple(102 + w for w in other))
+    for marker in ("short-upload-root", "short-default-root"):
+        (work / marker).touch()
+        check_root("", (109, 115, 102, 102))
+        (work / marker).unlink()
+    for marker in ("omit-root-cbv", "indirect-root-cbv"):
+        (work / marker).touch()
+        check_root("", None)
+        if marker == "indirect-root-cbv":
+            (work / "rebind-root-cbv").touch()
+            check_root("", root_result)
+            (work / "rebind-root-cbv").unlink()
+        (work / marker).unlink()
+    inline_shader = (
+        "cbuffer A:register(b3){uint4 head:packoffset(c0);uint4 mid:packoffset(c1);"
+        "uint4 tail:packoffset(c2);uint4 beyond:packoffset(c16);};"
+        "cbuffer B:register(b4){uint4 extra;};RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+        "uint4 v=100+head+tail+beyond+extra;for(uint k=0;k<4;++k) dst[id.x*4+k]=v[k];}")
+    (work / "inline.hlsl").write_text(inline_shader, encoding="ascii")
+    (work / "inline-mid.hlsl").write_text(inline_shader.replace("100+head", "100+mid+head"), encoding="ascii")
+    def check_inline(words, override="", middle=False):
+        filename = "inline-mid.hlsl" if middle else "inline.hlsl"
+        rules = inherited.replace("inherited.hlsl", filename) + override + "\ndispatch=1,1,1\n"
+        check_dispatch(rules, bytes(48) if words is None else struct.pack("<4I", *words) * 3, 1234)
+    original_inline = (104, 108, 116, 132)
+    check_inline(original_inline)
+    check_inline((107, 114, 128, 231), middle=True)
+    check_inline((100,) * 4, "cs-cb3=null")
+    check_inline(tuple(100 + n for n in other), "cs-cb3=ResourceOther")
+    (work / "partial-inline-constants").touch()
+    check_inline(original_inline)
+    check_inline(None, middle=True)
+    (work / "partial-inline-constants").unlink()
+    (work / "indirect-inline-constants").touch()
+    # The indirect signature clears only head.x. The restored host XORs that change into lane zero.
+    check_inline((101 ^ 3, 108, 116, 132))
+    (work / "indirect-inline-constants").unlink()
+    (work / "inherited-srv.hlsl").write_text(
+        "Texture2D<float4> tex:register(t1);Buffer<uint> typed:register(t3);"
+        "StructuredBuffer<uint4> blocks:register(t4);ByteAddressBuffer raw:register(t5);"
+        "RWStructuredBuffer<uint> dst:register(u0);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+        "uint4 v=uint(255*tex.Load(int3(0,0,0)).r)+blocks[0]+blocks[1]+raw.Load4(0)+raw.Load4(16);"
+        "for(uint k=0;k<4;++k) dst[id.x*4+k]=v[k]+typed[k]+typed[4];}", encoding="ascii")
+    srv_rules = inherited.replace("inherited.hlsl", "inherited-srv.hlsl")
+    def check_srv(start, step, override="", sections=""):
+        words = tuple(start + i * step for i in range(4))
+        check_dispatch(srv_rules + override + "\ndispatch=1,1,1\n" + sections, struct.pack("<4I", *words) * 3, 1234)
+    check_srv(335, 3)
+    # The 16x8 game gradient plus its DX11-style texture description hashes to c1d31cff.
+    (work / "rewrite-game-texture").touch()
+    for shade in (153, 204):
+        filename = f"replacement-{shade}.dds"
+        texture_fixture(filename, shade)
+        check_srv(80 + shade, 3, sections="[TextureOverrideGameImage]\nhash=c1d31cff\nthis=ResourceGameImage\n"
+                                          f"[ResourceGameImage]\nfilename={filename}\n")
+    (work / "rewrite-game-texture").unlink()
+    check_srv(315, 2, "cs-t3=null")
+    (work / "srv-input.buf").write_bytes(struct.pack("<4I", 90, 91, 92, 93))
+    check_srv(405, 3, "cs-t3=ResourceSrvInput",
+              "[ResourceSrvInput]\ntype=Buffer\nformat=R32_UINT\nfilename=srv-input.buf\n")
+    (work / "late-game-srv").touch()
+    check_srv(325, 3)
+    (work / "late-game-srv").unlink()
+    (work / "null-static-srv").touch()
+    check_srv(315, 2)
+    (work / "null-static-srv").unlink()
+    (work / "wrong-game-srv").touch()
+    check_srv(295, 2)
+    (work / "wrong-game-srv").unlink()
+    # The same native t0 address can back either untyped HLSL declaration.
+    for declaration, load in (("ByteAddressBuffer", "src.Load(i*4)"), ("StructuredBuffer<uint>", "src[i]")):
+        (work / "root-srv.hlsl").write_text(
+            f"{declaration} src:register(t0);RWStructuredBuffer<uint> dst:register(u0);"
+            "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){"
+            f"for(uint k=0;k<4;++k){{uint i=id.x*4+k;dst[i]=1+{load};}}}}", encoding="ascii")
+        root_srv_rules = inherited.replace("inherited.hlsl", "root-srv.hlsl")
+        for override, data in (("", expected), ("cs-t0=null", bytes(48)), ("cs-t0=ResourceCmdInput", replacement_input)):
+            result = struct.pack("<12I", *(word + 1 for word in struct.unpack("<12I", data)))
+            check_dispatch(root_srv_rules + override + "\ndispatch=1,1,1\n" + slot_resources, result, 1234)
+    (work / "root-typed.hlsl").write_text(
+        "Buffer<uint> src:register(t0);RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){dst[4*id.x]=src[id.x]+1;}", encoding="ascii")
+    check_dispatch(inherited.replace("inherited.hlsl", "root-typed.hlsl") + "dispatch=1,1,1\n", bytes(48), 1234)
+    (work / "root-offset.hlsl").write_text(
+        "StructuredBuffer<uint3> src:register(t6);RWStructuredBuffer<uint> dst:register(u0);"
+        "[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID){uint count,stride;src.GetDimensions(count,stride);"
+        "uint3 xyz=src[1];dst[4*id.x]=count;dst[4*id.x+1]=stride;dst[4*id.x+2]=xyz.y;dst[4*id.x+3]=xyz.z;}",
+        encoding="ascii")
+    offset_rules = inherited.replace("inherited.hlsl", "root-offset.hlsl") + "dispatch=1,1,1\n"
+    check_dispatch(offset_rules, (struct.pack("<2I", 2, 12) + expected[32:40]) * 3, 1234)
+    (work / "omit-root-srv").touch()
+    check_dispatch(offset_rules, bytes(48), 1234)
+    (work / "omit-root-srv").unlink()
+    cfg.write_text(base_config.replace("[Constants]", "[Constants]\nglobal persist $root_read=0") +
+                   f"\n[Include]\nuser_config=root-read.ini\n[ShaderOverrideNormalRoot]\nhash={int(dispatch['cs'], 16):016x}\n"
+                   "run=CustomShaderCB\nif compute_dispatch_succeeded\n$root_read=1\nendif\n" +
+                   constant_sections.replace("custom-constants.hlsl", "root-offset.hlsl") + "dispatch=1,1,1\n", encoding="utf-8")
+    call("reload")
+    frame = call("status")["present"]
+    until(lambda: call("status")["present"], lambda current: current >= frame + 3)
+    cfg.write_text(base_config, encoding="utf-8")
+    call("reload")
+    require("$root_read = 1" in (work / "root-read.ini").read_text(encoding="utf-8-sig").splitlines(),
+            "inherit the offset default-heap root with live capture disabled")
+    # A matching regex alone must be able to issue the same independent CS.
+    for binding, output in (("ResourceAux", expected), ("null", expected), ("ResourceMissing", bytes(48))):
+        cfg.write_text(base_config + "\n[ShaderRegexAux]\nshader_model=cs_5_0\nrun=CustomShaderAux\n"
+                       "if compute_dispatch_succeeded == 0\nhandling=skip\nendif\n"
+                       + custom_section.replace("cs-u0=ResourceAux", f"cs-u0={binding}"), encoding="utf-8")
+        call("reload")
+        aux = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+        require(captured_bytes(aux, "after") == output, (binding, aux))
+    # A phase-qualified regex command alone must enable the dispatch hook.
+    cfg.write_text(base_config + "\n[ShaderRegexOnly]\nshader_model=cs_5_0\npre handling=skip\n", encoding="utf-8")
+    call("reload")
+    regex_only = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(regex_only, "after") == bytes(48), regex_only)
+    with cfg.open("a", encoding="utf-8") as config:
+        config.write("post dispatch=thread_group_count_x,1,1\n")
+    call("reload")
+    replayed = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(replayed, "after") == expected, replayed)
+    cfg.write_text(base_config, encoding="utf-8")
+    call("reload")
+    removed = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
+    require(captured_bytes(removed, "after") == expected, removed)
     call("hotkey", action="F9")
     until(lambda: call("status"), lambda v: not v["shader_dump_busy"])
     shaders = call("shaders")["items"]
@@ -468,16 +1452,19 @@ def run(client, target, work):
     require(all((fixes / name).is_file() for name in (cs_dump, "ShaderUsage.txt", "ShaderAnalysis.txt",
                                                        "pso_log.txt", "PsoResourceSummaryDX12.txt")), fixes)
     require(not (work / "ShaderFixes").exists(), "F9 wrote to the default directory despite override_directory")
+    check_dispatch(dispatch_rules, bytes(48), 13)  # An explicit CS masks its regex commands only.
     (fixes / cs_dump).unlink()
     # F9 exported original bytecode. Remove just the PS file and observe
     # stage-specific command linkage through real draws and F10 persistence.
     ps_file = fixes / f"{int(draw['ps'], 16):016x}-ps.bin"
     require(ps_file.is_file() and any(fixes.glob("*-vs.bin")), shaders)
     command_rules = (base_config + "\n[Include]\nuser_config=stage-results.ini\n[Constants]\n"
-                     "global persist $by_hash=0\nglobal persist $by_ps=0\nglobal persist $by_vs=0\n"
+                     "global persist $by_hash=0\nglobal persist $by_ps=0\nglobal persist $by_vs=0\nglobal $pair=2\nglobal persist $gpu_pair_seen=0\n"
                      "global $bias=-4\n$bias=20\nglobal persist $runtime_bias=0\nglobal persist $ps_index=0\nglobal persist $vs_index=0\nglobal persist $cs_unbound=0\n"
                      f"[ShaderOverrideExact]\nhash={int(draw['ps'], 16):016x}\nfilter_index=$bias-2.25\nrun=CommandListHash\n"
-                     "[CommandListHash]\n$by_hash=37\n$runtime_bias=$bias\n$ps_index=ps\n$vs_index=vs\n$cs_unbound=cs === -0.0\n"
+                     "[CommandListHash]\npreset=FromDrawAndDispatch\n$by_hash=37\n$runtime_bias=$bias\n$ps_index=ps\n$vs_index=vs\n$cs_unbound=cs === -0.0\n"
+                     f"[ShaderOverridePresetCompute]\nhash={int(dispatch['cs'], 16):016x}\npreset=PresetFromDrawAndDispatch\n"
+                     "[PresetFromDrawAndDispatch]\nunique_triggers_required=2\n$pair=13\n[Present]\n$gpu_pair_seen=$pair\n"
                      "[ShaderRegexPixel]\nshader_model=ps_5_0\nrun=CommandListPixel\n"
                      f"[ShaderRegexPixel.Pattern]\n{literal}\n[CommandListPixel]\n$by_ps=41\n"
                      "[ShaderRegexVertex]\nshader_model=vs_5_0\nfilter_index=8.5\nrun=CommandListVertex\n"
@@ -490,6 +1477,7 @@ def run(client, target, work):
     call("reload")
     stage_results = work / "stage-results.ini"
     masked = stage_results.read_text(encoding="utf-8-sig").splitlines()
+    require("$gpu_pair_seen = 13" in masked, f"draw and compute commands must both signal the preset: {masked}")
     require(all(line in masked for line in ("$by_hash = 37", "$by_ps = 0", "$by_vs = 0")), masked)
     require(all(line in masked for line in ("$ps_index = -6.25", "$runtime_bias = 20", "$vs_index = 0", "$cs_unbound = 1")), masked)
     # With the PS dump removed and its direct index omitted, the first
@@ -526,6 +1514,7 @@ def run(client, target, work):
     call("reload")
     compiled = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
     require(captured_bytes(compiled, "after") == struct.pack("<4I", 11, 22, 33, 44) * 3, compiled)
+    check_dispatch(custom_rules, struct.pack("<4I", 11, 22, 33, 44) * 3, 153)
     cached = fix.with_suffix(".bin")
     require(fix.stat().st_mtime_ns == cached.stat().st_mtime_ns, cached)
     require(cached.name in call("shaders")["items"] and
@@ -670,6 +1659,7 @@ def run(client, target, work):
               "shader_fix_readback_bytes": compiled["after_bytes"], "restored_shader_bytes": restored["after_bytes"],
               "driver_fallback_bytes": driver_fallback["after_bytes"], "repaired_shader_bytes": repaired["after_bytes"],
               "directory_switch_bytes": switched["after_bytes"], "standalone_bytes": standalone["after_bytes"], "exit_code": exited["sessions"][0]["exit_code"],
+              "ordinary_dispatch": dispatch_results,
               "dump_captured_ranges": ranges["total"], "dump_stack_bytes": stack["bytes"]}
     print(json.dumps(report, indent=2))
 
@@ -790,13 +1780,66 @@ def test_regex_cache(client, workload, work, debug):
     print("ShaderRegex disk cache: fresh processes, match/miss/patch, F10, corruption and read-only mode passed.")
 
 
+def run_enhanced_frame_rtv(client, target, work):
+    def call(tool, **args):
+        return client.tool(tool, pid=target.pid, **args)
+
+    until(lambda: client.tool("discover"), lambda r: target.pid in r["pids"] or target.poll() is not None, 45)
+    if target.poll() == 77:
+        raise SystemExit(77)
+    require(target.poll() is None, "enhanced frame workload exited before startup")
+    until(lambda: call("command_lists"), lambda page: any(
+        row["name"].lower() == "commandlistenhancedframeready" for row in page["items"]))
+    if call("hunting")["enabled"]:
+        require(not call("hotkey", action="toggle_hunting")["hunting"], "reset Hunting")
+    require(call("hotkey", action="toggle_hunting")["hunting"], "enable Hunting")
+    for capture_index in range(2):
+        if capture_index:
+            # F8 directory names have one-second resolution.
+            time.sleep(1.05)
+        call("capture", kind="RTV")
+        done = until(lambda: call("capture_status"), lambda r: r["state"] != "pending", 40)
+        require(done["state"] == "ready", done)
+        row = next(row for row in done["items"] if row["kind"] == "RTV" and row.get("file"))
+        data = base64.b64decode(call("capture_bytes", name=row["file"])["bytes_base64"])
+        require(data[:4] == b"DDS " and struct.unpack_from("<II", data, 12) == (64, 64), row)
+        require(row.get("enhanced_layout") == 2 and not row["state_known"], row)
+        pixels = 148 if data[84:88] == b"DX10" else 128
+        center = pixels + 4 * (32 * 64 + 32)
+        require(data[pixels:pixels+4] == bytes((0, 255, 255, 255)) and
+                data[center:center+4] == bytes((255, 0, 0, 255)), row)
+        frame = call("status")["present"]
+        until(lambda: call("status"), lambda r: r["present"] >= frame + 3)
+    time.sleep(1.05)
+    call("capture", kind="DSV")
+    done = until(lambda: call("capture_status"), lambda r: r["state"] != "pending", 40)
+    require(done["state"] == "ready", done)
+    depth = next(row for row in done["items"] if row["kind"] == "DSV")
+    require(depth.get("enhanced_layout") == 4 and not depth["state_known"] and depth["file"], depth)
+    data = base64.b64decode(call("capture_bytes", name=depth["file"])["bytes_base64"])
+    require(data[:4] == b"DDS " and struct.unpack_from("<II", data, 12) == (64, 64), depth)
+    start = 148 if data[84:88] == b"DX10" else 128
+    require(data[start:] == struct.pack("<f", 0.375) * (64 * 64), depth)
+    (work / "enhanced-frame-second-queue").touch()
+    until(lambda: (work / "enhanced-second-queue-submitted").exists(), bool)
+    time.sleep(1.05)
+    call("capture", kind="RTV")
+    done = until(lambda: call("capture_status"), lambda r: r["state"] != "pending", 40)
+    require(done["state"] == "ready", done)
+    skipped = next(row for row in done["items"] if row["kind"] == "RTV")
+    require(not skipped["file"] and not skipped["state_known"] and skipped["note"] == "unresolved_texture_layout", skipped)
+    print("Two enhanced color captures and one D32 capture kept the original pixels and layouts. A second queue produced a skipped binding.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", required=True, type=Path)
     parser.add_argument("--workload", required=True, type=Path)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--regex-cache-only", action="store_true")
+    modes.add_argument("--analysis-options-only", action="store_true")
     modes.add_argument("--submit-wake-only", action="store_true")
+    modes.add_argument("--enhanced-frame-rtv-only", action="store_true")
     modes.add_argument("--hunting-hud-only", action="store_true")
     parser.add_argument("--debug-layer", action="store_true")
     args = parser.parse_args()
@@ -806,7 +1849,7 @@ if __name__ == "__main__":
     client = Client()
     with TemporaryDirectory(prefix="mcp-live-", dir=root) as directory:
         work = Path(directory)
-        workload = work / args.workload.name
+        workload = work / ("analysis_options_workload.exe" if args.analysis_options_only else args.workload.name)
         shutil.copyfile(args.dll, work / "d3d12.dll")
         shutil.copyfile(args.workload, workload)
         if args.debug_layer:
@@ -823,7 +1866,12 @@ if __name__ == "__main__":
             "run = CommandListProbe\n[CommandListProbe]\n$probe = 7\n"
             "[Rendering]\noverride_directory=补丁 A/Shaders\ncache_shaders=1\n"
             "[ShaderRegexProbeTrigger]\nshader_model = ps_5_0\nCheckTextureOverride = ib\n", encoding="utf-8")
-        if args.hunting_hud_only:
+        if args.analysis_options_only:
+            (work / "analysis-options-bindings").touch()
+            (work / "d3dx.ini").write_text(
+                "[System]\nmcp_enabled=1\n[Hunting]\nhunting=2\n[Constants]\nglobal $analysis_ready=0\n"
+                "[CommandListAnalysisReady]\n$analysis_ready=1\n", encoding="ascii")
+        elif args.hunting_hud_only:
             (work / "hunting-hud-only-test").touch()
             (work / "submit-wake-test").touch()
             (work / "d3dx.ini").write_text(
@@ -832,18 +1880,28 @@ if __name__ == "__main__":
                 "[Rendering]\noverride_directory=HUD Fixes\n"
                 "[CommandListUnexpectedMod]\nhandling = skip\n[Present]\nrun = CommandListUnexpectedMod\n",
                 encoding="ascii")
+        elif args.enhanced_frame_rtv_only:
+            (work / "enhanced-frame-rtv").touch()
+            (work / "d3dx.ini").write_text(
+                "[System]\nmcp_enabled=1\n[Hunting]\nhunting=2\n[Constants]\nglobal $frame_ready=0\n"
+                "[CommandListEnhancedFrameReady]\n$frame_ready=1\n", encoding="ascii")
         elif args.submit_wake_only:
             (work / "submit-wake-test").touch()
             (work / "d3dx.ini").write_text("[System]\nmcp_enabled = 1\n", encoding="ascii")
-        else:
+        elif not args.analysis_options_only:
             client.tool("monitor_start", target_exe=workload.name, level="debug", stall_ms=2000)
         with (work / "workload.log").open("w+", encoding="utf-8") as log:
             target = subprocess.Popen([str(workload)], cwd=work, stdout=log, stderr=log,
                                       creationflags=subprocess.CREATE_NO_WINDOW)
             try:
-                if args.hunting_hud_only or args.submit_wake_only:
-                    if args.hunting_hud_only:
+                if (args.analysis_options_only or args.hunting_hud_only or args.submit_wake_only or
+                        args.enhanced_frame_rtv_only):
+                    if args.analysis_options_only:
+                        run_analysis_options(client, target, work)
+                    elif args.hunting_hud_only:
                         run_hunting_hud_only(client, target, work)
+                    elif args.enhanced_frame_rtv_only:
+                        run_enhanced_frame_rtv(client, target, work)
                     else:
                         run_submit_wake(client, target, work)
                     (work / "stop").touch()

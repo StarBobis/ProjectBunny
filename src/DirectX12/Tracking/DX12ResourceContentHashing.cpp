@@ -920,7 +920,7 @@ struct CachedTextureHash
 static std::unordered_map<ID3D12Resource*, CachedTextureHash> gTextureHashByResource;
 static std::unordered_map<ID3D12Resource*, size_t> gPendingGpuTextureWrites;
 static SRWLOCK gTextureHashLock = SRWLOCK_INIT;
-static std::atomic<UINT64> gTextureHashGeneration{1};
+static std::atomic<UINT64> gTextureMatchGeneration{1};
 
 // Keep previous pages available to merge partial writes, but hide both old
 // and intermediate values from draw/hash lookups until the last queued
@@ -942,7 +942,7 @@ void DX12SetReadbackPending(ID3D12Resource *resource, bool texture, bool begin)
 	}
 	if (visibilityChanged) {
 		if (texture) {
-			gTextureHashGeneration.fetch_add(1, std::memory_order_release);
+			gTextureMatchGeneration.fetch_add(1, std::memory_order_release);
 		} else {
 			const UINT64 generation = gBufferContentGeneration.fetch_add(1, std::memory_order_release) + 1;
 			auto it = gBufferContentByResource.find(resource);
@@ -963,7 +963,7 @@ bool DX12CacheTextureHash(
 	entry.hash = hash;
 	if (desc)
 		entry.desc = *desc;
-	entry.generation = gTextureHashGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+	entry.generation = gTextureMatchGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
 
 	AcquireSRWLockExclusive(&gTextureHashLock);
 	gTextureHashByResource[resource] = entry;
@@ -1007,9 +1007,23 @@ bool DX12TryGetTextureHash(ID3D12Resource *resource, uint32_t *hash)
 	return *hash != 0;
 }
 
-UINT64 DX12GetTextureHashGeneration()
+static std::atomic<UINT64> gTextureMatchResolution{0};
+
+UINT64 DX12GetTextureMatchResolution()
 {
-	return gTextureHashGeneration.load(std::memory_order_acquire);
+	return gTextureMatchResolution.load(std::memory_order_acquire);
+}
+
+void DX12SetTextureMatchResolution(UINT width, UINT height)
+{
+	const UINT64 dimensions = (UINT64(width) << 32) | height;
+	if (gTextureMatchResolution.exchange(dimensions, std::memory_order_acq_rel) != dimensions)
+		gTextureMatchGeneration.fetch_add(1, std::memory_order_release);
+}
+
+UINT64 DX12GetTextureMatchGeneration()
+{
+	return gTextureMatchGeneration.load(std::memory_order_acquire);
 }
 
 void DX12InvalidateTextureHash(ID3D12Resource *resource)
@@ -1027,7 +1041,7 @@ void DX12InvalidateTextureHash(ID3D12Resource *resource)
 	ReleaseSRWLockExclusive(&gTextureHashLock);
 	if (!erasedHash)
 		return;
-	gTextureHashGeneration.fetch_add(1, std::memory_order_relaxed);
+	gTextureMatchGeneration.fetch_add(1, std::memory_order_relaxed);
 	// TIMING-build scene-switch diagnostic: resource released with a live hash
 	// (the scene teardown half of the hash lifecycle; pair with stage=store).
 	DX12_LOG("DX12TextureHashCache",

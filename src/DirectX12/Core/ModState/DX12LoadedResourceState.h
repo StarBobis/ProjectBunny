@@ -10,9 +10,12 @@
 // Include Core/DX12ModState.h (or its umbrella Core/DX12Core.h) from existing
 // code.
 #include "../DX12CommandFlow.h"
+#include "ModRuntime/DX12CapturedTexture.h"
+#include "DX12TextureView.h"
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -29,6 +32,7 @@ public:
 	ID3D12DescriptorHeap *drawSrvHeap = nullptr;
 	std::map<UINT64, ID3D12DescriptorHeap*> drawSrvCompatibleHeaps;
 	std::map<UINT64, D3D12_CPU_DESCRIPTOR_HANDLE> drawSrvCompatibleCpus;
+	std::map<UINT64, std::shared_ptr<const DX12TextureView>> staticViews;
 	bool failed = false;
 	UINT64 byteWidth = 0;
 	UINT stride = 0;
@@ -47,10 +51,13 @@ public:
 	UINT64 srvByteWidth = 0;
 	UINT srvStride = 0;
 	DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
+	D3D12_SRV_DIMENSION drawSrvDimension = D3D12_SRV_DIMENSION_UNKNOWN;
 	DXGI_FORMAT drawSrvFormat = DXGI_FORMAT_UNKNOWN;
 	UINT drawSrvWidth = 0;
 	UINT drawSrvHeight = 0;
 	UINT drawSrvMipLevels = 0;
+	DX12CapturedTextureRange capturedTexture;
+	std::shared_ptr<const DX12TextureView> primaryTextureView;
 	D3D12_RESOURCE_STATES uavState = D3D12_RESOURCE_STATE_COPY_DEST;
 	std::wstring name;
 	std::wstring path;

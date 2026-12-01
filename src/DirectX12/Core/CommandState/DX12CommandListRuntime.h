@@ -124,7 +124,7 @@ public:
 	static bool Unregister(ID3D12GraphicsCommandList *commandList);
 	static void Reset(DX12SimulateContext *state, ID3D12PipelineState *initialState);
 	static void Reset(ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *initialState);
-	static void ObserveVertexBufferBarriers(
+	static void ObserveComputeResourceBarriers(
 		DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers);
 	static DX12CompiledDispatchDecision BuildDispatchDecision(
 		ID3D12PipelineState *pipelineState,
@@ -140,10 +140,6 @@ public:
 	static const DX12CompiledDrawDecision *EnsureDrawDecision(
 		DX12SimulateContext *state,
 		bool hasShaderOverrides);
-	static void CompileDispatchDecision(
-		DX12SimulateContext *state,
-		bool hasShaderOverrides,
-		bool needsPreSkinProbe);
 	static void CompileDrawDecision(
 		DX12SimulateContext *state,
 		bool hasShaderOverrides);

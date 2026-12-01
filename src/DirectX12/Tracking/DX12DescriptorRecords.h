@@ -2,6 +2,7 @@
 // Split from DX12Tracking.h; keep declarations in the layer that owns them.
 #pragma once
 
+#include "Core/ModState/DX12TextureView.h"
 #include "DX12DescriptorHeapShard.h"
 #include "DX12CpuDescriptorPages.h"
 
@@ -15,6 +16,7 @@ struct RootSignatureRecord
 	UINT flags = 0;
 	bool parsed = false;
 	std::vector<DX12RootParameterSummary> parameters;
+	std::shared_ptr<const std::vector<D3D12_STATIC_SAMPLER_DESC1>> staticSamplers;
 };
 
 class DX12DescriptorViewPayload
@@ -27,7 +29,7 @@ public:
 		D3D12_UNORDERED_ACCESS_VIEW_DESC uav;
 		D3D12_RENDER_TARGET_VIEW_DESC rtv;
 		D3D12_DEPTH_STENCIL_VIEW_DESC dsv;
-		D3D12_SAMPLER_DESC sampler;
+		D3D12_SAMPLER_DESC2 sampler;
 	};
 
 	DX12DescriptorViewPayload()
@@ -55,7 +57,8 @@ struct DescriptorRecord : public DX12DescriptorViewPayload
 	UINT64 valueId = 0;
 	// Physical descriptor bytes may have been replaced while this record keeps
 	// the game's original logical resource for matching and diagnostics.
-	UINT64 staticReplacementGeneration = 0;
+	std::shared_ptr<const DX12TextureView> staticReplacement;
+	UINT64 viewResourceGeneration = 0;
 	// Draw-time hunt/override content hash, computed once at write time
 	// (Create*View) and reused by the draw prefilter. 0 = not cached (the
 	// draw path then recomputes, so a missed cache is always safe).
@@ -64,6 +67,7 @@ struct DescriptorRecord : public DX12DescriptorViewPayload
 	ID3D12Resource *resource = nullptr;
 	bool ownsResource = false;
 	ID3D12Resource *counterResource = nullptr;
+	UINT64 counterResourceGeneration = 0;
 	bool ownsCounterResource = false;
 	D3D12_RESOURCE_DESC resourceDesc = {};
 	bool hasResourceDesc = false;
@@ -112,7 +116,7 @@ public:
 		// tens of thousands of descriptor writes per frame, so avoid feeding
 		// their duplicated fields through the Debug /Od byte-at-a-time path.
 		if (record.kindId == DescriptorKind::CBV_ID && record.hasDesc)
-			return HashConstantBufferView(record.cbv);
+			return HashConstantBufferView(record.cbv, record.viewResourceGeneration);
 		UINT64 hash = 14695981039346656037ull;
 		Append(&hash, &record.kindId, sizeof(record.kindId));
 		Append(&hash, &record.resource, sizeof(record.resource));
@@ -123,10 +127,16 @@ public:
 		Append(&hash, &record.hasDesc, sizeof(record.hasDesc));
 		if (record.kindId == DescriptorKind::CBV_ID)
 			Append(&hash, &record.cbv, sizeof(record.cbv));
-		else if (record.kindId == DescriptorKind::SRV_ID)
+		else if (record.kindId == DescriptorKind::SRV_ID) {
 			Append(&hash, &record.srv, sizeof(record.srv));
-		else if (record.kindId == DescriptorKind::UAV_ID)
+			Append(&hash, &record.viewResourceGeneration, sizeof(record.viewResourceGeneration));
+		}
+		else if (record.kindId == DescriptorKind::UAV_ID) {
 			Append(&hash, &record.uav, sizeof(record.uav));
+			Append(&hash, &record.viewResourceGeneration, sizeof(record.viewResourceGeneration));
+			if (record.counterResource)
+				Append(&hash, &record.counterResourceGeneration, sizeof(record.counterResourceGeneration));
+		}
 		else if (record.kindId == DescriptorKind::RTV_ID)
 			Append(&hash, &record.rtv, sizeof(record.rtv));
 		else if (record.kindId == DescriptorKind::DSV_ID)
@@ -145,7 +155,7 @@ public:
 	}
 
 	static UINT64 HashConstantBufferView(
-		const D3D12_CONSTANT_BUFFER_VIEW_DESC &desc)
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC &desc, UINT64 identity = 0)
 	{
 		constexpr UINT alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 		constexpr UINT entries = 1 + D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16 / alignment;
@@ -163,7 +173,7 @@ public:
 			desc.BufferLocation ^ 0x4342565f49445f31ull);
 		const UINT64 size = sizeIndex < sizes.size() && desc.SizeInBytes % alignment == 0
 			? sizes[sizeIndex] : Mix(static_cast<UINT64>(desc.SizeInBytes) ^ salt);
-		return Finish(location ^ size);
+		return Finish(location ^ size ^ (identity ? Mix(identity) : 0));
 	}
 };
 

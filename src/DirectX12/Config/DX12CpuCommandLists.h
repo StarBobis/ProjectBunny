@@ -8,11 +8,16 @@ namespace Bunny {
 // Standalone scalar lists share local variables across pre and post. Each
 // root callback starts a fresh abort chain. Compiling only reachable sections
 // keeps unrelated draw-time lists out of these CPU paths.
-struct CpuCommandList {
+struct PhasedCommandList {
 	std::vector<CommandListAction> pre, post;
+};
+
+struct CommandListExecution {
 	MigotoCommandVmUtils::State vm;
 	bool running = false;
 };
+
+struct CpuCommandList : PhasedCommandList, CommandListExecution {};
 
 using CpuCommandLists = std::unordered_map<std::wstring, CpuCommandList>;
 
@@ -42,20 +47,20 @@ inline void PruneEmptyCpuBranches(std::vector<CommandListAction> &actions)
 
 inline bool IsCpuCustomShader(const std::wstring &name)
 {
-	return MigotoIniCommandListUtils::StartsWithI(name, L"CustomShader") ||
-		MigotoIniCommandListUtils::StartsWithI(name, L"BuiltInCustomShader");
+	return IsCustomShaderName(name);
 }
 
-inline CpuCommandLists CompileCpuCommandLists(const IniDocument &ini, std::vector<std::wstring> queue,
-	bool runCustomShaders = false)
+template<class Lists, class AcceptSection, class AcceptAction>
+Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring> queue,
+	bool runCustomShaders, const AcceptSection &acceptSection, const AcceptAction &acceptAction)
 {
 	using Kind = CommandListActionKind;
-	CpuCommandLists lists;
+	Lists lists;
 	while (!queue.empty()) {
 		const auto name = IniDocumentText::ToLower(queue.back());
 		queue.pop_back();
 		const auto *section = name.empty() ? nullptr : ini.FindSection(name.c_str());
-		if (!section || !MigotoCommandListParserText::IsExplicitCommandListSection(name))
+		if (!section || !acceptSection(name))
 			continue;
 		auto [it, inserted] = lists.try_emplace(name);
 		if (!inserted)
@@ -75,7 +80,9 @@ inline CpuCommandLists CompileCpuCommandLists(const IniDocument &ini, std::vecto
 			if (entry.hasEquals && IniDocumentText::ToLower(entry.key) == L"handling" &&
 				IniDocumentText::ToLower(IniDocumentText::Trim(entry.value)) == L"abort")
 				action.kind = Kind::HandlingAbort;
-			else if (!MigotoCommandListParser::ParseSectionAction(entry, action))
+			else if (!MigotoCommandListParser::ParseSectionAction(entry, action, section->name))
+				continue;
+			if (!acceptAction(action))
 				continue;
 			// DX11 parses static global declarations before it splits commands into phases.
 			if (explicitPhase && action.kind == Kind::VariableAssignment &&
@@ -96,8 +103,17 @@ inline CpuCommandLists CompileCpuCommandLists(const IniDocument &ini, std::vecto
 		}
 		PruneEmptyCpuBranches(body.pre);
 		PruneEmptyCpuBranches(body.post);
-		body.vm.PushLocalScope(); // Locals belong to the named list across its two callbacks.
 	}
+	return lists;
+}
+
+inline CpuCommandLists CompileCpuCommandLists(const IniDocument &ini, std::vector<std::wstring> queue,
+	bool runCustomShaders = false)
+{
+	auto lists = CompilePhasedCommandLists<CpuCommandLists>(ini, std::move(queue), runCustomShaders,
+		MigotoCommandListParserText::IsExplicitCommandListSection, [](const CommandListAction &) { return true; });
+	for (auto &[name, body] : lists)
+		body.vm.PushLocalScope();
 	return lists;
 }
 
@@ -105,15 +121,15 @@ class CpuListCallScope {
 public:
 	CpuListCallScope(const CpuListCallScope &) = delete;
 	CpuListCallScope &operator=(const CpuListCallScope &) = delete;
-	explicit CpuListCallScope(CpuCommandList &body) : body(body) { body.running = true; }
+	explicit CpuListCallScope(CommandListExecution &body) : body(body) { body.running = true; }
 	~CpuListCallScope() { body.running = false; }
 private:
-	CpuCommandList &body;
+	CommandListExecution &body;
 };
 
 struct RunNamedCpuChild {
 	template<class Run>
-	bool operator()(const CommandListAction &action, bool post, Run run) const
+	bool operator()(const CommandListAction &action, bool post, Run run, MigotoCommandVmUtils::State &) const
 	{
 		bool completed = true;
 		migoto::RunExplicitCommandListPhases(action.key != L"run", post, [&] {
@@ -124,18 +140,20 @@ struct RunNamedCpuChild {
 	}
 };
 
-template<class Allow, class Apply, class Invoke = RunNamedCpuChild>
-bool RunCpuCommandPhase(CpuCommandLists &lists, const std::wstring &name, bool post,
-	const Allow &allow, const Apply &apply, unsigned depth = 0, const Invoke &invoke = {})
+template<class Lists, class ExecutionFor, class Allow, class Apply, class Invoke>
+bool RunPhasedCommandList(Lists &lists, const std::wstring &name, bool post, const ExecutionFor &executionFor,
+	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke)
 {
 	if (depth > 16 || !allow(name))
 		return true;
 	const auto it = lists.find(IniDocumentText::ToLower(name));
-	if (it == lists.end() || it->second.running)
+	if (it == lists.end())
 		return true;
-	auto &body = it->second;
-	const auto &actions = post ? body.post : body.pre;
+	const auto &actions = post ? it->second.post : it->second.pre;
 	if (actions.empty())
+		return true;
+	auto &body = executionFor(it->second);
+	if (body.running)
 		return true;
 	CpuListCallScope executing(body);
 	body.vm.branches.clear();
@@ -150,15 +168,24 @@ bool RunCpuCommandPhase(CpuCommandLists &lists, const std::wstring &name, bool p
 			return false;
 		if (action.kind == CommandListActionKind::Run) {
 			const auto run = [&](bool childPost) {
-				return RunCpuCommandPhase(lists, action.commandList, childPost, allow, apply, depth + 1, invoke);
+				return RunPhasedCommandList(lists, action.commandList, childPost, executionFor, allow, apply, depth + 1, invoke);
 			};
-			if (!invoke(action, post, run))
+			if (!invoke(action, post, run, body.vm))
 				return false;
 		} else {
 			apply(body.vm, action);
 		}
 	}
 	return true;
+}
+
+template<class Allow, class Apply, class Invoke = RunNamedCpuChild>
+bool RunCpuCommandPhase(CpuCommandLists &lists, const std::wstring &name, bool post,
+	const Allow &allow, const Apply &apply, unsigned depth = 0, const Invoke &invoke = {})
+{
+	return RunPhasedCommandList(lists, name, post, [](CpuCommandList &list) -> CommandListExecution & {
+		return list;
+	}, allow, apply, depth, invoke);
 }
 
 } // namespace Bunny

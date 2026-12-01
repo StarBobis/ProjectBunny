@@ -104,6 +104,8 @@ public:
 	bool enabled = false; // "blend = disable" or no blend key
 };
 
+struct PhasedCommandList;
+
 class DX12CustomShaderElementSpec
 {
 public:
@@ -111,6 +113,7 @@ public:
 	std::wstring originalSection;
 	std::wstring sourceDir;       // ini directory the section was loaded from
 	std::wstring iniNamespace;
+	std::shared_ptr<const PhasedCommandList> deferredPresetBody;
 
 	// Optional per-stage shader files (vs =/ps =/... lines as written).
 	std::wstring stageFiles[6];   // order: vs, hs, ds, gs, ps, cs
@@ -150,11 +153,12 @@ public:
 	bool hasOutputAssignment = false;
 
 	bool hasDrawCommand = false;   // body records Draw/DrawIndexed/...
+	bool replaysCaller = false;
 	bool hasControlFlow = false;   // body branches on VM state
 
-	bool IsComputeOnly() const
+	bool IsComputeOnly(bool callerIsDispatch = false) const
 	{
-		if (!hasStage[5] || !_wcsicmp(stageFiles[5].c_str(), L"null") || hasDrawCommand)
+		if (!hasStage[5] || !_wcsicmp(stageFiles[5].c_str(), L"null") || hasDrawCommand || (replaysCaller && !callerIsDispatch))
 			return false;
 		for (size_t stage = 0; stage < 5; ++stage)
 			if (hasStage[stage] && _wcsicmp(stageFiles[stage].c_str(), L"null"))
@@ -203,10 +207,14 @@ public:
 			case CommandListActionKind::DrawIndexed:
 			case CommandListActionKind::DrawAuto:
 			case CommandListActionKind::DrawIndexedAuto:
+			case CommandListActionKind::DrawInstancedIndirect:
+			case CommandListActionKind::DrawIndexedInstancedIndirect:
 			case CommandListActionKind::DrawIndexedInstancedAuto:
-			case CommandListActionKind::DrawFromCaller:
 			case CommandListActionKind::DrawIndexedFromCaller:
 				out->hasDrawCommand = true;
+				break;
+			case CommandListActionKind::DrawFromCaller:
+				out->replaysCaller = true;
 				break;
 			case CommandListActionKind::Dispatch:
 				break;

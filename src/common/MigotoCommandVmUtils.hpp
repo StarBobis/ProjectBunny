@@ -27,6 +27,7 @@
 #include "IniLogicalPlan.h"
 #include "IniIncludeCondition.h"
 #include "IniGraphicsConstants.h"
+#include "ResourcePropertyResult.h"
 #include "IniExpressionOperands.h"
 #include "IniUnaryMath.h"
 #include "ExpressionFunctions.h"
@@ -100,7 +101,10 @@ public:
 	inline static std::atomic<FrameTiming> frameTiming{FrameTiming{0, 0, 0, 0}};
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
+	enum class SrvStage : unsigned { Pixel = 1, Compute = 2 };
+	using BoundSrvFormatReader = float (*)(const void *, SrvStage, unsigned);
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
+	using ResourcePropertyReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceProperty);
 
 	class ExpressionContext
 	{
@@ -114,9 +118,13 @@ public:
 		std::optional<unsigned> huntingMode;
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
+		ResourcePropertyReader resourceProperty = nullptr;
+		BoundSrvFormatReader boundSrvFormat = nullptr;
+		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
+		bool (*drawHasOverride)(void *) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
-		void *pixelSrvContext = nullptr;
+		void *drawContext = nullptr;
 		const float *localIniParams = nullptr;
 		unsigned localIniParamSlots = 0;
 		bool computeDispatchSucceeded = false;
@@ -131,44 +139,62 @@ public:
 		ExpressionContext context;
 		bool ok = true;
 		bool usesWindowSnapshot = false;
+		unsigned boundSrvStages = 0;
 		Mode mode;
 		std::optional<FrameTiming> timingSample;
 	private:
 		migoto::logical::PlanBuilder *analysis = nullptr;
-		const migoto::logical::Plan *logicalPlan = nullptr;
+		std::shared_ptr<const migoto::logical::Plan> plan;
+		struct OperandReplay {
+			const migoto::logical::EagerGroup &group;
+			std::vector<float> values;
+			size_t next = 0;
+		};
+		OperandReplay *replay = nullptr;
 		bool maySkip = false;
-		std::unique_ptr<migoto::logical::Plan> longPlan;
 		struct CachedPlan {
 			std::wstring source;
-			migoto::logical::Plan plan;
+			std::shared_ptr<const migoto::logical::Plan> plan;
 		};
 
-		static void BuildPlan(const std::wstring &source, migoto::logical::Plan &plan)
+		static bool HasRandomCall(std::wstring_view source)
 		{
-			plan.chains.clear();
-			migoto::logical::PlanBuilder builder(plan);
+			for (auto pos = source.find(L'('); pos != source.npos; pos = source.find(L'(', pos + 1)) {
+				auto end = pos;
+				while (end && (source[end - 1] == L' ' || source[end - 1] == L'\t'))
+					--end;
+				if (end >= 6 && (source[end - 1] == L'm' || source[end - 1] == L'M') &&
+					_wcsnicmp(source.data() + end - 6, L"random", 6) == 0 &&
+					(end == 6 || !IsIdentifierChar(source[end - 7])))
+					return true;
+			}
+			return false;
+		}
+
+		static std::shared_ptr<const migoto::logical::Plan> BuildPlan(const std::wstring &source)
+		{
+			auto result = std::make_shared<migoto::logical::Plan>();
+			migoto::logical::PlanBuilder builder(*result, HasRandomCall(source));
 			ExpressionParser syntax(source, {}, Mode::Validate);
 			syntax.analysis = &builder;
 			syntax.Parse();
-			plan.valid = syntax.ok;
-			std::sort(plan.chains.begin(), plan.chains.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+			result->valid = syntax.ok;
+			std::sort(result->chains.begin(), result->chains.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+			std::sort(result->eagerGroups.begin(), result->eagerGroups.end(), [](const auto &a, const auto &b) { return a.start < b.start; });
+			return result;
 		}
 
-		const migoto::logical::Plan &GetPlan()
+		std::shared_ptr<const migoto::logical::Plan> GetPlan()
 		{
 			// Plans depend only on text. They retain offsets, never variable addresses
-			// or draw state. Long expressions are owned by this parser invocation.
-			if (text->size() > 4096) {
-				longPlan = std::make_unique<migoto::logical::Plan>();
-				BuildPlan(*text, *longPlan);
-				return *longPlan;
-			}
+			// or draw state. A resource getter may re-enter the VM and evict this
+			// cache entry; the evaluating parser retains its own reference.
+			if (text->size() > 4096)
+				return BuildPlan(*text);
 			static thread_local std::array<CachedPlan, 16> cache;
 			auto &entry = cache[std::hash<std::wstring_view>{}(*text) % cache.size()];
-			if (entry.source != *text) {
-				BuildPlan(*text, entry.plan);
-				entry.source = *text;
-			}
+			if (entry.source != *text)
+				entry = {*text, BuildPlan(*text)};
 			return entry.plan;
 		}
 
@@ -177,8 +203,8 @@ public:
 		{
 			SkipSpaces();
 			const size_t start = pos;
-			if (logicalPlan) {
-				const auto *chain = logicalPlan->Find(start, IsAnd);
+			if (plan) {
+				const auto *chain = plan->Find(start, IsAnd);
 				if (!chain)
 					return (this->*ReadOperand)();
 				const size_t prefix = maySkip ? chain->safePrefix : 0;
@@ -237,17 +263,47 @@ public:
 
 		static bool ValidSyntax(const std::wstring &value) { return ValidSyntax(value, {}); }
 
+		static unsigned BoundSrvFormatStages(const std::wstring &value)
+		{
+			if (value.find(L"->") == value.npos)
+				return 0;
+			ExpressionParser parser(value, {}, Mode::Validate);
+			parser.Parse();
+			return parser.ok ? parser.boundSrvStages : 0;
+		}
+
 		float Parse()
 		{
-			logicalPlan = nullptr;
-			if (mode != Mode::Validate && (text->find(L"&&") != text->npos || text->find(L"||") != text->npos)) {
-				logicalPlan = &GetPlan();
-				if (!logicalPlan->valid) {
+			if (mode != Mode::Validate && (text->find(L"&&") != text->npos || text->find(L"||") != text->npos ||
+				HasRandomCall(*text) || text->find(L"->") != text->npos)) {
+				plan = GetPlan();
+				if (!plan->valid) {
 					ok = false;
 					return 0;
 				}
-				const auto allow = context.initializing ? context.initializing->shortcuts : runtimeShortcuts.load(std::memory_order_acquire);
-				maySkip = context.iniEvaluation == IniEvaluation::Runtime && !context.requireDeclaredVariables && allow && allow();
+				// A cached plan contains only spellings. Resolve declarations in this
+				// namespace and generation before any operand can sample or load a file.
+				for (const auto &name : plan->namedResources) {
+					if (context.iniEvaluation != IniEvaluation::Runtime || !context.resourceDeclared ||
+						!context.resourceDeclared(name, context.iniNamespace)) {
+						ok = false;
+						return 0;
+					}
+				}
+				// Strict declarations must bind all variables before a random call
+				// can consume a sample. Values are still read in operand order.
+				if (context.requireDeclaredVariables && context.iniEvaluation == IniEvaluation::Runtime) {
+					for (const auto &name : plan->variables) {
+						if (!FindLocal(context, name) && !ValidUnscopedIdentifier(name)) {
+							ok = false;
+							return 0;
+						}
+					}
+				}
+				if (!plan->chains.empty()) {
+					const auto allow = context.initializing ? context.initializing->shortcuts : runtimeShortcuts.load(std::memory_order_acquire);
+					maySkip = context.iniEvaluation == IniEvaluation::Runtime && !context.requireDeclaredVariables && allow && allow();
+				}
 				mode = Mode::Validated;
 			}
 			float value = ParseOr();
@@ -268,6 +324,41 @@ public:
 		}
 
 		float ParseBitwiseOr()
+		{
+			// Between logical operators every binary subtree is eager. Visiting
+			// each right child first visits its primary operands in reverse text
+			// order, regardless of precedence. Parentheses and function arguments
+			// enter the grammar recursively and retain their own logical policy.
+			if (analysis && analysis->collectEager) {
+				migoto::logical::EagerGroup group{pos};
+				auto *outer = analysis->operands;
+				analysis->operands = &group.operands;
+				const float value = ParseBitwiseOrForward();
+				analysis->operands = outer;
+				if (group.operands.size() > 1)
+					analysis->plan.eagerGroups.push_back(std::move(group));
+				return value;
+			}
+			if (plan && !plan->eagerGroups.empty()) {
+				if (const auto *group = plan->FindEager(pos)) {
+					OperandReplay operands{*group, std::vector<float>(group->operands.size())};
+					for (size_t i = operands.values.size(); i > 0; --i) {
+						pos = group->operands[i - 1].start;
+						operands.values[i - 1] = ParsePrimaryValue();
+					}
+					// Apply the normal grammar to the captured values. Reads and
+					// random samples occur exactly once, including nested calls.
+					pos = group->start;
+					replay = &operands;
+					const float value = ParseBitwiseOrForward();
+					replay = nullptr;
+					return value;
+				}
+			}
+			return ParseBitwiseOrForward();
+		}
+
+		float ParseBitwiseOrForward()
 		{
 			float lhs = ParseBitwiseXor();
 			while (MatchSingleBitOperator(L'|'))
@@ -417,6 +508,33 @@ public:
 
 		float ParsePrimary()
 		{
+			if (replay) {
+				const size_t index = replay->next++;
+				pos = replay->group.operands[index].end;
+				return replay->values[index];
+			}
+			if (analysis && analysis->operands) {
+				const auto start = pos;
+				const float value = ParsePrimaryValue();
+				analysis->operands->push_back({start, pos});
+				return value;
+			}
+			return ParsePrimaryValue();
+		}
+
+		static std::optional<migoto::ResourceProperty> ParseResourceProperty(std::wstring_view member)
+		{
+			using Property = migoto::ResourceProperty;
+			if (member == L"width") return Property::Width;
+			if (member == L"height") return Property::Height;
+			if (member == L"array") return Property::ArraySize;
+			if (member == L"mips") return Property::MipLevels;
+			if (member == L"format") return Property::Format;
+			return {};
+		}
+
+		float ParsePrimaryValue()
+		{
 			SkipSpaces();
 			if (Match(L"(")) {
 				float value = ParseOr();
@@ -429,13 +547,56 @@ public:
 			if (pos < text->size() && IsIdentifierStart((*text)[pos])) {
 				const std::wstring name = ParseIdentifier();
 				if (!Match(L"(")) {
-					if (pos < text->size() && (*text)[pos] == L'-' && Match(L"->size")) {
+					if (pos < text->size() && (*text)[pos] == L'-' && Match(L"->")) {
 						if (context.iniEvaluation != IniEvaluation::Runtime || name.front() == L'$') {
 							ok = false;
 							return 0.f;
 						}
-						return mode == Mode::Validate || !context.resourceSize ? 0.f :
-							static_cast<float>(context.resourceSize(context.resourceContext, name, context.iniNamespace));
+						const size_t memberStart = pos;
+						while (pos < text->size() && IsIdentifierChar((*text)[pos]))
+							++pos;
+						const auto member = MigotoIniCommandListUtils::ToLower(text->substr(memberStart, pos - memberStart));
+						if (name.size() > 4 && name[2] == L'-') {
+							uint32_t slot;
+							if (member != L"format" || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 4, &slot) || slot >= 128) {
+								ok = false;
+								return 0;
+							}
+							const auto stage = towlower(name[0]) == L'p' ? SrvStage::Pixel : SrvStage::Compute;
+							if (mode == Mode::Validate) {
+								boundSrvStages |= static_cast<unsigned>(stage);
+								return 0;
+							}
+							return context.boundSrvFormat ? context.boundSrvFormat(context.resourceContext, stage, slot)
+								: ResourcePropertyResult::RESOURCE_NOT_FOUND;
+						}
+						if (member == L"size")
+							return mode == Mode::Validate || !context.resourceSize ? 0.f :
+								static_cast<float>(context.resourceSize(context.resourceContext, name, context.iniNamespace));
+						const auto property = ParseResourceProperty(member);
+						if (!property ||
+							(!MigotoIniCommandListUtils::StartsWithI(name, L"Resource") && _wcsicmp(name.c_str(), L"null"))) {
+							ok = false;
+							return 0.f;
+						}
+						if (mode == Mode::Validate) {
+							if (analysis && _wcsicmp(name.c_str(), L"null")) {
+								auto &names = analysis->plan.namedResources;
+								const auto key = MigotoIniCommandListUtils::ToLower(name);
+								if (std::find(names.begin(), names.end(), key) == names.end())
+									names.push_back(key);
+							}
+							return 0.f;
+						}
+						if (!_wcsicmp(name.c_str(), L"null"))
+							return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+						if (ok && context.resourceProperty) {
+							const auto value = context.resourceProperty(context.resourceContext, name, context.iniNamespace, *property);
+							if (value)
+								return *value;
+						}
+						ok = false;
+						return 0.f;
 					}
 					float constant;
 					switch (migoto::ReadGraphicsConstant(name, constant)) {
@@ -470,7 +631,7 @@ public:
 					if (!ok || mode == Mode::Validate || !context.pixelSrvProperty ||
 						!(slot >= 0 && slot < 4294967296.0f) || std::floor(slot) != slot)
 						return *property == PixelSrvProperty::ColorTargetCount ? -1.0f : 0.0f;
-					const auto value = context.pixelSrvProperty(context.pixelSrvContext, static_cast<unsigned>(slot), *property);
+					const auto value = context.pixelSrvProperty(context.drawContext, static_cast<unsigned>(slot), *property);
 					if (*property == PixelSrvProperty::ColorTargetCount && value == (std::numeric_limits<unsigned>::max)())
 						return -1.0f;
 					return static_cast<float>(value);
@@ -496,15 +657,6 @@ public:
 					return 0.0f;
 				}
 
-				// A malformed expression must not advance the shared random stream.
-				// Validate the entire expression once, before its first sample.
-				if (mode == Mode::Evaluate) {
-					if (!ValidSyntax(*text)) {
-						ok = false;
-						return 0.0f;
-					}
-					mode = Mode::Validated;
-				}
 				return RandomExpressionValue(argument);
 			}
 			ok = false;
@@ -602,6 +754,28 @@ public:
 			}
 			while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 				++pos;
+			// Consume the stage separator only for an actual register member, so subtraction still parses normally.
+			if (pos == start + 2 && pos + 2 < text->size() && (*text)[pos] == L'-' && towlower((*text)[pos + 1]) == L't' &&
+				(!_wcsnicmp(text->data() + start, L"ps", 2) || !_wcsnicmp(text->data() + start, L"cs", 2))) {
+				size_t end = pos + 2;
+				while (end < text->size() && (*text)[end] >= L'0' && (*text)[end] <= L'9')
+					++end;
+				if (end > pos + 2 && text->compare(end, 2, L"->") == 0)
+					pos = end;
+			}
+			// DX11 permits UTF and hyphens in resource section names. Consume
+			// an extended spelling only when it is followed by member access.
+			if (pos < text->size() && pos - start >= 8 && _wcsnicmp(text->data() + start, L"resource", 8) == 0) {
+				for (size_t end = pos; end < text->size(); ++end) {
+					const wchar_t c = (*text)[end];
+					if (c == L'-' && end + 1 < text->size() && (*text)[end + 1] == L'>') {
+						pos = end;
+						break;
+					}
+					if (iswspace(c) || wcschr(L"[]()+*/%=<>!&|^~$@#", c))
+						break;
+				}
+			}
 			return text->substr(start, pos - start);
 		}
 
@@ -652,9 +826,11 @@ public:
 		}
 	};
 
-	static bool ValidKeyCondition(const std::wstring &text, std::wstring_view iniNamespace, bool &usesWindowSnapshot)
+	static bool ValidKeyCondition(const std::wstring &text, std::wstring_view iniNamespace, bool &usesWindowSnapshot,
+		GlobalVariables *declarations = nullptr)
 	{
 		ExpressionContext context;
+		context.initializing = declarations;
 		context.iniNamespace = iniNamespace;
 		context.iniEvaluation = IniEvaluation::KeyCondition;
 		ExpressionParser syntax(text, context, ExpressionParser::Mode::Validate);
@@ -693,12 +869,12 @@ public:
 	}
 
 	static std::optional<int> ReadStaticIniInteger(const std::wstring &text, std::wstring_view iniNamespace = {},
-		std::optional<unsigned> huntingMode = {})
+		std::optional<unsigned> huntingMode = {}, GlobalVariables *declarations = nullptr)
 	{
 		int value;
 		if (migoto::ReadIniIntegerLiteral(text.c_str(), value))
 			return value;
-		if (const auto expression = ReadStaticIniExpression(text, iniNamespace, huntingMode)) {
+		if (const auto expression = ReadStaticIniExpression(text, iniNamespace, huntingMode, declarations)) {
 			migoto::ConvertExpressionToInt(*expression, value);
 			return value;
 		}
@@ -759,9 +935,13 @@ public:
 		GlobalVariables *initializing = nullptr;
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
+		ResourcePropertyReader resourceProperty = nullptr;
+		BoundSrvFormatReader boundSrvFormat = nullptr;
+		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
+		bool (*drawHasOverride)(void *) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
-		void *pixelSrvContext = nullptr;
+		void *drawContext = nullptr;
 		float *localIniParams = nullptr;
 		unsigned localIniParamSlots = 0;
 		bool computeDispatchSucceeded = false;
@@ -794,9 +974,13 @@ public:
 			context.huntingMode = huntingMode;
 			context.resourceContext = resourceContext;
 			context.resourceSize = resourceSize;
+			context.resourceProperty = resourceProperty;
+			context.boundSrvFormat = boundSrvFormat;
+			context.resourceDeclared = resourceDeclared;
 			context.shaderFilter = shaderFilter;
+			context.drawHasOverride = drawHasOverride;
 			context.pixelSrvProperty = pixelSrvProperty;
-			context.pixelSrvContext = pixelSrvContext;
+			context.drawContext = drawContext;
 			context.localIniParams = localIniParams;
 			context.localIniParamSlots = localIniParamSlots;
 			context.computeDispatchSucceeded = computeDispatchSucceeded;
@@ -1052,6 +1236,10 @@ public:
 				return context.shaderFilter ? context.shaderFilter(context.resourceContext, stage) : 0.0f;
 			static constexpr DrawCallParameters noCall{};
 			const auto &call = context.call ? *context.call : noCall;
+			if (normalized == L"draw_has_override")
+				return !context.drawHasOverride || call.type == DrawCall::Invalid ||
+					call.type == DrawCall::Dispatch || call.type == DrawCall::DispatchIndirect ||
+					context.drawHasOverride(context.drawContext);
 			if (normalized == L"draw_type") return static_cast<float>(call.type);
 			if (normalized == L"compute_dispatch_succeeded") return context.computeDispatchSucceeded;
 			if (normalized == L"vertex_count") return static_cast<float>(call.VertexCount);
@@ -1124,10 +1312,12 @@ public:
 		return test(VariableStore::current);
 	}
 
-	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value)
+	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value, bool requireDeclared = false)
 	{
 		auto write = [&](GlobalVariables &globals) {
 			const auto found = FindGlobal(globals, name, context.iniNamespace);
+			if (requireDeclared && found == globals.values.end())
+				return;
 			const auto &key = found == globals.values.end() ? name : found->first;
 			if (!globals.locked.empty() && globals.locked.count(key))
 				return;

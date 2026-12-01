@@ -7,7 +7,52 @@
 3. 打开 DLL 旁的 `FrameAnalysis-日期-时间`。
 4. 按 draw/dispatch 编号对照资源、绑定和着色器信息。
 
-F8 捕获一帧，不使用 DX11 的 `analyse_options`。资源复制可能停顿，预留磁盘空间。
+F8 捕获一帧。默认导出该帧中已跟踪的资源。资源复制可能停顿，请预留磁盘空间。
+
+## 按调用选择导出资源
+
+对于直接的 `DrawInstanced`、`DrawIndexedInstanced` 和 `Dispatch`，可以在着色器命令列表中用 `analyse_options` 限定当前调用的资源文件。它在 F8 录制期间生效。完整的绘制和派发时间线仍会写入 `log.jsonl`。MCP 的仅元数据捕获保留原有绑定信息。
+
+| 选项 | 选取的绑定 |
+| --- | --- |
+| `dump_vb`、`dump_ib` | 顶点缓冲区、索引缓冲区 |
+| `dump_tex`、`dump_cb` | SRV、常量缓冲区，包括根描述符 |
+| `dump_rt` | 颜色输出和 UAV |
+| `dump_depth` | 深度模板输出 |
+
+多个选项以空格分隔。普通命令默认在 pre 执行。同一次调用里的普通选项会合并，作为该次调用的完整选择。`persist` 设置本次捕获后续调用的默认选项。如果一次性选项和 `persist` 同时出现，当前调用采用一次性选项。下一次 F8 恢复默认范围。无法识别的选项会产生配置警告，同一行中的有效选项继续生效。空值或只含无效选项的命令会让当前调用跳过绑定资源导出。
+
+例如，以下计算着色器在当前派发导出 SRV 和常量缓冲区，并把后续调用的默认范围改为顶点缓冲区。将示例哈希替换为抓帧里对应的 CS 哈希。
+
+```ini
+[ShaderOverrideInspectCompute]
+hash = 0123456789abcdef
+analyse_options = dump_tex
+pre analyse_options = dump_cb
+post analyse_options = persist dump_vb
+```
+
+图形绘制可以直接在 pre 使用 `analyse_options`。要在图形 post 中筛选，使用已有的 `post = CommandList...` 链接，并在目标列表中写筛选命令。post 对当前绘制生效。计算派发支持示例中的内联 `pre` 和 `post` 写法。
+
+使用传统 ResourceBarrier 的深度目标按抓帧结束时的物理资源状态读回。若只观察到部分子资源的转换，无法确认整张纹理的状态，绑定记录会标记 `unknown_depth_resource_state`。标记会保留对应的绘制和 DSV 信息。
+
+### 在命令列表中导出命名缓冲
+
+在绘制或派发覆盖中写 `dump = Resource名称`，F8 实际采集的那一帧会把当前上传缓冲写入捕获目录。省略格式时同时生成 `.buf` 和 `.txt`。只需要一种格式时，在目标前写 `buf` 或 `txt`。二进制保存全部资源字节，文本按完整的 16 字节寄存器显示浮点分量。
+
+```ini
+[ShaderOverrideCapture]
+hash = 0123456789abcdef
+dump = buf ResourceWeights
+post run = CommandListCaptureAfter
+
+[CommandListCaptureAfter]
+dump = txt ResourceWeights
+```
+
+默认和 `pre dump` 在调用前执行。图形覆盖使用上面的 `post run` 写法在绘制后导出。普通 Dispatch 还可直接写 `post dump = ResourceWeights`。使用 `ref` 别名时读取该次执行时指向的资源，文件名保留命令中写的目标。每次执行都有独立序号，例如 `cmd-000001-[ShaderOverrideCapture]-ResourceWeights.buf`。段名或目标中的 Windows 文件名保留字符会替换成下划线。
+
+当前支持命名资源的驻留上传缓冲，包括从 `filename` 或 `data` 加载的内容。空资源、纹理、绑定槽、资源区间和已有 GPU 写入或命令列表快照的缓冲均跳过。文件在记录命令列表时写出，随后重放同一份已录制列表不会重复导出。
 
 ## 读数据
 
@@ -20,6 +65,8 @@ F8 捕获一帧，不使用 DX11 的 `analyse_options`。资源复制可能停�
 | 实际资源文件 | 检查导出数据，不只依赖屏幕 Hash |
 
 同一资源可有多个视图，Hash 相同不等于视图、偏移和用途相同。缺少某个资源文件时检查跳过/失败记录，不当作该资源内容为空。
+
+F8 导出增强屏障纹理时，清单的 `enhanced_layout` 记录用于复制和恢复的 D3D12 布局。在只提交过一个 Direct 队列的设备上，F8 可读回默认堆上的独立、非共享纹理，包括颜色与深度目标。读回要求已知整张纹理的布局。布局只覆盖部分子资源、处于拆分屏障中，或设备有多个队列提交过命令列表时，可在 `BindResource` 行看到 `unresolved_texture_layout`，该行保留绑定信息，文件字段为空。
 
 ## 着色器
 

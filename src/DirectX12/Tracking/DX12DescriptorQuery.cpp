@@ -14,7 +14,7 @@
 
 
 static void CompleteDescriptorSummaryResourceInfo(
-	DX12DescriptorSummary *summary, bool resourceLockHeld)
+	DX12DescriptorSummary *summary, bool resourceLockHeld, UINT64 *generation = nullptr)
 {
 	if (!summary || !summary->resource)
 		return;
@@ -29,6 +29,8 @@ static void CompleteDescriptorSummaryResourceInfo(
 		return;
 	}
 	const ResourceRecord &resource = gResources[found->second];
+	if (generation)
+		*generation = resource.identityGeneration;
 	if (!summary->hasResourceDesc) {
 		summary->resourceDesc = resource.desc;
 		summary->hasResourceDesc = true;
@@ -194,14 +196,16 @@ static void FillDescriptorSummary(
 // no view desc, CBV with unresolved buffer info); the draw path then
 // recomputes as before.
 uint32_t DX12ComputeDescriptorHuntHash(
-	ID3D12Device *device, const DescriptorRecord &record)
+	ID3D12Device *device, const DescriptorRecord &record, UINT64 *resourceGeneration)
 {
-	if (!device || !record.resource || !record.hasDesc)
+	if (resourceGeneration)
+		*resourceGeneration = 0;
+	if (!device || !record.resource || (!record.hasDesc && !resourceGeneration))
 		return 0;
 	DX12DescriptorSummary summary = {};
 	FillDescriptorSummary(&summary, record, false, false, false);
-	CompleteDescriptorSummaryResourceInfo(&summary, false);
-	return DX12TextureHashUtils::DescriptorHuntHash(device, summary);
+	CompleteDescriptorSummaryResourceInfo(&summary, false, resourceGeneration);
+	return record.hasDesc ? DX12TextureHashUtils::DescriptorHuntHash(device, summary) : 0;
 }
 
 struct MetadataSnapshotCache
@@ -439,6 +443,7 @@ static void BuildResourceMetadataSnapshot(
 			summary.flags = record.flags;
 			summary.parsed = record.parsed;
 			summary.parameters = record.parameters;
+			summary.staticSamplers = record.staticSamplers;
 			rootSignatures->push_back(summary);
 		}
 		DX12FrameAnalysis::LogJsonFunc("MetadataSnapshotCopied",
@@ -1049,6 +1054,20 @@ void DX12GetTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources)
 		resources->push_back(summary);
 	}
 	ReleaseSRWLockShared(&gResourceLock);
+}
+
+// A volatile descriptor can name an object discarded before submission. Look up
+// the captured native identity without invoking COM on an unregistered pointer.
+ID3D12Resource *DX12AcquireTrackedViewResource(ID3D12Resource *resource, UINT64 generation)
+{
+	if (!resource || !generation)
+		return nullptr;
+	AcquireSRWLockShared(&gResourceLock);
+	const auto found = gResourceByPtr.find(resource);
+	const bool live = found != gResourceByPtr.end() && found->second < gResources.size() &&
+		gResources[found->second].identityGeneration == generation && DX12ResourceSnapshotUtils::TryAddRef(resource);
+	ReleaseSRWLockShared(&gResourceLock);
+	return live ? resource : nullptr;
 }
 
 void DX12GetRetainedTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources)

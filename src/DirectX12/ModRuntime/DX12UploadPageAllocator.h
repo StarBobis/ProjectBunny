@@ -4,21 +4,21 @@
 #include <algorithm>
 #include <cstring>
 
-// Append-only UPLOAD pages for immutable constant-buffer snapshots. The caller
+// Append-only UPLOAD pages for recorded GPU commands. The caller
 // serializes Allocate/Reset. Each returned resource owns a reference and must be
 // retained until its command lists retire, just like a dedicated allocation.
 // No offset is reused, even when a cache entry is evicted or a frame advances.
-class DX12ImmutableUploadAllocator
+class DX12UploadPageAllocator
 {
 public:
     static constexpr UINT64 PageBytes = 64 * 1024;
     static constexpr UINT64 Alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 
-    DX12ImmutableUploadAllocator() = default;
-    DX12ImmutableUploadAllocator(const DX12ImmutableUploadAllocator &) = delete;
-    DX12ImmutableUploadAllocator &operator=(const DX12ImmutableUploadAllocator &) = delete;
+    DX12UploadPageAllocator() = default;
+    DX12UploadPageAllocator(const DX12UploadPageAllocator &) = delete;
+    DX12UploadPageAllocator &operator=(const DX12UploadPageAllocator &) = delete;
 
-    ~DX12ImmutableUploadAllocator()
+    ~DX12UploadPageAllocator()
     {
         Reset();
     }
@@ -27,7 +27,7 @@ public:
     {
         if (mResource) {
             // Unmapping is not retirement: external cache/command-list owners
-            // keep the resource alive, and published bytes remain unchanged.
+            // keep the resource alive, including any separate CPU mappings.
             mResource->Unmap(0, nullptr);
             mResource->Release();
         }

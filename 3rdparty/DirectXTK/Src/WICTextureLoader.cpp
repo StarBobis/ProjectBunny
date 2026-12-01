@@ -31,6 +31,7 @@
 #include "DirectXHelpers.h"
 #include "PlatformHelpers.h"
 #include "LoaderHelpers.h"
+#include "WICColorSpace.h"
 
 using namespace DirectX;
 using Microsoft::WRL::ComPtr;
@@ -409,74 +410,8 @@ namespace
         }
         else if (!(loadFlags & WIC_LOADER_IGNORE_SRGB))
         {
-            ComPtr<IWICMetadataQueryReader> metareader;
-            if (SUCCEEDED(frame->GetMetadataQueryReader(metareader.GetAddressOf())))
-            {
-                GUID containerFormat;
-                if (SUCCEEDED(metareader->GetContainerFormat(&containerFormat)))
-                {
-                    bool sRGB = false;
-
-                    PROPVARIANT value;
-                    PropVariantInit(&value);
-
-                    // Check for colorspace chunks
-                    if (memcmp(&containerFormat, &GUID_ContainerFormatPng, sizeof(GUID)) == 0)
-                    {
-                        // Check for sRGB chunk
-                        if (SUCCEEDED(metareader->GetMetadataByName(L"/sRGB/RenderingIntent", &value)) && value.vt == VT_UI1)
-                        {
-                            sRGB = true;
-                        }
-                        else if (SUCCEEDED(metareader->GetMetadataByName(L"/gAMA/ImageGamma", &value)) && value.vt == VT_UI4)
-                        {
-                            sRGB = (value.uintVal == 45455);
-                        }
-                        else
-                        {
-                            sRGB = (loadFlags & WIC_LOADER_SRGB_DEFAULT) != 0;
-                        }
-                    }
-                #if defined(_XBOX_ONE) && defined(_TITLE)
-                    else if (memcmp(&containerFormat, &GUID_ContainerFormatJpeg, sizeof(GUID)) == 0)
-                    {
-                        if (SUCCEEDED(metareader->GetMetadataByName(L"/app1/ifd/exif/{ushort=40961}", &value)) && value.vt == VT_UI2)
-                        {
-                            sRGB = (value.uiVal == 1);
-                        }
-                        else
-                        {
-                            sRGB = (loadFlags & WIC_LOADER_SRGB_DEFAULT) != 0;
-                        }
-                    }
-                    else if (memcmp(&containerFormat, &GUID_ContainerFormatTiff, sizeof(GUID)) == 0)
-                    {
-                        if (SUCCEEDED(metareader->GetMetadataByName(L"/ifd/exif/{ushort=40961}", &value)) && value.vt == VT_UI2)
-                        {
-                            sRGB = (value.uiVal == 1);
-                        }
-                        else
-                        {
-                            sRGB = (loadFlags & WIC_LOADER_SRGB_DEFAULT) != 0;
-                        }
-                    }
-                #else
-                    else if (SUCCEEDED(metareader->GetMetadataByName(L"System.Image.ColorSpace", &value)) && value.vt == VT_UI2)
-                    {
-                        sRGB = (value.uiVal == 1);
-                    }
-                    else
-                    {
-                        sRGB = (loadFlags & WIC_LOADER_SRGB_DEFAULT) != 0;
-                    }
-                #endif
-
-                    std::ignore = PropVariantClear(&value);
-
-                    if (sRGB)
-                        format = LoaderHelpers::MakeSRGB(format);
-                }
-            }
+            if (LoaderHelpers::WICFrameIsSRGB(frame, (loadFlags & WIC_LOADER_SRGB_DEFAULT) != 0))
+                format = LoaderHelpers::MakeSRGB(format);
         }
 
         // Verify our target format is supported by the current device

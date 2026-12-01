@@ -35,12 +35,25 @@ public:
 
 	static UINT64 HashSrvDesc(const D3D12_SHADER_RESOURCE_VIEW_DESC &desc)
 	{
-		const unsigned char *bytes =
-			reinterpret_cast<const unsigned char*>(&desc);
+		// The application need not initialize the unused bytes of the SRV union.
+		// They must not create new CPU heaps for an identical physical view.
 		UINT64 hash = 1469598103934665603ull;
-		for (size_t index = 0; index < sizeof(desc); ++index) {
-			hash ^= static_cast<UINT64>(bytes[index]);
-			hash *= 1099511628211ull;
+		const auto append = [&](const auto &field) {
+			const auto *bytes = reinterpret_cast<const unsigned char *>(&field);
+			for (size_t i = 0; i < sizeof(field); ++i)
+				hash = (hash ^ bytes[i]) * 1099511628211ull;
+		};
+		append(desc.Format);
+		append(desc.ViewDimension);
+		append(desc.Shader4ComponentMapping);
+		switch (desc.ViewDimension) {
+		case D3D12_SRV_DIMENSION_TEXTURE2D: append(desc.Texture2D); break;
+		case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: append(desc.Texture2DArray); break;
+		case D3D12_SRV_DIMENSION_TEXTURE2DMS: break;
+		case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY: append(desc.Texture2DMSArray); break;
+		case D3D12_SRV_DIMENSION_TEXTURECUBE: append(desc.TextureCube); break;
+		case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: append(desc.TextureCubeArray); break;
+		default: return 0;
 		}
 		return hash ? hash : 1;
 	}
@@ -83,139 +96,97 @@ public:
 		return DXGI_FORMAT_UNKNOWN;
 	}
 
-	static D3D12_SHADER_RESOURCE_VIEW_DESC BuildSrvDescFromResourceDesc(
-		DX12LoadedResource *resource,
-		const DX12DescriptorSummary &originalDescriptor,
-		DXGI_FORMAT srvFormat)
+	// Game 2D texture overrides use the union member
+	// selected by the shader view: FirstArraySlice occupies the same offset as
+	// PlaneSlice in a plain Texture2D view.
+	static bool BuildViewContractSrvDesc(DX12LoadedResource *resource, const DX12DescriptorSummary &original,
+		D3D12_SHADER_RESOURCE_VIEW_DESC *out, bool *fallback)
 	{
-		D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-		srvDesc.Format = srvFormat;
-		srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-		if (originalDescriptor.hasResourceDesc) {
-			switch (originalDescriptor.resourceDesc.Dimension) {
-			case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
-				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-				srvDesc.Texture2D.MostDetailedMip = 0;
-				srvDesc.Texture2D.MipLevels = ClampMipLevels(
-					originalDescriptor.resourceDesc.MipLevels,
-					0,
-					resource->drawSrvMipLevels);
-				srvDesc.Texture2D.PlaneSlice = 0;
-				srvDesc.Texture2D.ResourceMinLODClamp = 0.0f;
-				break;
-			case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
-				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
-				srvDesc.Texture1D.MostDetailedMip = 0;
-				srvDesc.Texture1D.MipLevels = ClampMipLevels(
-					originalDescriptor.resourceDesc.MipLevels,
-					0,
-					resource->drawSrvMipLevels);
-				srvDesc.Texture1D.ResourceMinLODClamp = 0.0f;
-				break;
-			case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
-				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-				srvDesc.Texture3D.MostDetailedMip = 0;
-				srvDesc.Texture3D.MipLevels = ClampMipLevels(
-					originalDescriptor.resourceDesc.MipLevels,
-					0,
-					resource->drawSrvMipLevels);
-				break;
-			default:
-				return BuildFallbackTexture2DSrvDesc(resource, srvFormat);
-			}
-		} else {
-			return BuildFallbackTexture2DSrvDesc(resource, srvFormat);
-		}
-		return srvDesc;
-	}
-
-	static bool BuildViewContractSrvDesc(
-		DX12LoadedResource *resource,
-		const DX12DescriptorSummary &originalDescriptor,
-		D3D12_SHADER_RESOURCE_VIEW_DESC *outDesc,
-		bool *fallback)
-	{
-		if (!resource || !outDesc)
+		if (!resource || !resource->drawSrvTextureResource || !out)
 			return false;
+		const auto physical = resource->drawSrvTextureResource->GetDesc();
+		const auto &game = original.hasResourceDesc ? original.resourceDesc : physical;
+		if (physical.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+			game.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || game.SampleDesc.Count != physical.SampleDesc.Count)
+			return false;
+		auto view = original.hasSrvDesc ? original.srvDesc : D3D12_SHADER_RESOURCE_VIEW_DESC{};
 		if (fallback)
-			*fallback = false;
-
-		const DXGI_FORMAT originalViewFormat =
-			InferViewFormatFromDescriptor(originalDescriptor);
-		DXGI_FORMAT srvFormat =
-			DX12TextureHashUtils::CompatibleReplacementSrvFormat(
-				resource->drawSrvFormat, originalViewFormat);
-		if (srvFormat == DXGI_FORMAT_UNKNOWN)
-			srvFormat = resource->drawSrvFormat;
-
-		const bool hasOriginalSrvDesc =
-			originalDescriptor.hasSrvDesc &&
-			originalDescriptor.srvDesc.ViewDimension != D3D12_SRV_DIMENSION_UNKNOWN;
-
-		D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;
-		if (hasOriginalSrvDesc) {
-			srvDesc = originalDescriptor.srvDesc;
-			// Validate ViewDimension against the replacement resource type.
-			// A BUFFER ViewDimension on a TEXTURE2D resource causes
-			// CreateShaderResourceView to fail / hang the driver.
-			const bool viewDimMatchesResource =
-				(srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) ||
-				(srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D) ||
-				(srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D) ||
-				(srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) ||
-				(srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE);
-			if (!viewDimMatchesResource) {
-				*outDesc = BuildSrvDescFromResourceDesc(
-					resource, originalDescriptor, srvFormat);
-				if (fallback)
-					*fallback = true;
-				return true;
+			*fallback = !original.hasSrvDesc;
+		if (!original.hasSrvDesc) {
+			const bool array = game.DepthOrArraySize > 1;
+			if (game.SampleDesc.Count > 1) {
+				view.ViewDimension = array ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY : D3D12_SRV_DIMENSION_TEXTURE2DMS;
+				if (array)
+					view.Texture2DMSArray.ArraySize = game.DepthOrArraySize;
+			} else if (array) {
+				view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+				view.Texture2DArray.ArraySize = game.DepthOrArraySize;
+				view.Texture2DArray.MipLevels = game.MipLevels;
+			} else {
+				view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+				view.Texture2D.MipLevels = game.MipLevels;
 			}
-		} else {
-			*outDesc = BuildSrvDescFromResourceDesc(
-				resource, originalDescriptor, srvFormat);
-			if (fallback)
-				*fallback = true;
-			return true;
 		}
-
-		srvDesc.Format = srvFormat;
-		// Always use default component mapping for the replacement SRV.
-		// This matches DX11 behavior: DirectX::CreateDDSTextureFromFileEx
-		// creates SRVs with D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING.
-		// Preserving the original's non-default mapping (e.g. R=0,G=G,B=0,A=A)
-		// would make the replacement texture appear broken/unreadable.
-		srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-		srvDesc.Texture2D.MostDetailedMip =
-			(std::min)(srvDesc.Texture2D.MostDetailedMip,
-				resource->drawSrvMipLevels ? resource->drawSrvMipLevels - 1 : 0);
-		srvDesc.Texture2D.MipLevels = ClampMipLevels(
-			srvDesc.Texture2D.MipLevels,
-			srvDesc.Texture2D.MostDetailedMip,
-			resource->drawSrvMipLevels);
-		srvDesc.Texture2D.PlaneSlice = 0;
-		*outDesc = srvDesc;
+		const auto mips = [&](auto &range) {
+			range.MostDetailedMip = (std::min)(range.MostDetailedMip, UINT(physical.MipLevels - 1));
+			range.MipLevels = ClampMipLevels(range.MipLevels, range.MostDetailedMip, physical.MipLevels);
+		};
+		const auto slices = [&](UINT first, UINT &count) {
+			if (first >= physical.DepthOrArraySize || !count)
+				return false;
+			count = (std::min)(count, UINT(physical.DepthOrArraySize) - first);
+			return true;
+		};
+		switch (view.ViewDimension) {
+		case D3D12_SRV_DIMENSION_TEXTURE2D:
+			if (physical.DepthOrArraySize != 1 || physical.SampleDesc.Count != 1)
+				return false;
+			mips(view.Texture2D);
+			view.Texture2D.PlaneSlice = 0;
+			break;
+		case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+			if (physical.SampleDesc.Count != 1 || !slices(view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize))
+				return false;
+			mips(view.Texture2DArray);
+			view.Texture2DArray.PlaneSlice = 0;
+			break;
+		case D3D12_SRV_DIMENSION_TEXTURE2DMS:
+			if (physical.DepthOrArraySize != 1 || physical.SampleDesc.Count <= 1)
+				return false;
+			break;
+		case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
+			if (physical.SampleDesc.Count <= 1 || !slices(view.Texture2DMSArray.FirstArraySlice, view.Texture2DMSArray.ArraySize))
+				return false;
+			break;
+		case D3D12_SRV_DIMENSION_TEXTURECUBE:
+			if (physical.SampleDesc.Count != 1 || physical.DepthOrArraySize < 6 || physical.Height != physical.Width)
+				return false;
+			mips(view.TextureCube);
+			break;
+		case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: {
+			auto &cube = view.TextureCubeArray;
+			if (physical.SampleDesc.Count != 1 || physical.Height != physical.Width ||
+				cube.First2DArrayFace >= physical.DepthOrArraySize)
+				return false;
+			cube.NumCubes = (std::min)(cube.NumCubes, (physical.DepthOrArraySize - cube.First2DArrayFace) / 6);
+			if (!cube.NumCubes)
+				return false;
+			mips(cube);
+			break;
+		}
+		default:
+			return false;
+		}
+		// File textures have a typed allocation selected by the loader. Preserve
+		// its transfer function when borrowing the game's slice and mip range.
+		view.Format = resource->capturedTexture.allocation ?
+			DX12TextureHashUtils::CompatibleReplacementSrvFormat(resource->drawSrvFormat, InferViewFormatFromDescriptor(original)) :
+			resource->drawSrvFormat;
+		if (view.Format == DXGI_FORMAT_UNKNOWN)
+			view.Format = resource->drawSrvFormat;
+		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		*out = view;
 		return true;
-	}
-
-	static void CreateTexture2DSrv(
-		ID3D12Device *device,
-		DX12LoadedResource *resource,
-		DXGI_FORMAT format,
-		D3D12_CPU_DESCRIPTOR_HANDLE cpu)
-	{
-		if (!device || !resource || !resource->drawSrvTextureResource || !cpu.ptr)
-			return;
-		D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-		srvDesc.Format = format;
-		srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-		srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-		srvDesc.Texture2D.MostDetailedMip = 0;
-		srvDesc.Texture2D.MipLevels = resource->drawSrvMipLevels;
-		srvDesc.Texture2D.PlaneSlice = 0;
-		srvDesc.Texture2D.ResourceMinLODClamp = 0.0f;
-		device->CreateShaderResourceView(
-			resource->drawSrvTextureResource, &srvDesc, cpu);
 	}
 
 	static void CreateSrvFromDesc(
@@ -252,6 +223,7 @@ public:
 		    srvDesc.Texture2D.MostDetailedMip == 0 &&
 		    srvDesc.Texture2D.MipLevels == resource->drawSrvMipLevels &&
 		    srvDesc.Texture2D.PlaneSlice == 0 &&
+		    srvDesc.Texture2D.ResourceMinLODClamp == 0 &&
 		    resource->drawSrvCpu.ptr)
 			return resource->drawSrvCpu;
 		const UINT64 key = HashSrvDesc(srvDesc);

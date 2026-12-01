@@ -104,6 +104,8 @@ public:
 	UINT shaderRegister = 0;
 	UINT registerSpace = 0;
 	std::vector<DX12RootDescriptorRangeSummary> ranges;
+	UINT descriptorFlags = 0;
+	UINT num32BitValues = 0;
 };
 
 class DX12RootSignatureSummary
@@ -117,6 +119,7 @@ public:
 	UINT flags = 0;
 	bool parsed = false;
 	std::vector<DX12RootParameterSummary> parameters;
+	std::shared_ptr<const std::vector<D3D12_STATIC_SAMPLER_DESC1>> staticSamplers;
 };
 
 class DescriptorKind
