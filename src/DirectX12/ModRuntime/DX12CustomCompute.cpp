@@ -1532,6 +1532,95 @@ static float ResourceFormatResult(DXGI_FORMAT format)
 		? ResourcePropertyResult::UNKNOWN : static_cast<float>(format);
 }
 
+static float CurrentSrvFormat(ID3D12GraphicsCommandList *list, bool compute, UINT slot,
+	std::optional<DXGI_FORMAT> assignedBuffer)
+{
+	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
+	const UINT64 epoch = DX12HotPathState::srvFormatEpoch[compute].load(std::memory_order_relaxed);
+	if (!state || !(epoch & 1) || state->srvObservations[compute].epoch != epoch)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	std::vector<DX12CurrentShaderResourceBinding> bindings;
+	if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(list, compute,
+		D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot, 0, &bindings))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	for (const auto &binding : bindings) {
+		if (binding.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
+			(compute || binding.shaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL))
+			continue;
+		if (!state->srvObservations[compute].CanRead(epoch, binding.rootParameterIndex, binding.rootDescriptor) ||
+			(compute && (state->unknownIndirectRoots & (UINT64{1} << binding.rootParameterIndex))))
+			continue;
+		if (binding.rootDescriptor)
+			return binding.gpuVirtualAddress ? ResourcePropertyResult::UNKNOWN : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		DescriptorRecord record;
+		if (!binding.hasDescriptor || !DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding.descriptor.cpuHandle, &record))
+			continue;
+		// The physical replacement and its SRV must come from the same descriptor write.
+		float result = ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		if (record.kindId == DescriptorKind::SRV_ID) {
+			ComPtr<ID3D12Resource> resource;
+			DXGI_FORMAT format = record.hasDesc ? record.srv.Format : DXGI_FORMAT_UNKNOWN;
+			if (record.staticReplacement) {
+				resource = record.staticReplacement->resource;
+				format = record.staticReplacement->desc.Format;
+			} else {
+				resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.viewResourceGeneration));
+			}
+			if (assignedBuffer && record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+				// The caller keeps its buffer SRV layout, including raw views and typed null templates.
+				const DXGI_FORMAT replacement = record.srv.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW
+					? DXGI_FORMAT_R32_TYPELESS : *assignedBuffer;
+				if (replacement == format)
+					result = ResourceFormatResult(replacement);
+				else if (resource)
+					result = ResourceFormatResult(format);
+			} else if (resource)
+				result = ResourceFormatResult(format == DXGI_FORMAT_UNKNOWN ? resource->GetDesc().Format : format);
+			else if (record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
+				record.srv.RaytracingAccelerationStructure.Location)
+				result = ResourcePropertyResult::UNKNOWN;
+		}
+		ReleaseDescriptorRecordResources(&record);
+		return result;
+	}
+	return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+}
+
+float DX12BoundSrvFormat(ID3D12GraphicsCommandList *list, bool compute, UINT slot)
+{
+	return CurrentSrvFormat(list, compute, slot, std::nullopt);
+}
+
+float DX12AssignedComputeSrvFormat(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, UINT callerSlot)
+{
+	if (reference.texture && reference.texture->resource)
+		return ResourceFormatResult(reference.texture->desc.Format);
+	if (!_wcsicmp(reference.name.c_str(), L"null"))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	const auto key = SnapshotKey(reference.name);
+	const auto *copies = RecordingSnapshots(list, false);
+	const auto *buffer = FindBufferSnapshot(copies, key, session);
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	if (session && !buffer) {
+		const auto texture = session->writtenTextures.find(key);
+		if (texture != session->writtenTextures.end())
+			return ResourceFormatResult(texture->second->format);
+		const auto written = session->writtenBuffers.find(key);
+		if (written != session->writtenBuffers.end())
+			buffer = &written->second->view;
+	}
+	if (buffer) {
+		if (!buffer->resource)
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		format = buffer->format;
+	} else if (!EnsureLoadedResourceForCommandList(device, reference.name, &format)) {
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	}
+	format = DeclaredLayout(reference.view, {format, 0}).format;
+	return callerSlot == UINT_MAX ? ResourceFormatResult(format) : CurrentSrvFormat(list, true, callerSlot, format);
+}
+
 static float ReadBufferProperty(const DX12ComputeBufferSnapshot &buffer, migoto::ResourceProperty property)
 {
 	if (!buffer.resource)

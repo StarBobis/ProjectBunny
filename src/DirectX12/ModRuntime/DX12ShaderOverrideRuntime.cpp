@@ -232,6 +232,13 @@ UINT32 DX12ModGetHotPathFlags()
 	{
 		flags |= DX12_MOD_HOT_SHADER_DESCRIPTOR_TRACK;
 	}
+	if (CompleteLogical() && (hasDrawOverrideWork || present || (hasShaderOverrides && Enabled(Gate::ModDispatch)))) {
+		const unsigned stages = gBoundSrvFormatStages;
+		if (stages & static_cast<unsigned>(MigotoCommandVmUtils::SrvStage::Pixel))
+			flags |= DX12_MOD_HOT_PIXEL_SRV_FORMAT;
+		if (stages & static_cast<unsigned>(MigotoCommandVmUtils::SrvStage::Compute))
+			flags |= DX12_MOD_HOT_COMPUTE_SRV_FORMAT;
+	}
 	if (gHasDispatchResourceBindings != 0 && Enabled(Gate::ModDispatch))
 		flags |= DX12_MOD_HOT_DISPATCH_BINDINGS;
 	if (DX12TextureTransitions::enabled.load(std::memory_order_relaxed) &&

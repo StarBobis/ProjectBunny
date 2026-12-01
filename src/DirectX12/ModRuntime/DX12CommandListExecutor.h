@@ -377,6 +377,9 @@ public:
 		mVm.pixelSrvProperty = [](void *context, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty property) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadOriginalPixelSrvProperty(slot, property);
 		};
+		mVm.boundSrvFormat = [](const void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot) {
+			return static_cast<const DX12CommandListExecutor *>(context)->ReadBoundSrvFormat(stage, slot);
+		};
 		mVm.resourceDeclared = DX12NamedResourceDeclared;
 		mVm.resourceProperty = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
@@ -1907,6 +1910,35 @@ public:
 			D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
 		return !patch.compute && (patch.layoutOnlyStage == D3D12_SHADER_VISIBILITY_ALL || patch.layoutOnlyStage == stage) &&
 			DescriptorBindingMatchesTarget(patch.binding, target);
+	}
+
+	float ReadBoundSrvFormat(MigotoCommandVmUtils::SrvStage stage, UINT slot) const
+	{
+		if (stage == MigotoCommandVmUtils::SrvStage::Compute) {
+			const auto found = mComputeResources.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
+			if (found != mComputeResources.end())
+				return DX12AssignedComputeSrvFormat(mDevice, mCommandList, mComputeSession.get(), found->second);
+			return DX12BoundSrvFormat(mCommandList, true, slot);
+		}
+		const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, slot};
+		if (mOrderedGraphicsSrvPatches) {
+			for (const auto &patch : *mOrderedGraphicsSrvPatches) {
+				if (patch.textureView && OrderedPatchMatches(patch, target))
+					return patch.textureView->resource ? static_cast<float>(patch.textureView->desc.Format)
+						: ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			}
+		}
+		const DX12TextureOverrideTargetCacheKey key{static_cast<uint32_t>(target.kind), static_cast<uint32_t>(target.stage), slot};
+		const auto assigned = mShaderResourceOverrideBindingsByTarget.find(key);
+		if (assigned != mShaderResourceOverrideBindingsByTarget.end()) {
+			if (assigned->second.texture)
+				return static_cast<float>(assigned->second.texture->desc.Format);
+			if (assigned->second.bindings.empty())
+				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			const auto format = assigned->second.bindings.front().binding.descriptor.viewFormat;
+			return format ? static_cast<float>(format) : ResourcePropertyResult::UNKNOWN;
+		}
+		return DX12BoundSrvFormat(mCommandList, false, slot);
 	}
 
 	bool ReadGraphicsTexture(const Bunny::CommandListTarget &target, std::shared_ptr<const DX12TextureView> &view)

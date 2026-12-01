@@ -363,6 +363,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_named_compute_buffer_views COMMAND dx12_runtime_audit --named-compute-buffer-views)
     add_test(NAME dx12_custom_compute_commands COMMAND dx12_runtime_audit --custom-compute-commands)
     add_test(NAME dx12_texture_dimensions COMMAND dx12_runtime_audit --texture-dimensions)
+    add_test(NAME dx12_bound_srv_formats COMMAND dx12_runtime_audit --bound-srv-formats)
     add_test(NAME dx12_ordered_graphics_srv COMMAND dx12_runtime_audit --ordered-graphics-srv)
     add_test(NAME dx12_graphics_stream COMMAND dx12_runtime_audit --graphics-stream)
     add_test(NAME dx12_library_graphics_stream COMMAND dx12_runtime_audit --library-graphics-stream)
@@ -380,7 +381,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_cached_compute_pipeline COMMAND dx12_runtime_audit --cached-compute-pipeline)
     add_test(NAME dx12_async_barrier_collect COMMAND dx12_runtime_audit --async-barrier-collect)
     set_tests_properties(dx12_runtime_audit dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays
-        dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_physical_descriptor_shadow
+        dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_bound_srv_formats dx12_physical_descriptor_shadow
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
         dx12_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
         dx12_sparse_draw_scene dx12_graphics_stream dx12_library_graphics_stream dx12_pipeline_lifetime PROPERTIES TIMEOUT 60)

@@ -115,6 +115,10 @@ bool DX12NamedBufferReferenceExists(ID3D12Device *device, ID3D12GraphicsCommandL
 	const std::wstring &name, const DX12CustomComputeSession *session);
 UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session);
+float DX12BoundSrvFormat(ID3D12GraphicsCommandList *list, bool compute, UINT slot);
+float DX12AssignedComputeSrvFormat(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, UINT callerSlot = UINT_MAX);
+
 bool DX12NamedResourceDeclared(const std::wstring &name, std::wstring_view iniNamespace);
 std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceProperty property);
