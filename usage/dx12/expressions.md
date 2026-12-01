@@ -92,3 +92,16 @@ post x87 = $saved_x
 同名标量按 INI 命名空间区分。例如两个 Mod 都声明了 `$variant`，它们各自的热键只更改本 Mod 的值。跨 Mod 读取时写 `$\Example\variant`。旧 DX12 存档使用短名，加载时优先匹配根变量。没有根变量时，用旧值初始化各个同名的可写持久变量。下一次保存会分别写入完整名称。
 
 持久值恢复默认的方法见[管理 Mod](./mods)。
+
+## 读取命名资源的宽高
+
+在绘制或计算派发触发的命令列表中，使用 `Resource名称->width` 和 `Resource名称->height` 可以读取命名资源的尺寸。下面的命令只为宽度为 2048 的贴图切换采样槽。
+
+```ini
+[CommandListCheckAlbedo]
+if ResourceAlbedo->width == 2048
+    ps-t3 = ResourceAlbedo
+endif
+```
+
+Resource 段显式设置的 `width`、`height` 优先，包括 0。省略字段时，读取整张纹理的基础尺寸。从指定 mip 或数组切片捕获的视图也返回整张纹理的尺寸。一维纹理高度为 1，缓冲返回 -4，已声明的空引用和缺失文件返回 -2。引用未声明的 Resource 段会使整条表达式失效，式中的随机函数也不会取样。名称先在当前 INI 命名空间查找，再查找全局名称。可以写 `Resource\命名空间\名称->width` 指定作用域。

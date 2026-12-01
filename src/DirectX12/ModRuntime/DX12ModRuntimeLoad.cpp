@@ -1682,7 +1682,7 @@ bool DX12ModRuntimeLoad(
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
 		AutomaticDrawsNeedIaState(commandLists, shaderOverrides, textureOverrides, shaderRegexes);
 	commandExecutionRuntimeSnapshot = BuildDx12CommandExecutionRuntimeSnapshot(
-		commandLists,
+		resources, commandLists,
 		commandListRuntimeEffect,
 		commandListPreRuntimeEffect,
 		commandListPostRuntimeEffect,

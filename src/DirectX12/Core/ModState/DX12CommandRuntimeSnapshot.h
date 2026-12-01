@@ -39,12 +39,18 @@ public:
 };
 
 
+struct DX12NamedResourceExtentConfig {
+	std::wstring name;
+	uint32_t width, height;
+};
+
 class DX12CommandExecutionRuntimeSnapshot
 
 {
 
 public:
 	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits;
+	std::unordered_map<std::wstring, DX12NamedResourceExtentConfig> resourceExtents;
 	bool anyTextureOverridePreRuntimeEffect = false;
 	bool anyTextureOverridePostRuntimeEffect = false;
 	std::unordered_map<std::wstring, bool> commandListRuntimeEffect;

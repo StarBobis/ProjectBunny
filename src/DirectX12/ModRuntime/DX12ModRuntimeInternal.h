@@ -2056,6 +2056,7 @@ void BuildDx12TextureOverrideSectionIds(
 
 inline std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot>
 BuildDx12CommandExecutionRuntimeSnapshot(
+	const Bunny::ResourceMap &resources,
 	const Bunny::CommandListMap &commandLists,
 	const std::unordered_map<std::wstring, bool> &commandListRuntimeEffect,
 	const std::unordered_map<std::wstring, bool> &commandListPreRuntimeEffect,
@@ -2072,6 +2073,10 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	std::shared_ptr<DX12CommandExecutionRuntimeSnapshot> snapshot =
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
 	snapshot->frameLimits = std::move(frameLimits);
+	snapshot->resourceExtents.reserve(resources.size());
+	for (const auto &[name, config] : resources)
+		snapshot->resourceExtents.emplace(Bunny::IniDocumentText::ToLower(name),
+			DX12NamedResourceExtentConfig{name, config.textureWidth, config.textureHeight});
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =

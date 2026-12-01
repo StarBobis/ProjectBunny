@@ -362,6 +362,11 @@ public:
 		mVm.pixelSrvProperty = [](void *context, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty property) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadOriginalPixelSrvProperty(slot, property);
 		};
+		mVm.resourceDeclared = DX12NamedExtentResourceDeclared;
+		mVm.resourceExtent = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent axis) {
+			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
+			return DX12ReadNamedResourceExtent(executor.mDevice, executor.mCommandList, executor.mComputeSession.get(), name, ns, axis);
+		};
 		mVm.resourceSize = [](const void *context, const std::wstring &name, std::wstring_view iniNamespace) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
 			const auto reference = Bunny::MigotoCommandListParserText::ResolveResourceReference(
