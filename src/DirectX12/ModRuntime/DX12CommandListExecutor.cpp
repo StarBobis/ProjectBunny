@@ -756,23 +756,17 @@ namespace
 {
 	std::atomic<UINT64> sCustomShaderCacheGeneration{0};
 
-	// A reload changes the GPU objects the next draw may use. Retire the old
-	// generation before resolving channel/surface pointers and only after its
-	// last submission finishes. CPU shader blobs are invalidated at INI load.
-	bool RetireCustomShaderCachesForGeneration()
+	std::atomic<bool> sHasRetiredOverlayBindings{false};
+
+	void UpdateCustomShaderGeneration()
 	{
-		const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
-		if (sCustomShaderCacheGeneration.load(std::memory_order_acquire) == reloadGeneration)
-			return true;
-		if (!Bunny::DX12PresentOverlayChannel::AllRetired())
-			return false;
-		Bunny::DX12PresentOverlayChannel::ClearInputBuffers();
-		Bunny::DX12CustomShaderPipelineCache::ClearAll();
-		Bunny::DX12IniParamsTexture::ClearAll();
-		Bunny::DX12CustomShaderTableHeap::ClearAll();
-		Bunny::DX12CustomShaderSurfaceCache::ClearAll();
-		sCustomShaderCacheGeneration.store(reloadGeneration, std::memory_order_release);
-		return true;
+		const UINT64 generation = DX12ModGetReloadGenerationFast();
+		const bool reload = generation != sCustomShaderCacheGeneration.load(std::memory_order_acquire);
+		if (reload || sHasRetiredOverlayBindings.load(std::memory_order_acquire)) {
+			const bool pending = Bunny::DX12PresentOverlayChannel::RetireModBindings(reload);
+			sHasRetiredOverlayBindings.store(pending, std::memory_order_release);
+			sCustomShaderCacheGeneration.store(generation, std::memory_order_release);
+		}
 	}
 
 	// Moves the queued [Present] elements out of the hand-off slot. Returns
@@ -826,10 +820,13 @@ namespace
 // Also runs on idle primary presents after the last mod or HUD is disabled.
 void DX12ModRetirePresentResources()
 {
-	const UINT64 generation = sCustomShaderCacheGeneration.load(std::memory_order_acquire);
-	if (generation && generation != DX12ModGetReloadGenerationFast()) {
+	if (sCustomShaderCacheGeneration.load(std::memory_order_acquire) != DX12ModGetReloadGenerationFast() ||
+		sHasRetiredOverlayBindings.load(std::memory_order_acquire)) {
 		std::unique_lock lock(Bunny::DX12PresentOverlayChannel::ComposeMutex(), std::try_to_lock);
-		if (!lock || !RetireCustomShaderCachesForGeneration())
+		if (!lock)
+			return;
+		UpdateCustomShaderGeneration();
+		if (sHasRetiredOverlayBindings.load(std::memory_order_acquire))
 			return;
 	}
 	// The same submitted list may read scene-owned textures as well as its index buffer.
@@ -978,8 +975,7 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 	// Present can run concurrently for different swap chains. Generation retirement
 	// and preparation must finish before another composer selects a cache slot.
 	std::lock_guard composeLock(Bunny::DX12PresentOverlayChannel::ComposeMutex());
-	if (!RetireCustomShaderCachesForGeneration())
-		return false;
+	UpdateCustomShaderGeneration();
 
 	ID3D12Device *modDevice = nullptr;
 	const bool hasModOverlay = !records.empty() || (includeHud &&
