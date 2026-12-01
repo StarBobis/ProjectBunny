@@ -436,6 +436,7 @@ void DX12ReadbackForwardEnhancedBarriers(ID3D12GraphicsCommandList *owner, ID3D1
 	const D3D12_BARRIER_GROUP *groups);
 void DX12RefreshLiveComputeViews(UINT count, ID3D12CommandList *const *lists);
 void DX12ForgetLiveComputeViews(ID3D12CommandList *list);
+void DX12RecordGameShaderPresets(ID3D12GraphicsCommandList *list, const std::vector<std::shared_ptr<const Bunny::PresetCommand>> &commands);
 void DX12ReadbackForgetRecording(ID3D12CommandList *list);
 void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists,
 	void (STDMETHODCALLTYPE *execute)(ID3D12CommandQueue*, UINT, ID3D12CommandList *const *));

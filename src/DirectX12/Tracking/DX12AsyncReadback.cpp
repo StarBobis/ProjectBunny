@@ -116,6 +116,7 @@ struct Recording
 	ComPtr<ID3D12Device> device;
 	ComPtr<ID3D12CommandAllocator> liveAllocator;
 	std::vector<Capture> captures;
+	std::vector<std::shared_ptr<const Bunny::PresetCommand>> presets;
 	std::shared_ptr<Page> currentPage;
 	UINT64 nextOffset = 0;
 	std::unordered_map<ID3D12Resource*, bool> targets;
@@ -627,6 +628,15 @@ bool DX12Mcp::RecordLiveCopy(ID3D12GraphicsCommandList *list, const LiveSource &
 	return true;
 }
 
+void DX12RecordGameShaderPresets(ID3D12GraphicsCommandList *list, const std::vector<std::shared_ptr<const Bunny::PresetCommand>> &commands)
+{
+	auto recording = GetRecording(list);
+	for (const auto &command : commands) {
+		if (std::find(recording->presets.begin(), recording->presets.end(), command) == recording->presets.end())
+			recording->presets.push_back(command);
+	}
+}
+
 void DX12ReadbackForgetRecording(ID3D12CommandList *list)
 {
 	DX12ForgetLiveComputeViews(list);
@@ -649,6 +659,7 @@ void DX12ReadbackForgetRecording(ID3D12CommandList *list)
 void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists,
 	void (STDMETHODCALLTYPE *execute)(ID3D12CommandQueue*, UINT, ID3D12CommandList *const *))
 {
+	std::vector<std::shared_ptr<Recording>> presetLists;
 	const auto submit = [&] {
 		std::optional<DX12SubmittedTextureLayouts::SubmissionScope> submission;
 		if (DX12SubmittedTextureLayouts::NeedsSubmission(queue)) {
@@ -664,6 +675,9 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 		if (submission)
 			submission->Submitted(queue, count, lists);
 		DX12SubmitWakeTrace::End(ticket, DX12SubmitWakeTrace::Operation::Submit, queue, 0, nullptr, count);
+		for (const auto &record : presetLists)
+			for (const auto &preset : record->presets)
+				preset->Run();
 	};
 	DX12RefreshLiveComputeViews(count, lists);
 	DX12Mcp::Submit(queue, count, lists);
@@ -676,8 +690,12 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 		std::lock_guard lock(recordsLock);
 		for (UINT i = 0; i < count; ++i) {
 			auto it = recordings.find(lists[i]);
-			if (it != recordings.end() && !it->second->captures.empty())
+			if (it == recordings.end())
+				continue;
+			if (!it->second->captures.empty())
 				batch.recordings.push_back({it->second, 0});
+			if (!it->second->presets.empty())
+				presetLists.push_back(it->second);
 		}
 	}
 	if (batch.recordings.empty()) {

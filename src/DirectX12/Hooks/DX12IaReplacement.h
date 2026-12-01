@@ -192,6 +192,36 @@ public:
 		return view && view->BufferLocation ? migoto::BufferElementCount(view->SizeInBytes, 0, view->StrideInBytes) : 0;
 	}
 
+	void ExecuteGameShaders(DX12ModIaReplacement &replacement, const DX12ActiveIaState &ia) const
+	{
+		const DX12IaReplacementDrawScope replacementDrawScope;
+		for (const auto &shader : replacement.gameShaders) {
+			const DX12CallerPipelineScope pipeline(commandList, shader.draws.front());
+			if (!pipeline)
+				continue;
+			bool issued = false;
+			for (const auto &draw : shader.draws) {
+				if (draw.indexed) {
+					if (!replacement.hasIndexBuffer && !ia.hasIndexBuffer)
+						continue;
+					const auto &ib = replacement.hasIndexBuffer ? replacement.indexBuffer : ia.indexBuffer;
+					const UINT available = migoto::IndexCount(ib.SizeInBytes, 0, ib.Format);
+					if (!ib.BufferLocation || draw.start > available || draw.count > available - draw.start || !callbacks->drawIndexedInstanced)
+						continue;
+					callbacks->drawIndexedInstanced(commandList, draw.count, draw.instanceCount, draw.start, draw.baseVertex, draw.firstInstance);
+				} else {
+					if (!callbacks->drawInstanced)
+						continue;
+					callbacks->drawInstanced(commandList, draw.count, draw.instanceCount, draw.start, draw.firstInstance);
+				}
+				issued = true;
+			}
+			if (issued && !shader.presets.empty())
+				DX12RecordGameShaderPresets(commandList, shader.presets);
+		}
+		replacement.gameShaders.clear();
+	}
+
 	void ExecuteReplacementDraws(
 		const DX12ModIaReplacement &replacement,
 		const DX12ActiveIaState &activeIa, const DX12IaDrawInvocation *originalDraw,
@@ -1403,7 +1433,8 @@ public:
 	{
 		if (!commandList || !replacement)
 			return false;
-		if (replacement->draws.size() == 1 && replacement->draws.front().fromCaller &&
+		if (replacement->gameShaders.empty() && replacement->postCommandLists.empty() &&
+			replacement->draws.size() == 1 && replacement->draws.front().fromCaller &&
 			replacement->draws.front().preferDirectBatch) {
 			const bool strictDirect = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvStrict);
 			DX12OrderedDrawBatch direct;
@@ -1443,7 +1474,7 @@ public:
 				std::any_of(replacement->draws.begin(), replacement->draws.end(),
 					[](const auto &prepared) { return static_cast<bool>(prepared.orderedSrvPatches); })))
 			return false;
-		if (replacement->skip && replacement->draws.empty() &&
+		if (replacement->skip && replacement->draws.empty() && replacement->gameShaders.empty() && replacement->postCommandLists.empty() &&
 		    replacement->dispatches.empty() && replacement->drawSrvPatches.empty()) {
 			return true;
 		}
@@ -1532,6 +1563,8 @@ public:
 			DX12_DIAG_ELAPSED_US(applySegmentBegin));
 
 		DX12_DIAG_QPC_RESET(applySegmentBegin);
+		if (!replacement->gameShaders.empty())
+			drawExecutor.ExecuteGameShaders(*replacement, *restoreIa);
 		if (!replacement->skip) {
 			const auto &original = replacement->originalDraw;
 			std::optional<DX12ModIaReplacement> originalSrvs;
@@ -1567,6 +1600,8 @@ public:
 		DX12_DIAG_QPC_RESET(applySegmentBegin);
 		DX12ModRunPostShaderOverrideReplacement(
 			commandList, runtimeState.pipelineState, iaState, draw.Parameters(), replacement);
+		if (!replacement->gameShaders.empty())
+			drawExecutor.ExecuteGameShaders(*replacement, runtimeState.ia);
 		DX12_PROF_CPU_STAGE(
 			"IaReplacement", "apply_post_override", draw.indexed ? 1u : 0u, 1,
 			DX12_DIAG_ELAPSED_US(applySegmentBegin));

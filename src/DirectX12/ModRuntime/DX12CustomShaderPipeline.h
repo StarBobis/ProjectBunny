@@ -190,8 +190,8 @@ public:
 
 	static bool MergeCallerDrawState(const DX12CustomShaderElementSpec &spec, D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc)
 	{
-		if (!spec.callerGraphics || spec.hasTopology || spec.hasStage[5] ||
-			std::any_of(spec.hasStage, spec.hasStage + 4, [](bool stage) { return stage; }))
+		if ((!spec.callerGraphics && !spec.gameDrawBody) || spec.hasTopology || spec.hasStage[5] ||
+			(spec.callerGraphics && spec.hasStage[0]) || spec.hasStage[1] || spec.hasStage[2] || spec.hasStage[3])
 			return false;
 		if (spec.hasFill)
 			desc.RasterizerState.FillMode = spec.fill == DX12CustomShaderFill::Solid ?

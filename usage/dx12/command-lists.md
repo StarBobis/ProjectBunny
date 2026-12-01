@@ -224,6 +224,6 @@ release_transition_type = cosine
 
 需要游戏绑定的混合 `[Present]` 则在本帧首个游戏绘制时记录元素。元素内的条件在记录时读取，信号在交换链真正提交对应绘制时发出。同次主交换链 Present 会把元素与调用方的信号一起计入 `unique_triggers_required`。键盘组合和控制器沿用进入该次 Present 时的输入状态。不可用的着色器、未进入的绘制分支和只记录后丢弃的元素都不会发出元素信号。
 
-普通游戏 `[ShaderOverride]` 中，没有 `scope = caller` 的独立 VS+PS 元素目前缺少提交绘制的路径。需要在游戏绘制命令执行时触发 Preset，可将 `preset = Night` 写在调用方的命令列表中。
+普通游戏 `[ShaderOverride]` 也可以用 `run` 或 `post run` 调用同时声明 VS 和 PS 的独立 CustomShader。显式的 `draw`、`drawindexed` 使用游戏当时的渲染目标、视口、裁剪区、根签名和已绑定资源。前者在原始游戏绘制之前运行，后者在其后运行。着色器可以读取与游戏根签名兼容的资源，或只依靠 `SV_VertexID` 生成顶点。元素内的 Preset 信号在游戏命令列表提交后生效。该入口支持条件、局部变量和兼容的混合、光栅化状态，并沿用游戏的图元拓扑。声明独立输出、新拓扑、自定义资源绑定、间接绘制或嵌套 `run` 的元素会跳过。
 
 Preset 的命名回调可以运行没有 GPU 着色器阶段的 CustomShader，并和 Key、其他命令列表、独立 `[Present]` 共用该着色器的 `max_executions_per_frame`。需要绑定 VS、PS 或 CS 等 GPU 阶段的着色器，请从相应的绘制或派发入口调用。

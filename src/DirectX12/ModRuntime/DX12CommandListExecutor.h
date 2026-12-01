@@ -69,7 +69,7 @@ void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline, const DX12Binary
 Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 	ID3D12PipelineState *pipeline, const DX12BinaryPipeline *binary,
 	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states,
-	const DX12CallerInputLayout &layout);
+	const DX12CallerInputLayout &layout, UINT64 expectedGeneration = 0);
 
 // Look up one vertex-buffer slot in a recorded IA state. Defined in
 // DX12TextureOverrideMatching.cpp; declared here because the executor resolves
@@ -422,6 +422,8 @@ public:
 		if (mScratchPooled)
 			--ScratchDepth;
 	}
+
+	void EnableGameShaderOverrides() { mGameShaderOverrides = true; }
 
 	void SetExecutionMode(bool executeCommands, bool executeDrawActions)
 	{
@@ -2137,6 +2139,7 @@ public:
 		DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S", action.value.c_str());
 	}
 
+	void PrepareGameShader(const Bunny::DX12CustomShaderElementSpec &spec);
 	bool PrepareDeferredPresetDraw(const Bunny::PhasedCommandList &body, DX12ModIaReplacement::CustomElementRecord &record);
 
 	void RunCommandList(
@@ -2190,6 +2193,12 @@ public:
 			}
 			bool recorded = false;
 			if (mReplacement && spec) {
+				if (mGameShaderOverrides && !thisMatch) {
+					observedDynamicCommandState = true;
+					if (mExecuteCommands && mExecuteDrawActions && spec->gameDrawBody)
+						PrepareGameShader(*spec);
+					return;
+				}
 				// Indirect graphics commands use a private Present list and cannot run on this fallback.
 				if (std::any_of(commandList.actions.begin(), commandList.actions.end(),
 					[](const auto &action) { return Bunny::IsIndirectGraphicsDraw(action.kind); }))
@@ -2597,6 +2606,7 @@ public:
 	bool mChanged = false;
 	const UINT64 mReloadGeneration = DX12ModGetReloadGenerationFast();
 	bool mExecuteCommands = true;
+	bool mGameShaderOverrides = false;
 	bool mExecuteDrawActions = true;
 	bool mSkipDirectDescriptorTargets = false;
 	bool mSkipDirectDescriptorTargetsActive = false;

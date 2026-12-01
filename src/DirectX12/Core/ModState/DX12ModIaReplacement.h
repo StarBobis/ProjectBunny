@@ -48,6 +48,7 @@ public:
 		  vertexBuffers(other.vertexBuffers),
 		  queuedPostTextureOverrides(other.queuedPostTextureOverrides),
 		  postCommandLists(other.postCommandLists),
+		  gameShaders(other.gameShaders),
 		  originalDraw(other.originalDraw),
 		  draws(other.draws),
 		  dispatches(other.dispatches),
@@ -71,6 +72,7 @@ public:
 		  vertexBuffers(std::move(other.vertexBuffers)),
 		  queuedPostTextureOverrides(std::move(other.queuedPostTextureOverrides)),
 		  postCommandLists(std::move(other.postCommandLists)),
+		  gameShaders(std::move(other.gameShaders)),
 		  originalDraw(std::move(other.originalDraw)),
 		  draws(std::move(other.draws)),
 		  dispatches(std::move(other.dispatches)),
@@ -99,6 +101,7 @@ public:
 		vertexBuffers = other.vertexBuffers;
 		queuedPostTextureOverrides = other.queuedPostTextureOverrides;
 		postCommandLists = other.postCommandLists;
+		gameShaders = other.gameShaders;
 		originalDraw = other.originalDraw;
 		draws = other.draws;
 		dispatches = other.dispatches;
@@ -127,6 +130,7 @@ public:
 		vertexBuffers = std::move(other.vertexBuffers);
 		queuedPostTextureOverrides = std::move(other.queuedPostTextureOverrides);
 		postCommandLists = std::move(other.postCommandLists);
+		gameShaders = std::move(other.gameShaders);
 		originalDraw = std::move(other.originalDraw);
 		draws = std::move(other.draws);
 		dispatches = std::move(other.dispatches);
@@ -233,6 +237,7 @@ public:
 		postCommandLists.clear();
 		originalDraw = {};
 		draws.clear();
+		gameShaders.clear();
 		dispatches.clear();
 		drawSrvPatches.clear();
 		drawSrvApplyState.ResetForDraw();
@@ -307,6 +312,11 @@ public:
 		UINT groupsY = 0;
 		UINT groupsZ = 0;
 	};
+	struct GameShaderInvocation {
+		std::vector<DrawCall> draws;
+		std::vector<std::shared_ptr<const Bunny::PresetCommand>> presets;
+	};
+	std::vector<GameShaderInvocation> gameShaders;
 	DrawCall originalDraw;
 	std::vector<DrawCall> draws;
 	std::vector<DispatchCall> dispatches;

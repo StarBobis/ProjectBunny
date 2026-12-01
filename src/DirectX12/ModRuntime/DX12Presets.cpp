@@ -135,35 +135,6 @@ void ReadPresetSettings(Presets &presets, const IniDocument &ini, std::vector<st
 
 } // namespace Bunny
 
-// Only draw-triggered elements with preset commands need to retain both phases.
-// The same parsed INI entries supply the signal identity to every executor.
-void BindDeferredPresetBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements)
-{
-	std::vector<std::wstring> roots;
-	for (const auto &[name, spec] : elements) {
-		const auto *section = ini.FindSection(name.c_str());
-		if (!spec.callerGraphics && spec.hasStage[0] && spec.hasStage[4] && section &&
-			std::ranges::any_of(section->entries, [](const auto &entry) { return bool(entry.presetCommand); }))
-			roots.push_back(name);
-	}
-	using Bodies = std::unordered_map<std::wstring, Bunny::PhasedCommandList>;
-	auto bodies = Bunny::CompilePhasedCommandLists<Bodies>(ini, std::move(roots), true,
-		[](const auto &) { return true; },
-		[](const auto &action) { return action.kind != Bunny::CommandListActionKind::Run; });
-	for (auto &[name, spec] : elements) {
-		if (const auto found = bodies.find(Bunny::IniDocumentText::ToLower(name)); found != bodies.end()) {
-			const auto isDraw = [](const auto &action) {
-				using Kind = Bunny::CommandListActionKind;
-				return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed || Bunny::IsAutomaticDraw(action.kind) ||
-					Bunny::IsIndirectGraphicsDraw(action.kind) ||
-					action.kind == Kind::DrawFromCaller || action.kind == Kind::DrawIndexedFromCaller;
-			};
-			spec.hasDrawCommand |= std::ranges::any_of(found->second.pre, isDraw) || std::ranges::any_of(found->second.post, isDraw);
-			spec.deferredPresetBody = std::make_shared<Bunny::PhasedCommandList>(found->second);
-		}
-	}
-}
-
 bool DX12CommandListExecutor::PrepareDeferredPresetDraw(const Bunny::PhasedCommandList &body,
 	DX12ModIaReplacement::CustomElementRecord &record)
 {

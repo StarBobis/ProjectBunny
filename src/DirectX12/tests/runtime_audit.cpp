@@ -3552,7 +3552,11 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	std::filesystem::remove(dir);
 }
 
-void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device, bool onlyGraphicsPresets = false)
+#include "game_graphics_shaders.inc"
+
+enum class SwapChainAudit { Full, PresentPresets, GameShaders };
+
+void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device, SwapChainAudit audit = SwapChainAudit::Full)
 {
 	auto first = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto second = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -3576,12 +3580,15 @@ void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device, bool onlyGraphi
 	ComPtr<ID3D12CommandQueue> held;
 	held.Attach(DX12SwapChainQueues::Acquire(chain.Get()));
 	Require(held.Get() == first.Get(), "creation queue");
-	if (onlyGraphicsPresets) {
+	if (audit != SwapChainAudit::Full) {
 		Check(chain->Present(0, 0));
 		ComPtr<IDXGISwapChain3> current;
 		Check(chain.As(&current));
 		try {
-			TestDeferredGraphicsPresetSignals(device, first.Get(), current.Get());
+			if (audit == SwapChainAudit::GameShaders)
+				TestGameGraphicsShaders(device, first.Get(), wrapped.Get(), current.Get());
+			else
+				TestDeferredGraphicsPresetSignals(device, first.Get(), current.Get());
 		} catch (...) {
 			Drain(device, first.Get());
 			throw;
@@ -9463,8 +9470,12 @@ int main(int argc, char **argv)
 			TestGpuTimelineReload(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--game-graphics-shaders")) {
+			TestSwapChain(factory.Get(), device.Get(), SwapChainAudit::GameShaders);
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--graphics-preset-signals")) {
-			TestSwapChain(factory.Get(), device.Get(), true);
+			TestSwapChain(factory.Get(), device.Get(), SwapChainAudit::PresentPresets);
 			puts("PASS DX12 drawn graphics preset signals");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}

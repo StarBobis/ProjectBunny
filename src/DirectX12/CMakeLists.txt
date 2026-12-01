@@ -369,6 +369,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
             "${PROJECT_SOURCE_DIR}/third_party/dxc/dxil.dll" "$<TARGET_FILE_DIR:dx12_runtime_audit>"
         VERBATIM)
     add_test(NAME dx12_runtime_audit COMMAND dx12_runtime_audit)
+    add_test(NAME dx12_game_graphics_shaders COMMAND dx12_runtime_audit --game-graphics-shaders)
     add_test(NAME dx12_graphics_preset_signals COMMAND dx12_runtime_audit --graphics-preset-signals)
     add_test(NAME dx12_random_expression COMMAND dx12_runtime_audit --random-expression)
     add_test(NAME dx12_gpu_timeline_reload COMMAND dx12_runtime_audit --gpu-timeline-reload)
@@ -397,7 +398,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_pipeline_lifetime COMMAND dx12_runtime_audit --pipeline-lifetime)
     add_test(NAME dx12_cached_compute_pipeline COMMAND dx12_runtime_audit --cached-compute-pipeline)
     add_test(NAME dx12_async_barrier_collect COMMAND dx12_runtime_audit --async-barrier-collect)
-    set_tests_properties(dx12_runtime_audit dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_gpu_indexed_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays
+    set_tests_properties(dx12_runtime_audit dx12_game_graphics_shaders dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_gpu_indexed_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_bound_srv_formats dx12_physical_descriptor_shadow
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
         dx12_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
