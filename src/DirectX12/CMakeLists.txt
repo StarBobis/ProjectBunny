@@ -179,6 +179,8 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12GraphicsTextureCopy.cpp
     ModRuntime/DX12CustomCompute.cpp
     ModRuntime/DX12KeyCommandLists.cpp
+    ModRuntime/DX12Presets.h
+    ModRuntime/DX12Presets.cpp
     ModRuntime/DX12DispatchCommandLists.cpp
     ModRuntime/DX12PresentCommandLists.cpp
     Core/Models/DX12PipelineStream.h

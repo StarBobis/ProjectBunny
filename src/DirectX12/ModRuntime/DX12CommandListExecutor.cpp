@@ -151,7 +151,12 @@ bool IaTriggeredCandidatesDependOnActivePreSkin(
 }
 
 
-void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
+bool DX12ModHasPresets()
+{
+	return gHasPresets.load(std::memory_order_acquire);
+}
+
+void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input, bool keysProcessed)
 {
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
 		return;
@@ -169,10 +174,11 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 	// Frame-variable collection (window/cursor snapshot + ~20 global writes
 	// per frame) only matters when command lists can actually read the
 	// variables; skip the whole snapshot when the mod has none.
-	if (gHasCommandLists.load(std::memory_order_relaxed) || gHasKeyBindings.load(std::memory_order_relaxed))
+	if (!keysProcessed && (gHasCommandLists.load(std::memory_order_relaxed) || gHasKeyBindings.load(std::memory_order_relaxed)))
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
 	MarkFrameBoundaryStage("key_bindings");
-	ProcessDx12KeyBindingsForFrame(swapChain, input);
+	if (!keysProcessed)
+		ProcessDx12KeyBindingsForFrame(swapChain, input);
 	MarkFrameBoundaryStage("pre_skin_clear");
 
 	std::vector<ID3D12Resource*> releasePreSkinResources;
@@ -1275,6 +1281,90 @@ void ApplyIaResourceBarriers(
 }
 
 
+const std::vector<DX12ResolvedGraphicsSrvBinding> *DX12CommandListExecutor::ResolveTargetBindings(
+	const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target,
+	const DX12TextureOverrideTargetCacheKey &key, std::vector<DX12ResolvedGraphicsSrvBinding> &scratch)
+{
+	const auto overridden = mShaderResourceOverrideBindingsByTarget.find(key);
+	if (overridden != mShaderResourceOverrideBindingsByTarget.end())
+		return &overridden->second.bindings;
+	if (target.kind == Bunny::CommandListTargetKind::ShaderResource &&
+		(target.stage == Bunny::CommandListShaderStage::Pixel || target.stage == Bunny::CommandListShaderStage::Vertex))
+		return GetResolvedGraphicsSrvBindingsForTarget(target);
+
+	std::vector<DX12CurrentShaderResourceBinding> bindings;
+	if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList,
+			target.stage == Bunny::CommandListShaderStage::Compute, DescriptorRangeTypeForTarget(target.kind),
+			target.slot, 0, &bindings) || bindings.empty())
+		return nullptr;
+	ResolveGraphicsSrvBindings(!snapshot.textureOverridesByHash.empty(), mCommandList, mDevice, bindings, &scratch);
+	return &scratch;
+}
+
+bool DX12CommandListExecutor::ReadDrawHasOverride()
+{
+	observedDynamicCommandState = true;
+	if (!mCommandList || !mReplacement)
+		return true;
+	auto &memo = mReplacement->drawHasOverride;
+	if (!memo) {
+		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+		memo = !snapshot || snapshot->drawOverrideGate.slots.empty() ||
+			(!snapshot->textureOverridesBySectionId.empty() &&
+			 std::any_of(snapshot->drawOverrideGate.slots.begin(), snapshot->drawOverrideGate.slots.end(),
+				[&](const auto &target) { return SlotHasDrawOverride(*snapshot, target); }));
+	}
+	return *memo;
+}
+
+bool DX12CommandListExecutor::SlotHasDrawOverride(const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target)
+{
+	const auto &call = mVm.call;
+	if (target.kind == Bunny::CommandListTargetKind::ShaderResource) {
+		const DX12TextureOverrideTargetCacheKey key{static_cast<UINT>(target.kind), static_cast<UINT>(target.stage), target.slot};
+		std::vector<DX12ResolvedGraphicsSrvBinding> scratch;
+		const auto *bindings = ResolveTargetBindings(snapshot, target, key, scratch);
+		return bindings && FindDescriptorTextureOverridesFromResolvedBindings(&snapshot, target, *bindings,
+			call.VertexCount, call.IndexCount, call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance, nullptr);
+	}
+
+	// The gate checks the bound resource even if its matching override has no IA action.
+	auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+	auto *ia = runtime ? &runtime->ia : nullptr;
+	uint32_t hash = 0;
+	if (target.kind == Bunny::CommandListTargetKind::IndexBuffer) {
+		if (snapshot.drawOverrideGate.regionHashes)
+			return mCurrentIaState.hasIndexBuffer ? bool(mCurrentIaState.indexView.BufferLocation) :
+				ia && ia->hasIndexBuffer && ia->indexBuffer.BufferLocation;
+		if (mCurrentIaState.hasIndexBuffer && !mCurrentIaState.indexHash) {
+			const auto &view = mCurrentIaState.indexView;
+			hash = DX12HashIaBufferContentView(view.BufferLocation, view.SizeInBytes, 0, view.Format, 0);
+		} else {
+			hash = mCurrentIaState.hasIndexBuffer ? mCurrentIaState.indexHash :
+				DX12CommandListRuntime::GetOrBuildCachedIndexViewHash(ia);
+		}
+	} else {
+		const auto *vertex = FindIaVertexSlot(mCurrentIaState, target.slot);
+		if (snapshot.drawOverrideGate.regionHashes)
+			return vertex ? bool(vertex->vertexView.BufferLocation) :
+				ia && ia->hasVertexBuffer[target.slot] && ia->vertexBuffers[target.slot].BufferLocation;
+		if (vertex && !vertex->hash) {
+			const auto &view = vertex->vertexView;
+			hash = DX12HashIaBufferContentView(view.BufferLocation, view.SizeInBytes, view.StrideInBytes, 0, target.slot);
+		} else {
+			hash = vertex ? vertex->hash : DX12CommandListRuntime::GetOrBuildCachedVertexViewHash(ia, target.slot);
+		}
+	}
+	if (!hash)
+		return false;
+	const auto bucket = snapshot.textureOverridesByHash.find(hash);
+	return bucket != snapshot.textureOverridesByHash.end() &&
+		std::any_of(bucket->second.begin(), bucket->second.end(), [&](const auto &candidate) {
+			return TextureOverrideMatchesDrawContext(*candidate.config, call.VertexCount, call.IndexCount,
+				call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance);
+		});
+}
+
 bool AppendResourceViewsForCommandList(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList, const DX12IaHashState &iaState,
 	const std::wstring &indexResource,
@@ -1652,7 +1742,7 @@ void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<
 {
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
 		return;
-	if (gHasKeyBindings.load(std::memory_order_acquire))
+	if (gHasKeyBindings.load(std::memory_order_acquire) || DX12ModHasPresets())
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
 	else if (!MigotoCommandVmUtils::PersistDirty())
 		return;
@@ -1675,16 +1765,23 @@ void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::option
 	}
 #endif
 	{
-		std::unique_lock lock(gKeyFrameMutex, std::try_to_lock);
-		if (lock && gLoaded) {
+		std::unique_lock lock(gKeyFrameMutex, std::defer_lock);
+		if (DX12ModHasPresets())
+			lock.lock(); // Each real Present must consume its signals, even during input injection.
+		if ((lock || lock.try_lock()) && gLoaded) {
 			MarkFrameBoundaryStage("key_bindings_locked");
+			const auto run = [swapChain](const std::wstring &name, bool post) {
+				DX12CommandListExecutor::RunKeyCommandPhase(name, post, 0, swapChain);
+			};
+			const auto presets = [&] { Bunny::UpdatePresets(gPresets, gKeyFrame, run, GetTickCount64); };
 			if (input && input->generation == gReloadGeneration) {
 				Bunny::MigotoKeyBindingUtils::ProcessBindings(gKeyBindings, gKeyFrame, DX12HuntingHotkeys::KeyDown, input->controllers,
-					[swapChain](const std::wstring &name, bool post) { DX12CommandListExecutor::RunKeyCommandPhase(name, post, 0, swapChain); },
-					GetTickCount64, input->blocked);
-			} else if (!gKeyFrame.pending.empty()) {
-				// Blocked or pre-reload input cannot deliver edges. Active transitions still advance.
-				gKeyFrame.Update(GetTickCount64());
+					run, GetTickCount64, input->blocked, presets);
+			} else {
+				// Blocked or pre-reload input cannot deliver edges. Presets and transitions still advance.
+				presets();
+				if (!gKeyFrame.pending.empty())
+					gKeyFrame.Update(GetTickCount64());
 			}
 			MarkFrameBoundaryStage("key_bindings_done");
 		}

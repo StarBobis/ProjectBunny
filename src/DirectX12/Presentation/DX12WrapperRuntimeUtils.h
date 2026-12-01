@@ -14,6 +14,22 @@
 class DX12WrapperRuntimeUtils
 {
 public:
+	// DX11 consumes presets after input callbacks but before [Present] pre.
+	// Configurations without presets retain the existing input sampling point.
+	static bool RunPresentPre(IDXGISwapChain *swapChain, DX12PresentCall &call,
+		std::optional<DX12FrameInput> &input, bool &keysProcessed)
+	{
+		keysProcessed = DX12ModHasPresets();
+		if (keysProcessed) {
+			input = DXGIHookRuntime::ConsumeUiActionsForFrame();
+			DX12ModProcessIdleFrameKeys(swapChain, input);
+		}
+		const bool composed = DX12ModRunPresentPhase(swapChain, call, false);
+		if (!keysProcessed)
+			input = DXGIHookRuntime::ConsumeUiActionsForFrame();
+		return composed;
+	}
+
 	static IUnknown *UnwrapD3D12Child(IUnknown *object)
 	{
 		return DX12Wrapper::Unwrap(object);
@@ -526,8 +542,9 @@ public:
 		// Load even on the skipAll path, before sampling keys under the new input policy.
 		DX12Runtime::PreparePresent();
 		DX12PresentCall presentCall;
-		const bool composed = DX12ModRunPresentPhase(swapChain, presentCall, false);
-		const auto input = DXGIHookRuntime::ConsumeUiActionsForFrame();
+		std::optional<DX12FrameInput> input;
+		bool keysProcessed;
+		const bool composed = RunPresentPre(swapChain, presentCall, input, keysProcessed);
 
 		static volatile LONG firstPresentLog = 0;
 		if (InterlockedCompareExchange(&firstPresentLog, 1, 0) == 0)
@@ -571,7 +588,8 @@ public:
 			DX12RuntimeState::IncrementPresentCount(frameTicks);
 			DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 			if (SUCCEEDED(skipHr))
-				DX12ModProcessIdleFrameKeys(swapChain, input);
+				if (!keysProcessed)
+					DX12ModProcessIdleFrameKeys(swapChain, input);
 			DX12HotPathState::Update();
 			DX12_PROF_ADD_US("Present.post_original_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_PROF_FRAME_LEAVE("PresentWrapper", swapChain, skipHr);
@@ -628,7 +646,7 @@ public:
 		DX12_PROF_ADD_US("Present.post_original_runtime", DX12_DIAG_ELAPSED_US(sliceBegin));
 
 				DX12_DIAG_QPC_RESET(sliceBegin);
-		DX12ModBeginFrame(swapChain, input);
+		DX12ModBeginFrame(swapChain, input, keysProcessed);
 		DX12ModRunPresentPhase(swapChain, presentCall, true);
 		DX12_PROF_ADD_US("Present.mod_begin_frame", DX12_DIAG_ELAPSED_US(sliceBegin));
 
@@ -677,8 +695,9 @@ public:
 		// Load even on the skipAll path, before sampling keys under the new input policy.
 		DX12Runtime::PreparePresent();
 		DX12PresentCall presentCall;
-		const bool composed = DX12ModRunPresentPhase(swapChain, presentCall, false);
-		const auto input = DXGIHookRuntime::ConsumeUiActionsForFrame();
+		std::optional<DX12FrameInput> input;
+		bool keysProcessed;
+		const bool composed = RunPresentPre(swapChain, presentCall, input, keysProcessed);
 
 		static volatile LONG firstPresent1Log = 0;
 		if (InterlockedCompareExchange(&firstPresent1Log, 1, 0) == 0)
@@ -713,7 +732,8 @@ public:
 			DX12RuntimeState::IncrementPresentCount(frameTicks);
 			DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 			if (SUCCEEDED(skipHr))
-				DX12ModProcessIdleFrameKeys(swapChain, input);
+				if (!keysProcessed)
+					DX12ModProcessIdleFrameKeys(swapChain, input);
 			DX12HotPathState::Update();
 			DX12_PROF_ADD_US("Present.post_original_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_PROF_FRAME_LEAVE("Present1Wrapper", swapChain, skipHr);
@@ -768,7 +788,7 @@ public:
 		DX12_PROF_ADD_US("Present.post_original_runtime", DX12_DIAG_ELAPSED_US(sliceBegin));
 
 				DX12_DIAG_QPC_RESET(sliceBegin);
-		DX12ModBeginFrame(swapChain, input);
+		DX12ModBeginFrame(swapChain, input, keysProcessed);
 		DX12ModRunPresentPhase(swapChain, presentCall, true);
 		DX12_PROF_ADD_US("Present.mod_begin_frame", DX12_DIAG_ELAPSED_US(sliceBegin));
 

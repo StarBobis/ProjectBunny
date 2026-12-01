@@ -75,6 +75,10 @@ inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 	const Bunny::CommandFrameLimits *frameLimits = nullptr)
 {
 	switch (action.kind) {
+	case Bunny::CommandListActionKind::SignalPreset:
+		if (vm.Active() && action.presetCommand)
+			action.presetCommand->Run();
+		return true;
 	case Bunny::CommandListActionKind::ResetPerFrameLimit:
 		if (vm.Active()) {
 			if (auto *limit = Bunny::FindCommandFrameLimit(frameLimits, action.commandList, &action.value))
@@ -358,9 +362,17 @@ public:
 		mVm.shaderFilter = [](const void *context, size_t stage) {
 			return DX12ReadBoundShaderFilter(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, stage);
 		};
-		mVm.pixelSrvContext = this;
+		mVm.drawContext = this;
+		mVm.drawHasOverride = [](void *context) {
+			return static_cast<DX12CommandListExecutor *>(context)->ReadDrawHasOverride();
+		};
 		mVm.pixelSrvProperty = [](void *context, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty property) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadOriginalPixelSrvProperty(slot, property);
+		};
+		mVm.resourceDeclared = DX12NamedExtentResourceDeclared;
+		mVm.resourceExtent = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceExtent axis) {
+			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
+			return DX12ReadNamedResourceExtent(executor.mDevice, executor.mCommandList, executor.mComputeSession.get(), name, ns, axis);
 		};
 		mVm.resourceSize = [](const void *context, const std::wstring &name, std::wstring_view iniNamespace) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
@@ -1174,33 +1186,8 @@ public:
 				static_cast<uint32_t>(target.stage),
 				target.slot
 			};
-			auto overridden = mShaderResourceOverrideBindingsByTarget.find(cacheKey);
-			const std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindingsView = nullptr;
 			std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
-			if (overridden != mShaderResourceOverrideBindingsByTarget.end()) {
-				resolvedBindingsView = &overridden->second.bindings;
-			} else if (target.kind == Bunny::CommandListTargetKind::ShaderResource &&
-				(target.stage == Bunny::CommandListShaderStage::Vertex ||
-				 target.stage == Bunny::CommandListShaderStage::Pixel)) {
-				resolvedBindingsView = GetResolvedGraphicsSrvBindingsForTarget(target);
-			} else {
-				std::vector<DX12CurrentShaderResourceBinding> bindings;
-				if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
-						mCommandList,
-						target.stage == Bunny::CommandListShaderStage::Compute,
-						DescriptorRangeTypeForTarget(target.kind),
-						target.slot,
-						0,
-						&bindings) || bindings.empty()) {
-					return;
-				}
-				ResolveGraphicsSrvBindings(
-					!snapshot->textureOverridesByHash.empty(), mCommandList,
-					mDevice,
-					bindings,
-					&resolvedBindings);
-				resolvedBindingsView = &resolvedBindings;
-			}
+			const auto *resolvedBindingsView = ResolveTargetBindings(*snapshot, target, cacheKey, resolvedBindings);
 			if (!resolvedBindingsView || resolvedBindingsView->empty())
 				return;
 
@@ -1404,6 +1391,12 @@ public:
 		}
 		return &mGraphicsSrvBindings;
 	}
+
+	bool ReadDrawHasOverride();
+	bool SlotHasDrawOverride(const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target);
+	const std::vector<DX12ResolvedGraphicsSrvBinding> *ResolveTargetBindings(
+		const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target,
+		const DX12TextureOverrideTargetCacheKey &key, std::vector<DX12ResolvedGraphicsSrvBinding> &scratch);
 
 	UINT64 ReadOriginalPixelSrvProperty(UINT slot, MigotoCommandVmUtils::PixelSrvProperty property)
 	{
@@ -1958,6 +1951,17 @@ public:
 		ID3D12GraphicsCommandList *list = nullptr, DX12CustomComputeSession *session = nullptr,
 		std::optional<UINT64> generation = {}, Bunny::ResourceCopyAdmission *admission = nullptr);
 
+	void ApplyUavClear(const Bunny::CommandListAction &action, UINT64 generation)
+	{
+		observedDynamicCommandState = true;
+		if (!mExecuteCommands || !action.clearValues || !mDevice || !mCommandList)
+			return;
+		if (!mComputeSession)
+			mComputeSession = std::make_unique<DX12CustomComputeSession>();
+		if (DX12ClearNamedComputeBuffer(mDevice, mCommandList, action.resource, *action.clearValues, *mComputeSession, generation))
+			mChanged = true;
+	}
+
 	void ApplyResourceAssignment(const Bunny::CommandListAction &action)
 	{
 		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
@@ -2385,6 +2389,11 @@ public:
 
 	bool ApplyVmAction(const Bunny::CommandListAction &action, bool includePost)
 	{
+		if (action.kind == Bunny::CommandListActionKind::ClearUav) {
+			if (mVm.Active())
+				ApplyUavClear(action, mReloadGeneration);
+			return true;
+		}
 		if (action.kind == Bunny::CommandListActionKind::ResetPerFrameLimit) {
 			observedDynamicCommandState = true;
 			const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
@@ -2403,6 +2412,10 @@ public:
 					rule.match.semantic_index = static_cast<UINT>(value);
 				}
 			}
+			return true;
+		}
+		if (action.kind == Bunny::CommandListActionKind::SignalPreset && !mExecuteCommands) {
+			observedDynamicCommandState = true;
 			return true;
 		}
 		if (!ApplyDx12CommandVmAction(mVm, action, includePost))
