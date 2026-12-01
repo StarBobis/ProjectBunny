@@ -417,9 +417,16 @@ def run(client, target, work):
     require(hash_job["dhash"] == "ffffffffffffffff" and hash_job["mip"] == 0, hash_job)
 
     call("resource_trace", frames=120, stacks=True)
+    workload_log = work / "workload.log"
+    log_offset = workload_log.stat().st_size
     call("capture", kind="VB")
     done = until(lambda: call("capture_status"), lambda value: value["state"] != "pending")
     require(done["state"] == "ready" and done["items"], done)
+    if (work / "debug-layer").exists():
+        with workload_log.open("rb") as log:
+            log.seek(log_offset)
+            mismatches = [line for line in log if b"ResourceBarrier: Before state" in line]
+        require(not mismatches, mismatches)
     row = next(item for item in done["items"] if item.get("file"))
     files = call("frame_analysis_files", limit=128)
     require(row["artifact"] in files["items"], (row, files))
