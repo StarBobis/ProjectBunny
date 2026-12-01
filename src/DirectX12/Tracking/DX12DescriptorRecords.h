@@ -51,6 +51,8 @@ public:
 
 struct DX12StaticTextureView {
 	UINT64 identity = 0;
+	// Zero for a private file upload. Game-backed replacements keep the allocation whose barriers apply.
+	UINT64 gameAllocation = 0;
 	ID3D12Device *device = nullptr; // Owned by the texture and descriptor heap.
 	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
 	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};

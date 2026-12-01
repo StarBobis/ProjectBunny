@@ -50,6 +50,22 @@
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
 
+## 2026-12-01 交接 · 第 74 轮
+
+基线 `db9db1e`。图形槽的 `ref` 捕获现在从实际绑定的描述符槽取得纹理和视图。写入时已被 TextureOverride 替换的 SRV 沿用该物理视图的资源、CPU 描述符堆和格式，描述符复制与 F10 后继续使用原槽也遵循这一规则。普通游戏纹理仍按分配代际取得引用。现有的两级槽查询、静态替换视图、文件上传同步、命令列表保留机制以及 INI 解析均沿用原实现。[捕获实现](../src/DirectX12/ModRuntime/DX12LoadedResources.cpp) · [Mod 用法](../usage/dx12/resources.md#捕获当前纹理)
+
+替换来源也可以是另一个已捕获的游戏资源。写入静态描述符时保存该物理资源的分配代际，再次捕获时根据最终视图重新计算子资源范围。独立 CS 据此检查和恢复实际被读取的纹理状态。文件上传产生的纹理由上传队列同步，不依赖游戏原图在当前列表上的屏障。用于 Hunting 和 TextureOverride 匹配的逻辑资源标识仍取自游戏。
+
+WARP 原生回归为隔离样例提供了逻辑纹理的 Hash，随后由真实 INI、DDS 加载器、设备包装器和 GPU 执行。旧 sRGB 视图先复制到 CPU 堆，F10 换文件后再复制到可见堆并捕获。旧列表读出 `0x37373737`，直接写入的新线性视图读出 `0xa0a0a0a0`。另将原图替换为此前捕获的游戏纹理，验证未观察到源纹理状态时跳过，补齐源纹理状态后读出 `0x04030201`。删除 DDS、清除描述符、重载配置并清理延迟引用后，重放旧列表仍取得原值。[原生回归](../src/DirectX12/tests/runtime_audit.cpp)
+
+打包 TIMING DLL 的 MCP 回归使用工作负载实际上传的渐变纹理，按原图 Hash `c1d31cff` 匹配。在图形 SRV 先后经过 `CopyDescriptors` 和 `CopyDescriptorsSimple` 后从 PS 捕获，由下一帧的独立 CS 读取。第 73 轮 DLL 在新增线性 DDS 用例读回原图 255。本轮分别读回线性 DDS 的 128、sRGB DDS 的 55，移除覆盖并重写描述符后回到原图的 255。三次均逐字节验证了随后游戏派发的 48 字节输出。[打包代理回归](../scripts/test-dx12-mcp.py)
+
+最终 DX12 CTest 通过 20/20。独立计算、计算蒙皮均通过 D3D12 调试层检查。TIMING 包 MCP 全流程、Hunting HUD、跨进程 ShaderRegex 缓存和 VitePress 构建通过。三个打包 DLL 的 SHA-256 均与构建输出一致，`d3d12.dll` 为 `79EA1ED82C5EC328EF0B00AB9C610024735F2335F15CD93871BF38BC2A69D715`。日志见 `build/r74-{baseline,verified-build,verified-native-final,verified-preskin,verified-ctest,package,live-final,hud,regex,docs}.log`。
+
+DX11 源码无修改。完整 CTest 首跑时 `dx11_upstream_regression` 达到 60 秒上限。单独复跑整套，保持原超时与断言，17/17 通过，其中该项耗时 38.91 秒。两次结果分别见 `build/r74-dx11.log` 和 `build/r74-dx11-verified.log`。
+
+下一轮优先处理同一条绘制命令链内先执行 `ps-tN = ResourceA`，再执行 `ResourceB = ref ps-tN` 的顺序语义。该路径暂存待应用的绘制替换，与本轮验证的描述符写入时替换属于不同入口。应分别验证直接绘制、嵌套 CommandList、失效与恢复，再由独立 CS 读取 B。七个功能域整体仍估约完成 55%，剩余约 45%，硬件 GPU 与目标游戏复测待进行。
+
 ## 2026-12-01 交接 · 第 73 轮
 
 基线 `5954132`。独立 CustomShader 可以用 `cs-tN = Resource名称` 读取先前从 `ps-tM` 或 `vs-tM` 保存的游戏纹理。图形捕获沿用现有命令解析和引用赋值入口，按分配代际取得活动资源，保留 SRV 的格式、分量映射、mip、数组切片和采样数。重新捕获成功后替换该名称的引用，已录制的派发继续持有原资源及描述符。DX11 后端无修改。[Mod 用法](../usage/dx12/resources.md#捕获当前纹理) · [计算绑定](../src/DirectX12/ModRuntime/DX12CustomCompute.cpp)

@@ -334,7 +334,7 @@ int main()
 
 	D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
 	srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-	srvDesc.NumDescriptors = 10;
+	srvDesc.NumDescriptors = 11;
 	srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 	ComPtr<ID3D12DescriptorHeap> srvHeap;
 	Require(device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap)), "SRV heap");
@@ -413,6 +413,9 @@ int main()
 	device->CreateConstantBufferView(&staticCb, tableCpu);
 
 	const UINT srvStride = device->GetDescriptorHandleIncrementSize(srvDesc.Type);
+	const D3D12_DESCRIPTOR_HEAP_DESC captureStagingDesc{srvDesc.Type, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+	ComPtr<ID3D12DescriptorHeap> captureStaging;
+	Require(device->CreateDescriptorHeap(&captureStagingDesc, IID_PPV_ARGS(&captureStaging)), "capture SRV copy source");
 	D3D12_CPU_DESCRIPTOR_HANDLE typedCpu{tableCpu.ptr + srvStride}, structCpu{typedCpu.ptr + srvStride}, rawCpu{structCpu.ptr + srvStride};
 	D3D12_SHADER_RESOURCE_VIEW_DESC typed{};
 	typed.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -673,7 +676,17 @@ int main()
 		const bool captureTexture = Requested(L"captured-graphics-texture");
 		if (captureTexture) {
 			Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-			list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+			auto graphicsSrv = srvHeap->GetGPUDescriptorHandleForHeapStart();
+			if (Requested(L"capture-copied-texture")) {
+				auto src = captureStaging->GetCPUDescriptorHandleForHeapStart();
+				const D3D12_CPU_DESCRIPTOR_HANDLE copy{src.ptr + srvStride};
+				const D3D12_CPU_DESCRIPTOR_HANDLE dst{srvHeap->GetCPUDescriptorHandleForHeapStart().ptr + 10 * srvStride};
+				device->CreateShaderResourceView(texture.Get(), nullptr, src);
+				device->CopyDescriptors(1, &copy, nullptr, 1, &src, nullptr, srvDesc.Type);
+				device->CopyDescriptorsSimple(1, dst, copy, srvDesc.Type);
+				graphicsSrv.ptr += 10 * srvStride;
+			}
+			list->SetGraphicsRootDescriptorTable(0, graphicsSrv);
 		}
 		const D3D12_VIEWPORT viewport{0, 0, 64, 64, 0, 1};
 		const D3D12_RECT scissor{0, 0, 64, 64};

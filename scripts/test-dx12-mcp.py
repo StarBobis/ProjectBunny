@@ -863,6 +863,20 @@ def run(client, target, work):
     captured_image = (f"[ShaderOverrideCaptureImage]\nhash={int(draw['ps'], 16):016x}\nrun=CommandListCaptureImage\n"
                       "[CommandListCaptureImage]\nResourceGameImage=ref ps-t3\n[ResourceGameImage]\n")
     check_uncaptured_uav(struct.pack("<I", 207) + bytes(44), "cs-t8=ResourceGameImage", captured_image, capture_previous_draw=True)
+    # Write an independent graphics descriptor on each frame. The proxy matches
+    # the real game texture hash at CreateShaderResourceView, then the workload
+    # copies the physical SRV twice. The original compute t1 stays untouched.
+    copied_marker = work / "capture-copied-texture"
+    copied_marker.touch()
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> image:register(t8); RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){dst.Store(0,(uint)round(255*image.Load(int3(0,0,0)).r));}", encoding="ascii")
+    for mode, red in (("Linear", 128), ("sRGB", 55), (None, 255)):
+        replace = (f"[TextureOverrideGamePhysical]\nhash=c1d31cff\nthis=ResourceFile\n"
+                   f"[ResourceFile]\nfilename=gray.dds\ncolor_space={mode}\n") if mode else ""
+        check_uncaptured_uav(struct.pack("<I", red) + bytes(44), "cs-t8=ResourceGameImage", captured_image + replace,
+                             capture_previous_draw=True)
+    copied_marker.unlink()
     capture_marker.unlink()
 
     typed_output = ("RWBuffer<uint> dst:register(u1);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"

@@ -1859,7 +1859,7 @@ public:
 			if (!resolved.binding.hasDescriptor)
 				continue;
 			if (DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
-					mDevice, name, resolved.binding.descriptor))
+					mDevice, name, resolved.binding.descriptor.cpuHandle))
 				return true;
 		}
 		return false;

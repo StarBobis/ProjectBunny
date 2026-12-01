@@ -565,8 +565,7 @@ static bool ResolveResidentTexture(ID3D12Device *device, const ComputeBinding &b
 		const bool independent = binding.layout.dimension != D3D12_SRV_DIMENSION_UNKNOWN;
 		if (!entry.failed && entry.drawSrvCpu.ptr && entry.drawSrvHeap && entry.drawSrvTextureResource &&
 			entry.drawSrvDimension == static_cast<D3D12_SRV_DIMENSION>(binding.dimension) &&
-			(!independent || ((entry.drawSrvUploadResource || entry.capturedTexture.allocation) &&
-				binding.layout.Matches(entry.drawSrvDimension, entry.drawSrvFormat, 0, false) &&
+			(!independent || (binding.layout.Matches(entry.drawSrvDimension, entry.drawSrvFormat, 0, false) &&
 				(!binding.layout.sampleCount || entry.drawSrvTextureResource->GetDesc().SampleDesc.Count == binding.layout.sampleCount)))) {
 			resolved.capturedTexture = entry.capturedTexture;
 			resolved.resource = entry.drawSrvTextureResource;

@@ -154,7 +154,6 @@ public:
 class DX12DescriptorSummary
 {
 public:
-	UINT64 viewResourceGeneration = 0;
 	std::string kind;
 	SIZE_T cpuHandle = 0;
 	ID3D12Resource *resource = nullptr;

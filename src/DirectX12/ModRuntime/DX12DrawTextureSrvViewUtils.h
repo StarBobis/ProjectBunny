@@ -179,8 +179,9 @@ public:
 		}
 		// File textures have a typed allocation selected by the loader. Preserve
 		// its transfer function when borrowing the game's slice and mip range.
-		view.Format = resource->drawSrvUploadResource ? resource->drawSrvFormat :
-			DX12TextureHashUtils::CompatibleReplacementSrvFormat(resource->drawSrvFormat, InferViewFormatFromDescriptor(original));
+		view.Format = resource->capturedTexture.allocation ?
+			DX12TextureHashUtils::CompatibleReplacementSrvFormat(resource->drawSrvFormat, InferViewFormatFromDescriptor(original)) :
+			resource->drawSrvFormat;
 		if (view.Format == DXGI_FORMAT_UNKNOWN)
 			view.Format = resource->drawSrvFormat;
 		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;

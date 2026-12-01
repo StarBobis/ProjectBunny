@@ -650,6 +650,81 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 	return record;
 }
 
+bool DX12DrawTextureCaptureUtils::CaptureTextureToLoadedResource(
+	ID3D12Device *device, const std::wstring &name, SIZE_T cpuHandle)
+{
+	if (!device || name.empty() || !cpuHandle)
+		return false;
+	const UINT64 generation = DX12ModGetReloadGenerationFast();
+	DescriptorRecord slot;
+	if (!DX12DescriptorHeapShadowUtils::FindLatestDescriptor(cpuHandle, &slot))
+		return false;
+	// Resolve resource and descriptor from one slot version. The logical game
+	// resource can already be gone while the slot still owns the physical DDS.
+	Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+	auto allocation = slot.viewResourceGeneration;
+	if (slot.kindId == DescriptorKind::SRV_ID) {
+		const auto &replacement = slot.staticReplacement;
+		if (!replacement) {
+			texture.Attach(DX12AcquireTrackedViewResource(slot.resource, allocation));
+			if (slot.hasDesc)
+				view = slot.srv;
+		} else if (replacement->device == device) {
+			texture = replacement->resource;
+			heap = replacement->heap;
+			cpu = replacement->cpu;
+			view = replacement->desc;
+			allocation = replacement->gameAllocation;
+		}
+	}
+	ReleaseDescriptorRecordResources(&slot);
+	if (!texture)
+		return false;
+	const auto physical = texture->GetDesc();
+	if (physical.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		return false;
+	if (!heap && !slot.hasDesc)
+		view = DX12DefaultTextureSrv(physical);
+	DX12CapturedTextureRange range;
+	if (view.Format == DXGI_FORMAT_UNKNOWN || !range.Set(physical, view, allocation))
+		return false;
+	if (!heap) {
+		if (!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
+			return false;
+		cpu = heap->GetCPUDescriptorHandleForHeapStart();
+		device->CreateShaderResourceView(texture.Get(), slot.hasDesc ? &view : nullptr, cpu);
+	}
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	if (generation != gReloadGeneration) {
+		ReleaseSRWLockExclusive(&gModLock);
+		return false;
+	}
+	auto &entry = gLoadedResources[name];
+	ReleaseLoadedResourceObjects(&entry);
+	entry = DX12LoadedResource();
+	entry.name = name;
+	entry.path = L"<captured>";
+	entry.drawSrvWidth = static_cast<UINT>(physical.Width);
+	entry.drawSrvHeight = physical.Height;
+	entry.drawSrvMipLevels = physical.MipLevels;
+	entry.drawSrvFormat = view.Format;
+	entry.drawSrvDimension = view.ViewDimension;
+	entry.capturedTexture = range;
+	auto *saved = texture.Get();
+	entry.drawSrvTextureResource = texture.Detach();
+	entry.drawSrvHeap = heap.Detach();
+	entry.drawSrvCpu = cpu;
+	ReleaseSRWLockExclusive(&gModLock);
+	DX12_LOG("DX12ResourceAliasDiag",
+		"event=capture_saved name=%S resource=%p format=%u width=%u height=%u mips=%u",
+		name.c_str(), saved, static_cast<UINT>(view.Format), static_cast<UINT>(physical.Width),
+		physical.Height, physical.MipLevels);
+	return true;
+}
+
 std::shared_ptr<const DX12StaticTextureView> DX12ResolveStaticTextureReplacementSrv(
 	ID3D12Device *device, uint32_t originalHash, const DescriptorRecord &source)
 {
@@ -675,7 +750,7 @@ std::shared_ptr<const DX12StaticTextureView> DX12ResolveStaticTextureReplacement
 
 	Microsoft::WRL::ComPtr<ID3D12Resource> texture;
 	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-	UINT64 key = 0;
+	UINT64 key = 0, gameAllocation = 0;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	auto resident = gLoadedResources.find(name);
 	if (gReloadGeneration == table->reloadGeneration && resident != gLoadedResources.end() &&
@@ -690,6 +765,7 @@ std::shared_ptr<const DX12StaticTextureView> DX12ResolveStaticTextureReplacement
 				return result;
 			}
 			texture = loaded.drawSrvTextureResource;
+			gameAllocation = loaded.capturedTexture.allocation;
 		}
 	}
 	ReleaseSRWLockShared(&gModLock);
@@ -703,6 +779,7 @@ std::shared_ptr<const DX12StaticTextureView> DX12ResolveStaticTextureReplacement
 	static std::atomic<UINT64> nextViewIdentity{1};
 	view->identity = nextViewIdentity.fetch_add(1, std::memory_order_relaxed);
 	view->device = device;
+	view->gameAllocation = gameAllocation;
 	view->resource = std::move(texture);
 	view->desc = desc;
 	if (!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, view->heap.GetAddressOf()))

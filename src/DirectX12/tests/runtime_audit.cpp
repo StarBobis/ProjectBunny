@@ -5254,14 +5254,16 @@ void TestCapturedTextureRanges()
 void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
 	const std::filesystem::path &shader, ID3D12RootSignature *computeRoot, ID3D12PipelineState *pipeline)
 {
-	{
+	const auto reload = [&](std::string_view overrides = {}) {
 		std::ofstream ini(iniPath);
 		ini << "[CommandListCaptureImage]\nResourceImage=ref ps-t3\n[ResourceImage]\n"
 			"[ResourcePixels]\ntype=RWBuffer\nformat=R32_UINT\narray=1\n[CustomShaderCaptured]\ncs="
-			<< shader.filename().string() << "\ncs-t1=ResourceImage\ncs-t2=ResourceImage\ncs-u0=ResourcePixels\ndispatch=1,1,1\n";
-	}
-	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load named game texture configuration");
-	DX12ModRefreshRuntimeStateAfterReload();
+			<< shader.filename().string() << "\ncs-t1=ResourceImage\ncs-t2=ResourceImage\ncs-u0=ResourcePixels\ndispatch=1,1,1\n" << overrides;
+		ini.close();
+		Require(DX12ModRuntimeLoad(iniPath.c_str()), "load named game texture configuration");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	reload();
 	D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT};
 	D3D12_RESOURCE_DESC image{};
 	image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -5310,16 +5312,19 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commands.list.Get()));
 		return RunNamedCommandList(device, native, name, &result, &pending);
 	};
-	const auto captureView = [&](List &commands, UINT slot) {
+	const auto bindView = [&](List &commands, UINT slot) {
 		ID3D12DescriptorHeap *heaps[]{heap.Get()};
 		commands.list->SetDescriptorHeaps(1, heaps);
 		commands.list->SetGraphicsRootSignature(graphicsRoot.Get());
 		auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
 		gpu.ptr += UINT64(slot) * stride;
 		commands.list->SetGraphicsRootDescriptorTable(0, gpu);
+	};
+	const auto captureView = [&](List &commands, UINT slot) {
+		bindView(commands, slot);
 		run(commands, L"CommandListCaptureImage");
 		const auto found = gLoadedResources.find(L"ResourceImage");
-		Require(found != gLoadedResources.end() && found->second.capturedTexture.allocation,
+		Require(found != gLoadedResources.end() && found->second.capturedTexture.mipCount,
 			"capture the actual graphics root table through the INI ref command");
 	};
 	const auto prepare = [&](List &commands) {
@@ -5406,6 +5411,73 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	replay(old, graphics.Get(), 0x0d0c0b0a);
 	replay(fresh, compute.Get(), 0x04030201);
 	replay(old, graphics.Get(), 0x0d0c0b0a);
+
+	// The game continues to identify this slot by its logical texture while
+	// the native descriptor can point to a file or a different game texture.
+	ComPtr<ID3D12Resource> logical;
+	Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &image, copyDst, nullptr, IID_PPV_ARGS(&logical)));
+	const auto file = iniPath.parent_path() / (shader.stem().wstring() + L"-captured.dds");
+	const std::string rule = "[TextureOverrideCarrier]\nhash=c5de0074\nthis=ResourceSource\n[ResourceSource]\n";
+	const auto seedLogical = [&] {
+		Require(DX12CacheTextureHash(DX12WrapperRuntimeUtils::UnwrapResource(logical.Get()), 0xc5de0074, &image, "audit"),
+			"seed only the texture hash for write-time replacement");
+	};
+	const auto firstSlot = heap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_DESCRIPTOR_HEAP_DESC stagingDesc{visible.Type, 2};
+	ComPtr<ID3D12DescriptorHeap> staging;
+	Check(wrapped->CreateDescriptorHeap(&stagingDesc, IID_PPV_ARGS(&staging)));
+	const auto stagingSlot = staging->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE savedSlot{stagingSlot.ptr + stride};
+	view.Texture2DArray = {0, 1, 0, 1};
+	WriteSinglePixelDds(file, 0xff000080);
+	reload(rule + "color_space=sRGB\nfilename=" + file.filename().string() + "\n");
+	seedLogical();
+	wrapped->CreateShaderResourceView(logical.Get(), &view, stagingSlot);
+	wrapped->CopyDescriptors(1, &savedSlot, nullptr, 1, &stagingSlot, nullptr, visible.Type);
+
+	List srgb(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), linear(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	WriteSinglePixelDds(file, 0xff0000a0);
+	reload(rule + "color_space=Linear\nfilename=" + file.filename().string() + "\n");
+	seedLogical();
+	// First capture the copied old descriptor *after* its original file was replaced.
+	wrapped->CopyDescriptorsSimple(1, firstSlot, savedSlot, visible.Type);
+	prepare(srgb);
+	captureView(srgb, 0);
+	dispatch(srgb);
+	Check(srgb.list->Close());
+	wrapped->CreateShaderResourceView(logical.Get(), &view, firstSlot);
+	prepare(linear);
+	captureView(linear, 0);
+	dispatch(linear);
+	Check(linear.list->Close());
+
+	reload(rule + "[CommandListSelectSource]\nResourceSource=ref ps-t3\n");
+	seedLogical();
+	List chained(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	bindView(chained, 1);
+	run(chained, L"CommandListSelectSource");
+	view.Texture2DArray = {1, 2, 1, 2};
+	wrapped->CreateShaderResourceView(logical.Get(), &view, firstSlot);
+	prepare(chained);
+	captureView(chained, 0);
+	Require(!run(chained, L"CustomShaderCaptured"), "a game-backed physical replacement still requires observed states");
+	transition(chained, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, copyDst, copySrc);
+	dispatch(chained);
+	transition(chained, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, copySrc, copyDst);
+	Check(chained.list->Close());
+
+	std::filesystem::remove(file);
+	reload();
+	wrapped->CreateShaderResourceView(nullptr, &view, firstSlot);
+	staging.Reset();
+	logical.Reset();
+	for (LONG frame = 0; frame <= RetiredLoadedResourcePresentDelay; ++frame)
+		DX12RuntimeState::IncrementPresentCount(DX12RuntimeState::BeginPresent());
+	RetireExpiredLoadedResources();
+	replay(srgb, graphics.Get(), 0x37373737);
+	replay(linear, graphics.Get(), 0xa0a0a0a0);
+	replay(chained, graphics.Get(), 0x04030201);
+	replay(srgb, graphics.Get(), 0x37373737);
 }
 
 void TestRecordedFileTexture(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
@@ -6297,8 +6369,9 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		"dst[0]=c.r|(c.g<<8)|(c.b<<16)|(c.a<<24);}");
 	TestRecordedFileTexture(device, wrapped.Get(), path, fileShader, nativeRoot.Get(), nativePipeline.Get());
 	writeShader(fileShader, "Texture2DArray<float4> img[2]:register(t1);RWBuffer<uint> dst:register(u0);"
-		"[numthreads(1,1,1)] void main(){uint4 v=(uint4)round(255*float4(img[0].Load(int4(0,0,0,0)).r,"
-		"img[1].Load(int4(0,0,0,1)).r,img[0].Load(int4(0,0,1,0)).r,img[1].Load(int4(0,0,1,1)).r));"
+		"[numthreads(1,1,1)] void main(){uint w,h,n,m;img[0].GetDimensions(0,w,h,n,m);n=min(n-1,1);m=min(m-1,1);"
+		"uint4 v=(uint4)round(255*float4(img[0].Load(int4(0,0,0,0)).r,"
+		"img[1].Load(int4(0,0,0,m)).r,img[0].Load(int4(0,0,n,0)).r,img[1].Load(int4(0,0,n,m)).r));"
 		"dst[0]=v.x|(v.y<<8)|(v.z<<16)|(v.w<<24);}");
 	TestCapturedTextureRanges();
 	TestCapturedComputeTexture(device, wrapped.Get(), path, fileShader, nativeRoot.Get(), nativePipeline.Get());
