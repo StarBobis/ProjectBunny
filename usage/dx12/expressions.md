@@ -97,7 +97,7 @@ post x87 = $saved_x
 
 ## 读取命名资源的纹理属性
 
-在绘制或计算派发触发的命令列表中，可以用 `Resource名称->width`、`->height`、`->array` 和 `->mips` 读取命名资源的宽、高、数组层数和 mip 总数。下面的命令只为宽度为 2048 且包含多级 mip 的贴图切换采样槽。
+在绘制或计算派发触发的命令列表中，可以用 `Resource名称->width`、`->height`、`->array`、`->mips` 和 `->format` 读取命名资源的宽、高、数组层数、mip 总数和 DXGI 格式。下面的命令只为宽度为 2048 且包含多级 mip 的贴图切换采样槽。
 
 ```ini
 [CommandListCheckAlbedo]
@@ -115,6 +115,10 @@ Resource 段用整数显式填写的 `width`、`height`、`array` 和 `mips` 各
 | 三维纹理 | -4 | mip 总数 |
 | 缓冲 | -4 | -4 |
 | 已声明的空资源、缺失文件或 `null` | -2 | -2 |
+
+`->format` 返回 DXGI 格式编号，可以直接写 `if ResourceAlbedo->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB`。资源段填写的具体 `format` 优先，即使资源尚未加载也能读取。省略或填写 `UNKNOWN` 时，引用和拷贝沿用所保存的格式。纹理优先读取视图格式，例如在无类型纹理上捕获 sRGB 视图会返回 sRGB 格式。视图没有提供格式时读取纹理自身的格式。
+
+有格式的缓冲返回其 DXGI 格式。已存在的无格式缓冲（如结构化缓冲）返回 -1。缺少实际资源且没有格式声明时返回 -2。
 
 一维纹理的 `->height` 为 1。缓冲的宽、高返回 -4，空资源的宽、高返回 -2。引用未声明的 Resource 段会使整条表达式失效，式中的随机函数也不会取样。名称先在当前 INI 命名空间查找，再查找全局名称。可以写 `Resource\命名空间\名称->array` 指定作用域。
 

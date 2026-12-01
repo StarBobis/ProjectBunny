@@ -1366,78 +1366,98 @@ std::optional<DX12ComputeResourceRef> DX12ComputeResourceRef::CaptureSlot(D3D12_
 	return reference;
 }
 
-static auto FindExtentDeclaration(const DX12CommandExecutionRuntimeSnapshot &config,
+static auto FindResourceDeclaration(const DX12CommandExecutionRuntimeSnapshot &config,
 	const std::wstring &name, std::wstring_view iniNamespace)
 {
 	const auto scoped = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(iniNamespace));
-	auto entry = config.resourceExtents.find(SnapshotKey(scoped));
-	if (entry == config.resourceExtents.end() && scoped != name)
-		entry = config.resourceExtents.find(SnapshotKey(name));
+	auto entry = config.resourceProperties.find(SnapshotKey(scoped));
+	if (entry == config.resourceProperties.end() && scoped != name)
+		entry = config.resourceProperties.find(SnapshotKey(name));
 	return entry;
 }
 
-bool DX12NamedExtentResourceDeclared(const std::wstring &name, std::wstring_view iniNamespace)
+bool DX12NamedResourceDeclared(const std::wstring &name, std::wstring_view iniNamespace)
 {
 	const auto *config = LoadCommandExecutionRuntimeSnapshot();
-	return config && FindExtentDeclaration(*config, name, iniNamespace) != config->resourceExtents.end();
+	return config && FindResourceDeclaration(*config, name, iniNamespace) != config->resourceProperties.end();
 }
 
-// Use the whole allocation even when its SRV exposes fewer array slices or mips.
-static float ReadTextureExtent(const D3D12_RESOURCE_DESC &desc, migoto::ResourceExtent extent)
+static float ResourceFormatResult(DXGI_FORMAT format)
 {
-	switch (extent) {
-	case migoto::ResourceExtent::Width: return static_cast<float>(desc.Width);
-	case migoto::ResourceExtent::Height: return static_cast<float>(desc.Height);
-	case migoto::ResourceExtent::ArraySize:
+	return format == DXGI_FORMAT_UNKNOWN || format == DXGI_FORMAT_FORCE_UINT
+		? ResourcePropertyResult::UNKNOWN : static_cast<float>(format);
+}
+
+static float ReadBufferProperty(const DX12ComputeBufferSnapshot &buffer, migoto::ResourceProperty property)
+{
+	if (!buffer.resource)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	return property == migoto::ResourceProperty::Format ? ResourceFormatResult(buffer.format) : ResourcePropertyResult::NOT_A_TEXTURE;
+}
+
+static float ReadTextureProperty(ID3D12Resource *texture, DXGI_FORMAT viewFormat, migoto::ResourceProperty property)
+{
+	// A typed view can interpret a typeless allocation. Dimensions always describe the allocation.
+	if (property == migoto::ResourceProperty::Format && viewFormat != DXGI_FORMAT_UNKNOWN)
+		return ResourceFormatResult(viewFormat);
+	const auto desc = texture->GetDesc();
+	switch (property) {
+	case migoto::ResourceProperty::Width: return static_cast<float>(desc.Width);
+	case migoto::ResourceProperty::Height: return static_cast<float>(desc.Height);
+	case migoto::ResourceProperty::ArraySize:
 		return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
 			? ResourcePropertyResult::NOT_A_TEXTURE : static_cast<float>(desc.DepthOrArraySize);
-	case migoto::ResourceExtent::MipLevels: return static_cast<float>(desc.MipLevels);
+	case migoto::ResourceProperty::MipLevels: return static_cast<float>(desc.MipLevels);
+	case migoto::ResourceProperty::Format: return ResourceFormatResult(desc.Format);
 	}
 	return ResourcePropertyResult::UNKNOWN;
 }
 
-std::optional<float> DX12ReadNamedResourceExtent(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceExtent extent)
+std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceProperty property)
 {
 	const auto config = CommandExecutionRuntimeSnapshotTlsRef();
 	if (!config)
 		return {};
-	const auto entry = FindExtentDeclaration(*config, name, iniNamespace);
-	if (entry == config->resourceExtents.end())
+	const auto entry = FindResourceDeclaration(*config, name, iniNamespace);
+	if (entry == config->resourceProperties.end())
 		return {}; // DX11 rejects a resource section that was never declared.
-	const uint32_t declared = entry->second.DeclaredExtent(extent);
+	const uint32_t declared = entry->second.DeclaredProperty(property);
 	if (declared != UINT32_MAX)
-		return static_cast<float>(static_cast<int32_t>(declared));
+		return property == migoto::ResourceProperty::Format ? static_cast<float>(declared) : static_cast<float>(static_cast<int32_t>(declared));
 
 	// A failed recording-local buffer copy masks an older referent of the same name.
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
 	const auto *copies = RecordingSnapshots(native, false);
 	if (const auto *copy = FindBufferSnapshot(copies, entry->first, session))
-		return copy->resource ? ResourcePropertyResult::NOT_A_TEXTURE : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		return ReadBufferProperty(*copy, property);
 	auto resource = gResourceAliases.Resolve(entry->second.name);
 	if (!_wcsicmp(resource.c_str(), L"null"))
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	const auto key = SnapshotKey(resource);
 	if (resource != entry->second.name) {
-		const auto target = config->resourceExtents.find(key);
-		if (target != config->resourceExtents.end())
+		const auto target = config->resourceProperties.find(key);
+		if (target != config->resourceProperties.end())
 			resource = target->second.name;
 		if (const auto *copy = FindBufferSnapshot(copies, key, session))
-			return copy->resource ? ResourcePropertyResult::NOT_A_TEXTURE : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			return ReadBufferProperty(*copy, property);
 	}
 	if (session) {
-		if (session->writtenBuffers.contains(key))
-			return ResourcePropertyResult::NOT_A_TEXTURE;
+		const auto buffer = session->writtenBuffers.find(key);
+		if (buffer != session->writtenBuffers.end())
+			return ReadBufferProperty(buffer->second->view, property);
 		const auto texture = session->writtenTextures.find(key);
 		if (texture != session->writtenTextures.end())
-			return ReadTextureExtent(texture->second->resource->GetDesc(), extent);
+			return ReadTextureProperty(texture->second->resource.Get(), texture->second->format, property);
 	}
 	std::shared_ptr<const DX12TextureView> view;
 	const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(device, nullptr, nullptr, resource, view);
 	if (result == DX12NamedTextureResult::Resolved && view)
-		return ReadTextureExtent(view->resource->GetDesc(), extent);
-	return result == DX12NamedTextureResult::OtherResource && EnsureLoadedResourceForCommandList(device, resource)
-		? ResourcePropertyResult::NOT_A_TEXTURE : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		return ReadTextureProperty(view->resource.Get(), view->desc.Format, property);
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	if (result != DX12NamedTextureResult::OtherResource || !EnsureLoadedResourceForCommandList(device, resource, &format))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	return property == migoto::ResourceProperty::Format ? ResourceFormatResult(format) : ResourcePropertyResult::NOT_A_TEXTURE;
 }
 
 void DX12FinishRecordingComputeResources(ID3D12GraphicsCommandList *list, DX12RecordingComputeResources &recording)
