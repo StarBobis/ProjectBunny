@@ -6,6 +6,7 @@
 #include "Runtime/DX12GpuTimeline.h"
 
 #include "DX12WrapperCore.h"
+#include "Tracking/DX12SubmittedTextureLayouts.h"
 
 namespace DX12WrapperDetail
 {
@@ -26,6 +27,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			: WrapperBase(commandList)
 		{
 			mCommandList = commandList;
+			mTextureLayouts.Attach(commandList);
 		// Embed RuntimeState in the wrapper for O(1) access, as DX11 does.
 		DX12CommandListRuntime::RegisterDirectState(commandList, &mRuntimeState);
 		mRuntimeState.streamOutputTracked = true;
@@ -552,6 +554,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		// RAII scope: the old END line sat AFTER the return and never ran.
 		DX12_PROF_STAGE_SCOPE(CloseCmdList);
 			const HRESULT hr = DX12WrapperRuntimeUtils::CloseCommandList(mCommandList, mRuntimeState, mOrigClose);
+			mTextureLayouts.Close(hr);
 			if (mGpuTimeline)
 				DX12GpuTimeline::Seal(mGpuTimeline, hr);
 			return hr;
@@ -567,6 +570,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (SUCCEEDED(hr)) {
 				mGpuTimeline.reset();
 				mMcpRecording.Reset();
+				mTextureLayouts.Reset();
 				mPassBlocksCopy = false;
 				mPredicated = false;
 				mProtected = false;
@@ -923,6 +927,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 
 		void STDMETHODCALLTYPE ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers) override
 		{
+			mTextureLayouts.Legacy(NumBarriers, pBarriers);
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Barrier, NumBarriers);
 			const bool tracing = DX12Mcp::Tracing.load(std::memory_order_relaxed);
 			if ((tracing || DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) && pBarriers) {
@@ -1775,6 +1780,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				&textureStorage,
 				&bufferStorage,
 				&activeBarrierGroups);
+			mTextureLayouts.Enhanced(NumBarrierGroups, activeBarrierGroups);
 			mMcpRecording.Invalidate();
 			mRuntimeState.computeBufferStates.clear();
 			mRuntimeState.capturedTextureStates.Clear();
@@ -1876,6 +1882,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		CachedCommandListInterface<ID3D12GraphicsCommandList10> mCommandList10Interface;
 		// Embedded RuntimeState avoids a sharded map lookup, as in DX11.
 		DX12Mcp::ReadbackRecording mMcpRecording;
+		DX12SubmittedTextureLayouts::Recording mTextureLayouts;
 		DX12GpuTimeline::RecordingPtr mGpuTimeline;
 		DX12GpuTimeline::Scope MarkGpu(DX12GpuTimeline::Kind kind, UINT64 a = 0, UINT64 b = 0, UINT64 c = 0)
 		{

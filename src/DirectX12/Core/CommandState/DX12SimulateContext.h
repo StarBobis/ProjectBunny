@@ -10,6 +10,8 @@
 #include <memory>
 #include <unordered_map>
 
+#include "DX12StoreCbv.h"
+
 class DX12RecordingBufferSnapshots;
 class DX12RecordingComputeResources;
 
@@ -252,7 +254,7 @@ public:
 	bool compute = false;
 	bool usesRootRevisions = false;
 	UINT rangeType = UINT_MAX;
-	UINT64 bindingQuerySerial = 0;
+	UINT64 heapVersion = 0;
 	UINT64 descriptorQuerySerial = 0;
 	ID3D12DescriptorHeap *bindingsHeap = nullptr;
 	// Root-binding snapshot used for cache validation. Revisions/serial bump
@@ -283,15 +285,43 @@ public:
 	uint32_t descriptorHash = 0;
 };
 
+class DX12GraphicsSrvCacheKey
+{
+public:
+	ID3D12DescriptorHeap *heap = nullptr;
+	UINT64 heapVersion = 0;
+	UINT64 heapLifetimeSerial = 0;
+	UINT64 textureHashGeneration = 0;
+	UINT64 rootSerial = 0;
+
+	bool operator==(const DX12GraphicsSrvCacheKey &) const = default;
+};
+
 class DX12ResolvedGraphicsSrvRuntimeState
 {
 public:
 	bool valid = false;
-	bool usesRootRevisions = false;
-	UINT64 descriptorQuerySerial = 0;
-	std::vector<UINT> rootParameters;
-	std::vector<UINT64> rootRevisions;
+	DX12GraphicsSrvCacheKey key;
 	std::vector<DX12ResolvedGraphicsSrvBinding> bindings;
+};
+
+struct DX12BoundSrvObservations {
+	UINT64 epoch = 0;
+	UINT64 roots = 0;
+	bool signature = false, heap = false;
+
+	DX12BoundSrvObservations *Observe(UINT64 current) {
+		if (!(current & 1))
+			return nullptr;
+		if (epoch != current)
+			*this = {current};
+		return this;
+	}
+
+	bool CanRead(UINT64 current, UINT root, bool rootDescriptor) const {
+		return (current & 1) && current == epoch && signature && (rootDescriptor || heap) &&
+			root < 64 && (roots & (UINT64{1} << root));
+	}
 };
 
 class DX12SimulateContext
@@ -310,6 +340,8 @@ public:
 	bool streamOutputTracked = false;
 	UINT streamOutputMask = 0;
 	std::shared_ptr<DX12RecordingBufferSnapshots> recordingBufferSnapshots;
+	std::shared_ptr<DX12StoreCbv::Recording> storeCbv;
+	bool recordingClosed = false;
 	std::shared_ptr<DX12RecordingComputeResources> recordingComputeResources;
 	DX12CallerOutputs callerOutputs;
 	// Reused barrier scratch storage avoids one allocation/free cycle per API call.
@@ -326,10 +358,8 @@ public:
 
 	ID3D12DescriptorHeap *cbvSrvUavHeap = nullptr;
 	ID3D12DescriptorHeap *samplerHeap = nullptr;
-	// Cached CBV/SRV/UAV heap content version.  Re-read on every SetDescriptorHeaps
-	// instead of on every draw: DX12GetDescriptorHeapVersion takes the global
-	// descriptor lock plus a hash-map lookup, and draws outnumber heap changes by
-	// ~250x (988 vs 4 per frame in the target game).
+	// Heap version at SetDescriptorHeaps. Consumers of live descriptor contents
+	// use DX12GetDescriptorHeapVersion to observe later writes to the bound heap.
 	UINT64 cbvSrvUavHeapVersion = 0;
 	// Last raw SetDescriptorHeaps input. Lets CaptureDescriptorHeaps skip
 	// redundant GetDesc resolution when the game re-binds the identical heap
@@ -374,6 +404,7 @@ public:
 	// or an indirect command may leave the old values in the diagnostic shadow.
 	UINT64 rootBufferGeneration = 0, observedRootBuffers = 0;
 	UINT64 unknownIndirectRoots = 0;
+	DX12BoundSrvObservations srvObservations[2]{};
 	UINT64 inlineLayoutGeneration = 0, inlineWriteGeneration = 0;
 	std::array<UINT64, MaxRootParameters> inlineConstantWrites{};
 

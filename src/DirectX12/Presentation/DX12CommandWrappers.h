@@ -5,6 +5,7 @@
 #include "../Core/DX12DirectDrawConfig.h"
 
 #include "DX12WrapperCore.h"
+#include "Tracking/DX12SubmittedTextureLayouts.h"
 
 namespace DX12WrapperDetail
 {
@@ -16,6 +17,7 @@ namespace DX12WrapperDetail
 			: WrapperBase(queue)
 		{
 			mQueue = queue;
+			mLayoutQueue.Attach(queue);
 			mDesc = queue ? queue->GetDesc() : D3D12_COMMAND_QUEUE_DESC();
 			RegisterWrapperPointer(static_cast<ID3D12CommandQueue*>(this));
 			DX12CommandQueueState::Set(queue);
@@ -113,6 +115,8 @@ namespace DX12WrapperDetail
 
 		void STDMETHODCALLTYPE ExecuteCommandLists(UINT NumCommandLists, ID3D12CommandList *const *ppCommandLists) override
 		{
+			if (NumCommandLists)
+				mLayoutQueue.Observe();
 			DX12CollectRetiredPipelines();
 			if (IsDirectQueue()) {
 				DX12WrapperRuntimeUtils::ExecuteCommandLists(
@@ -170,6 +174,7 @@ namespace DX12WrapperDetail
 
 	public:
 		std::atomic<long> mRefCount{1};
+		DX12SubmittedTextureLayouts::QueueUse mLayoutQueue;
 		ID3D12CommandQueue *mQueue = nullptr;
 		D3D12_COMMAND_QUEUE_DESC mDesc = {};
 	};

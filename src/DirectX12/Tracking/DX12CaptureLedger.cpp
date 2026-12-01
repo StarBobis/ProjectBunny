@@ -1,6 +1,7 @@
 ﻿// DX12CaptureLedger: capture-session ledger event storage.
 // Split from DX12BindingTracking.cpp; implementation unit for its module.
 #include "DX12Core.h"
+#include "../Core/CommandState/DX12AnalysisOptions.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
 #include "DX12Runtime.h"
@@ -45,6 +46,7 @@ void DX12CaptureLedger::BeginCapture(UINT64 present)
 	CaptureSessionId.store(captureSessionId, std::memory_order_relaxed);
 	// Publish last: a lock-free reader that observes a non-zero
 	// ActiveSessionId must see the fully-initialized session above.
+	DX12AnalysisOptions::Reset(captureSessionId);
 	ActiveSessionId.store(captureSessionId, std::memory_order_release);
 	const UINT64 epoch = LedgerEpoch;
 	ReleaseSRWLockExclusive(&Lock);
@@ -59,6 +61,7 @@ void DX12CaptureLedger::BeginCapture(UINT64 present)
 void DX12CaptureLedger::EndCapture()
 {
 	AcquireSRWLockExclusive(&Lock);
+	DX12AnalysisOptions::EndCapture();
 	ActiveSessionId.store(0, std::memory_order_release);
 	const size_t events = Events.size();
 	const size_t outputs = OutputEvents.size();
@@ -80,6 +83,7 @@ void DX12CaptureLedger::EndCapture()
 void DX12CaptureLedger::Clear()
 {
 	AcquireSRWLockExclusive(&Lock);
+	DX12AnalysisOptions::Reset(0);
 	DX12CaptureLedger::ReleaseEventsLocked();
 	Events.clear();
 	OutputEvents.clear();

@@ -335,13 +335,19 @@ void gpu_writes(BatchDevice& device)
         "cache data: actual typed float clear view");
     ID3D11UnorderedAccessView* typed_bound = typed_view.Get();
     device.context->CSSetUnorderedAccessViews(0, 1, &typed_bound, &keep);
-    ClearViewCommand clear;
-    require_batch(clear.target.ParseTarget(L"cs-u0", true, &ns, nullptr), "cache data: actual native ClearView target");
-    clear.clear_uav_uint = false;
-    for (auto& channel : clear.fval) channel = 33;
-    clear.run(&device.state);
+    const auto clearTarget = [&](std::wstring setting) {
+        CommandList clear;
+        require_batch(ParseCommandListGeneralCommands(L"CacheData", L"clear", &setting, &clear, &clear, &clear, &ns),
+            "cache data: parse UAV clear through the command list");
+        execute(clear, device);
+    };
+    clearTarget(L"cs-u0 33");
     require_batch(!cached(output.Get(), value) && gpu_value(device, output.Get()) == 33,
         "cache data: CommandList direct native float UAV clear rejects warmed old snapshot");
+    clearTarget(L"0x40e00000 cs-u0");
+    require_batch(gpu_value(device, output.Get()) == 7, "hexadecimal clear preserves the exact float bits");
+    clearTarget(L"cs-u0");
+    require_batch(gpu_value(device, output.Get()) == 0, "omitted clear value resets the UAV");
     warm(device, output.Get());
     const float floats[4] = {44, 44, 44, 44};
     device.wrapper->ClearUnorderedAccessViewFloat(typed_view.Get(), floats);

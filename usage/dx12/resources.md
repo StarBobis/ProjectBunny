@@ -24,11 +24,13 @@ filename = diffuse.dds
 | `type` | 资源类型说明 |
 | `filename` 或 `file` | 初始数据路径 |
 | `color_space` | 文件纹理的 RGB 取样方式。可填 `sRGB` 或 `Linear`，忽略大小写。省略时按文件判断 |
-| `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写 |
+| `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写。`->format` 可读取声明的具体格式 |
 | `data` | 内联数据，受实际加载路径限制 |
 | `stride` | 字节步长 |
-| `byte_width` 或 `width` | 字节数配置；不是 DX11 纹理尺寸覆盖语义 |
-| `array` 或 `array_size` | 数组大小配置 |
+| `byte_width` | 缓冲区字节数 |
+| `width`、`height` | 纹理宽高的声明值。录制期间创建的可写二维纹理也使用这些尺寸。`width` 可用作缓冲区字节数 |
+| `array` 或 `array_size` | 数组大小配置，表达式可通过 `->array` 读取 |
+| `mips` | 设置 `->mips` 的声明值。文件纹理仍使用文件自带的 mip 链 |
 
 DDS 默认采用文件格式。对同时提供线性和 sRGB 视图的格式，例如 RGBA8、BGRA8、BC1 和 BC7，可以用 `color_space` 覆盖。R32_UINT 等只有一种取样方式的格式保留原类型。
 
@@ -36,7 +38,7 @@ PNG 默认读取 sRGB 标记或值为 45455 的 gAMA 块。其他 WIC 图像读�
 
 例如，颜色贴图可以指定 `color_space = sRGB`，数值贴图可以指定 `color_space = Linear`。文件中取值为 128 的 8 位 RGB 分量分别会读成约 0.216 和 0.502。替换游戏纹理时同样使用文件资源选定的颜色空间。填入无法识别的值会产生配置警告，并回到自动判断。按 F10 重载后，新录制的命令使用更新后的设置。
 
-DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。DX11 的 `mips`、`bind_flags`、`original_dhash` 等字段仍待支持。
+DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。DX11 的 `bind_flags`、`original_dhash` 等字段仍待支持。
 
 ## 资源别名
 
@@ -50,6 +52,19 @@ ResourceSelected = ref ResourceVariantA
 ```
 
 对于文件纹理和从图形槽捕获的纹理，`ref` 保存这一行执行时的视图。上例执行后，即使将 `ResourceVariantA` 改绑到另一张图或设为 `null`，`ResourceSelected` 仍能读取原图。游戏写入原纹理后，这个引用也能看到新内容。
+
+用 `max_copies_per_frame` 限制同一帧内向一个命名资源赋值的次数。例如，下列配置每帧只允许一次非空来源的引用或复制，多处命令共用这个次数。
+
+```ini
+[ResourceSelected]
+max_copies_per_frame = 1
+
+[CommandListChoose]
+ResourceSelected = ref ResourceFirst
+ResourceSelected = ref ResourceSecond
+```
+
+第一次引用取得 `ResourceFirst` 后，本帧第二次引用保留原值。重复引用同一个非空来源也会用掉一次。值为 `0` 或省略时不限次数。运行到 `reset_per_frame_limits = ResourceSelected` 时立即恢复该资源的本帧额度。主交换链完成 Present 或重新加载配置后会获得新的额度。用 `clear` 写入可写缓冲区后，本帧仍可使用原有的赋值额度。来源为空时按下面的规则处理，也不会消耗次数。
 
 `ResourceSelected = null` 清空名称，即使该资源段声明了文件也会保持为空。若要从可能为空的来源赋值，写 `ResourceSelected = ref ResourceOptional unless_null`，来源为空时会保留已有视图。直接写 `null unless_null` 仍然清空目标。
 

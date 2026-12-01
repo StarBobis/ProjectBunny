@@ -4,6 +4,12 @@
 
 #include "DX12FrameAnalysisTracking.h"
 
+// A reader can retain this small token after the descriptor heap is destroyed.
+struct alignas(64) DX12DescriptorHeapVersion
+{
+	std::atomic<uint64_t> value{1};
+};
+
 // Lock and version storage for one descriptor heap. Each shard occupies its
 // own cache line: packing SRWLOCKs or counters together would make unrelated
 // descriptor slots contend through false sharing even though their logical
@@ -84,6 +90,7 @@ public:
 	void Deactivate()
 	{
 		active_.store(false, std::memory_order_release);
+		version_->value.store(0, std::memory_order_release);
 	}
 
 	// Dense slot arrays are materialized once per heap lifetime and then
@@ -106,7 +113,7 @@ public:
 
 	void ResetVersions()
 	{
-		version_.store(1, std::memory_order_release);
+		version_->value.store(IsActive() ? 1 : 0, std::memory_order_release);
 		if (!versionPages_)
 			return;
 		for (uint32_t pageIndex = 0;
@@ -162,7 +169,7 @@ public:
 
 	void BumpHeapVersion()
 	{
-		version_.fetch_add(1, std::memory_order_release);
+		version_->value.fetch_add(1, std::memory_order_release);
 	}
 
 	struct SlotIdentity
@@ -221,7 +228,7 @@ public:
 	uint64_t ReadSlotVersion(uint32_t slot) const
 	{
 		if (!versionPages_ || slot >= maxSlots_)
-			return version_.load(std::memory_order_acquire);
+			return version_->value.load(std::memory_order_acquire);
 		VersionPage *page = versionPages_[slot / VersionPageSize].load(
 			std::memory_order_acquire);
 		return page ?
@@ -229,9 +236,11 @@ public:
 				std::memory_order_acquire) : 2;
 	}
 
+	const std::shared_ptr<DX12DescriptorHeapVersion> &VersionToken() const { return version_; }
+
 	uint64_t ReadVersion() const
 	{
-		return version_.load(std::memory_order_acquire);
+		return version_->value.load(std::memory_order_acquire);
 	}
 
 private:
@@ -287,7 +296,7 @@ private:
 	// Consumers only need a non-zero token that changes after any Descriptor
 	// State write. Keeping 1024 per-shard counters made every cache validation
 	// read 1024 cache lines; one heap-wide token makes that hot read O(1).
-	alignas(CacheLineBytes) std::atomic<uint64_t> version_{1};
+	std::shared_ptr<DX12DescriptorHeapVersion> version_ = std::make_shared<DX12DescriptorHeapVersion>();
 	uint32_t maxSlots_ = 0;
 	uint32_t versionPageCount_ = 0;
 	std::unique_ptr<std::atomic<VersionPage*>[]> versionPages_;

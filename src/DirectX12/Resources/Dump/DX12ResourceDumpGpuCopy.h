@@ -3,7 +3,9 @@
 // GPU readback/copy machinery for resource dumps.
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
+#include "Tracking/DX12SubmittedTextureLayouts.h"
 #include <d3d11.h>
+#include <span>
 
 class DX12ResourceDumpGpuCopy
 {
@@ -252,6 +254,152 @@ static bool WaitForFence(
 }
 
 
+static void RecordReadbackPayload(ID3D12GraphicsCommandList *list, const DumpTask &task)
+{
+	if (!task.isTexture) {
+		list->CopyBufferRegion(task.readback, 0, task.source, task.sourceOffset, task.copyBytes);
+		return;
+	}
+	D3D12_TEXTURE_COPY_LOCATION source{}, destination{};
+	source.pResource = task.source;
+	source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	destination.pResource = task.readback;
+	destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	for (UINT index = 0; index < task.textureLayouts.size(); ++index) {
+		source.SubresourceIndex = index;
+		destination.PlacedFootprint = task.textureLayouts[index];
+		list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+	}
+}
+
+static void TransitionEnhancedReadback(ID3D12GraphicsCommandList7 *list, ID3D12Resource *resource,
+	D3D12_BARRIER_LAYOUT originalLayout, bool restore)
+{
+	D3D12_TEXTURE_BARRIER barrier{};
+	barrier.pResource = resource;
+	barrier.Subresources.IndexOrFirstMipLevel = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	// The dedicated ExecuteCommandLists scope only reads this resource. Its first
+	// and last barriers enclose every captured view of the same physical texture.
+	barrier.SyncBefore = restore ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_NONE;
+	barrier.SyncAfter = restore ? D3D12_BARRIER_SYNC_NONE : D3D12_BARRIER_SYNC_COPY;
+	barrier.AccessBefore = restore ? D3D12_BARRIER_ACCESS_COPY_SOURCE : D3D12_BARRIER_ACCESS_NO_ACCESS;
+	barrier.AccessAfter = restore ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_COPY_SOURCE;
+	barrier.LayoutBefore = restore ? D3D12_BARRIER_LAYOUT_COPY_SOURCE : originalLayout;
+	barrier.LayoutAfter = restore ? originalLayout : D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+	D3D12_BARRIER_GROUP group{};
+	group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+	group.NumBarriers = 1;
+	group.pTextureBarriers = &barrier;
+	list->Barrier(1, &group);
+}
+
+static bool RecordReadbacks(const DX12SubmittedTextureLayouts::SubmissionScope &submission,
+	ID3D12CommandQueue *queue, ID3D12GraphicsCommandList *list, std::span<DumpTask *const> tasks, bool &tracked)
+{
+	using namespace DX12SubmittedTextureLayouts;
+	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList7> enhanced;
+	std::unordered_map<ID3D12Resource *, D3D12_BARRIER_LAYOUT> restore;
+	for (DumpTask *task : tasks) {
+		if (!task || !task->source || !task->readback)
+			return false;
+		if (task->isTexture) {
+			const State state = submission.Lookup(queue, task->source);
+			task->enhancedLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
+			if (state.kind == Kind::Unsafe) {
+				task->stateKnown = false;
+				task->skipNote = "unresolved_texture_layout";
+				task->ready = false;
+				return false;
+			}
+			if (state.kind == Kind::Enhanced) {
+				tracked = true;
+				task->stateKnown = false;
+				task->enhancedLayout = state.layout;
+				if (state.layout != D3D12_BARRIER_LAYOUT_COPY_SOURCE &&
+					restore.emplace(task->source, state.layout).second) {
+					if (!enhanced && FAILED(list->QueryInterface(IID_PPV_ARGS(&enhanced)))) {
+						task->skipNote = "enhanced_barriers_unavailable";
+						task->ready = false;
+						return false;
+					}
+					TransitionEnhancedReadback(enhanced.Get(), task->source, state.layout, false);
+				}
+				RecordReadbackPayload(list, *task);
+				continue;
+			}
+			if (state.kind == Kind::Legacy) {
+				tracked = true;
+				task->sourceState = state.legacy;
+				task->stateKnown = true;
+				task->needsBarrier = !(state.legacy & D3D12_RESOURCE_STATE_COPY_SOURCE);
+			}
+		}
+		if (task->needsBarrier)
+			WriteResourceBarrier(list, task->source, task->sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		RecordReadbackPayload(list, *task);
+		if (task->needsBarrier)
+			WriteResourceBarrier(list, task->source, D3D12_RESOURCE_STATE_COPY_SOURCE, task->sourceState);
+	}
+	for (const auto &[resource, layout] : restore)
+		TransitionEnhancedReadback(enhanced.Get(), resource, layout, true);
+	return true;
+}
+
+static void RecordCopyFailure(std::span<DumpTask *const> tasks, const char *reason, DWORD code)
+{
+	for (DumpTask *task : tasks) {
+		if (task && !task->skipNote)
+			task->skipNote = reason;
+	}
+	const auto *first = tasks.empty() ? nullptr : tasks.front();
+	DX12FrameAnalysis::LogJsonFunc("ResourceCopyTaskFailed",
+		"\"source\":\"%p\",\"tasks\":%zu,\"code\":\"0x%lx\",\"note\":\"%s\"",
+		first ? first->source : nullptr, tasks.size(), code, reason);
+}
+
+static HRESULT RecordAndExecuteGuarded(const DX12SubmittedTextureLayouts::SubmissionScope &submission,
+	ID3D12CommandQueue *queue, ID3D12GraphicsCommandList *list, std::span<DumpTask *const> tasks, bool &started, UINT64 &ticket)
+{
+	__try {
+		bool tracked = false;
+		if (!RecordReadbacks(submission, queue, list, tasks, tracked))
+			return E_FAIL;
+		const HRESULT closed = list->Close();
+		if (FAILED(closed)) {
+			RecordCopyFailure(tasks, "copy_close_failed", static_cast<DWORD>(closed));
+			return closed;
+		}
+		if (tracked && !submission.PrepareCopy(queue)) {
+			RecordCopyFailure(tasks, "frame_readback_fence_unavailable", E_FAIL);
+			return E_FAIL;
+		}
+		ID3D12CommandList *lists[]{list};
+		DX12_DIAG_QPC(executeBegin);
+		started = true;
+		queue->ExecuteCommandLists(1, lists);
+		DX12_PROF_ADD_US(tasks.size() == 1 ? "Queue.dump_copy_execute" : "Queue.dump_copy_execute_batch",
+			DX12_DIAG_ELAPSED_US(executeBegin));
+		if (tracked) {
+			const HRESULT handoff = submission.CopySubmitted(queue, &ticket);
+			if (FAILED(handoff))
+				DX12FrameAnalysis::LogJsonFunc("FrameReadbackFence",
+					"\"status\":\"signal_pending\",\"hr\":\"0x%lx\"", handoff);
+		}
+		return S_OK;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		RecordCopyFailure(tasks, started ? "copy_execute_exception" : "copy_record_exception", GetExceptionCode());
+		return E_FAIL;
+	}
+}
+
+static HRESULT RecordAndExecute(ID3D12CommandQueue *queue, ID3D12GraphicsCommandList *list,
+	std::span<DumpTask *const> tasks, bool &started, UINT64 &ticket)
+{
+	DX12SubmittedTextureLayouts::SubmissionScope submission;
+	return RecordAndExecuteGuarded(submission, queue, list, tasks, started, ticket);
+}
+
 static bool ExecuteCopyTask(
 	ID3D12Device *device, ID3D12CommandQueue *queue, DumpTask *task)
 {
@@ -286,66 +434,22 @@ static bool ExecuteCopyTask(
 		return false;
 	}
 
-	__try {
-		if (task->needsBarrier)
-			DX12ResourceDumpGpuCopy::WriteResourceBarrier(commandList, task->source, task->sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-
-		if (task->isTexture) {
-			for (UINT subresource = 0; subresource < task->textureLayouts.size(); ++subresource) {
-				D3D12_TEXTURE_COPY_LOCATION src = {};
-				src.pResource = task->source;
-				src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-				src.SubresourceIndex = subresource;
-				D3D12_TEXTURE_COPY_LOCATION dst = {};
-				dst.pResource = task->readback;
-				dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-				dst.PlacedFootprint = task->textureLayouts[subresource];
-				commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-			}
-		} else {
-			commandList->CopyBufferRegion(task->readback, 0, task->source,
-				task->sourceOffset, task->copyBytes);
-		}
-
-		if (task->needsBarrier)
-			DX12ResourceDumpGpuCopy::WriteResourceBarrier(commandList, task->source, D3D12_RESOURCE_STATE_COPY_SOURCE, task->sourceState);
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER) {
-		task->skipNote = "copy_record_exception";
-		DX12FrameAnalysis::LogJsonFunc("ResourceCopyTaskFailed",
-			"\"exception\":\"0x%lx\",\"source\":\"%p\",\"texture\":%u,\"offset\":%llu,\"bytes\":%llu,\"state\":\"0x%x\",\"note\":\"copy_record_exception\"",
-			GetExceptionCode(), task->source, task->isTexture ? 1 : 0,
-			static_cast<unsigned long long>(task->sourceOffset),
-			static_cast<unsigned long long>(task->copyBytes),
-			static_cast<UINT>(task->sourceState));
+	bool started = false;
+	UINT64 ticket = 0;
+	hr = RecordAndExecute(queue, commandList, {&task, 1}, started, ticket);
+	if (FAILED(hr) && !started) {
+		if (!task->skipNote)
+			task->skipNote = "copy_record_failed";
 		commandList->Release();
 		allocator->Release();
 		return false;
 	}
-
-	hr = commandList->Close();
-	if (FAILED(hr)) {
-		task->skipNote = "copy_close_failed";
-		DX12FrameAnalysis::LogJsonFunc("ResourceCopyTaskFailed",
-			"\"hr\":\"0x%lx\",\"source\":\"%p\",\"texture\":%u,\"offset\":%llu,\"bytes\":%llu,\"state\":\"0x%x\",\"note\":\"copy_close_failed\"",
-			hr, task->source, task->isTexture ? 1 : 0,
-			static_cast<unsigned long long>(task->sourceOffset),
-			static_cast<unsigned long long>(task->copyBytes),
-			static_cast<UINT>(task->sourceState));
-		commandList->Release();
-		allocator->Release();
-		return false;
-	}
-	ID3D12CommandList *lists[] = { commandList };
-	bool ok = false;
+	bool queueCompleted = false;
 	DWORD waitResult = WAIT_FAILED;
 	ID3D12Fence *pendingFence = nullptr;
 	HANDLE pendingEvent = nullptr;
 	__try {
-		DX12_DIAG_QPC(executeBegin);
-		queue->ExecuteCommandLists(1, lists);
-		DX12_PROF_ADD_US("Queue.dump_copy_execute", DX12_DIAG_ELAPSED_US(executeBegin));
-		ok = DX12ResourceDumpGpuCopy::WaitForFence(
+		queueCompleted = DX12ResourceDumpGpuCopy::WaitForFence(
 			queue, device, &waitResult, &pendingFence, &pendingEvent);
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
@@ -356,10 +460,11 @@ static bool ExecuteCopyTask(
 			static_cast<unsigned long long>(task->sourceOffset),
 			static_cast<unsigned long long>(task->copyBytes),
 			static_cast<UINT>(task->sourceState));
-		ok = false;
+		queueCompleted = false;
 	}
 
-	if (!ok) {
+	DX12SubmittedTextureLayouts::RetireCopies(queue, queueCompleted ? ticket : 0);
+	if (!queueCompleted || FAILED(hr)) {
 		HRESULT removedHr = S_OK;
 		const bool deviceRemoved = DX12ResourceDumpGpuCopy::DeviceRemoved(device, &removedHr);
 		if (deviceRemoved)
@@ -387,7 +492,7 @@ static bool ExecuteCopyTask(
 			task->skipNote ? task->skipNote : "copy_execute_failed",
 			removedHr,
 			WaitResultName(waitResult));
-		if (deviceRemoved) {
+		if (queueCompleted || deviceRemoved) {
 			if (pendingEvent)
 				CloseHandle(pendingEvent);
 			if (pendingFence)
@@ -456,93 +561,29 @@ static bool TryExecuteCopyBatch(
 		return false;
 	}
 
-	bool recorded = true;
-	for (DumpTask *task : eligibleTasks) {
-		if (!task || !task->source || !task->readback) {
-			recorded = false;
-			break;
-		}
-		__try {
-			if (task->needsBarrier) {
-				DX12ResourceDumpGpuCopy::WriteResourceBarrier(
-					commandList,
-					task->source,
-					task->sourceState,
-					D3D12_RESOURCE_STATE_COPY_SOURCE);
-			}
-
-			if (task->isTexture) {
-				for (UINT subresource = 0;
-					 subresource < task->textureLayouts.size();
-					 ++subresource) {
-					D3D12_TEXTURE_COPY_LOCATION src = {};
-					src.pResource = task->source;
-					src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-					src.SubresourceIndex = subresource;
-					D3D12_TEXTURE_COPY_LOCATION dst = {};
-					dst.pResource = task->readback;
-					dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-					dst.PlacedFootprint = task->textureLayouts[subresource];
-					commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-				}
-			} else {
-				commandList->CopyBufferRegion(
-					task->readback,
-					0,
-					task->source,
-					task->sourceOffset,
-					task->copyBytes);
-			}
-
-			if (task->needsBarrier) {
-				DX12ResourceDumpGpuCopy::WriteResourceBarrier(
-					commandList,
-					task->source,
-					D3D12_RESOURCE_STATE_COPY_SOURCE,
-					task->sourceState);
-			}
-		}
-		__except (EXCEPTION_EXECUTE_HANDLER) {
-			recorded = false;
-		}
-		if (!recorded)
-			break;
-	}
-
-	if (!recorded) {
+	bool started = false;
+	UINT64 ticket = 0;
+	hr = RecordAndExecute(queue, commandList, eligibleTasks, started, ticket);
+	if (FAILED(hr) && !started) {
 		commandList->Release();
 		allocator->Release();
 		return false;
 	}
 
-	hr = commandList->Close();
-	if (FAILED(hr)) {
-		commandList->Release();
-		allocator->Release();
-		return false;
-	}
-
-	ID3D12CommandList *lists[] = { commandList };
 	DWORD waitResult = WAIT_FAILED;
 	ID3D12Fence *pendingFence = nullptr;
 	HANDLE pendingEvent = nullptr;
-	bool executed = false;
+	bool queueCompleted = false;
 	__try {
-		DX12_DIAG_QPC(executeBegin);
-		queue->ExecuteCommandLists(1, lists);
-		DX12_PROF_ADD_US("Queue.dump_copy_execute_batch", DX12_DIAG_ELAPSED_US(executeBegin));
-		executed = DX12ResourceDumpGpuCopy::WaitForFence(
-			queue,
-			device,
-			&waitResult,
-			&pendingFence,
-			&pendingEvent);
+		queueCompleted = DX12ResourceDumpGpuCopy::WaitForFence(
+			queue, device, &waitResult, &pendingFence, &pendingEvent);
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
-		executed = false;
+		queueCompleted = false;
 	}
 
-	if (executed) {
+	DX12SubmittedTextureLayouts::RetireCopies(queue, queueCompleted ? ticket : 0);
+	if (queueCompleted && SUCCEEDED(hr)) {
 		commandList->Release();
 		allocator->Release();
 		for (DumpTask *task : eligibleTasks) {
@@ -575,7 +616,7 @@ static bool TryExecuteCopyBatch(
 	if (batchAbortedOut)
 		*batchAbortedOut = deviceRemoved || timedOut;
 
-	if (deviceRemoved) {
+	if (queueCompleted || deviceRemoved) {
 		if (pendingEvent)
 			CloseHandle(pendingEvent);
 		if (pendingFence)

@@ -80,7 +80,7 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 			if (entry.hasEquals && IniDocumentText::ToLower(entry.key) == L"handling" &&
 				IniDocumentText::ToLower(IniDocumentText::Trim(entry.value)) == L"abort")
 				action.kind = Kind::HandlingAbort;
-			else if (!MigotoCommandListParser::ParseSectionAction(entry, action))
+			else if (!MigotoCommandListParser::ParseSectionAction(entry, action, section->name))
 				continue;
 			if (!acceptAction(action))
 				continue;

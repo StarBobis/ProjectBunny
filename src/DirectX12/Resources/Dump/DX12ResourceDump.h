@@ -3,6 +3,7 @@
 // Top-level resource dump orchestrator.
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
+#include "../../Core/CommandState/DX12AnalysisOptions.h"
 #include <d3d11.h>
 
 class DX12ResourceDump
@@ -91,6 +92,25 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 			"\"bindings\":%zu,\"ia\":%zu,\"outputs\":%zu", bindings.size(), iaBuffers.size(), outputBindings.size());
 		result.ok = true;
 		return result;
+	}
+
+	const auto selection = DX12AnalysisOptions::Snapshot();
+	if (!selection.masks[0].empty() || !selection.masks[1].empty()) {
+		using namespace DX12AnalysisOptions;
+		std::erase_if(iaBuffers, [&](const auto &buffer) {
+			return !selection.Includes(buffer.drawId, 0, buffer.role == "VB" ? Vb : Ib);
+		});
+		std::erase_if(outputBindings, [&](const auto &binding) {
+			return !selection.Includes(binding.drawId, binding.dispatchId, binding.kind == "RTV" ? Rt : Depth);
+		});
+		std::erase_if(bindings, [&](const auto &binding) {
+			const std::string_view name = DX12ResourceDumpCore::BindingKindName(binding);
+			unsigned kind = 0;
+			if (name == DescriptorKind::CBV) kind = Cb;
+			else if (name == DescriptorKind::SRV) kind = Srv;
+			else if (name == DescriptorKind::UAV) kind = Rt;
+			return !selection.Includes(binding.drawId, binding.dispatchId, kind);
+		});
 	}
 
 	wchar_t resourceDir[MAX_PATH];
@@ -460,7 +480,8 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 		} else {
 			task.sourceKind = DumpTaskSource::Output;
 			task.outputBinding = output;
-			task.binding = binding;
+			if (!task.source)
+				task.binding = binding;
 			if (task.skipNote == nullptr)
 				task.skipNote = "unsupported_or_no_resource_pointer";
 			skippedTasks.push_back(std::move(task));
@@ -506,6 +527,12 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 		&readbackCopyOk,
 		&copyBatchAborted));
 	for (DumpTask &task : tasks) {
+		if (task.isTexture && !task.ready && task.skipNote) {
+			DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "skipped", task, task.desc, task.sourceOffset,
+				task.copyBytes, task.sourceState, task.stateKnown, L"", L"", task.skipNote);
+			skipped++;
+			continue;
+		}
 		bool ok = task.directMap || task.copied;
 		if (task.directMap)
 			directMapTasks++;
@@ -560,6 +587,19 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 			continue;
 		}
 
+		const auto canonical = canonicalTaskByKey.find(task.dedupeKey);
+		if (task.isTexture && canonical != canonicalTaskByKey.end()) {
+			const DumpTask &source = tasks[canonical->second];
+			task.enhancedLayout = source.enhancedLayout;
+			task.sourceState = source.sourceState;
+			task.stateKnown = source.stateKnown;
+			if (!source.ready && source.skipNote) {
+				DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "skipped", task, task.desc, task.sourceOffset,
+					task.copyBytes, task.sourceState, task.stateKnown, L"", L"", source.skipNote);
+				skipped++;
+				continue;
+			}
+		}
 		auto dedupeIt = dedupePathByKey.find(task.dedupeKey);
 		if (dedupeIt == dedupePathByKey.end()) {
 			if (copyBatchAborted) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <wrl/client.h>
+#include <optional>
 
 // Mod IA replacement interface and pre-skin producer summary.
 // Split out of Core/DX12ModState.h; include that umbrella header from existing code.
@@ -40,7 +41,7 @@ class DX12ModIaReplacement
 public:
 	DX12ModIaReplacement() = default;
 	DX12ModIaReplacement(const DX12ModIaReplacement &other)
-		: skip(other.skip),
+		: drawHasOverride(other.drawHasOverride), skip(other.skip),
 		  hasIndexBuffer(other.hasIndexBuffer),
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
@@ -63,7 +64,7 @@ public:
 		}
 	}
 	DX12ModIaReplacement(DX12ModIaReplacement &&other) noexcept
-		: skip(other.skip),
+		: drawHasOverride(other.drawHasOverride), skip(other.skip),
 		  hasIndexBuffer(other.hasIndexBuffer),
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
@@ -90,6 +91,7 @@ public:
 		if (this == &other)
 			return *this;
 		ClearRetainedResources();
+		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
 		hasIndexBuffer = other.hasIndexBuffer;
 		indexBuffer = other.indexBuffer;
@@ -117,6 +119,7 @@ public:
 		if (this == &other)
 			return *this;
 		ClearRetainedResources();
+		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
 		hasIndexBuffer = other.hasIndexBuffer;
 		indexBuffer = other.indexBuffer;
@@ -220,6 +223,7 @@ public:
 	void ResetForDraw()
 	{
 		ClearRetainedResources();
+		drawHasOverride.reset();
 		skip = false;
 		hasIndexBuffer = false;
 		indexBuffer = D3D12_INDEX_BUFFER_VIEW();
@@ -235,6 +239,7 @@ public:
 		customElementRecords.clear();
 	}
 
+	std::optional<bool> drawHasOverride;
 	bool skip = false;
 	bool hasIndexBuffer = false;
 	D3D12_INDEX_BUFFER_VIEW indexBuffer = {};
@@ -383,6 +388,7 @@ public:
 	{
 	public:
 		Bunny::DX12CustomShaderElementSpec spec;
+		std::vector<std::shared_ptr<const Bunny::PresetCommand>> presetCommands;
 		UINT64 generation = 0;
 		std::vector<float> iniParams; // kIniParamsFloat4Count * 4 floats
 		std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
