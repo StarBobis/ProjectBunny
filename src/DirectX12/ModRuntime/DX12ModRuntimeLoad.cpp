@@ -1064,6 +1064,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 			break;
 		case Bunny::CommandListActionKind::CheckTextureOverride:
 		case Bunny::CommandListActionKind::ControlFlow:
+		case Bunny::CommandListActionKind::SignalPreset:
 		case Bunny::CommandListActionKind::VariableAssignment:
 		case Bunny::CommandListActionKind::LocalVariableAssignment:
 		case Bunny::CommandListActionKind::SetShaderConstant:
@@ -1166,6 +1167,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 			anyTextureOverridePreEffect;
 	case Bunny::CommandListActionKind::HandlingSkip:
 	case Bunny::CommandListActionKind::ControlFlow:
+	case Bunny::CommandListActionKind::SignalPreset:
 	case Bunny::CommandListActionKind::VariableAssignment:
 	case Bunny::CommandListActionKind::LocalVariableAssignment:
 	case Bunny::CommandListActionKind::SetShaderConstant:
@@ -1484,6 +1486,7 @@ bool DX12ModRuntimeLoad(
 	huntingKeys.ReadHuntingSettings(iniLoad.document, iniLoad.warnings);
 	const auto configuredHunting = huntingKeys.configuredMode;
 	const bool hasIniErrors = !iniLoad.errors.empty();
+	auto presets = Bunny::BindPresetCommands(iniLoad.document, iniLoad.warnings);
 	Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides);
 	const bool nativePaletteTracking = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
 		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
@@ -1493,6 +1496,7 @@ bool DX12ModRuntimeLoad(
 	});
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
 	auto parseShaderSections = [&](Vm::GlobalVariables &declarations) {
+		Bunny::ReadPresetSettings(presets, iniLoad.document, iniLoad.warnings, huntingMode, declarations);
 		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings, &declarations);
 		const Bunny::ShaderFilterParseContext context{huntingMode, &declarations};
 		Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides, &iniLoad.warnings, context);
@@ -1566,7 +1570,7 @@ bool DX12ModRuntimeLoad(
 	if (shaderFixes.scanError)
 		DX12_LOG("DX12ShaderFixes", "scan_error=%d directory=%S", shaderFixes.scanError.value(), shaderFixes.directory.c_str());
 	Bunny::MigotoKeyBindingUtils::ParseSections(iniLoad.document, &keyBindings, &iniLoad.warnings);
-	auto keyCommandLists = BuildKeyCommandLists(iniLoad.document, keyBindings);
+	auto keyCommandLists = BuildKeyCommandLists(iniLoad.document, keyBindings, presets);
 	for (const auto &binding : keyBindings) {
 		for (const auto &trigger : binding.triggers)
 			huntingKeys.IncludeDevices(trigger.combination);
@@ -1791,6 +1795,8 @@ bool DX12ModRuntimeLoad(
 	gCommandLists.swap(commandLists);
 	gHasCommandLists.store(!gCommandLists.empty(), std::memory_order_release);
 	gKeyFrame = {};
+	gPresets.swap(presets);
+	gHasPresets.store(!gPresets.empty(), std::memory_order_release);
 	gKeyCommandLists.swap(keyCommandLists);
 	gKeyBindings.swap(keyBindings);
 	gHasKeyBindings.store(!gKeyBindings.empty(), std::memory_order_release);

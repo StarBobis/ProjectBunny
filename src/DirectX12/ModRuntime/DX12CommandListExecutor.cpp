@@ -151,7 +151,12 @@ bool IaTriggeredCandidatesDependOnActivePreSkin(
 }
 
 
-void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input)
+bool DX12ModHasPresets()
+{
+	return gHasPresets.load(std::memory_order_acquire);
+}
+
+void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input, bool keysProcessed)
 {
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
 		return;
@@ -169,10 +174,11 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 	// Frame-variable collection (window/cursor snapshot + ~20 global writes
 	// per frame) only matters when command lists can actually read the
 	// variables; skip the whole snapshot when the mod has none.
-	if (gHasCommandLists.load(std::memory_order_relaxed) || gHasKeyBindings.load(std::memory_order_relaxed))
+	if (!keysProcessed && (gHasCommandLists.load(std::memory_order_relaxed) || gHasKeyBindings.load(std::memory_order_relaxed)))
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
 	MarkFrameBoundaryStage("key_bindings");
-	ProcessDx12KeyBindingsForFrame(swapChain, input);
+	if (!keysProcessed)
+		ProcessDx12KeyBindingsForFrame(swapChain, input);
 	MarkFrameBoundaryStage("pre_skin_clear");
 
 	std::vector<ID3D12Resource*> releasePreSkinResources;
@@ -1719,7 +1725,7 @@ void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<
 {
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
 		return;
-	if (gHasKeyBindings.load(std::memory_order_acquire))
+	if (gHasKeyBindings.load(std::memory_order_acquire) || DX12ModHasPresets())
 		DX12VmFrameVariablesUtils::UpdateForSwapChain(swapChain);
 	else if (!MigotoCommandVmUtils::PersistDirty())
 		return;
@@ -1742,16 +1748,23 @@ void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::option
 	}
 #endif
 	{
-		std::unique_lock lock(gKeyFrameMutex, std::try_to_lock);
-		if (lock && gLoaded) {
+		std::unique_lock lock(gKeyFrameMutex, std::defer_lock);
+		if (DX12ModHasPresets())
+			lock.lock(); // Each real Present must consume its signals, even during input injection.
+		if ((lock || lock.try_lock()) && gLoaded) {
 			MarkFrameBoundaryStage("key_bindings_locked");
+			const auto run = [swapChain](const std::wstring &name, bool post) {
+				DX12CommandListExecutor::RunKeyCommandPhase(name, post, 0, swapChain);
+			};
+			const auto presets = [&] { Bunny::UpdatePresets(gPresets, gKeyFrame, run, GetTickCount64); };
 			if (input && input->generation == gReloadGeneration) {
 				Bunny::MigotoKeyBindingUtils::ProcessBindings(gKeyBindings, gKeyFrame, DX12HuntingHotkeys::KeyDown, input->controllers,
-					[swapChain](const std::wstring &name, bool post) { DX12CommandListExecutor::RunKeyCommandPhase(name, post, 0, swapChain); },
-					GetTickCount64, input->blocked);
-			} else if (!gKeyFrame.pending.empty()) {
-				// Blocked or pre-reload input cannot deliver edges. Active transitions still advance.
-				gKeyFrame.Update(GetTickCount64());
+					run, GetTickCount64, input->blocked, presets);
+			} else {
+				// Blocked or pre-reload input cannot deliver edges. Presets and transitions still advance.
+				presets();
+				if (!gKeyFrame.pending.empty())
+					gKeyFrame.Update(GetTickCount64());
 			}
 			MarkFrameBoundaryStage("key_bindings_done");
 		}

@@ -75,6 +75,10 @@ inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 	const Bunny::CustomShaderFrameLimits *frameLimits = nullptr)
 {
 	switch (action.kind) {
+	case Bunny::CommandListActionKind::SignalPreset:
+		if (vm.Active() && action.presetCommand)
+			action.presetCommand->Run();
+		return true;
 	case Bunny::CommandListActionKind::ResetCustomShaderLimit:
 		if (vm.Active()) {
 			if (auto *limit = Bunny::FindCustomShaderFrameLimit(frameLimits, action.commandList, &action.value))
@@ -2374,6 +2378,10 @@ public:
 					rule.match.semantic_index = static_cast<UINT>(value);
 				}
 			}
+			return true;
+		}
+		if (action.kind == Bunny::CommandListActionKind::SignalPreset && !mExecuteCommands) {
+			observedDynamicCommandState = true;
 			return true;
 		}
 		if (!ApplyDx12CommandVmAction(mVm, action, includePost))

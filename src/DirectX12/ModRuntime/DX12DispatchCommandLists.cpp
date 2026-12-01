@@ -41,6 +41,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::DrawFromCaller:
 	case Kind::HandlingSkip:
 	case Kind::HandlingAbort:
+	case Kind::SignalPreset:
 	case Kind::ResetCustomShaderLimit:
 	case Kind::ControlFlow:
 	case Kind::VariableAssignment:

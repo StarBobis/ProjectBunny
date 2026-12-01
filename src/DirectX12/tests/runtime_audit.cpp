@@ -2481,6 +2481,23 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 	auto &port = Source::hardware.slots[1];
 	port.connected = true;
 	Vm::State vm;
+	std::ofstream(root) << "[Constants]\nglobal $tone=2\nglobal $seen=0\nglobal $shader_calls=0\n"
+		"[KeyTone]\nkey=XB2_A\ntype=hold\n$tone=5\nrun=CommandListTone\n"
+		"[CommandListTone]\npreset=Tone\nrun=CustomShaderOnce\n[PresetTone]\n$tone=9\nrun=CommandListTwice\n"
+		"[CommandListTwice]\nrun=CustomShaderOnce\nrun=CustomShaderOnce\n"
+		"[CustomShaderOnce]\nmax_executions_per_frame=1\n$shader_calls=$shader_calls+1\n"
+		"[Present]\n$seen=$tone\nrun=CustomShaderOnce\n";
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial, Source::Read),
+		"load overlapping Key and Preset on the WARP swap chain");
+	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$seen") == 9 && vm.Evaluate(L"$shader_calls") == 1,
+		"a key, its preset callback and Present share one shader execution before the frame advances");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$seen") == 5, "preset release restores the held key transition target");
+	port.state.Gamepad.wButtons = 0;
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$seen") == 2, "the last Key or Preset owner restores the original scalar");
 	std::ofstream(root) << "[Constants]\n" << migoto::tests::keyAbortIni;
 	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial, Source::Read),
 		"load nested Key aborts on the WARP swap chain");
@@ -2979,6 +2996,123 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		std::filesystem::remove(dir / name);
 }
 
+void TestPresetsOnPresent(ID3D12Device *device, IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary,
+	const std::filesystem::path &dir, const std::function<void(const std::string &)> &load)
+{
+	using Vm = MigotoCommandVmUtils;
+	Vm::State vm;
+	DXGI_PRESENT_PARAMETERS parameters{};
+	std::ofstream(dir / L"preset-mod.ini") << "namespace=wardrobe\n[Constants]\nglobal $local=3\npreset=Palette\n"
+		"[PresetPalette]\n$local=8\n[CommandListTriggerGlobal]\npreset=Pair\n";
+	const std::string ini =
+		"global $mode=1\nglobal $allow=1\nglobal $value=2\nglobal $entered=0\nglobal $left=0\n"
+		"global $seen=0\nglobal $param_seen=0\nglobal locked $fixed=11\nglobal $root=0\n"
+		"global $threshold=2\nx31=5\n[Include]\ninclude=preset-mod.ini\n"
+		"[PresetPalette]\n$root=1\n"
+		"[PresetPair]\nunique_triggers_required=$threshold\ncondition=$allow && res_width>0\n"
+		"$value=3+4\nx31=9\n$fixed=20\nrun=CommandListCallback\n"
+		"[CommandListCallback]\n$entered=$value\npost $left=$value\n"
+		"post preset=PresetPair\npost preset=Pair\n"
+		"[CommandListFirst]\npreset=pAiR\n"
+		"[Present]\n$seen=$value\n$param_seen=x31\nif $mode>0\nrun=CommandListFirst\nrun=CommandListFirst\nendif\n"
+		"if $mode>1\npost run=CommandList\\wardrobe\\TriggerGlobal\nendif\n"
+		"if $mode>2\npost exclude_preset=PresetPair\nendif\n";
+	load(ini);
+	const auto frame = [&](int mode) {
+		Vm::SetGlobal(L"$mode", mode);
+		Check(chain->Present1(0, 0, &parameters));
+	};
+	frame(1);
+	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$\\wardrobe\\local") == 8 && vm.Evaluate(L"$root") == 0,
+		"Constants signals a local preset for the first primary Present, with local priority over the global name");
+	frame(2);
+	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$\\wardrobe\\local") == 3,
+		"repeated calls to a single preset statement count once, and an untriggered preset restores its target");
+	Check(chain->Present(0, DXGI_PRESENT_TEST));
+	Check(secondary->Present(0, 0));
+	Require(vm.Evaluate(L"$entered") == 0, "test and secondary presents do not consume pending preset signals");
+	frame(2);
+	Require(vm.Evaluate(L"$entered") == 2 && vm.Evaluate(L"$seen") == 7 && vm.Evaluate(L"$param_seen") == 9 &&
+		vm.Evaluate(L"$fixed") == 11, "two distinct commands activate before Present pre, after callbacks see the previous values");
+	Vm::SetGlobal(L"$allow", 0);
+	frame(3);
+	Require(vm.Evaluate(L"$seen") == 7, "preset condition gates activation only");
+	frame(0);
+	Require(vm.Evaluate(L"$left") == 7 && vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$param_seen") == 5,
+		"exclusion overrides both triggers and restores named and IniParams scalars");
+	frame(2);
+	Require(vm.Evaluate(L"$seen") == 2, "a failed activation condition consumes the current signals");
+	Vm::SetGlobal(L"$allow", 1);
+	frame(0);
+	Require(vm.Evaluate(L"$seen") == 7, "a fresh pair of triggers retries a condition that previously failed");
+	frame(0);
+	frame(0);
+	Require(vm.Evaluate(L"$seen") == 7, "a release callback can supply distinct signals for the following frame");
+	frame(2);
+	const auto missingConfig = dir / L"absent-preset-config.ini";
+	Require(!DX12ModRuntimeLoad(missingConfig.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"a missing configuration rejects the attempted reload");
+	frame(0);
+	Require(vm.Evaluate(L"$seen") == 7, "a rejected reload preserves the active generation and pending preset signals");
+	const auto stale = gKeyCommandLists.at(L"commandlistcallback").post;
+	load(ini);
+	for (const auto &action : stale)
+		if (action.presetCommand)
+			action.presetCommand->Run();
+	frame(0);
+	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$entered") == 0,
+		"reloading clears the old signals and old recordings cannot affect a new preset");
+	std::filesystem::remove(dir / L"preset-mod.ini");
+	load("global $caller_signal=0\nglobal $body_signal=0\n[PresetCallerSide]\n$caller_signal=5\n"
+		"[PresetElementBody]\n$body_signal=7\n[CommandListIssueElement]\npreset=CallerSide\nrun=CustomShaderDeferred\n"
+		"[CustomShaderDeferred]\nvs=paint-vs.hlsl\nps=paint-ps.hlsl\npreset=ElementBody\ndraw=3,0\n");
+	{
+		List recording(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+		const DX12IaHashState ia{};
+		DX12ModIaReplacement replacement;
+		DX12CommandListExecutor executor(device, recording.list.Get(), ia, {}, &replacement);
+		executor.SetExecutionMode(true, true);
+		executor.RunCommandList(gCommandLists.at(L"CommandListIssueElement"), 0, false, nullptr);
+		Require(replacement.customElementRecords.size() == 1 && replacement.customElementRecords[0].drawCount == 3,
+			"the drawing command actually records the separate VS/PS element");
+	}
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$caller_signal") == 5, "the drawing caller can signal a preset before recording a deferred element");
+	std::printf("Deferred VS/PS preset signal from caller %.0f, from element body %.0f\n",
+		vm.Evaluate(L"$caller_signal"), vm.Evaluate(L"$body_signal"));
+
+	load("global $fade=2\npreset=Fade\n[PresetFade]\n$fade=10\n$invalid=4\n"
+		"transition=100\ntransition_type=cosine\nrelease_transition=100\n");
+	const auto sample = [](ULONGLONG tick) {
+		Bunny::UpdatePresets(gPresets, gKeyFrame, [](const auto &, bool) {}, [tick] { return tick; });
+	};
+	sample(1000);
+	gKeyFrame.Update(1025);
+	Require(std::abs(vm.Evaluate(L"$fade") - (6.0 - 4.0 * std::cos(3.141592653589793 / 4.0))) < 0.0001,
+		"a preset schedules its parsed cosine duration using the same transition engine as keys");
+	gKeyFrame.Update(1050);
+	sample(1050);
+	gKeyFrame.Update(1100);
+	Require(vm.Evaluate(L"$fade") == 4, "releasing during a fade starts from the current value with its own linear duration");
+	gKeyFrame.Update(1150);
+	bool missing = false;
+	Vm::LookupVariable({}, L"$invalid", nullptr, &missing);
+	Require(vm.Evaluate(L"$fade") == 2 && missing, "the release restores the original scalar without creating undeclared targets");
+
+	load("global $limited_runs=0\nglobal $limited_posts=0\nglobal $gpu_leak=0\npreset=Trigger\n"
+		"[PresetTrigger]\nrun=CommandListActivate\n[CommandListActivate]\nrun=CustomShaderScalar\n"
+		"run=CustomShaderScalar\nrun=CustomShaderNeedsGpu\n"
+		"[CustomShaderScalar]\nmax_executions_per_frame=1\n$limited_runs=$limited_runs+1\n"
+		"post $limited_posts=$limited_posts+1\n[CustomShaderNeedsGpu]\ncs=shader-unavailable.hlsl\n$gpu_leak=1\n"
+		"[Present]\nrun=CustomShaderScalar\n");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$limited_runs") == 1 && vm.Evaluate(L"$limited_posts") == 1 && vm.Evaluate(L"$gpu_leak") == 0,
+		"two Preset callback calls and a Present share one scalar shader admission, while a compute shader needs a GPU context");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$limited_runs") == 2 && vm.Evaluate(L"$limited_posts") == 2,
+		"the following Present can admit the scalar shader again");
+}
+
 void TestCustomShaderLimitConfiguration()
 {
 	Bunny::IniDocument ini;
@@ -3083,6 +3217,7 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		"if((pos.x>=32)!=(v.x>0))discard;float4 sampleColor=tex.Load(int3(0,0,0));if(sampleColor.r!=v.x||sampleColor.a!=1)return float4(1,0,1,1);"
 		"if(v.y>0)return v.x>0?float4(0,0,1,1):float4(1,0,0,1);"
 		"return v.x>0?float4(1,1,0,1):float4(0,1,0,1);}";
+
 	load("global $paint=1\nglobal $runs=0\n[Present]\nif $paint\ny1=1\nrun=CustomShaderPaint\nrun=CustomShaderPaint\n"
 		"post y1=0\npost run=CustomShaderPaint\nendif\n[CustomShaderPaint]\nmax_executions_per_frame=1\nvs=paint-vs.hlsl\nps=paint-ps.hlsl\n"
 		"cull=none\no0=set_viewport bb\n$runs=$runs+1\nResourceChoice=ref ResourceWhite\nResourceTemp=ref ResourceChoice\n"
@@ -3096,7 +3231,10 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Check(chain->Present1(0, 0, &parameters));
 	Require(vm.Evaluate(L"$runs") == 2 && chain3->GetCurrentBackBufferIndex() != previous,
 		"implicit and explicit shader calls each execute once across a flip");
-	Require(ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{0xff00ff00,0xff00ffff},
+	const auto postPixels = ReadPresentPixels(device, queue, chain3.Get());
+	if (postPixels != std::array<UINT, 2>{0xff00ff00,0xff00ffff})
+		std::fprintf(stderr, "Unexpected paint pixels %08x %08x\n", postPixels[0], postPixels[1]);
+	Require(postPixels == std::array<UINT, 2>{0xff00ff00,0xff00ffff},
 		"post renders both parameter snapshots to the new back buffer");
 	Vm::SetGlobal(L"$paint", 0);
 	Check(chain->Present(0, 0));
@@ -3110,6 +3248,8 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Require(DX12ModPresentReplacementPendingForCurrentPresent(), "mixed graph retains its draw hook");
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$mixed") == 0, "host-dependent graph is not partially executed at Present");
+	Drain(device, queue);
+	TestPresetsOnPresent(device, chain, secondary, dir, load);
 	load("");
 	for (const auto *file : {L"paint-vs.hlsl", L"paint-ps.hlsl", L"black.dds", L"white.dds", L"main.ini"})
 		std::filesystem::remove(dir / file);

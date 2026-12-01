@@ -779,9 +779,11 @@ public:
 		}
 	};
 
-	static bool ValidKeyCondition(const std::wstring &text, std::wstring_view iniNamespace, bool &usesWindowSnapshot)
+	static bool ValidKeyCondition(const std::wstring &text, std::wstring_view iniNamespace, bool &usesWindowSnapshot,
+		GlobalVariables *declarations = nullptr)
 	{
 		ExpressionContext context;
+		context.initializing = declarations;
 		context.iniNamespace = iniNamespace;
 		context.iniEvaluation = IniEvaluation::KeyCondition;
 		ExpressionParser syntax(text, context, ExpressionParser::Mode::Validate);

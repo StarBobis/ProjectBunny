@@ -1311,10 +1311,12 @@ def run(client, target, work):
     ps_file = fixes / f"{int(draw['ps'], 16):016x}-ps.bin"
     require(ps_file.is_file() and any(fixes.glob("*-vs.bin")), shaders)
     command_rules = (base_config + "\n[Include]\nuser_config=stage-results.ini\n[Constants]\n"
-                     "global persist $by_hash=0\nglobal persist $by_ps=0\nglobal persist $by_vs=0\n"
+                     "global persist $by_hash=0\nglobal persist $by_ps=0\nglobal persist $by_vs=0\nglobal $pair=2\nglobal persist $gpu_pair_seen=0\n"
                      "global $bias=-4\n$bias=20\nglobal persist $runtime_bias=0\nglobal persist $ps_index=0\nglobal persist $vs_index=0\nglobal persist $cs_unbound=0\n"
                      f"[ShaderOverrideExact]\nhash={int(draw['ps'], 16):016x}\nfilter_index=$bias-2.25\nrun=CommandListHash\n"
-                     "[CommandListHash]\n$by_hash=37\n$runtime_bias=$bias\n$ps_index=ps\n$vs_index=vs\n$cs_unbound=cs === -0.0\n"
+                     "[CommandListHash]\npreset=FromDrawAndDispatch\n$by_hash=37\n$runtime_bias=$bias\n$ps_index=ps\n$vs_index=vs\n$cs_unbound=cs === -0.0\n"
+                     f"[ShaderOverridePresetCompute]\nhash={int(dispatch['cs'], 16):016x}\npreset=PresetFromDrawAndDispatch\n"
+                     "[PresetFromDrawAndDispatch]\nunique_triggers_required=2\n$pair=13\n[Present]\n$gpu_pair_seen=$pair\n"
                      "[ShaderRegexPixel]\nshader_model=ps_5_0\nrun=CommandListPixel\n"
                      f"[ShaderRegexPixel.Pattern]\n{literal}\n[CommandListPixel]\n$by_ps=41\n"
                      "[ShaderRegexVertex]\nshader_model=vs_5_0\nfilter_index=8.5\nrun=CommandListVertex\n"
@@ -1327,6 +1329,7 @@ def run(client, target, work):
     call("reload")
     stage_results = work / "stage-results.ini"
     masked = stage_results.read_text(encoding="utf-8-sig").splitlines()
+    require("$gpu_pair_seen = 13" in masked, f"draw and compute commands must both signal the preset: {masked}")
     require(all(line in masked for line in ("$by_hash = 37", "$by_ps = 0", "$by_vs = 0")), masked)
     require(all(line in masked for line in ("$ps_index = -6.25", "$runtime_bias = 20", "$vs_index = 0", "$cs_unbound = 1")), masked)
     # With the PS dump removed and its direct index omitted, the first
