@@ -2890,7 +2890,7 @@ void TestPresentVertexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, I
 
 template<class Load>
 void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain,
-	const std::filesystem::path &dir, const Load &load)
+	IDXGISwapChain1 *secondary, const std::filesystem::path &dir, const Load &load)
 {
 	const std::array<uint16_t, 4> narrow{0, 9, 10, 11};
 	const std::array<uint32_t, 5> wide{0, 0, 9, 10, 11};
@@ -2948,6 +2948,8 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	ComPtr<ID3D12Fence> gate;
 	Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
 	MigotoCommandVmUtils::SetGlobal(L"$mode", 1);
+	ComPtr<IDXGISwapChain3> secondTarget;
+	Check(DX12Wrapper::Unwrap(secondary)->QueryInterface(IID_PPV_ARGS(&secondTarget)));
 	static std::atomic<bool> indexBufferDestroyed{false};
 	indexBufferDestroyed.store(false);
 	Check(queue->Wait(gate.Get(), 1));
@@ -2969,6 +2971,23 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		DX12ModRetirePresentResources();
 		Require(!gRetiredLoadedResources.empty() && !indexBufferDestroyed.load() && !Bunny::DX12PresentOverlayChannel::AllRetired(),
 			"resources remain alive past the CPU retirement delay while overlay work is pending");
+
+		const std::string nextProgram =
+			"[Present]\npost run=CustomShaderIndexed\n[CustomShaderIndexed]\n"
+			"vs=paint-vs.hlsl\nps=reload-color.hlsl\ncull=none\ndraw=3,0\n";
+		std::ofstream(dir / L"reload-color.hlsl") << "invalid pixel shader";
+		load(nextProgram);
+		DX12PresentCall bad;
+		DX12ModRunPresentPhase(secondTarget.Get(), bad, false);
+		Require(!DX12ModRunPresentPhase(secondTarget.Get(), bad, true), "invalid reloaded shader discards its recording");
+		std::ofstream(dir / L"reload-color.hlsl") <<
+			"float4 main():SV_Target{return float4(0,1,1,1);}";
+		load(nextProgram);
+		DX12PresentCall repaired;
+		DX12ModRunPresentPhase(secondTarget.Get(), repaired, false);
+		Require(DX12ModRunPresentPhase(secondTarget.Get(), repaired, true) && !indexBufferDestroyed.load(),
+			"submit repaired shader under the same section while the old generation is held behind a fence");
+		load("");
 	} catch (...) {
 		gate->Signal(1);
 		Drain(device, queue);
@@ -2977,6 +2996,8 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Check(gate->Signal(1));
 	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xffff0000,0xffffffff},
 		"queued indexed draws retain their generation's automatic and explicit buffers through reload");
+	Require(ReadPresentPixels(device, queue, secondTarget.Get()) == std::array<UINT, 2>{0xffffff00,0xffffff00},
+		"new pipeline paints both pixels on the second target after a discarded recording");
 	Check(chain->Present(0, 0));
 	Require(indexBufferDestroyed.load() && gRetiredLoadedResources.empty(),
 		"idle Present releases the old index buffer after GPU completion");
@@ -2992,7 +3013,7 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Require(hostVm.Evaluate(L"$inherited") == 1 && replacement.customElementRecords.empty(),
 		"the game draw executes the list without substituting an implicit quad for the indexed element");
 	Check(hostDraw.list->Close());
-	for (const auto *name : {L"narrow.ib", L"wide.ib", L"auto.ib", L"late.ib", L"indexed-vs.hlsl", L"indexed-ps.hlsl"})
+	for (const auto *name : {L"narrow.ib", L"wide.ib", L"auto.ib", L"late.ib", L"indexed-vs.hlsl", L"indexed-ps.hlsl", L"reload-color.hlsl"})
 		std::filesystem::remove(dir / name);
 }
 
@@ -3241,7 +3262,7 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Require(chain3->GetCurrentBackBufferIndex() == previous && vm.Evaluate(L"$runs") == 2 &&
 		ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{0xff0000ff,0xffff0000},
 		"pre renders both draws into the previously presented flip-sequential buffer");
-	TestPresentIndexBuffers(device, queue, chain3.Get(), dir, load);
+	TestPresentIndexBuffers(device, queue, chain3.Get(), secondary, dir, load);
 	TestPresentVertexBuffers(device, queue, chain3.Get(), dir, load);
 	load("global $mixed=0\n[Present]\n$mixed=$mixed+1\nrun=CommandListHostIA\n"
 		"[CommandListHostIA]\nvb0=ResourceHost\ndraw=3,0\n");
@@ -9046,6 +9067,11 @@ int main(int argc, char **argv)
 		Check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
 		ComPtr<ID3D12Device> device;
 		Check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+		if (argc == 2 && !strcmp(argv[1], "--present-command-lists")) {
+			TestSwapChain(factory.Get(), device.Get());
+			puts("PASS WARP Present and Present1 command lists");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--gpu-timeline-reload")) {
 			TestGpuTimelineReload(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
