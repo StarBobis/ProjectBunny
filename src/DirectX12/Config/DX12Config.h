@@ -1773,7 +1773,7 @@ public:
 class TextureDimensionMatch
 {
 public:
-	migoto::FuzzyNumericMatch width, height, depth, array, mips;
+	migoto::FuzzyNumericMatch width, height, depth, array, mips, samples, sampleQuality;
 	std::optional<DXGI_FORMAT> format;
 	D3D12_RESOURCE_DIMENSION type = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 
@@ -1784,6 +1784,8 @@ public:
 		if (key == L"match_depth") return &depth;
 		if (key == L"match_array") return &array;
 		if (key == L"match_mips") return &mips;
+		if (key == L"match_msaa") return &samples;
+		if (key == L"match_msaa_quality") return &sampleQuality;
 		return nullptr;
 	}
 
@@ -1792,6 +1794,9 @@ public:
 		if (type != D3D12_RESOURCE_DIMENSION_UNKNOWN && dimension != type)
 			return false;
 		using Op = migoto::FuzzyMatchOp;
+		if (dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+				(samples.op != Op::ALWAYS || sampleQuality.op != Op::ALWAYS))
+			return false;
 		switch (dimension) {
 		case D3D12_RESOURCE_DIMENSION_BUFFER:
 			return !format && width.op == Op::ALWAYS && height.op == Op::ALWAYS &&
@@ -1826,7 +1831,8 @@ public:
 				return false;
 			return expr.matches_common(value, operand(expr.rhs_type1, expr.val) * operand(expr.rhs_type2, 1));
 		};
-		if (!matches(width, static_cast<unsigned>(desc.Width)) || !matches(height, desc.Height))
+		if (!matches(width, static_cast<unsigned>(desc.Width)) || !matches(height, desc.Height) ||
+				!matches(samples, desc.SampleDesc.Count) || !matches(sampleQuality, desc.SampleDesc.Quality))
 			return false;
 		const auto &slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? depth : array;
 		if (!matches(slices, desc.DepthOrArraySize))

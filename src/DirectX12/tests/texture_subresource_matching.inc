@@ -71,7 +71,7 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 		verify(found, matches);
 	};
 	const auto texture = [&](D3D12_RESOURCE_DIMENSION type, UINT width, UINT height, UINT16 slices, UINT16 mips,
-		DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
+		DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC samples = {1, 0}) {
 		D3D12_HEAP_PROPERTIES properties{};
 		properties.Type = D3D12_HEAP_TYPE_DEFAULT;
 		D3D12_RESOURCE_DESC desc{};
@@ -81,7 +81,9 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 		desc.DepthOrArraySize = slices;
 		desc.MipLevels = mips;
 		desc.Format = format;
-		desc.SampleDesc.Count = 1;
+		desc.SampleDesc = samples;
+		if (samples.Count > 1)
+			desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 		ComPtr<ID3D12Resource> result;
 		Check(wrapped->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
 			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&result)));
@@ -160,6 +162,39 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 			Require(MigotoCommandVmUtils::LookupVariable({}, L"$format_visits") == double(expected),
 				"checktextureoverride runs only matching commands across both slots");
 	};
+	loadFormats("[TextureOverrideFourSamples]\nmatch_msaa=width / 2\nmatch_width=8\nmatch_msaa_quality=0\n"
+		"[TextureOverrideHigherQuality]\nmatch_msaa_quality=> 0\n"
+		"[TextureOverrideSingleSample]\nmatch_msaa=1\nmatch_msaa_quality=! 1\n", false);
+	view = {};
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+	view.Texture2DArray = {1, 1, 2, 1};
+	bind(image.Get(), view);
+	expect({L"TextureOverrideSingleSample"});
+	drawGate(true);
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+	view.Texture1DArray = {0, 1, 0, 1};
+	bind(line.Get(), view);
+	expect({});
+	drawGate(false);
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+	view.Texture3D = {0, 1};
+	bind(volume.Get(), view);
+	expect({});
+	D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{DXGI_FORMAT_R8G8B8A8_UNORM, 4};
+	Check(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality, sizeof(quality)));
+	Require(quality.NumQualityLevels != 0, "WARP supports four-sample RGBA8 textures");
+	const auto msaa = texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 8, 4, 1, 1, quality.Format, {4, 0});
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+	view.Texture2DMS = {};
+	bind(msaa.Get(), view);
+	expect({L"TextureOverrideFourSamples"});
+	// WARP advertises one indexed level but also supports the standard sample pattern.
+	constexpr UINT standardQuality = static_cast<UINT>(D3D12_STANDARD_MULTISAMPLE_PATTERN);
+	const auto standard = texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 8, 4, 1, 1, quality.Format, {4, standardQuality});
+	Require(standard->GetDesc().SampleDesc.Quality == standardQuality, "actual allocation retains the standard sample pattern");
+	bind(standard.Get(), view);
+	expect({L"TextureOverrideHigherQuality"});
 	loadFormats("[TextureOverrideTypeless]\nmatch_format=dXgI_FoRmAt_R8G8B8A8_TyPeLeSs\n"
 		"[TextureOverrideNumeric]\nmatch_format=27\nmatch_width=2\n"
 		"[TextureOverrideView]\nmatch_format=R8G8B8A8_UNORM_SRGB\n"

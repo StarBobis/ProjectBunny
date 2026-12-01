@@ -24,6 +24,8 @@ drawindexed = 300, 0, 0
 | `match_depth` | 三维纹理第 0 级 mip 的深度 |
 | `match_array` | 一维或二维纹理的数组层数，普通非数组纹理取 1，立方体的每个面计为一层 |
 | `match_mips` | 一维、二维或三维纹理的完整 mip 级数，单级纹理取 1 |
+| `match_msaa` | 二维纹理的每像素采样数，单采样为 1 |
+| `match_msaa_quality` | 二维纹理创建时指定的多重采样质量索引，普通单采样为 0 |
 | `match_format` | 原始纹理资源的 DXGI 格式，按相等匹配 |
 | `match_priority` | 匹配优先级 |
 

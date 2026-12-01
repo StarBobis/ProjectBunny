@@ -495,6 +495,11 @@ def run_analysis_options(client, target, work):
     (work / "analysis-format-aliases").unlink()
     (work / "analysis-read-only-depth").touch()
     (work / "captured-graphics-texture").touch()
+    # The same single-sample game SRV must satisfy only the matching TextureOverride.
+    _, compute, graphics, ia = capture(graphics_shader + "checktextureoverride=ps-t3\n" +
+        "[TextureOverrideSingleSample]\nmatch_width=16\nmatch_msaa=1\nmatch_msaa_quality=0\nanalyse_options=dump_depth\n"
+        "[TextureOverrideMultisampled]\nmatch_width=16\nmatch_msaa=> 1\nanalyse_options=dump_ib\n")
+    require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     stage_formats = " && ".join(f"{stage}-t3->format == DXGI_FORMAT_R8G8B8A8_UNORM"
                                 for stage in ("vs", "hs", "ds", "gs", "ps"))
     dimensions = "vs-t3->width == 16 && hs-t3->height == 8 && ds-t3->array == 1 && gs-t3->mips == 3"
@@ -505,7 +510,7 @@ def run_analysis_options(client, target, work):
     (work / "analysis-mixed-depth").touch()
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
-    print("PASS DX12 analysis options in eighteen WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
+    print("PASS DX12 analysis options in nineteen WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
 
 
 def run(client, target, work):
