@@ -1637,16 +1637,34 @@ float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto:
 	return ResourcePropertyResult::UNKNOWN;
 }
 
-static float GpuAddressSrvProperty(D3D12_GPU_VIRTUAL_ADDRESS address, migoto::ResourceProperty property)
+static UINT64 RootBufferRemainingBytes(const DX12BufferResourceSummary &allocation)
+{
+	if (!allocation.hasResourceDesc || allocation.resourceOffset >= allocation.resourceDesc.Width)
+		return 0;
+	return allocation.resourceDesc.Width - allocation.resourceOffset;
+}
+
+static bool CoversRawRootWindow(UINT64 byteWidth, UINT64 originalWindow)
+{
+	constexpr UINT elementBytes = sizeof(UINT);
+	return originalWindow && byteWidth >= originalWindow && byteWidth % elementBytes == 0 && byteWidth / elementBytes <= UINT_MAX;
+}
+
+static float GpuAddressSrvProperty(D3D12_GPU_VIRTUAL_ADDRESS address, migoto::ResourceProperty property,
+	const std::optional<DX12BufferProperties> &assignedBuffer = std::nullopt)
 {
 	if (!address)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	if (property != migoto::ResourceProperty::ByteSize)
 		return BufferViewProperty({DXGI_FORMAT_UNKNOWN, 0}, property);
 	DX12BufferResourceSummary allocation{};
-	if (!DX12ResolveTrackedBufferResourceByGpuVa(address, 1, &allocation) || !allocation.hasResourceDesc ||
-		allocation.resourceOffset >= allocation.resourceDesc.Width)
+	if (!DX12ResolveTrackedBufferResourceByGpuVa(address, 1, &allocation))
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	const UINT64 originalWindow = RootBufferRemainingBytes(allocation);
+	if (!originalWindow)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	if (assignedBuffer && CoversRawRootWindow(assignedBuffer->byteWidth, originalWindow))
+		return ResourcePropertyResult::BufferSize(assignedBuffer->byteWidth);
 	return ResourcePropertyResult::BufferSize(allocation.resourceDesc.Width);
 }
 
@@ -1671,7 +1689,7 @@ static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandL
 			(compute && (state->unknownIndirectRoots & (UINT64{1} << binding.rootParameterIndex))))
 			continue;
 		if (binding.rootDescriptor)
-			return GpuAddressSrvProperty(binding.gpuVirtualAddress, property);
+			return GpuAddressSrvProperty(binding.gpuVirtualAddress, property, assignedBuffer);
 		DescriptorRecord record;
 		if (!binding.hasDescriptor || !DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding.descriptor.cpuHandle, &record))
 			continue;
@@ -2380,10 +2398,11 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 		}
 		const ComputeBinding binding{root.type, root.slot, false, false, D3D_SRV_DIMENSION_BUFFER, true};
 		DX12BufferResourceSummary original;
-		if (!DX12ResolveBufferResourceByGpuVa(root.original, 1, &original) || !original.hasResourceDesc ||
-			original.resourceOffset >= original.resourceDesc.Width ||
-			!ResolveBuffer(device, list, binding, resources.at({root.type, root.slot}), session, recording.get(), slot) ||
-			UINT64(slot.elements) * 4 < original.resourceDesc.Width - original.resourceOffset || !AddComputeUse(working, slot))
+		if (!DX12ResolveBufferResourceByGpuVa(root.original, 1, &original))
+			return false;
+		const UINT64 originalWindow = RootBufferRemainingBytes(original);
+		if (!originalWindow || !ResolveBuffer(device, list, binding, resources.at({root.type, root.slot}), session, recording.get(), slot) ||
+			!CoversRawRootWindow(UINT64(slot.elements) * sizeof(UINT), originalWindow) || !AddComputeUse(working, slot))
 			return false;
 		root.replacement = slot.resource->GetGPUVirtualAddress() + slot.firstElement * 4;
 	}

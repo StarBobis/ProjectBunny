@@ -766,6 +766,15 @@ def run(client, target, work):
                       "[ResourceCmdOutput]\ntype=RWStructuredBuffer\nstride=4\narray=12\n")
     # This game's t0/u0 are root GPU addresses, while t1 stays in its own table.
     # Check the real host call, an explicit replay and the redirection of writes.
+    (work / "dispatch-large.buf").write_bytes(replacement_input * 2)
+    root_sizes = ("\n[ResourceLargeRoot]\ntype=Buffer\nstride=4\nfilename=dispatch-large.buf\n"
+                  "[ResourceSmallRoot]\ntype=Buffer\nstride=4\ndata=01000000\n")
+    check_dispatch(dispatch_rules.replace("handling=skip",
+                   "cs-t0=ResourceLargeRoot\nif cs-t0->size != 96\nhandling=skip\nendif") + root_sizes,
+                   replacement_input, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip",
+                   "cs-t0=ResourceSmallRoot\nif cs-t0->size == 48\ncs-t0=ResourceCmdInput\nendif") +
+                   root_sizes + slot_resources, replacement_input, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput") + slot_resources,
                    replacement_input, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-t0=ResourceCmdInput\npost draw=from_caller")

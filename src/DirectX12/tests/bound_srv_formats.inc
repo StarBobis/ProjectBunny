@@ -5,7 +5,11 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	const auto reload = [&](std::string_view condition, UINT expected) {
 		std::ofstream(ini) << "[ShaderOverrideBoundFormats]\nhash=0123456789abcdef\nrun=commandlistFORMAT\n"
 			"[CommandListFormat]\nif " << condition << "\nhandling=skip\nendif\n"
-			"[CommandListUnused]\nif cs-t0->format || ps-t0->format\nhandling=skip\nendif\n";
+			"[CommandListUnused]\nif cs-t0->format || ps-t0->format\nhandling=skip\nendif\n"
+			"[ResourceLargeRoot]\ntype=Buffer\nstride=4\narray=128\n"
+			"[ResourceTailRoot]\ntype=Buffer\nstride=4\narray=56\n"
+			"[ResourceShortRoot]\ntype=Buffer\nstride=4\narray=55\n"
+			"[ResourceUnalignedRoot]\ntype=Buffer\nstride=1\narray=225\n";
 		Require(DX12ModRuntimeLoad(ini.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load bound SRV format conditions");
 		DX12ModRefreshRuntimeStateAfterReload();
 		const auto actual = DX12ModGetHotPathFlags() & stages;
@@ -195,6 +199,14 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	check(L"cs-t127->format", -1);
 	check(L"cs-t127->height", -4);
 	check(L"cs-t127->size", 256);
+	const auto assignedRootSize = [&](const wchar_t *name) {
+		const auto input = DX12ComputeResourceRef::Capture(name);
+		return DX12AssignedComputeSrvProperty(device, native, nullptr, input, migoto::ResourceProperty::ByteSize, 127);
+	};
+	Require(assignedRootSize(L"ResourceLargeRoot") == 512 && assignedRootSize(L"ResourceTailRoot") == 224,
+		"a compatible root replacement reports its own byte size, including an exact fit for the original tail");
+	Require(assignedRootSize(L"ResourceShortRoot") == 256 && assignedRootSize(L"ResourceUnalignedRoot") == 256,
+		"short or unaligned root replacements leave the original size visible");
 	check(L"cs-t127->stride", -1);
 	check(L"vs-cb0->stride", 16);
 	check(L"CS-CB13->stride", 16);
