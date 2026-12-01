@@ -3296,133 +3296,19 @@ static void parse_fuzzy_numeric_match_expression_error(const wchar_t *text)
 	           "    Parse error on text: \"%ls\"\n", text);
 }
 
-static bool parse_fuzzy_field_name(const wchar_t **ptr, FuzzyMatchOperandType *field_type)
-{
-	bool ret;
-
-	// whitespace
-	for (; **ptr == L' '; ++*ptr);
-
-	if (!wcsncmp(*ptr, L"width", 5)) {
-		*field_type = FuzzyMatchOperandType::WIDTH;
-		*ptr += 5;
-	} else if (!wcsncmp(*ptr, L"height", 6)) {
-		*field_type = FuzzyMatchOperandType::HEIGHT;
-		*ptr += 6;
-	} else if (!wcsncmp(*ptr, L"depth", 5)) {
-		*field_type = FuzzyMatchOperandType::DEPTH;
-		*ptr += 5;
-	} else if (!wcsncmp(*ptr, L"array", 5)) {
-		*field_type = FuzzyMatchOperandType::ARRAY;
-		*ptr += 5;
-	} else if (!wcsncmp(*ptr, L"res_width", 9)) {
-		*field_type = FuzzyMatchOperandType::RES_WIDTH;
-		*ptr += 9;
-	} else if (!wcsncmp(*ptr, L"res_height", 10)) {
-		*field_type = FuzzyMatchOperandType::RES_HEIGHT;
-		*ptr += 10;
-	}
-
-	// Check field name terminated by whitespace
-	ret = (**ptr == L'\0' || **ptr == L' ');
-
-	// whitespace
-	for (; **ptr == L' '; ++*ptr);
-
-	return ret;
-}
-
 static void parse_fuzzy_numeric_match_expression(const wchar_t *setting, FuzzyMatch *matcher)
 {
-	const wchar_t *ptr = setting;
-	int ret, len;
-
-	// For now we're just supporting fairly simple expressions in the form:
-	//
-	//   [ operator ] ( value | ( field_name [ * multiplier ] [ / divider ] ) )
-	//
-	//     operator   =   "=" | "!" | "<" | ">" | "<=" | ">="
-	//     field_name =   "width" | "height" | "depth" | "array" | "res_width" | "res_height"
-	//     value, multiplier and divider are integers.
-	//
-	// That should be enough to match most things we need, including aspect
-	// ratios, downsampled resources, etc. We can add a full expression
-	// parser later if we really want.
-
-	// operator. Make sure to check <= before < because of overlapping prefix:
-	if (!wcsncmp(ptr, L"<=", 2)) {
-		matcher->op = FuzzyMatchOp::LESS_EQUAL;
-		ptr += 2;
-	} else if (!wcsncmp(ptr, L">=", 2)) {
-		matcher->op = FuzzyMatchOp::GREATER_EQUAL;
-		ptr += 2;
-	} else if (!wcsncmp(ptr, L"=", 1)) {
-		matcher->op = FuzzyMatchOp::EQUAL;
-		ptr++;
-	} else if (!wcsncmp(ptr, L"!", 1)) {
-		matcher->op = FuzzyMatchOp::NOT_EQUAL;
-		ptr++;
-	} else if (!wcsncmp(ptr, L"<", 1)) {
-		matcher->op = FuzzyMatchOp::LESS;
-		ptr++;
-	} else if (!wcsncmp(ptr, L">", 1)) {
-		matcher->op = FuzzyMatchOp::GREATER;
-		ptr++;
-	} else {
-		matcher->op = FuzzyMatchOp::EQUAL;
+	const wchar_t *error = setting;
+	switch (migoto::ParseFuzzyNumericMatch(setting, matcher, error)) {
+	case migoto::FuzzyParseResult::Invalid:
+		parse_fuzzy_numeric_match_expression_error(error);
+		break;
+	case migoto::FuzzyParseResult::ZeroDivisor:
+		IniWarningW(L"Denominator is zero: %ls\n", error);
+		break;
+	default:
+		break;
 	}
-
-	// whitespace
-	for (; *ptr == L' '; ptr++);
-
-	// Try parsing remaining string as integer. Has to reach end of string.
-	ret = swscanf_s(ptr, L"%u%n", &matcher->val, &len);
-	if (ret != 0 && ret != EOF && len == wcslen(ptr))
-		return;
-
-	// field_name
-	if (!parse_fuzzy_field_name(&ptr, &matcher->rhs_type1))
-		return parse_fuzzy_numeric_match_expression_error(ptr);
-
-	// numerator
-	if (*ptr == L'*') {
-		ret = swscanf_s(++ptr, L"%u%n", &matcher->numerator, &len);
-		if (ret != 0 && ret != EOF) {
-			ptr += len;
-		} else {
-			// No numerator (yet?). Check for 2nd named field? In
-			// RE7: 'match_byte_width = res_width * res_height'
-			if (!parse_fuzzy_field_name(&ptr, &matcher->rhs_type2))
-				return parse_fuzzy_numeric_match_expression_error(ptr);
-
-			// numerator?
-			if (*ptr == L'*') {
-				ret = swscanf_s(++ptr, L"%u%n", &matcher->numerator, &len);
-				if (ret == 0 || ret == EOF)
-					return parse_fuzzy_numeric_match_expression_error(ptr);
-				ptr += len;
-			}
-		}
-	}
-
-	// whitespace
-	for (; *ptr == L' '; ptr++);
-
-	// denominator
-	if (*ptr == L'/') {
-		ret = swscanf_s(++ptr, L"%u%n", &matcher->denominator, &len);
-		if (ret == 0 || ret == EOF)
-			return parse_fuzzy_numeric_match_expression_error(ptr);
-		if (matcher->denominator == 0) {
-			matcher->denominator = 1;
-			IniWarningW(L"Denominator is zero: %ls\n", ptr);
-			return;
-		}
-		ptr += len;
-	}
-
-	if (*ptr)
-		return parse_fuzzy_numeric_match_expression_error(ptr);
 }
 
 static void parse_texture_override_common(const wchar_t *id, TextureOverride *override, bool register_command_lists)

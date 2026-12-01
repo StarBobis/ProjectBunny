@@ -1046,6 +1046,8 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			}
 			hr = swapChain3->ResizeBuffers1(
 				BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask, activeQueues);
+			if (SUCCEEDED(hr))
+				DXGIHookRuntime::UpdateTextureMatchResolution(mSwapChain);
 			if (SUCCEEDED(hr) && ppPresentQueue) {
 				for (UINT i = 0; i < queueCount; ++i)
 					DX12SwapChainQueues::Bind(mSwapChain, i + 1, activeQueues[i]);

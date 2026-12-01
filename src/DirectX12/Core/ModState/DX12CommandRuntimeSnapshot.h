@@ -55,6 +55,7 @@ public:
 		textureOverridesBySectionId;
 	std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>
 		textureOverridesByHash;
+	std::vector<DX12TriggeredTextureOverride> textureOverridesByDimensions;
 	std::vector<DX12TriggeredTextureOverride>
 		textureOverridesWithoutDrawContext;
 	std::vector<DX12TriggeredTextureOverride>

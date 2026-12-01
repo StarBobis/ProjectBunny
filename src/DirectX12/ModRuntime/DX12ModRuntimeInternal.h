@@ -1492,8 +1492,10 @@ BuildDx12StaticTextureReplacementTable(
 	bool allStatic = true;
 	for (const auto &bucket : textureOverrides) {
 		for (const Bunny::TextureOverrideConfig &config : bucket.second) {
-			// Descriptor consumers key on the section hash; only hashed
-			// sections can ever match a descriptor slot.
+			// Exact replacements still publish the game's logical descriptor. A
+			// dimension rule needs that descriptor checked on the draw path.
+			if (config.dimensions)
+				allStatic = false;
 			if (!config.hash)
 				continue;
 			if (TextureOverrideIsStaticReplacement(config)) {
@@ -2120,7 +2122,10 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 				LookupRuntimeEffect(textureOverridePostRuntimeEffect, config.section),
 				false,
 				0);
-			snapshot->textureOverridesByHash[config.hash].push_back(triggered);
+			if (config.dimensions)
+				snapshot->textureOverridesByDimensions.push_back(triggered);
+			else if (config.hash)
+				snapshot->textureOverridesByHash[config.hash].push_back(triggered);
 
 			const bool hasDrawContextMatch = hasDrawContext(config);
 			bool indexedByExactCount = false;
@@ -2144,6 +2149,13 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 			}
 		}
 	}
+	// DX11 appends fuzzy sections after exact hash matches, lower priority first.
+	std::sort(snapshot->textureOverridesByDimensions.begin(), snapshot->textureOverridesByDimensions.end(),
+		[](const DX12TriggeredTextureOverride &left, const DX12TriggeredTextureOverride &right) {
+			if (left.config->matchPriority != right.config->matchPriority)
+				return left.config->matchPriority < right.config->matchPriority;
+			return left.config->section < right.config->section;
+		});
 	for (const auto &item : compiledCommandListPlans) {
 		if (item.second.unsupported)
 			continue;
@@ -3248,17 +3260,6 @@ bool BuildDescriptorTextureOverrideCandidateCacheKey(
 	uint32_t vertexCount,
 	uint32_t indexCount,
 	DX12DescriptorTextureOverrideCandidateCacheKey *key);
-
-
-void AppendTextureOverrideCandidateMatchesByHash(
-	const DX12CommandExecutionRuntimeSnapshot &snapshot,
-	uint32_t hash,
-	uint32_t resourceHash,
-	uint32_t descriptorHash,
-	const DX12CurrentShaderResourceBinding *binding,
-	bool compute,
-	const std::vector<uint32_t> *allowedSectionIds,
-	std::vector<DX12TextureOverrideMatch> *matches);
 
 
 bool FilterDescriptorTextureOverrideCandidates(

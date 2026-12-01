@@ -10,6 +10,7 @@
 #include <optional>
 #include "IniDrawArguments.h"
 #include "InputLayoutOverride.h"
+#include "FuzzyNumericMatch.h"
 #include "DxgiFormatNames.h"
 #include <cerrno>
 
@@ -1474,6 +1475,41 @@ public:
 	bool enabled = false;
 };
 
+class TextureDimensionMatch
+{
+public:
+	migoto::FuzzyNumericMatch width, height;
+	D3D12_RESOURCE_DIMENSION type = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+
+	bool Matches(const D3D12_RESOURCE_DESC &desc, uint64_t resolution) const
+	{
+		if (desc.Dimension < D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+			(type != D3D12_RESOURCE_DIMENSION_UNKNOWN && desc.Dimension != type) ||
+			(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && height.op != migoto::FuzzyMatchOp::ALWAYS))
+			return false;
+		const auto operand = [&](migoto::FuzzyMatchOperandType field, unsigned value) {
+			using Field = migoto::FuzzyMatchOperandType;
+			switch (field) {
+			case Field::WIDTH: return static_cast<unsigned>(desc.Width);
+			case Field::HEIGHT: return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 0u : desc.Height;
+			case Field::DEPTH: return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? unsigned(desc.DepthOrArraySize) : 0u;
+			case Field::ARRAY: return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 0u : unsigned(desc.DepthOrArraySize);
+			case Field::RES_WIDTH: return static_cast<unsigned>(resolution >> 32);
+			case Field::RES_HEIGHT: return static_cast<unsigned>(resolution);
+			default: return value;
+			}
+		};
+		const auto matches = [&](const migoto::FuzzyNumericMatch &expr, unsigned value) {
+			if (expr.op == migoto::FuzzyMatchOp::ALWAYS)
+				return true;
+			if (!resolution && expr.uses_resolution())
+				return false;
+			return expr.matches_common(value, operand(expr.rhs_type1, expr.val) * operand(expr.rhs_type2, 1));
+		};
+		return matches(width, static_cast<unsigned>(desc.Width)) && matches(height, desc.Height);
+	}
+};
+
 class TextureOverrideConfig
 {
 public:
@@ -1483,6 +1519,7 @@ public:
 	std::wstring sourceDir;
 	std::wstring iniNamespace;
 	uint32_t hash = 0;
+	std::shared_ptr<const TextureDimensionMatch> dimensions;
 	bool handlingSkip = false;
 	std::wstring indexBufferResource;
 	std::map<uint32_t, std::wstring> vertexBufferResources;
@@ -1769,6 +1806,16 @@ inline void MigotoTextureOverrideParser::ParseSections(
 		config.sourceDir = section.sourceDir;
 		config.iniNamespace = section.iniNamespace;
 		bool hasHash = false;
+		bool hasHashKey = false;
+		bool hasDimension = false;
+		bool validDimensions = true;
+		TextureDimensionMatch dimensions;
+		const auto parseDrawMatch = [&](const std::wstring &value, NumericMatch &match, bool &hasMatch) {
+			if (MigotoTextureOverrideParserText::ParseNumericMatch(value, &match))
+				hasMatch = true;
+			else
+				validDimensions = false;
+		};
 		// Control-flow nesting depth of the entry being processed. Binding
 		// directives (ib/vbN/ps-tN/vs-tN/this) written under if/else are
 		// branch-dependent: DX11 defers them to draw time and evaluates the
@@ -1803,6 +1850,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				std::wstring key = IniDocumentText::ToLower(entry.key);
 
 			if (key == L"hash") {
+				hasHashKey = true;
 				uint32_t hash = 0;
 				if (!MigotoTextureOverrideParser::ParseHash(entry.value, &hash))
 					continue;
@@ -1854,39 +1902,68 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 
+			if (key == L"match_width" || key == L"match_height") {
+				hasDimension = true;
+				auto &expr = key == L"match_width" ? dimensions.width : dimensions.height;
+				const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				const wchar_t *error = nullptr;
+				const auto parsed = migoto::ParseFuzzyNumericMatch(value.c_str(), &expr, error);
+				if (value.empty() || value.find_last_of(L" =!<>*/") == value.size() - 1 ||
+					parsed == migoto::FuzzyParseResult::Invalid)
+					validDimensions = false;
+				if (parsed == migoto::FuzzyParseResult::ZeroDivisor) {
+					wchar_t *end = nullptr;
+					std::wcstoul(error, &end, 10);
+					if (*end)
+						validDimensions = false;
+					DX12_LOG("TextureOverride", "section=%ls,zero_divisor_using_one", config.section.c_str());
+				}
+				continue;
+			}
+			if (key == L"match_type") {
+				auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				constexpr std::wstring_view prefix = L"d3d11_resource_dimension_";
+				if (value.starts_with(prefix))
+					value.erase(0, prefix.size());
+				if (value == L"texture1d") dimensions.type = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+				else if (value == L"texture2d") dimensions.type = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+				else if (value == L"texture3d") dimensions.type = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+				else validDimensions = false;
+				continue;
+			}
+			if (key == L"match_usage") {
+				const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				if (value != L"default" && value != L"d3d11_usage_default" && value != L"0")
+					validDimensions = false;
+				continue;
+			}
 			if (key == L"match_vertex_count") {
-				if (MigotoTextureOverrideParserText::ParseNumericMatch(entry.value, &config.matchVertexCount))
-					config.hasMatchVertexCount = true;
+				parseDrawMatch(entry.value, config.matchVertexCount, config.hasMatchVertexCount);
 				continue;
 			}
 
 			if (key == L"match_index_count") {
-				if (MigotoTextureOverrideParserText::ParseNumericMatch(entry.value, &config.matchIndexCount))
-					config.hasMatchIndexCount = true;
+				parseDrawMatch(entry.value, config.matchIndexCount, config.hasMatchIndexCount);
 				continue;
 			}
 
 			if (key == L"match_instance_count") {
-				if (MigotoTextureOverrideParserText::ParseNumericMatch(entry.value, &config.matchInstanceCount))
-					config.hasMatchInstanceCount = true;
+				parseDrawMatch(entry.value, config.matchInstanceCount, config.hasMatchInstanceCount);
 				continue;
 			}
 
 			if (key == L"match_first_vertex") {
-				if (MigotoTextureOverrideParserText::ParseNumericMatch(entry.value, &config.matchFirstVertex))
-					config.hasMatchFirstVertex = true;
+				parseDrawMatch(entry.value, config.matchFirstVertex, config.hasMatchFirstVertex);
 				continue;
 			}
 
 			if (key == L"match_first_index") {
-				if (MigotoTextureOverrideParserText::ParseNumericMatch(entry.value, &config.matchFirstIndex))
-					config.hasMatchFirstIndex = true;
+				parseDrawMatch(entry.value, config.matchFirstIndex, config.hasMatchFirstIndex);
 				continue;
 			}
 
 			if (key == L"match_first_instance") {
-				if (MigotoTextureOverrideParserText::ParseNumericMatch(entry.value, &config.matchFirstInstance))
-					config.hasMatchFirstInstance = true;
+				parseDrawMatch(entry.value, config.matchFirstInstance, config.hasMatchFirstInstance);
 				continue;
 			}
 
@@ -1904,11 +1981,14 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				if (MigotoShaderOverrideParser::ParseHash(entry.value, &value)) {
 					config.csHash = value;
 					config.hasCsHash = true;
+				} else {
+					validDimensions = false;
 				}
 				continue;
 			}
 
 			if (key == L"match_uav_bytes") {
+				validDimensions = false;
 				uint64_t value = 0;
 				if (MigotoTextureOverrideParserText::ParseUInt64(entry.value, &value)) {
 					config.hasMatchUavBytes = true;
@@ -1931,6 +2011,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 
 			uint32_t srvIndex = 0;
 			if (MigotoTextureOverrideParserText::ParseSrvIndexedKey(key, L"match_cs_t", L"_hash", &srvIndex)) {
+				validDimensions = false;
 				uint32_t value = 0;
 				if (MigotoTextureOverrideParser::ParseHash(entry.value, &value))
 					config.preSkinMatchCsSrvHashes[srvIndex] = value;
@@ -1938,6 +2019,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 
 			if (MigotoTextureOverrideParserText::ParseSrvIndexedKey(key, L"match_srv", L"_hash", &srvIndex)) {
+				validDimensions = false;
 				uint32_t value = 0;
 				if (MigotoTextureOverrideParser::ParseHash(entry.value, &value))
 					config.preSkinMatchCsSrvHashes[srvIndex] = value;
@@ -2006,9 +2088,19 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 
+			// An unknown resource predicate must never turn a descriptor rule into a broader match.
+			if (key.starts_with(L"match_"))
+				validDimensions = false;
 			MigotoCommandListParser::ParseLinksFromEntry(key, entry.value, &config.commandLists);
 		}
 
+		if (hasDimension && !hasHash) {
+			if (!validDimensions || hasHashKey || config.hasVertexLimitRaise || !config.preSkinCsSrvResources.empty()) {
+				DX12_LOG("TextureOverride", "section=%ls,invalid_dimension_rule", config.section.c_str());
+				continue;
+			}
+			config.dimensions = std::make_shared<const TextureDimensionMatch>(dimensions);
+		}
 		MigotoCommandListParser::ResolveLinks(&config.commandLists, section.iniNamespace);
 		if (config.overrideByteStride && config.overrideVertexCount)
 			config.overrideByteWidth =
@@ -2019,7 +2111,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			config.hasMatchVertexCount || config.hasMatchIndexCount ||
 			config.hasMatchInstanceCount || config.hasMatchFirstVertex ||
 			config.hasMatchFirstIndex || config.hasMatchFirstInstance;
-		if (hasHash || config.hasVertexLimitRaise || config.hasCsHash || hasDrawContextMatch)
+		if (hasHash || config.dimensions || config.hasVertexLimitRaise || config.hasCsHash || hasDrawContextMatch)
 			(*textureOverrides)[config.hash].push_back(config);
 	}
 

@@ -813,6 +813,8 @@ public:
 		if (!DX12InternalReplayState::IsActive())
 			DX12NativeOverlayInvalidate(swapChain);
 		HRESULT hr = swapChain->ResizeBuffers(bufferCount, width, height, newFormat, swapChainFlags);
+		if (SUCCEEDED(hr))
+			DXGIHookRuntime::UpdateTextureMatchResolution(swapChain);
 		DX12_LOG("IDXGISwapChain::ResizeBuffers",
 			"\"swapchain\":\"%p\",\"buffers\":%u,\"width\":%u,\"height\":%u,\"format\":%u,\"flags\":\"0x%x\",\"hr\":\"0x%lx\"",
 			swapChain, bufferCount, width, height, static_cast<UINT>(newFormat), swapChainFlags, hr);
