@@ -2055,6 +2055,8 @@ public:
 		DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S", action.value.c_str());
 	}
 
+	bool PrepareDeferredPresetDraw(const Bunny::PhasedCommandList &body, DX12ModIaReplacement::CustomElementRecord &record);
+
 	void RunCommandList(
 		const Bunny::CommandListConfig &commandList, int depth, bool includePost,
 		const DX12TextureOverrideMatch *thisMatch)
@@ -2092,9 +2094,8 @@ public:
 		// a plain command list would append its Draw= calls to the
 		// replacement stream and replay them against whatever PSO is bound
 		// at the Present point - at best wrong, at worst a draw with no PSO
-		// at all. Instead the element is recorded as a unit (spec + texture
-		// slots + ini params snapshot) for the Present replay, and its body
-		// is never interpreted here.
+		// at all. Record the element for Present replay. Preset statements
+		// retain their draw-time branch decisions until that replay submits.
 		if (IsRegisteredCustomShaderElement(commandList.section)) {
 			DX12MarkStage("element_record");
 			const auto snapshot = gCustomShaderElementSnapshot.load(
@@ -2107,6 +2108,11 @@ public:
 			}
 			bool recorded = false;
 			if (mReplacement && spec) {
+				if (spec->deferredPresetBody) {
+					observedDynamicCommandState = true;
+					if (!mExecuteCommands || !mExecuteDrawActions)
+						return;
+				}
 				DX12ModIaReplacement::CustomElementRecord record;
 				record.generation = DX12ModGetReloadGenerationFast();
 				record.spec = *spec; // full copy: survives reloads
@@ -2142,21 +2148,26 @@ public:
 				}
 				// The deferred path has no captured IA bindings. Only an element
 				// with no draw command gets the implicit quad.
-				for (const Bunny::CommandListAction &action : commandList.actions) {
-					if (Bunny::IsAutomaticDraw(action.kind))
+				if (spec->deferredPresetBody) {
+					if (!PrepareDeferredPresetDraw(*spec->deferredPresetBody, record))
 						return;
-					if (action.kind == Bunny::CommandListActionKind::DrawIndexed)
-						return;
-					if (action.kind == Bunny::CommandListActionKind::Draw &&
-					    action.argCount >= 2) {
-						DX12ModIaReplacement::DrawCall draw;
-						if (!ResolveDraw(action, draw))
+				} else {
+					for (const Bunny::CommandListAction &action : commandList.actions) {
+						if (Bunny::IsAutomaticDraw(action.kind))
 							return;
-						record.drawCount = draw.count;
-						record.drawStart = draw.start;
-						record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
-						record.drawFirstInstance = draw.firstInstance;
-						break;
+						if (action.kind == Bunny::CommandListActionKind::DrawIndexed)
+							return;
+						if (action.kind == Bunny::CommandListActionKind::Draw &&
+						    action.argCount >= 2) {
+							DX12ModIaReplacement::DrawCall draw;
+							if (!ResolveDraw(action, draw))
+								return;
+							record.drawCount = draw.count;
+							record.drawStart = draw.start;
+							record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
+							record.drawFirstInstance = draw.firstInstance;
+							break;
+						}
 					}
 				}
 				// Ini params snapshot at the moment of the element run. The

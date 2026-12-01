@@ -385,6 +385,7 @@ public:
 	{
 	public:
 		Bunny::DX12CustomShaderElementSpec spec;
+		std::vector<std::shared_ptr<const Bunny::PresetCommand>> presetCommands;
 		UINT64 generation = 0;
 		std::vector<float> iniParams; // kIniParamsFloat4Count * 4 floats
 		std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;

@@ -11,6 +11,7 @@ namespace {
 // The load and frame callbacks serialize access to the VM and its list-local variables.
 std::shared_ptr<DX12PresentProgram> presentProgram;
 std::atomic<bool> hasPresentProgram = false;
+std::atomic<bool> hasDrawTriggeredPresentPresets = false;
 
 bool StandaloneElement(const Bunny::DX12CustomShaderElementSpec &spec)
 {
@@ -119,12 +120,18 @@ void BindPresentSlot(std::vector<std::pair<UINT, T>> &slots, UINT slot, T value)
 } // namespace
 
 std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini, const DX12CustomShaderElementMap &elements,
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits)
+	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits, bool &hasElementPresets)
 {
+	hasElementPresets = false;
 	auto lists = Bunny::CompileCpuCommandLists(ini, {L"Present"}, true);
 	const auto root = lists.find(L"present");
 	if (root == lists.end() || (root->second.pre.empty() && root->second.post.empty()))
 		return {};
+	// The first game draw can arrive concurrently with Present. Choose the
+	// sampling point from the reachable configuration, never a racy queue probe.
+	hasElementPresets = std::ranges::any_of(elements, [&](const auto &item) {
+		return item.second.deferredPresetBody && lists.contains(Bunny::IniDocumentText::ToLower(item.first));
+	});
 	auto program = std::make_shared<DX12PresentProgram>();
 	for (const auto &[name, spec] : elements) {
 		const auto key = Bunny::IniDocumentText::ToLower(name);
@@ -179,8 +186,14 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 	return program;
 }
 
-void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program)
+bool DX12ModHasDrawTriggeredPresentPresets()
 {
+	return hasDrawTriggeredPresentPresets.load(std::memory_order_acquire);
+}
+
+void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program, bool hasElementPresets)
+{
+	hasDrawTriggeredPresentPresets.store(!program && hasElementPresets, std::memory_order_release);
 	presentProgram = std::move(program);
 	hasPresentProgram.store(bool(presentProgram), std::memory_order_release);
 }
@@ -207,6 +220,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	std::vector<DX12ModIaReplacement::CustomElementRecord> records;
 	bool overflowReported = false;
 	const Bunny::DX12CustomShaderElementSpec *shader = nullptr;
+	std::vector<std::shared_ptr<const Bunny::PresetCommand>> *elementSignals = nullptr;
 	const auto runChild = [&](const Bunny::CommandListAction &action, bool childPost, const auto &run, MigotoCommandVmUtils::State &vm) {
 		if (!Bunny::IsCpuCustomShader(action.commandList))
 			return Bunny::RunNamedCpuChild{}(action, childPost, run, vm);
@@ -215,7 +229,15 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			return true;
 		const auto found = program.elements.find(name);
 		const auto parent = std::exchange(shader, found == program.elements.end() ? nullptr : &found->second);
+		std::vector<std::shared_ptr<const Bunny::PresetCommand>> signals;
+		auto *parentSignals = std::exchange(elementSignals, shader ? &signals : nullptr);
+		const auto firstDraw = records.size();
 		const bool completed = run(false) && run(true);
+		if (!signals.empty()) {
+			for (size_t i = firstDraw; i < records.size(); ++i)
+				records[i].presetCommands.insert(records[i].presetCommands.end(), signals.begin(), signals.end());
+		}
+		elementSignals = parentSignals;
 		shader = parent;
 		return completed;
 	};
@@ -227,7 +249,10 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	};
 	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
 		using Kind = Bunny::CommandListActionKind;
-		if (action.kind == Kind::SetShaderResource) {
+		if (action.kind == Kind::SignalPreset && elementSignals) {
+			if (action.presetCommand)
+				elementSignals->push_back(action.presetCommand);
+		} else if (action.kind == Kind::SetShaderResource) {
 			const auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
 			const auto name = gResourceAliases.Resolve(source);
 			std::shared_ptr<const DX12TextureView> view;

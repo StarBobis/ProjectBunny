@@ -65,6 +65,15 @@ public:
 		std::map<std::wstring, migoto::OverrideTransitionValue> pending;
 		std::map<std::wstring, migoto::OverrideSavedValue> saves;
 
+		ULONGLONG lastTick = 0;
+
+		ULONGLONG ObserveTime(ULONGLONG now)
+		{
+			// A deferred input sample can precede a transition already advanced by input injection.
+			lastTick = (std::max)(lastTick, now);
+			return lastTick;
+		}
+
 		float Target(const std::wstring &name) const
 		{
 			const auto it = pending.find(name);
@@ -75,6 +84,7 @@ public:
 
 		void Update(ULONGLONG now)
 		{
+			now = ObserveTime(now);
 			for (auto it = pending.begin(); it != pending.end();) {
 				auto &transition = it->second;
 				MigotoCommandVmUtils::SetScopedGlobal({}, it->first, transition.Update(now));
@@ -258,6 +268,19 @@ public:
 		}
 	}
 
+	template<class ReadKey>
+	static bool ReadCombinedKey(migoto::VirtualKeySnapshot &keyboard, ReadKey read, int vk)
+	{
+		if (keyboard.Down(vk, read))
+			return true;
+		switch (vk) {
+		case VK_CONTROL: return keyboard.Down(VK_LCONTROL, read) || keyboard.Down(VK_RCONTROL, read);
+		case VK_SHIFT: return keyboard.Down(VK_LSHIFT, read) || keyboard.Down(VK_RSHIFT, read);
+		case VK_MENU: return keyboard.Down(VK_LMENU, read) || keyboard.Down(VK_RMENU, read);
+		default: return false;
+		}
+	}
+
 	template <class ReadKey, class Run, class Clock = decltype(&GetTickCount64), class BeforeTransitions = std::nullptr_t>
 	static void ProcessBindings(std::vector<Binding> &bindings, FrameState &state,
 		ReadKey read, const migoto::XInputSnapshot &controllers, Run run, Clock clock = GetTickCount64,
@@ -265,16 +288,7 @@ public:
 	{
 		std::vector<const std::wstring *> post;
 		migoto::VirtualKeySnapshot keyboard;
-		auto downKey = [&](int vk) {
-			if (keyboard.Down(vk, read))
-				return true;
-			switch (vk) {
-			case VK_CONTROL: return keyboard.Down(VK_LCONTROL, read) || keyboard.Down(VK_RCONTROL, read);
-			case VK_SHIFT: return keyboard.Down(VK_LSHIFT, read) || keyboard.Down(VK_RSHIFT, read);
-			case VK_MENU: return keyboard.Down(VK_LMENU, read) || keyboard.Down(VK_RMENU, read);
-			default: return false;
-			}
-		};
+		auto downKey = [&](int vk) { return ReadCombinedKey(keyboard, read, vk); };
 		for (Binding &binding : bindings) {
 			if (migoto::InputBindingSuppressed(blocked, binding.inputScope))
 				continue;

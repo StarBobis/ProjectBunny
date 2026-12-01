@@ -20,9 +20,15 @@ public:
 		std::optional<DX12FrameInput> &input, bool &keysProcessed)
 	{
 		keysProcessed = DX12ModHasPresets();
+		// A mixed [Present] has already run its caller on a game draw. Sample
+		// its signals together with the elements that actually reach the queue.
+		call.settlePresetsAfterOverlay = keysProcessed && DX12ModHasDrawTriggeredPresentPresets();
 		if (keysProcessed) {
 			input = DXGIHookRuntime::ConsumeUiActionsForFrame();
-			DX12ModProcessIdleFrameKeys(swapChain, input);
+			if (call.settlePresetsAfterOverlay)
+				DX12ModCaptureFrameKeyboard(input);
+			else
+				DX12ModProcessIdleFrameKeys(swapChain, input);
 		}
 		const bool composed = DX12ModRunPresentPhase(swapChain, call, false);
 		if (!keysProcessed)
@@ -568,6 +574,8 @@ public:
 			DX12_DIAG_QPC_RESET(sliceBegin);
 			if (!composed && DX12NativeOverlayReady(swapChain))
 				DX12PresentOverlayCompose(swapChain);
+			if (presentCall.settlePresetsAfterOverlay)
+				DX12ModProcessIdleFrameKeys(swapChain, input);
 			DX12_PROF_ADD_US("Present.prof_hud_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_DIAG_QPC_RESET(sliceBegin);
 			DX12_PROF_PAUSE(_profile_timer);
@@ -614,6 +622,8 @@ public:
 		// original Present (DX11 parity).
 		if (!composed)
 			DX12PresentOverlayCompose(swapChain);
+		if (presentCall.settlePresetsAfterOverlay)
+			DX12ModProcessIdleFrameKeys(swapChain, input);
 		DX12_PROF_ADD_US("Present.overlay_text", DX12_DIAG_ELAPSED_US(sliceBegin));
 				DX12_DIAG_QPC(presentBegin);
 		DX12_PROF_PAUSE(_profile_timer);
@@ -712,6 +722,8 @@ public:
 			DX12_DIAG_QPC_RESET(sliceBegin);
 			if (!composed && DX12NativeOverlayReady(swapChain))
 				DX12PresentOverlayCompose(swapChain);
+			if (presentCall.settlePresetsAfterOverlay)
+				DX12ModProcessIdleFrameKeys(swapChain, input);
 			DX12_PROF_ADD_US("Present.prof_hud_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_DIAG_QPC_RESET(sliceBegin);
 			DX12_PROF_PAUSE(_profile_timer);
@@ -757,6 +769,8 @@ public:
 		// original Present (DX11 parity).
 		if (!composed)
 			DX12PresentOverlayCompose(swapChain);
+		if (presentCall.settlePresetsAfterOverlay)
+			DX12ModProcessIdleFrameKeys(swapChain, input);
 		DX12_PROF_ADD_US("Present.overlay_text", DX12_DIAG_ELAPSED_US(sliceBegin));
 				DX12_DIAG_QPC(presentBegin);
 		DX12_PROF_PAUSE(_profile_timer);
