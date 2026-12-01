@@ -114,6 +114,12 @@ public:
 		return DX12ReadNamedResourceProperty(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), name, ns, property);
 	}
 
+	float IaProperty(std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) const
+	{
+		return executor ? executor->ReadIaProperty(vertexSlot, property, call) :
+			DX12CommandListExecutor::ReadGameIaProperty(list, vertexSlot, property, call);
+	}
+
 	float BoundSrvProperty(MigotoCommandVmUtils::SrvStage stage, UINT slot, migoto::ResourceProperty property) const
 	{
 		if (stage != MigotoCommandVmUtils::SrvStage::Compute)
@@ -273,6 +279,9 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			vm.resourceContext = &recording;
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
 				return DX12ReadBoundShaderFilter(static_cast<const DispatchRecording *>(ctx)->list, stage);
+			};
+			vm.iaProperty = [](const void *ctx, std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) {
+				return static_cast<const DispatchRecording *>(ctx)->IaProperty(vertexSlot, property, call);
 			};
 			vm.boundSrvProperty = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property) {
 				return static_cast<const DispatchRecording *>(ctx)->BoundSrvProperty(stage, slot, property);

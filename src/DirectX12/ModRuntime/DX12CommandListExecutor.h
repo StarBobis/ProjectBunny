@@ -382,6 +382,9 @@ public:
 		mVm.pixelSrvProperty = [](void *context, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty property) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadOriginalPixelSrvProperty(slot, property);
 		};
+		mVm.iaProperty = [](const void *context, std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) {
+			return static_cast<const DX12CommandListExecutor *>(context)->ReadIaProperty(vertexSlot, property, call);
+		};
 		mVm.boundSrvProperty = [](const void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property) {
 			return static_cast<const DX12CommandListExecutor *>(context)->ReadBoundSrvProperty(stage, slot, property);
 		};
@@ -744,6 +747,7 @@ public:
 			if (resource && resource->resource) {
 				const auto fallback = mCurrentIaState.hasIndexBuffer && mCurrentIaState.indexView.Format != DXGI_FORMAT_UNKNOWN ?
 					mCurrentIaState.indexView.Format : DXGI_FORMAT_R32_UINT;
+				RememberIaAllocation(std::nullopt, indexResource, nullptr);
 				mCurrentIaState.indexView = resource->IndexView(fallback);
 				mCurrentIaState.hasIndexBuffer = true;
 				// Must use the same hash function as Hunting/Dump/runtime
@@ -788,6 +792,7 @@ public:
 				mCurrentIaState.vertexBuffers.push_back(created);
 				existing = &mCurrentIaState.vertexBuffers.back();
 			}
+			RememberIaAllocation(item.slot, item.resource, written ? written->view.resource.Get() : nullptr);
 			existing->slot = item.slot;
 			existing->vertexView.BufferLocation = buffer->GetGPUVirtualAddress();
 			existing->vertexView.SizeInBytes = static_cast<UINT>(
@@ -1913,6 +1918,10 @@ public:
 			DescriptorBindingMatchesTarget(patch.binding, target);
 	}
 
+	float ReadIaProperty(std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) const;
+	static float ReadGameIaProperty(ID3D12GraphicsCommandList *list, std::optional<unsigned> vertexSlot,
+		migoto::ResourceProperty property, const DrawCallParameters &call);
+
 	float ReadBoundSrvProperty(MigotoCommandVmUtils::SrvStage stage, UINT slot, migoto::ResourceProperty property) const
 	{
 		if (stage == MigotoCommandVmUtils::SrvStage::Compute) {
@@ -2601,6 +2610,10 @@ public:
 	ID3D12Device *mDevice = nullptr;
 	ID3D12GraphicsCommandList *mCommandList = nullptr;
 	const DX12IaHashState &mIaState;
+	// Replacement IA views start at the base of the selected Mod allocation.
+	// Save its width at assignment; a later compute command may replace it.
+	std::vector<std::pair<std::optional<unsigned>, UINT64>> mAssignedIaSizes;
+	void RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written);
 	DX12IaHashState mCurrentIaState;
 	DX12ModIaReplacement *mReplacement = nullptr;
 	std::vector<DX12PendingResourceViewRequest> *mPendingResourceViews = nullptr;

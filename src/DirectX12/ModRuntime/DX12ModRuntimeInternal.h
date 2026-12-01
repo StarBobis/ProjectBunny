@@ -310,7 +310,7 @@ inline volatile LONG gHasTextureOverrides = 0;
 inline volatile LONG gHasShaderDescriptorTextureOverrideTriggers = 0;
 inline volatile LONG gHasCustomCompute = 0;
 inline volatile LONG gHasDispatchResourceBindings = 0;
-inline volatile LONG gBoundSrvPropertyStages = 0;
+inline volatile LONG gBindingProperties = 0;
 
 inline volatile LONG gHasDrawSrvTextureReplacementOverrides = 0;
 
@@ -1970,6 +1970,7 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 
 
+unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action);
 bool DrawCommandsNeedIaState(const Bunny::CommandListMap &lists,
 	const Bunny::ShaderOverrideMap &shaders, const Bunny::TextureOverrideMap &textures,
 	const Bunny::ShaderRegexMap &regexes);

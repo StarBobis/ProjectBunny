@@ -1,4 +1,5 @@
 #include "ResourceHash.h"
+#include "IaBufferElementCount.h"
 #include "HackerContext.h"
 #include <cmath>
 #include <mutex>
@@ -2509,17 +2510,12 @@ static bool CacheBufferData(HackerContext* context, ID3D11Buffer* buffer, Resour
 
 UINT GetVertexBufferRegionOffset(UINT stride, DrawCallInfo* call_info, UINT byte_offset)
 {
-	if (!call_info) return byte_offset;
-	UINT byte_size = stride * call_info->FirstVertex;
-	return byte_offset + byte_size;
+	return migoto::VertexRegionOffset(byte_offset, call_info ? call_info->FirstVertex : 0, stride);
 }
 
 UINT GetIndexBufferRegionOffset(DXGI_FORMAT format, DrawCallInfo* call_info, UINT byte_offset)
 {
-	if (!call_info) return byte_offset;
-	UINT index_stride = (format == DXGI_FORMAT_R32_UINT) ? 4 : 2;
-	UINT byte_size = index_stride * call_info->FirstIndex;
-	return byte_offset + byte_size;
+	return migoto::IndexRegionOffset(byte_offset, call_info ? call_info->FirstIndex : 0, format);
 }
 
 // Computes the byte size of the vertex buffer region used by a draw call.

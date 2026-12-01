@@ -836,7 +836,18 @@ int main()
 			if (Requested(L"rebind-root-cbv"))
 				list->SetComputeRootConstantBufferView(6, rootAddress);
 		}
+		const bool computeIa = analysisOptions && Requested(L"compute-ia-getters");
+		if (computeIa) {
+			const D3D12_VERTEX_BUFFER_VIEW vertex{upload->GetGPUVirtualAddress() + 16, 32, 8};
+			const D3D12_INDEX_BUFFER_VIEW index{upload->GetGPUVirtualAddress() + 4, 8, DXGI_FORMAT_R32_UINT};
+			list->IASetVertexBuffers(31, 1, &vertex);
+			list->IASetIndexBuffer(&index);
+		}
 		list->Dispatch(1, 1, 1);
+		if (computeIa) {
+			list->IASetIndexBuffer(nullptr);
+			list->IASetVertexBuffers(31, 1, nullptr);
+		}
 		if (gpuRoot)
 			Transition(list.Get(), shortDefault.Get(), cbRead, D3D12_RESOURCE_STATE_COPY_DEST);
 		ComPtr<ID3D12Resource> restored;

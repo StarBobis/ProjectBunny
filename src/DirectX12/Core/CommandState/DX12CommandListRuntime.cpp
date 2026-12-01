@@ -1050,6 +1050,8 @@ bool DX12CommandListRuntime::RememberIndexBuffer(
 	if (!state)
 		return true;
 
+	const bool firstObserved = state->ia.ObservePropertySlots(DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed),
+		DX12ActiveIaState::IndexPropertyBit);
 	const bool newValid = view != nullptr;
 	const bool same =
 		state->ia.hasIndexBuffer == newValid &&
@@ -1061,7 +1063,7 @@ bool DX12CommandListRuntime::RememberIndexBuffer(
 	if (!same)
 		DX12_PROF_COUNT("Rm.RuntimeIndexBufferChanged");
 	if (same)
-		return false;
+		return firstObserved;
 	state->ia.hasIndexBuffer = newValid;
 	state->ia.indexBuffer = view ? *view : D3D12_INDEX_BUFFER_VIEW();
 	state->ia.indexBufferHashValid = false;
@@ -1111,6 +1113,8 @@ bool DX12CommandListRuntime::RememberVertexBuffers(
 		return true;
 	DX12_PROF_COUNT("Rm.RuntimeVertexBufferCalls");
 	DX12_PROF_ADD_ITEMS("Rm.RuntimeVertexBufferSlots", static_cast<LONG64>(trackedCount));
+	const UINT64 slots = trackedCount ? ((UINT64{1} << trackedCount) - 1) << startSlot : 0;
+	const bool firstObserved = ia.ObservePropertySlots(DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed), slots);
 	bool changedAny = false;
 	for (UINT i = 0; i < trackedCount; ++i) {
 		const UINT slot = startSlot + i;
@@ -1140,7 +1144,7 @@ bool DX12CommandListRuntime::RememberVertexBuffers(
 	}
 	if (changedAny)
 		DX12CommandListRuntime::BumpIaEpoch(state);
-	return changedAny;
+	return changedAny || firstObserved;
 }
 
 bool DX12CommandListRuntime::RememberVertexBuffers(

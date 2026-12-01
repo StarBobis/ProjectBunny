@@ -162,7 +162,8 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 				if (program->elements.empty() && (action.kind == Kind::SetShaderResource ||
 					action.kind == Kind::SetIndexBuffer || action.kind == Kind::SetVertexBuffer))
 					return {};
-				if (!CanRunAtPresent(action, element, iniParamsRegister))
+				if (!CanRunAtPresent(action, element, iniParamsRegister) ||
+					(Dx12CommandBindingProperties(action) & MigotoCommandVmUtils::IaProperties))
 					return {};
 				if (action.kind == Kind::SetVertexBuffer) {
 					hasVertexBindings = true;

@@ -2,6 +2,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 {
 	const auto ini = std::filesystem::current_path() / (L"bound-srv-formats-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
 	constexpr UINT stages = DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY | DX12_MOD_HOT_COMPUTE_SRV_PROPERTY;
+	constexpr UINT properties = stages | DX12_MOD_HOT_IA_PROPERTY;
 	const auto reload = [&](std::string_view condition, UINT expected) {
 		std::ofstream(ini) << "[ShaderOverrideBoundFormats]\nhash=0123456789abcdef\nrun=commandlistFORMAT\n"
 			"[CommandListFormat]\nif " << condition << "\nhandling=skip\nendif\n"
@@ -12,7 +13,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 			"[ResourceUnalignedRoot]\ntype=Buffer\nstride=1\narray=225\n";
 		Require(DX12ModRuntimeLoad(ini.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load bound SRV format conditions");
 		DX12ModRefreshRuntimeStateAfterReload();
-		const auto actual = DX12ModGetHotPathFlags() & stages;
+		const auto actual = DX12ModGetHotPathFlags() & properties;
 		if (actual != expected)
 			fprintf(stderr, "getter condition %.*s activated flags %x, expected %x\n", static_cast<int>(condition.size()), condition.data(), actual, expected);
 		Require(actual == expected, "only reachable, valid slot expressions request stage tracking");
@@ -229,6 +230,60 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	check(L"cs-t3->format", DXGI_FORMAT_R8G8B8A8_UINT);
 	reload("cs-t3->format == DXGI_FORMAT_R8G8B8A8_UINT", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
 	check(L"cs-t3->format", DXGI_FORMAT_R8G8B8A8_UINT);
+	reload("vb32->stride", 0);
+	reload("ib->offset || VB31->size", DX12_MOD_HOT_IA_PROPERTY);
+	check(L"vb31->size", -2);
+	check(L"ib->format", -2);
+	const D3D12_VERTEX_BUFFER_VIEW vertex{buffer->GetGPUVirtualAddress() + 32, 48, 16};
+	const D3D12_INDEX_BUFFER_VIEW index{buffer->GetGPUVirtualAddress() + 8, 14, DXGI_FORMAT_R16_UINT};
+	list->IASetVertexBuffers(31, 1, &vertex);
+	list->IASetIndexBuffer(&index);
+	executor.mVm.call.FirstVertex = 2;
+	executor.mVm.call.FirstIndex = 3;
+	check(L"VB31->stride", 16);
+	check(L"vb31->width", -4);
+	check(L"vb31->format", -1);
+	check(L"vb31->size", 256);
+	check(L"vb31->offset", 64);
+	check(L"ib->format", DXGI_FORMAT_R16_UINT);
+	check(L"ib->stride", 2);
+	check(L"ib->offset", 14);
+	check(L"ib->size", 256);
+	executor.mVm.call.FirstVertex = UINT_MAX;
+	check(L"vb31->offset", 16);
+	const D3D12_INDEX_BUFFER_VIEW wide{buffer->GetGPUVirtualAddress() + 4, 64, DXGI_FORMAT_R32_UINT};
+	list->IASetIndexBuffer(&wide);
+	check(L"IB->offset", 16);
+	check(L"IB->stride", 4);
+	{
+		DX12ModIaReplacement planned;
+		DX12CommandListExecutor mod(device, native, {}, executor.mVm.call, &planned);
+		mod.AppendResourceViews(L"ResourceLargeRoot", {{31, L"ResourceTailRoot"}});
+		Require(planned.hasIndexBuffer && planned.indexBuffer.SizeInBytes == 512 &&
+			planned.vertexBufferStartSlot == 31 && planned.vertexBuffers.front().SizeInBytes == 224,
+			"the replacement plan contains the selected Mod allocations");
+		Require(mod.mVm.Evaluate(L"ib->size", {}) == 512 && mod.mVm.Evaluate(L"vb31->size", {}) == 224 &&
+			mod.mVm.Evaluate(L"vb31->stride", {}) == 4 && mod.mVm.Evaluate(L"ib->offset", {}) == 12,
+			"IA properties follow the assigned allocation before it reaches the game draw");
+		mod.AppendResourceViews(L"ResourceMissing", {{31, L"ResourceMissing"}});
+		Require(mod.mVm.Evaluate(L"ib->size", {}) == 512 && mod.mVm.Evaluate(L"vb31->size", {}) == 224,
+			"failed assignments leave the preceding views visible");
+	}
+	reload("1", 0);
+	const D3D12_VERTEX_BUFFER_VIEW empty{};
+	list->IASetVertexBuffers(31, 1, &empty);
+	reload("vb0->size || ib->format", DX12_MOD_HOT_IA_PROPERTY);
+	check(L"vb31->stride", -2);
+	check(L"ib->format", -2);
+	list->IASetIndexBuffer(&wide);
+	check(L"ib->format", DXGI_FORMAT_R32_UINT);
+	list->IASetVertexBuffers(0, 1, &vertex);
+	check(L"vb0->stride", 16);
+	check(L"vb31->stride", -2);
+	list->IASetIndexBuffer(nullptr);
+	check(L"ib->offset", -2);
+	list->IASetVertexBuffers(0, 1, &empty);
+	check(L"vb0->size", -2);
 	Check(list->Close());
 	reload("1", 0);
 	reload("cs-t3->format", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);

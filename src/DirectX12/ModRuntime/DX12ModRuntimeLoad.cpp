@@ -943,24 +943,24 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 struct RecordingRequirements {
 	bool drawNeedsIa = false;
-	unsigned boundSrvStages = 0;
+	unsigned bindingProperties = 0;
 };
 
-static unsigned BoundSrvStages(const Bunny::CommandListAction &action)
+unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action)
 {
 	using Kind = Bunny::CommandListActionKind;
 	using Parser = MigotoCommandVmUtils::ExpressionParser;
 	if (action.kind == Kind::ControlFlow) {
 		for (const std::wstring_view prefix : {L"if ", L"elif ", L"else if "})
 			if (action.key.starts_with(prefix))
-				return Parser::BoundSrvPropertyStages(action.key.substr(prefix.size()));
+				return Parser::BindingProperties(action.key.substr(prefix.size()));
 	} else if (action.kind == Kind::VariableAssignment || action.kind == Kind::LocalVariableAssignment ||
 		action.kind == Kind::SetShaderConstant) {
-		return Parser::BoundSrvPropertyStages(action.value);
+		return Parser::BindingProperties(action.value);
 	}
-	unsigned stages = action.inputLayout ? Parser::BoundSrvPropertyStages(action.inputLayout->indexExpression) : 0;
+	unsigned stages = action.inputLayout ? Parser::BindingProperties(action.inputLayout->indexExpression) : 0;
 	for (const auto &argument : action.drawExpressions)
-		stages |= Parser::BoundSrvPropertyStages(argument.second);
+		stages |= Parser::BindingProperties(argument.second);
 	return stages;
 }
 
@@ -976,7 +976,7 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 		for (const auto &action : actions) {
 			result.drawNeedsIa |= Bunny::IsAutomaticDraw(action.kind) ||
 				action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect;
-			result.boundSrvStages |= BoundSrvStages(action);
+			result.bindingProperties |= Dx12CommandBindingProperties(action);
 			if (action.kind == Bunny::CommandListActionKind::Run)
 				pending.push_back(action.commandList);
 		}
@@ -2041,7 +2041,7 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(
 		&gHasShaderDescriptorTextureOverrideTriggers,
 		hasShaderDescriptorTextureOverrideTriggers ? 1 : 0);
-	InterlockedExchange(&gBoundSrvPropertyStages, requirements.boundSrvStages);
+	InterlockedExchange(&gBindingProperties, requirements.bindingProperties);
 	InterlockedExchange(&gHasDispatchResourceBindings, dispatchResourceBindings ? 1 : 0);
 	DX12TextureTransitions::enabled.store(usesCapturedTextures, std::memory_order_release);
 	DX12StoreCbv::enabled.store(storeCbv, std::memory_order_relaxed);

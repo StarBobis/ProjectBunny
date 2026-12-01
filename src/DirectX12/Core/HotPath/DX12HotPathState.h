@@ -20,7 +20,8 @@ enum DX12ModHotPathFlagBits : UINT32
 	DX12_MOD_HOT_TEXTURE_CAPTURE = 1u << 9,
 	DX12_MOD_HOT_STORE_CBV = 1u << 10,
 	DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY = 1u << 11,
-	DX12_MOD_HOT_COMPUTE_SRV_PROPERTY = 1u << 12
+	DX12_MOD_HOT_COMPUTE_SRV_PROPERTY = 1u << 12,
+	DX12_MOD_HOT_IA_PROPERTY = 1u << 13
 };
 UINT32 DX12ModGetHotPathFlags();
 // Owned by the draw-SRV deferred restore (DX12DrawSrvReplacementUtils.h):
@@ -77,7 +78,9 @@ public:
 	static constexpr UINT64 FLAG_STORE_CBV = 1ull << 16;
 	static constexpr UINT64 FLAG_GRAPHICS_SRV_PROPERTY = 1ull << 17;
 	static constexpr UINT64 FLAG_COMPUTE_SRV_PROPERTY = 1ull << 18;
+	static constexpr UINT64 FLAG_IA_PROPERTY = 1ull << 19;
 	// Odd epochs mean that the stage has been observed continuously since its last activation.
+	inline static std::atomic<UINT64> iaPropertyEpoch{};
 	inline static std::atomic<UINT64> srvPropertyEpoch[2]{};
 
 	// Combined masks allow one branch for draw or dispatch hook work.
@@ -106,7 +109,7 @@ public:
 		bool dispatchBindings = false;
 		bool textureCapture = false;
 		bool storeCbv = false;
-		bool graphicsSrvProperty = false, computeSrvProperty = false;
+		bool graphicsSrvProperty = false, computeSrvProperty = false, iaProperty = false;
 
 		static SourceState Capture()
 		{
@@ -133,6 +136,7 @@ public:
 			state.liveReadback = DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed) != 0;
 			state.customCompute = (modFlags & DX12_MOD_HOT_CUSTOM_COMPUTE) != 0;
 			state.dispatchBindings = (modFlags & DX12_MOD_HOT_DISPATCH_BINDINGS) != 0;
+			state.iaProperty = (modFlags & DX12_MOD_HOT_IA_PROPERTY) != 0;
 			state.graphicsSrvProperty = (modFlags & DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY) != 0;
 			state.computeSrvProperty = (modFlags & DX12_MOD_HOT_COMPUTE_SRV_PROPERTY) != 0;
 			state.textureCapture = (modFlags & DX12_MOD_HOT_TEXTURE_CAPTURE) != 0;
@@ -159,6 +163,8 @@ public:
 				flags |= FLAG_PRE_SKIN_PROBE;
 			if (preSkinBindingTrack)
 				flags |= FLAG_PRE_SKIN_BINDING_TRACK;
+			if (iaProperty)
+				flags |= FLAG_IA_PROPERTY;
 			if (iaResidentState)
 				flags |= FLAG_IA_RESIDENT_STATE;
 			if (shaderDescriptorTrack)
@@ -191,7 +197,7 @@ public:
 
 		bool NeedsRecordWork() const
 		{
-			return liveReadback || huntEnabled || presentReplacement || customCompute || textureCapture || storeCbv || NeedsModDrawWork();
+			return liveReadback || huntEnabled || presentReplacement || customCompute || textureCapture || storeCbv || iaProperty || NeedsModDrawWork();
 		}
 
 		bool NeedsModDrawWork() const
@@ -228,7 +234,7 @@ public:
 
 	static bool NeedsResidentIaState(UINT64 flags)
 	{
-		return HasAnyFlag(flags, FLAG_HUNT_ENABLED | FLAG_IA_RESIDENT_STATE | FLAG_LIVE_READBACK);
+		return HasAnyFlag(flags, FLAG_HUNT_ENABLED | FLAG_IA_RESIDENT_STATE | FLAG_IA_PROPERTY | FLAG_LIVE_READBACK);
 	}
 
 	static bool NeedsGraphicsResidentDescriptorState(UINT64 flags)
@@ -382,6 +388,8 @@ public:
 		DX12HotPathState::skipBindings.store(skipBindings, std::memory_order_relaxed);
 		DX12HotPathState::skipGraphicsBindings.store(skipGraphicsBindings, std::memory_order_relaxed);
 		const UINT64 changedFlags = flags ^ HookWorkFlags.load(std::memory_order_relaxed);
+		if (changedFlags & FLAG_IA_PROPERTY)
+			iaPropertyEpoch.fetch_add(1, std::memory_order_relaxed);
 		if (changedFlags & FLAG_GRAPHICS_SRV_PROPERTY)
 			srvPropertyEpoch[0].fetch_add(1, std::memory_order_relaxed);
 		if (changedFlags & FLAG_COMPUTE_SRV_PROPERTY)

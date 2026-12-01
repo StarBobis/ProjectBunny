@@ -423,6 +423,27 @@ def run_analysis_options(client, target, work):
     ps = int(calls["call.draw"]["ps"], 16)
     shader = f"\n[ShaderOverrideAnalysisCompute]\nhash={cs:016x}\n"
     graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
+    ia_properties = ("vb0->stride == 16 && ib->stride == 2 && ib->format == DXGI_FORMAT_R16_UINT"
+                     " && vb31->stride == -2 && ib->size == 6 && vb0->offset == 0 && ib->offset == 0")
+    _, compute, graphics, ia = capture(graphics_shader + f"if {ia_properties}\nanalyse_options=dump_depth\nendif\n")
+    require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    (work / "ia-getter.ib").write_bytes(struct.pack("<6I", 0, 1, 2, 0, 1, 2))
+    (work / "ia-getter.vb").write_bytes(struct.pack("<18f", -0.6, -0.6, 0, 1, 0, 0,
+                                                   0, 0.6, 0, 1, 0, 0, 0.6, -0.6, 0, 1, 0, 0))
+    ia_assignments = ("run=CommandListAssignIA\n[CommandListAssignIA]\nib=ResourceModIB\nvb0=ResourceModVB\n"
+                      "if ib->format == DXGI_FORMAT_R32_UINT && ib->size == 24 && vb0->stride == 24 && vb0->size == 72\n"
+                      "analyse_options=dump_depth\nendif\n"
+                      "[ResourceModIB]\ntype=Buffer\nformat=R32_UINT\nfilename=ia-getter.ib\n"
+                      "[ResourceModVB]\ntype=Buffer\nstride=24\nfilename=ia-getter.vb\n")
+    _, compute, graphics, ia = capture(graphics_shader + ia_assignments)
+    require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    compute_ia = work / "compute-ia-getters"
+    compute_ia.touch()
+    _, compute, graphics, ia = capture(shader +
+        "if vb31->stride == 8 && vb31->offset == 16 && ib->format == DXGI_FORMAT_R32_UINT && ib->offset == 4\n"
+        "analyse_options=dump_cb_txt\nendif\n", {"CBV": "txt"}, global_options="dump_depth")
+    compute_ia.unlink()
+    require(compute == {"CBV"} and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     _, compute, graphics, ia = capture("", global_options="dump_depth unknown_global_capture\nanalyse_options=dump_rt")
     require(not compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     log = work / "d3d12_log.txt"
@@ -488,7 +509,7 @@ def run_analysis_options(client, target, work):
     require(not compute and not graphics and ia == {"VB"}, (compute, graphics, ia))
     (work / "analysis-format-aliases").touch()
     _, compute, graphics, ia = capture(shader + "analyse_options=dump_cb_txt\n" + graphics_shader +
-        "if index_count == 3\nanalyse_options=dump_ib buf\nelse if index_count == 2\n"
+        "if index_count == 3 && ib->offset == 0\nanalyse_options=dump_ib buf\nelse if index_count == 2 && ib->offset == 2\n"
         "analyse_options=dump_ib_txt\nelse\nanalyse_options=dump_ib buf txt\nendif\n",
         {"CBV": "txt", ("IB", 3): "buf", ("IB", 2): "txt", ("IB", 1): "both"})
     require(compute == {"CBV"} and not graphics and ia == {"IB"}, (compute, graphics, ia))
@@ -537,7 +558,7 @@ def run_analysis_options(client, target, work):
     (work / "analysis-mixed-depth").touch()
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
-    print("PASS DX12 analysis options in twenty-five WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
+    print("PASS DX12 analysis options in twenty-eight WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
 
 
 def run(client, target, work):

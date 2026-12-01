@@ -103,7 +103,8 @@ public:
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
 	using SrvStage = Bunny::CommandListShaderStage;
-	static constexpr unsigned GraphicsSrvProperties = 1, ComputeSrvProperties = 2;
+	static constexpr unsigned GraphicsSrvProperties = 1, ComputeSrvProperties = 2, IaProperties = 4;
+	using IaPropertyReader = float (*)(const void *, std::optional<unsigned> vertexSlot, migoto::ResourceProperty, const DrawCallParameters &);
 	using BoundSrvPropertyReader = float (*)(const void *, SrvStage, unsigned, migoto::ResourceProperty);
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
 	using ResourcePropertyReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceProperty);
@@ -122,6 +123,7 @@ public:
 
 		ResourcePropertyReader resourceProperty = nullptr;
 		BoundSrvPropertyReader boundSrvProperty = nullptr;
+		IaPropertyReader iaProperty = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		bool (*drawHasOverride)(void *) = nullptr;
@@ -141,7 +143,7 @@ public:
 		ExpressionContext context;
 		bool ok = true;
 		bool usesWindowSnapshot = false;
-		unsigned boundSrvStages = 0;
+		unsigned bindingProperties = 0;
 		Mode mode;
 		std::optional<FrameTiming> timingSample;
 	private:
@@ -265,13 +267,13 @@ public:
 
 		static bool ValidSyntax(const std::wstring &value) { return ValidSyntax(value, {}); }
 
-		static unsigned BoundSrvPropertyStages(const std::wstring &value)
+		static unsigned BindingProperties(const std::wstring &value)
 		{
 			if (value.find(L"->") == value.npos)
 				return 0;
 			ExpressionParser parser(value, {}, Mode::Validate);
 			parser.Parse();
-			return parser.ok ? parser.boundSrvStages : 0;
+			return parser.ok ? parser.bindingProperties : 0;
 		}
 
 		float Parse()
@@ -561,6 +563,22 @@ public:
 							++pos;
 						const auto member = MigotoIniCommandListUtils::ToLower(text->substr(memberStart, pos - memberStart));
 						const auto property = ParseResourceProperty(member);
+						const bool index = !_wcsicmp(name.c_str(), L"ib");
+						if (index || !_wcsnicmp(name.c_str(), L"vb", 2)) {
+							uint32_t slot = 0;
+							const auto iaMember = member == L"offset" ? migoto::ResourceProperty::Offset : property;
+							if (!iaMember || (!index && (!MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 2, &slot) || slot >= 32))) {
+								ok = false;
+								return 0;
+							}
+							if (mode == Mode::Validate) {
+								bindingProperties |= IaProperties;
+								return 0;
+							}
+							return context.iaProperty && context.call ? context.iaProperty(context.resourceContext,
+								index ? std::nullopt : std::optional<unsigned>(slot), *iaMember, *context.call) :
+								ResourcePropertyResult::RESOURCE_NOT_FOUND;
+						}
 						if (name.size() > 4 && name[2] == L'-') {
 							uint32_t slot;
 							if (!_wcsnicmp(name.c_str() + 3, L"cb", 2)) {
@@ -576,7 +594,7 @@ public:
 							}
 							const auto stage = Bunny::ShaderStageFromInitial(towlower(name[0]));
 							if (mode == Mode::Validate) {
-								boundSrvStages |= stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties;
+								bindingProperties |= stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties;
 								return 0;
 							}
 							return context.boundSrvProperty ? context.boundSrvProperty(context.resourceContext, stage, slot, *property)
@@ -950,6 +968,7 @@ public:
 
 		ResourcePropertyReader resourceProperty = nullptr;
 		BoundSrvPropertyReader boundSrvProperty = nullptr;
+		IaPropertyReader iaProperty = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		bool (*drawHasOverride)(void *) = nullptr;
@@ -988,6 +1007,7 @@ public:
 			context.resourceContext = resourceContext;
 			context.resourceProperty = resourceProperty;
 			context.boundSrvProperty = boundSrvProperty;
+			context.iaProperty = iaProperty;
 			context.resourceDeclared = resourceDeclared;
 			context.shaderFilter = shaderFilter;
 			context.drawHasOverride = drawHasOverride;

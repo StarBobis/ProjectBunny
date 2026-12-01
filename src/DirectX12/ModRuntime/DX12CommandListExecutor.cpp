@@ -10,6 +10,83 @@
 #include "../Presentation/DX12WrapperCore.h"
 
 
+// IA views carry the format/stride directly. Allocation size and base offset
+// are resolved only for the two properties that need the resource identity.
+static float IaViewProperty(D3D12_GPU_VIRTUAL_ADDRESS address, UINT stride, DXGI_FORMAT indexFormat,
+	bool index, migoto::ResourceProperty property, const DrawCallParameters &call, std::optional<UINT64> ownedSize)
+{
+	using Property = migoto::ResourceProperty;
+	if (!address)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	switch (property) {
+	case Property::Format:
+		return index && indexFormat != DXGI_FORMAT_UNKNOWN ? static_cast<float>(indexFormat) : ResourcePropertyResult::UNKNOWN;
+	case Property::Stride:
+		return stride ? static_cast<float>(stride) : ResourcePropertyResult::UNKNOWN;
+	case Property::ByteSize:
+	case Property::Offset: {
+		UINT bytes = 0;
+		if (!ownedSize) {
+			DX12BufferResourceSummary allocation;
+			if (!DX12ResolveBufferResourceByGpuVa(address, 1, &allocation) || !allocation.hasResourceDesc)
+				return ResourcePropertyResult::UNKNOWN;
+			ownedSize = allocation.resourceDesc.Width;
+			bytes = static_cast<UINT>(allocation.resourceOffset);
+		}
+		if (property == Property::ByteSize)
+			return ResourcePropertyResult::BufferSize(*ownedSize);
+		return static_cast<float>(index ? migoto::IndexRegionOffset(bytes, call.FirstIndex, indexFormat) :
+			migoto::VertexRegionOffset(bytes, call.FirstVertex, stride));
+	}
+	default:
+		return ResourcePropertyResult::NOT_A_TEXTURE;
+	}
+}
+
+static float IaViewProperty(const D3D12_INDEX_BUFFER_VIEW &view, migoto::ResourceProperty property,
+	const DrawCallParameters &call, std::optional<UINT64> ownedSize = {})
+{
+	return IaViewProperty(view.BufferLocation, migoto::DxgiFormatSize(view.Format), view.Format, true, property, call, ownedSize);
+}
+
+static float IaViewProperty(const D3D12_VERTEX_BUFFER_VIEW &view, migoto::ResourceProperty property,
+	const DrawCallParameters &call, std::optional<UINT64> ownedSize = {})
+{
+	return IaViewProperty(view.BufferLocation, view.StrideInBytes, DXGI_FORMAT_UNKNOWN, false, property, call, ownedSize);
+}
+
+float DX12CommandListExecutor::ReadGameIaProperty(ID3D12GraphicsCommandList *list, std::optional<unsigned> vertexSlot,
+	migoto::ResourceProperty property, const DrawCallParameters &call)
+{
+	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
+	const auto epoch = DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed);
+	if (!state || !(epoch & 1) || state->ia.propertyEpoch != epoch)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	const auto &ia = state->ia;
+	if (vertexSlot) {
+		const auto slot = *vertexSlot;
+		if (slot < std::size(ia.vertexBuffers) && (ia.observedPropertySlots & (UINT64{1} << slot)) && ia.hasVertexBuffer[slot])
+			return IaViewProperty(ia.vertexBuffers[slot], property, call);
+	} else if ((ia.observedPropertySlots & DX12ActiveIaState::IndexPropertyBit) && ia.hasIndexBuffer) {
+		return IaViewProperty(ia.indexBuffer, property, call);
+	}
+	return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+}
+
+float DX12CommandListExecutor::ReadIaProperty(std::optional<unsigned> vertexSlot, migoto::ResourceProperty property,
+	const DrawCallParameters &call) const
+{
+	for (const auto &[slot, bytes] : mAssignedIaSizes) {
+		if (slot != vertexSlot)
+			continue;
+		if (!slot)
+			return IaViewProperty(mCurrentIaState.indexView, property, call, bytes);
+		if (const auto *view = FindIaVertexSlot(mCurrentIaState, *slot))
+			return IaViewProperty(view->vertexView, property, call, bytes);
+	}
+	return ReadGameIaProperty(mCommandList, vertexSlot, property, call);
+}
+
 // Declared here, defined below, and file-local: the only caller is
 // PreparePresentCommandList in this file. These used to be exported through the
 // mod-runtime internal header, which is what made the executor header appear to
@@ -1170,6 +1247,48 @@ void AddRefIaResourceViewSnapshot(DX12IaResourceViewSnapshot *snapshot)
 }
 
 
+static bool IaResourceViewSnapshotRequiresWrite(const DX12LoadedResource &resource)
+{
+	return resource.uavResource && resource.uavValid &&
+		resource.uavValidPresent == DX12RuntimeState::GetPresentCount();
+}
+
+static ID3D12Resource *SelectIaAllocation(const DX12LoadedResource &resource, bool currentUav)
+{
+	if (currentUav)
+		return resource.uavResource;
+	if (resource.srvResource && resource.srvByteWidth > resource.byteWidth)
+		return resource.srvResource;
+	return resource.resource;
+}
+
+void DX12CommandListExecutor::RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written)
+{
+	if (!(DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed) & 1))
+		return;
+	UINT64 bytes = 0;
+	if (written) {
+		bytes = written->GetDesc().Width;
+	} else {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto it = gLoadedResources.find(name);
+		if (it != gLoadedResources.end()) {
+			if (auto *resource = SelectIaAllocation(it->second, IaResourceViewSnapshotRequiresWrite(it->second)))
+				bytes = resource->GetDesc().Width;
+		}
+		ReleaseSRWLockShared(&gModLock);
+	}
+	if (!bytes)
+		return;
+	for (auto &[slot, width] : mAssignedIaSizes) {
+		if (slot == vertexSlot) {
+			width = bytes;
+			return;
+		}
+	}
+	mAssignedIaSizes.emplace_back(vertexSlot, bytes);
+}
+
 static void SnapshotIaResourceViewMetadata(
 	const DX12LoadedResource &resource, DX12IaResourceViewSnapshot *snapshot)
 {
@@ -1189,10 +1308,12 @@ void SnapshotIaResourceViewLocked(
 	ReleaseIaResourceViewSnapshot(snapshot);
 	if (!resource)
 		return;
-	if (resource->uavResource && resource->uavValid &&
-		resource->uavValidPresent == DX12RuntimeState::GetPresentCount()) {
-		snapshot->resource = resource->uavResource;
-		SnapshotIaResourceViewMetadata(*resource, snapshot);
+	const bool currentUav = IaResourceViewSnapshotRequiresWrite(*resource);
+	snapshot->resource = SelectIaAllocation(*resource, currentUav);
+	if (!snapshot->resource)
+		return;
+	SnapshotIaResourceViewMetadata(*resource, snapshot);
+	if (currentUav) {
 		snapshot->uavBarrierPending = resource->uavBarrierPending;
 		if (resource->uavState != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) {
 			snapshot->transitionToVertex = true;
@@ -1200,40 +1321,19 @@ void SnapshotIaResourceViewLocked(
 			resource->uavState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 		}
 		resource->uavBarrierPending = false;
-		return;
-	}
-	if (resource->srvResource && resource->srvByteWidth > resource->byteWidth) {
-		snapshot->resource = resource->srvResource;
-		SnapshotIaResourceViewMetadata(*resource, snapshot);
-		return;
-	}
-	if (resource->resource) {
-		snapshot->resource = resource->resource;
-		SnapshotIaResourceViewMetadata(*resource, snapshot);
 	}
 }
 
 
-static bool IaResourceViewSnapshotRequiresWrite(const DX12LoadedResource &resource)
-{
-	return resource.uavResource && resource.uavValid &&
-		resource.uavValidPresent == DX12RuntimeState::GetPresentCount();
-}
 
 
 static void SnapshotIaResourceViewReadOnlyLocked(
 	const DX12LoadedResource &resource, DX12IaResourceViewSnapshot *snapshot)
 {
 	ReleaseIaResourceViewSnapshot(snapshot);
-	if (resource.srvResource && resource.srvByteWidth > resource.byteWidth) {
-		snapshot->resource = resource.srvResource;
+	snapshot->resource = SelectIaAllocation(resource, false);
+	if (snapshot->resource)
 		SnapshotIaResourceViewMetadata(resource, snapshot);
-		return;
-	}
-	if (resource.resource) {
-		snapshot->resource = resource.resource;
-		SnapshotIaResourceViewMetadata(resource, snapshot);
-	}
 }
 
 

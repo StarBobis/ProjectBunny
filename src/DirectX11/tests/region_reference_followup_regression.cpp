@@ -117,6 +117,27 @@ void test_dx11_region_reference_followup_regression()
         "Region reference: public VB Offset getter observes captured backing offset");
     device.context->ClearState();
 
+    auto ia_buffer = buffer(device, 256, D3D11_BIND_INDEX_BUFFER | D3D11_BIND_VERTEX_BUFFER);
+    UINT ia_stride = 16, ia_offset = 32;
+    device.context->IASetVertexBuffers(31, 1, ia_buffer.GetAddressOf(), &ia_stride, &ia_offset);
+    device.context->IASetIndexBuffer(ia_buffer.Get(), DXGI_FORMAT_R16_UINT, 8);
+    auto vertex = parsed_region_target(L"vb31");
+    auto index = parsed_region_target(L"ib");
+    device.state.call_info->FirstVertex = 2;
+    device.state.call_info->FirstIndex = 3;
+    require_batch(vertex.GetResourceSize(&device.state) == 256 && vertex.GetResourceStride(&device.state) == 16 &&
+        vertex.GetResourceFormat(&device.state) == -1 && vertex.GetResourceOffset(&device.state) == 64,
+        "IA vertex properties include the full allocation and draw-relative byte offset");
+    require_batch(index.GetResourceSize(&device.state) == 256 && index.GetResourceStride(&device.state) == 2 &&
+        index.GetResourceFormat(&device.state) == DXGI_FORMAT_R16_UINT && index.GetResourceOffset(&device.state) == 14,
+        "IA index stride and offset follow the bound R16 format");
+    device.state.call_info->FirstVertex = UINT_MAX;
+    require_batch(vertex.GetResourceOffset(&device.state) == 16, "IA vertex offset wraps as UINT");
+    device.state.call_info->FirstVertex = device.state.call_info->FirstIndex = 0;
+    device.context->ClearState();
+    require_batch(index.GetResourceFormat(&device.state) == -2 && vertex.GetResourceStride(&device.state) == -2,
+        "empty IA bindings return resource not found");
+
     scalar(device, copied.name, L"copy resourceregion_follow_capture");
     auto copied_buffer = require_copied_region(device, copied, original.Get());
     auto copy_target = parsed_region_target(L"resourceregion_follow_copy");

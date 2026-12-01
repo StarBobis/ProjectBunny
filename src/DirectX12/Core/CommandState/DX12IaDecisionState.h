@@ -7,6 +7,24 @@
 class DX12ActiveIaState
 {
 public:
+	// Bits 0..31 represent vertex slots, bit 32 the index binding.
+	static constexpr UINT64 IndexPropertyBit = UINT64{1} << D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+	UINT64 propertyEpoch = 0;
+	UINT64 observedPropertySlots = 0;
+
+	bool ObservePropertySlots(UINT64 epoch, UINT64 slots)
+	{
+		if (!(epoch & 1))
+			return false;
+		if (propertyEpoch != epoch) {
+			propertyEpoch = epoch;
+			observedPropertySlots = 0;
+		}
+		const bool first = (observedPropertySlots & slots) != slots;
+		observedPropertySlots |= slots;
+		return first;
+	}
+
 	bool hasIndexBuffer = false;
 	D3D12_INDEX_BUFFER_VIEW indexBuffer = {};
 	bool indexBufferHashValid = false;
