@@ -1102,6 +1102,8 @@ public:
 		D3D12_VERTEX_BUFFER_VIEW vertex{};
 		std::wstring argumentSource;
 		UINT64 argumentBytes = 0;
+		UINT64 lastDrawOffset = UINT64_MAX;
+		D3D12_DRAW_ARGUMENTS drawArguments{};
 		UINT64 lastIndexedOffset = UINT64_MAX;
 		D3D12_DRAW_INDEXED_ARGUMENTS indexedArguments{};
 	};
@@ -1109,8 +1111,9 @@ public:
 	struct IndirectDraw {
 		ID3D12CommandSignature *signature = nullptr;
 		ID3D12Resource *arguments = nullptr;
+		bool hasWork = true;
 	};
-	bool PrepareIndirectDraw(const std::wstring &name, UINT offset, bool indexed, UINT availableIndices, IndirectDraw &draw);
+	bool PrepareIndirectDraw(const std::wstring &name, UINT offset, bool indexed, UINT availableIndices, bool inspectWork, IndirectDraw &draw);
 	UINT BindVertexBuffers(ID3D12GraphicsCommandList *list,
 		const std::vector<std::pair<UINT, std::wstring>> &bindings, UINT &previousSlots);
 

@@ -240,12 +240,14 @@ void DX12ModNotifyCommandListsSubmitted(
 	ID3D12CommandQueue *queue, UINT numCommandLists, ID3D12CommandList *const *commandLists);
 bool DX12ModHasPresets();
 void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input, bool keysProcessed = false);
+void DX12ModCaptureFrameKeyboard(std::optional<DX12FrameInput> &input, bool (*readKey)(int) = nullptr);
 void DX12ModProcessIdleFrameKeys(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input);
 bool DX12ModPresentReplacementPendingForCurrentPresent();
 bool DX12ModPreparePresentReplacement(
 	ID3D12GraphicsCommandList *commandList, DX12ModIaReplacement *replacement);
 // Parks the custom shader element invocations recorded while the [Present]
 // command list ran (phase 2.4). The replay itself happens at Present time.
+bool DX12ModHasDrawTriggeredPresentPresets();
 bool DX12ModQueuePresentCustomElements(
 	ID3D12GraphicsCommandList *commandList, DX12ModIaReplacement *replacement);
 // Composes and submits EVERY overlay source for one frame in a single
@@ -258,6 +260,7 @@ bool DX12ModQueuePresentCustomElements(
 // therefore costs a few extra vertices in a draw that was already happening
 // rather than a submission of its own.
 struct DX12PresentCall {
+	bool settlePresetsAfterOverlay = false;
 	uint64_t generation = 0;
 	std::wstring indexResource;
 	std::vector<std::pair<UINT, std::wstring>> vertexBuffers;

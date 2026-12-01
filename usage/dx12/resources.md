@@ -24,10 +24,11 @@ filename = diffuse.dds
 | `type` | 资源类型说明 |
 | `filename` 或 `file` | 初始数据路径 |
 | `color_space` | 文件纹理的 RGB 取样方式。可填 `sRGB` 或 `Linear`，忽略大小写。省略时按文件判断 |
-| `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写 |
+| `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写。`->format` 可读取声明的具体格式 |
 | `data` | 内联数据，受实际加载路径限制 |
 | `stride` | 字节步长 |
-| `byte_width` 或 `width` | 字节数配置；不是 DX11 纹理尺寸覆盖语义 |
+| `byte_width` | 缓冲区字节数 |
+| `width`、`height` | 纹理宽高的声明值。录制期间创建的可写二维纹理也使用这些尺寸。`width` 可用作缓冲区字节数 |
 | `array` 或 `array_size` | 数组大小配置，表达式可通过 `->array` 读取 |
 | `mips` | 设置 `->mips` 的声明值。文件纹理仍使用文件自带的 mip 链 |
 

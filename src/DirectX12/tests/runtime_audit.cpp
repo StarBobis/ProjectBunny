@@ -31,6 +31,7 @@
 #include "tests/ShaderRegexPatternCases.h"
 #include "ModRuntime/DX12CustomShaderCompile.h"
 #include "ShaderRegexCache.h"
+#include "ModRuntime/DX12ShaderRegexCache.h"
 #include "ShaderTools/DX12DxilDisassembly.h"
 #include "tests/IniHuntingModeCases.h"
 #include "tests/IniGraphicsConstantCases.h"
@@ -776,6 +777,8 @@ void TestKeyTransitionClock()
 		return vm.Evaluate(L"$v");
 	};
 	Require(frame(100, 'A') == 0 && frame(125, 0) == 2.5, "linear transition publishes an intermediate float");
+	Require(frame(90, 0) == 2.5 && state.ObserveTime(100) == 125,
+		"an older deferred keyboard sample preserves the latest transition update");
 	Require(frame(150, 'A') == 2.5 && state.pending.at(L"$v").target == 20,
 		"smart cycle matches the target and retargets from the last published value");
 	const double expected = 2.5 + (20.0 - 2.5) * (1.0 - std::cos(3.141592653589793 / 4)) / 2.0;
@@ -2191,8 +2194,11 @@ void TestBarrierGroups(ID3D12Device *device)
 		"mixed barrier unwrapping");
 }
 
+#include "analysis_resource_lifetime.inc"
+
 void TestAsyncBarrierCollect(ID3D12Device *device)
 {
+	TestAnalysisResourceLifetime(device);
 	const auto a = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
 	const auto b = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
 	const auto aDesc = a->GetDesc();
@@ -3023,6 +3029,194 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		std::filesystem::remove(dir / name);
 }
 
+ComPtr<ID3D12PipelineState> MakeVertexOnlyAuditPipeline(ID3D12Device *device)
+{
+	constexpr char shader[] = "float4 main(uint id:SV_VertexID):SV_Position{return float4(id,0,0,1);}";
+	ComPtr<ID3DBlob> vs;
+	Check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "main", "vs_5_0",
+		0, 0, &vs, nullptr));
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+	Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc(
+		{}, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, nullptr, &desc);
+	desc.pRootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
+	desc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+	desc.NumRenderTargets = 0;
+	desc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+	DX12RecordGraphicsPipelineState(pipeline.Get(), &desc);
+	return pipeline;
+}
+
+void LoadPresentFixture(const std::filesystem::path &root, const std::string &ini)
+{
+	std::ofstream(root) << "[Constants]\n" << ini;
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial), "load Present fixture");
+	DX12HotPathState::Update();
+}
+
+void TestDeferredGraphicsPresetSignals(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain)
+{
+	using Vm = MigotoCommandVmUtils;
+	Vm::State vm;
+	const auto dir = std::filesystem::current_path() /
+		(L"graphics-presets-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+	Require(std::filesystem::create_directory(dir), "create graphics preset fixture");
+	const auto root = dir / L"main.ini";
+	const auto load = [&](const std::string &ini) { LoadPresentFixture(root, ini); };
+	std::ofstream(dir / L"preset-vs.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position{"
+		"return float4(i==1?3:-1,i==2?3:-1,0,1);}";
+	std::ofstream(dir / L"preset-red.hlsl") << "float4 main():SV_Target{return float4(1,0,0,1);}";
+	std::ofstream(dir / L"preset-blue.hlsl") << "float4 main():SV_Target{return float4(0,0,1,1);}";
+	const std::string config =
+		"global $draw=1\nglobal $veto=0\nglobal $duplicate=0\nglobal $gate=0\nglobal $body=0\nglobal $wrong=0\n"
+		"[PresetPair]\nunique_triggers_required=2\n$gate=7\n[PresetPostBody]\n$body=9\n[PresetWrong]\n$wrong=1\n"
+		"[Present]\nif 0\nchecktextureoverride=vb0\nendif\npreset=Pair\nrun=CustomShaderUnder\n"
+		"$duplicate=0\nrun=CustomShaderOver\n$duplicate=1\nrun=CustomShaderOver\nrun=CustomShaderMissing\n"
+		"[CustomShaderUnder]\nvs=preset-vs.hlsl\nps=preset-red.hlsl\ncull=none\ndraw=3,0\n"
+		"[CustomShaderOver]\nmax_executions_per_frame=1\nvs=preset-vs.hlsl\nps=preset-blue.hlsl\ncull=none\n"
+		"local $visible=$draw\nif $visible\npreset=Pair\npost preset=PostBody\nif $veto || $duplicate\npost exclude_preset=Pair\nendif\ndraw=3,0\nendif\n"
+		"[CustomShaderMissing]\nvs=preset-vs.hlsl\nps=missing-preset-ps.hlsl\npreset=Wrong\ndraw=3,0\n";
+	load("global $physical=0\nglobal $other=0\n[KeyHeld]\nkey=CTRL F24\ntype=hold\n$physical=1\n"
+		"[KeyAlsoHeld]\nkey=CTRL F24\ntype=hold\n$other=1\n");
+	static bool physical = false;
+	static unsigned rightCtrlReads = 0;
+	const auto sampleInput = [&](bool beforeSubmit) {
+		std::optional<DX12FrameInput> input(std::in_place);
+		input->generation = DX12ModGetReloadGenerationFast();
+		physical = beforeSubmit;
+		rightCtrlReads = 0;
+		DX12ModCaptureFrameKeyboard(input, [](int vk) {
+			if (vk == VK_RCONTROL)
+				++rightCtrlReads;
+			return physical && (vk == VK_RCONTROL || vk == VK_F24);
+		});
+		Require(rightCtrlReads == 1, "two bindings share the same physical right-control read");
+		physical = !beforeSubmit;
+		DX12ModProcessIdleFrameKeys(chain, input);
+		const double expected = beforeSubmit ? 1.0 : 0.0;
+		Require(vm.Evaluate(L"$physical") == expected && vm.Evaluate(L"$other") == expected,
+			"key activation and release use the primary entry snapshot across an intervening physical change");
+	};
+	sampleInput(true);
+	sampleInput(false);
+	load(config);
+	Require(DX12ModPresentReplacementPendingForCurrentPresent(), "the mixed Present waits for a game draw");
+	auto pipeline = MakeVertexOnlyAuditPipeline(device);
+	const auto gameDraw = [&] {
+		List recording(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+		ComPtr<ID3D12GraphicsCommandList> wrapped = recording.list;
+		void *pointer = wrapped.Detach();
+		Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12GraphicsCommandList), &pointer), "wrap actual game draw");
+		wrapped.Attach(static_cast<ID3D12GraphicsCommandList *>(pointer));
+		wrapped->SetPipelineState(pipeline.Get());
+		wrapped->SetGraphicsRootSignature(Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device));
+		wrapped->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		const D3D12_VIEWPORT viewport{0, 0, 64, 64, 0, 1};
+		const D3D12_RECT rect{0, 0, 64, 64};
+		wrapped->RSSetViewports(1, &viewport);
+		wrapped->RSSetScissorRects(1, &rect);
+		wrapped->DrawInstanced(3, 1, 0, 0);
+		Check(wrapped->Close());
+		recording.Submit(queue);
+		Drain(device, queue);
+	};
+	const auto present = [&] { Check(chain->Present(0, 0)); };
+	present();
+	Require(vm.Evaluate(L"$body") == 0, "without a game draw the mixed shader has no invocation");
+	const auto before = chain->GetCurrentBackBufferIndex();
+	gameDraw();
+	gameDraw();
+	Check(chain->Present(0, DXGI_PRESENT_TEST));
+	Require(vm.Evaluate(L"$gate") == 0 && vm.Evaluate(L"$body") == 0, "a test Present keeps the pending signal group");
+	Vm::SetGlobal(L"$draw", 0); // The valid branches were selected at the actual game draw.
+	present();
+	std::printf("Mixed graphics preset pair=%g post=%g failed-pipeline=%g\n",
+		vm.Evaluate(L"$gate"), vm.Evaluate(L"$body"), vm.Evaluate(L"$wrong"));
+	Require(vm.Evaluate(L"$gate") == 7 && vm.Evaluate(L"$body") == 9 && vm.Evaluate(L"$wrong") == 0,
+		"one submitted element joins its caller and both phases before Preset sampling; an unavailable pipeline stays silent");
+	present();
+	const auto pixels = ReadPresentPixels(device, queue, chain);
+	std::printf("Mixed red/blue overlap pixels %08x %08x\n", pixels[0], pixels[1]);
+	Require(chain->GetCurrentBackBufferIndex() == before && pixels == std::array<UINT, 2>{0xffff0000,0xffff0000},
+		"the second submitted fullscreen element paints blue over the first red element");
+	Require(vm.Evaluate(L"$gate") == 0 && vm.Evaluate(L"$body") == 0, "a later frame without a game draw releases both presets");
+	gameDraw();
+	present();
+	Require(vm.Evaluate(L"$gate") == 0 && vm.Evaluate(L"$body") == 0, "an inactive body draw leaves only the caller signal");
+	Vm::SetGlobal(L"$draw", 1);
+	Vm::SetGlobal(L"$veto", 1);
+	gameDraw();
+	present();
+	Require(vm.Evaluate(L"$gate") == 0 && vm.Evaluate(L"$body") == 9, "post exclude vetoes only its own preset");
+	Drain(device, queue);
+	gameDraw();
+	load(config);
+	present();
+	Require(vm.Evaluate(L"$gate") == 0 && vm.Evaluate(L"$body") == 0, "reload discards pending elements and signals of the old generation");
+	std::string standalone = config;
+	standalone.erase(standalone.find("if 0\n"), std::string("if 0\nchecktextureoverride=vb0\nendif\n").size());
+	load(standalone);
+	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "the same shader can run on a standalone Present");
+	present();
+	Require(vm.Evaluate(L"$gate") == 0, "standalone Present signals after this frame's Preset sample");
+	present();
+	Require(vm.Evaluate(L"$gate") == 7 && vm.Evaluate(L"$body") == 9 && vm.Evaluate(L"$wrong") == 0,
+		"standalone Present joins caller and submitted body in the next Preset sample");
+	Drain(device, queue);
+	const std::array<UINT, 15> arguments{3,1,0,0,0, 3,0,0,0,0, 0,1,0,0,0};
+	const std::array<UINT, 3> indices{0,1,2};
+	const auto writeBuffer = [&](const wchar_t *name, const auto &data) {
+		std::ofstream out(dir / name, std::ios::binary);
+		out.write(reinterpret_cast<const char *>(data.data()), sizeof(data));
+		Require(out.good(), "write immutable indirect Preset inputs");
+	};
+	writeBuffer(L"preset-args.buf", arguments);
+	writeBuffer(L"preset-indices.ib", indices);
+	const std::string indirect =
+		"global $offset=0\nglobal $pair=0\nglobal $indexed=0\nglobal $invalid=0\n"
+		"[PresetPair]\nunique_triggers_required=2\n$pair=7\n[PresetIndexed]\n$indexed=9\n[PresetInvalid]\n$invalid=8\n"
+		"[Present]\npreset=Pair\nib=ResourceIndices\nrun=CustomShaderIndirect\nrun=CustomShaderIndexed\nrun=CustomShaderInvalid\n"
+		"[CustomShaderIndirect]\nvs=preset-vs.hlsl\nps=preset-red.hlsl\ncull=none\npreset=Pair\ndrawinstancedindirect=ResourceArgs,$offset\n"
+		"[CustomShaderIndexed]\nvs=preset-vs.hlsl\nps=preset-blue.hlsl\ncull=none\npost preset=Indexed\ndrawindexedinstancedindirect=ResourceArgs,$offset\n"
+		"[CustomShaderInvalid]\nvs=preset-vs.hlsl\nps=preset-red.hlsl\nexclude_preset=Pair\npreset=Invalid\n"
+		"drawinstancedindirect=ResourceArgs,2\ndrawindexedinstancedindirect=ResourceArgs,60\n"
+		"[ResourceArgs]\ntype=Buffer\nformat=R32_UINT\nfilename=preset-args.buf\n"
+		"[ResourceIndices]\nformat=R32_UINT\nfilename=preset-indices.ib\n";
+	load(indirect);
+	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "indirect preset graphics run on the standalone Present");
+	const auto checkIndirect = [&](UINT offset, bool hasWork) {
+		Vm::SetGlobal(L"$offset", offset);
+		present();
+		present();
+		Require(vm.Evaluate(L"$pair") == (hasWork ? 7 : 0) && vm.Evaluate(L"$indexed") == (hasWork ? 9 : 0) &&
+			vm.Evaluate(L"$invalid") == 0, "only validated nonempty indirect and indexed draws signal their presets");
+		std::printf("Indirect graphics preset offset=%u pair=%g indexed=%g invalid=%g\n", offset,
+			vm.Evaluate(L"$pair"), vm.Evaluate(L"$indexed"), vm.Evaluate(L"$invalid"));
+	};
+	checkIndirect(0, true);
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xffff0000, 0xffff0000},
+		"valid indexed indirect draw paints blue over the non-indexed red draw");
+	checkIndirect(20, false); // zero instances
+	checkIndirect(40, false); // zero vertices or indices
+	checkIndirect(0, true);
+	auto mixedIndirect = indirect;
+	mixedIndirect.insert(mixedIndirect.find("[Present]\n") + std::string("[Present]\n").size(),
+		"if 0\nchecktextureoverride=vb0\nendif\nrun=CustomShaderPostIndirect\n");
+	mixedIndirect += "[CustomShaderPostIndirect]\nvs=preset-vs.hlsl\nps=preset-red.hlsl\npreset=Invalid\n"
+		"draw=3,0\npost drawinstancedindirect=ResourceArgs,0\n";
+	load(mixedIndirect);
+	gameDraw();
+	present();
+	Require(vm.Evaluate(L"$pair") == 0 && vm.Evaluate(L"$indexed") == 0 && vm.Evaluate(L"$invalid") == 0,
+		"unsupported game-dependent indirect graphics do not signal");
+	Drain(device, queue);
+	load("");
+	for (const auto *name : {L"preset-vs.hlsl", L"preset-red.hlsl", L"preset-blue.hlsl", L"preset-args.buf", L"preset-indices.ib", L"main.ini"})
+		std::filesystem::remove(dir / name);
+	std::filesystem::remove(dir);
+}
+
 void TestPresetsOnPresent(ID3D12Device *device, IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary,
 	const std::filesystem::path &dir, const std::function<void(const std::string &)> &load)
 {
@@ -3098,6 +3292,9 @@ void TestPresetsOnPresent(ID3D12Device *device, IDXGISwapChain1 *chain, IDXGISwa
 		const DX12IaHashState ia{};
 		DX12ModIaReplacement replacement;
 		DX12CommandListExecutor executor(device, recording.list.Get(), ia, {}, &replacement);
+		executor.SetExecutionMode(false, false);
+		executor.RunCommandList(gCommandLists.at(L"CustomShaderDeferred"), 0, false, nullptr);
+		Require(replacement.customElementRecords.empty(), "a cache pre-scan never records or signals the graphics element");
 		executor.SetExecutionMode(true, true);
 		executor.RunCommandList(gCommandLists.at(L"CommandListIssueElement"), 0, false, nullptr);
 		Require(replacement.customElementRecords.size() == 1 && replacement.customElementRecords[0].drawCount == 3,
@@ -3105,8 +3302,7 @@ void TestPresetsOnPresent(ID3D12Device *device, IDXGISwapChain1 *chain, IDXGISwa
 	}
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$caller_signal") == 5, "the drawing caller can signal a preset before recording a deferred element");
-	std::printf("Deferred VS/PS preset signal from caller %.0f, from element body %.0f\n",
-		vm.Evaluate(L"$caller_signal"), vm.Evaluate(L"$body_signal"));
+	Require(vm.Evaluate(L"$body_signal") == 0, "an unsubmitted element recording cannot signal a preset");
 
 	load("global $fade=2\npreset=Fade\n[PresetFade]\n$fade=10\n$invalid=4\n"
 		"transition=100\ntransition_type=cosine\nrelease_transition=100\n");
@@ -3154,7 +3350,9 @@ void TestCustomShaderLimitConfiguration()
 	std::vector<std::wstring> warnings;
 	Bunny::MigotoCommandListParser::ParseSections(ini, &lists, {}, &warnings);
 	MigotoCommandVmUtils::GlobalVariables declarations;
-	const auto limits = Bunny::CollectCommandFrameLimits(lists, Bunny::ReadResourceFrameLimits(ini, 0, declarations, warnings));
+	Bunny::ResourceMap resources;
+	const auto limits = Bunny::CollectCommandFrameLimits(lists, Bunny::MigotoResourceParser::ParseSections(ini, resources,
+		Bunny::TextureColorSpace::Automatic, 0, declarations, warnings));
 	auto *firstResource = Bunny::FindCommandFrameLimit(limits.get(), L"resourcea");
 	auto *secondResource = Bunny::FindCommandFrameLimit(limits.get(), L"resourceb");
 	Require(firstResource && firstResource->Enter() && secondResource && secondResource->Enter(), "parse independent resource limits");
@@ -3251,11 +3449,7 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		(L"present-phases-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
 	Require(std::filesystem::create_directory(dir), "create Present fixture");
 	const auto root = dir / L"main.ini";
-	const auto load = [&](const std::string &ini) {
-		std::ofstream(root) << "[Constants]\n" << ini;
-		Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial), "load Present fixture");
-		DX12HotPathState::Update();
-	};
+	const auto load = [&](const std::string &ini) { LoadPresentFixture(root, ini); };
 	Vm::State vm;
 	DXGI_PRESENT_PARAMETERS parameters{};
 	for (const auto &sample : migoto::tests::presentPhaseCases) {
@@ -3358,7 +3552,7 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	std::filesystem::remove(dir);
 }
 
-void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device)
+void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device, bool onlyGraphicsPresets = false)
 {
 	auto first = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto second = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -3382,6 +3576,18 @@ void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device)
 	ComPtr<ID3D12CommandQueue> held;
 	held.Attach(DX12SwapChainQueues::Acquire(chain.Get()));
 	Require(held.Get() == first.Get(), "creation queue");
+	if (onlyGraphicsPresets) {
+		Check(chain->Present(0, 0));
+		ComPtr<IDXGISwapChain3> current;
+		Check(chain.As(&current));
+		try {
+			TestDeferredGraphicsPresetSignals(device, first.Get(), current.Get());
+		} catch (...) {
+			Drain(device, first.Get());
+			throw;
+		}
+		return;
+	}
 	const LONG frameBeforePresent = DX12RuntimeState::GetPresentCount();
 	const auto samplesBeforePresent = GetExpressionRandomSampleCount();
 	Check(chain->Present(0, 0));
@@ -3708,20 +3914,7 @@ void TestInstancedDraws(ID3D12Device *device)
 
 void TestDrawCallParameters(ID3D12Device *device)
 {
-	constexpr char shader[] = "float4 main(uint id:SV_VertexID):SV_Position{return float4(id,0,0,1);}";
-	ComPtr<ID3DBlob> vs;
-	Check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "main", "vs_5_0",
-		0, 0, &vs, nullptr));
-	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-	Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc(
-		{}, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, nullptr, &desc);
-	desc.pRootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
-	desc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
-	desc.NumRenderTargets = 0;
-	desc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
-	ComPtr<ID3D12PipelineState> pipeline;
-	Check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
-	DX12RecordGraphicsPipelineState(pipeline.Get(), &desc);
+	auto pipeline = MakeVertexOnlyAuditPipeline(device);
 	DX12PsoShaderInfo shaderInfo{};
 	Require(DX12GetPipelineStateShaderInfo(pipeline.Get(), &shaderInfo) && shaderInfo.hasVS,
 		"registered vertex shader");
@@ -4004,7 +4197,7 @@ std::string DisassembleRegexPixel(ID3D12PipelineState *pipeline)
 	auto binary = DX12ModGetReplacementPipelineState(DX12WrapperRuntimeUtils::UnwrapPipelineState(pipeline));
 	Require(binary && binary->pipeline, "WARP accepted a native regex pipeline");
 	const auto &pixel = binary->shaders[DX12GraphicsShaderFields.size() - 1];
-	Require(pixel && pixel->fromRegex && !pixel->bytes.empty(), "patched pixel bytecode available for native decoding");
+	Require(pixel && pixel->FromRegex() && !pixel->bytes.empty(), "patched pixel bytecode available for native decoding");
 	ComPtr<ID3DBlob> decoded;
 	Check(D3DDisassemble(pixel->bytes.data(), pixel->bytes.size(), 0, nullptr, &decoded));
 	return static_cast<const char *>(decoded->GetBufferPointer());
@@ -4938,6 +5131,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 
 #include "draw_override_gate.inc"
 #include "texture_subresource_matching.inc"
+#include "gpu_draw_arguments.inc"
 
 void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 {
@@ -4945,7 +5139,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 	void *pointer = wrappedDevice.Detach();
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "graphics device wrapper");
 	wrappedDevice.Attach(static_cast<ID3D12Device*>(pointer));
-	D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, 0};
+	D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, dimensionMatch ? 2u : 1u, 3, 0, 0};
 	D3D12_ROOT_PARAMETER table{};
 	table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	table.DescriptorTable = {1, &range};
@@ -5002,10 +5196,10 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 		ini << "[Rendering]\ndraw_has_override_slots=ps-t3\n[ShaderOverrideOrderedSrv]\nhash=" << std::hex << shaderInfo.ps
 			<< (dimensionMatch ? "\nchecktextureoverride=ps-t3\n" : "\nif draw_has_override\nchecktextureoverride=ps-t3\nendif\n")
 			<< "[TextureOverrideOrderedSrv]\n"
-			<< (dimensionMatch ? "match_type=Texture2D\nmatch_width=height * array * 1 / 0\nmatch_height=res_height / 4\nmatch_array=1\nmatch_mips=1\n"
+			<< (dimensionMatch ? "match_type=Texture2D\nmatch_width=height * array * 1 / 0\nmatch_height=res_height / 4\nmatch_array=1\nmatch_mips=1\nmatch_format=R8G8B8A8_UNORM\n"
 				: "hash=01234567\nmatch_width=>1000\n")
 			<< "draw=3,15\nps-t3=ResourceTestGreen\n"
-			"run=CommandListTestBoundDraw\nps-t3=null unless_null\ndraw=3,21\nps-t3=ResourceTestLinear\n"
+			"run=CommandListTestBoundDraw\nps-t3=null unless_null\nif ps-t3->format == -2\ndraw=3,21\nendif\nps-t3=ResourceTestLinear\n"
 			"[CommandListTestBoundDraw]\ndraw=3,18\n[ResourceTestLinear]\ncolor_space=Linear\nfilename="
 			<< texturePath.filename().string() << "\n"
 			"[CommandListLimitedDraw]\nrun=CommandListLimitedDrawInner\nrun=CommandListLimitedDrawInner\n"
@@ -5020,10 +5214,10 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 			"[ResourceTestGreen]\ncolor_space=sRGB\nfilename=" << texturePath.filename().string() <<
 			"\n[CommandListTestPixelSrvMetadata]\n"
 			"draw=3,0\n"
-			"if ps_srv_format(3) == DXGI_FORMAT_R8G8B8A8_UNORM && ps_srv_width(3) == 1 && ps_srv_height(3) == 1 && ps_srv_mips(3) == 1 && ps_srv_format(4) == 0\n"
+			"if ps_srv_format(3) == DXGI_FORMAT_R8G8B8A8_UNORM && ps_srv_width(3) == 1 && ps_srv_height(3) == 1 && ps_srv_mips(3) == 1 && ps_srv_format(4) == 0 && ps-t3->format == DXGI_FORMAT_R8G8B8A8_UNORM && ps-t4->format == -2\n"
 			"ps-t3=ref ResourceTestGreen unless_null\n"
 			"run=CommandListTestOptionalTexture\n"
-			"draw=3,3\nendif\n"
+			"if ps-t3->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB\ndraw=3,3\nendif\nendif\n"
 			"[CommandListTestOptionalTexture]\nps-t3=ref ResourceTestMissing unless_null\n";
 		if (dimensionMatch)
 			ini << "[TextureOverrideWrongSize]\nmatch_width=>1\ndraw=3,60\n"
@@ -5086,7 +5280,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 		targetDsv.ptr + device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)};
 	device->CreateDepthStencilView(depth.Get(), nullptr, targetDsv);
 	device->CreateDepthStencilView(redirectedDepth.Get(), nullptr, redirectedDsv);
-	D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+	D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, range.NumDescriptors,
 		D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 	ComPtr<ID3D12DescriptorHeap> visible;
 	Check(wrappedDevice->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&visible)));
@@ -5096,6 +5290,11 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 	srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	srv.Texture2D.MipLevels = 1;
 	wrappedDevice->CreateShaderResourceView(red.Get(), &srv, visible->GetCPUDescriptorHandleForHeapStart());
+	if (dimensionMatch) {
+		D3D12_CPU_DESCRIPTOR_HANDLE secondSrv = visible->GetCPUDescriptorHandleForHeapStart();
+		secondSrv.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		wrappedDevice->CreateShaderResourceView(nullptr, &srv, secondSrv);
+	}
 
 	List commands(wrappedDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto *native = static_cast<ID3D12GraphicsCommandList*>(DX12WrapperRuntimeUtils::UnwrapCommandList(commands.list.Get()));
@@ -5701,9 +5900,9 @@ void TestCallerCapturedTexture(ID3D12Device *device, ID3D12Device *wrapped, cons
 	std::ofstream(iniPath) << "[CommandListCaptureImage]\nResourceImage=ref ps-t3\n[ResourceImage]\n"
 		"[ShaderOverrideReadImage]\nhash=" << std::hex << DX12ModHashShaderBytecode(code.data(), code.size())
 		<< "\nResourceBound=ref ResourceImage\nif resourcebound->width == 4 && ResourceBound->HEIGHT == 4"
-		" && ResourceBound->Array == 3 && ResourceBound->MIPS == 3\n"
+		" && ResourceBound->Array == 3 && ResourceBound->MIPS == 3 && ResourceBound->Format == DXGI_FORMAT_R8G8B8A8_UNORM && cs-t1->format == -2\n"
 		"cs-t1=ResourceBound\nendif\nResourceBound=null\nif ResourceBound->width == -2 && ResourceImage->height == 4"
-		" && ResourceBound->array == -2 && ResourceBound->mips == -2 && ResourceImage->mips == 3\n"
+		" && ResourceBound->array == -2 && ResourceBound->mips == -2 && ResourceBound->format == -2 && ResourceImage->mips == 3 && cs-t1->format == DXGI_FORMAT_R8G8B8A8_UNORM && cs-t2->format == -2\n"
 		"cs-t2=ResourceImage\nendif\n[ResourceBound]\n";
 	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load caller bindings without a custom compute shader");
 	DX12ModRefreshRuntimeStateAfterReload();
@@ -5965,10 +6164,11 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	TestCallerCapturedTexture(device, wrapped, iniPath, shader, graphicsRoot.Get(), heap.Get(), texture.Get(), gameOutput);
 
 	// Recapture a restricted SRV under the same name, then reload while the list is alive.
-	const auto checkAllocation = [&](D3D12_RESOURCE_DIMENSION dimension, const char *expected) {
+	const auto checkAllocation = [&](D3D12_RESOURCE_DIMENSION dimension, DXGI_FORMAT viewFormat, const char *expected) {
 		reload(std::string("[CommandListCheckAllocation]\nif ") + expected + "\nhandling=skip\nendif\n");
 		auto desc = image;
 		desc.Dimension = dimension;
+		desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
 		desc.Width = 16;
 		desc.Height = dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 1 : 16;
 		desc.DepthOrArraySize = dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ? 12 : 5;
@@ -5977,7 +6177,7 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 		ComPtr<ID3D12Resource> allocation;
 		Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, copyDst, nullptr, IID_PPV_ARGS(&allocation)));
 		D3D12_SHADER_RESOURCE_VIEW_DESC restricted{};
-		restricted.Format = desc.Format;
+		restricted.Format = viewFormat;
 		restricted.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 		if (dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
 			restricted.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
@@ -5996,16 +6196,19 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 		DX12ModIaReplacement result;
 		RunNamedCommandList(device, native, L"CommandListCheckAllocation", &result, nullptr);
 		Require(result.skip, "getters use the allocation behind a restricted texture view");
-		reload("[CommandListAfterReload]\nif ResourceImage->array == -2 && ResourceImage->mips == -2\nhandling=skip\nendif\n",
+		reload("[CommandListAfterReload]\nif ResourceImage->array == -2 && ResourceImage->mips == -2 && ResourceImage->format == -2\nhandling=skip\nendif\n",
 			DX12ModLoadReason::UserReload);
 		DX12ModIaReplacement empty;
 		RunNamedCommandList(device, native, L"CommandListAfterReload", &empty, nullptr);
 		Require(empty.skip, "reloaded empty resource cannot report a retired allocation");
 		Check(commands.list->Close());
 	};
-	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE1D, "ResourceImage->array == 5 && ResourceImage->mips == 4");
-	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE2D, "ResourceImage->array == 12 && ResourceImage->mips == 4");
-	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE3D, "ResourceImage->array == -4 && ResourceImage->mips == 4");
+	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE1D, DXGI_FORMAT_R8G8B8A8_UINT,
+		"ResourceImage->array == 5 && ResourceImage->mips == 4 && ResourceImage->format == DXGI_FORMAT_R8G8B8A8_UINT");
+	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+		"ResourceImage->array == 12 && ResourceImage->mips == 4 && ResourceImage->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB");
+	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT_R8G8B8A8_SNORM,
+		"ResourceImage->array == -4 && ResourceImage->mips == 4 && ResourceImage->format == DXGI_FORMAT_R8G8B8A8_SNORM");
 
 	// The game continues to identify this slot by its logical texture while
 	// the native descriptor can point to a file or a different game texture.
@@ -6650,8 +6853,13 @@ void TestRecordedInlineConstants(ID3D12Device *device, ID3D12Device *wrapped, co
 #include "inherited_compute_counters.inc"
 
 #include "named_buffer_dump.inc"
+#include "graphics_buffer_store.inc"
+#include "bound_buffer_store.inc"
 #include "named_buffer_store.inc"
 #include "named_indirect_dispatch.inc"
+#include "bound_srv_formats.inc"
+
+#include "resource_setting_expressions.inc"
 
 void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &path)
 {
@@ -6661,21 +6869,29 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	WriteSinglePixelDds(file, 0xff00ff00);
 	std::ofstream(child) << "namespace=Extent-Mod\n[ResourceLocal]\nwidth=0\nheight=7\narray=0\nmips=5\n[ResourceEmpty]\n"
 		"[ResourceBufferDeclared]\ntype=Buffer\nformat=R32_UINT\ndata=01000000\narray=7\nmips=0\n"
-		"[ResourceBufferAlias]\n"
-		"[ResourceBuffer]\ntype=Buffer\nformat=R32_UINT\ndata=01000000\n[ResourceCopyTarget]\n[CommandListCheckDimensions]\nResourceBufferAlias=ref ResourceBufferDeclared\nResourceCopyTarget=ref ResourceBuffer\nResourceCopyTarget=copy ResourceUnavailable\nif ResourceCopyTarget->width == -2 && ResourceLocal->width == 0 && ResourceLocal->height == 7"
+		"[ResourceBufferAlias]\nformat=-1\n[ResourceFormatCopy]\n[ResourceUntyped]\ntype=Buffer\nstride=4\ndata=01000000\n"
+		"[ResourceFormatDeclared]\nformat=DXGI_FORMAT_R32_FLOAT\n[ResourceFormatView]\nformat=R8G8B8A8_UINT\n"
+		"[ResourceUnknownEmpty]\nformat=unknown\n"
+		"[ResourceBuffer]\ntype=Buffer\nformat=R32_UINT\ndata=01000000\n[ResourceCopyTarget]\n[CommandListCheckDimensions]\nResourceFormatView=ref ResourceBufferDeclared\n"
+		"ResourceFormatCopy=copy ResourceBuffer\nif ResourceFormatCopy->format == DXGI_FORMAT_R32_UINT\n"
+		"ResourceFormatCopy=copy ResourceUntyped\nif ResourceFormatCopy->format == -1\nResourceBufferAlias=ref ResourceBufferDeclared\nResourceCopyTarget=ref ResourceBuffer\nResourceCopyTarget=copy ResourceUnavailable\nif ResourceCopyTarget->width == -2 && ResourceLocal->width == 0 && ResourceLocal->height == 7"
 		" && Resource\\Extent-Mod\\Local->width == 0 && Resource-wide->height == 8"
-		" && ResourceCopyTarget->array == -2 && ResourceCopyTarget->mips == -2"
+		" && ResourceCopyTarget->array == -2 && ResourceCopyTarget->mips == -2 && ResourceCopyTarget->format == -2"
+		" && ResourceBufferAlias->format == DXGI_FORMAT_R32_UINT && ResourceUntyped->format == -1"
+		" && ResourceFormatDeclared->format == DXGI_FORMAT_R32_FLOAT && ResourceFormatView->format == DXGI_FORMAT_R8G8B8A8_UINT && ResourceFormatView->width == -4"
+		" && ResourceUnknownEmpty->format == -2 && null->format == -2"
 		" && ResourceLocal->Array == 0 && ResourceLocal->Mips == 5 && ResourceEmpty->array == -2"
 		" && ResourceBufferDeclared->array == 7 && ResourceBufferDeclared->mips == 0"
 		" && ResourceBufferAlias->array == -4 && ResourceBufferAlias->mips == -4 && null->mips == -2"
 		" && ResourceGlobal->width == 1 && ResourceGlobal->height == 1 && ResourceGlobal->array == 1 && ResourceGlobal->mips == 1"
+		" && ResourceGlobal->format == DXGI_FORMAT_R8G8B8A8_UNORM"
 		" && ResourceBuffer->width == -4 && ResourceBuffer->height == -4 && null->height == -2\n"
-		"handling=skip\nendif\n";
+		"handling=skip\nendif\nendif\nendif\n";
 	List commands(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commands.list.Get()));
 	const auto check = [&](const std::string &fileName, bool expectMatch, DX12ModLoadReason reason = DX12ModLoadReason::UserReload) {
 		std::ofstream(path) << "[Include]\ninclude=" << child.filename().string() <<
-			"\n[ResourceLocal]\nwidth=55\nheight=44\n[Resource-wide]\nheight=8\n[ResourceGlobal]\narray=-1\nmips=-1\nfilename=" << fileName <<
+			"\n[ResourceLocal]\nwidth=55\nheight=44\n[Resource-wide]\nheight=8\n[ResourceGlobal]\narray=-1\nmips=-1\nformat=UNKNOWN\ncolor_space=Linear\nfilename=" << fileName <<
 			"\n"
 			"[CommandListExtentRoot]\nrun=CommandList\\Extent-Mod\\CheckDimensions\n"
 			"[CommandListBadExtent]\nif ResourceUndeclared->width == -2\nhandling=skip\nendif\n";
@@ -6684,6 +6900,10 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 		DX12ModIaReplacement result;
 		RunNamedCommandList(device, native, L"CommandListExtentRoot", &result, nullptr);
 		Require(result.skip == expectMatch, "named getters honor namespace, backing resource, reload, and explicit zero");
+		DX12CommandListExecutor formatCheck(device, native, {}, {}, &result);
+		Require(formatCheck.mVm.Evaluate(L"ResourceGlobal->format", L"Extent-Mod") ==
+			(expectMatch ? static_cast<float>(DXGI_FORMAT_R8G8B8A8_UNORM) : ResourcePropertyResult::RESOURCE_NOT_FOUND),
+			"UNKNOWN uses the DDS view format and a missing file loses its former format on reload");
 		DX12ModIaReplacement bad;
 		RunNamedCommandList(device, native, L"CommandListBadExtent", &bad, nullptr);
 		Require(!bad.skip, "an undeclared resource section is an invalid operand, not an empty resource");
@@ -6710,7 +6930,7 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	const Vm::ExpressionContext runtime;
 	for (const auto *malformed : {L"ResourceLocal->", L"ResourceLocal->widthx", L"ResourceLocal->width->height",
 			L"$var->width", L"ps-t3->height", L"ResourceLocal-> height", L"ResourceLocal->mip", L"ResourceLocal->arrays",
-			L"ResourceLocal->array->mips", L"ps-t0->array"})
+			L"ResourceLocal->array->mips", L"ps-t0->array", L"ResourceLocal->formats", L"cs-t128->format", L"vs-t0->format", L"ps-t0->formatxx"})
 		Require(!Vm::ExpressionParser::ValidSyntax(malformed, runtime), "reject malformed or unsupported resource getters");
 	Vm::ExpressionContext unscoped;
 	unscoped.iniEvaluation = Vm::IniEvaluation::Setting;
@@ -6724,6 +6944,15 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	const double rebound = vm.Evaluate(levels, L"Extent-Mod");
 	Require(rebound >= 12 && rebound <= 13 && GetExpressionRandomSampleCount() == samples + 2,
 		"cached array and mip getters use the reloaded declaration in its own scope");
+	const std::wstring format = L"ResourceFormatFresh->format + random(1)";
+	const auto beforeFormat = GetExpressionRandomSampleCount();
+	Require(vm.Evaluate(format, L"Extent-Mod") == 0 && GetExpressionRandomSampleCount() == beforeFormat,
+		"undeclared format getter invalidates the expression before sampling");
+	std::ofstream(child, std::ios::app) << "[ResourceFormatFresh]\nformat=DXGI_FORMAT_16\n";
+	check(file.filename().string(), true);
+	const double typed = vm.Evaluate(format, L"Extent-Mod");
+	Require(typed >= 16 && typed <= 17 && GetExpressionRandomSampleCount() == beforeFormat + 1,
+		"F10 binds a cached format getter to the new declaration");
 	std::filesystem::remove(child);
 	std::filesystem::remove(file);
 	std::filesystem::remove(path);
@@ -6793,7 +7022,8 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"\ncs-t0=ref ResourceVertexSnapshot\ncs-u0=ref ResourceComputeWriteView\n"
 			"dispatch=1+0.75,1,1\ncs-t0=null\ncs-u0=null\n"
 			"[CustomShaderComputeB]\ncs=" << second.filename().string() <<
-			"\ncs-t0=ref ResourceComputeSnapshotAlias\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
+			"\nif ResourceComputeSnapshotAlias->format == DXGI_FORMAT_R32G32B32A32_FLOAT\n"
+			"cs-t0=ref ResourceComputeSnapshotAlias\nendif\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
 			"[CustomShaderComputeMissing]\nmax_executions_per_frame=1\n$missing_attempts=$missing_attempts+1\ncs=" << second.filename().string() <<
 			"\ncs-t0=ref ResourceNeverDeclared\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
 			"[ResourceClearFloat]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=2\ncompute_scope=recording\n"
@@ -6824,8 +7054,8 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"vb0=ref ResourceScopedVertices\nhandling=skip\ndraw=1,0\nendif\nendif\n"
 			"[CommandListComputeScopedMissing]\nrun=CustomShaderScopedVertices\n"
 			"if compute_dispatch_succeeded\nhandling=skip\nvb0=ResourceScopedVertices\nendif\n"
-			"[ResourceComputeImage]\ntype=RWTexture2D\nwidth=2\nheight=1\nformat=R32_UINT\ncompute_scope=recording\n"
-			"[ResourceComputeLayers]\ntype=RWTexture2DArray\nwidth=2\nheight=1\narray=2\n"
+			"[ResourceComputeImage]\ntype=RWTexture2D\nwidth=1+1\nheight=2-1\nformat=R32_UINT\ncompute_scope=recording\n"
+			"[ResourceComputeLayers]\ntype=RWTexture2DArray\nwidth=1+1\nheight=2-1\narray=1+1\n"
 			"format=R32G32B32A32_UINT\ncompute_scope=recording\n"
 			"[ResourceComputeImageAlias]\n"
 			"[ResourceTextureVertices]\ntype=RWStructuredBuffer\nstride=16\narray=1\ncompute_scope=recording\n"
@@ -6840,6 +7070,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"run=CustomShaderTextureWrite\nrun=CustomShaderTextureWrite\nrun=CustomShaderTextureRead\n"
 			"if compute_dispatch_succeeded && ResourceComputeImageAlias->width == 2 && ResourceComputeImageAlias->height == 1"
 			" && ResourceComputeImageAlias->array == 1 && ResourceComputeImageAlias->mips == 1 && ResourceComputeLayers->mips == 1"
+			" && ResourceComputeImageAlias->format == DXGI_FORMAT_R32_UINT && ResourceTextureVertices->format == -1"
 			" && ResourceTextureVertices->array == 1 && ResourceTextureVertices->mips == -4"
 			" && ResourceTextureVertices->width == -4 && ResourceTextureVertices->height == -4\n"
 			"vb0=ResourceTextureVertices\nhandling=skip\nendif\n"
@@ -7334,6 +7565,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	Require(actual == expected,
 		"read back both scoped vertex results and preserve default-heap vertices, aliases, and original compute bindings");
 	TestNamedResourceExtents(device, wrapped.Get(), path);
+	TestResourceSettingExpressions(device, wrapped.Get(), path);
 }
 
 void TestRecordedSkinFixture(ID3D12Device *device, const std::filesystem::path &config)
@@ -9217,6 +9449,11 @@ int main(int argc, char **argv)
 		Check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
 		ComPtr<ID3D12Device> device;
 		Check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+		if (argc == 2 && !strcmp(argv[1], "--gpu-draw-arguments")) {
+			TestGpuDrawArguments(device.Get());
+			puts("PASS WARP same-list GPU-written indirect graphics arguments, F10 and replay");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--present-command-lists")) {
 			TestSwapChain(factory.Get(), device.Get());
 			puts("PASS WARP Present, Present1, direct and indirect graphics command lists");
@@ -9224,6 +9461,11 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--gpu-timeline-reload")) {
 			TestGpuTimelineReload(device.Get());
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--graphics-preset-signals")) {
+			TestSwapChain(factory.Get(), device.Get(), true);
+			puts("PASS DX12 drawn graphics preset signals");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--sparse-draw-scene")) {
@@ -9237,6 +9479,10 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--dxil-shader-regex")) {
 			TestDxilShaderRegex(device.Get());
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && (!strcmp(argv[1], "--dxil-patch-cache-write") || !strcmp(argv[1], "--dxil-patch-cache-read"))) {
+			TestDxilShaderRegex(device.Get(), !strcmp(argv[1], "--dxil-patch-cache-write") ? DxilCachePass::Write : DxilCachePass::Read);
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--cached-compute-pipeline")) {
@@ -9310,6 +9556,11 @@ int main(int argc, char **argv)
 		if (argc == 2 && !strcmp(argv[1], "--texture-dimensions")) {
 			TestOrderedGraphicsSrv(device.Get(), true);
 			puts("PASS DX12 WARP hashless texture dimension matching");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--bound-srv-formats")) {
+			TestBoundSrvFormats(device.Get());
+			puts("PASS DX12 WARP bound SRV formats");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--ordered-graphics-srv")) {
@@ -9386,6 +9637,7 @@ int main(int argc, char **argv)
 		TestSwapChain(factory.Get(), device.Get());
 		TestOverlay(device.Get());
 		TestDrawCallParameters(device.Get());
+		TestBoundSrvFormats(device.Get());
 		TestOrderedGraphicsSrv(device.Get());
 		TestCallerInputLayout(device.Get());
 		TestPreSkinDispatchParameters(device.Get());

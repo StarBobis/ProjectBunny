@@ -331,11 +331,13 @@ static bool EnsureD3DDisassemble()
 	return true;
 }
 
-static DxcCreateInstanceProc DxilDisassemblerFactory()
+DxcCreateInstanceProc DX12DxilToolFactory(bool signingValidator)
 {
 	static std::mutex mutex;
 	static HMODULE module = nullptr;
 	static DxcCreateInstanceProc create = nullptr;
+	static HMODULE signer = nullptr;
+	static DxcCreateInstanceProc sign = nullptr;
 	const std::lock_guard lock(mutex);
 	if (!module) {
 		const wchar_t *sdkPath =
@@ -351,7 +353,17 @@ static DxcCreateInstanceProc DxilDisassemblerFactory()
 	}
 	if (module && !create)
 		create = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(module, "DxcCreateInstance"));
-	return create;
+	if (!signingValidator || !create)
+		return create;
+	// A game's DLL search path can contain a different DXC pair. Sign with
+	// the dxil.dll beside the renderer/assembler that produced the module.
+	if (!signer) {
+		const auto paired = migoto::ResolveShaderDirectory(module, L"dxil.dll");
+		signer = LoadLibraryW(paired.c_str());
+	}
+	if (signer && !sign)
+		sign = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(signer, "DxcCreateInstance"));
+	return sign;
 }
 
 static IDxcCompiler3 *DxilDisassembler()
@@ -360,7 +372,7 @@ static IDxcCompiler3 *DxilDisassembler()
 	// PSO recording threads can disassemble independently using the same DLL.
 	static thread_local Microsoft::WRL::ComPtr<IDxcCompiler3> compiler;
 	if (!compiler) {
-		const auto create = DxilDisassemblerFactory();
+		const auto create = DX12DxilToolFactory();
 		if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
 			return nullptr;
 	}

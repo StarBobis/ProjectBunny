@@ -238,6 +238,40 @@ static void CopyArgumentBytes(ID3D12GraphicsCommandList *list, ID3D12Resource *d
 	}
 }
 
+bool DX12GpuDrawArgumentPage::Capture(ID3D12GraphicsCommandList *list,
+	DX12ComputeBufferSource source, UINT byteOffset, DX12IndirectCommand::Draw &draw)
+{
+	constexpr UINT bytes = sizeof(D3D12_DRAW_ARGUMENTS);
+	constexpr UINT pageSize = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+	auto &view = source.view;
+	if (!view.resource || !DX12IndirectCommand::Fits(view.byteWidth, byteOffset, bytes))
+		return false;
+	const auto desc = view.resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view.resourceOffset > desc.Width ||
+		view.byteWidth > desc.Width - view.resourceOffset)
+		return false;
+	if (!page || used == pageSize) {
+		ComPtr<ID3D12Device> device;
+		if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
+			return false;
+		auto next = CreateBuffer(device.Get(), pageSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+		if (!next)
+			return false;
+		page = std::move(next);
+		used = 0;
+	}
+	view.resourceOffset += byteOffset;
+	auto barrier = BufferTransition(page.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
+	list->ResourceBarrier(1, &barrier);
+	CopyArgumentBytes(list, page.Get(), used, source, bytes);
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	list->ResourceBarrier(1, &barrier);
+	draw.arguments = page;
+	draw.offset = used;
+	used += bytes;
+	return true;
+}
+
 bool DX12GpuDispatchArguments::Prepare(ID3D12Device *device, DX12ComputeBufferSource source, UINT byteOffset,
 	ComPtr<ID3D12Resource> &recordingScratch)
 {

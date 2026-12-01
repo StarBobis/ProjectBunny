@@ -96,18 +96,92 @@ ComPtr<ID3D12Resource> Buffer(ID3D12Device *device, D3D12_HEAP_TYPE heap, D3D12_
 }
 
 void Transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource, D3D12_RESOURCE_STATES before,
-	D3D12_RESOURCE_STATES after)
+	D3D12_RESOURCE_STATES after, UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
 {
 	D3D12_RESOURCE_BARRIER barrier{};
 	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-	barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+	barrier.Transition = {resource, subresource, before, after};
 	list->ResourceBarrier(1, &barrier);
 }
+// Real IA and depth attachments for the frame analysis selector regression.
+class AnalysisBindings {
+public:
+	void Initialize(ID3D12Device *device)
+	{
+		const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2};
+		Require(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&dsvHeap)), "analysis DSV heap");
+		D3D12_RESOURCE_DESC desc{};
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		desc.Width = desc.Height = 64;
+		desc.DepthOrArraySize = 1;
+		desc.MipLevels = 2;
+		desc.SampleDesc.Count = 1;
+		desc.Format = DXGI_FORMAT_D32_FLOAT;
+		desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+		D3D12_CLEAR_VALUE clear{};
+		clear.Format = desc.Format;
+		clear.DepthStencil.Depth = 1.0f;
+		D3D12_HEAP_PROPERTIES properties{D3D12_HEAP_TYPE_DEFAULT};
+		properties.CreationNodeMask = properties.VisibleNodeMask = 1;
+		Require(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_DEPTH_WRITE, &clear, IID_PPV_ARGS(&depth)), "analysis depth");
+		depth->SetName(L"Analysis depth target");
+		D3D12_DEPTH_STENCIL_VIEW_DESC view{};
+		view.Format = desc.Format;
+		view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+		writable = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+		device->CreateDepthStencilView(depth.Get(), &view, writable);
+		readOnly.ptr = writable.ptr + device->GetDescriptorHandleIncrementSize(heap.Type);
+		view.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+		device->CreateDepthStencilView(depth.Get(), &view, readOnly);
+
+		const UINT16 elements[]{0, 1, 2};
+		indices = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+			D3D12_RESOURCE_FLAG_NONE, sizeof(elements));
+		const D3D12_RANGE noRead{0, 0};
+		void *data = nullptr;
+		Require(indices->Map(0, &noRead, &data), "analysis indices");
+		std::memcpy(data, elements, sizeof(elements));
+		indices->Unmap(0, nullptr);
+		ib = {indices->GetGPUVirtualAddress(), sizeof(elements), DXGI_FORMAT_R16_UINT};
+	}
+
+	void Draw(ID3D12GraphicsCommandList *list, D3D12_CPU_DESCRIPTOR_HANDLE target, bool useReadOnly, bool mixMips)
+	{
+		if (mixed)
+			Transition(list, depth.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE, 1);
+		if (wasReadOnly)
+			Transition(list, depth.Get(), D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+		list->ClearDepthStencilView(writable, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+		if (useReadOnly)
+			Transition(list, depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_READ);
+		list->OMSetRenderTargets(1, &target, FALSE, useReadOnly ? &readOnly : &writable);
+		if (Requested(L"analysis-nonindexed")) {
+			list->IASetIndexBuffer(nullptr);
+			list->DrawInstanced(3, 1, 0, 0);
+		} else {
+			list->IASetIndexBuffer(&ib);
+			list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		}
+		if (mixMips)
+			Transition(list, depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE, 1);
+		wasReadOnly = useReadOnly;
+		mixed = mixMips;
+	}
+private:
+	ComPtr<ID3D12DescriptorHeap> dsvHeap;
+	ComPtr<ID3D12Resource> depth, indices;
+	D3D12_CPU_DESCRIPTOR_HANDLE writable{}, readOnly{};
+	D3D12_INDEX_BUFFER_VIEW ib{};
+	bool wasReadOnly = false, mixed = false;
+};
+
 }
 
 int main()
 {
 	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+	const bool analysisOptions = Requested(L"analysis-options-bindings");
 	const bool nativePassthrough = Requested(L"native-passthrough-test");
 	const bool huntingHudOnly = Requested(L"hunting-hud-only-test");
 	auto library = LoadLibraryW(L".\\d3d12.dll");
@@ -299,7 +373,8 @@ int main()
 	D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc{};
 	computeDesc.pRootSignature = computeRoot.Get();
 	computeDesc.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
-	ComPtr<ID3D12PipelineState> compute, render;
+	ComPtr<ID3D12PipelineState> compute, render, renderReadOnly;
+	AnalysisBindings analysisBindings;
 	Require(device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&compute)), "compute PSO");
 	const D3D12_INPUT_ELEMENT_DESC input{"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT,
 		0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
@@ -322,7 +397,18 @@ int main()
 	renderDesc.NumRenderTargets = 1;
 	renderDesc.RTVFormats[0] = swapDesc.Format;
 	renderDesc.SampleDesc.Count = 1;
+	if (analysisOptions) {
+		renderDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+		renderDesc.DepthStencilState.DepthEnable = TRUE;
+		renderDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+		renderDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+	}
 	Require(device->CreateGraphicsPipelineState(&renderDesc, IID_PPV_ARGS(&render)), "graphics PSO");
+	if (analysisOptions) {
+		renderDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+		Require(device->CreateGraphicsPipelineState(&renderDesc, IID_PPV_ARGS(&renderReadOnly)), "analysis read-only PSO");
+		analysisBindings.Initialize(device.Get());
+	}
 	ComPtr<ID3D12CommandAllocator> allocator;
 	ComPtr<ID3D12GraphicsCommandList> list;
 	ComPtr<ID3D12Fence> fence;
@@ -674,7 +760,8 @@ int main()
 		Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 			D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
-		list->SetPipelineState(render.Get());
+		const bool readOnlyDepth = analysisOptions && Requested(L"analysis-read-only-depth");
+		list->SetPipelineState(readOnlyDepth ? renderReadOnly.Get() : render.Get());
 		list->SetGraphicsRootSignature(renderRoot.Get());
 		const bool captureTexture = Requested(L"captured-graphics-texture");
 		if (captureTexture) {
@@ -695,11 +782,16 @@ int main()
 		const D3D12_RECT scissor{0, 0, 64, 64};
 		list->RSSetViewports(1, &viewport);
 		list->RSSetScissorRects(1, &scissor);
-		list->OMSetRenderTargets(1, &rtvs[index], FALSE, nullptr);
+		if (!analysisOptions)
+			list->OMSetRenderTargets(1, &rtvs[index], FALSE, nullptr);
 		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		const D3D12_VERTEX_BUFFER_VIEW vb{vertices->GetGPUVirtualAddress(), sizeof(triangle), 16};
 		list->IASetVertexBuffers(0, 1, &vb);
-		list->DrawInstanced(3, 1, 0, 0);
+		if (analysisOptions) {
+			analysisBindings.Draw(list.Get(), rtvs[index], readOnlyDepth, !readOnlyDepth && Requested(L"analysis-mixed-depth"));
+		} else {
+			list->DrawInstanced(3, 1, 0, 0);
+		}
 		Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), texture.Get(), captureTexture ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE :
 			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);

@@ -7,7 +7,34 @@
 3. 打开 DLL 旁的 `FrameAnalysis-日期-时间`。
 4. 按 draw/dispatch 编号对照资源、绑定和着色器信息。
 
-F8 捕获一帧，不使用 DX11 的 `analyse_options`。资源复制可能停顿，预留磁盘空间。
+F8 捕获一帧。默认导出该帧中已跟踪的资源。资源复制可能停顿，请预留磁盘空间。
+
+## 按调用选择导出资源
+
+对于直接的 `DrawInstanced`、`DrawIndexedInstanced` 和 `Dispatch`，可以在着色器命令列表中用 `analyse_options` 限定当前调用的资源文件。它在 F8 录制期间生效。完整的绘制和派发时间线仍会写入 `log.jsonl`。MCP 的仅元数据捕获保留原有绑定信息。
+
+| 选项 | 选取的绑定 |
+| --- | --- |
+| `dump_vb`、`dump_ib` | 顶点缓冲区、索引缓冲区 |
+| `dump_tex`、`dump_cb` | SRV、常量缓冲区，包括根描述符 |
+| `dump_rt` | 颜色输出和 UAV |
+| `dump_depth` | 深度模板输出 |
+
+多个选项以空格分隔。普通命令默认在 pre 执行。同一次调用里的普通选项会合并，作为该次调用的完整选择。`persist` 设置本次捕获后续调用的默认选项。如果一次性选项和 `persist` 同时出现，当前调用采用一次性选项。下一次 F8 恢复默认范围。无法识别的选项会产生配置警告，同一行中的有效选项继续生效。空值或只含无效选项的命令会让当前调用跳过绑定资源导出。
+
+例如，以下计算着色器在当前派发导出 SRV 和常量缓冲区，并把后续调用的默认范围改为顶点缓冲区。将示例哈希替换为抓帧里对应的 CS 哈希。
+
+```ini
+[ShaderOverrideInspectCompute]
+hash = 0123456789abcdef
+analyse_options = dump_tex
+pre analyse_options = dump_cb
+post analyse_options = persist dump_vb
+```
+
+图形绘制可以直接在 pre 使用 `analyse_options`。要在图形 post 中筛选，使用已有的 `post = CommandList...` 链接，并在目标列表中写筛选命令。post 对当前绘制生效。计算派发支持示例中的内联 `pre` 和 `post` 写法。
+
+使用传统 ResourceBarrier 的深度目标按抓帧结束时的物理资源状态读回。增强屏障的布局跟踪仍待补齐。若只观察到部分子资源的转换，无法确认整张纹理的状态，绑定记录会标记 `unknown_depth_resource_state`。标记会保留对应的绘制和 DSV 信息。
 
 ### 在命令列表中导出命名缓冲
 

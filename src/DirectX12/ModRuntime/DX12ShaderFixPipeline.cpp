@@ -105,7 +105,7 @@ bool RecoverWithRegex(const DX12StoredPso &source, const DX12PipelineShaderFiles
 		if (!desired[i])
 			continue;
 		const std::array<FixedShader, 4> alternatives{
-			desired[i]->fromRegex ? nullptr : desired[i], previous[i], files[i].regexPatch, nullptr};
+			desired[i]->FromRegex() ? nullptr : desired[i], previous[i], files[i].regexPatch, nullptr};
 		std::vector<PipelineChoice> next;
 		for (size_t rank = 0; rank < alternatives.size(); ++rank) {
 			const auto &stage = alternatives[rank];
@@ -164,7 +164,7 @@ DX12ShaderFixResolution DX12CreateShaderFixPipeline(const DX12StoredPso &source,
 	DX12FixedShaderStages previous{};
 	bool hasRegexAlternative = false;
 	for (size_t i = 0; i < files.size(); ++i) {
-		if (desired[i] && !desired[i]->fromRegex) {
+		if (desired[i] && !desired[i]->FromRegex()) {
 			previous[i] = files[i].previous;
 			hasRegexAlternative |= bool(files[i].regexPatch);
 		}
@@ -200,13 +200,13 @@ DX12ShaderFixResolution DX12CreateShaderFixPipeline(const DX12StoredPso &source,
 	const auto reverted = ChangedStages(desired, result.shaders);
 	for (size_t i = 0; i < files.size(); ++i) {
 		if (reverted & (1u << i)) {
-			if (desired[i] && desired[i]->fromRegex) {
+			if (desired[i] && desired[i]->FromRegex()) {
 				wchar_t name[48];
 				swprintf_s(name, L" ShaderRegex %016llx-%ls", files[i].hash, DX12ShaderFixIndex::StageName(i));
 				warning += name;
 			} else
 				warning += L" " + std::filesystem::path(files[i].stem).filename().wstring();
-			if (result.shaders[i] && result.shaders[i]->fromRegex)
+			if (result.shaders[i] && result.shaders[i]->FromRegex())
 				warning += L" (ShaderRegex)";
 			else
 				warning += result.shaders[i] ? L" (previous)" : L" (game)";

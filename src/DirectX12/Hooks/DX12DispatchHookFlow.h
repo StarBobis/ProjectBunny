@@ -3,6 +3,7 @@
 // Dispatch hook flow: pre-skin probes, fingerprint cache, guards.
 // Split out of DX12Hooks.h; include that umbrella header from existing code.
 
+#include "../Core/CommandState/DX12AnalysisOptions.h"
 #include "../DX12Core.h"
 
 #include "Nektra/NktHookLib.h"
@@ -295,6 +296,9 @@ public:
 			return;
 		}
 
+		std::optional<DX12AnalysisOptions::Call> analysisCall;
+		if ((flagsWord & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) && DX12FrameAnalysisState::IsCapturing())
+			analysisCall.emplace();
 		// Match DX11's compute path: when dispatch only needs logging/hunting or
 		// capture, stay on the straight-through path and skip PSO policy rebuilds.
 		if (!needsDispatchDecision) {
