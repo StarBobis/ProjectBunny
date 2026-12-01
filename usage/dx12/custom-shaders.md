@@ -15,7 +15,7 @@ run = CustomShaderDraw
 
 需提供实际 HLSL；两个文件入口均为 `main`，当前图形路径分别编译为 `vs_6_0`、`ps_6_0`，两阶段都必须可用。部署编译器时保留配套的 `dxcompiler.dll` 与 `dxil.dll`。
 
-共享图形根签名提供 space 0 的 t0–t127 与 s0 线性 clamp 采样器，t120 用于 IniParams。默认深度和模板关闭，输出单个非 MSAA 颜色目标。不能把游戏的整套根签名或 DX11 管线合并规则作为隐含前提。
+共享图形根签名提供 space 0 的 t0–t127 与 s0 线性 clamp 采样器。IniParams 默认占用 `t120`。如要把参数移到 `t31`，在 `[Rendering]` 下设置 `ini_params = 31`，在 VS 或 PS 中声明 `Texture1D<float4> IniParams : register(t31);`。按 F10 重载后，`ps-t120` 可绑定普通纹理。负数关闭自动绑定，支持的槽位为 0–127。默认深度和模板关闭，输出单个非 MSAA 颜色目标。不能把游戏的整套根签名或 DX11 管线合并规则作为隐含前提。
 
 只配置 `cs` 的自定义元素可以从带 GPU 记录上下文的替换命令列表调用。图形元素与计算元素分别创建各自的 PSO。
 

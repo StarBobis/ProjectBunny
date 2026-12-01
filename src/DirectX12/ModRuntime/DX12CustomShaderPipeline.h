@@ -9,7 +9,7 @@
 //    a descriptor table of 128 SRVs (t0..t127, register space 0, all-stage
 //    visibility) plus one static sampler at s0. Mod shaders address their
 //    textures by absolute register (ps-t100 -> t100) and read the ini params
-//    texture at t120 (see DX12CustomShaderRegisters), so a plain register
+//    texture at the configured register, so a plain register
 //    table reproduces DX11 binding exactly - no remapping needed.
 //  * Pipeline state is assembled per element from its spec: shader blobs
 //    (DX12CustomShaderCompile), blend slots, rasterizer overrides, topology
@@ -33,7 +33,7 @@ class DX12CustomShaderPipelineAssembler
 public:
 	// Register range of the shared root descriptor table (t0..t127).
 	static constexpr UINT kTableBaseRegister = 0;
-	static constexpr UINT kTableRegisterCount = 128;
+	static constexpr UINT kTableRegisterCount = migoto::ShaderResourceSlotCount;
 	// Static sampler register (s0): mod shaders that Sample() rely on the
 	// default linear clamp sampler the wrapper provided on DX11.
 	static constexpr UINT kStaticSamplerRegister = 0;

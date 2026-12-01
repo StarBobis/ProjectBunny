@@ -2269,7 +2269,8 @@ public:
 				// globals are copied under one lock; the pack then resolves
 				// each register name against the snapshot instead of taking
 				// the VM globals mutex 2048 times per element.
-				record.iniParams = SnapshotDx12ElementIniParams();
+				if (spec->iniParamsRegister >= 0)
+					record.iniParams = SnapshotDx12ElementIniParams();
 				mReplacement->AddCustomElementRecord(record);
 				recorded = true;
 			}

@@ -4,7 +4,7 @@
 // registers and the float4 array the custom UI shaders consume.
 //
 // DX11 custom UI shaders read the ini params through a 1D float4 texture
-// bound at register t120 ("IniParams"), where register xNN maps to element
+// bound at the configured register (default t120), where register xNN maps to element
 // [N].x (x87/y87/z87/w87 == IniParams[87].xyzw, see the mod's draw_2d.hlsl).
 // The DX12 VM stores each register as a separate global (x87, y87, ...), so
 // the executor packs them back into float4 slots before uploading. This file
@@ -26,8 +26,6 @@ public:
 	// element NN. 512 slots (8 KB) comfortably covers every value 3DMigoto
 	// mods write (x0..x511).
 	static constexpr unsigned kIniParamsFloat4Count = 512;
-	// Register the texture is visible at in custom shaders.
-	static constexpr unsigned kIniParamsShaderRegister = 120;
 
 	// Upper bound of custom shader elements replayed in a single present.
 	// Every replayed element owns its own descriptor-table region and

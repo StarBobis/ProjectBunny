@@ -54,7 +54,7 @@ bool IsNamedBinding(const std::wstring &value)
 	return !_wcsicmp(name.c_str(), L"null") || MigotoIniCommandListUtils::StartsWithI(name, L"Resource");
 }
 
-bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
+bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int iniParamsRegister)
 {
 	using Kind = Bunny::CommandListActionKind;
 	switch (action.kind) {
@@ -78,7 +78,7 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 	case Kind::SetShaderResource:
 		return action.target.stage == Bunny::CommandListShaderStage::Pixel &&
 			action.target.slot < Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount &&
-			action.target.slot != Bunny::DX12CustomShaderRegisters::kIniParamsShaderRegister &&
+			action.target.slot != static_cast<UINT>(iniParamsRegister) &&
 			IsNamedBinding(action.resource);
 	case Kind::SetShader:
 		return element;
@@ -124,7 +124,7 @@ void BindPresentSlot(std::vector<std::pair<UINT, T>> &slots, UINT slot, T value)
 } // namespace
 
 std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini, const DX12CustomShaderElementMap &elements,
-	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &hasElementPresets)
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, int iniParamsRegister, bool &hasElementPresets)
 {
 	hasElementPresets = false;
 	auto lists = Bunny::CompileCpuCommandLists(ini, {L"Present"}, true);
@@ -162,7 +162,7 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 				if (program->elements.empty() && (action.kind == Kind::SetShaderResource ||
 					action.kind == Kind::SetIndexBuffer || action.kind == Kind::SetVertexBuffer))
 					return {};
-				if (!CanRunAtPresent(action, element))
+				if (!CanRunAtPresent(action, element, iniParamsRegister))
 					return {};
 				if (action.kind == Kind::SetVertexBuffer) {
 					hasVertexBindings = true;
@@ -302,7 +302,8 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			record.spec = *shader;
 			record.indirectResource = std::move(argumentBuffer);
 			record.indirectOffset = offset;
-			record.iniParams = SnapshotDx12ElementIniParams();
+			if (shader->iniParamsRegister >= 0)
+				record.iniParams = SnapshotDx12ElementIniParams();
 			record.textureSlots = call.pixelTextures;
 			record.generation = generation;
 			if (draw.indexed) {

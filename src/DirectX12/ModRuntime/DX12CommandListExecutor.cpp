@@ -903,7 +903,21 @@ bool DX12ModRecordPresentOverlay(
 				spec.section.c_str());
 			break;
 		}
-		if (!iniParamsTexture->UpdateAndUpload(
+		const auto pipeline =
+			Bunny::DX12CustomShaderPipelineCache::EnsurePipeline(
+				device, spec, backBufferFormat);
+		if (!pipeline.state) {
+			DX12_LOG_FLUSH("DX12CustomShaderDiag",
+				"event=replay_skip reason=pipeline_unavailable section=%S format=%d",
+				spec.section.c_str(), static_cast<int>(backBufferFormat));
+			continue;
+		}
+
+		const int registerIndex = spec.iniParamsRegister;
+		const bool hasParams = registerIndex >= 0 &&
+			static_cast<size_t>(registerIndex) < pipeline.floatTextures1D.size() &&
+			pipeline.floatTextures1D.test(registerIndex);
+		if (hasParams && !iniParamsTexture->UpdateAndUpload(
 			    commandList, slotIndex,
 			    elementIndex, record.iniParams.data())) {
 			DX12_LOG("DX12CustomShaderDiag",
@@ -911,7 +925,8 @@ bool DX12ModRecordPresentOverlay(
 				spec.section.c_str());
 			continue;
 		}
-		tableHeap->FillDefault(iniParamsTexture->SrvCpuHandle());
+		tableHeap->FillDefault(pipeline.floatTextures1D, registerIndex,
+			hasParams ? iniParamsTexture->SrvCpuHandle() : D3D12_CPU_DESCRIPTOR_HANDLE{});
 		for (const auto &[slot, view] : record.textureSlots) {
 			if (!view || view->device != device)
 				continue;
@@ -920,21 +935,11 @@ bool DX12ModRecordPresentOverlay(
 				channel.RetainTexture(view->resource.Get());
 		}
 
-		ID3D12PipelineState *pipeline =
-			Bunny::DX12CustomShaderPipelineCache::EnsurePipeline(
-				device, spec, backBufferFormat);
-		if (!pipeline) {
-			DX12_LOG_FLUSH("DX12CustomShaderDiag",
-				"event=replay_skip reason=pipeline_unavailable section=%S format=%d",
-				spec.section.c_str(), static_cast<int>(backBufferFormat));
-			continue;
-		}
-
 		ID3D12DescriptorHeap *heaps[1] = { tableHeap->Heap() };
 		commandList->SetDescriptorHeaps(1, heaps);
 		commandList->SetGraphicsRootSignature(rootSignature);
 		commandList->SetGraphicsRootDescriptorTable(0, tableHeap->GpuStart());
-		commandList->SetPipelineState(pipeline);
+		commandList->SetPipelineState(pipeline.state);
 		const D3D12_PRIMITIVE_TOPOLOGY topology =
 			Bunny::DX12CustomShaderPipelineAssembler::TopologyForBind(
 				spec.topology, spec.patchControlPoints);

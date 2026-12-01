@@ -3217,10 +3217,11 @@ ComPtr<ID3D12PipelineState> MakeVertexOnlyAuditPipeline(ID3D12Device *device)
 	return pipeline;
 }
 
-void LoadPresentFixture(const std::filesystem::path &root, const std::string &ini)
+void LoadPresentFixture(const std::filesystem::path &root, const std::string &ini,
+	DX12ModLoadReason reason = DX12ModLoadReason::Initial)
 {
 	std::ofstream(root) << "[Constants]\n" << ini;
-	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial), "load Present fixture");
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, reason), "load Present fixture");
 	DX12HotPathState::Update();
 }
 
@@ -3706,6 +3707,49 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Require(chain3->GetCurrentBackBufferIndex() == previous && vm.Evaluate(L"$runs") == 2 &&
 		ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{0xff0000ff,0xffff0000},
 		"pre renders both draws into the previously presented flip-sequential buffer");
+	// Read three 1D slots in the same PS. On each F10 exactly the configured
+	// slot must see x7 and both unbound slots must sample as zero.
+	std::ofstream(dir / "params-vs.hlsl") <<
+		"float4 main(uint i:SV_VertexID):SV_Position{return float4(i==1?3:-1,i==2?3:-1,0,1);}";
+	std::ofstream(dir / "params-ps.hlsl") <<
+		"Texture1D<float4> old:register(t120);Texture1D<float4> pair[2]:register(t30);"
+		"float4 main():SV_Target{return float4(old.Load(int2(7,0)).x,pair[0].Load(int2(7,0)).x,pair[1].Load(int2(7,0)).x,1);}";
+	const std::string drawParams = "[Present]\npost run=CustomShaderParams\n[CustomShaderParams]\n"
+		"vs=params-vs.hlsl\nps=params-ps.hlsl\ncull=none\nx7=1\ndraw=3,0\n";
+	const std::pair<const char *, UINT> slots[] = {{"", 0xff0000ff}, {"15+16", 0xffff0000},
+		{"30", 0xff00ff00}, {"-1", 0xff000000}, {"128", 0xff000000}};
+	for (const auto &[setting, color] : slots) {
+		const std::string rendering = *setting ? std::string("[Rendering]\nini_params=") + setting + "\n" : "";
+		LoadPresentFixture(root, rendering + drawParams, DX12ModLoadReason::UserReload);
+		Check(chain->Present(0, 0));
+		const auto pixels = ReadPresentPixels(device, queue, chain3.Get());
+		if (pixels[0] != color || pixels[1] != color)
+			std::fprintf(stderr, "ini_params=%s pixels=%08x,%08x expected=%08x\n", setting, pixels[0], pixels[1], color);
+		Require(pixels == std::array<UINT, 2>{color, color},
+			"Present PS samples only the selected IniParams register after reload");
+	}
+	std::ofstream(dir / "params-ordinary.hlsl") <<
+		"Texture2D<float4> tex:register(t120);Texture1D<float4> params:register(t31);"
+		"float4 main():SV_Target{return float4(tex.Load(int3(0,0,0)).r,params.Load(int2(7,0)).x,0,1);}";
+	LoadPresentFixture(root, "[Rendering]\nini_params=31\n[Present]\nps-t120=ResourceOrdinary\npost run=CustomShaderParams\n"
+		"[CustomShaderParams]\nvs=params-vs.hlsl\nps=params-ordinary.hlsl\ncull=none\nx7=1\ndraw=3,0\n"
+		"[ResourceOrdinary]\nfilename=white.dds\n", DX12ModLoadReason::UserReload);
+	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "the old register accepts a normal texture at Present");
+	Check(chain->Present(0, 0));
+	Require(ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{0xff00ffff, 0xff00ffff},
+		"the PS samples the file texture at t120 and IniParams at t31");
+	std::ofstream(dir / "params-stage-vs.hlsl") <<
+		"Texture1D<float4> params:register(t127);"
+		"float4 main(uint i:SV_VertexID,out float v:COLOR):SV_Position{"
+		"v=params.Load(int2(7,0)).x;return float4(i==1?3:-1,i==2?3:-1,0,1);}";
+	std::ofstream(dir / "params-stage-ps.hlsl") <<
+		"float4 main(float4 p:SV_Position,float v:COLOR):SV_Target{return float4(v,0,v,1);}";
+	LoadPresentFixture(root, "[Rendering]\nini_params=127\n[Present]\npost run=CustomShaderParams\n"
+		"[CustomShaderParams]\nvs=params-stage-vs.hlsl\nps=params-stage-ps.hlsl\ncull=none\nx7=1\ndraw=3,0\n",
+		DX12ModLoadReason::UserReload);
+	Check(chain->Present(0, 0));
+	Require(ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{0xffff00ff, 0xffff00ff},
+		"the VS samples IniParams when the pixel shader declares no resources");
 	TestPresentIndexBuffers(device, queue, chain3.Get(), secondary, dir, load);
 	TestPresentVertexBuffers(device, queue, chain3.Get(), dir, load);
 	load("global $mixed=0\n[Present]\n$mixed=$mixed+1\nrun=CommandListHostIA\n"
@@ -3716,7 +3760,8 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Drain(device, queue);
 	TestPresetsOnPresent(device, chain, secondary, dir, load);
 	load("");
-	for (const auto *file : {L"paint-vs.hlsl", L"paint-ps.hlsl", L"black.dds", L"white.dds", L"main.ini"})
+	for (const auto *file : {L"paint-vs.hlsl", L"paint-ps.hlsl", L"params-vs.hlsl", L"params-ps.hlsl",
+		L"params-stage-vs.hlsl", L"params-stage-ps.hlsl", L"params-ordinary.hlsl", L"black.dds", L"white.dds", L"main.ini"})
 		std::filesystem::remove(dir / file);
 	std::filesystem::remove(dir);
 }

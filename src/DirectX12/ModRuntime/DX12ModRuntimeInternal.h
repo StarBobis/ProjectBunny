@@ -106,7 +106,7 @@ struct DX12PresentProgram;
 void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements, bool hasOverrides);
 std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini,
 	const std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec> &elements,
-	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &hasElementPresets);
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, int iniParamsRegister, bool &hasElementPresets);
 void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program, bool hasElementPresets);
 
 Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,

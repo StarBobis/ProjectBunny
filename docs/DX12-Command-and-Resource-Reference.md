@@ -120,7 +120,7 @@ run → checktextureoverride → handling(skip) → draw → drawindexed → dis
 打包规则（`src/DirectX12/ModRuntime/DX12CustomShaderRegisters.h`）：
 
 - 常量 `xNN` 对应 IniParams 的第 `NN` 个 float4 的 `.x`；`x87/y87/z87/w87` 即 `IniParams[87].xyzw`。
-- IniParams 是 1D float4 纹理，共 **512** 个槽位（`kIniParamsFloat4Count = 512`），在自定义着色器中位于寄存器 `t120`（`kIniParamsShaderRegister = 120`）。
+- IniParams 是 1D float4 纹理，共 **512** 个槽位（`kIniParamsFloat4Count = 512`），在独立计算和 Present 图形 CustomShader 中默认占用 `t120`。`[Rendering] ini_params` 可选择 0–127，设置负数可关闭自动绑定。
 - 打包在**元素登记时**对全局表做一次快照（`DX12CommandListExecutor.h:1480`），所以同一个元素里先写常量再 `run` 才看得到新值。
 
 只有配套的自定义着色器实际读取该寄存器时，设值才影响画面。

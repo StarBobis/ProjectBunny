@@ -4,7 +4,7 @@
 // (phase 2.3, device half).
 //
 //  * DX12IniParamsTexture - the "IniParams" 1D float4 texture custom shaders
-//    read at register t120 (see DX12CustomShaderRegisters). Owns the default
+//    read at their configured register (default t120). Owns the default
 //    heap texture, its CPU-only SRV descriptor and the upload ring: 4 frame
 //    slots (frames-in-flight) each subdivided into per-element regions
 //    (kMaxCustomElementsPerFrame), because upload memcpys land before the
@@ -25,6 +25,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <bitset>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -311,6 +312,13 @@ private:
 class DX12CustomShaderPipelineCache
 {
 public:
+	using IniTextureSlots = std::bitset<DX12CustomShaderPipelineAssembler::kTableRegisterCount>;
+
+	struct Pipeline {
+		ID3D12PipelineState *state = nullptr;
+		IniTextureSlots floatTextures1D;
+	};
+
 	struct PipelineKey
 	{
 		std::wstring section;
@@ -341,19 +349,19 @@ public:
 	}
 
 	// Cache-owned pipeline for an element draw; compiles the stage files on
-	// first use. Returns nullptr when the element is unusable (missing
+	// first use. An empty state indicates an unusable element (missing
 	// stages, compile failure, unsupported state) - the caller logs.
-	static ID3D12PipelineState *EnsurePipeline(
+	static Pipeline EnsurePipeline(
 		ID3D12Device *device,
 		const DX12CustomShaderElementSpec &spec,
 		DXGI_FORMAT rtvFormat)
 	{
 		if (!device)
-			return nullptr;
+			return {};
 		std::lock_guard<std::mutex> lock(Mutex());
 		DeviceSet *set = DeviceSetLocked(device);
 		if (!set)
-			return nullptr;
+			return {};
 
 		PipelineKey key{ spec.section, rtvFormat };
 		auto existing = set->pipelines.find(key);
@@ -364,7 +372,7 @@ public:
 		if (!rootSignature) {
 			rootSignature = EnsureRootSignatureLocked(device);
 			if (!rootSignature)
-				return nullptr;
+				return {};
 		}
 
 		// Stage files must both compile (partial-stage elements cannot form
@@ -383,7 +391,7 @@ public:
 				ps = DX12CustomShaderCompile::CompileStage(psPath, 4, &errorText);
 		}
 		if (!vs || !ps)
-			return nullptr;
+			return {};
 
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
 		DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc(
@@ -396,9 +404,12 @@ public:
 		const HRESULT hr = device->CreateGraphicsPipelineState(
 			&desc, IID_PPV_ARGS(&pipeline));
 		if (FAILED(hr) || !pipeline)
-			return nullptr;
-		set->pipelines.emplace(key, pipeline);
-		return pipeline;
+			return {};
+		Pipeline entry{pipeline};
+		CollectFloatTextures1D(vs, spec.iniParamsRegister, entry.floatTextures1D);
+		CollectFloatTextures1D(ps, spec.iniParamsRegister, entry.floatTextures1D);
+		set->pipelines.emplace(std::move(key), entry);
+		return entry;
 	}
 
 	static std::vector<Microsoft::WRL::ComPtr<ID3D12PipelineState>> TakePipelines(ID3D12Device *device)
@@ -410,7 +421,7 @@ public:
 			auto &pipelines = it->second->pipelines;
 			retired.reserve(pipelines.size());
 			for (const auto &entry : pipelines)
-				retired.emplace_back().Attach(entry.second);
+				retired.emplace_back().Attach(entry.second.state);
 			pipelines.clear();
 		}
 		return retired;
@@ -427,18 +438,42 @@ public:
 	}
 
 private:
+	// Unbound Texture1D<float> declarations need a correctly dimensioned null SRV.
+	// Keep the reflected register layout with the same VS/PS bytecode as the PSO.
+	static void CollectFloatTextures1D(const DX12CustomShaderBytecode &shader, int configured, IniTextureSlots &slots)
+	{
+		Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
+		D3D12_SHADER_DESC desc{};
+		if (FAILED(DX12CustomShaderCompile::Reflect(shader.data, shader.size, &reflection)) || FAILED(reflection->GetDesc(&desc))) {
+			// Stripped stages may omit reflection. Preserve their configured binding.
+			if (configured >= 0 && static_cast<size_t>(configured) < slots.size())
+				slots.set(configured);
+			return;
+		}
+		for (UINT i = 0; i < desc.BoundResources; ++i) {
+			D3D12_SHADER_INPUT_BIND_DESC binding{};
+			if (FAILED(reflection->GetResourceBindingDesc(i, &binding)) || binding.Space ||
+				binding.Type != D3D_SIT_TEXTURE || binding.Dimension != D3D_SRV_DIMENSION_TEXTURE1D ||
+				binding.ReturnType != D3D_RETURN_TYPE_FLOAT || binding.BindPoint >= slots.size())
+				continue;
+			const UINT count = (std::min)(binding.BindCount, static_cast<UINT>(slots.size()) - binding.BindPoint);
+			for (UINT item = 0; item < count; ++item)
+				slots.set(binding.BindPoint + item);
+		}
+	}
+
 	class DeviceSet
 	{
 	public:
 		ID3D12RootSignature *rootSignature = nullptr;
-		std::unordered_map<PipelineKey, ID3D12PipelineState *, PipelineKeyHash> pipelines;
+		std::unordered_map<PipelineKey, Pipeline, PipelineKeyHash> pipelines;
 
 		~DeviceSet()
 		{
 			if (rootSignature)
 				rootSignature->Release();
 			for (auto &pipeline : pipelines)
-				pipeline.second->Release();
+				pipeline.second.state->Release();
 		}
 	};
 
@@ -500,9 +535,8 @@ private:
 
 // Shader-visible descriptor tables for custom element draws: slot i maps to
 // shader register ti of the shared root signature's table parameter
-// (DX12CustomShaderPipelineAssembler::kTableRegisterCount slots). Slot 120
-// always carries the ini params texture SRV; the executor overrides the
-// element's texture slots before the draw.
+// (DX12CustomShaderPipelineAssembler::kTableRegisterCount slots). The executor
+// fills the configured IniParams slot and the element's named texture bindings.
 //
 // The table is assembled with CPU-side descriptor copies. Two reuse hazards
 // shape the layout:
@@ -581,7 +615,7 @@ public:
 		// copy reads while the GPU uses the sibling slots).
 		D3D12_DESCRIPTOR_HEAP_DESC defaultHeapDesc = {};
 		defaultHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-		defaultHeapDesc.NumDescriptors = 1;
+		defaultHeapDesc.NumDescriptors = 2;
 		HRESULT hr = mDevice->CreateDescriptorHeap(
 			&defaultHeapDesc, IID_PPV_ARGS(&mDefaultHeap));
 		if (FAILED(hr) || !mDefaultHeap)
@@ -618,6 +652,14 @@ public:
 		srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 		srvDesc.Texture2D.MipLevels = 1;
 		mDevice->CreateShaderResourceView(mDefaultTexture, &srvDesc, mDefaultSrv);
+		auto null1D = mDefaultSrv;
+		null1D.ptr += mDevice->GetDescriptorHandleIncrementSize(defaultHeapDesc.Type);
+		D3D12_SHADER_RESOURCE_VIEW_DESC nullDesc{};
+		nullDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		nullDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+		nullDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		nullDesc.Texture1D.MipLevels = 1;
+		mDevice->CreateShaderResourceView(nullptr, &nullDesc, null1D);
 
 		D3D12_DESCRIPTOR_HEAP_DESC desc = {};
 		desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -638,41 +680,22 @@ public:
 		return true;
 	}
 
-	// Pre-fills every table slot of the current element region with the
-	// black 1x1 texture, then places the ini params SRV at its shader
-	// register (t120) so untouched slots are always valid Texture2D
-	// descriptors.
-	void FillDefault(D3D12_CPU_DESCRIPTOR_HANDLE iniParamsSrv)
+	// Prepare the entire table in one descriptor copy. Inactive 1D float
+	// declarations read as zero, while ordinary UI texture slots use the black 2D view.
+	void FillDefault(const DX12CustomShaderPipelineCache::IniTextureSlots &floatTextures1D, int configured,
+		D3D12_CPU_DESCRIPTOR_HANDLE iniParamsSrv)
 	{
-		if (!EnsureHeap() || !mDefaultSrv.ptr || !iniParamsSrv.ptr)
+		if (!EnsureHeap() || !mDefaultSrv.ptr)
 			return;
 		const D3D12_CPU_DESCRIPTOR_HANDLE cpuStart = RegionCpuStart();
-		// One batched copy, not one device call per slot. This 128-slot region
-		// fill used to issue 128 CopyDescriptorsSimple calls per element per
-		// frame, and each of those also entered the device wrapper's descriptor
-		// record. ID3D12Device::CopyDescriptors takes ranges, so both sides are
-		// expressed as kTableRegisterCount single-descriptor ranges over the same
-		// black 1x1 texture - the API requires equal source and destination
-		// descriptor counts, so both sides carry kSlots ranges of size 1.
 		constexpr UINT kSlots = DX12CustomShaderPipelineAssembler::kTableRegisterCount;
-		D3D12_CPU_DESCRIPTOR_HANDLE destStarts[kSlots];
-		D3D12_CPU_DESCRIPTOR_HANDLE srcStarts[kSlots];
-		UINT rangeSizes[kSlots];
-		for (UINT slot = 0; slot < kSlots; ++slot) {
-			destStarts[slot] = cpuStart;
-			destStarts[slot].ptr += static_cast<UINT64>(slot) * mIncrement;
-			srcStarts[slot] = mDefaultSrv;
-			rangeSizes[slot] = 1;
-		}
-		mDevice->CopyDescriptors(
-			kSlots, destStarts, rangeSizes,
-			kSlots, srcStarts, rangeSizes,
-			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-		D3D12_CPU_DESCRIPTOR_HANDLE paramsSlot = cpuStart;
-		paramsSlot.ptr += static_cast<UINT64>(
-			Bunny::DX12CustomShaderRegisters::kIniParamsShaderRegister) *
-			mIncrement;
-		mDevice->CopyDescriptorsSimple(1, paramsSlot, iniParamsSrv,
+		D3D12_CPU_DESCRIPTOR_HANDLE sources[kSlots];
+		const D3D12_CPU_DESCRIPTOR_HANDLE null1D{mDefaultSrv.ptr + mIncrement};
+		for (UINT slot = 0; slot < kSlots; ++slot)
+			sources[slot] = floatTextures1D.test(slot) ? null1D : mDefaultSrv;
+		if (iniParamsSrv.ptr && configured >= 0 && static_cast<UINT>(configured) < kSlots)
+			sources[configured] = iniParamsSrv;
+		mDevice->CopyDescriptors(1, &cpuStart, &kSlots, kSlots, sources, nullptr,
 			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	}
 

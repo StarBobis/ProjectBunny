@@ -1725,7 +1725,7 @@ bool DX12ModRuntimeLoad(
 	// Reflection and PSO creation share owned bytecode for this configuration.
 	Bunny::DX12CustomShaderCompile::ClearCache();
 	bool presentHasElementPresets = false;
-	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements, frameLimits, presentHasElementPresets);
+	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements, frameLimits, iniParamsRegister, presentHasElementPresets);
 #if DX12_TIMING_BUILD
 	// TIMING-build trace: dump every registered hotkey binding so the log
 	// proves whether a binding was parsed and armed (key, modifiers, type,
