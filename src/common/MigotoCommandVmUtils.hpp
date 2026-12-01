@@ -508,6 +508,16 @@ public:
 			return ParsePrimaryValue();
 		}
 
+		static std::optional<migoto::ResourceExtent> ResourceExtentForMember(std::wstring_view member)
+		{
+			using Extent = migoto::ResourceExtent;
+			if (member == L"width") return Extent::Width;
+			if (member == L"height") return Extent::Height;
+			if (member == L"array") return Extent::ArraySize;
+			if (member == L"mips") return Extent::MipLevels;
+			return {};
+		}
+
 		float ParsePrimaryValue()
 		{
 			SkipSpaces();
@@ -534,7 +544,8 @@ public:
 						if (member == L"size")
 							return mode == Mode::Validate || !context.resourceSize ? 0.f :
 								static_cast<float>(context.resourceSize(context.resourceContext, name, context.iniNamespace));
-						if ((member != L"width" && member != L"height") ||
+						const auto extent = ResourceExtentForMember(member);
+						if (!extent ||
 							(!MigotoIniCommandListUtils::StartsWithI(name, L"Resource") && _wcsicmp(name.c_str(), L"null"))) {
 							ok = false;
 							return 0.f;
@@ -551,8 +562,7 @@ public:
 						if (!_wcsicmp(name.c_str(), L"null"))
 							return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 						if (ok && context.resourceExtent) {
-							const auto value = context.resourceExtent(context.resourceContext, name, context.iniNamespace,
-								member == L"width" ? migoto::ResourceExtent::Width : migoto::ResourceExtent::Height);
+							const auto value = context.resourceExtent(context.resourceContext, name, context.iniNamespace, *extent);
 							if (value)
 								return *value;
 						}

@@ -2249,6 +2249,7 @@ public:
 	// UINT32_MAX is the DX11 -1 fallback to the physical texture extent.
 	uint32_t textureWidth = UINT32_MAX;
 	uint32_t textureHeight = UINT32_MAX;
+	uint32_t textureMipLevels = UINT32_MAX;
 	bool hasStride = false;
 	bool hasArraySize = false;
 	bool hasByteWidth = false;
@@ -2358,8 +2359,8 @@ inline void MigotoResourceParser::ParseSections(const IniDocument &ini, Resource
 			} else if (key == L"array" || key == L"array_size") {
 				uint32_t value = 0;
 				if (MigotoResourceParserText::ParseUInt(entry.value, &value)) {
-					config.arraySize = value;
-					config.hasArraySize = true;
+					config.hasArraySize = value != UINT32_MAX;
+					config.arraySize = config.hasArraySize ? value : 0;
 				}
 			} else if (key == L"byte_width" || key == L"width") {
 				uint32_t value = 0;
@@ -2371,6 +2372,8 @@ inline void MigotoResourceParser::ParseSections(const IniDocument &ini, Resource
 				}
 			} else if (key == L"height") {
 				MigotoResourceParserText::ParseUInt(entry.value, &config.textureHeight);
+			} else if (key == L"mips") {
+				MigotoResourceParserText::ParseUInt(entry.value, &config.textureMipLevels);
 			}
 		}
 

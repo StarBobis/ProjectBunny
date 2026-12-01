@@ -1170,9 +1170,22 @@ bool DX12NamedExtentResourceDeclared(const std::wstring &name, std::wstring_view
 	return config && FindExtentDeclaration(*config, name, iniNamespace) != config->resourceExtents.end();
 }
 
-// The getter describes the named resource, even if its selected SRV exposes just one mip.
+// Use the whole allocation even when its SRV exposes fewer array slices or mips.
+static float ReadTextureExtent(const D3D12_RESOURCE_DESC &desc, migoto::ResourceExtent extent)
+{
+	switch (extent) {
+	case migoto::ResourceExtent::Width: return static_cast<float>(desc.Width);
+	case migoto::ResourceExtent::Height: return static_cast<float>(desc.Height);
+	case migoto::ResourceExtent::ArraySize:
+		return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+			? ResourcePropertyResult::NOT_A_TEXTURE : static_cast<float>(desc.DepthOrArraySize);
+	case migoto::ResourceExtent::MipLevels: return static_cast<float>(desc.MipLevels);
+	}
+	return ResourcePropertyResult::UNKNOWN;
+}
+
 std::optional<float> DX12ReadNamedResourceExtent(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceExtent axis)
+	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceExtent extent)
 {
 	const auto config = CommandExecutionRuntimeSnapshotTlsRef();
 	if (!config)
@@ -1180,8 +1193,7 @@ std::optional<float> DX12ReadNamedResourceExtent(ID3D12Device *device, ID3D12Gra
 	const auto entry = FindExtentDeclaration(*config, name, iniNamespace);
 	if (entry == config->resourceExtents.end())
 		return {}; // DX11 rejects a resource section that was never declared.
-	const bool height = axis == migoto::ResourceExtent::Height;
-	const uint32_t declared = height ? entry->second.height : entry->second.width;
+	const uint32_t declared = entry->second.DeclaredExtent(extent);
 	if (declared != UINT32_MAX)
 		return static_cast<float>(static_cast<int32_t>(declared));
 
@@ -1205,17 +1217,13 @@ std::optional<float> DX12ReadNamedResourceExtent(ID3D12Device *device, ID3D12Gra
 		if (session->writtenBuffers.contains(key))
 			return ResourcePropertyResult::NOT_A_TEXTURE;
 		const auto texture = session->writtenTextures.find(key);
-		if (texture != session->writtenTextures.end()) {
-			const auto desc = texture->second->resource->GetDesc();
-			return height ? static_cast<float>(desc.Height) : static_cast<float>(desc.Width);
-		}
+		if (texture != session->writtenTextures.end())
+			return ReadTextureExtent(texture->second->resource->GetDesc(), extent);
 	}
 	std::shared_ptr<const DX12TextureView> view;
 	const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(device, nullptr, nullptr, resource, view);
-	if (result == DX12NamedTextureResult::Resolved && view) {
-		const auto desc = view->resource->GetDesc();
-		return height ? static_cast<float>(desc.Height) : static_cast<float>(desc.Width);
-	}
+	if (result == DX12NamedTextureResult::Resolved && view)
+		return ReadTextureExtent(view->resource->GetDesc(), extent);
 	return result == DX12NamedTextureResult::OtherResource && EnsureLoadedResourceForCommandList(device, resource)
 		? ResourcePropertyResult::NOT_A_TEXTURE : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 }
