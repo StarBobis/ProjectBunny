@@ -37,8 +37,8 @@ run = CommandListApply
 | `dispatch = x, y, z` | 在普通计算覆盖里按三个表达式的组数派发 |
 | `draw = from_caller` | 在计算覆盖里按游戏调用的原始组数重放当前 CS |
 | `dispatchindirect = ResourceArgs, 字节偏移` | 独立 CustomShader 从命名缓冲的连续三个整数读取 X、Y、Z 组数 |
-| `drawinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 从只读缓冲读取 16 字节的实例绘制参数 |
-| `drawindexedinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 从只读缓冲读取 20 字节的实例绘制参数，使用当前 `ib` |
+| `drawinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次调用内独立 CS 写出的 16 字节参数。见[GPU 写入的绘制参数](./custom-shaders.md#gpu-写入的绘制参数) |
+| `drawindexedinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次独立 CS 写出的 20 字节参数，按绘制时的索引视图检查范围。 |
 | `handling = abort` | 结束当前按键回调、`[Constants]`、`[Present]` 或普通计算覆盖当前阶段的命令列表调用链 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |
@@ -146,7 +146,7 @@ post $value = 3
 
 不要将 DX11 任意 `post <资源命令>` 或自定义资源复制语义整体迁移。需要恢复时先确认该类型命令的执行路径。
 
-## 从命名缓冲区读取标量
+## 从缓冲区读取标量
 
 绘制和派发命令列表可以用 `store` 从已加载的命名缓冲区读取一个 32 位浮点数。目标是已声明的全局或局部标量，下一条命令就能使用它。资源可以通过 `ref` 别名指定。
 
@@ -168,6 +168,17 @@ endif
 
 本路径读取当前驻留的上传缓冲区。F10 重新加载资源后，后续命令读取新内容。对于已创建 GPU 可写副本、录制范围资源或 GPU 拷贝快照，`store` 保留变量原值。
 
+游戏绑定的上传缓冲区可以通过 `vs-cbN`、`hs-cbN`、`ds-cbN`、`gs-cbN`、`ps-cbN` 和 `cs-cbN` 读取。槽位 N 为 0 至 13，使用寄存器空间 0。根 CBV 和描述符表 CBV 都遵循根签名的阶段可见性。根签名禁止某阶段访问时，该阶段的读取会保留标量原值。同一绘制在顶点和像素阶段分别绑定 b0 时，下列命令各自读取对应缓冲区的第一个 float。
+
+```ini
+local $first = 0
+local $pixel = 0
+store = $first, vs-cb0, 0
+store = $pixel, ps-cb0, 0
+```
+
+下标始终从底层缓冲区字节 0 开始，即使绑定窗口从字节 256 开始，或所读位置超出窗口。命令读取录制当时 CPU 可访问的上传内存。空槽、已释放资源、默认堆、可别名的 placed resource 和内联根常量会保留标量原值。F10 后需要重新绑定，描述符必须在启用此功能后创建或重写。执行间接命令或 bundle 后也需重新绑定。
+
 ## 清除可写缓冲区
 
 在绘制或计算命令列表中，`clear` 可以清除整个命名的 `RWStructuredBuffer`，或使用 1、2、4 个 32 位分量的 `RWBuffer`（`FLOAT`、`UINT`、`SINT`）。支持 `compute_scope=recording` 和解析到这些缓冲区的资源别名。后续派发可以立即读取结果。若用 `clear` 写入 `dispatchindirect` 的参数缓冲区，每条间接派发都会读到上一次清除所写的线程组数。
@@ -182,7 +193,7 @@ clear = ResourceCounters 0xffffffff
 
 ## 不可套用的命令
 
-当前没有 DX11 通用的 `dump`、`analyse_options`、命令列表 `ref` 回调、池重置等功能。导出使用内置 F8/F9。
+F8 录制期间可用 `analyse_options` 控制当前绘制、派发及后续调用导出的资源，见[帧分析](./frame-analysis#按调用选择导出资源)。通用 `dump`、命令列表 `ref` 回调和池重置仍待实现。
 
 
 ## 用 Preset 按帧覆盖变量

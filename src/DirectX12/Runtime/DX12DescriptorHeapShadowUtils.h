@@ -3,6 +3,7 @@
 #pragma once
 
 #include "../DX12Tracking.h"
+#include "Core/CommandState/DX12StoreCbv.h"
 #include "../Config/DX12Config.h"
 #include "DX12SubmitWakeTrace.h"
 #include "MigotoCommandVmUtils.hpp"
@@ -668,10 +669,12 @@ public:
 		if (!desc || !destDescriptor.ptr)
 			return false;
 
+		const UINT64 identity = DX12StoreCbv::enabled.load(std::memory_order_relaxed) ?
+			DX12StoreCbv::UploadIdentity(desc->BufferLocation, desc->SizeInBytes) : 0;
 		UINT64 valueId;
 		{
 			DescriptorPart<Detail> part(sample, CpuStage::CbvHash);
-			valueId = DX12DescriptorValueHashUtils::HashConstantBufferView(*desc);
+			valueId = DX12DescriptorValueHashUtils::HashConstantBufferView(*desc, identity);
 		}
 		// Unchanged early-out without materializing the 264-byte record: the
 		// game re-creates identical CBVs into ring slots thousands of times
@@ -691,6 +694,7 @@ public:
 		record.valueId = valueId;
 		record.cpuHandle = destDescriptor.ptr;
 		record.cbv = *desc;
+		record.viewResourceGeneration = identity;
 		record.hasDesc = true;
 		record.gpuVirtualAddress = desc->BufferLocation;
 		record.viewSize = desc->SizeInBytes;

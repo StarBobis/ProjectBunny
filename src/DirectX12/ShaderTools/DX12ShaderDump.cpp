@@ -173,6 +173,47 @@ static bool GetDumpDirectory(wchar_t *path, size_t pathCount)
 	return DX12FrameAnalysis::GetPath(path, pathCount);
 }
 
+template<class Write>
+static bool PublishNewDumpFile(const std::wstring &name, const wchar_t *mode, const Write &write, bool &skipped)
+{
+	migoto::StagedFile staged;
+	FILE *file = nullptr;
+	if (staged.Open(&file, name, _wfopen_s, mode))
+		return false;
+	const bool complete = write(file) && !ferror(file);
+	if (fclose(file) || !complete)
+		return false;
+	const auto error = staged.PublishNew(name);
+	skipped = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS;
+	return error == ERROR_SUCCESS || skipped;
+}
+
+bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
+	unsigned formats, const void *data, UINT64 bytes, UINT stride)
+{
+	wchar_t prefix[40];
+	swprintf_s(prefix, L"cmd-%06llu-", number);
+	std::wstring base = std::wstring(directory) + L"\\" + prefix;
+	// Leave room for the temporary suffix used by StagedFile. Retain the
+	// occurrence number even when the authored section/target exceeds MAX_PATH.
+	base += base.size() + label.size() + 40 < MAX_PATH ? label : L"...";
+	DumpTask task;
+	task.sourceKind = DumpTaskSource::Resource;
+	task.copyBytes = bytes;
+	task.binding.descriptor.structureByteStride = stride;
+	const auto write = [&](bool asText) {
+		const auto name = base + (asText ? L".txt" : L".buf");
+		bool skipped = false;
+		return PublishNewDumpFile(name, asText ? L"wx" : L"wbx", [&](FILE *file) {
+			return asText ? DX12ResourceDumpBufferTextUtils::WriteBufferTextFile(file, task, data) :
+				DX12ResourceDumpFileWriter::WriteBufferFileData(file, task, data);
+		}, skipped) && !skipped;
+	};
+	const bool binaryOk = !(formats & DX12AnalysisOptions::Binary) || write(false);
+	const bool textOk = !(formats & DX12AnalysisOptions::Text) || write(true);
+	return binaryOk && textOk;
+}
+
 static void RecordShaderLocked(
 	const D3D12_SHADER_BYTECODE &bytecode, const char *stage,
 	UINT64 psoIndex, PsoRecord &pso, DX12PsoShaderInfo &info,
@@ -241,16 +282,9 @@ static std::filesystem::path ShaderDumpPath(const wchar_t *dir, const ShaderReco
 // Publish the completed dump only if F10 or the user has not installed a fix.
 static bool WriteNewDumpFile(const std::filesystem::path &path, const void *data, size_t size, bool &skipped)
 {
-	migoto::StagedFile staged;
-	FILE *file = nullptr;
-	if (staged.Open(&file, path.native(), _wfopen_s, L"wbx"))
-		return false;
-	const bool written = fwrite(data, 1, size, file) == size;
-	if (fclose(file) || !written)
-		return false;
-	const auto error = staged.PublishNew(path.native());
-	skipped = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS;
-	return error == ERROR_SUCCESS || skipped;
+	return PublishNewDumpFile(path.native(), L"wbx", [&](FILE *file) {
+		return fwrite(data, 1, size, file) == size;
+	}, skipped);
 }
 
 static bool HaveDumpFile(const std::filesystem::path &path)
@@ -297,11 +331,13 @@ static bool EnsureD3DDisassemble()
 	return true;
 }
 
-static DxcCreateInstanceProc DxilDisassemblerFactory()
+DxcCreateInstanceProc DX12DxilToolFactory(bool signingValidator)
 {
 	static std::mutex mutex;
 	static HMODULE module = nullptr;
 	static DxcCreateInstanceProc create = nullptr;
+	static HMODULE signer = nullptr;
+	static DxcCreateInstanceProc sign = nullptr;
 	const std::lock_guard lock(mutex);
 	if (!module) {
 		const wchar_t *sdkPath =
@@ -317,7 +353,17 @@ static DxcCreateInstanceProc DxilDisassemblerFactory()
 	}
 	if (module && !create)
 		create = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(module, "DxcCreateInstance"));
-	return create;
+	if (!signingValidator || !create)
+		return create;
+	// A game's DLL search path can contain a different DXC pair. Sign with
+	// the dxil.dll beside the renderer/assembler that produced the module.
+	if (!signer) {
+		const auto paired = migoto::ResolveShaderDirectory(module, L"dxil.dll");
+		signer = LoadLibraryW(paired.c_str());
+	}
+	if (signer && !sign)
+		sign = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(signer, "DxcCreateInstance"));
+	return sign;
 }
 
 static IDxcCompiler3 *DxilDisassembler()
@@ -326,7 +372,7 @@ static IDxcCompiler3 *DxilDisassembler()
 	// PSO recording threads can disassemble independently using the same DLL.
 	static thread_local Microsoft::WRL::ComPtr<IDxcCompiler3> compiler;
 	if (!compiler) {
-		const auto create = DxilDisassemblerFactory();
+		const auto create = DX12DxilToolFactory();
 		if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))))
 			return nullptr;
 	}

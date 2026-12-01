@@ -2,6 +2,7 @@
 # DirectX12 - d3d12.dll proxy and minimal DXGI/Present hook
 # ============================================================
 add_library(DirectX12 SHARED
+    Runtime/DX12AnalysisOptions.cpp
     # Layered module headers (later layers include earlier ones)
     DX12Core.h
     DX12Hooks.h
@@ -18,6 +19,8 @@ add_library(DirectX12 SHARED
     Tracking/DX12CommandListHookState.h
     Tracking/DX12CommandQueueExecution.h
     Tracking/DX12DescriptorArena.h
+    Tracking/DX12SubmittedTextureLayouts.h
+    Tracking/DX12SubmittedTextureLayouts.cpp
     Tracking/DX12FrameAnalysisTracking.h
     Tracking/DX12DescriptorHeapShard.h
     Tracking/DX12DescriptorRecords.h
@@ -155,6 +158,7 @@ add_library(DirectX12 SHARED
 
     # Shader dump & hunt
     ShaderTools/DX12ShaderDump.cpp
+    ShaderTools/DX12DxilAssembly.cpp
     ShaderTools/DX12ShaderModelParse.h
     ShaderTools/DX12ShaderHunt.cpp
     ShaderTools/DX12NativeOverlay.cpp
@@ -227,6 +231,7 @@ target_link_libraries(DirectX12 PRIVATE
     crc32c
     dxgi.lib
     d3dcompiler.lib
+    bcrypt.lib
     windowscodecs.lib
     ole32.lib
     XINPUT9_1_0.lib
@@ -300,15 +305,33 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     target_compile_features(dx12_mcp_live PRIVATE cxx_std_20)
     target_link_libraries(dx12_mcp_live PRIVATE dxgi.lib d3dcompiler.lib user32.lib)
     set_target_msvc_options(dx12_mcp_live)
-    if(DX12_RELEASE_TIMING)
-        find_package(Python3 QUIET COMPONENTS Interpreter)
-        if(Python3_Interpreter_FOUND)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME dx12_analysis_options_capture
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py" --analysis-options-only
+            --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live>)
+        set_tests_properties(dx12_analysis_options_capture PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
+        if(DX12_RELEASE_TIMING)
             add_test(NAME dx12_mcp_live
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py"
                 --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live>)
             set_tests_properties(dx12_mcp_live PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+            add_test(NAME dx12_enhanced_frame_rtv
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py"
+                --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live> --enhanced-frame-rtv-only)
+            set_tests_properties(dx12_enhanced_frame_rtv PROPERTIES RUN_SERIAL TRUE TIMEOUT 60 SKIP_RETURN_CODE 77)
         endif()
     endif()
+
+    add_executable(dx12_submitted_texture_layouts tests/submitted_texture_layouts.cpp Tracking/DX12SubmittedTextureLayouts.cpp)
+    target_compile_features(dx12_submitted_texture_layouts PRIVATE cxx_std_20)
+    target_compile_definitions(dx12_submitted_texture_layouts PRIVATE PROJECTBUNNY_DX12_AUDIT)
+    target_link_libraries(dx12_submitted_texture_layouts PRIVATE dxgi.lib d3d12.lib)
+    set_target_msvc_options(dx12_submitted_texture_layouts)
+    set_target_properties(dx12_submitted_texture_layouts PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit")
+    add_test(NAME dx12_submitted_texture_layouts COMMAND dx12_submitted_texture_layouts)
+    add_test(NAME dx12_preexisting_texture_queue COMMAND dx12_submitted_texture_layouts --preexisting-queue)
+    set_tests_properties(dx12_submitted_texture_layouts dx12_preexisting_texture_queue PROPERTIES TIMEOUT 60)
 
     add_executable(dx12_shader_model_audit tests/shader_model_bounds_audit.cpp)
     target_include_directories(dx12_shader_model_audit PRIVATE
@@ -351,11 +374,14 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_random_expression COMMAND dx12_runtime_audit --random-expression)
     add_test(NAME dx12_gpu_timeline_reload COMMAND dx12_runtime_audit --gpu-timeline-reload)
     add_test(NAME dx12_present_command_lists COMMAND dx12_runtime_audit --present-command-lists)
+    add_test(NAME dx12_gpu_draw_arguments COMMAND dx12_runtime_audit --gpu-draw-arguments)
+    add_test(NAME dx12_gpu_indexed_draw_arguments COMMAND dx12_runtime_audit --gpu-indexed-draw-arguments)
     add_test(NAME dx12_early_configuration COMMAND dx12_runtime_audit --early-config)
     add_test(NAME dx12_declared_mod_buffer_arrays COMMAND dx12_runtime_audit --declared-mod-buffer-arrays)
     add_test(NAME dx12_named_compute_buffer_views COMMAND dx12_runtime_audit --named-compute-buffer-views)
     add_test(NAME dx12_custom_compute_commands COMMAND dx12_runtime_audit --custom-compute-commands)
     add_test(NAME dx12_texture_dimensions COMMAND dx12_runtime_audit --texture-dimensions)
+    add_test(NAME dx12_bound_srv_formats COMMAND dx12_runtime_audit --bound-srv-formats)
     add_test(NAME dx12_ordered_graphics_srv COMMAND dx12_runtime_audit --ordered-graphics-srv)
     add_test(NAME dx12_graphics_stream COMMAND dx12_runtime_audit --graphics-stream)
     add_test(NAME dx12_library_graphics_stream COMMAND dx12_runtime_audit --library-graphics-stream)
@@ -366,12 +392,14 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_hunting_focus COMMAND dx12_runtime_audit --hunting-ia-navigation)
     add_test(NAME dx12_shader_regex_runtime COMMAND dx12_runtime_audit --shader-regex-runtime)
     add_test(NAME dx12_dxil_shader_regex COMMAND dx12_runtime_audit --dxil-shader-regex)
+    add_test(NAME dx12_dxil_patch_cache COMMAND ${CMAKE_COMMAND}
+        "-DAUDIT=$<TARGET_FILE:dx12_runtime_audit>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/dxil_patch_cache.cmake")
     add_test(NAME dx12_native_palette_uploads COMMAND dx12_runtime_audit --native-palette-uploads)
     add_test(NAME dx12_pipeline_lifetime COMMAND dx12_runtime_audit --pipeline-lifetime)
     add_test(NAME dx12_cached_compute_pipeline COMMAND dx12_runtime_audit --cached-compute-pipeline)
     add_test(NAME dx12_async_barrier_collect COMMAND dx12_runtime_audit --async-barrier-collect)
-    set_tests_properties(dx12_runtime_audit dx12_game_graphics_shaders dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_early_configuration dx12_declared_mod_buffer_arrays
-        dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_physical_descriptor_shadow
+    set_tests_properties(dx12_runtime_audit dx12_game_graphics_shaders dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_gpu_indexed_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays
+        dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_bound_srv_formats dx12_physical_descriptor_shadow
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
         dx12_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
         dx12_sparse_draw_scene dx12_graphics_stream dx12_library_graphics_stream dx12_pipeline_lifetime PROPERTIES TIMEOUT 60)

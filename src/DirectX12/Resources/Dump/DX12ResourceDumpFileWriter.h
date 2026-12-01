@@ -4,6 +4,7 @@
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
 #include <d3d11.h>
+#include "../../Core/CommandState/DX12AnalysisBufferFormats.h"
 
 class DX12ResourceDumpFileWriter
 {
@@ -188,24 +189,6 @@ static bool WriteBufferFileData(FILE *file, const DumpTask &task, const void *ma
 	return ferror(file) == 0;
 }
 
-static void BuildTextFileName(const std::wstring &fileName, wchar_t *textName, size_t textNameCount)
-{
-	if (!textName || textNameCount == 0)
-		return;
-	textName[0] = L'\0';
-	if (fileName.empty())
-		return;
-	const wchar_t *dot = wcsrchr(fileName.c_str(), L'.');
-	if (dot) {
-		const size_t prefixLength = static_cast<size_t>(dot - fileName.c_str());
-		wcsncpy_s(textName, textNameCount, fileName.c_str(), prefixLength);
-	} else {
-		wcsncpy_s(textName, textNameCount, fileName.c_str(), _TRUNCATE);
-	}
-	wcscat_s(textName, textNameCount, L".txt");
-}
-
-
 static bool WriteBufferTextFile(const wchar_t *path, const DumpTask &task, const void *mappedData)
 {
 	if (!path || !mappedData || task.isTexture)
@@ -290,16 +273,6 @@ static bool UpdateTextureContentHashFromMappedData(DumpTask *task, const void *m
 	return true;
 }
 
-static void BuildDedupedRelativePath(const wchar_t *dedupeFileName, wchar_t *path, size_t pathCount)
-{
-	if (!path || pathCount == 0)
-		return;
-	path[0] = L'\0';
-	if (!dedupeFileName || !dedupeFileName[0])
-		return;
-	swprintf_s(path, pathCount, L"deduped\\%s", dedupeFileName);
-}
-
 static uint32_t HuntHashForTask(const DumpTask &task)
 {
 	if (!task.isTexture)
@@ -319,64 +292,99 @@ static uint32_t HuntHashForTask(const DumpTask &task)
 	return DX12ResourceDumpNaming::DescriptorHuntHash(task.binding, task.copyBytes);
 }
 
-static bool WriteDedupedResourceFile(
-	const wchar_t *dedupeDir, const wchar_t *resourceDir,
-	DumpTask *task, const void *mappedData,
-	std::wstring *dedupePathOut = nullptr)
+// The raw bytes are shared. Text interpretation also depends on the bound view
+// and (for IA) the draw range and immutable PSO input layout.
+static std::wstring TextView(const DumpTask &task)
 {
-	if (!dedupeDir || !resourceDir || !task || !mappedData)
-		return false;
-
-	UpdateTextureContentHashFromMappedData(task, mappedData);
-	const uint32_t fileHash = HashDumpTaskData(*task, mappedData);
-	const uint32_t huntHash = HuntHashForTask(*task);
-	wchar_t dedupeFileName[MAX_PATH];
-	DX12ResourceDumpDedupedNamingUtils::BuildDedupedFileName(
-		*task, huntHash, fileHash, dedupeFileName, ARRAYSIZE(dedupeFileName));
-	wchar_t dedupePath[MAX_PATH];
-	swprintf_s(dedupePath, L"%s\\%s", dedupeDir, dedupeFileName);
-	if (dedupePathOut) {
-		wchar_t relativePath[MAX_PATH];
-		BuildDedupedRelativePath(dedupeFileName, relativePath, ARRAYSIZE(relativePath));
-		*dedupePathOut = relativePath;
-	}
-
-	if (GetFileAttributesW(dedupePath) == INVALID_FILE_ATTRIBUTES) {
-		FILE *file = _wfsopen(dedupePath, L"wb", _SH_DENYNO);
-		if (!file)
-			return false;
-		bool ok = task->isTexture ? WriteTextureDDSFile(file, *task, mappedData) :
-			WriteBufferFileData(file, *task, mappedData);
-		if (ferror(file))
-			ok = false;
-		if (fflush(file) != 0)
-			ok = false;
-		if (fclose(file) != 0)
-			ok = false;
-		if (!ok) {
-			DeleteFileW(dedupePath);
-			return false;
+	wchar_t view[160];
+	if (task.sourceKind == DumpTaskSource::InputAssembler) {
+		const auto &ia = task.iaBuffer;
+		if (ia.role == IaBufferRole::IB) {
+			swprintf_s(view, L"ib-%u-%u-%u-%u", ia.format, ia.topology, ia.drawStartIndex, ia.drawIndexCount);
+		} else {
+			swprintf_s(view, L"vb%u-%llu-%u-%u-%u-%u-%u-%u", ia.slot, ia.inputLayout.psoIndex,
+				ia.stride, ia.topology, ia.drawStartIndex, ia.drawIndexCount, ia.drawStartInstance, ia.drawInstanceCount);
 		}
+	} else {
+		using Text = DX12ResourceDumpBufferTextUtils;
+		swprintf_s(view, L"%c%d-%u", Text::BindingIsConstantBuffer(task) ? L'c' : L'b',
+			Text::GenericBufferIndex(task), Text::GenericBufferStride(task));
 	}
-	if (!task->isTexture) {
-		wchar_t dedupeTextPath[MAX_PATH];
-		BuildTextFileName(dedupePath, dedupeTextPath, ARRAYSIZE(dedupeTextPath));
-		if (GetFileAttributesW(dedupeTextPath) == INVALID_FILE_ATTRIBUTES &&
-				!WriteBufferTextFile(dedupeTextPath, *task, mappedData)) {
-			DeleteFileW(dedupeTextPath);
-			return false;
-		}
-	}
-	return true;
+	return view;
 }
 
-static bool MapAndWriteTask(
-	const wchar_t *dedupeDir, const wchar_t *resourceDir, DumpTask *task,
-	std::wstring *dedupePath)
-{
-	if (!dedupeDir || !resourceDir || !task)
-		return false;
+using TextViews = std::unordered_map<uint32_t, std::wstring>;
 
+static bool WritePrimaryFile(const wchar_t *path, const DumpTask &task, const void *mapped)
+{
+	if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+		return true;
+	FILE *file = _wfsopen(path, L"wb", _SH_DENYNO);
+	if (!file)
+		return false;
+	bool ok = task.isTexture ? WriteTextureDDSFile(file, task, mapped) : WriteBufferFileData(file, task, mapped);
+	if (ferror(file) || fflush(file) != 0)
+		ok = false;
+	if (fclose(file) != 0)
+		ok = false;
+	if (!ok)
+		DeleteFileW(path);
+	return ok;
+}
+
+static void WriteBindingFiles(const std::wstring &directory, const std::wstring &primaryName,
+	uint32_t fileHash, DumpTask &task, const void *mapped, TextViews &textViews, bool &primaryReady)
+{
+	using namespace DX12AnalysisOptions;
+	task.skipNote = nullptr;
+	if (task.isTexture || (task.bufferFormats & Binary)) {
+		if (!primaryReady)
+			primaryReady = WritePrimaryFile((directory + primaryName).c_str(), task, mapped);
+		if (primaryReady)
+			task.primaryFile = primaryName;
+		else
+			task.skipNote = "primary_file_write_failed";
+	}
+	if (!task.isTexture && (task.bufferFormats & Text)) {
+		std::wstring view = TextView(task);
+		auto [first, inserted] = textViews.try_emplace(fileHash, view);
+		std::wstring name = primaryName.substr(0, primaryName.rfind(L'.'));
+		if (!inserted && first->second != view)
+			name += L"-" + view;
+		name += L".txt";
+		const auto path = directory + name;
+		if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
+				!WriteBufferTextFile(path.c_str(), task, mapped)) {
+			DeleteFileW(path.c_str());
+			task.skipNote = "buffer_text_write_failed";
+			return;
+		}
+		task.textFile = name;
+		if (task.primaryFile.empty())
+			task.primaryFile = name;
+	}
+}
+
+static void WriteMappedBindings(const wchar_t *dedupeDir, DumpTask &task,
+	const std::vector<DumpTask *> &aliases, const void *mapped, TextViews &textViews)
+{
+	UpdateTextureContentHashFromMappedData(&task, mapped);
+	const uint32_t fileHash = HashDumpTaskData(task, mapped);
+	wchar_t name[MAX_PATH];
+	DX12ResourceDumpDedupedNamingUtils::BuildDedupedFileName(
+		task, HuntHashForTask(task), fileHash, name, ARRAYSIZE(name));
+	const std::wstring directory = std::wstring(dedupeDir) + L"\\";
+	bool primaryReady = false;
+	WriteBindingFiles(directory, name, fileHash, task, mapped, textViews, primaryReady);
+	for (DumpTask *alias : aliases) {
+		alias->readbackOffset = task.readbackOffset;
+		WriteBindingFiles(directory, name, fileHash, *alias, mapped, textViews, primaryReady);
+	}
+}
+
+static bool MapAndWriteTask(const wchar_t *dedupeDir, DumpTask *task,
+	const std::vector<DumpTask *> &aliases, TextViews &textViews)
+{
 	bool ok = false;
 	__try {
 		void *mapped = nullptr;
@@ -394,11 +402,16 @@ static bool MapAndWriteTask(
 				static_cast<unsigned long long>(task->copyBytes));
 			return false;
 		}
-	const HRESULT hr = mapResource->Map(0, &range, &mapped);
-	if (SUCCEEDED(hr) && mapped) {
-		ok = WriteDedupedResourceFile(dedupeDir, resourceDir, task, mapped, dedupePath);
-		D3D12_RANGE emptyRange = { 0, 0 };
-			mapResource->Unmap(0, &emptyRange);
+		const HRESULT hr = mapResource->Map(0, &range, &mapped);
+		if (SUCCEEDED(hr) && mapped) {
+			__try {
+				WriteMappedBindings(dedupeDir, *task, aliases, mapped, textViews);
+				ok = !task->primaryFile.empty();
+			}
+			__finally {
+				D3D12_RANGE emptyRange = { 0, 0 };
+				mapResource->Unmap(0, &emptyRange);
+			}
 		} else {
 			task->skipNote = "map_failed";
 			DX12FrameAnalysis::LogJsonFunc("ResourceMapWriteSkipped",

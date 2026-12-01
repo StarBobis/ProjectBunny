@@ -61,6 +61,7 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 	case Kind::SignalPreset:
 	case Kind::ControlFlow:
 	case Kind::HandlingAbort:
+	case Kind::AnalyseOptions:
 	case Kind::ResetPerFrameLimit:
 	case Kind::VariableAssignment:
 	case Kind::LocalVariableAssignment:

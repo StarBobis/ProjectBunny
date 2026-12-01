@@ -39,17 +39,19 @@ public:
 };
 
 
-struct DX12NamedResourceExtentConfig {
+struct DX12NamedResourcePropertyConfig {
 	std::wstring name;
 	uint32_t width, height, arraySize, mipLevels;
+	DXGI_FORMAT format;
 
-	uint32_t DeclaredExtent(migoto::ResourceExtent extent) const
+	uint32_t DeclaredProperty(migoto::ResourceProperty property) const
 	{
-		switch (extent) {
-		case migoto::ResourceExtent::Width: return width;
-		case migoto::ResourceExtent::Height: return height;
-		case migoto::ResourceExtent::ArraySize: return arraySize;
-		case migoto::ResourceExtent::MipLevels: return mipLevels;
+		switch (property) {
+		case migoto::ResourceProperty::Width: return width;
+		case migoto::ResourceProperty::Height: return height;
+		case migoto::ResourceProperty::ArraySize: return arraySize;
+		case migoto::ResourceProperty::MipLevels: return mipLevels;
+		case migoto::ResourceProperty::Format: return format == DXGI_FORMAT_UNKNOWN ? UINT32_MAX : static_cast<uint32_t>(format);
 		}
 		return UINT32_MAX;
 	}
@@ -67,7 +69,7 @@ class DX12CommandExecutionRuntimeSnapshot
 public:
 	DX12DrawOverrideGateConfig drawOverrideGate;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
-	std::unordered_map<std::wstring, DX12NamedResourceExtentConfig> resourceExtents;
+	std::unordered_map<std::wstring, DX12NamedResourcePropertyConfig> resourceProperties;
 	bool anyTextureOverridePreRuntimeEffect = false;
 	bool anyTextureOverridePostRuntimeEffect = false;
 	std::unordered_map<std::wstring, bool> commandListRuntimeEffect;

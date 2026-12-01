@@ -1309,20 +1309,20 @@ class DeviceWrapper
 			DX12FrameAnalysis::LogJsonFunc("ID3D12Device4::CreateCommandList1",
 				"\"hr\":\"0x%lx\",\"commandList\":\"%p\"", hr,
 				ppCommandList ? *ppCommandList : nullptr);
-			{
-				DX12_PROF_CREATE_SCOPE(CommandListWrapper, Record);
-				if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
-					ID3D12GraphicsCommandList *baseList = nullptr;
-					if (SUCCEEDED(static_cast<IUnknown*>(*ppCommandList)->QueryInterface(IID_PPV_ARGS(&baseList)))) {
-						DX12CommandListLifecycle::Register(baseList, nullptr);
-						baseList->Release();
-					}
+			if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
+				Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> baseList;
+				{
+					DX12_PROF_CREATE_SCOPE(CommandListWrapper, Record);
+					if (SUCCEEDED(static_cast<IUnknown*>(*ppCommandList)->QueryInterface(IID_PPV_ARGS(&baseList))))
+						DX12CommandListLifecycle::Register(baseList.Get(), nullptr);
 				}
-			}
-			{
-				DX12_PROF_CREATE_SCOPE(CommandListWrapper, Wrap);
-				if (SUCCEEDED(hr) && ppCommandList && *ppCommandList)
+				{
+					DX12_PROF_CREATE_SCOPE(CommandListWrapper, Wrap);
 					DeviceWrapper::TryWrapGraphicsCommandList(riid, ppCommandList);
+				}
+				if (baseList)
+					if (auto *state = DX12CommandListRuntime::GetStatePtrFast(baseList.Get()))
+						state->recordingClosed = true;
 			}
 			device4->Release();
 			return hr;

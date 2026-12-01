@@ -97,7 +97,7 @@ post x87 = $saved_x
 
 ## 读取命名资源的纹理属性
 
-在绘制或计算派发触发的命令列表中，可以用 `Resource名称->width`、`->height`、`->array` 和 `->mips` 读取命名资源的宽、高、数组层数和 mip 总数。下面的命令只为宽度为 2048 且包含多级 mip 的贴图切换采样槽。
+在绘制或计算派发触发的命令列表中，可以用 `Resource名称->width`、`->height`、`->array`、`->mips` 和 `->format` 读取命名资源的宽、高、数组层数、mip 总数和 DXGI 格式。下面的命令只为宽度为 2048 且包含多级 mip 的贴图切换采样槽。
 
 ```ini
 [CommandListCheckAlbedo]
@@ -106,7 +106,7 @@ if ResourceAlbedo->width == 2048 && ResourceAlbedo->mips > 1
 endif
 ```
 
-Resource 段用整数显式填写的 `width`、`height`、`array` 和 `mips` 各自优先，包括 0。字段省略或填 -1 时读取实际资源。即使捕获的视图只包含一个 mip 或数组切片，getter 也会读取完整分配。
+Resource 段的 `width`、`height`、`array` 和 `mips` 接受整数和静态表达式，例如 `width = $base * 2`。加载 INI 和按 F10 重载时，先读取本次 `[Constants]` 的变量声明，按各资源段所在的命名空间求值，随后才执行普通赋值命令。小数向零截断，显式填写的 0 有效。字段省略、结果为 -1 或表达式无效时，getter 读取实际资源。即使捕获的视图只包含一个 mip 或数组切片，getter 也会读取完整分配。
 
 | 实际资源 | `->array` | `->mips` |
 | --- | --- | --- |
@@ -116,7 +116,25 @@ Resource 段用整数显式填写的 `width`、`height`、`array` 和 `mips` 各
 | 缓冲 | -4 | -4 |
 | 已声明的空资源、缺失文件或 `null` | -2 | -2 |
 
+`->format` 返回 DXGI 格式编号，可以直接写 `if ResourceAlbedo->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB`。资源段填写的具体 `format` 优先，即使资源尚未加载也能读取。省略或填写 `UNKNOWN` 时，引用和拷贝沿用所保存的格式。纹理优先读取视图格式，例如在无类型纹理上捕获 sRGB 视图会返回 sRGB 格式。视图没有提供格式时读取纹理自身的格式。
+
+有格式的缓冲返回其 DXGI 格式。已存在的无格式缓冲（如结构化缓冲）返回 -1。缺少实际资源且没有格式声明时返回 -2。
+
 一维纹理的 `->height` 为 1。缓冲的宽、高返回 -4，空资源的宽、高返回 -2。引用未声明的 Resource 段会使整条表达式失效，式中的随机函数也不会取样。名称先在当前 INI 命名空间查找，再查找全局名称。可以写 `Resource\命名空间\名称->array` 指定作用域。
+
+## 读取 PS 和 CS 槽的格式
+
+绘制或派发命令列表可以用 `ps-tN->format` 和 `cs-tN->format` 读取像素着色器和计算着色器的 SRV 格式。`N` 是寄存器空间 0 中的十进制槽号，范围为 0 到 127。
+
+```ini
+if ps-t3->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    ps-t3 = ResourceAlbedoSRGB
+endif
+```
+
+格式取自当前视图。例如，同一张无类型纹理分别绑定 UINT 和 sRGB 视图，两次读取会得到各自的 DXGI 格式编号。命令列表中的重新绑定和清空也会影响后续读取。已绑定的无格式结构化缓冲或根 SRV 返回 -1。空槽、已清空的视图或当前阶段无法访问的槽返回 -2。F10 首次启用或重新启用槽位读取时，正在录制的命令列表会在游戏重新绑定根签名、描述符堆和槽位后提供视图格式。
+
+`ps_srv_format(N)` 读取绘制开始时原始二维纹理的格式，缺失时返回 0。需要判断命令列表内的重新绑定时，使用 `ps-tN->format`。
 
 ## 检查当前绘制是否可能命中纹理覆盖
 

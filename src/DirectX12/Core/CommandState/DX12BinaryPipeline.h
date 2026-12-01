@@ -19,12 +19,22 @@ inline constexpr std::array DX12GraphicsShaderFields{
 	DX12GraphicsShaderField{L"ps", &D3D12_GRAPHICS_PIPELINE_STATE_DESC::PS}
 };
 
+enum class DX12ShaderFixSource : unsigned char { File, DxbcRegex, DxilRegex };
+
 struct DX12FixedShader {
 	UINT64 hash;
 	// An accepted file identical to the game stage needs reload history but no bytecode copy.
 	std::vector<unsigned char> bytes;
-	bool fromRegex = false;
+	DX12ShaderFixSource source = DX12ShaderFixSource::File;
+	bool FromRegex() const { return source != DX12ShaderFixSource::File; }
 };
+
+// Low bits suppress regex commands for explicit files. The next six select
+// matches against successfully replaced SM6 text for the actual driver PSO.
+constexpr unsigned DX12BoundDxilRegexBit(size_t stage)
+{
+	return 1u << (DX12GraphicsShaderFields.size() + 1 + stage);
+}
 
 using DX12FixedShaderStages = std::array<std::shared_ptr<const DX12FixedShader>, DX12GraphicsShaderFields.size() + 1>;
 

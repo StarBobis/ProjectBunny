@@ -23,6 +23,7 @@ namespace migoto { struct UavClearValues; }
 
 struct DX12TextureView;
 class DX12CustomComputeSession;
+namespace DX12IndirectCommand { struct Draw; }
 
 // Keep the requested buffer layout and the resolved name. Texture SRVs also
 // own their selected physical view until their descriptor has been recorded.
@@ -53,6 +54,7 @@ struct DX12RecordingComputeBuffer
 {
 	DX12ComputeBufferSnapshot view;
 	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+	bool unconditionalWrite = false;
 };
 
 struct DX12RecordingComputeTexture;
@@ -113,10 +115,17 @@ bool DX12NamedBufferReferenceExists(ID3D12Device *device, ID3D12GraphicsCommandL
 	const std::wstring &name, const DX12CustomComputeSession *session);
 UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session);
-bool DX12NamedExtentResourceDeclared(const std::wstring &name, std::wstring_view iniNamespace);
-std::optional<float> DX12ReadNamedResourceExtent(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceExtent extent);
+float DX12BoundSrvFormat(ID3D12GraphicsCommandList *list, bool compute, UINT slot);
+float DX12AssignedComputeSrvFormat(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, UINT callerSlot = UINT_MAX);
+
+bool DX12NamedResourceDeclared(const std::wstring &name, std::wstring_view iniNamespace);
+std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceProperty property);
 DX12RecordingComputeBuffer *DX12FindWrittenComputeBuffer(
 	const DX12CustomComputeSession *session, const std::wstring &name);
+std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, DX12CustomComputeSession &session, const std::wstring &source, UINT byteOffset, bool indexed);
+
 class DX12RecordingComputeResources;
 void DX12FinishRecordingComputeResources(ID3D12GraphicsCommandList *list, DX12RecordingComputeResources &recording);

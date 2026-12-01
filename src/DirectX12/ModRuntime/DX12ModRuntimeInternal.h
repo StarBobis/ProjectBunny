@@ -310,6 +310,7 @@ inline volatile LONG gHasTextureOverrides = 0;
 inline volatile LONG gHasShaderDescriptorTextureOverrideTriggers = 0;
 inline volatile LONG gHasCustomCompute = 0;
 inline volatile LONG gHasDispatchResourceBindings = 0;
+inline volatile LONG gBoundSrvFormatStages = 0;
 
 inline volatile LONG gHasDrawSrvTextureReplacementOverrides = 0;
 
@@ -1969,7 +1970,7 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 
 
-bool AutomaticDrawsNeedIaState(const Bunny::CommandListMap &lists,
+bool DrawCommandsNeedIaState(const Bunny::CommandListMap &lists,
 	const Bunny::ShaderOverrideMap &shaders, const Bunny::TextureOverrideMap &textures,
 	const Bunny::ShaderRegexMap &regexes);
 
@@ -2078,11 +2079,11 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
 	snapshot->drawOverrideGate = std::move(drawOverrideGate);
 	snapshot->frameLimits = std::move(frameLimits);
-	snapshot->resourceExtents.reserve(resources.size());
+	snapshot->resourceProperties.reserve(resources.size());
 	for (const auto &[name, config] : resources)
-		snapshot->resourceExtents.emplace(Bunny::IniDocumentText::ToLower(name),
-			DX12NamedResourceExtentConfig{name, config.textureWidth, config.textureHeight,
-				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels});
+		snapshot->resourceProperties.emplace(Bunny::IniDocumentText::ToLower(name),
+			DX12NamedResourcePropertyConfig{name, config.textureWidth, config.textureHeight,
+				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels, ParseDx12ResourceFormat(config.format)});
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =
@@ -2334,10 +2335,10 @@ void BuildLoadedBufferResource(
 
 bool StoreLoadedResourceResultLocked(
 	const std::wstring &name, UINT64 generation, DX12LoadedResource *loadedResource,
-	ID3D12Resource **discardResource);
+	ID3D12Resource **discardResource, DXGI_FORMAT *format);
 
 
-bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name);
+bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DXGI_FORMAT *format = nullptr);
 
 
 DX12LoadedResource *EnsureLoadedResourceForPreSkin(
@@ -3225,6 +3226,7 @@ public:
 	UINT64 descriptorQuerySerial = 0;
 	ID3D12DescriptorHeap *descriptorHeap = nullptr;
 	UINT64 descriptorHeapVersion = 0;
+	UINT64 heapLifetimeSerial = 0;
 	UINT64 textureHashGeneration = 0;
 
 	bool operator==(const DX12DescriptorTextureOverrideCandidateCacheKey &other) const
@@ -3239,6 +3241,7 @@ public:
 			descriptorQuerySerial == other.descriptorQuerySerial &&
 			descriptorHeap == other.descriptorHeap &&
 			descriptorHeapVersion == other.descriptorHeapVersion &&
+			heapLifetimeSerial == other.heapLifetimeSerial &&
 			textureHashGeneration == other.textureHashGeneration;
 	}
 };
@@ -3260,6 +3263,7 @@ public:
 		hash = HashCombine64(hash, key.descriptorQuerySerial);
 		hash = HashCombine64(hash, reinterpret_cast<uintptr_t>(key.descriptorHeap));
 		hash = HashCombine64(hash, key.descriptorHeapVersion);
+		hash = HashCombine64(hash, key.heapLifetimeSerial);
 		hash = HashCombine64(hash, key.textureHashGeneration);
 		return static_cast<size_t>(hash ^ (hash >> 32));
 	}
@@ -3478,53 +3482,17 @@ DX12IaHashState EmptyIaHashState();
 // DX12TextureOverrideMatch values they cache.
 
 
-// Draw-prefilter SRV resolution cache. Collecting and hashing the current
-// graphics SRV bindings is the dominant per-draw cost of descriptor-target
-// overrides. The collection result depends only on the bound root tables and
-// the referenced descriptor contents - NOT on the PSO or draw arguments
-// (the compiled target plan is applied afterwards, per draw). The cache is
-// validated per draw against (a) the root signature (its register mapping
-// defines the collection), (b) the resident root-table GPU handles, and
-// (c) the observed descriptor slots' published identities. All three come
-// from the wrapper's own tracking, so a hit is exactly as correct as a fresh
-// collection; this mirrors the DX11 model of bind-time state instead of a
-// per-draw rebuild.
+// Resolved graphics SRVs shared by repeated prefilter calls on this thread.
 struct PrefilterSrvResolutionCacheEntry
 {
 	bool valid = false;
 	ID3D12GraphicsCommandList *commandList = nullptr;
 	UINT64 reloadGeneration = 0;
-	UINT64 textureHashGeneration = 0;
-	ID3D12RootSignature *graphicsRootSignature = nullptr;
-	UINT64 descriptorQuerySerial = 0;
-	// stageIndex 0 = graphics (all SRV bindings), 1 = compute (unused here).
-	std::vector<DX12CurrentShaderResourceBinding> bindings[2];
-	std::vector<DX12ResolvedGraphicsSrvBinding> hashed[2];
-	ID3D12DescriptorHeap *observedHeap = nullptr;
-	std::vector<UINT> observedSlots;
-	std::vector<UINT64> observedSlotVersions;
-	std::vector<UINT64> observedSlotValueIds;
+	DX12GraphicsSrvCacheKey key;
+	std::vector<DX12ResolvedGraphicsSrvBinding> bindings;
 };
 
 inline thread_local PrefilterSrvResolutionCacheEntry tlsPrefilterSrvResolutionCache;
-
-
-bool PrefilterSrvCacheTryLoad(
-	ID3D12GraphicsCommandList *commandList,
-	DX12SimulateContext *runtimeState,
-	UINT stageIndex,
-	UINT64 reloadGeneration,
-	std::vector<DX12ResolvedGraphicsSrvBinding> *outHashed);
-
-
-void PrefilterSrvCacheStore(
-	ID3D12GraphicsCommandList *commandList,
-	DX12SimulateContext *runtimeState,
-	UINT stageIndex,
-	UINT64 reloadGeneration,
-	const std::vector<DX12CurrentShaderResourceBinding> &bindings,
-	const std::vector<DX12ResolvedGraphicsSrvBinding> &hashed);
-
 
 void FillSyntheticTextureBinding(
 	const Bunny::CommandListTarget &target,
@@ -3584,7 +3552,7 @@ bool DX12ResetShaderRegexMatchesLocked(std::shared_ptr<const DX12ShaderRegexCach
 std::shared_ptr<const DX12FixedShader> DX12ShaderRegexPatchLocked(UINT64 hash);
 void DX12AcquireShaderFixSnapshotLock(ID3D12PipelineState *pipelineState);
 void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState, bool needFilterValues = false);
-bool DX12ShaderRegexMatchedLocked(const Bunny::ShaderRegexConfig &group, uint64_t hash, const std::string &model);
+bool DX12ShaderRegexMatchedLocked(const Bunny::ShaderRegexConfig &group, uint64_t hash, const std::string &model, bool boundDxilPatch = false);
 
 bool ShaderModelMatchesRegex(
 	const Bunny::ShaderRegexConfig &regex, const std::string &shaderModel);
@@ -3598,7 +3566,7 @@ void AppendShaderRegexForShaderLocked(
 	uint64_t hash,
 	const std::string &shaderModel,
 	std::vector<Bunny::ShaderOverrideConfig> *regexConfigs,
-	std::unordered_set<std::wstring> *seen);
+	std::unordered_set<std::wstring> *seen, bool boundDxilPatch = false);
 
 
 void BuildShaderOverrideConfigPointers(

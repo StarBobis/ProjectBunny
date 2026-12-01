@@ -871,6 +871,7 @@ bool BuildDescriptorTextureOverrideCandidateCacheKey(
 	key->descriptorHeap = runtimeState->cbvSrvUavHeap;
 	key->descriptorHeapVersion =
 		DX12GetDescriptorHeapVersion(runtimeState->cbvSrvUavHeap);
+	key->heapLifetimeSerial = CurrentDescriptorQuerySerial();
 	key->textureHashGeneration = DX12GetTextureMatchGeneration();
 	return true;
 }
@@ -895,6 +896,14 @@ static void AppendDescriptorCandidates(
 		if constexpr (matchDimensions) {
 			if (!config->dimensions->Matches(binding.descriptor.resourceDesc, resolution))
 				continue;
+			// An ignored format can leave a rule matching buffers of DEFAULT usage.
+			// Synthetic buffer views do not carry the physical descriptor's heap type.
+			if (binding.descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+				!binding.descriptor.hasResourceHeapType) {
+				D3D12_HEAP_PROPERTIES heap{};
+				if (FAILED(binding.descriptor.resource->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT)
+					continue;
+			}
 		}
 		if (triggered.sectionId &&
 		    !std::binary_search(
@@ -2093,143 +2102,6 @@ bool DX12ModIaPrefilterCountSensitive()
 }
 
 
-bool PrefilterSrvCacheTryLoad(
-	ID3D12GraphicsCommandList *commandList,
-	DX12SimulateContext *runtimeState,
-	UINT stageIndex,
-	UINT64 reloadGeneration,
-	std::vector<DX12ResolvedGraphicsSrvBinding> *outHashed)
-{
-	PrefilterSrvResolutionCacheEntry &cache = tlsPrefilterSrvResolutionCache;
-	if (!cache.valid || !outHashed || !runtimeState ||
-	    cache.commandList != commandList ||
-	    cache.reloadGeneration != reloadGeneration ||
-	    cache.textureHashGeneration != DX12GetTextureMatchGeneration() ||
-	    cache.graphicsRootSignature != runtimeState->graphicsRootSignature)
-		return false;
-
-	// Root tables must still hold the exact GPU handles observed at fill.
-	for (UINT s = 0; s < 2; ++s) {
-		for (const DX12CurrentShaderResourceBinding &binding : cache.bindings[s]) {
-			if (binding.rootParameterIndex >= MaxRootParameters)
-				return false;
-			const RootTableState &table =
-				runtimeState->graphicsRootTables[binding.rootParameterIndex];
-			if (!table.valid ||
-			    table.baseDescriptor.ptr != binding.tableGpuStart.ptr)
-				return false;
-		}
-	}
-
-	// Observed descriptor slots must still hold the same published content.
-	// The query-serial gate skips the slot reads entirely when no descriptor
-	// write happened since the fill (the common case between draws).
-	if (!cache.observedSlots.empty()) {
-		const UINT64 serialBefore = CurrentDescriptorQuerySerial();
-		if (cache.descriptorQuerySerial != serialBefore) {
-			if (!cache.observedHeap)
-				return false;
-			constexpr size_t StackIdentityCount = 64;
-			std::array<UINT64, StackIdentityCount> stackVersions;
-			std::array<UINT64, StackIdentityCount> stackValueIds;
-			static thread_local std::vector<UINT64> tlsVersions;
-			static thread_local std::vector<UINT64> tlsValueIds;
-			UINT64 *versions = stackVersions.data();
-			UINT64 *valueIds = stackValueIds.data();
-			const size_t count = cache.observedSlots.size();
-			if (count > StackIdentityCount) {
-				tlsVersions.resize(count);
-				tlsValueIds.resize(count);
-				versions = tlsVersions.data();
-				valueIds = tlsValueIds.data();
-			}
-			if (!DX12GetDescriptorSlotIdentities(
-					cache.observedHeap,
-					cache.observedSlots.data(),
-					count,
-					versions,
-					valueIds))
-				return false;
-			for (size_t index = 0; index < count; ++index) {
-				if (versions[index] != cache.observedSlotVersions[index] ||
-				    valueIds[index] != cache.observedSlotValueIds[index])
-					return false;
-			}
-			const UINT64 serialAfter = CurrentDescriptorQuerySerial();
-			if (serialAfter != serialBefore)
-				return false;
-			cache.descriptorQuerySerial = serialAfter;
-		}
-	}
-
-	*outHashed = cache.hashed[stageIndex];
-	return true;
-}
-
-
-void PrefilterSrvCacheStore(
-	ID3D12GraphicsCommandList *commandList,
-	DX12SimulateContext *runtimeState,
-	UINT stageIndex,
-	UINT64 reloadGeneration,
-	const std::vector<DX12CurrentShaderResourceBinding> &bindings,
-	const std::vector<DX12ResolvedGraphicsSrvBinding> &hashed)
-{
-	PrefilterSrvResolutionCacheEntry &cache = tlsPrefilterSrvResolutionCache;
-	cache.valid = false;
-	if (!runtimeState || bindings.empty() || hashed.empty())
-		return;
-
-	cache.bindings[stageIndex] = bindings;
-	cache.hashed[stageIndex] = hashed;
-	cache.commandList = commandList;
-	cache.reloadGeneration = reloadGeneration;
-	cache.textureHashGeneration = DX12GetTextureMatchGeneration();
-	cache.graphicsRootSignature = runtimeState->graphicsRootSignature;
-	cache.descriptorQuerySerial = CurrentDescriptorQuerySerial();
-	cache.observedHeap = nullptr;
-	cache.observedSlots.clear();
-	cache.observedSlotVersions.clear();
-	cache.observedSlotValueIds.clear();
-
-	// Cache only when every binding can be identity-validated: table-based
-	// bindings with a resolvable CPU handle and a published slot identity.
-	// Any binding that fails (inline root descriptor, unresolvable handle,
-	// unpublished slot, multiple heaps) disables caching for the entry.
-	ID3D12DescriptorHeap *observedHeap = nullptr;
-	for (const DX12CurrentShaderResourceBinding &binding : bindings) {
-		if (binding.rootDescriptor || binding.tableCpuStart == 0 ||
-		    binding.descriptorIncrement == 0)
-			return;
-		const SIZE_T cpuHandle = binding.tableCpuStart +
-			static_cast<SIZE_T>(binding.descriptorOffset) *
-				binding.descriptorIncrement;
-		DX12DescriptorHeapShadowUtils::ResolvedHeapSlot resolved;
-		if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(
-				cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES, &resolved) ||
-		    !resolved.heap || !resolved.heap->stateLocks)
-			return;
-		DescriptorHeapRecord::StateLocks::SlotIdentity identity;
-		if (!resolved.heap->stateLocks->ObserveSlotIdentity(
-				resolved.slot, &identity) ||
-		    identity.valueId == 0)
-			return;
-		if (!observedHeap) {
-			observedHeap = resolved.heap->heap;
-		} else if (observedHeap != resolved.heap->heap) {
-			return;
-		}
-		cache.observedSlots.push_back(resolved.slot);
-		cache.observedSlotVersions.push_back(identity.version);
-		cache.observedSlotValueIds.push_back(identity.valueId);
-	}
-	if (!observedHeap || cache.observedSlots.empty())
-		return;
-	cache.observedHeap = observedHeap;
-	cache.valid = true;
-}
-
-
 void ResolveGraphicsSrvBindings(
 	bool needHashes,
 	ID3D12GraphicsCommandList *commandList,
@@ -2256,70 +2128,11 @@ void ResolveGraphicsSrvBindings(
 }
 
 
-bool TryLoadResolvedGraphicsSrvBindings(
-	DX12SimulateContext *runtimeState,
-	UINT64 descriptorQuerySerial,
-	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings)
+DX12GraphicsSrvCacheKey GetGraphicsSrvCacheKey(const DX12SimulateContext &state)
 {
-	if (!runtimeState || !resolvedBindings)
-		return false;
-	if (!runtimeState->resolvedGraphicsSrvs.valid ||
-	    (!runtimeState->resolvedGraphicsSrvs.usesRootRevisions &&
-	     runtimeState->resolvedGraphicsSrvs.descriptorQuerySerial != descriptorQuerySerial)) {
-		return false;
-	}
-	if (runtimeState->resolvedGraphicsSrvs.usesRootRevisions) {
-		if (runtimeState->resolvedGraphicsSrvs.rootParameters.size() !=
-			runtimeState->resolvedGraphicsSrvs.rootRevisions.size())
-			return false;
-		for (size_t index = 0;
-			 index < runtimeState->resolvedGraphicsSrvs.rootParameters.size();
-			 ++index) {
-			const UINT root = runtimeState->resolvedGraphicsSrvs.rootParameters[index];
-			if (root >= runtimeState->graphicsRootBindingRevisions.size() ||
-				runtimeState->graphicsRootBindingRevisions[root] !=
-					runtimeState->resolvedGraphicsSrvs.rootRevisions[index])
-				return false;
-		}
-	}
-	*resolvedBindings = runtimeState->resolvedGraphicsSrvs.bindings;
-	return true;
+	return {state.cbvSrvUavHeap, DX12GetDescriptorHeapVersion(state.cbvSrvUavHeap),
+		CurrentDescriptorQuerySerial(), DX12GetTextureMatchGeneration(), state.graphicsDescriptorQuerySerial};
 }
-
-
-void StoreResolvedGraphicsSrvBindings(
-	DX12SimulateContext *runtimeState,
-	UINT64 descriptorQuerySerial,
-	const std::vector<DX12ResolvedGraphicsSrvBinding> &resolvedBindings)
-{
-	if (!runtimeState)
-		return;
-	runtimeState->resolvedGraphicsSrvs.valid = true;
-	runtimeState->resolvedGraphicsSrvs.descriptorQuerySerial = descriptorQuerySerial;
-	runtimeState->resolvedGraphicsSrvs.rootParameters.clear();
-	runtimeState->resolvedGraphicsSrvs.rootRevisions.clear();
-	runtimeState->resolvedGraphicsSrvs.usesRootRevisions = !resolvedBindings.empty();
-	if (runtimeState->resolvedGraphicsSrvs.usesRootRevisions) {
-		std::array<bool, MaxRootParameters> rootSeen = {};
-		for (const DX12ResolvedGraphicsSrvBinding &binding : resolvedBindings) {
-			const UINT root = binding.binding.rootParameterIndex;
-			if (root >= runtimeState->graphicsRootBindingRevisions.size()) {
-				runtimeState->resolvedGraphicsSrvs.usesRootRevisions = false;
-				runtimeState->resolvedGraphicsSrvs.rootParameters.clear();
-				runtimeState->resolvedGraphicsSrvs.rootRevisions.clear();
-				break;
-			}
-			if (rootSeen[root])
-				continue;
-			rootSeen[root] = true;
-			runtimeState->resolvedGraphicsSrvs.rootParameters.push_back(root);
-			runtimeState->resolvedGraphicsSrvs.rootRevisions.push_back(
-				runtimeState->graphicsRootBindingRevisions[root]);
-		}
-	}
-	runtimeState->resolvedGraphicsSrvs.bindings = resolvedBindings;
-}
-
 
 void FillSyntheticTextureBinding(
 	const Bunny::CommandListTarget &target,
