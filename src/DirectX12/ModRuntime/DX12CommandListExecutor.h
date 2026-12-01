@@ -390,13 +390,6 @@ public:
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
 			return DX12ReadNamedResourceProperty(executor.mDevice, executor.mCommandList, executor.mComputeSession.get(), name, ns, property);
 		};
-		mVm.resourceSize = [](const void *context, const std::wstring &name, std::wstring_view iniNamespace) {
-			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
-			const auto reference = Bunny::MigotoCommandListParserText::ResolveResourceReference(
-				name, std::wstring(iniNamespace));
-			return DX12CustomComputeBufferSnapshotSize(
-				executor.mCommandList, reference, executor.mComputeSession.get());
-		};
 		if (!mVm.call.PixelShaderHash && mCommandList &&
 			call.type != DrawCall::Dispatch && call.type != DrawCall::DispatchIndirect) {
 			const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
@@ -1942,9 +1935,12 @@ public:
 				return DX12ViewProperty(assigned->second.texture->resource.Get(), assigned->second.texture->desc.Format, property);
 			if (assigned->second.bindings.empty())
 				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			const auto &descriptor = assigned->second.bindings.front().binding.descriptor;
+			if (property == migoto::ResourceProperty::ByteSize)
+				return ResourcePropertyResult::BufferSize(descriptor.resourceDesc.Width);
 			if (property != migoto::ResourceProperty::Format)
 				return ResourcePropertyResult::NOT_A_TEXTURE;
-			const auto format = assigned->second.bindings.front().binding.descriptor.viewFormat;
+			const auto format = descriptor.viewFormat;
 			return format ? static_cast<float>(format) : ResourcePropertyResult::UNKNOWN;
 		}
 		return DX12BoundSrvProperty(mCommandList, stage, slot, property);

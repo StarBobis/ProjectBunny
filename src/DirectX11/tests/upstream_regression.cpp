@@ -328,6 +328,33 @@ static void test_input_layout(CommandListState& state)
     bytecode->Release();
 }
 
+static void test_shader_resource_buffer_size(CommandListState &state)
+{
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = 256;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ID3D11Buffer *buffer = nullptr;
+    require(SUCCEEDED(state.mOrigDevice1->CreateBuffer(&desc, nullptr, &buffer)), "create size probe buffer");
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = DXGI_FORMAT_R32_UINT;
+    view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    view.Buffer.FirstElement = 4;
+    view.Buffer.NumElements = 4;
+    ID3D11ShaderResourceView *srv = nullptr;
+    require(SUCCEEDED(state.mOrigDevice1->CreateShaderResourceView(buffer, &view, &srv)), "create a 16-byte SRV");
+    ResourceCopyTarget target;
+    target.type = ResourceCopyTargetType::SHADER_RESOURCE;
+    target.shader_type = L'p';
+    target.slot = 3;
+    state.mOrigContext1->PSSetShaderResources(3, 1, &srv);
+    require(target.GetResourceSize(&state) == 256, "SRV size describes the full buffer");
+    ID3D11ShaderResourceView *empty = nullptr;
+    state.mOrigContext1->PSSetShaderResources(3, 1, &empty);
+    require(target.GetResourceSize(&state) == -2, "unbound SRV reports a missing resource");
+    srv->Release();
+    buffer->Release();
+}
+
 static void test_constant_buffer_windows()
 {
     DataCacheTestScope cache_policy;
@@ -346,6 +373,7 @@ static void test_constant_buffer_windows()
         "query D3D11.1 context");
     auto hash_context = std::make_unique<HackerContext>(state.mOrigDevice1, state.mOrigContext1);
     state.mHackerContext = hash_context.get();
+    test_shader_resource_buffer_size(state);
     test_input_layout(state);
     test_input_layout_followups(state.mOrigDevice1, state.mOrigContext1);
     test_spatial_hash(state);

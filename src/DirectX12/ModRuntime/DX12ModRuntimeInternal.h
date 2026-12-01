@@ -2336,10 +2336,10 @@ void BuildLoadedBufferResource(
 
 bool StoreLoadedResourceResultLocked(
 	const std::wstring &name, UINT64 generation, DX12LoadedResource *loadedResource,
-	ID3D12Resource **discardResource, DXGI_FORMAT *format);
+	ID3D12Resource **discardResource, DXGI_FORMAT *format, UINT64 *byteWidth);
 
 
-bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DXGI_FORMAT *format = nullptr);
+bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DXGI_FORMAT *format = nullptr, UINT64 *byteWidth = nullptr);
 
 
 DX12LoadedResource *EnsureLoadedResourceForPreSkin(

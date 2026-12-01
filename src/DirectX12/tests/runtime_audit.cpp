@@ -7056,6 +7056,8 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 		" && ResourceBufferAlias->format == DXGI_FORMAT_R32_UINT && ResourceUntyped->format == -1"
 		" && ResourceFormatDeclared->format == DXGI_FORMAT_R32_FLOAT && ResourceFormatView->format == DXGI_FORMAT_R8G8B8A8_UINT && ResourceFormatView->width == -4"
 		" && ResourceUnknownEmpty->format == -2 && null->format == -2"
+		" && ResourceBuffer->size == 4 && ResourceBufferAlias->size == 4 && ResourceFormatCopy->size == 4"
+		" && ResourceGlobal->size == -3 && ResourceEmpty->size == -2 && ResourceCopyTarget->size == -2 && null->size == -2"
 		" && ResourceLocal->Array == 0 && ResourceLocal->Mips == 5 && ResourceEmpty->array == -2"
 		" && ResourceBufferDeclared->array == 7 && ResourceBufferDeclared->mips == 0"
 		" && ResourceBufferAlias->array == -4 && ResourceBufferAlias->mips == -4 && null->mips == -2"
@@ -7224,7 +7226,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"\ncompute_ini_params=local\nx87=0.25\nx87=x87+0.25\ny87=2\nz87=3\npost y87=9\n"
 			"cs-t0=ResourceComputeInput\ncs-u0=ResourceScopedScratch\ndispatch=1,1,1\n"
 			"[CustomShaderScopedVertices]\ncs=" << second.filename().string() <<
-			"\ncs-t0=ResourceScopedScratch\ncs-u0=ResourceScopedVertices\ndispatch=1,1,1\n"
+			"\ncs-t0=ResourceScopedScratch\ncs-u0=ResourceScopedVertices\nif cs-t0->size == 16\ndispatch=1,1,1\nendif\n"
 			"[CommandListComputeScoped]\nx87=70\ny87=71\nz87=72\nw87=73\nrun=CustomShaderScopedScratch\n"
 			"if compute_dispatch_succeeded && ResourceScopedScratch->size == 16 && x87 == 70 && y87 == 71 && z87 == 72 && w87 == 73\nrun=CustomShaderScopedVertices\n"
 			"if compute_dispatch_succeeded && ResourceScopedVertices->size == 16\n"

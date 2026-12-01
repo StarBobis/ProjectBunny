@@ -20,7 +20,7 @@
 | ShaderRegex 磁盘缓存 | DXBC、DXIL 均支持跨启动复用命中、未命中和补丁。DXIL 补丁重新校验签名和游戏管线接口。见[缓存配置](./shaders#跨启动复用-shaderregex-结果) |
 | ShaderRegex DXIL 指令改写 | 从 F9 导出的 DXIL 文本改写指令，保留根签名，使用 DXC 重新汇编和签名验证 |
 | Pool、Region、动态槽与槽范围 | 不支持 DX11 扩展语法 |
-| 资源 getter、`@/#`、dHash | 绘制和派发命令列表可读取命名资源的 `->width`、`->height`、`->array`、`->mips`、`->format`，见[命名资源](./expressions#读取命名资源的纹理属性)。另支持 [PS 和 CS 槽的格式](./expressions#读取-ps-和-cs-槽的格式) |
+| 资源 getter、`@/#`、dHash | 绘制和派发命令列表可读取命名资源的 `->width`、`->height`、`->array`、`->mips`、`->format`，见[命名资源](./expressions#读取命名资源的纹理属性)。还可读取[命名缓冲和 SRV 槽的字节数](./expressions#读取缓冲区字节数)，以及[六个着色阶段 SRV 的格式和尺寸](./expressions#读取各阶段-srv-槽的格式和尺寸) |
 | 一元数学函数、二进制字面量、幂、float32 位模式比较、位运算、位移 | 可用，见[表达式](./expressions) |
 | `random(上限)` | 可用，支持变量、负上限和嵌套表达式 |
 | `locked` | 支持只读全局标量，声明和持久化规则见[表达式](./expressions) |

@@ -12125,8 +12125,7 @@ float ResourceCopyTarget::GetResourceSize(CommandListState* state)
 				D3D11_BUFFER_DESC desc;
 				buf->GetDesc(&desc);
 
-				if (desc.ByteWidth != 0)
-					ret = (float)desc.ByteWidth;
+				ret = ResourcePropertyResult::BufferSize(desc.ByteWidth);
 			}
 		}
 

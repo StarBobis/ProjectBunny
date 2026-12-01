@@ -147,6 +147,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	check(L"cs-t3->format", -2);
 	check(L"ps-t3->format", -2);
 	check(L"cs-t3->array", -2);
+	check(L"ps-t3->size", -2);
 	image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
 	image.DepthOrArraySize = 4;
 	image.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -158,6 +159,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	check(L"ps-t3->height", 8);
 	check(L"cs-t3->mips", 3);
 	check(L"ps-t3->array", -4);
+	check(L"ps-t3->size", -3);
 	typedTexture.Reset();
 	check(L"cs-t3->mips", -2);
 	check(L"cs-t3->format", -2);
@@ -170,6 +172,8 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	wrapped->CreateShaderResourceView(buffer.Get(), &view, second);
 	check(L"cs-t3->format", DXGI_FORMAT_R32_FLOAT);
 	check(L"ps-t3->width", -4);
+	check(L"ps-t3->size", 256);
+	check(L"cs-t3->size", 256);
 	check(L"cs-t3->mips", -4);
 	view.Format = DXGI_FORMAT_R32_TYPELESS;
 	view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
@@ -181,9 +185,10 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	wrapped->CreateShaderResourceView(buffer.Get(), &view, second);
 	check(L"ps-t3->format", -1);
 	check(L"cs-t127->format", -2);
-	list->SetComputeRootShaderResourceView(1, buffer->GetGPUVirtualAddress());
+	list->SetComputeRootShaderResourceView(1, buffer->GetGPUVirtualAddress() + 32);
 	check(L"cs-t127->format", -1);
 	check(L"cs-t127->height", -4);
+	check(L"cs-t127->size", 256);
 	const auto samples = GetExpressionRandomSampleCount();
 	check(L"ps-t128->format + random(1)", 0);
 	Require(GetExpressionRandomSampleCount() == samples, "invalid register rejected before sampling");

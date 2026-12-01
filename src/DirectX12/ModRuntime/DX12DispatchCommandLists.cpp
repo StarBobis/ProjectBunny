@@ -128,12 +128,6 @@ public:
 	DX12DispatchSlotMap callerResources;
 	DispatchShaderCall *shader = nullptr;
 
-	UINT64 ResourceSize(const std::wstring &name, std::wstring_view iniNamespace) const
-	{
-		const auto reference = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(iniNamespace));
-		return DX12CustomComputeBufferSnapshotSize(list, reference, executor ? executor->mComputeSession.get() : compute.get());
-	}
-
 	ID3D12GraphicsCommandList *list;
 private:
 	ID3D12Device *Device() const
@@ -286,9 +280,6 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			vm.resourceDeclared = DX12NamedResourceDeclared;
 			vm.resourceProperty = [](const void *ctx, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {
 				return static_cast<const DispatchRecording *>(ctx)->ResourceProperty(name, ns, property);
-			};
-			vm.resourceSize = [](const void *ctx, const std::wstring &name, std::wstring_view iniNamespace) {
-				return static_cast<const DispatchRecording *>(ctx)->ResourceSize(name, iniNamespace);
 			};
 		}
 		vm.localIniParams = shader && !shader->parameters.empty() ? shader->parameters.data() : nullptr;

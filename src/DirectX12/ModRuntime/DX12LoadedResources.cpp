@@ -201,18 +201,20 @@ void BuildLoadedBufferResource(
 }
 
 
-static bool ReadLoadedBuffer(const DX12LoadedResource &buffer, DXGI_FORMAT *format)
+static bool ReadLoadedBuffer(const DX12LoadedResource &buffer, DXGI_FORMAT *format, UINT64 *byteWidth)
 {
 	if (!buffer.resource || buffer.failed)
 		return false;
 	if (format)
 		*format = buffer.format;
+	if (byteWidth)
+		*byteWidth = buffer.byteWidth;
 	return true;
 }
 
 bool StoreLoadedResourceResultLocked(
 	const std::wstring &name, UINT64 generation, DX12LoadedResource *loadedResource,
-	ID3D12Resource **discardResource, DXGI_FORMAT *format)
+	ID3D12Resource **discardResource, DXGI_FORMAT *format, UINT64 *byteWidth)
 {
 	if (discardResource)
 		*discardResource = nullptr;
@@ -228,11 +230,11 @@ bool StoreLoadedResourceResultLocked(
 		if (discardResource)
 			*discardResource = loadedResource->resource;
 	}
-	return ReadLoadedBuffer(inserted.first->second, format);
+	return ReadLoadedBuffer(inserted.first->second, format, byteWidth);
 }
 
 
-bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DXGI_FORMAT *format)
+bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DXGI_FORMAT *format, UINT64 *byteWidth)
 {
 	if (!device || name.empty())
 		return false;
@@ -247,7 +249,7 @@ bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	auto loaded = gLoadedResources.find(name);
 	if (loaded != gLoadedResources.end()) {
-		const bool available = ReadLoadedBuffer(loaded->second, format);
+		const bool available = ReadLoadedBuffer(loaded->second, format, byteWidth);
 		ReleaseSRWLockShared(&gModLock);
 		return available;
 	}
@@ -258,7 +260,7 @@ bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring
 	// acquisitions; re-check before doing the (expensive) load.
 	loaded = gLoadedResources.find(name);
 	if (loaded != gLoadedResources.end()) {
-		const bool available = ReadLoadedBuffer(loaded->second, format);
+		const bool available = ReadLoadedBuffer(loaded->second, format, byteWidth);
 		ReleaseSRWLockExclusive(&gModLock);
 		return available;
 	}
@@ -280,7 +282,7 @@ bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	ID3D12Resource *discardResource = nullptr;
 	const bool available = StoreLoadedResourceResultLocked(
-		name, generation, &result.resource, &discardResource, format);
+		name, generation, &result.resource, &discardResource, format, byteWidth);
 	ReleaseSRWLockExclusive(&gModLock);
 	if (discardResource)
 		discardResource->Release();

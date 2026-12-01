@@ -119,7 +119,7 @@ public:
 		IniEvaluation iniEvaluation = IniEvaluation::Runtime;
 		std::optional<unsigned> huntingMode;
 		const void *resourceContext = nullptr;
-		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
+
 		ResourcePropertyReader resourceProperty = nullptr;
 		BoundSrvPropertyReader boundSrvProperty = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
@@ -532,6 +532,7 @@ public:
 			if (member == L"array") return Property::ArraySize;
 			if (member == L"mips") return Property::MipLevels;
 			if (member == L"format") return Property::Format;
+			if (member == L"size") return Property::ByteSize;
 			return {};
 		}
 
@@ -573,9 +574,6 @@ public:
 							return context.boundSrvProperty ? context.boundSrvProperty(context.resourceContext, stage, slot, *property)
 								: ResourcePropertyResult::RESOURCE_NOT_FOUND;
 						}
-						if (member == L"size")
-							return mode == Mode::Validate || !context.resourceSize ? 0.f :
-								static_cast<float>(context.resourceSize(context.resourceContext, name, context.iniNamespace));
 						if (!property ||
 							(!MigotoIniCommandListUtils::StartsWithI(name, L"Resource") && _wcsicmp(name.c_str(), L"null"))) {
 							ok = false;
@@ -936,7 +934,7 @@ public:
 		std::optional<unsigned> huntingMode;
 		GlobalVariables *initializing = nullptr;
 		const void *resourceContext = nullptr;
-		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
+
 		ResourcePropertyReader resourceProperty = nullptr;
 		BoundSrvPropertyReader boundSrvProperty = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
@@ -975,7 +973,6 @@ public:
 			context.initializing = initializing;
 			context.huntingMode = huntingMode;
 			context.resourceContext = resourceContext;
-			context.resourceSize = resourceSize;
 			context.resourceProperty = resourceProperty;
 			context.boundSrvProperty = boundSrvProperty;
 			context.resourceDeclared = resourceDeclared;
