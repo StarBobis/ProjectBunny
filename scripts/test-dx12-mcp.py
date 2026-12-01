@@ -354,7 +354,15 @@ def run_analysis_options(client, target, work):
     graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
     # The ordinary command and explicit post select this dispatch. The next game draw uses its defaults.
     _, compute, graphics, ia = capture(shader + "run=CommandListSelect\n[CommandListSelect]\n"
-        "if thread_group_count_y == 1\nanalyse_options=DuMp_TeX  mystery\npost analyse_options=dump_cb\nendif\n")
+        "if thread_group_count_y == 1\nanalyse_options=DuMp_TeX  mystery\npost analyse_options=dump_cb\nendif\n"
+        "$analysis_ready=-1\nstore=$analysis_ready,cs-cb0,0\n"
+        "if $analysis_ready == 0 && cs-t1->format == DXGI_FORMAT_R8G8B8A8_UNORM\n"
+        "dump=buf ResourceFrameProbe\nelse\ndump=txt ResourceFrameProbe\nendif\n"
+        "[ResourceFrameProbe]\ntype=Buffer\nstride=4\ndata=1a2b3c4d55667788\n")
+    root = Path(client.tool("capture_status", pid=pid)["path"])
+    dumps = sorted(root.glob("cmd-*"))
+    require(dumps and all(path.suffix == ".buf" and path.read_bytes() == bytes.fromhex("1a2b3c4d55667788")
+                          for path in dumps), dumps)
     require(compute == {"SRV", "CBV"} and graphics == default_graphics and ia == default_ia, (compute, graphics, ia))
     diagnostic_log = work / "d3d12_log.txt"
     if diagnostic_log.is_file():
