@@ -94,6 +94,12 @@ public:
 		return DX12DispatchWithResourceBindings(Device(), list, slots, *session, generation, groups, issue);
 	}
 
+	DX12ComputeResourceRef CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const std::wstring &name)
+	{
+		return DX12ComputeResourceRef::CaptureSlot(type, name, type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? Device() : nullptr,
+			list, executor ? executor->mComputeSession.get() : compute.get());
+	}
+
 	UINT64 ResourceSize(const std::wstring &name, std::wstring_view iniNamespace) const
 	{
 		const auto reference = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(iniNamespace));
@@ -258,14 +264,16 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			break;
 		case Kind::SetConstantBuffer:
 		case Kind::SetShaderResource:
-		case Kind::SetUnorderedAccessView:
+		case Kind::SetUnorderedAccessView: {
+			const auto type = DescriptorRangeTypeForTarget(action.target.kind);
+			const auto slot = std::make_pair(type, action.target.slot);
+			auto reference = recording.CaptureSlot(type, action.resource);
 			if (!plan.programs->shaders.empty())
-				recording.Executor(vm.call).RememberCustomComputeResource(action.target, action.resource);
-			if (!shader) {
-				const auto type = DescriptorRangeTypeForTarget(action.target.kind);
-				callerResources.insert_or_assign({type, action.target.slot}, DX12ComputeResourceRef::Capture(action.resource));
-			}
+				recording.Executor(vm.call).mComputeResources.insert_or_assign(slot, reference);
+			if (!shader)
+				callerResources.insert_or_assign(slot, std::move(reference));
 			break;
+		}
 		case Kind::ResourceAssignment:
 			if (plan.generation == DX12ModGetReloadGenerationFast())
 				recording.Executor(vm.call).ApplyResourceAssignment(action);

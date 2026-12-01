@@ -17,6 +17,18 @@ DX12ComputeResourceRef DX12ComputeResourceRef::Capture(const std::wstring &value
 	return {std::move(view), std::move(name)};
 }
 
+DX12ComputeResourceRef DX12ComputeResourceRef::CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const std::wstring &value,
+	ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12CustomComputeSession *session)
+{
+	auto reference = Capture(value);
+	if (type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && device) {
+		const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, reference.name, reference.texture);
+		if (result == DX12NamedTextureResult::Resolved && !reference.texture)
+			reference.name = L"null";
+	}
+	return reference;
+}
+
 class DX12RecordingBufferSnapshots
 {
 public:
@@ -233,7 +245,6 @@ struct ResolvedBinding
 	UINT elements = 0;
 	UINT slices = 0;
 	UINT64 firstElement = 0;
-	DX12CapturedTextureRange capturedTexture;
 	bool workingRead = false;
 	bool workingWrite = false;
 	D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -431,6 +442,8 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession &session, const DX12RecordingBufferSnapshots *recording,
 	ResolvedBinding &resolved)
 {
+	if (reference.texture)
+		return false;
 	const auto &requested = reference.view;
 	const auto &resolvedName = reference.name;
 	if (const auto *copy = FindBufferSnapshot(recording, SnapshotKey(resolvedName), &session)) {
@@ -539,38 +552,32 @@ static std::shared_ptr<DX12RecordingComputeTexture> CreateRecordingTexture(
 	return texture;
 }
 
-static bool ResolveResidentTexture(ID3D12Device *device, const ComputeBinding &binding, const std::wstring &name,
-	UINT64 generation, ResolvedBinding &resolved)
-{
-	if (!DX12DdsTextureLoadUtils::EnsureResidentTexture(device, name, true))
-		return false;
-	// A capture can replace a resident entry during recording. Take both COM
-	// references under the same lock before copying its CPU descriptor.
-	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	const auto found = gLoadedResources.find(name);
-	if (found != gLoadedResources.end() && gReloadGeneration == generation) {
-		const auto &entry = found->second;
-		const bool independent = binding.layout.dimension != D3D12_SRV_DIMENSION_UNKNOWN;
-		if (!entry.failed && entry.drawSrvCpu.ptr && entry.drawSrvHeap && entry.drawSrvTextureResource &&
-			entry.drawSrvDimension == static_cast<D3D12_SRV_DIMENSION>(binding.dimension) &&
-			(!independent || (binding.layout.Matches(entry.drawSrvDimension, entry.drawSrvFormat, 0, false) &&
-				(!binding.layout.sampleCount || entry.drawSrvTextureResource->GetDesc().SampleDesc.Count == binding.layout.sampleCount)))) {
-			resolved.capturedTexture = entry.capturedTexture;
-			resolved.resource = entry.drawSrvTextureResource;
-			resolved.descriptorHeap = entry.drawSrvHeap;
-			resolved.cpu = entry.drawSrvCpu;
-			resolved.format = entry.drawSrvFormat;
-		}
-	}
-	ReleaseSRWLockShared(&gModLock);
-	ComPtr<ID3D12Device> owner;
-	return resolved.resource && SUCCEEDED(resolved.resource->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get() == device;
-}
-
 static bool ResolveTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const DX12SimulateContext &state, const ComputeBinding &binding, const std::wstring &name,
-	const DX12CustomComputeSession &session, UINT64 generation, ResolvedBinding &resolved)
+	const DX12SimulateContext &state, const ComputeBinding &binding, const DX12ComputeResourceRef &reference,
+	const DX12CustomComputeSession &session, UINT64 generation, DX12CapturedTextureReads &reads, ResolvedBinding &resolved)
 {
+	if (const auto &view = reference.texture) {
+		if (view->device != device || !view->resource || binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+			view->desc.ViewDimension != static_cast<D3D12_SRV_DIMENSION>(binding.dimension))
+			return false;
+		const auto desc = view->resource->GetDesc();
+		if (binding.layout.dimension != D3D12_SRV_DIMENSION_UNKNOWN &&
+			(!binding.layout.Matches(view->desc.ViewDimension, view->desc.Format, 0, false) ||
+			(binding.layout.sampleCount && desc.SampleDesc.Count != binding.layout.sampleCount)))
+			return false;
+		if (view->gameAllocation) {
+			DX12CapturedTextureRange range;
+			if (state.computeBufferStateGeneration != generation || !range.Set(desc, view->desc, view->gameAllocation) ||
+				!reads.Add(state.capturedTextureStates, view->resource.Get(), range, list->GetType()))
+				return false;
+		}
+		resolved.resource = view->resource;
+		resolved.descriptorHeap = view->heap;
+		resolved.cpu = view->cpu;
+		resolved.format = view->desc.Format;
+		return true;
+	}
+	const auto &name = reference.name;
 	const auto key = SnapshotKey(name);
 	const bool write = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 	if (write) {
@@ -586,7 +593,7 @@ static bool ResolveTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list
 	} else {
 		const auto previous = session.writtenTextures.find(key);
 		if (previous == session.writtenTextures.end())
-			return ResolveResidentTexture(device, binding, name, generation, resolved);
+			return false;
 		if (!state.recordingComputeResources)
 			return false;
 		const auto &textures = state.recordingComputeResources->textures;
@@ -1429,9 +1436,8 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		const bool bound = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ? buffers.Prepare(reference.name, slot) :
 			binding.dimension == D3D_SRV_DIMENSION_BUFFER ?
 			ResolveBuffer(device, list, binding, reference, session, recording.get(), slot) :
-			ResolveTexture(device, list, *state, binding, reference.name, session, reloadGeneration, slot);
-		if (!bound || (slot.capturedTexture.allocation && (state->computeBufferStateGeneration != reloadGeneration ||
-			!capturedReads.Add(state->capturedTextureStates, slot.resource.Get(), slot.capturedTexture, list->GetType())))) {
+			ResolveTexture(device, list, *state, binding, reference, session, reloadGeneration, capturedReads, slot);
+		if (!bound) {
 			DX12_LOG("DX12CustomCompute", "status=binding_unavailable,section=%S,kind=%u,slot=%u",
 				spec.section.c_str(), static_cast<UINT>(binding.type), binding.slot);
 			return false;
@@ -1614,6 +1620,7 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	const auto recording = CurrentRecordingSnapshots(state);
 	std::vector<ResolvedBinding> resolved(tables.patches.size() + tables.roots.size());
 	std::vector<ComputeBinding> views(tables.patches.size());
+	DX12CapturedTextureReads capturedReads;
 	ComputeUses working;
 	ComputeBufferBindings buffers(device, recording.get(), session);
 	DX12IndirectConstantDispatch indirect;
@@ -1662,7 +1669,7 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 				(stride && slot.stride != stride) || slot.format != format)
 				return false;
 		} else {
-			if (!ResolveTexture(device, list, *state, binding, target, session, generation, slot))
+			if (!ResolveTexture(device, list, *state, binding, reference, session, generation, capturedReads, slot))
 				return false;
 			if (slot.format != format && (write || !DX12TextureHashUtils::FormatsDifferOnlyBySrgb(slot.format, format)))
 				return false;
@@ -1711,6 +1718,7 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	}
 	buffers.RecordCopies(list);
 	std::vector<D3D12_RESOURCE_BARRIER> before, after;
+	capturedReads.Append(before, after);
 	BuildComputeBarriers(working, before, after);
 	buffers.AppendCopyRestores(after);
 	if (!before.empty())

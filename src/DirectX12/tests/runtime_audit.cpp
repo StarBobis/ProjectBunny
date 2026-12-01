@@ -5266,6 +5266,14 @@ void TestCapturedTextureRanges()
 	view.Texture2DArray = {1, 1, 3, 2, 1};
 	Require(range.Set(image, view, 7) && range.firstSubresource == 85 && range.sliceCount == 2,
 		"the plane index lies outside all slices of the preceding plane");
+	D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+	uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+	uav.Texture2DArray = {1, 3, UINT_MAX, 0};
+	Require(!range.OverlapsUav(image, &uav), "another plane does not conflict with the captured SRV");
+	uav.Texture2DArray.PlaneSlice = 1;
+	Require(range.OverlapsUav(image, &uav), "overlapping mip and array slices in the same plane conflict");
+	uav.Texture2DArray.FirstArraySlice = 5;
+	Require(!range.OverlapsUav(image, &uav), "adjacent array slices can be read and written independently");
 	view.Texture2DArray.MostDetailedMip = 4;
 	Require(!range.Set(image, view, 7), "out-of-range base mip is rejected");
 	image.MipLevels = 1;
@@ -5281,14 +5289,116 @@ void TestCapturedTextureRanges()
 		range.mipCount == 4 && range.sliceCount == 1, "volume depth slices share a subresource for each mip");
 }
 
+// An ordinary Dispatch uses a captured array SRV after the selection name is cleared.
+// Null game inputs make fallback observable in the output buffer.
+void TestCallerCapturedTexture(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
+	const std::filesystem::path &shader, ID3D12RootSignature *graphicsRoot, ID3D12DescriptorHeap *graphicsHeap,
+	ID3D12Resource *image, ID3D12Resource *output)
+{
+	std::vector<unsigned char> code;
+	Require(ReadFileBytes(shader.c_str(), &code), "read caller array shader");
+	std::ofstream(iniPath) << "[CommandListCaptureImage]\nResourceImage=ref ps-t3\n[ResourceImage]\n"
+		"[ShaderOverrideReadImage]\nhash=" << std::hex << DX12ModHashShaderBytecode(code.data(), code.size())
+		<< "\nResourceBound=ref ResourceImage\ncs-t1=ResourceBound\ncs-t2=ResourceBound\nResourceBound=null\n";
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load caller bindings without a custom compute shader");
+	DX12ModRefreshRuntimeStateAfterReload();
+	const D3D12_DESCRIPTOR_RANGE ranges[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 1, 0, 0},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 2}};
+	D3D12_ROOT_PARAMETER table{};
+	table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	table.DescriptorTable = {2, ranges};
+	const D3D12_ROOT_SIGNATURE_DESC desc{1, &table};
+	ComPtr<ID3DBlob> blob;
+	Check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(wrapped->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+	pso.pRootSignature = root.Get();
+	pso.CS = {code.data(), code.size()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(wrapped->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipeline)));
+	const D3D12_DESCRIPTOR_HEAP_DESC visible{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	ComPtr<ID3D12DescriptorHeap> heap;
+	Check(wrapped->CreateDescriptorHeap(&visible, IID_PPV_ARGS(&heap)));
+	auto slot = heap->GetCPUDescriptorHandleForHeapStart();
+	const UINT stride = device->GetDescriptorHandleIncrementSize(visible.Type);
+	D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv{};
+	nullSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	nullSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+	nullSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	nullSrv.Texture2DArray = {0, 1, 0, 1};
+	for (UINT i = 0; i < 2; ++i, slot.ptr += stride)
+		wrapped->CreateShaderResourceView(nullptr, &nullSrv, slot);
+	D3D12_UNORDERED_ACCESS_VIEW_DESC result{};
+	result.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+	result.Format = DXGI_FORMAT_R32_UINT;
+	result.Buffer.NumElements = 1;
+	wrapped->CreateUnorderedAccessView(output, nullptr, &result, slot);
+	slot.ptr += stride;
+	D3D12_UNORDERED_ACCESS_VIEW_DESC extra{};
+	extra.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+	extra.Format = nullSrv.Format;
+	extra.Texture2DArray = {1, 1, 1, 0};
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(UINT));
+	const auto queue = Queue(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto check = [&](bool known, std::optional<UINT> writeMip, UINT expected) {
+		extra.Texture2DArray.MipSlice = writeMip.value_or(0);
+		wrapped->CreateUnorderedAccessView(writeMip ? image : nullptr, nullptr, &extra, slot);
+		List recording(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = recording.list.Get();
+		list->SetDescriptorHeaps(1, &graphicsHeap);
+		list->SetGraphicsRootSignature(graphicsRoot);
+		list->SetGraphicsRootDescriptorTable(0, graphicsHeap->GetGPUDescriptorHandleForHeapStart());
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		DX12ModIaReplacement changes;
+		std::vector<DX12PendingResourceViewRequest> pending;
+		RunNamedCommandList(device, native, L"CommandListCaptureImage", &changes, &pending);
+		D3D12_RESOURCE_BARRIER transition{};
+		transition.Transition = {image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+		if (known)
+			list->ResourceBarrier(1, &transition);
+		ID3D12DescriptorHeap *tables[]{heap.Get()};
+		list->SetDescriptorHeaps(1, tables);
+		list->SetPipelineState(pipeline.Get());
+		list->SetComputeRootSignature(root.Get());
+		list->SetComputeRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
+		list->Dispatch(1, 1, 1);
+		if (known) {
+			std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+			list->ResourceBarrier(1, &transition);
+		}
+		transition.Transition = {output, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		list->ResourceBarrier(1, &transition);
+		list->CopyBufferRegion(readback.Get(), 0, output, 0, sizeof(UINT));
+		std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+		list->ResourceBarrier(1, &transition);
+		Check(list->Close());
+		recording.Submit(queue.Get());
+		Drain(device, queue.Get());
+		UINT *word = nullptr;
+		const D3D12_RANGE bytes{0, sizeof(UINT)}, noWrite{};
+		Check(readback->Map(0, &bytes, reinterpret_cast<void **>(&word)));
+		const UINT actual = *word;
+		readback->Unmap(0, &noWrite);
+		if (actual != expected)
+			fprintf(stderr, "Caller captured texture known=%d UAV mip=%u: got %08x expected %08x\n", known, writeMip.value_or(UINT_MAX), actual, expected);
+		Require(actual == expected, "caller dispatch selects the pinned view only with safe states and inherited UAVs");
+	};
+	check(false, {}, 0);
+	check(true, 1, 0);
+	check(true, 0, 0x0d0c0b0a);
+	check(true, {}, 0x0d0c0b0a);
+}
+
 void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
-	const std::filesystem::path &shader, ID3D12RootSignature *computeRoot, ID3D12PipelineState *pipeline)
+	const std::filesystem::path &shader, ID3D12RootSignature *computeRoot, ID3D12PipelineState *pipeline, ID3D12Resource *gameOutput)
 {
 	const auto reload = [&](std::string_view overrides = {}) {
 		std::ofstream ini(iniPath);
 		ini << "[CommandListCaptureImage]\nResourceImage=ref ps-t3\n[ResourceImage]\n"
 			"[ResourcePixels]\ntype=RWBuffer\nformat=R32_UINT\narray=1\n[CustomShaderCaptured]\ncs="
-			<< shader.filename().string() << "\ncs-t1=ResourceImage\ncs-t2=ResourceImage\ncs-u0=ResourcePixels\ndispatch=1,1,1\n" << overrides;
+			<< shader.filename().string() << "\nResourceBound=ref ResourceImage\ncs-t1=ResourceBound\ncs-t2=ResourceBound\nResourceBound=null\ncs-u0=ResourcePixels\ndispatch=1,1,1\n" << overrides;
 		ini.close();
 		Require(DX12ModRuntimeLoad(iniPath.c_str()), "load named game texture configuration");
 		DX12ModRefreshRuntimeStateAfterReload();
@@ -5301,7 +5411,7 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	image.DepthOrArraySize = image.MipLevels = 3;
 	image.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	image.SampleDesc.Count = 1;
-	image.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	image.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 	ComPtr<ID3D12Resource> texture;
 	Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &image,
 		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)));
@@ -5446,6 +5556,8 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	replay(old, graphics.Get(), 0x0d0c0b0a);
 	replay(fresh, compute.Get(), 0x04030201);
 	replay(old, graphics.Get(), 0x0d0c0b0a);
+
+	TestCallerCapturedTexture(device, wrapped, iniPath, shader, graphicsRoot.Get(), heap.Get(), texture.Get(), gameOutput);
 
 	// The game continues to identify this slot by its logical texture while
 	// the native descriptor can point to a file or a different game texture.
@@ -6545,7 +6657,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		"img[1].Load(int4(0,0,0,m)).r,img[0].Load(int4(0,0,n,0)).r,img[1].Load(int4(0,0,n,m)).r));"
 		"dst[0]=v.x|(v.y<<8)|(v.z<<16)|(v.w<<24);}");
 	TestCapturedTextureRanges();
-	TestCapturedComputeTexture(device, wrapped.Get(), path, fileShader, nativeRoot.Get(), nativePipeline.Get());
+	TestCapturedComputeTexture(device, wrapped.Get(), path, fileShader, nativeRoot.Get(), nativePipeline.Get(), gameOutput.Get());
 	std::filesystem::remove(fileShader);
 	{
 		std::ofstream empty(path);

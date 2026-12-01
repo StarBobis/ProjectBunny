@@ -8,7 +8,7 @@
 
 struct DX12TextureView;
 class DX12CustomComputeSession;
-enum class DX12NamedTextureResult { OtherResource, Unavailable, Resolved };
+enum class DX12NamedTextureResult { OtherResource, Unavailable, MissingFile, Resolved };
 class DX12DescriptorSummary;
 struct DX12GraphicsTextureSource {
 	Bunny::CommandListTarget target;

@@ -11,6 +11,7 @@ struct DX12CapturedTextureRange {
 	UINT mipCount = 0, sliceCount = 0, firstSubresource = 0, sliceStride = 0;
 
 	bool Set(const D3D12_RESOURCE_DESC &resource, const D3D12_SHADER_RESOURCE_VIEW_DESC &view, UINT64 generation);
+	bool OverlapsUav(const D3D12_RESOURCE_DESC &resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC *view) const;
 };
 
 class DX12CapturedTextureReads {

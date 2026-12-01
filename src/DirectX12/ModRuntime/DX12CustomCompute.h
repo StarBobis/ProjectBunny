@@ -15,11 +15,17 @@ class DX12CustomShaderElementSpec;
 enum class CommandListShaderStage;
 }
 
-// A slot assignment captures the alias destination and keeps the requested
-// name for its view format. Later alias writes affect subsequent assignments.
+struct DX12TextureView;
+class DX12CustomComputeSession;
+
+// Keep the requested buffer layout and the resolved name. Texture SRVs also
+// own their selected physical view until their descriptor has been recorded.
 struct DX12ComputeResourceRef {
 	std::wstring view, name;
+	std::shared_ptr<const DX12TextureView> texture;
 	static DX12ComputeResourceRef Capture(const std::wstring &value);
+	static DX12ComputeResourceRef CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const std::wstring &value,
+		ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12CustomComputeSession *session);
 };
 using DX12DispatchSlotMap = std::map<std::pair<D3D12_DESCRIPTOR_RANGE_TYPE, UINT>, DX12ComputeResourceRef>;
 

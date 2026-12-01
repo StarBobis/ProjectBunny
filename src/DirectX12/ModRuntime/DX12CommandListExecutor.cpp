@@ -1528,7 +1528,7 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 		DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, name, view);
 	if (result == DX12NamedTextureResult::Unavailable)
 		return true;
-	if (result == DX12NamedTextureResult::Resolved) {
+	if (result != DX12NamedTextureResult::OtherResource) {
 		if (!clear && !view && reference->unlessNull)
 			return true;
 		if (!DX12DrawTextureCaptureUtils::Save(action.resource, view, current))

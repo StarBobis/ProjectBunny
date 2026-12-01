@@ -470,9 +470,11 @@ def run(client, target, work):
                       "[ShaderRegexCompute]\nshader_model=cs_5_0\n$order=$order*10+2\npost $order=$order*10+4\n"
                       f"[ShaderRegexCompute.Pattern]\n{store_rule}\n")
     dispatch_results = []
-    def check_dispatch(rules, output, order):
+    def check_dispatch(rules, output, order, capture_previous_draw=False):
         cfg.write_text(rules, encoding="utf-8")
         call("reload")
+        if capture_previous_draw:
+            wait_for_draws()
         job = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
         after = captured_bytes(job, "after")
         require(captured_bytes(job, "before") == bytes(48) and after == output, (job, after.hex()))
@@ -683,6 +685,25 @@ def run(client, target, work):
         require(pair == custom_bytes + expected, pair.hex())
         restored.unlink()
 
+    # Use the same name for multiple physical textures. A slot selects its
+    # texture on assignment, even when the name changes before Dispatch.
+    choices = ("[ResourceChoice]\n[ResourceWhite]\nfilename=white.dds\n"
+               "[ResourceBlack]\nfilename=black.dds\n")
+    select_white = "ResourceChoice=ref ResourceWhite\n"
+    select_black = "ResourceChoice=ref ResourceBlack\n"
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> images[3]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){[unroll]for(uint i=0;i<3;i++)"
+        "{uint4 c=(uint4)round(255*images[i].Load(int3(0,0,0)));dst.Store(4*i,c.r|(c.a<<8));}}", encoding="ascii")
+    select = (select_white + "cs-t8=ResourceChoice\nResourceChoice=null\ncs-t9=ResourceChoice\n"
+              + select_black + "cs-t10=ref ResourceChoice\nResourceChoice=null")
+    check_uncaptured_uav(struct.pack("<3I", 65535, 0, 65280) + bytes(36), select, choices)
+    for source, change, output in ((select_white, select_black, replacement_input), (select_black, select_white, bytes(48))):
+        bind = source + "cs-t0=ResourceCmdInput\ncs-t1=ref ResourceChoice\n" + change
+        check_dispatch(dispatch_rules.replace("handling=skip", bind) + slot_resources + choices, output, 1234)
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput\ncs-t1=ResourceBrokenFile")
+                   + slot_resources + "[ResourceBrokenFile]\nfilename=absent-choice.dds\n", expected, 1234)
+
     samples = ("Texture2D<float4> tex:register(t1);SamplerState pair[2]:register(s0);"
                "SamplerState fallback:register(s3);SamplerState game:register(s5);"
                "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)] void main(){"
@@ -863,6 +884,11 @@ def run(client, target, work):
     captured_image = (f"[ShaderOverrideCaptureImage]\nhash={int(draw['ps'], 16):016x}\nrun=CommandListCaptureImage\n"
                       "[CommandListCaptureImage]\nResourceGameImage=ref ps-t3\n[ResourceGameImage]\n")
     check_uncaptured_uav(struct.pack("<I", 207) + bytes(44), "cs-t8=ResourceGameImage", captured_image, capture_previous_draw=True)
+    # The ordinary game CS consumes a captured SRV without an independent CS.
+    # Its root input distinguishes a successful replacement from fallback.
+    game_bind = "ResourceBound=ref ResourceGameImage\ncs-t0=ResourceCmdInput\ncs-t1=ResourceBound\nResourceBound=null"
+    check_dispatch(dispatch_rules.replace("handling=skip", game_bind) + slot_resources + captured_image,
+                   replacement_input, 1234, capture_previous_draw=True)
     copied_image = captured_image.replace("=ref ps-t3", "=copy ps-t3")
     check_uncaptured_uav(struct.pack("<I", 207) + bytes(44), "cs-t8=ResourceGameImage", copied_image, capture_previous_draw=True)
     (work / "game-output.hlsl").write_text(

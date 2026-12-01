@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DX12CustomCompute.h"
+#include "DX12CapturedTexture.h"
 #include "DX12InheritedComputeViews.h"
 #include "DX12Runtime.h"
 #include "Core/ModState/DX12DrawSrvMirrorState.h"
@@ -9,6 +10,11 @@
 // live resource table at its original offsets and retain the game sampler heap.
 class DX12ComputeDescriptorTables {
 	using HeapSlot = DX12DescriptorHeapShadowUtils::ResolvedHeapSlot;
+
+	struct CheckedUav {
+		HeapSlot source;
+		UINT64 version;
+	};
 
 	struct Table {
 		UINT root, offset, count;
@@ -70,6 +76,13 @@ public:
 		if (!state.cbvSrvUavHeap || !DX12StageGates::CompleteLogical() || !DX12StageGates::CompleteMirror() ||
 			(root.flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED))
 			return false;
+		std::vector<const DX12TextureView *> writableTexturesRead;
+		for (const auto &[target, reference] : resources) {
+			const auto &view = reference.texture;
+			if (view && view->gameAllocation && view->device == device &&
+				(view->resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+				writableTexturesRead.push_back(view.get());
+		}
 		const auto gameGpu = state.cbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
 		const auto gameCpu = state.cbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
 		const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -104,6 +117,17 @@ public:
 				if (end > capacity - index || end > PreSkinDescriptorRingMaximumCapacity - total)
 					return false;
 				count = (std::max)(count, static_cast<UINT>(end));
+				if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && !writableTexturesRead.empty() &&
+					parameter.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL) {
+					for (UINT i = 0; i < range.numDescriptors; ++i) {
+						if (!range.registerSpace && resources.contains({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, range.baseShaderRegister + i}))
+							continue;
+						auto uav = source;
+						uav.slot += range.effectiveOffset + i;
+						if (!CheckInheritedUav(uav, writableTexturesRead))
+							return false;
+					}
+				}
 				if (range.registerSpace || parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL)
 					continue;
 				for (const auto &[target, name] : resources) {
@@ -138,6 +162,12 @@ public:
 		for (const auto &table : tables)
 			if (!DX12DescriptorHeapShadowUtils::CopyReadableDescriptors(table.source, table.count, Cpu(table.offset)))
 				return false;
+		// Reject a table whose inherited UAV changed between validation and copying.
+		for (const auto &[source, version] : checkedUavs) {
+			DescriptorHeapRecord::StateLocks::SlotIdentity after;
+			if (!source.heap->stateLocks->ObserveSlotIdentity(source.slot, &after) || after.version != version)
+				return false;
+		}
 		return true;
 	}
 
@@ -183,6 +213,27 @@ public:
 	std::vector<RootPatch> roots;
 	std::vector<InlinePatch> inlineConstants;
 private:
+	bool CheckInheritedUav(const HeapSlot &slot, const std::vector<const DX12TextureView *> &reads)
+	{
+		DescriptorHeapRecord::StateLocks::SlotIdentity identity;
+		DescriptorRecord record;
+		const SIZE_T cpu = slot.heap->cpuStart + SIZE_T(slot.slot) * slot.heap->increment;
+		if (!slot.heap->stateLocks || !slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &identity) ||
+			!DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &record) ||
+			record.valueId != identity.valueId || record.kindId != DescriptorKind::UAV_ID)
+			return false;
+		for (const auto *view : reads) {
+			if (view->resource.Get() != record.resource)
+				continue;
+			const auto desc = view->resource->GetDesc();
+			DX12CapturedTextureRange read;
+			if (!read.Set(desc, view->desc, view->gameAllocation) || read.OverlapsUav(desc, record.hasDesc ? &record.uav : nullptr))
+				return false;
+		}
+		checkedUavs.push_back({slot, identity.version});
+		return true;
+	}
+
 	bool PrepareInline(const DX12SimulateContext &state, const DX12RootParameterSummary &parameter, UINT64 generation)
 	{
 		const UINT index = parameter.rootParameterIndex;
@@ -234,6 +285,7 @@ private:
 
 	UINT total = 0;
 	std::vector<Table> tables;
+	std::vector<CheckedUav> checkedUavs;
 	std::vector<RootTableState> samplers;
 	D3D12_CPU_DESCRIPTOR_HANDLE cpuBase{};
 	D3D12_GPU_DESCRIPTOR_HANDLE gpuBase{};

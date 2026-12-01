@@ -1595,7 +1595,7 @@ bool DX12ModRuntimeLoad(
 			}
 		}
 	}
-	const bool usesCapturedTextures = copiesSlot || (capturesSlot && (hasCustomCompute || copiesName));
+	const bool usesCapturedTextures = copiesSlot || (capturesSlot && (hasCustomCompute || dispatchResourceBindings || copiesName));
 	BuildDx12RuntimeEffectIndexes(
 		textureOverrides, commandLists,
 		&commandListRuntimeEffect,

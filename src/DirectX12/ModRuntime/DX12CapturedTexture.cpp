@@ -72,6 +72,47 @@ bool DX12CapturedTextureRange::Set(const D3D12_RESOURCE_DESC &resource, const D3
 	return true;
 }
 
+bool DX12CapturedTextureRange::OverlapsUav(const D3D12_RESOURCE_DESC &resource,
+	const D3D12_UNORDERED_ACCESS_VIEW_DESC *view) const
+{
+	const UINT slices = resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : resource.DepthOrArraySize;
+	UINT mip = 0, firstSlice = 0, count = slices, plane = 0;
+	if (view) {
+		switch (view->ViewDimension) {
+		case D3D12_UAV_DIMENSION_TEXTURE1D:
+			mip = view->Texture1D.MipSlice;
+			count = 1;
+			break;
+		case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+			mip = view->Texture1DArray.MipSlice;
+			firstSlice = view->Texture1DArray.FirstArraySlice;
+			count = view->Texture1DArray.ArraySize;
+			break;
+		case D3D12_UAV_DIMENSION_TEXTURE2D:
+			mip = view->Texture2D.MipSlice;
+			count = 1;
+			plane = view->Texture2D.PlaneSlice;
+			break;
+		case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+			mip = view->Texture2DArray.MipSlice;
+			plane = view->Texture2DArray.PlaneSlice;
+			firstSlice = view->Texture2DArray.FirstArraySlice;
+			count = view->Texture2DArray.ArraySize;
+			break;
+		case D3D12_UAV_DIMENSION_TEXTURE3D: mip = view->Texture3D.MipSlice; break;
+		default: return true;
+		}
+	}
+	if (!sliceStride || firstSlice >= slices)
+		return true;
+	count = (std::min)(count, slices - firstSlice);
+	const UINT firstMip = firstSubresource % sliceStride;
+	const UINT readFirstSlice = firstSubresource / sliceStride;
+	const UINT writeFirstSlice = plane * slices + firstSlice;
+	return mip >= firstMip && mip - firstMip < mipCount &&
+		readFirstSlice < writeFirstSlice + count && writeFirstSlice < readFirstSlice + sliceCount;
+}
+
 bool DX12CapturedTextureReads::Add(const DX12TextureTransitions &observed, ID3D12Resource *resource,
 	const DX12CapturedTextureRange &range, D3D12_COMMAND_LIST_TYPE type)
 {

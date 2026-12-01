@@ -1521,7 +1521,9 @@ public:
 	void RememberCustomComputeResource(const Bunny::CommandListTarget &target, const std::wstring &name)
 	{
 		const auto type = DescriptorRangeTypeForTarget(target.kind);
-		mComputeResources.insert_or_assign({type, target.slot}, DX12ComputeResourceRef::Capture(name));
+		if (mExecuteCommands)
+			mComputeResources.insert_or_assign({type, target.slot},
+				DX12ComputeResourceRef::CaptureSlot(type, name, mDevice, mCommandList, mComputeSession.get()));
 	}
 
 	bool DispatchCustomShader(const Bunny::DX12CustomShaderElementSpec &spec, const std::array<UINT, 3> &groups,
@@ -1887,7 +1889,7 @@ public:
 			const auto name = Bunny::MigotoCommandListParserText::ResolveResourceReference(source->resource, action.iniNamespace);
 			const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
 			const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(mDevice, mCommandList, mComputeSession.get(), resolved, view);
-			if (result != DX12NamedTextureResult::Resolved)
+			if (result == DX12NamedTextureResult::OtherResource || result == DX12NamedTextureResult::Unavailable)
 				return result == DX12NamedTextureResult::Unavailable; // Other resources use the buffer path.
 		} else if (!ReadGraphicsTexture(source->target, view)) {
 			DX12_LOG_DEBUG("DX12TextureCopy", "event=slot_unavailable source=%S", action.value.c_str());

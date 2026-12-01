@@ -129,6 +129,21 @@ array = 1024
 
 如果 `aux.hlsl` 声明了 `Texture2D<float4> color : register(t1);`，省略 `cs-t1` 就可以读取游戏计算描述符表中同号的纹理。缓冲区同样保留游戏视图的起点和元素数量，纹理保留格式、分量映射、mip 和数组切片。对于有界 SRV 数组，每个寄存器分别继承，也可以用 `cs-tN = Resource名称` 显式赋值，或用 `cs-tN = null` 让该元素读零。
 
+在计算命令中，`cs-tN = Resource名称` 会绑定这一行选定的文件纹理或已捕获的游戏纹理。即使派发前清空或改写该名称，已经绑定的槽仍使用原视图。下面的例子让同一次派发从 `t1` 读取原图，从 `t2` 读取替换图。
+
+```ini
+[CustomShaderCompare]
+cs = compare.hlsl
+ResourceChoice = ref ResourceOriginal
+cs-t1 = ResourceChoice
+ResourceChoice = ref ResourceReplacement
+cs-t2 = ResourceChoice
+ResourceChoice = null
+dispatch = 1, 1, 1
+```
+
+游戏 CS 的 `[ShaderOverride]` 中也可以这样改绑纹理。读取从图形槽捕获的游戏资源时，DX12 需要在当前列表上确认视图覆盖的子资源状态，并在派发后恢复。若状态未知，或游戏继承的 UAV 与读取视图覆盖同一子资源，原游戏派发使用原有绑定。独立 CS 的失败可通过 `compute_dispatch_succeeded` 检查。
+
 版本 1.1 的静态描述符按录制时的视图绑定。易变描述符在每次提交时核对，游戏在 `Close` 之后合法更换的视图会在当次执行生效。录制时若同一资源同时作为继承输入和 Mod 输出 UAV，独立派发会跳过。易变槽在提交前才变得不兼容、被清空或与输出冲突时，该槽读零。如果跟踪器无法确认游戏资源的生命周期，静态槽会使派发跳过，易变槽读零。如需显式提供纹理，可绑定同一命令序列中由独立 CS 写出的兼容二维纹理。
 
 游戏通过根地址绑定缓冲区时，独立 CS 可以用同号的 `StructuredBuffer<T>` 或 `ByteAddressBuffer` 读取它。例如，游戏的 `t5` 指向某个缓冲区内的第 16 字节，则 `StructuredBuffer<float3>` 的第一个元素从第 16 字节开始，下一个从第 28 字节开始。可见长度按分配末尾的完整元素计算。如果起点无法表示为整数个元素，代理会在每次执行时把这段数据复制到临时 GPU 缓冲区。此时需能确认源缓冲区的复制状态。地址未绑定、与输出 UAV 冲突或所需状态未知时，独立派发跳过。显式赋值和 `null` 仍然优先。

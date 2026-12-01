@@ -684,7 +684,7 @@ DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *
 		DX12DdsTextureLoadUtils::EnsureResidentTexture(device, name, false, &view);
 		if (view && view->device != device)
 			return DX12NamedTextureResult::Unavailable;
-		return DX12NamedTextureResult::Resolved; // An unavailable file yields an empty source, including for unless_null.
+		return view ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::MissingFile;
 	}
 	return empty ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::OtherResource;
 }
