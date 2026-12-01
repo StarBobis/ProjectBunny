@@ -114,13 +114,8 @@ void BuildLoadedBufferResource(
 		return;
 	}
 
-	const DXGI_FORMAT format = ParseDx12ResourceFormat(config.format);
-	UINT64 byteWidth = (std::max)(UINT64{config.hasByteWidth ? config.byteWidth : 0},
-		static_cast<UINT64>(bytes.size()));
-	if (!hasInitialData && config.hasArraySize) {
-		const UINT stride = config.hasStride ? config.stride : DX12PsoInputLayoutUtils::FormatSize(format);
-		byteWidth = (std::max)(byteWidth, UINT64{config.arraySize} * stride);
-	}
+	const auto layout = ResolveModBufferLayout(config, bytes.size());
+	const UINT64 byteWidth = layout.byteWidth;
 	if (byteWidth == 0 || byteWidth > SIZE_MAX) {
 		result->resource.failed = true;
 		result->resource.path = path;
@@ -168,10 +163,11 @@ void BuildLoadedBufferResource(
 	D3D12_RANGE readRange = {};
 	hr = resource->Map(0, &readRange, &mapped);
 	if (SUCCEEDED(hr) && mapped) {
-		if (!bytes.empty())
-			memcpy(mapped, bytes.data(), bytes.size());
-		if (byteWidth > bytes.size())
-			memset(static_cast<unsigned char*>(mapped) + bytes.size(), 0, byteWidth - bytes.size());
+		const size_t copied = (std::min)(bytes.size(), static_cast<size_t>(byteWidth));
+		if (copied)
+			memcpy(mapped, bytes.data(), copied);
+		if (byteWidth > copied)
+			memset(static_cast<unsigned char*>(mapped) + copied, 0, static_cast<size_t>(byteWidth) - copied);
 		resource->Unmap(0, nullptr);
 	} else {
 		resource->Release();
@@ -189,8 +185,8 @@ void BuildLoadedBufferResource(
 
 	result->resource.resource = resource;
 	result->resource.byteWidth = byteWidth;
-	result->resource.stride = config.hasStride ? config.stride : 0;
-	result->resource.format = format;
+	result->resource.stride = layout.stride;
+	result->resource.format = layout.format;
 	result->resource.path = path;
 	result->available = true;
 	DX12_LOG("DX12ResourceLoad",

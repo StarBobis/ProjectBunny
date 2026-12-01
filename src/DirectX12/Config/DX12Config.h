@@ -2521,6 +2521,7 @@ public:
 	uint32_t textureMipLevels = UINT32_MAX;
 	bool hasStride = false;
 	bool hasArraySize = false;
+	bool negativeArraySize = false;
 	bool hasByteWidth = false;
 	bool recordingComputeResource = false;
 };
@@ -2550,8 +2551,9 @@ static bool ParseUInt(const std::wstring &text, uint32_t *value)
 		return false;
 
 	wchar_t *end = nullptr;
+	errno = 0;
 	unsigned long parsed = std::wcstoul(trimmed.c_str(), &end, 0);
-	if (!end || *IniDocumentText::Trim(end).c_str())
+	if (end == trimmed.c_str() || *end || errno == ERANGE)
 		return false;
 
 	*value = static_cast<uint32_t>(parsed);
@@ -2608,6 +2610,30 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(const IniDocument &i
 		config.textureHeight = read(section.FindFirstSetting(L"height"));
 		config.textureMipLevels = read(section.FindFirstSetting(L"mips"));
 		const auto slices = ReadStaticIntegerSetting(array, huntingMode, &declarations, &warnings);
+		// DX12 also accepts base-0 unsigned literals for buffer sizes (e.g. 010 or 0x20).
+		const auto bufferSize = [&](const IniEntry *entry) -> std::optional<uint32_t> {
+			if (!entry)
+				return {};
+			const auto text = IniDocumentText::Trim(entry->value);
+			uint32_t literal;
+			if (!text.empty() && text.front() != L'-' && MigotoResourceParserText::ParseUInt(text, &literal))
+				return literal;
+			const int value = read(entry);
+			if (value == -1)
+				return {};
+			if (value < 0) {
+				warnings.push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
+					L" invalid negative " + entry->key + L"=" + entry->value);
+				return 0;
+			}
+			return static_cast<uint32_t>(value);
+		};
+		const auto *byteWidth = section.FindFirstSetting(L"byte_width");
+		const auto bytes = bufferSize(byteWidth);
+		if (const auto stride = bufferSize(section.FindFirstSetting(L"stride"))) {
+			config.stride = *stride;
+			config.hasStride = true;
+		}
 
 		for (const IniEntry &entry : section.entries) {
 			if (!entry.hasEquals)
@@ -2635,12 +2661,6 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(const IniDocument &i
 				config.data = IniDocumentText::Trim(entry.value);
 			} else if (key == L"compute_scope") {
 				config.recordingComputeResource = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value)) == L"recording";
-			} else if (key == L"stride") {
-				uint32_t value = 0;
-				if (MigotoResourceParserText::ParseUInt(entry.value, &value)) {
-					config.stride = value;
-					config.hasStride = true;
-				}
 			} else if (&entry == array || key == L"array_size") {
 				// Retain the numeric DX12 alias and its precedence relative to array.
 				uint32_t value;
@@ -2648,17 +2668,17 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(const IniDocument &i
 					if (!slices)
 						continue;
 					value = static_cast<uint32_t>(*slices);
+					config.negativeArraySize = *slices < -1;
 				} else if (!MigotoResourceParserText::ParseUInt(entry.value, &value)) {
 					continue;
+				} else {
+					config.negativeArraySize = IniDocumentText::Trim(entry.value).front() == L'-' && value && value != UINT32_MAX;
 				}
 				config.hasArraySize = value != UINT32_MAX;
 				config.arraySize = config.hasArraySize ? value : 0;
-			} else if (key == L"byte_width") {
-				uint32_t value = 0;
-				if (MigotoResourceParserText::ParseUInt(entry.value, &value)) {
-					config.byteWidth = value;
-					config.hasByteWidth = true;
-				}
+			} else if (&entry == byteWidth && bytes) {
+				config.byteWidth = *bytes;
+				config.hasByteWidth = true;
 			} else if (&entry == width && static_cast<int32_t>(config.textureWidth) >= 0) {
 				config.byteWidth = config.textureWidth;
 				config.hasByteWidth = true;

@@ -2328,6 +2328,8 @@ ID3D12Device *AcquireModDevice(ID3D12GraphicsCommandList *commandList);
 ID3D12Device *AcquireModDeviceFast(ID3D12GraphicsCommandList *commandList, ID3D12Device *cachedDevice);
 
 
+DX12BufferProperties ResolveModBufferLayout(const Bunny::ResourceConfig &config, size_t initialSize);
+
 void BuildLoadedBufferResource(
 	ID3D12Device *device,
 	const std::wstring &name,
