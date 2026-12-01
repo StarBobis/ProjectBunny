@@ -21,6 +21,7 @@
 #include "tests/IniForegroundWindowCases.h"
 #include "tests/IniInputScopeCases.h"
 #include "tests/IniLogicalCases.h"
+#include "tests/IniEagerRandomCases.h"
 #include "tests/IniEarlySettingsCases.h"
 #include "tests/IniFileConditionCases.h"
 #include "tests/IniKeyConditionCases.h"
@@ -1474,6 +1475,59 @@ void TestRandomExpression()
 	Require(static_cast<uint32_t>(DX12RuntimeState::IncrementPresentCount(ticks)) == frame &&
 		vm.Evaluate(L"random(16)") == nextFrame && GetExpressionRandomSampleCount() == before + 8,
 		"frame and low clock bits seed the next sample without resetting the ordinal");
+	migoto::tests::CheckEagerRandomOrder([&](const std::wstring &text) { return vm.Evaluate(text); }, Require);
+	migoto::tests::CheckEagerRandomOrder([&](const std::wstring &text) {
+		const auto value = MigotoCommandVmUtils::ReadStaticIniExpression(text);
+		Require(value.has_value(), "read static binary random expression");
+		return *value;
+	}, Require);
+
+	auto strict = vm.Context();
+	strict.requireDeclaredVariables = true;
+	const auto bindingSamples = GetExpressionRandomSampleCount();
+	for (const std::wstring probe : {L"$unknown_eager_probe + random(1)", L"random(1) + $unknown_eager_probe"}) {
+		MigotoCommandVmUtils::ExpressionParser parser(probe, strict);
+		Require(parser.Parse() == 0 && !parser.ok && GetExpressionRandomSampleCount() == bindingSamples,
+			"strict declarations with an unbound variable consume no random samples");
+	}
+	vm.PushLocalScope();
+	vm.DeclareLocal(L"$unknown_eager_probe", L"1");
+	const std::wstring rebound = L"$unknown_eager_probe + random(1)";
+	MigotoCommandVmUtils::ExpressionParser boundParser(rebound, strict);
+	Require(boundParser.Parse() >= 1 && boundParser.ok && GetExpressionRandomSampleCount() == bindingSamples + 1,
+		"cached syntax binds currently declared locals on every strict evaluation");
+	vm.PopLocalScope();
+
+	// A resource query observes the current sample count and changes a variable.
+	// Both effects expose its position relative to the two random draws.
+	std::vector<std::pair<unsigned, uint32_t>> queries;
+	auto context = vm.Context();
+	context.pixelSrvContext = &queries;
+	context.pixelSrvProperty = [](void *data, unsigned slot, MigotoCommandVmUtils::PixelSrvProperty) -> uint64_t {
+		auto &observed = *static_cast<std::vector<std::pair<unsigned, uint32_t>> *>(data);
+		observed.emplace_back(slot, GetExpressionRandomSampleCount());
+		if (slot == 2) {
+			// Nested evaluations can evict the outer plan while its operands are live.
+			for (unsigned i = 0; i < 64; ++i) {
+				const auto nested = L"random(0) + " + std::to_wstring(i);
+				MigotoCommandVmUtils::ExpressionParser nestedParser(nested, {});
+				Require(nestedParser.Parse() == i && nestedParser.ok, "reentrant expression query");
+			}
+		}
+		MigotoCommandVmUtils::SetGlobal(L"$observed", static_cast<float>(slot));
+		return slot;
+	};
+	const std::wstring probe = L"$observed - RaNdOm (ps_srv_width(1)) + (ps_srv_width(2) * random(8))";
+	seedNext();
+	const float rightSample = RandomExpressionValue(8);
+	const float leftSample = RandomExpressionValue(1);
+	seedNext();
+	const auto start = GetExpressionRandomSampleCount();
+	MigotoCommandVmUtils::SetGlobal(L"$observed", 0);
+	MigotoCommandVmUtils::ExpressionParser parser(probe, context);
+	Require(parser.Parse() == (1 - leftSample) + 2 * rightSample && parser.ok &&
+		queries == decltype(queries){{2, start + 1}, {1, start + 1}} &&
+		GetExpressionRandomSampleCount() == start + 2, "ordered samples, resource queries and variable reads");
 	MigotoCommandVmUtils::ClearGlobals();
 }
 
@@ -8607,6 +8661,10 @@ static int FinishGpuAudit(ID3D12Device *device, bool debug)
 int main(int argc, char **argv)
 {
 	try {
+		if (argc == 2 && !strcmp(argv[1], "--random-expression")) {
+			TestRandomExpression();
+			return 0;
+		}
 		if (argc == 2 && !strcmp(argv[1], "--early-config")) {
 			TestEarlyConfig();
 			return 0;
