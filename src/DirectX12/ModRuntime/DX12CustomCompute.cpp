@@ -1175,7 +1175,7 @@ void DX12DumpNamedBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *comman
 	if (FAILED(upload.resource->Map(0, &range, &mapped)))
 		return;
 	const bool written = DX12FrameAnalysis::WriteCommandBuffer(directory, number, action.dump->label,
-		action.dump->binary, action.dump->text, mapped, upload.byteWidth, upload.stride);
+		action.dump->formats, mapped, upload.byteWidth, upload.stride);
 	upload.resource->Unmap(0, &noWrite);
 	if (!written)
 		DX12_LOG("DX12CommandDump", "event=write_failed directory=%S occurrence=%llu", directory, number);

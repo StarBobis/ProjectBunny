@@ -189,7 +189,7 @@ static bool PublishNewDumpFile(const std::wstring &name, const wchar_t *mode, co
 }
 
 bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
-	bool binary, bool text, const void *data, UINT64 bytes, UINT stride)
+	unsigned formats, const void *data, UINT64 bytes, UINT stride)
 {
 	wchar_t prefix[40];
 	swprintf_s(prefix, L"cmd-%06llu-", number);
@@ -209,8 +209,8 @@ bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 numb
 				DX12ResourceDumpFileWriter::WriteBufferFileData(file, task, data);
 		}, skipped) && !skipped;
 	};
-	const bool binaryOk = !binary || write(false);
-	const bool textOk = !text || write(true);
+	const bool binaryOk = !(formats & DX12AnalysisOptions::Binary) || write(false);
+	const bool textOk = !(formats & DX12AnalysisOptions::Text) || write(true);
 	return binaryOk && textOk;
 }
 

@@ -293,7 +293,8 @@ def run_analysis_options(client, target, work):
     until(lambda: client.tool("command_lists", pid=pid), lambda page: any(
         row["name"].lower() == "commandlistanalysisready" for row in page["items"]))
 
-    def capture(rules):
+    def capture(rules, formats=None):
+        formats = formats or {}
         cfg.write_text(base + rules, encoding="utf-8")
         client.tool("reload", pid=pid)
         # Wait for the reload to take effect. Capture directory names have one-second resolution.
@@ -329,9 +330,49 @@ def run_analysis_options(client, target, work):
         ia = {row["role"]: row for row in rows if row.get("func") == "BindIA"}
         expected = {"VB": struct.pack("<12f", -0.6, -0.6, 0, 1, 0, 0.6, 0, 1, 0.6, -0.6, 0, 1),
                     "IB": struct.pack("<3H", 0, 1, 2)}
-        for role, row in ia.items():
-            data = manifest.artifact_file(root, row["file"]).read_bytes()
-            require(data == expected[role], (row, data[:48]))
+        bindings = [row for row in rows if row.get("func") in ("BindResource", "BindIA") and row.get("file")]
+        outputs = {(row["file"], row["text"]) for row in rows if row.get("func") == "FileDump"}
+        require(outputs == {(row["file"], row["text"]) for row in bindings}, outputs)
+        artifacts = {name for pair in outputs for name in pair if name}
+        require(artifacts == {p.name for p in (root / "deduped").iterdir() if p.is_file()}, artifacts)
+        for row in bindings:
+            role = row.get("role") or row["kind"]
+            if row["dim"] != "BUFFER":
+                require(row["file"].endswith(".dds") and row["text"] is None, row)
+                continue
+            selected = formats.get((role, row.get("index_count")), formats.get(role, "both"))
+            require(selected in ("buf", "txt", "both"), (selected, row))
+            binary = selected != "txt"
+            require(row["file"].endswith(".buf" if binary else ".txt"), row)
+            require(bool(row["text"]) == (selected != "buf"), row)
+            require(row["file_hash"] == row["file"][:8], row)
+            if not binary:
+                require(row["file"] == row["text"], row)
+            if binary and role in expected:
+                data = manifest.artifact_file(root, row["file"]).read_bytes()
+                require(data == expected[role], (row, data[:48]))
+            if row["text"]:
+                document = manifest.artifact_file(root, row["text"]).read_text(encoding="ascii")
+                if role == "IB":
+                    start, count = row["start_index"], row["index_count"]
+                    require("format: DXGI_FORMAT_R16_UINT" in document and
+                            document.rstrip().endswith(" ".join(map(str, range(start, start + count)))),
+                            (row, document))
+                elif role == "VB":
+                    vertices = [float(value) for line in document.splitlines() if line.startswith("vb0[")
+                                for value in line.split("POSITION:")[1].split(",")]
+                    require("stride: 16" in document and len(vertices) == 12 and
+                            struct.pack("<12f", *vertices) == expected[role], (row, document))
+                elif role == "CBV":
+                    require("cb" in document and ".x:" in document, (row, document[:200]))
+        if (work / "analysis-format-aliases").exists():
+            index_rows = {row["index_count"]: row for row in bindings if row.get("role") == "IB"}
+            require(set(index_rows) == {1, 2, 3} and index_rows[1]["file"] == index_rows[3]["file"] and
+                    index_rows[1]["text"] != index_rows[2]["text"], index_rows)
+            collected = next(row for row in rows if row.get("func") == "IaBindingsCollected")
+            require(collected["queued"] == 1 and collected["duplicate_aliases"] == 2, collected)
+            for count, row in sorted(index_rows.items()):
+                print(f"IB start={row['start_index']} count={count} file={row['file']} text={row['text']}")
         for row in (row for row in rows if row.get("func") == "BindResource" and row.get("kind") == "DSV"):
             if (work / "analysis-mixed-depth").exists():
                 require(not row["file"] and not row["state_known"] and row["note"] == "unknown_depth_resource_state", row)
@@ -358,7 +399,8 @@ def run_analysis_options(client, target, work):
         "$analysis_ready=-1\nstore=$analysis_ready,cs-cb0,0\n"
         "if $analysis_ready == 0 && cs-t1->format == DXGI_FORMAT_R8G8B8A8_UNORM\n"
         "dump=buf ResourceFrameProbe\nelse\ndump=txt ResourceFrameProbe\nendif\n"
-        "[ResourceFrameProbe]\ntype=Buffer\nstride=4\ndata=1a2b3c4d55667788\n")
+        "[ResourceFrameProbe]\ntype=Buffer\nstride=4\ndata=1a2b3c4d55667788\n",
+        {"SRV": "txt", "CBV": "txt"})
     root = Path(client.tool("capture_status", pid=pid)["path"])
     dumps = sorted(root.glob("cmd-*"))
     require(dumps and all(path.suffix == ".buf" and path.read_bytes() == bytes.fromhex("1a2b3c4d55667788")
@@ -369,8 +411,8 @@ def run_analysis_options(client, target, work):
         require("unsupported analyse_options token: mystery" in diagnostic_log.read_text(encoding="utf-8", errors="replace"),
                 "missing warning for unsupported token next to a valid selector")
     # The post persists last even though it appears first in the INI. The one-shot still wins for this dispatch.
-    _, compute, graphics, ia = capture(shader + "post analyse_options=persist dump_vb\n"
-        "pre analyse_options=persist dump_depth\npre analyse_options=dump_rt\n")
+    _, compute, graphics, ia = capture(shader + "post analyse_options=persist dump_vb BuF\n"
+        "pre analyse_options=persist dump_depth\npre analyse_options=dump_rt txt\n", {"UAV": "txt", "VB": "buf"})
     require(compute == {"UAV"} and not graphics and ia == {"VB"}, (compute, graphics, ia))
     # The capture starts with defaults again. Outside F8 the same dispatch cannot install a persistent mask.
     inactive = shader + "if !frame_analysis\nanalyse_options=persist dump_depth\nendif\n"
@@ -378,14 +420,28 @@ def run_analysis_options(client, target, work):
         "[CommandListOutputOnly]\nif index_count == 3\nanalyse_options=dump_rt\nendif\n")
     require(compute == default_compute and graphics == {"RTV"} and not ia, (compute, graphics, ia))
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_ib\npost=CommandListDepth\n"
-        "[CommandListDepth]\nanalyse_options=dump_depth\n")
+        "[CommandListDepth]\nanalyse_options=dump_depth\n", {"IB": "txt"})
     require(compute == default_compute and graphics == {"DSV"} and ia == {"IB"}, (compute, graphics, ia))
     _, compute, graphics, ia = capture(shader + "analyse_options=invalid_only\n")
     require(not compute and graphics == default_graphics and ia == default_ia, (compute, graphics, ia))
     (work / "analysis-nonindexed").touch()
-    _, compute, graphics, ia = capture(graphics_shader + "if vertex_count == 3\nanalyse_options=dump_vb\nendif\n")
+    _, compute, graphics, ia = capture(graphics_shader + "if vertex_count == 3\nanalyse_options=dump_vb_txt\nendif\n", {"VB": "txt"})
     require(compute == default_compute and not graphics and ia == {"VB"}, (compute, graphics, ia))
     (work / "analysis-nonindexed").unlink()
+    # No CB/VB/IB selector means no implicit buffer format. Texture outputs still follow the selector.
+    _, compute, graphics, ia = capture(shader + "analyse_options=dump_tex dump_rt\n" + graphics_shader +
+        "analyse_options=dump_rt\n", {"SRV": "none", "UAV": "none"})
+    require("UAV" not in compute and graphics == {"RTV"} and not ia, (compute, graphics, ia))
+    _, compute, graphics, ia = capture(shader + "analyse_options=buf txt\n" + graphics_shader +
+        "analyse_options=dump_vb buf txt\n")
+    require(not compute and not graphics and ia == {"VB"}, (compute, graphics, ia))
+    (work / "analysis-format-aliases").touch()
+    _, compute, graphics, ia = capture(shader + "analyse_options=dump_cb_txt\n" + graphics_shader +
+        "if index_count == 3\nanalyse_options=dump_ib buf\nelse if index_count == 2\n"
+        "analyse_options=dump_ib_txt\nelse\nanalyse_options=dump_ib buf txt\nendif\n",
+        {"CBV": "txt", ("IB", 3): "buf", ("IB", 2): "txt", ("IB", 1): "both"})
+    require(compute == {"CBV"} and not graphics and ia == {"IB"}, (compute, graphics, ia))
+    (work / "analysis-format-aliases").unlink()
     (work / "analysis-read-only-depth").touch()
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
@@ -393,7 +449,7 @@ def run_analysis_options(client, target, work):
     (work / "analysis-mixed-depth").touch()
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
-    print("PASS DX12 analysis options in nine WARP captures, exact IA data and writable/read-only/mixed depth states")
+    print("PASS DX12 analysis options in twelve WARP captures, exact IA bytes and typed text, per-draw format aliases and depth states")
 
 
 def run(client, target, work):

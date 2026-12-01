@@ -50,7 +50,7 @@ public:
 	}
 
 	static bool WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
-		bool binary, bool text, const void *data, UINT64 bytes, UINT stride);
+		unsigned formats, const void *data, UINT64 bytes, UINT stride);
 
 	static bool GetPath(wchar_t *path, size_t pathCount)
 	{

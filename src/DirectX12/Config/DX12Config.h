@@ -618,8 +618,7 @@ struct InputLayoutCommand {
 
 struct NamedBufferDump {
 	std::wstring label;
-	bool binary = false;
-	bool text = false;
+	unsigned formats = 0;
 };
 
 class CommandListAction
@@ -1225,15 +1224,14 @@ inline bool ParseNamedBufferDump(const std::wstring &value, const std::wstring &
 		const auto end = value.find_first_of(L" \t", pos);
 		const auto option = IniDocumentText::ToLower(value.substr(pos, end - pos));
 		if (option == L"buf")
-			dump.binary = true;
+			dump.formats |= DX12AnalysisOptions::Binary;
 		else if (option == L"txt")
-			dump.text = true;
+			dump.formats |= DX12AnalysisOptions::Text;
 		else {
 			action.resource = value.substr(pos);
 			if (section.empty() || !MigotoIniCommandListUtils::IsResourceAssignmentKey(action.resource))
 				return false;
-			if (!dump.binary && !dump.text)
-				dump.binary = dump.text = true;
+			dump.formats = DX12AnalysisOptions::BufferFormats(dump.formats, false);
 			dump.label = L"[" + section + L"]-" + action.resource;
 			for (auto &ch : dump.label)
 				if (ch < 32 || wcschr(L"<>:\"/\\|?*", ch))

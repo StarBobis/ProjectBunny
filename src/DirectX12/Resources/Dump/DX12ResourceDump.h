@@ -5,6 +5,7 @@
 #include "../DX12Runtime.h"
 #include "../../Core/CommandState/DX12AnalysisOptions.h"
 #include <d3d11.h>
+#include <set>
 
 class DX12ResourceDump
 {
@@ -98,10 +99,13 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 	if (!selection.masks[0].empty() || !selection.masks[1].empty()) {
 		using namespace DX12AnalysisOptions;
 		std::erase_if(iaBuffers, [&](const auto &buffer) {
-			return !selection.Includes(buffer.drawId, 0, buffer.role == "VB" ? Vb : Ib);
+			const unsigned opts = selection.Options(buffer.drawId, 0);
+			return !(opts & (buffer.role == "VB" ? Vb : Ib)) || !BufferFormats(opts, true);
 		});
 		std::erase_if(outputBindings, [&](const auto &binding) {
-			return !selection.Includes(binding.drawId, binding.dispatchId, binding.kind == "RTV" ? Rt : Depth);
+			const unsigned opts = selection.Options(binding.drawId, binding.dispatchId);
+			return !(opts & (binding.kind == "RTV" ? Rt : Depth)) ||
+				(binding.descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !BufferFormats(opts, true));
 		});
 		std::erase_if(bindings, [&](const auto &binding) {
 			const std::string_view name = DX12ResourceDumpCore::BindingKindName(binding);
@@ -109,7 +113,9 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 			if (name == DescriptorKind::CBV) kind = Cb;
 			else if (name == DescriptorKind::SRV) kind = Srv;
 			else if (name == DescriptorKind::UAV) kind = Rt;
-			return !selection.Includes(binding.drawId, binding.dispatchId, kind);
+			const unsigned opts = selection.Options(binding.drawId, binding.dispatchId);
+			const bool buffer = binding.rootDescriptor || binding.descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+			return opts != DefaultOptions && (!(opts & kind) || (buffer && !BufferFormats(opts, true)));
 		});
 	}
 
@@ -518,15 +524,37 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 	UINT computeBindingFilesFailed = 0;
 	bool readbackCopyOk = true;
 	bool copyBatchAborted = false;
-	std::unordered_map<std::string, std::wstring> dedupePathByKey;
-	std::unordered_set<std::wstring> loggedFileDumps;
+	std::vector<std::vector<DumpTask *>> aliases(tasks.size());
+	auto selectFormats = [&](DumpTask &task) {
+		const bool ia = task.sourceKind == DumpTaskSource::InputAssembler;
+		const unsigned options = ia ? selection.Options(task.iaBuffer.drawId, 0) :
+			selection.Options(task.binding.drawId, task.binding.dispatchId);
+		task.bufferFormats = DX12AnalysisOptions::BufferFormats(options, true);
+	};
+	for (DumpTask &alias : duplicateTasks) {
+		if (!IsDiscoveryDuplicateTask(alias)) {
+			selectFormats(alias);
+			aliases[canonicalTaskByKey.at(alias.dedupeKey)].push_back(&alias);
+		}
+	}
+	DX12ResourceDumpFileWriter::TextViews textViews;
+	std::set<std::pair<std::wstring, std::wstring>> loggedFileDumps;
+	auto logFiles = [&](const DumpTask &task, const char *status, const char *note) {
+		if (loggedFileDumps.emplace(task.primaryFile, task.textFile).second)
+			DX12FrameAnalysisManifest::WriteFileDump(task.primaryFile.c_str(), task.textFile.c_str(),
+				task.isTexture, task.copyBytes, status, note);
+		DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, status, task, task.desc,
+			task.sourceOffset, task.copyBytes, task.sourceState, task.stateKnown,
+			task.fileName.c_str(), task.primaryFile.c_str(), note, task.textFile.c_str());
+	};
 	copiedTasks = static_cast<UINT>(DX12ResourceDumpGpuCopy::ExecuteReadbackCopyTasks(
 		device,
 		queue,
 		&tasks,
 		&readbackCopyOk,
 		&copyBatchAborted));
-	for (DumpTask &task : tasks) {
+	for (size_t index = 0; index < tasks.size(); ++index) {
+		DumpTask &task = tasks[index];
 		if (task.isTexture && !task.ready && task.skipNote) {
 			DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "skipped", task, task.desc, task.sourceOffset,
 				task.copyBytes, task.sourceState, task.stateKnown, L"", L"", task.skipNote);
@@ -541,11 +569,10 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 		if (!ok && !task.skipNote) {
 			task.skipNote = copyBatchAborted ? "copy_aborted" : "copy_execute_failed";
 		}
-		std::wstring dedupePath;
 		if (ok) {
-			ok = DX12ResourceDumpFileWriter::MapAndWriteTask(dedupeDir, resourceDir, &task, &dedupePath);
-			if (ok && !task.dedupeKey.empty())
-				dedupePathByKey[task.dedupeKey] = dedupePath;
+			selectFormats(task);
+			ok = DX12ResourceDumpFileWriter::MapAndWriteTask(dedupeDir, &task,
+				aliases[index], textViews);
 		}
 
 		if (ok && task.isTexture)
@@ -565,13 +592,9 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 			continue;
 		}
 
-		if (loggedFileDumps.insert(dedupePath).second) {
-			DX12FrameAnalysisManifest::WriteFileDump(
-				dedupePath.c_str(), task.isTexture, task.copyBytes, "dumped", "");
-		}
-		DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "dumped", task, task.desc,
-			task.sourceOffset, task.copyBytes, task.sourceState, task.stateKnown,
-			task.fileName.c_str(), dedupePath.c_str(), "");
+		if (task.skipNote)
+			failed++;
+		logFiles(task, task.skipNote ? "partial" : "dumped", task.skipNote ? task.skipNote : "");
 	}
 
 	DX12FrameAnalysis::LogJsonFunc("ResourceCopyResult",
@@ -600,8 +623,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 				continue;
 			}
 		}
-		auto dedupeIt = dedupePathByKey.find(task.dedupeKey);
-		if (dedupeIt == dedupePathByKey.end()) {
+		if (task.primaryFile.empty()) {
 			if (copyBatchAborted) {
 				skipped++;
 				skippedAbortedDuplicateAliases++;
@@ -636,9 +658,9 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 		linked++;
 		if (DX12ResourceDump::IsComputeCbvSrvUavBufferTask(task))
 			computeBindingFilesLinked++;
-		DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "linked", task, task.desc,
-			task.sourceOffset, task.copyBytes, task.sourceState, task.stateKnown,
-			task.fileName.c_str(), dedupeIt->second.c_str(), "already_dumped");
+		if (task.skipNote)
+			failed++;
+		logFiles(task, task.skipNote ? "partial" : "linked", task.skipNote ? task.skipNote : "already_dumped");
 	}
 
 	for (const DumpTask &task : skippedTasks) {
