@@ -899,6 +899,15 @@ public:
 			[&](float &value) { value = parser.Parse(); return parser.ok; });
 	}
 
+	static std::optional<float> ReadStaticIniFloat(const std::wstring &text, std::wstring_view iniNamespace = {},
+		std::optional<unsigned> huntingMode = {}, GlobalVariables *declarations = nullptr)
+	{
+		float value;
+		if (migoto::ReadIniFloatLiteral(text.c_str(), value))
+			return value;
+		return ReadStaticIniExpression(text, iniNamespace, huntingMode, declarations);
+	}
+
 	static std::optional<int> ReadStaticIniInteger(const std::wstring &text, std::wstring_view iniNamespace = {},
 		std::optional<unsigned> huntingMode = {}, GlobalVariables *declarations = nullptr)
 	{

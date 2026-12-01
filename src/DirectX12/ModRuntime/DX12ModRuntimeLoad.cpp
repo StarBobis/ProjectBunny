@@ -1627,6 +1627,7 @@ bool DX12ModRuntimeLoad(
 	auto parseDeclaredSections = [&](Vm::GlobalVariables &declarations) {
 		resourceLimits = Bunny::MigotoResourceParser::ParseSections(iniLoad.document, resources, resourceColorSpace,
 			huntingMode, declarations, iniLoad.warnings);
+		keyBindings = Bunny::MigotoKeyBindingUtils::ReadIniParamOverrides(iniLoad.document, &iniLoad.warnings, huntingMode, &declarations);
 		Bunny::ReadPresetSettings(presets, iniLoad.document, iniLoad.warnings, huntingMode, declarations);
 		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings, &declarations);
 		const Bunny::ShaderFilterParseContext context{huntingMode, &declarations};
@@ -1700,7 +1701,7 @@ bool DX12ModRuntimeLoad(
 	shaderFixes.Scan();
 	if (shaderFixes.scanError)
 		DX12_LOG("DX12ShaderFixes", "scan_error=%d directory=%S", shaderFixes.scanError.value(), shaderFixes.directory.c_str());
-	Bunny::MigotoKeyBindingUtils::ParseSections(iniLoad.document, &keyBindings, &iniLoad.warnings);
+	Bunny::MigotoKeyBindingUtils::ReadInputBindings(iniLoad.document, keyBindings, &iniLoad.warnings);
 	auto keyCommandLists = BuildKeyCommandLists(iniLoad.document, keyBindings, presets);
 	for (const auto &binding : keyBindings) {
 		for (const auto &trigger : binding.triggers)

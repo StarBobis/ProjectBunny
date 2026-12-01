@@ -29,15 +29,31 @@ public:
 		Cycle
 	};
 
+	struct OverrideStep
+	{
+		std::wstring expression;
+		std::optional<float> fixed;
+
+		bool Empty() const { return !fixed && expression.empty(); }
+
+		float Value(const std::wstring &iniNamespace) const
+		{
+			if (fixed)
+				return *fixed;
+			MigotoCommandVmUtils::ExpressionContext context;
+			context.iniNamespace = iniNamespace;
+			return static_cast<float>(MigotoCommandVmUtils::EvaluateExpression(context, expression));
+		}
+	};
+
 	class VariableValues
 	{
 	public:
 		std::wstring name;
 		std::wstring iniNamespace;
-		std::vector<std::wstring> values;
+		std::vector<OverrideStep> values;
 		std::wstring target;
 		std::optional<float> savedValue;
-		std::optional<float> fixedTarget; // Preset scalar values are evaluated during configuration loading.
 	};
 
 	class Trigger
@@ -135,7 +151,15 @@ public:
 	{
 		if (!bindings)
 			return;
-		bindings->clear();
+		*bindings = ReadIniParamOverrides(ini, warnings);
+		ReadInputBindings(ini, *bindings, warnings);
+	}
+
+	// Like DX11, snapshot numeric Key targets after global declarations and before Constants runs.
+	static std::vector<Binding> ReadIniParamOverrides(const IniDocument &ini, std::vector<std::wstring> *warnings,
+		std::optional<unsigned> huntingMode = {}, MigotoCommandVmUtils::GlobalVariables *declarations = nullptr)
+	{
+		std::vector<Binding> bindings;
 		std::vector<const IniSection *> sections;
 		for (const auto &section : ini.Sections()) {
 			if (StartsWithI(section.name, L"Key"))
@@ -148,7 +172,7 @@ public:
 		});
 		for (const auto *keySection : sections) {
 			const auto &section = *keySection;
-			Binding binding;
+			auto &binding = bindings.emplace_back();
 			binding.section = section.name;
 			binding.inputScope = section.inputScope;
 			binding.originalSection = section.originalName.empty() ? section.name : section.originalName;
@@ -156,6 +180,52 @@ public:
 			if (ini.GetString(section.name.c_str(), L"type", &type))
 				binding.type = ParseBindingType(type);
 
+			std::map<std::wstring, VariableValues> parameters;
+			for (const auto &entry : section.entries) {
+				migoto::IniParameterName parameter;
+				if (!entry.hasEquals || !migoto::ParseIniParameterName(entry.key.c_str(), parameter))
+					continue;
+				const auto *setting = section.FindFirstSetting(entry.key.c_str());
+				if (!setting)
+					continue;
+				const auto target = std::wstring(1, parameter.component) + std::to_wstring(parameter.index);
+				const auto text = IniDocumentText::ToLower(IniDocumentText::Trim(setting->value));
+				const bool cycle = binding.type == BindingType::Cycle;
+				const auto fields = cycle ? SplitCommaValues(text) : std::vector<std::wstring>{text};
+				std::vector<OverrideStep> steps;
+				for (const auto &field : fields) {
+					std::optional<float> number;
+					if (cycle) {
+						// DX11's cycle parser accepts the numeric prefix of a field.
+						float value;
+						if (swscanf_s(field.c_str(), L"%f", &value) == 1)
+							number = value;
+					} else {
+						number = MigotoCommandVmUtils::ReadStaticIniFloat(field, setting->iniNamespace, huntingMode, declarations);
+					}
+					if (!number && !field.empty() && warnings)
+						warnings->push_back(section.name + L": invalid " + entry.key + L"=" + field);
+					if (number == FLT_MAX)
+						number.reset();
+					steps.push_back({{}, number});
+				}
+				if (!cycle && steps.front().Empty())
+					continue;
+				// Different spellings of a component share one transition and one saved value.
+				auto &variable = parameters[target];
+				variable.name = variable.target = target;
+				variable.values = std::move(steps);
+			}
+			for (auto &[name, variable] : parameters)
+				binding.variables.push_back(std::move(variable));
+		}
+		return bindings;
+	}
+
+	static void ReadInputBindings(const IniDocument &ini, std::vector<Binding> &bindings, std::vector<std::wstring> *warnings)
+	{
+		for (auto &binding : bindings) {
+			const auto &section = *ini.FindSection(binding.section.c_str());
 			bool havePressDelay = false, haveReleaseDelay = false, haveCondition = false;
 			bool usesWindowSnapshot = false;
 			for (const IniEntry &entry : section.entries) {
@@ -249,9 +319,10 @@ public:
 					if (MigotoCommandVmUtils::IsLockedGlobal(context, variable.name))
 						continue;
 					variable.target = MigotoCommandVmUtils::ResolveGlobalName(variable.name, variable.iniNamespace);
-					variable.values = SplitCommaValues(value);
+					for (auto &field : SplitCommaValues(value))
+						variable.values.push_back({std::move(field), {}});
 					if (!variable.name.empty())
-						binding.variables.push_back(variable);
+						binding.variables.push_back(std::move(variable));
 					continue;
 				}
 			}
@@ -263,9 +334,9 @@ public:
 				// DX11 registers all cycle-back callbacks before forward callbacks.
 				if (binding.type == BindingType::Cycle)
 					std::stable_partition(triggers.begin(), triggers.end(), [](const Trigger &t) { return t.reverse; });
-				bindings->push_back(std::move(binding));
 			}
 		}
+		std::erase_if(bindings, [](const Binding &binding) { return binding.triggers.empty(); });
 	}
 
 	template<class ReadKey>
@@ -397,9 +468,10 @@ public:
 		return binding.cycle.Advance(count, back);
 	}
 
-	static const std::wstring &AtStep(const std::vector<std::wstring> &values, size_t index)
+	template<class T>
+	static const T &AtStep(const std::vector<T> &values, size_t index)
 	{
-		static const std::wstring empty;
+		static const T empty{};
 		return values.empty() ? empty : values[(std::min)(index, values.size() - 1)];
 	}
 
@@ -456,8 +528,8 @@ public:
 		const int duration = settings.durations.empty() ? 0 : settings.durations[(std::min)(index, settings.durations.size() - 1)];
 		const auto curve = settings.curves.empty() ? migoto::TransitionType::LINEAR : settings.curves[(std::min)(index, settings.curves.size() - 1)];
 		for (auto &variable : binding.variables) {
-			const auto &expression = AtStep(variable.values, index);
-			if ((!variable.fixedTarget && expression.empty()) || MigotoCommandVmUtils::IsLockedGlobal({}, variable.target))
+			const auto &step = AtStep(variable.values, index);
+			if (step.Empty() || MigotoCommandVmUtils::IsLockedGlobal({}, variable.target))
 				continue;
 			float target;
 			if (release) {
@@ -473,10 +545,7 @@ public:
 					variable.savedValue = state.Target(variable.target);
 					state.saves[variable.target].Save(*variable.savedValue);
 				}
-				MigotoCommandVmUtils::ExpressionContext context;
-				context.iniNamespace = variable.iniNamespace;
-				target = variable.fixedTarget ? *variable.fixedTarget :
-					static_cast<float>(MigotoCommandVmUtils::EvaluateExpression(context, expression));
+				target = step.Value(variable.iniNamespace);
 			}
 			const float current = static_cast<float>(MigotoCommandVmUtils::LookupVariable({}, variable.target));
 			state.pending[variable.target].Schedule(current, target, now, duration, curve);
@@ -497,14 +566,12 @@ public:
 
 	static bool CycleStepMatches(const Binding &binding, const FrameState &state, size_t index)
 	{
-		MigotoCommandVmUtils::ExpressionContext context;
 		for (const auto &variable : binding.variables) {
-			const auto &expression = AtStep(variable.values, index);
-			if (expression.empty())
+			const auto &step = AtStep(variable.values, index);
+			if (step.Empty())
 				continue;
-			context.iniNamespace = variable.iniNamespace;
-			const auto expected = MigotoCommandVmUtils::EvaluateExpression(context, expression);
-			if (state.Target(variable.target) != static_cast<float>(expected))
+			const float expected = step.Value(variable.iniNamespace);
+			if (state.Target(variable.target) != expected)
 				return false;
 		}
 		return true;
