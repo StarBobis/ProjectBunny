@@ -2196,8 +2196,39 @@ void TestBarrierGroups(ID3D12Device *device)
 
 #include "analysis_resource_lifetime.inc"
 
+void TestFrameAnalysisDumpHash()
+{
+	const uint16_t indices[] = {0, 1, 2};
+	DumpTask task;
+	auto &desc = task.desc;
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	desc.Width = task.copyBytes = sizeof(indices);
+	desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	const auto hash = [&](const auto &data) { return DX12ResourceDumpFileWriter::HashDumpTaskData(task, data); };
+	constexpr uint32_t original = 0xe6b58e2d;
+	Require(hash(indices) == original, "zero-padded F8 index buffer hash changed");
+
+	using Desc = D3D12_RESOURCE_DESC;
+	auto *bytes = reinterpret_cast<unsigned char *>(&desc);
+	constexpr size_t dimensionEnd = offsetof(Desc, Dimension) + sizeof(desc.Dimension);
+	constexpr size_t flagsEnd = offsetof(Desc, Flags) + sizeof(desc.Flags);
+	std::fill(bytes + dimensionEnd, bytes + offsetof(Desc, Alignment), 0x5a);
+	std::fill(bytes + flagsEnd, bytes + sizeof(Desc), 0xa5);
+	Require(hash(indices) == original, "F8 file hash includes resource descriptor padding");
+	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	Require(hash(indices) != original, "F8 file hash omitted resource flags");
+	desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+	++task.sourceOffset;
+	Require(hash(indices) != original, "F8 file hash omitted source offset");
+	task.sourceOffset = 0;
+	const uint16_t changed[] = {0, 2, 1};
+	Require(hash(changed) != original, "F8 file hash omitted index bytes");
+}
+
 void TestAsyncBarrierCollect(ID3D12Device *device)
 {
+	TestFrameAnalysisDumpHash();
 	TestAnalysisResourceLifetime(device);
 	const auto a = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
 	const auto b = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);

@@ -4,6 +4,9 @@
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
 #include <d3d11.h>
+#include <array>
+#include <cstddef>
+#include <cstring>
 #include "../../Core/CommandState/DX12AnalysisBufferFormats.h"
 
 class DX12ResourceDumpFileWriter
@@ -210,8 +213,26 @@ static bool WriteBufferTextFile(const wchar_t *path, const DumpTask &task, const
 
 static uint32_t HashDumpTaskData(const DumpTask &task, const void *mappedData)
 {
-	uint32_t hash = 0;
-	hash = DX12ResourceDumpCore::HashBytes(hash, &task.desc, sizeof(task.desc));
+	// Preserve the original CRC layout for zero-padded descriptors. GetDesc()
+	// supplies the field values, but its ABI padding can vary between calls.
+	using Desc = D3D12_RESOURCE_DESC;
+	const Desc &desc = task.desc;
+	std::array<uint8_t, sizeof(Desc)> bytes{};
+	const auto put = [&](size_t offset, const auto &value) {
+		std::memcpy(bytes.data() + offset, &value, sizeof(value));
+	};
+	put(offsetof(Desc, Dimension), desc.Dimension);
+	put(offsetof(Desc, Alignment), desc.Alignment);
+	put(offsetof(Desc, Width), desc.Width);
+	put(offsetof(Desc, Height), desc.Height);
+	put(offsetof(Desc, DepthOrArraySize), desc.DepthOrArraySize);
+	put(offsetof(Desc, MipLevels), desc.MipLevels);
+	put(offsetof(Desc, Format), desc.Format);
+	put(offsetof(Desc, SampleDesc) + offsetof(DXGI_SAMPLE_DESC, Count), desc.SampleDesc.Count);
+	put(offsetof(Desc, SampleDesc) + offsetof(DXGI_SAMPLE_DESC, Quality), desc.SampleDesc.Quality);
+	put(offsetof(Desc, Layout), desc.Layout);
+	put(offsetof(Desc, Flags), desc.Flags);
+	uint32_t hash = DX12ResourceDumpCore::HashBytes(0, bytes.data(), bytes.size());
 	hash = DX12ResourceDumpCore::HashBytes(hash, &task.sourceOffset, sizeof(task.sourceOffset));
 	hash = DX12ResourceDumpCore::HashBytes(hash, &task.copyBytes, sizeof(task.copyBytes));
 	hash = DX12ResourceDumpCore::HashBytes(hash, &task.isTexture, sizeof(task.isTexture));
