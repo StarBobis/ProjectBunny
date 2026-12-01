@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../Core/CommandState/DX12AnalysisOptions.h"
 #include "IniInputScope.h"
 
 #include "Core/DX12Diagnostics.h"
@@ -570,7 +571,8 @@ enum class CommandListActionKind
 	SignalPreset,
 	HandlingAbort,
 	SetInputLayoutElement,
-	ResetCustomShaderLimit
+	ResetCustomShaderLimit,
+	AnalyseOptions
 };
 
 inline bool IsAutomaticDraw(CommandListActionKind kind)
@@ -1125,6 +1127,11 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		action->kind = CommandListActionKind::SignalPreset;
 		action->presetCommand = entry ? entry->presetCommand : nullptr;
 		return bool(action->presetCommand);
+	}
+	if (key == L"analyse_options" || key == L"pre analyse_options") {
+		action->kind = CommandListActionKind::AnalyseOptions;
+		action->args[0] = DX12AnalysisOptions::Parse(value);
+		return true;
 	}
 	if (key == L"clear" || key == L"pre clear")
 		return ParseNamedUavClear(value, *action);

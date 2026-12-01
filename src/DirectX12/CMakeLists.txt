@@ -2,6 +2,7 @@
 # DirectX12 - d3d12.dll proxy and minimal DXGI/Present hook
 # ============================================================
 add_library(DirectX12 SHARED
+    Runtime/DX12AnalysisOptions.cpp
     # Layered module headers (later layers include earlier ones)
     DX12Core.h
     DX12Hooks.h
@@ -300,9 +301,13 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     target_compile_features(dx12_mcp_live PRIVATE cxx_std_20)
     target_link_libraries(dx12_mcp_live PRIVATE dxgi.lib d3dcompiler.lib user32.lib)
     set_target_msvc_options(dx12_mcp_live)
-    if(DX12_RELEASE_TIMING)
-        find_package(Python3 QUIET COMPONENTS Interpreter)
-        if(Python3_Interpreter_FOUND)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME dx12_analysis_options_capture
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py" --analysis-options-only
+            --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live>)
+        set_tests_properties(dx12_analysis_options_capture PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
+        if(DX12_RELEASE_TIMING)
             add_test(NAME dx12_mcp_live
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/test-dx12-mcp.py"
                 --dll $<TARGET_FILE:DirectX12> --workload $<TARGET_FILE:dx12_mcp_live>)

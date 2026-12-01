@@ -75,6 +75,10 @@ inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 	const Bunny::CustomShaderFrameLimits *frameLimits = nullptr)
 {
 	switch (action.kind) {
+	case Bunny::CommandListActionKind::AnalyseOptions:
+		if (vm.Active())
+			DX12AnalysisOptions::Call::Trigger(action.args[0]);
+		return true;
 	case Bunny::CommandListActionKind::SignalPreset:
 		if (vm.Active() && action.presetCommand)
 			action.presetCommand->Run();
@@ -2396,7 +2400,8 @@ public:
 			}
 			return true;
 		}
-		if (action.kind == Bunny::CommandListActionKind::SignalPreset && !mExecuteCommands) {
+		if ((action.kind == Bunny::CommandListActionKind::SignalPreset ||
+			action.kind == Bunny::CommandListActionKind::AnalyseOptions) && !mExecuteCommands) {
 			observedDynamicCommandState = true;
 			return true;
 		}

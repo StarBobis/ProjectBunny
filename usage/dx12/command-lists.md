@@ -158,7 +158,7 @@ clear = ResourceCounters 0xffffffff
 
 ## 不可套用的命令
 
-当前没有 DX11 通用的 `store`、`dump`、`analyse_options`、命令列表 `ref` 回调、池重置等功能。导出使用内置 F8/F9。
+F8 录制期间可用 `analyse_options` 控制当前绘制、派发及后续调用导出的资源，见[帧分析](./frame-analysis#按调用选择导出资源)。`store`、通用 `dump`、命令列表 `ref` 回调和池重置仍待实现。
 
 
 ## 用 Preset 按帧覆盖变量

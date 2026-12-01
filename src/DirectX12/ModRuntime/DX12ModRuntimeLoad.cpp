@@ -1069,6 +1069,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::LocalVariableAssignment:
 		case Bunny::CommandListActionKind::SetShaderConstant:
 		case Bunny::CommandListActionKind::SetIndexBuffer:
+		case Bunny::CommandListActionKind::AnalyseOptions:
 		case Bunny::CommandListActionKind::ResetCustomShaderLimit:
 		case Bunny::CommandListActionKind::SetInputLayoutElement:
 		case Bunny::CommandListActionKind::SetVertexBuffer:
@@ -1173,6 +1174,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::LocalVariableAssignment:
 	case Bunny::CommandListActionKind::SetShaderConstant:
 	case Bunny::CommandListActionKind::SetIndexBuffer:
+	case Bunny::CommandListActionKind::AnalyseOptions:
 	case Bunny::CommandListActionKind::ResetCustomShaderLimit:
 	case Bunny::CommandListActionKind::SetInputLayoutElement:
 	case Bunny::CommandListActionKind::SetVertexBuffer:
@@ -1480,6 +1482,23 @@ bool DX12ModRuntimeLoad(
 		iniLoad.errors.empty() && iniLoad.includesComplete;
 	// Preserve DX11 load order when multiple valid options sample random().
 	DX12HuntingHotkeys::Bindings huntingKeys;
+	for (const auto &section : iniLoad.document.Sections()) {
+		using Text = MigotoIniCommandListUtils;
+		if (!Text::IsExplicitCommandListSection(section.name) && !Text::StartsWithI(section.name, L"ShaderOverride") &&
+			!Text::StartsWithI(section.name, L"TextureOverride") && !(Text::StartsWithI(section.name, L"ShaderRegex") &&
+			Bunny::MigotoShaderRegexParserText::IsShaderRegexMainSection(section.name)))
+			continue;
+		for (const auto &entry : section.entries) {
+			const auto key = Bunny::IniDocumentText::ToLower(entry.key);
+			if (key != L"analyse_options" && key != L"pre analyse_options" && key != L"post analyse_options")
+				continue;
+			std::wstring unknown;
+			DX12AnalysisOptions::Parse(entry.value, &unknown);
+			if (!unknown.empty())
+				iniLoad.warnings.push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+					L" unsupported analyse_options token: " + unknown);
+		}
+	}
 	huntingKeys.ReadForegroundSettings(iniLoad.document, iniLoad.warnings);
 	Bunny::MigotoResourceParser::ParseSections(iniLoad.document, &resources, &iniLoad.warnings);
 	const auto cleanup = Bunny::DX12ConstantsVmUtils::ReadCleanupPolicy(iniLoad.document);

@@ -25,7 +25,8 @@
 | `random(上限)` | 可用，支持变量、负上限和嵌套表达式 |
 | `locked` | 待实现 |
 | clear | 可清除命名的可写计算缓冲区，见[命令列表](./command-lists) |
-| store、dump、analyse_options | 无同等通用命令，抓取用 F8/F9 |
+| analyse_options | F8 捕获支持按绑定选取资源和 `persist`，见[帧分析](./frame-analysis#按调用选择导出资源) |
+| store、通用 dump | 抓取使用 F8/F9 |
 | Preset 标量覆盖、激活条件、逐帧触发与排除 | 支持命名空间、命令去重、线性和余弦过渡，见[命令列表](./command-lists#用-preset-按帧覆盖变量) |
 | 输入暂停模式、DX11 全局 Device/Rendering/Logging | 不按 DX11 语义执行 |
 | 显式实例绘制 | 替换绘制支持 `drawinstanced` 和 `drawindexedinstanced`。独立 Present 图形元素支持前者 |

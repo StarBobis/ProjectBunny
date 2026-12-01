@@ -3,6 +3,7 @@
 // Draw hook flow.
 // Split out of DX12Hooks.h; include that umbrella header from existing code.
 
+#include "../Core/CommandState/DX12AnalysisOptions.h"
 #include "../DX12Core.h"
 
 #include "Nektra/NktHookLib.h"
@@ -225,6 +226,9 @@ public:
 			(runtimeState ?
 				DX12CommandListRuntime::GetTrackingState(runtimeState).recordBindingEvents :
 				DX12CommandListStateCapture::ShouldRecordBindingEvents());
+		std::optional<DX12AnalysisOptions::Call> analysisCall;
+		if ((flagsWord & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) && DX12FrameAnalysisState::IsCapturing())
+			analysisCall.emplace();
 		if (shouldRecordBindingEvents)
 			RecordBindingDraw(commandList, draw);
 		if (huntEnabled) {
