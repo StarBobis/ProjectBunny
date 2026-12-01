@@ -13,7 +13,7 @@ void TestDrawOverrideGate(ID3D12Device *wrappedDevice, ID3D12PipelineState *pipe
 	const D3D12_INDEX_BUFFER_VIEW index{input->GetGPUVirtualAddress(), 128, DXGI_FORMAT_R16_UINT};
 	const UINT indexHash = DX12HashIaBufferContentView(index.BufferLocation, index.SizeInBytes, 0, index.Format, 0);
 	Require(indexHash, "configured index resource hash");
-	auto load = [&](const char *slots, UINT hash, bool invalid = false, const char *predicate = "match_instance_count=2") {
+	auto load = [&](const char *slots, UINT hash, bool invalid = false, const char *predicate = "match_instance_count=2", const char *dimensions = nullptr) {
 		std::ofstream ini(path);
 		if (slots)
 			ini << "[Rendering]\ndraw_has_override_slots=" << slots << "\n";
@@ -21,8 +21,14 @@ void TestDrawOverrideGate(ID3D12Device *wrappedDevice, ID3D12PipelineState *pipe
 			"[ShaderOverrideGate]\nhash=" << std::hex << psHash << "\nrun=CommandListGate\npost=CommandListAfterGate\n"
 			"[CommandListGate]\n$gate_pre=draw_has_override\nif draw_has_override\n$gate_visits=$gate_visits+1\nendif\n"
 			"[CommandListAfterGate]\n$gate_post=draw_has_override\n";
-		if (hash)
-			ini << "[TextureOverrideCandidate]\nhash=" << std::setw(8) << std::setfill('0') << hash << "\n" << predicate << "\n";
+		if (hash || dimensions) {
+			ini << "[TextureOverrideCandidate]\n";
+			if (hash)
+				ini << "hash=" << std::setw(8) << std::setfill('0') << hash << "\n";
+			if (dimensions)
+				ini << dimensions << "\n";
+			ini << predicate << "\n";
+		}
 		ini.close();
 		bool warning = false;
 		Require(DX12ModRuntimeLoad(path.c_str(), nullptr, &warning) && (!invalid || warning), "load draw gate configuration");
@@ -97,6 +103,11 @@ void TestDrawOverrideGate(ID3D12Device *wrappedDevice, ID3D12PipelineState *pipe
 	draw(2, true);
 	load("ps-t3", 0x01234567, false, "match_index_count=0");
 	draw(1, true);
+	load("ps-t3", 0, false, "match_instance_count=2", "match_width=1\nmatch_height=1");
+	draw(2, true);
+	draw(1, false);
+	load("ps-t3", 0, false, "match_instance_count=2", "match_width=2");
+	draw(2, false);
 	load("ps-t3", 0);
 	draw(2, false);
 	bool window = false;

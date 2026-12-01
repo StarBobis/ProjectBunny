@@ -50,6 +50,7 @@ class DX12CommandExecutionRuntimeSnapshot
 
 public:
 	DX12DrawOverrideGateConfig drawOverrideGate;
+	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits;
 	bool anyTextureOverridePreRuntimeEffect = false;
 	bool anyTextureOverridePostRuntimeEffect = false;
 	std::unordered_map<std::wstring, bool> commandListRuntimeEffect;
@@ -61,6 +62,7 @@ public:
 		textureOverridesBySectionId;
 	std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>
 		textureOverridesByHash;
+	std::vector<DX12TriggeredTextureOverride> textureOverridesByDimensions;
 	std::vector<DX12TriggeredTextureOverride>
 		textureOverridesWithoutDrawContext;
 	std::vector<DX12TriggeredTextureOverride>

@@ -26,6 +26,20 @@ public:
 		return identity;
 	}
 
+	static void UpdateTextureMatchResolution(IDXGISwapChain *swapChain)
+	{
+		DXGI_SWAP_CHAIN_DESC desc{};
+		if (swapChain && SUCCEEDED(swapChain->GetDesc(&desc))) {
+			// A secondary chain can be resized on another thread. Confirm the
+			// identity under the lock before publishing its new dimensions.
+			IUnknown *identity = GetSwapChainIdentity(swapChain);
+			AcquireSRWLockShared(&PrimarySwapChainLock);
+			if (PrimarySwapChainIdentity == identity)
+				DX12SetTextureMatchResolution(desc.BufferDesc.Width, desc.BufferDesc.Height);
+			ReleaseSRWLockShared(&PrimarySwapChainLock);
+		}
+	}
+
 	static bool IsPrimarySwapChain(const char *api, IDXGISwapChain *swapChain)
 	{
 		if (!swapChain)
@@ -50,6 +64,7 @@ public:
 		ReleaseSRWLockExclusive(&PrimarySwapChainLock);
 
 		if (selected) {
+			UpdateTextureMatchResolution(swapChain);
 			InterlockedExchange(&SecondarySwapChainLogged, 0);
 			DX12_LOG_FLUSH("DX12PrimarySwapChain",
 				"\"event\":\"select\",\"api\":\"%s\",\"swapchain\":\"%p\",\"identity\":\"%p\"",
@@ -71,6 +86,7 @@ public:
 		if (PrimarySwapChainIdentity == identity) {
 			PrimarySwapChainObject.store(nullptr, std::memory_order_release);
 			PrimarySwapChainIdentity = nullptr;
+			DX12SetTextureMatchResolution(0, 0);
 			forgotten = true;
 		}
 		ReleaseSRWLockExclusive(&PrimarySwapChainLock);

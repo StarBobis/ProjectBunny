@@ -404,7 +404,11 @@ void DX12InvalidateBufferContent(ID3D12Resource *resource);
 bool DX12CacheTextureHash(
 	ID3D12Resource *resource, uint32_t hash, const D3D12_RESOURCE_DESC *desc, const char *source);
 bool DX12TryGetTextureHash(ID3D12Resource *resource, uint32_t *hash);
-UINT64 DX12GetTextureHashGeneration();
+// Descriptor match caches depend on both published content hashes and the
+// primary swap chain dimensions used by res_width / res_height.
+UINT64 DX12GetTextureMatchGeneration();
+UINT64 DX12GetTextureMatchResolution();
+void DX12SetTextureMatchResolution(UINT width, UINT height);
 void DX12InvalidateTextureHash(ID3D12Resource *resource);
 void DX12SetReadbackPending(ID3D12Resource *resource, bool texture, bool begin);
 

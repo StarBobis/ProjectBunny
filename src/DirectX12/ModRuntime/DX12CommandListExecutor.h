@@ -71,9 +71,16 @@ const DX12IaBufferHash *FindIaVertexSlot(
 
 
 inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
-	const Bunny::CommandListAction &action, bool includePost)
+	const Bunny::CommandListAction &action, bool includePost,
+	const Bunny::CustomShaderFrameLimits *frameLimits = nullptr)
 {
 	switch (action.kind) {
+	case Bunny::CommandListActionKind::ResetCustomShaderLimit:
+		if (vm.Active()) {
+			if (auto *limit = Bunny::FindCustomShaderFrameLimit(frameLimits, action.commandList, &action.value))
+				limit->Reset();
+		}
+		return true;
 	case Bunny::CommandListActionKind::ControlFlow: {
 		DX12_PROF_STAGE_SCOPE(ModVmEvaluateBranch);
 		vm.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
@@ -784,8 +791,11 @@ public:
 			return false;
 		}
 		DX12_PROF_STAGE_SCOPE(DrawModSetDescriptorResource);
-		if (target.stage == Bunny::CommandListShaderStage::Compute)
-			RememberCustomComputeResource(target, resourceName);
+		if (target.stage == Bunny::CommandListShaderStage::Compute) {
+			observedDynamicCommandState |= preserveSrvOnNull;
+			if (!RememberCustomComputeResource(target, resourceName, preserveSrvOnNull))
+				return true;
+		}
 		const DX12TextureOverrideTargetCacheKey cacheKey = {
 			static_cast<uint32_t>(target.kind),
 			static_cast<uint32_t>(target.stage),
@@ -1188,7 +1198,7 @@ public:
 					return;
 				}
 				ResolveGraphicsSrvBindings(
-					mCommandList,
+					!snapshot->textureOverridesByHash.empty(), mCommandList,
 					mDevice,
 					bindings,
 					&resolvedBindings);
@@ -1461,6 +1471,16 @@ public:
 		return mTextureOverrideRuntimeSnapshot;
 	}
 
+	// A nested run and a reset must consult the same load generation as this executor's plans.
+	std::shared_ptr<const Bunny::CommandListConfig> SnapshotCommandListConfig(const std::wstring &name)
+	{
+		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+		if (!snapshot)
+			return {};
+		const auto found = snapshot->commandLists.find(name);
+		return found == snapshot->commandLists.end() ? nullptr : found->second;
+	}
+
 	std::shared_ptr<const DX12CompiledTextureOverridePlan>
 	GetCompiledTextureOverridePlan(const Bunny::TextureOverrideConfig &config)
 	{
@@ -1524,12 +1544,16 @@ public:
 		return found != snapshot->end() && found->second.IsComputeOnly();
 	}
 
-	void RememberCustomComputeResource(const Bunny::CommandListTarget &target, const std::wstring &name)
+	bool RememberCustomComputeResource(const Bunny::CommandListTarget &target, const std::wstring &name, bool unlessNull)
 	{
+		if (!mExecuteCommands)
+			return true;
 		const auto type = DescriptorRangeTypeForTarget(target.kind);
-		if (mExecuteCommands)
-			mComputeResources.insert_or_assign({type, target.slot},
-				DX12ComputeResourceRef::CaptureSlot(type, name, mDevice, mCommandList, mComputeSession.get()));
+		auto reference = DX12ComputeResourceRef::CaptureSlot(type, name, mDevice, mCommandList, mComputeSession.get(), unlessNull);
+		if (!reference)
+			return false;
+		mComputeResources.insert_or_assign({type, target.slot}, std::move(*reference));
+		return true;
 	}
 
 	bool DispatchCustomShader(const Bunny::DX12CustomShaderElementSpec &spec, const std::array<UINT, 3> &groups,
@@ -1575,7 +1599,7 @@ public:
 				(action.kind == Bunny::CommandListActionKind::SetShaderResource ||
 				 action.kind == Bunny::CommandListActionKind::SetConstantBuffer ||
 				 action.kind == Bunny::CommandListActionKind::SetUnorderedAccessView)) {
-				RememberCustomComputeResource(action.target, action.resource);
+				RememberCustomComputeResource(action.target, action.resource, action.preserveSrvOnNull);
 			} else if (action.kind == Bunny::CommandListActionKind::ResourceAssignment) {
 				ApplyResourceAssignment(action);
 			} else if (action.kind == Bunny::CommandListActionKind::Dispatch && action.argCount == 3) {
@@ -1627,7 +1651,10 @@ public:
 			const UINT64 descriptorQuerySerial =
 				(runtimeState && runtimeState->graphicsDescriptorQuerySerial) ?
 					runtimeState->graphicsDescriptorQuerySerial : 1;
-			if (!mShaderResourceOverrideBindingsByTarget.empty() || !TryLoadResolvedGraphicsSrvBindings(
+			const auto snapshot = GetTextureOverrideRuntimeSnapshot();
+			const bool needHashes = snapshot && !snapshot->textureOverridesByHash.empty();
+			// Across executors only fully hashed bindings may enter the shared cache.
+			if (!needHashes || !mShaderResourceOverrideBindingsByTarget.empty() || !TryLoadResolvedGraphicsSrvBindings(
 					runtimeState,
 					descriptorQuerySerial,
 					&mResolvedGraphicsSrvBindings)) {
@@ -1635,11 +1662,11 @@ public:
 					GetGraphicsSrvBindings();
 				if (bindings) {
 					ResolveGraphicsSrvBindings(
-						mCommandList,
+						needHashes, mCommandList,
 						mDevice,
 						*bindings,
 						&mResolvedGraphicsSrvBindings);
-					if (mShaderResourceOverrideBindingsByTarget.empty())
+					if (needHashes && mShaderResourceOverrideBindingsByTarget.empty())
 						StoreResolvedGraphicsSrvBindings(runtimeState, descriptorQuerySerial, mResolvedGraphicsSrvBindings);
 				}
 			}
@@ -1758,7 +1785,7 @@ public:
 
 			std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
 			ResolveGraphicsSrvBindings(
-				mCommandList,
+				!snapshot->textureOverridesByHash.empty(), mCommandList,
 				mDevice,
 				bindings,
 				&resolvedBindings);
@@ -2025,6 +2052,13 @@ public:
 		if (depth > 16)
 			return;
 		DX12_PROF_STAGE_SCOPE(DrawModRunCommandList);
+		if (commandList.frameLimit) {
+			observedDynamicCommandState = true;
+			if (!mExecuteCommands || !commandList.frameLimit->Enter()) {
+				mVm.computeDispatchSucceeded = false;
+				return;
+			}
+		}
 		if (RunCustomCompute(commandList, includePost))
 			return;
 		const CallerGraphicsScope graphicsScope(mCallerGraphicsStates, commandList.section);
@@ -2327,6 +2361,13 @@ public:
 
 	bool ApplyVmAction(const Bunny::CommandListAction &action, bool includePost)
 	{
+		if (action.kind == Bunny::CommandListActionKind::ResetCustomShaderLimit) {
+			observedDynamicCommandState = true;
+			const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+			if (mExecuteCommands && snapshot)
+				ApplyDx12CommandVmAction(mVm, action, includePost, snapshot->frameLimits.get());
+			return true;
+		}
 		if (action.kind == Bunny::CommandListActionKind::SetInputLayoutElement) {
 			observedDynamicCommandState = true;
 			if (mReplacement && mCommandList && mVm.Active() && action.inputLayout) {

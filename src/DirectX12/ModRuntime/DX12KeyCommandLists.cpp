@@ -15,7 +15,9 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 	return Bunny::RunCpuCommandPhase(gKeyCommandLists, name, post,
 		[](const std::wstring &section) { return !IsRegisteredCustomShaderElement(section); },
 		[&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
-			if (ApplyDx12CommandVmAction(vm, action, false) || action.kind != Bunny::CommandListActionKind::ResourceAssignment)
+			const auto *snapshot = action.kind == Bunny::CommandListActionKind::ResetCustomShaderLimit ?
+				LoadCommandExecutionRuntimeSnapshot() : nullptr;
+			if (ApplyDx12CommandVmAction(vm, action, false, snapshot ? snapshot->frameLimits.get() : nullptr) || action.kind != Bunny::CommandListActionKind::ResourceAssignment)
 				return;
 			if (!device && swapChain && action.preparedResourceReference && !action.preparedResourceReference->target.empty())
 				swapChain->GetDevice(IID_PPV_ARGS(&device));

@@ -3,6 +3,7 @@
 #include "IniLogicalExpression.h"
 #include <algorithm>
 #include <cstddef>
+#include <string>
 #include <vector>
 
 namespace migoto::logical {
@@ -16,9 +17,27 @@ struct Chain {
 	static size_t Key(size_t position, bool isAnd) { return position * 2 + isAnd; }
 };
 
+struct PrimarySpan {
+	size_t start, end;
+};
+
+struct EagerGroup {
+	size_t start;
+	std::vector<PrimarySpan> operands;
+};
+
 struct Plan {
 	std::vector<Chain> chains;
+	std::vector<EagerGroup> eagerGroups;
+	std::vector<std::wstring> variables;
 	bool valid = false;
+
+	const EagerGroup *FindEager(size_t start) const
+	{
+		const auto it = std::lower_bound(eagerGroups.begin(), eagerGroups.end(), start,
+			[](const EagerGroup &group, size_t pos) { return group.start < pos; });
+		return it != eagerGroups.end() && it->start == start ? &*it : nullptr;
+	}
 
 	const Chain *Find(size_t start, bool isAnd) const
 	{
@@ -34,12 +53,14 @@ struct Plan {
 class PlanBuilder {
 public:
 	Plan &plan;
+	bool collectEager;
+	std::vector<PrimarySpan> *operands = nullptr;
 	size_t nodes = 0;
 	size_t unsafeNodes = 0;
 	bool lastDrawType = false;
 	bool lastFiniteNonzeroLiteral = false;
 
-	explicit PlanBuilder(Plan &plan) : plan(plan) {}
+	PlanBuilder(Plan &plan, bool collectEager) : plan(plan), collectEager(collectEager) {}
 
 	void Operator(std::wstring_view op)
 	{
@@ -60,6 +81,8 @@ public:
 	void Identifier(std::wstring_view name)
 	{
 		++nodes;
+		if (collectEager && name.front() == L'$')
+			plan.variables.emplace_back(name);
 		lastDrawType = name == L"draw_type";
 		lastFiniteNonzeroLiteral = false;
 		if (name.front() == L'$' || lastDrawType || name == L"nan" || name == L"inf" || name == L"infinity" ||

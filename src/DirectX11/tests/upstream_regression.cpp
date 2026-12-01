@@ -990,8 +990,9 @@ int main(int argc, char** argv)
     else if (!(argc == 1 || (argc == 2 &&
         (!std::strcmp(argv[1], "--user32-hooks") || !std::strcmp(argv[1], "--full") || !std::strcmp(argv[1], "--texture-match-hooked") ||
          !std::strcmp(argv[1], "--texture-match") || !std::strcmp(argv[1], "--overlay-text") ||
-         !std::strcmp(argv[1], "--shader-regex-exclusions") || !std::strcmp(argv[1], "--depth-copy"))))) {
-        std::fputs("Usage: dx11_upstream_regression [--full | --audit-item F-NNN | --texture-match | --texture-match-hooked | --overlay-text | --shader-regex-exclusions | --depth-copy]\n", stderr);
+         !std::strcmp(argv[1], "--shader-regex-exclusions") || !std::strcmp(argv[1], "--depth-copy") ||
+         !std::strcmp(argv[1], "--ini-expressions"))))) {
+        std::fputs("Usage: dx11_upstream_regression [--full | --audit-item F-NNN | --texture-match | --texture-match-hooked | --overlay-text | --shader-regex-exclusions | --depth-copy | --ini-expressions]\n", stderr);
         return EXIT_FAILURE;
     }
     RegressionTlsScope runtime_tls;
@@ -1014,6 +1015,10 @@ int main(int argc, char** argv)
     }
     test_dx11_version_regression();
     try {
+        if (argc == 2 && std::string(argv[1]) == "--ini-expressions") {
+            test_dx11_ini_expression_regression();
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--user32-hooks") {
             test_dx11_user32_hooks();
             return 0;

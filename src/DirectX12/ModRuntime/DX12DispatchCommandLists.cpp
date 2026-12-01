@@ -6,6 +6,7 @@
 struct DX12DispatchPrograms {
 	std::unordered_map<std::wstring, Bunny::PhasedCommandList> lists;
 	DX12CustomShaderElementMap shaders;
+	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits;
 };
 
 struct DX12DispatchCommandPlan {
@@ -39,6 +40,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::DrawFromCaller:
 	case Kind::HandlingSkip:
 	case Kind::HandlingAbort:
+	case Kind::ResetCustomShaderLimit:
 	case Kind::ControlFlow:
 	case Kind::VariableAssignment:
 	case Kind::LocalVariableAssignment:
@@ -94,10 +96,10 @@ public:
 		return DX12DispatchWithResourceBindings(Device(), list, slots, *session, generation, groups, issue);
 	}
 
-	DX12ComputeResourceRef CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const std::wstring &name)
+	std::optional<DX12ComputeResourceRef> CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const Bunny::CommandListAction &action)
 	{
-		return DX12ComputeResourceRef::CaptureSlot(type, name, type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? Device() : nullptr,
-			list, executor ? executor->mComputeSession.get() : compute.get());
+		return DX12ComputeResourceRef::CaptureSlot(type, action.resource, type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? Device() : nullptr,
+			list, executor ? executor->mComputeSession.get() : compute.get(), action.preserveSrvOnNull);
 	}
 
 	UINT64 ResourceSize(const std::wstring &name, std::wstring_view iniNamespace) const
@@ -140,7 +142,7 @@ const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::ws
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,
 	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
-	bool &computeRegexCommands, bool &usesResourceBindings)
+	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings)
 {
 	std::vector<std::wstring> roots;
 	for (const auto &[hash, group] : overrides)
@@ -150,6 +152,7 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 			[](const auto &model) { return model.starts_with("cs_"); }))
 			roots.push_back(group.section);
 	auto programs = std::make_shared<DX12DispatchPrograms>();
+	programs->frameLimits = std::move(frameLimits);
 	programs->lists = Bunny::CompilePhasedCommandLists<decltype(programs->lists)>(ini, std::move(roots), true,
 		[](const auto &) { return true; }, SupportsDispatchAction);
 	// The cs line declares the independent pipeline. Only reachable compute
@@ -267,11 +270,13 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		case Kind::SetUnorderedAccessView: {
 			const auto type = DescriptorRangeTypeForTarget(action.target.kind);
 			const auto slot = std::make_pair(type, action.target.slot);
-			auto reference = recording.CaptureSlot(type, action.resource);
+			auto reference = recording.CaptureSlot(type, action);
+			if (!reference)
+				break;
 			if (!plan.programs->shaders.empty())
-				recording.Executor(vm.call).mComputeResources.insert_or_assign(slot, reference);
+				recording.Executor(vm.call).mComputeResources.insert_or_assign(slot, *reference);
 			if (!shader)
-				callerResources.insert_or_assign(slot, std::move(reference));
+				callerResources.insert_or_assign(slot, std::move(*reference));
 			break;
 		}
 		case Kind::ResourceAssignment:
@@ -320,7 +325,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			break;
 		}
 		default:
-			ApplyDx12CommandVmAction(vm, action, false);
+			ApplyDx12CommandVmAction(vm, action, false, plan.programs->frameLimits.get());
 		}
 	};
 	const auto runChild = [&](const Bunny::CommandListAction &action, bool post, const auto &run,
@@ -328,8 +333,10 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		bool completed = true;
 		if (Bunny::IsCpuCustomShader(action.commandList)) {
 			computeSucceeded = false;
-			const auto spec = plan.programs->shaders.find(Bunny::IniDocumentText::ToLower(action.commandList));
-			if (spec != plan.programs->shaders.end()) {
+			const auto name = Bunny::IniDocumentText::ToLower(action.commandList);
+			const auto spec = plan.programs->shaders.find(name);
+			auto *limit = Bunny::FindCustomShaderFrameLimit(plan.programs->frameLimits.get(), name);
+			if (spec != plan.programs->shaders.end() && (!limit || limit->Enter())) {
 				DispatchShaderCall child{spec->second};
 				if (child.spec.localComputeIniParams)
 					child.parameters.resize(Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 4);

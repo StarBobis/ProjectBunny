@@ -477,7 +477,8 @@ def run(client, target, work):
             wait_for_draws()
         job = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
         after = captured_bytes(job, "after")
-        require(captured_bytes(job, "before") == bytes(48) and after == output, (job, after.hex()))
+        before = captured_bytes(job, "before")
+        require(before == bytes(48) and after == output, (job, before.hex(), after.hex(), output.hex(), rules))
         cfg.write_text(base_config, encoding="utf-8")
         call("reload")
         values = (work / "dispatch-results.ini").read_text(encoding="utf-8-sig").splitlines()
@@ -703,6 +704,30 @@ def run(client, target, work):
         check_dispatch(dispatch_rules.replace("handling=skip", bind) + slot_resources + choices, output, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput\ncs-t1=ResourceBrokenFile")
                    + slot_resources + "[ResourceBrokenFile]\nfilename=absent-choice.dds\n", expected, 1234)
+
+    # Missing optional assignments preserve explicit and inherited SRVs.
+    # A literal null still unbinds; a valid buffer or texture still replaces.
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> game:register(t1);Texture2D<float4> slots[3]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){dst.Store(0,(uint)round(255*game.Load(int3(3,0,0)).r));"
+        "[unroll]for(uint i=0;i<3;i++){uint4 c=(uint4)round(255*slots[i].Load(int3(0,0,0)));dst.Store(4+4*i,c.r|(c.a<<8));}}",
+        encoding="ascii")
+    optional = ("cs-t1=ResourceMissing unless_null\ncs-t8=ResourceWhite\ncs-t8=ResourceBlack unless_null\n"
+                "run=CommandListKeepSlots\ncs-t9=ResourceWhite\nResourceChoice=null\ncs-t9=ref ResourceChoice unless_null\n"
+                "cs-t10=ResourceWhite\ncs-t10=null unless_null")
+    keep_slots = "[CommandListKeepSlots]\ncs-t8=ResourceBrokenFile unless_null\n[ResourceBrokenFile]\nfilename=absent-choice.dds\n"
+    check_uncaptured_uav(struct.pack("<4I", 207, 65280, 65535, 0) + bytes(32), optional, choices + keep_slots)
+    for bind, output in (("cs-t1=ResourceMissing unless_null", replacement_input),
+                         ("cs-t1=ResourceBlack\ncs-t1=ResourceMissing unless_null", bytes(48)),
+                         ("cs-t1=ResourceBlack\ncs-t1=ref ResourceWhite unless_null", replacement_input),
+                         ("cs-t1=ResourceWhite\ncs-t1=ref null unless_null", bytes(48))):
+        bind = "cs-t0=ResourceCmdInput unless_null\ncs-t0=ResourceUnknownBuffer unless_null\n" + bind
+        check_dispatch(dispatch_rules.replace("handling=skip", bind) + slot_resources + choices, output, 1234)
+
+    copies = ("ResourceKept=copy ResourceCmdInput\ncs-t0=ResourceKept unless_null\n"
+              "ResourceUnavailable=copy ResourceUnknownBuffer\ncs-t0=ResourceUnavailable unless_null")
+    stale_file = "[ResourceKept]\n[ResourceUnavailable]\ntype=Buffer\nstride=16\nfilename=dispatch-input.buf\n"
+    check_dispatch(dispatch_rules.replace("handling=skip", copies) + slot_resources + stale_file, replacement_input, 1234)
 
     samples = ("Texture2D<float4> tex:register(t1);SamplerState pair[2]:register(s0);"
                "SamplerState fallback:register(s3);SamplerState game:register(s5);"
