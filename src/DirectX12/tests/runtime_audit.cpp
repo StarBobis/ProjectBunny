@@ -4691,6 +4691,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	Require(actual == expected, "game and explicit draws read their scoped layout, including reload and restoration");
 }
 
+#include "gpu_draw_arguments.inc"
+
 void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 {
 	ComPtr<ID3D12Device> wrappedDevice = device;
@@ -8784,6 +8786,11 @@ int main(int argc, char **argv)
 		Check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
 		ComPtr<ID3D12Device> device;
 		Check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+		if (argc == 2 && !strcmp(argv[1], "--gpu-draw-arguments")) {
+			TestGpuDrawArguments(device.Get());
+			puts("PASS WARP same-list GPU-written indirect graphics arguments, F10 and replay");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--present-command-lists")) {
 			TestSwapChain(factory.Get(), device.Get());
 			puts("PASS WARP Present, Present1, direct and indirect graphics command lists");

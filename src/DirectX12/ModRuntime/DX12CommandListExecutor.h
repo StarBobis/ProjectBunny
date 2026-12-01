@@ -556,6 +556,21 @@ public:
 		AppendOrderedDraw(std::move(draw));
 	}
 
+	void AppendIndirectDraw(const Bunny::CommandListAction &action)
+	{
+		observedDynamicCommandState = true;
+		if (!mDevice || !mCommandList || !mComputeSession || action.argCount != 1 ||
+			mVm.call.type == DrawCall::Dispatch || mVm.call.type == DrawCall::DispatchIndirect)
+			return;
+		std::array<uint32_t, 5> args;
+		if (!ResolveDx12CommandArguments(mVm, action, args))
+			return;
+		DX12ModIaReplacement::DrawCall draw;
+		draw.indirect = DX12CaptureIndirectDraw(mDevice, mCommandList, *mComputeSession, action.resource, args[0]);
+		if (draw.indirect)
+			AppendOrderedDraw(std::move(draw));
+	}
+
 	void RunLinkedDrawList(const Bunny::CommandListAction &action, const Bunny::CommandListConfig &config,
 		int depth, bool includePost, const DX12TextureOverrideMatch *thisMatch)
 	{
@@ -571,6 +586,9 @@ public:
 			mUseDirectDrawLayout = true;
 		RunCommandList(config, depth, includePost, thisMatch);
 		mUseDirectDrawLayout = previousDirectLayout;
+		if (mComputeSession && std::any_of(mReplacement->draws.begin() + first, mReplacement->draws.end(),
+			[](const auto &draw) { return bool(draw.indirect); }))
+			return;
 		if (action.preferDirectDrawBatch && mReplacement->draws.size() > first + 2 &&
 			mReplacement->dispatches.size() == dispatchCount) {
 			mReplacement->draws[first].directBatchDrawCount = mReplacement->draws.size() - first;
@@ -2247,6 +2265,10 @@ public:
 				if (mReplacement)
 					AppendDraw(action);
 				break;
+			case Bunny::CommandListActionKind::DrawInstancedIndirect:
+				if (mReplacement)
+					AppendIndirectDraw(action);
+				break;
 			case Bunny::CommandListActionKind::Dispatch:
 				if (mReplacement)
 					AppendDispatch(action);
@@ -2351,6 +2373,10 @@ public:
 			case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 				if (executeActions)
 					AppendDraw(action);
+				break;
+			case Bunny::CommandListActionKind::DrawInstancedIndirect:
+				if (executeActions)
+					AppendIndirectDraw(action);
 				break;
 			case Bunny::CommandListActionKind::Dispatch:
 				if (executeActions)

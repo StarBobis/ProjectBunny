@@ -12,6 +12,8 @@
 // replacement is still pending.
 #include "../../ModRuntime/DX12CustomShaderElement.h"
 
+namespace DX12IndirectCommand { struct Draw; }
+
 void RetirePreSkinResourceForCommandList(ID3D12GraphicsCommandList *commandList, IUnknown *resource);
 
 class DX12ModPreSkinProducerSummary
@@ -254,6 +256,7 @@ public:
 		bool fromCaller = false;
 		// Resolved from the effective buffer view at playback, including on cache hits.
 		bool autoCount = false;
+		std::shared_ptr<const DX12IndirectCommand::Draw> indirect;
 		bool batchWithNext = false;
 		bool preferDirectBatch = false;
 		size_t directBatchDrawCount = 0;
