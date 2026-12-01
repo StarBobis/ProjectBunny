@@ -1072,6 +1072,29 @@ ID3D12Resource *DX12AcquireTrackedViewResource(ID3D12Resource *resource, UINT64 
 	return live ? resource : nullptr;
 }
 
+ID3D12Resource *DX12AcquireCbvAllocation(UINT64 address, DX12BufferResourceSummary &allocation)
+{
+	if (!DX12ResolveTrackedBufferResourceByGpuVa(address, 1, &allocation))
+		return nullptr;
+	AcquireSRWLockShared(&gResourceLock);
+	const auto found = gResourceByPtr.find(allocation.resource);
+	ID3D12Resource *resource = nullptr;
+	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
+		const auto &record = gResources[found->second];
+		// A placed buffer's VA can refer to overlapping live resources. Check
+		// their actual bounds only when a property reads a placed allocation.
+		if (record.identityGeneration == allocation.resourceGeneration &&
+			address >= record.gpuVirtualAddress && address < record.gpuVirtualAddressRealEnd &&
+			(!record.hasPlacedHeapRange || std::ranges::none_of(gResources, [&](const ResourceRecord &other) {
+				return other.resource && other.resource != record.resource && other.hasPlacedHeapRange &&
+					address >= other.gpuVirtualAddress && address < other.gpuVirtualAddressRealEnd;
+			})) && DX12ResourceSnapshotUtils::TryAddRef(record.resource))
+			resource = record.resource;
+	}
+	ReleaseSRWLockShared(&gResourceLock);
+	return resource;
+}
+
 void DX12GetRetainedTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources)
 {
 	if (!resources)

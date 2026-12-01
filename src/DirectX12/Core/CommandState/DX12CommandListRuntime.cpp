@@ -2259,7 +2259,7 @@ void DX12CommandListRuntime::RememberGraphicsRootDescriptor(
 	if (!state || rootParameterIndex >= MaxRootParameters)
 		return;
 
-	if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+	if (type == D3D12_ROOT_PARAMETER_TYPE_SRV || type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
 		if (auto *observed = state->srvObservations[0].Observe(DX12HotPathState::srvPropertyEpoch[0].load(std::memory_order_relaxed)))
 			observed->roots |= UINT64{1} << rootParameterIndex;
 	}
@@ -2333,7 +2333,7 @@ void DX12CommandListRuntime::RememberComputeRootDescriptor(
 		}
 		state->observedRootBuffers |= UINT64{1} << rootParameterIndex;
 	}
-	if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+	if (type == D3D12_ROOT_PARAMETER_TYPE_SRV || type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
 		if (auto *observed = state->srvObservations[1].Observe(DX12HotPathState::srvPropertyEpoch[1].load(std::memory_order_relaxed)))
 			observed->roots |= UINT64{1} << rootParameterIndex;
 	}

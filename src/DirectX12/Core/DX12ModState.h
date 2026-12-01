@@ -537,6 +537,7 @@ void DX12GetResourceMetadataSnapshot(
 	std::vector<DX12PsoRootSummary> *psoRoots,
 	std::vector<DX12DescriptorHeapSummary> *descriptorHeaps);
 void DX12GetTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources);
+ID3D12Resource *DX12AcquireCbvAllocation(UINT64 address, DX12BufferResourceSummary &allocation);
 ID3D12Resource *DX12AcquireTrackedViewResource(ID3D12Resource *resource, UINT64 generation);
 void DX12GetRetainedTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources);
 void DX12ReleaseTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources);

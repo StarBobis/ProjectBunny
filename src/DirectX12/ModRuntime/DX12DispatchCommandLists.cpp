@@ -120,6 +120,12 @@ public:
 			DX12CommandListExecutor::ReadGameIaProperty(list, vertexSlot, property, call);
 	}
 
+	float BoundCbvProperty(MigotoCommandVmUtils::SrvStage stage, UINT slot, migoto::ResourceProperty property) const
+	{
+		const auto &slots = shader && executor ? executor->mComputeResources : callerResources;
+		return DX12BoundCbvProperty(Device(), list, stage, slot, property, slots);
+	}
+
 	float BoundSrvProperty(MigotoCommandVmUtils::SrvStage stage, UINT slot, migoto::ResourceProperty property) const
 	{
 		if (stage != MigotoCommandVmUtils::SrvStage::Compute)
@@ -283,8 +289,9 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			vm.iaProperty = [](const void *ctx, std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) {
 				return static_cast<const DispatchRecording *>(ctx)->IaProperty(vertexSlot, property, call);
 			};
-			vm.boundSrvProperty = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property) {
-				return static_cast<const DispatchRecording *>(ctx)->BoundSrvProperty(stage, slot, property);
+			vm.boundProperty = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property, bool cbv) {
+				const auto &recording = *static_cast<const DispatchRecording *>(ctx);
+				return cbv ? recording.BoundCbvProperty(stage, slot, property) : recording.BoundSrvProperty(stage, slot, property);
 			};
 			vm.resourceDeclared = DX12NamedResourceDeclared;
 			vm.resourceProperty = [](const void *ctx, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {
