@@ -21,11 +21,16 @@ std::recursive_mutex submitLock;
 std::atomic<bool> hasEnhancedTextures{};
 std::atomic<bool> lostIdentity{};
 UINT64 nextQueue = 0;
+#ifdef PROJECTBUNNY_DX12_AUDIT
+std::atomic<UINT64> scopes{}, listReads{}, recordingLocks{}, signalRetries{}, queueWaits{};
+std::atomic<bool> failSignal{};
+#endif
 
 struct DeviceHistory final : PrivateObject {
-	UINT64 firstQueue = 0;
+	std::atomic<UINT64> firstQueue{};
+	std::atomic<bool> enhanced{};
 	UINT64 opaqueSubmissions = 0;
-	bool multipleQueues = false;
+	std::atomic<bool> multipleQueues{};
 	bool foreignList = false;
 	ComPtr<ID3D12Fence> copyFence;
 	ComPtr<ID3D12CommandQueue> unsignaledQueue;
@@ -36,6 +41,17 @@ struct QueueIdentity final : PrivateObject {
 	ComPtr<DeviceHistory> device;
 	UINT64 id = 0;
 	UINT64 waitedValue = 0;
+	std::atomic<bool> observed{};
+
+	void Observe()
+	{
+		if (!device || observed.load(std::memory_order_acquire))
+			return;
+		UINT64 first = 0;
+		if (!device->firstQueue.compare_exchange_strong(first, id) && first != id)
+			device->multipleQueues.store(true, std::memory_order_release);
+		observed.store(true, std::memory_order_release);
+	}
 };
 
 struct Texture final : PrivateObject {
@@ -65,7 +81,8 @@ struct Change {
 
 struct Journal final : PrivateObject {
 	std::vector<Change> changes;
-	bool closed = false;
+	ComPtr<DeviceHistory> device;
+	std::atomic<bool> closed{};
 
 	void Add(ComPtr<Texture> texture, State after)
 	{
@@ -145,14 +162,56 @@ State EnhancedState(D3D12_BARRIER_LAYOUT layout)
 }
 }
 
-SubmissionScope::SubmissionScope() { submitLock.lock(); }
+#ifdef PROJECTBUNNY_DX12_AUDIT
+Activity GetActivity() { return {scopes.load(), listReads.load(), recordingLocks.load(), signalRetries.load(), queueWaits.load()}; }
+void FailNextCopySignal() { failSignal.store(true); }
+#endif
+
+void QueueUse::Attach(ID3D12CommandQueue *queue)
+{
+	std::lock_guard guard(submitLock);
+	identity = Queue(queue);
+}
+
+void QueueUse::Observe() const
+{
+	if (auto *stamp = static_cast<QueueIdentity *>(identity.Get()))
+		stamp->Observe();
+}
+
+bool HasTextureHistory(ID3D12Resource *resource)
+{
+	return hasEnhancedTextures.load(std::memory_order_acquire) && Get<Texture>(resource, textureKey);
+}
+
+bool NeedsSubmission(ID3D12CommandQueue *queue)
+{
+	if (!hasEnhancedTextures.load(std::memory_order_acquire))
+		return false;
+	const auto stamp = Get<QueueIdentity>(queue, queueKey);
+	return !stamp || !stamp->device || stamp->device->enhanced.load(std::memory_order_acquire);
+}
+
+SubmissionScope::SubmissionScope()
+{
+	submitLock.lock();
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	++scopes;
+#endif
+}
 SubmissionScope::~SubmissionScope() { submitLock.unlock(); }
 
 State SubmissionScope::Lookup(ID3D12CommandQueue *queue, ID3D12Resource *resource) const
 {
-	if (!queue || !resource || lostIdentity.load(std::memory_order_acquire))
+	if (!queue || !resource)
+		return {};
+	if (!hasEnhancedTextures.load(std::memory_order_acquire))
+		return {Kind::Untracked};
+	if (lostIdentity.load(std::memory_order_acquire))
 		return {};
 	const auto stamp = Get<QueueIdentity>(queue, queueKey);
+	if (stamp && stamp->device && !stamp->device->enhanced.load(std::memory_order_acquire))
+		return {Kind::Untracked};
 	const auto texture = Get<Texture>(resource, textureKey);
 	if (!texture)
 		return stamp && stamp->device && !stamp->device->foreignList ? State{Kind::Untracked} : State{};
@@ -194,7 +253,11 @@ HRESULT SubmissionScope::CopySubmitted(ID3D12CommandQueue *queue, UINT64 *ticket
 	++device.copyValue;
 	if (ticket)
 		*ticket = device.copyValue;
-	const HRESULT hr = queue->Signal(device.copyFence.Get(), device.copyValue);
+	HRESULT hr = E_FAIL;
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	if (!failSignal.exchange(false))
+#endif
+		hr = queue->Signal(device.copyFence.Get(), device.copyValue);
 	device.unsignaledQueue = FAILED(hr) ? queue : nullptr;
 	return hr;
 }
@@ -221,20 +284,25 @@ void SubmissionScope::BeforeSubmit(ID3D12CommandQueue *queue) const
 	if (!stamp || !stamp->device)
 		return;
 	auto &device = *stamp->device.Get();
-	if (!device.firstQueue)
-		device.firstQueue = stamp->id;
+	stamp->Observe();
 	if (device.firstQueue == stamp->id)
 		return;
-	device.multipleQueues = true;
 	// A second queue can legally issue simultaneous reads without its own barrier. Order it after our layout restoration.
 	while (device.copyFence && device.copyValue > stamp->waitedValue) {
 		Retire(device);
 		if (!device.copyFence)
 			break;
-		if (device.unsignaledQueue && SUCCEEDED(device.unsignaledQueue->Signal(device.copyFence.Get(), device.copyValue)))
+		if (device.unsignaledQueue && SUCCEEDED(device.unsignaledQueue->Signal(device.copyFence.Get(), device.copyValue))) {
 			device.unsignaledQueue.Reset();
+#ifdef PROJECTBUNNY_DX12_AUDIT
+			++signalRetries;
+#endif
+		}
 		if (!device.unsignaledQueue && SUCCEEDED(queue->Wait(device.copyFence.Get(), device.copyValue))) {
 			stamp->waitedValue = device.copyValue;
+#ifdef PROJECTBUNNY_DX12_AUDIT
+			++queueWaits;
+#endif
 			break;
 		}
 		if (Removed(queue)) {
@@ -257,11 +325,11 @@ void SubmissionScope::Submitted(ID3D12CommandQueue *queue, UINT count, ID3D12Com
 	if (!stamp || !stamp->device)
 		return;
 	auto &device = *stamp->device.Get();
-	if (!device.firstQueue)
-		device.firstQueue = stamp->id;
-	if (device.firstQueue != stamp->id)
-		device.multipleQueues = true;
+	stamp->Observe();
 	for (UINT i = 0; i < count; ++i) {
+		#ifdef PROJECTBUNNY_DX12_AUDIT
+		++listReads;
+#endif
 		const auto journal = Get<Journal>(lists ? lists[i] : nullptr, journalKey);
 		if (!journal || !journal->closed) {
 			device.foreignList = true;
@@ -279,23 +347,32 @@ void SubmissionScope::Submitted(ID3D12CommandQueue *queue, UINT count, ID3D12Com
 	}
 }
 
-void Created(ID3D12Resource *resource, const D3D12_RESOURCE_DESC &desc, D3D12_BARRIER_LAYOUT layout, bool committed)
+void Created(IUnknown *createdObject, const D3D12_RESOURCE_DESC &desc, D3D12_BARRIER_LAYOUT layout, bool committed)
 {
-	if (!resource || desc.Dimension <= D3D12_RESOURCE_DIMENSION_BUFFER)
+	if (!createdObject || desc.Dimension <= D3D12_RESOURCE_DIMENSION_BUFFER)
 		return;
 	std::lock_guard guard(submitLock);
 	hasEnhancedTextures.store(true, std::memory_order_release);
+	ComPtr<ID3D12Resource> physical;
+	if (FAILED(createdObject->QueryInterface(IID_PPV_ARGS(&physical)))) {
+		lostIdentity.store(true, std::memory_order_release);
+		return;
+	}
+	auto *resource = physical.Get();
 	auto texture = Install<Texture>(resource, textureKey);
 	if (!texture)
 		return;
 	texture->device = History(resource);
+	if (texture->device)
+		texture->device->enhanced.store(true, std::memory_order_release);
 	texture->state = EnhancedState(layout);
 	texture->epoch = texture->device ? texture->device->opaqueSubmissions : 0;
 	D3D12_HEAP_PROPERTIES heap{};
 	D3D12_HEAP_FLAGS flags{};
 	texture->eligible = committed && !(desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
 		D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)) && SUCCEEDED(resource->GetHeapProperties(&heap, &flags)) &&
-		heap.Type == D3D12_HEAP_TYPE_DEFAULT && !(flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER));
+		heap.Type == D3D12_HEAP_TYPE_DEFAULT && !(flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER |
+			D3D12_HEAP_FLAG_HARDWARE_PROTECTED));
 	if (texture->eligible) {
 		const auto actual = resource->GetDesc();
 		texture->mipCount = actual.MipLevels;
@@ -310,13 +387,27 @@ void Created(ID3D12Resource *resource, const D3D12_RESOURCE_DESC &desc, D3D12_BA
 
 void Recording::Attach(ID3D12GraphicsCommandList *list)
 {
-	journal = Install<Journal>(list, journalKey);
+	std::lock_guard guard(submitLock);
+	auto batch = Get<Journal>(list, journalKey);
+	if (!batch) {
+		batch = Install<Journal>(list, journalKey);
+		if (batch)
+			batch->device = History(list);
+	}
+	journal = std::move(batch);
 }
 
 void Recording::Reset()
 {
 	if (auto *batch = static_cast<Journal *>(journal.Get())) {
+		if (!batch->device || !batch->device->enhanced.load(std::memory_order_acquire)) {
+			batch->closed.store(false, std::memory_order_release);
+			return;
+		}
 		std::lock_guard guard(submitLock);
+#ifdef PROJECTBUNNY_DX12_AUDIT
+		++recordingLocks;
+#endif
 		batch->closed = false;
 		batch->changes.clear();
 	}
@@ -324,16 +415,14 @@ void Recording::Reset()
 
 void Recording::Close(HRESULT result)
 {
-	if (auto *batch = static_cast<Journal *>(journal.Get())) {
-		std::lock_guard guard(submitLock);
-		batch->closed = SUCCEEDED(result);
-	}
+	if (auto *batch = static_cast<Journal *>(journal.Get()))
+		batch->closed.store(SUCCEEDED(result), std::memory_order_release);
 }
 
 void Recording::Legacy(UINT count, const D3D12_RESOURCE_BARRIER *barriers)
 {
 	auto *batch = static_cast<Journal *>(journal.Get());
-	if (!hasEnhancedTextures.load(std::memory_order_acquire) || !barriers || !batch)
+	if (!batch || !batch->device || !batch->device->enhanced.load(std::memory_order_acquire) || !barriers)
 		return;
 	for (UINT i = 0; i < count; ++i) {
 		const auto &barrier = barriers[i];
@@ -369,6 +458,9 @@ void Recording::Enhanced(UINT count, const D3D12_BARRIER_GROUP *groups)
 		const auto &group = groups[g];
 		if (group.Type != D3D12_BARRIER_TYPE_TEXTURE || !group.pTextureBarriers)
 			continue;
+		if (batch->device)
+			batch->device->enhanced.store(true, std::memory_order_release);
+		hasEnhancedTextures.store(true, std::memory_order_release);
 		for (UINT i = 0; i < group.NumBarriers; ++i) {
 			const auto &barrier = group.pTextureBarriers[i];
 			if (!barrier.pResource)
@@ -380,7 +472,6 @@ void Recording::Enhanced(UINT count, const D3D12_BARRIER_GROUP *groups)
 				texture = Get<Texture>(barrier.pResource, textureKey);
 				if (!texture)
 					texture = Install<Texture>(barrier.pResource, textureKey);
-				hasEnhancedTextures.store(true, std::memory_order_release);
 			}
 			if (!texture)
 				continue;

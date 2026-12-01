@@ -1132,7 +1132,7 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedResourceWithLayout(
 	D3D12_BARRIER_LAYOUT initialLayout)
 {
 	if (SUCCEEDED(hr) && resource && *resource && desc)
-		DX12SubmittedTextureLayouts::Created(static_cast<ID3D12Resource *>(*resource), *desc, initialLayout,
+		DX12SubmittedTextureLayouts::Created(static_cast<IUnknown *>(*resource), *desc, initialLayout,
 			heapProperties != nullptr && placedInfo == nullptr);
 	RecordCreatedResource(hr, resource, desc, heapProperties, placedInfo,
 		DX12ResourceStateTracker::FromBarrierLayout(initialLayout));

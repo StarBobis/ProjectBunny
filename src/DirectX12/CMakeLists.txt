@@ -316,6 +316,16 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
         endif()
     endif()
 
+    add_executable(dx12_submitted_texture_layouts tests/submitted_texture_layouts.cpp Tracking/DX12SubmittedTextureLayouts.cpp)
+    target_compile_features(dx12_submitted_texture_layouts PRIVATE cxx_std_20)
+    target_compile_definitions(dx12_submitted_texture_layouts PRIVATE PROJECTBUNNY_DX12_AUDIT)
+    target_link_libraries(dx12_submitted_texture_layouts PRIVATE dxgi.lib d3d12.lib)
+    set_target_msvc_options(dx12_submitted_texture_layouts)
+    set_target_properties(dx12_submitted_texture_layouts PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit")
+    add_test(NAME dx12_submitted_texture_layouts COMMAND dx12_submitted_texture_layouts)
+    add_test(NAME dx12_preexisting_texture_queue COMMAND dx12_submitted_texture_layouts --preexisting-queue)
+    set_tests_properties(dx12_submitted_texture_layouts dx12_preexisting_texture_queue PROPERTIES TIMEOUT 60)
+
     add_executable(dx12_shader_model_audit tests/shader_model_bounds_audit.cpp)
     target_include_directories(dx12_shader_model_audit PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/ShaderTools
