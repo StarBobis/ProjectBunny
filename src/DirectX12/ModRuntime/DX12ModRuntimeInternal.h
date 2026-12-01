@@ -2073,11 +2073,11 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	std::shared_ptr<DX12CommandExecutionRuntimeSnapshot> snapshot =
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
 	snapshot->frameLimits = std::move(frameLimits);
-	snapshot->resourceExtents.reserve(resources.size());
+	snapshot->resourceProperties.reserve(resources.size());
 	for (const auto &[name, config] : resources)
-		snapshot->resourceExtents.emplace(Bunny::IniDocumentText::ToLower(name),
-			DX12NamedResourceExtentConfig{name, config.textureWidth, config.textureHeight,
-				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels});
+		snapshot->resourceProperties.emplace(Bunny::IniDocumentText::ToLower(name),
+			DX12NamedResourcePropertyConfig{name, config.textureWidth, config.textureHeight,
+				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels, ParseDx12ResourceFormat(config.format)});
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =
@@ -2328,10 +2328,10 @@ void BuildLoadedBufferResource(
 
 bool StoreLoadedResourceResultLocked(
 	const std::wstring &name, UINT64 generation, DX12LoadedResource *loadedResource,
-	ID3D12Resource **discardResource);
+	ID3D12Resource **discardResource, DXGI_FORMAT *format);
 
 
-bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name);
+bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DXGI_FORMAT *format = nullptr);
 
 
 DX12LoadedResource *EnsureLoadedResourceForPreSkin(

@@ -24,7 +24,7 @@ filename = diffuse.dds
 | `type` | 资源类型说明 |
 | `filename` 或 `file` | 初始数据路径 |
 | `color_space` | 文件纹理的 RGB 取样方式。可填 `sRGB` 或 `Linear`，忽略大小写。省略时按文件判断 |
-| `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写 |
+| `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写。`->format` 可读取声明的具体格式 |
 | `data` | 内联数据，受实际加载路径限制 |
 | `stride` | 字节步长 |
 | `byte_width` 或 `width` | 字节数配置；不是 DX11 纹理尺寸覆盖语义 |

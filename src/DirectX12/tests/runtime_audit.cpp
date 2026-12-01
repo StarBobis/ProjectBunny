@@ -5445,9 +5445,9 @@ void TestCallerCapturedTexture(ID3D12Device *device, ID3D12Device *wrapped, cons
 	std::ofstream(iniPath) << "[CommandListCaptureImage]\nResourceImage=ref ps-t3\n[ResourceImage]\n"
 		"[ShaderOverrideReadImage]\nhash=" << std::hex << DX12ModHashShaderBytecode(code.data(), code.size())
 		<< "\nResourceBound=ref ResourceImage\nif resourcebound->width == 4 && ResourceBound->HEIGHT == 4"
-		" && ResourceBound->Array == 3 && ResourceBound->MIPS == 3\n"
+		" && ResourceBound->Array == 3 && ResourceBound->MIPS == 3 && ResourceBound->Format == DXGI_FORMAT_R8G8B8A8_UNORM\n"
 		"cs-t1=ResourceBound\nendif\nResourceBound=null\nif ResourceBound->width == -2 && ResourceImage->height == 4"
-		" && ResourceBound->array == -2 && ResourceBound->mips == -2 && ResourceImage->mips == 3\n"
+		" && ResourceBound->array == -2 && ResourceBound->mips == -2 && ResourceBound->format == -2 && ResourceImage->mips == 3\n"
 		"cs-t2=ResourceImage\nendif\n[ResourceBound]\n";
 	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load caller bindings without a custom compute shader");
 	DX12ModRefreshRuntimeStateAfterReload();
@@ -5709,10 +5709,11 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	TestCallerCapturedTexture(device, wrapped, iniPath, shader, graphicsRoot.Get(), heap.Get(), texture.Get(), gameOutput);
 
 	// Recapture a restricted SRV under the same name, then reload while the list is alive.
-	const auto checkAllocation = [&](D3D12_RESOURCE_DIMENSION dimension, const char *expected) {
+	const auto checkAllocation = [&](D3D12_RESOURCE_DIMENSION dimension, DXGI_FORMAT viewFormat, const char *expected) {
 		reload(std::string("[CommandListCheckAllocation]\nif ") + expected + "\nhandling=skip\nendif\n");
 		auto desc = image;
 		desc.Dimension = dimension;
+		desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
 		desc.Width = 16;
 		desc.Height = dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 1 : 16;
 		desc.DepthOrArraySize = dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ? 12 : 5;
@@ -5721,7 +5722,7 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 		ComPtr<ID3D12Resource> allocation;
 		Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, copyDst, nullptr, IID_PPV_ARGS(&allocation)));
 		D3D12_SHADER_RESOURCE_VIEW_DESC restricted{};
-		restricted.Format = desc.Format;
+		restricted.Format = viewFormat;
 		restricted.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 		if (dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
 			restricted.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
@@ -5740,16 +5741,19 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 		DX12ModIaReplacement result;
 		RunNamedCommandList(device, native, L"CommandListCheckAllocation", &result, nullptr);
 		Require(result.skip, "getters use the allocation behind a restricted texture view");
-		reload("[CommandListAfterReload]\nif ResourceImage->array == -2 && ResourceImage->mips == -2\nhandling=skip\nendif\n",
+		reload("[CommandListAfterReload]\nif ResourceImage->array == -2 && ResourceImage->mips == -2 && ResourceImage->format == -2\nhandling=skip\nendif\n",
 			DX12ModLoadReason::UserReload);
 		DX12ModIaReplacement empty;
 		RunNamedCommandList(device, native, L"CommandListAfterReload", &empty, nullptr);
 		Require(empty.skip, "reloaded empty resource cannot report a retired allocation");
 		Check(commands.list->Close());
 	};
-	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE1D, "ResourceImage->array == 5 && ResourceImage->mips == 4");
-	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE2D, "ResourceImage->array == 12 && ResourceImage->mips == 4");
-	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE3D, "ResourceImage->array == -4 && ResourceImage->mips == 4");
+	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE1D, DXGI_FORMAT_R8G8B8A8_UINT,
+		"ResourceImage->array == 5 && ResourceImage->mips == 4 && ResourceImage->format == DXGI_FORMAT_R8G8B8A8_UINT");
+	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+		"ResourceImage->array == 12 && ResourceImage->mips == 4 && ResourceImage->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB");
+	checkAllocation(D3D12_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT_R8G8B8A8_SNORM,
+		"ResourceImage->array == -4 && ResourceImage->mips == 4 && ResourceImage->format == DXGI_FORMAT_R8G8B8A8_SNORM");
 
 	// The game continues to identify this slot by its logical texture while
 	// the native descriptor can point to a file or a different game texture.
@@ -6403,21 +6407,29 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	WriteSinglePixelDds(file, 0xff00ff00);
 	std::ofstream(child) << "namespace=Extent-Mod\n[ResourceLocal]\nwidth=0\nheight=7\narray=0\nmips=5\n[ResourceEmpty]\n"
 		"[ResourceBufferDeclared]\ntype=Buffer\nformat=R32_UINT\ndata=01000000\narray=7\nmips=0\n"
-		"[ResourceBufferAlias]\n"
-		"[ResourceBuffer]\ntype=Buffer\nformat=R32_UINT\ndata=01000000\n[ResourceCopyTarget]\n[CommandListCheckDimensions]\nResourceBufferAlias=ref ResourceBufferDeclared\nResourceCopyTarget=ref ResourceBuffer\nResourceCopyTarget=copy ResourceUnavailable\nif ResourceCopyTarget->width == -2 && ResourceLocal->width == 0 && ResourceLocal->height == 7"
+		"[ResourceBufferAlias]\nformat=-1\n[ResourceFormatCopy]\n[ResourceUntyped]\ntype=Buffer\nstride=4\ndata=01000000\n"
+		"[ResourceFormatDeclared]\nformat=DXGI_FORMAT_R32_FLOAT\n[ResourceFormatView]\nformat=R8G8B8A8_UINT\n"
+		"[ResourceUnknownEmpty]\nformat=unknown\n"
+		"[ResourceBuffer]\ntype=Buffer\nformat=R32_UINT\ndata=01000000\n[ResourceCopyTarget]\n[CommandListCheckDimensions]\nResourceFormatView=ref ResourceBufferDeclared\n"
+		"ResourceFormatCopy=copy ResourceBuffer\nif ResourceFormatCopy->format == DXGI_FORMAT_R32_UINT\n"
+		"ResourceFormatCopy=copy ResourceUntyped\nif ResourceFormatCopy->format == -1\nResourceBufferAlias=ref ResourceBufferDeclared\nResourceCopyTarget=ref ResourceBuffer\nResourceCopyTarget=copy ResourceUnavailable\nif ResourceCopyTarget->width == -2 && ResourceLocal->width == 0 && ResourceLocal->height == 7"
 		" && Resource\\Extent-Mod\\Local->width == 0 && Resource-wide->height == 8"
-		" && ResourceCopyTarget->array == -2 && ResourceCopyTarget->mips == -2"
+		" && ResourceCopyTarget->array == -2 && ResourceCopyTarget->mips == -2 && ResourceCopyTarget->format == -2"
+		" && ResourceBufferAlias->format == DXGI_FORMAT_R32_UINT && ResourceUntyped->format == -1"
+		" && ResourceFormatDeclared->format == DXGI_FORMAT_R32_FLOAT && ResourceFormatView->format == DXGI_FORMAT_R8G8B8A8_UINT && ResourceFormatView->width == -4"
+		" && ResourceUnknownEmpty->format == -2 && null->format == -2"
 		" && ResourceLocal->Array == 0 && ResourceLocal->Mips == 5 && ResourceEmpty->array == -2"
 		" && ResourceBufferDeclared->array == 7 && ResourceBufferDeclared->mips == 0"
 		" && ResourceBufferAlias->array == -4 && ResourceBufferAlias->mips == -4 && null->mips == -2"
 		" && ResourceGlobal->width == 1 && ResourceGlobal->height == 1 && ResourceGlobal->array == 1 && ResourceGlobal->mips == 1"
+		" && ResourceGlobal->format == DXGI_FORMAT_R8G8B8A8_UNORM"
 		" && ResourceBuffer->width == -4 && ResourceBuffer->height == -4 && null->height == -2\n"
-		"handling=skip\nendif\n";
+		"handling=skip\nendif\nendif\nendif\n";
 	List commands(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commands.list.Get()));
 	const auto check = [&](const std::string &fileName, bool expectMatch, DX12ModLoadReason reason = DX12ModLoadReason::UserReload) {
 		std::ofstream(path) << "[Include]\ninclude=" << child.filename().string() <<
-			"\n[ResourceLocal]\nwidth=55\nheight=44\n[Resource-wide]\nheight=8\n[ResourceGlobal]\narray=-1\nmips=-1\nfilename=" << fileName <<
+			"\n[ResourceLocal]\nwidth=55\nheight=44\n[Resource-wide]\nheight=8\n[ResourceGlobal]\narray=-1\nmips=-1\nformat=UNKNOWN\ncolor_space=Linear\nfilename=" << fileName <<
 			"\n"
 			"[CommandListExtentRoot]\nrun=CommandList\\Extent-Mod\\CheckDimensions\n"
 			"[CommandListBadExtent]\nif ResourceUndeclared->width == -2\nhandling=skip\nendif\n";
@@ -6426,6 +6438,10 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 		DX12ModIaReplacement result;
 		RunNamedCommandList(device, native, L"CommandListExtentRoot", &result, nullptr);
 		Require(result.skip == expectMatch, "named getters honor namespace, backing resource, reload, and explicit zero");
+		DX12CommandListExecutor formatCheck(device, native, {}, {}, &result);
+		Require(formatCheck.mVm.Evaluate(L"ResourceGlobal->format", L"Extent-Mod") ==
+			(expectMatch ? static_cast<float>(DXGI_FORMAT_R8G8B8A8_UNORM) : ResourcePropertyResult::RESOURCE_NOT_FOUND),
+			"UNKNOWN uses the DDS view format and a missing file loses its former format on reload");
 		DX12ModIaReplacement bad;
 		RunNamedCommandList(device, native, L"CommandListBadExtent", &bad, nullptr);
 		Require(!bad.skip, "an undeclared resource section is an invalid operand, not an empty resource");
@@ -6452,7 +6468,7 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	const Vm::ExpressionContext runtime;
 	for (const auto *malformed : {L"ResourceLocal->", L"ResourceLocal->widthx", L"ResourceLocal->width->height",
 			L"$var->width", L"ps-t3->height", L"ResourceLocal-> height", L"ResourceLocal->mip", L"ResourceLocal->arrays",
-			L"ResourceLocal->array->mips", L"ps-t0->array"})
+			L"ResourceLocal->array->mips", L"ps-t0->array", L"ResourceLocal->formats", L"cs-t0->format"})
 		Require(!Vm::ExpressionParser::ValidSyntax(malformed, runtime), "reject malformed or unsupported resource getters");
 	Vm::ExpressionContext unscoped;
 	unscoped.iniEvaluation = Vm::IniEvaluation::Setting;
@@ -6466,6 +6482,15 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	const double rebound = vm.Evaluate(levels, L"Extent-Mod");
 	Require(rebound >= 12 && rebound <= 13 && GetExpressionRandomSampleCount() == samples + 2,
 		"cached array and mip getters use the reloaded declaration in its own scope");
+	const std::wstring format = L"ResourceFormatFresh->format + random(1)";
+	const auto beforeFormat = GetExpressionRandomSampleCount();
+	Require(vm.Evaluate(format, L"Extent-Mod") == 0 && GetExpressionRandomSampleCount() == beforeFormat,
+		"undeclared format getter invalidates the expression before sampling");
+	std::ofstream(child, std::ios::app) << "[ResourceFormatFresh]\nformat=DXGI_FORMAT_16\n";
+	check(file.filename().string(), true);
+	const double typed = vm.Evaluate(format, L"Extent-Mod");
+	Require(typed >= 16 && typed <= 17 && GetExpressionRandomSampleCount() == beforeFormat + 1,
+		"F10 binds a cached format getter to the new declaration");
 	std::filesystem::remove(child);
 	std::filesystem::remove(file);
 	std::filesystem::remove(path);
@@ -6535,7 +6560,8 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"\ncs-t0=ref ResourceVertexSnapshot\ncs-u0=ref ResourceComputeWriteView\n"
 			"dispatch=1+0.75,1,1\ncs-t0=null\ncs-u0=null\n"
 			"[CustomShaderComputeB]\ncs=" << second.filename().string() <<
-			"\ncs-t0=ref ResourceComputeSnapshotAlias\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
+			"\nif ResourceComputeSnapshotAlias->format == DXGI_FORMAT_R32G32B32A32_FLOAT\n"
+			"cs-t0=ref ResourceComputeSnapshotAlias\nendif\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
 			"[CustomShaderComputeMissing]\nmax_executions_per_frame=1\n$missing_attempts=$missing_attempts+1\ncs=" << second.filename().string() <<
 			"\ncs-t0=ref ResourceNeverDeclared\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
 			"[ResourceScopedScratch]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=1\ncompute_scope=recording\n"
@@ -6567,6 +6593,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"run=CustomShaderTextureWrite\nrun=CustomShaderTextureWrite\nrun=CustomShaderTextureRead\n"
 			"if compute_dispatch_succeeded && ResourceComputeImageAlias->width == 2 && ResourceComputeImageAlias->height == 1"
 			" && ResourceComputeImageAlias->array == 1 && ResourceComputeImageAlias->mips == 1 && ResourceComputeLayers->mips == 1"
+			" && ResourceComputeImageAlias->format == DXGI_FORMAT_R32_UINT && ResourceTextureVertices->format == -1"
 			" && ResourceTextureVertices->array == 1 && ResourceTextureVertices->mips == -4"
 			" && ResourceTextureVertices->width == -4 && ResourceTextureVertices->height == -4\n"
 			"vb0=ResourceTextureVertices\nhandling=skip\nendif\n"

@@ -102,7 +102,7 @@ public:
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
-	using ResourceExtentReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceExtent);
+	using ResourcePropertyReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceProperty);
 
 	class ExpressionContext
 	{
@@ -116,7 +116,7 @@ public:
 		std::optional<unsigned> huntingMode;
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
-		ResourceExtentReader resourceExtent = nullptr;
+		ResourcePropertyReader resourceProperty = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
@@ -269,7 +269,7 @@ public:
 				}
 				// A cached plan contains only spellings. Resolve declarations in this
 				// namespace and generation before any operand can sample or load a file.
-				for (const auto &name : plan->namedResourceExtents) {
+				for (const auto &name : plan->namedResources) {
 					if (context.iniEvaluation != IniEvaluation::Runtime || !context.resourceDeclared ||
 						!context.resourceDeclared(name, context.iniNamespace)) {
 						ok = false;
@@ -508,13 +508,14 @@ public:
 			return ParsePrimaryValue();
 		}
 
-		static std::optional<migoto::ResourceExtent> ResourceExtentForMember(std::wstring_view member)
+		static std::optional<migoto::ResourceProperty> ParseResourceProperty(std::wstring_view member)
 		{
-			using Extent = migoto::ResourceExtent;
-			if (member == L"width") return Extent::Width;
-			if (member == L"height") return Extent::Height;
-			if (member == L"array") return Extent::ArraySize;
-			if (member == L"mips") return Extent::MipLevels;
+			using Property = migoto::ResourceProperty;
+			if (member == L"width") return Property::Width;
+			if (member == L"height") return Property::Height;
+			if (member == L"array") return Property::ArraySize;
+			if (member == L"mips") return Property::MipLevels;
+			if (member == L"format") return Property::Format;
 			return {};
 		}
 
@@ -544,15 +545,15 @@ public:
 						if (member == L"size")
 							return mode == Mode::Validate || !context.resourceSize ? 0.f :
 								static_cast<float>(context.resourceSize(context.resourceContext, name, context.iniNamespace));
-						const auto extent = ResourceExtentForMember(member);
-						if (!extent ||
+						const auto property = ParseResourceProperty(member);
+						if (!property ||
 							(!MigotoIniCommandListUtils::StartsWithI(name, L"Resource") && _wcsicmp(name.c_str(), L"null"))) {
 							ok = false;
 							return 0.f;
 						}
 						if (mode == Mode::Validate) {
 							if (analysis && _wcsicmp(name.c_str(), L"null")) {
-								auto &names = analysis->plan.namedResourceExtents;
+								auto &names = analysis->plan.namedResources;
 								const auto key = MigotoIniCommandListUtils::ToLower(name);
 								if (std::find(names.begin(), names.end(), key) == names.end())
 									names.push_back(key);
@@ -561,8 +562,8 @@ public:
 						}
 						if (!_wcsicmp(name.c_str(), L"null"))
 							return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-						if (ok && context.resourceExtent) {
-							const auto value = context.resourceExtent(context.resourceContext, name, context.iniNamespace, *extent);
+						if (ok && context.resourceProperty) {
+							const auto value = context.resourceProperty(context.resourceContext, name, context.iniNamespace, *property);
 							if (value)
 								return *value;
 						}
@@ -895,7 +896,7 @@ public:
 		GlobalVariables *initializing = nullptr;
 		const void *resourceContext = nullptr;
 		std::uint64_t (*resourceSize)(const void *, const std::wstring &, std::wstring_view) = nullptr;
-		ResourceExtentReader resourceExtent = nullptr;
+		ResourcePropertyReader resourceProperty = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
@@ -932,7 +933,7 @@ public:
 			context.huntingMode = huntingMode;
 			context.resourceContext = resourceContext;
 			context.resourceSize = resourceSize;
-			context.resourceExtent = resourceExtent;
+			context.resourceProperty = resourceProperty;
 			context.resourceDeclared = resourceDeclared;
 			context.shaderFilter = shaderFilter;
 			context.pixelSrvProperty = pixelSrvProperty;
