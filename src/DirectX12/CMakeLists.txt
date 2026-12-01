@@ -226,6 +226,7 @@ target_link_libraries(DirectX12 PRIVATE
     crc32c
     dxgi.lib
     d3dcompiler.lib
+    bcrypt.lib
     windowscodecs.lib
     ole32.lib
     XINPUT9_1_0.lib
@@ -362,6 +363,8 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_hunting_focus COMMAND dx12_runtime_audit --hunting-ia-navigation)
     add_test(NAME dx12_shader_regex_runtime COMMAND dx12_runtime_audit --shader-regex-runtime)
     add_test(NAME dx12_dxil_shader_regex COMMAND dx12_runtime_audit --dxil-shader-regex)
+    add_test(NAME dx12_dxil_patch_cache COMMAND ${CMAKE_COMMAND}
+        "-DAUDIT=$<TARGET_FILE:dx12_runtime_audit>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/dxil_patch_cache.cmake")
     add_test(NAME dx12_native_palette_uploads COMMAND dx12_runtime_audit --native-palette-uploads)
     add_test(NAME dx12_pipeline_lifetime COMMAND dx12_runtime_audit --pipeline-lifetime)
     add_test(NAME dx12_cached_compute_pipeline COMMAND dx12_runtime_audit --cached-compute-pipeline)
