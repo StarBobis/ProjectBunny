@@ -65,7 +65,7 @@ struct DescriptorRecord : public DX12DescriptorViewPayload
 	// Physical descriptor bytes may have been replaced while this record keeps
 	// the game's original logical resource for matching and diagnostics.
 	std::shared_ptr<const DX12StaticTextureView> staticReplacement;
-	UINT64 srvResourceGeneration = 0;
+	UINT64 viewResourceGeneration = 0;
 	// Draw-time hunt/override content hash, computed once at write time
 	// (Create*View) and reused by the draw prefilter. 0 = not cached (the
 	// draw path then recomputes, so a missed cache is always safe).
@@ -135,10 +135,12 @@ public:
 			Append(&hash, &record.cbv, sizeof(record.cbv));
 		else if (record.kindId == DescriptorKind::SRV_ID) {
 			Append(&hash, &record.srv, sizeof(record.srv));
-			Append(&hash, &record.srvResourceGeneration, sizeof(record.srvResourceGeneration));
+			Append(&hash, &record.viewResourceGeneration, sizeof(record.viewResourceGeneration));
 		}
-		else if (record.kindId == DescriptorKind::UAV_ID)
+		else if (record.kindId == DescriptorKind::UAV_ID) {
 			Append(&hash, &record.uav, sizeof(record.uav));
+			Append(&hash, &record.viewResourceGeneration, sizeof(record.viewResourceGeneration));
+		}
 		else if (record.kindId == DescriptorKind::RTV_ID)
 			Append(&hash, &record.rtv, sizeof(record.rtv));
 		else if (record.kindId == DescriptorKind::DSV_ID)

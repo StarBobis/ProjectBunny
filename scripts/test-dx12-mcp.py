@@ -655,7 +655,55 @@ def run(client, target, work):
     custom_rules = dispatch_rules.replace("if thread_group_count_x == 1",
                                           "run=CustomShaderAux\nif compute_dispatch_succeeded == 0") + custom_section
     check_dispatch(custom_rules, expected, 15234)
-    check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=null"), bytes(48), 15234)
+    check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=null"), expected, 15234)
+    check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=ResourceMissing"), bytes(48), 15234)
+    def write_game_uav(shader, override, first, words):
+        (work / "game-output.hlsl").write_text(shader, encoding="ascii")
+        rules = dispatch_rules.replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
+        rules += "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + slot_resources
+        data = [0] * 12
+        data[first:first + len(words)] = words
+        check_dispatch(rules, struct.pack("<12I", *data), 1234)
+
+    typed_output = ("RWBuffer<uint> dst:register(u1);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"
+                    "{uint n;dst.GetDimensions(n);dst[id.x]=40+n+id.x;}")
+    write_game_uav(typed_output, "", 1, [43, 44, 45])
+    (work / "late-game-uav").touch()
+    write_game_uav(typed_output, "", 7, [43, 44, 45])
+    # Read both dispatches directly in a frame with no MCP capture armed.
+    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                   .replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
+                   + "[CustomShaderGameOutput]\ncs=game-output.hlsl\ndispatch=1,1,1\n", encoding="utf-8")
+    call("reload")
+    restored.unlink(missing_ok=True)
+    (work / "dispatch-cbv-restore").touch()
+    until(restored.is_file, bool)
+    pair = restored.read_bytes()
+    require(pair == bytes(28) + struct.pack("<3I", 43, 44, 45) + bytes(8) + expected, pair.hex())
+    restored.unlink()
+    (work / "late-game-uav").unlink()
+    (work / "null-game-uav").touch()
+    write_game_uav(typed_output, "", 0, [])
+    (work / "null-game-uav").unlink()
+    write_game_uav(typed_output, "cs-u1=null", 0, [])
+    raw_output = ("RWByteAddressBuffer dst:register(u2);[numthreads(1,1,1)] void main()"
+                  "{uint n;dst.GetDimensions(n);dst.Store2(4,uint2(n,67));}")
+    write_game_uav(raw_output, "", 5, [16, 67])
+    write_game_uav(raw_output, "cs-u2=ResourceCmdOutput", 0, [])
+    structured_output = ("RWStructuredBuffer<uint2> dst:register(u3);[numthreads(1,1,1)] void main()"
+                         "{uint n,s;dst.GetDimensions(n,s);dst[1]=uint2(n,s);}")
+    write_game_uav(structured_output, "", 6, [2, 8])
+    two_outputs = ("RWBuffer<uint> a:register(u1);RWByteAddressBuffer b:register(u2);"
+                   "[numthreads(1,1,1)] void main(){a[0]=99;b.Store(4,55);}")
+    write_game_uav(two_outputs, "", 0, [])
+    write_game_uav(two_outputs, "cs-u1=null", 5, [55])
+    (work / "game-output.hlsl").write_text(
+        "RWByteAddressBuffer dst:register(u2);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"
+        "{dst.Store4(id.x*16,uint4(3,5,7,11));}", encoding="ascii")
+    redirected = dispatch_rules.replace("handling=skip",
+        "run=CustomShaderGameOutput\nif compute_dispatch_succeeded\ncs-t0=ResourceCmdOutput\nelse\nhandling=skip\nendif")
+    check_dispatch(redirected + "[CustomShaderGameOutput]\ncs=game-output.hlsl\ncs-u2=ResourceCmdOutput\ndispatch=1,1,1\n"
+                   + slot_resources, struct.pack("<4I", 3, 5, 7, 11) * 3, 1234)
     # Feed the result of the independent shader into the game's t0. The captured game UAV
     # now exposes the actual bytes read through both custom CBVs and the restored game constants.
     (work / "custom-constants.hlsl").write_text(
@@ -834,7 +882,7 @@ def run(client, target, work):
     require("$root_read = 1" in (work / "root-read.ini").read_text(encoding="utf-8-sig").splitlines(),
             "inherit the offset default-heap root with live capture disabled")
     # A matching regex alone must be able to issue the same independent CS.
-    for binding, output in (("ResourceAux", expected), ("null", bytes(48))):
+    for binding, output in (("ResourceAux", expected), ("null", expected), ("ResourceMissing", bytes(48))):
         cfg.write_text(base_config + "\n[ShaderRegexAux]\nshader_model=cs_5_0\nrun=CustomShaderAux\n"
                        "if compute_dispatch_succeeded == 0\nhandling=skip\nendif\n"
                        + custom_section.replace("cs-u0=ResourceAux", f"cs-u0={binding}"), encoding="utf-8")

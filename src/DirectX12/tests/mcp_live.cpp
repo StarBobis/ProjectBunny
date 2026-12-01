@@ -213,7 +213,9 @@ int main()
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, volatileRange, 1},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 2},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 3, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 3},
-		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, volatileRange, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}};
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, volatileRange, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, volatileRange, 6},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 7}};
 	D3D12_ROOT_PARAMETER1 parameters[8]{};
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[2].DescriptorTable = {static_cast<UINT>(std::size(ranges)), ranges};
@@ -307,7 +309,7 @@ int main()
 
 	D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
 	srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-	srvDesc.NumDescriptors = 6;
+	srvDesc.NumDescriptors = 9;
 	srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 	ComPtr<ID3D12DescriptorHeap> srvHeap;
 	Require(device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap)), "SRV heap");
@@ -364,6 +366,23 @@ int main()
 	auto raw = typed;
 	raw.Format = DXGI_FORMAT_R32_TYPELESS;
 	raw.Buffer = {576, 4, 0, D3D12_BUFFER_SRV_FLAG_RAW};
+	const D3D12_CPU_DESCRIPTOR_HANDLE volatileOutput{rawCpu.ptr + srvStride}, staticOutput{volatileOutput.ptr + srvStride};
+	D3D12_UNORDERED_ACCESS_VIEW_DESC typedOutput{};
+	typedOutput.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+	typedOutput.Format = DXGI_FORMAT_R32_UINT;
+	typedOutput.Buffer = {1, 3};
+	auto rawOutput = typedOutput;
+	rawOutput.Format = DXGI_FORMAT_R32_TYPELESS;
+	rawOutput.Buffer = {4, 4, 0, 0, D3D12_BUFFER_UAV_FLAG_RAW};
+	device->CreateUnorderedAccessView(vertices.Get(), nullptr, &typedOutput, volatileOutput);
+	device->CreateUnorderedAccessView(vertices.Get(), nullptr, &rawOutput, staticOutput);
+	auto counter = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 4096);
+	auto structuredOutput = typedOutput;
+	structuredOutput.Format = DXGI_FORMAT_UNKNOWN;
+	structuredOutput.Buffer = {2, 2, 8};
+	device->CreateUnorderedAccessView(vertices.Get(), counter.Get(), &structuredOutput, {staticOutput.ptr + srvStride});
+	bool resetOutput = false;
 	device->CreateShaderResourceView(constants.Get(), &typed, typedCpu);
 	device->CreateShaderResourceView(constants.Get(), &structured, structCpu);
 	device->CreateShaderResourceView(constants.Get(), &raw, rawCpu);
@@ -473,6 +492,10 @@ int main()
 				pixel[3] = 255;
 			}
 		upload->Unmap(0, &written);
+		const bool lateOutput = Requested(L"late-game-uav"), nullOutput = Requested(L"null-game-uav");
+		if (resetOutput)
+			device->CreateUnorderedAccessView(vertices.Get(), nullptr, &typedOutput, volatileOutput);
+		resetOutput = lateOutput || nullOutput;
 		const bool lateSrv = Requested(L"late-game-srv"), wrongSrv = Requested(L"wrong-game-srv");
 		const bool rewrite = Requested(L"rewrite-game-texture");
 		if (rewrite || refreshGameTexture)
@@ -580,6 +603,13 @@ int main()
 		Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		Require(list->Close(), "close command list");
+		if (lateOutput) {
+			auto shifted = typedOutput;
+			shifted.Buffer.FirstElement = 7;
+			device->CreateUnorderedAccessView(vertices.Get(), nullptr, &shifted, volatileOutput);
+		} else if (nullOutput) {
+			device->CreateUnorderedAccessView(nullptr, nullptr, &typedOutput, volatileOutput);
+		}
 		if (lateSrv)
 			device->CopyDescriptorsSimple(1, rawCpu, alternateSrvCpu, srvDesc.Type);
 		if (wrongSrv)

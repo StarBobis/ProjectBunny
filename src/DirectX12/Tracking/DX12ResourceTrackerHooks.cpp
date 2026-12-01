@@ -293,7 +293,7 @@ static DescriptorRecord DescribeCreatedSrv(
 	}
 	// Cache the draw-time hunt hash at write time (see
 	// DX12ComputeDescriptorHuntHash); 0 disables the cache for this record.
-	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record, &record.srvResourceGeneration);
+	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record, &record.viewResourceGeneration);
 	PrepareDescriptorValueId(&record);
 	return record;
 }
@@ -376,10 +376,10 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedUnorderedAccessView(
 		record.hasDesc = true;
 		FillUavBufferView(&record);
 	}
-	PrepareDescriptorValueId(&record);
 	// Cache the draw-time hunt hash at write time (see
 	// DX12ComputeDescriptorHuntHash); 0 disables the cache for this record.
-	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record);
+	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record, &record.viewResourceGeneration);
+	PrepareDescriptorValueId(&record);
 	DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(std::move(record));
 }
 

@@ -14,7 +14,8 @@ DX12ImmutableUploadAllocator inlineUploads;
 
 struct Dispatch {
 	std::vector<DX12InheritedComputeView> views;
-	DX12ComputeViewWrites writes;
+	std::vector<DX12InheritedComputeView> outputs;
+	DX12ComputeViewAccess fixed;
 };
 struct Recording : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
 	ComPtr<ID3D12Device> device;
@@ -73,7 +74,7 @@ D3D12_SRV_DIMENSION DefaultSrvDimension(const D3D12_RESOURCE_DESC &resource)
 }
 }
 
-D3D12_SHADER_RESOURCE_VIEW_DESC DX12ComputeSrvLayout::NullView() const
+D3D12_SHADER_RESOURCE_VIEW_DESC DX12ComputeViewLayout::NullView() const
 {
 	D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
 	desc.ViewDimension = dimension;
@@ -98,20 +99,39 @@ D3D12_SHADER_RESOURCE_VIEW_DESC DX12ComputeSrvLayout::NullView() const
 	return desc;
 }
 
-bool DX12ComputeSrvLayout::Matches(const D3D12_SHADER_RESOURCE_VIEW_DESC &view) const
+D3D12_UNORDERED_ACCESS_VIEW_DESC DX12ComputeViewLayout::NullUav() const
 {
-	if (view.ViewDimension != dimension)
-		return false;
-	if (dimension == D3D12_SRV_DIMENSION_BUFFER) {
-		if (view.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW)
-			return nullFormat == DXGI_FORMAT_R32_TYPELESS;
-		if (view.Buffer.StructureByteStride)
-			return nullFormat == DXGI_FORMAT_UNKNOWN && (!stride || stride == view.Buffer.StructureByteStride);
+	D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+	desc.ViewDimension = static_cast<D3D12_UAV_DIMENSION>(dimension);
+	desc.Format = nullFormat;
+	switch (desc.ViewDimension) {
+	case D3D12_UAV_DIMENSION_BUFFER:
+		desc.Buffer.NumElements = 1;
+		desc.Buffer.StructureByteStride = nullFormat == DXGI_FORMAT_UNKNOWN ? (std::max)(4u, stride) : 0;
+		desc.Buffer.Flags = nullFormat == DXGI_FORMAT_R32_TYPELESS ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
+		break;
+	case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: desc.Texture1DArray.ArraySize = 1; break;
+	case D3D12_UAV_DIMENSION_TEXTURE2DARRAY: desc.Texture2DArray.ArraySize = 1; break;
+	case D3D12_UAV_DIMENSION_TEXTURE3D: desc.Texture3D.WSize = 1; break;
+	default: break;
 	}
-	return view.Format != DXGI_FORMAT_UNKNOWN && SrvNumberType(view.Format) == nullFormat;
+	return desc;
 }
 
-bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &binding, const DX12ComputeViewWrites &writes, bool recording)
+bool DX12ComputeViewLayout::Matches(D3D12_SRV_DIMENSION viewDimension, DXGI_FORMAT format, UINT structureStride, bool raw) const
+{
+	if (viewDimension != dimension)
+		return false;
+	if (dimension == D3D12_SRV_DIMENSION_BUFFER) {
+		if (raw)
+			return nullFormat == DXGI_FORMAT_R32_TYPELESS;
+		if (structureStride)
+			return nullFormat == DXGI_FORMAT_UNKNOWN && (!stride || stride == structureStride);
+	}
+	return format != DXGI_FORMAT_UNKNOWN && SrvNumberType(format) == nullFormat;
+}
+
+bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &binding, const DX12ComputeResourceSet &writes, bool recording)
 {
 	using Shadow = DX12DescriptorHeapShadowUtils;
 	Shadow::ResolvedHeapSlot slot;
@@ -119,11 +139,11 @@ bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &bindi
 	auto clear = [&] {
 		if (recording && !binding.volatileDescriptor)
 			return false;
-		if (binding.srvVersion != 0) {
-			const auto null = binding.srv.NullView();
+		if (binding.version != 0) {
+			const auto null = binding.layout.NullView();
 			device->CreateShaderResourceView(nullptr, &null, binding.destination);
-			binding.srvResource.Reset();
-			binding.srvVersion = 0;
+			binding.resource.Reset();
+			binding.version = 0;
 		}
 		return true;
 	};
@@ -131,7 +151,7 @@ bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &bindi
 		!Shadow::ResolveHeapSlotFast(binding.source.ptr, heapType, &slot) || !slot.heap->stateLocks ||
 		!slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &identity) || !identity.valueId)
 		return clear();
-	if (identity.version == binding.srvVersion)
+	if (identity.version == binding.version)
 		return true;
 	DescriptorRecord record;
 	if (!Shadow::ReadDescriptorFromSlot(binding.source.ptr, heapType, &record) ||
@@ -145,7 +165,7 @@ bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &bindi
 	} else if (record.resource) {
 		if (std::ranges::find(writes.resources, record.resource) != writes.resources.end())
 			return !recording && clear();
-		resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.srvResourceGeneration));
+		resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.viewResourceGeneration));
 		if (!resource)
 			return clear();
 		if (!record.hasDesc) {
@@ -157,25 +177,128 @@ bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &bindi
 	if (resource) {
 		if (record.staticReplacement && std::ranges::find(writes.resources, resource.Get()) != writes.resources.end())
 			return !recording && clear();
-		if (binding.srv.sampleCount && resource->GetDesc().SampleDesc.Count != binding.srv.sampleCount)
+		if (binding.layout.sampleCount && resource->GetDesc().SampleDesc.Count != binding.layout.sampleCount)
 			return clear();
 		if (view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
 			writes.Overlaps(resource->GetGPUVirtualAddress(), resource->GetDesc().Width))
 			return !recording && clear();
 	}
-	if (!binding.srv.Matches(view) || !Shadow::CopyReadableDescriptors(slot, 1, binding.destination))
+	const bool buffer = view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER;
+	if (!binding.layout.Matches(view.ViewDimension, view.Format, buffer ? view.Buffer.StructureByteStride : 0,
+		buffer && (view.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW)) || !Shadow::CopyReadableDescriptors(slot, 1, binding.destination))
 		return clear();
 	DescriptorHeapRecord::StateLocks::SlotIdentity after;
 	if (!slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &after) || identity.version != after.version) {
-		binding.srvVersion = UINT64_MAX;
+		binding.version = UINT64_MAX;
 		return clear();
 	}
-	binding.srvResource = std::move(resource);
-	binding.srvVersion = identity.version;
+	binding.resource = std::move(resource);
+	binding.version = identity.version;
 	return true;
 }
 
-bool DX12ComputeViewWrites::Overlaps(D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes) const
+// Only ordinary RW declarations reach this path. They cannot access a hidden
+// counter, so their private descriptor needs only the data resource.
+static bool WriteInheritedUav(ID3D12Device *device, DX12InheritedComputeView &binding, const DX12ComputeViewAccess &access, bool recording)
+{
+	using Shadow = DX12DescriptorHeapShadowUtils;
+	auto clear = [&] {
+		if (recording && !binding.volatileDescriptor)
+			return false;
+		if (binding.version != 0) {
+			const auto null = binding.layout.NullUav();
+			device->CreateUnorderedAccessView(nullptr, nullptr, &null, binding.destination);
+			binding.resource.Reset();
+			binding.version = 0;
+		}
+		return true;
+	};
+	const auto conflicts = [&](ID3D12Resource *resource) {
+		return access.reads.Contains(resource) || access.writes.Contains(resource);
+	};
+	Shadow::ResolvedHeapSlot slot;
+	DescriptorHeapRecord::StateLocks::SlotIdentity identity;
+	if (!DX12StageGates::CompleteLogical() || !Shadow::ResolveHeapSlotFast(binding.source.ptr, heapType, &slot) ||
+		!slot.heap->stateLocks || !slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &identity) || !identity.valueId)
+		return clear();
+	if (binding.version == identity.version)
+		return !conflicts(binding.resource.Get()) || (!recording && clear());
+	DescriptorRecord record;
+	if (!Shadow::ReadDescriptorFromSlot(binding.source.ptr, heapType, &record) || record.valueId != identity.valueId ||
+		record.kindId != DescriptorKind::UAV_ID)
+		return clear();
+	ComPtr<ID3D12Resource> resource;
+	auto view = record.uav;
+	if (record.resource) {
+		resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.viewResourceGeneration));
+		if (!resource)
+			return clear();
+		if (conflicts(resource.Get()))
+			return !recording && clear();
+		if (!record.hasDesc) {
+			const auto desc = resource->GetDesc();
+			view.ViewDimension = static_cast<D3D12_UAV_DIMENSION>(DefaultSrvDimension(desc));
+			view.Format = desc.Format;
+		}
+	}
+	const bool buffer = view.ViewDimension == D3D12_UAV_DIMENSION_BUFFER;
+	if (!binding.layout.Matches(static_cast<D3D12_SRV_DIMENSION>(view.ViewDimension), view.Format,
+		buffer ? view.Buffer.StructureByteStride : 0, buffer && (view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW)))
+		return clear();
+	if (buffer)
+		view.Buffer.CounterOffsetInBytes = 0;
+	device->CreateUnorderedAccessView(resource.Get(), nullptr, record.hasDesc ? &view : nullptr, binding.destination);
+	binding.resource = std::move(resource);
+	binding.version = identity.version;
+	return true;
+}
+
+static bool WriteInheritedUavs(ID3D12Device *device, std::vector<DX12InheritedComputeView> &outputs,
+	const std::vector<DX12InheritedComputeView> &liveInputs, DX12ComputeViewAccess &fixed, bool recording)
+{
+	if (outputs.empty())
+		return true;
+	auto access = fixed;
+	for (const auto &input : liveInputs)
+		DX12AddInheritedRead(access.reads, input);
+	for (auto &output : outputs) {
+		if (!WriteInheritedUav(device, output, access, recording))
+			return false;
+		access.writes.Add(output.resource.Get());
+		if (recording && !output.volatileDescriptor)
+			fixed.writes.Add(output.resource.Get());
+	}
+	return true;
+}
+
+void DX12ComputeResourceSet::Add(ID3D12Resource *resource)
+{
+	if (!resource)
+		return;
+	resources.push_back(resource);
+	const auto desc = resource->GetDesc();
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		buffers.push_back({resource->GetGPUVirtualAddress(), desc.Width});
+}
+
+bool DX12ComputeResourceSet::Contains(ID3D12Resource *resource) const
+{
+	if (!resource)
+		return false;
+	if (std::ranges::find(resources, resource) != resources.end())
+		return true;
+	const auto desc = resource->GetDesc();
+	return desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && Overlaps(resource->GetGPUVirtualAddress(), desc.Width);
+}
+
+void DX12AddInheritedRead(DX12ComputeResourceSet &reads, const DX12InheritedComputeView &view)
+{
+	reads.Add(view.resource.Get());
+	if (view.view.BufferLocation)
+		reads.buffers.push_back({view.view.BufferLocation, view.view.SizeInBytes});
+}
+
+bool DX12ComputeResourceSet::Overlaps(D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes) const
 {
 	return address && bytes && std::ranges::any_of(buffers, [address, bytes](const Buffer &buffer) {
 		return address < buffer.address ? buffer.address - address < bytes : address - buffer.address < buffer.bytes;
@@ -263,7 +386,7 @@ bool DX12InheritedComputeViews::Resolve(ID3D12Device *device, DX12SimulateContex
 			result.source.ptr = heap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(base + offset) * stride;
 			result.volatileDescriptor = root.version < 0x11 || (range.flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
 			// Volatile ranges may be initialized for the first time after Close.
-			return type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV || ReadView(result.source, result.view) || result.volatileDescriptor;
+			return type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || ReadView(result.source, result.view) || result.volatileDescriptor;
 		}
 	}
 	return false;
@@ -299,9 +422,30 @@ void DX12ClearInheritedComputePage()
 	used = 0;
 }
 
-bool DX12RecordLiveComputeViews(ID3D12GraphicsCommandList *list, ID3D12Device *device, std::vector<DX12InheritedComputeView> views, DX12ComputeViewWrites writes)
+bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Device *device,
+	std::vector<DX12InheritedComputeView> inputs, std::vector<DX12InheritedComputeView> outputs,
+	DX12ComputeViewAccess fixed, std::vector<D3D12_RESOURCE_BARRIER> &ordering)
 {
-	if (views.empty())
+	if (!WriteInheritedUavs(device, outputs, inputs, fixed, true))
+		return false;
+	// Order both sides of the injected dispatch. A volatile UAV can point to
+	// a different resource when the game submits the same command list again.
+	const bool volatileOutput = std::ranges::any_of(outputs, &DX12InheritedComputeView::volatileDescriptor);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+	if (volatileOutput)
+		ordering.push_back(barrier);
+	for (const auto &output : outputs) {
+		if (!output.volatileDescriptor && output.resource) {
+			DX12RetainRecordedPipelineObject(list, DX12CommandListRuntime::GetStatePtrFast(list), output.resource.Get());
+			if (!volatileOutput) {
+				barrier.UAV.pResource = output.resource.Get();
+				ordering.push_back(barrier);
+			}
+		}
+	}
+	std::erase_if(outputs, [](const auto &output) { return !output.volatileDescriptor; });
+	if (inputs.empty() && outputs.empty())
 		return true;
 	std::lock_guard lock(recordingsLock);
 	auto &recording = recordings[list];
@@ -314,7 +458,7 @@ bool DX12RecordLiveComputeViews(ID3D12GraphicsCommandList *list, ID3D12Device *d
 		recording->device = device;
 		DX12RetainRecordedPipelineObject(list, DX12CommandListRuntime::GetStatePtrFast(list), recording.Get());
 	}
-	recording->dispatches.push_back({std::move(views), std::move(writes)});
+	recording->dispatches.push_back({std::move(inputs), std::move(outputs), std::move(fixed)});
 	recordingCount.store(recordings.size(), std::memory_order_release);
 	return true;
 }
@@ -342,12 +486,12 @@ void DX12RefreshLiveComputeViews(UINT count, ID3D12CommandList *const *lists)
 			continue;
 		for (auto &dispatch : it->second->dispatches) {
 			for (auto &binding : dispatch.views) {
-				if (binding.srv.dimension != D3D12_SRV_DIMENSION_UNKNOWN) {
-					DX12WriteInheritedSrv(it->second->device.Get(), binding, dispatch.writes, false);
+				if (binding.layout.dimension != D3D12_SRV_DIMENSION_UNKNOWN) {
+					DX12WriteInheritedSrv(it->second->device.Get(), binding, dispatch.fixed.writes, false);
 					continue;
 				}
 				D3D12_CONSTANT_BUFFER_VIEW_DESC next{};
-				if (!ReadView(binding.source, next) || dispatch.writes.Overlaps(next.BufferLocation))
+				if (!ReadView(binding.source, next) || dispatch.fixed.writes.Overlaps(next.BufferLocation, next.SizeInBytes))
 					next = {};
 				// Leave a descriptor referenced by an earlier submission untouched
 				// unless the application has actually changed the original binding.
@@ -356,6 +500,7 @@ void DX12RefreshLiveComputeViews(UINT count, ID3D12CommandList *const *lists)
 				it->second->device->CreateConstantBufferView(next.BufferLocation ? &next : nullptr, binding.destination);
 				binding.view = next;
 			}
+			WriteInheritedUavs(it->second->device.Get(), dispatch.outputs, dispatch.views, dispatch.fixed, false);
 		}
 	}
 }

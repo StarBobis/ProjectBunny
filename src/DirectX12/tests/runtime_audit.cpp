@@ -5268,9 +5268,9 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 	wrapped->CreateShaderResourceView(upload.Get(), &bufferView, firstSlot);
 	DescriptorRecord recorded;
 	Require(DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(firstSlot.ptr, heapDesc.Type, &recorded) &&
-		recorded.srvResourceGeneration, "the game SRV records its resource generation");
+		recorded.viewResourceGeneration, "the game SRV records its resource generation");
 	ComPtr<ID3D12Resource> obsolete;
-	obsolete.Attach(DX12AcquireTrackedViewResource(recorded.resource, recorded.srvResourceGeneration + 1));
+	obsolete.Attach(DX12AcquireTrackedViewResource(recorded.resource, recorded.viewResourceGeneration + 1));
 	Require(!obsolete, "a recycled native address cannot acquire a different resource generation");
 	bufferView.Buffer.FirstElement = 2;
 	wrapped->CreateShaderResourceView(upload.Get(), &bufferView, secondSlot);
@@ -5560,6 +5560,8 @@ void TestRecordedInlineConstants(ID3D12Device *device, ID3D12Device *wrapped, co
 		Require(matches, "replay immutable per-dispatch constants and restore the game's original inline arguments");
 	}
 }
+
+#include "inherited_compute_uavs.inc"
 
 void TestCustomComputeCommands(ID3D12Device *device)
 {
@@ -5988,6 +5990,12 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		"[numthreads(1,1,1)] void main(){dst[0]=float4(src[0].xy,asfloat(raw.Load(0))-7,triples[1].x);}");
 	TestInheritedSrvArray(device, wrapped.Get(), path, srvShader, srvCaller.Get(), gameOutput.Get());
 	std::filesystem::remove(srvShader);
+	const auto uavShader = std::filesystem::current_path() / (prefix + L"-uav-array.cso");
+	writeShader(uavShader, "Buffer<uint> src:register(t2);RWBuffer<uint> dst[2]:register(u2);RWTexture2DArray<uint> image:register(u5);"
+		"[numthreads(1,1,1)] void main(){dst[0][0]=src[0]+10;dst[1][0]=src[0]+20;image[uint3(0,0,0)]=src[0]+30;}", "cs_5_1");
+	const auto uavCaller = compile("RWBuffer<uint> dst:register(u2);[numthreads(1,1,1)] void main(){dst[1]=2*dst[0]+1;}");
+	TestInheritedUavArray(device, wrapped.Get(), path, uavShader, uavCaller.Get());
+	std::filesystem::remove(uavShader);
 	const auto inlineCaller = compile("cbuffer A:register(b2){float4 a;};cbuffer B:register(b3){float4 b;};"
 		"cbuffer C:register(b9){float c;};RWStructuredBuffer<float4> dst:register(u0);"
 		"[numthreads(1,1,1)] void main(){dst[0]=a+b+c;}");
@@ -7265,7 +7273,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 			"post run=CommandListWrite\n[CommandListWrite]\ndispatch=thread_group_count_x,1,1\n"
 			"[CustomShaderInner]\ncs=" << customPath.filename().string() << "\ncompute_ini_params=local\n"
 			"x87=60\ny87=4\ndraw=from_caller\n"
-			"[CustomShaderMissing]\ncs=" << customPath.filename().string() << "\ncs-u0=null\ndispatch=1,1,1\n";
+			"[CustomShaderMissing]\ncs=" << customPath.filename().string() << "\ncs-u0=ResourceMissingOutput\ndispatch=1,1,1\n";
 	}
 	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load independent dispatch shader");
 	DX12ModRefreshRuntimeStateAfterReload();
