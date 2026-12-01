@@ -35,6 +35,7 @@ run = CommandListApply
 | `cs-tN = Resource名称`、`cs-uN = Resource名称`、`cs-cbN = Resource名称` | 指定后续游戏计算派发或独立 CustomShader 的输入、输出或常量缓冲区。`cs-cbN = null` 使对应常量读零。[资源改绑示例](./shaders.md#替换游戏-cs-的输入和输出) |
 | `dispatch = x, y, z` | 在普通计算覆盖里按三个表达式的组数派发 |
 | `draw = from_caller` | 在计算覆盖里按游戏调用的原始组数重放当前 CS |
+| `dispatchindirect = ResourceArgs, 字节偏移` | 独立 CustomShader 从命名缓冲的连续三个整数读取 X、Y、Z 组数 |
 | `handling = abort` | 结束当前按键回调、`[Constants]`、`[Present]` 或普通计算覆盖当前阶段的命令列表调用链 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |

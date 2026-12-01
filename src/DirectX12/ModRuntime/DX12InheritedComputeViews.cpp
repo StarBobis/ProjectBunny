@@ -2,6 +2,7 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12InheritedComputeViews.h"
 #include "DX12UploadPageAllocator.h"
+#include "DX12DispatchConstantBuffer.h"
 #include <wrl/implements.h>
 
 // Volatile counters and samplers can become usable or invalid after Close.
@@ -62,9 +63,8 @@ std::mutex recordingsLock;
 std::unordered_map<ID3D12CommandList *, ComPtr<Recording>> recordings;
 std::atomic<size_t> recordingCount{0};
 
-// Called under recordingsLock. A second Map keeps this range CPU-accessible
-// after the page allocator advances or F10 releases the current page.
-std::shared_ptr<DX12ConditionalComputeDispatch> MakeConditionalDispatch(ID3D12Device *device, const std::array<UINT, 3> &groups, bool enabled)
+// Called under recordingsLock.
+ComPtr<ID3D12CommandSignature> DispatchSignatureLocked(ID3D12Device *device)
 {
 	if (dispatchDevice != device || !dispatchSignature) {
 		const D3D12_INDIRECT_ARGUMENT_DESC dispatch{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
@@ -75,6 +75,15 @@ std::shared_ptr<DX12ConditionalComputeDispatch> MakeConditionalDispatch(ID3D12De
 		dispatchSignature = std::move(signature);
 		dispatchDevice = device;
 	}
+	return dispatchSignature;
+}
+
+// A second Map keeps the live count accessible after the allocator advances or F10 drops the page.
+std::shared_ptr<DX12ConditionalComputeDispatch> MakeConditionalDispatch(ID3D12Device *device, const std::array<UINT, 3> &groups, bool enabled)
+{
+	auto signature = DispatchSignatureLocked(device);
+	if (!signature)
+		return {};
 	auto command = std::make_shared<DX12ConditionalComputeDispatch>();
 	const UINT words[]{groups[0], groups[1], groups[2], enabled ? 1u : 0u};
 	D3D12_GPU_VIRTUAL_ADDRESS address = 0;
@@ -87,7 +96,7 @@ std::shared_ptr<DX12ConditionalComputeDispatch> MakeConditionalDispatch(ID3D12De
 		return {};
 	command->count = reinterpret_cast<UINT *>(static_cast<BYTE *>(mapped) + command->offset + sizeof(D3D12_DISPATCH_ARGUMENTS));
 	command->enabled = enabled;
-	command->signature = dispatchSignature;
+	command->signature = std::move(signature);
 	return command;
 }
 
@@ -594,10 +603,22 @@ bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Devi
 	return true;
 }
 
-void DX12IssueCustomDispatch(ID3D12GraphicsCommandList *list, const std::array<UINT, 3> &groups,
-	const std::shared_ptr<DX12ConditionalComputeDispatch> &conditional)
+ComPtr<ID3D12CommandSignature> DX12GetComputeDispatchSignature(ID3D12Device *device)
 {
-	if (conditional)
+	std::lock_guard lock(recordingsLock);
+	return DispatchSignatureLocked(device);
+}
+
+void DX12IssueCustomDispatch(ID3D12GraphicsCommandList *list, const std::array<UINT, 3> &groups,
+	const std::shared_ptr<DX12ConditionalComputeDispatch> &conditional, const DX12GpuDispatchArguments *indirect)
+{
+	if (indirect) {
+		auto *count = conditional ? conditional->arguments.Get() : nullptr;
+		const UINT64 countOffset = conditional ? conditional->offset + sizeof(D3D12_DISPATCH_ARGUMENTS) : 0;
+		if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
+			DX12Mcp::Record(DX12Mcp::Operation::ExecuteIndirect, list, indirect->buffer.Get(), count, indirect->offset, countOffset, 0, 1);
+		list->ExecuteIndirect(indirect->signature.Get(), 1, indirect->buffer.Get(), indirect->offset, count, countOffset);
+	} else if (conditional)
 		list->ExecuteIndirect(conditional->signature.Get(), 1, conditional->arguments.Get(), conditional->offset,
 			conditional->arguments.Get(), conditional->offset + sizeof(D3D12_DISPATCH_ARGUMENTS));
 	else

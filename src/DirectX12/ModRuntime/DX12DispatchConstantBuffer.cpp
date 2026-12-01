@@ -215,6 +215,71 @@ void DX12DispatchBuffer::WriteBack(ID3D12GraphicsCommandList *list) const
 	list->ResourceBarrier(2, barriers);
 }
 
+static bool EnsureArgumentScratch(ID3D12Device *device, ComPtr<ID3D12Resource> &scratch)
+{
+	if (!scratch)
+		scratch = CreateBuffer(device, maxArgumentBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+	return scratch != nullptr;
+}
+
+static void CopyArgumentBytes(ID3D12GraphicsCommandList *list, ID3D12Resource *destination,
+	UINT offset, const DX12ComputeBufferSource &source, UINT64 bytes)
+{
+	auto *buffer = source.view.resource.Get();
+	auto barrier = BufferTransition(buffer, source.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	const bool transition = !(source.state & D3D12_RESOURCE_STATE_COPY_SOURCE);
+	if (transition)
+		list->ResourceBarrier(1, &barrier);
+	list->CopyBufferRegion(destination, offset, buffer, source.view.resourceOffset, bytes);
+	if (transition) {
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		list->ResourceBarrier(1, &barrier);
+	}
+}
+
+bool DX12GpuDispatchArguments::Prepare(ID3D12Device *device, DX12ComputeBufferSource source, UINT byteOffset,
+	ComPtr<ID3D12Resource> &recordingScratch)
+{
+	auto &view = source.view;
+	ComPtr<ID3D12Device> owner;
+	if (!view.resource || byteOffset % sizeof(UINT) || byteOffset > view.byteWidth ||
+		dispatchBytes > view.byteWidth - byteOffset || FAILED(view.resource->GetDevice(IID_PPV_ARGS(&owner))) ||
+		owner.Get() != device)
+		return false;
+	const auto desc = view.resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view.resourceOffset > desc.Width ||
+		view.byteWidth > desc.Width - view.resourceOffset)
+		return false;
+	view.resourceOffset += byteOffset;
+	if (source.state == D3D12_RESOURCE_STATE_GENERIC_READ && view.resourceOffset % sizeof(UINT) == 0) {
+		buffer = view.resource;
+		offset = view.resourceOffset;
+		return true;
+	}
+	if (!EnsureArgumentScratch(device, recordingScratch))
+		return false;
+	buffer = recordingScratch;
+	copy = std::move(source);
+	return true;
+}
+
+void DX12GpuDispatchArguments::Record(ID3D12GraphicsCommandList *list) const
+{
+	if (copy.view.resource) {
+		CopyArgumentBytes(list, buffer.Get(), 0, copy, dispatchBytes);
+		const auto barrier = BufferTransition(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+		list->ResourceBarrier(1, &barrier);
+	}
+}
+
+void DX12GpuDispatchArguments::Restore(ID3D12GraphicsCommandList *list) const
+{
+	if (copy.view.resource) {
+		const auto barrier = BufferTransition(buffer.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
+		list->ResourceBarrier(1, &barrier);
+	}
+}
+
 bool DX12IndirectConstantDispatch::Add(UINT root, UINT count, DX12ComputeBufferSource source)
 {
 	if (!count || root >= maxInlineWords || count > maxInlineWords - constantBytes / sizeof(UINT) || !source.view.resource)
@@ -254,11 +319,8 @@ bool DX12IndirectConstantDispatch::Prepare(ID3D12Device *device, ID3D12RootSigna
 		cachedRootMask = mask;
 	}
 	signature = cachedSignature;
-	if (!recordingScratch) {
-		recordingScratch = CreateBuffer(device, maxArgumentBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
-		if (!recordingScratch)
-			return false;
-	}
+	if (!EnsureArgumentScratch(device, recordingScratch))
+		return false;
 	arguments = recordingScratch;
 	std::array<UINT, 3 + maxInlineWords> templateWords{groups[0], groups[1], groups[2]};
 	D3D12_GPU_VIRTUAL_ADDRESS address = 0;
@@ -273,16 +335,7 @@ void DX12IndirectConstantDispatch::RecordArguments(ID3D12GraphicsCommandList *li
 	UINT offset = 0;
 	for (const auto &input : inputs) {
 		const auto &view = input.source.view;
-		auto *source = view.resource.Get();
-		const bool transition = !(input.source.state & D3D12_RESOURCE_STATE_COPY_SOURCE);
-		auto barrier = BufferTransition(source, input.source.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-		if (transition)
-			list->ResourceBarrier(1, &barrier);
-		list->CopyBufferRegion(arguments.Get(), offset, source, view.resourceOffset, view.byteWidth);
-		if (transition) {
-			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-			list->ResourceBarrier(1, &barrier);
-		}
+		CopyArgumentBytes(list, arguments.Get(), offset, input.source, view.byteWidth);
 		const UINT blockBytes = input.count * sizeof(UINT);
 		if (view.byteWidth < blockBytes)
 			list->CopyBufferRegion(arguments.Get(), offset + view.byteWidth, upload.Get(), uploadOffset + dispatchBytes,

@@ -125,6 +125,8 @@ array = 1024
 
 `aux.hlsl` 的 `u0` 对应 `ResourceAux`，着色器应自行检查写入下标。也可以写 `dispatch = x, y, z` 指定组数。一次 `run` 会在调用处依次执行 CustomShader 的 pre 和 post。写成 `post run = CustomShaderAux` 可将整个调用移至游戏派发之后。随后可用 `if compute_dispatch_succeeded` 检查结果。至少一次派发成功、且该次调用的派发均成功时，结果为 1。着色器缺失、所需资源未绑定或组数无效时，结果为 0。
 
+在带独立 `cs` 的 `[CustomShader]` 中，`dispatchindirect = ResourceArgs, $offset` 从参数缓冲读取 X、Y、Z 三个连续的 32 位无符号线程组数。第二个参数是字节偏移，可写整数或表达式，须按 4 字节对齐且剩余至少 12 字节。可以使用文件缓冲、命名别名、命令列表复制的缓冲或本次录制中先前着色器写入的缓冲。缓冲中的组数须符合 D3D12 限制，每个方向最大 65535。`compute_dispatch_succeeded` 表示这次调用已成功录制。任一维为零，或提交时所需的易变采样器或 UAV 计数器失效，GPU 可以执行零个线程组。来源无效、录制期缓冲尚未写入或偏移越界会使录制失败。绘制命令列表和普通游戏 Dispatch 均可调用此类 CustomShader。[D3D12 派发参数](https://learn.microsoft.com/zh-cn/windows/win32/api/d3d12/ns-d3d12-d3d12_dispatch_arguments)
+
 如果 `aux.hlsl` 声明了 `cbuffer Settings : register(b2) { float4 tint; };`，文件开头的四个浮点数就是 `tint`。独立 CS 也能从 GPU 复制的缓冲区和此前派发写入的 Mod UAV 读取常量。对于 `space0` 中从 `b2` 开始、长度为 2 的常量缓冲区数组，`cs-cb2` 和 `cs-cb3` 分别控制两个元素。
 
 如果 `aux.hlsl` 声明了 `Texture2D<float4> color : register(t1);`，省略 `cs-t1` 就可以读取游戏计算描述符表中同号的纹理。缓冲区同样保留游戏视图的起点和元素数量，纹理保留格式、分量映射、mip 和数组切片。对于有界 SRV 数组，每个寄存器分别继承，也可以用 `cs-tN = Resource名称` 显式赋值，或用 `cs-tN = null` 让该元素读零。

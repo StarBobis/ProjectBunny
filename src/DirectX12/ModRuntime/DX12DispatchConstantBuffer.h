@@ -30,6 +30,20 @@ public:
 	DX12ComputeBufferSource copy;
 };
 
+// Preserve GPU-written arguments before the shader can overwrite their source.
+class DX12GpuDispatchArguments {
+public:
+	bool Prepare(ID3D12Device *device, DX12ComputeBufferSource source, UINT byteOffset,
+		Microsoft::WRL::ComPtr<ID3D12Resource> &recordingScratch);
+	void Record(ID3D12GraphicsCommandList *list) const;
+	void Restore(ID3D12GraphicsCommandList *list) const;
+
+	Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+	UINT64 offset = 0;
+	Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
+	DX12ComputeBufferSource copy;
+};
+
 // Packed GPU constant blocks followed by the three dispatch dimensions.
 class DX12IndirectConstantDispatch {
 public:
