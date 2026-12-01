@@ -51,6 +51,19 @@ ResourceSelected = ref ResourceVariantA
 
 对于文件纹理和从图形槽捕获的纹理，`ref` 保存这一行执行时的视图。上例执行后，即使将 `ResourceVariantA` 改绑到另一张图或设为 `null`，`ResourceSelected` 仍能读取原图。游戏写入原纹理后，这个引用也能看到新内容。
 
+用 `max_copies_per_frame` 限制同一帧内向一个命名资源赋值的次数。例如，下列配置每帧只允许一次非空来源的引用或复制，多处命令共用这个次数。
+
+```ini
+[ResourceSelected]
+max_copies_per_frame = 1
+
+[CommandListChoose]
+ResourceSelected = ref ResourceFirst
+ResourceSelected = ref ResourceSecond
+```
+
+第一次引用取得 `ResourceFirst` 后，本帧第二次引用保留原值。重复引用同一个非空来源也会用掉一次。值为 `0` 或省略时不限次数。运行到 `reset_per_frame_limits = ResourceSelected` 时立即恢复该资源的本帧额度。主交换链完成 Present 或重新加载配置后会获得新的额度。来源为空时按下面的规则处理，也不会消耗次数。
+
 `ResourceSelected = null` 清空名称，即使该资源段声明了文件也会保持为空。若要从可能为空的来源赋值，写 `ResourceSelected = ref ResourceOptional unless_null`，来源为空时会保留已有视图。直接写 `null unless_null` 仍然清空目标。
 
 ## 捕获当前纹理

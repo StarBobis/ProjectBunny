@@ -6,7 +6,7 @@
 struct DX12DispatchPrograms {
 	std::unordered_map<std::wstring, Bunny::PhasedCommandList> lists;
 	DX12CustomShaderElementMap shaders;
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits;
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 };
 
 struct DX12DispatchCommandPlan {
@@ -41,7 +41,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::DrawFromCaller:
 	case Kind::HandlingSkip:
 	case Kind::HandlingAbort:
-	case Kind::ResetCustomShaderLimit:
+	case Kind::ResetPerFrameLimit:
 	case Kind::ControlFlow:
 	case Kind::VariableAssignment:
 	case Kind::LocalVariableAssignment:
@@ -143,7 +143,7 @@ const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::ws
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,
 	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings)
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings)
 {
 	std::vector<std::wstring> roots;
 	for (const auto &[hash, group] : overrides)
@@ -282,7 +282,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		}
 		case Kind::ResourceAssignment:
 			if (plan.generation == DX12ModGetReloadGenerationFast())
-				recording.Executor(vm.call).ApplyResourceAssignment(action);
+				recording.Executor(vm.call).ApplyResourceAssignment(action, plan.programs->frameLimits.get());
 			break;
 		case Kind::SetShader:
 			// This path replays the caller pipeline. Never dispatch into a
@@ -339,7 +339,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			computeSucceeded = false;
 			const auto name = Bunny::IniDocumentText::ToLower(action.commandList);
 			const auto spec = plan.programs->shaders.find(name);
-			auto *limit = Bunny::FindCustomShaderFrameLimit(plan.programs->frameLimits.get(), name);
+			auto *limit = Bunny::FindCommandFrameLimit(plan.programs->frameLimits.get(), name);
 			if (spec != plan.programs->shaders.end() && (!limit || limit->Enter())) {
 				DispatchShaderCall child{spec->second};
 				if (child.spec.localComputeIniParams)

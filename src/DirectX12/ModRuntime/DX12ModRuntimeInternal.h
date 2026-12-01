@@ -103,7 +103,7 @@ inline Bunny::CpuCommandLists gKeyCommandLists;
 struct DX12PresentProgram;
 std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini,
 	const std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec> &elements,
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits);
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits);
 void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program);
 
 Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
@@ -2067,7 +2067,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	const std::unordered_map<std::wstring, DX12CompiledCommandListPlan> &compiledCommandListPlans,
 	const std::unordered_map<uint32_t, DX12CompiledTextureOverridePlan> &compiledTextureOverridePlans,
 	const std::unordered_map<std::wstring, DX12CompiledShaderOverridePlan> &compiledShaderOverridePlans,
-	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits = {})
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits = {})
 {
 	std::shared_ptr<DX12CommandExecutionRuntimeSnapshot> snapshot =
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
