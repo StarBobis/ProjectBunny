@@ -6,6 +6,7 @@
 struct DX12DispatchPrograms {
 	std::unordered_map<std::wstring, Bunny::PhasedCommandList> lists;
 	DX12CustomShaderElementMap shaders;
+	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits;
 };
 
 struct DX12DispatchCommandPlan {
@@ -39,6 +40,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::DrawFromCaller:
 	case Kind::HandlingSkip:
 	case Kind::HandlingAbort:
+	case Kind::ResetCustomShaderLimit:
 	case Kind::ControlFlow:
 	case Kind::VariableAssignment:
 	case Kind::LocalVariableAssignment:
@@ -134,7 +136,7 @@ const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::ws
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,
 	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
-	bool &computeRegexCommands, bool &usesResourceBindings)
+	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings)
 {
 	std::vector<std::wstring> roots;
 	for (const auto &[hash, group] : overrides)
@@ -144,6 +146,7 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 			[](const auto &model) { return model.starts_with("cs_"); }))
 			roots.push_back(group.section);
 	auto programs = std::make_shared<DX12DispatchPrograms>();
+	programs->frameLimits = std::move(frameLimits);
 	programs->lists = Bunny::CompilePhasedCommandLists<decltype(programs->lists)>(ini, std::move(roots), true,
 		[](const auto &) { return true; }, SupportsDispatchAction);
 	// The cs line declares the independent pipeline. Only reachable compute
@@ -312,7 +315,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			break;
 		}
 		default:
-			ApplyDx12CommandVmAction(vm, action, false);
+			ApplyDx12CommandVmAction(vm, action, false, plan.programs->frameLimits.get());
 		}
 	};
 	const auto runChild = [&](const Bunny::CommandListAction &action, bool post, const auto &run,
@@ -320,8 +323,10 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		bool completed = true;
 		if (Bunny::IsCpuCustomShader(action.commandList)) {
 			computeSucceeded = false;
-			const auto spec = plan.programs->shaders.find(Bunny::IniDocumentText::ToLower(action.commandList));
-			if (spec != plan.programs->shaders.end()) {
+			const auto name = Bunny::IniDocumentText::ToLower(action.commandList);
+			const auto spec = plan.programs->shaders.find(name);
+			auto *limit = Bunny::FindCustomShaderFrameLimit(plan.programs->frameLimits.get(), name);
+			if (spec != plan.programs->shaders.end() && (!limit || limit->Enter())) {
 				DispatchShaderCall child{spec->second};
 				if (child.spec.localComputeIniParams)
 					child.parameters.resize(Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 4);

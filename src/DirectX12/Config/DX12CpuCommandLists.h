@@ -47,8 +47,7 @@ inline void PruneEmptyCpuBranches(std::vector<CommandListAction> &actions)
 
 inline bool IsCpuCustomShader(const std::wstring &name)
 {
-	return MigotoIniCommandListUtils::StartsWithI(name, L"CustomShader") ||
-		MigotoIniCommandListUtils::StartsWithI(name, L"BuiltInCustomShader");
+	return IsCustomShaderName(name);
 }
 
 template<class Lists, class AcceptSection, class AcceptAction>

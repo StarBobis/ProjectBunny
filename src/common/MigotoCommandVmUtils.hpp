@@ -693,12 +693,12 @@ public:
 	}
 
 	static std::optional<int> ReadStaticIniInteger(const std::wstring &text, std::wstring_view iniNamespace = {},
-		std::optional<unsigned> huntingMode = {})
+		std::optional<unsigned> huntingMode = {}, GlobalVariables *declarations = nullptr)
 	{
 		int value;
 		if (migoto::ReadIniIntegerLiteral(text.c_str(), value))
 			return value;
-		if (const auto expression = ReadStaticIniExpression(text, iniNamespace, huntingMode)) {
+		if (const auto expression = ReadStaticIniExpression(text, iniNamespace, huntingMode, declarations)) {
 			migoto::ConvertExpressionToInt(*expression, value);
 			return value;
 		}

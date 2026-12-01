@@ -1066,6 +1066,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::LocalVariableAssignment:
 		case Bunny::CommandListActionKind::SetShaderConstant:
 		case Bunny::CommandListActionKind::SetIndexBuffer:
+		case Bunny::CommandListActionKind::ResetCustomShaderLimit:
 		case Bunny::CommandListActionKind::SetInputLayoutElement:
 		case Bunny::CommandListActionKind::SetVertexBuffer:
 		case Bunny::CommandListActionKind::SetShaderResource:
@@ -1167,6 +1168,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::LocalVariableAssignment:
 	case Bunny::CommandListActionKind::SetShaderConstant:
 	case Bunny::CommandListActionKind::SetIndexBuffer:
+	case Bunny::CommandListActionKind::ResetCustomShaderLimit:
 	case Bunny::CommandListActionKind::SetInputLayoutElement:
 	case Bunny::CommandListActionKind::SetVertexBuffer:
 	case Bunny::CommandListActionKind::SetShaderResource:
@@ -1429,9 +1431,9 @@ bool DX12ModRuntimeLoad(
 				IsComputePreSkinTextureOverride(config);
 		});
 	});
-	Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists);
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
 	auto parseShaderSections = [&](Vm::GlobalVariables &declarations) {
+		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings, &declarations);
 		const Bunny::ShaderFilterParseContext context{huntingMode, &declarations};
 		Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides, &iniLoad.warnings, context);
 		Bunny::MigotoShaderRegexParser::ParseSections(iniLoad.document, &shaderRegexes, iniLoad.warnings, context);
@@ -1459,6 +1461,7 @@ bool DX12ModRuntimeLoad(
 			*hasErrors = true;
 		return false;
 	}
+	const auto frameLimits = Bunny::CollectCustomShaderFrameLimits(commandLists);
 	std::wstring settingsNotice;
 	if (settings.removed)
 		settingsNotice = L"Cleared " + std::to_wstring(settings.removed) + L" unknown user settings.";
@@ -1517,7 +1520,7 @@ bool DX12ModRuntimeLoad(
 		commandLists, &customShaderElements);
 	// Reflection and PSO creation share owned bytecode for this configuration.
 	Bunny::DX12CustomShaderCompile::ClearCache();
-	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements);
+	auto presentProgram = BuildDx12PresentProgram(iniLoad.document, customShaderElements, frameLimits);
 #if DX12_TIMING_BUILD
 	// TIMING-build trace: dump every registered hotkey binding so the log
 	// proves whether a binding was parsed and armed (key, modifiers, type,
@@ -1568,7 +1571,7 @@ bool DX12ModRuntimeLoad(
 	bool computeRegexCommands = false;
 	bool dispatchResourceBindings = false;
 	auto dispatchPrograms = DX12CompileDispatchPrograms(iniLoad.document, shaderOverrides, shaderRegexes,
-		customShaderElements, computeRegexCommands, dispatchResourceBindings);
+		customShaderElements, frameLimits, computeRegexCommands, dispatchResourceBindings);
 	bool hasExecutableShaderRegexes = computeRegexCommands ||
 		ShaderRegexesHaveExecutableGroup(shaderRegexes, !textureOverrides.empty());
 	bool hasShaderIaTextureOverrideTriggers =
@@ -1687,7 +1690,7 @@ bool DX12ModRuntimeLoad(
 		textureOverrideSectionIds,
 		compiledCommandListPlans,
 		compiledTextureOverridePlans,
-		compiledShaderOverridePlans);
+		compiledShaderOverridePlans, frameLimits);
 	BuildDx12PreSkinTextureOverrideIndex(
 		textureOverrides, textureOverrideSectionIds, *commandExecutionRuntimeSnapshot,
 		&preSkinTextureOverrides,
@@ -2413,6 +2416,13 @@ bool CompileCommandListPlanRecursive(
 	auto listIt = commandLists.find(name);
 	if (listIt == commandLists.end())
 	{
+		visiting->erase(name);
+		return false;
+	}
+
+	// Inlining a limited shader would bypass the shared admission check in RunCommandList.
+	if (listIt->second.frameLimit) {
+		(*compiledPlans)[name].unsupported = true;
 		visiting->erase(name);
 		return false;
 	}
