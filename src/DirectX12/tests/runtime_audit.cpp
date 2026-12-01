@@ -4688,6 +4688,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	Require(actual == expected, "game and explicit draws read their scoped layout, including reload and restoration");
 }
 
+#include "texture_subresource_matching.inc"
+
 void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 {
 	ComPtr<ID3D12Device> wrappedDevice = device;
@@ -4750,7 +4752,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 		std::ofstream ini(iniPath);
 		ini << "[ShaderOverrideOrderedSrv]\nhash=" << std::hex << shaderInfo.ps
 			<< "\nchecktextureoverride=ps-t3\n[TextureOverrideOrderedSrv]\n"
-			<< (dimensionMatch ? "match_type=Texture2D\nmatch_width=height * array * 1 / 0\nmatch_height=res_height / 4\n"
+			<< (dimensionMatch ? "match_type=Texture2D\nmatch_width=height * array * 1 / 0\nmatch_height=res_height / 4\nmatch_array=1\nmatch_mips=1\n"
 				: "hash=01234567\nmatch_width=>1000\n")
 			<< "draw=3,15\nps-t3=ResourceTestGreen\n"
 			"run=CommandListTestBoundDraw\nps-t3=null unless_null\ndraw=3,21\nps-t3=ResourceTestLinear\n"
@@ -5038,6 +5040,8 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 	Check(commands.list->Reset(commands.allocator.Get(), nullptr));
 	Require(!runtime->callerOutputs.RestorableViews(generation), "reset invalidates the prior output binding");
 	Check(commands.list->Close());
+	if (dimensionMatch)
+		TestTextureSubresourceMatching(device, wrappedDevice.Get(), pipeline.Get(), root.Get(), shaderInfo.ps);
 }
 
 void TestNativePaletteUploads(ID3D12Device *device)

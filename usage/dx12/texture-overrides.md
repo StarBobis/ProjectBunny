@@ -21,6 +21,9 @@ drawindexed = 300, 0, 0
 | `match_vertex_count/match_index_count/match_instance_count` | 绘制数量 |
 | `match_first_vertex/match_first_index/match_first_instance` | 绘制起点 |
 | `match_width`、`match_height` | 按绑定纹理的资源宽度、高度筛选，单位为像素 |
+| `match_depth` | 三维纹理第 0 级 mip 的深度 |
+| `match_array` | 一维或二维纹理的数组层数，普通非数组纹理取 1，立方体的每个面计为一层 |
+| `match_mips` | 一维、二维或三维纹理的完整 mip 级数，单级纹理取 1 |
 | `match_priority` | 匹配优先级 |
 
 数值匹配支持比较形式。资源 Hash 匹配范围过宽时，先加 draw 条件，不用碰运气的目录排序解决。
@@ -41,7 +44,9 @@ match_height = >= 256
 this = ResourceWideImage
 ```
 
-把示例中的 shader hash、目标槽和资源名换成模组实际使用的值。可以单独匹配宽或高，也可以叠加 draw 条件。缓冲不会命中尺寸规则，一维纹理只支持宽度条件。`match_type` 可限定 `Texture1D`、`Texture2D` 或 `Texture3D`。
+把示例中的 shader hash、目标槽和资源名换成模组实际使用的值。五个纹理字段可单独使用，同段中的字段和 draw 条件须同时满足。缓冲不会命中这些纹理规则。一维纹理可以匹配宽、数组层数及 mip 级数。`match_type` 可限定 `Texture1D`、`Texture2D` 或 `Texture3D`。
+
+例如，在二维数组纹理段中写 `match_array = 4` 和 `match_mips = 3`，可以命中四层、三级的底层资源，即使当前 SRV 只选择第 2 层的一个 mip。对三维纹理使用 `match_depth`。零级深度为 8 的纹理在当前 SRV 选择更小的 mip 时仍满足 `match_depth = 8`。字段须适用于底层资源类型；`match_depth = ! 4` 仅筛选深度不等于 4 的三维纹理，`match_array = ! 4` 则只筛选一维和二维纹理。
 
 比较符支持 `=`、`!`、`<`、`<=`、`>` 和 `>=`，省略时取相等。右侧可写十进制整数，或写 `width`、`height`、`depth`、`array`、`res_width`、`res_height`。字段可以再乘另一个字段或整数，并除以整数，运算符与字段之间使用空格。除法取整数商。例如 `match_width = res_width / 2` 匹配主交换链半宽的纹理，主交换链首次 Present 后提供分辨率，成功调整缓冲尺寸后更新。
 
