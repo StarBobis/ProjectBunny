@@ -2,6 +2,7 @@
 #include "ExpressionFunctions.h"
 #include "EffectiveDpi.h"
 #include "tests/IniLogicalCases.h"
+#include "tests/IniEagerRandomCases.h"
 #include "tests/IniFileConditionCases.h"
 #include "tests/IniKeyConditionCases.h"
 #include "IniHandler.h"
@@ -136,6 +137,11 @@ void test_dx11_ini_expression_regression()
         CommandListVariable(namespaced_name, 3.0f, VariableFlags::GLOBAL)).first;
 
     const auto samples = GetExpressionRandomSampleCount();
+    for (const wchar_t *ini : {L"$unknown_eager_probe + random(1)", L"random(1) + $unknown_eager_probe"}) {
+        float result;
+        require_ini_expression(!ParseFloatValue(L"Constants", L"binding_probe", ini, result, false, &ini_namespace) &&
+            GetExpressionRandomSampleCount() == samples, "reject unbound random expressions before sampling");
+    }
     const auto saved_reserved = G->iniParamsReserved;
     for (const auto &test : migoto::tests::keyConditions) {
         CommandListExpression expression;
@@ -162,6 +168,27 @@ void test_dx11_ini_expression_regression()
     require_ini_expression(GetExpressionRandomSampleCount() == samples, "file guards never consume random samples");
     CommandListScope scope;
     CommandListState state;
+    for (bool optimise : {false, true}) {
+        migoto::tests::CheckEagerRandomOrder([&](const std::wstring &text) {
+            CommandListExpression parsed;
+            const auto before = GetExpressionRandomSampleCount();
+            require_ini_expression(parsed.parse(&text, &ini_namespace, &scope), "parse binary random expression");
+            if (optimise)
+                parsed.optimise(nullptr);
+            require_ini_expression(GetExpressionRandomSampleCount() == before, "optimisation does not sample random");
+            return parsed.evaluate(&state);
+        }, require_ini_expression);
+    }
+    migoto::tests::CheckEagerRandomOrder([&](const std::wstring &text) {
+        CommandListExpression parsed;
+        float value{};
+        const auto before = GetExpressionRandomSampleCount();
+        require_ini_expression(parsed.parse(&text, &ini_namespace, &scope) &&
+            parsed.static_evaluate(nullptr, nullptr, true) && GetExpressionRandomSampleCount() == before &&
+            parsed.static_evaluate(&value, nullptr, true), "static probe is side-effect free");
+        return value;
+    }, require_ini_expression);
+
     const std::wstring expression_text = L"-($ini_expression_regression_value * 2) + 10";
     CommandListExpression expression;
     require_ini_expression(expression.parse(&expression_text, &ini_namespace, &scope), "parse nested variable expression");

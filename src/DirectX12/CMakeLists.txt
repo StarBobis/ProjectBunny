@@ -344,6 +344,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
             "${PROJECT_SOURCE_DIR}/third_party/dxc/dxil.dll" "$<TARGET_FILE_DIR:dx12_runtime_audit>"
         VERBATIM)
     add_test(NAME dx12_runtime_audit COMMAND dx12_runtime_audit)
+    add_test(NAME dx12_random_expression COMMAND dx12_runtime_audit --random-expression)
     add_test(NAME dx12_gpu_timeline_reload COMMAND dx12_runtime_audit --gpu-timeline-reload)
     add_test(NAME dx12_early_configuration COMMAND dx12_runtime_audit --early-config)
     add_test(NAME dx12_declared_mod_buffer_arrays COMMAND dx12_runtime_audit --declared-mod-buffer-arrays)
