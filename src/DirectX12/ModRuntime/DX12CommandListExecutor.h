@@ -29,6 +29,10 @@
 // Entry points of this module, defined in DX12CommandListExecutor.cpp. They are
 // declared here rather than in the mod-runtime internal header, so this header
 // names its own interface instead of depending on its splice position.
+void DX12StoreNamedBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const DX12CustomComputeSession *session, UINT64 generation, MigotoCommandVmUtils::State &vm,
+	const Bunny::CommandListAction &action);
+
 float DX12ReadBoundShaderFilter(ID3D12GraphicsCommandList *commandList, size_t stage);
 
 bool AppendResourceViewsForCommandList(
@@ -2371,6 +2375,12 @@ public:
 
 	bool ApplyVmAction(const Bunny::CommandListAction &action, bool includePost)
 	{
+		if (action.kind == Bunny::CommandListActionKind::StoreBufferFloat) {
+			observedDynamicCommandState = true;
+			if (mExecuteCommands && mVm.Active())
+				DX12StoreNamedBufferFloat(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, mVm, action);
+			return true;
+		}
 		if (action.kind == Bunny::CommandListActionKind::ClearUav) {
 			if (mVm.Active())
 				ApplyUavClear(action, mReloadGeneration);

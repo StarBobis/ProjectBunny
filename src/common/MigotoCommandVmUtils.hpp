@@ -1263,10 +1263,12 @@ public:
 		return test(VariableStore::current);
 	}
 
-	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value)
+	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value, bool requireDeclared = false)
 	{
 		auto write = [&](GlobalVariables &globals) {
 			const auto found = FindGlobal(globals, name, context.iniNamespace);
+			if (requireDeclared && found == globals.values.end())
+				return;
 			const auto &key = found == globals.values.end() ? name : found->first;
 			if (!globals.locked.empty() && globals.locked.count(key))
 				return;

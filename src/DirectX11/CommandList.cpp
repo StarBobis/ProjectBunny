@@ -8,6 +8,7 @@
 #include "IniBitwise.h"
 #include "IniDrawArguments.h"
 #include "IniClearValues.h"
+#include "IniStoreIndex.h"
 #include "IaBufferElementCount.h"
 #include "IniUnaryMath.h"
 // Include before util.h (or any header that includes util.h) to get pretty
@@ -2598,12 +2599,10 @@ void StoreCommand::run(CommandListState* state)
 		!state->mHackerDevice || !state->mHackerContext || !state->mOrigContext1 || !state->mOrigDevice1 ||
 		state->mOrigContext1->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
 		return;
-	const double index = offset_expression->evaluate(state);
-	if (!std::isfinite(index) || index < 0 || index > UINT32_MAX)
+	const auto offset = migoto::StoreByteOffset(offset_expression->evaluate(state));
+	if (!offset)
 		return;
-	// Preserve the INI API's original unit and truncation: an absolute float
-	// index into the backing buffer, irrespective of a CB/SRV view's offset.
-	const uint64_t byte_offset = static_cast<uint64_t>(index) * sizeof(float);
+	const uint64_t byte_offset = *offset;
 	ResourceCopyTarget source = src;
 	CustomResource* custom_source = nullptr;
 	if (src.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
