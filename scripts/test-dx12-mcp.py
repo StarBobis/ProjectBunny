@@ -477,7 +477,8 @@ def run(client, target, work):
             wait_for_draws()
         job = finish(call("live_capture", call="dispatch", kind="uav", slot=0, length=48))
         after = captured_bytes(job, "after")
-        require(captured_bytes(job, "before") == bytes(48) and after == output, (job, after.hex()))
+        before = captured_bytes(job, "before")
+        require(before == bytes(48) and after == output, (job, before.hex(), after.hex(), output.hex(), rules))
         cfg.write_text(base_config, encoding="utf-8")
         call("reload")
         values = (work / "dispatch-results.ini").read_text(encoding="utf-8-sig").splitlines()
@@ -672,21 +673,28 @@ def run(client, target, work):
     check_dispatch(custom_rules, expected, 15234)
     check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=null"), expected, 15234)
     check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=ResourceMissing"), bytes(48), 15234)
-    def write_game_uav(shader, override, first, words, resources="", system_options=""):
+    def write_game_uav(shader, override, first, words, resources="", system_options="", dispatch_command="dispatch=1,1,1"):
         (work / "game-output.hlsl").write_text(shader, encoding="ascii")
         rules = dispatch_rules.replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
         if system_options:
             rules = rules.replace("[System]\n", "[System]\n" + system_options + "\n", 1)
-        rules += "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + slot_resources + resources
+        rules += f"[CustomShaderGameOutput]\ncs=game-output.hlsl\n{override}\n{dispatch_command}\n" + slot_resources + resources
         data = [0] * 12
         data[first:first + len(words)] = words
         check_dispatch(rules, struct.pack("<12I", *data), 1234)
 
-    def check_uncaptured_uav(custom_bytes, override="", resources="", capture_previous_draw=False):
+    # The host dispatches one group. The custom shader reads three from the final
+    # twelve bytes, and writes exactly three elements into the inherited game UAV.
+    write_game_uav("RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)]"
+                   "void main(uint3 id:SV_GroupID){dst.Store(4*id.x,13+id.x);}", "", 0, (13, 14, 15),
+                   resources="[ResourceCmdGroups]\ntype=Buffer\nformat=R32_UINT\ndata=00000000030000000100000001000000\n",
+                   dispatch_command="dispatchindirect=ResourceCmdGroups, 2+2")
+
+    def check_uncaptured_uav(custom_bytes, override="", resources="", capture_previous_draw=False, dispatch_command="dispatch=1,1,1"):
         # Read both the injected dispatch and the restored game dispatch without arming MCP capture.
         cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
                        .replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
-                       + "[CustomShaderGameOutput]\ncs=game-output.hlsl\n" + override + "\ndispatch=1,1,1\n" + resources, encoding="utf-8")
+                       + f"[CustomShaderGameOutput]\ncs=game-output.hlsl\n{override}\n{dispatch_command}\n" + resources, encoding="utf-8")
         call("reload")
         if capture_previous_draw:
             wait_for_draws()
@@ -696,6 +704,17 @@ def run(client, target, work):
         pair = restored.read_bytes()
         require(pair == custom_bytes + expected, pair.hex())
         restored.unlink()
+
+    # Each indirect call reads the GPU buffer after the preceding clear through its alias.
+    (work / "game-output.hlsl").write_text(
+        "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)]"
+        "void main(){uint old;dst.InterlockedAdd(0,1,old);}", encoding="ascii")
+    clear_groups = "[ResourceClearGroups]\ntype=RWBuffer\nformat=R32G32B32A32_UINT\narray=1\n"
+    indirect_calls = ("clear=ResourceClearAlias 3 2 1 0\ndispatchindirect=ResourceClearGroups,0\n"
+                      "clear=ResourceClearAlias 2 1 1 0\ndispatchindirect=ResourceClearGroups,0")
+    for scope in ("", "compute_scope=recording\n"):
+        check_uncaptured_uav(struct.pack("<I", 8) + bytes(44), "ResourceClearAlias=ref ResourceClearGroups",
+                             clear_groups + scope + "[ResourceClearAlias]\n", dispatch_command=indirect_calls)
 
     # Use the same name for multiple physical textures. A slot selects its
     # texture on assignment, even when the name changes before Dispatch.
@@ -715,6 +734,30 @@ def run(client, target, work):
         check_dispatch(dispatch_rules.replace("handling=skip", bind) + slot_resources + choices, output, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput\ncs-t1=ResourceBrokenFile")
                    + slot_resources + "[ResourceBrokenFile]\nfilename=absent-choice.dds\n", expected, 1234)
+
+    # Missing optional assignments preserve explicit and inherited SRVs.
+    # A literal null still unbinds; a valid buffer or texture still replaces.
+    (work / "game-output.hlsl").write_text(
+        "Texture2D<float4> game:register(t1);Texture2D<float4> slots[3]:register(t8);RWByteAddressBuffer dst:register(u0);"
+        "[numthreads(1,1,1)]void main(){dst.Store(0,(uint)round(255*game.Load(int3(3,0,0)).r));"
+        "[unroll]for(uint i=0;i<3;i++){uint4 c=(uint4)round(255*slots[i].Load(int3(0,0,0)));dst.Store(4+4*i,c.r|(c.a<<8));}}",
+        encoding="ascii")
+    optional = ("cs-t1=ResourceMissing unless_null\ncs-t8=ResourceWhite\ncs-t8=ResourceBlack unless_null\n"
+                "run=CommandListKeepSlots\ncs-t9=ResourceWhite\nResourceChoice=null\ncs-t9=ref ResourceChoice unless_null\n"
+                "cs-t10=ResourceWhite\ncs-t10=null unless_null")
+    keep_slots = "[CommandListKeepSlots]\ncs-t8=ResourceBrokenFile unless_null\n[ResourceBrokenFile]\nfilename=absent-choice.dds\n"
+    check_uncaptured_uav(struct.pack("<4I", 207, 65280, 65535, 0) + bytes(32), optional, choices + keep_slots)
+    for bind, output in (("cs-t1=ResourceMissing unless_null", replacement_input),
+                         ("cs-t1=ResourceBlack\ncs-t1=ResourceMissing unless_null", bytes(48)),
+                         ("cs-t1=ResourceBlack\ncs-t1=ref ResourceWhite unless_null", replacement_input),
+                         ("cs-t1=ResourceWhite\ncs-t1=ref null unless_null", bytes(48))):
+        bind = "cs-t0=ResourceCmdInput unless_null\ncs-t0=ResourceUnknownBuffer unless_null\n" + bind
+        check_dispatch(dispatch_rules.replace("handling=skip", bind) + slot_resources + choices, output, 1234)
+
+    copies = ("ResourceKept=copy ResourceCmdInput\ncs-t0=ResourceKept unless_null\n"
+              "ResourceUnavailable=copy ResourceUnknownBuffer\ncs-t0=ResourceUnavailable unless_null")
+    stale_file = "[ResourceKept]\n[ResourceUnavailable]\ntype=Buffer\nstride=16\nfilename=dispatch-input.buf\n"
+    check_dispatch(dispatch_rules.replace("handling=skip", copies) + slot_resources + stale_file, replacement_input, 1234)
 
     samples = ("Texture2D<float4> tex:register(t1);SamplerState pair[2]:register(s0);"
                "SamplerState fallback:register(s3);SamplerState game:register(s5);"

@@ -30,11 +30,13 @@ run = CommandListApply
 | `run_draw_batch = CommandList名称` | 调用并成对准备连续两个显式索引绘制的 SRV 表 |
 | `run_direct_draw_batch = CommandList名称` | 优先用原堆的预留槽完成连续两个显式索引绘制的换绑 |
 | `run = CustomShader名称` | 调用自定义着色器。普通计算覆盖可运行带独立 CS 的段，调用后通过 `compute_dispatch_succeeded` 读取结果。[计算示例](./shaders.md#计算派发的前后命令) |
+| `reset_per_frame_limits = CustomShader名称` | 立即清零目标着色器的本帧调用次数。包含文件中的命令优先匹配同一命名空间的着色器，其次匹配全局着色器。 |
 | `CheckTextureOverride = ps-t0` | 检查固定槽的覆盖规则 |
 | `handling = skip` | 跳过原始 draw/dispatch |
 | `cs-tN = Resource名称`、`cs-uN = Resource名称`、`cs-cbN = Resource名称` | 指定后续游戏计算派发或独立 CustomShader 的输入、输出或常量缓冲区。`cs-cbN = null` 使对应常量读零。[资源改绑示例](./shaders.md#替换游戏-cs-的输入和输出) |
 | `dispatch = x, y, z` | 在普通计算覆盖里按三个表达式的组数派发 |
 | `draw = from_caller` | 在计算覆盖里按游戏调用的原始组数重放当前 CS |
+| `dispatchindirect = ResourceArgs, 字节偏移` | 独立 CustomShader 从命名缓冲的连续三个整数读取 X、Y、Z 组数 |
 | `handling = abort` | 结束当前按键回调、`[Constants]`、`[Present]` 或普通计算覆盖当前阶段的命令列表调用链 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |
@@ -51,6 +53,10 @@ run = CommandListApply
 在替换绘制的命令列表里，`ps_srv_format(4)`、`ps_srv_width(4)`、`ps_srv_height(4)` 和 `ps_srv_mips(4)` 读取当前应用绘制原来的像素着色器 `t4`。格式是 SRV 视图的 DXGI 格式，宽、高和 mip 数是底层二维纹理的属性。缺少可辨识的二维纹理绑定时返回 0。属性查询使用记录中的描述符，无需 GPU 读回。
 
 用 `ps-t4 = ref ResourceNormalMap unless_null` 或 `vs-t4 = ref ResourceNormalMap unless_null` 做可选绑定。资源为空或无法解析时保留同一次绘制原有的绑定，包括前面命令已经选中的替换纹理。
+
+在 `[CustomShader名称]` 中使用 `max_executions_per_frame = 1`，可以让多条命令在一帧内合计只调用该着色器一次。正整数指定次数，默认值 `0` 表示不限次数。每次进入着色器时计数，它自己的 pre 和 post 共用这一次。即使着色器因缺少资源而未发出 GPU 命令，这次调用也已消耗额度。图形绘制、计算派发和独立 Present 共享同一着色器的额度。主交换链完成 Present 后开始下一帧，重新加载配置也会刷新计数。
+
+独立 Present 和普通 Dispatch 可以写 `post reset_per_frame_limits = CustomShader名称`。在绘制覆盖的 post 阶段，用 `post run = CommandList重置` 调用含有 `reset_per_frame_limits` 的命令列表。
 
 计算 `CustomShader` 可设置 `compute_ini_params = local`。此时该次调用的 `xN/yN/zN/wN` 从零开始，按执行顺序写入和读取，供其 `t120` 的 `IniParams` 使用。局部值在调用结束后释放，其他命令列表继续使用自己的参数。默认模式沿用全局 `IniParams`。
 
@@ -140,7 +146,7 @@ post $value = 3
 
 ## 清除可写缓冲区
 
-在绘制或计算命令列表中，`clear` 可以清除整个命名的 `RWStructuredBuffer`，或使用 1、2、4 个 32 位分量的 `RWBuffer`（`FLOAT`、`UINT`、`SINT`）。支持 `compute_scope=recording` 和解析到这些缓冲区的资源别名。后续派发可以立即读取结果。
+在绘制或计算命令列表中，`clear` 可以清除整个命名的 `RWStructuredBuffer`，或使用 1、2、4 个 32 位分量的 `RWBuffer`（`FLOAT`、`UINT`、`SINT`）。支持 `compute_scope=recording` 和解析到这些缓冲区的资源别名。后续派发可以立即读取结果。若用 `clear` 写入 `dispatchindirect` 的参数缓冲区，每条间接派发都会读到上一次清除所写的线程组数。
 
 ```ini
 [CommandListPrepare]

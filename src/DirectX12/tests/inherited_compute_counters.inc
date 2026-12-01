@@ -1,9 +1,11 @@
 void TestInheritedCounters(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
-	const std::filesystem::path &shader, ID3DBlob *gameShader)
+	const std::filesystem::path &shader, ID3DBlob *gameShader, bool indirect)
 {
 	{
 		std::ofstream ini(iniPath);
-		ini << "[CustomShaderCounters]\ncs=" << shader.filename().string() << "\ndispatch=1,1,1\n";
+		ini << "[ResourceCounterGroups]\ntype=Buffer\nformat=R32_UINT\ndata=010000000100000001000000\n"
+			"[CustomShaderCounters]\ncs=" << shader.filename().string()
+			<< (indirect ? "\ndispatchindirect=ResourceCounterGroups,0\n" : "\ndispatch=1,1,1\n");
 	}
 	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load independent counter shader");
 	DX12ModRefreshRuntimeStateAfterReload();

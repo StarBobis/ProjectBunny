@@ -188,6 +188,8 @@ std::vector<DX12CompiledVertexResourceBinding> CompileVertexResourceBindings(
 bool TextureOverrideMatchesIaBinding(
 	const Bunny::TextureOverrideConfig &config, bool indexBuffer, uint32_t vertexSlot)
 {
+	if (config.dimensions)
+		return false;
 	if (config.hash == 0 && TextureOverrideHasDrawContextMatch(config) &&
 		config.indexBufferResource.empty() && config.vertexBufferResources.empty())
 	{
@@ -869,35 +871,35 @@ bool BuildDescriptorTextureOverrideCandidateCacheKey(
 	key->descriptorHeap = runtimeState->cbvSrvUavHeap;
 	key->descriptorHeapVersion =
 		DX12GetDescriptorHeapVersion(runtimeState->cbvSrvUavHeap);
-	key->textureHashGeneration = DX12GetTextureHashGeneration();
+	key->textureHashGeneration = DX12GetTextureMatchGeneration();
 	return true;
 }
 
 
-void AppendTextureOverrideCandidateMatchesByHash(
-	const DX12CommandExecutionRuntimeSnapshot &snapshot,
+template<bool matchDimensions>
+static void AppendDescriptorCandidates(
+	const std::vector<DX12TriggeredTextureOverride> &triggers,
 	uint32_t hash,
 	uint32_t resourceHash,
 	uint32_t descriptorHash,
-	const DX12CurrentShaderResourceBinding *binding,
+	const DX12CurrentShaderResourceBinding &binding,
 	bool compute,
-	const std::vector<uint32_t> *allowedSectionIds,
+	const std::vector<uint32_t> &allowedSectionIds,
+	uint64_t resolution,
 	std::vector<DX12TextureOverrideMatch> *matches)
 {
-	if (!hash || !matches)
-		return;
-	auto bucket = snapshot.textureOverridesByHash.find(hash);
-	if (bucket == snapshot.textureOverridesByHash.end())
-		return;
-
-	for (const DX12TriggeredTextureOverride &triggered : bucket->second) {
+	for (const DX12TriggeredTextureOverride &triggered : triggers) {
 		const Bunny::TextureOverrideConfig *config = triggered.config;
 		if (!config)
 			continue;
-		if (allowedSectionIds && triggered.sectionId &&
+		if constexpr (matchDimensions) {
+			if (!config->dimensions->Matches(binding.descriptor.resourceDesc, resolution))
+				continue;
+		}
+		if (triggered.sectionId &&
 		    !std::binary_search(
-				allowedSectionIds->begin(),
-				allowedSectionIds->end(),
+				allowedSectionIds.begin(),
+				allowedSectionIds.end(),
 				triggered.sectionId))
 			continue;
 		DX12TextureOverrideMatch match;
@@ -907,16 +909,38 @@ void AppendTextureOverrideCandidateMatchesByHash(
 		match.matchedHash = hash;
 		match.resourceHash = resourceHash;
 		match.descriptorHash = descriptorHash;
-		if (binding) {
-			match.hasThisSrvTarget =
-				binding->hasDescriptor &&
-				binding->descriptor.kind == DescriptorKind::SRV &&
-				!binding->rootDescriptor;
-			match.compute = compute;
-			match.thisSrvBinding = *binding;
-		}
+		match.hasThisSrvTarget = binding.hasDescriptor && binding.descriptor.kind == DescriptorKind::SRV &&
+			!binding.rootDescriptor;
+		match.compute = compute;
+		match.thisSrvBinding = binding;
 		matches->push_back(match);
 	}
+}
+
+
+static void AppendBindingTextureOverrideCandidates(
+	const DX12CommandExecutionRuntimeSnapshot &snapshot,
+	const DX12CurrentShaderResourceBinding &binding,
+	uint32_t resourceHash, uint32_t descriptorHash, bool compute,
+	const std::vector<uint32_t> &allowedSectionIds,
+	std::vector<DX12TextureOverrideMatch> *matches)
+{
+	const auto appendHash = [&](uint32_t hash) {
+		if (!hash)
+			return;
+		const auto bucket = snapshot.textureOverridesByHash.find(hash);
+		if (bucket != snapshot.textureOverridesByHash.end())
+			AppendDescriptorCandidates<false>(bucket->second, hash, resourceHash, descriptorHash,
+				binding, compute, allowedSectionIds, 0, matches);
+	};
+	appendHash(resourceHash);
+	if (descriptorHash != resourceHash)
+		appendHash(descriptorHash);
+	if (!snapshot.textureOverridesByDimensions.empty() && binding.hasDescriptor &&
+		binding.descriptor.hasResourceDesc && binding.descriptor.resource && !binding.rootDescriptor &&
+		(!binding.descriptor.hasResourceHeapType || binding.descriptor.resourceHeapType == D3D12_HEAP_TYPE_DEFAULT))
+		AppendDescriptorCandidates<true>(snapshot.textureOverridesByDimensions, 0, resourceHash, descriptorHash,
+			binding, compute, allowedSectionIds, DX12GetTextureMatchResolution(), matches);
 }
 
 
@@ -1494,41 +1518,23 @@ bool FindDescriptorTextureOverrides(
 		// HashDescriptorBindingResource is called once per surviving binding, so
 		// the per-index memo array that used to hold this value was written and
 		// read inside the same iteration and never consulted again.
-		const uint32_t resourceHash = HashDescriptorBindingResource(binding);
+		const bool needHashes = !snapshot->textureOverridesByHash.empty();
+		const uint32_t resourceHash = needHashes ? HashDescriptorBindingResource(binding) : 0;
 #if DX12_TIMING_BUILD
 		// Scene-switch diagnostic counter: target-matching texture bindings
 		// whose resource has no published content hash. texNoHash>0 on a
 		// computed_no_match stage is the signature of the hash pipeline
 		// (not the matching pipeline) losing the scene's textures.
-		if (!resourceHash && binding.hasDescriptor &&
+		if (needHashes && !resourceHash && binding.hasDescriptor &&
 			binding.descriptor.hasResourceDesc &&
 			binding.descriptor.resource &&
 			binding.descriptor.resourceDesc.Dimension ==
 				D3D12_RESOURCE_DIMENSION_TEXTURE2D)
 			++textureBindingsWithoutHash;
 #endif
-		const uint32_t descriptorHash =
-			HashDescriptorBinding(commandList, cachedDevice, binding);
-		AppendTextureOverrideCandidateMatchesByHash(
-			*snapshot,
-			resourceHash,
-			resourceHash,
-			descriptorHash,
-			&binding,
-			compute,
-			&tlsAllowedSectionIds,
-			&candidates);
-		if (descriptorHash && descriptorHash != resourceHash) {
-			AppendTextureOverrideCandidateMatchesByHash(
-				*snapshot,
-				descriptorHash,
-				resourceHash,
-				descriptorHash,
-				&binding,
-				compute,
-				&tlsAllowedSectionIds,
-				&candidates);
-		}
+		const uint32_t descriptorHash = needHashes ? HashDescriptorBinding(commandList, cachedDevice, binding) : 0;
+		AppendBindingTextureOverrideCandidates(*snapshot, binding, resourceHash, descriptorHash,
+			compute, tlsAllowedSectionIds, &candidates);
 	}
 
 	if (canUseSerialCache) {
@@ -2098,7 +2104,7 @@ bool PrefilterSrvCacheTryLoad(
 	if (!cache.valid || !outHashed || !runtimeState ||
 	    cache.commandList != commandList ||
 	    cache.reloadGeneration != reloadGeneration ||
-	    cache.textureHashGeneration != DX12GetTextureHashGeneration() ||
+	    cache.textureHashGeneration != DX12GetTextureMatchGeneration() ||
 	    cache.graphicsRootSignature != runtimeState->graphicsRootSignature)
 		return false;
 
@@ -2178,7 +2184,7 @@ void PrefilterSrvCacheStore(
 	cache.hashed[stageIndex] = hashed;
 	cache.commandList = commandList;
 	cache.reloadGeneration = reloadGeneration;
-	cache.textureHashGeneration = DX12GetTextureHashGeneration();
+	cache.textureHashGeneration = DX12GetTextureMatchGeneration();
 	cache.graphicsRootSignature = runtimeState->graphicsRootSignature;
 	cache.descriptorQuerySerial = CurrentDescriptorQuerySerial();
 	cache.observedHeap = nullptr;
@@ -2225,6 +2231,7 @@ void PrefilterSrvCacheStore(
 
 
 void ResolveGraphicsSrvBindings(
+	bool needHashes,
 	ID3D12GraphicsCommandList *commandList,
 	ID3D12Device *cachedDevice,
 	const std::vector<DX12CurrentShaderResourceBinding> &bindings,
@@ -2240,9 +2247,10 @@ void ResolveGraphicsSrvBindings(
 	for (const DX12CurrentShaderResourceBinding &binding : bindings) {
 		DX12ResolvedGraphicsSrvBinding resolved;
 		resolved.binding = binding;
-		resolved.resourceHash = HashDescriptorBindingResource(binding);
-		resolved.descriptorHash =
-			HashDescriptorBinding(commandList, cachedDevice, binding);
+		if (needHashes) {
+			resolved.resourceHash = HashDescriptorBindingResource(binding);
+			resolved.descriptorHash = HashDescriptorBinding(commandList, cachedDevice, binding);
+		}
 		resolvedBindings->push_back(std::move(resolved));
 	}
 }
@@ -2388,29 +2396,8 @@ bool FindDescriptorTextureOverridesFromResolvedBindings(
 	for (const DX12ResolvedGraphicsSrvBinding &resolved : resolvedBindings) {
 		if (!DescriptorBindingMatchesTarget(resolved.binding, target))
 			continue;
-		if (resolved.resourceHash) {
-			AppendTextureOverrideCandidateMatchesByHash(
-				*snapshot,
-				resolved.resourceHash,
-				resolved.resourceHash,
-				resolved.descriptorHash,
-				&resolved.binding,
-				compute,
-				&tlsAllowedSectionIds,
-				&candidates);
-		}
-		if (resolved.descriptorHash &&
-		    resolved.descriptorHash != resolved.resourceHash) {
-			AppendTextureOverrideCandidateMatchesByHash(
-				*snapshot,
-				resolved.descriptorHash,
-				resolved.resourceHash,
-				resolved.descriptorHash,
-				&resolved.binding,
-				compute,
-				&tlsAllowedSectionIds,
-				&candidates);
-		}
+		AppendBindingTextureOverrideCandidates(*snapshot, resolved.binding, resolved.resourceHash,
+			resolved.descriptorHash, compute, tlsAllowedSectionIds, &candidates);
 	}
 
 	const bool found = FilterDescriptorTextureOverrideCandidates(
@@ -2445,29 +2432,9 @@ void AppendGraphicsSrvTextureOverrideCandidatesForTarget(
 		return;
 	std::vector<DX12TextureOverrideMatch> &candidates =
 		(*matchesByTarget)[cacheKey];
-	if (resolved.resourceHash) {
-		AppendTextureOverrideCandidateMatchesByHash(
-			*snapshot,
-			resolved.resourceHash,
-			resolved.resourceHash,
-			resolved.descriptorHash,
-			&resolved.binding,
-			false,
-			&allowedSectionIds,
-			&candidates);
-	}
-	if (resolved.descriptorHash &&
-		resolved.descriptorHash != resolved.resourceHash) {
-		AppendTextureOverrideCandidateMatchesByHash(
-			*snapshot,
-			resolved.descriptorHash,
-			resolved.resourceHash,
-			resolved.descriptorHash,
-			&resolved.binding,
-			false,
-			&allowedSectionIds,
-			&candidates);
-	}
+	const bool compute = cacheKey.stage == static_cast<uint32_t>(Bunny::CommandListShaderStage::Compute);
+	AppendBindingTextureOverrideCandidates(*snapshot, resolved.binding, resolved.resourceHash,
+		resolved.descriptorHash, compute, allowedSectionIds, &candidates);
 }
 
 

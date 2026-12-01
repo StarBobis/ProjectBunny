@@ -131,6 +131,32 @@ FuzzyMatch parse_audit_flags(const wchar_t* text, unsigned value, unsigned mask,
 }
 }
 
+void test_dx11_fuzzy_dimensions_regression()
+{
+    IniWarningScope warnings;
+    FuzzyMatchResourceDesc matcher(L"TextureOverrideDimensions");
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = 15;
+    desc.Height = 5;
+    desc.ArraySize = 3;
+    parse_fuzzy_numeric_match_expression(L"height * array * 2 / 2", &matcher.Width);
+    parse_fuzzy_numeric_match_expression(L"! 6", &matcher.Height);
+    check_ini_audit(matcher.update_types_matched() && matcher.matches(&desc), "DX11 field-product dimension match");
+    ++desc.Width;
+    check_ini_audit(!matcher.matches(&desc), "DX11 width mismatch");
+    matcher.Width = FuzzyMatch();
+    ini_warned = false;
+    parse_fuzzy_numeric_match_expression(L">= height / 0", &matcher.Width);
+    check_ini_audit(ini_warned && matcher.Width.denominator == 1 && matcher.matches(&desc), "DX11 zero divisor warns and uses one");
+    FuzzyMatch empty;
+    ini_warned = false;
+    parse_fuzzy_numeric_match_expression(L"", &empty);
+    check_ini_audit(!ini_warned && empty.matches_uint(0) && !empty.matches_uint(1), "DX11 legacy empty numeric selector");
+    FuzzyMatch invalid;
+    parse_fuzzy_numeric_match_expression(L"bad_field", &invalid);
+    check_ini_audit(ini_warned, "DX11 invalid field reports an INI warning");
+}
+
 void test_dx11_masked_flags_regression()
 {
     IniWarningScope warnings;

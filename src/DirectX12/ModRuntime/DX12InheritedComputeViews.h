@@ -84,5 +84,7 @@ bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Devi
 	std::vector<DX12InheritedComputeView> inputs, std::vector<DX12InheritedComputeView> outputs,
 	std::vector<DX12LiveComputeSampler> samplers, DX12ComputeViewAccess fixed, std::vector<D3D12_RESOURCE_BARRIER> &ordering,
 	const std::array<UINT, 3> &groups, std::shared_ptr<DX12ConditionalComputeDispatch> &conditional);
+class DX12GpuDispatchArguments;
+Microsoft::WRL::ComPtr<ID3D12CommandSignature> DX12GetComputeDispatchSignature(ID3D12Device *device);
 void DX12IssueCustomDispatch(ID3D12GraphicsCommandList *list, const std::array<UINT, 3> &groups,
-	const std::shared_ptr<DX12ConditionalComputeDispatch> &conditional);
+	const std::shared_ptr<DX12ConditionalComputeDispatch> &conditional, const DX12GpuDispatchArguments *indirect = nullptr);

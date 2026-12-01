@@ -135,40 +135,57 @@ public:
 		std::optional<FrameTiming> timingSample;
 	private:
 		migoto::logical::PlanBuilder *analysis = nullptr;
-		const migoto::logical::Plan *logicalPlan = nullptr;
+		std::shared_ptr<const migoto::logical::Plan> plan;
+		struct OperandReplay {
+			const migoto::logical::EagerGroup &group;
+			std::vector<float> values;
+			size_t next = 0;
+		};
+		OperandReplay *replay = nullptr;
 		bool maySkip = false;
-		std::unique_ptr<migoto::logical::Plan> longPlan;
 		struct CachedPlan {
 			std::wstring source;
-			migoto::logical::Plan plan;
+			std::shared_ptr<const migoto::logical::Plan> plan;
 		};
 
-		static void BuildPlan(const std::wstring &source, migoto::logical::Plan &plan)
+		static bool HasRandomCall(std::wstring_view source)
 		{
-			plan.chains.clear();
-			migoto::logical::PlanBuilder builder(plan);
+			for (auto pos = source.find(L'('); pos != source.npos; pos = source.find(L'(', pos + 1)) {
+				auto end = pos;
+				while (end && (source[end - 1] == L' ' || source[end - 1] == L'\t'))
+					--end;
+				if (end >= 6 && (source[end - 1] == L'm' || source[end - 1] == L'M') &&
+					_wcsnicmp(source.data() + end - 6, L"random", 6) == 0 &&
+					(end == 6 || !IsIdentifierChar(source[end - 7])))
+					return true;
+			}
+			return false;
+		}
+
+		static std::shared_ptr<const migoto::logical::Plan> BuildPlan(const std::wstring &source)
+		{
+			auto result = std::make_shared<migoto::logical::Plan>();
+			migoto::logical::PlanBuilder builder(*result, HasRandomCall(source));
 			ExpressionParser syntax(source, {}, Mode::Validate);
 			syntax.analysis = &builder;
 			syntax.Parse();
-			plan.valid = syntax.ok;
-			std::sort(plan.chains.begin(), plan.chains.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+			result->valid = syntax.ok;
+			std::sort(result->chains.begin(), result->chains.end(), [](const auto &a, const auto &b) { return a.key < b.key; });
+			std::sort(result->eagerGroups.begin(), result->eagerGroups.end(), [](const auto &a, const auto &b) { return a.start < b.start; });
+			return result;
 		}
 
-		const migoto::logical::Plan &GetPlan()
+		std::shared_ptr<const migoto::logical::Plan> GetPlan()
 		{
 			// Plans depend only on text. They retain offsets, never variable addresses
-			// or draw state. Long expressions are owned by this parser invocation.
-			if (text->size() > 4096) {
-				longPlan = std::make_unique<migoto::logical::Plan>();
-				BuildPlan(*text, *longPlan);
-				return *longPlan;
-			}
+			// or draw state. A resource getter may re-enter the VM and evict this
+			// cache entry; the evaluating parser retains its own reference.
+			if (text->size() > 4096)
+				return BuildPlan(*text);
 			static thread_local std::array<CachedPlan, 16> cache;
 			auto &entry = cache[std::hash<std::wstring_view>{}(*text) % cache.size()];
-			if (entry.source != *text) {
-				BuildPlan(*text, entry.plan);
-				entry.source = *text;
-			}
+			if (entry.source != *text)
+				entry = {*text, BuildPlan(*text)};
 			return entry.plan;
 		}
 
@@ -177,8 +194,8 @@ public:
 		{
 			SkipSpaces();
 			const size_t start = pos;
-			if (logicalPlan) {
-				const auto *chain = logicalPlan->Find(start, IsAnd);
+			if (plan) {
+				const auto *chain = plan->Find(start, IsAnd);
 				if (!chain)
 					return (this->*ReadOperand)();
 				const size_t prefix = maySkip ? chain->safePrefix : 0;
@@ -239,15 +256,27 @@ public:
 
 		float Parse()
 		{
-			logicalPlan = nullptr;
-			if (mode != Mode::Validate && (text->find(L"&&") != text->npos || text->find(L"||") != text->npos)) {
-				logicalPlan = &GetPlan();
-				if (!logicalPlan->valid) {
+			if (mode != Mode::Validate && (text->find(L"&&") != text->npos || text->find(L"||") != text->npos ||
+				HasRandomCall(*text))) {
+				plan = GetPlan();
+				if (!plan->valid) {
 					ok = false;
 					return 0;
 				}
-				const auto allow = context.initializing ? context.initializing->shortcuts : runtimeShortcuts.load(std::memory_order_acquire);
-				maySkip = context.iniEvaluation == IniEvaluation::Runtime && !context.requireDeclaredVariables && allow && allow();
+				// Strict declarations must bind all variables before a random call
+				// can consume a sample. Values are still read in operand order.
+				if (context.requireDeclaredVariables && context.iniEvaluation == IniEvaluation::Runtime) {
+					for (const auto &name : plan->variables) {
+						if (!FindLocal(context, name) && !ValidUnscopedIdentifier(name)) {
+							ok = false;
+							return 0;
+						}
+					}
+				}
+				if (!plan->chains.empty()) {
+					const auto allow = context.initializing ? context.initializing->shortcuts : runtimeShortcuts.load(std::memory_order_acquire);
+					maySkip = context.iniEvaluation == IniEvaluation::Runtime && !context.requireDeclaredVariables && allow && allow();
+				}
 				mode = Mode::Validated;
 			}
 			float value = ParseOr();
@@ -268,6 +297,41 @@ public:
 		}
 
 		float ParseBitwiseOr()
+		{
+			// Between logical operators every binary subtree is eager. Visiting
+			// each right child first visits its primary operands in reverse text
+			// order, regardless of precedence. Parentheses and function arguments
+			// enter the grammar recursively and retain their own logical policy.
+			if (analysis && analysis->collectEager) {
+				migoto::logical::EagerGroup group{pos};
+				auto *outer = analysis->operands;
+				analysis->operands = &group.operands;
+				const float value = ParseBitwiseOrForward();
+				analysis->operands = outer;
+				if (group.operands.size() > 1)
+					analysis->plan.eagerGroups.push_back(std::move(group));
+				return value;
+			}
+			if (plan && !plan->eagerGroups.empty()) {
+				if (const auto *group = plan->FindEager(pos)) {
+					OperandReplay operands{*group, std::vector<float>(group->operands.size())};
+					for (size_t i = operands.values.size(); i > 0; --i) {
+						pos = group->operands[i - 1].start;
+						operands.values[i - 1] = ParsePrimaryValue();
+					}
+					// Apply the normal grammar to the captured values. Reads and
+					// random samples occur exactly once, including nested calls.
+					pos = group->start;
+					replay = &operands;
+					const float value = ParseBitwiseOrForward();
+					replay = nullptr;
+					return value;
+				}
+			}
+			return ParseBitwiseOrForward();
+		}
+
+		float ParseBitwiseOrForward()
 		{
 			float lhs = ParseBitwiseXor();
 			while (MatchSingleBitOperator(L'|'))
@@ -417,6 +481,22 @@ public:
 
 		float ParsePrimary()
 		{
+			if (replay) {
+				const size_t index = replay->next++;
+				pos = replay->group.operands[index].end;
+				return replay->values[index];
+			}
+			if (analysis && analysis->operands) {
+				const auto start = pos;
+				const float value = ParsePrimaryValue();
+				analysis->operands->push_back({start, pos});
+				return value;
+			}
+			return ParsePrimaryValue();
+		}
+
+		float ParsePrimaryValue()
+		{
 			SkipSpaces();
 			if (Match(L"(")) {
 				float value = ParseOr();
@@ -496,15 +576,6 @@ public:
 					return 0.0f;
 				}
 
-				// A malformed expression must not advance the shared random stream.
-				// Validate the entire expression once, before its first sample.
-				if (mode == Mode::Evaluate) {
-					if (!ValidSyntax(*text)) {
-						ok = false;
-						return 0.0f;
-					}
-					mode = Mode::Validated;
-				}
 				return RandomExpressionValue(argument);
 			}
 			ok = false;
@@ -693,12 +764,12 @@ public:
 	}
 
 	static std::optional<int> ReadStaticIniInteger(const std::wstring &text, std::wstring_view iniNamespace = {},
-		std::optional<unsigned> huntingMode = {})
+		std::optional<unsigned> huntingMode = {}, GlobalVariables *declarations = nullptr)
 	{
 		int value;
 		if (migoto::ReadIniIntegerLiteral(text.c_str(), value))
 			return value;
-		if (const auto expression = ReadStaticIniExpression(text, iniNamespace, huntingMode)) {
+		if (const auto expression = ReadStaticIniExpression(text, iniNamespace, huntingMode, declarations)) {
 			migoto::ConvertExpressionToInt(*expression, value);
 			return value;
 		}

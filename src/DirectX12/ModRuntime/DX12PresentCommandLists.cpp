@@ -3,6 +3,7 @@
 struct DX12PresentProgram {
 	Bunny::CpuCommandLists lists;
 	DX12CustomShaderElementMap elements;
+	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits;
 	bool firstSample = true;
 };
 
@@ -57,6 +58,7 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element)
 	switch (action.kind) {
 	case Kind::ControlFlow:
 	case Kind::HandlingAbort:
+	case Kind::ResetCustomShaderLimit:
 	case Kind::VariableAssignment:
 	case Kind::LocalVariableAssignment:
 	case Kind::SetShaderConstant:
@@ -115,7 +117,8 @@ void BindPresentSlot(std::vector<std::pair<UINT, T>> &slots, UINT slot, T value)
 }
 } // namespace
 
-std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini, const DX12CustomShaderElementMap &elements)
+std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini, const DX12CustomShaderElementMap &elements,
+	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits)
 {
 	auto lists = Bunny::CompileCpuCommandLists(ini, {L"Present"}, true);
 	const auto root = lists.find(L"present");
@@ -170,6 +173,7 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 	if (hasVertexBindings && std::any_of(program->elements.begin(), program->elements.end(),
 		[](const auto &entry) { return NeedsGameInputLayout(entry.second); }))
 		return {};
+	program->frameLimits = std::move(frameLimits);
 	program->lists = std::move(lists);
 	return program;
 }
@@ -205,7 +209,10 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	const auto runChild = [&](const Bunny::CommandListAction &action, bool childPost, const auto &run, MigotoCommandVmUtils::State &vm) {
 		if (!Bunny::IsCpuCustomShader(action.commandList))
 			return Bunny::RunNamedCpuChild{}(action, childPost, run, vm);
-		const auto found = program.elements.find(Bunny::IniDocumentText::ToLower(action.commandList));
+		const auto name = Bunny::IniDocumentText::ToLower(action.commandList);
+		if (auto *limit = Bunny::FindCustomShaderFrameLimit(program.frameLimits.get(), name); limit && !limit->Enter())
+			return true;
+		const auto found = program.elements.find(name);
 		const auto parent = std::exchange(shader, found == program.elements.end() ? nullptr : &found->second);
 		const bool completed = run(false) && run(true);
 		shader = parent;
@@ -264,7 +271,7 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			record.drawInstanceCount = draw.explicitInstances ? draw.instanceCount : 1;
 			record.drawFirstInstance = draw.firstInstance;
 		} else {
-			ApplyDx12CommandVmAction(vm, action, false);
+			ApplyDx12CommandVmAction(vm, action, false, program.frameLimits.get());
 		}
 	};
 	Bunny::RunCpuCommandPhase(program.lists, L"present", post, [](const auto &) { return true; }, apply, 0, runChild);

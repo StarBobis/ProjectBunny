@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -26,8 +27,8 @@ struct DX12ComputeResourceRef {
 	std::wstring view, name;
 	std::shared_ptr<const DX12TextureView> texture;
 	static DX12ComputeResourceRef Capture(const std::wstring &value);
-	static DX12ComputeResourceRef CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const std::wstring &value,
-		ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12CustomComputeSession *session);
+	static std::optional<DX12ComputeResourceRef> CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const std::wstring &value,
+		ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12CustomComputeSession *session, bool unlessNull);
 };
 using DX12DispatchSlotMap = std::map<std::pair<D3D12_DESCRIPTOR_RANGE_TYPE, UINT>, DX12ComputeResourceRef>;
 
@@ -66,9 +67,15 @@ public:
 	bool parametersWritten = false;
 };
 
+struct DX12NamedDispatchOffset {
+	const std::wstring &resource;
+	UINT byteOffset;
+};
+
 bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const Bunny::DX12CustomShaderElementSpec &spec, const DX12DispatchSlotMap &resources,
-	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams, UINT64 generation = 0);
+	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams, UINT64 generation = 0,
+	const DX12NamedDispatchOffset *indirect = nullptr);
 
 // A null signature selects the original direct call. A non-null signature and
 // argument buffer issue the same groups with GPU-sourced root constants.

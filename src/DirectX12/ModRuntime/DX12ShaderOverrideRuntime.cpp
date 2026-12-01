@@ -539,6 +539,8 @@ void MergeDescriptorTextureOverrideDrawMatchUsageLocked(
 	const DX12CommandExecutionRuntimeSnapshot *snapshot =
 		LoadCommandExecutionRuntimeSnapshot();
 	if (snapshot) {
+		for (const auto &triggered : snapshot->textureOverridesByDimensions)
+			MergeTextureOverrideDrawMatchUsage(*triggered.config, usage);
 		std::unordered_set<const Bunny::TextureOverrideConfig*> seenConfigs;
 		std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>::const_iterator bucket =
 			snapshot->textureOverridesByHash.begin();
@@ -556,11 +558,10 @@ void MergeDescriptorTextureOverrideDrawMatchUsageLocked(
 	}
 	Bunny::TextureOverrideMap::const_iterator bucket = gTextureOverrides.begin();
 	for (; bucket != gTextureOverrides.end(); ++bucket) {
-		if (!bucket->first)
-			continue;
-		const std::vector<Bunny::TextureOverrideConfig> &configs = bucket->second;
-		for (const Bunny::TextureOverrideConfig &config : configs)
-			MergeTextureOverrideDrawMatchUsage(config, usage);
+		for (const auto &config : bucket->second) {
+			if (bucket->first || config.dimensions)
+				MergeTextureOverrideDrawMatchUsage(config, usage);
+		}
 	}
 }
 
@@ -1481,7 +1482,7 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 		runtimeState ? runtimeState->cbvSrvUavHeap : nullptr;
 	const UINT64 descriptorHeapVersion =
 		DX12GetDescriptorHeapVersion(descriptorHeap);
-	const UINT64 textureHashGeneration = DX12GetTextureHashGeneration();
+	const UINT64 textureHashGeneration = DX12GetTextureMatchGeneration();
 	const UINT64 targetPlanFingerprint = targetPlan.Fingerprint();
 	tlsDirectDescriptorPrefilterCache.SetInvocation(
 		reloadGeneration,
@@ -1640,7 +1641,7 @@ bool DX12ModHasAnyDirectDescriptorTextureOverrideCandidate(
 						}
 					}
 					ResolveGraphicsSrvBindings(
-						commandList,
+						!snapshot->textureOverridesByHash.empty(), commandList,
 						cachedDevice,
 						resolvedBindings[stageIndex][rangeIndex],
 						&hashedBindings[stageIndex][rangeIndex]);

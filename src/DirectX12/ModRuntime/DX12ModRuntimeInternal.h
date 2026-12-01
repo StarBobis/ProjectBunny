@@ -102,7 +102,8 @@ inline Bunny::CpuCommandLists gKeyCommandLists;
 
 struct DX12PresentProgram;
 std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini,
-	const std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec> &elements);
+	const std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec> &elements,
+	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits);
 void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program);
 
 Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
@@ -1492,8 +1493,10 @@ BuildDx12StaticTextureReplacementTable(
 	bool allStatic = true;
 	for (const auto &bucket : textureOverrides) {
 		for (const Bunny::TextureOverrideConfig &config : bucket.second) {
-			// Descriptor consumers key on the section hash; only hashed
-			// sections can ever match a descriptor slot.
+			// Exact replacements still publish the game's logical descriptor. A
+			// dimension rule needs that descriptor checked on the draw path.
+			if (config.dimensions)
+				allStatic = false;
 			if (!config.hash)
 				continue;
 			if (TextureOverrideIsStaticReplacement(config)) {
@@ -2063,10 +2066,12 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	const std::unordered_map<std::wstring, uint32_t> &textureOverrideSectionIds,
 	const std::unordered_map<std::wstring, DX12CompiledCommandListPlan> &compiledCommandListPlans,
 	const std::unordered_map<uint32_t, DX12CompiledTextureOverridePlan> &compiledTextureOverridePlans,
-	const std::unordered_map<std::wstring, DX12CompiledShaderOverridePlan> &compiledShaderOverridePlans)
+	const std::unordered_map<std::wstring, DX12CompiledShaderOverridePlan> &compiledShaderOverridePlans,
+	std::shared_ptr<const Bunny::CustomShaderFrameLimits> frameLimits = {})
 {
 	std::shared_ptr<DX12CommandExecutionRuntimeSnapshot> snapshot =
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
+	snapshot->frameLimits = std::move(frameLimits);
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =
@@ -2120,7 +2125,10 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 				LookupRuntimeEffect(textureOverridePostRuntimeEffect, config.section),
 				false,
 				0);
-			snapshot->textureOverridesByHash[config.hash].push_back(triggered);
+			if (config.dimensions)
+				snapshot->textureOverridesByDimensions.push_back(triggered);
+			else if (config.hash)
+				snapshot->textureOverridesByHash[config.hash].push_back(triggered);
 
 			const bool hasDrawContextMatch = hasDrawContext(config);
 			bool indexedByExactCount = false;
@@ -2144,6 +2152,13 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 			}
 		}
 	}
+	// DX11 appends fuzzy sections after exact hash matches, lower priority first.
+	std::sort(snapshot->textureOverridesByDimensions.begin(), snapshot->textureOverridesByDimensions.end(),
+		[](const DX12TriggeredTextureOverride &left, const DX12TriggeredTextureOverride &right) {
+			if (left.config->matchPriority != right.config->matchPriority)
+				return left.config->matchPriority < right.config->matchPriority;
+			return left.config->section < right.config->section;
+		});
 	for (const auto &item : compiledCommandListPlans) {
 		if (item.second.unsupported)
 			continue;
@@ -3250,17 +3265,6 @@ bool BuildDescriptorTextureOverrideCandidateCacheKey(
 	DX12DescriptorTextureOverrideCandidateCacheKey *key);
 
 
-void AppendTextureOverrideCandidateMatchesByHash(
-	const DX12CommandExecutionRuntimeSnapshot &snapshot,
-	uint32_t hash,
-	uint32_t resourceHash,
-	uint32_t descriptorHash,
-	const DX12CurrentShaderResourceBinding *binding,
-	bool compute,
-	const std::vector<uint32_t> *allowedSectionIds,
-	std::vector<DX12TextureOverrideMatch> *matches);
-
-
 bool FilterDescriptorTextureOverrideCandidates(
 	const std::vector<DX12TextureOverrideMatch> &candidates,
 	uint32_t vertexCount,
@@ -3443,7 +3447,7 @@ bool DX12ModIaPrefilterCountSensitive();
 // Core/ModState/DX12CommandRuntimeSnapshot.h with the snapshot it borrows.
 
 
-// SnapshotCommandExecutionRuntimeShared, SnapshotCommandListConfig,
+// SnapshotCommandExecutionRuntimeShared,
 // CommandListRuntimeEffect(Locked), AppendResolvedDescriptorPrefilterSectionIds,
 // HasPotentialResolvedDescriptorPrefilterCandidates and
 // CollectResolvedDescriptorPrefilterSectionIds are declared in
