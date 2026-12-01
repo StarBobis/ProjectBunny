@@ -509,21 +509,16 @@ void DX12BindingCollectQueue::ReleaseDeltaIaRefs(
 // Queue lifecycle
 // ---------------------------------------------------------------------------
 
+static std::mutex bindingWorkerLifecycleMutex;
+
 void DX12BindingCollectQueue::Start()
 {
-	bool expected = false;
-	if (!started.compare_exchange_strong(
-			expected,
-			true,
-			std::memory_order_acq_rel,
-			std::memory_order_acquire)) {
+	std::lock_guard lifecycle(bindingWorkerLifecycleMutex);
+	if (started.load(std::memory_order_acquire))
 		return;
-	}
-
 	stopRequested.store(false, std::memory_order_release);
-	if (worker.joinable())
-		worker.join();
 	worker = std::thread(&DX12BindingCollectQueue::WorkerLoop);
+	started.store(true, std::memory_order_release);
 	DX12_LOG("DX12BindingCollectQueue",
 		"event=Start,mode=async");
 }
@@ -531,12 +526,14 @@ void DX12BindingCollectQueue::Start()
 
 void DX12BindingCollectQueue::Stop()
 {
-	const bool wasStarted =
-		started.exchange(false, std::memory_order_acq_rel);
-	if (!wasStarted && !worker.joinable())
+	std::lock_guard lifecycle(bindingWorkerLifecycleMutex);
+	if (!started.exchange(false, std::memory_order_acq_rel))
 		return;
-
-	stopRequested.store(true, std::memory_order_release);
+	{
+		// Publish under the waiter's mutex before waking an idle worker.
+		std::lock_guard pending(mutex);
+		stopRequested.store(true, std::memory_order_release);
+	}
 	wake.notify_all();
 	idle.notify_all();
 	if (worker.joinable())

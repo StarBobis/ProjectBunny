@@ -20,21 +20,16 @@ static constexpr uint64_t kDeepQueueIntervalScale = 64;
 static constexpr int64_t kResourceQueueSlowTaskUs = 2000;
 static constexpr int64_t kResourceQueueSlowDrainUs = 1000;
 
+static std::mutex resourceWorkerLifecycleMutex;
+
 void DX12ResourceCollectQueue::Start()
 {
-	bool expected = false;
-	if (!started.compare_exchange_strong(
-			expected,
-			true,
-			std::memory_order_acq_rel,
-			std::memory_order_acquire)) {
+	std::lock_guard lifecycle(resourceWorkerLifecycleMutex);
+	if (started.load(std::memory_order_acquire))
 		return;
-	}
-
 	stopRequested.store(false, std::memory_order_release);
-	if (worker.joinable())
-		worker.join();
 	worker = std::thread(&DX12ResourceCollectQueue::WorkerLoop);
+	started.store(true, std::memory_order_release);
 	DX12_LOG("DX12ResourceCollectQueue",
 		"event=Start,mode=async");
 }
@@ -42,12 +37,14 @@ void DX12ResourceCollectQueue::Start()
 
 void DX12ResourceCollectQueue::Stop()
 {
-	const bool wasStarted =
-		started.exchange(false, std::memory_order_acq_rel);
-	if (!wasStarted && !worker.joinable())
+	std::lock_guard lifecycle(resourceWorkerLifecycleMutex);
+	if (!started.exchange(false, std::memory_order_acq_rel))
 		return;
-
-	stopRequested.store(true, std::memory_order_release);
+	{
+		// Publish under the waiter's mutex before waking an idle worker.
+		std::lock_guard pending(mutex);
+		stopRequested.store(true, std::memory_order_release);
+	}
 	wake.notify_all();
 	idle.notify_all();
 	if (worker.joinable())

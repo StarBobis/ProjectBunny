@@ -2339,6 +2339,29 @@ void TestFrameAnalysisDdsArray(ID3D12Device *device)
 	std::filesystem::remove(dir);
 }
 
+template<class Queue>
+void TestCollectorRestart()
+{
+	std::atomic<bool> start{false};
+	const auto cycle = [&] {
+		start.wait(false);
+		for (unsigned i = 0; i < 32; ++i) {
+			Queue::Start();
+			std::this_thread::yield();
+			Queue::Stop();
+		}
+	};
+	std::jthread first(cycle), second(cycle);
+	start.store(true);
+	start.notify_all();
+	first.join();
+	second.join();
+	Queue::Start();
+	Require(Queue::started.load(), "collector restarts after concurrent stop requests");
+	Queue::Stop();
+	Require(!Queue::started.load() && !Queue::worker.joinable(), "collector joins its final worker");
+}
+
 void TestAsyncBarrierCollect(ID3D12Device *device)
 {
 	TestFrameAnalysisCaptureDefaults();
@@ -9674,6 +9697,8 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--async-barrier-collect")) {
 			TestAsyncBarrierCollect(device.Get());
+			TestCollectorRestart<DX12ResourceCollectQueue>();
+			TestCollectorRestart<DX12BindingCollectQueue>();
 			puts("PASS DX12 async barrier collect audit");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
