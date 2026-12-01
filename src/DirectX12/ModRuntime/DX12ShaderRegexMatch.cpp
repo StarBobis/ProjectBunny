@@ -3,6 +3,7 @@
 #include "DX12ShaderFixFiles.h"
 #include "DX12ShaderRegexCache.h"
 #include "ShaderTools/DX12DxilDisassembly.h"
+#include <unordered_set>
 
 namespace {
 static_assert(migoto::ShaderRegexTempLimit == D3D12_COMMONSHADER_TEMP_REGISTER_COUNT);
@@ -60,6 +61,29 @@ void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &mode
 	work.push_back(std::move(shader));
 }
 
+std::string_view NextDxilCodeLine(std::string_view &text);
+
+void InsertDxilDeclarations(std::string &listing, const std::vector<std::string> &declarations)
+{
+	std::unordered_set<std::string_view> present;
+	std::string_view source = listing;
+	while (!source.empty()) {
+		const auto line = NextDxilCodeLine(source);
+		if (Bunny::ShaderRegexEdits::IsDxilDeclaration(line))
+			present.insert(line);
+	}
+	// LLVM allows forward references to module-level functions. Append the block
+	// once, so views into the original listing stay valid throughout deduplication.
+	std::string block;
+	for (std::string_view declaration : declarations) {
+		const auto line = NextDxilCodeLine(declaration);
+		if (present.insert(line).second)
+			block.append("\n").append(line);
+	}
+	if (!block.empty())
+		listing.append(block).append("\n");
+}
+
 bool ApplyRule(const ShaderRule &rule, std::string_view original, std::optional<std::string> &edited,
 	bool &patched, bool &cacheable, const ShaderMatchWork &shader)
 {
@@ -91,7 +115,15 @@ bool ApplyRule(const ShaderRule &rule, std::string_view original, std::optional<
 			return false;
 		}
 	}
-	patched |= migoto::FinishShaderRegexGroup(*edited, count, edit->temps.size(), edit->declarations, replace, LogAssembly);
+	if (shader.dxil) {
+		if (!edit->declarations.empty())
+			InsertDxilDeclarations(*edited, edit->declarations);
+		// Even duplicate-only declarations follow the DXIL no-change rollback:
+		// edit commands require the successfully assembled replacement to be bound.
+		patched = true;
+	} else {
+		patched |= migoto::FinishShaderRegexGroup(*edited, count, edit->temps.size(), edit->declarations, replace, LogAssembly);
+	}
 	return true;
 }
 
@@ -229,7 +261,7 @@ void ResolveShader(ShaderMatchWork &shader, uint64_t generation)
 	if (shader.cache && shader.dxil) {
 		// Model-only SM6 rules need neither the DXC module nor instruction cache files.
 		const bool hasReplacement = std::any_of(shader.rules.begin(), shader.rules.end(),
-			[](const ShaderRule &rule) { return rule.edits && rule.edits->replacement.has_value(); });
+			[](const ShaderRule &rule) { return rule.edits && rule.edits->ChangesBytecode(); });
 		if (needsAssembly)
 			renderer = DX12DxilDisassemblerVersion();
 		if (hasReplacement)

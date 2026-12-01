@@ -2682,6 +2682,7 @@ struct ShaderRegexEdits {
 	std::vector<std::string> declarations;
 
 	bool ChangesBytecode() const { return replacement.has_value() || !declarations.empty(); }
+	static bool IsDxilDeclaration(std::string_view line) { return line.starts_with("declare ") || line.starts_with("declare\t"); }
 };
 
 class ShaderRegexConfig
@@ -2920,11 +2921,12 @@ inline void MigotoShaderRegexParser::ParseSections(
 	for (auto &[name, edit] : edits) {
 		auto &group = shaderRegexes->at(name);
 		const bool hasEdits = edit.ChangesBytecode() || !edit.temps.empty();
-		if ((!edit.temps.empty() || !edit.declarations.empty()) && std::erase_if(group.shaderModels, [](const std::string &model) {
-			return model.size() >= 6 && model.compare(2, 3, "_6_") == 0;
-		})) {
-			warnings.push_back(group.sourcePath + L" [" + name + L"] temps and InsertDeclarations require DXBC; SM6 models disabled");
-		}
+		const auto dxilDeclarations = std::ranges::count_if(edit.declarations, ShaderRegexEdits::IsDxilDeclaration);
+		if (std::erase_if(group.shaderModels, [&](const std::string &model) {
+			const bool sm6 = model.size() >= 6 && model.compare(2, 3, "_6_") == 0;
+			return sm6 ? !edit.temps.empty() || dxilDeclarations != std::ssize(edit.declarations) : dxilDeclarations != 0;
+		}))
+			warnings.push_back(group.sourcePath + L" [" + name + L"] temps or InsertDeclarations incompatible with shader model; incompatible models disabled");
 		if (!group.pattern) {
 			if (edit.replacement && !disabled.contains(name)) {
 				warnings.push_back(group.sourcePath + L" [" + name + L"] replacement requires .Pattern; group disabled");

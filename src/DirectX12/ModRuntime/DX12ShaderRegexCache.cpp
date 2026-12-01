@@ -79,7 +79,7 @@ std::optional<DX12CacheDigest> ToolchainDigest(std::string_view renderer)
 	return digest;
 }
 
-uint32_t HashText(uint32_t seed, const std::wstring &text)
+uint32_t HashText(uint32_t seed, std::wstring_view text)
 {
 	const uint64_t size = text.size() * sizeof(wchar_t);
 	return Append(Append(seed, &size, sizeof(size)), text.data(), size);
@@ -129,6 +129,13 @@ std::shared_ptr<const DX12ShaderRegexCache> DX12ShaderRegexCache::FromIni(const 
 		key = HashText(key, section.name);
 		AppendText(serialized, section.name);
 		AppendText(serialized, section.iniNamespace);
+		// Enabling an SM6 declaration group can shift group IDs even for DXBC.
+		// Only configurations with declaration sections need to retire old records.
+		if (Bunny::IniDocumentText::ToLower(section.name).ends_with(L".insertdeclarations")) {
+			constexpr std::wstring_view revision = L"DXIL declare 1";
+			key = HashText(key, revision);
+			AppendText(serialized, revision);
+		}
 		const uint64_t count = section.entries.size();
 		key = Append(key, &count, sizeof(count));
 		serialized.append(reinterpret_cast<const char *>(&count), sizeof(count));

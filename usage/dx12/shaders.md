@@ -242,7 +242,25 @@ shader_model = cs_6_0
 ${1}53${2}
 ```
 
-DX12 用 DXC 重新汇编并验证完整容器，保留嵌入的根签名和私有数据。着色器模型、输入输出签名、管线验证数据和其他随附区块必须相容。如果改写改变接口、丢失游戏区块或无法通过汇编和签名验证，该阶段回到游戏着色器，纯匹配组按原文执行。修正规则后按 F10 即可重试。组内配置 `.InsertDeclarations` 或 `temps` 会产生警告，同时停用该组的 SM6 模型。同组列出的 SM4／SM5 模型继续使用 DXBC 的临时寄存器和声明语法。
+如果新指令需要调用 F9 文本中尚未声明的 DXIL 函数，可在同组的 `.InsertDeclarations` 中每行写一个模块级 `declare` 原型。下面的规则给写入指令加上无符号取最大值运算，UAV 将收到 53。
+
+```ini
+[ShaderRegexMaxWrite]
+shader_model = cs_6_0
+
+[ShaderRegexMaxWrite.Pattern]
+^([ \t]*call void @dx\.op\.bufferStore[^\n]*?i32 undef, i32 )17(, i32 undef)
+
+[ShaderRegexMaxWrite.Pattern.Replace]
+%modValue = call i32 @dx.op.binary.i32(i32 39, i32 17, i32 53)\n${1}%modValue${2}
+
+[ShaderRegexMaxWrite.InsertDeclarations]
+declare i32 @dx.op.binary.i32(i32, i32, i32) nounwind readnone
+```
+
+Pattern 命中后，原型按书写顺序添加，已有的相同行只保留一次。也可以在前一组用 Pattern 和声明添加原型，随后由另一组调用。省略 Pattern 时只按模型和哈希链接命令。SM6 的临时值用未占用的 SSA 名称（如 `%modValue`）。`temps` 和 `dcl_` 声明适用于 SM4／SM5，含有这些设置的组会停用其 SM6 模型。
+
+DX12 用 DXC 重新汇编并验证完整容器，保留嵌入的根签名和私有数据。着色器模型、输入输出签名、管线验证数据和其他随附区块必须相容。如果声明冲突、调用缺少原型、有新增的外部函数未使用，或补丁未通过容器和签名验证，该阶段恢复游戏着色器，纯匹配组按原文执行。修正规则后按 F10 即可重试。
 
 每组可以有一个 `.Pattern`。要先后应用两条规则，把它们分别放入两个组，按组名排序，例如 `ShaderRegexA` 和 `ShaderRegexB`。
 

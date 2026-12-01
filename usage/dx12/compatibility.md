@@ -14,7 +14,7 @@
 | ShaderRegex 无 Pattern 的模型筛选 | 可用 |
 | ShaderRegex PCRE2 Pattern 指令匹配 | DXBC SM4／SM5、DXIL SM6 可用，支持 F10 重载 |
 | ShaderRegex Pattern.Replace | DXBC 和保持原管线接口的 DXIL 图形与计算着色器可用，支持捕获引用和 F10 重载 |
-| ShaderRegex InsertDeclarations 与 temps | DXBC SM4／SM5 支持逐行插入声明和分配临时寄存器 |
+| ShaderRegex InsertDeclarations 与 temps | DXBC SM4／SM5 支持逐行插入声明和分配临时寄存器。DXIL SM6 支持用 `.InsertDeclarations` 添加模块级函数原型，临时值使用 SSA 名称 |
 | 显式 ShaderFixes 与 ShaderRegex 绘制命令 | 按实际绑定的着色器阶段决定优先级，支持 F10 和历史文件回退 |
 | 着色器 `filter_index` | 可从命令列表读取六个阶段的索引，支持 ShaderOverride 和 ShaderRegex |
 | ShaderRegex 磁盘缓存 | DXBC、DXIL 均支持跨启动复用命中、未命中和补丁。DXIL 补丁重新校验签名和游戏管线接口。见[缓存配置](./shaders#跨启动复用-shaderregex-结果) |

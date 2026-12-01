@@ -53,25 +53,26 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		return std::string(static_cast<const char *>(part), length);
 	};
 	const auto expectedRoot = partBytes(code.data, code.size, DXC_PART_ROOT_SIGNATURE);
-	const auto dispatch = [&](const char *pattern, const char *replacement, UINT expected, bool edited, bool invalidCapture = false) {
+	const auto dispatch = [&](const char *pattern, const char *replacement, UINT expected, bool edited,
+		const std::string &extraRules = {}) {
 		const auto expect = [&](bool passed, const char *message) {
 			if (!passed)
-				Require(false, (std::string(message) + " [" + pattern + " -> " + replacement + "]").c_str());
+				Require(false, (std::string(message) + " [" + pattern + " -> " +
+					(replacement ? replacement : "declarations only") + "]").c_str());
 		};
 		{
 			std::ofstream file(ini);
 			if (cachePass != DxilCachePass::None)
 				file << "[Rendering]\ncache_directory=" << cacheDirectory.string() << "\ncache_shaders=1\n";
-			file << "[Constants]\nglobal $edited=0\nglobal $original=0\nglobal $changed=0\nglobal $which=0\n"
+			file << "[Constants]\nglobal $edited=0\nglobal $original=0\nglobal $changed=0\nglobal $which=0\nglobal $declared=0\n"
 				"[ShaderRegexAEdit]\nshader_model=cs_6_0\nfilter_index=9\n$edited=$edited+1\n[ShaderRegexAEdit.Pattern]\n"
-				<< pattern << "\n[ShaderRegexAEdit.Pattern.Replace]\n" << replacement << "\n"
-				"[ShaderRegexBOriginal]\nshader_model=cs_6_0\nfilter_index=3\n$original=$original+1\n$which=cs\n[ShaderRegexBOriginal.Pattern]\n"
+				<< pattern << "\n";
+			if (replacement)
+				file << "[ShaderRegexAEdit.Pattern.Replace]\n" << replacement << "\n";
+			file << extraRules << "[ShaderRegexBOriginal]\nshader_model=cs_6_0\nfilter_index=3\n$original=$original+1\n$which=cs\n[ShaderRegexBOriginal.Pattern]\n"
 				"i32 undef, i32 17, i32 undef\n"
 				"[ShaderRegexCChanged]\nshader_model=cs_6_0\n$changed=$changed+1\n$which=cs\n[ShaderRegexCChanged.Pattern]\n"
-				"i32 undef, i32 53, i32 undef\n";
-			if (invalidCapture)
-				file << "[ShaderRegexDError]\nshader_model=cs_6_0\n[ShaderRegexDError.Pattern]\ni32 53\n"
-					"[ShaderRegexDError.Pattern.Replace]\n${undefined_capture}\n";
+				"i32 undef, i32 (?:53|%modValue), i32 undef\n";
 		}
 		DX12Input::CompleteReload(DX12ModLoadReason::UserReload, ini.c_str());
 		List recording(wrapped, D3D12_COMMAND_LIST_TYPE_COMPUTE);
@@ -93,6 +94,7 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		}
 		MigotoCommandVmUtils::State vm;
 		const auto previous = vm.Evaluate(L"$edited"), original = vm.Evaluate(L"$original"), patch = vm.Evaluate(L"$changed");
+		const auto declared = vm.Evaluate(L"$declared");
 		recording.list->Dispatch(1, 1, 1);
 		expect(vm.Evaluate(L"$edited") == previous + edited && vm.Evaluate(L"$changed") == patch + edited &&
 			vm.Evaluate(L"$original") == original + !edited && vm.Evaluate(L"$which") == (edited ? 9 : 3),
@@ -111,8 +113,16 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		const auto value = *static_cast<const UINT *>(mapped);
 		rb->Unmap(0, nullptr);
 		expect(value == expected, "SM6 dispatch wrote the expected constant into the GPU UAV");
+		return vm.Evaluate(L"$declared") == declared + 1;
 	};
 	constexpr auto constant = "(i32 undef, i32 )17(, i32 undef)";
+	constexpr auto store = R"(^([ \t]*call void @dx\.op\.bufferStore[^\n]*?i32 undef, i32 )17(, i32 undef))";
+	const std::string declaredStore = std::string(R"((?=[\s\S]*^declare i32 @dx\.op\.binary\.i32\())") + store;
+	constexpr auto useMaximum = R"(%modValue = call i32 @dx.op.binary.i32(i32 39, i32 17, i32 53)\n${1}%modValue${2})";
+	const std::string maximum = "declare i32 @dx.op.binary.i32(i32, i32, i32) nounwind readnone\n";
+	const std::string sameGroup = "[ShaderRegexAEdit.InsertDeclarations]\n";
+	const std::string firstGroup = "[ShaderRegex0Declaration]\nshader_model=cs_6_0\n$declared=$declared+1\n"
+		"[ShaderRegex0Declaration.Pattern]\n^define void @main\n[ShaderRegex0Declaration.InsertDeclarations]\n";
 	if (cachePass != DxilCachePass::None) {
 		const auto *data = static_cast<const uint8_t *>(game->GetBufferPointer());
 		const std::span<const uint8_t> input(data, game->GetBufferSize());
@@ -124,7 +134,7 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 			std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - std::chrono::hours(48));
 			return std::filesystem::last_write_time(path);
 		};
-		const auto valid = [&] { dispatch(constant, "${1}53${2}", 53, true); };
+		const auto valid = [&] { dispatch(declaredStore.c_str(), useMaximum, 53, true, firstGroup + maximum); };
 		if (cachePass == DxilCachePass::Write) {
 			Require(!std::filesystem::exists(path), "first process starts with an empty cache");
 			valid();
@@ -186,15 +196,43 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		const auto miss = stamp();
 		dispatch("different_instruction", "unused", 17, false);
 		Require(std::filesystem::last_write_time(path) == miss, "an eligible replacement that misses reuses its match-only result");
+		dispatch("different_instruction", nullptr, 17, false, sameGroup + maximum);
+		Require(doc.LoadFromFile(ini.c_str()), "load the declaration-only cache configuration");
+		const auto onlyDeclarations = DX12ShaderRegexCache::FromIni(doc, true, false);
+		const auto declarationKey = onlyDeclarations->Key(DX12DxilDisassemblerVersion(), input);
+		migoto::ShaderRegexCacheHeader header{};
+		std::ifstream declarationFile(path, std::ios::binary);
+		Require(declarationKey && declarationFile.read(reinterpret_cast<char *>(&header), sizeof(header)) &&
+			header.Matches(declarationKey->version, declarationKey->rules) && !header.patched,
+			"a declaration-only miss uses the source and validator keyed cache");
 		return;
 	}
 	dispatch("not_present", "wrong", 17, false);
 	dispatch(constant, "${1}53${2}", 53, true);
-	dispatch(constant, "${1}53${2}", 17, false, true);
+	dispatch(constant, "${1}53${2}", 17, false, "[ShaderRegexDError]\nshader_model=cs_6_0\n[ShaderRegexDError.Pattern]\ni32 53\n"
+		"[ShaderRegexDError.Pattern.Replace]\n${undefined_capture}\n");
 	dispatch("BufferStore\\(uav,", "comment-only(uav,", 17, false);
 	dispatch(constant, "invalid LLVM IR", 17, false);
 	dispatch("i32 undef, i8 1\\)", "i32 undef, i8 0)", 17, false); // valid LLVM, invalid DXIL UAV write mask
 	dispatch("i32 1, i32 1, i32 1}", "i32 2, i32 1, i32 1}", 17, false); // changed PSV thread group size
+	dispatch(store, useMaximum, 17, false); // unresolved reference
+	dispatch(store, useMaximum, 53, true, sameGroup + maximum + maximum);
+	Require(dispatch(declaredStore.c_str(), useMaximum, 53, true, firstGroup + maximum + sameGroup + maximum),
+		"earlier declaration group links its command when the later call is accepted");
+	Require(!dispatch(store, useMaximum, 17, false, firstGroup + maximum + sameGroup + "declare i32 @dx.op.binary.i32(i32)\n"),
+		"conflicting prototypes roll back both the declaration and replacement groups");
+	dispatch(store, useMaximum, 17, false, "[ShaderRegex0Declaration]\nshader_model=cs_6_0\n"
+		"[ShaderRegex0Declaration.Pattern]\nabsent_instruction\n[ShaderRegex0Declaration.InsertDeclarations]\n" + maximum);
+	dispatch("^define void @main", nullptr, 17, false, sameGroup + maximum); // DXIL rejects an unused external function
+	const auto gameText = DX12DisassembleDxil({static_cast<const uint8_t *>(game->GetBufferPointer()), game->GetBufferSize()});
+	Require(bool(gameText), "obtain the original DXIL declaration");
+	const std::string_view listing(gameText->GetStringPointer(), gameText->GetStringLength());
+	const auto prototype = listing.find("declare void @dx.op.bufferStore.i32(");
+	Require(prototype != listing.npos, "find the exact DXC-rendered declaration including its attributes");
+	const auto existing = std::string(listing.substr(prototype, listing.find('\n', prototype) - prototype)) + "\n";
+	dispatch("^define void @main", nullptr, 17, false, sameGroup + existing);
+	dispatch(store, useMaximum, 53, true, sameGroup + existing + maximum);
+	dispatch(store, useMaximum, 53, true, firstGroup + maximum); // F10 after failed validation
 	dispatch(constant, "${1}53${2}", 53, true);
 }
 
@@ -258,7 +296,9 @@ void TestDxilShaderRegex(ID3D12Device *device, DxilCachePass cachePass = DxilCac
 			"[ShaderRegexEdit]\nshader_model=cs_5_0 cs_6_0\ntemps=tmp\n$unexpected=3\n[ShaderRegexEdit.Pattern]\n.*\n"
 			"[ShaderRegexEdit.Pattern.Replace]\nret\n"
 			"[ShaderRegexDecl]\nshader_model=cs_6_0\n$unexpected=4\n[ShaderRegexDecl.Pattern]\n.*\n"
-			"[ShaderRegexDecl.InsertDeclarations]\ndcl_temps 1\n";
+			"[ShaderRegexDecl.InsertDeclarations]\ndcl_temps 1\n"
+			"[ShaderRegexDxilModelOnly]\nshader_model=ps_5_0 ps_6_0\n[ShaderRegexDxilModelOnly.InsertDeclarations]\n"
+			"declare i32 @dx.op.binary.i32(i32, i32, i32) nounwind readnone\n";
 	};
 	writeRules(barrier);
 	bool warnings = false;
@@ -266,6 +306,9 @@ void TestDxilShaderRegex(ID3D12Device *device, DxilCachePass cachePass = DxilCac
 	DX12ModRefreshRuntimeStateAfterReload();
 	Require(gShaderRegexes.at(L"ShaderRegexEdit").shaderModels == std::vector<std::string>{"cs_5_0"} &&
 		!gShaderRegexes.contains(L"ShaderRegexDecl"), "mixed-profile edit keeps its DXBC rule only");
+	const auto &modelOnly = gShaderRegexes.at(L"ShaderRegexDxilModelOnly");
+	Require(modelOnly.shaderModels == std::vector<std::string>{"ps_6_0"} && !modelOnly.edits,
+		"a DXIL prototype keeps the SM6 model, and a model-only group does not edit bytecode");
 
 	List recording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
 	recording.list->SetComputeRootSignature(root.Get());
