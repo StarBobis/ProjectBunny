@@ -216,7 +216,7 @@ int main()
 		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, volatileRange, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, volatileRange, 6},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 7}};
-	D3D12_ROOT_PARAMETER1 parameters[8]{};
+	D3D12_ROOT_PARAMETER1 parameters[9]{};
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[2].DescriptorTable = {static_cast<UINT>(std::size(ranges)), ranges};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -230,6 +230,8 @@ int main()
 	parameters[6].Descriptor.ShaderRegister = 6;
 	parameters[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 	parameters[7].Descriptor.ShaderRegister = 6;
+	parameters[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	parameters[8].Descriptor.ShaderRegister = 4;
 	D3D12_VERSIONED_ROOT_SIGNATURE_DESC computeRootDesc{};
 	computeRootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
 	computeRootDesc.Desc_1_1 = {static_cast<UINT>(std::size(parameters)), parameters};
@@ -538,6 +540,8 @@ int main()
 		if (!Requested(L"omit-root-srv"))
 			list->SetComputeRootShaderResourceView(7, source->GetGPUVirtualAddress() + 16);
 		list->SetComputeRootUnorderedAccessView(1, vertices->GetGPUVirtualAddress());
+		if (!Requested(L"omit-root-uav"))
+			list->SetComputeRootUnorderedAccessView(8, vertices->GetGPUVirtualAddress() + 16);
 		list->SetComputeRootDescriptorTable(2, srvHeap->GetGPUDescriptorHandleForHeapStart());
 		list->SetComputeRootConstantBufferView(3, constants->GetGPUVirtualAddress() + 256);
 		const bool shortUpload = Requested(L"short-upload-root"), gpuRoot = Requested(L"short-default-root");

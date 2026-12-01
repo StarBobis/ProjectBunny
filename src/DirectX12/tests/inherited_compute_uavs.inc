@@ -12,12 +12,16 @@ void TestInheritedUavArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 2},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 3, 0, live, 3},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 5, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 4}};
-	D3D12_ROOT_PARAMETER1 table{};
-	table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-	table.DescriptorTable = {ARRAYSIZE(ranges), ranges};
+	D3D12_ROOT_PARAMETER1 params[3]{};
+	params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	params[0].DescriptorTable = {ARRAYSIZE(ranges), ranges};
+	for (UINT i = 1; i <= 2; ++i) {
+		params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		params[i].Descriptor.ShaderRegister = 5 + i;
+	}
 	D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootDesc{};
 	rootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-	rootDesc.Desc_1_1 = {1, &table};
+	rootDesc.Desc_1_1 = {ARRAYSIZE(params), params};
 	ComPtr<ID3DBlob> blob;
 	Check(D3D12SerializeVersionedRootSignature(&rootDesc, &blob, nullptr));
 	ComPtr<ID3D12RootSignature> root;
@@ -44,6 +48,12 @@ void TestInheritedUavArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 	std::array<ComPtr<ID3D12Resource>, 3> buffers;
 	for (auto &buffer : buffers)
+		Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer)));
+	std::array<UINT, 18> initialRoots{};
+	const auto rootUpload = Buffer(wrapped, D3D12_HEAP_TYPE_UPLOAD, sizeof(initialRoots));
+	std::array<ComPtr<ID3D12Resource>, 2> rootBuffers;
+	desc.Width = sizeof(initialRoots);
+	for (auto &buffer : rootBuffers)
 		Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer)));
 	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 	desc.Width = desc.Height = desc.DepthOrArraySize = desc.MipLevels = 2;
@@ -98,6 +108,25 @@ void TestInheritedUavArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 		std::vector<DX12PendingResourceViewRequest> pending;
 		return RunNamedCommandList(device, list, L"CustomShaderGameOutputs", &result, &pending);
 	};
+	writeOutput(buffers[1].Get());
+	const auto firstRoot = rootBuffers[0]->GetGPUVirtualAddress();
+	const auto secondRoot = rootBuffers[1]->GetGPUVirtualAddress();
+	list->SetComputeRootUnorderedAccessView(2, secondRoot + 48);
+	Require(!dispatch(), "an unset root UAV cannot supply an array element");
+	list->SetComputeRootUnorderedAccessView(1, firstRoot + 16);
+	Require(!dispatch(), "a rebased writable window needs an observed UAV state");
+	for (const auto &buffer : rootBuffers) {
+		list->CopyBufferRegion(buffer.Get(), 0, rootUpload.Get(), 0, sizeof(initialRoots));
+		transition(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	}
+	list->SetComputeRootUnorderedAccessView(1, firstRoot + 64);
+	Require(!dispatch(), "eight remaining bytes cannot hold a twelve-byte output element");
+	list->SetComputeRootUnorderedAccessView(1, firstRoot + 16);
+	list->SetComputeRootUnorderedAccessView(2, firstRoot + 48);
+	Require(!dispatch(), "two root writes alias even when one requires a private window");
+	list->SetComputeRootUnorderedAccessView(2, secondRoot + 48);
+	writeOutput(rootBuffers[0].Get());
+	Require(!dispatch(), "a table UAV cannot alias the original allocation of a rebased root UAV");
 	writeOutput(buffers[0].Get());
 	Require(!dispatch(), "reject two inherited outputs writing the same game buffer");
 	writeOutput(buffers[2].Get());
@@ -106,6 +135,12 @@ void TestInheritedUavArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 	Require(dispatch(), "inherit a mixed static/volatile UAV array and a texture subresource");
 	list->Dispatch(1, 1, 1);
 	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 1024);
+	for (UINT i = 0; i < rootBuffers.size(); ++i) {
+		auto *buffer = rootBuffers[i].Get();
+		transition(buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		list->CopyBufferRegion(readback.Get(), 64 + i * sizeof(initialRoots), buffer, 0, sizeof(initialRoots));
+		transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+	}
 	for (UINT i = 0; i < buffers.size(); ++i) {
 		// A buffer promoted from COMMON can use COMMON as the before-state.
 		transition(buffers[i].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -127,15 +162,31 @@ void TestInheritedUavArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 	Require(DX12ModRuntimeLoad(iniPath.c_str()), "reload before submitting the private UAV descriptors");
 	DX12ModRefreshRuntimeStateAfterReload();
 	const auto queue = Queue(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
-	const auto replay = [&](UINT second, UINT shared) {
+	const auto replay = [&](UINT second, UINT shared, UINT input = 5) {
+		const UINT seed = initialRoots[0] + 100;
+		for (UINT i = 0; i < initialRoots.size(); ++i)
+			initialRoots[i] = seed + i;
+		Check(rootUpload->Map(0, nullptr, &mapped));
+		memcpy(mapped, initialRoots.data(), sizeof(initialRoots));
+		rootUpload->Unmap(0, nullptr);
 		ID3D12CommandList *batch[]{list};
 		queue->ExecuteCommandLists(1, batch);
 		Drain(device, queue.Get());
 		const D3D12_RANGE read{0, 516}, noWrite{};
 		Check(readback->Map(0, &read, &mapped));
 		const auto *words = static_cast<const UINT *>(mapped);
-		const bool correct = words[0] == 15 && words[1] == 31 && words[4] == 5 && words[5] == second &&
-			words[8] == 5 && words[9] == shared && words[128] == 35;
+		auto rebased = initialRoots, direct = initialRoots;
+		rebased[4] += 4;
+		rebased[5] += 12;
+		rebased[6] += input;
+		rebased[7] = rebased[4] + 1; // Restored game root reads the Mod write.
+		direct[12] += 2;
+		direct[13] += 12;
+		direct[14] += 13;
+		const bool correct = words[0] == input + 10 && words[1] == 2 * (input + 10) + 1 && words[4] == 5 && words[5] == second &&
+			words[8] == 5 && words[9] == shared && words[128] == input + 30 &&
+			std::equal(rebased.begin(), rebased.end(), words + 16) &&
+			std::equal(direct.begin(), direct.end(), words + 16 + rebased.size());
 		readback->Unmap(0, &noWrite);
 		Require(correct, "verify array outputs, restored game UAV, untouched neighbors and mip 1 of slice 1");
 	};
@@ -149,4 +200,6 @@ void TestInheritedUavArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 	replay(0, 0);
 	writeOutput(buffers[1].Get());
 	replay(25, 0);
+	wrapped->CreateShaderResourceView(rootBuffers[0].Get(), &srv, cpu(2));
+	replay(20, 0, 0);
 }

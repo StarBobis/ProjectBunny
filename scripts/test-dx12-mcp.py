@@ -665,22 +665,25 @@ def run(client, target, work):
         data[first:first + len(words)] = words
         check_dispatch(rules, struct.pack("<12I", *data), 1234)
 
+    def check_uncaptured_uav(custom_bytes):
+        # Read both the injected dispatch and the restored game dispatch without arming MCP capture.
+        cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
+                       .replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
+                       + "[CustomShaderGameOutput]\ncs=game-output.hlsl\ndispatch=1,1,1\n", encoding="utf-8")
+        call("reload")
+        restored.unlink(missing_ok=True)
+        (work / "dispatch-cbv-restore").touch()
+        until(restored.is_file, bool)
+        pair = restored.read_bytes()
+        require(pair == custom_bytes + expected, pair.hex())
+        restored.unlink()
+
     typed_output = ("RWBuffer<uint> dst:register(u1);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"
                     "{uint n;dst.GetDimensions(n);dst[id.x]=40+n+id.x;}")
     write_game_uav(typed_output, "", 1, [43, 44, 45])
     (work / "late-game-uav").touch()
     write_game_uav(typed_output, "", 7, [43, 44, 45])
-    # Read both dispatches directly in a frame with no MCP capture armed.
-    cfg.write_text(dispatch_rules.replace("if thread_group_count_x", "if thread_group_count_y")
-                   .replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
-                   + "[CustomShaderGameOutput]\ncs=game-output.hlsl\ndispatch=1,1,1\n", encoding="utf-8")
-    call("reload")
-    restored.unlink(missing_ok=True)
-    (work / "dispatch-cbv-restore").touch()
-    until(restored.is_file, bool)
-    pair = restored.read_bytes()
-    require(pair == bytes(28) + struct.pack("<3I", 43, 44, 45) + bytes(8) + expected, pair.hex())
-    restored.unlink()
+    check_uncaptured_uav(bytes(28) + struct.pack("<3I", 43, 44, 45) + bytes(8))
     (work / "late-game-uav").unlink()
     (work / "null-game-uav").touch()
     write_game_uav(typed_output, "", 0, [])
@@ -693,17 +696,34 @@ def run(client, target, work):
     structured_output = ("RWStructuredBuffer<uint2> dst:register(u3);[numthreads(1,1,1)] void main()"
                          "{uint n,s;dst.GetDimensions(n,s);dst[1]=uint2(n,s);}")
     write_game_uav(structured_output, "", 6, [2, 8])
+    root_raw = ("RWByteAddressBuffer dst:register(u4);[numthreads(1,1,1)] void main()"
+                "{uint n;dst.GetDimensions(n);dst.Store2(4,uint2(n,68));}")
+    write_game_uav(root_raw, "", 5, [32, 68])
+    write_game_uav(root_raw, "cs-u4=null", 0, [])
+    (work / "omit-root-uav").touch()
+    write_game_uav(root_raw, "", 0, [])
+    (work / "omit-root-uav").unlink()
+    write_game_uav(typed_output.replace("register(u1)", "register(u4)"), "", 0, [])
+    aliasing_outputs = ("RWByteAddressBuffer root:register(u4);RWBuffer<uint> table:register(u1);"
+                        "[numthreads(1,1,1)] void main(){root.Store(0,77);table[0]=88;}")
+    write_game_uav(aliasing_outputs, "", 0, [])
+    write_game_uav(aliasing_outputs, "cs-u4=null", 1, [88])
+    root_triples = ("RWStructuredBuffer<uint3> dst:register(u4);[numthreads(1,1,1)] void main()"
+                    "{uint n,s;dst.GetDimensions(n,s);dst[1]=uint3(n,s,69);}")
+    write_game_uav(root_triples, "", 7, [2, 12, 69])
+    check_uncaptured_uav(bytes(28) + struct.pack("<3I", 2, 12, 69) + bytes(8))
     two_outputs = ("RWBuffer<uint> a:register(u1);RWByteAddressBuffer b:register(u2);"
                    "[numthreads(1,1,1)] void main(){a[0]=99;b.Store(4,55);}")
     write_game_uav(two_outputs, "", 0, [])
     write_game_uav(two_outputs, "cs-u1=null", 5, [55])
-    (work / "game-output.hlsl").write_text(
-        "RWByteAddressBuffer dst:register(u2);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"
-        "{dst.Store4(id.x*16,uint4(3,5,7,11));}", encoding="ascii")
     redirected = dispatch_rules.replace("handling=skip",
         "run=CustomShaderGameOutput\nif compute_dispatch_succeeded\ncs-t0=ResourceCmdOutput\nelse\nhandling=skip\nendif")
-    check_dispatch(redirected + "[CustomShaderGameOutput]\ncs=game-output.hlsl\ncs-u2=ResourceCmdOutput\ndispatch=1,1,1\n"
-                   + slot_resources, struct.pack("<4I", 3, 5, 7, 11) * 3, 1234)
+    for slot in ("u2", "u4"):
+        (work / "game-output.hlsl").write_text(
+            f"RWByteAddressBuffer dst:register({slot});[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"
+            "{dst.Store4(id.x*16,uint4(3,5,7,11));}", encoding="ascii")
+        check_dispatch(redirected + f"[CustomShaderGameOutput]\ncs=game-output.hlsl\ncs-{slot}=ResourceCmdOutput\ndispatch=1,1,1\n"
+                       + slot_resources, struct.pack("<4I", 3, 5, 7, 11) * 3, 1234)
     # Feed the result of the independent shader into the game's t0. The captured game UAV
     # now exposes the actual bytes read through both custom CBVs and the restored game constants.
     (work / "custom-constants.hlsl").write_text(

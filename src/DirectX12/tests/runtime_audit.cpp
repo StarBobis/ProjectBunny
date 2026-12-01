@@ -5788,8 +5788,8 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	Require(DX12ResolveBufferResourceByGpuVa(vertexView.BufferLocation, vertexView.SizeInBytes, &vertexAllocation) &&
 		vertexAllocation.resource == DX12WrapperRuntimeUtils::UnwrapResource(defaultVertex.Get()) &&
 		vertexAllocation.resourceOffset == 16, "resolve the default-heap vertex view and its backing offset");
-	const auto knownVertex = tracked->vertexBufferReads.find(vertexAllocation.resource);
-	Require(knownVertex != tracked->vertexBufferReads.end() &&
+	const auto knownVertex = tracked->computeBufferStates.find(vertexAllocation.resource);
+	Require(knownVertex != tracked->computeBufferStates.end() &&
 		knownVertex->second.resourceGeneration == DX12TrackedBufferGeneration(vertexAllocation.resource) &&
 		knownVertex->second.state == vertexReadState,
 		"qualifying vertex barriers record the live allocation and complete read state");
@@ -5992,8 +5992,12 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	std::filesystem::remove(srvShader);
 	const auto uavShader = std::filesystem::current_path() / (prefix + L"-uav-array.cso");
 	writeShader(uavShader, "Buffer<uint> src:register(t2);RWBuffer<uint> dst[2]:register(u2);RWTexture2DArray<uint> image:register(u5);"
-		"[numthreads(1,1,1)] void main(){dst[0][0]=src[0]+10;dst[1][0]=src[0]+20;image[uint3(0,0,0)]=src[0]+30;}", "cs_5_1");
-	const auto uavCaller = compile("RWBuffer<uint> dst:register(u2);[numthreads(1,1,1)] void main(){dst[1]=2*dst[0]+1;}");
+		"RWStructuredBuffer<uint3> roots[2]:register(u6);[numthreads(1,1,1)] void main(){"
+		"uint n,s;roots[0].GetDimensions(n,s);roots[0][0]+=uint3(n,s,src[0]);"
+		"roots[1].GetDimensions(n,s);roots[1][0]+=uint3(n,s,13);"
+		"dst[0][0]=src[0]+10;dst[1][0]=src[0]+20;image[uint3(0,0,0)]=src[0]+30;}", "cs_5_1");
+	const auto uavCaller = compile("RWBuffer<uint> dst:register(u2);RWByteAddressBuffer root:register(u6);"
+		"[numthreads(1,1,1)] void main(){dst[1]=2*dst[0]+1;root.Store(12,root.Load(0)+1);}");
 	TestInheritedUavArray(device, wrapped.Get(), path, uavShader, uavCaller.Get());
 	std::filesystem::remove(uavShader);
 	const auto inlineCaller = compile("cbuffer A:register(b2){float4 a;};cbuffer B:register(b3){float4 b;};"

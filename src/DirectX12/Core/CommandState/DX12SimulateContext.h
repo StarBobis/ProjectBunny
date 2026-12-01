@@ -296,7 +296,7 @@ public:
 class DX12SimulateContext
 {
 public:
-	struct VertexBufferRead
+	struct ObservedBufferState
 	{
 		UINT64 resourceGeneration;
 		D3D12_RESOURCE_STATES state;
@@ -313,8 +313,8 @@ public:
 	DX12CallerOutputs callerOutputs;
 	// Reused barrier scratch storage avoids one allocation/free cycle per API call.
 	std::vector<D3D12_RESOURCE_BARRIER> barrierScratch;
-	std::unordered_map<ID3D12Resource *, VertexBufferRead> vertexBufferReads;
-	UINT64 vertexBufferReadConfigGeneration = 0;
+	std::unordered_map<ID3D12Resource *, ObservedBufferState> computeBufferStates;
+	UINT64 computeBufferStateGeneration = 0;
 	volatile UINT64 computeBindingSerial = 0;
 	DX12ActiveIaState ia;
 	UINT64 iaEpoch = 1;

@@ -216,6 +216,8 @@ static bool WriteInheritedUav(ID3D12Device *device, DX12InheritedComputeView &bi
 	const auto conflicts = [&](ID3D12Resource *resource) {
 		return access.reads.Contains(resource) || access.writes.Contains(resource);
 	};
+	if (binding.rootAddress)
+		return !conflicts(binding.resource.Get());
 	Shadow::ResolvedHeapSlot slot;
 	DescriptorHeapRecord::StateLocks::SlotIdentity identity;
 	if (!DX12StageGates::CompleteLogical() || !Shadow::ResolveHeapSlotFast(binding.source.ptr, heapType, &slot) ||
@@ -358,7 +360,8 @@ bool DX12InheritedComputeViews::Resolve(ID3D12Device *device, DX12SimulateContex
 		}
 		const bool rootCbv = type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_CBV;
 		const bool rootSrv = type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_SRV;
-		if ((rootCbv || rootSrv) && !parameter.registerSpace && parameter.shaderRegister == slot) {
+		const bool rootUav = type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && parameter.parameterType == D3D12_ROOT_PARAMETER_TYPE_UAV;
+		if ((rootCbv || rootSrv || rootUav) && !parameter.registerSpace && parameter.shaderRegister == slot) {
 			const auto &bound = state.computeRootDescriptors[index];
 			if (!bound.valid || bound.type != parameter.parameterType ||
 				state.rootBufferGeneration != DX12ModGetReloadGenerationFast() || !(state.observedRootBuffers & (UINT64{1} << index)))

@@ -10,7 +10,8 @@ constexpr UINT alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 constexpr UINT maxBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
 std::map<std::pair<ID3D12Device *, std::wstring>, ComPtr<ID3D12Resource>> uploads;
 
-ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device *device, UINT64 size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state)
+ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device *device, UINT64 size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state,
+	D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
 {
 	D3D12_HEAP_PROPERTIES heap{};
 	heap.Type = type;
@@ -20,6 +21,7 @@ ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device *device, UINT64 size, D3D12_HEA
 	desc.Width = size;
 	desc.Height = desc.MipLevels = desc.DepthOrArraySize = desc.SampleDesc.Count = 1;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	desc.Flags = flags;
 	ComPtr<ID3D12Resource> buffer;
 	if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&buffer))))
 		return {};
@@ -125,10 +127,11 @@ bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &n
 	return true;
 }
 
-bool DX12DispatchBuffer::PrepareSrvCopy(ID3D12Device *device, DX12ComputeBufferSource source)
+bool DX12DispatchBuffer::PrepareViewCopy(ID3D12Device *device, DX12ComputeBufferSource source, bool writable)
 {
-	buffer = CreateBuffer(device, source.view.byteWidth, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
-	state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	buffer = CreateBuffer(device, source.view.byteWidth, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+		writable ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
+	state = writable ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	copy = std::move(source);
 	return buffer != nullptr;
 }
@@ -197,6 +200,19 @@ void DX12DispatchBuffer::RecordCopy(ID3D12GraphicsCommandList *list) const
 	after[0].Transition = {buffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, state};
 	after[1] = sourceBarrier;
 	list->ResourceBarrier(transition ? 2 : 1, after);
+}
+
+void DX12DispatchBuffer::WriteBack(ID3D12GraphicsCommandList *list) const
+{
+	const auto &view = copy.view;
+	D3D12_RESOURCE_BARRIER barriers[]{
+		BufferTransition(buffer.Get(), state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+		BufferTransition(view.resource.Get(), copy.state, D3D12_RESOURCE_STATE_COPY_DEST)};
+	list->ResourceBarrier(2, barriers);
+	list->CopyBufferRegion(view.resource.Get(), view.resourceOffset, buffer.Get(), 0, view.byteWidth);
+	barriers[0] = BufferTransition(buffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+	std::swap(barriers[1].Transition.StateBefore, barriers[1].Transition.StateAfter);
+	list->ResourceBarrier(2, barriers);
 }
 
 bool DX12IndirectConstantDispatch::Add(UINT root, UINT count, DX12ComputeBufferSource source)

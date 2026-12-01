@@ -14,14 +14,15 @@ struct DX12ComputeBufferSource {
 bool DX12ReadDispatchInlineConstants(ID3D12Device *device, const std::wstring &name,
 	const DX12ComputeBufferSource &source, UINT *words, UINT count);
 
-// A table CBV may need zero padding and a structured SRV may need a new byte origin.
-// Both GPU copies execute on each replay and restore the original source state.
+// A table CBV may need zero padding and a structured view may need a new byte origin.
+// Each replay reads the current game bytes and copies writable windows back after dispatch.
 class DX12DispatchBuffer {
 public:
-	bool PrepareSrvCopy(ID3D12Device *device, DX12ComputeBufferSource source);
+	bool PrepareViewCopy(ID3D12Device *device, DX12ComputeBufferSource source, bool writable);
 	bool PrepareConstant(ID3D12Device *device, const std::wstring &name, const DX12ComputeBufferSource &source,
 		bool fullWindow, bool staticData);
 	void RecordCopy(ID3D12GraphicsCommandList *list) const;
+	void WriteBack(ID3D12GraphicsCommandList *list) const;
 
 	Microsoft::WRL::ComPtr<ID3D12Resource> buffer, zero;
 	D3D12_CONSTANT_BUFFER_VIEW_DESC descriptor{};
