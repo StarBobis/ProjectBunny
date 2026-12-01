@@ -3,10 +3,10 @@
 #include "DX12UploadPageAllocator.h"
 #include <wrl/implements.h>
 
-// A counter intrinsic must never execute with a data-only or null descriptor.
-// For volatile counter slots the submission-time decision lives beside the
+// Volatile counters and samplers can become usable or invalid after Close.
+// The submission-time decision lives beside the
 // dispatch arguments. Each recording has its own range through allocator reset.
-class DX12CounterDispatch {
+class DX12ConditionalComputeDispatch {
 public:
 	Microsoft::WRL::ComPtr<ID3D12Resource> arguments;
 	Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
@@ -14,10 +14,10 @@ public:
 	UINT *count = nullptr;
 	bool enabled = false;
 
-	DX12CounterDispatch() = default;
-	DX12CounterDispatch(const DX12CounterDispatch &) = delete;
-	DX12CounterDispatch &operator=(const DX12CounterDispatch &) = delete;
-	~DX12CounterDispatch() {
+	DX12ConditionalComputeDispatch() = default;
+	DX12ConditionalComputeDispatch(const DX12ConditionalComputeDispatch &) = delete;
+	DX12ConditionalComputeDispatch &operator=(const DX12ConditionalComputeDispatch &) = delete;
+	~DX12ConditionalComputeDispatch() {
 		if (count) {
 			const SIZE_T start = static_cast<SIZE_T>(offset) + sizeof(D3D12_DISPATCH_ARGUMENTS);
 			const D3D12_RANGE written{start, start + sizeof(UINT)};
@@ -35,20 +35,23 @@ public:
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr auto heapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-constexpr UINT pageSize = 4096;
-ComPtr<ID3D12DescriptorHeap> page;
-ID3D12Device *pageDevice = nullptr;
-UINT used = 0;
+struct DescriptorPage {
+	ComPtr<ID3D12DescriptorHeap> heap;
+	ID3D12Device *device = nullptr;
+	UINT used = 0;
+};
+DescriptorPage resourcePage, samplerPage;
 DX12UploadPageAllocator inlineUploads;
-DX12UploadPageAllocator counterArguments;
-ComPtr<ID3D12CommandSignature> counterSignature;
-ID3D12Device *counterDevice = nullptr;
+DX12UploadPageAllocator dispatchArguments;
+ComPtr<ID3D12CommandSignature> dispatchSignature;
+ID3D12Device *dispatchDevice = nullptr;
 
 struct Dispatch {
 	std::vector<DX12InheritedComputeView> views;
 	std::vector<DX12InheritedComputeView> outputs;
+	std::vector<DX12LiveComputeSampler> samplers;
 	DX12ComputeViewAccess fixed;
-	std::shared_ptr<DX12CounterDispatch> conditional;
+	std::shared_ptr<DX12ConditionalComputeDispatch> conditional;
 };
 struct Recording : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
 	ComPtr<ID3D12Device> device;
@@ -60,21 +63,21 @@ std::atomic<size_t> recordingCount{0};
 
 // Called under recordingsLock. A second Map keeps this range CPU-accessible
 // after the page allocator advances or F10 releases the current page.
-std::shared_ptr<DX12CounterDispatch> MakeCounterDispatch(ID3D12Device *device, const std::array<UINT, 3> &groups, bool enabled)
+std::shared_ptr<DX12ConditionalComputeDispatch> MakeConditionalDispatch(ID3D12Device *device, const std::array<UINT, 3> &groups, bool enabled)
 {
-	if (counterDevice != device || !counterSignature) {
+	if (dispatchDevice != device || !dispatchSignature) {
 		const D3D12_INDIRECT_ARGUMENT_DESC dispatch{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
 		const D3D12_COMMAND_SIGNATURE_DESC desc{sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &dispatch};
 		ComPtr<ID3D12CommandSignature> signature;
 		if (FAILED(device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&signature))))
 			return {};
-		counterSignature = std::move(signature);
-		counterDevice = device;
+		dispatchSignature = std::move(signature);
+		dispatchDevice = device;
 	}
-	auto command = std::make_shared<DX12CounterDispatch>();
+	auto command = std::make_shared<DX12ConditionalComputeDispatch>();
 	const UINT words[]{groups[0], groups[1], groups[2], enabled ? 1u : 0u};
 	D3D12_GPU_VIRTUAL_ADDRESS address = 0;
-	if (!counterArguments.Allocate(device, words, sizeof(words), &command->arguments, &address, sizeof(UINT)))
+	if (!dispatchArguments.Allocate(device, words, sizeof(words), &command->arguments, &address, sizeof(UINT)))
 		return {};
 	command->offset = address - command->arguments->GetGPUVirtualAddress();
 	void *mapped = nullptr;
@@ -83,7 +86,7 @@ std::shared_ptr<DX12CounterDispatch> MakeCounterDispatch(ID3D12Device *device, c
 		return {};
 	command->count = reinterpret_cast<UINT *>(static_cast<BYTE *>(mapped) + command->offset + sizeof(D3D12_DISPATCH_ARGUMENTS));
 	command->enabled = enabled;
-	command->signature = counterSignature;
+	command->signature = dispatchSignature;
 	return command;
 }
 
@@ -420,11 +423,37 @@ bool DX12InheritedComputeViews::CanRestoreInlineRoots(DX12SimulateContext &state
 	return true;
 }
 
+const DX12RootSignatureSummary *DX12InheritedComputeViews::Root(const DX12SimulateContext &state)
+{
+	return root.parsed || (DX12GetRootSignatureSummary(state.computeRootSignature, &root) && root.parsed) ? &root : nullptr;
+}
+
+bool DX12ComputeTableSource(ID3D12Device *device, const DX12SimulateContext &state,
+	const DX12RootDescriptorRangeSummary &range, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE &source)
+{
+	const bool sampler = range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+	auto *heap = sampler ? state.samplerHeap : state.cbvSrvUavHeap;
+	if (!heap || range.rootParameterIndex >= std::size(state.computeRootTables) || !DX12StageGates::CompleteLogical())
+		return false;
+	const auto &bound = state.computeRootTables[range.rootParameterIndex];
+	const auto start = heap->GetGPUDescriptorHandleForHeapStart().ptr;
+	const UINT stride = device->GetDescriptorHandleIncrementSize(sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : heapType);
+	if (!bound.valid || !stride || bound.baseDescriptor.ptr < start || (bound.baseDescriptor.ptr - start) % stride)
+		return false;
+	const auto base = (bound.baseDescriptor.ptr - start) / stride;
+	const auto reserved = sampler ? 0u : DX12DirectDraw::GetLogicalHeapCount(heap);
+	const UINT capacity = reserved ? reserved : heap->GetDesc().NumDescriptors;
+	const UINT64 offset = UINT64(range.effectiveOffset) + (slot - range.baseShaderRegister);
+	if (base >= capacity || offset >= capacity - base)
+		return false;
+	source.ptr = heap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(base + offset) * stride;
+	return true;
+}
+
 bool DX12InheritedComputeViews::Resolve(ID3D12Device *device, DX12SimulateContext &state,
 	D3D12_DESCRIPTOR_RANGE_TYPE type, UINT slot, UINT64 requiredWords, DX12InheritedComputeView &result, ComPtr<ID3D12Resource> &upload)
 {
-	auto *heap = state.cbvSrvUavHeap;
-	if (!root.parsed && (!DX12GetRootSignatureSummary(state.computeRootSignature, &root) || !root.parsed))
+	if (!Root(state))
 		return false;
 	for (const auto &parameter : root.parameters) {
 		const UINT index = parameter.rootParameterIndex;
@@ -455,24 +484,14 @@ bool DX12InheritedComputeViews::Resolve(ID3D12Device *device, DX12SimulateContex
 			result.rootAddress = bound.address;
 			return true;
 		}
-		if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || !heap || !DX12StageGates::CompleteLogical())
+		if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
 			continue;
 		for (const auto &range : parameter.ranges) {
 			if (range.rangeType != type || range.registerSpace || slot < range.baseShaderRegister ||
 				slot - range.baseShaderRegister >= range.numDescriptors)
 				continue;
-			const auto &bound = state.computeRootTables[parameter.rootParameterIndex];
-			const auto start = heap->GetGPUDescriptorHandleForHeapStart().ptr;
-			const UINT stride = device->GetDescriptorHandleIncrementSize(heapType);
-			if (!bound.valid || !stride || bound.baseDescriptor.ptr < start || (bound.baseDescriptor.ptr - start) % stride)
+			if (!DX12ComputeTableSource(device, state, range, slot, result.source))
 				return false;
-			const auto base = (bound.baseDescriptor.ptr - start) / stride;
-			const auto reserved = DX12DirectDraw::GetLogicalHeapCount(heap);
-			const UINT capacity = reserved ? reserved : heap->GetDesc().NumDescriptors;
-			const UINT64 offset = UINT64(range.effectiveOffset) + (slot - range.baseShaderRegister);
-			if (base >= capacity || offset >= capacity - base)
-				return false;
-			result.source.ptr = heap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(base + offset) * stride;
 			result.volatileDescriptor = root.version < 0x11 || (range.flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
 			// Volatile ranges may be initialized for the first time after Close.
 			return type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || ReadView(result.source, result.view) || result.volatileDescriptor;
@@ -481,38 +500,38 @@ bool DX12InheritedComputeViews::Resolve(ID3D12Device *device, DX12SimulateContex
 	return false;
 }
 
-bool DX12AllocateInheritedComputeTable(ID3D12Device *device, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE &cpu,
+bool DX12AllocateInheritedComputeTable(ID3D12Device *device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE &cpu,
 	D3D12_GPU_DESCRIPTOR_HANDLE &gpu, UINT &stride, ID3D12DescriptorHeap *&heap)
 {
-	if (!count || count > pageSize)
+	const bool sampler = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+	const UINT capacity = sampler ? D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE : 4096;
+	auto &page = sampler ? samplerPage : resourcePage;
+	if (!count || count > capacity)
 		return false;
-	if (pageDevice != device || !page || count > pageSize - used) {
-		const D3D12_DESCRIPTOR_HEAP_DESC desc{heapType, pageSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	if (page.device != device || !page.heap || count > capacity - page.used) {
+		const D3D12_DESCRIPTOR_HEAP_DESC desc{type, capacity, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 		ComPtr<ID3D12DescriptorHeap> next;
 		if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&next))))
 			return false;
-		page = std::move(next);
-		pageDevice = device;
-		used = 0;
+		page = {std::move(next), device, 0};
 	}
-	stride = device->GetDescriptorHandleIncrementSize(heapType);
-	heap = page.Get();
-	cpu.ptr = heap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(used) * stride;
-	gpu.ptr = heap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(used) * stride;
-	used += count;
+	stride = device->GetDescriptorHandleIncrementSize(type);
+	heap = page.heap.Get();
+	cpu.ptr = heap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(page.used) * stride;
+	gpu.ptr = heap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(page.used) * stride;
+	page.used += count;
 	return true;
 }
 
 void DX12ClearInheritedComputePage()
 {
 	inlineUploads.Reset();
-	page.Reset();
-	pageDevice = nullptr;
-	used = 0;
+	resourcePage = {};
+	samplerPage = {};
 	std::lock_guard lock(recordingsLock);
-	counterArguments.Reset();
-	counterSignature.Reset();
-	counterDevice = nullptr;
+	dispatchArguments.Reset();
+	dispatchSignature.Reset();
+	dispatchDevice = nullptr;
 }
 
 static bool CountersReady(const std::vector<DX12InheritedComputeView> &outputs)
@@ -522,8 +541,8 @@ static bool CountersReady(const std::vector<DX12InheritedComputeView> &outputs)
 
 bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Device *device,
 	std::vector<DX12InheritedComputeView> inputs, std::vector<DX12InheritedComputeView> outputs,
-	DX12ComputeViewAccess fixed, std::vector<D3D12_RESOURCE_BARRIER> &ordering, const std::array<UINT, 3> &groups,
-	std::shared_ptr<DX12CounterDispatch> &conditional)
+	std::vector<DX12LiveComputeSampler> samplers, DX12ComputeViewAccess fixed, std::vector<D3D12_RESOURCE_BARRIER> &ordering, const std::array<UINT, 3> &groups,
+	std::shared_ptr<DX12ConditionalComputeDispatch> &conditional)
 {
 	if (!WriteInheritedUavs(device, outputs, inputs, fixed, true))
 		return false;
@@ -549,11 +568,12 @@ bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Devi
 			retainOutput(output.counter.Get());
 	}
 	std::erase_if(outputs, [](const auto &output) { return !output.volatileDescriptor; });
-	if (inputs.empty() && outputs.empty())
+	if (inputs.empty() && outputs.empty() && samplers.empty())
 		return true;
 	std::lock_guard lock(recordingsLock);
-	if (std::ranges::any_of(outputs, [](const auto &view) { return view.layout.requiresCounter; })) {
-		conditional = MakeCounterDispatch(device, groups, CountersReady(outputs));
+	if (!samplers.empty() || std::ranges::any_of(outputs, [](const auto &view) { return view.layout.requiresCounter; })) {
+		const bool ready = std::ranges::all_of(samplers, [](const auto &sampler) { return sampler.valueId != 0; });
+		conditional = MakeConditionalDispatch(device, groups, ready && CountersReady(outputs));
 		if (!conditional)
 			return false;
 	}
@@ -567,13 +587,13 @@ bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Devi
 		recording->device = device;
 		DX12RetainRecordedPipelineObject(list, DX12CommandListRuntime::GetStatePtrFast(list), recording.Get());
 	}
-	recording->dispatches.push_back({std::move(inputs), std::move(outputs), std::move(fixed), conditional});
+	recording->dispatches.push_back({std::move(inputs), std::move(outputs), std::move(samplers), std::move(fixed), conditional});
 	recordingCount.store(recordings.size(), std::memory_order_release);
 	return true;
 }
 
 void DX12IssueCustomDispatch(ID3D12GraphicsCommandList *list, const std::array<UINT, 3> &groups,
-	const std::shared_ptr<DX12CounterDispatch> &conditional)
+	const std::shared_ptr<DX12ConditionalComputeDispatch> &conditional)
 {
 	if (conditional)
 		list->ExecuteIndirect(conditional->signature.Get(), 1, conditional->arguments.Get(), conditional->offset,
@@ -620,8 +640,12 @@ void DX12RefreshLiveComputeViews(UINT count, ID3D12CommandList *const *lists)
 				binding.view = next;
 			}
 			WriteInheritedUavs(it->second->device.Get(), dispatch.outputs, dispatch.views, dispatch.fixed, false);
-			if (dispatch.conditional)
-				dispatch.conditional->SetEnabled(CountersReady(dispatch.outputs));
+			if (dispatch.conditional) {
+				bool ready = CountersReady(dispatch.outputs);
+				for (auto &sampler : dispatch.samplers)
+					ready &= sampler.Refresh(it->second->device.Get());
+				dispatch.conditional->SetEnabled(ready);
+			}
 		}
 	}
 }

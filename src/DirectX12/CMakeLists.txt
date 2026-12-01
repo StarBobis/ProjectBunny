@@ -170,6 +170,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12CommandListExecutor.cpp
     ModRuntime/DX12DispatchConstantBuffer.cpp
     ModRuntime/DX12InheritedComputeViews.cpp
+    ModRuntime/DX12ComputeSamplers.cpp
     ModRuntime/DX12DispatchConstantBuffer.h
     ModRuntime/DX12ComputeDescriptorTables.h
     ModRuntime/DX12CustomCompute.cpp

@@ -1969,6 +1969,8 @@ class DeviceWrapper
 			ID3D12Device11 *device11 = nullptr;
 			if (SUCCEEDED(QueryDevice11(&device11))) {
 				device11->CreateSampler2(pDesc, DestDescriptor);
+				if (DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorSampler))
+					DX12ResourceTrackerHookRuntime::RecordCreatedSampler(pDesc, DestDescriptor);
 				device11->Release();
 			}
 		}

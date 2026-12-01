@@ -5229,11 +5229,14 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 	DX12ModRefreshRuntimeStateAfterReload();
 	const D3D12_DESCRIPTOR_RANGE ranges[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 2, 0, 1},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 4, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}};
-	D3D12_ROOT_PARAMETER parameters[5]{};
+	const D3D12_DESCRIPTOR_RANGE samplerRange{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 4, 0, 0};
+	D3D12_ROOT_PARAMETER parameters[6]{};
+	parameters[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	parameters[5].DescriptorTable = {1, &samplerRange};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[0].DescriptorTable = {ARRAYSIZE(ranges), ranges};
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-	for (UINT i = 2; i < ARRAYSIZE(parameters); ++i) {
+	for (UINT i = 2; i < 5; ++i) {
 		parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 		parameters[i].Descriptor.ShaderRegister = i + 3;
 	}
@@ -5301,8 +5304,12 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 	list->ResourceBarrier(1, &transition);
 	list->SetPipelineState(pipeline.Get());
 	list->SetComputeRootSignature(root.Get());
-	ID3D12DescriptorHeap *heaps[]{heap.Get()};
-	list->SetDescriptorHeaps(1, heaps);
+	const D3D12_DESCRIPTOR_HEAP_DESC samplerHeapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	ComPtr<ID3D12DescriptorHeap> samplerHeap;
+	Check(wrapped->CreateDescriptorHeap(&samplerHeapDesc, IID_PPV_ARGS(&samplerHeap)));
+	ID3D12DescriptorHeap *heaps[]{heap.Get(), samplerHeap.Get()};
+	list->SetDescriptorHeaps(2, heaps);
+	list->SetComputeRootDescriptorTable(5, samplerHeap->GetGPUDescriptorHandleForHeapStart());
 	list->SetComputeRootDescriptorTable(0, {heap->GetGPUDescriptorHandleForHeapStart().ptr + 2 * stride});
 	list->SetComputeRootUnorderedAccessView(1, gameOutput->GetGPUVirtualAddress());
 	const auto dispatch = [&] {
@@ -5370,12 +5377,26 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 		readback->Unmap(0, &noWrite);
 		Require(values[0] == expected && values[1] == Vector{1, 2, 3, gameW}, "read the latest game SRVs and restore the original game table after F10");
 	};
+	// First populate the volatile sampler after Close and F10.
+	const auto samplerSlot = samplerHeap->GetCPUDescriptorHandleForHeapStart();
+	D3D12_SAMPLER_DESC sampler{};
+	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+	sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+	sampler.MaxAnisotropy = 1;
+	sampler.MaxLOD = FLT_MAX;
+	wrapped->CreateSampler(&sampler, samplerSlot);
 	replay({137, 157, 177, 201});
 	// Both the copied root's contents and its original game address survive replay.
 	Check(upload->Map(0, nullptr, &bytes));
 	const float changed = 7;
 	memcpy(static_cast<char *>(bytes) + 28, &changed, sizeof(changed));
 	upload->Unmap(0, nullptr);
+	sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT;
+	wrapped->CreateSampler(&sampler, samplerSlot);
+	replay({137, 157, 177, 201}, 7); // Only the game dispatch runs.
+	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+	wrapped->CreateSampler(&sampler, samplerSlot);
 	replay({140, 160, 180, 207}, 7);
 	Check(upload->Map(0, nullptr, &bytes));
 	memcpy(static_cast<char *>(bytes) + 28, &a[3], sizeof(float));
@@ -5979,13 +6000,13 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	std::swap(scopedBarrier.Transition.StateBefore, scopedBarrier.Transition.StateAfter);
 	recording.list->ResourceBarrier(1, &scopedBarrier);
 	const auto srvShader = std::filesystem::current_path() / (prefix + L"-srv-array.cso");
-	writeShader(srvShader, "StructuredBuffer<float4> inputs[2]:register(t2); Texture2DArray<float4> image:register(t4);"
+	writeShader(srvShader, "SamplerState samplers[2]:register(s3);StructuredBuffer<float4> inputs[2]:register(t2); Texture2DArray<float4> image:register(t4);"
 		"StructuredBuffer<float3> triples[2]:register(t5);ByteAddressBuffer raw:register(t7);"
 		"RWStructuredBuffer<float4> dst:register(u0);[numthreads(1,1,1)] void main(){uint w,h,n;image.GetDimensions(w,h,n);"
 		"uint count,stride,bytes;triples[0].GetDimensions(count,stride);raw.GetDimensions(bytes);"
 		"float3 v=triples[0][1];float r=asfloat(raw.Load(4));"
 		"dst[0]=count==62 && stride==12 && bytes==736 && v.y==10 && v.z==20 && r==20 && triples[1][1].y==1 ? "
-		"inputs[0][0]+2*inputs[1][0]+image.Load(int4(0,0,0,0))+100*w+10*h+n+v.x-4:0;}", "cs_5_1");
+		"inputs[0][0]+2*inputs[1][0]+image.SampleLevel(samplers[w&1],float3(2,2,0),0)+100*w+10*h+n+v.x-4:0;}", "cs_5_1");
 	const auto srvCaller = compile("StructuredBuffer<float4> src:register(t2);StructuredBuffer<float3> triples:register(t5);"
 		"ByteAddressBuffer raw:register(t7);RWStructuredBuffer<float4> dst:register(u0);"
 		"[numthreads(1,1,1)] void main(){dst[0]=float4(src[0].xy,asfloat(raw.Load(0))-7,triples[1].x);}");

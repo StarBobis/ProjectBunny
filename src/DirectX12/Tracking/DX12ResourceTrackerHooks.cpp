@@ -425,7 +425,18 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedSampler(
 	const D3D12_SAMPLER_DESC *desc,
 	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
 {
-	if (!desc || !DX12ResourceTrackingPolicyUtils::NeedsDumpOrHuntingTracking())
+	if (!desc)
+		return;
+	D3D12_SAMPLER_DESC2 full{};
+	static_assert(sizeof(*desc) == offsetof(D3D12_SAMPLER_DESC2, Flags));
+	memcpy(&full, desc, sizeof(*desc));
+	RecordCreatedSampler(&full, destDescriptor);
+}
+
+void DX12ResourceTrackerHookRuntime::RecordCreatedSampler(
+	const D3D12_SAMPLER_DESC2 *desc, D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
+{
+	if (!desc)
 		return;
 	DescriptorRecord record;
 	SetDescriptorKind(&record, DescriptorKind::Sampler_ID);

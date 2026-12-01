@@ -65,6 +65,7 @@ struct ComputeProgram
 	ComPtr<ID3D12RootSignature> root;
 	ComPtr<ID3D12PipelineState> pipeline;
 	std::vector<ComputeBinding> bindings;
+	std::vector<DX12ComputeSamplerSlot> samplers;
 };
 
 std::mutex programLock;
@@ -126,12 +127,23 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 		return {};
 
 	auto program = std::make_shared<ComputeProgram>();
-	std::vector<D3D12_DESCRIPTOR_RANGE> ranges;
+	std::vector<D3D12_DESCRIPTOR_RANGE> ranges, samplerRanges;
 	for (UINT index = 0; index < shader.BoundResources; ++index) {
 		D3D12_SHADER_INPUT_BIND_DESC binding{};
 		if (FAILED(reflection->GetResourceBindingDesc(index, &binding)) ||
-			binding.Space || !binding.BindCount || binding.BindCount > maxBindings - program->bindings.size() ||
+			binding.Space || !binding.BindCount ||
 			binding.BindCount - 1 > UINT_MAX - binding.BindPoint)
+			return {};
+		if (binding.Type == D3D_SIT_SAMPLER) {
+			if (binding.BindCount > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE - program->samplers.size())
+				return {};
+			samplerRanges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, binding.BindCount, binding.BindPoint,
+				0, static_cast<UINT>(program->samplers.size())});
+			for (UINT i = 0; i < binding.BindCount; ++i)
+				program->samplers.push_back({binding.BindPoint + i, (binding.uFlags & D3D_SIF_COMPARISON_SAMPLER) != 0});
+			continue;
+		}
+		if (binding.BindCount > maxBindings - program->bindings.size())
 			return {};
 		const bool params = binding.Type == D3D_SIT_TEXTURE && binding.BindCount == 1 && binding.BindPoint == 120 &&
 			binding.Dimension == D3D_SRV_DIMENSION_TEXTURE1D;
@@ -183,10 +195,16 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 		for (UINT element = 0; element < binding.BindCount; ++element)
 			program->bindings.push_back({type, binding.BindPoint + element, params, structured, binding.Dimension, raw, constantWindow, usedInlineWords, layout});
 	}
-	D3D12_ROOT_PARAMETER table{};
-	table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-	table.DescriptorTable = {static_cast<UINT>(ranges.size()), ranges.data()};
-	const D3D12_ROOT_SIGNATURE_DESC rootDesc{ranges.empty() ? 0u : 1u, &table};
+	std::array<D3D12_ROOT_PARAMETER, 2> tables{};
+	UINT tableCount = 0;
+	for (const auto *layout : {&ranges, &samplerRanges}) {
+		if (layout->empty())
+			continue;
+		auto &table = tables[tableCount++];
+		table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		table.DescriptorTable = {static_cast<UINT>(layout->size()), layout->data()};
+	}
+	const D3D12_ROOT_SIGNATURE_DESC rootDesc{tableCount, tables.data()};
 	ComPtr<ID3DBlob> serialized;
 	if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr)) ||
 		FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
@@ -1437,7 +1455,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 						D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 			}
 		}
-		if (!DX12AllocateInheritedComputeTable(device, static_cast<UINT>(resolved.size()), cpu, gpu, increment, heap))
+		if (!DX12AllocateInheritedComputeTable(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, static_cast<UINT>(resolved.size()), cpu, gpu, increment, heap))
 			return false;
 		DX12RetainRecordedPipelineObject(list, state, heap);
 		if (state->cbvSrvUavHeap)
@@ -1446,6 +1464,14 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		&cpu, &gpu, &increment, &heap))
 		return false;
 
+	DX12ComputeSamplerTable samplers;
+	if (!program->samplers.empty()) {
+		if (!samplers.Prepare(device, *state, gameViews.Root(*state), program->samplers))
+			return false;
+		DX12RetainRecordedPipelineObject(list, state, samplers.heap);
+		if (!samplers.live.empty())
+			DX12RetainRecordedPipelineObject(list, state, state->samplerHeap);
+	}
 	bindingLock.unlock();
 	DX12ModFlushDrawSrvReplacement(list);
 	SavedComputeBindings saved(*state);
@@ -1508,8 +1534,9 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 				use.readState |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	}
 	std::vector<D3D12_RESOURCE_BARRIER> before;
-	std::shared_ptr<DX12CounterDispatch> conditional;
-	if (!DX12RecordInheritedComputeViews(list, device, std::move(liveViews), std::move(outputs), std::move(fixed), before, groups, conditional))
+	std::shared_ptr<DX12ConditionalComputeDispatch> conditional;
+	if (!DX12RecordInheritedComputeViews(list, device, std::move(liveViews), std::move(outputs),
+		std::move(samplers.live), std::move(fixed), before, groups, conditional))
 		return false;
 	auto after = before;
 	buffers.RecordCopies(list);
@@ -1517,12 +1544,15 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	buffers.AppendCopyRestores(after);
 	if (!before.empty())
 		list->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
-	if (heap)
-		list->SetDescriptorHeaps(1, &heap);
+	ID3D12DescriptorHeap *heaps[]{heap, samplers.heap};
+	if (heap || samplers.heap)
+		list->SetDescriptorHeaps(heap && samplers.heap ? 2 : 1, heap ? heaps : heaps + 1);
 	list->SetComputeRootSignature(DX12WrapperRuntimeUtils::UnwrapRootSignature(program->root.Get()));
 	list->SetPipelineState(DX12WrapperRuntimeUtils::UnwrapPipelineState(program->pipeline.Get()));
 	if (heap)
 		list->SetComputeRootDescriptorTable(0, gpu);
+	if (samplers.heap)
+		list->SetComputeRootDescriptorTable(heap ? 1 : 0, samplers.gpu);
 	const bool tracing = DX12Mcp::Tracing.load(std::memory_order_relaxed);
 	if (tracing) {
 		DX12Mcp::Record(DX12Mcp::Operation::Pipeline, list,

@@ -214,7 +214,7 @@ public:
 		using namespace DX12StageGates;
 		return Enabled(simple ? Gate::DescriptorCopySimple : Gate::DescriptorCopyRanges) &&
 			(type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-				type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV ||
+				type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV || type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ||
 				NeedsDumpOrHuntingTracking());
 	}
 

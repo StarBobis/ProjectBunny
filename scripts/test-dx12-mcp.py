@@ -678,6 +678,32 @@ def run(client, target, work):
         require(pair == custom_bytes + expected, pair.hex())
         restored.unlink()
 
+    samples = ("Texture2D<float4> tex:register(t1);SamplerState pair[2]:register(s0);"
+               "SamplerState fallback:register(s3);SamplerState game:register(s5);"
+               "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)] void main(){"
+               "float2 edge=float2(1.03125,0.5),mid=float2(0.0625,0.5);"
+               "dst.Store4(0,(uint4)round(255*float4(tex.SampleLevel(pair[0],edge,0).r,"
+               "tex.SampleLevel(pair[1],edge,0).r,tex.SampleLevel(fallback,mid,0).r,"
+               "tex.SampleLevel(game,mid,0).r)));}")
+    for marker, words in ((None, [255, 15, 247, 239]), ("late-game-sampler", [255, 64, 247, 239]),
+                          ("wrong-game-sampler", [])):
+        if marker:
+            (work / marker).touch()
+        write_game_uav(samples, "", 0, words)
+        check_uncaptured_uav(struct.pack(f"<{len(words)}I", *words).ljust(48, b"\0"))
+        if marker:
+            (work / marker).unlink()
+    comparison = ("Texture2D<float> depth:register(t7);SamplerComparisonState cmp:register(s2);"
+                  "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)] void main(){"
+                  "dst.Store3(0,uint3(70,depth.SampleCmpLevelZero(cmp,float2(0.5,0.5),-0.75),"
+                  "depth.SampleCmpLevelZero(cmp,float2(0.5,0.5),-0.25)));}")
+    write_game_uav(comparison, "", 0, [70, 1, 0])
+    write_game_uav(comparison.replace("register(s2)", "register(s0)"), "", 0, [])
+    write_game_uav(comparison.replace("register(s2)", "register(s3)"), "", 0, [])
+    (work / "wrong-game-sampler").touch()
+    write_game_uav(comparison.replace("register(s2)", "register(s1)"), "", 0, [70, 1, 0])
+    (work / "wrong-game-sampler").unlink()
+
     typed_output = ("RWBuffer<uint> dst:register(u1);[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID)"
                     "{uint n;dst.GetDimensions(n);dst[id.x]=40+n+id.x;}")
     write_game_uav(typed_output, "", 1, [43, 44, 45])

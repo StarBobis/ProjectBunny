@@ -443,6 +443,7 @@ static void BuildResourceMetadataSnapshot(
 			summary.flags = record.flags;
 			summary.parsed = record.parsed;
 			summary.parameters = record.parameters;
+			summary.staticSamplers = record.staticSamplers;
 			rootSignatures->push_back(summary);
 		}
 		DX12FrameAnalysis::LogJsonFunc("MetadataSnapshotCopied",

@@ -890,6 +890,8 @@ static UINT RootSignatureVersionNumber(D3D_ROOT_SIGNATURE_VERSION version)
 		return 0x10;
 	case D3D_ROOT_SIGNATURE_VERSION_1_1:
 		return 0x11;
+	case D3D_ROOT_SIGNATURE_VERSION_1_2:
+		return 0x12;
 	default:
 		return static_cast<UINT>(version);
 	}
@@ -1021,6 +1023,29 @@ static void ParseRootParameter1(
 	record->parameters.push_back(std::move(parameter));
 }
 
+template<class Desc>
+static void RecordRootLayout(RootSignatureRecord *record, const Desc &desc)
+{
+	record->flags = static_cast<UINT>(desc.Flags);
+	record->parameters.reserve(desc.NumParameters);
+	for (UINT i = 0; i < desc.NumParameters; ++i) {
+		if constexpr (std::is_same_v<Desc, D3D12_ROOT_SIGNATURE_DESC>)
+			ParseRootParameter(record, i, desc.pParameters[i]);
+		else
+			ParseRootParameter1(record, i, desc.pParameters[i]);
+	}
+	if (desc.NumStaticSamplers) {
+		auto samplers = std::make_shared<std::vector<D3D12_STATIC_SAMPLER_DESC1>>(desc.NumStaticSamplers);
+		for (UINT i = 0; i < desc.NumStaticSamplers; ++i) {
+			const auto &sampler = desc.pStaticSamplers[i];
+			static_assert(sizeof(D3D12_STATIC_SAMPLER_DESC) == offsetof(D3D12_STATIC_SAMPLER_DESC1, Flags));
+			memcpy(&(*samplers)[i], &sampler, sizeof(sampler));
+		}
+		record->staticSamplers = std::move(samplers);
+	}
+	record->parsed = true;
+}
+
 void ParseRootSignatureBlob(RootSignatureRecord *record, const void *blob, SIZE_T blobLength)
 {
 	if (!record || !blob || blobLength == 0)
@@ -1033,24 +1058,20 @@ void ParseRootSignatureBlob(RootSignatureRecord *record, const void *blob, SIZE_
 		gCreateVersionedRootSignatureDeserializer(blob, blobLength, IID_PPV_ARGS(&versioned)) :
 		E_NOINTERFACE;
 	if (SUCCEEDED(hr) && versioned) {
-		const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc = nullptr;
-		hr = versioned->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &desc);
-		if (FAILED(hr))
-			hr = versioned->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_0, &desc);
+		const auto *desc = versioned->GetUnconvertedRootSignatureDesc();
+		if (!desc || desc->Version != D3D_ROOT_SIGNATURE_VERSION_1_2) {
+			hr = versioned->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &desc);
+			if (FAILED(hr))
+				hr = versioned->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_0, &desc);
+		}
 		if (SUCCEEDED(hr) && desc) {
 			record->version = RootSignatureVersionNumber(desc->Version);
-			if (desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
-				record->flags = static_cast<UINT>(desc->Desc_1_1.Flags);
-				record->parameters.reserve(desc->Desc_1_1.NumParameters);
-				for (UINT i = 0; i < desc->Desc_1_1.NumParameters; ++i)
-					ParseRootParameter1(record, i, desc->Desc_1_1.pParameters[i]);
-			} else {
-				record->flags = static_cast<UINT>(desc->Desc_1_0.Flags);
-				record->parameters.reserve(desc->Desc_1_0.NumParameters);
-				for (UINT i = 0; i < desc->Desc_1_0.NumParameters; ++i)
-					ParseRootParameter(record, i, desc->Desc_1_0.pParameters[i]);
-			}
-			record->parsed = true;
+			if (desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_2)
+				RecordRootLayout(record, desc->Desc_1_2);
+			else if (desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1)
+				RecordRootLayout(record, desc->Desc_1_1);
+			else
+				RecordRootLayout(record, desc->Desc_1_0);
 		}
 		versioned->Release();
 		return;
@@ -1066,11 +1087,7 @@ void ParseRootSignatureBlob(RootSignatureRecord *record, const void *blob, SIZE_
 	const D3D12_ROOT_SIGNATURE_DESC *desc = legacy->GetRootSignatureDesc();
 	if (desc) {
 		record->version = RootSignatureVersionNumber(D3D_ROOT_SIGNATURE_VERSION_1_0);
-		record->flags = static_cast<UINT>(desc->Flags);
-		record->parameters.reserve(desc->NumParameters);
-		for (UINT i = 0; i < desc->NumParameters; ++i)
-			ParseRootParameter(record, i, desc->pParameters[i]);
-		record->parsed = true;
+		RecordRootLayout(record, *desc);
 	}
 	legacy->Release();
 }
@@ -1768,6 +1785,7 @@ bool DX12GetRootSignatureSummary(
 	summary->flags = record.flags;
 	summary->parsed = record.parsed;
 	summary->parameters = record.parameters;
+	summary->staticSamplers = record.staticSamplers;
 	ReleaseSRWLockShared(&gDescriptorLock);
 	return true;
 }

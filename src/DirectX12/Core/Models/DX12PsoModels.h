@@ -119,6 +119,7 @@ public:
 	UINT flags = 0;
 	bool parsed = false;
 	std::vector<DX12RootParameterSummary> parameters;
+	std::shared_ptr<const std::vector<D3D12_STATIC_SAMPLER_DESC1>> staticSamplers;
 };
 
 class DescriptorKind

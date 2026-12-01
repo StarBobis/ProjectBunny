@@ -43,6 +43,7 @@ const UINT *DX12ObservedComputeConstants(const DX12SimulateContext &state, const
 
 class DX12InheritedComputeViews {
 public:
+	const DX12RootSignatureSummary *Root(const DX12SimulateContext &state);
 	bool Resolve(ID3D12Device *device, DX12SimulateContext &state, D3D12_DESCRIPTOR_RANGE_TYPE type, UINT slot, UINT64 requiredWords,
 		DX12InheritedComputeView &result, Microsoft::WRL::ComPtr<ID3D12Resource> &upload);
 
@@ -53,15 +54,34 @@ private:
 
 // These tables may be refreshed and replayed after a fence or a config reload.
 // Allocate append-only slots under gDX12ComputeBindingMutex and retain the page on the allocator.
-bool DX12AllocateInheritedComputeTable(ID3D12Device *device, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE &cpu,
+bool DX12ComputeTableSource(ID3D12Device *device, const DX12SimulateContext &state,
+	const DX12RootDescriptorRangeSummary &range, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE &source);
+bool DX12AllocateInheritedComputeTable(ID3D12Device *device, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE &cpu,
 	D3D12_GPU_DESCRIPTOR_HANDLE &gpu, UINT &stride, ID3D12DescriptorHeap *&heap);
 void DX12ClearInheritedComputePage();
 bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &binding, const DX12ComputeResourceSet &writes, bool recording);
 void DX12AddInheritedRead(DX12ComputeResourceSet &reads, const DX12InheritedComputeView &view);
-class DX12CounterDispatch;
+struct DX12ComputeSamplerSlot {
+	UINT slot;
+	bool comparison;
+};
+struct DX12LiveComputeSampler {
+	D3D12_CPU_DESCRIPTOR_HANDLE source{}, destination{};
+	bool comparison = false;
+	UINT64 valueId = 0;
+	bool Refresh(ID3D12Device *device);
+};
+struct DX12ComputeSamplerTable {
+	ID3D12DescriptorHeap *heap = nullptr;
+	D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+	std::vector<DX12LiveComputeSampler> live;
+	bool Prepare(ID3D12Device *device, const DX12SimulateContext &state,
+		const DX12RootSignatureSummary *root, const std::vector<DX12ComputeSamplerSlot> &slots);
+};
+class DX12ConditionalComputeDispatch;
 bool DX12RecordInheritedComputeViews(ID3D12GraphicsCommandList *list, ID3D12Device *device,
 	std::vector<DX12InheritedComputeView> inputs, std::vector<DX12InheritedComputeView> outputs,
-	DX12ComputeViewAccess fixed, std::vector<D3D12_RESOURCE_BARRIER> &ordering, const std::array<UINT, 3> &groups,
-	std::shared_ptr<DX12CounterDispatch> &conditional);
+	std::vector<DX12LiveComputeSampler> samplers, DX12ComputeViewAccess fixed, std::vector<D3D12_RESOURCE_BARRIER> &ordering,
+	const std::array<UINT, 3> &groups, std::shared_ptr<DX12ConditionalComputeDispatch> &conditional);
 void DX12IssueCustomDispatch(ID3D12GraphicsCommandList *list, const std::array<UINT, 3> &groups,
-	const std::shared_ptr<DX12CounterDispatch> &conditional);
+	const std::shared_ptr<DX12ConditionalComputeDispatch> &conditional);

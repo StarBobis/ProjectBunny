@@ -15,6 +15,7 @@ struct RootSignatureRecord
 	UINT flags = 0;
 	bool parsed = false;
 	std::vector<DX12RootParameterSummary> parameters;
+	std::shared_ptr<const std::vector<D3D12_STATIC_SAMPLER_DESC1>> staticSamplers;
 };
 
 class DX12DescriptorViewPayload
@@ -27,7 +28,7 @@ public:
 		D3D12_UNORDERED_ACCESS_VIEW_DESC uav;
 		D3D12_RENDER_TARGET_VIEW_DESC rtv;
 		D3D12_DEPTH_STENCIL_VIEW_DESC dsv;
-		D3D12_SAMPLER_DESC sampler;
+		D3D12_SAMPLER_DESC2 sampler;
 	};
 
 	DX12DescriptorViewPayload()

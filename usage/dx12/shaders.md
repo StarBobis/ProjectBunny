@@ -133,6 +133,10 @@ array = 1024
 
 游戏通过根地址绑定缓冲区时，独立 CS 可以用同号的 `StructuredBuffer<T>` 或 `ByteAddressBuffer` 读取它。例如，游戏的 `t5` 指向某个缓冲区内的第 16 字节，则 `StructuredBuffer<float3>` 的第一个元素从第 16 字节开始，下一个从第 28 字节开始。可见长度按分配末尾的完整元素计算。如果起点无法表示为整数个元素，代理会在每次执行时把这段数据复制到临时 GPU 缓冲区。此时需能确认源缓冲区的复制状态。地址未绑定、与输出 UAV 冲突或所需状态未知时，独立派发跳过。显式赋值和 `null` 仍然优先。
 
+独立 CS 可以直接声明采样器。例如，`SamplerState surface : register(s1);` 配合 `tex.SampleLevel(surface, uv, 0)` 会沿用游戏计算阶段 `s1` 的过滤、寻址、边框颜色和 LOD 设置。支持根签名中的静态采样器、游戏采样器描述符表和有界采样器数组（寄存器空间 0）。如果游戏没有声明这个普通采样槽，使用 DX11 的默认线性过滤和 clamp 寻址。[DX11 计算阶段默认采样器](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-cssetsamplers)
+
+`SamplerComparisonState` 需要游戏同号槽提供比较过滤器。静态采样器类型不匹配或已声明的采样器表未绑定时，该独立派发跳过。易变槽可以在命令列表关闭后填写或更换。每次提交按当时的描述符决定是否执行，`compute_dispatch_succeeded` 表示录制成功。INI 中的 `sampler =` 属于图形像素阶段设置。
+
 独立 CS 也可以省略 `cs-uN`，直接写入游戏计算描述符表中同号的 UAV。例如，`RWBuffer<uint> dst : register(u1);` 会沿用游戏 `u1` 的格式、起始元素和元素数量。纹理 UAV 保留游戏视图的 mip 与切片。有界数组中的每个槽可以分别继承、指定 Mod 资源，或用 `cs-uN = null` 丢弃该槽的写入。显式清空一个输出后，其余输出继续工作，派发仍可成功。
 
 游戏通过根地址绑定 UAV 时，独立 CS 可以用同号的 `RWByteAddressBuffer` 或 `RWStructuredBuffer<T>` 读写从该地址起的完整元素。例如，游戏的 `u4` 指向 48 字节缓冲区的第 16 字节，`RWStructuredBuffer<uint3>` 的两个元素分别从第 16、28 字节开始。此时起点无法用 12 字节的整数倍表示，代理会在每次执行时复制这两个元素，派发后写回原位置；前 16 字节和末尾 8 字节保留。需要复制时，代理须在当前录制中观察到该缓冲区进入 UAV 状态，否则独立派发跳过。如果起点满足描述符对齐要求，则直接读写原缓冲区。[D3D12 根描述符支持的类型](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-descriptors-directly-in-the-root-signature)

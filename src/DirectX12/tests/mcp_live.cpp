@@ -215,8 +215,12 @@ int main()
 		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 3, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 3},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 5, 0, volatileRange, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
 		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, volatileRange, 6},
-		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 7}};
-	D3D12_ROOT_PARAMETER1 parameters[9]{};
+		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 2, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 7},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 7, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 9}};
+	D3D12_DESCRIPTOR_RANGE1 samplerRanges[]{
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 2},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 5, 0, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0}};
+	D3D12_ROOT_PARAMETER1 parameters[10]{};
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[2].DescriptorTable = {static_cast<UINT>(std::size(ranges)), ranges};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -232,9 +236,23 @@ int main()
 	parameters[7].Descriptor.ShaderRegister = 6;
 	parameters[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 	parameters[8].Descriptor.ShaderRegister = 4;
+	parameters[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	parameters[9].DescriptorTable = {static_cast<UINT>(std::size(samplerRanges)), samplerRanges};
+	D3D12_STATIC_SAMPLER_DESC staticSamplers[2]{};
+	auto &wrap = staticSamplers[0];
+	wrap.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+	wrap.AddressU = wrap.AddressV = wrap.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+	wrap.MaxAnisotropy = 1;
+	wrap.MaxLOD = FLT_MAX;
+	wrap.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+	staticSamplers[1] = wrap;
+	staticSamplers[1].ShaderRegister = 2;
+	staticSamplers[1].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT;
+	staticSamplers[1].ComparisonFunc = D3D12_COMPARISON_FUNC_LESS;
 	D3D12_VERSIONED_ROOT_SIGNATURE_DESC computeRootDesc{};
 	computeRootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-	computeRootDesc.Desc_1_1 = {static_cast<UINT>(std::size(parameters)), parameters};
+	computeRootDesc.Desc_1_1 = {static_cast<UINT>(std::size(parameters)), parameters,
+		static_cast<UINT>(std::size(staticSamplers)), staticSamplers};
 	ComPtr<ID3DBlob> computeSignature;
 	Require(serializeVersioned(&computeRootDesc, &computeSignature, nullptr), "serialize compute root");
 	ComPtr<ID3D12RootSignature> computeRoot;
@@ -244,7 +262,7 @@ int main()
 	renderRootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 	auto renderRoot = Root(device.Get(), renderRootDesc, serialize);
 
-	auto cs = Compile("ByteAddressBuffer src:register(t0); Texture2D<float4> tex:register(t1);"
+	auto cs = Compile("ByteAddressBuffer src:register(t0); Texture2D<float4> tex:register(t1); SamplerState gameSampler:register(s5);"
 		"RWByteAddressBuffer dst:register(u0);"
 		"cbuffer Root:register(b0){uint4 rootMask:packoffset(c0);uint4 rootTail:packoffset(c15);};"
 		"cbuffer Table:register(b1){uint4 tableMask:packoffset(c0);uint4 tableTail:packoffset(c15);};"
@@ -254,7 +272,7 @@ int main()
 		"[numthreads(3,1,1)] void main(uint3 id:SV_DispatchThreadID) {"
 		" if(id.y) return; uint4 value=src.Load4(id.x*16)^rootMask^tableMask^rootTail^tableTail^staticHead^staticTail;"
 		" value ^= inlineHead ^ inlineTail ^ secondMask ^ uint4(2,4,8,16);"
-		" if(tex.Load(int3(0,0,0)).x<0.5) value=0;"
+		" if(tex.SampleLevel(gameSampler,float2(0.03125,0.0625),0).x<0.5) value=0;"
 		" dst.Store4(id.x*16,value); }", "cs_5_0");
 	D3D12_INDIRECT_ARGUMENT_DESC indirectArgs[2]{};
 	indirectArgs[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
@@ -311,10 +329,36 @@ int main()
 
 	D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
 	srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-	srvDesc.NumDescriptors = 9;
+	srvDesc.NumDescriptors = 10;
 	srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 	ComPtr<ID3D12DescriptorHeap> srvHeap;
 	Require(device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&srvHeap)), "SRV heap");
+	constexpr auto samplerType = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+	D3D12_DESCRIPTOR_HEAP_DESC samplerHeapDesc{samplerType, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	ComPtr<ID3D12DescriptorHeap> samplerHeap, samplerStaging;
+	Require(device->CreateDescriptorHeap(&samplerHeapDesc, IID_PPV_ARGS(&samplerHeap)), "sampler heap");
+	samplerHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+	Require(device->CreateDescriptorHeap(&samplerHeapDesc, IID_PPV_ARGS(&samplerStaging)), "sampler staging");
+	const UINT samplerStride = device->GetDescriptorHandleIncrementSize(samplerType);
+	const auto heapCpu = samplerHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE liveSampler{heapCpu.ptr + 3 * samplerStride};
+	const auto pointSampler = samplerStaging->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE borderSampler{pointSampler.ptr + samplerStride}, compareSampler{borderSampler.ptr + samplerStride};
+	D3D12_SAMPLER_DESC sampler{};
+	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+	sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	sampler.MaxAnisotropy = 1;
+	sampler.MaxLOD = FLT_MAX;
+	sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+	device->CreateSampler(&sampler, pointSampler);
+	device->CopyDescriptorsSimple(1, {heapCpu.ptr + samplerStride}, pointSampler, samplerType);
+	device->CopyDescriptorsSimple(1, liveSampler, pointSampler, samplerType);
+	sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+	sampler.BorderColor[0] = 0.25f;
+	device->CreateSampler(&sampler, borderSampler);
+	sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT;
+	sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS;
+	device->CreateSampler(&sampler, compareSampler);
 
 	auto vertices = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
 		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -331,6 +375,14 @@ int main()
 	Require(device->CreateCommittedResource(&textureHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
 		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)), "texture");
 	device->CreateShaderResourceView(texture.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
+	auto depthDesc = textureDesc;
+	depthDesc.Width = depthDesc.Height = 1;
+	depthDesc.Format = DXGI_FORMAT_R32_FLOAT;
+	ComPtr<ID3D12Resource> depth;
+	Require(device->CreateCommittedResource(&textureHeap, D3D12_HEAP_FLAG_NONE, &depthDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&depth)), "comparison texture");
+	device->CreateShaderResourceView(depth.Get(), nullptr, {srvHeap->GetCPUDescriptorHandleForHeapStart().ptr +
+		9 * device->GetDescriptorHandleIncrementSize(srvDesc.Type)});
 	auto constants = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
 		D3D12_RESOURCE_FLAG_NONE, 2560);
 	UINT *words = nullptr;
@@ -385,6 +437,7 @@ int main()
 	structuredOutput.Buffer = {2, 2, 8, D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT};
 	device->CreateUnorderedAccessView(vertices.Get(), counter.Get(), &structuredOutput, {staticOutput.ptr + srvStride});
 	bool resetOutput = false;
+	bool resetSampler = false;
 	device->CreateShaderResourceView(constants.Get(), &typed, typedCpu);
 	device->CreateShaderResourceView(constants.Get(), &structured, structCpu);
 	device->CreateShaderResourceView(constants.Get(), &raw, rawCpu);
@@ -497,6 +550,10 @@ int main()
 			}
 		upload->Unmap(0, &written);
 		const bool lateOutput = Requested(L"late-game-uav"), nullOutput = Requested(L"null-game-uav");
+		const bool lateSampler = Requested(L"late-game-sampler"), wrongSampler = Requested(L"wrong-game-sampler");
+		if (resetSampler)
+			device->CopyDescriptorsSimple(1, liveSampler, pointSampler, samplerType);
+		resetSampler = lateSampler || wrongSampler;
 		const bool counterMode = Requested(L"counter-game-uav");
 		if (counterMode)
 			device->CreateUnorderedAccessView(vertices.Get(), counter.Get(), &structuredOutput, volatileOutput);
@@ -542,8 +599,12 @@ int main()
 		texDst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 		list->CopyTextureRegion(&texDst, 0, 0, 0, &texSrc, nullptr);
 		Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-		ID3D12DescriptorHeap *heaps[]{srvHeap.Get()};
-		list->SetDescriptorHeaps(1, heaps);
+		texSrc.PlacedFootprint = {0, {depthDesc.Format, 1, 1, 1, 256}};
+		texDst.pResource = depth.Get();
+		list->CopyTextureRegion(&texDst, 0, 0, 0, &texSrc, nullptr);
+		Transition(list.Get(), depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		ID3D12DescriptorHeap *heaps[]{srvHeap.Get(), samplerHeap.Get()};
+		list->SetDescriptorHeaps(2, heaps);
 		list->SetComputeRootSignature(computeRoot.Get());
 		list->SetComputeRootShaderResourceView(0, source->GetGPUVirtualAddress());
 		if (!Requested(L"omit-root-srv"))
@@ -552,6 +613,7 @@ int main()
 		if (!Requested(L"omit-root-uav"))
 			list->SetComputeRootUnorderedAccessView(8, vertices->GetGPUVirtualAddress() + 16);
 		list->SetComputeRootDescriptorTable(2, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		list->SetComputeRootDescriptorTable(9, {samplerHeap->GetGPUDescriptorHandleForHeapStart().ptr + samplerStride});
 		list->SetComputeRootConstantBufferView(3, constants->GetGPUVirtualAddress() + 256);
 		const bool shortUpload = Requested(L"short-upload-root"), gpuRoot = Requested(L"short-default-root");
 		const auto rootAddress = constants->GetGPUVirtualAddress() + 2048;
@@ -614,8 +676,13 @@ int main()
 		list->DrawInstanced(3, 1, 0, 0);
 		Transition(list.Get(), vertices.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), texture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+		Transition(list.Get(), depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 		Transition(list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		Require(list->Close(), "close command list");
+		if (lateSampler || wrongSampler) {
+			const auto src = wrongSampler ? compareSampler : borderSampler;
+			device->CopyDescriptors(1, &liveSampler, nullptr, 1, &src, nullptr, samplerType);
+		}
 		if (counterMode && (lateOutput || nullOutput)) {
 			auto view = structuredOutput;
 			view.Buffer.CounterOffsetInBytes = 0;
