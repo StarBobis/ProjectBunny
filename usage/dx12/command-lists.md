@@ -171,3 +171,7 @@ release_transition_type = cosine
 在绘制或派发命令中调用 `CommandListDetectNight`。本帧取得信号时，Preset 检查激活条件，并覆盖已声明的标量变量或 CPU 端 IniParams 分量。后续帧维持激活只需要继续触发。在图形覆盖中，可以用 `post run = CommandListName` 让命名列表在绘制后发出信号。独立 `[Present]` 和普通计算覆盖也可直接写 `post preset = Night`。当一帧没有触发，或执行了 `exclude_preset = Night`，就按释放过渡恢复保存的值。多个 Preset 可以覆盖同一变量，最后一个释放后恢复原值。
 
 `unique_triggers_required = 2` 要求同一帧至少有两条不同的 `preset` 语句命中。重复调用同一条语句只计一次。`run = CommandListName` 在激活时运行该列表的 pre 阶段，释放时运行 post 阶段。两个回调均可在过渡更新前读到旧值，也可为下一帧重新触发本 Preset。
+
+从游戏绘制调用同时声明 VS 和 PS、且没有 `scope = caller` 的独立 CustomShader 时，DX12 先记录这个图形元素，稍后绘制。元素内部的 `preset` 和 `exclude_preset` 不会发出信号。可以在绘制的调用方依次写 `preset = Night` 和 `run = CustomShaderPaint`，让信号和本次元素记录一起生效。
+
+Preset 的命名回调可以运行没有 GPU 着色器阶段的 CustomShader，并和 Key、其他命令列表、独立 `[Present]` 共用该着色器的 `max_executions_per_frame`。需要绑定 VS、PS 或 CS 等 GPU 阶段的着色器，请从相应的绘制或派发入口调用。
