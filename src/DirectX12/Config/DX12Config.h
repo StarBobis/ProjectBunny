@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -548,7 +549,8 @@ enum class CommandListActionKind
 	// time (see MigotoTextureOverrideParser::ParseSections).
 	SetThisResource,
 	HandlingAbort,
-	SetInputLayoutElement
+	SetInputLayoutElement,
+	ResetCustomShaderLimit
 };
 
 inline bool IsAutomaticDraw(CommandListActionKind kind)
@@ -598,9 +600,50 @@ public:
 	}
 };
 
+// Copies of a shader configuration share one allowance, including across recording threads.
+// The frame is sampled under the same lock as the count so a delayed worker cannot rewind it.
+class CustomShaderFrameLimit {
+public:
+	explicit CustomShaderFrameLimit(int maximum) : maximum(maximum) {}
+
+	bool Enter()
+	{
+		std::lock_guard lock(mutex);
+		const auto current = DX12RuntimeState::GetPresentCount();
+		if (frame != current) {
+			frame = current;
+			count = 1;
+			return true;
+		}
+		if (count >= maximum)
+			return false;
+		++count;
+		return true;
+	}
+
+	void Reset()
+	{
+		std::lock_guard lock(mutex);
+		count = 0;
+	}
+
+private:
+	const int maximum;
+	LONG frame = 0;
+	int count = 0;
+	std::mutex mutex;
+};
+
+inline bool IsCustomShaderName(const std::wstring &name)
+{
+	return MigotoIniCommandListUtils::StartsWithI(name, L"CustomShader") ||
+		MigotoIniCommandListUtils::StartsWithI(name, L"BuiltInCustomShader");
+}
+
 class CommandListConfig
 {
 public:
+	std::shared_ptr<CustomShaderFrameLimit> frameLimit;
 	std::wstring section;
 	std::wstring originalSection;
 	std::wstring sourcePath;
@@ -618,6 +661,31 @@ public:
 };
 
 using CommandListMap = std::unordered_map<std::wstring, CommandListConfig>;
+
+// Null entries preserve namespace shadowing when a local shader has no limit.
+using CustomShaderFrameLimits = std::unordered_map<std::wstring, std::shared_ptr<CustomShaderFrameLimit>>;
+
+inline std::shared_ptr<const CustomShaderFrameLimits> CollectCustomShaderFrameLimits(const CommandListMap &lists)
+{
+	if (std::none_of(lists.begin(), lists.end(), [](const auto &item) { return bool(item.second.frameLimit); }))
+		return {};
+	auto result = std::make_shared<CustomShaderFrameLimits>();
+	for (const auto &[name, config] : lists)
+		if (IsCustomShaderName(name))
+			result->emplace(IniDocumentText::ToLower(name), config.frameLimit);
+	return result;
+}
+
+inline CustomShaderFrameLimit *FindCustomShaderFrameLimit(const CustomShaderFrameLimits *limits,
+	const std::wstring &name, const std::wstring *fallback = nullptr)
+{
+	if (!limits)
+		return nullptr;
+	auto found = limits->find(name);
+	if (found == limits->end() && fallback)
+		found = limits->find(*fallback);
+	return found == limits->end() ? nullptr : found->second.get();
+}
 
 class MigotoCommandListParser
 {
@@ -639,7 +707,9 @@ public:
 	// original spelling before the action is stored.
 	static void PreserveResourceAssignmentName(
 		const IniEntry &entry, CommandListAction *action);
-	static void ParseSections(const IniDocument &ini, CommandListMap *commandLists);
+	static void ParseSections(const IniDocument &ini, CommandListMap *commandLists,
+		std::optional<unsigned> huntingMode = {}, std::vector<std::wstring> *warnings = nullptr,
+		MigotoCommandVmUtils::GlobalVariables *declarations = nullptr);
 };
 
 
@@ -1004,6 +1074,10 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	action->key = key;
 	action->value = value;
 
+	if (key == L"reset_per_frame_limits" || key == L"pre reset_per_frame_limits") {
+		action->kind = CommandListActionKind::ResetCustomShaderLimit;
+		return IsCustomShaderName(value);
+	}
 	if (key.rfind(L"vb", 0) == 0 && key.find(L"->") != std::wstring::npos)
 		return ParseInputLayoutCommand(key, value, action);
 	if (key == L"run" || key == L"run_draw_batch" || key == L"run_direct_draw_batch") {
@@ -1190,6 +1264,11 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	action->iniNamespace = iniNamespace;
 	if (action->kind == CommandListActionKind::Run)
 		action->commandList = MigotoCommandListParserText::ResolveCommandListReference(action->commandList, iniNamespace);
+	else if (action->kind == CommandListActionKind::ResetCustomShaderLimit) {
+		action->commandList = IniDocumentText::ToLower(
+			MigotoCommandListParserText::ResolveCommandListReference(action->value, iniNamespace));
+		action->value = IniDocumentText::ToLower(action->value);
+	}
 	else if (action->kind == CommandListActionKind::SetIndexBuffer ||
 	         action->kind == CommandListActionKind::SetVertexBuffer ||
 	         action->kind == CommandListActionKind::SetConstantBuffer ||
@@ -1229,7 +1308,8 @@ inline bool MigotoCommandListParser::ParseSectionAction(const IniEntry &entry, C
 	return true;
 }
 
-inline void MigotoCommandListParser::ParseSections(const IniDocument &ini, CommandListMap *commandLists)
+inline void MigotoCommandListParser::ParseSections(const IniDocument &ini, CommandListMap *commandLists,
+	std::optional<unsigned> huntingMode, std::vector<std::wstring> *warnings, MigotoCommandVmUtils::GlobalVariables *declarations)
 {
 	if (!commandLists)
 		return;
@@ -1240,6 +1320,17 @@ inline void MigotoCommandListParser::ParseSections(const IniDocument &ini, Comma
 			continue;
 
 		CommandListConfig config;
+		if (IsCustomShaderName(section.name)) {
+			if (const auto *entry = section.FindGlobalSetting(L"max_executions_per_frame")) {
+				const auto value = MigotoCommandVmUtils::ReadStaticIniInteger(
+					IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)), entry->iniNamespace, huntingMode, declarations);
+				if (value && *value)
+					config.frameLimit = std::make_shared<CustomShaderFrameLimit>(*value);
+				else if (!value && warnings)
+					warnings->push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
+						L" invalid max_executions_per_frame=" + entry->value);
+			}
+		}
 		config.section = section.name;
 		config.originalSection = section.originalName.empty() ? section.name : section.originalName;
 		config.sourcePath = section.sourcePath;

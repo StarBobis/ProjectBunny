@@ -2924,6 +2924,36 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		std::filesystem::remove(dir / name);
 }
 
+void TestCustomShaderLimitConfiguration()
+{
+	Bunny::IniDocument ini;
+	Require(ini.Parse(L"[CustomShaderA]\nmax_executions_per_frame=2\n"
+		L"[CustomShaderB]\nmax_executions_per_frame=1\n[CustomShaderInvalid]\nmax_executions_per_frame=bogus\n") &&
+		ini.AppendParse(L"[CustomShaderA]\nmax_executions_per_frame=0\n"
+			L"[CommandListReset]\nreset_per_frame_limits=cUsToMsHaDeRa\nreset_per_frame_limits=customshaderB\n",
+			L"mod.ini", L"", L"mod"), "parse root and namespaced shader limits");
+	Bunny::CommandListMap lists;
+	std::vector<std::wstring> warnings;
+	Bunny::MigotoCommandListParser::ParseSections(ini, &lists, {}, &warnings);
+	const auto limits = Bunny::CollectCustomShaderFrameLimits(lists);
+	auto *a = Bunny::FindCustomShaderFrameLimit(limits.get(), L"customshadera");
+	auto *b = Bunny::FindCustomShaderFrameLimit(limits.get(), L"customshaderb");
+	Require(a && b && warnings.size() == 1 && !Bunny::FindCustomShaderFrameLimit(limits.get(), L"customshaderinvalid"),
+		"invalid limits use the unlimited default and report a warning");
+	std::atomic<unsigned> admitted = 0;
+	{
+		std::vector<std::jthread> workers;
+		for (unsigned i = 0; i < 8; ++i)
+			workers.emplace_back([&] { if (a->Enter()) ++admitted; });
+	}
+	Require(admitted == 2 && b->Enter() && !b->Enter(), "concurrent calls share the configured number of admissions");
+	const auto &resets = lists.at(Bunny::IniDocumentText::MakeNamespacedSectionName(L"CommandListReset", L"mod")).actions;
+	MigotoCommandVmUtils::State vm;
+	for (const auto &action : resets)
+		ApplyDx12CommandVmAction(vm, action, false, limits.get());
+	Require(!a->Enter() && b->Enter(), "an unlimited local shader shadows its global namesake and missing local targets fall back");
+}
+
 void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary)
 {
 	using Vm = MigotoCommandVmUtils;
@@ -2958,6 +2988,32 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 			"pre and post observe opposite sides of native Present");
 	}
 
+	TestCustomShaderLimitConfiguration();
+	const std::string limitFixture =
+		"global $ceiling=2\nglobal $entries=0\nglobal $posts=0\nglobal $other=0\n"
+		"[Present]\nrun=CommandListRepeat\nif 0\nreset_per_frame_limits=CustomShaderLimited\nendif\n"
+		"run=CustomShaderLimited\nrun=CustomShaderOther\npost reset_per_frame_limits=CustomShaderLimited\n"
+		"[CommandListRepeat]\nrun=CustomShaderLimited\nrun=CustomShaderLimited\nrun=CustomShaderLimited\n"
+		"[CustomShaderLimited]\nmax_executions_per_frame=$ceiling\n$entries=$entries+1\npost $posts=$posts+1\n"
+		"[CustomShaderOther]\nmax_executions_per_frame=1\n$other=$other+1\n";
+	load(limitFixture);
+	DX12PresentCall limitCall;
+	DX12ModRunPresentPhase(chain, limitCall, false);
+	DX12ModRunPresentPhase(chain, limitCall, false);
+	Require(vm.Evaluate(L"$entries") == 2 && vm.Evaluate(L"$posts") == 2 && vm.Evaluate(L"$other") == 1,
+		"Present limits count one call for both halves and ignore resets in inactive branches");
+	DX12ModRunPresentPhase(chain, limitCall, true);
+	DX12ModRunPresentPhase(chain, limitCall, false);
+	Require(vm.Evaluate(L"$entries") == 4 && vm.Evaluate(L"$posts") == 4 && vm.Evaluate(L"$other") == 1,
+		"explicit post reset reopens only its named shader in the same native frame");
+	Check(chain->Present(0, 0));
+	DX12ModRunPresentPhase(chain, limitCall, false);
+	Require(vm.Evaluate(L"$other") == 2, "a real Present renews an exhausted shader without an explicit reset");
+	load(limitFixture);
+	DX12ModRunPresentPhase(chain, limitCall, false);
+	Require(vm.Evaluate(L"$entries") == 2 && vm.Evaluate(L"$other") == 1,
+		"reloading in the same frame creates a fresh shader allowance");
+
 	WriteSinglePixelDds(dir / L"black.dds", 0xff000000);
 	WriteSinglePixelDds(dir / L"white.dds", 0xffffffff);
 	std::ofstream(dir / L"paint-vs.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position{"
@@ -2967,8 +3023,8 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		"if((pos.x>=32)!=(v.x>0))discard;float4 sampleColor=tex.Load(int3(0,0,0));if(sampleColor.r!=v.x||sampleColor.a!=1)return float4(1,0,1,1);"
 		"if(v.y>0)return v.x>0?float4(0,0,1,1):float4(1,0,0,1);"
 		"return v.x>0?float4(1,1,0,1):float4(0,1,0,1);}";
-	load("global $paint=1\nglobal $runs=0\n[Present]\nif $paint\ny1=1\nrun=CustomShaderPaint\n"
-		"post y1=0\npost run=CustomShaderPaint\nendif\n[CustomShaderPaint]\nvs=paint-vs.hlsl\nps=paint-ps.hlsl\n"
+	load("global $paint=1\nglobal $runs=0\n[Present]\nif $paint\ny1=1\nrun=CustomShaderPaint\nrun=CustomShaderPaint\n"
+		"post y1=0\npost run=CustomShaderPaint\nendif\n[CustomShaderPaint]\nmax_executions_per_frame=1\nvs=paint-vs.hlsl\nps=paint-ps.hlsl\n"
 		"cull=none\no0=set_viewport bb\n$runs=$runs+1\nResourceChoice=ref ResourceWhite\nResourceTemp=ref ResourceChoice\n"
 		"ResourceChoice=ref ResourceBlack\nps-t3=ref ResourceChoice\nResourceChoice=null\nps-t3=ResourceChoice unless_null\nx1=0\ndraw=3,0\n"
 		"ps-t3=ref ResourceTemp\nResourceTemp=null\n"
@@ -4640,8 +4696,11 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 			"run=CommandListTestBoundDraw\nps-t3=null unless_null\ndraw=3,21\nps-t3=ResourceTestLinear\n"
 			"[CommandListTestBoundDraw]\ndraw=3,18\n[ResourceTestLinear]\ncolor_space=Linear\nfilename="
 			<< texturePath.filename().string() << "\n"
-			"[CommandListTestScopedBlend]\nrun=CustomShaderTestScopedBlend\nrun=CustomShaderTestInheritedBlend\ndraw=3,12\n"
-			"[CustomShaderTestScopedBlend]\nscope=caller\nblend=ADD BLEND_FACTOR INV_BLEND_FACTOR\n"
+			"[CommandListLimitedDraw]\nrun=CommandListLimitedDrawInner\nrun=CommandListLimitedDrawInner\n"
+			"[CommandListLimitedDrawInner]\nrun=CustomShaderLimitedDraw\n"
+			"[CustomShaderLimitedDraw]\nmax_executions_per_frame=1\ndraw=3,0\n"
+			"[CommandListTestScopedBlend]\nrun=CustomShaderTestScopedBlend\nrun=CustomShaderTestScopedBlend\nrun=CustomShaderTestInheritedBlend\ndraw=3,12\n"
+			"[CustomShaderTestScopedBlend]\nmax_executions_per_frame=1\nscope=caller\nblend=ADD BLEND_FACTOR INV_BLEND_FACTOR\n"
 			"alpha=ADD ONE ZERO\nblend_factor[0]=0.5\nblend_factor[2]=0.5\ndraw=3,6\n"
 			"[CustomShaderTestInheritedBlend]\nscope=caller\nblend=ADD BLEND_FACTOR INV_BLEND_FACTOR\n"
 			"alpha=ADD ONE ZERO\ndraw=3,9\n"
@@ -4810,6 +4869,9 @@ void TestOrderedGraphicsSrv(ID3D12Device *device)
 	};
 	const auto original = DX12IaDrawInvocation::ForDrawInstanced(3, 1, 0, 0);
 	DX12IaReplacementDrawExecutor(native, callbacks).ExecuteReplacementDraws(replacement, {}, &original, true);
+	DX12ModIaReplacement limitedDraws;
+	Require(RunNamedCommandList(device, native, L"CommandListLimitedDraw", &limitedDraws, nullptr) &&
+		limitedDraws.draws.size() == 1, "nested draw-only lists preserve shader admission when compiling static plans");
 	DX12ModIaReplacement blendPasses;
 	Require(RunNamedCommandList(device, native, L"CommandListTestScopedBlend", &blendPasses, nullptr) &&
 		blendPasses.draws.size() == 3 && blendPasses.draws[0].callerPipeline && blendPasses.draws[1].callerPipeline &&
@@ -6263,7 +6325,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"dispatch=1+0.75,1,1\ncs-t0=null\ncs-u0=null\n"
 			"[CustomShaderComputeB]\ncs=" << second.filename().string() <<
 			"\ncs-t0=ref ResourceComputeSnapshotAlias\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
-			"[CustomShaderComputeMissing]\ncs=" << second.filename().string() <<
+			"[CustomShaderComputeMissing]\nmax_executions_per_frame=1\n$missing_attempts=$missing_attempts+1\ncs=" << second.filename().string() <<
 			"\ncs-t0=ref ResourceNeverDeclared\ncs-u0=ref ResourceComputeOutput\ndispatch=1,1,1\n"
 			"[ResourceScopedScratch]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=1\ncompute_scope=recording\n"
 			"[ResourceScopedVertices]\ntype=RWStructuredBuffer\nstride=16\narray=1\ncompute_scope=recording\n"
@@ -6439,6 +6501,9 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	const bool ran = executor.Changed();
 	const bool ranWithoutInput = RunNamedCommandList(device, nativeList, L"CustomShaderComputeMissing",
 		&replacement, nullptr);
+	RunNamedCommandList(device, nativeList, L"CustomShaderComputeMissing", &replacement, nullptr);
+	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$missing_attempts") == 1,
+		"draw-origin compute consumes its allowance even when required shader input is missing");
 	if (logOpened)
 		DX12DiagLog::Close();
 	if (!ran || ranWithoutInput || !replacement.dispatches.empty()) {
@@ -7923,22 +7988,26 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 		std::ofstream ini(iniPath);
 		ini << "[ResourceResult]\ntype=RWStructuredBuffer\nstride=4\narray=6\n"
 			"[ShaderOverrideCustom]\nhash=" << std::hex << DX12ModHashShaderBytecode(desc.CS.pShaderBytecode, desc.CS.BytecodeLength)
-			<< "\nx87=97\nrun=CommandListOuter\n$ok=compute_dispatch_succeeded\npost run=CustomShaderMissing\n"
-			"post $failed=compute_dispatch_succeeded\npost draw=from_caller\n"
+			<< "\nx87=97\nrun=CommandListOuter\n$ok=compute_dispatch_succeeded\nrun=CustomShaderWrite\n$limited=compute_dispatch_succeeded\npost run=CustomShaderMissing\npost run=CustomShaderMissing\n"
+			"post reset_per_frame_limits=CustomShaderMissing\npost run=CustomShaderMissing\npost $failed=compute_dispatch_succeeded\npost draw=from_caller\n"
 			"[CommandListOuter]\nrun=CustomShaderWrite\n"
-			"[CustomShaderWrite]\ncs=" << customPath.filename().string() << "\ncompute_ini_params=local\n"
+			"[CustomShaderWrite]\nmax_executions_per_frame=1\n$write_attempts=$write_attempts+1\ncs=" << customPath.filename().string() << "\ncompute_ini_params=local\n"
 			"cs-u0=ResourceResult\nx87=10\ny87=0\nrun=CustomShaderInner\ndraw=from_caller\npost x87=30\npost y87=2\n"
 			"post run=CommandListWrite\n[CommandListWrite]\ndispatch=thread_group_count_x,1,1\n"
 			"[CustomShaderInner]\ncs=" << customPath.filename().string() << "\ncompute_ini_params=local\n"
 			"x87=60\ny87=4\ndraw=from_caller\n"
-			"[CustomShaderMissing]\ncs=" << customPath.filename().string() << "\ncs-u0=ResourceMissingOutput\ndispatch=1,1,1\n";
+			"[CustomShaderMissing]\nmax_executions_per_frame=1\n$post_attempts=$post_attempts+1\ncs=" << customPath.filename().string() << "\ncs-u0=ResourceMissingOutput\ndispatch=1,1,1\n";
 	}
 	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load independent dispatch shader");
 	DX12ModRefreshRuntimeStateAfterReload();
 	recordedDraws.clear();
 	DX12WrapperRuntimeUtils::Dispatch(native, 2, 1, 1, dispatch);
-	Require(recordedDraws.size() == 2 && value(L"$ok") == 1 && value(L"$failed") == 0 &&
-		value(L"x87") == 97, "custom phases report success, isolate parameters and leave game dispatch available");
+	Require(recordedDraws.size() == 2 && value(L"$ok") == 1 && value(L"$failed") == 0 && value(L"$limited") == 0 &&
+		value(L"$post_attempts") == 2 && value(L"x87") == 97, "custom phases report success, isolate parameters and leave game dispatch available");
+	DX12ModIaReplacement exhausted;
+	RunNamedCommandList(device, native, L"CustomShaderWrite", &exhausted, nullptr);
+	Require(value(L"$write_attempts") == 1,
+		"ordinary Dispatch and draw-origin compute share the same shader allowance");
 	captureOutput(10 * sizeof(UINT));
 	const auto *result = EnsureLoadedResourceForPreSkin(device, L"ResourceResult");
 	Require(result && result->uavResource, "custom dispatch allocated its configured UAV");

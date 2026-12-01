@@ -71,9 +71,16 @@ const DX12IaBufferHash *FindIaVertexSlot(
 
 
 inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
-	const Bunny::CommandListAction &action, bool includePost)
+	const Bunny::CommandListAction &action, bool includePost,
+	const Bunny::CustomShaderFrameLimits *frameLimits = nullptr)
 {
 	switch (action.kind) {
+	case Bunny::CommandListActionKind::ResetCustomShaderLimit:
+		if (vm.Active()) {
+			if (auto *limit = Bunny::FindCustomShaderFrameLimit(frameLimits, action.commandList, &action.value))
+				limit->Reset();
+		}
+		return true;
 	case Bunny::CommandListActionKind::ControlFlow: {
 		DX12_PROF_STAGE_SCOPE(ModVmEvaluateBranch);
 		vm.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
@@ -1458,6 +1465,16 @@ public:
 		return mTextureOverrideRuntimeSnapshot;
 	}
 
+	// A nested run and a reset must consult the same load generation as this executor's plans.
+	std::shared_ptr<const Bunny::CommandListConfig> SnapshotCommandListConfig(const std::wstring &name)
+	{
+		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+		if (!snapshot)
+			return {};
+		const auto found = snapshot->commandLists.find(name);
+		return found == snapshot->commandLists.end() ? nullptr : found->second;
+	}
+
 	std::shared_ptr<const DX12CompiledTextureOverridePlan>
 	GetCompiledTextureOverridePlan(const Bunny::TextureOverrideConfig &config)
 	{
@@ -2026,6 +2043,13 @@ public:
 		if (depth > 16)
 			return;
 		DX12_PROF_STAGE_SCOPE(DrawModRunCommandList);
+		if (commandList.frameLimit) {
+			observedDynamicCommandState = true;
+			if (!mExecuteCommands || !commandList.frameLimit->Enter()) {
+				mVm.computeDispatchSucceeded = false;
+				return;
+			}
+		}
 		if (RunCustomCompute(commandList, includePost))
 			return;
 		const CallerGraphicsScope graphicsScope(mCallerGraphicsStates, commandList.section);
@@ -2328,6 +2352,13 @@ public:
 
 	bool ApplyVmAction(const Bunny::CommandListAction &action, bool includePost)
 	{
+		if (action.kind == Bunny::CommandListActionKind::ResetCustomShaderLimit) {
+			observedDynamicCommandState = true;
+			const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+			if (mExecuteCommands && snapshot)
+				ApplyDx12CommandVmAction(mVm, action, includePost, snapshot->frameLimits.get());
+			return true;
+		}
 		if (action.kind == Bunny::CommandListActionKind::SetInputLayoutElement) {
 			observedDynamicCommandState = true;
 			if (mReplacement && mCommandList && mVm.Active() && action.inputLayout) {
