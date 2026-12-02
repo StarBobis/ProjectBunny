@@ -545,7 +545,7 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 	DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers)
 {
 	const auto flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-	const bool trackBuffers = flags & DX12HotPathState::FLAG_CUSTOM_COMPUTE;
+	const bool trackBuffers = flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_VERTEX_REGION);
 	const bool trackTextures = flags & DX12HotPathState::FLAG_TEXTURE_CAPTURE;
 	if ((!trackBuffers && !trackTextures) || !state || !barriers || !count || DX12InternalReplayState::IsActive())
 		return;

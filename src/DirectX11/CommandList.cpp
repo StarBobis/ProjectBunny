@@ -13470,9 +13470,7 @@ static bool SpecialCopyBufferRegion(ID3D11Resource* destination, ID3D11Resource*
     static_cast<ID3D11Buffer*>(source)->GetDesc(&source_desc);
     static_cast<ID3D11Buffer*>(destination)->GetDesc(&destination_desc);
     const UINT extent = source_extent ? (std::min)(source_extent, source_desc.ByteWidth) : source_desc.ByteWidth;
-    if (*source_offset >= extent) return false;
-    UINT length = (std::min)(requested_bytes, extent - *source_offset);
-    length = (std::min)(length, destination_desc.ByteWidth);
+    UINT length = migoto::BufferRegion{*source_offset, requested_bytes}.ClippedCopyLength(extent, destination_desc.ByteWidth);
     if (source_stride) length = length / source_stride * source_stride;
     if (!length) return false;
     if ((source_desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) &&

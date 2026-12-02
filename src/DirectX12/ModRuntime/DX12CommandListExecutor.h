@@ -1926,6 +1926,7 @@ public:
 			DescriptorBindingMatchesTarget(patch.binding, target);
 	}
 
+	const D3D12_VERTEX_BUFFER_VIEW *VertexViewForRegion(unsigned slot) const;
 	float ReadIaProperty(std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) const;
 	static float ReadGameScissor(ID3D12GraphicsCommandList *list, unsigned slot, ParamOverrideType edge);
 	static float ReadGameIaProperty(ID3D12GraphicsCommandList *list, std::optional<unsigned> vertexSlot,
@@ -2077,8 +2078,14 @@ public:
 				return;
 			if (!mComputeSession)
 				mComputeSession = std::make_unique<DX12CustomComputeSession>();
-			if (DX12CopyCustomComputeBuffer(mDevice, mCommandList, action.resource, copy.source, *mComputeSession, &admission, &*region))
-				mChanged = true;
+			if (action.target.kind == Bunny::CommandListTargetKind::VertexBuffer) {
+				if (const auto *view = VertexViewForRegion(action.target.slot))
+					mChanged |= DX12CopyCustomComputeVertexBuffer(mDevice, mCommandList, action.resource,
+						*view, *mComputeSession, &admission, &*region);
+			} else {
+				mChanged |= DX12CopyCustomComputeBuffer(mDevice, mCommandList, action.resource, copy.source,
+					*mComputeSession, &admission, &*region);
+			}
 			return;
 		}
 		if (AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, &admission) ||
@@ -2645,7 +2652,7 @@ public:
 	// Save its width at assignment; a later compute command may replace it.
 	std::vector<std::pair<std::optional<unsigned>, UINT64>> mAssignedIaSizes;
 	std::vector<DX12ModIaReplacement::GameVertexBinding> mGameVertexBuffers;
-	bool SetGameVertexBuffer(const Bunny::CommandListAction &action);
+	void SetGameVertexBuffer(const Bunny::CommandListAction &action, UINT &invalidSlots);
 	void RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written);
 	DX12IaHashState mCurrentIaState;
 	DX12ModIaReplacement *mReplacement = nullptr;

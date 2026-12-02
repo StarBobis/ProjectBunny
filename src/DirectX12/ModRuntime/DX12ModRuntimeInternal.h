@@ -325,6 +325,7 @@ inline volatile LONG gHasShaderDescriptorTextureOverrideTriggers = 0;
 inline volatile LONG gHasCustomCompute = 0;
 inline volatile LONG gHasDispatchResourceBindings = 0;
 inline volatile LONG gBindingProperties = 0;
+inline volatile LONG gHasNativeVertexRegions = 0;
 
 inline volatile LONG gHasDrawSrvTextureReplacementOverrides = 0;
 

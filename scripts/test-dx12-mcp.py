@@ -414,6 +414,57 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
     (work / "capture-mip-subview").unlink()
 
 
+def check_written_buffer_dumps(client, pid, work, shader, capture, read_manifest):
+    (work / "write-raw.hlsl").write_text(
+        "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)] void main(){dst.Store(0,0x12345678);}",
+        encoding="ascii")
+    for elements in (3, 5):
+        rules = (shader + "if frame_analysis\nResourceAlias=ref ResourceSeed\ndump=buf ResourceAlias\n"
+                 "dump=desc ResourceTyped\nclear=ResourceTyped 1 2 3 4\n"
+                 "clear=ResourceStructured 4 3 2 1\nrun=CustomShaderWriteRaw\n"
+                 "dump=desc buf ResourceTyped\nResourceAlias=ref ResourceRaw\ndump=desc ResourceAlias\n"
+                 "ResourceAlias=ref ResourceStructured\ndump=desc txt ResourceAlias\n"
+                 "ResourceAlias=null\ndump=desc ResourceAlias\nendif\n"
+                 "[CustomShaderWriteRaw]\ncs=write-raw.hlsl\ncs-u0=ResourceRaw\ndispatch=1,1,1\n"
+                 "[ResourceAlias]\n[ResourceSeed]\ntype=Buffer\ndata=decafbad\n"
+                 "[ResourceRaw]\ntype=RWBuffer\nformat=R32_UINT\narray=2\ncompute_scope=recording\n"
+                 f"[ResourceTyped]\ntype=RWBuffer\nformat=R32G32B32A32_UINT\narray={elements}\ncompute_scope=recording\n"
+                 f"[ResourceStructured]\ntype=RWStructuredBuffer\nstride=16\narray={elements}\ncompute_scope=recording\n")
+        capture(rules, global_options="dds")
+        root = Path(client.tool("capture_status", pid=pid)["path"])
+        files = sorted(root.glob("cmd-*"))
+        skipped = {row["occurrence"]: row for row in read_manifest(root) if row.get("func") == "CommandDumpSkipped"}
+        descriptions = []
+        seed_occurrences = set()
+        expected_seed_occurrences = set()
+        for path in files:
+            _, number, name = path.stem.lower().split("-", 2)
+            number = int(number)
+            if path.suffix == ".buf" and name.endswith("-resourcealias"):
+                require(path.read_bytes() == bytes.fromhex("de ca fb ad"), path.name)
+                seed_occurrences.add(number)
+                continue
+            require(path.suffix == ".dsc", path.name)
+            fields = dict(word.split("=", 1) for word in path.read_text(encoding="ascii").split())
+            require(fields["type"] == "Buffer" and int(fields["flags"], 16) == 4, fields)
+            target = name.split("-", 1)[1]
+            descriptions.append((target, int(fields["byte_width"]), int(fields["stride"])))
+            if fields["byte_width"] == "8":
+                require(number not in skipped, ("raw desc-only", skipped))
+            else:
+                require(skipped[number]["reason"] == "no_immutable_upload", skipped[number])
+            if target == "resourcetyped":
+                expected_seed_occurrences.add(number - 2)
+                require(skipped[number - 1]["reason"] == "no_immutable_upload"
+                        and skipped[number - 1]["target"].lower() == name, ("unwritten", skipped))
+            elif fields["stride"] == "16":
+                require(skipped[number + 1]["reason"] == "no_immutable_upload"
+                        and skipped[number + 1]["target"].lower() == name, ("unbound alias", skipped))
+        require(set(descriptions) == {("resourcetyped", elements * 16, 0), ("resourcealias", 8, 0),
+                                      ("resourcealias", elements * 16, 16)}, (descriptions, skipped))
+        require(seed_occurrences == expected_seed_occurrences and seed_occurrences, (seed_occurrences, skipped))
+
+
 def run_analysis_options(client, target, work):
     from importlib import import_module
 
@@ -557,6 +608,7 @@ def run_analysis_options(client, target, work):
     shader = f"\n[ShaderOverrideAnalysisCompute]\nhash={cs:016x}\n"
     graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
     check_named_texture_dumps(client, pid, work, shader, graphics_shader, capture, manifest.read_manifest)
+    check_written_buffer_dumps(client, pid, work, shader, capture, manifest.read_manifest)
     ia_properties = ("vb0->stride == 16 && ib->stride == 2 && ib->format == DXGI_FORMAT_R16_UINT"
                      " && vb31->stride == -2 && ib->size == 6 && vb0->offset == 0 && ib->offset == 0")
     _, compute, graphics, ia = capture(graphics_shader + f"if {ia_properties}\nanalyse_options=dump_depth\nendif\n")
@@ -1292,6 +1344,16 @@ def run(client, target, work):
                         "[ResourceRegionSlice]\n")
     write_game_uav(region_shader, "ResourceRegionSlice=copy ResourceRegionWords->Region(4,8)\ncs-t7=ResourceRegionSlice",
                    0, [2, 22, 33], resources=region_resources)
+    # The host binds VB31 at allocation offset 16. Its first two floats are
+    # 0 and +0.6 there; the absolute range at +4 contains -0.6 and 0.
+    ia_marker = work / "compute-ia-getters"
+    ia_marker.touch()
+    try:
+        write_game_uav(region_shader, "ResourceRegionSlice=copy vb31->Region(4,8)\ncs-t7=ResourceRegionSlice",
+                       0, [2, struct.unpack("<I", struct.pack("<f", -0.6))[0], 0],
+                       resources="[ResourceRegionSlice]\ntype=Buffer\nformat=R32_UINT\n")
+    finally:
+        ia_marker.unlink()
     # A byte offset can split an element of an ordinary or raw buffer. A physical
     # structured buffer rejects the same request and preserves the previous result.
     for source_type in ("Buffer\nstride=4", "ByteAddressBuffer"):

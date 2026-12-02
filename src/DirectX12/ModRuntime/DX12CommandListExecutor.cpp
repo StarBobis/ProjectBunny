@@ -71,20 +71,45 @@ float DX12CommandListExecutor::ReadGameScissor(ID3D12GraphicsCommandList *list, 
 	}
 }
 
-float DX12CommandListExecutor::ReadGameIaProperty(ID3D12GraphicsCommandList *list, std::optional<unsigned> vertexSlot,
-	migoto::ResourceProperty property, const DrawCallParameters &call)
+static const DX12ActiveIaState *ObservedGameIa(ID3D12GraphicsCommandList *list)
 {
 	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
 	const auto epoch = DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed);
-	if (!state || !(epoch & 1) || state->ia.propertyEpoch != epoch)
+	return state && (epoch & 1) && state->ia.propertyEpoch == epoch ? &state->ia : nullptr;
+}
+
+static const D3D12_VERTEX_BUFFER_VIEW *ObservedVertexView(const DX12ActiveIaState &ia, unsigned slot)
+{
+	if (slot >= std::size(ia.vertexBuffers) || !(ia.observedPropertySlots & (UINT64{1} << slot)) || !ia.hasVertexBuffer[slot])
+		return nullptr;
+	return &ia.vertexBuffers[slot];
+}
+
+const D3D12_VERTEX_BUFFER_VIEW *DX12CommandListExecutor::VertexViewForRegion(unsigned slot) const
+{
+	const auto local = std::ranges::find(mGameVertexBuffers, slot, &DX12ModIaReplacement::GameVertexBinding::slot);
+	if (local != mGameVertexBuffers.end())
+		return &local->view;
+	for (const auto &entry : mAssignedIaSizes)
+		if (entry.first == slot) {
+			const auto *vertex = FindIaVertexSlot(mCurrentIaState, slot);
+			return vertex ? &vertex->vertexView : nullptr;
+		}
+	const auto *ia = ObservedGameIa(mCommandList);
+	return ia ? ObservedVertexView(*ia, slot) : nullptr;
+}
+
+float DX12CommandListExecutor::ReadGameIaProperty(ID3D12GraphicsCommandList *list, std::optional<unsigned> vertexSlot,
+	migoto::ResourceProperty property, const DrawCallParameters &call)
+{
+	const auto *ia = ObservedGameIa(list);
+	if (!ia)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	const auto &ia = state->ia;
 	if (vertexSlot) {
-		const auto slot = *vertexSlot;
-		if (slot < std::size(ia.vertexBuffers) && (ia.observedPropertySlots & (UINT64{1} << slot)) && ia.hasVertexBuffer[slot])
-			return IaViewProperty(ia.vertexBuffers[slot], property, call);
-	} else if ((ia.observedPropertySlots & DX12ActiveIaState::IndexPropertyBit) && ia.hasIndexBuffer) {
-		return IaViewProperty(ia.indexBuffer, property, call);
+		if (const auto *view = ObservedVertexView(*ia, *vertexSlot))
+			return IaViewProperty(*view, property, call);
+	} else if ((ia->observedPropertySlots & DX12ActiveIaState::IndexPropertyBit) && ia->hasIndexBuffer) {
+		return IaViewProperty(ia->indexBuffer, property, call);
 	}
 	return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 }

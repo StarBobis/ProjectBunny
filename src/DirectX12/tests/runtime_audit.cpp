@@ -7671,6 +7671,15 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"ResourceRegionSlice=copy ResourceEmpty->region(0,16)\nrun=CustomShaderReadRegion\n"
 			"[CommandListRegionTail]\nResourceRegionSlice=copy ResourceRegionInput->region(32,96)\n"
 			"if ResourceRegionSlice->size == 48\nrun=CustomShaderReadRegion\nendif\n"
+			"[ResourceNativeSlice]\ntype=Buffer\nformat=R32G32_FLOAT\n"
+			"[CustomShaderReadNativeSlice]\ncs=" << second.filename().string() <<
+			"\ncs-t0=ResourceNativeSlice\ncs-u0=ResourceRegionOut\ndispatch=1,1,1\n"
+			"[CommandListRegionNative0]\nResourceNativeSlice=copy ResourceRegionInput->region(16,8)\n"
+			"ResourceNativeSlice=copy vb0->Region(4,8)\nrun=CustomShaderReadNativeSlice\n"
+			"[CommandListRegionNative31]\nResourceNativeSlice=copy ResourceRegionInput->region(16,8)\n"
+			"ResourceNativeSlice=copy VB31->Region(4,8)\nrun=CustomShaderReadNativeSlice\n"
+			"[ShaderOverrideObserveNativeVb]\nhash=173947dd0123abcd\n"
+			"run=CommandListRegionNative0\nrun=CommandListRegionNative31\n"
 			"[CommandListComputePair]\nResourceVertexSnapshot=copy vb0\nResourceComputeWriteView=ref ResourceComputeWork\n"
 			"x87=0.5\ny87=2\nz87=3\nw87=4\nrun=CustomShaderComputeA\n"
 			"ResourceComputeSnapshot=copy ResourceComputeWork\n"
@@ -7831,7 +7840,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		tracked->computeRootTables[0].valid && tracked->computeRootConstants[1].valid,
 		"track the original compute context before custom dispatches");
 	const auto uploadVertex = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, 64);
-	const std::array vertexBytes{99.f, 99.f, 99.f, 99.f, 1.f, 2.f, 3.f, 4.f};
+	const std::array vertexBytes{99.f, 11.f, 13.f, 99.f, 1.f, 2.f, 3.f, 4.f};
 	void *vertexData = nullptr;
 	const D3D12_RANGE noRead{};
 	Check(uploadVertex->Map(0, &noRead, &vertexData));
@@ -7851,6 +7860,9 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	const D3D12_VERTEX_BUFFER_VIEW vertexView{defaultVertex->GetGPUVirtualAddress() + 16, 16, 16};
 	Require(!DX12CopyCustomComputeVertexBuffer(device, nativeList, L"ResourceDefaultProbe", vertexView, copyProbe),
 		"reject an unproven state for a default-heap vertex view");
+	const migoto::BufferRegion absoluteRegion{4, 8};
+	Require(!DX12CopyCustomComputeVertexBuffer(device, nativeList, L"ResourceNativeSlice", vertexView, copyProbe,
+		nullptr, &absoluteRegion), "a native VB region needs a known default-heap state");
 	recording.list->CopyBufferRegion(defaultVertex.Get(), 0, uploadVertex.Get(), 0, sizeof(vertexBytes));
 	constexpr auto vertexReadState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
 		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -7898,7 +7910,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	DX12ModIaReplacement cleared;
 	Require(RunNamedCommandList(device, nativeList, L"CommandListClearBuffers", &cleared, &pending),
 		"run ordered clears and a shader consuming a recording-scoped clear");
-	const auto clearReadback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 112);
+	const auto clearReadback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 160);
 	const auto captureClear = [&](const wchar_t *name, UINT sourceOffset, UINT destOffset) {
 		const auto *buffer = EnsureLoadedResourceForPreSkin(device, name);
 		Require(buffer && buffer->uavResource, "named clear produced a writable buffer");
@@ -7923,6 +7935,18 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		captureClear(L"ResourceRegionOut", 0, regionOutputOffset);
 		regionOutputOffset += 16;
 	}
+	const D3D12_VERTEX_BUFFER_VIEW highSlot{uploadVertex->GetGPUVirtualAddress() + 16, 32, 16};
+	recording.list->IASetVertexBuffers(31, 1, &highSlot);
+	const auto captureNativeRegion = [&](const wchar_t *name) {
+		DX12ModIaReplacement regionResult;
+		Require(RunNamedCommandList(device, nativeList, name, &regionResult, &pending), "capture original VB bytes through a bound slot");
+		captureClear(L"ResourceRegionOut", 0, regionOutputOffset);
+		regionOutputOffset += 16;
+	};
+	captureNativeRegion(L"CommandListRegionNative0");
+	captureNativeRegion(L"CommandListRegionNative31");
+	recording.list->IASetVertexBuffers(31, 1, nullptr);
+	captureNativeRegion(L"CommandListRegionNative31");
 	DX12ModIaReplacement rejectedClear;
 	Require(!RunNamedCommandList(device, nativeList, L"CommandListRejectClear", &rejectedClear, &pending),
 		"unsupported structured strides and read-only buffers produce no clear");
@@ -8070,6 +8094,8 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	recording.list->ResourceBarrier(1, &vertexBarrier);
 	Require(!DX12CopyCustomComputeVertexBuffer(device, nativeList, L"ResourceSplitProbe", vertexView, copyProbe),
 		"reject a default-heap vertex view during a split barrier");
+	Require(!DX12CopyCustomComputeVertexBuffer(device, nativeList, L"ResourceNativeSlice", vertexView, copyProbe,
+		nullptr, &absoluteRegion), "a native VB region cannot transition across an unfinished split barrier");
 	vertexBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
 	recording.list->ResourceBarrier(1, &vertexBarrier);
 	recording.list->CopyBufferRegion(readback.Get(), offset, defaultVertex.Get(), 16, 16);
@@ -8162,7 +8188,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	memcpy(actual.data(), mapped, sizeof(actual));
 	const D3D12_RANGE noWrite{};
 	readback->Unmap(0, &noWrite);
-	const D3D12_RANGE clearRange{0, 112};
+	const D3D12_RANGE clearRange{0, 160};
 	Check(clearReadback->Map(0, &clearRange, &mapped));
 	const std::array clearFloats{7.5f, -9.f, 12.f, 12.f};
 	const std::array<unsigned, 12> clearWords{0xf1234567, 0xf1234567, 0xf1234567, 0xf1234567,
@@ -8171,7 +8197,10 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		!memcmp(static_cast<const char *>(mapped) + 16, clearWords.data(), sizeof(clearWords));
 	const std::array regionValues{15.f, 18.f, 21.f, 24.f, 27.f, 24.f, 21.f, 18.f, 27.f, 30.f, 33.f, 36.f};
 	const bool regionsMatch = !memcmp(static_cast<const char *>(mapped) + 64, regionValues.data(), sizeof(regionValues));
+	const std::array nativeRegions{33.f, 39.f, 0.f, 3.f, 33.f, 39.f, 0.f, 3.f, 15.f, 18.f, 0.f, 3.f};
+	const bool nativeRegionsMatch = !memcmp(static_cast<const char *>(mapped) + 112, nativeRegions.data(), sizeof(nativeRegions));
 	clearReadback->Unmap(0, &noWrite);
+	Require(nativeRegionsMatch, "default and upload VB regions use allocation offsets; an empty high slot preserves the target");
 	Require(regionsMatch, "upload and UAV regions, source mutation, invalid replacement and clipped tail");
 	Require(clearsMatch, "GPU readback matched float, structured, exact integer and default-zero clear values after reload");
 	const Values expected{4.5, 12, 18, 24, 11, 22, 33, 44, 10, 26, 39, 52, 1, 2, 3, 4, 4.5, 12, 18, 12, 30, 31, 12, 21};
@@ -8235,6 +8264,47 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		"read back both scoped vertex results and preserve default-heap vertices, aliases, and original compute bindings");
 	TestNamedResourceExtents(device, wrapped.Get(), path);
 	TestResourceSettingExpressions(device, wrapped.Get(), path);
+	List reloadList(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *reloadNative = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(reloadList.list.Get()));
+	const auto loadVertexRegion = [&](bool active) {
+		std::ofstream ini(path);
+		ini << "[ResourceSlice]\ntype=Buffer\nformat=R32_UINT\nmax_copies_per_frame=1\n"
+			"[CommandListSlice]\nResourceSlice=copy vb31->Region(128,4)\nResourceSlice=copy vb31->Region(4,8)\n"
+			"if ResourceSlice->size == 8\nhandling=skip\nendif\n";
+		if (active)
+			ini << "[ShaderOverrideSlice]\nhash=173947dd0123abcd\nrun=CommandListSlice\n";
+		ini.close();
+		Require(DX12ModRuntimeLoad(path.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "reload native vertex region");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	const auto sliceAvailable = [&] {
+		DX12ModIaReplacement result;
+		RunNamedCommandList(device, reloadNative, L"CommandListSlice", &result, nullptr);
+		return result.skip;
+	};
+	loadVertexRegion(true);
+	reloadList.list->IASetVertexBuffers(31, 1, &vertexView);
+	Require(!sliceAvailable(), "a fresh recording has no proven default buffer state");
+	D3D12_RESOURCE_BARRIER transition{};
+	transition.Transition = {defaultVertex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, vertexReadState, D3D12_RESOURCE_STATE_COPY_DEST};
+	reloadList.list->ResourceBarrier(1, &transition);
+	std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+	reloadList.list->ResourceBarrier(1, &transition);
+	Require(sliceAvailable(), "a reachable region enables default buffer state tracking and invalid ranges preserve the copy budget");
+	loadVertexRegion(false);
+	loadVertexRegion(true);
+	Require(!sliceAvailable(), "reactivation rejects the previous IA observation");
+	reloadList.list->IASetVertexBuffers(31, 1, &vertexView);
+	Require(!sliceAvailable(), "F10 invalidates the previous default buffer state");
+	reloadList.list->IASetVertexBuffers(31, 1, &highSlot);
+	Require(sliceAvailable(), "rebinding an upload buffer after reactivation enables the region");
+	Check(reloadList.list->Close());
+	Check(reloadList.allocator->Reset());
+	Check(reloadList.list->Reset(reloadList.allocator.Get(), nullptr));
+	loadVertexRegion(true);
+	Require(!sliceAvailable(), "a new recording starts with an unobserved vertex slot");
+	Check(reloadList.list->Close());
+	DeleteFileW(path.c_str());
 }
 
 void TestRecordedSkinFixture(ID3D12Device *device, const std::filesystem::path &config)

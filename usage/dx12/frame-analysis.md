@@ -52,6 +52,8 @@ post analyse_options = persist dump_vb
 
 `dump = desc Resource名称` 只生成 `.dsc`，记录该次命令实际选中的资源。缓冲描述包含分配字节数和步长，纹理描述包含原始宽高、mip 数、数组层数、DXGI 格式和采样参数。两者都包含 D3D12 对齐量、布局和资源标志。用 `dump = desc buf ResourceWeights` 或 `dump = desc dds ResourceAlbedo` 可同时保存描述与数据，两份文件使用相同的序号。即使设置了 `dump_mips = 0`，描述仍保留资源的完整尺寸。
 
+对设置了 `compute_scope = recording` 的命名缓冲，可在同一次命令列表执行中先用 `clear` 或自定义计算着色器写入，再用 `dump = desc Resource名称` 查看 GPU 工作分配。描述中的 `byte_width` 是该分配的完整字节数，`flags` 记录实际 D3D12 资源标志，允许 UAV 的位为 `0x4`。`stride` 记录底层结构化缓冲的结构大小，普通 typed 或 raw 缓冲为 0。只读命名上传缓冲的描述沿用其绑定步长。请求 `desc buf` 或 `desc txt` 时，GPU 工作缓冲只写出描述，在 `log.jsonl` 中以同一序号记录 `no_immutable_upload`。新一次执行需重新写入缓冲，清空别名后该别名也会跳过。
+
 对一维 DDS 纹理和从受支持图像加载的二维纹理，`dump = dds Resource名称` 和 `dump = Resource名称` 都会生成 DDS。导出使用加载后的像素及其颜色空间。抓帧前修改磁盘文件时，已驻留的纹理仍导出原内容，F10 重新加载后才会使用新图像。在 `[Hunting]` 中设置 `dump_mips = 1` 会保留全部 mip、数组切片与立方体面。设为 `0` 只导出第一张图的最高分辨率层。一维纹理在两种设置下均保留 DDS 的 1D 维度。
 
 ```ini
@@ -69,7 +71,7 @@ dump = txt ResourceWeights
 
 要查看游戏纹理的描述，可在图形覆盖中先写 `ResourceCaptured = ref ps-t3`，再写 `dump = desc ResourceCaptured`。游戏二维纹理即使只绑定一个 mip，`.dsc` 仍记录底层分配的宽高、格式和完整 mip 数。命名引用保留赋值时选中的纹理，清空引用后再次执行会跳过。若同时请求 `desc dds`，游戏纹理会生成描述，`log.jsonl` 的 `CommandDumpSkipped` 行记录同一序号下跳过像素导出的原因。
 
-DDS 像素导出需要文件加载器创建的完整只读视图，或对该视图的命名引用。GPU 复制结果、截取的游戏纹理、部分视图和 3D 纹理的像素会跳过。命名缓冲已有 GPU 写入或命令列表快照时也会跳过。绑定槽和资源区间暂不支持。文件在录制命令列表时写出，随后重放同一份已录制列表不会重复导出。
+DDS 像素导出需要文件加载器创建的完整只读视图，或对该视图的命名引用。GPU 复制结果、截取的游戏纹理、部分视图和 3D 纹理的像素会跳过。命名缓冲已有 GPU 写入或命令列表快照时，字节导出也会跳过。绑定槽和资源区间暂不支持。文件在录制命令列表时写出，随后重放同一份已录制列表不会重复导出。
 
 ## 读数据
 

@@ -468,10 +468,75 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	recordColors(vertexOnlyList, traditionalColors.Get());
 	Require(submit(vertexOnlyList) == std::array<UINT,width>{green,blue,blue,blue,blue,blue,blue,black,green},
 		"a fixed local VB alone enables IA observation for an ordinary non-indexed game draw");
+	std::ofstream(dir / "empty-colors.buf", std::ios::binary).close();
+	std::ostringstream optionalColors;
+	optionalColors << "global $x=0\n[ShaderOverrideOptionalColors]\nhash=" << std::hex
+		<< DX12ModHashShaderBytecode(colorDesc.PS.pShaderBytecode, colorDesc.PS.BytecodeLength)
+		<< "\npre run=CommandListOptionalOuter\npost run=CommandListOptionalPost\n"
+		"[CommandListOptionalOuter]\nResourceCleared=null\nif $x == 5\nvb31=ResourceColors\n"
+		"handling=skip\nrun=CustomShaderOptionalColors\nendif\n"
+		"[CommandListOptionalPost]\nif $x != 5\nrun=CustomShaderOptionalColors\nendif\n"
+		"[ResourceCleared]\n[ResourceEmpty]\n[ResourceMissingFile]\nfilename=missing-colors.buf\n"
+		"[ResourceEmptyFile]\nfilename=empty-colors.buf\n"
+		"[ResourceWide]\nstride=2049\ndata=R32_UINT 255 255 255\n"
+		"[ResourceRed]\nformat=R8G8B8A8_UNORM\ndata=R32_UINT 255 255 255\n"
+		"[ResourceColors]\nstride=8\nfilename=vertex-colors.buf\n"
+		"[CustomShaderOptionalColors]\nvs=vertex-colors.hlsl\nps=pixel-colors.hlsl\nvb0=ResourceRed\n"
+		"if $x == 0\nvb31=ref ResourceCleared unless_null\ndraw=3,0\nendif\n"
+		"if $x == 1\nvb31=ResourceColors\nvb31=null unless_null\nif vb31->stride == -2\ndraw=3,0\nendif\nendif\n"
+		"if $x == 2\nvb31=ref unless_null ResourceColors\nvb31=ResourceEmpty unless_null\n"
+		"if vb31->stride == 8 && vb31->size == 24\ndraw=3,0\nendif\nendif\n"
+		"if $x == 3\nvb31=ResourceColors\nvb31=ResourceUndefined unless_null\n"
+		"vb31=ResourceMissingFile unless_null\nvb31=ResourceEmptyFile unless_null\ndraw=3,0\nendif\n"
+		"if $x == 4\nvb31=ResourceColors\nvb31=ResourceWide unless_null\nvb31=unless_null ref ResourceCleared\ndraw=3,0\nendif\n"
+		"if $x == 5\nvb31=unless_null ResourceEmpty\nif vb31->stride == 8\ndraw=3,0\nendif\nendif\n"
+		"if $x == 6\nvb31=ResourceColors ref unless_null\npost vb31=ref ResourceCleared unless_null\npost draw=3,0\nendif\n";
+	const auto checkOptionalColors = [&](List &game, UINT fileColor) {
+		Require(submit(game) == std::array<UINT,width>{green | 255, red, fileColor | 255, fileColor | 255, green,
+			fileColor | 255, fileColor | 255, black, green},
+			"unless_null preserves only resolved empty sources, including caller bindings and previous binding failures");
+	};
+	LoadPresentFixture(ini, optionalColors.str(), DX12ModLoadReason::UserReload);
+	List oldOptional(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordColors(oldOptional, traditionalColors.Get());
+	checkOptionalColors(oldOptional, blue);
+	writeColors(0xff00);
+	LoadPresentFixture(ini, optionalColors.str(), DX12ModLoadReason::UserReload);
+	checkOptionalColors(oldOptional, blue);
+	List newOptional(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordColors(newOptional, streamColors.Get());
+	checkOptionalColors(newOptional, green);
+	std::ofstream(dir / "optional-names.ini") << "namespace=Colors\n"
+		"[ResourceLookup]\nstride=4\ndata=R32_UINT 65280 65280 65280\n"
+		"[CustomShaderLocal]\nvs=vertex-colors.hlsl\nps=pixel-colors.hlsl\n"
+		"vb0=ResourceRed unless_null\nvb31=ResourceLookup unless_null\ndraw=3,0\n"
+		"[CustomShaderGlobal]\nvs=vertex-colors.hlsl\nps=pixel-colors.hlsl\n"
+		"vb0=ResourceRed unless_null\nvb31=ResourceGlobalOnly unless_null\ndraw=3,0\n";
+	std::ofstream(dir / "optional-spaces.ini") << "namespace=Color Source.ini\n"
+		"[ResourceLookup]\nstride=4\ndata=R32_UINT 65280 65280 65280\n";
+	std::ostringstream names;
+	names << "global $x=0\n[Include]\ninclude=optional-names.ini\ninclude=optional-spaces.ini\n[ShaderOverrideNames]\nhash=" << std::hex
+		<< DX12ModHashShaderBytecode(colorDesc.PS.pShaderBytecode, colorDesc.PS.BytecodeLength)
+		<< "\npost run=CommandListNames\n[CommandListNames]\n"
+		"if $x == 1\nrun=CustomShader\\Colors\\Local\nendif\nif $x == 2\nrun=CustomShader\\Colors\\Global\nendif\n"
+		"if $x == 3\nrun=CustomShaderAbsolute\nendif\nif $x == 4\nrun=CustomShaderOutsideIA\nendif\n"
+		"[ResourceRed]\nformat=R8G8B8A8_UNORM\ndata=R32_UINT 255 255 255\n"
+		"[ResourceLookup]\nstride=4\ndata=R32_UINT 16711680 16711680 16711680\n"
+		"[ResourceGlobalOnly]\nstride=4\ndata=R32_UINT 16711680 16711680 16711680\n"
+		"[CustomShaderAbsolute]\nvs=vertex-colors.hlsl\nps=pixel-colors.hlsl\n"
+		"vb0=ResourceRed unless_null\nvb31=ref Resource\\Color Source.ini\\Lookup unless_null\n"
+		"vb31=ref Resource\\Color Source.ini\\Missing unless_null\ndraw=3,0\n"
+		"[CustomShaderOutsideIA]\nvs=vertex-colors.hlsl\nps=pixel-colors.hlsl\n"
+		"vb0=ResourceRed unless_null\nvb32=ResourceUndefined unless_null\ndraw=3,0\n";
+	LoadPresentFixture(ini, names.str(), DX12ModLoadReason::UserReload);
+	List namespaced(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordColors(namespaced, streamColors.Get());
+	Require(submit(namespaced) == std::array<UINT,width>{green, green | 255, blue | 255, green | 255,
+		green, green, black, black, green}, "optional vertex references use local, global and absolute resource names");
 	LoadPresentFixture(ini, "");
 	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
 		L"strip.hlsl", L"coverage.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",
-		L"pixel-colors.hlsl", L"vertex-colors.buf"})
+		L"pixel-colors.hlsl", L"vertex-colors.buf", L"optional-names.ini", L"optional-spaces.ini", L"empty-colors.buf"})
 		std::filesystem::remove(dir / name);
 	std::filesystem::remove(dir);
 }

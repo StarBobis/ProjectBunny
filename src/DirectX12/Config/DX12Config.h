@@ -613,7 +613,7 @@ struct NamedResourceDump {
 	unsigned formats = 0;
 };
 
-struct NamedBufferRegionCopy {
+struct BufferRegionCopy {
 	std::wstring source;
 	std::wstring offset;
 	std::wstring length;
@@ -634,10 +634,11 @@ public:
 	std::shared_ptr<const InputLayoutCommand> inputLayout;
 	std::shared_ptr<const migoto::UavClearValues> clearValues;
 	std::shared_ptr<const NamedResourceDump> dump;
-	std::shared_ptr<const NamedBufferRegionCopy> bufferRegion;
+	std::shared_ptr<const BufferRegionCopy> bufferRegion;
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
+	bool preserveVertexOnNull = false;
 	bool beforeOriginalDraw = false;
 	bool batchDraws = false;
 	bool preferDirectDrawBatch = false;
@@ -1241,13 +1242,21 @@ inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring
 	return false;
 }
 
-inline bool ParseNamedBufferRegion(const std::wstring &value, size_t member, const std::wstring &iniNamespace,
+inline bool ParseBufferRegionCopy(const std::wstring &value, size_t member, const std::wstring &iniNamespace,
 	CommandListAction &action)
 {
 	auto source = IniDocumentText::Trim(value.substr(0, member));
 	if (MigotoIniCommandListUtils::StartsWithI(source, L"copy "))
 		source = IniDocumentText::Trim(source.substr(5));
-	if (!MigotoIniCommandListUtils::IsResourceAssignmentKey(source))
+	uint32_t vertexSlot;
+	if (MigotoCommandListParserText::ParseVertexBufferTarget(source, &vertexSlot) &&
+		vertexSlot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
+		action.target.kind = CommandListTargetKind::VertexBuffer;
+		action.target.slot = vertexSlot;
+		source.clear();
+	} else if (MigotoIniCommandListUtils::IsResourceAssignmentKey(source)) {
+		source = MigotoCommandListParserText::ResolveResourceReference(source, iniNamespace);
+	} else
 		return false;
 	auto suffix = IniDocumentText::Trim(value.substr(member));
 	MigotoCommandListParserText::StripUnlessNull(suffix);
@@ -1257,12 +1266,12 @@ inline bool ParseNamedBufferRegion(const std::wstring &value, size_t member, con
 	const auto comma = arguments.find(L',');
 	if (comma == std::wstring::npos)
 		return false;
-	NamedBufferRegionCopy region{MigotoCommandListParserText::ResolveResourceReference(source, iniNamespace),
+	BufferRegionCopy region{std::move(source),
 		IniDocumentText::Trim(arguments.substr(0, comma)), IniDocumentText::Trim(arguments.substr(comma + 1))};
 	using Parser = MigotoCommandVmUtils::ExpressionParser;
 	if (region.offset.empty() || region.length.empty() || !Parser::ValidSyntax(region.offset) || !Parser::ValidSyntax(region.length))
 		return false;
-	action.bufferRegion = std::make_shared<const NamedBufferRegionCopy>(std::move(region));
+	action.bufferRegion = std::make_shared<const BufferRegionCopy>(std::move(region));
 	return true;
 }
 
@@ -1413,7 +1422,7 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		action->resource = key;
 		const auto member = value.find(L"->");
 		if (member != std::wstring::npos && !_wcsnicmp(value.c_str() + member, L"->region", 8))
-			return ParseNamedBufferRegion(value, member, entry ? entry->iniNamespace : L"", *action);
+			return ParseBufferRegionCopy(value, member, entry ? entry->iniNamespace : L"", *action);
 		return !value.empty();
 	}
 

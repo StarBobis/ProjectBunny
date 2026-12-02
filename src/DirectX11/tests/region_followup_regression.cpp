@@ -40,6 +40,41 @@ void require_region_bytes(BatchDevice& device, ID3D11Buffer* resource, UINT firs
         require_batch(bytes[i] == static_cast<unsigned char>((first + i) * 37 + 11),
             "Region followup: actual selected bytes are copied without stride rounding");
 }
+
+void check_bound_vertex_region(BatchDevice& device, Registry& registry, CustomResource& copy)
+{
+    auto vertex = buffer(device, 64, D3D11_BIND_VERTEX_BUFFER);
+    ID3D11Buffer* vertex_buffer = vertex.Get();
+    const UINT vertex_stride = 4, vertex_offset = 16;
+    device.context->IASetVertexBuffers(31, 1, &vertex_buffer, &vertex_stride, &vertex_offset);
+    scalar(device, copy.name, L"copy vb31->region(4,8)");
+    require_region_bytes(device, copied_buffer(copy, 8).Get(), 4, 8);
+
+    registry.resource(L"resourceregion_empty_vb", device);
+    scalar(device, L"vb31", L"ref resourceregion_empty_vb unless_null");
+    CommandList unknown;
+    require_batch(!parse(unknown, L"vb31", L"resourceregion_undeclared_vb unless_null") && unknown.commands.empty(),
+        "Region followup: an undeclared optional VB is excluded from the command list");
+    registry.resource(L"resource\\color source.ini\\empty", device);
+    scalar(device, L"vb31", L"ref resource\\color source.ini\\empty unless_null");
+    require_batch(!parse(unknown, L"vb31", L"ref resource\\color source.ini\\missing unless_null") && unknown.commands.empty(),
+        "Region followup: a missing optional VB in a namespace with a space is excluded");
+    auto& missing_file = registry.resource(L"resourceregion_missing_vb", device);
+    missing_file.substantiated = false;
+    missing_file.override_type = CustomResourceType::BUFFER;
+    missing_file.filename = L"absent-region-vertices.buf";
+    scalar(device, L"vb31", L"unless_null ref resourceregion_missing_vb");
+    require_batch(missing_file.substantiated && !missing_file.resource,
+        "Region followup: optional VB lookup attempted to load the absent file");
+    ComPtr<ID3D11Buffer> bound_vertex;
+    UINT bound_stride = 0, bound_offset = 0;
+    device.context->IAGetVertexBuffers(31, 1, &bound_vertex, &bound_stride, &bound_offset);
+    require_batch(bound_vertex.Get() == vertex.Get() && bound_stride == vertex_stride && bound_offset == vertex_offset,
+        "Region followup: optional empty named VB preserves the native buffer, stride and offset");
+    scalar(device, L"vb31", L"null unless_null");
+    device.context->IAGetVertexBuffers(31, 1, bound_vertex.ReleaseAndGetAddressOf(), &bound_stride, &bound_offset);
+    require_batch(!bound_vertex, "Region followup: a literal null unbinds VB even with unless_null");
+}
 } // namespace
 
 void test_dx11_region_followup_regression()
@@ -92,6 +127,8 @@ void test_dx11_region_followup_regression()
     registry.resource(L"resourceregion_untyped", device, typed.Get(), DXGI_FORMAT_UNKNOWN, 4, 64);
     scalar(device, copy.name, L"copy resourceregion_untyped->region(1,4)");
     require_region_bytes(device, copied_buffer(copy, 4).Get(), 1, 4);
+
+    check_bound_vertex_region(device, registry, copy);
 
     auto structured = buffer(device, 64, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16);
     registry.resource(L"resourceregion_struct_source", device, structured.Get(), DXGI_FORMAT_UNKNOWN, 16, 64);

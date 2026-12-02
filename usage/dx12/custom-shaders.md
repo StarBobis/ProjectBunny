@@ -187,6 +187,16 @@ draw = 3, 0
 
 步长优先使用资源的 `stride`，其次取 `format` 的字节数，再次取整个缓冲的字节数。可用 `vb31->stride`、`vb31->size` 检查刚绑定的视图。`vb31 = null` 会解绑该槽，后续显式绘制仍执行。若资源不可作为只读顶点缓冲、步长超过 2048 字节，或包装器尚未观察到该槽可恢复的游戏绑定，依赖该状态的自定义绘制会跳过。该元素完成后，后续游戏绘制继续使用原绑定。F10 重载后，重新录制的列表读取新资源，已录制的列表继续使用旧资源。
 
+当备用颜色缓冲可能为空时，可以先选定默认缓冲，然后在同一图形元素中按需替换。
+
+```ini
+vb31 = ResourceDefaultColors
+vb31 = ref ResourceOptionalColors unless_null
+draw = 3, 0
+```
+
+`ref` 可以省略。`ResourceOptionalColors` 为空或文件加载失败时，后续的 `draw`、`vb31->stride` 与 `vb31->size` 继续使用该槽先前的绑定。省略第一行即可保留外层命令或游戏本身的绑定。未声明的可选资源名会使这一条赋值被忽略。字面量 `vb31 = null unless_null` 仍会解绑。若命名资源确实存在，但不适合用作顶点缓冲（例如步长为 2049），依赖该槽的绘制仍会跳过，直到重新绑定有效缓冲或显式解绑。
+
 ## 计算着色器的临时纹理
 
 用 `compute_scope = recording` 为当前命令列表声明可由计算着色器写入的纹理。以下示例先写入两层纹理，再在同一次命令列表调用中通过 SRV 读取。着色器分别声明 `RWTexture2DArray<uint> : register(u0)` 与 `Texture2DArray<uint> : register(t0)`。

@@ -2,6 +2,7 @@
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "ConfiguredTextureSlots.h"
 #include "IniLogSettings.h"
+#include "IniVariableNames.h"
 #include "DxgiFormatNames.h"
 #include "IniResourceData.h"
 #include "DX12ModRuntimeInternal.h"
@@ -1073,6 +1074,7 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 
 struct RecordingRequirements {
+	bool nativeVertexRegions = false;
 	bool drawNeedsIa = false;
 	unsigned bindingProperties = 0;
 };
@@ -1093,6 +1095,11 @@ unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UI
 	if (action.bufferRegion) {
 		stages |= Parser::BindingProperties(action.bufferRegion->offset, readIaSlots);
 		stages |= Parser::BindingProperties(action.bufferRegion->length, readIaSlots);
+		if (action.target.kind == Bunny::CommandListTargetKind::VertexBuffer) {
+			stages |= MigotoCommandVmUtils::IaProperties;
+			if (readIaSlots)
+				*readIaSlots |= UINT64{1} << action.target.slot;
+		}
 	}
 	for (const auto &argument : action.drawExpressions)
 		stages |= Parser::BindingProperties(argument.second, readIaSlots);
@@ -1109,6 +1116,7 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	std::vector<std::wstring> pending;
 	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions) {
 		for (const auto &action : actions) {
+			result.nativeVertexRegions |= action.bufferRegion && action.target.kind == Bunny::CommandListTargetKind::VertexBuffer;
 			result.drawNeedsIa |= Bunny::IsAutomaticDraw(action.kind) ||
 				action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect;
 			result.bindingProperties |= Dx12CommandBindingProperties(action);
@@ -1573,6 +1581,53 @@ static bool ReferencesDrawOverrideOperand(const Bunny::IniDocument &ini)
 	return false;
 }
 
+// DX11 accepts ref and unless_null on either side of the named source.
+// An undeclared optional source is rejected as a command when the INI loads.
+static bool PrepareGameVertexReference(Bunny::CommandListAction &action, const Bunny::IniDocument &ini)
+{
+	using Text = Bunny::MigotoCommandListParserText;
+	if (action.kind != Bunny::CommandListActionKind::SetVertexBuffer || action.target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+		return true;
+	auto source = action.value;
+	bool optional = Text::StripUnlessNull(source);
+	const auto consumeOption = [&](const std::wstring &word) {
+		if (Text::EqualsI(word, L"unless_null")) {
+			optional = true;
+			return true;
+		}
+		return Text::EqualsI(word, L"ref");
+	};
+	// A qualified resource name can contain spaces in the namespace itself.
+	constexpr auto spaces = L" \t";
+	for (auto split = source.find_first_of(spaces); split != source.npos && consumeOption(source.substr(0, split));
+		split = source.find_first_of(spaces))
+		source = Bunny::IniDocumentText::Trim(source.substr(split));
+	for (auto split = source.find_last_of(spaces); split != source.npos && consumeOption(source.substr(split + 1));
+		split = source.find_last_of(spaces))
+		source = Bunny::IniDocumentText::Trim(source.substr(0, split));
+	if (!optional || (!Text::StartsWithI(source, L"Resource") && !Text::EqualsI(source, L"null")))
+		return true;
+	if (Text::EqualsI(source, L"null")) {
+		action.value = action.resource = L"null";
+		return true;
+	}
+	migoto::NamespaceScanner namespaceScanner;
+	for (size_t i = 0; i < source.size(); ++i) {
+		if (!namespaceScanner.Consume(source[i], source, i) && iswspace(source[i]))
+			return true; // Additional operands still disqualify this game body.
+	}
+	const auto scoped = Text::ResolveResourceReference(source, action.iniNamespace);
+	auto section = ini.FindSection(scoped.c_str());
+	if (!section && scoped != source)
+		section = ini.FindSection(source.c_str());
+	if (!section)
+		return false;
+	action.value = std::move(source);
+	action.resource = section->name;
+	action.preserveVertexOnNull = true;
+	return true;
+}
+
 // Compile phased actions once per INI generation. Both the game and Present
 // executors retain the original INI statement's identity when a preset is signalled.
 void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements, bool hasOverrides)
@@ -1586,7 +1641,8 @@ void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 	}
 	using Bodies = std::unordered_map<std::wstring, Bunny::PhasedCommandList>;
 	auto bodies = Bunny::CompilePhasedCommandLists<Bodies>(ini, std::move(roots), true,
-		Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName, [](const auto &) { return true; });
+		Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName,
+		[&](auto &action) { return PrepareGameVertexReference(action, ini); });
 	for (auto &[name, spec] : elements) {
 		const auto found = bodies.find(Bunny::IniDocumentText::ToLower(name));
 		if (found == bodies.end() || spec.callerGraphics)
@@ -1606,7 +1662,7 @@ void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 				case Kind::SetVertexBuffer: {
 					const auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.value);
 					return action.target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
-						source.find_first_of(L" \t") != std::wstring::npos || !DX12IsNamedGraphicsBinding(action);
+						(!action.preserveVertexOnNull && source.find_first_of(L" \t") != std::wstring::npos) || !DX12IsNamedGraphicsBinding(action);
 				}
 				case Kind::SetIndexBuffer:
 					return !DX12IsNamedGraphicsBinding(action);
@@ -2206,6 +2262,7 @@ bool DX12ModRuntimeLoad(
 		&gHasShaderDescriptorTextureOverrideTriggers,
 		hasShaderDescriptorTextureOverrideTriggers ? 1 : 0);
 	InterlockedExchange(&gBindingProperties, requirements.bindingProperties);
+	InterlockedExchange(&gHasNativeVertexRegions, requirements.nativeVertexRegions ? 1 : 0);
 	InterlockedExchange(&gHasDispatchResourceBindings, dispatchResourceBindings ? 1 : 0);
 	DX12TextureTransitions::enabled.store(usesCapturedTextures, std::memory_order_release);
 	DX12StoreCbv::enabled.store(storeCbv, std::memory_order_relaxed);
