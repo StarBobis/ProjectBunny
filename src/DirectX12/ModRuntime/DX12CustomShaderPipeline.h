@@ -205,6 +205,8 @@ public:
 		}
 		if (spec.hasFrontDirection)
 			desc.RasterizerState.FrontCounterClockwise = !spec.frontClockwise;
+		if (spec.alphaToCoverage.has_value())
+			desc.BlendState.AlphaToCoverageEnable = *spec.alphaToCoverage;
 		if (spec.hasBlend && !spec.blendSlots.empty()) {
 			const auto &slot = spec.blendSlots.front();
 			const UINT count = desc.BlendState.IndependentBlendEnable ? desc.NumRenderTargets : 1;
@@ -256,7 +258,7 @@ public:
 				else
 					desc.RasterizerState.DepthClipEnable = enabled;
 			} else if (key != L"scope" && key != L"fill" && key != L"cull" && key != L"front" &&
-				key != L"blend" && key != L"alpha" && !key.starts_with(L"blend_factor[")) {
+				key != L"blend" && key != L"alpha" && key != L"alpha_to_coverage" && !key.starts_with(L"blend_factor[")) {
 				return false;
 			}
 		}
@@ -269,6 +271,7 @@ public:
 		if (!blend)
 			return;
 		*blend = D3D12_BLEND_DESC();
+		blend->AlphaToCoverageEnable = spec.alphaToCoverage.value_or(false);
 		for (UINT i = 0; i < 8; ++i) {
 			blend->RenderTarget[i].RenderTargetWriteMask =
 				D3D12_COLOR_WRITE_ENABLE_ALL;

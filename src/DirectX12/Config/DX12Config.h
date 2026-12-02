@@ -950,7 +950,7 @@ static bool IsRenderStateKey(const std::wstring &value)
 	return MigotoIniCommandListUtils::IsRenderStateKey(value) || value == L"od" ||
 		value == L"compute_ini_params" ||
 		value == L"scope" || value == L"alpha" || value == L"front" || value == L"fill" ||
-		value == L"sample_mask" || value == L"depth_enable" || value == L"depth_write_mask" ||
+		value == L"sample_mask" || value == L"alpha_to_coverage" || value == L"depth_enable" || value == L"depth_write_mask" ||
 		value == L"depth_func" || value == L"depth_clip_enable" || value == L"stencil_enable" ||
 		value.starts_with(L"blend_factor[");
 }
