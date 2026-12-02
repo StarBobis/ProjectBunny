@@ -67,8 +67,6 @@ bool DX12ResourceCollectQueue::Enqueue(
 	task.resource = resource;
 	task.initialState = initialState;
 	task.enqueueThreadId = GetCurrentThreadId();
-	task.sequence = nextSequence.fetch_add(1, std::memory_order_relaxed);
-	const UINT64 sequence = task.sequence;
 	if (desc) {
 		task.desc = *desc;
 		task.hasDesc = true;
@@ -87,6 +85,7 @@ bool DX12ResourceCollectQueue::Enqueue(
 	}
 	task.retainedResource = true;
 
+	UINT64 sequence = 0;
 	size_t depth = 0;
 	bool needWake = false;
 	{
@@ -98,6 +97,8 @@ bool DX12ResourceCollectQueue::Enqueue(
 			task.retainedResource = false;
 			return false;
 		}
+		// Keep sequence order identical to worker order across producers.
+		task.sequence = sequence = nextSequence.fetch_add(1, std::memory_order_relaxed);
 		// Only the empty->non-empty transition needs a wake: the worker
 		// re-checks the predicate under the same mutex, so pushes made while
 		// it is draining are observed without a syscall.
@@ -267,9 +268,9 @@ void DX12ResourceCollectQueue::WorkerLoop()
 				activeTasks -= static_cast<int>(batchCount);
 			else
 				activeTasks = 0;
+			completedSequence.store(lastSequence, std::memory_order_release);
 		}
 		completed.fetch_add(batchCount, std::memory_order_relaxed);
-		completedSequence.store(lastSequence, std::memory_order_release);
 		idle.notify_all();
 	}
 
@@ -309,8 +310,12 @@ void DX12ResourceCollectQueue::DrainPending(const char *reason)
 			ProcessTask(&batch[i], reason ? reason : "Drain");
 			lastSequence = batch[i].sequence;
 		}
+		{
+			std::lock_guard lock(mutex);
+			activeTasks -= batchCount;
+			completedSequence.store(lastSequence, std::memory_order_release);
+		}
 		completed.fetch_add(batchCount, std::memory_order_relaxed);
-		completedSequence.store(lastSequence, std::memory_order_release);
 		idle.notify_all();
 	}
 
@@ -318,7 +323,7 @@ void DX12ResourceCollectQueue::DrainPending(const char *reason)
 
 void DX12ResourceCollectQueue::WaitForSubmittedSequence(UINT64 targetSequence, const char *reason)
 {
-	if (targetSequence == 0)
+	if (completedSequence.load(std::memory_order_acquire) >= targetSequence)
 		return;
 
 	const auto begin = std::chrono::steady_clock::now();

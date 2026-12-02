@@ -207,6 +207,14 @@ uint32_t DX12ComputeDescriptorHuntHash(
 	DX12DescriptorSummary summary = {};
 	FillDescriptorSummary(&summary, record, false, false, false);
 	CompleteDescriptorSummaryResourceInfo(&summary, false, resourceGeneration);
+	if (resourceGeneration && !*resourceGeneration) {
+		// The game can create a view before the worker registers its resource.
+		// Resolve its identity before saving the descriptor or a later capture
+		// cannot distinguish it from another resource at the same address.
+		DX12ResourceCollectQueue::WaitForSubmittedSequence(
+			DX12ResourceCollectQueue::LastSubmittedSequence(), "DescriptorResourceIdentity");
+		CompleteDescriptorSummaryResourceInfo(&summary, false, resourceGeneration);
+	}
 	return record.hasDesc ? DX12TextureHashUtils::DescriptorHuntHash(device, summary) : 0;
 }
 
