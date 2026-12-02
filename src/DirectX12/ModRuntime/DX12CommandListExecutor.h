@@ -2007,8 +2007,8 @@ public:
 			return true;
 		if (view && view->resource && !admission.Enter())
 			return true;
-		if (source->copy && view && view->resource) {
-			view = DX12DrawTextureCaptureUtils::Copy(mDevice, mCommandList, *view, mReloadGeneration);
+		if (source->operation != DX12GraphicsTextureSource::Operation::Reference && view && view->resource) {
+			view = DX12DrawTextureCaptureUtils::Copy(mDevice, mCommandList, *view, mReloadGeneration, source->operation);
 			if (!view) {
 				DX12_LOG_DEBUG("DX12TextureCopy", "event=copy_unavailable source=%S", action.value.c_str());
 				return true;

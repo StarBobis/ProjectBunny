@@ -1913,8 +1913,9 @@ bool DX12ModRuntimeLoad(
 				continue;
 			if (const auto source = DX12GraphicsTextureSource::Parse(entry.value)) {
 				capturesSlot |= source->resource.empty();
-				copiesSlot |= source->resource.empty() && source->copy;
-				copiesName |= !source->resource.empty() && source->copy;
+				const bool transfer = source->operation != DX12GraphicsTextureSource::Operation::Reference;
+				copiesSlot |= source->resource.empty() && transfer;
+				copiesName |= !source->resource.empty() && transfer;
 			}
 		}
 	}

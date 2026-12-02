@@ -11,9 +11,10 @@ class DX12CustomComputeSession;
 enum class DX12NamedTextureResult { OtherResource, Unavailable, MissingFile, Resolved };
 class DX12DescriptorSummary;
 struct DX12GraphicsTextureSource {
+	enum class Operation { Copy, Reference, ResolveMsaa };
 	Bunny::CommandListTarget target;
 	std::wstring resource;
-	bool copy = false;
+	Operation operation = Operation::Copy;
 	bool unlessNull = false;
 	static std::optional<DX12GraphicsTextureSource> Parse(const std::wstring &value);
 };
@@ -27,6 +28,6 @@ public:
 		const std::wstring &name, std::shared_ptr<const DX12TextureView> &view);
 	static bool ReadView(ID3D12Device *device, SIZE_T cpuHandle, std::shared_ptr<const DX12TextureView> &view);
 	static std::shared_ptr<const DX12TextureView> Copy(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-		const DX12TextureView &source, UINT64 generation);
+		const DX12TextureView &source, UINT64 generation, DX12GraphicsTextureSource::Operation operation);
 	static bool Save(const std::wstring &name, const std::shared_ptr<const DX12TextureView> &view, UINT64 generation);
 };

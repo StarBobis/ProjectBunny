@@ -147,6 +147,8 @@ ResourceSource = null
 
 目标为命名纹理时，`ResourceSnapshot = ResourceSource` 等价于 `ResourceSnapshot = copy ResourceSource`。`ResourceSnapshot = ps-t3` 也会复制整张图。复制需要正在录制的直接命令列表，可以放在游戏的绘制覆盖中。独立 `[Present]` 和按键命令可以选择纹理引用，内容复制应放到绘制路径。
 
+读取多重采样颜色纹理时，可在绘制覆盖中写 `ResourceSnapshot = resolve_msaa ps-t3`。也可从 `vs-tN` 或命名纹理读取。结果使用单采样，保留源图宽高和全部数组切片，即使源 SRV 只显示其中一层。设备须支持源视图格式的 MSAA 解析。单采样源、深度模板源或源切片状态不完整时保留原有目标。`unless_null` 可用于保留空源之前的结果。
+
 使用游戏纹理时，代理须在当前直接命令列表上确认所有子资源的状态，再执行复制和恢复。活动原生 render pass、未完成的分离屏障或未知状态会使本次复制跳过，原有副本继续可用。当槽确实为空时，`unless_null` 保留旧副本，省略它会将目标设为空。在另一条队列上使用副本时，消费队列需要等待生成副本的 GPU 工作完成。
 
 ## 绑定

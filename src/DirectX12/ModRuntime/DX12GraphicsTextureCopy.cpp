@@ -1,15 +1,26 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12CapturedTexture.h"
+#include "DirectXTex/DirectXTex.h"
 
 std::optional<DX12GraphicsTextureSource> DX12GraphicsTextureSource::Parse(const std::wstring &value)
 {
 	DX12GraphicsTextureSource source;
-	const bool explicitCopy = !_wcsnicmp(value.c_str(), L"copy ", 5);
-	const bool reference = !_wcsnicmp(value.c_str(), L"ref ", 4);
-	source.copy = !reference; // A DX11 custom resource destination defaults to a full copy.
-	auto text = Bunny::IniDocumentText::Trim(value.substr(explicitCopy ? 5 : reference ? 4 : 0));
+	std::wstring_view operand = value;
+	if (MigotoIniCommandListUtils::StartsWithI(value, L"resolve_msaa ")) {
+		source.operation = Operation::ResolveMsaa;
+		operand.remove_prefix(std::wstring_view(L"resolve_msaa ").size());
+	} else if (MigotoIniCommandListUtils::StartsWithI(value, L"ref ")) {
+		source.operation = Operation::Reference;
+		operand.remove_prefix(4);
+	} else if (MigotoIniCommandListUtils::StartsWithI(value, L"copy ")) {
+		operand.remove_prefix(5);
+	}
+	auto text = Bunny::IniDocumentText::Trim(std::wstring(operand));
 	source.unlessNull = Bunny::MigotoCommandListParserText::StripUnlessNull(text);
-	if (!_wcsicmp(text.c_str(), L"null") || MigotoIniCommandListUtils::StartsWithI(text, L"Resource")) {
+	const bool clear = !_wcsicmp(text.c_str(), L"null");
+	if (clear || MigotoIniCommandListUtils::StartsWithI(text, L"Resource")) {
+		if (clear)
+			source.unlessNull = false; // An explicit null always clears the destination in DX11.
 		source.resource = std::move(text);
 		return source;
 	}
@@ -30,10 +41,10 @@ D3D12_RESOURCE_BARRIER Transition(ID3D12Resource *resource, UINT subresource,
 }
 
 bool SourceBarriers(ID3D12Device *device, const DX12TextureView &source, const D3D12_RESOURCE_DESC &desc,
-	const DX12TextureTransitions &states, std::vector<D3D12_RESOURCE_BARRIER> &barriers)
+	const DX12TextureTransitions &states, D3D12_RESOURCE_STATES required, std::vector<D3D12_RESOURCE_BARRIER> &barriers)
 {
 	if (!source.gameAllocation)
-		return true; // Owned textures remain in DX12ModTextureReadState.
+		return true; // Owned snapshots keep the read states needed to copy or resolve them.
 	D3D12_FEATURE_DATA_FORMAT_INFO format{desc.Format};
 	if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format))) || !format.PlaneCount)
 		return false;
@@ -44,8 +55,8 @@ bool SourceBarriers(ID3D12Device *device, const DX12TextureView &source, const D
 		D3D12_RESOURCE_STATES before;
 		if (!states.Find(source.gameAllocation, sub, before))
 			return false;
-		if (!(before & D3D12_RESOURCE_STATE_COPY_SOURCE))
-			barriers.push_back(Transition(source.resource.Get(), sub, before, D3D12_RESOURCE_STATE_COPY_SOURCE));
+		if (!(before & required))
+			barriers.push_back(Transition(source.resource.Get(), sub, before, required));
 	}
 	if (count && barriers.size() == count && std::ranges::all_of(barriers, [&](const auto &barrier) {
 		return barrier.Transition.StateBefore == barriers.front().Transition.StateBefore;
@@ -54,6 +65,19 @@ bool SourceBarriers(ID3D12Device *device, const DX12TextureView &source, const D
 		barriers.front().Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 	}
 	return count != 0;
+}
+
+bool SupportsColorResolve(ID3D12Device *device, const D3D12_RESOURCE_DESC &desc, DXGI_FORMAT format)
+{
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count <= 1 ||
+		(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || format == DXGI_FORMAT_UNKNOWN ||
+		DirectX::IsTypeless(format) || DirectX::IsDepthStencil(format))
+		return false;
+	if (desc.Format != format && (!DirectX::IsTypeless(desc.Format, false) || desc.Format != DirectX::MakeTypeless(format)))
+		return false;
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+	return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+		(support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE);
 }
 
 D3D12_SHADER_RESOURCE_VIEW_DESC FullTextureView(const D3D12_RESOURCE_DESC &desc,
@@ -82,7 +106,7 @@ D3D12_SHADER_RESOURCE_VIEW_DESC FullTextureView(const D3D12_RESOURCE_DESC &desc,
 }
 
 std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12Device *device,
-	ID3D12GraphicsCommandList *list, const DX12TextureView &source, UINT64 generation)
+	ID3D12GraphicsCommandList *list, const DX12TextureView &source, UINT64 generation, DX12GraphicsTextureSource::Operation operation)
 {
 	if (!device || source.device != device || !list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
 		return {};
@@ -90,9 +114,17 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 	if (!state || !state->independentComputeAllowed || (source.gameAllocation && state->computeBufferStateGeneration != generation))
 		return {};
 	auto desc = source.resource->GetDesc();
-	std::vector<D3D12_RESOURCE_BARRIER> barriers;
-	if (!SourceBarriers(device, source, desc, state->capturedTextureStates, barriers))
+	const bool resolve = operation == DX12GraphicsTextureSource::Operation::ResolveMsaa;
+	if (resolve && !SupportsColorResolve(device, desc, source.desc.Format))
 		return {};
+	std::vector<D3D12_RESOURCE_BARRIER> barriers;
+	if (!SourceBarriers(device, source, desc, state->capturedTextureStates,
+		resolve ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE, barriers))
+		return {};
+	if (resolve) {
+		desc.SampleDesc = {1, 0};
+		desc.Format = source.desc.Format;
+	}
 	desc.Alignment = 0;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 	desc.Flags = desc.SampleDesc.Count == 1 ? D3D12_RESOURCE_FLAG_NONE :
@@ -101,7 +133,10 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 	props.CreationNodeMask = props.VisibleNodeMask = 1;
 	Microsoft::WRL::ComPtr<ID3D12Resource> texture;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
-	if (FAILED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, DX12ModTextureReadState,
+	// An owned MSAA snapshot can be resolved and sampled by independent readers without changing its state.
+	const bool colorMsaa = desc.SampleDesc.Count > 1 && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+	const auto readState = colorMsaa ? DX12ModTextureReadState | D3D12_RESOURCE_STATE_RESOLVE_SOURCE : DX12ModTextureReadState;
+	if (FAILED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, readState,
 		nullptr, IID_PPV_ARGS(&texture))) || !DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
 		return {};
 	const auto view = FullTextureView(desc, source.desc);
@@ -112,10 +147,15 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 	DX12RetainRecordedPipelineObject(list, state, source.resource.Get());
 	DX12RetainRecordedPipelineObject(list, state, texture.Get());
 	barriers.push_back(Transition(texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-		DX12ModTextureReadState, D3D12_RESOURCE_STATE_COPY_DEST));
+		readState, resolve ? D3D12_RESOURCE_STATE_RESOLVE_DEST : D3D12_RESOURCE_STATE_COPY_DEST));
 	DX12InternalReplayScope replay;
 	list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-	list->CopyResource(texture.Get(), source.resource.Get());
+	if (resolve) {
+		for (UINT slice = 0; slice < desc.DepthOrArraySize; ++slice)
+			list->ResolveSubresource(texture.Get(), slice, source.resource.Get(), slice, desc.Format);
+	} else {
+		list->CopyResource(texture.Get(), source.resource.Get());
+	}
 	for (auto &barrier : barriers)
 		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 	list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
