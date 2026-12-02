@@ -301,13 +301,27 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
     bc1 = [32, 4, int.from_bytes(b"DXT1", "little"), 0, 0, 0, 0, 0]
     cube_header = [124, 0xa1007, 4, 4, 8, 0, 2] + [0] * 11 + bc1 + [0x401008, 0xfe00, 0, 0, 0]
     (work / "named-cube.dds").write_bytes(b"DDS " + struct.pack("<31I", *cube_header) + cube)
+    # Each R8 array slice has 5, 2 and 1 texels. The GPU upload aligns each subresource separately.
+    dx10 = [32, 4, int.from_bytes(b"DX10", "little"), 0, 0, 0, 0, 0]
+    palette_header = [124, 0x2100f, 1, 5, 5, 0, 3] + [0] * 11 + dx10 + [0x401008, 0, 0, 0, 0]
+    palette_header = b"DDS " + struct.pack("<34I", *palette_header, 61, 2, 0)
+    array_header = palette_header + struct.pack("<2I", 2, 0)
+    palette = bytes(range(16))
+    new_palette = bytes(range(40, 56))
+    palette_file = work / "named-palette.dds"
+    palette_file.write_bytes(array_header + palette)
+    (work / "single-palette.dds").write_bytes(palette_header + struct.pack("<2I", 1, 0) + palette[:8])
+    (work / "short-palette.dds").write_bytes(array_header + palette[:-1])
     rules = (shader + "if thread_group_count_y == 1\nResourceCursor=ref ResourceImage\nResourceAlias=ref ResourceCursor\n"
-             "ResourceCursor=ref ResourceCube\ncs-t1=ResourceAlias\nendif\n"
+             "ResourceCursor=ref ResourceCube\nResourcePaletteAlias=ref ResourcePalette\ncs-t1=ResourceAlias\nendif\n"
+             "dump=dds ResourcePaletteAlias\ndump=ResourceShortPalette\n"
              "dump=DdS ResourceAlias\npost dump=ResourceImage\ndump=ResourceMissing\n" + graphics_shader +
-             "dump=ResourceImage\ndump=ResourceCursor\nif frame_analysis\nResourceCopy=copy ResourceImage\ndump=ResourceCopy\n"
+             "dump=ResourceImage\ndump=ResourceCursor\ndump=ResourcePaletteSingle\nif frame_analysis\nResourceCopy=copy ResourceImage\ndump=ResourceCopy\n"
              "ResourceNative=ref ps-t3\ndump=ResourceNative\nendif\n"
              "[ResourceImage]\nfilename=named-mips.dds\ncolor_space=sRGB\n[ResourceAlias]\n[ResourceCursor]\n[ResourceCopy]\n[ResourceNative]\n"
-             "[ResourceCube]\nfilename=named-cube.dds\n[ResourceMissing]\nfilename=missing-dump.dds\n")
+             "[ResourceCube]\nfilename=named-cube.dds\n[ResourceMissing]\nfilename=missing-dump.dds\n"
+             "[ResourcePalette]\nfilename=named-palette.dds\n[ResourcePaletteAlias]\n[ResourceShortPalette]\nfilename=short-palette.dds\n"
+             "[ResourcePaletteSingle]\nfilename=single-palette.dds\n")
     original = struct.pack("<12f", -0.6, -0.6, 0, 1, 0, 0.6, 0, 1, 0.6, -0.6, 0, 1)
 
     def gpu_sample(expected):
@@ -322,6 +336,7 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
     def replace_resident_file():
         gpu_sample(bytes(48))
         source.write_bytes(header + light)
+        palette_file.write_bytes(array_header + new_palette)
 
     (work / "captured-graphics-texture").touch()
     (work / "capture-copied-texture").touch()
@@ -333,16 +348,29 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
         files = sorted(root.glob("cmd-*"))
         names = {p.name.lower().split("-", 2)[2] for p in files}
         require(names == {"[shaderoverrideanalysiscompute]-resourcealias.dds",
+                          "[shaderoverrideanalysiscompute]-resourcepalettealias.dds",
                           "[shaderoverrideanalysiscompute]-resourceimage.dds",
                           "[shaderoverrideanalysisgraphics]-resourcecursor.dds",
+                          "[shaderoverrideanalysisgraphics]-resourcepalettesingle.dds",
                           "[shaderoverrideanalysisgraphics]-resourceimage.dds"}, names)
         skipped = {row["target"].lower(): row["reason"] for row in read_manifest(root)
                    if row.get("func") == "CommandDumpSkipped"}
         require(skipped == {"[shaderoverrideanalysisgraphics]-resourcecopy": "no_immutable_texture_upload",
                             "[shaderoverrideanalysisgraphics]-resourcenative": "no_immutable_texture_upload" if mips else "partial_or_reinterpreted_view",
-                            "[shaderoverrideanalysiscompute]-resourcemissing": "no_immutable_upload"}, skipped)
+                            "[shaderoverrideanalysiscompute]-resourcemissing": "no_immutable_upload",
+                            "[shaderoverrideanalysiscompute]-resourceshortpalette": "no_immutable_upload"}, skipped)
         for path in files:
             data = path.read_bytes()
+            if path.name.lower().endswith(("-resourcepalettealias.dds", "-resourcepalettesingle.dds")):
+                array = path.name.lower().endswith("-resourcepalettealias.dds")
+                expected = palette if array else palette[:8]
+                if not mips:
+                    expected = new_palette[:5] if array else palette[:5]
+                require(data[:4] == b"DDS " and data[84:88] == b"DX10" and struct.unpack_from("<II", data, 12) == (1, 5)
+                        and struct.unpack_from("<I", data, 28)[0] == (3 if mips else 1)
+                        and struct.unpack_from("<5I", data, 128) == (61, 2, 0, 2 if array and mips else 1, 0)
+                        and data[148:] == expected, (path.name, data.hex()))
+                continue
             if path.name.lower().endswith("-resourcecursor.dds"):
                 require(data[:4] == b"DDS " and data[84:88] == b"DXT1" and struct.unpack_from("<II", data, 12) == (4, 4)
                         and struct.unpack_from("<I", data, 28)[0] == 1 + mips
@@ -663,7 +691,7 @@ def run_analysis_options(client, target, work):
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     count = sum(1 for path in work.glob("FrameAnalysis-*") if path.is_dir())
-    print(f"PASS {count} WARP captures, named texture dumps, exact IA bytes and typed text, per-draw format aliases and depth states")
+    print(f"PASS {count} WARP captures, named 1D/2D DDS dumps, exact IA bytes and typed text, per-draw format aliases and depth states")
     check_present_only_ia(client, pid, work, cfg, base)
     check_empty_capture_presents(client, pid, work)
 

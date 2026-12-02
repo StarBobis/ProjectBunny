@@ -225,7 +225,7 @@ bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 num
 		return false;
 	bool skipped = false;
 	const bool written = PublishNewDumpFile(name, L"wbx", [&](FILE *file) {
-		return DX12ResourceDumpDdsUtils::WriteTexture2DFile(file, task, mapped);
+		return DX12ResourceDumpDdsUtils::WriteTextureFile(file, task, mapped);
 	}, skipped);
 	texture.fileUpload->Unmap(0, &noWrite);
 	return written && !skipped;

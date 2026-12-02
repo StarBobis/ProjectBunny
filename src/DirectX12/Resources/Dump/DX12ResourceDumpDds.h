@@ -412,17 +412,18 @@ public:
 
 	// Use the same DDS encoder as DX11 frame analysis. D3D12 footprints
 	// supply the mapped offsets and GPU pitches, while DDS stores packed rows.
-	static bool WriteAllSurfaces(FILE *file, const DumpTask &task, const void *mappedData, DXGI_FORMAT format)
+	static bool WriteSelectedSurfaces(FILE *file, const DumpTask &task, const void *mappedData, DXGI_FORMAT format)
 	{
 		using Naming = DX12ResourceDumpDedupedNamingUtils;
 		DirectX::TexMetadata metadata{};
 		metadata.width = static_cast<size_t>(task.desc.Width);
 		metadata.height = task.desc.Height;
 		metadata.depth = 1;
-		metadata.mipLevels = task.desc.MipLevels;
-		metadata.arraySize = task.desc.DepthOrArraySize;
+		metadata.mipLevels = task.dumpMipmaps ? task.desc.MipLevels : 1;
+		metadata.arraySize = task.dumpMipmaps ? task.desc.DepthOrArraySize : 1;
 		metadata.format = format;
-		metadata.dimension = DirectX::TEX_DIMENSION_TEXTURE2D;
+		const bool oneDimensional = task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+		metadata.dimension = oneDimensional ? DirectX::TEX_DIMENSION_TEXTURE1D : DirectX::TEX_DIMENSION_TEXTURE2D;
 		if (Naming::IsCube(task))
 			metadata.miscFlags = DirectX::TEX_MISC_TEXTURECUBE;
 		const size_t count = metadata.arraySize * metadata.mipLevels;
@@ -433,7 +434,9 @@ public:
 
 		uint8_t header[sizeof(DDS_MAGIC) + sizeof(DX12ResourceDumpDdsHeader) + sizeof(DX12ResourceDumpDdsHeaderDxt10)];
 		size_t headerSize = 0;
-		if (FAILED(DirectX::EncodeDDSHeader(metadata, DirectX::DDS_FLAGS_NONE, header, sizeof(header), headerSize)) ||
+		// A single 1D slice also needs the DX10 header to preserve its dimension.
+		const auto flags = oneDimensional ? DirectX::DDS_FLAGS_FORCE_DX10_EXT : DirectX::DDS_FLAGS_NONE;
+		if (FAILED(DirectX::EncodeDDSHeader(metadata, flags, header, sizeof(header), headerSize)) ||
 				fwrite(header, 1, headerSize, file) != headerSize)
 			return false;
 		for (size_t index = 0; index < count; ++index) {
@@ -524,7 +527,7 @@ public:
 		return true;
 	}
 
-	static bool WriteTexture2DFile(FILE *file, const DumpTask &task, const void *mappedData)
+	static bool WriteTextureFile(FILE *file, const DumpTask &task, const void *mappedData)
 	{
 		if (!file || !mappedData || !task.isTexture)
 			return false;
@@ -533,8 +536,8 @@ public:
 
 		using Naming = DX12ResourceDumpDedupedNamingUtils;
 		const DXGI_FORMAT format = Naming::TextureFormatForTask(task);
-		if (task.dumpMipmaps && Naming::HasMultipleSurfaces(task))
-			return WriteAllSurfaces(file, task, mappedData, format);
+		if (task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D || (task.dumpMipmaps && Naming::HasMultipleSurfaces(task)))
+			return WriteSelectedSurfaces(file, task, mappedData, format);
 		DX12ResourceDumpDdsHeader header;
 		DX12ResourceDumpDdsHeaderDxt10 dx10Header;
 		bool hasDx10Header = false;
