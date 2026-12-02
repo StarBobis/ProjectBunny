@@ -90,9 +90,9 @@ public:
 		OutputKeys;
 
 	static void BeginCapture(UINT64 present);
-	static bool WaitForSubmittedFrameWork();
-	static void EndCapture();
-	static void Clear();
+	static bool WaitForSubmittedFrameWork(UINT64 expectedLedger, UINT64 frameSession);
+	static void EndCapture(UINT64 expectedLedger = 0, UINT64 frameSession = 0);
+	static void Clear(UINT64 expectedLedger = 0);
 	static bool IsActive();
 	static UINT64 CurrentCaptureSessionId();
 	static UINT64 LastCaptureSessionId();

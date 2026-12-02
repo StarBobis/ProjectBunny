@@ -140,13 +140,17 @@ public:
 			"\"present\":%ld,\"mcp_qpc\":%lld", present, now.QuadPart);
 	}
 
-	static bool EndFrameAnalysisAtPresent()
+	static UINT64 EndFrameAnalysisAtPresent()
 	{
-		if (!DX12FrameAnalysis::IsCapturing())
-			return false;
-		// Draw bindings only reach the ledger after the asynchronous submit marker.
+		const UINT64 frame = DX12FrameAnalysisState::CapturingSession();
+		if (!frame)
+			return 0;
+		const UINT64 ledger = DX12CaptureLedger::CurrentCaptureSessionId();
+		// Another Present can cancel and arm a new capture while these bindings drain.
+		if (!ledger || !DX12FrameAnalysisState::IsCurrent(frame))
+			return 0;
 		DX12BindingTracker::DrainPendingEvents("FrameCapturePresent");
-		return !DX12CaptureLedger::WaitForSubmittedFrameWork() && DX12FrameAnalysis::EndCapture();
+		return DX12CaptureLedger::WaitForSubmittedFrameWork(ledger, frame) ? 0 : DX12FrameAnalysis::EndCapture(frame);
 	}
 
 	static void BeginShaderDumpCapture()
@@ -165,20 +169,23 @@ public:
 		DX12CaptureLedger::Clear();
 	}
 
-	static void CompleteCaptureOrBeginNext(IDXGISwapChain *swapChain, bool dumpFrame, bool dumpShaders)
+	static void CompleteCaptureOrBeginNext(IDXGISwapChain *swapChain, UINT64 dumpFrame, bool dumpShaders)
 	{
 		if (dumpFrame) {
+			const UINT64 ledger = DX12CaptureLedger::LastCaptureSessionId();
+			if (!DX12FrameAnalysisState::IsCurrent(dumpFrame))
+				return;
 			LARGE_INTEGER now{};
 			QueryPerformanceCounter(&now);
-			DX12FrameAnalysis::LogJsonFunc("FrameCaptureEnd",
+			DX12FrameAnalysis::LogCaptureFunc(dumpFrame, "FrameCaptureEnd",
 				"\"present\":%ld,\"mcp_qpc\":%lld", DX12RuntimeState::GetPresentCount(), now.QuadPart);
 			DX12BindingTracker::DrainPendingEvents("FrameCaptureEnd");
-			DX12CaptureLedger::EndCapture();
-			DX12DumpFrameAnalysis();
+			DX12CaptureLedger::EndCapture(ledger, dumpFrame);
+			DX12DumpFrameAnalysis(dumpFrame);
 			if (dumpShaders)
 				DX12DumpCapturedFrameShaders();
-			DX12CaptureLedger::Clear();
-			DX12FrameAnalysis::End();
+			DX12CaptureLedger::Clear(ledger);
+			DX12FrameAnalysis::End(dumpFrame);
 		} else if (dumpShaders) {
 			FinishShaderDumpCapture();
 		} else if (DX12FrameAnalysis::IsCaptureRequested()) {

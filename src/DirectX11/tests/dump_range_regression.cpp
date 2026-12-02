@@ -101,6 +101,34 @@ void dumped_bytes(const std::filesystem::path& folder, const std::wstring& targe
     require_batch(found == 1, "dump: exactly one actual file has the expected raw range label");
 }
 
+void check_gpu_dump_timing(DumpFixture& fixture, Registry& registry)
+{
+    auto& device = fixture.device;
+    auto source = buffer(device, 64, D3D11_BIND_UNORDERED_ACCESS);
+    D3D11_UNORDERED_ACCESS_VIEW_DESC desc{};
+    desc.Format = DXGI_FORMAT_R32_UINT;
+    desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    desc.Buffer.NumElements = 16;
+    ComPtr<ID3D11UnorderedAccessView> view;
+    require_batch(SUCCEEDED(device.native->CreateUnorderedAccessView(source.Get(), &desc, &view)),
+        "dump: create typed UAV for successive GPU writes");
+    // The labels distinguish the two dumps. Both names retain the same physical buffer.
+    registry.resource(L"resourcefirstwrite", device, source.Get(), desc.Format, 4, 64);
+    registry.resource(L"resourcesecondwrite", device, source.Get(), desc.Format, 4, 64);
+    CommandList first, second;
+    require_batch(parse_dump(first, L"buf resourcefirstwrite") && parse_dump(second, L"buf resourcesecondwrite"),
+        "dump: parse both commands for the writable allocation");
+    const auto clear = [&](UINT word) {
+        const UINT values[4]{word, word, word, word};
+        device.context->ClearUnorderedAccessViewUint(view.Get(), values);
+    };
+    clear(0x11111111); execute(first, device);
+    clear(0x22222222); execute(second, device);
+    clear(0x33333333);
+    dumped_bytes(fixture.output.path, L"resourcefirstwrite", std::vector<unsigned char>(64, 0x11));
+    dumped_bytes(fixture.output.path, L"resourcesecondwrite", std::vector<unsigned char>(64, 0x22));
+}
+
 void exercise_dump(DumpFixture& fixture)
 {
     std::wstring legacy_formats = L"dump_rt_dds dump_depth_dds dump_tex_dds";
@@ -108,6 +136,7 @@ void exercise_dump(DumpFixture& fixture)
     require_batch(static_cast<unsigned>(options.analyse_options) == 0x307,
         "analyse_options: legacy DDS selectors include binary and all three requested bindings");
     auto& device = fixture.device; Registry registry;
+    check_gpu_dump_timing(fixture, registry);
     auto a = buffer(device, 64, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE);
     auto b = buffer(device, 64, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE);
     registry.resource(L"resourcedescription", device, b.Get(), DXGI_FORMAT_R32_UINT, 4, 64);

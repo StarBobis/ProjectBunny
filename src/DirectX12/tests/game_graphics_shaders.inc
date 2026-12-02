@@ -533,10 +533,94 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	recordColors(namespaced, streamColors.Get());
 	Require(submit(namespaced) == std::array<UINT,width>{green, green | 255, blue | 255, green | 255,
 		green, green, black, black, green}, "optional vertex references use local, global and absolute resource names");
+	std::ofstream(dir / "abort-blue.hlsl") << "float4 main():SV_Target{return float4(0,0,1,1);}";
+	const auto loadAbort = [&](unsigned quota) {
+		const auto hash = DX12ModHashShaderBytecode(desc.VS.pShaderBytecode, desc.VS.BytecodeLength);
+		LoadPresentFixture(ini, migoto::tests::GraphicsAbortIni(hash, quota), DX12ModLoadReason::UserReload);
+	};
+	const auto &counters = migoto::tests::graphicsAbortCounters;
+	const auto recordAbort = [&](List &game) {
+		auto *list = game.list.Get();
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		begin(list, pipeline.Get());
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		const D3D12_VIEWPORT viewport{0,0,width,1,0,1};
+		list->RSSetViewports(1, &viewport);
+		std::array<unsigned, 7> effects{};
+		for (LONG x = 0; x < static_cast<LONG>(width); ++x) {
+			const D3D12_RECT clip{x,0,x+1,1};
+			list->RSSetScissorRects(1, &clip);
+			const UINT args[]{UINT(x >= 3 && x < 7), 1};
+			list->SetGraphicsRoot32BitConstants(0, 2, args, 0);
+			if (x >= 7) {
+				native->DrawInstanced(3, 1, 0, 0);
+				continue;
+			}
+			Vm::SetGlobal(L"$x", x);
+			for (const auto *name : counters)
+				Vm::SetGlobal(name, 0);
+			list->DrawInstanced(3, 1, 0, 0);
+			for (unsigned i = 0; i < counters.size(); ++i) {
+				const auto count = vm.Evaluate(counters[i]);
+				if (count == 1)
+					effects[x] |= 1u << i;
+				else if (count != 0)
+					effects[x] |= 0x100; // A linked group ran more than once.
+			}
+		}
+		finish(game);
+		std::printf("Game shader dynamic abort effects:");
+		for (unsigned effect : effects)
+			std::printf(" %03x", effect);
+		std::printf("\n");
+		return effects;
+	};
+	const auto &expectedEffects = migoto::tests::graphicsAbortEffects;
+	const std::array<UINT,width> quotaOne{green,red,red,red,blue,red,red,green,green};
+	const std::array<UINT,width> quotaTwo{green,red,red,red,blue,blue,red,green,green};
+	loadAbort(1);
+	List oldAbort(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto oldEffects = recordAbort(oldAbort);
+	Require(submit(oldAbort) == quotaOne && oldEffects == expectedEffects,
+		"nested abort keeps submitted pre-draws, skip, independent stages and the first reachable shader allowance");
+	loadAbort(2);
+	Require(submit(oldAbort) == quotaOne, "recorded dynamic draw decisions survive reload");
+	List newAbort(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto newEffects = recordAbort(newAbort);
+	Require(submit(newAbort) == quotaTwo && newEffects == expectedEffects,
+		"reloaded shader allowance admits the first two reachable calls without changing phase boundaries");
+	LoadPresentFixture(ini,
+		"global $x=0\n[ShaderRegexOrdered]\nshader_model=vs_5_0\nhandling=skip\n"
+		"if $x == 0\ndraw=3,0\nrun=CustomShaderRed\npre handling=abort\nendif\n"
+		"if $x == 1\nrun=CustomShaderRed\ndraw=3,0\npre handling=abort\nendif\n"
+		"if $x == 2\npost draw=3,0\npost run=CustomShaderRed\npost handling=abort\nendif\n"
+		"if $x == 3\npost run=CustomShaderRed\npost draw=3,0\npost handling=abort\nendif\n"
+		"[ShaderRegexTail]\nshader_model=vs_5_0\nif $x == 4\npost run=CustomShaderSilent\nendif\n"
+		"if $x >= 2\npost run=CustomShaderBlue\nendif\n"
+		"[CustomShaderRed]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\ndraw=3,0\n"
+		"[CustomShaderSilent]\nvs=custom-vs.hlsl\nps=pre.hlsl\npost handling=abort\n"
+		"[CustomShaderBlue]\nvs=custom-vs.hlsl\nps=abort-blue.hlsl\ncull=none\ndraw=3,0\n",
+		DX12ModLoadReason::UserReload);
+	List mixed(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	begin(mixed.list.Get(), pipeline.Get());
+	mixed.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	const UINT visibleGreen[]{0,1};
+	mixed.list->SetGraphicsRoot32BitConstants(0, 2, visibleGreen, 0);
+	const D3D12_VIEWPORT mixedViewport{0,0,width,1,0,1};
+	mixed.list->RSSetViewports(1, &mixedViewport);
+	for (LONG x = 0; x < 6; ++x) {
+		const D3D12_RECT clip{x,0,x+1,1};
+		mixed.list->RSSetScissorRects(1, &clip);
+		Vm::SetGlobal(L"$x", x);
+		mixed.list->DrawInstanced(3, 1, 0, 0);
+	}
+	finish(mixed);
+	Require(submit(mixed) == std::array<UINT,width>{red,green,red,green,0,blue},
+		"standalone matching regexes preserve ordinary and custom draw order on both sides of the native draw");
 	LoadPresentFixture(ini, "");
 	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
 		L"strip.hlsl", L"coverage.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",
-		L"pixel-colors.hlsl", L"vertex-colors.buf", L"optional-names.ini", L"optional-spaces.ini", L"empty-colors.buf"})
+		L"pixel-colors.hlsl", L"vertex-colors.buf", L"optional-names.ini", L"optional-spaces.ini", L"empty-colors.buf", L"abort-blue.hlsl"})
 		std::filesystem::remove(dir / name);
 	std::filesystem::remove(dir);
 }

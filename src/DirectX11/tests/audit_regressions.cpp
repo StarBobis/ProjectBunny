@@ -11,6 +11,7 @@
 #include "tests/IniKeyConditionCases.h"
 #include "tests/IniKeyAbortCases.h"
 #include "tests/IniConstantsAbortCases.h"
+#include "tests/IniGraphicsAbortCases.h"
 #include "tests/IniPresentPhaseCases.h"
 #include "tests/ShaderRegexPatternCases.h"
 #include "HLSLDecompiler/DecompileHLSL.h"
@@ -61,6 +62,8 @@ void test_dx11_ini_enumeration_regression();
 void test_dx11_ini_invalid_utf8_regression();
 void test_dx11_stencil_diagnostic_regression();
 void test_dx11_custom_shader_sample_mask();
+void test_dx11_dump_range_regression();
+void test_dx11_pool_lifecycle_regression();
 void test_dx11_view_reference_null_diagnostic_regression();
 void test_dx11_zbuffer_view_ownership_regression();
 void test_dx11_hunting_shader_selection_regression();
@@ -557,6 +560,56 @@ void test_f176()
 }
 
 #include "ini_parameter_audit.inl"
+
+void test_graphics_abort()
+{
+    using namespace migoto::tests;
+    IniParameterStateScope state;
+    AuditConfigScope config;
+    BatchDevice device;
+    IniParameterDeviceResources resources(device);
+    const auto shaders = config.config.parent_path() / ("abort-shaders-" + std::to_string(GetCurrentProcessId()));
+    require_batch(std::filesystem::create_directory(shaders), "graphics abort: exclusive shader directory");
+    std::ofstream(shaders / "custom-vs.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position{return float4(i,0,0,1);}";
+    std::ofstream(shaders / "pre.hlsl") << "float4 main():SV_Target{return float4(1,0,0,1);}";
+    std::ofstream(shaders / "abort-blue.hlsl") << "float4 main():SV_Target{return float4(0,0,1,1);}";
+    constexpr uint64_t vsHash = 0x374470c100000001ULL, psHash = 0x374470c100000002ULL;
+    config.load(GraphicsAbortIni(vsHash, 1, shaders.filename().string() + "/").c_str(), 0, true);
+    device.wrapper->InitIniParams();
+    std::string vsModel = "vs_5_0", psModel = "ps_5_0";
+    bool needsDisassembly = false;
+    link_shader_regex_groups_without_patterns(L"vs", &vsModel, vsHash, &needsDisassembly);
+    link_shader_regex_groups_without_patterns(L"ps", &psModel, psHash, &needsDisassembly);
+    require_batch(!needsDisassembly, "graphics abort: shader model groups link directly");
+    auto& vertex = G->mShaderOverrideMap.at(vsHash);
+    auto& pixel = G->mShaderOverrideMap.at(psHash);
+    auto& quota = customShaders.at(L"customshaderquota");
+    for (unsigned x = 0; x < graphicsAbortEffects.size(); ++x) {
+        command_list_globals.at(L"$x").fval = static_cast<float>(x);
+        for (const auto* name : graphicsAbortCounters)
+            command_list_globals.at(name).fval = 0;
+        DrawCallInfo call;
+        RunCommandList(device.device, device.wrapper.get(), &vertex.command_list, &call, false);
+        RunCommandList(device.device, device.wrapper.get(), &pixel.command_list, &call, false);
+        require_batch(call.skip == (x == 1 || x == 2), "graphics abort: skip persists across stage roots");
+        RunCommandList(device.device, device.wrapper.get(), &vertex.post_command_list, &call, true);
+        RunCommandList(device.device, device.wrapper.get(), &pixel.post_command_list, &call, true);
+        unsigned mask = 0;
+        for (size_t i = 0; i < graphicsAbortCounters.size(); ++i) {
+            const float count = command_list_globals.at(graphicsAbortCounters[i]).fval;
+            require_batch(count == 0 || count == 1, "graphics abort: a single invocation per linked stage");
+            if (count == 1)
+                mask |= 1u << i;
+        }
+        if (mask != graphicsAbortEffects[x])
+            std::fprintf(stderr, "graphics abort: x=%u mask=%02x expected=%02x\n", x, mask, graphicsAbortEffects[x]);
+        require_batch(mask == graphicsAbortEffects[x], "graphics abort: custom shader, parent and linked regex phases");
+        require_batch(quota.executions_this_frame == (x < 4 ? 0 : x - 3),
+            "graphics abort: only reachable custom shaders attempt to consume their frame allowance");
+    }
+    config.load("", 0, true);
+    std::filesystem::remove_all(shaders);
+}
 
 void test_present_phases()
 {
@@ -3346,6 +3399,7 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"F-197", test_dx11_f197_override_lifetime_regression},
     {"F-193", test_f193},
     {"Constants-abort", test_constants_abort},
+    {"Graphics-abort", test_graphics_abort},
     {"Present-phases", test_present_phases},
     {"F-195", test_f195},
     {"F-195-EXCLUDE", test_f195_exclude_lost_window},
@@ -3395,6 +3449,9 @@ void with_dx11_audit_hunting_configuration(void (*scenario)())
 
 bool test_dx11_audit_item(const char* id)
 {
+    // These also run in the default suite and can be isolated for cross-API comparisons.
+    if (!std::strcmp(id, "Command-dump")) { test_dx11_dump_range_regression(); return true; }
+    if (!std::strcmp(id, "Pool-lifecycle")) { test_dx11_pool_lifecycle_regression(); return true; }
     // F-168 S1 is a probabilistic stress (pre-fix it may deliberately crash);
     // keep it out of --full and require an explicit --audit-item F-168-S1.
     if (!std::strcmp(id, "F-168-S1")) { test_dx11_f168_s1_seen_rts_stress(); return true; }

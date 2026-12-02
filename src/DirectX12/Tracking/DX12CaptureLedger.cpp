@@ -63,10 +63,14 @@ void DX12CaptureLedger::BeginCapture(UINT64 present)
 		static_cast<unsigned long long>(captureSessionId));
 }
 
-bool DX12CaptureLedger::WaitForSubmittedFrameWork()
+bool DX12CaptureLedger::WaitForSubmittedFrameWork(UINT64 expectedLedger, UINT64 frameSession)
 {
 	AcquireSRWLockExclusive(&Lock);
-	if (!emptyPresentsRemaining || !ActiveSessionId.load(std::memory_order_relaxed) ||
+	if (!expectedLedger || ActiveSessionId.load(std::memory_order_relaxed) != expectedLedger) {
+		ReleaseSRWLockExclusive(&Lock);
+		return true;
+	}
+	if (!emptyPresentsRemaining ||
 		std::any_of(Events.begin(), Events.end(), [](const BindingEvent &event) {
 			return event.kind == "draw" || event.kind == "draw_indexed" || event.kind == "dispatch";
 		})) {
@@ -76,13 +80,17 @@ bool DX12CaptureLedger::WaitForSubmittedFrameWork()
 	const bool wait = --emptyPresentsRemaining != 0;
 	ReleaseSRWLockExclusive(&Lock);
 	if (!wait)
-		DX12FrameAnalysis::LogJsonFunc("FrameCaptureNoSubmittedWork", "\"empty_presents\":%u", migoto::MaxEmptyAnalysisPresents);
+		DX12FrameAnalysis::LogCaptureFunc(frameSession, "FrameCaptureNoSubmittedWork", "\"empty_presents\":%u", migoto::MaxEmptyAnalysisPresents);
 	return wait;
 }
 
-void DX12CaptureLedger::EndCapture()
+void DX12CaptureLedger::EndCapture(UINT64 expectedLedger, UINT64 frameSession)
 {
 	AcquireSRWLockExclusive(&Lock);
+	if (expectedLedger && expectedLedger != CaptureSessionId.load(std::memory_order_relaxed)) {
+		ReleaseSRWLockExclusive(&Lock);
+		return;
+	}
 	DX12AnalysisOptions::EndCapture();
 	ActiveSessionId.store(0, std::memory_order_release);
 	const size_t events = Events.size();
@@ -94,7 +102,7 @@ void DX12CaptureLedger::EndCapture()
 		CaptureSessionId.load(std::memory_order_relaxed);
 	ReleaseSRWLockExclusive(&Lock);
 
-	DX12FrameAnalysis::LogJsonFunc("CaptureLedgerEnd",
+	DX12FrameAnalysis::LogCaptureFunc(frameSession, "CaptureLedgerEnd",
 		"\"epoch\":%llu,\"captureSessionId\":%llu,\"events\":%zu,\"outputs\":%zu,\"dropped_events\":%llu,\"dropped_outputs\":%llu",
 		static_cast<unsigned long long>(epoch), events, outputs,
 		static_cast<unsigned long long>(captureSessionId),
@@ -102,9 +110,13 @@ void DX12CaptureLedger::EndCapture()
 		static_cast<unsigned long long>(droppedOutputs));
 }
 
-void DX12CaptureLedger::Clear()
+void DX12CaptureLedger::Clear(UINT64 expectedLedger)
 {
 	AcquireSRWLockExclusive(&Lock);
+	if (expectedLedger && expectedLedger != CaptureSessionId.load(std::memory_order_relaxed)) {
+		ReleaseSRWLockExclusive(&Lock);
+		return;
+	}
 	DX12AnalysisOptions::Reset(0);
 	DX12CaptureLedger::ReleaseEventsLocked();
 	Events.clear();

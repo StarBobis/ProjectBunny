@@ -2047,13 +2047,19 @@ public:
 			mChanged = true;
 	}
 
+	std::optional<std::wstring> ResolveTexturePoolOperand(const Bunny::TexturePoolOperand &operand,
+		const std::wstring &iniNamespace, MigotoCommandVmUtils::State &vm);
+	void ApplyTexturePoolReference(const Bunny::CommandListAction &action, const Bunny::CommandFrameLimits *limits,
+		MigotoCommandVmUtils::State &vm);
+
 	void ApplyResourceAssignment(const Bunny::CommandListAction &action)
 	{
 		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
-		ApplyResourceAssignment(action, snapshot ? snapshot->frameLimits.get() : nullptr);
+		ApplyResourceAssignment(action, snapshot ? snapshot->frameLimits.get() : nullptr, mVm);
 	}
 
-	void ApplyResourceAssignment(const Bunny::CommandListAction &action, const Bunny::CommandFrameLimits *limits)
+	void ApplyResourceAssignment(const Bunny::CommandListAction &action, const Bunny::CommandFrameLimits *limits,
+		MigotoCommandVmUtils::State &vm)
 	{
 		if (action.kind != Bunny::CommandListActionKind::ResourceAssignment || action.value.empty())
 			return;
@@ -2062,11 +2068,15 @@ public:
 		Bunny::ResourceCopyAdmission admission(limits, action.resource);
 		if (!mExecuteCommands)
 			return;
+		if (action.poolReference) {
+			ApplyTexturePoolReference(action, limits, vm);
+			return;
+		}
 		if (action.bufferRegion) {
 			if (!mDevice || !mCommandList)
 				return;
 			const auto &copy = *action.bufferRegion;
-			auto context = mVm.Context(action.iniNamespace);
+			auto context = vm.Context(action.iniNamespace);
 			context.requireDeclaredVariables = true;
 			using Parser = MigotoCommandVmUtils::ExpressionParser;
 			Parser start(copy.offset, context, Parser::Mode::Validated);
@@ -2186,7 +2196,8 @@ public:
 		DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S", action.value.c_str());
 	}
 
-	void PrepareGameShader(const Bunny::DX12CustomShaderElementSpec &spec);
+	bool PrepareGameShader(const Bunny::DX12CustomShaderElementSpec &spec);
+	void RunDynamicDrawPhase(const Bunny::DynamicShaderDrawMatch &match, bool post);
 	bool PrepareDeferredPresetDraw(const Bunny::PhasedCommandList &body, DX12ModIaReplacement::CustomElementRecord &record);
 
 	void RunCommandList(
@@ -2431,7 +2442,6 @@ public:
 		if (depth > 16)
 			return;
 
-		const bool executeActions = mReplacement && (mExecuteCommands || mExecuteDrawActions);
 		if (!mDescriptorTextureOverrideCachePrebuilt && (!plan || plan->hasDescriptorChecks)) {
 			CollectDescriptorCheckTargetsFromActions(actions);
 			if (!mDescriptorTargetScratch.empty())
@@ -2455,82 +2465,88 @@ public:
 			}
 			if (!mVm.Active())
 				continue;
-			switch (action.kind) {
-			case Bunny::CommandListActionKind::Run: {
-				if (!mExecuteCommands)
-					break;
-				const std::shared_ptr<const Bunny::CommandListConfig> config =
-					SnapshotCommandListConfig(action.commandList);
-				if (config)
-					RunLinkedDrawList(action, *config, depth + 1, includePost, thisMatch);
-				break;
-			}
-			case Bunny::CommandListActionKind::CheckTextureOverride: {
-				if (!mReplacement || !mExecuteCommands)
-					break;
-				RunCheckTextureOverrideTarget(action.target, depth, includePost);
-				break;
-			}
-			case Bunny::CommandListActionKind::HandlingSkip:
-				if (executeActions)
-					SetSkip();
-				break;
-			case Bunny::CommandListActionKind::SetIndexBuffer:
-				if (mReplacement)
-					AppendResourceViews(action.resource, std::vector<DX12CompiledVertexResourceBinding>());
-				break;
-			case Bunny::CommandListActionKind::SetVertexBuffer:
-				if (mReplacement)
-					AppendResourceViews(
-						L"", std::vector<DX12CompiledVertexResourceBinding>{
-							{ action.target.slot, action.resource }});
-				break;
-			case Bunny::CommandListActionKind::SetShaderResource:
-				ApplySetDescriptorResourceAction(action.target, action.resource, action.preserveSrvOnNull);
-				break;
-			case Bunny::CommandListActionKind::SetThisResource:
-				if (mReplacement)
-					ApplySetThisResourceAction(action.resource, thisMatch);
-				break;
-			case Bunny::CommandListActionKind::ResourceAssignment:
-				ApplyResourceAssignment(action);
-				break;
-			case Bunny::CommandListActionKind::SetConstantBuffer:
-				ApplySetDescriptorResourceAction(action.target, action.resource);
-				break;
-			case Bunny::CommandListActionKind::SetUnorderedAccessView:
-				ApplySetDescriptorResourceAction(action.target, action.resource);
-				break;
-			case Bunny::CommandListActionKind::Draw:
-			case Bunny::CommandListActionKind::DrawIndexed:
-			case Bunny::CommandListActionKind::DrawAuto:
-			case Bunny::CommandListActionKind::DrawIndexedAuto:
-			case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
-			case Bunny::CommandListActionKind::DrawFromCaller:
-			case Bunny::CommandListActionKind::DrawIndexedFromCaller:
-				if (executeActions)
-					AppendDraw(action);
-				break;
-			case Bunny::CommandListActionKind::DrawInstancedIndirect:
-			case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
-				if (executeActions)
-					AppendIndirectDraw(action);
-				break;
-			case Bunny::CommandListActionKind::Dispatch:
-				if (executeActions)
-					AppendDispatch(action);
-				break;
-			case Bunny::CommandListActionKind::ControlFlow:
-			case Bunny::CommandListActionKind::VariableAssignment:
-			case Bunny::CommandListActionKind::PostVariableAssignment:
-			case Bunny::CommandListActionKind::LocalVariableAssignment:
-			case Bunny::CommandListActionKind::SetShader:
-			case Bunny::CommandListActionKind::SetShaderConstant:
-			case Bunny::CommandListActionKind::SetRenderState:
-				break;
-			}
+			ApplyDrawAction(action, depth, includePost, thisMatch);
 		}
 		DX12_PROF_ADD_ITEMS("Rm.DrawModSkippedInactiveActions", skippedActions);
+	}
+
+	void ApplyDrawAction(const Bunny::CommandListAction &action, int depth, bool includePost, const DX12TextureOverrideMatch *thisMatch)
+	{
+		const bool executeActions = mReplacement && (mExecuteCommands || mExecuteDrawActions);
+		switch (action.kind) {
+		case Bunny::CommandListActionKind::Run: {
+			if (!mExecuteCommands)
+				break;
+			const std::shared_ptr<const Bunny::CommandListConfig> config =
+				SnapshotCommandListConfig(action.commandList);
+			if (config)
+				RunLinkedDrawList(action, *config, depth + 1, includePost, thisMatch);
+			break;
+		}
+		case Bunny::CommandListActionKind::CheckTextureOverride: {
+			if (!mReplacement || !mExecuteCommands)
+				break;
+			RunCheckTextureOverrideTarget(action.target, depth, includePost);
+			break;
+		}
+		case Bunny::CommandListActionKind::HandlingSkip:
+			if (executeActions)
+				SetSkip();
+			break;
+		case Bunny::CommandListActionKind::SetIndexBuffer:
+			if (mReplacement)
+				AppendResourceViews(action.resource, std::vector<DX12CompiledVertexResourceBinding>());
+			break;
+		case Bunny::CommandListActionKind::SetVertexBuffer:
+			if (mReplacement)
+				AppendResourceViews(
+					L"", std::vector<DX12CompiledVertexResourceBinding>{
+						{ action.target.slot, action.resource }});
+			break;
+		case Bunny::CommandListActionKind::SetShaderResource:
+			ApplySetDescriptorResourceAction(action.target, action.resource, action.preserveSrvOnNull);
+			break;
+		case Bunny::CommandListActionKind::SetThisResource:
+			if (mReplacement)
+				ApplySetThisResourceAction(action.resource, thisMatch);
+			break;
+		case Bunny::CommandListActionKind::ResourceAssignment:
+			ApplyResourceAssignment(action);
+			break;
+		case Bunny::CommandListActionKind::SetConstantBuffer:
+			ApplySetDescriptorResourceAction(action.target, action.resource);
+			break;
+		case Bunny::CommandListActionKind::SetUnorderedAccessView:
+			ApplySetDescriptorResourceAction(action.target, action.resource);
+			break;
+		case Bunny::CommandListActionKind::Draw:
+		case Bunny::CommandListActionKind::DrawIndexed:
+		case Bunny::CommandListActionKind::DrawAuto:
+		case Bunny::CommandListActionKind::DrawIndexedAuto:
+		case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
+		case Bunny::CommandListActionKind::DrawFromCaller:
+		case Bunny::CommandListActionKind::DrawIndexedFromCaller:
+			if (executeActions)
+				AppendDraw(action);
+			break;
+		case Bunny::CommandListActionKind::DrawInstancedIndirect:
+		case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
+			if (executeActions)
+				AppendIndirectDraw(action);
+			break;
+		case Bunny::CommandListActionKind::Dispatch:
+			if (executeActions)
+				AppendDispatch(action);
+			break;
+		case Bunny::CommandListActionKind::ControlFlow:
+		case Bunny::CommandListActionKind::VariableAssignment:
+		case Bunny::CommandListActionKind::PostVariableAssignment:
+		case Bunny::CommandListActionKind::LocalVariableAssignment:
+		case Bunny::CommandListActionKind::SetShader:
+		case Bunny::CommandListActionKind::SetShaderConstant:
+		case Bunny::CommandListActionKind::SetRenderState:
+			break;
+		}
 	}
 
 	bool ApplyVmAction(const Bunny::CommandListAction &action, bool includePost)

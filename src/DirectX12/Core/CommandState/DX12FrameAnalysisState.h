@@ -4,6 +4,8 @@
 // Split out of Core/DX12CommandState.h; include that umbrella header from existing code.
 #include "../DX12Diagnostics.h"
 
+struct DX12CommandBufferReadback;
+
 class DX12FrameAnalysisState
 {
 public:
@@ -17,7 +19,10 @@ public:
 	inline static wchar_t path[MAX_PATH] = {};
 	inline static FILE *log = nullptr;
 	inline static unsigned long long lineNo = 0;
+	inline static UINT64 captureId = 0;
 	inline static UINT64 commandDumpNumber = 0;
+	inline static std::vector<std::shared_ptr<DX12CommandBufferReadback>> commandReadbacks;
+	inline static UINT64 commandReadbackBytes = 0;
 	inline static constexpr UINT CaptureFramesPerDump = 1;
 	static constexpr LONG FLAG_ACTIVE = 1 << 0;
 	static constexpr LONG FLAG_CAPTURE_REQUESTED = 1 << 1;
@@ -68,7 +73,10 @@ public:
 		CloseLogLocked();
 		wcsncpy_s(path, modulePath, _TRUNCATE);
 		lineNo = 0;
+		++captureId;
 		commandDumpNumber = 0;
+		commandReadbacks.clear();
+		commandReadbackBytes = 0;
 		active = true;
 		captureRequested = false;
 		capturing = false;
@@ -81,9 +89,14 @@ public:
 		return true;
 	}
 
-	static void End()
+	static void End(UINT64 session = 0)
 	{
 		AcquireSRWLockExclusive(&lock);
+		if (session && session != captureId) {
+			ReleaseSRWLockExclusive(&lock);
+			return;
+		}
+		commandReadbacks.clear();
 		active = false;
 		captureRequested = false;
 		capturing = false;
@@ -116,7 +129,7 @@ public:
 		ReleaseSRWLockExclusive(&lock);
 	}
 
-	static bool EndCapture()
+	static UINT64 EndCapture(UINT64 expected = 0)
 	{
 		// Fast gate: capture is inactive in the overwhelmingly common case, and
 		// the locked path below would otherwise be an unconditional exclusive
@@ -125,7 +138,7 @@ public:
 		if (!(GetFastFlags() & FLAG_ACTIVE))
 			return false;
 		AcquireSRWLockExclusive(&lock);
-		if (active && capturing) {
+		if (active && capturing && (!expected || expected == captureId)) {
 			if (captureFramesRemaining > 1) {
 				captureFramesRemaining--;
 				ReleaseSRWLockExclusive(&lock);
@@ -135,11 +148,30 @@ public:
 			dumpPending = true;
 			captureFramesRemaining = 0;
 			PublishFastStateLocked();
+			const UINT64 session = captureId;
 			ReleaseSRWLockExclusive(&lock);
-			return true;
+			return session;
 		}
 		ReleaseSRWLockExclusive(&lock);
 		return false;
+	}
+
+	static UINT64 CapturingSession()
+	{
+		if (!IsCapturing())
+			return 0;
+		AcquireSRWLockShared(&lock);
+		const UINT64 session = capturing ? captureId : 0;
+		ReleaseSRWLockShared(&lock);
+		return session;
+	}
+
+	static bool IsCurrent(UINT64 session)
+	{
+		AcquireSRWLockShared(&lock);
+		const bool current = active && session == captureId;
+		ReleaseSRWLockShared(&lock);
+		return current;
 	}
 
 	static bool IsActive()
@@ -169,25 +201,56 @@ public:
 
 	// Pin the directory and allocate the occurrence number together. A concurrent
 	// End or a new F8 session cannot redirect an in-flight command to another capture.
-	static bool ReserveCommandDump(wchar_t (&directory)[MAX_PATH], UINT64 &number)
+	static bool ReserveCommandDump(wchar_t (&directory)[MAX_PATH], UINT64 &number, UINT64 &session)
 	{
+		if (!IsCapturing())
+			return false;
 		AcquireSRWLockExclusive(&lock);
 		const bool ready = capturing && path[0];
 		if (ready) {
 			wcscpy_s(directory, path);
 			number = ++commandDumpNumber;
+			session = captureId;
 		}
 		ReleaseSRWLockExclusive(&lock);
 		return ready;
 	}
 
-	static bool GetPath(wchar_t *outPath, size_t pathCount)
+	static const char *RegisterCommandReadback(UINT64 session, UINT64 bytes, const std::shared_ptr<DX12CommandBufferReadback> &job)
+	{
+		const char *reason = nullptr;
+		AcquireSRWLockExclusive(&lock);
+		if (!capturing || session != captureId)
+			reason = "capture_ended";
+		else if (!bytes || bytes > (64ull << 20) || bytes > (256ull << 20) - commandReadbackBytes)
+			reason = "readback_budget";
+		else {
+			commandReadbacks.push_back(job);
+			commandReadbackBytes += bytes;
+		}
+		ReleaseSRWLockExclusive(&lock);
+		return reason;
+	}
+
+	static std::vector<std::shared_ptr<DX12CommandBufferReadback>> TakeCommandReadbacks(UINT64 session)
+	{
+		std::vector<std::shared_ptr<DX12CommandBufferReadback>> jobs;
+		AcquireSRWLockExclusive(&lock);
+		if (active && dumpPending && captureId == session)
+			jobs.swap(commandReadbacks);
+		ReleaseSRWLockExclusive(&lock);
+		return jobs;
+	}
+
+	static bool GetPath(wchar_t *outPath, size_t pathCount, UINT64 *session = nullptr)
 	{
 		if (!outPath || pathCount == 0)
 			return false;
 
 		AcquireSRWLockShared(&lock);
 		bool ok = path[0] != 0;
+		if (session)
+			*session = captureId;
 		if (ok)
 			wcsncpy_s(outPath, pathCount, path, _TRUNCATE);
 		ReleaseSRWLockShared(&lock);
@@ -224,10 +287,10 @@ public:
 		}
 	}
 
-	static void LogJsonFields(const char *fields, const wchar_t *expectedDirectory = nullptr)
+	static void LogJsonFields(const char *fields, const wchar_t *expectedDirectory = nullptr, UINT64 session = 0)
 	{
 		AcquireSRWLockExclusive(&lock);
-		if (!active || (expectedDirectory && wcscmp(expectedDirectory, path)) || !OpenLogLocked()) {
+		if (!active || (session && session != captureId) || (expectedDirectory && wcscmp(expectedDirectory, path)) || !OpenLogLocked()) {
 			ReleaseSRWLockExclusive(&lock);
 			return;
 		}

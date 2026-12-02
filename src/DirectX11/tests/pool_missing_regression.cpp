@@ -247,6 +247,10 @@ void test_dx11_pool_missing_regression()
     }
     require_pool_missing(missing_last_frame(ring, L"inf") == -1.0f && missing_last_frame(ring, L"0") == -1.0f &&
         missing_last_frame(empty, L"0") == -1.0f, "invalid and unwritten RING/empty LastFrame remain unavailable");
+    auto* written_ring = ring.GetResource(-1.9f, false, false, true);
+    require_pool_missing(written_ring && written_ring == ring.GetResource(3, false, false, false) &&
+        missing_last_frame(ring, L"3") == static_cast<float>(G->frame_no) && missing_last_frame(ring, L"-2") == -1,
+        "fractional negative ring writes and wrapped timestamp reads identify the same physical slot");
     require_pool_missing(ring.variable_template->fval == 17.0f && empty.variable_template->fval == 17.0f,
         "invalid writes preserve template values");
 

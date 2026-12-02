@@ -608,7 +608,7 @@ public:
 		DX12_PROF_STAGE_BEGIN(Present);
 
 		DX12_DIAG_QPC_RESET(sliceBegin);
-		const bool dumpFrame = DXGIHookRuntime::EndFrameAnalysisAtPresent();
+		const UINT64 dumpFrame = DXGIHookRuntime::EndFrameAnalysisAtPresent();
 		if (DX12FrameAnalysis::IsCapturing())
 			DX12FrameAnalysis::LogJsonFunc("FrameCaptureContinue",
 				"\"present\":%ld", DX12RuntimeState::GetPresentCount());
@@ -755,7 +755,7 @@ public:
 
 
 		DX12_DIAG_QPC_RESET(sliceBegin);
-		const bool dumpFrame = DXGIHookRuntime::EndFrameAnalysisAtPresent();
+		const UINT64 dumpFrame = DXGIHookRuntime::EndFrameAnalysisAtPresent();
 		if (DX12FrameAnalysis::IsCapturing())
 			DX12FrameAnalysis::LogJsonFunc("FrameCaptureContinue",
 				"\"present\":%ld", DX12RuntimeState::GetPresentCount());

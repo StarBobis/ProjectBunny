@@ -346,7 +346,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			break;
 		case Kind::ResourceAssignment:
 			if (plan.generation == DX12ModGetReloadGenerationFast())
-				recording.Executor(vm.call).ApplyResourceAssignment(action, plan.programs->frameLimits.get());
+				recording.Executor(vm.call).ApplyResourceAssignment(action, plan.programs->frameLimits.get(), vm);
 			break;
 		case Kind::SetShader:
 			// This path replays the caller pipeline. Never dispatch into a

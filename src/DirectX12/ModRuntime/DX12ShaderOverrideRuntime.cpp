@@ -6,6 +6,7 @@
 #include "DX12ShaderFixIndex.h"
 #include "DX12ShaderFixFiles.h"
 #include "DX12DispatchCommandLists.h"
+#include "Config/DX12CpuCommandLists.h"
 
 
 void ReleaseStoredPso(DX12StoredPso *record)
@@ -403,6 +404,8 @@ void BuildShaderOverrideConfigPointers(
 		dispatch ? cache->regexDispatchConfigs : cache->regexDrawConfigs;
 	for (Bunny::ShaderOverrideConfig &config : regex)
 		configs->push_back(&config);
+	if (!dispatch && cache->dynamicDrawRoot && !configs->empty())
+		configs->front() = cache->dynamicDrawRoot.get();
 }
 
 
@@ -767,6 +770,8 @@ static void CompileShaderPlanSnapshots(DX12CompiledPsoOverridePlan &plan,
 	std::vector<Bunny::ShaderOverrideConfig> configSnapshot)
 {
 	plan.configSnapshot = std::make_shared<const std::vector<Bunny::ShaderOverrideConfig>>(std::move(configSnapshot));
+	if (!plan.configSnapshot->empty() && plan.configSnapshot->front().dynamicDrawMatch)
+		return;
 	plan.compiledPlanSnapshot =
 		BuildCompiledShaderOverridePlanSnapshot(*plan.configSnapshot);
 	if (plan.compiledPlanSnapshot && !plan.compiledPlanSnapshot->empty()) {
@@ -845,7 +850,7 @@ bool ReplacementHasAnyEffect(const DX12ModIaReplacement &replacement)
 		!replacement.draws.empty() ||
 		!replacement.dispatches.empty() ||
 		!replacement.drawSrvPatches.empty() ||
-		!replacement.postCommandLists.empty() ||
+		replacement.HasPostDrawCommands() ||
 		!replacement.queuedPostTextureOverrides.empty();
 }
 
@@ -859,7 +864,7 @@ bool ReplacementIsStaticTemplateCandidate(
 	    executor.observedDynamicCommandState ||
 	    !pendingResourceViews.empty() ||
 	    !replacement.drawSrvPatches.empty() ||
-	    !replacement.postCommandLists.empty() ||
+	    replacement.HasPostDrawCommands() ||
 	    !replacement.queuedPostTextureOverrides.empty()) {
 		return false;
 	}
@@ -1151,14 +1156,37 @@ static void BuildGraphicsOverrideMatchLocked(const DX12PsoShaderInfo &info, unsi
 	std::unordered_set<std::wstring> seen;
 	std::unordered_map<const Bunny::ShaderRegexConfig *, Bunny::ShaderDrawAborts> blocked;
 	std::vector<std::pair<const Bunny::ShaderRegexConfig *, UINT64>> links;
-	info.VisitGraphicsStages([&](migoto::GraphicsShaderStage stage, const char *, UINT64 hash, const std::string &model) {
-		AppendShaderOverrideForHashLocked(hash, &matchCache.drawConfigs, &seen);
-		if (explicitStages & (1u << static_cast<unsigned>(stage)))
+	Bunny::DynamicShaderDrawMatch dynamic;
+	dynamic.program = gDynamicShaderDrawProgram;
+	dynamic.generation = gReloadGeneration;
+	bool needsDynamic = false;
+	std::unordered_map<const Bunny::ShaderRegexConfig *, unsigned> regexStages;
+	const auto addDynamicRoot = [&](const std::wstring &section, unsigned stages) {
+		const auto name = Bunny::IniDocumentText::ToLower(section);
+		const auto body = dynamic.program->lists.find(name);
+		if (body == dynamic.program->lists.end())
 			return;
+		needsDynamic |= dynamic.program->dynamicRoots.contains(name);
+		dynamic.hasPost |= !body->second.post.empty();
+		const auto prior = std::ranges::find(dynamic.roots, name, &Bunny::DynamicShaderDrawRoot::section);
+		if (prior == dynamic.roots.end())
+			dynamic.roots.push_back({name, stages});
+		else
+			prior->stages |= stages;
+	};
+	info.VisitGraphicsStages([&](migoto::GraphicsShaderStage stage, const char *, UINT64 hash, const std::string &model) {
+		const unsigned stageBit = 1u << static_cast<unsigned>(stage);
+		AppendShaderOverrideForHashLocked(hash, &matchCache.drawConfigs, &seen);
 		const auto direct = gShaderOverrides.find(hash);
+		if (dynamic.program && direct != gShaderOverrides.end())
+			addDynamicRoot(direct->second.section, stageBit);
+		if (explicitStages & stageBit)
+			return;
 		Bunny::ShaderDrawAborts stopped = direct == gShaderOverrides.end() ? Bunny::ShaderDrawAborts{} : direct->second.drawAborts;
 		const bool boundPatch = (explicitStages & DX12BoundDxilRegexBit(static_cast<size_t>(stage))) != 0;
 		VisitMatchedShaderRegexesLocked(hash, model, boundPatch, [&](const auto &group) {
+			if (dynamic.program)
+				regexStages[&group] |= stageBit;
 			// A group shared by two stages runs once per draw, in each phase
 			// that at least one of those stages could reach.
 			auto [it, inserted] = blocked.try_emplace(&group, stopped);
@@ -1175,12 +1203,20 @@ static void BuildGraphicsOverrideMatchLocked(const DX12PsoShaderInfo &info, unsi
 		});
 	});
 	for (const auto &[group, hash] : links) {
+		if (dynamic.program)
+			addDynamicRoot(group->section, regexStages.at(group));
 		const auto stopped = blocked.at(group);
 		if (stopped.pre && stopped.post)
 			continue;
 		auto &config = matchCache.regexDrawConfigs.emplace_back(MakeShaderOverrideFromRegex(*group, hash));
 		if (group->staticDraw && (stopped.Any() || group->staticDraw->aborts.Any()))
 			config.ApplyStaticDraw(*group->staticDraw, stopped);
+	}
+	if (needsDynamic) {
+		const auto &first = !matchCache.drawConfigs.empty() ? *matchCache.drawConfigs.front() : matchCache.regexDrawConfigs.front();
+		auto root = std::make_shared<Bunny::ShaderOverrideConfig>(first);
+		root->dynamicDrawMatch = std::make_shared<const Bunny::DynamicShaderDrawMatch>(std::move(dynamic));
+		matchCache.dynamicDrawRoot = std::move(root);
 	}
 	bool drawDirectHasNonTextureEffect = false;
 	matchCache.drawDirectTargetPlan =
@@ -1193,7 +1229,7 @@ static void BuildGraphicsOverrideMatchLocked(const DX12PsoShaderInfo &info, unsi
 	for (Bunny::ShaderOverrideConfig &config : matchCache.regexDrawConfigs)
 		drawUsageConfigs.push_back(&config);
 	matchCache.drawMatchUsage = BuildDrawMatchUsageLocked(drawUsageConfigs);
-	matchCache.drawDirectTextureChecksOnly = !drawDirectHasNonTextureEffect;
+	matchCache.drawDirectTextureChecksOnly = !drawDirectHasNonTextureEffect && !matchCache.dynamicDrawRoot;
 	// Keep the draw-decision miss path focused on the first-step CTO targets.
 	// Nested TextureOverride CTOs are now executed by the compiled command-list op
 	// stream on actual matches, so globally unioning every reachable TO target
@@ -1729,7 +1765,7 @@ void BackfillCompiledPsoPlanFromFallback(
 			BuildDrawMatchUsageLocked(configSnapshot);
 		DX12DrawMatchUsage directDrawMatchUsage = drawMatchUsage;
 		const bool drawDirectTextureChecksOnly =
-			!drawDirectHasNonTextureEffect;
+			!drawDirectHasNonTextureEffect && !configSnapshot.front().dynamicDrawMatch;
 		StoreCompiledPsoPlan(
 			pipelineState,
 			reloadGeneration,
@@ -1855,7 +1891,11 @@ bool DX12ModPrepareShaderOverrideReplacement(
 	executor.EnableGameShaderOverrides();
 	executor.SetSkipDirectDescriptorTargets(skipDirectDescriptorTargets);
 	executor.AdoptDirectDescriptorPrefilterCache();
-	if (compiledPlanSnapshot && !compiledPlanSnapshot->empty()) {
+	const auto &dynamic = configSnapshot.front().dynamicDrawMatch;
+	if (dynamic) {
+		replacement->dynamicDrawPost = dynamic;
+		executor.RunDynamicDrawPhase(*dynamic, false);
+	} else if (compiledPlanSnapshot && !compiledPlanSnapshot->empty()) {
 		executor.CollectDescriptorCheckTargetsFromCompiledPlans(
 			*compiledPlanSnapshot);
 		if (!executor.mDescriptorTargetScratch.empty()) {
@@ -1921,7 +1961,7 @@ void DX12ModRunPostShaderOverrideReplacement(
 	if (!replacement || !commandList || !pipelineState || !DX12ModHasActiveShaderOverrides() ||
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawPost))
 		return;
-	if (replacement->postCommandLists.empty() &&
+	if (!replacement->HasPostDrawCommands() &&
 	    replacement->queuedPostTextureOverrides.empty())
 		return;
 
@@ -1935,6 +1975,8 @@ void DX12ModRunPostShaderOverrideReplacement(
 		replacement, &pendingResourceViews);
 	executor.SetExecutionMode(true, true);
 	executor.EnableGameShaderOverrides();
+	if (replacement->dynamicDrawPost && replacement->dynamicDrawPost->hasPost)
+		executor.RunDynamicDrawPhase(*replacement->dynamicDrawPost, true);
 	for (const std::wstring &list : replacement->postCommandLists)
 		executor.RunCommandListLinks(Bunny::CommandListLinks{ {}, { list }, {} }, true);
 	for (const DX12ModIaReplacement::QueuedTextureOverridePost &queued :
@@ -2100,7 +2142,8 @@ void DX12ModRecordGraphicsPipelineState(ID3D12Device *device, ID3D12PipelineStat
 		DX12IaHashTargetPlan drawTargetPlan = drawDirectTargetPlan;
 		DX12DrawMatchUsage drawMatchUsage = BuildDrawMatchUsageLocked(snapshot);
 		DX12DrawMatchUsage directDrawMatchUsage = drawMatchUsage;
-		const bool drawDirectTextureChecksOnly = !drawDirectHasNonTextureEffect;
+		const bool drawDirectTextureChecksOnly = !drawDirectHasNonTextureEffect &&
+			(snapshot.empty() || !snapshot.front().dynamicDrawMatch);
 		StoreCompiledPsoPlan(
 			pipelineState,
 			gReloadGeneration,
@@ -2236,18 +2279,82 @@ void DX12CommandListExecutor::SetGameVertexBuffer(const Bunny::CommandListAction
 	}
 }
 
-void DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderElementSpec &spec)
+void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDrawMatch &match, bool post)
+{
+	observedDynamicCommandState = true;
+	if (match.generation != mReloadGeneration)
+		return;
+	const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+	const auto *limits = snapshot ? snapshot->frameLimits.get() : nullptr;
+	std::unordered_map<const Bunny::PhasedCommandList *, Bunny::CommandListExecution> frames;
+	const auto frameFor = [&](const Bunny::PhasedCommandList &body) -> Bunny::CommandListExecution & {
+		auto [it, inserted] = frames.try_emplace(&body);
+		if (inserted) {
+			it->second.vm = mVm;
+			it->second.vm.PushLocalScope();
+		}
+		return it->second;
+	};
+	const auto apply = [&](auto &vm, const Bunny::CommandListAction &action) {
+		if (ApplyDx12CommandVmAction(vm, action, false, limits))
+			return;
+		std::swap(mVm, vm);
+		if (!ApplyVmAction(action, false))
+			ApplyDrawAction(action, 0, post, nullptr);
+		std::swap(mVm, vm);
+	};
+	const auto child = [&](const Bunny::CommandListAction &action, bool inheritedPost, const auto &run, auto &caller) {
+		if (!Bunny::IsCpuCustomShader(action.commandList))
+			return Bunny::RunNamedCpuChild{}(action, inheritedPost, run, caller);
+		const auto config = SnapshotCommandListConfig(action.commandList);
+		if (!config)
+			return true;
+		if (config->frameLimit && !config->frameLimit->Enter()) {
+			caller.computeDispatchSucceeded = false;
+			return true;
+		}
+		const auto elements = gCustomShaderElementSnapshot.load(std::memory_order_acquire);
+		if (elements) {
+			const auto spec = elements->find(config->section);
+			if (spec != elements->end()) {
+				if (spec->second.IsComputeOnly()) {
+					std::swap(mVm, caller);
+					RunCustomCompute(*config, false);
+					std::swap(mVm, caller);
+					return true;
+				}
+				if (!spec->second.callerGraphics && spec->second.hasStage[0] && spec->second.hasStage[4]) {
+					std::swap(mVm, caller);
+					const bool completed = !spec->second.gameDrawBody || PrepareGameShader(spec->second);
+					std::swap(mVm, caller);
+					return completed;
+				}
+			}
+		}
+		const CallerGraphicsScope scope(mCallerGraphicsStates, config->section);
+		return run(false) && run(true);
+	};
+	unsigned stopped = 0;
+	for (const auto &root : match.roots) {
+		const unsigned reachable = root.stages & ~stopped;
+		if (reachable && !Bunny::RunPhasedCommandList(match.program->lists, root.section, post, frameFor,
+			[](const auto &) { return true; }, apply, 0, child))
+			stopped |= reachable;
+	}
+}
+
+bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderElementSpec &spec)
 {
 	FlushInputLayout();
 	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
 	if (!runtime || !runtime->pipelineState || !mDevice)
-		return;
+		return true;
 	if (spec.hasTopology && (runtime->ia.primitiveTopology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED ||
 		runtime->ia.topologyGeneration != mReloadGeneration))
-		return;
+		return true;
 	const auto pipeline = DX12ResolveCallerGraphicsPipeline(runtime->pipelineState, runtime->boundReplacement.get(), { &spec }, mActiveLayout, mReloadGeneration);
 	if (!pipeline)
-		return;
+		return true;
 	using Kind = Bunny::CommandListActionKind;
 	DX12ModIaReplacement::GameShaderInvocation invocation;
 	std::optional<DX12ComputeBufferSnapshot> indexBuffer;
@@ -2293,13 +2400,14 @@ void DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 		}
 		return true;
 	};
-	if (runPhase(spec.gameDrawBody->pre))
-		runPhase(spec.gameDrawBody->post);
+	const bool completed = runPhase(spec.gameDrawBody->pre) && runPhase(spec.gameDrawBody->post);
 	mGameVertexBuffers.clear();
 	if (!invocation.draws.empty()) {
+		invocation.precedingDraws = mReplacement->draws.size();
 		mReplacement->gameShaders.push_back(std::move(invocation));
 		MarkChanged();
 	}
+	return completed;
 }
 
 void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline, const DX12BinaryPipeline *binary,

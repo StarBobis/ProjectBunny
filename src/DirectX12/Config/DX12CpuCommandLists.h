@@ -14,6 +14,23 @@ struct PhasedCommandList {
 	std::vector<CommandListAction> pre, post;
 };
 
+struct DynamicShaderDrawProgram {
+	std::unordered_map<std::wstring, PhasedCommandList> lists;
+	std::unordered_set<std::wstring> dynamicRoots;
+};
+
+struct DynamicShaderDrawRoot {
+	std::wstring section;
+	unsigned stages;
+};
+
+struct DynamicShaderDrawMatch {
+	std::shared_ptr<const DynamicShaderDrawProgram> program;
+	std::vector<DynamicShaderDrawRoot> roots;
+	uint64_t generation = 0;
+	bool hasPost = false;
+};
+
 struct CommandListExecution {
 	MigotoCommandVmUtils::State vm;
 	bool running = false;

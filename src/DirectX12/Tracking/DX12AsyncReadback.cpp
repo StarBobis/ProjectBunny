@@ -1,6 +1,7 @@
 // Copies are recorded in the producer list. A recording owns its readback
 // pages until Reset/Release AND the last GPU submission/CPU reader retire.
 #include "DX12SubmittedTextureLayouts.h"
+#include "DX12CommandBufferReadback.h"
 #include "Runtime/DX12Mcp.h"
 #include "Runtime/DX12McpReadback.h"
 #include "Runtime/DX12SubmitWakeTrace.h"
@@ -107,6 +108,7 @@ struct Capture
 	UINT rows = 0;
 	UINT64 rowBytes = 0;
 	DX12Mcp::LiveCopy live;
+	std::optional<std::weak_ptr<DX12CommandBufferReadback>> command;
 	DXGI_FORMAT sampleFormat = DXGI_FORMAT_UNKNOWN;
 	ComPtr<ID3D12Resource> liveResource;
 };
@@ -182,12 +184,61 @@ bool Reserve(Recording &record, Capture &capture)
 	return true;
 }
 
+using CommandPhase = DX12CommandBufferReadback::Phase;
+
+void SkipCommandLocked(DX12CommandBufferReadback &job, const char *reason)
+{
+	job.reason = reason;
+	job.phase = CommandPhase::Skipped;
+	job.changed.notify_all();
+}
+
+void SubmitCommand(const std::weak_ptr<DX12CommandBufferReadback> &ticket)
+{
+	if (auto job = ticket.lock()) {
+		std::lock_guard lock(job->lock);
+		if (job->phase == CommandPhase::Recorded)
+			job->phase = CommandPhase::Submitted;
+		else if (job->phase == CommandPhase::Submitted)
+			SkipCommandLocked(*job, "replayed_before_readback");
+	}
+}
+
+void PublishCommand(const Capture &capture, bool deviceReady)
+{
+	auto job = capture.command->lock();
+	if (!job)
+		return;
+	std::lock_guard lock(job->lock);
+	if (job->phase != CommandPhase::Submitted)
+		return;
+	if (!deviceReady) {
+		SkipCommandLocked(*job, "device_removed");
+		return;
+	}
+	const D3D12_RANGE range{SIZE_T(capture.offset), SIZE_T(capture.offset + capture.size)}, noWrites{};
+	void *mapped = nullptr;
+	if (FAILED(capture.page->buffer->Map(0, &range, &mapped))) {
+		SkipCommandLocked(*job, "readback_map_failed");
+		return;
+	}
+	const auto *bytes = static_cast<const uint8_t *>(mapped) + capture.offset;
+	job->bytes.assign(bytes, bytes + capture.size);
+	capture.page->buffer->Unmap(0, &noWrites);
+	job->phase = CommandPhase::Ready;
+	job->changed.notify_all();
+}
+
 void Publish(const SubmittedRecording &submitted)
 {
 	std::lock_guard lock(submitted.recording->publishLock);
 	if (submitted.recording->execution != submitted.execution)
 		return;
 	for (const Capture &capture : submitted.recording->captures) {
+		if (capture.command) {
+			PublishCommand(capture, true);
+			continue;
+		}
 		if (capture.live.id && !DX12Mcp::LiveWantsResult(capture.live.id))
 			continue;
 		if (!capture.page) {
@@ -277,7 +328,9 @@ void DX12ReadbackPublishReady()
 				Publish(entry);
 			else
 				for (const auto &capture : entry.recording->captures)
-					if (capture.live.id)
+					if (capture.command)
+						PublishCommand(capture, false);
+					else if (capture.live.id)
 						DX12Mcp::LiveFail(capture.live.id, "device_removed");
 			for (const auto &[resource, texture] : entry.recording->targets) {
 				if (!publish) {
@@ -568,8 +621,8 @@ void DX12ReadbackForwardEnhancedBarriers(ID3D12GraphicsCommandList *owner, ID3D1
 		list->Barrier(count - firstGroup, firstGroup ? groups + firstGroup : groups);
 }
 
-bool DX12Mcp::RecordLiveCopy(ID3D12GraphicsCommandList *list, const LiveSource &source, LiveCopy copy,
-	ID3D12CommandAllocator *allocator)
+static bool RecordReadbackCopy(ID3D12GraphicsCommandList *list, const DX12Mcp::LiveSource &source,
+	DX12Mcp::LiveCopy copy, ID3D12CommandAllocator *allocator, const std::shared_ptr<DX12CommandBufferReadback> &job)
 {
 	auto record = GetRecording(list);
 	if (!record || !record->device)
@@ -578,6 +631,8 @@ bool DX12Mcp::RecordLiveCopy(ID3D12GraphicsCommandList *list, const LiveSource &
 	capture.target = source.resource.Get();
 	capture.liveResource = source.resource;
 	capture.live = copy;
+	if (job)
+		capture.command = job;
 	capture.desc = capture.target->GetDesc();
 	capture.sampleFormat = source.sampleFormat;
 	const bool texture = source.sampleFormat != DXGI_FORMAT_UNKNOWN;
@@ -594,7 +649,7 @@ bool DX12Mcp::RecordLiveCopy(ID3D12GraphicsCommandList *list, const LiveSource &
 			return false;
 		capture.size = source.bytes;
 	}
-	if (capture.size > (16ull << 20) || !Reserve(*record, capture))
+	if ((!job && capture.size > (16ull << 20)) || !Reserve(*record, capture))
 		return false;
 	capture.footprint.Offset = capture.offset;
 	if (allocator)
@@ -628,6 +683,54 @@ bool DX12Mcp::RecordLiveCopy(ID3D12GraphicsCommandList *list, const LiveSource &
 	return true;
 }
 
+bool DX12Mcp::RecordLiveCopy(ID3D12GraphicsCommandList *list, const LiveSource &source, LiveCopy copy,
+	ID3D12CommandAllocator *allocator)
+{
+	return RecordReadbackCopy(list, source, copy, allocator, {});
+}
+
+void DX12RecordCommandBufferReadback(ID3D12GraphicsCommandList *list, ID3D12Resource *resource,
+	D3D12_RESOURCE_STATES state, UINT64 bytes, const std::shared_ptr<DX12CommandBufferReadback> &job)
+{
+	std::lock_guard lock(job->lock);
+	if (job->phase != CommandPhase::Recorded)
+		return;
+	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+	if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !runtime || !runtime->independentComputeAllowed) {
+		SkipCommandLocked(*job, "unsafe_copy_scope");
+		return;
+	}
+	DX12Mcp::LiveSource source;
+	source.resource = resource;
+	source.state = state;
+	source.bytes = bytes;
+	if (!RecordReadbackCopy(list, source, {}, nullptr, job))
+		SkipCommandLocked(*job, "readback_budget");
+}
+
+void DX12FrameAnalysis::FinishCommandReadbacks(const wchar_t *directory, UINT64 captureId)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	for (const auto &job : DX12FrameAnalysisState::TakeCommandReadbacks(captureId)) {
+		std::unique_lock lock(job->lock);
+		if (job->phase == CommandPhase::Recorded)
+			SkipCommandLocked(*job, "not_submitted");
+		else if (job->phase == CommandPhase::Submitted &&
+			!job->changed.wait_until(lock, deadline, [&] { return job->phase != CommandPhase::Submitted; }))
+			SkipCommandLocked(*job, "readback_timeout");
+		if (job->generation != DX12ModGetReloadGenerationFast())
+			SkipCommandLocked(*job, "configuration_reloaded");
+		const auto *reason = job->reason;
+		auto bytes = std::move(job->bytes);
+		lock.unlock();
+		if (!reason && !WriteCommandBuffer(directory, job->occurrence, job->label, job->formats,
+			bytes.data(), bytes.size(), job->stride, captureId, job->generation))
+			reason = job->generation == DX12ModGetReloadGenerationFast() ? "buffer_write_failed" : "configuration_reloaded";
+		if (reason)
+			LogCommandDumpSkip(directory, job->occurrence, job->label, reason, captureId);
+	}
+}
+
 void DX12RecordGameShaderPresets(ID3D12GraphicsCommandList *list, const std::vector<std::shared_ptr<const Bunny::PresetCommand>> &commands)
 {
 	auto recording = GetRecording(list);
@@ -653,6 +756,15 @@ void DX12ReadbackForgetRecording(ID3D12CommandList *list)
 		retired = std::move(it->second);
 		recordings.erase(it);
 		recordingCount.store(recordings.size(), std::memory_order_release);
+	}
+	for (const auto &capture : retired->captures) {
+		if (capture.command) {
+			if (auto job = capture.command->lock()) {
+				std::lock_guard lock(job->lock);
+				if (job->phase == CommandPhase::Recorded)
+					SkipCommandLocked(*job, "recording_discarded");
+			}
+		}
 	}
 }
 
@@ -707,7 +819,7 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 		std::lock_guard readerLock(entry.recording->publishLock);
 		if (entry.recording->targets.empty()) {
 			for (const Capture &capture : entry.recording->captures)
-				if (!capture.live.id)
+				if (!capture.live.id && !capture.command)
 					entry.recording->targets.emplace(capture.target, capture.rows || !capture.size);
 		}
 		for (const auto &[resource, texture] : entry.recording->targets) {
@@ -716,7 +828,9 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 		}
 		entry.execution = ++entry.recording->execution;
 		for (const auto &capture : entry.recording->captures)
-			if (capture.live.id)
+			if (capture.command)
+				SubmitCommand(*capture.command);
+			else if (capture.live.id)
 				DX12Mcp::LiveSubmitted(capture.live);
 	}
 	batch.queue = queue;

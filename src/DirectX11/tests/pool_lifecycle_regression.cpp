@@ -349,6 +349,38 @@ void test_target_indices_and_metadata(LifecycleFixture& fixture, CommandListStat
         "metadata-only copy does not copy source runtime timestamp records");
 }
 
+void test_indexed_null_options(LifecycleFixture& fixture, CommandListState& state)
+{
+    auto& pool = fixture.make(L"poollifecycletextureoptions", PoolIndexType::RING, 2, UINT32_MAX);
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = 16;
+    desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    ComPtr<ID3D11Buffer> first;
+    check(SUCCEEDED(state.mOrigDevice1->CreateBuffer(&desc, nullptr, &first)), "create indexed reference test source");
+    const UINT stride = 4, offset = 0;
+    auto* buffer = first.Get();
+    state.mOrigContext1->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
+    const auto assign = [&](const wchar_t* lhs, const wchar_t* rhs) {
+        CommandList commands;
+        parse_directive(commands, lhs, rhs);
+        run(commands, state);
+    };
+    assign(L"poollifecycletextureoptions[-1.9]", L"unless_null vb0 ref");
+    auto* slot = pool.GetResource(3, false, false, false);
+    check(slot && !slot->is_null && slot->resource == first.Get(), "wrap fractional destination and parse reference options on both sides");
+    assign(L"poollifecycletextureoptions[inf]", L"null");
+    check(!slot->is_null, "a nonfinite pool destination preserves earlier slot contents");
+    assign(L"poollifecycletextureoptions[1]", L"ref poollifecycletextureoptions[inf] unless_null");
+    check(!slot->is_null, "an invalid pool source guarded by unless_null preserves the target");
+    assign(L"poollifecycletextureoptions[1]", L"poollifecycletextureoptions[inf] ref");
+    check(slot->is_null, "an unguarded invalid pool source clears the previous destination");
+    assign(L"poollifecycletextureoptions[1]", L"ref vb0");
+    assign(L"poollifecycletextureoptions[1]", L"null unless_null");
+    check(slot->is_null, "an explicit null assignment clears an indexed target with unless_null");
+    buffer = nullptr;
+    state.mOrigContext1->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
+}
+
 void run_pool_lifecycle_regression()
 {
     LifecycleDevice device;
@@ -358,6 +390,7 @@ void run_pool_lifecycle_regression()
     test_unlimited_and_wrap(fixture, device.state);
     test_keyed_queries(fixture);
     test_target_indices_and_metadata(fixture, device.state);
+    test_indexed_null_options(fixture, device.state);
 }
 } // namespace
 

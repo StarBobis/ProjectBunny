@@ -47,7 +47,7 @@ public:
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
 		  vertexBuffers(other.vertexBuffers),
 		  queuedPostTextureOverrides(other.queuedPostTextureOverrides),
-		  postCommandLists(other.postCommandLists),
+		  postCommandLists(other.postCommandLists), dynamicDrawPost(other.dynamicDrawPost),
 		  gameShaders(other.gameShaders),
 		  originalDraw(other.originalDraw),
 		  draws(other.draws),
@@ -71,7 +71,7 @@ public:
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
 		  vertexBuffers(std::move(other.vertexBuffers)),
 		  queuedPostTextureOverrides(std::move(other.queuedPostTextureOverrides)),
-		  postCommandLists(std::move(other.postCommandLists)),
+		  postCommandLists(std::move(other.postCommandLists)), dynamicDrawPost(std::move(other.dynamicDrawPost)),
 		  gameShaders(std::move(other.gameShaders)),
 		  originalDraw(std::move(other.originalDraw)),
 		  draws(std::move(other.draws)),
@@ -102,6 +102,7 @@ public:
 		vertexBuffers = other.vertexBuffers;
 		queuedPostTextureOverrides = other.queuedPostTextureOverrides;
 		postCommandLists = other.postCommandLists;
+		dynamicDrawPost = other.dynamicDrawPost;
 		gameShaders = other.gameShaders;
 		originalDraw = other.originalDraw;
 		draws = other.draws;
@@ -132,6 +133,7 @@ public:
 		vertexBuffers = std::move(other.vertexBuffers);
 		queuedPostTextureOverrides = std::move(other.queuedPostTextureOverrides);
 		postCommandLists = std::move(other.postCommandLists);
+		dynamicDrawPost = std::move(other.dynamicDrawPost);
 		gameShaders = std::move(other.gameShaders);
 		originalDraw = std::move(other.originalDraw);
 		draws = std::move(other.draws);
@@ -238,6 +240,7 @@ public:
 		vertexBuffers.clear();
 		queuedPostTextureOverrides.clear();
 		postCommandLists.clear();
+		dynamicDrawPost.reset();
 		originalDraw = {};
 		draws.clear();
 		gameShaders.clear();
@@ -256,6 +259,8 @@ public:
 	std::vector<D3D12_VERTEX_BUFFER_VIEW> vertexBuffers;
 	std::vector<QueuedTextureOverridePost> queuedPostTextureOverrides;
 	std::vector<std::wstring> postCommandLists;
+	std::shared_ptr<const Bunny::DynamicShaderDrawMatch> dynamicDrawPost;
+	bool HasPostDrawCommands() const { return dynamicDrawPost || !postCommandLists.empty(); }
 	class DrawSrvTablePatch;
 	class DrawCall
 	{
@@ -329,6 +334,7 @@ public:
 		std::vector<GameVertexBinding> vertexBuffers;
 	};
 	struct GameShaderInvocation {
+		size_t precedingDraws = 0;
 		D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 		std::vector<GameShaderDraw> draws;
 		std::vector<std::shared_ptr<const Bunny::PresetCommand>> presets;

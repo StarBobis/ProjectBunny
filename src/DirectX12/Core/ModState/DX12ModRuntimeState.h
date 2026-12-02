@@ -35,6 +35,7 @@ inline std::wstring gShaderFixesDir;
 inline Bunny::TextureOverrideMap gTextureOverrides;
 
 inline Bunny::ResourceMap gModResources;
+inline Bunny::TextureRingPoolMap gTextureRingPools;
 
 // Runtime resource alias table for "ResourceX = ref ResourceY" directives
 // (phase 3); cleared on reload with the other config globals.
@@ -61,6 +62,7 @@ public:
 	std::vector<const Bunny::ShaderOverrideConfig*> dispatchConfigs;
 	std::vector<Bunny::ShaderOverrideConfig> regexDrawConfigs;
 	std::vector<Bunny::ShaderOverrideConfig> regexDispatchConfigs;
+	std::shared_ptr<const Bunny::ShaderOverrideConfig> dynamicDrawRoot;
 	DX12IaHashTargetPlan drawTargetPlan;
 	DX12IaHashTargetPlan drawDirectTargetPlan;
 	DX12DrawMatchUsage drawMatchUsage;

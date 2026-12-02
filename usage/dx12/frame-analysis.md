@@ -52,7 +52,9 @@ post analyse_options = persist dump_vb
 
 `dump = desc Resource名称` 只生成 `.dsc`，记录该次命令实际选中的资源。缓冲描述包含分配字节数和步长，纹理描述包含原始宽高、mip 数、数组层数、DXGI 格式和采样参数。两者都包含 D3D12 对齐量、布局和资源标志。用 `dump = desc buf ResourceWeights` 或 `dump = desc dds ResourceAlbedo` 可同时保存描述与数据，两份文件使用相同的序号。即使设置了 `dump_mips = 0`，描述仍保留资源的完整尺寸。
 
-对设置了 `compute_scope = recording` 的命名缓冲，可在同一次命令列表执行中先用 `clear` 或自定义计算着色器写入，再用 `dump = desc Resource名称` 查看 GPU 工作分配。描述中的 `byte_width` 是该分配的完整字节数，`flags` 记录实际 D3D12 资源标志，允许 UAV 的位为 `0x4`。`stride` 记录底层结构化缓冲的结构大小，普通 typed 或 raw 缓冲为 0。只读命名上传缓冲的描述沿用其绑定步长。请求 `desc buf` 或 `desc txt` 时，GPU 工作缓冲只写出描述，在 `log.jsonl` 中以同一序号记录 `no_immutable_upload`。新一次执行需重新写入缓冲，清空别名后该别名也会跳过。
+对设置了 `compute_scope = recording` 的命名缓冲，可在同一次命令列表执行中先用 `clear` 或自定义计算着色器写入，再用 `dump = desc Resource名称` 查看 GPU 工作分配。描述中的 `byte_width` 是该分配的完整字节数，`flags` 记录实际 D3D12 资源标志，允许 UAV 的位为 `0x4`。`stride` 记录底层结构化缓冲的结构大小，普通 typed 或 raw 缓冲为 0。只读命名上传缓冲的描述沿用其绑定步长。在直接命令列表中，`dump = buf Resource名称` 和 `dump = txt Resource名称` 保存执行到这条命令时的 GPU 内容。可与 `desc` 合用。后续的清除或再次写入不会改动先前的转储。新一次录制需重新写入缓冲，清空别名后该别名也会跳过。
+
+等到 GPU 提交完成，F8 才发布对应的 `.buf` 或 `.txt`。单次回读最多 64 MiB，一次抓帧最多申请 256 MiB。未提交的命令列表、提交前重置、读回前重放、F10 切换配置，以及限制复制的渲染通道、谓词或受保护会话，都会在 `log.jsonl` 的 `CommandDumpSkipped` 中留下序号和原因。抓帧结束最多等待已提交的命令回读两秒。
 
 对一维 DDS 纹理和从受支持图像加载的二维纹理，`dump = dds Resource名称` 和 `dump = Resource名称` 都会生成 DDS。导出使用加载后的像素及其颜色空间。抓帧前修改磁盘文件时，已驻留的纹理仍导出原内容，F10 重新加载后才会使用新图像。在 `[Hunting]` 中设置 `dump_mips = 1` 会保留全部 mip、数组切片与立方体面。设为 `0` 只导出第一张图的最高分辨率层。一维纹理在两种设置下均保留 DDS 的 1D 维度。
 

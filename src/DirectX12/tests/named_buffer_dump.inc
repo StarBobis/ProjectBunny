@@ -1,3 +1,174 @@
+static void TestGpuCommandDumpLifetime(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &ini,
+	ID3D12RootSignature *root, ID3D12PipelineState *pipeline, UINT64 shaderHash)
+{
+	{
+		std::ofstream config(ini);
+		config << "[Hunting]\nhunting=1\nanalyse_options=dump_cb\n[ResourceMoment]\ntype=RWBuffer\nformat=R32_UINT\narray=4\ncompute_scope=recording\n"
+			"[ShaderOverrideMoment]\nhash=" << std::hex << shaderHash <<
+			"\nhandling=skip\nclear=ResourceMoment 0x12345678\ndump=buf ResourceMoment\n";
+	}
+	const auto reload = [&] {
+		Require(DX12ModRuntimeLoad(ini.c_str()), "load GPU command dump fixture");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	reload();
+	wchar_t dir[MAX_PATH];
+	UINT64 captureId = 0;
+	const auto begin = [&] {
+		Require(DX12UiActions::RunFrameAnalysisRequest() && DX12FrameAnalysisState::GetPath(dir, MAX_PATH, &captureId),
+			"arm capture for queued command dumps");
+		DX12FrameAnalysis::BeginCapture();
+	};
+	const auto record = [&](List &commands) {
+		commands.list->SetComputeRootSignature(root);
+		commands.list->SetPipelineState(pipeline);
+		commands.list->Dispatch(1, 1, 1);
+		Check(commands.list->Close());
+	};
+	const auto queue = Queue(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto submit = [&](List &commands) {
+		ID3D12CommandList *lists[] = {commands.list.Get()};
+		queue->ExecuteCommandLists(1, lists);
+	};
+	const auto finish = [&] {
+		Require(DX12FrameAnalysis::EndCapture(), "stop accepting GPU dump occurrences");
+		DX12FrameAnalysis::FinishCommandReadbacks(dir, captureId);
+		DX12FrameAnalysis::End();
+	};
+	const auto content = [](const std::filesystem::path &path) {
+		std::ifstream file(path, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(file), {});
+	};
+	const auto payloads = [&] {
+		std::vector<std::string> names;
+		const std::array<UINT, 4> expected{0x12345678, 0x12345678, 0x12345678, 0x12345678};
+		for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+			if (entry.path().extension() == L".buf") {
+				Require(content(entry.path()) == std::string(reinterpret_cast<const char *>(expected.data()), sizeof(expected)),
+					"publish the GPU bytes copied by this recording");
+				names.push_back(entry.path().filename().string().substr(0, 10));
+			}
+		}
+		std::sort(names.begin(), names.end());
+		return names;
+	};
+	begin();
+	List discarded(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), late(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	List resetAfterSubmit(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT), replay(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	List savedReplay(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	record(discarded);
+	Check(discarded.list->Reset(discarded.allocator.Get(), nullptr));
+	Check(discarded.list->Close());
+	record(late);
+	record(resetAfterSubmit);
+	ComPtr<ID3D12Fence> gate;
+	Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+	Check(queue->Wait(gate.Get(), 1));
+	submit(resetAfterSubmit);
+	ComPtr<ID3D12CommandAllocator> otherAllocator;
+	Check(wrapped->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&otherAllocator)));
+	Check(resetAfterSubmit.list->Reset(otherAllocator.Get(), nullptr));
+	Check(resetAfterSubmit.list->Close());
+	Check(gate->Signal(1));
+	Drain(device, queue.Get());
+	DX12ReadbackPublishReady();
+	record(replay);
+	submit(replay);
+	Drain(device, queue.Get());
+	// GPU execution is complete. Exercise the second legal submission before servicing the CPU reader.
+	submit(replay);
+	Drain(device, queue.Get());
+	DX12ReadbackPublishReady();
+	record(savedReplay);
+	submit(savedReplay);
+	Drain(device, queue.Get());
+	DX12ReadbackPublishReady();
+	submit(savedReplay);
+	Drain(device, queue.Get());
+	DX12ReadbackPublishReady();
+	finish();
+	const auto log = content(std::filesystem::path(dir) / L"log.jsonl");
+	Require(payloads() == std::vector<std::string>{"cmd-000003", "cmd-000005"} &&
+		log.find("\"occurrence\":1,\"reason\":\"recording_discarded\"") != std::string::npos &&
+		log.find("\"occurrence\":2,\"reason\":\"not_submitted\"") != std::string::npos &&
+		log.find("\"occurrence\":4,\"reason\":\"replayed_before_readback\"") != std::string::npos,
+		"reset, unsubmitted, replayed and already published recordings retain distinct outcomes");
+	std::filesystem::remove_all(dir);
+	const UINT64 retiredCapture = captureId;
+	begin();
+	const UINT marker = 99;
+	Require(captureId != retiredCapture && !DX12FrameAnalysis::WriteCommandBuffer(dir, 1, L"stale",
+		DX12AnalysisOptions::Binary, &marker, sizeof(marker), sizeof(marker), retiredCapture),
+		"even a caller holding the new directory cannot publish a retired occurrence");
+	submit(late);
+	Drain(device, queue.Get());
+	DX12ReadbackPublishReady();
+	List oldGeneration(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	record(oldGeneration);
+	submit(oldGeneration);
+	Drain(device, queue.Get());
+	DX12ReadbackPublishReady();
+	const UINT64 previousGeneration = DX12ModGetReloadGenerationFast();
+	reload();
+	Require(!DX12FrameAnalysis::WriteCommandBuffer(dir, 1, L"stale",
+		DX12AnalysisOptions::Binary, &marker, sizeof(marker), sizeof(marker), captureId, previousGeneration),
+		"the staged publication checks for an intervening F10");
+	finish();
+	Require(payloads().empty() && content(std::filesystem::path(dir) / L"log.jsonl").find(
+		"\"occurrence\":1,\"reason\":\"configuration_reloaded\"") != std::string::npos,
+		"a late submission from the previous capture and a pre-F10 result cannot publish into the next capture");
+	std::filesystem::remove_all(dir);
+
+	// F8 directories use one-second timestamps. Deliberately reuse a directory
+	// across a cancellation while an old Present still owns its completion token.
+	begin();
+	UINT64 cancelled = 0, oldLedger = 0;
+	bool sameDirectory = false;
+	for (unsigned attempt = 0; attempt < 3 && !sameDirectory; ++attempt) {
+		const std::filesystem::path previous(dir);
+		DX12CaptureLedger::BeginCapture(10);
+		oldLedger = DX12CaptureLedger::CurrentCaptureSessionId();
+		cancelled = DX12FrameAnalysisState::CapturingSession();
+		Require(DX12FrameAnalysis::EndCapture(cancelled) == cancelled, "arm the old Present completion");
+		Require(cancelled == captureId, "Present retains the identity of its draining capture");
+		DX12FrameAnalysis::End();
+		DX12CaptureLedger::EndCapture(oldLedger, cancelled);
+		DX12CaptureLedger::Clear(oldLedger);
+		std::filesystem::remove_all(previous);
+		begin();
+		sameDirectory = previous == dir;
+	}
+	Require(sameDirectory && cancelled != captureId, "reopen the same F8 directory in a new session");
+	DX12CaptureLedger::BeginCapture(11);
+	const UINT64 newLedger = DX12CaptureLedger::CurrentCaptureSessionId();
+	Require(newLedger != oldLedger && DX12CaptureLedger::WaitForSubmittedFrameWork(oldLedger, cancelled) &&
+		!DX12FrameAnalysis::EndCapture(cancelled), "a Present returning from an old drain cannot advance the new frame");
+	constexpr unsigned emptyPresents = 8;
+	for (unsigned i = 1; i <= emptyPresents; ++i)
+		Require(DX12CaptureLedger::WaitForSubmittedFrameWork(newLedger, captureId) == (i < emptyPresents),
+			"the new ledger retains its full allowance of empty Presents");
+	DXGIHookRuntime::CompleteCaptureOrBeginNext(nullptr, cancelled, false);
+	DX12FrameAnalysis::LogCaptureFunc(cancelled, "FrameAnalysisComplete", nullptr);
+	DX12FrameAnalysis::End(cancelled);
+	Require(DX12FrameAnalysis::IsCapturing() &&
+		content(std::filesystem::path(dir) / L"log.jsonl").find("FrameAnalysisComplete") == std::string::npos,
+		"the cancelled Present cannot complete or close a new capture in the same directory");
+	List delayed(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	record(delayed);
+	Check(queue->Wait(gate.Get(), 2));
+	submit(delayed);
+	finish();
+	Check(gate->Signal(2));
+	Drain(device, queue.Get());
+	DX12ReadbackPublishReady();
+	Require(payloads().empty() && content(std::filesystem::path(dir) / L"log.jsonl").find(
+		"\"occurrence\":1,\"reason\":\"readback_timeout\"") != std::string::npos,
+		"a fence that retires after the F8 deadline cannot publish its bytes late");
+	DX12CaptureLedger::EndCapture(newLedger, captureId);
+	DX12CaptureLedger::Clear(newLedger);
+	std::filesystem::remove_all(dir);
+}
+
 void TestNamedBufferDump(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &ini,
 	ID3D12RootSignature *root, ID3D12PipelineState *drawPipeline, UINT64 vsHash,
 	ID3D12PipelineState *computePipeline, UINT64 csHash)
@@ -100,4 +271,5 @@ void TestNamedBufferDump(ID3D12Device *device, ID3D12Device *wrapped, const std:
 	Drain(device, queue.Get());
 	std::filesystem::remove(input);
 	std::filesystem::remove_all(capture);
+	TestGpuCommandDumpLifetime(device, wrapped, ini, root, computePipeline, csHash);
 }

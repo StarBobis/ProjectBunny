@@ -153,6 +153,36 @@ cs-t7 = ResourceSlice
 
 原生顶点槽 `vb0` 至 `vb31` 也可以直接作为区域源。例如，游戏将 `vb31` 绑定到一块缓冲的第 16 字节，视图长 32 字节时，`ResourceSlice = copy vb31->Region(4, 8)` 复制底层缓冲的第 4 至 11 字节（从 0 计数）。普通的 `ResourceSlice = copy vb31` 复制视图覆盖的第 16 至 47 字节。顶点视图的步长不限制区域的字节偏移。上传堆可直接读取。默认堆需要代理在当前录制及配置代际观察到已完成的传统屏障，确认缓冲处于顶点可读状态。空槽、状态未知或跟踪重新启用后尚未重新绑定的槽会保留目标原值。
 
+## 按索引保存纹理引用
+
+`[Pool…]` 可以声明一组循环使用的纹理槽。下例把红色纹理放入槽 1，再通过普通命名资源让着色器读取它。首次读取尚未赋值的槽时，会从该池声明的文件加载纹理。
+
+```ini
+[PoolPaint]
+pool_size = 2
+pool_index_type = ring
+filename = default.dds
+color_space = linear
+
+[ResourceRed]
+filename = red.dds
+
+[ResourceSelected]
+
+[CommandListPaint]
+local $i = -1.9
+PoolPaint[$i] = ref ResourceRed
+$i = 3
+ResourceSelected = ref PoolPaint[$i]
+ps-t3 = ResourceSelected
+```
+
+索引每次执行时求值，先向零截断，再按池大小循环。两槽池中的 `-1.9` 和 `3` 都选中槽 1。省略 `pool_size` 时默认一个槽，省略 `pool_index_type` 时默认 Ring。可在后续命令列表读取已写入的槽。之后重新绑定源名称时，槽仍保留赋值当时的视图。
+
+`PoolPaint[1] = null` 会清空该槽，直到再次赋值。即使写成 `null unless_null`，显式清空也会执行。`ResourceSelected = ref PoolPaint[1] unless_null` 只会在源槽有纹理时替换目标。`ref` 和 `unless_null` 可以放在资源名或池元素前后。非有限索引用在目的端时保留已有内容，用在源端时按空源处理。
+
+F10 重新加载池声明，后续录制从新的模板开始读取。已经录制的命令仍持有当时绑定的纹理。当前命令支持文件纹理和空纹理模板的 `ref` 赋值，着色器通过示例中的普通命名资源绑定。纹理槽需使用缺省的无限保留时间和无限复制次数；显式设定 `pool_expiration_timeout_frames = -1` 或 `max_copies_per_frame = 0` 也可使用。
+
 ## 保存纹理副本
 
 ```ini

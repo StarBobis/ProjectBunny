@@ -81,6 +81,8 @@ DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format);
 // below can name them from their own includes.
 
 inline bool gLoaded = false;
+// Published with the shader overrides under gModLock at each reload.
+inline std::shared_ptr<const Bunny::DynamicShaderDrawProgram> gDynamicShaderDrawProgram;
 
 inline std::wstring gConfigPath;
 

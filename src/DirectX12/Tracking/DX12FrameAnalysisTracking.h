@@ -14,9 +14,9 @@ public:
 		return DX12FrameAnalysisState::Begin();
 	}
 
-	static void End()
+	static void End(UINT64 session = 0)
 	{
-		DX12FrameAnalysisState::End();
+		DX12FrameAnalysisState::End(session);
 	}
 
 	static void RequestCapture()
@@ -31,9 +31,9 @@ public:
 		DX12HotPathState::Update();
 	}
 
-	static bool EndCapture()
+	static UINT64 EndCapture(UINT64 expected = 0)
 	{
-		return DX12FrameAnalysisState::EndCapture();
+		return DX12FrameAnalysisState::EndCapture(expected);
 	}
 
 	static bool IsActive()
@@ -51,12 +51,14 @@ public:
 		return DX12FrameAnalysisState::IsCapturing();
 	}
 
+	static void LogCommandDumpSkip(const wchar_t *directory, UINT64 number, const std::wstring &label, const char *reason, UINT64 captureId);
+	static void FinishCommandReadbacks(const wchar_t *directory, UINT64 captureId);
 	static bool WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
-		unsigned formats, const void *data, UINT64 bytes, UINT stride);
+		unsigned formats, const void *data, UINT64 bytes, UINT stride, UINT64 captureId, UINT64 generation = 0);
 	static bool WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
-		const DX12TextureView &texture);
+		const DX12TextureView &texture, UINT64 captureId);
 	static bool WriteCommandDescription(const wchar_t *directory, UINT64 number, const std::wstring &label,
-		const D3D12_RESOURCE_DESC &desc, UINT stride);
+		const D3D12_RESOURCE_DESC &desc, UINT stride, UINT64 captureId);
 
 	static bool GetPath(wchar_t *path, size_t pathCount)
 	{
@@ -82,7 +84,7 @@ public:
 		LogJsonFields(fields);
 	}
 
-	static void LogJsonFunc(const char *func, const char *fmt, ...)
+	static void LogCaptureFuncV(UINT64 session, const char *func, const char *fmt, va_list args)
 	{
 		if (!IsActive())
 			return;
@@ -94,17 +96,30 @@ public:
 		extra[0] = '\0';
 
 		if (fmt && fmt[0]) {
-			va_list args;
-			va_start(args, fmt);
 			vsnprintf(extra, sizeof(extra), fmt, args);
-			va_end(args);
 		}
 
 		if (extra[0])
 			sprintf_s(fields, sizeof(fields), "\"func\":%s,%s", funcJson, extra);
 		else
 			sprintf_s(fields, sizeof(fields), "\"func\":%s", funcJson);
-		LogJsonFields(fields);
+		DX12FrameAnalysisState::LogJsonFields(fields, nullptr, session);
+	}
+
+	static void LogCaptureFunc(UINT64 session, const char *func, const char *fmt, ...)
+	{
+		va_list args;
+		va_start(args, fmt);
+		LogCaptureFuncV(session, func, fmt, args);
+		va_end(args);
+	}
+
+	static void LogJsonFunc(const char *func, const char *fmt, ...)
+	{
+		va_list args;
+		va_start(args, fmt);
+		LogCaptureFuncV(0, func, fmt, args);
+		va_end(args);
 	}
 
 	static void LogJsonFields(const char *fields)

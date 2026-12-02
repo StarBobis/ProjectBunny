@@ -604,7 +604,7 @@ bool DX12GetPipelineStateShaderInfo(ID3D12PipelineState *pipelineState, DX12PsoS
 std::vector<uint8_t> DX12CopyOriginalShaderBytecode(const char *stage, UINT64 hash);
 bool DX12GetPsoShaderSummary(UINT64 psoIndex, DX12PsoShaderSummary *summary);
 bool DX12GetPsoInputLayout(UINT64 psoIndex, DX12PsoInputLayoutInfo *layout);
-void DX12DumpFrameAnalysis();
+void DX12DumpFrameAnalysis(UINT64 session);
 void DX12DumpCachedShaders();
 void DX12RequestShaderDump();
 bool DX12ShaderDumpIsCaptureRequested();

@@ -10,6 +10,7 @@
 #include "IniClearValues.h"
 #include "IniStoreIndex.h"
 #include "IniBufferRegion.h"
+#include "IniRingPool.h"
 #include "IaBufferElementCount.h"
 #include "IniUnaryMath.h"
 // Include before util.h (or any header that includes util.h) to get pretty
@@ -8051,11 +8052,10 @@ size_t CustomResourcePool::GetElementIndex(float id, bool use_ring_index, bool i
 		// For pool [ResourceA, ResourceB, ResourceC]
 		//   ResourcePoolFoo[-1] returns ResourceC pool_index (2)
 		//   ResourcePoolFoo[3] returns ResourceA pool_index (0)
-		if (!std::isfinite(id))
-            return SIZE_MAX;
-        const double count = static_cast<double>(pool_size);
-        const double wrapped = std::fmod(std::trunc(static_cast<double>(id)), count);
-        pool_index = static_cast<size_t>(wrapped < 0 ? wrapped + count : wrapped);
+		const auto slot = migoto::RingPoolSlot(id, pool_size);
+		if (!slot)
+			return SIZE_MAX;
+		pool_index = *slot;
 
 		PostponeExpiration(index_table[pool_index], is_assignment);
 
@@ -8296,11 +8296,10 @@ bool CustomResourcePool::GetLastUpdateFrame(float id, bool use_ring_index, unsig
 	size_t index = SIZE_MAX;
 	const PoolIndexType mode = use_ring_index ? PoolIndexType::RING : index_type;
 	if (mode == PoolIndexType::RING || mode == PoolIndexType::STATIC) {
-		if (!std::isfinite(id))
+		const auto slot = migoto::RingPoolSlot(id, pool_size);
+		if (!slot)
 			return false;
-		const double count = static_cast<double>(pool_size);
-		const double wrapped = std::fmod(std::trunc(static_cast<double>(id)), count);
-		index = static_cast<size_t>(wrapped < 0 ? wrapped + count : wrapped);
+		index = *slot;
 	} else {
 		if (!index_map)
 			return false;

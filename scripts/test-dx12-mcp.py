@@ -414,6 +414,26 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
     (work / "capture-mip-subview").unlink()
 
 
+def check_gpu_dump_command_order(client, pid, shader, capture, read_manifest):
+    rules = (shader + "if frame_analysis\nclear=ResourceMoment 0x3f800000\n"
+             "dump=desc buf ResourceMoment\nendif\n"
+             "post clear=ResourceMoment 0x40000000\npost dump=buf txt ResourceMoment\n"
+             "post clear=ResourceMoment 0x40400000\n"
+             "[ResourceMoment]\ntype=RWBuffer\nformat=R32_UINT\narray=4\ncompute_scope=recording\n")
+    capture(rules, global_options="dds")
+    root = Path(client.tool("capture_status", pid=pid)["path"])
+    files = sorted(root.glob("cmd-*.buf"))
+    skipped = [row for row in read_manifest(root) if row.get("func") == "CommandDumpSkipped"]
+    require(files and not skipped, ("missing GPU command-time bytes", files, skipped))
+    expected = {struct.pack("<4f", *([value] * 4)) for value in (1, 2)}
+    require({path.read_bytes() for path in files} == expected, [path.read_bytes().hex() for path in files])
+    for path in files:
+        if path.read_bytes() == struct.pack("<4f", 1, 1, 1, 1):
+            require(path.with_suffix(".dsc").is_file(), ("pre", path))
+        else:
+            require("buf[0].w: 2" in path.with_suffix(".txt").read_text(), ("post", path))
+
+
 def check_written_buffer_dumps(client, pid, work, shader, capture, read_manifest):
     (work / "write-raw.hlsl").write_text(
         "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)] void main(){dst.Store(0,0x12345678);}",
@@ -421,8 +441,8 @@ def check_written_buffer_dumps(client, pid, work, shader, capture, read_manifest
     for elements in (3, 5):
         rules = (shader + "if frame_analysis\nResourceAlias=ref ResourceSeed\ndump=buf ResourceAlias\n"
                  "dump=desc ResourceTyped\nclear=ResourceTyped 1 2 3 4\n"
-                 "clear=ResourceStructured 4 3 2 1\nrun=CustomShaderWriteRaw\n"
-                 "dump=desc buf ResourceTyped\nResourceAlias=ref ResourceRaw\ndump=desc ResourceAlias\n"
+                 "clear=ResourceStructured 0x40800000\nrun=CustomShaderWriteRaw\n"
+                 "dump=desc buf ResourceTyped\nResourceAlias=ref ResourceRaw\ndump=desc buf ResourceAlias\n"
                  "ResourceAlias=ref ResourceStructured\ndump=desc txt ResourceAlias\n"
                  "ResourceAlias=null\ndump=desc ResourceAlias\nendif\n"
                  "[CustomShaderWriteRaw]\ncs=write-raw.hlsl\ncs-u0=ResourceRaw\ndispatch=1,1,1\n"
@@ -440,24 +460,31 @@ def check_written_buffer_dumps(client, pid, work, shader, capture, read_manifest
         for path in files:
             _, number, name = path.stem.lower().split("-", 2)
             number = int(number)
-            if path.suffix == ".buf" and name.endswith("-resourcealias"):
+            if path.suffix == ".buf" and not path.with_suffix(".dsc").exists() and name.endswith("-resourcealias"):
                 require(path.read_bytes() == bytes.fromhex("de ca fb ad"), path.name)
                 seed_occurrences.add(number)
+                continue
+            if path.suffix in (".txt", ".buf"):
+                require(path.with_suffix(".dsc").is_file(), path.name)
                 continue
             require(path.suffix == ".dsc", path.name)
             fields = dict(word.split("=", 1) for word in path.read_text(encoding="ascii").split())
             require(fields["type"] == "Buffer" and int(fields["flags"], 16) == 4, fields)
             target = name.split("-", 1)[1]
             descriptions.append((target, int(fields["byte_width"]), int(fields["stride"])))
+            require(number not in skipped, (number, skipped))
             if fields["byte_width"] == "8":
-                require(number not in skipped, ("raw desc-only", skipped))
-            else:
-                require(skipped[number]["reason"] == "no_immutable_upload", skipped[number])
+                payload = path.with_suffix(".buf").read_bytes()
+                require(len(payload) == 8 and struct.unpack_from("<I", payload)[0] == 0x12345678, payload.hex())
             if target == "resourcetyped":
+                payload = path.with_suffix(".buf").read_bytes()
+                require(payload == struct.pack("<4I", 1, 2, 3, 4) * elements, payload.hex())
                 expected_seed_occurrences.add(number - 2)
                 require(skipped[number - 1]["reason"] == "no_immutable_upload"
                         and skipped[number - 1]["target"].lower() == name, ("unwritten", skipped))
             elif fields["stride"] == "16":
+                text = path.with_suffix(".txt").read_text()
+                require(f"buf[{elements - 1}].w: 4" in text, text)
                 require(skipped[number + 1]["reason"] == "no_immutable_upload"
                         and skipped[number + 1]["target"].lower() == name, ("unbound alias", skipped))
         require(set(descriptions) == {("resourcetyped", elements * 16, 0), ("resourcealias", 8, 0),
@@ -608,6 +635,7 @@ def run_analysis_options(client, target, work):
     shader = f"\n[ShaderOverrideAnalysisCompute]\nhash={cs:016x}\n"
     graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
     check_named_texture_dumps(client, pid, work, shader, graphics_shader, capture, manifest.read_manifest)
+    check_gpu_dump_command_order(client, pid, shader, capture, manifest.read_manifest)
     check_written_buffer_dumps(client, pid, work, shader, capture, manifest.read_manifest)
     ia_properties = ("vb0->stride == 16 && ib->stride == 2 && ib->format == DXGI_FORMAT_R16_UINT"
                      " && vb31->stride == -2 && ib->size == 6 && vb0->offset == 0 && ib->offset == 0")
@@ -1320,15 +1348,26 @@ def run(client, target, work):
     check_dispatch(custom_rules, expected, 15234)
     check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=null"), expected, 15234)
     check_dispatch(custom_rules.replace("cs-u0=ResourceAux", "cs-u0=ResourceMissing"), bytes(48), 15234)
-    def write_game_uav(shader, override, first, words, resources="", system_options="", dispatch_command="dispatch=1,1,1"):
+    def write_game_uav(shader, override, first, words, resources="", system_options="", dispatch_command="dispatch=1,1,1",
+                       before_shader=""):
         (work / "game-output.hlsl").write_text(shader, encoding="ascii")
-        rules = dispatch_rules.replace("handling=skip", "run=CustomShaderGameOutput\nhandling=skip")
+        rules = dispatch_rules.replace("handling=skip", before_shader + "run=CustomShaderGameOutput\nhandling=skip")
         if system_options:
             rules = rules.replace("[System]\n", "[System]\n" + system_options + "\n", 1)
         rules += f"[CustomShaderGameOutput]\ncs=game-output.hlsl\n{override}\n{dispatch_command}\n" + slot_resources + resources
         data = [0] * 12
         data[first:first + len(words)] = words
         check_dispatch(rules, struct.pack("<12I", *data), 1234)
+
+    pool_shader = ("Texture2D<float4> a:register(t7);Texture2D<float4> b:register(t8);RWByteAddressBuffer dst:register(u0);"
+                   "[numthreads(1,1,1)] void main(){float4 x=a.Load(int3(0,0,0)),y=b.Load(int3(0,0,0));"
+                   "dst.Store4(0,(uint4)round(255*float4(x.ra,y.ra)));}")
+    pool_resources = ("[PoolPaint]\npool_size=2\nfilename=black.dds\n[ResourceWhite]\nfilename=white.dds\n"
+                      "[ResourceOdd]\n[ResourceEven]\n")
+    # Keep the index in the host Dispatch VM while the independent CS reads the selected pixels.
+    write_game_uav(pool_shader, "cs-t7=ResourceOdd\ncs-t8=ResourceEven", 0, [255, 255, 0, 255], pool_resources,
+                   before_shader="local $i=-1.9\nPoolPaint[$i]=ref ResourceWhite\n$i=3\n"
+                                 "ResourceOdd=ref PoolPaint[$i]\n$i=0\nResourceEven=ref PoolPaint[$i]\n")
 
     # Both the uploaded text and an independent copy retain all three R8_UINT elements.
     text_shader = ("Buffer<uint> text:register(t7);RWByteAddressBuffer dst:register(u0);"
@@ -1344,6 +1383,9 @@ def run(client, target, work):
                         "[ResourceRegionSlice]\n")
     write_game_uav(region_shader, "ResourceRegionSlice=copy ResourceRegionWords->Region(4,8)\ncs-t7=ResourceRegionSlice",
                    0, [2, 22, 33], resources=region_resources)
+    write_game_uav(region_shader, "cs-t7=ResourceRegionSlice", 0, [2, 22, 33], resources=region_resources,
+                   before_shader="local $offset=4\nlocal $length=8\n"
+                                 "ResourceRegionSlice=copy ResourceRegionWords->Region($offset,$length)\n")
     # The host binds VB31 at allocation offset 16. Its first two floats are
     # 0 and +0.6 there; the absolute range at +4 contains -0.6 and 0.
     ia_marker = work / "compute-ia-getters"

@@ -170,13 +170,8 @@ static void RecordPsoInputLayoutLocked(
 	gPsoInputLayoutByIndex[psoIndex] = std::move(layout);
 }
 
-static bool GetDumpDirectory(wchar_t *path, size_t pathCount)
-{
-	return DX12FrameAnalysis::GetPath(path, pathCount);
-}
-
 template<class Write>
-static bool PublishNewDumpFile(const std::wstring &name, const wchar_t *mode, const Write &write, bool &skipped)
+static bool PublishNewDumpFile(const std::wstring &name, const wchar_t *mode, const Write &write, bool &skipped, UINT64 session = 0, UINT64 generation = 0)
 {
 	migoto::StagedFile staged;
 	FILE *file = nullptr;
@@ -185,7 +180,19 @@ static bool PublishNewDumpFile(const std::wstring &name, const wchar_t *mode, co
 	const bool complete = write(file) && !ferror(file);
 	if (fclose(file) || !complete)
 		return false;
-	const auto error = staged.PublishNew(name);
+	// Order the atomic rename against F8 cancellation and F10. Formatting and
+	// flushing a large text dump do not hold either runtime lock.
+	if (generation)
+		AcquireSRWLockShared(&gModLock);
+	if (session)
+		AcquireSRWLockShared(&DX12FrameAnalysisState::lock);
+	const bool current = (!session || (DX12FrameAnalysisState::active && DX12FrameAnalysisState::captureId == session)) &&
+		(!generation || DX12ModGetReloadGenerationFast() == generation);
+	const auto error = current ? staged.PublishNew(name) : ERROR_CANCELLED;
+	if (session)
+		ReleaseSRWLockShared(&DX12FrameAnalysisState::lock);
+	if (generation)
+		ReleaseSRWLockShared(&gModLock);
 	skipped = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS;
 	return error == ERROR_SUCCESS || skipped;
 }
@@ -202,7 +209,7 @@ static std::wstring CommandDumpBase(const wchar_t *directory, UINT64 number, con
 }
 
 bool DX12FrameAnalysis::WriteCommandDescription(const wchar_t *directory, UINT64 number, const std::wstring &label,
-	const D3D12_RESOURCE_DESC &desc, UINT stride)
+	const D3D12_RESOURCE_DESC &desc, UINT stride, UINT64 captureId)
 {
 	const auto name = CommandDumpBase(directory, number, label) + L".dsc";
 	bool skipped = false;
@@ -219,11 +226,11 @@ bool DX12FrameAnalysis::WriteCommandDescription(const wchar_t *directory, UINT64
 				return false;
 		}
 		return fprintf(file, " alignment=%llu layout=%u flags=0x%x\n", desc.Alignment, UINT(desc.Layout), UINT(desc.Flags)) > 0;
-	}, skipped) && !skipped;
+	}, skipped, captureId) && !skipped;
 }
 
 bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
-	const DX12TextureView &texture)
+	const DX12TextureView &texture, UINT64 captureId)
 {
 	DumpTask task;
 	task.isTexture = true;
@@ -248,13 +255,21 @@ bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 num
 	bool skipped = false;
 	const bool written = PublishNewDumpFile(name, L"wbx", [&](FILE *file) {
 		return DX12ResourceDumpDdsUtils::WriteTextureFile(file, task, mapped);
-	}, skipped);
+	}, skipped, captureId);
 	texture.fileUpload->Unmap(0, &noWrite);
 	return written && !skipped;
 }
 
+void DX12FrameAnalysis::LogCommandDumpSkip(const wchar_t *directory, UINT64 number, const std::wstring &label, const char *reason, UINT64 captureId)
+{
+	char fields[4096];
+	sprintf_s(fields, "\"func\":\"CommandDumpSkipped\",\"occurrence\":%llu,\"reason\":\"%s\"", number, reason);
+	DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "target", label.c_str());
+	DX12FrameAnalysisState::LogJsonFields(fields, directory, captureId);
+}
+
 bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
-	unsigned formats, const void *data, UINT64 bytes, UINT stride)
+	unsigned formats, const void *data, UINT64 bytes, UINT stride, UINT64 captureId, UINT64 generation)
 {
 	const auto base = CommandDumpBase(directory, number, label);
 	DumpTask task;
@@ -267,7 +282,7 @@ bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 numb
 		return PublishNewDumpFile(name, asText ? L"wx" : L"wbx", [&](FILE *file) {
 			return asText ? DX12ResourceDumpBufferTextUtils::WriteBufferTextFile(file, task, data) :
 				DX12ResourceDumpFileWriter::WriteBufferFileData(file, task, data);
-		}, skipped) && !skipped;
+		}, skipped, captureId, generation) && !skipped;
 	};
 	const bool binaryOk = !(formats & DX12AnalysisOptions::Binary) || write(false);
 	const bool textOk = !(formats & DX12AnalysisOptions::Text) || write(true);
@@ -1535,15 +1550,18 @@ static void WriteShaderUsageFiles(
 	}
 }
 
-void DX12DumpFrameAnalysis()
+void DX12DumpFrameAnalysis(UINT64 session)
 {
 	wchar_t dir[MAX_PATH];
-	if (!GetDumpDirectory(dir, ARRAYSIZE(dir))) {
+	UINT64 captureId = 0;
+	if (!DX12FrameAnalysisState::GetPath(dir, ARRAYSIZE(dir), &captureId)) {
 		DX12_LOG_TEXT("Failed to resolve DX12 frame analysis directory\n");
 		DX12OverlayStatusState::SetStatus(L"F8 frame analysis failed: cannot create directory");
 		return;
 	}
 
+	if (session != captureId || !DX12FrameAnalysisState::IsCurrent(session))
+		return;
 	DX12OverlayStatusState::SetStatus(L"F8 frame analysis dumping");
 
 	std::vector<ShaderRecord> shaders;
@@ -1572,6 +1590,7 @@ void DX12DumpFrameAnalysis()
 		resourceFiles = TryDumpCurrentFrameResources(dir);
 	}
 	DX12EndFrameAnalysisMetadataCache();
+	DX12FrameAnalysis::FinishCommandReadbacks(dir, captureId);
 
 	DX12OverlayStatusState::SetStatus(L"F8 frame analysis complete");
 	DX12_LOG("FrameAnalysisDumpComplete",
@@ -1590,7 +1609,7 @@ void DX12DumpFrameAnalysis()
 		resourceFiles.written,
 		resourceFiles.skipped,
 		resourceFiles.failed);
-	DX12FrameAnalysis::LogJsonFunc("FrameAnalysisComplete",
+	DX12FrameAnalysis::LogCaptureFunc(captureId, "FrameAnalysisComplete",
 		"\"shaders\":%zu,\"psos\":%zu,\"bindingTrace\":%u,\"resourceTable\":%u,\"metadata\":%u,\"psoSummary\":%u,\"resourceFiles\":%u,\"resourceFilesRan\":%u,\"resourceFilesCompletedWithoutFailures\":%u,\"bindingTraceWritten\":%zu,\"resourceTableWritten\":%zu,\"metadataWritten\":%zu,\"resourceFilesWritten\":%zu,\"resourceFilesSkipped\":%zu,\"resourceFilesFailed\":%zu",
 		shaders.size(), psos.size(),
 		bindingTrace.ok ? 1 : 0,

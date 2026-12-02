@@ -197,6 +197,26 @@ draw = 3, 0
 
 `ref` 可以省略。`ResourceOptionalColors` 为空或文件加载失败时，后续的 `draw`、`vb31->stride` 与 `vb31->size` 继续使用该槽先前的绑定。省略第一行即可保留外层命令或游戏本身的绑定。未声明的可选资源名会使这一条赋值被忽略。字面量 `vb31 = null unless_null` 仍会解绑。若命名资源确实存在，但不适合用作顶点缓冲（例如步长为 2049），依赖该槽的绘制仍会跳过，直到重新绑定有效缓冲或显式解绑。
 
+### 在游戏绘制中提前结束命令列表
+
+从图形 `ShaderOverride` 或 `ShaderRegex` 调用命名列表时，`handling = abort` 会结束当前阶段的调用链。下面的着色器先绘制一次。当 `$stop` 为真时，它跳过自己的后续命令、父列表的 `handling = skip`，以及链接到同一游戏着色器的后续 ShaderRegex 命令，原游戏绘制继续执行。
+
+```ini
+[CommandListLayer]
+run = CustomShaderLayer
+handling = skip
+
+[CustomShaderLayer]
+vs = layer-vs.hlsl
+ps = layer-ps.hlsl
+draw = 3, 0
+if $stop
+    pre handling = abort
+endif
+```
+
+在相应的 `ShaderOverride` 中用 `pre run = CommandListLayer` 调用。将 `handling = skip` 写在 `run` 之前，则中止后仍跳过原绘制。已经记录的绘制会保留；只有实际调用的 CustomShader 才消耗 `max_executions_per_frame`。其他着色阶段和原游戏绘制后的 `post` 命令各自执行。要在 `post` 中结束当前调用链，可写 `post handling = abort`。
+
 ## 计算着色器的临时纹理
 
 用 `compute_scope = recording` 为当前命令列表声明可由计算着色器写入的纹理。以下示例先写入两层纹理，再在同一次命令列表调用中通过 SRV 读取。着色器分别声明 `RWTexture2DArray<uint> : register(u0)` 与 `Texture2DArray<uint> : register(t0)`。

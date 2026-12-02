@@ -245,6 +245,12 @@ public:
 
 	void ExecuteGameShaders(DX12ModIaReplacement &replacement) const
 	{
+		ExecuteGameShaders(replacement, [](size_t) {});
+	}
+
+	template<class BeforeShader>
+	void ExecuteGameShaders(DX12ModIaReplacement &replacement, const BeforeShader &beforeShader) const
+	{
 		auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList);
 		if (!state) {
 			replacement.gameShaders.clear();
@@ -255,6 +261,7 @@ public:
 		const UINT64 observedSlots = (epoch & 1) && ia.propertyEpoch == epoch ? ia.observedPropertySlots : 0;
 		const DX12IaReplacementDrawScope replacementDrawScope;
 		for (const auto &shader : replacement.gameShaders) {
+			beforeShader(shader.precedingDraws);
 			const DX12CallerPipelineScope pipeline(commandList, shader.draws.front(), shader.topology);
 			if (!pipeline)
 				continue;
@@ -267,10 +274,36 @@ public:
 		replacement.gameShaders.clear();
 	}
 
+	void ExecuteDispatches(const DX12ModIaReplacement &replacement) const
+	{
+		for (const auto &dispatch : replacement.dispatches) {
+			if (!dispatch.groupsX || !dispatch.groupsY || !dispatch.groupsZ || !callbacks->dispatch)
+				continue;
+			if (callbacks->recordReplacementDispatch)
+				callbacks->recordReplacementDispatch();
+			callbacks->dispatch(commandList, dispatch.groupsX, dispatch.groupsY, dispatch.groupsZ);
+		}
+	}
+
+	void ExecuteDynamicDraws(DX12ModIaReplacement &replacement, const DX12ActiveIaState &activeIa,
+		const DX12IaDrawInvocation &originalDraw, bool orderedSrvPatches) const
+	{
+		size_t next = 0;
+		const auto through = [&](size_t end) {
+			if (next < end)
+				ExecuteReplacementDraws(replacement, activeIa, &originalDraw, orderedSrvPatches, false, next, end);
+			next = end;
+		};
+		if (!replacement.gameShaders.empty())
+			ExecuteGameShaders(replacement, through);
+		through(replacement.draws.size());
+		replacement.draws.clear();
+	}
+
 	void ExecuteReplacementDraws(
 		const DX12ModIaReplacement &replacement,
 		const DX12ActiveIaState &activeIa, const DX12IaDrawInvocation *originalDraw,
-		bool orderedSrvPatches = false, bool beforeOriginal = false) const
+		bool orderedSrvPatches = false, bool beforeOriginal = false, size_t first = 0, size_t end = SIZE_MAX) const
 	{
 		if (!commandList || !callbacks)
 			return;
@@ -280,20 +313,13 @@ public:
 		// patched mirror. Probe is a no-op after a successful apply.
 		DX12ModFlushDrawSrvReplacement(commandList);
 
-		if (!beforeOriginal) {
-			for (const DX12ModIaReplacement::DispatchCall &dispatch : replacement.dispatches) {
-				if (!dispatch.groupsX || !dispatch.groupsY || !dispatch.groupsZ || !callbacks->dispatch)
-					continue;
-				if (callbacks->recordReplacementDispatch)
-					callbacks->recordReplacementDispatch();
-				callbacks->dispatch(commandList, dispatch.groupsX, dispatch.groupsY, dispatch.groupsZ);
-			}
-		}
+		if (!beforeOriginal && end == SIZE_MAX)
+			ExecuteDispatches(replacement);
 
 		std::optional<DX12OrderedDrawBatch> batch;
 		size_t batchFirst = 0;
 		size_t batchLast = 0;
-		for (size_t index = 0; index < replacement.draws.size(); ++index) {
+		for (size_t index = first; index < (std::min)(end, replacement.draws.size()); ++index) {
 			const auto &draw = replacement.draws[index];
 			if (draw.beforeOriginal != beforeOriginal)
 				continue;
@@ -1482,7 +1508,7 @@ public:
 	{
 		if (!commandList || !replacement)
 			return false;
-		if (replacement->gameShaders.empty() && replacement->postCommandLists.empty() &&
+		if (replacement->gameShaders.empty() && !replacement->HasPostDrawCommands() &&
 			replacement->draws.size() == 1 && replacement->draws.front().fromCaller &&
 			replacement->draws.front().preferDirectBatch) {
 			const bool strictDirect = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvStrict);
@@ -1523,7 +1549,7 @@ public:
 				std::any_of(replacement->draws.begin(), replacement->draws.end(),
 					[](const auto &prepared) { return static_cast<bool>(prepared.orderedSrvPatches); })))
 			return false;
-		if (replacement->skip && replacement->draws.empty() && replacement->gameShaders.empty() && replacement->postCommandLists.empty() &&
+		if (replacement->skip && replacement->draws.empty() && replacement->gameShaders.empty() && !replacement->HasPostDrawCommands() &&
 		    replacement->dispatches.empty() && replacement->drawSrvPatches.empty()) {
 			return true;
 		}
@@ -1612,7 +1638,9 @@ public:
 			DX12_DIAG_ELAPSED_US(applySegmentBegin));
 
 		DX12_DIAG_QPC_RESET(applySegmentBegin);
-		if (!replacement->gameShaders.empty())
+		if (replacement->dynamicDrawPost)
+			drawExecutor.ExecuteDynamicDraws(*replacement, *restoreIa, draw, orderedSrvPatches);
+		else if (!replacement->gameShaders.empty())
 			drawExecutor.ExecuteGameShaders(*replacement);
 		if (replacement->hasBeforeDraws)
 			drawExecutor.ExecuteReplacementDraws(*replacement, *restoreIa, &draw, orderedSrvPatches, true);
@@ -1634,6 +1662,8 @@ public:
 		}
 
 		drawExecutor.ExecuteReplacementDraws(*replacement, *restoreIa, &draw, orderedSrvPatches);
+		if (replacement->dynamicDrawPost)
+			replacement->dispatches.clear();
 		DX12_PROF_CPU_STAGE(
 			"IaReplacement", "apply_execute_draws", draw.indexed ? 1u : 0u, 1,
 			DX12_DIAG_ELAPSED_US(applySegmentBegin));
@@ -1651,7 +1681,11 @@ public:
 		DX12_DIAG_QPC_RESET(applySegmentBegin);
 		DX12ModRunPostShaderOverrideReplacement(
 			commandList, runtimeState.pipelineState, iaState, draw.Parameters(), replacement);
-		if (!replacement->gameShaders.empty())
+		if (replacement->dynamicDrawPost) {
+			drawExecutor.ExecuteDispatches(*replacement);
+			const bool postSrvs = std::ranges::any_of(replacement->draws, [](const auto &call) { return bool(call.orderedSrvPatches); });
+			drawExecutor.ExecuteDynamicDraws(*replacement, *restoreIa, draw, postSrvs);
+		} else if (!replacement->gameShaders.empty())
 			drawExecutor.ExecuteGameShaders(*replacement);
 		DX12_PROF_CPU_STAGE(
 			"IaReplacement", "apply_post_override", draw.indexed ? 1u : 0u, 1,
