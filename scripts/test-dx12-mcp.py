@@ -1257,11 +1257,27 @@ def run(client, target, work):
         check_uncaptured_uav(struct.pack(f"<{len(words)}I", *words).ljust(48, b"\0"))
         if marker:
             (work / marker).unlink()
+    # s2 is a comparison sampler between two ordinary slots. It is unreachable
+    # in this unbounded tail and must not invalidate the ordinary sampler table.
+    unbounded = (samples.replace("SamplerState pair[2]:register(s0);", "SamplerState first:register(s0);")
+                 .replace("SamplerState fallback:register(s3);SamplerState game:register(s5);",
+                          "SamplerState tail[]:register(s1);")
+                 .replace("pair[0]", "first").replace("pair[1]", "tail[0]")
+                 .replace("fallback,mid", "tail[2],mid").replace("game,mid", "tail[4],mid"))
+    write_game_uav(unbounded, "", 0, [255, 15, 247, 239])
+    (work / "late-game-sampler").touch()
+    write_game_uav(unbounded, "", 0, [255, 64, 247, 239])
+    (work / "late-game-sampler").unlink()
+    dynamic_tail = unbounded.replace("void main()", "void main(uint3 id:SV_DispatchThreadID)")
+    write_game_uav(dynamic_tail.replace("tail[4],mid", "tail[id.x],mid"), "", 0, [])
+    write_game_uav(unbounded.replace("tail[4],mid", "tail[2047],mid"), "", 0, [])
     comparison = ("Texture2D<float> depth:register(t7);SamplerComparisonState cmp:register(s2);"
                   "RWByteAddressBuffer dst:register(u0);[numthreads(1,1,1)] void main(){"
                   "dst.Store3(0,uint3(70,depth.SampleCmpLevelZero(cmp,float2(0.5,0.5),-0.75),"
                   "depth.SampleCmpLevelZero(cmp,float2(0.5,0.5),-0.25)));}")
     write_game_uav(comparison, "", 0, [70, 1, 0])
+    comparison_tail = comparison.replace("cmp:register(s2)", "cmp[]:register(s1)")
+    write_game_uav(comparison_tail.replace("LevelZero(cmp,", "LevelZero(cmp[1],"), "", 0, [70, 1, 0])
     write_game_uav(comparison.replace("register(s2)", "register(s0)"), "", 0, [])
     write_game_uav(comparison.replace("register(s2)", "register(s3)"), "", 0, [])
     (work / "wrong-game-sampler").touch()

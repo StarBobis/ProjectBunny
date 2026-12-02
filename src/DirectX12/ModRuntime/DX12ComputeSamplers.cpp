@@ -1,14 +1,16 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12InheritedComputeViews.h"
+#include "ShaderTools/DX12DxilDisassembly.h"
+#include <charconv>
 
 namespace {
 constexpr auto samplerHeapType = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
 
 // CSSetSamplers defines this state for an unbound DX11 sampler.
-D3D12_SAMPLER_DESC2 DefaultSampler()
+D3D12_SAMPLER_DESC2 DefaultSampler(bool comparison = false)
 {
 	D3D12_SAMPLER_DESC2 desc{};
-	desc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+	desc.Filter = comparison ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 	desc.AddressU = desc.AddressV = desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
 	desc.MaxAnisotropy = 1;
 	desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
@@ -61,6 +63,68 @@ bool WriteSampler(ID3D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE destination,
 	}
 	return true;
 }
+
+bool ReadUnsigned(std::string_view &operand, UINT &value)
+{
+	const auto end = operand.data() + operand.size();
+	const auto number = std::from_chars(operand.data(), end, value);
+	if (number.ec != std::errc() || !std::string_view(number.ptr, end).starts_with(", "))
+		return false;
+	operand.remove_prefix(number.ptr - operand.data() + 2);
+	return true;
+}
+}
+
+// Legacy DXIL creates every resource handle with the resource class, range ID and
+// absolute register index. Reflection alone cannot bound an unsized sampler array.
+bool DX12AppendStaticSamplerIndices(std::span<const uint8_t> bytecode, const D3D12_SHADER_INPUT_BIND_DESC &binding,
+	std::vector<D3D12_DESCRIPTOR_RANGE> &ranges, std::vector<DX12ComputeSamplerSlot> &slots)
+{
+	const auto listing = DX12DisassembleDxil(bytecode);
+	if (!listing)
+		return false;
+	std::string_view text(listing->GetStringPointer(), listing->GetStringLength());
+	constexpr std::string_view function = "@dx.op.createHandle";
+	constexpr std::string_view arguments = "@dx.op.createHandle(i32 57, i8 ";
+	const auto available = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE - slots.size();
+	std::vector<bool> used;
+	while (!text.empty()) {
+		const auto newline = text.find('\n');
+		auto line = text.substr(0, newline);
+		text.remove_prefix(newline == text.npos ? text.size() : newline + 1);
+		line = line.substr(0, line.find(';'));
+		const auto reference = line.find(function);
+		if (reference == line.npos || line.starts_with("declare "))
+			continue;
+		auto operands = line.substr(reference);
+		if (!operands.starts_with(arguments))
+			return false;
+		operands.remove_prefix(arguments.size());
+		UINT resourceClass, rangeId, slot;
+		constexpr std::string_view i32 = "i32 ";
+		if (!ReadUnsigned(operands, resourceClass) || !operands.starts_with(i32))
+			return false;
+		operands.remove_prefix(i32.size());
+		if (!ReadUnsigned(operands, rangeId))
+			return false;
+		if (resourceClass != 3 || rangeId != binding.uID)
+			continue;
+		if (!operands.starts_with(i32))
+			return false;
+		operands.remove_prefix(i32.size());
+		if (!ReadUnsigned(operands, slot) || slot < binding.BindPoint || slot - binding.BindPoint >= available)
+			return false;
+		const auto offset = slot - binding.BindPoint;
+		if (used.size() <= offset)
+			used.resize(offset + 1);
+		used[offset] = true;
+	}
+	if (used.empty())
+		return false;
+	ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, UINT_MAX, binding.BindPoint, 0, static_cast<UINT>(slots.size())});
+	for (UINT offset = 0; offset < used.size(); ++offset)
+		slots.push_back({binding.BindPoint + offset, (binding.uFlags & D3D_SIF_COMPARISON_SAMPLER) != 0, used[offset]});
+	return true;
 }
 
 bool DX12LiveComputeSampler::Refresh(ID3D12Device *device)
@@ -89,6 +153,10 @@ bool DX12ComputeSamplerTable::Prepare(ID3D12Device *device, const DX12SimulateCo
 	for (const auto &slot : slots) {
 		D3D12_CPU_DESCRIPTOR_HANDLE destination = cpu;
 		cpu.ptr += stride;
+		if (!slot.used) {
+			WriteSampler(device, destination, DefaultSampler(slot.comparison), slot.comparison);
+			continue;
+		}
 		if (root && root->staticSamplers) {
 			const auto &samplers = *root->staticSamplers;
 			auto it = std::ranges::find_if(samplers, [&](const auto &desc) {
@@ -125,12 +193,8 @@ bool DX12ComputeSamplerTable::Prepare(ID3D12Device *device, const DX12SimulateCo
 			return false;
 		const bool ready = sampler.Refresh(device);
 		if (root->version < 0x11 || (table->flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE)) {
-			if (!ready) {
-				auto placeholder = DefaultSampler();
-				if (slot.comparison)
-					placeholder.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR;
-				WriteSampler(device, destination, placeholder, slot.comparison);
-			}
+			if (!ready)
+				WriteSampler(device, destination, DefaultSampler(slot.comparison), slot.comparison);
 			live.push_back(sampler);
 		} else if (!ready)
 			return false;
