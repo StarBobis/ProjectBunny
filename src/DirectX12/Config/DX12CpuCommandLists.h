@@ -14,8 +14,18 @@ struct PhasedCommandList {
 	std::vector<CommandListAction> pre, post;
 };
 
+using ShaderDrawLists = std::unordered_map<std::wstring, PhasedCommandList>;
+
+struct GameShaderDrawBody {
+	std::shared_ptr<const ShaderDrawLists> lists;
+	const PhasedCommandList *root = nullptr; // Part of the immutable lists above.
+	bool callsChildren = false;
+	bool bindsIa = false;
+	bool drawsIndexed = false;
+};
+
 struct DynamicShaderDrawProgram {
-	std::unordered_map<std::wstring, PhasedCommandList> lists;
+	ShaderDrawLists lists;
 	std::unordered_set<std::wstring> dynamicRoots;
 };
 

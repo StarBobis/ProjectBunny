@@ -41,27 +41,44 @@ static bool IsComputeCbvSrvUavBufferTask(const DumpTask &task)
 		DX12ResourceDump::IsComputeCbvSrvUavBufferBinding(task.binding);
 }
 
-static void WriteMetadataBinding(DX12FrameResourceBinding binding)
+static void ResolveRootBufferMetadata(DX12FrameResourceBinding &binding)
 {
 	auto &descriptor = binding.descriptor;
 	if (binding.rootDescriptor && !descriptor.resource && binding.gpuVirtualAddress) {
 		DX12BufferResourceSummary resource{};
 		if (DX12ResolveBufferResourceByGpuVa(binding.gpuVirtualAddress, 1, &resource)) {
 			descriptor.resource = resource.resource;
+			descriptor.viewResourceGeneration = resource.resourceGeneration;
+			descriptor.hasResourceDesc = resource.hasResourceDesc;
 			descriptor.resourceDesc = resource.resourceDesc;
 			descriptor.resourceOffset = resource.resourceOffset;
 			descriptor.gpuVirtualAddress = binding.gpuVirtualAddress;
 			descriptor.viewSize = resource.resourceDesc.Width - resource.resourceOffset;
 		}
 	}
+}
+
+static void WriteMetadataBinding(DX12FrameResourceBinding binding, DX12ResourceDumpIndexWriter *descriptions = nullptr)
+{
+	ResolveRootBufferMetadata(binding);
+	const auto &descriptor = binding.descriptor;
 	const UINT64 offset = descriptor.bufferViewBytes ? descriptor.bufferViewOffset : descriptor.resourceOffset;
 	const UINT64 bytes = descriptor.bufferViewBytes ? descriptor.bufferViewBytes : descriptor.viewSize;
+	if (descriptions) {
+		DumpTask task;
+		task.sourceKind = DumpTaskSource::Descriptor;
+		task.binding = binding;
+		descriptions->WriteIndexRow(nullptr, "metadata", task, descriptor.resourceDesc, offset, bytes,
+			static_cast<D3D12_RESOURCE_STATES>(descriptor.currentState), descriptor.hasCurrentState,
+			nullptr, nullptr, "gpu_copy_not_requested");
+		return;
+	}
 	DX12FrameAnalysisManifest::WriteResourceBinding(binding, descriptor.resourceDesc, offset, bytes,
 		static_cast<D3D12_RESOURCE_STATES>(descriptor.currentState), descriptor.hasCurrentState,
 		nullptr, "metadata", "gpu_copy_not_requested");
 }
 
-static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
+static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir, UINT64 captureId)
 {
 	DX12FrameAnalysisDumpResult result;
 	if (!dir)
@@ -96,12 +113,41 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 		return result;
 	}
 
+	wchar_t resourceDir[MAX_PATH];
+	wcsncpy_s(resourceDir, dir, _TRUNCATE);
+	if (!DX12ResourceDumpCore::EnsureDirectory(resourceDir)) {
+		DX12FrameAnalysis::LogJsonFunc("ResourceDump",
+			"\"status\":\"failed\",\"reason\":\"resource_dir_create_failed\",\"error\":%lu",
+			GetLastError());
+		result.failed = 1;
+		result.reason = "resource_dir_create_failed";
+		return result;
+	}
+	wchar_t dedupeDir[MAX_PATH];
+	DX12ResourceDumpCore::GetDedupedDirectory(dir, dedupeDir, ARRAYSIZE(dedupeDir));
+
 	const auto selection = DX12AnalysisOptions::Snapshot();
+	DX12ResourceDumpIndexWriter indexWriter(dedupeDir, captureId, selection);
 	if (selection.settings.options != DX12AnalysisOptions::DefaultOptions || !selection.masks[0].empty() || !selection.masks[1].empty()) {
 		using namespace DX12AnalysisOptions;
 		std::erase_if(iaBuffers, [&](const auto &buffer) {
 			const unsigned opts = selection.Options(buffer.drawId, 0);
-			return !(opts & (buffer.role == "VB" ? Vb : Ib)) || !BufferFormats(opts, true);
+			if (!(opts & (buffer.role == "VB" ? Vb : Ib)))
+				return true;
+			if (BufferFormats(opts, true))
+				return false;
+			if (opts & Description) {
+				DumpTask task;
+				task.sourceKind = DumpTaskSource::InputAssembler;
+				task.iaBuffer = buffer;
+				auto &ia = task.iaBuffer;
+				if (!ia.resolved)
+					ia.resolved = DX12BindingFrameExport::ResolveIaBufferResourceSummary(ia, &ia.resource);
+				indexWriter.WriteIndexRow(nullptr, "metadata", task, ia.resource.resourceDesc, ia.viewOffset, ia.viewSize,
+					static_cast<D3D12_RESOURCE_STATES>(ia.resource.currentState), ia.resource.hasCurrentState,
+					nullptr, nullptr, "gpu_copy_not_requested");
+			}
+			return true;
 		});
 		std::erase_if(outputBindings, [&](const auto &binding) {
 			const unsigned opts = selection.Options(binding.drawId, binding.dispatchId);
@@ -116,22 +162,17 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 			else if (name == DescriptorKind::UAV) kind = Rt;
 			const unsigned opts = selection.Options(binding.drawId, binding.dispatchId);
 			const bool buffer = binding.rootDescriptor || binding.descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
-			return opts != DefaultOptions && (!(opts & kind) || (buffer && !BufferFormats(opts, true)));
+			if (opts == DefaultOptions)
+				return false;
+			if (!(opts & kind))
+				return true;
+			if (!buffer || BufferFormats(opts, true))
+				return false;
+			if (kind == Cb && (opts & Description))
+				WriteMetadataBinding(binding, &indexWriter);
+			return true;
 		});
 	}
-
-	wchar_t resourceDir[MAX_PATH];
-	wcsncpy_s(resourceDir, dir, _TRUNCATE);
-	if (!DX12ResourceDumpCore::EnsureDirectory(resourceDir)) {
-		DX12FrameAnalysis::LogJsonFunc("ResourceDump",
-			"\"status\":\"failed\",\"reason\":\"resource_dir_create_failed\",\"error\":%lu",
-			GetLastError());
-		result.failed = 1;
-		result.reason = "resource_dir_create_failed";
-		return result;
-	}
-	wchar_t dedupeDir[MAX_PATH];
-	DX12ResourceDumpCore::GetDedupedDirectory(dir, dedupeDir, ARRAYSIZE(dedupeDir));
 
 	const UINT64 frameReadbackBudget = DX12ResourceDumpCore::FrameReadbackBudgetBytes();
 	UINT64 frameReadbackBytes = 0;
@@ -546,7 +587,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 		if (loggedFileDumps.emplace(task.primaryFile, task.textFile).second)
 			DX12FrameAnalysisManifest::WriteFileDump(task.primaryFile.c_str(), task.textFile.c_str(),
 				task.isTexture, task.copyBytes, status, note);
-		DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, status, task, task.desc,
+		indexWriter.WriteIndexRow(nullptr, status, task, task.desc,
 			task.sourceOffset, task.copyBytes, task.sourceState, task.stateKnown,
 			task.fileName.c_str(), task.primaryFile.c_str(), note, task.textFile.c_str());
 	};
@@ -559,7 +600,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 	for (size_t index = 0; index < tasks.size(); ++index) {
 		DumpTask &task = tasks[index];
 		if (task.isTexture && !task.ready && task.skipNote) {
-			DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "skipped", task, task.desc, task.sourceOffset,
+			indexWriter.WriteIndexRow(nullptr, "skipped", task, task.desc, task.sourceOffset,
 				task.copyBytes, task.sourceState, task.stateKnown, L"", L"", task.skipNote);
 			skipped++;
 			continue;
@@ -620,7 +661,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 			task.sourceState = source.sourceState;
 			task.stateKnown = source.stateKnown;
 			if (!source.ready && source.skipNote) {
-				DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "skipped", task, task.desc, task.sourceOffset,
+				indexWriter.WriteIndexRow(nullptr, "skipped", task, task.desc, task.sourceOffset,
 					task.copyBytes, task.sourceState, task.stateKnown, L"", L"", source.skipNote);
 				skipped++;
 				continue;
@@ -671,7 +712,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 		if (DX12ResourceDump::IsComputeCbvSrvUavBufferTask(task))
 			computeBindingFilesSkipped++;
 		if (task.sourceKind == DumpTaskSource::Descriptor) {
-			DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "skipped", task, task.binding.descriptor.resourceDesc,
+			indexWriter.WriteIndexRow(nullptr, "skipped", task, task.binding.descriptor.resourceDesc,
 				task.binding.descriptor.resourceOffset, task.binding.descriptor.viewSize,
 				task.binding.descriptor.hasCurrentState ?
 					static_cast<D3D12_RESOURCE_STATES>(task.binding.descriptor.currentState) :
@@ -692,7 +733,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 				task.skipNote ? task.skipNote : "skipped");
 			continue;
 		} else if (task.sourceKind == DumpTaskSource::Output) {
-			DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "skipped", task, task.binding.descriptor.resourceDesc,
+			indexWriter.WriteIndexRow(nullptr, "skipped", task, task.binding.descriptor.resourceDesc,
 				task.binding.descriptor.resourceOffset, task.binding.descriptor.viewSize,
 				task.binding.descriptor.hasCurrentState ?
 					static_cast<D3D12_RESOURCE_STATES>(task.binding.descriptor.currentState) :
@@ -708,7 +749,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 					static_cast<D3D12_RESOURCE_STATES>(task.binding.descriptor.currentState) :
 					DX12ResourceStateTracker::InferDescriptorSourceState(task.binding));
 			const bool skippedStateKnown = task.stateKnown || task.binding.descriptor.hasCurrentState;
-			DX12ResourceDumpIndexWriter::WriteIndexRow(nullptr, "skipped", task, task.binding.descriptor.resourceDesc,
+			indexWriter.WriteIndexRow(nullptr, "skipped", task, task.binding.descriptor.resourceDesc,
 				skippedOffset, skippedBytes, skippedState, skippedStateKnown, L"", L"",
 				task.skipNote ? task.skipNote : "skipped");
 		}
@@ -747,8 +788,9 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir)
 		metadataUnsupportedKindOrDimension,
 		untrackedDescriptorSlots, untrackedComputeUavSlots,
 		skippedDiscoveryDuplicates, skippedAbortedDuplicateAliases);
+	failed += indexWriter.failedDescriptions;
 	result.ok = failed == 0;
-	result.written = static_cast<size_t>(dumpedTextures) + dumpedBuffers + linked;
+	result.written = static_cast<size_t>(dumpedTextures) + dumpedBuffers + linked + indexWriter.writtenDescriptions;
 	result.skipped = skipped;
 	result.failed = failed;
 	result.reason = failed == 0 ? "" : "resource_failures";

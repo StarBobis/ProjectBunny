@@ -79,11 +79,10 @@ std::optional<Bunny::StaticShaderDrawCommands> CompileStaticDraw(const Bunny::In
 }
 
 template<class Lists>
-std::unordered_set<std::wstring> FindDrawAbortCallers(const Lists &lists)
+std::unordered_set<std::wstring> FindDrawPhaseCallers(const Lists &lists, std::vector<std::wstring> pending = {})
 {
 	using Kind = Bunny::CommandListActionKind;
 	std::unordered_multimap<std::wstring, std::wstring> callers;
-	std::vector<std::wstring> pending;
 	for (const auto &[name, body] : lists) {
 		for (const auto *phase : {&body.pre, &body.post}) {
 			for (const auto &action : *phase) {
@@ -107,31 +106,18 @@ std::unordered_set<std::wstring> FindDrawAbortCallers(const Lists &lists)
 	return affected;
 }
 
-std::shared_ptr<const Bunny::DynamicShaderDrawProgram> FoldShaderDrawAborts(
-	const Bunny::IniDocument &ini, Bunny::ShaderOverrideMap &overrides, Bunny::ShaderRegexMap &regexes)
+bool MatchesGraphicsShader(const Bunny::ShaderRegexConfig &group)
 {
-	const auto hasAbort = [](const Bunny::IniSection &section) {
-		return std::any_of(section.entries.begin(), section.entries.end(), [](const Bunny::IniEntry &entry) {
-			return entry.hasEquals && !_wcsicmp(entry.value.c_str(), L"abort") &&
-				(!_wcsicmp(entry.key.c_str(), L"handling") || !_wcsicmp(entry.key.c_str(), L"pre handling") ||
-				 !_wcsicmp(entry.key.c_str(), L"post handling"));
-		});
-	};
-	if ((overrides.empty() && regexes.empty()) || !std::any_of(ini.Sections().begin(), ini.Sections().end(), hasAbort))
-		return {};
-	std::vector<std::wstring> roots;
-	for (const auto &[hash, config] : overrides)
-		roots.push_back(config.section);
-	const auto graphicsGroup = [](const Bunny::ShaderRegexConfig &group) {
-		return std::ranges::any_of(group.shaderModels, [](const auto &model) { return !model.starts_with("cs_"); });
-	};
-	for (const auto &[name, group] : regexes)
-		if (graphicsGroup(group))
-			roots.push_back(name);
+	return std::ranges::any_of(group.shaderModels, [](const auto &model) { return !model.starts_with("cs_"); });
+}
+
+void FoldStaticShaderDrawAborts(const Bunny::IniDocument &ini, const std::vector<std::wstring> &roots,
+	Bunny::ShaderOverrideMap &overrides, Bunny::ShaderRegexMap &regexes)
+{
 	auto lists = Bunny::CompilePhasedCommandLists<Bunny::CpuCommandLists>(ini, roots, false,
 		[&](const auto &name) { return IsStaticDrawSection(*ini.FindSection(name.c_str())); },
 		[](const auto &) { return true; });
-	const auto staticAborts = FindDrawAbortCallers(lists);
+	const auto staticAborts = FindDrawPhaseCallers(lists);
 	// Initialization and F10 publish the stage gates before loading this generation.
 	const bool postDrawsEnabled = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawPost);
 	for (auto &[hash, config] : overrides) {
@@ -143,16 +129,46 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> FoldShaderDrawAborts(
 	// The matched group order is specific to each shader. Keep phase bodies
 	// separate until PSO matching so a preceding link can stop one phase.
 	for (auto &[name, group] : regexes) {
-		if (staticAborts.empty() || !graphicsGroup(group) || !lists.contains(Bunny::IniDocumentText::ToLower(name)))
+		if (staticAborts.empty() || !MatchesGraphicsShader(group) || !lists.contains(Bunny::IniDocumentText::ToLower(name)))
 			continue;
 		if (auto commands = CompileStaticDraw(ini, lists, name, postDrawsEnabled))
 			group.staticDraw = std::make_shared<const Bunny::StaticShaderDrawCommands>(std::move(*commands));
 	}
 
+}
+
+std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(const Bunny::IniDocument &ini,
+	Bunny::ShaderOverrideMap &overrides, Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements)
+{
+	if (overrides.empty() && regexes.empty())
+		return {};
+	const bool hasAbort = std::ranges::any_of(ini.Sections(), [](const auto &section) {
+		return std::ranges::any_of(section.entries, [](const auto &entry) {
+			return entry.hasEquals && !_wcsicmp(entry.value.c_str(), L"abort") &&
+				(!_wcsicmp(entry.key.c_str(), L"handling") || !_wcsicmp(entry.key.c_str(), L"pre handling") ||
+				 !_wcsicmp(entry.key.c_str(), L"post handling"));
+		});
+	});
+	// A shader that delegates its geometry must return to its caller at the
+	// original statement, including the caller's explicitly phased actions.
+	std::vector<std::wstring> delegated;
+	for (const auto &[name, element] : elements)
+		if (element.gameDrawBody && element.gameDrawBody->callsChildren)
+			delegated.push_back(Bunny::IniDocumentText::ToLower(name));
+	if (!hasAbort && delegated.empty())
+		return {};
+	std::vector<std::wstring> roots;
+	for (const auto &[hash, config] : overrides)
+		roots.push_back(config.section);
+	for (const auto &[name, group] : regexes)
+		if (MatchesGraphicsShader(group))
+			roots.push_back(name);
+	if (hasAbort)
+		FoldStaticShaderDrawAborts(ini, roots, overrides, regexes);
 	auto program = std::make_shared<Bunny::DynamicShaderDrawProgram>();
 	program->lists = Bunny::CompilePhasedCommandLists<decltype(program->lists)>(ini, std::move(roots), true,
 		[](const auto &) { return true; }, [](const auto &) { return true; });
-	const auto affected = FindDrawAbortCallers(program->lists);
+	const auto affected = FindDrawPhaseCallers(program->lists, std::move(delegated));
 	for (auto &[hash, config] : overrides) {
 		auto name = Bunny::IniDocumentText::ToLower(config.section);
 		if (!config.drawAborts.Any() && affected.contains(name)) {
@@ -162,7 +178,7 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> FoldShaderDrawAborts(
 		}
 	}
 	for (const auto &[name, group] : regexes)
-		if (graphicsGroup(group) && !group.staticDraw && affected.contains(Bunny::IniDocumentText::ToLower(name)))
+		if (MatchesGraphicsShader(group) && !group.staticDraw && affected.contains(Bunny::IniDocumentText::ToLower(name)))
 			program->dynamicRoots.insert(Bunny::IniDocumentText::ToLower(name));
 	return program->dynamicRoots.empty() ? nullptr : std::move(program);
 }
@@ -1164,17 +1180,10 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	std::unordered_set<const Bunny::CommandListConfig *> visited;
 	std::unordered_map<std::wstring, bool> gameElementsNeedingIa;
 	if (elements) {
-		using Kind = Bunny::CommandListActionKind;
 		for (const auto &[name, element] : *elements) {
 			const auto &body = element.gameDrawBody;
-			if (!body)
-				continue;
-			const auto any = [&](auto predicate) {
-				return std::ranges::any_of(body->pre, predicate) || std::ranges::any_of(body->post, predicate);
-			};
-			const bool bindsIa = any([](const auto &action) { return action.kind == Kind::SetIndexBuffer || action.kind == Kind::SetVertexBuffer; });
-			if (bindsIa || element.hasTopology || any([](const auto &action) { return action.kind == Kind::DrawIndexed; }))
-				gameElementsNeedingIa.emplace(Bunny::IniDocumentText::ToLower(name), bindsIa);
+			if (body && (body->bindsIa || element.hasTopology || body->drawsIndexed))
+				gameElementsNeedingIa.emplace(Bunny::IniDocumentText::ToLower(name), body->bindsIa);
 		}
 	}
 	const auto scanPending = [&](bool fromShaderOverride) {
@@ -1196,6 +1205,9 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	};
 	for (const auto &[hash, shader] : shaders)
 		scanOverride(shader);
+	for (const auto &[name, regex] : regexes)
+		if (MatchesGraphicsShader(regex))
+			scanOverride(regex);
 	scanPending(true);
 	if (gamePresent)
 		pending.emplace_back(L"Present");
@@ -1203,7 +1215,8 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 		for (const auto &texture : group)
 			scanOverride(texture);
 	for (const auto &[name, regex] : regexes)
-		scanOverride(regex);
+		if (!MatchesGraphicsShader(regex))
+			scanOverride(regex);
 
 	scanPending(false);
 	return result;
@@ -1641,6 +1654,70 @@ static bool PrepareGameVertexReference(Bunny::CommandListAction &action, const B
 	return true;
 }
 
+static bool IsGameGeometryList(const std::wstring &name)
+{
+	using Text = Bunny::MigotoCommandListParserText;
+	return Text::StartsWithI(name, L"CommandList") || Text::StartsWithI(name, L"BuiltInCommandList");
+}
+
+static std::shared_ptr<const Bunny::GameShaderDrawBody> BuildGameDrawBody(
+	const std::shared_ptr<const Bunny::ShaderDrawLists> &lists, const Bunny::PhasedCommandList &root)
+{
+	using Kind = Bunny::CommandListActionKind;
+	Bunny::GameShaderDrawBody body{lists, &root};
+	std::vector<const Bunny::PhasedCommandList *> pending{&root};
+	std::unordered_set<const Bunny::PhasedCommandList *> visited;
+	bool hasDrawOrAbort = false;
+	while (!pending.empty()) {
+		const auto *section = pending.back();
+		pending.pop_back();
+		if (!visited.insert(section).second)
+			continue;
+		for (const auto *phase : {&section->pre, &section->post}) {
+			for (const auto &action : *phase) {
+				switch (action.kind) {
+				case Kind::Run: {
+					if (!IsGameGeometryList(action.commandList))
+						return {};
+					const auto found = lists->find(Bunny::IniDocumentText::ToLower(action.commandList));
+					if (found != lists->end())
+						pending.push_back(&found->second);
+					body.callsChildren = true;
+					break;
+				}
+				case Kind::SetVertexBuffer: {
+					const auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.value);
+					if (action.target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
+						(!action.preserveVertexOnNull && source.find_first_of(L" \t") != std::wstring::npos))
+						return {};
+					[[fallthrough]];
+				}
+				case Kind::SetIndexBuffer:
+					if (!DX12IsNamedGraphicsBinding(action))
+						return {};
+					body.bindsIa = true;
+					break;
+				case Kind::DrawIndexed:
+					body.drawsIndexed = true;
+					[[fallthrough]];
+				case Kind::Draw: case Kind::HandlingAbort:
+					hasDrawOrAbort = true;
+					break;
+				case Kind::SetShader: case Kind::SetRenderState:
+					if (section != &root)
+						return {};
+					break;
+				case Kind::ControlFlow: case Kind::SignalPreset: case Kind::LocalVariableAssignment:
+					break;
+				default:
+					return {};
+				}
+			}
+		}
+	}
+	return hasDrawOrAbort ? std::make_shared<Bunny::GameShaderDrawBody>(std::move(body)) : nullptr;
+}
+
 // Compile phased actions once per INI generation. Both the game and Present
 // executors retain the original INI statement's identity when a preset is signalled.
 void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements, bool hasOverrides)
@@ -1652,13 +1729,13 @@ void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 			(hasOverrides || std::ranges::any_of(section->entries, [](const auto &entry) { return bool(entry.presetCommand); })))
 			roots.push_back(name);
 	}
-	using Bodies = std::unordered_map<std::wstring, Bunny::PhasedCommandList>;
-	auto bodies = Bunny::CompilePhasedCommandLists<Bodies>(ini, std::move(roots), true,
-		Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName,
-		[&](auto &action) { return PrepareGameVertexReference(action, ini); });
+	auto bodies = std::make_shared<const Bunny::ShaderDrawLists>(Bunny::CompilePhasedCommandLists<Bunny::ShaderDrawLists>(
+		ini, std::move(roots), true, [](const auto &name) {
+			return Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(name) || IsGameGeometryList(name);
+		}, [&](auto &action) { return PrepareGameVertexReference(action, ini); }));
 	for (auto &[name, spec] : elements) {
-		const auto found = bodies.find(Bunny::IniDocumentText::ToLower(name));
-		if (found == bodies.end() || spec.callerGraphics)
+		const auto found = bodies->find(Bunny::IniDocumentText::ToLower(name));
+		if (found == bodies->end() || spec.callerGraphics)
 			continue;
 		using Kind = Bunny::CommandListActionKind;
 		const auto &body = found->second;
@@ -1666,37 +1743,16 @@ void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 			return std::ranges::any_of(body.pre, match) || std::ranges::any_of(body.post, match);
 		};
 		const bool hasPreset = any([](const auto &action) { return action.kind == Kind::SignalPreset; });
-		const bool game = hasOverrides && !spec.hasOutputAssignment &&
+		if (hasOverrides && !spec.hasOutputAssignment &&
 			!spec.hasStage[1] && !spec.hasStage[2] && !spec.hasStage[3] && !spec.hasStage[5] &&
-			_wcsicmp(spec.stageFiles[0].c_str(), L"null") && _wcsicmp(spec.stageFiles[4].c_str(), L"null") &&
-			any([](const auto &action) { return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed || action.kind == Kind::HandlingAbort; }) &&
-			!any([](const auto &action) {
-				switch (action.kind) {
-				case Kind::SetVertexBuffer: {
-					const auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.value);
-					return action.target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
-						(!action.preserveVertexOnNull && source.find_first_of(L" \t") != std::wstring::npos) || !DX12IsNamedGraphicsBinding(action);
-				}
-				case Kind::SetIndexBuffer:
-					return !DX12IsNamedGraphicsBinding(action);
-				case Kind::Draw: case Kind::DrawIndexed: case Kind::SetShader: case Kind::SetRenderState:
-				case Kind::ControlFlow: case Kind::HandlingAbort: case Kind::SignalPreset: case Kind::LocalVariableAssignment:
-					return false;
-				default:
-					return true;
-				}
-			});
-		if (!hasPreset && !game)
-			continue;
-		auto compiled = std::make_shared<Bunny::PhasedCommandList>(body);
-		if (game)
-			spec.gameDrawBody = compiled;
+			_wcsicmp(spec.stageFiles[0].c_str(), L"null") && _wcsicmp(spec.stageFiles[4].c_str(), L"null"))
+			spec.gameDrawBody = BuildGameDrawBody(bodies, body);
 		if (hasPreset) {
 			spec.hasDrawCommand |= any([](const auto &action) {
 				return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed || Bunny::IsAutomaticDraw(action.kind) ||
 					Bunny::IsIndirectGraphicsDraw(action.kind) || action.kind == Kind::DrawFromCaller || action.kind == Kind::DrawIndexedFromCaller;
 			});
-			spec.deferredPresetBody = std::move(compiled);
+			spec.deferredPresetBody = std::shared_ptr<const Bunny::PhasedCommandList>(bodies, &body);
 		}
 	}
 }
@@ -1883,7 +1939,6 @@ bool DX12ModRuntimeLoad(
 		return false;
 	}
 	const auto frameLimits = Bunny::CollectCommandFrameLimits(commandLists, std::move(resourceLimits));
-	auto dynamicShaderDraws = FoldShaderDrawAborts(iniLoad.document, shaderOverrides, shaderRegexes);
 	std::wstring settingsNotice;
 	if (settings.removed)
 		settingsNotice = L"Cleared " + std::to_wstring(settings.removed) + L" unknown user settings.";
@@ -1947,9 +2002,11 @@ bool DX12ModRuntimeLoad(
 			iniLoad.warnings.push_back(L"Invalid [Rendering] ini_params = " + option);
 	}
 	Bunny::DX12CustomShaderElementParser::BuildRegistry(commandLists, &customShaderElements, iniParamsRegister);
-	const bool gameGraphics = !shaderOverrides.empty() || dynamicShaderDraws != nullptr;
+	const bool gameGraphics = !shaderOverrides.empty() ||
+		std::ranges::any_of(shaderRegexes, [](const auto &entry) { return MatchesGraphicsShader(entry.second); });
 	if (!presets.empty() || gameGraphics)
 		BindGraphicsShaderBodies(iniLoad.document, customShaderElements, gameGraphics);
+	auto dynamicShaderDraws = BuildPhasedShaderDraws(iniLoad.document, shaderOverrides, shaderRegexes, customShaderElements);
 	// Reflection and PSO creation share owned bytecode for this configuration.
 	Bunny::DX12CustomShaderCompile::ClearCache();
 	bool presentHasElementPresets = false, presentReadsGameIa = false;

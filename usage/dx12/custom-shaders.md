@@ -197,6 +197,30 @@ draw = 3, 0
 
 `ref` 可以省略。`ResourceOptionalColors` 为空或文件加载失败时，后续的 `draw`、`vb31->stride` 与 `vb31->size` 继续使用该槽先前的绑定。省略第一行即可保留外层命令或游戏本身的绑定。未声明的可选资源名会使这一条赋值被忽略。字面量 `vb31 = null unless_null` 仍会解绑。若命名资源确实存在，但不适合用作顶点缓冲（例如步长为 2049），依赖该槽的绘制仍会跳过，直到重新绑定有效缓冲或显式解绑。
 
+### 让多个游戏图形着色器共用绘制命令
+
+从游戏的图形覆盖调用 VS/PS CustomShader 时，可以把全部绘制写在普通命名命令列表中。子表沿用该 CustomShader 的管线、当前渲染目标和输入布局。下面的着色器绑定索引缓冲，子表用它绘制三个索引。
+
+```ini
+[CustomShaderLayer]
+vs = layer-vs.hlsl
+ps = layer-ps.hlsl
+ib = ResourceLayerIndices
+run = CommandListLayerGeometry
+
+[CommandListLayerGeometry]
+drawindexed = 3, 0, 0
+
+[ResourceLayerIndices]
+type = Buffer
+format = R16_UINT
+filename = layer-indices.buf
+```
+
+子表可用 `draw`、`drawindexed`、条件、`local` 变量声明和 `preset`，也可调用其他普通命名列表。无前缀的 `run` 在 CustomShader 的 pre 和 post 分别执行子表对应的阶段。写成 `pre run` 或 `post run` 时，子表的两个阶段都会在指定位置依次执行。子表对 `ib` 或 `vb0` 至 `vb31` 的修改会用于同一次 CustomShader 调用的后续绘制。
+
+若子表执行 `handling = abort`，之前记录的绘制保留，中止会返回到发起调用的图形覆盖。`max_executions_per_frame` 按 CustomShader 调用次数计数。
+
 ### 在游戏绘制中提前结束命令列表
 
 从图形 `ShaderOverride` 或 `ShaderRegex` 调用命名列表时，`handling = abort` 会结束当前阶段的调用链。下面的着色器先绘制一次。当 `$stop` 为真时，它跳过自己的后续命令、父列表的 `handling = skip`，以及链接到同一游戏着色器的后续 ShaderRegex 命令，原游戏绘制继续执行。

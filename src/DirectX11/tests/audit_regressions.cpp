@@ -2,6 +2,7 @@
 #include "FrameAnalysis.h"
 #include "IniHandler.h"
 #include "ShaderRegex.h"
+#include "Profiling.h"
 #include "Input.h"
 #include "Override.h"
 #include "vkeys.h"
@@ -12,6 +13,7 @@
 #include "tests/IniKeyAbortCases.h"
 #include "tests/IniConstantsAbortCases.h"
 #include "tests/IniGraphicsAbortCases.h"
+#include "tests/IniNestedGeometryCases.h"
 #include "tests/IniPresentPhaseCases.h"
 #include "tests/ShaderRegexPatternCases.h"
 #include "HLSLDecompiler/DecompileHLSL.h"
@@ -24,6 +26,7 @@
 #include <map>
 #include <thread>
 #include <d3d11shader.h>
+#include <ScreenGrab.h>
 #include "D3D_Shaders/stdafx.h"
 #include "bounded_path_format.h"
 
@@ -611,6 +614,78 @@ void test_graphics_abort()
     std::filesystem::remove_all(shaders);
 }
 
+void test_nested_graphics_draws()
+{
+    using namespace migoto::tests;
+    IniParameterStateScope state;
+    AuditConfigScope config;
+    BatchDevice device;
+    IniParameterDeviceResources resources(device);
+    const auto dir = config.config.parent_path() / ("nested-geometry-" + std::to_string(GetCurrentProcessId()));
+    require_batch(std::filesystem::create_directory(dir), "nested geometry: exclusive fixture directory");
+    std::ofstream(dir / "vertex-colors.hlsl") <<
+        "float4 main(uint i:SV_VertexID):SV_Position{return float4((i==1)*4-1,(i==2)*4-1,0,1);}";
+    std::ofstream(dir / "geometry-colors.hlsl") << "float4 main():SV_Target{return float4(1,0,0,0.5);}";
+    const uint16_t indices[]{0, 1, 2};
+    const uint32_t colors[]{255, 0, 255, 0, 255, 0};
+    std::ofstream(dir / "visible.ib", std::ios::binary).write(reinterpret_cast<const char*>(indices), sizeof(indices));
+    std::ofstream(dir / "vertex-colors.buf", std::ios::binary).write(reinterpret_cast<const char*>(colors), sizeof(colors));
+
+    const D3D11_QUERY_DESC query_desc{D3D11_QUERY_PIPELINE_STATISTICS, 0};
+    ComPtr<ID3D11Query> query;
+    require_batch(SUCCEEDED(device.native->CreateQuery(&query_desc, &query)), "nested geometry: create WARP statistics query");
+    D3D11_TEXTURE2D_DESC target_desc{};
+    target_desc.Width = target_desc.Height = target_desc.ArraySize = target_desc.MipLevels = 1;
+    target_desc.SampleDesc.Count = 1;
+    target_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    target_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> target;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    require_batch(SUCCEEDED(device.native->CreateTexture2D(&target_desc, nullptr, &target)) &&
+        SUCCEEDED(device.native->CreateRenderTargetView(target.Get(), nullptr, &rtv)), "nested geometry: bind WARP render target");
+    device.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    const D3D11_VIEWPORT viewport{0, 0, 1, 1, 0, 1};
+    device.context->RSSetViewports(1, &viewport);
+    device.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    constexpr uint64_t psHash = 0x374470c100000003ULL;
+    for (bool withAbort : {true, false}) {
+        config.load(NestedGeometryIni(psHash, withAbort, dir.filename().string() + "/").c_str(), 0, true);
+        device.wrapper->InitIniParams();
+        auto& pixel = G->mShaderOverrideMap.at(psHash);
+        const auto& expectedEffects = withAbort ? nestedGeometryWithAbort : nestedGeometryWithoutAbort;
+        for (unsigned x = 0; x < expectedEffects.size(); ++x) {
+            command_list_globals.at(L"$x").fval = static_cast<float>(x);
+            command_list_globals.at(L"$outer").fval = 0;
+            command_list_globals.at(L"$fresh").fval = 0;
+            DrawCallInfo call;
+            const unsigned drawsBefore = Profiling::injected_draw_calls;
+            device.context->Begin(query.Get());
+            RunCommandList(device.device, device.wrapper.get(), &pixel.command_list, &call, false);
+            RunCommandList(device.device, device.wrapper.get(), &pixel.post_command_list, &call, true);
+            device.context->End(query.Get());
+            device.context->Flush();
+            D3D11_QUERY_DATA_PIPELINE_STATISTICS stats{};
+            HRESULT result;
+            const auto deadline = GetTickCount64() + 5000;
+            while ((result = device.context->GetData(query.Get(), &stats, sizeof(stats), 0)) == S_FALSE &&
+                   GetTickCount64() < deadline)
+                Sleep(1);
+            require_batch(result == S_OK, "nested geometry: native WARP reported completed draw statistics");
+            const float outer = command_list_globals.at(L"$outer").fval;
+            const float fresh = command_list_globals.at(L"$fresh").fval;
+            const unsigned expectedVertices = x == 6 ? 0 : (withAbort && x == 1 ? 3 : 6);
+            if (stats.IAVertices != expectedVertices || outer != (expectedEffects[x] & 1) || fresh != (expectedEffects[x] >> 1))
+                std::fprintf(stderr, "nested geometry: abort=%d x=%u draws=%u vertices=%llu effects=%.0f/%.0f\n",
+                    withAbort, x, Profiling::injected_draw_calls - drawsBefore, stats.IAVertices, outer, fresh);
+            require_batch(call.skip && outer == (expectedEffects[x] & 1) && fresh == (expectedEffects[x] >> 1),
+                "nested geometry: skip, child abort and independent post root");
+            require_batch(stats.IAVertices == expectedVertices, "nested geometry: draws in named grandchild reach the GPU");
+        }
+    }
+    config.load("", 0, true);
+    std::filesystem::remove_all(dir);
+}
+
 void test_present_phases()
 {
     IniParameterStateScope state;
@@ -663,6 +738,50 @@ void test_constants_abort()
 }
 #include "key_cycle_audit.inl"
 #include "preset_trigger_state_audit.inl"
+
+void test_key_present_texture_pool()
+{
+    IniParameterStateScope saved;
+    AuditConfigScope config;
+    BatchDevice device;
+    IniParameterDeviceResources resources(device);
+    const auto dir = config.config.parent_path() / ("key-pool-" + std::to_string(GetCurrentProcessId()));
+    require_batch(std::filesystem::create_directory(dir), "Key pool: exclusive texture directory");
+    constexpr UINT blue = 0xffff0000, green = 0xff00ff00;
+    require_batch(SUCCEEDED(DirectX::SaveDDSTextureToFile(device.context.Get(), texture(device, blue).Get(),
+        (dir / "blue.dds").c_str())) && SUCCEEDED(DirectX::SaveDDSTextureToFile(device.context.Get(),
+        texture(device, green).Get(), (dir / "green.dds").c_str())), "Key pool: write real file textures");
+    const std::string prefix = dir.filename().string() + "/";
+    const std::string ini =
+        "global $presses=0\nglobal $releases=0\nglobal $standalone=0\n"
+        "[PoolPaint]\npool_size=2\nfilename=" + prefix + "blue.dds\n"
+        "[ResourceGreen]\nfilename=" + prefix + "green.dds\n[ResourceSelected]\nfilename=" + prefix + "blue.dds\n"
+        "[KeyPaint]\nkey=Q\ntype=hold\nrun=CommandListPaint\n"
+        "[CommandListPaint]\nlocal $i=-1.9\nPoolPaint[$i]=ref ResourceGreen\nResourceSelected=ref PoolPaint[3]\n"
+        "$presses=$presses+1\npost PoolPaint[3]=null unless_null\npost ResourceSelected=ref PoolPaint[-1]\n"
+        "post $releases=$releases+1\n[Present]\nif $standalone\npre run=CommandListStandalone\nendif\n"
+        "post ps-t3=ref ResourceSelected\n[CommandListStandalone]\nlocal $index=0\nResourceSelected=ref PoolPaint[$index]\n"
+        "ResourceSelected=ref PoolPaint[inf] unless_null\npost PoolPaint[0]=null\n";
+    cycle_audit_load(config, device, ini.c_str());
+    const auto frame = [&](int key) {
+        scopePressedKey = key;
+        DispatchRegisteredInputActions(device.device, ReadScopeKey);
+        cycle_audit_flush(device);
+        RunCommandList(device.device, device.wrapper.get(), &G->present_command_list, nullptr, false);
+        RunCommandList(device.device, device.wrapper.get(), &G->post_present_command_list, nullptr, true);
+        return bound_resource(device, L'p', 3);
+    };
+    require_pixels(device, frame(0).Get(), blue);
+    require_pixels(device, frame('Q').Get(), green);
+    require_pixels(device, frame('Q').Get(), green);
+    require_batch(!frame(0) && cycle_audit_value(L"$presses") == 1 && cycle_audit_value(L"$releases") == 1,
+        "Key pool: release clears the slot once and publishes null at Present");
+    command_list_globals.at(L"$standalone").fval = 1;
+    require_pixels(device, frame(0).Get(), blue);
+    require_batch(!frame(0), "Present pool: a saved template view survives its slot being cleared until the next read");
+    config.load("", 0, true);
+    std::filesystem::remove_all(dir);
+}
 
 void test_f137()
 {
@@ -3400,6 +3519,8 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"F-193", test_f193},
     {"Constants-abort", test_constants_abort},
     {"Graphics-abort", test_graphics_abort},
+    {"Nested-graphics-draws", test_nested_graphics_draws},
+    {"Key-Present-pool", test_key_present_texture_pool},
     {"Present-phases", test_present_phases},
     {"F-195", test_f195},
     {"F-195-EXCLUDE", test_f195_exclude_lost_window},

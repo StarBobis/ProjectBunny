@@ -6,13 +6,14 @@
 #include <string_view>
 
 struct ID3D12CommandList;
+struct IDXGISwapChain;
 struct ID3D12CommandQueue;
 struct ID3D12Resource;
 
 namespace DX12Mcp
 {
 void Configure(bool enabled, unsigned startupTraceFrames = 0);
-void ServicePresent();
+void ServicePresent(IDXGISwapChain *swapChain = nullptr);
 void Close();
 std::string Quote(std::string_view value);
 std::string Quote(std::wstring_view value);
@@ -21,7 +22,7 @@ std::string Error(std::string_view text);
 bool MetadataOnlyFrame(const wchar_t *directory);
 
 std::string ModHotkeys(unsigned offset);
-std::string ModKey(std::wstring_view id, unsigned trigger, std::string_view phase);
+std::string ModKey(std::wstring_view id, unsigned trigger, std::string_view phase, IDXGISwapChain *swapChain);
 std::string CommandLists(unsigned offset);
 std::string CommandList(std::wstring_view name, unsigned offset);
 std::string ModResources(unsigned offset);

@@ -145,6 +145,7 @@ public:
 	std::unique_ptr<CommandListBindingState> fullState;
 	std::shared_ptr<const DX12OutputMetadata> outputMetadata;
 	UINT64 descriptorEpoch = 0;
+	UINT64 resourceIdentityLimit = 0;
 	const char *eventKind = nullptr;
 	UINT vertexCountPerInstance = 0;
 	UINT indexCountPerInstance = 0;

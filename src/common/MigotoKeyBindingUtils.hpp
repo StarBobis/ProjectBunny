@@ -384,10 +384,10 @@ public:
 	{
 		const bool down = pressed || trigger.physicalDown;
 		trigger.injectedDown = pressed;
-		if (down == trigger.wasDown)
+		// Injection delivers an immediate edge. The next physical poll must
+		// observe that delivery, including when both input sources are held.
+		if (down == trigger.wasDown || !trigger.delayState.EventDue(down, trigger.wasDown, {}, GetTickCount64))
 			return;
-		trigger.wasDown = down;
-		trigger.delayState = {};
 		std::vector<const std::wstring *> post;
 		ApplyTrigger(binding, trigger, state, down, run, GetTickCount64, post);
 		if (!state.pending.empty())

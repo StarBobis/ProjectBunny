@@ -2695,7 +2695,7 @@ bool DX12BindingTracker::BuildEvent(
 	ID3D12GraphicsCommandList *commandList,
 	const CommandListBindingState &state,
 	UINT64 descriptorEpoch,
-	UINT64 captureSessionId)
+	UINT64 captureSessionId, UINT64 resourceIdentityLimit)
 {
 	if (!event)
 		return false;
@@ -2708,6 +2708,7 @@ bool DX12BindingTracker::BuildEvent(
 	event->drawId = isDrawKind ? state.drawSerial : 0;
 	event->dispatchId = isDispatchKind ? state.dispatchSerial : 0;
 	event->descriptorEpoch = descriptorEpoch;
+	event->resourceIdentityLimit = resourceIdentityLimit ? resourceIdentityLimit : gResourceIdentityGeneration.load(std::memory_order_relaxed);
 	DX12_PROF_COUNT("Rm.BindingEventsRecorded");
 	DX12_PROF_COUNT("Rm.DescriptorEpochWrites");
 	event->commandList = commandList;

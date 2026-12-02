@@ -414,6 +414,62 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
     (work / "capture-mip-subview").unlink()
 
 
+def check_bound_buffer_descriptions(client, pid, shader, capture, manifest):
+    global_roles = "dump_cb dump_vb dump_ib"
+    data_formats = {role: "buf" for role in ("CBV", "VB", "IB")}
+    expected = {"CBV": (2560, 0), "VB": (48, 4), "IB": (6, 0)}
+    scenarios = [
+        ("global", "", global_roles + " buf desc"),
+        ("dispatch", shader + "analyse_options=dump_cb buf desc\n", "dump_vb dump_ib buf"),
+        ("description", "", global_roles + " desc"),
+        ("no description", "", global_roles + " buf"),
+    ]
+    for name, rules, options in scenarios:
+        capture(rules, formats=data_formats, global_options=options)
+        root = Path(client.tool("capture_status", pid=pid)["path"])
+        rows = list(manifest.read_manifest(root))
+        bindings = [r for r in rows if r.get("func") in ("BindResource", "BindIA") and
+                    (r.get("role") or r.get("kind")) in expected]
+        roles = set()
+        windows = set()
+        cb_descriptions = set()
+        for row in bindings:
+            role = row.get("role") or row["kind"]
+            desc = row.get("description")
+            if row["dim"] != "BUFFER":
+                require(not desc, row)
+                continue
+            if role == "VB":
+                # The workload transitions the VB from VERTEX_AND_CONSTANT_BUFFER
+                # to COPY_DEST after drawing and before the capture reads it.
+                require(row["stride"] == 16 and row["state_known"] and int(row["state"], 16) == 0x400, row)
+            wanted = name in ("global", "description") or (name == "dispatch" and bool(row.get("dispatch_id")))
+            require(bool(desc) == wanted, (name, role, row))
+            if not wanted:
+                continue
+            roles.add(role)
+            fields = dict(word.split("=", 1) for word in manifest.artifact_file(root, desc).read_text().split())
+            require(fields["type"] == "Buffer" and int(fields["stride"]) == 0 and
+                    (int(fields["byte_width"]), int(fields["flags"], 16)) == expected[role], (name, role, fields))
+            if role == "CBV":
+                cb_descriptions.add(desc)
+                windows.add((row["offset"], row["bytes"]))
+            if name == "description":
+                require(not row["file"] and not row["text"], row)
+            else:
+                require(row["file"].endswith(".buf") and manifest.artifact_file(root, row["file"]).stat().st_size ==
+                        row["bytes"], row)
+        expected_roles = set() if name == "no description" else {"CBV"} if name == "dispatch" else set(expected)
+        require(roles == expected_roles, (name, roles))
+        if roles:
+            require(len(cb_descriptions) == 1 and {(256, 2304), (512, 256)} <= windows, (name, cb_descriptions, windows))
+        if name == "description":
+            queued = next(row for row in rows if row.get("func") == "ResourceDumpTasksQueued")
+            require(queued["tasks"] == 0 and queued["metadataBufferBytes"] == 0, queued)
+            result = next(row for row in rows if row.get("func") == "ResourceCopyResult")
+            require(result["copied"] == 0 and result["directMap"] == 0, result)
+
+
 def check_gpu_dump_command_order(client, pid, shader, capture, read_manifest):
     rules = (shader + "if frame_analysis\nclear=ResourceMoment 0x3f800000\n"
              "dump=desc buf ResourceMoment\nendif\n"
@@ -550,9 +606,12 @@ def run_analysis_options(client, target, work):
         expected = {"VB": struct.pack("<12f", -0.6, -0.6, 0, 1, 0, 0.6, 0, 1, 0.6, -0.6, 0, 1),
                     "IB": struct.pack("<3H", 0, 1, 2)}
         bindings = [row for row in rows if row.get("func") in ("BindResource", "BindIA") and row.get("file")]
-        outputs = {(row["file"], row["text"]) for row in rows if row.get("func") == "FileDump"}
+        emitted = [row for row in rows if row.get("func") == "FileDump"]
+        outputs = {(row["file"], row["text"]) for row in emitted if row.get("note") != "buffer_description"}
+        descriptions = {row["file"] for row in emitted if row.get("note") == "buffer_description"}
         require(outputs == {(row["file"], row["text"]) for row in bindings}, outputs)
-        artifacts = {name for pair in outputs for name in pair if name}
+        require(descriptions == {row["description"] for row in rows if row.get("description")}, descriptions)
+        artifacts = descriptions | {value for pair in outputs for value in pair if value}
         require(artifacts == {p.name for p in (root / "deduped").iterdir() if p.is_file()}, artifacts)
         for row in bindings:
             role = row.get("role") or row["kind"]
@@ -635,6 +694,7 @@ def run_analysis_options(client, target, work):
     shader = f"\n[ShaderOverrideAnalysisCompute]\nhash={cs:016x}\n"
     graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
     check_named_texture_dumps(client, pid, work, shader, graphics_shader, capture, manifest.read_manifest)
+    check_bound_buffer_descriptions(client, pid, shader, capture, manifest)
     check_gpu_dump_command_order(client, pid, shader, capture, manifest.read_manifest)
     check_written_buffer_dumps(client, pid, work, shader, capture, manifest.read_manifest)
     ia_properties = ("vb0->stride == 16 && ib->stride == 2 && ib->format == DXGI_FORMAT_R16_UINT"
@@ -1368,6 +1428,8 @@ def run(client, target, work):
     write_game_uav(pool_shader, "cs-t7=ResourceOdd\ncs-t8=ResourceEven", 0, [255, 255, 0, 255], pool_resources,
                    before_shader="local $i=-1.9\nPoolPaint[$i]=ref ResourceWhite\n$i=3\n"
                                  "ResourceOdd=ref PoolPaint[$i]\n$i=0\nResourceEven=ref PoolPaint[$i]\n")
+    from dx12_test_texture_pool_keys import check_key_present_pool
+    check_key_present_pool(call, work, cfg, base_config, dispatch["cs"], read_published_bytes, expected)
 
     # Both the uploaded text and an independent copy retain all three R8_UINT elements.
     text_shader = ("Buffer<uint> text:register(t7);RWByteAddressBuffer dst:register(u0);"

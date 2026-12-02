@@ -2034,7 +2034,8 @@ public:
 
 	static bool AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device = nullptr,
 		ID3D12GraphicsCommandList *list = nullptr, DX12CustomComputeSession *session = nullptr,
-		std::optional<UINT64> generation = {}, Bunny::ResourceCopyAdmission *admission = nullptr);
+		std::optional<UINT64> generation = {}, Bunny::ResourceCopyAdmission *admission = nullptr,
+		MigotoCommandVmUtils::State *vm = nullptr);
 
 	void ApplyUavClear(const Bunny::CommandListAction &action, UINT64 generation)
 	{
@@ -2046,11 +2047,6 @@ public:
 		if (DX12ClearNamedComputeBuffer(mDevice, mCommandList, action.resource, *action.clearValues, *mComputeSession, generation))
 			mChanged = true;
 	}
-
-	std::optional<std::wstring> ResolveTexturePoolOperand(const Bunny::TexturePoolOperand &operand,
-		const std::wstring &iniNamespace, MigotoCommandVmUtils::State &vm);
-	void ApplyTexturePoolReference(const Bunny::CommandListAction &action, const Bunny::CommandFrameLimits *limits,
-		MigotoCommandVmUtils::State &vm);
 
 	void ApplyResourceAssignment(const Bunny::CommandListAction &action)
 	{
@@ -2068,10 +2064,6 @@ public:
 		Bunny::ResourceCopyAdmission admission(limits, action.resource);
 		if (!mExecuteCommands)
 			return;
-		if (action.poolReference) {
-			ApplyTexturePoolReference(action, limits, vm);
-			return;
-		}
 		if (action.bufferRegion) {
 			if (!mDevice || !mCommandList)
 				return;
@@ -2098,7 +2090,7 @@ public:
 			}
 			return;
 		}
-		if (AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, &admission) ||
+		if (AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, &admission, &vm) ||
 			TryAssignTexture(action, admission))
 			return;
 		const auto value = Bunny::IniDocumentText::Trim(action.value);

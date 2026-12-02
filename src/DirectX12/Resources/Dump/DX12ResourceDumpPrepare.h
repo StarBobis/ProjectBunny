@@ -159,6 +159,7 @@ static bool FillDescriptorDumpTask(
 		task->binding.hasDescriptor = true;
 		task->binding.descriptor.kind = RootDescriptorKindName(binding.rangeType);
 		task->binding.descriptor.resource = resource.resource;
+		task->binding.descriptor.viewResourceGeneration = resource.resourceGeneration;
 		task->binding.descriptor.resourceDesc = resource.resourceDesc;
 		task->binding.descriptor.hasResourceDesc = resource.hasResourceDesc;
 		task->binding.descriptor.resourceHeapType = resource.resourceHeapType;

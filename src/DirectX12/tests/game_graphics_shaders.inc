@@ -617,6 +617,74 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	finish(mixed);
 	Require(submit(mixed) == std::array<UINT,width>{red,green,red,green,0,blue},
 		"standalone matching regexes preserve ordinary and custom draw order on both sides of the native draw");
+	// The only draws in either VS/PS element belong to a named grandchild.
+	// Half alpha distinguishes the element's PSO from a draw on the game PSO.
+	std::ofstream(dir / "geometry-colors.hlsl") <<
+		"float4 main(float4 pos:SV_Position,float3 rgb:COLOR):SV_Target{return float4(rgb,0.5);}";
+	writeLocalIndices(false);
+	const auto geometryHash = DX12ModHashShaderBytecode(colorDesc.PS.pShaderBytecode, colorDesc.PS.BytecodeLength);
+	const auto recordGeometry = [&](List &game, ID3D12PipelineState *source) {
+		auto *list = game.list.Get();
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		begin(list, source);
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		list->IASetIndexBuffer(&ib);
+		list->IASetVertexBuffers(0, 1, &gameView);
+		list->IASetVertexBuffers(31, 1, &gameView);
+		std::array<unsigned, 7> effects{};
+		for (LONG x = 0; x < static_cast<LONG>(width); ++x) {
+			const D3D12_RECT clip{x,0,x+1,1};
+			const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
+			list->RSSetScissorRects(1, &clip);
+			list->RSSetViewports(1, &viewport);
+			if (x == 7) {
+				native->DrawIndexedInstanced(3, 1, 1, 0, 0);
+			} else if (x == 8) {
+				native->DrawInstanced(3, 1, 0, 0);
+			} else {
+				Vm::SetGlobal(L"$x", x);
+				Vm::SetGlobal(L"$outer", 0);
+				Vm::SetGlobal(L"$fresh", 0);
+				list->DrawInstanced(3, 1, 0, 0);
+				const auto outer = vm.Evaluate(L"$outer"), fresh = vm.Evaluate(L"$fresh");
+				effects[x] = (outer == 1) | ((fresh == 1) << 1);
+				if ((outer != 0 && outer != 1) || (fresh != 0 && fresh != 1))
+					effects[x] |= 4;
+			}
+		}
+		finish(game);
+		std::printf("Nested game geometry caller effects:");
+		for (unsigned effect : effects)
+			std::printf(" %u", effect);
+		std::printf("\n");
+		return effects;
+	};
+	constexpr UINT drawnRed = 0x800000ff, drawnBlue = 0x80ff0000, drawnGreen = 0x8000ff00;
+	const std::array<UINT,width> firstGeometry{drawnBlue,drawnRed,drawnBlue,drawnBlue|255,drawnBlue|255,drawnBlue|255,0,green,green};
+	const std::array<UINT,width> secondGeometry{drawnGreen,drawnGreen,drawnGreen,drawnGreen|255,drawnGreen|255,drawnGreen|255,0,green,green};
+	writeColors(0xff0000);
+	LoadPresentFixture(ini, migoto::tests::NestedGeometryIni(geometryHash, true), DX12ModLoadReason::UserReload);
+	List oldGeometry(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto oldGeometryEffects = recordGeometry(oldGeometry, traditionalColors.Get());
+	Require(submit(oldGeometry) == firstGeometry && oldGeometryEffects == migoto::tests::nestedGeometryWithAbort,
+		"named geometry inherits the element PSO, local staged IA and phase, and returns nested abort to its caller");
+	writeColors(0xff00);
+	LoadPresentFixture(ini, migoto::tests::NestedGeometryIni(geometryHash, false), DX12ModLoadReason::UserReload);
+	Require(submit(oldGeometry) == firstGeometry, "replaying the old geometry keeps the old upload, program and admitted calls");
+	List newGeometry(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto newGeometryEffects = recordGeometry(newGeometry, streamColors.Get());
+	Require(submit(newGeometry) == secondGeometry && newGeometryEffects == migoto::tests::nestedGeometryWithoutAbort,
+		"reloaded geometry without abort runs the named draws on a stream PSO and charges the quota once per shader");
+	writeColors(0xff0000);
+	LoadPresentFixture(ini, "[ShaderRegexGeometryOnly]\nshader_model=ps_5_0\npost run=CustomShaderGeometryOnly\n"
+		"[CustomShaderGeometryOnly]\nvs=vertex-colors.hlsl\nps=geometry-colors.hlsl\nrun=CommandListGeometryOnly\n"
+		"[CommandListGeometryOnly]\nrun=CommandListGeometrySlot\n[CommandListGeometrySlot]\nvb31=ResourceGeometryColors\ndraw=3,0\n"
+		"[ResourceGeometryColors]\ntype=Buffer\nstride=8\nfilename=vertex-colors.buf\n", DX12ModLoadReason::UserReload);
+	List geometryOnly(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordColors(geometryOnly, streamColors.Get());
+	Require(submit(geometryOnly) == std::array<UINT,width>{green,drawnBlue,drawnBlue,drawnBlue,drawnBlue,drawnBlue,drawnBlue,black,green},
+		"a regex-only game shader tracks fixed slots in its grandchild without a getter or indexed draw");
+	std::filesystem::remove(dir / "geometry-colors.hlsl");
 	LoadPresentFixture(ini, "");
 	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
 		L"strip.hlsl", L"coverage.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",

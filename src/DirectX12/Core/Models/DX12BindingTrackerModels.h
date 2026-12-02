@@ -283,6 +283,7 @@ public:
 class FlatBufferRow
 {
 public:
+	UINT64 resourceIdentityLimit = 0;
 	std::string role;
 	std::string skinningClass;
 	UINT64 eventSerial = 0;
@@ -483,7 +484,7 @@ public:
 	// Resolves deferred IA views on a snapshot copy (used by the queue's
 	// full-state packets); safe without the shard lock on a private copy.
 	static void ResolveDeferredIaResourcesForSnapshot(CommandListBindingState *state);
-	static bool BuildEvent(BindingEvent *event, const char *kind, ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state, UINT64 descriptorEpoch, UINT64 captureSessionId = 0);
+	static bool BuildEvent(BindingEvent *event, const char *kind, ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state, UINT64 descriptorEpoch, UINT64 captureSessionId = 0, UINT64 resourceIdentityLimit = 0);
 	static bool BuildEvent(BindingEvent *event, const char *kind, ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state);
 	static void StoreEventLocked(const BindingEvent &event);
 	static void StoreEventLocked(const char *kind, ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state);

@@ -208,24 +208,37 @@ static std::wstring CommandDumpBase(const wchar_t *directory, UINT64 number, con
 	return base;
 }
 
+static bool WriteResourceDescription(FILE *file, const D3D12_RESOURCE_DESC &desc, UINT stride)
+{
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+		if (fprintf(file, "type=Buffer byte_width=%llu stride=%u", desc.Width, stride) < 0)
+			return false;
+	} else {
+		const char *type = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? "Texture1D" : "Texture2D";
+		if (fprintf(file, "type=%s width=%llu height=%u mips=%u array=%u format=\"%s\" "
+			"format_id=%u msaa=%u msaa_quality=%u", type, desc.Width, desc.Height,
+			UINT(desc.MipLevels), UINT(desc.DepthOrArraySize), TexFormatStr(desc.Format), UINT(desc.Format),
+			desc.SampleDesc.Count, desc.SampleDesc.Quality) < 0)
+			return false;
+	}
+	return fprintf(file, " alignment=%llu layout=%u flags=0x%x\n", desc.Alignment, UINT(desc.Layout), UINT(desc.Flags)) > 0;
+}
+
+bool DX12FrameAnalysis::WriteBufferDescription(const std::wstring &path, const D3D12_RESOURCE_DESC &desc, UINT64 captureId)
+{
+	bool exists = false;
+	return PublishNewDumpFile(path, L"wx", [&](FILE *file) {
+		return WriteResourceDescription(file, desc, 0);
+	}, exists, captureId) && !exists;
+}
+
 bool DX12FrameAnalysis::WriteCommandDescription(const wchar_t *directory, UINT64 number, const std::wstring &label,
 	const D3D12_RESOURCE_DESC &desc, UINT stride, UINT64 captureId)
 {
 	const auto name = CommandDumpBase(directory, number, label) + L".dsc";
 	bool skipped = false;
 	return PublishNewDumpFile(name, L"wx", [&](FILE *file) {
-		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-			if (fprintf(file, "type=Buffer byte_width=%llu stride=%u", desc.Width, stride) < 0)
-				return false;
-		} else {
-			const char *type = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? "Texture1D" : "Texture2D";
-			if (fprintf(file, "type=%s width=%llu height=%u mips=%u array=%u format=\"%s\" "
-				"format_id=%u msaa=%u msaa_quality=%u", type, desc.Width, desc.Height,
-				UINT(desc.MipLevels), UINT(desc.DepthOrArraySize), TexFormatStr(desc.Format), UINT(desc.Format),
-				desc.SampleDesc.Count, desc.SampleDesc.Quality) < 0)
-				return false;
-		}
-		return fprintf(file, " alignment=%llu layout=%u flags=0x%x\n", desc.Alignment, UINT(desc.Layout), UINT(desc.Flags)) > 0;
+		return WriteResourceDescription(file, desc, stride);
 	}, skipped, captureId) && !skipped;
 }
 
@@ -1173,11 +1186,11 @@ static DX12FrameAnalysisDumpResult TryDumpBindingTrace(const wchar_t *dir)
 	return result;
 }
 
-static DX12FrameAnalysisDumpResult TryDumpCurrentFrameResources(const wchar_t *dir)
+static DX12FrameAnalysisDumpResult TryDumpCurrentFrameResources(const wchar_t *dir, UINT64 captureId)
 {
 	DX12FrameAnalysisDumpResult result;
 	__try {
-		result = DX12ResourceDump::DumpCurrentFrameResources(dir);
+		result = DX12ResourceDump::DumpCurrentFrameResources(dir, captureId);
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
 		const DWORD exceptionCode = GetExceptionCode();
@@ -1587,7 +1600,7 @@ void DX12DumpFrameAnalysis(UINT64 session)
 		DX12FrameAnalysis::LogJsonFunc("FrameAnalysisSummarySkipped",
 			"\"bindingTrace\":0,\"resourceTable\":1,\"resourceMetadata\":1,\"psoResourceSummary\":1");
 		bindingTrace = TryDumpBindingTrace(dir);
-		resourceFiles = TryDumpCurrentFrameResources(dir);
+		resourceFiles = TryDumpCurrentFrameResources(dir, captureId);
 	}
 	DX12EndFrameAnalysisMetadataCache();
 	DX12FrameAnalysis::FinishCommandReadbacks(dir, captureId);

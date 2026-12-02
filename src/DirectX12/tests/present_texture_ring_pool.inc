@@ -1,0 +1,125 @@
+void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain,
+	const std::filesystem::path &dir)
+{
+	using Input = RecordedControllers;
+	constexpr UINT green = 0xff00ff00, red = 0xff0000ff, blue = 0xffff0000;
+	const auto config = dir / L"pool-phases.ini";
+	const auto source = dir / L"pool-source.dds";
+	const auto defaults = dir / L"pool-default.dds";
+	WriteSinglePixelDds(defaults, green);
+	WriteSinglePixelDds(source, red);
+	std::ofstream(dir / L"pool-vs.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position"
+		"{return float4(i==1?3:-1,i==2?3:-1,0,1);}";
+	std::ofstream(dir / L"pool-ps.hlsl") << "Texture2D<float4> tex:register(t3);"
+		"float4 main(float4 p:SV_Position):SV_Target{return tex.Load(int3(0,0,0));}";
+	const auto load = [&](const char *commands, DX12ModLoadReason reason) {
+		std::ofstream ini(config);
+		ini << "[Constants]\nglobal $presses=0\nglobal $releases=0\nglobal $paint=1\n" << commands
+			<< "[ResourceSelected]\nfilename=pool-default.dds\ncolor_space=linear\n"
+			"[ResourcePaint]\nfilename=pool-source.dds\ncolor_space=linear\n"
+			"[PoolPaint]\npool_size=2\nfilename=pool-default.dds\ncolor_space=linear\n"
+			"[CustomShaderShow]\nvs=pool-vs.hlsl\nps=pool-ps.hlsl\ncull=none\no0=set_viewport bb\n"
+			"ps-t3=ResourceSelected\ndraw=3,0\n";
+		ini.close();
+		Require(DX12ModRuntimeLoad(config.c_str(), nullptr, nullptr, nullptr, reason, Input::Read),
+			"load Key and independent Present pool references");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	const auto pixels = [&](UINT expected, const char *description) {
+		const auto values = ReadPresentPixels(device, queue, chain);
+		if (values != std::array{expected, expected})
+			fprintf(stderr, "%s: %08x %08x expected %08x\n", description, values[0], values[1], expected);
+		Require(values == std::array{expected, expected}, description);
+	};
+	constexpr auto key = "[KeyPaint]\nkey=XB2_A\ntype=hold\nrun=CommandListChoose\n[CommandListChoose]\n"
+		"$presses=$presses+1\nlocal $i=-1.9\nPoolPaint[$i]=unless_null ResourcePaint ref\n"
+		"PoolPaint[inf]=null\nResourceSelected=ref PoolPaint[$i+5]\n"
+		"post $releases=$releases+1\npost local $j=3\npost PoolPaint[$j]=null unless_null\n"
+		"post ResourceSelected=ref PoolPaint[1]\n[Present]\npost run=CustomShaderShow\n";
+	Input::hardware = {};
+	auto &port = Input::hardware.slots[1];
+	port.connected = true;
+	load(key, DX12ModLoadReason::Initial);
+	const auto present = [&] { Check(chain->Present(0, 0)); };
+	present();
+	pixels(green, "before key press the named texture contains the file default");
+	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
+	present();
+	present();
+	pixels(red, "a physical key press loads the previously unused file using its local Ring index");
+	MigotoCommandVmUtils::State vm;
+	Require(vm.Evaluate(L"$presses") == 1 && vm.Evaluate(L"$releases") == 0, "a held trigger executes the pool write once");
+	port.state.Gamepad.wButtons = 0;
+	present();
+	present();
+	pixels(0, "key release clears the slot and publishes its null view");
+	Require(vm.Evaluate(L"$presses") == 1 && vm.Evaluate(L"$releases") == 1, "the release runs the post phase once");
+	// ServicePresent runs inside the wrapper with the native swap chain.
+	ComPtr<IDXGISwapChain> activeChain;
+	Check(DX12Wrapper::Unwrap(chain)->QueryInterface(IID_PPV_ARGS(&activeChain)));
+	const auto inject = [&](const char *phase) {
+		const auto reply = DX12Mcp::ModKey(L"KeyPaint", 0, phase, activeChain.Get());
+		Require(reply.find("\"active\"") != std::string::npos, "dispatch a registered MCP hold");
+	};
+	inject("press");
+	inject("press");
+	present();
+	pixels(red, "the physical poll preserves an injected press and its texture");
+	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
+	present();
+	inject("release");
+	present();
+	pixels(red, "releasing remote input while physical input is held retains the texture");
+	port.state.Gamepad.wButtons = 0;
+	present();
+	pixels(0, "the final physical release publishes null");
+	Require(vm.Evaluate(L"$presses") == 2 && vm.Evaluate(L"$releases") == 2,
+		"overlapping physical and repeated remote input deliver one pair of edges");
+
+	inject("press");
+	load(key, DX12ModLoadReason::UserReload);
+	present();
+	pixels(green, "F10 retires the injected hold and the captured slot together");
+	Require(vm.Evaluate(L"$presses") == 0 && vm.Evaluate(L"$releases") == 0,
+		"the first post-reload poll leaves the new hold untouched");
+	load("[KeyPaint]\nkey=Q\ntype=hold\ndelay=8\nrelease_delay=6\nrun=CommandListDelayed\n"
+		"[CommandListDelayed]\n$presses=$presses+1\npost $releases=$releases+1\n", DX12ModLoadReason::UserReload);
+	const auto sample = [&](UINT tick, bool down) {
+		Bunny::MigotoKeyBindingUtils::ProcessBindings(gKeyBindings, gKeyFrame,
+			[down](int vk) { return down && vk == 'Q'; }, {},
+			[&](const std::wstring &list, bool post) { DX12CommandListExecutor::RunKeyCommandPhase(list, post, 0, activeChain.Get()); },
+			[tick] { return tick; });
+	};
+	sample(100, true);
+	inject("press");
+	sample(107, true);
+	Require(vm.Evaluate(L"$presses") == 0, "overlap with a pending physical press preserves its delay");
+	sample(108, true);
+	inject("release");
+	sample(109, false);
+	sample(114, false);
+	Require(vm.Evaluate(L"$presses") == 1 && vm.Evaluate(L"$releases") == 0,
+		"physical release remains pending until its own deadline");
+	sample(115, false);
+	Require(vm.Evaluate(L"$releases") == 1, "physical release matures once after remote release");
+
+	constexpr auto phase = "[Present]\nrun=CommandListStage\npost run=CommandListShow\n[CommandListStage]\n"
+		"local $i=3\nif $paint\nPoolPaint[$i]=ref ResourcePaint\n$paint=0\nendif\n"
+		"ResourceSelected=ref PoolPaint[$i]\nResourceSelected=ref PoolPaint[inf] unless_null\n"
+		"[CommandListShow]\npost local $slot=-1\npost PoolPaint[$slot]=null\npost run=CustomShaderShow\n";
+	load(phase, DX12ModLoadReason::UserReload);
+	present();
+	// F10 retires the configuration after the old Present has recorded its back buffer.
+	// Read its pixels after retirement, before another frame can overwrite the buffer.
+	WriteSinglePixelDds(source, blue);
+	load(phase, DX12ModLoadReason::UserReload);
+	pixels(red, "a submitted Present retains its selected view across F10");
+	present();
+	pixels(blue, "new Present pre and post phases see the reloaded texture and preserve their captured view");
+	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "pool expressions execute directly at Present");
+	present();
+	pixels(0, "the next pre phase observes the preceding post clear");
+	Input::hardware = {};
+	for (const auto *name : {L"pool-vs.hlsl", L"pool-ps.hlsl", L"pool-source.dds", L"pool-default.dds", L"pool-phases.ini"})
+		std::filesystem::remove(dir / name);
+}

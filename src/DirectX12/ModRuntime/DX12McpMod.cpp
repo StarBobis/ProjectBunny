@@ -73,7 +73,7 @@ std::string ModHotkeys(unsigned offset)
 	});
 }
 
-std::string ModKey(std::wstring_view id, unsigned index, std::string_view phase)
+std::string ModKey(std::wstring_view id, unsigned index, std::string_view phase, IDXGISwapChain *swapChain)
 {
 	if (phase != "press" && phase != "release" && phase != "tap")
 		return Error("Expected tap, press or release.");
@@ -93,8 +93,8 @@ std::string ModKey(std::wstring_view id, unsigned index, std::string_view phase)
 			return Error("The current input settings block this action.");
 		if (phase == "tap" && trigger.injectedDown)
 			return Error("Release this trigger before tapping it.");
-		auto run = [](const std::wstring &list, bool post) {
-			DX12CommandListExecutor::RunKeyCommandPhase(list, post);
+		auto run = [swapChain](const std::wstring &list, bool post) {
+			DX12CommandListExecutor::RunKeyCommandPhase(list, post, 0, swapChain);
 		};
 		if (phase != "release")
 			Bindings::InjectBinding(binding, trigger, gKeyFrame, true, run);

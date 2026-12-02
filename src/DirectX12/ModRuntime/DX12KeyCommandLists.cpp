@@ -25,6 +25,7 @@ Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool post, unsigned depth, IDXGISwapChain *swapChain)
 {
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	const auto generation = DX12ModGetReloadGenerationFast();
 	const auto *snapshot = LoadCommandExecutionRuntimeSnapshot();
 	const auto *limits = snapshot ? snapshot->frameLimits.get() : nullptr;
 	const auto runChild = [&](const Bunny::CommandListAction &action, bool childPost, const auto &run, MigotoCommandVmUtils::State &vm) {
@@ -43,10 +44,12 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 		[&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
 			if (ApplyDx12CommandVmAction(vm, action, false, limits) || action.kind != Bunny::CommandListActionKind::ResourceAssignment)
 				return;
-			if (!device && swapChain && action.preparedResourceReference && !action.preparedResourceReference->target.empty())
+			const bool readsSource = action.poolReference ? !action.poolReference->source.name.empty() :
+				action.preparedResourceReference && !action.preparedResourceReference->target.empty();
+			if (!device && swapChain && readsSource)
 				swapChain->GetDevice(IID_PPV_ARGS(&device));
 			Bunny::ResourceCopyAdmission admission(limits, action.resource);
-			if (!AssignNamedReference(action, device.Get(), nullptr, nullptr, {}, &admission))
+			if (!AssignNamedReference(action, device.Get(), nullptr, nullptr, generation, &admission, &vm))
 				DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S (no GPU context in Key)", action.value.c_str());
 		}, depth, runChild);
 }

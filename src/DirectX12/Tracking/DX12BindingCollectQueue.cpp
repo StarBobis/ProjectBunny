@@ -569,6 +569,7 @@ bool DX12BindingCollectQueue::EnqueueStateEvent(
 	task.commandList = commandList;
 	task.eventKind = kind;
 	task.descriptorEpoch = descriptorEpoch;
+	task.resourceIdentityLimit = gResourceIdentityGeneration.load(std::memory_order_relaxed);
 	task.captureSessionId = captureSessionId;
 	DX12_PROF_COUNT("Rm.BindingEventsRecorded");
 	DX12_PROF_COUNT("Rm.DescriptorEpochWrites");
@@ -596,6 +597,7 @@ bool DX12BindingCollectQueue::EnqueueDrawEvent(
 	task.commandList = commandList;
 	task.eventKind = kind;
 	task.descriptorEpoch = descriptorEpoch;
+	task.resourceIdentityLimit = gResourceIdentityGeneration.load(std::memory_order_relaxed);
 	task.captureSessionId = captureSessionId;
 	task.drawId = drawId;
 	task.vertexCountPerInstance = vertexCountPerInstance;
@@ -628,6 +630,7 @@ bool DX12BindingCollectQueue::EnqueueDispatchEvent(
 	task.commandList = commandList;
 	task.eventKind = "dispatch";
 	task.descriptorEpoch = descriptorEpoch;
+	task.resourceIdentityLimit = gResourceIdentityGeneration.load(std::memory_order_relaxed);
 	task.captureSessionId = captureSessionId;
 	task.dispatchId = dispatchId;
 	task.threadGroupCountX = threadGroupCountX;
@@ -946,7 +949,7 @@ void DX12BindingCollectQueue::ProcessDeltaEventTask(
 			task->commandList,
 			state,
 			task->descriptorEpoch,
-			task->captureSessionId))
+			task->captureSessionId, task->resourceIdentityLimit))
 		return;
 	DX12_PROF_CPU_STAGE(
 		"BindingCollectQueue",

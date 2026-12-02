@@ -183,6 +183,27 @@ ps-t3 = ResourceSelected
 
 F10 重新加载池声明，后续录制从新的模板开始读取。已经录制的命令仍持有当时绑定的纹理。当前命令支持文件纹理和空纹理模板的 `ref` 赋值，着色器通过示例中的普通命名资源绑定。纹理槽需使用缺省的无限保留时间和无限复制次数；显式设定 `pool_expiration_timeout_frames = -1` 或 `max_copies_per_frame = 0` 也可使用。
 
+按键与独立 `[Present]` 也能读写同一组槽。例如，在上述配置中加入以下按键，按住 Q 时把红色写入槽 1，松开时清空。Present 在当前阶段使用自己的局部变量选取槽，再把当时的视图交给 `CustomShaderShow` 绘制。
+
+```ini
+[KeyPaint]
+key = Q
+type = hold
+run = CommandListChoosePaint
+
+[CommandListChoosePaint]
+local $i = -1.9
+PoolPaint[$i] = ref ResourceRed
+post PoolPaint[1] = null
+
+[Present]
+local $i = 3
+ResourceSelected = ref PoolPaint[$i]
+post run = CustomShaderShow
+```
+
+`CustomShaderShow` 的像素着色器可通过 `ps-t3 = ResourceSelected` 读取选中的纹理。后续阶段重新绑定或清空池槽时，已经保存到 `ResourceSelected` 的视图仍然有效。
+
 ## 保存纹理副本
 
 ```ini

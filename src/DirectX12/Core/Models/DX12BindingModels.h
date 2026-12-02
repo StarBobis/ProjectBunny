@@ -48,6 +48,7 @@ public:
 class DX12FrameResourceBinding
 {
 public:
+	UINT64 resourceIdentityLimit = 0;
 	UINT64 eventSerial = 0;
 	UINT64 drawId = 0;
 	UINT64 dispatchId = 0;
@@ -76,6 +77,7 @@ public:
 class DX12FrameIaBufferBinding
 {
 public:
+	UINT64 resourceIdentityLimit = 0;
 	std::string role;
 	std::string skinningClass;
 	UINT64 eventSerial = 0;
@@ -344,6 +346,8 @@ public:
 	UINT64 drawId = 0;
 	UINT64 dispatchId = 0;
 	UINT64 descriptorEpoch = 0;
+	// A later allocation may reuse this event's GPU VA before Present.
+	UINT64 resourceIdentityLimit = 0;
 	ID3D12GraphicsCommandList *commandList = nullptr;
 	ID3D12PipelineState *pipelineState = nullptr;
 	ID3D12RootSignature *graphicsRootSignature = nullptr;

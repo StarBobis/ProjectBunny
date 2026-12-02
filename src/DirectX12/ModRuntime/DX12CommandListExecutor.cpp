@@ -1786,8 +1786,8 @@ DX12IaHashState EmptyIaHashState()
 }
 
 
-std::optional<std::wstring> DX12CommandListExecutor::ResolveTexturePoolOperand(const Bunny::TexturePoolOperand &operand,
-	const std::wstring &iniNamespace, MigotoCommandVmUtils::State &vm)
+static std::optional<std::wstring> ResolveTexturePoolOperand(const Bunny::TexturePoolOperand &operand,
+	const std::wstring &iniNamespace, MigotoCommandVmUtils::State &vm, UINT64 generation)
 {
 	if (operand.index.empty())
 		return operand.name;
@@ -1813,11 +1813,11 @@ std::optional<std::wstring> DX12CommandListExecutor::ResolveTexturePoolOperand(c
 	// own file allocation on first access and follows normal generation retirement.
 	auto name = L"\x1f" + poolName + L"[" + std::to_wstring(*slot) + L"]";
 	AcquireSRWLockShared(&gModLock);
-	const bool ready = mReloadGeneration == gReloadGeneration && gModResources.contains(name);
+	const bool ready = generation == gReloadGeneration && gModResources.contains(name);
 	ReleaseSRWLockShared(&gModLock);
 	if (!ready) {
 		AcquireSRWLockExclusive(&gModLock);
-		if (mReloadGeneration != gReloadGeneration) {
+		if (generation != gReloadGeneration) {
 			ReleaseSRWLockExclusive(&gModLock);
 			return {};
 		}
@@ -1830,47 +1830,53 @@ std::optional<std::wstring> DX12CommandListExecutor::ResolveTexturePoolOperand(c
 	return name;
 }
 
-void DX12CommandListExecutor::ApplyTexturePoolReference(const Bunny::CommandListAction &action,
-	const Bunny::CommandFrameLimits *limits, MigotoCommandVmUtils::State &vm)
+static void ApplyTexturePoolReference(const Bunny::CommandListAction &action, MigotoCommandVmUtils::State &vm,
+	ID3D12Device *device, ID3D12GraphicsCommandList *list, DX12CustomComputeSession *session,
+	UINT64 generation, Bunny::ResourceCopyAdmission *admission)
 {
 	const auto &ref = *action.poolReference;
-	const auto source = ResolveTexturePoolOperand(ref.source, action.iniNamespace, vm);
+	const auto source = ResolveTexturePoolOperand(ref.source, action.iniNamespace, vm, generation);
 	if (!source)
 		return;
 	std::shared_ptr<const DX12TextureView> view;
 	if (!source->empty()) {
 		const auto name = gResourceAliases.Resolve(*source);
-		const auto state = DX12DrawTextureCaptureUtils::ReadNamedView(mDevice, mCommandList, mComputeSession.get(), name, view);
+		const auto state = DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, name, view);
 		if (state == DX12NamedTextureResult::OtherResource || state == DX12NamedTextureResult::Unavailable)
 			return;
 	}
 	if (!view && ref.unlessNull && !ref.source.name.empty())
 		return;
-	const auto destination = ResolveTexturePoolOperand(ref.destination, action.iniNamespace, vm);
+	const auto destination = ResolveTexturePoolOperand(ref.destination, action.iniNamespace, vm, generation);
 	if (!destination || destination->empty())
 		return;
-	Bunny::ResourceCopyAdmission admission(limits, *destination);
-	if (view && !admission.Enter())
+	if (view && admission && !admission->Enter())
 		return;
-	if (!DX12DrawTextureCaptureUtils::Save(*destination, view, mReloadGeneration))
+	if (!DX12DrawTextureCaptureUtils::Save(*destination, view, generation))
 		return;
 	const auto normalized = Bunny::IniDocumentText::ToLower(*destination);
-	if (mComputeSession)
-		mComputeSession->snapshots.erase(normalized);
-	if (mCommandList)
-		DX12ForgetRecordingBufferSnapshot(mCommandList, normalized, true);
+	if (session)
+		session->snapshots.erase(normalized);
+	if (list)
+		DX12ForgetRecordingBufferSnapshot(list, normalized, true);
 }
 
 // A named texture reference keeps the current view even if the source name is rebound.
 bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device,
 	ID3D12GraphicsCommandList *list, DX12CustomComputeSession *session, std::optional<UINT64> generation,
-	Bunny::ResourceCopyAdmission *admission)
+	Bunny::ResourceCopyAdmission *admission, MigotoCommandVmUtils::State *vm)
 {
+	const auto current = generation.value_or(DX12ModGetReloadGenerationFast());
+	if (action.poolReference) {
+		if (!vm)
+			return false;
+		ApplyTexturePoolReference(action, *vm, device, list, session, current, admission);
+		return true;
+	}
 	const auto reference = action.preparedResourceReference ? action.preparedResourceReference :
 		Bunny::MigotoCommandListParserText::PrepareNamedReference(action.resource, action.value, action.iniNamespace);
 	if (!reference)
 		return false;
-	const auto current = generation.value_or(DX12ModGetReloadGenerationFast());
 	const bool clear = reference->target.empty();
 	const auto name = clear ? std::wstring{} : gResourceAliases.Resolve(reference->target);
 	std::shared_ptr<const DX12TextureView> view;

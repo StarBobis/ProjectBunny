@@ -297,6 +297,7 @@ void DX12BindingFrameExport::AddFrameIaBufferRow(
 	FlatBufferRow row;
 	row.role = role ? role : "";
 	row.eventSerial = event.serial;
+	row.resourceIdentityLimit = event.resourceIdentityLimit;
 	row.drawId = event.drawId;
 	row.dispatchId = event.dispatchId;
 	row.psoIndex = event.shaderInfo.psoIndex;
@@ -324,15 +325,15 @@ void DX12BindingFrameExport::AddFrameIaBufferRow(
 	row.topology = event.primitiveTopology;
 	if (!ib)
 		DX12GetPsoInputLayout(row.psoIndex, &row.inputLayout);
-	row.resource = ib ? event.indexBufferResource : event.vertexBufferResources[slot];
+	// The IA bytes are copied after submission, when a later barrier may have
+	// changed their state. Use the event snapshot only to verify the allocation.
 	row.resolved = DX12BindingFrameExport::ResolveIaBufferResourceSummary(
-		viewGpuVa,
-		viewSize,
-		drawGpuVa,
-		drawSize,
-		row.resource,
-		ib ? event.indexBufferResolved : event.vertexBufferResolved[slot],
-		&row.resource);
+		viewGpuVa, viewSize, drawGpuVa, drawSize, {}, false, &row.resource);
+	const auto &captured = ib ? event.indexBufferResource : event.vertexBufferResources[slot];
+	if (captured.resource && (captured.resource != row.resource.resource ||
+		(captured.resourceGeneration && row.resource.resourceGeneration &&
+			captured.resourceGeneration != row.resource.resourceGeneration)))
+		row.resourceIdentityLimit = 0;
 	row.viewOffset = row.resolved ? row.resource.resourceOffset : 0;
 	row.huntHash = huntHash;
 	rows->push_back(row);
@@ -595,6 +596,7 @@ DX12FrameIaBufferBinding DX12BindingFrameExport::FrameIaBufferFromFlatRow(const 
 	buffer.role = row.role;
 	buffer.skinningClass = row.skinningClass;
 	buffer.eventSerial = row.eventSerial;
+	buffer.resourceIdentityLimit = row.resourceIdentityLimit;
 	buffer.drawId = row.drawId;
 	buffer.dispatchId = row.dispatchId;
 	buffer.psoIndex = row.psoIndex;
@@ -942,6 +944,7 @@ bool DX12BindingResourceExport::MakeTableBinding(
 		return false;
 
 	binding->eventSerial = event.serial;
+	binding->resourceIdentityLimit = event.resourceIdentityLimit;
 	binding->drawId = event.drawId;
 	binding->dispatchId = event.dispatchId;
 	binding->psoIndex = event.shaderInfo.psoIndex;
@@ -1122,6 +1125,7 @@ void DX12BindingResourceExport::CollectFrameRootDescriptorBinding(
 
 	DX12FrameResourceBinding binding;
 	binding.eventSerial = event.serial;
+	binding.resourceIdentityLimit = event.resourceIdentityLimit;
 	binding.drawId = event.drawId;
 	binding.dispatchId = event.dispatchId;
 	binding.psoIndex = event.shaderInfo.psoIndex;
@@ -1144,6 +1148,7 @@ void DX12BindingResourceExport::CollectFrameRootDescriptorBinding(
 		// resource-usage granularity without scanning resources in Mod mode.
 		binding.descriptor.kind = DX12BindingResourceExport::ExpectedBindingKind(binding);
 		binding.descriptor.resource = resource.resource;
+		binding.descriptor.viewResourceGeneration = resource.resourceGeneration;
 		binding.descriptor.resourceDesc = resource.resourceDesc;
 		binding.descriptor.hasResourceDesc = true;
 		binding.descriptor.resourceHeapType = resource.resourceHeapType;

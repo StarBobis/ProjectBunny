@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <clocale>
+#include <d3dcompiler.h>
 using namespace dx11_slot_test;
 
 namespace {
@@ -211,11 +212,81 @@ void exercise_dump(DumpFixture& fixture)
     require_batch(static_cast<size_t>(std::distance(std::filesystem::directory_iterator(fixture.output.path), std::filesystem::directory_iterator())) == file_count,
         "dump: analyse_frame gate prevents actual extra files");
 }
+
+void check_bound_buffer_descriptions(DumpFixture &fixture)
+{
+    auto &device = fixture.device;
+    constexpr char shader[] = "cbuffer C:register(b2){float4 c;} float4 main(uint i:SV_VertexID):SV_Position{return c+float4(i,0,0,1);}";
+    ComPtr<ID3DBlob> code;
+    require_batch(SUCCEEDED(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "main", "vs_5_0",
+        0, 0, &code, nullptr)), "bound dump: compile a vertex shader using b2");
+    const UINT64 hash = fnv_64_buf(code->GetBufferPointer(), code->GetBufferSize());
+    require_batch(G->mShaderOverrideMap.try_emplace(hash).second, "bound dump: own the shader tracking rule");
+    ComPtr<ID3D11VertexShader> vs;
+    require_batch(SUCCEEDED(device.device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(),
+        nullptr, &vs)), "bound dump: create the tracked shader");
+    device.wrapper->VSSetShader(vs.Get(), nullptr, 0);
+    auto cb = buffer(device, 512, D3D11_BIND_CONSTANT_BUFFER);
+    auto vb = buffer(device, 96, D3D11_BIND_VERTEX_BUFFER);
+    auto ib = buffer(device, 12, D3D11_BIND_INDEX_BUFFER);
+    const UINT16 indices[] = {0, 0, 1, 2, 0, 0};
+    device.context->UpdateSubresource(ib.Get(), 0, nullptr, indices, 0, 0);
+    ID3D11Buffer *constant = cb.Get(), *vertex = vb.Get();
+    UINT first = 16, count = 16, stride = 16, offset = 16;
+    device.context->VSSetConstantBuffers1(2, 1, &constant, &first, &count);
+    device.wrapper->IASetVertexBuffers(0, 1, &vertex, &stride, &offset);
+    device.wrapper->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 2);
+    device.wrapper->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    FrameAnalysisOptions roles = FrameAnalysisOptions::DUMP_CB;
+    roles |= FrameAnalysisOptions::DUMP_VB;
+    roles |= FrameAnalysisOptions::DUMP_IB;
+    const auto draw = [&](FrameAnalysisOptions formats) {
+        auto options = roles;
+        options |= formats;
+        G->cur_analyse_options = G->def_analyse_options = options;
+        device.wrapper->DrawIndexed(3, 0, 0);
+    };
+    const auto files = [&] {
+        std::map<unsigned, unsigned> widths;
+        unsigned binaries = 0;
+        for (const auto &entry : std::filesystem::directory_iterator(fixture.output.path)) {
+            if (entry.path().extension() == L".buf")
+                ++binaries;
+            if (entry.path().extension() != L".dsc")
+                continue;
+            const auto name = entry.path().filename().wstring();
+            unsigned width = name.find(L"-vs-cb2-") != name.npos ? 512 :
+                name.find(L"-vb0-") != name.npos ? 96 : name.find(L"-ib-") != name.npos ? 12 : 0;
+            std::string line;
+            std::ifstream input(entry.path());
+            std::getline(input, line);
+            require_batch(width && line.find("type=Buffer byte_width=" + std::to_string(width) + " ") == 0 &&
+                line.find("stride=0") != line.npos, "bound dump: CB/VB/IB use the native allocation description");
+            ++widths[width];
+        }
+        return std::make_pair(widths, binaries);
+    };
+    draw(FrameAnalysisOptions::FMT_BUF_BIN);
+    require_batch(files().first.empty(), "bound dump: omit descriptions when desc is absent");
+    auto both = FrameAnalysisOptions::FMT_BUF_BIN;
+    both |= FrameAnalysisOptions::FMT_DESC;
+    draw(both);
+    const auto combined = files();
+    require_batch(combined.first == std::map<unsigned, unsigned>{{12, 1}, {96, 1}, {512, 1}},
+        "bound dump: save one description for each bound buffer");
+    draw(FrameAnalysisOptions::FMT_DESC);
+    const auto descriptions = files();
+    require_batch(descriptions.first == std::map<unsigned, unsigned>{{12, 2}, {96, 2}, {512, 2}} &&
+        descriptions.second == combined.second, "bound dump: desc alone adds no binary payloads");
+    G->mShaderOverrideMap.erase(hash);
+}
 } // namespace
 
 void test_dx11_dump_range_regression()
 {
     std::filesystem::path output;
+    { DumpFixture fixture; check_bound_buffer_descriptions(fixture); }
     { DumpFixture fixture; output = fixture.output.path; exercise_dump(fixture); }
     require_batch(!std::filesystem::exists(output), "dump: all real output/log/dedup files cleaned under exclusive build fixture");
 }

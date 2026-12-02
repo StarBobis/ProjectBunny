@@ -134,14 +134,14 @@ std::string StageGates()
 	return result + "]}";
 }
 
-std::string Key(std::string_view key, std::string_view phase, unsigned trigger, bool confirm)
+std::string Key(std::string_view key, std::string_view phase, unsigned trigger, bool confirm, IDXGISwapChain *swapChain)
 {
 	const auto id = Wide(key);
 	const auto action = DX12HuntingHotkeys::FindAction(id);
 	if (!action && !DX12StageGates::Enabled(DX12StageGates::Gate::ModKeys))
 		return Error("Mod key execution is disabled by the active DX12 gates.");
 	if (!action)
-		return ModKey(id, trigger, phase);
+		return ModKey(id, trigger, phase, swapChain);
 	if (phase != "tap")
 		return Error("Built-in actions accept the tap phase.");
 	const auto bits = static_cast<DX12UiActionBits>(action);
@@ -180,7 +180,7 @@ std::string Key(std::string_view key, std::string_view phase, unsigned trigger, 
 	return Status();
 }
 
-std::string Dispatch(std::string_view request)
+std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 {
 	std::vector<std::string_view> fields;
 	while (true) {
@@ -215,7 +215,7 @@ std::string Dispatch(std::string_view request)
 		return offset ? ModHotkeys(offset) :
 			"{\"builtins\":" + DX12HuntingHotkeys::Instance().Describe() + ",\"mod\":" + ModHotkeys(0) + "}";
 	if (command == "KEY" && fields.size() == 5 && unsignedArg(3, argument) && unsignedArg(4, flag) && flag <= 1)
-		return Key(fields[1], fields[2], argument, flag != 0);
+		return Key(fields[1], fields[2], argument, flag != 0, swapChain);
 	if (command == "FRAME_METADATA" && fields.size() == 1) {
 		if (!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory))
 			return Error("Full frame analysis requires descriptor tracking.");
@@ -427,7 +427,7 @@ void Close()
 	}
 }
 
-void ServicePresent()
+void ServicePresent(IDXGISwapChain *swapChain)
 {
 	// Previously submitted query heaps must retire even after a reload
 	// disables MCP, and pipe contention must not extend the capture.
@@ -485,7 +485,7 @@ void ServicePresent()
 		}
 		activity = now;
 		try {
-			pendingReply = Dispatch(std::string_view(buffer, read));
+			pendingReply = Dispatch(std::string_view(buffer, read), swapChain);
 			if (pendingReply.size() > PipeBytes)
 				pendingReply = Error("Response exceeds the pipe budget.");
 		} catch (const std::exception &) {

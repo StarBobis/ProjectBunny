@@ -1095,6 +1095,23 @@ ID3D12Resource *DX12AcquireCbvAllocation(UINT64 address, DX12BufferResourceSumma
 	return resource;
 }
 
+bool DX12FrameAnalysis::GetBoundBufferDescription(UINT64 address, ID3D12Resource *expectedResource,
+	UINT64 expectedGeneration, UINT64 resourceIdentityLimit, D3D12_RESOURCE_DESC &desc)
+{
+	if (!expectedResource || !resourceIdentityLimit)
+		return false;
+	DX12BufferResourceSummary allocation;
+	Microsoft::WRL::ComPtr<ID3D12Resource> live;
+	live.Attach(DX12AcquireCbvAllocation(address, allocation));
+	// The recorded VA or COM address can be reused before Present. Wrapper
+	// summaries may lack a generation; the recording-time upper bound still applies.
+	if (!live || live.Get() != expectedResource || allocation.resourceGeneration > resourceIdentityLimit ||
+		(expectedGeneration && allocation.resourceGeneration != expectedGeneration))
+		return false;
+	desc = live->GetDesc();
+	return desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc.Width;
+}
+
 void DX12GetRetainedTrackedResourceSnapshot(std::vector<DX12ResourceSummary> *resources)
 {
 	if (!resources)

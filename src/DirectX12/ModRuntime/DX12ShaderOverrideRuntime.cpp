@@ -2279,6 +2279,26 @@ void DX12CommandListExecutor::SetGameVertexBuffer(const Bunny::CommandListAction
 	}
 }
 
+// Named sections keep private locals across their pre/post calls during one invocation.
+class DrawCommandFrames {
+public:
+	explicit DrawCommandFrames(const MigotoCommandVmUtils::State &caller) : caller(caller) {}
+
+	Bunny::CommandListExecution &operator()(const Bunny::PhasedCommandList &body) const
+	{
+		auto [it, inserted] = frames.try_emplace(&body);
+		if (inserted) {
+			it->second.vm = caller;
+			it->second.vm.PushLocalScope();
+		}
+		return it->second;
+	}
+
+private:
+	const MigotoCommandVmUtils::State &caller;
+	mutable std::unordered_map<const Bunny::PhasedCommandList *, Bunny::CommandListExecution> frames;
+};
+
 void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDrawMatch &match, bool post)
 {
 	observedDynamicCommandState = true;
@@ -2286,15 +2306,7 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 		return;
 	const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
 	const auto *limits = snapshot ? snapshot->frameLimits.get() : nullptr;
-	std::unordered_map<const Bunny::PhasedCommandList *, Bunny::CommandListExecution> frames;
-	const auto frameFor = [&](const Bunny::PhasedCommandList &body) -> Bunny::CommandListExecution & {
-		auto [it, inserted] = frames.try_emplace(&body);
-		if (inserted) {
-			it->second.vm = mVm;
-			it->second.vm.PushLocalScope();
-		}
-		return it->second;
-	};
+	const DrawCommandFrames frameFor(mVm);
 	const auto apply = [&](auto &vm, const Bunny::CommandListAction &action) {
 		if (ApplyDx12CommandVmAction(vm, action, false, limits))
 			return;
@@ -2361,46 +2373,63 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 	UINT invalidVertexSlots = 0;
 	if (spec.hasTopology)
 		invocation.topology = Bunny::DX12CustomShaderPipelineAssembler::TopologyForBind(spec.topology, spec.patchControlPoints);
-	CommandVmRunScope scope(&mVm, false);
-	const auto runPhase = [&](const auto &actions) {
-		for (const auto &action : actions) {
-			if (action.kind == Kind::ControlFlow || action.kind == Kind::LocalVariableAssignment) {
-				ApplyDx12CommandVmAction(mVm, action, false);
-			} else if (!mVm.Active()) {
-				continue;
-			} else if (action.kind == Kind::HandlingAbort) {
-				return false;
-			} else if (action.kind == Kind::SignalPreset && action.presetCommand) {
-				invocation.presets.push_back(action.presetCommand);
-			} else if (action.kind == Kind::SetIndexBuffer) {
-				indexBuffer = DX12CaptureGameIndexBuffer(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action.resource);
-			} else if (action.kind == Kind::SetVertexBuffer) {
-				SetGameVertexBuffer(action, invalidVertexSlots);
-			} else if (action.kind == Kind::Draw || action.kind == Kind::DrawIndexed) {
-				DX12ModIaReplacement::GameShaderDraw draw;
-				if (!ResolveDraw(action, draw) || !draw.count || (draw.explicitInstances && !draw.instanceCount))
-					continue;
-				if (invalidVertexSlots)
-					continue;
-				draw.vertexBuffers = mGameVertexBuffers;
-				if (draw.indexed && indexBuffer) {
-					if (!indexBuffer->resource)
-						continue;
-					draw.indexResource = indexBuffer->resource;
-					draw.indexView = {draw.indexResource->GetGPUVirtualAddress(), static_cast<UINT>(indexBuffer->byteWidth), indexBuffer->format};
-				}
-				if (!draw.explicitInstances)
-					draw.instanceCount = 1;
-				draw.explicitInstances = true;
-				draw.callerPipeline = pipeline;
-				draw.blendFactor = spec.blendFactor;
-				draw.blendFactorMask = spec.blendFactorMask;
-				invocation.draws.push_back(std::move(draw));
+	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
+		if (action.kind == Kind::LocalVariableAssignment) {
+			ApplyDx12CommandVmAction(vm, action, false);
+		} else if (action.kind == Kind::SignalPreset && action.presetCommand) {
+			invocation.presets.push_back(action.presetCommand);
+		} else if (action.kind == Kind::SetIndexBuffer) {
+			indexBuffer = DX12CaptureGameIndexBuffer(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action.resource);
+		} else if (action.kind == Kind::SetVertexBuffer) {
+			SetGameVertexBuffer(action, invalidVertexSlots);
+		} else if (action.kind == Kind::Draw || action.kind == Kind::DrawIndexed) {
+			DX12ModIaReplacement::GameShaderDraw draw;
+			observedDynamicCommandState |= !action.drawExpressions.empty();
+			if (!ResolveDx12Draw(vm, action, draw) || !draw.count || (draw.explicitInstances && !draw.instanceCount) || invalidVertexSlots)
+				return;
+			draw.vertexBuffers = mGameVertexBuffers;
+			if (draw.indexed && indexBuffer) {
+				if (!indexBuffer->resource)
+					return;
+				draw.indexResource = indexBuffer->resource;
+				draw.indexView = {draw.indexResource->GetGPUVirtualAddress(), static_cast<UINT>(indexBuffer->byteWidth), indexBuffer->format};
 			}
+			if (!draw.explicitInstances)
+				draw.instanceCount = 1;
+			draw.explicitInstances = true;
+			draw.callerPipeline = pipeline;
+			draw.blendFactor = spec.blendFactor;
+			draw.blendFactorMask = spec.blendFactorMask;
+			invocation.draws.push_back(std::move(draw));
 		}
-		return true;
 	};
-	const bool completed = runPhase(spec.gameDrawBody->pre) && runPhase(spec.gameDrawBody->post);
+	const auto &body = *spec.gameDrawBody;
+	bool completed;
+	if (body.callsChildren) {
+		const DrawCommandFrames frameFor(mVm);
+		const auto run = [&](bool post) {
+			return Bunny::RunPhasedCommandList(*body.lists, spec.section, post, frameFor,
+				[](const auto &) { return true; }, apply, 0, Bunny::RunNamedCpuChild{});
+		};
+		completed = run(false) && run(true);
+	} else {
+		CommandVmRunScope scope(&mVm, false);
+		const auto run = [&](const auto &actions) {
+			for (const auto &action : actions) {
+				if (action.kind == Kind::ControlFlow) {
+					ApplyDx12CommandVmAction(mVm, action, false);
+					continue;
+				}
+				if (!mVm.Active())
+					continue;
+				if (action.kind == Kind::HandlingAbort)
+					return false;
+				apply(mVm, action);
+			}
+			return true;
+		};
+		completed = run(body.root->pre) && run(body.root->post);
+	}
 	mGameVertexBuffers.clear();
 	if (!invocation.draws.empty()) {
 		invocation.precedingDraws = mReplacement->draws.size();

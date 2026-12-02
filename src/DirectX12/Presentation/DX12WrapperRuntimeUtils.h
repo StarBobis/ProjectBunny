@@ -24,7 +24,7 @@ public:
 		// its signals together with the elements that actually reach the queue.
 		call.settlePresetsAfterOverlay = keysProcessed && DX12ModHasDrawTriggeredPresentPresets();
 		if (keysProcessed) {
-			input = DXGIHookRuntime::ConsumeUiActionsForFrame();
+			input = DXGIHookRuntime::ConsumeUiActionsForFrame(swapChain);
 			if (call.settlePresetsAfterOverlay)
 				DX12ModCaptureFrameKeyboard(input);
 			else
@@ -32,7 +32,7 @@ public:
 		}
 		const bool composed = DX12ModRunPresentPhase(swapChain, call, false);
 		if (!keysProcessed)
-			input = DXGIHookRuntime::ConsumeUiActionsForFrame();
+			input = DXGIHookRuntime::ConsumeUiActionsForFrame(swapChain);
 		return composed;
 	}
 

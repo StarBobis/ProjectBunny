@@ -28,6 +28,7 @@
 #include "tests/IniKeyAbortCases.h"
 #include "tests/IniConstantsAbortCases.h"
 #include "tests/IniGraphicsAbortCases.h"
+#include "tests/IniNestedGeometryCases.h"
 #include "tests/IniPresentPhaseCases.h"
 #include "tests/ShaderRegexPatternCases.h"
 #include "ModRuntime/DX12CustomShaderCompile.h"
@@ -3775,6 +3776,8 @@ void TestNamedResourceFrameLimits(ID3D12Device *device, ID3D12CommandQueue *queu
 	Require(run(1) == L"ResourceA", "reload creates a fresh resource allowance in the same frame");
 }
 
+#include "present_texture_ring_pool.inc"
+
 void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary)
 {
 	using Vm = MigotoCommandVmUtils;
@@ -3958,6 +3961,7 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Require(vm.Evaluate(L"$mixed") == 0, "host-dependent graph is not partially executed at Present");
 	Drain(device, queue);
 	TestPresetsOnPresent(device, chain, secondary, dir, load);
+	TestPresentTextureRingPool(device, queue, chain3.Get(), dir);
 	load("");
 	for (const auto *file : {L"paint-vs.hlsl", L"paint-ps.hlsl", L"params-vs.hlsl", L"params-ps.hlsl",
 		L"params-stage-vs.hlsl", L"params-stage-ps.hlsl", L"params-ordinary.hlsl", L"black.dds", L"white.dds", L"main.ini"})

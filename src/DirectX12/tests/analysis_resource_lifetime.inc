@@ -1,9 +1,55 @@
+static void TestBoundBufferDescriptionLifetime(ID3D12Device *wrapped)
+{
+	D3D12_HEAP_DESC heapDesc{};
+	heapDesc.SizeInBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+	heapDesc.Properties.Type = D3D12_HEAP_TYPE_UPLOAD;
+	heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+	ComPtr<ID3D12Heap> heap;
+	Check(wrapped->CreateHeap(&heapDesc, IID_PPV_ARGS(&heap)));
+	const auto placed = [&](UINT64 width) {
+		D3D12_RESOURCE_DESC desc{};
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		desc.Width = width;
+		desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> result;
+		Check(wrapped->CreatePlacedResource(heap.Get(), 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+			nullptr, IID_PPV_ARGS(&result)));
+		return result;
+	};
+	auto original = placed(1024);
+	auto *first = DX12WrapperRuntimeUtils::UnwrapResource(original.Get());
+	const UINT64 address = original->GetGPUVirtualAddress() + 256;
+	const auto record = [] {
+		BindingEvent event;
+		CommandListBindingState state;
+		Require(DX12BindingTracker::BuildEvent(&event, "draw", nullptr, state), "record a draw resource generation");
+		return event.resourceIdentityLimit;
+	};
+	const UINT64 recorded = record();
+	D3D12_RESOURCE_DESC desc{};
+	Require(DX12FrameAnalysis::GetBoundBufferDescription(address, first, 0, recorded, desc) &&
+		desc.Width == 1024 && desc.Alignment == original->GetDesc().Alignment, "bound buffer description uses native GetDesc");
+	auto alias = placed(512);
+	auto *second = DX12WrapperRuntimeUtils::UnwrapResource(alias.Get());
+	Require(alias->GetGPUVirtualAddress() + 256 == address &&
+		!DX12FrameAnalysis::GetBoundBufferDescription(address, second, 0, record(), desc),
+		"ambiguous live placed resources have no unique binding description");
+	original.Reset();
+	Require(!DX12FrameAnalysis::GetBoundBufferDescription(address, first, 0, recorded, desc) &&
+		!DX12FrameAnalysis::GetBoundBufferDescription(address, second, 0, recorded, desc),
+		"expired native identity and a replacement allocation cannot describe the earlier draw");
+	Require(DX12FrameAnalysis::GetBoundBufferDescription(address, second, 0, record(), desc) && desc.Width == 512,
+		"the next draw can describe the surviving allocation");
+}
+
 void TestAnalysisResourceLifetime(ID3D12Device *device)
 {
 	ComPtr<ID3D12Device> wrapped = device;
 	void *deviceInterface = wrapped.Detach();
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &deviceInterface), "wrap the lifetime fixture device");
 	wrapped.Attach(static_cast<ID3D12Device *>(deviceInterface));
+	TestBoundBufferDescriptionLifetime(wrapped.Get());
 	D3D12_RESOURCE_DESC desc{};
 	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 	desc.Width = desc.Height = 2;
