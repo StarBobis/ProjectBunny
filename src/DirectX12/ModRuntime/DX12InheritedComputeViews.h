@@ -65,7 +65,10 @@ void DX12AddInheritedRead(DX12ComputeResourceSet &reads, const DX12InheritedComp
 struct DX12ComputeSamplerSlot {
 	UINT slot;
 	bool comparison;
+	bool used = true;
 };
+bool DX12AppendStaticSamplerIndices(std::span<const uint8_t> bytecode, const D3D12_SHADER_INPUT_BIND_DESC &binding,
+	std::vector<D3D12_DESCRIPTOR_RANGE> &ranges, std::vector<DX12ComputeSamplerSlot> &slots);
 struct DX12LiveComputeSampler {
 	D3D12_CPU_DESCRIPTOR_HANDLE source{}, destination{};
 	bool comparison = false;

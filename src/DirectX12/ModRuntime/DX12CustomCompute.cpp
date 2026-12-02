@@ -134,11 +134,18 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 
 	auto program = std::make_shared<ComputeProgram>();
 	std::vector<D3D12_DESCRIPTOR_RANGE> ranges, samplerRanges;
+	std::optional<D3D12_SHADER_INPUT_BIND_DESC> unboundedSampler;
 	for (UINT index = 0; index < shader.BoundResources; ++index) {
 		D3D12_SHADER_INPUT_BIND_DESC binding{};
-		if (FAILED(reflection->GetResourceBindingDesc(index, &binding)) ||
-			binding.Space || !binding.BindCount ||
-			binding.BindCount - 1 > UINT_MAX - binding.BindPoint)
+		if (FAILED(reflection->GetResourceBindingDesc(index, &binding)) || binding.Space)
+			return {};
+		if (binding.Type == D3D_SIT_SAMPLER && (!binding.BindCount || binding.BindCount == UINT_MAX)) {
+			if (unboundedSampler || D3D12_SHVER_GET_MAJOR(shader.Version) != 6 || D3D12_SHVER_GET_MINOR(shader.Version) > 5)
+				return {};
+			unboundedSampler = binding;
+			continue;
+		}
+		if (!binding.BindCount || binding.BindCount - 1 > UINT_MAX - binding.BindPoint)
 			return {};
 		if (binding.Type == D3D_SIT_SAMPLER) {
 			if (binding.BindCount > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE - program->samplers.size())
@@ -192,6 +199,9 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 			program->bindings.push_back({type, slot, params, structured, binding.Dimension, raw, constantWindow, usedInlineWords, layout});
 		}
 	}
+	if (unboundedSampler && !DX12AppendStaticSamplerIndices({static_cast<const uint8_t *>(bytes), size},
+			*unboundedSampler, samplerRanges, program->samplers))
+		return {};
 	std::array<D3D12_ROOT_PARAMETER, 2> tables{};
 	UINT tableCount = 0;
 	for (const auto *layout : {&ranges, &samplerRanges}) {

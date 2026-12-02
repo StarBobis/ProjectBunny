@@ -170,6 +170,8 @@ DDS 支持 `Texture1D`、`Texture1DArray`、`Texture2D`、`Texture2DArray`、`Te
 
 独立 CS 可以直接声明采样器。例如，`SamplerState surface : register(s1);` 配合 `tex.SampleLevel(surface, uv, 0)` 会沿用游戏计算阶段 `s1` 的过滤、寻址、边框颜色和 LOD 设置。支持根签名中的静态采样器、游戏采样器描述符表和有界采样器数组（寄存器空间 0）。如果游戏没有声明这个普通采样槽，使用 DX11 的默认线性过滤和 clamp 寻址。[DX11 计算阶段默认采样器](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-cssetsamplers)
 
+SM 6.0–6.5 的独立 CS 也可以声明 `SamplerState taps[] : register(s1);`。例如 `taps[0]` 和 `taps[4]` 分别继承游戏的 `s1` 和 `s5`，未访问的中间槽可以使用其他过滤器。编译后的 DXIL 必须能确定每个下标为常量，且所需描述符必须能放入同一采样器堆。运行时下标或超出堆容量会使该独立派发跳过。
+
 `SamplerComparisonState` 需要游戏同号槽提供比较过滤器。静态采样器类型不匹配或已声明的采样器表未绑定时，该独立派发跳过。易变槽可以在命令列表关闭后填写或更换。每次提交按当时的描述符决定是否执行，`compute_dispatch_succeeded` 表示录制成功。INI 中的 `sampler =` 属于图形像素阶段设置。
 
 独立 CS 也可以省略 `cs-uN`，直接写入游戏计算描述符表中同号的 UAV。例如，`RWBuffer<uint> dst : register(u1);` 会沿用游戏 `u1` 的格式、起始元素和元素数量。纹理 UAV 保留游戏视图的 mip 与切片。有界数组中的每个槽可以分别继承、指定 Mod 资源，或用 `cs-uN = null` 丢弃该槽的写入。显式清空一个输出后，其余输出继续工作，派发仍可成功。
