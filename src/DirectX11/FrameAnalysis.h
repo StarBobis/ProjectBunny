@@ -5,6 +5,9 @@
 #include "ShaderBindings.h"
 #include "FrameAnalysisTiming.h"
 
+void BeginFrameAnalysis();
+bool FrameAnalysisCompleteAtPresent(HackerContext &context);
+
 // {2AEE5B3A-68ED-44E9-AA4D-9EAA6315D72B}
 DEFINE_GUID(IID_FrameAnalysisContext,
 0x2aee5b3a, 0x68ed, 0x44e9, 0xaa, 0x4d, 0x9e, 0xaa, 0x63, 0x15, 0xd7, 0x2b);

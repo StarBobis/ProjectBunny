@@ -49,6 +49,7 @@ void test_dx11_texture_initial_debug_regression();
 void test_dx11_texture_hash_layout_regression();
 void test_dx11_empty_hunting_present_regression();
 void test_dx11_versioned_swap_chain();
+void test_dx11_frame_analysis_empty_presents();
 void test_dx11_f113_swap_chain_fallback_regression();
 void test_dx11_f113_rc_regression();
 void test_dx11_f113_ra_regression();
@@ -151,6 +152,7 @@ std::string read_file(const std::filesystem::path& path)
 class AuditDumpScope {
     std::wstring old_path = G->ANALYSIS_PATH;
     bool old_analysis = G->analyse_frame, old_registered = G->frame_analysis_registered;
+    unsigned old_analysis_frame = G->analyse_frame_no;
     bool old_foreground = G->check_foreground_window;
     std::wstring old_title = G->additionalForegroundWindowTitle;
     int old_hunting = G->hunting;
@@ -176,6 +178,7 @@ public:
     }
     ~AuditDumpScope()
     {
+        G->analyse_frame_no = old_analysis_frame;
         G->analyse_frame = old_analysis; G->frame_analysis_registered = old_registered;
         G->check_foreground_window = old_foreground; G->additionalForegroundWindowTitle = std::move(old_title);
         G->hunting = old_hunting; G->cur_analyse_options = old_current; G->def_analyse_options = old_default;
@@ -836,8 +839,9 @@ void test_indexed_indirect_args_dump()
         SUCCEEDED(deferred.As(&deferred1)), "indexed args: create WARP deferred context");
     auto recorder = std::make_unique<FrameAnalysisContext>(device.native.Get(), deferred1.Get());
     recorder->SetHackerDevice(device.device);
-    G->cur_analyse_options = FrameAnalysisOptions::DUMP_INDIRECT;
-    G->cur_analyse_options |= FrameAnalysisOptions::DEFRD_CTX_IMM;
+    G->def_analyse_options = FrameAnalysisOptions::DUMP_INDIRECT;
+    G->def_analyse_options |= FrameAnalysisOptions::DEFRD_CTX_IMM;
+    BeginFrameAnalysis();
     deferred->UpdateSubresource(args.Get(), 0, nullptr, recorded, 0, 0);
     recorder->DrawIndexedInstancedIndirect(args.Get(), 20);
     deferred->UpdateSubresource(args.Get(), 0, nullptr, initial, 0, 0);
@@ -845,11 +849,26 @@ void test_indexed_indirect_args_dump()
     require_batch(SUCCEEDED(recorder->FinishCommandList(FALSE, &commands)),
         "indexed args: finish the deferred draw and copies");
     require_batch(read_args(L".buf").size() == 1, "indexed args: no deferred read before execution");
+    require_batch(!FrameAnalysisCompleteAtPresent(*context), "indexed args: a present before submission keeps F8 armed");
     context->ExecuteCommandList(commands.Get(), FALSE);
+    require_batch(FrameAnalysisCompleteAtPresent(*context), "indexed args: submitted capture completes this session");
     const auto dumped = read_args(L".buf");
     const auto recorded_bytes = std::string(reinterpret_cast<const char*>(recorded + 5), 20);
     require_batch(dumped.size() == 2 && std::count(dumped.begin(), dumped.end(), recorded_bytes) == 1,
         "indexed args: capture the preceding update and exclude the update after the draw");
+
+    recorder->DrawIndexedInstancedIndirect(args.Get(), 20);
+    ComPtr<ID3D11CommandList> late;
+    require_batch(SUCCEEDED(recorder->FinishCommandList(FALSE, &late)), "indexed args: record a late submission");
+    G->analyse_frame = false;
+    context->FrameAnalysisLog("close\n");
+    recorder->FrameAnalysisLog("close\n");
+    const auto next_session = output.path / L"second-session";
+    require_batch(std::filesystem::create_directory(next_session), "indexed args: create next capture directory");
+    wcscpy_s(G->ANALYSIS_PATH, MAX_PATH, next_session.c_str());
+    BeginFrameAnalysis();
+    context->ExecuteCommandList(late.Get(), FALSE);
+    require_batch(!FrameAnalysisCompleteAtPresent(*context), "indexed args: old submission cannot end the next F8 session");
 }
 
 std::string audit_read_native_buffer(BatchDevice& device,ID3D11Buffer* input)
@@ -3333,6 +3352,7 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"F-272", test_dx11_decompiler_swizzle_count_regression},
     {"F-179", test_dx11_empty_hunting_present_regression},
     {"DXGI-versioned-present", test_dx11_versioned_swap_chain},
+    {"F8-empty-present", test_dx11_frame_analysis_empty_presents},
     {"F-113", test_dx11_f113_swap_chain_fallback_regression},
     {"F-113-RC", test_dx11_f113_rc_regression},
     {"F-113-RA", test_dx11_f113_ra_regression},

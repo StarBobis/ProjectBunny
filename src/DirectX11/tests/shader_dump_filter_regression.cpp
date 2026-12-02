@@ -1,5 +1,6 @@
 #include "slot_range_test_support.h"
 #include "FrameAnalysis.h"
+#include "HackerDXGI.h"
 #include "ShaderBindings.h"
 #include "util.h"
 #include "log.h"
@@ -11,6 +12,8 @@
 #include <optional>
 #include <mutex>
 #include <objbase.h>
+
+void with_dx11_audit_hunting_configuration(void (*scenario)());
 
 namespace {
 using namespace dx11_slot_test;
@@ -24,6 +27,7 @@ class DumpOutputScope {
     std::wstring saved_title = G->additionalForegroundWindowTitle;
     int saved_hunting = G->hunting;
     unsigned saved_frame = G->frame_no, saved_ini = G->IniParamsReg;
+    unsigned saved_analysis_frame = G->analyse_frame_no;
     FrameAnalysisOptions saved_current = G->cur_analyse_options, saved_default = G->def_analyse_options;
     std::string saved_locale = std::setlocale(LC_CTYPE, nullptr);
 public:
@@ -60,6 +64,7 @@ public:
         G->check_foreground_window = saved_foreground;
         G->additionalForegroundWindowTitle = std::move(saved_title);
         G->hunting = saved_hunting; G->frame_no = saved_frame; G->IniParamsReg = saved_ini;
+        G->analyse_frame_no = saved_analysis_frame;
         G->cur_analyse_options = saved_current; G->def_analyse_options = saved_default;
         wcscpy_s(G->ANALYSIS_PATH, MAX_PATH, saved_path.c_str());
         std::setlocale(LC_CTYPE, saved_locale.c_str());
@@ -511,7 +516,107 @@ void exercise_dump_filter(DumpFixture& fixture)
     require_batch(content == marker, "PS dump: failed DDS writes leave owned barrier file byte-for-byte intact");
     wcscpy_s(G->ANALYSIS_PATH, MAX_PATH, folder.c_str());
 }
+void exercise_empty_analysis_presents()
+{
+    DumpFixture fixture;
+    auto& device = fixture.device;
+    std::unique_ptr<HWND__, decltype(&DestroyWindow)> window(CreateWindowExW(0, L"STATIC", L"F8 capture",
+        WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr), DestroyWindow);
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory2> factory;
+    require_batch(window && SUCCEEDED(device.native.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+        SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory))), "F8: get WARP swap-chain factory");
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = desc.Height = 64;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferCount = 2;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<IDXGISwapChain1> native, chain;
+    require_batch(SUCCEEDED(factory->CreateSwapChainForHwnd(device.native.Get(), window.get(), &desc,
+        nullptr, nullptr, &native)), "F8: create hidden swap chain");
+    chain.Attach(new HackerSwapChain(native.Detach(), device.device, fixture.analysis));
+    DXGI_PRESENT_PARAMETERS params{};
+    const auto present = [&]() { require_batch(SUCCEEDED(chain->Present(0, 0)), "F8: Present"); };
+    const auto present1 = [&](UINT flags = 0) {
+        const auto hr = chain->Present1(0, flags, &params);
+        if (FAILED(hr))
+            std::fprintf(stderr, "Present1 failed flags=%u frame=%u hr=%08lx device=%08lx\n",
+                flags, G->frame_no, hr, device.native->GetDeviceRemovedReason());
+        require_batch(SUCCEEDED(hr), "F8: Present1");
+    };
+    const auto start = [&](const wchar_t* name, FrameAnalysisOptions options) {
+        fixture.analysis->FrameAnalysisLog("between captures\n");
+        auto path = fixture.output.select(name);
+        G->def_analyse_options = options;
+        BeginFrameAnalysis();
+        return path;
+    };
+    G->analyse_frame = false;
+    const auto options = static_cast<FrameAnalysisOptions>(FrameAnalysisOptions::DUMP_SRV | FrameAnalysisOptions::FMT_2D_DDS);
+    const UINT colour = 0xff112233;
+    auto view = srv(device, texture(device, colour).Get());
+    ComPtr<ID3D11Texture2D> back_buffer;
+    ComPtr<ID3D11RenderTargetView> target;
+    require_batch(SUCCEEDED(chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer))) &&
+        SUCCEEDED(device.native->CreateRenderTargetView(back_buffer.Get(), nullptr, &target)), "F8: create render target");
+    auto vs = compile_dump("float4 main(uint i:SV_VertexID):SV_Position{return float4(i,0,0,1);}", "vs_5_0");
+    fixture.vertex(vs.Get());
+    auto ps = compile_dump("float4 main():SV_Target{return 1;}", "ps_5_0");
+    auto pixel = fixture.pixel(ps.Get());
+    auto cs = compile_dump("[numthreads(1,1,1)] void main(){}", "cs_5_0");
+    fixture.compute(cs.Get());
+    for (bool compute : {false, true}) {
+        const auto folder = start(compute ? L"dispatch_after_present" : L"draw_after_present", options);
+        present();
+        present1();
+        require_batch(G->analyse_frame, "F8: empty presents must leave a per-draw capture armed");
+        const wchar_t stage = compute ? L'c' : L'v';
+        set_slot(device, stage, 4, view.Get());
+        if (compute) {
+            fixture.analysis->Dispatch(1, 1, 1);
+        } else {
+            D3D11_VIEWPORT viewport{0, 0, 64, 64, 0, 1};
+            fixture.analysis->RSSetViewports(1, &viewport);
+            fixture.analysis->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
+            fixture.analysis->PSSetShader(pixel.Get(), nullptr, 0);
+            fixture.analysis->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            fixture.analysis->Draw(3, 0);
+        }
+        present1(DXGI_PRESENT_TEST);
+        require_batch(G->analyse_frame, "F8: test present cannot finish a rendered capture");
+        present1();
+        require_batch(!G->analyse_frame, "F8: first rendered frame completes at its next present");
+        require_dump(fixture, folder, stage, 4, colour, 4, true);
+        set_slot(device, stage, 4, nullptr);
+    }
+    start(L"no_render_work", options);
+    for (unsigned i = 0; i < 8; ++i) {
+        present1(DXGI_PRESENT_TEST);
+        require_batch(G->analyse_frame, "F8: only real presents consume the empty-frame allowance");
+        present();
+    }
+    require_batch(!G->analyse_frame, "F8: idle display finishes in bounded time");
+    fixture.analysis->FrameAnalysisLog("close\n");
+    require_batch(read_dump_text(fixture.output.path / L"no_render_work" / L"log.txt").find("8 consecutive presents") !=
+        std::string::npos, "F8: idle capture explains why it ended");
+    start(L"log_only", FrameAnalysisOptions::INVALID);
+    present1();
+    require_batch(!G->analyse_frame, "F8: log-only capture still spans one present");
+    start(L"hold", static_cast<FrameAnalysisOptions>(options | FrameAnalysisOptions::HOLD));
+    present();
+    present1();
+    require_batch(G->analyse_frame && G->analyse_frame_no == 3, "F8: hold still counts each real present");
+    G->analyse_frame = false;
+}
 } // namespace
+
+void test_dx11_frame_analysis_empty_presents()
+{
+    with_dx11_audit_hunting_configuration(exercise_empty_analysis_presents);
+}
 
 void test_dx11_shader_dump_filter_regression()
 {

@@ -71,6 +71,49 @@ bool write_frame_analysis_utf8(FILE *file, const wchar_t *format, va_list args)
 static unordered_map<ID3D11CommandList*, FrameAnalysisDeferredBuffersPtr> frame_analysis_deferred_buffer_lists;
 static unordered_map<ID3D11CommandList*, FrameAnalysisDeferredTex2DPtr> frame_analysis_deferred_tex2d_lists;
 
+// Smooth Motion can present between the F8 key event and the first game draw.
+// Bound the wait for applications that only present. Render threads and
+// Present access the session's remaining allowance under mCriticalSection.
+static constexpr unsigned max_empty_analysis_presents = 8;
+static unsigned empty_analysis_presents_remaining = 0;
+
+void BeginFrameAnalysis()
+{
+	CriticalSectionGuard(&G->mCriticalSection);
+	G->cur_analyse_options = G->def_analyse_options;
+	G->frame_analysis_seen_rts.clear();
+	using Options = FrameAnalysisOptions;
+	const auto options = G->def_analyse_options;
+	const bool per_draw = (options & Options::DUMP_RT) || (options & Options::DUMP_DEPTH) ||
+		(options & Options::DUMP_SRV) || (options & Options::DUMP_XB_MASK) || (options & Options::DUMP_INDIRECT);
+	empty_analysis_presents_remaining = per_draw && !(options & Options::HOLD) ? max_empty_analysis_presents : 0;
+	G->analyse_frame_no = 1;
+	G->analyse_frame = true;
+}
+
+bool FrameAnalysisCompleteAtPresent(HackerContext &context)
+{
+	CriticalSectionGuard(&G->mCriticalSection);
+	if (!empty_analysis_presents_remaining)
+		return true;
+	if (--empty_analysis_presents_remaining)
+		return false;
+	context.FrameAnalysisLog("No analysable Draw or Dispatch in %u consecutive presents.\n", max_empty_analysis_presents);
+	return true;
+}
+
+// Deferred copies can execute after their originating F8 session ended.
+// Their destination was fixed at recording time, including the session directory.
+static void NoteSubmittedAnalysisDump(const std::wstring &filename)
+{
+	if (empty_analysis_presents_remaining) {
+		const size_t length = wcslen(G->ANALYSIS_PATH);
+		if (filename.size() > length && filename[length] == L'\\' &&
+				filename.compare(0, length, G->ANALYSIS_PATH) == 0)
+			empty_analysis_presents_remaining = 0;
+	}
+}
+
 FrameAnalysisContext::FrameAnalysisContext(ID3D11Device1 *pDevice, ID3D11DeviceContext1 *pContext) :
 	HackerContext(pDevice, pContext)
 {
@@ -1692,6 +1735,7 @@ void FrameAnalysisContext::dump_deferred_resources(ID3D11CommandList *command_li
 				break;
 
 			this->analyse_options = i.analyse_options;
+			NoteSubmittedAnalysisDump(i.filename);
 			DumpBufferImmediateCtx(i.staging.Get(), &i.orig_desc,
 					i.filename, i.buf_type_mask, i.idx,
 					i.ib_fmt, i.stride, i.offset, i.first,
@@ -1712,10 +1756,10 @@ void FrameAnalysisContext::dump_deferred_resources(ID3D11CommandList *command_li
 				break;
 
 			this->analyse_options = i.analyse_options;
+			NoteSubmittedAnalysisDump(i.filename);
 			Dump2DResourceImmediateCtx(i.staging.Get(), i.filename, &i.orig_desc, i.format);
 		}
 	}
-
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
@@ -3035,8 +3079,8 @@ void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *ca
 	// clear if it would have to be enabled while submitting the copy
 	// commands in the deferred context, or while playing the command queue
 	// in the immediate context, or both.
-	if (!(analyse_options & FrameAnalysisOptions::DEFRD_CTX_MASK) &&
-	   (GetPassThroughOrigContext1()->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)) {
+	const bool deferred = GetPassThroughOrigContext1()->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED;
+	if (deferred && !(analyse_options & FrameAnalysisOptions::DEFRD_CTX_MASK)) {
 		draw_call++;
 		return;
 	}
@@ -3049,6 +3093,10 @@ void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *ca
 	// Grab the critical section now as we may need it several times during
 	// dumping for mResources
 	EnterCriticalSectionPretty(&G->mCriticalSection);
+
+	// For deferred accurate dumps the data becomes available on execution.
+	if (!deferred || (!(analyse_options & FrameAnalysisOptions::DEFRD_CTX_DELAY) && !deferred_buffers && !deferred_tex2d))
+		empty_analysis_presents_remaining = 0;
 
 	setlocale(LC_CTYPE, "en_US.UTF-8");
 

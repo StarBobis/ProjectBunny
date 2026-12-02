@@ -62,6 +62,7 @@
 #include "util.h"
 #include "globals.h"
 #include "Hunting.h"
+#include "FrameAnalysis.h"
 #include "Override.h"
 #include "IniHandler.h"
 #include "CommandList.h"
@@ -215,7 +216,7 @@ void HackerSwapChain::RunFrameActions()
 			// at the key up event instead), but we do increment
 			// the frame count and reset the draw count:
 			G->analyse_frame_no++;
-		} else {
+		} else if (FrameAnalysisCompleteAtPresent(*mHackerContext)) {
 			G->analyse_frame = false;
 			if (G->DumpUsage)
 				DumpUsage(G->ANALYSIS_PATH);
