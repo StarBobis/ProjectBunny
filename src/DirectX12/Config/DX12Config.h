@@ -631,6 +631,7 @@ public:
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
+	bool beforeOriginalDraw = false;
 	bool batchDraws = false;
 	bool preferDirectDrawBatch = false;
 	std::shared_ptr<const PreparedResourceReference> preparedResourceReference;

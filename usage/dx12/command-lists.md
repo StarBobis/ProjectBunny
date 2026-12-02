@@ -39,7 +39,7 @@ run = CommandListApply
 | `dispatchindirect = ResourceArgs, 字节偏移` | 独立 CustomShader 从命名缓冲的连续三个整数读取 X、Y、Z 组数 |
 | `drawinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次调用内独立 CS 写出的 16 字节参数。见[GPU 写入的绘制参数](./custom-shaders.md#gpu-写入的绘制参数) |
 | `drawindexedinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次独立 CS 写出的 20 字节参数，按绘制时的索引视图检查范围。 |
-| `handling = abort` | 结束当前按键回调、`[Constants]`、`[Present]` 或普通计算覆盖当前阶段的命令列表调用链 |
+| `handling = abort` | 结束当前按键回调、`[Constants]`、`[Present]`、普通计算覆盖或静态图形绘制列表当前阶段的调用链 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |
 | `draw = auto`、`drawindexed = auto` | 按 VB0 或索引视图的容量绘制一个实例 |
@@ -131,6 +131,24 @@ $count = $count + 1
 这里 `$enabled` 为 0 时，按下 F6 会在加一之前结束。如果子列表触发 `abort`，调用它的父列表也会跳过剩余命令。在同一个键上注册的其他回调仍会执行。
 
 默认的 `handling = abort` 同时存在于 pre 和 post 两个阶段。可用 `pre handling = abort` 或 `post handling = abort` 指定阶段。普通 `run` 继承调用者阶段，显式的 `pre run`、`post run` 在一次调用中依次进入子列表的 pre 和 post。若子列表在其中的 pre 中终止，该次调用会同时跳过子列表的 post。独立发起的 post 回调会重新求值。
+
+### 在游戏绘制前结束命令列表
+
+图形 `[ShaderOverride]` 和它调用的普通 `[CommandList...]` 可以使用静态绘制列表。在这些列表中使用常量参数的 `draw`、`drawindexed`、`drawinstanced`、`drawindexedinstanced`，并用 `run`、`handling = skip` 或 `handling = abort` 控制顺序。
+
+```ini
+[ShaderOverrideOutline]
+hash = 0123456789abcdef
+run = CommandListOutline
+handling = skip
+post draw = 3, 0
+
+[CommandListOutline]
+draw = 6, 0
+pre handling = abort
+```
+
+匹配时先绘制 6 个顶点。子列表的 pre 中止会跳过父列表中尚未执行的 `skip`，随后运行原始游戏绘制，再由独立 post 绘制 3 个顶点。若将 `skip` 移到 `run` 之前，原始游戏绘制会被跳过。带变量条件、资源改绑或自定义着色器的图形列表仍由各自的执行路径处理。
 
 ### 在 Constants 初始化中提前结束
 
