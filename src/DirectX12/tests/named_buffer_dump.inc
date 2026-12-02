@@ -18,11 +18,11 @@ void TestNamedBufferDump(ID3D12Device *device, ID3D12Device *wrapped, const std:
 			"[ShaderOverrideDumpDraw]\nhash=" << std::hex << vsHash <<
 			"\npre dump=buf ResourceSource\npost run=CommandListDraw?After\n"
 			"[ShaderOverrideDumpDispatch]\nhash=" << csHash <<
-			"\nResourceAlias=ref ResourceSource\ndump=ResourceAlias\ndump=buf ResourceAlias\n"
+			"\nResourceAlias=ref ResourceSource\ndump=ResourceAlias\ndump=buf DESC ResourceAlias\n"
 			"if 0\ndump=buf ResourceOther\nendif\n"
-			"dump=buf ResourceEmpty\ndump=ResourceMissing\ndump=ResourceGpu\n"
+			"dump=desc ResourceEmpty\ndump=ResourceMissing\ndump=ResourceGpu\n"
 			"dump=unsupported ResourceOther\ndump=ps-t0\n"
-			"post ResourceAlias=ref ResourceOther\npost dump=BUF ResourceAlias\n";
+			"post ResourceAlias=ref ResourceOther\npost dump=desc ResourceAlias\npost dump=BUF ResourceAlias\n";
 	}
 	Require(DX12ModRuntimeLoad(ini.c_str()), "load command buffer dump fixture");
 	DX12ModRefreshRuntimeStateAfterReload();
@@ -70,10 +70,13 @@ void TestNamedBufferDump(ID3D12Device *device, ID3D12Device *wrapped, const std:
 	std::ofstream(input, std::ios::binary).write(other.data(), other.size());
 	dispatch();
 	output = files();
-	Require(output.size() == 6 && matches(output[2], L"[shaderoverridedumpdispatch]-resourcealias.buf") &&
+	Require(output.size() == 8 && matches(output[2], L"[shaderoverridedumpdispatch]-resourcealias.buf") &&
 		read(output[2]) == source && output[2].stem() == output[3].stem() && output[3].extension() == L".txt" &&
 		read(output[3]).find("stride: 16") != std::string::npos && read(output[3]).find("buf[0].w: 4") != std::string::npos &&
-		read(output[4]) == source && read(output[5]) == other,
+		read(output[4]) == source && output[4].stem() == output[5].stem() && output[5].extension() == L".dsc" &&
+		read(output[5]).find("type=Buffer byte_width=17 stride=16 ") == 0 &&
+		matches(output[6], L"[shaderoverridedumpdispatch]-resourcealias.dsc") &&
+		read(output[6]).find("type=Buffer byte_width=16 stride=16 ") == 0 && read(output[7]) == other,
 		"default dumps both formats, repeated dumps are distinct, and Dispatch post resolves its current alias");
 	const auto occurrence = std::stoull(output.back().filename().wstring().substr(4, 6));
 	wchar_t nextPrefix[40];
@@ -83,8 +86,8 @@ void TestNamedBufferDump(ID3D12Device *device, ID3D12Device *wrapped, const std:
 	draw();
 	draw();
 	output = files();
-	Require(output.size() == 10 && read(collision) == "existing" && read(output[8]) == source &&
-		matches(output[9], L"[commandlistdraw_after]-resourceother.txt"),
+	Require(output.size() == 12 && read(collision) == "existing" && read(output[10]) == source &&
+		matches(output[11], L"[commandlistdraw_after]-resourceother.txt"),
 		"a failed publish preserves the existing file, cleans its temporary file, and allows later dumps");
 	Require(DX12FrameAnalysis::EndCapture(), "finish the command dump capture");
 	dispatch();

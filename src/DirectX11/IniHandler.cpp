@@ -5,6 +5,7 @@
 #include "IniSavedSettings.h"
 #include "IniHandler.h"
 #include "IniExpressionNumbers.h"
+#include "IniHexMask.h"
 #include "IniMaskedFlags.h"
 #include "IniResourceData.h"
 #include "User32Hooks.h"
@@ -1487,26 +1488,20 @@ static UINT64 GetIniHash(const wchar_t *section, const wchar_t *key, UINT64 def,
 
 static int GetIniHexString(const wchar_t *section, const wchar_t *key, int def, bool *found)
 {
-	std::string val;
-	int ret = def;
-	int len;
-
 	if (found)
 		*found = false;
-
-	if (GetIniString(section, key, NULL, &val)) {
-		if (sscanf_s(val.c_str(), "%x%n", &ret, &len) != 1 || len != val.length()) {
-			wstring ini_namespace = ini_sections[section].ini_namespace;
-			IniWarningW(L"Hex string parse error: %ls=%S\n - [%ls] @ [%ls]\n", key, val.c_str(), section, ini_namespace.c_str());
-			ret = def;
-		} else {
-			if (found)
-				*found = true;
-			LogInfo("  %S=%x\n", key, ret);
-		}
+	std::string text;
+	if (!GetIniString(section, key, nullptr, &text))
+		return def;
+	if (const auto mask = migoto::ReadIniHexMask(text)) {
+		if (found)
+			*found = true;
+		LogInfo("  %S=%x\n", key, *mask);
+		return static_cast<int>(*mask);
 	}
-
-	return ret;
+	IniWarningW(L"Hex string parse error: %ls=%S\n - [%ls] @ [%ls]\n",
+		key, text.c_str(), section, ini_sections[section].ini_namespace.c_str());
+	return def;
 }
 
 // VS2013 BUG WORKAROUND: Make sure this class has a unique type name!
@@ -1911,34 +1906,6 @@ static void WarnResourceData(migoto::ResourceDataWarning warning, const std::str
 	}
 }
 
-static void ConstructInitialDataString(CustomResource *custom_resource, std::string *data)
-{
-	// Currently this requires a byte array format, though we could
-	// possibly add utf32 (... or the worst-of-all-worlds utf16) in the
-	// future to support text shaders with international character support.
-	// The format cannot currently be specified inline, though we will
-	// allow it to be implied if not specified.
-	switch(custom_resource->override_format) {
-	case (DXGI_FORMAT)-1:
-		custom_resource->format = DXGI_FORMAT_R8_UINT;
-		// Fall through
-	case DXGI_FORMAT_R8_UINT:
-	case DXGI_FORMAT_R8_SINT:
-		custom_resource->initial_data_size = data->length() - 2;
-		custom_resource->initial_data = malloc(custom_resource->initial_data_size);
-		if (!custom_resource->initial_data) {
-			custom_resource->initial_data_size = 0;
-			IniWarning("ERROR allocating initial data\n");
-			return;
-		}
-		memcpy(custom_resource->initial_data, data->c_str() + 1, custom_resource->initial_data_size);
-		return;
-	default:
-		IniWarning("Unsupported format for specifying initial data as text\n");
-		return;
-	}
-}
-
 static void ParseResourceInitialData(CustomResource *custom_resource, const wchar_t *section)
 {
 	std::string setting, token;
@@ -1965,29 +1932,27 @@ static void ParseResourceInitialData(CustomResource *custom_resource, const wcha
 		return;
 	}
 
-	// Check for text data:
-	if (setting.length() >= 2 && setting.front() == '"' && setting.back() == '"')
-		return ConstructInitialDataString(custom_resource, &setting);
-
-	// The format can be specified inline as the first entry in the data
-	// line, or separately as its own setting. Specifying it inline is
-	// mostly intended for structured buffers, where the resource doesn't
-	// have one format, but we might still want to specify initial data,
-	// and we will need a format for that. Later we might expand this to
-	// allow formats to be specified elsewhere in the data line to switch
-	// parsing formats on the fly for more complex structured buffers.
-	// e.g. data = R32_FLOAT 1 2 3 4
-	std::getline(tokens, token, ' ');
-	format = ParseFormatString(token.c_str(), false);
-	if (format == (DXGI_FORMAT)-1) {
-		format = custom_resource->override_format;
-		tokens.seekg(0);
-	}
-
 	std::vector<unsigned char> bytes;
-	if (!migoto::ParseNumericResourceData(format, tokens, bytes, WarnResourceData)) {
-		IniWarningW(L"Unsupported format %S for specifying initial data\n - [%ls]\n", token.c_str(), section);
-		return;
+	if (migoto::IsQuotedResourceData(setting)) {
+		format = custom_resource->override_format;
+		if (format == static_cast<DXGI_FORMAT>(-1))
+			custom_resource->format = format = DXGI_FORMAT_R8_UINT;
+		if (!migoto::ParseQuotedResourceData(setting, format, bytes)) {
+			IniWarning("Unsupported format for specifying initial data as text\n");
+			return;
+		}
+	} else {
+		// An inline format only describes the initializer, e.g. for structured buffers.
+		std::getline(tokens, token, ' ');
+		format = ParseFormatString(token.c_str(), false);
+		if (format == static_cast<DXGI_FORMAT>(-1)) {
+			format = custom_resource->override_format;
+			tokens.seekg(0);
+		}
+		if (!migoto::ParseNumericResourceData(format, tokens, bytes, WarnResourceData)) {
+			IniWarningW(L"Unsupported format %S for specifying initial data\n - [%ls]\n", token.c_str(), section);
+			return;
+		}
 	}
 	// CustomResource owns a malloc allocation and may realloc it at creation time.
 	custom_resource->initial_data_size = bytes.size();

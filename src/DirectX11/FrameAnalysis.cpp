@@ -7,6 +7,7 @@
 #include "D3D11Wrapper.h"
 #include "FrameAnalysis.h"
 #include "FrameAnalysisDDS.h"
+#include "FrameAnalysisDumpFormats.h"
 #include "FrameAnalysisPresent.h"
 #include "Globals.h"
 #include "input.h"
@@ -3029,24 +3030,8 @@ void FrameAnalysisContext::update_per_draw_analyse_options()
 
 void FrameAnalysisContext::set_default_dump_formats(bool draw)
 {
-	// Textures: default to .jps when possible, .bin otherwise:
-	if (!(analyse_options & FrameAnalysisOptions::FMT_2D_MASK))
-		analyse_options |= FrameAnalysisOptions::FMT_2D_AUTO;
-
-	if (!(analyse_options & FrameAnalysisOptions::FMT_BUF_MASK)) {
-		if (draw) {
-			// If we are dumping specific buffer binds slots default to
-			// txt, otherwise buffers aren't dumped by default:
-			if (analyse_options & FrameAnalysisOptions::DUMP_XB_MASK)
-				analyse_options |= FrameAnalysisOptions::FMT_BUF_TXT;
-		} else {
-			// Command list dump, or dump_on_update/unmap - we always want
-			// to dump both textures and buffers. For buffers we default to
-			// both binary and text for now:
-			analyse_options |= FrameAnalysisOptions::FMT_BUF_TXT;
-			analyse_options |= FrameAnalysisOptions::FMT_BUF_BIN;
-		}
-	}
+	analyse_options = static_cast<FrameAnalysisOptions>(migoto::DefaultFrameAnalysisFormats(
+		static_cast<unsigned>(analyse_options), draw, FrameAnalysisOptions::FMT_2D_AUTO));
 }
 
 void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *call_info)

@@ -60,6 +60,7 @@ void test_dx11_crash_help_regression();
 void test_dx11_ini_enumeration_regression();
 void test_dx11_ini_invalid_utf8_regression();
 void test_dx11_stencil_diagnostic_regression();
+void test_dx11_custom_shader_sample_mask();
 void test_dx11_view_reference_null_diagnostic_regression();
 void test_dx11_zbuffer_view_ownership_regression();
 void test_dx11_hunting_shader_selection_regression();
@@ -3364,6 +3365,7 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"F-285", test_dx11_dx9_sampler_dimension_regression},
     {"F-294", test_dx11_ini_enumeration_regression},
     {"F-295", test_dx11_stencil_diagnostic_regression},
+    {"CustomShader-sample-mask", test_dx11_custom_shader_sample_mask},
     {"F-298", test_dx11_view_reference_null_diagnostic_regression},
     {"F-293", test_dx11_hunting_shader_selection_regression},
     {"P-01", test_dx11_ini_lookup_performance},

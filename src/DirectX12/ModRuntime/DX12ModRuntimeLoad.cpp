@@ -2451,6 +2451,10 @@ DX12BufferProperties ResolveModBufferLayout(const Bunny::ResourceConfig &config,
 	if (structured && stride && (stride % sizeof(UINT) ||
 		stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES || layout.byteWidth % stride))
 		layout.byteWidth = 0;
+	// The implicit text view belongs to the initialized buffer. Keep it out of
+	// descriptor overrides used to size arrays or interpret later alias assignments.
+	if (config.format.empty() && config.filename.empty() && migoto::IsQuotedResourceData(config.data))
+		layout.format = DXGI_FORMAT_R8_UINT;
 	return layout;
 }
 
@@ -2466,6 +2470,28 @@ bool ResourceConfigLooksLikeBuffer(const Bunny::ResourceConfig &config)
 		type == L"rwbyteaddressbuffer";
 }
 
+
+// Legacy DX12 data accepts a single optional 0x prefix and ignores whitespace.
+static bool ParseResourceHexBytes(std::wstring text, std::vector<unsigned char> &bytes)
+{
+	if (text.rfind(L"0x", 0) == 0 || text.rfind(L"0X", 0) == 0)
+		text.erase(0, 2);
+	text.erase(std::remove_if(text.begin(), text.end(), iswspace), text.end());
+	if (text.empty() || text.size() % 2)
+		return false;
+
+	for (size_t i = 0; i < text.size(); i += 2) {
+		wchar_t pair[] = {text[i], text[i + 1], 0};
+		wchar_t *end = nullptr;
+		const auto value = wcstoul(pair, &end, 16);
+		if (*end) {
+			bytes.clear();
+			return false;
+		}
+		bytes.push_back(static_cast<unsigned char>(value));
+	}
+	return true;
+}
 
 bool LoadResourceBytes(
 	const Bunny::ResourceConfig &config, const std::wstring &baseDir,
@@ -2513,42 +2539,37 @@ bool LoadResourceBytes(
 	if (config.data.empty())
 		return false;
 
-	std::wstring data = Bunny::IniDocumentText::Trim(config.data);
-	const size_t separator = data.find_first_of(L" \t");
-	if (separator != std::wstring::npos && std::wstring_view(data).substr(0, separator).find(L'_') != std::wstring_view::npos) {
-		if (!ResourceConfigLooksLikeBuffer(config))
-			return false;
-		const auto format = ParseFormatString(data.substr(0, separator).c_str(), false);
-		// Format names and numeric literals are ASCII. Keep non-ASCII input in an
-		// invalid token instead of narrowing it to an unrelated digit.
-		std::string values;
-		values.reserve(data.size() - separator);
-		for (const wchar_t ch : std::wstring_view(data).substr(separator)) {
-			const char ascii = ch <= 0x7f ? static_cast<char>(ch) : '?';
-			values.push_back(ascii == '\t' ? ' ' : ascii);
-		}
-		std::istringstream tokens(std::move(values));
-		const auto warn = [&](migoto::ResourceDataWarning issue, const std::string &, float) {
-			DX12_LOG("DX12ResourceDataWarning", "\"section\":\"%S\",\"kind\":\"%s\"",
-				config.section.c_str(), issue == migoto::ResourceDataWarning::InvalidToken ? "invalid_token" : "normalized_value");
-		};
-		return migoto::ParseNumericResourceData(format, tokens, *bytes, warn) && !bytes->empty();
+	const auto data = Bunny::IniDocumentText::Trim(config.data);
+	if (migoto::IsQuotedResourceData(data)) {
+		const auto format = config.format.empty() ? DXGI_FORMAT_R8_UINT : ParseDx12ResourceFormat(config.format);
+		return ResourceConfigLooksLikeBuffer(config) && migoto::ParseQuotedResourceData(data, format, *bytes);
 	}
-	if (data.rfind(L"0x", 0) == 0 || data.rfind(L"0X", 0) == 0)
-		data = data.substr(2);
-	data.erase(std::remove_if(data.begin(), data.end(), iswspace), data.end());
-	if (data.empty() || (data.size() % 2) != 0)
-		return false;
 
-	for (size_t i = 0; i < data.size(); i += 2) {
-		wchar_t text[3] = {data[i], data[i + 1], 0};
-		wchar_t *end = nullptr;
-		unsigned long parsed = wcstoul(text, &end, 16);
-		if (!end || *end)
-			return false;
-		bytes->push_back(static_cast<unsigned char>(parsed));
-	}
-	return !bytes->empty();
+	const size_t separator = data.find_first_of(L" \t");
+	const std::wstring_view first = std::wstring_view(data).substr(0, separator);
+	const bool inlineFormat = separator != std::wstring::npos && first.find(L'_') != std::wstring_view::npos;
+	// wcstoul also accepts a sign inside a byte pair. In a typed declaration
+	// a leading sign belongs to the scalar, e.g. R32_FLOAT with data=-1.
+	const bool signedValue = !config.format.empty() && data.find_first_of(L"+-") != std::wstring::npos;
+	if (!inlineFormat && !signedValue && ParseResourceHexBytes(data, *bytes))
+		return true;
+
+	if (!ResourceConfigLooksLikeBuffer(config) || (!inlineFormat && config.format.empty()))
+		return false;
+	const auto format = inlineFormat ? ParseFormatString(data.substr(0, separator).c_str(), false) :
+		ParseDx12ResourceFormat(config.format);
+	const auto values = std::wstring_view(data).substr(inlineFormat ? separator : 0);
+	// Numeric literals are ASCII. Do not narrow a non-ASCII character into a digit.
+	std::string ascii;
+	ascii.reserve(values.size());
+	for (const wchar_t ch : values)
+		ascii.push_back(ch == L'\t' ? ' ' : ch <= 0x7f ? static_cast<char>(ch) : '?');
+	std::istringstream tokens(std::move(ascii));
+	const auto warn = [&](migoto::ResourceDataWarning issue, const std::string &, float) {
+		DX12_LOG("DX12ResourceDataWarning", "\"section\":\"%S\",\"kind\":\"%s\"",
+			config.section.c_str(), issue == migoto::ResourceDataWarning::InvalidToken ? "invalid_token" : "normalized_value");
+	};
+	return migoto::ParseNumericResourceData(format, tokens, *bytes, warn) && !bytes->empty();
 }
 
 

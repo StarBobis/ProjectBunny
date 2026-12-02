@@ -29,6 +29,7 @@
 
 #include "Config/DX12Config.h"
 #include "ConfiguredTextureSlots.h"
+#include "IniHexMask.h"
 
 namespace Bunny {
 
@@ -146,7 +147,7 @@ public:
 	int iniParamsRegister = migoto::DefaultIniParamsRegister;
 	unsigned blendFactorMask = 0;
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
-	unsigned sampleMask = 0xffffffffu;
+	std::optional<unsigned> sampleMask;
 
 	// Every render-state line in key order (blend/cull/topology/depth/...),
 	// kept verbatim so later pipeline keys (depth/stencil/sampler...) can be
@@ -227,6 +228,12 @@ public:
 				break;
 			}
 		}
+		// Like the DX11 CustomShader section lookup, the first nonempty declaration wins,
+		// even when its contents are invalid.
+		const auto mask = std::find_if(out->stateLines.begin(), out->stateLines.end(),
+			[](const auto &line) { return line.first == L"sample_mask" && !line.second.empty(); });
+		if (mask != out->stateLines.end())
+			out->sampleMask = migoto::ReadIniHexMask(mask->second);
 		return anyState;
 	}
 
@@ -497,15 +504,6 @@ private:
 		if (k == L"topology") {
 			out->hasTopology = ParseTopologyToken(value, &out->topology, &out->patchControlPoints);
 			return out->hasTopology;
-		}
-		if (k == L"sample_mask") {
-			// "sample_mask" hex/dec value, stored for the PSO builder.
-			const std::wstring v = MigotoIniCommandListUtils::Trim(value);
-			wchar_t *end = nullptr;
-			const unsigned long parsed = std::wcstoul(v.c_str(), &end, 0);
-			if (end && MigotoIniCommandListUtils::Trim(end).empty())
-				out->sampleMask = static_cast<unsigned>(parsed);
-			return true;
 		}
 		if (k == L"od" || (k.size() == 2 && k[0] == L'o' && k[1] >= L'0' && k[1] <= L'7')) {
 			// Render target assignment/copy directive. It is still executed

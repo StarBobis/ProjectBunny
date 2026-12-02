@@ -110,6 +110,21 @@ void exercise_dump(DumpFixture& fixture)
     auto& device = fixture.device; Registry registry;
     auto a = buffer(device, 64, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE);
     auto b = buffer(device, 64, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE);
+    registry.resource(L"resourcedescription", device, b.Get(), DXGI_FORMAT_R32_UINT, 4, 64);
+    CommandList description;
+    require_batch(parse_dump(description, L"desc resourcedescription"), "dump: accept descriptor-only named buffer");
+    execute(description, device);
+    size_t descriptions = 0;
+    for (const auto& item : std::filesystem::directory_iterator(fixture.output.path)) {
+        if (item.path().filename().wstring().find(L"resourcedescription") == std::wstring::npos) continue;
+        std::ifstream stream(item.path());
+        std::string line;
+        std::getline(stream, line);
+        require_batch(item.path().extension() == L".dsc" && line.find("type=Buffer byte_width=64 ") == 0,
+            "dump: desc selects only the resource description with its native byte width");
+        ++descriptions;
+    }
+    require_batch(descriptions == 1, "dump: exactly one descriptor for the named buffer");
     std::vector<unsigned char> bytes_a(64), bytes_b(64);
     for (UINT i = 0; i < 64; ++i) { bytes_a[i] = static_cast<unsigned char>(i * 37 + 11); bytes_b[i] = static_cast<unsigned char>(i * 51 + 7); }
     device.context->UpdateSubresource(b.Get(), 0, nullptr, bytes_b.data(), 0, 0);

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "FrameAnalysisOptions.h"
+#include "FrameAnalysisDumpFormats.h"
 
 namespace DX12AnalysisOptions {
 constexpr unsigned Bits(FrameAnalysisOptions option) { return static_cast<unsigned>(option); }
@@ -21,10 +21,6 @@ constexpr unsigned DefaultOptions = All | BothFormats;
 
 constexpr unsigned BufferFormats(unsigned options, bool draw)
 {
-	if (options & BothFormats)
-		return options & BothFormats;
-	if (!draw)
-		return BothFormats;
-	return options & (Cb | Vb | Ib) ? Text : 0;
+	return migoto::DefaultFrameAnalysisFormats(options, draw, FrameAnalysisOptions::FMT_2D_DDS) & BothFormats;
 }
 } // namespace DX12AnalysisOptions

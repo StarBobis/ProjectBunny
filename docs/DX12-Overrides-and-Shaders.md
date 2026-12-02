@@ -499,7 +499,7 @@ ps = draw_ps.hlsl
 | `FillMode` | `SOLID` |
 | `DepthBias` / `DepthBiasClamp` / `SlopeScaledDepthBias` | 0 |
 | `DepthClipEnable` | `TRUE` |
-| `SampleMask` | `0xffffffff`（`sample_mask` 可覆盖，`DX12CustomShaderElement.h:441`） |
+| `SampleMask` | `0xffffffff`。独立 Present 绘制使用单采样后备缓冲，`sample_mask` 的最低一位控制写入。游戏作用域的默认值取自调用者管线。 |
 | Blend | 默认关闭（`FillBlendDesc`，`DX12CustomShaderPipeline.h:191`）；`blend = disable` 显式关闭 |
 
 `blend` 支持的操作：`add`、`subtract`、`rev_subtract`、`min`、`max`；因子：`zero`、`one`、`src_color`、`inv_src_color`、`src_alpha`、`inv_src_alpha`、`dest_alpha`、`inv_dest_alpha`、`dest_color`、`inv_dest_color`、`src_alpha_sat`、`blend_factor`、`inv_blend_factor`、`src1_color`、`inv_src1_color`、`src1_alpha`、`inv_src1_alpha`（`DX12CustomShaderElement.h:235`）。`blend` 行最多 6 个 token，后 3 个是 alpha 通道的 `op src dst`（`ParseBlendLine`，`DX12CustomShaderElement.h:263`）。
@@ -508,7 +508,7 @@ ps = draw_ps.hlsl
 
 `oN`（`o0`–`o7`）被解析为渲染状态行；只有值里含 `bb` 时才置 `hasBackbufferTarget`（`DX12CustomShaderElement.h:450`）。
 
-**注意**：内部模型里虽然有 `alpha`、`fill`、`front`、`sample_mask` 等字段，但只有上面列出的键会被送进 PSO 描述符。`depth`、`stencil`、采样器、逐目标混合（`blend1`…）等键**只被原样记录在 `stateLines` 里**，不会改变生成的 PSO（`DX12CustomShaderElement.h:462`）。不要按 DX11 的经验假设它们生效。
+独立 Present 图形元素按上表创建 PSO，`depth`、`stencil`、采样器和逐目标混合（`blend1`…）等状态保留独立管线默认值。
 
 ### 8.5 描述符表与 IniParams
 

@@ -286,16 +286,19 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	std::ostringstream coverageConfig;
 	coverageConfig << "global $x=0\nglobal $coverage=1\n[ShaderOverrideCoverage]\nhash=" << std::hex
 		<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength) << '\n';
-	for (const char *name : {"Enabled", "Disabled", "Inherited", "Invalid"})
+	for (const char *name : {"Enabled", "Disabled", "Inherited", "Invalid", "OneSample", "TwoSamples", "InvalidMask"})
 		coverageConfig << "post run=CustomShader" << name << '\n';
 	const auto coverageShader = [&](const char *name, const char *setting, const char *condition) {
 		coverageConfig << "[CustomShader" << name << "]\nvs=custom-vs.hlsl\nps=coverage.hlsl\n"
 			<< setting << "if " << condition << "\npost draw=3,0\nendif\n";
 	};
-	coverageShader("Enabled", "alpha_to_coverage=$coverage == 1\n", "$x == 0 || $x == 4");
+	coverageShader("Enabled", "alpha_to_coverage=$coverage == 1\nsample_mask=0xFFFFFFFF\n", "$x == 0 || $x == 4");
 	coverageShader("Disabled", "alpha_to_coverage=OFF\n", "$x == 1");
 	coverageShader("Inherited", "", "$x == 2");
 	coverageShader("Invalid", "alpha_to_coverage=not_a_boolean\n", "$x == 3");
+	coverageShader("OneSample", "sample_mask=\nsample_mask=12\nsample_mask=0\n", "$x == 6"); // Only bit 1 is within 4x MSAA.
+	coverageShader("TwoSamples", "sample_mask=A\n", "$x == 7");
+	coverageShader("InvalidMask", "sample_mask=1oops\nsample_mask=F\n", "$x == 8");
 	LoadPresentFixture(ini, coverageConfig.str(), DX12ModLoadReason::UserReload);
 	auto msaaDesc = surface;
 	msaaDesc.SampleDesc.Count = 4;
@@ -305,20 +308,24 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	device->CreateRenderTargetView(msaa.Get(), nullptr, rtv);
 	auto coverageDesc = desc;
 	coverageDesc.SampleDesc = msaaDesc.SampleDesc;
+	coverageDesc.SampleMask = 3;
 	coverageDesc.BlendState.AlphaToCoverageEnable = TRUE;
 	coverageDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN;
-	ComPtr<ID3D12PipelineState> enabledPso, defaultStreamPso;
+	ComPtr<ID3D12PipelineState> enabledPso, defaultStreamPso, maskedStreamPso;
 	Check(wrapped->CreateGraphicsPipelineState(&coverageDesc, IID_PPV_ARGS(&enabledPso)));
 	// The stream has no blend subobject; enabling coverage must append one even without color blending.
 	layout.Write(stream, dx12stream::Samples, msaaDesc.SampleDesc, true);
 	const D3D12_PIPELINE_STATE_STREAM_DESC msaaStream{stream.size(), stream.data()};
 	Check(device2->CreatePipelineState(&msaaStream, IID_PPV_ARGS(&defaultStreamPso)));
-	for (auto *source : {enabledPso.Get(), defaultStreamPso.Get()}) {
+	layout.Write(stream, dx12stream::Mask, 1u, true);
+	const D3D12_PIPELINE_STATE_STREAM_DESC maskedStream{stream.size(), stream.data()};
+	Check(device2->CreatePipelineState(&maskedStream, IID_PPV_ARGS(&maskedStreamPso)));
+	for (auto *source : {enabledPso.Get(), defaultStreamPso.Get(), maskedStreamPso.Get()}) {
 		List game(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 		auto *list = game.list.Get();
 		begin(list, source);
 		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		for (LONG x = 0; x <= 5; ++x) {
+		for (LONG x = 0; x < static_cast<LONG>(width); ++x) {
 			const D3D12_RECT rect{x,0,x+1,1};
 			const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
 			list->RSSetScissorRects(1, &rect);
@@ -337,11 +344,15 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 		list->ResourceBarrier(2, resolve);
 		finish(game);
-		const bool inheritedCoverage = source == enabledPso.Get();
-		const UINT inherited = inheritedCoverage ? 0 : 0xff;
-		const UINT alpha = inheritedCoverage ? 0 : 0xff000000;
-		Require(submit(game) == std::array<UINT,width>{0,0xff,inherited,inherited,alpha|0xff,alpha|0xff00},
-			"4x MSAA resolved samples honor enabled, disabled and inherited coverage, original write mask and game PSO");
+		const bool gameCoverage = source == enabledPso.Get();
+		const UINT gameLevel = gameCoverage ? 128 : source == maskedStreamPso.Get() ? 64 : 255;
+		const UINT transparentRed = gameCoverage ? 0 : gameLevel;
+		const auto color = [gameCoverage](UINT red, UINT green, UINT alpha) {
+			return red | (green << 8) | (gameCoverage ? 0 : alpha << 24);
+		};
+		Require(submit(game) == std::array<UINT,width>{0,gameLevel,transparentRed,transparentRed,
+			color(255,0,255),color(0,gameLevel,gameLevel),color(64,0,64),color(128,0,128),color(gameLevel,0,gameLevel)},
+			"4x MSAA resolves coverage and hexadecimal masks while preserving the game's mask, write channels and PSO");
 	}
 	LoadPresentFixture(ini, "");
 	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",

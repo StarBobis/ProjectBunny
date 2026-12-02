@@ -328,6 +328,13 @@ const DX12ComputeBufferSnapshot *FindBufferSnapshot(const DX12RecordingBufferSna
 	return nullptr;
 }
 
+UINT UploadBufferElementSize(const DX12LoadedResource &resource)
+{
+	if (resource.format != DXGI_FORMAT_UNKNOWN)
+		return DX12PsoInputLayoutUtils::FormatSize(resource.format);
+	return resource.stride ? resource.stride : 4;
+}
+
 ComputeBufferLayout DeclaredLayout(const std::wstring &name, ComputeBufferLayout fallback)
 {
 	AcquireSRWLockShared(&gModLock);
@@ -499,7 +506,7 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 		return SetView(resolved, binding,
 			DeclaredLayout(requested, {resource->uavFormat, resource->uavStride}), resource->uavByteWidth);
 	}
-	const auto layout = DeclaredLayout(requested, {resource->format, resource->stride ? resource->stride : 4});
+	const auto layout = DeclaredLayout(requested, {resource->format, UploadBufferElementSize(*resource)});
 	if (!SetView(resolved, binding, layout, resource->byteWidth))
 		return false;
 	if (binding.raw) {
@@ -1222,16 +1229,28 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 		upload = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, action.resource, &texture);
 	}
 	if (texture) {
-		if (const char *reason = TextureDumpSkipReason(*texture))
+		if (const char *reason = TextureDumpSkipReason(*texture)) {
 			LogCommandDumpSkip(directory, number, action.dump->label, reason);
-		else if (!DX12FrameAnalysis::WriteCommandTexture(directory, number, action.dump->label, *texture))
-			LogCommandDumpSkip(directory, number, action.dump->label, "texture_write_failed");
-		return;
-	}
-	if (!upload.resource || upload.byteWidth > SIZE_MAX || upload.byteWidth > upload.resource->GetDesc().Width) {
+			return;
+		}
+	} else if (!upload.resource || upload.byteWidth > SIZE_MAX || upload.byteWidth > upload.resource->GetDesc().Width) {
 		LogCommandDumpSkip(directory, number, action.dump->label, "no_immutable_upload");
 		return;
 	}
+	const unsigned formats = action.dump->formats;
+	if (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_DESC)) {
+		const auto desc = texture ? texture->resource->GetDesc() : upload.resource->GetDesc();
+		if (!DX12FrameAnalysis::WriteCommandDescription(directory, number, action.dump->label, desc, upload.stride))
+			LogCommandDumpSkip(directory, number, action.dump->label, "description_write_failed");
+	}
+	if (texture) {
+		if ((formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_DDS)) &&
+			!DX12FrameAnalysis::WriteCommandTexture(directory, number, action.dump->label, *texture))
+			LogCommandDumpSkip(directory, number, action.dump->label, "texture_write_failed");
+		return;
+	}
+	if (!(formats & DX12AnalysisOptions::BothFormats))
+		return;
 	const D3D12_RANGE range{0, static_cast<SIZE_T>(upload.byteWidth)}, noWrite{};
 	void *mapped = nullptr;
 	if (FAILED(upload.resource->Map(0, &range, &mapped)))
@@ -1327,7 +1346,7 @@ static bool ResolveComputeBufferSource(ID3D12Device *device, const std::wstring 
 			input = {loaded->uavResource, loaded->uavByteWidth, loaded->uavStride, loaded->uavFormat};
 			inputState = loaded->uavState;
 		} else {
-			input = {loaded->resource, loaded->byteWidth, loaded->stride ? loaded->stride : 4, loaded->format};
+			input = {loaded->resource, loaded->byteWidth, UploadBufferElementSize(*loaded), loaded->format};
 			D3D12_HEAP_PROPERTIES properties{};
 			D3D12_HEAP_FLAGS flags{};
 			if (!input.resource || FAILED(input.resource->GetHeapProperties(&properties, &flags)) ||

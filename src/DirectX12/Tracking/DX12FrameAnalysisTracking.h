@@ -55,6 +55,8 @@ public:
 		unsigned formats, const void *data, UINT64 bytes, UINT stride);
 	static bool WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
 		const DX12TextureView &texture);
+	static bool WriteCommandDescription(const wchar_t *directory, UINT64 number, const std::wstring &label,
+		const D3D12_RESOURCE_DESC &desc, UINT stride);
 
 	static bool GetPath(wchar_t *path, size_t pathCount)
 	{

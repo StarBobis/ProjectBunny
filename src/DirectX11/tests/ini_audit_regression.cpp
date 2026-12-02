@@ -287,4 +287,35 @@ void test_dx11_stencil_diagnostic_regression()
         "F295: native WARP accepts the actual parsed descriptor");
 }
 
+void test_dx11_custom_shader_sample_mask()
+{
+    IniWarningScope warnings;
+    IniSectionStateScope sections;
+    IniAuditLogCapture log;
+    ParseIniExcerpt(
+        L"[CustomShaderDigits]\nblend_state_merge=true\nsample_mask=\nsample_mask=12\nsample_mask=0\n"
+        L"[CustomShaderLetter]\nblend_state_merge=true\nsample_mask=A\n"
+        L"[CustomShaderAll]\nblend_state_merge=true\nsample_mask=0xFFFFFFFF\n"
+        L"[CustomShaderNone]\nblend_state_merge=true\nsample_mask=0\n"
+        L"[CustomShaderInherit]\nblend_state_merge=true\n"
+        L"[CustomShaderInvalid]\nblend_state_merge=true\nsample_mask=1oops\nsample_mask=F\n");
+    dx11_slot_test::BatchDevice device;
+    const auto checkMask = [&](const wchar_t *section, UINT expected) {
+        CustomShader shader;
+        ParseBlendState(&shader, section);
+        FLOAT factor[4]{};
+        shader.merge_blend_states(nullptr, factor, 3, device.native.Get());
+        check_ini_audit(shader.blend_state && shader.blend_sample_mask == expected,
+            "parsed sample mask overrides or inherits the caller's mask");
+    };
+    checkMask(L"CustomShaderDigits", 0x12);
+    checkMask(L"CustomShaderLetter", 0xa);
+    checkMask(L"CustomShaderAll", UINT_MAX);
+    checkMask(L"CustomShaderNone", 0);
+    checkMask(L"CustomShaderInherit", 3);
+    checkMask(L"CustomShaderInvalid", 3);
+    check_ini_audit(contains_ini_audit_text(log.read(), "Hex string parse error"),
+        "the invalid hexadecimal mask emits an INI warning");
+}
+
 #include "ini_lookup_performance.inl"

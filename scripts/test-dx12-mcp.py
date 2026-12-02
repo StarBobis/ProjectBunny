@@ -314,9 +314,9 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
     (work / "short-palette.dds").write_bytes(array_header + palette[:-1])
     rules = (shader + "if thread_group_count_y == 1\nResourceCursor=ref ResourceImage\nResourceAlias=ref ResourceCursor\n"
              "ResourceCursor=ref ResourceCube\nResourcePaletteAlias=ref ResourcePalette\ncs-t1=ResourceAlias\nendif\n"
-             "dump=dds ResourcePaletteAlias\ndump=ResourceShortPalette\n"
+             "dump=desc dds ResourcePaletteAlias\ndump=desc ResourceShortPalette\n"
              "dump=DdS ResourceAlias\npost dump=ResourceImage\ndump=ResourceMissing\n" + graphics_shader +
-             "dump=ResourceImage\ndump=ResourceCursor\ndump=ResourcePaletteSingle\nif frame_analysis\nResourceCopy=copy ResourceImage\ndump=ResourceCopy\n"
+             "dump=ResourceImage\ndump=ResourceCursor\ndump=desc ResourceCube\ndump=ResourcePaletteSingle\nif frame_analysis\nResourceCopy=copy ResourceImage\ndump=ResourceCopy\n"
              "ResourceNative=ref ps-t3\ndump=ResourceNative\nendif\n"
              "[ResourceImage]\nfilename=named-mips.dds\ncolor_space=sRGB\n[ResourceAlias]\n[ResourceCursor]\n[ResourceCopy]\n[ResourceNative]\n"
              "[ResourceCube]\nfilename=named-cube.dds\n[ResourceMissing]\nfilename=missing-dump.dds\n"
@@ -349,8 +349,10 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
         names = {p.name.lower().split("-", 2)[2] for p in files}
         require(names == {"[shaderoverrideanalysiscompute]-resourcealias.dds",
                           "[shaderoverrideanalysiscompute]-resourcepalettealias.dds",
+                          "[shaderoverrideanalysiscompute]-resourcepalettealias.dsc",
                           "[shaderoverrideanalysiscompute]-resourceimage.dds",
                           "[shaderoverrideanalysisgraphics]-resourcecursor.dds",
+                          "[shaderoverrideanalysisgraphics]-resourcecube.dsc",
                           "[shaderoverrideanalysisgraphics]-resourcepalettesingle.dds",
                           "[shaderoverrideanalysisgraphics]-resourceimage.dds"}, names)
         skipped = {row["target"].lower(): row["reason"] for row in read_manifest(root)
@@ -361,6 +363,18 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
                             "[shaderoverrideanalysiscompute]-resourceshortpalette": "no_immutable_upload"}, skipped)
         for path in files:
             data = path.read_bytes()
+            if path.suffix == ".dsc":
+                if path.name.lower().endswith("-resourcepalettealias.dsc"):
+                    require(path.with_suffix(".dds").exists(), path.name)
+                    expected = {"type": "Texture1D", "width": "5", "height": "1", "mips": "3",
+                                "array": "2", "format": '"R8_UNORM"', "format_id": "61"}
+                else:
+                    expected = {"type": "Texture2D", "width": "4", "height": "4", "mips": "2",
+                                "array": "6", "format": '"BC1_UNORM"', "format_id": "71"}
+                fields = dict(word.split("=", 1) for word in data.decode("ascii").split())
+                require(expected.items() <= fields.items() and fields["msaa"] == "1"
+                        and fields["flags"] == "0x0", (path.name, fields))
+                continue
             if path.name.lower().endswith(("-resourcepalettealias.dds", "-resourcepalettesingle.dds")):
                 array = path.name.lower().endswith("-resourcepalettealias.dds")
                 expected = palette if array else palette[:8]
@@ -692,7 +706,7 @@ def run_analysis_options(client, target, work):
     _, compute, graphics, ia = capture(graphics_shader + "analyse_options=dump_depth\n")
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     count = sum(1 for path in work.glob("FrameAnalysis-*") if path.is_dir())
-    print(f"PASS {count} WARP captures, named 1D/2D DDS dumps, exact IA bytes and typed text, per-draw format aliases and depth states")
+    print(f"PASS {count} WARP captures, named DDS and resource descriptions, exact IA bytes and typed text, per-draw format aliases and depth states")
     check_present_only_ia(client, pid, work, cfg, base)
     check_empty_capture_presents(client, pid, work)
 
@@ -1047,6 +1061,11 @@ def run(client, target, work):
                    root_sizes + slot_resources, replacement_input, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput") + slot_resources,
                    replacement_input, 1234)
+    # The resource format supplies the component type when the data line omits it.
+    numeric_input = slot_resources.replace("filename=dispatch-input.buf",
+                                           "format=R32_FLOAT\ndata=-0.25 -0.25 0 1 0 0.25 0 1 0.25 -0.25 0 1")
+    check_dispatch(dispatch_rules.replace("handling=skip", "cs-t0=ResourceCmdInput") + numeric_input,
+                   replacement_input, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "handling=skip\ncs-t0=ResourceCmdInput\npost draw=from_caller")
                    + slot_resources, replacement_input, 1234)
     check_dispatch(dispatch_rules.replace("handling=skip", "cs-u0=ResourceCmdOutput") + slot_resources, bytes(48), 1234)
@@ -1071,6 +1090,10 @@ def run(client, target, work):
                   "cs-cb1=ResourceMask\nif cs-cb1->size == -1 && cs-cb1->offset == -1\n"
                   "draw=from_caller\nendif\nendif\nendif")
     check_dispatch(dispatch_rules.replace("handling=skip", cbv_replay) + cb_resources, masked_output(masks), 1234)
+    text_mask = "Case OK!xy:Z0123"
+    text_resource = cb_resources.replace("filename=dispatch-mask.buf", f'data="{text_mask}"')
+    check_dispatch(dispatch_rules.replace("handling=skip", cbv_replay) + text_resource,
+                   masked_output(struct.unpack("<4I", text_mask.encode("ascii"))), 1234)
     def inline_output(mask):
         original = (2, 4, 8, 16)
         return struct.pack("<12I", *(word ^ original[i % 4] ^ mask[i % 4]
@@ -1240,6 +1263,14 @@ def run(client, target, work):
         data = [0] * 12
         data[first:first + len(words)] = words
         check_dispatch(rules, struct.pack("<12I", *data), 1234)
+
+    # Both the uploaded text and an independent copy retain all three R8_UINT elements.
+    text_shader = ("Buffer<uint> text:register(t7);RWByteAddressBuffer dst:register(u0);"
+                   "[numthreads(1,1,1)] void main(){uint n;text.GetDimensions(n);"
+                   "dst.Store4(0,uint4(n,text[0],text[1],text[2]));}")
+    for binding in ("cs-t7=ResourceQuotedBytes", "ResourceTextCopy=copy ResourceQuotedBytes\ncs-t7=ResourceTextCopy"):
+        write_game_uav(text_shader, binding, 0, [3, 65, 122, 33],
+                       resources='[ResourceQuotedBytes]\ntype=Buffer\ndata="Az!"\n[ResourceTextCopy]\n')
 
     # Keep every ordinary slot explicitly null so only the configured IniParams
     # register can return the value written by this CustomShader after F10.

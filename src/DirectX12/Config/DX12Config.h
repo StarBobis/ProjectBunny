@@ -1214,11 +1214,13 @@ inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring
 			dump.formats |= DX12AnalysisOptions::Text;
 		else if (option == L"dds")
 			dump.formats |= DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_DDS);
+		else if (option == L"desc")
+			dump.formats |= DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_DESC);
 		else {
 			action.resource = value.substr(pos);
 			if (section.empty() || !MigotoIniCommandListUtils::IsResourceAssignmentKey(action.resource))
 				return false;
-			dump.formats = DX12AnalysisOptions::BufferFormats(dump.formats, false);
+			dump.formats = migoto::DefaultFrameAnalysisFormats(dump.formats, false, FrameAnalysisOptions::FMT_2D_DDS);
 			dump.label = L"[" + section + L"]-" + action.resource;
 			for (auto &ch : dump.label)
 				if (ch < 32 || wcschr(L"<>:\"/\\|?*", ch))

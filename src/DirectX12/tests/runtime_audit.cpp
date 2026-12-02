@@ -3890,6 +3890,17 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		Require(pixels == std::array<UINT, 2>{color, color},
 			"Present PS samples only the selected IniParams register after reload");
 	}
+	const std::string maskPasses = "[Present]\npost run=CustomShaderBackground\npost run=CustomShaderMasked\n"
+		"[CustomShaderBackground]\nvs=params-vs.hlsl\nps=params-ps.hlsl\ncull=none\nx7=0\ndraw=3,0\n"
+		"[CustomShaderMasked]\nvs=params-vs.hlsl\nps=params-ps.hlsl\ncull=none\nx7=1\ndraw=3,0\nsample_mask=";
+	const std::pair<const char *, UINT> masks[] = {{"0", 0xff000000}, {"F0", 0xff000000},
+		{"0x1", 0xff0000ff}, {"1oops", 0xff0000ff}};
+	for (const auto &[value, color] : masks) {
+		LoadPresentFixture(root, maskPasses + value + "\n", DX12ModLoadReason::UserReload);
+		Check(chain->Present(0, 0));
+		Require(ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{color, color},
+			"standalone Present uses sample bit zero and defaults to all samples for an invalid mask");
+	}
 	RecordedControllers::hardware = {};
 	auto &fadeController = RecordedControllers::hardware.slots[1];
 	fadeController.connected = true;
@@ -6251,6 +6262,15 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 			"[ResourceTypedNorm]\ntype=Buffer\ndata=R8G8B8A8_SNORM -2 -0.5 0x3f800000 nan\n"
 			"[ResourceTypedUnsigned]\ntype=Buffer\nbyte_width=5\ndata=R32_UINT 4294967295 256\n"
 			"[ResourceUnsupportedInline]\ntype=Buffer\nbyte_width=4\ndata=R16_FLOAT 1.0\n"
+			"[ResourceQuoted]\ntype=Buffer\ndata=\" Ab;\\n\xC3\xA9\xE4\xB8\xAD \"\n"
+			"[ResourceQuotedSigned]\ntype=Buffer\nformat=R8_SINT\ndata=\"abc\"\n"
+			"[ResourceQuotedEmpty]\ntype=Buffer\nformat=R8_UINT\nbyte_width=3\ndata=\"\"\n"
+			"[ResourceUntypedEmpty]\ntype=Buffer\ndata=\"\"\n"
+			"[ResourceQuotedWide]\ntype=Buffer\nformat=R16_UINT\nbyte_width=6\ndata=\"str\"\n"
+			"[ResourceQuotedUnknown]\ntype=Buffer\nformat=not_a_format\nbyte_width=6\ndata=\"str\"\n"
+			"[ResourceDeclaredFloats]\ntype=Buffer\nformat=R32_FLOAT\ndata=1.5 bad -2\n"
+			"[ResourceSignedFloat]\ntype=Buffer\nformat=R32_FLOAT\ndata=-1\n"
+			"[ResourceAmbiguousBytes]\ntype=Buffer\nformat=R32_UINT\ndata=11 22 33 44\n"
 			"[ResourceInvalidInline]\ntype=Buffer\nbyte_width=4\ndata=R32_FLOAT broken\n";
 	}
 	const bool loaded = DX12ModRuntimeLoad(path.c_str());
@@ -6283,7 +6303,8 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 		L"ResourceNegativeAlias", L"ResourceUnknownElement", L"ResourceOverflow", L"ResourceBadStructure",
 		L"ResourcePartialStructure", L"ResourcePartialExplicit"})
 		Require(!EnsureLoadedResourceForCommandList(device, name), "invalid buffer size rejects initial data");
-	for (const auto *name : {L"ResourceUnsupportedInline", L"ResourceInvalidInline"})
+	for (const auto *name : {L"ResourceUnsupportedInline", L"ResourceInvalidInline",
+		L"ResourceUntypedEmpty", L"ResourceQuotedWide", L"ResourceQuotedUnknown"})
 		Require(!EnsureLoadedResourceForCommandList(device, name), "invalid typed initializer cannot become a zero buffer");
 
 	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -6316,6 +6337,15 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 	verifyInitialData(L"ResourceTypedSigned", 0, {0, 0x80, 0xff, 0x7f, 0xff, 0xff});
 	verifyInitialData(L"ResourceTypedNorm", 0, {0x81, 0xc1, 0x7f, 0});
 	verifyInitialData(L"ResourceTypedUnsigned", 0, {0xff, 0xff, 0xff, 0xff, 0});
+	verifyInitialData(L"ResourceQuoted", 0, {' ', 'A', 'b', ';', '\\', 'n', 0xe9, 0x2d, ' '});
+	verifyInitialData(L"ResourceQuotedSigned", 0, {'a', 'b', 'c'});
+	verifyInitialData(L"ResourceQuotedEmpty", 0, {0, 0, 0});
+	verifyInitialData(L"ResourceDeclaredFloats", 0, {0, 0, 0xc0, 0x3f, 0, 0, 0, 0xc0});
+	verifyInitialData(L"ResourceSignedFloat", 0, {0, 0, 0x80, 0xbf});
+	verifyInitialData(L"ResourceAmbiguousBytes", 0, {0x11, 0x22, 0x33, 0x44});
+	Require(EnsureLoadedResourceForPreSkin(device, L"ResourceQuoted")->format == DXGI_FORMAT_R8_UINT &&
+		EnsureLoadedResourceForPreSkin(device, L"ResourceQuotedSigned")->format == DXGI_FORMAT_R8_SINT,
+		"text initializes an unsigned byte view by default and retains a declared signed view");
 	Require(EnsureLoadedResourceForPreSkin(device, L"ResourceTypedSigned")->format == DXGI_FORMAT_R8_UINT &&
 		EnsureLoadedResourceForPreSkin(device, L"ResourceTypedFloats")->format == DXGI_FORMAT_UNKNOWN,
 		"the inline numeric format only controls initialization bytes");
@@ -6325,6 +6355,7 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 			"[Constants]\nglobal $buffer_words=5\n"
 			"[ResourceFileCut]\ntype=Buffer\nformat=R8_UINT\narray=2\nbyte_width=$buffer_words+1\nfilename="
 			<< file.filename().string() << "\n[ResourceZeroWidth]\ntype=Buffer\nstride=0x2\narray=2\ndata=0506\n"
+			"[ResourceQuotedWide]\ntype=Buffer\ndata=\"new\"\n"
 			"[ResourceInvalidInline]\ntype=Buffer\ndata=R16_UNORM 2 0.5 -1\n";
 	}
 	const bool reloaded = DX12ModRuntimeReload(DX12ModLoadReason::UserReload, path.c_str());
@@ -6333,6 +6364,7 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 	verify(L"ResourceClothDecision", 7 * 16, DXGI_FORMAT_R32G32B32A32_FLOAT);
 	verifyInitialData(L"ResourceFileCut", 0, {'A', 'B', 'C', 'D', 0, 0});
 	verifyInitialData(L"ResourceZeroWidth", 2, {5, 6, 0, 0});
+	verifyInitialData(L"ResourceQuotedWide", 0, {'n', 'e', 'w'});
 	verifyInitialData(L"ResourceInvalidInline", 0, {0xff, 0xff, 0xff, 0x7f, 0, 0});
 	std::filesystem::remove(file);
 }

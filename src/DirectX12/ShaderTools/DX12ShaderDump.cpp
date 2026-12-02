@@ -7,6 +7,7 @@
 #include "Config/DX12ShaderDirectory.h"
 #include "Config/DX12HuntingHotkeys.h"
 #include "StagedFile.h"
+#include "DxgiFormatNames.h"
 #include <wrl/wrappers/corewrappers.h>
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
@@ -198,6 +199,27 @@ static std::wstring CommandDumpBase(const wchar_t *directory, UINT64 number, con
 	// occurrence number even when the authored section/target exceeds MAX_PATH.
 	base += base.size() + label.size() + 40 < MAX_PATH ? label : L"...";
 	return base;
+}
+
+bool DX12FrameAnalysis::WriteCommandDescription(const wchar_t *directory, UINT64 number, const std::wstring &label,
+	const D3D12_RESOURCE_DESC &desc, UINT stride)
+{
+	const auto name = CommandDumpBase(directory, number, label) + L".dsc";
+	bool skipped = false;
+	return PublishNewDumpFile(name, L"wx", [&](FILE *file) {
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+			if (fprintf(file, "type=Buffer byte_width=%llu stride=%u", desc.Width, stride) < 0)
+				return false;
+		} else {
+			const char *type = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? "Texture1D" : "Texture2D";
+			if (fprintf(file, "type=%s width=%llu height=%u mips=%u array=%u format=\"%s\" "
+				"format_id=%u msaa=%u msaa_quality=%u", type, desc.Width, desc.Height,
+				UINT(desc.MipLevels), UINT(desc.DepthOrArraySize), TexFormatStr(desc.Format), UINT(desc.Format),
+				desc.SampleDesc.Count, desc.SampleDesc.Quality) < 0)
+				return false;
+		}
+		return fprintf(file, " alignment=%llu layout=%u flags=0x%x\n", desc.Alignment, UINT(desc.Layout), UINT(desc.Flags)) > 0;
+	}, skipped) && !skipped;
 }
 
 bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,

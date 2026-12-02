@@ -52,7 +52,7 @@ run → checktextureoverride → handling(skip) → draw → drawindexed → dis
 
 **未被识别的键会被静默丢弃**（`ParseActionFromEntry` 返回 `false` 后该条目不入动作流）。拼写错误没有报错、也没有警告，只能靠逐条核对本文的键名表发现。
 
-其中渲染状态键的集合由 `IsRenderStateKey` 固定（`src/common/MigotoIniCommandListUtils.hpp:170`）：只有 `blend`、`cull`、`topology`、`depth`、`stencil` 和 `o`+数字会变成 `SetRenderState` 动作。DX11 的 `fill`、`front`、`alpha`、`sample_mask` **不在该集合内**，写入后被静默丢弃（详见 §2.10）。
+DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front`、`alpha`、`sample_mask` 等 CustomShader 状态键，并生成 `SetRenderState` 动作（见 §2.10）。
 
 ### 1.4 名称解析与命名空间
 
@@ -230,15 +230,16 @@ run → checktextureoverride → handling(skip) → draw → drawindexed → dis
 | `vs` / `hs` / `ds` / `gs` / `ps` / `cs` | 着色器文件路径 | 每个阶段一个文件，相对声明它的 INI 解析。 |
 | `blend` | `disable` 或 `op src dst [alpha_op alpha_src alpha_dst]` | 渲染目标混合。`op` ∈ `add`/`subtract`/`rev_subtract`/`min`/`max`；因子见 `DX12CustomShaderElement.h:235`。 |
 | `cull` | `none` / `front` / `back` | 剔除模式。 |
+| `sample_mask` | 十六进制采样掩码，可省略 `0x` | 一位对应一个采样。零保留全部采样的原色。 |
 | `topology` | `point_list` / `line_list` / `line_strip` / `triangle_list` / `triangle_strip` / `*_adj` / `N_control_point_patch_list` | 拓扑。 |
 | `depth` / `stencil` | — | 记录到 `stateLines`，由 PSO 构建阶段解释。 |
 | `o0` – `o7` | — | 渲染目标设置路径。仅这 8 个槽位会被识别为渲染目标；值含 `bb` 时表示该元素写后备缓冲（`hasBackbufferTarget`）。`o8` / `o9` 仍是合法的渲染状态键，但只被记入 `stateLines`，不参与后备缓冲判定（`src/DirectX12/ModRuntime/DX12CustomShaderElement.h:450`）。 |
 
 解析见 `src/DirectX12/ModRuntime/DX12CustomShaderElement.h:377`（`ApplyRenderStateLine`）。
 
-**当前无法由用户配置的键**：`alpha`、`fill`、`front`、`sample_mask` 在内部模型里确有对应字段（`src/DirectX12/ModRuntime/DX12CustomShaderElement.h:121`、`:126`），但它们**不在 `IsRenderStateKey` 的键集合内**（`src/common/MigotoIniCommandListUtils.hpp:170` 只接受 `blend` / `cull` / `topology` / `depth` / `stencil` / `o`+数字），解析阶段就不会生成 `SetRenderState` 动作，`ApplyRenderStateLine` 的对应分支在当前源码下**不可达**——写进 `[CustomShaderX]` 会被**静默丢弃**，既不生效也不报错。只写了这些键的段甚至不会被登记为自定义着色器元素（`BuildSpec` 的 `anyState` 只能由 `SetShader` 或 `SetRenderState` 置真，`src/DirectX12/ModRuntime/DX12CustomShaderElement.h:160`）。
+`sample_mask` 按同一节的第一个非空值读取。在 4× MSAA 下，`sample_mask = 12` 只开放第 1 号采样。省略或无效时，游戏绘制沿用调用者的掩码，独立 Present 绘制使用 `0xffffffff`。独立 Present 使用单采样后备缓冲，此时只有最低位影响颜色写入。
 
-spec 的默认值是 `fill=solid` / `cull=back` / `topology=triangle_list` / `front=clockwise`（`src/DirectX12/ModRuntime/DX12CustomShaderElement.h:121`–`:128`）。其中 `cull` 与 `topology` 可由上表覆盖，`fill` 与 `front` **目前无法覆盖**；缺省值不回落到游戏状态。
+独立 Present 的光栅化默认使用实心填充、背面剔除和顺时针正面，默认拓扑为三角形列表。游戏作用域的 PSO 从当前游戏管线合并显式状态。
 
 元素回放的限制（`DX12CommandListExecutor.h:1464`）：
 
@@ -525,7 +526,6 @@ DX11 的 `mips`、`color_space`、`bind_flags`、`original_dhash` 等字段在 D
 | 池（Pool）与 `PoolX[...]` 访问 | 未实现 |
 | `preset` / `exclude_preset` | 未实现 |
 | 命令列表 `ref` 回调 | 未实现 |
-| 自定义元素的 `fill` / `front` / `alpha` / `sample_mask` | 内部模型有字段，但键分类器不把它们送入状态路径，写入即被静默丢弃（见 §2.10） |
 
 ---
 
@@ -735,7 +735,7 @@ dispatch = 64, 1, 1
 | 资源节解析 | `src/DirectX12/Config/DX12Config.h` | 1869 |
 | TextureOverride 解析（`this`、分支深度、`null`） | `src/DirectX12/Config/DX12Config.h` | 1497 |
 | 键名/前缀判定工具 | `src/common/MigotoIniCommandListUtils.hpp` | 全文 177 行 |
-| 渲染状态键集合（`fill`/`front`/`alpha`/`sample_mask` 不可达） | `src/common/MigotoIniCommandListUtils.hpp` | 170 |
+| DX12 渲染状态键集合 | `src/DirectX12/Config/DX12Config.h` | `IsRenderStateKey` |
 | TextureOverride / ShaderOverride 匹配键 | `src/DirectX12/Config/DX12Config.h` | 1497、1128 |
 | 表达式求值器 | `src/common/MigotoCommandVmUtils.hpp` | 72 |
 | 变量作用域与延迟写 | `src/common/MigotoCommandVmUtils.hpp` | 300 |
@@ -765,7 +765,6 @@ dispatch = 64, 1, 1
 已由源码判定、**不需实机确认**的事项（列出以免被误列为未知）：
 
 - **`match_uav_bytes`**：数值被丢弃，只保留存在标记；该标记只影响段的执行路径，不参与筛选（§2.11）。
-- **`fill` / `front` / `alpha` / `sample_mask`**：当前不可配置，写入即被静默丢弃（§2.10）。
 - **`post` 的目标集合**：只接受 `$变量` 与 `xNN` 常量，其它目标（如 `post ps-t0`）被静默丢弃（§3.3）。
 
 以下为写文档时**无法仅凭源码判定**、需要实机或运行日志确认的点：

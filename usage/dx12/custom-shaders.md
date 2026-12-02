@@ -36,13 +36,14 @@ draw = 3, 0
 | `vs/ps` | 当前图形路径接入的文件 |
 | `blend` | `disable` 或 `操作 源因子 目标因子` |
 | `alpha_to_coverage` | 多重采样目标使用像素着色器输出的 alpha 生成采样覆盖掩码。支持 `on`、`off` 及加载时求值的布尔表达式 |
+| `sample_mask` | 用十六进制掩码指定可写的采样，`0x` 前缀可省略。例如在 4× MSAA 下，`A` 开放采样 1 和 3，`12` 只开放采样 1 |
 | `cull` | none/front/back |
 | `topology` | point_list、line_list/strip、triangle_list/strip 及支持的邻接/patch 形式 |
 | `o0`–`o7` | 自定义元素识别的渲染目标槽。值含 `bb` 时使用后备缓冲 |
 
 混合操作支持 add、subtract、rev_subtract、min、max；常用因子为 zero、one、src_alpha、inv_src_alpha、src_color、dest_color 及对应逆值。
 
-当前独立图形路径会忽略 `alpha`、`fill`、`front` 和 `sample_mask`。光栅化使用实心填充，正面按顺时针判断。
+独立 Present 绘制使用单采样后备缓冲，只有 `sample_mask` 的最低一位决定该采样是否可写。光栅化默认使用实心填充，正面按顺时针判断。
 
 深度、模板、采样器和逐目标混合的完整 DX11 状态集合不视为兼容。需要这些状态时，先核对当前执行路径，避免得到默认状态却误以为配置生效。
 
@@ -62,6 +63,8 @@ drawindexed = from_caller
 像素着色器的输入签名和资源寄存器须与继承的顶点输出及根签名相容。该调用沿用已经绑定的渲染目标。管线创建失败时跳过这条自定义绘制，后续绘制继续使用游戏原管线。
 
 游戏绘制中的 CustomShader 省略 `alpha_to_coverage` 或设置值无效时，沿用游戏管线的设置。在支持多重采样的颜色目标上，开启后 alpha 为 0 的片元会保留目标原色，alpha 为 1 的片元覆盖全部原本可写的采样。独立 Present 图形元素默认关闭该选项。
+
+`sample_mask` 为零时所有采样都保留原色。同一节取第一次非空设置。省略该项或十六进制值无效时，游戏绘制沿用调用者的掩码，独立 Present 绘制默认开放所有采样。
 
 ## draw / dispatch
 

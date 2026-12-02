@@ -71,6 +71,9 @@ public:
             "[PoolF109Alias]\npool_size=8\n"
             "[PoolF109Lazy]\npool_size=2\ntype=Buffer\nformat=R32_UINT\ndata=0x55667788\n"
             "[ResourceF109Components]\ntype=Buffer\nformat=R32_UINT\ndata=R8G8B8A8_SNORM -1 -0.5 0x3f800000 0\n"
+            "[ResourceF109Quoted]\ntype=Buffer\ndata=\" Ab;\\n\xC3\xA9\xE4\xB8\xAD \"\n"
+            "[ResourceF109EmptyText]\ntype=Buffer\nformat=R8_SINT\nbyte_width=4\ndata=\"\"\n"
+            "[ResourceF109WrongTextFormat]\ntype=Buffer\nformat=R16_UINT\ndata=\"no\"\n"
             "[PoolF109Grow]\npool_size=2\ntype=Buffer\nformat=R32_UINT\ndata=0x11223344\nbyte_width=16\n";
         out.close();
         require_batch(out.good(), "F109: write complete production INI");
@@ -281,6 +284,17 @@ void run_initial_data_ownership_regression()
         !std::memcmp(components.initial_data, expected.data(), expected.size()), "F109: typed component scaling and raw bits");
     components.Substantiate(device.native.Get(), D3D11_BIND_SHADER_RESOURCE, static_cast<D3D11_RESOURCE_MISC_FLAG>(0));
     require_batch(read_buffer(device, components.resource, 4) == expected, "F109: typed initialization reaches the WARP resource");
+    auto& quoted = customResources.at(L"resourcef109quoted");
+    quoted.Substantiate(device.native.Get(), D3D11_BIND_SHADER_RESOURCE, static_cast<D3D11_RESOURCE_MISC_FLAG>(0));
+    require_batch(quoted.format == DXGI_FORMAT_R8_UINT && read_buffer(device, quoted.resource, 9) ==
+        std::vector<unsigned char>{' ', 'A', 'b', ';', '\\', 'n', 0xe9, 0x2d, ' '},
+        "F109: quoted text preserves literal low bytes in an inferred unsigned byte buffer");
+    auto& empty = customResources.at(L"resourcef109emptytext");
+    empty.Substantiate(device.native.Get(), D3D11_BIND_SHADER_RESOURCE, static_cast<D3D11_RESOURCE_MISC_FLAG>(0));
+    require_batch(empty.format == DXGI_FORMAT_R8_SINT && read_buffer(device, empty.resource, 4) ==
+        std::vector<unsigned char>(4, 0), "F109: empty quoted text allows explicit byte width");
+    const auto& wrong = customResources.at(L"resourcef109wrongtextformat");
+    require_batch(!wrong.initial_data && wrong.initial_data_size == 0, "F109: reject text for a multibyte view");
     test_copy_desc_snapshot(device);
     test_lazy_element_snapshot();
     test_byte_width_growth(device);

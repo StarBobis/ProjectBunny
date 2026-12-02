@@ -207,6 +207,8 @@ public:
 			desc.RasterizerState.FrontCounterClockwise = !spec.frontClockwise;
 		if (spec.alphaToCoverage.has_value())
 			desc.BlendState.AlphaToCoverageEnable = *spec.alphaToCoverage;
+		if (spec.sampleMask)
+			desc.SampleMask = *spec.sampleMask;
 		if (spec.hasBlend && !spec.blendSlots.empty()) {
 			const auto &slot = spec.blendSlots.front();
 			const UINT count = desc.BlendState.IndependentBlendEnable ? desc.NumRenderTargets : 1;
@@ -233,8 +235,6 @@ public:
 				if (!spec.gameDrawBody || !spec.hasTopology || spec.topology == DX12CustomShaderTopology::PatchList)
 					return false;
 				desc.PrimitiveTopologyType = TopologyTypeForPso(spec.topology);
-			} else if (key == L"sample_mask") {
-				desc.SampleMask = spec.sampleMask;
 			} else if (key == L"depth_write_mask") {
 				if (value != L"zero" && value != L"all")
 					return false;
@@ -258,7 +258,8 @@ public:
 				else
 					desc.RasterizerState.DepthClipEnable = enabled;
 			} else if (key != L"scope" && key != L"fill" && key != L"cull" && key != L"front" &&
-				key != L"blend" && key != L"alpha" && key != L"alpha_to_coverage" && !key.starts_with(L"blend_factor[")) {
+				key != L"blend" && key != L"alpha" && key != L"alpha_to_coverage" && key != L"sample_mask" &&
+				!key.starts_with(L"blend_factor[")) {
 				return false;
 			}
 		}
@@ -354,7 +355,7 @@ public:
 		desc->VS = ShaderByteCode(vsBlob);
 		desc->PS = ShaderByteCode(psBlob);
 		FillBlendDesc(spec, &desc->BlendState);
-		desc->SampleMask = spec.sampleMask;
+		desc->SampleMask = spec.sampleMask.value_or(UINT_MAX);
 		FillRasterizerDesc(spec, &desc->RasterizerState);
 		FillDepthStencilDesc(&desc->DepthStencilState);
 		desc->InputLayout = { nullptr, 0 };

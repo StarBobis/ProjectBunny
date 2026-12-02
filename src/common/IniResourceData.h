@@ -15,6 +15,26 @@ namespace migoto {
 
 enum class ResourceDataWarning { InvalidToken, NormalizedNaN, SignedRange, UnsignedRange };
 
+template<class Char>
+bool IsQuotedResourceData(const std::basic_string<Char> &setting)
+{
+	return setting.size() >= 2 && setting.front() == '"' && setting.back() == '"';
+}
+
+// DX11 stores one low byte per UTF-16 code unit, with no escapes or terminating NUL.
+// The caller resolves an omitted format to R8_UINT before decoding.
+template<class Char>
+bool ParseQuotedResourceData(const std::basic_string<Char> &setting, DXGI_FORMAT format,
+	std::vector<unsigned char> &bytes)
+{
+	if (!IsQuotedResourceData(setting) || (format != DXGI_FORMAT_R8_UINT && format != DXGI_FORMAT_R8_SINT))
+		return false;
+	bytes.resize(setting.size() - 2);
+	std::transform(setting.begin() + 1, setting.end() - 1, bytes.begin(),
+		[](Char ch) { return static_cast<unsigned char>(ch); });
+	return true;
+}
+
 namespace resource_data {
 
 inline const char *ScanFormat(float) { return "%f%n"; }
