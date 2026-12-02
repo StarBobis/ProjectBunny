@@ -803,6 +803,64 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	finish(outerAutoList);
 	Require(submit(outerAutoList) == std::array<UINT,width>{nativeWindows[2],nativeWindows[6],nativeWindows[4]},
 		"auto counts follow outer VB/IB overrides and the next native draw sees the original game views and PSO");
+	const auto recordOptionalIndices = [&](List &game, bool nativeTail = false) {
+		auto *list = game.list.Get();
+		begin(list, windowPipeline.Get());
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		list->IASetVertexBuffers(0, 2, gameWindows);
+		list->IASetIndexBuffer(&indexedWindow);
+		for (LONG x = 0; x < LONG(width); ++x) {
+			const D3D12_RECT clip{x,0,x+1,1};
+			const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
+			list->RSSetScissorRects(1, &clip);
+			list->RSSetViewports(1, &viewport);
+			if (nativeTail && x == LONG(width - 1)) {
+				auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+				native->DrawIndexedInstanced(3, 1, 0, 0, 0);
+			} else {
+				Vm::SetGlobal(L"$x", x);
+				list->DrawInstanced(3, 1, 0, 0);
+			}
+		}
+		finish(game);
+	};
+	std::ofstream(dir / "empty-optional.ib", std::ios::binary).close();
+	const auto windowHash = DX12ModHashShaderBytecode(windowDesc.PS.pShaderBytecode, windowDesc.PS.BytecodeLength);
+	LoadPresentFixture(ini, OptionalIndexIni(windowHash), DX12ModLoadReason::UserReload);
+	List oldIndex(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordOptionalIndices(oldIndex);
+	Require(submit(oldIndex) == optionalIndexPixels, "optional IB references retain local or game views for resolved null sources");
+	LoadPresentFixture(ini, OptionalIndexIni(windowHash, {}, true), DX12ModLoadReason::UserReload);
+	Require(submit(oldIndex) == optionalIndexPixels, "an old graphics recording retains its optional index upload on reload");
+	List reloadedIndex(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordOptionalIndices(reloadedIndex);
+	const UINT first = nativeWindows[4], second = optionalIndexPixels[8];
+	Require(submit(reloadedIndex) == std::array<UINT,width>{first,first,first,first,first,0,first,first,first},
+		"a new graphics recording selects the replacement upload while literal null still unbinds");
+	std::ofstream(dir / "optional-index-scope.ini") << "namespace=Index Source.ini\n"
+		"[ResourceFirst]\ntype=Buffer\nformat=R32_UINT\ndata=R32_UINT 0 1 2\n";
+	std::ostringstream invalidIndices;
+	invalidIndices << "global $x=0\n[Include]\ninclude=optional-index-scope.ini\n[ShaderOverrideIndexErrors]\nhash=" << std::hex << windowHash
+		<< "\nhandling=skip\npre run=CommandListIndexErrors\n[CommandListIndexErrors]\nif $x == 7\nib=ResourceGood\n"
+		"run=CustomShaderOuterOptionalIndex\nelse\nrun=CustomShaderInvalidIndices\nendif\n"
+		"[CustomShaderOuterOptionalIndex]\nvs=auto-window-vs.hlsl\nps=auto-window-ps.hlsl\ncull=none\n"
+		"ib=ref ResourceEmpty unless_null\ndrawindexed=3,0,0\n"
+		"[CustomShaderInvalidIndices]\nvs=auto-window-vs.hlsl\nps=auto-window-ps.hlsl\ncull=none\nib=ResourceGood\n"
+		"if $x == 0\nib=ResourceWrongFormat unless_null\nendif\nif $x == 1\nib=ResourceMissingFile\nendif\n"
+		"if $x == 2\nib=ResourceUndefined\nendif\nif $x == 3\nib=ResourceWrongFormat\nib=ResourceEmpty unless_null\nendif\n"
+		"if $x == 4\nib=ResourceWrongFormat\nib=ResourceGood unless_null\nendif\n"
+		"if $x == 5\nib=null unless_null\nib=ResourceEmpty unless_null\nendif\n"
+		"if $x == 6\nib=ref Resource\\Index Source.ini\\First unless_null\nib=ref Resource\\Index Source.ini\\Missing unless_null\nendif\n"
+		"drawindexed=3,0,0\n[ResourceGood]\ntype=Buffer\nformat=R32_UINT\ndata=R32_UINT 3 4 5\n"
+		"[ResourceWrongFormat]\ntype=Buffer\nformat=R32_FLOAT\ndata=R32_UINT 3 4 5\n"
+		"[ResourceMissingFile]\ntype=Buffer\nformat=R32_UINT\nfilename=no-indices.buf\n[ResourceEmpty]\n";
+	LoadPresentFixture(ini, invalidIndices.str(), DX12ModLoadReason::UserReload);
+	List invalidIndexList(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordOptionalIndices(invalidIndexList, true);
+	Require(submit(invalidIndexList) == std::array<UINT,width>{0,0,0,0,second,0,first,second,first},
+		"invalid and mandatory missing IBs block indexed draws until a usable rebind and the native IB is restored");
+	std::filesystem::remove(dir / "optional-index-scope.ini");
+	std::filesystem::remove(dir / "empty-optional.ib");
 	std::filesystem::remove(dir / "auto-window-vs.hlsl");
 	std::filesystem::remove(dir / "auto-window-ps.hlsl");
 	LoadPresentFixture(ini, "");

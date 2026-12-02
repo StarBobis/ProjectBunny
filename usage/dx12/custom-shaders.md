@@ -199,6 +199,19 @@ draw = 3, 0
 
 `ref` 可以省略。`ResourceOptionalColors` 为空或文件加载失败时，后续的 `draw`、`vb31->stride` 与 `vb31->size` 继续使用该槽先前的绑定。省略第一行即可保留外层命令或游戏本身的绑定。未声明的可选资源名会使这一条赋值被忽略。字面量 `vb31 = null unless_null` 仍会解绑。若命名资源确实存在，但不适合用作顶点缓冲（例如步长为 2049），依赖该槽的绘制仍会跳过，直到重新绑定有效缓冲或显式解绑。
 
+索引缓冲也可使用 `unless_null`。下面的元素通常绘制基础网格，有可用的备用索引时切换到备用网格。
+
+```ini
+[CustomShaderMesh]
+vs = mesh-vs.hlsl
+ps = mesh-ps.hlsl
+ib = ResourceBaseIndices
+ib = ref ResourceOptionalIndices unless_null
+drawindexed = auto
+```
+
+备用资源为空、文件缺失或没有声明时，仍会使用基础索引。省略 `ib = ResourceBaseIndices` 可在这些情况下沿用外层命令或游戏的索引缓冲。写成 `ib = null unless_null` 会解绑。已加载的索引缓冲需要使用 `R16_UINT` 或 `R32_UINT` 格式，字节数须是相应索引大小的整数倍。格式或长度不合要求时，后续索引绘制会跳过，直到绑定可用索引。命名子表中的写法相同。
+
 ### 让多个游戏图形着色器共用绘制命令
 
 从游戏的图形覆盖调用 VS/PS CustomShader 时，可以把全部绘制写在普通命名命令列表中。子表沿用该 CustomShader 的管线、当前渲染目标和输入布局。下面的着色器绑定索引缓冲，子表用它绘制三个索引。

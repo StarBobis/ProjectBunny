@@ -1072,22 +1072,21 @@ ID3D12Resource *DX12AcquireTrackedViewResource(ID3D12Resource *resource, UINT64 
 	return live ? resource : nullptr;
 }
 
-ID3D12Resource *DX12AcquireCbvAllocation(UINT64 address, DX12BufferResourceSummary &allocation)
+ID3D12Resource *DX12AcquireUniqueBufferAllocation(UINT64 address, DX12BufferResourceSummary &allocation, UINT64 bytes)
 {
-	if (!DX12ResolveTrackedBufferResourceByGpuVa(address, 1, &allocation))
+	if (!bytes || bytes > UINT64_MAX - address || !DX12ResolveTrackedBufferResourceByGpuVa(address, bytes, &allocation))
 		return nullptr;
 	AcquireSRWLockShared(&gResourceLock);
 	const auto found = gResourceByPtr.find(allocation.resource);
 	ID3D12Resource *resource = nullptr;
 	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
 		const auto &record = gResources[found->second];
-		// A placed buffer's VA can refer to overlapping live resources. Check
-		// their actual bounds only when a property reads a placed allocation.
+		// A placed allocation is identifiable only when the full binding range is unambiguous.
 		if (record.identityGeneration == allocation.resourceGeneration &&
-			address >= record.gpuVirtualAddress && address < record.gpuVirtualAddressRealEnd &&
+			address >= record.gpuVirtualAddress && address + bytes <= record.gpuVirtualAddressRealEnd &&
 			(!record.hasPlacedHeapRange || std::ranges::none_of(gResources, [&](const ResourceRecord &other) {
 				return other.resource && other.resource != record.resource && other.hasPlacedHeapRange &&
-					address >= other.gpuVirtualAddress && address < other.gpuVirtualAddressRealEnd;
+					other.gpuVirtualAddress < address + bytes && address < other.gpuVirtualAddressRealEnd;
 			})) && DX12ResourceSnapshotUtils::TryAddRef(record.resource))
 			resource = record.resource;
 	}
@@ -1102,7 +1101,7 @@ bool DX12FrameAnalysis::GetBoundBufferDescription(UINT64 address, ID3D12Resource
 		return false;
 	DX12BufferResourceSummary allocation;
 	Microsoft::WRL::ComPtr<ID3D12Resource> live;
-	live.Attach(DX12AcquireCbvAllocation(address, allocation));
+	live.Attach(DX12AcquireUniqueBufferAllocation(address, allocation));
 	// The recorded VA or COM address can be reused before Present. Wrapper
 	// summaries may lack a generation; the recording-time upper bound still applies.
 	if (!live || live.Get() != expectedResource || allocation.resourceGeneration > resourceIdentityLimit ||

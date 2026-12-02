@@ -22,7 +22,7 @@ enum DX12ModHotPathFlagBits : UINT32
 	DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY = 1u << 11,
 	DX12_MOD_HOT_COMPUTE_SRV_PROPERTY = 1u << 12,
 	DX12_MOD_HOT_IA_PROPERTY = 1u << 13,
-	DX12_MOD_HOT_VERTEX_REGION = 1u << 14
+	DX12_MOD_HOT_IA_BUFFER_REGION = 1u << 14
 };
 UINT32 DX12ModGetHotPathFlags();
 // Owned by the draw-SRV deferred restore (DX12DrawSrvReplacementUtils.h):
@@ -80,7 +80,7 @@ public:
 	static constexpr UINT64 FLAG_GRAPHICS_SRV_PROPERTY = 1ull << 17;
 	static constexpr UINT64 FLAG_COMPUTE_SRV_PROPERTY = 1ull << 18;
 	static constexpr UINT64 FLAG_IA_PROPERTY = 1ull << 19;
-	static constexpr UINT64 FLAG_VERTEX_REGION = 1ull << 20;
+	static constexpr UINT64 FLAG_IA_BUFFER_REGION = 1ull << 20;
 	// Odd epochs mean that the stage has been observed continuously since its last activation.
 	inline static std::atomic<UINT64> iaPropertyEpoch{};
 	inline static std::atomic<UINT64> srvPropertyEpoch[2]{};
@@ -108,7 +108,7 @@ public:
 		bool drawSrvPendingRestore = false;
 		bool liveReadback = false;
 		bool customCompute = false;
-		bool vertexRegion = false;
+		bool iaBufferRegion = false;
 		bool dispatchBindings = false;
 		bool textureCapture = false;
 		bool storeCbv = false;
@@ -138,7 +138,7 @@ public:
 			state.drawSrvPendingRestore = DX12ModHasPendingDrawSrvRestore();
 			state.liveReadback = DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed) != 0;
 			state.customCompute = (modFlags & DX12_MOD_HOT_CUSTOM_COMPUTE) != 0;
-			state.vertexRegion = (modFlags & DX12_MOD_HOT_VERTEX_REGION) != 0;
+			state.iaBufferRegion = (modFlags & DX12_MOD_HOT_IA_BUFFER_REGION) != 0;
 			state.dispatchBindings = (modFlags & DX12_MOD_HOT_DISPATCH_BINDINGS) != 0;
 			state.iaProperty = (modFlags & DX12_MOD_HOT_IA_PROPERTY) != 0;
 			state.graphicsSrvProperty = (modFlags & DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY) != 0;
@@ -181,8 +181,8 @@ public:
 				flags |= FLAG_LIVE_READBACK;
 			if (customCompute)
 				flags |= FLAG_CUSTOM_COMPUTE;
-			if (vertexRegion)
-				flags |= FLAG_VERTEX_REGION;
+			if (iaBufferRegion)
+				flags |= FLAG_IA_BUFFER_REGION;
 			if (dispatchBindings)
 				flags |= FLAG_DISPATCH_BINDINGS;
 			if (graphicsSrvProperty)

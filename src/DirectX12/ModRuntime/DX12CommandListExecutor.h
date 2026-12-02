@@ -185,6 +185,11 @@ struct DX12AssignedDescriptor {
 	std::shared_ptr<const DX12TextureView> texture;
 };
 
+struct DX12AssignedIaAllocation {
+	UINT64 size = 0;
+	Microsoft::WRL::ComPtr<ID3D12Resource> bound;
+};
+
 class DX12CommandListExecutorScratch
 {
 public:
@@ -1926,7 +1931,8 @@ public:
 			DescriptorBindingMatchesTarget(patch.binding, target);
 	}
 
-	const D3D12_VERTEX_BUFFER_VIEW *VertexViewForRegion(unsigned slot) const;
+	const D3D12_VERTEX_BUFFER_VIEW *VertexViewForRegion(unsigned slot, ID3D12Resource *&allocation) const;
+	const D3D12_INDEX_BUFFER_VIEW *IndexViewForRegion(ID3D12Resource *&allocation) const;
 	float ReadIaProperty(std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) const;
 	static float ReadGameScissor(ID3D12GraphicsCommandList *list, unsigned slot, ParamOverrideType edge);
 	static float ReadGameIaProperty(ID3D12GraphicsCommandList *list, std::optional<unsigned> vertexSlot,
@@ -2081,9 +2087,15 @@ public:
 			if (!mComputeSession)
 				mComputeSession = std::make_unique<DX12CustomComputeSession>();
 			if (action.target.kind == Bunny::CommandListTargetKind::VertexBuffer) {
-				if (const auto *view = VertexViewForRegion(action.target.slot))
+				ID3D12Resource *allocation = nullptr;
+				if (const auto *view = VertexViewForRegion(action.target.slot, allocation))
 					mChanged |= DX12CopyCustomComputeVertexBuffer(mDevice, mCommandList, action.resource,
-						*view, *mComputeSession, &admission, &*region);
+						*view, *mComputeSession, &admission, &*region, allocation);
+			} else if (action.target.kind == Bunny::CommandListTargetKind::IndexBuffer) {
+				ID3D12Resource *allocation = nullptr;
+				if (const auto *view = IndexViewForRegion(allocation))
+					mChanged |= DX12CopyCustomComputeIndexRegion(mDevice, mCommandList, action.resource,
+						*view, *region, *mComputeSession, &admission, allocation);
 			} else {
 				mChanged |= DX12CopyCustomComputeBuffer(mDevice, mCommandList, action.resource, copy.source,
 					*mComputeSession, &admission, &*region);
@@ -2658,9 +2670,9 @@ public:
 	const DX12IaHashState &mIaState;
 	// Replacement IA views start at the base of the selected Mod allocation.
 	// Save its width at assignment; a later compute command may replace it.
-	std::vector<std::pair<std::optional<unsigned>, UINT64>> mAssignedIaSizes;
+	std::vector<std::pair<std::optional<unsigned>, DX12AssignedIaAllocation>> mAssignedIa;
 	std::vector<DX12ModIaReplacement::GameVertexBinding> mGameVertexBuffers;
-	void SetGameVertexBuffer(const Bunny::CommandListAction &action, UINT &invalidSlots);
+	void SetGameVertexBuffer(UINT slot, std::optional<DX12ComputeBufferSnapshot> snapshot, UINT &invalidSlots);
 	void RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written);
 	DX12IaHashState mCurrentIaState;
 	DX12ModIaReplacement *mReplacement = nullptr;

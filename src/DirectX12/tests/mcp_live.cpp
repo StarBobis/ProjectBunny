@@ -885,7 +885,8 @@ int main()
 		const bool computeIa = Requested(L"compute-ia-getters");
 		if (computeIa) {
 			const D3D12_VERTEX_BUFFER_VIEW vertex{upload->GetGPUVirtualAddress() + 16, 32, 8};
-			const D3D12_INDEX_BUFFER_VIEW index{upload->GetGPUVirtualAddress() + 4, 8, DXGI_FORMAT_R32_UINT};
+			const auto indexFormat = Requested(L"compute-index-r16") ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+			const D3D12_INDEX_BUFFER_VIEW index{upload->GetGPUVirtualAddress() + 4, 8, indexFormat};
 			const D3D12_RECT clip{1, 2, 8, 9};
 			list->IASetVertexBuffers(31, 1, &vertex);
 			list->IASetIndexBuffer(&index);

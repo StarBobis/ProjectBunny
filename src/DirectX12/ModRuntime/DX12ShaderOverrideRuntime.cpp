@@ -235,8 +235,8 @@ UINT32 DX12ModGetHotPathFlags()
 	}
 	if (CompleteLogical() && (hasDrawOverrideWork || present || (hasShaderOverrides && Enabled(Gate::ModDispatch)))) {
 		const unsigned stages = gBindingProperties;
-		if (gHasNativeVertexRegions)
-			flags |= DX12_MOD_HOT_VERTEX_REGION;
+		if (gHasNativeIaRegions)
+			flags |= DX12_MOD_HOT_IA_BUFFER_REGION;
 		if (stages & MigotoCommandVmUtils::IaProperties)
 			flags |= DX12_MOD_HOT_IA_PROPERTY;
 		if (stages & MigotoCommandVmUtils::GraphicsSrvProperties)
@@ -2256,18 +2256,13 @@ static bool BuildCallerInputLayout(const DX12StoredPso &source, const DX12Caller
 	return true;
 }
 
-void DX12CommandListExecutor::SetGameVertexBuffer(const Bunny::CommandListAction &action, UINT &invalidSlots)
+void DX12CommandListExecutor::SetGameVertexBuffer(UINT slot, std::optional<DX12ComputeBufferSnapshot> snapshot, UINT &invalidSlots)
 {
-	auto snapshot = DX12CaptureGameVertexBuffer(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration,
-		action.resource, action.preserveVertexOnNull);
-	if (action.preserveVertexOnNull && snapshot && !snapshot->resource)
-		return;
-
 	using Binding = DX12ModIaReplacement::GameVertexBinding;
-	auto found = std::ranges::find(mGameVertexBuffers, action.target.slot, &Binding::slot);
+	auto found = std::ranges::find(mGameVertexBuffers, slot, &Binding::slot);
 	auto &binding = found == mGameVertexBuffers.end() ? mGameVertexBuffers.emplace_back() : *found;
-	binding = { action.target.slot };
-	const UINT bit = 1u << action.target.slot;
+	binding = { slot };
+	const UINT bit = 1u << slot;
 	if (!snapshot) {
 		invalidSlots |= bit;
 		return;
@@ -2378,10 +2373,14 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 			ApplyDx12CommandVmAction(vm, action, false);
 		} else if (action.kind == Kind::SignalPreset && action.presetCommand) {
 			invocation.presets.push_back(action.presetCommand);
-		} else if (action.kind == Kind::SetIndexBuffer) {
-			indexBuffer = DX12CaptureGameIndexBuffer(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action.resource);
-		} else if (action.kind == Kind::SetVertexBuffer) {
-			SetGameVertexBuffer(action, invalidVertexSlots);
+		} else if (action.kind == Kind::SetIndexBuffer || action.kind == Kind::SetVertexBuffer) {
+			auto captured = DX12CaptureGameIaBuffer(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action);
+			if (action.preserveIaOnNull && captured && !captured->resource)
+				return;
+			if (action.kind == Kind::SetIndexBuffer)
+				indexBuffer = std::move(captured).value_or(DX12ComputeBufferSnapshot{});
+			else
+				SetGameVertexBuffer(action.target.slot, std::move(captured), invalidVertexSlots);
 		} else if (action.kind == Kind::Draw || action.kind == Kind::DrawIndexed || Bunny::IsAutomaticDraw(action.kind)) {
 			DX12ModIaReplacement::GameShaderDraw draw;
 			observedDynamicCommandState |= !action.drawExpressions.empty() || Bunny::IsAutomaticDraw(action.kind);

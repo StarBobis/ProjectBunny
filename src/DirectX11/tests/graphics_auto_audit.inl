@@ -1,4 +1,4 @@
-void test_auto_geometry_windows()
+void test_graphics_window_cases(bool optionalIndices)
 {
     using namespace migoto::tests;
     IniParameterStateScope state;
@@ -76,6 +76,31 @@ void test_auto_geometry_windows()
     const UINT stride = sizeof(UINT), zero = 0, offset = 4;
     device.context->IASetVertexBuffers(1, 1, instances.GetAddressOf(), &stride, &zero);
     constexpr uint64_t psHash = 0x374470c100000004ULL;
+    if (optionalIndices) {
+        std::ofstream(dir / "empty-optional.ib", std::ios::binary).close();
+        config.load(OptionalIndexIni(psHash, dir.filename().string() + "/").c_str(), 0, true);
+        device.wrapper->InitIniParams();
+        auto& commands = G->mShaderOverrideMap.at(psHash);
+        auto vertices = makeInput(vertexData, sizeof(vertexData), D3D11_BIND_VERTEX_BUFFER);
+        device.context->IASetVertexBuffers(0, 1, vertices.GetAddressOf(), &stride, &offset);
+        for (unsigned x = 0; x < optionalIndexPixels.size(); ++x) {
+            const float clear[4]{};
+            device.context->ClearRenderTargetView(rtv.Get(), clear);
+            device.context->IASetIndexBuffer(gameIndices.Get(), DXGI_FORMAT_R16_UINT, offset);
+            command_list_globals.at(L"$x").fval = static_cast<float>(x);
+            DrawCallInfo call;
+            call.InstanceCount = 1;
+            RunCommandList(device.device, device.wrapper.get(), &commands.command_list, &call, false);
+            RunCommandList(device.device, device.wrapper.get(), &commands.post_command_list, &call, true);
+            const UINT actual = readPixel();
+            if (actual != optionalIndexPixels[x])
+                std::fprintf(stderr, "optional index x=%u got %08x expected %08x\n", x, actual, optionalIndexPixels[x]);
+            require_batch(actual == optionalIndexPixels[x], "optional index: null sources preserve the current indexed draw");
+        }
+        config.load("", 0, true);
+        std::filesystem::remove_all(dir);
+        return;
+    }
     config.load(GeometryAutoWindowIni(psHash, dir.filename().string() + "/").c_str(), 0, true);
     device.wrapper->InitIniParams();
     auto& override = G->mShaderOverrideMap.at(psHash);
@@ -124,3 +149,6 @@ void test_auto_geometry_windows()
     config.load("", 0, true);
     std::filesystem::remove_all(dir);
 }
+
+void test_auto_geometry_windows() { test_graphics_window_cases(false); }
+void test_optional_game_index() { test_graphics_window_cases(true); }

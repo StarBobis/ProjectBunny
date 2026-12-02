@@ -658,7 +658,7 @@ public:
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
-	bool preserveVertexOnNull = false;
+	bool preserveIaOnNull = false;
 	bool beforeOriginalDraw = false;
 	bool batchDraws = false;
 	bool preferDirectDrawBatch = false;
@@ -1327,7 +1327,10 @@ inline bool ParseBufferRegionCopy(const std::wstring &value, size_t member, cons
 	if (MigotoIniCommandListUtils::StartsWithI(source, L"copy "))
 		source = IniDocumentText::Trim(source.substr(5));
 	uint32_t vertexSlot;
-	if (MigotoCommandListParserText::ParseVertexBufferTarget(source, &vertexSlot) &&
+	if (!_wcsicmp(source.c_str(), L"ib")) {
+		action.target.kind = CommandListTargetKind::IndexBuffer;
+		source.clear();
+	} else if (MigotoCommandListParserText::ParseVertexBufferTarget(source, &vertexSlot) &&
 		vertexSlot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
 		action.target.kind = CommandListTargetKind::VertexBuffer;
 		action.target.slot = vertexSlot;

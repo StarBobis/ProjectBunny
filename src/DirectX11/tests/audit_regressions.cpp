@@ -16,6 +16,7 @@
 #include "tests/IniGraphicsAbortCases.h"
 #include "tests/IniNestedGeometryCases.h"
 #include "tests/GeometryAutoWindowCases.h"
+#include "tests/IniOptionalIndexCases.h"
 #include "tests/IniPresentPhaseCases.h"
 #include "tests/ShaderRegexPatternCases.h"
 #include "HLSLDecompiler/DecompileHLSL.h"
@@ -68,6 +69,7 @@ void test_dx11_ini_invalid_utf8_regression();
 void test_dx11_stencil_diagnostic_regression();
 void test_dx11_custom_shader_sample_mask();
 void test_dx11_dump_range_regression();
+void test_dx11_region_followup_regression();
 void test_dx11_pool_lifecycle_regression();
 void test_dx11_view_reference_null_diagnostic_regression();
 void test_dx11_zbuffer_view_ownership_regression();
@@ -3541,6 +3543,7 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"Graphics-abort", test_graphics_abort},
     {"Nested-graphics-draws", test_nested_graphics_draws},
     {"Auto-geometry-windows", test_auto_geometry_windows},
+    {"Optional-game-index", test_optional_game_index},
     {"Key-Present-pool", test_key_present_texture_pool},
     {"FIFO-texture", test_fifo_texture_pool},
     {"Present-phases", test_present_phases},
@@ -3594,6 +3597,7 @@ bool test_dx11_audit_item(const char* id)
 {
     // These also run in the default suite and can be isolated for cross-API comparisons.
     if (!std::strcmp(id, "Command-dump")) { test_dx11_dump_range_regression(); return true; }
+    if (!std::strcmp(id, "Buffer-regions")) { test_dx11_region_followup_regression(); return true; }
     if (!std::strcmp(id, "Pool-lifecycle")) { test_dx11_pool_lifecycle_regression(); return true; }
     // F-168 S1 is a probabilistic stress (pre-fix it may deliberately crash);
     // keep it out of --full and require an explicit --audit-item F-168-S1.

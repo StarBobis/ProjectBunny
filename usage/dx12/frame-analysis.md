@@ -34,7 +34,9 @@ F8 捕获一帧。默认导出该帧中已跟踪的资源。资源复制可能�
 
 在 `[Hunting]` 或单条绘制、调度的 `analyse_options` 中，将 `desc` 和 `dump_cb`、`dump_vb` 或 `dump_ib` 合用，可保存实际绑定缓冲的分配描述。例子 `analyse_options = dump_cb buf desc` 同时保存常量缓冲绑定窗口内的字节和整项分配的 `.dsc`。仅写 `dump_cb desc` 时，这些缓冲只生成描述，无需读取 GPU 字节。绘制或调度命令中的选项覆盖该次调用的全局设置。
 
-清单的 `BindResource`、`BindIA` 行在 `description` 字段给出对应文件。相同描述可共用文件。描述的 `byte_width` 是整项分配的字节数，绑定窗口仍看清单的 `offset` 和 `bytes`。CB、VB、IB 的资源描述步长为 0，顶点绑定步长另见 `BindIA` 的 `stride`。如果资源已销毁、地址已复用，或多个放置资源重叠导致绑定不明确，日志会记录 `BufferDescriptionSkipped`。
+着色器绑定的缓冲也支持 `desc`。`dump_tex` 选择 SRV，`dump_rt` 选择 UAV，均覆盖根描述符和描述符表。例如，`analyse_options = dump_rt buf desc` 同时导出 UAV 所绑定窗口的字节和其数据缓冲的物理描述。带计数器的 UAV 也使用数据缓冲的描述。
+
+清单的 `BindResource`、`BindIA` 行在 `description` 字段给出对应文件。相同描述可共用文件。描述的 `byte_width` 是整项分配的字节数，绑定窗口见清单的 `offset` 和 `bytes`。D3D12 缓冲的分配描述没有结构步长，自动导出的 `.dsc` 记为 0。结构化视图的步长见 `BindResource.structure_byte_stride`，顶点绑定步长见 `BindIA.stride`。如果资源已销毁、地址已复用，或多个放置资源重叠导致绑定不明确，日志会记录 `BufferDescriptionSkipped`。
 
 二维纹理也支持 `desc`。`dump_tex` 选取 SRV，`dump_rt` 选取颜色目标和纹理 UAV，`dump_depth` 选取深度目标。例如，`analyse_options = dump_tex desc` 只保存二维纹理的描述，无需复制像素；`analyse_options = dump_depth dds desc` 同时请求深度 DDS 和描述。`BindResource.description` 指向包含分配宽高、完整 mip 数、数组层数、原始格式、采样参数及资源标志的 `.dsc`。即使 SRV 只绑定了一个 mip，或 `dump_mips = 0` 让 DDS 只保存最高分辨率层，描述仍保留整张纹理的信息。
 
@@ -81,7 +83,7 @@ dump = txt ResourceWeights
 
 要查看游戏纹理的描述，可在图形覆盖中先写 `ResourceCaptured = ref ps-t3`，再写 `dump = desc ResourceCaptured`。游戏二维纹理即使只绑定一个 mip，`.dsc` 仍记录底层分配的宽高、格式和完整 mip 数。命名引用保留赋值时选中的纹理，清空引用后再次执行会跳过。若同时请求 `desc dds`，游戏纹理会生成描述，`log.jsonl` 的 `CommandDumpSkipped` 行记录同一序号下跳过像素导出的原因。
 
-DDS 像素导出需要文件加载器创建的完整只读视图，或对该视图的命名引用。GPU 复制结果、截取的游戏纹理、部分视图和 3D 纹理的像素会跳过。命名缓冲已有 GPU 写入或命令列表快照时，字节导出也会跳过。绑定槽和资源区间暂不支持。文件在录制命令列表时写出，随后重放同一份已录制列表不会重复导出。
+DDS 像素导出需要文件加载器创建的完整只读视图，或对该视图的命名引用。GPU 复制结果、截取的游戏纹理、部分视图和 3D 纹理的像素会跳过。当前 `dump` 命令接受命名资源，直接指定绑定槽或资源区间的写法暂不支持。
 
 ## 读数据
 

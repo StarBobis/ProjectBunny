@@ -343,6 +343,85 @@ void check_bound_texture_descriptions(DumpFixture &fixture)
     require_batch(actual == expected, "texture dump: original SRV/RTV/DSV/UAV allocation descriptions including all three SRV mips");
     G->mShaderOverrideMap.erase(hash);
 }
+void check_shader_buffer_descriptions(DumpFixture &fixture)
+{
+    auto &device = fixture.device;
+    constexpr char shader[] =
+        "Buffer<uint> a:register(t1);ByteAddressBuffer b:register(t2);StructuredBuffer<uint2> c:register(t3);"
+        "RWBuffer<uint> x:register(u1);RWByteAddressBuffer y:register(u2);RWStructuredBuffer<uint2> z:register(u3);"
+        "[numthreads(1,1,1)]void main(){x[0]=a[0];y.Store(0,b.Load(0));z[z.IncrementCounter()]=c[0];}";
+    ComPtr<ID3DBlob> code;
+    require_batch(SUCCEEDED(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "main", "cs_5_0",
+        0, 0, &code, nullptr)), "shader buffer dump: compile typed, raw and structured views");
+    const UINT64 hash = fnv_64_buf(code->GetBufferPointer(), code->GetBufferSize());
+    require_batch(G->mShaderOverrideMap.try_emplace(hash).second, "shader buffer dump: own the tracking rule");
+    ComPtr<ID3D11ComputeShader> cs;
+    require_batch(SUCCEEDED(device.device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(),
+        nullptr, &cs)), "shader buffer dump: create tracked compute shader");
+    device.wrapper->CSSetShader(cs.Get(), nullptr, 0);
+    const DXGI_FORMAT formats[] = {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
+    const UINT misc[] = {0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED};
+    std::map<std::wstring, std::string> expected;
+    for (unsigned i = 0; i < 6; ++i) {
+        const unsigned view = i % 3, slot = view + 1;
+        const bool writable = i >= 3;
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = 128 + i * 64;
+        desc.BindFlags = writable ? D3D11_BIND_UNORDERED_ACCESS : D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags = misc[view];
+        desc.StructureByteStride = view == 2 ? 8 : 0;
+        ComPtr<ID3D11Buffer> data;
+        require_batch(SUCCEEDED(device.native->CreateBuffer(&desc, nullptr, &data)), "shader buffer dump: create allocation");
+        if (writable) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC d{};
+            d.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+            d.Format = formats[view];
+            d.Buffer.FirstElement = 4;
+            d.Buffer.NumElements = 3;
+            d.Buffer.Flags = view == 1 ? D3D11_BUFFER_UAV_FLAG_RAW : view == 2 ? D3D11_BUFFER_UAV_FLAG_COUNTER : 0;
+            ComPtr<ID3D11UnorderedAccessView> uav;
+            require_batch(SUCCEEDED(device.native->CreateUnorderedAccessView(data.Get(), &d, &uav)), "shader buffer dump: create UAV");
+            UINT count = 0;
+            device.wrapper->CSSetUnorderedAccessViews(slot, 1, uav.GetAddressOf(), &count);
+        } else {
+            D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+            d.ViewDimension = view == 1 ? D3D11_SRV_DIMENSION_BUFFEREX : D3D11_SRV_DIMENSION_BUFFER;
+            d.Format = formats[view];
+            d.BufferEx.FirstElement = 4;
+            d.BufferEx.NumElements = 3;
+            d.BufferEx.Flags = view == 1 ? D3D11_BUFFEREX_SRV_FLAG_RAW : 0;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            require_batch(SUCCEEDED(device.native->CreateShaderResourceView(data.Get(), &d, &srv)), "shader buffer dump: create SRV");
+            device.wrapper->CSSetShaderResources(slot, 1, srv.GetAddressOf());
+        }
+        data->GetDesc(&desc);
+        char text[256]; StrResourceDesc(text, sizeof(text), &desc);
+        expected.emplace((writable ? L"-u" : L"-cs-t") + std::to_wstring(slot) + L"-", text);
+    }
+    auto roles = FrameAnalysisOptions::DUMP_SRV;
+    roles |= FrameAnalysisOptions::DUMP_RT;
+    roles |= FrameAnalysisOptions::FMT_DESC;
+    G->cur_analyse_options = G->def_analyse_options = roles;
+    device.wrapper->Dispatch(1, 1, 1);
+    for (const auto &file : std::filesystem::directory_iterator(fixture.output.path)) {
+        const auto ext = file.path().extension();
+        require_batch(ext != L".buf" && (ext != L".txt" || file.path().filename() == L"log.txt"),
+            "shader buffer dump: desc alone omits buffer bytes");
+        if (ext != L".dsc")
+            continue;
+        const auto name = file.path().filename().wstring();
+        const auto match = std::find_if(expected.begin(), expected.end(), [&](const auto &entry) {
+            return name.find(entry.first) != name.npos;
+        });
+        std::ifstream input(file.path());
+        std::string actual; std::getline(input, actual);
+        require_batch(match != expected.end() && match->second == actual,
+            "shader buffer dump: each slot describes the entire original resource and its native stride");
+        expected.erase(match);
+    }
+    require_batch(expected.empty(), "shader buffer dump: observed typed, raw and structured SRV/UAV descriptions");
+    G->mShaderOverrideMap.erase(hash);
+}
 } // namespace
 
 void test_dx11_dump_range_regression()
@@ -350,6 +429,7 @@ void test_dx11_dump_range_regression()
     std::filesystem::path output;
     { DumpFixture fixture; check_bound_buffer_descriptions(fixture); }
     { DumpFixture fixture; check_bound_texture_descriptions(fixture); }
+    { DumpFixture fixture; check_shader_buffer_descriptions(fixture); }
     { DumpFixture fixture; output = fixture.output.path; exercise_dump(fixture); }
     require_batch(!std::filesystem::exists(output), "dump: all real output/log/dedup files cleaned under exclusive build fixture");
 }

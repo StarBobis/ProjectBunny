@@ -45,12 +45,13 @@ public:
 			return nullptr;
 		const bool texture = recorded.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 		const auto kind = std::string_view(DX12ResourceDumpCore::BindingKindName(task.binding));
+		const auto role = !ia ? DX12ResourceDumpCore::BindingOption(kind) :
+			task.iaBuffer.role == "VB" ? DX12AnalysisOptions::Vb : DX12AnalysisOptions::Ib;
+		if (!(options & role))
+			return nullptr;
 		D3D12_RESOURCE_DESC desc{};
 		wchar_t name[160];
 		if (texture) {
-			const auto role = DX12ResourceDumpCore::BindingOption(kind);
-			if (!(options & role))
-				return nullptr;
 			auto *resource = PinTexture(task.binding, task.sourceKind == DumpTaskSource::Output ? &task.outputBinding : nullptr);
 			if (!resource) {
 				DX12FrameAnalysis::LogCaptureFunc(captureId, "TextureDescriptionSkipped",
@@ -66,11 +67,7 @@ public:
 				desc.SampleDesc.Count, desc.SampleDesc.Quality, desc.Alignment, UINT(desc.Layout), UINT(desc.Flags));
 		} else {
 			if (recorded.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !recorded.Width ||
-				(!ia && (task.sourceKind != DumpTaskSource::Descriptor || kind != DescriptorKind::CBV)))
-				return nullptr;
-			const unsigned role = !ia ? DX12AnalysisOptions::Cb :
-				task.iaBuffer.role == "VB" ? DX12AnalysisOptions::Vb : DX12AnalysisOptions::Ib;
-			if (!(options & role))
+				(!ia && task.sourceKind != DumpTaskSource::Descriptor))
 				return nullptr;
 			const auto &descriptor = task.binding.descriptor;
 			const auto &iaResource = task.iaBuffer.resource;

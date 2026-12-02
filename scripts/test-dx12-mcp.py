@@ -470,6 +470,62 @@ def check_bound_buffer_descriptions(client, pid, shader, capture, manifest):
             require(result["copied"] == 0 and result["directMap"] == 0, result)
 
 
+def check_bound_shader_buffer_descriptions(client, pid, work, shader, capture, manifest):
+    roles = "dump_tex dump_rt"
+    vertices = struct.pack("<12f", -0.6, -0.6, 0, 1, 0, 0.6, 0, 1, 0.6, -0.6, 0, 1)
+    # Offset, first element, count, view stride, and expected bytes. Root descriptors carry only a VA.
+    windows = {("SRV", 3): (2048, 512, 4, 0, struct.pack("<4I", 20, 21, 22, 23)),
+               ("SRV", 4): (2048, 128, 1, 16, struct.pack("<4I", 20, 21, 22, 23)),
+               ("SRV", 5): (2304, 576, 4, 0, struct.pack("<4I", 40, 41, 42, 43)),
+               ("UAV", 1): (4, 1, 3, 0, vertices[4:16]), ("UAV", 2): (16, 4, 4, 0, vertices[16:32]),
+               ("UAV", 3): (16, 2, 2, 8, vertices[16:32]), ("SRV", 0): (0, 0, 0, 0, vertices),
+               ("UAV", 0): (0, 0, 0, 0, vertices), ("SRV", 6): (16, 0, 0, 0, vertices[16:]),
+               ("UAV", 4): (16, 0, 0, 0, vertices[16:])}
+    for name, rules, options in [
+            ("combined", "", roles + " buf desc"), ("metadata", "", roles + " desc"),
+            ("counter", shader + "analyse_options=dump_rt buf desc\n", "dds"),
+            ("null", shader + "analyse_options=dump_tex desc\n", "dds"), ("restored", "", roles + " buf")]:
+        for marker, active in (("counter-game-uav", name == "counter"), ("null-static-srv", name == "null")):
+            if active:
+                (work / marker).touch()
+            else:
+                (work / marker).unlink(missing_ok=True)
+        capture(rules, formats={"SRV": "buf", "UAV": "buf"}, global_options=options)
+        root = Path(client.tool("capture_status", pid=pid)["path"])
+        rows = list(manifest.read_manifest(root))
+        bindings = [r for r in rows if r.get("func") == "BindResource" and r["dim"] == "BUFFER" and
+                    r["dispatch_id"] and r["kind"] in ("SRV", "UAV")]
+        expected = windows.copy()
+        if name == "counter":
+            expected = {slot: window for slot, window in windows.items() if slot[0] == "UAV"}
+            expected["UAV", 1] = expected["UAV", 3]
+        if name == "null":
+            expected = {slot: window for slot, window in windows.items() if slot[0] == "SRV" and slot[1] != 3}
+        require({(r["kind"], r["reg"]) for r in bindings} == expected.keys(), (name, bindings))
+        descriptions = {}
+        for row in bindings:
+            slot = row["kind"], row["reg"]
+            offset, first, count, stride, data = expected[slot]
+            require((row["offset"], row["bytes"], row["first_element"], row["num_elements"], row["structure_byte_stride"])
+                    == (offset, len(data), first, count, stride), (name, row))
+            width = 2560 if slot in (("SRV", 3), ("SRV", 4), ("SRV", 5)) else 48
+            flags = 4 if slot[0] == "UAV" else 0
+            require(row["width"] == width and bool(row["description"]) == (name != "restored"), (name, row))
+            if row["description"]:
+                fields = dict(word.split("=", 1) for word in manifest.artifact_file(root, row["description"]).read_text().split())
+                require(fields["type"] == "Buffer" and (int(fields["byte_width"]), int(fields["flags"], 16),
+                        int(fields["stride"])) == (width, flags, 0), (name, row, fields))
+                require(descriptions.setdefault((width, flags), row["description"]) == row["description"], (name, row, descriptions))
+            if name in ("metadata", "null"):
+                require(not row["file"] and not row["text"], row)
+            else:
+                require(row["file"] and manifest.artifact_file(root, row["file"]).read_bytes() == data, (name, row))
+        if name in ("metadata", "null"):
+            queued = next(r for r in rows if r.get("func") == "ResourceDumpTasksQueued")
+            result = next(r for r in rows if r.get("func") == "ResourceCopyResult")
+            require(not queued["tasks"] and not result["copied"] and not result["directMap"], (name, queued, result))
+
+
 def check_bound_texture_descriptions(client, pid, work, graphics_shader, capture, manifest):
     roles = "dump_tex dump_rt dump_depth"
     markers = [work / name for name in ("captured-graphics-texture", "capture-copied-texture", "analysis-texture-uav")]
@@ -763,6 +819,7 @@ def run_analysis_options(client, target, work):
     graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
     check_named_texture_dumps(client, pid, work, shader, graphics_shader, capture, manifest.read_manifest)
     check_bound_buffer_descriptions(client, pid, shader, capture, manifest)
+    check_bound_shader_buffer_descriptions(client, pid, work, shader, capture, manifest)
     check_bound_texture_descriptions(client, pid, work, graphics_shader, capture, manifest)
     check_gpu_dump_command_order(client, pid, shader, capture, manifest.read_manifest)
     check_written_buffer_dumps(client, pid, work, shader, capture, manifest.read_manifest)
@@ -1520,13 +1577,27 @@ def run(client, target, work):
     # The host binds VB31 at allocation offset 16. Its first two floats are
     # 0 and +0.6 there; the absolute range at +4 contains -0.6 and 0.
     ia_marker = work / "compute-ia-getters"
+    r16_marker = work / "compute-index-r16"
     ia_marker.touch()
     try:
         write_game_uav(region_shader, "ResourceRegionSlice=copy vb31->Region(4,8)\ncs-t7=ResourceRegionSlice",
                        0, [2, struct.unpack("<I", struct.pack("<f", -0.6))[0], 0],
                        resources="[ResourceRegionSlice]\ntype=Buffer\nformat=R32_UINT\n")
+        # The IB covers bytes [4,12). Outside that view the same allocation holds +0.6f at byte 20.
+        # An untyped destination inherits the index format from the current binding.
+        index_copy = "ResourceRegionSlice=copy ib->Region(20,8)\ncs-t7=ResourceRegionSlice"
+        write_game_uav(region_shader, index_copy, 0, [2, 0x3f19999a, 0], resources="[ResourceRegionSlice]\n")
+        r16_marker.touch()
+        write_game_uav(region_shader, index_copy, 0, [4, 0x999a, 0x3f19], resources="[ResourceRegionSlice]\n")
+        write_game_uav(region_shader, "ResourceRegionSlice=copy ib->Region(1,5)\ncs-t7=ResourceRegionSlice",
+                       0, [5, 0x99, 0x19], resources="[ResourceRegionSlice]\ntype=Buffer\nformat=R8_UINT\n")
     finally:
+        r16_marker.unlink(missing_ok=True)
         ia_marker.unlink()
+    # The host has unbound the IB. A failed overwrite must keep the earlier successful copy.
+    write_game_uav(region_shader, "ResourceRegionSlice=copy ResourceRegionWords->Region(4,8)\n"
+                   "ResourceRegionSlice=copy ib->Region(20,8)\ncs-t7=ResourceRegionSlice",
+                   0, [2, 22, 33], resources=region_resources)
     # A byte offset can split an element of an ordinary or raw buffer. A physical
     # structured buffer rejects the same request and preserves the previous result.
     for source_type in ("Buffer\nstride=4", "ByteAddressBuffer"):

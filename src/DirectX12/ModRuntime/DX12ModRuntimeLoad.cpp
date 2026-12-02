@@ -1113,7 +1113,7 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 
 struct RecordingRequirements {
-	bool nativeVertexRegions = false;
+	bool nativeIaRegions = false;
 	bool drawNeedsIa = false;
 	unsigned bindingProperties = 0;
 };
@@ -1139,10 +1139,11 @@ unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UI
 	if (action.bufferRegion) {
 		stages |= Parser::BindingProperties(action.bufferRegion->offset, readIaSlots);
 		stages |= Parser::BindingProperties(action.bufferRegion->length, readIaSlots);
-		if (action.target.kind == Bunny::CommandListTargetKind::VertexBuffer) {
+		const bool index = action.target.kind == Bunny::CommandListTargetKind::IndexBuffer;
+		if (index || action.target.kind == Bunny::CommandListTargetKind::VertexBuffer) {
 			stages |= MigotoCommandVmUtils::IaProperties;
 			if (readIaSlots)
-				*readIaSlots |= UINT64{1} << action.target.slot;
+				*readIaSlots |= index ? DX12ActiveIaState::IndexPropertyBit : UINT64{1} << action.target.slot;
 		}
 	}
 	for (const auto &argument : action.drawExpressions)
@@ -1160,7 +1161,8 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	std::vector<std::wstring> pending;
 	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions) {
 		for (const auto &action : actions) {
-			result.nativeVertexRegions |= action.bufferRegion && action.target.kind == Bunny::CommandListTargetKind::VertexBuffer;
+			result.nativeIaRegions |= action.bufferRegion && (action.target.kind == Bunny::CommandListTargetKind::VertexBuffer ||
+				action.target.kind == Bunny::CommandListTargetKind::IndexBuffer);
 			result.drawNeedsIa |= Bunny::IsAutomaticDraw(action.kind) ||
 				action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect;
 			result.bindingProperties |= Dx12CommandBindingProperties(action);
@@ -1624,10 +1626,12 @@ static bool ReferencesDrawOverrideOperand(const Bunny::IniDocument &ini)
 
 // DX11 accepts ref and unless_null on either side of the named source.
 // An undeclared optional source is rejected as a command when the INI loads.
-static bool PrepareGameVertexReference(Bunny::CommandListAction &action, const Bunny::IniDocument &ini)
+static bool PrepareGameIaReference(Bunny::CommandListAction &action, const Bunny::IniDocument &ini)
 {
+	using Kind = Bunny::CommandListActionKind;
 	using Text = Bunny::MigotoCommandListParserText;
-	if (action.kind != Bunny::CommandListActionKind::SetVertexBuffer || action.target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+	if (action.kind != Kind::SetIndexBuffer &&
+		(action.kind != Kind::SetVertexBuffer || action.target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT))
 		return true;
 	const auto options = Text::ReadReferenceOptions(action.value);
 	const auto &source = options.source;
@@ -1650,7 +1654,7 @@ static bool PrepareGameVertexReference(Bunny::CommandListAction &action, const B
 		return false;
 	action.value = std::move(source);
 	action.resource = section->name;
-	action.preserveVertexOnNull = true;
+	action.preserveIaOnNull = true;
 	return true;
 }
 
@@ -1693,7 +1697,7 @@ static std::shared_ptr<const Bunny::GameShaderDrawBody> BuildGameDrawBody(
 				case Kind::SetVertexBuffer: {
 					const auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.value);
 					if (action.target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
-						(!action.preserveVertexOnNull && source.find_first_of(L" \t") != std::wstring::npos))
+						(!action.preserveIaOnNull && source.find_first_of(L" \t") != std::wstring::npos))
 						return {};
 					[[fallthrough]];
 				}
@@ -1737,7 +1741,7 @@ void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 	auto bodies = std::make_shared<const Bunny::ShaderDrawLists>(Bunny::CompilePhasedCommandLists<Bunny::ShaderDrawLists>(
 		ini, std::move(roots), true, [](const auto &name) {
 			return Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(name) || IsGameGeometryList(name);
-		}, [&](auto &action) { return PrepareGameVertexReference(action, ini); }));
+		}, [&](auto &action) { return PrepareGameIaReference(action, ini); }));
 	for (auto &[name, spec] : elements) {
 		const auto found = bodies->find(Bunny::IniDocumentText::ToLower(name));
 		if (found == bodies->end() || spec.callerGraphics)
@@ -2341,7 +2345,7 @@ bool DX12ModRuntimeLoad(
 		&gHasShaderDescriptorTextureOverrideTriggers,
 		hasShaderDescriptorTextureOverrideTriggers ? 1 : 0);
 	InterlockedExchange(&gBindingProperties, requirements.bindingProperties);
-	InterlockedExchange(&gHasNativeVertexRegions, requirements.nativeVertexRegions ? 1 : 0);
+	InterlockedExchange(&gHasNativeIaRegions, requirements.nativeIaRegions ? 1 : 0);
 	InterlockedExchange(&gHasDispatchResourceBindings, dispatchResourceBindings ? 1 : 0);
 	DX12TextureTransitions::enabled.store(usesCapturedTextures, std::memory_order_release);
 	DX12StoreCbv::enabled.store(storeCbv, std::memory_order_relaxed);

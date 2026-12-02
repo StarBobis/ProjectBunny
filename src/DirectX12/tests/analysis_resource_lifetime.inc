@@ -18,6 +18,24 @@ static void TestBoundBufferDescriptionLifetime(ID3D12Device *wrapped)
 		return result;
 	};
 	auto original = placed(1024);
+	D3D12_DESCRIPTOR_HEAP_DESC tableDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
+	ComPtr<ID3D12DescriptorHeap> table;
+	Check(wrapped->CreateDescriptorHeap(&tableDesc, IID_PPV_ARGS(&table)));
+	const auto captureView = [&](ID3D12Resource *buffer) {
+		const auto slot = table->GetCPUDescriptorHandleForHeapStart();
+		D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+		srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+		srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		srv.Buffer.FirstElement = 16;
+		srv.Buffer.NumElements = 4;
+		srv.Buffer.StructureByteStride = 16;
+		wrapped->CreateShaderResourceView(buffer, &srv, slot);
+		DX12DescriptorSummary view;
+		Require(DX12FindDescriptorSummaryByCpuHandle(slot.ptr, &view) && view.viewResourceGeneration,
+			"capture the native structured SRV and its allocation identity");
+		return view;
+	};
+	const auto oldView = captureView(original.Get());
 	auto *first = DX12WrapperRuntimeUtils::UnwrapResource(original.Get());
 	const UINT64 address = original->GetGPUVirtualAddress() + 256;
 	const auto record = [] {
@@ -31,11 +49,16 @@ static void TestBoundBufferDescriptionLifetime(ID3D12Device *wrapped)
 	Require(DX12FrameAnalysis::GetBoundBufferDescription(address, first, 0, recorded, desc) &&
 		desc.Width == 1024 && desc.Alignment == original->GetDesc().Alignment, "bound buffer description uses native GetDesc");
 	auto alias = placed(512);
+	const auto replacementView = captureView(alias.Get());
 	auto *second = DX12WrapperRuntimeUtils::UnwrapResource(alias.Get());
 	Require(alias->GetGPUVirtualAddress() + 256 == address &&
 		!DX12FrameAnalysis::GetBoundBufferDescription(address, second, 0, record(), desc),
 		"ambiguous live placed resources have no unique binding description");
 	original.Reset();
+	Require(!DX12FrameAnalysis::GetBoundBufferDescription(address, oldView.resource, oldView.viewResourceGeneration, recorded, desc) &&
+		!DX12FrameAnalysis::GetBoundBufferDescription(address, replacementView.resource, replacementView.viewResourceGeneration, recorded, desc) &&
+		DX12FrameAnalysis::GetBoundBufferDescription(address, replacementView.resource, replacementView.viewResourceGeneration, record(), desc) &&
+		desc.Width == 512, "a rewritten structured view cannot describe a prior event at the same VA");
 	Require(!DX12FrameAnalysis::GetBoundBufferDescription(address, first, 0, recorded, desc) &&
 		!DX12FrameAnalysis::GetBoundBufferDescription(address, second, 0, recorded, desc),
 		"expired native identity and a replacement allocation cannot describe the earlier draw");

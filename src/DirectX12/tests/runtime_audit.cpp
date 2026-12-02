@@ -31,6 +31,7 @@
 #include "tests/IniGraphicsAbortCases.h"
 #include "tests/IniNestedGeometryCases.h"
 #include "tests/GeometryAutoWindowCases.h"
+#include "tests/IniOptionalIndexCases.h"
 #include "tests/IniPresentPhaseCases.h"
 #include "tests/ShaderRegexPatternCases.h"
 #include "ModRuntime/DX12CustomShaderCompile.h"
@@ -7057,6 +7058,7 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 
 #include "texture_ring_pool.inc"
 #include "texture_fifo_pool.inc"
+#include "native_index_region.inc"
 
 void TestRecordedFileTexture(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
 	const std::filesystem::path &shader, ID3D12RootSignature *root, ID3D12PipelineState *pipeline)
@@ -8175,6 +8177,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	TestRecordedFileTexture(device, wrapped.Get(), path, fileShader, nativeRoot.Get(), nativePipeline.Get());
 	TestTextureRingPool(device, wrapped.Get(), path, fileShader, nativeRoot.Get(), nativePipeline.Get());
 	TestTextureFifoPool(device, wrapped.Get(), path, nativeRoot.Get(), nativePipeline.Get());
+	TestIndexBufferRegions(device, wrapped.Get(), path, nativeRoot.Get(), nativePipeline.Get());
 	writeShader(fileShader, "Texture2DArray<float4> img[2]:register(t1);RWBuffer<uint> dst:register(u0);"
 		"[numthreads(1,1,1)] void main(){uint w,h,n,m;img[0].GetDimensions(0,w,h,n,m);n=min(n-1,1);m=min(m-1,1);"
 		"uint4 v=(uint4)round(255*float4(img[0].Load(int4(0,0,0,0)).r,"

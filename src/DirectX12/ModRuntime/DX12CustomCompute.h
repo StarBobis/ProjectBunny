@@ -15,6 +15,7 @@
 #include <unordered_set>
 
 namespace Bunny {
+class CommandListAction;
 class DX12CustomShaderElementSpec;
 class ResourceCopyAdmission;
 enum class CommandListShaderStage;
@@ -52,10 +53,9 @@ struct DX12ComputeBufferSnapshot
 	UINT structureStride = 0;
 };
 
-DX12ComputeBufferSnapshot DX12CaptureGameIndexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const DX12CustomComputeSession *session, UINT64 generation, const std::wstring &resource);
-std::optional<DX12ComputeBufferSnapshot> DX12CaptureGameVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const DX12CustomComputeSession *session, UINT64 generation, const std::wstring &resource, bool optional);
+// An empty snapshot represents a null source. nullopt marks a non-usable binding.
+std::optional<DX12ComputeBufferSnapshot> DX12CaptureGameIaBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, UINT64 generation, const Bunny::CommandListAction &action);
 
 struct DX12RecordingComputeBuffer
 {
@@ -106,7 +106,10 @@ bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
 	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr,
-	const migoto::BufferRegion *region = nullptr);
+	const migoto::BufferRegion *region = nullptr, ID3D12Resource *boundAllocation = nullptr);
+bool DX12CopyCustomComputeIndexRegion(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &destination, const D3D12_INDEX_BUFFER_VIEW &view, const migoto::BufferRegion &region,
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, ID3D12Resource *boundAllocation = nullptr);
 bool DX12SampleCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
 	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr);

@@ -192,7 +192,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 				return HandleTextureDescription(opts, binding, nullptr, indexWriter);
 			if (BufferFormats(opts, true))
 				return false;
-			if (kind == Cb && (opts & Description))
+			if (opts & Description)
 				WriteMetadataBinding(binding, &indexWriter);
 			return true;
 		});

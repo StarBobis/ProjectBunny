@@ -75,6 +75,39 @@ void check_bound_vertex_region(BatchDevice& device, Registry& registry, CustomRe
     device.context->IAGetVertexBuffers(31, 1, bound_vertex.ReleaseAndGetAddressOf(), &bound_stride, &bound_offset);
     require_batch(!bound_vertex, "Region followup: a literal null unbinds VB even with unless_null");
 }
+
+void check_bound_index_region(BatchDevice& device, Registry& registry)
+{
+    auto indices = buffer(device, 64, D3D11_BIND_INDEX_BUFFER);
+    auto& region = registry.resource(L"resourceregion_bound_indices", device);
+    auto& whole = registry.resource(L"resourceregion_whole_indices", device);
+    DrawCallInfo draw{};
+    draw.FirstIndex = 3;
+    auto* savedCall = device.state.call_info;
+    device.state.call_info = &draw;
+    const UINT bindingOffset = 16;
+    const auto sourceBytes = region_bytes(device, indices.Get());
+    for (auto format : {DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT}) {
+        device.context->IASetIndexBuffer(indices.Get(), format, bindingOffset);
+        const UINT stride = format == DXGI_FORMAT_R16_UINT ? 2 : 4;
+        const auto checkSelection = [&](const wchar_t* command, UINT offset, UINT length) {
+            scalar(device, region.name, command);
+            require_region_bytes(device, copied_buffer(region, length).Get(), offset, length);
+            require_batch(region.format == format && region.stride == stride &&
+                region.buf_size_is_length && region.buf_size == length,
+                "Region followup: index copy retains the source format and exact selected byte length");
+        };
+        checkSelection(L"copy ib->Region(4,8)", 4, 8);
+        checkSelection(L"copy ib->Region(1,5)", 1, 5);
+        scalar(device, whole.name, L"copy ib");
+        const auto copied = region_bytes(device, copied_buffer(whole, 64).Get());
+        require_batch(whole.format == format && whole.stride == stride && !whole.buf_size_is_length &&
+            std::equal(sourceBytes.begin() + bindingOffset, sourceBytes.end(), copied.begin()),
+            "Region followup: ordinary IB copy starts at the binding offset within a full-size allocation");
+    }
+    device.context->IASetIndexBuffer(nullptr, DXGI_FORMAT_UNKNOWN, 0);
+    device.state.call_info = savedCall;
+}
 } // namespace
 
 void test_dx11_region_followup_regression()
@@ -129,6 +162,7 @@ void test_dx11_region_followup_regression()
     require_region_bytes(device, copied_buffer(copy, 4).Get(), 1, 4);
 
     check_bound_vertex_region(device, registry, copy);
+    check_bound_index_region(device, registry);
 
     auto structured = buffer(device, 64, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16);
     registry.resource(L"resourceregion_struct_source", device, structured.Get(), DXGI_FORMAT_UNKNOWN, 16, 64);

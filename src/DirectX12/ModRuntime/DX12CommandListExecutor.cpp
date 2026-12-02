@@ -85,13 +85,32 @@ static const D3D12_VERTEX_BUFFER_VIEW *ObservedVertexView(const DX12ActiveIaStat
 	return &ia.vertexBuffers[slot];
 }
 
-const D3D12_VERTEX_BUFFER_VIEW *DX12CommandListExecutor::VertexViewForRegion(unsigned slot) const
+static const D3D12_INDEX_BUFFER_VIEW *ObservedIndexView(const DX12ActiveIaState *ia)
+{
+	return ia && (ia->observedPropertySlots & DX12ActiveIaState::IndexPropertyBit) && ia->hasIndexBuffer ? &ia->indexBuffer : nullptr;
+}
+
+const D3D12_INDEX_BUFFER_VIEW *DX12CommandListExecutor::IndexViewForRegion(ID3D12Resource *&allocation) const
+{
+	for (const auto &[slot, source] : mAssignedIa) {
+		if (!slot) {
+			allocation = source.bound.Get();
+			return mCurrentIaState.hasIndexBuffer ? &mCurrentIaState.indexView : nullptr;
+		}
+	}
+	return ObservedIndexView(ObservedGameIa(mCommandList));
+}
+
+const D3D12_VERTEX_BUFFER_VIEW *DX12CommandListExecutor::VertexViewForRegion(unsigned slot, ID3D12Resource *&allocation) const
 {
 	const auto local = std::ranges::find(mGameVertexBuffers, slot, &DX12ModIaReplacement::GameVertexBinding::slot);
-	if (local != mGameVertexBuffers.end())
+	if (local != mGameVertexBuffers.end()) {
+		allocation = local->resource.Get();
 		return &local->view;
-	for (const auto &entry : mAssignedIaSizes)
+	}
+	for (const auto &entry : mAssignedIa)
 		if (entry.first == slot) {
+			allocation = entry.second.bound.Get();
 			const auto *vertex = FindIaVertexSlot(mCurrentIaState, slot);
 			return vertex ? &vertex->vertexView : nullptr;
 		}
@@ -108,8 +127,8 @@ float DX12CommandListExecutor::ReadGameIaProperty(ID3D12GraphicsCommandList *lis
 	if (vertexSlot) {
 		if (const auto *view = ObservedVertexView(*ia, *vertexSlot))
 			return IaViewProperty(*view, property, call);
-	} else if ((ia->observedPropertySlots & DX12ActiveIaState::IndexPropertyBit) && ia->hasIndexBuffer) {
-		return IaViewProperty(ia->indexBuffer, property, call);
+	} else if (const auto *view = ObservedIndexView(ia)) {
+		return IaViewProperty(*view, property, call);
 	}
 	return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 }
@@ -122,13 +141,13 @@ float DX12CommandListExecutor::ReadIaProperty(std::optional<unsigned> vertexSlot
 		if (local != mGameVertexBuffers.end())
 			return IaViewProperty(local->view, property, call, local->view.SizeInBytes);
 	}
-	for (const auto &[slot, bytes] : mAssignedIaSizes) {
+	for (const auto &[slot, allocation] : mAssignedIa) {
 		if (slot != vertexSlot)
 			continue;
 		if (!slot)
-			return IaViewProperty(mCurrentIaState.indexView, property, call, bytes);
+			return IaViewProperty(mCurrentIaState.indexView, property, call, allocation.size);
 		if (const auto *view = FindIaVertexSlot(mCurrentIaState, *slot))
-			return IaViewProperty(view->vertexView, property, call, bytes);
+			return IaViewProperty(view->vertexView, property, call, allocation.size);
 	}
 	return ReadGameIaProperty(mCommandList, vertexSlot, property, call);
 }
@@ -1329,27 +1348,31 @@ void DX12CommandListExecutor::RememberIaAllocation(std::optional<unsigned> verte
 {
 	if (!(DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed) & 1))
 		return;
-	UINT64 bytes = 0;
+	DX12AssignedIaAllocation assigned;
 	if (written) {
-		bytes = written->GetDesc().Width;
+		assigned.size = written->GetDesc().Width;
+		if (gHasNativeIaRegions)
+			assigned.bound = written;
 	} else {
 		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 		const auto it = gLoadedResources.find(name);
 		if (it != gLoadedResources.end()) {
 			if (auto *resource = SelectIaAllocation(it->second, IaResourceViewSnapshotRequiresWrite(it->second)))
-				bytes = resource->GetDesc().Width;
+				assigned.size = resource->GetDesc().Width;
+			if (gHasNativeIaRegions)
+				assigned.bound = it->second.resource;
 		}
 		ReleaseSRWLockShared(&gModLock);
 	}
-	if (!bytes)
+	if (!assigned.size)
 		return;
-	for (auto &[slot, width] : mAssignedIaSizes) {
+	for (auto &[slot, source] : mAssignedIa) {
 		if (slot == vertexSlot) {
-			width = bytes;
+			source = std::move(assigned);
 			return;
 		}
 	}
-	mAssignedIaSizes.emplace_back(vertexSlot, bytes);
+	mAssignedIa.emplace_back(vertexSlot, std::move(assigned));
 }
 
 static void SnapshotIaResourceViewMetadata(

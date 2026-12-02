@@ -545,7 +545,7 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 	DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers)
 {
 	const auto flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-	const bool trackBuffers = flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_VERTEX_REGION);
+	const bool trackBuffers = flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_IA_BUFFER_REGION);
 	const bool trackTextures = flags & DX12HotPathState::FLAG_TEXTURE_CAPTURE;
 	if ((!trackBuffers && !trackTextures) || !state || !barriers || !count || DX12InternalReplayState::IsActive())
 		return;
@@ -574,7 +574,8 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 			continue;
 		known.erase(resource);
 		const auto after = transition.StateAfter;
-		const bool readable = (after & (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) &&
+		const bool readable = (after & (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER |
+			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) &&
 			!(static_cast<UINT>(after) & ~readStates);
 		const bool pending = barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
 		const bool relevantBuffer = trackBuffers && !(pending ||
