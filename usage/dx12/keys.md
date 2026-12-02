@@ -70,3 +70,7 @@ endif
 ```
 
 它是独立的 F6 示例，使用前删除其他 F6 绑定。
+
+在带 `namespace` 的 Mod 中，`[Key...]` 和 `[Preset...]` 的 `run = CommandListNext` 优先使用本命名空间的列表，找不到时使用全局同名列表。`BuiltInCommandList...` 同样支持这两种查找。要直接调用其他命名空间的列表，可写 `run = CommandList\wardrobe\Next`。
+
+回调使用段中第一条非空的 `run`。`type = cycle` 可以在这一行用逗号逐档指定列表。某一档留空或引用不存在的列表时，这一档跳过回调，后续档位仍按原位置执行。缺失的列表会在加载时给出警告。

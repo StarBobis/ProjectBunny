@@ -109,13 +109,9 @@ void ReadPresetSettings(Presets &presets, const IniDocument &ini, std::vector<st
 				warnings.push_back(name + L": invalid condition " + entry->value);
 			}
 		}
-		if (const auto *entry = setting(L"run")) {
-			const auto command = value(*entry);
-			auto child = IniDocumentText::MakeNamespacedSectionName(command, entry->iniNamespace);
-			if (!ini.FindSection(child.c_str()))
-				child = command;
-			if ((command.starts_with(L"commandlist") || command.starts_with(L"builtincommandlist")) && ini.FindSection(child.c_str()))
-				binding.runCommandLists.push_back(std::move(child));
+		if (const auto *entry = section.FindFirstSetting(L"run")) {
+			if (const auto *child = Keys::FindRunCommandList(ini, value(*entry), entry->iniNamespace, false))
+				binding.runCommandLists.push_back(child->name);
 			else
 				warnings.push_back(name + L": unknown command list " + entry->value);
 		}

@@ -686,7 +686,8 @@ void TestSharedModTriggers()
 		L"$mode=0,1,2\nrun=CommandListZero,CommandListOne,CommandListTwo\n[KeyHeld]\nkey=CTRL H\nkey=XB2_LEFT_TRIGGER > 128\ntype=hold\n$held=9\n"
 		L"[KeyToggle]\nkey=T\nkey=XB_Y\ntype=toggle\n$value=10\n"
 		L"[KeyMod]\nkey=no_modifiers VK_F1\ntype=activate\n$plain=1\n"
-		L"[KeyTrace]\nkey=XB2_X\ncondition=random(1)>=0\n$traced=1\n"), "parse multi-trigger Mod");
+		L"[KeyTrace]\nkey=XB2_X\ncondition=random(1)>=0\n$traced=1\n"
+		L"[CommandListZero]\n[CommandListOne]\n[CommandListTwo]\n"), "parse multi-trigger Mod");
 	std::vector<Keys::Binding> bindings;
 	std::vector<std::wstring> warnings;
 	Keys::ParseSections(ini, &bindings, &warnings);
@@ -2711,6 +2712,37 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 	auto &port = Source::hardware.slots[1];
 	port.connected = true;
 	Vm::State vm;
+	const auto namespaced = dir / L"callbacks.ini";
+	std::ofstream(namespaced) << "namespace=wardrobe\n[Constants]\npreset=Palette\n"
+		"[PresetPalette]\nrun=CommandListShared\nrun=CommandListShadow\n"
+		"[KeyChoose]\nkey=XB2_A\ntype=cycle\nsmart=0\n"
+		"run=CommandListShadow,CommandListMissing,BuiltInCommandListRoot,CommandList\\Other\\Pick,Legacy,CommandListShared\n"
+		"run=CommandListUnused\n[CommandListShadow]\n$hits=$hits+1\npost $posts=$posts+1\n";
+	const auto other = dir / L"other.ini";
+	std::ofstream(other) << "namespace=other\n[CommandListPick]\n$hits=$hits+100\npost $posts=$posts+100\n";
+	std::ofstream(root) << "[Constants]\nglobal $hits=0\nglobal $posts=0\n[Include]\ninclude=callbacks.ini\ninclude=other.ini\n"
+		"[CommandListShadow]\n$hits=-1000\n[CommandListUnused]\n$hits=-2000\n"
+		"[CommandListShared]\n$hits=$hits+1000\npost $posts=$posts+1000\n"
+		"[BuiltInCommandListRoot]\n$hits=$hits+10\npost $posts=$posts+10\n"
+		"[CommandListLegacy]\n$hits=$hits+5\npost $posts=$posts+5\n";
+	bool warned = false;
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, &warned, nullptr, DX12ModLoadReason::Initial, Source::Read) && warned,
+		"a missing namespaced cycle callback reports a warning and keeps its slot");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$hits") == 1000 && vm.Evaluate(L"$posts") == 0,
+		"a namespaced Preset activates the first configured callback, using the global fallback");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$posts") == 1000, "Preset release runs the same global list's post phase");
+	for (int expected : {1001, 1001, 1011, 1111, 1116, 2116, 2117}) {
+		port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
+		Check(chain->Present(0, 0));
+		Require(vm.Evaluate(L"$hits") == expected && vm.Evaluate(L"$posts") == expected,
+			"cycle callbacks preserve local priority, missing steps, built-ins, qualified names and root fallbacks");
+		port.state.Gamepad.wButtons = 0;
+		Check(chain->Present(0, 0));
+	}
+	std::filesystem::remove(namespaced);
+	std::filesystem::remove(other);
 	std::ofstream(root) << "[Constants]\nglobal $tone=2\nglobal $seen=0\nglobal $shader_calls=0\n"
 		"global $key_target=4\n$key_target=40\nx0=3\n"
 		"[KeyTone]\nkey=XB2_A\ntype=hold\n$tone=5\nX=$key_target+1\nrun=CommandListTone\n"
