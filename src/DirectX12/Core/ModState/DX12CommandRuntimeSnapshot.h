@@ -13,6 +13,7 @@
 #include "DX12CompiledPlans.h"
 
 #include <atomic>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -84,8 +85,8 @@ public:
 		textureOverridesBySectionId;
 	std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>
 		textureOverridesByHash;
-	std::vector<DX12TriggeredTextureOverride> textureOverridesByDimensions;
-bool hasBufferDimensionRules = false;
+	std::array<std::vector<DX12TriggeredTextureOverride>, Bunny::TextureDimensionMatch::UsageCount> textureOverridesByUsage;
+	bool hasBufferDimensionRules = false;
 	std::vector<DX12TriggeredTextureOverride>
 		textureOverridesWithoutDrawContext;
 	std::vector<DX12TriggeredTextureOverride>

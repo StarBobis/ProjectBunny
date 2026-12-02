@@ -1778,6 +1778,18 @@ public:
 class TextureDimensionMatch
 {
 public:
+	enum Usage : unsigned { Default, Dynamic, UsageCount };
+	Usage usage = Default;
+	static std::optional<Usage> UsageForHeap(UINT heapType)
+	{
+		switch (heapType) {
+		case D3D12_HEAP_TYPE_DEFAULT: return Default;
+		case D3D12_HEAP_TYPE_UPLOAD:
+		case D3D12_HEAP_TYPE_GPU_UPLOAD: return Dynamic;
+		default: return std::nullopt;
+		}
+	}
+
 	migoto::FuzzyNumericMatch width, height, depth, array, mips, samples, sampleQuality, byteWidth;
 	std::optional<DXGI_FORMAT> format;
 	D3D12_RESOURCE_DIMENSION type = D3D12_RESOURCE_DIMENSION_UNKNOWN;
@@ -1825,6 +1837,8 @@ public:
 
 	bool SupportsType(D3D12_RESOURCE_DIMENSION dimension) const
 	{
+		if (usage == Dynamic && dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+			return false;
 		if (type != D3D12_RESOURCE_DIMENSION_UNKNOWN && dimension != type)
 			return false;
 		using Op = migoto::FuzzyMatchOp;
@@ -2181,6 +2195,8 @@ inline void MigotoTextureOverrideParser::ParseSections(
 		TextureDimensionMatch dimensions;
 		const IniEntry *formatEntry = nullptr;
 		const IniEntry *bindFlagsEntry = nullptr;
+		const IniEntry *cpuAccessEntry = nullptr;
+		const IniEntry *usageEntry = nullptr;
 		const auto parseDrawMatch = [&](const std::wstring &value, NumericMatch &match, bool &hasMatch) {
 			if (MigotoTextureOverrideParserText::ParseNumericMatch(value, &match))
 				hasMatch = true;
@@ -2279,6 +2295,12 @@ inline void MigotoTextureOverrideParser::ParseSections(
 					bindFlagsEntry = &entry;
 				continue;
 			}
+			if (key == L"match_cpu_access_flags") {
+				hasDimension = true;
+				if (!cpuAccessEntry)
+					cpuAccessEntry = &entry;
+				continue;
+			}
 			if (key == L"match_format") {
 				if (entry.value.empty()) {
 					if (warnings)
@@ -2323,9 +2345,8 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 			if (key == L"match_usage") {
 				hasDimension = true;
-				const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
-				if (value != L"default" && value != L"d3d11_usage_default" && value != L"0")
-					validDimensions = false;
+				if (!usageEntry)
+					usageEntry = &entry;
 				continue;
 			}
 			if (key == L"match_vertex_count") {
@@ -2485,6 +2506,34 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			MigotoCommandListParser::ParseLinksFromEntry(key, entry.value, &config.commandLists);
 		}
 
+		if (usageEntry && !hasHash) {
+			const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(usageEntry->value));
+			if (value == L"dynamic" || value == L"d3d11_usage_dynamic" || value == L"2")
+				dimensions.usage = TextureDimensionMatch::Dynamic;
+			else if (value != L"default" && value != L"d3d11_usage_default" && value != L"0")
+				validDimensions = false;
+		}
+		if (cpuAccessEntry && !hasHash && !cpuAccessEntry->value.empty()) {
+			unsigned value, mask;
+			std::wstring token;
+			const auto setting = IniDocumentText::ToLower(IniDocumentText::Trim(cpuAccessEntry->value));
+			if (migoto::ParseMaskedFlags(setting, value, mask, ResourceCPUAccessFlagNames, token) !=
+					migoto::MaskedFlagsResult::Parsed || (value & ~mask)) {
+				validDimensions = false;
+				if (warnings)
+					warnings->push_back(cpuAccessEntry->sourcePath + L":" + std::to_wstring(cpuAccessEntry->lineNumber) +
+						L" invalid match_cpu_access_flags=" + cpuAccessEntry->value + L" in [" + config.originalSection + L"]");
+			} else {
+				// The supported heap usages have fixed CPU access. Eliminate an
+				// impossible mask before building the draw-time candidate lists.
+				const unsigned access = dimensions.usage == TextureDimensionMatch::Dynamic ?
+					static_cast<unsigned>(ResourceCPUAccessFlags::WRITE) : 0;
+				if ((access & mask) != value)
+					validDimensions = false;
+			}
+		} else if (cpuAccessEntry && hasHash && warnings) {
+			warnings->push_back(L"Both hash and match_cpu_access_flags in [" + config.originalSection + L"]; using hash");
+		}
 		if (bindFlagsEntry && !hasHash) {
 			if (!dimensions.SetBindFlags(IniDocumentText::ToLower(IniDocumentText::Trim(bindFlagsEntry->value)))) {
 				validDimensions = false;

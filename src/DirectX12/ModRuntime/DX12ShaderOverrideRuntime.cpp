@@ -551,8 +551,9 @@ void MergeDescriptorTextureOverrideDrawMatchUsageLocked(
 	const DX12CommandExecutionRuntimeSnapshot *snapshot =
 		LoadCommandExecutionRuntimeSnapshot();
 	if (snapshot) {
-		for (const auto &triggered : snapshot->textureOverridesByDimensions)
-			MergeTextureOverrideDrawMatchUsage(*triggered.config, usage);
+		for (const auto &rules : snapshot->textureOverridesByUsage)
+			for (const auto &triggered : rules)
+				MergeTextureOverrideDrawMatchUsage(*triggered.config, usage);
 		std::unordered_set<const Bunny::TextureOverrideConfig*> seenConfigs;
 		std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>::const_iterator bucket =
 			snapshot->textureOverridesByHash.begin();

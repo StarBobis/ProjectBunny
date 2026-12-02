@@ -35,16 +35,17 @@ void TestRootBufferByteWidth(ID3D12Device *wrapped, ID3D12PipelineState *pipelin
 			IID_PPV_ARGS(&resource)));
 		return resource;
 	};
-	const auto expect = [&](Kind kind, bool expected) {
+	const auto expect = [&](Kind kind, bool expected, std::wstring_view name = L"TextureOverrideRootBytes") {
 		const Bunny::CommandListTarget target{kind, Bunny::CommandListShaderStage::Pixel, 3};
 		std::vector<DX12TextureOverrideMatch> matches;
 		const bool found = FindTargetTextureOverride(native, {}, target, 3, 0, 1, 0, 0, 0, &matches);
 		Require(found == expected, "root buffer matches the currently tracked allocation");
 		if (expected)
-			Require(matches.size() == 1 && matches.front().config->originalSection == L"TextureOverrideRootBytes" &&
+			Require(matches.size() == 1 && matches.front().config->originalSection == name &&
 				!matches.front().hasThisSrvTarget && matches.front().thisSrvBinding.rootDescriptor,
 				"root byte-width match preserves the GPU address without a table descriptor");
 	};
+	expect(Kind::ShaderResource, false);
 	auto resource = placed(heap.Get(), 256, true);
 	const auto address = resource->GetGPUVirtualAddress();
 	DX12BufferResourceSummary allocation{};
@@ -74,14 +75,16 @@ void TestRootBufferByteWidth(ID3D12Device *wrapped, ID3D12PipelineState *pipelin
 	for (Kind kind : {Kind::ShaderResource, Kind::ConstantBuffer, Kind::UnorderedAccessView})
 		expect(kind, false);
 	list->SetGraphicsRootShaderResourceView(0, upload->GetGPUVirtualAddress());
-	expect(Kind::ShaderResource, false);
+	expect(Kind::ShaderResource, true, L"TextureOverrideUpload");
+	list->SetGraphicsRootConstantBufferView(1, upload->GetGPUVirtualAddress());
+	expect(Kind::ConstantBuffer, true, L"TextureOverrideUpload");
 	heapDesc.Properties.Type = D3D12_HEAP_TYPE_UPLOAD;
 	ComPtr<ID3D12Heap> uploadHeap;
 	Check(wrapped->CreateHeap(&heapDesc, IID_PPV_ARGS(&uploadHeap)));
 	const auto staged = placed(uploadHeap.Get(), 256, false);
 	const auto stagedAddress = staged->GetGPUVirtualAddress();
 	list->SetGraphicsRootShaderResourceView(0, stagedAddress + 32);
-	expect(Kind::ShaderResource, false);
+	expect(Kind::ShaderResource, true, L"TextureOverrideUpload");
 	Check(list->Close());
 }
 
@@ -417,9 +420,46 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 	largeMatch.byteWidth.val = UINT32_MAX;
 	Require(largeMatch.Matches(large, 0), "large buffer orders above the largest DX11 literal");
 	loadFormats("[TextureOverrideRootBytes]\nmatch_byte_width=256\n"
+		"[TextureOverrideUpload]\nmatch_cpu_access_flags=+write -read\nmatch_usage=D3D11_USAGE_DYNAMIC\n"
 		"[TextureOverrideViewTail]\nmatch_byte_width=224\n", false, "ps-t3",
 		"checktextureoverride=ps-t3\nchecktextureoverride=ps-cb3\nchecktextureoverride=ps-u3\n");
 	TestRootBufferByteWidth(wrapped, pipeline, buffer.Get());
+	loadFormats("[TextureOverrideGpu]\nmatch_cpu_access_flags=0\n"
+		"[TextureOverrideNoRead]\nmatch_cpu_access_flags=-READ\n"
+		"[TextureOverrideUpload]\nmatch_usage=2\nmatch_cpu_access_flags=WrItE\nmatch_byte_width=256\n"
+		"[TextureOverrideUploadMask]\nmatch_cpu_access_flags=0x10000 / 0x30000\nmatch_usage=dynamic\n"
+		"[TextureOverrideEmptyDynamic]\nmatch_usage=dynamic\nmatch_cpu_access_flags=\n"
+		"[TextureOverrideRead]\nmatch_usage=dynamic\nmatch_cpu_access_flags=+read\n"
+		"[TextureOverrideTexture]\nmatch_usage=dynamic\nmatch_type=Texture2D\n"
+		"[TextureOverrideWrongWidth]\nmatch_usage=dynamic\nmatch_byte_width=16\n", false);
+	view = {};
+	view.Format = DXGI_FORMAT_R32_UINT;
+	view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	view.Buffer.NumElements = 4;
+	bind(defaultBuffer.Get(), view);
+	expect({L"TextureOverrideGpu", L"TextureOverrideNoRead"});
+	bind(buffer.Get(), view);
+	expect({L"TextureOverrideUpload", L"TextureOverrideUploadMask", L"TextureOverrideEmptyDynamic"});
+	loadFormats("[TextureOverrideUpload]\nmatch_usage=dynamic\nmatch_cpu_access_flags=+write\n$format_visits=$format_visits+1\n",
+		false, "ps-t3", "$format_visits=0\nchecktextureoverride=ps-t3\n");
+	drawGate(true, true);
+	bind(defaultBuffer.Get(), view);
+	drawGate(false, true);
+	loadFormats("[TextureOverrideBad]\nmatch_vertex_count=3\nmatch_cpu_access_flags=+write -write\n"
+		"[TextureOverrideUnknown]\nmatch_width=1\nmatch_cpu_access_flags=download\n"
+		"[TextureOverrideExact]\nmatch_cpu_access_flags=broken\nhash=5a0182ad\n", true);
+	Require(!snapshot->textureOverridesByVertexCount.contains(3),
+		"invalid CPU access mask cannot broaden to a draw-count-only candidate");
+	view = {};
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+	view.Texture2DArray = {1, 1, 2, 1};
+	bind(image.Get(), view);
+	expect({L"TextureOverrideExact"}, true);
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Texture2D = {0, 1};
+	bind(flat.Get(), view);
+	expect({});
 	loadFormats("[TextureOverrideDefault]\nmatch_usage=D3D11_USAGE_DEFAULT\n"
 		"[TextureOverrideBufferType]\nmatch_type=D3D11_RESOURCE_DIMENSION_BUFFER\n"
 		"[TextureOverrideLineType]\nmatch_type=Texture1D\n"
