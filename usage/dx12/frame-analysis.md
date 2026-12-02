@@ -24,7 +24,7 @@ F8 捕获一帧。默认导出该帧中已跟踪的资源。资源复制可能�
 
 多个选项以空格分隔。普通命令默认在 pre 执行。同一次调用里的普通选项会合并，作为该次调用的完整选择。`persist` 设置本次捕获后续调用的默认选项。如果一次性选项和 `persist` 同时出现，当前调用采用一次性选项。下一次 F8 恢复默认范围。无法识别的选项会产生配置警告，同一行中的有效选项继续生效。空值或只含无效选项的命令会让当前调用跳过绑定资源导出。
 
-`buf` 导出缓冲区的原始字节，`txt` 导出文本。两者可以合用。这两个选项只决定文件格式，还需要用上表的选项选取绑定。选了 `dump_cb`、`dump_vb` 或 `dump_ib` 但省略格式时，当前调用选中的所有缓冲区均导出文本，包括同时选中的 SRV 或 UAV 缓冲区。仅选 `dump_tex` 或 `dump_rt` 时，添加 `buf` 或 `txt` 才会导出其中的缓冲区。选中的纹理继续导出 DDS。`dump_cb_txt`、`dump_vb_txt`、`dump_ib_txt` 分别等价于对应的绑定选项加 `txt`。
+`buf` 导出缓冲区的原始字节，`txt` 导出文本。两者可以合用。这两个选项只决定文件格式，还需要用上表的选项选取绑定。选了 `dump_cb`、`dump_vb` 或 `dump_ib` 但省略格式时，当前调用选中的所有缓冲区均导出文本，包括同时选中的 SRV 或 UAV 缓冲区。仅选 `dump_tex` 或 `dump_rt` 时，添加 `buf` 或 `txt` 才会导出其中的缓冲区。省略纹理格式时，选中的纹理默认导出 DDS。`dump_cb_txt`、`dump_vb_txt`、`dump_ib_txt` 分别等价于对应的绑定选项加 `txt`。
 
 `dds` 指定纹理文件格式，可与绑定选项组合。例如 `analyse_options = dump_tex dds` 导出 SRV 纹理。DX11 兼容写法 `dump_tex_dds`、`dump_rt_dds` 和 `dump_depth_dds` 还包含 `buf`。在同一绑定类别下，它们会将纹理导出为 DDS、缓冲区导出为二进制。单写 `dds` 不选择任何绑定。
 
@@ -35,6 +35,10 @@ F8 捕获一帧。默认导出该帧中已跟踪的资源。资源复制可能�
 在 `[Hunting]` 或单条绘制、调度的 `analyse_options` 中，将 `desc` 和 `dump_cb`、`dump_vb` 或 `dump_ib` 合用，可保存实际绑定缓冲的分配描述。例子 `analyse_options = dump_cb buf desc` 同时保存常量缓冲绑定窗口内的字节和整项分配的 `.dsc`。仅写 `dump_cb desc` 时，这些缓冲只生成描述，无需读取 GPU 字节。绘制或调度命令中的选项覆盖该次调用的全局设置。
 
 清单的 `BindResource`、`BindIA` 行在 `description` 字段给出对应文件。相同描述可共用文件。描述的 `byte_width` 是整项分配的字节数，绑定窗口仍看清单的 `offset` 和 `bytes`。CB、VB、IB 的资源描述步长为 0，顶点绑定步长另见 `BindIA` 的 `stride`。如果资源已销毁、地址已复用，或多个放置资源重叠导致绑定不明确，日志会记录 `BufferDescriptionSkipped`。
+
+二维纹理也支持 `desc`。`dump_tex` 选取 SRV，`dump_rt` 选取颜色目标和纹理 UAV，`dump_depth` 选取深度目标。例如，`analyse_options = dump_tex desc` 只保存二维纹理的描述，无需复制像素；`analyse_options = dump_depth dds desc` 同时请求深度 DDS 和描述。`BindResource.description` 指向包含分配宽高、完整 mip 数、数组层数、原始格式、采样参数及资源标志的 `.dsc`。即使 SRV 只绑定了一个 mip，或 `dump_mips = 0` 让 DDS 只保存最高分辨率层，描述仍保留整张纹理的信息。
+
+若深度纹理的各个子资源处于不同状态，F8 仍可生成描述，对应绑定行的 `file` 为空并记录 `unknown_depth_resource_state`。当 SRV 或 UAV 所指的原分配已失效，捕获会记录 `TextureDescriptionSkipped`。渲染目标和深度目标使用绘制时保存的绑定。
 
 例如，以下计算着色器在当前派发导出 SRV 和常量缓冲区，并把后续调用的默认范围改为顶点缓冲区。将示例哈希替换为抓帧里对应的 CS 哈希。
 

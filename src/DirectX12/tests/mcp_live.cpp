@@ -587,7 +587,7 @@ int main()
 	ComPtr<ID3D12Resource> captureBuffer;
 	if (analysisOptions)
 		captureBuffer = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE, 256);
-	const D3D12_DESCRIPTOR_HEAP_DESC captureStagingDesc{srvDesc.Type, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+	const D3D12_DESCRIPTOR_HEAP_DESC captureStagingDesc{srvDesc.Type, 3, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
 	ComPtr<ID3D12DescriptorHeap> captureStaging;
 	Require(device->CreateDescriptorHeap(&captureStagingDesc, IID_PPV_ARGS(&captureStaging)), "capture SRV copy source");
 	D3D12_CPU_DESCRIPTOR_HANDLE typedCpu{tableCpu.ptr + srvStride}, structCpu{typedCpu.ptr + srvStride}, rawCpu{structCpu.ptr + srvStride};
@@ -603,6 +603,8 @@ int main()
 	raw.Format = DXGI_FORMAT_R32_TYPELESS;
 	raw.Buffer = {576, 4, 0, D3D12_BUFFER_SRV_FLAG_RAW};
 	const D3D12_CPU_DESCRIPTOR_HANDLE volatileOutput{rawCpu.ptr + srvStride}, staticOutput{volatileOutput.ptr + srvStride};
+	const D3D12_CPU_DESCRIPTOR_HANDLE captureUavCpu{captureStaging->GetCPUDescriptorHandleForHeapStart().ptr + 2 * srvStride};
+	ComPtr<ID3D12Resource> analysisUav;
 	D3D12_UNORDERED_ACCESS_VIEW_DESC typedOutput{};
 	typedOutput.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
 	typedOutput.Format = DXGI_FORMAT_R32_UINT;
@@ -763,11 +765,25 @@ int main()
 			device->CopyDescriptorsSimple(1, liveSampler, pointSampler, samplerType);
 		resetSampler = lateSampler || wrongSampler;
 		const bool counterMode = Requested(L"counter-game-uav");
-		if (counterMode)
+		const bool textureOutput = analysisOptions && Requested(L"analysis-texture-uav");
+		if (textureOutput) {
+			if (!analysisUav) {
+				auto desc = textureDesc;
+				desc.Width = 5;
+				desc.Height = 3;
+				desc.Format = DXGI_FORMAT_R32_UINT;
+				desc.MipLevels = 1;
+				desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+				Require(device->CreateCommittedResource(&textureHeap, D3D12_HEAP_FLAG_NONE, &desc,
+					D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&analysisUav)), "create frame analysis texture UAV");
+				device->CreateUnorderedAccessView(analysisUav.Get(), nullptr, nullptr, captureUavCpu);
+			}
+			device->CopyDescriptorsSimple(1, volatileOutput, captureUavCpu, srvDesc.Type);
+		} else if (counterMode)
 			device->CreateUnorderedAccessView(vertices.Get(), counter.Get(), &structuredOutput, volatileOutput);
 		else if (resetOutput)
 			device->CreateUnorderedAccessView(vertices.Get(), nullptr, &typedOutput, volatileOutput);
-		resetOutput = lateOutput || nullOutput || counterMode;
+		resetOutput = lateOutput || nullOutput || counterMode || textureOutput;
 		const bool lateSrv = Requested(L"late-game-srv"), wrongSrv = Requested(L"wrong-game-srv");
 		const bool rewrite = Requested(L"rewrite-game-texture");
 		if (rewrite || refreshGameTexture)
@@ -822,6 +838,11 @@ int main()
 		Transition(list.Get(), depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 		ID3D12DescriptorHeap *heaps[]{srvHeap.Get(), samplerHeap.Get()};
 		list->SetDescriptorHeaps(2, heaps);
+		if (textureOutput) {
+			const UINT values[4]{0x12345678};
+			const D3D12_GPU_DESCRIPTOR_HANDLE gpu{srvHeap->GetGPUDescriptorHandleForHeapStart().ptr + 6 * srvStride};
+			list->ClearUnorderedAccessViewUint(gpu, captureUavCpu, analysisUav.Get(), values, 0, nullptr);
+		}
 		list->SetComputeRootSignature(computeRoot.Get());
 		list->SetComputeRootShaderResourceView(0, source->GetGPUVirtualAddress());
 		if (!Requested(L"omit-root-srv"))

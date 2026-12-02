@@ -14,6 +14,7 @@
 #include "IniPresetTrigger.h"
 #include "IniClearValues.h"
 #include "IniRingPool.h"
+#include "DX12TextureFifo.h"
 #include "InputLayoutOverride.h"
 #include "FuzzyNumericMatch.h"
 #include "IniMaskedFlags.h"
@@ -2786,12 +2787,13 @@ public:
 
 using ResourceMap = std::unordered_map<std::wstring, ResourceConfig>;
 
-struct TextureRingPool {
+struct FileTexturePool {
 	uint32_t size;
 	ResourceConfig resource;
+	std::unique_ptr<TextureFifo> fifo;
 };
 
-using TextureRingPoolMap = std::unordered_map<std::wstring, TextureRingPool>;
+using FileTexturePoolMap = std::unordered_map<std::wstring, FileTexturePool>;
 
 class MigotoResourceParser
 {
@@ -2799,7 +2801,7 @@ public:
 	static TextureColorSpace ReadDefaultColorSpace(const IniDocument &ini, std::vector<std::wstring> &warnings);
 	static NamedFrameLimits ParseSections(const IniDocument &ini, ResourceMap &resources, TextureColorSpace automatic,
 		unsigned huntingMode, MigotoCommandVmUtils::GlobalVariables &declarations, std::vector<std::wstring> &warnings,
-		TextureRingPoolMap *pools = nullptr);
+		FileTexturePoolMap *pools = nullptr);
 };
 
 
@@ -2843,7 +2845,7 @@ inline TextureColorSpace MigotoResourceParser::ReadDefaultColorSpace(const IniDo
 
 inline NamedFrameLimits MigotoResourceParser::ParseSections(const IniDocument &ini, ResourceMap &resources, TextureColorSpace automatic,
 	unsigned huntingMode, MigotoCommandVmUtils::GlobalVariables &declarations, std::vector<std::wstring> &warnings,
-	TextureRingPoolMap *pools)
+	FileTexturePoolMap *pools)
 {
 	resources.clear();
 	if (pools)
@@ -2862,6 +2864,7 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(const IniDocument &i
 		const auto &section = *source;
 		const bool pool = MigotoIniCommandListUtils::StartsWithI(section.name, L"Pool");
 		int poolSize = 0;
+		bool isFifo = false, allocateOnRead = false;
 		if (pool) {
 			const auto *mode = section.FindFirstSetting(L"pool_index_type");
 			poolSize = ReadStaticIntegerSetting(section.FindFirstSetting(L"pool_size"), huntingMode, &declarations, &warnings).value_or(1);
@@ -2869,9 +2872,10 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(const IniDocument &i
 				continue;
 			if (mode) {
 				const auto type = IniDocumentText::ToLower(IniDocumentText::Trim(mode->value));
-				if (type == L"fifo" || type == L"spatial" || type == L"static")
+				isFifo = type == L"fifo";
+				if (type == L"spatial" || type == L"static")
 					continue;
-				if (type != L"ring")
+				if (!isFifo && type != L"ring")
 					warnings.push_back(L"Unknown pool_index_type in [" + section.name + L"], using ring");
 			}
 			const auto *timeout = section.FindFirstSetting(L"pool_expiration_timeout_frames");
@@ -2880,6 +2884,13 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(const IniDocument &i
 			if (ReadStaticIntegerSetting(timeout, huntingMode, &declarations, &warnings).value_or(-1) >= 0) {
 				warnings.push_back(L"DX12 texture pool expiration is unsupported in [" + section.name + L"]");
 				continue;
+			}
+			if (const auto *entry = section.FindFirstSetting(L"pool_allocate_slot_on_missing"); isFifo && entry) {
+				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
+					entry->iniNamespace, huntingMode, &declarations);
+				allocateOnRead = value.value_or(false);
+				if (!value)
+					warnings.push_back(L"Invalid pool_allocate_slot_on_missing in [" + section.name + L"]");
 			}
 		}
 		auto limit = ReadFrameLimit(section.FindFirstSetting(L"max_copies_per_frame"), huntingMode, &declarations, &warnings);
@@ -2984,7 +2995,8 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(const IniDocument &i
 		if (pool) {
 			const auto type = IniDocumentText::ToLower(config.type);
 			if ((type.empty() || type == L"texture" || type == L"texture2d") && config.data.empty() && !config.recordingComputeResource)
-				pools->emplace(IniDocumentText::ToLower(section.name), TextureRingPool{static_cast<uint32_t>(poolSize), std::move(config)});
+				pools->emplace(IniDocumentText::ToLower(section.name), FileTexturePool{static_cast<uint32_t>(poolSize), std::move(config),
+					isFifo ? std::make_unique<TextureFifo>(poolSize, allocateOnRead) : nullptr});
 		} else
 			resources[section.name] = std::move(config);
 	}

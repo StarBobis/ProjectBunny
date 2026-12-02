@@ -58,7 +58,8 @@ static void ResolveRootBufferMetadata(DX12FrameResourceBinding &binding)
 	}
 }
 
-static void WriteMetadataBinding(DX12FrameResourceBinding binding, DX12ResourceDumpIndexWriter *descriptions = nullptr)
+static void WriteMetadataBinding(DX12FrameResourceBinding binding, DX12ResourceDumpIndexWriter *descriptions = nullptr,
+	const DX12FrameOutputBinding *output = nullptr, const char *note = "gpu_copy_not_requested")
 {
 	ResolveRootBufferMetadata(binding);
 	const auto &descriptor = binding.descriptor;
@@ -66,16 +67,36 @@ static void WriteMetadataBinding(DX12FrameResourceBinding binding, DX12ResourceD
 	const UINT64 bytes = descriptor.bufferViewBytes ? descriptor.bufferViewBytes : descriptor.viewSize;
 	if (descriptions) {
 		DumpTask task;
-		task.sourceKind = DumpTaskSource::Descriptor;
+		task.sourceKind = output ? DumpTaskSource::Output : DumpTaskSource::Descriptor;
+		if (output)
+			task.outputBinding = *output;
 		task.binding = binding;
 		descriptions->WriteIndexRow(nullptr, "metadata", task, descriptor.resourceDesc, offset, bytes,
 			static_cast<D3D12_RESOURCE_STATES>(descriptor.currentState), descriptor.hasCurrentState,
-			nullptr, nullptr, "gpu_copy_not_requested");
+			nullptr, nullptr, note);
 		return;
 	}
 	DX12FrameAnalysisManifest::WriteResourceBinding(binding, descriptor.resourceDesc, offset, bytes,
 		static_cast<D3D12_RESOURCE_STATES>(descriptor.currentState), descriptor.hasCurrentState,
 		nullptr, "metadata", "gpu_copy_not_requested");
+}
+
+static bool HandleTextureDescription(unsigned options, const DX12FrameResourceBinding &binding,
+	const DX12FrameOutputBinding *output, DX12ResourceDumpIndexWriter &writer)
+{
+	using namespace DX12AnalysisOptions;
+	if (!(options & Description))
+		return false;
+	if (binding.descriptor.resourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+		return !TextureDds(options);
+	if (!writer.PinTexture(binding, output)) {
+		WriteMetadataBinding(binding, &writer, output, "unavailable_allocation");
+		return true;
+	}
+	if (TextureDds(options))
+		return false;
+	WriteMetadataBinding(binding, &writer, output);
+	return true;
 }
 
 static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir, UINT64 captureId)
@@ -151,22 +172,25 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		});
 		std::erase_if(outputBindings, [&](const auto &binding) {
 			const unsigned opts = selection.Options(binding.drawId, binding.dispatchId);
-			return !(opts & (binding.kind == "RTV" ? Rt : Depth)) ||
-				(binding.descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !BufferFormats(opts, true));
+			if (!(opts & DX12ResourceDumpCore::BindingOption(binding.kind)))
+				return true;
+			const auto dim = binding.descriptor.resourceDesc.Dimension;
+			if (dim == D3D12_RESOURCE_DIMENSION_BUFFER)
+				return !BufferFormats(opts, true);
+			return (opts & Description) && HandleTextureDescription(opts,
+				DX12ResourceDumpCore::ResourceBindingFromOutputBinding(binding), &binding, indexWriter);
 		});
 		std::erase_if(bindings, [&](const auto &binding) {
-			const std::string_view name = DX12ResourceDumpCore::BindingKindName(binding);
-			unsigned kind = 0;
-			if (name == DescriptorKind::CBV) kind = Cb;
-			else if (name == DescriptorKind::SRV) kind = Srv;
-			else if (name == DescriptorKind::UAV) kind = Rt;
+			const auto kind = DX12ResourceDumpCore::BindingOption(DX12ResourceDumpCore::BindingKindName(binding));
 			const unsigned opts = selection.Options(binding.drawId, binding.dispatchId);
 			const bool buffer = binding.rootDescriptor || binding.descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
 			if (opts == DefaultOptions)
 				return false;
 			if (!(opts & kind))
 				return true;
-			if (!buffer || BufferFormats(opts, true))
+			if (!buffer)
+				return HandleTextureDescription(opts, binding, nullptr, indexWriter);
+			if (BufferFormats(opts, true))
 				return false;
 			if (kind == Cb && (opts & Description))
 				WriteMetadataBinding(binding, &indexWriter);
@@ -633,6 +657,9 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		}
 
 		if (!ok) {
+			if (task.isTexture && (selection.Options(task.binding.drawId, task.binding.dispatchId) & DX12AnalysisOptions::Description))
+				indexWriter.WriteIndexRow(nullptr, "skipped", task, task.desc, task.sourceOffset, task.copyBytes,
+					task.sourceState, task.stateKnown, nullptr, nullptr, task.skipNote ? task.skipNote : "texture_write_failed");
 			continue;
 		}
 

@@ -35,7 +35,7 @@ inline std::wstring gShaderFixesDir;
 inline Bunny::TextureOverrideMap gTextureOverrides;
 
 inline Bunny::ResourceMap gModResources;
-inline Bunny::TextureRingPoolMap gTextureRingPools;
+inline Bunny::FileTexturePoolMap gFileTexturePools;
 
 // Runtime resource alias table for "ResourceX = ref ResourceY" directives
 // (phase 3); cleared on reload with the other config globals.

@@ -20,7 +20,7 @@ struct GameShaderDrawBody {
 	std::shared_ptr<const ShaderDrawLists> lists;
 	const PhasedCommandList *root = nullptr; // Part of the immutable lists above.
 	bool callsChildren = false;
-	bool bindsIa = false;
+	bool needsObservedIa = false;
 	bool drawsIndexed = false;
 };
 

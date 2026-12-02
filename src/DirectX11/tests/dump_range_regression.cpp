@@ -2,6 +2,7 @@
 #include "FrameAnalysis.h"
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <clocale>
 #include <d3dcompiler.h>
 using namespace dx11_slot_test;
@@ -281,12 +282,74 @@ void check_bound_buffer_descriptions(DumpFixture &fixture)
         descriptions.second == combined.second, "bound dump: desc alone adds no binary payloads");
     G->mShaderOverrideMap.erase(hash);
 }
+
+void check_bound_texture_descriptions(DumpFixture &fixture)
+{
+    auto &device = fixture.device;
+    constexpr char shader[] = "Texture2D<float4> source:register(t3);"
+        "float4 main(uint id:SV_VertexID):SV_Position{return source.Load(int3(0,0,0))+float4(id,0,0,1);}";
+    ComPtr<ID3DBlob> code;
+    require_batch(SUCCEEDED(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "main", "vs_5_0",
+        0, 0, &code, nullptr)), "texture dump: compile shader using t3");
+    const UINT64 hash = fnv_64_buf(code->GetBufferPointer(), code->GetBufferSize());
+    require_batch(G->mShaderOverrideMap.try_emplace(hash).second, "texture dump: own the shader tracking rule");
+    ComPtr<ID3D11VertexShader> vs;
+    require_batch(SUCCEEDED(device.device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vs)),
+        "texture dump: create tracked vertex shader");
+    device.wrapper->VSSetShader(vs.Get(), nullptr, 0);
+    const auto texture = [&](UINT width, UINT height, UINT mips, DXGI_FORMAT format, UINT flags) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width; desc.Height = height; desc.MipLevels = mips; desc.ArraySize = 1;
+        desc.SampleDesc.Count = 1; desc.Format = format; desc.BindFlags = flags;
+        ComPtr<ID3D11Texture2D> result;
+        require_batch(SUCCEEDED(device.native->CreateTexture2D(&desc, nullptr, &result)), "texture dump: create allocation");
+        return result;
+    };
+    auto input = texture(16, 8, 3, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+    auto color = texture(8, 4, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    auto depth = texture(8, 4, 1, DXGI_FORMAT_D32_FLOAT, D3D11_BIND_DEPTH_STENCIL);
+    auto writable = texture(8, 4, 1, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS);
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = DXGI_FORMAT_R8G8B8A8_UNORM; view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    view.Texture2D.MostDetailedMip = 1; view.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> srv; ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11DepthStencilView> dsv; ComPtr<ID3D11UnorderedAccessView> uav;
+    require_batch(SUCCEEDED(device.native->CreateShaderResourceView(input.Get(), &view, &srv)) &&
+        SUCCEEDED(device.native->CreateRenderTargetView(color.Get(), nullptr, &rtv)) &&
+        SUCCEEDED(device.native->CreateDepthStencilView(depth.Get(), nullptr, &dsv)) &&
+        SUCCEEDED(device.native->CreateUnorderedAccessView(writable.Get(), nullptr, &uav)), "texture dump: create native views");
+    device.context->VSSetShaderResources(3, 1, srv.GetAddressOf());
+    device.context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), dsv.Get(), 1, 1, uav.GetAddressOf(), nullptr);
+    device.wrapper->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    auto roles = FrameAnalysisOptions::DUMP_SRV;
+    roles |= FrameAnalysisOptions::DUMP_RT;
+    roles |= FrameAnalysisOptions::DUMP_DEPTH;
+    roles |= FrameAnalysisOptions::FMT_DESC;
+    G->cur_analyse_options = G->def_analyse_options = roles;
+    device.wrapper->Draw(3, 0);
+    std::multiset<std::string> actual, expected;
+    for (const auto &item : std::filesystem::directory_iterator(fixture.output.path)) {
+        const auto ext = item.path().extension();
+        require_batch(ext != L".dds" && ext != L".jpg", "texture dump: desc alone omits pixel files");
+        if (ext == L".dsc") {
+            std::ifstream file(item.path());
+            std::string line; std::getline(file, line); actual.insert(line);
+        }
+    }
+    for (auto *resource : {input.Get(), color.Get(), depth.Get(), writable.Get()}) {
+        D3D11_TEXTURE2D_DESC desc{}; resource->GetDesc(&desc);
+        char text[256]; StrResourceDesc(text, sizeof(text), &desc); expected.insert(text);
+    }
+    require_batch(actual == expected, "texture dump: original SRV/RTV/DSV/UAV allocation descriptions including all three SRV mips");
+    G->mShaderOverrideMap.erase(hash);
+}
 } // namespace
 
 void test_dx11_dump_range_regression()
 {
     std::filesystem::path output;
     { DumpFixture fixture; check_bound_buffer_descriptions(fixture); }
+    { DumpFixture fixture; check_bound_texture_descriptions(fixture); }
     { DumpFixture fixture; output = fixture.output.path; exercise_dump(fixture); }
     require_batch(!std::filesystem::exists(output), "dump: all real output/log/dedup files cleaned under exclusive build fixture");
 }

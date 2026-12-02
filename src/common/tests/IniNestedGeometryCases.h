@@ -7,7 +7,7 @@
 
 namespace migoto::tests {
 
-inline std::string NestedGeometryIni(std::uint64_t pixelHash, bool withAbort, const std::string &directory = {})
+inline std::string NestedGeometryIni(std::uint64_t pixelHash, bool withAbort, const std::string &directory = {}, bool autoCount = false)
 {
     std::ostringstream ini;
     ini << "global $x=0\nglobal $outer=0\nglobal $fresh=0\n[ShaderOverrideNestedGeometry]\nhash="
@@ -20,10 +20,15 @@ inline std::string NestedGeometryIni(std::uint64_t pixelHash, bool withAbort, co
         "[CustomShaderGeometryQuota]\n" << stages << "max_executions_per_frame=1\npre run=CommandListGeometry\n"
         "[CommandListGeometry]\nib=ResourceGeometryIndices\nrun=CommandListGeometryLeaf\n"
         "[CommandListGeometryLeaf]\nlocal $vertices=3\nvb0=ResourceGeometryRed\nvb31=null\n"
-        "if vb0->stride == 4\ndrawindexed=$vertices,0,0\nendif\n";
+        "if vb0->stride == 4\n" << (autoCount ? "draw=auto" : "drawindexed=$vertices,0,0") << "\nendif\n";
     if (withAbort)
         ini << "if $x == 1\npre handling=abort\nendif\n";
-    ini << "post vb31=ref ResourceGeometryColors unless_null\nif vb31->stride == 8\npost drawindexed=$vertices,0,0\nendif\n";
+    ini << "post vb31=ref ResourceGeometryColors unless_null\nif vb31->stride == 8\n";
+    if (autoCount)
+        ini << "if $x == 4 || $x == 5\npost drawindexedinstanced=auto\nelse\npost drawindexed=auto\nendif\n";
+    else
+        ini << "post drawindexed=$vertices,0,0\n";
+    ini << "endif\n";
     if (withAbort)
         ini << "if $x == 2\npost handling=abort\nendif\n";
     ini << "[ResourceGeometryIndices]\ntype=Buffer\nformat=R16_UINT\nfilename=" << directory << "visible.ib\n"

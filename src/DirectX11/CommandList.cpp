@@ -11,6 +11,7 @@
 #include "IniStoreIndex.h"
 #include "IniBufferRegion.h"
 #include "IniRingPool.h"
+#include "IniFifoPool.h"
 #include "IaBufferElementCount.h"
 #include "IniUnaryMath.h"
 // Include before util.h (or any header that includes util.h) to get pretty
@@ -8075,28 +8076,15 @@ size_t CustomResourcePool::GetElementIndex(float id, bool use_ring_index, bool i
 		//	 ResourcePoolFoo[33] -> ResourcePoolFoo_0 (pool_index 0, evicts UID 11)
 		//   ResourcePoolFoo[22] -> ResourcePoolFoo_1 (pool_index 1, existing assignment)
 		//   ResourcePoolFoo[44] -> ResourcePoolFoo_1 (pool_index 1, evicts UID 22)
-		uint32_t key = BitCastToUint(id);
-
-		if (index_map->find(key, pool_index))
-		{
-			// Return existing UID -> slot mapping
-
-			PostponeExpiration(index_table[pool_index], is_assignment);
-		}
+		const auto selected = migoto::SelectFifoPoolSlot(id, pool_size, last_replacement_index,
+			is_assignment || allocate_slot_on_missing, [&](uint32_t key, size_t &index) { return index_map->find(key, index); });
+		if (!selected)
+			return SIZE_MAX;
+		if (selected->claimed)
+			AssignSlot(selected->index, selected->key, is_assignment);
 		else
-		{
-			// Missing reads use the template without changing FIFO ownership.
-			if (!is_assignment && !allocate_slot_on_missing)
-				return SIZE_MAX;
-
-			// Allocate next FIFO slot
-			pool_index = (last_replacement_index + 1) % pool_size;
-			last_replacement_index = pool_index;
-
-			AssignSlot(pool_index, key, is_assignment);
-		}
-
-		return pool_index;
+			PostponeExpiration(index_table[selected->index], is_assignment);
+		return selected->index;
 	}
 	case PoolIndexType::SPATIAL:
 	{

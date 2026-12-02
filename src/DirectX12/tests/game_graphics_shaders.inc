@@ -623,7 +623,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		"float4 main(float4 pos:SV_Position,float3 rgb:COLOR):SV_Target{return float4(rgb,0.5);}";
 	writeLocalIndices(false);
 	const auto geometryHash = DX12ModHashShaderBytecode(colorDesc.PS.pShaderBytecode, colorDesc.PS.BytecodeLength);
-	const auto recordGeometry = [&](List &game, ID3D12PipelineState *source) {
+	const auto recordGeometry = [&](List &game, ID3D12PipelineState *source, bool autoCount) {
 		auto *list = game.list.Get();
 		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
 		begin(list, source);
@@ -645,7 +645,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 				Vm::SetGlobal(L"$x", x);
 				Vm::SetGlobal(L"$outer", 0);
 				Vm::SetGlobal(L"$fresh", 0);
-				list->DrawInstanced(3, 1, 0, 0);
+				list->DrawInstanced(3, autoCount ? 2 : 1, 0, autoCount ? 5 : 0);
 				const auto outer = vm.Evaluate(L"$outer"), fresh = vm.Evaluate(L"$fresh");
 				effects[x] = (outer == 1) | ((fresh == 1) << 1);
 				if ((outer != 0 && outer != 1) || (fresh != 0 && fresh != 1))
@@ -662,19 +662,21 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	constexpr UINT drawnRed = 0x800000ff, drawnBlue = 0x80ff0000, drawnGreen = 0x8000ff00;
 	const std::array<UINT,width> firstGeometry{drawnBlue,drawnRed,drawnBlue,drawnBlue|255,drawnBlue|255,drawnBlue|255,0,green,green};
 	const std::array<UINT,width> secondGeometry{drawnGreen,drawnGreen,drawnGreen,drawnGreen|255,drawnGreen|255,drawnGreen|255,0,green,green};
-	writeColors(0xff0000);
-	LoadPresentFixture(ini, migoto::tests::NestedGeometryIni(geometryHash, true), DX12ModLoadReason::UserReload);
-	List oldGeometry(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
-	const auto oldGeometryEffects = recordGeometry(oldGeometry, traditionalColors.Get());
-	Require(submit(oldGeometry) == firstGeometry && oldGeometryEffects == migoto::tests::nestedGeometryWithAbort,
-		"named geometry inherits the element PSO, local staged IA and phase, and returns nested abort to its caller");
-	writeColors(0xff00);
-	LoadPresentFixture(ini, migoto::tests::NestedGeometryIni(geometryHash, false), DX12ModLoadReason::UserReload);
-	Require(submit(oldGeometry) == firstGeometry, "replaying the old geometry keeps the old upload, program and admitted calls");
-	List newGeometry(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
-	const auto newGeometryEffects = recordGeometry(newGeometry, streamColors.Get());
-	Require(submit(newGeometry) == secondGeometry && newGeometryEffects == migoto::tests::nestedGeometryWithoutAbort,
-		"reloaded geometry without abort runs the named draws on a stream PSO and charges the quota once per shader");
+	for (bool autoCount : {false, true}) {
+		writeColors(0xff0000);
+		LoadPresentFixture(ini, migoto::tests::NestedGeometryIni(geometryHash, true, {}, autoCount), DX12ModLoadReason::UserReload);
+		List oldGeometry(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		const auto oldGeometryEffects = recordGeometry(oldGeometry, traditionalColors.Get(), autoCount);
+		Require(submit(oldGeometry) == firstGeometry && oldGeometryEffects == migoto::tests::nestedGeometryWithAbort,
+			"named geometry inherits the element PSO, local staged IA and phase, and returns nested abort to its caller");
+		writeColors(0xff00);
+		LoadPresentFixture(ini, migoto::tests::NestedGeometryIni(geometryHash, false, {}, autoCount), DX12ModLoadReason::UserReload);
+		Require(submit(oldGeometry) == firstGeometry, "replaying the old geometry keeps the old upload, program and admitted calls");
+		List newGeometry(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		const auto newGeometryEffects = recordGeometry(newGeometry, streamColors.Get(), autoCount);
+		Require(submit(newGeometry) == secondGeometry && newGeometryEffects == migoto::tests::nestedGeometryWithoutAbort,
+			"reloaded geometry without abort runs the named draws on a stream PSO and charges the quota once per shader");
+	}
 	writeColors(0xff0000);
 	LoadPresentFixture(ini, "[ShaderRegexGeometryOnly]\nshader_model=ps_5_0\npost run=CustomShaderGeometryOnly\n"
 		"[CustomShaderGeometryOnly]\nvs=vertex-colors.hlsl\nps=geometry-colors.hlsl\nrun=CommandListGeometryOnly\n"
@@ -685,6 +687,124 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	Require(submit(geometryOnly) == std::array<UINT,width>{green,drawnBlue,drawnBlue,drawnBlue,drawnBlue,drawnBlue,drawnBlue,black,green},
 		"a regex-only game shader tracks fixed slots in its grandchild without a getter or indexed draw");
 	std::filesystem::remove(dir / "geometry-colors.hlsl");
+	using namespace migoto::tests;
+	std::ofstream(dir / "auto-window-vs.hlsl") << geometryAutoVertexShader;
+	std::ofstream(dir / "auto-window-ps.hlsl") << geometryAutoPixelShader;
+	ComPtr<ID3DBlob> windowVs, windowPs;
+	Check(D3DCompile(geometryAutoVertexShader, sizeof(geometryAutoVertexShader)-1, nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &windowVs, nullptr));
+	Check(D3DCompile(geometryAutoPixelShader, sizeof(geometryAutoPixelShader)-1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &windowPs, nullptr));
+	const D3D12_INPUT_ELEMENT_DESC windowLayout[]{
+		{"VALUE",0,DXGI_FORMAT_R32_UINT,0,0,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+		{"TAG",0,DXGI_FORMAT_R32_UINT,1,0,D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,1}
+	};
+	auto windowDesc = desc;
+	windowDesc.InputLayout = {windowLayout, ARRAYSIZE(windowLayout)};
+	windowDesc.VS = {windowVs->GetBufferPointer(),windowVs->GetBufferSize()};
+	windowDesc.PS = {windowPs->GetBufferPointer(),windowPs->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> windowPipeline;
+	Check(wrapped->CreateGraphicsPipelineState(&windowDesc, IID_PPV_ARGS(&windowPipeline)));
+	const auto windowUpload = [&](const auto &words) {
+		auto buffer = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(words));
+		void *contents = nullptr;
+		Check(buffer->Map(0, nullptr, &contents));
+		std::memcpy(contents, words.data(), sizeof(words));
+		buffer->Unmap(0, nullptr);
+		return buffer;
+	};
+	const auto windowVertices = windowUpload(std::array<UINT,7>{199,11,11,11,22,22,22});
+	const auto windowInstances = windowUpload(std::array<UINT,7>{10,20,30,40,50,60,70});
+	const auto windowIndices = windowUpload(std::array<UINT16,8>{3,3,0,1,2,3,4,5});
+	const auto explicitVertices = windowUpload(std::array<UINT,6>{33,33,33,44,44,44});
+	const auto explicitIndices = windowUpload(std::array<UINT,3>{3,4,5});
+	const D3D12_VERTEX_BUFFER_VIEW instanceView{windowInstances->GetGPUVirtualAddress(),7*sizeof(UINT),sizeof(UINT)};
+	const D3D12_INDEX_BUFFER_VIEW indexedWindow{windowIndices->GetGPUVirtualAddress()+2*sizeof(UINT16),3*sizeof(UINT16),DXGI_FORMAT_R16_UINT};
+	const D3D12_INDEX_BUFFER_VIEW namedIndices{explicitIndices->GetGPUVirtualAddress(),3*sizeof(UINT),DXGI_FORMAT_R32_UINT};
+	const D3D12_VERTEX_BUFFER_VIEW namedVertices{explicitVertices->GetGPUVirtualAddress(),6*sizeof(UINT),sizeof(UINT)};
+	const auto autoWindowPixels = [&](bool nativeReference, bool zeroInstances) {
+		List game(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = game.list.Get();
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		begin(list, windowPipeline.Get());
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		list->IASetVertexBuffers(1, 1, &instanceView);
+		for (UINT x = 0; x < geometryAutoCases.size(); ++x) {
+			const auto row = geometryAutoCases[x];
+			const D3D12_VERTEX_BUFFER_VIEW window{windowVertices->GetGPUVirtualAddress()+sizeof(UINT),row.vertexBytes,sizeof(UINT)};
+			list->IASetIndexBuffer(&indexedWindow);
+			list->IASetVertexBuffers(0, 1, &window);
+			const D3D12_RECT clip{LONG(x),0,LONG(x+1),1};
+			const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
+			list->RSSetScissorRects(1, &clip);
+			list->RSSetViewports(1, &viewport);
+			const UINT instances = zeroInstances ? 0 : row.callerInstances;
+			if (nativeReference) {
+				if (x == 2)
+					list->IASetVertexBuffers(0, 1, &namedVertices);
+				if (x >= 5)
+					list->IASetIndexBuffer(x == 8 ? nullptr : &namedIndices);
+				if (!row.verticesOrIndices)
+					continue;
+				if (x < 4)
+					native->DrawInstanced(row.verticesOrIndices, 1, 0, 0);
+				else if (x == 4)
+					native->DrawIndexedInstanced(row.verticesOrIndices, 1, 0, 0, 0);
+				else
+					native->DrawIndexedInstanced(row.verticesOrIndices, instances, 0, 0, row.callerFirst);
+			} else {
+				Vm::SetGlobal(L"$x",x);
+				list->DrawInstanced(3, instances, 0, row.callerFirst);
+			}
+		}
+		finish(game);
+		return submit(game);
+	};
+	LoadPresentFixture(ini, GeometryAutoWindowIni(DX12ModHashShaderBytecode(windowDesc.PS.pShaderBytecode, windowDesc.PS.BytecodeLength)), DX12ModLoadReason::UserReload);
+	const auto nativeWindows = autoWindowPixels(true,false);
+	const auto zeroWindows = autoWindowPixels(true,true);
+	Require(!nativeWindows[0] && !nativeWindows[3] && !nativeWindows[8] &&
+		(nativeWindows[1] >> 24) == 11 && (nativeWindows[2] >> 24) == 44 &&
+		(nativeWindows[4] & 255) == 10 && (nativeWindows[5] & 255) == 60 && (nativeWindows[6] & 255) == 70 && (nativeWindows[7] & 255) == 20 &&
+		!zeroWindows[5] && !zeroWindows[6] && !zeroWindows[7] && zeroWindows[1] == nativeWindows[1] && zeroWindows[4] == nativeWindows[4],
+		"native controls distinguish IA windows, single-instance commands, first instance, instance count, and explicit null");
+	const auto candidateWindows = autoWindowPixels(false,false);
+	const auto candidateZero = autoWindowPixels(false,true);
+	Require(candidateWindows == nativeWindows && candidateZero == zeroWindows,
+		"automatic game geometry uses the effective view and inherits the instance range only for indexed-instanced auto");
+	std::ostringstream outerAuto;
+	outerAuto << "global $x=0\n[ShaderOverrideOuterAuto]\nhash=" << std::hex
+		<< DX12ModHashShaderBytecode(windowDesc.PS.pShaderBytecode, windowDesc.PS.BytecodeLength)
+		<< "\nhandling=skip\npre run=CommandListOuterAuto\n[CommandListOuterAuto]\nif $x == 0\n"
+		"vb0=ResourceOuterVertices\nrun=CustomShaderOuterVertices\nelse\nib=ResourceOuterIndices\nrun=CustomShaderOuterIndices\nendif\n"
+		"[CustomShaderOuterVertices]\nvs=auto-window-vs.hlsl\nps=auto-window-ps.hlsl\ncull=none\ndraw=auto\n"
+		"[CustomShaderOuterIndices]\nvs=auto-window-vs.hlsl\nps=auto-window-ps.hlsl\ncull=none\ndrawindexedinstanced=auto\n"
+		"[ResourceOuterVertices]\ntype=Buffer\nstride=4\nformat=R32_UINT\ndata=R32_UINT 33 33 33 44 44 44\n"
+		"[ResourceOuterIndices]\ntype=Buffer\nformat=R32_UINT\ndata=R32_UINT 3 4 5\n";
+	LoadPresentFixture(ini, outerAuto.str(), DX12ModLoadReason::UserReload);
+	List outerAutoList(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *outerList = outerAutoList.list.Get();
+	begin(outerList, windowPipeline.Get());
+	outerList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	const D3D12_VERTEX_BUFFER_VIEW gameWindows[]{{windowVertices->GetGPUVirtualAddress()+sizeof(UINT),6*sizeof(UINT),sizeof(UINT)}, instanceView};
+	outerList->IASetVertexBuffers(0, 2, gameWindows);
+	outerList->IASetIndexBuffer(&indexedWindow);
+	for (LONG x = 0; x < 3; ++x) {
+		const D3D12_RECT clip{x,0,x+1,1};
+		const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
+		outerList->RSSetScissorRects(1, &clip);
+		outerList->RSSetViewports(1, &viewport);
+		if (x == 2) {
+			auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(outerList));
+			native->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		} else {
+			Vm::SetGlobal(L"$x", x);
+			outerList->DrawInstanced(3, 2, 0, 5);
+		}
+	}
+	finish(outerAutoList);
+	Require(submit(outerAutoList) == std::array<UINT,width>{nativeWindows[2],nativeWindows[6],nativeWindows[4]},
+		"auto counts follow outer VB/IB overrides and the next native draw sees the original game views and PSO");
+	std::filesystem::remove(dir / "auto-window-vs.hlsl");
+	std::filesystem::remove(dir / "auto-window-ps.hlsl");
 	LoadPresentFixture(ini, "");
 	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
 		L"strip.hlsl", L"coverage.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",

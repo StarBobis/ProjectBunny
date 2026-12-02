@@ -24,4 +24,10 @@ constexpr unsigned BufferFormats(unsigned options, bool draw)
 {
 	return migoto::DefaultFrameAnalysisFormats(options, draw, FrameAnalysisOptions::FMT_2D_DDS) & BothFormats;
 }
+
+constexpr bool TextureDds(unsigned options)
+{
+	return (migoto::DefaultFrameAnalysisFormats(options, true, FrameAnalysisOptions::FMT_2D_DDS) &
+		Bits(FrameAnalysisOptions::FMT_2D_DDS)) != 0;
+}
 } // namespace DX12AnalysisOptions

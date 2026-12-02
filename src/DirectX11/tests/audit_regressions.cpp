@@ -10,10 +10,12 @@
 #include "tests/IniKeyCycleCases.h"
 #include "tests/IniKeyTransitionCases.h"
 #include "tests/IniKeyConditionCases.h"
+#include "tests/IniFifoTextureCases.h"
 #include "tests/IniKeyAbortCases.h"
 #include "tests/IniConstantsAbortCases.h"
 #include "tests/IniGraphicsAbortCases.h"
 #include "tests/IniNestedGeometryCases.h"
+#include "tests/GeometryAutoWindowCases.h"
 #include "tests/IniPresentPhaseCases.h"
 #include "tests/ShaderRegexPatternCases.h"
 #include "HLSLDecompiler/DecompileHLSL.h"
@@ -614,6 +616,25 @@ void test_graphics_abort()
     std::filesystem::remove_all(shaders);
 }
 
+ComPtr<ID3D11RenderTargetView> bind_graphics_audit_target(BatchDevice& device, ComPtr<ID3D11Texture2D>& target)
+{
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = desc.Height = desc.ArraySize = desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11RenderTargetView> view;
+    require_batch(SUCCEEDED(device.native->CreateTexture2D(&desc, nullptr, &target)) &&
+        SUCCEEDED(device.native->CreateRenderTargetView(target.Get(), nullptr, &view)), "graphics audit: create WARP render target");
+    device.context->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
+    const D3D11_VIEWPORT viewport{0, 0, 1, 1, 0, 1};
+    device.context->RSSetViewports(1, &viewport);
+    device.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    return view;
+}
+
+#include "graphics_auto_audit.inl"
+
 void test_nested_graphics_draws()
 {
     using namespace migoto::tests;
@@ -634,22 +655,11 @@ void test_nested_graphics_draws()
     const D3D11_QUERY_DESC query_desc{D3D11_QUERY_PIPELINE_STATISTICS, 0};
     ComPtr<ID3D11Query> query;
     require_batch(SUCCEEDED(device.native->CreateQuery(&query_desc, &query)), "nested geometry: create WARP statistics query");
-    D3D11_TEXTURE2D_DESC target_desc{};
-    target_desc.Width = target_desc.Height = target_desc.ArraySize = target_desc.MipLevels = 1;
-    target_desc.SampleDesc.Count = 1;
-    target_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    target_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
     ComPtr<ID3D11Texture2D> target;
-    ComPtr<ID3D11RenderTargetView> rtv;
-    require_batch(SUCCEEDED(device.native->CreateTexture2D(&target_desc, nullptr, &target)) &&
-        SUCCEEDED(device.native->CreateRenderTargetView(target.Get(), nullptr, &rtv)), "nested geometry: bind WARP render target");
-    device.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
-    const D3D11_VIEWPORT viewport{0, 0, 1, 1, 0, 1};
-    device.context->RSSetViewports(1, &viewport);
-    device.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    bind_graphics_audit_target(device, target);
     constexpr uint64_t psHash = 0x374470c100000003ULL;
-    for (bool withAbort : {true, false}) {
-        config.load(NestedGeometryIni(psHash, withAbort, dir.filename().string() + "/").c_str(), 0, true);
+    const auto checkGraph = [&](bool withAbort, bool autoCount) {
+        config.load(NestedGeometryIni(psHash, withAbort, dir.filename().string() + "/", autoCount).c_str(), 0, true);
         device.wrapper->InitIniParams();
         auto& pixel = G->mShaderOverrideMap.at(psHash);
         const auto& expectedEffects = withAbort ? nestedGeometryWithAbort : nestedGeometryWithoutAbort;
@@ -658,6 +668,8 @@ void test_nested_graphics_draws()
             command_list_globals.at(L"$outer").fval = 0;
             command_list_globals.at(L"$fresh").fval = 0;
             DrawCallInfo call;
+            call.InstanceCount = 2;
+            call.FirstInstance = 5;
             const unsigned drawsBefore = Profiling::injected_draw_calls;
             device.context->Begin(query.Get());
             RunCommandList(device.device, device.wrapper.get(), &pixel.command_list, &call, false);
@@ -673,14 +685,21 @@ void test_nested_graphics_draws()
             require_batch(result == S_OK, "nested geometry: native WARP reported completed draw statistics");
             const float outer = command_list_globals.at(L"$outer").fval;
             const float fresh = command_list_globals.at(L"$fresh").fval;
-            const unsigned expectedVertices = x == 6 ? 0 : (withAbort && x == 1 ? 3 : 6);
+            unsigned expectedVertices = 6;
+            if (x == 6) expectedVertices = 0;
+            else if (withAbort && x == 1) expectedVertices = 3;
+            else if (autoCount && (x == 4 || x == 5)) expectedVertices = 9;
             if (stats.IAVertices != expectedVertices || outer != (expectedEffects[x] & 1) || fresh != (expectedEffects[x] >> 1))
-                std::fprintf(stderr, "nested geometry: abort=%d x=%u draws=%u vertices=%llu effects=%.0f/%.0f\n",
-                    withAbort, x, Profiling::injected_draw_calls - drawsBefore, stats.IAVertices, outer, fresh);
+                std::fprintf(stderr, "nested geometry: abort=%d auto=%d x=%u draws=%u vertices=%llu effects=%.0f/%.0f\n",
+                    withAbort, autoCount, x, Profiling::injected_draw_calls - drawsBefore, stats.IAVertices, outer, fresh);
             require_batch(call.skip && outer == (expectedEffects[x] & 1) && fresh == (expectedEffects[x] >> 1),
                 "nested geometry: skip, child abort and independent post root");
             require_batch(stats.IAVertices == expectedVertices, "nested geometry: draws in named grandchild reach the GPU");
         }
+    };
+    for (bool autoCount : {false, true}) {
+        checkGraph(true, autoCount);
+        checkGraph(false, autoCount);
     }
     config.load("", 0, true);
     std::filesystem::remove_all(dir);
@@ -737,6 +756,7 @@ void test_constants_abort()
         "shader settings use declaration values before Constants commands change the global");
 }
 #include "key_cycle_audit.inl"
+#include "texture_fifo_audit.inl"
 #include "preset_trigger_state_audit.inl"
 
 void test_key_present_texture_pool()
@@ -3520,7 +3540,9 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"Constants-abort", test_constants_abort},
     {"Graphics-abort", test_graphics_abort},
     {"Nested-graphics-draws", test_nested_graphics_draws},
+    {"Auto-geometry-windows", test_auto_geometry_windows},
     {"Key-Present-pool", test_key_present_texture_pool},
+    {"FIFO-texture", test_fifo_texture_pool},
     {"Present-phases", test_present_phases},
     {"F-195", test_f195},
     {"F-195-EXCLUDE", test_f195_exclude_lost_window},

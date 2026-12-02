@@ -183,26 +183,37 @@ public:
 		}
 	}
 
+	// DX12 buffer views already exclude the byte offset encoded in BufferLocation.
+	static UINT VertexCount(const D3D12_VERTEX_BUFFER_VIEW *view)
+	{
+		return view && view->BufferLocation ? migoto::BufferElementCount(view->SizeInBytes, 0, view->StrideInBytes) : 0;
+	}
+
+	static UINT IndexCount(const D3D12_INDEX_BUFFER_VIEW *view)
+	{
+		return view && view->BufferLocation ? migoto::IndexCount(view->SizeInBytes, 0, view->Format) : 0;
+	}
+
 	UINT AutomaticDrawCount(bool indexed, const DX12ModIaReplacement &replacement,
 		const DX12ActiveIaState &activeIa) const
 	{
-		// A DX12 view's size already excludes its GPU address offset.
 		if (indexed) {
 			const D3D12_INDEX_BUFFER_VIEW *view = activeIa.hasIndexBuffer ? &activeIa.indexBuffer : nullptr;
 			if (replacement.hasIndexBuffer && callbacks->setIndexBuffer)
 				view = &replacement.indexBuffer;
-			return view && view->BufferLocation ? migoto::IndexCount(view->SizeInBytes, 0, view->Format) : 0;
+			return IndexCount(view);
 		}
 		const D3D12_VERTEX_BUFFER_VIEW *view = activeIa.hasVertexBuffer[0] ? &activeIa.vertexBuffers[0] : nullptr;
 		if (replacement.vertexBufferStartSlot == 0 && !replacement.vertexBuffers.empty() &&
 			callbacks->setVertexBuffers && DX12IaBufferViewUtils::IsVertexBufferBound(replacement.vertexBuffers.front()))
 			view = &replacement.vertexBuffers.front();
-		return view && view->BufferLocation ? migoto::BufferElementCount(view->SizeInBytes, 0, view->StrideInBytes) : 0;
+		return VertexCount(view);
 	}
 
 	bool ExecuteGameDraw(const DX12ModIaReplacement::GameShaderDraw &draw, DX12SimulateContext &state, UINT64 observedSlots) const
 	{
 		const auto &ia = state.ia;
+		UINT count = draw.count;
 		if (draw.indexed) {
 			if (!callbacks->drawIndexedInstanced)
 				return false;
@@ -211,11 +222,26 @@ public:
 			if (!draw.indexResource && !ia.hasIndexBuffer)
 				return false;
 			const auto &ib = draw.indexResource ? draw.indexView : ia.indexBuffer;
-			const UINT available = migoto::IndexCount(ib.SizeInBytes, 0, ib.Format);
-			if (!ib.BufferLocation || draw.start > available || draw.count > available - draw.start)
+			const UINT available = IndexCount(&ib);
+			if (draw.autoCount) {
+				if (!(observedSlots & DX12ActiveIaState::IndexPropertyBit))
+					return false;
+				count = available;
+			}
+			if (!count || draw.start > available || count > available - draw.start)
 				return false;
 		} else if (!callbacks->drawInstanced) {
 			return false;
+		} else if (draw.autoCount) {
+			if (!(observedSlots & 1))
+				return false;
+			const auto *view = ia.hasVertexBuffer[0] ? &ia.vertexBuffers[0] : nullptr;
+			const auto local = std::ranges::find(draw.vertexBuffers, 0u, &DX12ModIaReplacement::GameVertexBinding::slot);
+			if (local != draw.vertexBuffers.end())
+				view = &local->view;
+			count = VertexCount(view);
+			if (!count)
+				return false;
 		}
 		// Validate the entire set before touching a slot, including slots currently known empty.
 		for (const auto &binding : draw.vertexBuffers)
@@ -231,11 +257,11 @@ public:
 				DX12RetainRecordedPipelineObject(commandList, &state, draw.indexResource.Get());
 				callbacks->setIndexBuffer(commandList, &draw.indexView);
 			}
-			callbacks->drawIndexedInstanced(commandList, draw.count, draw.instanceCount, draw.start, draw.baseVertex, draw.firstInstance);
+			callbacks->drawIndexedInstanced(commandList, count, draw.instanceCount, draw.start, draw.baseVertex, draw.firstInstance);
 			if (draw.indexResource)
 				callbacks->setIndexBuffer(commandList, ia.hasIndexBuffer ? &ia.indexBuffer : nullptr);
 		} else {
-			callbacks->drawInstanced(commandList, draw.count, draw.instanceCount, draw.start, draw.firstInstance);
+			callbacks->drawInstanced(commandList, count, draw.instanceCount, draw.start, draw.firstInstance);
 		}
 		// Native callbacks leave the tracked effective views intact, including an outer override.
 		for (const auto &binding : draw.vertexBuffers)

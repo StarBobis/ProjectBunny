@@ -1182,8 +1182,8 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	if (elements) {
 		for (const auto &[name, element] : *elements) {
 			const auto &body = element.gameDrawBody;
-			if (body && (body->bindsIa || element.hasTopology || body->drawsIndexed))
-				gameElementsNeedingIa.emplace(Bunny::IniDocumentText::ToLower(name), body->bindsIa);
+			if (body && (body->needsObservedIa || element.hasTopology || body->drawsIndexed))
+				gameElementsNeedingIa.emplace(Bunny::IniDocumentText::ToLower(name), body->needsObservedIa);
 		}
 	}
 	const auto scanPending = [&](bool fromShaderOverride) {
@@ -1675,6 +1675,11 @@ static std::shared_ptr<const Bunny::GameShaderDrawBody> BuildGameDrawBody(
 			continue;
 		for (const auto *phase : {&section->pre, &section->post}) {
 			for (const auto &action : *phase) {
+				if (Bunny::IsAutomaticDraw(action.kind)) {
+					body.needsObservedIa = true;
+					hasDrawOrAbort = true;
+					continue;
+				}
 				switch (action.kind) {
 				case Kind::Run: {
 					if (!IsGameGeometryList(action.commandList))
@@ -1695,7 +1700,7 @@ static std::shared_ptr<const Bunny::GameShaderDrawBody> BuildGameDrawBody(
 				case Kind::SetIndexBuffer:
 					if (!DX12IsNamedGraphicsBinding(action))
 						return {};
-					body.bindsIa = true;
+					body.needsObservedIa = true;
 					break;
 				case Kind::DrawIndexed:
 					body.drawsIndexed = true;
@@ -1783,7 +1788,7 @@ bool DX12ModRuntimeLoad(
 	Bunny::ShaderRegexMap shaderRegexes;
 	Bunny::TextureOverrideMap textureOverrides;
 	Bunny::ResourceMap resources;
-	Bunny::TextureRingPoolMap texturePools;
+	Bunny::FileTexturePoolMap texturePools;
 	Bunny::CommandListMap commandLists;
 	std::vector<Bunny::MigotoKeyBindingUtils::Binding> keyBindings;
 	std::unordered_map<std::wstring, bool> commandListRuntimeEffect;
@@ -2233,7 +2238,7 @@ bool DX12ModRuntimeLoad(
 		(gShaderFixIndex.HasCandidates() || !gShaderOverrides.empty())), std::memory_order_release);
 	gTextureOverrides.swap(textureOverrides);
 	gModResources.swap(resources);
-	gTextureRingPools.swap(texturePools);
+	gFileTexturePools.swap(texturePools);
 	gCommandLists.swap(commandLists);
 	gHasCommandLists.store(!gCommandLists.empty(), std::memory_order_release);
 	gKeyFrame = {};

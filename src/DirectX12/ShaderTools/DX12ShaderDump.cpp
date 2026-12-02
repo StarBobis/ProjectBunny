@@ -224,7 +224,7 @@ static bool WriteResourceDescription(FILE *file, const D3D12_RESOURCE_DESC &desc
 	return fprintf(file, " alignment=%llu layout=%u flags=0x%x\n", desc.Alignment, UINT(desc.Layout), UINT(desc.Flags)) > 0;
 }
 
-bool DX12FrameAnalysis::WriteBufferDescription(const std::wstring &path, const D3D12_RESOURCE_DESC &desc, UINT64 captureId)
+bool DX12FrameAnalysis::WriteBoundDescription(const std::wstring &path, const D3D12_RESOURCE_DESC &desc, UINT64 captureId)
 {
 	bool exists = false;
 	return PublishNewDumpFile(path, L"wx", [&](FILE *file) {

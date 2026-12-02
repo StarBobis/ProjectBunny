@@ -140,7 +140,9 @@ drawindexedinstancedindirect = ResourceDrawArgs, 16
 
 参数可来自 `filename`、内联 `data` 或指向它们的 `ref` 别名。当前实现会跳过空别名、无效的参数窗口、越界索引范围、已作为 GPU 输出的缓冲和 `compute_scope=recording` 资源。F10 重载后，新绘制使用新配置，先前已提交的绘制继续使用提交时的参数。
 
-三种 `auto` 写法适用于普通替换命令列表。数量按实际绑定的视图计算，游戏绑定和 Mod 替换绑定都可用。未绑定、步长为零、索引格式不支持或数据不足一个元素时，跳过该次绘制。旧版 DX12 的 `drawindexed = auto` 会继承调用者的实例范围，依赖这一行为的 Mod 请改用 `drawindexedinstanced = auto`。
+三种 `auto` 写法都可用于普通替换命令列表，以及由游戏图形覆盖调用的 VS/PS CustomShader 和它的命名子表。数量按绘制时的有效视图计算，游戏绑定、外层替换和 CustomShader 的局部绑定都可用。视图从缓冲中间开始时，只计算该视图覆盖的完整元素。显式解绑、步长为零、索引格式不支持或数据不足一个元素时，会跳过该次绘制。
+
+`draw = auto` 和 `drawindexed = auto` 各画一个实例，首实例为 0。`drawindexedinstanced = auto` 沿用游戏调用的实例数和首实例，实例数为 0 时跳过。旧版 DX12 的 `drawindexed = auto` 会继承调用者的实例范围，依赖这一行为的 Mod 请改用 `drawindexedinstanced = auto`。
 
 完整图形文件结构见[常用写法](./recipes)。
 
@@ -217,7 +219,7 @@ format = R16_UINT
 filename = layer-indices.buf
 ```
 
-子表可用 `draw`、`drawindexed`、条件、`local` 变量声明和 `preset`，也可调用其他普通命名列表。无前缀的 `run` 在 CustomShader 的 pre 和 post 分别执行子表对应的阶段。写成 `pre run` 或 `post run` 时，子表的两个阶段都会在指定位置依次执行。子表对 `ib` 或 `vb0` 至 `vb31` 的修改会用于同一次 CustomShader 调用的后续绘制。
+子表可用 `draw`、`drawindexed`、上述三种自动计数写法、条件、`local` 变量声明和 `preset`，也可调用其他普通命名列表。无前缀的 `run` 在 CustomShader 的 pre 和 post 分别执行子表对应的阶段。写成 `pre run` 或 `post run` 时，子表的两个阶段都会在指定位置依次执行。子表对 `ib` 或 `vb0` 至 `vb31` 的修改会用于同一次 CustomShader 调用的后续绘制。
 
 若子表执行 `handling = abort`，之前记录的绘制保留，中止会返回到发起调用的图形覆盖。`max_executions_per_frame` 按 CustomShader 调用次数计数。
 

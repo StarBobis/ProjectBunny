@@ -933,12 +933,13 @@ public:
 	}
 
 	// The caller supplies trimmed, lowercase INI text, as in DX11 ParseBoolValue.
-	static std::optional<bool> ReadStaticIniBoolean(const std::wstring &text, std::wstring_view iniNamespace = {})
+	static std::optional<bool> ReadStaticIniBoolean(const std::wstring &text, std::wstring_view iniNamespace = {},
+		std::optional<unsigned> huntingMode = {}, GlobalVariables *declarations = nullptr)
 	{
 		bool value;
 		if (migoto::ReadIniBooleanAlias(text, value))
 			return value;
-		if (auto expression = ReadStaticIniExpression(text, iniNamespace))
+		if (auto expression = ReadStaticIniExpression(text, iniNamespace, huntingMode, declarations))
 			return migoto::IniBooleanValue(*expression);
 		return {};
 	}

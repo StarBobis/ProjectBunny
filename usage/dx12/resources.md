@@ -177,9 +177,9 @@ ResourceSelected = ref PoolPaint[$i]
 ps-t3 = ResourceSelected
 ```
 
-索引每次执行时求值，先向零截断，再按池大小循环。两槽池中的 `-1.9` 和 `3` 都选中槽 1。省略 `pool_size` 时默认一个槽，省略 `pool_index_type` 时默认 Ring。可在后续命令列表读取已写入的槽。之后重新绑定源名称时，槽仍保留赋值当时的视图。
+Ring 索引每次执行时求值，先向零截断，再按池大小循环。两槽池中的 `-1.9` 和 `3` 都选中槽 1。省略 `pool_size` 时默认一个槽，省略 `pool_index_type` 时默认 Ring。可在后续命令列表读取已写入的槽。之后重新绑定源名称时，槽仍保留赋值当时的视图。
 
-`PoolPaint[1] = null` 会清空该槽，直到再次赋值。即使写成 `null unless_null`，显式清空也会执行。`ResourceSelected = ref PoolPaint[1] unless_null` 只会在源槽有纹理时替换目标。`ref` 和 `unless_null` 可以放在资源名或池元素前后。非有限索引用在目的端时保留已有内容，用在源端时按空源处理。
+`PoolPaint[1] = null` 会清空该槽，直到再次赋值。即使写成 `null unless_null`，显式清空也会执行。`ResourceSelected = ref PoolPaint[1] unless_null` 只会在源槽有纹理时替换目标。`ref` 和 `unless_null` 可以放在资源名或池元素前后。Ring 的非有限索引用在目的端时保留已有内容，用在源端时按空源处理。
 
 F10 重新加载池声明，后续录制从新的模板开始读取。已经录制的命令仍持有当时绑定的纹理。当前命令支持文件纹理和空纹理模板的 `ref` 赋值，着色器通过示例中的普通命名资源绑定。纹理槽需使用缺省的无限保留时间和无限复制次数；显式设定 `pool_expiration_timeout_frames = -1` 或 `max_copies_per_frame = 0` 也可使用。
 
@@ -203,6 +203,28 @@ post run = CustomShaderShow
 ```
 
 `CustomShaderShow` 的像素着色器可通过 `ps-t3 = ResourceSelected` 读取选中的纹理。后续阶段重新绑定或清空池槽时，已经保存到 `ResourceSelected` 的视图仍然有效。
+
+### 按 UID 轮换的 FIFO 池
+
+`pool_index_type = fifo` 适合按对象标识保存最近分配的纹理。写入新 UID 时依次占用下一槽。池满时淘汰最早获得槽的 UID。再次读取或更新已有 UID 都会沿用它的槽。UID 取索引表达式的 32 位浮点位型，因此 `0` 与 `-0` 各占一个键，`inf` 和 NaN 位型也可用作键。
+
+```ini
+[PoolObjectPaint]
+pool_index_type = fifo
+pool_size = 2
+filename = default.dds
+
+[CommandListObjectPaint]
+PoolObjectPaint[11] = ref ResourceRed
+PoolObjectPaint[22] = ref ResourceGreen
+ResourceSaved = ref PoolObjectPaint[11]
+PoolObjectPaint[33] = null
+ResourceSelected = ref PoolObjectPaint[11]
+```
+
+示例中 `ResourceSaved` 保留红色。写入 UID 33 后，UID 11 已淘汰，`ResourceSelected` 读到 `default.dds`。缺失 UID 的普通读取使用池模板，保留现有映射。若设置 `pool_allocate_slot_on_missing = 1`，读取缺失 UID 也会占用下一槽，并读到该物理槽当前的纹理或空值。
+
+显式向新 UID 写入 `null` 会分配并清空槽。使用 `unless_null` 读取空的命名源时会跳过整次赋值，保留下一次分配的位置。F10 会清除 UID 映射，已经录制的绘制和计算命令仍持有各自选定的纹理。
 
 ## 保存纹理副本
 

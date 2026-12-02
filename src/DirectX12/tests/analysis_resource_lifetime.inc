@@ -43,6 +43,57 @@ static void TestBoundBufferDescriptionLifetime(ID3D12Device *wrapped)
 		"the next draw can describe the surviving allocation");
 }
 
+static void TestBoundTextureDescriptionLifetime(ID3D12Device *wrapped)
+{
+	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
+	ComPtr<ID3D12DescriptorHeap> views;
+	Check(wrapped->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&views)));
+	const auto slot = views->GetCPUDescriptorHandleForHeapStart();
+	const auto texture = [&](UINT width) {
+		D3D12_RESOURCE_DESC desc{};
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		desc.Width = width;
+		desc.Height = 8;
+		desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+		desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+		heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+		ComPtr<ID3D12Resource> result;
+		Check(wrapped->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+			nullptr, IID_PPV_ARGS(&result)));
+		return result;
+	};
+	const auto bind = [&](ID3D12Resource *resource) {
+		wrapped->CreateShaderResourceView(resource, nullptr, slot);
+		DX12FrameResourceBinding binding;
+		Require(DX12FindDescriptorSummaryByCpuHandle(slot.ptr, &binding.descriptor) && binding.descriptor.viewResourceGeneration,
+			"capture the generation of the actual texture SRV");
+		binding.resourceIdentityLimit = binding.descriptor.viewResourceGeneration;
+		return binding;
+	};
+	auto oldTexture = texture(16);
+	auto oldBinding = bind(oldTexture.Get());
+	const auto selection = DX12AnalysisOptions::Snapshot();
+	DX12ResourceDumpIndexWriter current(L".", 0, selection);
+	{
+		DX12ResourceDumpIndexWriter inFlight(L".", 0, selection);
+		auto *pinned = inFlight.PinTexture(oldBinding, nullptr);
+		Require(pinned && pinned->GetDesc().Width == 16, "the capture owns the original texture");
+		auto replacement = texture(32);
+		auto newBinding = bind(replacement.Get());
+		oldTexture.Reset();
+		Require(inFlight.PinTexture(oldBinding, nullptr) == pinned && pinned->GetDesc().Width == 16,
+			"rewriting the slot and releasing the game resource preserve the selected texture");
+		const UINT64 currentLimit = newBinding.resourceIdentityLimit;
+		newBinding.resourceIdentityLimit = oldBinding.resourceIdentityLimit;
+		Require(!current.PinTexture(newBinding, nullptr), "the replacement cannot describe an older event");
+		newBinding.resourceIdentityLimit = currentLimit;
+		auto *next = current.PinTexture(newBinding, nullptr);
+		Require(next && next->GetDesc().Width == 32, "a later event acquires the replacement");
+	}
+	Require(!current.PinTexture(oldBinding, nullptr), "expired texture generation is skipped before any GPU staging");
+}
+
 void TestAnalysisResourceLifetime(ID3D12Device *device)
 {
 	ComPtr<ID3D12Device> wrapped = device;
@@ -50,6 +101,7 @@ void TestAnalysisResourceLifetime(ID3D12Device *device)
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &deviceInterface), "wrap the lifetime fixture device");
 	wrapped.Attach(static_cast<ID3D12Device *>(deviceInterface));
 	TestBoundBufferDescriptionLifetime(wrapped.Get());
+	TestBoundTextureDescriptionLifetime(wrapped.Get());
 	D3D12_RESOURCE_DESC desc{};
 	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 	desc.Width = desc.Height = 2;

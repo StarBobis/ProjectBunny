@@ -3,6 +3,7 @@
 // Resource dump safety checks and core dump state.
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
+#include "../../Core/CommandState/DX12AnalysisBufferFormats.h"
 #include <d3d11.h>
 
 class DX12ResourceDumpSafetyUtils
@@ -153,6 +154,16 @@ static const char *BindingKindName(const DX12FrameResourceBinding &binding)
 	if (binding.rootDescriptor)
 		return DX12ResourceDumpCore::RootDescriptorKindName(binding.rangeType);
 	return DescriptorRangeKindName(binding.rangeType);
+}
+
+static unsigned BindingOption(std::string_view kind)
+{
+	using namespace DX12AnalysisOptions;
+	if (kind == DescriptorKind::CBV) return Cb;
+	if (kind == DescriptorKind::SRV) return Srv;
+	if (kind == DescriptorKind::UAV || kind == DescriptorKind::RTV) return Rt;
+	if (kind == DescriptorKind::DSV) return Depth;
+	return 0;
 }
 
 static DX12FrameResourceBinding ResourceBindingFromOutputBinding(

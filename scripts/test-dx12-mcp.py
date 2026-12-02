@@ -470,6 +470,70 @@ def check_bound_buffer_descriptions(client, pid, shader, capture, manifest):
             require(result["copied"] == 0 and result["directMap"] == 0, result)
 
 
+def check_bound_texture_descriptions(client, pid, work, graphics_shader, capture, manifest):
+    roles = "dump_tex dump_rt dump_depth"
+    markers = [work / name for name in ("captured-graphics-texture", "capture-copied-texture", "analysis-texture-uav")]
+    for marker in markers:
+        marker.touch()
+    expected = {
+        ("compute_cbv_srv_uav", "SRV", 1): (16, 8, 3, 28, 0),
+        ("compute_cbv_srv_uav", "SRV", 7): (1, 1, 1, 41, 0),
+        ("graphics_cbv_srv_uav", "SRV", 3): (16, 8, 3, 28, 0),
+        ("compute_cbv_srv_uav", "UAV", 1): (5, 3, 1, 42, 4),
+        ("output", "DSV", 0): (64, 64, 2, 40, 2),
+        ("output", "RTV", 0): (64, 64, 1, 28, 1),
+    }
+    for name, options, rules, mips in (
+        ("both", roles + " dds desc", "", 1), ("only", roles + " desc", "", 0), ("top", roles + " dds desc", "", 0),
+        ("draw", "dds", graphics_shader + "analyse_options=dump_tex dump_depth desc\n", 0),
+        ("mixed", "dump_depth desc dds", "", 0), ("no desc", roles + " dds", "", 1),
+    ):
+        if name == "only":
+            (work / "capture-mip-subview").touch()
+        mixed = work / "analysis-mixed-depth"
+        if name == "mixed":
+            mixed.touch()
+        if name == "no desc":
+            # Leave mixed subresource tracking through the workload's real
+            # all-subresource DEPTH_WRITE -> DEPTH_READ transition.
+            (work / "analysis-read-only-depth").touch()
+        pixels = name in ("both", "top", "no desc")
+        capture(rules, dump_mips=mips, global_options=options, verify_mips=pixels)
+        mixed.unlink(missing_ok=True)
+        root = Path(client.tool("capture_status", pid=pid)["path"])
+        rows = list(manifest.read_manifest(root))
+        selected = {key for key in expected if
+                    (name != "draw" or key[0] == "graphics_cbv_srv_uav" or key[1] == "DSV") and
+                    (name != "mixed" or key[1] == "DSV")}
+        seen = {}
+        for row in rows:
+            if row.get("func") != "BindResource" or row["dim"] != "TEXTURE2D":
+                continue
+            key = row["bind"], row["kind"], row["reg"]
+            require(key in selected, (name, row))
+            desc, data = row.get("description"), row["file"]
+            require(bool(desc) == (name != "no desc") and bool(data) == pixels, (name, row))
+            seen[key] = desc
+            if desc:
+                fields = dict(field.split("=", 1) for field in manifest.artifact_file(root, desc).read_text().split())
+                dimensions = tuple(int(fields[field]) for field in ("width", "height", "mips", "format_id"))
+                require(fields["type"] == "Texture2D" and fields["array"] == "1" and fields["msaa"] == "1"
+                        and dimensions + (int(fields["flags"], 16),) == expected[key], (key, fields))
+            if row["kind"] == "UAV" and data:
+                dds = manifest.artifact_file(root, data).read_bytes()
+                header = 148 if dds[84:88] == b"DX10" else 128
+                require(dds[header:] == struct.pack("<15I", *([0x12345678] * 15)), (row, dds[header:]))
+        require(set(seen) == selected, (name, seen))
+        if name in ("both", "top", "only"):
+            require(seen["compute_cbv_srv_uav", "SRV", 1] == seen["graphics_cbv_srv_uav", "SRV", 3], seen)
+        if name in ("only", "draw"):
+            queued = next(row for row in rows if row.get("func") == "ResourceDumpTasksQueued")
+            result = next(row for row in rows if row.get("func") == "ResourceCopyResult")
+            require(not queued["tasks"] and not result["copied"] and not result["directMap"], (queued, result))
+    for marker in [*markers, work / "capture-mip-subview", work / "analysis-read-only-depth"]:
+        marker.unlink()
+
+
 def check_gpu_dump_command_order(client, pid, shader, capture, read_manifest):
     rules = (shader + "if frame_analysis\nclear=ResourceMoment 0x3f800000\n"
              "dump=desc buf ResourceMoment\nendif\n"
@@ -607,8 +671,9 @@ def run_analysis_options(client, target, work):
                     "IB": struct.pack("<3H", 0, 1, 2)}
         bindings = [row for row in rows if row.get("func") in ("BindResource", "BindIA") and row.get("file")]
         emitted = [row for row in rows if row.get("func") == "FileDump"]
-        outputs = {(row["file"], row["text"]) for row in emitted if row.get("note") != "buffer_description"}
-        descriptions = {row["file"] for row in emitted if row.get("note") == "buffer_description"}
+        description_notes = {"buffer_description", "texture_description"}
+        outputs = {(row["file"], row["text"]) for row in emitted if row.get("note") not in description_notes}
+        descriptions = {row["file"] for row in emitted if row.get("note") in description_notes}
         require(outputs == {(row["file"], row["text"]) for row in bindings}, outputs)
         require(descriptions == {row["description"] for row in rows if row.get("description")}, descriptions)
         artifacts = descriptions | {value for pair in outputs for value in pair if value}
@@ -658,6 +723,9 @@ def run_analysis_options(client, target, work):
             for count, row in sorted(index_rows.items()):
                 print(f"IB start={row['start_index']} count={count} file={row['file']} text={row['text']}")
         for row in (row for row in rows if row.get("func") == "BindResource" and row.get("kind") == "DSV"):
+            if row.get("note") == "gpu_copy_not_requested":
+                require(row.get("description") and not row["file"], row)
+                continue
             if (work / "analysis-mixed-depth").exists():
                 require(not row["file"] and not row["state_known"] and row["note"] == "unknown_depth_resource_state", row)
                 continue
@@ -695,6 +763,7 @@ def run_analysis_options(client, target, work):
     graphics_shader = f"\n[ShaderOverrideAnalysisGraphics]\nhash={ps:016x}\n"
     check_named_texture_dumps(client, pid, work, shader, graphics_shader, capture, manifest.read_manifest)
     check_bound_buffer_descriptions(client, pid, shader, capture, manifest)
+    check_bound_texture_descriptions(client, pid, work, graphics_shader, capture, manifest)
     check_gpu_dump_command_order(client, pid, shader, capture, manifest.read_manifest)
     check_written_buffer_dumps(client, pid, work, shader, capture, manifest.read_manifest)
     ia_properties = ("vb0->stride == 16 && ib->stride == 2 && ib->format == DXGI_FORMAT_R16_UINT"

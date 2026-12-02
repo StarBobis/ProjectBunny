@@ -2382,10 +2382,16 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 			indexBuffer = DX12CaptureGameIndexBuffer(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action.resource);
 		} else if (action.kind == Kind::SetVertexBuffer) {
 			SetGameVertexBuffer(action, invalidVertexSlots);
-		} else if (action.kind == Kind::Draw || action.kind == Kind::DrawIndexed) {
+		} else if (action.kind == Kind::Draw || action.kind == Kind::DrawIndexed || Bunny::IsAutomaticDraw(action.kind)) {
 			DX12ModIaReplacement::GameShaderDraw draw;
-			observedDynamicCommandState |= !action.drawExpressions.empty();
-			if (!ResolveDx12Draw(vm, action, draw) || !draw.count || (draw.explicitInstances && !draw.instanceCount) || invalidVertexSlots)
+			observedDynamicCommandState |= !action.drawExpressions.empty() || Bunny::IsAutomaticDraw(action.kind);
+			if (invalidVertexSlots || !ResolveDx12Draw(vm, action, draw) || (!draw.autoCount && !draw.count))
+				return;
+			if (!draw.explicitInstances) {
+				draw.instanceCount = draw.autoCount ? vm.call.InstanceCount : 1;
+				draw.firstInstance = draw.autoCount ? vm.call.FirstInstance : 0;
+			}
+			if (!draw.instanceCount)
 				return;
 			draw.vertexBuffers = mGameVertexBuffers;
 			if (draw.indexed && indexBuffer) {
@@ -2394,8 +2400,6 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 				draw.indexResource = indexBuffer->resource;
 				draw.indexView = {draw.indexResource->GetGPUVirtualAddress(), static_cast<UINT>(indexBuffer->byteWidth), indexBuffer->format};
 			}
-			if (!draw.explicitInstances)
-				draw.instanceCount = 1;
 			draw.explicitInstances = true;
 			draw.callerPipeline = pipeline;
 			draw.blendFactor = spec.blendFactor;
