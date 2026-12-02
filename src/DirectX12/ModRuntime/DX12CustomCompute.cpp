@@ -1162,6 +1162,19 @@ static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *
 	return upload;
 }
 
+DX12ComputeBufferSnapshot DX12CaptureGameIndexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, UINT64 generation, const std::wstring &resource)
+{
+	if (!_wcsicmp(resource.c_str(), L"null"))
+		return {};
+	std::lock_guard bindings(gDX12ComputeBindingMutex);
+	auto buffer = ResolveNamedReadOnlyUploadLocked(device, list, session, generation, resource);
+	const UINT indexBytes = buffer.format == DXGI_FORMAT_R16_UINT ? 2 : buffer.format == DXGI_FORMAT_R32_UINT ? 4 : 0;
+	if (!indexBytes || buffer.byteWidth > UINT_MAX || buffer.byteWidth % indexBytes)
+		return {};
+	return buffer;
+}
+
 static const char *TextureDumpSkipReason(const DX12TextureView &view)
 {
 	const auto desc = view.resource->GetDesc();

@@ -200,8 +200,17 @@ public:
 		return view && view->BufferLocation ? migoto::BufferElementCount(view->SizeInBytes, 0, view->StrideInBytes) : 0;
 	}
 
-	void ExecuteGameShaders(DX12ModIaReplacement &replacement, const DX12ActiveIaState &ia) const
+	void ExecuteGameShaders(DX12ModIaReplacement &replacement) const
 	{
+		auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList);
+		if (!state) {
+			replacement.gameShaders.clear();
+			return;
+		}
+		const auto &ia = state->ia;
+		const auto epoch = DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed);
+		const bool canRestoreIndex = (epoch & 1) && ia.propertyEpoch == epoch &&
+			(ia.observedPropertySlots & DX12ActiveIaState::IndexPropertyBit);
 		const DX12IaReplacementDrawScope replacementDrawScope;
 		for (const auto &shader : replacement.gameShaders) {
 			const DX12CallerPipelineScope pipeline(commandList, shader.draws.front(), shader.topology);
@@ -210,13 +219,19 @@ public:
 			bool issued = false;
 			for (const auto &draw : shader.draws) {
 				if (draw.indexed) {
-					if (!replacement.hasIndexBuffer && !ia.hasIndexBuffer)
+					if (draw.indexResource ? !canRestoreIndex || !callbacks->setIndexBuffer : !ia.hasIndexBuffer)
 						continue;
-					const auto &ib = replacement.hasIndexBuffer ? replacement.indexBuffer : ia.indexBuffer;
+					const auto &ib = draw.indexResource ? draw.indexView : ia.indexBuffer;
 					const UINT available = migoto::IndexCount(ib.SizeInBytes, 0, ib.Format);
 					if (!ib.BufferLocation || draw.start > available || draw.count > available - draw.start || !callbacks->drawIndexedInstanced)
 						continue;
+					if (draw.indexResource) {
+						DX12RetainRecordedPipelineObject(commandList, state, draw.indexResource.Get());
+						callbacks->setIndexBuffer(commandList, &ib);
+					}
 					callbacks->drawIndexedInstanced(commandList, draw.count, draw.instanceCount, draw.start, draw.baseVertex, draw.firstInstance);
+					if (draw.indexResource)
+						callbacks->setIndexBuffer(commandList, ia.hasIndexBuffer ? &ia.indexBuffer : nullptr);
 				} else {
 					if (!callbacks->drawInstanced)
 						continue;
@@ -1576,7 +1591,7 @@ public:
 
 		DX12_DIAG_QPC_RESET(applySegmentBegin);
 		if (!replacement->gameShaders.empty())
-			drawExecutor.ExecuteGameShaders(*replacement, *restoreIa);
+			drawExecutor.ExecuteGameShaders(*replacement);
 		if (replacement->hasBeforeDraws)
 			drawExecutor.ExecuteReplacementDraws(*replacement, *restoreIa, &draw, orderedSrvPatches, true);
 		if (!replacement->skip) {
@@ -1615,7 +1630,7 @@ public:
 		DX12ModRunPostShaderOverrideReplacement(
 			commandList, runtimeState.pipelineState, iaState, draw.Parameters(), replacement);
 		if (!replacement->gameShaders.empty())
-			drawExecutor.ExecuteGameShaders(*replacement, runtimeState.ia);
+			drawExecutor.ExecuteGameShaders(*replacement);
 		DX12_PROF_CPU_STAGE(
 			"IaReplacement", "apply_post_override", draw.indexed ? 1u : 0u, 1,
 			DX12_DIAG_ELAPSED_US(applySegmentBegin));

@@ -92,20 +92,6 @@ bool IsPresentDraw(Bunny::CommandListActionKind kind)
 		Bunny::IsIndirectGraphicsDraw(kind);
 }
 
-bool IsNamedBinding(const Bunny::CommandListAction &action)
-{
-	// Namespace resolution prefixes a bare source with "Resource". Check the
-	// original spelling so a game slot never becomes an owned Mod binding.
-	auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.value);
-	if (action.preserveSrvOnNull)
-		Bunny::MigotoCommandListParserText::StripUnlessNull(source);
-	Bunny::CommandListTarget gameSlot;
-	if (Bunny::MigotoCommandListParser::ParseTarget(source, &gameSlot))
-		return false;
-	const auto name = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
-	return !_wcsicmp(name.c_str(), L"null") || MigotoIniCommandListUtils::StartsWithI(name, L"Resource");
-}
-
 bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int iniParamsRegister)
 {
 	using Kind = Bunny::CommandListActionKind;
@@ -124,14 +110,14 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::ResourceAssignment:
 		return bool(action.preparedResourceReference);
 	case Kind::SetVertexBuffer:
-		return action.target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && IsNamedBinding(action);
+		return action.target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && DX12IsNamedGraphicsBinding(action);
 	case Kind::SetIndexBuffer:
-		return IsNamedBinding(action);
+		return DX12IsNamedGraphicsBinding(action);
 	case Kind::SetShaderResource:
 		return action.target.stage == Bunny::CommandListShaderStage::Pixel &&
 			action.target.slot < Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount &&
 			action.target.slot != static_cast<UINT>(iniParamsRegister) &&
-			IsNamedBinding(action);
+			DX12IsNamedGraphicsBinding(action);
 	case Kind::SetShader:
 		return element;
 	case Kind::SetRenderState:

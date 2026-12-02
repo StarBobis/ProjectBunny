@@ -1097,21 +1097,30 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	for (const auto &[name, list] : lists)
 		byName.emplace(Bunny::IniDocumentText::ToLower(name), &list);
 	std::unordered_set<const Bunny::CommandListConfig *> visited;
-	std::unordered_set<std::wstring> gameElementsNeedingIa;
+	std::unordered_map<std::wstring, bool> gameElementsNeedingIa;
 	if (elements) {
 		const auto isIndexed = [](const auto &action) { return action.kind == Bunny::CommandListActionKind::DrawIndexed; };
 		for (const auto &[name, element] : *elements) {
 			const auto &body = element.gameDrawBody;
-			if (body && (element.hasTopology || std::ranges::any_of(body->pre, isIndexed) || std::ranges::any_of(body->post, isIndexed)))
-				gameElementsNeedingIa.insert(Bunny::IniDocumentText::ToLower(name));
+			if (body && (element.hasTopology || std::ranges::any_of(body->pre, isIndexed) || std::ranges::any_of(body->post, isIndexed))) {
+				const auto setsIndex = [](const auto &action) { return action.kind == Bunny::CommandListActionKind::SetIndexBuffer; };
+				gameElementsNeedingIa.emplace(Bunny::IniDocumentText::ToLower(name),
+					std::ranges::any_of(body->pre, setsIndex) || std::ranges::any_of(body->post, setsIndex));
+			}
 		}
 	}
 	const auto scanPending = [&](bool fromShaderOverride) {
 		while (!pending.empty()) {
 			const auto name = Bunny::IniDocumentText::ToLower(pending.back());
 			pending.pop_back();
-			if (fromShaderOverride && gameElementsNeedingIa.contains(name))
-				result.drawNeedsIa = true;
+			if (fromShaderOverride) {
+				const auto element = gameElementsNeedingIa.find(name);
+				if (element != gameElementsNeedingIa.end()) {
+					result.drawNeedsIa = true;
+					if (element->second)
+						result.bindingProperties |= MigotoCommandVmUtils::IaProperties;
+				}
+			}
 			const auto list = byName.find(name);
 			if (list != byName.end() && visited.insert(list->second).second)
 				scan(list->second->actions);
@@ -1562,6 +1571,8 @@ void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 			any([](const auto &action) { return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed; }) &&
 			!any([](const auto &action) {
 				switch (action.kind) {
+				case Kind::SetIndexBuffer:
+					return !DX12IsNamedGraphicsBinding(action);
 				case Kind::Draw: case Kind::DrawIndexed: case Kind::SetShader: case Kind::SetRenderState:
 				case Kind::ControlFlow: case Kind::HandlingAbort: case Kind::SignalPreset: case Kind::LocalVariableAssignment:
 					return false;

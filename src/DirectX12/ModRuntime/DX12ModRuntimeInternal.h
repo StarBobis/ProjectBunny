@@ -57,6 +57,20 @@
 #include <d3d12.h>
 
 
+inline bool DX12IsNamedGraphicsBinding(const Bunny::CommandListAction &action)
+{
+	// Namespace resolution prefixes a bare source with "Resource". Check the
+	// original spelling so a game slot never becomes an owned Mod binding.
+	auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.value);
+	if (action.preserveSrvOnNull)
+		Bunny::MigotoCommandListParserText::StripUnlessNull(source);
+	Bunny::CommandListTarget gameSlot;
+	if (Bunny::MigotoCommandListParser::ParseTarget(source, &gameSlot))
+		return false;
+	const auto name = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource);
+	return !_wcsicmp(name.c_str(), L"null") || MigotoIniCommandListUtils::StartsWithI(name, L"Resource");
+}
+
 DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format);
 
 
