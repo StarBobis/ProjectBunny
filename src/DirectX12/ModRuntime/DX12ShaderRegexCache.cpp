@@ -132,7 +132,7 @@ std::shared_ptr<const DX12ShaderRegexCache> DX12ShaderRegexCache::FromIni(const 
 		// Enabling an SM6 declaration group can shift group IDs even for DXBC.
 		// Only configurations with declaration sections need to retire old records.
 		if (Bunny::IniDocumentText::ToLower(section.name).ends_with(L".insertdeclarations")) {
-			constexpr std::wstring_view revision = L"DXIL declare 1";
+			constexpr std::wstring_view revision = L"DXIL declare 2";
 			key = HashText(key, revision);
 			AppendText(serialized, revision);
 		}

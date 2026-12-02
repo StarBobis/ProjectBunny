@@ -2754,7 +2754,34 @@ struct ShaderRegexEdits {
 	std::vector<std::string> declarations;
 
 	bool ChangesBytecode() const { return replacement.has_value() || !declarations.empty(); }
-	static bool IsDxilDeclaration(std::string_view line) { return line.starts_with("declare ") || line.starts_with("declare\t"); }
+	static bool IsDxilNamedType(std::string_view line)
+	{
+		if (line.size() < 2 || line.front() != '%' || (line[1] >= '0' && line[1] <= '9'))
+			return false;
+		size_t end = line.find_first_of(" \t=", 1);
+		if (line[1] == '"') {
+			// LLVM escapes a quote inside an identifier as \22.
+			end = line.find('"', 2);
+			if (end == line.npos)
+				return false;
+			++end;
+		}
+		if (end == 1 || end == line.npos)
+			return false;
+		const auto equal = line.find_first_not_of(" \t", end);
+		if (equal == line.npos || line[equal] != '=')
+			return false;
+		const auto keyword = line.find_first_not_of(" \t", equal + 1);
+		if (keyword == line.npos || !line.substr(keyword).starts_with("type"))
+			return false;
+		const auto body = line.substr(keyword + 4);
+		return !body.empty() && (body.front() == ' ' || body.front() == '\t' || body.front() == '{' || body.front() == '<');
+	}
+
+	static bool IsDxilDeclaration(std::string_view line)
+	{
+		return line.starts_with("declare ") || line.starts_with("declare\t") || IsDxilNamedType(line);
+	}
 };
 
 class ShaderRegexConfig

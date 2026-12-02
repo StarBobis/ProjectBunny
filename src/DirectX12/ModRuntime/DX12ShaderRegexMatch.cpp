@@ -67,21 +67,33 @@ void InsertDxilDeclarations(std::string &listing, const std::vector<std::string>
 {
 	std::unordered_set<std::string_view> present;
 	std::string_view source = listing;
+	size_t typeInsertion = 0;
+	bool inPreamble = true;
 	while (!source.empty()) {
 		const auto line = NextDxilCodeLine(source);
 		if (Bunny::ShaderRegexEdits::IsDxilDeclaration(line))
 			present.insert(line);
+		if (inPreamble) {
+			inPreamble = line.starts_with("target ") || line.starts_with("source_filename ") ||
+				Bunny::ShaderRegexEdits::IsDxilNamedType(line);
+			if (inPreamble)
+				typeInsertion = listing.size() - source.size();
+		}
 	}
-	// LLVM allows forward references to module-level functions. Append the block
-	// once, so views into the original listing stay valid throughout deduplication.
-	std::string block;
+	// Aggregates must be sized before instructions like getelementptr use them.
+	// Function prototypes can stay at the end, visible there to subsequent regex groups.
+	std::string types, functions;
 	for (std::string_view declaration : declarations) {
 		const auto line = NextDxilCodeLine(declaration);
-		if (present.insert(line).second)
-			block.append("\n").append(line);
+		if (present.insert(line).second) {
+			auto &block = Bunny::ShaderRegexEdits::IsDxilNamedType(line) ? types : functions;
+			block.append(line).push_back('\n');
+		}
 	}
-	if (!block.empty())
-		listing.append(block).append("\n");
+	if (!types.empty())
+		listing.insert(typeInsertion, types);
+	if (!functions.empty())
+		listing.append("\n").append(functions);
 }
 
 bool ApplyRule(const ShaderRule &rule, std::string_view original, std::optional<std::string> &edited,
