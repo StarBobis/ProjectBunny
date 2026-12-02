@@ -298,15 +298,16 @@ public:
 					continue;
 				}
 				if (key == L"run") {
-					std::vector<std::wstring> values = SplitCommaValues(value);
-					for (const std::wstring &item : values) {
-						if (!item.empty()) {
-							binding.runCommandLists.push_back(
-								IniDocumentText::ResolveNamespacedSectionReference(
-									item, L"CommandList", entry.iniNamespace));
-						} else if (binding.type == BindingType::Cycle) {
-							binding.runCommandLists.emplace_back();
-						}
+					if (section.FindFirstSetting(L"run") != &entry)
+						continue;
+					const bool cycle = binding.type == BindingType::Cycle;
+					const auto values = cycle ? SplitCommaValues(value) : std::vector<std::wstring>{value};
+					for (const auto &item : values) {
+						const auto *child = FindRunCommandList(ini, item, entry.iniNamespace, true);
+						if (!child && !item.empty() && warnings)
+							warnings->push_back(binding.section + L": unknown command list " + item);
+						if (child || cycle)
+							binding.runCommandLists.push_back(child ? child->name : L"");
 					}
 					continue;
 				}
@@ -424,6 +425,24 @@ public:
 	static bool StartsWithI(const std::wstring &value, const wchar_t *prefix)
 	{
 		return IniDocumentText::ToLower(value).rfind(IniDocumentText::ToLower(prefix), 0) == 0;
+	}
+
+	static const IniSection *FindRunCommandList(const IniDocument &ini, const std::wstring &reference,
+		const std::wstring &iniNamespace, bool allowShorthand)
+	{
+		if (reference.empty())
+			return nullptr;
+		const bool builtin = StartsWithI(reference, L"BuiltInCommandList");
+		if (!builtin && !allowShorthand && !StartsWithI(reference, L"CommandList"))
+			return nullptr;
+		const wchar_t *prefix = builtin ? L"BuiltInCommandList" : L"CommandList";
+		const auto global = IniDocumentText::ResolveNamespacedSectionReference(reference, prefix, {});
+		const auto local = IniDocumentText::ResolveNamespacedSectionReference(global, prefix, iniNamespace);
+		if (local != global) {
+			if (const auto *section = ini.FindSection(local.c_str()))
+				return section;
+		}
+		return ini.FindSection(global.c_str());
 	}
 
 	static BindingType ParseBindingType(const std::wstring &value)
