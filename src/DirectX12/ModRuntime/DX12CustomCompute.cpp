@@ -4,6 +4,7 @@
 #include "Runtime/DX12IndirectCommand.h"
 #include "DX12ComputeDescriptorTables.h"
 #include "IniStoreIndex.h"
+#include "IaBufferElementCount.h"
 #include "DX12DispatchConstantBuffer.h"
 #include "DX12InheritedComputeViews.h"
 #include "DX12CustomShaderCompile.h"
@@ -335,7 +336,7 @@ UINT UploadBufferElementSize(const DX12LoadedResource &resource)
 	return resource.stride ? resource.stride : 4;
 }
 
-ComputeBufferLayout DeclaredLayout(const std::wstring &name, ComputeBufferLayout fallback)
+ComputeBufferLayout DeclaredLayout(const std::wstring &name, ComputeBufferLayout fallback, UINT *copyStructureStride = nullptr)
 {
 	AcquireSRWLockShared(&gModLock);
 	const auto entry = gModResources.find(name);
@@ -347,18 +348,25 @@ ComputeBufferLayout DeclaredLayout(const std::wstring &name, ComputeBufferLayout
 		} else if (config.hasStride) {
 			fallback = {DXGI_FORMAT_UNKNOWN, config.stride};
 		}
+		if (copyStructureStride && (*copyStructureStride || IsStructuredBufferType(config.type))) {
+			if (config.hasStride)
+				*copyStructureStride = config.stride;
+			else if (!config.format.empty() || !*copyStructureStride)
+				*copyStructureStride = fallback.stride;
+		}
 	}
 	ReleaseSRWLockShared(&gModLock);
 	return fallback;
 }
 
 bool SetView(ResolvedBinding &resolved, const ComputeBinding &binding,
-	ComputeBufferLayout layout, UINT64 bytes)
+	ComputeBufferLayout layout, UINT64 bytes, bool allowPartialTypedElement = false)
 {
 	if (binding.raw)
 		layout = {DXGI_FORMAT_R32_TYPELESS, 4};
 	if ((!binding.raw && binding.structured != (layout.format == DXGI_FORMAT_UNKNOWN)) ||
-		!layout.stride || !bytes || bytes % layout.stride || bytes / layout.stride > UINT_MAX)
+		!layout.stride || bytes < layout.stride || bytes / layout.stride > UINT_MAX ||
+		(bytes % layout.stride && !(allowPartialTypedElement && !binding.raw && !binding.structured)))
 		return false;
 	resolved.format = layout.format;
 	resolved.stride = layout.stride;
@@ -378,6 +386,7 @@ static bool RecordingBufferLayout(const std::wstring &name, DX12ComputeBufferSna
 			view.format = layout.format;
 			view.stride = config.format.empty() ? layout.stride : DX12PsoInputLayoutUtils::FormatSize(view.format);
 			view.byteWidth = layout.byteWidth;
+			view.structureStride = layout.structureStride;
 		}
 	}
 	ReleaseSRWLockShared(&gModLock);
@@ -462,8 +471,9 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const auto &requested = reference.view;
 	const auto &resolvedName = reference.name;
 	if (const auto *copy = FindBufferSnapshot(recording, SnapshotKey(resolvedName), &session)) {
+		const bool partialTypedView = copy->format != DXGI_FORMAT_UNKNOWN && copy->stride && copy->byteWidth % copy->stride;
 		if (!copy->resource || binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
-			!SetView(resolved, binding, DeclaredLayout(requested, {copy->format, copy->stride}), copy->byteWidth) ||
+			!SetView(resolved, binding, DeclaredLayout(requested, {copy->format, copy->stride}), copy->byteWidth, partialTypedView) ||
 			copy->resourceOffset % resolved.stride)
 			return false;
 		resolved.resource = copy->resource;
@@ -978,7 +988,7 @@ bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const std::wstring &destination, const DX12ComputeBufferSnapshot &input, UINT64 inputOffset,
 	D3D12_RESOURCE_STATES inputState, ComputeBufferLayout layout, DX12CustomComputeSession &session,
-	bool publish = false, Bunny::ResourceCopyAdmission *admission = nullptr)
+	bool publish = false, Bunny::ResourceCopyAdmission *admission = nullptr, UINT64 destinationBytes = 0)
 {
 	if (!input.resource || !input.byteWidth)
 		return false;
@@ -987,11 +997,15 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 		input.byteWidth > sourceDesc.Width - inputOffset)
 		return false;
 
+	const UINT64 allocationBytes = destinationBytes ? destinationBytes : input.byteWidth;
 	if (admission && !admission->Enter())
 		return false;
 	const auto key = SnapshotKey(destination);
-	layout = DeclaredLayout(destination, layout);
-	if (!layout.stride || input.byteWidth % layout.stride)
+	UINT structureStride = input.structureStride;
+	layout = DeclaredLayout(destination, layout, &structureStride);
+	if (!layout.stride || (!destinationBytes && allocationBytes % layout.stride) ||
+		(destinationBytes && structureStride && (structureStride % 4 || allocationBytes % structureStride ||
+			structureStride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)))
 		return false;
 	auto *recording = publish ? RecordingSnapshots(list, true) : nullptr;
 	if (publish && !recording)
@@ -1002,7 +1016,7 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 	DX12ComputeBufferSnapshot copy;
 	const bool reuse = existing != session.snapshots.end() &&
 		!existing->second.immutableUpload && existing->second.resource != input.resource &&
-		existing->second.byteWidth == input.byteWidth;
+		existing->second.byteWidth == allocationBytes;
 	if (reuse) {
 		copy = existing->second;
 	} else {
@@ -1010,7 +1024,7 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 		D3D12_RESOURCE_DESC desc{};
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-		desc.Width = input.byteWidth;
+		desc.Width = allocationBytes;
 		desc.Height = 1;
 		desc.DepthOrArraySize = 1;
 		desc.MipLevels = 1;
@@ -1020,9 +1034,10 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&copy.resource))))
 			return false;
 	}
-	copy.byteWidth = input.byteWidth;
+	copy.byteWidth = allocationBytes;
 	copy.stride = layout.stride;
 	copy.format = layout.format;
+	copy.structureStride = structureStride;
 	auto *from = DX12WrapperRuntimeUtils::UnwrapResource(input.resource.Get());
 	auto *to = DX12WrapperRuntimeUtils::UnwrapResource(copy.resource.Get());
 
@@ -1038,8 +1053,8 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 		list->ResourceBarrier(1, &barrier);
 	}
 	if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
-		DX12Mcp::Record(DX12Mcp::Operation::CopyBuffer, list, to, from, 0, inputOffset, copy.byteWidth);
-	list->CopyBufferRegion(to, 0, from, inputOffset, copy.byteWidth);
+		DX12Mcp::Record(DX12Mcp::Operation::CopyBuffer, list, to, from, 0, inputOffset, input.byteWidth);
+	list->CopyBufferRegion(to, 0, from, inputOffset, input.byteWidth);
 	std::array barriers{
 		Transition(to, D3D12_RESOURCE_STATE_COPY_DEST, read),
 		Transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, inputState)
@@ -1134,12 +1149,11 @@ static ComPtr<ID3D12Resource> BoundStoreUpload(ID3D12Device *device, ID3D12Graph
 }
 
 static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
-	const DX12CustomComputeSession *session, UINT64 generation, const std::wstring &resource,
-	std::shared_ptr<const DX12TextureView> *texture = nullptr)
+	const DX12CustomComputeSession *session, UINT64 generation, const DX12ComputeResourceRef &reference,
+	std::shared_ptr<const DX12TextureView> *texture = nullptr, bool requireReadOnlyDeclaration = false)
 {
 	if (generation != DX12ModGetReloadGenerationFast())
 		return {};
-	const auto reference = DX12ComputeResourceRef::Capture(resource);
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
 	const auto name = SnapshotKey(reference.name);
 	if (FindBufferSnapshot(RecordingSnapshots(list, false), name, session) ||
@@ -1164,6 +1178,7 @@ static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *
 	const auto config = gModResources.find(reference.name);
 	const auto loaded = gLoadedResources.find(reference.name);
 	if (generation == gReloadGeneration && config != gModResources.end() && !config->second.recordingComputeResource &&
+		(!requireReadOnlyDeclaration || !MigotoIniCommandListUtils::StartsWithI(config->second.type, L"RW")) &&
 		loaded != gLoadedResources.end() && !loaded->second.uavResource) {
 		if (view && view == loaded->second.primaryTextureView)
 			*texture = std::move(view);
@@ -1185,16 +1200,31 @@ DX12ComputeBufferSnapshot DX12CaptureGameIndexBuffer(ID3D12Device *device, ID3D1
 	if (!_wcsicmp(resource.c_str(), L"null"))
 		return {};
 	std::lock_guard bindings(gDX12ComputeBindingMutex);
-	auto buffer = ResolveNamedReadOnlyUploadLocked(device, list, session, generation, resource);
+	auto buffer = ResolveNamedReadOnlyUploadLocked(device, list, session, generation, DX12ComputeResourceRef::Capture(resource));
 	const UINT indexBytes = buffer.format == DXGI_FORMAT_R16_UINT ? 2 : buffer.format == DXGI_FORMAT_R32_UINT ? 4 : 0;
 	if (!indexBytes || buffer.byteWidth > UINT_MAX || buffer.byteWidth % indexBytes)
 		return {};
 	return buffer;
 }
 
-static const char *TextureDumpSkipReason(const DX12TextureView &view)
+std::optional<DX12ComputeBufferSnapshot> DX12CaptureGameVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, UINT64 generation, const std::wstring &resource)
 {
-	const auto desc = view.resource->GetDesc();
+	std::lock_guard bindings(gDX12ComputeBindingMutex);
+	const auto reference = DX12ComputeResourceRef::Capture(resource);
+	if (!_wcsicmp(reference.name.c_str(), L"null"))
+		return DX12ComputeBufferSnapshot{};
+	auto buffer = ResolveNamedReadOnlyUploadLocked(device, list, session, generation, reference, nullptr, true);
+	if (!buffer.resource || buffer.byteWidth > UINT_MAX)
+		return std::nullopt;
+	buffer.stride = migoto::BufferBindingStride(buffer.stride, buffer.format, static_cast<UINT>(buffer.byteWidth));
+	if (!buffer.stride || buffer.stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
+		return std::nullopt;
+	return buffer;
+}
+
+static const char *TexturePixelDumpSkipReason(const DX12TextureView &view, const D3D12_RESOURCE_DESC &desc)
+{
 	if ((desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
 		desc.SampleDesc.Count != 1)
 		return "unsupported_texture_dimension";
@@ -1226,26 +1256,37 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 	std::shared_ptr<const DX12TextureView> texture;
 	{
 		std::lock_guard bindings(gDX12ComputeBindingMutex);
-		upload = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, action.resource, &texture);
+		upload = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, DX12ComputeResourceRef::Capture(action.resource), &texture);
 	}
-	if (texture) {
-		if (const char *reason = TextureDumpSkipReason(*texture)) {
-			LogCommandDumpSkip(directory, number, action.dump->label, reason);
-			return;
-		}
-	} else if (!upload.resource || upload.byteWidth > SIZE_MAX || upload.byteWidth > upload.resource->GetDesc().Width) {
+	ID3D12Resource *resource = texture ? texture->resource.Get() : upload.resource.Get();
+	if (!resource) {
 		LogCommandDumpSkip(directory, number, action.dump->label, "no_immutable_upload");
 		return;
 	}
+	const auto desc = resource->GetDesc();
 	const unsigned formats = action.dump->formats;
+	const char *pixelSkip = nullptr;
+	if (texture) {
+		const bool captured2D = texture->gameAllocation && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		pixelSkip = TexturePixelDumpSkipReason(*texture, desc);
+		if (pixelSkip && !captured2D) {
+			LogCommandDumpSkip(directory, number, action.dump->label, pixelSkip);
+			return;
+		}
+	} else if (upload.byteWidth > SIZE_MAX || upload.byteWidth > desc.Width) {
+		LogCommandDumpSkip(directory, number, action.dump->label, "no_immutable_upload");
+		return;
+	}
 	if (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_DESC)) {
-		const auto desc = texture ? texture->resource->GetDesc() : upload.resource->GetDesc();
 		if (!DX12FrameAnalysis::WriteCommandDescription(directory, number, action.dump->label, desc, upload.stride))
 			LogCommandDumpSkip(directory, number, action.dump->label, "description_write_failed");
 	}
 	if (texture) {
-		if ((formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_DDS)) &&
-			!DX12FrameAnalysis::WriteCommandTexture(directory, number, action.dump->label, *texture))
+		if (!(formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_DDS)))
+			return;
+		if (pixelSkip)
+			LogCommandDumpSkip(directory, number, action.dump->label, pixelSkip);
+		else if (!DX12FrameAnalysis::WriteCommandTexture(directory, number, action.dump->label, *texture))
 			LogCommandDumpSkip(directory, number, action.dump->label, "texture_write_failed");
 		return;
 	}
@@ -1304,7 +1345,7 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 			DX12Wrapper::Unwrap(owner.Get()) != DX12Wrapper::Unwrap(device))
 			return;
 	} else {
-		auto named = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, action.resource);
+		auto named = ResolveNamedReadOnlyUploadLocked(device, commandList, session, generation, DX12ComputeResourceRef::Capture(action.resource));
 		if (!named.resource)
 			return;
 		upload = std::move(named.resource);
@@ -1355,12 +1396,34 @@ static bool ResolveComputeBufferSource(ID3D12Device *device, const std::wstring 
 			inputState = D3D12_RESOURCE_STATE_GENERIC_READ;
 			result.residentUpload = true;
 		}
+		input.structureStride = loaded->structureStride;
 	}
 	return input.resource && input.byteWidth;
 }
 
+static UINT64 RegionDestinationSize(const std::wstring &destination, UINT64 selectedBytes, UINT sourceStructureStride)
+{
+	AcquireSRWLockShared(&gModLock);
+	const auto found = gModResources.find(destination);
+	UINT64 bytes = 0;
+	if (found != gModResources.end() && ResourceConfigLooksLikeBuffer(found->second)) {
+		const auto &config = found->second;
+		bytes = selectedBytes;
+		if (config.hasByteWidth)
+			bytes = config.byteWidth;
+		else if (config.hasArraySize) {
+			const UINT stride = config.hasStride ? config.stride : config.format.empty() ?
+				sourceStructureStride : DX12PsoInputLayoutUtils::FormatSize(ParseDx12ResourceFormat(config.format));
+			bytes = config.negativeArraySize ? 0 : UINT64{stride} * config.arraySize;
+		}
+	}
+	ReleaseSRWLockShared(&gModLock);
+	return bytes <= UINT_MAX ? bytes : 0;
+}
+
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
-	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission)
+	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session,
+	Bunny::ResourceCopyAdmission *admission, const migoto::BufferRegion *region)
 {
 	auto *list = FindBufferCopyList(commandList);
 	if (!device || !list || destination.empty() || source.empty())
@@ -1369,8 +1432,28 @@ bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 	DX12ComputeBufferSource input;
 	if (!ResolveComputeBufferSource(device, name, RecordingSnapshots(list, false), session, input))
 		return false;
-	return RecordBufferSnapshot(device, list, destination, input.view, input.view.resourceOffset, input.state,
-		DeclaredLayout(source, {input.view.format, input.view.stride}), session, false, admission);
+	UINT64 offset = input.view.resourceOffset;
+	UINT64 destinationBytes = 0;
+	if (region) {
+		// Region offsets are relative to the physical allocation. Only full named
+		// buffers describe the entire source; a captured native binding can be a window.
+		const UINT64 width = input.view.byteWidth;
+		if (offset || width != input.view.resource->GetDesc().Width || width > UINT_MAX || region->offset >= width)
+			return false;
+		const UINT structureStride = input.view.structureStride;
+		if (structureStride && (region->offset % structureStride || region->length % structureStride))
+			return false;
+		const UINT64 selectedBytes = (std::min)(UINT64{region->length}, width);
+		destinationBytes = RegionDestinationSize(destination, selectedBytes, structureStride);
+		if (!destinationBytes)
+			return false;
+		offset = region->offset;
+		input.view.byteWidth = (std::min)({selectedBytes, destinationBytes, width - offset});
+		if (structureStride && input.view.byteWidth % structureStride)
+			return false;
+	}
+	return RecordBufferSnapshot(device, list, destination, input.view, offset, input.state,
+		DeclaredLayout(source, {input.view.format, input.view.stride}), session, false, admission, destinationBytes);
 }
 
 static bool GetBufferCopyState(ID3D12GraphicsCommandList *list,

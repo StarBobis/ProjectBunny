@@ -317,9 +317,12 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
              "dump=desc dds ResourcePaletteAlias\ndump=desc ResourceShortPalette\n"
              "dump=DdS ResourceAlias\npost dump=ResourceImage\ndump=ResourceMissing\n" + graphics_shader +
              "dump=ResourceImage\ndump=ResourceCursor\ndump=desc ResourceCube\ndump=ResourcePaletteSingle\nif frame_analysis\nResourceCopy=copy ResourceImage\ndump=ResourceCopy\n"
-             "ResourceNative=ref ps-t3\ndump=ResourceNative\nendif\n"
+             "ResourceNative=ref ps-t3\ndump=desc dds ResourceNative\nResourcePinned=ref ResourceNative\n"
+             "ResourceNative=ref ResourceCube\ndump=desc ResourcePinned\nResourceRebound=ref ResourceNative\ndump=desc ResourceRebound\n"
+             "ResourceCleared=ref ResourcePinned\nResourceCleared=null\ndump=desc ResourceCleared\nendif\n"
              "[ResourceImage]\nfilename=named-mips.dds\ncolor_space=sRGB\n[ResourceAlias]\n[ResourceCursor]\n[ResourceCopy]\n[ResourceNative]\n"
              "[ResourceCube]\nfilename=named-cube.dds\n[ResourceMissing]\nfilename=missing-dump.dds\n"
+             "[ResourcePinned]\n[ResourceRebound]\n[ResourceCleared]\n"
              "[ResourcePalette]\nfilename=named-palette.dds\n[ResourcePaletteAlias]\n[ResourceShortPalette]\nfilename=short-palette.dds\n"
              "[ResourcePaletteSingle]\nfilename=single-palette.dds\n")
     original = struct.pack("<12f", -0.6, -0.6, 0, 1, 0, 0.6, 0, 1, 0.6, -0.6, 0, 1)
@@ -353,18 +356,29 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
                           "[shaderoverrideanalysiscompute]-resourceimage.dds",
                           "[shaderoverrideanalysisgraphics]-resourcecursor.dds",
                           "[shaderoverrideanalysisgraphics]-resourcecube.dsc",
+                          "[shaderoverrideanalysisgraphics]-resourcenative.dsc",
+                          "[shaderoverrideanalysisgraphics]-resourcepinned.dsc",
+                          "[shaderoverrideanalysisgraphics]-resourcerebound.dsc",
                           "[shaderoverrideanalysisgraphics]-resourcepalettesingle.dds",
                           "[shaderoverrideanalysisgraphics]-resourceimage.dds"}, names)
-        skipped = {row["target"].lower(): row["reason"] for row in read_manifest(root)
-                   if row.get("func") == "CommandDumpSkipped"}
+        skip_rows = [row for row in read_manifest(root) if row.get("func") == "CommandDumpSkipped"]
+        skipped = {row["target"].lower(): row["reason"] for row in skip_rows}
+        skip_numbers = {(row["target"].lower(), row["occurrence"]) for row in skip_rows}
         require(skipped == {"[shaderoverrideanalysisgraphics]-resourcecopy": "no_immutable_texture_upload",
                             "[shaderoverrideanalysisgraphics]-resourcenative": "no_immutable_texture_upload" if mips else "partial_or_reinterpreted_view",
+                            "[shaderoverrideanalysisgraphics]-resourcecleared": "no_immutable_upload",
                             "[shaderoverrideanalysiscompute]-resourcemissing": "no_immutable_upload",
                             "[shaderoverrideanalysiscompute]-resourceshortpalette": "no_immutable_upload"}, skipped)
         for path in files:
             data = path.read_bytes()
             if path.suffix == ".dsc":
-                if path.name.lower().endswith("-resourcepalettealias.dsc"):
+                if path.name.lower().endswith(("-resourcenative.dsc", "-resourcepinned.dsc")):
+                    expected = {"type": "Texture2D", "width": "16", "height": "8", "mips": "3",
+                                "array": "1", "format": '"R8G8B8A8_UNORM"', "format_id": "28"}
+                    if path.name.lower().endswith("-resourcenative.dsc"):
+                        _, occurrence, target = path.stem.lower().split("-", 2)
+                        require((target, int(occurrence)) in skip_numbers, path.name)
+                elif path.name.lower().endswith("-resourcepalettealias.dsc"):
                     require(path.with_suffix(".dds").exists(), path.name)
                     expected = {"type": "Texture1D", "width": "5", "height": "1", "mips": "3",
                                 "array": "2", "format": '"R8_UNORM"', "format_id": "61"}
@@ -1271,6 +1285,31 @@ def run(client, target, work):
     for binding in ("cs-t7=ResourceQuotedBytes", "ResourceTextCopy=copy ResourceQuotedBytes\ncs-t7=ResourceTextCopy"):
         write_game_uav(text_shader, binding, 0, [3, 65, 122, 33],
                        resources='[ResourceQuotedBytes]\ntype=Buffer\ndata="Az!"\n[ResourceTextCopy]\n')
+
+    region_shader = ("Buffer<uint> src:register(t7);RWByteAddressBuffer dst:register(u0);"
+                     "[numthreads(1,1,1)] void main(){uint n;src.GetDimensions(n);dst.Store3(0,uint3(n,src[0],src[1]));}")
+    region_resources = ("[ResourceRegionWords]\ntype=Buffer\nformat=R32_UINT\ndata=R32_UINT 11 22 33 44\n"
+                        "[ResourceRegionSlice]\n")
+    write_game_uav(region_shader, "ResourceRegionSlice=copy ResourceRegionWords->Region(4,8)\ncs-t7=ResourceRegionSlice",
+                   0, [2, 22, 33], resources=region_resources)
+    # A byte offset can split an element of an ordinary or raw buffer. A physical
+    # structured buffer rejects the same request and preserves the previous result.
+    for source_type in ("Buffer\nstride=4", "ByteAddressBuffer"):
+        untyped = (f"[ResourceBytes]\ntype={source_type}\ndata=aa11223344bbccdd\n"
+                   "[ResourceStructured]\ntype=StructuredBuffer\nstride=4\ndata=deadbeef01020304\n"
+                   "[ResourceRegionSlice]\ntype=Buffer\nformat=R32_UINT\n")
+        write_game_uav(region_shader, "ResourceRegionSlice=copy ResourceBytes->Region(1,4)\n"
+                       "ResourceRegionSlice=copy ResourceStructured->Region(1,4)\ncs-t7=ResourceRegionSlice",
+                       0, [1, 0x44332211, 0], resources=untyped)
+    # Array-only destinations inherit a physical structure stride; a typed source
+    # has no physical structure stride, even though its R32 view has 4-byte elements.
+    array_region = (region_resources.replace("[ResourceRegionSlice]\n", "[ResourceRegionSlice]\narray=2\n") +
+                    "[ResourceStructWords]\ntype=StructuredBuffer\nstride=4\ndata=R32_UINT 7 13 17 23\n"
+                    "[ResourceRegionTyped]\nformat=R32_UINT\n")
+    write_game_uav(region_shader, "ResourceRegionSlice=copy ResourceStructWords->region(4,8)\n"
+                   "ResourceRegionSlice=copy ResourceRegionWords->region(4,8)\n"
+                   "ResourceRegionTyped=ref ResourceRegionSlice\ncs-t7=ResourceRegionTyped",
+                   0, [2, 13, 17], resources=array_region)
 
     # Keep every ordinary slot explicitly null so only the configured IniParams
     # register can return the value written by this CustomShader after F10.

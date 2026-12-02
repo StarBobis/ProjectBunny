@@ -200,6 +200,49 @@ public:
 		return view && view->BufferLocation ? migoto::BufferElementCount(view->SizeInBytes, 0, view->StrideInBytes) : 0;
 	}
 
+	bool ExecuteGameDraw(const DX12ModIaReplacement::GameShaderDraw &draw, DX12SimulateContext &state, UINT64 observedSlots) const
+	{
+		const auto &ia = state.ia;
+		if (draw.indexed) {
+			if (!callbacks->drawIndexedInstanced)
+				return false;
+			if (draw.indexResource && (!(observedSlots & DX12ActiveIaState::IndexPropertyBit) || !callbacks->setIndexBuffer))
+				return false;
+			if (!draw.indexResource && !ia.hasIndexBuffer)
+				return false;
+			const auto &ib = draw.indexResource ? draw.indexView : ia.indexBuffer;
+			const UINT available = migoto::IndexCount(ib.SizeInBytes, 0, ib.Format);
+			if (!ib.BufferLocation || draw.start > available || draw.count > available - draw.start)
+				return false;
+		} else if (!callbacks->drawInstanced) {
+			return false;
+		}
+		// Validate the entire set before touching a slot, including slots currently known empty.
+		for (const auto &binding : draw.vertexBuffers)
+			if (!callbacks->setVertexBuffers || !(observedSlots & (UINT64{1} << binding.slot)))
+				return false;
+		for (const auto &binding : draw.vertexBuffers) {
+			if (binding.resource)
+				DX12RetainRecordedPipelineObject(commandList, &state, binding.resource.Get());
+			callbacks->setVertexBuffers(commandList, binding.slot, 1, binding.resource ? &binding.view : nullptr);
+		}
+		if (draw.indexed) {
+			if (draw.indexResource) {
+				DX12RetainRecordedPipelineObject(commandList, &state, draw.indexResource.Get());
+				callbacks->setIndexBuffer(commandList, &draw.indexView);
+			}
+			callbacks->drawIndexedInstanced(commandList, draw.count, draw.instanceCount, draw.start, draw.baseVertex, draw.firstInstance);
+			if (draw.indexResource)
+				callbacks->setIndexBuffer(commandList, ia.hasIndexBuffer ? &ia.indexBuffer : nullptr);
+		} else {
+			callbacks->drawInstanced(commandList, draw.count, draw.instanceCount, draw.start, draw.firstInstance);
+		}
+		// Native callbacks leave the tracked effective views intact, including an outer override.
+		for (const auto &binding : draw.vertexBuffers)
+			callbacks->setVertexBuffers(commandList, binding.slot, 1, ia.hasVertexBuffer[binding.slot] ? &ia.vertexBuffers[binding.slot] : nullptr);
+		return true;
+	}
+
 	void ExecuteGameShaders(DX12ModIaReplacement &replacement) const
 	{
 		auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList);
@@ -209,36 +252,15 @@ public:
 		}
 		const auto &ia = state->ia;
 		const auto epoch = DX12HotPathState::iaPropertyEpoch.load(std::memory_order_relaxed);
-		const bool canRestoreIndex = (epoch & 1) && ia.propertyEpoch == epoch &&
-			(ia.observedPropertySlots & DX12ActiveIaState::IndexPropertyBit);
+		const UINT64 observedSlots = (epoch & 1) && ia.propertyEpoch == epoch ? ia.observedPropertySlots : 0;
 		const DX12IaReplacementDrawScope replacementDrawScope;
 		for (const auto &shader : replacement.gameShaders) {
 			const DX12CallerPipelineScope pipeline(commandList, shader.draws.front(), shader.topology);
 			if (!pipeline)
 				continue;
 			bool issued = false;
-			for (const auto &draw : shader.draws) {
-				if (draw.indexed) {
-					if (draw.indexResource ? !canRestoreIndex || !callbacks->setIndexBuffer : !ia.hasIndexBuffer)
-						continue;
-					const auto &ib = draw.indexResource ? draw.indexView : ia.indexBuffer;
-					const UINT available = migoto::IndexCount(ib.SizeInBytes, 0, ib.Format);
-					if (!ib.BufferLocation || draw.start > available || draw.count > available - draw.start || !callbacks->drawIndexedInstanced)
-						continue;
-					if (draw.indexResource) {
-						DX12RetainRecordedPipelineObject(commandList, state, draw.indexResource.Get());
-						callbacks->setIndexBuffer(commandList, &ib);
-					}
-					callbacks->drawIndexedInstanced(commandList, draw.count, draw.instanceCount, draw.start, draw.baseVertex, draw.firstInstance);
-					if (draw.indexResource)
-						callbacks->setIndexBuffer(commandList, ia.hasIndexBuffer ? &ia.indexBuffer : nullptr);
-				} else {
-					if (!callbacks->drawInstanced)
-						continue;
-					callbacks->drawInstanced(commandList, draw.count, draw.instanceCount, draw.start, draw.firstInstance);
-				}
-				issued = true;
-			}
+			for (const auto &draw : shader.draws)
+				issued |= ExecuteGameDraw(draw, *state, observedSlots);
 			if (issued && !shader.presets.empty())
 				DX12RecordGameShaderPresets(commandList, shader.presets);
 		}

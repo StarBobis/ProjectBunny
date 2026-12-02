@@ -318,9 +318,15 @@ public:
 		UINT groupsY = 0;
 		UINT groupsZ = 0;
 	};
+	struct GameVertexBinding {
+		UINT slot = 0;
+		Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+		D3D12_VERTEX_BUFFER_VIEW view{};
+	};
 	struct GameShaderDraw : DrawCall {
 		Microsoft::WRL::ComPtr<ID3D12Resource> indexResource;
 		D3D12_INDEX_BUFFER_VIEW indexView{};
+		std::vector<GameVertexBinding> vertexBuffers;
 	};
 	struct GameShaderInvocation {
 		D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;

@@ -2211,6 +2211,22 @@ static bool BuildCallerInputLayout(const DX12StoredPso &source, const DX12Caller
 	return true;
 }
 
+bool DX12CommandListExecutor::SetGameVertexBuffer(const Bunny::CommandListAction &action)
+{
+	using Binding = DX12ModIaReplacement::GameVertexBinding;
+	auto found = std::ranges::find(mGameVertexBuffers, action.target.slot, &Binding::slot);
+	auto &binding = found == mGameVertexBuffers.end() ? mGameVertexBuffers.emplace_back() : *found;
+	binding = { action.target.slot };
+	auto snapshot = DX12CaptureGameVertexBuffer(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action.resource);
+	if (!snapshot)
+		return false;
+	if (snapshot->resource) {
+		binding.resource = std::move(snapshot->resource);
+		binding.view = { binding.resource->GetGPUVirtualAddress(), static_cast<UINT>(snapshot->byteWidth), snapshot->stride };
+	}
+	return true;
+}
+
 void DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderElementSpec &spec)
 {
 	FlushInputLayout();
@@ -2226,6 +2242,7 @@ void DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 	using Kind = Bunny::CommandListActionKind;
 	DX12ModIaReplacement::GameShaderInvocation invocation;
 	std::optional<DX12ComputeBufferSnapshot> indexBuffer;
+	UINT invalidVertexSlots = 0;
 	if (spec.hasTopology)
 		invocation.topology = Bunny::DX12CustomShaderPipelineAssembler::TopologyForBind(spec.topology, spec.patchControlPoints);
 	CommandVmRunScope scope(&mVm, false);
@@ -2241,10 +2258,19 @@ void DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 				invocation.presets.push_back(action.presetCommand);
 			} else if (action.kind == Kind::SetIndexBuffer) {
 				indexBuffer = DX12CaptureGameIndexBuffer(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action.resource);
+			} else if (action.kind == Kind::SetVertexBuffer) {
+				const UINT bit = 1u << action.target.slot;
+				if (SetGameVertexBuffer(action))
+					invalidVertexSlots &= ~bit;
+				else
+					invalidVertexSlots |= bit;
 			} else if (action.kind == Kind::Draw || action.kind == Kind::DrawIndexed) {
 				DX12ModIaReplacement::GameShaderDraw draw;
 				if (!ResolveDraw(action, draw) || !draw.count || (draw.explicitInstances && !draw.instanceCount))
 					continue;
+				if (invalidVertexSlots)
+					continue;
+				draw.vertexBuffers = mGameVertexBuffers;
 				if (draw.indexed && indexBuffer) {
 					if (!indexBuffer->resource)
 						continue;
@@ -2264,6 +2290,7 @@ void DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 	};
 	if (runPhase(spec.gameDrawBody->pre))
 		runPhase(spec.gameDrawBody->post);
+	mGameVertexBuffers.clear();
 	if (!invocation.draws.empty()) {
 		mReplacement->gameShaders.push_back(std::move(invocation));
 		MarkChanged();

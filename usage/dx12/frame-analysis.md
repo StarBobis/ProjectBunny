@@ -67,7 +67,9 @@ dump = txt ResourceWeights
 
 默认和 `pre dump` 在调用前执行。图形覆盖使用上面的 `post run` 写法在绘制后导出。普通 Dispatch 还可直接写 `post dump = ResourceWeights`。使用 `ref` 别名时读取该次执行时指向的资源，文件名保留命令中写的目标。每次执行都有独立序号，例如 `cmd-000001-[ShaderOverrideCapture]-ResourceWeights.buf`。段名或目标中的 Windows 文件名保留字符会替换成下划线。
 
-可导出的纹理必须是文件加载器创建的完整只读视图，或对该视图的命名引用。GPU 复制得到的新纹理、截取的游戏纹理、部分视图以及 3D 纹理会跳过。`log.jsonl` 的 `CommandDumpSkipped` 行给出段名、目标和原因。命名缓冲已有 GPU 写入或命令列表快照时也会跳过。绑定槽和资源区间暂不支持。文件在录制命令列表时写出，随后重放同一份已录制列表不会重复导出。
+要查看游戏纹理的描述，可在图形覆盖中先写 `ResourceCaptured = ref ps-t3`，再写 `dump = desc ResourceCaptured`。游戏二维纹理即使只绑定一个 mip，`.dsc` 仍记录底层分配的宽高、格式和完整 mip 数。命名引用保留赋值时选中的纹理，清空引用后再次执行会跳过。若同时请求 `desc dds`，游戏纹理会生成描述，`log.jsonl` 的 `CommandDumpSkipped` 行记录同一序号下跳过像素导出的原因。
+
+DDS 像素导出需要文件加载器创建的完整只读视图，或对该视图的命名引用。GPU 复制结果、截取的游戏纹理、部分视图和 3D 纹理的像素会跳过。命名缓冲已有 GPU 写入或命令列表快照时也会跳过。绑定槽和资源区间暂不支持。文件在录制命令列表时写出，随后重放同一份已录制列表不会重复导出。
 
 ## 读数据
 

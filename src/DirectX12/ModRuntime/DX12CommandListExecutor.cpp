@@ -92,6 +92,11 @@ float DX12CommandListExecutor::ReadGameIaProperty(ID3D12GraphicsCommandList *lis
 float DX12CommandListExecutor::ReadIaProperty(std::optional<unsigned> vertexSlot, migoto::ResourceProperty property,
 	const DrawCallParameters &call) const
 {
+	if (vertexSlot && !mGameVertexBuffers.empty()) {
+		const auto local = std::ranges::find(mGameVertexBuffers, *vertexSlot, &DX12ModIaReplacement::GameVertexBinding::slot);
+		if (local != mGameVertexBuffers.end())
+			return IaViewProperty(local->view, property, call, local->view.SizeInBytes);
+	}
 	for (const auto &[slot, bytes] : mAssignedIaSizes) {
 		if (slot != vertexSlot)
 			continue;

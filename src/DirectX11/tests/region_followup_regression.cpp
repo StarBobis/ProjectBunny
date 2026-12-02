@@ -62,6 +62,37 @@ void test_dx11_region_followup_regression()
         "Region followup: copied allocation view never uses source backing extent");
     device.context->ClearState();
 
+    auto words = buffer(device, 16, D3D11_BIND_SHADER_RESOURCE);
+    const UINT values[] = {11, 22, 33, 44};
+    device.context->UpdateSubresource(words.Get(), 0, nullptr, values, 0, 0);
+    registry.resource(L"resourceregion_words", device, words.Get(), DXGI_FORMAT_R32_UINT, sizeof(UINT), sizeof(values));
+    auto& start = registry.variable(L"$region_start", 4.75f);
+    auto& length = registry.variable(L"$region_length", 8.5f);
+    CommandList select_words;
+    append(select_words, copy.name, L"copy resourceregion_words->region($region_start,$region_length)");
+    execute(select_words, device);
+    auto selected = copied_buffer(copy, 8);
+    require_batch(region_bytes(device, selected.Get()) == std::vector<unsigned char>{22, 0, 0, 0, 33, 0, 0, 0},
+        "Region followup: fractional byte offset and length truncate before the copy");
+    start.fval = 8;
+    execute(select_words, device);
+    selected = copied_buffer(copy, 8);
+    const std::vector<unsigned char> last_two{33, 0, 0, 0, 44, 0, 0, 0};
+    require_batch(region_bytes(device, selected.Get()) == last_two, "Region followup: re-evaluate the same region at each call");
+    start.fval = -0.25f;
+    execute(select_words, device);
+    require_batch(copy.resource == selected.Get() && region_bytes(device, selected.Get()) == last_two,
+        "Region followup: reject a negative fractional start before integer conversion");
+    start.fval = 0;
+    length.fval = 0.75f;
+    execute(select_words, device);
+    require_batch(copy.resource == selected.Get() && region_bytes(device, selected.Get()) == last_two,
+        "Region followup: a sub-byte length preserves the previous selection");
+
+    registry.resource(L"resourceregion_untyped", device, typed.Get(), DXGI_FORMAT_UNKNOWN, 4, 64);
+    scalar(device, copy.name, L"copy resourceregion_untyped->region(1,4)");
+    require_region_bytes(device, copied_buffer(copy, 4).Get(), 1, 4);
+
     auto structured = buffer(device, 64, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16);
     registry.resource(L"resourceregion_struct_source", device, structured.Get(), DXGI_FORMAT_UNKNOWN, 16, 64);
     auto& structure_copy = registry.resource(L"resourceregion_struct_copy", device);

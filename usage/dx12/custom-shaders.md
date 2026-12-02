@@ -173,6 +173,20 @@ drawinstancedindirect = ResourceDrawArgs, 0
 
 GPU 在绘制前按实际绑定的 `R16_UINT` 或 `R32_UINT` 索引视图检查首索引和索引数。覆盖中可以沿用游戏的索引缓冲，也可以用 `ib = ResourceIndices` 临时指定模组缓冲。缺少有效的 `ib` 或索引范围超出视图容量时会跳过该次绘制。实例数为零时不会产生图元。基顶点只影响取顶点的位置，模组需提供覆盖这些顶点的顶点数据。
 
+游戏 ShaderOverride 调用带 VS 和 PS 的 CustomShader 时，也可在 `vb0` 至 `vb31` 临时绑定命名的只读上传缓冲。游戏输入布局决定每个槽读取的语义和格式。下面的元素在两次绘制中沿用游戏的位置流，只切换第 31 槽。
+
+```ini
+[CustomShaderColors]
+vs = colors-vs.hlsl
+ps = colors-ps.hlsl
+vb31 = ref ResourceFirstColors
+draw = 3, 0
+vb31 = ResourceSecondColors
+draw = 3, 0
+```
+
+步长优先使用资源的 `stride`，其次取 `format` 的字节数，再次取整个缓冲的字节数。可用 `vb31->stride`、`vb31->size` 检查刚绑定的视图。`vb31 = null` 会解绑该槽，后续显式绘制仍执行。若资源不可作为只读顶点缓冲、步长超过 2048 字节，或包装器尚未观察到该槽可恢复的游戏绑定，依赖该状态的自定义绘制会跳过。该元素完成后，后续游戏绘制继续使用原绑定。F10 重载后，重新录制的列表读取新资源，已录制的列表继续使用旧资源。
+
 ## 计算着色器的临时纹理
 
 用 `compute_scope = recording` 为当前命令列表声明可由计算着色器写入的纹理。以下示例先写入两层纹理，再在同一次命令列表调用中通过 SRV 读取。着色器分别声明 `RWTexture2DArray<uint> : register(u0)` 与 `Texture2DArray<uint> : register(t0)`。

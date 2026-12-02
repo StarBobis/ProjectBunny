@@ -9,6 +9,7 @@
 #include "IniDrawArguments.h"
 #include "IniClearValues.h"
 #include "IniStoreIndex.h"
+#include "IniBufferRegion.h"
 #include "IaBufferElementCount.h"
 #include "IniUnaryMath.h"
 // Include before util.h (or any header that includes util.h) to get pretty
@@ -14160,12 +14161,11 @@ static bool SelectCopyRegion(CommandListState* state, ResourceCopyTarget& source
 {
     const double requested_offset = source.member_args[0].GetValue(state);
     const double requested_size = source.member_args[1].GetValue(state);
-    if (!resource || !std::isfinite(requested_offset) || !std::isfinite(requested_size) ||
-        requested_offset < 0 || requested_size < 1 ||
-        requested_offset > UINT32_MAX || requested_size > UINT32_MAX)
+    const auto region = migoto::ReadBufferRegion(requested_offset, requested_size);
+    if (!resource || !region)
         return false;
-    const UINT start = static_cast<UINT>(requested_offset);
-    const UINT length = static_cast<UINT>(requested_size);
+    const UINT start = region->offset;
+    const UINT length = region->length;
     D3D11_RESOURCE_DIMENSION dimension;
     resource->GetType(&dimension);
     if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER)

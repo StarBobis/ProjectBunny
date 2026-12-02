@@ -12,6 +12,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	parameter.Constants.Num32BitValues = 2;
 	D3D12_ROOT_SIGNATURE_DESC rootDesc{1, &parameter};
+	rootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 	ComPtr<ID3DBlob> blob;
 	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
 	ComPtr<ID3D12RootSignature> root;
@@ -354,9 +355,123 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 			color(255,0,255),color(0,gameLevel,gameLevel),color(64,0,64),color(128,0,128),color(gameLevel,0,gameLevel)},
 			"4x MSAA resolves coverage and hexadecimal masks while preserving the game's mask, write channels and PSO");
 	}
+	// The game and the element share the game's two-stream input layout. Neither
+	// shader synthesizes COLOR from SV_VertexID, so the pixels identify the live VBs.
+	const std::string colorVs =
+		"struct V{float4 pos:SV_Position;float3 rgb:COLOR;};"
+		"V main(uint i:SV_VertexID,float4 lo:COLOR0,float4 hi:COLOR1){V o;"
+		"o.pos=float4(i==1?3:-1,i==2?3:-1,0,1);o.rgb=float3(lo.r,hi.g,hi.b);return o;}";
+	const std::string colorPs = "float4 main(float4 pos:SV_Position,float3 rgb:COLOR):SV_Target{return float4(rgb,1);}";
+	std::ofstream(dir / "vertex-colors.hlsl") << colorVs;
+	std::ofstream(dir / "pixel-colors.hlsl") << colorPs;
+	ComPtr<ID3DBlob> streamVs, streamPs;
+	Check(D3DCompile(colorVs.data(), colorVs.size(), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &streamVs, nullptr));
+	Check(D3DCompile(colorPs.data(), colorPs.size(), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &streamPs, nullptr));
+	const D3D12_INPUT_ELEMENT_DESC colors[] = {
+		{"COLOR",0,DXGI_FORMAT_R8G8B8A8_UNORM,0,0,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+		{"COLOR",1,DXGI_FORMAT_R8G8B8A8_UNORM,31,0,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+	};
+	auto colorDesc = desc;
+	colorDesc.InputLayout = {colors, ARRAYSIZE(colors)};
+	colorDesc.VS = {streamVs->GetBufferPointer(), streamVs->GetBufferSize()};
+	colorDesc.PS = {streamPs->GetBufferPointer(), streamPs->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> traditionalColors, streamColors;
+	Require(SUCCEEDED(wrapped->CreateGraphicsPipelineState(&colorDesc, IID_PPV_ARGS(&traditionalColors))),
+		"create the game's traditional two-stream color pipeline");
+	std::vector<std::byte> colorStream;
+	layout.Write(colorStream, dx12stream::Root, root.Get(), true);
+	layout.Write(colorStream, dx12stream::VS, colorDesc.VS, true);
+	layout.Write(colorStream, dx12stream::PS, colorDesc.PS, true);
+	layout.Write(colorStream, dx12stream::Input, colorDesc.InputLayout, true);
+	layout.Write(colorStream, dx12stream::Topology, colorDesc.PrimitiveTopologyType, true);
+	layout.Write(colorStream, dx12stream::Raster, colorDesc.RasterizerState, true);
+	layout.Write(colorStream, dx12stream::Targets, D3D12_RT_FORMAT_ARRAY{{surface.Format}, 1}, true);
+	const D3D12_PIPELINE_STATE_STREAM_DESC colorStreamDesc{colorStream.size(), colorStream.data()};
+	Require(SUCCEEDED(device2->CreatePipelineState(&colorStreamDesc, IID_PPV_ARGS(&streamColors))),
+		"create the game's two-stream color pipeline from a stream");
+	const auto writeColors = [&](UINT color) {
+		const std::array<UINT, 6> bytes{color,0,color,0,color,0};
+		std::ofstream(dir / "vertex-colors.buf", std::ios::binary).write(reinterpret_cast<const char *>(bytes.data()), sizeof(bytes));
+	};
+	writeColors(0xff0000);
+	std::ostringstream vertexConfig;
+	vertexConfig << "global $x=0\n[ShaderOverrideColors]\nhash=" << std::hex
+		<< DX12ModHashShaderBytecode(colorDesc.PS.pShaderBytecode, colorDesc.PS.BytecodeLength)
+		<< "\npre run=CommandListOuterColors\npost run=CustomShaderColors\n"
+		"[CommandListOuterColors]\nif $x == 5\nvb31=ResourceColors\nrun=CustomShaderInnerColors\nendif\n"
+		"[CustomShaderInnerColors]\nvs=vertex-colors.hlsl\nps=pixel-colors.hlsl\nvb31=null\ndraw=3,0\n"
+		"[ResourceRed]\nformat=R8G8B8A8_UNORM\ndata=R32_UINT 255 255 255\n"
+		"[ResourceColors]\nstride=8\nfilename=vertex-colors.buf\n"
+		"[ResourceOversizedStride]\nstride=2049\nfilename=vertex-colors.buf\n"
+		"[CustomShaderColors]\nvs=vertex-colors.hlsl\nps=pixel-colors.hlsl\ncull=none\n"
+		"if $x < 2\nvb31=ref ResourceColors\nvb0=ResourceRed\n"
+		"if vb31->stride == 8 && vb31->size == 24 && vb0->stride == 4\ndraw=3,0\nendif\nendif\n"
+		"if $x == 2\nvb0=ResourceRed\ndrawindexed=3,1,0\nendif\n"
+		"if $x == 3\nvb0=ResourceRed\nvb31=null\nif vb31->stride == -2\ndraw=3,0\nendif\nendif\n"
+		"if $x == 4\nvb31=ResourceColors\ndraw=3,0\nvb31=ResourceMissing\ndraw=3,0\nendif\n"
+		"if $x == 5\nvb31=ResourceOversizedStride\ndraw=3,0\nendif\n"
+		"if $x == 6\nvb31=ResourceColors\ndraw=3,0\nendif\n";
+	const auto gameVB = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, 3 * sizeof(UINT));
+	Check(gameVB->Map(0, nullptr, &mapped));
+	const std::array<UINT, 3> greens{0xff00,0xff00,0xff00};
+	std::memcpy(mapped, greens.data(), sizeof(greens));
+	gameVB->Unmap(0, nullptr);
+	const D3D12_VERTEX_BUFFER_VIEW gameView{gameVB->GetGPUVirtualAddress(), sizeof(greens), sizeof(UINT)};
+	device->CreateRenderTargetView(target.Get(), nullptr, rtv);
+	const auto recordColors = [&](List &game, ID3D12PipelineState *source) {
+		auto *list = game.list.Get();
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		begin(list, source);
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		list->IASetIndexBuffer(&ib);
+		list->IASetVertexBuffers(0, 1, &gameView);
+		native->IASetVertexBuffers(31, 1, &gameView); // Unknown to the wrapper until x=1.
+		for (LONG x = 0; x < static_cast<LONG>(width); ++x) {
+			if (x == 1 || x == 8)
+				list->IASetVertexBuffers(31, 1, &gameView);
+			if (x == 6)
+				list->IASetVertexBuffers(31, 1, nullptr);
+			const D3D12_RECT clip{x,0,x+1,1};
+			const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
+			list->RSSetScissorRects(1, &clip);
+			list->RSSetViewports(1, &viewport);
+			Vm::SetGlobal(L"$x", x);
+			(x >= 7 ? native : list)->DrawInstanced(3, 1, 0, 0);
+		}
+		finish(game);
+	};
+	constexpr UINT green = 0xff00ff00, blue = 0xffff0000, black = 0xff000000, red = 0xff0000ff;
+	const auto checkVertexColors = [&](List &game, UINT fileColor) {
+		Require(submit(game) == std::array<UINT,width>{green, fileColor | 255, green | 255, red, fileColor,
+			fileColor, fileColor, black, green}, "scoped vertex slots, null, invalid source, complete restore and retained upload");
+	};
+	LoadPresentFixture(ini, vertexConfig.str(), DX12ModLoadReason::UserReload);
+	List oldColors(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordColors(oldColors, traditionalColors.Get());
+	checkVertexColors(oldColors, blue);
+	writeColors(0xff00);
+	LoadPresentFixture(ini, vertexConfig.str(), DX12ModLoadReason::UserReload);
+	checkVertexColors(oldColors, blue);
+	List newColors(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordColors(newColors, streamColors.Get());
+	checkVertexColors(newColors, green);
+	LoadPresentFixture(ini, "", DX12ModLoadReason::UserReload);
+	Require(!(DX12HotPathState::iaPropertyEpoch.load() & 1), "removing the game shader disables IA slot observation");
+	writeColors(0xff0000);
+	std::ostringstream vertexOnly;
+	vertexOnly << "[ShaderOverrideVertexOnly]\nhash=" << std::hex
+		<< DX12ModHashShaderBytecode(colorDesc.PS.pShaderBytecode, colorDesc.PS.BytecodeLength)
+		<< "\npost run=CustomShaderVertexOnly\n[CustomShaderVertexOnly]\nvs=vertex-colors.hlsl\nps=pixel-colors.hlsl\n"
+		"vb31=ResourceColors\ndraw=3,0\n[ResourceColors]\nstride=8\nfilename=vertex-colors.buf\n";
+	LoadPresentFixture(ini, vertexOnly.str(), DX12ModLoadReason::UserReload);
+	List vertexOnlyList(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	recordColors(vertexOnlyList, traditionalColors.Get());
+	Require(submit(vertexOnlyList) == std::array<UINT,width>{green,blue,blue,blue,blue,blue,blue,black,green},
+		"a fixed local VB alone enables IA observation for an ordinary non-indexed game draw");
 	LoadPresentFixture(ini, "");
 	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
-		L"strip.hlsl", L"coverage.hlsl", L"visible.ib", L"degenerate.ib"})
+		L"strip.hlsl", L"coverage.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",
+		L"pixel-colors.hlsl", L"vertex-colors.buf"})
 		std::filesystem::remove(dir / name);
 	std::filesystem::remove(dir);
 }

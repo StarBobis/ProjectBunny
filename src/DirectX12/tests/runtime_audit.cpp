@@ -7652,6 +7652,25 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"[CustomShaderInheritedArray]\ncs=" << constantArray.filename().string() <<
 			"\ncs-u0=ResourceCBResult\ndispatch=1,1,1\n"
 			"[ResourceNativeOutput]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=1\n"
+			"[ResourceRegionInput]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\ndata=R32_FLOAT 1 2 3 4 5 6 7 8 9 10 11 12\n"
+			"[ResourceRegionGpu]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=3\n"
+			"[ResourceRegionSlice]\n[ResourceRegionSaved]\n[ResourceRegionAlias]\n"
+			"[ResourceRegionOut]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
+			"[CustomShaderReadRegion]\ncs=" << second.filename().string() <<
+			"\ncs-t0=ResourceRegionSlice\ncs-u0=ResourceRegionOut\ndispatch=1,1,1\n"
+			"[CommandListRegionCpu]\nlocal $start=8\nResourceRegionAlias=ref ResourceRegionInput\n"
+			"ResourceRegionSaved=copy ResourceRegionAlias->Region(($start*2)+0.75, 16.5)\n"
+			"ResourceRegionAlias=null\nResourceRegionSlice=ResourceRegionSaved->Region(0,16)\n"
+			"if ResourceRegionSlice->size == 16\nrun=CustomShaderReadRegion\nendif\n"
+			"[CommandListRegionGpu]\nclear=ResourceRegionGpu 9 8 7 6\n"
+			"ResourceRegionSlice=copy ResourceRegionGpu->region(16,16)\nclear=ResourceRegionGpu 1 1 1 1\n"
+			"ResourceRegionSlice=copy ResourceRegionGpu->region(48,16)\n"
+			"ResourceRegionSlice=copy ResourceRegionGpu->region(-1,16)\n"
+			"ResourceRegionSlice=copy ResourceRegionGpu->region(0,0)\n"
+			"ResourceRegionSlice=copy ResourceRegionGpu->region(inf,16)\n"
+			"ResourceRegionSlice=copy ResourceEmpty->region(0,16)\nrun=CustomShaderReadRegion\n"
+			"[CommandListRegionTail]\nResourceRegionSlice=copy ResourceRegionInput->region(32,96)\n"
+			"if ResourceRegionSlice->size == 48\nrun=CustomShaderReadRegion\nendif\n"
 			"[CommandListComputePair]\nResourceVertexSnapshot=copy vb0\nResourceComputeWriteView=ref ResourceComputeWork\n"
 			"x87=0.5\ny87=2\nz87=3\nw87=4\nrun=CustomShaderComputeA\n"
 			"ResourceComputeSnapshot=copy ResourceComputeWork\n"
@@ -7879,7 +7898,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	DX12ModIaReplacement cleared;
 	Require(RunNamedCommandList(device, nativeList, L"CommandListClearBuffers", &cleared, &pending),
 		"run ordered clears and a shader consuming a recording-scoped clear");
-	const auto clearReadback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 64);
+	const auto clearReadback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 112);
 	const auto captureClear = [&](const wchar_t *name, UINT sourceOffset, UINT destOffset) {
 		const auto *buffer = EnsureLoadedResourceForPreSkin(device, name);
 		Require(buffer && buffer->uavResource, "named clear produced a writable buffer");
@@ -7897,6 +7916,13 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	Require(RunNamedCommandList(device, nativeList, L"CommandListClearZero", &cleared, &pending),
 		"an omitted clear value overwrites a nonzero resource");
 	captureClear(L"ResourceClearInt", 16, 48);
+	UINT regionOutputOffset = 64;
+	for (const auto *name : {L"CommandListRegionCpu", L"CommandListRegionGpu", L"CommandListRegionTail"}) {
+		DX12ModIaReplacement regionResult;
+		Require(RunNamedCommandList(device, nativeList, name, &regionResult, &pending), "run named region copy and GPU consumer");
+		captureClear(L"ResourceRegionOut", 0, regionOutputOffset);
+		regionOutputOffset += 16;
+	}
 	DX12ModIaReplacement rejectedClear;
 	Require(!RunNamedCommandList(device, nativeList, L"CommandListRejectClear", &rejectedClear, &pending),
 		"unsupported structured strides and read-only buffers produce no clear");
@@ -8136,14 +8162,17 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	memcpy(actual.data(), mapped, sizeof(actual));
 	const D3D12_RANGE noWrite{};
 	readback->Unmap(0, &noWrite);
-	const D3D12_RANGE clearRange{0, 64};
+	const D3D12_RANGE clearRange{0, 112};
 	Check(clearReadback->Map(0, &clearRange, &mapped));
 	const std::array clearFloats{7.5f, -9.f, 12.f, 12.f};
 	const std::array<unsigned, 12> clearWords{0xf1234567, 0xf1234567, 0xf1234567, 0xf1234567,
 		7, 13, 0xfedcba98, 0xfedcba98, 0, 0, 0, 0};
 	const bool clearsMatch = !memcmp(mapped, clearFloats.data(), 16) &&
 		!memcmp(static_cast<const char *>(mapped) + 16, clearWords.data(), sizeof(clearWords));
+	const std::array regionValues{15.f, 18.f, 21.f, 24.f, 27.f, 24.f, 21.f, 18.f, 27.f, 30.f, 33.f, 36.f};
+	const bool regionsMatch = !memcmp(static_cast<const char *>(mapped) + 64, regionValues.data(), sizeof(regionValues));
 	clearReadback->Unmap(0, &noWrite);
+	Require(regionsMatch, "upload and UAV regions, source mutation, invalid replacement and clipped tail");
 	Require(clearsMatch, "GPU readback matched float, structured, exact integer and default-zero clear values after reload");
 	const Values expected{4.5, 12, 18, 24, 11, 22, 33, 44, 10, 26, 39, 52, 1, 2, 3, 4, 4.5, 12, 18, 12, 30, 31, 12, 21};
 	if (actual != expected) {

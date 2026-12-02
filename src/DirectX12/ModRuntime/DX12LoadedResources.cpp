@@ -186,6 +186,7 @@ void BuildLoadedBufferResource(
 	result->resource.resource = resource;
 	result->resource.byteWidth = byteWidth;
 	result->resource.stride = layout.stride;
+	result->resource.structureStride = layout.structureStride;
 	result->resource.format = layout.format;
 	result->resource.path = path;
 	result->available = true;
@@ -202,7 +203,7 @@ static bool ReadLoadedBuffer(const DX12LoadedResource &buffer, DX12BufferPropert
 	if (!buffer.resource || buffer.failed)
 		return false;
 	if (properties)
-		*properties = {buffer.format, buffer.byteWidth, buffer.stride};
+		*properties = {buffer.format, buffer.byteWidth, buffer.stride, buffer.structureStride};
 	return true;
 }
 

@@ -1090,6 +1090,10 @@ unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UI
 		return Parser::BindingProperties(action.value, readIaSlots);
 	}
 	unsigned stages = action.inputLayout ? Parser::BindingProperties(action.inputLayout->indexExpression, readIaSlots) : 0;
+	if (action.bufferRegion) {
+		stages |= Parser::BindingProperties(action.bufferRegion->offset, readIaSlots);
+		stages |= Parser::BindingProperties(action.bufferRegion->length, readIaSlots);
+	}
 	for (const auto &argument : action.drawExpressions)
 		stages |= Parser::BindingProperties(argument.second, readIaSlots);
 	return stages;
@@ -1124,14 +1128,17 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	std::unordered_set<const Bunny::CommandListConfig *> visited;
 	std::unordered_map<std::wstring, bool> gameElementsNeedingIa;
 	if (elements) {
-		const auto isIndexed = [](const auto &action) { return action.kind == Bunny::CommandListActionKind::DrawIndexed; };
+		using Kind = Bunny::CommandListActionKind;
 		for (const auto &[name, element] : *elements) {
 			const auto &body = element.gameDrawBody;
-			if (body && (element.hasTopology || std::ranges::any_of(body->pre, isIndexed) || std::ranges::any_of(body->post, isIndexed))) {
-				const auto setsIndex = [](const auto &action) { return action.kind == Bunny::CommandListActionKind::SetIndexBuffer; };
-				gameElementsNeedingIa.emplace(Bunny::IniDocumentText::ToLower(name),
-					std::ranges::any_of(body->pre, setsIndex) || std::ranges::any_of(body->post, setsIndex));
-			}
+			if (!body)
+				continue;
+			const auto any = [&](auto predicate) {
+				return std::ranges::any_of(body->pre, predicate) || std::ranges::any_of(body->post, predicate);
+			};
+			const bool bindsIa = any([](const auto &action) { return action.kind == Kind::SetIndexBuffer || action.kind == Kind::SetVertexBuffer; });
+			if (bindsIa || element.hasTopology || any([](const auto &action) { return action.kind == Kind::DrawIndexed; }))
+				gameElementsNeedingIa.emplace(Bunny::IniDocumentText::ToLower(name), bindsIa);
 		}
 	}
 	const auto scanPending = [&](bool fromShaderOverride) {
@@ -1596,6 +1603,11 @@ void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 			any([](const auto &action) { return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed; }) &&
 			!any([](const auto &action) {
 				switch (action.kind) {
+				case Kind::SetVertexBuffer: {
+					const auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.value);
+					return action.target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
+						source.find_first_of(L" \t") != std::wstring::npos || !DX12IsNamedGraphicsBinding(action);
+				}
 				case Kind::SetIndexBuffer:
 					return !DX12IsNamedGraphicsBinding(action);
 				case Kind::Draw: case Kind::DrawIndexed: case Kind::SetShader: case Kind::SetRenderState:
@@ -2417,7 +2429,7 @@ std::wstring ResolveResourcePath(
 // contract and nothing else.
 
 
-static bool IsStructuredBufferType(const std::wstring &type)
+bool IsStructuredBufferType(const std::wstring &type)
 {
 	return !_wcsicmp(type.c_str(), L"StructuredBuffer") || !_wcsicmp(type.c_str(), L"RWStructuredBuffer") ||
 		!_wcsicmp(type.c_str(), L"AppendStructuredBuffer") || !_wcsicmp(type.c_str(), L"ConsumeStructuredBuffer");
@@ -2438,6 +2450,7 @@ DX12BufferProperties ResolveModBufferLayout(const Bunny::ResourceConfig &config,
 
 	const UINT stride = config.hasStride || layout.format == DXGI_FORMAT_UNKNOWN
 		? layout.stride : migoto::DxgiFormatSize(layout.format);
+	layout.structureStride = structured ? stride : 0;
 	if (config.hasByteWidth)
 		layout.byteWidth = config.byteWidth;
 	else if (config.hasArraySize) {

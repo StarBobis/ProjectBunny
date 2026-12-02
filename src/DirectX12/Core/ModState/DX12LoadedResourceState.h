@@ -24,6 +24,7 @@ struct DX12BufferProperties
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 	UINT64 byteWidth = 0;
 	UINT stride = 0;
+	UINT structureStride = 0;
 };
 
 class DX12LoadedResource
@@ -43,6 +44,7 @@ public:
 	bool failed = false;
 	UINT64 byteWidth = 0;
 	UINT stride = 0;
+	UINT structureStride = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 	D3D12_CPU_DESCRIPTOR_HANDLE uavCpu = {};
 	D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = {};

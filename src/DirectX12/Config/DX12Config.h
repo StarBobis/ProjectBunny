@@ -613,6 +613,12 @@ struct NamedResourceDump {
 	unsigned formats = 0;
 };
 
+struct NamedBufferRegionCopy {
+	std::wstring source;
+	std::wstring offset;
+	std::wstring length;
+};
+
 class CommandListAction
 {
 public:
@@ -628,6 +634,7 @@ public:
 	std::shared_ptr<const InputLayoutCommand> inputLayout;
 	std::shared_ptr<const migoto::UavClearValues> clearValues;
 	std::shared_ptr<const NamedResourceDump> dump;
+	std::shared_ptr<const NamedBufferRegionCopy> bufferRegion;
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
@@ -1234,6 +1241,31 @@ inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring
 	return false;
 }
 
+inline bool ParseNamedBufferRegion(const std::wstring &value, size_t member, const std::wstring &iniNamespace,
+	CommandListAction &action)
+{
+	auto source = IniDocumentText::Trim(value.substr(0, member));
+	if (MigotoIniCommandListUtils::StartsWithI(source, L"copy "))
+		source = IniDocumentText::Trim(source.substr(5));
+	if (!MigotoIniCommandListUtils::IsResourceAssignmentKey(source))
+		return false;
+	auto suffix = IniDocumentText::Trim(value.substr(member));
+	MigotoCommandListParserText::StripUnlessNull(suffix);
+	if (!MigotoIniCommandListUtils::StartsWithI(suffix, L"->region(") || suffix.back() != L')')
+		return false;
+	const auto arguments = suffix.substr(9, suffix.size() - 10);
+	const auto comma = arguments.find(L',');
+	if (comma == std::wstring::npos)
+		return false;
+	NamedBufferRegionCopy region{MigotoCommandListParserText::ResolveResourceReference(source, iniNamespace),
+		IniDocumentText::Trim(arguments.substr(0, comma)), IniDocumentText::Trim(arguments.substr(comma + 1))};
+	using Parser = MigotoCommandVmUtils::ExpressionParser;
+	if (region.offset.empty() || region.length.empty() || !Parser::ValidSyntax(region.offset) || !Parser::ValidSyntax(region.length))
+		return false;
+	action.bufferRegion = std::make_shared<const NamedBufferRegionCopy>(std::move(region));
+	return true;
+}
+
 inline bool MigotoCommandListParser::ParseActionFromEntry(
 	const std::wstring &key, const std::wstring &value, CommandListAction *action, const IniEntry *entry, const std::wstring &section)
 {
@@ -1379,6 +1411,9 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	if (MigotoCommandListParserText::IsResourceAssignmentKey(key)) {
 		action->kind = CommandListActionKind::ResourceAssignment;
 		action->resource = key;
+		const auto member = value.find(L"->");
+		if (member != std::wstring::npos && !_wcsnicmp(value.c_str() + member, L"->region", 8))
+			return ParseNamedBufferRegion(value, member, entry ? entry->iniNamespace : L"", *action);
 		return !value.empty();
 	}
 

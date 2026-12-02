@@ -2059,7 +2059,29 @@ public:
 		DX12_PROF_STAGE_SCOPE(DrawModResourceAssignment);
 		observedDynamicCommandState = true;
 		Bunny::ResourceCopyAdmission admission(limits, action.resource);
-		if (!mExecuteCommands || AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, &admission) ||
+		if (!mExecuteCommands)
+			return;
+		if (action.bufferRegion) {
+			if (!mDevice || !mCommandList)
+				return;
+			const auto &copy = *action.bufferRegion;
+			auto context = mVm.Context(action.iniNamespace);
+			context.requireDeclaredVariables = true;
+			using Parser = MigotoCommandVmUtils::ExpressionParser;
+			Parser start(copy.offset, context, Parser::Mode::Validated);
+			Parser length(copy.length, context, Parser::Mode::Validated);
+			const double offsetBytes = start.Parse();
+			const double lengthBytes = length.Parse();
+			const auto region = migoto::ReadBufferRegion(offsetBytes, lengthBytes);
+			if (!region || !start.ok || !length.ok)
+				return;
+			if (!mComputeSession)
+				mComputeSession = std::make_unique<DX12CustomComputeSession>();
+			if (DX12CopyCustomComputeBuffer(mDevice, mCommandList, action.resource, copy.source, *mComputeSession, &admission, &*region))
+				mChanged = true;
+			return;
+		}
+		if (AssignNamedReference(action, mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, &admission) ||
 			TryAssignTexture(action, admission))
 			return;
 		const auto value = Bunny::IniDocumentText::Trim(action.value);
@@ -2622,6 +2644,8 @@ public:
 	// Replacement IA views start at the base of the selected Mod allocation.
 	// Save its width at assignment; a later compute command may replace it.
 	std::vector<std::pair<std::optional<unsigned>, UINT64>> mAssignedIaSizes;
+	std::vector<DX12ModIaReplacement::GameVertexBinding> mGameVertexBuffers;
+	bool SetGameVertexBuffer(const Bunny::CommandListAction &action);
 	void RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written);
 	DX12IaHashState mCurrentIaState;
 	DX12ModIaReplacement *mReplacement = nullptr;

@@ -2346,6 +2346,7 @@ ID3D12Device *AcquireModDeviceFast(ID3D12GraphicsCommandList *commandList, ID3D1
 
 
 DX12BufferProperties ResolveModBufferLayout(const Bunny::ResourceConfig &config, size_t initialSize);
+bool IsStructuredBufferType(const std::wstring &type);
 
 void BuildLoadedBufferResource(
 	ID3D12Device *device,

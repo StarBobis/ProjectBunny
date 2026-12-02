@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include "ResourcePropertyResult.h"
+#include "IniBufferRegion.h"
 #include <unordered_set>
 
 namespace Bunny {
@@ -48,9 +49,12 @@ struct DX12ComputeBufferSnapshot
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 	UINT64 resourceOffset = 0;
 	bool immutableUpload = false;
+	UINT structureStride = 0;
 };
 
 DX12ComputeBufferSnapshot DX12CaptureGameIndexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, UINT64 generation, const std::wstring &resource);
+std::optional<DX12ComputeBufferSnapshot> DX12CaptureGameVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, UINT64 generation, const std::wstring &resource);
 
 struct DX12RecordingComputeBuffer
@@ -96,7 +100,8 @@ bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 	const migoto::UavClearValues &values, DX12CustomComputeSession &session, UINT64 generation);
 
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
-	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr);
+	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session,
+	Bunny::ResourceCopyAdmission *admission = nullptr, const migoto::BufferRegion *region = nullptr);
 
 bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
