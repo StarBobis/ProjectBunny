@@ -3,6 +3,7 @@
 #include "ConfiguredTextureSlots.h"
 #include "IniLogSettings.h"
 #include "DxgiFormatNames.h"
+#include "IniResourceData.h"
 #include "DX12ModRuntimeInternal.h"
 #include "bounded_path_format.h"
 #include "DX12ShaderFixIndex.h"
@@ -2477,6 +2478,26 @@ bool LoadResourceBytes(
 		return false;
 
 	std::wstring data = Bunny::IniDocumentText::Trim(config.data);
+	const size_t separator = data.find_first_of(L" \t");
+	if (separator != std::wstring::npos && std::wstring_view(data).substr(0, separator).find(L'_') != std::wstring_view::npos) {
+		if (!ResourceConfigLooksLikeBuffer(config))
+			return false;
+		const auto format = ParseFormatString(data.substr(0, separator).c_str(), false);
+		// Format names and numeric literals are ASCII. Keep non-ASCII input in an
+		// invalid token instead of narrowing it to an unrelated digit.
+		std::string values;
+		values.reserve(data.size() - separator);
+		for (const wchar_t ch : std::wstring_view(data).substr(separator)) {
+			const char ascii = ch <= 0x7f ? static_cast<char>(ch) : '?';
+			values.push_back(ascii == '\t' ? ' ' : ascii);
+		}
+		std::istringstream tokens(std::move(values));
+		const auto warn = [&](migoto::ResourceDataWarning issue, const std::string &, float) {
+			DX12_LOG("DX12ResourceDataWarning", "\"section\":\"%S\",\"kind\":\"%s\"",
+				config.section.c_str(), issue == migoto::ResourceDataWarning::InvalidToken ? "invalid_token" : "normalized_value");
+		};
+		return migoto::ParseNumericResourceData(format, tokens, *bytes, warn) && !bytes->empty();
+	}
 	if (data.rfind(L"0x", 0) == 0 || data.rfind(L"0X", 0) == 0)
 		data = data.substr(2);
 	data.erase(std::remove_if(data.begin(), data.end(), iswspace), data.end());

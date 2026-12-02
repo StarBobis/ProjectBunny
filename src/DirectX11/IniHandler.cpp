@@ -6,6 +6,7 @@
 #include "IniHandler.h"
 #include "IniExpressionNumbers.h"
 #include "IniMaskedFlags.h"
+#include "IniResourceData.h"
 #include "User32Hooks.h"
 #include "McpAgent.h"
 
@@ -1892,151 +1893,21 @@ static void ParsePresetOverrideSections()
 	}
 }
 
-static char* type_to_format(float type)
+static void WarnResourceData(migoto::ResourceDataWarning warning, const std::string &token, float value)
 {
-	return "%f%n";
-}
-
-static char* type_to_format(unsigned int type)
-{
-	return "%u%n";
-}
-
-static char* type_to_format(signed int type)
-{
-	return "%i%n";
-}
-
-static char* type_to_format(unsigned short type)
-{
-	return "%hu%n";
-}
-
-static char* type_to_format(signed short type)
-{
-	return "%hi%n";
-}
-
-static char* type_to_format(unsigned char type)
-{
-	return "%hhu%n";
-}
-
-static char* type_to_format(signed char type)
-{
-	return "%hhi%n";
-}
-
-template <typename T>
-static std::vector<T> string_to_typed_array(std::istringstream *tokens)
-{
-	std::string token;
-	std::vector<T> list;
-	T val = 0;
-	int ret, len;
-	unsigned uval;
-
-	while (std::getline(*tokens, token, ' ')) {
-		if (token.empty())
-			continue;
-
-		ret = sscanf_s(token.c_str(), "0x%x%n", &uval, &len);
-		if (ret != 0 && ret != EOF && len == token.length()) {
-			// Reinterpret the 32bit unsigned integer as whatever
-			// type we are supposed to be returning.
-			// Classic endian bug: This conversion only works in
-			// little-endian when converting to a smaller type
-			list.push_back(*(T*)&uval);
-			continue;
-		}
-
-		ret = sscanf_s(token.c_str(), type_to_format(val), &val, &len);
-		if (ret != 0 && ret != EOF && len == token.length()) {
-			list.push_back(val);
-			continue;
-		}
-
+	switch (warning) {
+	case migoto::ResourceDataWarning::InvalidToken:
 		IniWarningW(L"String-to-typed-array parse error: %S\n", token.c_str());
-	}
-
-	return list;
-}
-
-template <typename T>
-static void ConstructInitialData(CustomResource *custom_resource, std::istringstream *tokens)
-{
-	std::vector<T> vals;
-
-	vals = string_to_typed_array<T>(tokens);
-
-	// We use malloc() here because the custom resource may realloc() the
-	// buffer to the correct size when substantiating:
-	custom_resource->initial_data_size = sizeof(T) * vals.size();
-	custom_resource->initial_data = malloc(custom_resource->initial_data_size);
-	if (!custom_resource->initial_data) {
-		custom_resource->initial_data_size = 0;
-		IniWarning("ERROR allocating initial data\n");
-		return;
-	}
-
-	memcpy(custom_resource->initial_data, vals.data(), custom_resource->initial_data_size);
-}
-
-
-static void ConstructInitialDataNorm(CustomResource *custom_resource, std::istringstream *tokens, int bytes, bool snorm)
-{
-	std::vector<float> vals;
-	union {
-		void *union_buf;
-		unsigned short *unorm16_buf;
-		signed short *snorm16_buf;
-		unsigned char *unorm8_buf;
-		signed char *snorm8_buf;
-	};
-	unsigned i;
-	float val;
-
-	vals = string_to_typed_array<float>(tokens);
-
-	// We use malloc() here because the custom resource may realloc() the
-	// buffer to the correct size when substantiating:
-	custom_resource->initial_data_size = bytes * vals.size();
-	custom_resource->initial_data = malloc(custom_resource->initial_data_size);
-	if (!custom_resource->initial_data) {
-		custom_resource->initial_data_size = 0;
-		IniWarning("ERROR allocating initial data\n");
-		return;
-	}
-
-	union_buf = custom_resource->initial_data;
-
-	for (i = 0; i < vals.size(); i++) {
-		val = vals[i];
-
-		if (isnan(val)) {
-			IniWarning("Special value unsupported as normalized integer: %f\n", val);
-			val = 0;
-		} else if (snorm) {
-			if (val < -1.0 || val > 1.0)
-				IniWarning("Value out of [-1, +1] range: %f\n", val);
-			val = max(min(val, 1.0f), -1.0f);
-		} else {
-			if (val < 0.0 || val > 1.0)
-				IniWarning("Value out of [0, +1] range: %f\n", val);
-			val = max(min(val, 1.0f), 0.0f);
-		}
-
-		if (bytes == 2) {
-			if (snorm)
-				snorm16_buf[i] = (signed short)(val * 0x7fff);
-			else
-				unorm16_buf[i] = (unsigned short)(val * 0xffff);
-		} else {
-			if (snorm)
-				snorm8_buf[i] = (signed char)(val * 0x7f);
-			else
-				unorm8_buf[i] = (unsigned char)(val * 0xff);
-		}
+		break;
+	case migoto::ResourceDataWarning::NormalizedNaN:
+		IniWarning("Special value unsupported as normalized integer: %f\n", value);
+		break;
+	case migoto::ResourceDataWarning::SignedRange:
+		IniWarning("Value out of [-1, +1] range: %f\n", value);
+		break;
+	case migoto::ResourceDataWarning::UnsignedRange:
+		IniWarning("Value out of [0, +1] range: %f\n", value);
+		break;
 	}
 }
 
@@ -2071,8 +1942,6 @@ static void ConstructInitialDataString(CustomResource *custom_resource, std::str
 static void ParseResourceInitialData(CustomResource *custom_resource, const wchar_t *section)
 {
 	std::string setting, token;
-	int format_size = 0;
-	int format_type = 0;
 	DXGI_FORMAT format;
 
 	if (!GetIniStringAndLog(section, L"data", NULL, &setting))
@@ -2115,100 +1984,21 @@ static void ParseResourceInitialData(CustomResource *custom_resource, const wcha
 		tokens.seekg(0);
 	}
 
-	switch (format) {
-	case DXGI_FORMAT_R32G32B32A32_FLOAT:
-	case DXGI_FORMAT_R32G32B32_FLOAT:
-	case DXGI_FORMAT_R32G32_FLOAT:
-	case DXGI_FORMAT_D32_FLOAT:
-	case DXGI_FORMAT_R32_FLOAT:
-		ConstructInitialData<float>(custom_resource, &tokens);
-		break;
-
-	case DXGI_FORMAT_R32G32B32A32_UINT:
-	case DXGI_FORMAT_R32G32B32_UINT:
-	case DXGI_FORMAT_R32G32_UINT:
-	case DXGI_FORMAT_R32_UINT:
-		ConstructInitialData<unsigned int>(custom_resource, &tokens);
-		break;
-
-	case DXGI_FORMAT_R32G32B32A32_SINT:
-	case DXGI_FORMAT_R32G32B32_SINT:
-	case DXGI_FORMAT_R32G32_SINT:
-	case DXGI_FORMAT_R32_SINT:
-		ConstructInitialData<signed int>(custom_resource, &tokens);
-		break;
-
-	// TODO: 16-bit floats:
-	// case DXGI_FORMAT_R16G16B16A16_FLOAT:
-	// case DXGI_FORMAT_R16G16_FLOAT:
-	// case DXGI_FORMAT_R16_FLOAT:
-	// 	break;
-
-	case DXGI_FORMAT_R16G16B16A16_UNORM:
-	case DXGI_FORMAT_R16G16_UNORM:
-	case DXGI_FORMAT_D16_UNORM:
-	case DXGI_FORMAT_R16_UNORM:
-		ConstructInitialDataNorm(custom_resource, &tokens, 2, false);
-		break;
-
-	case DXGI_FORMAT_R16G16B16A16_SNORM:
-	case DXGI_FORMAT_R16G16_SNORM:
-	case DXGI_FORMAT_R16_SNORM:
-		ConstructInitialDataNorm(custom_resource, &tokens, 2, true);
-		break;
-
-	case DXGI_FORMAT_R16G16B16A16_UINT:
-	case DXGI_FORMAT_R16G16_UINT:
-	case DXGI_FORMAT_R16_UINT:
-		ConstructInitialData<unsigned short>(custom_resource, &tokens);
-		break;
-
-	case DXGI_FORMAT_R16G16B16A16_SINT:
-	case DXGI_FORMAT_R16G16_SINT:
-	case DXGI_FORMAT_R16_SINT:
-		ConstructInitialData<signed short>(custom_resource, &tokens);
-		break;
-
-	case DXGI_FORMAT_R8G8B8A8_UNORM:
-	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-	case DXGI_FORMAT_R8G8_UNORM:
-	case DXGI_FORMAT_R8_UNORM:
-	case DXGI_FORMAT_A8_UNORM:
-	case DXGI_FORMAT_R8G8_B8G8_UNORM:
-	case DXGI_FORMAT_G8R8_G8B8_UNORM:
-	case DXGI_FORMAT_B8G8R8A8_UNORM:
-	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-	// TODO: Not positive if I want to auto-expand the unused field to 0,
-	// or parse it like the A8 versions. Putting off the decision:
-	//	case DXGI_FORMAT_B8G8R8X8_UNORM:
-	//	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-		ConstructInitialDataNorm(custom_resource, &tokens, 1, false);
-		break;
-
-	case DXGI_FORMAT_R8G8B8A8_SNORM:
-	case DXGI_FORMAT_R8G8_SNORM:
-	case DXGI_FORMAT_R8_SNORM:
-		ConstructInitialDataNorm(custom_resource, &tokens, 1, true);
-		break;
-
-	case DXGI_FORMAT_R8G8B8A8_UINT:
-	case DXGI_FORMAT_R8G8_UINT:
-	case DXGI_FORMAT_R8_UINT:
-		ConstructInitialData<unsigned char>(custom_resource, &tokens);
-		break;
-
-	case DXGI_FORMAT_R8G8B8A8_SINT:
-	case DXGI_FORMAT_R8G8_SINT:
-	case DXGI_FORMAT_R8_SINT:
-		ConstructInitialData<signed char>(custom_resource, &tokens);
-		break;
-
-	// TODO: case DXGI_FORMAT_R1_UNORM:
-
-	default:
+	std::vector<unsigned char> bytes;
+	if (!migoto::ParseNumericResourceData(format, tokens, bytes, WarnResourceData)) {
 		IniWarningW(L"Unsupported format %S for specifying initial data\n - [%ls]\n", token.c_str(), section);
 		return;
 	}
+	// CustomResource owns a malloc allocation and may realloc it at creation time.
+	custom_resource->initial_data_size = bytes.size();
+	custom_resource->initial_data = malloc(bytes.size());
+	if (!custom_resource->initial_data) {
+		custom_resource->initial_data_size = 0;
+		IniWarning("ERROR allocating initial data\n");
+		return;
+	}
+	if (!bytes.empty())
+		memcpy(custom_resource->initial_data, bytes.data(), bytes.size());
 }
 
 static CustomResource* ParseResourceSection(const wchar_t* section_name, const wchar_t* resource_id_suffix)

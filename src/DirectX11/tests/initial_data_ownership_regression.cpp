@@ -70,6 +70,7 @@ public:
             "[PoolF109Saved]\npool_size=8\ntype=Buffer\nformat=R32_UINT\ndata=0x11223344\n"
             "[PoolF109Alias]\npool_size=8\n"
             "[PoolF109Lazy]\npool_size=2\ntype=Buffer\nformat=R32_UINT\ndata=0x55667788\n"
+            "[ResourceF109Components]\ntype=Buffer\nformat=R32_UINT\ndata=R8G8B8A8_SNORM -1 -0.5 0x3f800000 0\n"
             "[PoolF109Grow]\npool_size=2\ntype=Buffer\nformat=R32_UINT\ndata=0x11223344\nbyte_width=16\n";
         out.close();
         require_batch(out.good(), "F109: write complete production INI");
@@ -274,6 +275,12 @@ void run_initial_data_ownership_regression()
     BatchDevice device;
     OwnershipConfig config;
     config.load();
+    auto& components = customResources.at(L"resourcef109components");
+    const std::vector<unsigned char> expected{0x81, 0xc1, 0x7f, 0};
+    require_batch(components.initial_data_size == expected.size() && components.initial_data &&
+        !std::memcmp(components.initial_data, expected.data(), expected.size()), "F109: typed component scaling and raw bits");
+    components.Substantiate(device.native.Get(), D3D11_BIND_SHADER_RESOURCE, static_cast<D3D11_RESOURCE_MISC_FLAG>(0));
+    require_batch(read_buffer(device, components.resource, 4) == expected, "F109: typed initialization reaches the WARP resource");
     test_copy_desc_snapshot(device);
     test_lazy_element_snapshot();
     test_byte_width_growth(device);
