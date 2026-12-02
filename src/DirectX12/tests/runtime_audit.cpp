@@ -6217,7 +6217,13 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 			"[ResourceBadStructure]\ntype=StructuredBuffer\narray=2\ndata=010203\n"
 			"[ResourcePartialStructure]\ntype=StructuredBuffer\nbyte_width=6\ndata=01020304\n"
 			"[ResourcePartialExplicit]\ntype=StructuredBuffer\nstride=4\nbyte_width=6\ndata=01020304\n"
-			"[ResourcePartialPlain]\ntype=Buffer\nstride=4\nbyte_width=6\ndata=01020304\n";
+			"[ResourcePartialPlain]\ntype=Buffer\nstride=4\nbyte_width=6\ndata=01020304\n"
+			"[ResourceTypedFloats]\ntype=StructuredBuffer\nstride=8\ndata=R32G32_FLOAT 1.5 0x80000000\n"
+			"[ResourceTypedSigned]\ntype=Buffer\nformat=R8_UINT\ndata=dxgi_format_r16_sint -32768 bad 32767 0xffff\n"
+			"[ResourceTypedNorm]\ntype=Buffer\ndata=R8G8B8A8_SNORM -2 -0.5 0x3f800000 nan\n"
+			"[ResourceTypedUnsigned]\ntype=Buffer\nbyte_width=5\ndata=R32_UINT 4294967295 256\n"
+			"[ResourceUnsupportedInline]\ntype=Buffer\nbyte_width=4\ndata=R16_FLOAT 1.0\n"
+			"[ResourceInvalidInline]\ntype=Buffer\nbyte_width=4\ndata=R32_FLOAT broken\n";
 	}
 	const bool loaded = DX12ModRuntimeLoad(path.c_str());
 	std::filesystem::remove(path);
@@ -6249,6 +6255,8 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 		L"ResourceNegativeAlias", L"ResourceUnknownElement", L"ResourceOverflow", L"ResourceBadStructure",
 		L"ResourcePartialStructure", L"ResourcePartialExplicit"})
 		Require(!EnsureLoadedResourceForCommandList(device, name), "invalid buffer size rejects initial data");
+	for (const auto *name : {L"ResourceUnsupportedInline", L"ResourceInvalidInline"})
+		Require(!EnsureLoadedResourceForCommandList(device, name), "invalid typed initializer cannot become a zero buffer");
 
 	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	const auto verifyInitialData = [&](const wchar_t *name, UINT stride, std::initializer_list<unsigned char> expected) {
@@ -6276,12 +6284,20 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 	verifyInitialData(L"ResourceNoOverrides", 0, {1, 2, 3});
 	verifyInitialData(L"ResourceWidthWins", 0, {1, 0, 0, 0});
 	verifyInitialData(L"ResourcePartialPlain", 4, {1, 2, 3, 4, 0, 0});
+	verifyInitialData(L"ResourceTypedFloats", 8, {0, 0, 0xc0, 0x3f, 0, 0, 0, 0x80});
+	verifyInitialData(L"ResourceTypedSigned", 0, {0, 0x80, 0xff, 0x7f, 0xff, 0xff});
+	verifyInitialData(L"ResourceTypedNorm", 0, {0x81, 0xc1, 0x7f, 0});
+	verifyInitialData(L"ResourceTypedUnsigned", 0, {0xff, 0xff, 0xff, 0xff, 0});
+	Require(EnsureLoadedResourceForPreSkin(device, L"ResourceTypedSigned")->format == DXGI_FORMAT_R8_UINT &&
+		EnsureLoadedResourceForPreSkin(device, L"ResourceTypedFloats")->format == DXGI_FORMAT_UNKNOWN,
+		"the inline numeric format only controls initialization bytes");
 	{
 		std::ofstream ini(path);
 		ini << "[ResourceClothDecision]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=7\n"
 			"[Constants]\nglobal $buffer_words=5\n"
 			"[ResourceFileCut]\ntype=Buffer\nformat=R8_UINT\narray=2\nbyte_width=$buffer_words+1\nfilename="
-			<< file.filename().string() << "\n[ResourceZeroWidth]\ntype=Buffer\nstride=0x2\narray=2\ndata=0506\n";
+			<< file.filename().string() << "\n[ResourceZeroWidth]\ntype=Buffer\nstride=0x2\narray=2\ndata=0506\n"
+			"[ResourceInvalidInline]\ntype=Buffer\ndata=R16_UNORM 2 0.5 -1\n";
 	}
 	const bool reloaded = DX12ModRuntimeReload(DX12ModLoadReason::UserReload, path.c_str());
 	std::filesystem::remove(path);
@@ -6289,6 +6305,7 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 	verify(L"ResourceClothDecision", 7 * 16, DXGI_FORMAT_R32G32B32A32_FLOAT);
 	verifyInitialData(L"ResourceFileCut", 0, {'A', 'B', 'C', 'D', 0, 0});
 	verifyInitialData(L"ResourceZeroWidth", 2, {5, 6, 0, 0});
+	verifyInitialData(L"ResourceInvalidInline", 0, {0xff, 0xff, 0xff, 0x7f, 0, 0});
 	std::filesystem::remove(file);
 }
 
