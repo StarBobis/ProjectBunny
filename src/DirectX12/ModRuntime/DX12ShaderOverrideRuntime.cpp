@@ -2193,6 +2193,7 @@ void DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 		return;
 	using Kind = Bunny::CommandListActionKind;
 	DX12ModIaReplacement::GameShaderInvocation invocation;
+	std::optional<DX12ComputeBufferSnapshot> indexBuffer;
 	if (spec.hasTopology)
 		invocation.topology = Bunny::DX12CustomShaderPipelineAssembler::TopologyForBind(spec.topology, spec.patchControlPoints);
 	CommandVmRunScope scope(&mVm, false);
@@ -2206,10 +2207,18 @@ void DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 				return false;
 			} else if (action.kind == Kind::SignalPreset && action.presetCommand) {
 				invocation.presets.push_back(action.presetCommand);
+			} else if (action.kind == Kind::SetIndexBuffer) {
+				indexBuffer = DX12CaptureGameIndexBuffer(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action.resource);
 			} else if (action.kind == Kind::Draw || action.kind == Kind::DrawIndexed) {
-				DX12ModIaReplacement::DrawCall draw;
+				DX12ModIaReplacement::GameShaderDraw draw;
 				if (!ResolveDraw(action, draw) || !draw.count || (draw.explicitInstances && !draw.instanceCount))
 					continue;
+				if (draw.indexed && indexBuffer) {
+					if (!indexBuffer->resource)
+						continue;
+					draw.indexResource = indexBuffer->resource;
+					draw.indexView = {draw.indexResource->GetGPUVirtualAddress(), static_cast<UINT>(indexBuffer->byteWidth), indexBuffer->format};
+				}
 				if (!draw.explicitInstances)
 					draw.instanceCount = 1;
 				draw.explicitInstances = true;

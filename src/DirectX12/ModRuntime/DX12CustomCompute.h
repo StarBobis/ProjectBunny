@@ -50,6 +50,9 @@ struct DX12ComputeBufferSnapshot
 	bool immutableUpload = false;
 };
 
+DX12ComputeBufferSnapshot DX12CaptureGameIndexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, UINT64 generation, const std::wstring &resource);
+
 struct DX12RecordingComputeBuffer
 {
 	DX12ComputeBufferSnapshot view;

@@ -318,9 +318,13 @@ public:
 		UINT groupsY = 0;
 		UINT groupsZ = 0;
 	};
+	struct GameShaderDraw : DrawCall {
+		Microsoft::WRL::ComPtr<ID3D12Resource> indexResource;
+		D3D12_INDEX_BUFFER_VIEW indexView{};
+	};
 	struct GameShaderInvocation {
 		D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-		std::vector<DrawCall> draws;
+		std::vector<GameShaderDraw> draws;
 		std::vector<std::shared_ptr<const Bunny::PresetCommand>> presets;
 	};
 	std::vector<GameShaderInvocation> gameShaders;

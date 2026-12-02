@@ -40,11 +40,22 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 			"float4 main():SV_Target{return float4(0,0,green,1);}");
 	};
 	setPost(false);
+	const auto writeLocalIndices = [&](bool degenerate) {
+		const std::array<UINT16, 3> words{0, static_cast<UINT16>(degenerate ? 0 : 1), static_cast<UINT16>(degenerate ? 0 : 2)};
+		std::ofstream(dir / "visible.ib", std::ios::binary).write(reinterpret_cast<const char *>(words.data()), sizeof(words));
+	};
+	writeLocalIndices(false);
+	const std::array<UINT, 4> degenerate{};
+	std::ofstream(dir / "degenerate.ib", std::ios::binary).write(reinterpret_cast<const char *>(degenerate.data()), sizeof(degenerate));
 	std::ostringstream config;
-	config << "global $pre=0\nglobal $post=0\nglobal $indexed=0\nglobal $missing=0\nglobal $hit=0\nglobal $wrong=0\n"
+	config << "global $pre=0\nglobal $post=0\nglobal $indexed=0\nglobal $missing=0\nglobal $hit=0\nglobal $wrong=0\nglobal $localib=0\n"
 		"[PresetPair]\nunique_triggers_required=2\n$hit=7\n[PresetWrong]\n$wrong=8\n"
 		"[ShaderOverrideGame]\nhash=" << std::hex << DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)
-		<< "\nrun=CustomShaderPre\npost run=CustomShaderPost\nrun=CustomShaderIndexed\nrun=CustomShaderMissing\n"
+		<< "\nrun=CustomShaderPre\npost run=CustomShaderPost\nrun=CustomShaderIndexed\nrun=CustomShaderMissing\npost run=CustomShaderLocalIb\n"
+		"[ResourceVisible]\nformat=R16_UINT\nfilename=visible.ib\n[ResourceDegenerate]\nformat=R32_UINT\nfilename=degenerate.ib\n"
+		"[CustomShaderLocalIb]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\n"
+		"if $localib == 1\nib=ref ResourceVisible\ndrawindexed=3,0,0\nib=ResourceDegenerate\ndrawindexed=3,0,0\nendif\n"
+		"if $localib == 2\nib=ResourceVisible\ndrawindexed=3,1,0\nib=null\ndrawindexed=3,1,0\nib=ResourceMissingIb\ndrawindexed=3,1,0\nendif\n"
 		"[CustomShaderPre]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\nif $pre\npreset=Pair\ndraw=3,0\nendif\n"
 		"[CustomShaderPost]\nvs=custom-vs.hlsl\nps=post.hlsl\ncull=none\nif $post\npost preset=Pair\ndraw=3,0\nendif\n"
 		"[CustomShaderIndexed]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\ntopology=triangle_strip\nif $indexed\ndrawindexed=4,0,0\nendif\n"
@@ -100,7 +111,10 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 			Vm::SetGlobal(L"$post", post);
 			Vm::SetGlobal(L"$indexed", indexed);
 			Vm::SetGlobal(L"$missing", x == 4);
-			if (x == 3)
+			Vm::SetGlobal(L"$localib", x == 6 ? 1 : x == 7 ? 2 : 0);
+			if (x == 8)
+				native->DrawIndexedInstanced(3, 1, 1, 0, 0); // Game IB restored after scoped draws and failed bindings.
+			else if (x == 3)
 				native->DrawInstanced(3, 1, 0, 0); // Follow the post draw without re-binding the game's PSO.
 			else
 				list->DrawInstanced(3, 1, 0, 0);
@@ -111,6 +125,9 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		pixel(3, 0, false, false, false);
 		pixel(4, 0, false, false, false);
 		pixel(5, 1, false, false, true);
+		pixel(6, 1, false, false, false);
+		pixel(7, 1, false, false, false);
+		pixel(8, 0, false, false, false);
 	};
 	const auto finish = [&](List &game) {
 		auto *list = game.list.Get();
@@ -141,8 +158,9 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		std::printf("\n");
 		return pixels;
 	};
-	const auto checkColors = [&](List &game, UINT postColor) {
-		Require(submit(game) == std::array<UINT,width>{0xff0000ff, 0xff00ff00, postColor, 0xff00ff00, 0xff00ff00, 0xff0000ff},
+	const auto checkColors = [&](List &game, UINT postColor, UINT indexedColor) {
+		Require(submit(game) == std::array<UINT,width>{0xff0000ff, 0xff00ff00, postColor, 0xff00ff00, 0xff00ff00, 0xff0000ff,
+			indexedColor, 0, 0xff00ff00},
 			"custom stages respect the game target, pre/post order, original PSO and indexed bindings");
 	};
 	Vm::State vm;
@@ -159,19 +177,20 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	finish(old);
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$hit") == 0 && vm.Evaluate(L"$wrong") == 0, "recording alone cannot trigger an unsubmitted game shader");
-	checkColors(old, 0xffff0000);
+	checkColors(old, 0xffff0000, 0xff0000ff);
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$hit") == 7 && vm.Evaluate(L"$wrong") == 0, "two submitted independent shaders trigger only the admitted preset");
 	setPost(true);
+	writeLocalIndices(true);
 	Require(DX12ModRuntimeReload(DX12ModLoadReason::UserReload, ini.c_str()), "reload game graphics shaders via F10");
 	DX12HotPathState::Update();
-	checkColors(old, 0xffff0000);
+	checkColors(old, 0xffff0000, 0xff0000ff);
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$hit") == 0, "the previous recording retains its PSO and cannot signal the reloaded preset");
 	List fresh(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	record(fresh);
 	finish(fresh);
-	checkColors(fresh, 0xff00ffff);
+	checkColors(fresh, 0xff00ffff, 0);
 	Check(chain->Present(0, 0));
 	Require(vm.Evaluate(L"$hit") == 7 && vm.Evaluate(L"$wrong") == 0, "newly recorded work uses the reloaded graphics and signals");
 	Drain(device, queue); // Present can queue a flip after the last draw fence.
@@ -247,7 +266,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 			0xff00ff00,0xff00ffff,0xff00ff00}, "explicit topology, bundle invalidation, rebinding and native game restoration");
 	}
 	LoadPresentFixture(ini, "");
-	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl", L"strip.hlsl"})
+	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl", L"strip.hlsl", L"visible.ib", L"degenerate.ib"})
 		std::filesystem::remove(dir / name);
 	std::filesystem::remove(dir);
 }
