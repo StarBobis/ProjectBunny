@@ -76,21 +76,25 @@ $zoom = 2
 
 ### 让变量平滑变化
 
-下面的长按键会在 200 毫秒内将 `$zoom` 从当前值过渡到 2。松开时，用 300 毫秒回到按下前的目标值。时间以毫秒计，曲线可选 `linear`（默认）或 `cosine`。
+下面的长按键会在 200 毫秒内将 `$zoom` 从 1 过渡到 2，同时将着色器读取的 `IniParams[31].x` 从 0 过渡到 0.75。松开时，两个值用 300 毫秒回到按下前的目标值。时间以毫秒计，曲线可选 `linear`（默认）或 `cosine`。
 
 ```ini
 [Constants]
 global $zoom = 1
+x31 = 0
 
 [KeyZoom]
 key = RBUTTON
 type = hold
 $zoom = 2
+x31 = 0.75
 transition = 200
 transition_type = cosine
 release_transition = 300
 release_transition_type = cosine
 ```
+
+`x31`、`y31`、`z31` 和 `w31` 可独立设置。省略编号的 `x` 等同于 `x0`。在 `activate`、`hold` 和 `toggle` 中，分量的目标值也可以使用加载配置时求值的表达式。在 `cycle` 中填写按档位排列的数值，例如 `x31 = 0, 0.5, 1`。中间留空的档位会保留该分量的当前值。按键和 Preset 同时覆盖一个分量时，最后一个释放后会恢复最初保存的值。
 
 `run` 的普通命令在按下时执行，可以读取过渡开始前的值。对于 `activate` 和 `cycle`，`post` 命令在本帧变量更新后执行一次。过渡时间为零时，它能读到目标值。过渡仍在进行时，它读到第一帧的值。对于 `hold` 和 `toggle`，`post` 在松开或关闭时执行，读取恢复前的值。
 

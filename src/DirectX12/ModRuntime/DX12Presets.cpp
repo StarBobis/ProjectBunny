@@ -77,21 +77,17 @@ void ReadPresetSettings(Presets &presets, const IniDocument &ini, std::vector<st
 				continue;
 			}
 			auto text = value(entry);
-			float number;
-			if (!migoto::ReadIniFloatLiteral(text.c_str(), number)) {
-				const auto parsed = Vm::ReadStaticIniExpression(text, entry.iniNamespace, huntingMode, &declarations);
-				if (!parsed) {
-					warnings.push_back(name + L": invalid scalar " + entry.value);
-					continue;
-				}
-				number = *parsed;
+			const auto number = Vm::ReadStaticIniFloat(text, entry.iniNamespace, huntingMode, &declarations);
+			if (!number) {
+				warnings.push_back(name + L": invalid scalar " + entry.value);
+				continue;
 			}
 			if (number == FLT_MAX)
 				continue;
 			auto target = iniParam ? Vm::NormalizeVariableName(key) : found->first;
 			auto &variable = targets[target];
 			variable.target = target;
-			variable.fixedTarget = number;
+			variable.values = {{{}, number}};
 		}
 		for (auto &[target, variable] : targets)
 			binding.variables.push_back(std::move(variable));

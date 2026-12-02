@@ -792,6 +792,58 @@ void TestKeyTransitionClock()
 	Vm::ClearGlobals();
 }
 
+void TestKeyIniParamCycles()
+{
+	using Keys = Bunny::MigotoKeyBindingUtils;
+	using Vm = MigotoCommandVmUtils;
+	Bunny::IniDocument doc;
+	Require(doc.Parse(L"[KeyTint]\nkey=A\nback=B\ntype=cycle\nx=10,20prefix,30\ny511=,4\nz0=bad,5,\n"
+		L"w0=3.402823466e38,6,7\ntransition=100\ntransition_type=linear,cosine\n"
+		L"[KeyToggle]\nkey=T\ntype=toggle\nX00=12\nx0=16\nx00=22\ny511=unknown\nx-1=9\n"),
+		"parse component cycle and toggle");
+	std::vector<Keys::Binding> bindings;
+	std::vector<std::wstring> warnings;
+	Keys::ParseSections(doc, &bindings, &warnings);
+	Require(warnings.size() == 2, "report invalid cycle field and static component target");
+	Vm::ClearGlobals();
+	Vm::State vm;
+	Keys::FrameState state;
+	const auto frame = [&](ULONGLONG tick, int pressed) {
+		Keys::ProcessBindings(bindings, state, [pressed](int key) { return key == pressed; }, {},
+			[](const std::wstring &, bool) {}, [tick] { return tick; });
+	};
+	vm.AssignSymbol(L"y511", L"8");
+	vm.AssignSymbol(L"z0", L"9");
+	vm.AssignSymbol(L"w0", L"11");
+	frame(100, 'A');
+	frame(150, 0);
+	Require(vm.Evaluate(L"x0") == 5 && vm.Evaluate(L"y511") == 8 && vm.Evaluate(L"z0") == 9 &&
+		vm.Evaluate(L"w0") == 11, "linear fade leaves empty, invalid and FLT_MAX fields alone");
+	frame(160, 'A');
+	frame(185, 0);
+	const double quarterCosine = (1.0 - std::cos(3.141592653589793 / 4.0)) / 2.0;
+	Require(std::abs(vm.Evaluate(L"x0") - (5 + 15 * quarterCosine)) < 1e-5,
+		"smart cycle matches the pending destination and retargets from the visible component");
+	frame(260, 0);
+	Require(vm.Evaluate(L"x0") == 20 && vm.Evaluate(L"y511") == 4 && vm.Evaluate(L"z0") == 5 &&
+		vm.Evaluate(L"w0") == 6, "independent component columns reach their exact endpoints");
+	frame(270, 'A');
+	frame(370, 0);
+	Require(vm.Evaluate(L"x0") == 30 && vm.Evaluate(L"y511") == 4 && vm.Evaluate(L"z0") == 5 &&
+		vm.Evaluate(L"w0") == 7, "shorter component and duration columns repeat the last field");
+	frame(380, 'B');
+	frame(480, 0);
+	Require(vm.Evaluate(L"x0") == 20, "reverse cycle returns to the preceding component target");
+	frame(490, 'T');
+	Require(vm.Evaluate(L"x0") == 12 && vm.Evaluate(L"y511") == 4 && state.saves.size() == 1,
+		"the last alias selects its first setting and only the valid component acquires a toggle owner");
+	frame(500, 0);
+	frame(510, 'T');
+	Require(vm.Evaluate(L"x0") == 20 && state.saves.empty() && state.pending.empty(),
+		"toggling off releases the component's original value");
+	Vm::ClearGlobals();
+}
+
 void TestHuntingKeyBindings()
 {
 	using Keys = DX12HuntingHotkeys;
@@ -2660,8 +2712,9 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 	port.connected = true;
 	Vm::State vm;
 	std::ofstream(root) << "[Constants]\nglobal $tone=2\nglobal $seen=0\nglobal $shader_calls=0\n"
-		"[KeyTone]\nkey=XB2_A\ntype=hold\n$tone=5\nrun=CommandListTone\n"
-		"[CommandListTone]\npreset=Tone\nrun=CustomShaderOnce\n[PresetTone]\n$tone=9\nrun=CommandListTwice\n"
+		"global $key_target=4\n$key_target=40\nx0=3\n"
+		"[KeyTone]\nkey=XB2_A\ntype=hold\n$tone=5\nX=$key_target+1\nrun=CommandListTone\n"
+		"[CommandListTone]\npreset=Tone\nrun=CustomShaderOnce\n[PresetTone]\n$tone=9\nx00=7\nrun=CommandListTwice\n"
 		"[CommandListTwice]\nrun=CustomShaderOnce\nrun=CustomShaderOnce\n"
 		"[CustomShaderOnce]\nmax_executions_per_frame=1\n$shader_calls=$shader_calls+1\n"
 		"[Present]\n$seen=$tone\nrun=CustomShaderOnce\n";
@@ -2669,13 +2722,14 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 		"load overlapping Key and Preset on the WARP swap chain");
 	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
 	Check(chain->Present(0, 0));
-	Require(vm.Evaluate(L"$seen") == 9 && vm.Evaluate(L"$shader_calls") == 1,
+	Require(vm.Evaluate(L"$seen") == 9 && vm.Evaluate(L"x0") == 7 && vm.Evaluate(L"$shader_calls") == 1,
 		"a key, its preset callback and Present share one shader execution before the frame advances");
 	Check(chain->Present(0, 0));
-	Require(vm.Evaluate(L"$seen") == 5, "preset release restores the held key transition target");
+	Require(vm.Evaluate(L"$seen") == 5 && vm.Evaluate(L"x0") == 5 && vm.Evaluate(L"$key_target") == 40,
+		"preset release restores both held key targets, including the component evaluated before Constants");
 	port.state.Gamepad.wButtons = 0;
 	Check(chain->Present(0, 0));
-	Require(vm.Evaluate(L"$seen") == 2, "the last Key or Preset owner restores the original scalar");
+	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"x0") == 3, "the final Key owner restores the scalar and component");
 	std::ofstream(root) << "[Constants]\n" << migoto::tests::keyAbortIni;
 	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial, Source::Read),
 		"load nested Key aborts on the WARP swap chain");
@@ -2763,13 +2817,13 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 			"WARP pre/post order, shared local, nested inherited and explicit phases");
 	}
 	port.state.Gamepad.wButtons = 0;
-	std::ofstream(root) << "[Constants]\nglobal $v=2\n[KeyTimed]\nkey=XB2_A\ntype=hold\n"
-		"$v=10\ntransition=1000000\nrelease_transition=1000000\nrelease_transition_type=cosine\n";
+	std::ofstream(root) << "[Constants]\nglobal $v=2\nz511=12\n[KeyTimed]\nkey=XB2_A\ntype=hold\n"
+		"$v=10\nz511=28\ntransition=1000000\nrelease_transition=1000000\nrelease_transition_type=cosine\n";
 	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload, Source::Read),
 		"reload timed transition");
 	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
 	Check(chain->Present(0, 0));
-	Require(vm.Evaluate(L"$v") < 2.1 && gKeyFrame.saves.size() == 1, "timed hold starts on Present");
+	Require(vm.Evaluate(L"$v") < 2.1 && vm.Evaluate(L"z511") < 12.1 && gKeyFrame.saves.size() == 2, "timed hold starts on Present");
 	const auto settings = dir / L"d3dx_user.ini";
 	HANDLE exclusive = CreateFileW(settings.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
 	Require(exclusive != INVALID_HANDLE_VALUE, "create exclusively held user settings");
@@ -2780,21 +2834,29 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 		"a settings read failure preserves the active transition generation");
 	// Move only this fixture's start time. The actual Present1 clock,
 	// interpolation, write and cleanup all run through the runtime.
-	gKeyFrame.pending.at(L"$v").activation_time = GetTickCount64() - 250000;
+	auto setElapsed = [&](ULONGLONG elapsed) {
+		const auto start = GetTickCount64() - elapsed;
+		gKeyFrame.pending.at(L"$v").activation_time = start;
+		gKeyFrame.pending.at(L"z511").activation_time = start;
+	};
+	setElapsed(250000);
 	DXGI_PRESENT_PARAMETERS presentArgs{};
 	Check(chain->Present1(0, DXGI_PRESENT_TEST, &presentArgs));
-	Require(vm.Evaluate(L"$v") < 2.1, "test presentation does not publish a transition sample");
+	Require(vm.Evaluate(L"$v") < 2.1 && vm.Evaluate(L"z511") < 12.1, "test presentation does not publish a transition sample");
 	Check(chain->Present1(0, 0, &presentArgs));
-	Require(std::abs(vm.Evaluate(L"$v") - 4.0) < 0.02, "Present1 samples a running transition after failed reload");
+	Require(std::abs(vm.Evaluate(L"$v") - 4.0) < 0.02 && std::abs(vm.Evaluate(L"z511") - 16.0) < 0.04,
+		"Present1 samples both running transitions after failed reload");
 	port.connected = false;
 	Check(chain->Present(0, 0));
 	Require(gKeyFrame.saves.empty() && gKeyFrame.pending.at(L"$v").target == 2, "disconnect schedules the release destination");
-	gKeyFrame.pending.at(L"$v").activation_time = GetTickCount64() - 500000;
+	setElapsed(500000);
 	Check(chain->Present(0, 0));
-	Require(std::abs(vm.Evaluate(L"$v") - 3.0) < 0.03, "cosine release progresses across idle presentations");
-	gKeyFrame.pending.at(L"$v").activation_time = GetTickCount64() - 1000001;
+	Require(std::abs(vm.Evaluate(L"$v") - 3.0) < 0.03 && std::abs(vm.Evaluate(L"z511") - 14.0) < 0.06,
+		"cosine release progresses across idle presentations");
+	setElapsed(1000001);
 	Check(chain->Present(0, 0));
-	Require(gKeyFrame.pending.empty() && vm.Evaluate(L"$v") == 2, "release finishes on a frame with no pressed keys");
+	Require(gKeyFrame.pending.empty() && vm.Evaluate(L"$v") == 2 && vm.Evaluate(L"z511") == 12,
+		"release finishes on a frame with no pressed keys");
 	port.connected = true;
 	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload, Source::Read),
 		"reprobe the connected controller");
@@ -2806,7 +2868,8 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 		std::ofstream(root) << "[Constants]\n" << test.Config();
 		Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr,
 			DX12ModLoadReason::UserReload, Source::Read), "reload cycle config");
-		Require(vm.Evaluate(L"$phase") == 99 && vm.Evaluate(L"$score") == 0 && gKeyFrame.pending.empty() && gKeyFrame.saves.empty(),
+		Require(vm.Evaluate(L"$phase") == 99 && vm.Evaluate(L"$score") == 0 && vm.Evaluate(L"z511") == 0 &&
+			gKeyFrame.pending.empty() && gKeyFrame.saves.empty(),
 			"reload publishes fresh cycle globals and discards outgoing transitions and owners");
 		for (const auto &press : test.presses) {
 			if (press.externalValue)
@@ -3531,23 +3594,27 @@ void TestPresetsOnPresent(ID3D12Device *device, IDXGISwapChain1 *chain, IDXGISwa
 	Require(vm.Evaluate(L"$caller_signal") == 5, "the drawing caller can signal a preset before recording a deferred element");
 	Require(vm.Evaluate(L"$body_signal") == 0, "an unsubmitted element recording cannot signal a preset");
 
-	load("global $fade=2\npreset=Fade\n[PresetFade]\n$fade=10\n$invalid=4\n"
+	load("global $fade=2\ny511=3\npreset=Fade\n[PresetFade]\n$fade=10\ny511=19\n$invalid=4\n"
 		"transition=100\ntransition_type=cosine\nrelease_transition=100\n");
 	const auto sample = [](ULONGLONG tick) {
 		Bunny::UpdatePresets(gPresets, gKeyFrame, [](const auto &, bool) {}, [tick] { return tick; });
 	};
 	sample(1000);
 	gKeyFrame.Update(1025);
-	Require(std::abs(vm.Evaluate(L"$fade") - (6.0 - 4.0 * std::cos(3.141592653589793 / 4.0))) < 0.0001,
-		"a preset schedules its parsed cosine duration using the same transition engine as keys");
+	const auto quarterCosine = (1.0 - std::cos(3.141592653589793 / 4.0)) / 2.0;
+	Require(std::abs(vm.Evaluate(L"$fade") - (2 + 8 * quarterCosine)) < 0.0001 &&
+		std::abs(vm.Evaluate(L"y511") - (3 + 16 * quarterCosine)) < 0.0001,
+		"a preset schedules both the scalar and component with its parsed cosine duration");
 	gKeyFrame.Update(1050);
 	sample(1050);
 	gKeyFrame.Update(1100);
-	Require(vm.Evaluate(L"$fade") == 4, "releasing during a fade starts from the current value with its own linear duration");
+	Require(vm.Evaluate(L"$fade") == 4 && vm.Evaluate(L"y511") == 7,
+		"releasing during a fade starts from each current value with its own linear duration");
 	gKeyFrame.Update(1150);
 	bool missing = false;
 	Vm::LookupVariable({}, L"$invalid", nullptr, &missing);
-	Require(vm.Evaluate(L"$fade") == 2 && missing, "the release restores the original scalar without creating undeclared targets");
+	Require(vm.Evaluate(L"$fade") == 2 && vm.Evaluate(L"y511") == 3 && missing,
+		"the release restores the original scalar and component without creating undeclared targets");
 
 	load("global $limited_runs=0\nglobal $limited_posts=0\nglobal $gpu_leak=0\npreset=Trigger\n"
 		"[PresetTrigger]\nrun=CommandListActivate\n[CommandListActivate]\nrun=CustomShaderScalar\n"
@@ -3785,6 +3852,31 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		Require(pixels == std::array<UINT, 2>{color, color},
 			"Present PS samples only the selected IniParams register after reload");
 	}
+	RecordedControllers::hardware = {};
+	auto &fadeController = RecordedControllers::hardware.slots[1];
+	fadeController.connected = true;
+	std::ofstream(root) << "[Constants]\nx7=0\n[KeyFade]\nkey=XB2_A\ntype=hold\nx7=1\ntransition=1000000\n"
+		"[Present]\npost run=CustomShaderParams\n[CustomShaderParams]\n"
+		"vs=params-vs.hlsl\nps=params-ps.hlsl\ncull=none\ndraw=3,0\n";
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload, RecordedControllers::Read),
+		"load a Key-driven IniParams shader");
+	DX12HotPathState::Update();
+	fadeController.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
+	auto readRed = [&] {
+		Check(chain->Present(0, 0));
+		const auto pixels = ReadPresentPixels(device, queue, chain3.Get());
+		Require(pixels[0] == pixels[1] && (pixels[0] & 0xffffff00u) == 0xff000000u,
+			"only the shader channel bound to the configured IniParams register changes");
+		return pixels[0] & 0xffu;
+	};
+	Require(readRed() == 0, "shader sees the initial component at activation");
+	gKeyFrame.pending.at(L"x7").activation_time = GetTickCount64() - 500000;
+	const auto halfway = readRed();
+	Require(halfway >= 127 && halfway <= 128, "shader samples the halfway component after the next Present");
+	gKeyFrame.pending.at(L"x7").activation_time = GetTickCount64() - 1000001;
+	Require(readRed() == 255, "shader sees the completed component");
+	fadeController.state.Gamepad.wButtons = 0;
+	Require(readRed() == 0, "shader sees the restored component on release");
 	std::ofstream(dir / "params-ordinary.hlsl") <<
 		"Texture2D<float4> tex:register(t120);Texture1D<float4> params:register(t31);"
 		"float4 main():SV_Target{return float4(tex.Load(int3(0,0,0)).r,params.Load(int2(7,0)).x,0,1);}";
@@ -9924,6 +10016,7 @@ int main(int argc, char **argv)
 		TestControllerInputs();
 		TestSharedModTriggers();
 		TestKeyTransitionClock();
+		TestKeyIniParamCycles();
 		TestWipeUserConfig();
 		TestLogicalExpressions();
 		TestGraphicsConstants();
