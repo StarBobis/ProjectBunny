@@ -3318,7 +3318,7 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		std::filesystem::remove(dir / name);
 }
 
-ComPtr<ID3D12PipelineState> MakeVertexOnlyAuditPipeline(ID3D12Device *device)
+ComPtr<ID3D12PipelineState> MakeVertexIdAuditPipeline(ID3D12Device *device, bool withPixelShader = false)
 {
 	constexpr char shader[] = "float4 main(uint id:SV_VertexID):SV_Position{return float4(id,0,0,1);}";
 	ComPtr<ID3DBlob> vs;
@@ -3329,6 +3329,12 @@ ComPtr<ID3D12PipelineState> MakeVertexOnlyAuditPipeline(ID3D12Device *device)
 		{}, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, nullptr, &desc);
 	desc.pRootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
 	desc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+	ComPtr<ID3DBlob> ps;
+	if (withPixelShader) {
+		constexpr char pixel[] = "void main(){}";
+		Check(D3DCompile(pixel, sizeof(pixel) - 1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps, nullptr));
+		desc.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+	}
 	desc.NumRenderTargets = 0;
 	desc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
 	ComPtr<ID3D12PipelineState> pipeline;
@@ -3392,7 +3398,7 @@ void TestDeferredGraphicsPresetSignals(ID3D12Device *device, ID3D12CommandQueue 
 	sampleInput(false);
 	load(config);
 	Require(DX12ModPresentReplacementPendingForCurrentPresent(), "the mixed Present waits for a game draw");
-	auto pipeline = MakeVertexOnlyAuditPipeline(device);
+	auto pipeline = MakeVertexIdAuditPipeline(device);
 	const auto gameDraw = [&] {
 		List recording(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 		ComPtr<ID3D12GraphicsCommandList> wrapped = recording.list;
@@ -4286,9 +4292,9 @@ void TestStaticDrawAbort(ID3D12Device *device)
 {
 	const auto path = std::filesystem::current_path() /
 		(L"static-draw-abort-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
-	auto pipeline = MakeVertexOnlyAuditPipeline(device);
+	auto pipeline = MakeVertexIdAuditPipeline(device, true);
 	DX12PsoShaderInfo shader{};
-	Require(DX12GetPipelineStateShaderInfo(pipeline.Get(), &shader) && shader.hasVS, "draw abort VS hash");
+	Require(DX12GetPipelineStateShaderInfo(pipeline.Get(), &shader) && shader.hasVS && shader.hasPS, "draw abort shader stages");
 	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	List native(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ComPtr<ID3D12GraphicsCommandList> wrapped = native.list;
@@ -4346,6 +4352,28 @@ void TestStaticDrawAbort(ID3D12Device *device)
 		"[CommandListStop]\ndraw=3,0\nhandling=abort\npost draw=6,0\n", {9,3});
 	check("run=CommandListMissing\npre handling=abort\nhandling=skip\n", {9});
 	check("handling=skip\n", {});
+	// Regex command lists link into this shader's two phases in group order.
+	check("[ShaderRegexA]\nshader_model=vs_5_0\nrun=CommandListParent\nhandling=skip\npost draw=15,0\n"
+		"[CommandListParent]\nrun=CommandListStop\ndraw=24,0\n"
+		"[CommandListStop]\ndraw=3,0\npre handling=abort\npost draw=12,0\n"
+		"[ShaderRegexB]\nshader_model=vs_5_0\nhandling=skip\ndraw=30,0\npost draw=18,0\n",
+		{3,9,12,15,18});
+	check("[ShaderRegexA]\nshader_model=vs_5_0\nhandling=skip\npre run=CommandListStop\ndraw=24,0\npost draw=15,0\n"
+		"[CommandListStop]\ndraw=3,0\npost draw=6,0\npost handling=abort\n"
+		"[ShaderRegexB]\nshader_model=vs_5_0\ndraw=30,0\npost draw=18,0\n", {3,6,15,18});
+	check("draw=3,0\npre handling=abort\npost draw=6,0\n"
+		"[ShaderRegexAfterHash]\nshader_model=vs_5_0\nhandling=skip\npost draw=15,0\n", {3,9,6,15});
+	check("[ShaderRegexA]\nshader_model=vs_5_0\npost draw=12,0\npost handling=abort\n"
+		"[ShaderRegexB]\nshader_model=vs_5_0\ndraw=3,0\npost draw=18,0\n", {3,9,12});
+	check("[ShaderRegexA]\nshader_model=vs_5_0\npre handling=abort\n"
+		"[ShaderRegexBoth]\nshader_model=vs_5_0 ps_5_0\ndraw=3,0\npost draw=6,0\npost handling=abort\n",
+		{3,9,6});
+	check("[ShaderRegexA]\nshader_model=vs_5_0\nhandling=abort\n"
+		"[ShaderRegexA.Pattern]\n^not_an_instruction$\n"
+		"[ShaderRegexB]\nshader_model=vs_5_0\nhandling=skip\n", {});
+	check("[ShaderRegexA]\nshader_model=vs_5_0\nrun=CommandListMissing\nhandling=abort\n"
+		"[ShaderRegexB]\nshader_model=vs_5_0\n$blocked=77\nhandling=skip\n", {9});
+	Require(MigotoCommandVmUtils::LookupVariable({}, L"$blocked") != 77, "an unreachable dynamic group has no side effects");
 	check("run=CommandListSideEffect\n[CommandListSideEffect]\n$untouched=57\n"
 		"[CommandListUnrelated]\nhandling=abort\n", {9});
 	Require(MigotoCommandVmUtils::LookupVariable({}, L"$untouched") == 57, "unrelated dynamic list remains executable");
@@ -4370,7 +4398,7 @@ void TestStaticDrawAbort(ID3D12Device *device)
 
 void TestDrawCallParameters(ID3D12Device *device)
 {
-	auto pipeline = MakeVertexOnlyAuditPipeline(device);
+	auto pipeline = MakeVertexIdAuditPipeline(device);
 	DX12PsoShaderInfo shaderInfo{};
 	Require(DX12GetPipelineStateShaderInfo(pipeline.Get(), &shaderInfo) && shaderInfo.hasVS,
 		"registered vertex shader");

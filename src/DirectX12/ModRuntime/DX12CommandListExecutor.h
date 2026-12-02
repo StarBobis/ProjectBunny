@@ -499,8 +499,10 @@ public:
 			mSkipDirectDescriptorTargets);
 		for (const std::wstring &list : config.commandLists.post)
 			mReplacement->AddPostCommandList(list);
+		// A matched regex may inherit an abort from an earlier link on this
+		// particular shader. The section-only cache predates that match.
 		const std::shared_ptr<const DX12CompiledShaderOverridePlan> compiledPlan =
-			GetCompiledShaderOverridePlan(config.section);
+			config.drawAborts.Any() ? nullptr : GetCompiledShaderOverridePlan(config.section);
 		if (compiledPlan && !compiledPlan->unsupported) {
 			RunCompiledShaderOverridePlan(*compiledPlan);
 			return;

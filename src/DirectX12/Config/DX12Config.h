@@ -1594,6 +1594,19 @@ inline float ReadShaderFilterIndex(const IniEntry &entry, std::vector<std::wstri
 	return migoto::UnsetShaderFilterIndex;
 }
 
+struct ShaderDrawAborts {
+	bool pre = false;
+	bool post = false;
+
+	bool Any() const { return pre || post; }
+};
+
+struct StaticShaderDrawCommands {
+	std::vector<CommandListAction> pre, post;
+	ShaderDrawAborts aborts;
+	bool skip = false;
+};
+
 class ShaderOverrideConfig
 {
 public:
@@ -1608,6 +1621,19 @@ public:
 	bool handlingSkip = false;
 	CommandListLinks commandLists;
 	std::vector<CommandListAction> actions;
+	ShaderDrawAborts drawAborts;
+
+	void ApplyStaticDraw(const StaticShaderDrawCommands &commands, ShaderDrawAborts stopped = {})
+	{
+		commandLists = {};
+		actions.clear();
+		if (!stopped.pre)
+			actions.insert(actions.end(), commands.pre.begin(), commands.pre.end());
+		if (!stopped.post)
+			actions.insert(actions.end(), commands.post.begin(), commands.post.end());
+		handlingSkip = !stopped.pre && commands.skip;
+		drawAborts = {stopped.pre || commands.aborts.pre, stopped.post || commands.aborts.post};
+	}
 };
 
 using ShaderOverrideMap = std::unordered_map<uint64_t, ShaderOverrideConfig>;
@@ -2774,6 +2800,7 @@ public:
 	bool handlingSkip = false;
 	std::shared_ptr<const migoto::ShaderRegexCode> pattern;
 	std::shared_ptr<const ShaderRegexEdits> edits;
+	std::shared_ptr<const StaticShaderDrawCommands> staticDraw;
 };
 
 using ShaderRegexMap = std::map<std::wstring, ShaderRegexConfig>;
