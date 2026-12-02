@@ -692,7 +692,18 @@ int main()
 			RaiseException(0xe0421234, EXCEPTION_NONCONTINUABLE, 0, nullptr);
 		while (analysisOptions && Requested(L"present-only") && !Requested(L"stop")) {
 			const bool sample = Requested(L"present-only.sample");
-			Require(swap->Present(0, 0), "present without recording a game draw");
+			if (!sample && Requested(L"present-only-step")) {
+				Sleep(5);
+				continue;
+			}
+			if (Requested(L"present-only-test")) {
+				Require(swap->Present(0, DXGI_PRESENT_TEST), "test present without recording");
+			} else if (Requested(L"present-only-step")) {
+				DXGI_PRESENT_PARAMETERS params{};
+				Require(swap->Present1(0, 0, &params), "present1 without recording a game draw");
+			} else {
+				Require(swap->Present(0, 0), "present without recording a game draw");
+			}
 			if (sample)
 				Require(MoveFileW(L"present-only.sample", L"present-only.done") ? S_OK : E_FAIL, "acknowledge Present");
 			Sleep(30);

@@ -90,6 +90,7 @@ public:
 		OutputKeys;
 
 	static void BeginCapture(UINT64 present);
+	static bool WaitForSubmittedFrameWork();
 	static void EndCapture();
 	static void Clear();
 	static bool IsActive();

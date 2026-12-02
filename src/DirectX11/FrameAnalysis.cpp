@@ -7,6 +7,7 @@
 #include "D3D11Wrapper.h"
 #include "FrameAnalysis.h"
 #include "FrameAnalysisDDS.h"
+#include "FrameAnalysisPresent.h"
 #include "Globals.h"
 #include "input.h"
 
@@ -74,7 +75,6 @@ static unordered_map<ID3D11CommandList*, FrameAnalysisDeferredTex2DPtr> frame_an
 // Smooth Motion can present between the F8 key event and the first game draw.
 // Bound the wait for applications that only present. Render threads and
 // Present access the session's remaining allowance under mCriticalSection.
-static constexpr unsigned max_empty_analysis_presents = 8;
 static unsigned empty_analysis_presents_remaining = 0;
 
 void BeginFrameAnalysis()
@@ -82,11 +82,7 @@ void BeginFrameAnalysis()
 	CriticalSectionGuard(&G->mCriticalSection);
 	G->cur_analyse_options = G->def_analyse_options;
 	G->frame_analysis_seen_rts.clear();
-	using Options = FrameAnalysisOptions;
-	const auto options = G->def_analyse_options;
-	const bool per_draw = (options & Options::DUMP_RT) || (options & Options::DUMP_DEPTH) ||
-		(options & Options::DUMP_SRV) || (options & Options::DUMP_XB_MASK) || (options & Options::DUMP_INDIRECT);
-	empty_analysis_presents_remaining = per_draw && !(options & Options::HOLD) ? max_empty_analysis_presents : 0;
+	empty_analysis_presents_remaining = migoto::EmptyAnalysisPresentAllowance(static_cast<unsigned>(G->def_analyse_options));
 	G->analyse_frame_no = 1;
 	G->analyse_frame = true;
 }
@@ -98,7 +94,7 @@ bool FrameAnalysisCompleteAtPresent(HackerContext &context)
 		return true;
 	if (--empty_analysis_presents_remaining)
 		return false;
-	context.FrameAnalysisLog("No analysable Draw or Dispatch in %u consecutive presents.\n", max_empty_analysis_presents);
+	context.FrameAnalysisLog("No analysable Draw or Dispatch in %u consecutive presents.\n", migoto::MaxEmptyAnalysisPresents);
 	return true;
 }
 

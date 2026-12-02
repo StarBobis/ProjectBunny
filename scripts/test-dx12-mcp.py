@@ -665,6 +665,72 @@ def run_analysis_options(client, target, work):
     count = sum(1 for path in work.glob("FrameAnalysis-*") if path.is_dir())
     print(f"PASS {count} WARP captures, named texture dumps, exact IA bytes and typed text, per-draw format aliases and depth states")
     check_present_only_ia(client, pid, work, cfg, base)
+    check_empty_capture_presents(client, pid, work)
+
+
+def check_empty_capture_presents(client, pid, work):
+    from concurrent.futures import ThreadPoolExecutor
+    from importlib import import_module
+    manifest = import_module("dx12-mcp")
+    paused = work / "present-only"
+    stepped = work / "present-only-step"
+    test_present = work / "present-only-test"
+    sample = work / "present-only.sample"
+    done = work / "present-only.done"
+
+    def step():
+        sample.touch()
+        until(done.is_file, bool)
+        done.unlink()
+
+    def rows(root):
+        return list(manifest.read_manifest(root)) if (root / "log.jsonl").is_file() else []
+
+    for resume_draws in (True, False):
+        time.sleep(1.05)  # The proxy names capture directories to the second.
+        previous = set(work.glob("FrameAnalysis-*"))
+        stepped.touch()
+        paused.touch()
+        try:
+            step()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                request = executor.submit(client.tool, "capture", pid=pid)
+
+                def begin():
+                    if request.done():
+                        request.result()
+                    step()  # The proxy services its control pipe during Present.
+                    for root in set(work.glob("FrameAnalysis-*")) - previous:
+                        if any(row.get("func") == "FrameCaptureBegin" for row in rows(root)):
+                            return root
+                    return None
+
+                root = until(begin, bool)
+                request.result(timeout=10)
+            test_present.touch()
+            step()
+            test_present.unlink()
+            for _ in range(2 if resume_draws else 7):
+                step()
+            current = rows(root)
+            require(not any(row.get("func") == "FrameCaptureEnd" for row in current), current[-8:])
+            if resume_draws:
+                paused.unlink()
+            else:
+                step()
+            final = until(lambda: rows(root), lambda items: any(
+                row.get("func") == "FrameAnalysisComplete" for row in items), 60)
+            calls = {row.get("type") for row in final}
+            idle = [row for row in final if row.get("func") == "FrameCaptureNoSubmittedWork"]
+            if resume_draws:
+                require({"call.draw", "call.dispatch"} <= calls and not idle, calls)
+                require(any(row.get("func") == "BindResource" and row.get("file") for row in final), final[-12:])
+            else:
+                require(len(idle) == 1 and idle[0]["empty_presents"] == 8 and "call.draw" not in calls, idle)
+        finally:
+            for marker in (paused, stepped, test_present):
+                marker.unlink(missing_ok=True)
+    print("PASS F8 survives empty Present1 calls, captures the submitted frame, and bounds the idle wait")
 
 
 def check_present_only_ia(client, pid, work, cfg, base):

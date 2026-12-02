@@ -7,6 +7,8 @@
 3. 打开 DLL 旁的 `FrameAnalysis-日期-时间`。
 4. 按 draw/dispatch 编号对照资源、绑定和着色器信息。
 
+按绘制导出资源时，只有 Present、没有提交 Draw 或 Dispatch 的插帧会延后本次 F8。若连续 8 次实际呈现都没有可捕获的绘制或派发，抓取会结束，`log.jsonl` 会记录 `FrameCaptureNoSubmittedWork`。测试呈现不计入这 8 次。
+
 F8 捕获一帧。默认导出该帧中已跟踪的资源。资源复制可能停顿，请预留磁盘空间。
 
 ## 按调用选择导出资源

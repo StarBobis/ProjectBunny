@@ -140,6 +140,15 @@ public:
 			"\"present\":%ld,\"mcp_qpc\":%lld", present, now.QuadPart);
 	}
 
+	static bool EndFrameAnalysisAtPresent()
+	{
+		if (!DX12FrameAnalysis::IsCapturing())
+			return false;
+		// Draw bindings only reach the ledger after the asynchronous submit marker.
+		DX12BindingTracker::DrainPendingEvents("FrameCapturePresent");
+		return !DX12CaptureLedger::WaitForSubmittedFrameWork() && DX12FrameAnalysis::EndCapture();
+	}
+
 	static void BeginShaderDumpCapture()
 	{
 		DX12BindingTracker::BeginFrame();
@@ -174,7 +183,7 @@ public:
 			FinishShaderDumpCapture();
 		} else if (DX12FrameAnalysis::IsCaptureRequested()) {
 			BeginFrameAnalysisCapture(DX12RuntimeState::GetPresentCount());
-		} else if (DX12ShaderDumpIsCaptureRequested()) {
+		} else if (DX12ShaderDumpIsCaptureRequested() && !DX12FrameAnalysis::IsCapturing()) {
 			BeginShaderDumpCapture();
 		} else if (DX12ShaderDumpIsCapturingFrame() || DX12ModNeedsPreSkinningUavProbe()) {
 			DX12BindingTracker::BeginFrame();

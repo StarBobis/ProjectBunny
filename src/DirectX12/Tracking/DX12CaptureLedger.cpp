@@ -2,11 +2,13 @@
 // Split from DX12BindingTracking.cpp; implementation unit for its module.
 #include "DX12Core.h"
 #include "../Config/DX12HuntingHotkeys.h"
+#include "FrameAnalysisPresent.h"
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
+#include <algorithm>
 #include <chrono>
 #include <stdio.h>
 #include <string.h>
@@ -27,6 +29,7 @@ UINT64 DX12CaptureLedger::DroppedEvents = 0;
 UINT64 DX12CaptureLedger::DroppedOutputEvents = 0;
 std::vector<BindingEvent> DX12CaptureLedger::Events;
 std::vector<OutputBindingEvent> DX12CaptureLedger::OutputEvents;
+static unsigned emptyPresentsRemaining = 0; // Protected by the ledger lock.
 
 void DX12CaptureLedger::BeginCapture(UINT64 present)
 {
@@ -41,6 +44,7 @@ void DX12CaptureLedger::BeginCapture(UINT64 present)
 	EventSerial = 0;
 	OutputEventSerial = 0;
 	BeginPresent = present;
+	emptyPresentsRemaining = migoto::EmptyAnalysisPresentAllowance(settings.options);
 	++LedgerEpoch;
 	const UINT64 captureSessionId =
 		CaptureSessionId.load(std::memory_order_relaxed) + 1;
@@ -57,6 +61,23 @@ void DX12CaptureLedger::BeginCapture(UINT64 present)
 		static_cast<unsigned long long>(present),
 		static_cast<unsigned long long>(epoch),
 		static_cast<unsigned long long>(captureSessionId));
+}
+
+bool DX12CaptureLedger::WaitForSubmittedFrameWork()
+{
+	AcquireSRWLockExclusive(&Lock);
+	if (!emptyPresentsRemaining || !ActiveSessionId.load(std::memory_order_relaxed) ||
+		std::any_of(Events.begin(), Events.end(), [](const BindingEvent &event) {
+			return event.kind == "draw" || event.kind == "draw_indexed" || event.kind == "dispatch";
+		})) {
+		ReleaseSRWLockExclusive(&Lock);
+		return false;
+	}
+	const bool wait = --emptyPresentsRemaining != 0;
+	ReleaseSRWLockExclusive(&Lock);
+	if (!wait)
+		DX12FrameAnalysis::LogJsonFunc("FrameCaptureNoSubmittedWork", "\"empty_presents\":%u", migoto::MaxEmptyAnalysisPresents);
+	return wait;
 }
 
 void DX12CaptureLedger::EndCapture()
