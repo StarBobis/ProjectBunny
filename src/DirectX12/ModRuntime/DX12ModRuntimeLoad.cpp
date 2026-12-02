@@ -21,13 +21,15 @@ namespace {
 bool IsStaticDrawSection(const Bunny::IniSection &section)
 {
 	const bool shader = Bunny::MigotoCommandListParserText::StartsWithI(section.name, L"ShaderOverride");
-	if (!shader && !Bunny::MigotoCommandListParserText::StartsWithI(section.name, L"CommandList"))
+	const bool regex = Bunny::MigotoCommandListParserText::StartsWithI(section.name, L"ShaderRegex");
+	if (!shader && !regex && !Bunny::MigotoCommandListParserText::StartsWithI(section.name, L"CommandList"))
 		return false;
 	for (const auto &entry : section.entries) {
 		if (!entry.hasEquals)
 			return false;
 		auto key = Bunny::IniDocumentText::ToLower(entry.key);
-		if (shader && (key == L"hash" || key == L"filter_index" || key == L"model"))
+		if ((shader && (key == L"hash" || key == L"filter_index" || key == L"model")) ||
+			(regex && (key == L"shader_model" || key == L"exclude_hash" || key == L"filter_index" || key == L"temps")))
 			continue;
 		if (key.starts_with(L"pre "))
 			key = Bunny::IniDocumentText::Trim(key.substr(4));
@@ -40,7 +42,42 @@ bool IsStaticDrawSection(const Bunny::IniSection &section)
 	return true;
 }
 
-void FoldStaticShaderDrawAborts(const Bunny::IniDocument &ini, Bunny::ShaderOverrideMap &overrides)
+std::optional<Bunny::StaticShaderDrawCommands> CompileStaticDraw(const Bunny::IniDocument &ini,
+	Bunny::CpuCommandLists &lists, const std::wstring &section, bool postDrawsEnabled)
+{
+	using Kind = Bunny::CommandListActionKind;
+	Bunny::StaticShaderDrawCommands commands;
+	bool supported = true;
+	const auto allow = [&](const std::wstring &name) {
+		if (!lists.contains(Bunny::IniDocumentText::ToLower(name)) && ini.FindSection(name.c_str()))
+			supported = false;
+		return supported;
+	};
+	for (bool post : {false, true}) {
+		auto &actions = post ? commands.post : commands.pre;
+		const auto emit = [&](auto &, const Bunny::CommandListAction &action) {
+			if (action.kind == Kind::HandlingSkip) {
+				if (!post) {
+					commands.skip = true;
+					actions.push_back(action);
+				}
+			} else if ((action.kind == Kind::Draw || action.kind == Kind::DrawIndexed) && action.drawExpressions.empty()) {
+				if (!post || postDrawsEnabled) {
+					actions.push_back(action);
+					actions.back().beforeOriginalDraw = !post;
+				}
+			} else {
+				supported = false;
+			}
+		};
+		(post ? commands.aborts.post : commands.aborts.pre) = !Bunny::RunCpuCommandPhase(lists, section, post, allow, emit);
+	}
+	if (!supported)
+		return std::nullopt;
+	return commands;
+}
+
+void FoldStaticShaderDrawAborts(const Bunny::IniDocument &ini, Bunny::ShaderOverrideMap &overrides, Bunny::ShaderRegexMap &regexes)
 {
 	using Kind = Bunny::CommandListActionKind;
 	const auto hasAbort = [](const Bunny::IniSection &section) {
@@ -50,11 +87,17 @@ void FoldStaticShaderDrawAborts(const Bunny::IniDocument &ini, Bunny::ShaderOver
 				 !_wcsicmp(entry.key.c_str(), L"post handling"));
 		});
 	};
-	if (overrides.empty() || !std::any_of(ini.Sections().begin(), ini.Sections().end(), hasAbort))
+	if ((overrides.empty() && regexes.empty()) || !std::any_of(ini.Sections().begin(), ini.Sections().end(), hasAbort))
 		return;
 	std::vector<std::wstring> roots;
 	for (const auto &[hash, config] : overrides)
 		roots.push_back(config.section);
+	const auto graphicsGroup = [](const Bunny::ShaderRegexConfig &group) {
+		return std::ranges::any_of(group.shaderModels, [](const auto &model) { return !model.starts_with("cs_"); });
+	};
+	for (const auto &[name, group] : regexes)
+		if (graphicsGroup(group))
+			roots.push_back(name);
 	auto lists = Bunny::CompilePhasedCommandLists<Bunny::CpuCommandLists>(ini, std::move(roots), false,
 		[&](const auto &name) { return IsStaticDrawSection(*ini.FindSection(name.c_str())); },
 		[](const auto &) { return true; });
@@ -85,36 +128,18 @@ void FoldStaticShaderDrawAborts(const Bunny::IniDocument &ini, Bunny::ShaderOver
 	for (auto &[hash, config] : overrides) {
 		if (!affected.contains(Bunny::IniDocumentText::ToLower(config.section)))
 			continue;
-		std::vector<Bunny::CommandListAction> reachable;
-		bool supported = true, aborted = false, skip = false;
-		const auto allow = [&](const std::wstring &name) {
-			if (!lists.contains(Bunny::IniDocumentText::ToLower(name)) && ini.FindSection(name.c_str()))
-				supported = false;
-			return supported;
-		};
-		for (bool post : {false, true}) {
-			const auto emit = [&](auto &, const Bunny::CommandListAction &action) {
-				if (action.kind == Kind::HandlingSkip) {
-					if (!post) {
-						skip = true;
-						reachable.push_back(action);
-					}
-				} else if ((action.kind == Kind::Draw || action.kind == Kind::DrawIndexed) && action.drawExpressions.empty()) {
-					if (!post || postDrawsEnabled) {
-						reachable.push_back(action);
-						reachable.back().beforeOriginalDraw = !post;
-					}
-				} else {
-					supported = false;
-				}
-			};
-			aborted |= !Bunny::RunCpuCommandPhase(lists, config.section, post, allow, emit);
-		}
-		if (supported && aborted) {
-			config.commandLists = {};
-			config.actions = std::move(reachable);
-			config.handlingSkip = skip;
-		}
+		if (auto commands = CompileStaticDraw(ini, lists, config.section, postDrawsEnabled); commands && commands->aborts.Any())
+			config.ApplyStaticDraw(*commands);
+	}
+	if (affected.empty())
+		return;
+	// The matched group order is specific to each shader. Keep phase bodies
+	// separate until PSO matching so a preceding link can stop one phase.
+	for (auto &[name, group] : regexes) {
+		if (!graphicsGroup(group) || !lists.contains(Bunny::IniDocumentText::ToLower(name)))
+			continue;
+		if (auto commands = CompileStaticDraw(ini, lists, name, postDrawsEnabled))
+			group.staticDraw = std::make_shared<const Bunny::StaticShaderDrawCommands>(std::move(*commands));
 	}
 }
 }
@@ -939,7 +964,7 @@ bool ShaderRegexesHaveTextureOverrideTrigger(
 
 bool ShaderRegexHasExecutableCommands(const Bunny::ShaderRegexConfig &group, bool hasTextureOverrides)
 {
-	if (group.handlingSkip || !group.commandLists.pre.empty() ||
+	if ((group.staticDraw && group.staticDraw->aborts.Any()) || group.handlingSkip || !group.commandLists.pre.empty() ||
 		!group.commandLists.main.empty() || !group.commandLists.post.empty())
 		return true;
 	// A lone CheckTextureOverride has no target until a reload adds texture overrides.
@@ -1776,7 +1801,7 @@ bool DX12ModRuntimeLoad(
 		return false;
 	}
 	const auto frameLimits = Bunny::CollectCommandFrameLimits(commandLists, std::move(resourceLimits));
-	FoldStaticShaderDrawAborts(iniLoad.document, shaderOverrides);
+	FoldStaticShaderDrawAborts(iniLoad.document, shaderOverrides, shaderRegexes);
 	std::wstring settingsNotice;
 	if (settings.removed)
 		settingsNotice = L"Cleared " + std::to_wstring(settings.removed) + L" unknown user settings.";

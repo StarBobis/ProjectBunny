@@ -361,23 +361,28 @@ float DX12ReadBoundShaderFilter(ID3D12GraphicsCommandList *commandList, size_t s
 	return entry.values[stage];
 }
 
+template<class Visit>
+static void VisitMatchedShaderRegexesLocked(UINT64 hash, const std::string &model, bool boundDxilPatch, Visit visit)
+{
+	if (!hash || model.empty())
+		return;
+	for (const auto &[name, group] : gShaderRegexes)
+		if (DX12ShaderRegexMatchedLocked(group, hash, model, boundDxilPatch))
+			visit(group);
+}
+
 void AppendShaderRegexForShaderLocked(
 	uint64_t hash,
 	const std::string &shaderModel,
 	std::vector<Bunny::ShaderOverrideConfig> *regexConfigs,
 	std::unordered_set<std::wstring> *seen, bool boundDxilPatch)
 {
-	if (!hash || shaderModel.empty() || !regexConfigs || !seen)
+	if (!regexConfigs || !seen)
 		return;
-
-	for (const auto &item : gShaderRegexes) {
-		const Bunny::ShaderRegexConfig &regex = item.second;
-		if (!DX12ShaderRegexMatchedLocked(regex, hash, shaderModel, boundDxilPatch))
-			continue;
-		if (!seen->insert(regex.section).second)
-			continue;
-		regexConfigs->push_back(MakeShaderOverrideFromRegex(regex, hash));
-	}
+	VisitMatchedShaderRegexesLocked(hash, shaderModel, boundDxilPatch, [&](const auto &group) {
+		if (seen->insert(group.section).second)
+			regexConfigs->push_back(MakeShaderOverrideFromRegex(group, hash));
+	});
 }
 
 
@@ -1141,13 +1146,39 @@ static void BuildGraphicsOverrideMatchLocked(const DX12PsoShaderInfo &info, unsi
 	DX12ShaderOverridePsoMatchCache &matchCache)
 {
 	std::unordered_set<std::wstring> seen;
-	std::unordered_set<std::wstring> regexSeen;
+	std::unordered_map<const Bunny::ShaderRegexConfig *, Bunny::ShaderDrawAborts> blocked;
+	std::vector<std::pair<const Bunny::ShaderRegexConfig *, UINT64>> links;
 	info.VisitGraphicsStages([&](migoto::GraphicsShaderStage stage, const char *, UINT64 hash, const std::string &model) {
 		AppendShaderOverrideForHashLocked(hash, &matchCache.drawConfigs, &seen);
-		if (!(explicitStages & (1u << static_cast<unsigned>(stage))))
-			AppendShaderRegexForShaderLocked(hash, model, &matchCache.regexDrawConfigs, &regexSeen,
-				(explicitStages & DX12BoundDxilRegexBit(static_cast<size_t>(stage))) != 0);
+		if (explicitStages & (1u << static_cast<unsigned>(stage)))
+			return;
+		const auto direct = gShaderOverrides.find(hash);
+		Bunny::ShaderDrawAborts stopped = direct == gShaderOverrides.end() ? Bunny::ShaderDrawAborts{} : direct->second.drawAborts;
+		const bool boundPatch = (explicitStages & DX12BoundDxilRegexBit(static_cast<size_t>(stage))) != 0;
+		VisitMatchedShaderRegexesLocked(hash, model, boundPatch, [&](const auto &group) {
+			// A group shared by two stages runs once per draw, in each phase
+			// that at least one of those stages could reach.
+			auto [it, inserted] = blocked.try_emplace(&group, stopped);
+			if (inserted) {
+				links.emplace_back(&group, hash);
+			} else {
+				it->second.pre &= stopped.pre;
+				it->second.post &= stopped.post;
+			}
+			if (group.staticDraw) {
+				stopped.pre |= group.staticDraw->aborts.pre;
+				stopped.post |= group.staticDraw->aborts.post;
+			}
+		});
 	});
+	for (const auto &[group, hash] : links) {
+		const auto stopped = blocked.at(group);
+		if (stopped.pre && stopped.post)
+			continue;
+		auto &config = matchCache.regexDrawConfigs.emplace_back(MakeShaderOverrideFromRegex(*group, hash));
+		if (group->staticDraw && (stopped.Any() || group->staticDraw->aborts.Any()))
+			config.ApplyStaticDraw(*group->staticDraw, stopped);
+	}
 	bool drawDirectHasNonTextureEffect = false;
 	matchCache.drawDirectTargetPlan =
 		DX12ShaderOverrideIaTargetPlanUtils::BuildDrawPlanLocked(
