@@ -25,12 +25,26 @@ filename = diffuse.dds
 | `filename` 或 `file` | 初始数据路径 |
 | `color_space` | 文件纹理的 RGB 取样方式。可填 `sRGB` 或 `Linear`，忽略大小写。省略时按文件判断 |
 | `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写。`->format` 可读取声明的具体格式 |
-| `data` | 内联数据，受实际加载路径限制 |
-| `stride` | 字节步长 |
-| `byte_width` | 缓冲区字节数 |
+| `data` | 内联初始字节，按两个十六进制数字一个字节填写。例如 `data = 01 02 FF 00` |
+| `stride` | 缓冲区步长，以字节计，支持静态整数表达式 |
+| `byte_width` | 缓冲区的创建大小，以字节计，支持静态整数表达式 |
 | `width`、`height` | 纹理宽高的声明值。录制期间创建的可写二维纹理也使用这些尺寸。`width` 可用作缓冲区字节数 |
 | `array` 或 `array_size` | 数组大小配置，表达式可通过 `->array` 读取 |
 | `mips` | 设置 `->mips` 的声明值。文件纹理仍使用文件自带的 mip 链 |
+
+缓冲区优先使用 `byte_width`。省略时，`array` 表示元素数，乘以 `stride` 得到总字节数。省略步长时使用 `format` 的单元素大小。字节数和元素数都省略时，缓冲区与初始数据等长。`byte_width`、`array` 或 `stride` 取 `-1` 相当于省略该项。最终大小为零或元素数乘步长超过 4,294,967,295 字节时，缓冲区创建失败。
+
+对于既无步长又无格式的 `StructuredBuffer` 及其可写变体，整份初始数据视为一个结构。如果文件包含多个结构，请显式填写单个结构的 `stride`。结构步长必须是 4 的倍数且最多 2048 字节，总长度必须能容纳整数个结构。普通 `Buffer` 可以保留最后一个完整元素之后的剩余字节。
+
+例如，下面的资源有三个 32 位整数，GPU 读到的值依次是 1、2、0。将 `byte_width = 4` 加入资源段后，重载时只保留第一个整数。文件缓冲也按同样规则截取前缀或在末尾补零。
+
+```ini
+[ResourceWeights]
+type = Buffer
+format = R32_UINT
+array = 3
+data = 01 00 00 00 02 00 00 00
+```
 
 DDS 默认采用文件格式。对同时提供线性和 sRGB 视图的格式，例如 RGBA8、BGRA8、BC1 和 BC7，可以用 `color_space` 覆盖。R32_UINT 等只有一种取样方式的格式保留原类型。
 

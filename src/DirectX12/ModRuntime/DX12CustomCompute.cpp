@@ -357,9 +357,10 @@ static bool RecordingBufferLayout(const std::wstring &name, DX12ComputeBufferSna
 	if (scoped) {
 		const auto &config = entry->second;
 		if (ResourceConfigLooksLikeBuffer(config) && config.filename.empty() && config.data.empty()) {
-			view.format = ParseDx12ResourceFormat(config.format);
-			view.stride = config.format.empty() ? config.stride : DX12PsoInputLayoutUtils::FormatSize(view.format);
-			view.byteWidth = (std::max)(UINT64{config.byteWidth}, UINT64{config.arraySize} * view.stride);
+			const auto layout = ResolveModBufferLayout(config, 0);
+			view.format = layout.format;
+			view.stride = config.format.empty() ? layout.stride : DX12PsoInputLayoutUtils::FormatSize(view.format);
+			view.byteWidth = layout.byteWidth;
 		}
 	}
 	ReleaseSRWLockShared(&gModLock);

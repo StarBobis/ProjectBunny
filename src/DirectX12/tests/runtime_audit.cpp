@@ -6059,8 +6059,21 @@ void TestNativePaletteUploads(ID3D12Device *device)
 
 void TestDeclaredModBufferArrays(ID3D12Device *device)
 {
+	Bunny::ResourceConfig boundary;
+	boundary.type = L"Buffer";
+	boundary.hasArraySize = boundary.hasStride = true;
+	boundary.stride = 3;
+	boundary.arraySize = UINT_MAX / 3;
+	Require(ResolveModBufferLayout(boundary, 1).byteWidth == UINT_MAX,
+		"maximum representable DX11 buffer size is calculated without allocation");
+	++boundary.arraySize;
+	Require(ResolveModBufferLayout(boundary, 1).byteWidth == 0,
+		"oversized arrays cannot wrap a UINT or request a multi-GiB allocation");
 	const auto path = std::filesystem::current_path() /
 		(L"buffer-arrays-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	auto file = path;
+	file.replace_extension(L".buf");
+	std::ofstream(file, std::ios::binary) << "ABCD";
 	{
 		std::ofstream ini(path);
 		ini << "[ResourceClothParticles]\ntype=RWStructuredBuffer\nstride=32\narray=2450\n"
@@ -6069,7 +6082,24 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 			"[ResourceFloatScratch]\ntype=RWBuffer\nformat=R32_FLOAT\narray=10\n"
 			"[ResourceMissingFormat]\ntype=RWBuffer\narray=10\n"
 			"[ResourceMissingFile]\ntype=RWBuffer\nformat=R32_UINT\narray=2\n"
-			"filename=expected-but-absent-cloth-fixture.buf\n";
+			"filename=expected-but-absent-cloth-fixture.buf\n"
+			"[Constants]\nglobal $buffer_words=2\n"
+			"[ResourceFileCut]\ntype=Buffer\nformat=R8_UINT\narray=8\nbyte_width=$buffer_words+1\nfilename="
+			<< file.filename().string() << "\n[ResourceFileGrow]\ntype=StructuredBuffer\narray_size=2\nfilename="
+			<< file.filename().string() <<
+			"\n[ResourceInlineCut]\ntype=Buffer\nformat=R8_UINT\nstride=$buffer_words\narray=1\ndata=01020304\n"
+			"[ResourceNoOverrides]\ntype=Buffer\nbyte_width=-1\narray=-1\nstride=-1\ndata=010203\n"
+			"[ResourceZeroWidth]\ntype=Buffer\nbyte_width=0\narray=8\nstride=1\ndata=01\n"
+			"[ResourceZeroArray]\ntype=Buffer\narray=0\nstride=1\ndata=01\n"
+			"[ResourceNegativeArray]\ntype=Buffer\narray=-2\nstride=1\ndata=01\n"
+			"[ResourceNegativeAlias]\ntype=Buffer\narray_size=-2\nstride=1\ndata=01\n"
+			"[ResourceUnknownElement]\ntype=Buffer\narray=8\ndata=01\n"
+			"[ResourceOverflow]\ntype=Buffer\nstride=4\narray=1073741825\ndata=01\n"
+			"[ResourceWidthWins]\ntype=Buffer\nformat=R32_UINT\narray=1073741825\nbyte_width=4\ndata=01\n"
+			"[ResourceBadStructure]\ntype=StructuredBuffer\narray=2\ndata=010203\n"
+			"[ResourcePartialStructure]\ntype=StructuredBuffer\nbyte_width=6\ndata=01020304\n"
+			"[ResourcePartialExplicit]\ntype=StructuredBuffer\nstride=4\nbyte_width=6\ndata=01020304\n"
+			"[ResourcePartialPlain]\ntype=Buffer\nstride=4\nbyte_width=6\ndata=01020304\n";
 	}
 	const bool loaded = DX12ModRuntimeLoad(path.c_str());
 	std::filesystem::remove(path);
@@ -6097,14 +6127,51 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 		"reject a declared array with no known element width");
 	Require(!EnsureLoadedResourceForPreSkin(device, L"ResourceMissingFile"),
 		"a missing declared file cannot become a zero array");
+	for (const auto *name : {L"ResourceZeroWidth", L"ResourceZeroArray", L"ResourceNegativeArray",
+		L"ResourceNegativeAlias", L"ResourceUnknownElement", L"ResourceOverflow", L"ResourceBadStructure",
+		L"ResourcePartialStructure", L"ResourcePartialExplicit"})
+		Require(!EnsureLoadedResourceForCommandList(device, name), "invalid buffer size rejects initial data");
+
+	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto verifyInitialData = [&](const wchar_t *name, UINT stride, std::initializer_list<unsigned char> expected) {
+		DX12BufferProperties properties{};
+		Require(EnsureLoadedResourceForCommandList(device, name, &properties) &&
+			properties.stride == stride && properties.byteWidth == expected.size(), "publish the declared buffer layout");
+		auto *resource = EnsureLoadedResourceForPreSkin(device, name);
+		Require(resource && resource->resource->GetDesc().Width == expected.size(), "physical buffer matches the layout");
+		const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, expected.size());
+		List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+		copy.list->CopyBufferRegion(readback.Get(), 0, resource->resource, 0, expected.size());
+		Check(copy.list->Close());
+		copy.Submit(queue.Get());
+		Drain(device, queue.Get());
+		const D3D12_RANGE range{0, expected.size()}, noWrite{};
+		void *mapped = nullptr;
+		Check(readback->Map(0, &range, &mapped));
+		const bool correct = memcmp(mapped, expected.begin(), expected.size()) == 0;
+		readback->Unmap(0, &noWrite);
+		Require(correct, "GPU copied the initialization prefix and zero padding");
+	};
+	verifyInitialData(L"ResourceFileCut", 0, {'A', 'B', 'C'});
+	verifyInitialData(L"ResourceFileGrow", 4, {'A', 'B', 'C', 'D', 0, 0, 0, 0});
+	verifyInitialData(L"ResourceInlineCut", 2, {1, 2});
+	verifyInitialData(L"ResourceNoOverrides", 0, {1, 2, 3});
+	verifyInitialData(L"ResourceWidthWins", 0, {1, 0, 0, 0});
+	verifyInitialData(L"ResourcePartialPlain", 4, {1, 2, 3, 4, 0, 0});
 	{
 		std::ofstream ini(path);
-		ini << "[ResourceClothDecision]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=7\n";
+		ini << "[ResourceClothDecision]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=7\n"
+			"[Constants]\nglobal $buffer_words=5\n"
+			"[ResourceFileCut]\ntype=Buffer\nformat=R8_UINT\narray=2\nbyte_width=$buffer_words+1\nfilename="
+			<< file.filename().string() << "\n[ResourceZeroWidth]\ntype=Buffer\nstride=0x2\narray=2\ndata=0506\n";
 	}
-	const bool reloaded = DX12ModRuntimeLoad(path.c_str());
+	const bool reloaded = DX12ModRuntimeReload(DX12ModLoadReason::UserReload, path.c_str());
 	std::filesystem::remove(path);
 	Require(reloaded, "reload a differently sized cloth buffer");
 	verify(L"ResourceClothDecision", 7 * 16, DXGI_FORMAT_R32G32B32A32_FLOAT);
+	verifyInitialData(L"ResourceFileCut", 0, {'A', 'B', 'C', 'D', 0, 0});
+	verifyInitialData(L"ResourceZeroWidth", 2, {5, 6, 0, 0});
+	std::filesystem::remove(file);
 }
 
 void TestNamedComputeBufferViews(ID3D12Device *device)
@@ -6113,7 +6180,7 @@ void TestNamedComputeBufferViews(ID3D12Device *device)
 		(L"buffer-views-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
 	{
 		std::ofstream ini(path);
-		ini << "[ResourceTypedSource]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\n"
+		ini << "[ResourceTypedSource]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\narray=2\n"
 			"data=0000803F000000400000404000008040\n"
 			"[ResourceTypedOutput]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=2\n"
 			"[ResourceStructuredOutput]\ntype=RWStructuredBuffer\nstride=16\narray=2\n";
@@ -6138,7 +6205,7 @@ void TestNamedComputeBufferViews(ID3D12Device *device)
 	const auto typed = resolve(L"ResourceTypedOutput", Kind::UnorderedAccessView, 0);
 	const auto structured = resolve(L"ResourceStructuredOutput", Kind::UnorderedAccessView, 1);
 	Require(source.viewFormat == DXGI_FORMAT_R32G32B32A32_FLOAT && !source.structureByteStride &&
-		source.numElements == 1 && typed.viewFormat == source.viewFormat && !typed.structureByteStride &&
+		source.numElements == 2 && typed.viewFormat == source.viewFormat && !typed.structureByteStride &&
 		typed.numElements == 2 && structured.viewFormat == DXGI_FORMAT_UNKNOWN &&
 		structured.structureByteStride == 16 && structured.numElements == 2, "typed and structured view contracts");
 
@@ -6156,7 +6223,8 @@ void TestNamedComputeBufferViews(ID3D12Device *device)
 	constexpr char hlsl[] =
 		"Buffer<float4> source : register(t0); RWBuffer<float4> dst : register(u0);"
 		"RWStructuredBuffer<float4> other : register(u1);"
-		"[numthreads(1,1,1)] void main() { dst[1] = source[0] * 2; other[1] = source[0] + 3; }";
+		"[numthreads(1,1,1)] void main() { uint n; source.GetDimensions(n); dst[1] = source[0] * n;"
+		" other[1] = source[0] + source[1] + 3; }";
 	Check(D3DCompile(hlsl, sizeof(hlsl) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &shader, nullptr));
 	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
 	pipelineDesc.pRootSignature = root.Get();
@@ -7239,6 +7307,7 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	WriteSinglePixelDds(file, 0xff00ff00);
 	std::ofstream(child) << "namespace=Extent-Mod\n[ResourceLocal]\nwidth=0\nheight=7\narray=0\nmips=5\n[ResourceEmpty]\n"
 		"[ResourceBufferDeclared]\ntype=Buffer\nformat=R32_UINT\ndata=01000000\narray=7\nmips=0\n"
+		"[ResourceDeclaredNegative]\narray=-5\n"
 		"[ResourceBufferAlias]\nformat=-1\n[ResourceFormatCopy]\n[ResourceUntyped]\ntype=Buffer\nstride=4\ndata=01000000\n"
 		"[ResourceFormatDeclared]\nformat=DXGI_FORMAT_R32_FLOAT\n[ResourceFormatView]\nformat=R8G8B8A8_UINT\n"
 		"[ResourceUnknownEmpty]\nformat=unknown\n"
@@ -7250,12 +7319,12 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 		" && ResourceBufferAlias->format == DXGI_FORMAT_R32_UINT && ResourceUntyped->format == -1"
 		" && ResourceFormatDeclared->format == DXGI_FORMAT_R32_FLOAT && ResourceFormatView->format == DXGI_FORMAT_R8G8B8A8_UINT && ResourceFormatView->width == -4"
 		" && ResourceUnknownEmpty->format == -2 && null->format == -2"
-		" && ResourceBuffer->size == 4 && ResourceBufferAlias->size == 4 && ResourceFormatCopy->size == 4"
+		" && ResourceBuffer->size == 4 && ResourceBufferAlias->size == 28 && ResourceFormatCopy->size == 4"
 		" && ResourceGlobal->size == -3 && ResourceEmpty->size == -2 && ResourceCopyTarget->size == -2 && null->size == -2"
 		" && ResourceBufferDeclared->stride == 4 && ResourceUntyped->stride == 4 && ResourceBufferAlias->stride == 4"
 		" && ResourceFormatDeclared->stride == 4 && ResourceGlobal->stride == -3 && ResourceEmpty->stride == -2 && null->stride == -2"
 		" && ResourceLocal->Array == 0 && ResourceLocal->Mips == 5 && ResourceEmpty->array == -2"
-		" && ResourceBufferDeclared->array == 7 && ResourceBufferDeclared->mips == 0"
+		" && ResourceBufferDeclared->array == 7 && ResourceBufferDeclared->mips == 0 && ResourceDeclaredNegative->array == -5"
 		" && ResourceBufferAlias->array == -4 && ResourceBufferAlias->mips == -4 && null->mips == -2"
 		" && ResourceGlobal->width == 1 && ResourceGlobal->height == 1 && ResourceGlobal->array == 1 && ResourceGlobal->mips == 1"
 		" && ResourceGlobal->format == DXGI_FORMAT_R8G8B8A8_UNORM"
@@ -7416,8 +7485,8 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"[CommandListClearZero]\nclear=ResourceClearInt\n"
 			"[CustomShaderReadClear]\ncs=" << second.filename().string() <<
 			"\ncs-t0=ResourceClearFloat\ncs-u0=ResourceClearOut\ndispatch=1,1,1\n"
-			"[ResourceScopedScratch]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=1\ncompute_scope=recording\n"
-			"[ResourceScopedVertices]\ntype=RWStructuredBuffer\nstride=16\narray=1\ncompute_scope=recording\n"
+			"[ResourceScopedScratch]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\nbyte_width=16\narray=4\ncompute_scope=recording\n"
+			"[ResourceScopedVertices]\ntype=RWStructuredBuffer\nstride=16\narray=4\nbyte_width=16\ncompute_scope=recording\n"
 			"[CustomShaderScopedScratch]\ncs=" << first.filename().string() <<
 			"\ncompute_ini_params=local\nx87=0.25\nx87=x87+0.25\ny87=2\nz87=3\npost y87=9\n"
 			"cs-t0=ResourceComputeInput\ncs-u0=ResourceScopedScratch\ndispatch=1,1,1\n"

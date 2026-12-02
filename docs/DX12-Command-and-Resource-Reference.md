@@ -430,13 +430,11 @@ spec 的默认值是 `fill=solid` / `cull=back` / `topology=triangle_list` / `fr
 | `filename` / `file` | 初始数据路径 | 空 → 只考虑内联 `data` |
 | `format` | DXGI 格式 | 空 → `DXGI_FORMAT_UNKNOWN` |
 | `data` | 内联十六进制数据 | 空 |
-| `stride` | 顶点步长（字节） | 0 → 回退到游戏当前 IA 槽位步长 |
-| `array` / `array_size` | 数组大小 | 0（**当前不参与资源创建**，见下） |
-| `byte_width` / `width` | 字节数 | 0 → 取文件实际大小 |
+| `stride` | 元素步长（字节） | 创建缓冲时按格式推导。无格式的结构化缓冲使用整份初始数据作为一个结构 |
+| `array` / `array_size` | 缓冲元素数 | 省略时按初始数据字节数创建 |
+| `byte_width` / `width` | 缓冲字节数 | 省略时使用元素数与步长，或初始数据长度 |
 
-未被识别的键被忽略。`byte_width` / `width` 在 DX12 是**字节数**配置，不是 DX11 的纹理尺寸覆盖语义。
-
-`array` / `array_size` 只在解析器里被记录（`DX12Config.h:1906`），资源创建路径不读取它：缓冲固定以 `DepthOrArraySize = 1` 创建（`src/DirectX12/ModRuntime/DX12LoadedResources.cpp:135`）。
+缓冲的 D3D12 描述固定使用 `DepthOrArraySize = 1`。`array` 通过“元素数 × 步长”决定 `Width`，显式 `byte_width` 优先。`byte_width`、`array` 和 `stride` 支持静态整数表达式，取值 `-1` 时按省略处理。录制期缓冲和驻留上传缓冲均使用此规则。[资源大小配置](../usage/dx12/resources.md)
 
 ### 6.2 路径解析
 
@@ -461,11 +459,11 @@ spec 的默认值是 `fill=solid` / `cull=back` / `topology=triangle_list` / `fr
 | --- | --- | --- |
 | 路径无法解析 | `path_rejected` | 加载失败，忽略 `data` |
 | 读取失败 | `read_failed` | 失败，叠加 overlay warning |
-| 数据为空 | `empty_resource` | 失败 |
+| 最终长度为零、数组字节数超出 UINT 或结构步长与总长度不兼容 | `empty_resource` | 失败 |
 | `CreateCommittedResource` 失败 | `create_failed` | 失败，叠加 overlay error |
 | `Map` 失败 | `map_failed` | 失败，叠加 overlay error |
 
-`byte_width` 大于文件实际大小时，剩余部分补零（`:163`）。
+创建大小大于文件或内联数据长度时，末尾补零。创建大小较小时，只上传能容纳的前缀。
 
 ### 6.4 格式限制
 

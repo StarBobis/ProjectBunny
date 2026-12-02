@@ -2273,18 +2273,52 @@ std::wstring ResolveResourcePath(
 // contract and nothing else.
 
 
+static bool IsStructuredBufferType(const std::wstring &type)
+{
+	return !_wcsicmp(type.c_str(), L"StructuredBuffer") || !_wcsicmp(type.c_str(), L"RWStructuredBuffer") ||
+		!_wcsicmp(type.c_str(), L"AppendStructuredBuffer") || !_wcsicmp(type.c_str(), L"ConsumeStructuredBuffer");
+}
+
+DX12BufferProperties ResolveModBufferLayout(const Bunny::ResourceConfig &config, size_t initialSize)
+{
+	DX12BufferProperties layout{};
+	layout.format = ParseDx12ResourceFormat(config.format);
+	const bool structured = IsStructuredBufferType(config.type);
+	if (config.hasStride)
+		layout.stride = config.stride;
+	else if (layout.format == DXGI_FORMAT_UNKNOWN && initialSize && structured) {
+		if (initialSize > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
+			return layout;
+		layout.stride = static_cast<UINT>(initialSize);
+	}
+
+	const UINT stride = config.hasStride || layout.format == DXGI_FORMAT_UNKNOWN
+		? layout.stride : migoto::DxgiFormatSize(layout.format);
+	if (config.hasByteWidth)
+		layout.byteWidth = config.byteWidth;
+	else if (config.hasArraySize) {
+		// DX11's buffer ByteWidth is a UINT. Reject unrepresentable declarations
+		// before allocating an accidental multi-GiB upload or wrapping to a smaller size.
+		const UINT64 arrayBytes = UINT64{config.arraySize} * stride;
+		if (!config.negativeArraySize && arrayBytes <= UINT_MAX)
+			layout.byteWidth = arrayBytes;
+	} else
+		layout.byteWidth = initialSize;
+	if (structured && stride && (stride % sizeof(UINT) ||
+		stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES || layout.byteWidth % stride))
+		layout.byteWidth = 0;
+	return layout;
+}
+
 bool ResourceConfigLooksLikeBuffer(const Bunny::ResourceConfig &config)
 {
 	std::wstring type = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(config.type));
 	if (type.empty())
 		return true;
 	return type == L"buffer" ||
-		type == L"structuredbuffer" ||
-		type == L"appendstructuredbuffer" ||
-		type == L"consumestructuredbuffer" ||
+		IsStructuredBufferType(type) ||
 		type == L"byteaddressbuffer" ||
 		type == L"rwbuffer" ||
-		type == L"rwstructuredbuffer" ||
 		type == L"rwbyteaddressbuffer";
 }
 
