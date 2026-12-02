@@ -56,8 +56,12 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		"[CustomShaderLocalIb]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\n"
 		"if $localib == 1\nib=ref ResourceVisible\ndrawindexed=3,0,0\nib=ResourceDegenerate\ndrawindexed=3,0,0\nendif\n"
 		"if $localib == 2\nib=ResourceVisible\ndrawindexed=3,1,0\nib=null\ndrawindexed=3,1,0\nib=ResourceMissingIb\ndrawindexed=3,1,0\nendif\n"
-		"[CustomShaderPre]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\nif $pre\npreset=Pair\ndraw=3,0\nendif\n"
-		"[CustomShaderPost]\nvs=custom-vs.hlsl\nps=post.hlsl\ncull=none\nif $post\npost preset=Pair\ndraw=3,0\nendif\n"
+		"[CustomShaderPre]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\n"
+		"if $pre && scissor0_right == scissor_left + 1 && scissor_top == 0 && scissor0_bottom == 1\n"
+		"if (scissor_left == 0 && scissor1_left == 6 && scissor1_right == 9) || (scissor_left > 0 && scissor1_bottom == 0)\n"
+		"preset=Pair\ndraw=3,0\nendif\nendif\n"
+		"[CustomShaderPost]\nvs=custom-vs.hlsl\nps=post.hlsl\ncull=none\n"
+		"if $post && scissor_right == 3 && scissor15_right == 0\npost preset=Pair\ndraw=3,0\nendif\n"
 		"[CustomShaderIndexed]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\ntopology=triangle_strip\nif $indexed\ndrawindexed=4,0,0\nendif\n"
 		"[CustomShaderMissing]\nvs=custom-vs.hlsl\nps=missing-ps.hlsl\nif $missing\npreset=Wrong\ndraw=3,0\nendif\n";
 	const auto ini = dir / "main.ini";
@@ -100,11 +104,13 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		begin(list, pipeline.Get());
 		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		list->IASetIndexBuffer(&ib);
-		const D3D12_VIEWPORT viewport{0,0,width,1,0,1};
-		list->RSSetViewports(1, &viewport);
+		const D3D12_VIEWPORT viewports[] = {{0,0,width,1,0,1}, {6,0,3,1,0,1}};
+		list->RSSetViewports(2, viewports);
 		const auto pixel = [&](LONG x, UINT hide, bool pre, bool post, bool indexed) {
-			const D3D12_RECT clip{x,0,x+1,1};
-			list->RSSetScissorRects(1, &clip);
+			const D3D12_RECT clip[] = {{x,0,x+1,1}, {6,0,9,1}};
+			if (x == 1)
+				list->RSSetViewports(1, viewports);
+			list->RSSetScissorRects(x == 0 ? 2 : 1, clip);
 			const UINT data[]{hide,1};
 			list->SetGraphicsRoot32BitConstants(0, 2, data, 0);
 			Vm::SetGlobal(L"$pre", pre);
@@ -168,6 +174,14 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	record(discarded);
 	finish(discarded);
 	Check(discarded.list->Reset(discarded.allocator.Get(), nullptr));
+	auto *nativeDiscarded = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(discarded.list.Get()));
+	const auto readRight = [&] { return DX12CommandListExecutor::ReadGameScissor(nativeDiscarded, 0, ParamOverrideType::SCISSOR_RIGHT); };
+	Require(readRight() == 0, "Reset clears the previous recording's scissor rectangles");
+	const D3D12_RECT discardedClip{1, 0, 5, 1};
+	discarded.list->RSSetScissorRects(1, &discardedClip);
+	Require(readRight() == 5, "a recording can bind a new rectangle after Reset");
+	discarded.list->ClearState(nullptr);
+	Require(readRight() == 0, "ClearState restores the empty rasterizer state");
 	Check(discarded.list->Close());
 	ID3D12CommandList *emptyBatch[]{discarded.list.Get()};
 	wrappedQueue->ExecuteCommandLists(1, emptyBatch);
@@ -242,6 +256,8 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 				// The bundle leaves a strip on the GPU. Rebinding the game's
 				// pipeline and arguments cannot recover the parent's IA topology.
 				list->ExecuteBundle(bundle.list.Get());
+				Require(DX12CommandListExecutor::ReadGameScissor(native, 0, ParamOverrideType::SCISSOR_RIGHT) == x,
+					"the parent's scissor does not change when executing a bundle");
 				list->SetPipelineState(gamePipeline);
 				list->SetGraphicsRootSignature(root.Get());
 				list->IASetIndexBuffer(&ib);

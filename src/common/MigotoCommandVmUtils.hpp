@@ -107,6 +107,7 @@ public:
 	static constexpr unsigned GraphicsSrvProperties = 1, ComputeSrvProperties = 2, IaProperties = 4;
 	using IaPropertyReader = float (*)(const void *, std::optional<unsigned> vertexSlot, migoto::ResourceProperty, const DrawCallParameters &);
 	using BoundPropertyReader = float (*)(const void *, SrvStage, unsigned, migoto::ResourceProperty, bool constantBuffer);
+	using ScissorReader = float (*)(const void *, unsigned, ParamOverrideType);
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
 	using ResourcePropertyReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceProperty);
 
@@ -125,6 +126,7 @@ public:
 		ResourcePropertyReader resourceProperty = nullptr;
 		BoundPropertyReader boundProperty = nullptr;
 		IaPropertyReader iaProperty = nullptr;
+		ScissorReader scissor = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		bool (*drawHasOverride)(void *) = nullptr;
@@ -987,6 +989,7 @@ public:
 		ResourcePropertyReader resourceProperty = nullptr;
 		BoundPropertyReader boundProperty = nullptr;
 		IaPropertyReader iaProperty = nullptr;
+		ScissorReader scissor = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		bool (*drawHasOverride)(void *) = nullptr;
@@ -1026,6 +1029,7 @@ public:
 			context.resourceProperty = resourceProperty;
 			context.boundProperty = boundProperty;
 			context.iaProperty = iaProperty;
+			context.scissor = scissor;
 			context.resourceDeclared = resourceDeclared;
 			context.shaderFilter = shaderFilter;
 			context.drawHasOverride = drawHasOverride;
@@ -1282,6 +1286,13 @@ public:
 			}
 		}
 		if (!normalized.empty() && normalized.front() != L'$') {
+			if (normalized.compare(0, 7, L"scissor") == 0) {
+				unsigned slot = 0;
+				const auto edge = normalized.compare(0, 8, L"scissor_") == 0 ? migoto::ScissorEdge(normalized.c_str() + 8) :
+					migoto::ParseIndexedScissor(normalized, slot);
+				if (edge != ParamOverrideType::INVALID)
+					return context.scissor ? context.scissor(context.resourceContext, slot, edge) : 0.0f;
+			}
 			if (const auto stage = migoto::ShaderFilterStage(normalized); stage != std::wstring_view::npos)
 				return context.shaderFilter ? context.shaderFilter(context.resourceContext, stage) : 0.0f;
 			static constexpr DrawCallParameters noCall{};

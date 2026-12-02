@@ -337,6 +337,9 @@ public:
 
 	ID3D12PipelineState *pipelineState = nullptr;
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
+	// Shadow the last valid RSSetScissorRects on the current recording.
+	D3D12_RECT scissorRects[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+	UINT scissorRectCount = 0;
 	IUnknown *commandListIdentity = nullptr;
 	bool independentComputeAllowed = true;
 	bool streamOutputTracked = false;

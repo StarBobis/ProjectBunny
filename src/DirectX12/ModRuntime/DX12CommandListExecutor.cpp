@@ -55,6 +55,22 @@ static float IaViewProperty(const D3D12_VERTEX_BUFFER_VIEW &view, migoto::Resour
 	return IaViewProperty(view.BufferLocation, view.StrideInBytes, DXGI_FORMAT_UNKNOWN, false, property, call, ownedSize);
 }
 
+float DX12CommandListExecutor::ReadGameScissor(ID3D12GraphicsCommandList *list, unsigned slot, ParamOverrideType edge)
+{
+	static_assert(migoto::ScissorRectCount == D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
+	if (!state || slot >= state->scissorRectCount)
+		return 0;
+	const auto &rect = state->scissorRects[slot];
+	switch (edge) {
+	case ParamOverrideType::SCISSOR_LEFT: return static_cast<float>(rect.left);
+	case ParamOverrideType::SCISSOR_TOP: return static_cast<float>(rect.top);
+	case ParamOverrideType::SCISSOR_RIGHT: return static_cast<float>(rect.right);
+	case ParamOverrideType::SCISSOR_BOTTOM: return static_cast<float>(rect.bottom);
+	default: return 0;
+	}
+}
+
 float DX12CommandListExecutor::ReadGameIaProperty(ID3D12GraphicsCommandList *list, std::optional<unsigned> vertexSlot,
 	migoto::ResourceProperty property, const DrawCallParameters &call)
 {

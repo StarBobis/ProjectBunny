@@ -1,6 +1,8 @@
 #pragma once
 
 #include "EnumOptionPrefix.h"
+#include <cwchar>
+#include <string>
 
 enum class ParamOverrideType {
 	INVALID,
@@ -106,6 +108,28 @@ inline EnumName_t<const wchar_t *, ParamOverrideType> ParamOverrideTypeNames[] =
 };
 
 namespace migoto {
+
+inline constexpr unsigned ScissorRectCount = 16;
+
+inline ParamOverrideType ScissorEdge(const wchar_t *edge)
+{
+	if (!wcscmp(edge, L"left")) return ParamOverrideType::SCISSOR_LEFT;
+	if (!wcscmp(edge, L"top")) return ParamOverrideType::SCISSOR_TOP;
+	if (!wcscmp(edge, L"right")) return ParamOverrideType::SCISSOR_RIGHT;
+	if (!wcscmp(edge, L"bottom")) return ParamOverrideType::SCISSOR_BOTTOM;
+	return ParamOverrideType::INVALID;
+}
+
+inline ParamOverrideType ParseIndexedScissor(const std::wstring &name, unsigned &slot)
+{
+	unsigned index = 0;
+	int edgeStart = 0;
+	if (swscanf_s(name.c_str(), L"scissor%u_%n", &index, &edgeStart) != 1 ||
+			!edgeStart || index >= ScissorRectCount)
+		return ParamOverrideType::INVALID;
+	slot = index;
+	return ScissorEdge(name.c_str() + edgeStart);
+}
 
 inline constexpr bool AllowedOutsideCommandList(ParamOverrideType type)
 {

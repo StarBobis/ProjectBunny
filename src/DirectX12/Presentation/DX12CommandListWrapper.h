@@ -24,7 +24,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		};
 
 		explicit GraphicsCommandListWrapper(ID3D12GraphicsCommandList *commandList)
-			: WrapperBase(commandList)
+			: WrapperBase(commandList), mCommandListType(commandList->GetType())
 		{
 			mCommandList = commandList;
 			mTextureLayouts.Attach(commandList);
@@ -569,6 +569,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mCommandList, &mRuntimeState, pAllocator, pInitialState, mOrigReset);
 			if (SUCCEEDED(hr)) {
 				mGpuTimeline.reset();
+				mRuntimeState.scissorRectCount = 0;
 				mMcpRecording.Reset();
 				mTextureLayouts.Reset();
 				mPassBlocksCopy = false;
@@ -584,6 +585,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		DX12_PROF_STAGE_BEGIN(ClearState);
 			ID3D12PipelineState *state = DX12WrapperRuntimeUtils::UnwrapPipelineState(pPipelineState);
 			mCommandList->ClearState(state);
+			mRuntimeState.scissorRectCount = 0;
 			mRuntimeState.independentComputeAllowed = false;
 			mPredicated = false;
 			DX12CommandListLifecycle::ClearState(mCommandList, state);
@@ -881,6 +883,12 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Rasterizer);
 		DX12_PROF_STAGE_BEGIN(RSSetScissorRects);
 			mCommandList->RSSetScissorRects(NumRects, pRects);
+			if (mCommandListType == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+					NumRects <= std::size(mRuntimeState.scissorRects) && (!NumRects || pRects)) {
+				if (NumRects)
+					std::copy_n(pRects, NumRects, mRuntimeState.scissorRects);
+				mRuntimeState.scissorRectCount = NumRects;
+			}
 		DX12_PROF_STAGE_END(RSSetScissorRects);
 		}
 
@@ -1844,6 +1852,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 	public:
 		std::atomic<long> mRefCount{1};
 		ID3D12GraphicsCommandList *mCommandList = nullptr;
+		const D3D12_COMMAND_LIST_TYPE mCommandListType;
 		DX12CommandListHookSignatures::CloseCommandList mOrigClose = nullptr;
 		DX12CommandListHookSignatures::ResetCommandList mOrigReset = nullptr;
 		DX12CommandListHookSignatures::DrawInstanced mOrigDrawInstanced = nullptr;

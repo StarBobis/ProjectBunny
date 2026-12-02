@@ -11,6 +11,7 @@
 | `vertex_count`、`index_count` | 当前绘制每个实例的顶点数或索引数，另一项为 0 |
 | `instance_count`、`first_instance` | 当前绘制的实例数和起始实例 |
 | `first_vertex`、`first_index` | 普通绘制的起始顶点，或索引绘制的基顶点与起始索引 |
+| `scissor_left/top/right/bottom` | 当前游戏命令列表上第 0 个裁剪矩形的四条边，按像素读取 |
 | `window_width/window_height` | 窗口尺寸 |
 | `res_width/res_height` | 后备缓冲尺寸，必要时回退窗口尺寸 |
 | `rt_width/rt_height` | 帧快照中的后备缓冲/窗口尺寸，并非每次 draw 的真实目标 |
@@ -40,6 +41,8 @@
 在通过 `cs_hash` 和 `match_cs_tN_hash` 命中的蒙皮覆盖段内，三个线程组参数始终取自游戏的原始 `Dispatch`。即使覆盖段用 `dispatch` 改写实际组数，`post` 赋值也能在派发返回后读到原始组数。普通计算着色器的 ShaderOverride 和命中的 ShaderRegex 也能读取这些参数，包括它们调用的命名列表。即使前面已经发起过额外派发，后续表达式读取的仍是游戏的原始组数。图形绘制和独立 Present 中的线程组数为 0。
 
 间接命令参数以及 `draw_number` 和 `dispatch_number` 的逐调用计数仍待对齐。
+
+游戏直接命令列表中的 Draw 和 Dispatch 覆盖可以读取 `scissor0_left` 到 `scissor15_bottom`。索引范围为 0–15，省略索引时使用 0。未绑定的矩形和无游戏命令列表的独立命令返回 0。Reset 和 ClearState 清除当前列表的记录。
 
 ```ini
 [Constants]

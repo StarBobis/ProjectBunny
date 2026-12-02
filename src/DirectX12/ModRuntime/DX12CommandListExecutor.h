@@ -385,6 +385,9 @@ public:
 		mVm.iaProperty = [](const void *context, std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) {
 			return static_cast<const DX12CommandListExecutor *>(context)->ReadIaProperty(vertexSlot, property, call);
 		};
+		mVm.scissor = [](const void *context, unsigned slot, ParamOverrideType edge) {
+			return ReadGameScissor(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, slot, edge);
+		};
 		mVm.boundProperty = [](const void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property, bool cbv) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
 			return cbv ? DX12BoundCbvProperty(executor.mDevice, executor.mCommandList, stage, slot, property, executor.mComputeResources) :
@@ -1924,6 +1927,7 @@ public:
 	}
 
 	float ReadIaProperty(std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) const;
+	static float ReadGameScissor(ID3D12GraphicsCommandList *list, unsigned slot, ParamOverrideType edge);
 	static float ReadGameIaProperty(ID3D12GraphicsCommandList *list, std::optional<unsigned> vertexSlot,
 		migoto::ResourceProperty property, const DrawCallParameters &call);
 

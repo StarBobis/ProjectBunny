@@ -865,8 +865,10 @@ int main()
 		if (computeIa) {
 			const D3D12_VERTEX_BUFFER_VIEW vertex{upload->GetGPUVirtualAddress() + 16, 32, 8};
 			const D3D12_INDEX_BUFFER_VIEW index{upload->GetGPUVirtualAddress() + 4, 8, DXGI_FORMAT_R32_UINT};
+			const D3D12_RECT clip{1, 2, 8, 9};
 			list->IASetVertexBuffers(31, 1, &vertex);
 			list->IASetIndexBuffer(&index);
+			list->RSSetScissorRects(1, &clip);
 		}
 		list->Dispatch(1, 1, 1);
 		if (computeIa) {

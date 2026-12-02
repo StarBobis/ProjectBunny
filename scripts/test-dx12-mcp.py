@@ -570,7 +570,8 @@ def run_analysis_options(client, target, work):
     compute_ia = work / "compute-ia-getters"
     compute_ia.touch()
     _, compute, graphics, ia = capture(shader +
-        "if vb31->stride == 8 && vb31->offset == 16 && ib->format == DXGI_FORMAT_R32_UINT && ib->offset == 4\n"
+        "if vb31->stride == 8 && vb31->offset == 16 && ib->format == DXGI_FORMAT_R32_UINT && ib->offset == 4 && "
+        "scissor_left == 1 && scissor0_top == 2 && scissor_right == 8 && scissor0_bottom == 9 && scissor1_right == 0\n"
         "analyse_options=dump_cb_txt\nendif\n", {"CBV": "txt"}, global_options="dump_depth")
     compute_ia.unlink()
     require(compute == {"CBV"} and graphics == {"DSV"} and not ia, (compute, graphics, ia))

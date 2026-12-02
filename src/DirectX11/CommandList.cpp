@@ -6668,22 +6668,9 @@ bool CommandListOperand::parse_resource_filter(const std::wstring& operand, cons
 
 bool CommandListOperand::parse_scissor(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope)
 {
-	int len1 = 0;
-	int ret = swscanf_s(operand->c_str(), L"scissor%u_%n", &scissor, &len1);
-	if (ret == 1 && scissor < D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) {
-		if (!wcscmp(operand->c_str() + len1, L"left"))
-			type = ParamOverrideType::SCISSOR_LEFT;
-		else if (!wcscmp(operand->c_str() + len1, L"top"))
-			type = ParamOverrideType::SCISSOR_TOP;
-		else if (!wcscmp(operand->c_str() + len1, L"right"))
-			type = ParamOverrideType::SCISSOR_RIGHT;
-		else if (!wcscmp(operand->c_str() + len1, L"bottom"))
-			type = ParamOverrideType::SCISSOR_BOTTOM;
-		else
-			return false;
-		return operand_allowed_in_context(type, scope);
-	}
-	return false;
+	static_assert(migoto::ScissorRectCount == D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+	type = migoto::ParseIndexedScissor(*operand, scissor);
+	return type != ParamOverrideType::INVALID && operand_allowed_in_context(type, scope);
 }
 
 bool CommandListOperand::parse_ini_keywords(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope)

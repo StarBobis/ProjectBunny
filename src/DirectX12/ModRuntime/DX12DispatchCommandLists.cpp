@@ -289,6 +289,9 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			vm.iaProperty = [](const void *ctx, std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) {
 				return static_cast<const DispatchRecording *>(ctx)->IaProperty(vertexSlot, property, call);
 			};
+			vm.scissor = [](const void *ctx, unsigned slot, ParamOverrideType edge) {
+				return DX12CommandListExecutor::ReadGameScissor(static_cast<const DispatchRecording *>(ctx)->list, slot, edge);
+			};
 			vm.boundProperty = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property, bool cbv) {
 				const auto &recording = *static_cast<const DispatchRecording *>(ctx);
 				return cbv ? recording.BoundCbvProperty(stage, slot, property) : recording.BoundSrvProperty(stage, slot, property);

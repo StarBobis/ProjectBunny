@@ -78,6 +78,14 @@ static void test_logical_short_circuit(const std::wstring &ini_namespace, Comman
         Profiling::expression_cb_query_overhead.count == initial_cb + 2, "true OR skips the right-hand query");
     require_ini_expression(evaluate(L"0 || (vs-cb1 === null && 1)") == 1 &&
         Profiling::expression_cb_query_overhead.count == initial_cb + 3, "nested OR evaluates a needed right side");
+    const D3D11_RECT scissors[] = {{1, 2, 3, 4}, {5, 6, 7, 8}};
+    gpu.context->RSSetScissorRects(2, scissors);
+    require_ini_expression(evaluate(L"scissor_left == 1 && scissor0_right == 3 && scissor_top == 2 && "
+        L"scissor_bottom == 4 && scissor1_left == 5 && scissor1_bottom == 8 && scissor15_right == 0") == 1,
+        "DX11 indexed and unindexed scissor operands read the real rasterizer state");
+    gpu.context->RSSetScissorRects(1, scissors);
+    gpu.state.scissor_valid = false;
+    require_ini_expression(evaluate(L"scissor1_bottom == 0") == 1, "DX11 clears removed scissors");
 
     for (const auto &test : migoto::tests::logicalCases) {
         const auto text = migoto::tests::GuardedOperand(test);
