@@ -385,8 +385,10 @@ public:
 		mVm.iaProperty = [](const void *context, std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) {
 			return static_cast<const DX12CommandListExecutor *>(context)->ReadIaProperty(vertexSlot, property, call);
 		};
-		mVm.boundSrvProperty = [](const void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property) {
-			return static_cast<const DX12CommandListExecutor *>(context)->ReadBoundSrvProperty(stage, slot, property);
+		mVm.boundProperty = [](const void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property, bool cbv) {
+			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
+			return cbv ? DX12BoundCbvProperty(executor.mDevice, executor.mCommandList, stage, slot, property, executor.mComputeResources) :
+				executor.ReadBoundSrvProperty(stage, slot, property);
 		};
 		mVm.resourceDeclared = DX12NamedResourceDeclared;
 		mVm.resourceProperty = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {

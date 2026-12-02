@@ -450,6 +450,12 @@ def run_analysis_options(client, target, work):
                             struct.pack("<12f", *vertices) == expected[role], (row, document))
                 elif role == "CBV":
                     require("cb" in document and ".x:" in document, (row, document[:200]))
+        if (work / "short-default-root").exists():
+            short_rows = [row for row in bindings if row.get("kind") == "CBV" and row.get("dispatch_id") and row["reg"] == 6]
+            require(short_rows, "missing six-byte root CBV")
+            for row in short_rows:
+                data = manifest.artifact_file(root, row["file"]).read_bytes()
+                require((row["offset"], row["bytes"], data) == (256, 6, struct.pack("<IH", 7, 13)), (row, data))
         if (work / "analysis-format-aliases").exists():
             index_rows = {row["index_count"]: row for row in bindings if row.get("role") == "IB"}
             require(set(index_rows) == {1, 2, 3} and index_rows[1]["file"] == index_rows[3]["file"] and
@@ -509,6 +515,30 @@ def run_analysis_options(client, target, work):
                       "[ResourceModVB]\ntype=Buffer\nstride=24\nfilename=ia-getter.vb\n")
     _, compute, graphics, ia = capture(graphics_shader + ia_assignments)
     require(compute == default_compute and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    cbv_marker = work / "graphics-cbv-properties"
+    cbv_marker.touch()
+    short_cbv = work / "short-default-root"
+    short_cbv.touch()
+    _, compute, graphics, ia = capture(shader +
+        "if cs-cb0->size == 2304 && cs-cb0->offset == 256 && cs-cb1->size == 256 && cs-cb1->offset == 512"
+        " && cs-cb3->size == -2 && cs-cb13->offset == -2 && cs-cb6->size == 6 && cs-cb6->offset == 256\nanalyse_options=dump_cb buf\nendif\n" +
+        graphics_shader + "if ps-cb11->size == 768 && ps-cb11->offset == 1024 && vs-cb12->size == 512"
+        " && vs-cb12->offset == 2048 && vs-cb11->size == -2\nanalyse_options=dump_depth\nendif\n",
+        {"CBV": "buf"}, global_options="dump_ib")
+    require(compute == {"CBV"} and graphics == {"DSV"} and not ia, (compute, graphics, ia))
+    short_cbv.unlink()
+    null_cbv = work / "null-static-cbv"
+    indirect_cbv = work / "indirect-root-cbv"
+    null_cbv.touch()
+    indirect_cbv.touch()
+    _, compute, graphics, ia = capture(shader +
+        "if cs-cb2->size == -2 && cs-cb6->offset == -2 && cs-cb0->size == 2304\nanalyse_options=dump_cb_txt\nendif\n" +
+        graphics_shader + "if ps-cb11->offset == -2 && vs-cb12->offset == 2048\nanalyse_options=dump_depth\nendif\n",
+        {"CBV": "txt"}, global_options="dump_ib")
+    indirect_cbv.unlink()
+    null_cbv.unlink()
+    cbv_marker.unlink()
+    require(compute == {"CBV"} and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     compute_ia = work / "compute-ia-getters"
     compute_ia.touch()
     _, compute, graphics, ia = capture(shader +
@@ -935,6 +965,11 @@ def run(client, target, work):
         return struct.pack("<12I", *(word ^ mask[i % 4] ^ 1 for i, word in enumerate(struct.unpack("<12I", expected))))
     (work / "dispatch-mask.buf").write_bytes(struct.pack("<4I", *masks))
     cb_resources = "\n[ResourceMask]\ntype=Buffer\nstride=4\nfilename=dispatch-mask.buf\n"
+    cbv_replay = ("handling=skip\nif cs-cb0->size == 2304 && cs-cb1->offset == 512\n"
+                  "cs-cb1=null\nif cs-cb1->size == -2 && cs-cb1->offset == -2\n"
+                  "cs-cb1=ResourceMask\nif cs-cb1->size == -1 && cs-cb1->offset == -1\n"
+                  "draw=from_caller\nendif\nendif\nendif")
+    check_dispatch(dispatch_rules.replace("handling=skip", cbv_replay) + cb_resources, masked_output(masks), 1234)
     def inline_output(mask):
         original = (2, 4, 8, 16)
         return struct.pack("<12I", *(word ^ original[i % 4] ^ mask[i % 4]

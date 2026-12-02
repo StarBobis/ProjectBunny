@@ -1351,7 +1351,7 @@ public:
 		const char *descriptorKind,
 		D3D12_ROOT_PARAMETER_TYPE rootDescriptorType,
 		std::vector<DX12CurrentComputeUavBinding> *outBindings,
-		D3D12_ROOT_SIGNATURE_FLAGS denied)
+		D3D12_ROOT_SIGNATURE_FLAGS denied, bool requireParsedSignature)
 	{
 		if (!outBindings)
 			return false;
@@ -1363,7 +1363,7 @@ public:
 		const bool hasRootSignature =
 			DX12BindingTrackerQuery::GetRootSignatureForEvent(
 				event, compute, &rootSignature);
-		if (denied && (!hasRootSignature || !rootSignature.parsed || (rootSignature.flags & denied)))
+		if ((requireParsedSignature || denied) && (!hasRootSignature || !rootSignature.parsed || (rootSignature.flags & denied)))
 			return false;
 		if (!hasRootSignature) {
 			std::vector<DX12CurrentComputeUavBinding> allBindings;
@@ -3898,7 +3898,7 @@ bool DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
 	UINT shaderRegister,
 	UINT registerSpace,
 	std::vector<DX12CurrentShaderResourceBinding> *bindings,
-	D3D12_ROOT_SIGNATURE_FLAGS denied)
+	D3D12_ROOT_SIGNATURE_FLAGS denied, bool requireParsedSignature)
 {
 	if (!bindings)
 		return false;
@@ -3943,7 +3943,7 @@ bool DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
 			registerSpace,
 			descriptorKind,
 			rootDescriptorType,
-			bindings, denied);
+			bindings, denied, requireParsedSignature);
 	}
 
 	// thread_local: see the note in SnapshotBindingState's pre-skin caller.
@@ -3959,7 +3959,7 @@ bool DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(
 		registerSpace,
 		descriptorKind,
 		rootDescriptorType,
-		bindings, denied);
+		bindings, denied, requireParsedSignature);
 }
 
 bool DX12BindingTracker::GetCurrentDescriptorHeaps(

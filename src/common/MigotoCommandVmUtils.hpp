@@ -103,9 +103,10 @@ public:
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
 	using SrvStage = Bunny::CommandListShaderStage;
+	// SRV and CBV getters share stage binding observations. The fixed CBV stride needs none.
 	static constexpr unsigned GraphicsSrvProperties = 1, ComputeSrvProperties = 2, IaProperties = 4;
 	using IaPropertyReader = float (*)(const void *, std::optional<unsigned> vertexSlot, migoto::ResourceProperty, const DrawCallParameters &);
-	using BoundSrvPropertyReader = float (*)(const void *, SrvStage, unsigned, migoto::ResourceProperty);
+	using BoundPropertyReader = float (*)(const void *, SrvStage, unsigned, migoto::ResourceProperty, bool constantBuffer);
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
 	using ResourcePropertyReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceProperty);
 
@@ -122,7 +123,7 @@ public:
 		const void *resourceContext = nullptr;
 
 		ResourcePropertyReader resourceProperty = nullptr;
-		BoundSrvPropertyReader boundSrvProperty = nullptr;
+		BoundPropertyReader boundProperty = nullptr;
 		IaPropertyReader iaProperty = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
@@ -584,25 +585,29 @@ public:
 								ResourcePropertyResult::RESOURCE_NOT_FOUND;
 						}
 						if (name.size() > 4 && name[2] == L'-') {
+							const bool cbv = !_wcsnicmp(name.c_str() + 3, L"cb", 2);
+							const auto slotProperty = cbv && member == L"offset" ? migoto::ResourceProperty::Offset : property;
 							uint32_t slot;
-							if (!_wcsnicmp(name.c_str() + 3, L"cb", 2)) {
-								if (property != migoto::ResourceProperty::Stride || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 5, &slot) || slot >= 14) {
+							if (!slotProperty || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, cbv ? 5 : 4, &slot) ||
+								slot >= (cbv ? 14u : 128u)) {
+								ok = false;
+								return 0;
+							}
+							if (cbv) {
+								if (*slotProperty == migoto::ResourceProperty::Stride)
+									return ResourcePropertyResult::ConstantBufferStride;
+								if (*slotProperty != migoto::ResourceProperty::ByteSize && *slotProperty != migoto::ResourceProperty::Offset) {
 									ok = false;
 									return 0;
 								}
-								return ResourcePropertyResult::ConstantBufferStride;
-							}
-							if (!property || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 4, &slot) || slot >= 128) {
-								ok = false;
-								return 0;
 							}
 							const auto stage = Bunny::ShaderStageFromInitial(towlower(name[0]));
 							if (mode == Mode::Validate) {
 								bindingProperties |= stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties;
 								return 0;
 							}
-							return context.boundSrvProperty ? context.boundSrvProperty(context.resourceContext, stage, slot, *property)
-								: ResourcePropertyResult::RESOURCE_NOT_FOUND;
+							return context.boundProperty ? context.boundProperty(context.resourceContext, stage, slot, *slotProperty, cbv) :
+								ResourcePropertyResult::RESOURCE_NOT_FOUND;
 						}
 						if (!property ||
 							(!MigotoIniCommandListUtils::StartsWithI(name, L"Resource") && _wcsicmp(name.c_str(), L"null"))) {
@@ -980,7 +985,7 @@ public:
 		const void *resourceContext = nullptr;
 
 		ResourcePropertyReader resourceProperty = nullptr;
-		BoundSrvPropertyReader boundSrvProperty = nullptr;
+		BoundPropertyReader boundProperty = nullptr;
 		IaPropertyReader iaProperty = nullptr;
 		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
@@ -1019,7 +1024,7 @@ public:
 			context.huntingMode = huntingMode;
 			context.resourceContext = resourceContext;
 			context.resourceProperty = resourceProperty;
-			context.boundSrvProperty = boundSrvProperty;
+			context.boundProperty = boundProperty;
 			context.iaProperty = iaProperty;
 			context.resourceDeclared = resourceDeclared;
 			context.shaderFilter = shaderFilter;

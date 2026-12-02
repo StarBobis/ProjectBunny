@@ -1746,19 +1746,18 @@ struct CallerTextureSource
 	}
 };
 
-static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot,
-	migoto::ResourceProperty property, std::optional<DX12BufferProperties> assignedBuffer, const CallerTextureSource *texture = nullptr)
+static const DX12CurrentShaderResourceBinding *FindObservedBinding(ID3D12GraphicsCommandList *list,
+	Bunny::CommandListShaderStage stage, UINT slot, D3D12_DESCRIPTOR_RANGE_TYPE type,
+	const DX12SimulateContext *state, std::vector<DX12CurrentShaderResourceBinding> &bindings)
 {
 	const bool compute = stage == Bunny::CommandListShaderStage::Compute;
 	const auto [visibility, denied] = DX12ShaderStageAccess(stage);
-	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
 	const UINT64 epoch = DX12HotPathState::srvPropertyEpoch[compute].load(std::memory_order_relaxed);
 	if (!state || !(epoch & 1) || state->srvObservations[compute].epoch != epoch)
-		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	std::vector<DX12CurrentShaderResourceBinding> bindings;
+		return nullptr;
 	if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(list, compute,
-		D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot, 0, &bindings, denied))
-		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		type, slot, 0, &bindings, denied, type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV))
+		return nullptr;
 	for (const auto &binding : bindings) {
 		if (binding.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
 			binding.shaderVisibility != visibility)
@@ -1766,47 +1765,59 @@ static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandL
 		if (!state->srvObservations[compute].CanRead(epoch, binding.rootParameterIndex, binding.rootDescriptor) ||
 			(compute && (state->unknownIndirectRoots & (UINT64{1} << binding.rootParameterIndex))))
 			continue;
-		if (binding.rootDescriptor)
-			return GpuAddressSrvProperty(binding.gpuVirtualAddress, property, assignedBuffer);
-		DescriptorRecord record;
-		if (!binding.hasDescriptor || !DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding.descriptor.cpuHandle, &record))
-			continue;
-		// The physical replacement and its SRV must come from the same descriptor write.
-		float result = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		if (record.kindId == DescriptorKind::SRV_ID) {
-			const auto assigned = texture ? texture->Property(list, *state, slot, record, property) : std::nullopt;
-			if (assigned) {
-				ReleaseDescriptorRecordResources(&record);
-				return *assigned;
-			}
-			ComPtr<ID3D12Resource> resource;
-			DXGI_FORMAT format = record.hasDesc ? record.srv.Format : DXGI_FORMAT_UNKNOWN;
-			if (record.staticReplacement) {
-				resource = record.staticReplacement->resource;
-				format = record.staticReplacement->desc.Format;
-			} else {
-				resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.viewResourceGeneration));
-			}
-			const bool bufferView = record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && !record.staticReplacement;
-			const UINT structureStride = bufferView ? record.srv.Buffer.StructureByteStride : 0;
-			if (assignedBuffer && bufferView) {
-				// The caller keeps its buffer SRV layout, including raw views and typed null templates.
-				const DXGI_FORMAT replacement = record.srv.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW
-					? DXGI_FORMAT_R32_TYPELESS : assignedBuffer->format;
-				if (replacement == format && (!structureStride || structureStride == assignedBuffer->stride))
-					result = BufferViewProperty({replacement, assignedBuffer->byteWidth, structureStride}, property);
-				else if (resource)
-					result = DX12ViewProperty(resource.Get(), format, property, structureStride);
-			} else if (resource)
-				result = DX12ViewProperty(resource.Get(), format, property, structureStride);
-			else if (record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
-				record.srv.RaytracingAccelerationStructure.Location)
-				result = GpuAddressSrvProperty(record.srv.RaytracingAccelerationStructure.Location, property);
-		}
-		ReleaseDescriptorRecordResources(&record);
-		return result;
+		return &binding;
 	}
-	return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	return nullptr;
+}
+
+static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot,
+	migoto::ResourceProperty property, std::optional<DX12BufferProperties> assignedBuffer, const CallerTextureSource *texture = nullptr)
+{
+	std::vector<DX12CurrentShaderResourceBinding> bindings;
+	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
+	const auto *current = FindObservedBinding(list, stage, slot, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, state, bindings);
+	if (!current)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	const auto &binding = *current;
+	if (binding.rootDescriptor)
+		return GpuAddressSrvProperty(binding.gpuVirtualAddress, property, assignedBuffer);
+	DescriptorRecord record;
+	if (!binding.hasDescriptor || !DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding.descriptor.cpuHandle, &record))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	// The physical replacement and its SRV must come from the same descriptor write.
+	float result = ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	if (record.kindId == DescriptorKind::SRV_ID) {
+		const auto assigned = texture ? texture->Property(list, *state, slot, record, property) : std::nullopt;
+		if (assigned) {
+			ReleaseDescriptorRecordResources(&record);
+			return *assigned;
+		}
+		ComPtr<ID3D12Resource> resource;
+		DXGI_FORMAT format = record.hasDesc ? record.srv.Format : DXGI_FORMAT_UNKNOWN;
+		if (record.staticReplacement) {
+			resource = record.staticReplacement->resource;
+			format = record.staticReplacement->desc.Format;
+		} else {
+			resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.viewResourceGeneration));
+		}
+		const bool bufferView = record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && !record.staticReplacement;
+		const UINT structureStride = bufferView ? record.srv.Buffer.StructureByteStride : 0;
+		if (assignedBuffer && bufferView) {
+			// The caller keeps its buffer SRV layout, including raw views and typed null templates.
+			const DXGI_FORMAT replacement = record.srv.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW
+				? DXGI_FORMAT_R32_TYPELESS : assignedBuffer->format;
+			if (replacement == format && (!structureStride || structureStride == assignedBuffer->stride))
+				result = BufferViewProperty({replacement, assignedBuffer->byteWidth, structureStride}, property);
+			else if (resource)
+				result = DX12ViewProperty(resource.Get(), format, property, structureStride);
+		} else if (resource)
+			result = DX12ViewProperty(resource.Get(), format, property, structureStride);
+		else if (record.hasDesc && record.srv.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
+			record.srv.RaytracingAccelerationStructure.Location)
+			result = GpuAddressSrvProperty(record.srv.RaytracingAccelerationStructure.Location, property);
+	}
+	ReleaseDescriptorRecordResources(&record);
+	return result;
 }
 
 float DX12BoundSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot, migoto::ResourceProperty property)
@@ -1966,6 +1977,53 @@ static ComPtr<ID3D12Resource> AcquireRootBuffer(ID3D12Device *device, D3D12_GPU_
 		FAILED(resource->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != device)
 		return {};
 	return resource;
+}
+
+float DX12BoundCbvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage,
+	UINT slot, migoto::ResourceProperty property, const DX12DispatchSlotMap &assignments)
+{
+	if (stage == Bunny::CommandListShaderStage::Compute) {
+		const auto assigned = assignments.find({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot});
+		if (assigned != assignments.end()) {
+			// The physical view is prepared only when the dispatch is issued. Do not
+			// expose the old game window as the window of a pending substitution.
+			return !_wcsicmp(assigned->second.name.c_str(), L"null") ?
+				ResourcePropertyResult::RESOURCE_NOT_FOUND : ResourcePropertyResult::UNKNOWN;
+		}
+	}
+	std::vector<DX12CurrentShaderResourceBinding> bindings;
+	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
+	const auto *binding = FindObservedBinding(list, stage, slot, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, state, bindings);
+	if (!binding)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+
+	auto address = binding->gpuVirtualAddress;
+	UINT viewBytes = 0;
+	if (!binding->rootDescriptor) {
+		const auto &descriptor = binding->descriptor;
+		const D3D12_CONSTANT_BUFFER_VIEW_DESC view{descriptor.gpuVirtualAddress, descriptor.cbvSize};
+		if (!binding->hasDescriptor || !DX12DescriptorSlotArrayUtils::CanRecreateConstantBufferView(view))
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		address = view.BufferLocation;
+		viewBytes = view.SizeInBytes;
+	}
+	if (!address || address % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	DX12BufferResourceSummary allocation;
+	ComPtr<ID3D12Resource> resource;
+	resource.Attach(DX12AcquireCbvAllocation(address, allocation));
+	ComPtr<ID3D12Device> owner;
+	if (!resource || FAILED(resource->GetDevice(IID_PPV_ARGS(&owner))) || DX12Wrapper::Unwrap(owner.Get()) != DX12Wrapper::Unwrap(device))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	const UINT64 available = RootBufferRemainingBytes(allocation);
+	if (viewBytes > available)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	if (property == migoto::ResourceProperty::Offset)
+		return static_cast<float>(allocation.resourceOffset);
+	// A root CBV carries no size. Only the remaining allocation, capped at the
+	// shader's 4096 float4 constants, is addressable through this register.
+	constexpr UINT64 maxWindow = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * ResourcePropertyResult::ConstantBufferStride;
+	return ResourcePropertyResult::BufferSize(viewBytes ? viewBytes : (std::min)(available, maxWindow));
 }
 
 class ComputeBufferBindings {
