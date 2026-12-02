@@ -714,6 +714,11 @@ def check_empty_capture_presents(client, pid, work):
     def rows(root):
         return list(manifest.read_manifest(root)) if (root / "log.jsonl").is_file() else []
 
+    # The preceding standalone Present fixture reloads the INI and switches Hunting off.
+    client.tool("reload", pid=pid)
+    if not client.tool("status", pid=pid)["hunting"]:
+        require(client.tool("hotkey", pid=pid, action="toggle_hunting")["hunting"], "enable Hunting")
+
     for resume_draws in (True, False):
         time.sleep(1.05)  # The proxy names capture directories to the second.
         previous = set(work.glob("FrameAnalysis-*"))
@@ -754,7 +759,8 @@ def check_empty_capture_presents(client, pid, work):
                 require({"call.draw", "call.dispatch"} <= calls and not idle, calls)
                 require(any(row.get("func") == "BindResource" and row.get("file") for row in final), final[-12:])
             else:
-                require(len(idle) == 1 and idle[0]["empty_presents"] == 8 and "call.draw" not in calls, idle)
+                require(len(idle) == 1 and idle[0]["empty_presents"] == 8
+                        and not {"call.draw", "call.dispatch"} & calls, idle)
         finally:
             for marker in (paused, stepped, test_present):
                 marker.unlink(missing_ok=True)
