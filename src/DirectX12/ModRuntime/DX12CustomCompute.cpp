@@ -1165,7 +1165,8 @@ static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *
 static const char *TextureDumpSkipReason(const DX12TextureView &view)
 {
 	const auto desc = view.resource->GetDesc();
-	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
+	if ((desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
+		desc.SampleDesc.Count != 1)
 		return "unsupported_texture_dimension";
 	DX12CapturedTextureRange range;
 	if (!range.Set(desc, view.desc, view.gameAllocation) || range.firstSubresource ||

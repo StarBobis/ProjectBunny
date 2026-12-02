@@ -178,7 +178,7 @@ static uint32_t BitsPerPixel(DXGI_FORMAT format)
 
 static bool WriteTextureDDSFile(FILE *file, const DumpTask &task, const void *mappedData)
 {
-	return DX12ResourceDumpDdsUtils::WriteTexture2DFile(file, task, mappedData);
+	return DX12ResourceDumpDdsUtils::WriteTextureFile(file, task, mappedData);
 }
 
 static bool WriteBufferFileData(FILE *file, const DumpTask &task, const void *mappedData)
