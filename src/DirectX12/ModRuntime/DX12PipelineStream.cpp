@@ -243,7 +243,7 @@ public:
 		layout.Write(data, Mask, desc.SampleMask, desc.SampleMask != UINT_MAX);
 		const bool enableBlend = std::any_of(std::begin(desc.BlendState.RenderTarget),
 			std::end(desc.BlendState.RenderTarget), [](const auto &target) { return target.BlendEnable; });
-		layout.Write(data, Blend, desc.BlendState, enableBlend);
+		layout.Write(data, Blend, desc.BlendState, enableBlend || desc.BlendState.AlphaToCoverageEnable);
 		if (layout.offsets[Raster1.type]) {
 			auto raster = layout.Read(bytes.data(), Raster1);
 			CopyRasterFields(raster, desc.RasterizerState);

@@ -265,8 +265,71 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		Require(submit(game) == std::array<UINT,width>{0xff00ff00,0xff0000ff,0xff00ffff,0xff00ff00,0xff00ff00,0xff0000ff,
 			0xff00ff00,0xff00ffff,0xff00ff00}, "explicit topology, bundle invalidation, rebinding and native game restoration");
 	}
+	// Zero source alpha leaves all four samples untouched only when alpha-to-coverage is enabled.
+	std::ofstream(dir / "coverage.hlsl") << constants << "float4 main():SV_Target{return float4(1,0,0,green);}";
+	std::ostringstream coverageConfig;
+	coverageConfig << "global $x=0\nglobal $coverage=1\n[ShaderOverrideCoverage]\nhash=" << std::hex
+		<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength) << '\n';
+	for (const char *name : {"Enabled", "Disabled", "Inherited", "Invalid"})
+		coverageConfig << "post run=CustomShader" << name << '\n';
+	const auto coverageShader = [&](const char *name, const char *setting, const char *condition) {
+		coverageConfig << "[CustomShader" << name << "]\nvs=custom-vs.hlsl\nps=coverage.hlsl\n"
+			<< setting << "if " << condition << "\npost draw=3,0\nendif\n";
+	};
+	coverageShader("Enabled", "alpha_to_coverage=$coverage == 1\n", "$x == 0 || $x == 4");
+	coverageShader("Disabled", "alpha_to_coverage=OFF\n", "$x == 1");
+	coverageShader("Inherited", "", "$x == 2");
+	coverageShader("Invalid", "alpha_to_coverage=not_a_boolean\n", "$x == 3");
+	LoadPresentFixture(ini, coverageConfig.str(), DX12ModLoadReason::UserReload);
+	auto msaaDesc = surface;
+	msaaDesc.SampleDesc.Count = 4;
+	ComPtr<ID3D12Resource> msaa;
+	Check(device->CreateCommittedResource(&heaps, D3D12_HEAP_FLAG_NONE, &msaaDesc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+		&clearValue, IID_PPV_ARGS(&msaa)));
+	device->CreateRenderTargetView(msaa.Get(), nullptr, rtv);
+	auto coverageDesc = desc;
+	coverageDesc.SampleDesc = msaaDesc.SampleDesc;
+	coverageDesc.BlendState.AlphaToCoverageEnable = TRUE;
+	coverageDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN;
+	ComPtr<ID3D12PipelineState> enabledPso, defaultStreamPso;
+	Check(wrapped->CreateGraphicsPipelineState(&coverageDesc, IID_PPV_ARGS(&enabledPso)));
+	// The stream has no blend subobject; enabling coverage must append one even without color blending.
+	layout.Write(stream, dx12stream::Samples, msaaDesc.SampleDesc, true);
+	const D3D12_PIPELINE_STATE_STREAM_DESC msaaStream{stream.size(), stream.data()};
+	Check(device2->CreatePipelineState(&msaaStream, IID_PPV_ARGS(&defaultStreamPso)));
+	for (auto *source : {enabledPso.Get(), defaultStreamPso.Get()}) {
+		List game(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = game.list.Get();
+		begin(list, source);
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		for (LONG x = 0; x <= 5; ++x) {
+			const D3D12_RECT rect{x,0,x+1,1};
+			const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
+			list->RSSetScissorRects(1, &rect);
+			list->RSSetViewports(1, &viewport);
+			const UINT arguments[]{x != 5, x >= 4};
+			list->SetGraphicsRoot32BitConstants(0, 2, arguments, 0);
+			Vm::SetGlobal(L"$x", x);
+			list->DrawInstanced(3, 1, 0, 0);
+		}
+		D3D12_RESOURCE_BARRIER resolve[2]{};
+		resolve[0].Transition = {msaa.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
+		resolve[1].Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST};
+		list->ResourceBarrier(2, resolve);
+		list->ResolveSubresource(target.Get(), 0, msaa.Get(), 0, surface.Format);
+		for (auto &barrier : resolve)
+			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		list->ResourceBarrier(2, resolve);
+		finish(game);
+		const bool inheritedCoverage = source == enabledPso.Get();
+		const UINT inherited = inheritedCoverage ? 0 : 0xff;
+		const UINT alpha = inheritedCoverage ? 0 : 0xff000000;
+		Require(submit(game) == std::array<UINT,width>{0,0xff,inherited,inherited,alpha|0xff,alpha|0xff00},
+			"4x MSAA resolved samples honor enabled, disabled and inherited coverage, original write mask and game PSO");
+	}
 	LoadPresentFixture(ini, "");
-	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl", L"strip.hlsl", L"visible.ib", L"degenerate.ib"})
+	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
+		L"strip.hlsl", L"coverage.hlsl", L"visible.ib", L"degenerate.ib"})
 		std::filesystem::remove(dir / name);
 	std::filesystem::remove(dir);
 }

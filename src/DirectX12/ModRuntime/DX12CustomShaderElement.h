@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cwchar>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -139,6 +140,7 @@ public:
 	bool hasBlend = false;
 	bool blendDisabled = false; // "blend = disable"
 	bool hasAlphaBlend = false;
+	std::optional<bool> alphaToCoverage;
 	bool callerGraphics = false;
 	bool localComputeIniParams = false;
 	int iniParamsRegister = migoto::DefaultIniParamsRegister;
@@ -435,6 +437,11 @@ private:
 			return true;
 		}
 
+		if (k == L"alpha_to_coverage") {
+			out->alphaToCoverage = MigotoCommandVmUtils::ReadStaticIniBoolean(
+				MigotoIniCommandListUtils::ToLower(out->stateLines.back().second), out->iniNamespace);
+			return out->alphaToCoverage.has_value();
+		}
 		if (k == L"blend") {
 			DX12CustomShaderBlendSlot slot;
 			bool disabled = false;
