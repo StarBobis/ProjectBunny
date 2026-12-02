@@ -227,6 +227,8 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	dispatch(store, useMaximum, 17, false); // unresolved reference
 	dispatch(store, useMaximum, 53, true, sameGroup + maximum + maximum);
 	dispatch(store, typedMaximum, 17, false, sameGroup + maximum + inner); // missing outer definition
+	dispatch("^define void @main", nullptr, 17, false, sameGroup + inner + outer); // unused types alone
+	dispatch("BufferStore\\(uav,", "comment-only(uav,", 17, false, sameGroup + inner);
 	Require(dispatch(declaredStore.c_str(), typedMaximum, 53, true, firstGroup + inner + maximum +
 		sameGroup + inner + outer + outer), "named types from both groups size the aggregate used by the dispatch");
 	Require(!dispatch(declaredStore.c_str(), typedMaximum, 17, false, firstGroup + inner + maximum +
