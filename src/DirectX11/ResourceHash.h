@@ -3,6 +3,7 @@
 #include <d3d11_1.h>
 #include <stdint.h>
 #include "../common/FuzzyNumericMatch.h"
+#include "../common/IniGraphicsConstants.h"
 #include <tuple>
 #include <map>
 #include <set>
@@ -784,19 +785,6 @@ static wchar_t *TexResourceUsage(UINT usage)
 		return ResourceUsage[usage];
 	return L"UNKNOWN";
 }
-
-// https://msdn.microsoft.com/en-us/library/windows/desktop/ff476106(v=vs.85).aspx
-enum class ResourceCPUAccessFlags {
-	INVALID = 0,
-	WRITE   = 0x00010000,
-	READ    = 0x00020000,
-};
-SENSIBLE_ENUM(ResourceCPUAccessFlags);
-static EnumName_t<const wchar_t *, ResourceCPUAccessFlags> ResourceCPUAccessFlagNames[] = {
-	{L"write", ResourceCPUAccessFlags::WRITE},
-	{L"read", ResourceCPUAccessFlags::READ},
-	{NULL, ResourceCPUAccessFlags::INVALID} // End of list marker
-};
 
 enum class ResourceMiscFlags {
 	INVALID                          = 0,

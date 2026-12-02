@@ -915,19 +915,19 @@ static void AppendDescriptorCandidates(
 }
 
 
-static bool ResourceUsesDefaultHeap(ID3D12Resource *resource)
+static UINT ResourceHeapType(ID3D12Resource *resource)
 {
 	D3D12_HEAP_PROPERTIES heap{};
-	return resource && SUCCEEDED(resource->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_DEFAULT;
+	return resource && SUCCEEDED(resource->GetHeapProperties(&heap, nullptr)) ? heap.Type : 0;
 }
 
-static bool TrackedResourceUsesDefaultHeap(ID3D12Resource *resource, UINT64 generation)
+static UINT TrackedResourceHeapType(ID3D12Resource *resource, UINT64 generation)
 {
 	// Placed resources omit heap type from historical hashes. Pin the recorded
 	// creation generation while inspecting the allocation for a fuzzy rule.
 	Microsoft::WRL::ComPtr<ID3D12Resource> live;
 	live.Attach(DX12AcquireTrackedViewResource(resource, generation));
-	return ResourceUsesDefaultHeap(live.Get());
+	return ResourceHeapType(live.Get());
 }
 
 static void AppendBindingTextureOverrideCandidates(
@@ -948,11 +948,18 @@ static void AppendBindingTextureOverrideCandidates(
 	appendHash(resourceHash);
 	if (descriptorHash != resourceHash)
 		appendHash(descriptorHash);
-	if (snapshot.textureOverridesByDimensions.empty())
+	using Match = Bunny::TextureDimensionMatch;
+	if (snapshot.textureOverridesByUsage[Match::Default].empty() && snapshot.textureOverridesByUsage[Match::Dynamic].empty())
 		return;
 
-	const auto appendDimensions = [&](const D3D12_RESOURCE_DESC &allocation) {
-		AppendDescriptorCandidates<true>(snapshot.textureOverridesByDimensions, 0, resourceHash, descriptorHash,
+	const auto appendDimensions = [&](const D3D12_RESOURCE_DESC &allocation, UINT heapType) {
+		const auto usage = Match::UsageForHeap(heapType);
+		if (!usage)
+			return;
+		const auto &rules = snapshot.textureOverridesByUsage[*usage];
+		if (rules.empty())
+			return;
+		AppendDescriptorCandidates<true>(rules, 0, resourceHash, descriptorHash,
 			binding, compute, allowedSectionIds, &allocation, DX12GetTextureMatchResolution(), matches);
 	};
 	if (binding.rootDescriptor) {
@@ -961,28 +968,25 @@ static void AppendBindingTextureOverrideCandidates(
 		DX12BufferResourceSummary rootBuffer{};
 		// Wrapper-local VA records lack heap metadata; use the authoritative creation record.
 		if (DX12ResolveTrackedBufferResourceByGpuVa(binding.gpuVirtualAddress, 1, &rootBuffer) &&
-			rootBuffer.hasResourceDesc && rootBuffer.resourceOffset < rootBuffer.resourceDesc.Width &&
-			(rootBuffer.hasResourceHeapType ? rootBuffer.resourceHeapType == D3D12_HEAP_TYPE_DEFAULT :
-				TrackedResourceUsesDefaultHeap(rootBuffer.resource, rootBuffer.resourceGeneration)))
-			appendDimensions(rootBuffer.resourceDesc);
+			rootBuffer.hasResourceDesc && rootBuffer.resourceOffset < rootBuffer.resourceDesc.Width)
+			appendDimensions(rootBuffer.resourceDesc, rootBuffer.hasResourceHeapType ? rootBuffer.resourceHeapType :
+				TrackedResourceHeapType(rootBuffer.resource, rootBuffer.resourceGeneration));
 		return;
 	}
 	const auto &descriptor = binding.descriptor;
-	if (!binding.hasDescriptor || !descriptor.hasResourceDesc || !descriptor.resource ||
-		(descriptor.hasResourceHeapType && descriptor.resourceHeapType != D3D12_HEAP_TYPE_DEFAULT))
+	if (!binding.hasDescriptor || !descriptor.hasResourceDesc || !descriptor.resource)
 		return;
 	if (descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !snapshot.hasBufferDimensionRules)
 		return;
+	UINT heapType = descriptor.resourceHeapType;
 	if (!descriptor.hasResourceHeapType) {
 		// Logical views borrow their owner's retained resource. A game table
 		// descriptor can outlive its resource and must validate its generation.
-		const bool isDefault = binding.tableHeap ?
-			TrackedResourceUsesDefaultHeap(descriptor.resource, descriptor.viewResourceGeneration) :
-			ResourceUsesDefaultHeap(descriptor.resource);
-		if (!isDefault)
-			return;
+		heapType = binding.tableHeap ?
+			TrackedResourceHeapType(descriptor.resource, descriptor.viewResourceGeneration) :
+			ResourceHeapType(descriptor.resource);
 	}
-	appendDimensions(descriptor.resourceDesc);
+	appendDimensions(descriptor.resourceDesc, heapType);
 }
 
 

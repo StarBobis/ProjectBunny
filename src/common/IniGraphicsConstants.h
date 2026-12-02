@@ -39,6 +39,18 @@ inline EnumName_t<const wchar_t *, CustomResourceBindFlags> CustomResourceBindFl
 	{NULL, CustomResourceBindFlags::INVALID} // End of list marker
 };
 
+enum class ResourceCPUAccessFlags {
+	INVALID = 0,
+	WRITE   = 0x00010000,
+	READ    = 0x00020000,
+};
+SENSIBLE_ENUM(ResourceCPUAccessFlags);
+inline EnumName_t<const wchar_t *, ResourceCPUAccessFlags> ResourceCPUAccessFlagNames[] = {
+	{L"write", ResourceCPUAccessFlags::WRITE},
+	{L"read", ResourceCPUAccessFlags::READ},
+	{nullptr, ResourceCPUAccessFlags::INVALID}
+};
+
 namespace migoto {
 
 enum class GraphicsConstant { Unmatched, Invalid, Value };

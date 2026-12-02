@@ -2156,7 +2156,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 				false,
 				0);
 			if (config.dimensions) {
-				snapshot->textureOverridesByDimensions.push_back(triggered);
+				snapshot->textureOverridesByUsage[config.dimensions->usage].push_back(triggered);
 				snapshot->hasBufferDimensionRules |= config.dimensions->SupportsType(D3D12_RESOURCE_DIMENSION_BUFFER);
 			} else if (config.hash)
 				snapshot->textureOverridesByHash[config.hash].push_back(triggered);
@@ -2185,12 +2185,13 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		}
 	}
 	// DX11 appends fuzzy sections after exact hash matches, lower priority first.
-	std::sort(snapshot->textureOverridesByDimensions.begin(), snapshot->textureOverridesByDimensions.end(),
-		[](const DX12TriggeredTextureOverride &left, const DX12TriggeredTextureOverride &right) {
+	for (auto &rules : snapshot->textureOverridesByUsage) {
+		std::sort(rules.begin(), rules.end(), [](const DX12TriggeredTextureOverride &left, const DX12TriggeredTextureOverride &right) {
 			if (left.config->matchPriority != right.config->matchPriority)
 				return left.config->matchPriority < right.config->matchPriority;
 			return left.config->section < right.config->section;
 		});
+	}
 	for (const auto &item : compiledCommandListPlans) {
 		if (item.second.unsupported)
 			continue;
