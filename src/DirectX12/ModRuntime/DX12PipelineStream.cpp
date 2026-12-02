@@ -239,6 +239,7 @@ public:
 		auto views = layout.Read(bytes.data(), Views);
 		views.pViewInstanceLocations = locations.empty() ? nullptr : locations.data();
 		layout.Write(data, Views, views);
+		layout.Write(data, Topology, desc.PrimitiveTopologyType, desc.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
 		layout.Write(data, Mask, desc.SampleMask, desc.SampleMask != UINT_MAX);
 		const bool enableBlend = std::any_of(std::begin(desc.BlendState.RenderTarget),
 			std::end(desc.BlendState.RenderTarget), [](const auto &target) { return target.BlendEnable; });

@@ -89,13 +89,14 @@ public:
 class DX12CallerPipelineScope
 {
 public:
-	DX12CallerPipelineScope(ID3D12GraphicsCommandList *list, const DX12ModIaReplacement::DrawCall &draw)
-		: DX12CallerPipelineScope(list, draw.callerPipeline.Get(), &draw)
+	DX12CallerPipelineScope(ID3D12GraphicsCommandList *list, const DX12ModIaReplacement::DrawCall &draw,
+		D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+		: DX12CallerPipelineScope(list, draw.callerPipeline.Get(), &draw, topology)
 	{
 	}
 
 	DX12CallerPipelineScope(ID3D12GraphicsCommandList *list, ID3D12PipelineState *pipeline,
-		const DX12ModIaReplacement::DrawCall *draw = nullptr)
+		const DX12ModIaReplacement::DrawCall *draw = nullptr, D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
 		: commandList(list)
 	{
 		if (!pipeline)
@@ -107,6 +108,10 @@ public:
 		DX12InternalReplayScope replay;
 		list->SetPipelineState(pipeline);
 		DX12RetainRecordedPipelineObject(list, state, pipeline);
+		if (topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED && topology != state->ia.primitiveTopology) {
+			originalTopology = state->ia.primitiveTopology;
+			list->IASetPrimitiveTopology(topology);
+		}
 		if (draw && draw->blendFactorMask) {
 			originalFactor = state->blendFactor;
 			auto factor = *originalFactor;
@@ -125,6 +130,8 @@ public:
 		DX12InternalReplayScope replay;
 		if (originalFactor)
 			commandList->OMSetBlendFactor(originalFactor->data());
+		if (originalTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+			commandList->IASetPrimitiveTopology(originalTopology);
 		commandList->SetPipelineState(original);
 	}
 	explicit operator bool() const { return original != nullptr; }
@@ -132,6 +139,7 @@ public:
 private:
 	ID3D12GraphicsCommandList *commandList;
 	ID3D12PipelineState *original = nullptr;
+	D3D12_PRIMITIVE_TOPOLOGY originalTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	std::optional<std::array<float, 4>> originalFactor;
 };
 
@@ -196,7 +204,7 @@ public:
 	{
 		const DX12IaReplacementDrawScope replacementDrawScope;
 		for (const auto &shader : replacement.gameShaders) {
-			const DX12CallerPipelineScope pipeline(commandList, shader.draws.front());
+			const DX12CallerPipelineScope pipeline(commandList, shader.draws.front(), shader.topology);
 			if (!pipeline)
 				continue;
 			bool issued = false;

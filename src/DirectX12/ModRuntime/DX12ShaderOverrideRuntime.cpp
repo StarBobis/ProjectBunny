@@ -2185,11 +2185,16 @@ void DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
 	if (!runtime || !runtime->pipelineState || !mDevice)
 		return;
+	if (spec.hasTopology && (runtime->ia.primitiveTopology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED ||
+		runtime->ia.topologyGeneration != mReloadGeneration))
+		return;
 	const auto pipeline = DX12ResolveCallerGraphicsPipeline(runtime->pipelineState, runtime->boundReplacement.get(), { &spec }, mActiveLayout, mReloadGeneration);
 	if (!pipeline)
 		return;
 	using Kind = Bunny::CommandListActionKind;
 	DX12ModIaReplacement::GameShaderInvocation invocation;
+	if (spec.hasTopology)
+		invocation.topology = Bunny::DX12CustomShaderPipelineAssembler::TopologyForBind(spec.topology, spec.patchControlPoints);
 	CommandVmRunScope scope(&mVm, false);
 	const auto runPhase = [&](const auto &actions) {
 		for (const auto &action : actions) {

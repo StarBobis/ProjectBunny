@@ -360,7 +360,7 @@ public:
 			if (!digits.empty() && digits.find_first_not_of(L"0123456789") == std::wstring::npos) {
 				*out = DX12CustomShaderTopology::PatchList;
 				if (patchControlPoints)
-					*patchControlPoints = static_cast<unsigned>(std::stoul(digits));
+					*patchControlPoints = std::wcstoul(digits.c_str(), nullptr, 10);
 				return true;
 			}
 		}
@@ -488,10 +488,8 @@ private:
 			return true;
 		}
 		if (k == L"topology") {
-			if (!ParseTopologyToken(value, &out->topology, &out->patchControlPoints))
-				return false;
-			out->hasTopology = true;
-			return true;
+			out->hasTopology = ParseTopologyToken(value, &out->topology, &out->patchControlPoints);
+			return out->hasTopology;
 		}
 		if (k == L"sample_mask") {
 			// "sample_mask" hex/dec value, stored for the PSO builder.

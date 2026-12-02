@@ -1173,7 +1173,9 @@ bool DX12CommandListRuntime::RememberPrimitiveTopology(
 {
 	if (!state)
 		return true;
-	const bool changed = state->ia.primitiveTopology != topology;
+	// A reload can enable IA capture midway through an existing recording.
+	const UINT64 generation = DX12ModGetReloadGenerationFast();
+	const bool changed = state->ia.primitiveTopology != topology || state->ia.topologyGeneration != generation;
 	DX12_PROF_COUNT("Rm.RuntimePrimitiveTopologyCalls");
 	if (changed)
 		DX12_PROF_COUNT("Rm.RuntimePrimitiveTopologyChanged");
@@ -1182,6 +1184,7 @@ bool DX12CommandListRuntime::RememberPrimitiveTopology(
 	if (!changed)
 		return false;
 	state->ia.primitiveTopology = topology;
+	state->ia.topologyGeneration = generation;
 	return true;
 }
 
