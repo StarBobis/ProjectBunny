@@ -160,6 +160,7 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 {
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
 		return;
+	DX12PrewarmNativeGpuPalettePool(swapChain);
 #if DX12_TIMING_BUILD
 	// Arm the freeze watchdog with the first frame boundary; cheap no-op
 	// afterwards (single interlocked check per frame).
@@ -169,7 +170,8 @@ void DX12ModBeginFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameI
 	// the marker below. A frozen process stops emitting here, so the last line
 	// this prints is the frame that never finished - without it the breadcrumb
 	// is invisible, because nothing runs after the block to read it back.
-	DX12LogFrameBoundaryStage();
+	if (DX12DiagProf::Enabled() || DX12DiagLog::DebugEnabled())
+		DX12LogFrameBoundaryStage();
 	MarkFrameBoundaryStage("begin_frame");
 	// Frame-variable collection (window/cursor snapshot + ~20 global writes
 	// per frame) only matters when command lists can actually read the
@@ -1393,7 +1395,7 @@ bool AppendResourceViewsForCommandList(
 	if (!indexResource.empty())
 		EnsureLoadedResourceForCommandList(device, indexResource);
 	for (const auto &item : vertexResources) {
-		if (!DX12FindWrittenComputeBuffer(computeSession, item.resource))
+		if (!DX12FindComputeVertexBuffer(commandList, computeSession, item.resource))
 			EnsureLoadedResourceForCommandList(device, item.resource);
 	}
 
@@ -1452,7 +1454,7 @@ bool AppendResourceViewsForCommandList(
 			for (const auto &item : vertexResources) {
 				DX12IaResourceViewSnapshot snapshot;
 				const DX12IaBufferHash *sourceSlot = FindIaVertexSlot(iaState, item.slot);
-				if (auto *written = DX12FindWrittenComputeBuffer(computeSession, item.resource)) {
+				if (auto *written = DX12FindComputeVertexBuffer(commandList, computeSession, item.resource)) {
 					const UINT stride = written->view.format == DXGI_FORMAT_UNKNOWN ? written->view.stride :
 						(sourceSlot ? sourceSlot->vertexView.StrideInBytes : 0);
 					if (!stride || written->view.byteWidth > UINT_MAX || written->view.byteWidth % stride)

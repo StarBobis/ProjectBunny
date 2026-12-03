@@ -3,8 +3,10 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12UploadPageAllocator.h"
 #include "DX12NativePaletteUploads.h"
+#include "DX12FrameBufferSnapshots.h"
 #include <bitset>
 #include <cstring>
+#include <new>
 
 struct NativePaletteTag
 {
@@ -13,14 +15,133 @@ struct NativePaletteTag
 	UINT64 generation;
 	UINT64 width;
 	UINT stride;
+	bool gpuHistory;
 };
 
 static constexpr UINT NativePaletteMaxRows = 1024;
 static std::atomic<bool> gNativePaletteEnabled{false};
 static std::mutex gNativePaletteLock;
 static std::unordered_map<ID3D12Resource *, NativePaletteTag> gNativePaletteTags;
+static std::array<std::atomic<UINT64>, 32> gNativePaletteTagBits{};
 static std::unordered_map<ID3D12GraphicsCommandList *, DX12NativePaletteUploads> gNativePaletteLists;
+static std::unordered_map<ID3D12CommandList *, std::shared_ptr<DX12GpuPaletteRecording>> gGpuPaletteRecordings;
+static std::atomic<unsigned> gGpuPalettePending{0};
 static DX12UploadPageAllocator gNativePaletteStorage;
+
+namespace {
+using Microsoft::WRL::ComPtr;
+constexpr UINT kGpuPaletteSlotCount = 32;
+constexpr UINT64 kGpuPaletteSlotBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+
+// The pool owns one reference. Every allocator recording this slot also owns
+// a reference, so releasing the producer cannot recycle it while a draw uses it.
+class GpuPaletteSlot final : public IUnknown
+{
+public:
+	GpuPaletteSlot(ID3D12Heap *heap, ComPtr<ID3D12Resource> resource) : heap(heap), resource(std::move(resource)) {}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **object) override
+	{
+		if (!object)
+			return E_POINTER;
+		*object = nullptr;
+		if (!IsEqualIID(iid, __uuidof(IUnknown)))
+			return E_NOINTERFACE;
+		*object = static_cast<IUnknown *>(this);
+		AddRef();
+		return S_OK;
+	}
+
+	ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		const ULONG remaining = --references;
+		if (!remaining)
+			delete this;
+		return remaining;
+	}
+
+	bool Available() const { return references.load(std::memory_order_acquire) == 1; }
+	ID3D12Resource *Resource() const { return resource.Get(); }
+
+private:
+	std::atomic<ULONG> references{1};
+	const ComPtr<ID3D12Heap> heap;
+	const ComPtr<ID3D12Resource> resource;
+};
+
+class GpuPalettePool
+{
+public:
+	void Prepare(ID3D12Device *device)
+	{
+		std::lock_guard lock(mutex);
+		PrepareLocked(device);
+	}
+
+	ComPtr<GpuPaletteSlot> Acquire(ID3D12Device *device, UINT64 bytes)
+	{
+		if (bytes > kGpuPaletteSlotBytes)
+			return {};
+		std::lock_guard lock(mutex);
+		PrepareLocked(device);
+		for (UINT i = 0; i < slots.size(); ++i) {
+			const UINT index = (cursor + i) % kGpuPaletteSlotCount;
+			const auto &slot = slots[index];
+			if (slot && slot->Available()) {
+				cursor = (index + 1) % kGpuPaletteSlotCount;
+				return slot;
+			}
+		}
+		return {};
+	}
+
+private:
+	void PrepareLocked(ID3D12Device *nextDevice)
+	{
+		if (device.Get() == nextDevice)
+			return;
+		slots = {};
+		device = nextDevice;
+		cursor = 0;
+
+		D3D12_HEAP_DESC heapDesc{};
+		heapDesc.SizeInBytes = kGpuPaletteSlotCount * kGpuPaletteSlotBytes;
+		heapDesc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+		heapDesc.Properties.CreationNodeMask = heapDesc.Properties.VisibleNodeMask = 1;
+		heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+		ComPtr<ID3D12Heap> heap;
+		if (FAILED(device->CreateHeap(&heapDesc, IID_PPV_ARGS(&heap))))
+			return;
+		D3D12_RESOURCE_DESC desc{};
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		desc.Width = kGpuPaletteSlotBytes;
+		desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		std::array<ComPtr<GpuPaletteSlot>, kGpuPaletteSlotCount> created;
+		for (UINT i = 0; i < created.size(); ++i) {
+			ComPtr<ID3D12Resource> resource;
+			if (FAILED(device->CreatePlacedResource(heap.Get(), i * kGpuPaletteSlotBytes, &desc,
+				D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource))))
+				return;
+			created[i].Attach(new(std::nothrow) GpuPaletteSlot(heap.Get(), std::move(resource)));
+			if (!created[i])
+				return;
+		}
+		slots = std::move(created);
+		DX12_PROF_COUNT("Rm.NativePaletteGpuPoolCreates");
+	}
+
+	std::mutex mutex;
+	ComPtr<ID3D12Device> device;
+	std::array<ComPtr<GpuPaletteSlot>, kGpuPaletteSlotCount> slots;
+	UINT cursor = 0;
+};
+
+GpuPalettePool gGpuPalettePool;
+std::atomic<bool> gGpuPalettePoolRequested{false};
+std::atomic<bool> gGpuPalettePoolPrewarmAttempted{false};
+}
 
 struct NativeDrawPalette
 {
@@ -30,9 +151,36 @@ struct NativeDrawPalette
 	UINT paletteStride = 0;
 	std::vector<unsigned char> bytes;
 	DX12NativeDrawPaletteUpload upload;
+	uint32_t role = 0;
+	uint32_t peerRole = 0;
 };
 static std::unordered_map<UINT64, NativeDrawPalette> gNativeDrawPalettes;
+static std::unordered_map<UINT64, NativeDrawPalette> gPreviousNativeDrawPalettes;
+using NativeGpuPalettePeers = std::map<std::pair<const DX12GpuPaletteRecording *, uint32_t>, UINT64>;
+static NativeGpuPalettePeers gNativeDrawPalettePeers;
+static NativeGpuPalettePeers gPreviousNativeDrawPalettePeers;
 static LONG gNativeDrawPalettePresent = -1;
+
+static UINT NativePaletteTagBit(ID3D12Resource *resource)
+{
+	const auto address = reinterpret_cast<uintptr_t>(resource);
+	return static_cast<UINT>(((address >> 5) ^ (address >> 14)) & 2047u);
+}
+
+static void AdvanceNativePaletteFrameLocked(LONG present)
+{
+	if (gNativeDrawPalettePresent == present)
+		return;
+	gPreviousNativeDrawPalettes.clear();
+	gPreviousNativeDrawPalettePeers.clear();
+	if (static_cast<int64_t>(gNativeDrawPalettePresent) + 1 == present) {
+		gPreviousNativeDrawPalettes.swap(gNativeDrawPalettes);
+		gPreviousNativeDrawPalettePeers.swap(gNativeDrawPalettePeers);
+	}
+	gNativeDrawPalettes.clear();
+	gNativeDrawPalettePeers.clear();
+	gNativeDrawPalettePresent = present;
+}
 
 static void TraceNativePaletteFailure(unsigned phase, const char *reason, uint32_t role,
 	ID3D12GraphicsCommandList *list, ID3D12Resource *resource)
@@ -48,9 +196,23 @@ static void TraceNativePaletteFailure(unsigned phase, const char *reason, uint32
 #endif
 }
 
-void DX12ConfigureNativePaletteTracking(bool enabled)
+void DX12ConfigureNativePaletteTracking(bool enabled, bool gpuHistory)
 {
 	gNativePaletteEnabled.store(enabled, std::memory_order_release);
+	gGpuPalettePoolRequested.store(enabled && gpuHistory, std::memory_order_release);
+}
+
+void DX12PrewarmNativeGpuPalettePool(IDXGISwapChain *swapChain)
+{
+	if (!swapChain || !gGpuPalettePoolRequested.load(std::memory_order_relaxed) ||
+		gGpuPalettePoolPrewarmAttempted.load(std::memory_order_relaxed) ||
+		gGpuPalettePoolPrewarmAttempted.exchange(true, std::memory_order_relaxed))
+		return;
+	ComPtr<ID3D12Device> device;
+	ComPtr<ID3D12Device> native;
+	if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&device))) &&
+		SUCCEEDED(DX12Wrapper::Unwrap(device.Get())->QueryInterface(IID_PPV_ARGS(&native))))
+		gGpuPalettePool.Prepare(native.Get());
 }
 
 static void ForgetNativePaletteList(ID3D12GraphicsCommandList *commandList)
@@ -59,15 +221,29 @@ static void ForgetNativePaletteList(ID3D12GraphicsCommandList *commandList)
 		return;
 	std::lock_guard lock(gNativePaletteLock);
 	gNativePaletteLists.erase(commandList);
+	const auto found = gGpuPaletteRecordings.find(commandList);
+	if (found != gGpuPaletteRecordings.end()) {
+		if (!found->second->submitted.load(std::memory_order_relaxed))
+			gGpuPalettePending.fetch_sub(1, std::memory_order_relaxed);
+		gGpuPaletteRecordings.erase(found);
+	}
 }
 
 static void ClearNativePaletteState()
 {
 	gNativePaletteEnabled.store(false, std::memory_order_release);
+	gGpuPalettePoolRequested.store(false, std::memory_order_relaxed);
 	std::lock_guard lock(gNativePaletteLock);
 	gNativePaletteTags.clear();
+	for (auto &word : gNativePaletteTagBits)
+		word.store(0, std::memory_order_relaxed);
 	gNativePaletteLists.clear();
+	gGpuPaletteRecordings.clear();
+	gGpuPalettePending.store(0, std::memory_order_relaxed);
 	gNativeDrawPalettes.clear();
+	gPreviousNativeDrawPalettes.clear();
+	gNativeDrawPalettePeers.clear();
+	gPreviousNativeDrawPalettePeers.clear();
 	gNativeDrawPalettePresent = -1;
 	gNativePaletteStorage.Reset();
 }
@@ -1820,6 +1996,15 @@ void DX12ModNotifyCommandListsSubmitted(
 {
 	if (!queue || !commandLists || !numCommandLists)
 		return;
+	if (gGpuPalettePending.load(std::memory_order_acquire)) {
+		std::lock_guard lock(gNativePaletteLock);
+		for (UINT i = 0; i < numCommandLists; ++i) {
+			const auto found = gGpuPaletteRecordings.find(commandLists[i]);
+			if (found != gGpuPaletteRecordings.end() &&
+				!found->second->submitted.exchange(true, std::memory_order_release))
+				gGpuPalettePending.fetch_sub(1, std::memory_order_relaxed);
+		}
+	}
 	ID3D12Fence *fence = nullptr;
 	UINT64 fenceValue = 0;
 	MarkPreSkinOutputResizeCacheUsesSubmitted(
@@ -1914,7 +2099,8 @@ bool DX12ModNeedsCommandListSubmissionNotifications()
 	// and every ExecuteCommandLists used to pay two full-fence CAS reads
 	// for them on the game's submission thread.
 	return gHasPendingPreSkinSubmissionWorkFast != 0 ||
-		gHasPendingPreSkinOutputResizeSubmissionWorkFast != 0;
+		gHasPendingPreSkinOutputResizeSubmissionWorkFast != 0 ||
+		gGpuPalettePending.load(std::memory_order_acquire) != 0;
 }
 
 
@@ -2479,18 +2665,69 @@ static bool IsNativePaletteUploadSource(ID3D12Resource *source, UINT64 offset, U
 		isUpload(static_cast<D3D12_HEAP_TYPE>(allocation.resourceHeapType));
 }
 
+static DX12NativeDrawPaletteUpload RecordGpuNativePalette(ID3D12GraphicsCommandList *list,
+	ID3D12Resource *source, UINT64 offset, UINT bytes, UINT stride)
+{
+	auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+	if (!runtime || !runtime->recordingAllocator || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+		return {};
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
+		return {};
+	DX12NativeDrawPaletteUpload result;
+	const auto slot = gGpuPalettePool.Acquire(device.Get(), bytes);
+	if (slot) {
+		result.resource = slot->Resource();
+		result.gpuSlot = slot;
+		DX12RetainRecordedPipelineObject(list, runtime, slot.Get());
+		DX12_PROF_COUNT("Rm.NativePaletteGpuPoolUses");
+	} else {
+		D3D12_HEAP_PROPERTIES heap{};
+		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+		heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+		D3D12_RESOURCE_DESC desc{};
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		desc.Width = bytes;
+		desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+			nullptr, IID_PPV_ARGS(&result.resource))))
+			return {};
+		DX12RetainRecordedPipelineObject(list, runtime, result.resource.Get());
+		DX12_PROF_COUNT("Rm.NativePaletteGpuPoolFallback");
+	}
+
+	DX12RetainRecordedPipelineObject(list, runtime, source);
+	DX12InternalReplayScope internalReplay;
+	list->CopyBufferRegion(result.resource.Get(), 0, source, offset, bytes);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Transition = {result.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE};
+	list->ResourceBarrier(1, &barrier);
+	result.byteWidth = bytes;
+	result.stride = stride;
+	result.device = device.Get();
+	DX12_PROF_COUNT("Rm.NativePaletteGpuSnapshots");
+	return result;
+}
+
 void DX12ModRecordNativePaletteCopy(ID3D12GraphicsCommandList *commandList,
 	ID3D12Resource *destination, UINT64 destinationOffset, ID3D12Resource *source,
 	UINT64 sourceOffset, UINT64 bytes)
 {
 	if (!gNativePaletteEnabled.load(std::memory_order_acquire))
 		return;
-	std::lock_guard lock(gNativePaletteLock);
+	// The bit is set once when the destination first becomes a palette. A hit
+	// still requires the exact resource and allocation generation under lock.
+	const UINT bit = NativePaletteTagBit(destination);
+	if (!(gNativePaletteTagBits[bit / 64].load(std::memory_order_acquire) & (UINT64{1} << (bit % 64))))
+		return;
+	std::unique_lock lock(gNativePaletteLock);
 	const auto tag = gNativePaletteTags.find(destination);
 	if (tag == gNativePaletteTags.end())
 		return;
 
-	const auto &palette = tag->second;
+	const auto palette = tag->second;
 	DX12BufferResourceSummary resolved;
 	if (!DX12ResolveTrackedBufferResourceByGpuVa(palette.address, palette.width, &resolved) ||
 		resolved.resource != destination || resolved.resourceGeneration != palette.generation) {
@@ -2502,20 +2739,37 @@ void DX12ModRecordNativePaletteCopy(ID3D12GraphicsCommandList *commandList,
 		return;
 	}
 
-	auto &uploads = gNativePaletteLists[commandList];
 	std::vector<unsigned char> data;
 	bool recorded = false;
 	if (palette.role && destinationOffset == 0 && palette.width == bytes && source) {
 		const UINT64 sourceWidth = source->GetDesc().Width;
 		if (sourceOffset <= sourceWidth && bytes <= sourceWidth - sourceOffset &&
-			IsNativePaletteUploadSource(source, sourceOffset, bytes) &&
-			ReadPreSkinCbvBytesLocked(source, sourceOffset, static_cast<UINT>(bytes), &data, nullptr)) {
-			uploads.Record(palette.generation, palette.role, palette.stride, std::move(data));
-			recorded = true;
+			IsNativePaletteUploadSource(source, sourceOffset, bytes)) {
+			if (palette.gpuHistory) {
+				const UINT64 reload = DX12ModGetReloadGenerationFast();
+				lock.unlock();
+				auto snapshot = RecordGpuNativePalette(commandList, source, sourceOffset, static_cast<UINT>(bytes), palette.stride);
+				lock.lock();
+				if (!gNativePaletteEnabled.load(std::memory_order_acquire) || DX12ModGetReloadGenerationFast() != reload)
+					return;
+				if (snapshot.resource) {
+					auto &recording = gGpuPaletteRecordings[commandList];
+					if (!recording) {
+						recording = std::make_shared<DX12GpuPaletteRecording>();
+						gGpuPalettePending.fetch_add(1, std::memory_order_release);
+					}
+					snapshot.gpuRecording = recording;
+					gNativePaletteLists[commandList].RecordGpu(palette.generation, palette.role, std::move(snapshot));
+					return;
+				}
+			} else if (ReadPreSkinCbvBytesLocked(source, sourceOffset, static_cast<UINT>(bytes), &data, nullptr)) {
+				gNativePaletteLists[commandList].Record(palette.generation, palette.role, palette.stride, std::move(data));
+				recorded = true;
+			}
 		}
 	}
 	if (!recorded) {
-		uploads.Invalidate(palette.generation);
+		gNativePaletteLists[commandList].Invalidate(palette.generation);
 		TraceNativePaletteFailure(1, "copy_upload_unavailable", palette.role, commandList, source);
 	}
 }
@@ -2702,7 +2956,7 @@ static const DX12CurrentComputeUavBinding *FindNativePaletteSrv(
 
 bool DX12ObserveNativePalette(ID3D12GraphicsCommandList *commandList,
 	const Bunny::TextureOverrideConfig &config, const DX12CurrentComputeUavBinding &palette,
-	std::vector<unsigned char> &packet)
+	std::vector<unsigned char> &packet, UINT64 *sourceGeneration, DX12NativeDrawPaletteUpload *gpu)
 {
 	if (!gNativePaletteEnabled.load(std::memory_order_acquire))
 		return false;
@@ -2728,19 +2982,67 @@ bool DX12ObserveNativePalette(ID3D12GraphicsCommandList *commandList,
 	if (gNativePaletteTags.size() >= 512 && !gNativePaletteTags.contains(resolved.resource))
 		gNativePaletteTags.clear();
 	const auto [tag, added] = gNativePaletteTags.try_emplace(resolved.resource, NativePaletteTag{
-		config.hash, resolved.gpuVirtualAddress, resolved.resourceGeneration, width, stride});
+		config.hash, resolved.gpuVirtualAddress, resolved.resourceGeneration, width, stride, config.nativePaletteGpuHistory});
+	if (added) {
+		const UINT bit = NativePaletteTagBit(resolved.resource);
+		gNativePaletteTagBits[bit / 64].fetch_or(UINT64{1} << (bit % 64), std::memory_order_release);
+	}
 	if (!added && tag->second.generation != resolved.resourceGeneration) {
-		tag->second = {config.hash, resolved.gpuVirtualAddress, resolved.resourceGeneration, width, stride};
-	} else if (tag->second.role != config.hash || tag->second.stride != stride) {
+		tag->second = {config.hash, resolved.gpuVirtualAddress, resolved.resourceGeneration, width, stride, config.nativePaletteGpuHistory};
+	} else if (tag->second.role != config.hash || tag->second.stride != stride ||
+		tag->second.gpuHistory != config.nativePaletteGpuHistory) {
 		tag->second.role = 0;
 	}
+	if (sourceGeneration)
+		*sourceGeneration = resolved.resourceGeneration;
 	const auto list = gNativePaletteLists.find(commandList);
 	return tag->second.role && list != gNativePaletteLists.end() &&
-		list->second.Copy(resolved.resourceGeneration, config.hash, rows, stride, packet);
+		list->second.Copy(resolved.resourceGeneration, config.hash, rows, stride, packet, gpu);
+}
+
+static DX12NativeDrawPaletteUpload AllocateNativePaletteUploadLocked(ID3D12Device *device, UINT stride,
+	const std::vector<unsigned char> &bytes)
+{
+	D3D12_GPU_VIRTUAL_ADDRESS address = 0;
+	ID3D12Resource *resource = nullptr;
+	const auto byteWidth = static_cast<UINT>(bytes.size());
+	if (!gNativePaletteStorage.Allocate(device, bytes.data(), byteWidth, &resource, &address, stride))
+		return {};
+	DX12NativeDrawPaletteUpload upload;
+	upload.resource.Attach(resource);
+	upload.resourceOffset = address - resource->GetGPUVirtualAddress();
+	upload.byteWidth = byteWidth;
+	upload.stride = stride;
+	return upload;
+}
+
+void DX12PublishNativePaletteRecording(ID3D12GraphicsCommandList *commandList,
+	const Bunny::TextureOverrideConfig &config, UINT64 sourceGeneration, UINT64 reloadGeneration,
+	UINT stride, const std::vector<unsigned char> &bytes)
+{
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	const bool valid = sourceGeneration && stride && stride <= D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES &&
+		!bytes.empty() && bytes.size() % stride == 0 && bytes.size() / stride <= NativePaletteMaxRows &&
+		SUCCEEDED(commandList->GetDevice(IID_PPV_ARGS(&device)));
+	DX12NativeDrawPaletteUpload upload;
+	LONG present = -1;
+	{
+		std::lock_guard lock(gNativePaletteLock);
+		if (!gNativePaletteEnabled.load(std::memory_order_acquire) || reloadGeneration != DX12ModGetReloadGenerationFast())
+			return;
+		present = DX12RuntimeState::GetPresentCount();
+		if (valid)
+			upload = AllocateNativePaletteUploadLocked(device.Get(), stride, bytes);
+	}
+	const DX12ComputeBufferSnapshot snapshot{std::move(upload.resource), upload.byteWidth, upload.stride,
+		DXGI_FORMAT_UNKNOWN, upload.resourceOffset, true};
+	DX12PublishFrameBuffer(device.Get(), reloadGeneration, present, {sourceGeneration, 0},
+		config.nativePaletteRecording, config.nativePreviousPaletteRecording, snapshot);
 }
 
 void DX12PublishNativeDrawPalette(const DX12DescriptorSummary &output,
-	UINT64 reloadGeneration, UINT stride, std::vector<unsigned char> bytes)
+	UINT64 reloadGeneration, UINT stride, std::vector<unsigned char> bytes, DX12NativeDrawPaletteUpload gpu,
+	uint32_t role, uint32_t peer)
 {
 	const UINT64 viewBytes = DescriptorViewSize(output);
 	DX12BufferResourceSummary resolved;
@@ -2754,24 +3056,30 @@ void DX12PublishNativeDrawPalette(const DX12DescriptorSummary &output,
 	if (!gNativePaletteEnabled.load(std::memory_order_acquire) ||
 		reloadGeneration != DX12ModGetReloadGenerationFast())
 		return;
-	const LONG present = DX12RuntimeState::GetPresentCount();
-	if (gNativeDrawPalettePresent != present) {
-		gNativeDrawPalettes.clear();
-		gNativeDrawPalettePresent = present;
-	}
-	if (bytes.empty() || !stride || stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES ||
-		bytes.size() % stride || bytes.size() / stride > NativePaletteMaxRows) {
+	AdvanceNativePaletteFrameLocked(DX12RuntimeState::GetPresentCount());
+	const size_t paletteBytes = gpu.gpuRecording ? gpu.byteWidth : bytes.size();
+	if (!paletteBytes || !stride || stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES ||
+		paletteBytes % stride || paletteBytes / stride > NativePaletteMaxRows ||
+		(gpu.gpuRecording && (!gpu.resource || gpu.stride != stride || !gpu.device))) {
 		gNativeDrawPalettes.erase(resolved.resourceGeneration);
 		return;
 	}
 	if (gNativeDrawPalettes.size() >= 512 && !gNativeDrawPalettes.contains(resolved.resourceGeneration))
 		return;
+	if (gpu.gpuRecording && role && peer) {
+		const auto [existing, added] = gNativeDrawPalettePeers.try_emplace(
+			std::pair{gpu.gpuRecording.get(), role}, resolved.resourceGeneration);
+		// More than one output with the same role in this producer list is
+		// ambiguous. Retain the native draw fallback for the entire frame.
+		if (!added && existing->second != resolved.resourceGeneration)
+			existing->second = 0;
+	}
 	gNativeDrawPalettes.insert_or_assign(resolved.resourceGeneration, NativeDrawPalette{
-		reloadGeneration, viewBytes, output.structureByteStride, stride, std::move(bytes)});
+		reloadGeneration, viewBytes, output.structureByteStride, stride, std::move(bytes), std::move(gpu), role, peer});
 }
 
 bool DX12AcquireNativeDrawPalette(ID3D12Device *device, const D3D12_VERTEX_BUFFER_VIEW &view,
-	DX12NativeDrawPaletteUpload *upload)
+	DX12NativeDrawPaletteUpload *upload, bool previousFrame, ID3D12GraphicsCommandList *consumer, bool peer)
 {
 	if (!device || !upload || !gNativePaletteEnabled.load(std::memory_order_acquire))
 		return false;
@@ -2782,27 +3090,48 @@ bool DX12AcquireNativeDrawPalette(ID3D12Device *device, const D3D12_VERTEX_BUFFE
 		return false;
 
 	std::lock_guard lock(gNativePaletteLock);
-	if (gNativeDrawPalettePresent != DX12RuntimeState::GetPresentCount())
+	AdvanceNativePaletteFrameLocked(DX12RuntimeState::GetPresentCount());
+	auto &palettes = previousFrame ? gPreviousNativeDrawPalettes : gNativeDrawPalettes;
+	const auto found = palettes.find(resolved.resourceGeneration);
+	if (found == palettes.end())
 		return false;
-	const auto found = gNativeDrawPalettes.find(resolved.resourceGeneration);
-	if (found == gNativeDrawPalettes.end())
+	auto &anchor = found->second;
+	if (anchor.reloadGeneration != DX12ModGetReloadGenerationFast() ||
+		anchor.viewBytes != view.SizeInBytes || anchor.vertexStride != view.StrideInBytes)
 		return false;
-	auto &sample = found->second;
-	if (sample.reloadGeneration != DX12ModGetReloadGenerationFast() ||
-		sample.viewBytes != view.SizeInBytes || sample.vertexStride != view.StrideInBytes)
-		return false;
-	if (!sample.upload.resource) {
-		D3D12_GPU_VIRTUAL_ADDRESS address = 0;
-		ID3D12Resource *resource = nullptr;
-		const UINT byteWidth = static_cast<UINT>(sample.bytes.size());
-		if (!gNativePaletteStorage.Allocate(device, sample.bytes.data(), byteWidth,
-				&resource, &address, sample.paletteStride))
+	auto *selected = &anchor;
+	if (peer) {
+		if (!anchor.upload.gpuRecording || !anchor.peerRole)
 			return false;
-		sample.upload.resource.Attach(resource);
-		sample.upload.resourceOffset = address - resource->GetGPUVirtualAddress();
-		sample.upload.byteWidth = byteWidth;
-		sample.upload.stride = sample.paletteStride;
+		const auto &peers = previousFrame ? gPreviousNativeDrawPalettePeers : gNativeDrawPalettePeers;
+		const auto id = peers.find({anchor.upload.gpuRecording.get(), anchor.peerRole});
+		if (id == peers.end() || !id->second)
+			return false;
+		const auto match = palettes.find(id->second);
+		if (match == palettes.end() || match->second.role != anchor.peerRole ||
+			match->second.peerRole != anchor.role ||
+			match->second.upload.gpuRecording != anchor.upload.gpuRecording)
+			return false;
+		selected = &match->second;
+		DX12_PROF_COUNT("Rm.NativePaletteGpuPeerCandidate");
 	}
+	auto &sample = *selected;
+	if (sample.upload.gpuRecording) {
+		if (DX12Wrapper::Unwrap(device) != sample.upload.device)
+			return false;
+		// A different list already depends on the native output VB matched above.
+		// The snapshot was copied in that VB producer's recording, before its dispatch.
+		if (!sample.upload.gpuRecording->submitted.load(std::memory_order_acquire)) {
+			const auto recorded = gGpuPaletteRecordings.find(consumer);
+			if (recorded == gGpuPaletteRecordings.end() || recorded->second != sample.upload.gpuRecording)
+				return false;
+		}
+		DX12_PROF_COUNT(previousFrame ? "Rm.NativePaletteGpuPreviousViews" : "Rm.NativePaletteGpuCurrentViews");
+	}
+	if (!sample.upload.resource)
+		sample.upload = AllocateNativePaletteUploadLocked(device, sample.paletteStride, sample.bytes);
+	if (!sample.upload.resource)
+		return false;
 	*upload = sample.upload;
 	return true;
 }
@@ -3380,6 +3709,28 @@ static UINT64 NativePaletteOnlySrvMaskLocked(uint64_t shaderHash)
 	return mask;
 }
 
+static void CaptureNativePaletteForProducer(ID3D12GraphicsCommandList *commandList,
+	const Bunny::TextureOverrideConfig &config, const DX12DescriptorSummary &output,
+	const std::vector<DX12CurrentComputeUavBinding> &srvs, UINT64 reloadGeneration)
+{
+	const auto *palette = FindNativePaletteSrv(srvs, config);
+	const bool publishRecording = !config.nativePaletteRecording.empty() || !config.nativePreviousPaletteRecording.empty();
+	if (publishRecording && config.nativePaletteGpuHistory)
+		return;
+	UINT64 sourceGeneration = 0;
+	std::vector<unsigned char> bytes;
+	DX12NativeDrawPaletteUpload gpu;
+	const bool ready = palette && MatchComputeInputSrvsTextureOverrideLocked(srvs, config) &&
+		DX12ObserveNativePalette(commandList, config, *palette, bytes, publishRecording ? &sourceGeneration : nullptr,
+			config.nativePaletteGpuHistory ? &gpu : nullptr);
+	const UINT stride = ready ? palette->descriptor.structureByteStride : 0;
+	if (publishRecording)
+		DX12PublishNativePaletteRecording(commandList, config, sourceGeneration, reloadGeneration, stride, bytes);
+	else
+		DX12PublishNativeDrawPalette(output, reloadGeneration, stride, std::move(bytes), std::move(gpu),
+			config.hash, config.nativePaletteGpuPeerRole);
+}
+
 bool DX12ModTryCapturePaletteOnly(ID3D12GraphicsCommandList *commandList, uint64_t computeShaderHash)
 {
 	// Pure capture leaves the native table alone, so it can run without a
@@ -3409,15 +3760,8 @@ bool DX12ModTryCapturePaletteOnly(ID3D12GraphicsCommandList *commandList, uint64
 	}
 	DX12CurrentComputeUavBinding output{};
 	DX12UavHashTextureOverrideMatch match{};
-	if (FindPreSkinProducerByMatchCsLocked(uavs, srvs, {}, {}, computeShaderHash, nullptr, &output, &match)) {
-		const auto &config = *match.config;
-		const auto *palette = FindNativePaletteSrv(srvs, config);
-		std::vector<unsigned char> bytes;
-		const bool ready = palette && MatchComputeInputSrvsTextureOverrideLocked(srvs, config) &&
-			DX12ObserveNativePalette(commandList, config, *palette, bytes);
-		DX12PublishNativeDrawPalette(output.descriptor, generation,
-			ready ? palette->descriptor.structureByteStride : 0, std::move(bytes));
-	}
+	if (FindPreSkinProducerByMatchCsLocked(uavs, srvs, {}, {}, computeShaderHash, nullptr, &output, &match))
+		CaptureNativePaletteForProducer(commandList, *match.config, output.descriptor, srvs, generation);
 	ReleaseSRWLockShared(&gModLock);
 	DX12_PROF_COUNT("NativePaletteSparseProbe");
 	return true;
@@ -5087,13 +5431,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 	{
 		const auto &config = *hashMatch.config;
 		if (config.nativePaletteDrawCapture) {
-			std::vector<unsigned char> nativePalette;
-			const auto *palette = FindNativePaletteSrv(srvs, config);
-			const bool prepared = palette &&
-				MatchComputeInputSrvsTextureOverrideLocked(srvs, config) &&
-				DX12ObserveNativePalette(commandList, config, *palette, nativePalette);
-			DX12PublishNativeDrawPalette(hashBinding.descriptor, reloadGeneration,
-				prepared ? palette->descriptor.structureByteStride : 0, std::move(nativePalette));
+			CaptureNativePaletteForProducer(commandList, config, hashBinding.descriptor, srvs, reloadGeneration);
 			if (ownsDevice)
 				device->Release();
 			return false;

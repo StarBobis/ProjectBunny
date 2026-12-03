@@ -581,6 +581,7 @@ public:
 			return swapChain->Present(syncInterval, flags);
 		}
 		DX12MarkStage("present_enter");
+		const auto renderedAtEntry = DX12RuntimeState::RenderedSubmissionSerial();
 		const uint64_t frameTicks = DX12RuntimeState::BeginPresent();
 		DX12ResourceDumpGpuCopy::DrainRetiredCopies();
 
@@ -634,7 +635,7 @@ public:
 				}
 			}
 			DX12_DIAG_QPC_RESET(sliceBegin);
-			DX12RuntimeState::IncrementPresentCount(frameTicks);
+			DX12RuntimeState::IncrementPresentCount(frameTicks, SUCCEEDED(skipHr) ? renderedAtEntry : 0);
 			DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 			if (SUCCEEDED(skipHr))
 				if (!keysProcessed)
@@ -692,7 +693,7 @@ public:
 			return hr;
 		}
 		DX12_DIAG_QPC_RESET(sliceBegin);
-		DX12RuntimeState::IncrementPresentCount(frameTicks);
+		DX12RuntimeState::IncrementPresentCount(frameTicks, renderedAtEntry);
 		DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 		DX12_PROF_ADD_US("Present.post_original_runtime", DX12_DIAG_ELAPSED_US(sliceBegin));
 
@@ -738,6 +739,7 @@ public:
 			return swapChain->Present1(syncInterval, flags, presentParameters);
 		}
 		DX12MarkStage("present_enter");
+		const auto renderedAtEntry = DX12RuntimeState::RenderedSubmissionSerial();
 		const uint64_t frameTicks = DX12RuntimeState::BeginPresent();
 		DX12ResourceDumpGpuCopy::DrainRetiredCopies();
 
@@ -782,7 +784,7 @@ public:
 				}
 			}
 			DX12_DIAG_QPC_RESET(sliceBegin);
-			DX12RuntimeState::IncrementPresentCount(frameTicks);
+			DX12RuntimeState::IncrementPresentCount(frameTicks, SUCCEEDED(skipHr) ? renderedAtEntry : 0);
 			DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 			if (SUCCEEDED(skipHr))
 				if (!keysProcessed)
@@ -838,7 +840,7 @@ public:
 			return hr;
 		}
 		DX12_DIAG_QPC_RESET(sliceBegin);
-		DX12RuntimeState::IncrementPresentCount(frameTicks);
+		DX12RuntimeState::IncrementPresentCount(frameTicks, renderedAtEntry);
 		DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 		DX12_PROF_ADD_US("Present.post_original_runtime", DX12_DIAG_ELAPSED_US(sliceBegin));
 
@@ -909,14 +911,23 @@ public:
 		ID3D12CommandList *stackUnwrapped[8];
 		ID3D12CommandList *const *activeCommandLists = commandLists;
 		std::vector<ID3D12CommandList*> heapUnwrapped;
+		const bool trackRendered = DX12RuntimeState::UsesRenderedRecordingClock() && !DX12InternalReplayState::IsActive();
+		bool submittedGraphics = false;
 		if (commandLists && numCommandLists) {
+			DX12_PROF_STAGE_SCOPE(QueueSubmitListUnwrap);
 			ID3D12CommandList **dest = stackUnwrapped;
 			if (numCommandLists > 8) {
 				heapUnwrapped.resize(numCommandLists);
 				dest = heapUnwrapped.data();
 			}
-			for (UINT i = 0; i < numCommandLists; ++i)
+			for (UINT i = 0; i < numCommandLists; ++i) {
 				dest[i] = UnwrapCommandList(commandLists[i]);
+				if (trackRendered && !submittedGraphics) {
+					const auto *state = DX12CommandListRuntime::GetStatePtrFast(
+						static_cast<ID3D12GraphicsCommandList *>(dest[i]));
+					submittedGraphics = state && state->recordedGraphicsWork;
+				}
+			}
 			activeCommandLists = dest;
 		}
 		DX12_PROF_ADD_US("Queue.unwrap_command_lists", DX12_DIAG_ELAPSED_US(unwrapBegin));
@@ -926,6 +937,8 @@ public:
 			activeCommandLists,
 			original ? original : DirectQueueExecuteCommandLists,
 			RegisterSubmittedCommandListDirect);
+		if (submittedGraphics)
+			DX12RuntimeState::MarkRenderedSubmission();
 		DX12ModOnQueueSubmit();
 		DX12_PROF_ADD_US("Queue.wrapper_total", DX12_DIAG_ELAPSED_US(totalBegin));
 	}

@@ -1,4 +1,6 @@
 #include "DX12DispatchConstantBuffer.h"
+#include "DX12ModRuntimeInternal.h"
+#include "DX12DirectDrawSrv.h"
 #include "Runtime/DX12IndirectCommand.h"
 #include "DX12UploadPageAllocator.h"
 #include <algorithm>
@@ -239,22 +241,27 @@ static void CopyArgumentBytes(ID3D12GraphicsCommandList *list, ID3D12Resource *d
 }
 
 bool DX12GpuDrawArgumentPage::Capture(ID3D12GraphicsCommandList *list,
-	DX12ComputeBufferSource source, UINT byteOffset, DX12IndirectCommand::Draw &draw)
+	DX12ComputeBufferSource source, UINT byteOffset, UINT bytes, DX12IndirectCommand::Draw &draw)
 {
-	constexpr UINT bytes = sizeof(D3D12_DRAW_ARGUMENTS);
 	constexpr UINT pageSize = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 	auto &view = source.view;
-	if (!view.resource || !DX12IndirectCommand::Fits(view.byteWidth, byteOffset, bytes))
+	if (!view.resource || !bytes || bytes > pageSize ||
+		!DX12IndirectCommand::Fits(view.byteWidth, byteOffset, bytes))
 		return false;
+	// The same page also stores 64-bit GPU draw predicates.
+	const UINT alignedBytes = (bytes + 7u) & ~7u;
 	const auto desc = view.resource->GetDesc();
 	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view.resourceOffset > desc.Width ||
 		view.byteWidth > desc.Width - view.resourceOffset)
 		return false;
-	if (!page || used == pageSize) {
+	if (!page || alignedBytes > pageSize - used) {
 		ComPtr<ID3D12Device> device;
 		if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
 			return false;
-		auto next = CreateBuffer(device.Get(), pageSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+		// Capture restores the argument state, so a completed allocator can reuse the page as-is.
+		auto next = DX12AcquireRecordedDrawArgumentPage(device.Get(), list);
+		if (!next)
+			next = CreateBuffer(device.Get(), pageSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 		if (!next)
 			return false;
 		page = std::move(next);
@@ -268,7 +275,7 @@ bool DX12GpuDrawArgumentPage::Capture(ID3D12GraphicsCommandList *list,
 	list->ResourceBarrier(1, &barrier);
 	draw.arguments = page;
 	draw.offset = used;
-	used += bytes;
+	used += alignedBytes;
 	return true;
 }
 

@@ -83,6 +83,20 @@ void DX12ModStoreCachedPreSkinningUavMatch(
 	const DX12PreSkinDispatchOverride *dispatchOverride = nullptr);
 
 #include "ModState/DX12ModIaReplacement.h"
+inline std::atomic<UINT64> gIndependentIndexedDrawRanges{0};
+inline UINT64 DX12IndependentIndexedDrawRangeBit(UINT first, UINT count)
+{
+	return UINT64{1} << (((first * 0x9e3779b9u) ^ count) & 63);
+}
+inline bool DX12ModMayHaveIndependentIndexedDraw(UINT first, UINT count)
+{
+	return (gIndependentIndexedDrawRanges.load(std::memory_order_relaxed) &
+		DX12IndependentIndexedDrawRangeBit(first, count)) != 0;
+}
+bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &runtime, const DrawCallParameters &call,
+	std::optional<DX12ModIaReplacement> &replacement);
+
 bool DX12ModPrepareShaderOverrideReplacement(
 	ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState,
 	bool hasActiveShaderOverrides,

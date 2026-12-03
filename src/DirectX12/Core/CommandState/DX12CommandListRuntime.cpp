@@ -428,6 +428,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->recordingPipelines = nullptr;
 	state->storeCbv.reset();
 	state->recordingBufferSnapshots.reset();
+	state->recordedGraphicsWork = false;
 	state->callerOutputs.Invalidate();
 	state->computeBufferStateGeneration = 0;
 	state->pipelineState = nullptr;
@@ -546,10 +547,14 @@ bool DX12TextureTransitions::Find(UINT64 allocation, UINT subresource, D3D12_RES
 void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 	DX12SimulateContext *state, UINT count, const D3D12_RESOURCE_BARRIER *barriers)
 {
+	if (!state || !barriers || !count || DX12InternalReplayState::IsActive())
+		return;
+	if (state->recordingBufferSnapshots)
+		DX12InvalidateRecordingIaSamplesForBarriers(*state, count, barriers);
 	const auto flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 	const bool trackBuffers = flags & DX12HotPathState::FLAG_CUSTOM_COMPUTE;
 	const bool trackTextures = flags & DX12HotPathState::FLAG_TEXTURE_CAPTURE;
-	if ((!trackBuffers && !trackTextures) || !state || !barriers || !count || DX12InternalReplayState::IsActive())
+	if (!trackBuffers && !trackTextures)
 		return;
 
 	const UINT64 generation = DX12ModGetReloadGenerationFast();

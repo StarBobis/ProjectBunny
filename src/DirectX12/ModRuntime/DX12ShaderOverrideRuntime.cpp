@@ -202,8 +202,10 @@ UINT32 DX12ModGetHotPathFlags()
 	const bool hasTextureOverrides =
 		gHasTextureOverrides != 0 &&
 		gHasShaderTriggeredTextureOverrides != 0;
+	const bool hasIndependentIndexedDraws =
+		gIndependentIndexedDrawRanges.load(std::memory_order_relaxed) != 0;
 	const bool hasDrawOverrideWork = Enabled(Gate::ModDrawMatch) &&
-		(hasShaderOverrides || hasTextureOverrides);
+		(hasShaderOverrides || hasTextureOverrides || hasIndependentIndexedDraws);
 	const bool present = gHasPresentRuntimeEffect != 0 && Enabled(Gate::ModPresent);
 
 	if (hasShaderOverrides && (Enabled(Gate::ModDrawMatch) ||
@@ -228,11 +230,11 @@ UINT32 DX12ModGetHotPathFlags()
 	if (Enabled(Gate::ModDrawSrv) && hasTextureOverrides &&
 		gHasDrawSrvTextureReplacementOverrides != 0)
 		flags |= DX12_MOD_HOT_DRAW_SRV_SLOT_REPLACEMENT;
-	if (CompleteLogical() && gHasShaderDescriptorTextureOverrideTriggers != 0)
+	if (CompleteLogicalViews() && gHasShaderDescriptorTextureOverrideTriggers != 0)
 	{
 		flags |= DX12_MOD_HOT_SHADER_DESCRIPTOR_TRACK;
 	}
-	if (CompleteLogical() && (hasDrawOverrideWork || present || (hasShaderOverrides && Enabled(Gate::ModDispatch)))) {
+	if (CompleteLogicalViews() && (hasDrawOverrideWork || present || (hasShaderOverrides && Enabled(Gate::ModDispatch)))) {
 		const unsigned stages = gBoundSrvFormatStages;
 		if (stages & static_cast<unsigned>(MigotoCommandVmUtils::SrvStage::Pixel))
 			flags |= DX12_MOD_HOT_PIXEL_SRV_FORMAT;
@@ -1707,6 +1709,60 @@ void BackfillCompiledPsoPlanFromFallback(
 	ReleaseSRWLockShared(&gModLock);
 }
 
+
+bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &runtime, const DrawCallParameters &call,
+	std::optional<DX12ModIaReplacement> &replacement)
+{
+	if (!runtime.ia.hasIndexBuffer || runtime.staticTemplateIaApplied || runtime.ia.indexBufferStaticReplaced ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawMatch) ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawCommands))
+		return false;
+	const auto generation = DX12ModGetReloadGenerationFast();
+	const auto snapshot = CommandExecutionRuntimeSnapshotTlsRef();
+	if (!snapshot)
+		return false;
+	const auto range = snapshot->independentIndexedOverrides.find(snapshot->IndexedRangeKey(call.FirstIndex, call.IndexCount));
+	if (range == snapshot->independentIndexedOverrides.end()) {
+		DX12_PROF_COUNT("Rm.IndependentDrawRangeRejected");
+		return false;
+	}
+	const auto &ib = runtime.ia.indexBuffer;
+	const auto hash = DX12HashIaBufferContentView(ib.BufferLocation, ib.SizeInBytes, 0, ib.Format, 0);
+	const auto found = range->second.find(hash);
+	if (found == range->second.end())
+		return false;
+	const DX12TriggeredTextureOverride *selected = nullptr;
+	for (const auto &candidate : found->second) {
+		if ((!selected || candidate.config->matchPriority > selected->config->matchPriority) &&
+			TextureOverrideMatchesDrawContext(*candidate.config, 0, call.IndexCount, call.InstanceCount,
+				call.FirstVertex, call.FirstIndex, call.FirstInstance))
+			selected = &candidate;
+	}
+	if (!selected)
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12Device> queried;
+	auto *device = runtime.device;
+	if (!device) {
+		queried.Attach(AcquireModDevice(list));
+		device = queried.Get();
+	}
+	if (!device)
+		return false;
+	DX12IaHashState ia;
+	ia.hasIndexBuffer = true;
+	ia.indexView = ib;
+	ia.indexHash = hash;
+	for (UINT slot = 0; slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
+		if (runtime.ia.hasVertexBuffer[slot])
+			ia.vertexBuffers.push_back({slot, 0, runtime.ia.vertexBuffers[slot]});
+	}
+	auto &output = replacement.emplace();
+	DX12CommandListExecutor executor(device, list, ia, call, &output);
+	executor.RunTextureOverride(*selected->config, false);
+	output.geometryOnSrvFailure = true;
+	return DX12ModGetReloadGenerationFast() == generation && (executor.Changed() || ReplacementHasAnyEffect(output));
+}
 
 bool DX12ModPrepareShaderOverrideReplacement(
 	ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState,

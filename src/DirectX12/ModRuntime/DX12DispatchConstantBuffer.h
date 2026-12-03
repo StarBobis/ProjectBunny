@@ -39,7 +39,7 @@ namespace DX12IndirectCommand { struct Draw; }
 class DX12GpuDrawArgumentPage {
 public:
 	bool Capture(ID3D12GraphicsCommandList *list, DX12ComputeBufferSource source,
-		UINT byteOffset, DX12IndirectCommand::Draw &draw);
+		UINT byteOffset, UINT bytes, DX12IndirectCommand::Draw &draw);
 private:
 	Microsoft::WRL::ComPtr<ID3D12Resource> page;
 	UINT used = 0;

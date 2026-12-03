@@ -8,6 +8,8 @@ struct Draw {
 	Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
 	Microsoft::WRL::ComPtr<ID3D12Resource> arguments;
 	UINT offset = 0;
+	UINT maxCount = 1;
+	UINT countOffset = 0;
 	void Execute(ID3D12GraphicsCommandList *list) const;
 };
 

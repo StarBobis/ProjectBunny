@@ -589,7 +589,8 @@ enum class CommandListActionKind
 	SetInputLayoutElement,
 	ResetPerFrameLimit,
 	AnalyseOptions,
-	DumpBuffer
+	DumpBuffer,
+	GpuDrawGate
 };
 
 inline bool IsIndirectGraphicsDraw(CommandListActionKind kind)
@@ -964,7 +965,8 @@ static bool IsShaderConstantKey(const std::wstring &value)
 static bool IsRenderStateKey(const std::wstring &value)
 {
 	return MigotoIniCommandListUtils::IsRenderStateKey(value) || value == L"od" ||
-		value == L"compute_ini_params" ||
+		value == L"compute_ini_params" || value == L"compute_native_inputs" ||
+		value == L"compute_recording_context" || value == L"compute_shared_uavs" ||
 		value == L"scope" || value == L"alpha" || value == L"front" || value == L"fill" ||
 		value == L"sample_mask" || value == L"depth_enable" || value == L"depth_write_mask" ||
 		value == L"depth_func" || value == L"depth_clip_enable" || value == L"stencil_enable" ||
@@ -1309,6 +1311,12 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return true;
 	}
 
+	if (key == L"gpu_draw_gate" && MigotoCommandListParserText::StartsWithI(value, L"Resource")) {
+		action->kind = CommandListActionKind::GpuDrawGate;
+		action->resource = value;
+		return true;
+	}
+
 	if (key == L"drawinstanced" || key == L"drawindexedinstanced") {
 		const bool indexed = key == L"drawindexedinstanced";
 		if (indexed && IniDocumentText::ToLower(value) == L"auto") {
@@ -1354,9 +1362,18 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		const auto comma = value.find(L',');
 		if (comma != std::wstring::npos) {
 			action->resource = IniDocumentText::Trim(value.substr(0, comma));
-			if (MigotoCommandListParserText::StartsWithI(action->resource, L"Resource") &&
-				MigotoCommandListParserText::ParseDrawArgs(value.substr(comma + 1), 1, action))
-				return true;
+			if (MigotoCommandListParserText::StartsWithI(action->resource, L"Resource")) {
+				const auto args = value.substr(comma + 1);
+				if (action->kind == CommandListActionKind::DrawIndexedInstancedIndirect) {
+					auto batch = *action;
+					if (MigotoCommandListParserText::ParseDrawArgs(args, 2, &batch)) {
+						*action = std::move(batch);
+						return true;
+					}
+				}
+				if (MigotoCommandListParserText::ParseDrawArgs(args, 1, action))
+					return true;
+			}
 		}
 		// Keep an invalid graphics draw explicit so the element cannot acquire an implicit quad.
 		return graphics;
@@ -1503,6 +1520,7 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	else if (IsIndirectGraphicsDraw(action->kind) ||
 	         (action->kind == CommandListActionKind::StoreBufferFloat && action->target.kind == CommandListTargetKind::Unknown) ||
 	         action->kind == CommandListActionKind::DumpBuffer || action->kind == CommandListActionKind::ClearUav ||
+	         action->kind == CommandListActionKind::GpuDrawGate ||
 	         action->kind == CommandListActionKind::DispatchIndirect ||
 	         action->kind == CommandListActionKind::SetIndexBuffer ||
 	         action->kind == CommandListActionKind::SetVertexBuffer ||
@@ -1879,12 +1897,17 @@ public:
 	bool hasMatchInstanceCount = false;
 	bool hasMatchFirstVertex = false;
 	bool hasMatchFirstIndex = false;
+	bool matchIndexedDraw = false;
 	bool hasMatchFirstInstance = false;
 	bool hasMatchUavBytes = false;
 	bool hasCsHash = false;
 	std::map<uint32_t, uint32_t> preSkinMatchCsSrvHashes;
 	std::map<uint32_t, std::wstring> preSkinCsSrvResources;
 	bool nativePaletteDrawCapture = false;
+	bool nativePaletteGpuHistory = false;
+	uint32_t nativePaletteGpuPeerRole = 0;
+	std::wstring nativePaletteRecording;
+	std::wstring nativePreviousPaletteRecording;
 	uint32_t nativePaletteSrvSlot = 2;
 	uint32_t nativePaletteSrvSpace = 0;
 	// Unconditional replacement resource for "this = X" written at the top
@@ -2318,6 +2341,11 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				parseDrawMatch(entry.value, config.matchFirstIndex, config.hasMatchFirstIndex);
 				continue;
 			}
+			if (key == L"match_indexed_draw") {
+				uint32_t value = 0;
+				config.matchIndexedDraw = MigotoTextureOverrideParserText::ParseUInt(entry.value, &value) && value == 1;
+				continue;
+			}
 
 			if (key == L"match_first_instance") {
 				parseDrawMatch(entry.value, config.matchFirstInstance, config.hasMatchFirstInstance);
@@ -2355,6 +2383,20 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			if (key == L"cs_palette_capture_draw") {
 				uint32_t value = 0;
 				config.nativePaletteDrawCapture = MigotoTextureOverrideParserText::ParseUInt(entry.value, &value) && value == 1;
+				continue;
+			}
+			if (key == L"cs_palette_gpu_history") {
+				uint32_t value = 0;
+				config.nativePaletteGpuHistory = MigotoTextureOverrideParserText::ParseUInt(entry.value, &value) && value == 1;
+				continue;
+			}
+			if (key == L"cs_palette_gpu_peer") {
+				MigotoTextureOverrideParser::ParseHash(entry.value, &config.nativePaletteGpuPeerRole);
+				continue;
+			}
+			if (key == L"cs_palette_recording" || key == L"cs_palette_previous_recording") {
+				auto &name = key == L"cs_palette_recording" ? config.nativePaletteRecording : config.nativePreviousPaletteRecording;
+				name = MigotoTextureOverrideParserText::ResolveResourceReference(entry.value, entry.iniNamespace);
 				continue;
 			}
 			if (key == L"cs_palette_srv_slot") {
@@ -2530,6 +2572,8 @@ public:
 	bool hasArraySize = false;
 	bool hasByteWidth = false;
 	bool recordingComputeResource = false;
+	bool publishRecordingComputeBuffer = false;
+	bool fullWriteComputeBuffer = false;
 };
 
 using ResourceMap = std::unordered_map<std::wstring, ResourceConfig>;
@@ -2641,7 +2685,11 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(const IniDocument &i
 			} else if (key == L"data") {
 				config.data = IniDocumentText::Trim(entry.value);
 			} else if (key == L"compute_scope") {
-				config.recordingComputeResource = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value)) == L"recording";
+				const auto scope = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				config.publishRecordingComputeBuffer = scope == L"command_list";
+				config.recordingComputeResource = scope == L"recording" || config.publishRecordingComputeBuffer;
+			} else if (key == L"compute_full_write") {
+				config.fullWriteComputeBuffer = IniDocumentText::Trim(entry.value) == L"1";
 			} else if (key == L"stride") {
 				uint32_t value = 0;
 				if (MigotoResourceParserText::ParseUInt(entry.value, &value)) {

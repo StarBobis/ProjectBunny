@@ -395,6 +395,16 @@ void TestSparseDrawScene(ID3D12Device *device)
 					Require(runtime->ia.hasVertexBuffer[0] &&
 						runtime->ia.vertexBuffers[0].BufferLocation == originalVertex.BufferLocation,
 						"the matched draw can read the resident original vertex view");
+					if (object == 0) {
+						DX12ModIaReplacement largeGroup;
+						Require(RunNamedCommandList(device, native, L"CommandListSparseDrawPair", &largeGroup, nullptr) &&
+							largeGroup.draws.size() == 2, "record a pair with distinct texture bindings");
+						const auto second = largeGroup.draws.back();
+						largeGroup.draws.resize(128, second);
+						DX12OrderedDrawBatch batch;
+						Require(DX12ModPrepareDirectDrawGroup(native, largeGroup, 0, largeGroup.draws.size(), batch) &&
+							static_cast<bool>(batch.direct), "prepare a 128-draw direct batch with both texture bindings");
+					}
 				}
 				if (validate) {
 					const UINT64 flags = DX12HotPathState::HookWorkFlags;
@@ -508,7 +518,7 @@ void TestSparseDrawScene(ID3D12Device *device)
 			const UINT direct = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed);
 			const UINT writes = DX12DirectDraw::auditedSlotWrites.load(std::memory_order_relaxed);
 			printf("10 targets per frame, %u direct pairs, %u Mod slot writes; 2990 untouched\n", direct, writes);
-			Require(direct == 28 * selected && writes == 2, "all pairs use direct binding and reuse two initialized slots");
+			Require(direct == 28 * selected + 1 && writes == 2, "all groups use direct binding and reuse two initialized slots");
 		}
 		if (directCaller) {
 			const UINT direct = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed) - directBefore;

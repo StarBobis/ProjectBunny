@@ -188,7 +188,7 @@ std::vector<DX12CompiledVertexResourceBinding> CompileVertexResourceBindings(
 bool TextureOverrideMatchesIaBinding(
 	const Bunny::TextureOverrideConfig &config, bool indexBuffer, uint32_t vertexSlot)
 {
-	if (config.dimensions)
+	if (config.dimensions || config.matchIndexedDraw)
 		return false;
 	if (config.hash == 0 && TextureOverrideHasDrawContextMatch(config) &&
 		config.indexBufferResource.empty() && config.vertexBufferResources.empty())

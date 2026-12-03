@@ -107,6 +107,8 @@ std::string Status()
 		",\"index_binding_passthrough\":true" +
 		",\"hunting_hud_only\":" + (DX12RuntimeState::IsHuntingHudOnly() ? "true" : "false") +
 		",\"present\":" + std::to_string(DX12RuntimeState::GetPresentCount()) +
+		",\"rendered_frame\":" + std::to_string(DX12RuntimeState::GetRenderedFrameCount()) +
+		",\"rendered_recording_clock\":" + (DX12RuntimeState::UsesRenderedRecordingClock() ? "true" : "false") +
 		",\"hunting\":" + (DX12HuntIsEnabled() ? "true" : "false") +
 		",\"frame_analysis_active\":" + (DX12FrameAnalysis::IsActive() ? "true" : "false") +
 		",\"frame_analysis_path\":" + Quote(frameDir) +

@@ -32,7 +32,7 @@ def verify_hot_reload(call, ini):
             "[Hunting]\nhunting = 2\n"
             "[Constants]\nglobal $gate_probe = 1\n"
             "[CommandListGateProbe]\n$gate_probe = 3\n[KeyProbe]\nkey = Q\n$gate_probe = 2\n"
-            "[DX12Gates]\n")
+            "[DX12Gates]\ntexture_hash_eager = 0\n")
 
     def reload_profile(settings):
         staged = ini.with_suffix(".new")
@@ -93,6 +93,19 @@ def probe(args, name, ini):
                 mcp.require(len(gates) >= 36, gate_status)
                 if name == "hot_reload":
                     verify_hot_reload(call, work / "d3dx.ini")
+                elif name == "without_cbv":
+                    mcp.require(gates["mod_preskin_probe"]["effective"] and
+                                not gates["mod_preskin_apply"]["effective"] and
+                                not gates["descriptor_cbv"]["effective"], gate_status)
+                    mcp.require(gate_status["logical_view_reads"] and not gate_status["logical_descriptor_reads"] and
+                                not gate_status["physical_mirror_reads"], gate_status)
+                elif name == "native_palette":
+                    mcp.require(gates["descriptor_native_palette_views"]["effective"] and
+                                not gates["descriptor_logical"]["effective"] and
+                                not gates["descriptor_mirror"]["effective"] and
+                                gates["mod_preskin_probe"]["effective"], gate_status)
+                    mcp.require(not gate_status["logical_view_reads"] and
+                                not gate_status["physical_mirror_reads"], gate_status)
                 elif name == "mirror":
                     mcp.until(lambda: call("command_lists"), lambda reply: reply["total"] > 0)
                     mcp.require(gates["mod_load"]["effective"] and not gates["mod_execute"]["effective"], gates)
@@ -105,7 +118,20 @@ def probe(args, name, ini):
                                 gates["mirror_copy_ranges"]["requested"] and not gates["mirror_copy_ranges"]["effective"],
                                 gates)
                     mcp.require(not gate_status["physical_mirror_reads"], gate_status)
-                call("hotkey", action="analyse_frame", expect_error="requires descriptor tracking")
+                if name == "without_cbv":
+                    mcp.require(not gates["descriptor_history"]["effective"], gate_status)
+                    hunting = call("status")["hunting"]
+                    if not hunting:
+                        call("hotkey", action="toggle_hunting")
+                    call("capture", metadata_only=True)
+                    mcp.until(lambda: call("status"), lambda reply: not reply["frame_analysis_active"])
+                    captures = list(work.glob("FrameAnalysis-*/log.jsonl"))
+                    mcp.require(any("FrameCaptureEnd" in log_path.read_text(encoding="utf-8")
+                                    for log_path in captures), "frame analysis completed its next-frame capture")
+                    if not hunting:
+                        call("hotkey", action="toggle_hunting")
+                else:
+                    call("hotkey", action="analyse_frame", expect_error="requires descriptor tracking")
                 stages = recorded_stages(call)
                 mcp.require("CopyDescriptors.Original" in stages and "CopyDescriptorsSimple.Original" in stages, stages)
                 if name == "mirror":
@@ -118,6 +144,15 @@ def probe(args, name, ini):
                     mcp.require(not stages & {"CbvDetail.Mirror", "CopyDetail.MirrorSetup", "CopyDetail.MirrorDriver",
                                               "CbvDetail.VersionProbe", "CopyDetail.VersionProbe",
                                               "CopyDescriptorsSimple.Record"}, stages)
+                elif name == "without_cbv":
+                    mcp.require({"CopyDescriptors.Record", "CopyDescriptorsSimple.Record"} <= stages, stages)
+                    mcp.require(not any(stage.startswith(("CbvDetail.", "CreateConstantBufferView.Record"))
+                                        for stage in stages), stages)
+                elif name == "native_palette":
+                    mcp.require({"CopyDescriptors.NativePalette", "CopyDescriptorsSimple.NativePalette"} <= stages,
+                                stages)
+                    mcp.require(not stages & {"CopyDescriptors.Record", "CopyDescriptorsSimple.Record",
+                                              "CopyDetail.MirrorSetup", "CopyDetail.MirrorDriver"}, stages)
                 (work / "stop").touch()
                 mcp.require(target.wait(timeout=10) == 0, f"{name} workload did not stop cleanly")
                 log.seek(0)
@@ -139,8 +174,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", required=True, type=Path)
     parser.add_argument("--workload", required=True, type=Path)
+    parser.add_argument("--without-cbv-only", action="store_true")
+    parser.add_argument("--native-palette-only", action="store_true")
     args = parser.parse_args()
     common = "[System]\nmcp_enabled = 1\n[Hunting]\nhunting = 2\n"
+    if args.native_palette_only:
+        probe(args, "native_palette", common + "[DX12Gates]\ndescriptor_native_palette_views = 1\n")
+        raise SystemExit(0)
+    if args.without_cbv_only:
+        probe(args, "without_cbv", common + "[DX12Gates]\ndescriptor_cbv = 0\ndescriptor_mirror = 0\n")
+        raise SystemExit(0)
     probe(args, "mirror", common +
           "[DX12Gates]\nmod_execute = 0\ndescriptor_cbv = 0\ndescriptor_copy_ranges = 0\n"
           "descriptor_copy_simple = 0\n"
@@ -149,4 +192,7 @@ if __name__ == "__main__":
     probe(args, "logical", common +
           "[DX12Gates]\nmod_load = 0\ndescriptor_mirror = 0\ndescriptor_copy_simple = 0\n"
           "descriptor_version_probe = 0\n")
-    probe(args, "hot_reload", common.replace("mcp_enabled = 1", "mcp_enabled = 1\nhunting_hud_only = 1"))
+    probe(args, "hot_reload", common.replace("mcp_enabled = 1", "mcp_enabled = 1\nhunting_hud_only = 1") +
+          "[DX12Gates]\ntexture_hash_eager = 0\n")
+    probe(args, "without_cbv", common + "[DX12Gates]\ndescriptor_cbv = 0\ndescriptor_mirror = 0\n")
+    probe(args, "native_palette", common + "[DX12Gates]\ndescriptor_native_palette_views = 1\n")

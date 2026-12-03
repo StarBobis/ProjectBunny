@@ -140,9 +140,14 @@ struct RunNamedCpuChild {
 	}
 };
 
-template<class Lists, class ExecutionFor, class Allow, class Apply, class Invoke>
+struct NoPreparedCpuAction {
+	template<class List>
+	bool operator()(const List &, bool, MigotoCommandVmUtils::State &, size_t &, const CommandListAction &) const { return false; }
+};
+
+template<class Lists, class ExecutionFor, class Allow, class Apply, class Invoke, class Prepare = NoPreparedCpuAction>
 bool RunPhasedCommandList(Lists &lists, const std::wstring &name, bool post, const ExecutionFor &executionFor,
-	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke)
+	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare = {})
 {
 	if (depth > 16 || !allow(name))
 		return true;
@@ -157,7 +162,10 @@ bool RunPhasedCommandList(Lists &lists, const std::wstring &name, bool post, con
 		return true;
 	CpuListCallScope executing(body);
 	body.vm.branches.clear();
-	for (const auto &action : actions) {
+	for (size_t index = 0; index < actions.size(); ++index) {
+		const auto &action = actions[index];
+		if (prepare(it->second, post, body.vm, index, action))
+			continue;
 		if (action.kind == CommandListActionKind::ControlFlow) {
 			body.vm.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
 			continue;
@@ -168,7 +176,7 @@ bool RunPhasedCommandList(Lists &lists, const std::wstring &name, bool post, con
 			return false;
 		if (action.kind == CommandListActionKind::Run) {
 			const auto run = [&](bool childPost) {
-				return RunPhasedCommandList(lists, action.commandList, childPost, executionFor, allow, apply, depth + 1, invoke);
+				return RunPhasedCommandList(lists, action.commandList, childPost, executionFor, allow, apply, depth + 1, invoke, prepare);
 			};
 			if (!invoke(action, post, run, body.vm))
 				return false;

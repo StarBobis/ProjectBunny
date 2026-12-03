@@ -15,6 +15,12 @@
 
 namespace DX12IndirectCommand { struct Draw; }
 
+struct DX12GpuDrawGate
+{
+	Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+	UINT64 offset = 0;
+};
+
 void RetirePreSkinResourceForCommandList(ID3D12GraphicsCommandList *commandList, IUnknown *resource);
 
 class DX12ModPreSkinProducerSummary
@@ -225,6 +231,8 @@ public:
 		ClearRetainedResources();
 		drawHasOverride.reset();
 		skip = false;
+		gpuDrawGate.reset();
+		geometryOnSrvFailure = false;
 		hasIndexBuffer = false;
 		indexBuffer = D3D12_INDEX_BUFFER_VIEW();
 		vertexBufferStartSlot = 0;
@@ -241,6 +249,8 @@ public:
 
 	std::optional<bool> drawHasOverride;
 	bool skip = false;
+	std::optional<DX12GpuDrawGate> gpuDrawGate;
+	bool geometryOnSrvFailure = false;
 	bool hasIndexBuffer = false;
 	D3D12_INDEX_BUFFER_VIEW indexBuffer = {};
 	UINT vertexBufferStartSlot = 0;

@@ -77,10 +77,20 @@ public:
 	std::unordered_map<std::wstring, bool> commandListPostRuntimeEffect;
 	std::unordered_map<std::wstring, std::shared_ptr<const Bunny::CommandListConfig>>
 		commandLists;
+	std::unordered_map<const Bunny::CommandListConfig *, DX12InterpretedTextureActionsPlan>
+		commandListActionPlans;
 	std::unordered_map<uint32_t, std::shared_ptr<const Bunny::TextureOverrideConfig>>
 		textureOverridesBySectionId;
 	std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>
 		textureOverridesByHash;
+	using IndexedOverridesByHash = std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>;
+	static constexpr UINT64 IndexedRangeKey(UINT first, UINT count)
+	{
+		return (UINT64{first} << 32) | count;
+	}
+	std::unordered_map<UINT64, IndexedOverridesByHash>
+		independentIndexedOverrides;
+	UINT64 independentIndexedRanges = 0;
 	std::vector<DX12TriggeredTextureOverride> textureOverridesByDimensions;
 	std::vector<DX12TriggeredTextureOverride>
 		textureOverridesWithoutDrawContext;

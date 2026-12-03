@@ -41,6 +41,18 @@ public:
 			desc.pArgumentDescs + first);
 	}
 
+	static bool HasGraphicsDraw(ID3D12CommandSignature *signature)
+	{
+		D3D12_INDIRECT_ARGUMENT_DESC terminal{};
+		UINT bytes = sizeof(terminal);
+		if (!signature || FAILED(signature->GetPrivateData(computeChangesKey, &bytes, &terminal)) ||
+			bytes != sizeof(terminal))
+			return false;
+		return terminal.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
+			terminal.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ||
+			terminal.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+	}
+
 	static void ObserveComputeChanges(ID3D12CommandSignature *signature, DX12SimulateContext &state)
 	{
 		std::array<D3D12_INDIRECT_ARGUMENT_DESC, 8> local;
@@ -161,54 +173,64 @@ public:
 	{
 		if (!probe || !DX12ModNeedsPreSkinningUavProbe())
 			return;
+		const bool debug = DX12DiagLog::DebugEnabled();
 
 		ID3D12PipelineState *pipelineState =
 			DX12CommandListRuntime::GetPipelineState(commandList);
 		if (!pipelineState) {
-			DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: no PSO from runtime state\n");
+			if (debug)
+				DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: no PSO from runtime state\n");
 			return;
 		}
 
 		DX12PsoShaderInfo shaderInfo = {};
 		if (!DX12GetPipelineStateShaderInfo(pipelineState, &shaderInfo)) {
-			DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: GetShaderInfo failed\n");
+			if (debug)
+				DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: GetShaderInfo failed\n");
 			return;
 		}
 		if (!shaderInfo.hasCS) {
-			DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: PSO is not compute\n");
+			if (debug)
+				DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: PSO is not compute\n");
 			return;
 		}
 
 		probe->computeShaderHash = shaderInfo.cs;
-		DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: compute PSO cs=%016llx\n",
-			static_cast<unsigned long long>(probe->computeShaderHash));
+		if (debug)
+			DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: compute PSO cs=%016llx\n",
+				static_cast<unsigned long long>(probe->computeShaderHash));
 		if (!DX12ModShouldTrackPreSkinBindingsForCs(probe->computeShaderHash)) {
-			DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: CS not in pre-skin list\n");
+			if (debug)
+				DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: CS not in pre-skin list\n");
 			return;
 		}
 
-		DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: pre-skin CS match\n");
+		if (debug)
+			DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: pre-skin CS match\n");
 		probe->bindingsFound = DX12BindingTracker::GetCurrentComputeAll(
 			commandList, &probe->uavs, &probe->srvs, &probe->cbvs, &probe->rootConstants);
 		if (!probe->bindingsFound) {
-			DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: no compute bindings found\n");
+			if (debug)
+				DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: no compute bindings found\n");
 			return;
 		}
 
-		DX12_LOG_TEXT(
-			"DX12ExecuteIndirectRuntime: bindings found uavs=%zu srvs=%zu cbvs=%zu\n",
-			probe->uavs.size(), probe->srvs.size(), probe->cbvs.size());
+		if (debug)
+			DX12_LOG_TEXT(
+				"DX12ExecuteIndirectRuntime: bindings found uavs=%zu srvs=%zu cbvs=%zu\n",
+				probe->uavs.size(), probe->srvs.size(), probe->cbvs.size());
 		probe->applied = DX12ModApplyPreSkinningUavReplacement(
 			commandList, probe->computeShaderHash, vm,
 			probe->uavs, probe->srvs, probe->cbvs, probe->rootConstants,
 			&probe->originalVertexCount, &probe->overrideVertexCount,
 			&probe->dispatchOverride);
-		if (probe->applied) {
-			DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: pre-skin applied origVtx=%u newVtx=%u\n",
-				probe->originalVertexCount, probe->overrideVertexCount);
-			return;
+		if (debug) {
+			if (probe->applied)
+				DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: pre-skin applied origVtx=%u newVtx=%u\n",
+					probe->originalVertexCount, probe->overrideVertexCount);
+			else
+				DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: pre-skin matching failed\n");
 		}
-		DX12_LOG_TEXT("DX12ExecuteIndirectRuntime: pre-skin matching failed\n");
 	}
 
 	static void FinishPreSkinProbe(

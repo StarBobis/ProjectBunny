@@ -9,8 +9,10 @@
 #include "DX12DispatchCommandLists.h"
 #include "DX12DispatchConstantBuffer.h"
 #include "DX12InheritedComputeViews.h"
+#include "DX12FrameBufferSnapshots.h"
 #include "DX12ShaderRegexCache.h"
 #include "Config/DX12ShaderDirectory.h"
+#include "Core/DX12RecordingVariants.h"
 #include "ShaderDirectory.h"
 
 DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format)
@@ -943,6 +945,7 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 struct RecordingRequirements {
 	bool automaticDraw = false;
+	bool sampleIaBuffer = false;
 	unsigned boundSrvStages = 0;
 };
 
@@ -975,6 +978,11 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions) {
 		for (const auto &action : actions) {
 			result.automaticDraw |= Bunny::IsAutomaticDraw(action.kind);
+			result.sampleIaBuffer |= action.kind == Bunny::CommandListActionKind::ResourceAssignment &&
+				(!_wcsicmp(action.value.c_str(), L"sample ib") ||
+				 !_wcsicmp(action.value.c_str(), L"sample ib typed") ||
+				 !_wcsicmp(action.value.c_str(), L"sample ib typed reuse") ||
+				 MigotoIniCommandListUtils::StartsWithI(action.value, L"sample vb"));
 			result.boundSrvStages |= BoundSrvStages(action);
 			if (action.kind == Bunny::CommandListActionKind::Run)
 				pending.push_back(action.commandList);
@@ -1048,6 +1056,7 @@ bool CommandListActionHasRuntimeEffect(
 	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 	case Bunny::CommandListActionKind::DrawFromCaller:
 	case Bunny::CommandListActionKind::DrawInstancedIndirect:
+	case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 	case Bunny::CommandListActionKind::Dispatch:
 	case Bunny::CommandListActionKind::DispatchIndirect:
@@ -1119,6 +1128,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 		case Bunny::CommandListActionKind::DrawFromCaller:
 		case Bunny::CommandListActionKind::DrawInstancedIndirect:
+		case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
 		case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 			if (executeDrawActions)
 				return true;
@@ -1224,9 +1234,11 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
 	case Bunny::CommandListActionKind::DrawFromCaller:
 	case Bunny::CommandListActionKind::DrawInstancedIndirect:
+	case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
 	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
 	case Bunny::CommandListActionKind::Dispatch:
 	case Bunny::CommandListActionKind::DispatchIndirect:
+	case Bunny::CommandListActionKind::GpuDrawGate:
 		return true;
 	default:
 		return false;
@@ -1549,6 +1561,13 @@ bool DX12ModRuntimeLoad(
 				IsComputePreSkinTextureOverride(config);
 		});
 	});
+	const bool gpuPaletteHistory = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
+		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
+			return config.nativePaletteGpuHistory && config.nativePaletteDrawCapture &&
+				config.nativePaletteRecording.empty() && config.nativePreviousPaletteRecording.empty() &&
+				IsComputePreSkinTextureOverride(config);
+		});
+	});
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
 	Bunny::NamedFrameLimits resourceLimits;
 	auto parseDeclaredSections = [&](Vm::GlobalVariables &declarations) {
@@ -1583,6 +1602,7 @@ bool DX12ModRuntimeLoad(
 			*hasErrors = true;
 		return false;
 	}
+	Vm::SetGlobal(L"$\\dx12perf\\variant", DX12RecordingVariants::ModVisibleMask());
 	const auto frameLimits = Bunny::CollectCommandFrameLimits(commandLists, std::move(resourceLimits));
 	std::wstring settingsNotice;
 	if (settings.removed)
@@ -1822,7 +1842,7 @@ bool DX12ModRuntimeLoad(
 		nativePaletteTracking ||
 		hasShaderIaTextureOverrideTriggers ||
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
-		requirements.automaticDraw;
+		requirements.automaticDraw || requirements.sampleIaBuffer;
 	commandExecutionRuntimeSnapshot = BuildDx12CommandExecutionRuntimeSnapshot(
 		resources, std::move(drawOverrideGate), commandLists,
 		commandListRuntimeEffect,
@@ -1835,6 +1855,7 @@ bool DX12ModRuntimeLoad(
 		compiledCommandListPlans,
 		compiledTextureOverridePlans,
 		compiledShaderOverridePlans, frameLimits);
+	hasIaResidentStateRequirements |= commandExecutionRuntimeSnapshot->independentIndexedRanges != 0;
 	BuildDx12PreSkinTextureOverrideIndex(
 		textureOverrides, textureOverrideSectionIds, *commandExecutionRuntimeSnapshot,
 		&preSkinTextureOverrides,
@@ -1903,6 +1924,7 @@ bool DX12ModRuntimeLoad(
 	gCommandExecutionRuntimeSnapshot.store(
 		commandExecutionRuntimeSnapshot,
 		std::memory_order_release);
+	gIndependentIndexedDrawRanges.store(commandExecutionRuntimeSnapshot->independentIndexedRanges, std::memory_order_release);
 	// Bump the publish generation AFTER the store. TLS readers either observe
 	// the old generation (and keep using their cached old snapshot, still
 	// alive through their owning reference) or the new one and reload.
@@ -2001,6 +2023,7 @@ bool DX12ModRuntimeLoad(
 	loadedShaderFixesDir = gShaderFixesDir;
 	loadedVertexLimitRaiseConfigs = gVertexLimitRaiseConfigs;
 	loadedGeneration = gReloadGeneration;
+	DX12ClearFrameBufferSnapshots();
 	for (auto &item : gPsoRecords) {
 		gShaderFixIndex.PrepareReload(item.second.previousReplacement, item.second.replacement, sameFixDirectory);
 		item.second.callerPipelines.clear();
@@ -2019,7 +2042,7 @@ bool DX12ModRuntimeLoad(
 	DX12HuntApplyConfiguration(configuredHunting, bufferHashLifetime);
 	ClearPreSkinRuntimeState();
 	DX12ConfigureNativePaletteTracking(nativePaletteTracking &&
-		DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinProbe));
+		DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinProbe), gpuPaletteHistory);
 
 	DX12_LOG("DX12ModRuntime",
 		"\"status\":\"loaded\",\"path\":\"%S\",\"iniFiles\":%zu,\"errors\":%zu,\"warnings\":%zu,\"shaderOverrides\":%zu,\"shaderRegexes\":%zu,\"textureOverrides\":%zu,\"resources\":%zu,\"commandLists\":%zu,\"activeShaderOverrides\":%s,\"activeTextureOverrides\":%s,\"shaderTriggeredTextureOverrides\":%s,\"descriptorTextureOverrideTriggers\":%s,\"preSkinCandidates\":%s,\"preSkinProbeEnabled\":%s,\"presentRuntimeEffect\":%s,\"shaderFixes\":\"%S\",\"generation\":%llu",
@@ -2624,8 +2647,52 @@ void BuildDx12CompiledCommandListPlans(
 }
 
 
+void DX12PreparedComputeParameter::Assign(MigotoCommandVmUtils::State &vm,
+	const Bunny::CommandListAction &action) const
+{
+	using Vm = MigotoCommandVmUtils;
+	if (vm.localIniParams && destinationOffset / 4 >= vm.localIniParamSlots)
+		return;
+	const auto context = vm.Context(action.iniNamespace);
+	if (!vm.localIniParams && Vm::IsLockedGlobal(context, key))
+		return;
+	float value;
+	if (literal)
+		value = *literal;
+	else if (sourceOffset && vm.localIniParams)
+		value = *sourceOffset / 4 < vm.localIniParamSlots ? vm.localIniParams[*sourceOffset] : 0.f;
+	else if (!variable.empty())
+		value = static_cast<float>(Vm::ReadPreparedUserVariable(context, variable,
+			qualifiedVariable.empty() ? nullptr : &qualifiedVariable));
+	else
+		value = static_cast<float>(vm.Evaluate(action.value, action.iniNamespace));
+	if (vm.localIniParams)
+		vm.localIniParams[destinationOffset] = value;
+	else
+		Vm::SetScopedGlobal(context, key, value);
+}
+
+bool DX12InterpretedTextureActionsPlan::ApplyComputeAction(MigotoCommandVmUtils::State &vm,
+	size_t &index, const Bunny::CommandListAction &action) const
+{
+	using Kind = Bunny::CommandListActionKind;
+	if (action.kind == Kind::ControlFlow && !conditions.empty() && conditions[index]) {
+		DX12_PROF_STAGE_SCOPE(ModVmEvaluateBranch);
+		conditions[index]->Apply(vm, action.iniNamespace, true);
+		if (!vm.Active() && !inactiveBranchTargets.empty() && inactiveBranchTargets[index] > index)
+			index = inactiveBranchTargets[index] - 1;
+		return true;
+	}
+	if (action.kind == Kind::SetShaderConstant && !parameters.empty() && parameters[index]) {
+		if (vm.Active())
+			parameters[index]->Assign(vm, action);
+		return true;
+	}
+	return false;
+}
+
 DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
-	const std::vector<Bunny::CommandListAction> &actions)
+	const std::vector<Bunny::CommandListAction> &actions, bool computeParameters)
 {
 	DX12InterpretedTextureActionsPlan plan;
 	plan.hasDescriptorChecks = std::any_of(actions.begin(), actions.end(), [](const auto &action) {
@@ -2637,8 +2704,57 @@ DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
 	std::vector<size_t> branches;
 	for (size_t index = 0; index < actions.size(); ++index) {
 		const auto &action = actions[index];
+		if (computeParameters && action.kind == Bunny::CommandListActionKind::SetShaderConstant) {
+			DX12PreparedComputeParameter parameter;
+			parameter.key = MigotoCommandVmUtils::NormalizeVariableName(action.key);
+			migoto::IniParameterName reg{};
+			const auto offsetOf = [](migoto::IniParameterName p) {
+				return size_t(p.index) * 4 + std::wstring_view(L"xyzw").find(p.component);
+			};
+			if (migoto::ParseIniParameterName(parameter.key.c_str(), reg)) {
+				parameter.destinationOffset = offsetOf(reg);
+				const auto rhs = Bunny::IniDocumentText::Trim(action.value);
+				float number;
+				size_t length = 0;
+				if (rhs.empty())
+					parameter.literal = 0.f;
+				else if (rhs.size() > 1 && rhs.front() == L'$' && migoto::VariableTokenEnd(rhs, 1, true) == rhs.size()) {
+					parameter.variable = Bunny::IniDocumentText::ToLower(rhs);
+					if (rhs[1] != L'\\' && !action.iniNamespace.empty())
+						parameter.qualifiedVariable = migoto::NamespacedVariable(parameter.variable, action.iniNamespace);
+				} else if (rhs.find_first_not_of(L"0123456789", 1) == std::wstring::npos &&
+						migoto::ParseIniParameterName(rhs.c_str(), reg)) {
+					parameter.sourceOffset = offsetOf(reg);
+					parameter.variable = MigotoCommandVmUtils::NormalizeVariableName(rhs);
+				} else {
+					const size_t start = rhs.front() == L'-' || rhs.front() == L'+' ? 1 : 0;
+					const auto magnitude = std::wstring_view(rhs).substr(start);
+					if (!magnitude.empty() && (iswdigit(magnitude.front()) || magnitude.front() == L'.') &&
+							migoto::ReadExpressionNumber(magnitude, number, length, true) && length == magnitude.size())
+						parameter.literal = rhs.front() == L'-' ? -number : number;
+				}
+				if (plan.parameters.empty())
+					plan.parameters.resize(actions.size());
+				plan.parameters[index] = std::move(parameter);
+			}
+		}
+		if (action.kind == Bunny::CommandListActionKind::ResourceAssignment && !action.preparedResourceReference) {
+			const auto value = Bunny::IniDocumentText::Trim(action.value);
+			const bool reuse = !_wcsicmp(value.c_str(), L"sample ib typed reuse");
+			const bool typed = reuse || !_wcsicmp(value.c_str(), L"sample ib typed");
+			if (typed || !_wcsicmp(value.c_str(), L"sample ib")) {
+				if (plan.indexSamples.empty())
+					plan.indexSamples.resize(actions.size());
+				plan.indexSamples[index] = DX12PreparedIndexSample{
+					Bunny::IniDocumentText::Trim(action.resource), typed, reuse};
+			}
+		}
 		if (action.kind != Bunny::CommandListActionKind::ControlFlow)
 			continue;
+		if (plan.conditions.empty())
+			plan.conditions.resize(actions.size());
+		plan.conditions[index] = DX12RecordingCondition::Compile(
+			action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
 		const std::wstring line = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(
 			action.rawLine.empty() ? action.key : action.rawLine));
 		if (line.starts_with(L"if ")) {
