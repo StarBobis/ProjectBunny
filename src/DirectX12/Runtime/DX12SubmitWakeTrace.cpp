@@ -4,6 +4,7 @@
 #if DX12_TIMING_BUILD
 #include <MinHook.h>
 #include <array>
+#include <cwchar>
 #include <memory>
 #include <mutex>
 #include <tlhelp32.h>
@@ -32,7 +33,7 @@ constexpr auto StageNames = std::to_array<const char *>({
 	"CopyDetail.Sample", "CopyDetail.HeapResolve", "CopyDetail.MirrorSetup", "CopyDetail.MirrorDriver",
 	"CopyDetail.VersionProbe", "CopyDetail.SlotStore", "CopyDetail.Publish", "CopyDetail.Fallback", "CopyDetail.Commit",
 	"CbvDetail.Sample", "CbvDetail.HeapResolve", "CbvDetail.Hash", "CbvDetail.VersionProbe", "CbvDetail.Store", "CbvDetail.Mirror",
-	"Draw.IndexBindingPassthrough"
+	"Draw.IndexBindingPassthrough", "CopyDescriptors.NativePalette", "CopyDescriptorsSimple.NativePalette"
 });
 static_assert(StageNames.size() == StageCount);
 
@@ -100,6 +101,8 @@ ULONGLONG deadline = 0;
 const char *state = "idle";
 std::atomic<DWORD> waitThread{0};
 std::atomic<HANDLE> waitHandle{nullptr};
+std::atomic<DWORD> handoffThread{0};
+std::atomic<HANDLE> handoffHandle{nullptr};
 thread_local bool insideTrackedWait = false;
 std::wstring objectType;
 
@@ -114,10 +117,13 @@ MH_STATUS releaseSemaphoreInstall = MH_ERROR_NOT_INITIALIZED;
 
 Ticket BeginSignal(HANDLE handle)
 {
-	if (handle != waitHandle.load(std::memory_order_relaxed))
+	if (!handle || !Active.load(std::memory_order_relaxed) ||
+		(handle != waitHandle.load(std::memory_order_acquire) &&
+		 handle != handoffHandle.load(std::memory_order_acquire)))
 		return {};
 	const Ticket ticket = Begin();
-	return handle == waitHandle.load(std::memory_order_acquire) ? ticket : Ticket{};
+	return handle == waitHandle.load(std::memory_order_acquire) ||
+		handle == handoffHandle.load(std::memory_order_acquire) ? ticket : Ticket{};
 }
 
 BOOL WINAPI SetEventHook(HANDLE handle)
@@ -193,6 +199,21 @@ std::wstring ThreadName(DWORD id)
 
 DWORD FindThread(std::wstring_view name)
 {
+	if (!name.empty() && name.front() == L'#') {
+		const std::wstring idText(name.substr(1));
+		if (idText.empty() || idText.find_first_not_of(L"0123456789") != std::wstring::npos)
+			return 0;
+		const auto candidate = std::wcstoull(idText.c_str(), nullptr, 10);
+		if (!candidate || candidate > MAXDWORD)
+			return 0;
+		const auto id = static_cast<DWORD>(candidate);
+		HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
+		if (!thread)
+			return 0;
+		const bool owned = GetProcessIdOfThread(thread) == GetCurrentProcessId();
+		CloseHandle(thread);
+		return owned ? id : 0;
+	}
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
 	if (snapshot == INVALID_HANDLE_VALUE)
 		return 0;
@@ -330,6 +351,7 @@ std::string StatusLocked()
 	QueryPerformanceFrequency(&frequency);
 	return "{\"trace_id\":" + std::to_string(lastId) + ",\"state\":" + DX12Mcp::Quote(state) +
 		",\"thread\":" + std::to_string(waitThread.load(std::memory_order_relaxed)) +
+		",\"handoff_thread\":" + std::to_string(handoffThread.load(std::memory_order_relaxed)) +
 		",\"handle\":" + DX12Mcp::Pointer(waitHandle.load(std::memory_order_relaxed)) +
 		",\"object_type\":" + DX12Mcp::Quote(objectType) + ",\"events\":" + std::to_string(eventCount) +
 		",\"worker_samples\":" + std::to_string(workerSampleCount) + ",\"sampled_thread\":" +
@@ -350,6 +372,7 @@ const char *Name(Operation operation)
 	case Operation::QueueSignal: return "ID3D12CommandQueue::Signal";
 	case Operation::QueueWait: return "ID3D12CommandQueue::Wait";
 	case Operation::PostPresent: return "post_present";
+	case Operation::FenceEvent: return "ID3D12Fence::SetEventOnCompletion";
 	}
 	return "unknown";
 }
@@ -375,7 +398,7 @@ std::string Describe(const Event &event)
 		",\"thread\":" + std::to_string(event.thread) + ",\"thread_name\":" + DX12Mcp::Quote(ThreadName(event.thread)) +
 		",\"object\":" + DX12Mcp::Pointer(event.object) + ",\"result\":" + std::to_string(event.result) +
 		",\"related\":" + DX12Mcp::Pointer(event.related) + ",\"value\":" + std::to_string(event.value);
-	if (event.operation == Operation::Submit)
+	if (event.operation == Operation::Submit || event.threadCpuUs)
 		result += ",\"thread_cpu_us\":" + std::to_string(event.threadCpuUs);
 	if (event.queueType)
 		result += ",\"queue_type\":" + std::to_string(event.queueType - 1);
@@ -404,21 +427,32 @@ std::string Describe(const Event &event)
 Ticket TrackWait(HANDLE handle)
 {
 	const unsigned traceId = Active.load(std::memory_order_acquire);
-	if (!traceId || GetCurrentThreadId() != waitThread.load(std::memory_order_relaxed) || insideTrackedWait)
+	if (!traceId || insideTrackedWait)
+		return {};
+	const DWORD thread = GetCurrentThreadId();
+	const bool primary = thread == waitThread.load(std::memory_order_relaxed);
+	if (!primary && thread != handoffThread.load(std::memory_order_relaxed))
 		return {};
 	insideTrackedWait = true;
 	const DWORD error = GetLastError();
-	if (handle != waitHandle.load(std::memory_order_relaxed)) {
+	auto &slot = primary ? waitHandle : handoffHandle;
+	if (handle != slot.load(std::memory_order_relaxed)) {
 		std::lock_guard guard(lock);
 		if (traceId == Active.load(std::memory_order_relaxed)) {
-			objectType = ObjectType(handle);
-			waitHandle.store(handle, std::memory_order_release);
+			if (primary)
+				objectType = ObjectType(handle);
+			slot.store(handle, std::memory_order_release);
 		}
 	}
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
 	SetLastError(error);
 	return {traceId, now.QuadPart};
+}
+
+Ticket BeginFenceEvent()
+{
+	return handoffThread.load(std::memory_order_relaxed) ? Begin() : Ticket{};
 }
 
 Ticket BeginCpuStage(unsigned traceId, CpuStage stage)
@@ -491,6 +525,9 @@ void Record(Ticket ticket, Operation operation, const void *object, DWORD result
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
 	Event event{ticket, operation, now.QuadPart, GetCurrentThreadId(), object, result, related, value};
+	const bool signal = operation == Operation::SetEvent || operation == Operation::ReleaseSemaphore;
+	if ((signal || isWait) && handoffThread.load(std::memory_order_relaxed))
+		event.threadCpuUs = ThreadCpuUs();
 	if (operation == Operation::Submit) {
 		event.threadCpuUs = ThreadCpuUs();
 		if (cpuInterval.traceId == ticket.traceId) {
@@ -502,7 +539,7 @@ void Record(Ticket ticket, Operation operation, const void *object, DWORD result
 		auto *queue = static_cast<ID3D12CommandQueue *>(const_cast<void *>(object));
 		event.queueType = 1 + static_cast<unsigned>(queue->GetDesc().Type);
 	}
-	if (isWait || operation == Operation::SetEvent || operation == Operation::ReleaseSemaphore) {
+	if (isWait || signal) {
 		event.frames = CaptureStackBackTrace(1, static_cast<DWORD>(event.stack.size()), event.stack.data(), nullptr);
 	}
 	std::lock_guard guard(lock);
@@ -517,13 +554,16 @@ void Record(Ticket ticket, Operation operation, const void *object, DWORD result
 }
 
 std::string Arm(std::wstring_view threadName, unsigned durationMs, bool cpuStages,
-	bool descriptorDetails, std::wstring_view workerName)
+	bool descriptorDetails, std::wstring_view workerName, std::wstring_view handoffThreadName)
 {
 	if (threadName.empty() || durationMs < 250 || durationMs > 10000)
 		return DX12Mcp::Error("Expected a thread name and 250 to 10000 milliseconds.");
 	const DWORD thread = FindThread(threadName);
 	if (!thread)
-		return DX12Mcp::Error("No current thread has that Windows thread description.");
+		return DX12Mcp::Error("The requested wait thread is unavailable in this process.");
+	const DWORD handoff = handoffThreadName.empty() ? 0 : FindThread(handoffThreadName);
+	if (!handoffThreadName.empty() && (!handoff || handoff == thread))
+		return DX12Mcp::Error("Expected a different handoff thread in this process.");
 	const DWORD worker = workerName.empty() ? 0 : FindThread(workerName);
 	// Sampling runs on its own thread. The target may also be the thread
 	// servicing the MCP request, as it is for Unity's graphics worker.
@@ -538,6 +578,8 @@ std::string Arm(std::wstring_view threadName, unsigned durationMs, bool cpuStage
 		return DX12Mcp::Error("Both signal hooks failed to install.");
 	waitThread.store(thread, std::memory_order_relaxed);
 	waitHandle.store(nullptr, std::memory_order_relaxed);
+	handoffThread.store(handoff, std::memory_order_relaxed);
+	handoffHandle.store(nullptr, std::memory_order_relaxed);
 	objectType.clear();
 	eventCount = 0;
 	workerSampleCount = 0;
@@ -634,7 +676,10 @@ void Shutdown()
 		MH_Uninitialize();
 }
 #else
-std::string Arm(std::wstring_view, unsigned, bool, bool, std::wstring_view) { return DX12Mcp::Error("Requires a TIMING build."); }
+std::string Arm(std::wstring_view, unsigned, bool, bool, std::wstring_view, std::wstring_view)
+{
+	return DX12Mcp::Error("Requires a TIMING build.");
+}
 std::string Status(bool) { return DX12Mcp::Error("Requires a TIMING build."); }
 std::string Read(unsigned, unsigned) { return DX12Mcp::Error("Requires a TIMING build."); }
 std::string ReadWorkerSamples(unsigned, unsigned) { return DX12Mcp::Error("Requires a TIMING build."); }

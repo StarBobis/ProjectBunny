@@ -203,15 +203,18 @@ class Dx12Bridge(bridge.Bridge):
         self.add("gpu_timeline_events", "Page GPU command, queue packet and Fence wait intervals.",
                  lambda p, trace_id, offset=0: p.request("GPU_TIMELINE_EVENTS", trace_id, offset),
                  {"trace_id": trace_id, "offset": offset}, ("trace_id",))
-        self.add("submit_wake_trace", "Trace one named CPU thread's waits, matching signal calls, and original D3D12 queue calls. TIMING builds only.",
-                 lambda p, thread="SRPSubmitThread", duration_ms=4000, cpu_stages=False, descriptor_details=False, worker="":
+        self.add("submit_wake_trace", "Trace CPU thread waits, matching signal calls, and D3D12 queue calls. TIMING builds only.",
+                 lambda p, thread="SRPSubmitThread", duration_ms=4000, cpu_stages=False, descriptor_details=False, worker="", handoff="":
                      p.request("SUBMIT_WAKE_ARM", thread, duration_ms,
-                               *([int(cpu_stages), int(descriptor_details), worker] if descriptor_details or worker else
+                               *([int(cpu_stages), int(descriptor_details), worker, handoff] if handoff else
+                                 [int(cpu_stages), int(descriptor_details), worker] if descriptor_details or worker else
                                  ([1] if cpu_stages else []))),
                  {"thread": name, "duration_ms": integer("Capture duration in milliseconds.", 250, 10000),
                   "cpu_stages": BOOL, "descriptor_details": BOOL,
                   "worker": {"type": "string", "maxLength": 1024,
-                             "description": "Named thread to sample. Leave empty to disable samples."}})
+                             "description": "Thread name or # followed by its Windows thread ID. Leave empty to disable samples."},
+                  "handoff": {"type": "string", "maxLength": 1024,
+                              "description": "Additional wait thread by name or #ID. Also records CPU Fence event registrations and signal-side CPU time."}})
         self.add("submit_wake_status", "Read submit wake trace progress and the waited object type.", lambda p: p.request("SUBMIT_WAKE_STATUS"))
         self.add("timing_background", "Read or switch TIMING per-call counters when the HUD is off.",
                  lambda p, enabled=None: p.request("TIMING_BACKGROUND", *([] if enabled is None else [int(enabled)])),

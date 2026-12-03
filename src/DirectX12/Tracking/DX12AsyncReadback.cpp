@@ -652,21 +652,33 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 	const auto submit = [&] {
 		std::optional<DX12SubmittedTextureLayouts::SubmissionScope> submission;
 		if (DX12SubmittedTextureLayouts::NeedsSubmission(queue)) {
+			DX12_PROF_STAGE_SCOPE(QueuePreSubmitLayouts);
 			submission.emplace();
 			submission->BeforeSubmit(queue);
 		}
 		const auto ticket = DX12SubmitWakeTrace::Begin();
-		if (DX12GpuTimeline::Active.load(std::memory_order_relaxed) ||
-				DX12GpuTimeline::TaggedLists.load(std::memory_order_relaxed))
-			DX12GpuTimeline::Execute(queue, count, lists, execute);
-		else
-			execute(queue, count, lists);
-		if (submission)
+		{
+			DX12_PROF_STAGE_SCOPE(QueueExecuteNative);
+			if (DX12GpuTimeline::Active.load(std::memory_order_relaxed) ||
+					DX12GpuTimeline::TaggedLists.load(std::memory_order_relaxed))
+				DX12GpuTimeline::Execute(queue, count, lists, execute);
+			else
+				execute(queue, count, lists);
+		}
+		if (submission) {
+			DX12_PROF_STAGE_SCOPE(QueuePostSubmitLayouts);
 			submission->Submitted(queue, count, lists);
+		}
 		DX12SubmitWakeTrace::End(ticket, DX12SubmitWakeTrace::Operation::Submit, queue, 0, nullptr, count);
 	};
-	DX12RefreshLiveComputeViews(count, lists);
-	DX12Mcp::Submit(queue, count, lists);
+	{
+		DX12_PROF_STAGE_SCOPE(QueuePreSubmitLiveViews);
+		DX12RefreshLiveComputeViews(count, lists);
+	}
+	{
+		DX12_PROF_STAGE_SCOPE(QueuePreSubmitCapture);
+		DX12Mcp::Submit(queue, count, lists);
+	}
 	if (!recordingCount.load(std::memory_order_acquire) || !lists) {
 		submit();
 		return;

@@ -148,7 +148,7 @@ def run_submit_wake(client, target, work):
     require(not call("timing_background")["background"], "detailed timings default to off")
     require(call("timing_background", enabled=True)["background"], "enable detailed background timings")
     require(not call("timing_background", enabled=False)["background"], "disable detailed background timings")
-    call("submit_wake_trace", thread="MissingWakeProbe", expect_error="No current thread")
+    call("submit_wake_trace", thread="MissingWakeProbe", expect_error="The requested wait thread is unavailable in this process.")
     prior = initial["trace_id"]
     for object_type, signal_api in (("Event", "SetEvent"), ("Semaphore", "ReleaseSemaphore")):
         thread = "WakeProbe" + object_type

@@ -554,7 +554,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		// RAII scope: the old END line sat AFTER the return and never ran.
 		DX12_PROF_STAGE_SCOPE(CloseCmdList);
 			const HRESULT hr = DX12WrapperRuntimeUtils::CloseCommandList(mCommandList, mRuntimeState, mOrigClose);
-			mTextureLayouts.Close(hr);
+			{
+				DX12_PROF_STAGE_SCOPE(ClosePublishTextureLayouts);
+				mTextureLayouts.Close(hr);
+			}
 			if (mGpuTimeline)
 				DX12GpuTimeline::Seal(mGpuTimeline, hr);
 			return hr;

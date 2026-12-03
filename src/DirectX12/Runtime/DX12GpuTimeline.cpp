@@ -20,6 +20,7 @@ struct Entry
 {
 	Kind kind;
 	UINT64 a, b, c;
+	std::wstring label;
 };
 
 struct Recording
@@ -27,7 +28,7 @@ struct Recording
 	ComPtr<ID3D12QueryHeap> heap;
 	std::vector<Entry> entries;
 	unsigned id;
-	std::atomic<bool> sealed{false};
+	std::atomic<LONGLONG> closedAt{0};
 };
 
 namespace
@@ -62,6 +63,7 @@ struct Packet
 	D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
 	UINT64 gpuOrigin = 0, cpuOrigin = 0, frequency = 0;
 	LONGLONG cpuReady = 0, cpuBegin = 0, cpuEnd = 0;
+	LONGLONG latestListClose = 0;
 	const void *waitFence = nullptr;
 	UINT64 waitValue = 0, completedBefore = 0;
 	HRESULT callResult = S_OK;
@@ -76,14 +78,18 @@ struct Row
 	D3D12_COMMAND_LIST_TYPE type;
 	LONG present;
 	LONGLONG cpuReady, cpuBegin, cpuEnd;
+	LONGLONG latestListClose;
+	UINT closedLists;
 	UINT64 beginTick, endTick, beginQpc, endQpc, frequency;
 	UINT64 a, b, c;
+	std::wstring label;
 };
 
 std::mutex gate;
 std::unordered_map<ID3D12CommandList *, RecordingPtr> recordings;
 std::deque<Packet> pending;
 std::vector<Row> rows;
+thread_local Scope *activeScope = nullptr;
 std::atomic<unsigned> PendingCount{0};
 std::atomic<unsigned> EntriesSeen{0};
 std::atomic<unsigned> DroppedEntries{0};
@@ -147,6 +153,11 @@ const char *Name(Kind kind)
 	case Kind::DispatchRays: return "DispatchRays";
 	case Kind::DispatchMesh: return "DispatchMesh";
 	case Kind::DispatchGraph: return "DispatchGraph";
+	case Kind::ModDispatch: return "ModDispatch";
+	case Kind::ModIndexSample: return "ModIndexSample";
+	case Kind::ModVertexSample: return "ModVertexSample";
+	case Kind::ModGateCopy: return "ModGateCopy";
+	case Kind::ModDraw: return "ModDraw";
 	}
 	return "unknown";
 }
@@ -182,15 +193,17 @@ bool MakeReadback(ID3D12Device *device, UINT count, UINT node, ID3D12Resource **
 }
 
 void AddRow(const Packet &packet, Kind kind, const void *list, unsigned ordinal,
-	const UINT64 *ticks, UINT64 a, UINT64 b, UINT64 c)
+	const UINT64 *ticks, UINT64 a, UINT64 b, UINT64 c, std::wstring_view label = {})
 {
 	if (!ticks[0] || ticks[1] < ticks[0] || rows.size() >= MaxEntries + MaxPackets) {
 		++lostPackets;
 		return;
 	}
 	rows.push_back({packet.packet, ordinal, kind, packet.queue.Get(), list, packet.waitFence,
-		packet.type, packet.present, packet.cpuReady, packet.cpuBegin, packet.cpuEnd, ticks[0], ticks[1],
-		ToQpc(packet, ticks[0]), ToQpc(packet, ticks[1]), packet.frequency, a, b, c});
+		packet.type, packet.present, packet.cpuReady, packet.cpuBegin, packet.cpuEnd,
+		kind == Kind::Packet ? packet.latestListClose : 0,
+		kind == Kind::Packet ? static_cast<UINT>(packet.lists.size()) : 0, ticks[0], ticks[1],
+		ToQpc(packet, ticks[0]), ToQpc(packet, ticks[1]), packet.frequency, a, b, c, std::wstring(label)});
 }
 
 void Publish(const Packet &packet)
@@ -215,7 +228,7 @@ void Publish(const Packet &packet)
 			unsigned ordinal = 0;
 			for (const auto &entry : slice.recording->entries) {
 				const UINT64 *span = ticks + slice.firstTick + ordinal * 2;
-				AddRow(packet, entry.kind, slice.list, ++ordinal, span, entry.a, entry.b, entry.c);
+				AddRow(packet, entry.kind, slice.list, ++ordinal, span, entry.a, entry.b, entry.c, entry.label);
 			}
 		}
 	}
@@ -399,27 +412,52 @@ void Scope::Begin(unsigned id, RecordingPtr &state, ID3D12GraphicsCommandList *r
 		}
 		state = std::move(value);
 	}
-	if (state->id != id || state->entries.size() == EntriesPerList) {
+	if (state->id != id) {
 		DroppedEntries.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
-	const UINT index = static_cast<UINT>(state->entries.size()) * 2;
-	state->entries.push_back({kind, a, b, c});
+	BeginEntry(*state, raw, kind, {}, a, b, c);
+}
+
+void Scope::BeginNested(unsigned id, ID3D12GraphicsCommandList *raw, Kind kind, std::wstring_view label,
+	UINT64 a, UINT64 b, UINT64 c)
+{
+	if (!activeScope || activeScope->list != raw || activeScope->recording->id != id)
+		return;
+	if (EntriesSeen.fetch_add(1, std::memory_order_relaxed) >= MaxEntries) {
+		DroppedEntries.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	BeginEntry(*activeScope->recording, raw, kind, label, a, b, c);
+}
+
+void Scope::BeginEntry(Recording &state, ID3D12GraphicsCommandList *raw, Kind kind, std::wstring_view label,
+	UINT64 a, UINT64 b, UINT64 c)
+{
+	if (state.entries.size() == EntriesPerList) {
+		DroppedEntries.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	const UINT index = static_cast<UINT>(state.entries.size()) * 2;
+	state.entries.push_back({kind, a, b, c, std::wstring(label)});
 	list = raw;
-	recording = state.get();
+	recording = &state;
 	last = index + 1;
+	parent = activeScope;
+	activeScope = this;
 	list->EndQuery(recording->heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index);
 }
 
 void Scope::End()
 {
 	list->EndQuery(recording->heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, last);
+	activeScope = parent;
 }
 
 void Seal(const RecordingPtr &recording, HRESULT result)
 {
 	if (recording)
-		recording->sealed.store(SUCCEEDED(result), std::memory_order_release);
+		recording->closedAt.store(SUCCEEDED(result) ? Now() : 0, std::memory_order_release);
 }
 
 void Forget(ID3D12CommandList *list)
@@ -448,8 +486,13 @@ void Execute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *li
 		std::lock_guard lock(gate);
 		for (UINT i = 0; i < count; ++i) {
 			const auto it = recordings.find(lists[i]);
-			if (it != recordings.end() && it->second->sealed.load(std::memory_order_acquire))
-				packet.lists.push_back({lists[i], it->second});
+			if (it == recordings.end())
+				continue;
+			const auto closed = it->second->closedAt.load(std::memory_order_acquire);
+			if (!closed)
+				continue;
+			packet.lists.push_back({lists[i], it->second});
+			packet.latestListClose = (std::max)(packet.latestListClose, closed);
 		}
 	}
 	const PacketReservation needsMarkers(packet, count && lists ? id : 0);
@@ -593,7 +636,13 @@ std::string Read(unsigned id, unsigned offset)
 			",\"gpu_begin_qpc\":" + std::to_string(row.beginQpc) + ",\"gpu_end_qpc\":" + std::to_string(row.endQpc) +
 			",\"gpu_begin_ticks\":" + std::to_string(row.beginTick) + ",\"gpu_end_ticks\":" + std::to_string(row.endTick) +
 			",\"gpu_frequency\":" + std::to_string(row.frequency) +
-			",\"args\":[" + std::to_string(row.a) + "," + std::to_string(row.b) + "," + std::to_string(row.c) + "]}";
+			",\"args\":[" + std::to_string(row.a) + "," + std::to_string(row.b) + "," + std::to_string(row.c) + "]";
+		if (row.kind == Kind::Packet)
+			result += ",\"cpu_latest_list_close_qpc\":" + std::to_string(row.latestListClose) +
+				",\"observed_list_closes\":" + std::to_string(row.closedLists);
+		if (!row.label.empty())
+			result += ",\"label\":" + DX12Mcp::Quote(row.label);
+		result += '}';
 	}
 	return result + "]}";
 }

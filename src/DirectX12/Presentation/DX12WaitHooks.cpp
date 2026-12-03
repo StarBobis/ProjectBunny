@@ -132,6 +132,11 @@ namespace
 class DX12WaitHookCallbacks
 {
 public:
+	static bool WaitDiagnosticsActive()
+	{
+		return DX12SubmitWakeTrace::Active.load(std::memory_order_relaxed) ||
+			DX12DiagProf::Enabled() || DX12DiagLog::DebugEnabled();
+	}
 	// A wait that can never last >= 50ms (the logging threshold) and is not on
 	// a tracked handle needs no measurement, no snapshot registration and no
 	// log line. Every wait call in the process used to pay two QPCs plus ~13
@@ -219,6 +224,8 @@ public:
 	{
 		if (!DX12WaitHookState::OrigWaitForSingleObject)
 			return WAIT_FAILED;
+		if (!WaitDiagnosticsActive())
+			return DX12WaitHookState::OrigWaitForSingleObject(hHandle, dwMilliseconds);
 
 		thread_local LONG reentryDepth = 0;
 		if (InterlockedIncrement(&reentryDepth) != 1) {
@@ -285,6 +292,8 @@ public:
 	{
 		if (!DX12WaitHookState::OrigWaitForMultipleObjects)
 			return WAIT_FAILED;
+		if (!WaitDiagnosticsActive())
+			return DX12WaitHookState::OrigWaitForMultipleObjects(nCount, lpHandles, bWaitAll, dwMilliseconds);
 
 		thread_local LONG reentryDepth = 0;
 		if (InterlockedIncrement(&reentryDepth) != 1) {
@@ -350,6 +359,8 @@ public:
 	{
 		if (!DX12WaitHookState::OrigWaitForSingleObjectEx)
 			return WAIT_FAILED;
+		if (!WaitDiagnosticsActive())
+			return DX12WaitHookState::OrigWaitForSingleObjectEx(hHandle, dwMilliseconds, bAlertable);
 
 		thread_local LONG reentryDepth = 0;
 		if (InterlockedIncrement(&reentryDepth) != 1) {
@@ -407,6 +418,8 @@ public:
 	{
 		if (!DX12WaitHookState::OrigWaitForMultipleObjectsEx)
 			return WAIT_FAILED;
+		if (!WaitDiagnosticsActive())
+			return DX12WaitHookState::OrigWaitForMultipleObjectsEx(nCount, lpHandles, bWaitAll, dwMilliseconds, bAlertable);
 
 		thread_local LONG reentryDepth = 0;
 		if (InterlockedIncrement(&reentryDepth) != 1) {
@@ -451,6 +464,8 @@ public:
 	{
 		if (!DX12WaitHookState::OrigSignalObjectAndWait)
 			return WAIT_FAILED;
+		if (!WaitDiagnosticsActive())
+			return DX12WaitHookState::OrigSignalObjectAndWait(hObjectToSignal, hObjectToWaitOn, dwMilliseconds, bAlertable);
 
 		thread_local LONG reentryDepth = 0;
 		if (InterlockedIncrement(&reentryDepth) != 1) {

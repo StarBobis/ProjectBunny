@@ -391,6 +391,7 @@ public:
 		std::vector<ID3D12CommandList*> heapUnwrapped;
 		ID3D12CommandList *const *activeCommandLists = commandLists;
 		if (commandLists && numCommandLists) {
+			DX12_PROF_STAGE_SCOPE(QueueSubmitListUnwrap);
 			ID3D12CommandList **unwrapped = stackUnwrapped;
 			if (numCommandLists > ARRAYSIZE(stackUnwrapped)) {
 				heapUnwrapped.resize(numCommandLists);
@@ -1177,16 +1178,26 @@ public:
 		DX12_PROF_API_SCOPE(ResetCommandList);
 		ID3D12CommandAllocator *unwrappedAllocator = UnwrapCommandAllocator(allocator);
 		ID3D12PipelineState *unwrappedInitialState = UnwrapPipelineState(initialState);
-		HRESULT hr = original ?
-			original(commandList, unwrappedAllocator, unwrappedInitialState) :
-			commandList->Reset(unwrappedAllocator, unwrappedInitialState);
+		HRESULT hr;
+		{
+			DX12_PROF_STAGE_SCOPE(ResetCommandListNative);
+			hr = original ? original(commandList, unwrappedAllocator, unwrappedInitialState) :
+				commandList->Reset(unwrappedAllocator, unwrappedInitialState);
+		}
 		if (SUCCEEDED(hr)) {
-			DX12ReadbackForgetRecording(commandList);
-			if (runtimeState)
-				DX12CommandListRuntime::Reset(runtimeState, unwrappedInitialState);
-			else
-				DX12CommandListRuntime::Reset(commandList, unwrappedInitialState);
-			DX12CommandListLifecycle::Reset(commandList, unwrappedInitialState);
+			{
+				DX12_PROF_STAGE_SCOPE(ResetCommandListRecording);
+				DX12ReadbackForgetRecording(commandList);
+				if (runtimeState)
+					DX12CommandListRuntime::Reset(runtimeState, unwrappedInitialState);
+				else
+					DX12CommandListRuntime::Reset(commandList, unwrappedInitialState);
+			}
+			{
+				DX12_PROF_STAGE_SCOPE(ResetCommandListLifecycle);
+				DX12CommandListLifecycle::Reset(commandList, unwrappedInitialState);
+			}
+			DX12_PROF_STAGE_SCOPE(ResetCommandListInitialPipeline);
 			if (!runtimeState)
 				runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
 			if (runtimeState) {
@@ -1204,10 +1215,18 @@ public:
 		DX12CommandListHookSignatures::CloseCommandList original)
 	{
 		DX12_PROF_API_SCOPE(CloseCommandList);
-		if (runtimeState.recordingComputeResources)
+		DX12_PROF_STAGE_SCOPE(CloseCommandList);
+		if (runtimeState.recordingComputeResources) {
+			DX12_PROF_STAGE_SCOPE(CloseFinalizeComputeResources);
 			DX12FinishRecordingComputeResources(commandList, *runtimeState.recordingComputeResources);
-		const HRESULT result = original ? original(commandList) : commandList->Close();
+		}
+		HRESULT result;
+		{
+			DX12_PROF_STAGE_SCOPE(CloseCommandListNative);
+			result = original ? original(commandList) : commandList->Close();
+		}
 		if (SUCCEEDED(result)) {
+			DX12_PROF_STAGE_SCOPE(ClosePublishRecordingState);
 			runtimeState.recordingClosed = true;
 			runtimeState.storeCbv.reset();
 		}

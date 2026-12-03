@@ -318,11 +318,12 @@ std::string Dispatch(std::string_view request)
 		return TraceEvents(id, offset);
 	if (command == "TRACE_BYTES" && fields.size() == 3 && Number(fields[1], id) && unsignedArg(2, offset))
 		return TraceBytes(id, offset);
-	if (command == "SUBMIT_WAKE_ARM" && fields.size() >= 3 && fields.size() <= 6 && unsignedArg(2, argument) &&
+	if (command == "SUBMIT_WAKE_ARM" && fields.size() >= 3 && fields.size() <= 7 && unsignedArg(2, argument) &&
 		(fields.size() < 4 || (unsignedArg(3, flag) && flag <= 1)) &&
 		(fields.size() < 5 || (unsignedArg(4, offset) && offset <= 1)))
 		return DX12SubmitWakeTrace::Arm(Wide(fields[1]), argument, flag != 0, offset != 0,
-			fields.size() == 6 ? Wide(fields[5]) : std::wstring{});
+			fields.size() >= 6 ? Wide(fields[5]) : std::wstring{},
+			fields.size() == 7 ? Wide(fields[6]) : std::wstring{});
 	if (command == "SUBMIT_WAKE_STATUS" && fields.size() == 1)
 		return DX12SubmitWakeTrace::Status();
 	if (command == "SUBMIT_WAKE_STOP" && fields.size() == 1)
