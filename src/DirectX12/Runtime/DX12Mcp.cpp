@@ -4,6 +4,7 @@
 #include "Runtime/DX12McpReadback.h"
 #include "Runtime/DX12SubmitWakeTrace.h"
 #include "Runtime/DX12GpuTimeline.h"
+#include "Core/DX12RecordingVariants.h"
 
 #include <sddl.h>
 #include <charconv>
@@ -204,6 +205,14 @@ std::string Dispatch(std::string_view request)
 		return Status();
 	if (command == "STAGE_GATES" && fields.size() == 1)
 		return StageGates();
+	if (command == "RECORDING_VARIANTS" && (fields.size() == 1 ||
+		(fields.size() == 2 && unsignedArg(1, flag) && flag <= DX12RecordingVariants::allowedMask))) {
+		if (fields.size() == 2) {
+			DX12RecordingVariants::Set(flag);
+			MigotoCommandVmUtils::SetGlobal(L"$\\dx12perf\\variant", DX12RecordingVariants::ModVisibleMask());
+		}
+		return "{\"mask\":" + std::to_string(DX12RecordingVariants::Mask()) + "}";
+	}
 	if (command == "TIMING_BACKGROUND" && (fields.size() == 1 ||
 		(fields.size() == 2 && unsignedArg(1, flag) && flag <= 1))) {
 		if (fields.size() == 2)

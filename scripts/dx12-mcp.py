@@ -110,6 +110,9 @@ class Dx12Bridge(bridge.Bridge):
         self.add("status", "Read live frame, Hunting, configuration and dump state.", self.status)
         self.add("stage_gates", "Read requested and effective switches from [DX12Gates].",
                  lambda p: p.request("STAGE_GATES"))
+        self.add("recording_variants", "Read or switch independent recording optimizations for paired measurements.",
+                 lambda p, mask=None: p.request("RECORDING_VARIANTS", *([] if mask is None else [mask])),
+                 {"mask": integer("Bits 1 prepared variables, 2 native binding plans, 4 combined barrier and cache experiment, 8 mod variant, 16 barrier batch, 32 wrapper cache, 64 repeat earlier recording work, 128 interpret compute actions, 256 reinsert buffer state, 512 interpret grouped conditions, 1024 look up barrier resources in the wrapper registry.", 0, 2047)})
         self.add("hotkeys", "List built-ins and paginated namespaced mod triggers.", self.hotkeys, {"offset": offset})
         self.add("hotkey", "Invoke a native or mod action. F8 through F12 are also accepted.",
                  self.hotkey, {"action": name, "phase": choice("Action phase.", "tap", "press", "release"),
