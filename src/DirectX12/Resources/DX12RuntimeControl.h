@@ -383,8 +383,8 @@ public:
 
 	static bool RunFrameAnalysisRequest()
 	{
-		if (!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory)) {
-			DX12OverlayStatusState::SetWarning(L"Full frame analysis requires descriptor tracking");
+		if (!DX12StageGates::CompleteLogicalViews()) {
+			DX12OverlayStatusState::SetWarning(L"Frame analysis requires continuous SRV/UAV view metadata");
 			return false;
 		}
 		DX12_LOG("DX12UiAction", "\"action\":\"FrameAnalysisRequest\"");

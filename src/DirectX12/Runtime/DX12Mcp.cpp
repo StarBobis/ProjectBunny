@@ -121,6 +121,8 @@ std::string StageGates()
 	using namespace DX12StageGates;
 	std::string result = "{\"section\":\"DX12Gates\",\"logical_descriptor_reads\":";
 	result += CompleteLogical() ? "true" : "false";
+	result += ",\"logical_view_reads\":";
+	result += CompleteLogicalViews() ? "true" : "false";
 	result += ",\"physical_mirror_reads\":";
 	result += CompleteMirror() ? "true" : "false";
 	result += ",\"items\":[";
@@ -153,8 +155,8 @@ std::string Key(std::string_view key, std::string_view phase, unsigned trigger, 
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModConstants))
 		return Error("Mod settings execution is disabled by the active DX12 gates.");
 	if (bits == DX12UiActionBits::FrameAnalysis &&
-		!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory))
-		return Error("Full frame analysis requires descriptor tracking.");
+		!DX12StageGates::CompleteLogicalViews())
+		return Error("Frame analysis requires descriptor tracking with continuous SRV/UAV views.");
 	auto &hotkeys = DX12HuntingHotkeys::Instance();
 	const auto scope = hotkeys.RemoteScope();
 	if (bits != DX12UiActionBits::InputToggled &&
@@ -226,8 +228,8 @@ std::string Dispatch(std::string_view request)
 	if (command == "KEY" && fields.size() == 5 && unsignedArg(3, argument) && unsignedArg(4, flag) && flag <= 1)
 		return Key(fields[1], fields[2], argument, flag != 0);
 	if (command == "FRAME_METADATA" && fields.size() == 1) {
-		if (!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory))
-			return Error("Full frame analysis requires descriptor tracking.");
+		if (!DX12StageGates::CompleteLogicalViews())
+			return Error("Frame analysis requires descriptor tracking with continuous SRV/UAV views.");
 		const auto scope = DX12HuntingHotkeys::Instance().RemoteScope();
 		if (migoto::InputBindingSuppressed(scope, migoto::InputDisableScope::ALL))
 			return Error("The current input settings block frame analysis.");

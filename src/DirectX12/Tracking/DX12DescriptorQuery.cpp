@@ -588,13 +588,16 @@ bool DX12FindDescriptorSummaryByCpuHandle(
 bool DX12FindDescriptorSummaryByCpuHandleLight(
 	SIZE_T cpuHandle, DX12DescriptorSummary *summary)
 {
-	if (!cpuHandle || !summary || !DX12StageGates::CompleteLogical())
+	if (!cpuHandle || !summary || !DX12StageGates::CompleteLogicalViews())
 		return false;
+	const bool includeCbvs = DX12StageGates::CompleteLogical();
 
 	// Try heap slot via ShadowUtils first (per-heap lock, no global contention)
 	DescriptorRecord shadowRecord;
 	if (DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(cpuHandle,
 			D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES, &shadowRecord)) {
+		if (!includeCbvs && shadowRecord.kindId == DescriptorKind::CBV_ID)
+			return false;
 		FillDescriptorSummary(summary, shadowRecord, false, false, false);
 		return true;
 	}
@@ -606,16 +609,20 @@ bool DX12FindDescriptorSummaryByCpuHandleLight(
 			if (location.slot < heap.occupied.size() &&
 					location.slot < heap.slots.size() &&
 					heap.occupied[location.slot]) {
-				FillDescriptorSummary(summary, heap.slots[location.slot], false, false, false);
+				const auto &record = heap.slots[location.slot];
+				const bool readable = includeCbvs || record.kindId != DescriptorKind::CBV_ID;
+				if (readable)
+					FillDescriptorSummary(summary, record, false, false, false);
 				ReleaseSRWLockShared(&gDescriptorLock);
-				return true;
+				return readable;
 			}
 		}
 	}
 
 	std::unordered_map<SIZE_T, DescriptorRecord>::iterator found =
 		gDescriptorByCpuHandle.find(cpuHandle);
-	if (found != gDescriptorByCpuHandle.end()) {
+	if (found != gDescriptorByCpuHandle.end() &&
+		(includeCbvs || found->second.kindId != DescriptorKind::CBV_ID)) {
 		FillDescriptorSummary(summary, found->second, false, false, false);
 		ReleaseSRWLockShared(&gDescriptorLock);
 		return true;
@@ -625,10 +632,26 @@ bool DX12FindDescriptorSummaryByCpuHandleLight(
 	return false;
 }
 
+bool DX12FindNativePaletteView(SIZE_T cpuHandle, DX12DescriptorSummary *summary)
+{
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews))
+		return DX12FindDescriptorSummaryByCpuHandle(cpuHandle, summary);
+	if (!cpuHandle || !summary)
+		return false;
+	DescriptorRecord record;
+	if (!DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(
+			cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &record))
+		return false;
+	FillDescriptorSummary(summary, record, false, false, false);
+	UINT64 generation = 0;
+	CompleteDescriptorSummaryResourceInfo(summary, false, &generation);
+	return generation && generation == record.viewResourceGeneration;
+}
+
 class DX12DescriptorQueryBatchUtils
 {
 public:
-static bool FillLightSummaryLocked(SIZE_T cpuHandle, DX12DescriptorSummary *summary)
+static bool FillLightSummaryLocked(SIZE_T cpuHandle, DX12DescriptorSummary *summary, bool includeCbvs)
 {
 	if (!cpuHandle || !summary)
 		return false;
@@ -638,6 +661,8 @@ static bool FillLightSummaryLocked(SIZE_T cpuHandle, DX12DescriptorSummary *summ
 			cpuHandle,
 			D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES,
 			&shadowRecord)) {
+		if (!includeCbvs && shadowRecord.kindId == DescriptorKind::CBV_ID)
+			return false;
 		FillDescriptorSummary(summary, shadowRecord, false, false, false);
 		return true;
 	}
@@ -649,7 +674,10 @@ static bool FillLightSummaryLocked(SIZE_T cpuHandle, DX12DescriptorSummary *summ
 			if (location.slot < heap.occupied.size() &&
 					location.slot < heap.slots.size() &&
 					heap.occupied[location.slot]) {
-				FillDescriptorSummary(summary, heap.slots[location.slot], false, false, false);
+				const auto &record = heap.slots[location.slot];
+				if (!includeCbvs && record.kindId == DescriptorKind::CBV_ID)
+					return false;
+				FillDescriptorSummary(summary, record, false, false, false);
 				return true;
 			}
 		}
@@ -657,7 +685,8 @@ static bool FillLightSummaryLocked(SIZE_T cpuHandle, DX12DescriptorSummary *summ
 
 	std::unordered_map<SIZE_T, DescriptorRecord>::iterator found =
 		gDescriptorByCpuHandle.find(cpuHandle);
-	if (found != gDescriptorByCpuHandle.end()) {
+	if (found != gDescriptorByCpuHandle.end() &&
+		(includeCbvs || found->second.kindId != DescriptorKind::CBV_ID)) {
 		FillDescriptorSummary(summary, found->second, false, false, false);
 		return true;
 	}
@@ -763,12 +792,13 @@ void DX12FindDescriptorSummariesByCpuHandle(
 		return;
 
 	memset(found, 0, count * sizeof(uint8_t));
-	if (!DX12StageGates::CompleteLogical())
+	if (!DX12StageGates::CompleteLogicalViews())
 		return;
+	const bool includeCbvs = DX12StageGates::CompleteLogical();
 	AcquireSRWLockShared(&gDescriptorLock);
 	for (size_t i = 0; i < count; ++i) {
 		summaries[i] = DX12DescriptorSummary();
-		if (DX12DescriptorQueryBatchUtils::FillLightSummaryLocked(cpuHandles[i], &summaries[i]))
+		if (DX12DescriptorQueryBatchUtils::FillLightSummaryLocked(cpuHandles[i], &summaries[i], includeCbvs))
 			found[i] = 1;
 	}
 	ReleaseSRWLockShared(&gDescriptorLock);
@@ -791,12 +821,13 @@ void DX12FindDescriptorSummariesByCpuHandleNoWait(
 	if (pending)
 		memset(pending, 0, count * sizeof(uint8_t));
 
-	if (!DX12StageGates::CompleteLogical())
+	if (!DX12StageGates::CompleteLogicalViews())
 		return;
+	const bool includeCbvs = DX12StageGates::CompleteLogical();
 	AcquireSRWLockShared(&gDescriptorLock);
 	for (size_t i = 0; i < count; ++i) {
 		summaries[i] = DX12DescriptorSummary();
-		if (DX12DescriptorQueryBatchUtils::FillLightSummaryLocked(cpuHandles[i], &summaries[i])) {
+		if (DX12DescriptorQueryBatchUtils::FillLightSummaryLocked(cpuHandles[i], &summaries[i], includeCbvs)) {
 			found[i] = 1;
 		}
 	}
@@ -819,8 +850,9 @@ void DX12FindDescriptorSummariesByHeapSlot(
 		return;
 
 	memset(found, 0, count * sizeof(uint8_t));
-	if (!DX12StageGates::CompleteLogical())
+	if (!DX12StageGates::CompleteLogicalViews())
 		return;
+	const bool includeCbvs = DX12StageGates::CompleteLogical();
 	AcquireSRWLockShared(&gDescriptorLock);
 	std::unordered_map<ID3D12DescriptorHeap*, size_t>::const_iterator heapIt =
 		gDescriptorHeapByPtr.find(heap);
@@ -864,7 +896,7 @@ void DX12FindDescriptorSummariesByHeapSlot(
 					if (slotLock)
 						ReleaseSRWLockShared(slotLock);
 				}
-				if (!copied)
+				if (!copied || (!includeCbvs && recordCopy.kindId == DescriptorKind::CBV_ID))
 					continue;
 				FillDescriptorSummary(
 					&summaries[i], recordCopy, false, false, false);

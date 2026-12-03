@@ -106,6 +106,7 @@ struct Capture
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
 	UINT rows = 0;
 	UINT64 rowBytes = 0;
+	bool retryTextureHash = true;
 	DX12Mcp::LiveCopy live;
 	DXGI_FORMAT sampleFormat = DXGI_FORMAT_UNKNOWN;
 	ComPtr<ID3D12Resource> liveResource;
@@ -194,7 +195,8 @@ void Publish(const SubmittedRecording &submitted)
 				DX12InvalidateBufferContentRange(capture.target, capture.targetOffset, capture.size);
 			else {
 				DX12InvalidateTextureHash(capture.target);
-				DX12MarkTextureHashWanted(capture.target);
+				if (capture.retryTextureHash)
+					DX12MarkTextureHashWanted(capture.target);
 			}
 			continue;
 		}
@@ -338,6 +340,8 @@ namespace
 {
 bool IsWanted(ID3D12Resource *resource)
 {
+	if (!wantedCount.load(std::memory_order_acquire))
+		return false;
 	std::lock_guard lock(wantedLock);
 	return wanted.contains(resource);
 }
@@ -388,11 +392,13 @@ bool CaptureTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target, UIN
 	return IsHashableTopMip(desc) && CaptureTexture(list, target, desc, sourcePitch, copy);
 }
 
-void DeferTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target)
+void DeferTexture(ID3D12GraphicsCommandList *list, ID3D12Resource *target, bool requestHash = true)
 {
-	DX12MarkTextureHashWanted(target);
+	if (requestHash)
+		DX12MarkTextureHashWanted(target);
 	Capture dirty;
 	dirty.target = target;
+	dirty.retryTextureHash = requestHash;
 	GetRecording(list)->captures.push_back(std::move(dirty));
 }
 
@@ -408,11 +414,21 @@ D3D12_TEXTURE_COPY_LOCATION TopMip(ID3D12Resource *resource)
 void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resource *target,
 	UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION *location, const D3D12_BOX *box)
 {
-	if (!target)
+	if (!list || !target)
 		return;
 	const auto desc = target->GetDesc();
 	if (!IsHashableTopMip(desc))
 		return;
+	constexpr UINT64 captureFlags = DX12HotPathState::FLAG_HUNT_ENABLED |
+		DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE;
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::TextureHashEager) &&
+		!(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & captureFlags) && !IsWanted(target)) {
+		// Invalidate in submission order even when no GPU copy is recorded.
+		// A late hash from an older submission must not match the new contents.
+		DX12_PROF_COUNT("Rm.TextureHashUnrequestedCopies");
+		DeferTexture(list, target, false);
+		return;
+	}
 	if (!location || !location->pResource) {
 		DeferTexture(list, target);
 		return;

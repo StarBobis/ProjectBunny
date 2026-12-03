@@ -295,7 +295,8 @@ static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 	SIZE_T destCpuHandle,
 	UINT64 *publishedValueId,
 	UINT64 checkedSourceValueId,
-	bool reusePublishedVersion)
+	bool reusePublishedVersion,
+	bool recordCbvs)
 {
 	if (publishedValueId)
 		*publishedValueId = 0;
@@ -312,7 +313,7 @@ static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 	// field copy twice per descriptor. This mirrors RenderDoc's single
 	// dst.CopyFrom(src) per descriptor.
 	const CurrentSlotAccess src = LoadCurrentSlotAccess(srcHeap, srcSlot);
-	if (!src.occupied)
+	if (!src.occupied || (!recordCbvs && src.value->kindId == DescriptorKind::CBV_ID))
 		return SourceMissingResult(destHeap, destSlot);
 	if (publishedValueId)
 		*publishedValueId = src.value->valueId;

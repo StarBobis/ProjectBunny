@@ -132,6 +132,7 @@ public:
 	{
 		DX12BindingTracker::BeginFrame();
 		DX12FrameAnalysis::BeginCapture();
+		DX12PrimeDescriptorHistoryForHunting();
 		DX12CaptureLedger::BeginCapture(static_cast<UINT64>(present));
 		DX12CommandListRuntime::BumpTrackingGeneration();
 		LARGE_INTEGER now{};

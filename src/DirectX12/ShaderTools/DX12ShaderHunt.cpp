@@ -653,7 +653,6 @@ static void SetHuntingModeLocked(unsigned next)
 		"stage=hotpath_update,enabled=%s",
 		enabled ? "true" : "false");
 	if (enabled) {
-		DX12PrimeDescriptorHistoryForHunting();
 		DX12CommandListRuntime::BumpTrackingGeneration();
 		DX12_LOG("DX12HuntToggle", "stage=bump_generation,enabled=true");
 	}

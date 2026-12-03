@@ -543,6 +543,7 @@ bool DX12RetainResource(ID3D12Resource *resource);
 void DX12ReleaseRetainedResource(ID3D12Resource *resource);
 bool DX12FindDescriptorSummaryByCpuHandle(
 	SIZE_T cpuHandle, DX12DescriptorSummary *summary);
+bool DX12FindNativePaletteView(SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 bool DX12FindDescriptorSummaryByCpuHandleLight(
 	SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 void DX12FindDescriptorSummariesByCpuHandle(

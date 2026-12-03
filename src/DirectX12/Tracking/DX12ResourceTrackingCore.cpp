@@ -1491,8 +1491,16 @@ void DX12PrimeDescriptorHistoryForHunting()
 	size_t occupied = 0;
 	size_t primed = 0;
 	for (DescriptorHeapRecord &heap : gDescriptorHeaps) {
-		// Hunting history uses the dense compatibility adapter. Materialise the
-		// current sparse state once when hunting is actually requested.
+		// The capture starts at this Present. History left by an earlier
+		// capture cannot describe writes made between the two captures.
+		for (auto &history : heap.slotHistory) {
+			for (auto &record : history)
+				ReleaseDescriptorRecordResources(&record);
+			history.clear();
+		}
+		for (auto &epochs : heap.slotHistoryEpochs)
+			epochs.clear();
+		// Capture history uses the dense compatibility adapter.
 		if (!EnsureDescriptorHeapStorageLocked(&heap))
 			continue;
 		DescriptorHeapRecord::StateLocks *stateLocks = heap.stateLocks.get();
@@ -1508,8 +1516,6 @@ void DX12PrimeDescriptorHistoryForHunting()
 			if (!DescriptorHeapSlotOccupied(heap, slot))
 				continue;
 			occupied++;
-			if (slot < heap.slotHistory.size() && !heap.slotHistory[slot].empty())
-				continue;
 			const DescriptorRecord *record = DescriptorHeapSlot(&heap, slot);
 			if (!record)
 				continue;
@@ -1624,7 +1630,7 @@ bool DX12GetDescriptorSlotIdentities(
 		versions[index] = 0;
 		valueIds[index] = 0;
 	}
-	if (!DX12StageGates::CompleteLogical())
+	if (!DX12StageGates::CompleteLogicalViews())
 		return false;
 
 	bool foundHeap = false;

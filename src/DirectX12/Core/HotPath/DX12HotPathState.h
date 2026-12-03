@@ -333,7 +333,7 @@ public:
 			FLAG_SHADER_DESCRIPTOR_TRACK) ||
 			// With logical descriptors off, fixed slots use root layout and
 			// Mod resources. No rule can consume a native texture content hash.
-			(HasAnyFlag(flags, FLAG_DRAW_SRV_SLOT_REPLACEMENT) && DX12StageGates::CompleteLogical());
+			(HasAnyFlag(flags, FLAG_DRAW_SRV_SLOT_REPLACEMENT) && DX12StageGates::CompleteLogicalViews());
 	}
 
 	static bool NeedsBindingEventRecording(UINT64 flags)

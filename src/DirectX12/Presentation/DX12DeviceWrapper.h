@@ -697,6 +697,10 @@ class DeviceWrapper
 				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::CbvRecord);
 				DX12ResourceTrackerHookRuntime::RecordCreatedConstantBufferView(
 					mDevice, pDesc, DestDescriptor);
+			} else if (DX12StageGates::CompleteLogicalViews()) {
+				DX12ResourceTrackerHookRuntime::ForgetOverwrittenConstantBufferSlot(DestDescriptor);
+			} else if (DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
+				DX12ResourceTrackerHookRuntime::ForgetOverwrittenNativePaletteSlot(DestDescriptor);
 			}
 		}
 
@@ -718,7 +722,7 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(DescriptorSrvWrapper, Original);
 				mDevice->CreateShaderResourceView(resource, pDesc, DestDescriptor);
 			}
-			if (record) {
+			if (record || DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
 				DX12_PROF_CREATE_SCOPE(DescriptorSrvWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(
 					mDevice, resource, pDesc, DestDescriptor);
@@ -746,7 +750,8 @@ class DeviceWrapper
 				DX12_PROF_CREATE_SCOPE(DescriptorUavWrapper, Original);
 				mDevice->CreateUnorderedAccessView(resource, counterResource, descToUse, DestDescriptor);
 			}
-			if (DX12StageGates::DescriptorWriteWork(DX12StageGates::Gate::DescriptorUav, DX12StageGates::Gate::MirrorUav)) {
+			if (DX12StageGates::DescriptorWriteWork(DX12StageGates::Gate::DescriptorUav, DX12StageGates::Gate::MirrorUav) ||
+				DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
 				DX12_PROF_CREATE_SCOPE(DescriptorUavWrapper, Record);
 				DX12ResourceTrackerHookRuntime::RecordCreatedUnorderedAccessView(
 					mDevice, resource, counterResource, descToUse, DestDescriptor);
@@ -818,9 +823,12 @@ class DeviceWrapper
 					NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes,
 					DescriptorHeapsType);
 			}
-			if (DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(DescriptorHeapsType)) {
-				DX12_PROF_CREATE_SCOPE(CopyDescriptorsWrapper, Record);
-				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::DescriptorCopyRecord);
+			const bool palette = DX12ResourceTrackingPolicyUtils::RecordsNativePaletteCopy(DescriptorHeapsType);
+			if (palette || DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(DescriptorHeapsType)) {
+				DX12DiagProf::Scope record(palette ? "Create.CopyDescriptorsWrapper.NativePalette" :
+					"Create.CopyDescriptorsWrapper.Record");
+				DX12SubmitWakeTrace::CpuScope trace(palette ? DX12SubmitWakeTrace::CpuStage::PaletteCopy :
+					DX12SubmitWakeTrace::CpuStage::DescriptorCopyRecord);
 				DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
 					mDevice, NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
 					NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes,
@@ -839,11 +847,14 @@ class DeviceWrapper
 				mDevice->CopyDescriptorsSimple(
 					NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart, DescriptorHeapsType);
 			}
+			const bool palette = DX12ResourceTrackingPolicyUtils::RecordsNativePaletteCopy(DescriptorHeapsType);
 			if (NumDescriptors &&
 					DestDescriptorRangeStart.ptr != SrcDescriptorRangeStart.ptr &&
-					DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(DescriptorHeapsType, true)) {
-				DX12_PROF_CREATE_SCOPE(CopyDescriptorsSimpleWrapper, Record);
-				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::DescriptorCopySimpleRecord);
+					(palette || DX12ResourceTrackingPolicyUtils::NeedsDescriptorCopyTracking(DescriptorHeapsType, true))) {
+				DX12DiagProf::Scope record(palette ? "Create.CopyDescriptorsSimpleWrapper.NativePalette" :
+					"Create.CopyDescriptorsSimpleWrapper.Record");
+				DX12SubmitWakeTrace::CpuScope trace(palette ? DX12SubmitWakeTrace::CpuStage::PaletteCopySimple :
+					DX12SubmitWakeTrace::CpuStage::DescriptorCopySimpleRecord);
 				DX12ResourceTrackerHookRuntime::RecordCopiedDescriptorsSimple(
 					mDevice,
 					NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart,
