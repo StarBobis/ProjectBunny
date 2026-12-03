@@ -3,7 +3,7 @@
   "branch": "master",
   "baseline": "44378b1b3694bc28c0488f78f2d346f38a4f50d0",
   "baselineEvidence": "43/45 DX11 C/C++ files byte-identical at 7ee05173 and 44378b1b; ResourceHash.h adds const find_ptr; ResourceHash.cpp fixes two log formats. 44378b1b only changes upstream release workflow.",
-  "observedTip": "9c6b40d5a12743439182f215450001a84744bd39",
+  "observedTip": "980d5845a044ee9242dcb78345da94816e660aee",
   "commits": [
     {
       "sha": "4269c75ba3ac9d5775771a190121daa5a292d664",
@@ -5938,6 +5938,596 @@
         "src/DirectX11/DLLMainHook.cpp",
         "src/DirectX11/tests/user32_hooks_regression.cpp"
       ]
+    },
+    {
+      "sha": "a530a7057b1fdc5342e37d1e6c21dfded98b9599",
+      "status": "pending",
+      "subject": "Refactor: Replace min/max macros with std::min/std::max",
+      "upstreamPaths": [
+        "D3D_Shaders/SignatureParser.cpp",
+        "DirectX11/CommandList.cpp",
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/FrameAnalysis.cpp",
+        "DirectX11/Hunting.cpp",
+        "DirectX11/IniHandler.cpp",
+        "DirectX11/Overlay.cpp",
+        "DirectX11/Override.cpp",
+        "DirectX11/ResourceHash.cpp",
+        "DirectX11/ResourceHash.h",
+        "DirectX11/input.cpp"
+      ],
+      "adaptation": "Review each call for signedness and width. Preserve the local ResourceHash overloads and log fixes.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames a530a7057b1fdc5342e37d1e6c21dfded98b9599^ a530a7057b1fdc5342e37d1e6c21dfded98b9599"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "b29b4bfca4ce54f4da9fded9664083f3b95b5304",
+      "status": "pending",
+      "subject": "Build: Add DirectX-Headers v1.620.2 to ThirdPartyLibs",
+      "upstreamPaths": [
+        "DirectX11/DirectX11.vcxproj",
+        "ThirdPartyLibs/d3d12/CODE_OF_CONDUCT.md",
+        "ThirdPartyLibs/d3d12/LICENSE",
+        "ThirdPartyLibs/d3d12/README.md",
+        "ThirdPartyLibs/d3d12/SECURITY.md",
+        "ThirdPartyLibs/d3d12/include/composition/dcomp-preview.h",
+        "ThirdPartyLibs/d3d12/include/directx/D3D12Events.h",
+        "ThirdPartyLibs/d3d12/include/directx/D3D12MarkerApiEnums.idl",
+        "ThirdPartyLibs/d3d12/include/directx/D3D12TokenizedProgramFormat.hpp",
+        "ThirdPartyLibs/d3d12/include/directx/DXDumpFileFormat.h",
+        "ThirdPartyLibs/d3d12/include/directx/DirectML.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3d12.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3d12.idl",
+        "ThirdPartyLibs/d3d12/include/directx/d3d12compatibility.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3d12compatibility.idl",
+        "ThirdPartyLibs/d3d12/include/directx/d3d12compiler.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3d12compiler.idl",
+        "ThirdPartyLibs/d3d12/include/directx/d3d12sdklayers.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3d12sdklayers.idl",
+        "ThirdPartyLibs/d3d12/include/directx/d3d12shader.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3d12video.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3d12video.idl",
+        "ThirdPartyLibs/d3d12/include/directx/d3dcommon.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dcommon.idl",
+        "ThirdPartyLibs/d3d12/include/directx/d3dshadercacheregistration.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dshadercacheregistration.idl",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_barriers.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_check_feature_support.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_compiler_state_object.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_core.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_default.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_pipeline_state_stream.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_property_format_table.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_render_pass.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_resource_helpers.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_root_signature.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_state_object.h",
+        "ThirdPartyLibs/d3d12/include/directx/d3dx12_state_object_database.h",
+        "ThirdPartyLibs/d3d12/include/directx/dxcore.h",
+        "ThirdPartyLibs/d3d12/include/directx/dxcore_interface.h",
+        "ThirdPartyLibs/d3d12/include/directx/dxgicommon.h",
+        "ThirdPartyLibs/d3d12/include/directx/dxgicommon.idl",
+        "ThirdPartyLibs/d3d12/include/directx/dxgiformat.h",
+        "ThirdPartyLibs/d3d12/include/directx/dxgiformat.idl",
+        "ThirdPartyLibs/d3d12/include/dxguids/dxguids.h",
+        "ThirdPartyLibs/d3d12/include/wsl/stubs/basetsd.h",
+        "ThirdPartyLibs/d3d12/include/wsl/stubs/oaidl.h",
+        "ThirdPartyLibs/d3d12/include/wsl/stubs/ocidl.h",
+        "ThirdPartyLibs/d3d12/include/wsl/stubs/rpc.h",
+        "ThirdPartyLibs/d3d12/include/wsl/stubs/rpcndr.h",
+        "ThirdPartyLibs/d3d12/include/wsl/stubs/unknwn.h",
+        "ThirdPartyLibs/d3d12/include/wsl/stubs/unknwnbase.h",
+        "ThirdPartyLibs/d3d12/include/wsl/stubs/winapifamily.h",
+        "ThirdPartyLibs/d3d12/include/wsl/stubs/wrl/client.h",
+        "ThirdPartyLibs/d3d12/include/wsl/stubs/wrl/implements.h",
+        "ThirdPartyLibs/d3d12/include/wsl/winadapter.h",
+        "ThirdPartyLibs/d3d12/include/wsl/wrladapter.h",
+        "ThirdPartyLibs/d3d12/src/d3dx12_property_format_table.cpp",
+        "ThirdPartyLibs/d3d12/src/dxguids.cpp"
+      ],
+      "adaptation": "Determine which DirectX-Headers interfaces the hook port requires and keep dependency scope in the DX11 CMake target.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames b29b4bfca4ce54f4da9fded9664083f3b95b5304^ b29b4bfca4ce54f4da9fded9664083f3b95b5304"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "a4ccf5623eb858df50adb8cd34d636ca788dbc9f",
+      "status": "pending",
+      "subject": "Build: Add D3D11on12 to ThirdPartyLibs",
+      "upstreamPaths": [
+        "DirectX11/DirectX11.vcxproj",
+        "ThirdPartyLibs/d3d911on12/LICENSE.txt",
+        "ThirdPartyLibs/d3d911on12/include/d3d11on12.h",
+        "ThirdPartyLibs/d3d911on12/include/d3d9on12.h"
+      ],
+      "adaptation": "Identify the D3D11on12 header and export requirements for the compatibility path.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames a4ccf5623eb858df50adb8cd34d636ca788dbc9f^ a4ccf5623eb858df50adb8cd34d636ca788dbc9f"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "ffd6fb95acdbd53ed0e260ade7e6eba19bc1f9f6",
+      "status": "pending",
+      "subject": "Build: Add utfcpp v5.0.0 to ThirdPartyLibs",
+      "upstreamPaths": [
+        "DirectX11/DirectX11.vcxproj",
+        "ThirdPartyLibs/utfcpp/API_REFERENCE.md",
+        "ThirdPartyLibs/utfcpp/LICENSE",
+        "ThirdPartyLibs/utfcpp/README.md",
+        "ThirdPartyLibs/utfcpp/source/utf8.h",
+        "ThirdPartyLibs/utfcpp/source/utf8/checked.h",
+        "ThirdPartyLibs/utfcpp/source/utf8/core.h",
+        "ThirdPartyLibs/utfcpp/source/utf8/cpp11.h",
+        "ThirdPartyLibs/utfcpp/source/utf8/cpp17.h",
+        "ThirdPartyLibs/utfcpp/source/utf8/cpp20.h",
+        "ThirdPartyLibs/utfcpp/source/utf8/unchecked.h"
+      ],
+      "adaptation": "Check which imported ReShade sources require utfcpp before adding a target dependency.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames ffd6fb95acdbd53ed0e260ade7e6eba19bc1f9f6^ ffd6fb95acdbd53ed0e260ade7e6eba19bc1f9f6"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "31a0b93c31aad07aad4ee0414992b436934bea16",
+      "status": "pending",
+      "subject": "Build: Import ReShade D3D hooking sources to ThirdPartyLibs",
+      "upstreamPaths": [
+        "ThirdPartyLibs/ReShade/include/reshade_api.hpp",
+        "ThirdPartyLibs/ReShade/include/reshade_api_device.hpp",
+        "ThirdPartyLibs/ReShade/include/reshade_api_format.hpp",
+        "ThirdPartyLibs/ReShade/include/reshade_api_pipeline.hpp",
+        "ThirdPartyLibs/ReShade/include/reshade_api_resource.hpp",
+        "ThirdPartyLibs/ReShade/res/resource.h",
+        "ThirdPartyLibs/ReShade/source/com_ptr.hpp",
+        "ThirdPartyLibs/ReShade/source/com_utils.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_command_list.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_command_list.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_device.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_device.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_device_context.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_device_context.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_extensions.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_extensions.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_impl_command_list.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_impl_command_queue.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_impl_device.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_impl_device.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_impl_device_context.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_impl_type_convert.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_impl_type_convert.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_resource.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_resource.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11_resource_call_vtable.inl",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11on12.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11on12_device.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11on12_device.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_command_list.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_command_list.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_command_queue.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_command_queue.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_descriptor_heap.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_descriptor_heap.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_device.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_device.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_device_extensions.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_device_extensions.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_command_list.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_command_list.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_command_list_immediate.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_command_list_immediate.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_command_queue.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_command_queue.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_device.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_device.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_swapchain.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_swapchain.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_type_convert.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_impl_type_convert.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_pipeline_library.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_pipeline_library.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_pix.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_resource.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_resource.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_resource_call_vtable.inl",
+        "ThirdPartyLibs/ReShade/source/d3d12/descriptor_heap.hpp",
+        "ThirdPartyLibs/ReShade/source/dll_resources.cpp",
+        "ThirdPartyLibs/ReShade/source/dll_resources.hpp",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi.cpp",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi_adapter.cpp",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi_adapter.hpp",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi_device.cpp",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi_device.hpp",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi_factory.cpp",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi_factory.hpp",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi_swapchain.cpp",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi_swapchain.hpp",
+        "ThirdPartyLibs/ReShade/source/reshade_api_object_impl.hpp",
+        "ThirdPartyLibs/ReShade/source/runtime.cpp",
+        "ThirdPartyLibs/ReShade/source/runtime.hpp"
+      ],
+      "adaptation": "Identify the DX11, DXGI and bridge sources required by the replacement and map them to the existing local ReShade hook manager.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 31a0b93c31aad07aad4ee0414992b436934bea16^ 31a0b93c31aad07aad4ee0414992b436934bea16"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "e8c71464100433388cfb41ef25cfcafd1e2adfe4",
+      "status": "pending",
+      "subject": "Refactor: Move ReShade hook exporters from ThirdPartyLibs to project folder",
+      "upstreamPaths": [
+        "DirectX11/d3d11.cpp",
+        "DirectX11/d3d11on12.cpp",
+        "DirectX11/d3d12.cpp",
+        "DirectX11/dxgi.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d11/d3d11on12.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12.cpp",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi.cpp"
+      ],
+      "adaptation": "Plan source placement and update the DX11 CMake target when integrating the new API entry points.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames e8c71464100433388cfb41ef25cfcafd1e2adfe4^ e8c71464100433388cfb41ef25cfcafd1e2adfe4"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "0de07546918a603daa7a425bfa330dd218166749",
+      "status": "pending",
+      "subject": "ReShade Hooks: Disable Win 7 support for D3D12",
+      "upstreamPaths": [
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_command_queue.cpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_command_queue.hpp",
+        "ThirdPartyLibs/ReShade/source/d3d12/d3d12_device.cpp"
+      ],
+      "adaptation": "Review which Windows version assumptions apply to the D3D12 pass-through inside the DX11 target.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 0de07546918a603daa7a425bfa330dd218166749^ 0de07546918a603daa7a425bfa330dd218166749"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "0dd8386513e679c6fca839f1ff93a8b61cc2f1d4",
+      "status": "pending",
+      "subject": "ReShade: Adapt D3D hooking infrastructure for project integration",
+      "upstreamPaths": [
+        "ThirdPartyLibs/ReShade/source/addon_manager.hpp",
+        "ThirdPartyLibs/ReShade/source/dll_main.cpp",
+        "ThirdPartyLibs/ReShade/source/dll_main.h",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi_swapchain.cpp",
+        "ThirdPartyLibs/ReShade/source/dxgi/dxgi_swapchain.hpp",
+        "ThirdPartyLibs/ReShade/source/runtime.cpp",
+        "ThirdPartyLibs/ReShade/source/runtime.hpp"
+      ],
+      "adaptation": "Review ownership and initialization across the local and imported ReShade hook and runtime sources.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 0dd8386513e679c6fca839f1ff93a8b61cc2f1d4^ 0dd8386513e679c6fca839f1ff93a8b61cc2f1d4"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "80ad7d1f39c5aabe788b00321c43a2ec192b01b6",
+      "status": "pending",
+      "subject": "Refactor: Remove device and context hooking support",
+      "upstreamPaths": [
+        "Dependencies/d3dx.ini",
+        "DirectX11/DLLMainHook.h",
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/DirectX11.vcxproj.filters",
+        "DirectX11/HackerContext.cpp",
+        "DirectX11/HackerContext.h",
+        "DirectX11/HackerDXGI.cpp",
+        "DirectX11/HackerDevice.cpp",
+        "DirectX11/HookedContext.cpp",
+        "DirectX11/HookedContext.h",
+        "DirectX11/HookedDevice.cpp",
+        "DirectX11/HookedDevice.h",
+        "DirectX11/IniHandler.cpp",
+        "DirectX11/globals.h",
+        "util.h"
+      ],
+      "adaptation": "Test config and wrapper compatibility before removing device and context hook routes.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 80ad7d1f39c5aabe788b00321c43a2ec192b01b6^ 80ad7d1f39c5aabe788b00321c43a2ec192b01b6"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "dd47af1254df39b1db4a7443847d570ec5cc3a5d",
+      "status": "pending",
+      "subject": "Refactor: Remove legacy swap-chain upscaling support",
+      "upstreamPaths": [
+        "Dependencies/d3dx.ini",
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h",
+        "DirectX11/HackerDXGI.cpp",
+        "DirectX11/HackerDXGI.h",
+        "DirectX11/IniHandler.cpp",
+        "DirectX11/cursor.cpp",
+        "DirectX11/cursor.h",
+        "DirectX11/globals.h"
+      ],
+      "adaptation": "Review compatibility for legacy swap-chain scaling and cursor-related configuration before removing support.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames dd47af1254df39b1db4a7443847d570ec5cc3a5d^ dd47af1254df39b1db4a7443847d570ec5cc3a5d"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "2b90cb13678c048639d6990216b06b8d2a6280ec",
+      "status": "pending",
+      "subject": "Refactor: Rename HackerDXGI to HackerSwapChain",
+      "upstreamPaths": [
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/DirectX11.vcxproj.filters",
+        "DirectX11/HackerDXGI.cpp",
+        "DirectX11/HackerDXGI.h",
+        "DirectX11/HackerDevice.cpp",
+        "DirectX11/HackerSwapChain.cpp",
+        "DirectX11/HackerSwapChain.h",
+        "DirectX11/HookedDXGI.cpp"
+      ],
+      "adaptation": "Map local HackerDXGI source, headers and call sites when updating the wrapper.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 2b90cb13678c048639d6990216b06b8d2a6280ec^ 2b90cb13678c048639d6990216b06b8d2a6280ec"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "dfd962484b3409d3df2e901a3a97206386e59025",
+      "status": "pending",
+      "subject": "Refactor: Improve QueueHook API",
+      "upstreamPaths": [
+        "DirectX11/ReShadeRuntime.cpp",
+        "DirectX11/ReShadeRuntime.hpp",
+        "DirectX11/cursor.cpp"
+      ],
+      "adaptation": "Review the queue-hook activation and retry contract against the existing local ReShade integration.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames dfd962484b3409d3df2e901a3a97206386e59025^ dfd962484b3409d3df2e901a3a97206386e59025"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "334ee11ec19c69cdf2171de7bc76160049ade8ef",
+      "status": "pending",
+      "subject": "Refactor: Migrate CriticalSection hooks to MinHook",
+      "upstreamPaths": [
+        "DirectX11/lock.cpp"
+      ],
+      "adaptation": "Verify CriticalSection dispatch, failure rollback and concurrent entry before replacing the current lock hooks.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 334ee11ec19c69cdf2171de7bc76160049ade8ef^ 334ee11ec19c69cdf2171de7bc76160049ade8ef"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "57ba14f42fb21746c19d06e281ee4a301c1c124b",
+      "status": "pending",
+      "subject": "Style: Modernize HackerSwapChain declarations",
+      "upstreamPaths": [
+        "DirectX11/HackerSwapChain.cpp",
+        "DirectX11/HackerSwapChain.h"
+      ],
+      "adaptation": "Compare declaration changes with local wrapper ABI and method signatures.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 57ba14f42fb21746c19d06e281ee4a301c1c124b^ 57ba14f42fb21746c19d06e281ee4a301c1c124b"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "6b3c88e376e6fa8d3d99781b673c4985fa01a6cc",
+      "status": "pending",
+      "subject": "Feature: Upgrade HackerSwapChain to IDXGISwapChain4",
+      "upstreamPaths": [
+        "DirectX11/HackerSwapChain.cpp",
+        "DirectX11/HackerSwapChain.h"
+      ],
+      "adaptation": "Verify QueryInterface, reference lifetime and inherited forwarding for IDXGISwapChain4.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 6b3c88e376e6fa8d3d99781b673c4985fa01a6cc^ 6b3c88e376e6fa8d3d99781b673c4985fa01a6cc"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "c938099f89db61c464f7b4198f72474a9151583d",
+      "status": "pending",
+      "subject": "Refactor: Remove Nektra D3D11 hooks and DLL entry points",
+      "upstreamPaths": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/D3D11Wrapper.cpp",
+        "DirectX11/D3D11Wrapper.h",
+        "DirectX11/DLLMainHook.cpp",
+        "DirectX11/DLLMainHook.h",
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/DirectX11.vcxproj.filters",
+        "DirectX11/FrameAnalysis.cpp",
+        "DirectX11/HackerContext.cpp",
+        "DirectX11/HackerDevice.cpp",
+        "DirectX11/HackerDevice.h",
+        "DirectX11/HackerSwapChain.cpp",
+        "DirectX11/HookAddresses.c",
+        "DirectX11/HookedDXGI.cpp",
+        "DirectX11/HookedDXGI.h",
+        "DirectX11/Hunting.cpp",
+        "DirectX11/Overlay.cpp",
+        "DirectX11/Override.cpp",
+        "DirectX11/d3d11Wrapper.def",
+        "DirectX11/globals.h"
+      ],
+      "adaptation": "Review together with the replacement entry points in d690fe8c so the local proxy remains linkable and loadable.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames c938099f89db61c464f7b4198f72474a9151583d^ c938099f89db61c464f7b4198f72474a9151583d"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "d690fe8c48f619b75c3b00bfa0c525449f45cef4",
+      "status": "pending",
+      "subject": "Refactor: Migrate D3D11 hooks to MinHook, migrate hooks protection from TLS to thread_local, rework DLL entry points",
+      "upstreamPaths": [
+        "Dependencies/d3dx.ini",
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/DirectX11.vcxproj.filters",
+        "DirectX11/DllMain.cpp",
+        "DirectX11/DllMain.h",
+        "DirectX11/HackerContext.cpp",
+        "DirectX11/HackerContext.h",
+        "DirectX11/HackerDevice.cpp",
+        "DirectX11/HackerDevice.h",
+        "DirectX11/HackerSwapChain.cpp",
+        "DirectX11/HackerSwapChain.h",
+        "DirectX11/IniConfig.h",
+        "DirectX11/IniHandler.cpp",
+        "DirectX11/Overlay.cpp",
+        "DirectX11/ReShadeRuntime.cpp",
+        "DirectX11/ReShadeRuntime.hpp",
+        "DirectX11/d3d11.cpp",
+        "DirectX11/dxgi.cpp",
+        "DirectX11/exports.def",
+        "DirectX11/globals.h",
+        "DirectX11/lock.cpp",
+        "util.cpp",
+        "util.h"
+      ],
+      "adaptation": "Review entry points, recursive hook guards, logging and configuration; verify parity with local bootstrap and DLL exports.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames d690fe8c48f619b75c3b00bfa0c525449f45cef4^ d690fe8c48f619b75c3b00bfa0c525449f45cef4"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "bf188b0d2092e83bb54ac444967656e6d2a8e090",
+      "status": "pending",
+      "subject": "Refactor: Activate D3D11on12 hooks (passthrough)",
+      "upstreamPaths": [
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/DirectX11.vcxproj.filters",
+        "DirectX11/exports.def"
+      ],
+      "adaptation": "Verify D3D11On12 export resolution, argument forwarding and failure behavior through the DX11 proxy.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames bf188b0d2092e83bb54ac444967656e6d2a8e090^ bf188b0d2092e83bb54ac444967656e6d2a8e090"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "db7d56e5e681abb0c27dfc942c32ee40b0482f52",
+      "status": "pending",
+      "subject": "Refactor: Activate D3D12 hooks (passthrough)",
+      "upstreamPaths": [
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/DirectX11.vcxproj.filters",
+        "DirectX11/ReShadeRuntime.cpp",
+        "DirectX11/d3d12.cpp",
+        "DirectX11/exports.def"
+      ],
+      "adaptation": "Verify D3D12 pass-through inside the DX11 proxy without changing the separate local DX12 target.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames db7d56e5e681abb0c27dfc942c32ee40b0482f52^ db7d56e5e681abb0c27dfc942c32ee40b0482f52"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "410975e430dee91b8b5b453d23ce33c6fe94250f",
+      "status": "skipped",
+      "subject": "Style: Fix padding for Visual Studio project file",
+      "upstreamPaths": [
+        "DirectX11/DirectX11.vcxproj"
+      ],
+      "adaptation": "The sole changed file is a Visual Studio project and its diff is whitespace-only. Local CMake has no corresponding change.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 410975e430dee91b8b5b453d23ce33c6fe94250f^ 410975e430dee91b8b5b453d23ce33c6fe94250f",
+          "git -C build/upstream/XXMI-Libs-Package diff -w --exit-code 410975e430dee91b8b5b453d23ce33c6fe94250f^ 410975e430dee91b8b5b453d23ce33c6fe94250f"
+        ],
+        "result": "Whitespace-insensitive diff exited zero. No local build or runtime change applies."
+      }
+    },
+    {
+      "sha": "1a411cd9b15f41c81df01b1eda2031aea5840912",
+      "status": "pending",
+      "subject": "Build: Remove Nektra-lib from ThirdPartyLibs",
+      "upstreamPaths": [
+        "ThirdPartyLibs/Nektra-lib/NktHookLib.h",
+        "ThirdPartyLibs/Nektra-lib/NktHookLib64.lib",
+        "ThirdPartyLibs/Nektra-lib/NktHookLib64_Debug.idb",
+        "ThirdPartyLibs/Nektra-lib/NktHookLib64_Debug.lib",
+        "ThirdPartyLibs/Nektra-lib/nkthooklib64.pdb",
+        "ThirdPartyLibs/Nektra-lib/nkthooklib64_debug.pdb"
+      ],
+      "adaptation": "Remove the local Nektra dependency only after all remaining callers and link requirements have been replaced.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 1a411cd9b15f41c81df01b1eda2031aea5840912^ 1a411cd9b15f41c81df01b1eda2031aea5840912"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
+    },
+    {
+      "sha": "980d5845a044ee9242dcb78345da94816e660aee",
+      "status": "pending",
+      "subject": "Chore: Remove unused legacy DirectXGI project",
+      "upstreamPaths": [
+        "DirectXGI/DXGIWrapper.cpp",
+        "DirectXGI/DXGIWrapper.h",
+        "DirectXGI/DirectXGI.vcxproj",
+        "DirectXGI/DirectXGI.vcxproj.filters",
+        "DirectXGI/d3dxgiWrapper.def"
+      ],
+      "adaptation": "Review local DXGI proxy target, exports and release packaging before removing the upstream legacy project equivalent.",
+      "validation": {
+        "commands": [
+          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 980d5845a044ee9242dcb78345da94816e660aee^ 980d5845a044ee9242dcb78345da94816e660aee"
+        ],
+        "result": "Upstream paths checked. Adaptation and runtime validation pending."
+      }
     }
   ],
   "round2AdversarialReview": {
