@@ -38,7 +38,8 @@ run = CommandListApply
 | `draw = from_caller` | 在计算覆盖里按游戏调用的原始组数重放当前 CS |
 | `dispatchindirect = ResourceArgs, 字节偏移` | 独立 CustomShader 从命名缓冲的连续三个整数读取 X、Y、Z 组数 |
 | `drawinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次调用内独立 CS 写出的 16 字节参数。见[GPU 写入的绘制参数](./custom-shaders.md#gpu-写入的绘制参数) |
-| `drawindexedinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 从只读缓冲读取 20 字节的实例绘制参数，使用当前 `ib` |
+| `drawindexedinstancedindirect = ResourceArgs, 字节偏移` | 使用当前 `ib`。独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次调用内独立 CS 写出的 20 字节索引绘制参数 |
+| `drawindexedinstancedindirect = ResourceArgs, 字节偏移, 最大绘制数` | 游戏绘制替换用。独立 CS 写出最多指定条数的 20 字节索引绘制参数，紧接其后写入一个 `uint` 实际条数。GPU 读取条数并按原顺序执行。整段参数及条数最多占 64 KiB |
 | `handling = abort` | 结束当前按键回调、`[Constants]`、`[Present]` 或普通计算覆盖当前阶段的命令列表调用链 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |
@@ -96,11 +97,19 @@ vb1->elementoffset(texcoord, 1) = 40
 
 `run_direct_draw_batch` 使用相同的子列表格式。启动前在主 `d3dx.ini` 的 `[System]` 中设 `reserve_direct_draw_slots = 1`。兼容的固定 SRV 在原描述符堆的预留槽里写入一次，绘制时用同一份着色器和拆分后的根签名绑定。预留预算从 64 槽起步，使用量超过一半时为后续新堆翻倍，上限 4096 槽。动态索引数组、原生签名不兼容或当前堆的预留槽耗尽时回退到批量表路径。已有预留堆上的批量指令可通过 F10 切换。
 
-三个及以上的显式索引子绘制也可用 `run_direct_draw_batch` 一起录制，最多 16 条。子绘制共享当前 IB 和 VB，每条 Draw 前可以指定自己的固定贴图槽。可先用 `dx12_draw_plan` 从 F8 生成渲染阶段的着色器条件，再把这一组 Draw 写进配置。
+三个及以上的显式索引子绘制也可用 `run_direct_draw_batch` 一起录制，批次按实际子绘制数量分配。子绘制共享当前 IB 和 VB，每条 Draw 前可以指定自己的固定贴图槽。可先用 `dx12_draw_plan` 从 F8 生成渲染阶段的着色器条件，再把这一组 Draw 写进配置。
+
+预留贴图槽可跨 F10 复用。同一视图共享已写好的槽位。更换视图时，运行时使用空闲槽位，并在持有旧槽位的命令分配器重置后回收其槽位。分配器未被跟踪的录制会保守地保留旧槽位。
 
 子列表也可以包含一次 `drawindexed = from_caller` 和固定的 VS／PS Texture2D 槽赋值。该形式可用于关闭逻辑记录和物理镜像后的直接绑定测试。它沿用调用方的几何和实例参数，准备成功就以新贴图录制一次。`[DX12Gates]` 的 `mod_draw_srv_direct` 和 `mod_draw_srv_legacy` 分别控制两条路线。开启 `mod_draw_srv_direct_strict` 时，直接绑定准备失败会拒绝该 Draw，并记录 `DirectDrawCallerRejected` 或 `DirectDrawPairRejected`。这三个开关支持 F10 热重载。依赖原描述符内容的查找和原生骨骼采集需要各自的记录路径。
 
 当前绘制的原生 VB 若为 40 字节的 `POSITION(float3) / NORMAL(float3) / TANGENT(float4)`，可用 `ResourcePose = sample vb0` 取得一份 GPU 顶点采样，供同一命令列表内的自定义计算读取。采样走 IA 和无光栅化的流输出，要求当前允许独立 GPU 命令且游戏未绑定流输出。需要继续绘制模型时，等采样与自定义计算成功后再执行 `handling = skip`。
+
+`ResourceIndices = sample ib` 取得当前索引绘制的原生索引区间，供同次调用的自定义计算读取。已知资源状态且对齐允许时，资源直接引用原生区间，保留原来的 16 位或 32 位编码。流输出采样时每个索引展开为一个 32 位值。采用 `ByteAddressBuffer` 读取，并用实际字节数区分布局。索引值未叠加 `first_vertex`。
+
+`gpu_draw_gate = ResourceDecision` 使用同次调用中由自定义计算直接写出的录制作用域缓冲。缓冲至少 16 字节，前 8 字节为 GPU 判定。非零时执行显式索引替换，零时保留原绘制。替换需要设置有效的 `ib`。如果还指定了贴图换绑，则用 `run_direct_draw_batch` 准备整批。输入或替换准备失败时执行原绘制，GPU 的判定值无需回读。
+
+同一门控替换可提交 GPU 写入的索引间接参数。生成参数的着色器负责保证索引范围落在当前替换 `ib` 内。用同一管线和绑定的一组绘制可以共享一个 GPU 条数缓冲，分别绑定材质的绘制仍需在对应状态下提交。
 
 需要让一份 IB 配置兼容多种像素着色器时，可用 `draw_rt_count()` 读取当前 PSO 的颜色目标数量，用 `ps_declares_texture(3)` 判断 PS 是否在空间 0 声明了 `t3` 纹理。两项来自管线布局与着色器反射，关闭描述符逻辑记录和物理镜像时仍可使用。管线资料缺失时，颜色目标数返回 `-1`，纹理声明返回 `0`。
 
