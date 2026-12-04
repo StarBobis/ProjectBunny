@@ -646,8 +646,6 @@ bool DX12CacheBufferContentRange(
 	std::vector<DX12ChangedBufferPage> changed;
 	changed.reserve(64);
 	size_t changedPages = 0;
-	size_t changedBytes = 0;
-	UINT64 storedGpuVaBase = gpuVaBase;
 	bool committed = false;
 	for (unsigned attempt = 0; attempt != 3; ++attempt) {
 		changed.clear();
@@ -718,13 +716,9 @@ bool DX12CacheBufferContentRange(
 				(update.copyBegin == pageBegin && update.copyEnd == pageEnd);
 		}
 		changedPages = changed.size();
-		changedBytes = 0;
-		for (const DX12ChangedBufferPage &update : changed)
-			changedBytes += static_cast<size_t>(update.copyEnd - update.copyBegin);
 		if (changedPages != 0)
 			entry.generation = gBufferContentGeneration.fetch_add(
 				1, std::memory_order_release) + 1;
-		storedGpuVaBase = entry.gpuVaBase;
 		ReleaseSRWLockExclusive(&gBufferContentLock);
 		committed = true;
 		break;
