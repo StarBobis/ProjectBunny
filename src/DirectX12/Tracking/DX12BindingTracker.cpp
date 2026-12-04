@@ -37,8 +37,8 @@ static thread_local BindingTlsStateCache tlsStateCache;
 
 // Resolve CommandListBindingState pointer via thread-local cache.
 // Eliminates ShardFor() hash + HashMap::operator[] on repeated calls
-// for the same command list. Generation counter guards against pointer
-// invalidation due to unordered_map rehash on other threads.
+// for the same command list. The shard generation guards the cached state
+// pointer when an entry is erased.
 
 static CommandListBindingState* GetOrResolveBindingState(
 	ID3D12GraphicsCommandList *commandList)
@@ -3029,8 +3029,7 @@ bool DX12BindingTracker::RegisterCommandList(ID3D12GraphicsCommandList *commandL
 	AcquireSRWLockExclusive(&shard.lock);
 	const bool inserted = shard.states.try_emplace(commandList).second;
 	if (inserted) {
-		// Bump generation to invalidate any TLS-cached state pointers
-		// that may be invalidated by unordered_map rehash.
+		// Publish the insertion as a shard change to the TLS cache.
 		shard.generation++;
 	}
 	ReleaseSRWLockExclusive(&shard.lock);
@@ -3627,8 +3626,7 @@ void DX12BindingTracker::SetVertexBuffers(
 	CommandListBindingState *statePtr = GetOrResolveBindingState(commandList);
 	BindingShard &shard = DX12BindingTrackerState::Shards[tlsStateCache.shardIndex];
 	AcquireSRWLockExclusive(&shard.lock);
-	// Re-validate after lock: unordered_map may have rehashed while we were
-	// waiting on the lock (extremely rare, but generation guard handles it).
+	// Revalidate the shard generation after acquiring the exclusive lock.
 	if (tlsStateCache.shardGeneration != shard.generation) {
 		statePtr = &shard.states[commandList];
 		tlsStateCache.state = statePtr;
