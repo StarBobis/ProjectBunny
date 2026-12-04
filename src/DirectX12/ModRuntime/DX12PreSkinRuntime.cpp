@@ -695,10 +695,14 @@ void StorePreSkinSrvProbePositive(
 	UINT64 stableNegativeKey,
 	const DX12PreSkinSrvPositiveCacheValue &value)
 {
+	decltype(gPreSkinSrvPositiveCache) discarded;
+	DX12PreSkinSrvPositiveCacheValue previous;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gPreSkinSrvProbeCacheLock, "Lock.srvProbeCacheExclusive");
 	if (gPreSkinSrvPositiveCache.size() > 512)
-		gPreSkinSrvPositiveCache.clear();
-	gPreSkinSrvPositiveCache[stableNegativeKey] = value;
+		discarded.swap(gPreSkinSrvPositiveCache);
+	auto &entry = gPreSkinSrvPositiveCache[stableNegativeKey];
+	std::swap(previous, entry);
+	entry = value;
 	ReleaseSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 }
 
@@ -2365,15 +2369,17 @@ void ClearPreSkinRuntimeState()
 		BumpPreSkinActiveGeneration();
 		BumpPreSkinSectionSetGeneration();
 	}
+	decltype(gPreSkinSrvPositiveCache) discardedSrvViews;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gPreSkinSrvProbeCacheLock, "Lock.srvProbeCacheExclusive");
 	gPreSkinSrvNegativeCache.clear();
-	gPreSkinSrvPositiveCache.clear();
+	discardedSrvViews.swap(gPreSkinSrvPositiveCache);
 	ReleaseSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 	AcquireSRWLockExclusive(&gPreSkinDescriptorPatchAbortLock);
 	gPreSkinDescriptorPatchAbortCache.clear();
 	ReleaseSRWLockExclusive(&gPreSkinDescriptorPatchAbortLock);
 	gPreSkinSrvCacheGeneration.fetch_add(1, std::memory_order_relaxed);
 	ReleaseSRWLockExclusive(&gPreSkinLock);
+	discardedSrvViews.clear();
 	ReleaseMovedPreSkinResources(&releasePreSkinResources);
 
 	DX12PreSkinReleaseBatch releaseBatch;
@@ -4629,7 +4635,8 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	std::vector<ID3D12Resource *> &temporaryResources = tlsTemporaryResources;
 	temporaryResources.clear();
 	std::bitset<D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> patchedSlots;
-	DX12LoadedResourceSnapshotReadScope resourceReads;
+	std::vector<DX12LoadedSrvView> srvViews;
+	srvViews.reserve(srvReplacements.size());
 	for (const DX12CurrentComputeUavBinding &srv : srvs)
 	{
 		if (srv.registerSpace != 0 || srv.rootDescriptor ||
@@ -4647,8 +4654,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		const UINT64 stableNegativeKey =
 			MakePreSkinSrvStableProbeCacheKey(srv, config, srvByteWidth);
 		bool probeKnownBad = false;
-		DX12LoadedResource *resource = nullptr;
-		UINT elementStride = 0;
+		DX12PreSkinSrvPositiveCacheValue probe;
 		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gPreSkinSrvProbeCacheLock, "Lock.srvProbeCacheExclusive");
 		if (gPreSkinSrvNegativeCache.find(stableNegativeKey) !=
 		    gPreSkinSrvNegativeCache.end())
@@ -4658,11 +4664,9 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		else
 		{
 			const auto positiveIt = gPreSkinSrvPositiveCache.find(stableNegativeKey);
-			if (positiveIt != gPreSkinSrvPositiveCache.end())
-			{
-				resource = positiveIt->second.resource;
-				elementStride = positiveIt->second.elementStride;
-			}
+			if (positiveIt != gPreSkinSrvPositiveCache.end() &&
+				positiveIt->second.reloadGeneration == reloadGeneration)
+				probe = positiveIt->second;
 		}
 		ReleaseSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 		if (probeKnownBad)
@@ -4679,38 +4683,28 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			StorePreSkinSrvProbeNegative(stableNegativeKey);
 			continue;
 		}
-		if (!resource)
-		{
-			const auto loaded = EnsureLoadedResourceForPreSkin(device, replacementBinding->resource);
-			resource = loaded.Get();
-			elementStride =
-				srv.descriptor.structureByteStride ? srv.descriptor.structureByteStride : (resource ? resource->stride : 0);
-			if (!resource || !EnsureResourceSrvLocked(device, resource, elementStride, srvByteWidth) ||
-				!resource->srvCpu.ptr)
-			{
+		if (!probe.view.heap) {
+			const auto resource = EnsureLoadedResourceForPreSkin(device, replacementBinding->resource);
+			if (reloadGeneration != DX12ModGetReloadGenerationFast())
+				continue;
+			const UINT elementStride = srv.descriptor.structureByteStride ?
+				srv.descriptor.structureByteStride : (resource ? resource->stride : 0);
+			if (!resource || !elementStride ||
+				!EnsureResourceSrvLocked(device, resource.Get(), elementStride, srvByteWidth,
+					DXGI_FORMAT_UNKNOWN, &probe.view) || !probe.view.cpu.ptr) {
 				StorePreSkinSrvProbeNegative(stableNegativeKey);
 				continue;
 			}
-			const DX12PreSkinSrvPositiveCacheValue cacheValue =
-				{resource, elementStride, srvByteWidth};
-			StorePreSkinSrvProbePositive(stableNegativeKey, cacheValue);
-		}
-		if (!resource || !resource->srvCpu.ptr)
-		{
-			StorePreSkinSrvProbeNegative(stableNegativeKey);
-			continue;
-		}
-		if (!elementStride)
-		{
-			StorePreSkinSrvProbeNegative(stableNegativeKey);
-			continue;
+			probe.reloadGeneration = reloadGeneration;
+			StorePreSkinSrvProbePositive(stableNegativeKey, probe);
 		}
 		D3D12_CPU_DESCRIPTOR_HANDLE dst = tempCpuBase;
 		dst.ptr += static_cast<SIZE_T>(table->tempOffset + srv.descriptorOffset) * tempIncrement;
 		tableCopyDestStarts.push_back(dst);
 		tableCopyDestSizes.push_back(1);
-		tableCopySrcStarts.push_back(resource->srvCpu);
+		tableCopySrcStarts.push_back(probe.view.cpu);
 		tableCopySrcSizes.push_back(1);
+		srvViews.push_back(std::move(probe.view));
 		patchedSlots.set(srv.shaderRegister);
 	}
 
@@ -4875,6 +4869,8 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	state.restoreCbvSrvUavHeap = restoreCbvSrvUavHeap;
 	state.restoreSamplerHeap = restoreSamplerHeap;
 	state.temporaryResources = temporaryResources;
+	for (auto &view : srvViews)
+		state.temporaryResources.push_back(view.resource.Detach());
 	for (const DX12PreSkinTableCopy &table : tables)
 	{
 		D3D12_GPU_DESCRIPTOR_HANDLE gpu = tempGpuBase;

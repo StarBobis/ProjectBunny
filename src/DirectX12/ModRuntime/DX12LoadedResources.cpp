@@ -5,6 +5,9 @@
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
 #include "IaBufferElementCount.h"
 
+#include <array>
+#include <mutex>
+
 
 // Exported upload-channel state for the ExecuteCommandLists wrapper: the game
 // queue waits on the upload fence (GPU-side) before its next submit instead
@@ -433,10 +436,21 @@ bool EnsureResourceUavLocked(
 
 bool EnsureResourceSrvLocked(
 	ID3D12Device *device, DX12LoadedResource *resource, UINT elementStride,
-	UINT64 minByteWidth, DXGI_FORMAT format)
+	UINT64 minByteWidth, DXGI_FORMAT format, DX12LoadedSrvView *view)
 {
 	if (!device || !resource || !resource->resource)
 		return false;
+	static std::array<std::mutex, 64> viewLocks;
+	const auto shard = (reinterpret_cast<UINT_PTR>(resource) >> 4) % viewLocks.size();
+	const std::lock_guard lock(viewLocks[shard]);
+	const auto captureView = [&]() {
+		if (view) {
+			view->cpu = resource->srvCpu;
+			view->heap = resource->srvHeap;
+			view->resource = resource->srvResource ? resource->srvResource : resource->resource;
+		}
+		return true;
+	};
 	if (format != DXGI_FORMAT_UNKNOWN)
 		elementStride = DX12PsoInputLayoutUtils::FormatSize(format);
 	else if (!elementStride)
@@ -447,7 +461,7 @@ bool EnsureResourceSrvLocked(
 	if (resource->srvHeap && resource->srvCpu.ptr &&
 	    resource->srvStride == elementStride && resource->srvByteWidth >= srvByteWidth &&
 		resource->srvFormat == format)
-		return true;
+		return captureView();
 	if (format != DXGI_FORMAT_UNKNOWN &&
 		(!SupportsModBufferView(device, format, false) || resource->byteWidth < elementStride))
 		return false;
@@ -544,7 +558,7 @@ bool EnsureResourceSrvLocked(
 	resource->srvStride = elementStride;
 	resource->srvFormat = format;
 	resource->srvByteWidth = srvByteWidth;
-	return true;
+	return captureView();
 }
 
 

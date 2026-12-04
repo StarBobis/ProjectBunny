@@ -687,14 +687,17 @@ public:
 class DX12LoadedResource;
 
 
-class DX12PreSkinSrvPositiveCacheValue
-
+struct DX12LoadedSrvView
 {
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu = {};
+};
 
-public:
-	DX12LoadedResource *resource = nullptr;
-	UINT elementStride = 0;
-	UINT64 srvByteWidth = 0;
+struct DX12PreSkinSrvPositiveCacheValue
+{
+	DX12LoadedSrvView view;
+	UINT64 reloadGeneration = 0;
 };
 
 
@@ -2407,7 +2410,8 @@ bool EnsureResourceUavLocked(
 
 bool EnsureResourceSrvLocked(
 	ID3D12Device *device, DX12LoadedResource *resource, UINT elementStride,
-	UINT64 minByteWidth = 0, DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN);
+	UINT64 minByteWidth = 0, DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN,
+	DX12LoadedSrvView *view = nullptr);
 
 
 

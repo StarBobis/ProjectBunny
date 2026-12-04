@@ -2349,9 +2349,10 @@ bool DX12ModRuntimeLoad(
 	ReleaseLoadedResourcesLocked();
 	gShaderOverridePsoMatchCache.clear();
 	gPresentCommandListExecutedPresent = -1;
+	decltype(gPreSkinSrvPositiveCache) discardedSrvViews;
 	AcquireSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 	gPreSkinSrvNegativeCache.clear();
-	gPreSkinSrvPositiveCache.clear();
+	discardedSrvViews.swap(gPreSkinSrvPositiveCache);
 	ReleaseSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 	AcquireSRWLockExclusive(&gPreSkinDescriptorPatchAbortLock);
 	gPreSkinDescriptorPatchAbortCache.clear();
@@ -2424,6 +2425,7 @@ bool DX12ModRuntimeLoad(
 	}
 	ReleaseSRWLockExclusive(&gModLock);
 	computeBindings.unlock();
+	discardedSrvViews.clear();
 	bool mcpEnabled = false;
 	iniLoad.document.GetBool(L"System", L"mcp_enabled", &mcpEnabled);
 	DX12Mcp::Configure(mcpEnabled);
