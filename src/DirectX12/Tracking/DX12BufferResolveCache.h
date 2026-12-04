@@ -51,9 +51,9 @@ extern std::deque<DescriptorHeapRecord> gDescriptorHeaps;
 extern std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
 extern std::unordered_map<ID3D12DescriptorHeap*, size_t> gDescriptorHeapByPtr;
 extern std::map<SIZE_T, size_t> gDescriptorHeapByCpuStart;
+// CPU ledger for descriptors without a tracked heap slot. FindLatestDescriptor
+// looks in the heap first and falls back to this map.
 extern std::unordered_map<SIZE_T, DescriptorRecord> gDescriptorByCpuHandle;
-// Heap slots are the single source of truth; the old CPU-handle map was removed.
-// Use DX12DescriptorHeapShadowUtils::FindLatestDescriptor instead.
 extern std::vector<PsoRootRecord> gPsoRoots;
 extern std::unordered_map<UINT64, size_t> gPsoRootByIndex;
 extern std::vector<ResourceRecord> gResources;
