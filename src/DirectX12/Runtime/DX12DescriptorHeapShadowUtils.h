@@ -811,10 +811,8 @@ public:
 			return false;
 		}
 
-		// Chunked lock-free read (normal Mod mode): writers publish the same
-		// per-slot seqlock identity, so the read needs no shard lock. Gated on
-		// A capture can materialize this heap. Ordinary Hunting reads the
-		// same current slot store as Mod mode.
+		// Read the per-slot identity around the chunked descriptor copy.
+		// The capture policy below selects the locked path during materialization.
 		if (heap.stateLocks &&
 				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess() &&
 				heap.chunkedSlots.ChunkExists(resolved.slot)) {
