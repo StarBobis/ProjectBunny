@@ -500,10 +500,14 @@ void DX12ModMaybeRunDeferredInitialLoad()
 		DX12ModRefreshRuntimeStateAfterReload();
 
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	if (ok)
+	if (ok) {
 		gPendingInitialConfigPath.clear();
-	else
+	} else {
 		gPendingInitialConfigPath = configPath;
+		// Reuse the startup delay for a failed load so Present cannot retry it every frame.
+		gDeferredInitialModLoadStartTick = GetTickCount();
+	}
+	InterlockedExchange(&gDeferredInitialModLoadState, ok ? 0 : 1);
 	ReleaseSRWLockExclusive(&gModLock);
 
 	DX12_LOG("DX12ModRuntimeDeferredLoad",
@@ -511,7 +515,6 @@ void DX12ModMaybeRunDeferredInitialLoad()
 		ok ? "ok" : "failed",
 		DX12RuntimeState::GetPresentCount(),
 		GetTickCount() - startTick);
-	InterlockedExchange(&gDeferredInitialModLoadState, ok ? 0 : 1);
 }
 
 
