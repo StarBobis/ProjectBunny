@@ -1213,8 +1213,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_CBV,
-					BufferLocation, false,
-					"ID3D12GraphicsCommandList::SetComputeRootConstantBufferView");
+					BufferLocation, false);
 			}
 			if (mOrigSetComputeRootConstantBufferView)
 				mOrigSetComputeRootConstantBufferView(
@@ -1233,8 +1232,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_CBV,
-					BufferLocation, true,
-					"ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView");
+					BufferLocation, true);
 			}
 			if (mOrigSetGraphicsRootConstantBufferView)
 				mOrigSetGraphicsRootConstantBufferView(
@@ -1252,8 +1250,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_SRV,
-					BufferLocation, false,
-					"ID3D12GraphicsCommandList::SetComputeRootShaderResourceView");
+					BufferLocation, false);
 			}
 			if (mOrigSetComputeRootShaderResourceView)
 				mOrigSetComputeRootShaderResourceView(
@@ -1271,8 +1268,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_SRV,
-					BufferLocation, true,
-					"ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView");
+					BufferLocation, true);
 			}
 			if (mOrigSetGraphicsRootShaderResourceView)
 				mOrigSetGraphicsRootShaderResourceView(
@@ -1290,8 +1286,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_UAV,
-					BufferLocation, false,
-					"ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView");
+					BufferLocation, false);
 			}
 			if (mOrigSetComputeRootUnorderedAccessView)
 				mOrigSetComputeRootUnorderedAccessView(
@@ -1309,8 +1304,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_UAV,
-					BufferLocation, true,
-					"ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView");
+					BufferLocation, true);
 			}
 			if (mOrigSetGraphicsRootUnorderedAccessView)
 				mOrigSetGraphicsRootUnorderedAccessView(

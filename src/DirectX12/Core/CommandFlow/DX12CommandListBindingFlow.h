@@ -65,25 +65,6 @@ public:
 
 	static void CaptureDescriptorHeaps(
 		ID3D12GraphicsCommandList *commandList,
-		UINT count,
-		ID3D12DescriptorHeap *const *heaps)
-	{
-		RestoreDeferredReplacementsBeforeBindingMutation(commandList);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		if (!DX12HotPathState::NeedsAnyResidentDescriptorState(flags) &&
-			DX12HotPathState::skipBindings.load(std::memory_order_relaxed)) {
-			DX12_PROF_COUNT("FastForward");
-			DX12_PROF_COUNT("Rm.DescriptorRecordFastSkips");
-			return;
-		}
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		DX12CommandListComputeBindingFlow::CaptureDescriptorHeaps(
-			commandList, runtimeState, count, heaps, true);
-	}
-
-	static void CaptureDescriptorHeaps(
-		ID3D12GraphicsCommandList *commandList,
 		DX12SimulateContext *runtimeState,
 		UINT count,
 		ID3D12DescriptorHeap *const *heaps,
@@ -169,29 +150,6 @@ public:
 
 	static bool CaptureRootSignature(
 		ID3D12GraphicsCommandList *commandList,
-		ID3D12RootSignature *rootSignature,
-		bool graphics)
-	{
-		RestoreDeferredReplacementsBeforeBindingMutation(commandList);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		const bool needsResidentBinding = graphics ?
-			DX12HotPathState::NeedsGraphicsResidentDescriptorState(flags) :
-			DX12HotPathState::NeedsComputeResidentDescriptorState(flags);
-		const bool skipTrackedCapture = graphics ?
-			!DX12HotPathState::NeedsGraphicsTrackedBindingCapture(flags) :
-			DX12HotPathState::skipBindings.load(std::memory_order_relaxed);
-		if (!needsResidentBinding && skipTrackedCapture) {
-			DX12_PROF_COUNT("FastForward");
-			return true;
-		}
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		return DX12CommandListComputeBindingFlow::CaptureRootSignature(
-			commandList, runtimeState, rootSignature, graphics, true);
-	}
-
-	static bool CaptureRootSignature(
-		ID3D12GraphicsCommandList *commandList,
 		DX12SimulateContext *runtimeState,
 		ID3D12RootSignature *rootSignature,
 		bool graphics,
@@ -244,30 +202,6 @@ public:
 
 	static bool CaptureRootDescriptorTable(
 		ID3D12GraphicsCommandList *commandList,
-		UINT rootParameterIndex,
-		D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor,
-		bool graphics)
-	{
-		RestoreDeferredReplacementsBeforeBindingMutation(commandList);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		const bool needsResidentTable = graphics ?
-			DX12HotPathState::NeedsGraphicsResidentDescriptorState(flags) :
-			DX12HotPathState::NeedsComputeResidentDescriptorState(flags);
-		const bool skipTrackedCapture = graphics ?
-			!DX12HotPathState::NeedsGraphicsTrackedBindingCapture(flags) :
-			DX12HotPathState::skipBindings.load(std::memory_order_relaxed);
-		if (!needsResidentTable && skipTrackedCapture) {
-			DX12_PROF_COUNT("FastForward");
-			return true;
-		}
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		return DX12CommandListComputeBindingFlow::CaptureRootDescriptorTable(
-			commandList, runtimeState, rootParameterIndex, baseDescriptor, graphics, true);
-	}
-
-	static bool CaptureRootDescriptorTable(
-		ID3D12GraphicsCommandList *commandList,
 		DX12SimulateContext *runtimeState,
 		UINT rootParameterIndex,
 		D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor,
@@ -309,32 +243,6 @@ public:
 				commandList, runtimeState, rootParameterIndex, baseDescriptor);
 		}
 		return true;
-	}
-
-	static void CaptureRoot32BitConstant(
-		ID3D12GraphicsCommandList *commandList,
-		UINT rootParameterIndex,
-		UINT srcData,
-		UINT destOffset,
-		bool graphics)
-	{
-		RestoreDeferredReplacementsBeforeBindingMutation(commandList);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		const bool needsResidentBinding = graphics ?
-			DX12HotPathState::NeedsGraphicsResidentRootValueState(flags) :
-			DX12HotPathState::NeedsComputeResidentDescriptorState(flags);
-		const bool skipBindingCapture = graphics ?
-			!DX12HotPathState::NeedsGraphicsTrackedBindingCapture(flags) :
-			DX12HotPathState::skipBindings.load(std::memory_order_relaxed);
-		if (!needsResidentBinding && skipBindingCapture) {
-			DX12_PROF_COUNT("FastForward");
-			return;
-		}
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		DX12CommandListComputeBindingFlow::CaptureRoot32BitConstant(
-			commandList, runtimeState, rootParameterIndex, srcData, destOffset,
-			graphics, true);
 	}
 
 	static void CaptureRoot32BitConstant(
@@ -384,33 +292,6 @@ public:
 		else
 			DX12CommandListStateCapture::ComputeRoot32BitConstant(
 				commandList, runtimeState, rootParameterIndex, srcData, destOffset);
-	}
-
-	static void CaptureRoot32BitConstants(
-		ID3D12GraphicsCommandList *commandList,
-		UINT rootParameterIndex,
-		UINT num32BitValuesToSet,
-		const void *srcData,
-		UINT destOffset,
-		bool graphics)
-	{
-		RestoreDeferredReplacementsBeforeBindingMutation(commandList);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		const bool needsResidentBinding = graphics ?
-			DX12HotPathState::NeedsGraphicsResidentRootValueState(flags) :
-			DX12HotPathState::NeedsComputeResidentDescriptorState(flags);
-		const bool skipBindingCapture = graphics ?
-			!DX12HotPathState::NeedsGraphicsTrackedBindingCapture(flags) :
-			DX12HotPathState::skipBindings.load(std::memory_order_relaxed);
-		if (!needsResidentBinding && skipBindingCapture) {
-			DX12_PROF_COUNT("FastForward");
-			return;
-		}
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		DX12CommandListComputeBindingFlow::CaptureRoot32BitConstants(
-			commandList, runtimeState, rootParameterIndex,
-			num32BitValuesToSet, srcData, destOffset, graphics, true);
 	}
 
 	static void CaptureRoot32BitConstants(
@@ -469,39 +350,11 @@ public:
 
 	static void CaptureRootDescriptor(
 		ID3D12GraphicsCommandList *commandList,
-		UINT rootParameterIndex,
-		D3D12_ROOT_PARAMETER_TYPE type,
-		D3D12_GPU_VIRTUAL_ADDRESS address,
-		bool graphics,
-		const char *api)
-	{
-		RestoreDeferredReplacementsBeforeBindingMutation(commandList);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		const bool needsResidentBinding = graphics ?
-			DX12HotPathState::NeedsGraphicsResidentRootDescriptorState(flags) :
-			DX12HotPathState::NeedsComputeResidentDescriptorState(flags);
-		const bool skipBindingCapture = graphics ?
-			!DX12HotPathState::NeedsGraphicsTrackedBindingCapture(flags) :
-			DX12HotPathState::skipBindings.load(std::memory_order_relaxed);
-		if (!needsResidentBinding && skipBindingCapture) {
-			DX12_PROF_COUNT("FastForward");
-			return;
-		}
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
-			commandList, runtimeState, rootParameterIndex, type, address,
-			graphics, api, true);
-	}
-
-	static void CaptureRootDescriptor(
-		ID3D12GraphicsCommandList *commandList,
 		DX12SimulateContext *runtimeState,
 		UINT rootParameterIndex,
 		D3D12_ROOT_PARAMETER_TYPE type,
 		D3D12_GPU_VIRTUAL_ADDRESS address,
 		bool graphics,
-		const char *api,
 		bool deferredRestoreDone = false)
 	{
 		if (!deferredRestoreDone)
