@@ -2556,10 +2556,6 @@ bool MatchComputeInputSrvsTextureOverrideLocked(
 	const Bunny::TextureOverrideConfig &config);
 
 
-bool BuildPreSkinSrvReplacementBindingsTextureOverrideLocked(
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const Bunny::TextureOverrideConfig &config,
-	std::vector<DX12PreSkinSrvReplacementBinding> *replacements);
 
 
 bool FindMatchCsTextureOverrideLocked(

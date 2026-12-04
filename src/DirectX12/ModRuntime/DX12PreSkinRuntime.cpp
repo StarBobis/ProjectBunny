@@ -3552,32 +3552,6 @@ bool BuildPreSkinSrvReplacementsFromConfigLocked(
 }
 
 
-bool BuildPreSkinSrvReplacementBindingsTextureOverrideLocked(
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const Bunny::TextureOverrideConfig &config,
-	std::vector<DX12PreSkinSrvReplacementBinding> *replacements)
-{
-	if (!replacements)
-		return false;
-	replacements->clear();
-	if (config.preSkinMatchCsSrvHashes.empty() ||
-		config.preSkinCsSrvResources.empty())
-		return false;
-
-	for (const auto &expected : config.preSkinMatchCsSrvHashes)
-	{
-		const DX12CurrentComputeUavBinding *binding = nullptr;
-		DX12PreSkinSrvHashResult actual = {};
-		if (!FindComputeSrvByRegister(srvs, expected.first, &binding, &actual))
-			return false;
-		const bool matched = actual.descriptorHash == expected.second;
-				if (!matched)
-			return false;
-	}
-
-	return BuildPreSkinSrvReplacementsFromConfigLocked(config, replacements);
-}
-
 
 bool FindMatchCsTextureOverrideLocked(
 	uint64_t csHash,
