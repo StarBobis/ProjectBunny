@@ -584,6 +584,9 @@ bool AdjustBufferResourceDescCommon(D3D12_RESOURCE_DESC *desc, const char *sourc
 	if (!found)
 		return false;
 
+	DX12_LOG("DX12VertexLimitRaise", "event=buffer_desc_expanded,source=%s,oldBytes=%llu,newBytes=%llu",
+		source ? source : "", static_cast<unsigned long long>(desc->Width),
+		static_cast<unsigned long long>(match.overrideByteWidth));
 	desc->Width = match.overrideByteWidth;
 	return true;
 }
