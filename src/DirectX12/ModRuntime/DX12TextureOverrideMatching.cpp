@@ -79,28 +79,6 @@ void AppendDescriptorTriggeredPrefilterSectionIds(
 }
 
 
-bool HasPotentialDescriptorTriggeredPrefilterCandidates(
-	const DX12CommandExecutionRuntimeSnapshot &snapshot,
-	uint32_t vertexCount,
-	uint32_t indexCount)
-{
-	if (!snapshot.textureOverridesWithoutDrawContext.empty() ||
-	    !snapshot.textureOverridesGenericDrawContext.empty())
-		return true;
-	if (indexCount) {
-		auto indexed = snapshot.textureOverridesByIndexCount.find(indexCount);
-		if (indexed != snapshot.textureOverridesByIndexCount.end() && !indexed->second.empty())
-			return true;
-	}
-	if (vertexCount) {
-		auto vertex = snapshot.textureOverridesByVertexCount.find(vertexCount);
-		if (vertex != snapshot.textureOverridesByVertexCount.end() && !vertex->second.empty())
-			return true;
-	}
-	return false;
-}
-
-
 void CollectDescriptorTriggeredPrefilterSectionIds(
 	const DX12CommandExecutionRuntimeSnapshot &snapshot,
 	uint32_t vertexCount,
@@ -1485,7 +1463,7 @@ bool FindDescriptorTextureOverrides(
 			target, vertexCount, indexCount, 0, 0, 0, 0);
 		return false;
 	}
-	if (!HasPotentialDescriptorTriggeredPrefilterCandidates(
+	if (!HasPotentialResolvedDescriptorPrefilterCandidates(
 			*snapshot,
 			vertexCount,
 			indexCount)) {
