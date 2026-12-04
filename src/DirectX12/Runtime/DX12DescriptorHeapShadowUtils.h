@@ -751,20 +751,21 @@ public:
 				D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES, true, &resolved)) {
 			return false;
 		}
-		if (!heap.IsMaterialized())
-			heap.chunkedSlots.EnsureChunkForSlot(resolved.slot);
+		DescriptorHeapRecord &lockedHeap = *resolved.heap;
+		if (!lockedHeap.IsMaterialized())
+			lockedHeap.chunkedSlots.EnsureChunkForSlot(resolved.slot);
 
 		const bool changed =
 			DX12DescriptorSlotArrayUtils::StoreCurrentRecordIfChanged(
-				&heap, resolved.slot, record, cpuHandle) ==
+				&lockedHeap, resolved.slot, record, cpuHandle) ==
 				DX12DescriptorSlotArrayUtils::StoreCurrentSlotResult::Stored;
 		if (changed)
-			DX12DescriptorHeapStateUtils::BumpVersion(&heap, resolved.slot);
-		else if (heap.IsMaterialized())
+			DX12DescriptorHeapStateUtils::BumpVersion(&lockedHeap, resolved.slot);
+		else if (lockedHeap.IsMaterialized())
 			// Raced a materialization after a lock-free chunk write: the dense
 			// adapter already holds the record from the lock-free pass, but the
 			// identity must be republished so readers see the new value.
-			DX12DescriptorHeapStateUtils::BumpVersion(&heap, resolved.slot);
+			DX12DescriptorHeapStateUtils::BumpVersion(&lockedHeap, resolved.slot);
 
 		UnlockHeapSlot(resolved, true);
 		ReleaseDescriptorRecordResources(&record);
