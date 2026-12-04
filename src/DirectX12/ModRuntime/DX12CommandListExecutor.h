@@ -361,7 +361,6 @@ public:
 		std::vector<DX12PendingResourceViewRequest> *pendingResourceViews = nullptr)
 		: mDevice(device),
 		  mCommandList(commandList),
-		  mIaState(iaState),
 		  mReplacement(replacement),
 		  mPendingResourceViews(pendingResourceViews),
 		  mScratch(AcquireScratch(&mScratchPooled, &mFallbackScratch)),
@@ -2791,7 +2790,6 @@ public:
 
 	ID3D12Device *mDevice = nullptr;
 	ID3D12GraphicsCommandList *mCommandList = nullptr;
-	const DX12IaHashState &mIaState;
 	// Replacement IA views start at the base of the selected Mod allocation.
 	// Save its width at assignment; a later compute command may replace it.
 	std::vector<std::pair<std::optional<unsigned>, DX12AssignedIaAllocation>> mAssignedIa;
