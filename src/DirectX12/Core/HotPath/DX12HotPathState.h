@@ -41,7 +41,7 @@ public:
 	inline static std::atomic<LONG> stateMask{ -1 };
 	inline static std::atomic<UINT64> loggedHookWorkFlags{ UINT64_MAX };
 
-	// A single flags word replaces nine independent hot-path checks.
+	// Hook entry points read their work flags from this shared word.
 	// Update publishes it from Present-time frame actions and state transitions.
 	inline static std::atomic<UINT64> HookWorkFlags{ 0 };
 
