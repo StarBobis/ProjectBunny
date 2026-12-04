@@ -278,15 +278,13 @@ static void BuildDx12PreSkinTextureOverrideIndex(
 	const Bunny::TextureOverrideMap &textureOverrides,
 	const std::unordered_map<std::wstring, uint32_t> &sectionIds, const DX12CommandExecutionRuntimeSnapshot &snapshot,
 	std::vector<DX12PreSkinTextureOverrideCandidate> *preSkinTextureOverrides,
-	std::unordered_map<uint32_t, std::vector<size_t>> *uavHashTextureOverrideIndex,
 	std::unordered_map<uint64_t, std::vector<size_t>> *matchCsTextureOverrideIndex)
 {
-	if (!preSkinTextureOverrides || !uavHashTextureOverrideIndex ||
+	if (!preSkinTextureOverrides ||
 	    !matchCsTextureOverrideIndex)
 		return;
 
 	preSkinTextureOverrides->clear();
-	uavHashTextureOverrideIndex->clear();
 	matchCsTextureOverrideIndex->clear();
 	size_t candidateCount = 0;
 	for (const auto &bucket : textureOverrides) {
@@ -1829,7 +1827,6 @@ bool DX12ModRuntimeLoad(
 	std::unordered_map<UINT64, std::vector<size_t>> iaVertexTextureOverridePrefilterByVertexCount;
 	std::unordered_map<UINT64, std::vector<size_t>> iaMergedVertexTextureOverridePrefilterByVertexCount;
 	std::vector<DX12PreSkinTextureOverrideCandidate> preSkinTextureOverrides;
-	std::unordered_map<uint32_t, std::vector<size_t>> preSkinUavHashTextureOverrideIndex;
 	std::unordered_map<uint64_t, std::vector<size_t>> preSkinMatchCsTextureOverrideIndex;
 	std::unordered_map<std::wstring, std::vector<std::wstring>> explicitMatchCsResourceSections;
 	std::vector<std::wstring> vlrResourceCandidates;
@@ -2237,7 +2234,6 @@ bool DX12ModRuntimeLoad(
 	BuildDx12PreSkinTextureOverrideIndex(
 		textureOverrides, textureOverrideSectionIds, *commandExecutionRuntimeSnapshot,
 		&preSkinTextureOverrides,
-		&preSkinUavHashTextureOverrideIndex,
 		&preSkinMatchCsTextureOverrideIndex);
 	BuildDx12ExplicitMatchCsResourceIndex(
 		textureOverrides, &explicitMatchCsResourceSections);
