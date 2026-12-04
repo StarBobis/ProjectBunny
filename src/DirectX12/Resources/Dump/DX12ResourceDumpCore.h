@@ -9,13 +9,6 @@
 class DX12ResourceDumpSafetyUtils
 {
 public:
-	static bool IsTextureResourceDimension(D3D12_RESOURCE_DIMENSION dimension)
-	{
-		return dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
-			dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-			dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-	}
-
 	static UINT64 MaxSingleReadbackBytes()
 	{
 		return UINT64_MAX;

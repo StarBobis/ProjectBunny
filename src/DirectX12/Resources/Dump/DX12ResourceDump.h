@@ -311,7 +311,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		else if (!strcmp(bindingKind, DescriptorKind::UAV.data()))
 			candidateUav++;
 		if (binding.descriptor.hasResourceDesc &&
-			DX12ResourceDumpPolicy::IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
+			IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
 			candidateTextures++;
 		if (!binding.hasDescriptor && !binding.rootDescriptor) {
 			DumpTask skipped;
@@ -514,7 +514,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		else if (binding.descriptor.kind == DescriptorKind::DSV)
 			candidateDsv++;
 		if (binding.descriptor.hasResourceDesc &&
-			DX12ResourceDumpPolicy::IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
+			IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
 			candidateTextures++;
 
 		char key[160];

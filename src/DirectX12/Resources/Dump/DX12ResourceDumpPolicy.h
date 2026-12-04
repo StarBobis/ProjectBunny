@@ -8,13 +8,6 @@
 class DX12ResourceDumpPolicy
 {
 public:
-	static bool IsTextureResourceDimension(D3D12_RESOURCE_DIMENSION dimension)
-	{
-		return dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
-			dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-			dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-	}
-
 	static bool ShouldDumpBinding(const DX12FrameResourceBinding &binding)
 	{
 		if (binding.bindSpace == "hunting_metadata" ||

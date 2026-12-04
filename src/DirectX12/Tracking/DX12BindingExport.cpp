@@ -1026,14 +1026,6 @@ bool DX12BindingResourceExport::IsCompatibleRangeForSpace(const DX12RootDescript
 	return samplerSpace == (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER);
 }
 
-bool DX12BindingResourceExport::IsTextureResourceDimension(D3D12_RESOURCE_DIMENSION dimension)
-{
-	return dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
-		dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-		dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-}
-
-
 void DX12BindingResourceExport::CollectFrameResourceBinding(
 	std::vector<DX12FrameResourceBinding> *bindings,
 	const BindingEvent &event, const char *bindSpace,
@@ -1389,7 +1381,7 @@ void DX12BindingResourceExport::GetCurrentFrameResourceBindings(std::vector<DX12
 		else if (!strcmp(expectedKind, "Sampler"))
 			samplerBindings++;
 		if (binding.descriptor.hasResourceDesc &&
-			DX12BindingResourceExport::IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
+			IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
 			textureBindings++;
 	}
 	DX12FrameAnalysis::LogJsonFunc("BindingResourcesCollected",

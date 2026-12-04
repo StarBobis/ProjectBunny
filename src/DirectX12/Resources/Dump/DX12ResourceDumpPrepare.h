@@ -195,7 +195,7 @@ static bool FillDescriptorDumpTask(
 		task->sourceState = D3D12_RESOURCE_STATE_COMMON;
 	}
 
-	if (DX12ResourceDumpPolicy::IsTextureResourceDimension(task->desc.Dimension)) {
+	if (IsTextureResourceDimension(task->desc.Dimension)) {
 		if (task->desc.SampleDesc.Count > 1) {
 			task->skipNote = "multisampled_texture_not_supported";
 			return false;

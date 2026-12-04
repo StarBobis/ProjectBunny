@@ -248,7 +248,7 @@ static void BuildBindingDedupeKeyForCurrentMode(
 		return;
 	if (DX12RuntimeState::IsHuntingMode() &&
 		binding.descriptor.hasResourceDesc &&
-		DX12ResourceDumpPolicy::IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension)) {
+		IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension)) {
 		// Hunting is a resource discovery pass. The descriptor slot and view
 		// still describe where the texture was seen, but one ID3D12Resource must
 		// produce one readback, matching RenderDoc-style capture granularity.
@@ -266,7 +266,7 @@ static void BuildOutputDedupeKeyForCurrentMode(
 		return;
 	if (DX12RuntimeState::IsHuntingMode() &&
 		binding.descriptor.hasResourceDesc &&
-		DX12ResourceDumpPolicy::IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension)) {
+		IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension)) {
 		DX12ResourceDumpNaming::BuildDescriptorResourceDedupeKey(binding.descriptor, key, keyCount);
 		return;
 	}
