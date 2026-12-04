@@ -6135,8 +6135,11 @@ bool DX12ModShouldProbePreSkinningForCs(uint64_t computeShaderHash)
 										(computeShaderHash >> 32)) &
 					  slotMask;
 	DX12PreSkinTlsProbeCsCacheEntry &tlsEntry = tlsProbeCsCache[slot];
-	if (tlsEntry.valid && tlsEntry.hash == computeShaderHash)
+	if (tlsEntry.valid && tlsEntry.hash == computeShaderHash) {
+		if (tlsEntry.result && gPreSkinBindingIdleFrames != 0)
+			InterlockedExchange(&gPreSkinBindingIdleFrames, 0);
 		return tlsEntry.result;
+	}
 
 	bool shouldProbe = false;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
