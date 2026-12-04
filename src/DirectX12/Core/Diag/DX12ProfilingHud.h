@@ -114,11 +114,6 @@ inline constexpr DX12BuildStamp kDX12BuildStamp = {};
 //                    width, so the layout is resolution independent: 1080p and
 //                    1440p differ only in how many characters fit per column.
 //   kTopN          - rows in the right column's spike table.
-//   kRefreshFrames - redraw cadence. 1 = every frame; the report itself only
-//                    changes once per profiling interval, and the overlay
-//                    already skips all geometry work while the text is
-//                    unchanged, so raising this saves nothing measurable - it
-//                    is here for the case where the HUD's own cost shows up.
 //
 // The row and column budgets are not guessed here: the render thread measures
 // the screen it draws on and publishes them (DX12ProfilingBudget), so one report
@@ -148,7 +143,6 @@ struct DX12ProfilingLayout
 	static constexpr float kColumnX[kColumnCount] = { 0.0f, 0.34f, 0.67f };
 
 	static constexpr int kTopN = 12;
-	static constexpr int kRefreshFrames = 1;
 	// Full-width lines above the three columns: identity, the two totals, the
 	// frame cross-check, and the two legend lines. kTimeTableMaxRows is
 	// derived from this, so the report's total row count does not change when

@@ -131,18 +131,9 @@ public:
 		// every frame in between - including frames whose content key moved for
 		// another reason, which must not blank the panel.
 		//
-		// kRefreshFrames > 1 re-checks the published version at most every N
-		// frames. It saves nothing measurable, because an unchanged report is
-		// already free (the content key covers the version), so it defaults to
-		// 1 = every frame and exists only for the case where the HUD's own
-		// record cost shows up in a measurement.
-		bool refresh = true;
-		if constexpr (DX12ProfilingLayout::kRefreshFrames > 1)
-			refresh = (++mHudFrameCounter %
-				DX12ProfilingLayout::kRefreshFrames) == 0;
 		const UINT64 reportVersion = DX12ProfilingHud::CurrentVersion();
 		const bool hudEnabled = DX12ProfilingHud::IsEnabled();
-		if (hudEnabled && refresh && reportVersion != mHudTextVersion) {
+		if (hudEnabled && reportVersion != mHudTextVersion) {
 			size_t length = 0;
 			if (DX12ProfilingHud::AcquireLatest(
 				&mHudTextVersion, mHudReport, sizeof(mHudReport), &length)) {
@@ -1379,7 +1370,6 @@ float4 PSMain(PSIn input) : SV_TARGET
 	DX12ProfilingBudget mHudBudget;
 	bool mHudBudgetLive = false;
 	int mHudColumnChars[DX12ProfilingLayout::kColumnCount] = {};
-	UINT mHudFrameCounter = 0;
 
 	// --- frame-to-frame reuse -------------------------------------------
 	// The key of the geometry currently sitting in the upload heap, the slot
