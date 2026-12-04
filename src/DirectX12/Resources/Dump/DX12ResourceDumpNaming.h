@@ -16,30 +16,6 @@ static bool IsHashChar(wchar_t value)
 		(value >= L'A' && value <= L'F');
 }
 
-static bool IsHashText(const wchar_t *text)
-{
-	if (!text)
-		return false;
-	for (size_t i = 0; i < 8; ++i) {
-		if (!IsHashChar(text[i]))
-			return false;
-	}
-	return true;
-}
-
-static void CopyHashText(const wchar_t *source, char *hash, size_t hashCount)
-{
-	if (!hash || hashCount == 0)
-		return;
-	hash[0] = '\0';
-	if (!source)
-		return;
-	size_t i = 0;
-	for (; i < hashCount - 1 && i < 8 && source[i]; ++i)
-		hash[i] = static_cast<char>(source[i]);
-	hash[i] = '\0';
-}
-
 
 static uint32_t DescriptorHuntHash(const DX12FrameResourceBinding &binding, UINT64 copyBytes)
 {
