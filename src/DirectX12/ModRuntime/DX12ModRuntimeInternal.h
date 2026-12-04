@@ -224,10 +224,6 @@ public:
 	uint32_t hash = 0;
 	std::wstring resourceName;
 	uint32_t sectionId = 0;
-	// Published generation this entry was resolved against. The replacement
-	// descriptor handle is cached separately and must be re-resolved when the
-	// reload generation changes.
-	UINT64 reloadGeneration = 0;
 };
 
 class DX12StaticTextureReplacementTable
