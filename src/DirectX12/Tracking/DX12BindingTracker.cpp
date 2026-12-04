@@ -1945,7 +1945,6 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	static thread_local std::vector<uint8_t> tlsFound;
 	static thread_local std::vector<uint8_t> tlsPending;
 	static thread_local std::vector<UINT> tlsDescriptorOffsets;
-	static thread_local std::vector<UINT64> tlsDescriptorIndices;
 	static thread_local std::vector<UINT> tlsDescriptorSlots;
 
 	std::vector<DX12CurrentComputeUavBinding> &localUavs = tlsLocalUavs;
@@ -2020,7 +2019,6 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 
 	tlsCpuHandles.clear();
 	tlsDescriptorOffsets.clear();
-	tlsDescriptorIndices.clear();
 	tlsDescriptorSlots.clear();
 	tlsOutVec.clear();
 	tlsKind.clear();
