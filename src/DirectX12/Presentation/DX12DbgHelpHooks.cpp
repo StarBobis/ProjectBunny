@@ -66,13 +66,6 @@ namespace
 	unsigned int gReportedModuleCount = 0;
 	SRWLOCK gReportLock = SRWLOCK_INIT;
 
-	bool ModuleFileIs(const wchar_t *path, const wchar_t *name)
-	{
-		const wchar_t *file = wcsrchr(path, L'\\');
-		file = file ? file + 1 : path;
-		return _wcsicmp(file, name) == 0;
-	}
-
 	// dbghelp ships as dbghelp.dll and (on some SDK versions) dbghelp_acp.dll;
 	// both resolve the same way, so match the family rather than one name.
 	bool FileNameStartsWithDll(const wchar_t *path, const wchar_t *prefix)
