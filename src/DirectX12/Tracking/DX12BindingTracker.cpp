@@ -136,27 +136,16 @@ static bool RuntimeResolveHeapRecord(
 	// probes in a window) even though the record was reachable through the
 	// authoritative resolve. Fall back to it rather than reject, and keep the
 	// pre-fallback miss visible so a genuine dangling record is still countable.
-	{
-		size_t heapIndex = 0;
-		UINT resolvedSlot = 0;
-		if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlot(
-				cpuHandle,
-				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-				&heapIndex,
-				&resolvedSlot) ||
-				resolvedSlot != slot) {
-			DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordUnresolved");
-			return false;
-		}
-		DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordCacheMiss");
-		DescriptorHeapRecord &heap = gDescriptorHeaps[heapIndex];
-		if (!heap.stateLocks || !heap.stateLocks->IsActive()) {
-			DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordUnresolved");
-			return false;
-		}
-		*stateLocks = heap.stateLocks.get();
-		return true;
+	if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(
+			cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &resolved) ||
+		resolved.slot != slot || !resolved.heap || !resolved.heap->stateLocks ||
+		!resolved.heap->stateLocks->IsActive()) {
+		DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordUnresolved");
+		return false;
 	}
+	DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordCacheMiss");
+	*stateLocks = resolved.heap->stateLocks.get();
+	return true;
 }
 
 static bool RuntimeReadSlotIdentitiesFast(
