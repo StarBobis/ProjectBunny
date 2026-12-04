@@ -17,14 +17,3 @@ class DX12SimulateContext;
 #include "Models/DX12PsoModels.h"
 #include "Models/DX12BindingModels.h"
 #include "Models/DX12BindingTrackerModels.h"
-
-
-// DX11-aligned global log utilities
-//
-// DX12LogInfo and DX12LogDebug use direct fprintf without timestamps.
-// Timestamped variants prefix the line with GetTickCount64.
-//
-// Format (TS variants):  raw_tick<TAB>message<NEWLINE>
-// Format (no-TS variants): message as-is, caller controls newline
-//
-// All variants: no queue, no thread, no lock. Just like DX11 LogInfo.
