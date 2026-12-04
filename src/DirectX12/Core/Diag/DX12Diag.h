@@ -12,10 +12,8 @@
 //   Core/ModState/DX12OuterTimingProbe.h
 //
 // Design rules:
-//   1. TIMING builds only (DX12_RELEASE_TIMING). In every other build mode
-//      the public macros at the bottom expand to nothing: no argument
-//      evaluation, no object construction, no preparation work. Release
-//      binaries carry zero diagnostic cost.
+//   1. DX12_RELEASE_TIMING enables file logging and additional diagnostics.
+//      Standard builds also use the profiler when the profiling HUD is enabled.
 //   2. One profiler. Every scope/counter/slice records into the same
 //      per-thread open-addressing bucket tables keyed by literal pointer.
 //      Bucket names carry a domain prefix ("Api.", "Stage.", "Create.",
