@@ -6182,30 +6182,23 @@ void UpdatePreSkinningUavMatchCacheLocked(
 	UINT64 cacheKey = MakePreSkinUavMatchCacheKey(
 		commandList, computeShaderHash, computeBindingSerial,
 		bindingDependencyFingerprint);
-	DX12PreSkinUavMatchCacheEntry &entry = gPreSkinUavMatchCache[cacheKey];
-	bool isNewEntry = !entry.valid;
+	auto existing = gPreSkinUavMatchCache.find(cacheKey);
+	if (existing == gPreSkinUavMatchCache.end()) {
+		// New keys replace the oldest insertion once the cache is full.
+		size_t &nextSlot = gPreSkinUavMatchCacheNextSlot;
+		if (gPreSkinUavMatchCache.size() == MaxPreSkinUavMatchCacheEntries)
+			gPreSkinUavMatchCache.erase(gPreSkinUavMatchCacheOrder[nextSlot]);
+		existing = gPreSkinUavMatchCache.try_emplace(cacheKey).first;
+		gPreSkinUavMatchCacheOrder[nextSlot] = cacheKey;
+		nextSlot = (nextSlot + 1) % gPreSkinUavMatchCacheOrder.size();
+	}
+	DX12PreSkinUavMatchCacheEntry &entry = existing->second;
 	entry.computeShaderHash = computeShaderHash;
 	entry.computeBindingSerial = computeBindingSerial;
 	entry.valid = true;
 	entry.matched = matched;
 	if (dispatchOverride)
 		entry.dispatchOverride = *dispatchOverride;
-	if (isNewEntry && gPreSkinUavMatchCache.size() > gPreSkinUavMatchCacheGrowthBudget)
-	{
-		size_t nextBudget = gPreSkinUavMatchCacheGrowthBudget ? gPreSkinUavMatchCacheGrowthBudget : MaxPreSkinUavMatchCacheEntries;
-		while (nextBudget < gPreSkinUavMatchCache.size())
-		{
-			const size_t doubled = nextBudget * 2;
-			if (doubled <= nextBudget)
-			{
-				nextBudget = gPreSkinUavMatchCache.size();
-				break;
-			}
-			nextBudget = doubled;
-		}
-		gPreSkinUavMatchCache.reserve(nextBudget);
-		gPreSkinUavMatchCacheGrowthBudget = nextBudget;
-	}
 }
 
 

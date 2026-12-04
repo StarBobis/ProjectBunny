@@ -2359,6 +2359,7 @@ bool DX12ModRuntimeLoad(
 	ReleaseSRWLockExclusive(&gPreSkinDescriptorPatchAbortLock);
 	AcquireSRWLockExclusive(&gPreSkinUavMatchCacheLock);
 	gPreSkinUavMatchCache.clear();
+	gPreSkinUavMatchCacheNextSlot = 0;
 	ReleaseSRWLockExclusive(&gPreSkinUavMatchCacheLock);
 	ClearPreSkinStickyMatchCache();
 	BumpPreSkinActiveGeneration();

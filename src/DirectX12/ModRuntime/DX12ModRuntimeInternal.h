@@ -373,7 +373,8 @@ inline std::unordered_map<UINT64, DX12PreSkinUavMatchCacheEntry> gPreSkinUavMatc
 
 inline constexpr size_t MaxPreSkinUavMatchCacheEntries = 4096;
 
-inline size_t gPreSkinUavMatchCacheGrowthBudget = MaxPreSkinUavMatchCacheEntries;
+inline std::array<UINT64, MaxPreSkinUavMatchCacheEntries> gPreSkinUavMatchCacheOrder{};
+inline size_t gPreSkinUavMatchCacheNextSlot = 0;
 
 inline SRWLOCK gPreSkinUavMatchCacheLock = SRWLOCK_INIT;
 
