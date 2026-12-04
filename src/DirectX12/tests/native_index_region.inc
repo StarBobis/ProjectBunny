@@ -62,7 +62,7 @@ void TestIndexBufferRegions(ID3D12Device *device, ID3D12Device *wrapped, const s
 		if (!ran)
 			fwprintf(stderr, L"index region sample %zu failed to run %ls\n", count, name);
 		Require(ran, "run index region GPU consumer");
-		const auto *out = EnsureLoadedResourceForPreSkin(device, L"ResourceIndexOut");
+		const auto out = EnsureLoadedResourceForPreSkin(device, L"ResourceIndexOut");
 		Require(out && out->uavResource, "index region shader created its UAV");
 		D3D12_RESOURCE_BARRIER b{};
 		b.Transition = {out->uavResource, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};

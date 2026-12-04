@@ -840,21 +840,18 @@ inline std::unordered_map<std::wstring, std::vector<std::wstring>> gExplicitMatc
 // be textually included after this point.
 
 
-class DX12RetiredLoadedResource
+class DX12RetiredLoadedResourceBatch
 
 {
 
 public:
-	DX12LoadedResource resource;
+	decltype(gLoadedResources) resources;
 	LONG retirePresent = 0;
 };
 
-inline std::vector<DX12RetiredLoadedResource> gRetiredLoadedResources;
+inline std::vector<DX12RetiredLoadedResourceBatch> gRetiredLoadedResources;
 
 inline constexpr LONG RetiredLoadedResourcePresentDelay = 8;
-
-inline volatile LONG gActiveLoadedResourceSnapshots = 0;
-
 
 class DX12ResidentResourceBuildResult
 {
@@ -2397,10 +2394,6 @@ bool StoreLoadedResourceResultLocked(
 
 
 bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DX12BufferProperties *properties = nullptr);
-
-
-DX12LoadedResource *EnsureLoadedResourceForPreSkin(
-	ID3D12Device *device, const std::wstring &name);
 
 
 bool EnsureResourceUavLocked(

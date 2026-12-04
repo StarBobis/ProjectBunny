@@ -728,11 +728,11 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	}
 	if (recordingWriteOnly && binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
 		return false;
-	auto *resource = EnsureLoadedResourceForPreSkin(device, resolvedName);
+	const auto resource = EnsureLoadedResourceForPreSkin(device, resolvedName);
 	if (!resource)
 		return false;
 	if (binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
-		if (!EnsureResourceUavLocked(device, list, resource, resource->stride, 0, true,
+		if (!EnsureResourceUavLocked(device, list, resource.Get(), resource->stride, 0, true,
 			nullptr, resource->format) ||
 			resource->uavState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
 			return false;
@@ -763,7 +763,7 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 		resolved.resource = resource->resource;
 		return true;
 	}
-	if (!EnsureResourceSrvLocked(device, resource, layout.stride, 0, layout.format))
+	if (!EnsureResourceSrvLocked(device, resource.Get(), layout.stride, 0, layout.format))
 		return false;
 	resolved.resource = resource->srvResource ? resource->srvResource : resource->resource;
 	resolved.descriptorHeap = resource->srvHeap;
@@ -1707,7 +1707,7 @@ static bool ResolveComputeBufferSource(ID3D12Device *device, const std::wstring 
 		input = buffer->view;
 		inputState = buffer->state;
 	} else {
-		const auto *loaded = EnsureLoadedResourceForPreSkin(device, name);
+		const auto loaded = EnsureLoadedResourceForPreSkin(device, name);
 		if (!loaded)
 			return false;
 		if (loaded->uavResource) {

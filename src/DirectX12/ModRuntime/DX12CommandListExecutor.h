@@ -768,8 +768,7 @@ public:
 		if (!mDevice)
 			return;
 		if (!indexResource.empty()) {
-			DX12LoadedResource *resource =
-				EnsureLoadedResourceForPreSkin(mDevice, indexResource);
+			const auto resource = EnsureLoadedResourceForPreSkin(mDevice, indexResource);
 			if (resource && resource->resource) {
 				const auto fallback = mCurrentIaState.hasIndexBuffer && mCurrentIaState.indexView.Format != DXGI_FORMAT_UNKNOWN ?
 					mCurrentIaState.indexView.Format : DXGI_FORMAT_R32_UINT;
@@ -795,7 +794,7 @@ public:
 				continue;
 			const auto *written = DX12FindComputeVertexBuffer(mCommandList, mComputeSession.get(), item.resource);
 			observedDynamicCommandState |= written != nullptr;
-			const auto *resource = written ? nullptr : EnsureLoadedResourceForPreSkin(mDevice, item.resource);
+			const auto resource = written ? DX12LoadedResourceRead{} : EnsureLoadedResourceForPreSkin(mDevice, item.resource);
 			if (!written && (!resource || !resource->resource))
 				continue;
 			const auto *original = FindIaVertexSlot(mCurrentIaState, item.slot);

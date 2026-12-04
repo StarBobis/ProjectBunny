@@ -4341,7 +4341,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			continue;
 
 		const UINT64 srvByteWidth = DescriptorViewSize(srv.descriptor);
-		DX12LoadedResource *resource = EnsureLoadedResourceForPreSkin(device, replacementBinding->resource);
+		const auto resource = EnsureLoadedResourceForPreSkin(device, replacementBinding->resource);
 		const UINT elementStride =
 			srv.descriptor.structureByteStride ? srv.descriptor.structureByteStride : (resource ? resource->stride : 0);
 		if (!resource || !elementStride)
@@ -4608,6 +4608,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	std::vector<ID3D12Resource *> &temporaryResources = tlsTemporaryResources;
 	temporaryResources.clear();
 	std::bitset<D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> patchedSlots;
+	DX12LoadedResourceSnapshotReadScope resourceReads;
 	for (const DX12CurrentComputeUavBinding &srv : srvs)
 	{
 		if (srv.registerSpace != 0 || srv.rootDescriptor ||
@@ -4659,7 +4660,8 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		}
 		if (!resource)
 		{
-			resource = EnsureLoadedResourceForPreSkin(device, replacementBinding->resource);
+			const auto loaded = EnsureLoadedResourceForPreSkin(device, replacementBinding->resource);
+			resource = loaded.Get();
 			elementStride =
 				srv.descriptor.structureByteStride ? srv.descriptor.structureByteStride : (resource ? resource->stride : 0);
 			if (!resource || !EnsureResourceSrvLocked(device, resource, elementStride, srvByteWidth) ||
@@ -5271,7 +5273,6 @@ bool DX12ModApplyPreSkinningUavReplacement(
 	DX12ComputeUavProducer producer = {};
 	DX12VertexLimitRaiseConfig vlr = {};
 	std::wstring vlrResourceName;
-	DX12LoadedResource *replacement = nullptr;
 	DX12CurrentComputeUavBinding hashBinding = {};
 	DX12UavHashTextureOverrideMatch hashMatch = {};
 	bool hashMatched = false;
@@ -5481,7 +5482,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 			static_cast<LONG64>(activePreSkinSections.size()),
 			DX12_DIAG_ELAPSED_US(activeSectionsBegin));
 		DX12_DIAG_QPC(loadBegin);
-		replacement = EnsureLoadedResourceForPreSkin(device, vlrResourceName);
+		const auto replacement = EnsureLoadedResourceForPreSkin(device, vlrResourceName);
 		DX12_PROF_CPU_STAGE(
 			"PreSkinRuntime",
 			replacement ? "vlr_load_resource_hit" : "vlr_load_resource_miss",
@@ -5490,7 +5491,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 			DX12_DIAG_ELAPSED_US(loadBegin));
 		DX12_DIAG_QPC(ensureUavBegin);
 		if (replacement && EnsureResourceUavLocked(
-							   device, commandList, replacement,
+							   device, commandList, replacement.Get(),
 							   vlr.uavByteStride ? vlr.uavByteStride : vlr.overrideByteStride,
 							   0, true, &activePreSkinSections))
 		{
@@ -5523,7 +5524,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 			{
 				DX12_DIAG_QPC(bindingPatchBegin);
 				applied = ApplyPreSkinBindingPatchLocked(
-					device, commandList, *binding, producer, replacement,
+					device, commandList, *binding, producer, replacement.Get(),
 					vlr, srvs, cbvs, vlr.section.c_str(), 0,
 					originalVertexCount, overrideVertexCount);
 				DX12_PROF_CPU_STAGE(
@@ -6386,12 +6387,11 @@ bool PreloadPreSkinReplacementResources(ID3D12Device *device)
 	for (; sPreloadNextIndex < end; ++sPreloadNextIndex)
 	{
 		const std::wstring &name = names[sPreloadNextIndex];
-		DX12LoadedResource *resource =
-			EnsureLoadedResourceForPreSkin(device, name);
+		const auto resource = EnsureLoadedResourceForPreSkin(device, name);
 		if (resource && resource->resource && resource->stride &&
 			resource->byteWidth)
 			EnsureResourceSrvLocked(
-				device, resource, resource->stride, resource->byteWidth);
+				device, resource.Get(), resource->stride, resource->byteWidth);
 	}
 	return sPreloadNextIndex >= names.size();
 }

@@ -285,29 +285,29 @@ bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring
 }
 
 
-DX12LoadedResource *EnsureLoadedResourceForPreSkin(
+DX12LoadedResourceRead EnsureLoadedResourceForPreSkin(
 	ID3D12Device *device, const std::wstring &name)
 {
 	if (!device || name.empty())
-		return nullptr;
+		return {};
 
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	const auto cached = gLoadedResources.find(name);
 	if (cached != gLoadedResources.end()) {
-		DX12LoadedResource *resource =
-			cached->second.resource && !cached->second.failed ? &cached->second : nullptr;
+		DX12LoadedResourceRead resource(
+			cached->second.resource && !cached->second.failed ? &cached->second : nullptr);
 		ReleaseSRWLockShared(&gModLock);
 		return resource;
 	}
 	ReleaseSRWLockShared(&gModLock);
 
 	if (!EnsureLoadedResourceForCommandList(device, name))
-		return nullptr;
+		return {};
 
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	const auto loaded = gLoadedResources.find(name);
-	DX12LoadedResource *resource = loaded != gLoadedResources.end() &&
-		loaded->second.resource && !loaded->second.failed ? &loaded->second : nullptr;
+	DX12LoadedResourceRead resource(loaded != gLoadedResources.end() &&
+		loaded->second.resource && !loaded->second.failed ? &loaded->second : nullptr);
 	ReleaseSRWLockShared(&gModLock);
 	return resource;
 }
@@ -621,7 +621,7 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 	}
 	ReleaseSRWLockShared(&gModLock);
 	if (allowBuffer)
-		EnsureLoadedResourceForPreSkin(device, name);
+		EnsureLoadedResourceForCommandList(device, name);
 
 	DX12LoadedResource staged;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
@@ -1006,8 +1006,7 @@ bool DX12ResolveStaticIaReplacement(
 	if (!resourceName || resourceName->empty())
 		return cacheAndReturn(false);
 
-	DX12LoadedResource *resource =
-		EnsureLoadedResourceForPreSkin(device, *resourceName);
+	const auto resource = EnsureLoadedResourceForPreSkin(device, *resourceName);
 	if (!resource || !resource->resource)
 		return cacheAndReturn(false);
 
@@ -1038,7 +1037,7 @@ Bunny::DX12PresentOverlayChannel::InputBuffer &Bunny::DX12PresentOverlayChannel:
 			[&](const auto &item) { return !_wcsicmp(item.first.c_str(), name.c_str()); });
 	if (config == gModResources.end() || config->second.recordingComputeResource || !ResourceConfigLooksLikeBuffer(config->second))
 		return buffer;
-	if (!EnsureLoadedResourceForPreSkin(mDevice, config->first))
+	if (!EnsureLoadedResourceForCommandList(mDevice, config->first))
 		return buffer;
 	UINT elementStride = 0;
 	UINT64 byteWidth = 0;
@@ -1199,11 +1198,13 @@ static void CollectRetiredStaticViews()
 void ReleaseLoadedResourcesLocked()
 {
 	DX12DrawTextureCaptureUtils::ClearNullViewsLocked();
-	const LONG present = DX12RuntimeState::GetPresentCount();
-	for (auto &[name, resource] : gLoadedResources)
-		gRetiredLoadedResources.push_back({std::move(resource), present});
-	gLoadedResources.clear();
-	sHasRetiredLoadedResources.store(!gRetiredLoadedResources.empty(), std::memory_order_relaxed);
+	if (gLoadedResources.empty())
+		return;
+	// Swap the map intact so outstanding read handles keep their node address.
+	auto &retired = gRetiredLoadedResources.emplace_back();
+	retired.resources.swap(gLoadedResources);
+	retired.retirePresent = DX12RuntimeState::GetPresentCount();
+	sHasRetiredLoadedResources.store(true, std::memory_order_relaxed);
 }
 
 
@@ -1212,12 +1213,12 @@ void RetireExpiredLoadedResources()
 	CollectRetiredStaticViews();
 	if (!sHasRetiredLoadedResources.load(std::memory_order_relaxed) || !TryAcquireSRWLockExclusive(&gModLock))
 		return;
-	std::vector<DX12RetiredLoadedResource> expired;
-	if (!gActiveLoadedResourceSnapshots) {
+	std::vector<DX12RetiredLoadedResourceBatch> expired;
+	if (!InterlockedCompareExchange(&gActiveLoadedResourceSnapshots, 0, 0)) {
 		const LONG present = DX12RuntimeState::GetPresentCount();
 		// ReleaseLoadedResourcesLocked appends each batch in Present order.
 		const auto firstLive = std::find_if(gRetiredLoadedResources.begin(), gRetiredLoadedResources.end(),
-			[present](const DX12RetiredLoadedResource &entry) {
+			[present](const DX12RetiredLoadedResourceBatch &entry) {
 				return static_cast<UINT>(present) - static_cast<UINT>(entry.retirePresent) < RetiredLoadedResourcePresentDelay;
 			});
 		expired.assign(std::make_move_iterator(gRetiredLoadedResources.begin()), std::make_move_iterator(firstLive));
@@ -1225,8 +1226,9 @@ void RetireExpiredLoadedResources()
 	}
 	sHasRetiredLoadedResources.store(!gRetiredLoadedResources.empty(), std::memory_order_relaxed);
 	ReleaseSRWLockExclusive(&gModLock);
-	for (auto &entry : expired)
-		ReleaseLoadedResourceObjects(&entry.resource);
+	for (auto &batch : expired)
+		for (auto &item : batch.resources)
+			ReleaseLoadedResourceObjects(&item.second);
 }
 
 
