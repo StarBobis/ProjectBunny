@@ -138,7 +138,6 @@ public:
 	static bool IsInternalEventHandle(HANDLE handle);
 
 	// Direct writer-thread access for DX12DiagProf frame summaries.
-	static FILE *LogFile() { return sLog; }
 	static void WriteDirect(const char *text, size_t length);
 	static void FlushDirect();
 
