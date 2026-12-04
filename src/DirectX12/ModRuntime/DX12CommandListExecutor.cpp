@@ -152,11 +152,6 @@ float DX12CommandListExecutor::ReadIaProperty(std::optional<unsigned> vertexSlot
 	return ReadGameIaProperty(mCommandList, vertexSlot, property, call);
 }
 
-// Declared here, defined below, and file-local: the only caller is
-// PreparePresentCommandList in this file. These used to be exported through the
-// mod-runtime internal header, which is what made the executor header appear to
-// need half of that header's interface.
-
 #if DX12_TIMING_BUILD
 #include "../Core/Diag/DX12WatchdogUnwind.h"
 
