@@ -620,7 +620,6 @@ std::vector<uint8_t> DX12CopyOriginalShaderBytecode(const char *stage, UINT64 ha
 bool DX12GetPsoShaderSummary(UINT64 psoIndex, DX12PsoShaderSummary *summary);
 bool DX12GetPsoInputLayout(UINT64 psoIndex, DX12PsoInputLayoutInfo *layout);
 void DX12DumpFrameAnalysis(UINT64 session);
-void DX12DumpCachedShaders();
 void DX12RequestShaderDump();
 bool DX12ShaderDumpIsCaptureRequested();
 void DX12ShaderDumpBeginCapture();

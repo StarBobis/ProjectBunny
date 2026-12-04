@@ -1696,14 +1696,6 @@ static void DX12DumpShaderRecords(
 		psoSummaryOk ? 1 : 0);
 }
 
-void DX12DumpCachedShaders()
-{
-	std::vector<ShaderRecord> shaders;
-	std::vector<PsoRecord> psos;
-	SnapshotShadersAndPsos(&shaders, &psos);
-	DX12DumpShaderRecords(shaders, psos, L"all cached shaders", DX12GetShaderFixesDirectory().c_str());
-}
-
 struct ShaderDumpThreadArgs
 {
 	std::wstring directory;
