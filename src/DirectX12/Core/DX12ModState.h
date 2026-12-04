@@ -455,6 +455,7 @@ void DX12ReadbackForgetRecording(ID3D12CommandList *list);
 void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists,
 	void (STDMETHODCALLTYPE *execute)(ID3D12CommandQueue*, UINT, ID3D12CommandList *const *));
 bool DX12ReadbackAwaitingPublication();
+bool DX12ReadbackRetirementPending();
 void DX12ReadbackPublishReady();
 
 // ---------------------------------------------------------------------------

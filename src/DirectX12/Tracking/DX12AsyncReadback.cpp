@@ -142,7 +142,18 @@ struct Submission
 	std::vector<SubmittedRecording> recordings;
 	std::vector<ComPtr<ID3D12Resource>> targets;
 	UINT64 value = 0;
+	UINT retryCount = 0;
+	ULONGLONG signalFailedAt = 0;
 };
+
+struct ReadbackRetirement
+{
+	Submission submission;
+	ULONGLONG retryAfter = 0;
+};
+
+constexpr UINT ReadbackSignalRetryLimit = 100;
+constexpr ULONGLONG ReadbackSignalRetryBudgetMs = 200;
 
 std::mutex recordsLock;
 std::unordered_map<ID3D12CommandList*, std::shared_ptr<Recording>> recordings;
@@ -154,6 +165,56 @@ UINT64 nextFenceValue = 0;
 std::mutex submitLock;
 std::deque<Submission> pending;
 std::atomic<size_t> pendingCount{0};
+std::deque<ReadbackRetirement> waitingForGpu;
+std::atomic<bool> retirementPending{false};
+
+// A later successful signal on the same queue also covers this batch.
+bool RecoverCompletionFence(Submission &submission)
+{
+	for (const auto &later : pending) {
+		if (later.queue == submission.queue && later.fence && later.value >= submission.value) {
+			submission.fence = later.fence;
+			submission.value = later.value;
+			return true;
+		}
+	}
+	// A private fence cannot rewind the queue's shared timeline.
+	auto *device = submission.recordings.front().recording->device.Get();
+	ComPtr<ID3D12Fence> retry;
+	if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&retry))) ||
+		FAILED(submission.queue->Signal(retry.Get(), 1)))
+		return false;
+	submission.fence = std::move(retry);
+	submission.value = 1;
+	return true;
+}
+
+void RetireUnpublishedReadbacks()
+{
+	if (!retirementPending.load(std::memory_order_acquire))
+		return;
+
+	// Move completed owners out before releasing COM objects and pages.
+	std::vector<Submission> retired;
+	std::lock_guard lock(submitLock);
+	const ULONGLONG now = GetTickCount64();
+	for (auto it = waitingForGpu.begin(); it != waitingForGpu.end(); ) {
+		auto &submission = it->submission;
+		auto *device = submission.recordings.front().recording->device.Get();
+		const bool removed = FAILED(device->GetDeviceRemovedReason());
+		if (!removed && !submission.fence && now >= it->retryAfter) {
+			RecoverCompletionFence(submission);
+			it->retryAfter = now + 1000;
+		}
+		if (removed || (submission.fence && submission.fence->GetCompletedValue() >= submission.value)) {
+			retired.push_back(std::move(submission));
+			it = waitingForGpu.erase(it);
+		} else {
+			++it;
+		}
+	}
+	retirementPending.store(!waitingForGpu.empty(), std::memory_order_release);
+}
 
 std::shared_ptr<Recording> GetRecording(ID3D12GraphicsCommandList *list)
 {
@@ -205,7 +266,7 @@ void SubmitCommand(const std::weak_ptr<DX12CommandBufferReadback> &ticket)
 	}
 }
 
-void PublishCommand(const Capture &capture, bool deviceReady)
+void PublishCommand(const Capture &capture, const char *failure = nullptr)
 {
 	auto job = capture.command->lock();
 	if (!job)
@@ -213,8 +274,8 @@ void PublishCommand(const Capture &capture, bool deviceReady)
 	std::lock_guard lock(job->lock);
 	if (job->phase != CommandPhase::Submitted)
 		return;
-	if (!deviceReady) {
-		SkipCommandLocked(*job, "device_removed");
+	if (failure) {
+		SkipCommandLocked(*job, failure);
 		return;
 	}
 	const D3D12_RANGE range{SIZE_T(capture.offset), SIZE_T(capture.offset + capture.size)}, noWrites{};
@@ -237,7 +298,7 @@ void Publish(const SubmittedRecording &submitted)
 		return;
 	for (const Capture &capture : submitted.recording->captures) {
 		if (capture.command) {
-			PublishCommand(capture, true);
+			PublishCommand(capture);
 			continue;
 		}
 		if (capture.live.id && !DX12Mcp::LiveWantsResult(capture.live.id))
@@ -292,30 +353,35 @@ bool DX12ReadbackAwaitingPublication()
 	return pendingCount.load(std::memory_order_acquire) != 0;
 }
 
-// Called only by the resource collection worker. A busy GPU never blocks
+bool DX12ReadbackRetirementPending()
+{
+	return retirementPending.load(std::memory_order_acquire);
+}
+
+// Called by the resource collection worker. A busy GPU never blocks
 // resource metadata processing. Retire in submission order across queues.
 void DX12ReadbackPublishReady()
 {
+	RetireUnpublishedReadbacks();
 	while (DX12ReadbackAwaitingPublication()) {
 		Submission completed;
 		bool publish = false;
+		bool abandoned = false;
 		{
 			std::lock_guard lock(submitLock);
 			if (pending.empty())
 				return;
 			auto &front = pending.front();
 			auto *device = front.recordings.front().recording->device.Get();
-			if (!front.fence) {
-				// An earlier signal failed. Retrying on a private fence cannot rewind
-				// the shared queue timeline past a newer successful submission.
-				ComPtr<ID3D12Fence> retry;
-				if (SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&retry))) &&
-					SUCCEEDED(front.queue->Signal(retry.Get(), 1))) {
-					front.fence = std::move(retry);
-					front.value = 1;
-				} else if (SUCCEEDED(device->GetDeviceRemovedReason())) {
+			if (!front.fence && !RecoverCompletionFence(front) &&
+				SUCCEEDED(device->GetDeviceRemovedReason())) {
+				const ULONGLONG now = GetTickCount64();
+				if (++front.retryCount < ReadbackSignalRetryLimit &&
+					now - front.signalFailedAt < ReadbackSignalRetryBudgetMs)
 					return;
-				}
+				abandoned = true;
+				DX12_LOG("DX12Readback", "signal_retry_exhausted,retries=%u,queue=%p,pending=%zu",
+					front.retryCount, static_cast<void*>(front.queue.Get()), pending.size());
 			}
 			const UINT64 value = front.fence ? front.fence->GetCompletedValue() : UINT64_MAX;
 			if (value < front.value)
@@ -328,12 +394,18 @@ void DX12ReadbackPublishReady()
 		for (const auto &entry : completed.recordings) {
 			if (publish)
 				Publish(entry);
-			else
-				for (const auto &capture : entry.recording->captures)
-					if (capture.command)
-						PublishCommand(capture, false);
-					else if (capture.live.id)
-						DX12Mcp::LiveFail(capture.live.id, "device_removed");
+			else {
+				const char *reason = abandoned ? "readback_signal_failed" : "device_removed";
+				std::lock_guard lock(entry.recording->publishLock);
+				if (entry.recording->execution == entry.execution) {
+					for (const auto &capture : entry.recording->captures) {
+						if (capture.command)
+							PublishCommand(capture, reason);
+						else if (capture.live.id)
+							DX12Mcp::LiveFail(capture.live.id, reason);
+					}
+				}
+			}
 			for (const auto &[resource, texture] : entry.recording->targets) {
 				if (!publish) {
 					if (texture)
@@ -343,6 +415,17 @@ void DX12ReadbackPublishReady()
 				}
 				DX12SetReadbackPending(resource, texture, false);
 			}
+		}
+		// CPU consumers have been notified. Keep any recorded GPU copies alive
+		// until a fence covers them or the device reports removal.
+		if (abandoned && std::any_of(completed.recordings.begin(), completed.recordings.end(),
+				[](const SubmittedRecording &entry) {
+					return std::any_of(entry.recording->captures.begin(), entry.recording->captures.end(),
+						[](const Capture &capture) { return capture.page != nullptr; });
+				})) {
+			std::lock_guard lock(submitLock);
+			waitingForGpu.push_back({std::move(completed), GetTickCount64() + 1000});
+			retirementPending.store(true, std::memory_order_release);
 		}
 	}
 }
@@ -871,6 +954,8 @@ void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandLis
 	submit();
 	if (batch.fence && FAILED(queue->Signal(batch.fence.Get(), batch.value)))
 		batch.fence.Reset();
+	if (!batch.fence)
+		batch.signalFailedAt = GetTickCount64();
 	const bool wake = pending.empty();
 	pending.push_back(std::move(batch));
 	pendingCount.store(pending.size(), std::memory_order_release);

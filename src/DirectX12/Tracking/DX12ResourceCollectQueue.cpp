@@ -231,10 +231,13 @@ void DX12ResourceCollectQueue::WorkerLoop()
 			const auto workReady = [] {
 				return stopRequested.load(std::memory_order_acquire) || !tasks.empty();
 			};
+			const auto readbackReady = [&] { return workReady() || DX12ReadbackAwaitingPublication(); };
 			if (DX12ReadbackAwaitingPublication())
 				wake.wait_for(lock, std::chrono::milliseconds(2), workReady);
+			else if (DX12ReadbackRetirementPending())
+				wake.wait_for(lock, std::chrono::milliseconds(100), readbackReady);
 			else
-				wake.wait(lock, [&] { return workReady() || DX12ReadbackAwaitingPublication(); });
+				wake.wait(lock, [&] { return readbackReady() || DX12ReadbackRetirementPending(); });
 			DX12_PROF_ADD_US_ITEMS(
 				"Worker.wait.idle",
 				DX12_DIAG_ELAPSED_US(waitBegin),
