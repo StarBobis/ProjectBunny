@@ -818,36 +818,6 @@ void DX12FindDescriptorSummariesByCpuHandle(
 			summaries, found, count);
 }
 
-void DX12FindDescriptorSummariesByCpuHandleNoWait(
-	const SIZE_T *cpuHandles, size_t count,
-	DX12DescriptorSummary *summaries, uint8_t *found,
-	uint8_t *pending,
-	bool completeResourceInfo)
-{
-	if (!cpuHandles || !summaries || !found || count == 0)
-		return;
-
-	memset(found, 0, count * sizeof(uint8_t));
-	if (pending)
-		memset(pending, 0, count * sizeof(uint8_t));
-
-	if (!DX12StageGates::CompleteLogicalViews())
-		return;
-	const bool includeCbvs = DX12StageGates::CompleteLogical();
-	AcquireSRWLockShared(&gDescriptorLock);
-	for (size_t i = 0; i < count; ++i) {
-		summaries[i] = DX12DescriptorSummary();
-		if (DX12DescriptorQueryBatchUtils::FillLightSummaryLocked(cpuHandles[i], &summaries[i], includeCbvs)) {
-			found[i] = 1;
-		}
-	}
-	ReleaseSRWLockShared(&gDescriptorLock);
-
-	if (completeResourceInfo)
-		DX12DescriptorQueryBatchUtils::CompleteResourceInfoForFoundSummaries(
-			summaries, found, count);
-}
-
 void DX12FindDescriptorSummariesByHeapSlot(
 	ID3D12DescriptorHeap *heap,
 	const UINT *slots,

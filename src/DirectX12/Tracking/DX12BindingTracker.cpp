@@ -1935,7 +1935,6 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	static thread_local std::vector<SIZE_T> tlsCpuHandles;
 	static thread_local std::vector<DX12DescriptorSummary> tlsDescriptors;
 	static thread_local std::vector<uint8_t> tlsFound;
-	static thread_local std::vector<uint8_t> tlsPending;
 	static thread_local std::vector<UINT> tlsDescriptorOffsets;
 	static thread_local std::vector<UINT> tlsDescriptorSlots;
 
@@ -1988,7 +1987,7 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	// Collect descriptor table bindings.
 	// With root signature: iterate exactly the declared ranges (correct offset/count).
 	// P5: Bulk descriptor lookup: collect ALL CPU handles from ALL ranges first,
-	// then issue a SINGLE DX12FindDescriptorSummariesByCpuHandleNoWait call,
+	// then issue a SINGLE DX12FindDescriptorSummariesByCpuHandle call,
 	// then distribute results back to per-range output vectors.
 	// Without root signature: scan to the descriptor heap boundary, classify by kind.
 
@@ -2140,9 +2139,7 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	if (totalHandleCount > 0) {
 		tlsDescriptors.resize(totalHandleCount);
 		tlsFound.resize(totalHandleCount);
-		tlsPending.resize(totalHandleCount);
 		if (canUseSlotLookup && slotLookupHeap) {
-			memset(tlsPending.data(), 0, totalHandleCount * sizeof(uint8_t));
 			DX12FindDescriptorSummariesByHeapSlot(
 				slotLookupHeap,
 				tlsDescriptorSlots.data(),
@@ -2151,23 +2148,18 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 				tlsFound.data(),
 				true); // needFullResource=true is the safe superset for UAV+SRV+CBV.
 		} else {
-			DX12FindDescriptorSummariesByCpuHandleNoWait(
+			DX12FindDescriptorSummariesByCpuHandle(
 				tlsCpuHandles.data(),
 				totalHandleCount,
 				tlsDescriptors.data(),
 				tlsFound.data(),
-				tlsPending.data(),
 				true); // needFullResource=true is the safe superset for UAV+SRV+CBV.
 		}
 
 		LONG64 descriptorHits = 0;
 		LONG64 descriptorMisses = 0;
-		LONG64 descriptorPending = 0;
 		for (size_t i = 0; i < totalHandleCount; ++i) {
-			if (tlsPending[i]) {
-				descriptorPending++;
-				allRuntimeDescriptorsStable = false;
-			} else if (tlsFound[i]) {
+			if (tlsFound[i]) {
 				descriptorHits++;
 			} else {
 				descriptorMisses++;
@@ -2176,9 +2168,6 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 		}
 		DX12_PROF_ADD_ITEMS("Rm.PreSkinBindingDescriptorHits", descriptorHits);
 		DX12_PROF_ADD_ITEMS("Rm.PreSkinBindingDescriptorMisses", descriptorMisses);
-		DX12_PROF_ADD_ITEMS("Rm.PreSkinBindingDescriptorPending", descriptorPending);
-		DX12_PROF_ADD_ITEMS("Rm.PreSkinBindingWaitAvoided",
-			descriptorHits + descriptorMisses + descriptorPending);
 
 		// Phase 3: Distribute results to per-range output vectors.
 		for (size_t i = 0; i < totalHandleCount; ++i) {

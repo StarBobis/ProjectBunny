@@ -564,11 +564,6 @@ void DX12FindDescriptorSummariesByCpuHandle(
 	const SIZE_T *cpuHandles, size_t count,
 	DX12DescriptorSummary *summaries, uint8_t *found,
 	bool completeResourceInfo = true);
-void DX12FindDescriptorSummariesByCpuHandleNoWait(
-	const SIZE_T *cpuHandles, size_t count,
-	DX12DescriptorSummary *summaries, uint8_t *found,
-	uint8_t *pending,
-	bool completeResourceInfo = true);
 void DX12FindDescriptorSummariesByHeapSlot(
 	ID3D12DescriptorHeap *heap,
 	const UINT *slots,
