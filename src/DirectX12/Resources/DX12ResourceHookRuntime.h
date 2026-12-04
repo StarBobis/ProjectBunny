@@ -4,16 +4,6 @@
 
 #include "DX12PsoDecisionCache.h"
 
-class DX12ResourceTrackerHookRegistry
-{
-public:
-	template <typename T>
-	static T GetDeviceOriginal(void *device, UINT slot, T fallback, const char *name)
-	{
-		return DX12OriginalFunctionRegistry::Resolve(device, slot, fallback, name);
-	}
-};
-
 
 class DX12ResourceTrackerHookRuntime
 {
@@ -135,14 +125,6 @@ public:
 		const D3D12_RANGE *writtenRange, UINT64 resourceWidth, const void *caller);
 };
 
-
-class DX12ResourceTrackerHookSignatures
-{
-public:
-	using CopyDescriptorsSimple = void(STDMETHODCALLTYPE *)(
-		ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
-		D3D12_DESCRIPTOR_HEAP_TYPE);
-};
 
 
 class DX12ResourceTrackerHookSlotTypes
