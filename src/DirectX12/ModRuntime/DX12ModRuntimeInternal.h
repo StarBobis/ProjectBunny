@@ -2819,21 +2819,6 @@ void DX12ModPublishPreSkinOutputResizeEarly(ID3D12GraphicsCommandList *commandLi
 void DX12ModRestorePreSkinningUavReplacement(ID3D12GraphicsCommandList *commandList);
 
 
-// ---------------------------------------------------------------------------
-// DX12ModComputePreSkinMatchOnly performs matching off the critical path.
-// Runs only the data-structure lookup phase of PreSkinProbe without emitting
-// any D3D12 commands.  Safe to call from the async worker thread.
-// Populates gPreSkinUavMatchCache so that the next render-thread Dispatch
-// hits the cache and applies synchronously (fast path).
-// ---------------------------------------------------------------------------
-bool DX12ModComputePreSkinMatchOnly(
-	uint64_t computeShaderHash,
-	const std::vector<DX12CurrentComputeUavBinding> &uavs,
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const std::vector<DX12CurrentComputeUavBinding> &cbvs,
-	const std::vector<DX12CurrentRootConstants> &rootConstants,
-	bool *outMatched,
-	DX12PreSkinDispatchOverride *outDispatchOverride);
 
 
 
