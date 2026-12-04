@@ -2131,10 +2131,8 @@ public:
 	// construction whose embedded binding snapshot would otherwise be
 	// zero-filled on every draw (measured: 98% of draws reach the evaluation).
 	//
-	// Reuse is safe by construction: HandleDrawOverrides is only reachable from
-	// DX12DrawHookFlow::HandleDraw, which returns before the evaluation while
-	// DX12IaReplacementDrawScope::IsExecuting(), i.e. while a replacement draw
-	// is being issued - so no second evaluation can overlap this one.
+	// DX12DrawHookFlow::Execute evaluates draw overrides. The draw hook bypasses
+	// replacement evaluation while a replacement draw is being issued.
 	static DX12ModIaReplacement &DrawReplacementScratch()
 	{
 		static thread_local DX12ModIaReplacement scratch;
