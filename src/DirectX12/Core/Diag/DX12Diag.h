@@ -1702,8 +1702,7 @@ inline DX12ProfilingWindow DX12DiagProf::BuildWindowReport(
 	w.frames = sWindowFrames;
 	w.extraPresents = sWindowExtraPresents;
 	w.present = sWindowLast.present;
-	w.frameDraws = DX12RuntimeState::TakeFrameDraws();
-	w.frameDispatches = DX12RuntimeState::TakeFrameDispatches();
+	DX12RuntimeState::TakeFrameWork(w.frameDraws, w.frameDispatches);
 	w.droppedFrameSummaries = InterlockedExchange(&sFrameSummariesDropped, 0);
 
 	w.frameIntervalUs = sWindowFrameIntervalUs;

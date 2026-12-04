@@ -148,20 +148,14 @@ public:
 		FrameCounterShardForThread()->dispatches.fetch_add(1, std::memory_order_relaxed);
 	}
 
-	static LONG TakeFrameDraws()
+	static void TakeFrameWork(LONG &draws, LONG &dispatches)
 	{
-		LONG total = 0;
-		for (UINT i = 0; i < FrameCounterShardCount; ++i)
-			total += frameCounterShards[i].draws.exchange(0, std::memory_order_relaxed);
-		return total;
-	}
-
-	static LONG TakeFrameDispatches()
-	{
-		LONG total = 0;
-		for (UINT i = 0; i < FrameCounterShardCount; ++i)
-			total += frameCounterShards[i].dispatches.exchange(0, std::memory_order_relaxed);
-		return total;
+		draws = 0;
+		dispatches = 0;
+		for (auto &shard : frameCounterShards) {
+			draws += shard.draws.exchange(0, std::memory_order_relaxed);
+			dispatches += shard.dispatches.exchange(0, std::memory_order_relaxed);
+		}
 	}
 
 private:
