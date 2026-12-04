@@ -133,11 +133,9 @@ void UnregisterGpuVaWrapper(UINT64 gpuVa, void *wrapper, UINT64 size)
 	}
 }
 
-// Fast path: resolve GPU VA from the sorted per-shard wrapper vectors using
-// the cached ResourceRecord pointer stored in each entry.  Avoids both the
-// std::map red-black tree and the gResources array indirection.  A miss here
-// (e.g. a query offset that crosses a shard boundary) falls through to the
-// gBufferResourceByGpuVa / resolve-cache paths.
+// Resolve the GPU virtual address through the shard's ordered wrapper index.
+// Each entry carries a cached ResourceRecord pointer. Misses can fall back to
+// the global GPU virtual address index and resolve cache.
 bool DX12TryResolveFromGpuVaWrapper(
 	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary, ID3D12Resource **retained)
 {
