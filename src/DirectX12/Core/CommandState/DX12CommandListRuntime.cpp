@@ -778,8 +778,7 @@ static void BuildDrawDecisionInPlace(
 			pipelineState, reloadGeneration,
 			hasShaderOverrides, hasShaderOverrides, false,
 			targetPlan,
-			targetPlan, DX12DrawMatchUsage(), DX12DrawMatchUsage(), false,
-			DX12ModNeedsShaderDescriptorTracking());
+			targetPlan, DX12DrawMatchUsage(), DX12DrawMatchUsage(), false);
 	}
 	decision.explicitStages = explicitStages;
 	if (!decision.boundShaderPlan)

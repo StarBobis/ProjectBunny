@@ -541,8 +541,7 @@ public:
 		const DX12IaHashTargetPlan &directPlan,
 		const DX12DrawMatchUsage &drawMatchUsage,
 		const DX12DrawMatchUsage &directDrawMatchUsage,
-		bool directChecksOnly,
-		bool descriptorTrackingNeeded)
+		bool directChecksOnly)
 	{
 		Reset();
 		pipelineState = state;
@@ -563,7 +562,6 @@ public:
 		// Negative draw results are unsafe only when this PSO's own command
 		// lists can observe descriptor contents. A global descriptor-tracking
 		// need from another PSO should not disable IA-only draw miss caching.
-		(void)descriptorTrackingNeeded;
 		negativeCacheSafe = !targetPlanHasDescriptorTargets &&
 			(targetPlan.hasTextureOverrideChecks || !targetPlanHasIaTargets);
 		// The interpreter can cache only misses that prove they did not reach a

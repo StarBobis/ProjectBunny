@@ -1412,14 +1412,11 @@ bool DX12ModCompileDrawDecision(
 	DX12ModGetPipelineStateSkipFlags(
 		pipelineState, nullptr, &skipDraw, &skipDispatch);
 	const bool shaderOverrideSkip = skipDraw && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply);
-	const bool descriptorTrackingNeeded =
-		DX12ModNeedsShaderDescriptorTracking();
 	decision->SetFromTargetPlan(
 		pipelineState, reloadGeneration, activeShaderOverrides,
 		shaderOverrides, shaderOverrideSkip, targetPlan, directTargetPlan,
 		drawMatchUsage, directDrawMatchUsage,
-		directTextureChecksOnly,
-		descriptorTrackingNeeded);
+		directTextureChecksOnly);
 	if (boundPlan) {
 		decision->staticReplacementSnapshot = boundPlan->staticReplacementSnapshot;
 		decision->boundShaderPlan = std::move(boundPlan);
