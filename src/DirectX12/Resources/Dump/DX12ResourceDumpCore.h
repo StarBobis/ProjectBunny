@@ -9,11 +9,6 @@
 class DX12ResourceDumpSafetyUtils
 {
 public:
-	static UINT64 MaxSingleReadbackBytes()
-	{
-		return UINT64_MAX;
-	}
-
 	static UINT MaxTextureSubresourcesForDump()
 	{
 		return static_cast<UINT>(~0u);

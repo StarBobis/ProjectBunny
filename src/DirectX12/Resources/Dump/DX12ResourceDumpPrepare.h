@@ -53,10 +53,6 @@ static bool CreateReadbackForTask(
 		task->skipNote = "copy_size_zero";
 		return false;
 	}
-	if (task->copyBytes > DX12ResourceDumpSafetyUtils::MaxSingleReadbackBytes()) {
-		task->skipNote = "single_readback_too_large";
-		return false;
-	}
 	if (frameReadbackBytes && frameReadbackBudgetBytes > 0 &&
 		*frameReadbackBytes <= frameReadbackBudgetBytes &&
 		task->copyBytes > frameReadbackBudgetBytes - *frameReadbackBytes) {
@@ -246,10 +242,6 @@ static bool FillDescriptorDumpTask(
 		}
 		if (task->copyBytes == UINT64_MAX) {
 			task->skipNote = "copyable_footprints_failed";
-			return false;
-		}
-		if (task->copyBytes > DX12ResourceDumpSafetyUtils::MaxSingleReadbackBytes()) {
-			task->skipNote = "single_readback_too_large";
 			return false;
 		}
 		task->isTexture = true;
