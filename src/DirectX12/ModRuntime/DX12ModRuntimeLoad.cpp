@@ -1256,31 +1256,8 @@ bool CommandListActionHasRuntimeEffect(
 	std::unordered_map<std::wstring, bool> *effectCache,
 	std::set<std::wstring> *visiting)
 {
-	switch (action.kind) {
-	case Bunny::CommandListActionKind::Run:
-		return CommandListHasRuntimeEffect(
-			action.commandList, commandLists, effectCache, visiting);
-	case Bunny::CommandListActionKind::CheckTextureOverride:
-	case Bunny::CommandListActionKind::HandlingSkip:
-	case Bunny::CommandListActionKind::SetIndexBuffer:
-	case Bunny::CommandListActionKind::SetVertexBuffer:
-	case Bunny::CommandListActionKind::SetShaderResource:
-	case Bunny::CommandListActionKind::SetConstantBuffer:
-	case Bunny::CommandListActionKind::SetUnorderedAccessView:
-	case Bunny::CommandListActionKind::Draw:
-	case Bunny::CommandListActionKind::DrawIndexed:
-	case Bunny::CommandListActionKind::DrawAuto:
-	case Bunny::CommandListActionKind::DrawIndexedAuto:
-	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
-	case Bunny::CommandListActionKind::DrawFromCaller:
-	case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
-	case Bunny::CommandListActionKind::DrawInstancedIndirect:
-	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
-	case Bunny::CommandListActionKind::Dispatch:
-	case Bunny::CommandListActionKind::DispatchIndirect:
-		return true;
-	}
-	return true;
+	return action.kind != Bunny::CommandListActionKind::Run ||
+		CommandListHasRuntimeEffect(action.commandList, commandLists, effectCache, visiting);
 }
 
 
