@@ -17,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <thread>
 
 enum D3D12ProcessGateRole
@@ -158,7 +159,7 @@ public:
 		if (fileSize == INVALID_FILE_SIZE || fileSize == 0)
 			goto out_close;
 
-		buffer = new char[fileSize + 1];
+		buffer = new (std::nothrow) char[static_cast<size_t>(fileSize) + 1];
 		if (!buffer)
 			goto out_close;
 
