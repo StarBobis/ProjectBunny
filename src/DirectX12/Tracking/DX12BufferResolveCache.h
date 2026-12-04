@@ -281,9 +281,7 @@ static UINT64 BumpInvalidationEpochLocked()
 
 static DX12BufferResolveCacheInvalidationStats InvalidateResourceRangeChangeLocked(
 	const ResourceRecord *oldRecord,
-	const ResourceRecord *newRecord,
-	const char *reason,
-	ID3D12Resource *resource)
+	const ResourceRecord *newRecord)
 {
 	DX12BufferResolveCacheInvalidationStats stats;
 	const bool oldHasRange = oldRecord && DX12BufferResolveCacheUtils::HasBufferRange(*oldRecord);

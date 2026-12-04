@@ -615,7 +615,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	// range-scoped validity test instead of the coarse epoch.
 	const DX12BufferResolveCacheInvalidationStats invalidation =
 		DX12BufferResolveCacheUtils::InvalidateResourceRangeChangeLocked(
-			&oldRecord, nullptr, "resource_invalidate", resource);
+			&oldRecord, nullptr);
 	if (invalidation.rangeChanged)
 		DX12_PROF_COUNT("Rm.BufferRangeInvalidations");
 }
@@ -897,7 +897,7 @@ void RecordResource(
 	// resolve-epoch bumps that caller-side IA caches key on.
 	const DX12BufferResolveCacheInvalidationStats invalidation =
 		DX12BufferResolveCacheUtils::InvalidateResourceRangeChangeLocked(
-			hadOldRecord ? &oldRecord : nullptr, &record, "resource_record_update", resource);
+			hadOldRecord ? &oldRecord : nullptr, &record);
 	if (invalidation.rangeChanged)
 		DX12_PROF_COUNT("Rm.BufferRangeInvalidations");
 	gResourcesRecordedFromCreate++;
