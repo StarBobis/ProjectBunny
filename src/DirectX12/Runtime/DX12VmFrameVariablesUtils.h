@@ -53,9 +53,9 @@ public:
 			return;
 		DX12MarkStage("frame_var_collect");
 		FrameSnapshot frame;
-		const bool available = CollectFrameSnapshot(swapChain, &frame);
-		sampledDpi.store(available ? migoto::EffectiveDpiApi::System().Read(frame.hwnd) : 0,
-			std::memory_order_relaxed);
+		if (!CollectFrameSnapshot(swapChain, &frame))
+			return;
+		sampledDpi.store(migoto::EffectiveDpiApi::System().Read(frame.hwnd), std::memory_order_relaxed);
 		DX12MarkStage("frame_var_apply");
 		ApplyGlobals(frame);
 	}
