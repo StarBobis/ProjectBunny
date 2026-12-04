@@ -2537,13 +2537,6 @@ uint64_t HashPreSkinMatchSrvKeysForProbe(
 	const std::vector<DX12CurrentComputeUavBinding> &srvs,
 	const Bunny::TextureOverrideConfig &config);
 
-uint64_t MakePreSkinMatchCsInputCacheKey(
-	uint64_t csHash, const DX12PreSkinTextureOverrideCandidate &candidate,
-	UINT64 uavViewBytes,
-	const std::vector<DX12CurrentComputeUavBinding> &uavs,
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const std::vector<DX12CurrentComputeUavBinding> &cbvs,
-	const std::vector<DX12CurrentRootConstants> &rootConstants);
 
 
 bool FindComputeSrvByRegister(

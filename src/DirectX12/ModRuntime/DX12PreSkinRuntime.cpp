@@ -3402,36 +3402,6 @@ bool CanPatchPreSkinVertexCountCbvLocked(
 	return false;
 }
 
-uint64_t MakePreSkinMatchCsInputCacheKey(
-	uint64_t csHash, const DX12PreSkinTextureOverrideCandidate &candidate,
-	UINT64 uavViewBytes,
-	const std::vector<DX12CurrentComputeUavBinding> &uavs,
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const std::vector<DX12CurrentComputeUavBinding> &cbvs,
-	const std::vector<DX12CurrentRootConstants> &rootConstants)
-{
-	uint64_t key = HashCombine64(gReloadGeneration, csHash);
-	key = HashCombine64(key, candidate.identity);
-	key = HashCombine64(key, uavViewBytes);
-	// match_cs_t0_hash style input matching only observes the SRV bindings
-	// for the configured registers. Hash just those instead of the full
-	// binding set: games rewrite unrelated descriptor slots every frame, and
-	// a full-binding key invalidates this cache even when the matching SRV
-	// inputs are unchanged (observed 42/43 candidate dispatches re-probing
-	// every frame). Fall back to the full binding hash when a candidate has
-	// no SRV-hash inputs (the pre-skin path always has them, this is
-	// defensive for the shared log-dedup call site).
-	if (candidate.config && !candidate.config->preSkinMatchCsSrvHashes.empty())
-		key = HashCombine64(key, HashPreSkinMatchSrvKeysForProbe(srvs, *candidate.config));
-	else {
-		key = HashCombine64(key, HashComputeBindingListForProbe(uavs, false));
-		key = HashCombine64(key, HashComputeBindingListForProbe(srvs, true));
-		key = HashCombine64(key, HashComputeCbvListForProbe(cbvs));
-		key = HashCombine64(key, HashComputeRootConstantsForProbe(rootConstants));
-	}
-	return key;
-}
-
 
 uint64_t HashComputeCbvListForProbe(
 	const std::vector<DX12CurrentComputeUavBinding> &cbvs)
