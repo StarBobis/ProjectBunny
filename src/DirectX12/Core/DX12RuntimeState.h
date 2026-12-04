@@ -51,11 +51,36 @@ public:
 	}
 
 	static uint64_t BeginPresent(uint64_t ticks = migoto::GetSystemTicks());
-	static LONG IncrementPresentCount(uint64_t ticks);
+	static LONG IncrementPresentCount(uint64_t ticks, UINT64 renderedSubmissionAtEntry = 0);
 
 	static LONG GetPresentCount()
 	{
 		return presentCount.load(std::memory_order_acquire);
+	}
+
+	static void EnableRenderedRecordingClock()
+	{
+		renderedRecordingClock.store(true, std::memory_order_release);
+	}
+
+	static bool UsesRenderedRecordingClock()
+	{
+		return renderedRecordingClock.load(std::memory_order_acquire);
+	}
+
+	static void MarkRenderedSubmission()
+	{
+		renderedSubmission.fetch_add(1, std::memory_order_release);
+	}
+
+	static UINT64 RenderedSubmissionSerial()
+	{
+		return renderedSubmission.load(std::memory_order_acquire);
+	}
+
+	static LONG GetRenderedFrameCount()
+	{
+		return renderedFrameCount.load(std::memory_order_acquire);
 	}
 
 	static DX12RuntimeMode GetRuntimeMode()
@@ -138,6 +163,11 @@ public:
 			total += frameCounterShards[i].dispatches.exchange(0, std::memory_order_relaxed);
 		return total;
 	}
+
+private:
+	inline static std::atomic<bool> renderedRecordingClock{false};
+	inline static std::atomic<UINT64> renderedSubmission{0};
+	inline static std::atomic<LONG> renderedFrameCount{0};
 };
 
 class DX12InternalReplayState

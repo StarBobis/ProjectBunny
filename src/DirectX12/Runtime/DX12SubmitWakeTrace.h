@@ -7,7 +7,7 @@
 
 namespace DX12SubmitWakeTrace
 {
-enum class Operation { Wait, WaitEx, SetEvent, ReleaseSemaphore, Submit, QueueSignal, QueueWait, PostPresent };
+enum class Operation { Wait, WaitEx, SetEvent, ReleaseSemaphore, Submit, QueueSignal, QueueWait, PostPresent, FenceEvent };
 
 enum class CpuStage {
 	DescriptorCopy, DescriptorCopyRecord, DescriptorCopySimple, DescriptorCopySimpleRecord, CbvRecord,
@@ -17,7 +17,8 @@ enum class CpuStage {
 	OutputMerger, Rasterizer, ExecuteIndirect, ExecuteBundle,
 	CopyDetail, CopyHeapResolve, CopyMirrorSetup, CopyMirrorDriver, CopyVersionProbe,
 	CopySlotStore, CopyPublish, CopyFallback, CopyCommit,
-	CbvDetail, CbvResolve, CbvHash, CbvVersionProbe, CbvStore, CbvMirror, BoundIndexPassthrough, Count
+	CbvDetail, CbvResolve, CbvHash, CbvVersionProbe, CbvStore, CbvMirror, BoundIndexPassthrough,
+	PaletteCopy, PaletteCopySimple, Count
 };
 
 struct Ticket
@@ -31,6 +32,7 @@ extern std::atomic<unsigned> Active;
 extern std::atomic<unsigned> CpuTraceId;
 extern std::atomic<unsigned> DescriptorTraceId;
 Ticket TrackWait(HANDLE handle);
+Ticket BeginFenceEvent();
 Ticket BeginCpuStage(unsigned traceId, CpuStage stage);
 void EndCpuStage(Ticket ticket, CpuStage stage);
 Ticket SelectDescriptorSample(unsigned traceId);
@@ -114,6 +116,7 @@ private:
 };
 #else
 inline Ticket Begin() { return {}; }
+inline Ticket BeginFenceEvent() { return {}; }
 inline void End(Ticket, Operation, const void *, DWORD, const void * = nullptr, UINT64 = 0) {}
 inline Ticket BeginDescriptorSample() { return {}; }
 template<bool Enabled> class DescriptorPart { public: DescriptorPart(Ticket, CpuStage, bool = false) {} };
@@ -121,7 +124,7 @@ class CpuScope { public: explicit CpuScope(CpuStage) {} };
 #endif
 
 std::string Arm(std::wstring_view threadName, unsigned durationMs, bool cpuStages = false,
-	bool descriptorDetails = false, std::wstring_view workerName = {});
+	bool descriptorDetails = false, std::wstring_view workerName = {}, std::wstring_view handoffThreadName = {});
 std::string Status(bool stop = false);
 std::string Read(unsigned traceId, unsigned offset);
 std::string ReadWorkerSamples(unsigned traceId, unsigned offset);

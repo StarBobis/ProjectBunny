@@ -977,6 +977,10 @@ public:
 		if (ResolveHeapSlotFast(cpuHandle,
 				D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES, &resolved)) {
 			DescriptorHeapRecord &heap = *resolved.heap;
+			DescriptorHeapRecord::StateLocks::SlotIdentity identity;
+			if (heap.stateLocks && heap.stateLocks->ObserveSlotIdentity(resolved.slot, &identity) &&
+					!identity.valueId)
+				return false;
 			const bool chunkedErase = heap.stateLocks &&
 				heap.stateLocks->IsActive() &&
 				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess() &&

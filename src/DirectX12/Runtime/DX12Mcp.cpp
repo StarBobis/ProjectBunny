@@ -4,6 +4,7 @@
 #include "Runtime/DX12McpReadback.h"
 #include "Runtime/DX12SubmitWakeTrace.h"
 #include "Runtime/DX12GpuTimeline.h"
+#include "Core/DX12RecordingVariants.h"
 
 #include <sddl.h>
 #include <charconv>
@@ -106,6 +107,8 @@ std::string Status()
 		",\"index_binding_passthrough\":true" +
 		",\"hunting_hud_only\":" + (DX12RuntimeState::IsHuntingHudOnly() ? "true" : "false") +
 		",\"present\":" + std::to_string(DX12RuntimeState::GetPresentCount()) +
+		",\"rendered_frame\":" + std::to_string(DX12RuntimeState::GetRenderedFrameCount()) +
+		",\"rendered_recording_clock\":" + (DX12RuntimeState::UsesRenderedRecordingClock() ? "true" : "false") +
 		",\"hunting\":" + (DX12HuntIsEnabled() ? "true" : "false") +
 		",\"frame_analysis_active\":" + (DX12FrameAnalysis::IsActive() ? "true" : "false") +
 		",\"frame_analysis_path\":" + Quote(frameDir) +
@@ -120,6 +123,8 @@ std::string StageGates()
 	using namespace DX12StageGates;
 	std::string result = "{\"section\":\"DX12Gates\",\"logical_descriptor_reads\":";
 	result += CompleteLogical() ? "true" : "false";
+	result += ",\"logical_view_reads\":";
+	result += CompleteLogicalViews() ? "true" : "false";
 	result += ",\"physical_mirror_reads\":";
 	result += CompleteMirror() ? "true" : "false";
 	result += ",\"items\":[";
@@ -153,7 +158,7 @@ std::string Key(std::string_view key, std::string_view phase, unsigned trigger, 
 		return Error("Mod settings execution is disabled by the active DX12 gates.");
 	if (bits == DX12UiActionBits::FrameAnalysis &&
 		!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory))
-		return Error("Full frame analysis requires descriptor tracking.");
+		return Error("Frame analysis requires descriptor tracking with continuous SRV/UAV views and descriptor history enabled.");
 	auto &hotkeys = DX12HuntingHotkeys::Instance();
 	const auto scope = hotkeys.RemoteScope();
 	if (bits != DX12UiActionBits::InputToggled &&
@@ -204,6 +209,14 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		return Status();
 	if (command == "STAGE_GATES" && fields.size() == 1)
 		return StageGates();
+	if (command == "RECORDING_VARIANTS" && (fields.size() == 1 ||
+		(fields.size() == 2 && unsignedArg(1, flag) && flag <= DX12RecordingVariants::allowedMask))) {
+		if (fields.size() == 2) {
+			DX12RecordingVariants::Set(flag);
+			MigotoCommandVmUtils::SetGlobal(L"$\\dx12perf\\variant", DX12RecordingVariants::ModVisibleMask());
+		}
+		return "{\"mask\":" + std::to_string(DX12RecordingVariants::Mask()) + "}";
+	}
 	if (command == "TIMING_BACKGROUND" && (fields.size() == 1 ||
 		(fields.size() == 2 && unsignedArg(1, flag) && flag <= 1))) {
 		if (fields.size() == 2)
@@ -218,7 +231,7 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		return Key(fields[1], fields[2], argument, flag != 0, swapChain);
 	if (command == "FRAME_METADATA" && fields.size() == 1) {
 		if (!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory))
-			return Error("Full frame analysis requires descriptor tracking.");
+			return Error("Frame analysis requires descriptor tracking with continuous SRV/UAV views and descriptor history enabled.");
 		const auto scope = DX12HuntingHotkeys::Instance().RemoteScope();
 		if (migoto::InputBindingSuppressed(scope, migoto::InputDisableScope::ALL))
 			return Error("The current input settings block frame analysis.");
@@ -318,11 +331,12 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		return TraceEvents(id, offset);
 	if (command == "TRACE_BYTES" && fields.size() == 3 && Number(fields[1], id) && unsignedArg(2, offset))
 		return TraceBytes(id, offset);
-	if (command == "SUBMIT_WAKE_ARM" && fields.size() >= 3 && fields.size() <= 6 && unsignedArg(2, argument) &&
+	if (command == "SUBMIT_WAKE_ARM" && fields.size() >= 3 && fields.size() <= 7 && unsignedArg(2, argument) &&
 		(fields.size() < 4 || (unsignedArg(3, flag) && flag <= 1)) &&
 		(fields.size() < 5 || (unsignedArg(4, offset) && offset <= 1)))
 		return DX12SubmitWakeTrace::Arm(Wide(fields[1]), argument, flag != 0, offset != 0,
-			fields.size() == 6 ? Wide(fields[5]) : std::wstring{});
+			fields.size() >= 6 ? Wide(fields[5]) : std::wstring{},
+			fields.size() == 7 ? Wide(fields[6]) : std::wstring{});
 	if (command == "SUBMIT_WAKE_STATUS" && fields.size() == 1)
 		return DX12SubmitWakeTrace::Status();
 	if (command == "SUBMIT_WAKE_STOP" && fields.size() == 1)

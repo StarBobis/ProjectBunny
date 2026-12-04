@@ -222,7 +222,7 @@ bool DX12WriteInheritedSrv(ID3D12Device *device, DX12InheritedComputeView &bindi
 		}
 		return true;
 	};
-	if (!DX12StageGates::CompleteLogical() || !DX12StageGates::CompleteMirror() ||
+	if (!DX12StageGates::CompleteLogicalViews() || !DX12StageGates::CompleteMirror() ||
 		!Shadow::ResolveHeapSlotFast(binding.source.ptr, heapType, &slot) || !slot.heap->stateLocks ||
 		!slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &identity) || !identity.valueId)
 		return clear();
@@ -296,7 +296,7 @@ static bool WriteInheritedUav(ID3D12Device *device, DX12InheritedComputeView &bi
 		return !conflicts(binding.resource.Get(), 0);
 	Shadow::ResolvedHeapSlot slot;
 	DescriptorHeapRecord::StateLocks::SlotIdentity identity;
-	if (!DX12StageGates::CompleteLogical() || !Shadow::ResolveHeapSlotFast(binding.source.ptr, heapType, &slot) ||
+	if (!DX12StageGates::CompleteLogicalViews() || !Shadow::ResolveHeapSlotFast(binding.source.ptr, heapType, &slot) ||
 		!slot.heap->stateLocks || !slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &identity) || !identity.valueId)
 		return clear();
 	if (binding.version == identity.version)
@@ -443,7 +443,9 @@ bool DX12BoundTableSource(ID3D12Device *device, const DX12SimulateContext &state
 {
 	const bool sampler = range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
 	auto *heap = sampler ? state.samplerHeap : state.cbvSrvUavHeap;
-	if (!heap || range.rootParameterIndex >= std::size(state.computeRootTables) || !DX12StageGates::CompleteLogical())
+	const bool covered = range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ?
+		DX12StageGates::CompleteLogical() : DX12StageGates::CompleteLogicalViews();
+	if (!heap || range.rootParameterIndex >= std::size(state.computeRootTables) || !covered)
 		return false;
 	const auto &bound = graphics ? state.graphicsRootTables[range.rootParameterIndex] : state.computeRootTables[range.rootParameterIndex];
 	const auto start = heap->GetGPUDescriptorHandleForHeapStart().ptr;

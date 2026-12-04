@@ -16,6 +16,7 @@ public:
 	inline static bool dumpPending = false;
 	inline static UINT captureFramesRemaining = 0;
 	inline static std::atomic<LONG> fastStateFlags{ 0 };
+	inline static std::atomic<UINT64> fastCapturingSession{0};
 	inline static wchar_t path[MAX_PATH] = {};
 	inline static FILE *log = nullptr;
 	inline static unsigned long long lineNo = 0;
@@ -37,12 +38,18 @@ public:
 			flags |= FLAG_CAPTURE_REQUESTED;
 		if (capturing)
 			flags |= FLAG_CAPTURING;
+		fastCapturingSession.store(capturing ? captureId : 0, std::memory_order_release);
 		fastStateFlags.store(flags, std::memory_order_release);
 	}
 
 	static LONG GetFastFlags()
 	{
 		return fastStateFlags.load(std::memory_order_acquire);
+	}
+
+	static UINT64 CapturingSessionFast()
+	{
+		return fastCapturingSession.load(std::memory_order_acquire);
 	}
 
 	static bool Begin()

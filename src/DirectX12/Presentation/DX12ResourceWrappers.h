@@ -2,6 +2,8 @@
 // Split from DX12Wrapper.cpp; COM wrapper class definitions (inline).
 #pragma once
 
+#include <cstring>
+
 #include "DX12WrapperCore.h"
 
 namespace DX12WrapperDetail
@@ -14,6 +16,8 @@ namespace DX12WrapperDetail
 			: WrapperBase(resource)
 		{
 			mResource = resource;
+			if (!interfaceTable.load(std::memory_order_relaxed))
+				interfaceTable.store(GetInterfaceTable(static_cast<ID3D12Resource *>(this)), std::memory_order_release);
 			RegisterWrapperPointer(static_cast<ID3D12Object*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12DeviceChild*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12Pageable*>(this));
@@ -300,6 +304,27 @@ namespace DX12WrapperDetail
 		std::array<IaHashCacheEntry, 8> mIaHashCache = {};
 
 		ResourceRecord *GetResourceRecord() override { return &mRecord; }
+
+		static ID3D12Resource *TryUnwrap(ID3D12Resource *resource)
+		{
+			const void *table = interfaceTable.load(std::memory_order_acquire);
+			if (!resource || !table || GetInterfaceTable(resource) != table)
+				return nullptr;
+			// Only this final wrapper publishes its ID3D12Resource interface table.
+			// The caller already owns the resource reference for the barrier.
+			return static_cast<ResourceWrapper *>(resource)->mResource;
+		}
+
+	private:
+		static const void *GetInterfaceTable(ID3D12Resource *resource)
+		{
+			// A Windows COM interface starts with its method-table pointer.
+			const void *table;
+			std::memcpy(&table, resource, sizeof(table));
+			return table;
+		}
+
+		inline static std::atomic<const void *> interfaceTable{nullptr};
 	};
 
 	class HeapWrapper final : public ID3D12Heap, public WrapperBase

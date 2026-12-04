@@ -39,6 +39,8 @@ hunting = 2
 
 热开启描述符记录和镜像后，会从已有堆的后续写入开始采集。D3D12 无法补读已经错过的槽位内容。需要完整记录或镜像的替换和抓取要求从设备创建开始持续覆盖，MCP 的 `logical_descriptor_reads` 和 `physical_mirror_reads` 可核对。切换描述符写入与镜像时，加载器仍保留堆地址索引，用于定位已有堆。
 
+仅关闭 `descriptor_cbv` 时，SRV、UAV 等视图仍可供录制期查询，MCP 的 `logical_view_reads` 会显示这些视图是否持续覆盖。CBV 覆盖已有视图时会清除旧槽记录。若计算或抓帧需要读取原生描述符表中的 CBV，请开启 `descriptor_cbv` 并重新启动游戏。
+
 | 测试范围 | 开关 |
 | --- | --- |
 | 读取 Mod INI、构建规则 | `mod_load` |
@@ -50,11 +52,16 @@ hunting = 2
 | Draw 的直接绑定、旧批量镜像、直接绑定失败时拒绝绘制 | `mod_draw_srv_direct`、`mod_draw_srv_legacy`、`mod_draw_srv_direct_strict` |
 | 描述符堆注册和逻辑记录总开关 | `descriptor_heap`、`descriptor_logical` |
 | 各类型逻辑写入 | `descriptor_cbv`、`descriptor_srv`、`descriptor_uav`、`descriptor_rtv`、`descriptor_dsv`、`descriptor_sampler`、`descriptor_feedback` |
-| 逻辑拷贝、版本快速比较、完整 F8 的描述符历史 | `descriptor_copy_ranges`、`descriptor_copy_simple`、`descriptor_version_probe`、`descriptor_history` |
+| 逻辑拷贝和版本快速比较 | `descriptor_copy_ranges`、`descriptor_copy_simple`、`descriptor_version_probe` |
+| F8 和 MCP 抓帧使用的描述符历史 | `descriptor_history` |
+| 原生骨骼缓冲视图 | `descriptor_native_palette_views` |
+| 普通贴图拷贝主动计算内容哈希 | `texture_hash_eager` |
 | CPU 镜像分配和写入 | `descriptor_mirror`、`mirror_writes`、`mirror_cbv`、`mirror_srv`、`mirror_uav`、`mirror_feedback` |
 | 两种物理镜像拷贝、CBV 延后重建 | `mirror_copy_ranges`、`mirror_copy_simple`、`mirror_defer_cbv` |
 
 测「只加载、不执行」时，可以设 `mod_load = 1`、`mod_execute = 0`。单测逻辑记录和物理镜像时，先打开 `descriptor_heap`，再分别开 `descriptor_logical` 或 `descriptor_mirror`。关闭版本快速比较时，底层仍会避免发布没有变化的值。关闭任何一段逻辑记录后，依赖完整记录的抓帧和描述符读取会停用。关闭镜像子阶段后，需要完整镜像的 SRV 替换和 PreSkin 应用会停用。游戏原生 D3D12 调用仍照常提交。
+
+`texture_hash_eager` 默认开启。关闭后，普通贴图拷贝仍按提交顺序使旧哈希失效，运行时查到缺失哈希后会在后续合法的拷贝或状态转换处按需采样。狩猎、着色器转储、F8 和 MCP 定点采集保留自身的采集行为。依赖原生贴图内容哈希的模组可能要等一次后续采样才能匹配。
 
 ## 快捷键、命令列表和抓取
 
@@ -89,6 +96,10 @@ Mod 键可以用 `tap`、`press` 和 `release`。对 Hold 键使用一对 press/
 
 使用 `dx12_capture(metadata_only=true)` 可以采集帧时间线和绑定，不执行 F8 的资源文件读回。需要资源内容时再选择定点缓冲区读回或原生 F8 文件抓取。
 
+F8 和 MCP 的帧抓取需要启用 `descriptor_history`，从下一个 Present 边界开始记录一帧的描述符历史。关闭常态 CBV 记录后，抓取仍可使用连续记录的 SRV、UAV 等视图元数据。历史以捕获开始时可用的视图为起点，未记录的绑定可能显示为未知。
+
+给使用原生 GPU 骨骼快照和贴图直绑的模组设置 `descriptor_native_palette_views = 1` 时，DX12 关闭全局槽记录和物理镜像，保留原生骨骼生产者需要的缓冲 SRV、UAV 槽信息。该模式在启动时确定。通过 F10 关闭 `descriptor_heap` 后，需重启游戏才能恢复原生视图跟踪。任意描述符槽匹配、旧贴图换绑和完整 F8 使用常规模式。
+
 `dx12_frame_timeline` 读取 F8 中的 draw/dispatch 顺序、命令列表、PSO、着色器、资源与输出绑定，并统计各阶段着色器关联的调用次数。`dx12_bindings(call_index=...)` 可分页查看某次调用的全部已记录绑定。`dx12_command_list_execution` 用 resource_trace 的 submit 事件号读取该次提交中的录制步骤，包括 GPU 拷贝、资源转换、PSO 和输出设置。
 
 `dx12_draw_plan` 按 IB hash、原始索引起点和索引数提取匹配的 Draw。每个结果带着色器哈希、输入缓冲区、目标 PS 贴图槽和可放进 INI 的 `ps_hash0` 至 `ps_hash3` 条件。同一寄存器上的 VS 专用贴图会被排除。旧抓帧没有记录着色器可见性，对应的候选贴图列在 `unverified_textures`。提供覆盖同一次 F8 的 `trace_id` 时，可核对提交与队列。只有命令列表和调用顺序吻合，或匹配唯一时才填入提交。
@@ -116,6 +127,8 @@ python scripts/dx12-draw-plan.py FrameAnalysis-001 --ib e86cea62 --first-index 4
 
 TIMING 构建中，调用 `dx12_submit_wake_trace` 按 Windows 线程名采集，默认观察 `SRPSubmitThread` 四秒。探针在采集期间标记目标线程的单对象等待、同一进程内对相同句柄执行的 `SetEvent` 和 `ReleaseSemaphore`、原始 `ExecuteCommandLists`、队列 `Signal`／`Wait` 调用和 Present 后的帧序号。默认不记录这些事件。达到时限或容量后会停止，也可调用 `dx12_submit_wake_stop` 提前停止。
 
+`handoff` 可增加一个等待线程。线程也可用 `#` 加 Windows 线程 ID 指定，适用于本进程中没有线程名的工作线程。设置 `handoff` 后，探针还记录 `SetEventOnCompletion` 的事件句柄、Fence 和目标值，及信号线程累计消耗的 CPU 时间。
+
 用 `dx12_submit_wake_status` 读取采集状态、等待对象类型及 QPC 频率，再用 `dx12_submit_wake_events` 按 `trace_id` 和 `next_offset` 分页读取。等待和发信号端都提供线程名和原生调用栈的模块偏移。比较同句柄和 QPC 可缩小唤醒来源，句柄别名、其他进程或内核发信号需另有证据。队列 `Wait` 的开始和结束时间表示 CPU 调用边界。
 
 开启 `cpu_stages` 时，每次提交附带同一个 CPU 线程自上次提交以来的阶段调用次数和 QPC 累计时间，覆盖描述符、屏障、资源拷贝、PSO 和命令录制。窗口内第一次提交只覆盖探针启动后的部分。`queue_type` 使用 D3D12 队列类型枚举，可按 Fence 地址和值关联 Direct、Compute 和 Copy 队列。CPU 阶段记录关闭时，发出或返回队列命令的时间仍可用于查看提交顺序。
@@ -126,9 +139,25 @@ TIMING 构建中，调用 `dx12_submit_wake_trace` 按 Windows 线程名采集�
 
 TIMING 版默认保留帧时间，显示性能 HUD 时会记录 API 明细。需要在 HUD 关闭时采集这些明细，可调用 `dx12_timing_background`，或在 `[System]` 下设置 `timing_background = 1`。
 
+逐帧 `DX12FramePulse`、帧阶段日志和贴图槽诊断在性能 HUD、后台计时或调试日志开启时输出。普通运行仍在内存中累计帧时间。
+
 ## 读取 GPU 命令时间戳
 
+`dx12_recording_variants` 可在同一进程内切换录制性能试验，无需重载模组。掩码 `1` 选择预处理后的 INI 变量键，`2` 选择原生槽布局缓存，`4` 同时选择屏障批处理和分片包装对象缓存，`8` 提供模组自己的可选变体位。`16` 单独选择屏障批处理，`32` 单独选择分片包装对象缓存。这两个诊断位不传给 INI 变量 `$\dx12perf\variant`。省略掩码时只读当前值，`0` 使用基线路径。实测选中的掩码可保存为 `[System]` 的 `recording_variants`，下一次启动时生效。
+
+`64` 在帧率对照时启用此前的屏障重复解包和纹理快照复制方式。它的值不传给模组的 INI 变量。
+
+计算命令的分支计划和常量参数槽位在加载或 F10 时生成，变量在执行该条命令时读取。录制期缓冲状态表在后续有效转换上更新已有条目。对照时可用 `128` 恢复计算命令的逐条解释，用 `256` 恢复状态条目的删除和重插。两项可以独立切换。
+
+普通 INI 条件里的括号分组和 `&&`、`||` 组合，在加载或 F10 时可编译成录制用的判断计划。录制时读取变量当前值。掩码 `512` 可让这些分组条件走共用 INI 求值器，用于同一进程对照。
+
+掩码 `1024` 可让旧式资源屏障通过包装对象注册表解包，用于和资源包装对象直接解包的录制耗时对照。
+
 `dx12_gpu_timeline` 在指定的 1 至 4 次 Present 内，对 Direct、Compute 和支持时间戳的 Copy 队列插入标记。Draw、Dispatch、拷贝、清屏、屏障等条目保留命令列表、提交编号、参数和起止 GPU tick。使用队列频率计算区间长度，支持时可用校准后的 QPC 对齐 CPU 提交。队列批次保留原本的命令列表顺序。
+
+提交批次的 `cpu_latest_list_close_qpc` 记录该批次中已观察到的最后一个命令列表关闭时点。比较关闭到提交准备的间隔时，可用 `observed_list_closes` 与提交列表数核对覆盖情况。
+
+命中模组替换时，时间线还可返回带 `label` 的内部命令，包括计算着色器段名、IB/VB 取样、门控参数复制和替换绘制。这些区间可以嵌套在原生 Draw、Dispatch 或提交区间中。统计 GPU 耗时请按同一队列的时间区间合并，避免重复累计外层和内层。
 
 `waits` 开启时，`QueueWait` 也有独立的 GPU 时间戳区间。其参数包含 Fence 目标值、CPU 入队时观察到的已完成值和调用结果。标记本身会经过 GPU 调度。可结合 `dx12_submit_wake_trace` 中同地址、同值的 Signal，核对生产队列和提交时刻。
 

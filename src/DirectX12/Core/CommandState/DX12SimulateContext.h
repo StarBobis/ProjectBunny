@@ -345,6 +345,7 @@ public:
 	bool streamOutputTracked = false;
 	UINT streamOutputMask = 0;
 	std::shared_ptr<DX12RecordingBufferSnapshots> recordingBufferSnapshots;
+	bool recordedGraphicsWork = false;
 	std::shared_ptr<DX12StoreCbv::Recording> storeCbv;
 	bool recordingClosed = false;
 	std::shared_ptr<DX12RecordingComputeResources> recordingComputeResources;

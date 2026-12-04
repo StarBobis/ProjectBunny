@@ -40,6 +40,7 @@
 #include "DX12CustomShaderPipeline.h"
 #include "DX12CustomShaderDevice.h"
 #include "DX12ResourceAliasStore.h"
+#include "DX12NativePaletteUploads.h"
 // The mod-runtime fragments below used to be spliced in at fixed line numbers,
 // each one placed after the declarations it happened to need. Every one of them
 // is self-contained now (see dev_tests/check_header_selfcontained.ps1), so the
@@ -1434,22 +1435,20 @@ uint64_t GetPreSkinCsHash(const Bunny::TextureOverrideConfig &config);
 
 
 bool IsComputePreSkinTextureOverride(const Bunny::TextureOverrideConfig &config);
-void DX12ConfigureNativePaletteTracking(bool enabled);
+void DX12ConfigureNativePaletteTracking(bool enabled, bool gpuHistory = false);
+void DX12PrewarmNativeGpuPalettePool(IDXGISwapChain *swapChain);
 bool DX12ObserveNativePalette(ID3D12GraphicsCommandList *commandList,
 	const Bunny::TextureOverrideConfig &config, const DX12CurrentComputeUavBinding &palette,
-	std::vector<unsigned char> &packet);
-struct DX12NativeDrawPaletteUpload
-{
-	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-	UINT64 resourceOffset = 0;
-	UINT byteWidth = 0;
-	UINT stride = 0;
-};
+	std::vector<unsigned char> &packet, UINT64 *sourceGeneration = nullptr, DX12NativeDrawPaletteUpload *gpu = nullptr);
+void DX12PublishNativePaletteRecording(ID3D12GraphicsCommandList *commandList,
+	const Bunny::TextureOverrideConfig &config, UINT64 sourceGeneration, UINT64 reloadGeneration,
+	UINT stride, const std::vector<unsigned char> &bytes);
 void DX12PublishNativeDrawPalette(
 	const DX12DescriptorSummary &output, UINT64 reloadGeneration, UINT stride,
-	std::vector<unsigned char> bytes);
+	std::vector<unsigned char> bytes, DX12NativeDrawPaletteUpload gpu = {}, uint32_t role = 0, uint32_t peer = 0);
 bool DX12AcquireNativeDrawPalette(ID3D12Device *device, const D3D12_VERTEX_BUFFER_VIEW &view,
-	DX12NativeDrawPaletteUpload *upload);
+	DX12NativeDrawPaletteUpload *upload, bool previousFrame = false, ID3D12GraphicsCommandList *consumer = nullptr,
+	bool peer = false);
 
 
 class DX12PreSkinCandidateIdentityUtils
@@ -1784,7 +1783,7 @@ void BuildDx12CompiledTextureOverridePlans(
 	std::unordered_map<uint32_t, DX12CompiledTextureOverridePlan> *compiledPlans);
 
 DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
-	const std::vector<Bunny::CommandListAction> &actions);
+	const std::vector<Bunny::CommandListAction> &actions, bool computeParameters = false);
 
 void BuildDx12CompiledShaderOverridePlans(
 	const Bunny::ShaderOverrideMap &shaderOverrides,
@@ -2078,6 +2077,21 @@ void BuildDx12TextureOverrideSectionIds(
 	std::unordered_map<std::wstring, uint32_t> *sectionIds);
 
 
+inline void BindDx12RunTargets(DX12InterpretedTextureActionsPlan &plan,
+	const std::vector<Bunny::CommandListAction> &actions,
+	const DX12CommandExecutionRuntimeSnapshot &snapshot)
+{
+	for (size_t i = 0; i < actions.size(); ++i) {
+		const auto &action = actions[i];
+		if (action.kind != Bunny::CommandListActionKind::Run)
+			continue;
+		if (plan.runTargets.empty())
+			plan.runTargets.resize(actions.size());
+		if (const auto found = snapshot.commandLists.find(action.commandList); found != snapshot.commandLists.end())
+			plan.runTargets[i] = found->second;
+	}
+}
+
 inline std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot>
 BuildDx12CommandExecutionRuntimeSnapshot(
 	const Bunny::ResourceMap &resources,
@@ -2113,9 +2127,13 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	snapshot->commandListPreRuntimeEffect = commandListPreRuntimeEffect;
 	snapshot->commandListPostRuntimeEffect = commandListPostRuntimeEffect;
 	for (const auto &item : commandLists) {
-		snapshot->commandLists.emplace(
-			item.first,
-			std::make_shared<const Bunny::CommandListConfig>(item.second));
+		snapshot->commandLists.emplace(item.first, std::make_shared<const Bunny::CommandListConfig>(item.second));
+	}
+	for (const auto &[name, config] : snapshot->commandLists) {
+		auto plan = BuildDx12InterpretedTextureActionsPlan(config->actions,
+			Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(config->section));
+		BindDx12RunTargets(plan, config->actions, *snapshot);
+		snapshot->commandListActionPlans.emplace(config.get(), std::move(plan));
 	}
 	auto makeTriggered = [](
 		const std::shared_ptr<const Bunny::TextureOverrideConfig> &config,
@@ -2158,6 +2176,18 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 				LookupRuntimeEffect(textureOverridePostRuntimeEffect, config.section),
 				false,
 				0);
+			if (config.matchIndexedDraw) {
+				if (config.hash && config.hasMatchFirstIndex && config.hasMatchIndexCount &&
+					config.matchFirstIndex.op == Bunny::NumericMatchOp::Equal &&
+					config.matchIndexCount.op == Bunny::NumericMatchOp::Equal && config.matchIndexCount.value) {
+					triggered.indexBuffer = true;
+					const auto range = snapshot->IndexedRangeKey(config.matchFirstIndex.value, config.matchIndexCount.value);
+					snapshot->independentIndexedOverrides[range][config.hash].push_back(triggered);
+					snapshot->independentIndexedRanges |= DX12IndependentIndexedDrawRangeBit(
+						config.matchFirstIndex.value, config.matchIndexCount.value);
+				}
+				continue;
+			}
 			if (config.dimensions) {
 				snapshot->textureOverridesByUsage[config.dimensions->usage].push_back(triggered);
 				snapshot->hasBufferDimensionRules |= config.dimensions->SupportsType(D3D12_RESOURCE_DIMENSION_BUFFER);
@@ -2208,9 +2238,11 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		auto planIt = compiledTextureOverridePlans.find(item.second);
 		if (planIt == compiledTextureOverridePlans.end())
 			continue;
-		snapshot->compiledTextureOverridePlans.emplace(
-			item.first,
-			std::make_shared<const DX12CompiledTextureOverridePlan>(planIt->second));
+		auto plan = std::make_shared<DX12CompiledTextureOverridePlan>(planIt->second);
+		if (const auto config = snapshot->textureOverridesBySectionId.find(item.second);
+			plan->hasUnsupportedCommandActions && config != snapshot->textureOverridesBySectionId.end())
+			BindDx12RunTargets(plan->interpretedActions, config->second->actions, *snapshot);
+		snapshot->compiledTextureOverridePlans.emplace(item.first, std::move(plan));
 	}
 	for (const auto &item : compiledShaderOverridePlans) {
 		snapshot->compiledShaderOverridePlans.emplace(

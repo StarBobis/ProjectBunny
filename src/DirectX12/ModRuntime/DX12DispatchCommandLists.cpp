@@ -3,8 +3,12 @@
 #include "Config/DX12CpuCommandLists.h"
 #include "DX12ShaderFixIndex.h"
 
+struct DX12DispatchList : Bunny::PhasedCommandList {
+	DX12InterpretedTextureActionsPlan prePlan, postPlan;
+};
+
 struct DX12DispatchPrograms {
-	std::unordered_map<std::wstring, Bunny::PhasedCommandList> lists;
+	std::unordered_map<std::wstring, DX12DispatchList> lists;
 	DX12CustomShaderElementMap shaders;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 };
@@ -200,6 +204,10 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 		std::erase_if(body->second.post, declaration);
 	}
 	// Capture the game tables and root addresses before Dispatch, including on frames without a live readback.
+	for (auto &[name, body] : programs->lists) {
+		body.prePlan = BuildDx12InterpretedTextureActionsPlan(body.pre, true);
+		body.postPlan = BuildDx12InterpretedTextureActionsPlan(body.post, true);
+	}
 	const auto bindsSlot = [](const auto &action) {
 		return action.kind == Bunny::CommandListActionKind::SetConstantBuffer ||
 			action.kind == Bunny::CommandListActionKind::SetShaderResource ||
@@ -419,10 +427,15 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		caller.computeDispatchSucceeded = computeSucceeded;
 		return completed;
 	};
+	const bool prepared = !DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::InterpretComputeActions);
+	const auto applyPrepared = [prepared](const DX12DispatchList &body, bool post, MigotoCommandVmUtils::State &vm,
+		size_t &index, const Bunny::CommandListAction &action) {
+		return prepared && (post ? body.postPlan : body.prePlan).ApplyComputeAction(vm, index, action);
+	};
 	const auto phase = [&](bool post) {
 		const auto run = [&](const std::wstring &root) {
 			return Bunny::RunPhasedCommandList(plan.programs->lists, root, post, frameFor,
-				[](const auto &) { return true; }, apply, 0, runChild);
+				[](const auto &) { return true; }, apply, 0, runChild, applyPrepared);
 		};
 		if (plan.direct && !run(*plan.direct))
 			return;

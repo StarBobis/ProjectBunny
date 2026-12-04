@@ -11,6 +11,8 @@ struct Draw {
 	Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
 	Microsoft::WRL::ComPtr<ID3D12Resource> arguments;
 	UINT offset = 0;
+	UINT maxCount = 1;
+	UINT countOffset = 0;
 	std::shared_ptr<const DX12IndexedDrawBounds> bounds;
 	bool ValidateIndexRange(ID3D12GraphicsCommandList *list, UINT capacity) const;
 	void Execute(ID3D12GraphicsCommandList *list) const;

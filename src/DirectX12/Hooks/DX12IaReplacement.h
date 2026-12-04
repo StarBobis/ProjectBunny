@@ -4,7 +4,9 @@
 // Split out of DX12Hooks.h; include that umbrella header from existing code.
 
 #include "../DX12Core.h"
+#include "Config/DX12CpuCommandLists.h"
 #include "Runtime/DX12IndirectCommand.h"
+#include "Runtime/DX12GpuTimeline.h"
 
 #include "Nektra/NktHookLib.h"
 #include "util_min.h"
@@ -345,7 +347,10 @@ public:
 		std::optional<DX12OrderedDrawBatch> batch;
 		size_t batchFirst = 0;
 		size_t batchLast = 0;
-		for (size_t index = first; index < (std::min)(end, replacement.draws.size()); ++index) {
+		const size_t last = (std::min)(end, replacement.draws.size());
+		const DX12GpuTimeline::Scope gpu(commandList, DX12GpuTimeline::Kind::ModDraw, L"replacement draws",
+			originalDraw ? originalDraw->indexCount : 0, first < last ? last - first : 0);
+		for (size_t index = first; index < last; ++index) {
 			const auto &draw = replacement.draws[index];
 			if (draw.beforeOriginal != beforeOriginal)
 				continue;
@@ -1534,6 +1539,8 @@ public:
 	{
 		if (!commandList || !replacement)
 			return false;
+		if (replacement->gpuDrawGate)
+			return ExecuteGpuGatedIndexedBatch(commandList, draw, *replacement, runtimeState, callbacks);
 		if (replacement->gameShaders.empty() && !replacement->HasPostDrawCommands() &&
 			replacement->draws.size() == 1 && replacement->draws.front().fromCaller &&
 			replacement->draws.front().preferDirectBatch) {
@@ -1716,6 +1723,95 @@ public:
 		DX12_PROF_CPU_STAGE(
 			"IaReplacement", "apply_post_override", draw.indexed ? 1u : 0u, 1,
 			DX12_DIAG_ELAPSED_US(applySegmentBegin));
+		return true;
+	}
+
+	static bool ExecuteGpuGatedIndexedBatch(ID3D12GraphicsCommandList *list,
+		const DX12IaDrawInvocation &original, const DX12ModIaReplacement &replacement,
+		const DX12SimulateContext &runtime, const DX12IaReplacementExecutorCallbacks &callbacks)
+	{
+		const auto &gate = *replacement.gpuDrawGate;
+		const auto &draws = replacement.draws;
+		const auto &ib = replacement.indexBuffer;
+		const UINT capacity = migoto::IndexCount(ib.SizeInBytes, 0, ib.Format);
+		if (!gate.buffer || !runtime.independentComputeAllowed || !original.indexed || !runtime.ia.hasIndexBuffer ||
+			!callbacks.drawIndexedInstanced || !callbacks.setIndexBuffer || !callbacks.setVertexBuffers ||
+			!replacement.hasIndexBuffer || !ib.BufferLocation || !capacity || draws.empty() ||
+			replacement.indirectDrawPreparationFailed || !replacement.gameShaders.empty() ||
+			!replacement.dispatches.empty() || !replacement.drawSrvPatches.empty() ||
+			!replacement.postCommandLists.empty() || !replacement.queuedPostTextureOverrides.empty() ||
+			(replacement.dynamicDrawPost && replacement.dynamicDrawPost->hasPost))
+			return false;
+		if (!replacement.vertexBuffers.empty() &&
+			(replacement.vertexBufferStartSlot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
+				replacement.vertexBuffers.size() > D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - replacement.vertexBufferStartSlot))
+			return false;
+		if (std::any_of(replacement.vertexBuffers.begin(), replacement.vertexBuffers.end(), [](const auto &view) {
+				return !view.BufferLocation || !view.SizeInBytes || !view.StrideInBytes;
+			}) || std::any_of(draws.begin(), draws.end(), [capacity](const auto &draw) {
+				return !draw.indexed || draw.autoCount || draw.fromCaller ||
+					draw.requiresCallerPipeline || draw.callerPipeline || draw.blendFactorMask ||
+					(!draw.indirect && (!draw.count || draw.start > capacity || draw.count > capacity - draw.start));
+			}))
+			return false;
+
+		DX12ModFlushDrawSrvReplacement(list);
+		// The bounds shader must run unconditionally. If it cannot be recorded,
+		// let the caller draw the game geometry with its existing bindings.
+		for (const auto &draw : draws) {
+			if (draw.indirect && !draw.indirect->ValidateIndexRange(list, capacity))
+				return false;
+		}
+		std::optional<DX12OrderedDrawBatch> batch;
+		if (std::any_of(draws.begin(), draws.end(), [](const auto &draw) {
+				return draw.orderedSrvPatches && !draw.orderedSrvPatches->empty();
+			})) {
+			batch.emplace();
+			const bool ready = draws.size() == 2 ?
+				draws[0].batchWithNext && draws[0].preferDirectBatch &&
+					DX12ModPrepareOrderedDrawBatch(list, replacement, draws[0], draws[1], *batch) :
+				draws[0].directBatchDrawCount == draws.size() &&
+					DX12ModPrepareDirectDrawGroup(list, replacement, 0, draws.size(), *batch);
+			if (!ready || !batch->direct) {
+				if (!replacement.geometryOnSrvFailure)
+					return false;
+				batch.reset();
+			}
+		}
+
+		DX12ActiveIaState originalIa;
+		DX12IaReplacementBindingExecutor::SaveViews(runtime.ia, originalIa);
+		DX12InternalReplayScope replay;
+		list->SetPredication(gate.buffer.Get(), gate.offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+		{
+			const DX12GpuTimeline::Scope gpu(list, DX12GpuTimeline::Kind::ModDraw, L"predicated original",
+				original.indexCount, 1);
+			DX12IaReplacementDrawExecutor(list, callbacks).ExecuteOriginalDraw(original);
+		}
+		const DX12GpuTimeline::Scope gpu(list, DX12GpuTimeline::Kind::ModDraw, L"predicated replacement",
+			original.indexCount, draws.size());
+		list->SetPredication(gate.buffer.Get(), gate.offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
+		DX12IaReplacementBindingExecutor bindings(list, callbacks);
+		bindings.Apply(replacement);
+		for (size_t i = 0; i < draws.size(); ++i) {
+			const auto &draw = draws[i];
+			if (batch)
+				DX12ModBindOrderedDrawBatch(list, *batch, i);
+			DX12IaReplacementDrawScope replacementScope;
+			if (callbacks.recordReplacementDraw)
+				callbacks.recordReplacementDraw(true);
+			if (draw.indirect)
+				draw.indirect->Execute(list);
+			else
+				callbacks.drawIndexedInstanced(list, draw.count,
+					draw.explicitInstances ? draw.instanceCount : original.instanceCount,
+					draw.start, draw.baseVertex, draw.explicitInstances ? draw.firstInstance : original.firstInstance);
+		}
+		list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+		if (batch)
+			DX12ModRestoreOrderedDrawBatch(list, *batch);
+		bindings.Restore(replacement, originalIa);
+		DX12_PROF_COUNT("Rm.GpuGatedIndexedBatches");
 		return true;
 	}
 

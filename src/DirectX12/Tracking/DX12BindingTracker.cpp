@@ -1630,9 +1630,25 @@ public:
 	}
 };
 
+namespace
+{
+struct NativePaletteRangePlan
+{
+	DX12RootDescriptorRangeSummary range;
+	UINT64 srvRegisters = 0;
+};
+
+struct NativePaletteTablePlan
+{
+	UINT root = 0;
+	std::vector<NativePaletteRangePlan> ranges;
+};
+}
+
 bool DX12BindingTracker::CollectNativePaletteBindings(ID3D12GraphicsCommandList *commandList, UINT64 srvMask,
 	std::vector<DX12CurrentComputeUavBinding> &uavs, std::vector<DX12CurrentComputeUavBinding> &srvs)
 {
+	DX12_PROF_STAGE_SCOPE(NativePaletteCollectBindings);
 	uavs.clear();
 	srvs.clear();
 	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(commandList);
@@ -1640,18 +1656,42 @@ bool DX12BindingTracker::CollectNativePaletteBindings(ID3D12GraphicsCommandList 
 		return false;
 	auto *signature = runtime->computeRootSignature;
 	static thread_local Microsoft::WRL::ComPtr<ID3D12RootSignature> retainedSignature;
-	static thread_local DX12RootSignatureSummary summary;
-	if (retainedSignature.Get() != signature) {
+	static thread_local UINT64 retainedSrvMask = 0;
+	static thread_local std::vector<NativePaletteTablePlan> tables;
+	if (retainedSignature.Get() != signature || retainedSrvMask != srvMask) {
+		DX12RootSignatureSummary summary;
 		if (!DX12GetRootSignatureSummary(signature, &summary) || !summary.parsed)
 			return false;
+		tables.clear();
+		for (const auto &parameter : summary.parameters) {
+			if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
+				parameter.rootParameterIndex >= MaxRootParameters)
+				continue;
+			NativePaletteTablePlan table;
+			table.root = parameter.rootParameterIndex;
+			for (const auto &range : parameter.ranges) {
+				if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+					table.ranges.push_back({range, 0});
+				} else if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV) {
+					UINT64 registers = 0;
+					for (UINT64 slots = srvMask; slots; slots &= slots - 1) {
+						const UINT slot = std::countr_zero(slots);
+						if (slot >= range.baseShaderRegister && slot - range.baseShaderRegister < range.numDescriptors)
+							registers |= UINT64{1} << slot;
+					}
+					if (registers)
+						table.ranges.push_back({range, registers});
+				}
+			}
+			if (!table.ranges.empty())
+				tables.push_back(std::move(table));
+		}
 		retainedSignature = signature;
+		retainedSrvMask = srvMask;
 	}
 
-	for (const auto &parameter : summary.parameters) {
-		const UINT root = parameter.rootParameterIndex;
-		if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
-			root >= MaxRootParameters)
-			continue;
+	for (const auto &plannedTable : tables) {
+		const UINT root = plannedTable.root;
 		const auto &table = runtime->computeRootTables[root];
 		if (!table.valid)
 			continue;
@@ -1659,17 +1699,16 @@ bool DX12BindingTracker::CollectNativePaletteBindings(ID3D12GraphicsCommandList 
 		if (!DX12BindingTrackerQueryCacheUtils::ResolveRuntimeTableHeap(*runtime, table, &heap))
 			return false;
 		const UINT64 base = (table.baseDescriptor.ptr - heap.gpuStart) / heap.increment;
-		for (const auto &range : parameter.ranges) {
+		for (const auto &plannedRange : plannedTable.ranges) {
+			const auto &range = plannedRange.range;
 			const bool srv = range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-			if (!srv && range.rangeType != D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
-				continue;
 			const UINT count = DX12BindingTrackerQuery::DescriptorCountForRange(heap, base, range);
 
 			const auto append = [&](UINT offset) {
 				const UINT descriptorOffset = range.effectiveOffset + offset;
 				const SIZE_T handle = heap.cpuStart + static_cast<SIZE_T>(base + descriptorOffset) * heap.increment;
 				DX12CurrentComputeUavBinding binding{};
-				if (!DX12FindDescriptorSummaryByCpuHandle(handle, &binding.descriptor) ||
+				if (!DX12FindNativePaletteView(handle, &binding.descriptor) ||
 					binding.descriptor.kind != (srv ? DescriptorKind::SRV : DescriptorKind::UAV))
 					return;
 				binding.rootParameterIndex = root;
@@ -1685,9 +1724,9 @@ bool DX12BindingTracker::CollectNativePaletteBindings(ID3D12GraphicsCommandList 
 				(srv ? srvs : uavs).push_back(std::move(binding));
 			};
 			if (srv) {
-				for (UINT64 slots = srvMask; slots; slots &= slots - 1) {
+				for (UINT64 slots = plannedRange.srvRegisters; slots; slots &= slots - 1) {
 					const UINT slot = std::countr_zero(slots);
-					if (slot >= range.baseShaderRegister && slot - range.baseShaderRegister < count)
+					if (slot - range.baseShaderRegister < count)
 						append(slot - range.baseShaderRegister);
 				}
 			} else {
@@ -2048,7 +2087,7 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 				out = &localUavs; kind = "UAV";
 			} else if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV) {
 				out = &localSrvs; kind = "SRV";
-			} else if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+			} else if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV && DX12StageGates::CompleteLogical()) {
 				out = &localCbvs; kind = "CBV";
 			} else {
 				continue;

@@ -125,17 +125,18 @@ bool DX12ModPrepareDirectCallerDraw(ID3D12GraphicsCommandList *commandList,
 bool DX12ModPrepareDirectDrawGroup(ID3D12GraphicsCommandList *commandList,
 	const DX12ModIaReplacement &base, size_t first, size_t count, DX12OrderedDrawBatch &batch)
 {
-	constexpr size_t maxDraws = 16;
 	if (!commandList || commandList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) || count < 3 || count > maxDraws ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) || count < 3 ||
 		first > base.draws.size() || count > base.draws.size() - first)
 		return false;
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
 	device.Attach(AcquireModDevice(commandList));
 	if (!device)
 		return false;
-	std::array<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>, maxDraws> merged;
-	std::array<DX12DirectDrawPatches, maxDraws> patches;
+	std::vector<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>> merged;
+	if (!base.drawSrvPatches.empty())
+		merged.resize(count);
+	std::vector<DX12DirectDrawPatches> patches(count);
 	for (size_t index = 0; index < count; ++index) {
 		const auto &draw = base.draws[first + index];
 		if (!CanBatchIndexedDraw(draw) || !draw.orderedSrvPatches || draw.orderedSrvPatches->empty())
@@ -147,7 +148,7 @@ bool DX12ModPrepareDirectDrawGroup(ID3D12GraphicsCommandList *commandList,
 			patches[index] = merged[index];
 		}
 	}
-	if (!DX12PrepareDirectDrawBatch(device.Get(), commandList, std::span(patches).first(count), batch))
+	if (!DX12PrepareDirectDrawBatch(device.Get(), commandList, patches, batch))
 		return false;
 	DX12_PROF_COUNT("Rm.DirectDrawGroups");
 	return true;

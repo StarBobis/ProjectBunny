@@ -126,16 +126,15 @@ static bool CaptureAllowedForCaller(const void *caller)
 	}
 
 	wchar_t name[MAX_PATH] = {};
-	bool allowed = false;
-	if (GetModuleFileNameW(module, name, MAX_PATH)) {
+	static const HMODULE processModule = GetModuleHandleW(nullptr);
+	bool allowed = module == processModule;
+	if (!allowed && GetModuleFileNameW(module, name, MAX_PATH)) {
 		const wchar_t *base = wcsrchr(name, L'\\');
 		base = base ? base + 1 : name;
-		// Allowlist of the game's own modules; anything else (NVIDIA
-		// Streamline/DLSS, overlays, capture tools) is skipped.
+		// Unity games can issue Unmap from shared engine and script modules.
 		allowed =
 			_wcsicmp(base, L"UnityPlayer.dll") == 0 ||
-			_wcsicmp(base, L"GameAssembly.dll") == 0 ||
-			_wcsicmp(base, L"ZenlessZoneZero.exe") == 0;
+			_wcsicmp(base, L"GameAssembly.dll") == 0;
 		if (!allowed) {
 			// Rate-limited diagnostic so the guard's effect is visible in the
 			// log (one line per skipped module).

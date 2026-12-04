@@ -2,6 +2,8 @@
 // Split from DX12Presentation.h; keep declarations in the layer that owns them.
 #pragma once
 
+#include "../Core/DX12RecordingVariants.h"
+
 #include "DXGIHookRuntime.h"
 #include "../Core/Models/DX12PipelineStream.h"
 #include "../ModRuntime/DX12CustomCompute.h"
@@ -254,26 +256,61 @@ public:
 		*result = storage;
 	}
 
-	static void UnwrapResourceBarrier(
+	static bool UnwrapResourceBarrier(
 		const D3D12_RESOURCE_BARRIER *source,
 		D3D12_RESOURCE_BARRIER *storage)
 	{
 		if (!source || !storage)
-			return;
+			return false;
 		*storage = *source;
 		switch (storage->Type) {
 		case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
-			storage->Transition.pResource = UnwrapResource(source->Transition.pResource);
-			break;
+			storage->Transition.pResource = DX12Wrapper::UnwrapBarrierResource(source->Transition.pResource);
+			return storage->Transition.pResource != source->Transition.pResource;
 		case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
-			storage->Aliasing.pResourceBefore = UnwrapResource(source->Aliasing.pResourceBefore);
-			storage->Aliasing.pResourceAfter = UnwrapResource(source->Aliasing.pResourceAfter);
-			break;
+			storage->Aliasing.pResourceBefore = DX12Wrapper::UnwrapBarrierResource(source->Aliasing.pResourceBefore);
+			storage->Aliasing.pResourceAfter = DX12Wrapper::UnwrapBarrierResource(source->Aliasing.pResourceAfter);
+			return storage->Aliasing.pResourceBefore != source->Aliasing.pResourceBefore ||
+				storage->Aliasing.pResourceAfter != source->Aliasing.pResourceAfter;
 		case D3D12_RESOURCE_BARRIER_TYPE_UAV:
-			storage->UAV.pResource = UnwrapResource(source->UAV.pResource);
-			break;
+			storage->UAV.pResource = DX12Wrapper::UnwrapBarrierResource(source->UAV.pResource);
+			return storage->UAV.pResource != source->UAV.pResource;
 		default:
-			break;
+			return false;
+		}
+	}
+
+	static bool TranslateChangedResourceBarrier(const D3D12_RESOURCE_BARRIER &source,
+		D3D12_RESOURCE_BARRIER &result)
+	{
+		switch (source.Type) {
+		case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION: {
+			auto *resource = DX12Wrapper::UnwrapBarrierResource(source.Transition.pResource);
+			if (resource == source.Transition.pResource)
+				return false;
+			result = source;
+			result.Transition.pResource = resource;
+			return true;
+		}
+		case D3D12_RESOURCE_BARRIER_TYPE_ALIASING: {
+			auto *before = DX12Wrapper::UnwrapBarrierResource(source.Aliasing.pResourceBefore);
+			auto *after = DX12Wrapper::UnwrapBarrierResource(source.Aliasing.pResourceAfter);
+			if (before == source.Aliasing.pResourceBefore && after == source.Aliasing.pResourceAfter)
+				return false;
+			result = source;
+			result.Aliasing = {before, after};
+			return true;
+		}
+		case D3D12_RESOURCE_BARRIER_TYPE_UAV: {
+			auto *resource = DX12Wrapper::UnwrapBarrierResource(source.UAV.pResource);
+			if (resource == source.UAV.pResource)
+				return false;
+			result = source;
+			result.UAV.pResource = resource;
+			return true;
+		}
+		default:
+			return false;
 		}
 	}
 
@@ -290,41 +327,44 @@ public:
 			return;
 		DX12_PROF_COUNT("Rm.BarrierUnwrap");
 		DX12_PROF_ADD_ITEMS("Rm.BarrierUnwrap", static_cast<LONG64>(count));
+		const unsigned variants = DX12RecordingVariants::Mask();
+		const bool reuseProbe = DX12RecordingVariants::UseBarrierBatchProbe(variants);
+		const bool repeatProbe = (variants & static_cast<unsigned>(DX12RecordingVariants::Option::RepeatRecordingWork)) != 0;
 		// Keep native-only arrays zero-copy. Once a wrapper is found, unwrap
 		// the suffix directly: probing it first would duplicate every lookup.
 		for (UINT i = 0; i < count; ++i) {
-			const D3D12_RESOURCE_BARRIER &barrier = source[i];
-			ID3D12Resource *before = nullptr;
-			ID3D12Resource *after = nullptr;
-			switch (barrier.Type) {
-			case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
-				before = barrier.Transition.pResource;
-				after = UnwrapResource(before);
-				break;
-			case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
-				before = barrier.Aliasing.pResourceBefore;
-				after = UnwrapResource(before);
-				if (after == before) {
-					before = barrier.Aliasing.pResourceAfter;
-					after = UnwrapResource(before);
+			D3D12_RESOURCE_BARRIER translated;
+			if (reuseProbe) {
+				if (!UnwrapResourceBarrier(&source[i], &translated))
+					continue;
+			} else if (!repeatProbe) {
+				if (!TranslateChangedResourceBarrier(source[i], translated))
+					continue;
+			} else {
+				const auto &barrier = source[i];
+				bool changed = false;
+				switch (barrier.Type) {
+				case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
+					changed = DX12Wrapper::UnwrapBarrierResource(barrier.Transition.pResource) != barrier.Transition.pResource;
+					break;
+				case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
+					changed = DX12Wrapper::UnwrapBarrierResource(barrier.Aliasing.pResourceBefore) != barrier.Aliasing.pResourceBefore ||
+						DX12Wrapper::UnwrapBarrierResource(barrier.Aliasing.pResourceAfter) != barrier.Aliasing.pResourceAfter;
+					break;
+				case D3D12_RESOURCE_BARRIER_TYPE_UAV:
+					changed = DX12Wrapper::UnwrapBarrierResource(barrier.UAV.pResource) != barrier.UAV.pResource;
+					break;
 				}
-				break;
-			case D3D12_RESOURCE_BARRIER_TYPE_UAV:
-				before = barrier.UAV.pResource;
-				after = UnwrapResource(before);
-				break;
-			default:
-				break;
+				if (!changed)
+					continue;
+				UnwrapResourceBarrier(&barrier, &translated);
 			}
-			if (after == before)
-				continue;
 
 			storage->resize(count);
 			for (UINT previous = 0; previous < i; ++previous)
 				(*storage)[previous] = source[previous];
-			// Only the first changed barrier is probed twice. No cross-call
-			// pointer cache is introduced; wrapper lifetime stays with Unwrap.
-			for (UINT remaining = i; remaining < count; ++remaining)
+			(*storage)[i] = translated;
+			for (UINT remaining = i + 1; remaining < count; ++remaining)
 				UnwrapResourceBarrier(&source[remaining], &(*storage)[remaining]);
 			*result = storage->data();
 			return;
@@ -391,6 +431,7 @@ public:
 		std::vector<ID3D12CommandList*> heapUnwrapped;
 		ID3D12CommandList *const *activeCommandLists = commandLists;
 		if (commandLists && numCommandLists) {
+			DX12_PROF_STAGE_SCOPE(QueueSubmitListUnwrap);
 			ID3D12CommandList **unwrapped = stackUnwrapped;
 			if (numCommandLists > ARRAYSIZE(stackUnwrapped)) {
 				heapUnwrapped.resize(numCommandLists);
@@ -540,6 +581,7 @@ public:
 			return swapChain->Present(syncInterval, flags);
 		}
 		DX12MarkStage("present_enter");
+		const auto renderedAtEntry = DX12RuntimeState::RenderedSubmissionSerial();
 		const uint64_t frameTicks = DX12RuntimeState::BeginPresent();
 		DX12ResourceDumpGpuCopy::DrainRetiredCopies();
 
@@ -593,7 +635,7 @@ public:
 				}
 			}
 			DX12_DIAG_QPC_RESET(sliceBegin);
-			DX12RuntimeState::IncrementPresentCount(frameTicks);
+			DX12RuntimeState::IncrementPresentCount(frameTicks, SUCCEEDED(skipHr) ? renderedAtEntry : 0);
 			DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 			if (SUCCEEDED(skipHr))
 				if (!keysProcessed)
@@ -651,7 +693,7 @@ public:
 			return hr;
 		}
 		DX12_DIAG_QPC_RESET(sliceBegin);
-		DX12RuntimeState::IncrementPresentCount(frameTicks);
+		DX12RuntimeState::IncrementPresentCount(frameTicks, renderedAtEntry);
 		DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 		DX12_PROF_ADD_US("Present.post_original_runtime", DX12_DIAG_ELAPSED_US(sliceBegin));
 
@@ -697,6 +739,7 @@ public:
 			return swapChain->Present1(syncInterval, flags, presentParameters);
 		}
 		DX12MarkStage("present_enter");
+		const auto renderedAtEntry = DX12RuntimeState::RenderedSubmissionSerial();
 		const uint64_t frameTicks = DX12RuntimeState::BeginPresent();
 		DX12ResourceDumpGpuCopy::DrainRetiredCopies();
 
@@ -741,7 +784,7 @@ public:
 				}
 			}
 			DX12_DIAG_QPC_RESET(sliceBegin);
-			DX12RuntimeState::IncrementPresentCount(frameTicks);
+			DX12RuntimeState::IncrementPresentCount(frameTicks, SUCCEEDED(skipHr) ? renderedAtEntry : 0);
 			DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 			if (SUCCEEDED(skipHr))
 				if (!keysProcessed)
@@ -797,7 +840,7 @@ public:
 			return hr;
 		}
 		DX12_DIAG_QPC_RESET(sliceBegin);
-		DX12RuntimeState::IncrementPresentCount(frameTicks);
+		DX12RuntimeState::IncrementPresentCount(frameTicks, renderedAtEntry);
 		DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 		DX12_PROF_ADD_US("Present.post_original_runtime", DX12_DIAG_ELAPSED_US(sliceBegin));
 
@@ -868,14 +911,23 @@ public:
 		ID3D12CommandList *stackUnwrapped[8];
 		ID3D12CommandList *const *activeCommandLists = commandLists;
 		std::vector<ID3D12CommandList*> heapUnwrapped;
+		const bool trackRendered = DX12RuntimeState::UsesRenderedRecordingClock() && !DX12InternalReplayState::IsActive();
+		bool submittedGraphics = false;
 		if (commandLists && numCommandLists) {
+			DX12_PROF_STAGE_SCOPE(QueueSubmitListUnwrap);
 			ID3D12CommandList **dest = stackUnwrapped;
 			if (numCommandLists > 8) {
 				heapUnwrapped.resize(numCommandLists);
 				dest = heapUnwrapped.data();
 			}
-			for (UINT i = 0; i < numCommandLists; ++i)
+			for (UINT i = 0; i < numCommandLists; ++i) {
 				dest[i] = UnwrapCommandList(commandLists[i]);
+				if (trackRendered && !submittedGraphics) {
+					const auto *state = DX12CommandListRuntime::GetStatePtrFast(
+						static_cast<ID3D12GraphicsCommandList *>(dest[i]));
+					submittedGraphics = state && state->recordedGraphicsWork;
+				}
+			}
 			activeCommandLists = dest;
 		}
 		DX12_PROF_ADD_US("Queue.unwrap_command_lists", DX12_DIAG_ELAPSED_US(unwrapBegin));
@@ -885,6 +937,8 @@ public:
 			activeCommandLists,
 			original ? original : DirectQueueExecuteCommandLists,
 			RegisterSubmittedCommandListDirect);
+		if (submittedGraphics)
+			DX12RuntimeState::MarkRenderedSubmission();
 		DX12ModOnQueueSubmit();
 		DX12_PROF_ADD_US("Queue.wrapper_total", DX12_DIAG_ELAPSED_US(totalBegin));
 	}
@@ -1179,21 +1233,32 @@ public:
 		DX12_PROF_API_SCOPE(ResetCommandList);
 		ID3D12CommandAllocator *unwrappedAllocator = UnwrapCommandAllocator(allocator);
 		ID3D12PipelineState *unwrappedInitialState = UnwrapPipelineState(initialState);
-		HRESULT hr = original ?
-			original(commandList, unwrappedAllocator, unwrappedInitialState) :
-			commandList->Reset(unwrappedAllocator, unwrappedInitialState);
+		HRESULT hr;
+		{
+			DX12_PROF_STAGE_SCOPE(ResetCommandListNative);
+			hr = original ? original(commandList, unwrappedAllocator, unwrappedInitialState) :
+				commandList->Reset(unwrappedAllocator, unwrappedInitialState);
+		}
 		if (SUCCEEDED(hr)) {
-			DX12ReadbackForgetRecording(commandList);
-			if (runtimeState)
-				DX12CommandListRuntime::Reset(runtimeState, unwrappedInitialState);
-			else
-				DX12CommandListRuntime::Reset(commandList, unwrappedInitialState);
-			DX12CommandListLifecycle::Reset(commandList, unwrappedInitialState);
+			{
+				DX12_PROF_STAGE_SCOPE(ResetCommandListRecording);
+				DX12ReadbackForgetRecording(commandList);
+				if (runtimeState)
+					DX12CommandListRuntime::Reset(runtimeState, unwrappedInitialState);
+				else
+					DX12CommandListRuntime::Reset(commandList, unwrappedInitialState);
+			}
+			{
+				DX12_PROF_STAGE_SCOPE(ResetCommandListLifecycle);
+				DX12CommandListLifecycle::Reset(commandList, unwrappedInitialState);
+			}
+			DX12_PROF_STAGE_SCOPE(ResetCommandListInitialPipeline);
 			if (!runtimeState)
 				runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
 			if (runtimeState) {
 				runtimeState->recordingClosed = false;
 				runtimeState->recordingAllocator = unwrappedAllocator;
+				runtimeState->recordedGraphicsWork = false;
 			}
 			DX12CommandListStateCapture::ApplyInitialPipeline(commandList, runtimeState, unwrappedInitialState);
 		}
@@ -1206,10 +1271,18 @@ public:
 		DX12CommandListHookSignatures::CloseCommandList original)
 	{
 		DX12_PROF_API_SCOPE(CloseCommandList);
-		if (runtimeState.recordingComputeResources)
+		DX12_PROF_STAGE_SCOPE(CloseCommandList);
+		if (runtimeState.recordingComputeResources) {
+			DX12_PROF_STAGE_SCOPE(CloseFinalizeComputeResources);
 			DX12FinishRecordingComputeResources(commandList, *runtimeState.recordingComputeResources);
-		const HRESULT result = original ? original(commandList) : commandList->Close();
+		}
+		HRESULT result;
+		{
+			DX12_PROF_STAGE_SCOPE(CloseCommandListNative);
+			result = original ? original(commandList) : commandList->Close();
+		}
 		if (SUCCEEDED(result)) {
+			DX12_PROF_STAGE_SCOPE(ClosePublishRecordingState);
 			runtimeState.recordingClosed = true;
 			runtimeState.storeCbv.reset();
 		}

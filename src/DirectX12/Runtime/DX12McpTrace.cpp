@@ -29,6 +29,7 @@ struct Event
 	DWORD thread = 0;
 	unsigned submission = 0;
 	unsigned sample = 0;
+	uint32_t indexHash = 0;
 	std::array<void *, 12> stack{};
 	USHORT stackSize = 0;
 };
@@ -128,12 +129,19 @@ std::string DescribeEvent(const Event &event, unsigned id)
 			result += ',';
 		result += Pointer(event.stack[i]);
 	}
-	return result + "]}";
+	result += ']';
+	if (event.indexHash) {
+		char hash[9];
+		sprintf_s(hash, "%08x", event.indexHash);
+		result += ",\"ib_hash\":" + Quote(hash);
+	}
+	return result + "}";
 }
 }
 
 void Record(Operation operation, const void *list, const void *resource, const void *source,
-	UINT64 offset, UINT64 sourceOffset, UINT64 size, UINT64 arg0, UINT64 arg1, UINT64 arg2, const void *sample)
+	UINT64 offset, UINT64 sourceOffset, UINT64 size, UINT64 arg0, UINT64 arg1, UINT64 arg2, const void *sample,
+	uint32_t indexHash)
 {
 	std::lock_guard lock(traceLock);
 	if (!Tracing.load(std::memory_order_relaxed))
@@ -143,6 +151,7 @@ void Record(Operation operation, const void *list, const void *resource, const v
 		return;
 	}
 	Event event{operation, list, resource, source, offset, sourceOffset, size, arg0, arg1, arg2};
+	event.indexHash = indexHash;
 	if (collectStacks && !list) {
 		event.stackSize = CaptureStackBackTrace(1, static_cast<DWORD>(event.stack.size()),
 			event.stack.data(), nullptr);

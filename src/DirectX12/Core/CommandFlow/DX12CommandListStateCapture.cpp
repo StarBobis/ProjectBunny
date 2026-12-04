@@ -6,6 +6,7 @@
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
+#include "ModRuntime/DX12DirectDrawSrv.h"
 #include <d3d12.h>
 #include <unordered_map>
 #include <wrl/implements.h>
@@ -62,6 +63,7 @@ void DX12ReleaseAllocatorPipelines(ID3D12CommandAllocator *allocator)
 {
 	if (pipelineOwners.load(std::memory_order_relaxed))
 		allocator->SetPrivateDataInterface(recordedPipelinesKey, nullptr);
+	DX12ResetRecordedStreamBuffers(allocator);
 }
 
 

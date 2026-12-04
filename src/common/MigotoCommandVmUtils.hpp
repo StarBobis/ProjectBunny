@@ -271,6 +271,11 @@ public:
 
 		static bool ValidSyntax(const std::wstring &value) { return ValidSyntax(value, {}); }
 
+		static std::shared_ptr<const migoto::logical::Plan> AnalyzeSyntax(const std::wstring &value)
+		{
+			return BuildPlan(value);
+		}
+
 		static unsigned BindingProperties(const std::wstring &value, std::uint64_t *readIaSlots = nullptr)
 		{
 			if (value.find(L"->") == value.npos)
@@ -1228,17 +1233,21 @@ public:
 		return text.empty() || text[0] != L'$' ? L"" : text;
 	}
 
-	static double *FindLocal(ExpressionContext context, const std::wstring &name)
+	static double *FindLocal(ExpressionContext context, const std::wstring &name,
+		const std::wstring *preparedQualified = nullptr)
 	{
 		if (!context.localScopes || name.size() < 2 || name[0] != L'$' || name[1] == L'\\')
 			return nullptr;
 		std::wstring qualified;
+		const std::wstring *key = preparedQualified;
 		for (auto scope = context.localScopes->rbegin(); scope != context.localScopes->rend(); ++scope) {
 			if (scope->empty())
 				continue;
-			if (!context.iniNamespace.empty() && qualified.empty())
+			if (!key && !context.iniNamespace.empty()) {
 				qualified = migoto::NamespacedVariable(name, context.iniNamespace);
-			auto found = scope->find(qualified.empty() ? name : qualified);
+				key = &qualified;
+			}
+			auto found = scope->find(key && !key->empty() ? *key : name);
 			if (found != scope->end())
 				return &found->second;
 		}
@@ -1339,15 +1348,32 @@ public:
 		return read(VariableStore::current);
 	}
 
-	static auto FindGlobal(const GlobalVariables &globals, const std::wstring &name, std::wstring_view iniNamespace)
+	static auto FindGlobal(const GlobalVariables &globals, const std::wstring &name, std::wstring_view iniNamespace,
+		const std::wstring *preparedQualified = nullptr)
 		-> std::unordered_map<std::wstring, double>::const_iterator
 	{
 		if (!iniNamespace.empty() && name.size() > 1 && name[0] == L'$' && name[1] != L'\\') {
-			const auto found = globals.values.find(migoto::NamespacedVariable(name, iniNamespace));
+			const auto found = preparedQualified ? globals.values.find(*preparedQualified) :
+				globals.values.find(migoto::NamespacedVariable(name, iniNamespace));
 			if (found != globals.values.end())
 				return found;
 		}
 		return globals.values.find(name);
+	}
+
+	static double ReadPreparedUserVariable(ExpressionContext context, const std::wstring &name,
+		const std::wstring *qualified)
+	{
+		if (const auto *local = FindLocal(context, name, qualified))
+			return *local;
+		const auto read = [&](const GlobalVariables &globals) {
+			const auto it = FindGlobal(globals, name, context.iniNamespace, qualified);
+			return it == globals.values.end() ? 0.0 : it->second;
+		};
+		if (context.initializing)
+			return read(*context.initializing);
+		std::lock_guard lock(VariableStore::globalsMutex);
+		return read(VariableStore::current);
 	}
 
 	static std::wstring ResolveGlobalName(const std::wstring &name, std::wstring_view iniNamespace)

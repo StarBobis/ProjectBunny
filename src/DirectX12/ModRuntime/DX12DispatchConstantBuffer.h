@@ -38,7 +38,8 @@ namespace DX12IndirectCommand { struct Draw; }
 class DX12IndexedDrawBounds {
 public:
 	static std::shared_ptr<const DX12IndexedDrawBounds> ForDevice(ID3D12Device *device);
-	void Record(ID3D12GraphicsCommandList *list, ID3D12Resource *page, UINT offset, UINT capacity) const;
+	void Record(ID3D12GraphicsCommandList *list, ID3D12Resource *page, UINT offset, UINT capacity,
+		UINT maxCount, UINT countOffset) const;
 
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
@@ -50,7 +51,7 @@ private:
 class DX12GpuDrawArgumentPage {
 public:
 	bool Capture(ID3D12GraphicsCommandList *list, DX12ComputeBufferSource source,
-		UINT byteOffset, DX12IndirectCommand::Draw &draw);
+		UINT byteOffset, UINT bytes, DX12IndirectCommand::Draw &draw, bool reserveCount = false);
 private:
 	Microsoft::WRL::ComPtr<ID3D12Resource> page;
 	UINT used = 0;

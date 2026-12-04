@@ -8,7 +8,9 @@
 #include "../DX12Runtime.h"
 #include "../DX12Resources.h"
 #include "../DX12Presentation.h"
+#include "../Core/DX12RecordingVariants.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -25,6 +27,18 @@ namespace DX12WrapperDetail
 	inline std::atomic<UINT64> gWrapperRegistryGeneration{1};
 	inline std::unordered_map<IUnknown*, WrapperBase*> gIdentityMap;
 	inline std::unordered_map<IUnknown*, WrapperBase*> gWrapperMap;
+	inline constexpr UINT kWrapperPointerSlots = 256;
+	struct alignas(64) WrapperPointerEpoch
+	{
+		std::atomic<UINT64> generation{1};
+	};
+	inline std::array<WrapperPointerEpoch, kWrapperPointerSlots> gWrapperPointerEpochs;
+
+	inline UINT WrapperPointerSlot(IUnknown *object)
+	{
+		const UINT_PTR address = reinterpret_cast<UINT_PTR>(object) >> 4;
+		return static_cast<UINT>(address ^ (address >> 8) ^ (address >> 16)) & (kWrapperPointerSlots - 1);
+	}
 
 	// Wrapper creation is serialized per identity shard, not on one global
 	// mutex. The registry maps are already protected by gWrapperLock, so a
@@ -528,6 +542,14 @@ namespace DX12WrapperDetail
 
 	class WrapperBase
 	{
+		struct UnwrapCacheEntry
+		{
+			IUnknown *wrapper = nullptr;
+			IUnknown *object = nullptr;
+			UINT64 generation = 0;
+			UINT64 modeEpoch = 0;
+		};
+
 	public:
 		explicit WrapperBase(IUnknown *object)
 			: WrapperBase(object, true)
@@ -580,8 +602,15 @@ namespace DX12WrapperDetail
 			if (mRegistryEntriesRemoved)
 				return;
 			bool removed = false;
-			for (size_t i = 0; i < mWrapperPointers.size(); ++i)
-				removed = gWrapperMap.erase(mWrapperPointers[i]) != 0 || removed;
+			for (IUnknown *pointer : mWrapperPointers) {
+				if (gWrapperMap.erase(pointer)) {
+					if (DX12RecordingVariants::UseWrapperPointerCache(DX12RecordingVariants::Mask())) {
+						DX12_PROF_STAGE_SCOPE(WrapperPointerEpochWrite);
+						gWrapperPointerEpochs[WrapperPointerSlot(pointer)].generation.fetch_add(1, std::memory_order_release);
+					}
+					removed = true;
+				}
+			}
 			if (mIdentity) {
 				std::unordered_map<IUnknown*, WrapperBase*>::iterator it = gIdentityMap.find(mIdentity);
 				if (it != gIdentityMap.end() && it->second == this) {
@@ -608,7 +637,9 @@ namespace DX12WrapperDetail
 			if (ref != 0)
 				return ref;
 
+			DX12_DIAG_QPC(lockBegin);
 			AcquireSRWLockExclusive(&gWrapperLock);
+			const auto lockWait = DX12_DIAG_ELAPSED_US(lockBegin);
 			// A concurrent FindByIdentity/FindByWrapperPointer may have
 			// retained the wrapper (RetainForLookupLocked) while we were
 			// decrementing; the object must stay alive for it. Re-check
@@ -619,6 +650,7 @@ namespace DX12WrapperDetail
 			if (stillZero)
 				RemoveRegistryEntriesLocked();
 			ReleaseSRWLockExclusive(&gWrapperLock);
+			DX12_PROF_ADD_US("Stage.WrapperRegistryWriteLock", lockWait);
 			if (stillZero)
 				delete this;
 			return ref;
@@ -647,22 +679,21 @@ namespace DX12WrapperDetail
 		{
 			if (!wrapperPointer)
 				return;
+			DX12_DIAG_QPC(lockBegin);
 			AcquireSRWLockExclusive(&gWrapperLock);
+			const auto lockWait = DX12_DIAG_ELAPSED_US(lockBegin);
 			gWrapperMap[wrapperPointer] = this;
 			mWrapperPointers.push_back(wrapperPointer);
-			// Registrations MUST bump the registry generation. UnwrapObject's
-			// TLS cache also stores negative entries (native pointer -> same
-			// pointer), and destruction-side invalidation cannot see native
-			// COM frees: if a native object at address A dies and a new
-			// wrapper is later registered at the same address A, another
-			// thread's stale (A -> A) entry would hand the wrapper pointer to
-			// code expecting the native object (ABA). The bump is inside the
-			// exclusive lock, so UnwrapObject's find + generation re-read
-			// under the shared lock stay airtight: any registration either
-			// precedes the find (visible in the map) or follows the re-read
-			// (visible as a newer generation on the next lookup).
+			// A negative cache entry can outlive a native object at this address.
+			// Invalidate its stripe at registration as well as removal, within the
+			// same registry lock used to read the mapping on a cache miss.
+			if (DX12RecordingVariants::UseWrapperPointerCache(DX12RecordingVariants::Mask())) {
+				DX12_PROF_STAGE_SCOPE(WrapperPointerEpochWrite);
+				gWrapperPointerEpochs[WrapperPointerSlot(wrapperPointer)].generation.fetch_add(1, std::memory_order_release);
+			}
 			gWrapperRegistryGeneration.fetch_add(1, std::memory_order_release);
 			ReleaseSRWLockExclusive(&gWrapperLock);
+			DX12_PROF_ADD_US("Stage.WrapperRegistryWriteLock", lockWait);
 		}
 
 		static WrapperBase *FindByIdentity(IUnknown *object)
@@ -700,37 +731,36 @@ namespace DX12WrapperDetail
 			if (!object)
 				return nullptr;
 
-			struct UnwrapCacheEntry
-			{
-				IUnknown *wrapper = nullptr;
-				IUnknown *object = nullptr;
-				UINT64 generation = 0;
-			};
-			// Direct-mapped TLS cache: one pointer compare per lookup in the
-			// common case, no lock and no linear scan. 64 slots comfortably
-			// cover the working set of a single API call (e.g. a ResourceBarrier
-			// batch) without thrashing.
-			static constexpr UINT kCacheSlots = 64;
-			static thread_local UnwrapCacheEntry cache[kCacheSlots];
-
-			const UINT64 generation =
-				gWrapperRegistryGeneration.load(std::memory_order_acquire);
-			const UINT cacheSlot = static_cast<UINT>(
-				(reinterpret_cast<UINT_PTR>(object) >> 4) & (kCacheSlots - 1));
-			UnwrapCacheEntry &entry = cache[cacheSlot];
-			if (entry.wrapper == object && entry.generation == generation)
+			// A cache hit only cares about changes to mappings in the same stripe.
+			// Unrelated transient wrappers must not invalidate a whole barrier batch.
+			static thread_local UnwrapCacheEntry stripedCache[kWrapperPointerSlots];
+			static thread_local UnwrapCacheEntry legacyCache[64];
+			const UINT64 mode = DX12RecordingVariants::State();
+			const bool striped = DX12RecordingVariants::UseWrapperPointerCache(static_cast<unsigned>(mode));
+			const UINT64 modeEpoch = striped ? mode & ~uint64_t{DX12RecordingVariants::allowedMask} : 0;
+			const UINT cacheSlot = striped ? WrapperPointerSlot(object) :
+				static_cast<UINT>((reinterpret_cast<UINT_PTR>(object) >> 4) & 63);
+			const auto &epoch = striped ? gWrapperPointerEpochs[cacheSlot].generation : gWrapperRegistryGeneration;
+			const UINT64 generation = epoch.load(std::memory_order_acquire);
+			UnwrapCacheEntry &entry = striped ? stripedCache[cacheSlot] : legacyCache[cacheSlot];
+			if (entry.wrapper == object && entry.generation == generation && entry.modeEpoch == modeEpoch &&
+				(!striped || DX12RecordingVariants::State() == mode))
 				return entry.object;
 
+			DX12_PROF_STAGE_SCOPE(WrapperUnwrapMiss);
+			DX12_DIAG_QPC(lockBegin);
 			AcquireSRWLockShared(&gWrapperLock);
+			const auto lockWait = DX12_DIAG_ELAPSED_US(lockBegin);
 			std::unordered_map<IUnknown*, WrapperBase*>::iterator it = gWrapperMap.find(object);
 			IUnknown *result = it != gWrapperMap.end() ? it->second->mObject : object;
-			const UINT64 resolvedGeneration =
-				gWrapperRegistryGeneration.load(std::memory_order_relaxed);
+			const UINT64 resolvedGeneration = epoch.load(std::memory_order_relaxed);
 			ReleaseSRWLockShared(&gWrapperLock);
+			DX12_PROF_ADD_US("Stage.WrapperRegistryReadLock", lockWait);
 
 			entry.wrapper = object;
 			entry.object = result;
 			entry.generation = resolvedGeneration;
+			entry.modeEpoch = modeEpoch;
 			return result;
 		}
 

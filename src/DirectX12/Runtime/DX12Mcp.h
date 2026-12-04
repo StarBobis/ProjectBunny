@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 #include <atomic>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -42,7 +43,8 @@ enum class Operation {
 // carry their subresource or placed-footprint offsets and have unknown size.
 void Record(Operation operation, const void *list = nullptr, const void *resource = nullptr,
 	const void *source = nullptr, UINT64 offset = 0, UINT64 sourceOffset = 0, UINT64 size = 0,
-	UINT64 arg0 = 0, UINT64 arg1 = 0, UINT64 arg2 = 0, const void *sample = nullptr);
+	UINT64 arg0 = 0, UINT64 arg1 = 0, UINT64 arg2 = 0, const void *sample = nullptr,
+	uint32_t indexHash = 0);
 void ForgetList(ID3D12CommandList *list);
 void Submit(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists);
 void TickTrace();

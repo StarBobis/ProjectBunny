@@ -4,6 +4,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace DX12GpuTimeline
 {
@@ -11,7 +12,8 @@ enum class Kind {
 	Packet, QueueWait, Draw, DrawIndexed, Dispatch, CopyBuffer, CopyTexture, CopyResource,
 	CopyTiles, Resolve, Barrier, EnhancedBarrier, ClearColor, ClearDepth, ClearUav, Discard,
 	ExecuteIndirect, ExecuteBundle, WriteImmediate, BuildAcceleration, EmitAccelerationInfo,
-	CopyAcceleration, DispatchRays, DispatchMesh, DispatchGraph
+	CopyAcceleration, DispatchRays, DispatchMesh, DispatchGraph,
+	ModDispatch, ModIndexSample, ModVertexSample, ModGateCopy, ModDraw
 };
 
 struct Recording;
@@ -32,6 +34,13 @@ public:
 		if (epoch)
 			Begin(epoch, recording, list, device, suitable, kind, a, b, c);
 	}
+	Scope(ID3D12GraphicsCommandList *list, Kind kind, std::wstring_view label,
+		UINT64 a = 0, UINT64 b = 0, UINT64 c = 0)
+	{
+		const unsigned epoch = Active.load(std::memory_order_relaxed);
+		if (epoch)
+			BeginNested(epoch, list, kind, label, a, b, c);
+	}
 	~Scope() { if (list) End(); }
 	Scope(const Scope &) = delete;
 	Scope &operator=(const Scope &) = delete;
@@ -39,9 +48,14 @@ public:
 private:
 	void Begin(unsigned epoch, RecordingPtr &recording, ID3D12GraphicsCommandList *list,
 		ID3D12Device *device, bool suitable, Kind kind, UINT64 a, UINT64 b, UINT64 c);
+	void BeginNested(unsigned epoch, ID3D12GraphicsCommandList *list, Kind kind,
+		std::wstring_view label, UINT64 a, UINT64 b, UINT64 c);
+	void BeginEntry(Recording &recording, ID3D12GraphicsCommandList *list, Kind kind,
+		std::wstring_view label, UINT64 a, UINT64 b, UINT64 c);
 	void End();
 	ID3D12GraphicsCommandList *list = nullptr;
 	Recording *recording = nullptr;
+	Scope *parent = nullptr;
 	UINT last = 0;
 };
 

@@ -662,6 +662,7 @@ int main()
 	bool restoreVolatileCb = false, staticCbNull = false, restoreRawSrv = false, staticSrvNull = false;
 	const bool wakeTraceTest = Requested(L"submit-wake-test");
 	const bool stageGatesTest = Requested(L"stage-gates-test");
+	std::jthread longWaiter;
 	HANDLE wakeEvent = nullptr;
 	HANDLE wakeSemaphore = nullptr;
 	std::jthread eventWaiter;
@@ -688,6 +689,15 @@ int main()
 	}
 
 	for (UINT64 frame = 1; !Requested(L"stop"); ++frame) {
+		if (stageGatesTest && !longWaiter.joinable() && Requested(L"long-wait-test")) {
+			longWaiter = std::jthread([] {
+				HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+				Require(event ? S_OK : E_FAIL, "create long-wait test event");
+				const DWORD result = WaitForSingleObject(event, 2345);
+				CloseHandle(event);
+				Require(result == WAIT_TIMEOUT ? S_OK : E_FAIL, "time out in the long-wait witness probe");
+			});
+		}
 		while (Requested(L"stall") && !Requested(L"crash") && !Requested(L"stop"))
 			Sleep(10);
 		if (Requested(L"crash"))

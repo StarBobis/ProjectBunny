@@ -208,6 +208,7 @@ struct DescriptorHeapRecord
 	std::vector<uint8_t> occupied;
 	std::vector<std::vector<DescriptorRecord>> slotHistory;
 	std::vector<std::vector<UINT64>> slotHistoryEpochs;
+	UINT64 slotHistorySession = 0;
 	volatile LONG64 liveSlots = 0;
 
 	bool IsMaterialized() const
@@ -231,9 +232,9 @@ static void BumpVersion(DescriptorHeapRecord *record, UINT slot)
 	if (!record || !record->stateLocks)
 		return;
 	UINT64 valueId = 0;
-	if (!record->slots.empty() && slot < record->slots.size() &&
-			slot < record->occupied.size() && record->occupied[slot]) {
-		valueId = record->slots[slot].valueId;
+	if (record->IsMaterialized()) {
+		if (slot < record->slots.size() && slot < record->occupied.size() && record->occupied[slot])
+			valueId = record->slots[slot].valueId;
 	} else {
 		const DescriptorRecord *value = record->chunkedSlots.Find(slot);
 		if (value)

@@ -25,7 +25,8 @@ public:
 	static bool CanForwardBoundIndexedDraw(
 		const DX12SimulateContext *state, UINT64 flags, UINT count, UINT first)
 	{
-		if (!state || first || !count || !state->ia.indexCandidateAbsent)
+		if (!state || first || !count || !state->ia.indexCandidateAbsent ||
+			DX12ModMayHaveIndependentIndexedDraw(first, count))
 			return false;
 		constexpr UINT64 blocked = DX12HotPathState::FLAG_HUNT_ENABLED |
 			DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
@@ -182,7 +183,7 @@ public:
 				DX12_PROF_COUNT("Rm.DrawNoopFastPathShaderDumpBlocked");
 			} else if (!runtimeState) {
 				DX12_PROF_COUNT("Rm.DrawNoopFastPathNoRuntime");
-			} else {
+			} else if (!draw.indexed || !DX12ModMayHaveIndependentIndexedDraw(draw.firstIndex, draw.indexCount)) {
 				const bool activeShaderOverrides =
 					(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
 				const DX12CompiledDrawDecision *decision =
@@ -258,6 +259,15 @@ public:
 		if (runtimeState &&
 		    (flagsWord & DX12HotPathState::FLAG_PRESENT_REPLACEMENT))
 			DX12IaReplacementExecutor::ExecutePresent(commandList, *runtimeState, callbacks);
+		if (runtimeState && draw.indexed && DX12ModMayHaveIndependentIndexedDraw(draw.firstIndex, draw.indexCount)) {
+			std::optional<DX12ModIaReplacement> replacement;
+			if (DX12ModPrepareIndependentIndexedDraw(commandList, *runtimeState, draw.Parameters(), replacement)) {
+				if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply) ||
+					!DX12IaReplacementExecutor::ApplyAndExecute(commandList, draw, {}, &*replacement, *runtimeState, callbacks))
+					DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw);
+				return;
+			}
+		}
 		if (runtimeState &&
 		    DX12IaReplacementExecutor::HandleDrawOverrides(
 				commandList, draw, *runtimeState, callbacks,

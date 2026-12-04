@@ -54,7 +54,9 @@
 	X(MirrorFeedback, mirror_feedback, Bit(Gate::MirrorWrites)) \
 	X(MirrorCopyRanges, mirror_copy_ranges, Bit(Gate::DescriptorMirror)) \
 	X(MirrorCopySimple, mirror_copy_simple, Bit(Gate::DescriptorMirror)) \
-	X(MirrorDeferCbv, mirror_defer_cbv, Bit(Gate::MirrorCbv) | Bit(Gate::DescriptorCbv))
+	X(MirrorDeferCbv, mirror_defer_cbv, Bit(Gate::MirrorCbv) | Bit(Gate::DescriptorCbv)) \
+	X(TextureHashEager, texture_hash_eager, 0) \
+	X(NativePaletteViews, descriptor_native_palette_views, Bit(Gate::DescriptorHeap))
 
 namespace DX12StageGates
 {
@@ -71,7 +73,9 @@ inline constexpr uint64_t All = Bit(Gate::Count) - 1;
 inline constexpr uint64_t LogicalContinuous = uint64_t{1} << 62;
 inline constexpr uint64_t MirrorContinuous = uint64_t{1} << 63;
 inline constexpr uint64_t MirrorMayContainDeferredCbv = uint64_t{1} << 61;
-static_assert(All < MirrorMayContainDeferredCbv);
+inline constexpr uint64_t LogicalViewsContinuous = uint64_t{1} << 60;
+inline constexpr uint64_t NativePalettePolicy = uint64_t{1} << 59;
+static_assert(All < NativePalettePolicy);
 
 struct GateSpec
 {
@@ -96,13 +100,14 @@ inline constexpr uint64_t LogicalSet = Bit(Gate::DescriptorCbv) | Bit(Gate::Desc
 	Bit(Gate::DescriptorUav) | Bit(Gate::DescriptorRtv) | Bit(Gate::DescriptorDsv) |
 	Bit(Gate::DescriptorSampler) | Bit(Gate::DescriptorFeedback) |
 	Bit(Gate::DescriptorCopyRanges) | Bit(Gate::DescriptorCopySimple);
+inline constexpr uint64_t LogicalViewSet = LogicalSet & ~Bit(Gate::DescriptorCbv);
 inline constexpr uint64_t MirrorSet =
 	Bit(Gate::MirrorCbv) | Bit(Gate::MirrorSrv) | Bit(Gate::MirrorUav) | Bit(Gate::MirrorFeedback) |
 	Bit(Gate::MirrorCopyRanges) | Bit(Gate::MirrorCopySimple);
 
-inline constexpr uint64_t Default = All & ~Bit(Gate::ModDrawSrvStrict);
+inline constexpr uint64_t Default = All & ~(Bit(Gate::ModDrawSrvStrict) | Bit(Gate::NativePaletteViews));
 inline std::atomic<uint64_t> requested{Default};
-inline std::atomic<uint64_t> effective{Default | LogicalContinuous | MirrorContinuous};
+inline std::atomic<uint64_t> effective{Default | LogicalContinuous | LogicalViewsContinuous | MirrorContinuous};
 
 inline bool Enabled(Gate gate) { return (effective.load(std::memory_order_relaxed) & Bit(gate)) != 0; }
 inline bool Requested(Gate gate) { return (requested.load(std::memory_order_relaxed) & Bit(gate)) != 0; }
@@ -115,6 +120,13 @@ inline bool DescriptorWriteWork(Gate logical, Gate mirror)
 inline bool CompleteLogical()
 {
 	return (effective.load(std::memory_order_relaxed) & LogicalContinuous) != 0;
+}
+
+// View consumers can continue after CBV coverage is dropped. A skipped CBV
+// write still removes any previous view from the same heap slot.
+inline bool CompleteLogicalViews()
+{
+	return (effective.load(std::memory_order_relaxed) & LogicalViewsContinuous) != 0;
 }
 
 inline bool CompleteMirror()
@@ -134,15 +146,28 @@ void Configure(const Ini &ini, bool huntingHudOnly, bool reload = false)
 			chosen = value ? chosen | Bit(spec.id) : chosen & ~Bit(spec.id);
 	}
 
+	const uint64_t previous = effective.load(std::memory_order_relaxed);
 	uint64_t active = chosen;
+	const uint64_t paletteViews = Bit(Gate::NativePaletteViews);
+	const bool palettePolicy = reload ? (previous & NativePalettePolicy) != 0 : (chosen & paletteViews) != 0;
+	active &= ~paletteViews;
+	// A reload cannot recreate the original descriptor layout or recover views
+	// overwritten while heap tracking was disabled.
+	if (palettePolicy) {
+		active |= NativePalettePolicy;
+		active &= ~(Bit(Gate::DescriptorLogical) | Bit(Gate::DescriptorMirror));
+		if (!reload || (previous & paletteViews))
+			active |= paletteViews;
+	}
 	// Specs are ordered with parents first, so deleting a parent also deletes
 	// every nested stage in the same pass.
 	for (const auto &spec : Specs)
 		if ((active & spec.requiresMask) != spec.requiresMask)
 			active &= ~Bit(spec.id);
 
-	const uint64_t previous = effective.load(std::memory_order_relaxed);
-	const bool logical = (active & LogicalSet) == LogicalSet &&
+	const bool logicalViews = (active & LogicalViewSet) == LogicalViewSet &&
+		(!reload || (previous & LogicalViewsContinuous) != 0);
+	const bool logical = logicalViews && (active & Bit(Gate::DescriptorCbv)) &&
 		(!reload || (previous & LogicalContinuous) != 0);
 	// A deferred CBV in an existing mirror is backed by the logical table.
 	const bool previouslyDeferred = reload && (previous & MirrorMayContainDeferredCbv) != 0;
@@ -152,10 +177,16 @@ void Configure(const Ini &ini, bool huntingHudOnly, bool reload = false)
 	if (logical)
 		active |= LogicalContinuous;
 	else
-		active &= ~(Bit(Gate::DescriptorHistory) | Bit(Gate::ModStaticSrv) |
-			Bit(Gate::ModPreskinProbe) | Bit(Gate::ModPreskinApply) |
-			Bit(Gate::ModPreskinPreload) |
+		active &= ~(Bit(Gate::ModStaticSrv) |
+			Bit(Gate::ModPreskinApply) | Bit(Gate::ModPreskinPreload) |
 			Bit(Gate::MirrorDeferCbv));
+	if (logicalViews)
+		active |= LogicalViewsContinuous;
+	else {
+		active &= ~Bit(Gate::DescriptorHistory);
+		if (!(active & paletteViews))
+			active &= ~Bit(Gate::ModPreskinProbe);
+	}
 	if (mirror)
 		active |= MirrorContinuous;
 	else

@@ -432,6 +432,8 @@ private:
 			out->localComputeIniParams = !_wcsicmp(out->stateLines.back().second.c_str(), L"local");
 			return out->localComputeIniParams;
 		}
+		if (k == L"compute_native_inputs" || k == L"compute_recording_context" || k == L"compute_shared_uavs")
+			return !out->stateLines.back().second.empty();
 		if (k.starts_with(L"blend_factor[") && k.size() == 15 && k[14] == L']' &&
 			k[13] >= L'0' && k[13] <= L'3') {
 			const auto &text = out->stateLines.back().second;

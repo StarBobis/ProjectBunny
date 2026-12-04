@@ -4,6 +4,7 @@
 
 #include "DX12ResourcePublishedState.h"
 #include <algorithm>
+#include <shared_mutex>
 #include <wrl/client.h>
 
 struct BufferResolveCacheEntry
@@ -44,6 +45,7 @@ struct PsoRootRecord
 
 extern SRWLOCK gResourceLock;
 extern SRWLOCK gDescriptorLock;
+extern std::shared_mutex gDescriptorHistoryLock;
 extern std::vector<RootSignatureRecord> gRootSignatures;
 extern std::deque<DescriptorHeapRecord> gDescriptorHeaps;
 extern std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
@@ -134,7 +136,6 @@ extern std::atomic<UINT64> gResourceIdentityGeneration;
 extern std::atomic<UINT64> gDescriptorQuerySerial;
 extern bool gCleanupRegistered;
 extern UINT64 gResourcesRecordedFromCreate;
-extern UINT64 gDescriptorEpoch;
 extern UINT64 gBufferResolveInvalidationEpoch;
 extern std::atomic<UINT64> gBufferResolveInvalidationEpochAtomic;
 extern DX12BufferResolveInvalidatedRange gBufferResolveInvalidatedRanges[kDX12BufferResolveInvalidationHistoryCapacity];

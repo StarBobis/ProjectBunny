@@ -921,7 +921,7 @@ const DX12DescriptorSummary *DX12BindingResourceExport::FindDescriptorForEventSl
 					cpuHandle, event.descriptorEpoch, historyStorage)) {
 			if (historyHits)
 				(*historyHits)++;
-			return historyStorage;
+			return historyStorage->kind.empty() ? nullptr : historyStorage;
 		}
 	}
 	return DX12BindingResourceExport::FindDescriptorForSlot(lookup, heap, descriptorIndex, cpuHandle);

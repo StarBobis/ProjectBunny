@@ -257,6 +257,12 @@ public:
 		return RecordsLogicalCopy(type, simple) || RecordsMirrorCopy(type, simple);
 	}
 
+	static bool RecordsNativePaletteCopy(D3D12_DESCRIPTOR_HEAP_TYPE type)
+	{
+		return type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+			DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews);
+	}
+
 	static bool NeedsIaContentTracking()
 	{
 		return DX12ModHasConfiguredTextureOverrides();
@@ -264,7 +270,8 @@ public:
 
 	static bool NeedsFullDescriptorHistory()
 	{
-		return DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory) && NeedsFrameDumpTracking();
+		return DX12FrameAnalysisState::IsCapturing() &&
+			DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory);
 	}
 
 	static bool NeedsSerializedDescriptorAccess()

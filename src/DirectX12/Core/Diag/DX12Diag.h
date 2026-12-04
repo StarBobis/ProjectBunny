@@ -202,6 +202,7 @@ private:
 // at frame leave; consumed by the writer thread. Plain data, fixed size.
 struct DX12DiagFrameRecord
 {
+	bool emitPulse = false;
 	const char *api = nullptr;
 	void *swapChain = nullptr;
 	LONG64 frameStartQpc = 0;
@@ -690,6 +691,7 @@ public:
 		// record carries whether it counts as a frame, and the accumulator obeys
 		// it (see AccumulateWindow).
 		const bool timed = Enabled();
+		record.emitPulse = timed || DX12DiagLog::DebugEnabled();
 		if (timed)
 			Count("Present.leave");
 		// The per-frame diagnostic plumbing is measured so the timeline's
@@ -862,7 +864,8 @@ private:
 			// One lightweight per-frame pulse line, mirroring the legacy
 			// per-frame DX12FrameTimeline cadence (sWindowLast is the record
 			// just accumulated).
-			EmitFramePulse(pulses);
+			if (sWindowLast.emitPulse)
+				EmitFramePulse(pulses);
 			InterlockedExchange(&sFrameRingRead, read + 1);
 		}
 		if (!pulses.empty())

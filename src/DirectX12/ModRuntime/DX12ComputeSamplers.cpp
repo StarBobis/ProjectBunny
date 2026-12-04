@@ -130,7 +130,7 @@ bool DX12AppendStaticSamplerIndices(std::span<const uint8_t> bytecode, const D3D
 bool DX12LiveComputeSampler::Refresh(ID3D12Device *device)
 {
 	DescriptorRecord record;
-	if (!DX12StageGates::CompleteLogical() ||
+	if (!DX12StageGates::CompleteLogicalViews() ||
 		!DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(source.ptr, samplerHeapType, &record) ||
 		record.kindId != DescriptorKind::Sampler_ID || !record.hasDesc || !record.valueId ||
 		(record.valueId != valueId && !WriteSampler(device, destination, record.sampler, comparison))) {

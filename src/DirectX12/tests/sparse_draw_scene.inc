@@ -267,6 +267,11 @@ void TestSparseDrawScene(ID3D12Device *device)
 				!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvStrict), "direct SRV bindings can run with both ledgers off");
+			constexpr auto replacement = DX12HotPathState::FLAG_DRAW_SRV_SLOT_REPLACEMENT;
+			Require(!DX12HotPathState::NeedsTextureHashTracking(replacement),
+				"fixed-slot replacements do not track native texture content without logical descriptors");
+			Require(DX12HotPathState::NeedsTextureHashTracking(replacement | DX12HotPathState::FLAG_HUNT_ENABLED),
+				"hunting can still request native texture hashes");
 		}
 		const bool diagnosticLog = smallPaletteTable && DX12DiagLog::Open();
 		{
@@ -390,6 +395,16 @@ void TestSparseDrawScene(ID3D12Device *device)
 					Require(runtime->ia.hasVertexBuffer[0] &&
 						runtime->ia.vertexBuffers[0].BufferLocation == originalVertex.BufferLocation,
 						"the matched draw can read the resident original vertex view");
+					if (object == 0) {
+						DX12ModIaReplacement largeGroup;
+						Require(RunNamedCommandList(device, native, L"CommandListSparseDrawPair", &largeGroup, nullptr) &&
+							largeGroup.draws.size() == 2, "record a pair with distinct texture bindings");
+						const auto second = largeGroup.draws.back();
+						largeGroup.draws.resize(128, second);
+						DX12OrderedDrawBatch batch;
+						Require(DX12ModPrepareDirectDrawGroup(native, largeGroup, 0, largeGroup.draws.size(), batch) &&
+							static_cast<bool>(batch.direct), "prepare a 128-draw direct batch with both texture bindings");
+					}
 				}
 				if (validate) {
 					const UINT64 flags = DX12HotPathState::HookWorkFlags;
@@ -503,7 +518,7 @@ void TestSparseDrawScene(ID3D12Device *device)
 			const UINT direct = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed);
 			const UINT writes = DX12DirectDraw::auditedSlotWrites.load(std::memory_order_relaxed);
 			printf("10 targets per frame, %u direct pairs, %u Mod slot writes; 2990 untouched\n", direct, writes);
-			Require(direct == 28 * selected && writes == 2, "all pairs use direct binding and reuse two initialized slots");
+			Require(direct == 28 * selected + 1 && writes == 2, "all groups use direct binding and reuse two initialized slots");
 		}
 		if (directCaller) {
 			const UINT direct = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed) - directBefore;
@@ -521,7 +536,7 @@ void TestSparseDrawScene(ID3D12Device *device)
 			1, 2, 3, 0, 0, 1, 1, 0, 0, 1,
 			-4, 5, 6, 0, 1, 0, 1, 0, 0, -1,
 			7, -8, 9, 1, 0, 0, 0, 1, 0, 1};
-		const auto source = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(rows));
+		const auto source = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, sizeof(rows));
 		const auto result = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(rows));
 		void *bytes = nullptr;
 		const D3D12_RANGE empty{0, 0};
@@ -537,8 +552,11 @@ void TestSparseDrawScene(ID3D12Device *device)
 		const D3D12_VERTEX_BUFFER_VIEW packed{source->GetGPUVirtualAddress(), static_cast<UINT>(sizeof(rows)), 40};
 		commands.list->IASetVertexBuffers(0, 1, &packed);
 		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commands.list.Get()));
+		const UINT copies = DX12DirectDraw::auditedVertexSampleCopies.load(std::memory_order_relaxed);
 		auto sampled = DX12SampleDrawVertexRows(device, native, packed);
 		Require(sampled.Get() != nullptr, "record an IA-only native stream sample");
+		Require(DX12DirectDraw::auditedVertexSampleCopies.load(std::memory_order_relaxed) == copies + 1,
+			"tracked upload vertex buffers are snapshotted without a stream-output draw");
 		D3D12_RESOURCE_BARRIER read{};
 		read.Transition = {sampled.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
 			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE};

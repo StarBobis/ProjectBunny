@@ -7,6 +7,7 @@
 namespace {
 const uint64_t launchTicks = migoto::GetSystemTicks();
 uint64_t previousTicks = launchTicks;
+UINT64 lastPresentedRenderSubmission = 0;
 FPSCounter frameRate;
 std::mutex frameTimingMutex;
 }
@@ -24,7 +25,7 @@ uint64_t DX12RuntimeState::BeginPresent(uint64_t ticks)
 	return ticks;
 }
 
-LONG DX12RuntimeState::IncrementPresentCount(uint64_t ticks)
+LONG DX12RuntimeState::IncrementPresentCount(uint64_t ticks, UINT64 renderedSubmissionAtEntry)
 {
 	std::lock_guard lock(frameTimingMutex);
 	const auto frame = static_cast<uint32_t>(presentCount.load(std::memory_order_relaxed)) + 1u;
@@ -32,6 +33,13 @@ LONG DX12RuntimeState::IncrementPresentCount(uint64_t ticks)
 	sample.frameNumber = static_cast<float>(frame);
 	SeedExpressionRandom(frame, static_cast<uint32_t>(ticks));
 	MigotoCommandVmUtils::frameTiming.store(sample, std::memory_order_release);
+	// Synthetic or compute-only Presents can land between graphics producers
+	// and their consumers. Only a newer graphics submission ends a render epoch.
+	if (renderedSubmissionAtEntry > lastPresentedRenderSubmission) {
+		lastPresentedRenderSubmission = renderedSubmissionAtEntry;
+		const auto rendered = static_cast<uint32_t>(renderedFrameCount.load(std::memory_order_relaxed)) + 1u;
+		renderedFrameCount.store(static_cast<LONG>(rendered), std::memory_order_release);
+	}
 	// Draw workers that claim the next frame must see its sample and seed.
 	presentCount.store(static_cast<LONG>(frame), std::memory_order_release);
 	return static_cast<LONG>(frame);

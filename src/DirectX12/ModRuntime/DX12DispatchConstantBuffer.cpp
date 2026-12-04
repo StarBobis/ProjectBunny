@@ -1,4 +1,6 @@
 #include "DX12DispatchConstantBuffer.h"
+#include "DX12ModRuntimeInternal.h"
+#include "DX12DirectDrawSrv.h"
 #include "Runtime/DX12IndirectCommand.h"
 #include "DX12UploadPageAllocator.h"
 #include <algorithm>
@@ -252,16 +254,27 @@ std::shared_ptr<const DX12IndexedDrawBounds> DX12IndexedDrawBounds::ForDevice(ID
 	static ComPtr<ID3DBlob> bytecode;
 	if (!bytecode) {
 		constexpr char shader[] =
-			"RWByteAddressBuffer args:register(u0);cbuffer Bounds:register(b0){uint offset;uint capacity;};"
-			"[numthreads(1,1,1)]void main(){uint count=args.Load(offset);uint start=args.Load(offset+8);"
-			"args.Store(offset+20,(start<=capacity && count<=capacity-start)?1u:0u);}";
+			"RWByteAddressBuffer args : register(u0);"
+			"cbuffer Bounds : register(b0) { uint offset; uint capacity; uint maxCount; uint countOffset; };"
+			"bool Fits(uint record) {"
+			"  uint count = args.Load(record); uint start = args.Load(record + 8);"
+			"  return start <= capacity && count <= capacity - start;"
+			"}"
+			"[numthreads(64, 1, 1)] void main(uint3 thread : SV_DispatchThreadID) {"
+			"  if (!countOffset) {"
+			"    if (!thread.x) args.Store(offset + 20, Fits(offset) ? 1u : 0u);"
+			"  } else if (thread.x < min(maxCount, args.Load(countOffset))) {"
+			"    uint record = offset + thread.x * 20;"
+			"    if (!Fits(record)) args.Store(record, 0);"
+			"  }"
+			"}";
 		if (FAILED(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &bytecode, nullptr)))
 			return nullptr;
 	}
 	D3D12_ROOT_PARAMETER params[2]{};
 	params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
 	params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-	params[1].Constants = {0, 0, 2};
+	params[1].Constants = {0, 0, 4};
 	const D3D12_ROOT_SIGNATURE_DESC rootDesc{2, params};
 	ComPtr<ID3DBlob> encoded;
 	auto created = std::make_shared<DX12IndexedDrawBounds>();
@@ -278,35 +291,41 @@ std::shared_ptr<const DX12IndexedDrawBounds> DX12IndexedDrawBounds::ForDevice(ID
 	return created;
 }
 
-void DX12IndexedDrawBounds::Record(ID3D12GraphicsCommandList *list, ID3D12Resource *page, UINT offset, UINT capacity) const
+void DX12IndexedDrawBounds::Record(ID3D12GraphicsCommandList *list, ID3D12Resource *page, UINT offset, UINT capacity,
+	UINT maxCount, UINT countOffset) const
 {
-	const UINT constants[]{offset, capacity};
+	const UINT constants[]{offset, capacity, maxCount, countOffset};
 	list->SetPipelineState(pipeline.Get());
 	list->SetComputeRootSignature(root.Get());
 	list->SetComputeRootUnorderedAccessView(0, page->GetGPUVirtualAddress());
-	list->SetComputeRoot32BitConstants(1, 2, constants, 0);
-	list->Dispatch(1, 1, 1);
+	list->SetComputeRoot32BitConstants(1, static_cast<UINT>(std::size(constants)), constants, 0);
+	list->Dispatch((maxCount + 63) / 64, 1, 1);
 }
 
 bool DX12GpuDrawArgumentPage::Capture(ID3D12GraphicsCommandList *list,
-	DX12ComputeBufferSource source, UINT byteOffset, DX12IndirectCommand::Draw &draw)
+	DX12ComputeBufferSource source, UINT byteOffset, UINT bytes, DX12IndirectCommand::Draw &draw, bool reserveCount)
 {
-	const UINT bytes = draw.bounds ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS);
-	const UINT window = bytes + (draw.bounds ? sizeof(UINT) : 0);
 	constexpr UINT pageSize = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+	const UINT extraBytes = reserveCount ? sizeof(UINT) : 0;
 	auto &view = source.view;
-	if (!view.resource || !DX12IndirectCommand::Fits(view.byteWidth, byteOffset, bytes))
+	if (!view.resource || !bytes || bytes > pageSize - extraBytes ||
+		!DX12IndirectCommand::Fits(view.byteWidth, byteOffset, bytes))
 		return false;
+	// The same page also stores 64-bit GPU draw predicates.
+	const UINT alignedBytes = (bytes + extraBytes + 7u) & ~7u;
 	const auto desc = view.resource->GetDesc();
 	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view.resourceOffset > desc.Width ||
 		view.byteWidth > desc.Width - view.resourceOffset)
 		return false;
-	if (!page || window > pageSize - used) {
+	if (!page || alignedBytes > pageSize - used) {
 		ComPtr<ID3D12Device> device;
 		if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
 			return false;
-		auto next = CreateBuffer(device.Get(), pageSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-			draw.bounds ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
+		// Recycled pages need no transition because capture and validation restore the argument state.
+		auto next = draw.bounds ? ComPtr<ID3D12Resource>{} : DX12AcquireRecordedDrawArgumentPage(device.Get(), list);
+		if (!next)
+			next = CreateBuffer(device.Get(), pageSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+				draw.bounds ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
 		if (!next)
 			return false;
 		page = std::move(next);
@@ -320,7 +339,7 @@ bool DX12GpuDrawArgumentPage::Capture(ID3D12GraphicsCommandList *list,
 	list->ResourceBarrier(1, &barrier);
 	draw.arguments = page;
 	draw.offset = used;
-	used += window;
+	used += alignedBytes;
 	return true;
 }
 

@@ -5,6 +5,7 @@
 #include "../Core/DX12DirectDrawConfig.h"
 
 #include "DX12WrapperCore.h"
+#include "Runtime/DX12SubmitWakeTrace.h"
 #include "Tracking/DX12SubmittedTextureLayouts.h"
 
 namespace DX12WrapperDetail
@@ -376,7 +377,10 @@ namespace DX12WrapperDetail
 		{
 			DX12_DIAG_FENCE_VALUE_VAR(completedBefore, mFence);
 			DX12_DIAG_QPC(begin);
+			const auto trace = DX12SubmitWakeTrace::BeginFenceEvent();
 			HRESULT hr = mFence->SetEventOnCompletion(Value, hEvent);
+			DX12SubmitWakeTrace::End(trace, DX12SubmitWakeTrace::Operation::FenceEvent,
+				mFence, static_cast<DWORD>(hr), hEvent, Value);
 			DX12_DIAG_FENCE_VALUE_VAR(completedAfter, mFence);
 			DX12_DIAG_REGISTER_FENCE_EVENT(
 				mFence,

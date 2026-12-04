@@ -289,6 +289,14 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 		return WrapperBase::UnwrapObject(object);
 	}
 
+	ID3D12Resource *UnwrapBarrierResource(ID3D12Resource *resource)
+	{
+		if (!DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::LookupBarrierResources))
+			if (auto *native = ResourceWrapper::TryUnwrap(resource))
+				return native;
+		return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(resource));
+	}
+
 void Shutdown()
 {
 	DX12_LOG("DX12Wrapper", "stage=shutdown");

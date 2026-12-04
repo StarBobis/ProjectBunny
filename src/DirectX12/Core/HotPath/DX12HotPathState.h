@@ -5,6 +5,7 @@
 // Hot-path feature gate flags and shared hot-path runtime state.
 // Split out of Core/DX12HotPath.h; include that umbrella header from existing code.
 #include "../DX12CommandState.h"
+#include "../DX12StageGates.h"
 
 enum DX12ModHotPathFlagBits : UINT32
 {
@@ -341,8 +342,10 @@ public:
 			FLAG_HUNT_ENABLED |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE |
-			FLAG_SHADER_DESCRIPTOR_TRACK |
-			FLAG_DRAW_SRV_SLOT_REPLACEMENT);
+			FLAG_SHADER_DESCRIPTOR_TRACK) ||
+			// With logical descriptors off, fixed slots use root layout and
+			// Mod resources. No rule can consume a native texture content hash.
+			(HasAnyFlag(flags, FLAG_DRAW_SRV_SLOT_REPLACEMENT) && DX12StageGates::CompleteLogicalViews());
 	}
 
 	static bool NeedsBindingEventRecording(UINT64 flags)

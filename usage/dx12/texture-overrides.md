@@ -33,8 +33,11 @@ drawindexed = 300, 0, 0
 | `match_msaa_quality` | 二维纹理创建时指定的多重采样质量索引，普通单采样为 0 |
 | `match_format` | 原始纹理资源的 DXGI 格式，按相等匹配 |
 | `match_priority` | 匹配优先级 |
+| `match_indexed_draw = 1` | 直接按 IB 哈希和精确的索引范围触发，无需着色器覆盖段 |
 
 数值匹配支持比较形式。资源 Hash 匹配范围过宽时，先加 draw 条件，不用碰运气的目录排序解决。
+
+使用 `match_indexed_draw` 时，需指定非零 `hash`、精确的 `match_first_index` 和非零的 `match_index_count`。可以额外限制实例数。着色器资源布局可用于选择贴图绑法。配合 `gpu_draw_gate` 时，贴图直绑准备失败会沿用游戏贴图，几何仍由 GPU 判定。
 
 ### 按纹理尺寸或格式匹配
 
@@ -106,3 +109,11 @@ GPU 蒙皮相关路径还接受：
 启用蒙皮探测需要着色器覆盖中的 `checktextureoverride` 触发器。命中直接派发时，段内可读取 `draw_type` 和三个 `thread_group_count_*` 参数。普通赋值在派发前执行，`post $变量 = 表达式` 在派发返回后求值。
 
 使用 `cs_palette_capture_draw = 1` 配合 `copy palette vb0` 可在绘制时取得绑定顶点流所用的调色板副本。`copy recording palette vb0` 可将副本传递给同一命令列表中的后续命令。调色板合并和蒙皮可由模组通过自定义 CS 执行。
+
+按顶点流捕获的规则可声明 `cs_palette_gpu_history = 1`。加载器在原生调色板上传所属的 DIRECT 命令列表内录制 GPU 快照。`copy recording palette vb0` 和 `copy recording previous palette vb3` 根据游戏原有顶点流关联使用当前和上一帧的 GPU 缓冲。跨列表读取要求生产列表已经提交，执行顺序沿用游戏对原生顶点流的依赖。
+
+两个 GPU 调色板规则可在 `cs_palette_gpu_peer` 填写对方的规则哈希。`copy recording peer palette vb0` 和 `copy recording previous peer palette vb3` 从对应顶点流的原生生产列表中取得配对调色板。同一列表中出现多个同角色输出时，配对读取会失败。
+
+当绘制使用独立的上一帧顶点流时，用 `copy recording previous palette vb3` 获取与该顶点视图对应的上一帧调色板。该命令要求同一资源世代的上一帧捕获可用，无可用副本时返回空资源。把 `vb3` 换成目标着色器实际使用的历史顶点槽。
+
+若首个绘制早于骨骼供体的 Draw，可在启用了 `cs_palette_capture_draw` 的原生蒙皮覆盖中用 `cs_palette_recording = ResourceCurrent` 发布本帧上传数据。可选的 `cs_palette_previous_recording = ResourcePrevious` 按同一个上传资源世代取上一帧数据。两个名字应分别声明为匹配原生骨骼步长的 `StructuredBuffer`。同一设备上在发布之后录制的计算可以直接绑定这些资源，并使用 `->size` 判断数据是否就绪，即使供体和绘制使用不同的命令列表。首次录制、帧间断或同名资源匹配多个不同上传缓冲时，未能确定的输入为空。

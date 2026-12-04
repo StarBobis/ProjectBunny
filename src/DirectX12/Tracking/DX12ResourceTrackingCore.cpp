@@ -16,6 +16,7 @@
 
 SRWLOCK gResourceLock = SRWLOCK_INIT;
 SRWLOCK gDescriptorLock = SRWLOCK_INIT;
+std::shared_mutex gDescriptorHistoryLock;
 std::vector<RootSignatureRecord> gRootSignatures;
 std::deque<DescriptorHeapRecord> gDescriptorHeaps;
 std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
@@ -43,7 +44,9 @@ std::atomic<UINT64> gResourceIdentityGeneration{1};
 std::atomic<UINT64> gDescriptorQuerySerial{1};
 bool gCleanupRegistered = false;
 UINT64 gResourcesRecordedFromCreate = 0;
-UINT64 gDescriptorEpoch = 0;
+static UINT64 gDescriptorEpoch = 0;
+static UINT64 gDescriptorHistorySession = 0;
+static UINT64 gDescriptorHistoryFirstEpoch = 0;
 
 UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension)
 {
@@ -298,15 +301,27 @@ static void ClearDescriptorHeapSlotLocked(DescriptorHeapRecord *heap, UINT slot)
 	DX12DescriptorSlotArrayUtils::DecrementLiveSlots(heap);
 }
 
+static void ClearDescriptorHeapHistoryLocked(DescriptorHeapRecord &heap)
+{
+	for (auto &history : heap.slotHistory) {
+		for (auto &record : history)
+			ReleaseDescriptorRecordResources(&record);
+	}
+	heap.slotHistory.clear();
+	heap.slotHistoryEpochs.clear();
+}
+
 static void ClearDescriptorHeapLocked(DescriptorHeapRecord *heap)
 {
 	if (!heap)
 		return;
 	for (UINT slot = 0; slot < heap->occupied.size(); ++slot)
 		ClearDescriptorHeapSlotLocked(heap, slot);
-	for (std::vector<DescriptorRecord> &history : heap->slotHistory) {
-		for (DescriptorRecord &record : history)
-			ReleaseDescriptorRecordResources(&record);
+	{
+		std::lock_guard historyLock(gDescriptorHistoryLock);
+		ClearDescriptorHeapHistoryLocked(*heap);
+		std::vector<std::vector<DescriptorRecord>>().swap(heap->slotHistory);
+		std::vector<std::vector<UINT64>>().swap(heap->slotHistoryEpochs);
 	}
 	std::vector<DescriptorRecord>().swap(heap->slots);
 	std::vector<uint8_t>().swap(heap->occupied);
@@ -318,8 +333,6 @@ static void ClearDescriptorHeapLocked(DescriptorHeapRecord *heap)
 		});
 	heap->chunkedSlots.Reset();
 	heap->readable.reset();
-	std::vector<std::vector<DescriptorRecord>>().swap(heap->slotHistory);
-	std::vector<std::vector<UINT64>>().swap(heap->slotHistoryEpochs);
 	DX12DescriptorSlotArrayUtils::SetLiveSlots(heap, 0);
 }
 
@@ -425,21 +438,57 @@ static bool EnsureDescriptorHeapHistoryLocked(DescriptorHeapRecord *record)
 		record->slotHistoryEpochs.size() == record->desc.NumDescriptors;
 }
 
-static void AppendDescriptorHistoryLocked(DescriptorHeapRecord *heap, UINT slot, const DescriptorRecord &record)
+static void AppendDescriptorHistoryLocked(DescriptorHeapRecord &heap, UINT slot,
+	const DescriptorRecord *record, UINT64 epoch)
 {
-	if (!DX12ResourceTrackingPolicyUtils::NeedsFullDescriptorHistory())
+	if (!EnsureDescriptorHeapHistoryLocked(&heap) || slot >= heap.slotHistory.size())
 		return;
-	if (!heap || !EnsureDescriptorHeapHistoryLocked(heap) ||
-			slot >= heap->slotHistory.size() || slot >= heap->slotHistoryEpochs.size())
-		return;
-	// Hunting needs RenderDoc-like event granularity: later descriptor heap
-	// reuse must not rewrite what an earlier dispatch saw.
-	++gDescriptorEpoch;
-	auto historical = CloneDescriptorRecord(record);
-	// Historical queries use the logical resource and view, never the DDS.
+	const bool covered = record && (record->kindId != DescriptorKind::CBV_ID || DX12StageGates::CompleteLogical());
+	auto historical = covered ? *record : DescriptorRecord{};
+	// History holds the same weak resource identities as the live slot.
+	historical.ownsResource = false;
+	historical.ownsCounterResource = false;
 	historical.staticReplacement.reset();
-	heap->slotHistory[slot].push_back(std::move(historical));
-	heap->slotHistoryEpochs[slot].push_back(gDescriptorEpoch);
+	historical.cpuHandle = heap.cpuStart + static_cast<SIZE_T>(slot) * heap.increment;
+	heap.slotHistory[slot].push_back(std::move(historical));
+	heap.slotHistoryEpochs[slot].push_back(epoch);
+}
+
+static bool PrepareDescriptorHistorySessionLocked(DescriptorHeapRecord &heap, UINT64 session)
+{
+	if (session < gDescriptorHistorySession)
+		return false;
+	if (session != gDescriptorHistorySession) {
+		gDescriptorHistorySession = session;
+		gDescriptorHistoryFirstEpoch = ++gDescriptorEpoch;
+	}
+	if (heap.slotHistorySession != session) {
+		ClearDescriptorHeapHistoryLocked(heap);
+		heap.slotHistorySession = session;
+	}
+	return true;
+}
+
+std::unique_lock<std::shared_mutex> DX12CaptureDescriptorSlotChange(DescriptorHeapRecord &heap, UINT slot,
+	const DescriptorRecord *previous, const DescriptorRecord *record)
+{
+	const auto session = DX12FrameAnalysisState::CapturingSessionFast();
+	if (!session)
+		return {};
+	// Slot writers may already hold a heap shard lock. History readers resolve
+	// the heap first, then take this lock without taking a shard lock.
+	std::unique_lock historyLock(gDescriptorHistoryLock);
+	if (heap.stateLocks && heap.stateLocks->IsActive() &&
+			DX12ResourceTrackingPolicyUtils::NeedsFullDescriptorHistory() &&
+			DX12FrameAnalysisState::CapturingSessionFast() == session &&
+			PrepareDescriptorHistorySessionLocked(heap, session)) {
+		// A writer may reach a heap before the Present thread primes it.
+		// Keep the first observed value as the start of this capture.
+		if (slot >= heap.slotHistory.size() || heap.slotHistory[slot].empty())
+			AppendDescriptorHistoryLocked(heap, slot, previous, gDescriptorHistoryFirstEpoch);
+		AppendDescriptorHistoryLocked(heap, slot, record, ++gDescriptorEpoch);
+	}
+	return historyLock;
 }
 
 static size_t DescriptorHeapHistoryEntriesLocked()
@@ -1486,13 +1535,15 @@ void DX12PrimeDescriptorHistoryForHunting()
 	// capture that will consume historical values.
 	if (!DX12HuntNeedsHotPath() || !DX12ResourceTrackingPolicyUtils::NeedsFullDescriptorHistory())
 		return;
+	const auto session = DX12FrameAnalysisState::CapturingSessionFast();
+	if (!session)
+		return;
 
 	AcquireSRWLockExclusive(&gDescriptorLock);
 	size_t occupied = 0;
 	size_t primed = 0;
 	for (DescriptorHeapRecord &heap : gDescriptorHeaps) {
-		// Hunting history uses the dense compatibility adapter. Materialise the
-		// current sparse state once when hunting is actually requested.
+		// Capture history uses the dense compatibility adapter.
 		if (!EnsureDescriptorHeapStorageLocked(&heap))
 			continue;
 		DescriptorHeapRecord::StateLocks *stateLocks = heap.stateLocks.get();
@@ -1502,39 +1553,53 @@ void DX12PrimeDescriptorHistoryForHunting()
 			stateLocks->UnlockAllExclusive();
 			continue;
 		}
-		const UINT slotCount = static_cast<UINT>(
-			min(heap.slots.size(), heap.occupied.size()));
-		for (UINT slot = 0; slot < slotCount; ++slot) {
-			if (!DescriptorHeapSlotOccupied(heap, slot))
-				continue;
-			occupied++;
-			if (slot < heap.slotHistory.size() && !heap.slotHistory[slot].empty())
-				continue;
-			const DescriptorRecord *record = DescriptorHeapSlot(&heap, slot);
-			if (!record)
-				continue;
-			AppendDescriptorHistoryLocked(&heap, slot, *record);
-			primed++;
+		{
+			std::lock_guard historyLock(gDescriptorHistoryLock);
+			if (DX12FrameAnalysisState::CapturingSessionFast() == session &&
+					PrepareDescriptorHistorySessionLocked(heap, session)) {
+				const UINT slotCount = static_cast<UINT>(
+					min(heap.slots.size(), heap.occupied.size()));
+				for (UINT slot = 0; slot < slotCount; ++slot) {
+					if (!DescriptorHeapSlotOccupied(heap, slot))
+						continue;
+					occupied++;
+					if (slot < heap.slotHistory.size() && !heap.slotHistory[slot].empty())
+						continue;
+					const DescriptorRecord *record = DescriptorHeapSlot(&heap, slot);
+					if (!record || (record->kindId == DescriptorKind::CBV_ID && !DX12StageGates::CompleteLogical()))
+						continue;
+					AppendDescriptorHistoryLocked(heap, slot, record, gDescriptorHistoryFirstEpoch);
+					primed++;
+				}
+			}
 		}
 		if (stateLocks)
 			stateLocks->UnlockAllExclusive();
 	}
-	DX12_LOG("DX12DescriptorHistoryPrime",
-		"heaps=%zu,occupied=%zu,primed=%zu,epoch=%llu,historyEntries=%zu",
-		gDescriptorHeaps.size(),
-		occupied,
-		primed,
-		static_cast<unsigned long long>(gDescriptorEpoch),
-		DescriptorHeapHistoryEntriesLocked());
+	{
+		std::shared_lock historyLock(gDescriptorHistoryLock);
+		DX12_LOG("DX12DescriptorHistoryPrime",
+			"heaps=%zu,occupied=%zu,primed=%zu,epoch=%llu,historyEntries=%zu",
+			gDescriptorHeaps.size(),
+			occupied,
+			primed,
+			static_cast<unsigned long long>(gDescriptorEpoch),
+			DescriptorHeapHistoryEntriesLocked());
+	}
 	ReleaseSRWLockExclusive(&gDescriptorLock);
 }
 
 UINT64 CurrentDescriptorEpoch()
 {
-	AcquireSRWLockShared(&gDescriptorLock);
-	const UINT64 epoch = gDescriptorEpoch;
-	ReleaseSRWLockShared(&gDescriptorLock);
-	return epoch;
+	if (!DX12ResourceTrackingPolicyUtils::NeedsFullDescriptorHistory())
+		return 0;
+	const auto session = DX12FrameAnalysisState::CapturingSessionFast();
+	if (!session)
+		return 0;
+	std::shared_lock historyLock(gDescriptorHistoryLock);
+	if (session < gDescriptorHistorySession)
+		return 0;
+	return session > gDescriptorHistorySession ? gDescriptorEpoch + 1 : gDescriptorEpoch;
 }
 
 UINT64 CurrentDescriptorQuerySerial()
@@ -1624,7 +1689,7 @@ bool DX12GetDescriptorSlotIdentities(
 		versions[index] = 0;
 		valueIds[index] = 0;
 	}
-	if (!DX12StageGates::CompleteLogical())
+	if (!DX12StageGates::CompleteLogicalViews())
 		return false;
 
 	bool foundHeap = false;

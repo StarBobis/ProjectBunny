@@ -10,6 +10,7 @@
 #include "../Config/DX12HuntingHotkeys.h"
 #include "../Core/DX12Diagnostics.h"
 #include "../Core/DX12DirectDrawConfig.h"
+#include "../Core/DX12RecordingVariants.h"
 #include "../Core/Diag/DX12CrashReport.h"
 
 // Defined in ShaderTools/DX12NativeOverlay.cpp; the declaration also lives in
@@ -133,6 +134,11 @@ public:
 		DX12DirectDraw::reserveSlotsAtCreation.store(reserveDirectSRV, std::memory_order_relaxed);
 		DX12DirectDraw::nextHeapReservation.store(DX12DirectDraw::MinimumReservation, std::memory_order_relaxed);
 		DX12StageGates::Configure(Config.Ini(), huntingHudOnly || NativePassthrough);
+		int recordingVariants = 0;
+		if (ConfigLoaded && !NativePassthrough)
+			Config.Ini().GetInt(L"System", L"recording_variants", &recordingVariants);
+		if (recordingVariants >= 0 && recordingVariants <= static_cast<int>(DX12RecordingVariants::allowedMask))
+			DX12RecordingVariants::Set(static_cast<unsigned>(recordingVariants));
 #if DX12_TIMING_BUILD
 		DX12DiagLog::Open();
 		if (!NativePassthrough) {
@@ -378,7 +384,7 @@ public:
 	static bool RunFrameAnalysisRequest()
 	{
 		if (!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory)) {
-			DX12OverlayStatusState::SetWarning(L"Full frame analysis requires descriptor tracking");
+			DX12OverlayStatusState::SetWarning(L"Frame analysis requires continuous SRV/UAV views and descriptor history");
 			return false;
 		}
 		DX12_LOG("DX12UiAction", "\"action\":\"FrameAnalysisRequest\"");

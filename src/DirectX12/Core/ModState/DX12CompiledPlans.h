@@ -14,8 +14,10 @@
 //
 // Include Core/DX12ModState.h (or its umbrella Core/DX12Core.h).
 #include "../DX12Core.h"
+#include "DX12RecordingCondition.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -95,11 +97,36 @@ public:
 inline std::unordered_map<std::wstring, DX12CompiledCommandListPlan> gCompiledCommandListPlans;
 
 
+struct DX12PreparedIndexSample
+{
+	std::wstring destination;
+	bool typed = false;
+	bool reuse = false;
+};
+
+
+struct DX12PreparedComputeParameter
+{
+	size_t destinationOffset = 0;
+	std::optional<size_t> sourceOffset;
+	std::wstring key;
+	std::wstring variable;
+	std::wstring qualifiedVariable;
+	std::optional<float> literal;
+
+	void Assign(MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) const;
+};
+
 class DX12InterpretedTextureActionsPlan
 {
 public:
 	std::vector<size_t> inactiveBranchTargets;
+	std::vector<std::optional<DX12RecordingCondition>> conditions;
+	std::vector<std::optional<DX12PreparedComputeParameter>> parameters;
+	std::vector<std::optional<DX12PreparedIndexSample>> indexSamples;
+	std::vector<std::shared_ptr<const Bunny::CommandListConfig>> runTargets;
 	bool hasDescriptorChecks = false;
+	bool ApplyComputeAction(MigotoCommandVmUtils::State &vm, size_t &index, const Bunny::CommandListAction &action) const;
 };
 
 

@@ -1,8 +1,14 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12CustomShaderCompile.h"
 #include "DX12DirectDrawSrv.h"
+#include "DX12CustomCompute.h"
 #include "Core/DX12DirectDrawConfig.h"
+#include "Core/DX12RecordingVariants.h"
+#include "Runtime/DX12GpuTimeline.h"
+#include "IaBufferElementCount.h"
+#include <string_view>
 #include <tuple>
+#include <wrl/implements.h>
 
 using Microsoft::WRL::ComPtr;
 using Patch = DX12ModIaReplacement::DrawSrvTablePatch;
@@ -24,16 +30,53 @@ void CountDirectDrawRejection(const char *reason)
 
 constexpr GUID DirectHeapSlots{0x42a90211, 0x847e, 0x4fea, {0xb8, 0x64, 0xb7, 0xce, 0x31, 0x57, 0x92, 0x17}};
 
-class ReservedSrvEntry
+class ReservedSrvEntry final : public IUnknown
 {
 public:
-	UINT64 generation = 0;
-	UINT64 viewIdentity = 0;
-	ComPtr<ID3D12Resource> resource;
+	explicit ReservedSrvEntry(const DX12TextureView &view) : viewIdentity(view.identity), resource(view.resource) {}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **object) override
+	{
+		if (!object)
+			return E_POINTER;
+		*object = nullptr;
+		if (!IsEqualIID(iid, __uuidof(IUnknown)))
+			return E_NOINTERFACE;
+		*object = static_cast<IUnknown *>(this);
+		AddRef();
+		return S_OK;
+	}
+
+	ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		const ULONG remaining = --references;
+		if (!remaining)
+			delete this;
+		return remaining;
+	}
+
+	bool Matches(const DX12TextureView &view) const
+	{
+		return viewIdentity == view.identity && resource.Get() == view.resource.Get();
+	}
+
+	bool CanReuse() const
+	{
+		return references.load(std::memory_order_acquire) == 1 && !pinned.load(std::memory_order_relaxed);
+	}
+
+	void Pin() { pinned.store(true, std::memory_order_relaxed); }
+
+private:
+	std::atomic<ULONG> references{1};
+	std::atomic<bool> pinned{false};
+	const UINT64 viewIdentity;
+	const ComPtr<ID3D12Resource> resource;
 };
 
-// A tail descriptor is immutable for the lifetime of the native heap.
-// Keeping its resource here also covers in-flight lists across an INI reload.
+// A reserved slot stays immutable while any replayable recording owns it.
+// A reload can reuse idle slots without touching descriptors still in use.
 class ReservedSrvSlots final : public IUnknown
 {
 public:
@@ -59,27 +102,37 @@ public:
 		return remaining;
 	}
 
-	bool Resolve(ID3D12Device *device, ID3D12DescriptorHeap *heap, const Patch &patch, UINT64 generation,
+	ComPtr<ReservedSrvEntry> Resolve(ID3D12Device *device, ID3D12DescriptorHeap *heap, const Patch &patch,
 		D3D12_GPU_DESCRIPTOR_HANDLE &handle)
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawResolveReservedSlot);
 		if (!patch.textureView || !patch.replacementCpu.ptr)
-			return false;
+			return {};
+		ComPtr<ReservedSrvEntry> retired;
 		std::lock_guard lock(mutex);
 		const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto &item) {
-			return item.generation == generation && item.viewIdentity == patch.textureView->identity &&
-				item.resource.Get() == patch.textureView->resource.Get();
+			return item->Matches(*patch.textureView);
 		});
-		const UINT index = static_cast<UINT>(found - entries.begin());
+		UINT index = static_cast<UINT>(found - entries.begin());
 		const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		if (found == entries.end()) {
-			if (index >= capacity)
-				return false;
+			const auto idle = std::find_if(entries.begin(), entries.end(), [](const auto &item) { return item->CanReuse(); });
+			if (idle != entries.end())
+				index = static_cast<UINT>(idle - entries.begin());
+			else if (index >= capacity)
+				return {};
 			const auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+			ComPtr<ReservedSrvEntry> lease;
+			lease.Attach(new ReservedSrvEntry(*patch.textureView));
 			device->CopyDescriptorsSimple(1, {cpu.ptr + SIZE_T(firstSlot + index) * stride},
 				patch.replacementCpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-			entries.push_back({generation, patch.textureView->identity, patch.textureView->resource});
-			DX12DirectDraw::ObserveReservationUse(index + 1);
+			if (idle != entries.end()) {
+				retired = std::move(*idle);
+				*idle = std::move(lease);
+			} else {
+				entries.push_back(std::move(lease));
+				DX12DirectDraw::ObserveReservationUse(index + 1);
+			}
 #ifdef PROJECTBUNNY_DX12_AUDIT
 			DX12DirectDraw::auditedSlotWrites.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -87,7 +140,7 @@ public:
 		}
 		const auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
 		handle.ptr = gpu.ptr + UINT64(firstSlot + index) * stride;
-		return true;
+		return entries[index];
 	}
 
 private:
@@ -95,7 +148,7 @@ private:
 	const UINT firstSlot;
 	const UINT capacity;
 	std::mutex mutex;
-	std::vector<ReservedSrvEntry> entries;
+	std::vector<ComPtr<ReservedSrvEntry>> entries;
 };
 
 ComPtr<ReservedSrvSlots> GetSlots(ID3D12DescriptorHeap *heap)
@@ -125,6 +178,15 @@ ComPtr<ReservedSrvSlots> GetSlots(ID3D12DescriptorHeap *heap)
 	return slots;
 }
 
+void RetainDirectDrawSlot(ID3D12GraphicsCommandList *list, DX12SimulateContext *runtime, ReservedSrvEntry *lease)
+{
+	DX12RetainRecordedPipelineObject(list, runtime, lease);
+	// Submission fences alone do not cover replay of a closed list whose
+	// allocator was never observed.
+	if (!runtime || !runtime->recordingPipelines)
+		lease->Pin();
+}
+
 struct SlotKey
 {
 	UINT root;
@@ -140,6 +202,32 @@ SlotKey KeyFor(const Patch &patch)
 {
 	const auto &b = patch.binding;
 	return {b.rootParameterIndex, b.rangeIndex, b.descriptorOffset, b.shaderRegister, b.registerSpace, patch.layoutOnlyStage};
+}
+
+void StoreDirectDrawTexturePatch(std::shared_ptr<DX12DirectDrawPatchList> &patches,
+	Patch patch, bool repeatWork)
+{
+	if (patches) {
+		const auto key = KeyFor(patch);
+		const auto found = std::find_if(patches->cbegin(), patches->cend(),
+			[&](const auto &existing) { return KeyFor(existing) == key; });
+		if (found != patches->cend()) {
+			// The stage in the key identifies a layout-only patch. Reuse its
+			// immutable view only while the live heap and root table agree.
+			if (!repeatWork && found->binding.tableHeap == patch.binding.tableHeap &&
+				found->binding.tableGpuStart.ptr == patch.binding.tableGpuStart.ptr &&
+				found->binding.shaderVisibility == patch.binding.shaderVisibility &&
+				found->textureView == patch.textureView && found->replacementCpu.ptr == patch.replacementCpu.ptr &&
+				found->replacementViewFormat == patch.replacementViewFormat) {
+				DX12_PROF_COUNT("Rm.DirectDrawIdenticalTexturePatch");
+				return;
+			}
+			const auto index = static_cast<size_t>(found - patches->cbegin());
+			DX12WriteDirectDrawPatches(patches)[index] = std::move(patch);
+			return;
+		}
+	}
+	DX12WriteDirectDrawPatches(patches).push_back(std::move(patch));
 }
 
 struct SplitSlot
@@ -430,8 +518,9 @@ struct VertexStreamProgram
 };
 
 ComPtr<ID3D12Resource> AllocateVertexStreamBuffer(ID3D12Device *device, UINT64 bytes,
-	D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state)
+	D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
 {
+	DX12_PROF_STAGE_SCOPE(DirectDrawAllocateVertexStreamBuffer);
 	D3D12_HEAP_PROPERTIES heap{};
 	heap.Type = type;
 	D3D12_RESOURCE_DESC description{};
@@ -442,6 +531,7 @@ ComPtr<ID3D12Resource> AllocateVertexStreamBuffer(ID3D12Device *device, UINT64 b
 	description.MipLevels = 1;
 	description.SampleDesc.Count = 1;
 	description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	description.Flags = flags;
 	ComPtr<ID3D12Resource> resource;
 	if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
 		state, nullptr, IID_PPV_ARGS(&resource))))
@@ -449,15 +539,243 @@ ComPtr<ID3D12Resource> AllocateVertexStreamBuffer(ID3D12Device *device, UINT64 b
 	return resource;
 }
 
-bool CreateVertexStreamProgram(ID3D12Device *device, VertexStreamProgram &program)
+constexpr GUID recordedStreamBuffersKey{0xd6e75a07, 0xbb56, 0x400b, {0x8f,0xfd,0x64,0x63,0x1f,0xf7,0x20,0x85}};
+std::atomic<UINT> recordedStreamPools{0};
+std::atomic<UINT64> recordedScratchBytes{0};
+std::atomic<UINT64> recordedLargeComputeBytes{0};
+
+struct RecordedStreamBuffer
 {
-	constexpr char shader[] = R"(
+	ComPtr<ID3D12Resource> resource;
+	UINT64 bytes = 0;
+	D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
+	bool used = false;
+	unsigned idleResets = 0;
+	D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON;
+};
+
+bool ReserveRecordedScratchBytes(std::atomic<UINT64> &total, UINT64 bytes, UINT64 limit)
+{
+	UINT64 current = total.load(std::memory_order_relaxed);
+	do {
+		if (bytes > limit - current)
+			return false;
+	} while (!total.compare_exchange_weak(current, current + bytes, std::memory_order_relaxed));
+	return true;
+}
+
+class RecordedStreamBuffers final : public Microsoft::WRL::RuntimeClass<
+	Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown>
+{
+public:
+	RecordedStreamBuffers() { recordedStreamPools.fetch_add(1, std::memory_order_relaxed); }
+	~RecordedStreamBuffers()
+	{
+		recordedScratchBytes.fetch_sub(allocatedBytes, std::memory_order_relaxed);
+		recordedLargeComputeBytes.fetch_sub(largeAllocatedBytes, std::memory_order_relaxed);
+		recordedStreamPools.fetch_sub(1, std::memory_order_relaxed);
+	}
+
+	ComPtr<ID3D12Resource> Acquire(ID3D12Device *device, UINT64 bytes, D3D12_RESOURCE_FLAGS flags,
+		D3D12_RESOURCE_STATES initialState)
+	{
+		DX12_PROF_STAGE_SCOPE(DirectDrawAcquireStreamBuffer);
+		const bool stream = flags == D3D12_RESOURCE_FLAG_NONE && initialState == D3D12_RESOURCE_STATE_COMMON;
+		const bool drawArguments = initialState == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+		const UINT64 allocationBytes = AlignedBytes(bytes);
+		// Stream Output and its SRV use the requested byte count, so they can
+		// share backing buffers across different index counts. Keep the UAV
+		// path's exact-width allocation contract.
+		const UINT64 capacity = stream ? allocationBytes : bytes;
+		auto position = entries.end();
+		for (auto it = entries.begin(); it != entries.end(); ++it) {
+			if (it->used || it->flags != flags || it->initialState != initialState || it->bytes < capacity)
+				continue;
+			if (it->bytes == capacity) {
+				position = it;
+				break;
+			}
+			if (stream && (position == entries.end() || it->bytes < position->bytes))
+				position = it;
+		}
+		if (position != entries.end()) {
+			position->used = true;
+			if (allocationBytes > MaximumBytes)
+				DX12_PROF_COUNT("Rm.RecordingLargeComputeBufferReused");
+			DX12_PROF_COUNT(drawArguments ? "Rm.RecordingDrawArgumentPageReused" :
+				stream ? "Rm.DirectDrawStreamBufferReused" : "Rm.RecordingComputeBufferReused");
+			return position->resource;
+		}
+		if (allocationBytes > MaximumBytes)
+			return AllocateLargeComputeBuffer(device, capacity, allocationBytes, flags);
+		const UINT64 regularBytes = allocatedBytes - additionalStreamBytes;
+		const bool useAdditional = allocationBytes > MaximumBytes - regularBytes;
+		constexpr UINT64 additionalLimit = 2 * 1024 * 1024;
+		if (entries.size() - largeEntries >= 32 ||
+			(useAdditional && (!stream || allocationBytes > additionalLimit - additionalStreamBytes))) {
+			DX12_PROF_COUNT("Rm.RecordedStreamAllocatorBudgetMisses");
+			return {};
+		}
+		constexpr UINT64 maximumTotalBytes = 64 * 1024 * 1024;
+		if (!ReserveRecordedScratchBytes(recordedScratchBytes, allocationBytes, maximumTotalBytes)) {
+			DX12_PROF_COUNT("Rm.RecordedStreamTotalBudgetMisses");
+			return {};
+		}
+		auto resource = AllocateVertexStreamBuffer(device, capacity, D3D12_HEAP_TYPE_DEFAULT, initialState, flags);
+		if (resource) {
+			allocatedBytes += allocationBytes;
+			if (useAdditional) {
+				additionalStreamBytes += allocationBytes;
+				DX12_PROF_COUNT("Rm.RecordedStreamAdditionalBuffers");
+			}
+			entries.push_back({resource, capacity, flags, true, 0, initialState});
+			if (drawArguments)
+				DX12_PROF_COUNT("Rm.RecordingDrawArgumentPageAllocated");
+		} else {
+			recordedScratchBytes.fetch_sub(allocationBytes, std::memory_order_relaxed);
+		}
+		return resource;
+	}
+
+	void Reset()
+	{
+		for (auto &entry : entries) {
+			if (entry.bytes > MaximumBytes)
+				entry.idleResets = entry.used ? 0 : entry.idleResets + 1;
+			entry.used = false;
+		}
+		if (largeEntries) {
+			std::erase_if(entries, [this](const RecordedStreamBuffer &entry) {
+				if (entry.bytes <= MaximumBytes || entry.idleResets < 6)
+					return false;
+				const UINT64 reserved = AlignedBytes(entry.bytes);
+				largeAllocatedBytes -= reserved;
+				--largeEntries;
+				recordedLargeComputeBytes.fetch_sub(reserved, std::memory_order_relaxed);
+				return true;
+			});
+		}
+	}
+
+	static constexpr UINT64 MaximumBytes = 4 * 1024 * 1024;
+	static constexpr UINT64 MaximumComputeBufferBytes = 16 * 1024 * 1024;
+
+private:
+	static UINT64 AlignedBytes(UINT64 bytes)
+	{
+		constexpr UINT64 alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+		return (bytes + alignment - 1) & ~(alignment - 1);
+	}
+
+	ComPtr<ID3D12Resource> AllocateLargeComputeBuffer(ID3D12Device *device, UINT64 capacity, UINT64 bytes,
+		D3D12_RESOURCE_FLAGS flags)
+	{
+		constexpr UINT64 maximumAllocatorBytes = 32 * 1024 * 1024;
+		constexpr UINT64 maximumTotalBytes = 192 * 1024 * 1024;
+		if (bytes > maximumAllocatorBytes - largeAllocatedBytes ||
+			!ReserveRecordedScratchBytes(recordedLargeComputeBytes, bytes, maximumTotalBytes)) {
+			DX12_PROF_COUNT("Rm.RecordingLargeComputeBufferBudgetMisses");
+			return {};
+		}
+		auto resource = AllocateVertexStreamBuffer(device, capacity, D3D12_HEAP_TYPE_DEFAULT,
+			D3D12_RESOURCE_STATE_COMMON, flags);
+		if (resource) {
+			entries.push_back({resource, capacity, flags, true});
+			largeAllocatedBytes += bytes;
+			++largeEntries;
+			DX12_PROF_COUNT("Rm.RecordingLargeComputeBufferAllocated");
+		} else {
+			recordedLargeComputeBytes.fetch_sub(bytes, std::memory_order_relaxed);
+		}
+		return resource;
+	}
+
+	UINT64 allocatedBytes = 0;
+	UINT64 additionalStreamBytes = 0;
+	UINT64 largeAllocatedBytes = 0;
+	size_t largeEntries = 0;
+	std::vector<RecordedStreamBuffer> entries;
+};
+
+ComPtr<RecordedStreamBuffers> FindRecordedStreamBuffers(ID3D12CommandAllocator *allocator)
+{
+	ComPtr<RecordedStreamBuffers> result;
+	IUnknown *owner = nullptr;
+	UINT bytes = sizeof(owner);
+	if (SUCCEEDED(allocator->GetPrivateData(recordedStreamBuffersKey, &bytes, &owner)) && owner)
+		result.Attach(static_cast<RecordedStreamBuffers *>(owner));
+	return result;
+}
+
+ComPtr<ID3D12Resource> AcquireRecordedStreamBuffer(ID3D12Device *device, const DX12SimulateContext &runtime, UINT64 bytes,
+	D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE,
+	D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON)
+{
+	auto *allocator = runtime.recordingAllocator;
+	const UINT64 limit = flags == D3D12_RESOURCE_FLAG_NONE ?
+		RecordedStreamBuffers::MaximumBytes : RecordedStreamBuffers::MaximumComputeBufferBytes;
+	if (!allocator || !bytes || bytes > limit)
+		return {};
+	// Each allocator permits one recorder at a time. Keep every slot distinct
+	// until Reset so a closed list can be submitted again or in a different order.
+	auto pool = FindRecordedStreamBuffers(allocator);
+	if (!pool) {
+		pool = Microsoft::WRL::Make<RecordedStreamBuffers>();
+		if (!pool || FAILED(allocator->SetPrivateDataInterface(recordedStreamBuffersKey, pool.Get())))
+			return {};
+	}
+	return pool->Acquire(device, bytes, flags, initialState);
+}
+
+ComPtr<ID3D12Resource> CopyKnownVertexStream(ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, const D3D12_VERTEX_BUFFER_VIEW &view)
+{
+	DX12BufferResourceSummary source{};
+	D3D12_RESOURCE_STATES sourceState{};
+	if (!DX12ResolveBufferResourceByGpuVa(view.BufferLocation, view.SizeInBytes, &source) ||
+		!source.resource || !DX12GetBufferSnapshotReadState(list, source, sourceState) ||
+		!(sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE))
+		return {};
+
+	DX12_PROF_STAGE_SCOPE(DirectDrawCopyVertexRows);
+	auto output = AllocateVertexStreamBuffer(device, view.SizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+		D3D12_RESOURCE_STATE_COPY_DEST);
+	if (!output)
+		return {};
+
+	auto *from = DX12WrapperRuntimeUtils::UnwrapResource(source.resource);
+	auto *to = DX12WrapperRuntimeUtils::UnwrapResource(output.Get());
+	DX12InternalReplayScope replay;
+	const DX12GpuTimeline::Scope gpu(list, DX12GpuTimeline::Kind::ModVertexSample, L"copy vb", view.SizeInBytes);
+	list->CopyBufferRegion(to, 0, from, source.resourceOffset, view.SizeInBytes);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Transition = {to, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+	list->ResourceBarrier(1, &barrier);
+
+	source.resource->AddRef();
+	RetirePreSkinResourceForCommandList(list, source.resource);
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	DX12DirectDraw::auditedVertexSampleCopies.fetch_add(1, std::memory_order_relaxed);
+#endif
+	DX12_PROF_COUNT("Rm.DirectDrawVertexStreamsCopied");
+	return output;
+}
+
+bool CreateVertexStreamProgram(ID3D12Device *device, VertexStreamProgram &program, bool indexed)
+{
+	constexpr std::string_view vertexShader = R"(
 		struct Vertex { float3 position : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; };
 		struct Sample { Vertex row; float4 clip : SV_Position; };
 		Sample main(Vertex v) { Sample s; s.row = v; s.clip = float4(v.position, 1); return s; }
 	)";
+	constexpr std::string_view indexShader = R"(
+		struct Sample { uint index : TEXCOORD; float4 clip : SV_Position; };
+		Sample main(uint index : SV_VertexID) { Sample s; s.index = index; s.clip = float4(0, 0, 0, 1); return s; }
+	)";
+	const auto shader = indexed ? indexShader : vertexShader;
 	ComPtr<ID3DBlob> bytecode;
-	if (device->GetNodeCount() != 1 || FAILED(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr,
+	if (device->GetNodeCount() != 1 || FAILED(D3DCompile(shader.data(), shader.size(), nullptr, nullptr, nullptr,
 		"main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bytecode, nullptr)))
 		return false;
 	D3D12_ROOT_SIGNATURE_DESC root{};
@@ -474,18 +792,21 @@ bool CreateVertexStreamProgram(ID3D12Device *device, VertexStreamProgram &progra
 	constexpr D3D12_SO_DECLARATION_ENTRY output[]{
 		{0, "POSITION", 0, 0, 3, 0}, {0, "NORMAL", 0, 0, 3, 0}, {0, "TANGENT", 0, 0, 4, 0},
 	};
-	constexpr UINT stride = 40;
+	constexpr D3D12_SO_DECLARATION_ENTRY indexOutput{0, "TEXCOORD", 0, 0, 1, 0};
+	const UINT stride = indexed ? sizeof(UINT) : 40;
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
 	Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc({}, DXGI_FORMAT_UNKNOWN, nullptr, nullptr, &pipeline);
 	pipeline.pRootSignature = program.root.Get();
 	pipeline.VS = {bytecode->GetBufferPointer(), bytecode->GetBufferSize()};
-	pipeline.StreamOutput = {output, ARRAYSIZE(output), &stride, 1, D3D12_SO_NO_RASTERIZED_STREAM};
+	pipeline.StreamOutput = {indexed ? &indexOutput : output, indexed ? 1u : ARRAYSIZE(output),
+		&stride, 1, D3D12_SO_NO_RASTERIZED_STREAM};
 	pipeline.SampleMask = UINT_MAX;
 	pipeline.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
 	pipeline.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
 	pipeline.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
 	pipeline.NumRenderTargets = 0;
-	pipeline.InputLayout = {input, ARRAYSIZE(input)};
+	if (!indexed)
+		pipeline.InputLayout = {input, ARRAYSIZE(input)};
 	pipeline.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
 	pipeline.SampleDesc.Count = 1;
 	const HRESULT created = DX12DeviceHooks::CreateGraphicsPipelineStateOriginal(device, &pipeline, IID_PPV_ARGS(&program.pipeline));
@@ -622,8 +943,14 @@ DX12DirectDrawPassLayout DX12GetDirectDrawPassLayout(ID3D12PipelineState *pipeli
 }
 
 bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const Bunny::CommandListTarget &target, const std::wstring &resourceName, UINT64 generation, std::vector<Patch> &patches)
+	const Bunny::CommandListTarget &target, const std::wstring &resourceName, UINT64 generation,
+	std::shared_ptr<DX12DirectDrawPatchList> &patches)
 {
+	const bool repeatWork = DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::RepeatRecordingWork);
+	// A failed first assignment still creates an empty ordered snapshot,
+	// which is distinct from using shared replacement bindings.
+	if (repeatWork || !patches)
+		DX12WriteDirectDrawPatches(patches);
 	DX12_PROF_STAGE_SCOPE(DirectDrawQueueTextureByLayout);
 	if (!device || target.kind != Bunny::CommandListTargetKind::ShaderResource ||
 		(target.stage != Bunny::CommandListShaderStage::Pixel && target.stage != Bunny::CommandListShaderStage::Vertex))
@@ -698,13 +1025,7 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 	patch.textureView = view;
 	patch.replacementViewFormat = view->desc.Format;
 	patch.layoutOnlyStage = stage;
-	const auto found = std::find_if(patches.begin(), patches.end(), [&](const auto &existing) {
-		return KeyFor(existing) == KeyFor(patch);
-	});
-	if (found == patches.end())
-		patches.push_back(std::move(patch));
-	else
-		*found = std::move(patch);
+	StoreDirectDrawTexturePatch(patches, std::move(patch), repeatWork);
 	TraceDirectTexturePass(state, target.slot, stage, "queued");
 	return true;
 }
@@ -765,43 +1086,47 @@ public:
 	}
 };
 
-ComPtr<ID3D12Resource> DX12SampleDrawVertexRows(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const D3D12_VERTEX_BUFFER_VIEW &view)
+static ComPtr<ID3D12Resource> RecordIaStream(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	DX12SimulateContext &runtime, const D3D12_VERTEX_BUFFER_VIEW *view, UINT first, UINT count, UINT64 bytes)
 {
-	DX12_PROF_STAGE_SCOPE(DirectDrawSampleVertexRows);
-	constexpr UINT rowBytes = 40;
-	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
-	if (!runtime || !runtime->streamOutputTracked || runtime->streamOutputMask || !runtime->independentComputeAllowed ||
-		!runtime->graphicsRootSignature || !runtime->pipelineState || !runtime->ia.hasVertexBuffer[0] ||
-		runtime->ia.primitiveTopology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED || !view.BufferLocation ||
-		!view.SizeInBytes || view.StrideInBytes != rowBytes || view.SizeInBytes % rowBytes)
-		return {};
-	static thread_local VertexStreamProgram program;
+	DX12_PROF_STAGE_SCOPE(DirectDrawStreamOutputVertexRows);
+	static thread_local std::array<VertexStreamProgram, 2> programs;
+	const bool indexed = view == nullptr;
+	auto &program = programs[indexed ? 1 : 0];
 	if (program.device.Get() != device) {
 		VertexStreamProgram created;
-		if (!CreateVertexStreamProgram(device, created)) {
+		if (!CreateVertexStreamProgram(device, created, indexed)) {
 			DX12_LOG_FLUSH("DX12VertexStreamSample", "status=program_creation_failed");
 			return {};
 		}
 		program = std::move(created);
 	}
-	const UINT64 rowStorage = view.SizeInBytes;
-	auto output = AllocateVertexStreamBuffer(device, rowStorage + sizeof(UINT64), D3D12_HEAP_TYPE_DEFAULT,
-		D3D12_RESOURCE_STATE_COPY_DEST);
+	const UINT64 counterOffset = (bytes + 7) & ~UINT64{7};
+	const UINT64 outputBytes = counterOffset + sizeof(UINT64);
+	auto output = AcquireRecordedStreamBuffer(device, runtime, outputBytes);
+	if (!output) {
+		DX12_PROF_COUNT("Rm.DirectDrawStreamOverflowCreates");
+		output = AllocateVertexStreamBuffer(device, outputBytes, D3D12_HEAP_TYPE_DEFAULT,
+			D3D12_RESOURCE_STATE_COPY_DEST);
+	}
 	static thread_local CommandListBindingState snapshot;
 	if (!output || !DX12BindingTracker::SnapshotBindingState(list, &snapshot))
 		return {};
 	DX12DirectDrawBatch arguments;
 	arguments.CaptureOriginalArguments(snapshot);
-	const auto vb = runtime->ia.vertexBuffers[0];
-	const auto topology = runtime->ia.primitiveTopology;
-	const auto root = runtime->graphicsRootSignature;
-	const auto pso = runtime->BoundPipeline();
+	const auto vb = runtime.ia.vertexBuffers[0];
+	const auto topology = runtime.ia.primitiveTopology;
+	const auto root = runtime.graphicsRootSignature;
+	const auto pso = runtime.BoundPipeline();
 	const UINT64 outputAddress = output->GetGPUVirtualAddress();
-	const D3D12_STREAM_OUTPUT_BUFFER_VIEW target{outputAddress, rowStorage, outputAddress + rowStorage};
+	const D3D12_STREAM_OUTPUT_BUFFER_VIEW target{outputAddress, bytes, outputAddress + counterOffset};
 	const D3D12_STREAM_OUTPUT_BUFFER_VIEW unbound{};
 	DX12InternalReplayScope replay;
-	list->CopyBufferRegion(output.Get(), rowStorage, program.zero.Get(), 0, sizeof(UINT64));
+	const DX12GpuTimeline::Scope gpu(list, indexed ? DX12GpuTimeline::Kind::ModIndexSample :
+		DX12GpuTimeline::Kind::ModVertexSample, L"Stream Output", count, first, bytes);
+	// For a pooled buffer, the first copy promotes COMMON to COPY_DEST.
+	// Buffers decay to COMMON after the submitted command lists finish.
+	list->CopyBufferRegion(output.Get(), counterOffset, program.zero.Get(), 0, sizeof(UINT64));
 	D3D12_RESOURCE_BARRIER transition{};
 	transition.Transition = {output.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
 		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_STREAM_OUT};
@@ -809,11 +1134,16 @@ ComPtr<ID3D12Resource> DX12SampleDrawVertexRows(ID3D12Device *device, ID3D12Grap
 	list->SetPipelineState(program.pipeline.Get());
 	list->SetGraphicsRootSignature(program.root.Get());
 	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
-	list->IASetVertexBuffers(0, 1, &view);
+	if (view)
+		list->IASetVertexBuffers(0, 1, view);
 	list->SOSetTargets(0, 1, &target);
-	list->DrawInstanced(view.SizeInBytes / rowBytes, 1, 0, 0);
+	if (indexed)
+		list->DrawIndexedInstanced(count, 1, first, 0, 0);
+	else
+		list->DrawInstanced(count, 1, first, 0);
 	list->SOSetTargets(0, 1, &unbound);
-	list->IASetVertexBuffers(0, 1, &vb);
+	if (view)
+		list->IASetVertexBuffers(0, 1, &vb);
 	list->IASetPrimitiveTopology(topology);
 	list->SetPipelineState(pso);
 	list->SetGraphicsRootSignature(root);
@@ -822,13 +1152,78 @@ ComPtr<ID3D12Resource> DX12SampleDrawVertexRows(ID3D12Device *device, ID3D12Grap
 	transition.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	list->ResourceBarrier(1, &transition);
 	for (IUnknown *keep : {static_cast<IUnknown *>(program.root.Get()),
-		static_cast<IUnknown *>(program.pipeline.Get()), static_cast<IUnknown *>(program.zero.Get())}) {
-		keep->AddRef();
-		RetirePreSkinResourceForCommandList(list, keep);
-	}
-	DX12_PROF_COUNT("Rm.DirectDrawVertexStreamsSampled");
+		static_cast<IUnknown *>(program.pipeline.Get()), static_cast<IUnknown *>(program.zero.Get())})
+		DX12RetainRecordedPipelineObject(list, &runtime, keep);
+	DX12_PROF_COUNT(indexed ? "Rm.DrawIndexStreamsSampled" : "Rm.DirectDrawVertexStreamsSampled");
 	return output;
 }
+
+static DX12SimulateContext *CanRecordIaStream(ID3D12GraphicsCommandList *list)
+{
+	auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+	return runtime && runtime->streamOutputTracked && !runtime->streamOutputMask &&
+		runtime->independentComputeAllowed && runtime->graphicsRootSignature && runtime->pipelineState &&
+		runtime->ia.primitiveTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED ? runtime : nullptr;
+}
+
+ComPtr<ID3D12Resource> DX12SampleDrawVertexRows(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const D3D12_VERTEX_BUFFER_VIEW &view)
+{
+	DX12_PROF_STAGE_SCOPE(DirectDrawSampleVertexRows);
+	device = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
+	constexpr UINT rowBytes = 40;
+	auto *runtime = CanRecordIaStream(list);
+	if (!runtime || !runtime->ia.hasVertexBuffer[0] || !view.BufferLocation ||
+		!view.SizeInBytes || view.StrideInBytes != rowBytes || view.SizeInBytes % rowBytes)
+		return {};
+	if (auto output = CopyKnownVertexStream(device, list, view))
+		return output;
+	return RecordIaStream(device, list, *runtime, &view, 0, view.SizeInBytes / rowBytes, view.SizeInBytes);
+}
+
+ComPtr<ID3D12Resource> DX12SampleDrawIndices(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	UINT firstIndex, UINT indexCount)
+{
+	device = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device));
+	auto *runtime = CanRecordIaStream(list);
+	if (!runtime || !runtime->ia.hasIndexBuffer || !runtime->ia.indexBuffer.BufferLocation || !indexCount)
+		return {};
+	const auto &ib = runtime->ia.indexBuffer;
+	const UINT available = migoto::IndexCount(ib.SizeInBytes, 0, ib.Format);
+	if (firstIndex > available || indexCount > available - firstIndex)
+		return {};
+	return RecordIaStream(device, list, *runtime, nullptr, firstIndex, indexCount, UINT64{indexCount} * sizeof(UINT));
+}
+
+void DX12ResetRecordedStreamBuffers(ID3D12CommandAllocator *allocator)
+{
+	if (recordedStreamPools.load(std::memory_order_relaxed)) {
+		if (auto pool = FindRecordedStreamBuffers(allocator))
+			pool->Reset();
+	}
+}
+
+ComPtr<ID3D12Resource> DX12AcquireRecordedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64 bytes)
+{
+	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+	return runtime ? AcquireRecordedStreamBuffer(device, *runtime, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) :
+		ComPtr<ID3D12Resource>{};
+}
+
+ComPtr<ID3D12Resource> DX12AcquireRecordedDrawArgumentPage(ID3D12Device *device, ID3D12GraphicsCommandList *list)
+{
+	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+	return runtime ? AcquireRecordedStreamBuffer(device, *runtime, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) : ComPtr<ID3D12Resource>{};
+}
+
+#ifdef PROJECTBUNNY_DX12_AUDIT
+ComPtr<ID3D12Resource> DX12AuditAcquireRecordedStreamBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64 bytes)
+{
+	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+	return runtime ? AcquireRecordedStreamBuffer(device, *runtime, bytes) : ComPtr<ID3D12Resource>{};
+}
+#endif
 
 bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	std::span<const DX12DirectDrawPatches> patches, DX12OrderedDrawBatch &batch)
@@ -898,6 +1293,8 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	result->pipeline = pipeline;
 	result->original = snapshot.pipelineState;
 	result->replacements.resize(patches.size());
+	std::vector<ComPtr<ReservedSrvEntry>> slotLeases;
+	slotLeases.reserve(keys.size());
 	const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	for (size_t draw = 0; draw < patches.size(); ++draw) {
 		for (const auto &slot : pipeline->slots) {
@@ -905,8 +1302,13 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 			D3D12_GPU_DESCRIPTOR_HANDLE handle{table.baseDescriptor.ptr + UINT64(slot.key.offset) * stride};
 			const auto patch = std::find_if(patches[draw].begin(), patches[draw].end(),
 				[&](const Patch &item) { return KeyFor(item) == slot.key; });
-			if (patch != patches[draw].end() && !reserved->Resolve(device, snapshot.cbvSrvUavHeap, *patch, generation, handle))
-				return reject("Rm.DirectDrawSrvSlotUnavailable");
+			if (patch != patches[draw].end()) {
+				auto lease = reserved->Resolve(device, snapshot.cbvSrvUavHeap, *patch, handle);
+				if (!lease)
+					return reject("Rm.DirectDrawSrvSlotUnavailable");
+				if (std::none_of(slotLeases.begin(), slotLeases.end(), [&](const auto &item) { return item.Get() == lease.Get(); }))
+					slotLeases.push_back(std::move(lease));
+			}
 			result->replacements[draw].push_back(handle);
 		}
 	}
@@ -914,6 +1316,9 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawRetainBindings);
 		RetainPreSkinDescriptorHeapForCommandList(list, snapshot.cbvSrvUavHeap);
+		DX12RetainRecordedPipelineObject(list, runtime, snapshot.cbvSrvUavHeap);
+		for (const auto &lease : slotLeases)
+			RetainDirectDrawSlot(list, runtime, lease.Get());
 		DX12RetainRecordedPipelineObject(list, runtime, pipeline->root.Get());
 		DX12RetainRecordedPipelineObject(list, runtime, pipeline->pso.Get());
 	}
@@ -924,6 +1329,29 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	DX12_PROF_COUNT("Rm.DirectDrawSrvBatches");
 	return true;
 }
+
+#ifdef PROJECTBUNNY_DX12_AUDIT
+void DX12AuditStoreDirectDrawPatch(std::shared_ptr<DX12DirectDrawPatchList> &patches, Patch patch)
+{
+	StoreDirectDrawTexturePatch(patches, std::move(patch), false);
+}
+
+bool DX12AuditResolveDirectSrvSlot(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	ID3D12DescriptorHeap *heap, const DX12ModIaReplacement::DrawSrvTablePatch &patch,
+	D3D12_GPU_DESCRIPTOR_HANDLE &handle)
+{
+	const auto slots = GetSlots(heap);
+	if (!slots)
+		return false;
+	const auto lease = slots->Resolve(device, heap, patch, handle);
+	if (!lease)
+		return false;
+	auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+	DX12RetainRecordedPipelineObject(list, runtime, heap);
+	RetainDirectDrawSlot(list, runtime, lease.Get());
+	return true;
+}
+#endif
 
 void DX12BindDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch, size_t draw)
 {

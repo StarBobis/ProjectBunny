@@ -15,6 +15,12 @@
 
 namespace DX12IndirectCommand { struct Draw; }
 
+struct DX12GpuDrawGate
+{
+	Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+	UINT64 offset = 0;
+};
+
 void RetirePreSkinResourceForCommandList(ID3D12GraphicsCommandList *commandList, IUnknown *resource);
 
 class DX12ModPreSkinProducerSummary
@@ -42,6 +48,8 @@ public:
 	DX12ModIaReplacement() = default;
 	DX12ModIaReplacement(const DX12ModIaReplacement &other)
 		: drawHasOverride(other.drawHasOverride), skip(other.skip), hasBeforeDraws(other.hasBeforeDraws),
+		  gpuDrawGate(other.gpuDrawGate), geometryOnSrvFailure(other.geometryOnSrvFailure),
+		  indirectDrawPreparationFailed(other.indirectDrawPreparationFailed),
 		  hasIndexBuffer(other.hasIndexBuffer),
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
@@ -66,6 +74,8 @@ public:
 	}
 	DX12ModIaReplacement(DX12ModIaReplacement &&other) noexcept
 		: drawHasOverride(other.drawHasOverride), skip(other.skip), hasBeforeDraws(other.hasBeforeDraws),
+		  gpuDrawGate(std::move(other.gpuDrawGate)), geometryOnSrvFailure(other.geometryOnSrvFailure),
+		  indirectDrawPreparationFailed(other.indirectDrawPreparationFailed),
 		  hasIndexBuffer(other.hasIndexBuffer),
 		  indexBuffer(other.indexBuffer),
 		  vertexBufferStartSlot(other.vertexBufferStartSlot),
@@ -96,6 +106,9 @@ public:
 		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
 		hasBeforeDraws = other.hasBeforeDraws;
+		gpuDrawGate = other.gpuDrawGate;
+		geometryOnSrvFailure = other.geometryOnSrvFailure;
+		indirectDrawPreparationFailed = other.indirectDrawPreparationFailed;
 		hasIndexBuffer = other.hasIndexBuffer;
 		indexBuffer = other.indexBuffer;
 		vertexBufferStartSlot = other.vertexBufferStartSlot;
@@ -127,6 +140,9 @@ public:
 		drawHasOverride = other.drawHasOverride;
 		skip = other.skip;
 		hasBeforeDraws = other.hasBeforeDraws;
+		gpuDrawGate = std::move(other.gpuDrawGate);
+		geometryOnSrvFailure = other.geometryOnSrvFailure;
+		indirectDrawPreparationFailed = other.indirectDrawPreparationFailed;
 		hasIndexBuffer = other.hasIndexBuffer;
 		indexBuffer = other.indexBuffer;
 		vertexBufferStartSlot = other.vertexBufferStartSlot;
@@ -234,6 +250,9 @@ public:
 		drawHasOverride.reset();
 		skip = false;
 		hasBeforeDraws = false;
+		gpuDrawGate.reset();
+		geometryOnSrvFailure = false;
+		indirectDrawPreparationFailed = false;
 		hasIndexBuffer = false;
 		indexBuffer = D3D12_INDEX_BUFFER_VIEW();
 		vertexBufferStartSlot = 0;
@@ -253,6 +272,9 @@ public:
 	std::optional<bool> drawHasOverride;
 	bool skip = false;
 	bool hasBeforeDraws = false;
+	std::optional<DX12GpuDrawGate> gpuDrawGate;
+	bool geometryOnSrvFailure = false;
+	bool indirectDrawPreparationFailed = false;
 	bool hasIndexBuffer = false;
 	D3D12_INDEX_BUFFER_VIEW indexBuffer = {};
 	UINT vertexBufferStartSlot = 0;

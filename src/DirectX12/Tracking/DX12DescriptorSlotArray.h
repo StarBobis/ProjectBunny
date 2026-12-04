@@ -3,6 +3,32 @@
 #pragma once
 
 #include "DX12DescriptorRecords.h"
+#include "DX12FrameAnalysisTracking.h"
+#include <mutex>
+#include <shared_mutex>
+
+std::unique_lock<std::shared_mutex> DX12CaptureDescriptorSlotChange(DescriptorHeapRecord &heap, UINT slot,
+	const DescriptorRecord *previous, const DescriptorRecord *record);
+
+class DX12DescriptorHistoryWrite
+{
+public:
+	DX12DescriptorHistoryWrite(DescriptorHeapRecord &heap, UINT slot,
+		const DescriptorRecord *previous, const DescriptorRecord *record)
+	{
+		if (!DX12ResourceTrackingPolicyUtils::NeedsFullDescriptorHistory())
+			return;
+		lock = DX12CaptureDescriptorSlotChange(heap, slot, previous, record);
+		if (lock.owns_lock() && previous)
+			previousReplacement = previous->staticReplacement;
+	}
+
+private:
+	// The overwritten view can release wrapped resources. Drop this reference
+	// after the history lock is released.
+	std::shared_ptr<const DX12TextureView> previousReplacement;
+	std::unique_lock<std::shared_mutex> lock;
+};
 
 struct DescriptorSlotLocation
 {
@@ -260,6 +286,7 @@ static StoreCurrentSlotResult StoreCurrentRecordIfChanged(
 	if (access.occupied &&
 			SameRecordValueAtSlot(*access.value, source, destCpuHandle))
 		return StoreCurrentSlotResult::Unchanged;
+	const DX12DescriptorHistoryWrite history(*heap, slot, access.occupied ? access.value : nullptr, &source);
 	CopyRecordValueForSlot(access.value, source, destCpuHandle);
 	if (!access.occupied) {
 		*access.occupancy = 1;
@@ -295,7 +322,8 @@ static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 	SIZE_T destCpuHandle,
 	UINT64 *publishedValueId,
 	UINT64 checkedSourceValueId,
-	bool reusePublishedVersion)
+	bool reusePublishedVersion,
+	bool recordCbvs)
 {
 	if (publishedValueId)
 		*publishedValueId = 0;
@@ -312,7 +340,7 @@ static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 	// field copy twice per descriptor. This mirrors RenderDoc's single
 	// dst.CopyFrom(src) per descriptor.
 	const CurrentSlotAccess src = LoadCurrentSlotAccess(srcHeap, srcSlot);
-	if (!src.occupied)
+	if (!src.occupied || (!recordCbvs && src.value->kindId == DescriptorKind::CBV_ID))
 		return SourceMissingResult(destHeap, destSlot);
 	if (publishedValueId)
 		*publishedValueId = src.value->valueId;
@@ -329,6 +357,7 @@ static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 	if (dest.occupied &&
 			SameRecordValueAtSlot(*dest.value, *src.value, destCpuHandle))
 		return CopyCurrentSlotResult::Unchanged;
+	const DX12DescriptorHistoryWrite history(*destHeap, destSlot, dest.occupied ? dest.value : nullptr, src.value);
 	CopyRecordValueForSlot(dest.value, *src.value, destCpuHandle);
 	if (!dest.occupied) {
 		*dest.occupancy = 1;
@@ -344,6 +373,7 @@ static bool EraseCurrentRecord(DescriptorHeapRecord *heap, UINT slot)
 	const CurrentSlotAccess access = LoadCurrentSlotAccess(*heap, slot);
 	if (!access.occupied)
 		return false;
+	const DX12DescriptorHistoryWrite history(*heap, slot, access.value, nullptr);
 	*access.value = DescriptorRecord();
 	*access.occupancy = 0;
 	DecrementLiveSlots(heap);
