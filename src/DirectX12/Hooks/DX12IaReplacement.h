@@ -989,6 +989,7 @@ public:
 		size_t hash = reinterpret_cast<size_t>(key.pipelineState);
 		hash = Mix(hash, key.reloadGeneration);
 		hash = Mix(hash, key.preSkinGeneration);
+		hash = Mix(hash, key.retirementVersion);
 		hash = Mix(hash, key.targetPlanFingerprint);
 		hash = Mix(hash, key.iaFingerprint);
 		hash = Mix(hash, key.fingerprintKind | (UINT64{key.explicitStages} << 32));
