@@ -44,13 +44,6 @@ public:
 class D3D12ProcessGateUtils
 {
 public:
-	static bool VerifyIntendedTarget(HINSTANCE module)
-	{
-		D3D12ProcessGateDecision decision = Evaluate(module);
-		DebugDecision(decision);
-		return decision.role != D3D12ProcessGateRoleReject;
-	}
-
 	static D3D12ProcessGateDecision Evaluate(HINSTANCE module)
 	{
 		D3D12ProcessGateDecision decision;

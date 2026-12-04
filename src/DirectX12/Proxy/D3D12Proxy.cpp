@@ -8,11 +8,6 @@
 #include <crtdbg.h>
 #include <stdlib.h>
 
-bool D3D12ProxyTargetHelper::VerifyIntendedTarget(HINSTANCE module)
-{
-	return D3D12ProcessGateUtils::VerifyIntendedTarget(module);
-}
-
 static bool gD3D12ProxyRuntimeInitialized = false;
 static SRWLOCK gD3D12ProxyLoadLock = SRWLOCK_INIT;
 
