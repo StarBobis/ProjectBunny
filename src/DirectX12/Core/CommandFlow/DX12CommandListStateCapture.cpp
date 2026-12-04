@@ -177,14 +177,6 @@ DX12CommandListTrackingState DX12CommandListStateCapture::GetTrackingState(
 }
 
 void DX12CommandListStateCapture::PrimitiveTopology(
-	ID3D12GraphicsCommandList *commandList, D3D12_PRIMITIVE_TOPOLOGY topology)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::PrimitiveTopology(commandList, runtimeState, topology);
-}
-
-void DX12CommandListStateCapture::PrimitiveTopology(
 	ID3D12GraphicsCommandList *commandList,
 	DX12SimulateContext *runtimeState,
 	D3D12_PRIMITIVE_TOPOLOGY topology)
@@ -267,14 +259,6 @@ void DX12CommandListStateCapture::ApplyInitialPipeline(ID3D12GraphicsCommandList
 }
 
 void DX12CommandListStateCapture::DescriptorHeaps(
-	ID3D12GraphicsCommandList *commandList, UINT count, ID3D12DescriptorHeap *const *heaps)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::DescriptorHeaps(commandList, runtimeState, count, heaps);
-}
-
-void DX12CommandListStateCapture::DescriptorHeaps(
 	ID3D12GraphicsCommandList *commandList,
 	DX12SimulateContext *runtimeState,
 	UINT count,
@@ -288,17 +272,6 @@ void DX12CommandListStateCapture::DescriptorHeaps(
 	const bool changed = DX12BindingTracker::SetDescriptorHeaps(commandList, count, heaps);
 	if (changed && tracking.recordBindingEvents)
 		DX12BindingTracker::RecordStateEvent(commandList, "set_heaps");
-}
-
-void DX12CommandListStateCapture::DescriptorHeaps(
-	ID3D12GraphicsCommandList *commandList,
-	ID3D12DescriptorHeap *cbvSrvUavHeap,
-	ID3D12DescriptorHeap *samplerHeap)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::DescriptorHeaps(
-		commandList, runtimeState, cbvSrvUavHeap, samplerHeap);
 }
 
 void DX12CommandListStateCapture::DescriptorHeaps(
@@ -318,14 +291,6 @@ void DX12CommandListStateCapture::DescriptorHeaps(
 }
 
 void DX12CommandListStateCapture::ComputeRootSignature(
-	ID3D12GraphicsCommandList *commandList, ID3D12RootSignature *rootSignature)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::ComputeRootSignature(commandList, runtimeState, rootSignature);
-}
-
-void DX12CommandListStateCapture::ComputeRootSignature(
 	ID3D12GraphicsCommandList *commandList,
 	DX12SimulateContext *runtimeState,
 	ID3D12RootSignature *rootSignature)
@@ -341,14 +306,6 @@ void DX12CommandListStateCapture::ComputeRootSignature(
 }
 
 void DX12CommandListStateCapture::GraphicsRootSignature(
-	ID3D12GraphicsCommandList *commandList, ID3D12RootSignature *rootSignature)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::GraphicsRootSignature(commandList, runtimeState, rootSignature);
-}
-
-void DX12CommandListStateCapture::GraphicsRootSignature(
 	ID3D12GraphicsCommandList *commandList,
 	DX12SimulateContext *runtimeState,
 	ID3D12RootSignature *rootSignature)
@@ -361,16 +318,6 @@ void DX12CommandListStateCapture::GraphicsRootSignature(
 		DX12BindingTracker::SetGraphicsRootSignature(commandList, rootSignature);
 	if (changed && tracking.recordBindingEvents)
 		DX12BindingTracker::RecordStateEvent(commandList, "set_graphics_root_signature");
-}
-
-void DX12CommandListStateCapture::ComputeRootDescriptorTable(
-	ID3D12GraphicsCommandList *commandList, UINT rootParameterIndex,
-	D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::ComputeRootDescriptorTable(
-		commandList, runtimeState, rootParameterIndex, baseDescriptor);
 }
 
 void DX12CommandListStateCapture::ComputeRootDescriptorTable(
@@ -390,16 +337,6 @@ void DX12CommandListStateCapture::ComputeRootDescriptorTable(
 }
 
 void DX12CommandListStateCapture::GraphicsRootDescriptorTable(
-	ID3D12GraphicsCommandList *commandList, UINT rootParameterIndex,
-	D3D12_GPU_DESCRIPTOR_HANDLE baseDescriptor)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::GraphicsRootDescriptorTable(
-		commandList, runtimeState, rootParameterIndex, baseDescriptor);
-}
-
-void DX12CommandListStateCapture::GraphicsRootDescriptorTable(
 	ID3D12GraphicsCommandList *commandList,
 	DX12SimulateContext *runtimeState,
 	UINT rootParameterIndex,
@@ -413,15 +350,6 @@ void DX12CommandListStateCapture::GraphicsRootDescriptorTable(
 		commandList, rootParameterIndex, baseDescriptor);
 	if (changed && tracking.recordBindingEvents)
 		DX12BindingTracker::RecordStateEvent(commandList, "set_graphics_table");
-}
-
-void DX12CommandListStateCapture::ComputeRoot32BitConstant(
-	ID3D12GraphicsCommandList *commandList, UINT rootParameterIndex, UINT srcData, UINT destOffset)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::ComputeRoot32BitConstant(
-		commandList, runtimeState, rootParameterIndex, srcData, destOffset);
 }
 
 void DX12CommandListStateCapture::ComputeRoot32BitConstant(
@@ -441,15 +369,6 @@ void DX12CommandListStateCapture::ComputeRoot32BitConstant(
 }
 
 void DX12CommandListStateCapture::GraphicsRoot32BitConstant(
-	ID3D12GraphicsCommandList *commandList, UINT rootParameterIndex, UINT srcData, UINT destOffset)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::GraphicsRoot32BitConstant(
-		commandList, runtimeState, rootParameterIndex, srcData, destOffset);
-}
-
-void DX12CommandListStateCapture::GraphicsRoot32BitConstant(
 	ID3D12GraphicsCommandList *commandList,
 	DX12SimulateContext *runtimeState,
 	UINT rootParameterIndex,
@@ -463,16 +382,6 @@ void DX12CommandListStateCapture::GraphicsRoot32BitConstant(
 	DX12BindingTracker::SetGraphicsRoot32BitConstant(commandList, rootParameterIndex, destOffset, srcData);
 	if (tracking.recordBindingEvents)
 		DX12BindingTracker::RecordStateEvent(commandList, "set_graphics_root_constant");
-}
-
-void DX12CommandListStateCapture::ComputeRoot32BitConstants(
-	ID3D12GraphicsCommandList *commandList, UINT rootParameterIndex, UINT num32BitValuesToSet,
-	const void *srcData, UINT destOffset)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::ComputeRoot32BitConstants(
-		commandList, runtimeState, rootParameterIndex, num32BitValuesToSet, srcData, destOffset);
 }
 
 void DX12CommandListStateCapture::ComputeRoot32BitConstants(
@@ -494,16 +403,6 @@ void DX12CommandListStateCapture::ComputeRoot32BitConstants(
 }
 
 void DX12CommandListStateCapture::GraphicsRoot32BitConstants(
-	ID3D12GraphicsCommandList *commandList, UINT rootParameterIndex, UINT num32BitValuesToSet,
-	const void *srcData, UINT destOffset)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::GraphicsRoot32BitConstants(
-		commandList, runtimeState, rootParameterIndex, num32BitValuesToSet, srcData, destOffset);
-}
-
-void DX12CommandListStateCapture::GraphicsRoot32BitConstants(
 	ID3D12GraphicsCommandList *commandList,
 	DX12SimulateContext *runtimeState,
 	UINT rootParameterIndex,
@@ -519,16 +418,6 @@ void DX12CommandListStateCapture::GraphicsRoot32BitConstants(
 		commandList, rootParameterIndex, destOffset, num32BitValuesToSet, srcData);
 	if (tracking.recordBindingEvents)
 		DX12BindingTracker::RecordStateEvent(commandList, "set_graphics_root_constants");
-}
-
-void DX12CommandListStateCapture::ComputeRootDescriptor(
-	ID3D12GraphicsCommandList *commandList, UINT rootParameterIndex,
-	D3D12_ROOT_PARAMETER_TYPE type, D3D12_GPU_VIRTUAL_ADDRESS address)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::ComputeRootDescriptor(
-		commandList, runtimeState, rootParameterIndex, type, address);
 }
 
 void DX12CommandListStateCapture::ComputeRootDescriptor(
@@ -550,16 +439,6 @@ void DX12CommandListStateCapture::ComputeRootDescriptor(
 }
 
 void DX12CommandListStateCapture::GraphicsRootDescriptor(
-	ID3D12GraphicsCommandList *commandList, UINT rootParameterIndex,
-	D3D12_ROOT_PARAMETER_TYPE type, D3D12_GPU_VIRTUAL_ADDRESS address)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::GraphicsRootDescriptor(
-		commandList, runtimeState, rootParameterIndex, type, address);
-}
-
-void DX12CommandListStateCapture::GraphicsRootDescriptor(
 	ID3D12GraphicsCommandList *commandList,
 	DX12SimulateContext *runtimeState,
 	UINT rootParameterIndex,
@@ -578,14 +457,6 @@ void DX12CommandListStateCapture::GraphicsRootDescriptor(
 }
 
 void DX12CommandListStateCapture::IndexBuffer(
-	ID3D12GraphicsCommandList *commandList, const D3D12_INDEX_BUFFER_VIEW *view)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::IndexBuffer(commandList, runtimeState, view);
-}
-
-void DX12CommandListStateCapture::IndexBuffer(
 	ID3D12GraphicsCommandList *commandList,
 	DX12SimulateContext *runtimeState,
 	const D3D12_INDEX_BUFFER_VIEW *view)
@@ -600,15 +471,6 @@ void DX12CommandListStateCapture::IndexBuffer(
 		else
 			DX12CommandListRuntime::RememberIndexBuffer(commandList, view);
 	}
-}
-
-void DX12CommandListStateCapture::VertexBuffers(
-	ID3D12GraphicsCommandList *commandList, UINT startSlot, UINT count,
-	const D3D12_VERTEX_BUFFER_VIEW *views)
-{
-	DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	DX12CommandListStateCapture::VertexBuffers(commandList, runtimeState, startSlot, count, views);
 }
 
 void DX12CommandListStateCapture::VertexBuffers(
