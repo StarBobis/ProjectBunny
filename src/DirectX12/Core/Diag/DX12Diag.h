@@ -1052,6 +1052,14 @@ inline bool DX12DiagLog::Open()
 	// file and creates no thread.
 	return true;
 #else
+	if (sThread && InterlockedCompareExchange(&sStopRequested, 0, 0)) {
+		Close();
+		if (sThread)
+			return false;
+	}
+	if (sLog)
+		return true;
+
 	wchar_t path[MAX_PATH];
 	const DWORD pathLength = GetModuleFileNameW(DX12RuntimeState::GetModule(), path, MAX_PATH);
 	if (pathLength == 0 || pathLength >= MAX_PATH)
@@ -1088,7 +1096,7 @@ inline bool DX12DiagLog::Open()
 inline bool DX12DiagLog::EnsurePumpThread()
 {
 	if (sThread)
-		return true;
+		return InterlockedCompareExchange(&sStopRequested, 0, 0) == 0;
 
 	InterlockedExchange(&sStopRequested, 0);
 	if (!sEvent) {
@@ -1122,7 +1130,15 @@ inline void DX12DiagLog::Close()
 	if (sEvent)
 		SetEvent(sEvent);
 	if (sThread) {
-		WaitForSingleObject(sThread, 5000);
+		const DWORD wait = WaitForSingleObject(sThread, 5000);
+		if (wait != WAIT_OBJECT_0) {
+			const DWORD error = wait == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+			char message[128];
+			snprintf(message, sizeof(message),
+				"DX12DiagLog: writer still owns log resources (wait=%lu, error=%lu)\n", wait, error);
+			OutputDebugStringA(message);
+			return;
+		}
 		CloseHandle(sThread);
 		sThread = nullptr;
 	}
