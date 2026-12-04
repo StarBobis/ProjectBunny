@@ -316,7 +316,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		if (!binding.hasDescriptor && !binding.rootDescriptor) {
 			DumpTask skipped;
 			skipped.binding = binding;
-			skipped.skipNote = binding.rootDescriptor ? "root_descriptor_summary_only" : "untracked_descriptor";
+			skipped.skipNote = "untracked_descriptor";
 			skippedTasks.push_back(std::move(skipped));
 			continue;
 		}
