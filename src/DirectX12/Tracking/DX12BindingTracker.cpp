@@ -334,7 +334,6 @@ static void RebaseRuntimePreSkinBindings(
 
 static bool TryGetRuntimePreSkinBindings(
 	DX12SimulateContext *runtimeState,
-	UINT64 computeBindingSerial,
 	const std::vector<DX12CurrentComputeUavBinding> **uavs,
 	const std::vector<DX12CurrentComputeUavBinding> **srvs,
 	const std::vector<DX12CurrentComputeUavBinding> **cbvs,
@@ -342,7 +341,6 @@ static bool TryGetRuntimePreSkinBindings(
 	UINT64 *dependencyFingerprint,
 	bool *foundAny)
 {
-	(void)computeBindingSerial;
 	// Diagnostics: the guards below are the conditions the resident snapshot
 	// must satisfy, each carrying its own counter so a single window of
 	// counters names the term that blocks the snapshot from ever being
@@ -555,7 +553,6 @@ static bool TryGetRuntimePreSkinBindings(
 
 static bool TryLoadRuntimePreSkinBindings(
 	DX12SimulateContext *runtimeState,
-	UINT64 computeBindingSerial,
 	std::vector<DX12CurrentComputeUavBinding> *uavs,
 	std::vector<DX12CurrentComputeUavBinding> *srvs,
 	std::vector<DX12CurrentComputeUavBinding> *cbvs,
@@ -569,7 +566,6 @@ static bool TryLoadRuntimePreSkinBindings(
 	const std::vector<DX12CurrentRootConstants> *cachedConstants = nullptr;
 	if (!TryGetRuntimePreSkinBindings(
 			runtimeState,
-			computeBindingSerial,
 			&cachedUavs,
 			&cachedSrvs,
 			&cachedCbvs,
@@ -690,10 +686,8 @@ bool DX12BindingTracker::GetSimulateContextPreSkinBindings(
 		DX12_PROF_COUNT("Rm.PreSkinValidateNoContext");
 		return false;
 	}
-	// The resident snapshot is addressed through the binding serial; a zero
-	// serial means there is no recording state to publish, which is the one
-	// failure that never reaches TryGetRuntimePreSkinBindings. Count it here
-	// or it stays invisible to every counter below.
+	// A nonzero serial indicates that a recording has begun. The lookup below
+	// validates the resident binding state against the current recording.
 	if (!context->computeBindingSerial) {
 		DX12_PROF_COUNT("Rm.PreSkinValidateNoSerial");
 		return false;
@@ -702,7 +696,6 @@ bool DX12BindingTracker::GetSimulateContextPreSkinBindings(
 	bool cachedFoundAny = false;
 	const bool loaded = TryGetRuntimePreSkinBindings(
 		context,
-		context->computeBindingSerial,
 		uavs,
 		srvs,
 		cbvs,
@@ -1792,7 +1785,6 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	if (tryResidentBindings && runtimeState && computeBindingSerial &&
 			TryLoadRuntimePreSkinBindings(
 				runtimeState,
-				computeBindingSerial,
 				uavs,
 				srvs,
 				cbvs,
