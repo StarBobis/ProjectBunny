@@ -611,7 +611,6 @@ private:
 	// FormatUsRate - it is the frame-rate-independent form of a call count.
 	static void FormatRate(
 		char *out, size_t capacity, LONG64 count, double windowMs);
-	static void FormatMs2(char *out, size_t capacity, LONG64 us);
 	// "name=12.3%": a numerator's share of its denominator as one string, so
 	// no two rows can format the same ratio differently. A non-zero ratio below
 	// 1% keeps two decimals - a resolution failure at 0.02% must not print as
@@ -847,11 +846,6 @@ inline void DX12ProfilingText::FormatUsRate(
 		return;
 	}
 	_snprintf_s(out, capacity, _TRUNCATE, "%.3fs", perSecond / 1000000.0);
-}
-
-inline void DX12ProfilingText::FormatMs2(char *out, size_t capacity, LONG64 us)
-{
-	_snprintf_s(out, capacity, _TRUNCATE, "%.2f ms", static_cast<double>(us) / 1000.0);
 }
 
 inline void DX12ProfilingText::FormatShare(
