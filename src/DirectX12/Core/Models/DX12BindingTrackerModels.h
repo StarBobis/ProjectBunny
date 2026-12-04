@@ -4,6 +4,7 @@
 // Split out of Core/DX12CoreModels.h; include that umbrella header from existing code.
 #include "../DX12Platform.h"
 #include "../CommandState/DX12CallerOutputs.h"
+#include "DX12BindingModels.h"
 
 constexpr size_t kBindingShardCount = 64;
 
