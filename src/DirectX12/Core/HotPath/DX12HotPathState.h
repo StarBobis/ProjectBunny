@@ -301,18 +301,6 @@ public:
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
 
-	static bool NeedsComputeResidentBindingState(UINT64 flags)
-	{
-		return HasAnyFlag(
-			flags,
-			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
-			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS | FLAG_COMPUTE_SRV_PROPERTY |
-			FLAG_PRE_SKIN_PROBE |
-			FLAG_PRE_SKIN_BINDING_TRACK |
-			FLAG_FRAME_ANALYSIS_ACTIVE |
-			FLAG_SHADER_DUMP_ACTIVE);
-	}
-
 	static bool NeedsAnyResidentDescriptorState(UINT64 flags)
 	{
 		return NeedsGraphicsResidentDescriptorState(flags) ||

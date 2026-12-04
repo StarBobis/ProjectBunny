@@ -1854,7 +1854,7 @@ public:
 				DX12CommandListComputeBindingFlow::
 					RestoreDeferredReplacementsBeforeBindingMutation(commandList);
 				bool changed = true;
-				if (DX12HotPathState::NeedsComputeResidentBindingState(hookFlags))
+				if (DX12HotPathState::NeedsComputeResidentDescriptorState(hookFlags))
 					changed = DX12CommandListRuntime::RememberComputeRootSignature(
 						runtimeState, unwrapped);
 				if (!changed)
@@ -2029,7 +2029,7 @@ public:
 		DX12_PROF_FUNCTION(SetComputeRootConstantBufferView);
 		DX12_PROF_API_SCOPE(SetComputeRootDescriptor);
 		const UINT64 flags = DX12HotPathState::HookWorkFlags;
-		if (DX12HotPathState::NeedsComputeResidentBindingState(flags)) {
+		if (DX12HotPathState::NeedsComputeResidentDescriptorState(flags)) {
 			if (runtimeState)
 				DX12CommandListRuntime::RememberComputeRootDescriptor(
 					runtimeState, rootParameterIndex,
@@ -2100,7 +2100,7 @@ public:
 		DX12_PROF_FUNCTION(SetComputeRootShaderResourceView);
 		DX12_PROF_API_SCOPE(SetComputeRootDescriptor);
 		const UINT64 flags = DX12HotPathState::HookWorkFlags;
-		if (DX12HotPathState::NeedsComputeResidentBindingState(flags)) {
+		if (DX12HotPathState::NeedsComputeResidentDescriptorState(flags)) {
 			if (runtimeState)
 				DX12CommandListRuntime::RememberComputeRootDescriptor(
 					runtimeState, rootParameterIndex,
@@ -2171,7 +2171,7 @@ public:
 		DX12_PROF_FUNCTION(SetComputeRootUnorderedAccessView);
 		DX12_PROF_API_SCOPE(SetComputeRootDescriptor);
 		const UINT64 flags = DX12HotPathState::HookWorkFlags;
-		if (DX12HotPathState::NeedsComputeResidentBindingState(flags)) {
+		if (DX12HotPathState::NeedsComputeResidentDescriptorState(flags)) {
 			if (runtimeState)
 				DX12CommandListRuntime::RememberComputeRootDescriptor(
 					runtimeState, rootParameterIndex,
