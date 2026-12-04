@@ -34,7 +34,6 @@ public:
 		const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
 		REFIID riid,
 		void **pipelineState);
-	static void HookDevice(IUnknown *device);
 };
 
 
