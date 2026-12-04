@@ -99,10 +99,13 @@ GPU 蒙皮相关路径还接受：
 | `match_cs_tN_hash` 或 `match_srvN_hash` | 计算输入资源 Hash |
 | `cs-tN` 或 `srvN` | 对应计算输入资源 |
 | `match_uav_bytes` | 计算输出匹配相关字段 |
+| `original_vertex_count_offset` | 顶点数在 CBV 内的字节偏移，多个偏移用逗号分隔 |
 | `cs_palette_capture_draw` | 采集与原绘制关联的调色板输入 |
 | `cs_palette_srv_slot` / `cs_palette_srv_space` | 调色板 SRV 的槽位和寄存器空间 |
 
 `match_uav_bytes` 在当前解析器中只记录存在标记，不能把它当作已经验证的精确字节筛选。先用帧分析确认实际匹配与输出路径。
+
+`original_vertex_count_offset` 使用 4 字节对齐的偏移，例如 `0, 16`。指定的偏移必须都在 CBV 范围内，且原值都等于原顶点数。省略此项时，自动改写仅用于原顶点数恰好出现一次的 CBV。
 
 这类配置依赖游戏蒙皮流程。先确定输出由哪个 dispatch 生产、哪次 draw 消费，再调整输入、输出容量与 dispatch；只改最终 draw 无法保证动画正确。
 

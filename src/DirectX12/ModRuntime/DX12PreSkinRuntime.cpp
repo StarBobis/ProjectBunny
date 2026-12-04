@@ -3137,9 +3137,41 @@ bool DX12AcquireNativeDrawPalette(ID3D12Device *device, const D3D12_VERTEX_BUFFE
 	return true;
 }
 
+static bool FindPreSkinVertexCountOffsets(const std::vector<unsigned char> &bytes,
+	UINT32 expected, const std::optional<std::vector<uint32_t>> &configuredOffsets, UINT *inferredOffset)
+{
+	if (bytes.size() < sizeof(UINT32))
+		return false;
+	const auto matchesCount = [&](size_t offset) {
+		UINT32 candidate;
+		memcpy(&candidate, bytes.data() + offset, sizeof(candidate));
+		return candidate == expected;
+	};
+	const size_t lastOffset = bytes.size() - sizeof(UINT32);
+	if (configuredOffsets) {
+		return !configuredOffsets->empty() &&
+			std::all_of(configuredOffsets->begin(), configuredOffsets->end(), [&](UINT offset) {
+				return offset <= lastOffset && matchesCount(offset);
+			});
+	}
+	bool found = false;
+	for (UINT offset = 0; offset <= lastOffset; offset += sizeof(UINT32)) {
+		if (!matchesCount(offset))
+			continue;
+		if (found) {
+			DX12_PROF_COUNT("Rm.PreSkinCbvPatchAmbiguous");
+			return false;
+		}
+		found = true;
+		*inferredOffset = offset;
+	}
+	return found;
+}
+
 bool PatchPreSkinVertexCountCbvLocked(
 	ID3D12Device *device, const DX12CurrentComputeUavBinding &cbv,
 	UINT expectedOriginalVertexCount, UINT overrideVertexCount,
+	const std::optional<std::vector<uint32_t>> &configuredOffsets,
 	D3D12_CPU_DESCRIPTOR_HANDLE dst,
 	std::vector<ID3D12Resource *> *temporaryResources,
 	UINT *originalVertexCountOut,
@@ -3169,7 +3201,6 @@ bool PatchPreSkinVertexCountCbvLocked(
 	viewBytes = AlignCbvSize(viewBytes);
 
 	std::vector<unsigned char> bytes;
-	std::vector<UINT> patchOffsets;
 	UINT32 originalVertexCount = 0;
 	UINT64 patchedContentHash = 0;
 	HRESULT hr = E_FAIL;
@@ -3181,29 +3212,24 @@ bool PatchPreSkinVertexCountCbvLocked(
 		if (!ReadPreSkinCbvBytesLocked(cbvResource, sourceOffset, viewBytes, &bytes, &hr))
 			return false;
 
-		patchOffsets.reserve(bytes.size() / sizeof(UINT32));
-		if (expectedOriginalVertexCount)
-		{
-			for (UINT offset = 0; offset + sizeof(UINT32) <= bytes.size(); offset += sizeof(UINT32))
-			{
-				UINT32 candidate = 0;
-				memcpy(&candidate, bytes.data() + offset, sizeof(candidate));
-				if (candidate == expectedOriginalVertexCount)
-					patchOffsets.push_back(offset);
-			}
-			if (!patchOffsets.empty())
-				originalVertexCount = expectedOriginalVertexCount;
-		}
-		else if (bytes.size() >= sizeof(UINT32))
-		{
+		UINT inferredOffset = 0;
+		if (expectedOriginalVertexCount) {
+			if (!FindPreSkinVertexCountOffsets(bytes, expectedOriginalVertexCount, configuredOffsets, &inferredOffset))
+				return false;
+			originalVertexCount = expectedOriginalVertexCount;
+		} else {
+			if (configuredOffsets || bytes.size() < sizeof(UINT32))
+				return false;
 			memcpy(&originalVertexCount, bytes.data(), sizeof(originalVertexCount));
-			if (originalVertexCount && originalVertexCount != overrideVertexCount)
-				patchOffsets.push_back(0);
+			if (!originalVertexCount || originalVertexCount == overrideVertexCount)
+				return false;
 		}
-		if (patchOffsets.empty())
-			return false;
-		for (UINT offset : patchOffsets)
-			memcpy(bytes.data() + offset, &overrideVertexCount, sizeof(overrideVertexCount));
+		if (configuredOffsets) {
+			for (UINT offset : *configuredOffsets)
+				memcpy(bytes.data() + offset, &overrideVertexCount, sizeof(overrideVertexCount));
+		} else {
+			memcpy(bytes.data() + inferredOffset, &overrideVertexCount, sizeof(overrideVertexCount));
+		}
 		patchedContentHash = HashPreSkinCbvBytes(bytes);
 	}
 
@@ -3367,10 +3393,10 @@ uint64_t HashComputeBindingListForProbe(
 
 bool CanPatchPreSkinVertexCountCbvLocked(
 	const DX12CurrentComputeUavBinding &cbv,
-	UINT expectedOriginalVertexCount)
+	UINT expectedOriginalVertexCount, const std::optional<std::vector<uint32_t>> &configuredOffsets)
 {
 	if (!expectedOriginalVertexCount)
-		return true;
+		return !configuredOffsets;
 	if (!cbv.hasDescriptor || cbv.rootDescriptor || cbv.descriptor.kind != "CBV")
 		return false;
 	// Read through the current allocation at the descriptor's GPU VA; the
@@ -3393,14 +3419,8 @@ bool CanPatchPreSkinVertexCountCbvLocked(
 	if (!ReadPreSkinCbvBytesLocked(cbvResource, sourceOffset, viewBytes, &bytes, &hr))
 		return false;
 
-	for (UINT offset = 0; offset + sizeof(UINT32) <= bytes.size(); offset += sizeof(UINT32))
-	{
-		UINT32 candidate = 0;
-		memcpy(&candidate, bytes.data() + offset, sizeof(candidate));
-		if (candidate == expectedOriginalVertexCount)
-			return true;
-	}
-	return false;
+	UINT inferredOffset = 0;
+	return FindPreSkinVertexCountOffsets(bytes, expectedOriginalVertexCount, configuredOffsets, &inferredOffset);
 }
 
 uint64_t MakePreSkinMatchCsInputCacheKey(
@@ -4368,7 +4388,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		requiresCountPatch = true;
 		for (const DX12CurrentComputeUavBinding &cbv : cbvs)
 		{
-			if (CanPatchPreSkinVertexCountCbvLocked(cbv, originalVertexCount))
+			if (CanPatchPreSkinVertexCountCbvLocked(cbv, originalVertexCount, config.preSkinVertexCountOffsets))
 			{
 				canPatchCount = true;
 				break;
@@ -4729,7 +4749,8 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			D3D12_CPU_DESCRIPTOR_HANDLE dst = tempCpuBase;
 			dst.ptr += static_cast<SIZE_T>(table->tempOffset + cbv.descriptorOffset) * tempIncrement;
 			if (PatchPreSkinVertexCountCbvLocked(
-					device, cbv, originalVertexCount, overrideVertexCount, dst,
+					device, cbv, originalVertexCount, overrideVertexCount,
+					config.preSkinVertexCountOffsets, dst,
 					&temporaryResources, originalVertexCountOut, overrideVertexCountOut))
 				patchedCountCbv = true;
 		}
@@ -5116,7 +5137,8 @@ bool ApplyPreSkinBindingPatchLocked(
 			cbvDst.ptr += static_cast<SIZE_T>(
 				cbvTable->tempOffset + cbv.descriptorOffset) * tempIncrement;
 			PatchPreSkinVertexCountCbvLocked(
-				device, cbv, originalVertexCount, overrideVertexCount, cbvDst,
+				device, cbv, originalVertexCount, overrideVertexCount,
+				vlr.preSkinVertexCountOffsets, cbvDst,
 				&temporaryResources, originalVertexCountOut, overrideVertexCountOut);
 		}
 	}

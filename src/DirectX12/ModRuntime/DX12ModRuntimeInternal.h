@@ -302,6 +302,7 @@ public:
 	uint64_t matchCs = 0;
 	uint32_t overrideByteStride = 0;
 	uint32_t overrideVertexCount = 0;
+	std::optional<std::vector<uint32_t>> preSkinVertexCountOffsets;
 	UINT64 overrideByteWidth = 0;
 	uint32_t uavByteStride = 0;
 	UINT64 overrideNumElements = 0;

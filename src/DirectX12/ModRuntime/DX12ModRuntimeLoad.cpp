@@ -224,6 +224,7 @@ std::vector<DX12VertexLimitRaiseConfig> CollectVertexLimitRaiseConfigs(
 			out.matchCs = config.csHash;
 			out.overrideByteStride = config.overrideByteStride;
 			out.overrideVertexCount = config.overrideVertexCount;
+			out.preSkinVertexCountOffsets = config.preSkinVertexCountOffsets;
 			out.overrideByteWidth = config.overrideByteWidth;
 			out.uavByteStride = config.uavByteStride;
 			out.overrideNumElements = config.overrideNumElements;
