@@ -664,10 +664,8 @@ public:
 		DX12_LOG("DX12TextureUpload",
 			"stage=upload_call,resource=%S,tid=%lu",
 			resource->name.c_str(), GetCurrentThreadId());
-		// Upload on the private channel (DX11 immediate-context equivalent)
-		// instead of recording CopyTextureRegion + barrier into the game's
-		// command list. The CPU waits for the upload to complete, so the
-		// texture is in SRV state before the game ever submits.
+		// The private upload channel records the copy and transition. The game
+		// queue waits on the upload fence before it executes work using the SRV.
 		DX12MarkStage("tex_upload");
 		if (!ExecuteTextureUpload(
 				device, texture, upload, subresourceCount, layouts)) {
