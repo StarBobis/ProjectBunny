@@ -212,5 +212,5 @@ bool DX12ModHasPendingDrawSrvRestore()
 	// flag): a same-thread reader always observes its own writes in program
 	// order, and a stale cross-thread value only changes how much work a
 	// probe does, never its correctness.
-	return gDrawSrvPendingRestoreCount != 0;
+	return InterlockedCompareExchange(&gDrawSrvPendingRestoreCount, 0, 0) != 0;
 }

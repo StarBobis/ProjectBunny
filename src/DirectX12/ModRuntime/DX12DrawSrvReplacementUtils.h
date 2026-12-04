@@ -170,20 +170,33 @@ public:
 
 	// -- deferred-restore pending table -------------------------------------
 
+	// Count transitions can arrive from different shards. If an opposite
+	// transition overtook the flag write, publish the current state again.
+	static void PublishPendingRestoreFlag(bool pending)
+	{
+		constexpr UINT64 bit = DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE;
+		for (;;) {
+			if (pending)
+				DX12HotPathState::HookWorkFlags.fetch_or(bit, std::memory_order_relaxed);
+			else
+				DX12HotPathState::HookWorkFlags.fetch_and(~bit, std::memory_order_relaxed);
+			const bool current = DX12ModHasPendingDrawSrvRestore();
+			if (current == pending)
+				return;
+			pending = current;
+		}
+	}
+
 	static void NotePendingRestorePublished()
 	{
 		if (InterlockedIncrement(&gDrawSrvPendingRestoreCount) == 1)
-			DX12HotPathState::HookWorkFlags.fetch_or(
-				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE,
-				std::memory_order_relaxed);
+			PublishPendingRestoreFlag(true);
 	}
 
 	static void NotePendingRestoreCleared()
 	{
 		if (InterlockedDecrement(&gDrawSrvPendingRestoreCount) == 0)
-			DX12HotPathState::HookWorkFlags.fetch_and(
-				~DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE,
-				std::memory_order_relaxed);
+			PublishPendingRestoreFlag(false);
 	}
 
 	static void ReleasePendingRestoreEntry(DX12DrawSrvPendingRestore *entry)
