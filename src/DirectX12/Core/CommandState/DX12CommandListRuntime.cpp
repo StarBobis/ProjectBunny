@@ -978,11 +978,9 @@ void DX12CommandListRuntime::RememberPipelineState(
 	ReleaseSRWLockExclusive(&shard.lock);
 }
 
-// Rebuild the IA state from scratch while keeping the pre-skin per-slot
-// redirect negative cache: entries are keyed by (generation, source view), so
-// they stay valid across command-list Reset (wiping them made every frame's
-// first matching draw re-run the full 32-slot pre-skin lookup chain, measured
-// at ~100-550us/frame in 32-slot scenes).
+// Preserve the per-slot pre-skin redirect misses across a command-list reset.
+// Each slot's saved source view and generation determine when its miss can
+// be reused. The remaining IA state is rebuilt.
 void DX12CommandListRuntime::RebuildActiveIaStatePreservingRedirectNegatives(
 	DX12ActiveIaState *ia)
 {

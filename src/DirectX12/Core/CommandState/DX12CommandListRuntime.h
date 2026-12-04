@@ -148,8 +148,8 @@ public:
 	static void RememberPipelineState(ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState, unsigned explicitStages = 0);
 	static void ResetIa(DX12SimulateContext *state);
 	static void ResetIa(ID3D12GraphicsCommandList *commandList);
-	// Full IA rebuild that preserves the pre-skin redirect negative cache
-	// (view-keyed, generation-guarded; survives Reset by design).
+	// Rebuild IA state while preserving the per-slot redirect misses and
+	// their source views and generations.
 	static void RebuildActiveIaStatePreservingRedirectNegatives(
 		DX12ActiveIaState *ia);
 	static bool RememberIndexBuffer(DX12SimulateContext *state, const D3D12_INDEX_BUFFER_VIEW *view);
