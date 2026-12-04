@@ -545,42 +545,21 @@ public:
 				return false;
 			}
 		}
-		// Lock-free dense write: materialized heaps have stable arrays and the
-		// seqlock publication makes the write visible to lock-free readers.
-		if (resolvedKnownHeap && resolved.heap &&
-				resolved.heap->IsMaterialized() &&
-				resolved.heap->stateLocks &&
-				resolved.heap->stateLocks->IsActive()) {
-			DescriptorHeapRecord &heap = *resolved.heap;
-			const bool changed =
-				DX12DescriptorSlotArrayUtils::StoreCurrentRecordIfChanged(
-					&heap, resolved.slot, record, cpuHandle) ==
-					DX12DescriptorSlotArrayUtils::StoreCurrentSlotResult::Stored;
-			if (changed)
-				// Publish the identity that was just stored rather than asking
-				// BumpVersion to look the slot up again: this path has the record
-				// in hand, which is the same reason the chunked branch below
-				// publishes directly (see DX12DescriptorHeapStateUtils).
-				DX12DescriptorHeapStateUtils::PublishValue(
-					&heap, resolved.slot, record.valueId);
-			ReleaseDescriptorRecordResources(&record);
-			return changed;
-		}
 		// Chunked lock-free write: normal Mod mode keeps heaps unmaterialized,
-		// so the per-chunk dense store provides the same single-writer seqlock
-		// protocol as the materialized path. This fast path is only enabled
+		// so this path writes only the chunked store. This fast path is only enabled
 		// outside Dump/Hunt tracking, where whole-heap materialization can
 		// never run concurrently with chunked accesses. Chunk presence is
 		// handled by StoreCurrentRecordIfChanged itself: a missing chunk
 		// yields LockRequired and falls through to the locked allocation path.
 		if (resolvedKnownHeap && resolved.heap &&
+				!resolved.heap->IsMaterialized() &&
 				resolved.heap->stateLocks &&
 				resolved.heap->stateLocks->IsActive() &&
 				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess()) {
 			DescriptorHeapRecord &heap = *resolved.heap;
 			const DX12DescriptorSlotArrayUtils::StoreCurrentSlotResult result =
 				DX12DescriptorSlotArrayUtils::StoreCurrentRecordIfChanged(
-					&heap, resolved.slot, record, cpuHandle);
+					&heap, resolved.slot, record, cpuHandle, true);
 			if (result ==
 					DX12DescriptorSlotArrayUtils::StoreCurrentSlotResult::Stored) {
 				// A hunt/dump activation can materialize this heap while this
@@ -711,28 +690,15 @@ public:
 			return false;
 		}
 		DescriptorHeapRecord &heap = *resolved.heap;
-		if (heap.IsMaterialized()) {
-			const bool changed =
-				DX12DescriptorSlotArrayUtils::StoreCurrentRecordIfChanged(
-					&heap, resolved.slot, record, cpuHandle) ==
-					DX12DescriptorSlotArrayUtils::StoreCurrentSlotResult::Stored;
-			if (changed)
-				// Same as above: the value that was just stored is in hand, so
-				// there is no reason to make BumpVersion read it back.
-				DX12DescriptorHeapStateUtils::PublishValue(
-					&heap, resolved.slot, record.valueId);
-			ReleaseDescriptorRecordResources(&record);
-			return true;
-		}
 		// Chunked lock-free write (normal Mod mode); see
 		// RecordCreatedDescriptorIfChanged for the gating rationale. A missing
 		// chunk yields LockRequired and falls through to the locked path.
-		if (heap.stateLocks &&
+		if (!heap.IsMaterialized() && heap.stateLocks &&
 				heap.stateLocks->IsActive() &&
 				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess()) {
 			const DX12DescriptorSlotArrayUtils::StoreCurrentSlotResult result =
 				DX12DescriptorSlotArrayUtils::StoreCurrentRecordIfChanged(
-					&heap, resolved.slot, record, cpuHandle);
+					&heap, resolved.slot, record, cpuHandle, true);
 			if (result ==
 					DX12DescriptorSlotArrayUtils::StoreCurrentSlotResult::Stored &&
 					!heap.IsMaterialized()) {
@@ -785,38 +751,9 @@ public:
 		if (!ResolveHeapSlotFast(cpuHandle, requiredType, &resolved))
 			return false;
 		DescriptorHeapRecord &heap = *resolved.heap;
-		if (heap.IsMaterialized()) {
-			// Lock-free read: copy the dense slot under a seqlock identity
-			// bracket and accept the result only when the version is stable.
-			// Writers publish via the same identity protocol, so no shard
-			// lock is required for materialized heaps.
-			for (UINT attempt = 0; attempt < 4; ++attempt) {
-				DescriptorHeapRecord::StateLocks::SlotIdentity before;
-				if (!heap.stateLocks ||
-						!heap.stateLocks->ObserveSlotIdentity(
-							resolved.slot, &before))
-					break;
-				DescriptorRecord record;
-				const bool found =
-					DX12DescriptorSlotArrayUtils::CopyCurrentRecord(
-						heap, resolved.slot, &record);
-				DescriptorHeapRecord::StateLocks::SlotIdentity after;
-				if (heap.stateLocks->ObserveSlotIdentity(
-						resolved.slot, &after) &&
-						before.version == after.version) {
-					if (found)
-						*outRecord = std::move(record);
-					return found;
-				}
-			}
-			return false;
-		}
-
 		// Chunked lock-free read (normal Mod mode): writers publish the same
-		// per-slot seqlock identity, so the read needs no shard lock. Gated on
-		// A capture can materialize this heap. Ordinary Hunting reads the
-		// same current slot store as Mod mode.
-		if (heap.stateLocks &&
+		// per-slot identity. Materialized records use the shard lock below.
+		if (!heap.IsMaterialized() && heap.stateLocks &&
 				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess() &&
 				heap.chunkedSlots.ChunkExists(resolved.slot)) {
 			for (UINT attempt = 0; attempt < 4; ++attempt) {
@@ -827,7 +764,7 @@ public:
 				DescriptorRecord record;
 				const bool found =
 					DX12DescriptorSlotArrayUtils::CopyCurrentRecord(
-						heap, resolved.slot, &record);
+						heap, resolved.slot, &record, true);
 				DescriptorHeapRecord::StateLocks::SlotIdentity after;
 				if (heap.stateLocks->ObserveSlotIdentity(
 						resolved.slot, &after) &&
@@ -884,32 +821,9 @@ public:
 		if (!ResolveHeapSlot(cpuHandle, requiredType, &heapIndex, &slot))
 			return false;
 		DescriptorHeapRecord &heap = gDescriptorHeaps[heapIndex];
-		if (heap.IsMaterialized()) {
-			// Lock-free seqlock read (same protocol as ReadDescriptorFromSlot).
-			for (UINT attempt = 0; attempt < 4; ++attempt) {
-				DescriptorHeapRecord::StateLocks::SlotIdentity before;
-				if (!heap.stateLocks ||
-						!heap.stateLocks->ObserveSlotIdentity(
-							slot, &before))
-					break;
-				DescriptorRecord record;
-				const bool found =
-					DX12DescriptorSlotArrayUtils::CopyCurrentRecord(
-						heap, slot, &record);
-				DescriptorHeapRecord::StateLocks::SlotIdentity after;
-				if (heap.stateLocks->ObserveSlotIdentity(
-						slot, &after) &&
-						before.version == after.version) {
-					if (found)
-						*outRecord = std::move(record);
-					return found;
-				}
-			}
-			return false;
-		}
 		// Chunked lock-free read (normal Mod mode); the caller already holds
 		// gDescriptorLock shared, but the seqlock read itself needs no lock.
-		if (heap.stateLocks &&
+		if (!heap.IsMaterialized() && heap.stateLocks &&
 				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess() &&
 				heap.chunkedSlots.ChunkExists(slot)) {
 			for (UINT attempt = 0; attempt < 4; ++attempt) {
@@ -919,7 +833,7 @@ public:
 				DescriptorRecord record;
 				const bool found =
 					DX12DescriptorSlotArrayUtils::CopyCurrentRecord(
-						heap, slot, &record);
+						heap, slot, &record, true);
 				DescriptorHeapRecord::StateLocks::SlotIdentity after;
 				if (heap.stateLocks->ObserveSlotIdentity(slot, &after) &&
 						before.version == after.version) {
@@ -982,22 +896,18 @@ public:
 			if (heap.stateLocks && heap.stateLocks->ObserveSlotIdentity(resolved.slot, &identity) &&
 					!identity.valueId)
 				return false;
-			const bool chunkedErase = heap.stateLocks &&
+			const bool chunkedErase = !heap.IsMaterialized() && heap.stateLocks &&
 				heap.stateLocks->IsActive() &&
 				!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess() &&
 				heap.chunkedSlots.ChunkExists(resolved.slot);
-			if (heap.IsMaterialized() || chunkedErase) {
+			if (chunkedErase) {
 				const bool erased =
 					DX12DescriptorSlotArrayUtils::EraseCurrentRecord(
-						&heap, resolved.slot);
-				if (erased) {
-					DX12DescriptorHeapStateUtils::BumpVersion(
-						&heap, resolved.slot);
-				}
+						&heap, resolved.slot, true);
 				// A hunt/dump materialization can land mid-erase; redo under
 				// the shard lock so the dense adapter (now authoritative)
 				// reflects the erase and republishes the identity.
-				if (chunkedErase && heap.IsMaterialized()) {
+				if (heap.IsMaterialized()) {
 					ResolvedHeapSlot locked;
 					if (LockResolvedHeapSlotExclusive(resolved, &locked)) {
 						DX12DescriptorSlotArrayUtils::EraseCurrentRecord(
@@ -1006,6 +916,8 @@ public:
 							locked.heap, locked.slot);
 						UnlockHeapSlot(locked, true);
 					}
+				} else if (erased) {
+					DX12DescriptorHeapStateUtils::PublishValue(&heap, resolved.slot, 0);
 				}
 				return erased;
 			}

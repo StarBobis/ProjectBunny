@@ -612,21 +612,13 @@ bool DX12FindDescriptorSummaryByCpuHandleLight(
 		return true;
 	}
 	AcquireSRWLockShared(&gDescriptorLock);
-	DescriptorSlotLocation location = {};
-	if (ResolveDescriptorSlotForCpuHandleLocked(cpuHandle, nullptr, &location, nullptr)) {
-		if (location.heapIndex < gDescriptorHeaps.size()) {
-			const DescriptorHeapRecord &heap = gDescriptorHeaps[location.heapIndex];
-			if (location.slot < heap.occupied.size() &&
-					location.slot < heap.slots.size() &&
-					heap.occupied[location.slot]) {
-				const auto &record = heap.slots[location.slot];
-				const bool readable = includeCbvs || record.kindId != DescriptorKind::CBV_ID;
-				if (readable)
-					FillDescriptorSummary(summary, record, false, false, false);
-				ReleaseSRWLockShared(&gDescriptorLock);
-				return readable;
-			}
-		}
+	if (DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlotLocked(
+			cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES, &shadowRecord)) {
+		const bool readable = includeCbvs || shadowRecord.kindId != DescriptorKind::CBV_ID;
+		if (readable)
+			FillDescriptorSummary(summary, shadowRecord, false, false, false);
+		ReleaseSRWLockShared(&gDescriptorLock);
+		return readable;
 	}
 
 	std::unordered_map<SIZE_T, DescriptorRecord>::iterator found =
@@ -675,22 +667,6 @@ static bool FillLightSummaryLocked(SIZE_T cpuHandle, DX12DescriptorSummary *summ
 			return false;
 		FillDescriptorSummary(summary, shadowRecord, false, false, false);
 		return true;
-	}
-
-	DescriptorSlotLocation location = {};
-	if (ResolveDescriptorSlotForCpuHandleLocked(cpuHandle, nullptr, &location, nullptr)) {
-		if (location.heapIndex < gDescriptorHeaps.size()) {
-			const DescriptorHeapRecord &heap = gDescriptorHeaps[location.heapIndex];
-			if (location.slot < heap.occupied.size() &&
-					location.slot < heap.slots.size() &&
-					heap.occupied[location.slot]) {
-				const auto &record = heap.slots[location.slot];
-				if (!includeCbvs && record.kindId == DescriptorKind::CBV_ID)
-					return false;
-				FillDescriptorSummary(summary, record, false, false, false);
-				return true;
-			}
-		}
 	}
 
 	std::unordered_map<SIZE_T, DescriptorRecord>::iterator found =
@@ -877,35 +853,12 @@ void DX12FindDescriptorSummariesByHeapSlot(
 				if (slot >= record.desc.NumDescriptors)
 					continue;
 				DescriptorRecord recordCopy;
-				bool copied = false;
-				if (record.IsMaterialized()) {
-					// Lock-free seqlock read for materialized heaps.
-					for (UINT attempt = 0; attempt < 4; ++attempt) {
-						DescriptorHeapRecord::StateLocks::SlotIdentity before;
-						if (!record.stateLocks ||
-								!record.stateLocks->ObserveSlotIdentity(
-									slot, &before))
-							break;
-						copied = DX12DescriptorSlotArrayUtils::CopyCurrentRecord(
-							record, slot, &recordCopy);
-						DescriptorHeapRecord::StateLocks::SlotIdentity after;
-						if (record.stateLocks->ObserveSlotIdentity(
-								slot, &after) &&
-								before.version == after.version) {
-							break;
-						}
-						copied = false;
-					}
-				} else {
-					SRWLOCK *slotLock =
-						DX12DescriptorHeapShadowUtils::HeapLock(heapIndex, slot);
-					if (slotLock)
-						DX12_LOCK_ACQUIRE_SHARED(slotLock, "Lock.Desc.heapShared");
-					copied = DX12DescriptorSlotArrayUtils::CopyCurrentRecord(
-						record, slot, &recordCopy);
-					if (slotLock)
-						ReleaseSRWLockShared(slotLock);
-				}
+				SRWLOCK *slotLock = DX12DescriptorHeapShadowUtils::HeapLock(heapIndex, slot);
+				if (slotLock)
+					DX12_LOCK_ACQUIRE_SHARED(slotLock, "Lock.Desc.heapShared");
+				const bool copied = DX12DescriptorSlotArrayUtils::CopyCurrentRecord(record, slot, &recordCopy);
+				if (slotLock)
+					ReleaseSRWLockShared(slotLock);
 				if (!copied || (!includeCbvs && recordCopy.kindId == DescriptorKind::CBV_ID))
 					continue;
 				FillDescriptorSummary(

@@ -734,11 +734,11 @@ static bool TryCopyCurrentDescriptorSlot(
 	Result result;
 	{
 		DescriptorPart<Detail> part(scope.sample, CpuStage::CopySlotStore);
-		result = DX12DescriptorSlotArrayUtils::CopyCurrentSlotIfChanged(
+		result = DX12DescriptorSlotArrayUtils::CopyChunkedSlotIfChanged(
 			dest, destSlot, source, srcSlot, destHandle, &valueId, checkedSourceValueId,
 			scope.reuseVersion, scope.recordCbvs);
 	}
-	if (result == Result::LockRequired)
+	if (result == Result::LockRequired || source.IsMaterialized() || dest->IsMaterialized())
 		return false;
 	if (result == Result::Changed || result == Result::SourceMissingDestinationErased) {
 		DescriptorPart<Detail> part(scope.sample, CpuStage::CopyPublish);
@@ -829,8 +829,6 @@ static void RecordCopiedDescriptorBlock(
 		source.heap && source.heap->IsMaterialized();
 	const bool destinationMaterialized =
 		destination.heap && destination.heap->IsMaterialized();
-	const bool bothMaterialized = heapsActive &&
-		sourceMaterialized && destinationMaterialized;
 	// Ordinary Hunting consumes current descriptors. Only capture needs to
 	// guard the sparse store against capture-time materialization.
 	// Both materialization atomics are read once per block, and the mode gate
@@ -840,9 +838,8 @@ static void RecordCopiedDescriptorBlock(
 	// Scattered CopyDescriptors commonly expands into single-slot blocks.
 	// This path skips the range walk and its chunk-boundary bookkeeping.
 	if (numDescriptors == 1 &&
-		(bothMaterialized || (chunkFast &&
-			source.heap->chunkedSlots.ChunkExists(source.slot) &&
-			destination.heap->chunkedSlots.ChunkExists(destination.slot))) &&
+		chunkFast && source.heap->chunkedSlots.ChunkExists(source.slot) &&
+		destination.heap->chunkedSlots.ChunkExists(destination.slot) &&
 		TryCopyCurrentDescriptorSlot<Detail, Counters>(scope, destination.heap, destination.slot,
 			*source.heap, source.slot, destDescriptorRangeStart.ptr))
 		return;
@@ -893,9 +890,7 @@ static void RecordCopiedDescriptorBlock(
 			curDstChunkOk = chunkFast &&
 				destination.heap->chunkedSlots.ChunkExists(dstSlot);
 		}
-		const bool directCopy = bothMaterialized ||
-			(chunkFast && curSrcChunkOk && curDstChunkOk &&
-				!curDstMaterialized);
+		const bool directCopy = chunkFast && curSrcChunkOk && curDstChunkOk && !curDstMaterialized;
 		if (directCopy && TryCopyCurrentDescriptorSlot<Detail, Counters>(
 				scope, destination.heap, dstSlot, *source.heap, srcSlot, destHandle))
 			continue;
