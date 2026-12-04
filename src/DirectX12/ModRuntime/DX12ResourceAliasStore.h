@@ -128,14 +128,6 @@ public:
 	// the Resource prefix); capture-style references ("ref ps-tN") return
 	// false. The "ref" keyword is matched case-insensitively like every
 	// other ini token.
-	static bool IsResourceAliasValue(const std::wstring &value)
-	{
-		const std::wstring target = AliasTarget(value);
-		if (target.empty())
-			return false;
-		return MigotoIniCommandListUtils::StartsWithI(target, L"Resource");
-	}
-
 	static std::wstring AliasTarget(const std::wstring &value)
 	{
 		const std::wstring text = MigotoIniCommandListUtils::Trim(value);
