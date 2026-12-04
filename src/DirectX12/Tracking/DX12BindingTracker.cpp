@@ -2821,16 +2821,6 @@ void DX12BindingTracker::StoreEventLocked(const BindingEvent &event)
 	DX12BindingTracker::RecordTemplateEvent(event.commandList, event);
 }
 
-void DX12BindingTracker::StoreEventLocked(
-	const char *kind, ID3D12GraphicsCommandList *commandList,
-	const CommandListBindingState &state)
-{
-	BindingEvent event;
-	if (!DX12BindingTracker::BuildEvent(&event, kind, commandList, state))
-		return;
-	DX12BindingTracker::StoreEventLocked(event);
-}
-
 void DX12BindingTracker::StoreOutputEventLocked(
 	const char *kind, ID3D12GraphicsCommandList *commandList,
 	const CommandListBindingState &state, UINT slot, SIZE_T cpuHandle, UINT64 drawId, UINT64 captureSessionId,
