@@ -1682,13 +1682,13 @@ public:
 		// view. Keep the DX12 resident IA capture, but avoid constructing two
 		// full temporary view arrays and walking both redirect pipelines.
 		bool hasStaticReplacements = false;
-		bool hasPreSkinResizeBindings = false;
+		bool hasPreSkinResizeTargets = false;
 		{
 			DX12_PROF_STAGE_SCOPE(IaBindRedirectPredicates);
 			hasStaticReplacements = DX12HasStaticIaReplacements();
-			hasPreSkinResizeBindings = DX12ModHasPreSkinOutputResizeBindings();
+			hasPreSkinResizeTargets = DX12ModHasPreSkinIaRedirectTargets();
 		}
-		if (!hasStaticReplacements && !hasPreSkinResizeBindings) {
+		if (!hasStaticReplacements && !hasPreSkinResizeTargets) {
 			DX12_PROF_COUNT("Rm.IaBindFastPath");
 			bool changed = false;
 			{
