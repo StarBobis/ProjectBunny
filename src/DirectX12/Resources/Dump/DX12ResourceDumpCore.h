@@ -111,11 +111,6 @@ static UINT64 FrameReadbackBudgetBytes()
 	return 0;
 }
 
-static UINT64 AlignUp(UINT64 value, UINT64 alignment)
-{
-	return (value + alignment - 1) & ~(alignment - 1);
-}
-
 static const char *RootDescriptorKindName(UINT rangeType)
 {
 	if (rangeType == D3D12_ROOT_PARAMETER_TYPE_CBV)
