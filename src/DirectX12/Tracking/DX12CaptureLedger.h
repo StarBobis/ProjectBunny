@@ -82,8 +82,9 @@ public:
 	static std::atomic<UINT64> CaptureSessionId;
 	static UINT64 EventSerial;
 	static UINT64 OutputEventSerial;
-	static UINT64 DroppedEvents;
-	static UINT64 DroppedOutputEvents;
+	// The ledger retains events for the capture. Keep zero totals in its output.
+	static constexpr UINT64 DroppedEvents = 0;
+	static constexpr UINT64 DroppedOutputEvents = 0;
 	static std::vector<BindingEvent> Events;
 	static std::vector<OutputBindingEvent> OutputEvents;
 	static std::unordered_set<DX12CaptureOutputKey, DX12CaptureOutputKeyHash>
