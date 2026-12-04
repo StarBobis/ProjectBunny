@@ -1600,20 +1600,21 @@ bool DX12ModResolvePreSkinOutputResizeCacheByGpuVa(
 	TrackPreSkinOutputResizeCacheEntryUse(bestEntry, commandListIdentity);
 	ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheLock);
 
-	// Refresh the TLS snapshot under the same lock the entry was read under.
-	if (tls.vertexResource != bestEntry->vertexResource) {
+	// The returned binding already owns the resource and the copied metadata.
+	// The cache entry and key may be gone after releasing the cache lock.
+	if (tls.vertexResource != binding->resizedResource) {
 		if (tls.vertexResource)
 			tls.vertexResource->Release();
-		tls.vertexResource = bestEntry->vertexResource;
+		tls.vertexResource = binding->resizedResource;
 		tls.vertexResource->AddRef();
 	}
 	tls.generation = generation;
 	tls.viewGpuVa = viewGpuVa;
 	tls.originalResource = currentOwner;
-	tls.resizedGpuVa = bestEntry->vertexGpuVa;
-	tls.resizedByteWidth = bestKey->requiredByteWidth;
-	tls.sourceOffset = bestOffset;
-	tls.stride = bestKey->stride;
+	tls.resizedGpuVa = binding->resizedGpuVa;
+	tls.resizedByteWidth = binding->resizedByteWidth;
+	tls.sourceOffset = binding->sourceOffset;
+	tls.stride = binding->stride;
 	return true;
 }
 
