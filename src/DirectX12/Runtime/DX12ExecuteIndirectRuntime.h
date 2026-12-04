@@ -171,7 +171,7 @@ public:
 		}
 
 		vm.FlushPostAssignments();
-		FinishPreSkinProbe(commandList, probe);
+		DX12ModRestorePreSkinningUavReplacement(commandList);
 	}
 
 	static PreSkinProbe &ScratchProbe()
@@ -256,13 +256,6 @@ public:
 		}
 	}
 
-	static void FinishPreSkinProbe(
-		ID3D12GraphicsCommandList *commandList,
-		const PreSkinProbe &probe)
-	{
-		(void)probe;
-		DX12ModRestorePreSkinningUavReplacement(commandList);
-	}
 };
 
 
