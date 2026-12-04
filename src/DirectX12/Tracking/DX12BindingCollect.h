@@ -273,9 +273,6 @@ public:
 	static void ProcessDeltaEventTask(DX12BindingCollectTask *task, const char *source);
 	static void ProcessSubmitTask(DX12BindingCollectTask *task, const char *source);
 	static void ProcessUnregisterTask(DX12BindingCollectTask *task, const char *source);
-	static void ProcessStateEventTask(DX12BindingCollectTask *task, const char *source);
-	static void ProcessDrawEventTask(DX12BindingCollectTask *task, const char *source);
-	static void ProcessDispatchEventTask(DX12BindingCollectTask *task, const char *source);
 	static void ProcessOutputEventTask(DX12BindingCollectTask *task, const char *source);
 	static void UpdateMaxDepth(size_t depth);
 	static void UpdateMaxPendingAtDrain(size_t depth);

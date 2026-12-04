@@ -1068,27 +1068,6 @@ void DX12BindingCollectQueue::ProcessUnregisterTask(
 	}
 }
 
-void DX12BindingCollectQueue::ProcessStateEventTask(DX12BindingCollectTask *task, const char *source)
-{
-	// Folded into ProcessDeltaEventTask; kept as a forwarding stub so the
-	// header stays a stable call surface.
-	ProcessDeltaEventTask(task, source);
-}
-
-void DX12BindingCollectQueue::ProcessDrawEventTask(DX12BindingCollectTask *task, const char *source)
-{
-	// Folded into ProcessDeltaEventTask; kept as a forwarding stub so the
-	// header stays a stable call surface.
-	ProcessDeltaEventTask(task, source);
-}
-
-void DX12BindingCollectQueue::ProcessDispatchEventTask(DX12BindingCollectTask *task, const char *source)
-{
-	// Folded into ProcessDeltaEventTask; kept as a forwarding stub so the
-	// header stays a stable call surface.
-	ProcessDeltaEventTask(task, source);
-}
-
 void DX12BindingCollectQueue::ProcessOutputEventTask(DX12BindingCollectTask *task, const char *source)
 {
 	(void)source;
