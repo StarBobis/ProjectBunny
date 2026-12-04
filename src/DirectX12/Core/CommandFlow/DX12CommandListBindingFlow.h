@@ -102,9 +102,7 @@ public:
 			DX12HotPathState::skipBindings.load(std::memory_order_relaxed);
 		const bool skipComputeBinding =
 			DX12HotPathState::skipAll.load(std::memory_order_relaxed) &&
-			!(flags &
-				(DX12HotPathState::FLAG_PRE_SKIN_PROBE |
-				 DX12HotPathState::FLAG_PRE_SKIN_BINDING_TRACK));
+			!DX12HotPathState::NeedsPreSkinComputeBinding(flags);
 		// Probe-only PreSkin keeps skipAll set, but it still needs the resident
 		// descriptor heaps for compute-side matching.
 		if (skipComputeBinding) {

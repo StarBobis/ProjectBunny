@@ -320,6 +320,11 @@ public:
 	}
 
 
+	static bool NeedsPreSkinComputeBinding(UINT64 flags)
+	{
+		return HasAnyFlag(flags, FLAG_PRE_SKIN_PROBE | FLAG_PRE_SKIN_BINDING_TRACK);
+	}
+
 	static bool NeedsPreSkinProbe(UINT64 flags)
 	{
 		return HasAnyFlag(flags, FLAG_PRE_SKIN_PROBE);
