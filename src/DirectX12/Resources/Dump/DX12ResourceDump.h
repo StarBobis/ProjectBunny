@@ -155,7 +155,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 			const unsigned opts = selection.Options(buffer.drawId, 0);
 			if (!(opts & (buffer.role == "VB" ? Vb : Ib)))
 				return true;
-			if (BufferFormats(opts, true))
+			if (BufferFormats(opts))
 				return false;
 			if (opts & Description) {
 				DumpTask task;
@@ -176,7 +176,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 				return true;
 			const auto dim = binding.descriptor.resourceDesc.Dimension;
 			if (dim == D3D12_RESOURCE_DIMENSION_BUFFER)
-				return !BufferFormats(opts, true);
+				return !BufferFormats(opts);
 			return (opts & Description) && HandleTextureDescription(opts,
 				DX12ResourceDumpCore::ResourceBindingFromOutputBinding(binding), &binding, indexWriter);
 		});
@@ -190,7 +190,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 				return true;
 			if (!buffer)
 				return HandleTextureDescription(opts, binding, nullptr, indexWriter);
-			if (BufferFormats(opts, true))
+			if (BufferFormats(opts))
 				return false;
 			if (opts & Description)
 				WriteMetadataBinding(binding, &indexWriter);
@@ -597,7 +597,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		const bool ia = task.sourceKind == DumpTaskSource::InputAssembler;
 		const unsigned options = ia ? selection.Options(task.iaBuffer.drawId, 0) :
 			selection.Options(task.binding.drawId, task.binding.dispatchId);
-		task.bufferFormats = DX12AnalysisOptions::BufferFormats(options, true);
+		task.bufferFormats = DX12AnalysisOptions::BufferFormats(options);
 	};
 	for (DumpTask &alias : duplicateTasks) {
 		if (!IsDiscoveryDuplicateTask(alias)) {
