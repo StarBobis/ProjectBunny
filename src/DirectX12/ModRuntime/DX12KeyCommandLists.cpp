@@ -50,6 +50,6 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 				swapChain->GetDevice(IID_PPV_ARGS(&device));
 			Bunny::ResourceCopyAdmission admission(limits, action.resource);
 			if (!AssignNamedReference(action, device.Get(), nullptr, nullptr, generation, &admission, &vm))
-				DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S (no GPU context in Key)", action.value.c_str());
+				DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S phase=Key", action.value.c_str());
 		}, depth, runChild);
 }
