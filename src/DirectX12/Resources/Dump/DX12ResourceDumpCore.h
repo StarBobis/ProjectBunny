@@ -101,11 +101,6 @@ static void GetDedupedDirectory(const wchar_t *dir, wchar_t *path, size_t pathCo
 	swprintf_s(path, pathCount, L"%s\\deduped", dir);
 	DX12ResourceDumpCore::EnsureDirectory(path);
 }
-static UINT64 FrameReadbackBudgetBytes()
-{
-	return 0;
-}
-
 static const char *RootDescriptorKindName(UINT rangeType)
 {
 	if (rangeType == D3D12_ROOT_PARAMETER_TYPE_CBV)

@@ -198,7 +198,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		});
 	}
 
-	const UINT64 frameReadbackBudget = DX12ResourceDumpCore::FrameReadbackBudgetBytes();
+	constexpr UINT64 frameReadbackBudget = 0;
 	UINT64 frameReadbackBytes = 0;
 	const char *dumpMode = DX12RuntimeState::IsModMode() ? "Mod" : "Hunting";
 	DX12FrameAnalysis::LogJsonFunc("ResourceDump",
@@ -353,7 +353,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 
 		DumpTask task;
 		task.dumpMipmaps = selection.settings.dumpMipmaps;
-		if (DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(device, binding, &task, &frameReadbackBytes, frameReadbackBudget)) {
+		if (DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(device, binding, &task, &frameReadbackBytes)) {
 			wchar_t fileName[MAX_PATH];
 			DX12ResourceDumpNaming::BuildFileName(task, fileName, ARRAYSIZE(fileName));
 			task.fileName = fileName;
@@ -430,7 +430,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		}
 
 		DumpTask task;
-		if (DX12ResourceDumpPrepare::PrepareIaBufferTaskForCurrentMode(device, buffer, &task, &frameReadbackBytes, frameReadbackBudget)) {
+		if (DX12ResourceDumpPrepare::PrepareIaBufferTaskForCurrentMode(device, buffer, &task, &frameReadbackBytes)) {
 			wchar_t fileName[MAX_PATH];
 			DX12BindingFrameExport::BuildIaBufferFileName(buffer, fileName, ARRAYSIZE(fileName));
 			task.fileName = fileName;
@@ -541,7 +541,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 
 		DumpTask task;
 		task.dumpMipmaps = selection.settings.dumpMipmaps;
-		if (DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(device, binding, &task, &frameReadbackBytes, frameReadbackBudget)) {
+		if (DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(device, binding, &task, &frameReadbackBytes)) {
 			task.sourceKind = DumpTaskSource::Output;
 			task.outputBinding = output;
 			wchar_t fileName[MAX_PATH];

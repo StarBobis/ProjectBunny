@@ -44,19 +44,13 @@ static bool StateTrackingAllowsCopy(const DX12BufferResourceSummary &resource)
 
 static bool CreateReadbackForTask(
 	ID3D12Device *device, DumpTask *task,
-	UINT64 *frameReadbackBytes, UINT64 frameReadbackBudgetBytes)
+	UINT64 *frameReadbackBytes)
 {
 	if (!device || !task)
 		return false;
 
 	if (task->copyBytes == 0) {
 		task->skipNote = "copy_size_zero";
-		return false;
-	}
-	if (frameReadbackBytes && frameReadbackBudgetBytes > 0 &&
-		*frameReadbackBytes <= frameReadbackBudgetBytes &&
-		task->copyBytes > frameReadbackBudgetBytes - *frameReadbackBytes) {
-		task->skipNote = "frame_readback_budget_exceeded";
 		return false;
 	}
 
@@ -308,7 +302,7 @@ static bool FillIaDumpTask(const DX12FrameIaBufferBinding &buffer, DumpTask *tas
 
 static bool PrepareDescriptorTaskForCurrentMode(
 	ID3D12Device *device, const DX12FrameResourceBinding &binding, DumpTask *task,
-	UINT64 *frameReadbackBytes, UINT64 frameReadbackBudgetBytes)
+	UINT64 *frameReadbackBytes)
 {
 	if (!DX12RuntimeState::IsModMode() && !DX12RuntimeState::IsHuntingMode())
 		return false;
@@ -316,13 +310,13 @@ static bool PrepareDescriptorTaskForCurrentMode(
 		return false;
 	if (!RetainTaskSource(task))
 		return false;
-	return CreateReadbackForTask(device, task, frameReadbackBytes, frameReadbackBudgetBytes);
+	return CreateReadbackForTask(device, task, frameReadbackBytes);
 }
 
 
 static bool PrepareIaBufferTaskForCurrentMode(
 	ID3D12Device *device, const DX12FrameIaBufferBinding &buffer, DumpTask *task,
-	UINT64 *frameReadbackBytes, UINT64 frameReadbackBudgetBytes)
+	UINT64 *frameReadbackBytes)
 {
 	if (!DX12RuntimeState::IsModMode() && !DX12RuntimeState::IsHuntingMode())
 		return false;
@@ -330,7 +324,7 @@ static bool PrepareIaBufferTaskForCurrentMode(
 		return false;
 	if (!RetainTaskSource(task))
 		return false;
-	return CreateReadbackForTask(device, task, frameReadbackBytes, frameReadbackBudgetBytes);
+	return CreateReadbackForTask(device, task, frameReadbackBytes);
 }
 
 static void ReleaseTask(DumpTask *task)
