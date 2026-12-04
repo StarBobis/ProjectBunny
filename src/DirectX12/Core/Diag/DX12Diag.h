@@ -202,8 +202,6 @@ struct DX12DiagFrameRecord
 	bool emitPulse = false;
 	const char *api = nullptr;
 	void *swapChain = nullptr;
-	LONG64 frameStartQpc = 0;
-	LONG64 frameEndQpc = 0;
 	LONG64 frameIntervalUs = 0;
 	LONG64 outsideUs = 0;
 	LONG64 presentWallUs = 0;
@@ -674,9 +672,7 @@ public:
 		record.api = api;
 		record.swapChain = swapChain;
 		record.hr = static_cast<LONG>(hr);
-		record.frameStartQpc = InterlockedCompareExchange64(&sLastPresentLeaveQpc, 0, 0);
-		record.frameEndQpc = now;
-		record.frameIntervalUs = sCurrentFrameIntervalUs;
+				record.frameIntervalUs = sCurrentFrameIntervalUs;
 		record.outsideUs = sCurrentOutsideUs;
 		record.presentWallUs = enter > 0 ? DeltaUs(enter, now) : 0;
 		record.present = DX12RuntimeState::GetPresentCount();
