@@ -12,16 +12,6 @@ class DX12CommandListStateFlow
 public:
 	static ID3D12PipelineState *CapturePipelineState(
 		ID3D12GraphicsCommandList *commandList,
-		ID3D12PipelineState *pipelineState)
-	{
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		return DX12CommandListStateFlow::CapturePipelineState(
-			commandList, runtimeState, pipelineState);
-	}
-
-	static ID3D12PipelineState *CapturePipelineState(
-		ID3D12GraphicsCommandList *commandList,
 		DX12SimulateContext *runtimeState,
 		ID3D12PipelineState *pipelineState)
 	{
@@ -73,15 +63,6 @@ public:
 
 	static bool CapturePrimitiveTopology(
 		ID3D12GraphicsCommandList *commandList,
-		D3D12_PRIMITIVE_TOPOLOGY topology)
-	{
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		return DX12CommandListStateFlow::CapturePrimitiveTopology(commandList, runtimeState, topology);
-	}
-
-	static bool CapturePrimitiveTopology(
-		ID3D12GraphicsCommandList *commandList,
 		DX12SimulateContext *runtimeState,
 		D3D12_PRIMITIVE_TOPOLOGY topology)
 	{
@@ -99,15 +80,6 @@ public:
 			return DX12CommandListRuntime::RememberPrimitiveTopology(commandList, topology);
 		}
 		return true;
-	}
-
-	static bool CaptureIndexBuffer(
-		ID3D12GraphicsCommandList *commandList,
-		const D3D12_INDEX_BUFFER_VIEW *view)
-	{
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		return DX12CommandListStateFlow::CaptureIndexBuffer(commandList, runtimeState, view);
 	}
 
 	static bool CaptureIndexBuffer(
@@ -132,18 +104,6 @@ public:
 			return DX12CommandListRuntime::RememberIndexBuffer(commandList, view);
 		}
 		return true;
-	}
-
-	static bool CaptureVertexBuffers(
-		ID3D12GraphicsCommandList *commandList,
-		UINT startSlot,
-		UINT count,
-		const D3D12_VERTEX_BUFFER_VIEW *views)
-	{
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		return DX12CommandListStateFlow::CaptureVertexBuffers(
-			commandList, runtimeState, startSlot, count, views);
 	}
 
 	static bool CaptureVertexBuffers(
