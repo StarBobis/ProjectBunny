@@ -121,25 +121,13 @@ DX12CommandListRuntimeShard &DX12CommandListRuntime::ShardFor(ID3D12GraphicsComm
 void DX12CommandListRuntime::RefreshTrackingCache(DX12CommandListTrackingCache &cache)
 {
 	cache.generation = TrackingGenerationValue;
-	cache.trackBindings = DX12CommandListStateCapture::ShouldTrackBindings();
-	cache.trackIaBindings = DX12CommandListStateCapture::ShouldTrackIaBindings();
-	cache.trackPipelineStateBindings = DX12CommandListStateCapture::ShouldTrackPipelineStateBindings();
-	cache.recordBindingEvents = DX12CommandListStateCapture::ShouldRecordBindingEvents();
-	cache.trackHuntIa = DX12CommandListStateCapture::ShouldTrackHuntIa();
-	cache.trackPsoState = DX12CommandListStateCapture::ShouldTrackPsoState();
+	static_cast<DX12CommandListTrackingState &>(cache) = DX12CommandListStateCapture::MakeTrackingState();
 }
 
 DX12CommandListTrackingState DX12CommandListRuntime::MakeTrackingState(
 	const DX12CommandListTrackingCache &cache)
 {
-	DX12CommandListTrackingState state;
-	state.trackBindings = cache.trackBindings;
-	state.trackIaBindings = cache.trackIaBindings;
-	state.trackPipelineStateBindings = cache.trackPipelineStateBindings;
-	state.recordBindingEvents = cache.recordBindingEvents;
-	state.trackHuntIa = cache.trackHuntIa;
-	state.trackPsoState = cache.trackPsoState;
-	return state;
+	return cache;
 }
 
 DX12CommandListTrackingState DX12CommandListRuntime::GetTrackingState(
