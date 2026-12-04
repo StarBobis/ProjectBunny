@@ -669,14 +669,9 @@ void DX12BindingFrameExport::GetCurrentFrameIaBuffersWithResourceBindings(
 		source.GetEvents().size(), buffers->size(), resourceBindings.size());
 }
 
-DX12FrameAnalysisDumpResult DX12BindingFrameExport::DumpBindingTrace(const wchar_t *dir)
+DX12FrameAnalysisDumpResult DX12BindingFrameExport::WriteBindingTrace()
 {
 	DX12FrameAnalysisDumpResult result;
-	if (!dir)
-	{
-		result.reason = "missing_directory";
-		return result;
-	}
 
 	DX12FrameEventSource source;
 	PopulatePreferredFrameEventSource(&source, "DumpBindingTrace");
@@ -713,15 +708,14 @@ DX12FrameAnalysisDumpResult DX12BindingFrameExport::DumpBindingTrace(const wchar
 				event.indexBuffer.BufferLocation,
 				event.indexBuffer.SizeInBytes,
 				event.indexBuffer.Format);
+			++result.written;
 		}
-
 	}
 
 	DX12FrameAnalysis::LogJsonFunc("BindingTraceEnd",
 		"\"events\":%zu,\"dropped\":%llu",
 		events.size(), static_cast<unsigned long long>(droppedEvents));
 	result.ok = true;
-	result.written = events.size();
 	result.skipped = static_cast<size_t>(droppedEvents);
 	return result;
 }

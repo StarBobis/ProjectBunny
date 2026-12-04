@@ -506,7 +506,7 @@ public:
 		std::vector<DX12FrameIaBufferBinding> *buffers,
 		const std::vector<DX12FrameResourceBinding> &resourceBindings);
 	static void BuildIaBufferFileName(const DX12FrameIaBufferBinding &buffer, wchar_t *fileName, size_t fileNameCount);
-	static DX12FrameAnalysisDumpResult DumpBindingTrace(const wchar_t *dir);
+	static DX12FrameAnalysisDumpResult WriteBindingTrace();
 
 	static void AppendShaderHashNamePart(wchar_t *text, size_t textCount, const char *stage, bool hasHash, UINT64 hash);
 	static void BuildShaderHashNamePart(const DX12PsoShaderInfo &info, wchar_t *text, size_t textCount);

@@ -1169,8 +1169,12 @@ static bool TryWritePsoResourceSummaryFile(
 static DX12FrameAnalysisDumpResult TryDumpBindingTrace(const wchar_t *dir)
 {
 	DX12FrameAnalysisDumpResult result;
+	if (!dir) {
+		result.reason = "missing_directory";
+		return result;
+	}
 	__try {
-		result = DX12BindingFrameExport::DumpBindingTrace(dir);
+		result = DX12BindingFrameExport::WriteBindingTrace();
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
 		const DWORD exceptionCode = GetExceptionCode();
