@@ -135,62 +135,7 @@ static bool SameRecordValueAtSlot(const DescriptorRecord &dest, const Descriptor
 		dest.cpuHandle == destCpuHandle;
 }
 
-// ---- Unified current-value storage access ----
-// Every heap keeps either the materialized dense adapter (Dump/Hunt modes;
-// slots/occupied vectors) or the chunked dense store (normal Mod mode) as the
-// authoritative current value. These helpers dispatch on which one exists.
-
-static bool CurrentSlotStoragePresent(const DescriptorHeapRecord &heap, UINT slot)
-{
-	if (!heap.slots.empty())
-		return slot < heap.slots.size() && slot < heap.occupied.size();
-	return heap.chunkedSlots.ChunkExists(slot);
-}
-
-static const DescriptorRecord *CurrentSlotPtr(
-	const DescriptorHeapRecord &heap, UINT slot)
-{
-	if (!heap.slots.empty()) {
-		if (slot >= heap.slots.size() || slot >= heap.occupied.size())
-			return nullptr;
-		return &heap.slots[slot];
-	}
-	return heap.chunkedSlots.SlotPtr(slot);
-}
-
-static DescriptorRecord *CurrentSlotPtr(DescriptorHeapRecord &heap, UINT slot)
-{
-	if (!heap.slots.empty()) {
-		if (slot >= heap.slots.size() || slot >= heap.occupied.size())
-			return nullptr;
-		return &heap.slots[slot];
-	}
-	return heap.chunkedSlots.SlotPtr(slot);
-}
-
-static bool CurrentSlotOccupied(const DescriptorHeapRecord &heap, UINT slot)
-{
-	if (!heap.slots.empty()) {
-		return slot < heap.slots.size() && slot < heap.occupied.size() &&
-			heap.occupied[slot] != 0;
-	}
-	return heap.chunkedSlots.IsOccupied(slot);
-}
-
-static void SetCurrentSlotOccupied(DescriptorHeapRecord &heap, UINT slot, bool occupied)
-{
-	if (!heap.slots.empty()) {
-		if (slot < heap.occupied.size())
-			heap.occupied[slot] = occupied ? 1 : 0;
-		return;
-	}
-	heap.chunkedSlots.SetOccupied(slot, occupied);
-}
-
-// One-load slot access for the copy hot path. Resolves the chunk pointer (or
-// the dense-vector bounds) exactly once and reports storage presence and
-// occupancy together; the individual helpers above would re-load the chunk
-// pointer up to four times per slot.
+// Resolve the current descriptor and occupancy in one slot lookup.
 struct CurrentSlotAccess
 {
 	DescriptorRecord *value = nullptr; // non-null when the storage exists
