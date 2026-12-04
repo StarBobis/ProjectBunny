@@ -109,7 +109,7 @@ void TestInheritedCounters(ID3D12Device *device, ID3D12Device *wrapped, const st
 	setView(1, consumed.Get(), counts.Get(), 0);
 	Require(!dispatch(), "different data buffers cannot access the same four counter bytes");
 	setView(1, consumed.Get(), nullptr, 0);
-	Require(dispatch(), "a volatile counter can first be assigned after Close");
+	Require(dispatch(), "a volatile counter can first be assigned while recording");
 	list->Dispatch(1, 1, 1);
 	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 52);
 	for (auto *resource : {appended.Get(), explicitCounter.Get(), counts.Get(), otherCounts.Get()})
