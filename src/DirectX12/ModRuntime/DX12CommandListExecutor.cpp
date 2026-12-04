@@ -1983,9 +1983,7 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 	return true;
 }
 
-// File-local: the only caller is ExecuteCommandListActions in this file. It used
-// to be declared in the mod-runtime internal header, which is what made the
-// executor header look like it needed half of that header's interface.
+// Run a named command list against the supplied recording and replacement state.
 bool RunNamedCommandList(
 	ID3D12Device *device,
 	ID3D12GraphicsCommandList *commandList,
