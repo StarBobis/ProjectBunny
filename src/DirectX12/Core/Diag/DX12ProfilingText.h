@@ -234,10 +234,6 @@ struct DX12ProfilingClassify
 	}
 
 	// A row that may contribute to OUR TOTAL.
-	static bool OurTotalEligible(const char *name)
-	{
-		return !ObservedOnly(name) && !WaitOnly(name);
-	}
 };
 
 // Every counter the report names, in the order the fields are defined. The
