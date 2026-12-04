@@ -13,13 +13,6 @@ public:
 		ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
 };
 
-class DX12DeviceHookState
-{
-public:
-	inline static DX12DeviceHookSignatures::CreateGraphicsPipelineState OrigCreateGraphicsPipelineState = nullptr;
-	inline static DX12DeviceHookSignatures::CreateComputePipelineState OrigCreateComputePipelineState = nullptr;
-};
-
 
 class DX12DeviceHooks
 {
@@ -58,9 +51,8 @@ public:
 		REFIID riid,
 		void **pipelineState)
 	{
-		auto original = DX12OriginalFunctionRegistry::Resolve(
-			device, DX12DeviceHookSlotTypes::ID3D12Device::CreateGraphicsPipelineState,
-			DX12DeviceHookState::OrigCreateGraphicsPipelineState,
+		auto original = DX12OriginalFunctionRegistry::Resolve<DX12DeviceHookSignatures::CreateGraphicsPipelineState>(
+			device, DX12DeviceHookSlotTypes::ID3D12Device::CreateGraphicsPipelineState, nullptr,
 			"ID3D12Device::CreateGraphicsPipelineState");
 		return original ? original(device, desc, riid, pipelineState) : E_FAIL;
 	}
@@ -71,9 +63,8 @@ public:
 		REFIID riid,
 		void **pipelineState)
 	{
-		auto original = DX12OriginalFunctionRegistry::Resolve(
-			device, DX12DeviceHookSlotTypes::ID3D12Device::CreateComputePipelineState,
-			DX12DeviceHookState::OrigCreateComputePipelineState,
+		auto original = DX12OriginalFunctionRegistry::Resolve<DX12DeviceHookSignatures::CreateComputePipelineState>(
+			device, DX12DeviceHookSlotTypes::ID3D12Device::CreateComputePipelineState, nullptr,
 			"ID3D12Device::CreateComputePipelineState");
 		return original ? original(device, desc, riid, pipelineState) : E_FAIL;
 	}
