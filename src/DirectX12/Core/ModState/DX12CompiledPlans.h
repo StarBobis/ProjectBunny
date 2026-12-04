@@ -14,6 +14,7 @@
 //
 // Include Core/DX12ModState.h (or its umbrella Core/DX12Core.h).
 #include "../DX12Core.h"
+#include "../DX12HashUtils.h"
 #include "DX12RecordingCondition.h"
 
 #include <cstdint>
@@ -21,11 +22,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-
-// FNV-style mixing used by the target-cache key hash below. Defined in
-// ModRuntime/DX12ModRuntimeLoad.cpp.
-uint64_t HashCombine64(uint64_t hash, uint64_t value);
-
 
 class DX12CompiledVertexResourceBinding
 

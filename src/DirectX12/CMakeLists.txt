@@ -95,6 +95,7 @@ add_library(DirectX12 SHARED
     Core/ModState/DX12ModIaReplacement.h
     Core/ModState/DX12PreSkinDispatchOverride.h
     Core/ModState/DX12PreSkinOutputResizeBinding.h
+    Core/DX12HashUtils.h
     Core/ModState/DX12PreSkinPlanUtils.h
     Core/ModState/DX12CommandRuntimeSnapshot.h
     Core/ModState/DX12CompiledPlans.h

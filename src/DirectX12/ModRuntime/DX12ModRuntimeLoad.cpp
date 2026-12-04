@@ -203,13 +203,6 @@ DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format)
 }
 
 
-uint64_t HashCombine64(uint64_t hash, uint64_t value)
-{
-	hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
-	return hash;
-}
-
-
 std::vector<DX12VertexLimitRaiseConfig> CollectVertexLimitRaiseConfigs(
 	const Bunny::TextureOverrideMap &textureOverrides)
 {
