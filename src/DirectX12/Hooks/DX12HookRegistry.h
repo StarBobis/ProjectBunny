@@ -25,7 +25,6 @@ public:
 	CNktHookLib hookManager;
 	std::unordered_set<void*> hookedFunctions;
 	std::unordered_map<void*, void*> originalFunctions;
-	volatile LONG hooksFinalized = 0;
 	// Vtable method hooks are never installed in wrapper-only mode.  Keeping
 	// the counter lets original-resolution cache raw vtable entries as positive
 	// results (zero means no method code in d3d12.dll/dxgi.dll was patched).
@@ -87,11 +86,6 @@ public:
 			result == ERROR_SUCCESS ? "installed" : "failed",
 			target, original ? *original : nullptr, result);
 		return result;
-	}
-
-	static void FinalizeHooks()
-	{
-		InterlockedExchange(&Get().hooksFinalized, 1);
 	}
 
 	static bool AnyVtableHooksInstalled()
