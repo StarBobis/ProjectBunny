@@ -1802,18 +1802,6 @@ public:
 
 
 
-class MigotoShaderOverrideParserText
-{
-public:
-static bool StartsWithI(const std::wstring &value, const wchar_t *prefix)
-{
-	std::wstring lower = IniDocumentText::ToLower(value);
-	std::wstring lowerPrefix = IniDocumentText::ToLower(prefix);
-	return lower.rfind(lowerPrefix, 0) == 0;
-}
-
-};
-
 inline bool MigotoShaderOverrideParser::ParseHash(const std::wstring &text, uint64_t *value)
 {
 	if (!value)
@@ -1852,7 +1840,7 @@ inline void MigotoShaderOverrideParser::ParseSections(
 
 	shaderOverrides->clear();
 	for (const IniSection &section : ini.Sections()) {
-		if (!MigotoShaderOverrideParserText::StartsWithI(section.name, L"ShaderOverride"))
+		if (!MigotoIniCommandListUtils::StartsWithI(section.name, L"ShaderOverride"))
 			continue;
 
 		ShaderOverrideConfig config;
@@ -2157,18 +2145,11 @@ public:
 class MigotoTextureOverrideParserText
 {
 public:
-static bool StartsWithI(const std::wstring &value, const wchar_t *prefix)
-{
-	std::wstring lower = IniDocumentText::ToLower(value);
-	std::wstring lowerPrefix = IniDocumentText::ToLower(prefix);
-	return lower.rfind(lowerPrefix, 0) == 0;
-}
-
 static bool ParseSrvIndexedKey(
 	const std::wstring &key, const wchar_t *prefix, const wchar_t *suffix,
 	uint32_t *index)
 {
-	if (!index || !StartsWithI(key, prefix))
+	if (!index || !MigotoIniCommandListUtils::StartsWithI(key, prefix))
 		return false;
 
 	const size_t prefixLength = wcslen(prefix);
@@ -2363,7 +2344,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 
 	textureOverrides->clear();
 	for (const IniSection &section : ini.Sections()) {
-		if (!MigotoTextureOverrideParserText::StartsWithI(section.name, L"TextureOverride"))
+		if (!MigotoIniCommandListUtils::StartsWithI(section.name, L"TextureOverride"))
 			continue;
 
 		TextureOverrideConfig config;
@@ -3132,13 +3113,6 @@ public:
 class MigotoShaderRegexParserText
 {
 public:
-static bool StartsWithI(const std::wstring &value, const wchar_t *prefix)
-{
-	std::wstring lower = IniDocumentText::ToLower(value);
-	std::wstring lowerPrefix = IniDocumentText::ToLower(prefix);
-	return lower.rfind(lowerPrefix, 0) == 0;
-}
-
 static std::wstring ShaderRegexGroupName(const std::wstring &section)
 {
 	size_t namespaceEnd = 0;
@@ -3203,7 +3177,7 @@ inline void MigotoShaderRegexParser::ParseSections(
 	std::set<std::wstring> disabled;
 	std::map<std::wstring, ShaderRegexEdits> edits;
 	for (const IniSection &section : ini.Sections()) {
-		if (!MigotoShaderRegexParserText::StartsWithI(section.name, L"ShaderRegex"))
+		if (!MigotoIniCommandListUtils::StartsWithI(section.name, L"ShaderRegex"))
 			continue;
 
 		std::wstring groupName = MigotoShaderRegexParserText::ShaderRegexGroupName(section.name);
