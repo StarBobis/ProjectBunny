@@ -57,10 +57,6 @@ bool EnsureDescriptorHeapStorageLocked(DescriptorHeapRecord *record);
 bool ResolveDescriptorSlotForCpuHandleLocked(
 	SIZE_T cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE *requiredType,
 	DescriptorSlotLocation *location, UINT *slotsAvailable);
-void RecordDescriptor(DescriptorRecord &&record);
-// RecordDescriptorMerged replaced by DX12DescriptorHeapShadowUtils::WriteDescriptorToSlot
-// + WriteToCpuLedger (dual-path: heap-slot fast path or CPU ledger fallback)
-void RecordDescriptorBatch(std::vector<DescriptorRecord> *records);
 void RecordRuntimeDescriptor(DescriptorRecord &&record);
 void DX12RecordRootSignatureImmediate(
 	ID3D12RootSignature *rootSignature,
