@@ -792,11 +792,9 @@ private:
 	}
 };
 
-// Lazily-created render target view of the current swap chain back buffer.
-// Swap chain buffers cycle every frame, so the view is re-created when the
-// (chain, buffer index) pair changes; the descriptor slots are indexed by
-// buffer index modulo the slot count, which makes the steady-state flip cost
-// a single format/dimension comparison.
+// Lazily create the render target view for each swap-chain back buffer.
+// The buffer index selects the descriptor slot directly. Indices outside the
+// slot array are rejected.
 class DX12CustomShaderSurfaceCache
 {
 public:
