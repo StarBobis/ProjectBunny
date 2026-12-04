@@ -554,6 +554,12 @@ public:
 private:
 	using Layout = DX12ProfilingLayout;
 
+	struct RejectionReason
+	{
+		const char *label;
+		DX12ProfilingField id;
+	};
+
 	// --- the report buffer ---------------------------------------------------
 	struct Emitter
 	{
@@ -1189,11 +1195,6 @@ inline void DX12ProfilingText::BuildRatioColumn(
 	// by how often it fired: the top row is the reason the zero-cost verdict
 	// path is not being taken, and every row below it is a consequence.
 	{
-		struct RejectionReason
-		{
-			const char *label;
-			DX12ProfilingField id;
-		};
 		const RejectionReason reasons[] = {
 			{ "ExecVerdictNoCsHash", DX12ProfilingField::ExecVerdictBlockedCsHashZero },
 			{ "ExecVerdictNoProbe", DX12ProfilingField::ExecVerdictBlockedProbeNotValid },
