@@ -2571,7 +2571,7 @@ void DX12CommandListLifecycle::Unregister(ID3D12GraphicsCommandList *commandList
 
 	DX12ModForgetPreSkinOutputResizesForCommandList(commandList);
 	DX12ModForgetPreSkinReplacementForCommandList(commandList);
-	DX12ModForgetDrawSrvReplacementForCommandList(commandList);
+	DX12ModDropPendingDrawSrvRestore(commandList);
 	DX12ModForgetPendingPreSkinSubmissionsForCommandList(commandList);
 	DX12ModForgetBundleMirrorSession(commandList);
 	DX12BindingTracker::UnregisterCommandList(commandList);
@@ -2588,7 +2588,7 @@ void DX12CommandListLifecycle::Reset(
 
 	DX12ModForgetPreSkinOutputResizesForCommandList(commandList);
 	DX12ModForgetPreSkinReplacementForCommandList(commandList);
-	DX12ModForgetDrawSrvReplacementForCommandList(commandList);
+	DX12ModDropPendingDrawSrvRestore(commandList);
 	DX12ModForgetPendingPreSkinSubmissionsForCommandList(commandList);
 	if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList))
 		state->recordingComputeResources.reset();
@@ -2647,7 +2647,7 @@ void DX12CommandListLifecycle::ClearState(
 	// ClearState resets every binding including descriptor heaps: a deferred
 	// draw-SRV restore refers to a binding session that no longer exists.
 	// Drop it quietly; the shadow trackers are reset below.
-	DX12ModForgetDrawSrvReplacementForCommandList(commandList);
+	DX12ModDropPendingDrawSrvRestore(commandList);
 	const DX12CommandListTrackingState tracking =
 		DX12CommandListStateCapture::GetTrackingState(commandList);
 	if (tracking.recordBindingEvents)

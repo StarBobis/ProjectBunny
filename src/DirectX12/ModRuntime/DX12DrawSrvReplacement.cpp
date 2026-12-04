@@ -192,14 +192,9 @@ void DX12ModFlushDrawSrvReplacement(ID3D12GraphicsCommandList *commandList)
 
 
 
-void DX12ModDropDrawSrvReplacementForHeapChange(ID3D12GraphicsCommandList *commandList)
-{
-	DX12DrawSrvReplacementUtils::DropPendingRestore(commandList);
-}
 
 
-
-void DX12ModForgetDrawSrvReplacementForCommandList(ID3D12GraphicsCommandList *commandList)
+void DX12ModDropPendingDrawSrvRestore(ID3D12GraphicsCommandList *commandList)
 {
 	DX12DrawSrvReplacementUtils::DropPendingRestore(commandList);
 }

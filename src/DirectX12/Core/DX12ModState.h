@@ -188,12 +188,10 @@ void DX12ModRestoreDrawSrvReplacement(
 // Deferred draw-SRV restore (lazy heap switch): Restore performs only the
 // logical shadow restore and leaves the patched mirror heap bound on the
 // list. Flush replays the GPU-side restore before a command that observes
-// descriptor-heap state; Drop discards it silently when the game rebinds
-// descriptor heaps itself; Forget is the teardown half for
-// Reset/Unregister/ClearState.
+// descriptor-heap state. Discard the pending restore when a heap rebind or
+// command-list teardown supersedes the mirrored binding state.
 void DX12ModFlushDrawSrvReplacement(ID3D12GraphicsCommandList *commandList);
-void DX12ModDropDrawSrvReplacementForHeapChange(ID3D12GraphicsCommandList *commandList);
-void DX12ModForgetDrawSrvReplacementForCommandList(ID3D12GraphicsCommandList *commandList);
+void DX12ModDropPendingDrawSrvRestore(ID3D12GraphicsCommandList *commandList);
 bool DX12ModHasPendingDrawSrvRestore();
 // Bundle draw-SRV replacement (DX12BundleSrvMirror.h): record-time rewrite
 // of descriptor-table binds / SetDescriptorHeaps inside bundles, and the

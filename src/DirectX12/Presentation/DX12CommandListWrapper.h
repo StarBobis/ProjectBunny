@@ -1033,7 +1033,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			// deferred draw-SRV restore silently (restoring first would be
 			// overwritten by this very call, and the spec invalidates all
 			// root table bindings on a heap change either way).
-			DX12ModDropDrawSrvReplacementForHeapChange(mCommandList);
+			DX12ModDropPendingDrawSrvRestore(mCommandList);
 			// Four heaps fit on the stack; larger calls use heap storage.
 			ID3D12DescriptorHeap *stackUnwrapped[4];
 			ID3D12DescriptorHeap *const *activeHeaps = ppDescriptorHeaps;
