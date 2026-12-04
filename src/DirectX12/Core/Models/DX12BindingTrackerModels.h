@@ -510,7 +510,6 @@ public:
 
 	static void AppendShaderHashNamePart(wchar_t *text, size_t textCount, const char *stage, bool hasHash, UINT64 hash);
 	static void BuildShaderHashNamePart(const DX12PsoShaderInfo &info, wchar_t *text, size_t textCount);
-	static const char *TopologyName(D3D12_PRIMITIVE_TOPOLOGY topology);
 	static DX12IaRegionDraw IaRegionDrawFromEvent(const BindingEvent &event);
 	static bool IaRegionForEvent(const BindingEvent &event, const char *role, UINT slot, DX12IaRegion *region);
 	static uint32_t IaViewHashForEvent(const BindingEvent &event, const char *role, UINT slot);

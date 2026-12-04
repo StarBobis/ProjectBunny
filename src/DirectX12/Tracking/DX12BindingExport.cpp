@@ -76,24 +76,6 @@ void DX12BindingFrameExport::BuildShaderHashNamePart(
 }
 
 
-const char *DX12BindingFrameExport::TopologyName(D3D12_PRIMITIVE_TOPOLOGY topology)
-{
-	switch (topology) {
-	case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
-		return "POINTLIST";
-	case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
-		return "LINELIST";
-	case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
-		return "LINESTRIP";
-	case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
-		return "TRIANGLELIST";
-	case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
-		return "TRIANGLESTRIP";
-	default:
-		return "UNKNOWN";
-	}
-}
-
 DX12IaRegionDraw DX12BindingFrameExport::IaRegionDrawFromEvent(const BindingEvent &event)
 {
 	return DX12IaRegionDraw::FromDrawArguments(
