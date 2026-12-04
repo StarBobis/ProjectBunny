@@ -539,6 +539,7 @@ uint32_t DX12HashDescriptorBufferView(
 	UINT64 fallbackSize);
 uint32_t DX12ComputeDescriptorHuntHash(
 	ID3D12Device *device, const DescriptorRecord &record, UINT64 *resourceGeneration = nullptr);
+UINT DX12GetRootSignatureVersion(ID3D12RootSignature *rootSignature);
 bool DX12GetRootSignatureSummary(
 	ID3D12RootSignature *rootSignature, DX12RootSignatureSummary *summary);
 bool DX12GetPsoRootSignature(UINT64 psoIndex, ID3D12RootSignature **rootSignature);
