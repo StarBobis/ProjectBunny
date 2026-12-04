@@ -554,7 +554,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Close);
 		// RAII scope: the old END line sat AFTER the return and never ran.
 		DX12_PROF_STAGE_SCOPE(CloseCmdList);
-			const HRESULT hr = DX12WrapperRuntimeUtils::CloseCommandList(mCommandList, mRuntimeState, mOrigClose);
+			const HRESULT hr = DX12WrapperRuntimeUtils::CloseCommandList(mCommandList, mRuntimeState, nullptr);
 			{
 				DX12_PROF_STAGE_SCOPE(ClosePublishTextureLayouts);
 				mTextureLayouts.Close(hr);
@@ -570,7 +570,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		// RAII scope: the old END line sat AFTER the return and never ran.
 		DX12_PROF_STAGE_SCOPE(ResetCmdList);
 			HRESULT hr = DX12WrapperRuntimeUtils::ResetCommandList(
-				mCommandList, &mRuntimeState, pAllocator, pInitialState, mOrigReset);
+				mCommandList, &mRuntimeState, pAllocator, pInitialState, nullptr);
 			if (SUCCEEDED(hr)) {
 				mGpuTimeline.reset();
 				mRuntimeState.scissorRectCount = 0;
@@ -1900,8 +1900,6 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		std::atomic<long> mRefCount{1};
 		ID3D12GraphicsCommandList *mCommandList = nullptr;
 		const D3D12_COMMAND_LIST_TYPE mCommandListType;
-		DX12CommandListHookSignatures::CloseCommandList mOrigClose = nullptr;
-		DX12CommandListHookSignatures::ResetCommandList mOrigReset = nullptr;
 		DX12CommandListHookSignatures::DrawInstanced mOrigDrawInstanced = nullptr;
 		DX12CommandListHookSignatures::DrawIndexedInstanced mOrigDrawIndexedInstanced = nullptr;
 		DX12CommandListHookSignatures::Dispatch mOrigDispatch = nullptr;
