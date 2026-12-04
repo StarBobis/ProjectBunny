@@ -47,9 +47,10 @@ bool HasTextureHistory(ID3D12Resource *nativeResource);
 bool NeedsSubmission(ID3D12CommandQueue *nativeQueue);
 
 #ifdef PROJECTBUNNY_DX12_AUDIT
-struct Activity { UINT64 scopes, listReads, recordingLocks, signalRetries, queueWaits; };
+struct Activity { UINT64 scopes, listReads, recordingLocks, signalRetries, queueWaits, handoffGiveUps; };
 Activity GetActivity();
 void FailNextCopySignal();
+void FailNextCopySignals(unsigned count);
 #endif
 
 class Recording {
