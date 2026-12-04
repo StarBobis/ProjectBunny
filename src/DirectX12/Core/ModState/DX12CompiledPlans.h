@@ -149,15 +149,6 @@ public:
 	std::vector<DX12CompiledVertexResourceBinding> vertexResources;
 	std::vector<DX12ModIaReplacement::DrawCall> draws;
 	std::vector<DX12ModIaReplacement::DispatchCall> dispatches;
-
-	bool NeedsResidentIaState() const
-	{
-		return !indexResource.empty() ||
-			!vertexResources.empty() ||
-			(hasMainActionPlan && mainActionPlan.NeedsResidentIaState()) ||
-			(hasPreCommandListPlan && preCommandListPlan.NeedsResidentIaState()) ||
-			(hasPostCommandListPlan && postCommandListPlan.NeedsResidentIaState());
-	}
 };
 
 
