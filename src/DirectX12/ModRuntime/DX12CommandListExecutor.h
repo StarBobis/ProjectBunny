@@ -1328,9 +1328,14 @@ public:
 			if (!FindTargetTextureOverride(target, &mTargetMatchScratch))
 				return;
 		}
+		// Matched commands can check another target on this executor.
+		// Keep the current matches alive while the nested check uses scratch.
+		std::vector<DX12TextureOverrideMatch> matches;
+		matches.swap(mTargetMatchScratch);
 		DX12_PROF_STAGE_SCOPE(DrawTextureOverrideMatchedCommands);
-		for (const DX12TextureOverrideMatch &match : mTargetMatchScratch)
+		for (const DX12TextureOverrideMatch &match : matches)
 			RunTextureOverride(match, depth + 1, includePost);
+		matches.swap(mTargetMatchScratch);
 	}
 
 	bool RunCompiledCommandListPlan(
