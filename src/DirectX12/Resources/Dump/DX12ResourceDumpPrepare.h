@@ -9,17 +9,6 @@
 class DX12ResourceDumpPrepare
 {
 public:
-static const char *RootDescriptorKindName(UINT rangeType)
-{
-	if (rangeType == D3D12_ROOT_PARAMETER_TYPE_CBV)
-		return DescriptorKind::CBV.data();
-	if (rangeType == D3D12_ROOT_PARAMETER_TYPE_SRV)
-		return DescriptorKind::SRV.data();
-	if (rangeType == D3D12_ROOT_PARAMETER_TYPE_UAV)
-		return DescriptorKind::UAV.data();
-	return "";
-}
-
 static bool ResourceNeedsBarrier(const DX12DescriptorSummary &descriptor)
 {
 	if (DX12ResourceStateTracker::HeapTypeAllowsDirectCopy(
@@ -157,7 +146,7 @@ static bool FillDescriptorDumpTask(
 		task->source = resource.resource;
 		task->desc = resource.resourceDesc;
 		task->binding.hasDescriptor = true;
-		task->binding.descriptor.kind = RootDescriptorKindName(binding.rangeType);
+		task->binding.descriptor.kind = DX12ResourceDumpCore::RootDescriptorKindName(binding.rangeType);
 		task->binding.descriptor.resource = resource.resource;
 		task->binding.descriptor.viewResourceGeneration = resource.resourceGeneration;
 		task->binding.descriptor.resourceDesc = resource.resourceDesc;
