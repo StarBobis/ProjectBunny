@@ -67,6 +67,14 @@ void Require(bool condition, const char *message)
 	}
 }
 
+std::vector<std::string> gSkippedAuditCases;
+
+void RecordSkip(const char *name, const char *reason)
+{
+	gSkippedAuditCases.push_back(std::string(name) + " (" + reason + ")");
+	fprintf(stderr, "SKIP DX12 audit: %s\n", gSkippedAuditCases.back().c_str());
+}
+
 std::filesystem::path CreateAuditFixtureDirectory(const wchar_t *prefix, const char *message)
 {
 	const auto directory = std::filesystem::current_path() /
@@ -2056,7 +2064,7 @@ void TestTexture(ID3D12Device *device, bool partial, bool enhanced = false,
 		D3D12_FEATURE_DATA_D3D12_OPTIONS12 options = {};
 		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options, sizeof(options))) ||
 			!options.EnhancedBarriersSupported) {
-			puts("Enhanced-barrier execution unavailable on this WARP adapter");
+			RecordSkip("enhanced-barrier texture readback", "adapter does not support enhanced barriers");
 			return;
 		}
 		ComPtr<ID3D12Device10> device10;
@@ -10941,6 +10949,8 @@ void TestDescriptors(ID3D12Device *device, bool benchmark)
 
 static int FinishGpuAudit(ID3D12Device *device, bool debug)
 {
+	if (!gSkippedAuditCases.empty())
+		fprintf(stderr, "DX12 audit skipped %zu case(s)\n", gSkippedAuditCases.size());
 	if (debug) {
 		ComPtr<ID3D12InfoQueue> info;
 		Check(device->QueryInterface(IID_PPV_ARGS(&info)));
@@ -11383,6 +11393,10 @@ int main(int argc, char **argv)
 		if (argc == 2 && !strcmp(argv[1], "--preskin-dispatch")) {
 			TestPreSkinDispatchParameters(device.Get());
 			puts("PASS DX12 WARP pre-skin dispatch audit");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--enhanced-texture-readback")) {
+			TestTexture(device.Get(), false, true);
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--texture-hash-demand")) {
