@@ -568,6 +568,40 @@ void InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap)
 	BumpDescriptorQuerySerial();
 }
 
+// Only addresses shared by placed aliases need a list of previous live owners.
+static std::unordered_map<UINT64, std::vector<size_t>> gAliasedBufferResources;
+
+static void AssignBufferAddressLocked(UINT64 address, size_t index)
+{
+	auto [current, inserted] = gBufferResourceByGpuVa.try_emplace(address, index);
+	if (inserted || current->second == index)
+		return;
+	auto &aliases = gAliasedBufferResources[address];
+	std::erase(aliases, index);
+	aliases.push_back(current->second);
+	current->second = index;
+}
+
+static void RemoveBufferAddressLocked(UINT64 address, size_t index)
+{
+	const auto current = gBufferResourceByGpuVa.find(address);
+	if (current == gBufferResourceByGpuVa.end())
+		return;
+	const auto aliases = gAliasedBufferResources.find(address);
+	if (current->second == index) {
+		if (aliases == gAliasedBufferResources.end()) {
+			gBufferResourceByGpuVa.erase(current);
+			return;
+		}
+		current->second = aliases->second.back();
+		aliases->second.pop_back();
+	} else if (aliases != gAliasedBufferResources.end()) {
+		std::erase(aliases->second, index);
+	}
+	if (aliases != gAliasedBufferResources.end() && aliases->second.empty())
+		gAliasedBufferResources.erase(aliases);
+}
+
 void InvalidateResourceLocked(ID3D12Resource *resource)
 {
 	if (!resource)
@@ -591,7 +625,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	if (record.publishedState)
 		record.publishedState->Invalidate();
 	if (record.gpuVirtualAddress)
-		gBufferResourceByGpuVa.erase(record.gpuVirtualAddress);
+		RemoveBufferAddressLocked(record.gpuVirtualAddress, index);
 	if (index < gResourceAliasesByIndex.size()) {
 		for (ID3D12Resource *alias : gResourceAliasesByIndex[index]) {
 			auto aliasFound = gResourceByPtr.find(alias);
@@ -854,9 +888,8 @@ void RecordResource(
 			gResourceIdentityGeneration.fetch_add(
 				1, std::memory_order_relaxed) + 1;
 		record.publishedState = EnsureResourcePublishedStateLocked(index);
-		if (existing.gpuVirtualAddress && existing.gpuVirtualAddress != record.gpuVirtualAddress) {
-			gBufferResourceByGpuVa.erase(existing.gpuVirtualAddress);
-		}
+		if (existing.gpuVirtualAddress && (existing.gpuVirtualAddress != record.gpuVirtualAddress || !record.size))
+			RemoveBufferAddressLocked(existing.gpuVirtualAddress, index);
 		gResources[found->second] = record;
 		auto addAlias = [index](ID3D12Resource *alias) {
 			if (!alias)
@@ -871,7 +904,7 @@ void RecordResource(
 		addAlias(resource);
 		addAlias(canonical);
 		if (record.gpuVirtualAddress && record.size) {
-			gBufferResourceByGpuVa[record.gpuVirtualAddress] = found->second;
+			AssignBufferAddressLocked(record.gpuVirtualAddress, index);
 		}
 		record.publishedState->Publish(record);
 	} else {
@@ -902,7 +935,7 @@ void RecordResource(
 		addAlias(resource);
 		addAlias(canonical);
 		if (record.gpuVirtualAddress && record.size) {
-			gBufferResourceByGpuVa[record.gpuVirtualAddress] = index;
+			AssignBufferAddressLocked(record.gpuVirtualAddress, index);
 		}
 		record.publishedState->Publish(record);
 	}
@@ -960,6 +993,7 @@ void CleanupTrackedResources()
 	gResourceByPtr.clear();
 	gResourceAliasesByIndex.clear();
 	gBufferResourceByGpuVa.clear();
+	gAliasedBufferResources.clear();
 	DX12BufferResolveCacheUtils::InvalidateAllLocked("cleanup");
 	ReleaseSRWLockExclusive(&gDescriptorLock);
 	ReleaseSRWLockExclusive(&gResourceLock);
