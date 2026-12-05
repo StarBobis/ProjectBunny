@@ -3868,6 +3868,8 @@ bool FindPreSkinProducerByMatchCsLocked(
 			csHash, uavs, srvs, cbvs, rootConstants, &candidateMatch);
 	if (!freshMatch && !TryLoadPreSkinStickyMatch(csHash, uavs, &candidateMatch))
 		return false;
+	if (!candidateMatch.config)
+		return false;
 
 	const DX12CurrentComputeUavBinding *chosenBinding = nullptr;
 	for (auto it = uavs.rbegin(); it != uavs.rend(); ++it)
@@ -5320,7 +5322,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 			0,
 			static_cast<LONG64>(uavs.size() + srvs.size() + cbvs.size()),
 			DX12_DIAG_ELAPSED_US(matchCsBegin));
-		if (hashMatched && hashMatch.config)
+		if (hashMatched)
 			hasExplicitDispatch = HasExplicitPreSkinDispatchOverride(*hashMatch.config);
 		if ((!hashMatched || !hasExplicitDispatch) && !uavs.empty())
 		{
