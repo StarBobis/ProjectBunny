@@ -2004,11 +2004,8 @@ bool DX12ModPrepareShaderOverrideReplacement(
 		!skipDirectDescriptorTargets &&
 		pendingResourceViews.empty() && !executor.observedDescriptorTarget &&
 		!executor.observedDynamicCommandState;
-	if (negativeCacheStoreSafe) {
+	if (negativeCacheStoreSafe)
 		StoreShaderOverrideNegativeCache(negativeCacheKey);
-	} else if (negativeCacheEnabled && !changed && executor.observedDescriptorTarget) {
-	} else if (negativeCacheEnabled && !changed && executor.observedDynamicCommandState) {
-	}
 
 	return changed;
 }
