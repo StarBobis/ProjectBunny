@@ -4702,6 +4702,8 @@ void ExpectPipelineRejection(ID3D12Device *device, D3D12_MESSAGE_ID id, Apply ap
 {
 	ComPtr<ID3D12InfoQueue> queue;
 	if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue)))) {
+		const auto message = "debug layer unavailable for message " + std::to_string(static_cast<unsigned>(id));
+		RecordSkip("ExpectPipelineRejection", message.c_str());
 		apply();
 		return;
 	}
