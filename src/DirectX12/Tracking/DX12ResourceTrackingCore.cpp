@@ -1836,6 +1836,24 @@ void DX12RecordPsoRootSignatureImmediate(
 	}
 	ReleaseSRWLockExclusive(&gDescriptorLock);
 }
+void DX12ForgetPsoRootSignature(UINT64 psoIndex, ID3D12PipelineState *pipeline)
+{
+	AcquireSRWLockExclusive(&gDescriptorLock);
+	const auto entry = gPsoRootByIndex.find(psoIndex);
+	if (entry != gPsoRootByIndex.end()) {
+		const size_t slot = entry->second;
+		if (gPsoRoots[slot].pipelineState == pipeline) {
+			if (slot != gPsoRoots.size() - 1) {
+				gPsoRoots[slot] = std::move(gPsoRoots.back());
+				gPsoRootByIndex.find(gPsoRoots[slot].psoIndex)->second = slot;
+			}
+			gPsoRoots.pop_back();
+			gPsoRootByIndex.erase(entry);
+		}
+	}
+	ReleaseSRWLockExclusive(&gDescriptorLock);
+}
+
 void DX12RecordResourceBarrier(UINT numBarriers, const D3D12_RESOURCE_BARRIER *barriers)
 {
 	if (!DX12ResourceCollectQueue::EnqueueResourceBarriers(numBarriers, barriers, "DX12RecordResourceBarrier"))
