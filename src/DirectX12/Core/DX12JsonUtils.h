@@ -125,7 +125,21 @@ public:
 					dst[pos++] = '\\';
 				} else if (c < 0x80) {
 					dst[pos++] = static_cast<char>(c);
-				} else if (c < 0x800 && pos + 2 < dstSize) {
+				} else if (c >= 0xD800 && c <= 0xDFFF) {
+				const wchar_t next = src[1];
+				if (c <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) {
+					const uint32_t codepoint = 0x10000 + ((c - 0xD800) << 10) + (next - 0xDC00);
+					dst[pos++] = static_cast<char>(0xF0 | (codepoint >> 18));
+					dst[pos++] = static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F));
+					dst[pos++] = static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
+					dst[pos++] = static_cast<char>(0x80 | (codepoint & 0x3F));
+					++src;
+				} else {
+					dst[pos++] = static_cast<char>(0xEF);
+					dst[pos++] = static_cast<char>(0xBF);
+					dst[pos++] = static_cast<char>(0xBD);
+				}
+			} else if (c < 0x800 && pos + 2 < dstSize) {
 					dst[pos++] = static_cast<char>(0xC0 | (c >> 6));
 					dst[pos++] = static_cast<char>(0x80 | (c & 0x3F));
 				} else if (pos + 3 < dstSize) {
