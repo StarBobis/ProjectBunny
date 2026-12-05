@@ -173,20 +173,20 @@ public:
 	static void CompleteCaptureOrBeginNext(IDXGISwapChain *swapChain, UINT64 dumpFrame, bool dumpShaders)
 	{
 		if (dumpFrame) {
-			const UINT64 ledger = DX12CaptureLedger::LastCaptureSessionId();
-			if (!DX12FrameAnalysisState::IsCurrent(dumpFrame))
-				return;
-			LARGE_INTEGER now{};
-			QueryPerformanceCounter(&now);
-			DX12FrameAnalysis::LogCaptureFunc(dumpFrame, "FrameCaptureEnd",
-				"\"present\":%ld,\"mcp_qpc\":%lld", DX12RuntimeState::GetPresentCount(), now.QuadPart);
-			DX12BindingTracker::DrainPendingEvents("FrameCaptureEnd");
-			DX12CaptureLedger::EndCapture(ledger, dumpFrame);
-			DX12DumpFrameAnalysis(dumpFrame);
-			if (dumpShaders)
-				DX12DumpCapturedFrameShaders();
-			DX12CaptureLedger::Clear(ledger);
-			DX12FrameAnalysis::End(dumpFrame);
+			if (DX12FrameAnalysisState::IsCurrent(dumpFrame)) {
+				const UINT64 ledger = DX12CaptureLedger::LastCaptureSessionId();
+				LARGE_INTEGER now{};
+				QueryPerformanceCounter(&now);
+				DX12FrameAnalysis::LogCaptureFunc(dumpFrame, "FrameCaptureEnd",
+					"\"present\":%ld,\"mcp_qpc\":%lld", DX12RuntimeState::GetPresentCount(), now.QuadPart);
+				DX12BindingTracker::DrainPendingEvents("FrameCaptureEnd");
+				DX12CaptureLedger::EndCapture(ledger, dumpFrame);
+				DX12DumpFrameAnalysis(dumpFrame);
+				if (dumpShaders)
+					DX12DumpCapturedFrameShaders();
+				DX12CaptureLedger::Clear(ledger);
+				DX12FrameAnalysis::End(dumpFrame);
+			}
 		} else if (dumpShaders) {
 			FinishShaderDumpCapture();
 		} else if (DX12FrameAnalysis::IsCaptureRequested()) {

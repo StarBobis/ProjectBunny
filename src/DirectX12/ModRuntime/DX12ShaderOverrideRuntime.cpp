@@ -891,7 +891,7 @@ bool CompiledCommandListPlanIsStaticTemplateCandidate(
 			case DX12CompiledCommandListPlan::Op::Kind::Draw:
 			case DX12CompiledCommandListPlan::Op::Kind::Dispatch:
 				if (op.kind == DX12CompiledCommandListPlan::Op::Kind::Draw &&
-				    op.draw.fromCaller) {
+				    plan.draws[op.actionIndex].fromCaller) {
 					return false;
 				}
 				break;
@@ -1412,14 +1412,11 @@ bool DX12ModCompileDrawDecision(
 	DX12ModGetPipelineStateSkipFlags(
 		pipelineState, nullptr, &skipDraw, &skipDispatch);
 	const bool shaderOverrideSkip = skipDraw && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply);
-	const bool descriptorTrackingNeeded =
-		DX12ModNeedsShaderDescriptorTracking();
 	decision->SetFromTargetPlan(
 		pipelineState, reloadGeneration, activeShaderOverrides,
 		shaderOverrides, shaderOverrideSkip, targetPlan, directTargetPlan,
 		drawMatchUsage, directDrawMatchUsage,
-		directTextureChecksOnly,
-		descriptorTrackingNeeded);
+		directTextureChecksOnly);
 	if (boundPlan) {
 		decision->staticReplacementSnapshot = boundPlan->staticReplacementSnapshot;
 		decision->boundShaderPlan = std::move(boundPlan);
@@ -2007,11 +2004,8 @@ bool DX12ModPrepareShaderOverrideReplacement(
 		!skipDirectDescriptorTargets &&
 		pendingResourceViews.empty() && !executor.observedDescriptorTarget &&
 		!executor.observedDynamicCommandState;
-	if (negativeCacheStoreSafe) {
+	if (negativeCacheStoreSafe)
 		StoreShaderOverrideNegativeCache(negativeCacheKey);
-	} else if (negativeCacheEnabled && !changed && executor.observedDescriptorTarget) {
-	} else if (negativeCacheEnabled && !changed && executor.observedDynamicCommandState) {
-	}
 
 	return changed;
 }

@@ -104,9 +104,7 @@ public:
 	bool hasCurrentState, const wchar_t *semanticName, const wchar_t *filePath, const char *note, const wchar_t *textPath = nullptr)
 {
 	(void)index;
-	(void)status;
 	(void)semanticName;
-	(void)note;
 	const auto *description = Description(task, desc);
 	if (task.sourceKind == DumpTaskSource::InputAssembler) {
 		DX12FrameAnalysisManifest::WriteIaBinding(

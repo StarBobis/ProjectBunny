@@ -264,13 +264,13 @@ public:
 		case DXGI_FORMAT_R8G8_UNORM:
 			return fprintf(file, "%.9g, %.9g", Unorm8(u8[0]), Unorm8(u8[1]));
 		case DXGI_FORMAT_R8_UNORM:
+		case DXGI_FORMAT_A8_UNORM:
 			return fprintf(file, "%.9g", Unorm8(u8[0]));
 		case DXGI_FORMAT_R8G8B8A8_SNORM:
 			return fprintf(file, "%.9g, %.9g, %.9g, %.9g", Snorm8(s8[0]), Snorm8(s8[1]), Snorm8(s8[2]), Snorm8(s8[3]));
 		case DXGI_FORMAT_R8G8_SNORM:
 			return fprintf(file, "%.9g, %.9g", Snorm8(s8[0]), Snorm8(s8[1]));
 		case DXGI_FORMAT_R8_SNORM:
-		case DXGI_FORMAT_A8_UNORM:
 			return fprintf(file, "%.9g", Snorm8(s8[0]));
 		case DXGI_FORMAT_R8G8B8A8_UINT:
 			return fprintf(file, "%u, %u, %u, %u", u8[0], u8[1], u8[2], u8[3]);

@@ -70,10 +70,3 @@ public:
 	inline static D3D12ProxySignatures::EnableExperimentalFeatures OrigEnableExperimentalFeatures = nullptr;
 	inline static D3D12ProxySignatures::GetInterface OrigGetInterface = nullptr;
 };
-
-
-class D3D12ProxyTargetHelper
-{
-public:
-	static bool VerifyIntendedTarget(HINSTANCE module);
-};

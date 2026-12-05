@@ -60,6 +60,7 @@ static void RetirePipeline(ID3D12PipelineState *pipeline, UINT64 index)
 	if (DX12ForgetPipelineShaderInfo(pipeline, index))
 		DX12DetachPipelineRecordLocked(pipeline, previous);
 	ReleaseSRWLockExclusive(&gModLock);
+	DX12ForgetPsoRootSignature(index, pipeline);
 	ReleaseStoredPso(&previous);
 	DX12ForgetDirectDrawVariants(pipeline, index);
 }

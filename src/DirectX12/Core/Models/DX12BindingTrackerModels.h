@@ -4,6 +4,7 @@
 // Split out of Core/DX12CoreModels.h; include that umbrella header from existing code.
 #include "../DX12Platform.h"
 #include "../CommandState/DX12CallerOutputs.h"
+#include "DX12BindingModels.h"
 
 constexpr size_t kBindingShardCount = 64;
 
@@ -199,7 +200,6 @@ public:
 	UINT64 gpuVa = 0;
 	UINT64 size = 0;
 	UINT64 viewOffset = 0;
-	uint32_t hash = 0;
 
 	bool SetFromViewRange(UINT64 viewGpuVa, UINT64 viewBytes, UINT64 offset, UINT64 bytes)
 	{
@@ -241,36 +241,6 @@ public:
 			view.SizeInBytes,
 			static_cast<UINT64>(view.StrideInBytes) * draw.FirstVertexForRegionHash(),
 			static_cast<UINT64>(view.StrideInBytes) * draw.EstimatedVertexCountForRegionHash());
-	}
-
-	uint32_t HashIndexBuffer(UINT format)
-	{
-		hash = DX12HashIaBufferContentView(gpuVa, size, 0, format, 0);
-		return hash;
-	}
-
-	uint32_t HashVertexBuffer(UINT stride, UINT slot)
-	{
-		hash = DX12HashIaBufferContentView(gpuVa, size, stride, 0, slot);
-		return hash;
-	}
-
-	static uint32_t HashIndexBufferView(
-		const D3D12_INDEX_BUFFER_VIEW &view, const DX12IaRegionDraw &draw)
-	{
-		DX12IaRegion region;
-		if (!region.SetFromIndexBufferView(view, draw))
-			return 0;
-		return region.HashIndexBuffer(static_cast<UINT>(view.Format));
-	}
-
-	static uint32_t HashVertexBufferView(
-		UINT slot, const D3D12_VERTEX_BUFFER_VIEW &view, const DX12IaRegionDraw &draw)
-	{
-		DX12IaRegion region;
-		if (!region.SetFromVertexBufferView(slot, view, draw))
-			return 0;
-		return region.HashVertexBuffer(view.StrideInBytes, slot);
 	}
 
 	static UINT IndexFormatStride(DXGI_FORMAT format)
@@ -487,7 +457,6 @@ public:
 	static bool BuildEvent(BindingEvent *event, const char *kind, ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state, UINT64 descriptorEpoch, UINT64 captureSessionId = 0, UINT64 resourceIdentityLimit = 0);
 	static bool BuildEvent(BindingEvent *event, const char *kind, ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state);
 	static void StoreEventLocked(const BindingEvent &event);
-	static void StoreEventLocked(const char *kind, ID3D12GraphicsCommandList *commandList, const CommandListBindingState &state);
 	static void StoreOutputEventLocked(const char *kind, ID3D12GraphicsCommandList *commandList,
 		const CommandListBindingState &state, UINT slot, SIZE_T cpuHandle, UINT64 drawId, UINT64 captureSessionId,
 		std::shared_ptr<const DX12OutputDescriptor> captured = {});
@@ -506,16 +475,15 @@ public:
 		std::vector<DX12FrameIaBufferBinding> *buffers,
 		const std::vector<DX12FrameResourceBinding> &resourceBindings);
 	static void BuildIaBufferFileName(const DX12FrameIaBufferBinding &buffer, wchar_t *fileName, size_t fileNameCount);
-	static DX12FrameAnalysisDumpResult DumpBindingTrace(const wchar_t *dir);
+	static DX12FrameAnalysisDumpResult WriteBindingTrace();
 
 	static void AppendShaderHashNamePart(wchar_t *text, size_t textCount, const char *stage, bool hasHash, UINT64 hash);
 	static void BuildShaderHashNamePart(const DX12PsoShaderInfo &info, wchar_t *text, size_t textCount);
-	static const char *TopologyName(D3D12_PRIMITIVE_TOPOLOGY topology);
 	static DX12IaRegionDraw IaRegionDrawFromEvent(const BindingEvent &event);
 	static bool IaRegionForEvent(const BindingEvent &event, const char *role, UINT slot, DX12IaRegion *region);
 	static uint32_t IaViewHashForEvent(const BindingEvent &event, const char *role, UINT slot);
 	static bool ProjectResolvedIaResourceToView(
-		UINT64 viewGpuVa, UINT64 viewSize, UINT64 drawGpuVa, UINT64 drawSize,
+		UINT64 viewGpuVa, UINT64 viewSize,
 		const DX12BufferResourceSummary &resolvedDrawResource,
 		DX12BufferResourceSummary *viewResource);
 	static bool ResolveIaBufferResourceSummary(
@@ -564,7 +532,6 @@ public:
 	static bool CollectDescriptorTableEntry(std::vector<DX12FrameResourceBinding> *bindings, const BindingEvent &event, const char *bindSpace, const RootTableState &table, UINT rangeIndex, UINT rangeType, UINT shaderVisibility, UINT shaderRegister, UINT registerSpace, UINT descriptorOffset, const DX12DescriptorHeapSummary *heap, UINT64 descriptorIndex, UINT64 gpuHandle, SIZE_T cpuHandle, const DX12DescriptorSummary *descriptor, std::unordered_set<std::string> *seen, size_t *untrackedSkipped);
 	static bool VisitTableStartOnly(const RootTableState &table, UINT heapType, const std::vector<DX12DescriptorHeapSummary> &heaps, UINT64 *descriptorIndex, UINT64 *gpuHandle, SIZE_T *cpuHandle, const DX12DescriptorHeapSummary **heap);
 	static bool IsCompatibleRangeForSpace(const DX12RootDescriptorRangeSummary &range, const char *bindSpace);
-	static bool IsTextureResourceDimension(D3D12_RESOURCE_DIMENSION dimension);
 	static void CollectFrameResourceBinding(std::vector<DX12FrameResourceBinding> *bindings, const BindingEvent &event, const char *bindSpace, const RootTableState &table, UINT heapType, const std::vector<DX12DescriptorHeapSummary> &heaps, const DescriptorLookup &descriptors, std::unordered_set<std::string> *seen, size_t *untrackedSkipped, size_t *historyLookups = nullptr, size_t *historyHits = nullptr);
 	static void CollectFrameRootDescriptorBinding(std::vector<DX12FrameResourceBinding> *bindings, const BindingEvent &event, const char *bindSpace, const RootDescriptorState &rootDescriptor, std::unordered_set<std::string> *seen);
 	static void CountEventTables(const BindingEvent &event, const std::vector<DX12DescriptorHeapSummary> &heaps, size_t *graphicsTables, size_t *computeTables, size_t *graphicsTablesWithRoots, size_t *computeTablesWithRoots, size_t *rootRangeTables, size_t *tableStartOnly, size_t *unboundedRanges, size_t *unboundedDescriptors, size_t *graphicsTablesWithoutRoots, size_t *computeTablesWithoutRoots, size_t *descriptorTablesWithoutRanges);

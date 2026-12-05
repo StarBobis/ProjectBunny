@@ -554,7 +554,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Close);
 		// RAII scope: the old END line sat AFTER the return and never ran.
 		DX12_PROF_STAGE_SCOPE(CloseCmdList);
-			const HRESULT hr = DX12WrapperRuntimeUtils::CloseCommandList(mCommandList, mRuntimeState, mOrigClose);
+			const HRESULT hr = DX12WrapperRuntimeUtils::CloseCommandList(mCommandList, mRuntimeState, nullptr);
 			{
 				DX12_PROF_STAGE_SCOPE(ClosePublishTextureLayouts);
 				mTextureLayouts.Close(hr);
@@ -570,7 +570,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		// RAII scope: the old END line sat AFTER the return and never ran.
 		DX12_PROF_STAGE_SCOPE(ResetCmdList);
 			HRESULT hr = DX12WrapperRuntimeUtils::ResetCommandList(
-				mCommandList, &mRuntimeState, pAllocator, pInitialState, mOrigReset);
+				mCommandList, &mRuntimeState, pAllocator, pInitialState, nullptr);
 			if (SUCCEEDED(hr)) {
 				mGpuTimeline.reset();
 				mRuntimeState.scissorRectCount = 0;
@@ -1019,9 +1019,9 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::ExecuteBundle, mCommandList, bundle);
 			mCommandList->ExecuteBundle(bundle);
-			mRuntimeState.streamOutputMask = UINT_MAX;
 			DX12ModRestoreBundleMirrorAfterExecuteBundle(mCommandList, bundle);
 			DX12CommandListLifecycle::InvalidateAfterExecuteBundle(mCommandList);
+			mRuntimeState.streamOutputMask = UINT_MAX;
 		DX12_PROF_STAGE_END(ExecuteBundle);
 		}
 
@@ -1033,7 +1033,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			// deferred draw-SRV restore silently (restoring first would be
 			// overwritten by this very call, and the spec invalidates all
 			// root table bindings on a heap change either way).
-			DX12ModDropDrawSrvReplacementForHeapChange(mCommandList);
+			DX12ModDropPendingDrawSrvRestore(mCommandList);
 			// Four heaps fit on the stack; larger calls use heap storage.
 			ID3D12DescriptorHeap *stackUnwrapped[4];
 			ID3D12DescriptorHeap *const *activeHeaps = ppDescriptorHeaps;
@@ -1213,8 +1213,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_CBV,
-					BufferLocation, false,
-					"ID3D12GraphicsCommandList::SetComputeRootConstantBufferView");
+					BufferLocation, false);
 			}
 			if (mOrigSetComputeRootConstantBufferView)
 				mOrigSetComputeRootConstantBufferView(
@@ -1233,8 +1232,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_CBV,
-					BufferLocation, true,
-					"ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView");
+					BufferLocation, true);
 			}
 			if (mOrigSetGraphicsRootConstantBufferView)
 				mOrigSetGraphicsRootConstantBufferView(
@@ -1252,8 +1250,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_SRV,
-					BufferLocation, false,
-					"ID3D12GraphicsCommandList::SetComputeRootShaderResourceView");
+					BufferLocation, false);
 			}
 			if (mOrigSetComputeRootShaderResourceView)
 				mOrigSetComputeRootShaderResourceView(
@@ -1271,8 +1268,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_SRV,
-					BufferLocation, true,
-					"ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView");
+					BufferLocation, true);
 			}
 			if (mOrigSetGraphicsRootShaderResourceView)
 				mOrigSetGraphicsRootShaderResourceView(
@@ -1290,8 +1286,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_UAV,
-					BufferLocation, false,
-					"ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView");
+					BufferLocation, false);
 			}
 			if (mOrigSetComputeRootUnorderedAccessView)
 				mOrigSetComputeRootUnorderedAccessView(
@@ -1309,8 +1304,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_UAV,
-					BufferLocation, true,
-					"ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView");
+					BufferLocation, true);
 			}
 			if (mOrigSetGraphicsRootUnorderedAccessView)
 				mOrigSetGraphicsRootUnorderedAccessView(
@@ -1900,8 +1894,6 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		std::atomic<long> mRefCount{1};
 		ID3D12GraphicsCommandList *mCommandList = nullptr;
 		const D3D12_COMMAND_LIST_TYPE mCommandListType;
-		DX12CommandListHookSignatures::CloseCommandList mOrigClose = nullptr;
-		DX12CommandListHookSignatures::ResetCommandList mOrigReset = nullptr;
 		DX12CommandListHookSignatures::DrawInstanced mOrigDrawInstanced = nullptr;
 		DX12CommandListHookSignatures::DrawIndexedInstanced mOrigDrawIndexedInstanced = nullptr;
 		DX12CommandListHookSignatures::Dispatch mOrigDispatch = nullptr;

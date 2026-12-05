@@ -192,7 +192,6 @@ public:
 		HANDLE thread = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
 		if (thread)
 			CloseHandle(thread);
-		DX12HookRegistry::FinalizeHooks();
 	}
 
 	static void PreparePresent()

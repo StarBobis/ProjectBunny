@@ -7,19 +7,6 @@
 
 #include "DX12Core.h"
 
-#include "Nektra/NktHookLib.h"
-#include "util_min.h"
-#include "crc32c.h"
-
-#include <d3dcompiler.h>
-
-#include <climits>
-#include <condition_variable>
-#include <limits>
-#include <map>
-#include <mutex>
-#include <thread>
-
 // Umbrella header: split into per-responsibility headers under Hooks/ and
 // Proxy/. Include order matches the original declaration order.
 // Profiler/telemetry headers were unified into Core/Diag/DX12Diag.h.

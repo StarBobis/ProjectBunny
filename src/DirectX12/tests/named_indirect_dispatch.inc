@@ -64,7 +64,7 @@ void TestNamedIndirectDispatch(ID3D12Device *device, ID3D12Device *wrapped, cons
 	Require(run(L"CustomShaderZero"), "zero groups are a valid GPU no-op");
 	for (const auto name : {L"CustomShaderUnaligned", L"CustomShaderShort", L"CustomShaderEmpty", L"CustomShaderMissing"})
 		Require(!run(name), "invalid arguments suppress their dispatch");
-	auto *loaded = EnsureLoadedResourceForPreSkin(device, L"ResourceCount");
+	auto loaded = EnsureLoadedResourceForPreSkin(device, L"ResourceCount");
 	Require(loaded && loaded->uavResource, "publish the counter output");
 	const auto result = Buffer(device, D3D12_HEAP_TYPE_READBACK, 4 * sizeof(UINT));
 	const auto read = [&](UINT offset) {

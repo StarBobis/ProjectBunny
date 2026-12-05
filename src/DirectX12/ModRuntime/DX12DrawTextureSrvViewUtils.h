@@ -68,21 +68,6 @@ public:
 		return (std::min)(requested, available);
 	}
 
-	static D3D12_SHADER_RESOURCE_VIEW_DESC BuildFallbackTexture2DSrvDesc(
-		DX12LoadedResource *resource,
-		DXGI_FORMAT format)
-	{
-		D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-		srvDesc.Format = format;
-		srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-		srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-		srvDesc.Texture2D.MostDetailedMip = 0;
-		srvDesc.Texture2D.MipLevels = resource ? resource->drawSrvMipLevels : 1;
-		srvDesc.Texture2D.PlaneSlice = 0;
-		srvDesc.Texture2D.ResourceMinLODClamp = 0.0f;
-		return srvDesc;
-	}
-
 	static DXGI_FORMAT InferViewFormatFromDescriptor(
 		const DX12DescriptorSummary &descriptor)
 	{
@@ -201,55 +186,4 @@ public:
 			resource->drawSrvTextureResource, &srvDesc, cpu);
 	}
 
-	static D3D12_CPU_DESCRIPTOR_HANDLE EnsureCompatibleSrv(
-		ID3D12Device *device,
-		DX12LoadedResource *resource,
-		const DX12DescriptorSummary &originalDescriptor,
-		DXGI_FORMAT *createdFormat)
-	{
-		D3D12_CPU_DESCRIPTOR_HANDLE empty = {};
-		if (!device || !resource || !resource->drawSrvTextureResource)
-			return empty;
-		D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-		bool fallback = false;
-		if (!BuildViewContractSrvDesc(resource, originalDescriptor, &srvDesc, &fallback))
-			return resource->drawSrvCpu;
-		if (createdFormat)
-			*createdFormat = srvDesc.Format;
-		if (!fallback &&
-		    srvDesc.Format == resource->drawSrvFormat &&
-		    srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
-		    srvDesc.Shader4ComponentMapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING &&
-		    srvDesc.Texture2D.MostDetailedMip == 0 &&
-		    srvDesc.Texture2D.MipLevels == resource->drawSrvMipLevels &&
-		    srvDesc.Texture2D.PlaneSlice == 0 &&
-		    srvDesc.Texture2D.ResourceMinLODClamp == 0 &&
-		    resource->drawSrvCpu.ptr)
-			return resource->drawSrvCpu;
-		const UINT64 key = HashSrvDesc(srvDesc);
-		std::map<UINT64, D3D12_CPU_DESCRIPTOR_HANDLE>::iterator cpuIt =
-			resource->drawSrvCompatibleCpus.find(key);
-		if (cpuIt != resource->drawSrvCompatibleCpus.end())
-			return cpuIt->second;
-		ID3D12DescriptorHeap *heap = nullptr;
-		if (!CreateSrvHeap(device, &heap))
-			return resource->drawSrvCpu;
-		D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
-		CreateSrvFromDesc(device, resource, srvDesc, cpu);
-		resource->drawSrvCompatibleHeaps[key] = heap;
-		resource->drawSrvCompatibleCpus[key] = cpu;
-		DX12_LOG("DX12DrawSrvReplacement",
-			"stage=view_contract_srv_created,resource=%S,resourceFormat=%u,originalViewFormat=%u,srvFormat=%u,viewDimension=%u,mipStart=%u,mips=%u,componentMapping=%u,fallback=%s,cpu=0x%zx",
-			resource->name.c_str(),
-			static_cast<UINT>(resource->drawSrvFormat),
-			originalDescriptor.viewFormat,
-			static_cast<UINT>(srvDesc.Format),
-			static_cast<UINT>(srvDesc.ViewDimension),
-			srvDesc.Texture2D.MostDetailedMip,
-			srvDesc.Texture2D.MipLevels,
-			srvDesc.Shader4ComponentMapping,
-			fallback ? "true" : "false",
-			cpu.ptr);
-		return cpu;
-	}
 };

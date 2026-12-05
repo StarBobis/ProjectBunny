@@ -203,13 +203,6 @@ DXGI_FORMAT ParseDx12ResourceFormat(const std::wstring &format)
 }
 
 
-uint64_t HashCombine64(uint64_t hash, uint64_t value)
-{
-	hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
-	return hash;
-}
-
-
 std::vector<DX12VertexLimitRaiseConfig> CollectVertexLimitRaiseConfigs(
 	const Bunny::TextureOverrideMap &textureOverrides)
 {
@@ -224,6 +217,7 @@ std::vector<DX12VertexLimitRaiseConfig> CollectVertexLimitRaiseConfigs(
 			out.matchCs = config.csHash;
 			out.overrideByteStride = config.overrideByteStride;
 			out.overrideVertexCount = config.overrideVertexCount;
+			out.preSkinVertexCountOffsets = config.preSkinVertexCountOffsets;
 			out.overrideByteWidth = config.overrideByteWidth;
 			out.uavByteStride = config.uavByteStride;
 			out.overrideNumElements = config.overrideNumElements;
@@ -285,15 +279,13 @@ static void BuildDx12PreSkinTextureOverrideIndex(
 	const Bunny::TextureOverrideMap &textureOverrides,
 	const std::unordered_map<std::wstring, uint32_t> &sectionIds, const DX12CommandExecutionRuntimeSnapshot &snapshot,
 	std::vector<DX12PreSkinTextureOverrideCandidate> *preSkinTextureOverrides,
-	std::unordered_map<uint32_t, std::vector<size_t>> *uavHashTextureOverrideIndex,
 	std::unordered_map<uint64_t, std::vector<size_t>> *matchCsTextureOverrideIndex)
 {
-	if (!preSkinTextureOverrides || !uavHashTextureOverrideIndex ||
+	if (!preSkinTextureOverrides ||
 	    !matchCsTextureOverrideIndex)
 		return;
 
 	preSkinTextureOverrides->clear();
-	uavHashTextureOverrideIndex->clear();
 	matchCsTextureOverrideIndex->clear();
 	size_t candidateCount = 0;
 	for (const auto &bucket : textureOverrides) {
@@ -500,10 +492,14 @@ void DX12ModMaybeRunDeferredInitialLoad()
 		DX12ModRefreshRuntimeStateAfterReload();
 
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	if (ok)
+	if (ok) {
 		gPendingInitialConfigPath.clear();
-	else
+	} else {
 		gPendingInitialConfigPath = configPath;
+		// Reuse the startup delay for a failed load so Present cannot retry it every frame.
+		gDeferredInitialModLoadStartTick = GetTickCount();
+	}
+	InterlockedExchange(&gDeferredInitialModLoadState, ok ? 0 : 1);
 	ReleaseSRWLockExclusive(&gModLock);
 
 	DX12_LOG("DX12ModRuntimeDeferredLoad",
@@ -511,7 +507,6 @@ void DX12ModMaybeRunDeferredInitialLoad()
 		ok ? "ok" : "failed",
 		DX12RuntimeState::GetPresentCount(),
 		GetTickCount() - startTick);
-	InterlockedExchange(&gDeferredInitialModLoadState, ok ? 0 : 1);
 }
 
 
@@ -593,6 +588,9 @@ bool AdjustBufferResourceDescCommon(D3D12_RESOURCE_DESC *desc, const char *sourc
 	if (!found)
 		return false;
 
+	DX12_LOG("DX12VertexLimitRaise", "event=buffer_desc_expanded,source=%s,oldBytes=%llu,newBytes=%llu",
+		source ? source : "", static_cast<unsigned long long>(desc->Width),
+		static_cast<unsigned long long>(match.overrideByteWidth));
 	desc->Width = match.overrideByteWidth;
 	return true;
 }
@@ -1262,31 +1260,8 @@ bool CommandListActionHasRuntimeEffect(
 	std::unordered_map<std::wstring, bool> *effectCache,
 	std::set<std::wstring> *visiting)
 {
-	switch (action.kind) {
-	case Bunny::CommandListActionKind::Run:
-		return CommandListHasRuntimeEffect(
-			action.commandList, commandLists, effectCache, visiting);
-	case Bunny::CommandListActionKind::CheckTextureOverride:
-	case Bunny::CommandListActionKind::HandlingSkip:
-	case Bunny::CommandListActionKind::SetIndexBuffer:
-	case Bunny::CommandListActionKind::SetVertexBuffer:
-	case Bunny::CommandListActionKind::SetShaderResource:
-	case Bunny::CommandListActionKind::SetConstantBuffer:
-	case Bunny::CommandListActionKind::SetUnorderedAccessView:
-	case Bunny::CommandListActionKind::Draw:
-	case Bunny::CommandListActionKind::DrawIndexed:
-	case Bunny::CommandListActionKind::DrawAuto:
-	case Bunny::CommandListActionKind::DrawIndexedAuto:
-	case Bunny::CommandListActionKind::DrawIndexedInstancedAuto:
-	case Bunny::CommandListActionKind::DrawFromCaller:
-	case Bunny::CommandListActionKind::DrawIndexedInstancedIndirect:
-	case Bunny::CommandListActionKind::DrawInstancedIndirect:
-	case Bunny::CommandListActionKind::DrawIndexedFromCaller:
-	case Bunny::CommandListActionKind::Dispatch:
-	case Bunny::CommandListActionKind::DispatchIndirect:
-		return true;
-	}
-	return true;
+	return action.kind != Bunny::CommandListActionKind::Run ||
+		CommandListHasRuntimeEffect(action.commandList, commandLists, effectCache, visiting);
 }
 
 
@@ -1836,7 +1811,6 @@ bool DX12ModRuntimeLoad(
 	std::unordered_map<UINT64, std::vector<size_t>> iaVertexTextureOverridePrefilterByVertexCount;
 	std::unordered_map<UINT64, std::vector<size_t>> iaMergedVertexTextureOverridePrefilterByVertexCount;
 	std::vector<DX12PreSkinTextureOverrideCandidate> preSkinTextureOverrides;
-	std::unordered_map<uint32_t, std::vector<size_t>> preSkinUavHashTextureOverrideIndex;
 	std::unordered_map<uint64_t, std::vector<size_t>> preSkinMatchCsTextureOverrideIndex;
 	std::unordered_map<std::wstring, std::vector<std::wstring>> explicitMatchCsResourceSections;
 	std::vector<std::wstring> vlrResourceCandidates;
@@ -2244,7 +2218,6 @@ bool DX12ModRuntimeLoad(
 	BuildDx12PreSkinTextureOverrideIndex(
 		textureOverrides, textureOverrideSectionIds, *commandExecutionRuntimeSnapshot,
 		&preSkinTextureOverrides,
-		&preSkinUavHashTextureOverrideIndex,
 		&preSkinMatchCsTextureOverrideIndex);
 	BuildDx12ExplicitMatchCsResourceIndex(
 		textureOverrides, &explicitMatchCsResourceSections);
@@ -2345,15 +2318,17 @@ bool DX12ModRuntimeLoad(
 	ReleaseLoadedResourcesLocked();
 	gShaderOverridePsoMatchCache.clear();
 	gPresentCommandListExecutedPresent = -1;
+	decltype(gPreSkinSrvPositiveCache) discardedSrvViews;
 	AcquireSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 	gPreSkinSrvNegativeCache.clear();
-	gPreSkinSrvPositiveCache.clear();
+	discardedSrvViews.swap(gPreSkinSrvPositiveCache);
 	ReleaseSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 	AcquireSRWLockExclusive(&gPreSkinDescriptorPatchAbortLock);
 	gPreSkinDescriptorPatchAbortCache.clear();
 	ReleaseSRWLockExclusive(&gPreSkinDescriptorPatchAbortLock);
 	AcquireSRWLockExclusive(&gPreSkinUavMatchCacheLock);
 	gPreSkinUavMatchCache.clear();
+	gPreSkinUavMatchCacheNextSlot = 0;
 	ReleaseSRWLockExclusive(&gPreSkinUavMatchCacheLock);
 	ClearPreSkinStickyMatchCache();
 	BumpPreSkinActiveGeneration();
@@ -2420,6 +2395,7 @@ bool DX12ModRuntimeLoad(
 	}
 	ReleaseSRWLockExclusive(&gModLock);
 	computeBindings.unlock();
+	discardedSrvViews.clear();
 	bool mcpEnabled = false;
 	iniLoad.document.GetBool(L"System", L"mcp_enabled", &mcpEnabled);
 	DX12Mcp::Configure(mcpEnabled);
@@ -2850,7 +2826,7 @@ bool AppendActionToCompiledPlan(
 		{
 			DX12CompiledCommandListPlan::Op op;
 			op.kind = DX12CompiledCommandListPlan::Op::Kind::Draw;
-			op.draw = draw;
+			op.actionIndex = plan->draws.size() - 1;
 			plan->ops.push_back(std::move(op));
 		}
 		return true;
@@ -2867,7 +2843,7 @@ bool AppendActionToCompiledPlan(
 		{
 			DX12CompiledCommandListPlan::Op op;
 			op.kind = DX12CompiledCommandListPlan::Op::Kind::Dispatch;
-			op.dispatch = dispatch;
+			op.actionIndex = plan->dispatches.size() - 1;
 			plan->ops.push_back(std::move(op));
 		}
 		return true;
@@ -2913,9 +2889,18 @@ void AppendCompiledCommandListPlan(
 		if (!exists)
 			dst->descriptorCheckTargets.push_back(target);
 	}
+	const size_t drawBase = dst->draws.size();
+	const size_t dispatchBase = dst->dispatches.size();
+	const size_t opBase = dst->ops.size();
 	dst->draws.insert(dst->draws.end(), src.draws.begin(), src.draws.end());
 	dst->dispatches.insert(dst->dispatches.end(), src.dispatches.begin(), src.dispatches.end());
 	dst->ops.insert(dst->ops.end(), src.ops.begin(), src.ops.end());
+	for (auto op = dst->ops.begin() + opBase; op != dst->ops.end(); ++op) {
+		if (op->kind == DX12CompiledCommandListPlan::Op::Kind::Draw)
+			op->actionIndex += drawBase;
+		else if (op->kind == DX12CompiledCommandListPlan::Op::Kind::Dispatch)
+			op->actionIndex += dispatchBase;
+	}
 }
 
 

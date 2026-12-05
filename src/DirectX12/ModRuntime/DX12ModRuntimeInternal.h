@@ -224,10 +224,6 @@ public:
 	uint32_t hash = 0;
 	std::wstring resourceName;
 	uint32_t sectionId = 0;
-	// Published generation this entry was resolved against. The replacement
-	// descriptor handle is cached separately and must be re-resolved when the
-	// reload generation changes.
-	UINT64 reloadGeneration = 0;
 };
 
 class DX12StaticTextureReplacementTable
@@ -302,6 +298,7 @@ public:
 	uint64_t matchCs = 0;
 	uint32_t overrideByteStride = 0;
 	uint32_t overrideVertexCount = 0;
+	std::optional<std::vector<uint32_t>> preSkinVertexCountOffsets;
 	UINT64 overrideByteWidth = 0;
 	uint32_t uavByteStride = 0;
 	UINT64 overrideNumElements = 0;
@@ -372,7 +369,8 @@ inline std::unordered_map<UINT64, DX12PreSkinUavMatchCacheEntry> gPreSkinUavMatc
 
 inline constexpr size_t MaxPreSkinUavMatchCacheEntries = 4096;
 
-inline size_t gPreSkinUavMatchCacheGrowthBudget = MaxPreSkinUavMatchCacheEntries;
+inline std::array<UINT64, MaxPreSkinUavMatchCacheEntries> gPreSkinUavMatchCacheOrder{};
+inline size_t gPreSkinUavMatchCacheNextSlot = 0;
 
 inline SRWLOCK gPreSkinUavMatchCacheLock = SRWLOCK_INIT;
 
@@ -490,12 +488,10 @@ public:
 	uint32_t firstInstance = 0;
 	bool hasIndexBuffer = false;
 	uint32_t indexHash = 0;
-	UINT64 indexBufferLocation = 0;
 	uint32_t indexBufferSize = 0;
 	uint32_t indexBufferFormat = 0;
 	std::array<uint32_t, 32> vertexHashes = {};
 	std::array<uint8_t, 32> vertexPresent = {};
-	std::array<UINT64, 32> vertexBufferLocations = {};
 	std::array<uint32_t, 32> vertexBufferSizes = {};
 	std::array<uint32_t, 32> vertexBufferStrides = {};
 
@@ -512,12 +508,10 @@ public:
 			firstInstance == other.firstInstance &&
 			hasIndexBuffer == other.hasIndexBuffer &&
 			indexHash == other.indexHash &&
-			indexBufferLocation == other.indexBufferLocation &&
 			indexBufferSize == other.indexBufferSize &&
 			indexBufferFormat == other.indexBufferFormat &&
 			vertexHashes == other.vertexHashes &&
 			vertexPresent == other.vertexPresent &&
-			vertexBufferLocations == other.vertexBufferLocations &&
 			vertexBufferSizes == other.vertexBufferSizes &&
 			vertexBufferStrides == other.vertexBufferStrides;
 	}
@@ -686,14 +680,17 @@ public:
 class DX12LoadedResource;
 
 
-class DX12PreSkinSrvPositiveCacheValue
-
+struct DX12LoadedSrvView
 {
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu = {};
+};
 
-public:
-	DX12LoadedResource *resource = nullptr;
-	UINT elementStride = 0;
-	UINT64 srvByteWidth = 0;
+struct DX12PreSkinSrvPositiveCacheValue
+{
+	DX12LoadedSrvView view;
+	UINT64 reloadGeneration = 0;
 };
 
 
@@ -840,21 +837,18 @@ inline std::unordered_map<std::wstring, std::vector<std::wstring>> gExplicitMatc
 // be textually included after this point.
 
 
-class DX12RetiredLoadedResource
+class DX12RetiredLoadedResourceBatch
 
 {
 
 public:
-	DX12LoadedResource resource;
+	decltype(gLoadedResources) resources;
 	LONG retirePresent = 0;
 };
 
-inline std::vector<DX12RetiredLoadedResource> gRetiredLoadedResources;
+inline std::vector<DX12RetiredLoadedResourceBatch> gRetiredLoadedResources;
 
 inline constexpr LONG RetiredLoadedResourcePresentDelay = 8;
-
-inline volatile LONG gActiveLoadedResourceSnapshots = 0;
-
 
 class DX12ResidentResourceBuildResult
 {
@@ -894,15 +888,6 @@ public:
 	bool hasActiveTextureOverride = false;
 	Bunny::TextureOverrideConfig activeConfig;
 	DX12ComputeUavProducer activeProducer;
-	class DescriptorRestore
-	{
-	public:
-		SIZE_T targetCpu = 0;
-		ID3D12Device *device = nullptr;
-		ID3D12DescriptorHeap *heap = nullptr;
-		D3D12_CPU_DESCRIPTOR_HANDLE cpu = {};
-	};
-	std::vector<DescriptorRestore> descriptorRestores;
 	class TableRestore
 	{
 	public:
@@ -1140,14 +1125,6 @@ public:
 };
 
 
-class DX12PooledPreSkinDescriptorRestoreHeap
-{
-public:
-	ID3D12Device *device = nullptr;
-	ID3D12DescriptorHeap *heap = nullptr;
-};
-
-
 class DX12PreSkinReleaseBatch
 
 {
@@ -1156,7 +1133,6 @@ public:
 	std::vector<IUnknown*> resources;
 	std::vector<ID3D12DescriptorHeap*> descriptorHeaps;
 	std::vector<ID3D12Fence*> fences;
-	std::vector<ID3D12Device*> devices;
 	std::vector<ID3D12CommandQueue*> queues;
 };
 
@@ -1197,33 +1173,7 @@ inline std::unordered_map<ID3D12DescriptorHeap*, LONG> gPreSkinRetainedHeapListC
 
 inline std::unordered_map<ID3D12DescriptorHeap*, std::vector<DX12PreSkinHeapCompletionPoint>>
 	gPreSkinHeapCompletionPoints;
-inline SRWLOCK gPreSkinDescriptorRestoreHeapPoolLock = SRWLOCK_INIT;
-
-inline std::vector<DX12PooledPreSkinDescriptorRestoreHeap> gPreSkinDescriptorRestoreHeapPool;
-
-inline constexpr size_t PreSkinDescriptorRestoreHeapPoolCapacity = 64;
-
-
 void PublishPendingPreSkinSubmissionWorkLocked();
-
-
-bool AcquirePreSkinDescriptorRestoreHeap(
-	ID3D12Device *device,
-	ID3D12DescriptorHeap **heapOut,
-	ID3D12Device **retainedDeviceOut);
-
-
-void RecyclePreSkinDescriptorRestoreHeap(
-	ID3D12Device *device,
-	ID3D12DescriptorHeap *heap);
-
-
-void DrainPreSkinDescriptorRestoreHeapPool(
-	DX12PreSkinReleaseBatch *releaseBatch);
-
-
-void ReleasePreSkinDescriptorRestores(
-	std::vector<DX12PreSkinReplacementState::DescriptorRestore> *restores);
 
 
 void ReleasePreSkinReleaseBatch(DX12PreSkinReleaseBatch *batch);
@@ -1242,8 +1192,6 @@ void MovePendingPreSkinSubmissionForCommandListLocked(
 void CleanupRetiredPreSkinObjectsLocked(
 	DX12PreSkinReleaseBatch *releaseBatch);
 
-
-IUnknown *PreSkinCommandListIdentity(IUnknown *commandList);
 
 
 bool DX12ModResolvePreSkinOutputResizeCacheByGpuVa(
@@ -1568,9 +1516,10 @@ BuildDx12StaticIaReplacementTable(
 		std::make_shared<DX12StaticIaReplacementTable>();
 	if (hasShaderIaTextureOverrideTriggers)
 		return table;
+	std::unordered_set<uint32_t> dynamicHashes;
 	for (const auto &bucket : textureOverrides) {
 		for (const Bunny::TextureOverrideConfig &config : bucket.second) {
-			if (!config.hash)
+			if (!config.hash || dynamicHashes.contains(config.hash))
 				continue;
 			const bool hasIaSwap =
 				!config.indexBufferResource.empty() ||
@@ -1605,6 +1554,7 @@ BuildDx12StaticIaReplacementTable(
 				!hasNonGeometryAction &&
 				config.drawReplaceThisResource.empty();
 			if (!hasIaSwap || !clean) {
+				dynamicHashes.insert(config.hash);
 				// Any non-static override on this hash makes the hash ambiguous:
 				// keep every section using it on the draw-time path.
 				table->indexByHash.erase(config.hash);
@@ -1796,10 +1746,6 @@ void BuildDx12CompiledCommandListPlans(
 	std::unordered_map<std::wstring, DX12CompiledCommandListPlan> *compiledPlans);
 
 
-void BuildDx12ExplicitMatchCsResourceIndex(
-	const Bunny::TextureOverrideMap &textureOverrides,
-	std::unordered_map<std::wstring, std::vector<std::wstring>> *resourceSections);
-
 inline std::shared_ptr<DX12StaticTextureReplacementTable>
 BuildDx12StaticTextureReplacementTable(
 	const Bunny::TextureOverrideMap &textureOverrides,
@@ -1810,11 +1756,6 @@ inline std::shared_ptr<DX12StaticIaReplacementTable>
 BuildDx12StaticIaReplacementTable(
 	const Bunny::TextureOverrideMap &textureOverrides,
 	bool hasShaderIaTextureOverrideTriggers);
-
-void BuildDx12VlrResourceCandidates(
-	const Bunny::ResourceMap &resources,
-	const std::unordered_map<std::wstring, std::vector<std::wstring>> &explicitMatchCsResourceSections,
-	std::vector<std::wstring> *resourceCandidates);
 
 bool CommandListHasRuntimeEffect(
 	const std::wstring &name,
@@ -1851,12 +1792,6 @@ bool CommandListActionHasIaTextureOverrideTrigger(
 	std::set<std::wstring> *visiting);
 
 
-bool CommandListHasTextureOverrideTrigger(
-	const std::wstring &name,
-	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache,
-	std::set<std::wstring> *visiting);
-
 
 bool CommandListLinksHaveTextureOverrideTrigger(
 	const std::vector<std::wstring> &links,
@@ -1884,18 +1819,6 @@ bool CommandListHasIaTextureOverrideTrigger(
 	std::set<std::wstring> *visiting);
 
 
-bool CommandListActionHasDescriptorTextureOverrideTrigger(
-	const Bunny::CommandListAction &action,
-	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache,
-	std::set<std::wstring> *visiting);
-
-
-bool CommandListActionHasIaTextureOverrideTrigger(
-	const Bunny::CommandListAction &action,
-	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache,
-	std::set<std::wstring> *visiting);
 
 
 bool CommandListLinksHaveDescriptorTextureOverrideTrigger(
@@ -1997,12 +1920,6 @@ bool CompiledShaderOverridePlansNeedResidentIaState(
 	const std::unordered_map<std::wstring, DX12CompiledShaderOverridePlan> &plans);
 
 
-bool CommandListActionHasRuntimeEffect(
-	const Bunny::CommandListAction &action,
-	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *effectCache,
-	std::set<std::wstring> *visiting);
-
 
 bool CommandListLinksHaveRuntimeEffect(
 	const std::vector<std::wstring> &links,
@@ -2048,15 +1965,6 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	bool anyTextureOverridePreEffect,
 	bool anyTextureOverridePostEffect);
 
-
-bool CommandListHasPhaseRuntimeEffect(
-	const std::wstring &name,
-	bool includePost,
-	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *effectCache,
-	std::set<std::wstring> *visiting,
-	bool anyTextureOverridePreEffect,
-	bool anyTextureOverridePostEffect);
 
 
 void BuildDx12CommandListPhaseRuntimeEffectIndexes(
@@ -2344,8 +2252,6 @@ std::wstring ResolveResourcePath(
 // for a single call site; that site now reads gBaseDir directly.
 
 
-bool ResourceConfigLooksLikeBuffer(const Bunny::ResourceConfig &config);
-
 
 // Frame-boundary breadcrumb (see DX12CommandListExecutor.cpp). A relaxed store
 // of a static string literal: no allocation, no lock, no log traffic, so it can
@@ -2399,10 +2305,6 @@ bool StoreLoadedResourceResultLocked(
 bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DX12BufferProperties *properties = nullptr);
 
 
-DX12LoadedResource *EnsureLoadedResourceForPreSkin(
-	ID3D12Device *device, const std::wstring &name);
-
-
 bool EnsureResourceUavLocked(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	DX12LoadedResource *resource, UINT elementStride, UINT64 minByteWidth = 0,
@@ -2413,7 +2315,8 @@ bool EnsureResourceUavLocked(
 
 bool EnsureResourceSrvLocked(
 	ID3D12Device *device, DX12LoadedResource *resource, UINT elementStride,
-	UINT64 minByteWidth = 0, DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN);
+	UINT64 minByteWidth = 0, DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN,
+	DX12LoadedSrvView *view = nullptr);
 
 
 
@@ -2469,8 +2372,6 @@ bool DX12ResolveStaticIaReplacement(
 // DX12DrawSrvReplacementUtils.h, which is what calls them.
 
 
-UINT64 DescriptorViewSize(const DX12DescriptorSummary &descriptor);
-
 
 void SyncPreSkinDescriptorHeaps(
 	ID3D12GraphicsCommandList *commandList,
@@ -2513,8 +2414,6 @@ bool PatchPreSkinVertexCountCbvLocked(
 	UINT *overrideVertexCountOut);
 
 
-uint32_t HashComputeBufferBinding(const DX12CurrentComputeUavBinding &binding);
-
 
 uint32_t HashComputeUavBinding(const DX12CurrentComputeUavBinding &uav);
 
@@ -2527,9 +2426,6 @@ bool CanPatchPreSkinVertexCountCbvLocked(
 	const DX12CurrentComputeUavBinding &cbv,
 	UINT expectedOriginalVertexCount);
 
-uint64_t HashComputeCbvListForProbe(
-	const std::vector<DX12CurrentComputeUavBinding> &cbvs);
-
 uint64_t HashComputeRootConstantsForProbe(
 	const std::vector<DX12CurrentRootConstants> &rootConstants);
 
@@ -2537,13 +2433,6 @@ uint64_t HashPreSkinMatchSrvKeysForProbe(
 	const std::vector<DX12CurrentComputeUavBinding> &srvs,
 	const Bunny::TextureOverrideConfig &config);
 
-uint64_t MakePreSkinMatchCsInputCacheKey(
-	uint64_t csHash, const DX12PreSkinTextureOverrideCandidate &candidate,
-	UINT64 uavViewBytes,
-	const std::vector<DX12CurrentComputeUavBinding> &uavs,
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const std::vector<DX12CurrentComputeUavBinding> &cbvs,
-	const std::vector<DX12CurrentRootConstants> &rootConstants);
 
 
 bool FindComputeSrvByRegister(
@@ -2553,20 +2442,12 @@ bool FindComputeSrvByRegister(
 	DX12PreSkinSrvHashResult *hashOut);
 
 
-uint64_t HashPreSkinMatchSrvKeysForProbe(
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const Bunny::TextureOverrideConfig &config);
-
 
 bool MatchComputeInputSrvsTextureOverrideLocked(
 	const std::vector<DX12CurrentComputeUavBinding> &srvs,
 	const Bunny::TextureOverrideConfig &config);
 
 
-bool BuildPreSkinSrvReplacementBindingsTextureOverrideLocked(
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const Bunny::TextureOverrideConfig &config,
-	std::vector<DX12PreSkinSrvReplacementBinding> *replacements);
 
 
 bool FindMatchCsTextureOverrideLocked(
@@ -2618,8 +2499,6 @@ inline constexpr size_t kPreSkinStickyMatchSlots = 64;
 inline DX12PreSkinStickyMatchEntry gPreSkinStickyMatch[kPreSkinStickyMatchSlots] = {};
 
 
-void ClearPreSkinStickyMatchCache();
-
 
 size_t PreSkinStickyMatchSlot(uint64_t csHash, UINT64 uavKey);
 
@@ -2657,6 +2536,16 @@ bool FindPreSkinProducerLocked(
 class DX12PreSkinDescriptorTableCloneCache
 {
 public:
+	DX12PreSkinDescriptorTableCloneCache() = default;
+	DX12PreSkinDescriptorTableCloneCache(const DX12PreSkinDescriptorTableCloneCache &) = delete;
+	DX12PreSkinDescriptorTableCloneCache &operator=(const DX12PreSkinDescriptorTableCloneCache &) = delete;
+
+	~DX12PreSkinDescriptorTableCloneCache()
+	{
+		if (heap)
+			heap->Release();
+	}
+
 	ID3D12GraphicsCommandList *commandList = nullptr;
 	UINT64 reloadGeneration = 0;
 	UINT64 bindingFingerprint = 0;
@@ -2830,21 +2719,6 @@ void DX12ModPublishPreSkinOutputResizeEarly(ID3D12GraphicsCommandList *commandLi
 void DX12ModRestorePreSkinningUavReplacement(ID3D12GraphicsCommandList *commandList);
 
 
-// ---------------------------------------------------------------------------
-// DX12ModComputePreSkinMatchOnly performs matching off the critical path.
-// Runs only the data-structure lookup phase of PreSkinProbe without emitting
-// any D3D12 commands.  Safe to call from the async worker thread.
-// Populates gPreSkinUavMatchCache so that the next render-thread Dispatch
-// hits the cache and applies synchronously (fast path).
-// ---------------------------------------------------------------------------
-bool DX12ModComputePreSkinMatchOnly(
-	uint64_t computeShaderHash,
-	const std::vector<DX12CurrentComputeUavBinding> &uavs,
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const std::vector<DX12CurrentComputeUavBinding> &cbvs,
-	const std::vector<DX12CurrentRootConstants> &rootConstants,
-	bool *outMatched,
-	DX12PreSkinDispatchOverride *outDispatchOverride);
 
 
 
@@ -2949,11 +2823,6 @@ void AppendDescriptorTriggeredPrefilterSectionIds(
 	std::vector<uint32_t> *sectionIds);
 
 
-bool HasPotentialDescriptorTriggeredPrefilterCandidates(
-	const DX12CommandExecutionRuntimeSnapshot &snapshot,
-	uint32_t vertexCount,
-	uint32_t indexCount);
-
 
 void CollectDescriptorTriggeredPrefilterSectionIds(
 	const DX12CommandExecutionRuntimeSnapshot &snapshot,
@@ -2979,34 +2848,12 @@ std::vector<DX12CompiledVertexResourceBinding> CompileVertexResourceBindings(
 	const std::map<uint32_t, std::wstring> &vertexResources);
 
 
-bool TextureOverrideMatchesIaBinding(
-	const Bunny::TextureOverrideConfig &config, bool indexBuffer, uint32_t vertexSlot);
-
 
 UINT64 MakeIaVertexIndexKey(uint32_t hash, uint32_t vertexSlot);
 
 
 bool NumericMatchIsExactValue(const Bunny::NumericMatch &match);
 
-
-void BuildDx12IaTextureOverrideIndex(
-	const Bunny::TextureOverrideMap &textureOverrides,
-	const std::unordered_map<std::wstring, uint32_t> &textureOverrideSectionIds,
-	const std::unordered_map<std::wstring, bool> &textureOverridePreEffect,
-	const std::unordered_map<std::wstring, bool> &textureOverridePostEffect,
-	std::vector<DX12IaTextureOverrideCandidate> *iaTextureOverrides,
-	std::unordered_map<uint32_t, std::vector<size_t>> *indexTextureOverrideIndex,
-	std::unordered_map<UINT64, std::vector<size_t>> *vertexTextureOverrideIndex,
-	std::unordered_map<uint32_t, std::vector<size_t>> *anyVertexTextureOverrideIndex,
-	std::unordered_map<UINT64, std::vector<size_t>> *mergedVertexTextureOverrideIndex,
-	std::vector<size_t> *indexTextureOverridePrefilterIndex,
-	std::unordered_map<uint32_t, std::vector<size_t>> *indexTextureOverridePrefilterByIndexCount,
-	std::unordered_map<uint32_t, std::vector<size_t>> *vertexTextureOverridePrefilterIndex,
-	std::vector<size_t> *anyVertexTextureOverridePrefilterIndex,
-	std::unordered_map<uint32_t, std::vector<size_t>> *anyVertexTextureOverridePrefilterByVertexCount,
-	std::unordered_map<uint32_t, std::vector<size_t>> *mergedVertexTextureOverridePrefilterIndex,
-	std::unordered_map<UINT64, std::vector<size_t>> *vertexTextureOverridePrefilterByVertexCount,
-	std::unordered_map<UINT64, std::vector<size_t>> *mergedVertexTextureOverridePrefilterByVertexCount);
 
 
 const std::vector<size_t> *FindIaTextureOverridePrefilterCandidatesLocked(
@@ -3051,26 +2898,8 @@ bool CompileCommandListPlanRecursive(
 	DX12CompiledCommandListPlan *outPlan);
 
 
-void BuildDx12CompiledCommandListPlans(
-	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, DX12CompiledCommandListPlan> *compiledPlans);
 
 
-void BuildDx12CompiledTextureOverridePlans(
-	const Bunny::TextureOverrideMap &textureOverrides,
-	const std::unordered_map<std::wstring, uint32_t> &textureOverrideSectionIds,
-	const std::unordered_map<std::wstring, DX12CompiledCommandListPlan> &compiledCommandListPlans,
-	std::unordered_map<uint32_t, DX12CompiledTextureOverridePlan> *compiledPlans);
-
-
-void BuildDx12CompiledShaderOverridePlans(
-	const Bunny::ShaderOverrideMap &shaderOverrides,
-	const Bunny::ShaderRegexMap &shaderRegexes,
-	const std::unordered_map<std::wstring, DX12CompiledCommandListPlan> &compiledCommandListPlans,
-	std::unordered_map<std::wstring, DX12CompiledShaderOverridePlan> *compiledPlans);
-
-
-void ReleaseLoadedResourcesLocked();
 
 
 void RetireExpiredLoadedResources();
@@ -3408,8 +3237,7 @@ public:
 	UINT byteWidth = 0;
 	UINT stride = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	bool uavBarrierPending = false;
-	bool transitionToVertex = false;
+	bool transitionToIa = false;
 	D3D12_RESOURCE_STATES stateBefore = D3D12_RESOURCE_STATE_COMMON;
 	bool retained = false;
 };
@@ -3438,10 +3266,6 @@ public:
 };
 
 
-void SnapshotIaResourceViewLocked(
-	DX12LoadedResource *resource, DX12IaResourceViewSnapshot *snapshot);
-
-
 void SnapshotIaResourceViewForCommandList(
 	const std::wstring &name, DX12IaResourceViewSnapshot *snapshot);
 
@@ -3449,7 +3273,8 @@ void SnapshotIaResourceViewForCommandList(
 UINT IaViewByteWidthForResource(const DX12LoadedResource &resource, ID3D12Resource *iaResource);
 
 void ApplyIaResourceBarriers(
-	ID3D12GraphicsCommandList *commandList, const DX12IaResourceViewSnapshot &snapshot);
+	ID3D12GraphicsCommandList *commandList, const DX12IaResourceViewSnapshot &snapshot,
+	bool indexBuffer);
 
 
 // AppendResourceViewsForCommandList / ApplyPendingResourceViewsForCommandList
@@ -3531,8 +3356,6 @@ bool DX12ModIaPrefilterCountSensitive();
 // ModRuntime/DX12TextureOverrideMatching.h, which owns them.
 
 
-DX12IaHashState EmptyIaHashState();
-
 
 // DX12TextureOverrideTargetCacheKey and its hash are declared in
 // Core/ModState/DX12CompiledPlans.h with the plan types they key on.
@@ -3599,8 +3422,6 @@ void FillSyntheticBufferBinding(
 
 
 
-
-void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input);
 
 
 void AppendShaderOverrideForHashLocked(

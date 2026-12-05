@@ -255,9 +255,8 @@ public:
 };
 
 
-// Deferred initial mod load (startup hang workaround). Declared here so every
-// TU that compiles DX12ResourceRuntime.hpp sees them regardless of include
-// order; the definitions live in ModRuntime/DX12ModRuntimeLoad.cpp.
+// DX12RuntimeControl schedules and runs the deferred initial mod load.
+// The definitions live in ModRuntime/DX12ModRuntimeLoad.cpp.
 extern void DX12ModScheduleInitialLoad(const wchar_t *configPath);
 extern void DX12ModMaybeRunDeferredInitialLoad();
 

@@ -67,6 +67,22 @@ void Require(bool condition, const char *message)
 	}
 }
 
+std::vector<std::string> gSkippedAuditCases;
+
+void RecordSkip(const char *name, const char *reason)
+{
+	gSkippedAuditCases.push_back(std::string(name) + " (" + reason + ")");
+	fprintf(stderr, "SKIP DX12 audit: %s\n", gSkippedAuditCases.back().c_str());
+}
+
+std::filesystem::path CreateAuditFixtureDirectory(const wchar_t *prefix, const char *message)
+{
+	const auto directory = std::filesystem::current_path() /
+		(std::wstring(prefix) + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+	Require(std::filesystem::create_directory(directory), message);
+	return directory;
+}
+
 void TestFileConditions()
 {
 	using Vm = MigotoCommandVmUtils;
@@ -206,9 +222,7 @@ void TestLockedVariables()
 {
 	using Vm = MigotoCommandVmUtils;
 	using Keys = Bunny::MigotoKeyBindingUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"variables-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create isolated variable fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"variables-", "create isolated variable fixture");
 	const auto root = dir / L"main.ini";
 	const auto user = dir / L"saved.ini";
 	const auto write = [&](const wchar_t *file, const char *contents) {
@@ -297,9 +311,7 @@ void TestLockedVariables()
 void TestConstantsAbort()
 {
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"constants-abort-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create Constants fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"constants-abort-", "create Constants fixture");
 	const auto root = dir / L"main.ini";
 	const auto settings = dir / L"saved.ini";
 	Vm::State vm;
@@ -336,9 +348,7 @@ void TestConstantsAbort()
 void TestInactiveUserSettings()
 {
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"inactive-settings-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create inactive settings fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"inactive-settings-", "create inactive settings fixture");
 	const auto root = dir / L"main.ini";
 	const auto settings = dir / L"saved.ini";
 	const auto second = dir / L"second.ini";
@@ -475,9 +485,7 @@ public:
 void TestEarlyConfig()
 {
 	using Window = migoto::tests::InputTestWindow;
-	const auto dir = std::filesystem::current_path() /
-		(L"early-options-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create early settings fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"early-options-", "create early settings fixture");
 	const auto root = dir / L"main.ini";
 	const auto saved = dir / L"user.ini";
 	const std::string original = "[Constants]\n$unloaded=13\n";
@@ -556,9 +564,7 @@ void TestConfiguredInputScopes()
 {
 	using Vm = MigotoCommandVmUtils;
 	using Keys = Bunny::MigotoKeyBindingUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"scope-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create exclusive scope directory");
+	const auto dir = CreateAuditFixtureDirectory(L"scope-", "create exclusive scope directory");
 	std::filesystem::create_directory(dir / "Mods");
 	std::filesystem::create_directory(dir / "More");
 	for (const auto &file : migoto::tests::scopeFiles)
@@ -956,9 +962,7 @@ void TestHuntingModes()
 {
 	using Vm = MigotoCommandVmUtils;
 	using Action = DX12UiActionBits;
-	const auto directory = std::filesystem::current_path() /
-		(L"hunting-modes-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(directory), "create Hunting mode fixture");
+	const auto directory = CreateAuditFixtureDirectory(L"hunting-modes-", "create Hunting mode fixture");
 	const auto root = directory / L"main.ini";
 	auto configure = [&](const char *mode) {
 		std::ofstream(root) << "[Hunting]\nhunting=" << mode << "\ntoggle_hunting=F16\n"
@@ -1005,9 +1009,7 @@ void TestHuntingModes()
 
 void TestHuntingKeyDispatch(ID3D12PipelineState *pipeline, UINT64 csHash)
 {
-	const auto dir = std::filesystem::current_path() /
-		(L"hunting-keys-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create isolated Hunting config");
+	const auto dir = CreateAuditFixtureDirectory(L"hunting-keys-", "create isolated Hunting config");
 	const auto root = dir / L"main.ini";
 	std::ofstream(root) << "[Hunting]\ntoggle_hunting=F2\nnext_computeshader=alt F3\ndone_hunting=F4\n"
 		"analyse_frame=F5\nrepeat_rate=0\n";
@@ -1042,9 +1044,7 @@ void TestHuntingKeyDispatch(ID3D12PipelineState *pipeline, UINT64 csHash)
 void TestWipeUserConfig()
 {
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"settings-wipe-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create isolated wipe fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"settings-wipe-", "create isolated wipe fixture");
 	const auto root = dir / L"main.ini";
 	const auto first = dir / L"first.ini";
 	const auto second = dir / L"second.ini";
@@ -1124,9 +1124,7 @@ void TestWipeUserConfig()
 
 void TestUnknownSettingsCleanup()
 {
-	const auto dir = std::filesystem::current_path() /
-		(L"settings-cleanup-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create cleanup fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"settings-cleanup-", "create cleanup fixture");
 	const auto root = dir / L"main.ini";
 	const auto first = dir / L"first.ini";
 	const auto second = dir / L"second.ini";
@@ -1252,9 +1250,7 @@ bool LogicalReadRaisesInvalid(MigotoCommandVmUtils::State &vm, const std::wstrin
 void TestLogicalExpressions()
 {
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"logical-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create logical fixture directory");
+	const auto dir = CreateAuditFixtureDirectory(L"logical-", "create logical fixture directory");
 	const auto root = dir / L"main.ini";
 	auto load = [&](const char *rendering, const char *logging = "") {
 		std::ofstream(root) << "[Rendering]\n" << rendering << "[Logging]\n" << logging
@@ -2068,7 +2064,7 @@ void TestTexture(ID3D12Device *device, bool partial, bool enhanced = false,
 		D3D12_FEATURE_DATA_D3D12_OPTIONS12 options = {};
 		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options, sizeof(options))) ||
 			!options.EnhancedBarriersSupported) {
-			puts("Enhanced-barrier execution unavailable on this WARP adapter");
+			RecordSkip("enhanced-barrier texture readback", "adapter does not support enhanced barriers");
 			return;
 		}
 		ComPtr<ID3D12Device10> device10;
@@ -2523,9 +2519,7 @@ void TestControllerFrameDispatch(IDXGISwapChain1 *chain)
 {
 	using Source = RecordedControllers;
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"xinput-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create XInput fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"xinput-", "create XInput fixture");
 	const auto root = dir / L"main.ini";
 	std::ofstream(root) << "[Constants]\nglobal $held=3\nglobal $count=0\n[Hunting]\ntoggle_hunting=XB2_START\n"
 		"[KeyHold]\ntype=hold\nkey=XB2_A\n$held=7\n[KeyEvent]\nkey=XB2_B\nrun=CommandListCount\n"
@@ -2602,8 +2596,7 @@ void TestForegroundFrameInput(IDXGISwapChain1 *chain)
 	using Vm = MigotoCommandVmUtils;
 	Window window;
 	Require(window.Valid(), "create native hidden foreground window");
-	const auto dir = std::filesystem::current_path() / (L"focus-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create foreground config directory");
+	const auto dir = CreateAuditFixtureDirectory(L"focus-", "create foreground config directory");
 	const auto root = dir / L"main.ini";
 	const auto include = dir / L"settings.ini";
 	Source::hardware = {};
@@ -2674,13 +2667,28 @@ void TestForegroundFrameInput(IDXGISwapChain1 *chain)
 	Check(chain->Present(0, 0));
 	Require(gKeyFrame.saves.size() == 1, "wrapped Present dispatches with foreground check disabled");
 	load("check_foreground_window=true\nadditional_foreground_window=Bunny Unused Audit Window\n", "");
-	DWORD foregroundOwner = 0;
-	GetWindowThreadProcessId(GetForegroundWindow(), &foregroundOwner);
-	Require(foregroundOwner != GetCurrentProcessId(), "hidden WARP test runs outside the foreground process");
+	// The filter's two answers are injected here, so this part of the case does not
+	// depend on the desktop. The wrapped Present1 below is the production path and
+	// still polls the real foreground window, so it is guarded on that premise and
+	// recorded as skipped when the desktop does not provide it.
+	Require(poll(Window::Own()).has_value(),
+		"own foreground process passes the native foreground filter");
+	Require(!poll(Window::Foreign()).has_value(),
+		"foreign foreground process with a mismatched title is filtered");
 	Source::reads = {};
 	DXGI_PRESENT_PARAMETERS args{};
-	Check(chain->Present1(0, 0, &args));
-	Require(!Source::reads[1] && gKeyFrame.saves.empty(), "wrapped Present1 respects the native foreground filter");
+	// The assertion below only holds while the production filter blocks input, which
+	// for this policy means the desktop foreground window is not ours. Ask the filter
+	// itself: a true answer means the desktop would let this process read keys, and
+	// then the wrapped Present1 below would legitimately accept them.
+	const bool desktopHonoursFilter =
+		migoto::ForegroundAllowsInput(true, L"Bunny Unused Audit Window", migoto::InputWindowSource{});
+	if (!desktopHonoursFilter) {
+		Check(chain->Present1(0, 0, &args));
+		Require(!Source::reads[1] && gKeyFrame.saves.empty(), "wrapped Present1 respects the native foreground filter");
+	} else {
+		RecordSkip("TestForegroundFrameInput(present1)", "ProcessOwnsForeground");
+	}
 	port.state.Gamepad.wButtons = 0;
 	std::ofstream(root) << "[Input]\ninput=off\ninput_disable_mode=all\ntoggle_input=XB2_START\n"
 		"[Constants]\nglobal $held=2\n[KeyHeld]\nkey=XB2_A\ntype=hold\n$held=8\n";
@@ -2731,9 +2739,7 @@ void TestKeyConditions()
 	Require(active && readRight, "Key guards read both operands outside a command list");
 	Require(!Vm::ReadStaticIniInteger(L"random(2) + frame_time") && GetExpressionRandomSampleCount() == samples,
 		"validating key conditions and rejecting a setting operand leaves random untouched");
-	const auto dir = std::filesystem::current_path() /
-		(L"key-conditions-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create key condition fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"key-conditions-", "create key condition fixture");
 	const auto root = dir / L"main.ini";
 	std::ofstream(root) << "[Constants]\n" << migoto::tests::KeyConditionIni() <<
 		"[KeyUnused]\ncondition=res_width\n[KeyInvalidSize]\nkey=F22\ncondition=res_width + draw_type\n";
@@ -2758,9 +2764,7 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 {
 	using Source = RecordedControllers;
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"cycle-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create cycle fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"cycle-", "create cycle fixture");
 	const auto root = dir / L"main.ini";
 	Source::hardware = {};
 	auto &port = Source::hardware.slots[1];
@@ -3050,6 +3054,30 @@ std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
 	UINT64 bytes = 0;
 	device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+	// The footprint follows the real surface, so the sample points must too: a
+	// fixed row leaves the buffer as soon as a fixture is shorter than 33 rows,
+	// and a column past the width would read the row padding instead of a pixel.
+	const UINT rowIndex = desc.Height / 2;
+	const UINT pitchPixels = static_cast<UINT>(footprint.Footprint.RowPitch / sizeof(UINT));
+	const UINT rowPixels = (std::min)(pitchPixels, static_cast<UINT>(desc.Width));
+	const UINT rightColumn = rowPixels ? (std::min)(55u, rowPixels - 1) : 0u;
+	Require(desc.Height >= 2 && rowPixels >= 33,
+		"fixture size does not support the sample points (height/width)");
+	// The sample point is derived from the surface, so say where it landed once per
+	// distinct geometry: a run that silently keeps the old row shows up as a
+	// missing line, and a resized fixture shows up as a second one.
+	static UINT reportedWidth = 0;
+	static UINT reportedHeight = 0;
+	static UINT reportedPitch = 0;
+	if (reportedWidth != desc.Width || reportedHeight != desc.Height || reportedPitch != footprint.Footprint.RowPitch) {
+		reportedWidth = static_cast<UINT>(desc.Width);
+		reportedHeight = desc.Height;
+		reportedPitch = footprint.Footprint.RowPitch;
+		std::printf("ReadPresentPixels samples row %u col 8,%u of %llux%u (RowPitch %u)\n",
+			rowIndex, rightColumn, static_cast<unsigned long long>(desc.Width), desc.Height,
+			footprint.Footprint.RowPitch);
+		fflush(stdout);
+	}
 	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, bytes);
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	D3D12_RESOURCE_BARRIER barrier{};
@@ -3066,8 +3094,8 @@ std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *
 	Drain(device, queue);
 	void *data = nullptr;
 	Check(readback->Map(0, nullptr, &data));
-	const auto row = reinterpret_cast<const UINT *>(static_cast<const BYTE *>(data) + footprint.Offset + 32 * footprint.Footprint.RowPitch);
-	std::array<UINT, 2> pixels{row[8], row[55]};
+	const auto row = reinterpret_cast<const UINT *>(static_cast<const BYTE *>(data) + footprint.Offset + UINT64(rowIndex) * footprint.Footprint.RowPitch);
+	std::array<UINT, 2> pixels{row[8], row[rightColumn]};
 	D3D12_RANGE written{};
 	readback->Unmap(0, &written);
 	return pixels;
@@ -3075,6 +3103,36 @@ std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *
 
 // Supply a known IA layout to observe the bytes and slot clears produced by the
 // same binding routine used at Present. Standalone procedural shaders need no layout.
+void TestPresentPixelGeometry(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain)
+{
+	Drain(device, queue);
+	Check(chain->ResizeBuffers(2, 48, 12, DXGI_FORMAT_R8G8B8A8_UNORM, 0));
+	ComPtr<ID3D12Resource> wrapped;
+	ComPtr<ID3D12Resource> buffer;
+	Check(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&wrapped)));
+	Check(DX12Wrapper::Unwrap(wrapped.Get())->QueryInterface(IID_PPV_ARGS(&buffer)));
+	D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+	ComPtr<ID3D12DescriptorHeap> heap;
+	Check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)));
+	const auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateRenderTargetView(buffer.Get(), nullptr, rtv);
+	List paint(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Transition = {buffer.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET};
+	paint.list->ResourceBarrier(1, &barrier);
+	const D3D12_RECT left{0, 0, 24, 12}, right{24, 0, 48, 12};
+	const float red[]{1, 0, 0, 1}, blue[]{0, 0, 1, 1};
+	paint.list->ClearRenderTargetView(rtv, red, 1, &left);
+	paint.list->ClearRenderTargetView(rtv, blue, 1, &right);
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	paint.list->ResourceBarrier(1, &barrier);
+	Check(paint.list->Close());
+	paint.Submit(queue);
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xff0000ff, 0xffff0000},
+		"both samples are inside the short, narrow swap chain");
+}
+
 void TestVertexSlotData(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain)
 {
 	constexpr char vsText[] = "struct V{float4 p:SV_Position;float4 c:COLOR;};"
@@ -3441,9 +3499,7 @@ void TestDeferredGraphicsPresetSignals(ID3D12Device *device, ID3D12CommandQueue 
 {
 	using Vm = MigotoCommandVmUtils;
 	Vm::State vm;
-	const auto dir = std::filesystem::current_path() /
-		(L"graphics-presets-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create graphics preset fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"graphics-presets-", "create graphics preset fixture");
 	const auto root = dir / L"main.ini";
 	const auto load = [&](const std::string &ini) { LoadPresentFixture(root, ini); };
 	std::ofstream(dir / L"preset-vs.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position{"
@@ -3833,9 +3889,7 @@ void TestNamedResourceFrameLimits(ID3D12Device *device, ID3D12CommandQueue *queu
 void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary)
 {
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"present-phases-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create Present fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"present-phases-", "create Present fixture");
 	const auto root = dir / L"main.ini";
 	const auto load = [&](const std::string &ini) { LoadPresentFixture(root, ini); };
 	Vm::State vm;
@@ -4023,8 +4077,31 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 
 #include "game_graphics_shaders.inc"
 
+class RenderedRecordingRestore
+{
+public:
+	RenderedRecordingRestore() = default;
+	RenderedRecordingRestore(const RenderedRecordingRestore &) = delete;
+	RenderedRecordingRestore &operator=(const RenderedRecordingRestore &) = delete;
+	~RenderedRecordingRestore() { Restore(); }
+
+	void Restore()
+	{
+		if (!restored) {
+			DX12RuntimeState::RestoreRenderedRecording(saved);
+			restored = true;
+		}
+	}
+
+private:
+	DX12RuntimeState::RenderedRecordingSnapshot saved = DX12RuntimeState::SnapshotRenderedRecording();
+	bool restored = false;
+};
+
 static void TestRenderedRecordingClock(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain)
 {
+	const bool previousClock = DX12RuntimeState::UsesRenderedRecordingClock();
+	RenderedRecordingRestore restore;
 	ComPtr<ID3D12Device> wrapped = device;
 	void *result = wrapped.Detach();
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &result), "wrap render clock device");
@@ -4069,9 +4146,11 @@ static void TestRenderedRecordingClock(ID3D12Device *device, ID3D12CommandQueue 
 	Check(parent.list->Reset(parent.allocator.Get(), nullptr));
 	submitAndPresent();
 	Require(DX12RuntimeState::GetRenderedFrameCount() == before + 2, "Reset removes graphics work from the prior recording");
+	restore.Restore();
+	Require(DX12RuntimeState::UsesRenderedRecordingClock() == previousClock, "rendered recording clock restored");
 }
 
-enum class SwapChainAudit { Full, PresentPresets, GameShaders };
+enum class SwapChainAudit { Full, PresentPresets, GameShaders, ReadbackGeometry };
 
 void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device, SwapChainAudit audit = SwapChainAudit::Full)
 {
@@ -4104,6 +4183,8 @@ void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device, SwapChainAudit 
 		try {
 			if (audit == SwapChainAudit::GameShaders)
 				TestGameGraphicsShaders(device, first.Get(), wrapped.Get(), current.Get());
+			else if (audit == SwapChainAudit::ReadbackGeometry)
+				TestPresentPixelGeometry(device, first.Get(), current.Get());
 			else
 				TestDeferredGraphicsPresetSignals(device, first.Get(), current.Get());
 		} catch (...) {
@@ -4621,6 +4702,8 @@ void ExpectPipelineRejection(ID3D12Device *device, D3D12_MESSAGE_ID id, Apply ap
 {
 	ComPtr<ID3D12InfoQueue> queue;
 	if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue)))) {
+		const auto message = "debug layer unavailable for message " + std::to_string(static_cast<unsigned>(id));
+		RecordSkip("ExpectPipelineRejection", message.c_str());
 		apply();
 		return;
 	}
@@ -6507,7 +6590,7 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 	Require(EnsureLoadedResourceForCommandList(device, L"ResourceClothDecision"),
 		"allocate the zero-initialized array through the command-list entry point");
 	const auto verify = [device](const wchar_t *name, UINT64 size, DXGI_FORMAT format) {
-		auto *resource = EnsureLoadedResourceForPreSkin(device, name);
+		auto resource = EnsureLoadedResourceForPreSkin(device, name);
 		Require(resource && resource->byteWidth == size && resource->format == format,
 			"allocate the declared array size and format");
 		const D3D12_RANGE read{0, static_cast<SIZE_T>(size)};
@@ -6540,7 +6623,7 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 		DX12BufferProperties properties{};
 		Require(EnsureLoadedResourceForCommandList(device, name, &properties) &&
 			properties.stride == stride && properties.byteWidth == expected.size(), "publish the declared buffer layout");
-		auto *resource = EnsureLoadedResourceForPreSkin(device, name);
+		auto resource = EnsureLoadedResourceForPreSkin(device, name);
 		Require(resource && resource->resource->GetDesc().Width == expected.size(), "physical buffer matches the layout");
 		const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, expected.size());
 		List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -6672,14 +6755,14 @@ void TestNamedComputeBufferViews(ID3D12Device *device)
 	recording.list->Dispatch(1, 1, 1);
 	// A new descriptor may reinterpret the working allocation. The already
 	// recorded dispatch and its future readers must reference the same buffer.
-	auto *working = EnsureLoadedResourceForPreSkin(device, L"ResourceTypedOutput");
-	Require(working && EnsureResourceUavLocked(device, recording.list.Get(), working, 16, 0, true) &&
+	auto working = EnsureLoadedResourceForPreSkin(device, L"ResourceTypedOutput");
+	Require(working && EnsureResourceUavLocked(device, recording.list.Get(), working.Get(), 16, 0, true) &&
 		working->uavResource == typed.resource && working->uavFormat == DXGI_FORMAT_UNKNOWN,
 		"reuse the written allocation for an equal-width structured view");
 	const auto rebound = resolve(L"ResourceTypedOutput", Kind::UnorderedAccessView, 0);
 	Require(rebound.resource == typed.resource && rebound.viewFormat == typed.viewFormat &&
 		rebound.cpuHandle != typed.cpuHandle, "restore the typed view with a fresh descriptor");
-	Require(!EnsureResourceUavLocked(device, recording.list.Get(), working, 0, 0, true, nullptr,
+	Require(!EnsureResourceUavLocked(device, recording.list.Get(), working.Get(), 0, 0, true, nullptr,
 		DXGI_FORMAT_BC1_UNORM) && working->uavCpu.ptr == rebound.cpuHandle,
 		"incompatible formats preserve the previous working view");
 	using Values = std::array<float, 8>;
@@ -6948,7 +7031,7 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	};
 	const auto dispatch = [&](List &commands) {
 		Require(run(commands, L"CustomShaderCaptured"), "dispatch from two overlapping named texture views");
-		const auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourcePixels");
+		const auto output = EnsureLoadedResourceForPreSkin(device, L"ResourcePixels");
 		Require(output && output->uavResource, "find the named captured-texture output");
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Transition = {output->uavResource, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -7306,7 +7389,7 @@ void TestRecordedFileTexture(ID3D12Device *device, ID3D12Device *wrapped, const 
 		DX12ModIaReplacement result;
 		std::vector<DX12PendingResourceViewRequest> pending;
 		Require(RunNamedCommandList(device, list, L"CustomShaderReadFile", &result, &pending), "bind the Mod DDS without a game SRV");
-		const auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourceFileOut");
+		const auto output = EnsureLoadedResourceForPreSkin(device, L"ResourceFileOut");
 		Require(output && output->uavResource, "read the named texture result");
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Transition = {output->uavResource, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -7443,9 +7526,9 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 		std::vector<DX12PendingResourceViewRequest> pending;
 		return RunNamedCommandList(device, list, L"CustomShaderSrvArray", &result, &pending);
 	};
-	auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourceSrvOut");
+	auto output = EnsureLoadedResourceForPreSkin(device, L"ResourceSrvOut");
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
-	Require(output && EnsureResourceUavLocked(device, native, output, 16, 0, true, nullptr, DXGI_FORMAT_UNKNOWN), "create the mod output UAV");
+	Require(output && EnsureResourceUavLocked(device, native, output.Get(), 16, 0, true, nullptr, DXGI_FORMAT_UNKNOWN), "create the mod output UAV");
 	ComPtr<ID3D12Resource> modOutput = output->uavResource;
 	list->SetComputeRootShaderResourceView(3, upload->GetGPUVirtualAddress());
 	list->SetComputeRootShaderResourceView(4, upload->GetGPUVirtualAddress() + 32);
@@ -7830,6 +7913,36 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	std::filesystem::remove(path);
 }
 
+template<class Fixture>
+void WithComputeTestFixture(ID3D12Device *device, Fixture fixture)
+{
+	const auto directory = CreateAuditFixtureDirectory(L"compute-fixture-", "create isolated compute fixture");
+	const auto cleanup = std::unique_ptr<const std::filesystem::path, void (*)(const std::filesystem::path *)>(
+		&directory, [](const std::filesystem::path *path) {
+			std::error_code error;
+			std::filesystem::remove_all(*path, error);
+		});
+	const auto path = directory / L"fixture.ini";
+	ComPtr<ID3D12Device> wrapped = device;
+	void *object = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &object), "wrap the compute fixture device");
+	wrapped.Attach(static_cast<ID3D12Device*>(object));
+	constexpr char code[] = "[numthreads(1,1,1)] void main() {}";
+	ComPtr<ID3DBlob> compiled, serialized;
+	Check(D3DCompile(code, sizeof(code) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &compiled, nullptr));
+	const D3D12_ROOT_SIGNATURE_DESC empty{};
+	Check(D3D12SerializeRootSignature(&empty, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(wrapped->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&root)));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+	pipelineDesc.pRootSignature = DX12WrapperRuntimeUtils::UnwrapRootSignature(root.Get());
+	pipelineDesc.CS = {compiled->GetBufferPointer(), compiled->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(wrapped->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&pipeline)));
+	fixture(device, wrapped.Get(), path, pipelineDesc.pRootSignature, pipeline.Get(),
+		DX12ModHashShaderBytecode(pipelineDesc.CS.pShaderBytecode, pipelineDesc.CS.BytecodeLength));
+}
+
 void TestCustomComputeCommands(ID3D12Device *device)
 {
 	const auto compile = [](std::string_view source, const char *profile = "cs_5_0") {
@@ -8031,10 +8144,10 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		!partial->computeRootConstants[1].valueValid[0] && !partial->computeRootConstants[1].valueValid[1] &&
 		!partial->computeRootConstants[1].valueValid[2] && partial->computeRootConstants[1].valueValid[3] &&
 		partial->computeRootConstants[1].values[3] == 17, "partial root constants after command-list reset");
-	auto *input = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeInput");
-	auto *nativeOutput = EnsureLoadedResourceForPreSkin(device, L"ResourceNativeOutput");
-	Require(input && EnsureResourceSrvLocked(device, input, 0, 0, input->format) &&
-		nativeOutput && EnsureResourceUavLocked(device, nativeList, nativeOutput, 0, 0, true, nullptr,
+	auto input = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeInput");
+	auto nativeOutput = EnsureLoadedResourceForPreSkin(device, L"ResourceNativeOutput");
+	Require(input && EnsureResourceSrvLocked(device, input.Get(), 0, 0, input->format) &&
+		nativeOutput && EnsureResourceUavLocked(device, nativeList, nativeOutput.Get(), 0, 0, true, nullptr,
 		nativeOutput->format), "build original compute descriptors");
 	// These two buffers belong to the simulated game and outlive its submitted commands.
 	const ComPtr<ID3D12Resource> gameInput = input->resource;
@@ -8157,7 +8270,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		"run ordered clears and a shader consuming a recording-scoped clear");
 	const auto clearReadback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 160);
 	const auto captureClear = [&](const wchar_t *name, UINT sourceOffset, UINT destOffset) {
-		const auto *buffer = EnsureLoadedResourceForPreSkin(device, name);
+		const auto buffer = EnsureLoadedResourceForPreSkin(device, name);
 		Require(buffer && buffer->uavResource, "named clear produced a writable buffer");
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Transition = {buffer->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -8224,7 +8337,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	DX12ModIaReplacement arrayResult;
 	Require(RunNamedCommandList(device, nativeList, L"CustomShaderConstantArray", &arrayResult, &pending),
 		"dispatch a compiled shader with two adjacent constant buffers from a draw command list");
-	auto *cbResult = EnsureLoadedResourceForPreSkin(device, L"ResourceCBResult");
+	auto cbResult = EnsureLoadedResourceForPreSkin(device, L"ResourceCBResult");
 	Require(cbResult && cbResult->uavResource, "constant array shader published its output");
 	// Record once with two null CBVs, reload, then submit this exact list with different native views.
 	List repeat(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -8317,7 +8430,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	std::filesystem::remove(textureRead);
 	Check(other.list->Close());
 	recording.list->Dispatch(1, 1, 1);
-	auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeOutput");
+	auto output = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeOutput");
 	Require(output && output->uavResource, "second shader created its output");
 
 	using Values = std::array<float, 24>;
@@ -8557,8 +8670,12 @@ void TestCustomComputeCommands(ID3D12Device *device)
 
 void TestNativeComputeTables(ID3D12Device *device, bool renderedClock = false)
 {
-	const auto directory = std::filesystem::current_path() / (L"native-compute-tables-" + std::to_wstring(GetCurrentProcessId()));
-	std::filesystem::create_directories(directory);
+	const auto directory = CreateAuditFixtureDirectory(L"native-compute-tables-", "create native compute tables fixture");
+	const auto cleanup = std::unique_ptr<const std::filesystem::path, void (*)(const std::filesystem::path *)>(
+		&directory, [](const std::filesystem::path *path) {
+			std::error_code error;
+			std::filesystem::remove_all(*path, error);
+		});
 	const auto ini = directory / L"test.ini";
 	{
 		std::ofstream shader(directory / L"sum.hlsl");
@@ -9101,15 +9218,15 @@ void TestRecordedClothFixture(ID3D12Device *device, const std::filesystem::path 
 	Require(executor.Changed(),
 		"record the source cloth shaders through the mod command-list runtime");
 
-	const auto *state = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureState");
-	const auto *mesh = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureVertices");
+	const auto state = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureState");
+	const auto mesh = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureVertices");
 	Require(state && state->uavResource && mesh && mesh->uavResource, "cloth runtime produced state and vertex buffers");
 	const auto stateBytes = UINT64{96 * sizeof(float)};
 	const auto meshBytes = mesh->uavByteWidth;
-	const auto *palette = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureSelect2");
+	const auto palette = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureSelect2");
 	const auto paletteBytes = palette && palette->uavResource ? palette->uavByteWidth : 0;
-	const auto *skin = testsBodySkin && !scopedSkin ?
-		EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureBodySkinOutput") : nullptr;
+	const auto skin = testsBodySkin && !scopedSkin ?
+		EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureBodySkinOutput") : DX12LoadedResourceRead{};
 	auto *skinResource = skin ? skin->uavResource : nullptr;
 	UINT64 skinBytes = skin && skinResource ? skin->uavByteWidth : 0;
 	if (scopedSkin) {
@@ -10093,7 +10210,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	Require(value(L"$write_attempts") == 1,
 		"ordinary Dispatch and draw-origin compute share the same shader allowance");
 	captureOutput(10 * sizeof(UINT));
-	const auto *result = EnsureLoadedResourceForPreSkin(device, L"ResourceResult");
+	const auto result = EnsureLoadedResourceForPreSkin(device, L"ResourceResult");
 	Require(result && result->uavResource, "custom dispatch allocated its configured UAV");
 	D3D12_RESOURCE_BARRIER toCopy{};
 	toCopy.Transition = {result->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -10122,7 +10239,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	recordedDraws.clear();
 	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
 	captureOutput(17 * sizeof(UINT));
-	const auto *target = EnsureLoadedResourceForPreSkin(device, L"ResourceTarget");
+	const auto target = EnsureLoadedResourceForPreSkin(device, L"ResourceTarget");
 	Require(target && target->uavResource && recordedDraws.size() == 2, "host and replay used the assigned slots");
 	std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
 	toCopy.Transition.pResource = target->uavResource;
@@ -10624,6 +10741,11 @@ void TestPhysicalDescriptorShadowAllocation(ID3D12Device *device)
 	DX12DescriptorHeapShadowUtils::ResolvedHeapSlot released;
 	Require(!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(base.ptr, type, &released),
 		"releasing the application heap removes its shadow");
+	std::weak_ptr<DescriptorHeapRecord> retired = source.heap;
+	Require(source.heap->readable->GetFootprint().slots == slots,
+		"an in-flight reader keeps the retired mirror alive");
+	source.heap.reset();
+	Require(retired.expired(), "the last reader releases the retired mirror without another heap event");
 
 	const D3D12_DESCRIPTOR_HEAP_DESC smallVisibleDesc{type, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 	Check(wrapped->CreateDescriptorHeap(&smallVisibleDesc, IID_PPV_ARGS(&visible)));
@@ -10814,7 +10936,33 @@ void TestDescriptorCopyStress(ID3D12Device *device, UINT resourcesPerScene)
 	DX12HuntApplyConfiguration(previousMode);
 }
 
-void TestDescriptors(ID3D12Device *device, bool benchmark)
+static void ProfileHardwareDescriptorCopies(ID3D12Device *device, D3D12_DESCRIPTOR_HEAP_TYPE type,
+	const D3D12_CPU_DESCRIPTOR_HANDLE (&dst)[8], const D3D12_CPU_DESCRIPTOR_HANDLE (&src)[8],
+	const D3D12_CPU_DESCRIPTOR_HANDLE (&reversed)[8])
+{
+	ComPtr<ID3D12Device> wrapped = device;
+	void *raw = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &raw), "wrap the profile device");
+	wrapped.Attach(static_cast<ID3D12Device *>(raw));
+	for (bool changing : {false, true}) {
+		for (int pass = 0; pass < 6; ++pass) {
+			for (int run = 0; run < 2; ++run) {
+				const bool native = (pass + run) % 2 == 0;
+				auto *target = native ? device : wrapped.Get();
+				constexpr int calls = 50000;
+				const auto start = std::chrono::steady_clock::now();
+				for (int i = 0; i < calls; ++i)
+					target->CopyDescriptors(8, dst, nullptr, 8,
+						changing && i % 2 == 0 ? reversed : src, nullptr, type);
+				const auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start);
+				printf("hardware descriptor %s %s ns/call %.1f\n", native ? "native" : "wrapper",
+					changing ? "changed" : "unchanged", ns.count() / calls);
+			}
+		}
+	}
+}
+
+void TestDescriptors(ID3D12Device *device, bool benchmark, bool hardwareProfile)
 {
 	constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 	D3D12_DESCRIPTOR_HEAP_DESC desc = {};
@@ -10844,18 +10992,22 @@ void TestDescriptors(ID3D12Device *device, bool benchmark)
 	}
 	D3D12_CPU_DESCRIPTOR_HANDLE reversed[8];
 	std::reverse_copy(src, src + 8, reversed);
-	for (bool changing : {false, true}) {
-		const int calls = benchmark ? 50000 : 2;
-		for (int pass = 0; pass < (benchmark ? 5 : 1); ++pass) {
-			const auto begin = std::chrono::steady_clock::now();
-			for (int i = 0; i < calls; ++i) {
-				const auto *sources = changing && !(i % 2) ? reversed : src;
-				DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
-					device, 8, dst, nullptr, 8, sources, nullptr, type);
-			}
-			if (benchmark) {
-				auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - begin);
-				printf("descriptor %s ns/call %.1f\n", changing ? "changed" : "unchanged", ns.count() / calls);
+	if (hardwareProfile) {
+		ProfileHardwareDescriptorCopies(device, type, dst, src, reversed);
+	} else {
+		for (bool changing : {false, true}) {
+			const int calls = benchmark ? 50000 : 2;
+			for (int pass = 0; pass < (benchmark ? 5 : 1); ++pass) {
+				const auto begin = std::chrono::steady_clock::now();
+				for (int i = 0; i < calls; ++i) {
+					const auto *sources = changing && !(i % 2) ? reversed : src;
+					DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
+						device, 8, dst, nullptr, 8, sources, nullptr, type);
+				}
+				if (benchmark) {
+					auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - begin);
+					printf("descriptor %s ns/call %.1f\n", changing ? "changed" : "unchanged", ns.count() / calls);
+				}
 			}
 		}
 	}
@@ -10897,7 +11049,7 @@ void TestDescriptors(ID3D12Device *device, bool benchmark)
 		AcquireSRWLockShared(&gDescriptorLock);
 		const auto heap = gDescriptorHeapByPtr.find(dest.Get());
 		const bool keptSparse = heap != gDescriptorHeapByPtr.end() &&
-			!gDescriptorHeaps[heap->second].IsMaterialized();
+			!gDescriptorHeaps[heap->second]->IsMaterialized();
 		ReleaseSRWLockShared(&gDescriptorLock);
 
 		DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
@@ -10934,6 +11086,8 @@ void TestDescriptors(ID3D12Device *device, bool benchmark)
 
 static int FinishGpuAudit(ID3D12Device *device, bool debug)
 {
+	if (!gSkippedAuditCases.empty())
+		fprintf(stderr, "DX12 audit skipped %zu case(s)\n", gSkippedAuditCases.size());
 	if (debug) {
 		ComPtr<ID3D12InfoQueue> info;
 		Check(device->QueryInterface(IID_PPV_ARGS(&info)));
@@ -11086,6 +11240,58 @@ static void TestRecordingConditions()
 int main(int argc, char **argv)
 {
 	try {
+		if (argc == 2 && !strcmp(argv[1], "--json-fields")) {
+			char value[10];
+			Require(DX12JsonUtils::EscapeString(value, 4, "a") && !strcmp(value, "\"a\""), "exact-fit ASCII field");
+			const char text[] = "a\xf0\x9f\x90\x87";
+			Require(DX12JsonUtils::EscapeString(value, 8, text) && !strcmp(value, "\"a\xf0\x9f\x90\x87\""),
+				"the full UTF-8 scalar fits");
+			Require(!DX12JsonUtils::EscapeString(value, 7, text) && !strcmp(value, "\"a\""),
+				"a truncated field ends on a UTF-8 boundary");
+			Require(DX12JsonUtils::EscapeWString(value, 7, L"\U0001f407") && !strcmp(value, "\"\xf0\x9f\x90\x87\""),
+				"a UTF-16 surrogate pair fits exactly");
+			Require(DX12JsonUtils::EscapeString(value, 9, "\x01") && !strcmp(value, "\"\\u0001\""),
+				"a control escape fits exactly");
+			Require(!DX12JsonUtils::EscapeString(value, 2, "") && !value[0], "insufficient space for two quotes");
+			const std::wstring path(2200, L'x');
+			char fields[3000] = "{}";
+			Require(!DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "path", path.c_str()) &&
+				!strcmp(fields, "{}"), "an oversized source field leaves the record intact");
+			puts("PASS bounded diagnostic JSON fields");
+			return 0;
+		}
+
+		if (argc == 2 && !strcmp(argv[1], "--present-foreground-only")) {
+			using Window = migoto::tests::InputTestWindow;
+			Window window;
+			Require(window.Valid(), "create the hidden foreground audit window");
+			constexpr const wchar_t *title = L"Bunny Unused Audit Window";
+			Require(migoto::ForegroundAllowsInput(true, title, Window::Own()),
+				"own foreground process passes the filter");
+			Require(!migoto::ForegroundAllowsInput(true, title, Window::Foreign()),
+				"foreign foreground process with a mismatched title is filtered");
+			puts("PASS DX12 injected foreground policy");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--rendered-clock-only")) {
+			const auto original = DX12RuntimeState::SnapshotRenderedRecording();
+			{
+				RenderedRecordingRestore restore;
+				const DX12RuntimeState::RenderedRecordingSnapshot seeded{
+					!original.clock, original.submission + 3, original.frameCount + 4, original.lastPresented + 2};
+				DX12RuntimeState::RestoreRenderedRecording(seeded);
+				const auto active = DX12RuntimeState::SnapshotRenderedRecording();
+				Require(active.clock == seeded.clock && active.submission == seeded.submission &&
+					active.frameCount == seeded.frameCount && active.lastPresented == seeded.lastPresented,
+					"seed each component of the process-wide rendered recording clock");
+			}
+			const auto restored = DX12RuntimeState::SnapshotRenderedRecording();
+			Require(restored.clock == original.clock && restored.submission == original.submission &&
+				restored.frameCount == original.frameCount && restored.lastPresented == original.lastPresented,
+				"the scope restores every component of the process-wide rendered recording clock");
+			puts("PASS DX12 rendered recording clock restoration");
+			return 0;
+		}
 		if (argc == 2 && !strcmp(argv[1], "--recording-conditions")) {
 			TestRecordingConditions();
 			return 0;
@@ -11156,7 +11362,8 @@ int main(int argc, char **argv)
 		const bool huntingBenchmark = argc == 2 && !strcmp(argv[1], "--descriptors-hunting");
 		const bool descriptorStress = argc == 3 && !strcmp(argv[1], "--descriptor-stress");
 		const bool barrierProfile = argc == 2 && !strcmp(argv[1], "--barrier-recording-profile");
-		const bool benchmark = descriptorStress || huntingBenchmark || barrierProfile || (argc == 2 && !strcmp(argv[1], "--descriptors"));
+		const bool hardwareDescriptors = argc == 2 && !strcmp(argv[1], "--descriptors-hardware");
+		const bool benchmark = hardwareDescriptors || descriptorStress || huntingBenchmark || barrierProfile || (argc == 2 && !strcmp(argv[1], "--descriptors"));
 		ComPtr<ID3D12Debug> debug;
 		if (!benchmark && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
 			debug->EnableDebugLayer();
@@ -11176,7 +11383,7 @@ int main(int argc, char **argv)
 					break;
 			}
 			printf("Texture copy adapter: %ls\n", desc.Description);
-		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || barrierProfile) {
+		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareDescriptors || barrierProfile) {
 			ComPtr<IDXGIFactory6> adapterFactory;
 			Check(factory.As(&adapterFactory));
 			Check(adapterFactory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)));
@@ -11215,6 +11422,10 @@ int main(int argc, char **argv)
 			TestGpuIndexGate(device.Get(), typedIb);
 			DX12DiagLog::Close();
 			puts(typedIb ? "PASS DX12 typed GPU indexed draw gate" : "PASS DX12 GPU indexed draw gate");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--present-pixel-geometry")) {
+			TestSwapChain(factory.Get(), device.Get(), SwapChainAudit::ReadbackGeometry);
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--present-command-lists")) {
@@ -11313,6 +11524,17 @@ int main(int argc, char **argv)
 			puts("PASS DX12 named compute buffer views");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--capture-directory-reuse")) {
+			WithComputeTestFixture(device.Get(), TestGpuCommandDumpLifetime);
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--texture-fifo-recording")) {
+			WithComputeTestFixture(device.Get(), [](ID3D12Device *native, ID3D12Device *wrapped,
+				const std::filesystem::path &path, ID3D12RootSignature *root, ID3D12PipelineState *pipeline, UINT64) {
+				TestTextureFifoPool(native, wrapped, path, root, pipeline, FifoAuditScope::Recording);
+			});
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--custom-compute-commands")) {
 			TestCustomComputeCommands(device.Get());
 			puts("PASS DX12 custom compute commands");
@@ -11374,6 +11596,10 @@ int main(int argc, char **argv)
 			puts("PASS DX12 WARP pre-skin dispatch audit");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--enhanced-texture-readback")) {
+			TestTexture(device.Get(), false, true);
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--texture-hash-demand")) {
 			TestTextureHashDemand(device.Get());
 			puts("PASS DX12 WARP demand-driven texture hash readback");
@@ -11390,9 +11616,13 @@ int main(int argc, char **argv)
 			TestHuntingActiveIaBuffers(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc != 1 && !benchmark && !(argc == 2 && !strcmp(argv[1], "--hunting-descriptors"))) {
+			fprintf(stderr, "Invalid DX12 audit arguments beginning with '%s'\n", argv[1]);
+			return 2;
+		}
 		if (huntingBenchmark)
 			DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED);
-		TestDescriptors(device.Get(), benchmark);
+		TestDescriptors(device.Get(), benchmark, hardwareDescriptors);
 		if (benchmark || (argc == 2 && !strcmp(argv[1], "--hunting-descriptors")))
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		TestConfiguredInputScopes();

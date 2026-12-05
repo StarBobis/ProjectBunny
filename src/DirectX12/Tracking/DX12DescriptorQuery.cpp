@@ -328,14 +328,20 @@ static void BuildResourceMetadataSnapshot(
 	std::vector<DescriptorRecord> heapDescriptors;
 	std::unordered_set<SIZE_T> heapDescriptorHandles;
 	size_t liveDescriptorCount = 0;
-	for (const DescriptorHeapRecord &heap : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		const DescriptorHeapRecord &heap = *entry;
 		liveDescriptorCount += static_cast<size_t>(
 			DX12DescriptorSlotArrayUtils::ReadLiveSlots(&heap));
 	}
 	liveDescriptors.reserve(liveDescriptorCount + gDescriptorByCpuHandle.size());
 	heapDescriptors.reserve(liveDescriptorCount);
 	heapDescriptorHandles.reserve(liveDescriptorCount);
-	for (DescriptorHeapRecord &heap : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		DescriptorHeapRecord &heap = *entry;
 		DescriptorHeapRecord::StateLocks *stateLocks = heap.stateLocks.get();
 		if (stateLocks)
 			stateLocks->LockAllExclusive();
@@ -556,7 +562,10 @@ static void BuildResourceMetadataSnapshot(
 	if (descriptorHeaps) {
 		descriptorHeaps->clear();
 		descriptorHeaps->reserve(gDescriptorHeaps.size());
-		for (const DescriptorHeapRecord &record : gDescriptorHeaps) {
+		for (const auto &entry : gDescriptorHeaps) {
+			if (!entry)
+				continue;
+			const DescriptorHeapRecord &record = *entry;
 			DX12DescriptorHeapSummary summary;
 			summary.heap = record.heap;
 			summary.type = static_cast<UINT>(record.desc.Type);
@@ -612,21 +621,13 @@ bool DX12FindDescriptorSummaryByCpuHandleLight(
 		return true;
 	}
 	AcquireSRWLockShared(&gDescriptorLock);
-	DescriptorSlotLocation location = {};
-	if (ResolveDescriptorSlotForCpuHandleLocked(cpuHandle, nullptr, &location, nullptr)) {
-		if (location.heapIndex < gDescriptorHeaps.size()) {
-			const DescriptorHeapRecord &heap = gDescriptorHeaps[location.heapIndex];
-			if (location.slot < heap.occupied.size() &&
-					location.slot < heap.slots.size() &&
-					heap.occupied[location.slot]) {
-				const auto &record = heap.slots[location.slot];
-				const bool readable = includeCbvs || record.kindId != DescriptorKind::CBV_ID;
-				if (readable)
-					FillDescriptorSummary(summary, record, false, false, false);
-				ReleaseSRWLockShared(&gDescriptorLock);
-				return readable;
-			}
-		}
+	if (DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlotLocked(
+			cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES, &shadowRecord)) {
+		const bool readable = includeCbvs || shadowRecord.kindId != DescriptorKind::CBV_ID;
+		if (readable)
+			FillDescriptorSummary(summary, shadowRecord, false, false, false);
+		ReleaseSRWLockShared(&gDescriptorLock);
+		return readable;
 	}
 
 	std::unordered_map<SIZE_T, DescriptorRecord>::iterator found =
@@ -675,22 +676,6 @@ static bool FillLightSummaryLocked(SIZE_T cpuHandle, DX12DescriptorSummary *summ
 			return false;
 		FillDescriptorSummary(summary, shadowRecord, false, false, false);
 		return true;
-	}
-
-	DescriptorSlotLocation location = {};
-	if (ResolveDescriptorSlotForCpuHandleLocked(cpuHandle, nullptr, &location, nullptr)) {
-		if (location.heapIndex < gDescriptorHeaps.size()) {
-			const DescriptorHeapRecord &heap = gDescriptorHeaps[location.heapIndex];
-			if (location.slot < heap.occupied.size() &&
-					location.slot < heap.slots.size() &&
-					heap.occupied[location.slot]) {
-				const auto &record = heap.slots[location.slot];
-				if (!includeCbvs && record.kindId == DescriptorKind::CBV_ID)
-					return false;
-				FillDescriptorSummary(summary, record, false, false, false);
-				return true;
-			}
-		}
 	}
 
 	std::unordered_map<SIZE_T, DescriptorRecord>::iterator found =
@@ -743,7 +728,7 @@ static bool TryFillByPtrLocked(
 		found->second >= gDescriptorHeaps.size()) {
 		return false;
 	}
-	const DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
+	const DescriptorHeapRecord &record = *gDescriptorHeaps[found->second];
 	if (record.heap != heap)
 		return false;
 	DX12DescriptorHeapStateUtils::FillSummary(record, summary);
@@ -757,7 +742,10 @@ static bool TryFillByGpuHandleLocked(
 {
 	if (!gpuHandle.ptr || !summary)
 		return false;
-	for (const DescriptorHeapRecord &record : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		const DescriptorHeapRecord &record = *entry;
 		if (record.desc.Type != type || record.gpuStart == 0 || record.increment == 0)
 			continue;
 		const UINT64 begin = record.gpuStart;
@@ -778,7 +766,10 @@ static bool TryFillByCpuHandleLocked(
 {
 	if (!cpuHandle.ptr || !summary)
 		return false;
-	for (const DescriptorHeapRecord &record : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		const DescriptorHeapRecord &record = *entry;
 		if (record.desc.Type != type || record.cpuStart == 0 || record.increment == 0)
 			continue;
 		const SIZE_T begin = record.cpuStart;
@@ -818,36 +809,6 @@ void DX12FindDescriptorSummariesByCpuHandle(
 			summaries, found, count);
 }
 
-void DX12FindDescriptorSummariesByCpuHandleNoWait(
-	const SIZE_T *cpuHandles, size_t count,
-	DX12DescriptorSummary *summaries, uint8_t *found,
-	uint8_t *pending,
-	bool completeResourceInfo)
-{
-	if (!cpuHandles || !summaries || !found || count == 0)
-		return;
-
-	memset(found, 0, count * sizeof(uint8_t));
-	if (pending)
-		memset(pending, 0, count * sizeof(uint8_t));
-
-	if (!DX12StageGates::CompleteLogicalViews())
-		return;
-	const bool includeCbvs = DX12StageGates::CompleteLogical();
-	AcquireSRWLockShared(&gDescriptorLock);
-	for (size_t i = 0; i < count; ++i) {
-		summaries[i] = DX12DescriptorSummary();
-		if (DX12DescriptorQueryBatchUtils::FillLightSummaryLocked(cpuHandles[i], &summaries[i], includeCbvs)) {
-			found[i] = 1;
-		}
-	}
-	ReleaseSRWLockShared(&gDescriptorLock);
-
-	if (completeResourceInfo)
-		DX12DescriptorQueryBatchUtils::CompleteResourceInfoForFoundSummaries(
-			summaries, found, count);
-}
-
 void DX12FindDescriptorSummariesByHeapSlot(
 	ID3D12DescriptorHeap *heap,
 	const UINT *slots,
@@ -869,7 +830,7 @@ void DX12FindDescriptorSummariesByHeapSlot(
 	if (heapIt != gDescriptorHeapByPtr.end() &&
 			heapIt->second < gDescriptorHeaps.size()) {
 		const size_t heapIndex = heapIt->second;
-		DescriptorHeapRecord &record = gDescriptorHeaps[heapIndex];
+		DescriptorHeapRecord &record = *gDescriptorHeaps[heapIndex];
 		if (record.heap == heap) {
 		for (size_t i = 0; i < count; ++i) {
 				summaries[i] = DX12DescriptorSummary();
@@ -877,35 +838,12 @@ void DX12FindDescriptorSummariesByHeapSlot(
 				if (slot >= record.desc.NumDescriptors)
 					continue;
 				DescriptorRecord recordCopy;
-				bool copied = false;
-				if (record.IsMaterialized()) {
-					// Lock-free seqlock read for materialized heaps.
-					for (UINT attempt = 0; attempt < 4; ++attempt) {
-						DescriptorHeapRecord::StateLocks::SlotIdentity before;
-						if (!record.stateLocks ||
-								!record.stateLocks->ObserveSlotIdentity(
-									slot, &before))
-							break;
-						copied = DX12DescriptorSlotArrayUtils::CopyCurrentRecord(
-							record, slot, &recordCopy);
-						DescriptorHeapRecord::StateLocks::SlotIdentity after;
-						if (record.stateLocks->ObserveSlotIdentity(
-								slot, &after) &&
-								before.version == after.version) {
-							break;
-						}
-						copied = false;
-					}
-				} else {
-					SRWLOCK *slotLock =
-						DX12DescriptorHeapShadowUtils::HeapLock(heapIndex, slot);
-					if (slotLock)
-						DX12_LOCK_ACQUIRE_SHARED(slotLock, "Lock.Desc.heapShared");
-					copied = DX12DescriptorSlotArrayUtils::CopyCurrentRecord(
-						record, slot, &recordCopy);
-					if (slotLock)
-						ReleaseSRWLockShared(slotLock);
-				}
+				SRWLOCK *slotLock = DX12DescriptorHeapShadowUtils::HeapLock(heapIndex, slot);
+				if (slotLock)
+					DX12_LOCK_ACQUIRE_SHARED(slotLock, "Lock.Desc.heapShared");
+				const bool copied = DX12DescriptorSlotArrayUtils::CopyCurrentRecord(record, slot, &recordCopy);
+				if (slotLock)
+					ReleaseSRWLockShared(slotLock);
 				if (!copied || (!includeCbvs && recordCopy.kindId == DescriptorKind::CBV_ID))
 					continue;
 				FillDescriptorSummary(
@@ -961,7 +899,8 @@ static bool FindDescriptorSummaryAtEpoch(
 	DescriptorSlotLocation location = {};
 	const bool found = ResolveDescriptorSlotForCpuHandleLocked(cpuHandle, nullptr, &location, nullptr) &&
 		location.heapIndex < gDescriptorHeaps.size() &&
-		FindDescriptorHistory(gDescriptorHeaps[location.heapIndex], location.slot, epoch, kind, summary);
+		gDescriptorHeaps[location.heapIndex] &&
+		FindDescriptorHistory(*gDescriptorHeaps[location.heapIndex], location.slot, epoch, kind, summary);
 	ReleaseSRWLockShared(&gDescriptorLock);
 	if (found)
 		CompleteDescriptorSummaryResourceInfo(summary, false);

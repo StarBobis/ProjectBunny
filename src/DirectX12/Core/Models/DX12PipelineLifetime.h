@@ -15,5 +15,6 @@ bool DX12TrackPipelineLifetimeLocked(ID3D12PipelineState *pipeline, UINT64 index
 void DX12CollectRetiredPipelines();
 void DX12DiscardUntrackedPipeline(ID3D12PipelineState *pipeline, UINT64 index);
 bool DX12ForgetPipelineShaderInfo(ID3D12PipelineState *pipeline, UINT64 index);
+void DX12ForgetPsoRootSignature(UINT64 psoIndex, ID3D12PipelineState *pipeline);
 UINT64 DX12GetPipelineIndex(ID3D12PipelineState *pipeline);
 void DX12ForgetDirectDrawVariants(ID3D12PipelineState *pipeline, UINT64 lastIndex);

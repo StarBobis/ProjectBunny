@@ -91,7 +91,6 @@ struct DX12ProfilingWindow
 	LONG64 presentCaptureCompleteUs = 0;
 	LONG64 presentHotPathUpdateUs = 0;
 	LONG64 presentOverlayTextUs = 0;
-	LONG64 presentOtherUs = 0;
 	LONG64 presentWallMinusKnownUs = 0;
 	LONG64 presentEnterCalls = 0;
 	LONG64 presentLeaveCalls = 0;
@@ -234,10 +233,6 @@ struct DX12ProfilingClassify
 	}
 
 	// A row that may contribute to OUR TOTAL.
-	static bool OurTotalEligible(const char *name)
-	{
-		return !ObservedOnly(name) && !WaitOnly(name);
-	}
 };
 
 // Every counter the report names, in the order the fields are defined. The
@@ -255,7 +250,6 @@ enum class DX12ProfilingField : int
 	// Pre-skin verdict layers.
 	PreSkinVerdictDispatchHits,
 	PreSkinVerdictEarlyHits,
-	PreSkinVerdictDescriptorHits,
 	PreSkinVerdictResidentHits,
 	PreSkinVerdictTemplateHits,
 	PreSkinVerdictTemplateFingerprintHits,
@@ -394,7 +388,6 @@ inline constexpr DX12ProfilingFieldDef kDX12ProfilingFields[] = {
 
 	{ "Rm.PreSkinVerdictDispatchHits", "VerdictDispatchHits", DX12ProfilingField::PreSkinVerdictDispatchHits, false },
 	{ "Rm.PreSkinVerdictEarlyHits", "VerdictEarlyHits", DX12ProfilingField::PreSkinVerdictEarlyHits, false },
-	{ "Rm.PreSkinVerdictDescriptorHits", "VerdictDescriptorHits", DX12ProfilingField::PreSkinVerdictDescriptorHits, false },
 	{ "Rm.PreSkinVerdictResidentHits", "VerdictResidentHits", DX12ProfilingField::PreSkinVerdictResidentHits, false },
 	{ "Rm.PreSkinVerdictTemplateHits", "VerdictTemplateHits", DX12ProfilingField::PreSkinVerdictTemplateHits, false },
 	{ "Rm.PreSkinVerdictTemplateFingerprintHits", "VerdictTemplateFpHits", DX12ProfilingField::PreSkinVerdictTemplateFingerprintHits, false },
@@ -442,8 +435,8 @@ inline constexpr DX12ProfilingFieldDef kDX12ProfilingFields[] = {
 	{ "Wait.event", "Wait.event", DX12ProfilingField::WaitEvent, false },
 	{ "Fence.op", "Fence.op", DX12ProfilingField::FenceOp, false },
 	{ "Queue.wrapper_total", "ExecuteCmdLists", DX12ProfilingField::QueueWrapperTotal, false },
-	{ "Queue.Wait", "Queue.Wait", DX12ProfilingField::QueueWait, false },
-	{ "Queue.Signal", "Queue.Signal", DX12ProfilingField::QueueSignal, false },
+	{ "Api.QueueWait", "Api.QueueWait", DX12ProfilingField::QueueWait, false },
+	{ "Api.QueueSignal", "Api.QueueSignal", DX12ProfilingField::QueueSignal, false },
 
 	{ "Rm.PreSkinStoreNoSnapshot", "StoreNoSnapshot", DX12ProfilingField::PreSkinStoreNoSnapshot, true },
 	{ "Rm.PreSkinStoreNotStable", "StoreNotStable", DX12ProfilingField::PreSkinStoreNotStable, true },
@@ -558,6 +551,12 @@ public:
 private:
 	using Layout = DX12ProfilingLayout;
 
+	struct RejectionReason
+	{
+		const char *label;
+		DX12ProfilingField id;
+	};
+
 	// --- the report buffer ---------------------------------------------------
 	struct Emitter
 	{
@@ -615,7 +614,6 @@ private:
 	// FormatUsRate - it is the frame-rate-independent form of a call count.
 	static void FormatRate(
 		char *out, size_t capacity, LONG64 count, double windowMs);
-	static void FormatMs2(char *out, size_t capacity, LONG64 us);
 	// "name=12.3%": a numerator's share of its denominator as one string, so
 	// no two rows can format the same ratio differently. A non-zero ratio below
 	// 1% keeps two decimals - a resolution failure at 0.02% must not print as
@@ -851,11 +849,6 @@ inline void DX12ProfilingText::FormatUsRate(
 		return;
 	}
 	_snprintf_s(out, capacity, _TRUNCATE, "%.3fs", perSecond / 1000000.0);
-}
-
-inline void DX12ProfilingText::FormatMs2(char *out, size_t capacity, LONG64 us)
-{
-	_snprintf_s(out, capacity, _TRUNCATE, "%.2f ms", static_cast<double>(us) / 1000.0);
 }
 
 inline void DX12ProfilingText::FormatShare(
@@ -1158,7 +1151,6 @@ inline void DX12ProfilingText::BuildRatioColumn(
 		const DX12ProfilingField ids[] = {
 			DX12ProfilingField::PreSkinVerdictDispatchHits,
 			DX12ProfilingField::PreSkinVerdictEarlyHits,
-			DX12ProfilingField::PreSkinVerdictDescriptorHits,
 			DX12ProfilingField::PreSkinVerdictResidentHits,
 			DX12ProfilingField::PreSkinVerdictTemplateHits,
 			DX12ProfilingField::PreSkinVerdictTemplateFingerprintHits,
@@ -1199,11 +1191,6 @@ inline void DX12ProfilingText::BuildRatioColumn(
 	// by how often it fired: the top row is the reason the zero-cost verdict
 	// path is not being taken, and every row below it is a consequence.
 	{
-		struct RejectionReason
-		{
-			const char *label;
-			DX12ProfilingField id;
-		};
 		const RejectionReason reasons[] = {
 			{ "ExecVerdictNoCsHash", DX12ProfilingField::ExecVerdictBlockedCsHashZero },
 			{ "ExecVerdictNoProbe", DX12ProfilingField::ExecVerdictBlockedProbeNotValid },
@@ -1512,8 +1499,8 @@ inline void DX12ProfilingText::BuildFrameColumn(
 				static_cast<double>(queue.maxUs) / 1000.0);
 			column.Line("%-19.19s %s", "ExecuteCmdLists", text);
 		}
-		waitLine("Queue.Wait", DX12ProfilingField::QueueWait, "ours");
-		waitLine("Queue.Signal", DX12ProfilingField::QueueSignal, "ours");
+		waitLine("Api.QueueWait", DX12ProfilingField::QueueWait, "ours");
+		waitLine("Api.QueueSignal", DX12ProfilingField::QueueSignal, "ours");
 
 		const DX12ProfilingFieldValue &hud = fields.Get(DX12ProfilingField::PresentOverlayText);
 		const DX12ProfilingFieldValue &flush = fields.Get(DX12ProfilingField::PresentProfilingFlush);
@@ -1829,14 +1816,13 @@ inline void DX12ProfilingText::FormatCounters(
 	// be the "one-shot per frame" list; per frame is what made it unreadable
 	// across sessions, because the frame budget is the engine's to change.
 	{
-		char total[16] = {}, original[16] = {}, overlay[16] = {}, hud[16] = {};
+		char total[16] = {}, original[16] = {}, hud[16] = {};
 		FormatUsRate(total, sizeof(total), window.presentWallUs, window.WindowMs());
 		FormatUsRate(original, sizeof(original), window.presentOriginalUs, window.WindowMs());
-		FormatUsRate(overlay, sizeof(overlay), window.presentOtherUs, window.WindowMs());
 		FormatUsRate(hud, sizeof(hud), window.presentOverlayTextUs, window.WindowMs());
 		left.Line("per second of wall");
 		left.Line("present %10s | original %10s", total, original);
-		left.Line("        overlay %10s | hud %10s", overlay, hud);
+		left.Line("                          hud %10s", hud);
 	}
 	{
 		char capture[16] = {}, uiAct[16] = {}, counters[16] = {}, postRun[16] = {};

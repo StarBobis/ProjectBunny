@@ -8,13 +8,6 @@
 class DX12ResourceDumpPolicy
 {
 public:
-	static bool IsTextureResourceDimension(D3D12_RESOURCE_DIMENSION dimension)
-	{
-		return dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
-			dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-			dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-	}
-
 	static bool ShouldDumpBinding(const DX12FrameResourceBinding &binding)
 	{
 		if (binding.bindSpace == "hunting_metadata" ||
@@ -165,6 +158,10 @@ public:
 
 	static char RegisterPrefix(UINT rangeType, const std::string &descriptorKind)
 	{
+		if (descriptorKind == DescriptorKind::RTV || descriptorKind == DescriptorKind::RENDER_TARGET_VIEW)
+			return 'r';
+		if (descriptorKind == DescriptorKind::DSV || descriptorKind == DescriptorKind::DEPTH_STENCIL_VIEW)
+			return 'd';
 		if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
 				rangeType == D3D12_ROOT_PARAMETER_TYPE_SRV)
 			return 't';

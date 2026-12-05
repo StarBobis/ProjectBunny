@@ -76,24 +76,6 @@ void DX12BindingFrameExport::BuildShaderHashNamePart(
 }
 
 
-const char *DX12BindingFrameExport::TopologyName(D3D12_PRIMITIVE_TOPOLOGY topology)
-{
-	switch (topology) {
-	case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
-		return "POINTLIST";
-	case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
-		return "LINELIST";
-	case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
-		return "LINESTRIP";
-	case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
-		return "TRIANGLELIST";
-	case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
-		return "TRIANGLESTRIP";
-	default:
-		return "UNKNOWN";
-	}
-}
-
 DX12IaRegionDraw DX12BindingFrameExport::IaRegionDrawFromEvent(const BindingEvent &event)
 {
 	return DX12IaRegionDraw::FromDrawArguments(
@@ -144,7 +126,7 @@ uint32_t DX12BindingFrameExport::IaViewHashForEvent(const BindingEvent &event, c
 }
 
 bool DX12BindingFrameExport::ProjectResolvedIaResourceToView(
-	UINT64 viewGpuVa, UINT64 viewSize, UINT64 drawGpuVa, UINT64 drawSize,
+	UINT64 viewGpuVa, UINT64 viewSize,
 	const DX12BufferResourceSummary &resolvedDrawResource,
 	DX12BufferResourceSummary *viewResource)
 {
@@ -168,15 +150,6 @@ bool DX12BindingFrameExport::ProjectResolvedIaResourceToView(
 
 	viewResource->resourceOffset = viewOffset;
 	viewResource->viewSize = projectedViewBytes;
-	if (drawGpuVa && drawSize &&
-		drawGpuVa >= viewGpuVa &&
-		drawGpuVa - viewGpuVa <= projectedViewBytes) {
-		const UINT64 drawOffsetWithinView = drawGpuVa - viewGpuVa;
-		const UINT64 drawAvailableBytes = projectedViewBytes - drawOffsetWithinView;
-		if (drawAvailableBytes < drawSize) {
-			viewResource->viewSize = drawOffsetWithinView + drawAvailableBytes;
-		}
-	}
 	return true;
 }
 
@@ -191,7 +164,7 @@ bool DX12BindingFrameExport::ResolveIaBufferResourceSummary(
 	*resource = DX12BufferResourceSummary();
 	if (existingResolved &&
 		DX12BindingFrameExport::ProjectResolvedIaResourceToView(
-			viewGpuVa, viewSize, drawGpuVa, drawSize, existingResource, resource))
+			viewGpuVa, viewSize, existingResource, resource))
 		return true;
 
 	if (DX12ResolveBufferResourceByGpuVa(viewGpuVa, viewSize, resource))
@@ -201,7 +174,7 @@ bool DX12BindingFrameExport::ResolveIaBufferResourceSummary(
 		DX12BufferResourceSummary drawResource = {};
 		if (DX12ResolveBufferResourceByGpuVa(drawGpuVa, drawSize, &drawResource) &&
 			DX12BindingFrameExport::ProjectResolvedIaResourceToView(
-				viewGpuVa, viewSize, drawGpuVa, drawSize, drawResource, resource)) {
+				viewGpuVa, viewSize, drawResource, resource)) {
 			return true;
 		}
 	}
@@ -256,8 +229,6 @@ bool DX12BindingFrameExport::ResolveIaBufferResourceSummaryFromCombinedRange(
 	return DX12BindingFrameExport::ProjectResolvedIaResourceToView(
 		viewGpuVa,
 		viewSize,
-		drawGpuVa,
-		drawSize,
 		combinedResource,
 		resource);
 }
@@ -687,14 +658,9 @@ void DX12BindingFrameExport::GetCurrentFrameIaBuffersWithResourceBindings(
 		source.GetEvents().size(), buffers->size(), resourceBindings.size());
 }
 
-DX12FrameAnalysisDumpResult DX12BindingFrameExport::DumpBindingTrace(const wchar_t *dir)
+DX12FrameAnalysisDumpResult DX12BindingFrameExport::WriteBindingTrace()
 {
 	DX12FrameAnalysisDumpResult result;
-	if (!dir)
-	{
-		result.reason = "missing_directory";
-		return result;
-	}
 
 	DX12FrameEventSource source;
 	PopulatePreferredFrameEventSource(&source, "DumpBindingTrace");
@@ -731,15 +697,14 @@ DX12FrameAnalysisDumpResult DX12BindingFrameExport::DumpBindingTrace(const wchar
 				event.indexBuffer.BufferLocation,
 				event.indexBuffer.SizeInBytes,
 				event.indexBuffer.Format);
+			++result.written;
 		}
-
 	}
 
 	DX12FrameAnalysis::LogJsonFunc("BindingTraceEnd",
 		"\"events\":%zu,\"dropped\":%llu",
 		events.size(), static_cast<unsigned long long>(droppedEvents));
 	result.ok = true;
-	result.written = events.size();
 	result.skipped = static_cast<size_t>(droppedEvents);
 	return result;
 }
@@ -1025,14 +990,6 @@ bool DX12BindingResourceExport::IsCompatibleRangeForSpace(const DX12RootDescript
 	const bool samplerSpace = strstr(bindSpace, "sampler") != nullptr;
 	return samplerSpace == (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER);
 }
-
-bool DX12BindingResourceExport::IsTextureResourceDimension(D3D12_RESOURCE_DIMENSION dimension)
-{
-	return dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
-		dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-		dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-}
-
 
 void DX12BindingResourceExport::CollectFrameResourceBinding(
 	std::vector<DX12FrameResourceBinding> *bindings,
@@ -1389,7 +1346,7 @@ void DX12BindingResourceExport::GetCurrentFrameResourceBindings(std::vector<DX12
 		else if (!strcmp(expectedKind, "Sampler"))
 			samplerBindings++;
 		if (binding.descriptor.hasResourceDesc &&
-			DX12BindingResourceExport::IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
+			IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
 			textureBindings++;
 	}
 	DX12FrameAnalysis::LogJsonFunc("BindingResourcesCollected",

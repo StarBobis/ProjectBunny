@@ -192,14 +192,9 @@ void DX12ModFlushDrawSrvReplacement(ID3D12GraphicsCommandList *commandList)
 
 
 
-void DX12ModDropDrawSrvReplacementForHeapChange(ID3D12GraphicsCommandList *commandList)
-{
-	DX12DrawSrvReplacementUtils::DropPendingRestore(commandList);
-}
 
 
-
-void DX12ModForgetDrawSrvReplacementForCommandList(ID3D12GraphicsCommandList *commandList)
+void DX12ModDropPendingDrawSrvRestore(ID3D12GraphicsCommandList *commandList)
 {
 	DX12DrawSrvReplacementUtils::DropPendingRestore(commandList);
 }
@@ -212,5 +207,5 @@ bool DX12ModHasPendingDrawSrvRestore()
 	// flag): a same-thread reader always observes its own writes in program
 	// order, and a stale cross-thread value only changes how much work a
 	// probe does, never its correctness.
-	return gDrawSrvPendingRestoreCount != 0;
+	return InterlockedCompareExchange(&gDrawSrvPendingRestoreCount, 0, 0) != 0;
 }

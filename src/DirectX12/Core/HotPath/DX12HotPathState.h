@@ -30,7 +30,6 @@ UINT32 DX12ModGetHotPathFlags();
 // true while any command list has a patched mirror heap still bound. Read by
 // SourceState::Capture so the published HookWorkFlags word keeps the
 // pending-restore bit across Update() republishes.
-bool DX12ModHasPendingDrawSrvRestore();
 
 class DX12HotPathState
 {
@@ -41,7 +40,7 @@ public:
 	inline static std::atomic<LONG> stateMask{ -1 };
 	inline static std::atomic<UINT64> loggedHookWorkFlags{ UINT64_MAX };
 
-	// A single flags word replaces nine independent hot-path checks.
+	// Hook entry points read their work flags from this shared word.
 	// Update publishes it from Present-time frame actions and state transitions.
 	inline static std::atomic<UINT64> HookWorkFlags{ 0 };
 
@@ -70,8 +69,8 @@ public:
 	// A draw-SRV deferred restore is pending on some command list (patched
 	// mirror heap still bound). Not mod work by itself; it only forces the
 	// draw/dispatch fast paths into the hook so the deferred restore flushes
-	// before the next heap-observing command. Maintained by the pending
-	// table on transitions and re-published by Update().
+	// before the next heap-observing command. The pending table owns this bit;
+	// Update() preserves it while publishing the other work flags.
 	static constexpr UINT64 FLAG_DRAWSRV_PENDING_RESTORE = 1ull << 11;
 	static constexpr UINT64 FLAG_LIVE_READBACK = 1ull << 12;
 	static constexpr UINT64 FLAG_CUSTOM_COMPUTE = 1ull << 13;
@@ -106,7 +105,6 @@ public:
 		bool shaderDescriptorTrack = false;
 		bool iaResidentState = false;
 		bool drawSrvSlotReplacement = false;
-		bool drawSrvPendingRestore = false;
 		bool liveReadback = false;
 		bool customCompute = false;
 		bool iaBufferRegion = false;
@@ -136,7 +134,6 @@ public:
 				(modFlags & DX12_MOD_HOT_IA_RESIDENT_STATE) != 0;
 			state.drawSrvSlotReplacement =
 				(modFlags & DX12_MOD_HOT_DRAW_SRV_SLOT_REPLACEMENT) != 0;
-			state.drawSrvPendingRestore = DX12ModHasPendingDrawSrvRestore();
 			state.liveReadback = DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed) != 0;
 			state.customCompute = (modFlags & DX12_MOD_HOT_CUSTOM_COMPUTE) != 0;
 			state.iaBufferRegion = (modFlags & DX12_MOD_HOT_IA_BUFFER_REGION) != 0;
@@ -176,8 +173,6 @@ public:
 				flags |= FLAG_SHADER_DESCRIPTOR_TRACK;
 			if (drawSrvSlotReplacement)
 				flags |= FLAG_DRAW_SRV_SLOT_REPLACEMENT;
-			if (drawSrvPendingRestore)
-				flags |= FLAG_DRAWSRV_PENDING_RESTORE;
 			if (liveReadback)
 				flags |= FLAG_LIVE_READBACK;
 			if (customCompute)
@@ -301,24 +296,17 @@ public:
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
 
-	static bool NeedsComputeResidentBindingState(UINT64 flags)
-	{
-		return HasAnyFlag(
-			flags,
-			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
-			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS | FLAG_COMPUTE_SRV_PROPERTY |
-			FLAG_PRE_SKIN_PROBE |
-			FLAG_PRE_SKIN_BINDING_TRACK |
-			FLAG_FRAME_ANALYSIS_ACTIVE |
-			FLAG_SHADER_DUMP_ACTIVE);
-	}
-
 	static bool NeedsAnyResidentDescriptorState(UINT64 flags)
 	{
 		return NeedsGraphicsResidentDescriptorState(flags) ||
 			NeedsComputeResidentDescriptorState(flags);
 	}
 
+
+	static bool NeedsPreSkinComputeBinding(UINT64 flags)
+	{
+		return HasAnyFlag(flags, FLAG_PRE_SKIN_PROBE | FLAG_PRE_SKIN_BINDING_TRACK);
+	}
 
 	static bool NeedsPreSkinProbe(UINT64 flags)
 	{
@@ -372,7 +360,8 @@ public:
 		// NeedsHeavyTracking(), so that bit was always the exact complement of
 		// skipBindings - it carried no information, yet it cost a load, a store
 		// and a comparison on every Present.
-		const UINT64 flags = source.BuildHookWorkFlags();
+		const UINT64 sourceFlags = source.BuildHookWorkFlags();
+		UINT64 previousWord = HookWorkFlags.load(std::memory_order_relaxed);
 
 		// Source-state fingerprint short-circuit. The published gates are a
 		// deterministic function of the captured source (flags encode every
@@ -385,7 +374,7 @@ public:
 		if (DX12HotPathState::skipAll.load(std::memory_order_relaxed) == skipAll &&
 			DX12HotPathState::skipBindings.load(std::memory_order_relaxed) == skipBindings &&
 			DX12HotPathState::skipGraphicsBindings.load(std::memory_order_relaxed) == skipGraphicsBindings &&
-			HookWorkFlags.load(std::memory_order_relaxed) == flags) {
+			(previousWord & ~FLAG_DRAWSRV_PENDING_RESTORE) == sourceFlags) {
 			ReleaseSRWLockExclusive(&updateLock);
 			return;
 		}
@@ -396,14 +385,17 @@ public:
 		DX12HotPathState::skipAll.store(skipAll, std::memory_order_relaxed);
 		DX12HotPathState::skipBindings.store(skipBindings, std::memory_order_relaxed);
 		DX12HotPathState::skipGraphicsBindings.store(skipGraphicsBindings, std::memory_order_relaxed);
-		const UINT64 changedFlags = flags ^ HookWorkFlags.load(std::memory_order_relaxed);
+		const UINT64 changedFlags = sourceFlags ^ (previousWord & ~FLAG_DRAWSRV_PENDING_RESTORE);
 		if (changedFlags & FLAG_IA_PROPERTY)
 			iaPropertyEpoch.fetch_add(1, std::memory_order_relaxed);
 		if (changedFlags & FLAG_GRAPHICS_SRV_PROPERTY)
 			srvPropertyEpoch[0].fetch_add(1, std::memory_order_relaxed);
 		if (changedFlags & FLAG_COMPUTE_SRV_PROPERTY)
 			srvPropertyEpoch[1].fetch_add(1, std::memory_order_relaxed);
-		HookWorkFlags.store(flags, std::memory_order_relaxed);
+		UINT64 flags;
+		do {
+			flags = sourceFlags | (previousWord & FLAG_DRAWSRV_PENDING_RESTORE);
+		} while (!HookWorkFlags.compare_exchange_weak(previousWord, flags, std::memory_order_relaxed));
 		// Display mirror for the profiling HUD's header line, which cannot
 		// include this header (this file reaches DX12Diag through
 		// DX12CommandState, so DX12Diag cannot reach back). It is written only

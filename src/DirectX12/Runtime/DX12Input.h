@@ -23,10 +23,11 @@ public:
 			return false;
 		}
 		DX12StageGates::Configure(ini, DX12RuntimeState::IsHuntingHudOnly(), true);
-		if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
-			DX12ModRefreshRuntimeStateAfterReload();
-		if (DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad))
+		if (DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad)) {
+			if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
+				DX12ModRefreshRuntimeStateAfterReload();
 			return DX12ModRuntimeReload(reason, mainConfigPath);
+		}
 		DX12SetShaderDumpDirectory(ini, mainConfigPath);
 		DX12OverlayStatusState::SetTemporary(L"DX12 stage gates reloaded.", 3000);
 		return true;

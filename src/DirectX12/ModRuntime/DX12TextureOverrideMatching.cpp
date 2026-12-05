@@ -79,28 +79,6 @@ void AppendDescriptorTriggeredPrefilterSectionIds(
 }
 
 
-bool HasPotentialDescriptorTriggeredPrefilterCandidates(
-	const DX12CommandExecutionRuntimeSnapshot &snapshot,
-	uint32_t vertexCount,
-	uint32_t indexCount)
-{
-	if (!snapshot.textureOverridesWithoutDrawContext.empty() ||
-	    !snapshot.textureOverridesGenericDrawContext.empty())
-		return true;
-	if (indexCount) {
-		auto indexed = snapshot.textureOverridesByIndexCount.find(indexCount);
-		if (indexed != snapshot.textureOverridesByIndexCount.end() && !indexed->second.empty())
-			return true;
-	}
-	if (vertexCount) {
-		auto vertex = snapshot.textureOverridesByVertexCount.find(vertexCount);
-		if (vertex != snapshot.textureOverridesByVertexCount.end() && !vertex->second.empty())
-			return true;
-	}
-	return false;
-}
-
-
 void CollectDescriptorTriggeredPrefilterSectionIds(
 	const DX12CommandExecutionRuntimeSnapshot &snapshot,
 	uint32_t vertexCount,
@@ -199,12 +177,9 @@ bool TextureOverrideMatchesIaBinding(
 		return TextureOverrideHasDrawKind(config, Bunny::CommandListActionKind::Draw);
 	}
 
-	// "hash + handling = skip" is the classic 3DMigoto skip section (e.g.
-	// [TextureOverride_IB_xxxxxxxx]): it binds no replacement buffer and
-	// issues no draw, so the resource/draw-kind requirements below would
-	// never let it match — yet skipping the original draw is precisely its
-	// job. A skip section matches whichever IA resource its hash names.
-	if (config.handlingSkip)
+	// Skip-only sections can match either IA resource without a replacement.
+	// A conditional skip still needs to reach the draw-time command VM.
+	if (config.handlingSkip || TextureOverrideHasDrawKind(config, Bunny::CommandListActionKind::HandlingSkip))
 		return true;
 
 	if (indexBuffer)
@@ -1485,7 +1460,7 @@ bool FindDescriptorTextureOverrides(
 			target, vertexCount, indexCount, 0, 0, 0, 0);
 		return false;
 	}
-	if (!HasPotentialDescriptorTriggeredPrefilterCandidates(
+	if (!HasPotentialResolvedDescriptorPrefilterCandidates(
 			*snapshot,
 			vertexCount,
 			indexCount)) {
@@ -1720,31 +1695,13 @@ bool FindTargetTextureOverride(
 		AppendTextureOverrideMatches(configs, 0, &resolvedMatches, &seen);
 
 		configs.clear();
-		uint32_t matchedHash = iaState.indexHash;
-		bool hashedFound = iaState.indexHash && FindIaTextureOverridesCached(
-			target, iaState.indexHash,
-			vertexCount, indexCount, instanceCount,
-			firstVertex, firstIndex, firstInstance, true, 0, &configs);
-		if (!hashedFound && iaState.indexHash) {
-			const DX12IaRegionDraw draw = DX12IaRegionDraw::FromDrawArguments(
-				indexCount != 0,
-				vertexCount,
-				indexCount,
-				firstVertex,
-				firstIndex,
-				0);
-			const uint32_t regionHash =
-				DX12IaRegion::HashIndexBufferView(iaState.indexView, draw);
-			if (regionHash && regionHash != iaState.indexHash) {
-				hashedFound = FindIaTextureOverridesCached(
-					target, regionHash,
-					vertexCount, indexCount, instanceCount,
-					firstVertex, firstIndex, firstInstance, true, 0, &configs);
-				if (hashedFound)
-					matchedHash = regionHash;
-			}
+		if (iaState.indexHash) {
+			FindIaTextureOverridesCached(
+				target, iaState.indexHash,
+				vertexCount, indexCount, instanceCount,
+				firstVertex, firstIndex, firstInstance, true, 0, &configs);
 		}
-		AppendTextureOverrideMatches(configs, matchedHash, &resolvedMatches, &seen);
+		AppendTextureOverrideMatches(configs, iaState.indexHash, &resolvedMatches, &seen);
 		SortTextureOverrideMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
 		if (matches)
@@ -1786,31 +1743,13 @@ bool FindTargetTextureOverride(
 		AppendTextureOverrideMatches(configs, 0, &resolvedMatches, &seen);
 
 		configs.clear();
-		uint32_t matchedHash = slot->hash;
-		bool hashedFound = slot->hash && FindIaTextureOverridesCached(
-			target, slot->hash,
-			vertexCount, indexCount, instanceCount,
-			firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
-		if (!hashedFound && slot->hash) {
-			const DX12IaRegionDraw draw = DX12IaRegionDraw::FromDrawArguments(
-				indexCount != 0,
-				vertexCount,
-				indexCount,
-				firstVertex,
-				firstIndex,
-				0);
-			const uint32_t regionHash =
-				DX12IaRegion::HashVertexBufferView(target.slot, slot->vertexView, draw);
-			if (regionHash && regionHash != slot->hash) {
-				hashedFound = FindIaTextureOverridesCached(
-					target, regionHash,
-					vertexCount, indexCount, instanceCount,
-					firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
-				if (hashedFound)
-					matchedHash = regionHash;
-			}
+		if (slot->hash) {
+			FindIaTextureOverridesCached(
+				target, slot->hash,
+				vertexCount, indexCount, instanceCount,
+				firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
 		}
-		AppendTextureOverrideMatches(configs, matchedHash, &resolvedMatches, &seen);
+		AppendTextureOverrideMatches(configs, slot->hash, &resolvedMatches, &seen);
 		SortTextureOverrideMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
 		if (matches)
@@ -2452,7 +2391,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 		}
 	}
 
-	DX12LoadedResource *resource = EnsureLoadedResourceForPreSkin(device, resourceName);
+	const auto resource = EnsureLoadedResourceForPreSkin(device, resourceName);
 	if (!resource)
 		return false;
 	UINT stride = resource->stride ? resource->stride : 4;
@@ -2465,7 +2404,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	std::string kind(DescriptorKind::SRV);
 
 	if (target.kind == Bunny::CommandListTargetKind::ShaderResource) {
-		if (!EnsureResourceSrvLocked(device, resource, stride, 0, viewFormat))
+		if (!EnsureResourceSrvLocked(device, resource.Get(), stride, 0, viewFormat))
 			return false;
 		bindingResource = resource->srvResource ? resource->srvResource : resource->resource;
 		viewBytes = resource->srvByteWidth ? resource->srvByteWidth : resource->byteWidth;
@@ -2475,7 +2414,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	} else if (target.kind == Bunny::CommandListTargetKind::ConstantBuffer) {
 		kind = std::string(DescriptorKind::CBV);
 	} else if (target.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
-		if (!EnsureResourceUavLocked(device, commandList, resource, stride, 0, true, nullptr, viewFormat))
+		if (!EnsureResourceUavLocked(device, commandList, resource.Get(), stride, 0, true, nullptr, viewFormat))
 			return false;
 		bindingResource = resource->uavResource ? resource->uavResource : resource->resource;
 		viewBytes = resource->uavByteWidth ? resource->uavByteWidth : resource->byteWidth;

@@ -587,22 +587,22 @@ static bool ReadTextFile(const wchar_t *path, std::string *text)
 	if (!text)
 		return false;
 
-	FILE *file = _wfsopen(path, L"rb", _SH_DENYNO);
-	if (!file)
+	const std::unique_ptr<FILE, decltype(&fclose)> file(_wfsopen(path, L"rb", _SH_DENYNO), fclose);
+	if (!file || fseek(file.get(), 0, SEEK_END) != 0)
 		return false;
 
-	fseek(file, 0, SEEK_END);
-	long size = ftell(file);
-	if (size < 0) {
-		fclose(file);
+	const long size = ftell(file.get());
+	if (size < 0 || fseek(file.get(), 0, SEEK_SET) != 0)
+		return false;
+
+	std::string bytes(static_cast<size_t>(size), '\0');
+	const size_t read = fread(bytes.data(), 1, bytes.size(), file.get());
+	if (read != bytes.size() || ferror(file.get())) {
+		DX12_LOG("DX12ShaderAnalysis", "event=asm_short_read,path=%S,expected=%zu,read=%zu",
+			path, bytes.size(), read);
 		return false;
 	}
-	fseek(file, 0, SEEK_SET);
-
-	text->resize(static_cast<size_t>(size));
-	if (size > 0)
-		fread(&(*text)[0], 1, static_cast<size_t>(size), file);
-	fclose(file);
+	*text = std::move(bytes);
 	return true;
 }
 
@@ -673,8 +673,10 @@ static void BuildShaderAnalysisRecord(
 	const auto asmPath = ShaderDumpPath(dir, shader, L".asm.txt");
 
 	std::string text;
-	if (!ReadTextFile(asmPath.c_str(), &text))
+	if (!ReadTextFile(asmPath.c_str(), &text)) {
+		AppendTag(&analysis->tags, "asm-read-failed");
 		return;
+	}
 	analysis->asmSize = text.size();
 
 	std::string lower = LowerAscii(text);
@@ -1169,8 +1171,12 @@ static bool TryWritePsoResourceSummaryFile(
 static DX12FrameAnalysisDumpResult TryDumpBindingTrace(const wchar_t *dir)
 {
 	DX12FrameAnalysisDumpResult result;
+	if (!dir) {
+		result.reason = "missing_directory";
+		return result;
+	}
 	__try {
-		result = DX12BindingFrameExport::DumpBindingTrace(dir);
+		result = DX12BindingFrameExport::WriteBindingTrace();
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
 		const DWORD exceptionCode = GetExceptionCode();
@@ -1584,11 +1590,15 @@ void DX12DumpFrameAnalysis(UINT64 session)
 	DX12_LOG("FrameAnalysisDumpBegin",
 		"\"shaders\":%zu,\"psos\":%zu", shaders.size(), psos.size());
 	{
-		char fields[512] = "";
-		DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "dir", dir);
-		DX12JsonUtils::AppendRawField(fields, sizeof(fields), "shaders", std::to_string(shaders.size()).c_str());
-		DX12JsonUtils::AppendRawField(fields, sizeof(fields), "psos", std::to_string(psos.size()).c_str());
-		DX12FrameAnalysis::LogJsonFunc("FrameAnalysisSummary", "%s", fields + 1);
+		char fields[2160] = "";
+		if (DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "dir", dir) &&
+		    DX12JsonUtils::AppendRawField(fields, sizeof(fields), "shaders", std::to_string(shaders.size()).c_str()) &&
+		    DX12JsonUtils::AppendRawField(fields, sizeof(fields), "psos", std::to_string(psos.size()).c_str())) {
+			DX12FrameAnalysis::LogJsonFunc("FrameAnalysisSummary", "%s", fields + 1);
+		} else {
+			DX12FrameAnalysis::LogJsonFunc("FrameAnalysisSummary",
+				"\"shaders\":%zu,\"psos\":%zu,\"dirOmitted\":true", shaders.size(), psos.size());
+		}
 	}
 	DX12BeginFrameAnalysisMetadataCache();
 	DX12FrameAnalysisDumpResult bindingTrace;
@@ -1694,14 +1704,6 @@ static void DX12DumpShaderRecords(
 		dir, writtenShaders, shaders.size(), skippedShaders,
 		writtenDisassembly, shaders.size(), skippedDisassembly, psos.size(),
 		psoSummaryOk ? 1 : 0);
-}
-
-void DX12DumpCachedShaders()
-{
-	std::vector<ShaderRecord> shaders;
-	std::vector<PsoRecord> psos;
-	SnapshotShadersAndPsos(&shaders, &psos);
-	DX12DumpShaderRecords(shaders, psos, L"all cached shaders", DX12GetShaderFixesDirectory().c_str());
 }
 
 struct ShaderDumpThreadArgs

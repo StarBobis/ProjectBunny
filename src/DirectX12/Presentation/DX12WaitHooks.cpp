@@ -49,17 +49,22 @@ namespace
 	constexpr DWORD kLongWaitThresholdMs = 1200;
 	constexpr unsigned int kMaxWaitSlots = 32;
 
-	struct LongWaitSlot
+	struct LongWaitSample
 	{
-		volatile LONG active = 0;
-		volatile LONG reported = 0;
-		volatile LONG threadId = 0;
-		volatile LONG kind = 0;		// 0 = single object, 1 = multiple objects
-		volatile LONG count = 0;
-		volatile LONG startTick = 0;
-		volatile LONG waitMs = 0;
+		LONG threadId = 0;
+		LONG count = 0;
+		DWORD startTick = 0;
+		LONG waitMs = 0;
 		HANDLE handles[4] = {};
 		char api[40] = {};
+	};
+
+	struct LongWaitSlot
+	{
+		SRWLOCK lock = SRWLOCK_INIT;
+		LongWaitSample sample;
+		bool active = false;
+		bool reported = false;
 	};
 
 	LongWaitSlot gLongWaits[kMaxWaitSlots];
@@ -69,32 +74,40 @@ namespace
 	{
 		for (;;) {
 			Sleep(250);
-			const LONG now = static_cast<LONG>(GetTickCount());
-			for (unsigned int i = 0; i < kMaxWaitSlots; ++i) {
-				LongWaitSlot &slot = gLongWaits[i];
-				if (!slot.active || slot.reported)
+			for (LongWaitSlot &slot : gLongWaits) {
+				if (!TryAcquireSRWLockExclusive(&slot.lock))
 					continue;
-				const LONG elapsed = now - slot.startTick;
-				if (elapsed < static_cast<LONG>(kLongWaitThresholdMs))
+				LongWaitSample sample;
+				DWORD elapsed = 0;
+				bool report = false;
+				if (slot.active && !slot.reported) {
+					elapsed = GetTickCount() - slot.sample.startTick;
+					if (elapsed >= kLongWaitThresholdMs) {
+						slot.reported = true;
+						sample = slot.sample;
+						report = true;
+					}
+				}
+				ReleaseSRWLockExclusive(&slot.lock);
+				if (!report)
 					continue;
-				InterlockedExchange(&slot.reported, 1);
+
 				DX12_LOG_FLUSH("DX12LongWait",
 					"\"event\":\"blocked\",\"api\":\"%s\",\"threadId\":%ld,"
-					"\"elapsedMs\":%ld,\"waitMs\":%ld,\"count\":%ld",
-					slot.api, slot.threadId, elapsed, slot.waitMs, slot.count);
-				for (LONG h = 0; h < slot.count && h < 4; ++h) {
+					"\"elapsedMs\":%lu,\"waitMs\":%ld,\"count\":%ld",
+					sample.api, sample.threadId, elapsed, sample.waitMs, sample.count);
+				for (LONG h = 0; h < sample.count && h < 4; ++h) {
 					DX12_LOG_FLUSH("DX12LongWait",
 						"\"event\":\"handle\",\"api\":\"%s\",\"slot\":%ld,"
 						"\"handle\":\"%p\"",
-						slot.api, h, slot.handles[h]);
+						sample.api, h, sample.handles[h]);
 				}
 			}
 		}
 		return 0;
 	}
 
-	// Returns the slot index, or -1 when all slots are busy (a wait nesting
-	// deeper than the table is not worth logging).
+	// Returns the slot index, or -1 when all slots are busy.
 	int AcquireLongWaitSlot(const char *api, DWORD waitMs, DWORD count,
 		const HANDLE *handles, HANDLE single)
 	{
@@ -106,17 +119,23 @@ namespace
 		}
 		for (unsigned int i = 0; i < kMaxWaitSlots; ++i) {
 			LongWaitSlot &slot = gLongWaits[i];
-			if (InterlockedCompareExchange(&slot.active, 1, 0) != 0)
+			if (!TryAcquireSRWLockExclusive(&slot.lock))
 				continue;
-			slot.reported = 0;
-			slot.threadId = static_cast<LONG>(GetCurrentThreadId());
-			slot.kind = handles ? 1 : 0;
-			slot.count = handles ? static_cast<LONG>(count) : 1;
-			slot.startTick = static_cast<LONG>(GetTickCount());
-			slot.waitMs = static_cast<LONG>(waitMs);
-			for (LONG h = 0; h < slot.count && h < 4; ++h)
-				slot.handles[h] = handles ? handles[h] : single;
-			strncpy_s(slot.api, api ? api : "", _TRUNCATE);
+			if (slot.active) {
+				ReleaseSRWLockExclusive(&slot.lock);
+				continue;
+			}
+			LongWaitSample &sample = slot.sample;
+			sample.threadId = static_cast<LONG>(GetCurrentThreadId());
+			sample.count = handles ? static_cast<LONG>(count) : 1;
+			sample.startTick = GetTickCount();
+			sample.waitMs = static_cast<LONG>(waitMs);
+			for (LONG h = 0; h < sample.count && h < 4; ++h)
+				sample.handles[h] = handles ? handles[h] : single;
+			strncpy_s(sample.api, api ? api : "", _TRUNCATE);
+			slot.reported = false;
+			slot.active = true;
+			ReleaseSRWLockExclusive(&slot.lock);
 			return static_cast<int>(i);
 		}
 		return -1;
@@ -124,8 +143,12 @@ namespace
 
 	void ReleaseLongWaitSlot(int index)
 	{
-		if (index >= 0)
-			InterlockedExchange(&gLongWaits[index].active, 0);
+		if (index < 0)
+			return;
+		LongWaitSlot &slot = gLongWaits[index];
+		AcquireSRWLockExclusive(&slot.lock);
+		slot.active = false;
+		ReleaseSRWLockExclusive(&slot.lock);
 	}
 }
 
@@ -139,7 +162,7 @@ public:
 	// (0ms polls, semaphore drains) are the most common wait in a game.
 	static __forceinline bool CanSkipMeasurement(DWORD waitMs, bool probeHandle)
 	{
-		return !probeHandle && waitMs < 50000;
+		return !probeHandle && waitMs < 50;
 	}
 
 	static bool ShouldProbeHandle(HANDLE handle, bool *matchesFenceEvent, bool *matchesFrameLatency)

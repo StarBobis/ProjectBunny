@@ -37,8 +37,8 @@ static thread_local BindingTlsStateCache tlsStateCache;
 
 // Resolve CommandListBindingState pointer via thread-local cache.
 // Eliminates ShardFor() hash + HashMap::operator[] on repeated calls
-// for the same command list. Generation counter guards against pointer
-// invalidation due to unordered_map rehash on other threads.
+// for the same command list. The shard generation guards the cached state
+// pointer when an entry is erased.
 
 static CommandListBindingState* GetOrResolveBindingState(
 	ID3D12GraphicsCommandList *commandList)
@@ -109,7 +109,7 @@ static bool RuntimeObservedRootsResolvable(
 static bool RuntimeResolveHeapRecord(
 	const RootTableState &table,
 	UINT slot,
-	DescriptorHeapRecord::StateLocks **stateLocks)
+	std::shared_ptr<DescriptorHeapRecord::StateLocks> *stateLocks)
 {
 	if (!stateLocks ||
 			!table.runtimeHeap || !table.runtimeHeapCpuStart ||
@@ -125,7 +125,7 @@ static bool RuntimeResolveHeapRecord(
 			&resolved) &&
 			resolved.slot == slot &&
 			resolved.heap && resolved.heap->stateLocks) {
-		*stateLocks = resolved.heap->stateLocks.get();
+		*stateLocks = {resolved.heap, resolved.heap->stateLocks.get()};
 		return true;
 	}
 	// The set-associative cache is a cache: a slot whose handle no longer has an
@@ -136,27 +136,16 @@ static bool RuntimeResolveHeapRecord(
 	// probes in a window) even though the record was reachable through the
 	// authoritative resolve. Fall back to it rather than reject, and keep the
 	// pre-fallback miss visible so a genuine dangling record is still countable.
-	{
-		size_t heapIndex = 0;
-		UINT resolvedSlot = 0;
-		if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlot(
-				cpuHandle,
-				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-				&heapIndex,
-				&resolvedSlot) ||
-				resolvedSlot != slot) {
-			DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordUnresolved");
-			return false;
-		}
-		DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordCacheMiss");
-		DescriptorHeapRecord &heap = gDescriptorHeaps[heapIndex];
-		if (!heap.stateLocks || !heap.stateLocks->IsActive()) {
-			DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordUnresolved");
-			return false;
-		}
-		*stateLocks = heap.stateLocks.get();
-		return true;
+	if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(
+			cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &resolved) ||
+		resolved.slot != slot || !resolved.heap || !resolved.heap->stateLocks ||
+		!resolved.heap->stateLocks->IsActive()) {
+		DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordUnresolved");
+		return false;
 	}
+	DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordCacheMiss");
+	*stateLocks = {resolved.heap, resolved.heap->stateLocks.get()};
+	return true;
 }
 
 static bool RuntimeReadSlotIdentitiesFast(
@@ -334,7 +323,6 @@ static void RebaseRuntimePreSkinBindings(
 
 static bool TryGetRuntimePreSkinBindings(
 	DX12SimulateContext *runtimeState,
-	UINT64 computeBindingSerial,
 	const std::vector<DX12CurrentComputeUavBinding> **uavs,
 	const std::vector<DX12CurrentComputeUavBinding> **srvs,
 	const std::vector<DX12CurrentComputeUavBinding> **cbvs,
@@ -342,7 +330,6 @@ static bool TryGetRuntimePreSkinBindings(
 	UINT64 *dependencyFingerprint,
 	bool *foundAny)
 {
-	(void)computeBindingSerial;
 	// Diagnostics: the guards below are the conditions the resident snapshot
 	// must satisfy, each carrying its own counter so a single window of
 	// counters names the term that blocks the snapshot from ever being
@@ -454,7 +441,7 @@ static bool TryGetRuntimePreSkinBindings(
 		if (!heapVersion || cache.bindingsDescriptorQuerySerial != descriptorQuerySerialBefore)
 			return false;
 		if (heapMigrated || cache.bindingsHeapVersion != heapVersion || !tablesUnchanged) {
-			std::array<DescriptorHeapRecord::StateLocks*,
+			std::array<std::shared_ptr<DescriptorHeapRecord::StateLocks>,
 				MaxRootParameters> stateLocksByRoot = {};
 			for (size_t index = 0; index < observedCount; ++index) {
 				const DX12SimulateContextComputeTemplate::RuntimeObservedSlot
@@ -475,7 +462,7 @@ static bool TryGetRuntimePreSkinBindings(
 					return false;
 				}
 				const UINT currentSlot = static_cast<UINT>(currentSlot64);
-				DescriptorHeapRecord::StateLocks *stateLocks =
+				auto stateLocks =
 					stateLocksByRoot[observed.root];
 				if (!stateLocks &&
 						!RuntimeResolveHeapRecord(
@@ -555,7 +542,6 @@ static bool TryGetRuntimePreSkinBindings(
 
 static bool TryLoadRuntimePreSkinBindings(
 	DX12SimulateContext *runtimeState,
-	UINT64 computeBindingSerial,
 	std::vector<DX12CurrentComputeUavBinding> *uavs,
 	std::vector<DX12CurrentComputeUavBinding> *srvs,
 	std::vector<DX12CurrentComputeUavBinding> *cbvs,
@@ -569,7 +555,6 @@ static bool TryLoadRuntimePreSkinBindings(
 	const std::vector<DX12CurrentRootConstants> *cachedConstants = nullptr;
 	if (!TryGetRuntimePreSkinBindings(
 			runtimeState,
-			computeBindingSerial,
 			&cachedUavs,
 			&cachedSrvs,
 			&cachedCbvs,
@@ -690,10 +675,8 @@ bool DX12BindingTracker::GetSimulateContextPreSkinBindings(
 		DX12_PROF_COUNT("Rm.PreSkinValidateNoContext");
 		return false;
 	}
-	// The resident snapshot is addressed through the binding serial; a zero
-	// serial means there is no recording state to publish, which is the one
-	// failure that never reaches TryGetRuntimePreSkinBindings. Count it here
-	// or it stays invisible to every counter below.
+	// A nonzero serial indicates that a recording has begun. The lookup below
+	// validates the resident binding state against the current recording.
 	if (!context->computeBindingSerial) {
 		DX12_PROF_COUNT("Rm.PreSkinValidateNoSerial");
 		return false;
@@ -702,7 +685,6 @@ bool DX12BindingTracker::GetSimulateContextPreSkinBindings(
 	bool cachedFoundAny = false;
 	const bool loaded = TryGetRuntimePreSkinBindings(
 		context,
-		context->computeBindingSerial,
 		uavs,
 		srvs,
 		cbvs,
@@ -1792,7 +1774,6 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	if (tryResidentBindings && runtimeState && computeBindingSerial &&
 			TryLoadRuntimePreSkinBindings(
 				runtimeState,
-				computeBindingSerial,
 				uavs,
 				srvs,
 				cbvs,
@@ -1833,12 +1814,8 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	}
 	DX12_PROF_STAGE_END(BindSnapshot);
 
-	// Cache root signature summary per ID3D12RootSignature* pointer.
-	// Parse the blob once, reuse across all dispatches with the same signature.
-	// Thread-local: the summary only changes on a root-signature/PSO transition,
-	// so per-thread caching removes the global SRW lock + shared unordered_map
-	// lookup from the per-dispatch PreSkin hot path. Reloads invalidate via the
-	// reload generation, matching the surrounding resident-state pattern.
+	// Reuse the parsed layout until the root signature is re-registered or the
+	// configuration reloads. A new object can reuse a destroyed object's address.
 	static thread_local std::unordered_map<ID3D12RootSignature*, DX12RootSignatureSummary> s_rootSigCache;
 	static thread_local UINT64 s_rootSigCacheReloadGen = 0;
 	UINT64 reloadGen = DX12ModGetReloadGeneration();
@@ -1858,26 +1835,18 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 			computeRootSig = psoRootSignature;
 		}
 	}
-	DX12RootSignatureSummary rootSignatureSummary;
 	const DX12RootSignatureSummary *cachedSummary = nullptr;
 	if (computeRootSig) {
-		std::unordered_map<ID3D12RootSignature*, DX12RootSignatureSummary>::const_iterator sigIt =
-			s_rootSigCache.find(computeRootSig);
-		if (sigIt != s_rootSigCache.end()) {
-			// Point straight at the cached entry instead of deep-copying it.
-			// DX12RootSignatureSummary owns a vector of parameter summaries that
-			// each own a vector of ranges, so the copy cost a dozen allocations
-			// per dispatch for a structure that is only read through the
-			// pointer below. Nothing inserts into s_rootSigCache after this
-			// point on the hit path, so the reference cannot be invalidated.
+		const auto sigIt = s_rootSigCache.find(computeRootSig);
+		if (sigIt != s_rootSigCache.end() &&
+			sigIt->second.version == DX12GetRootSignatureVersion(computeRootSig)) {
 			cachedSummary = &sigIt->second;
 		} else {
+			if (sigIt != s_rootSigCache.end())
+				s_rootSigCache.erase(sigIt);
 			DX12RootSignatureSummary parsed;
-			if (DX12GetRootSignatureSummary(computeRootSig, &parsed)) {
-				s_rootSigCache[computeRootSig] = parsed;
-				rootSignatureSummary = parsed;
-				cachedSummary = &rootSignatureSummary;
-			}
+			if (DX12GetRootSignatureSummary(computeRootSig, &parsed))
+				cachedSummary = &s_rootSigCache.emplace(computeRootSig, std::move(parsed)).first->second;
 		}
 	}
 	const bool hasParsedRootSignatureSummary =
@@ -1943,9 +1912,7 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	static thread_local std::vector<SIZE_T> tlsCpuHandles;
 	static thread_local std::vector<DX12DescriptorSummary> tlsDescriptors;
 	static thread_local std::vector<uint8_t> tlsFound;
-	static thread_local std::vector<uint8_t> tlsPending;
 	static thread_local std::vector<UINT> tlsDescriptorOffsets;
-	static thread_local std::vector<UINT64> tlsDescriptorIndices;
 	static thread_local std::vector<UINT> tlsDescriptorSlots;
 
 	std::vector<DX12CurrentComputeUavBinding> &localUavs = tlsLocalUavs;
@@ -1997,7 +1964,7 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	// Collect descriptor table bindings.
 	// With root signature: iterate exactly the declared ranges (correct offset/count).
 	// P5: Bulk descriptor lookup: collect ALL CPU handles from ALL ranges first,
-	// then issue a SINGLE DX12FindDescriptorSummariesByCpuHandleNoWait call,
+	// then issue a SINGLE DX12FindDescriptorSummariesByCpuHandle call,
 	// then distribute results back to per-range output vectors.
 	// Without root signature: scan to the descriptor heap boundary, classify by kind.
 
@@ -2020,7 +1987,6 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 
 	tlsCpuHandles.clear();
 	tlsDescriptorOffsets.clear();
-	tlsDescriptorIndices.clear();
 	tlsDescriptorSlots.clear();
 	tlsOutVec.clear();
 	tlsKind.clear();
@@ -2150,9 +2116,7 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	if (totalHandleCount > 0) {
 		tlsDescriptors.resize(totalHandleCount);
 		tlsFound.resize(totalHandleCount);
-		tlsPending.resize(totalHandleCount);
 		if (canUseSlotLookup && slotLookupHeap) {
-			memset(tlsPending.data(), 0, totalHandleCount * sizeof(uint8_t));
 			DX12FindDescriptorSummariesByHeapSlot(
 				slotLookupHeap,
 				tlsDescriptorSlots.data(),
@@ -2161,23 +2125,18 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 				tlsFound.data(),
 				true); // needFullResource=true is the safe superset for UAV+SRV+CBV.
 		} else {
-			DX12FindDescriptorSummariesByCpuHandleNoWait(
+			DX12FindDescriptorSummariesByCpuHandle(
 				tlsCpuHandles.data(),
 				totalHandleCount,
 				tlsDescriptors.data(),
 				tlsFound.data(),
-				tlsPending.data(),
 				true); // needFullResource=true is the safe superset for UAV+SRV+CBV.
 		}
 
 		LONG64 descriptorHits = 0;
 		LONG64 descriptorMisses = 0;
-		LONG64 descriptorPending = 0;
 		for (size_t i = 0; i < totalHandleCount; ++i) {
-			if (tlsPending[i]) {
-				descriptorPending++;
-				allRuntimeDescriptorsStable = false;
-			} else if (tlsFound[i]) {
+			if (tlsFound[i]) {
 				descriptorHits++;
 			} else {
 				descriptorMisses++;
@@ -2186,9 +2145,6 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 		}
 		DX12_PROF_ADD_ITEMS("Rm.PreSkinBindingDescriptorHits", descriptorHits);
 		DX12_PROF_ADD_ITEMS("Rm.PreSkinBindingDescriptorMisses", descriptorMisses);
-		DX12_PROF_ADD_ITEMS("Rm.PreSkinBindingDescriptorPending", descriptorPending);
-		DX12_PROF_ADD_ITEMS("Rm.PreSkinBindingWaitAvoided",
-			descriptorHits + descriptorMisses + descriptorPending);
 
 		// Phase 3: Distribute results to per-range output vectors.
 		for (size_t i = 0; i < totalHandleCount; ++i) {
@@ -2823,16 +2779,6 @@ void DX12BindingTracker::StoreEventLocked(const BindingEvent &event)
 	DX12BindingTracker::RecordTemplateEvent(event.commandList, event);
 }
 
-void DX12BindingTracker::StoreEventLocked(
-	const char *kind, ID3D12GraphicsCommandList *commandList,
-	const CommandListBindingState &state)
-{
-	BindingEvent event;
-	if (!DX12BindingTracker::BuildEvent(&event, kind, commandList, state))
-		return;
-	DX12BindingTracker::StoreEventLocked(event);
-}
-
 void DX12BindingTracker::StoreOutputEventLocked(
 	const char *kind, ID3D12GraphicsCommandList *commandList,
 	const CommandListBindingState &state, UINT slot, SIZE_T cpuHandle, UINT64 drawId, UINT64 captureSessionId,
@@ -3031,8 +2977,7 @@ bool DX12BindingTracker::RegisterCommandList(ID3D12GraphicsCommandList *commandL
 	AcquireSRWLockExclusive(&shard.lock);
 	const bool inserted = shard.states.try_emplace(commandList).second;
 	if (inserted) {
-		// Bump generation to invalidate any TLS-cached state pointers
-		// that may be invalidated by unordered_map rehash.
+		// Publish the insertion as a shard change to the TLS cache.
 		shard.generation++;
 	}
 	ReleaseSRWLockExclusive(&shard.lock);
@@ -3629,8 +3574,7 @@ void DX12BindingTracker::SetVertexBuffers(
 	CommandListBindingState *statePtr = GetOrResolveBindingState(commandList);
 	BindingShard &shard = DX12BindingTrackerState::Shards[tlsStateCache.shardIndex];
 	AcquireSRWLockExclusive(&shard.lock);
-	// Re-validate after lock: unordered_map may have rehashed while we were
-	// waiting on the lock (extremely rare, but generation guard handles it).
+	// Revalidate the shard generation after acquiring the exclusive lock.
 	if (tlsStateCache.shardGeneration != shard.generation) {
 		statePtr = &shard.states[commandList];
 		tlsStateCache.state = statePtr;

@@ -72,17 +72,13 @@ public:
 		UINT decodedWidth = 0;
 		UINT decodedHeight = 0;
 
-		hr = factory->CreateStream(&stream);
-		if (SUCCEEDED(hr) && stream) {
-			hr = stream->InitializeFromMemory(
-				const_cast<unsigned char*>(fileBytes.data()),
-				static_cast<DWORD>(fileBytes.size()));
-		}
-		if (SUCCEEDED(hr)) {
-			hr = factory->CreateDecoderFromStream(
-				stream, nullptr, WICDecodeMetadataCacheOnLoad, &decoder);
-		}
-		if (FAILED(hr) || !decoder) {
+		if (FAILED(factory->CreateStream(&stream)) || !stream) {
+			failReason = "wic_stream_unavailable";
+		} else if (FAILED(stream->InitializeFromMemory(
+				const_cast<unsigned char*>(fileBytes.data()), static_cast<DWORD>(fileBytes.size())))) {
+			failReason = "wic_stream_init_failed";
+		} else if (FAILED(factory->CreateDecoderFromStream(
+				stream, nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) || !decoder) {
 			failReason = "wic_no_decoder";
 		} else if (FAILED(decoder->GetFrame(0, &frame)) || !frame) {
 			failReason = "wic_no_frame";

@@ -135,62 +135,7 @@ static bool SameRecordValueAtSlot(const DescriptorRecord &dest, const Descriptor
 		dest.cpuHandle == destCpuHandle;
 }
 
-// ---- Unified current-value storage access ----
-// Every heap keeps either the materialized dense adapter (Dump/Hunt modes;
-// slots/occupied vectors) or the chunked dense store (normal Mod mode) as the
-// authoritative current value. These helpers dispatch on which one exists.
-
-static bool CurrentSlotStoragePresent(const DescriptorHeapRecord &heap, UINT slot)
-{
-	if (!heap.slots.empty())
-		return slot < heap.slots.size() && slot < heap.occupied.size();
-	return heap.chunkedSlots.ChunkExists(slot);
-}
-
-static const DescriptorRecord *CurrentSlotPtr(
-	const DescriptorHeapRecord &heap, UINT slot)
-{
-	if (!heap.slots.empty()) {
-		if (slot >= heap.slots.size() || slot >= heap.occupied.size())
-			return nullptr;
-		return &heap.slots[slot];
-	}
-	return heap.chunkedSlots.SlotPtr(slot);
-}
-
-static DescriptorRecord *CurrentSlotPtr(DescriptorHeapRecord &heap, UINT slot)
-{
-	if (!heap.slots.empty()) {
-		if (slot >= heap.slots.size() || slot >= heap.occupied.size())
-			return nullptr;
-		return &heap.slots[slot];
-	}
-	return heap.chunkedSlots.SlotPtr(slot);
-}
-
-static bool CurrentSlotOccupied(const DescriptorHeapRecord &heap, UINT slot)
-{
-	if (!heap.slots.empty()) {
-		return slot < heap.slots.size() && slot < heap.occupied.size() &&
-			heap.occupied[slot] != 0;
-	}
-	return heap.chunkedSlots.IsOccupied(slot);
-}
-
-static void SetCurrentSlotOccupied(DescriptorHeapRecord &heap, UINT slot, bool occupied)
-{
-	if (!heap.slots.empty()) {
-		if (slot < heap.occupied.size())
-			heap.occupied[slot] = occupied ? 1 : 0;
-		return;
-	}
-	heap.chunkedSlots.SetOccupied(slot, occupied);
-}
-
-// One-load slot access for the copy hot path. Resolves the chunk pointer (or
-// the dense-vector bounds) exactly once and reports storage presence and
-// occupancy together; the individual helpers above would re-load the chunk
-// pointer up to four times per slot.
+// Resolve the current descriptor and occupancy in one slot lookup.
 struct CurrentSlotAccess
 {
 	DescriptorRecord *value = nullptr; // non-null when the storage exists
@@ -223,10 +168,10 @@ static CurrentSlotAccess LoadCurrentSlotAccess(DescriptorHeapRecord &heap, UINT 
 	return access;
 }
 
-static CurrentSlotAccess LoadCurrentSlotAccess(const DescriptorHeapRecord &heap, UINT slot)
+static CurrentSlotAccess LoadCurrentSlotAccess(const DescriptorHeapRecord &heap, UINT slot, bool chunkedOnly)
 {
 	CurrentSlotAccess access;
-	if (!heap.slots.empty()) {
+	if (!chunkedOnly && !heap.slots.empty()) {
 		if (slot < heap.slots.size() && slot < heap.occupied.size()) {
 			access.value = const_cast<DescriptorRecord*>(&heap.slots[slot]);
 			access.occupancy = const_cast<uint8_t*>(&heap.occupied[slot]);
@@ -247,11 +192,11 @@ static CurrentSlotAccess LoadCurrentSlotAccess(const DescriptorHeapRecord &heap,
 }
 
 static bool CopyCurrentRecord(
-	const DescriptorHeapRecord &heap, UINT slot, DescriptorRecord *record)
+	const DescriptorHeapRecord &heap, UINT slot, DescriptorRecord *record, bool chunkedOnly = false)
 {
 	if (!record)
 		return false;
-	const CurrentSlotAccess access = LoadCurrentSlotAccess(heap, slot);
+	const CurrentSlotAccess access = LoadCurrentSlotAccess(heap, slot, chunkedOnly);
 	if (!access.occupied)
 		return false;
 	CopyRecordValueForSlot(record, *access.value, access.value->cpuHandle);
@@ -273,14 +218,15 @@ static StoreCurrentSlotResult StoreCurrentRecordIfChanged(
 	DescriptorHeapRecord *heap,
 	UINT slot,
 	const DescriptorRecord &source,
-	SIZE_T destCpuHandle)
+	SIZE_T destCpuHandle,
+	bool chunkedOnly = false)
 {
 	if (!heap || slot >= heap->desc.NumDescriptors)
 		return StoreCurrentSlotResult::Invalid;
 	// Resolve the slot storage exactly once: the individual accessors would
 	// re-load the chunk pointer up to four times per slot (presence, pointer,
 	// occupancy, then occupancy again on the write).
-	const CurrentSlotAccess access = LoadCurrentSlotAccess(*heap, slot);
+	const CurrentSlotAccess access = LoadCurrentSlotAccess(*heap, slot, chunkedOnly);
 	if (!access.value)
 		return StoreCurrentSlotResult::LockRequired;
 	if (access.occupied &&
@@ -314,7 +260,7 @@ static bool CanRecreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC 
 		view.SizeInBytes && view.SizeInBytes <= maxBytes && view.SizeInBytes % alignment == 0;
 }
 
-static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
+static CopyCurrentSlotResult CopyChunkedSlotIfChanged(
 	DescriptorHeapRecord *destHeap,
 	UINT destSlot,
 	const DescriptorHeapRecord &srcHeap,
@@ -332,14 +278,13 @@ static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 		return SourceMissingResult(destHeap, destSlot);
 	}
 
-	// Dense-to-dense direct copy: when both sides already have their slot
-	// storage (materialized adapter or allocated chunk), copy the record
+	// Chunk-to-chunk direct copy: when both slots already have storage, copy the record
 	// straight from the source slot to the destination slot in one pass. The
 	// previous flow went through a temporary DescriptorRecord
 	// (CopyCurrentRecord -> StoreCurrentRecordIfChanged), which paid the full
 	// field copy twice per descriptor. This mirrors RenderDoc's single
 	// dst.CopyFrom(src) per descriptor.
-	const CurrentSlotAccess src = LoadCurrentSlotAccess(srcHeap, srcSlot);
+	const CurrentSlotAccess src = LoadCurrentSlotAccess(srcHeap, srcSlot, true);
 	if (!src.occupied || (!recordCbvs && src.value->kindId == DescriptorKind::CBV_ID))
 		return SourceMissingResult(destHeap, destSlot);
 	if (publishedValueId)
@@ -351,7 +296,7 @@ static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 			destHeap->stateLocks->PublishedSlotValueEquals(destSlot, src.value->valueId))
 		return CopyCurrentSlotResult::Unchanged;
 
-	const CurrentSlotAccess dest = LoadCurrentSlotAccess(*destHeap, destSlot);
+	const CurrentSlotAccess dest = LoadCurrentSlotAccess(*destHeap, destSlot, true);
 	if (!dest.value)
 		return CopyCurrentSlotResult::LockRequired;
 	if (dest.occupied &&
@@ -366,11 +311,11 @@ static CopyCurrentSlotResult CopyCurrentSlotIfChanged(
 	return CopyCurrentSlotResult::Changed;
 }
 
-static bool EraseCurrentRecord(DescriptorHeapRecord *heap, UINT slot)
+static bool EraseCurrentRecord(DescriptorHeapRecord *heap, UINT slot, bool chunkedOnly = false)
 {
 	if (!heap)
 		return false;
-	const CurrentSlotAccess access = LoadCurrentSlotAccess(*heap, slot);
+	const CurrentSlotAccess access = LoadCurrentSlotAccess(*heap, slot, chunkedOnly);
 	if (!access.occupied)
 		return false;
 	const DX12DescriptorHistoryWrite history(*heap, slot, access.value, nullptr);
@@ -384,7 +329,7 @@ private:
 static CopyCurrentSlotResult SourceMissingResult(
 	DescriptorHeapRecord *destHeap, UINT destSlot)
 {
-	return EraseCurrentRecord(destHeap, destSlot) ?
+	return EraseCurrentRecord(destHeap, destSlot, true) ?
 		CopyCurrentSlotResult::SourceMissingDestinationErased :
 		CopyCurrentSlotResult::SourceMissingDestinationEmpty;
 }

@@ -95,6 +95,7 @@ add_library(DirectX12 SHARED
     Core/ModState/DX12ModIaReplacement.h
     Core/ModState/DX12PreSkinDispatchOverride.h
     Core/ModState/DX12PreSkinOutputResizeBinding.h
+    Core/DX12HashUtils.h
     Core/ModState/DX12PreSkinPlanUtils.h
     Core/ModState/DX12CommandRuntimeSnapshot.h
     Core/ModState/DX12CompiledPlans.h
@@ -337,7 +338,8 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     set_target_properties(dx12_submitted_texture_layouts PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/audit")
     add_test(NAME dx12_submitted_texture_layouts COMMAND dx12_submitted_texture_layouts)
     add_test(NAME dx12_preexisting_texture_queue COMMAND dx12_submitted_texture_layouts --preexisting-queue)
-    set_tests_properties(dx12_submitted_texture_layouts dx12_preexisting_texture_queue PROPERTIES TIMEOUT 60)
+    add_test(NAME dx12_texture_handoff_timeout COMMAND dx12_submitted_texture_layouts --handoff-timeout)
+    set_tests_properties(dx12_submitted_texture_layouts dx12_preexisting_texture_queue dx12_texture_handoff_timeout PROPERTIES TIMEOUT 60)
 
     add_executable(dx12_shader_model_audit tests/shader_model_bounds_audit.cpp)
     target_include_directories(dx12_shader_model_audit PRIVATE
@@ -374,6 +376,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
             "${PROJECT_SOURCE_DIR}/third_party/dxc/dxcompiler.dll"
             "${PROJECT_SOURCE_DIR}/third_party/dxc/dxil.dll" "$<TARGET_FILE_DIR:dx12_runtime_audit>"
         VERBATIM)
+    add_test(NAME dx12_json_fields COMMAND dx12_runtime_audit --json-fields)
     add_test(NAME dx12_runtime_audit COMMAND dx12_runtime_audit)
     add_test(NAME dx12_game_graphics_shaders COMMAND dx12_runtime_audit --game-graphics-shaders)
     add_test(NAME dx12_static_draw_abort COMMAND dx12_runtime_audit --static-draw-abort)

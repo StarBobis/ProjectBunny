@@ -117,6 +117,7 @@ public:
 	};
 	inline static SRWLOCK s_uploadLock = SRWLOCK_INIT;
 	inline static ID3D12CommandQueue *s_uploadQueue = nullptr;
+	inline static IUnknown *s_uploadDevice = nullptr;
 	inline static UploadChannelSlot s_uploadSlots[kUploadChannelSlots];
 	inline static ID3D12Fence *s_uploadFence = nullptr;
 	inline static UINT64 s_uploadFenceValue = 0;
@@ -156,11 +157,17 @@ public:
 
 	static bool EnsureUploadChannel(ID3D12Device *device)
 	{
-		if (s_uploadQueue && s_uploadFence &&
-		    s_uploadSlots[0].allocator && s_uploadSlots[0].list)
-			return true;
 		if (!device)
 			return false;
+		IUnknown *deviceIdentity = DX12Wrapper::Unwrap(device);
+		if (s_uploadQueue && s_uploadFence &&
+		    s_uploadSlots[0].allocator && s_uploadSlots[0].list) {
+			if (deviceIdentity == s_uploadDevice)
+				return true;
+			DX12_LOG("DX12TextureUpload", "stage=foreign_device,device=%p,owner=%p",
+				deviceIdentity, s_uploadDevice);
+			return false;
+		}
 		D3D12_COMMAND_QUEUE_DESC queueDesc = {};
 		queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
 		HRESULT hr = device->CreateCommandQueue(
@@ -198,6 +205,7 @@ public:
 				hr);
 			goto upload_channel_failed;
 		}
+		s_uploadDevice = deviceIdentity;
 		return true;
 
 	upload_channel_failed:
@@ -664,10 +672,8 @@ public:
 		DX12_LOG("DX12TextureUpload",
 			"stage=upload_call,resource=%S,tid=%lu",
 			resource->name.c_str(), GetCurrentThreadId());
-		// Upload on the private channel (DX11 immediate-context equivalent)
-		// instead of recording CopyTextureRegion + barrier into the game's
-		// command list. The CPU waits for the upload to complete, so the
-		// texture is in SRV state before the game ever submits.
+		// The private upload channel records the copy and transition. The game
+		// queue waits on the upload fence before it executes work using the SRV.
 		DX12MarkStage("tex_upload");
 		if (!ExecuteTextureUpload(
 				device, texture, upload, subresourceCount, layouts)) {

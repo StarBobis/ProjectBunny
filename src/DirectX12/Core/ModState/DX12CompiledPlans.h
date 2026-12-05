@@ -14,6 +14,7 @@
 //
 // Include Core/DX12ModState.h (or its umbrella Core/DX12Core.h).
 #include "../DX12Core.h"
+#include "../DX12HashUtils.h"
 #include "DX12RecordingCondition.h"
 
 #include <cstdint>
@@ -21,11 +22,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-
-// FNV-style mixing used by the target-cache key hash below. Defined in
-// ModRuntime/DX12ModRuntimeLoad.cpp.
-uint64_t HashCombine64(uint64_t hash, uint64_t value);
-
 
 class DX12CompiledVertexResourceBinding
 
@@ -74,8 +70,8 @@ public:
 		Bunny::CommandListTarget target;
 		std::wstring resource;
 		bool preserveSrvOnNull = false;
-		DX12ModIaReplacement::DrawCall draw;
-		DX12ModIaReplacement::DispatchCall dispatch;
+		// Draw and Dispatch index their respective payload vectors.
+		size_t actionIndex = 0;
 	};
 
 	bool unsupported = false;
@@ -153,15 +149,6 @@ public:
 	std::vector<DX12CompiledVertexResourceBinding> vertexResources;
 	std::vector<DX12ModIaReplacement::DrawCall> draws;
 	std::vector<DX12ModIaReplacement::DispatchCall> dispatches;
-
-	bool NeedsResidentIaState() const
-	{
-		return !indexResource.empty() ||
-			!vertexResources.empty() ||
-			(hasMainActionPlan && mainActionPlan.NeedsResidentIaState()) ||
-			(hasPreCommandListPlan && preCommandListPlan.NeedsResidentIaState()) ||
-			(hasPostCommandListPlan && postCommandListPlan.NeedsResidentIaState());
-	}
 };
 
 

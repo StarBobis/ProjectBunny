@@ -97,8 +97,6 @@ void ReadPresetSettings(Presets &presets, const IniDocument &ini, std::vector<st
 				Keys::ReadTransitions(binding, key, value(*entry), entry->iniNamespace, &warnings, huntingMode, &declarations);
 		if (const auto *entry = setting(L"condition")) {
 			auto text = value(*entry);
-			if (text.size() >= MAX_PATH)
-				text.resize(MAX_PATH - 1);
 			bool usesWindow = false;
 			if (Vm::ValidKeyCondition(text, entry->iniNamespace, usesWindow, &declarations)) {
 				binding.condition = std::move(text);

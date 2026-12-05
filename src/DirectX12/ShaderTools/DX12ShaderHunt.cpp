@@ -501,36 +501,6 @@ void DX12HuntRecordDispatch(ID3D12GraphicsCommandList *commandList)
 	ReleaseSRWLockExclusive(&shard.lock);
 }
 
-void DX12HuntRecordExecuteIndirect(ID3D12GraphicsCommandList *commandList)
-{
-	const auto target = gSearchTarget.load(std::memory_order_acquire);
-	if (!DX12HuntIsEnabled() || !commandList ||
-		(target != HuntCopyTarget::VS && target != HuntCopyTarget::PS && target != HuntCopyTarget::CS))
-		return;
-
-	const DX12SimulateContext *runtimeState =
-		DX12CommandListRuntime::GetStatePtrFast(commandList);
-	ID3D12PipelineState *pipelineState = runtimeState ? runtimeState->pipelineState : nullptr;
-	DX12PsoShaderInfo info = {};
-	const bool hasInfo = pipelineState &&
-		DX12GetPipelineStateShaderInfo(pipelineState, &info);
-
-	HuntVisitsShard &shard = HuntVisitsShardFor(commandList);
-	AcquireSRWLockExclusive(&shard.lock);
-	if (DX12HuntIsEnabled() && gSearchTarget.load(std::memory_order_acquire) == target) {
-		HuntCommandListVisits &visits = shard.entries[commandList];
-		if (hasInfo) {
-			if (target == HuntCopyTarget::VS && info.hasVS)
-				visits.vs.insert(info.vs);
-			if (target == HuntCopyTarget::PS && info.hasPS)
-				visits.ps.insert(info.ps);
-			if (target == HuntCopyTarget::CS && info.hasCS)
-				visits.cs.insert(info.cs);
-		}
-	}
-	ReleaseSRWLockExclusive(&shard.lock);
-}
-
 bool DX12HuntShouldSkipDraw(
 	ID3D12GraphicsCommandList *commandList, bool indexed,
 	UINT vertexCount, UINT indexCount, UINT firstVertex, UINT firstIndex,

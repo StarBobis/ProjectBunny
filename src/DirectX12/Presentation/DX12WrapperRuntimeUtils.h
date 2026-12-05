@@ -553,21 +553,22 @@ public:
 			DX12BindingTracker::SubmitCommandList(baseList);
 	}
 
-	static HRESULT PresentDirect(
-		IDXGISwapChain *swapChain,
-		UINT syncInterval,
-		UINT flags)
+	template <bool Extended, typename InvokePresent>
+	static HRESULT PresentDirectImpl(
+		IDXGISwapChain *swapChain, UINT syncInterval, UINT flags, InvokePresent invokePresent)
 	{
+		constexpr const char *api = Extended ? "Present1" : "Present";
+		constexpr const char *wrapper = Extended ? "Present1Wrapper" : "PresentWrapper";
 		DX12_PROF_SCOPE_NAMED(_profile_timer, "Present");
 		if (!swapChain)
 			return DXGI_ERROR_INVALID_CALL;
 		if (DX12InternalReplayState::IsActive()) {
 			DX12_PROF_PAUSE(_profile_timer);
-			return swapChain->Present(syncInterval, flags);
+			return invokePresent();
 		}
 		if (flags & DXGI_PRESENT_TEST) {
 			DX12_PROF_PAUSE(_profile_timer);
-			return swapChain->Present(syncInterval, flags);
+			return invokePresent();
 		}
 		// Breadcrumb covers the primary-swapchain check too. That check QIs the
 		// native swap chain and takes the primary-selection lock, and it is the
@@ -576,16 +577,16 @@ public:
 		// game's own frame code, which is exactly the ambiguity that made the
 		// swapchain-recreation hang unattributable.
 		DX12MarkStage("present_primary_check");
-		if (!DXGIHookRuntime::IsPrimarySwapChain("PresentWrapper", swapChain)) {
+		if (!DXGIHookRuntime::IsPrimarySwapChain(wrapper, swapChain)) {
 			DX12_PROF_PAUSE(_profile_timer);
-			return swapChain->Present(syncInterval, flags);
+			return invokePresent();
 		}
 		DX12MarkStage("present_enter");
 		const auto renderedAtEntry = DX12RuntimeState::RenderedSubmissionSerial();
 		const uint64_t frameTicks = DX12RuntimeState::BeginPresent();
 		DX12ResourceDumpGpuCopy::DrainRetiredCopies();
 
-		DX12_PROF_FRAME_ENTER("PresentWrapper", swapChain);
+		const auto frameTiming = DX12DiagProf::FrameEnter();
 		DX12_DIAG_QPC(sliceBegin);
 		// Load even on the skipAll path, before sampling keys under the new input policy.
 		DX12Runtime::PreparePresent();
@@ -597,8 +598,8 @@ public:
 		static volatile LONG firstPresentLog = 0;
 		if (InterlockedCompareExchange(&firstPresentLog, 1, 0) == 0)
 			DX12_LOG_FLUSH("DX12PresentFirst",
-				"\"api\":\"Present\",\"stage\":\"wrapper_enter\",\"swapchain\":\"%p\",\"sync\":%u,\"flags\":\"0x%x\",\"skipAll\":%ld",
-				swapChain, syncInterval, flags, DX12HotPathState::skipAll.load());
+				"\"api\":\"%s\",\"stage\":\"wrapper_enter\",\"swapchain\":\"%p\",\"sync\":%u,\"flags\":\"0x%x\",\"skipAll\":%ld",
+				api, swapChain, syncInterval, flags, DX12HotPathState::skipAll.load());
 
 		if (DX12HotPathState::skipAll) {
 			// Nothing needs draw/state/copy hooks this frame, which is also the
@@ -621,15 +622,15 @@ public:
 			DX12_PROF_ADD_US("Present.prof_hud_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12_DIAG_QPC_RESET(sliceBegin);
 			DX12_PROF_PAUSE(_profile_timer);
-			HRESULT skipHr = swapChain->Present(syncInterval, flags);
+			HRESULT skipHr = invokePresent();
 			DX12_PROF_RESUME(_profile_timer);
 			DX12_PROF_ADD_US("Present.original_present_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			if (FAILED(skipHr)) {
 				ID3D12Device *failedDevice = nullptr;
 				if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&failedDevice))) && failedDevice) {
 					DX12_LOG_FLUSH("DX12PresentDiag",
-						"event=present_failed api=Present skipAll=1 hr=0x%lx removedReason=0x%lx",
-						static_cast<unsigned long>(skipHr),
+						"event=present_failed api=%s skipAll=1 hr=0x%lx removedReason=0x%lx",
+						api, static_cast<unsigned long>(skipHr),
 						static_cast<unsigned long>(failedDevice->GetDeviceRemovedReason()));
 					failedDevice->Release();
 				}
@@ -642,12 +643,13 @@ public:
 					DX12ModProcessIdleFrameKeys(swapChain, input);
 			DX12HotPathState::Update();
 			DX12_PROF_ADD_US("Present.post_original_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
-			DX12_PROF_FRAME_LEAVE("PresentWrapper", swapChain, skipHr);
+			DX12DiagProf::FrameLeave(frameTiming, wrapper, swapChain, skipHr);
 			DX12ModRunPresentPhase(swapChain, presentCall, true);
 			return skipHr;
 		}
 
-		DX12_PROF_STAGE_BEGIN(Present);
+		if constexpr (!Extended)
+			DX12_PROF_STAGE_BEGIN(Present);
 
 		DX12_DIAG_QPC_RESET(sliceBegin);
 		const UINT64 dumpFrame = DXGIHookRuntime::EndFrameAnalysisAtPresent();
@@ -667,27 +669,28 @@ public:
 		if (presentCall.settlePresetsAfterOverlay)
 			DX12ModProcessIdleFrameKeys(swapChain, input);
 		DX12_PROF_ADD_US("Present.overlay_text", DX12_DIAG_ELAPSED_US(sliceBegin));
-				DX12_DIAG_QPC(presentBegin);
+		DX12_DIAG_QPC(presentBegin);
 		DX12_PROF_PAUSE(_profile_timer);
 		DX12MarkStage("present_original_call");
-		HRESULT hr = swapChain->Present(syncInterval, flags);
+		HRESULT hr = invokePresent();
 		DX12_PROF_RESUME(_profile_timer);
 		DX12MarkStage("present_original_done");
 		DX12_PROF_ADD_US("Present.original_present", DX12_DIAG_ELAPSED_US(presentBegin));
-						if (FAILED(hr)) {
+		if (FAILED(hr)) {
 			ID3D12Device *failedDevice = nullptr;
 			if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&failedDevice))) && failedDevice) {
 				DX12_LOG_FLUSH("DX12PresentDiag",
-					"event=present_failed api=Present skipAll=0 hr=0x%lx removedReason=0x%lx",
-					static_cast<unsigned long>(hr),
+					"event=present_failed api=%s skipAll=0 hr=0x%lx removedReason=0x%lx",
+					api, static_cast<unsigned long>(hr),
 					static_cast<unsigned long>(failedDevice->GetDeviceRemovedReason()));
 				failedDevice->Release();
 			}
 			DX12_PROF_FINISH(_profile_timer);
-			DX12_PROF_STAGE_END(Present);
+			if constexpr (!Extended)
+				DX12_PROF_STAGE_END(Present);
 			if (dumpShaders)
 				DXGIHookRuntime::FinishShaderDumpCapture();
-			DX12_PROF_FRAME_LEAVE("PresentWrapper", swapChain, hr);
+			DX12DiagProf::FrameLeave(frameTiming, wrapper, swapChain, hr);
 			DX12ModRunPresentPhase(swapChain, presentCall, true);
 			DX12MarkStage("present_leave");
 			return hr;
@@ -697,7 +700,7 @@ public:
 		DXGIHookRuntime::RunPostPresentRuntime(swapChain);
 		DX12_PROF_ADD_US("Present.post_original_runtime", DX12_DIAG_ELAPSED_US(sliceBegin));
 
-				DX12_DIAG_QPC_RESET(sliceBegin);
+		DX12_DIAG_QPC_RESET(sliceBegin);
 		DX12ModBeginFrame(swapChain, input, keysProcessed);
 		DX12ModRunPresentPhase(swapChain, presentCall, true);
 		DX12_PROF_ADD_US("Present.mod_begin_frame", DX12_DIAG_ELAPSED_US(sliceBegin));
@@ -707,157 +710,26 @@ public:
 		DX12_PROF_ADD_US("Present.capture_complete_or_begin", DX12_DIAG_ELAPSED_US(sliceBegin));
 		DX12_DIAG_QPC_RESET(sliceBegin);
 		DX12_PROF_FINISH(_profile_timer);
-		DX12_PROF_STAGE_END(Present);
+		if constexpr (!Extended)
+			DX12_PROF_STAGE_END(Present);
 		DX12_PROF_ADD_US("Present.profiling_and_hotpath_flush", DX12_DIAG_ELAPSED_US(sliceBegin));
-				DX12_PROF_FRAME_LEAVE("PresentWrapper", swapChain, hr);
+		DX12DiagProf::FrameLeave(frameTiming, wrapper, swapChain, hr);
 		DX12MarkStage("present_leave");
 		return hr;
 	}
 
+	static HRESULT PresentDirect(IDXGISwapChain *swapChain, UINT syncInterval, UINT flags)
+	{
+		return PresentDirectImpl<false>(swapChain, syncInterval, flags,
+			[=] { return swapChain->Present(syncInterval, flags); });
+	}
+
 	static HRESULT Present1Direct(
-		IDXGISwapChain1 *swapChain,
-		UINT syncInterval,
-		UINT flags,
+		IDXGISwapChain1 *swapChain, UINT syncInterval, UINT flags,
 		const DXGI_PRESENT_PARAMETERS *presentParameters)
 	{
-		DX12_PROF_SCOPE_NAMED(_profile_timer, "Present");
-		if (!swapChain)
-			return DXGI_ERROR_INVALID_CALL;
-		if (DX12InternalReplayState::IsActive()) {
-			DX12_PROF_PAUSE(_profile_timer);
-			return swapChain->Present1(syncInterval, flags, presentParameters);
-		}
-		if (flags & DXGI_PRESENT_TEST) {
-			DX12_PROF_PAUSE(_profile_timer);
-			return swapChain->Present1(syncInterval, flags, presentParameters);
-		}
-		// See the Present wrapper: the primary-swapchain check gets its own
-		// breadcrumb so a stall inside it is attributable.
-		DX12MarkStage("present_primary_check");
-		if (!DXGIHookRuntime::IsPrimarySwapChain("Present1Wrapper", swapChain)) {
-			DX12_PROF_PAUSE(_profile_timer);
-			return swapChain->Present1(syncInterval, flags, presentParameters);
-		}
-		DX12MarkStage("present_enter");
-		const auto renderedAtEntry = DX12RuntimeState::RenderedSubmissionSerial();
-		const uint64_t frameTicks = DX12RuntimeState::BeginPresent();
-		DX12ResourceDumpGpuCopy::DrainRetiredCopies();
-
-		DX12_PROF_FRAME_ENTER("Present1Wrapper", swapChain);
-		DX12_DIAG_QPC(sliceBegin);
-		// Load even on the skipAll path, before sampling keys under the new input policy.
-		DX12Runtime::PreparePresent();
-		DX12PresentCall presentCall;
-		std::optional<DX12FrameInput> input;
-		bool keysProcessed;
-		const bool composed = RunPresentPre(swapChain, presentCall, input, keysProcessed);
-
-		static volatile LONG firstPresent1Log = 0;
-		if (InterlockedCompareExchange(&firstPresent1Log, 1, 0) == 0)
-			DX12_LOG_FLUSH("DX12PresentFirst",
-				"\"api\":\"Present1\",\"stage\":\"wrapper_enter\",\"swapchain\":\"%p\",\"sync\":%u,\"flags\":\"0x%x\",\"skipAll\":%ld",
-				swapChain, syncInterval, flags, DX12HotPathState::skipAll.load());
-
-		if (DX12HotPathState::skipAll) {
-			// See the Present wrapper above: hunting text and mod overlay stay
-			// out of skipAll, while the profiling HUD is admitted once its GPU
-			// objects already exist.
-			DX12_DIAG_QPC_RESET(sliceBegin);
-			if (!composed && DX12NativeOverlayReady(swapChain))
-				DX12PresentOverlayCompose(swapChain);
-			if (presentCall.settlePresetsAfterOverlay)
-				DX12ModProcessIdleFrameKeys(swapChain, input);
-			DX12_PROF_ADD_US("Present.prof_hud_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
-			DX12_DIAG_QPC_RESET(sliceBegin);
-			DX12_PROF_PAUSE(_profile_timer);
-			HRESULT skipHr = swapChain->Present1(syncInterval, flags, presentParameters);
-			DX12_PROF_RESUME(_profile_timer);
-			DX12_PROF_ADD_US("Present.original_present_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
-			if (FAILED(skipHr)) {
-				ID3D12Device *failedDevice = nullptr;
-				if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&failedDevice))) && failedDevice) {
-					DX12_LOG_FLUSH("DX12PresentDiag",
-						"event=present_failed api=Present1 skipAll=1 hr=0x%lx removedReason=0x%lx",
-						static_cast<unsigned long>(skipHr),
-						static_cast<unsigned long>(failedDevice->GetDeviceRemovedReason()));
-					failedDevice->Release();
-				}
-			}
-			DX12_DIAG_QPC_RESET(sliceBegin);
-			DX12RuntimeState::IncrementPresentCount(frameTicks, SUCCEEDED(skipHr) ? renderedAtEntry : 0);
-			DXGIHookRuntime::RunPostPresentRuntime(swapChain);
-			if (SUCCEEDED(skipHr))
-				if (!keysProcessed)
-					DX12ModProcessIdleFrameKeys(swapChain, input);
-			DX12HotPathState::Update();
-			DX12_PROF_ADD_US("Present.post_original_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
-			DX12_PROF_FRAME_LEAVE("Present1Wrapper", swapChain, skipHr);
-			DX12ModRunPresentPhase(swapChain, presentCall, true);
-			return skipHr;
-		}
-
-
-		DX12_DIAG_QPC_RESET(sliceBegin);
-		const UINT64 dumpFrame = DXGIHookRuntime::EndFrameAnalysisAtPresent();
-		if (DX12FrameAnalysis::IsCapturing())
-			DX12FrameAnalysis::LogJsonFunc("FrameCaptureContinue",
-				"\"present\":%ld", DX12RuntimeState::GetPresentCount());
-		const bool dumpShaders = DX12ShaderDumpEndCapture();
-		DX12_PROF_ADD_US("Present.capture_bookkeeping", DX12_DIAG_ELAPSED_US(sliceBegin));
-		DX12_DIAG_QPC_RESET(sliceBegin);
-		// Every overlay source for this frame - the mod [Present] custom
-		// elements, the hunting text, transient notices and the profiling HUD -
-		// is composed into ONE command list and submitted with ONE
-		// ExecuteCommandLists, after the game's rendering and before the
-		// original Present (DX11 parity).
-		if (!composed)
-			DX12PresentOverlayCompose(swapChain);
-		if (presentCall.settlePresetsAfterOverlay)
-			DX12ModProcessIdleFrameKeys(swapChain, input);
-		DX12_PROF_ADD_US("Present.overlay_text", DX12_DIAG_ELAPSED_US(sliceBegin));
-				DX12_DIAG_QPC(presentBegin);
-		DX12_PROF_PAUSE(_profile_timer);
-		DX12MarkStage("present_original_call");
-		HRESULT hr = swapChain->Present1(syncInterval, flags, presentParameters);
-		DX12_PROF_RESUME(_profile_timer);
-		DX12MarkStage("present_original_done");
-		DX12_PROF_ADD_US("Present.original_present", DX12_DIAG_ELAPSED_US(presentBegin));
-						if (FAILED(hr)) {
-			ID3D12Device *failedDevice = nullptr;
-			if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&failedDevice))) && failedDevice) {
-				DX12_LOG_FLUSH("DX12PresentDiag",
-					"event=present_failed api=Present1 skipAll=0 hr=0x%lx removedReason=0x%lx",
-					static_cast<unsigned long>(hr),
-					static_cast<unsigned long>(failedDevice->GetDeviceRemovedReason()));
-				failedDevice->Release();
-			}
-			DX12_PROF_FINISH(_profile_timer);
-			if (dumpShaders)
-				DXGIHookRuntime::FinishShaderDumpCapture();
-			DX12_PROF_FRAME_LEAVE("Present1Wrapper", swapChain, hr);
-			DX12ModRunPresentPhase(swapChain, presentCall, true);
-			DX12MarkStage("present_leave");
-			return hr;
-		}
-		DX12_DIAG_QPC_RESET(sliceBegin);
-		DX12RuntimeState::IncrementPresentCount(frameTicks, renderedAtEntry);
-		DXGIHookRuntime::RunPostPresentRuntime(swapChain);
-		DX12_PROF_ADD_US("Present.post_original_runtime", DX12_DIAG_ELAPSED_US(sliceBegin));
-
-				DX12_DIAG_QPC_RESET(sliceBegin);
-		DX12ModBeginFrame(swapChain, input, keysProcessed);
-		DX12ModRunPresentPhase(swapChain, presentCall, true);
-		DX12_PROF_ADD_US("Present.mod_begin_frame", DX12_DIAG_ELAPSED_US(sliceBegin));
-
-		DX12_DIAG_QPC_RESET(sliceBegin);
-		DXGIHookRuntime::CompleteCaptureOrBeginNext(swapChain, dumpFrame, dumpShaders);
-		DX12_PROF_ADD_US("Present.capture_complete_or_begin", DX12_DIAG_ELAPSED_US(sliceBegin));
-		DX12_DIAG_QPC_RESET(sliceBegin);
-		DX12_PROF_FINISH(_profile_timer);
-		DX12_PROF_ADD_US("Present.profiling_and_hotpath_flush", DX12_DIAG_ELAPSED_US(sliceBegin));
-				DX12_PROF_FRAME_LEAVE("Present1Wrapper", swapChain, hr);
-		DX12MarkStage("present_leave");
-		return hr;
+		return PresentDirectImpl<true>(swapChain, syncInterval, flags,
+			[=] { return swapChain->Present1(syncInterval, flags, presentParameters); });
 	}
 
 	static HRESULT Present(
@@ -1209,18 +1081,6 @@ public:
 			DX12Mcp::Record(DX12Mcp::Operation::Wait, nullptr, queue, unwrappedFence, 0, 0, 0, value);
 		DX12_PROF_ADD_US("Fence.op", DX12_DIAG_ELAPSED_US(begin));
 		return hr;
-	}
-
-	static HRESULT ResetCommandList(
-		ID3D12GraphicsCommandList *commandList,
-		ID3D12CommandAllocator *allocator,
-		ID3D12PipelineState *initialState,
-		DX12CommandListHookSignatures::ResetCommandList original)
-	{
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		return DX12WrapperRuntimeUtils::ResetCommandList(
-			commandList, runtimeState, allocator, initialState, original);
 	}
 
 	static HRESULT ResetCommandList(
@@ -1682,13 +1542,13 @@ public:
 		// view. Keep the DX12 resident IA capture, but avoid constructing two
 		// full temporary view arrays and walking both redirect pipelines.
 		bool hasStaticReplacements = false;
-		bool hasPreSkinResizeBindings = false;
+		bool hasPreSkinResizeTargets = false;
 		{
 			DX12_PROF_STAGE_SCOPE(IaBindRedirectPredicates);
 			hasStaticReplacements = DX12HasStaticIaReplacements();
-			hasPreSkinResizeBindings = DX12ModHasPreSkinOutputResizeBindings();
+			hasPreSkinResizeTargets = DX12ModHasPreSkinIaRedirectTargets();
 		}
-		if (!hasStaticReplacements && !hasPreSkinResizeBindings) {
+		if (!hasStaticReplacements && !hasPreSkinResizeTargets) {
 			DX12_PROF_COUNT("Rm.IaBindFastPath");
 			bool changed = false;
 			{
@@ -1787,9 +1647,7 @@ public:
 		// Probe-only PreSkin still needs the live compute state, but it can use
 		// the lightweight runtime resident path instead of the heavy tracker.
 		return DX12HotPathState::skipAll &&
-			!(DX12HotPathState::HookWorkFlags &
-				(DX12HotPathState::FLAG_PRE_SKIN_PROBE |
-				 DX12HotPathState::FLAG_PRE_SKIN_BINDING_TRACK));
+			!DX12HotPathState::NeedsPreSkinComputeBinding(DX12HotPathState::HookWorkFlags);
 	}
 
 	static bool ShouldSkipGraphicsBinding()
@@ -1797,33 +1655,6 @@ public:
 		// Graphics root tracking is only needed for heavy capture modes or
 		// descriptor-aware Mod work. Plain shader replacement can forward calls.
 		return DX12HotPathState::skipGraphicsBindings != 0;
-	}
-
-	static void SetDescriptorHeaps(
-		ID3D12GraphicsCommandList *commandList,
-		UINT count,
-		ID3D12DescriptorHeap *const *heaps)
-	{
-		DX12SimulateContext *runtimeState = nullptr;
-		if (!ShouldSkipComputeBinding())
-			runtimeState = DX12CommandListRuntime::GetStatePtrFast(commandList);
-		DX12WrapperRuntimeUtils::SetDescriptorHeaps(commandList, runtimeState, count, heaps);
-	}
-
-	static void SetDescriptorHeaps(
-		ID3D12GraphicsCommandList *commandList,
-		DX12SimulateContext *runtimeState,
-		UINT count,
-		ID3D12DescriptorHeap *const *heaps)
-	{
-		DX12_PROF_API_SCOPE(SetDescriptorHeaps);
-		DX12_PROF_STAGE_BEGIN(DescriptorHeaps);
-		if (!ShouldSkipComputeBinding()) {
-			DX12CommandListComputeBindingFlow::CaptureDescriptorHeaps(
-				commandList, runtimeState, count, heaps);
-		}
-		commandList->SetDescriptorHeaps(count, heaps);
-		DX12_PROF_STAGE_END(DescriptorHeaps);
 	}
 
 	static void SetComputeRootSignature(
@@ -1856,7 +1687,7 @@ public:
 				DX12CommandListComputeBindingFlow::
 					RestoreDeferredReplacementsBeforeBindingMutation(commandList);
 				bool changed = true;
-				if (DX12HotPathState::NeedsComputeResidentBindingState(hookFlags))
+				if (DX12HotPathState::NeedsComputeResidentDescriptorState(hookFlags))
 					changed = DX12CommandListRuntime::RememberComputeRootSignature(
 						runtimeState, unwrapped);
 				if (!changed)
@@ -2004,224 +1835,6 @@ public:
 			if (original) original(commandList, rootParameterIndex, baseDescriptor);
 			else commandList->SetGraphicsRootDescriptorTable(rootParameterIndex, baseDescriptor);
 		}
-	}
-
-	static void SetComputeRootConstantBufferView(
-		ID3D12GraphicsCommandList *commandList,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		DX12WrapperRuntimeUtils::SetComputeRootConstantBufferView(
-			commandList, runtimeState, rootParameterIndex, bufferLocation);
-	}
-
-	static void SetComputeRootConstantBufferView(
-		ID3D12GraphicsCommandList *commandList,
-		DX12SimulateContext *runtimeState,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		// Kept deliberately: the four *RootDescriptor helpers share one
-		// Api.SetCompute/GraphicsRootDescriptor bucket, so this per-helper scope
-		// is the only thing that splits CBV/SRV/UAV cost apart. The five
-		// DX12_PROF_FUNCTION scopes that merely duplicated an adjacent API scope
-		// of the same name were removed.
-		DX12_PROF_FUNCTION(SetComputeRootConstantBufferView);
-		DX12_PROF_API_SCOPE(SetComputeRootDescriptor);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags;
-		if (DX12HotPathState::NeedsComputeResidentBindingState(flags)) {
-			if (runtimeState)
-				DX12CommandListRuntime::RememberComputeRootDescriptor(
-					runtimeState, rootParameterIndex,
-					D3D12_ROOT_PARAMETER_TYPE_CBV, bufferLocation);
-			else
-				DX12CommandListRuntime::RememberComputeRootDescriptor(
-					commandList, rootParameterIndex,
-					D3D12_ROOT_PARAMETER_TYPE_CBV, bufferLocation);
-		}
-		if (!ShouldSkipComputeBinding()) {
-			DX12CommandListStateCapture::ComputeRootDescriptor(
-				commandList, runtimeState, rootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_CBV, bufferLocation);
-		}
-		commandList->SetComputeRootConstantBufferView(rootParameterIndex, bufferLocation);
-	}
-
-	static void SetGraphicsRootConstantBufferView(
-		ID3D12GraphicsCommandList *commandList,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		DX12WrapperRuntimeUtils::SetGraphicsRootConstantBufferView(
-			commandList, runtimeState, rootParameterIndex, bufferLocation);
-	}
-
-	static void SetGraphicsRootConstantBufferView(
-		ID3D12GraphicsCommandList *commandList,
-		DX12SimulateContext *runtimeState,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		DX12_PROF_FUNCTION(SetGraphicsRootConstantBufferView);
-		DX12_PROF_API_SCOPE(SetGraphicsRootDescriptor);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags;
-		if (DX12HotPathState::NeedsGraphicsResidentRootDescriptorState(flags) ||
-			DX12HotPathState::NeedsGraphicsTrackedBindingCapture(flags)) {
-			DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
-				commandList,
-				runtimeState,
-				rootParameterIndex,
-				D3D12_ROOT_PARAMETER_TYPE_CBV,
-				bufferLocation,
-				true,
-				"ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView");
-		}
-		commandList->SetGraphicsRootConstantBufferView(rootParameterIndex, bufferLocation);
-	}
-
-	static void SetComputeRootShaderResourceView(
-		ID3D12GraphicsCommandList *commandList,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		DX12WrapperRuntimeUtils::SetComputeRootShaderResourceView(
-			commandList, runtimeState, rootParameterIndex, bufferLocation);
-	}
-
-	static void SetComputeRootShaderResourceView(
-		ID3D12GraphicsCommandList *commandList,
-		DX12SimulateContext *runtimeState,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		DX12_PROF_FUNCTION(SetComputeRootShaderResourceView);
-		DX12_PROF_API_SCOPE(SetComputeRootDescriptor);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags;
-		if (DX12HotPathState::NeedsComputeResidentBindingState(flags)) {
-			if (runtimeState)
-				DX12CommandListRuntime::RememberComputeRootDescriptor(
-					runtimeState, rootParameterIndex,
-					D3D12_ROOT_PARAMETER_TYPE_SRV, bufferLocation);
-			else
-				DX12CommandListRuntime::RememberComputeRootDescriptor(
-					commandList, rootParameterIndex,
-					D3D12_ROOT_PARAMETER_TYPE_SRV, bufferLocation);
-		}
-		if (!ShouldSkipComputeBinding()) {
-			DX12CommandListStateCapture::ComputeRootDescriptor(
-				commandList, runtimeState, rootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_SRV, bufferLocation);
-		}
-		commandList->SetComputeRootShaderResourceView(rootParameterIndex, bufferLocation);
-	}
-
-	static void SetGraphicsRootShaderResourceView(
-		ID3D12GraphicsCommandList *commandList,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		DX12WrapperRuntimeUtils::SetGraphicsRootShaderResourceView(
-			commandList, runtimeState, rootParameterIndex, bufferLocation);
-	}
-
-	static void SetGraphicsRootShaderResourceView(
-		ID3D12GraphicsCommandList *commandList,
-		DX12SimulateContext *runtimeState,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		DX12_PROF_FUNCTION(SetGraphicsRootShaderResourceView);
-		DX12_PROF_API_SCOPE(SetGraphicsRootDescriptor);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags;
-		if (DX12HotPathState::NeedsGraphicsResidentRootDescriptorState(flags) ||
-			DX12HotPathState::NeedsGraphicsTrackedBindingCapture(flags)) {
-			DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
-				commandList,
-				runtimeState,
-				rootParameterIndex,
-				D3D12_ROOT_PARAMETER_TYPE_SRV,
-				bufferLocation,
-				true,
-				"ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView");
-		}
-		commandList->SetGraphicsRootShaderResourceView(rootParameterIndex, bufferLocation);
-	}
-
-	static void SetComputeRootUnorderedAccessView(
-		ID3D12GraphicsCommandList *commandList,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		DX12WrapperRuntimeUtils::SetComputeRootUnorderedAccessView(
-			commandList, runtimeState, rootParameterIndex, bufferLocation);
-	}
-
-	static void SetComputeRootUnorderedAccessView(
-		ID3D12GraphicsCommandList *commandList,
-		DX12SimulateContext *runtimeState,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		DX12_PROF_FUNCTION(SetComputeRootUnorderedAccessView);
-		DX12_PROF_API_SCOPE(SetComputeRootDescriptor);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags;
-		if (DX12HotPathState::NeedsComputeResidentBindingState(flags)) {
-			if (runtimeState)
-				DX12CommandListRuntime::RememberComputeRootDescriptor(
-					runtimeState, rootParameterIndex,
-					D3D12_ROOT_PARAMETER_TYPE_UAV, bufferLocation);
-			else
-				DX12CommandListRuntime::RememberComputeRootDescriptor(
-					commandList, rootParameterIndex,
-					D3D12_ROOT_PARAMETER_TYPE_UAV, bufferLocation);
-		}
-		if (!ShouldSkipComputeBinding()) {
-			DX12CommandListStateCapture::ComputeRootDescriptor(
-				commandList, runtimeState, rootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_UAV, bufferLocation);
-		}
-		commandList->SetComputeRootUnorderedAccessView(rootParameterIndex, bufferLocation);
-	}
-
-	static void SetGraphicsRootUnorderedAccessView(
-		ID3D12GraphicsCommandList *commandList,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		DX12SimulateContext *runtimeState =
-			DX12CommandListRuntime::GetStatePtrFast(commandList);
-		DX12WrapperRuntimeUtils::SetGraphicsRootUnorderedAccessView(
-			commandList, runtimeState, rootParameterIndex, bufferLocation);
-	}
-
-	static void SetGraphicsRootUnorderedAccessView(
-		ID3D12GraphicsCommandList *commandList,
-		DX12SimulateContext *runtimeState,
-		UINT rootParameterIndex,
-		D3D12_GPU_VIRTUAL_ADDRESS bufferLocation)
-	{
-		DX12_PROF_FUNCTION(SetGraphicsRootUnorderedAccessView);
-		DX12_PROF_API_SCOPE(SetGraphicsRootDescriptor);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags;
-		if (DX12HotPathState::NeedsGraphicsResidentRootDescriptorState(flags) ||
-			DX12HotPathState::NeedsGraphicsTrackedBindingCapture(flags)) {
-			DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
-				commandList,
-				runtimeState,
-				rootParameterIndex,
-				D3D12_ROOT_PARAMETER_TYPE_UAV,
-				bufferLocation,
-				true,
-				"ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView");
-		}
-		commandList->SetGraphicsRootUnorderedAccessView(rootParameterIndex, bufferLocation);
 	}
 
 	static void IASetPrimitiveTopology(

@@ -428,7 +428,7 @@ private:
 				}
 			}
 		});
-		return sCompilerModule != nullptr && sCreateInstance != nullptr;
+		return sCompilerModule != nullptr && sCreateInstance != nullptr && sUtils != nullptr;
 	}
 
 	static DX12CustomShaderBytecode RunDxcCompiler(

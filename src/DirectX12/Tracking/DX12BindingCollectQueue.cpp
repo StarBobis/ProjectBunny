@@ -463,16 +463,19 @@ void DX12BindingCollectQueue::ApplyDeltaToState(
 		case DX12BindingDeltaKind::IaResolvedVertexBuffer:
 			if (entry.index < MaxVertexBufferSlots &&
 				entry.iaSummary.resource) {
+				DX12RetainResource(entry.iaSummary.resource);
+				DX12BindingTracker::ReleaseResolvedIaResource(
+					&state->vertexBufferResources[entry.index], &state->vertexBufferResolved[entry.index]);
 				state->vertexBufferResources[entry.index] = entry.iaSummary;
 				state->vertexBufferResolved[entry.index] = true;
-				DX12RetainResource(entry.iaSummary.resource);
 			}
 			break;
 		case DX12BindingDeltaKind::IaResolvedIndexBuffer:
 			if (entry.iaSummary.resource) {
+				DX12RetainResource(entry.iaSummary.resource);
+				DX12BindingTracker::ReleaseResolvedIaResource(&state->indexBufferResource, &state->indexBufferResolved);
 				state->indexBufferResource = entry.iaSummary;
 				state->indexBufferResolved = true;
-				DX12RetainResource(entry.iaSummary.resource);
 			}
 			break;
 		default:
@@ -1066,27 +1069,6 @@ void DX12BindingCollectQueue::ProcessUnregisterTask(
 		DX12BindingTracker::ReleaseRetainedIaResources(&it->second);
 		materialized.erase(it);
 	}
-}
-
-void DX12BindingCollectQueue::ProcessStateEventTask(DX12BindingCollectTask *task, const char *source)
-{
-	// Folded into ProcessDeltaEventTask; kept as a forwarding stub so the
-	// header stays a stable call surface.
-	ProcessDeltaEventTask(task, source);
-}
-
-void DX12BindingCollectQueue::ProcessDrawEventTask(DX12BindingCollectTask *task, const char *source)
-{
-	// Folded into ProcessDeltaEventTask; kept as a forwarding stub so the
-	// header stays a stable call surface.
-	ProcessDeltaEventTask(task, source);
-}
-
-void DX12BindingCollectQueue::ProcessDispatchEventTask(DX12BindingCollectTask *task, const char *source)
-{
-	// Folded into ProcessDeltaEventTask; kept as a forwarding stub so the
-	// header stays a stable call surface.
-	ProcessDeltaEventTask(task, source);
 }
 
 void DX12BindingCollectQueue::ProcessOutputEventTask(DX12BindingCollectTask *task, const char *source)

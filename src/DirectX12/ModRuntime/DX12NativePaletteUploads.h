@@ -30,12 +30,12 @@ struct DX12NativeDrawPaletteUpload
 class DX12NativePaletteUploads
 {
 public:
-	void Invalidate(uint64_t destination) { mCopies.erase(destination); }
+	void Invalidate(uint64_t generation) { mCopies.erase(generation); }
 
-	bool Copy(uint64_t destination, uint32_t role, size_t rows,
+	bool Copy(uint64_t generation, uint32_t role, size_t rows,
 		size_t stride, std::vector<unsigned char> &result, DX12NativeDrawPaletteUpload *gpuResult = nullptr) const
 	{
-		const auto found = mCopies.find(destination);
+		const auto found = mCopies.find(generation);
 		if (found == mCopies.end() || found->second.role != role || !stride ||
 			found->second.stride != stride)
 			return false;
@@ -52,18 +52,18 @@ public:
 		return true;
 	}
 
-	void Record(uint64_t destination, uint32_t role, size_t stride, std::vector<unsigned char> data)
+	void Record(uint64_t generation, uint32_t role, size_t stride, std::vector<unsigned char> data)
 	{
-		if (mCopies.size() >= 256 && !mCopies.contains(destination))
-			mCopies.clear();
-		mCopies.insert_or_assign(destination, Upload{role, stride, std::move(data)});
+		if (mCopies.size() >= 256 && !mCopies.contains(generation))
+			return;
+		mCopies.insert_or_assign(generation, Upload{role, stride, std::move(data)});
 	}
 
-	void RecordGpu(uint64_t destination, uint32_t role, DX12NativeDrawPaletteUpload upload)
+	void RecordGpu(uint64_t generation, uint32_t role, DX12NativeDrawPaletteUpload upload)
 	{
-		if (mCopies.size() >= 256 && !mCopies.contains(destination))
-			mCopies.clear();
-		mCopies.insert_or_assign(destination, Upload{role, upload.stride, {}, std::move(upload)});
+		if (mCopies.size() >= 256 && !mCopies.contains(generation))
+			return;
+		mCopies.insert_or_assign(generation, Upload{role, upload.stride, {}, std::move(upload)});
 	}
 
 private:

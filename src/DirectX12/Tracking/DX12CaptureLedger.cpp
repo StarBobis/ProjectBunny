@@ -25,8 +25,6 @@ UINT64 DX12CaptureLedger::LedgerEpoch = 0;
 std::atomic<UINT64> DX12CaptureLedger::CaptureSessionId{0};
 UINT64 DX12CaptureLedger::EventSerial = 0;
 UINT64 DX12CaptureLedger::OutputEventSerial = 0;
-UINT64 DX12CaptureLedger::DroppedEvents = 0;
-UINT64 DX12CaptureLedger::DroppedOutputEvents = 0;
 std::vector<BindingEvent> DX12CaptureLedger::Events;
 std::vector<OutputBindingEvent> DX12CaptureLedger::OutputEvents;
 static unsigned emptyPresentsRemaining = 0; // Protected by the ledger lock.
@@ -39,8 +37,6 @@ void DX12CaptureLedger::BeginCapture(UINT64 present)
 	Events.clear();
 	OutputEvents.clear();
 	OutputKeys.clear();
-	DroppedEvents = 0;
-	DroppedOutputEvents = 0;
 	EventSerial = 0;
 	OutputEventSerial = 0;
 	BeginPresent = present;
@@ -104,8 +100,8 @@ void DX12CaptureLedger::EndCapture(UINT64 expectedLedger, UINT64 frameSession)
 
 	DX12FrameAnalysis::LogCaptureFunc(frameSession, "CaptureLedgerEnd",
 		"\"epoch\":%llu,\"captureSessionId\":%llu,\"events\":%zu,\"outputs\":%zu,\"dropped_events\":%llu,\"dropped_outputs\":%llu",
-		static_cast<unsigned long long>(epoch), events, outputs,
-		static_cast<unsigned long long>(captureSessionId),
+		static_cast<unsigned long long>(epoch),
+		static_cast<unsigned long long>(captureSessionId), events, outputs,
 		static_cast<unsigned long long>(droppedEvents),
 		static_cast<unsigned long long>(droppedOutputs));
 }
@@ -122,8 +118,6 @@ void DX12CaptureLedger::Clear(UINT64 expectedLedger)
 	Events.clear();
 	OutputEvents.clear();
 	OutputKeys.clear();
-	DroppedEvents = 0;
-	DroppedOutputEvents = 0;
 	EventSerial = 0;
 	OutputEventSerial = 0;
 	ActiveSessionId.store(0, std::memory_order_release);

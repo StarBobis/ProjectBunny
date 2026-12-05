@@ -81,7 +81,7 @@ public:
 
 	ComPtr<GpuPaletteSlot> Acquire(ID3D12Device *device, UINT64 bytes)
 	{
-		if (bytes > kGpuPaletteSlotBytes)
+		if (!device || bytes > kGpuPaletteSlotBytes)
 			return {};
 		std::lock_guard lock(mutex);
 		PrepareLocked(device);
@@ -99,10 +99,10 @@ public:
 private:
 	void PrepareLocked(ID3D12Device *nextDevice)
 	{
-		if (device.Get() == nextDevice)
+		if (!nextDevice || device.Get() == nextDevice)
 			return;
 		slots = {};
-		device = nextDevice;
+		device.Reset();
 		cursor = 0;
 
 		D3D12_HEAP_DESC heapDesc{};
@@ -111,7 +111,7 @@ private:
 		heapDesc.Properties.CreationNodeMask = heapDesc.Properties.VisibleNodeMask = 1;
 		heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
 		ComPtr<ID3D12Heap> heap;
-		if (FAILED(device->CreateHeap(&heapDesc, IID_PPV_ARGS(&heap))))
+		if (FAILED(nextDevice->CreateHeap(&heapDesc, IID_PPV_ARGS(&heap))))
 			return;
 		D3D12_RESOURCE_DESC desc{};
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -121,7 +121,7 @@ private:
 		std::array<ComPtr<GpuPaletteSlot>, kGpuPaletteSlotCount> created;
 		for (UINT i = 0; i < created.size(); ++i) {
 			ComPtr<ID3D12Resource> resource;
-			if (FAILED(device->CreatePlacedResource(heap.Get(), i * kGpuPaletteSlotBytes, &desc,
+			if (FAILED(nextDevice->CreatePlacedResource(heap.Get(), i * kGpuPaletteSlotBytes, &desc,
 				D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource))))
 				return;
 			created[i].Attach(new(std::nothrow) GpuPaletteSlot(heap.Get(), std::move(resource)));
@@ -129,6 +129,7 @@ private:
 				return;
 		}
 		slots = std::move(created);
+		device = nextDevice;
 		DX12_PROF_COUNT("Rm.NativePaletteGpuPoolCreates");
 	}
 
@@ -695,10 +696,14 @@ void StorePreSkinSrvProbePositive(
 	UINT64 stableNegativeKey,
 	const DX12PreSkinSrvPositiveCacheValue &value)
 {
+	decltype(gPreSkinSrvPositiveCache) discarded;
+	DX12PreSkinSrvPositiveCacheValue previous;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gPreSkinSrvProbeCacheLock, "Lock.srvProbeCacheExclusive");
 	if (gPreSkinSrvPositiveCache.size() > 512)
-		gPreSkinSrvPositiveCache.clear();
-	gPreSkinSrvPositiveCache[stableNegativeKey] = value;
+		discarded.swap(gPreSkinSrvPositiveCache);
+	auto &entry = gPreSkinSrvPositiveCache[stableNegativeKey];
+	std::swap(previous, entry);
+	entry = value;
 	ReleaseSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 }
 
@@ -1106,106 +1111,6 @@ void PublishPendingPreSkinSubmissionWorkLocked()
 }
 
 
-bool AcquirePreSkinDescriptorRestoreHeap(
-	ID3D12Device *device,
-	ID3D12DescriptorHeap **heapOut,
-	ID3D12Device **retainedDeviceOut)
-{
-	if (!device || !heapOut || !retainedDeviceOut)
-		return false;
-	*heapOut = nullptr;
-	*retainedDeviceOut = nullptr;
-
-	AcquireSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-	for (size_t index = gPreSkinDescriptorRestoreHeapPool.size(); index > 0; --index) {
-		DX12PooledPreSkinDescriptorRestoreHeap &entry =
-			gPreSkinDescriptorRestoreHeapPool[index - 1];
-		if (entry.device != device || !entry.heap)
-			continue;
-		*heapOut = entry.heap;
-		*retainedDeviceOut = entry.device;
-		gPreSkinDescriptorRestoreHeapPool.erase(
-			gPreSkinDescriptorRestoreHeapPool.begin() + static_cast<ptrdiff_t>(index - 1));
-		ReleaseSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-		return true;
-	}
-	ReleaseSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-
-	D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
-	heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-	heapDesc.NumDescriptors = 1;
-	heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-	ID3D12DescriptorHeap *heap = nullptr;
-	HRESULT hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap));
-	if (FAILED(hr) || !heap)
-		return false;
-	device->AddRef();
-	*heapOut = heap;
-	*retainedDeviceOut = device;
-	return true;
-}
-
-
-void RecyclePreSkinDescriptorRestoreHeap(
-	ID3D12Device *device,
-	ID3D12DescriptorHeap *heap)
-{
-	if (!device) {
-		if (heap)
-			heap->Release();
-		return;
-	}
-	if (!heap) {
-		device->Release();
-		return;
-	}
-
-	bool pooled = false;
-	AcquireSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-	if (gPreSkinDescriptorRestoreHeapPool.size() <
-			PreSkinDescriptorRestoreHeapPoolCapacity) {
-		gPreSkinDescriptorRestoreHeapPool.push_back({ device, heap });
-		pooled = true;
-	}
-	ReleaseSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-	if (!pooled) {
-		heap->Release();
-		device->Release();
-	}
-}
-
-
-void DrainPreSkinDescriptorRestoreHeapPool(
-	DX12PreSkinReleaseBatch *releaseBatch)
-{
-	if (!releaseBatch)
-		return;
-	AcquireSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-	for (auto &entry : gPreSkinDescriptorRestoreHeapPool) {
-		if (entry.heap)
-			releaseBatch->descriptorHeaps.push_back(entry.heap);
-		if (entry.device)
-			releaseBatch->devices.push_back(entry.device);
-	}
-	gPreSkinDescriptorRestoreHeapPool.clear();
-	ReleaseSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-}
-
-
-void ReleasePreSkinDescriptorRestores(
-	std::vector<DX12PreSkinReplacementState::DescriptorRestore> *restores)
-{
-	if (!restores)
-		return;
-	for (auto &restore : *restores) {
-		RecyclePreSkinDescriptorRestoreHeap(restore.device, restore.heap);
-		restore.device = nullptr;
-		restore.heap = nullptr;
-	}
-	restores->clear();
-}
-
-
 void ReleasePreSkinReleaseBatch(DX12PreSkinReleaseBatch *batch)
 {
 	if (!batch)
@@ -1226,15 +1131,10 @@ void ReleasePreSkinReleaseBatch(DX12PreSkinReleaseBatch *batch)
 		if (queue)
 			queue->Release();
 	}
-	for (ID3D12Device *device : batch->devices) {
-		if (device)
-			device->Release();
-	}
 	batch->resources.clear();
 	batch->descriptorHeaps.clear();
 	batch->fences.clear();
 	batch->queues.clear();
-	batch->devices.clear();
 }
 
 
@@ -1266,25 +1166,35 @@ void NotePreSkinHeapBucketDrainedLocked(
 
 void RecordPreSkinHeapCompletionPointLocked(
 	ID3D12DescriptorHeap *heap, ID3D12Fence *fence, UINT64 value,
-	LONG submittedPresent)
+	LONG submittedPresent, std::vector<ID3D12Fence*> &retiredFences)
 {
 	if (!heap)
 		return;
 	std::vector<DX12PreSkinHeapCompletionPoint> &points =
 		gPreSkinHeapCompletionPoints[heap];
+	if (points.size() >= 8) {
+		std::erase_if(points, [&](const DX12PreSkinHeapCompletionPoint &point) {
+			if (!point.fence)
+				return submittedPresent - point.submittedPresent >= PreSkinRetiredObjectPresentDelay;
+			if (!point.value || point.fence->GetCompletedValue() < point.value)
+				return false;
+			retiredFences.push_back(point.fence);
+			return true;
+		});
+	}
 	for (DX12PreSkinHeapCompletionPoint &point : points)
 	{
 		if (point.fence != fence)
 			continue;
 		if (point.value < value)
 			point.value = value;
+		if (!fence)
+			point.submittedPresent = submittedPresent;
 		return;
 	}
 	if (fence)
 		fence->AddRef();
 	points.push_back({ fence, value, submittedPresent });
-	if (points.size() > 8)
-		points.erase(points.begin(), points.begin() + (points.size() - 8));
 }
 
 
@@ -1600,20 +1510,21 @@ bool DX12ModResolvePreSkinOutputResizeCacheByGpuVa(
 	TrackPreSkinOutputResizeCacheEntryUse(bestEntry, commandListIdentity);
 	ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheLock);
 
-	// Refresh the TLS snapshot under the same lock the entry was read under.
-	if (tls.vertexResource != bestEntry->vertexResource) {
+	// The returned binding already owns the resource and the copied metadata.
+	// The cache entry and key may be gone after releasing the cache lock.
+	if (tls.vertexResource != binding->resizedResource) {
 		if (tls.vertexResource)
 			tls.vertexResource->Release();
-		tls.vertexResource = bestEntry->vertexResource;
+		tls.vertexResource = binding->resizedResource;
 		tls.vertexResource->AddRef();
 	}
 	tls.generation = generation;
 	tls.viewGpuVa = viewGpuVa;
 	tls.originalResource = currentOwner;
-	tls.resizedGpuVa = bestEntry->vertexGpuVa;
-	tls.resizedByteWidth = bestKey->requiredByteWidth;
-	tls.sourceOffset = bestOffset;
-	tls.stride = bestKey->stride;
+	tls.resizedGpuVa = binding->resizedGpuVa;
+	tls.resizedByteWidth = binding->resizedByteWidth;
+	tls.sourceOffset = binding->sourceOffset;
+	tls.stride = binding->stride;
 	return true;
 }
 
@@ -2078,7 +1989,7 @@ void DX12ModNotifyCommandListsSubmitted(
 			fence->AddRef();
 		RecordPreSkinHeapCompletionPointLocked(
 			heap, fenceTracked ? fence : nullptr,
-			fenceTracked ? fenceValue : 0, retirePresent);
+			fenceTracked ? fenceValue : 0, retirePresent, releaseBatch.fences);
 		gRetiredPreSkinDescriptorHeaps.push_back(
 			{ heap, fenceTracked ? fence : nullptr,
 				fenceTracked ? fenceValue : 0, retirePresent });
@@ -2364,15 +2275,17 @@ void ClearPreSkinRuntimeState()
 		BumpPreSkinActiveGeneration();
 		BumpPreSkinSectionSetGeneration();
 	}
+	decltype(gPreSkinSrvPositiveCache) discardedSrvViews;
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gPreSkinSrvProbeCacheLock, "Lock.srvProbeCacheExclusive");
 	gPreSkinSrvNegativeCache.clear();
-	gPreSkinSrvPositiveCache.clear();
+	discardedSrvViews.swap(gPreSkinSrvPositiveCache);
 	ReleaseSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 	AcquireSRWLockExclusive(&gPreSkinDescriptorPatchAbortLock);
 	gPreSkinDescriptorPatchAbortCache.clear();
 	ReleaseSRWLockExclusive(&gPreSkinDescriptorPatchAbortLock);
 	gPreSkinSrvCacheGeneration.fetch_add(1, std::memory_order_relaxed);
 	ReleaseSRWLockExclusive(&gPreSkinLock);
+	discardedSrvViews.clear();
 	ReleaseMovedPreSkinResources(&releasePreSkinResources);
 
 	DX12PreSkinReleaseBatch releaseBatch;
@@ -2380,7 +2293,6 @@ void ClearPreSkinRuntimeState()
 	// Leave the shared descriptor ring and the recording/fence references in
 	// place while later commands start using the new config.
 	DX12ModRunPresentMaintenance();
-	DrainPreSkinDescriptorRestoreHeapPool(&releaseBatch);
 	// Configuration reload is the ownership boundary for the durable resize
 	// cache. Do not move this clear into DX12ModBeginFrame: consumer command lists
 	// can legitimately be recorded after Present while referring to the previous
@@ -2535,8 +2447,12 @@ bool DX12ModAdjustUavDesc(
 	info.vertexStride = match.overrideByteStride;
 	info.uavStride = match.uavByteStride;
 	info.outputByteWidth = match.overrideByteWidth;
-	resource->SetPrivateData(
+	const HRESULT hr = resource->SetPrivateData(
 		DX12ExpandedPreSkinBufferPrivateDataGuid, sizeof(info), &info);
+	if (FAILED(hr)) {
+		DX12_PROF_COUNT("Rm.PreSkinExpandedTagFail");
+		return false;
+	}
 
 	desc->Buffer.NumElements = static_cast<UINT>(match.overrideNumElements);
 	return true;
@@ -2617,6 +2533,14 @@ bool ReadPreSkinCbvBytesLocked(
 		*hrOut = E_FAIL;
 	if (!resource || !viewBytes || !bytes)
 		return false;
+	const auto desc = resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+	    sourceOffset > desc.Width || viewBytes > desc.Width - sourceOffset ||
+	    sourceOffset > SIZE_MAX - viewBytes) {
+		if (hrOut)
+			*hrOut = E_INVALIDARG;
+		return false;
+	}
 
 	// Upload CBVs are commonly rewritten in place every frame. Resource identity
 	// and GPU VA therefore do not identify their contents; caching this read made
@@ -3136,9 +3060,41 @@ bool DX12AcquireNativeDrawPalette(ID3D12Device *device, const D3D12_VERTEX_BUFFE
 	return true;
 }
 
+static bool FindPreSkinVertexCountOffsets(const std::vector<unsigned char> &bytes,
+	UINT32 expected, const std::optional<std::vector<uint32_t>> &configuredOffsets, UINT *inferredOffset)
+{
+	if (bytes.size() < sizeof(UINT32))
+		return false;
+	const auto matchesCount = [&](size_t offset) {
+		UINT32 candidate;
+		memcpy(&candidate, bytes.data() + offset, sizeof(candidate));
+		return candidate == expected;
+	};
+	const size_t lastOffset = bytes.size() - sizeof(UINT32);
+	if (configuredOffsets) {
+		return !configuredOffsets->empty() &&
+			std::all_of(configuredOffsets->begin(), configuredOffsets->end(), [&](UINT offset) {
+				return offset <= lastOffset && matchesCount(offset);
+			});
+	}
+	bool found = false;
+	for (UINT offset = 0; offset <= lastOffset; offset += sizeof(UINT32)) {
+		if (!matchesCount(offset))
+			continue;
+		if (found) {
+			DX12_PROF_COUNT("Rm.PreSkinCbvPatchAmbiguous");
+			return false;
+		}
+		found = true;
+		*inferredOffset = offset;
+	}
+	return found;
+}
+
 bool PatchPreSkinVertexCountCbvLocked(
 	ID3D12Device *device, const DX12CurrentComputeUavBinding &cbv,
 	UINT expectedOriginalVertexCount, UINT overrideVertexCount,
+	const std::optional<std::vector<uint32_t>> &configuredOffsets,
 	D3D12_CPU_DESCRIPTOR_HANDLE dst,
 	std::vector<ID3D12Resource *> *temporaryResources,
 	UINT *originalVertexCountOut,
@@ -3168,7 +3124,6 @@ bool PatchPreSkinVertexCountCbvLocked(
 	viewBytes = AlignCbvSize(viewBytes);
 
 	std::vector<unsigned char> bytes;
-	std::vector<UINT> patchOffsets;
 	UINT32 originalVertexCount = 0;
 	UINT64 patchedContentHash = 0;
 	HRESULT hr = E_FAIL;
@@ -3180,29 +3135,24 @@ bool PatchPreSkinVertexCountCbvLocked(
 		if (!ReadPreSkinCbvBytesLocked(cbvResource, sourceOffset, viewBytes, &bytes, &hr))
 			return false;
 
-		patchOffsets.reserve(bytes.size() / sizeof(UINT32));
-		if (expectedOriginalVertexCount)
-		{
-			for (UINT offset = 0; offset + sizeof(UINT32) <= bytes.size(); offset += sizeof(UINT32))
-			{
-				UINT32 candidate = 0;
-				memcpy(&candidate, bytes.data() + offset, sizeof(candidate));
-				if (candidate == expectedOriginalVertexCount)
-					patchOffsets.push_back(offset);
-			}
-			if (!patchOffsets.empty())
-				originalVertexCount = expectedOriginalVertexCount;
-		}
-		else if (bytes.size() >= sizeof(UINT32))
-		{
+		UINT inferredOffset = 0;
+		if (expectedOriginalVertexCount) {
+			if (!FindPreSkinVertexCountOffsets(bytes, expectedOriginalVertexCount, configuredOffsets, &inferredOffset))
+				return false;
+			originalVertexCount = expectedOriginalVertexCount;
+		} else {
+			if (configuredOffsets || bytes.size() < sizeof(UINT32))
+				return false;
 			memcpy(&originalVertexCount, bytes.data(), sizeof(originalVertexCount));
-			if (originalVertexCount && originalVertexCount != overrideVertexCount)
-				patchOffsets.push_back(0);
+			if (!originalVertexCount || originalVertexCount == overrideVertexCount)
+				return false;
 		}
-		if (patchOffsets.empty())
-			return false;
-		for (UINT offset : patchOffsets)
-			memcpy(bytes.data() + offset, &overrideVertexCount, sizeof(overrideVertexCount));
+		if (configuredOffsets) {
+			for (UINT offset : *configuredOffsets)
+				memcpy(bytes.data() + offset, &overrideVertexCount, sizeof(overrideVertexCount));
+		} else {
+			memcpy(bytes.data() + inferredOffset, &overrideVertexCount, sizeof(overrideVertexCount));
+		}
 		patchedContentHash = HashPreSkinCbvBytes(bytes);
 	}
 
@@ -3366,10 +3316,10 @@ uint64_t HashComputeBindingListForProbe(
 
 bool CanPatchPreSkinVertexCountCbvLocked(
 	const DX12CurrentComputeUavBinding &cbv,
-	UINT expectedOriginalVertexCount)
+	UINT expectedOriginalVertexCount, const std::optional<std::vector<uint32_t>> &configuredOffsets)
 {
 	if (!expectedOriginalVertexCount)
-		return true;
+		return !configuredOffsets;
 	if (!cbv.hasDescriptor || cbv.rootDescriptor || cbv.descriptor.kind != "CBV")
 		return false;
 	// Read through the current allocation at the descriptor's GPU VA; the
@@ -3392,44 +3342,8 @@ bool CanPatchPreSkinVertexCountCbvLocked(
 	if (!ReadPreSkinCbvBytesLocked(cbvResource, sourceOffset, viewBytes, &bytes, &hr))
 		return false;
 
-	for (UINT offset = 0; offset + sizeof(UINT32) <= bytes.size(); offset += sizeof(UINT32))
-	{
-		UINT32 candidate = 0;
-		memcpy(&candidate, bytes.data() + offset, sizeof(candidate));
-		if (candidate == expectedOriginalVertexCount)
-			return true;
-	}
-	return false;
-}
-
-uint64_t MakePreSkinMatchCsInputCacheKey(
-	uint64_t csHash, const DX12PreSkinTextureOverrideCandidate &candidate,
-	UINT64 uavViewBytes,
-	const std::vector<DX12CurrentComputeUavBinding> &uavs,
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const std::vector<DX12CurrentComputeUavBinding> &cbvs,
-	const std::vector<DX12CurrentRootConstants> &rootConstants)
-{
-	uint64_t key = HashCombine64(gReloadGeneration, csHash);
-	key = HashCombine64(key, candidate.identity);
-	key = HashCombine64(key, uavViewBytes);
-	// match_cs_t0_hash style input matching only observes the SRV bindings
-	// for the configured registers. Hash just those instead of the full
-	// binding set: games rewrite unrelated descriptor slots every frame, and
-	// a full-binding key invalidates this cache even when the matching SRV
-	// inputs are unchanged (observed 42/43 candidate dispatches re-probing
-	// every frame). Fall back to the full binding hash when a candidate has
-	// no SRV-hash inputs (the pre-skin path always has them, this is
-	// defensive for the shared log-dedup call site).
-	if (candidate.config && !candidate.config->preSkinMatchCsSrvHashes.empty())
-		key = HashCombine64(key, HashPreSkinMatchSrvKeysForProbe(srvs, *candidate.config));
-	else {
-		key = HashCombine64(key, HashComputeBindingListForProbe(uavs, false));
-		key = HashCombine64(key, HashComputeBindingListForProbe(srvs, true));
-		key = HashCombine64(key, HashComputeCbvListForProbe(cbvs));
-		key = HashCombine64(key, HashComputeRootConstantsForProbe(rootConstants));
-	}
-	return key;
+	UINT inferredOffset = 0;
+	return FindPreSkinVertexCountOffsets(bytes, expectedOriginalVertexCount, configuredOffsets, &inferredOffset);
 }
 
 
@@ -3581,32 +3495,6 @@ bool BuildPreSkinSrvReplacementsFromConfigLocked(
 	return !replacements->empty();
 }
 
-
-bool BuildPreSkinSrvReplacementBindingsTextureOverrideLocked(
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const Bunny::TextureOverrideConfig &config,
-	std::vector<DX12PreSkinSrvReplacementBinding> *replacements)
-{
-	if (!replacements)
-		return false;
-	replacements->clear();
-	if (config.preSkinMatchCsSrvHashes.empty() ||
-		config.preSkinCsSrvResources.empty())
-		return false;
-
-	for (const auto &expected : config.preSkinMatchCsSrvHashes)
-	{
-		const DX12CurrentComputeUavBinding *binding = nullptr;
-		DX12PreSkinSrvHashResult actual = {};
-		if (!FindComputeSrvByRegister(srvs, expected.first, &binding, &actual))
-			return false;
-		const bool matched = actual.descriptorHash == expected.second;
-				if (!matched)
-			return false;
-	}
-
-	return BuildPreSkinSrvReplacementsFromConfigLocked(config, replacements);
-}
 
 
 bool FindMatchCsTextureOverrideLocked(
@@ -3924,6 +3812,8 @@ bool FindPreSkinProducerByMatchCsLocked(
 			csHash, uavs, srvs, cbvs, rootConstants, &candidateMatch);
 	if (!freshMatch && !TryLoadPreSkinStickyMatch(csHash, uavs, &candidateMatch))
 		return false;
+	if (!candidateMatch.config)
+		return false;
 
 	const DX12CurrentComputeUavBinding *chosenBinding = nullptr;
 	for (auto it = uavs.rbegin(); it != uavs.rend(); ++it)
@@ -4129,7 +4019,7 @@ bool TryReuseDeferredPreSkinDescriptorTable(
 	}
 	const DX12PreSkinReplacementState &state = it->second;
 	const bool reusable = state.active && state.patchHeap &&
-						  state.descriptorRestores.empty() && state.temporaryResources.empty() &&
+						  state.temporaryResources.empty() &&
 						  state.computeShaderHash == computeShaderHash &&
 						  state.bindingFingerprint == bindingFingerprint &&
 						  state.triggerHash == triggerHash;
@@ -4341,7 +4231,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			continue;
 
 		const UINT64 srvByteWidth = DescriptorViewSize(srv.descriptor);
-		DX12LoadedResource *resource = EnsureLoadedResourceForPreSkin(device, replacementBinding->resource);
+		const auto resource = EnsureLoadedResourceForPreSkin(device, replacementBinding->resource);
 		const UINT elementStride =
 			srv.descriptor.structureByteStride ? srv.descriptor.structureByteStride : (resource ? resource->stride : 0);
 		if (!resource || !elementStride)
@@ -4367,7 +4257,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		requiresCountPatch = true;
 		for (const DX12CurrentComputeUavBinding &cbv : cbvs)
 		{
-			if (CanPatchPreSkinVertexCountCbvLocked(cbv, originalVertexCount))
+			if (CanPatchPreSkinVertexCountCbvLocked(cbv, originalVertexCount, config.preSkinVertexCountOffsets))
 			{
 				canPatchCount = true;
 				break;
@@ -4608,6 +4498,8 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	std::vector<ID3D12Resource *> &temporaryResources = tlsTemporaryResources;
 	temporaryResources.clear();
 	std::bitset<D3D12_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> patchedSlots;
+	std::vector<DX12LoadedSrvView> srvViews;
+	srvViews.reserve(srvReplacements.size());
 	for (const DX12CurrentComputeUavBinding &srv : srvs)
 	{
 		if (srv.registerSpace != 0 || srv.rootDescriptor ||
@@ -4625,8 +4517,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		const UINT64 stableNegativeKey =
 			MakePreSkinSrvStableProbeCacheKey(srv, config, srvByteWidth);
 		bool probeKnownBad = false;
-		DX12LoadedResource *resource = nullptr;
-		UINT elementStride = 0;
+		DX12PreSkinSrvPositiveCacheValue probe;
 		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gPreSkinSrvProbeCacheLock, "Lock.srvProbeCacheExclusive");
 		if (gPreSkinSrvNegativeCache.find(stableNegativeKey) !=
 		    gPreSkinSrvNegativeCache.end())
@@ -4636,11 +4527,9 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		else
 		{
 			const auto positiveIt = gPreSkinSrvPositiveCache.find(stableNegativeKey);
-			if (positiveIt != gPreSkinSrvPositiveCache.end())
-			{
-				resource = positiveIt->second.resource;
-				elementStride = positiveIt->second.elementStride;
-			}
+			if (positiveIt != gPreSkinSrvPositiveCache.end() &&
+				positiveIt->second.reloadGeneration == reloadGeneration)
+				probe = positiveIt->second;
 		}
 		ReleaseSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 		if (probeKnownBad)
@@ -4657,37 +4546,28 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			StorePreSkinSrvProbeNegative(stableNegativeKey);
 			continue;
 		}
-		if (!resource)
-		{
-			resource = EnsureLoadedResourceForPreSkin(device, replacementBinding->resource);
-			elementStride =
-				srv.descriptor.structureByteStride ? srv.descriptor.structureByteStride : (resource ? resource->stride : 0);
-			if (!resource || !EnsureResourceSrvLocked(device, resource, elementStride, srvByteWidth) ||
-				!resource->srvCpu.ptr)
-			{
+		if (!probe.view.heap) {
+			const auto resource = EnsureLoadedResourceForPreSkin(device, replacementBinding->resource);
+			if (reloadGeneration != DX12ModGetReloadGenerationFast())
+				continue;
+			const UINT elementStride = srv.descriptor.structureByteStride ?
+				srv.descriptor.structureByteStride : (resource ? resource->stride : 0);
+			if (!resource || !elementStride ||
+				!EnsureResourceSrvLocked(device, resource.Get(), elementStride, srvByteWidth,
+					DXGI_FORMAT_UNKNOWN, &probe.view) || !probe.view.cpu.ptr) {
 				StorePreSkinSrvProbeNegative(stableNegativeKey);
 				continue;
 			}
-			const DX12PreSkinSrvPositiveCacheValue cacheValue =
-				{resource, elementStride, srvByteWidth};
-			StorePreSkinSrvProbePositive(stableNegativeKey, cacheValue);
-		}
-		if (!resource || !resource->srvCpu.ptr)
-		{
-			StorePreSkinSrvProbeNegative(stableNegativeKey);
-			continue;
-		}
-		if (!elementStride)
-		{
-			StorePreSkinSrvProbeNegative(stableNegativeKey);
-			continue;
+			probe.reloadGeneration = reloadGeneration;
+			StorePreSkinSrvProbePositive(stableNegativeKey, probe);
 		}
 		D3D12_CPU_DESCRIPTOR_HANDLE dst = tempCpuBase;
 		dst.ptr += static_cast<SIZE_T>(table->tempOffset + srv.descriptorOffset) * tempIncrement;
 		tableCopyDestStarts.push_back(dst);
 		tableCopyDestSizes.push_back(1);
-		tableCopySrcStarts.push_back(resource->srvCpu);
+		tableCopySrcStarts.push_back(probe.view.cpu);
 		tableCopySrcSizes.push_back(1);
+		srvViews.push_back(std::move(probe.view));
 		patchedSlots.set(srv.shaderRegister);
 	}
 
@@ -4726,7 +4606,8 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			D3D12_CPU_DESCRIPTOR_HANDLE dst = tempCpuBase;
 			dst.ptr += static_cast<SIZE_T>(table->tempOffset + cbv.descriptorOffset) * tempIncrement;
 			if (PatchPreSkinVertexCountCbvLocked(
-					device, cbv, originalVertexCount, overrideVertexCount, dst,
+					device, cbv, originalVertexCount, overrideVertexCount,
+					config.preSkinVertexCountOffsets, dst,
 					&temporaryResources, originalVertexCountOut, overrideVertexCountOut))
 				patchedCountCbv = true;
 		}
@@ -4851,6 +4732,8 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	state.restoreCbvSrvUavHeap = restoreCbvSrvUavHeap;
 	state.restoreSamplerHeap = restoreSamplerHeap;
 	state.temporaryResources = temporaryResources;
+	for (auto &view : srvViews)
+		state.temporaryResources.push_back(view.resource.Detach());
 	for (const DX12PreSkinTableCopy &table : tables)
 	{
 		D3D12_GPU_DESCRIPTOR_HANDLE gpu = tempGpuBase;
@@ -5032,8 +4915,6 @@ bool ApplyPreSkinBindingPatchLocked(
 		commandList->ResourceBarrier(1, &barrier);
 		replacement->uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 	}
-	replacement->uavValid = false;
-	
 	DX12SimulateContext *runtimeState =
 		DX12CommandListRuntime::GetStatePtrFast(commandList);
 	
@@ -5113,7 +4994,8 @@ bool ApplyPreSkinBindingPatchLocked(
 			cbvDst.ptr += static_cast<SIZE_T>(
 				cbvTable->tempOffset + cbv.descriptorOffset) * tempIncrement;
 			PatchPreSkinVertexCountCbvLocked(
-				device, cbv, originalVertexCount, overrideVertexCount, cbvDst,
+				device, cbv, originalVertexCount, overrideVertexCount,
+				vlr.preSkinVertexCountOffsets, cbvDst,
 				&temporaryResources, originalVertexCountOut, overrideVertexCountOut);
 		}
 	}
@@ -5271,7 +5153,6 @@ bool DX12ModApplyPreSkinningUavReplacement(
 	DX12ComputeUavProducer producer = {};
 	DX12VertexLimitRaiseConfig vlr = {};
 	std::wstring vlrResourceName;
-	DX12LoadedResource *replacement = nullptr;
 	DX12CurrentComputeUavBinding hashBinding = {};
 	DX12UavHashTextureOverrideMatch hashMatch = {};
 	bool hashMatched = false;
@@ -5376,7 +5257,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 			0,
 			static_cast<LONG64>(uavs.size() + srvs.size() + cbvs.size()),
 			DX12_DIAG_ELAPSED_US(matchCsBegin));
-		if (hashMatched && hashMatch.config)
+		if (hashMatched)
 			hasExplicitDispatch = HasExplicitPreSkinDispatchOverride(*hashMatch.config);
 		if ((!hashMatched || !hasExplicitDispatch) && !uavs.empty())
 		{
@@ -5481,7 +5362,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 			static_cast<LONG64>(activePreSkinSections.size()),
 			DX12_DIAG_ELAPSED_US(activeSectionsBegin));
 		DX12_DIAG_QPC(loadBegin);
-		replacement = EnsureLoadedResourceForPreSkin(device, vlrResourceName);
+		const auto replacement = EnsureLoadedResourceForPreSkin(device, vlrResourceName);
 		DX12_PROF_CPU_STAGE(
 			"PreSkinRuntime",
 			replacement ? "vlr_load_resource_hit" : "vlr_load_resource_miss",
@@ -5490,7 +5371,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 			DX12_DIAG_ELAPSED_US(loadBegin));
 		DX12_DIAG_QPC(ensureUavBegin);
 		if (replacement && EnsureResourceUavLocked(
-							   device, commandList, replacement,
+							   device, commandList, replacement.Get(),
 							   vlr.uavByteStride ? vlr.uavByteStride : vlr.overrideByteStride,
 							   0, true, &activePreSkinSections))
 		{
@@ -5523,7 +5404,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 			{
 				DX12_DIAG_QPC(bindingPatchBegin);
 				applied = ApplyPreSkinBindingPatchLocked(
-					device, commandList, *binding, producer, replacement,
+					device, commandList, *binding, producer, replacement.Get(),
 					vlr, srvs, cbvs, vlr.section.c_str(), 0,
 					originalVertexCount, overrideVertexCount);
 				DX12_PROF_CPU_STAGE(
@@ -5896,22 +5777,6 @@ state.outputVertexResource != state.resource)
 			RetirePreSkinResourceForCommandList(commandList, resource);
 	}
 	state.temporaryResources.clear();
-	ID3D12Device *device = AcquireModDevice(commandList);
-	if (device)
-	{
-		for (const auto &restore : state.descriptorRestores)
-		{
-			if (!restore.heap || !restore.cpu.ptr || !restore.targetCpu)
-				continue;
-			D3D12_CPU_DESCRIPTOR_HANDLE target = {};
-			target.ptr = restore.targetCpu;
-			device->CopyDescriptorsSimple(
-				1, target, restore.cpu,
-				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-		}
-		device->Release();
-	}
-	ReleasePreSkinDescriptorRestores(&state.descriptorRestores);
 
 	if (state.hasActiveTextureOverride && state.resource)
 	{
@@ -5971,23 +5836,6 @@ void DX12ModForgetPreSkinReplacementForCommandList(
 	// shard must re-check (same conditional-bump contract as the restore path).
 	BumpPreSkinReplacementShardMutation(&forgetShard);
 
-	// Undo the CPU-side descriptor patch: the game's heap outlives this
-	// command list, so leaving our UAV descriptor behind would bind a
-	// recycled mod resource to later draws. restore.device holds the
-	// pool-retained reference (AcquirePreSkinDescriptorRestoreHeap AddRefs
-	// it), so it stays valid here even while the list is being destroyed.
-	for (const auto &restore : state.descriptorRestores)
-	{
-		if (!restore.device || !restore.cpu.ptr || !restore.targetCpu)
-			continue;
-		D3D12_CPU_DESCRIPTOR_HANDLE target = {};
-		target.ptr = restore.targetCpu;
-		restore.device->CopyDescriptorsSimple(
-			1, target, restore.cpu,
-			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	}
-	ReleasePreSkinDescriptorRestores(&state.descriptorRestores);
-
 	// Retire through the global bucket rather than this list's: nothing is
 	// recorded onto the list anymore, so the next submission fence (or the
 	// present-count fallback) is a safe release point, and a dead list's
@@ -6005,62 +5853,6 @@ void DX12ModForgetPreSkinReplacementForCommandList(
 		state.resource->Release();
 }
 
-
-// ---------------------------------------------------------------------------
-// DX12ModComputePreSkinMatchOnly performs matching off the critical path.
-// Runs only the data-structure lookup phase of PreSkinProbe without emitting
-// any D3D12 commands.  Safe to call from the async worker thread.
-// Populates gPreSkinUavMatchCache so that the next render-thread Dispatch
-// hits the cache and applies synchronously (fast path).
-// ---------------------------------------------------------------------------
-bool DX12ModComputePreSkinMatchOnly(
-	uint64_t computeShaderHash,
-	const std::vector<DX12CurrentComputeUavBinding> &uavs,
-	const std::vector<DX12CurrentComputeUavBinding> &srvs,
-	const std::vector<DX12CurrentComputeUavBinding> &cbvs,
-	const std::vector<DX12CurrentRootConstants> &rootConstants,
-	bool *outMatched,
-	DX12PreSkinDispatchOverride *outDispatchOverride)
-{
-	if (outMatched)
-		*outMatched = false;
-	if (outDispatchOverride)
-		*outDispatchOverride = DX12PreSkinDispatchOverride();
-	if (!DX12ModHasActiveTextureOverrides())
-		return false;
-
-	DX12ComputeUavProducer producer = {};
-	DX12VertexLimitRaiseConfig vlr = {};
-	std::wstring vlrResourceName;
-	DX12CurrentComputeUavBinding hashBinding = {};
-	DX12UavHashTextureOverrideMatch hashMatch = {};
-	bool hashMatched = false;
-	bool explicitMatchCs = false;
-	bool hasExplicitDispatch = false;
-	bool vlrMatched = false;
-	const std::unordered_set<std::wstring> &activePreSkinSections =
-		GetActivePreSkinSectionsSnapshot();
-
-	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	explicitMatchCs = HasMatchCsTextureOverrideLocked(computeShaderHash);
-	hashMatched = explicitMatchCs && FindPreSkinProducerByMatchCsLocked(
-										 uavs, srvs, cbvs, rootConstants, computeShaderHash, &producer, &hashBinding, &hashMatch);
-	if (hashMatched && hashMatch.config)
-		hasExplicitDispatch = HasExplicitPreSkinDispatchOverride(*hashMatch.config);
-	if ((!hashMatched || !hasExplicitDispatch) && !uavs.empty())
-	{
-		vlrMatched = FindPreSkinProducerLocked(uavs, computeShaderHash, &producer, &vlr) &&
-					 FindReplacementResourceNameForVlrLocked(vlr, &vlrResourceName);
-	}
-	if (outDispatchOverride && hasExplicitDispatch)
-		PreviewPreSkinDispatch(*hashMatch.config, *outDispatchOverride);
-	ReleaseSRWLockShared(&gModLock);
-
-	const bool matched = hashMatched || vlrMatched;
-	if (outMatched)
-		*outMatched = matched;
-	return matched;
-}
 
 
 bool DX12ModNeedsPreSkinningUavProbe()
@@ -6115,8 +5907,11 @@ bool DX12ModShouldProbePreSkinningForCs(uint64_t computeShaderHash)
 										(computeShaderHash >> 32)) &
 					  slotMask;
 	DX12PreSkinTlsProbeCsCacheEntry &tlsEntry = tlsProbeCsCache[slot];
-	if (tlsEntry.valid && tlsEntry.hash == computeShaderHash)
+	if (tlsEntry.valid && tlsEntry.hash == computeShaderHash) {
+		if (tlsEntry.result && gPreSkinBindingIdleFrames != 0)
+			InterlockedExchange(&gPreSkinBindingIdleFrames, 0);
 		return tlsEntry.result;
+	}
 
 	bool shouldProbe = false;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
@@ -6159,30 +5954,23 @@ void UpdatePreSkinningUavMatchCacheLocked(
 	UINT64 cacheKey = MakePreSkinUavMatchCacheKey(
 		commandList, computeShaderHash, computeBindingSerial,
 		bindingDependencyFingerprint);
-	DX12PreSkinUavMatchCacheEntry &entry = gPreSkinUavMatchCache[cacheKey];
-	bool isNewEntry = !entry.valid;
+	auto existing = gPreSkinUavMatchCache.find(cacheKey);
+	if (existing == gPreSkinUavMatchCache.end()) {
+		// New keys replace the oldest insertion once the cache is full.
+		size_t &nextSlot = gPreSkinUavMatchCacheNextSlot;
+		if (gPreSkinUavMatchCache.size() == MaxPreSkinUavMatchCacheEntries)
+			gPreSkinUavMatchCache.erase(gPreSkinUavMatchCacheOrder[nextSlot]);
+		existing = gPreSkinUavMatchCache.try_emplace(cacheKey).first;
+		gPreSkinUavMatchCacheOrder[nextSlot] = cacheKey;
+		nextSlot = (nextSlot + 1) % gPreSkinUavMatchCacheOrder.size();
+	}
+	DX12PreSkinUavMatchCacheEntry &entry = existing->second;
 	entry.computeShaderHash = computeShaderHash;
 	entry.computeBindingSerial = computeBindingSerial;
 	entry.valid = true;
 	entry.matched = matched;
 	if (dispatchOverride)
 		entry.dispatchOverride = *dispatchOverride;
-	if (isNewEntry && gPreSkinUavMatchCache.size() > gPreSkinUavMatchCacheGrowthBudget)
-	{
-		size_t nextBudget = gPreSkinUavMatchCacheGrowthBudget ? gPreSkinUavMatchCacheGrowthBudget : MaxPreSkinUavMatchCacheEntries;
-		while (nextBudget < gPreSkinUavMatchCache.size())
-		{
-			const size_t doubled = nextBudget * 2;
-			if (doubled <= nextBudget)
-			{
-				nextBudget = gPreSkinUavMatchCache.size();
-				break;
-			}
-			nextBudget = doubled;
-		}
-		gPreSkinUavMatchCache.reserve(nextBudget);
-		gPreSkinUavMatchCacheGrowthBudget = nextBudget;
-	}
 }
 
 
@@ -6386,12 +6174,11 @@ bool PreloadPreSkinReplacementResources(ID3D12Device *device)
 	for (; sPreloadNextIndex < end; ++sPreloadNextIndex)
 	{
 		const std::wstring &name = names[sPreloadNextIndex];
-		DX12LoadedResource *resource =
-			EnsureLoadedResourceForPreSkin(device, name);
+		const auto resource = EnsureLoadedResourceForPreSkin(device, name);
 		if (resource && resource->resource && resource->stride &&
 			resource->byteWidth)
 			EnsureResourceSrvLocked(
-				device, resource, resource->stride, resource->byteWidth);
+				device, resource.Get(), resource->stride, resource->byteWidth);
 	}
 	return sPreloadNextIndex >= names.size();
 }

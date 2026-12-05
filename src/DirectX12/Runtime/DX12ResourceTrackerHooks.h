@@ -28,18 +28,3 @@ inline HRESULT DX12DeviceHooks::CreateComputePipelineStateOriginal(
 {
 	return DX12DeviceHookCallbacks::CreateComputePipelineStateOriginal(device, desc, riid, pipelineState);
 }
-
-inline void DX12DeviceHooks::HookDevice(IUnknown *device)
-{
-	if (!device)
-		return;
-
-	ID3D12Device *baseDevice = nullptr;
-	if (FAILED(device->QueryInterface(IID_PPV_ARGS(&baseDevice))))
-		return;
-
-	DX12_LOG("DeviceHooksReady", "\"device\":\"%p\",\"mode\":\"wrapper_only\"", baseDevice);
-	baseDevice->Release();
-}
-
-

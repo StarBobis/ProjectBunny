@@ -66,13 +66,6 @@ namespace
 	unsigned int gReportedModuleCount = 0;
 	SRWLOCK gReportLock = SRWLOCK_INIT;
 
-	bool ModuleFileIs(const wchar_t *path, const wchar_t *name)
-	{
-		const wchar_t *file = wcsrchr(path, L'\\');
-		file = file ? file + 1 : path;
-		return _wcsicmp(file, name) == 0;
-	}
-
 	// dbghelp ships as dbghelp.dll and (on some SDK versions) dbghelp_acp.dll;
 	// both resolve the same way, so match the family rather than one name.
 	bool FileNameStartsWithDll(const wchar_t *path, const wchar_t *prefix)
@@ -552,25 +545,30 @@ void DX12DbgHelpHooks::InstallDbgHelpHooks(HMODULE dbghelp)
 	if (alreadyHooked)
 		return;
 
-	DX12HookManager::InstallExportHook(dbghelp, "SymInitializeW",
+	const DWORD initializeW = DX12HookManager::InstallExportHook(dbghelp, "SymInitializeW",
 		reinterpret_cast<void**>(&DX12DbgHelpHookState::OrigSymInitializeW),
 		reinterpret_cast<void*>(
 			DX12DbgHelpHookCallbacks::HookedSymInitializeW));
-	DX12HookManager::InstallExportHook(dbghelp, "SymInitialize",
+	const DWORD initialize = DX12HookManager::InstallExportHook(dbghelp, "SymInitialize",
 		reinterpret_cast<void**>(&DX12DbgHelpHookState::OrigSymInitialize),
 		reinterpret_cast<void*>(
 			DX12DbgHelpHookCallbacks::HookedSymInitialize));
-	DX12HookManager::InstallExportHook(dbghelp, "SymSetSearchPathW",
+	const DWORD setPathW = DX12HookManager::InstallExportHook(dbghelp, "SymSetSearchPathW",
 		reinterpret_cast<void**>(&DX12DbgHelpHookState::OrigSymSetSearchPathW),
 		reinterpret_cast<void*>(
 			DX12DbgHelpHookCallbacks::HookedSymSetSearchPathW));
-	DX12HookManager::InstallExportHook(dbghelp, "SymSetSearchPath",
+	const DWORD setPath = DX12HookManager::InstallExportHook(dbghelp, "SymSetSearchPath",
 		reinterpret_cast<void**>(&DX12DbgHelpHookState::OrigSymSetSearchPath),
 		reinterpret_cast<void*>(
 			DX12DbgHelpHookCallbacks::HookedSymSetSearchPath));
+	const unsigned installed = (initializeW == ERROR_SUCCESS) + (initialize == ERROR_SUCCESS) +
+		(setPathW == ERROR_SUCCESS) + (setPath == ERROR_SUCCESS);
+	const char *event = installed == 4 ? "dbghelp_hooks_installed" :
+		installed ? "dbghelp_hooks_partial" : "dbghelp_hooks_failed";
 	DX12_LOG_FLUSH("DX12DbgHelpHooks",
-		"\"event\":\"dbghelp_hooks_installed\",\"module\":\"%p\"",
-		reinterpret_cast<void*>(dbghelp));
+		"\"event\":\"%s\",\"module\":\"%p\",\"installed\":%u,"
+		"\"SymInitializeW\":%lu,\"SymInitialize\":%lu,\"SymSetSearchPathW\":%lu,\"SymSetSearchPath\":%lu",
+		event, reinterpret_cast<void*>(dbghelp), installed, initializeW, initialize, setPathW, setPath);
 
 	// The engine may have initialized its symbol session before this proxy
 	// DLL existed (d3d12 loads after Unity's early init), baking a srv* path
@@ -582,7 +580,7 @@ void DX12DbgHelpHooks::InstallDbgHelpHooks(HMODULE dbghelp)
 	// exists yet - the per-call hooks cover that ordering instead.
 	auto getSearchPathW = reinterpret_cast<BOOL (WINAPI *)(HANDLE, PWSTR, DWORD)>(
 		GetProcAddress(dbghelp, "SymGetSearchPathW"));
-	if (DX12DbgHelpHookState::OrigSymSetSearchPathW && getSearchPathW) {
+	if (setPathW == ERROR_SUCCESS && DX12DbgHelpHookState::OrigSymSetSearchPathW && getSearchPathW) {
 		wchar_t current[4096] = {};
 		if (getSearchPathW(GetCurrentProcess(), current,
 				ARRAYSIZE(current)) &&

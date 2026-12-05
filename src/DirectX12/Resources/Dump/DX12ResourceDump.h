@@ -145,7 +145,14 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		return result;
 	}
 	wchar_t dedupeDir[MAX_PATH];
-	DX12ResourceDumpCore::GetDedupedDirectory(dir, dedupeDir, ARRAYSIZE(dedupeDir));
+	if (!DX12ResourceDumpCore::GetDedupedDirectory(dir, dedupeDir, ARRAYSIZE(dedupeDir))) {
+		const DWORD error = GetLastError();
+		DX12FrameAnalysis::LogJsonFunc("ResourceDump",
+			"\"status\":\"failed\",\"reason\":\"dedupe_dir_create_failed\",\"error\":%lu", error);
+		result.failed = 1;
+		result.reason = "dedupe_dir_create_failed";
+		return result;
+	}
 
 	const auto selection = DX12AnalysisOptions::Snapshot();
 	DX12ResourceDumpIndexWriter indexWriter(dedupeDir, captureId, selection);
@@ -155,7 +162,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 			const unsigned opts = selection.Options(buffer.drawId, 0);
 			if (!(opts & (buffer.role == "VB" ? Vb : Ib)))
 				return true;
-			if (BufferFormats(opts, true))
+			if (BufferFormats(opts))
 				return false;
 			if (opts & Description) {
 				DumpTask task;
@@ -176,7 +183,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 				return true;
 			const auto dim = binding.descriptor.resourceDesc.Dimension;
 			if (dim == D3D12_RESOURCE_DIMENSION_BUFFER)
-				return !BufferFormats(opts, true);
+				return !BufferFormats(opts);
 			return (opts & Description) && HandleTextureDescription(opts,
 				DX12ResourceDumpCore::ResourceBindingFromOutputBinding(binding), &binding, indexWriter);
 		});
@@ -190,7 +197,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 				return true;
 			if (!buffer)
 				return HandleTextureDescription(opts, binding, nullptr, indexWriter);
-			if (BufferFormats(opts, true))
+			if (BufferFormats(opts))
 				return false;
 			if (opts & Description)
 				WriteMetadataBinding(binding, &indexWriter);
@@ -198,7 +205,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		});
 	}
 
-	const UINT64 frameReadbackBudget = DX12ResourceDumpCore::FrameReadbackBudgetBytes();
+	constexpr UINT64 frameReadbackBudget = 0;
 	UINT64 frameReadbackBytes = 0;
 	const char *dumpMode = DX12RuntimeState::IsModMode() ? "Mod" : "Hunting";
 	DX12FrameAnalysis::LogJsonFunc("ResourceDump",
@@ -236,28 +243,9 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 	UINT candidateTextures = 0;
 	UINT candidateRtv = 0;
 	UINT candidateDsv = 0;
-	UINT metadataTextureCandidates = 0;
-	UINT metadataBufferCandidates = 0;
-	UINT metadataCbvBufferCandidates = 0;
-	UINT metadataSrvBufferCandidates = 0;
-	UINT metadataUavBufferCandidates = 0;
-	UINT metadataMissingResource = 0;
-	UINT metadataMissingResourceDesc = 0;
-	UINT metadataUnsupportedKindOrDimension = 0;
-	UINT metadataPrepareFailed = 0;
-	UINT metadataBufferCopiesQueued = 0;
-	UINT metadataBufferCopyBudgetSkipped = 0;
-	UINT64 metadataBufferCopyBytesQueued = 0;
-	UINT64 metadataTextureCopyBytesQueued = 0;
-	UINT metadataCbvBufferCopiesQueued = 0;
-	UINT64 metadataCbvBufferCopyBytesQueued = 0;
-	UINT metadataSrvUavBufferCopiesQueued = 0;
-	UINT64 metadataSrvUavBufferCopyBytesQueued = 0;
 	UINT bindingTasksQueued = 0;
 	UINT iaTasksQueued = 0;
 	UINT outputTasksQueued = 0;
-	UINT metadataTextureTasksQueued = 0;
-	UINT metadataBufferTasksQueued = 0;
 	UINT resourceTasksQueued = 0;
 	UINT iaCandidates = 0;
 	UINT iaResolvedCandidates = 0;
@@ -311,12 +299,12 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		else if (!strcmp(bindingKind, DescriptorKind::UAV.data()))
 			candidateUav++;
 		if (binding.descriptor.hasResourceDesc &&
-			DX12ResourceDumpPolicy::IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
+			IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
 			candidateTextures++;
 		if (!binding.hasDescriptor && !binding.rootDescriptor) {
 			DumpTask skipped;
 			skipped.binding = binding;
-			skipped.skipNote = binding.rootDescriptor ? "root_descriptor_summary_only" : "untracked_descriptor";
+			skipped.skipNote = "untracked_descriptor";
 			skippedTasks.push_back(std::move(skipped));
 			continue;
 		}
@@ -353,7 +341,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 
 		DumpTask task;
 		task.dumpMipmaps = selection.settings.dumpMipmaps;
-		if (DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(device, binding, &task, &frameReadbackBytes, frameReadbackBudget)) {
+		if (DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(device, binding, &task, &frameReadbackBytes)) {
 			wchar_t fileName[MAX_PATH];
 			DX12ResourceDumpNaming::BuildFileName(task, fileName, ARRAYSIZE(fileName));
 			task.fileName = fileName;
@@ -430,7 +418,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		}
 
 		DumpTask task;
-		if (DX12ResourceDumpPrepare::PrepareIaBufferTaskForCurrentMode(device, buffer, &task, &frameReadbackBytes, frameReadbackBudget)) {
+		if (DX12ResourceDumpPrepare::PrepareIaBufferTaskForCurrentMode(device, buffer, &task, &frameReadbackBytes)) {
 			wchar_t fileName[MAX_PATH];
 			DX12BindingFrameExport::BuildIaBufferFileName(buffer, fileName, ARRAYSIZE(fileName));
 			task.fileName = fileName;
@@ -514,7 +502,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		else if (binding.descriptor.kind == DescriptorKind::DSV)
 			candidateDsv++;
 		if (binding.descriptor.hasResourceDesc &&
-			DX12ResourceDumpPolicy::IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
+			IsTextureResourceDimension(binding.descriptor.resourceDesc.Dimension))
 			candidateTextures++;
 
 		char key[160];
@@ -541,7 +529,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 
 		DumpTask task;
 		task.dumpMipmaps = selection.settings.dumpMipmaps;
-		if (DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(device, binding, &task, &frameReadbackBytes, frameReadbackBudget)) {
+		if (DX12ResourceDumpPrepare::PrepareDescriptorTaskForCurrentMode(device, binding, &task, &frameReadbackBytes)) {
 			task.sourceKind = DumpTaskSource::Output;
 			task.outputBinding = output;
 			wchar_t fileName[MAX_PATH];
@@ -567,13 +555,13 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 	DX12FrameAnalysis::LogJsonFunc("ResourceDumpTasksQueued",
 		"\"tasks\":%zu,\"binding\":%u,\"ia\":%u,\"output\":%u,\"metadataTexture\":%u,\"metadataBuffer\":%u,\"metadataTextureBytes\":%llu,\"metadataBufferBytes\":%llu,\"metadataCbvBuffer\":%u,\"metadataCbvBufferBytes\":%llu,\"metadataSrvUavBuffer\":%u,\"metadataSrvUavBufferBytes\":%llu,\"resource\":%u,\"duplicates\":%u,\"skippedSoFar\":%zu",
 		tasks.size(), bindingTasksQueued, iaTasksQueued, outputTasksQueued,
-		metadataTextureTasksQueued, metadataBufferTasksQueued,
-		static_cast<unsigned long long>(metadataTextureCopyBytesQueued),
-		static_cast<unsigned long long>(metadataBufferCopyBytesQueued),
-		metadataCbvBufferCopiesQueued,
-		static_cast<unsigned long long>(metadataCbvBufferCopyBytesQueued),
-		metadataSrvUavBufferCopiesQueued,
-		static_cast<unsigned long long>(metadataSrvUavBufferCopyBytesQueued),
+		0u, 0u,
+		0ull,
+		0ull,
+		0u,
+		0ull,
+		0u,
+		0ull,
 		resourceTasksQueued, duplicates, skippedTasks.size());
 
 	UINT dumpedTextures = 0;
@@ -597,7 +585,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		const bool ia = task.sourceKind == DumpTaskSource::InputAssembler;
 		const unsigned options = ia ? selection.Options(task.iaBuffer.drawId, 0) :
 			selection.Options(task.binding.drawId, task.binding.dispatchId);
-		task.bufferFormats = DX12AnalysisOptions::BufferFormats(options, true);
+		task.bufferFormats = DX12AnalysisOptions::BufferFormats(options);
 	};
 	for (DumpTask &alias : duplicateTasks) {
 		if (!IsDiscoveryDuplicateTask(alias)) {
@@ -795,6 +783,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		computeBindingFilesSkipped,
 		computeBindingFilesFailed,
 		computeBindingFilesDumped + computeBindingFilesLinked);
+	// The legacy metadata-only fields stay zero in the resource-file summary.
 	DX12FrameAnalysis::LogJsonFunc("ResourceSummary",
 		"\"textures\":%u,\"buffers\":%u,\"linked\":%u,\"skipped\":%u,\"duplicates\":%u,\"failed\":%u,\"readbackBytes\":%llu,\"bindings\":%zu,\"ia\":%zu,\"outputs\":%zu,\"candidate_cbv\":%u,\"candidate_srv\":%u,\"candidate_uav\":%u,\"candidate_rtv\":%u,\"candidate_dsv\":%u,\"candidate_textures\":%u,\"compute_bindings\":%u,\"compute_buffer_bindings\":%u,\"compute_cbv_buffer_bindings\":%u,\"compute_srv_buffer_bindings\":%u,\"compute_uav_buffer_bindings\":%u,\"compute_binding_file_rows\":%u,\"metadata_texture_candidates\":%u,\"metadata_buffer_candidates\":%u,\"metadata_cbv_buffer_candidates\":%u,\"metadata_srv_buffer_candidates\":%u,\"metadata_uav_buffer_candidates\":%u,\"metadata_prepare_failed\":%u,\"metadata_buffer_copies_queued\":%u,\"metadata_buffer_copy_bytes_queued\":%llu,\"metadata_buffer_copy_budget_skipped\":%u,\"metadata_missing_resource\":%u,\"metadata_missing_resource_desc\":%u,\"metadata_unsupported_kind_or_dimension\":%u,\"untracked_descriptor_slots\":%u,\"untracked_compute_uav_slots\":%u,\"skipped_discovery_duplicate_aliases\":%u,\"skipped_aborted_duplicate_aliases\":%u",
 		dumpedTextures, dumpedBuffers, linked, skipped, duplicates, failed,
@@ -805,14 +794,14 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		computeBindingCandidates, computeBufferBindingCandidates,
 		computeCbvBufferCandidates, computeSrvBufferCandidates,
 		computeUavBufferCandidates, computeBindingFilesDumped + computeBindingFilesLinked,
-		metadataTextureCandidates, metadataBufferCandidates,
-		metadataCbvBufferCandidates, metadataSrvBufferCandidates,
-		metadataUavBufferCandidates, metadataPrepareFailed,
-		metadataBufferCopiesQueued,
-		static_cast<unsigned long long>(metadataBufferCopyBytesQueued),
-		metadataBufferCopyBudgetSkipped,
-		metadataMissingResource, metadataMissingResourceDesc,
-		metadataUnsupportedKindOrDimension,
+		0u, 0u,
+		0u, 0u,
+		0u, 0u,
+		0u,
+		0ull,
+		0u,
+		0u, 0u,
+		0u,
 		untrackedDescriptorSlots, untrackedComputeUavSlots,
 		skippedDiscoveryDuplicates, skippedAbortedDuplicateAliases);
 	failed += indexWriter.failedDescriptions;

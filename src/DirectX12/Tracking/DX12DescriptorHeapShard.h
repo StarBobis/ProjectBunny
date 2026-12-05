@@ -93,9 +93,8 @@ public:
 		version_->value.store(0, std::memory_order_release);
 	}
 
-	// Dense slot arrays are materialized once per heap lifetime and then
-	// stable; a release store here publishes that readiness so lock-free
-	// writers/readers can touch slots/occupied without the shard locks.
+	// Publish when the dense slot arrays are ready. Access to their records
+	// and occupancy uses the slot's shard lock.
 	bool IsMaterialized() const
 	{
 		return materialized_.load(std::memory_order_acquire);
@@ -169,7 +168,9 @@ public:
 
 	void BumpHeapVersion()
 	{
-		version_->value.fetch_add(1, std::memory_order_release);
+		uint64_t current = version_->value.load(std::memory_order_relaxed);
+		while (current && !version_->value.compare_exchange_weak(
+				current, current + 1, std::memory_order_release, std::memory_order_relaxed)) {}
 	}
 
 	struct SlotIdentity
@@ -180,14 +181,14 @@ public:
 
 	bool ObserveSlotIdentity(uint32_t slot, SlotIdentity *identity) const
 	{
-		if (!identity || !versionPages_ || slot >= maxSlots_)
+		if (!identity || !versionPages_ || slot >= maxSlots_ || !IsActive())
 			return false;
 		VersionPage *page = versionPages_[slot / VersionPageSize].load(
 			std::memory_order_acquire);
 		if (!page) {
 			identity->version = 2;
 			identity->valueId = 0;
-			return true;
+			return IsActive();
 		}
 		const typename VersionPage::SlotState &state =
 			page->slots[slot & (VersionPageSize - 1)];
@@ -199,7 +200,7 @@ public:
 			std::memory_order_acquire);
 		const uint64_t after = state.version.load(
 			std::memory_order_acquire);
-		if (before != after || (after & 1) != 0)
+		if (before != after || (after & 1) != 0 || !IsActive())
 			return false;
 		identity->version = after;
 		identity->valueId = valueId;
@@ -212,7 +213,7 @@ public:
 	// or touching the sparse descriptor store.
 	bool PublishedSlotValueEquals(uint32_t slot, uint64_t valueId) const
 	{
-		if (!valueId || !versionPages_ || slot >= maxSlots_)
+		if (!valueId || !versionPages_ || slot >= maxSlots_ || !IsActive())
 			return false;
 		const VersionPage *page = versionPages_[slot / VersionPageSize].load(
 			std::memory_order_acquire);
@@ -222,7 +223,7 @@ public:
 		const uint64_t version = identity.version.load(std::memory_order_acquire);
 		if ((version & 1) || identity.valueId.load(std::memory_order_relaxed) != valueId)
 			return false;
-		return identity.version.load(std::memory_order_acquire) == version;
+		return identity.version.load(std::memory_order_acquire) == version && IsActive();
 	}
 
 	uint64_t ReadSlotVersion(uint32_t slot) const

@@ -35,3 +35,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+constexpr bool IsTextureResourceDimension(D3D12_RESOURCE_DIMENSION dimension)
+{
+	return dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
+		dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+		dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+}

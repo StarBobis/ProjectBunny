@@ -188,12 +188,10 @@ void DX12ModRestoreDrawSrvReplacement(
 // Deferred draw-SRV restore (lazy heap switch): Restore performs only the
 // logical shadow restore and leaves the patched mirror heap bound on the
 // list. Flush replays the GPU-side restore before a command that observes
-// descriptor-heap state; Drop discards it silently when the game rebinds
-// descriptor heaps itself; Forget is the teardown half for
-// Reset/Unregister/ClearState.
+// descriptor-heap state. Discard the pending restore when a heap rebind or
+// command-list teardown supersedes the mirrored binding state.
 void DX12ModFlushDrawSrvReplacement(ID3D12GraphicsCommandList *commandList);
-void DX12ModDropDrawSrvReplacementForHeapChange(ID3D12GraphicsCommandList *commandList);
-void DX12ModForgetDrawSrvReplacementForCommandList(ID3D12GraphicsCommandList *commandList);
+void DX12ModDropPendingDrawSrvRestore(ID3D12GraphicsCommandList *commandList);
 bool DX12ModHasPendingDrawSrvRestore();
 // Bundle draw-SRV replacement (DX12BundleSrvMirror.h): record-time rewrite
 // of descriptor-table binds / SetDescriptorHeaps inside bundles, and the
@@ -455,6 +453,7 @@ void DX12ReadbackForgetRecording(ID3D12CommandList *list);
 void DX12ReadbackExecute(ID3D12CommandQueue *queue, UINT count, ID3D12CommandList *const *lists,
 	void (STDMETHODCALLTYPE *execute)(ID3D12CommandQueue*, UINT, ID3D12CommandList *const *));
 bool DX12ReadbackAwaitingPublication();
+bool DX12ReadbackRetirementPending();
 void DX12ReadbackPublishReady();
 
 // ---------------------------------------------------------------------------
@@ -538,6 +537,7 @@ uint32_t DX12HashDescriptorBufferView(
 	UINT64 fallbackSize);
 uint32_t DX12ComputeDescriptorHuntHash(
 	ID3D12Device *device, const DescriptorRecord &record, UINT64 *resourceGeneration = nullptr);
+UINT DX12GetRootSignatureVersion(ID3D12RootSignature *rootSignature);
 bool DX12GetRootSignatureSummary(
 	ID3D12RootSignature *rootSignature, DX12RootSignatureSummary *summary);
 bool DX12GetPsoRootSignature(UINT64 psoIndex, ID3D12RootSignature **rootSignature);
@@ -565,11 +565,6 @@ bool DX12FindDescriptorSummaryByCpuHandleLight(
 void DX12FindDescriptorSummariesByCpuHandle(
 	const SIZE_T *cpuHandles, size_t count,
 	DX12DescriptorSummary *summaries, uint8_t *found,
-	bool completeResourceInfo = true);
-void DX12FindDescriptorSummariesByCpuHandleNoWait(
-	const SIZE_T *cpuHandles, size_t count,
-	DX12DescriptorSummary *summaries, uint8_t *found,
-	uint8_t *pending,
 	bool completeResourceInfo = true);
 void DX12FindDescriptorSummariesByHeapSlot(
 	ID3D12DescriptorHeap *heap,
@@ -620,7 +615,6 @@ std::vector<uint8_t> DX12CopyOriginalShaderBytecode(const char *stage, UINT64 ha
 bool DX12GetPsoShaderSummary(UINT64 psoIndex, DX12PsoShaderSummary *summary);
 bool DX12GetPsoInputLayout(UINT64 psoIndex, DX12PsoInputLayoutInfo *layout);
 void DX12DumpFrameAnalysis(UINT64 session);
-void DX12DumpCachedShaders();
 void DX12RequestShaderDump();
 bool DX12ShaderDumpIsCaptureRequested();
 void DX12ShaderDumpBeginCapture();

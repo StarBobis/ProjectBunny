@@ -361,7 +361,6 @@ public:
 		std::vector<DX12PendingResourceViewRequest> *pendingResourceViews = nullptr)
 		: mDevice(device),
 		  mCommandList(commandList),
-		  mIaState(iaState),
 		  mReplacement(replacement),
 		  mPendingResourceViews(pendingResourceViews),
 		  mScratch(AcquireScratch(&mScratchPooled, &mFallbackScratch)),
@@ -768,8 +767,7 @@ public:
 		if (!mDevice)
 			return;
 		if (!indexResource.empty()) {
-			DX12LoadedResource *resource =
-				EnsureLoadedResourceForPreSkin(mDevice, indexResource);
+			const auto resource = EnsureLoadedResourceForPreSkin(mDevice, indexResource);
 			if (resource && resource->resource) {
 				const auto fallback = mCurrentIaState.hasIndexBuffer && mCurrentIaState.indexView.Format != DXGI_FORMAT_UNKNOWN ?
 					mCurrentIaState.indexView.Format : DXGI_FORMAT_R32_UINT;
@@ -795,7 +793,7 @@ public:
 				continue;
 			const auto *written = DX12FindComputeVertexBuffer(mCommandList, mComputeSession.get(), item.resource);
 			observedDynamicCommandState |= written != nullptr;
-			const auto *resource = written ? nullptr : EnsureLoadedResourceForPreSkin(mDevice, item.resource);
+			const auto resource = written ? DX12LoadedResourceRead{} : EnsureLoadedResourceForPreSkin(mDevice, item.resource);
 			if (!written && (!resource || !resource->resource))
 				continue;
 			const auto *original = FindIaVertexSlot(mCurrentIaState, item.slot);
@@ -1328,9 +1326,14 @@ public:
 			if (!FindTargetTextureOverride(target, &mTargetMatchScratch))
 				return;
 		}
+		// Matched commands can check another target on this executor.
+		// Keep the current matches alive while the nested check uses scratch.
+		std::vector<DX12TextureOverrideMatch> matches;
+		matches.swap(mTargetMatchScratch);
 		DX12_PROF_STAGE_SCOPE(DrawTextureOverrideMatchedCommands);
-		for (const DX12TextureOverrideMatch &match : mTargetMatchScratch)
+		for (const DX12TextureOverrideMatch &match : matches)
 			RunTextureOverride(match, depth + 1, includePost);
+		matches.swap(mTargetMatchScratch);
 	}
 
 	bool RunCompiledCommandListPlan(
@@ -1388,11 +1391,11 @@ public:
 					break;
 				case DX12CompiledCommandListPlan::Op::Kind::Draw:
 					if (executeActions)
-						AppendOrderedDraw(op.draw);
+						AppendOrderedDraw(plan.draws[op.actionIndex]);
 					break;
 				case DX12CompiledCommandListPlan::Op::Kind::Dispatch:
 					if (executeActions) {
-						mReplacement->dispatches.push_back(op.dispatch);
+						mReplacement->dispatches.push_back(plan.dispatches[op.actionIndex]);
 						MarkChanged();
 					}
 					break;
@@ -1408,13 +1411,6 @@ public:
 		AppendResourceViews(plan.indexResource, plan.vertexResources);
 		if (plan.handlingSkip)
 			SetSkip();
-		for (const DX12ModIaReplacement::DrawCall &draw : plan.draws) {
-			AppendOrderedDraw(draw);
-		}
-		for (const DX12ModIaReplacement::DispatchCall &dispatch : plan.dispatches) {
-			mReplacement->dispatches.push_back(dispatch);
-			MarkChanged();
-		}
 	}
 
 	const std::vector<DX12CurrentShaderResourceBinding> *GetGraphicsSrvBindings()
@@ -2791,7 +2787,6 @@ public:
 
 	ID3D12Device *mDevice = nullptr;
 	ID3D12GraphicsCommandList *mCommandList = nullptr;
-	const DX12IaHashState &mIaState;
 	// Replacement IA views start at the base of the selected Mod allocation.
 	// Save its width at assignment; a later compute command may replace it.
 	std::vector<std::pair<std::optional<unsigned>, DX12AssignedIaAllocation>> mAssignedIa;

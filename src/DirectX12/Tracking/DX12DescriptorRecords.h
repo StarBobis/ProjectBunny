@@ -183,6 +183,8 @@ public:
 // duplicating an immutable value node per copy.
 struct DescriptorHeapRecord
 {
+	~DescriptorHeapRecord();
+
 	ID3D12DescriptorHeap *heap = nullptr;
 	D3D12_DESCRIPTOR_HEAP_DESC desc = {};
 	SIZE_T cpuStart = 0;

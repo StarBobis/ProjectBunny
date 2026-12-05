@@ -33,7 +33,7 @@ D3D12_SHADER_RESOURCE_VIEW_DESC DX12DefaultTextureSrv(const D3D12_RESOURCE_DESC 
 }
 
 bool DX12CapturedTextureRange::Set(const D3D12_RESOURCE_DESC &resource, const D3D12_SHADER_RESOURCE_VIEW_DESC &view,
-	UINT64 generation)
+	UINT64 gameAllocation)
 {
 	const UINT slices = resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : resource.DepthOrArraySize;
 	UINT mip = 0, mips = 1, slice = 0, count = 1;
@@ -68,7 +68,7 @@ bool DX12CapturedTextureRange::Set(const D3D12_RESOURCE_DESC &resource, const D3
 	if (count == UINT_MAX) count = slices - slice;
 	if (!mips || !count || mips > resource.MipLevels - mip || count > slices - slice)
 		return false;
-	*this = {generation, mips, count, mip + (slice + plane * slices) * resource.MipLevels, resource.MipLevels};
+	*this = {gameAllocation, mips, count, mip + (slice + plane * slices) * resource.MipLevels, resource.MipLevels};
 	return true;
 }
 

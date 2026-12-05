@@ -152,11 +152,6 @@ float DX12CommandListExecutor::ReadIaProperty(std::optional<unsigned> vertexSlot
 	return ReadGameIaProperty(mCommandList, vertexSlot, property, call);
 }
 
-// Declared here, defined below, and file-local: the only caller is
-// PreparePresentCommandList in this file. These used to be exported through the
-// mod-runtime internal header, which is what made the executor header appear to
-// need half of that header's interface.
-
 #if DX12_TIMING_BUILD
 #include "../Core/Diag/DX12WatchdogUnwind.h"
 
@@ -1331,16 +1326,8 @@ void AddRefIaResourceViewSnapshot(DX12IaResourceViewSnapshot *snapshot)
 }
 
 
-static bool IaResourceViewSnapshotRequiresWrite(const DX12LoadedResource &resource)
+static ID3D12Resource *SelectIaAllocation(const DX12LoadedResource &resource)
 {
-	return resource.uavResource && resource.uavValid &&
-		resource.uavValidPresent == DX12RuntimeState::GetPresentCount();
-}
-
-static ID3D12Resource *SelectIaAllocation(const DX12LoadedResource &resource, bool currentUav)
-{
-	if (currentUav)
-		return resource.uavResource;
 	if (resource.srvResource && resource.srvByteWidth > resource.byteWidth)
 		return resource.srvResource;
 	return resource.resource;
@@ -1359,7 +1346,7 @@ void DX12CommandListExecutor::RememberIaAllocation(std::optional<unsigned> verte
 		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 		const auto it = gLoadedResources.find(name);
 		if (it != gLoadedResources.end()) {
-			if (auto *resource = SelectIaAllocation(it->second, IaResourceViewSnapshotRequiresWrite(it->second)))
+			if (auto *resource = SelectIaAllocation(it->second))
 				assigned.size = resource->GetDesc().Width;
 			if (gHasNativeIaRegions)
 				assigned.bound = it->second.resource;
@@ -1388,38 +1375,11 @@ static void SnapshotIaResourceViewMetadata(
 }
 
 
-void SnapshotIaResourceViewLocked(
-	DX12LoadedResource *resource, DX12IaResourceViewSnapshot *snapshot)
-{
-	if (!snapshot)
-		return;
-	ReleaseIaResourceViewSnapshot(snapshot);
-	if (!resource)
-		return;
-	const bool currentUav = IaResourceViewSnapshotRequiresWrite(*resource);
-	snapshot->resource = SelectIaAllocation(*resource, currentUav);
-	if (!snapshot->resource)
-		return;
-	SnapshotIaResourceViewMetadata(*resource, snapshot);
-	if (currentUav) {
-		snapshot->uavBarrierPending = resource->uavBarrierPending;
-		if (resource->uavState != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) {
-			snapshot->transitionToVertex = true;
-			snapshot->stateBefore = resource->uavState;
-			resource->uavState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-		}
-		resource->uavBarrierPending = false;
-	}
-}
-
-
-
-
 static void SnapshotIaResourceViewReadOnlyLocked(
 	const DX12LoadedResource &resource, DX12IaResourceViewSnapshot *snapshot)
 {
 	ReleaseIaResourceViewSnapshot(snapshot);
-	snapshot->resource = SelectIaAllocation(resource, false);
+	snapshot->resource = SelectIaAllocation(resource);
 	if (snapshot->resource)
 		SnapshotIaResourceViewMetadata(resource, snapshot);
 }
@@ -1436,24 +1396,10 @@ void SnapshotIaResourceViewForCommandList(
 	// draw on the global exclusive gModLock (a DX11-style single-thread
 	// pattern; DX12 resolves resource metadata without a global write lock).
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	auto loaded = gLoadedResources.find(name);
-	if (loaded != gLoadedResources.end() &&
-	    !IaResourceViewSnapshotRequiresWrite(loaded->second)) {
-		SnapshotIaResourceViewReadOnlyLocked(loaded->second, snapshot);
-		ReleaseSRWLockShared(&gModLock);
-		return;
-	}
-	ReleaseSRWLockShared(&gModLock);
-
-	// UAV-backed entries update tracking state while snapshotting (transition
-	// to VERTEX_AND_CONSTANT_BUFFER and clear the pending-barrier flag), which
-	// needs the exclusive lock. Re-find and re-check: another thread may have
-	// changed the entry between the two acquisitions.
-	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	loaded = gLoadedResources.find(name);
+	const auto loaded = gLoadedResources.find(name);
 	if (loaded != gLoadedResources.end())
-		SnapshotIaResourceViewLocked(&loaded->second, snapshot);
-	ReleaseSRWLockExclusive(&gModLock);
+		SnapshotIaResourceViewReadOnlyLocked(loaded->second, snapshot);
+	ReleaseSRWLockShared(&gModLock);
 }
 
 
@@ -1468,22 +1414,19 @@ UINT IaViewByteWidthForResource(const DX12LoadedResource &resource, ID3D12Resour
 }
 
 void ApplyIaResourceBarriers(
-	ID3D12GraphicsCommandList *commandList, const DX12IaResourceViewSnapshot &snapshot)
+	ID3D12GraphicsCommandList *commandList, const DX12IaResourceViewSnapshot &snapshot,
+	bool indexBuffer)
 {
 	if (!commandList || !snapshot.resource)
 		return;
-	if (snapshot.uavBarrierPending) {
-		D3D12_RESOURCE_BARRIER barrier = {};
-		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-		barrier.UAV.pResource = snapshot.resource;
-		commandList->ResourceBarrier(1, &barrier);
-	}
-	if (snapshot.transitionToVertex) {
+	if (snapshot.transitionToIa) {
 		D3D12_RESOURCE_BARRIER barrier = {};
 		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 		barrier.Transition.pResource = snapshot.resource;
 		barrier.Transition.StateBefore = snapshot.stateBefore;
-		barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+		barrier.Transition.StateAfter = indexBuffer ?
+			D3D12_RESOURCE_STATE_INDEX_BUFFER :
+			D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 		commandList->ResourceBarrier(1, &barrier);
 	}
@@ -1599,7 +1542,7 @@ bool AppendResourceViewsForCommandList(
 			AddRefIaResourceViewSnapshot(&snapshot);
 		}
 		if (snapshot.resource) {
-			ApplyIaResourceBarriers(commandList, snapshot);
+			ApplyIaResourceBarriers(commandList, snapshot, true);
 			replacement->indexBuffer.BufferLocation = snapshot.resource->GetGPUVirtualAddress();
 			replacement->indexBuffer.SizeInBytes =
 				snapshot.byteWidth;
@@ -1656,7 +1599,7 @@ bool AppendResourceViewsForCommandList(
 					snapshot.byteWidth = static_cast<UINT>(written->view.byteWidth);
 					snapshot.stride = stride;
 					snapshot.stateBefore = written->state;
-					snapshot.transitionToVertex = written->state != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+					snapshot.transitionToIa = written->state != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 					written->state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 				} else {
 					DX12LoadedResourceSnapshotReadScope scope;
@@ -1667,7 +1610,7 @@ bool AppendResourceViewsForCommandList(
 					ReleaseIaResourceViewSnapshot(&snapshot);
 					continue;
 				}
-				ApplyIaResourceBarriers(commandList, snapshot);
+				ApplyIaResourceBarriers(commandList, snapshot, false);
 				D3D12_VERTEX_BUFFER_VIEW &view =
 					replacement->vertexBuffers[item.slot - replacement->vertexBufferStartSlot];
 				view.BufferLocation = snapshot.resource->GetGPUVirtualAddress() + byteOffset;
@@ -1988,9 +1931,7 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 	return true;
 }
 
-// File-local: the only caller is ExecuteCommandListActions in this file. It used
-// to be declared in the mod-runtime internal header, which is what made the
-// executor header look like it needed half of that header's interface.
+// Run a named command list against the supplied recording and replacement state.
 bool RunNamedCommandList(
 	ID3D12Device *device,
 	ID3D12GraphicsCommandList *commandList,

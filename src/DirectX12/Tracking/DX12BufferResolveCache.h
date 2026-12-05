@@ -47,13 +47,15 @@ extern SRWLOCK gResourceLock;
 extern SRWLOCK gDescriptorLock;
 extern std::shared_mutex gDescriptorHistoryLock;
 extern std::vector<RootSignatureRecord> gRootSignatures;
-extern std::deque<DescriptorHeapRecord> gDescriptorHeaps;
+void DX12StoreRootSignatureRecord(RootSignatureRecord record);
+extern std::vector<std::shared_ptr<DescriptorHeapRecord>> gDescriptorHeaps;
+extern std::vector<size_t> gFreeDescriptorHeapSlots;
 extern std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
 extern std::unordered_map<ID3D12DescriptorHeap*, size_t> gDescriptorHeapByPtr;
 extern std::map<SIZE_T, size_t> gDescriptorHeapByCpuStart;
+// CPU ledger for descriptors without a tracked heap slot. FindLatestDescriptor
+// looks in the heap first and falls back to this map.
 extern std::unordered_map<SIZE_T, DescriptorRecord> gDescriptorByCpuHandle;
-// Heap slots are the single source of truth; the old CPU-handle map was removed.
-// Use DX12DescriptorHeapShadowUtils::FindLatestDescriptor instead.
 extern std::vector<PsoRootRecord> gPsoRoots;
 extern std::unordered_map<UINT64, size_t> gPsoRootByIndex;
 extern std::vector<ResourceRecord> gResources;
@@ -121,16 +123,6 @@ bool DX12FillBufferSummaryFromRecordLocked(
 const char *DX12DiagnoseBufferResolveByGpuVaLocked(
 	UINT64 gpuVirtualAddress, UINT64 size,
 	UINT64 *nearestBegin, UINT64 *nearestEnd, UINT64 *nearestResource);
-// IA-hash reuse cache stored on ResourceWrapper.  Returns true and fills
-// *hash on a full match of the view parameters and the buffer resolve epoch.
-// The buffer content generation is deliberately not part of the key: the IA
-// hash is metadata-only, so content writes cannot change the cached value.
-bool DX12TryGetWrapperIaHash(
-	UINT64 gpuVa, UINT64 size, UINT stride, UINT slot,
-	UINT64 resolveGeneration, uint32_t *hash);
-void DX12StoreWrapperIaHash(
-	UINT64 gpuVa, UINT64 size, UINT stride, UINT slot,
-	UINT64 resolveGeneration, uint32_t hash);
 extern std::atomic<UINT64> gBufferResolveGeneration;
 extern std::atomic<UINT64> gResourceIdentityGeneration;
 extern std::atomic<UINT64> gDescriptorQuerySerial;
@@ -281,9 +273,7 @@ static UINT64 BumpInvalidationEpochLocked()
 
 static DX12BufferResolveCacheInvalidationStats InvalidateResourceRangeChangeLocked(
 	const ResourceRecord *oldRecord,
-	const ResourceRecord *newRecord,
-	const char *reason,
-	ID3D12Resource *resource)
+	const ResourceRecord *newRecord)
 {
 	DX12BufferResolveCacheInvalidationStats stats;
 	const bool oldHasRange = oldRecord && DX12BufferResolveCacheUtils::HasBufferRange(*oldRecord);

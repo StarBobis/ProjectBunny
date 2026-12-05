@@ -46,12 +46,14 @@ Call::Call() : parent(std::exchange(current, this)) {}
 Call::~Call()
 {
 	current = parent;
-	// Calls inheriting the capture settings need neither an entry nor the selection lock.
-	if (!id || (!oneShot && persistent.load(std::memory_order_relaxed) == InheritSettings))
+	if (!id)
+		return;
+	// Use the same option sample for fast rejection and recording this call.
+	const unsigned mask = oneShot ? *oneShot : persistent.load(std::memory_order_relaxed);
+	if (mask == InheritSettings)
 		return;
 	std::lock_guard lock(selectionMutex);
-	const auto mask = oneShot.value_or(persistent.load(std::memory_order_relaxed));
-	if (activeSession == session && mask != InheritSettings && mask != recording.settings.options)
+	if (activeSession == session && mask != recording.settings.options)
 		recording.masks[dispatch].emplace(id, mask);
 }
 

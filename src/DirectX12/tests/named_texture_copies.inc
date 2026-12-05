@@ -42,7 +42,13 @@ void TestNamedTextureCopies(ID3D12Device *device)
 		RunNamedCommandList(device, native, name, &replacement, nullptr);
 	};
 	constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM;
-	const auto current = [](const wchar_t *name) { return gLoadedResources.at(name).primaryTextureView->resource.Get(); };
+	const auto current = [](const wchar_t *name) {
+		const auto found = gLoadedResources.find(name);
+		Require(found != gLoadedResources.end(), "find the named texture snapshot");
+		const auto &view = found->second.primaryTextureView;
+		Require(view && view->resource, "the named snapshot has a live texture view");
+		return view->resource.Get();
+	};
 	std::set<ID3D12Resource *> snapshots;
 	UINT nextDescriptor = 0;
 	const auto record = [&](List &commands, UINT width, UINT red, bool copyMsaa) {

@@ -17,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <thread>
 
 enum D3D12ProcessGateRole
@@ -44,13 +45,6 @@ public:
 class D3D12ProcessGateUtils
 {
 public:
-	static bool VerifyIntendedTarget(HINSTANCE module)
-	{
-		D3D12ProcessGateDecision decision = Evaluate(module);
-		DebugDecision(decision);
-		return decision.role != D3D12ProcessGateRoleReject;
-	}
-
 	static D3D12ProcessGateDecision Evaluate(HINSTANCE module)
 	{
 		D3D12ProcessGateDecision decision;
@@ -158,7 +152,7 @@ public:
 		if (fileSize == INVALID_FILE_SIZE || fileSize == 0)
 			goto out_close;
 
-		buffer = new char[fileSize + 1];
+		buffer = new (std::nothrow) char[static_cast<size_t>(fileSize) + 1];
 		if (!buffer)
 			goto out_close;
 
@@ -283,8 +277,8 @@ public:
 
 	static void DebugDecision(const D3D12ProcessGateDecision &decision)
 	{
-		wchar_t line[1024] = {};
-		swprintf_s(line, 1024,
+		wchar_t line[5 * MAX_PATH + 512] = {};
+		_snwprintf_s(line, _countof(line), _TRUNCATE,
 			L"[Bunny-D3D12Gate] %s role=%s: pid=%lu process=%s module=%s target=%s loader=%s config=%s reason=%s\n",
 			decision.allowed ? L"allow" : L"deny",
 			RoleName(decision.role),

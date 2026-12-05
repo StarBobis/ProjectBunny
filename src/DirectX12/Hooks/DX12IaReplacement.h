@@ -989,6 +989,7 @@ public:
 		size_t hash = reinterpret_cast<size_t>(key.pipelineState);
 		hash = Mix(hash, key.reloadGeneration);
 		hash = Mix(hash, key.preSkinGeneration);
+		hash = Mix(hash, key.retirementVersion);
 		hash = Mix(hash, key.targetPlanFingerprint);
 		hash = Mix(hash, key.iaFingerprint);
 		hash = Mix(hash, key.fingerprintKind | (UINT64{key.explicitStages} << 32));
@@ -1730,11 +1731,17 @@ public:
 		const DX12IaDrawInvocation &original, const DX12ModIaReplacement &replacement,
 		const DX12SimulateContext &runtime, const DX12IaReplacementExecutorCallbacks &callbacks)
 	{
+		// A bundle inherits the parent predicate and cannot call SetPredication.
+		// An active predicate on a direct list was latched when it was set.
+		// Leave either case to the original draw.
+		if (!runtime.independentComputeAllowed || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+			return false;
+
 		const auto &gate = *replacement.gpuDrawGate;
 		const auto &draws = replacement.draws;
 		const auto &ib = replacement.indexBuffer;
 		const UINT capacity = migoto::IndexCount(ib.SizeInBytes, 0, ib.Format);
-		if (!gate.buffer || !runtime.independentComputeAllowed || !original.indexed || !runtime.ia.hasIndexBuffer ||
+		if (!gate.buffer || !original.indexed || !runtime.ia.hasIndexBuffer ||
 			!callbacks.drawIndexedInstanced || !callbacks.setIndexBuffer || !callbacks.setVertexBuffers ||
 			!replacement.hasIndexBuffer || !ib.BufferLocation || !capacity || draws.empty() ||
 			replacement.indirectDrawPreparationFailed || !replacement.gameShaders.empty() ||
@@ -2131,10 +2138,8 @@ public:
 	// construction whose embedded binding snapshot would otherwise be
 	// zero-filled on every draw (measured: 98% of draws reach the evaluation).
 	//
-	// Reuse is safe by construction: HandleDrawOverrides is only reachable from
-	// DX12DrawHookFlow::HandleDraw, which returns before the evaluation while
-	// DX12IaReplacementDrawScope::IsExecuting(), i.e. while a replacement draw
-	// is being issued - so no second evaluation can overlap this one.
+	// DX12DrawHookFlow::Execute evaluates draw overrides. The draw hook bypasses
+	// replacement evaluation while a replacement draw is being issued.
 	static DX12ModIaReplacement &DrawReplacementScratch()
 	{
 		static thread_local DX12ModIaReplacement scratch;

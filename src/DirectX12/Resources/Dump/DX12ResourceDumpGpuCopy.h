@@ -185,6 +185,7 @@ static void WriteResourceBarrier(
 static bool WaitForFence(
 	ID3D12CommandQueue *queue,
 	ID3D12Device *device,
+	UINT64 ticket,
 	DWORD *waitResultOut = nullptr,
 	ID3D12Fence **pendingFenceOut = nullptr,
 	HANDLE *pendingEventOut = nullptr)
@@ -212,6 +213,8 @@ static bool WaitForFence(
 	hr = queue->Signal(fence, 1);
 	const UINT64 completedAfterSignal = fence->GetCompletedValue();
 	DX12_PROF_ADD_US("Fence.op", DX12_DIAG_ELAPSED_US(signalBegin));
+	if (ticket && SUCCEEDED(hr))
+		DX12SubmittedTextureLayouts::RecordDumpFence(queue, ticket, fence);
 	if (SUCCEEDED(hr) && completedAfterSignal < 1) {
 		DX12_DIAG_QPC(setEventBegin);
 		hr = fence->SetEventOnCompletion(1, eventHandle);
@@ -450,7 +453,7 @@ static bool ExecuteCopyTask(
 	HANDLE pendingEvent = nullptr;
 	__try {
 		queueCompleted = DX12ResourceDumpGpuCopy::WaitForFence(
-			queue, device, &waitResult, &pendingFence, &pendingEvent);
+			queue, device, ticket, &waitResult, &pendingFence, &pendingEvent);
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
 		task->skipNote = "copy_execute_exception";
@@ -576,7 +579,7 @@ static bool TryExecuteCopyBatch(
 	bool queueCompleted = false;
 	__try {
 		queueCompleted = DX12ResourceDumpGpuCopy::WaitForFence(
-			queue, device, &waitResult, &pendingFence, &pendingEvent);
+			queue, device, ticket, &waitResult, &pendingFence, &pendingEvent);
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
 		queueCompleted = false;

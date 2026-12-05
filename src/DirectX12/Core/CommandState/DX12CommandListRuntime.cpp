@@ -70,7 +70,11 @@ IUnknown *DX12CommandListRuntime::GetCommandListIdentity(
 		if (it != shard.states.end())
 			state = &it->second;
 	}
-	if (state && state->commandListIdentity) {
+	if (!state) {
+		ReleaseSRWLockShared(&shard.lock);
+		return nullptr;
+	}
+	if (state->commandListIdentity) {
 		IUnknown *identity = state->commandListIdentity;
 		ReleaseSRWLockShared(&shard.lock);
 		return identity;
@@ -80,10 +84,10 @@ IUnknown *DX12CommandListRuntime::GetCommandListIdentity(
 	IUnknown *resolvedIdentity = nullptr;
 	if (FAILED(commandList->QueryInterface(IID_PPV_ARGS(&resolvedIdentity))) ||
 		!resolvedIdentity) {
-		return commandList;
+		return nullptr;
 	}
 
-	IUnknown *borrowedIdentity = resolvedIdentity;
+	IUnknown *borrowedIdentity = nullptr;
 	AcquireSRWLockExclusive(&shard.lock);
 	state = nullptr;
 	directIt = shard.directStates.find(commandList);
@@ -121,25 +125,13 @@ DX12CommandListRuntimeShard &DX12CommandListRuntime::ShardFor(ID3D12GraphicsComm
 void DX12CommandListRuntime::RefreshTrackingCache(DX12CommandListTrackingCache &cache)
 {
 	cache.generation = TrackingGenerationValue;
-	cache.trackBindings = DX12CommandListStateCapture::ShouldTrackBindings();
-	cache.trackIaBindings = DX12CommandListStateCapture::ShouldTrackIaBindings();
-	cache.trackPipelineStateBindings = DX12CommandListStateCapture::ShouldTrackPipelineStateBindings();
-	cache.recordBindingEvents = DX12CommandListStateCapture::ShouldRecordBindingEvents();
-	cache.trackHuntIa = DX12CommandListStateCapture::ShouldTrackHuntIa();
-	cache.trackPsoState = DX12CommandListStateCapture::ShouldTrackPsoState();
+	static_cast<DX12CommandListTrackingState &>(cache) = DX12CommandListStateCapture::MakeTrackingState();
 }
 
 DX12CommandListTrackingState DX12CommandListRuntime::MakeTrackingState(
 	const DX12CommandListTrackingCache &cache)
 {
-	DX12CommandListTrackingState state;
-	state.trackBindings = cache.trackBindings;
-	state.trackIaBindings = cache.trackIaBindings;
-	state.trackPipelineStateBindings = cache.trackPipelineStateBindings;
-	state.recordBindingEvents = cache.recordBindingEvents;
-	state.trackHuntIa = cache.trackHuntIa;
-	state.trackPsoState = cache.trackPsoState;
-	return state;
+	return cache;
 }
 
 DX12CommandListTrackingState DX12CommandListRuntime::GetTrackingState(
@@ -790,8 +782,7 @@ static void BuildDrawDecisionInPlace(
 			pipelineState, reloadGeneration,
 			hasShaderOverrides, hasShaderOverrides, false,
 			targetPlan,
-			targetPlan, DX12DrawMatchUsage(), DX12DrawMatchUsage(), false,
-			DX12ModNeedsShaderDescriptorTracking());
+			targetPlan, DX12DrawMatchUsage(), DX12DrawMatchUsage(), false);
 	}
 	decision.explicitStages = explicitStages;
 	if (!decision.boundShaderPlan)
@@ -990,11 +981,9 @@ void DX12CommandListRuntime::RememberPipelineState(
 	ReleaseSRWLockExclusive(&shard.lock);
 }
 
-// Rebuild the IA state from scratch while keeping the pre-skin per-slot
-// redirect negative cache: entries are keyed by (generation, source view), so
-// they stay valid across command-list Reset (wiping them made every frame's
-// first matching draw re-run the full 32-slot pre-skin lookup chain, measured
-// at ~100-550us/frame in 32-slot scenes).
+// Preserve the per-slot pre-skin redirect misses across a command-list reset.
+// Each slot's saved source view and generation determine when its miss can
+// be reused. The remaining IA state is rebuilt.
 void DX12CommandListRuntime::RebuildActiveIaStatePreservingRedirectNegatives(
 	DX12ActiveIaState *ia)
 {
@@ -2586,7 +2575,7 @@ void DX12CommandListLifecycle::Unregister(ID3D12GraphicsCommandList *commandList
 
 	DX12ModForgetPreSkinOutputResizesForCommandList(commandList);
 	DX12ModForgetPreSkinReplacementForCommandList(commandList);
-	DX12ModForgetDrawSrvReplacementForCommandList(commandList);
+	DX12ModDropPendingDrawSrvRestore(commandList);
 	DX12ModForgetPendingPreSkinSubmissionsForCommandList(commandList);
 	DX12ModForgetBundleMirrorSession(commandList);
 	DX12BindingTracker::UnregisterCommandList(commandList);
@@ -2603,7 +2592,7 @@ void DX12CommandListLifecycle::Reset(
 
 	DX12ModForgetPreSkinOutputResizesForCommandList(commandList);
 	DX12ModForgetPreSkinReplacementForCommandList(commandList);
-	DX12ModForgetDrawSrvReplacementForCommandList(commandList);
+	DX12ModDropPendingDrawSrvRestore(commandList);
 	DX12ModForgetPendingPreSkinSubmissionsForCommandList(commandList);
 	if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList))
 		state->recordingComputeResources.reset();
@@ -2662,7 +2651,7 @@ void DX12CommandListLifecycle::ClearState(
 	// ClearState resets every binding including descriptor heaps: a deferred
 	// draw-SRV restore refers to a binding session that no longer exists.
 	// Drop it quietly; the shadow trackers are reset below.
-	DX12ModForgetDrawSrvReplacementForCommandList(commandList);
+	DX12ModDropPendingDrawSrvRestore(commandList);
 	const DX12CommandListTrackingState tracking =
 		DX12CommandListStateCapture::GetTrackingState(commandList);
 	if (tracking.recordBindingEvents)

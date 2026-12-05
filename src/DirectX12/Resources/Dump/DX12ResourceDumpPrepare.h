@@ -9,17 +9,6 @@
 class DX12ResourceDumpPrepare
 {
 public:
-static const char *RootDescriptorKindName(UINT rangeType)
-{
-	if (rangeType == D3D12_ROOT_PARAMETER_TYPE_CBV)
-		return DescriptorKind::CBV.data();
-	if (rangeType == D3D12_ROOT_PARAMETER_TYPE_SRV)
-		return DescriptorKind::SRV.data();
-	if (rangeType == D3D12_ROOT_PARAMETER_TYPE_UAV)
-		return DescriptorKind::UAV.data();
-	return "";
-}
-
 static bool ResourceNeedsBarrier(const DX12DescriptorSummary &descriptor)
 {
 	if (DX12ResourceStateTracker::HeapTypeAllowsDirectCopy(
@@ -55,23 +44,13 @@ static bool StateTrackingAllowsCopy(const DX12BufferResourceSummary &resource)
 
 static bool CreateReadbackForTask(
 	ID3D12Device *device, DumpTask *task,
-	UINT64 *frameReadbackBytes, UINT64 frameReadbackBudgetBytes)
+	UINT64 *frameReadbackBytes)
 {
 	if (!device || !task)
 		return false;
 
 	if (task->copyBytes == 0) {
 		task->skipNote = "copy_size_zero";
-		return false;
-	}
-	if (task->copyBytes > DX12ResourceDumpSafetyUtils::MaxSingleReadbackBytes()) {
-		task->skipNote = "single_readback_too_large";
-		return false;
-	}
-	if (frameReadbackBytes && frameReadbackBudgetBytes > 0 &&
-		*frameReadbackBytes <= frameReadbackBudgetBytes &&
-		task->copyBytes > frameReadbackBudgetBytes - *frameReadbackBytes) {
-		task->skipNote = "frame_readback_budget_exceeded";
 		return false;
 	}
 
@@ -157,7 +136,7 @@ static bool FillDescriptorDumpTask(
 		task->source = resource.resource;
 		task->desc = resource.resourceDesc;
 		task->binding.hasDescriptor = true;
-		task->binding.descriptor.kind = RootDescriptorKindName(binding.rangeType);
+		task->binding.descriptor.kind = DX12ResourceDumpCore::RootDescriptorKindName(binding.rangeType);
 		task->binding.descriptor.resource = resource.resource;
 		task->binding.descriptor.viewResourceGeneration = resource.resourceGeneration;
 		task->binding.descriptor.resourceDesc = resource.resourceDesc;
@@ -195,9 +174,13 @@ static bool FillDescriptorDumpTask(
 		task->sourceState = D3D12_RESOURCE_STATE_COMMON;
 	}
 
-	if (DX12ResourceDumpPolicy::IsTextureResourceDimension(task->desc.Dimension)) {
+	if (IsTextureResourceDimension(task->desc.Dimension)) {
 		if (task->desc.SampleDesc.Count > 1) {
 			task->skipNote = "multisampled_texture_not_supported";
+			return false;
+		}
+		if (task->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+			task->skipNote = "texture3d_not_supported";
 			return false;
 		}
 		D3D12_RESOURCE_DESC copyDesc = task->desc;
@@ -237,9 +220,9 @@ static bool FillDescriptorDumpTask(
 					static_cast<UINT>(copyDesc.Format), formatInfo.PlaneCount);
 				task->dumpMipmaps = false;
 			}
-			if (!task->dumpMipmaps)
-				subresourceCount = 1;
 		}
+		if (!task->dumpMipmaps)
+			subresourceCount = 1;
 		task->textureLayouts.resize(subresourceCount);
 		task->textureRows.resize(subresourceCount);
 		task->textureRowSizes.resize(subresourceCount);
@@ -257,10 +240,6 @@ static bool FillDescriptorDumpTask(
 		}
 		if (task->copyBytes == UINT64_MAX) {
 			task->skipNote = "copyable_footprints_failed";
-			return false;
-		}
-		if (task->copyBytes > DX12ResourceDumpSafetyUtils::MaxSingleReadbackBytes()) {
-			task->skipNote = "single_readback_too_large";
 			return false;
 		}
 		task->isTexture = true;
@@ -325,75 +304,31 @@ static bool FillIaDumpTask(const DX12FrameIaBufferBinding &buffer, DumpTask *tas
 	return true;
 }
 
-static bool PrepareHuntingDescriptorTask(
-	ID3D12Device *device, const DX12FrameResourceBinding &binding, DumpTask *task,
-	UINT64 *frameReadbackBytes, UINT64 frameReadbackBudgetBytes)
-{
-	if (!FillDescriptorDumpTask(device, binding, task))
-		return false;
-	if (!RetainTaskSource(task))
-		return false;
-	return CreateReadbackForTask(device, task, frameReadbackBytes, frameReadbackBudgetBytes);
-}
-
-static bool PrepareHuntingIaBufferTask(
-	ID3D12Device *device, const DX12FrameIaBufferBinding &buffer, DumpTask *task,
-	UINT64 *frameReadbackBytes, UINT64 frameReadbackBudgetBytes)
-{
-	if (!device || !FillIaDumpTask(buffer, task))
-		return false;
-	if (!RetainTaskSource(task))
-		return false;
-	return CreateReadbackForTask(device, task, frameReadbackBytes, frameReadbackBudgetBytes);
-}
-
-
-static bool PrepareModDescriptorTask(
-	ID3D12Device *device, const DX12FrameResourceBinding &binding, DumpTask *task,
-	UINT64 *frameReadbackBytes, UINT64 frameReadbackBudgetBytes)
-{
-	if (!FillDescriptorDumpTask(device, binding, task))
-		return false;
-	if (!RetainTaskSource(task))
-		return false;
-	return CreateReadbackForTask(device, task, frameReadbackBytes, frameReadbackBudgetBytes);
-}
-
-static bool PrepareModIaBufferTask(
-	ID3D12Device *device, const DX12FrameIaBufferBinding &buffer, DumpTask *task,
-	UINT64 *frameReadbackBytes, UINT64 frameReadbackBudgetBytes)
-{
-	if (!device || !FillIaDumpTask(buffer, task))
-		return false;
-	if (!RetainTaskSource(task))
-		return false;
-	return CreateReadbackForTask(device, task, frameReadbackBytes, frameReadbackBudgetBytes);
-}
-
 static bool PrepareDescriptorTaskForCurrentMode(
 	ID3D12Device *device, const DX12FrameResourceBinding &binding, DumpTask *task,
-	UINT64 *frameReadbackBytes, UINT64 frameReadbackBudgetBytes)
+	UINT64 *frameReadbackBytes)
 {
-	if (DX12RuntimeState::IsModMode())
-		return PrepareModDescriptorTask(device, binding, task,
-			frameReadbackBytes, frameReadbackBudgetBytes);
-	if (DX12RuntimeState::IsHuntingMode())
-		return PrepareHuntingDescriptorTask(device, binding, task,
-			frameReadbackBytes, frameReadbackBudgetBytes);
-	return false;
+	if (!DX12RuntimeState::IsModMode() && !DX12RuntimeState::IsHuntingMode())
+		return false;
+	if (!FillDescriptorDumpTask(device, binding, task))
+		return false;
+	if (!RetainTaskSource(task))
+		return false;
+	return CreateReadbackForTask(device, task, frameReadbackBytes);
 }
+
 
 static bool PrepareIaBufferTaskForCurrentMode(
 	ID3D12Device *device, const DX12FrameIaBufferBinding &buffer, DumpTask *task,
-	UINT64 *frameReadbackBytes, UINT64 frameReadbackBudgetBytes)
+	UINT64 *frameReadbackBytes)
 {
-	if (DX12RuntimeState::IsModMode())
-		return PrepareModIaBufferTask(device, buffer, task,
-			frameReadbackBytes, frameReadbackBudgetBytes);
-	if (DX12RuntimeState::IsHuntingMode())
-		return PrepareHuntingIaBufferTask(device, buffer, task,
-			frameReadbackBytes, frameReadbackBudgetBytes);
-	return false;
+	if (!DX12RuntimeState::IsModMode() && !DX12RuntimeState::IsHuntingMode())
+		return false;
+	if (!device || !FillIaDumpTask(buffer, task))
+		return false;
+	if (!RetainTaskSource(task))
+		return false;
+	return CreateReadbackForTask(device, task, frameReadbackBytes);
 }
 
 static void ReleaseTask(DumpTask *task)

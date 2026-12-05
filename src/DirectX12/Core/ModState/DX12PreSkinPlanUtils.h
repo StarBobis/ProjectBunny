@@ -3,20 +3,15 @@
 // Pre-skin replacement planning helpers.
 // Split out of Core/DX12ModState.h; include that umbrella header from existing code.
 #include "../DX12CommandFlow.h"
+#include "../DX12HashUtils.h"
 
 class DX12PreSkinPlanUtils
 {
 public:
-	static uint64_t HashCombine(uint64_t hash, uint64_t value)
-	{
-		hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
-		return hash;
-	}
-
 	static uint64_t HashString(uint64_t hash, const std::string &value)
 	{
 		for (size_t index = 0; index < value.size(); ++index) {
-			hash = HashCombine(hash, static_cast<unsigned char>(value[index]));
+			hash = HashCombine64(hash, static_cast<unsigned char>(value[index]));
 		}
 		return hash;
 	}
@@ -37,16 +32,16 @@ public:
 			sortedConstants.begin(),
 			sortedConstants.end(),
 			DX12PreSkinPlanUtils::RootConstantsLess);
-		hash = HashCombine(hash, sortedConstants.size());
+		hash = HashCombine64(hash, sortedConstants.size());
 		for (size_t rootIndex = 0; rootIndex < sortedConstants.size(); ++rootIndex) {
 			const DX12CurrentRootConstants &root = sortedConstants[rootIndex];
-			hash = HashCombine(hash, root.rootParameterIndex);
-			hash = HashCombine(hash, root.maxSet);
+			hash = HashCombine64(hash, root.rootParameterIndex);
+			hash = HashCombine64(hash, root.maxSet);
 			for (UINT valueIndex = 0; valueIndex < 64; ++valueIndex) {
 				if (!root.valueValid[valueIndex])
 					continue;
-				hash = HashCombine(hash, valueIndex);
-				hash = HashCombine(hash, root.values[valueIndex]);
+				hash = HashCombine64(hash, valueIndex);
+				hash = HashCombine64(hash, root.values[valueIndex]);
 			}
 		}
 		return hash;
@@ -60,25 +55,25 @@ public:
 	static uint64_t AppendStableDescriptor(uint64_t hash, const DX12DescriptorSummary &descriptor)
 	{
 		hash = HashString(hash, descriptor.kind);
-		hash = HashCombine(hash, descriptor.hasDesc ? 1 : 0);
-		hash = HashCombine(hash, descriptor.viewFormat);
-		hash = HashCombine(hash, descriptor.viewDimension);
-		hash = HashCombine(hash, descriptor.viewSize);
-		hash = HashCombine(hash, descriptor.cbvSize);
-		hash = HashCombine(hash, descriptor.firstElement);
-		hash = HashCombine(hash, descriptor.numElements);
-		hash = HashCombine(hash, descriptor.structureByteStride);
-		hash = HashCombine(hash, descriptor.bufferViewOffset);
-		hash = HashCombine(hash, descriptor.bufferViewBytes);
+		hash = HashCombine64(hash, descriptor.hasDesc ? 1 : 0);
+		hash = HashCombine64(hash, descriptor.viewFormat);
+		hash = HashCombine64(hash, descriptor.viewDimension);
+		hash = HashCombine64(hash, descriptor.viewSize);
+		hash = HashCombine64(hash, descriptor.cbvSize);
+		hash = HashCombine64(hash, descriptor.firstElement);
+		hash = HashCombine64(hash, descriptor.numElements);
+		hash = HashCombine64(hash, descriptor.structureByteStride);
+		hash = HashCombine64(hash, descriptor.bufferViewOffset);
+		hash = HashCombine64(hash, descriptor.bufferViewBytes);
 		if (descriptor.hasResourceDesc) {
-			hash = HashCombine(hash, descriptor.resourceDesc.Dimension);
-			hash = HashCombine(hash, descriptor.resourceDesc.Width);
-			hash = HashCombine(hash, descriptor.resourceDesc.Height);
-			hash = HashCombine(hash, descriptor.resourceDesc.DepthOrArraySize);
-			hash = HashCombine(hash, descriptor.resourceDesc.MipLevels);
-			hash = HashCombine(hash, descriptor.resourceDesc.Format);
-			hash = HashCombine(hash, descriptor.resourceDesc.Layout);
-			hash = HashCombine(hash, descriptor.resourceDesc.Flags);
+			hash = HashCombine64(hash, descriptor.resourceDesc.Dimension);
+			hash = HashCombine64(hash, descriptor.resourceDesc.Width);
+			hash = HashCombine64(hash, descriptor.resourceDesc.Height);
+			hash = HashCombine64(hash, descriptor.resourceDesc.DepthOrArraySize);
+			hash = HashCombine64(hash, descriptor.resourceDesc.MipLevels);
+			hash = HashCombine64(hash, descriptor.resourceDesc.Format);
+			hash = HashCombine64(hash, descriptor.resourceDesc.Layout);
+			hash = HashCombine64(hash, descriptor.resourceDesc.Flags);
 		}
 		return hash;
 	}
@@ -88,13 +83,13 @@ public:
 		const DX12CurrentComputeUavBinding &binding,
 		uint64_t listSalt)
 	{
-		hash = HashCombine(hash, listSalt);
-		hash = HashCombine(hash, binding.rootParameterIndex);
-		hash = HashCombine(hash, binding.rangeIndex);
-		hash = HashCombine(hash, binding.shaderVisibility);
-		hash = HashCombine(hash, binding.shaderRegister);
-		hash = HashCombine(hash, binding.registerSpace);
-		hash = HashCombine(hash, binding.rootDescriptor ? 1 : 0);
+		hash = HashCombine64(hash, listSalt);
+		hash = HashCombine64(hash, binding.rootParameterIndex);
+		hash = HashCombine64(hash, binding.rangeIndex);
+		hash = HashCombine64(hash, binding.shaderVisibility);
+		hash = HashCombine64(hash, binding.shaderRegister);
+		hash = HashCombine64(hash, binding.registerSpace);
+		hash = HashCombine64(hash, binding.rootDescriptor ? 1 : 0);
 		if (binding.hasDescriptor) {
 			hash = AppendStableDescriptor(hash, binding.descriptor);
 		}
@@ -117,9 +112,9 @@ public:
 				listSalt));
 		}
 		std::sort(bindingHashes.begin(), bindingHashes.end());
-		hash = HashCombine(hash, bindingHashes.size());
+		hash = HashCombine64(hash, bindingHashes.size());
 		for (uint64_t bindingHash : bindingHashes)
-			hash = HashCombine(hash, bindingHash);
+			hash = HashCombine64(hash, bindingHash);
 		return hash;
 	}
 

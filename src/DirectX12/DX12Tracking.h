@@ -27,12 +27,6 @@ constexpr uint32_t MakeTrackerFourCC(char a, char b, char c, char d)
 		(static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
 		(static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
 }
-constexpr bool IsTextureResourceDimension(D3D12_RESOURCE_DIMENSION dimension)
-{
-	return dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
-		dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-		dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-}
 D3D12_RESOURCE_DESC ResourceDescFromDesc1(const D3D12_RESOURCE_DESC1 *desc);
 ID3D12Resource *CanonicalResource(ID3D12Resource *resource);
 void RegisterCpuMappableResource(ID3D12Resource *resource);
@@ -56,17 +50,13 @@ void FillSrvBufferView(DescriptorRecord *record);
 void FillUavBufferView(DescriptorRecord *record);
 void PrepareDescriptorValueId(DescriptorRecord *record);
 bool DescriptorValueUnchanged(SIZE_T cpuHandle, UINT64 valueId);
-void InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap);
+std::shared_ptr<DescriptorHeapRecord> InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap);
 void InvalidateResourceLocked(ID3D12Resource *resource);
 void InitializeDescriptorHeapRecord(DescriptorHeapRecord *record);
 bool EnsureDescriptorHeapStorageLocked(DescriptorHeapRecord *record);
 bool ResolveDescriptorSlotForCpuHandleLocked(
 	SIZE_T cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE *requiredType,
 	DescriptorSlotLocation *location, UINT *slotsAvailable);
-void RecordDescriptor(DescriptorRecord &&record);
-// RecordDescriptorMerged replaced by DX12DescriptorHeapShadowUtils::WriteDescriptorToSlot
-// + WriteToCpuLedger (dual-path: heap-slot fast path or CPU ledger fallback)
-void RecordDescriptorBatch(std::vector<DescriptorRecord> *records);
 void RecordRuntimeDescriptor(DescriptorRecord &&record);
 void DX12RecordRootSignatureImmediate(
 	ID3D12RootSignature *rootSignature,

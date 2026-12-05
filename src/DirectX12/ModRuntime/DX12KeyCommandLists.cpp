@@ -46,10 +46,18 @@ bool DX12CommandListExecutor::RunKeyCommandPhase(const std::wstring &name, bool 
 				return;
 			const bool readsSource = action.poolReference ? !action.poolReference->source.name.empty() :
 				action.preparedResourceReference && !action.preparedResourceReference->target.empty();
-			if (!device && swapChain && readsSource)
-				swapChain->GetDevice(IID_PPV_ARGS(&device));
+			if (!device && swapChain && readsSource) {
+				const HRESULT hr = swapChain->GetDevice(IID_PPV_ARGS(&device));
+				if (FAILED(hr) || !device) {
+					device.Reset();
+					DX12_LOG("DX12ResourceAliasDiag",
+						"event=copy_device_unavailable,target=%S,phase=Key,hr=0x%08lx",
+						action.value.c_str(), static_cast<unsigned long>(hr));
+					return;
+				}
+			}
 			Bunny::ResourceCopyAdmission admission(limits, action.resource);
 			if (!AssignNamedReference(action, device.Get(), nullptr, nullptr, generation, &admission, &vm))
-				DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S (no GPU context in Key)", action.value.c_str());
+				DX12_LOG("DX12ResourceAliasDiag", "event=unsupported_copy target=%S phase=Key", action.value.c_str());
 		}, depth, runChild);
 }
