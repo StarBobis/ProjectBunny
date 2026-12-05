@@ -291,11 +291,6 @@ public:
 		// shader. Bypass tracking-state lookup and all decision/cache machinery.
 		DX12_PROF_FRAME_DISPATCH();
 
-		if (DX12InternalReplayState::IsActive()) {
-			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
-			return;
-		}
-
 		std::optional<DX12AnalysisOptions::Call> analysisCall;
 		if ((flagsWord & DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE) && DX12FrameAnalysisState::IsCapturing())
 			analysisCall.emplace();
