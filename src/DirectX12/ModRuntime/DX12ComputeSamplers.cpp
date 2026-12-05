@@ -184,11 +184,9 @@ bool DX12ComputeSamplerTable::Prepare(ID3D12Device *device, const DX12SimulateCo
 			}
 		}
 		if (!table) {
-			if (!WriteSampler(device, destination, DefaultSampler(slot.comparison), slot.comparison)) {
-				DX12_LOG("DX12ComputeSampler", "stage=default_write_failed,slot=%u,comparison=%u",
-					slot.slot, static_cast<unsigned>(slot.comparison));
+			// Comparison functions must come from the game's matching sampler.
+			if (slot.comparison || !WriteSampler(device, destination, DefaultSampler(), false))
 				return false;
-			}
 			continue;
 		}
 		DX12LiveComputeSampler sampler{{}, destination, slot.comparison};
