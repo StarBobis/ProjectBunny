@@ -67,6 +67,14 @@ void Require(bool condition, const char *message)
 	}
 }
 
+std::filesystem::path CreateAuditFixtureDirectory(const wchar_t *prefix, const char *message)
+{
+	const auto directory = std::filesystem::current_path() /
+		(std::wstring(prefix) + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+	Require(std::filesystem::create_directory(directory), message);
+	return directory;
+}
+
 void TestFileConditions()
 {
 	using Vm = MigotoCommandVmUtils;
@@ -206,9 +214,7 @@ void TestLockedVariables()
 {
 	using Vm = MigotoCommandVmUtils;
 	using Keys = Bunny::MigotoKeyBindingUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"variables-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create isolated variable fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"variables-", "create isolated variable fixture");
 	const auto root = dir / L"main.ini";
 	const auto user = dir / L"saved.ini";
 	const auto write = [&](const wchar_t *file, const char *contents) {
@@ -297,9 +303,7 @@ void TestLockedVariables()
 void TestConstantsAbort()
 {
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"constants-abort-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create Constants fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"constants-abort-", "create Constants fixture");
 	const auto root = dir / L"main.ini";
 	const auto settings = dir / L"saved.ini";
 	Vm::State vm;
@@ -336,9 +340,7 @@ void TestConstantsAbort()
 void TestInactiveUserSettings()
 {
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"inactive-settings-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create inactive settings fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"inactive-settings-", "create inactive settings fixture");
 	const auto root = dir / L"main.ini";
 	const auto settings = dir / L"saved.ini";
 	const auto second = dir / L"second.ini";
@@ -475,9 +477,7 @@ public:
 void TestEarlyConfig()
 {
 	using Window = migoto::tests::InputTestWindow;
-	const auto dir = std::filesystem::current_path() /
-		(L"early-options-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create early settings fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"early-options-", "create early settings fixture");
 	const auto root = dir / L"main.ini";
 	const auto saved = dir / L"user.ini";
 	const std::string original = "[Constants]\n$unloaded=13\n";
@@ -556,9 +556,7 @@ void TestConfiguredInputScopes()
 {
 	using Vm = MigotoCommandVmUtils;
 	using Keys = Bunny::MigotoKeyBindingUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"scope-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create exclusive scope directory");
+	const auto dir = CreateAuditFixtureDirectory(L"scope-", "create exclusive scope directory");
 	std::filesystem::create_directory(dir / "Mods");
 	std::filesystem::create_directory(dir / "More");
 	for (const auto &file : migoto::tests::scopeFiles)
@@ -956,9 +954,7 @@ void TestHuntingModes()
 {
 	using Vm = MigotoCommandVmUtils;
 	using Action = DX12UiActionBits;
-	const auto directory = std::filesystem::current_path() /
-		(L"hunting-modes-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(directory), "create Hunting mode fixture");
+	const auto directory = CreateAuditFixtureDirectory(L"hunting-modes-", "create Hunting mode fixture");
 	const auto root = directory / L"main.ini";
 	auto configure = [&](const char *mode) {
 		std::ofstream(root) << "[Hunting]\nhunting=" << mode << "\ntoggle_hunting=F16\n"
@@ -1005,9 +1001,7 @@ void TestHuntingModes()
 
 void TestHuntingKeyDispatch(ID3D12PipelineState *pipeline, UINT64 csHash)
 {
-	const auto dir = std::filesystem::current_path() /
-		(L"hunting-keys-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create isolated Hunting config");
+	const auto dir = CreateAuditFixtureDirectory(L"hunting-keys-", "create isolated Hunting config");
 	const auto root = dir / L"main.ini";
 	std::ofstream(root) << "[Hunting]\ntoggle_hunting=F2\nnext_computeshader=alt F3\ndone_hunting=F4\n"
 		"analyse_frame=F5\nrepeat_rate=0\n";
@@ -1042,9 +1036,7 @@ void TestHuntingKeyDispatch(ID3D12PipelineState *pipeline, UINT64 csHash)
 void TestWipeUserConfig()
 {
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"settings-wipe-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create isolated wipe fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"settings-wipe-", "create isolated wipe fixture");
 	const auto root = dir / L"main.ini";
 	const auto first = dir / L"first.ini";
 	const auto second = dir / L"second.ini";
@@ -1124,9 +1116,7 @@ void TestWipeUserConfig()
 
 void TestUnknownSettingsCleanup()
 {
-	const auto dir = std::filesystem::current_path() /
-		(L"settings-cleanup-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create cleanup fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"settings-cleanup-", "create cleanup fixture");
 	const auto root = dir / L"main.ini";
 	const auto first = dir / L"first.ini";
 	const auto second = dir / L"second.ini";
@@ -1252,9 +1242,7 @@ bool LogicalReadRaisesInvalid(MigotoCommandVmUtils::State &vm, const std::wstrin
 void TestLogicalExpressions()
 {
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"logical-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create logical fixture directory");
+	const auto dir = CreateAuditFixtureDirectory(L"logical-", "create logical fixture directory");
 	const auto root = dir / L"main.ini";
 	auto load = [&](const char *rendering, const char *logging = "") {
 		std::ofstream(root) << "[Rendering]\n" << rendering << "[Logging]\n" << logging
@@ -2523,9 +2511,7 @@ void TestControllerFrameDispatch(IDXGISwapChain1 *chain)
 {
 	using Source = RecordedControllers;
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"xinput-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create XInput fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"xinput-", "create XInput fixture");
 	const auto root = dir / L"main.ini";
 	std::ofstream(root) << "[Constants]\nglobal $held=3\nglobal $count=0\n[Hunting]\ntoggle_hunting=XB2_START\n"
 		"[KeyHold]\ntype=hold\nkey=XB2_A\n$held=7\n[KeyEvent]\nkey=XB2_B\nrun=CommandListCount\n"
@@ -2602,8 +2588,7 @@ void TestForegroundFrameInput(IDXGISwapChain1 *chain)
 	using Vm = MigotoCommandVmUtils;
 	Window window;
 	Require(window.Valid(), "create native hidden foreground window");
-	const auto dir = std::filesystem::current_path() / (L"focus-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create foreground config directory");
+	const auto dir = CreateAuditFixtureDirectory(L"focus-", "create foreground config directory");
 	const auto root = dir / L"main.ini";
 	const auto include = dir / L"settings.ini";
 	Source::hardware = {};
@@ -2731,9 +2716,7 @@ void TestKeyConditions()
 	Require(active && readRight, "Key guards read both operands outside a command list");
 	Require(!Vm::ReadStaticIniInteger(L"random(2) + frame_time") && GetExpressionRandomSampleCount() == samples,
 		"validating key conditions and rejecting a setting operand leaves random untouched");
-	const auto dir = std::filesystem::current_path() /
-		(L"key-conditions-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create key condition fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"key-conditions-", "create key condition fixture");
 	const auto root = dir / L"main.ini";
 	std::ofstream(root) << "[Constants]\n" << migoto::tests::KeyConditionIni() <<
 		"[KeyUnused]\ncondition=res_width\n[KeyInvalidSize]\nkey=F22\ncondition=res_width + draw_type\n";
@@ -2758,9 +2741,7 @@ void TestKeyCyclesOnPresent(IDXGISwapChain1 *chain)
 {
 	using Source = RecordedControllers;
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"cycle-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create cycle fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"cycle-", "create cycle fixture");
 	const auto root = dir / L"main.ini";
 	Source::hardware = {};
 	auto &port = Source::hardware.slots[1];
@@ -3441,9 +3422,7 @@ void TestDeferredGraphicsPresetSignals(ID3D12Device *device, ID3D12CommandQueue 
 {
 	using Vm = MigotoCommandVmUtils;
 	Vm::State vm;
-	const auto dir = std::filesystem::current_path() /
-		(L"graphics-presets-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create graphics preset fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"graphics-presets-", "create graphics preset fixture");
 	const auto root = dir / L"main.ini";
 	const auto load = [&](const std::string &ini) { LoadPresentFixture(root, ini); };
 	std::ofstream(dir / L"preset-vs.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position{"
@@ -3833,9 +3812,7 @@ void TestNamedResourceFrameLimits(ID3D12Device *device, ID3D12CommandQueue *queu
 void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain, IDXGISwapChain1 *secondary)
 {
 	using Vm = MigotoCommandVmUtils;
-	const auto dir = std::filesystem::current_path() /
-		(L"present-phases-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
-	Require(std::filesystem::create_directory(dir), "create Present fixture");
+	const auto dir = CreateAuditFixtureDirectory(L"present-phases-", "create Present fixture");
 	const auto root = dir / L"main.ini";
 	const auto load = [&](const std::string &ini) { LoadPresentFixture(root, ini); };
 	Vm::State vm;
