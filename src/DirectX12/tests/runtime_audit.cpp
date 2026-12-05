@@ -11552,6 +11552,10 @@ int main(int argc, char **argv)
 			TestHuntingActiveIaBuffers(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc != 1 && !benchmark && !(argc == 2 && !strcmp(argv[1], "--hunting-descriptors"))) {
+			fprintf(stderr, "Invalid DX12 audit arguments beginning with '%s'\n", argv[1]);
+			return 2;
+		}
 		if (huntingBenchmark)
 			DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED);
 		TestDescriptors(device.Get(), benchmark);
