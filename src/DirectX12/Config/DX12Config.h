@@ -1813,7 +1813,7 @@ inline bool MigotoShaderOverrideParser::ParseHash(const std::wstring &text, uint
 	std::wstring trimmed = IniDocumentText::Trim(text);
 	if (trimmed.rfind(L"0x", 0) == 0 || trimmed.rfind(L"0X", 0) == 0)
 		trimmed = trimmed.substr(2);
-	if (trimmed.empty())
+	if (trimmed.empty() || trimmed.size() > 16)
 		return false;
 
 	uint64_t parsed = 0;
@@ -1872,8 +1872,12 @@ inline void MigotoShaderOverrideParser::ParseSections(
 
 			if (key == L"hash") {
 				uint64_t hash = 0;
-				if (!MigotoShaderOverrideParser::ParseHash(entry.value, &hash))
+				if (!MigotoShaderOverrideParser::ParseHash(entry.value, &hash)) {
+					if (warnings)
+						warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+							L" invalid shader hash=" + entry.value + L" (expected up to 16 hexadecimal digits)");
 					continue;
+				}
 				config.hash = hash;
 				hasHash = true;
 				continue;
@@ -2569,6 +2573,9 @@ inline void MigotoTextureOverrideParser::ParseSections(
 					config.hasCsHash = true;
 				} else {
 					validDimensions = false;
+					if (warnings)
+						warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+							L" invalid cs_hash=" + entry.value + L" (expected up to 16 hexadecimal digits)");
 				}
 				continue;
 			}
