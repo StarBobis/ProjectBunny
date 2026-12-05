@@ -2536,6 +2536,16 @@ bool FindPreSkinProducerLocked(
 class DX12PreSkinDescriptorTableCloneCache
 {
 public:
+	DX12PreSkinDescriptorTableCloneCache() = default;
+	DX12PreSkinDescriptorTableCloneCache(const DX12PreSkinDescriptorTableCloneCache &) = delete;
+	DX12PreSkinDescriptorTableCloneCache &operator=(const DX12PreSkinDescriptorTableCloneCache &) = delete;
+
+	~DX12PreSkinDescriptorTableCloneCache()
+	{
+		if (heap)
+			heap->Release();
+	}
+
 	ID3D12GraphicsCommandList *commandList = nullptr;
 	UINT64 reloadGeneration = 0;
 	UINT64 bindingFingerprint = 0;
