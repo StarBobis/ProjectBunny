@@ -1,10 +1,27 @@
+struct FifoPoolFixtureCleanup
+{
+	const std::filesystem::path &folder;
+	const std::array<std::filesystem::path, 4> &files;
+
+	~FifoPoolFixtureCleanup()
+	{
+		std::error_code error;
+		for (const auto &path : files)
+			std::filesystem::remove(path, error);
+		std::filesystem::remove(folder, error);
+	}
+};
+
 void TestTextureFifoPool(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &path,
 	ID3D12RootSignature *root, ID3D12PipelineState *pipeline)
 {
 	using namespace migoto::tests;
 	constexpr unsigned rounds = 16;
 	const auto folder = path.parent_path() / (path.stem().wstring() + L"-fifo");
+	const std::array fixtureFiles{folder / L"blue.dds", folder / L"red.dds",
+		folder / L"green.dds", folder / L"sample.hlsl"};
 	Require(std::filesystem::create_directory(folder), "create exclusive FIFO fixture");
+	const FifoPoolFixtureCleanup cleanup{folder, fixtureFiles};
 	WriteSinglePixelDds(folder / L"blue.dds", fifoBlue);
 	WriteSinglePixelDds(folder / L"red.dds", fifoRed);
 	WriteSinglePixelDds(folder / L"green.dds", fifoGreen);
@@ -114,7 +131,4 @@ void TestTextureFifoPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 				"concurrent recordings read their own UID or the missing-key template");
 		}
 	Require(pixels[names.size() + 1] == fifoGreen, "F10 releases FIFO ownership and reads the new template");
-	for (const auto *file : {L"blue.dds", L"red.dds", L"green.dds", L"sample.hlsl"})
-		std::filesystem::remove(folder / file);
-	std::filesystem::remove(folder);
 }
