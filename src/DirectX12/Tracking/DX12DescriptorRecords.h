@@ -12,7 +12,8 @@ struct RootSignatureRecord
 	UINT64 hash = 0;
 	SIZE_T size = 0;
 	UINT nodeMask = 0;
-	UINT version = 0;
+	UINT version = 0; // Serialized D3D root signature format.
+	UINT64 registrationGeneration = 0;
 	UINT flags = 0;
 	bool parsed = false;
 	std::vector<DX12RootParameterSummary> parameters;

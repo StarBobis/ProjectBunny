@@ -26,6 +26,15 @@ void TestInheritedCounters(ID3D12Device *device, ID3D12Device *wrapped, const st
 	Check(wrapped->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
 	D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
 	pso.pRootSignature = DX12WrapperRuntimeUtils::UnwrapRootSignature(root.Get());
+	DX12RootSignatureSummary layout;
+	Require(DX12GetRootSignatureSummary(pso.pRootSignature, &layout) && layout.version == 0x11,
+		"the registered root signature retains its serialized 1.1 format");
+	const auto generation = layout.registrationGeneration;
+	DX12RecordRootSignatureImmediate(pso.pRootSignature, 0, blob->GetBufferPointer(), blob->GetBufferSize());
+	Require(DX12GetRootSignatureSummary(pso.pRootSignature, &layout) && layout.version == 0x11 &&
+		generation && layout.registrationGeneration != generation && layout.registrationGeneration ==
+		DX12GetRootSignatureRegistrationGeneration(pso.pRootSignature),
+		"registering the same address invalidates its cached generation and preserves the format");
 	pso.CS = {gameShader->GetBufferPointer(), gameShader->GetBufferSize()};
 	ComPtr<ID3D12PipelineState> pipeline;
 	Check(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipeline)));

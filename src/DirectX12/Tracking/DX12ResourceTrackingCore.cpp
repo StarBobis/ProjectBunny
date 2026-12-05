@@ -18,7 +18,7 @@ SRWLOCK gResourceLock = SRWLOCK_INIT;
 SRWLOCK gDescriptorLock = SRWLOCK_INIT;
 std::shared_mutex gDescriptorHistoryLock;
 std::vector<RootSignatureRecord> gRootSignatures;
-static UINT gRootSignatureRecordVersion = 0;
+static UINT64 gRootSignatureRegistrationGeneration = 0;
 std::vector<std::shared_ptr<DescriptorHeapRecord>> gDescriptorHeaps;
 std::vector<size_t> gFreeDescriptorHeapSlots;
 std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
@@ -1516,9 +1516,9 @@ bool DescriptorValueUnchanged(SIZE_T cpuHandle, UINT64 valueId)
 void DX12StoreRootSignatureRecord(RootSignatureRecord record)
 {
 	AcquireSRWLockExclusive(&gDescriptorLock);
-	if (++gRootSignatureRecordVersion == 0)
-		++gRootSignatureRecordVersion;
-	record.version = gRootSignatureRecordVersion;
+	if (++gRootSignatureRegistrationGeneration == 0)
+		++gRootSignatureRegistrationGeneration;
+	record.registrationGeneration = gRootSignatureRegistrationGeneration;
 	const auto found = gRootSignatureByPtr.find(record.rootSignature);
 	if (found != gRootSignatureByPtr.end()) {
 		gRootSignatures[found->second] = std::move(record);
@@ -1909,16 +1909,16 @@ bool DX12GetResourceCurrentState(
 	return known;
 }
 
-UINT DX12GetRootSignatureVersion(ID3D12RootSignature *rootSignature)
+UINT64 DX12GetRootSignatureRegistrationGeneration(ID3D12RootSignature *rootSignature)
 {
 	if (!rootSignature)
 		return 0;
 	AcquireSRWLockShared(&gDescriptorLock);
 	const auto found = gRootSignatureByPtr.find(rootSignature);
-	const UINT version = found != gRootSignatureByPtr.end() && found->second < gRootSignatures.size() ?
-		gRootSignatures[found->second].version : 0;
+	const UINT64 generation = found != gRootSignatureByPtr.end() && found->second < gRootSignatures.size() ?
+		gRootSignatures[found->second].registrationGeneration : 0;
 	ReleaseSRWLockShared(&gDescriptorLock);
-	return version;
+	return generation;
 }
 
 
@@ -1942,6 +1942,7 @@ bool DX12GetRootSignatureSummary(
 	summary->size = record.size;
 	summary->nodeMask = record.nodeMask;
 	summary->version = record.version;
+	summary->registrationGeneration = record.registrationGeneration;
 	summary->flags = record.flags;
 	summary->parsed = record.parsed;
 	summary->parameters = record.parameters;

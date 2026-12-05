@@ -1839,7 +1839,7 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	if (computeRootSig) {
 		const auto sigIt = s_rootSigCache.find(computeRootSig);
 		if (sigIt != s_rootSigCache.end() &&
-			sigIt->second.version == DX12GetRootSignatureVersion(computeRootSig)) {
+			sigIt->second.registrationGeneration == DX12GetRootSignatureRegistrationGeneration(computeRootSig)) {
 			cachedSummary = &sigIt->second;
 		} else {
 			if (sigIt != s_rootSigCache.end())

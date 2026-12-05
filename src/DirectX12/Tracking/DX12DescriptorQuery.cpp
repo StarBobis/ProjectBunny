@@ -456,6 +456,7 @@ static void BuildResourceMetadataSnapshot(
 			summary.size = record.size;
 			summary.nodeMask = record.nodeMask;
 			summary.version = record.version;
+			summary.registrationGeneration = record.registrationGeneration;
 			summary.flags = record.flags;
 			summary.parsed = record.parsed;
 			summary.parameters = record.parameters;
