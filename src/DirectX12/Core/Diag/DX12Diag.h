@@ -1756,9 +1756,6 @@ inline DX12ProfilingWindow DX12DiagProf::BuildWindowReport(
 	w.presentConsumeUiActionsUs =
 		MergedTotalUs(merged, mergedCount, "Present.consume_ui_actions_poll") +
 		MergedTotalUs(merged, mergedCount, "Present.consume_ui_actions_apply");
-	w.presentOtherUs =
-		MergedTotalUs(merged, mergedCount, "Present.mod_present_overlay") +
-		MergedTotalUs(merged, mergedCount, "Present.readback_frame_flush");
 	w.presentModBeginFrameUs =
 		MergedTotalUs(merged, mergedCount, "Present.mod_begin_frame");
 	w.presentProfilingFlushUs =
@@ -1885,7 +1882,7 @@ inline void DX12DiagProf::EmitFrameTimeline(
 		"\"presentModBeginFrameUs\":%lld,\"presentProfilingFlushUs\":%lld,"
 		"\"presentConsumeUiActionsUs\":%lld,\"presentPerFrameCountersUs\":%lld,"
 		"\"presentCaptureBookkeepingUs\":%lld,\"presentCaptureCompleteUs\":%lld,"
-		"\"presentHotPathUpdateUs\":%lld,\"presentOtherUs\":%lld,"
+		"\"presentHotPathUpdateUs\":%lld,"
 		"\"presentOverlayTextUs\":%lld,"
 		"\"presentEnterCalls\":%lld,\"presentLeaveCalls\":%lld,"
 		"\"queueExecuteStageSamples\":%lld,\"queueExecuteWallCalls\":%lld,"
@@ -1929,7 +1926,6 @@ inline void DX12DiagProf::EmitFrameTimeline(
 		static_cast<long long>(w.presentCaptureBookkeepingUs),
 		static_cast<long long>(w.presentCaptureCompleteUs),
 		static_cast<long long>(w.presentHotPathUpdateUs),
-		static_cast<long long>(w.presentOtherUs),
 		static_cast<long long>(w.presentOverlayTextUs),
 		static_cast<long long>(w.presentEnterCalls),
 		static_cast<long long>(w.presentLeaveCalls),

@@ -91,7 +91,6 @@ struct DX12ProfilingWindow
 	LONG64 presentCaptureCompleteUs = 0;
 	LONG64 presentHotPathUpdateUs = 0;
 	LONG64 presentOverlayTextUs = 0;
-	LONG64 presentOtherUs = 0;
 	LONG64 presentWallMinusKnownUs = 0;
 	LONG64 presentEnterCalls = 0;
 	LONG64 presentLeaveCalls = 0;
@@ -1817,14 +1816,13 @@ inline void DX12ProfilingText::FormatCounters(
 	// be the "one-shot per frame" list; per frame is what made it unreadable
 	// across sessions, because the frame budget is the engine's to change.
 	{
-		char total[16] = {}, original[16] = {}, overlay[16] = {}, hud[16] = {};
+		char total[16] = {}, original[16] = {}, hud[16] = {};
 		FormatUsRate(total, sizeof(total), window.presentWallUs, window.WindowMs());
 		FormatUsRate(original, sizeof(original), window.presentOriginalUs, window.WindowMs());
-		FormatUsRate(overlay, sizeof(overlay), window.presentOtherUs, window.WindowMs());
 		FormatUsRate(hud, sizeof(hud), window.presentOverlayTextUs, window.WindowMs());
 		left.Line("per second of wall");
 		left.Line("present %10s | original %10s", total, original);
-		left.Line("        overlay %10s | hud %10s", overlay, hud);
+		left.Line("                          hud %10s", hud);
 	}
 	{
 		char capture[16] = {}, uiAct[16] = {}, counters[16] = {}, postRun[16] = {};
