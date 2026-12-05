@@ -19,7 +19,9 @@ SRWLOCK gDescriptorLock = SRWLOCK_INIT;
 std::shared_mutex gDescriptorHistoryLock;
 std::vector<RootSignatureRecord> gRootSignatures;
 static UINT gRootSignatureRecordVersion = 0;
-std::deque<DescriptorHeapRecord> gDescriptorHeaps;
+std::vector<std::shared_ptr<DescriptorHeapRecord>> gDescriptorHeaps;
+std::vector<size_t> gFreeDescriptorHeapSlots;
+static std::vector<std::shared_ptr<DescriptorHeapRecord>> gRetiredDescriptorHeaps;
 std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
 std::unordered_map<ID3D12DescriptorHeap*, size_t> gDescriptorHeapByPtr;
 std::map<SIZE_T, size_t> gDescriptorHeapByCpuStart;
@@ -493,7 +495,10 @@ std::unique_lock<std::shared_mutex> DX12CaptureDescriptorSlotChange(DescriptorHe
 static size_t DescriptorHeapHistoryEntriesLocked()
 {
 	size_t entries = 0;
-	for (const DescriptorHeapRecord &heap : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		const DescriptorHeapRecord &heap = *entry;
 		for (const std::vector<DescriptorRecord> &history : heap.slotHistory)
 			entries += history.size();
 	}
@@ -509,6 +514,18 @@ static void ClearCpuDescriptorLedgerLocked()
 }
 
 
+static void CollectRetiredDescriptorHeapsLocked()
+{
+	std::erase_if(gRetiredDescriptorHeaps, [](const auto &heap) {
+		// All published lookups reject inactive records. A unique owner means
+		// all resolutions obtained before retirement have completed.
+		if (heap.use_count() != 1)
+			return false;
+		ClearDescriptorHeapLocked(heap.get());
+		return true;
+	});
+}
+
 void InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap)
 {
 	if (!heap)
@@ -516,7 +533,11 @@ void InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap)
 	auto found = gDescriptorHeapByPtr.find(heap);
 	if (found == gDescriptorHeapByPtr.end() || found->second >= gDescriptorHeaps.size())
 		return;
-	DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
+	const size_t heapIndex = found->second;
+	const auto &entry = gDescriptorHeaps[heapIndex];
+	if (!entry)
+		return;
+	DescriptorHeapRecord &record = *entry;
 	// TIMING-build scene-switch marker: game descriptor heaps are usually
 	// torn down and rebuilt across a scene change. After this point every
 	// (heap ptr, heapVersion)-keyed cache must re-validate against the new
@@ -529,24 +550,21 @@ void InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap)
 		static_cast<UINT>(record.desc.Type),
 		record.desc.NumDescriptors,
 		DescriptorHeapIsShaderVisible(record) ? 1u : 0u);
-	const SIZE_T cpuStart = record.cpuStart;
-	gDescriptorHeapByCpuStart.erase(cpuStart);
+	const auto cpu = gDescriptorHeapByCpuStart.find(record.cpuStart);
+	if (cpu != gDescriptorHeapByCpuStart.end() && cpu->second == heapIndex)
+		gDescriptorHeapByCpuStart.erase(cpu);
 	gDescriptorHeapByPtr.erase(found);
 	DescriptorHeapRecord::StateLocks *stateLocks = record.stateLocks.get();
 	if (stateLocks)
 		stateLocks->LockAllExclusive();
 	if (stateLocks)
 		stateLocks->Deactivate();
-	// gRuntimeDescriptorByCpuHandle removed - heap slots self-clean via ClearDescriptorHeapLocked
-	ClearDescriptorHeapLocked(&record);
-	record.heap = nullptr;
-	record.desc = D3D12_DESCRIPTOR_HEAP_DESC();
-	record.cpuStart = 0;
-	record.gpuStart = 0;
-	record.increment = 0;
-	DX12DescriptorHeapStateUtils::ResetVersion(&record);
 	if (stateLocks)
 		stateLocks->UnlockAllExclusive();
+	// Older lock-free reads can still be using the sparse slot storage.
+	gRetiredDescriptorHeaps.push_back(std::move(gDescriptorHeaps[heapIndex]));
+	gFreeDescriptorHeapSlots.push_back(heapIndex);
+	CollectRetiredDescriptorHeapsLocked();
 	BumpDescriptorQuerySerial();
 }
 
@@ -906,19 +924,26 @@ void CleanupTrackedResources()
 	// DX12DescriptorCollectPipeline::Stop() removed - pipeline was dead code
 	AcquireSRWLockExclusive(&gResourceLock);
 	AcquireSRWLockExclusive(&gDescriptorLock);
-	for (DescriptorHeapRecord &heap : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		DescriptorHeapRecord &heap = *entry;
 		DescriptorHeapRecord::StateLocks *stateLocks = heap.stateLocks.get();
 		if (stateLocks)
 			stateLocks->LockAllExclusive();
 		if (stateLocks)
 			stateLocks->Deactivate();
-		ClearDescriptorHeapLocked(&heap);
 		if (stateLocks)
 			stateLocks->UnlockAllExclusive();
 	}
+	for (auto &heap : gDescriptorHeaps)
+		if (heap)
+			gRetiredDescriptorHeaps.push_back(std::move(heap));
+	CollectRetiredDescriptorHeapsLocked();
 	ClearCpuDescriptorLedgerLocked();
 	gRootSignatures.clear();
 	gDescriptorHeaps.clear();
+	gFreeDescriptorHeapSlots.clear();
 	gRootSignatureByPtr.clear();
 	gDescriptorHeapByPtr.clear();
 	gDescriptorHeapByCpuStart.clear();
@@ -1430,9 +1455,9 @@ static bool DescriptorSlotFromHeapLocked(
 	size_t heapIndex, SIZE_T cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE *requiredType,
 	DescriptorSlotLocation *location, UINT *slotsAvailable)
 {
-	if (heapIndex >= gDescriptorHeaps.size() || !cpuHandle || !location)
+	if (heapIndex >= gDescriptorHeaps.size() || !gDescriptorHeaps[heapIndex] || !cpuHandle || !location)
 		return false;
-	DescriptorHeapRecord &heap = gDescriptorHeaps[heapIndex];
+	DescriptorHeapRecord &heap = *gDescriptorHeaps[heapIndex];
 	if ((requiredType && heap.desc.Type != *requiredType) ||
 		heap.cpuStart == 0 || heap.increment == 0 || heap.desc.NumDescriptors == 0)
 		return false;
@@ -1543,7 +1568,10 @@ void DX12PrimeDescriptorHistoryForHunting()
 	AcquireSRWLockExclusive(&gDescriptorLock);
 	size_t occupied = 0;
 	size_t primed = 0;
-	for (DescriptorHeapRecord &heap : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		DescriptorHeapRecord &heap = *entry;
 		// Capture history uses the dense compatibility adapter.
 		if (!EnsureDescriptorHeapStorageLocked(&heap))
 			continue;
@@ -1631,7 +1659,7 @@ UINT64 DX12GetDescriptorHeapVersion(ID3D12DescriptorHeap *heap)
 		gDescriptorHeapByPtr.find(heap);
 	if (found != gDescriptorHeapByPtr.end() &&
 		found->second < gDescriptorHeaps.size()) {
-		const DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
+		const DescriptorHeapRecord &record = *gDescriptorHeaps[found->second];
 		if (record.heap == heap && record.stateLocks) {
 			cachedVersion = record.stateLocks->VersionToken();
 			cachedHeap = heap;
@@ -1661,7 +1689,7 @@ bool DX12GetDescriptorSlotVersions(
 		gDescriptorHeapByPtr.find(heap);
 	if (found != gDescriptorHeapByPtr.end() &&
 			found->second < gDescriptorHeaps.size()) {
-		const DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
+		const DescriptorHeapRecord &record = *gDescriptorHeaps[found->second];
 		if (record.heap == heap && record.stateLocks) {
 			foundHeap = true;
 			for (size_t index = 0; index < count; ++index) {
@@ -1699,7 +1727,7 @@ bool DX12GetDescriptorSlotIdentities(
 		gDescriptorHeapByPtr.find(heap);
 	if (found != gDescriptorHeapByPtr.end() &&
 			found->second < gDescriptorHeaps.size()) {
-		const DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
+		const DescriptorHeapRecord &record = *gDescriptorHeaps[found->second];
 		if (record.heap == heap && record.stateLocks) {
 			foundHeap = true;
 			for (size_t index = 0; index < count; ++index) {

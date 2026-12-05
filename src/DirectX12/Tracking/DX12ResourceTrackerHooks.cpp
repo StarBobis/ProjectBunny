@@ -94,8 +94,8 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(
 			const bool haveShadows = TryAcquireSRWLockShared(&gDescriptorLock);
 			if (haveShadows) {
 				for (const auto &record : gDescriptorHeaps) {
-					if (record.readable) {
-						const auto footprint = record.readable->GetFootprint();
+					if (record && record->readable) {
+						const auto footprint = record->readable->GetFootprint();
 						shadowHeaps += footprint.heaps;
 						shadowSlots += footprint.slots;
 					}
@@ -156,7 +156,7 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(
 	auto found = gDescriptorHeapByPtr.find(record.heap);
 	const bool replacedSamePointer = found != gDescriptorHeapByPtr.end();
 	if (replacedSamePointer) {
-		DescriptorHeapRecord &old = gDescriptorHeaps[found->second];
+		DescriptorHeapRecord &old = *gDescriptorHeaps[found->second];
 		InvalidateDescriptorHeapLocked(old.heap);
 	}
 	// TIMING-build scene-switch marker: heap creation/destruction bounds a
@@ -171,11 +171,17 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(
 		record.desc.NumDescriptors,
 		static_cast<UINT>(record.desc.Flags),
 		replacedSamePointer ? 1 : 0);
-	const size_t heapIndex = gDescriptorHeaps.size();
-	gDescriptorHeapByPtr[record.heap] = heapIndex;
-	if (record.cpuStart)
-		gDescriptorHeapByCpuStart[record.cpuStart] = heapIndex;
-	gDescriptorHeaps.push_back(std::move(record));
+	auto published = std::make_shared<DescriptorHeapRecord>(std::move(record));
+	const size_t heapIndex = gFreeDescriptorHeapSlots.empty() ? gDescriptorHeaps.size() : gFreeDescriptorHeapSlots.back();
+	if (heapIndex == gDescriptorHeaps.size()) {
+		gDescriptorHeaps.push_back(published);
+	} else {
+		gFreeDescriptorHeapSlots.pop_back();
+		gDescriptorHeaps[heapIndex] = published;
+	}
+	gDescriptorHeapByPtr[published->heap] = heapIndex;
+	if (published->cpuStart)
+		gDescriptorHeapByCpuStart[published->cpuStart] = heapIndex;
 	BumpDescriptorQuerySerial();
 	ReleaseSRWLockExclusive(&gDescriptorLock);
 }
@@ -273,7 +279,7 @@ void DX12ResourceTrackerHookRuntime::ForgetOverwrittenNativePaletteSlot(D3D12_CP
 	if (DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(
 			dest.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &slot) &&
 		(slot.heap->IsMaterialized() || slot.heap->chunkedSlots.ChunkExists(slot.slot)) &&
-		DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap))
+		DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap.get()))
 		DX12DescriptorHeapShadowUtils::EraseDescriptor(dest.ptr);
 }
 
@@ -511,14 +517,16 @@ struct DescriptorCopyHeapRange
 	bool Match(SIZE_T handle, D3D12_DESCRIPTOR_HEAP_TYPE requiredType,
 		DX12DescriptorHeapShadowUtils::ResolvedHeapSlot *out) const
 	{
-		if (!entry.heap || !entry.cpuStart || !entry.increment || handle < entry.cpuStart ||
+		if ( !entry.cpuStart || !entry.increment || handle < entry.cpuStart ||
 			(requiredType != D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES && entry.type != requiredType))
 			return false;
 		const SIZE_T offset = handle - entry.cpuStart;
-		if (offset >= static_cast<UINT64>(entry.increment) * entry.numDescriptors ||
-			!entry.heap->stateLocks || !entry.heap->stateLocks->IsActive())
+		if (offset >= static_cast<UINT64>(entry.increment) * entry.numDescriptors)
 			return false;
-		out->heap = entry.heap;
+		auto heap = entry.heap.lock();
+		if (!heap || !heap->stateLocks || !heap->stateLocks->IsActive())
+			return false;
+		out->heap = std::move(heap);
 		out->heapIndex = entry.heapIndex;
 		out->slot = static_cast<UINT>(powerOfTwoStride ? offset >> strideShift : offset / entry.increment);
 		return true;
@@ -552,7 +560,7 @@ struct DescriptorCopyHeapMemo
 			return false;
 		// CopyDescriptors can alternate between a staging heap and another
 		// source heap in the same batch. Both ranges remain lifetime-checked.
-		if (recent.entry.heap != out->heap) {
+		if (recent.entry.heap.lock() != out->heap) {
 			previous = recent;
 			recent.Remember(*out);
 		}
@@ -711,7 +719,7 @@ static void FinishCopiedDescriptorCall(DescriptorCopyCallScope &scope)
 
 template<bool Detail, bool Counters>
 static bool TryCopyCurrentDescriptorSlot(
-	DescriptorCopyCallScope &scope, DescriptorHeapRecord *dest, UINT destSlot,
+	DescriptorCopyCallScope &scope, const std::shared_ptr<DescriptorHeapRecord> &dest, UINT destSlot,
 	const DescriptorHeapRecord &source, UINT srcSlot, SIZE_T destHandle)
 {
 	using namespace DX12SubmitWakeTrace;
@@ -742,7 +750,7 @@ static bool TryCopyCurrentDescriptorSlot(
 	{
 		DescriptorPart<Detail> part(scope.sample, CpuStage::CopySlotStore);
 		result = DX12DescriptorSlotArrayUtils::CopyChunkedSlotIfChanged(
-			dest, destSlot, source, srcSlot, destHandle, &valueId, checkedSourceValueId,
+			dest.get(), destSlot, source, srcSlot, destHandle, &valueId, checkedSourceValueId,
 			scope.reuseVersion, scope.recordCbvs);
 	}
 	if (result == Result::LockRequired || source.IsMaterialized() || dest->IsMaterialized())
@@ -751,7 +759,7 @@ static bool TryCopyCurrentDescriptorSlot(
 		DescriptorPart<Detail> part(scope.sample, CpuStage::CopyPublish);
 		if constexpr (Counters)
 			++scope.changedCalls;
-		DX12DescriptorHeapStateUtils::PublishRangeValue(dest, destSlot, valueId);
+		DX12DescriptorHeapStateUtils::PublishRangeValue(dest.get(), destSlot, valueId);
 		scope.commitSet.Add(dest);
 	} else if constexpr (Counters) {
 		++scope.unchangedCalls;
@@ -775,7 +783,7 @@ static bool PaletteRangeHasRecords(const DX12DescriptorHeapShadowUtils::Resolved
 		if (slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &identity))
 			return identity.valueId != 0;
 	}
-	return DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) != 0;
+	return DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap.get()) != 0;
 }
 
 // Records one already-expanded block of a descriptor copy: `numDescriptors`
@@ -810,7 +818,7 @@ static void RecordCopiedDescriptorBlock(
 	if (auto *readable = destKnown && scope.recordMirror ? destination.heap->readable.get() : nullptr) {
 		DescriptorPart<Detail> part(scope.sample, CpuStage::CopyMirrorSetup);
 		const auto *sourceHeap = resolvedBoth && numDescriptors <= source.heap->desc.NumDescriptors - source.slot
-			? source.heap : nullptr;
+			? source.heap.get() : nullptr;
 		readable->Write(destination.slot, numDescriptors,
 			[&](D3D12_CPU_DESCRIPTOR_HANDLE dest, UINT offset, UINT count, SIZE_T blockBase) {
 				scope.readableCopies.Add<Detail>(readable->Device(), dest,

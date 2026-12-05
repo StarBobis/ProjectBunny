@@ -328,14 +328,20 @@ static void BuildResourceMetadataSnapshot(
 	std::vector<DescriptorRecord> heapDescriptors;
 	std::unordered_set<SIZE_T> heapDescriptorHandles;
 	size_t liveDescriptorCount = 0;
-	for (const DescriptorHeapRecord &heap : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		const DescriptorHeapRecord &heap = *entry;
 		liveDescriptorCount += static_cast<size_t>(
 			DX12DescriptorSlotArrayUtils::ReadLiveSlots(&heap));
 	}
 	liveDescriptors.reserve(liveDescriptorCount + gDescriptorByCpuHandle.size());
 	heapDescriptors.reserve(liveDescriptorCount);
 	heapDescriptorHandles.reserve(liveDescriptorCount);
-	for (DescriptorHeapRecord &heap : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		DescriptorHeapRecord &heap = *entry;
 		DescriptorHeapRecord::StateLocks *stateLocks = heap.stateLocks.get();
 		if (stateLocks)
 			stateLocks->LockAllExclusive();
@@ -556,7 +562,10 @@ static void BuildResourceMetadataSnapshot(
 	if (descriptorHeaps) {
 		descriptorHeaps->clear();
 		descriptorHeaps->reserve(gDescriptorHeaps.size());
-		for (const DescriptorHeapRecord &record : gDescriptorHeaps) {
+		for (const auto &entry : gDescriptorHeaps) {
+			if (!entry)
+				continue;
+			const DescriptorHeapRecord &record = *entry;
 			DX12DescriptorHeapSummary summary;
 			summary.heap = record.heap;
 			summary.type = static_cast<UINT>(record.desc.Type);
@@ -719,7 +728,7 @@ static bool TryFillByPtrLocked(
 		found->second >= gDescriptorHeaps.size()) {
 		return false;
 	}
-	const DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
+	const DescriptorHeapRecord &record = *gDescriptorHeaps[found->second];
 	if (record.heap != heap)
 		return false;
 	DX12DescriptorHeapStateUtils::FillSummary(record, summary);
@@ -733,7 +742,10 @@ static bool TryFillByGpuHandleLocked(
 {
 	if (!gpuHandle.ptr || !summary)
 		return false;
-	for (const DescriptorHeapRecord &record : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		const DescriptorHeapRecord &record = *entry;
 		if (record.desc.Type != type || record.gpuStart == 0 || record.increment == 0)
 			continue;
 		const UINT64 begin = record.gpuStart;
@@ -754,7 +766,10 @@ static bool TryFillByCpuHandleLocked(
 {
 	if (!cpuHandle.ptr || !summary)
 		return false;
-	for (const DescriptorHeapRecord &record : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		const DescriptorHeapRecord &record = *entry;
 		if (record.desc.Type != type || record.cpuStart == 0 || record.increment == 0)
 			continue;
 		const SIZE_T begin = record.cpuStart;
@@ -815,7 +830,7 @@ void DX12FindDescriptorSummariesByHeapSlot(
 	if (heapIt != gDescriptorHeapByPtr.end() &&
 			heapIt->second < gDescriptorHeaps.size()) {
 		const size_t heapIndex = heapIt->second;
-		DescriptorHeapRecord &record = gDescriptorHeaps[heapIndex];
+		DescriptorHeapRecord &record = *gDescriptorHeaps[heapIndex];
 		if (record.heap == heap) {
 		for (size_t i = 0; i < count; ++i) {
 				summaries[i] = DX12DescriptorSummary();
@@ -884,7 +899,8 @@ static bool FindDescriptorSummaryAtEpoch(
 	DescriptorSlotLocation location = {};
 	const bool found = ResolveDescriptorSlotForCpuHandleLocked(cpuHandle, nullptr, &location, nullptr) &&
 		location.heapIndex < gDescriptorHeaps.size() &&
-		FindDescriptorHistory(gDescriptorHeaps[location.heapIndex], location.slot, epoch, kind, summary);
+		gDescriptorHeaps[location.heapIndex] &&
+		FindDescriptorHistory(*gDescriptorHeaps[location.heapIndex], location.slot, epoch, kind, summary);
 	ReleaseSRWLockShared(&gDescriptorLock);
 	if (found)
 		CompleteDescriptorSummaryResourceInfo(summary, false);

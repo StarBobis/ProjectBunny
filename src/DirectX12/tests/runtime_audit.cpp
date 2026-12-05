@@ -11014,7 +11014,7 @@ void TestDescriptors(ID3D12Device *device, bool benchmark)
 		AcquireSRWLockShared(&gDescriptorLock);
 		const auto heap = gDescriptorHeapByPtr.find(dest.Get());
 		const bool keptSparse = heap != gDescriptorHeapByPtr.end() &&
-			!gDescriptorHeaps[heap->second].IsMaterialized();
+			!gDescriptorHeaps[heap->second]->IsMaterialized();
 		ReleaseSRWLockShared(&gDescriptorLock);
 
 		DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(

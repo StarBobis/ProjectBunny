@@ -28,14 +28,14 @@ class DX12DescriptorHeapShadowUtils
 public:
 	struct ResolvedHeapSlot
 	{
-		DescriptorHeapRecord *heap = nullptr;
+		std::shared_ptr<DescriptorHeapRecord> heap;
 		size_t heapIndex = 0;
 		UINT slot = 0;
 	};
 
 	struct HeapResolveCacheEntry
 	{
-		DescriptorHeapRecord *heap = nullptr;
+		std::weak_ptr<DescriptorHeapRecord> heap;
 		size_t heapIndex = 0;
 		SIZE_T cpuStart = 0;
 		UINT increment = 0;
@@ -64,14 +64,10 @@ public:
 	struct HeapVersionCommitSet
 	{
 		static constexpr size_t Capacity = 16;
-		// Deliberately NOT zero-initialized: only the first `count` entries are
-		// ever read (Add appends, CommitAll walks [0,count)), so the value
-		// initializer cost 128 bytes of stores on every descriptor-copy call -
-		// ~363 KB per frame at the measured call rate.
-		std::array<DescriptorHeapRecord *, Capacity> heaps;
+		std::array<std::shared_ptr<DescriptorHeapRecord>, Capacity> heaps;
 		size_t count = 0;
 
-		void Add(DescriptorHeapRecord *heap)
+		void Add(const std::shared_ptr<DescriptorHeapRecord> &heap)
 		{
 			if (!heap)
 				return;
@@ -83,13 +79,15 @@ public:
 				return;
 			}
 			// Overflow keeps correct (unbatched) semantics.
-			DX12DescriptorHeapStateUtils::CommitPublishedRange(heap);
+			DX12DescriptorHeapStateUtils::CommitPublishedRange(heap.get());
 		}
 
 		void CommitAll()
 		{
-			for (size_t index = 0; index < count; ++index)
-				DX12DescriptorHeapStateUtils::CommitPublishedRange(heaps[index]);
+			for (size_t index = 0; index < count; ++index) {
+				DX12DescriptorHeapStateUtils::CommitPublishedRange(heaps[index].get());
+				heaps[index].reset();
+			}
 			count = 0;
 		}
 	};
@@ -143,7 +141,7 @@ public:
 		UINT numDescriptors = 0;
 		D3D12_DESCRIPTOR_HEAP_TYPE type = D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES;
 		size_t heapIndex = 0;
-		DescriptorHeapRecord *heap = nullptr;
+		std::weak_ptr<DescriptorHeapRecord> heap;
 	};
 	struct HeapCacheSet
 	{
@@ -174,18 +172,19 @@ public:
 			return false;
 		for (UINT way = 0; way < HeapCacheWayCount; ++way) {
 			const HeapCacheEntry &entry = set.ways[way];
-			if (!entry.heap || entry.cpuStart == 0 || entry.increment == 0 ||
+			if (entry.cpuStart == 0 || entry.increment == 0 ||
 				(requiredType != D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES &&
 					entry.type != requiredType) ||
-				cpuHandle < entry.cpuStart ||
-				!entry.heap->stateLocks ||
-				!entry.heap->stateLocks->IsActive())
+				cpuHandle < entry.cpuStart)
 				continue;
 			const UINT64 rangeBytes = static_cast<UINT64>(entry.increment) *
 				static_cast<UINT64>(entry.numDescriptors);
 			if (static_cast<UINT64>(cpuHandle - entry.cpuStart) >= rangeBytes)
 				continue;
-			out->heap = entry.heap;
+			auto heap = entry.heap.lock();
+			if (!heap || !heap->stateLocks || !heap->stateLocks->IsActive())
+				continue;
+			out->heap = std::move(heap);
 			out->heapIndex = entry.heapIndex;
 			out->slot = static_cast<UINT>(
 				(cpuHandle - entry.cpuStart) / entry.increment);
@@ -222,14 +221,13 @@ public:
 			heap->stateLocks->LockForSlot(slot) : nullptr;
 	}
 
-	// gDescriptorLock must be held while resolving this pointer. The lock object
-	// itself is heap allocated, and the owning deque keeps record addresses stable.
+	// Call while holding gDescriptorLock. Its reader lock keeps the owning
+	// registry slot stable until the caller releases the descriptor shard.
 	static SRWLOCK *HeapLock(size_t heapIndex, UINT slot)
 	{
-		if (heapIndex >= gDescriptorHeaps.size() ||
-			!gDescriptorHeaps[heapIndex].stateLocks)
+		if (heapIndex >= gDescriptorHeaps.size())
 			return nullptr;
-		return gDescriptorHeaps[heapIndex].stateLocks->LockForSlot(slot);
+		return HeapLock(gDescriptorHeaps[heapIndex].get(), slot);
 	}
 
 
@@ -267,11 +265,11 @@ public:
 		--heapByStart;
 
 		const size_t heapIndex = heapByStart->second;
-		if (heapIndex >= gDescriptorHeaps.size()) {
+		if (heapIndex >= gDescriptorHeaps.size() || !gDescriptorHeaps[heapIndex]) {
 			return false;
 		}
 
-		const DescriptorHeapRecord &heap = gDescriptorHeaps[heapIndex];
+		const DescriptorHeapRecord &heap = *gDescriptorHeaps[heapIndex];
 		if (heap.cpuStart == 0 || heap.increment == 0) {
 			return false;
 		}
@@ -310,19 +308,18 @@ public:
 		// is refreshed on every successful resolve below and validated against
 		// the same invariants the cache scan uses (activity, type, range).
 		const SequentialResolveMemo &memo = sSequentialResolve;
-		if (memo.heap && memo.handle != 0 &&
-				cpuHandle == memo.handle + memo.increment &&
-				memo.slot + 1 < memo.numDescriptors &&
-				(requiredType == D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES ||
-					memo.type == requiredType) &&
-				memo.heap->stateLocks &&
-				memo.heap->stateLocks->IsActive()) {
-			out->heap = memo.heap;
-			out->heapIndex = memo.heapIndex;
-			out->slot = memo.slot + 1;
-			sSequentialResolve.handle = cpuHandle;
-			sSequentialResolve.slot = out->slot;
-			return true;
+		if (memo.handle != 0 && cpuHandle == memo.handle + memo.increment &&
+		    memo.slot + 1 < memo.numDescriptors &&
+		    (requiredType == D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES || memo.type == requiredType)) {
+			auto heap = memo.heap.lock();
+			if (heap && heap->stateLocks && heap->stateLocks->IsActive()) {
+				out->heap = std::move(heap);
+				out->heapIndex = memo.heapIndex;
+				out->slot = memo.slot + 1;
+				sSequentialResolve.handle = cpuHandle;
+				sSequentialResolve.slot = out->slot;
+				return true;
+			}
 		}
 		static thread_local HeapResolveTlsCache cache;
 		for (size_t index = 0; index < cache.entries.size(); ++index) {
@@ -330,7 +327,7 @@ public:
 			// Reject non-candidates using plain TLS data first. IsActive() is an
 			// acquire atomic and was previously paid for every entry in the
 			// 32-element cache, twice per descriptor copy.
-			if (!entry.heap || entry.cpuStart == 0 || entry.increment == 0 ||
+			if (entry.cpuStart == 0 || entry.increment == 0 ||
 				cpuHandle < entry.cpuStart ||
 				(requiredType != D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES &&
 					entry.type != requiredType))
@@ -338,12 +335,13 @@ public:
 			const SIZE_T offset = cpuHandle - entry.cpuStart;
 			const UINT64 rangeBytes = static_cast<UINT64>(entry.increment) *
 				static_cast<UINT64>(entry.numDescriptors);
-			if (static_cast<UINT64>(offset) >= rangeBytes ||
-				!entry.heap->stateLocks ||
-				!entry.heap->stateLocks->IsActive())
+			if (static_cast<UINT64>(offset) >= rangeBytes)
+				continue;
+			auto heap = entry.heap.lock();
+			if (!heap || !heap->stateLocks || !heap->stateLocks->IsActive())
 				continue;
 			const UINT64 slot = offset / entry.increment;
-			out->heap = entry.heap;
+			out->heap = std::move(heap);
 			out->heapIndex = entry.heapIndex;
 			out->slot = static_cast<UINT>(slot);
 			// Descriptor traffic normally alternates between one staging heap and
@@ -386,7 +384,7 @@ public:
 			ReleaseSRWLockShared(&gDescriptorLock);
 			return false;
 		}
-		DescriptorHeapRecord *heap = &gDescriptorHeaps[heapIndex];
+		const auto &heap = gDescriptorHeaps[heapIndex];
 		static_assert(HeapResolveTlsCache::EntryCount >= 2,
 			"heap resolve cache needs one MRU and at least one victim");
 		for (size_t index = HeapResolveTlsCache::EntryCount - 1;
@@ -410,9 +408,8 @@ public:
 
 private:
 	// Refresh the sequential-handle prediction memo from a fully validated
-	// resolve. The remembered heap record stays alive in gDescriptorHeaps for
-	// the process lifetime; the activity check on the prediction path rejects
-	// retired heaps.
+	// resolve. The memo does not keep retired stores alive; a successful
+	// lookup takes ownership for the duration of the descriptor operation.
 	struct SequentialResolveMemo
 	{
 		SIZE_T handle = 0;
@@ -421,7 +418,7 @@ private:
 		UINT numDescriptors = 0;
 		D3D12_DESCRIPTOR_HEAP_TYPE type = D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES;
 		size_t heapIndex = 0;
-		DescriptorHeapRecord *heap = nullptr;
+		std::weak_ptr<DescriptorHeapRecord> heap;
 	};
 	inline static thread_local SequentialResolveMemo sSequentialResolve;
 
@@ -454,7 +451,7 @@ public:
 			ResolvedHeapSlot resolved;
 			if (!ResolveHeapSlotFast(cpuHandle, requiredType, &resolved))
 				return false;
-			SRWLOCK *lock = HeapLock(resolved.heap, resolved.slot);
+			SRWLOCK *lock = HeapLock(resolved.heap.get(), resolved.slot);
 			if (!lock)
 				return false;
 			if (exclusive)
@@ -483,7 +480,7 @@ public:
 	{
 		if (!out || !resolved.heap || !resolved.heap->stateLocks)
 			return false;
-		SRWLOCK *lock = HeapLock(resolved.heap, resolved.slot);
+		SRWLOCK *lock = HeapLock(resolved.heap.get(), resolved.slot);
 		if (!lock)
 			return false;
 		DX12_LOCK_ACQUIRE_EXCLUSIVE(lock, "Lock.Desc.HeapExclusive");
@@ -497,7 +494,7 @@ public:
 
 	static void UnlockHeapSlot(const ResolvedHeapSlot &resolved, bool exclusive)
 	{
-		SRWLOCK *lock = HeapLock(resolved.heap, resolved.slot);
+		SRWLOCK *lock = HeapLock(resolved.heap.get(), resolved.slot);
 		if (!lock)
 			return;
 		if (exclusive)
@@ -584,9 +581,9 @@ public:
 						&locked);
 				if (lockedKnownHeap) {
 					DX12DescriptorSlotArrayUtils::StoreCurrentRecordIfChanged(
-						locked.heap, locked.slot, record, cpuHandle);
+						locked.heap.get(), locked.slot, record, cpuHandle);
 					DX12DescriptorHeapStateUtils::BumpVersion(
-						locked.heap, locked.slot);
+						locked.heap.get(), locked.slot);
 					UnlockHeapSlot(locked, true);
 					ReleaseDescriptorRecordResources(&record);
 				} else {
@@ -783,7 +780,7 @@ public:
 			return false;
 		const bool found =
 			DX12DescriptorSlotArrayUtils::CopyCurrentRecord(
-				*resolved.heap, resolved.slot, outRecord);
+				*resolved.heap.get(), resolved.slot, outRecord);
 		UnlockHeapSlot(resolved, false);
 		return found;
 	}
@@ -791,7 +788,7 @@ public:
 	static bool CopyReadableDescriptors(const ResolvedHeapSlot &source, UINT count,
 		D3D12_CPU_DESCRIPTOR_HANDLE dest)
 	{
-		auto *heap = source.heap;
+		auto *heap = source.heap.get();
 		if (!heap || !heap->readable || !DX12StageGates::CompleteMirror())
 			return false;
 		return heap->readable->CopyTo(source.slot, count, dest,
@@ -820,7 +817,7 @@ public:
 		UINT slot = 0;
 		if (!ResolveHeapSlot(cpuHandle, requiredType, &heapIndex, &slot))
 			return false;
-		DescriptorHeapRecord &heap = gDescriptorHeaps[heapIndex];
+		DescriptorHeapRecord &heap = *gDescriptorHeaps[heapIndex];
 		// Chunked lock-free read (normal Mod mode); the caller already holds
 		// gDescriptorLock shared, but the seqlock read itself needs no lock.
 		if (!heap.IsMaterialized() && heap.stateLocks &&
@@ -911,9 +908,9 @@ public:
 					ResolvedHeapSlot locked;
 					if (LockResolvedHeapSlotExclusive(resolved, &locked)) {
 						DX12DescriptorSlotArrayUtils::EraseCurrentRecord(
-							locked.heap, locked.slot);
+							locked.heap.get(), locked.slot);
 						DX12DescriptorHeapStateUtils::BumpVersion(
-							locked.heap, locked.slot);
+							locked.heap.get(), locked.slot);
 						UnlockHeapSlot(locked, true);
 					}
 				} else if (erased) {
@@ -925,10 +922,10 @@ public:
 		if (ResolveAndLockHeapSlot(cpuHandle,
 				D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES, true, &resolved)) {
 			const bool erased = DX12DescriptorSlotArrayUtils::EraseCurrentRecord(
-				resolved.heap, resolved.slot);
+				resolved.heap.get(), resolved.slot);
 			if (erased) {
 				DX12DescriptorHeapStateUtils::BumpVersion(
-					resolved.heap, resolved.slot);
+					resolved.heap.get(), resolved.slot);
 			}
 			UnlockHeapSlot(resolved, true);
 			return erased;
