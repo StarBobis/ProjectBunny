@@ -277,8 +277,8 @@ public:
 
 	static void DebugDecision(const D3D12ProcessGateDecision &decision)
 	{
-		wchar_t line[1024] = {};
-		swprintf_s(line, 1024,
+		wchar_t line[5 * MAX_PATH + 512] = {};
+		_snwprintf_s(line, _countof(line), _TRUNCATE,
 			L"[Bunny-D3D12Gate] %s role=%s: pid=%lu process=%s module=%s target=%s loader=%s config=%s reason=%s\n",
 			decision.allowed ? L"allow" : L"deny",
 			RoleName(decision.role),
