@@ -886,15 +886,6 @@ public:
 	bool hasActiveTextureOverride = false;
 	Bunny::TextureOverrideConfig activeConfig;
 	DX12ComputeUavProducer activeProducer;
-	class DescriptorRestore
-	{
-	public:
-		SIZE_T targetCpu = 0;
-		ID3D12Device *device = nullptr;
-		ID3D12DescriptorHeap *heap = nullptr;
-		D3D12_CPU_DESCRIPTOR_HANDLE cpu = {};
-	};
-	std::vector<DescriptorRestore> descriptorRestores;
 	class TableRestore
 	{
 	public:
@@ -1132,14 +1123,6 @@ public:
 };
 
 
-class DX12PooledPreSkinDescriptorRestoreHeap
-{
-public:
-	ID3D12Device *device = nullptr;
-	ID3D12DescriptorHeap *heap = nullptr;
-};
-
-
 class DX12PreSkinReleaseBatch
 
 {
@@ -1148,7 +1131,6 @@ public:
 	std::vector<IUnknown*> resources;
 	std::vector<ID3D12DescriptorHeap*> descriptorHeaps;
 	std::vector<ID3D12Fence*> fences;
-	std::vector<ID3D12Device*> devices;
 	std::vector<ID3D12CommandQueue*> queues;
 };
 
@@ -1189,33 +1171,7 @@ inline std::unordered_map<ID3D12DescriptorHeap*, LONG> gPreSkinRetainedHeapListC
 
 inline std::unordered_map<ID3D12DescriptorHeap*, std::vector<DX12PreSkinHeapCompletionPoint>>
 	gPreSkinHeapCompletionPoints;
-inline SRWLOCK gPreSkinDescriptorRestoreHeapPoolLock = SRWLOCK_INIT;
-
-inline std::vector<DX12PooledPreSkinDescriptorRestoreHeap> gPreSkinDescriptorRestoreHeapPool;
-
-inline constexpr size_t PreSkinDescriptorRestoreHeapPoolCapacity = 64;
-
-
 void PublishPendingPreSkinSubmissionWorkLocked();
-
-
-bool AcquirePreSkinDescriptorRestoreHeap(
-	ID3D12Device *device,
-	ID3D12DescriptorHeap **heapOut,
-	ID3D12Device **retainedDeviceOut);
-
-
-void RecyclePreSkinDescriptorRestoreHeap(
-	ID3D12Device *device,
-	ID3D12DescriptorHeap *heap);
-
-
-void DrainPreSkinDescriptorRestoreHeapPool(
-	DX12PreSkinReleaseBatch *releaseBatch);
-
-
-void ReleasePreSkinDescriptorRestores(
-	std::vector<DX12PreSkinReplacementState::DescriptorRestore> *restores);
 
 
 void ReleasePreSkinReleaseBatch(DX12PreSkinReleaseBatch *batch);

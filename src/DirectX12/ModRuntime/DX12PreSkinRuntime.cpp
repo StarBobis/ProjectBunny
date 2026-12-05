@@ -1106,106 +1106,6 @@ void PublishPendingPreSkinSubmissionWorkLocked()
 }
 
 
-bool AcquirePreSkinDescriptorRestoreHeap(
-	ID3D12Device *device,
-	ID3D12DescriptorHeap **heapOut,
-	ID3D12Device **retainedDeviceOut)
-{
-	if (!device || !heapOut || !retainedDeviceOut)
-		return false;
-	*heapOut = nullptr;
-	*retainedDeviceOut = nullptr;
-
-	AcquireSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-	for (size_t index = gPreSkinDescriptorRestoreHeapPool.size(); index > 0; --index) {
-		DX12PooledPreSkinDescriptorRestoreHeap &entry =
-			gPreSkinDescriptorRestoreHeapPool[index - 1];
-		if (entry.device != device || !entry.heap)
-			continue;
-		*heapOut = entry.heap;
-		*retainedDeviceOut = entry.device;
-		gPreSkinDescriptorRestoreHeapPool.erase(
-			gPreSkinDescriptorRestoreHeapPool.begin() + static_cast<ptrdiff_t>(index - 1));
-		ReleaseSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-		return true;
-	}
-	ReleaseSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-
-	D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
-	heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-	heapDesc.NumDescriptors = 1;
-	heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-	ID3D12DescriptorHeap *heap = nullptr;
-	HRESULT hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap));
-	if (FAILED(hr) || !heap)
-		return false;
-	device->AddRef();
-	*heapOut = heap;
-	*retainedDeviceOut = device;
-	return true;
-}
-
-
-void RecyclePreSkinDescriptorRestoreHeap(
-	ID3D12Device *device,
-	ID3D12DescriptorHeap *heap)
-{
-	if (!device) {
-		if (heap)
-			heap->Release();
-		return;
-	}
-	if (!heap) {
-		device->Release();
-		return;
-	}
-
-	bool pooled = false;
-	AcquireSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-	if (gPreSkinDescriptorRestoreHeapPool.size() <
-			PreSkinDescriptorRestoreHeapPoolCapacity) {
-		gPreSkinDescriptorRestoreHeapPool.push_back({ device, heap });
-		pooled = true;
-	}
-	ReleaseSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-	if (!pooled) {
-		heap->Release();
-		device->Release();
-	}
-}
-
-
-void DrainPreSkinDescriptorRestoreHeapPool(
-	DX12PreSkinReleaseBatch *releaseBatch)
-{
-	if (!releaseBatch)
-		return;
-	AcquireSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-	for (auto &entry : gPreSkinDescriptorRestoreHeapPool) {
-		if (entry.heap)
-			releaseBatch->descriptorHeaps.push_back(entry.heap);
-		if (entry.device)
-			releaseBatch->devices.push_back(entry.device);
-	}
-	gPreSkinDescriptorRestoreHeapPool.clear();
-	ReleaseSRWLockExclusive(&gPreSkinDescriptorRestoreHeapPoolLock);
-}
-
-
-void ReleasePreSkinDescriptorRestores(
-	std::vector<DX12PreSkinReplacementState::DescriptorRestore> *restores)
-{
-	if (!restores)
-		return;
-	for (auto &restore : *restores) {
-		RecyclePreSkinDescriptorRestoreHeap(restore.device, restore.heap);
-		restore.device = nullptr;
-		restore.heap = nullptr;
-	}
-	restores->clear();
-}
-
-
 void ReleasePreSkinReleaseBatch(DX12PreSkinReleaseBatch *batch)
 {
 	if (!batch)
@@ -1226,15 +1126,10 @@ void ReleasePreSkinReleaseBatch(DX12PreSkinReleaseBatch *batch)
 		if (queue)
 			queue->Release();
 	}
-	for (ID3D12Device *device : batch->devices) {
-		if (device)
-			device->Release();
-	}
 	batch->resources.clear();
 	batch->descriptorHeaps.clear();
 	batch->fences.clear();
 	batch->queues.clear();
-	batch->devices.clear();
 }
 
 
@@ -2380,7 +2275,6 @@ void ClearPreSkinRuntimeState()
 	// Leave the shared descriptor ring and the recording/fence references in
 	// place while later commands start using the new config.
 	DX12ModRunPresentMaintenance();
-	DrainPreSkinDescriptorRestoreHeapPool(&releaseBatch);
 	// Configuration reload is the ownership boundary for the durable resize
 	// cache. Do not move this clear into DX12ModBeginFrame: consumer command lists
 	// can legitimately be recorded after Present while referring to the previous
@@ -4075,7 +3969,7 @@ bool TryReuseDeferredPreSkinDescriptorTable(
 	}
 	const DX12PreSkinReplacementState &state = it->second;
 	const bool reusable = state.active && state.patchHeap &&
-						  state.descriptorRestores.empty() && state.temporaryResources.empty() &&
+						  state.temporaryResources.empty() &&
 						  state.computeShaderHash == computeShaderHash &&
 						  state.bindingFingerprint == bindingFingerprint &&
 						  state.triggerHash == triggerHash;
@@ -5842,22 +5736,6 @@ state.outputVertexResource != state.resource)
 			RetirePreSkinResourceForCommandList(commandList, resource);
 	}
 	state.temporaryResources.clear();
-	ID3D12Device *device = AcquireModDevice(commandList);
-	if (device)
-	{
-		for (const auto &restore : state.descriptorRestores)
-		{
-			if (!restore.heap || !restore.cpu.ptr || !restore.targetCpu)
-				continue;
-			D3D12_CPU_DESCRIPTOR_HANDLE target = {};
-			target.ptr = restore.targetCpu;
-			device->CopyDescriptorsSimple(
-				1, target, restore.cpu,
-				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-		}
-		device->Release();
-	}
-	ReleasePreSkinDescriptorRestores(&state.descriptorRestores);
 
 	if (state.hasActiveTextureOverride && state.resource)
 	{
@@ -5916,23 +5794,6 @@ void DX12ModForgetPreSkinReplacementForCommandList(
 	// The shard map changed, so other lists' TLS negative caches on this
 	// shard must re-check (same conditional-bump contract as the restore path).
 	BumpPreSkinReplacementShardMutation(&forgetShard);
-
-	// Undo the CPU-side descriptor patch: the game's heap outlives this
-	// command list, so leaving our UAV descriptor behind would bind a
-	// recycled mod resource to later draws. restore.device holds the
-	// pool-retained reference (AcquirePreSkinDescriptorRestoreHeap AddRefs
-	// it), so it stays valid here even while the list is being destroyed.
-	for (const auto &restore : state.descriptorRestores)
-	{
-		if (!restore.device || !restore.cpu.ptr || !restore.targetCpu)
-			continue;
-		D3D12_CPU_DESCRIPTOR_HANDLE target = {};
-		target.ptr = restore.targetCpu;
-		restore.device->CopyDescriptorsSimple(
-			1, target, restore.cpu,
-			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	}
-	ReleasePreSkinDescriptorRestores(&state.descriptorRestores);
 
 	// Retire through the global bucket rather than this list's: nothing is
 	// recorded onto the list anymore, so the next submission fence (or the
