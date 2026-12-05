@@ -169,8 +169,7 @@ static DX12FrameResourceBinding ResourceBindingFromOutputBinding(
 	binding.bindSpace = "output";
 	binding.rootParameterIndex = output.slot;
 	binding.rangeIndex = 0;
-	binding.rangeType = output.kind == "DSV" ?
-		D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+	binding.rangeType = UINT_MAX;
 	binding.shaderRegister = output.slot;
 	binding.registerSpace = 0;
 	binding.descriptorOffset = output.slot;
