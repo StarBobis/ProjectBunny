@@ -2533,6 +2533,14 @@ bool ReadPreSkinCbvBytesLocked(
 		*hrOut = E_FAIL;
 	if (!resource || !viewBytes || !bytes)
 		return false;
+	const auto desc = resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+	    sourceOffset > desc.Width || viewBytes > desc.Width - sourceOffset ||
+	    sourceOffset > SIZE_MAX - viewBytes) {
+		if (hrOut)
+			*hrOut = E_INVALIDARG;
+		return false;
+	}
 
 	// Upload CBVs are commonly rewritten in place every frame. Resource identity
 	// and GPU VA therefore do not identify their contents; caching this read made
