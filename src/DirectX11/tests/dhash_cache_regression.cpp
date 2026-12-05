@@ -3,6 +3,7 @@
 #include "IniHandler.h"
 #include "Input.h"
 #include "Override.h"
+#include "Overlay.h"
 #include "lock.h"
 #include <filesystem>
 #include <fstream>
@@ -356,9 +357,15 @@ void cache_cases(BatchDevice& device)
         "dhash cache: foreign view rejected before cache hit");
 
     auto unsupported = tracked(device, 1, DXGI_FORMAT_R32_UINT);
+    const auto showWarnings = G->gShowWarnings;
+    G->gShowWarnings = true;
+    const auto warnings = GetOverlayNoticeMessages(LOG_WARNING);
     monitor.reset(); value = 123;
-    check(!GetDhash(device.wrapper.get(), unsupported.Get(), 256, false, value) && value == 0 && read_maps == 0,
+    const bool hashed = GetDhash(device.wrapper.get(), unsupported.Get(), 256, false, value);
+    G->gShowWarnings = showWarnings;
+    check(!hashed && value == 0 && read_maps == 0,
         "dhash cache: unsupported filtered integer sampling cannot become a valid zero cache");
+    check(GetOverlayNoticeMessages(LOG_WARNING) == warnings, "dhash failure does not enqueue a warning for the player");
     { CriticalSectionGuard(&G->mResourcesLock);
       check(!G->mResources.at(unsupported.Get()).dhash_valid, "dhash cache: engine failure never publishes cache"); }
     D3D11_TEXTURE2D_DESC rejected_desc{};

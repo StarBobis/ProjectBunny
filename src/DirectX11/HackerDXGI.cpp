@@ -274,6 +274,8 @@ void HackerSwapChain::RunFrameActions()
 	// moment, but let's do it last, because logically it makes sense to be
 	// incremented when we call the original present call:
 	G->frame_no++;
+	// Other immediate contexts may still hold a snapshot from the previous frame.
+	InvalidateTextureMatchSnapshots();
 	mHackerContext->ResetCallCounters();
 	SeedExpressionRandom(G->frame_no, static_cast<uint32_t>(G->gSystemTickCount));
 

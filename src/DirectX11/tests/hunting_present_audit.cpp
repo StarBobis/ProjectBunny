@@ -14,6 +14,7 @@
 #include <vector>
 
 void with_dx11_audit_hunting_configuration(void (*scenario)());
+void check_dx11_texture_snapshot_across_presents(IDXGISwapChain3* three, IDXGISwapChain2* two);
 
 namespace {
 using namespace dx11_slot_test;
@@ -145,16 +146,7 @@ static void exercise_versioned_swap_chain()
     ComPtr<IDXGISwapChain3> three;
     require_batch(SUCCEEDED(wrapper.As(&three)) && SUCCEEDED(three.As(&two)), "query swap chains 3 and 2");
 
-    const auto frame = G->frame_no;
-    require_batch(SUCCEEDED(three->Present(0, DXGI_PRESENT_TEST)) && G->frame_no == frame,
-        "test presents must skip frame actions");
-    G->suppress_overlay = true;
-    require_batch(SUCCEEDED(three->Present(0, 0)) && G->frame_no == frame + 1,
-        "Present through IDXGISwapChain3 must run frame actions exactly once");
-    DXGI_PRESENT_PARAMETERS params{};
-    G->suppress_overlay = true;
-    require_batch(SUCCEEDED(two->Present1(0, 0, &params)) && G->frame_no == frame + 2,
-        "Present1 through IDXGISwapChain2 must run frame actions exactly once");
+    check_dx11_texture_snapshot_across_presents(three.Get(), two.Get());
 
     ComPtr<IUnknown> base_identity, extended_identity;
     require_batch(SUCCEEDED(wrapper.As(&base_identity)) && SUCCEEDED(three.As(&extended_identity)) &&

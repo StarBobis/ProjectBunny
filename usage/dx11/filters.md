@@ -86,7 +86,7 @@ run = RestoreInitialTextures
 drawindexed = 1000, 1000, 0
 ```
 
-每个 Filter 遍历当前 PS 声明的候选槽，先检查原始 SRV 格式，再比较参考 dHash。只替换距离最小且满足 confidence 的槽位；最小距离并列时一起替换。同槽位后来的候选必须严格更好才能覆盖已有结果，同距离保留先到者。比较基准始终是快照，不是先前安装的替换贴图。
+每个 Filter 遍历当前 PS 声明的候选槽，先检查原始 SRV 格式，再比较参考 dHash。只替换距离最小且满足 confidence 的槽位，最小距离并列时一起替换。对于同一槽位，后续赋值的距离小于或等于当前最佳距离时均可覆盖。因此可以先用 `ps-t[FilterDiffuse] = null` 解绑，再用同一 Filter 绑定另一张贴图。资源获取失败时保留已有绑定和最佳距离。所有比较都使用快照中的原始贴图。
 
 替换源为空、Hash 不可用或 SRV 创建/绑定失败时，不占用最佳匹配名额。其他着色器阶段不支持 `*-t[Filter...]`。复制选项和本地兼容入口见[资源声明](./resources#按-dhash-匹配像素着色器贴图槽位)。
 
@@ -108,7 +108,7 @@ post run = RestoreInitialTextures
 
 已有适配包可能负责捕获和恢复，添加前先检查它调用的命令列表，避免提前恢复替换贴图。本地旧名 `SnapshotOriginalTextures` 默认 pre，`RestoreOriginalTextures` 为兼容旧配置仍默认 post；显式 `pre run` / `post run` 优先。
 
-快照绑定到 Context、当前 draw/dispatch、PS 和配置代次；调用结束、ClearState、Context 销毁或配置重载使其失效。跨 draw 的旧快照不能用来恢复当前绑定。没有可用 PS 或使用 deferred context 时安全跳过。
+快照绑定到 Context、当前帧、draw/dispatch、PS 和配置代次。调用结束、切换到下一帧、ClearState、Context 销毁或配置重载都会使其失效。没有可用 PS 或使用 deferred context 时安全跳过。
 
 ## 手动实现同类筛选
 
@@ -117,7 +117,7 @@ post run = RestoreInitialTextures
 1. 保存 PS 声明槽位的原始 SRV，并将每槽最佳距离设为 `65`（超出有效范围）。
 2. 对每个原始候选检查格式，计算 `HammingDistance(FilterReference)`；忽略负值和不可用资源。
 3. 找出最小距离，只有它不超过 `floor((1-confidence)*64)` 才继续。
-4. 对所有并列最小槽位，确认比该槽之前的匹配更好，再尝试绑定替换资源；仅绑定成功才记录新的最佳距离。
+4. 对所有并列最小槽位，若距离小于或等于该槽之前的最佳距离，尝试绑定替换资源或执行显式解绑。成功后更新最佳距离。
 5. 绘制后恢复原始 SRV，重置最佳距离。
 
 手动脚本可用[资源池](./pools)保存引用、用[动态槽位](./resource-copy)逐槽比较，但必须保留上述失败处理与快照生命周期。[阈值计算和调参](./perceptual-hash#相似度与阈值)解释了如何选择允许的位差。

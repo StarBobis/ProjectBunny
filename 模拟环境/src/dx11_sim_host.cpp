@@ -453,7 +453,7 @@ void injected_device_failure(const Runtime& runtime, const wchar_t* runtime_path
 }
 }
 
-enum class LoaderProbe { Oversized, ProfileAllow, ProfileDeny };
+enum class LoaderProbe { Oversized, ProfileAllow, ProfileDeny, TargetLifetime };
 
 static void loader_file_probe(const wchar_t* path, LoaderProbe probe)
 {
@@ -462,7 +462,7 @@ static void loader_file_probe(const wchar_t* path, LoaderProbe probe)
     require(GetModuleFileNameW(nullptr, executable, MAX_PATH) && GetSystemDirectoryW(system, MAX_PATH),
         "F163: real loader-test paths");
     const auto executable_directory = std::filesystem::canonical(executable).parent_path().wstring();
-    if (probe != LoaderProbe::Oversized)
+    if (probe == LoaderProbe::ProfileAllow || probe == LoaderProbe::ProfileDeny)
         require(!_wcsicmp(std::filesystem::path(executable).filename().c_str(), L"rundll32.exe"),
             "F163: profile-helper fixture has the actual rundll32.exe basename");
     const auto proxy_directory = proxy.parent_path().wstring();
@@ -472,7 +472,8 @@ static void loader_file_probe(const wchar_t* path, LoaderProbe probe)
     HANDLE input = CreateFileW(ini.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     require(input != INVALID_HANDLE_VALUE, "F163: actual outside-directory loader INI");
     LARGE_INTEGER size{}; const BOOL sized = GetFileSizeEx(input, &size); CloseHandle(input);
-    require(sized && (probe == LoaderProbe::ProfileDeny ? size.QuadPart > 0 && size.QuadPart <= MAXDWORD : size.QuadPart > MAXDWORD),
+    const bool regular_ini = probe == LoaderProbe::ProfileDeny || probe == LoaderProbe::TargetLifetime;
+    require(sized && (regular_ini ? size.QuadPart > 0 && size.QuadPart <= MAXDWORD : size.QuadPart > MAXDWORD),
         "F163: actual INI size distinguishes overflow rejection from the profile-helper early decision");
     // Keep the proxy's existing native hook dependencies available, as in the
     // normal component host; no missing provider is replaced by a test stub.
@@ -489,6 +490,11 @@ static void loader_file_probe(const wchar_t* path, LoaderProbe probe)
     }
     std::printf("F163 DLL_LOAD=%s error=%lu logical=%lld path=%s\n", loaded ? "accepted" : "rejected",
         error, size.QuadPart, utf8(proxy.c_str()).c_str());
+    if (probe == LoaderProbe::TargetLifetime) {
+        require(loaded && FreeLibrary(loaded), "release the host's own reference to the configured target DLL");
+        require(GetModuleHandleW(proxy.c_str()) == loaded, "configured target retains the DLL after the host releases it");
+        return;
+    }
     // A successfully loaded production proxy owns process-wide hooks until
     // this isolated child exits; unloading is outside this test's contract.
     require(probe == LoaderProbe::ProfileAllow ? loaded != nullptr : !loaded && error == ERROR_DLL_INIT_FAILED,
@@ -503,6 +509,7 @@ int wmain(int argc, wchar_t** argv)
         require(std::filesystem::path(argv[1]).is_absolute(), "runtime path must be absolute");
         const std::wstring scenario(argv[2]);
         if (scenario == L"loader-size-rejection") { loader_file_probe(argv[1], LoaderProbe::Oversized); return 0; }
+        if (scenario == L"loader-target-lifetime") { loader_file_probe(argv[1], LoaderProbe::TargetLifetime); return 0; }
         if (scenario == L"loader-profile-allow,Install3DMigotoDriverProfile ") { loader_file_probe(argv[1], LoaderProbe::ProfileAllow); return 0; }
         if (scenario == L"loader-profile-deny") { loader_file_probe(argv[1], LoaderProbe::ProfileDeny); return 0; }
         Runtime runtime(argv[1]);

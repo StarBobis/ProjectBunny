@@ -3,6 +3,7 @@
 #include "ShaderBindings.h"
 #include "lock.h"
 #include <d3dcompiler.h>
+#include <dxgi1_4.h>
 
 namespace {
 using namespace dx11_slot_test;
@@ -170,8 +171,9 @@ void exercise_match(bool hooked = false)
     slotFilter->metadata = {DXGI_FORMAT_UNKNOWN, originalHash, 1, true, true};
     slotFilter->empty = false;
     require_batch(resourceFilters.emplace(L"filtermatchfixture", slotFilter).second, "Slot filter: reserve test name");
-    CommandList slotMatch, initialPre, initialPost, restorePre, restorePost;
+    CommandList slotMatch, unbind, initialPre, initialPost, restorePre, restorePost;
     require_batch(parse(slotMatch, L"ps-t[filtermatchfixture]", L"ref resourcematchfirst") &&
+        parse(unbind, L"ps-t[filtermatchfixture]", L"null") &&
         !parse(rejected, L"vs-t[filtermatchfixture]", L"ref resourcematchfirst") &&
         !parse(rejected, L"ps-t[filtermatchfixture]", L"copy oD reuse_unchanged"),
         "Slot filter: parse the PS destination and reject unsupported stage and copy options");
@@ -198,6 +200,20 @@ void exercise_match(bool hooked = false)
     slot_is(device, 0, firstView.Get(), "Slot filter: matching PS slot is replaced");
     slot_is(device, 2, firstView.Get(), "Slot filter: tied slot is replaced");
     slot_is(device, 127, otherView.Get(), "Slot filter: unmatched slot is unchanged");
+    execute(unbind, device);
+    slot_is(device, 0, nullptr, "Slot filter: explicit null unbinds a previously matched slot");
+    slot_is(device, 2, nullptr, "Slot filter: explicit null unbinds all tied best slots");
+    slot_is(device, 127, otherView.Get(), "Slot filter: null leaves unmatched slots alone");
+    slotFilter->metadata.dhash ^= 1;
+    slotFilter->metadata.confidence = 63.0f / 64.0f;
+    execute(slotMatch, device);
+    slot_is(device, 0, nullptr, "Slot filter: a worse match cannot replace an explicit null");
+    slotFilter->metadata.dhash ^= 1;
+    execute(slotMatch, device);
+    slot_is(device, 0, firstView.Get(), "Slot filter: equal distance can rebind after explicit null");
+    execute(failedSource, device);
+    slot_is(device, 0, firstView.Get(), "Slot filter: an unresolved source preserves the current binding");
+    execute(unbind, device);
     execute(restorePre, device);
     slot_is(device, 0, originalView.Get(), "Slot filter: new restore command restores original view");
     execute(slotMatch, device);
@@ -220,7 +236,7 @@ void exercise_match(bool hooked = false)
     slot_is(device, 2, firstView.Get(), "MatchTextures: all equal-best original slots replaced");
     slot_is(device, 127, otherView.Get(), "MatchTextures: worse original is not replaced");
     execute(pre, device); execute(two, device);
-    slot_is(device, 0, firstView.Get(), "MatchTextures: repeated snapshot preserves strict tie-first-wins priority");
+    slot_is(device, 0, secondView.Get(), "MatchTextures: the last equally good assignment wins");
     set_slot(device, L'p', 5, firstView.Get());
     execute(post, device);
     slot_is(device, 0, originalView.Get(), "MatchTextures: exact original view restored");
@@ -335,6 +351,34 @@ void exercise_match(bool hooked = false)
 }
 
 void test_dx11_fuzzy_dimensions_regression();
+
+void check_dx11_texture_snapshot_across_presents(IDXGISwapChain3* three, IDXGISwapChain2* two)
+{
+    BatchDevice other;
+    MatchShader shader(other);
+    auto original = srv(other, match_texture(other, 0xff102030).Get());
+    auto replacement = srv(other, match_texture(other, 0xffabcdef).Get());
+    auto& cache = other.wrapper->GetTextureOverrideCache();
+    const auto frame = G->frame_no;
+    set_slot(other, L'p', 0, original.Get());
+    cache.SnapshotOriginalTextures(&other.state);
+    require_batch(cache.IsCurrent(&other.state), "second context captured its own bindings");
+    require_batch(SUCCEEDED(three->Present(0, DXGI_PRESENT_TEST)) && G->frame_no == frame && cache.IsCurrent(&other.state),
+        "test presents preserve the frame number and pending texture snapshots");
+    set_slot(other, L'p', 0, replacement.Get());
+    G->suppress_overlay = true;
+    require_batch(SUCCEEDED(three->Present(0, 0)) && G->frame_no == frame + 1,
+        "Present through IDXGISwapChain3 must run frame actions exactly once");
+    cache.RestoreOriginalTextures(&other.state);
+    slot_is(other, 0, replacement.Get(), "Present prevents a different context from restoring last frame's bindings");
+    cache.SnapshotOriginalTextures(&other.state);
+    require_batch(cache.IsCurrent(&other.state) && cache.original_textures[0].Get() == replacement.Get(),
+        "a second context recaptures its current bindings in the new frame");
+    G->suppress_overlay = true;
+    DXGI_PRESENT_PARAMETERS params{};
+    require_batch(SUCCEEDED(two->Present1(0, 0, &params)) && G->frame_no == frame + 2 && !cache.IsCurrent(&other.state),
+        "Present1 through IDXGISwapChain2 advances one frame and invalidates the other context's snapshot");
+}
 
 void test_dx11_texture_match_regression()
 {

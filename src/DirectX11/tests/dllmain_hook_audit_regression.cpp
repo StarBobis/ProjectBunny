@@ -13,6 +13,7 @@ extern "C" decltype(&ReadFile) __imp_ReadFile;
 extern "C" decltype(&CloseHandle) __imp_CloseHandle;
 extern "C" decltype(&HeapAlloc) __imp_HeapAlloc;
 extern "C" decltype(&HeapFree) __imp_HeapFree;
+extern "C" decltype(&GetModuleHandleExW) __imp_GetModuleHandleExW;
 
 namespace {
 using namespace dx11_slot_test;
@@ -23,8 +24,9 @@ const auto loader_read_native = __imp_ReadFile;
 const auto loader_close_native = __imp_CloseHandle;
 const auto loader_allocate_native = __imp_HeapAlloc;
 const auto loader_free_native = __imp_HeapFree;
+const auto loader_module_native = __imp_GetModuleHandleExW;
 
-enum class LoaderReadFault { None, Open, Size, Read, ShortRead, Allocate, DwordBoundary };
+enum class LoaderReadFault { None, Open, Size, Read, ShortRead, Allocate, DwordBoundary, RetainModule };
 struct LoaderReadCalls {
     unsigned opened = 0, size32 = 0, size64 = 0, read = 0, alloc_calls = 0, freed = 0, closed = 0;
     SIZE_T allocation_size = 0;
@@ -36,6 +38,17 @@ std::wstring loader_expected_path, loader_fixture_path;
 HANDLE loader_input = INVALID_HANDLE_VALUE;
 void* loader_buffer = nullptr;
 thread_local bool loader_allocation_armed = false;
+
+BOOL WINAPI loader_retain(DWORD flags, LPCWSTR name, HMODULE* module)
+{
+    if (loader_fault == LoaderReadFault::RetainModule && flags == GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS &&
+        name == reinterpret_cast<LPCWSTR>(&verify_intended_target)) {
+        *module = nullptr;
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return FALSE;
+    }
+    return loader_module_native(flags, name, module);
+}
 
 HANDLE WINAPI loader_create(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
     DWORD disposition, DWORD attributes, HANDLE template_file)
@@ -131,8 +144,9 @@ class LoaderInputFixture {
     LoaderImportScope<decltype(&CloseHandle)> close{__imp_CloseHandle, loader_close};
     LoaderImportScope<decltype(&HeapAlloc)> allocate{__imp_HeapAlloc, loader_allocate};
     LoaderImportScope<decltype(&HeapFree)> free{__imp_HeapFree, loader_free};
+    LoaderImportScope<decltype(&GetModuleHandleExW)> module_lookup{__imp_GetModuleHandleExW, loader_retain};
 public:
-    std::filesystem::path directory, path, proxy, profile_directory, profile_host;
+    std::filesystem::path directory, path, proxy, profile_directory, profile_host, target_host;
     HMODULE owner = GetModuleHandleW(L"kernel32.dll");
     std::string executable_name;
     LoaderInputFixture()
@@ -151,6 +165,7 @@ public:
         proxy = directory / L"F163-proxy.dll";
         profile_directory = directory / L"profile-host";
         profile_host = profile_directory / L"rundll32.exe";
+        target_host = profile_directory / L"target.exe";
         loader_expected_path = (std::filesystem::path(module).parent_path() / L"d3dx.ini").wstring();
         loader_fixture_path = path.wstring();
     }
@@ -161,7 +176,7 @@ public:
         // A failed old-code assertion may leave a pointer whose CRT free took a
         // different route. Never risk a second free; the failing child exits.
         loader_buffer = nullptr;
-        DeleteFileW(profile_host.c_str()); RemoveDirectoryW(profile_directory.c_str());
+        DeleteFileW(target_host.c_str()); DeleteFileW(profile_host.c_str()); RemoveDirectoryW(profile_directory.c_str());
         DeleteFileW(path.c_str()); DeleteFileW(proxy.c_str()); RemoveDirectoryW(directory.c_str());
         loader_expected_path.clear(); loader_fixture_path.clear();
     }
@@ -241,6 +256,9 @@ public:
         component_case(profile_host, L"loader-profile-allow,Install3DMigotoDriverProfile ");
         write("[Loader]\nloader=rundll32.exe\n");
         component_case(profile_host, L"loader-profile-deny");
+        require_batch(CopyFileW(host.c_str(), target_host.c_str(), TRUE), "copy the SDK test host for target lifetime validation");
+        write("[Loader]\ntarget=target.exe\n");
+        component_case(target_host, L"loader-target-lifetime");
     }
     void run(LoaderReadFault fault, bool expected, unsigned reads, unsigned allocation_calls, unsigned frees)
     {
@@ -280,6 +298,8 @@ void test_dx11_loader_file_bounds_regression()
     fixture.write("[Loader]\nloader=unrelated-F163.exe\ntarget=" + fixture.executable_name + "\n");
     fixture.run(LoaderReadFault::None, true, 1, 1, 1);
     fixture.write("[Loader]\ntarget=" + fixture.executable_name + "\n");
+    fixture.run(LoaderReadFault::None, true, 1, 1, 1);
+    fixture.run(LoaderReadFault::RetainModule, false, 1, 1, 1);
     fixture.run(LoaderReadFault::None, true, 1, 1, 1);
     wchar_t executable[MAX_PATH]{};
     const DWORD executable_length = GetModuleFileNameW(nullptr, executable, MAX_PATH);

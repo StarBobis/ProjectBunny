@@ -98,7 +98,7 @@ filename = replacement.dds
 - `match_dhash` 必须声明，完整 64 位十六进制；显式的全零 Hash 有效，未声明或解析失败不参与匹配。
 - `match_format` 可省略；声明后按原始 **SRV 格式**过滤。格式名无效时不匹配。
 - `match_confidence` 默认 `0.75`，限制到 `[0,1]`；非法非有限值回退到默认值。允许距离为 `floor((1-confidence)*64)`，包括边界。`1` 要求完全一致；零与非零 Hash 的距离按 64 处理。
-- 同一被拦截 draw 内，后来的候选只有距离更小时才能覆盖已接受结果；同距离保持先到者。比较始终使用原始贴图，而不是之前的替换结果。
+- 在同一次被拦截的 draw 内，后续候选的距离小于或等于已接受结果时可以覆盖。比较始终使用原始贴图。
 - 支持资源复制选项，例如 `ref`、`copy`。原始贴图无法计算 dHash、替换源为空、创建 SRV 或绑定失败时，不占用该槽位的最佳匹配名额。
 
 `run = SnapshotInitialTextures` 默认放在 pre，省略时首次匹配自动捕获。重复捕获不会重置同次 draw 的候选竞争。`run = RestoreInitialTextures` 也默认放在 pre，按命令顺序恢复原始 SRV（包括原来为空的已声明槽位），并重置竞争距离。若要在游戏原始 draw 后清理，使用 `post run = RestoreInitialTextures`，如上例。旧名 `SnapshotOriginalTextures` 仍默认 pre，`RestoreOriginalTextures` 为兼容已有配置仍默认 post；显式 pre/post 始终优先。请保留恢复命令，避免替换绑定泄漏到后续绘制。

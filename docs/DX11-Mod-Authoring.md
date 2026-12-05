@@ -382,7 +382,7 @@ filename = replacement.dds
 
 - 过滤资源必须声明 `match_dhash`（也接受别名 `original_dhash`）；值为 1～16 位十六进制，不足 16 位按高位补零（`IniHandler.cpp:2425-2427`、`:1598-1599`）。未声明或解析失败则不参与匹配（`src/DirectX11/TextureMatch.cpp:115-117`）。
 - `match_confidence` 默认 `0.75`，限制到 `[0,1]`，非法非有限值回退到默认（`IniHandler.cpp:2428-2433`）；允许距离为 `floor((1-confidence)*64)`，**含边界**（`TextureMatch.cpp:119-120`）。
-- 比较始终使用**原始**贴图；同一次绘制内后来的候选只有距离更小才能覆盖已接受结果，同距离保留先到者（`TextureMatch.cpp:161-176`）。
+- 比较始终使用**原始**贴图。同一次绘制内，后续候选的距离小于或等于当前最佳距离时可以覆盖。显式赋值 `null` 会解绑匹配的槽位（`TextureOverrideOperation::run`）。
 - 必须保留 `run = RestoreOriginalTextures`，否则替换绑定会泄漏到后续绘制。
 - 首次计算 dHash 可能触发同步 GPU 读回，不能当作零成本操作。
 

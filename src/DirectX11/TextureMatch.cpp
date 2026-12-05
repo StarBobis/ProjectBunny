@@ -161,19 +161,23 @@ void TextureOverrideOperation::run(CommandListState* state)
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     bool sizeIsLength = false;
     ResourceOriginalMetadata metadata;
-    resource.Attach(source.GetResource(state, &rawView, &stride, &offset, &format, &size, &dst,
-        &sizeIsLength, &originalStride, &metadata));
-    view.Attach(rawView);
-    if (!resource) return;
+    const bool unbind = source.type == ResourceCopyTargetType::EMPTY;
+    if (!unbind) {
+        resource.Attach(source.GetResource(state, &rawView, &stride, &offset, &format, &size, &dst,
+            &sizeIsLength, &originalStride, &metadata));
+        view.Attach(rawView);
+        if (!resource) return;
+    }
     for (UINT slot = 0; slot < distances.size(); ++slot) {
-        if (distances[slot] != best || best >= cache.hamming_distance[slot]) continue;
+        if (distances[slot] != best || best > cache.hamming_distance[slot]) continue;
         ResourceCopyTarget destination = dst;
         destination.slot = slot;
         DeferredBinding prepared;
         CopyResourceToResource(state, resource.Get(), view.Get(), stride, offset, format, size,
             &destination, &prepared, false, sizeIsLength, originalStride, metadata);
         ComPtr<ID3D11ShaderResourceView> replacement;
-        if (!prepared.assigned || !prepared.resource || !prepared.view || FAILED(prepared.view.As(&replacement))) continue;
+        if (!prepared.assigned) continue;
+        if (!unbind && (!prepared.resource || !prepared.view || FAILED(prepared.view.As(&replacement)))) continue;
         destination.SetResource(state, prepared.resource.Get(), replacement.Get(), prepared.stride,
             prepared.offset, prepared.format, prepared.size);
         ComPtr<ID3D11ShaderResourceView> bound;

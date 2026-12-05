@@ -3424,7 +3424,7 @@ static bool ReadDhash(HackerContext* context, ID3D11Resource* resource, UINT pre
     uint64_t computed = 0;
     const HRESULT hr = context->ComputeDHash(texture, mip, format, computed);
     if (FAILED(hr)) {
-        LogOverlayW(LOG_WARNING, L"DHash calculation failed. mip=%u, hr=0x%08X\n", mip, hr);
+        LogDebugW(L"DHash calculation failed. mip=%u, hr=0x%08X\n", mip, hr);
         return false;
     }
     {

@@ -3,7 +3,7 @@
   "branch": "master",
   "baseline": "44378b1b3694bc28c0488f78f2d346f38a4f50d0",
   "baselineEvidence": "43/45 DX11 C/C++ files byte-identical at 7ee05173 and 44378b1b; ResourceHash.h adds const find_ptr; ResourceHash.cpp fixes two log formats. 44378b1b only changes upstream release workflow.",
-  "observedTip": "980d5845a044ee9242dcb78345da94816e660aee",
+  "observedTip": "6c38aaf403a4053bcb0a9fd2677e7b08ba5f86ee",
   "commits": [
     {
       "sha": "4269c75ba3ac9d5775771a190121daa5a292d664",
@@ -6528,6 +6528,143 @@
         ],
         "result": "Upstream paths checked. Adaptation and runtime validation pending."
       }
+    },
+    {
+      "sha": "6a7a27b85efca35a098471da5cabb92f18256f62",
+      "status": "validated",
+      "subject": "Fix: Prevent DHash calculation failures from being logged to overlay",
+      "upstreamPaths": [
+        "DirectX11/ResourceHash.cpp"
+      ],
+      "adaptation": "Report a failed ComputeDHash call through debug logging. Preserve the HRESULT diagnostic, failed lookup and invalid cache entry.",
+      "validation": {
+        "build": "MSVC x64 Release, cmake --build build/upstream/sync-dec05-build --target dx11_upstream_regression dx11_apmi_producer_regression",
+        "commands": [
+          "ctest --test-dir build/upstream/sync-dec05-build --output-on-failure"
+        ],
+        "result": "WARP rejected the unsupported integer texture. With warnings enabled, the overlay warning list remained unchanged and no valid hash was cached.",
+        "targetRuntime": "No target game or NVIDIA App session. Validation covers the local DX11 component paths above."
+      },
+      "files": [
+        "src/DirectX11/ResourceHash.cpp",
+        "src/DirectX11/tests/dhash_cache_regression.cpp"
+      ]
+    },
+    {
+      "sha": "997aa7474c07aca42dc15fffa0874833dd24c6ae",
+      "status": "validated",
+      "subject": "Fix: Resolve filter-based null assignment failure",
+      "upstreamPaths": [
+        "DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "Route an explicit EMPTY source through the deferred copy/bind path. An unresolved named source still exits without changing the slot or its score. Confirm the actual bound SRV before recording a successful unbind.",
+      "validation": {
+        "build": "MSVC x64 Release, cmake --build build/upstream/sync-dec05-build --target dx11_upstream_regression dx11_apmi_producer_regression",
+        "commands": [
+          "ctest --test-dir build/upstream/sync-dec05-build --output-on-failure"
+        ],
+        "result": "Wrapped and hooked WARP contexts unbound both matching slots, preserved the unmatched slot and existing bindings on an unresolved source, and restored the exact original SRVs.",
+        "targetRuntime": "No target game or NVIDIA App session. Validation covers the local DX11 component paths above."
+      },
+      "files": [
+        "src/DirectX11/TextureMatch.cpp",
+        "src/DirectX11/tests/texture_match_regression.cpp",
+        "usage/dx11/filters.md"
+      ]
+    },
+    {
+      "sha": "bb585de3769ea101cc3e50ff3fcf7c38841f3e6d",
+      "status": "validated",
+      "subject": "Fix: Resolve snapshot invalidation failure across frames for filter-based textures replacement",
+      "upstreamPaths": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ],
+      "adaptation": "Advance the existing atomic snapshot generation at the shared Present/Present1 frame boundary. Keep per-context call, shader and reload checks. A second device that does not reset its draw counters now discards its stale snapshot.",
+      "validation": {
+        "build": "MSVC x64 Release, cmake --build build/upstream/sync-dec05-build --target dx11_upstream_regression dx11_apmi_producer_regression",
+        "commands": [
+          "build/upstream/sync-dec05-build/src/DirectX11/dx11_upstream_regression.exe --audit-item DXGI-versioned-present"
+        ],
+        "result": "Two WARP immediate contexts and a real DXGI swap chain verified TEST preservation, Present invalidation before restore, recapture of the new SRV, and Present1 invalidation.",
+        "targetRuntime": "No target game or NVIDIA App session. Validation covers the local DX11 component paths above."
+      },
+      "files": [
+        "src/DirectX11/HackerDXGI.cpp",
+        "src/DirectX11/tests/hunting_present_audit.cpp",
+        "src/DirectX11/tests/texture_match_regression.cpp",
+        "usage/dx11/filters.md"
+      ]
+    },
+    {
+      "sha": "33eb2dcc00281a037696c1f26407b7ab53ba44ec",
+      "status": "validated",
+      "subject": "Tweak: Allow filter-based textures replacement at equal similarity",
+      "upstreamPaths": [
+        "DirectX11/CommandList.cpp",
+        "docs/ini-language-extensions/filters/texture-filtering-advanced.md",
+        "docs/ini-language-extensions/filters/texture-filtering.md"
+      ],
+      "adaptation": "Allow equally good later assignments for both filter syntaxes sharing the matcher. Continue to reject worse candidates and compare against original SRVs. Document ordering, null and restoration.",
+      "validation": {
+        "build": "MSVC x64 Release, cmake --build build/upstream/sync-dec05-build --target dx11_upstream_regression dx11_apmi_producer_regression",
+        "commands": [
+          "ctest --test-dir build/upstream/sync-dec05-build --output-on-failure",
+          "bun run docs:build --outDir ../build/upstream/sync-dec05-docs (from usage)"
+        ],
+        "result": "Wrapped and hooked WARP tests covered equal-distance rebind after null, worse-match rejection and strictly better replacement. VitePress built the updated guide.",
+        "targetRuntime": "No target game or NVIDIA App session. Validation covers the local DX11 component paths above."
+      },
+      "files": [
+        "src/DirectX11/TextureMatch.cpp",
+        "src/DirectX11/tests/texture_match_regression.cpp",
+        "usage/dx11/filters.md",
+        "usage/dx11/resources.md",
+        "docs/DX11-Mod-Authoring.md"
+      ]
+    },
+    {
+      "sha": "ec9956fe3e98575ef03b789ca488bf9768e2aff6",
+      "status": "validated",
+      "subject": "Fix: Prevent SRV view COM reference leak in `store` command",
+      "upstreamPaths": [
+        "DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "StoreCommand already attaches the acquired view and resource to independent ComPtr owners before its error returns. Preserve this implementation.",
+      "validation": {
+        "build": "MSVC x64 Release, cmake --build build/upstream/sync-dec05-build --target dx11_upstream_regression dx11_apmi_producer_regression",
+        "commands": [
+          "ctest --test-dir build/upstream/sync-dec05-build --output-on-failure"
+        ],
+        "result": "Existing WARP Store tests observed balanced view/resource reference counts after repeated reads, invalid offsets and non-buffer source rejection.",
+        "targetRuntime": "No target game or NVIDIA App session. Validation covers the local DX11 component paths above."
+      },
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/tests/store_readback_regression.cpp"
+      ]
+    },
+    {
+      "sha": "6c38aaf403a4053bcb0a9fd2677e7b08ba5f86ee",
+      "status": "validated",
+      "subject": "Fix: Prevent premature DLL unloading after CBTProc injection",
+      "upstreamPaths": [
+        "DirectX11/DllMain.cpp"
+      ],
+      "adaptation": "The legacy attach path retains an independent module reference for a configured external target before its first callback. Reject attach if acquiring the reference fails. Preserve existing proxy, helper and non-target behavior. Re-evaluate the upstream callback-time process pin with the pending loader rewrite d690fe8c.",
+      "validation": {
+        "build": "MSVC x64 Release, cmake --build build/upstream/sync-dec05-build --target dx11_upstream_regression dx11_apmi_producer_regression",
+        "commands": [
+          "build/upstream/sync-dec05-build/src/DirectX11/dx11_upstream_regression.exe --audit-item F-163"
+        ],
+        "result": "In an isolated configured target the actual proxy DLL stayed loaded after the host released its own LoadLibrary reference. The production target check also rejected a forced reference-acquisition failure and accepted a subsequent attempt. Loader helper and non-target checks passed. Real game/CBT loader lifecycle not exercised.",
+        "targetRuntime": "No target game or NVIDIA App session. Validation covers the local DX11 component paths above."
+      },
+      "files": [
+        "src/DirectX11/DLLMainHook.cpp",
+        "src/DirectX11/tests/dllmain_hook_audit_regression.cpp",
+        "模拟环境/src/dx11_sim_host.cpp"
+      ]
     }
   ],
   "round2AdversarialReview": {
