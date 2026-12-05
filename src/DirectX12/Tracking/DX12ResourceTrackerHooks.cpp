@@ -526,7 +526,7 @@ struct DescriptorCopyHeapRange
 		// Cross-call TLS entries remain weak so a worker never pins a retired heap.
 		if (entry.heap.owner_before(out->heap) || out->heap.owner_before(entry.heap))
 			out->heap = entry.heap.lock();
-		if (!out->heap || !out->heap->stateLocks->IsActive())
+		if (!out->heap || !out->heap->stateLocks || !out->heap->stateLocks->IsActive())
 			return false;
 		out->heapIndex = entry.heapIndex;
 		out->slot = static_cast<UINT>(powerOfTwoStride ? offset >> strideShift : offset / entry.increment);

@@ -77,7 +77,11 @@ public:
 };
 
 
-inline std::unordered_map<std::wstring, DX12LoadedResource> gLoadedResources;
+using DX12LoadedResourceMap = std::unordered_map<std::wstring, DX12LoadedResource>;
+inline DX12LoadedResourceMap gLoadedResources;
+// At reload the map nodes move into this generation's storage. Read handles
+// acquired under gModLock keep their own generation alive until they finish.
+inline auto gLoadedResourceReadOwner = std::make_shared<DX12LoadedResourceMap>();
 
 
 // Release every D3D12 object a record owns and reset it to a default record.
@@ -95,12 +99,7 @@ class DX12LoadedResourceRead
 public:
 	DX12LoadedResourceRead() = default;
 	DX12LoadedResourceRead(DX12LoadedResourceRead &&other) noexcept
-		: mResource(std::exchange(other.mResource, nullptr)) {}
-	~DX12LoadedResourceRead()
-	{
-		if (mResource)
-			InterlockedDecrement(&gActiveLoadedResourceSnapshots);
-	}
+		: mResource(std::exchange(other.mResource, nullptr)), mOwner(std::move(other.mOwner)) {}
 
 	DX12LoadedResource *Get() const { return mResource; }
 	DX12LoadedResource &operator*() const { return *mResource; }
@@ -111,13 +110,11 @@ private:
 	friend DX12LoadedResourceRead EnsureLoadedResourceForPreSkin(
 		ID3D12Device *device, const std::wstring &name);
 
-	explicit DX12LoadedResourceRead(DX12LoadedResource *resource) : mResource(resource)
-	{
-		if (mResource)
-			InterlockedIncrement(&gActiveLoadedResourceSnapshots);
-	}
+	explicit DX12LoadedResourceRead(DX12LoadedResource *resource)
+		: mResource(resource), mOwner(resource ? gLoadedResourceReadOwner : nullptr) {}
 
 	DX12LoadedResource *mResource = nullptr;
+	std::shared_ptr<const DX12LoadedResourceMap> mOwner;
 };
 
 // Get (or create) the resident record for a [ResourceX] section.

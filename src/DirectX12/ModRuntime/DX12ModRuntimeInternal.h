@@ -842,7 +842,7 @@ class DX12RetiredLoadedResourceBatch
 {
 
 public:
-	decltype(gLoadedResources) resources;
+	std::shared_ptr<DX12LoadedResourceMap> resources;
 	LONG retirePresent = 0;
 };
 

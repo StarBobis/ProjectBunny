@@ -7684,6 +7684,7 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 	replay({114, 117, 121, 124});
 	RetireExpiredLoadedResources();
 	Require(oldView.expired(), "release the retired DDS view after its last descriptor is overwritten");
+	Require(output->uavResource == modOutput.Get(), "a live reader still accesses its original resource generation");
 	textureView.Texture2DArray = {1, 1, 1, 1};
 	wrapped->CreateShaderResourceView(texture.Get(), &textureView, textureSlot);
 	// The one-slice DDS cannot provide slice 1. The original game view survives.

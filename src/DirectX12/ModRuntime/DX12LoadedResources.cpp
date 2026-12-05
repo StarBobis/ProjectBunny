@@ -1217,8 +1217,10 @@ void ReleaseLoadedResourcesLocked()
 	if (gLoadedResources.empty())
 		return;
 	// Swap the map intact so outstanding read handles keep their node address.
+	auto nextOwner = std::make_shared<DX12LoadedResourceMap>();
 	auto &retired = gRetiredLoadedResources.emplace_back();
-	retired.resources.swap(gLoadedResources);
+	retired.resources = std::exchange(gLoadedResourceReadOwner, std::move(nextOwner));
+	retired.resources->swap(gLoadedResources);
 	retired.retirePresent = DX12RuntimeState::GetPresentCount();
 	sHasRetiredLoadedResources.store(true, std::memory_order_relaxed);
 }
@@ -1232,18 +1234,18 @@ void RetireExpiredLoadedResources()
 	std::vector<DX12RetiredLoadedResourceBatch> expired;
 	if (!InterlockedCompareExchange(&gActiveLoadedResourceSnapshots, 0, 0)) {
 		const LONG present = DX12RuntimeState::GetPresentCount();
-		// ReleaseLoadedResourcesLocked appends each batch in Present order.
-		const auto firstLive = std::find_if(gRetiredLoadedResources.begin(), gRetiredLoadedResources.end(),
-			[present](const DX12RetiredLoadedResourceBatch &entry) {
-				return static_cast<UINT>(present) - static_cast<UINT>(entry.retirePresent) < RetiredLoadedResourcePresentDelay;
-			});
-		expired.assign(std::make_move_iterator(gRetiredLoadedResources.begin()), std::make_move_iterator(firstLive));
-		gRetiredLoadedResources.erase(gRetiredLoadedResources.begin(), firstLive);
+		std::erase_if(gRetiredLoadedResources, [&](DX12RetiredLoadedResourceBatch &entry) {
+			const UINT age = static_cast<UINT>(present) - static_cast<UINT>(entry.retirePresent);
+			if (age < RetiredLoadedResourcePresentDelay || entry.resources.use_count() != 1)
+				return false;
+			expired.push_back(std::move(entry));
+			return true;
+		});
 	}
 	sHasRetiredLoadedResources.store(!gRetiredLoadedResources.empty(), std::memory_order_relaxed);
 	ReleaseSRWLockExclusive(&gModLock);
 	for (auto &batch : expired)
-		for (auto &item : batch.resources)
+		for (auto &item : *batch.resources)
 			ReleaseLoadedResourceObjects(&item.second);
 }
 
