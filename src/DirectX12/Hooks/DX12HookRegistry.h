@@ -25,11 +25,6 @@ public:
 	CNktHookLib hookManager;
 	enum class HookState { Installing, Installed };
 	std::unordered_map<void*, HookState> hookedFunctions;
-	std::unordered_map<void*, void*> originalFunctions;
-	// Vtable method hooks are never installed in wrapper-only mode.  Keeping
-	// the counter lets original-resolution cache raw vtable entries as positive
-	// results (zero means no method code in d3d12.dll/dxgi.dll was patched).
-	volatile LONG vtableHooksInstalled = 0;
 
 	DX12HookRegistry()
 	{
@@ -62,17 +57,6 @@ public:
 		return status;
 	}
 
-	static void RememberOriginal(void *target, void *original)
-	{
-		if (!target || !original)
-			return;
-
-		DX12HookRegistry &state = Get();
-		AcquireSRWLockExclusive(&state.lock);
-		state.originalFunctions[target] = original;
-		ReleaseSRWLockExclusive(&state.lock);
-	}
-
 	static DWORD HookFunction(void **original, void *target, void *hook, const char *name)
 	{
 		if (!target || !hook)
@@ -84,8 +68,6 @@ public:
 		DX12HookRegistry &state = Get();
 		SIZE_T hookId = 0;
 		const DWORD result = state.hookManager.Hook(&hookId, original, target, hook);
-		if (result == ERROR_SUCCESS && original)
-			RememberOriginal(target, *original);
 		AcquireSRWLockExclusive(&state.lock);
 		const auto entry = state.hookedFunctions.find(target);
 		if (entry != state.hookedFunctions.end()) {
@@ -102,40 +84,12 @@ public:
 		return result;
 	}
 
-	static bool AnyVtableHooksInstalled()
-	{
-		return InterlockedCompareExchange(&Get().vtableHooksInstalled, 0, 0) != 0;
-	}
-
-	static void *GetOriginalFunction(void *target)
-	{
-		if (!target)
-			return nullptr;
-
-		// Wrapper mode never patches vtables: an unhooked vtable entry IS
-		// the original implementation, and the registry only ever contains
-		// entries for actually patched targets. Skipping the lookup removes
-		// a shared SRW lock acquire plus an unordered_map find from every
-		// hot hook call (CopyDescriptors / Create*View run thousands of
-		// times per frame).
-		if (!AnyVtableHooksInstalled())
-			return nullptr;
-
-		DX12HookRegistry &state = Get();
-		AcquireSRWLockShared(&state.lock);
-		auto it = state.originalFunctions.find(target);
-		void *original = it != state.originalFunctions.end() ? it->second : nullptr;
-		ReleaseSRWLockShared(&state.lock);
-		return original;
-	}
-
 	static void UnhookAll()
 	{
 		DX12HookRegistry &state = Get();
 		state.hookManager.UnhookAll();
 		AcquireSRWLockExclusive(&state.lock);
 		state.hookedFunctions.clear();
-		state.originalFunctions.clear();
 		ReleaseSRWLockExclusive(&state.lock);
 	}
 

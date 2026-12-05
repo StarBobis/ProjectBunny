@@ -184,12 +184,11 @@ static void *GetVTableSlotTarget(void *object, UINT slot)
 				continue;
 			}
 
-			void *original = DX12HookRegistry::GetOriginalFunction(target);
-			// Wrapper mode never installs vtable method hooks; cache the raw
-			// vtable entry as the positive original so per-call resolution
-			// takes the lock-free fast path from the start.
-			if (!original && !DX12HookRegistry::AnyVtableHooksInstalled())
-				original = target;
+			// Wrapper mode never installs vtable method hooks, so an unhooked
+			// vtable entry is permanently the original implementation: cache it
+			// as the positive original so per-call resolution takes the
+			// lock-free fast path from the start.
+			void *original = target;
 			vtableCache->originals[slot] = original;
 			vtableCache->slotResolved[slot] = true;
 
@@ -207,9 +206,6 @@ static void *GetVTableSlotTarget(void *object, UINT slot)
 	{
 		void *target = GetVTableSlotTarget(object, slot);
 		if (target) {
-			void *original = DX12HookRegistry::GetOriginalFunction(target);
-			if (original)
-				return reinterpret_cast<T>(original);
 			// Wrapper mode installs no code patches: an unhooked vtable entry
 			// itself is the original implementation.
 			return reinterpret_cast<T>(target);
@@ -241,17 +237,11 @@ static void *GetVTableSlotTarget(void *object, UINT slot)
 					slotCaches[slot].target == target) {
 					if (slotCaches[slot].original)
 						return reinterpret_cast<T>(slotCaches[slot].original);
-					// Cached negative result. When no vtable method hooks were ever
-					// installed (wrapper mode), the raw vtable entry is permanently
-					// the original implementation: promote it to a positive hit so
-					// subsequent calls take the lock-free fast path.
-					if (!DX12HookRegistry::AnyVtableHooksInstalled()) {
-						slotCaches[slot].original = target;
-						return reinterpret_cast<T>(target);
-					}
-					void *lateOriginal = DX12HookRegistry::GetOriginalFunction(target);
-					if (lateOriginal)
-						return reinterpret_cast<T>(lateOriginal);
+					// Cached negative result. Wrapper mode never patches vtable
+					// entries, so the raw entry is permanently the original
+					// implementation: promote it to a positive hit so subsequent
+					// calls take the lock-free fast path.
+					slotCaches[slot].original = target;
 					return reinterpret_cast<T>(target);
 				}
 
@@ -260,45 +250,32 @@ static void *GetVTableSlotTarget(void *object, UINT slot)
 					slot < vtableCache->slotResolved.size() &&
 					vtableCache->slotResolved[slot]) {
 					void *original = vtableCache->originals[slot];
+					// Cached negative result: promote to the raw entry, same as L1.
+					if (!original) {
+						original = target;
+						vtableCache->originals[slot] = target;
+					}
 					// Promote the result into L1.
 					if (slotCaches && slot < slotCacheCount) {
 						slotCaches[slot].target = target;
 						slotCaches[slot].original = original;
 						slotCaches[slot].resolved = true;
 					}
-					if (original)
-						return reinterpret_cast<T>(original);
-					// Cached negative result: promote to positive when no vtable
-					// method hooks exist (see L1 above).
-					if (!DX12HookRegistry::AnyVtableHooksInstalled()) {
-						vtableCache->originals[slot] = target;
-						if (slotCaches && slot < slotCacheCount)
-							slotCaches[slot].original = target;
-						return reinterpret_cast<T>(target);
-					}
-					void *lateOriginal = DX12HookRegistry::GetOriginalFunction(target);
-					if (lateOriginal)
-						return reinterpret_cast<T>(lateOriginal);
-					return reinterpret_cast<T>(target);
+					return reinterpret_cast<T>(original);
 				}
 
-				// L3: global hook registry, used only for the first lookup.
-				void *original = DX12HookRegistry::GetOriginalFunction(target);
+				// L3: first lookup for this slot. Wrapper mode patches no code,
+				// so the raw vtable entry is the original implementation.
+				void *original = target;
 
-				// Wrapper mode never installs vtable method hooks; treat the raw
-				// vtable entry as the positive original so it is cached below
-				// instead of being re-looked-up on every call.
-				if (!original && !DX12HookRegistry::AnyVtableHooksInstalled())
-					original = target;
-
-				// Store positive and negative results in L1.
+				// Store the result in L1.
 				if (slotCaches && slot < slotCacheCount) {
 					slotCaches[slot].target = target;
 					slotCaches[slot].original = original;
 					slotCaches[slot].resolved = true;
 				}
 
-				// Store positive and negative results in L2.
+				// Store the result in L2.
 				if (vtableCache && slot < vtableCache->slotResolved.size()) {
 					if (vtableCache->vtable != vtable) {
 						vtableCache->vtable = vtable;
@@ -309,12 +286,7 @@ static void *GetVTableSlotTarget(void *object, UINT slot)
 					vtableCache->slotResolved[slot] = true;
 				}
 
-				if (original)
-					return reinterpret_cast<T>(original);
-
-				// The slot is not hooked; the vtable entry itself is the original
-				// implementation (wrapper mode patches no code).
-				return reinterpret_cast<T>(target);
+				return reinterpret_cast<T>(original);
 			}
 		}
 
