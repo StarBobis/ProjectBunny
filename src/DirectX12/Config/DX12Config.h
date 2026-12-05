@@ -920,12 +920,9 @@ static std::shared_ptr<const PreparedResourceReference> PrepareNamedReference(
 
 static bool ParseVertexBufferTarget(const std::wstring &text, uint32_t *slot)
 {
-	uint32_t parsed = 0;
-	if (!slot || !MigotoIniCommandListUtils::ParseVertexBufferTarget(text, &parsed) ||
-	    parsed >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
-		return false;
-	*slot = parsed;
-	return true;
+	// Command-list actions preserve out-of-range slots so binding validation
+	// can reject the draw. Texture overrides bound their own static entries.
+	return MigotoIniCommandListUtils::ParseVertexBufferTarget(text, slot);
 }
 
 static bool ParseTargetSlot(const std::wstring &text, size_t start, uint32_t *slot)
@@ -2437,7 +2434,8 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 
 			uint32_t vbSlot = 0;
-			if (MigotoCommandListParserText::ParseVertexBufferTarget(key, &vbSlot)) {
+			if (MigotoCommandListParserText::ParseVertexBufferTarget(key, &vbSlot) &&
+			    vbSlot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
 				if (MigotoIniCommandListUtils::EqualsI(IniDocumentText::Trim(entry.value), L"null")) {
 					config.explicitNullBindings = true;
 					continue;
