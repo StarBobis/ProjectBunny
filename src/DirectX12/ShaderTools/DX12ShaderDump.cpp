@@ -1588,11 +1588,15 @@ void DX12DumpFrameAnalysis(UINT64 session)
 	DX12_LOG("FrameAnalysisDumpBegin",
 		"\"shaders\":%zu,\"psos\":%zu", shaders.size(), psos.size());
 	{
-		char fields[512] = "";
-		DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "dir", dir);
-		DX12JsonUtils::AppendRawField(fields, sizeof(fields), "shaders", std::to_string(shaders.size()).c_str());
-		DX12JsonUtils::AppendRawField(fields, sizeof(fields), "psos", std::to_string(psos.size()).c_str());
-		DX12FrameAnalysis::LogJsonFunc("FrameAnalysisSummary", "%s", fields + 1);
+		char fields[2160] = "";
+		if (DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "dir", dir) &&
+		    DX12JsonUtils::AppendRawField(fields, sizeof(fields), "shaders", std::to_string(shaders.size()).c_str()) &&
+		    DX12JsonUtils::AppendRawField(fields, sizeof(fields), "psos", std::to_string(psos.size()).c_str())) {
+			DX12FrameAnalysis::LogJsonFunc("FrameAnalysisSummary", "%s", fields + 1);
+		} else {
+			DX12FrameAnalysis::LogJsonFunc("FrameAnalysisSummary",
+				"\"shaders\":%zu,\"psos\":%zu,\"dirOmitted\":true", shaders.size(), psos.size());
+		}
 	}
 	DX12BeginFrameAnalysisMetadataCache();
 	DX12FrameAnalysisDumpResult bindingTrace;

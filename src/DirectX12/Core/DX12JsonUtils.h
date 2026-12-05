@@ -7,43 +7,36 @@
 class DX12JsonUtils
 {
 public:
-	static void AppendText(char *dst, size_t dstSize, const char *text)
-	{
-		if (!dst || dstSize == 0 || !text)
-			return;
-		const size_t len = strlen(dst);
-		if (len >= dstSize - 1)
-			return;
-		sprintf_s(dst + len, dstSize - len, "%s", text);
-	}
-
-	static void AppendStringField(char *dst, size_t dstSize, const char *name, const char *value)
+	static bool AppendStringField(char *dst, size_t dstSize, const char *name, const char *value)
 	{
 		char escaped[2048];
 		EscapeString(escaped, sizeof(escaped), value ? value : "");
-		AppendText(dst, dstSize, ",\"");
-		AppendText(dst, dstSize, name);
-		AppendText(dst, dstSize, "\":");
-		AppendText(dst, dstSize, escaped);
+		return AppendRawField(dst, dstSize, name, escaped);
 	}
 
-	static void AppendWStringField(
+	static bool AppendWStringField(
 		char *dst, size_t dstSize, const char *name, const wchar_t *value)
 	{
 		char escaped[2048];
 		EscapeWString(escaped, sizeof(escaped), value ? value : L"");
-		AppendText(dst, dstSize, ",\"");
-		AppendText(dst, dstSize, name);
-		AppendText(dst, dstSize, "\":");
-		AppendText(dst, dstSize, escaped);
+		return AppendRawField(dst, dstSize, name, escaped);
 	}
 
-	static void AppendRawField(char *dst, size_t dstSize, const char *name, const char *value)
+	static bool AppendRawField(char *dst, size_t dstSize, const char *name, const char *value)
 	{
-		AppendText(dst, dstSize, ",\"");
-		AppendText(dst, dstSize, name);
-		AppendText(dst, dstSize, "\":");
-		AppendText(dst, dstSize, value ? value : "0");
+		if (!dst || !dstSize || !name)
+			return false;
+		const size_t len = strnlen_s(dst, dstSize);
+		if (len == dstSize)
+			return false;
+		value = value ? value : "0";
+		constexpr size_t punctuation = sizeof(",\"\":") - 1;
+		const size_t available = dstSize - len - 1;
+		const size_t nameSize = strlen(name);
+		if (available < punctuation || nameSize > available - punctuation ||
+		    strlen(value) > available - punctuation - nameSize)
+			return false;
+		return sprintf_s(dst + len, dstSize - len, ",\"%s\":%s", name, value) >= 0;
 	}
 
 	static bool IsIntegerText(const char *value)
