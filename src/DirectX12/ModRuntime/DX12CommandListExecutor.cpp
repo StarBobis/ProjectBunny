@@ -1414,16 +1414,19 @@ UINT IaViewByteWidthForResource(const DX12LoadedResource &resource, ID3D12Resour
 }
 
 void ApplyIaResourceBarriers(
-	ID3D12GraphicsCommandList *commandList, const DX12IaResourceViewSnapshot &snapshot)
+	ID3D12GraphicsCommandList *commandList, const DX12IaResourceViewSnapshot &snapshot,
+	bool indexBuffer)
 {
 	if (!commandList || !snapshot.resource)
 		return;
-	if (snapshot.transitionToVertex) {
+	if (snapshot.transitionToIa) {
 		D3D12_RESOURCE_BARRIER barrier = {};
 		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 		barrier.Transition.pResource = snapshot.resource;
 		barrier.Transition.StateBefore = snapshot.stateBefore;
-		barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+		barrier.Transition.StateAfter = indexBuffer ?
+			D3D12_RESOURCE_STATE_INDEX_BUFFER :
+			D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 		commandList->ResourceBarrier(1, &barrier);
 	}
@@ -1539,7 +1542,7 @@ bool AppendResourceViewsForCommandList(
 			AddRefIaResourceViewSnapshot(&snapshot);
 		}
 		if (snapshot.resource) {
-			ApplyIaResourceBarriers(commandList, snapshot);
+			ApplyIaResourceBarriers(commandList, snapshot, true);
 			replacement->indexBuffer.BufferLocation = snapshot.resource->GetGPUVirtualAddress();
 			replacement->indexBuffer.SizeInBytes =
 				snapshot.byteWidth;
@@ -1596,7 +1599,7 @@ bool AppendResourceViewsForCommandList(
 					snapshot.byteWidth = static_cast<UINT>(written->view.byteWidth);
 					snapshot.stride = stride;
 					snapshot.stateBefore = written->state;
-					snapshot.transitionToVertex = written->state != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+					snapshot.transitionToIa = written->state != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 					written->state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 				} else {
 					DX12LoadedResourceSnapshotReadScope scope;
@@ -1607,7 +1610,7 @@ bool AppendResourceViewsForCommandList(
 					ReleaseIaResourceViewSnapshot(&snapshot);
 					continue;
 				}
-				ApplyIaResourceBarriers(commandList, snapshot);
+				ApplyIaResourceBarriers(commandList, snapshot, false);
 				D3D12_VERTEX_BUFFER_VIEW &view =
 					replacement->vertexBuffers[item.slot - replacement->vertexBufferStartSlot];
 				view.BufferLocation = snapshot.resource->GetGPUVirtualAddress() + byteOffset;

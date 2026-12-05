@@ -3225,7 +3225,7 @@ public:
 	UINT byteWidth = 0;
 	UINT stride = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	bool transitionToVertex = false;
+	bool transitionToIa = false;
 	D3D12_RESOURCE_STATES stateBefore = D3D12_RESOURCE_STATE_COMMON;
 	bool retained = false;
 };
@@ -3261,7 +3261,8 @@ void SnapshotIaResourceViewForCommandList(
 UINT IaViewByteWidthForResource(const DX12LoadedResource &resource, ID3D12Resource *iaResource);
 
 void ApplyIaResourceBarriers(
-	ID3D12GraphicsCommandList *commandList, const DX12IaResourceViewSnapshot &snapshot);
+	ID3D12GraphicsCommandList *commandList, const DX12IaResourceViewSnapshot &snapshot,
+	bool indexBuffer);
 
 
 // AppendResourceViewsForCommandList / ApplyPendingResourceViewsForCommandList
