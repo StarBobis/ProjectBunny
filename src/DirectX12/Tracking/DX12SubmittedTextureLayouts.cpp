@@ -288,8 +288,10 @@ void RecordDumpFence(ID3D12CommandQueue *queue, UINT64 ticket, ID3D12Fence *fenc
 	std::lock_guard guard(submitLock);
 	const auto stamp = Get<QueueIdentity>(queue, queueKey);
 	if (stamp && stamp->device && stamp->device->unsignaledQueue.Get() == queue &&
-		stamp->device->copyValue == ticket)
+		stamp->device->copyValue == ticket) {
 		stamp->device->dumpFence = fence;
+		stamp->device->unsignaledQueue.Reset();
+	}
 }
 
 void RetireCopies(ID3D12CommandQueue *queue, UINT64 completedTicket)
