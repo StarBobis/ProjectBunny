@@ -376,6 +376,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
             "${PROJECT_SOURCE_DIR}/third_party/dxc/dxcompiler.dll"
             "${PROJECT_SOURCE_DIR}/third_party/dxc/dxil.dll" "$<TARGET_FILE_DIR:dx12_runtime_audit>"
         VERBATIM)
+    add_test(NAME dx12_json_fields COMMAND dx12_runtime_audit --json-fields)
     add_test(NAME dx12_runtime_audit COMMAND dx12_runtime_audit)
     add_test(NAME dx12_game_graphics_shaders COMMAND dx12_runtime_audit --game-graphics-shaders)
     add_test(NAME dx12_static_draw_abort COMMAND dx12_runtime_audit --static-draw-abort)

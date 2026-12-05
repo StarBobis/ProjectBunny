@@ -36,7 +36,7 @@ public:
 			if (mInstalled) {
 				DX12_PROF_CREATE_SCOPE(DescriptorHeapInvalidate, Record);
 				AcquireSRWLockExclusive(&gDescriptorLock);
-				InvalidateDescriptorHeapLocked(mHeap);
+				auto retired = InvalidateDescriptorHeapLocked(mHeap);
 				ReleaseSRWLockExclusive(&gDescriptorLock);
 			}
 			delete this;

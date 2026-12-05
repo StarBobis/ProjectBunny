@@ -22,7 +22,7 @@ std::atomic<bool> hasEnhancedTextures{};
 std::atomic<bool> lostIdentity{};
 UINT64 nextQueue = 0;
 #ifdef PROJECTBUNNY_DX12_AUDIT
-std::atomic<UINT64> scopes{}, listReads{}, recordingLocks{}, signalRetries{}, queueWaits{}, handoffGiveUps{};
+std::atomic<UINT64> scopes{}, listReads{}, recordingLocks{}, signalRetries{}, queueWaits{}, slowHandoffs{};
 std::atomic<unsigned> failSignals{};
 #endif
 
@@ -46,7 +46,7 @@ struct DeviceHistory final : PrivateObject {
 	UINT64 opaqueSubmissions = 0;
 	std::atomic<bool> multipleQueues{};
 	bool foreignList = false;
-	bool copyHandoffAbandoned = false;
+	ComPtr<ID3D12Fence> dumpFence;
 	ComPtr<ID3D12Fence> copyFence;
 	ComPtr<ID3D12CommandQueue> unsignaledQueue;
 	UINT64 copyValue = 0;
@@ -162,9 +162,11 @@ bool Removed(ID3D12CommandQueue *queue)
 
 void Retire(DeviceHistory &device)
 {
-	if (device.copyFence && device.copyValue && device.copyFence->GetCompletedValue() >= device.copyValue) {
+	if (device.copyFence && device.copyValue && (device.copyFence->GetCompletedValue() >= device.copyValue ||
+		(device.dumpFence && device.dumpFence->GetCompletedValue() >= 1))) {
 		device.unsignaledQueue.Reset();
 		device.copyFence.Reset();
+		device.dumpFence.Reset();
 	}
 }
 
@@ -181,7 +183,7 @@ State EnhancedState(D3D12_BARRIER_LAYOUT layout)
 Activity GetActivity()
 {
 	return {scopes.load(), listReads.load(), recordingLocks.load(),
-		signalRetries.load(), queueWaits.load(), handoffGiveUps.load()};
+		signalRetries.load(), queueWaits.load(), slowHandoffs.load()};
 }
 void FailNextCopySignals(unsigned count) { failSignals.store(count); }
 void FailNextCopySignal() { FailNextCopySignals(1); }
@@ -268,6 +270,7 @@ HRESULT SubmissionScope::CopySubmitted(ID3D12CommandQueue *queue, UINT64 *ticket
 	if (!stamp || !stamp->device || preparedOn != queue || !prepared)
 		return E_UNEXPECTED;
 	auto &device = *stamp->device.Get();
+	device.dumpFence.Reset();
 	device.copyFence = std::move(prepared);
 	preparedOn = nullptr;
 	++device.copyValue;
@@ -276,6 +279,17 @@ HRESULT SubmissionScope::CopySubmitted(ID3D12CommandQueue *queue, UINT64 *ticket
 	const HRESULT hr = SignalCopyFence(queue, device.copyFence.Get(), device.copyValue);
 	device.unsignaledQueue = FAILED(hr) ? queue : nullptr;
 	return hr;
+}
+
+void RecordDumpFence(ID3D12CommandQueue *queue, UINT64 ticket, ID3D12Fence *fence)
+{
+	if (!ticket || !fence)
+		return;
+	std::lock_guard guard(submitLock);
+	const auto stamp = Get<QueueIdentity>(queue, queueKey);
+	if (stamp && stamp->device && stamp->device->unsignaledQueue.Get() == queue &&
+		stamp->device->copyValue == ticket)
+		stamp->device->dumpFence = fence;
 }
 
 void RetireCopies(ID3D12CommandQueue *queue, UINT64 completedTicket)
@@ -289,6 +303,7 @@ void RetireCopies(ID3D12CommandQueue *queue, UINT64 completedTicket)
 		// An independent F8 signal followed this exact copy, even if our signal failed.
 		device.unsignaledQueue.Reset();
 		device.copyFence.Reset();
+		device.dumpFence.Reset();
 	} else {
 		Retire(device);
 	}
@@ -305,18 +320,22 @@ void SubmissionScope::BeforeSubmit(ID3D12CommandQueue *queue) const
 		return;
 	// A second queue can legally issue simultaneous reads without its own barrier. Order it after our layout restoration.
 	const ULONGLONG start = GetTickCount64();
-	while (!device.copyHandoffAbandoned && device.copyFence && device.copyValue > stamp->waitedValue) {
+	bool slow = false;
+	while (device.copyFence && device.copyValue > stamp->waitedValue) {
 		Retire(device);
 		if (!device.copyFence)
 			break;
-		if (device.unsignaledQueue &&
+		if (!device.dumpFence && device.unsignaledQueue &&
 			SUCCEEDED(SignalCopyFence(device.unsignaledQueue.Get(), device.copyFence.Get(), device.copyValue))) {
 			device.unsignaledQueue.Reset();
 #ifdef PROJECTBUNNY_DX12_AUDIT
 			++signalRetries;
 #endif
 		}
-		if (!device.unsignaledQueue && SUCCEEDED(queue->Wait(device.copyFence.Get(), device.copyValue))) {
+		auto *readyFence = device.dumpFence ? device.dumpFence.Get() :
+			(device.unsignaledQueue ? nullptr : device.copyFence.Get());
+		const UINT64 readyValue = device.dumpFence ? 1 : device.copyValue;
+		if (readyFence && SUCCEEDED(queue->Wait(readyFence, readyValue))) {
 			stamp->waitedValue = device.copyValue;
 #ifdef PROJECTBUNNY_DX12_AUDIT
 			++queueWaits;
@@ -325,24 +344,20 @@ void SubmissionScope::BeforeSubmit(ID3D12CommandQueue *queue) const
 		}
 		if (Removed(queue)) {
 			device.copyFence.Reset();
+			device.dumpFence.Reset();
 			device.unsignaledQueue.Reset();
 			break;
 		}
-		if (GetTickCount64() - start >= CopyHandoffBudgetMs) {
-			// Keep the copy ticket for its owner to retire. Future layout
-			// lookups cannot rely on the abandoned inter-queue ordering.
-			device.copyHandoffAbandoned = true;
-			device.foreignList = true;
-			device.unsignaledQueue.Reset();
+		if (!slow && GetTickCount64() - start >= CopyHandoffBudgetMs) {
+			slow = true;
 #ifdef PROJECTBUNNY_DX12_AUDIT
-			++handoffGiveUps;
+			++slowHandoffs;
 #endif
-			OutputDebugStringA("DX12SubmittedTextureLayouts: copy queue hand-off timed out\n");
-			break;
+			OutputDebugStringA("DX12SubmittedTextureLayouts: awaiting copy completion after failed hand-off\n");
 		}
-		// Retry transient driver failures without holding the submission lock.
+		// Let the dump thread publish its independent fence or retire the ticket.
 		submitLock.unlock();
-		Sleep(1);
+		Sleep(slow ? 16 : 1);
 		submitLock.lock();
 	}
 }

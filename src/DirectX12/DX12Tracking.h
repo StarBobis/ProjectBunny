@@ -50,7 +50,7 @@ void FillSrvBufferView(DescriptorRecord *record);
 void FillUavBufferView(DescriptorRecord *record);
 void PrepareDescriptorValueId(DescriptorRecord *record);
 bool DescriptorValueUnchanged(SIZE_T cpuHandle, UINT64 valueId);
-void InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap);
+std::shared_ptr<DescriptorHeapRecord> InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap);
 void InvalidateResourceLocked(ID3D12Resource *resource);
 void InitializeDescriptorHeapRecord(DescriptorHeapRecord *record);
 bool EnsureDescriptorHeapStorageLocked(DescriptorHeapRecord *record);

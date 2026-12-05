@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <source_location>
+#include <future>
 
 namespace {
 namespace Layout = DX12SubmittedTextureLayouts;
@@ -283,6 +284,11 @@ void RunHandoffTimeout()
 	Hr(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
 	Hr(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
 	Queue first(device.Get()), second(device.Get());
+	ComPtr<ID3D12Fence> gate, backup, finished;
+	Hr(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+	Hr(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&backup)));
+	Hr(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&finished)));
+	Hr(first.native->Wait(gate.Get(), 1));
 	UINT64 ticket = 0;
 	{
 		Layout::SubmissionScope scope;
@@ -292,26 +298,29 @@ void RunHandoffTimeout()
 		Check(FAILED(scope.CopySubmitted(first.native.Get(), &ticket)) && ticket, "failed copy signal lost its ticket");
 	}
 
+	Hr(first.native->Signal(backup.Get(), 1));
 	const auto before = Layout::GetActivity();
-	const ULONGLONG start = GetTickCount64();
-	{
+	auto submit = std::async(std::launch::async, [&] {
 		Layout::SubmissionScope scope;
 		scope.BeforeSubmit(second.native.Get());
-	}
-	const auto after = Layout::GetActivity();
+		Hr(second.native->Signal(finished.Get(), 1));
+	});
+	const auto start = GetTickCount64();
+	while (Layout::GetActivity().slowHandoffs == before.slowHandoffs && GetTickCount64() - start < 2000)
+		Sleep(1);
+	Layout::RecordDumpFence(first.native.Get(), ticket + 1, backup.Get());
+	const bool held = submit.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout;
+	Layout::RecordDumpFence(first.native.Get(), ticket, backup.Get());
+	const bool submitted = submit.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+	const bool ordered = finished->GetCompletedValue() == 0;
+	Hr(gate->Signal(1));
 	Layout::FailNextCopySignals(0);
-	Check(GetTickCount64() - start < 500, "persistent signal failure blocked queue submission");
-	Check(after.handoffGiveUps == before.handoffGiveUps + 1 && after.queueWaits == before.queueWaits,
-		"persistent signal failure did not abandon the cross-queue wait");
+	submit.get();
 	second.Drain(device.Get());
-	{
-		Layout::SubmissionScope scope;
-		scope.BeforeSubmit(second.native.Get());
-	}
-	Check(Layout::GetActivity().handoffGiveUps == after.handoffGiveUps,
-		"the same failed hand-off was retried on another submission");
-	first.Drain(device.Get());
 	Layout::RetireCopies(first.native.Get(), ticket);
+	Check(held && submitted && ordered && finished->GetCompletedValue() == 1 &&
+		Layout::GetActivity().queueWaits == before.queueWaits + 1,
+		"the matching backup fence releases the CPU while the second queue stays ordered");
 	Hr(device->GetDeviceRemovedReason());
 	CheckMessages(device.Get());
 }

@@ -31,6 +31,9 @@ private:
 	mutable ID3D12CommandQueue *preparedOn = nullptr;
 };
 
+// A successful independent signal on this queue covers this exact copy ticket.
+void RecordDumpFence(ID3D12CommandQueue *nativeQueue, UINT64 ticket, ID3D12Fence *fence);
+
 // Called after the dump's own completion fence has been waited. Releases any completed hand-off.
 void RetireCopies(ID3D12CommandQueue *nativeQueue, UINT64 completedTicket = 0);
 void Created(IUnknown *createdObject, const D3D12_RESOURCE_DESC &desc, D3D12_BARRIER_LAYOUT layout, bool committed);
@@ -47,7 +50,7 @@ bool HasTextureHistory(ID3D12Resource *nativeResource);
 bool NeedsSubmission(ID3D12CommandQueue *nativeQueue);
 
 #ifdef PROJECTBUNNY_DX12_AUDIT
-struct Activity { UINT64 scopes, listReads, recordingLocks, signalRetries, queueWaits, handoffGiveUps; };
+struct Activity { UINT64 scopes, listReads, recordingLocks, signalRetries, queueWaits, slowHandoffs; };
 Activity GetActivity();
 void FailNextCopySignal();
 void FailNextCopySignals(unsigned count);

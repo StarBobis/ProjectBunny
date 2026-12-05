@@ -21,7 +21,6 @@ std::vector<RootSignatureRecord> gRootSignatures;
 static UINT gRootSignatureRecordVersion = 0;
 std::vector<std::shared_ptr<DescriptorHeapRecord>> gDescriptorHeaps;
 std::vector<size_t> gFreeDescriptorHeapSlots;
-static std::vector<std::shared_ptr<DescriptorHeapRecord>> gRetiredDescriptorHeaps;
 std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
 std::unordered_map<ID3D12DescriptorHeap*, size_t> gDescriptorHeapByPtr;
 std::map<SIZE_T, size_t> gDescriptorHeapByCpuStart;
@@ -291,17 +290,6 @@ static const DescriptorRecord *DescriptorHeapSlot(const DescriptorHeapRecord *he
 	return &heap->slots[slot];
 }
 
-static void ClearDescriptorHeapSlotLocked(DescriptorHeapRecord *heap, UINT slot)
-{
-	if (!heap || !DescriptorHeapSlotOccupied(*heap, slot) || slot >= heap->slots.size())
-		return;
-	DescriptorRecord &record = heap->slots[slot];
-	ReleaseDescriptorRecordResources(&record);
-	record = DescriptorRecord();
-	heap->occupied[slot] = 0;
-	DX12DescriptorSlotArrayUtils::DecrementLiveSlots(heap);
-}
-
 static void ClearDescriptorHeapHistoryLocked(DescriptorHeapRecord &heap)
 {
 	for (auto &history : heap.slotHistory) {
@@ -312,29 +300,16 @@ static void ClearDescriptorHeapHistoryLocked(DescriptorHeapRecord &heap)
 	heap.slotHistoryEpochs.clear();
 }
 
-static void ClearDescriptorHeapLocked(DescriptorHeapRecord *heap)
+DescriptorHeapRecord::~DescriptorHeapRecord()
 {
-	if (!heap)
-		return;
-	for (UINT slot = 0; slot < heap->occupied.size(); ++slot)
-		ClearDescriptorHeapSlotLocked(heap, slot);
-	{
-		std::lock_guard historyLock(gDescriptorHistoryLock);
-		ClearDescriptorHeapHistoryLocked(*heap);
-		std::vector<std::vector<DescriptorRecord>>().swap(heap->slotHistory);
-		std::vector<std::vector<UINT64>>().swap(heap->slotHistoryEpochs);
-	}
-	std::vector<DescriptorRecord>().swap(heap->slots);
-	std::vector<uint8_t>().swap(heap->occupied);
-	// Chunked store: release any resources the records may carry (slot records
-	// normally do not own), then drop every chunk and the pointer table.
-	heap->chunkedSlots.ForEachOccupied(
-		[](uint32_t, DescriptorRecord &record) {
-			ReleaseDescriptorRecordResources(&record);
-		});
-	heap->chunkedSlots.Reset();
-	heap->readable.reset();
-	DX12DescriptorSlotArrayUtils::SetLiveSlots(heap, 0);
+	// The registry and all in-flight resolutions have given up ownership.
+	for (size_t slot = 0; slot < occupied.size() && slot < slots.size(); ++slot)
+		if (occupied[slot])
+			ReleaseDescriptorRecordResources(&slots[slot]);
+	ClearDescriptorHeapHistoryLocked(*this);
+	chunkedSlots.ForEachOccupied([](uint32_t, DescriptorRecord &record) {
+		ReleaseDescriptorRecordResources(&record);
+	});
 }
 
 void InitializeDescriptorHeapRecord(DescriptorHeapRecord *record)
@@ -514,29 +489,17 @@ static void ClearCpuDescriptorLedgerLocked()
 }
 
 
-static void CollectRetiredDescriptorHeapsLocked()
-{
-	std::erase_if(gRetiredDescriptorHeaps, [](const auto &heap) {
-		// All published lookups reject inactive records. A unique owner means
-		// all resolutions obtained before retirement have completed.
-		if (heap.use_count() != 1)
-			return false;
-		ClearDescriptorHeapLocked(heap.get());
-		return true;
-	});
-}
-
-void InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap)
+std::shared_ptr<DescriptorHeapRecord> InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap)
 {
 	if (!heap)
-		return;
+		return {};
 	auto found = gDescriptorHeapByPtr.find(heap);
 	if (found == gDescriptorHeapByPtr.end() || found->second >= gDescriptorHeaps.size())
-		return;
+		return {};
 	const size_t heapIndex = found->second;
 	const auto &entry = gDescriptorHeaps[heapIndex];
 	if (!entry)
-		return;
+		return {};
 	DescriptorHeapRecord &record = *entry;
 	// TIMING-build scene-switch marker: game descriptor heaps are usually
 	// torn down and rebuilt across a scene change. After this point every
@@ -562,10 +525,9 @@ void InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap)
 	if (stateLocks)
 		stateLocks->UnlockAllExclusive();
 	// Older lock-free reads can still be using the sparse slot storage.
-	gRetiredDescriptorHeaps.push_back(std::move(gDescriptorHeaps[heapIndex]));
 	gFreeDescriptorHeapSlots.push_back(heapIndex);
-	CollectRetiredDescriptorHeapsLocked();
 	BumpDescriptorQuerySerial();
+	return std::move(gDescriptorHeaps[heapIndex]);
 }
 
 // Only addresses shared by placed aliases need a list of previous live owners.
@@ -969,13 +931,10 @@ void CleanupTrackedResources()
 		if (stateLocks)
 			stateLocks->UnlockAllExclusive();
 	}
-	for (auto &heap : gDescriptorHeaps)
-		if (heap)
-			gRetiredDescriptorHeaps.push_back(std::move(heap));
-	CollectRetiredDescriptorHeapsLocked();
+	decltype(gDescriptorHeaps) retired;
+	retired.swap(gDescriptorHeaps);
 	ClearCpuDescriptorLedgerLocked();
 	gRootSignatures.clear();
-	gDescriptorHeaps.clear();
 	gFreeDescriptorHeapSlots.clear();
 	gRootSignatureByPtr.clear();
 	gDescriptorHeapByPtr.clear();
@@ -997,6 +956,7 @@ void CleanupTrackedResources()
 	DX12BufferResolveCacheUtils::InvalidateAllLocked("cleanup");
 	ReleaseSRWLockExclusive(&gDescriptorLock);
 	ReleaseSRWLockExclusive(&gResourceLock);
+	retired.clear();
 	AcquireSRWLockExclusive(&gCanonicalCacheLock);
 	gCanonicalCache.clear();
 	ReleaseSRWLockExclusive(&gCanonicalCacheLock);

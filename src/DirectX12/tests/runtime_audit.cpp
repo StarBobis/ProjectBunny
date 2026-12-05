@@ -10741,6 +10741,11 @@ void TestPhysicalDescriptorShadowAllocation(ID3D12Device *device)
 	DX12DescriptorHeapShadowUtils::ResolvedHeapSlot released;
 	Require(!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(base.ptr, type, &released),
 		"releasing the application heap removes its shadow");
+	std::weak_ptr<DescriptorHeapRecord> retired = source.heap;
+	Require(source.heap->readable->GetFootprint().slots == slots,
+		"an in-flight reader keeps the retired mirror alive");
+	source.heap.reset();
+	Require(retired.expired(), "the last reader releases the retired mirror without another heap event");
 
 	const D3D12_DESCRIPTOR_HEAP_DESC smallVisibleDesc{type, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 	Check(wrapped->CreateDescriptorHeap(&smallVisibleDesc, IID_PPV_ARGS(&visible)));
@@ -10931,7 +10936,33 @@ void TestDescriptorCopyStress(ID3D12Device *device, UINT resourcesPerScene)
 	DX12HuntApplyConfiguration(previousMode);
 }
 
-void TestDescriptors(ID3D12Device *device, bool benchmark)
+static void ProfileHardwareDescriptorCopies(ID3D12Device *device, D3D12_DESCRIPTOR_HEAP_TYPE type,
+	const D3D12_CPU_DESCRIPTOR_HANDLE (&dst)[8], const D3D12_CPU_DESCRIPTOR_HANDLE (&src)[8],
+	const D3D12_CPU_DESCRIPTOR_HANDLE (&reversed)[8])
+{
+	ComPtr<ID3D12Device> wrapped = device;
+	void *raw = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &raw), "wrap the profile device");
+	wrapped.Attach(static_cast<ID3D12Device *>(raw));
+	for (bool changing : {false, true}) {
+		for (int pass = 0; pass < 6; ++pass) {
+			for (int run = 0; run < 2; ++run) {
+				const bool native = (pass + run) % 2 == 0;
+				auto *target = native ? device : wrapped.Get();
+				constexpr int calls = 50000;
+				const auto start = std::chrono::steady_clock::now();
+				for (int i = 0; i < calls; ++i)
+					target->CopyDescriptors(8, dst, nullptr, 8,
+						changing && i % 2 == 0 ? reversed : src, nullptr, type);
+				const auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start);
+				printf("hardware descriptor %s %s ns/call %.1f\n", native ? "native" : "wrapper",
+					changing ? "changed" : "unchanged", ns.count() / calls);
+			}
+		}
+	}
+}
+
+void TestDescriptors(ID3D12Device *device, bool benchmark, bool hardwareProfile)
 {
 	constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 	D3D12_DESCRIPTOR_HEAP_DESC desc = {};
@@ -10961,18 +10992,22 @@ void TestDescriptors(ID3D12Device *device, bool benchmark)
 	}
 	D3D12_CPU_DESCRIPTOR_HANDLE reversed[8];
 	std::reverse_copy(src, src + 8, reversed);
-	for (bool changing : {false, true}) {
-		const int calls = benchmark ? 50000 : 2;
-		for (int pass = 0; pass < (benchmark ? 5 : 1); ++pass) {
-			const auto begin = std::chrono::steady_clock::now();
-			for (int i = 0; i < calls; ++i) {
-				const auto *sources = changing && !(i % 2) ? reversed : src;
-				DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
-					device, 8, dst, nullptr, 8, sources, nullptr, type);
-			}
-			if (benchmark) {
-				auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - begin);
-				printf("descriptor %s ns/call %.1f\n", changing ? "changed" : "unchanged", ns.count() / calls);
+	if (hardwareProfile) {
+		ProfileHardwareDescriptorCopies(device, type, dst, src, reversed);
+	} else {
+		for (bool changing : {false, true}) {
+			const int calls = benchmark ? 50000 : 2;
+			for (int pass = 0; pass < (benchmark ? 5 : 1); ++pass) {
+				const auto begin = std::chrono::steady_clock::now();
+				for (int i = 0; i < calls; ++i) {
+					const auto *sources = changing && !(i % 2) ? reversed : src;
+					DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
+						device, 8, dst, nullptr, 8, sources, nullptr, type);
+				}
+				if (benchmark) {
+					auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - begin);
+					printf("descriptor %s ns/call %.1f\n", changing ? "changed" : "unchanged", ns.count() / calls);
+				}
 			}
 		}
 	}
@@ -11205,6 +11240,27 @@ static void TestRecordingConditions()
 int main(int argc, char **argv)
 {
 	try {
+		if (argc == 2 && !strcmp(argv[1], "--json-fields")) {
+			char value[10];
+			Require(DX12JsonUtils::EscapeString(value, 4, "a") && !strcmp(value, "\"a\""), "exact-fit ASCII field");
+			const char text[] = "a\xf0\x9f\x90\x87";
+			Require(DX12JsonUtils::EscapeString(value, 8, text) && !strcmp(value, "\"a\xf0\x9f\x90\x87\""),
+				"the full UTF-8 scalar fits");
+			Require(!DX12JsonUtils::EscapeString(value, 7, text) && !strcmp(value, "\"a\""),
+				"a truncated field ends on a UTF-8 boundary");
+			Require(DX12JsonUtils::EscapeWString(value, 7, L"\U0001f407") && !strcmp(value, "\"\xf0\x9f\x90\x87\""),
+				"a UTF-16 surrogate pair fits exactly");
+			Require(DX12JsonUtils::EscapeString(value, 9, "\x01") && !strcmp(value, "\"\\u0001\""),
+				"a control escape fits exactly");
+			Require(!DX12JsonUtils::EscapeString(value, 2, "") && !value[0], "insufficient space for two quotes");
+			const std::wstring path(2200, L'x');
+			char fields[3000] = "{}";
+			Require(!DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "path", path.c_str()) &&
+				!strcmp(fields, "{}"), "an oversized source field leaves the record intact");
+			puts("PASS bounded diagnostic JSON fields");
+			return 0;
+		}
+
 		if (argc == 2 && !strcmp(argv[1], "--present-foreground-only")) {
 			using Window = migoto::tests::InputTestWindow;
 			Window window;
@@ -11306,7 +11362,8 @@ int main(int argc, char **argv)
 		const bool huntingBenchmark = argc == 2 && !strcmp(argv[1], "--descriptors-hunting");
 		const bool descriptorStress = argc == 3 && !strcmp(argv[1], "--descriptor-stress");
 		const bool barrierProfile = argc == 2 && !strcmp(argv[1], "--barrier-recording-profile");
-		const bool benchmark = descriptorStress || huntingBenchmark || barrierProfile || (argc == 2 && !strcmp(argv[1], "--descriptors"));
+		const bool hardwareDescriptors = argc == 2 && !strcmp(argv[1], "--descriptors-hardware");
+		const bool benchmark = hardwareDescriptors || descriptorStress || huntingBenchmark || barrierProfile || (argc == 2 && !strcmp(argv[1], "--descriptors"));
 		ComPtr<ID3D12Debug> debug;
 		if (!benchmark && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
 			debug->EnableDebugLayer();
@@ -11326,7 +11383,7 @@ int main(int argc, char **argv)
 					break;
 			}
 			printf("Texture copy adapter: %ls\n", desc.Description);
-		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || barrierProfile) {
+		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareDescriptors || barrierProfile) {
 			ComPtr<IDXGIFactory6> adapterFactory;
 			Check(factory.As(&adapterFactory));
 			Check(adapterFactory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)));
@@ -11565,7 +11622,7 @@ int main(int argc, char **argv)
 		}
 		if (huntingBenchmark)
 			DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED);
-		TestDescriptors(device.Get(), benchmark);
+		TestDescriptors(device.Get(), benchmark, hardwareDescriptors);
 		if (benchmark || (argc == 2 && !strcmp(argv[1], "--hunting-descriptors")))
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		TestConfiguredInputScopes();
