@@ -920,7 +920,12 @@ static std::shared_ptr<const PreparedResourceReference> PrepareNamedReference(
 
 static bool ParseVertexBufferTarget(const std::wstring &text, uint32_t *slot)
 {
-	return MigotoIniCommandListUtils::ParseVertexBufferTarget(text, slot);
+	uint32_t parsed = 0;
+	if (!slot || !MigotoIniCommandListUtils::ParseVertexBufferTarget(text, &parsed) ||
+	    parsed >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+		return false;
+	*slot = parsed;
+	return true;
 }
 
 static bool ParseTargetSlot(const std::wstring &text, size_t start, uint32_t *slot)
@@ -2193,7 +2198,6 @@ static bool ParseInt(const std::wstring &text, int *value);
 static bool ParseUInt(const std::wstring &text, uint32_t *value);
 static bool ParseNumericMatch(const std::wstring &text, NumericMatch *match);
 static bool ParseUInt64(const std::wstring &text, uint64_t *value);
-static bool ParseVertexBufferKey(const std::wstring &key, uint32_t *slot);
 static std::wstring ResolveResourceReference(
 	const std::wstring &value, const std::wstring &iniNamespace);
 
@@ -2322,22 +2326,6 @@ inline bool MigotoTextureOverrideParserText::ParseUInt64(const std::wstring &tex
 	return true;
 }
 
-inline bool MigotoTextureOverrideParserText::ParseVertexBufferKey(const std::wstring &key, uint32_t *slot)
-{
-	if (!slot || key.size() < 3 || key[0] != L'v' || key[1] != L'b')
-		return false;
-
-	uint32_t parsed = 0;
-	for (size_t i = 2; i < key.size(); ++i) {
-		if (key[i] < L'0' || key[i] > L'9')
-			return false;
-		parsed = parsed * 10 + static_cast<uint32_t>(key[i] - L'0');
-	}
-
-	*slot = parsed;
-	return true;
-}
-
 inline std::wstring MigotoTextureOverrideParserText::ResolveResourceReference(
 	const std::wstring &value, const std::wstring &iniNamespace)
 {
@@ -2449,7 +2437,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 
 			uint32_t vbSlot = 0;
-			if (MigotoTextureOverrideParserText::ParseVertexBufferKey(key, &vbSlot)) {
+			if (MigotoCommandListParserText::ParseVertexBufferTarget(key, &vbSlot)) {
 				if (MigotoIniCommandListUtils::EqualsI(IniDocumentText::Trim(entry.value), L"null")) {
 					config.explicitNullBindings = true;
 					continue;
@@ -2461,6 +2449,14 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				appendBindingAction(entry, key);
 				continue;
 			}
+			if (key.size() > 2 && key.starts_with(L"vb") &&
+			    std::all_of(key.begin() + 2, key.end(), [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; })) {
+				if (warnings)
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" vertex-buffer slot out of range: " + entry.key);
+				continue;
+			}
+
 
 			if (key == L"match_bind_flags") {
 				hasDimension = true;
