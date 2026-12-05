@@ -1839,10 +1839,10 @@ inline DX12ProfilingWindow DX12DiagProf::BuildWindowReport(
 	w.queueNotifyUs = MergedTotalUs(merged, mergedCount, "Queue.mod_notify_submitted");
 	w.queueUnwrapUs = MergedTotalUs(merged, mergedCount, "Queue.unwrap_command_lists");
 	w.queueRebuildWorkFlagsUs = MergedTotalUs(merged, mergedCount, "Queue.rebuild_work_flags");
-	w.queueFenceCalls = MergedCalls(merged, mergedCount, "Queue.Signal") +
-		MergedCalls(merged, mergedCount, "Queue.Wait");
-	w.queueSignalUs = MergedTotalUs(merged, mergedCount, "Queue.Signal");
-	w.queueWaitUs = MergedTotalUs(merged, mergedCount, "Queue.Wait");
+	w.queueFenceCalls = MergedCalls(merged, mergedCount, "Api.QueueSignal") +
+		MergedCalls(merged, mergedCount, "Api.QueueWait");
+	w.queueSignalUs = MergedTotalUs(merged, mergedCount, "Api.QueueSignal");
+	w.queueWaitUs = MergedTotalUs(merged, mergedCount, "Api.QueueWait");
 
 	w.fenceCalls = MergedCalls(merged, mergedCount, "Fence.op");
 	w.fenceTotalUs = MergedTotalUs(merged, mergedCount, "Fence.op");

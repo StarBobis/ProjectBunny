@@ -435,8 +435,8 @@ inline constexpr DX12ProfilingFieldDef kDX12ProfilingFields[] = {
 	{ "Wait.event", "Wait.event", DX12ProfilingField::WaitEvent, false },
 	{ "Fence.op", "Fence.op", DX12ProfilingField::FenceOp, false },
 	{ "Queue.wrapper_total", "ExecuteCmdLists", DX12ProfilingField::QueueWrapperTotal, false },
-	{ "Queue.Wait", "Queue.Wait", DX12ProfilingField::QueueWait, false },
-	{ "Queue.Signal", "Queue.Signal", DX12ProfilingField::QueueSignal, false },
+	{ "Api.QueueWait", "Api.QueueWait", DX12ProfilingField::QueueWait, false },
+	{ "Api.QueueSignal", "Api.QueueSignal", DX12ProfilingField::QueueSignal, false },
 
 	{ "Rm.PreSkinStoreNoSnapshot", "StoreNoSnapshot", DX12ProfilingField::PreSkinStoreNoSnapshot, true },
 	{ "Rm.PreSkinStoreNotStable", "StoreNotStable", DX12ProfilingField::PreSkinStoreNotStable, true },
@@ -1499,8 +1499,8 @@ inline void DX12ProfilingText::BuildFrameColumn(
 				static_cast<double>(queue.maxUs) / 1000.0);
 			column.Line("%-19.19s %s", "ExecuteCmdLists", text);
 		}
-		waitLine("Queue.Wait", DX12ProfilingField::QueueWait, "ours");
-		waitLine("Queue.Signal", DX12ProfilingField::QueueSignal, "ours");
+		waitLine("Api.QueueWait", DX12ProfilingField::QueueWait, "ours");
+		waitLine("Api.QueueSignal", DX12ProfilingField::QueueSignal, "ours");
 
 		const DX12ProfilingFieldValue &hud = fields.Get(DX12ProfilingField::PresentOverlayText);
 		const DX12ProfilingFieldValue &flush = fields.Get(DX12ProfilingField::PresentProfilingFlush);
