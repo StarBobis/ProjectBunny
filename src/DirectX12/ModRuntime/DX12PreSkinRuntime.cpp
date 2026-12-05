@@ -2447,8 +2447,12 @@ bool DX12ModAdjustUavDesc(
 	info.vertexStride = match.overrideByteStride;
 	info.uavStride = match.uavByteStride;
 	info.outputByteWidth = match.overrideByteWidth;
-	resource->SetPrivateData(
+	const HRESULT hr = resource->SetPrivateData(
 		DX12ExpandedPreSkinBufferPrivateDataGuid, sizeof(info), &info);
+	if (FAILED(hr)) {
+		DX12_PROF_COUNT("Rm.PreSkinExpandedTagFail");
+		return false;
+	}
 
 	desc->Buffer.NumElements = static_cast<UINT>(match.overrideNumElements);
 	return true;
