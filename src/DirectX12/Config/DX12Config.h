@@ -21,6 +21,7 @@
 #include "IniGraphicsConstants.h"
 #include "DxgiFormatNames.h"
 #include <cerrno>
+#include <climits>
 
 #include <algorithm>
 #include <bit>
@@ -513,8 +514,10 @@ inline bool IniDocument::GetInt(const wchar_t *section, const wchar_t *key, int 
 	if (!GetString(section, key, &text))
 		return false;
 	wchar_t *end = nullptr;
-	long parsed = std::wcstol(text.c_str(), &end, 0);
-	if (!end || *IniDocumentText::Trim(end).c_str())
+	errno = 0;
+	const long parsed = std::wcstol(text.c_str(), &end, 0);
+	if (errno == ERANGE || end == text.c_str() || *IniDocumentText::Trim(end).c_str() ||
+	    parsed < INT_MIN || parsed > INT_MAX)
 		return false;
 	if (value)
 		*value = static_cast<int>(parsed);
