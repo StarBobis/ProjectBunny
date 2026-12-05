@@ -68,7 +68,19 @@ public:
 			return false;
 		wcsftime(subdir, ARRAYSIZE(subdir), L"FrameAnalysis-%Y-%m-%d-%H%M%S", &localTime);
 		PathAppendW(modulePath, subdir);
+		return BeginAtDirectory(modulePath);
+	}
 
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	static bool BeginAtDirectoryForAudit(const wchar_t *directory)
+	{
+		return BeginAtDirectory(directory);
+	}
+#endif
+
+private:
+	static bool BeginAtDirectory(const wchar_t *modulePath)
+	{
 		if (!CreateDirectoryW(modulePath, nullptr)) {
 			DWORD error = GetLastError();
 			DX12_LOG_TEXT(
@@ -96,6 +108,7 @@ public:
 		return true;
 	}
 
+public:
 	static void End(UINT64 session = 0)
 	{
 		AcquireSRWLockExclusive(&lock);

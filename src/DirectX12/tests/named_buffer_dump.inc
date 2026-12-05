@@ -119,26 +119,28 @@ static void TestGpuCommandDumpLifetime(ID3D12Device *device, ID3D12Device *wrapp
 		"a late submission from the previous capture and a pre-F10 result cannot publish into the next capture");
 	std::filesystem::remove_all(dir);
 
-	// F8 directories use one-second timestamps. Deliberately reuse a directory
-	// across a cancellation while an old Present still owns its completion token.
-	begin();
-	UINT64 cancelled = 0, oldLedger = 0;
-	bool sameDirectory = false;
-	for (unsigned attempt = 0; attempt < 3 && !sameDirectory; ++attempt) {
-		const std::filesystem::path previous(dir);
-		DX12CaptureLedger::BeginCapture(10);
-		oldLedger = DX12CaptureLedger::CurrentCaptureSessionId();
-		cancelled = DX12FrameAnalysisState::CapturingSession();
-		Require(DX12FrameAnalysis::EndCapture(cancelled) == cancelled, "arm the old Present completion");
-		Require(cancelled == captureId, "Present retains the identity of its draining capture");
-		DX12FrameAnalysis::End();
-		DX12CaptureLedger::EndCapture(oldLedger, cancelled);
-		DX12CaptureLedger::Clear(oldLedger);
-		std::filesystem::remove_all(previous);
-		begin();
-		sameDirectory = previous == dir;
-	}
-	Require(sameDirectory && cancelled != captureId, "reopen the same F8 directory in a new session");
+	// Keep the pathname fixed while opening two independent capture sessions.
+	const auto fixture = CreateAuditFixtureDirectory(L"reused-analysis-", "create a fixed analysis fixture root");
+	const auto capturePath = fixture / L"capture";
+	const auto beginAtFixture = [&] {
+		Require(DX12FrameAnalysisState::BeginAtDirectoryForAudit(capturePath.c_str()),
+			"begin frame analysis in the known fixture directory");
+		DX12FrameAnalysis::RequestCapture();
+		Require(DX12FrameAnalysisState::GetPath(dir, MAX_PATH, &captureId), "read the selected capture path");
+		DX12FrameAnalysis::BeginCapture();
+	};
+	beginAtFixture();
+	DX12CaptureLedger::BeginCapture(10);
+	const UINT64 oldLedger = DX12CaptureLedger::CurrentCaptureSessionId();
+	const UINT64 cancelled = DX12FrameAnalysisState::CapturingSession();
+	Require(DX12FrameAnalysis::EndCapture(cancelled) == cancelled, "arm the old Present completion");
+	Require(cancelled == captureId, "Present retains the identity of its draining capture");
+	DX12FrameAnalysis::End();
+	DX12CaptureLedger::EndCapture(oldLedger, cancelled);
+	DX12CaptureLedger::Clear(oldLedger);
+	std::filesystem::remove_all(capturePath);
+	beginAtFixture();
+	Require(capturePath == dir && cancelled != captureId, "reopen the same directory in a new capture session");
 	DX12CaptureLedger::BeginCapture(11);
 	const UINT64 newLedger = DX12CaptureLedger::CurrentCaptureSessionId();
 	Require(newLedger != oldLedger && DX12CaptureLedger::WaitForSubmittedFrameWork(oldLedger, cancelled) &&
@@ -166,7 +168,7 @@ static void TestGpuCommandDumpLifetime(ID3D12Device *device, ID3D12Device *wrapp
 		"a fence that retires after the F8 deadline cannot publish its bytes late");
 	DX12CaptureLedger::EndCapture(newLedger, captureId);
 	DX12CaptureLedger::Clear(newLedger);
-	std::filesystem::remove_all(dir);
+	std::filesystem::remove_all(fixture);
 }
 
 void TestNamedBufferDump(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &ini,

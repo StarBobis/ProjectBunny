@@ -7807,6 +7807,36 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	std::filesystem::remove(path);
 }
 
+template<class Fixture>
+void WithComputeTestFixture(ID3D12Device *device, Fixture fixture)
+{
+	const auto directory = CreateAuditFixtureDirectory(L"compute-fixture-", "create isolated compute fixture");
+	const auto cleanup = std::unique_ptr<const std::filesystem::path, void (*)(const std::filesystem::path *)>(
+		&directory, [](const std::filesystem::path *path) {
+			std::error_code error;
+			std::filesystem::remove_all(*path, error);
+		});
+	const auto path = directory / L"fixture.ini";
+	ComPtr<ID3D12Device> wrapped = device;
+	void *object = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &object), "wrap the compute fixture device");
+	wrapped.Attach(static_cast<ID3D12Device*>(object));
+	constexpr char code[] = "[numthreads(1,1,1)] void main() {}";
+	ComPtr<ID3DBlob> compiled, serialized;
+	Check(D3DCompile(code, sizeof(code) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &compiled, nullptr));
+	const D3D12_ROOT_SIGNATURE_DESC empty{};
+	Check(D3D12SerializeRootSignature(&empty, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(wrapped->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&root)));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+	pipelineDesc.pRootSignature = DX12WrapperRuntimeUtils::UnwrapRootSignature(root.Get());
+	pipelineDesc.CS = {compiled->GetBufferPointer(), compiled->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(wrapped->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&pipeline)));
+	fixture(device, wrapped.Get(), path, pipelineDesc.pRootSignature, pipeline.Get(),
+		DX12ModHashShaderBytecode(pipelineDesc.CS.pShaderBytecode, pipelineDesc.CS.BytecodeLength));
+}
+
 void TestCustomComputeCommands(ID3D12Device *device)
 {
 	const auto compile = [](std::string_view source, const char *profile = "cs_5_0") {
@@ -11288,6 +11318,10 @@ int main(int argc, char **argv)
 		if (argc == 2 && !strcmp(argv[1], "--named-compute-buffer-views")) {
 			TestNamedComputeBufferViews(device.Get());
 			puts("PASS DX12 named compute buffer views");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--capture-directory-reuse")) {
+			WithComputeTestFixture(device.Get(), TestGpuCommandDumpLifetime);
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--custom-compute-commands")) {
