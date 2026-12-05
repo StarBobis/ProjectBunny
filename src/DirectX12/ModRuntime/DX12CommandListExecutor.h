@@ -1407,13 +1407,6 @@ public:
 		AppendResourceViews(plan.indexResource, plan.vertexResources);
 		if (plan.handlingSkip)
 			SetSkip();
-		for (const DX12ModIaReplacement::DrawCall &draw : plan.draws) {
-			AppendOrderedDraw(draw);
-		}
-		for (const DX12ModIaReplacement::DispatchCall &dispatch : plan.dispatches) {
-			mReplacement->dispatches.push_back(dispatch);
-			MarkChanged();
-		}
 	}
 
 	const std::vector<DX12CurrentShaderResourceBinding> *GetGraphicsSrvBindings()
