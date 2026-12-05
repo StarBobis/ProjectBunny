@@ -74,7 +74,8 @@ public:
 		if (pos + 1 < dstSize)
 			dst[pos++] = '"';
 		if (src) {
-			for (; *src && pos + 6 < dstSize; ++src) {
+			// Leave room for the escape, closing quote and terminator.
+			for (; *src && dstSize - pos >= 8; ++src) {
 				switch (*src) {
 				case '"': dst[pos++] = '\\'; dst[pos++] = '"'; break;
 				case '\\': dst[pos++] = '\\'; dst[pos++] = '\\'; break;
@@ -109,7 +110,8 @@ public:
 		if (pos + 1 < dstSize)
 			dst[pos++] = '"';
 		if (src) {
-			for (; *src && pos + 6 < dstSize; ++src) {
+			// Leave room for the escape, closing quote and terminator.
+			for (; *src && dstSize - pos >= 8; ++src) {
 				wchar_t c = *src;
 				if (c < 0x20) {
 					sprintf_s(dst + pos, dstSize - pos, "\\u%04x",
