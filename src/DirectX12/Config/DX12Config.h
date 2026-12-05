@@ -2410,7 +2410,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			if (key == L"handling") {
 				std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				if (value == L"skip") {
-					config.handlingSkip = true;
+					config.handlingSkip |= branchDepth == 0;
 					CommandListAction action;
 					if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action, &entry)) {
 						MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);

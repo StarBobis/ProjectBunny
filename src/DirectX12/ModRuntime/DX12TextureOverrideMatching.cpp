@@ -177,12 +177,9 @@ bool TextureOverrideMatchesIaBinding(
 		return TextureOverrideHasDrawKind(config, Bunny::CommandListActionKind::Draw);
 	}
 
-	// "hash + handling = skip" is the classic 3DMigoto skip section (e.g.
-	// [TextureOverride_IB_xxxxxxxx]): it binds no replacement buffer and
-	// issues no draw, so the resource/draw-kind requirements below would
-	// never let it match — yet skipping the original draw is precisely its
-	// job. A skip section matches whichever IA resource its hash names.
-	if (config.handlingSkip)
+	// Skip-only sections can match either IA resource without a replacement.
+	// A conditional skip still needs to reach the draw-time command VM.
+	if (config.handlingSkip || TextureOverrideHasDrawKind(config, Bunny::CommandListActionKind::HandlingSkip))
 		return true;
 
 	if (indexBuffer)
