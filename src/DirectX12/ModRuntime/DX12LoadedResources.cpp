@@ -29,12 +29,17 @@ void DX12UploadChannelWaitOnQueue(ID3D12CommandQueue *queue)
 	// already ordered by the queue itself.
 	if (DX12DdsTextureLoadUtils::t_uploadSubmitInLock)
 		return;
+	Microsoft::WRL::ComPtr<ID3D12Device> queueDevice;
+	if (FAILED(queue->GetDevice(IID_PPV_ARGS(&queueDevice))) || !queueDevice)
+		return;
+	IUnknown *deviceIdentity = DX12Wrapper::Unwrap(queueDevice.Get());
 	AcquireSRWLockExclusive(&DX12DdsTextureLoadUtils::s_uploadLock);
 	const UINT64 pendingValue = DX12DdsTextureLoadUtils::s_uploadPendingFenceValue;
 	const bool hasPending = DX12DdsTextureLoadUtils::s_uploadHasPending.load(
 		std::memory_order_relaxed);
 	if (hasPending && pendingValue &&
-	    DX12DdsTextureLoadUtils::s_uploadFence) {
+	    DX12DdsTextureLoadUtils::s_uploadFence &&
+	    DX12DdsTextureLoadUtils::s_uploadDevice == deviceIdentity) {
 		if (DX12DdsTextureLoadUtils::s_uploadFence->GetCompletedValue() >=
 		    pendingValue) {
 			// Upload landed; stop paying the Wait on later submits.
