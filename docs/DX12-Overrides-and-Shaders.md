@@ -362,7 +362,7 @@ DX12 侧与本文相关的拦截点（`src/DirectX12/Hooks/DX12HookRegistry.h:14
 | `ID3D12GraphicsCommandList::SetPipelineState` | 命令列表包装器 | 替换 PSO 代入（`src/DirectX12/Core/CommandFlow/DX12CommandListStateCapture.cpp:153`）。 |
 | `DrawInstanced` / `DrawIndexedInstanced` | 命令列表包装器 | 绘制覆盖解释器入口（`src/DirectX12/Hooks/DX12DrawHookFlow.h:88`）。 |
 | `Dispatch` | 命令列表包装器 | 计算覆盖解释器入口（`src/DirectX12/Hooks/DX12DispatchHookFlow.h`）。 |
-| `ExecuteIndirect` | 命令列表包装器 | 记录间接绘制（`src/DirectX12/ShaderTools/DX12ShaderHunt.cpp:512`）。 |
+| `ExecuteIndirect` | 命令列表包装器 | 记录间接命令。着色器狩猎从当前 PSO 收集 VS、PS 和 CS。 |
 
 ### 5.2 PSO 记录内容
 

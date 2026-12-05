@@ -7,43 +7,36 @@
 class DX12JsonUtils
 {
 public:
-	static void AppendText(char *dst, size_t dstSize, const char *text)
-	{
-		if (!dst || dstSize == 0 || !text)
-			return;
-		const size_t len = strlen(dst);
-		if (len >= dstSize - 1)
-			return;
-		sprintf_s(dst + len, dstSize - len, "%s", text);
-	}
-
-	static void AppendStringField(char *dst, size_t dstSize, const char *name, const char *value)
+	static bool AppendStringField(char *dst, size_t dstSize, const char *name, const char *value)
 	{
 		char escaped[2048];
 		EscapeString(escaped, sizeof(escaped), value ? value : "");
-		AppendText(dst, dstSize, ",\"");
-		AppendText(dst, dstSize, name);
-		AppendText(dst, dstSize, "\":");
-		AppendText(dst, dstSize, escaped);
+		return AppendRawField(dst, dstSize, name, escaped);
 	}
 
-	static void AppendWStringField(
+	static bool AppendWStringField(
 		char *dst, size_t dstSize, const char *name, const wchar_t *value)
 	{
 		char escaped[2048];
 		EscapeWString(escaped, sizeof(escaped), value ? value : L"");
-		AppendText(dst, dstSize, ",\"");
-		AppendText(dst, dstSize, name);
-		AppendText(dst, dstSize, "\":");
-		AppendText(dst, dstSize, escaped);
+		return AppendRawField(dst, dstSize, name, escaped);
 	}
 
-	static void AppendRawField(char *dst, size_t dstSize, const char *name, const char *value)
+	static bool AppendRawField(char *dst, size_t dstSize, const char *name, const char *value)
 	{
-		AppendText(dst, dstSize, ",\"");
-		AppendText(dst, dstSize, name);
-		AppendText(dst, dstSize, "\":");
-		AppendText(dst, dstSize, value ? value : "0");
+		if (!dst || !dstSize || !name)
+			return false;
+		const size_t len = strnlen_s(dst, dstSize);
+		if (len == dstSize)
+			return false;
+		value = value ? value : "0";
+		constexpr size_t punctuation = sizeof(",\"\":") - 1;
+		const size_t available = dstSize - len - 1;
+		const size_t nameSize = strlen(name);
+		if (available < punctuation || nameSize > available - punctuation ||
+		    strlen(value) > available - punctuation - nameSize)
+			return false;
+		return sprintf_s(dst + len, dstSize - len, ",\"%s\":%s", name, value) >= 0;
 	}
 
 	static bool IsIntegerText(const char *value)
@@ -81,7 +74,8 @@ public:
 		if (pos + 1 < dstSize)
 			dst[pos++] = '"';
 		if (src) {
-			for (; *src && pos + 6 < dstSize; ++src) {
+			// Leave room for the escape, closing quote and terminator.
+			for (; *src && dstSize - pos >= 8; ++src) {
 				switch (*src) {
 				case '"': dst[pos++] = '\\'; dst[pos++] = '"'; break;
 				case '\\': dst[pos++] = '\\'; dst[pos++] = '\\'; break;
@@ -116,7 +110,8 @@ public:
 		if (pos + 1 < dstSize)
 			dst[pos++] = '"';
 		if (src) {
-			for (; *src && pos + 6 < dstSize; ++src) {
+			// Leave room for the escape, closing quote and terminator.
+			for (; *src && dstSize - pos >= 8; ++src) {
 				wchar_t c = *src;
 				if (c < 0x20) {
 					sprintf_s(dst + pos, dstSize - pos, "\\u%04x",
@@ -130,7 +125,21 @@ public:
 					dst[pos++] = '\\';
 				} else if (c < 0x80) {
 					dst[pos++] = static_cast<char>(c);
-				} else if (c < 0x800 && pos + 2 < dstSize) {
+				} else if (c >= 0xD800 && c <= 0xDFFF) {
+				const wchar_t next = src[1];
+				if (c <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) {
+					const uint32_t codepoint = 0x10000 + ((c - 0xD800) << 10) + (next - 0xDC00);
+					dst[pos++] = static_cast<char>(0xF0 | (codepoint >> 18));
+					dst[pos++] = static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F));
+					dst[pos++] = static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
+					dst[pos++] = static_cast<char>(0x80 | (codepoint & 0x3F));
+					++src;
+				} else {
+					dst[pos++] = static_cast<char>(0xEF);
+					dst[pos++] = static_cast<char>(0xBF);
+					dst[pos++] = static_cast<char>(0xBD);
+				}
+			} else if (c < 0x800 && pos + 2 < dstSize) {
 					dst[pos++] = static_cast<char>(0xC0 | (c >> 6));
 					dst[pos++] = static_cast<char>(0x80 | (c & 0x3F));
 				} else if (pos + 3 < dstSize) {

@@ -83,6 +83,21 @@ public:
 		return renderedFrameCount.load(std::memory_order_acquire);
 	}
 
+	// The rendered recording clock, its counters and the last submission already
+	// presented are process-wide, and IncrementPresentCount compares against that last
+	// submission. Turning the clock on for one run therefore has to hand back all four,
+	// not just the flag, or the next run starts from a clock it never asked for.
+	struct RenderedRecordingSnapshot
+	{
+		bool clock;
+		UINT64 submission;
+		LONG frameCount;
+		uint64_t lastPresented;
+	};
+
+	static RenderedRecordingSnapshot SnapshotRenderedRecording();
+	static void RestoreRenderedRecording(const RenderedRecordingSnapshot &snapshot);
+
 	static DX12RuntimeMode GetRuntimeMode()
 	{
 		const LONG mode = runtimeMode.load(std::memory_order_relaxed);

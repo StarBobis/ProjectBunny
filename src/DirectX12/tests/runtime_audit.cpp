@@ -67,6 +67,14 @@ void Require(bool condition, const char *message)
 	}
 }
 
+std::vector<std::string> gSkippedAuditCases;
+
+void RecordSkip(const char *name, const char *reason)
+{
+	gSkippedAuditCases.push_back(std::string(name) + " (" + reason + ")");
+	fprintf(stderr, "SKIP DX12 audit: %s\n", gSkippedAuditCases.back().c_str());
+}
+
 std::filesystem::path CreateAuditFixtureDirectory(const wchar_t *prefix, const char *message)
 {
 	const auto directory = std::filesystem::current_path() /
@@ -2056,7 +2064,7 @@ void TestTexture(ID3D12Device *device, bool partial, bool enhanced = false,
 		D3D12_FEATURE_DATA_D3D12_OPTIONS12 options = {};
 		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options, sizeof(options))) ||
 			!options.EnhancedBarriersSupported) {
-			puts("Enhanced-barrier execution unavailable on this WARP adapter");
+			RecordSkip("enhanced-barrier texture readback", "adapter does not support enhanced barriers");
 			return;
 		}
 		ComPtr<ID3D12Device10> device10;
@@ -2659,13 +2667,28 @@ void TestForegroundFrameInput(IDXGISwapChain1 *chain)
 	Check(chain->Present(0, 0));
 	Require(gKeyFrame.saves.size() == 1, "wrapped Present dispatches with foreground check disabled");
 	load("check_foreground_window=true\nadditional_foreground_window=Bunny Unused Audit Window\n", "");
-	DWORD foregroundOwner = 0;
-	GetWindowThreadProcessId(GetForegroundWindow(), &foregroundOwner);
-	Require(foregroundOwner != GetCurrentProcessId(), "hidden WARP test runs outside the foreground process");
+	// The filter's two answers are injected here, so this part of the case does not
+	// depend on the desktop. The wrapped Present1 below is the production path and
+	// still polls the real foreground window, so it is guarded on that premise and
+	// recorded as skipped when the desktop does not provide it.
+	Require(poll(Window::Own()).has_value(),
+		"own foreground process passes the native foreground filter");
+	Require(!poll(Window::Foreign()).has_value(),
+		"foreign foreground process with a mismatched title is filtered");
 	Source::reads = {};
 	DXGI_PRESENT_PARAMETERS args{};
-	Check(chain->Present1(0, 0, &args));
-	Require(!Source::reads[1] && gKeyFrame.saves.empty(), "wrapped Present1 respects the native foreground filter");
+	// The assertion below only holds while the production filter blocks input, which
+	// for this policy means the desktop foreground window is not ours. Ask the filter
+	// itself: a true answer means the desktop would let this process read keys, and
+	// then the wrapped Present1 below would legitimately accept them.
+	const bool desktopHonoursFilter =
+		migoto::ForegroundAllowsInput(true, L"Bunny Unused Audit Window", migoto::InputWindowSource{});
+	if (!desktopHonoursFilter) {
+		Check(chain->Present1(0, 0, &args));
+		Require(!Source::reads[1] && gKeyFrame.saves.empty(), "wrapped Present1 respects the native foreground filter");
+	} else {
+		RecordSkip("TestForegroundFrameInput(present1)", "ProcessOwnsForeground");
+	}
 	port.state.Gamepad.wButtons = 0;
 	std::ofstream(root) << "[Input]\ninput=off\ninput_disable_mode=all\ntoggle_input=XB2_START\n"
 		"[Constants]\nglobal $held=2\n[KeyHeld]\nkey=XB2_A\ntype=hold\n$held=8\n";
@@ -3031,6 +3054,30 @@ std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
 	UINT64 bytes = 0;
 	device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+	// The footprint follows the real surface, so the sample points must too: a
+	// fixed row leaves the buffer as soon as a fixture is shorter than 33 rows,
+	// and a column past the width would read the row padding instead of a pixel.
+	const UINT rowIndex = desc.Height / 2;
+	const UINT pitchPixels = static_cast<UINT>(footprint.Footprint.RowPitch / sizeof(UINT));
+	const UINT rowPixels = (std::min)(pitchPixels, static_cast<UINT>(desc.Width));
+	const UINT rightColumn = rowPixels ? (std::min)(55u, rowPixels - 1) : 0u;
+	Require(desc.Height >= 2 && rowPixels >= 33,
+		"fixture size does not support the sample points (height/width)");
+	// The sample point is derived from the surface, so say where it landed once per
+	// distinct geometry: a run that silently keeps the old row shows up as a
+	// missing line, and a resized fixture shows up as a second one.
+	static UINT reportedWidth = 0;
+	static UINT reportedHeight = 0;
+	static UINT reportedPitch = 0;
+	if (reportedWidth != desc.Width || reportedHeight != desc.Height || reportedPitch != footprint.Footprint.RowPitch) {
+		reportedWidth = static_cast<UINT>(desc.Width);
+		reportedHeight = desc.Height;
+		reportedPitch = footprint.Footprint.RowPitch;
+		std::printf("ReadPresentPixels samples row %u col 8,%u of %llux%u (RowPitch %u)\n",
+			rowIndex, rightColumn, static_cast<unsigned long long>(desc.Width), desc.Height,
+			footprint.Footprint.RowPitch);
+		fflush(stdout);
+	}
 	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, bytes);
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	D3D12_RESOURCE_BARRIER barrier{};
@@ -3047,8 +3094,8 @@ std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *
 	Drain(device, queue);
 	void *data = nullptr;
 	Check(readback->Map(0, nullptr, &data));
-	const auto row = reinterpret_cast<const UINT *>(static_cast<const BYTE *>(data) + footprint.Offset + 32 * footprint.Footprint.RowPitch);
-	std::array<UINT, 2> pixels{row[8], row[55]};
+	const auto row = reinterpret_cast<const UINT *>(static_cast<const BYTE *>(data) + footprint.Offset + UINT64(rowIndex) * footprint.Footprint.RowPitch);
+	std::array<UINT, 2> pixels{row[8], row[rightColumn]};
 	D3D12_RANGE written{};
 	readback->Unmap(0, &written);
 	return pixels;
@@ -3056,6 +3103,36 @@ std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *
 
 // Supply a known IA layout to observe the bytes and slot clears produced by the
 // same binding routine used at Present. Standalone procedural shaders need no layout.
+void TestPresentPixelGeometry(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain)
+{
+	Drain(device, queue);
+	Check(chain->ResizeBuffers(2, 48, 12, DXGI_FORMAT_R8G8B8A8_UNORM, 0));
+	ComPtr<ID3D12Resource> wrapped;
+	ComPtr<ID3D12Resource> buffer;
+	Check(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&wrapped)));
+	Check(DX12Wrapper::Unwrap(wrapped.Get())->QueryInterface(IID_PPV_ARGS(&buffer)));
+	D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+	ComPtr<ID3D12DescriptorHeap> heap;
+	Check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)));
+	const auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateRenderTargetView(buffer.Get(), nullptr, rtv);
+	List paint(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Transition = {buffer.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET};
+	paint.list->ResourceBarrier(1, &barrier);
+	const D3D12_RECT left{0, 0, 24, 12}, right{24, 0, 48, 12};
+	const float red[]{1, 0, 0, 1}, blue[]{0, 0, 1, 1};
+	paint.list->ClearRenderTargetView(rtv, red, 1, &left);
+	paint.list->ClearRenderTargetView(rtv, blue, 1, &right);
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	paint.list->ResourceBarrier(1, &barrier);
+	Check(paint.list->Close());
+	paint.Submit(queue);
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xff0000ff, 0xffff0000},
+		"both samples are inside the short, narrow swap chain");
+}
+
 void TestVertexSlotData(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain)
 {
 	constexpr char vsText[] = "struct V{float4 p:SV_Position;float4 c:COLOR;};"
@@ -4000,8 +4077,31 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 
 #include "game_graphics_shaders.inc"
 
+class RenderedRecordingRestore
+{
+public:
+	RenderedRecordingRestore() = default;
+	RenderedRecordingRestore(const RenderedRecordingRestore &) = delete;
+	RenderedRecordingRestore &operator=(const RenderedRecordingRestore &) = delete;
+	~RenderedRecordingRestore() { Restore(); }
+
+	void Restore()
+	{
+		if (!restored) {
+			DX12RuntimeState::RestoreRenderedRecording(saved);
+			restored = true;
+		}
+	}
+
+private:
+	DX12RuntimeState::RenderedRecordingSnapshot saved = DX12RuntimeState::SnapshotRenderedRecording();
+	bool restored = false;
+};
+
 static void TestRenderedRecordingClock(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain)
 {
+	const bool previousClock = DX12RuntimeState::UsesRenderedRecordingClock();
+	RenderedRecordingRestore restore;
 	ComPtr<ID3D12Device> wrapped = device;
 	void *result = wrapped.Detach();
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &result), "wrap render clock device");
@@ -4046,9 +4146,11 @@ static void TestRenderedRecordingClock(ID3D12Device *device, ID3D12CommandQueue 
 	Check(parent.list->Reset(parent.allocator.Get(), nullptr));
 	submitAndPresent();
 	Require(DX12RuntimeState::GetRenderedFrameCount() == before + 2, "Reset removes graphics work from the prior recording");
+	restore.Restore();
+	Require(DX12RuntimeState::UsesRenderedRecordingClock() == previousClock, "rendered recording clock restored");
 }
 
-enum class SwapChainAudit { Full, PresentPresets, GameShaders };
+enum class SwapChainAudit { Full, PresentPresets, GameShaders, ReadbackGeometry };
 
 void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device, SwapChainAudit audit = SwapChainAudit::Full)
 {
@@ -4081,6 +4183,8 @@ void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device, SwapChainAudit 
 		try {
 			if (audit == SwapChainAudit::GameShaders)
 				TestGameGraphicsShaders(device, first.Get(), wrapped.Get(), current.Get());
+			else if (audit == SwapChainAudit::ReadbackGeometry)
+				TestPresentPixelGeometry(device, first.Get(), current.Get());
 			else
 				TestDeferredGraphicsPresetSignals(device, first.Get(), current.Get());
 		} catch (...) {
@@ -4598,6 +4702,8 @@ void ExpectPipelineRejection(ID3D12Device *device, D3D12_MESSAGE_ID id, Apply ap
 {
 	ComPtr<ID3D12InfoQueue> queue;
 	if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue)))) {
+		const auto message = "debug layer unavailable for message " + std::to_string(static_cast<unsigned>(id));
+		RecordSkip("ExpectPipelineRejection", message.c_str());
 		apply();
 		return;
 	}
@@ -7807,6 +7913,36 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	std::filesystem::remove(path);
 }
 
+template<class Fixture>
+void WithComputeTestFixture(ID3D12Device *device, Fixture fixture)
+{
+	const auto directory = CreateAuditFixtureDirectory(L"compute-fixture-", "create isolated compute fixture");
+	const auto cleanup = std::unique_ptr<const std::filesystem::path, void (*)(const std::filesystem::path *)>(
+		&directory, [](const std::filesystem::path *path) {
+			std::error_code error;
+			std::filesystem::remove_all(*path, error);
+		});
+	const auto path = directory / L"fixture.ini";
+	ComPtr<ID3D12Device> wrapped = device;
+	void *object = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &object), "wrap the compute fixture device");
+	wrapped.Attach(static_cast<ID3D12Device*>(object));
+	constexpr char code[] = "[numthreads(1,1,1)] void main() {}";
+	ComPtr<ID3DBlob> compiled, serialized;
+	Check(D3DCompile(code, sizeof(code) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &compiled, nullptr));
+	const D3D12_ROOT_SIGNATURE_DESC empty{};
+	Check(D3D12SerializeRootSignature(&empty, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(wrapped->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&root)));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+	pipelineDesc.pRootSignature = DX12WrapperRuntimeUtils::UnwrapRootSignature(root.Get());
+	pipelineDesc.CS = {compiled->GetBufferPointer(), compiled->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(wrapped->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&pipeline)));
+	fixture(device, wrapped.Get(), path, pipelineDesc.pRootSignature, pipeline.Get(),
+		DX12ModHashShaderBytecode(pipelineDesc.CS.pShaderBytecode, pipelineDesc.CS.BytecodeLength));
+}
+
 void TestCustomComputeCommands(ID3D12Device *device)
 {
 	const auto compile = [](std::string_view source, const char *profile = "cs_5_0") {
@@ -8534,8 +8670,12 @@ void TestCustomComputeCommands(ID3D12Device *device)
 
 void TestNativeComputeTables(ID3D12Device *device, bool renderedClock = false)
 {
-	const auto directory = std::filesystem::current_path() / (L"native-compute-tables-" + std::to_wstring(GetCurrentProcessId()));
-	std::filesystem::create_directories(directory);
+	const auto directory = CreateAuditFixtureDirectory(L"native-compute-tables-", "create native compute tables fixture");
+	const auto cleanup = std::unique_ptr<const std::filesystem::path, void (*)(const std::filesystem::path *)>(
+		&directory, [](const std::filesystem::path *path) {
+			std::error_code error;
+			std::filesystem::remove_all(*path, error);
+		});
 	const auto ini = directory / L"test.ini";
 	{
 		std::ofstream shader(directory / L"sum.hlsl");
@@ -10874,7 +11014,7 @@ void TestDescriptors(ID3D12Device *device, bool benchmark)
 		AcquireSRWLockShared(&gDescriptorLock);
 		const auto heap = gDescriptorHeapByPtr.find(dest.Get());
 		const bool keptSparse = heap != gDescriptorHeapByPtr.end() &&
-			!gDescriptorHeaps[heap->second].IsMaterialized();
+			!gDescriptorHeaps[heap->second]->IsMaterialized();
 		ReleaseSRWLockShared(&gDescriptorLock);
 
 		DX12ResourceTrackerHookRuntime::RecordCopiedDescriptors(
@@ -10911,6 +11051,8 @@ void TestDescriptors(ID3D12Device *device, bool benchmark)
 
 static int FinishGpuAudit(ID3D12Device *device, bool debug)
 {
+	if (!gSkippedAuditCases.empty())
+		fprintf(stderr, "DX12 audit skipped %zu case(s)\n", gSkippedAuditCases.size());
 	if (debug) {
 		ComPtr<ID3D12InfoQueue> info;
 		Check(device->QueryInterface(IID_PPV_ARGS(&info)));
@@ -11063,6 +11205,37 @@ static void TestRecordingConditions()
 int main(int argc, char **argv)
 {
 	try {
+		if (argc == 2 && !strcmp(argv[1], "--present-foreground-only")) {
+			using Window = migoto::tests::InputTestWindow;
+			Window window;
+			Require(window.Valid(), "create the hidden foreground audit window");
+			constexpr const wchar_t *title = L"Bunny Unused Audit Window";
+			Require(migoto::ForegroundAllowsInput(true, title, Window::Own()),
+				"own foreground process passes the filter");
+			Require(!migoto::ForegroundAllowsInput(true, title, Window::Foreign()),
+				"foreign foreground process with a mismatched title is filtered");
+			puts("PASS DX12 injected foreground policy");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--rendered-clock-only")) {
+			const auto original = DX12RuntimeState::SnapshotRenderedRecording();
+			{
+				RenderedRecordingRestore restore;
+				const DX12RuntimeState::RenderedRecordingSnapshot seeded{
+					!original.clock, original.submission + 3, original.frameCount + 4, original.lastPresented + 2};
+				DX12RuntimeState::RestoreRenderedRecording(seeded);
+				const auto active = DX12RuntimeState::SnapshotRenderedRecording();
+				Require(active.clock == seeded.clock && active.submission == seeded.submission &&
+					active.frameCount == seeded.frameCount && active.lastPresented == seeded.lastPresented,
+					"seed each component of the process-wide rendered recording clock");
+			}
+			const auto restored = DX12RuntimeState::SnapshotRenderedRecording();
+			Require(restored.clock == original.clock && restored.submission == original.submission &&
+				restored.frameCount == original.frameCount && restored.lastPresented == original.lastPresented,
+				"the scope restores every component of the process-wide rendered recording clock");
+			puts("PASS DX12 rendered recording clock restoration");
+			return 0;
+		}
 		if (argc == 2 && !strcmp(argv[1], "--recording-conditions")) {
 			TestRecordingConditions();
 			return 0;
@@ -11194,6 +11367,10 @@ int main(int argc, char **argv)
 			puts(typedIb ? "PASS DX12 typed GPU indexed draw gate" : "PASS DX12 GPU indexed draw gate");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--present-pixel-geometry")) {
+			TestSwapChain(factory.Get(), device.Get(), SwapChainAudit::ReadbackGeometry);
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--present-command-lists")) {
 			TestSwapChain(factory.Get(), device.Get());
 			puts("PASS WARP Present, Present1, direct and indirect graphics command lists");
@@ -11290,6 +11467,17 @@ int main(int argc, char **argv)
 			puts("PASS DX12 named compute buffer views");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--capture-directory-reuse")) {
+			WithComputeTestFixture(device.Get(), TestGpuCommandDumpLifetime);
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--texture-fifo-recording")) {
+			WithComputeTestFixture(device.Get(), [](ID3D12Device *native, ID3D12Device *wrapped,
+				const std::filesystem::path &path, ID3D12RootSignature *root, ID3D12PipelineState *pipeline, UINT64) {
+				TestTextureFifoPool(native, wrapped, path, root, pipeline, FifoAuditScope::Recording);
+			});
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--custom-compute-commands")) {
 			TestCustomComputeCommands(device.Get());
 			puts("PASS DX12 custom compute commands");
@@ -11351,6 +11539,10 @@ int main(int argc, char **argv)
 			puts("PASS DX12 WARP pre-skin dispatch audit");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--enhanced-texture-readback")) {
+			TestTexture(device.Get(), false, true);
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--texture-hash-demand")) {
 			TestTextureHashDemand(device.Get());
 			puts("PASS DX12 WARP demand-driven texture hash readback");
@@ -11366,6 +11558,10 @@ int main(int argc, char **argv)
 			TestHuntingKeyBindings();
 			TestHuntingActiveIaBuffers(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc != 1 && !benchmark && !(argc == 2 && !strcmp(argv[1], "--hunting-descriptors"))) {
+			fprintf(stderr, "Invalid DX12 audit arguments beginning with '%s'\n", argv[1]);
+			return 2;
 		}
 		if (huntingBenchmark)
 			DX12HuntApplyConfiguration(HUNTING_MODE_ENABLED);

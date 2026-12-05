@@ -179,6 +179,10 @@ static bool FillDescriptorDumpTask(
 			task->skipNote = "multisampled_texture_not_supported";
 			return false;
 		}
+		if (task->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+			task->skipNote = "texture3d_not_supported";
+			return false;
+		}
 		D3D12_RESOURCE_DESC copyDesc = task->desc;
 		UINT subresourceCount = 0;
 		if (!DX12ResourceDumpSafetyUtils::TextureSubresourceCountForDump(
@@ -216,9 +220,9 @@ static bool FillDescriptorDumpTask(
 					static_cast<UINT>(copyDesc.Format), formatInfo.PlaneCount);
 				task->dumpMipmaps = false;
 			}
-			if (!task->dumpMipmaps)
-				subresourceCount = 1;
 		}
+		if (!task->dumpMipmaps)
+			subresourceCount = 1;
 		task->textureLayouts.resize(subresourceCount);
 		task->textureRows.resize(subresourceCount);
 		task->textureRowSizes.resize(subresourceCount);

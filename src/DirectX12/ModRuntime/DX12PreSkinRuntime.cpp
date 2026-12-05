@@ -81,7 +81,7 @@ public:
 
 	ComPtr<GpuPaletteSlot> Acquire(ID3D12Device *device, UINT64 bytes)
 	{
-		if (bytes > kGpuPaletteSlotBytes)
+		if (!device || bytes > kGpuPaletteSlotBytes)
 			return {};
 		std::lock_guard lock(mutex);
 		PrepareLocked(device);
@@ -99,10 +99,10 @@ public:
 private:
 	void PrepareLocked(ID3D12Device *nextDevice)
 	{
-		if (device.Get() == nextDevice)
+		if (!nextDevice || device.Get() == nextDevice)
 			return;
 		slots = {};
-		device = nextDevice;
+		device.Reset();
 		cursor = 0;
 
 		D3D12_HEAP_DESC heapDesc{};
@@ -111,7 +111,7 @@ private:
 		heapDesc.Properties.CreationNodeMask = heapDesc.Properties.VisibleNodeMask = 1;
 		heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
 		ComPtr<ID3D12Heap> heap;
-		if (FAILED(device->CreateHeap(&heapDesc, IID_PPV_ARGS(&heap))))
+		if (FAILED(nextDevice->CreateHeap(&heapDesc, IID_PPV_ARGS(&heap))))
 			return;
 		D3D12_RESOURCE_DESC desc{};
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -121,7 +121,7 @@ private:
 		std::array<ComPtr<GpuPaletteSlot>, kGpuPaletteSlotCount> created;
 		for (UINT i = 0; i < created.size(); ++i) {
 			ComPtr<ID3D12Resource> resource;
-			if (FAILED(device->CreatePlacedResource(heap.Get(), i * kGpuPaletteSlotBytes, &desc,
+			if (FAILED(nextDevice->CreatePlacedResource(heap.Get(), i * kGpuPaletteSlotBytes, &desc,
 				D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource))))
 				return;
 			created[i].Attach(new(std::nothrow) GpuPaletteSlot(heap.Get(), std::move(resource)));
@@ -129,6 +129,7 @@ private:
 				return;
 		}
 		slots = std::move(created);
+		device = nextDevice;
 		DX12_PROF_COUNT("Rm.NativePaletteGpuPoolCreates");
 	}
 
@@ -1165,25 +1166,35 @@ void NotePreSkinHeapBucketDrainedLocked(
 
 void RecordPreSkinHeapCompletionPointLocked(
 	ID3D12DescriptorHeap *heap, ID3D12Fence *fence, UINT64 value,
-	LONG submittedPresent)
+	LONG submittedPresent, std::vector<ID3D12Fence*> &retiredFences)
 {
 	if (!heap)
 		return;
 	std::vector<DX12PreSkinHeapCompletionPoint> &points =
 		gPreSkinHeapCompletionPoints[heap];
+	if (points.size() >= 8) {
+		std::erase_if(points, [&](const DX12PreSkinHeapCompletionPoint &point) {
+			if (!point.fence)
+				return submittedPresent - point.submittedPresent >= PreSkinRetiredObjectPresentDelay;
+			if (!point.value || point.fence->GetCompletedValue() < point.value)
+				return false;
+			retiredFences.push_back(point.fence);
+			return true;
+		});
+	}
 	for (DX12PreSkinHeapCompletionPoint &point : points)
 	{
 		if (point.fence != fence)
 			continue;
 		if (point.value < value)
 			point.value = value;
+		if (!fence)
+			point.submittedPresent = submittedPresent;
 		return;
 	}
 	if (fence)
 		fence->AddRef();
 	points.push_back({ fence, value, submittedPresent });
-	if (points.size() > 8)
-		points.erase(points.begin(), points.begin() + (points.size() - 8));
 }
 
 
@@ -1978,7 +1989,7 @@ void DX12ModNotifyCommandListsSubmitted(
 			fence->AddRef();
 		RecordPreSkinHeapCompletionPointLocked(
 			heap, fenceTracked ? fence : nullptr,
-			fenceTracked ? fenceValue : 0, retirePresent);
+			fenceTracked ? fenceValue : 0, retirePresent, releaseBatch.fences);
 		gRetiredPreSkinDescriptorHeaps.push_back(
 			{ heap, fenceTracked ? fence : nullptr,
 				fenceTracked ? fenceValue : 0, retirePresent });
@@ -2436,8 +2447,12 @@ bool DX12ModAdjustUavDesc(
 	info.vertexStride = match.overrideByteStride;
 	info.uavStride = match.uavByteStride;
 	info.outputByteWidth = match.overrideByteWidth;
-	resource->SetPrivateData(
+	const HRESULT hr = resource->SetPrivateData(
 		DX12ExpandedPreSkinBufferPrivateDataGuid, sizeof(info), &info);
+	if (FAILED(hr)) {
+		DX12_PROF_COUNT("Rm.PreSkinExpandedTagFail");
+		return false;
+	}
 
 	desc->Buffer.NumElements = static_cast<UINT>(match.overrideNumElements);
 	return true;
@@ -2518,6 +2533,14 @@ bool ReadPreSkinCbvBytesLocked(
 		*hrOut = E_FAIL;
 	if (!resource || !viewBytes || !bytes)
 		return false;
+	const auto desc = resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+	    sourceOffset > desc.Width || viewBytes > desc.Width - sourceOffset ||
+	    sourceOffset > SIZE_MAX - viewBytes) {
+		if (hrOut)
+			*hrOut = E_INVALIDARG;
+		return false;
+	}
 
 	// Upload CBVs are commonly rewritten in place every frame. Resource identity
 	// and GPU VA therefore do not identify their contents; caching this read made
@@ -4892,8 +4915,6 @@ bool ApplyPreSkinBindingPatchLocked(
 		commandList->ResourceBarrier(1, &barrier);
 		replacement->uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 	}
-	replacement->uavValid = false;
-	
 	DX12SimulateContext *runtimeState =
 		DX12CommandListRuntime::GetStatePtrFast(commandList);
 	

@@ -1558,7 +1558,12 @@ void DX12NativeOverlayShutdown()
 {
 	// Explicit DLL teardown can follow an in-flight Present. Only retired
 	// resources may be released here; never wait under the loader lock.
-	if (Bunny::DX12PresentOverlayChannel::AllRetired()) {
+	std::unique_lock lock(Bunny::DX12PresentOverlayChannel::ComposeMutex(), std::try_to_lock);
+	if (lock && Bunny::DX12PresentOverlayChannel::AllRetired()) {
+		Bunny::DX12CustomShaderSurfaceCache::ClearAll();
+		Bunny::DX12CustomShaderTableHeap::ClearAll();
+		Bunny::DX12CustomShaderPipelineCache::ClearAll();
+		Bunny::DX12IniParamsTexture::ClearAll();
 		DX12InGameTextOverlay::ClearAll();
 		Bunny::DX12PresentOverlayChannel::ClearAll();
 	}

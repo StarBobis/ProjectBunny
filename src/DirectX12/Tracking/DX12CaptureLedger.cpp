@@ -100,8 +100,8 @@ void DX12CaptureLedger::EndCapture(UINT64 expectedLedger, UINT64 frameSession)
 
 	DX12FrameAnalysis::LogCaptureFunc(frameSession, "CaptureLedgerEnd",
 		"\"epoch\":%llu,\"captureSessionId\":%llu,\"events\":%zu,\"outputs\":%zu,\"dropped_events\":%llu,\"dropped_outputs\":%llu",
-		static_cast<unsigned long long>(epoch), events, outputs,
-		static_cast<unsigned long long>(captureSessionId),
+		static_cast<unsigned long long>(epoch),
+		static_cast<unsigned long long>(captureSessionId), events, outputs,
 		static_cast<unsigned long long>(droppedEvents),
 		static_cast<unsigned long long>(droppedOutputs));
 }

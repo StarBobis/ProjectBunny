@@ -158,6 +158,10 @@ public:
 
 	static char RegisterPrefix(UINT rangeType, const std::string &descriptorKind)
 	{
+		if (descriptorKind == DescriptorKind::RTV || descriptorKind == DescriptorKind::RENDER_TARGET_VIEW)
+			return 'r';
+		if (descriptorKind == DescriptorKind::DSV || descriptorKind == DescriptorKind::DEPTH_STENCIL_VIEW)
+			return 'd';
 		if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
 				rangeType == D3D12_ROOT_PARAMETER_TYPE_SRV)
 			return 't';

@@ -70,7 +70,11 @@ IUnknown *DX12CommandListRuntime::GetCommandListIdentity(
 		if (it != shard.states.end())
 			state = &it->second;
 	}
-	if (state && state->commandListIdentity) {
+	if (!state) {
+		ReleaseSRWLockShared(&shard.lock);
+		return nullptr;
+	}
+	if (state->commandListIdentity) {
 		IUnknown *identity = state->commandListIdentity;
 		ReleaseSRWLockShared(&shard.lock);
 		return identity;
@@ -80,10 +84,10 @@ IUnknown *DX12CommandListRuntime::GetCommandListIdentity(
 	IUnknown *resolvedIdentity = nullptr;
 	if (FAILED(commandList->QueryInterface(IID_PPV_ARGS(&resolvedIdentity))) ||
 		!resolvedIdentity) {
-		return commandList;
+		return nullptr;
 	}
 
-	IUnknown *borrowedIdentity = resolvedIdentity;
+	IUnknown *borrowedIdentity = nullptr;
 	AcquireSRWLockExclusive(&shard.lock);
 	state = nullptr;
 	directIt = shard.directStates.find(commandList);

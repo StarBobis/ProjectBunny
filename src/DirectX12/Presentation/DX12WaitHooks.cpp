@@ -162,7 +162,7 @@ public:
 	// (0ms polls, semaphore drains) are the most common wait in a game.
 	static __forceinline bool CanSkipMeasurement(DWORD waitMs, bool probeHandle)
 	{
-		return !probeHandle && waitMs < 50000;
+		return !probeHandle && waitMs < 50;
 	}
 
 	static bool ShouldProbeHandle(HANDLE handle, bool *matchesFenceEvent, bool *matchesFrameLatency)

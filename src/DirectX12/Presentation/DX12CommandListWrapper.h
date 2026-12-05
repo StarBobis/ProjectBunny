@@ -1019,9 +1019,9 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::ExecuteBundle, mCommandList, bundle);
 			mCommandList->ExecuteBundle(bundle);
-			mRuntimeState.streamOutputMask = UINT_MAX;
 			DX12ModRestoreBundleMirrorAfterExecuteBundle(mCommandList, bundle);
 			DX12CommandListLifecycle::InvalidateAfterExecuteBundle(mCommandList);
+			mRuntimeState.streamOutputMask = UINT_MAX;
 		DX12_PROF_STAGE_END(ExecuteBundle);
 		}
 

@@ -19,7 +19,9 @@ SRWLOCK gDescriptorLock = SRWLOCK_INIT;
 std::shared_mutex gDescriptorHistoryLock;
 std::vector<RootSignatureRecord> gRootSignatures;
 static UINT gRootSignatureRecordVersion = 0;
-std::deque<DescriptorHeapRecord> gDescriptorHeaps;
+std::vector<std::shared_ptr<DescriptorHeapRecord>> gDescriptorHeaps;
+std::vector<size_t> gFreeDescriptorHeapSlots;
+static std::vector<std::shared_ptr<DescriptorHeapRecord>> gRetiredDescriptorHeaps;
 std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
 std::unordered_map<ID3D12DescriptorHeap*, size_t> gDescriptorHeapByPtr;
 std::map<SIZE_T, size_t> gDescriptorHeapByCpuStart;
@@ -493,7 +495,10 @@ std::unique_lock<std::shared_mutex> DX12CaptureDescriptorSlotChange(DescriptorHe
 static size_t DescriptorHeapHistoryEntriesLocked()
 {
 	size_t entries = 0;
-	for (const DescriptorHeapRecord &heap : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		const DescriptorHeapRecord &heap = *entry;
 		for (const std::vector<DescriptorRecord> &history : heap.slotHistory)
 			entries += history.size();
 	}
@@ -509,6 +514,18 @@ static void ClearCpuDescriptorLedgerLocked()
 }
 
 
+static void CollectRetiredDescriptorHeapsLocked()
+{
+	std::erase_if(gRetiredDescriptorHeaps, [](const auto &heap) {
+		// All published lookups reject inactive records. A unique owner means
+		// all resolutions obtained before retirement have completed.
+		if (heap.use_count() != 1)
+			return false;
+		ClearDescriptorHeapLocked(heap.get());
+		return true;
+	});
+}
+
 void InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap)
 {
 	if (!heap)
@@ -516,7 +533,11 @@ void InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap)
 	auto found = gDescriptorHeapByPtr.find(heap);
 	if (found == gDescriptorHeapByPtr.end() || found->second >= gDescriptorHeaps.size())
 		return;
-	DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
+	const size_t heapIndex = found->second;
+	const auto &entry = gDescriptorHeaps[heapIndex];
+	if (!entry)
+		return;
+	DescriptorHeapRecord &record = *entry;
 	// TIMING-build scene-switch marker: game descriptor heaps are usually
 	// torn down and rebuilt across a scene change. After this point every
 	// (heap ptr, heapVersion)-keyed cache must re-validate against the new
@@ -529,25 +550,56 @@ void InvalidateDescriptorHeapLocked(ID3D12DescriptorHeap *heap)
 		static_cast<UINT>(record.desc.Type),
 		record.desc.NumDescriptors,
 		DescriptorHeapIsShaderVisible(record) ? 1u : 0u);
-	const SIZE_T cpuStart = record.cpuStart;
-	gDescriptorHeapByCpuStart.erase(cpuStart);
+	const auto cpu = gDescriptorHeapByCpuStart.find(record.cpuStart);
+	if (cpu != gDescriptorHeapByCpuStart.end() && cpu->second == heapIndex)
+		gDescriptorHeapByCpuStart.erase(cpu);
 	gDescriptorHeapByPtr.erase(found);
 	DescriptorHeapRecord::StateLocks *stateLocks = record.stateLocks.get();
 	if (stateLocks)
 		stateLocks->LockAllExclusive();
 	if (stateLocks)
 		stateLocks->Deactivate();
-	// gRuntimeDescriptorByCpuHandle removed - heap slots self-clean via ClearDescriptorHeapLocked
-	ClearDescriptorHeapLocked(&record);
-	record.heap = nullptr;
-	record.desc = D3D12_DESCRIPTOR_HEAP_DESC();
-	record.cpuStart = 0;
-	record.gpuStart = 0;
-	record.increment = 0;
-	DX12DescriptorHeapStateUtils::ResetVersion(&record);
 	if (stateLocks)
 		stateLocks->UnlockAllExclusive();
+	// Older lock-free reads can still be using the sparse slot storage.
+	gRetiredDescriptorHeaps.push_back(std::move(gDescriptorHeaps[heapIndex]));
+	gFreeDescriptorHeapSlots.push_back(heapIndex);
+	CollectRetiredDescriptorHeapsLocked();
 	BumpDescriptorQuerySerial();
+}
+
+// Only addresses shared by placed aliases need a list of previous live owners.
+static std::unordered_map<UINT64, std::vector<size_t>> gAliasedBufferResources;
+
+static void AssignBufferAddressLocked(UINT64 address, size_t index)
+{
+	auto [current, inserted] = gBufferResourceByGpuVa.try_emplace(address, index);
+	if (inserted || current->second == index)
+		return;
+	auto &aliases = gAliasedBufferResources[address];
+	std::erase(aliases, index);
+	aliases.push_back(current->second);
+	current->second = index;
+}
+
+static void RemoveBufferAddressLocked(UINT64 address, size_t index)
+{
+	const auto current = gBufferResourceByGpuVa.find(address);
+	if (current == gBufferResourceByGpuVa.end())
+		return;
+	const auto aliases = gAliasedBufferResources.find(address);
+	if (current->second == index) {
+		if (aliases == gAliasedBufferResources.end()) {
+			gBufferResourceByGpuVa.erase(current);
+			return;
+		}
+		current->second = aliases->second.back();
+		aliases->second.pop_back();
+	} else if (aliases != gAliasedBufferResources.end()) {
+		std::erase(aliases->second, index);
+	}
+	if (aliases != gAliasedBufferResources.end() && aliases->second.empty())
+		gAliasedBufferResources.erase(aliases);
 }
 
 void InvalidateResourceLocked(ID3D12Resource *resource)
@@ -573,7 +625,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	if (record.publishedState)
 		record.publishedState->Invalidate();
 	if (record.gpuVirtualAddress)
-		gBufferResourceByGpuVa.erase(record.gpuVirtualAddress);
+		RemoveBufferAddressLocked(record.gpuVirtualAddress, index);
 	if (index < gResourceAliasesByIndex.size()) {
 		for (ID3D12Resource *alias : gResourceAliasesByIndex[index]) {
 			auto aliasFound = gResourceByPtr.find(alias);
@@ -836,9 +888,8 @@ void RecordResource(
 			gResourceIdentityGeneration.fetch_add(
 				1, std::memory_order_relaxed) + 1;
 		record.publishedState = EnsureResourcePublishedStateLocked(index);
-		if (existing.gpuVirtualAddress && existing.gpuVirtualAddress != record.gpuVirtualAddress) {
-			gBufferResourceByGpuVa.erase(existing.gpuVirtualAddress);
-		}
+		if (existing.gpuVirtualAddress && (existing.gpuVirtualAddress != record.gpuVirtualAddress || !record.size))
+			RemoveBufferAddressLocked(existing.gpuVirtualAddress, index);
 		gResources[found->second] = record;
 		auto addAlias = [index](ID3D12Resource *alias) {
 			if (!alias)
@@ -853,7 +904,7 @@ void RecordResource(
 		addAlias(resource);
 		addAlias(canonical);
 		if (record.gpuVirtualAddress && record.size) {
-			gBufferResourceByGpuVa[record.gpuVirtualAddress] = found->second;
+			AssignBufferAddressLocked(record.gpuVirtualAddress, index);
 		}
 		record.publishedState->Publish(record);
 	} else {
@@ -884,7 +935,7 @@ void RecordResource(
 		addAlias(resource);
 		addAlias(canonical);
 		if (record.gpuVirtualAddress && record.size) {
-			gBufferResourceByGpuVa[record.gpuVirtualAddress] = index;
+			AssignBufferAddressLocked(record.gpuVirtualAddress, index);
 		}
 		record.publishedState->Publish(record);
 	}
@@ -906,19 +957,26 @@ void CleanupTrackedResources()
 	// DX12DescriptorCollectPipeline::Stop() removed - pipeline was dead code
 	AcquireSRWLockExclusive(&gResourceLock);
 	AcquireSRWLockExclusive(&gDescriptorLock);
-	for (DescriptorHeapRecord &heap : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		DescriptorHeapRecord &heap = *entry;
 		DescriptorHeapRecord::StateLocks *stateLocks = heap.stateLocks.get();
 		if (stateLocks)
 			stateLocks->LockAllExclusive();
 		if (stateLocks)
 			stateLocks->Deactivate();
-		ClearDescriptorHeapLocked(&heap);
 		if (stateLocks)
 			stateLocks->UnlockAllExclusive();
 	}
+	for (auto &heap : gDescriptorHeaps)
+		if (heap)
+			gRetiredDescriptorHeaps.push_back(std::move(heap));
+	CollectRetiredDescriptorHeapsLocked();
 	ClearCpuDescriptorLedgerLocked();
 	gRootSignatures.clear();
 	gDescriptorHeaps.clear();
+	gFreeDescriptorHeapSlots.clear();
 	gRootSignatureByPtr.clear();
 	gDescriptorHeapByPtr.clear();
 	gDescriptorHeapByCpuStart.clear();
@@ -935,6 +993,7 @@ void CleanupTrackedResources()
 	gResourceByPtr.clear();
 	gResourceAliasesByIndex.clear();
 	gBufferResourceByGpuVa.clear();
+	gAliasedBufferResources.clear();
 	DX12BufferResolveCacheUtils::InvalidateAllLocked("cleanup");
 	ReleaseSRWLockExclusive(&gDescriptorLock);
 	ReleaseSRWLockExclusive(&gResourceLock);
@@ -1430,9 +1489,9 @@ static bool DescriptorSlotFromHeapLocked(
 	size_t heapIndex, SIZE_T cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE *requiredType,
 	DescriptorSlotLocation *location, UINT *slotsAvailable)
 {
-	if (heapIndex >= gDescriptorHeaps.size() || !cpuHandle || !location)
+	if (heapIndex >= gDescriptorHeaps.size() || !gDescriptorHeaps[heapIndex] || !cpuHandle || !location)
 		return false;
-	DescriptorHeapRecord &heap = gDescriptorHeaps[heapIndex];
+	DescriptorHeapRecord &heap = *gDescriptorHeaps[heapIndex];
 	if ((requiredType && heap.desc.Type != *requiredType) ||
 		heap.cpuStart == 0 || heap.increment == 0 || heap.desc.NumDescriptors == 0)
 		return false;
@@ -1543,7 +1602,10 @@ void DX12PrimeDescriptorHistoryForHunting()
 	AcquireSRWLockExclusive(&gDescriptorLock);
 	size_t occupied = 0;
 	size_t primed = 0;
-	for (DescriptorHeapRecord &heap : gDescriptorHeaps) {
+	for (const auto &entry : gDescriptorHeaps) {
+		if (!entry)
+			continue;
+		DescriptorHeapRecord &heap = *entry;
 		// Capture history uses the dense compatibility adapter.
 		if (!EnsureDescriptorHeapStorageLocked(&heap))
 			continue;
@@ -1631,7 +1693,7 @@ UINT64 DX12GetDescriptorHeapVersion(ID3D12DescriptorHeap *heap)
 		gDescriptorHeapByPtr.find(heap);
 	if (found != gDescriptorHeapByPtr.end() &&
 		found->second < gDescriptorHeaps.size()) {
-		const DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
+		const DescriptorHeapRecord &record = *gDescriptorHeaps[found->second];
 		if (record.heap == heap && record.stateLocks) {
 			cachedVersion = record.stateLocks->VersionToken();
 			cachedHeap = heap;
@@ -1661,7 +1723,7 @@ bool DX12GetDescriptorSlotVersions(
 		gDescriptorHeapByPtr.find(heap);
 	if (found != gDescriptorHeapByPtr.end() &&
 			found->second < gDescriptorHeaps.size()) {
-		const DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
+		const DescriptorHeapRecord &record = *gDescriptorHeaps[found->second];
 		if (record.heap == heap && record.stateLocks) {
 			foundHeap = true;
 			for (size_t index = 0; index < count; ++index) {
@@ -1699,7 +1761,7 @@ bool DX12GetDescriptorSlotIdentities(
 		gDescriptorHeapByPtr.find(heap);
 	if (found != gDescriptorHeapByPtr.end() &&
 			found->second < gDescriptorHeaps.size()) {
-		const DescriptorHeapRecord &record = gDescriptorHeaps[found->second];
+		const DescriptorHeapRecord &record = *gDescriptorHeaps[found->second];
 		if (record.heap == heap && record.stateLocks) {
 			foundHeap = true;
 			for (size_t index = 0; index < count; ++index) {
@@ -1774,6 +1836,24 @@ void DX12RecordPsoRootSignatureImmediate(
 	}
 	ReleaseSRWLockExclusive(&gDescriptorLock);
 }
+void DX12ForgetPsoRootSignature(UINT64 psoIndex, ID3D12PipelineState *pipeline)
+{
+	AcquireSRWLockExclusive(&gDescriptorLock);
+	const auto entry = gPsoRootByIndex.find(psoIndex);
+	if (entry != gPsoRootByIndex.end()) {
+		const size_t slot = entry->second;
+		if (gPsoRoots[slot].pipelineState == pipeline) {
+			if (slot != gPsoRoots.size() - 1) {
+				gPsoRoots[slot] = std::move(gPsoRoots.back());
+				gPsoRootByIndex.find(gPsoRoots[slot].psoIndex)->second = slot;
+			}
+			gPsoRoots.pop_back();
+			gPsoRootByIndex.erase(entry);
+		}
+	}
+	ReleaseSRWLockExclusive(&gDescriptorLock);
+}
+
 void DX12RecordResourceBarrier(UINT numBarriers, const D3D12_RESOURCE_BARRIER *barriers)
 {
 	if (!DX12ResourceCollectQueue::EnqueueResourceBarriers(numBarriers, barriers, "DX12RecordResourceBarrier"))

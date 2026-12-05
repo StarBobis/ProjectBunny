@@ -109,7 +109,7 @@ static bool RuntimeObservedRootsResolvable(
 static bool RuntimeResolveHeapRecord(
 	const RootTableState &table,
 	UINT slot,
-	DescriptorHeapRecord::StateLocks **stateLocks)
+	std::shared_ptr<DescriptorHeapRecord::StateLocks> *stateLocks)
 {
 	if (!stateLocks ||
 			!table.runtimeHeap || !table.runtimeHeapCpuStart ||
@@ -125,7 +125,7 @@ static bool RuntimeResolveHeapRecord(
 			&resolved) &&
 			resolved.slot == slot &&
 			resolved.heap && resolved.heap->stateLocks) {
-		*stateLocks = resolved.heap->stateLocks.get();
+		*stateLocks = {resolved.heap, resolved.heap->stateLocks.get()};
 		return true;
 	}
 	// The set-associative cache is a cache: a slot whose handle no longer has an
@@ -144,7 +144,7 @@ static bool RuntimeResolveHeapRecord(
 		return false;
 	}
 	DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordCacheMiss");
-	*stateLocks = resolved.heap->stateLocks.get();
+	*stateLocks = {resolved.heap, resolved.heap->stateLocks.get()};
 	return true;
 }
 
@@ -441,7 +441,7 @@ static bool TryGetRuntimePreSkinBindings(
 		if (!heapVersion || cache.bindingsDescriptorQuerySerial != descriptorQuerySerialBefore)
 			return false;
 		if (heapMigrated || cache.bindingsHeapVersion != heapVersion || !tablesUnchanged) {
-			std::array<DescriptorHeapRecord::StateLocks*,
+			std::array<std::shared_ptr<DescriptorHeapRecord::StateLocks>,
 				MaxRootParameters> stateLocksByRoot = {};
 			for (size_t index = 0; index < observedCount; ++index) {
 				const DX12SimulateContextComputeTemplate::RuntimeObservedSlot
@@ -462,7 +462,7 @@ static bool TryGetRuntimePreSkinBindings(
 					return false;
 				}
 				const UINT currentSlot = static_cast<UINT>(currentSlot64);
-				DescriptorHeapRecord::StateLocks *stateLocks =
+				auto stateLocks =
 					stateLocksByRoot[observed.root];
 				if (!stateLocks &&
 						!RuntimeResolveHeapRecord(

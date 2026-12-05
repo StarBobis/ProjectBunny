@@ -63,7 +63,17 @@ static constexpr uint32_t MakeFourCC(char a, char b, char c, char d)
 
 static bool EnsureDirectory(const wchar_t *path)
 {
-	return CreateDirectoryW(path, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+	if (CreateDirectoryW(path, nullptr))
+		return true;
+	if (GetLastError() != ERROR_ALREADY_EXISTS)
+		return false;
+	const DWORD attributes = GetFileAttributesW(path);
+	if (attributes == INVALID_FILE_ATTRIBUTES)
+		return false;
+	if (attributes & FILE_ATTRIBUTE_DIRECTORY)
+		return true;
+	SetLastError(ERROR_DIRECTORY);
+	return false;
 }
 
 static const char *DumpTaskSourceName(DumpTaskSource sourceKind)
@@ -96,10 +106,13 @@ static uint32_t HashBytes(uint32_t seed, const void *data, size_t size)
 	}
 }
 
-static void GetDedupedDirectory(const wchar_t *dir, wchar_t *path, size_t pathCount)
+static bool GetDedupedDirectory(const wchar_t *dir, wchar_t *path, size_t pathCount)
 {
-	swprintf_s(path, pathCount, L"%s\\deduped", dir);
-	DX12ResourceDumpCore::EnsureDirectory(path);
+	if (_snwprintf_s(path, pathCount, _TRUNCATE, L"%s\\deduped", dir) < 0) {
+		SetLastError(ERROR_FILENAME_EXCED_RANGE);
+		return false;
+	}
+	return DX12ResourceDumpCore::EnsureDirectory(path);
 }
 static const char *RootDescriptorKindName(UINT rangeType)
 {
@@ -156,8 +169,7 @@ static DX12FrameResourceBinding ResourceBindingFromOutputBinding(
 	binding.bindSpace = "output";
 	binding.rootParameterIndex = output.slot;
 	binding.rangeIndex = 0;
-	binding.rangeType = output.kind == "DSV" ?
-		D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+	binding.rangeType = UINT_MAX;
 	binding.shaderRegister = output.slot;
 	binding.registerSpace = 0;
 	binding.descriptorOffset = output.slot;

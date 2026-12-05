@@ -1516,9 +1516,10 @@ BuildDx12StaticIaReplacementTable(
 		std::make_shared<DX12StaticIaReplacementTable>();
 	if (hasShaderIaTextureOverrideTriggers)
 		return table;
+	std::unordered_set<uint32_t> dynamicHashes;
 	for (const auto &bucket : textureOverrides) {
 		for (const Bunny::TextureOverrideConfig &config : bucket.second) {
-			if (!config.hash)
+			if (!config.hash || dynamicHashes.contains(config.hash))
 				continue;
 			const bool hasIaSwap =
 				!config.indexBufferResource.empty() ||
@@ -1553,6 +1554,7 @@ BuildDx12StaticIaReplacementTable(
 				!hasNonGeometryAction &&
 				config.drawReplaceThisResource.empty();
 			if (!hasIaSwap || !clean) {
+				dynamicHashes.insert(config.hash);
 				// Any non-static override on this hash makes the hash ambiguous:
 				// keep every section using it on the draw-time path.
 				table->indexByHash.erase(config.hash);
@@ -2534,6 +2536,16 @@ bool FindPreSkinProducerLocked(
 class DX12PreSkinDescriptorTableCloneCache
 {
 public:
+	DX12PreSkinDescriptorTableCloneCache() = default;
+	DX12PreSkinDescriptorTableCloneCache(const DX12PreSkinDescriptorTableCloneCache &) = delete;
+	DX12PreSkinDescriptorTableCloneCache &operator=(const DX12PreSkinDescriptorTableCloneCache &) = delete;
+
+	~DX12PreSkinDescriptorTableCloneCache()
+	{
+		if (heap)
+			heap->Release();
+	}
+
 	ID3D12GraphicsCommandList *commandList = nullptr;
 	UINT64 reloadGeneration = 0;
 	UINT64 bindingFingerprint = 0;
@@ -3225,8 +3237,7 @@ public:
 	UINT byteWidth = 0;
 	UINT stride = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	bool uavBarrierPending = false;
-	bool transitionToVertex = false;
+	bool transitionToIa = false;
 	D3D12_RESOURCE_STATES stateBefore = D3D12_RESOURCE_STATE_COMMON;
 	bool retained = false;
 };
@@ -3255,10 +3266,6 @@ public:
 };
 
 
-void SnapshotIaResourceViewLocked(
-	DX12LoadedResource *resource, DX12IaResourceViewSnapshot *snapshot);
-
-
 void SnapshotIaResourceViewForCommandList(
 	const std::wstring &name, DX12IaResourceViewSnapshot *snapshot);
 
@@ -3266,7 +3273,8 @@ void SnapshotIaResourceViewForCommandList(
 UINT IaViewByteWidthForResource(const DX12LoadedResource &resource, ID3D12Resource *iaResource);
 
 void ApplyIaResourceBarriers(
-	ID3D12GraphicsCommandList *commandList, const DX12IaResourceViewSnapshot &snapshot);
+	ID3D12GraphicsCommandList *commandList, const DX12IaResourceViewSnapshot &snapshot,
+	bool indexBuffer);
 
 
 // AppendResourceViewsForCommandList / ApplyPendingResourceViewsForCommandList

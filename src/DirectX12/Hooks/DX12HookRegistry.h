@@ -23,12 +23,8 @@ class DX12HookRegistry
 public:
 	SRWLOCK lock;
 	CNktHookLib hookManager;
-	std::unordered_set<void*> hookedFunctions;
-	std::unordered_map<void*, void*> originalFunctions;
-	// Vtable method hooks are never installed in wrapper-only mode.  Keeping
-	// the counter lets original-resolution cache raw vtable entries as positive
-	// results (zero means no method code in d3d12.dll/dxgi.dll was patched).
-	volatile LONG vtableHooksInstalled = 0;
+	enum class HookState { Installing, Installed };
+	std::unordered_map<void*, HookState> hookedFunctions;
 
 	DX12HookRegistry()
 	{
@@ -50,37 +46,37 @@ public:
 		return state;
 	}
 
-	static bool RememberHook(void *target)
+	static DWORD ClaimHook(void *target)
 	{
 		DX12HookRegistry &state = Get();
 		AcquireSRWLockExclusive(&state.lock);
-		bool inserted = state.hookedFunctions.insert(target).second;
+		const auto [entry, inserted] = state.hookedFunctions.try_emplace(target, HookState::Installing);
+		const DWORD status = inserted ? ERROR_SUCCESS :
+			entry->second == HookState::Installed ? ERROR_ALREADY_EXISTS : ERROR_BUSY;
 		ReleaseSRWLockExclusive(&state.lock);
-		return inserted;
-	}
-
-	static void RememberOriginal(void *target, void *original)
-	{
-		if (!target || !original)
-			return;
-
-		DX12HookRegistry &state = Get();
-		AcquireSRWLockExclusive(&state.lock);
-		state.originalFunctions[target] = original;
-		ReleaseSRWLockExclusive(&state.lock);
+		return status;
 	}
 
 	static DWORD HookFunction(void **original, void *target, void *hook, const char *name)
 	{
 		if (!target || !hook)
 			return ERROR_PROC_NOT_FOUND;
-		if (!RememberHook(target))
-			return ERROR_SUCCESS;
+		const DWORD claim = ClaimHook(target);
+		if (claim != ERROR_SUCCESS)
+			return claim;
 
+		DX12HookRegistry &state = Get();
 		SIZE_T hookId = 0;
-		DWORD result = Get().hookManager.Hook(&hookId, original, target, hook);
-		if (result == ERROR_SUCCESS && original)
-			RememberOriginal(target, *original);
+		const DWORD result = state.hookManager.Hook(&hookId, original, target, hook);
+		AcquireSRWLockExclusive(&state.lock);
+		const auto entry = state.hookedFunctions.find(target);
+		if (entry != state.hookedFunctions.end()) {
+			if (result == ERROR_SUCCESS)
+				entry->second = HookState::Installed;
+			else
+				state.hookedFunctions.erase(entry);
+		}
+		ReleaseSRWLockExclusive(&state.lock);
 		DX12_LOG(name ? name : "HookInstall",
 			"\"event\":\"HookInstall\",\"status\":\"%s\",\"target\":\"%p\",\"original\":\"%p\",\"result\":\"0x%lx\"",
 			result == ERROR_SUCCESS ? "installed" : "failed",
@@ -88,36 +84,13 @@ public:
 		return result;
 	}
 
-	static bool AnyVtableHooksInstalled()
-	{
-		return InterlockedCompareExchange(&Get().vtableHooksInstalled, 0, 0) != 0;
-	}
-
-	static void *GetOriginalFunction(void *target)
-	{
-		if (!target)
-			return nullptr;
-
-		// Wrapper mode never patches vtables: an unhooked vtable entry IS
-		// the original implementation, and the registry only ever contains
-		// entries for actually patched targets. Skipping the lookup removes
-		// a shared SRW lock acquire plus an unordered_map find from every
-		// hot hook call (CopyDescriptors / Create*View run thousands of
-		// times per frame).
-		if (!AnyVtableHooksInstalled())
-			return nullptr;
-
-		DX12HookRegistry &state = Get();
-		AcquireSRWLockShared(&state.lock);
-		auto it = state.originalFunctions.find(target);
-		void *original = it != state.originalFunctions.end() ? it->second : nullptr;
-		ReleaseSRWLockShared(&state.lock);
-		return original;
-	}
-
 	static void UnhookAll()
 	{
-		Get().hookManager.UnhookAll();
+		DX12HookRegistry &state = Get();
+		state.hookManager.UnhookAll();
+		AcquireSRWLockExclusive(&state.lock);
+		state.hookedFunctions.clear();
+		ReleaseSRWLockExclusive(&state.lock);
 	}
 
 };

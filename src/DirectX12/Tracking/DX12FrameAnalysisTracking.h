@@ -94,12 +94,14 @@ public:
 
 		char funcJson[512];
 		char extra[4096];
-		char fields[4608];
+		char fields[sizeof(funcJson) + sizeof(extra) + sizeof("\"func\":,") - 2];
 		DX12JsonUtils::EscapeString(funcJson, sizeof(funcJson), func ? func : "Unknown");
 		extra[0] = '\0';
 
 		if (fmt && fmt[0]) {
-			vsnprintf(extra, sizeof(extra), fmt, args);
+			const int written = vsnprintf(extra, sizeof(extra), fmt, args);
+			if (written < 0 || static_cast<size_t>(written) >= sizeof(extra))
+				strcpy_s(extra, "\"extraTruncated\":true");
 		}
 
 		if (extra[0])

@@ -55,14 +55,14 @@ public:
 	void Record(uint64_t generation, uint32_t role, size_t stride, std::vector<unsigned char> data)
 	{
 		if (mCopies.size() >= 256 && !mCopies.contains(generation))
-			mCopies.clear();
+			return;
 		mCopies.insert_or_assign(generation, Upload{role, stride, std::move(data)});
 	}
 
 	void RecordGpu(uint64_t generation, uint32_t role, DX12NativeDrawPaletteUpload upload)
 	{
 		if (mCopies.size() >= 256 && !mCopies.contains(generation))
-			mCopies.clear();
+			return;
 		mCopies.insert_or_assign(generation, Upload{role, upload.stride, {}, std::move(upload)});
 	}
 

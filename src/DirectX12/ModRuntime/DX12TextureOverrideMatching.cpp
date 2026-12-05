@@ -177,12 +177,9 @@ bool TextureOverrideMatchesIaBinding(
 		return TextureOverrideHasDrawKind(config, Bunny::CommandListActionKind::Draw);
 	}
 
-	// "hash + handling = skip" is the classic 3DMigoto skip section (e.g.
-	// [TextureOverride_IB_xxxxxxxx]): it binds no replacement buffer and
-	// issues no draw, so the resource/draw-kind requirements below would
-	// never let it match — yet skipping the original draw is precisely its
-	// job. A skip section matches whichever IA resource its hash names.
-	if (config.handlingSkip)
+	// Skip-only sections can match either IA resource without a replacement.
+	// A conditional skip still needs to reach the draw-time command VM.
+	if (config.handlingSkip || TextureOverrideHasDrawKind(config, Bunny::CommandListActionKind::HandlingSkip))
 		return true;
 
 	if (indexBuffer)
@@ -1698,31 +1695,13 @@ bool FindTargetTextureOverride(
 		AppendTextureOverrideMatches(configs, 0, &resolvedMatches, &seen);
 
 		configs.clear();
-		uint32_t matchedHash = iaState.indexHash;
-		bool hashedFound = iaState.indexHash && FindIaTextureOverridesCached(
-			target, iaState.indexHash,
-			vertexCount, indexCount, instanceCount,
-			firstVertex, firstIndex, firstInstance, true, 0, &configs);
-		if (!hashedFound && iaState.indexHash) {
-			const DX12IaRegionDraw draw = DX12IaRegionDraw::FromDrawArguments(
-				indexCount != 0,
-				vertexCount,
-				indexCount,
-				firstVertex,
-				firstIndex,
-				0);
-			const uint32_t regionHash =
-				DX12IaRegion::HashIndexBufferView(iaState.indexView, draw);
-			if (regionHash && regionHash != iaState.indexHash) {
-				hashedFound = FindIaTextureOverridesCached(
-					target, regionHash,
-					vertexCount, indexCount, instanceCount,
-					firstVertex, firstIndex, firstInstance, true, 0, &configs);
-				if (hashedFound)
-					matchedHash = regionHash;
-			}
+		if (iaState.indexHash) {
+			FindIaTextureOverridesCached(
+				target, iaState.indexHash,
+				vertexCount, indexCount, instanceCount,
+				firstVertex, firstIndex, firstInstance, true, 0, &configs);
 		}
-		AppendTextureOverrideMatches(configs, matchedHash, &resolvedMatches, &seen);
+		AppendTextureOverrideMatches(configs, iaState.indexHash, &resolvedMatches, &seen);
 		SortTextureOverrideMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
 		if (matches)
@@ -1764,31 +1743,13 @@ bool FindTargetTextureOverride(
 		AppendTextureOverrideMatches(configs, 0, &resolvedMatches, &seen);
 
 		configs.clear();
-		uint32_t matchedHash = slot->hash;
-		bool hashedFound = slot->hash && FindIaTextureOverridesCached(
-			target, slot->hash,
-			vertexCount, indexCount, instanceCount,
-			firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
-		if (!hashedFound && slot->hash) {
-			const DX12IaRegionDraw draw = DX12IaRegionDraw::FromDrawArguments(
-				indexCount != 0,
-				vertexCount,
-				indexCount,
-				firstVertex,
-				firstIndex,
-				0);
-			const uint32_t regionHash =
-				DX12IaRegion::HashVertexBufferView(target.slot, slot->vertexView, draw);
-			if (regionHash && regionHash != slot->hash) {
-				hashedFound = FindIaTextureOverridesCached(
-					target, regionHash,
-					vertexCount, indexCount, instanceCount,
-					firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
-				if (hashedFound)
-					matchedHash = regionHash;
-			}
+		if (slot->hash) {
+			FindIaTextureOverridesCached(
+				target, slot->hash,
+				vertexCount, indexCount, instanceCount,
+				firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
 		}
-		AppendTextureOverrideMatches(configs, matchedHash, &resolvedMatches, &seen);
+		AppendTextureOverrideMatches(configs, slot->hash, &resolvedMatches, &seen);
 		SortTextureOverrideMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
 		if (matches)

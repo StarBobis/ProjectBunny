@@ -116,15 +116,20 @@ void TestGpuNativePaletteUploads(ID3D12Device *device)
 		DX12CopyCustomComputeNativePalette(device, native(draw), L"ResourcePreviousPeer",
 			vertexView(firstVertices.Get()), session, true, true, nullptr, true),
 		"current and previous native vertex views select their own recording's peer");
-	Require(!session.snapshots.at(L"resourcecurrent").immutableUpload &&
-		!session.snapshots.at(L"resourceprevious").immutableUpload, "both compute inputs stay in GPU memory");
+	const auto findSnapshot = [&](const wchar_t *name, const char *message) -> const auto & {
+		const auto found = session.snapshots.find(name);
+		Require(found != session.snapshots.end(), message);
+		return found->second;
+	};
+	Require(!findSnapshot(L"resourcecurrent", "expected native GPU palette snapshot current").immutableUpload &&
+		!findSnapshot(L"resourceprevious", "expected native GPU palette snapshot previous").immutableUpload, "both compute inputs stay in GPU memory");
 	Require(DX12CopyCustomComputeNativePalette(device, native(draw), L"ResourceOverwrite",
 			vertexView(secondVertices.Get()), session, true) &&
-		session.snapshots.at(L"resourceoverwrite").resource == session.snapshots.at(L"resourcecurrent").resource,
+		findSnapshot(L"resourceoverwrite", "expected native GPU palette snapshot overwrite").resource == findSnapshot(L"resourcecurrent", "expected native GPU palette snapshot current").resource,
 		"two names initially point to the same palette snapshot");
 	Require(DX12CopyCustomComputeBuffer(device, native(draw), L"ResourceOverwrite", L"ResourcePrevious",
 			session, nullptr, nullptr, true) &&
-		session.snapshots.at(L"resourceoverwrite").resource != session.snapshots.at(L"resourcecurrent").resource,
+		findSnapshot(L"resourceoverwrite", "expected native GPU palette snapshot overwrite").resource != findSnapshot(L"resourcecurrent", "expected native GPU palette snapshot current").resource,
 		"overwriting a borrowed snapshot uses a separate copy allocation");
 
 	constexpr char shader[] =

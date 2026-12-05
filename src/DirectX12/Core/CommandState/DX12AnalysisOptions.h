@@ -13,6 +13,15 @@ namespace DX12AnalysisOptions {
 inline unsigned Parse(std::wstring_view value, std::wstring *unknown = nullptr)
 {
 	unsigned options = 0;
+	const auto reportUnsupported = [unknown](std::wstring_view word, bool partiallySupported) {
+		if (!unknown)
+			return;
+		if (!unknown->empty())
+			unknown->append(L", ");
+		unknown->append(word);
+		if (partiallySupported)
+			unknown->append(L" (unsupported format omitted)");
+	};
 	while (!value.empty()) {
 		const auto end = value.find(L' ');
 		const auto word = value.substr(0, end);
@@ -20,16 +29,17 @@ inline unsigned Parse(std::wstring_view value, std::wstring *unknown = nullptr)
 			bool found = false;
 			for (const auto &[name, option] : FrameAnalysisOptionNames) {
 				const unsigned mask = Bits(option);
-				if (!name || (mask & ~Supported))
-					continue;
-				if (word.size() == std::wstring_view(name).size() && !_wcsnicmp(word.data(), name, word.size())) {
-					options |= mask;
+				if (name && word.size() == std::wstring_view(name).size() && !_wcsnicmp(word.data(), name, word.size())) {
+					const unsigned supported = mask & Supported;
+					options |= supported;
+					if (mask & ~Supported)
+						reportUnsupported(word, supported != 0);
 					found = true;
 					break;
 				}
 			}
-			if (!found && unknown && unknown->empty())
-				unknown->assign(word);
+			if (!found)
+				reportUnsupported(word, false);
 		}
 		if (end == value.npos)
 			break;

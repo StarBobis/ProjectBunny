@@ -21,6 +21,7 @@
 #include "IniGraphicsConstants.h"
 #include "DxgiFormatNames.h"
 #include <cerrno>
+#include <climits>
 
 #include <algorithm>
 #include <bit>
@@ -309,7 +310,7 @@ inline bool IniDocument::LoadFromFile(const wchar_t *path)
 			codePage, 0, bytes.data(), static_cast<int>(bytes.size()),
 			nullptr, 0);
 	}
-	if (length < 0) {
+	if (length == 0 && !bytes.empty()) {
 		mError = L"Unable to decode ini file";
 		return false;
 	}
@@ -513,8 +514,10 @@ inline bool IniDocument::GetInt(const wchar_t *section, const wchar_t *key, int 
 	if (!GetString(section, key, &text))
 		return false;
 	wchar_t *end = nullptr;
-	long parsed = std::wcstol(text.c_str(), &end, 0);
-	if (!end || *IniDocumentText::Trim(end).c_str())
+	errno = 0;
+	const long parsed = std::wcstol(text.c_str(), &end, 0);
+	if (errno == ERANGE || end == text.c_str() || *IniDocumentText::Trim(end).c_str() ||
+	    parsed < INT_MIN || parsed > INT_MAX)
 		return false;
 	if (value)
 		*value = static_cast<int>(parsed);
@@ -917,6 +920,8 @@ static std::shared_ptr<const PreparedResourceReference> PrepareNamedReference(
 
 static bool ParseVertexBufferTarget(const std::wstring &text, uint32_t *slot)
 {
+	// Command-list actions preserve out-of-range slots so binding validation
+	// can reject the draw. Texture overrides bound their own static entries.
 	return MigotoIniCommandListUtils::ParseVertexBufferTarget(text, slot);
 }
 
@@ -1810,7 +1815,7 @@ inline bool MigotoShaderOverrideParser::ParseHash(const std::wstring &text, uint
 	std::wstring trimmed = IniDocumentText::Trim(text);
 	if (trimmed.rfind(L"0x", 0) == 0 || trimmed.rfind(L"0X", 0) == 0)
 		trimmed = trimmed.substr(2);
-	if (trimmed.empty())
+	if (trimmed.empty() || trimmed.size() > 16)
 		return false;
 
 	uint64_t parsed = 0;
@@ -1869,8 +1874,12 @@ inline void MigotoShaderOverrideParser::ParseSections(
 
 			if (key == L"hash") {
 				uint64_t hash = 0;
-				if (!MigotoShaderOverrideParser::ParseHash(entry.value, &hash))
+				if (!MigotoShaderOverrideParser::ParseHash(entry.value, &hash)) {
+					if (warnings)
+						warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+							L" invalid shader hash=" + entry.value + L" (expected up to 16 hexadecimal digits)");
 					continue;
+				}
 				config.hash = hash;
 				hasHash = true;
 				continue;
@@ -2186,7 +2195,6 @@ static bool ParseInt(const std::wstring &text, int *value);
 static bool ParseUInt(const std::wstring &text, uint32_t *value);
 static bool ParseNumericMatch(const std::wstring &text, NumericMatch *match);
 static bool ParseUInt64(const std::wstring &text, uint64_t *value);
-static bool ParseVertexBufferKey(const std::wstring &key, uint32_t *slot);
 static std::wstring ResolveResourceReference(
 	const std::wstring &value, const std::wstring &iniNamespace);
 
@@ -2315,22 +2323,6 @@ inline bool MigotoTextureOverrideParserText::ParseUInt64(const std::wstring &tex
 	return true;
 }
 
-inline bool MigotoTextureOverrideParserText::ParseVertexBufferKey(const std::wstring &key, uint32_t *slot)
-{
-	if (!slot || key.size() < 3 || key[0] != L'v' || key[1] != L'b')
-		return false;
-
-	uint32_t parsed = 0;
-	for (size_t i = 2; i < key.size(); ++i) {
-		if (key[i] < L'0' || key[i] > L'9')
-			return false;
-		parsed = parsed * 10 + static_cast<uint32_t>(key[i] - L'0');
-	}
-
-	*slot = parsed;
-	return true;
-}
-
 inline std::wstring MigotoTextureOverrideParserText::ResolveResourceReference(
 	const std::wstring &value, const std::wstring &iniNamespace)
 {
@@ -2415,7 +2407,7 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			if (key == L"handling") {
 				std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				if (value == L"skip") {
-					config.handlingSkip = true;
+					config.handlingSkip |= branchDepth == 0;
 					CommandListAction action;
 					if (MigotoCommandListParser::ParseActionFromEntry(key, value, &action, &entry)) {
 						MigotoCommandListParser::ResolveActionReferences(&action, entry.iniNamespace);
@@ -2442,7 +2434,8 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			}
 
 			uint32_t vbSlot = 0;
-			if (MigotoTextureOverrideParserText::ParseVertexBufferKey(key, &vbSlot)) {
+			if (MigotoCommandListParserText::ParseVertexBufferTarget(key, &vbSlot) &&
+			    vbSlot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
 				if (MigotoIniCommandListUtils::EqualsI(IniDocumentText::Trim(entry.value), L"null")) {
 					config.explicitNullBindings = true;
 					continue;
@@ -2454,6 +2447,14 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				appendBindingAction(entry, key);
 				continue;
 			}
+			if (key.size() > 2 && key.starts_with(L"vb") &&
+			    std::all_of(key.begin() + 2, key.end(), [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; })) {
+				if (warnings)
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" vertex-buffer slot out of range: " + entry.key);
+				continue;
+			}
+
 
 			if (key == L"match_bind_flags") {
 				hasDimension = true;
@@ -2566,6 +2567,9 @@ inline void MigotoTextureOverrideParser::ParseSections(
 					config.hasCsHash = true;
 				} else {
 					validDimensions = false;
+					if (warnings)
+						warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+							L" invalid cs_hash=" + entry.value + L" (expected up to 16 hexadecimal digits)");
 				}
 				continue;
 			}
@@ -2611,7 +2615,12 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 			if (key == L"cs_palette_gpu_peer") {
-				MigotoTextureOverrideParser::ParseHash(entry.value, &config.nativePaletteGpuPeerRole);
+				if (!MigotoTextureOverrideParser::ParseHash(entry.value, &config.nativePaletteGpuPeerRole)) {
+					validDimensions = false;
+					if (warnings)
+						warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+							L" invalid cs_palette_gpu_peer=" + entry.value);
+				}
 				continue;
 			}
 			if (key == L"cs_palette_recording" || key == L"cs_palette_previous_recording") {

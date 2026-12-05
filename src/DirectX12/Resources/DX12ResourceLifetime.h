@@ -121,6 +121,9 @@ public:
 			tracker);
 		if (SUCCEEDED(hr))
 			tracker->mInstalled = true;
+		else
+			DX12_LOG("DX12ResourceLifetime", "event=install_release_tracker_failed,resource=%p,hr=0x%08lx",
+				resource, static_cast<unsigned long>(hr));
 		tracker->Release();
 		return hr;
 	}
