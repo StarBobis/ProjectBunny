@@ -418,9 +418,6 @@ bool EnsureResourceUavLocked(
 	if (!reuseBuffer) {
 		if (resource->uavResource)
 			RetirePreSkinResourceForCommandList(commandList, resource->uavResource);
-		resource->uavValid = false;
-		resource->uavValidPresent = -1;
-		resource->uavBarrierPending = false;
 		resource->uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 	}
 	resource->uavCpu = cpu;

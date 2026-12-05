@@ -4892,8 +4892,6 @@ bool ApplyPreSkinBindingPatchLocked(
 		commandList->ResourceBarrier(1, &barrier);
 		replacement->uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 	}
-	replacement->uavValid = false;
-	
 	DX12SimulateContext *runtimeState =
 		DX12CommandListRuntime::GetStatePtrFast(commandList);
 	

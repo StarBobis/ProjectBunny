@@ -3225,7 +3225,6 @@ public:
 	UINT byteWidth = 0;
 	UINT stride = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	bool uavBarrierPending = false;
 	bool transitionToVertex = false;
 	D3D12_RESOURCE_STATES stateBefore = D3D12_RESOURCE_STATE_COMMON;
 	bool retained = false;
@@ -3253,10 +3252,6 @@ public:
 		InterlockedDecrement(&gActiveLoadedResourceSnapshots);
 	}
 };
-
-
-void SnapshotIaResourceViewLocked(
-	DX12LoadedResource *resource, DX12IaResourceViewSnapshot *snapshot);
 
 
 void SnapshotIaResourceViewForCommandList(

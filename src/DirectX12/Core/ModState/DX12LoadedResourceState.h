@@ -50,11 +50,6 @@ public:
 	D3D12_CPU_DESCRIPTOR_HANDLE uavCpu = {};
 	D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = {};
 	D3D12_CPU_DESCRIPTOR_HANDLE drawSrvCpu = {};
-	bool uavValid = false;
-	// UAV validity is frame-local. Store its frame epoch instead of walking the
-	// complete resident-resource map at every Present just to clear two booleans.
-	LONG uavValidPresent = -1;
-	bool uavBarrierPending = false;
 	UINT64 uavByteWidth = 0;
 	UINT uavStride = 0;
 	DXGI_FORMAT uavFormat = DXGI_FORMAT_UNKNOWN;
