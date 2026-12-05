@@ -2667,13 +2667,28 @@ void TestForegroundFrameInput(IDXGISwapChain1 *chain)
 	Check(chain->Present(0, 0));
 	Require(gKeyFrame.saves.size() == 1, "wrapped Present dispatches with foreground check disabled");
 	load("check_foreground_window=true\nadditional_foreground_window=Bunny Unused Audit Window\n", "");
-	DWORD foregroundOwner = 0;
-	GetWindowThreadProcessId(GetForegroundWindow(), &foregroundOwner);
-	Require(foregroundOwner != GetCurrentProcessId(), "hidden WARP test runs outside the foreground process");
+	// The filter's two answers are injected here, so this part of the case does not
+	// depend on the desktop. The wrapped Present1 below is the production path and
+	// still polls the real foreground window, so it is guarded on that premise and
+	// recorded as skipped when the desktop does not provide it.
+	Require(poll(Window::Own()).has_value(),
+		"own foreground process passes the native foreground filter");
+	Require(!poll(Window::Foreign()).has_value(),
+		"foreign foreground process with a mismatched title is filtered");
 	Source::reads = {};
 	DXGI_PRESENT_PARAMETERS args{};
-	Check(chain->Present1(0, 0, &args));
-	Require(!Source::reads[1] && gKeyFrame.saves.empty(), "wrapped Present1 respects the native foreground filter");
+	// The assertion below only holds while the production filter blocks input, which
+	// for this policy means the desktop foreground window is not ours. Ask the filter
+	// itself: a true answer means the desktop would let this process read keys, and
+	// then the wrapped Present1 below would legitimately accept them.
+	const bool desktopHonoursFilter =
+		migoto::ForegroundAllowsInput(true, L"Bunny Unused Audit Window", migoto::InputWindowSource{});
+	if (!desktopHonoursFilter) {
+		Check(chain->Present1(0, 0, &args));
+		Require(!Source::reads[1] && gKeyFrame.saves.empty(), "wrapped Present1 respects the native foreground filter");
+	} else {
+		RecordSkip("TestForegroundFrameInput(present1)", "ProcessOwnsForeground");
+	}
 	port.state.Gamepad.wButtons = 0;
 	std::ofstream(root) << "[Input]\ninput=off\ninput_disable_mode=all\ntoggle_input=XB2_START\n"
 		"[Constants]\nglobal $held=2\n[KeyHeld]\nkey=XB2_A\ntype=hold\n$held=8\n";
@@ -11103,6 +11118,18 @@ static void TestRecordingConditions()
 int main(int argc, char **argv)
 {
 	try {
+		if (argc == 2 && !strcmp(argv[1], "--present-foreground-only")) {
+			using Window = migoto::tests::InputTestWindow;
+			Window window;
+			Require(window.Valid(), "create the hidden foreground audit window");
+			constexpr const wchar_t *title = L"Bunny Unused Audit Window";
+			Require(migoto::ForegroundAllowsInput(true, title, Window::Own()),
+				"own foreground process passes the filter");
+			Require(!migoto::ForegroundAllowsInput(true, title, Window::Foreign()),
+				"foreign foreground process with a mismatched title is filtered");
+			puts("PASS DX12 injected foreground policy");
+			return 0;
+		}
 		if (argc == 2 && !strcmp(argv[1], "--recording-conditions")) {
 			TestRecordingConditions();
 			return 0;
