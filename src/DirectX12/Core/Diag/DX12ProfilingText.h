@@ -251,7 +251,6 @@ enum class DX12ProfilingField : int
 	// Pre-skin verdict layers.
 	PreSkinVerdictDispatchHits,
 	PreSkinVerdictEarlyHits,
-	PreSkinVerdictDescriptorHits,
 	PreSkinVerdictResidentHits,
 	PreSkinVerdictTemplateHits,
 	PreSkinVerdictTemplateFingerprintHits,
@@ -390,7 +389,6 @@ inline constexpr DX12ProfilingFieldDef kDX12ProfilingFields[] = {
 
 	{ "Rm.PreSkinVerdictDispatchHits", "VerdictDispatchHits", DX12ProfilingField::PreSkinVerdictDispatchHits, false },
 	{ "Rm.PreSkinVerdictEarlyHits", "VerdictEarlyHits", DX12ProfilingField::PreSkinVerdictEarlyHits, false },
-	{ "Rm.PreSkinVerdictDescriptorHits", "VerdictDescriptorHits", DX12ProfilingField::PreSkinVerdictDescriptorHits, false },
 	{ "Rm.PreSkinVerdictResidentHits", "VerdictResidentHits", DX12ProfilingField::PreSkinVerdictResidentHits, false },
 	{ "Rm.PreSkinVerdictTemplateHits", "VerdictTemplateHits", DX12ProfilingField::PreSkinVerdictTemplateHits, false },
 	{ "Rm.PreSkinVerdictTemplateFingerprintHits", "VerdictTemplateFpHits", DX12ProfilingField::PreSkinVerdictTemplateFingerprintHits, false },
@@ -1154,7 +1152,6 @@ inline void DX12ProfilingText::BuildRatioColumn(
 		const DX12ProfilingField ids[] = {
 			DX12ProfilingField::PreSkinVerdictDispatchHits,
 			DX12ProfilingField::PreSkinVerdictEarlyHits,
-			DX12ProfilingField::PreSkinVerdictDescriptorHits,
 			DX12ProfilingField::PreSkinVerdictResidentHits,
 			DX12ProfilingField::PreSkinVerdictTemplateHits,
 			DX12ProfilingField::PreSkinVerdictTemplateFingerprintHits,

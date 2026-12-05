@@ -904,30 +904,6 @@ public:
 				DX12_DIAG_ELAPSED_US(t0));
 			return;
 		}
-		// Same verdict key, now also requiring the hook's own provenance gates
-		// on the cached snapshot. The identity probe subsumes them; they are
-		// kept so this branch can never accept a state the probe rejected.
-		if (preSkinProbeKeyMatches &&
-			runtimeState->resolvedCompute.bindingsValid &&
-			!runtimeState->resolvedCompute.bindingsUseRootValues &&
-			runtimeState->resolvedCompute.bindingsHeap == runtimeState->cbvSrvUavHeap &&
-			runtimeState->resolvedCompute.bindingsRootSignature ==
-				runtimeState->computeRootSignature &&
-			preSkinIdentityValid &&
-			preSkinVerdictMatchesSnapshot) {
-			probe->applied = false;
-			DX12_PROF_COUNT("Rm.PreSkinPlanCacheLookups");
-			DX12_PROF_COUNT("Rm.PreSkinPlanCacheNegativeHits");
-			DX12_PROF_COUNT("Rm.PreSkinVerdictDescriptorHits");
-			DX12_PROF_CPU_STAGE(
-				"PreSkin",
-				"probe_cache_binding_identity_negative_hit",
-				0,
-				1,
-				DX12_DIAG_ELAPSED_US(t0));
-			return;
-		}
-
 		UINT64 templateStableBindingFingerprint = 0;
 		// No `if (!probe->uavsFound)` guard here: ScratchProbe() clears
 		// uavsFound at the top of every dispatch and nothing between it and this
