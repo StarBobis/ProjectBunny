@@ -586,7 +586,7 @@ public:
 		const uint64_t frameTicks = DX12RuntimeState::BeginPresent();
 		DX12ResourceDumpGpuCopy::DrainRetiredCopies();
 
-		DX12_PROF_FRAME_ENTER(wrapper, swapChain);
+		const auto frameTiming = DX12DiagProf::FrameEnter();
 		DX12_DIAG_QPC(sliceBegin);
 		// Load even on the skipAll path, before sampling keys under the new input policy.
 		DX12Runtime::PreparePresent();
@@ -643,7 +643,7 @@ public:
 					DX12ModProcessIdleFrameKeys(swapChain, input);
 			DX12HotPathState::Update();
 			DX12_PROF_ADD_US("Present.post_original_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
-			DX12_PROF_FRAME_LEAVE(wrapper, swapChain, skipHr);
+			DX12DiagProf::FrameLeave(frameTiming, wrapper, swapChain, skipHr);
 			DX12ModRunPresentPhase(swapChain, presentCall, true);
 			return skipHr;
 		}
@@ -690,7 +690,7 @@ public:
 				DX12_PROF_STAGE_END(Present);
 			if (dumpShaders)
 				DXGIHookRuntime::FinishShaderDumpCapture();
-			DX12_PROF_FRAME_LEAVE(wrapper, swapChain, hr);
+			DX12DiagProf::FrameLeave(frameTiming, wrapper, swapChain, hr);
 			DX12ModRunPresentPhase(swapChain, presentCall, true);
 			DX12MarkStage("present_leave");
 			return hr;
@@ -713,7 +713,7 @@ public:
 		if constexpr (!Extended)
 			DX12_PROF_STAGE_END(Present);
 		DX12_PROF_ADD_US("Present.profiling_and_hotpath_flush", DX12_DIAG_ELAPSED_US(sliceBegin));
-		DX12_PROF_FRAME_LEAVE(wrapper, swapChain, hr);
+		DX12DiagProf::FrameLeave(frameTiming, wrapper, swapChain, hr);
 		DX12MarkStage("present_leave");
 		return hr;
 	}
@@ -1542,13 +1542,13 @@ public:
 		// view. Keep the DX12 resident IA capture, but avoid constructing two
 		// full temporary view arrays and walking both redirect pipelines.
 		bool hasStaticReplacements = false;
-		bool hasPreSkinResizeBindings = false;
+		bool hasPreSkinResizeTargets = false;
 		{
 			DX12_PROF_STAGE_SCOPE(IaBindRedirectPredicates);
 			hasStaticReplacements = DX12HasStaticIaReplacements();
-			hasPreSkinResizeBindings = DX12ModHasPreSkinOutputResizeBindings();
+			hasPreSkinResizeTargets = DX12ModHasPreSkinIaRedirectTargets();
 		}
-		if (!hasStaticReplacements && !hasPreSkinResizeBindings) {
+		if (!hasStaticReplacements && !hasPreSkinResizeTargets) {
 			DX12_PROF_COUNT("Rm.IaBindFastPath");
 			bool changed = false;
 			{

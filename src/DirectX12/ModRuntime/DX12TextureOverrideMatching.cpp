@@ -2430,7 +2430,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 		}
 	}
 
-	DX12LoadedResource *resource = EnsureLoadedResourceForPreSkin(device, resourceName);
+	const auto resource = EnsureLoadedResourceForPreSkin(device, resourceName);
 	if (!resource)
 		return false;
 	UINT stride = resource->stride ? resource->stride : 4;
@@ -2443,7 +2443,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	std::string kind(DescriptorKind::SRV);
 
 	if (target.kind == Bunny::CommandListTargetKind::ShaderResource) {
-		if (!EnsureResourceSrvLocked(device, resource, stride, 0, viewFormat))
+		if (!EnsureResourceSrvLocked(device, resource.Get(), stride, 0, viewFormat))
 			return false;
 		bindingResource = resource->srvResource ? resource->srvResource : resource->resource;
 		viewBytes = resource->srvByteWidth ? resource->srvByteWidth : resource->byteWidth;
@@ -2453,7 +2453,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	} else if (target.kind == Bunny::CommandListTargetKind::ConstantBuffer) {
 		kind = std::string(DescriptorKind::CBV);
 	} else if (target.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
-		if (!EnsureResourceUavLocked(device, commandList, resource, stride, 0, true, nullptr, viewFormat))
+		if (!EnsureResourceUavLocked(device, commandList, resource.Get(), stride, 0, true, nullptr, viewFormat))
 			return false;
 		bindingResource = resource->uavResource ? resource->uavResource : resource->resource;
 		viewBytes = resource->uavByteWidth ? resource->uavByteWidth : resource->byteWidth;

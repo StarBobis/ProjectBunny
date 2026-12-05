@@ -18,6 +18,7 @@ SRWLOCK gResourceLock = SRWLOCK_INIT;
 SRWLOCK gDescriptorLock = SRWLOCK_INIT;
 std::shared_mutex gDescriptorHistoryLock;
 std::vector<RootSignatureRecord> gRootSignatures;
+static UINT gRootSignatureRecordVersion = 0;
 std::deque<DescriptorHeapRecord> gDescriptorHeaps;
 std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
 std::unordered_map<ID3D12DescriptorHeap*, size_t> gDescriptorHeapByPtr;
@@ -1493,6 +1494,23 @@ bool DescriptorValueUnchanged(SIZE_T cpuHandle, UINT64 valueId)
 }
 
 
+void DX12StoreRootSignatureRecord(RootSignatureRecord record)
+{
+	AcquireSRWLockExclusive(&gDescriptorLock);
+	if (++gRootSignatureRecordVersion == 0)
+		++gRootSignatureRecordVersion;
+	record.version = gRootSignatureRecordVersion;
+	const auto found = gRootSignatureByPtr.find(record.rootSignature);
+	if (found != gRootSignatureByPtr.end()) {
+		gRootSignatures[found->second] = std::move(record);
+	} else {
+		gRootSignatureByPtr[record.rootSignature] = gRootSignatures.size();
+		gRootSignatures.push_back(std::move(record));
+	}
+	ReleaseSRWLockExclusive(&gDescriptorLock);
+}
+
+
 void DX12RecordRootSignatureImmediate(
 	ID3D12RootSignature *rootSignature,
 	UINT nodeMask,
@@ -1509,16 +1527,7 @@ void DX12RecordRootSignatureImmediate(
 	record.nodeMask = nodeMask;
 	ParseRootSignatureBlob(&record, blob, blobLength);
 
-	AcquireSRWLockExclusive(&gDescriptorLock);
-	auto found = gRootSignatureByPtr.find(record.rootSignature);
-	if (found != gRootSignatureByPtr.end()) {
-		gRootSignatures[found->second] = std::move(record);
-	}
-	else {
-		gRootSignatureByPtr[record.rootSignature] = gRootSignatures.size();
-		gRootSignatures.push_back(std::move(record));
-	}
-	ReleaseSRWLockExclusive(&gDescriptorLock);
+	DX12StoreRootSignatureRecord(std::move(record));
 }
 
 void DX12PrimeDescriptorHistoryForHunting()
@@ -1859,6 +1868,19 @@ bool DX12GetResourceCurrentState(
 	ReleaseSRWLockShared(&gResourceLock);
 	return known;
 }
+
+UINT DX12GetRootSignatureVersion(ID3D12RootSignature *rootSignature)
+{
+	if (!rootSignature)
+		return 0;
+	AcquireSRWLockShared(&gDescriptorLock);
+	const auto found = gRootSignatureByPtr.find(rootSignature);
+	const UINT version = found != gRootSignatureByPtr.end() && found->second < gRootSignatures.size() ?
+		gRootSignatures[found->second].version : 0;
+	ReleaseSRWLockShared(&gDescriptorLock);
+	return version;
+}
+
 
 bool DX12GetRootSignatureSummary(
 	ID3D12RootSignature *rootSignature, DX12RootSignatureSummary *summary)

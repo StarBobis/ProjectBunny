@@ -136,27 +136,16 @@ static bool RuntimeResolveHeapRecord(
 	// probes in a window) even though the record was reachable through the
 	// authoritative resolve. Fall back to it rather than reject, and keep the
 	// pre-fallback miss visible so a genuine dangling record is still countable.
-	{
-		size_t heapIndex = 0;
-		UINT resolvedSlot = 0;
-		if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlot(
-				cpuHandle,
-				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-				&heapIndex,
-				&resolvedSlot) ||
-				resolvedSlot != slot) {
-			DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordUnresolved");
-			return false;
-		}
-		DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordCacheMiss");
-		DescriptorHeapRecord &heap = gDescriptorHeaps[heapIndex];
-		if (!heap.stateLocks || !heap.stateLocks->IsActive()) {
-			DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordUnresolved");
-			return false;
-		}
-		*stateLocks = heap.stateLocks.get();
-		return true;
+	if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(
+			cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &resolved) ||
+		resolved.slot != slot || !resolved.heap || !resolved.heap->stateLocks ||
+		!resolved.heap->stateLocks->IsActive()) {
+		DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordUnresolved");
+		return false;
 	}
+	DX12_PROF_COUNT("Rm.PreSkinValidateHeapRecordCacheMiss");
+	*stateLocks = resolved.heap->stateLocks.get();
+	return true;
 }
 
 static bool RuntimeReadSlotIdentitiesFast(
@@ -1825,12 +1814,8 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 	}
 	DX12_PROF_STAGE_END(BindSnapshot);
 
-	// Cache root signature summary per ID3D12RootSignature* pointer.
-	// Parse the blob once, reuse across all dispatches with the same signature.
-	// Thread-local: the summary only changes on a root-signature/PSO transition,
-	// so per-thread caching removes the global SRW lock + shared unordered_map
-	// lookup from the per-dispatch PreSkin hot path. Reloads invalidate via the
-	// reload generation, matching the surrounding resident-state pattern.
+	// Reuse the parsed layout until the root signature is re-registered or the
+	// configuration reloads. A new object can reuse a destroyed object's address.
 	static thread_local std::unordered_map<ID3D12RootSignature*, DX12RootSignatureSummary> s_rootSigCache;
 	static thread_local UINT64 s_rootSigCacheReloadGen = 0;
 	UINT64 reloadGen = DX12ModGetReloadGeneration();
@@ -1850,26 +1835,18 @@ bool DX12BindingTracker::CollectPreSkinBindings(
 			computeRootSig = psoRootSignature;
 		}
 	}
-	DX12RootSignatureSummary rootSignatureSummary;
 	const DX12RootSignatureSummary *cachedSummary = nullptr;
 	if (computeRootSig) {
-		std::unordered_map<ID3D12RootSignature*, DX12RootSignatureSummary>::const_iterator sigIt =
-			s_rootSigCache.find(computeRootSig);
-		if (sigIt != s_rootSigCache.end()) {
-			// Point straight at the cached entry instead of deep-copying it.
-			// DX12RootSignatureSummary owns a vector of parameter summaries that
-			// each own a vector of ranges, so the copy cost a dozen allocations
-			// per dispatch for a structure that is only read through the
-			// pointer below. Nothing inserts into s_rootSigCache after this
-			// point on the hit path, so the reference cannot be invalidated.
+		const auto sigIt = s_rootSigCache.find(computeRootSig);
+		if (sigIt != s_rootSigCache.end() &&
+			sigIt->second.version == DX12GetRootSignatureVersion(computeRootSig)) {
 			cachedSummary = &sigIt->second;
 		} else {
+			if (sigIt != s_rootSigCache.end())
+				s_rootSigCache.erase(sigIt);
 			DX12RootSignatureSummary parsed;
-			if (DX12GetRootSignatureSummary(computeRootSig, &parsed)) {
-				s_rootSigCache[computeRootSig] = parsed;
-				rootSignatureSummary = parsed;
-				cachedSummary = &rootSignatureSummary;
-			}
+			if (DX12GetRootSignatureSummary(computeRootSig, &parsed))
+				cachedSummary = &s_rootSigCache.emplace(computeRootSig, std::move(parsed)).first->second;
 		}
 	}
 	const bool hasParsedRootSignatureSummary =

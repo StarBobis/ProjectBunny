@@ -93,9 +93,8 @@ public:
 		version_->value.store(0, std::memory_order_release);
 	}
 
-	// Dense slot arrays are materialized once per heap lifetime and then
-	// stable; a release store here publishes that readiness so lock-free
-	// writers/readers can touch slots/occupied without the shard locks.
+	// Publish when the dense slot arrays are ready. Access to their records
+	// and occupancy uses the slot's shard lock.
 	bool IsMaterialized() const
 	{
 		return materialized_.load(std::memory_order_acquire);

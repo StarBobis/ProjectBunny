@@ -38,7 +38,7 @@ void TestTextureRingPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 	const auto sample = [&](List &list, const wchar_t *selector, UINT index) {
 		run(list, selector);
 		run(list, L"CustomShaderSamplePaint");
-		const auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourcePoolOutput");
+		const auto output = EnsureLoadedResourceForPreSkin(device, L"ResourcePoolOutput");
 		Require(output && output->uavResource, "sample a pool selection into a GPU output");
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Transition = {output->uavResource, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};

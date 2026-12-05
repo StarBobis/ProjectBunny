@@ -5,6 +5,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include <Shlwapi.h>
+#include <algorithm>
 #include <crtdbg.h>
 #include <stdlib.h>
 
@@ -464,15 +465,25 @@ namespace
 
 	void RestoreMainD3D12Imports()
 	{
-		while (gImportRedirectCount) {
-			const auto &entry = gImportRedirects[--gImportRedirectCount];
-			DWORD protection = 0;
-			if (!VirtualProtect(entry.slot, sizeof(*entry.slot), PAGE_READWRITE, &protection))
-				continue;
-			// Do not overwrite a hook installed after ours.
-			InterlockedCompareExchangePointer(entry.slot, entry.original, entry.replacement);
-			DWORD ignored = 0;
-			VirtualProtect(entry.slot, sizeof(*entry.slot), protection, &ignored);
+		// A transient protection failure keeps its record for one more pass.
+		for (unsigned pass = 0; pass != 2 && gImportRedirectCount != 0; ++pass) {
+			for (size_t index = gImportRedirectCount; index != 0; --index) {
+				auto &entry = gImportRedirects[index - 1];
+				DWORD protection = 0;
+				if (!VirtualProtect(entry.slot, sizeof(*entry.slot), PAGE_READWRITE, &protection)) {
+					DX12_LOG_FLUSH("DX12ImportRedirect", "event=restore_protect_failed,slot=%p,error=%lu",
+						entry.slot, GetLastError());
+					continue;
+				}
+				// Preserve any newer hook that already replaced this redirect.
+				InterlockedCompareExchangePointer(entry.slot, entry.original, entry.replacement);
+				DWORD ignored = 0;
+				VirtualProtect(entry.slot, sizeof(*entry.slot), protection, &ignored);
+				entry = {};
+			}
+			const auto end = std::remove_if(gImportRedirects, gImportRedirects + gImportRedirectCount,
+				[](const D3D12ImportRedirect &entry) { return entry.slot == nullptr; });
+			gImportRedirectCount = static_cast<size_t>(end - gImportRedirects);
 		}
 	}
 }

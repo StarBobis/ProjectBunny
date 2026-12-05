@@ -298,6 +298,7 @@ public:
 	uint64_t matchCs = 0;
 	uint32_t overrideByteStride = 0;
 	uint32_t overrideVertexCount = 0;
+	std::optional<std::vector<uint32_t>> preSkinVertexCountOffsets;
 	UINT64 overrideByteWidth = 0;
 	uint32_t uavByteStride = 0;
 	UINT64 overrideNumElements = 0;
@@ -368,7 +369,8 @@ inline std::unordered_map<UINT64, DX12PreSkinUavMatchCacheEntry> gPreSkinUavMatc
 
 inline constexpr size_t MaxPreSkinUavMatchCacheEntries = 4096;
 
-inline size_t gPreSkinUavMatchCacheGrowthBudget = MaxPreSkinUavMatchCacheEntries;
+inline std::array<UINT64, MaxPreSkinUavMatchCacheEntries> gPreSkinUavMatchCacheOrder{};
+inline size_t gPreSkinUavMatchCacheNextSlot = 0;
 
 inline SRWLOCK gPreSkinUavMatchCacheLock = SRWLOCK_INIT;
 
@@ -678,14 +680,17 @@ public:
 class DX12LoadedResource;
 
 
-class DX12PreSkinSrvPositiveCacheValue
-
+struct DX12LoadedSrvView
 {
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu = {};
+};
 
-public:
-	DX12LoadedResource *resource = nullptr;
-	UINT elementStride = 0;
-	UINT64 srvByteWidth = 0;
+struct DX12PreSkinSrvPositiveCacheValue
+{
+	DX12LoadedSrvView view;
+	UINT64 reloadGeneration = 0;
 };
 
 
@@ -832,21 +837,18 @@ inline std::unordered_map<std::wstring, std::vector<std::wstring>> gExplicitMatc
 // be textually included after this point.
 
 
-class DX12RetiredLoadedResource
+class DX12RetiredLoadedResourceBatch
 
 {
 
 public:
-	DX12LoadedResource resource;
+	decltype(gLoadedResources) resources;
 	LONG retirePresent = 0;
 };
 
-inline std::vector<DX12RetiredLoadedResource> gRetiredLoadedResources;
+inline std::vector<DX12RetiredLoadedResourceBatch> gRetiredLoadedResources;
 
 inline constexpr LONG RetiredLoadedResourcePresentDelay = 8;
-
-inline volatile LONG gActiveLoadedResourceSnapshots = 0;
-
 
 class DX12ResidentResourceBuildResult
 {
@@ -2301,10 +2303,6 @@ bool StoreLoadedResourceResultLocked(
 bool EnsureLoadedResourceForCommandList(ID3D12Device *device, const std::wstring &name, DX12BufferProperties *properties = nullptr);
 
 
-DX12LoadedResource *EnsureLoadedResourceForPreSkin(
-	ID3D12Device *device, const std::wstring &name);
-
-
 bool EnsureResourceUavLocked(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	DX12LoadedResource *resource, UINT elementStride, UINT64 minByteWidth = 0,
@@ -2315,7 +2313,8 @@ bool EnsureResourceUavLocked(
 
 bool EnsureResourceSrvLocked(
 	ID3D12Device *device, DX12LoadedResource *resource, UINT elementStride,
-	UINT64 minByteWidth = 0, DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN);
+	UINT64 minByteWidth = 0, DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN,
+	DX12LoadedSrvView *view = nullptr);
 
 
 

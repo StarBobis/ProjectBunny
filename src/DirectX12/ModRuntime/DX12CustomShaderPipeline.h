@@ -313,7 +313,7 @@ public:
 		case DX12CustomShaderCull::Back: default: rasterizer->CullMode = D3D12_CULL_MODE_BACK; break;
 		}
 		rasterizer->FrontCounterClockwise =
-			spec.hasFrontDirection && spec.frontClockwise ? TRUE : FALSE;
+			spec.hasFrontDirection && !spec.frontClockwise ? TRUE : FALSE;
 		rasterizer->DepthBias = 0;
 		rasterizer->DepthBiasClamp = 0.0f;
 		rasterizer->SlopeScaledDepthBias = 0.0f;

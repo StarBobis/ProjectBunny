@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 struct DX12BufferProperties
 {
@@ -91,7 +92,39 @@ inline std::unordered_map<std::wstring, DX12LoadedResource> gLoadedResources;
 void ReleaseLoadedResourceObjects(DX12LoadedResource *resource);
 
 
-// Get (or create) the resident record for a [ResourceX] section, loading it on
-// first use. Defined in ModRuntime/DX12LoadedResources.cpp.
-DX12LoadedResource *EnsureLoadedResourceForPreSkin(
+inline volatile LONG gActiveLoadedResourceSnapshots = 0;
+
+// A borrowed map record survives a reload while this read handle is alive.
+class DX12LoadedResourceRead
+{
+public:
+	DX12LoadedResourceRead() = default;
+	DX12LoadedResourceRead(DX12LoadedResourceRead &&other) noexcept
+		: mResource(std::exchange(other.mResource, nullptr)) {}
+	~DX12LoadedResourceRead()
+	{
+		if (mResource)
+			InterlockedDecrement(&gActiveLoadedResourceSnapshots);
+	}
+
+	DX12LoadedResource *Get() const { return mResource; }
+	DX12LoadedResource &operator*() const { return *mResource; }
+	DX12LoadedResource *operator->() const { return mResource; }
+	explicit operator bool() const { return mResource != nullptr; }
+
+private:
+	friend DX12LoadedResourceRead EnsureLoadedResourceForPreSkin(
+		ID3D12Device *device, const std::wstring &name);
+
+	explicit DX12LoadedResourceRead(DX12LoadedResource *resource) : mResource(resource)
+	{
+		if (mResource)
+			InterlockedIncrement(&gActiveLoadedResourceSnapshots);
+	}
+
+	DX12LoadedResource *mResource = nullptr;
+};
+
+// Get (or create) the resident record for a [ResourceX] section.
+DX12LoadedResourceRead EnsureLoadedResourceForPreSkin(
 	ID3D12Device *device, const std::wstring &name);

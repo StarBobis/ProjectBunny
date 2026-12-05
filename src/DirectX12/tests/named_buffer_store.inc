@@ -77,7 +77,7 @@ void TestNamedBufferStore(ID3D12Device *device, ID3D12Device *wrapped, const std
 			fprintf(stderr, "Store[%u] groups=%g expected=%g untouched=%g locked=%g edge=%g initial=%g undeclared=%d\n",
 				index, variable(L"$groups"), expected, variable(L"$untouched"), variable(L"$locked"), variable(L"$edge"), variable(L"$initial"), missing);
 		Require(correct, "the next INI expression observes the current stored float and preserves rejected destinations");
-		auto *count = EnsureLoadedResourceForPreSkin(device, L"ResourceStoreCount");
+		auto count = EnsureLoadedResourceForPreSkin(device, L"ResourceStoreCount");
 		Require(count && count->uavResource, "shader ran using the stored float");
 		D3D12_RESOURCE_BARRIER transition{};
 		transition.Transition = {count->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,

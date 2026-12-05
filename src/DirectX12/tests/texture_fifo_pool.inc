@@ -93,7 +93,7 @@ void TestTextureFifoPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 2 * bytes);
 	const auto sample = [&](List &list, UINT64 destination) {
 		run(list, L"CustomShaderSampleFifo");
-		const auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourceOutputFifo");
+		const auto output = EnsureLoadedResourceForPreSkin(device, L"ResourceOutputFifo");
 		Require(output && output->uavResource, "FIFO sample shader writes its UAV");
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Transition = {output->uavResource, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};

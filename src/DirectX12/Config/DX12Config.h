@@ -2091,6 +2091,7 @@ public:
 	bool hasCsHash = false;
 	std::map<uint32_t, uint32_t> preSkinMatchCsSrvHashes;
 	std::map<uint32_t, std::wstring> preSkinCsSrvResources;
+	std::optional<std::vector<uint32_t>> preSkinVertexCountOffsets;
 	bool nativePaletteDrawCapture = false;
 	bool nativePaletteGpuHistory = false;
 	uint32_t nativePaletteGpuPeerRole = 0;
@@ -2569,6 +2570,28 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 
+			if (key == L"original_vertex_count_offset") {
+				auto &offsets = config.preSkinVertexCountOffsets.emplace();
+				for (size_t start = 0; ; ) {
+					const size_t separator = entry.value.find(L',', start);
+					const auto token = IniDocumentText::Trim(entry.value.substr(start,
+						separator == std::wstring::npos ? separator : separator - start));
+					uint32_t offset = 0;
+					if (token.empty() || token.front() == L'-' ||
+						!MigotoTextureOverrideParserText::ParseUInt(token, &offset) ||
+						offset % sizeof(uint32_t)) {
+						offsets.clear();
+						if (warnings)
+							warnings->push_back(L"Invalid original_vertex_count_offset in [" + section.name + L"]");
+						break;
+					}
+					offsets.push_back(offset);
+					if (separator == std::wstring::npos)
+						break;
+					start = separator + 1;
+				}
+				continue;
+			}
 			if (key == L"match_uav_bytes") {
 				validDimensions = false;
 				uint64_t value = 0;

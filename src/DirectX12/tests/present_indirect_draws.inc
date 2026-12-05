@@ -34,8 +34,8 @@ void TestPresentIndirectDraws(ID3D12Device *device, ID3D12CommandQueue *queue, I
 	// A plain Buffer can later acquire a UAV; its immutable seed would paint white.
 	{
 		List recording(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
-		auto *promoted = EnsureLoadedResourceForPreSkin(device, L"ResourcePromoted");
-		Require(promoted && EnsureResourceUavLocked(device, recording.list.Get(), promoted, sizeof(UINT), 0, true),
+		auto promoted = EnsureLoadedResourceForPreSkin(device, L"ResourcePromoted");
+		Require(promoted && EnsureResourceUavLocked(device, recording.list.Get(), promoted.Get(), sizeof(UINT), 0, true),
 			"promote a file-backed argument buffer to a writable resource");
 		Check(recording.list->Close());
 	}

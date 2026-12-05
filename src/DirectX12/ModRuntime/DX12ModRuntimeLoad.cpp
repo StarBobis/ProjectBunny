@@ -217,6 +217,7 @@ std::vector<DX12VertexLimitRaiseConfig> CollectVertexLimitRaiseConfigs(
 			out.matchCs = config.csHash;
 			out.overrideByteStride = config.overrideByteStride;
 			out.overrideVertexCount = config.overrideVertexCount;
+			out.preSkinVertexCountOffsets = config.preSkinVertexCountOffsets;
 			out.overrideByteWidth = config.overrideByteWidth;
 			out.uavByteStride = config.uavByteStride;
 			out.overrideNumElements = config.overrideNumElements;
@@ -491,10 +492,14 @@ void DX12ModMaybeRunDeferredInitialLoad()
 		DX12ModRefreshRuntimeStateAfterReload();
 
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	if (ok)
+	if (ok) {
 		gPendingInitialConfigPath.clear();
-	else
+	} else {
 		gPendingInitialConfigPath = configPath;
+		// Reuse the startup delay for a failed load so Present cannot retry it every frame.
+		gDeferredInitialModLoadStartTick = GetTickCount();
+	}
+	InterlockedExchange(&gDeferredInitialModLoadState, ok ? 0 : 1);
 	ReleaseSRWLockExclusive(&gModLock);
 
 	DX12_LOG("DX12ModRuntimeDeferredLoad",
@@ -502,7 +507,6 @@ void DX12ModMaybeRunDeferredInitialLoad()
 		ok ? "ok" : "failed",
 		DX12RuntimeState::GetPresentCount(),
 		GetTickCount() - startTick);
-	InterlockedExchange(&gDeferredInitialModLoadState, ok ? 0 : 1);
 }
 
 
@@ -2314,15 +2318,17 @@ bool DX12ModRuntimeLoad(
 	ReleaseLoadedResourcesLocked();
 	gShaderOverridePsoMatchCache.clear();
 	gPresentCommandListExecutedPresent = -1;
+	decltype(gPreSkinSrvPositiveCache) discardedSrvViews;
 	AcquireSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 	gPreSkinSrvNegativeCache.clear();
-	gPreSkinSrvPositiveCache.clear();
+	discardedSrvViews.swap(gPreSkinSrvPositiveCache);
 	ReleaseSRWLockExclusive(&gPreSkinSrvProbeCacheLock);
 	AcquireSRWLockExclusive(&gPreSkinDescriptorPatchAbortLock);
 	gPreSkinDescriptorPatchAbortCache.clear();
 	ReleaseSRWLockExclusive(&gPreSkinDescriptorPatchAbortLock);
 	AcquireSRWLockExclusive(&gPreSkinUavMatchCacheLock);
 	gPreSkinUavMatchCache.clear();
+	gPreSkinUavMatchCacheNextSlot = 0;
 	ReleaseSRWLockExclusive(&gPreSkinUavMatchCacheLock);
 	ClearPreSkinStickyMatchCache();
 	BumpPreSkinActiveGeneration();
@@ -2389,6 +2395,7 @@ bool DX12ModRuntimeLoad(
 	}
 	ReleaseSRWLockExclusive(&gModLock);
 	computeBindings.unlock();
+	discardedSrvViews.clear();
 	bool mcpEnabled = false;
 	iniLoad.document.GetBool(L"System", L"mcp_enabled", &mcpEnabled);
 	DX12Mcp::Configure(mcpEnabled);

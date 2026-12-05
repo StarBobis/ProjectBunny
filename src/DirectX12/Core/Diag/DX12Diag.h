@@ -634,51 +634,54 @@ public:
 	// present-to-present interval of its own, and the next real frame's
 	// interval is measured from the last real frame's present, not from the
 	// generated one in between.
-	static void FrameEnter(const char *api, void *swapChain)
+	struct FrameTiming
+	{
+		LONGLONG enterQpc = 0;
+		LONG64 frameIntervalUs = 0;
+		LONG64 outsideUs = 0;
+		bool countsAsFrame = false;
+	};
+
+	static FrameTiming FrameEnter()
 	{
 		if (!FrameTelemetryEnabled())
-			return;
-		(void)api;
-		(void)swapChain;
+			return {};
+
+		AcquireSRWLockExclusive(&sFrameLock);
 		const LONGLONG now = QpcNow();
 		const LONG workItems = DX12RuntimeState::FrameWorkItems();
-		sCurrentFrameHasWork = workItems != sLastFrameWorkItems;
+		const bool countsAsFrame = workItems != sLastFrameWorkItems;
 		sLastFrameWorkItems = workItems;
-		if (!sCurrentFrameHasWork) {
-			// The clock still moves so a later real frame measures from the
-			// present that actually opened its frame.
-			InterlockedExchange64(&sLastPresentEnterQpc, now);
-			InterlockedExchange64(&sCurrentPresentEnterQpc, now);
-			return;
+		if (countsAsFrame) {
+			sLastFrameIntervalUs = sLastPresentEnterQpc > 0 ?
+				DeltaUs(sLastPresentEnterQpc, now) : 0;
+			sLastOutsideUs = sLastPresentLeaveQpc > 0 ?
+				DeltaUs(sLastPresentLeaveQpc, now) : 0;
 		}
-		const LONGLONG previousEnter =
-			InterlockedExchange64(&sLastPresentEnterQpc, now);
-		const LONGLONG previousLeave = ReadLong64(&sLastPresentLeaveQpc);
-		sCurrentFrameIntervalUs = previousEnter > 0 ? DeltaUs(previousEnter, now) : 0;
-		sCurrentOutsideUs = previousLeave > 0 ? DeltaUs(previousLeave, now) : 0;
-		InterlockedExchange64(&sCurrentPresentEnterQpc, now);
-		if (Enabled())
+		sLastPresentEnterQpc = now;
+		const FrameTiming timing{now, sLastFrameIntervalUs, sLastOutsideUs, countsAsFrame};
+		ReleaseSRWLockExclusive(&sFrameLock);
+		if (countsAsFrame && Enabled())
 			Count("Present.enter");
+		return timing;
 	}
 
-	static void FrameLeave(const char *api, void *swapChain, HRESULT hr)
+	static void FrameLeave(const FrameTiming &timing, const char *api, void *swapChain, HRESULT hr)
 	{
-		if (!FrameTelemetryEnabled())
+		if (!timing.enterQpc || !FrameTelemetryEnabled())
 			return;
 		const LONGLONG now = QpcNow();
-		const LONGLONG enter = InterlockedCompareExchange64(&sCurrentPresentEnterQpc, 0, 0);
 
 		DX12DiagFrameRecord record;
 		record.api = api;
 		record.swapChain = swapChain;
 		record.hr = static_cast<LONG>(hr);
-				record.frameIntervalUs = sCurrentFrameIntervalUs;
-		record.outsideUs = sCurrentOutsideUs;
-		record.presentWallUs = enter > 0 ? DeltaUs(enter, now) : 0;
+		record.frameIntervalUs = timing.frameIntervalUs;
+		record.outsideUs = timing.outsideUs;
+		record.presentWallUs = DeltaUs(timing.enterQpc, now);
 		record.present = DX12RuntimeState::GetPresentCount();
-		record.countsAsFrame = sCurrentFrameHasWork;
+		record.countsAsFrame = timing.countsAsFrame;
 
-		InterlockedExchange64(&sLastPresentLeaveQpc, now);
 		// The frame record is pushed for every present - the present-wall and
 		// the frame-wall maxima have to see the generated one too - but the
 		// record carries whether it counts as a frame, and the accumulator obeys
@@ -691,7 +694,7 @@ public:
 		// presentPerFrameCountersUs column reports something real: it used to
 		// look up a bucket nothing ever recorded, so it was always zero.
 		const LONGLONG plumbingStart = timed ? QpcNow() : 0;
-		PushFrameRecord(record);
+		PushFrameRecord(record, now);
 		// Publish this thread's log lines before the writer drains the ring,
 		// so the frame's own lines precede its summary block in the file.
 		// Non-TIMING builds never queue lines, and Flush() only wakes the
@@ -834,24 +837,28 @@ private:
 			--sNestDepth;
 	}
 
-	// --- frame ring (SPSC: render thread produces, writer thread consumes) ---
-	static void PushFrameRecord(const DX12DiagFrameRecord &record)
+	// Serialize producers. The writer observes complete records through the
+	// write cursor and releases a slot only after consuming its record.
+	static void PushFrameRecord(const DX12DiagFrameRecord &record, LONGLONG leaveQpc)
 	{
-		const LONG write = sFrameRingWrite;
-		if (write - ReadLong(&sFrameRingRead) >= static_cast<LONG>(kFrameRingCapacity)) {
+		AcquireSRWLockExclusive(&sFrameLock);
+		sLastPresentLeaveQpc = (std::max)(sLastPresentLeaveQpc, leaveQpc);
+		const UINT write = sFrameRingWrite.load(std::memory_order_relaxed);
+		if (write - sFrameRingRead.load(std::memory_order_acquire) == kFrameRingCapacity) {
 			InterlockedIncrement(&sFrameSummariesDropped);
-			return;
+		} else {
+			sFrameRing[write % kFrameRingCapacity] = record;
+			sFrameRingWrite.store(write + 1, std::memory_order_release);
 		}
-		sFrameRing[write % kFrameRingCapacity] = record;
-		InterlockedExchange(&sFrameRingWrite, write + 1);
+		ReleaseSRWLockExclusive(&sFrameLock);
 	}
 
 	static void PumpFrameRing(bool force)
 	{
 		std::string pulses;
 		for (;;) {
-			const LONG read = sFrameRingRead;
-			if (read == InterlockedCompareExchange(&sFrameRingWrite, 0, 0))
+			const UINT read = sFrameRingRead.load(std::memory_order_relaxed);
+			if (read == sFrameRingWrite.load(std::memory_order_acquire))
 				break;
 			AccumulateWindow(sFrameRing[read % kFrameRingCapacity]);
 			// One lightweight per-frame pulse line, mirroring the legacy
@@ -859,7 +866,7 @@ private:
 			// just accumulated).
 			if (sWindowLast.emitPulse)
 				EmitFramePulse(pulses);
-			InterlockedExchange(&sFrameRingRead, read + 1);
+			sFrameRingRead.store(read + 1, std::memory_order_release);
 		}
 		if (!pulses.empty())
 			DX12DiagLog::WriteDirect(pulses.data(), pulses.size());
@@ -968,19 +975,16 @@ private:
 
 	static constexpr UINT kFrameRingCapacity = 16;
 	inline static DX12DiagFrameRecord sFrameRing[kFrameRingCapacity] = {};
-	inline static volatile LONG sFrameRingWrite = 0;
-	inline static volatile LONG sFrameRingRead = 0;
+	inline static std::atomic<UINT> sFrameRingWrite{0};
+	inline static std::atomic<UINT> sFrameRingRead{0};
 	inline static volatile LONG sFrameSummariesDropped = 0;
 
-	inline static volatile LONG64 sLastPresentEnterQpc = 0;
-	inline static volatile LONG64 sLastPresentLeaveQpc = 0;
-	inline static volatile LONG64 sCurrentPresentEnterQpc = 0;
-	inline static LONG64 sCurrentFrameIntervalUs = 0;
-	inline static LONG64 sCurrentOutsideUs = 0;
-	// Frame work recorded as of the previous present, and whether the present
-	// being processed opened a new game frame. See FrameEnter.
+	inline static SRWLOCK sFrameLock = SRWLOCK_INIT;
+	inline static LONG64 sLastPresentEnterQpc = 0;
+	inline static LONG64 sLastPresentLeaveQpc = 0;
+	inline static LONG64 sLastFrameIntervalUs = 0;
+	inline static LONG64 sLastOutsideUs = 0;
 	inline static LONG sLastFrameWorkItems = 0;
-	inline static bool sCurrentFrameHasWork = true;
 
 	inline static LONG sWindowFrames = 0;
 	inline static LONG sWindowExtraPresents = 0;
@@ -1041,6 +1045,14 @@ inline bool DX12DiagLog::Open()
 	// file and creates no thread.
 	return true;
 #else
+	if (sThread && InterlockedCompareExchange(&sStopRequested, 0, 0)) {
+		Close();
+		if (sThread)
+			return false;
+	}
+	if (sLog)
+		return true;
+
 	wchar_t path[MAX_PATH];
 	const DWORD pathLength = GetModuleFileNameW(DX12RuntimeState::GetModule(), path, MAX_PATH);
 	if (pathLength == 0 || pathLength >= MAX_PATH)
@@ -1077,7 +1089,7 @@ inline bool DX12DiagLog::Open()
 inline bool DX12DiagLog::EnsurePumpThread()
 {
 	if (sThread)
-		return true;
+		return InterlockedCompareExchange(&sStopRequested, 0, 0) == 0;
 
 	InterlockedExchange(&sStopRequested, 0);
 	if (!sEvent) {
@@ -1111,7 +1123,15 @@ inline void DX12DiagLog::Close()
 	if (sEvent)
 		SetEvent(sEvent);
 	if (sThread) {
-		WaitForSingleObject(sThread, 5000);
+		const DWORD wait = WaitForSingleObject(sThread, 5000);
+		if (wait != WAIT_OBJECT_0) {
+			const DWORD error = wait == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+			char message[128];
+			snprintf(message, sizeof(message),
+				"DX12DiagLog: writer still owns log resources (wait=%lu, error=%lu)\n", wait, error);
+			OutputDebugStringA(message);
+			return;
+		}
 		CloseHandle(sThread);
 		sThread = nullptr;
 	}
@@ -2283,13 +2303,6 @@ inline UINT DX12DiagProf::BuildRankedRows(
 #define DX12_PROF_CREATE_SCOPE(api, stage) \
 	DX12DiagProf::Scope DX12_DIAG_JOIN(_diagScope_, __LINE__)( \
 		"Create." #api "." #stage)
-
-// Per-frame boundary: a call either way is irrelevant next to a Present, so
-// the gate lives inside the functions rather than at the call site.
-#define DX12_PROF_FRAME_ENTER(api, swapChain) \
-	DX12DiagProf::FrameEnter(api, swapChain)
-#define DX12_PROF_FRAME_LEAVE(api, swapChain, hr) \
-	DX12DiagProf::FrameLeave(api, swapChain, hr)
 
 // Declares the timestamp unconditionally (the name must stay in scope) but
 // only reads the clock when the profiler is on; a zero QuadPart is the

@@ -6484,7 +6484,7 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 	Require(EnsureLoadedResourceForCommandList(device, L"ResourceClothDecision"),
 		"allocate the zero-initialized array through the command-list entry point");
 	const auto verify = [device](const wchar_t *name, UINT64 size, DXGI_FORMAT format) {
-		auto *resource = EnsureLoadedResourceForPreSkin(device, name);
+		auto resource = EnsureLoadedResourceForPreSkin(device, name);
 		Require(resource && resource->byteWidth == size && resource->format == format,
 			"allocate the declared array size and format");
 		const D3D12_RANGE read{0, static_cast<SIZE_T>(size)};
@@ -6517,7 +6517,7 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 		DX12BufferProperties properties{};
 		Require(EnsureLoadedResourceForCommandList(device, name, &properties) &&
 			properties.stride == stride && properties.byteWidth == expected.size(), "publish the declared buffer layout");
-		auto *resource = EnsureLoadedResourceForPreSkin(device, name);
+		auto resource = EnsureLoadedResourceForPreSkin(device, name);
 		Require(resource && resource->resource->GetDesc().Width == expected.size(), "physical buffer matches the layout");
 		const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, expected.size());
 		List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -6649,14 +6649,14 @@ void TestNamedComputeBufferViews(ID3D12Device *device)
 	recording.list->Dispatch(1, 1, 1);
 	// A new descriptor may reinterpret the working allocation. The already
 	// recorded dispatch and its future readers must reference the same buffer.
-	auto *working = EnsureLoadedResourceForPreSkin(device, L"ResourceTypedOutput");
-	Require(working && EnsureResourceUavLocked(device, recording.list.Get(), working, 16, 0, true) &&
+	auto working = EnsureLoadedResourceForPreSkin(device, L"ResourceTypedOutput");
+	Require(working && EnsureResourceUavLocked(device, recording.list.Get(), working.Get(), 16, 0, true) &&
 		working->uavResource == typed.resource && working->uavFormat == DXGI_FORMAT_UNKNOWN,
 		"reuse the written allocation for an equal-width structured view");
 	const auto rebound = resolve(L"ResourceTypedOutput", Kind::UnorderedAccessView, 0);
 	Require(rebound.resource == typed.resource && rebound.viewFormat == typed.viewFormat &&
 		rebound.cpuHandle != typed.cpuHandle, "restore the typed view with a fresh descriptor");
-	Require(!EnsureResourceUavLocked(device, recording.list.Get(), working, 0, 0, true, nullptr,
+	Require(!EnsureResourceUavLocked(device, recording.list.Get(), working.Get(), 0, 0, true, nullptr,
 		DXGI_FORMAT_BC1_UNORM) && working->uavCpu.ptr == rebound.cpuHandle,
 		"incompatible formats preserve the previous working view");
 	using Values = std::array<float, 8>;
@@ -6925,7 +6925,7 @@ void TestCapturedComputeTexture(ID3D12Device *device, ID3D12Device *wrapped, con
 	};
 	const auto dispatch = [&](List &commands) {
 		Require(run(commands, L"CustomShaderCaptured"), "dispatch from two overlapping named texture views");
-		const auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourcePixels");
+		const auto output = EnsureLoadedResourceForPreSkin(device, L"ResourcePixels");
 		Require(output && output->uavResource, "find the named captured-texture output");
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Transition = {output->uavResource, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -7283,7 +7283,7 @@ void TestRecordedFileTexture(ID3D12Device *device, ID3D12Device *wrapped, const 
 		DX12ModIaReplacement result;
 		std::vector<DX12PendingResourceViewRequest> pending;
 		Require(RunNamedCommandList(device, list, L"CustomShaderReadFile", &result, &pending), "bind the Mod DDS without a game SRV");
-		const auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourceFileOut");
+		const auto output = EnsureLoadedResourceForPreSkin(device, L"ResourceFileOut");
 		Require(output && output->uavResource, "read the named texture result");
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Transition = {output->uavResource, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -7420,9 +7420,9 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 		std::vector<DX12PendingResourceViewRequest> pending;
 		return RunNamedCommandList(device, list, L"CustomShaderSrvArray", &result, &pending);
 	};
-	auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourceSrvOut");
+	auto output = EnsureLoadedResourceForPreSkin(device, L"ResourceSrvOut");
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
-	Require(output && EnsureResourceUavLocked(device, native, output, 16, 0, true, nullptr, DXGI_FORMAT_UNKNOWN), "create the mod output UAV");
+	Require(output && EnsureResourceUavLocked(device, native, output.Get(), 16, 0, true, nullptr, DXGI_FORMAT_UNKNOWN), "create the mod output UAV");
 	ComPtr<ID3D12Resource> modOutput = output->uavResource;
 	list->SetComputeRootShaderResourceView(3, upload->GetGPUVirtualAddress());
 	list->SetComputeRootShaderResourceView(4, upload->GetGPUVirtualAddress() + 32);
@@ -8008,10 +8008,10 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		!partial->computeRootConstants[1].valueValid[0] && !partial->computeRootConstants[1].valueValid[1] &&
 		!partial->computeRootConstants[1].valueValid[2] && partial->computeRootConstants[1].valueValid[3] &&
 		partial->computeRootConstants[1].values[3] == 17, "partial root constants after command-list reset");
-	auto *input = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeInput");
-	auto *nativeOutput = EnsureLoadedResourceForPreSkin(device, L"ResourceNativeOutput");
-	Require(input && EnsureResourceSrvLocked(device, input, 0, 0, input->format) &&
-		nativeOutput && EnsureResourceUavLocked(device, nativeList, nativeOutput, 0, 0, true, nullptr,
+	auto input = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeInput");
+	auto nativeOutput = EnsureLoadedResourceForPreSkin(device, L"ResourceNativeOutput");
+	Require(input && EnsureResourceSrvLocked(device, input.Get(), 0, 0, input->format) &&
+		nativeOutput && EnsureResourceUavLocked(device, nativeList, nativeOutput.Get(), 0, 0, true, nullptr,
 		nativeOutput->format), "build original compute descriptors");
 	// These two buffers belong to the simulated game and outlive its submitted commands.
 	const ComPtr<ID3D12Resource> gameInput = input->resource;
@@ -8134,7 +8134,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 		"run ordered clears and a shader consuming a recording-scoped clear");
 	const auto clearReadback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 160);
 	const auto captureClear = [&](const wchar_t *name, UINT sourceOffset, UINT destOffset) {
-		const auto *buffer = EnsureLoadedResourceForPreSkin(device, name);
+		const auto buffer = EnsureLoadedResourceForPreSkin(device, name);
 		Require(buffer && buffer->uavResource, "named clear produced a writable buffer");
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Transition = {buffer->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -8201,7 +8201,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	DX12ModIaReplacement arrayResult;
 	Require(RunNamedCommandList(device, nativeList, L"CustomShaderConstantArray", &arrayResult, &pending),
 		"dispatch a compiled shader with two adjacent constant buffers from a draw command list");
-	auto *cbResult = EnsureLoadedResourceForPreSkin(device, L"ResourceCBResult");
+	auto cbResult = EnsureLoadedResourceForPreSkin(device, L"ResourceCBResult");
 	Require(cbResult && cbResult->uavResource, "constant array shader published its output");
 	// Record once with two null CBVs, reload, then submit this exact list with different native views.
 	List repeat(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -8294,7 +8294,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	std::filesystem::remove(textureRead);
 	Check(other.list->Close());
 	recording.list->Dispatch(1, 1, 1);
-	auto *output = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeOutput");
+	auto output = EnsureLoadedResourceForPreSkin(device, L"ResourceComputeOutput");
 	Require(output && output->uavResource, "second shader created its output");
 
 	using Values = std::array<float, 24>;
@@ -9078,15 +9078,15 @@ void TestRecordedClothFixture(ID3D12Device *device, const std::filesystem::path 
 	Require(executor.Changed(),
 		"record the source cloth shaders through the mod command-list runtime");
 
-	const auto *state = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureState");
-	const auto *mesh = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureVertices");
+	const auto state = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureState");
+	const auto mesh = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureVertices");
 	Require(state && state->uavResource && mesh && mesh->uavResource, "cloth runtime produced state and vertex buffers");
 	const auto stateBytes = UINT64{96 * sizeof(float)};
 	const auto meshBytes = mesh->uavByteWidth;
-	const auto *palette = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureSelect2");
+	const auto palette = EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureSelect2");
 	const auto paletteBytes = palette && palette->uavResource ? palette->uavByteWidth : 0;
-	const auto *skin = testsBodySkin && !scopedSkin ?
-		EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureBodySkinOutput") : nullptr;
+	const auto skin = testsBodySkin && !scopedSkin ?
+		EnsureLoadedResourceForPreSkin(device, L"ResourceFixtureBodySkinOutput") : DX12LoadedResourceRead{};
 	auto *skinResource = skin ? skin->uavResource : nullptr;
 	UINT64 skinBytes = skin && skinResource ? skin->uavByteWidth : 0;
 	if (scopedSkin) {
@@ -10070,7 +10070,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	Require(value(L"$write_attempts") == 1,
 		"ordinary Dispatch and draw-origin compute share the same shader allowance");
 	captureOutput(10 * sizeof(UINT));
-	const auto *result = EnsureLoadedResourceForPreSkin(device, L"ResourceResult");
+	const auto result = EnsureLoadedResourceForPreSkin(device, L"ResourceResult");
 	Require(result && result->uavResource, "custom dispatch allocated its configured UAV");
 	D3D12_RESOURCE_BARRIER toCopy{};
 	toCopy.Transition = {result->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -10099,7 +10099,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	recordedDraws.clear();
 	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
 	captureOutput(17 * sizeof(UINT));
-	const auto *target = EnsureLoadedResourceForPreSkin(device, L"ResourceTarget");
+	const auto target = EnsureLoadedResourceForPreSkin(device, L"ResourceTarget");
 	Require(target && target->uavResource && recordedDraws.size() == 2, "host and replay used the assigned slots");
 	std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
 	toCopy.Transition.pResource = target->uavResource;

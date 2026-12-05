@@ -47,6 +47,7 @@ extern SRWLOCK gResourceLock;
 extern SRWLOCK gDescriptorLock;
 extern std::shared_mutex gDescriptorHistoryLock;
 extern std::vector<RootSignatureRecord> gRootSignatures;
+void DX12StoreRootSignatureRecord(RootSignatureRecord record);
 extern std::deque<DescriptorHeapRecord> gDescriptorHeaps;
 extern std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
 extern std::unordered_map<ID3D12DescriptorHeap*, size_t> gDescriptorHeapByPtr;

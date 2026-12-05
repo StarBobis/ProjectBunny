@@ -1731,11 +1731,17 @@ public:
 		const DX12IaDrawInvocation &original, const DX12ModIaReplacement &replacement,
 		const DX12SimulateContext &runtime, const DX12IaReplacementExecutorCallbacks &callbacks)
 	{
+		// A bundle inherits the parent predicate and cannot call SetPredication.
+		// An active predicate on a direct list was latched when it was set.
+		// Leave either case to the original draw.
+		if (!runtime.independentComputeAllowed || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+			return false;
+
 		const auto &gate = *replacement.gpuDrawGate;
 		const auto &draws = replacement.draws;
 		const auto &ib = replacement.indexBuffer;
 		const UINT capacity = migoto::IndexCount(ib.SizeInBytes, 0, ib.Format);
-		if (!gate.buffer || !runtime.independentComputeAllowed || !original.indexed || !runtime.ia.hasIndexBuffer ||
+		if (!gate.buffer || !original.indexed || !runtime.ia.hasIndexBuffer ||
 			!callbacks.drawIndexedInstanced || !callbacks.setIndexBuffer || !callbacks.setVertexBuffers ||
 			!replacement.hasIndexBuffer || !ib.BufferLocation || !capacity || draws.empty() ||
 			replacement.indirectDrawPreparationFailed || !replacement.gameShaders.empty() ||

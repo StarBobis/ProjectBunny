@@ -22,9 +22,23 @@ std::atomic<bool> hasEnhancedTextures{};
 std::atomic<bool> lostIdentity{};
 UINT64 nextQueue = 0;
 #ifdef PROJECTBUNNY_DX12_AUDIT
-std::atomic<UINT64> scopes{}, listReads{}, recordingLocks{}, signalRetries{}, queueWaits{};
-std::atomic<bool> failSignal{};
+std::atomic<UINT64> scopes{}, listReads{}, recordingLocks{}, signalRetries{}, queueWaits{}, handoffGiveUps{};
+std::atomic<unsigned> failSignals{};
 #endif
+
+constexpr ULONGLONG CopyHandoffBudgetMs = 100;
+
+HRESULT SignalCopyFence(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value)
+{
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	unsigned remaining = failSignals.load(std::memory_order_relaxed);
+	while (remaining) {
+		if (failSignals.compare_exchange_weak(remaining, remaining - 1, std::memory_order_relaxed))
+			return E_FAIL;
+	}
+#endif
+	return queue->Signal(fence, value);
+}
 
 struct DeviceHistory final : PrivateObject {
 	std::atomic<UINT64> firstQueue{};
@@ -32,6 +46,7 @@ struct DeviceHistory final : PrivateObject {
 	UINT64 opaqueSubmissions = 0;
 	std::atomic<bool> multipleQueues{};
 	bool foreignList = false;
+	bool copyHandoffAbandoned = false;
 	ComPtr<ID3D12Fence> copyFence;
 	ComPtr<ID3D12CommandQueue> unsignaledQueue;
 	UINT64 copyValue = 0;
@@ -163,8 +178,13 @@ State EnhancedState(D3D12_BARRIER_LAYOUT layout)
 }
 
 #ifdef PROJECTBUNNY_DX12_AUDIT
-Activity GetActivity() { return {scopes.load(), listReads.load(), recordingLocks.load(), signalRetries.load(), queueWaits.load()}; }
-void FailNextCopySignal() { failSignal.store(true); }
+Activity GetActivity()
+{
+	return {scopes.load(), listReads.load(), recordingLocks.load(),
+		signalRetries.load(), queueWaits.load(), handoffGiveUps.load()};
+}
+void FailNextCopySignals(unsigned count) { failSignals.store(count); }
+void FailNextCopySignal() { FailNextCopySignals(1); }
 #endif
 
 void QueueUse::Attach(ID3D12CommandQueue *queue)
@@ -253,11 +273,7 @@ HRESULT SubmissionScope::CopySubmitted(ID3D12CommandQueue *queue, UINT64 *ticket
 	++device.copyValue;
 	if (ticket)
 		*ticket = device.copyValue;
-	HRESULT hr = E_FAIL;
-#ifdef PROJECTBUNNY_DX12_AUDIT
-	if (!failSignal.exchange(false))
-#endif
-		hr = queue->Signal(device.copyFence.Get(), device.copyValue);
+	const HRESULT hr = SignalCopyFence(queue, device.copyFence.Get(), device.copyValue);
 	device.unsignaledQueue = FAILED(hr) ? queue : nullptr;
 	return hr;
 }
@@ -288,11 +304,13 @@ void SubmissionScope::BeforeSubmit(ID3D12CommandQueue *queue) const
 	if (device.firstQueue == stamp->id)
 		return;
 	// A second queue can legally issue simultaneous reads without its own barrier. Order it after our layout restoration.
-	while (device.copyFence && device.copyValue > stamp->waitedValue) {
+	const ULONGLONG start = GetTickCount64();
+	while (!device.copyHandoffAbandoned && device.copyFence && device.copyValue > stamp->waitedValue) {
 		Retire(device);
 		if (!device.copyFence)
 			break;
-		if (device.unsignaledQueue && SUCCEEDED(device.unsignaledQueue->Signal(device.copyFence.Get(), device.copyValue))) {
+		if (device.unsignaledQueue &&
+			SUCCEEDED(SignalCopyFence(device.unsignaledQueue.Get(), device.copyFence.Get(), device.copyValue))) {
 			device.unsignaledQueue.Reset();
 #ifdef PROJECTBUNNY_DX12_AUDIT
 			++signalRetries;
@@ -310,7 +328,19 @@ void SubmissionScope::BeforeSubmit(ID3D12CommandQueue *queue) const
 			device.unsignaledQueue.Reset();
 			break;
 		}
-		// A transient driver allocation failure must not drop either the game's submission or the pending hand-off.
+		if (GetTickCount64() - start >= CopyHandoffBudgetMs) {
+			// Keep the copy ticket for its owner to retire. Future layout
+			// lookups cannot rely on the abandoned inter-queue ordering.
+			device.copyHandoffAbandoned = true;
+			device.foreignList = true;
+			device.unsignaledQueue.Reset();
+#ifdef PROJECTBUNNY_DX12_AUDIT
+			++handoffGiveUps;
+#endif
+			OutputDebugStringA("DX12SubmittedTextureLayouts: copy queue hand-off timed out\n");
+			break;
+		}
+		// Retry transient driver failures without holding the submission lock.
 		submitLock.unlock();
 		Sleep(1);
 		submitLock.lock();
