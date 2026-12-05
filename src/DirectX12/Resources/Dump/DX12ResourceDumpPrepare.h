@@ -216,9 +216,10 @@ static bool FillDescriptorDumpTask(
 					static_cast<UINT>(copyDesc.Format), formatInfo.PlaneCount);
 				task->dumpMipmaps = false;
 			}
-			if (!task->dumpMipmaps)
-				subresourceCount = 1;
 		}
+		if (!task->dumpMipmaps &&
+		    task->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+			subresourceCount = 1;
 		task->textureLayouts.resize(subresourceCount);
 		task->textureRows.resize(subresourceCount);
 		task->textureRowSizes.resize(subresourceCount);
