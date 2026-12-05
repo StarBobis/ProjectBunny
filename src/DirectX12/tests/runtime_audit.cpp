@@ -3054,6 +3054,30 @@ std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
 	UINT64 bytes = 0;
 	device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+	// The footprint follows the real surface, so the sample points must too: a
+	// fixed row leaves the buffer as soon as a fixture is shorter than 33 rows,
+	// and a column past the width would read the row padding instead of a pixel.
+	const UINT rowIndex = desc.Height / 2;
+	const UINT pitchPixels = static_cast<UINT>(footprint.Footprint.RowPitch / sizeof(UINT));
+	const UINT rowPixels = (std::min)(pitchPixels, static_cast<UINT>(desc.Width));
+	const UINT rightColumn = rowPixels ? (std::min)(55u, rowPixels - 1) : 0u;
+	Require(desc.Height >= 2 && rowPixels >= 33,
+		"fixture size does not support the sample points (height/width)");
+	// The sample point is derived from the surface, so say where it landed once per
+	// distinct geometry: a run that silently keeps the old row shows up as a
+	// missing line, and a resized fixture shows up as a second one.
+	static UINT reportedWidth = 0;
+	static UINT reportedHeight = 0;
+	static UINT reportedPitch = 0;
+	if (reportedWidth != desc.Width || reportedHeight != desc.Height || reportedPitch != footprint.Footprint.RowPitch) {
+		reportedWidth = static_cast<UINT>(desc.Width);
+		reportedHeight = desc.Height;
+		reportedPitch = footprint.Footprint.RowPitch;
+		std::printf("ReadPresentPixels samples row %u col 8,%u of %llux%u (RowPitch %u)\n",
+			rowIndex, rightColumn, static_cast<unsigned long long>(desc.Width), desc.Height,
+			footprint.Footprint.RowPitch);
+		fflush(stdout);
+	}
 	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, bytes);
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	D3D12_RESOURCE_BARRIER barrier{};
@@ -3070,8 +3094,8 @@ std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *
 	Drain(device, queue);
 	void *data = nullptr;
 	Check(readback->Map(0, nullptr, &data));
-	const auto row = reinterpret_cast<const UINT *>(static_cast<const BYTE *>(data) + footprint.Offset + 32 * footprint.Footprint.RowPitch);
-	std::array<UINT, 2> pixels{row[8], row[55]};
+	const auto row = reinterpret_cast<const UINT *>(static_cast<const BYTE *>(data) + footprint.Offset + UINT64(rowIndex) * footprint.Footprint.RowPitch);
+	std::array<UINT, 2> pixels{row[8], row[rightColumn]};
 	D3D12_RANGE written{};
 	readback->Unmap(0, &written);
 	return pixels;
@@ -3079,6 +3103,36 @@ std::array<UINT, 2> ReadPresentPixels(ID3D12Device *device, ID3D12CommandQueue *
 
 // Supply a known IA layout to observe the bytes and slot clears produced by the
 // same binding routine used at Present. Standalone procedural shaders need no layout.
+void TestPresentPixelGeometry(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain)
+{
+	Drain(device, queue);
+	Check(chain->ResizeBuffers(2, 48, 12, DXGI_FORMAT_R8G8B8A8_UNORM, 0));
+	ComPtr<ID3D12Resource> wrapped;
+	ComPtr<ID3D12Resource> buffer;
+	Check(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&wrapped)));
+	Check(DX12Wrapper::Unwrap(wrapped.Get())->QueryInterface(IID_PPV_ARGS(&buffer)));
+	D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+	ComPtr<ID3D12DescriptorHeap> heap;
+	Check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)));
+	const auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateRenderTargetView(buffer.Get(), nullptr, rtv);
+	List paint(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Transition = {buffer.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET};
+	paint.list->ResourceBarrier(1, &barrier);
+	const D3D12_RECT left{0, 0, 24, 12}, right{24, 0, 48, 12};
+	const float red[]{1, 0, 0, 1}, blue[]{0, 0, 1, 1};
+	paint.list->ClearRenderTargetView(rtv, red, 1, &left);
+	paint.list->ClearRenderTargetView(rtv, blue, 1, &right);
+	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	paint.list->ResourceBarrier(1, &barrier);
+	Check(paint.list->Close());
+	paint.Submit(queue);
+	Require(ReadPresentPixels(device, queue, chain) == std::array<UINT, 2>{0xff0000ff, 0xffff0000},
+		"both samples are inside the short, narrow swap chain");
+}
+
 void TestVertexSlotData(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain3 *chain)
 {
 	constexpr char vsText[] = "struct V{float4 p:SV_Position;float4 c:COLOR;};"
@@ -4071,7 +4125,7 @@ static void TestRenderedRecordingClock(ID3D12Device *device, ID3D12CommandQueue 
 	Require(DX12RuntimeState::GetRenderedFrameCount() == before + 2, "Reset removes graphics work from the prior recording");
 }
 
-enum class SwapChainAudit { Full, PresentPresets, GameShaders };
+enum class SwapChainAudit { Full, PresentPresets, GameShaders, ReadbackGeometry };
 
 void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device, SwapChainAudit audit = SwapChainAudit::Full)
 {
@@ -4104,6 +4158,8 @@ void TestSwapChain(IDXGIFactory4 *factory, ID3D12Device *device, SwapChainAudit 
 		try {
 			if (audit == SwapChainAudit::GameShaders)
 				TestGameGraphicsShaders(device, first.Get(), wrapped.Get(), current.Get());
+			else if (audit == SwapChainAudit::ReadbackGeometry)
+				TestPresentPixelGeometry(device, first.Get(), current.Get());
 			else
 				TestDeferredGraphicsPresetSignals(device, first.Get(), current.Get());
 		} catch (...) {
@@ -11259,6 +11315,10 @@ int main(int argc, char **argv)
 			TestGpuIndexGate(device.Get(), typedIb);
 			DX12DiagLog::Close();
 			puts(typedIb ? "PASS DX12 typed GPU indexed draw gate" : "PASS DX12 GPU indexed draw gate");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--present-pixel-geometry")) {
+			TestSwapChain(factory.Get(), device.Get(), SwapChainAudit::ReadbackGeometry);
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--present-command-lists")) {
