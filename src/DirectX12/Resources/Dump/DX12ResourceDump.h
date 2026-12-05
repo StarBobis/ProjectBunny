@@ -145,7 +145,14 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		return result;
 	}
 	wchar_t dedupeDir[MAX_PATH];
-	DX12ResourceDumpCore::GetDedupedDirectory(dir, dedupeDir, ARRAYSIZE(dedupeDir));
+	if (!DX12ResourceDumpCore::GetDedupedDirectory(dir, dedupeDir, ARRAYSIZE(dedupeDir))) {
+		const DWORD error = GetLastError();
+		DX12FrameAnalysis::LogJsonFunc("ResourceDump",
+			"\"status\":\"failed\",\"reason\":\"dedupe_dir_create_failed\",\"error\":%lu", error);
+		result.failed = 1;
+		result.reason = "dedupe_dir_create_failed";
+		return result;
+	}
 
 	const auto selection = DX12AnalysisOptions::Snapshot();
 	DX12ResourceDumpIndexWriter indexWriter(dedupeDir, captureId, selection);
