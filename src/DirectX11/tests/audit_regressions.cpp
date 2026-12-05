@@ -1131,6 +1131,86 @@ void test_f169()
     analysis.context->UpdateSubresource1(target.Get(),0,nullptr,values.data(),0,0,0); verify_upload(); verify_dump();
 }
 
+void test_shader_filter_context_swap()
+{
+    AuditConfigScope config;
+    config.load(
+        "[Rendering]\ncache_shaders=0\nshader_hash=fnv\n"
+        "[ShaderRegexMaterial]\nshader_model=ps_5_0\nfilter_index=1718.1\nrun = CommandListBindMaterial\n"
+        "[ShaderRegexMaterial.Pattern]\nmov\\s+o0\\.xyzw,\\s*l\\(0\\.250000,\\s*0\\.500000,\\s*0\\.750000,\\s*1\\.000000\\)\n"
+        "[ShaderRegexMaterial.Pattern.Replace]\nmov o0.xyzw, l(0.250000, 0.500000, 0.750000, 0.500000)\n"
+        "[CommandListBindMaterial]\nif ps == 1718.1\nps-t60 = ref ps-t0\nendif\n", 0, true);
+    BatchDevice device;
+    const char source[] = "float4 main():SV_Target{return float4(0.25,0.5,0.75,1);}";
+    ComPtr<ID3DBlob> code;
+    ComPtr<ID3D11PixelShader> material;
+    require_batch(SUCCEEDED(D3DCompile(source, sizeof(source)-1, nullptr, nullptr, nullptr, "main", "ps_5_0",
+        0, 0, &code, nullptr)) && SUCCEEDED(device.device->CreatePixelShader(code->GetBufferPointer(),
+        code->GetBufferSize(), nullptr, &material)), "create material shader through the DX11 wrapper");
+    device.wrapper->PSSetShader(material.Get(), nullptr, 0);
+    device.wrapper->Draw(3, 0);
+    ComPtr<ID3D11PixelShader> replacement;
+    device.context->PSGetShader(&replacement, nullptr, nullptr);
+    require_batch(replacement && replacement.Get() != material.Get(), "ShaderRegex bound its native replacement");
+
+    auto view = srv(device, texture(device, 0xff22cc44).Get());
+    auto binds_material = [&] {
+        set_slot(device, L'p', 0, view.Get());
+        set_slot(device, L'p', 60, nullptr);
+        device.wrapper->Draw(3, 0);
+        return get_slot(device, L'p', 60).Get() == view.Get();
+    };
+    require_batch(binds_material(), "material filter binds the texture before switching states");
+    const D3D_FEATURE_LEVEL level = device.native->GetFeatureLevel();
+    ComPtr<ID3DDeviceContextState> overlay, game;
+    require_batch(SUCCEEDED(device.native->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION,
+        __uuidof(ID3D11Device), nullptr, &overlay)), "create independent WARP state");
+    device.wrapper->SwapDeviceContextState(overlay.Get(), &game);
+    require_batch(game && !binds_material(), "a fresh state must not inherit the material filter");
+    ComPtr<ID3D11PixelShader> other;
+    const char other_source[] = "float4 main():SV_Target{return 0;}";
+    ComPtr<ID3DBlob> other_code;
+    require_batch(SUCCEEDED(D3DCompile(other_source, sizeof(other_source)-1, nullptr, nullptr, nullptr, "main",
+        "ps_5_0", 0, 0, &other_code, nullptr)) && SUCCEEDED(device.native->CreatePixelShader(
+        other_code->GetBufferPointer(), other_code->GetBufferSize(), nullptr, &other)), "create unregistered overlay shader");
+    device.wrapper->PSSetShader(other.Get(), nullptr, 0);
+    device.wrapper->SwapDeviceContextState(game.Get(), nullptr);
+    ComPtr<ID3D11PixelShader> restored;
+    device.context->PSGetShader(&restored, nullptr, nullptr);
+    require_batch(restored == replacement && binds_material(), "restored replacement retains the game shader filter");
+    device.wrapper->SwapDeviceContextState(nullptr, nullptr);
+    require_batch(binds_material(), "null context state preserves the current material");
+    device.wrapper->SwapDeviceContextState(game.Get(), nullptr);
+    require_batch(binds_material(), "selecting the active state retains its logical material");
+    device.wrapper->SwapDeviceContextState(overlay.Get(), nullptr);
+    require_batch(device.wrapper->mCurrentPixelShaderHandle == other.Get() && !binds_material(),
+        "restored unregistered overlay shader has no material filter");
+    device.wrapper->SwapDeviceContextState(game.Get(), nullptr);
+
+    ComPtr<ID3D11DeviceContext1> recorder;
+    require_batch(SUCCEEDED(device.native->CreateDeferredContext1(0, &recorder)), "create WARP deferred context");
+    HackerContext deferred(device.native.Get(), recorder.Get());
+    deferred.SetHackerDevice(device.device);
+    deferred.PSSetShader(material.Get(), nullptr, 0);
+    ComPtr<ID3D11CommandList> list;
+    require_batch(SUCCEEDED(deferred.FinishCommandList(TRUE, &list)) &&
+        deferred.mCurrentPixelShaderHandle == material.Get(), "FinishCommandList(TRUE) preserves the recorded material");
+    device.wrapper->ExecuteCommandList(list.Get(), TRUE);
+    require_batch(binds_material(), "ExecuteCommandList(TRUE) preserves the immediate material");
+    list.Reset();
+    require_batch(SUCCEEDED(deferred.FinishCommandList(FALSE, &list)) && !deferred.mCurrentPixelShaderHandle,
+        "FinishCommandList(FALSE) clears the deferred material");
+    device.wrapper->ExecuteCommandList(list.Get(), FALSE);
+    require_batch(!binds_material(), "ExecuteCommandList(FALSE) clears the immediate material");
+    device.wrapper->PSSetShader(material.Get(), nullptr, 0);
+    device.wrapper->ClearState();
+    require_batch(!binds_material(), "ClearState unbinds the logical material as well as the native shader");
+    device.wrapper->SwapDeviceContextState(overlay.Get(), nullptr);
+    device.wrapper->SwapDeviceContextState(game.Get(), nullptr);
+    require_batch(!binds_material(), "revisiting the cleared state cannot revive a previous material");
+    CleanupShaderMaps(material.Get());
+}
+
 void test_f186()
 {
     AuditConfigScope config;
@@ -3553,6 +3633,7 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"F-272", test_dx11_decompiler_swizzle_count_regression},
     {"F-179", test_dx11_empty_hunting_present_regression},
     {"DXGI-versioned-present", test_dx11_versioned_swap_chain},
+    {"Shader-filter-context-swap", test_shader_filter_context_swap},
     {"F8-empty-present", test_dx11_frame_analysis_empty_presents},
     {"F-113", test_dx11_f113_swap_chain_fallback_regression},
     {"F-113-RC", test_dx11_f113_rc_regression},

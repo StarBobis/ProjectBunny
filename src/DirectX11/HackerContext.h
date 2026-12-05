@@ -168,6 +168,7 @@ private:
     TextureOverrideCache textureOverrideCache;
     uint64_t textureMatchCall = 0;
 	void ResetTrackedInputLayout();
+	void ResetTrackedShaders();
 
 	// Used for deny_cpu_read, track_texture_updates and constant buffer matching
 	typedef std::unordered_map<ID3D11Resource*, std::unordered_map<UINT, MappedResourceInfo>> MappedResources;

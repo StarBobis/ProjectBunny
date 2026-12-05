@@ -11,6 +11,7 @@
 //  HackerContext <- ID3D11DeviceContext1 <- ID3D11DeviceContext <- ID3D11DeviceChild <- IUnknown
 
 #include <algorithm>
+#include <type_traits>
 #include "../common/GraphicsShaderStages.h"
 
 #include "Hunting.h"
@@ -79,6 +80,17 @@ HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pCon
 	mCurrentIndexBuffer = 0;
 	memset(mCurrentVertexBuffersBindings, 0, sizeof(mCurrentVertexBuffersBindings));
 	memset(&mCurrentIndexBufferBinding, 0, sizeof(mCurrentIndexBufferBinding));
+	ResetTrackedShaders();
+	mCurrentDepthTarget = NULL;
+	mCurrentPSUAVStartSlot = 0;
+	mCurrentPSNumUAVs = 0;
+	mCurrentInputLayout = nullptr;
+	if (pContext1 && pContext1->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+		mDHasher.Initialize(pDevice1);
+}
+
+void HackerContext::ResetTrackedShaders()
+{
 	mCurrentVertexShader = 0;
 	mCurrentVertexShaderHandle = NULL;
 	mCurrentPixelShader = 0;
@@ -91,12 +103,6 @@ HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pCon
 	mCurrentDomainShaderHandle = NULL;
 	mCurrentHullShader = 0;
 	mCurrentHullShaderHandle = NULL;
-	mCurrentDepthTarget = NULL;
-	mCurrentPSUAVStartSlot = 0;
-	mCurrentPSNumUAVs = 0;
-	mCurrentInputLayout = nullptr;
-	if (pContext1 && pContext1->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
-		mDHasher.Initialize(pDevice1);
 }
 
 
@@ -2398,6 +2404,8 @@ STDMETHODIMP_(void) HackerContext::ExecuteCommandList(THIS_
 		if (Dx11Mcp::Provenance::Armed.load(std::memory_order_relaxed))
 			Dx11Mcp::Provenance::Execute(this, pCommandList);
 		mOrigContext1->ExecuteCommandList(pCommandList, RestoreContextState);
+		if (!RestoreContextState && pCommandList)
+			ResetTrackedShaders();
         mTextureUploads.Execute(mOrigContext1, pCommandList);
     }
 
@@ -3100,6 +3108,7 @@ STDMETHODIMP_(void) HackerContext::CSGetConstantBuffers(THIS_
 STDMETHODIMP_(void) HackerContext::ClearState(THIS)
 {
 	InvalidateDrawOverrideBindings();
+	ResetTrackedShaders();
     AdvanceTextureMatchCall();
 	ResetTrackedInputLayout();
 	 mOrigContext1->ClearState();
@@ -3137,6 +3146,7 @@ STDMETHODIMP HackerContext::FinishCommandList(THIS_
     if (SUCCEEDED(ret)) mTextureUploads.Finish(ppCommandList ? *ppCommandList : nullptr);
 
 	if (SUCCEEDED(ret) && !RestoreDeferredContextState) {
+		ResetTrackedShaders();
 		ResetTrackedInputLayout();
 		// This is equivalent to calling ClearState() afterwards, so we
 		// need to rebind the 3DMigoto resources now. See also
@@ -3962,14 +3972,118 @@ void STDMETHODCALLTYPE HackerContext::CSGetConstantBuffers1(
 }
 
 
+namespace {
+// A state object owns its native shader bindings. The game shader may be a
+// different object when ShaderRegex, live reload or hunting substituted it.
+// Save just those aliases on the state itself. The pointers are registry keys,
+// never owning references, and are checked again against the restored binding.
+constexpr GUID contextShaderAliasesId = {0xaf78016e, 0x8de1, 0x48a1, {0x9d, 0xb3, 0x7f, 0xe1, 0xd4, 0xd8, 0x8d, 0x83}};
+struct ContextShaderAlias {
+	ID3D11DeviceChild *native;
+	ID3D11DeviceChild *game;
+	UINT64 hash;
+
+	static ContextShaderAlias Capture(ID3D11DeviceChild *native, ID3D11DeviceChild *game)
+	{
+		if (!game || !native || native == game)
+			return {};
+		CriticalSectionGuard(&G->mCriticalSection);
+		const auto registered = G->mShaders.find(game);
+		if (registered == G->mShaders.end())
+			return {};
+		const auto replacement = G->mReloadedShaders.find(game);
+		const auto original = G->mOriginalShaders.find(game);
+		if ((replacement != G->mReloadedShaders.end() && replacement->second.replacement == native) ||
+			(original != G->mOriginalShaders.end() && original->second == native))
+			return {native, game, registered->second};
+		return {};
+	}
+
+	template<typename Shader>
+	void Restore(Shader *bound, Shader *&logical, UINT64& logicalHash) const
+	{
+		logical = bound;
+		logicalHash = 0;
+		if (!bound)
+			return;
+		CriticalSectionGuard(&G->mCriticalSection);
+		if (bound == native) {
+			const auto original = G->mShaders.find(game);
+			if (original != G->mShaders.end() && original->second == hash) {
+				logical = static_cast<Shader*>(game);
+				logicalHash = hash;
+				return;
+			}
+		}
+		const auto registered = G->mShaders.find(bound);
+		if (registered != G->mShaders.end())
+			logicalHash = registered->second;
+	}
+};
+}
+
 void STDMETHODCALLTYPE HackerContext::SwapDeviceContextState(
 	/* [annotation] */
 	_In_  ID3DDeviceContextState *pState,
 	/* [annotation] */
 	_Out_opt_  ID3DDeviceContextState **ppPreviousState)
 {
+	if (!pState || mOrigContext1->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+		mOrigContext1->SwapDeviceContextState(pState, ppPreviousState);
+		return;
+	}
+
+	auto visitShaders = [&](auto visit) {
+		size_t index = 0;
+		auto stage = [&](auto get, auto& game, UINT64& hash) {
+			using Shader = std::remove_pointer_t<std::decay_t<decltype(game)>>;
+			auto readBinding = [&] {
+				Microsoft::WRL::ComPtr<Shader> native;
+				(mOrigContext1->*get)(native.GetAddressOf(), nullptr, nullptr);
+				return native;
+			};
+			visit(index++, readBinding, game, hash);
+		};
+		stage(&ID3D11DeviceContext::VSGetShader, mCurrentVertexShaderHandle, mCurrentVertexShader);
+		stage(&ID3D11DeviceContext::HSGetShader, mCurrentHullShaderHandle, mCurrentHullShader);
+		stage(&ID3D11DeviceContext::DSGetShader, mCurrentDomainShaderHandle, mCurrentDomainShader);
+		stage(&ID3D11DeviceContext::GSGetShader, mCurrentGeometryShaderHandle, mCurrentGeometryShader);
+		stage(&ID3D11DeviceContext::PSGetShader, mCurrentPixelShaderHandle, mCurrentPixelShader);
+		stage(&ID3D11DeviceContext::CSGetShader, mCurrentComputeShaderHandle, mCurrentComputeShader);
+	};
+	ContextShaderAlias outgoing[6]{};
+	bool hasAliases = false;
+	visitShaders([&](size_t i, auto readBinding, auto* game, UINT64) {
+		if (game) {
+			outgoing[i] = ContextShaderAlias::Capture(readBinding().Get(), game);
+			hasAliases |= outgoing[i].game != nullptr;
+		}
+	});
+
+	Microsoft::WRL::ComPtr<ID3DDeviceContextState> previous;
+	mOrigContext1->SwapDeviceContextState(pState, previous.GetAddressOf());
+	if (ppPreviousState)
+		*ppPreviousState = nullptr;
+	if (!previous)
+		return;
+	HRESULT hr = previous->SetPrivateData(contextShaderAliasesId, hasAliases ? sizeof(outgoing) : 0,
+		hasAliases ? outgoing : nullptr);
+	if (FAILED(hr) && hasAliases) {
+		previous->SetPrivateData(contextShaderAliasesId, 0, nullptr);
+		LogInfo("Could not save shader identities on D3D11 context state: 0x%08x\n", hr);
+	}
+	if (ppPreviousState)
+		*ppPreviousState = previous.Detach();
+
+	ContextShaderAlias incoming[6]{};
+	UINT size = sizeof(incoming);
+	if (FAILED(pState->GetPrivateData(contextShaderAliasesId, &size, incoming)) || size != sizeof(incoming))
+		memset(incoming, 0, sizeof(incoming));
+	visitShaders([&](size_t i, auto readBinding, auto& game, UINT64& hash) {
+		incoming[i].Restore(readBinding().Get(), game, hash);
+	});
 	InvalidateDrawOverrideBindings();
-	mOrigContext1->SwapDeviceContextState(pState, ppPreviousState);
+	AdvanceTextureMatchCall();
 
 	// If a game or overlay creates separate context state objects we won't
 	// have had a chance to bind the 3DMigoto resources when it was
