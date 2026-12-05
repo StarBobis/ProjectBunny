@@ -891,7 +891,7 @@ bool CompiledCommandListPlanIsStaticTemplateCandidate(
 			case DX12CompiledCommandListPlan::Op::Kind::Draw:
 			case DX12CompiledCommandListPlan::Op::Kind::Dispatch:
 				if (op.kind == DX12CompiledCommandListPlan::Op::Kind::Draw &&
-				    op.draw.fromCaller) {
+				    plan.draws[op.actionIndex].fromCaller) {
 					return false;
 				}
 				break;

@@ -2819,7 +2819,7 @@ bool AppendActionToCompiledPlan(
 		{
 			DX12CompiledCommandListPlan::Op op;
 			op.kind = DX12CompiledCommandListPlan::Op::Kind::Draw;
-			op.draw = draw;
+			op.actionIndex = plan->draws.size() - 1;
 			plan->ops.push_back(std::move(op));
 		}
 		return true;
@@ -2836,7 +2836,7 @@ bool AppendActionToCompiledPlan(
 		{
 			DX12CompiledCommandListPlan::Op op;
 			op.kind = DX12CompiledCommandListPlan::Op::Kind::Dispatch;
-			op.dispatch = dispatch;
+			op.actionIndex = plan->dispatches.size() - 1;
 			plan->ops.push_back(std::move(op));
 		}
 		return true;
@@ -2882,9 +2882,18 @@ void AppendCompiledCommandListPlan(
 		if (!exists)
 			dst->descriptorCheckTargets.push_back(target);
 	}
+	const size_t drawBase = dst->draws.size();
+	const size_t dispatchBase = dst->dispatches.size();
+	const size_t opBase = dst->ops.size();
 	dst->draws.insert(dst->draws.end(), src.draws.begin(), src.draws.end());
 	dst->dispatches.insert(dst->dispatches.end(), src.dispatches.begin(), src.dispatches.end());
 	dst->ops.insert(dst->ops.end(), src.ops.begin(), src.ops.end());
+	for (auto op = dst->ops.begin() + opBase; op != dst->ops.end(); ++op) {
+		if (op->kind == DX12CompiledCommandListPlan::Op::Kind::Draw)
+			op->actionIndex += drawBase;
+		else if (op->kind == DX12CompiledCommandListPlan::Op::Kind::Dispatch)
+			op->actionIndex += dispatchBase;
+	}
 }
 
 

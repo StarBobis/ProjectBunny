@@ -70,8 +70,8 @@ public:
 		Bunny::CommandListTarget target;
 		std::wstring resource;
 		bool preserveSrvOnNull = false;
-		DX12ModIaReplacement::DrawCall draw;
-		DX12ModIaReplacement::DispatchCall dispatch;
+		// Draw and Dispatch index their respective payload vectors.
+		size_t actionIndex = 0;
 	};
 
 	bool unsupported = false;

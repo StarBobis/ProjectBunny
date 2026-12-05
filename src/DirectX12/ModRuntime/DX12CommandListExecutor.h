@@ -1387,11 +1387,11 @@ public:
 					break;
 				case DX12CompiledCommandListPlan::Op::Kind::Draw:
 					if (executeActions)
-						AppendOrderedDraw(op.draw);
+						AppendOrderedDraw(plan.draws[op.actionIndex]);
 					break;
 				case DX12CompiledCommandListPlan::Op::Kind::Dispatch:
 					if (executeActions) {
-						mReplacement->dispatches.push_back(op.dispatch);
+						mReplacement->dispatches.push_back(plan.dispatches[op.actionIndex]);
 						MarkChanged();
 					}
 					break;
