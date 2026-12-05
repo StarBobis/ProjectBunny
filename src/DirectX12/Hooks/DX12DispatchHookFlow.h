@@ -1326,10 +1326,10 @@ public:
 
 		static const std::vector<DX12CurrentComputeUavBinding> kEmptyComputeBindings;
 		static const std::vector<DX12CurrentRootConstants> kEmptyRootConstants;
-		DX12_PROF_STAGE_SCOPE(PreSkinMatch);
-		DX12_PROF_STAGE_SCOPE(PreSkinApply);
 		DX12_DIAG_QPC(applyBegin);
-		probe->applied = DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinApply) &&
+		{
+			DX12_PROF_STAGE_SCOPE(PreSkinMatchAndApply);
+			probe->applied = DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinApply) &&
 			DX12ModApplyPreSkinningUavReplacement(
 			commandList, probe->computeShaderHash, vm,
 			probe->uavsFound ? uavs : kEmptyComputeBindings,
@@ -1342,6 +1342,7 @@ public:
 			computeIaFingerprint,
 			probe->bindingDependencyFingerprint,
 			&matchPhaseMiss);
+		}
 		DX12_PROF_CPU_STAGE(
 			"PreSkin",
 			probe->applied ? "apply_replacement_match" : "apply_replacement_miss",
