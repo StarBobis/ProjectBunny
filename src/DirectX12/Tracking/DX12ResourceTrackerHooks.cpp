@@ -1210,7 +1210,6 @@ PlacedResourceInfo DX12ResourceTrackerHookRuntime::MakePlacedResourceInfo(
 		return info;
 	info.hasPlacedHeap = true;
 	info.heapOffset = heapOffset;
-	info.heapSize = 0;
 	return info;
 }
 

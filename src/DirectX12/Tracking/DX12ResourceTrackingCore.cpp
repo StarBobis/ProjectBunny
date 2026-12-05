@@ -801,14 +801,8 @@ void RecordResource(
 				static_cast<UINT>(record.desc.Dimension),
 				static_cast<UINT>(record.desc.Format));
 		}
-		if (placedInfo && placedInfo->hasPlacedHeap) {
+		if (placedInfo && placedInfo->hasPlacedHeap)
 			record.hasPlacedHeapRange = true;
-			if (placedInfo->heapSize > placedInfo->heapOffset)
-				record.gpuVirtualAddressOobEnd =
-					record.gpuVirtualAddress + (placedInfo->heapSize - placedInfo->heapOffset);
-			if (record.gpuVirtualAddressOobEnd < record.gpuVirtualAddressRealEnd)
-				record.gpuVirtualAddressOobEnd = record.gpuVirtualAddressRealEnd;
-		}
 		if (record.gpuVirtualAddress >= 0x10a4000000ull &&
 			record.gpuVirtualAddress <= 0x10aaffffffull &&
 			record.size >= 65536ull) {
