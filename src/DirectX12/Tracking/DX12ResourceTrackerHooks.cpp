@@ -128,6 +128,14 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(
 	if (FAILED(static_cast<IUnknown*>(*heap)->QueryInterface(IID_PPV_ARGS(&descriptorHeap))))
 		return;
 
+	const HRESULT trackerResult = DX12ObjectLifetimeTrackerUtils::InstallDescriptorHeapReleaseTracker(descriptorHeap);
+	if (FAILED(trackerResult)) {
+		DX12_LOG("DX12DescriptorHeapTracking", "event=release_tracker_failed,heap=%p,hr=0x%08lx",
+			descriptorHeap, static_cast<unsigned long>(trackerResult));
+		descriptorHeap->Release();
+		return;
+	}
+
 	DescriptorHeapRecord record;
 	record.heap = descriptorHeap;
 	record.desc = *desc;
@@ -142,7 +150,6 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(
 		record.readable = std::make_unique<DX12CpuDescriptorPages>(
 			device, record.increment, desc->NumDescriptors, desc->NodeMask);
 	InitializeDescriptorHeapRecord(&record);
-	DX12ObjectLifetimeTrackerUtils::InstallDescriptorHeapReleaseTracker(descriptorHeap);
 	descriptorHeap->Release();
 
 	AcquireSRWLockExclusive(&gDescriptorLock);
