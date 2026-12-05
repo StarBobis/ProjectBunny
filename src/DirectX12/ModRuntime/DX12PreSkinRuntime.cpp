@@ -1166,25 +1166,35 @@ void NotePreSkinHeapBucketDrainedLocked(
 
 void RecordPreSkinHeapCompletionPointLocked(
 	ID3D12DescriptorHeap *heap, ID3D12Fence *fence, UINT64 value,
-	LONG submittedPresent)
+	LONG submittedPresent, std::vector<ID3D12Fence*> &retiredFences)
 {
 	if (!heap)
 		return;
 	std::vector<DX12PreSkinHeapCompletionPoint> &points =
 		gPreSkinHeapCompletionPoints[heap];
+	if (points.size() >= 8) {
+		std::erase_if(points, [&](const DX12PreSkinHeapCompletionPoint &point) {
+			if (!point.fence)
+				return submittedPresent - point.submittedPresent >= PreSkinRetiredObjectPresentDelay;
+			if (!point.value || point.fence->GetCompletedValue() < point.value)
+				return false;
+			retiredFences.push_back(point.fence);
+			return true;
+		});
+	}
 	for (DX12PreSkinHeapCompletionPoint &point : points)
 	{
 		if (point.fence != fence)
 			continue;
 		if (point.value < value)
 			point.value = value;
+		if (!fence)
+			point.submittedPresent = submittedPresent;
 		return;
 	}
 	if (fence)
 		fence->AddRef();
 	points.push_back({ fence, value, submittedPresent });
-	if (points.size() > 8)
-		points.erase(points.begin(), points.begin() + (points.size() - 8));
 }
 
 
@@ -1979,7 +1989,7 @@ void DX12ModNotifyCommandListsSubmitted(
 			fence->AddRef();
 		RecordPreSkinHeapCompletionPointLocked(
 			heap, fenceTracked ? fence : nullptr,
-			fenceTracked ? fenceValue : 0, retirePresent);
+			fenceTracked ? fenceValue : 0, retirePresent, releaseBatch.fences);
 		gRetiredPreSkinDescriptorHeaps.push_back(
 			{ heap, fenceTracked ? fence : nullptr,
 				fenceTracked ? fenceValue : 0, retirePresent });
