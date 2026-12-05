@@ -309,7 +309,7 @@ inline bool IniDocument::LoadFromFile(const wchar_t *path)
 			codePage, 0, bytes.data(), static_cast<int>(bytes.size()),
 			nullptr, 0);
 	}
-	if (length < 0) {
+	if (length == 0 && !bytes.empty()) {
 		mError = L"Unable to decode ini file";
 		return false;
 	}
