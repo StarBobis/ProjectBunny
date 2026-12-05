@@ -2617,7 +2617,12 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 			if (key == L"cs_palette_gpu_peer") {
-				MigotoTextureOverrideParser::ParseHash(entry.value, &config.nativePaletteGpuPeerRole);
+				if (!MigotoTextureOverrideParser::ParseHash(entry.value, &config.nativePaletteGpuPeerRole)) {
+					validDimensions = false;
+					if (warnings)
+						warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+							L" invalid cs_palette_gpu_peer=" + entry.value);
+				}
 				continue;
 			}
 			if (key == L"cs_palette_recording" || key == L"cs_palette_previous_recording") {
