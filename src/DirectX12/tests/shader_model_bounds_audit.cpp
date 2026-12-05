@@ -101,9 +101,8 @@ public:
 			reservation_ = nullptr;
 			throw std::runtime_error("F-201b cannot commit the fixture page");
 		}
-		data_ = static_cast<uint8_t*>(reservation_) + page - bytes.size();
-		if (!bytes.empty())
-			std::memcpy(data_, bytes.data(), bytes.size());
+		pageSize_ = page;
+		ResetPrefix(bytes, bytes.size());
 	}
 
 	~GuardedFixture()
@@ -115,10 +114,20 @@ public:
 	GuardedFixture(const GuardedFixture&) = delete;
 	GuardedFixture& operator=(const GuardedFixture&) = delete;
 
+	void ResetPrefix(const Bytes &bytes, size_t size)
+	{
+		if (size > bytes.size() || size >= pageSize_)
+			throw std::runtime_error("F-201b fixture prefix must fit in one page");
+		data_ = static_cast<uint8_t*>(reservation_) + pageSize_ - size;
+		if (size)
+			std::memcpy(data_, bytes.data(), size);
+	}
+
 	uint8_t *data() const { return data_; }
 
 private:
 	void *reservation_ = nullptr;
+	size_t pageSize_ = 0;
 	uint8_t *data_ = nullptr;
 };
 
@@ -216,9 +225,9 @@ void TestTruncatedBlobs()
 	// return ps_5_0.  Shorter prefixes must fail without reading past their size.
 	const size_t chunkOffset = kContainerHeaderSize + kChunkTableEntrySize;
 	const size_t completeHeader = chunkOffset + 12;
+	GuardedFixture guarded(valid);
 	for (size_t size = 0; size < valid.size(); ++size) {
-		const Bytes truncated(valid.begin(), valid.begin() + size);
-		GuardedFixture guarded(truncated);
+		guarded.ResetPrefix(valid, size);
 		const char *expected = size >= completeHeader ? "ps_5_0" : nullptr;
 		char message[160];
 		std::snprintf(message, sizeof(message),
