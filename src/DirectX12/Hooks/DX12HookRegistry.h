@@ -23,7 +23,8 @@ class DX12HookRegistry
 public:
 	SRWLOCK lock;
 	CNktHookLib hookManager;
-	std::unordered_set<void*> hookedFunctions;
+	enum class HookState { Installing, Installed };
+	std::unordered_map<void*, HookState> hookedFunctions;
 	std::unordered_map<void*, void*> originalFunctions;
 	// Vtable method hooks are never installed in wrapper-only mode.  Keeping
 	// the counter lets original-resolution cache raw vtable entries as positive
@@ -50,13 +51,15 @@ public:
 		return state;
 	}
 
-	static bool RememberHook(void *target)
+	static DWORD ClaimHook(void *target)
 	{
 		DX12HookRegistry &state = Get();
 		AcquireSRWLockExclusive(&state.lock);
-		bool inserted = state.hookedFunctions.insert(target).second;
+		const auto [entry, inserted] = state.hookedFunctions.try_emplace(target, HookState::Installing);
+		const DWORD status = inserted ? ERROR_SUCCESS :
+			entry->second == HookState::Installed ? ERROR_ALREADY_EXISTS : ERROR_BUSY;
 		ReleaseSRWLockExclusive(&state.lock);
-		return inserted;
+		return status;
 	}
 
 	static void RememberOriginal(void *target, void *original)
@@ -74,13 +77,24 @@ public:
 	{
 		if (!target || !hook)
 			return ERROR_PROC_NOT_FOUND;
-		if (!RememberHook(target))
-			return ERROR_SUCCESS;
+		const DWORD claim = ClaimHook(target);
+		if (claim != ERROR_SUCCESS)
+			return claim;
 
+		DX12HookRegistry &state = Get();
 		SIZE_T hookId = 0;
-		DWORD result = Get().hookManager.Hook(&hookId, original, target, hook);
+		const DWORD result = state.hookManager.Hook(&hookId, original, target, hook);
 		if (result == ERROR_SUCCESS && original)
 			RememberOriginal(target, *original);
+		AcquireSRWLockExclusive(&state.lock);
+		const auto entry = state.hookedFunctions.find(target);
+		if (entry != state.hookedFunctions.end()) {
+			if (result == ERROR_SUCCESS)
+				entry->second = HookState::Installed;
+			else
+				state.hookedFunctions.erase(entry);
+		}
+		ReleaseSRWLockExclusive(&state.lock);
 		DX12_LOG(name ? name : "HookInstall",
 			"\"event\":\"HookInstall\",\"status\":\"%s\",\"target\":\"%p\",\"original\":\"%p\",\"result\":\"0x%lx\"",
 			result == ERROR_SUCCESS ? "installed" : "failed",
@@ -117,7 +131,12 @@ public:
 
 	static void UnhookAll()
 	{
-		Get().hookManager.UnhookAll();
+		DX12HookRegistry &state = Get();
+		state.hookManager.UnhookAll();
+		AcquireSRWLockExclusive(&state.lock);
+		state.hookedFunctions.clear();
+		state.originalFunctions.clear();
+		ReleaseSRWLockExclusive(&state.lock);
 	}
 
 };
