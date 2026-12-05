@@ -236,28 +236,9 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 	UINT candidateTextures = 0;
 	UINT candidateRtv = 0;
 	UINT candidateDsv = 0;
-	UINT metadataTextureCandidates = 0;
-	UINT metadataBufferCandidates = 0;
-	UINT metadataCbvBufferCandidates = 0;
-	UINT metadataSrvBufferCandidates = 0;
-	UINT metadataUavBufferCandidates = 0;
-	UINT metadataMissingResource = 0;
-	UINT metadataMissingResourceDesc = 0;
-	UINT metadataUnsupportedKindOrDimension = 0;
-	UINT metadataPrepareFailed = 0;
-	UINT metadataBufferCopiesQueued = 0;
-	UINT metadataBufferCopyBudgetSkipped = 0;
-	UINT64 metadataBufferCopyBytesQueued = 0;
-	UINT64 metadataTextureCopyBytesQueued = 0;
-	UINT metadataCbvBufferCopiesQueued = 0;
-	UINT64 metadataCbvBufferCopyBytesQueued = 0;
-	UINT metadataSrvUavBufferCopiesQueued = 0;
-	UINT64 metadataSrvUavBufferCopyBytesQueued = 0;
 	UINT bindingTasksQueued = 0;
 	UINT iaTasksQueued = 0;
 	UINT outputTasksQueued = 0;
-	UINT metadataTextureTasksQueued = 0;
-	UINT metadataBufferTasksQueued = 0;
 	UINT resourceTasksQueued = 0;
 	UINT iaCandidates = 0;
 	UINT iaResolvedCandidates = 0;
@@ -567,13 +548,13 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 	DX12FrameAnalysis::LogJsonFunc("ResourceDumpTasksQueued",
 		"\"tasks\":%zu,\"binding\":%u,\"ia\":%u,\"output\":%u,\"metadataTexture\":%u,\"metadataBuffer\":%u,\"metadataTextureBytes\":%llu,\"metadataBufferBytes\":%llu,\"metadataCbvBuffer\":%u,\"metadataCbvBufferBytes\":%llu,\"metadataSrvUavBuffer\":%u,\"metadataSrvUavBufferBytes\":%llu,\"resource\":%u,\"duplicates\":%u,\"skippedSoFar\":%zu",
 		tasks.size(), bindingTasksQueued, iaTasksQueued, outputTasksQueued,
-		metadataTextureTasksQueued, metadataBufferTasksQueued,
-		static_cast<unsigned long long>(metadataTextureCopyBytesQueued),
-		static_cast<unsigned long long>(metadataBufferCopyBytesQueued),
-		metadataCbvBufferCopiesQueued,
-		static_cast<unsigned long long>(metadataCbvBufferCopyBytesQueued),
-		metadataSrvUavBufferCopiesQueued,
-		static_cast<unsigned long long>(metadataSrvUavBufferCopyBytesQueued),
+		0u, 0u,
+		0ull,
+		0ull,
+		0u,
+		0ull,
+		0u,
+		0ull,
 		resourceTasksQueued, duplicates, skippedTasks.size());
 
 	UINT dumpedTextures = 0;
@@ -795,6 +776,7 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		computeBindingFilesSkipped,
 		computeBindingFilesFailed,
 		computeBindingFilesDumped + computeBindingFilesLinked);
+	// The legacy metadata-only fields stay zero in the resource-file summary.
 	DX12FrameAnalysis::LogJsonFunc("ResourceSummary",
 		"\"textures\":%u,\"buffers\":%u,\"linked\":%u,\"skipped\":%u,\"duplicates\":%u,\"failed\":%u,\"readbackBytes\":%llu,\"bindings\":%zu,\"ia\":%zu,\"outputs\":%zu,\"candidate_cbv\":%u,\"candidate_srv\":%u,\"candidate_uav\":%u,\"candidate_rtv\":%u,\"candidate_dsv\":%u,\"candidate_textures\":%u,\"compute_bindings\":%u,\"compute_buffer_bindings\":%u,\"compute_cbv_buffer_bindings\":%u,\"compute_srv_buffer_bindings\":%u,\"compute_uav_buffer_bindings\":%u,\"compute_binding_file_rows\":%u,\"metadata_texture_candidates\":%u,\"metadata_buffer_candidates\":%u,\"metadata_cbv_buffer_candidates\":%u,\"metadata_srv_buffer_candidates\":%u,\"metadata_uav_buffer_candidates\":%u,\"metadata_prepare_failed\":%u,\"metadata_buffer_copies_queued\":%u,\"metadata_buffer_copy_bytes_queued\":%llu,\"metadata_buffer_copy_budget_skipped\":%u,\"metadata_missing_resource\":%u,\"metadata_missing_resource_desc\":%u,\"metadata_unsupported_kind_or_dimension\":%u,\"untracked_descriptor_slots\":%u,\"untracked_compute_uav_slots\":%u,\"skipped_discovery_duplicate_aliases\":%u,\"skipped_aborted_duplicate_aliases\":%u",
 		dumpedTextures, dumpedBuffers, linked, skipped, duplicates, failed,
@@ -805,14 +787,14 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		computeBindingCandidates, computeBufferBindingCandidates,
 		computeCbvBufferCandidates, computeSrvBufferCandidates,
 		computeUavBufferCandidates, computeBindingFilesDumped + computeBindingFilesLinked,
-		metadataTextureCandidates, metadataBufferCandidates,
-		metadataCbvBufferCandidates, metadataSrvBufferCandidates,
-		metadataUavBufferCandidates, metadataPrepareFailed,
-		metadataBufferCopiesQueued,
-		static_cast<unsigned long long>(metadataBufferCopyBytesQueued),
-		metadataBufferCopyBudgetSkipped,
-		metadataMissingResource, metadataMissingResourceDesc,
-		metadataUnsupportedKindOrDimension,
+		0u, 0u,
+		0u, 0u,
+		0u, 0u,
+		0u,
+		0ull,
+		0u,
+		0u, 0u,
+		0u,
 		untrackedDescriptorSlots, untrackedComputeUavSlots,
 		skippedDiscoveryDuplicates, skippedAbortedDuplicateAliases);
 	failed += indexWriter.failedDescriptions;
