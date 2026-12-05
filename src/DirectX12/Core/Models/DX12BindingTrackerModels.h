@@ -514,7 +514,7 @@ public:
 	static bool IaRegionForEvent(const BindingEvent &event, const char *role, UINT slot, DX12IaRegion *region);
 	static uint32_t IaViewHashForEvent(const BindingEvent &event, const char *role, UINT slot);
 	static bool ProjectResolvedIaResourceToView(
-		UINT64 viewGpuVa, UINT64 viewSize, UINT64 drawGpuVa, UINT64 drawSize,
+		UINT64 viewGpuVa, UINT64 viewSize,
 		const DX12BufferResourceSummary &resolvedDrawResource,
 		DX12BufferResourceSummary *viewResource);
 	static bool ResolveIaBufferResourceSummary(

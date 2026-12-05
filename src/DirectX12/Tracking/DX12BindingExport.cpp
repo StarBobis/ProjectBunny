@@ -126,7 +126,7 @@ uint32_t DX12BindingFrameExport::IaViewHashForEvent(const BindingEvent &event, c
 }
 
 bool DX12BindingFrameExport::ProjectResolvedIaResourceToView(
-	UINT64 viewGpuVa, UINT64 viewSize, UINT64 drawGpuVa, UINT64 drawSize,
+	UINT64 viewGpuVa, UINT64 viewSize,
 	const DX12BufferResourceSummary &resolvedDrawResource,
 	DX12BufferResourceSummary *viewResource)
 {
@@ -150,15 +150,6 @@ bool DX12BindingFrameExport::ProjectResolvedIaResourceToView(
 
 	viewResource->resourceOffset = viewOffset;
 	viewResource->viewSize = projectedViewBytes;
-	if (drawGpuVa && drawSize &&
-		drawGpuVa >= viewGpuVa &&
-		drawGpuVa - viewGpuVa <= projectedViewBytes) {
-		const UINT64 drawOffsetWithinView = drawGpuVa - viewGpuVa;
-		const UINT64 drawAvailableBytes = projectedViewBytes - drawOffsetWithinView;
-		if (drawAvailableBytes < drawSize) {
-			viewResource->viewSize = drawOffsetWithinView + drawAvailableBytes;
-		}
-	}
 	return true;
 }
 
@@ -173,7 +164,7 @@ bool DX12BindingFrameExport::ResolveIaBufferResourceSummary(
 	*resource = DX12BufferResourceSummary();
 	if (existingResolved &&
 		DX12BindingFrameExport::ProjectResolvedIaResourceToView(
-			viewGpuVa, viewSize, drawGpuVa, drawSize, existingResource, resource))
+			viewGpuVa, viewSize, existingResource, resource))
 		return true;
 
 	if (DX12ResolveBufferResourceByGpuVa(viewGpuVa, viewSize, resource))
@@ -183,7 +174,7 @@ bool DX12BindingFrameExport::ResolveIaBufferResourceSummary(
 		DX12BufferResourceSummary drawResource = {};
 		if (DX12ResolveBufferResourceByGpuVa(drawGpuVa, drawSize, &drawResource) &&
 			DX12BindingFrameExport::ProjectResolvedIaResourceToView(
-				viewGpuVa, viewSize, drawGpuVa, drawSize, drawResource, resource)) {
+				viewGpuVa, viewSize, drawResource, resource)) {
 			return true;
 		}
 	}
@@ -238,8 +229,6 @@ bool DX12BindingFrameExport::ResolveIaBufferResourceSummaryFromCombinedRange(
 	return DX12BindingFrameExport::ProjectResolvedIaResourceToView(
 		viewGpuVa,
 		viewSize,
-		drawGpuVa,
-		drawSize,
 		combinedResource,
 		resource);
 }
