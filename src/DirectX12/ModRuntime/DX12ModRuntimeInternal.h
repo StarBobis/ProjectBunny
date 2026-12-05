@@ -1516,9 +1516,10 @@ BuildDx12StaticIaReplacementTable(
 		std::make_shared<DX12StaticIaReplacementTable>();
 	if (hasShaderIaTextureOverrideTriggers)
 		return table;
+	std::unordered_set<uint32_t> dynamicHashes;
 	for (const auto &bucket : textureOverrides) {
 		for (const Bunny::TextureOverrideConfig &config : bucket.second) {
-			if (!config.hash)
+			if (!config.hash || dynamicHashes.contains(config.hash))
 				continue;
 			const bool hasIaSwap =
 				!config.indexBufferResource.empty() ||
@@ -1553,6 +1554,7 @@ BuildDx12StaticIaReplacementTable(
 				!hasNonGeometryAction &&
 				config.drawReplaceThisResource.empty();
 			if (!hasIaSwap || !clean) {
+				dynamicHashes.insert(config.hash);
 				// Any non-static override on this hash makes the hash ambiguous:
 				// keep every section using it on the draw-time path.
 				table->indexByHash.erase(config.hash);
