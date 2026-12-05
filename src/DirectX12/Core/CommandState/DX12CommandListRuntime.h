@@ -101,6 +101,7 @@ public:
 
 	static void RegisterDirectState(ID3D12GraphicsCommandList *commandList, DX12SimulateContext *state);
 	static void UnregisterDirectState(ID3D12GraphicsCommandList *commandList);
+	// Borrowed identity for a tracked list. The caller owns the command list reference.
 	static IUnknown *GetCommandListIdentity(ID3D12GraphicsCommandList *commandList);
 
 	static void BumpTrackingGeneration();
