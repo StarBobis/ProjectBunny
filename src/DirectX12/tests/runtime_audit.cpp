@@ -11471,6 +11471,13 @@ int main(int argc, char **argv)
 			WithComputeTestFixture(device.Get(), TestGpuCommandDumpLifetime);
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--texture-fifo-recording")) {
+			WithComputeTestFixture(device.Get(), [](ID3D12Device *native, ID3D12Device *wrapped,
+				const std::filesystem::path &path, ID3D12RootSignature *root, ID3D12PipelineState *pipeline, UINT64) {
+				TestTextureFifoPool(native, wrapped, path, root, pipeline, FifoAuditScope::Recording);
+			});
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--custom-compute-commands")) {
 			TestCustomComputeCommands(device.Get());
 			puts("PASS DX12 custom compute commands");
