@@ -200,7 +200,6 @@ public:
 	UINT64 gpuVa = 0;
 	UINT64 size = 0;
 	UINT64 viewOffset = 0;
-	uint32_t hash = 0;
 
 	bool SetFromViewRange(UINT64 viewGpuVa, UINT64 viewBytes, UINT64 offset, UINT64 bytes)
 	{
@@ -242,36 +241,6 @@ public:
 			view.SizeInBytes,
 			static_cast<UINT64>(view.StrideInBytes) * draw.FirstVertexForRegionHash(),
 			static_cast<UINT64>(view.StrideInBytes) * draw.EstimatedVertexCountForRegionHash());
-	}
-
-	uint32_t HashIndexBuffer(UINT format)
-	{
-		hash = DX12HashIaBufferContentView(gpuVa, size, 0, format, 0);
-		return hash;
-	}
-
-	uint32_t HashVertexBuffer(UINT stride, UINT slot)
-	{
-		hash = DX12HashIaBufferContentView(gpuVa, size, stride, 0, slot);
-		return hash;
-	}
-
-	static uint32_t HashIndexBufferView(
-		const D3D12_INDEX_BUFFER_VIEW &view, const DX12IaRegionDraw &draw)
-	{
-		DX12IaRegion region;
-		if (!region.SetFromIndexBufferView(view, draw))
-			return 0;
-		return region.HashIndexBuffer(static_cast<UINT>(view.Format));
-	}
-
-	static uint32_t HashVertexBufferView(
-		UINT slot, const D3D12_VERTEX_BUFFER_VIEW &view, const DX12IaRegionDraw &draw)
-	{
-		DX12IaRegion region;
-		if (!region.SetFromVertexBufferView(slot, view, draw))
-			return 0;
-		return region.HashVertexBuffer(view.StrideInBytes, slot);
 	}
 
 	static UINT IndexFormatStride(DXGI_FORMAT format)

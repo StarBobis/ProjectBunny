@@ -1695,31 +1695,13 @@ bool FindTargetTextureOverride(
 		AppendTextureOverrideMatches(configs, 0, &resolvedMatches, &seen);
 
 		configs.clear();
-		uint32_t matchedHash = iaState.indexHash;
-		bool hashedFound = iaState.indexHash && FindIaTextureOverridesCached(
-			target, iaState.indexHash,
-			vertexCount, indexCount, instanceCount,
-			firstVertex, firstIndex, firstInstance, true, 0, &configs);
-		if (!hashedFound && iaState.indexHash) {
-			const DX12IaRegionDraw draw = DX12IaRegionDraw::FromDrawArguments(
-				indexCount != 0,
-				vertexCount,
-				indexCount,
-				firstVertex,
-				firstIndex,
-				0);
-			const uint32_t regionHash =
-				DX12IaRegion::HashIndexBufferView(iaState.indexView, draw);
-			if (regionHash && regionHash != iaState.indexHash) {
-				hashedFound = FindIaTextureOverridesCached(
-					target, regionHash,
-					vertexCount, indexCount, instanceCount,
-					firstVertex, firstIndex, firstInstance, true, 0, &configs);
-				if (hashedFound)
-					matchedHash = regionHash;
-			}
+		if (iaState.indexHash) {
+			FindIaTextureOverridesCached(
+				target, iaState.indexHash,
+				vertexCount, indexCount, instanceCount,
+				firstVertex, firstIndex, firstInstance, true, 0, &configs);
 		}
-		AppendTextureOverrideMatches(configs, matchedHash, &resolvedMatches, &seen);
+		AppendTextureOverrideMatches(configs, iaState.indexHash, &resolvedMatches, &seen);
 		SortTextureOverrideMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
 		if (matches)
@@ -1761,31 +1743,13 @@ bool FindTargetTextureOverride(
 		AppendTextureOverrideMatches(configs, 0, &resolvedMatches, &seen);
 
 		configs.clear();
-		uint32_t matchedHash = slot->hash;
-		bool hashedFound = slot->hash && FindIaTextureOverridesCached(
-			target, slot->hash,
-			vertexCount, indexCount, instanceCount,
-			firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
-		if (!hashedFound && slot->hash) {
-			const DX12IaRegionDraw draw = DX12IaRegionDraw::FromDrawArguments(
-				indexCount != 0,
-				vertexCount,
-				indexCount,
-				firstVertex,
-				firstIndex,
-				0);
-			const uint32_t regionHash =
-				DX12IaRegion::HashVertexBufferView(target.slot, slot->vertexView, draw);
-			if (regionHash && regionHash != slot->hash) {
-				hashedFound = FindIaTextureOverridesCached(
-					target, regionHash,
-					vertexCount, indexCount, instanceCount,
-					firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
-				if (hashedFound)
-					matchedHash = regionHash;
-			}
+		if (slot->hash) {
+			FindIaTextureOverridesCached(
+				target, slot->hash,
+				vertexCount, indexCount, instanceCount,
+				firstVertex, firstIndex, firstInstance, false, target.slot, &configs);
 		}
-		AppendTextureOverrideMatches(configs, matchedHash, &resolvedMatches, &seen);
+		AppendTextureOverrideMatches(configs, slot->hash, &resolvedMatches, &seen);
 		SortTextureOverrideMatches(&resolvedMatches);
 		found = !resolvedMatches.empty();
 		if (matches)
