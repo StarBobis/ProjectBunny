@@ -8670,8 +8670,12 @@ void TestCustomComputeCommands(ID3D12Device *device)
 
 void TestNativeComputeTables(ID3D12Device *device, bool renderedClock = false)
 {
-	const auto directory = std::filesystem::current_path() / (L"native-compute-tables-" + std::to_wstring(GetCurrentProcessId()));
-	std::filesystem::create_directories(directory);
+	const auto directory = CreateAuditFixtureDirectory(L"native-compute-tables-", "create native compute tables fixture");
+	const auto cleanup = std::unique_ptr<const std::filesystem::path, void (*)(const std::filesystem::path *)>(
+		&directory, [](const std::filesystem::path *path) {
+			std::error_code error;
+			std::filesystem::remove_all(*path, error);
+		});
 	const auto ini = directory / L"test.ini";
 	{
 		std::ofstream shader(directory / L"sum.hlsl");
