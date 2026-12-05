@@ -4077,8 +4077,31 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 
 #include "game_graphics_shaders.inc"
 
+class RenderedRecordingRestore
+{
+public:
+	RenderedRecordingRestore() = default;
+	RenderedRecordingRestore(const RenderedRecordingRestore &) = delete;
+	RenderedRecordingRestore &operator=(const RenderedRecordingRestore &) = delete;
+	~RenderedRecordingRestore() { Restore(); }
+
+	void Restore()
+	{
+		if (!restored) {
+			DX12RuntimeState::RestoreRenderedRecording(saved);
+			restored = true;
+		}
+	}
+
+private:
+	DX12RuntimeState::RenderedRecordingSnapshot saved = DX12RuntimeState::SnapshotRenderedRecording();
+	bool restored = false;
+};
+
 static void TestRenderedRecordingClock(ID3D12Device *device, ID3D12CommandQueue *queue, IDXGISwapChain1 *chain)
 {
+	const bool previousClock = DX12RuntimeState::UsesRenderedRecordingClock();
+	RenderedRecordingRestore restore;
 	ComPtr<ID3D12Device> wrapped = device;
 	void *result = wrapped.Detach();
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &result), "wrap render clock device");
@@ -4123,6 +4146,8 @@ static void TestRenderedRecordingClock(ID3D12Device *device, ID3D12CommandQueue 
 	Check(parent.list->Reset(parent.allocator.Get(), nullptr));
 	submitAndPresent();
 	Require(DX12RuntimeState::GetRenderedFrameCount() == before + 2, "Reset removes graphics work from the prior recording");
+	restore.Restore();
+	Require(DX12RuntimeState::UsesRenderedRecordingClock() == previousClock, "rendered recording clock restored");
 }
 
 enum class SwapChainAudit { Full, PresentPresets, GameShaders, ReadbackGeometry };
@@ -11184,6 +11209,25 @@ int main(int argc, char **argv)
 			Require(!migoto::ForegroundAllowsInput(true, title, Window::Foreign()),
 				"foreign foreground process with a mismatched title is filtered");
 			puts("PASS DX12 injected foreground policy");
+			return 0;
+		}
+		if (argc == 2 && !strcmp(argv[1], "--rendered-clock-only")) {
+			const auto original = DX12RuntimeState::SnapshotRenderedRecording();
+			{
+				RenderedRecordingRestore restore;
+				const DX12RuntimeState::RenderedRecordingSnapshot seeded{
+					!original.clock, original.submission + 3, original.frameCount + 4, original.lastPresented + 2};
+				DX12RuntimeState::RestoreRenderedRecording(seeded);
+				const auto active = DX12RuntimeState::SnapshotRenderedRecording();
+				Require(active.clock == seeded.clock && active.submission == seeded.submission &&
+					active.frameCount == seeded.frameCount && active.lastPresented == seeded.lastPresented,
+					"seed each component of the process-wide rendered recording clock");
+			}
+			const auto restored = DX12RuntimeState::SnapshotRenderedRecording();
+			Require(restored.clock == original.clock && restored.submission == original.submission &&
+				restored.frameCount == original.frameCount && restored.lastPresented == original.lastPresented,
+				"the scope restores every component of the process-wide rendered recording clock");
+			puts("PASS DX12 rendered recording clock restoration");
 			return 0;
 		}
 		if (argc == 2 && !strcmp(argv[1], "--recording-conditions")) {

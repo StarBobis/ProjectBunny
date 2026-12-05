@@ -45,6 +45,25 @@ LONG DX12RuntimeState::IncrementPresentCount(uint64_t ticks, UINT64 renderedSubm
 	return static_cast<LONG>(frame);
 }
 
+DX12RuntimeState::RenderedRecordingSnapshot DX12RuntimeState::SnapshotRenderedRecording()
+{
+	std::lock_guard lock(frameTimingMutex);
+	return {
+		renderedRecordingClock.load(std::memory_order_acquire),
+		renderedSubmission.load(std::memory_order_acquire),
+		renderedFrameCount.load(std::memory_order_acquire),
+		lastPresentedRenderSubmission};
+}
+
+void DX12RuntimeState::RestoreRenderedRecording(const RenderedRecordingSnapshot &snapshot)
+{
+	std::lock_guard lock(frameTimingMutex);
+	renderedSubmission.store(snapshot.submission, std::memory_order_release);
+	renderedFrameCount.store(snapshot.frameCount, std::memory_order_release);
+	lastPresentedRenderSubmission = snapshot.lastPresented;
+	renderedRecordingClock.store(snapshot.clock, std::memory_order_release);
+}
+
 // Runtime mode transitions are logged through the unified diagnostics facade,
 // which cannot be included from DX12RuntimeState.h (the diagnostics header
 // itself depends on the runtime state), so this one definition lives out of
