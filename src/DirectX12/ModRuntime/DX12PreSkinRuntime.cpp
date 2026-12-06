@@ -3998,7 +3998,7 @@ bool TryReuseDeferredPreSkinDescriptorTable(
 {
 	if (hasPendingState)
 		*hasPendingState = false;
-	if (!commandList || !bindingFingerprint)
+	if (!commandList)
 		return false;
 	// Read-only probe: the flag is published with InterlockedExchange under
 	// gPreSkinLock together with the map entry, and a same-thread reader always
@@ -4018,7 +4018,7 @@ bool TryReuseDeferredPreSkinDescriptorTable(
 		return false;
 	}
 	const DX12PreSkinReplacementState &state = it->second;
-	const bool reusable = state.active && state.patchHeap &&
+	const bool reusable = bindingFingerprint && state.active && state.patchHeap &&
 						  state.temporaryResources.empty() &&
 						  state.computeShaderHash == computeShaderHash &&
 						  state.bindingFingerprint == bindingFingerprint &&
@@ -4104,6 +4104,37 @@ static const DX12PreSkinTableCopy *FindPreSkinTableCopy(
 			return &table;
 	}
 	return nullptr;
+}
+
+static UINT64 PreSkinCopiedTableFingerprint(
+	const std::vector<DX12PreSkinTableCopy> &tables, UINT64 planFingerprint)
+{
+	if (!planFingerprint)
+		return 0;
+	// Copied tables retain physical descriptors and the handles needed to
+	// restore native bindings. Neither is determined by the probe layout.
+	UINT64 hash = planFingerprint;
+	for (const DX12PreSkinTableCopy &table : tables) {
+		DX12DescriptorHeapShadowUtils::ResolvedHeapSlot source;
+		if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(table.cpuStart,
+				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &source) ||
+			source.heap->heap != table.heap || !source.heap->stateLocks ||
+			source.slot >= source.heap->desc.NumDescriptors ||
+			table.count > source.heap->desc.NumDescriptors - source.slot)
+			return 0;
+		hash = HashCombine64(hash, table.root);
+		hash = HashCombine64(hash, table.count);
+		hash = HashCombine64(hash, table.cpuStart);
+		hash = HashCombine64(hash, table.gpuStart.ptr);
+		for (UINT offset = 0; offset < table.count; ++offset) {
+			DescriptorHeapRecord::StateLocks::SlotIdentity identity{};
+			if (!source.heap->stateLocks->ObserveSlotIdentity(source.slot + offset, &identity) || !identity.valueId)
+				return 0;
+			hash = HashCombine64(hash, identity.valueId);
+			hash = HashCombine64(hash, identity.version);
+		}
+	}
+	return hash ? hash : 1;
 }
 
 
@@ -4271,8 +4302,9 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	}
 	bool hasPendingState = false;
 	const bool reuseCompatible = !requiresCountPatch;
+	const UINT64 copiedTableFingerprint = reuseCompatible ? PreSkinCopiedTableFingerprint(tables, bindingFingerprint) : 0;
 	if (reuseCompatible && TryReuseDeferredPreSkinDescriptorTable(
-								   commandList, computeShaderHash, bindingFingerprint, triggerHash,
+									   commandList, computeShaderHash, copiedTableFingerprint, triggerHash,
 								   &hasPendingState))
 	{
 		if (originalVertexCountOut)
@@ -4288,10 +4320,10 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	{
 		ID3D12DescriptorHeap *persistentHeap = nullptr;
 		std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> persistentPatchedTables;
-		if (reuseCompatible && bindingFingerprint &&
+		if (copiedTableFingerprint &&
 			TryGetPersistentPreSkinDescriptorPatchLocked(
 				reloadGeneration,
-				bindingFingerprint,
+				copiedTableFingerprint,
 				triggerHash,
 				tables.size(),
 				&persistentHeap,
@@ -4312,7 +4344,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			DX12PreSkinReplacementState state;
 			state.active = true;
 			state.computeShaderHash = computeShaderHash;
-			state.bindingFingerprint = bindingFingerprint;
+			state.bindingFingerprint = copiedTableFingerprint;
 			state.triggerHash = triggerHash;
 			state.rootParameterIndex = uavBinding.rootParameterIndex;
 			state.originalTable = uavBinding.tableGpuStart;
@@ -4368,7 +4400,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			return true;
 		}
 	}
-	if (reuseCompatible && bindingFingerprint && tlsCloneCache.Matches(commandList, reloadGeneration, bindingFingerprint, triggerHash))
+	if (copiedTableFingerprint && tlsCloneCache.Matches(commandList, reloadGeneration, copiedTableFingerprint, triggerHash))
 	{
 		ID3D12DescriptorHeap *restoreCbvSrvUavHeap = nullptr;
 		ID3D12DescriptorHeap *restoreSamplerHeap = nullptr;
@@ -4385,7 +4417,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		DX12PreSkinReplacementState state;
 		state.active = true;
 		state.computeShaderHash = computeShaderHash;
-		state.bindingFingerprint = bindingFingerprint;
+		state.bindingFingerprint = copiedTableFingerprint;
 		state.triggerHash = triggerHash;
 		state.rootParameterIndex = uavBinding.rootParameterIndex;
 		state.originalTable = uavBinding.tableGpuStart;
@@ -4456,7 +4488,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dedicatedHeap;
 	[[maybe_unused]] HRESULT dedicatedResult = S_OK;
 	DX12_PROF_STAGE_BEGIN(PreSkinRingAlloc);
-	if (reuseCompatible && bindingFingerprint) {
+	if (copiedTableFingerprint) {
 		const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 			totalDescriptors, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 		dedicatedResult = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&dedicatedHeap));
@@ -4706,7 +4738,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	DX12PreSkinReplacementState state;
 	state.active = true;
 	state.computeShaderHash = computeShaderHash;
-	state.bindingFingerprint = bindingFingerprint;
+	state.bindingFingerprint = 0;
 	state.triggerHash = triggerHash;
 	DX12_PROF_STAGE_END(PreSkinCopyPatch);
 	state.rootParameterIndex = uavBinding.rootParameterIndex;
@@ -4748,18 +4780,19 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	}
 	if (dedicatedHeap) {
 		RetainPreSkinDescriptorHeapForCommandList(commandList, dedicatedHeap.Get());
-		if (!outputUavResized) {
+		if (!outputUavResized && copiedTableFingerprint == PreSkinCopiedTableFingerprint(tables, bindingFingerprint)) {
+			state.bindingFingerprint = copiedTableFingerprint;
 			tlsCloneCache.Clear();
 			dedicatedHeap.CopyTo(&tlsCloneCache.heap);
 			tlsCloneCache.commandList = commandList;
 			tlsCloneCache.reloadGeneration = reloadGeneration;
-			tlsCloneCache.bindingFingerprint = bindingFingerprint;
+			tlsCloneCache.bindingFingerprint = copiedTableFingerprint;
 			tlsCloneCache.triggerHash = triggerHash;
 			tlsCloneCache.tableRestores = state.tableRestores;
 			tlsCloneCache.patchedTables.reserve(tables.size());
 			for (const auto &table : tables)
 				tlsCloneCache.patchedTables.push_back({tempGpuBase.ptr + UINT64(table.tempOffset) * tempIncrement});
-			StorePersistentPreSkinDescriptorPatchLocked(reloadGeneration, bindingFingerprint,
+			StorePersistentPreSkinDescriptorPatchLocked(reloadGeneration, copiedTableFingerprint,
 				triggerHash, dedicatedHeap.Get(), tlsCloneCache.patchedTables);
 		}
 	}
