@@ -1524,16 +1524,16 @@ BuildDx12StaticIaReplacementTable(
 			const bool hasIaSwap =
 				!config.indexBufferResource.empty() ||
 				!config.vertexBufferResources.empty();
-			// vbN=/ib= produce a ResourceAssignment action alongside
-			// vertexBufferResources/indexBufferResource; those ARE the
-			// replacement and must not disqualify the section (DX11 applies
-			// hash + vbN=/ib= at draw time). Any other action (handling=skip,
-			// draw*, dispatch, run, checks, control flow...) makes the section
-			// draw-time dependent and keeps it on the dynamic path.
+			// Plain ib/vb assignments also produce SetIndexBuffer and
+			// SetVertexBuffer actions. They describe the same geometry
+			// replacement as the resource fields. Draw-dependent actions
+			// still keep a section on the dynamic path.
 			const bool hasNonGeometryAction = std::any_of(
 				config.actions.begin(), config.actions.end(),
 				[](const Bunny::CommandListAction &action) {
 					return action.kind != Bunny::CommandListActionKind::ResourceAssignment &&
+						action.kind != Bunny::CommandListActionKind::SetIndexBuffer &&
+						action.kind != Bunny::CommandListActionKind::SetVertexBuffer &&
 						action.kind != Bunny::CommandListActionKind::VariableAssignment &&
 						action.kind != Bunny::CommandListActionKind::LocalVariableAssignment &&
 						action.kind != Bunny::CommandListActionKind::PostVariableAssignment;

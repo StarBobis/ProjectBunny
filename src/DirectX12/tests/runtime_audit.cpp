@@ -1951,6 +1951,87 @@ void Write(ID3D12Resource *resource, UINT value)
 	resource->Unmap(0, &written);
 }
 
+void TestStaticIaBindings(ID3D12Device *device)
+{
+	ComPtr<ID3D12Device> wrappedDevice = device;
+	void *pointer = wrappedDevice.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer),
+		"wrap the static IA test device");
+	wrappedDevice.Attach(static_cast<ID3D12Device *>(pointer));
+
+	auto index = Buffer(wrappedDevice.Get(), D3D12_HEAP_TYPE_UPLOAD, 8);
+	auto vertex = Buffer(wrappedDevice.Get(), D3D12_HEAP_TYPE_UPLOAD, 8);
+	Write(index.Get(), 0x00010000);
+	Write(vertex.Get(), 0x12345678);
+	const D3D12_INDEX_BUFFER_VIEW ib{index->GetGPUVirtualAddress(), 4, DXGI_FORMAT_R16_UINT};
+	const D3D12_VERTEX_BUFFER_VIEW vb{vertex->GetGPUVirtualAddress(), 4, 4};
+	const auto ibHash = DX12HashIaBufferContentView(ib.BufferLocation, ib.SizeInBytes, 0, ib.Format, 0);
+	const auto vbHash = DX12HashIaBufferContentView(vb.BufferLocation, vb.SizeInBytes, vb.StrideInBytes, 0, 1);
+	Require(ibHash && vbHash && ibHash != vbHash, "resolve the two original IA hashes");
+
+	const auto iniPath = std::filesystem::current_path() /
+		(L"static-ia-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	const auto load = [&](bool drawDependent) {
+		std::ofstream ini(iniPath);
+		ini << "[TextureOverrideIndex]\nhash=" << std::hex << ibHash << "\nib=ResourceIndex\n";
+		if (drawDependent)
+			ini << "handling=skip\n";
+		ini << "[TextureOverrideVertex]\nhash=" << vbHash << "\nvb1=ResourceVertex\n";
+		if (drawDependent)
+			ini << "handling=skip\n";
+		ini << "[ResourceIndex]\ntype=Buffer\nformat=R16_UINT\ndata=2 1\n"
+			   "[ResourceVertex]\ntype=Buffer\nformat=R32_UINT\nstride=4\ndata=9\n";
+		ini.close();
+		const bool loaded = DX12ModRuntimeLoad(iniPath.c_str());
+		std::filesystem::remove(iniPath);
+		Require(loaded, "load the static IA fixture");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	load(false);
+
+	List recording(wrappedDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(
+		DX12WrapperRuntimeUtils::UnwrapCommandList(recording.list.Get()));
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(native);
+	Require(state != nullptr, "track the test command list");
+	const D3D12_VERTEX_BUFFER_VIEW views[]{vb, vb};
+	recording.list->IASetIndexBuffer(&ib);
+	recording.list->IASetVertexBuffers(0, 2, views);
+	auto &ia = state->ia;
+	Require(ia.indexBufferStaticReplaced && ia.indexBuffer.BufferLocation != ib.BufferLocation,
+		"pure index override redirects the bound IB");
+	Require(ia.vertexBufferStaticReplacedMask == (1u << 1) &&
+		ia.vertexBuffers[1].BufferLocation != vb.BufferLocation &&
+		ia.vertexBuffers[0].BufferLocation == vb.BufferLocation,
+		"pure vertex override redirects only its declared slot");
+
+	// Publish rewritten contents through the same tracker used for game buffers.
+	const UINT rewrittenIndex = 0x00020000;
+	const UINT rewrittenVertex = 0x87654321;
+	Write(index.Get(), rewrittenIndex);
+	Write(vertex.Get(), rewrittenVertex);
+	DX12CacheBufferContentRange(DX12WrapperRuntimeUtils::UnwrapResource(index.Get()),
+		0, &rewrittenIndex, sizeof(rewrittenIndex));
+	DX12CacheBufferContentRange(DX12WrapperRuntimeUtils::UnwrapResource(vertex.Get()),
+		0, &rewrittenVertex, sizeof(rewrittenVertex));
+	DX12IaReplacementExecutorCallbacks callbacks;
+	callbacks.setIndexBuffer = [](ID3D12GraphicsCommandList *list, const D3D12_INDEX_BUFFER_VIEW *view) {
+		list->IASetIndexBuffer(view);
+	};
+	callbacks.setVertexBuffers = [](ID3D12GraphicsCommandList *list, UINT slot, UINT count,
+		const D3D12_VERTEX_BUFFER_VIEW *bound) {
+		list->IASetVertexBuffers(slot, count, bound);
+	};
+	DX12IaReplacementExecutor::RestoreStaleStaticIaBindings(native, state, callbacks);
+	Require(!ia.indexBufferStaticReplaced && ia.indexBuffer.BufferLocation == ib.BufferLocation &&
+		!ia.vertexBufferStaticReplacedMask && ia.vertexBuffers[1].BufferLocation == vb.BufferLocation,
+		"draw-time stale check restores the original views");
+
+	load(true);
+	Require(!DX12HasStaticIaReplacements(), "draw-dependent overrides stay out of the bind-time table");
+	Check(recording.list->Close());
+}
+
 bool HasValue(ID3D12Resource *target, UINT value)
 {
 	const uint8_t *bytes = nullptr;
@@ -11597,6 +11678,11 @@ int main(int argc, char **argv)
 			puts("PASS DX12 WARP pre-skin dispatch audit");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--static-ia-bindings")) {
+			TestStaticIaBindings(device.Get());
+			puts("PASS DX12 WARP static IA bindings");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--enhanced-texture-readback")) {
 			TestTexture(device.Get(), false, true);
 			return FinishGpuAudit(device.Get(), debug != nullptr);
@@ -11673,6 +11759,7 @@ int main(int argc, char **argv)
 		TestOrderedGraphicsSrv(device.Get());
 		TestCallerInputLayout(device.Get());
 		TestPreSkinDispatchParameters(device.Get());
+		TestStaticIaBindings(device.Get());
 		TestImmutableUploadAllocator(device.Get());
 		TestNativePaletteUploads(device.Get());
 		TestDeclaredModBufferArrays(device.Get());
