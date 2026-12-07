@@ -78,6 +78,7 @@ void test_dx11_ini_lookup_performance();
 void test_dx11_file_publication_regression();
 void test_persist_write_failure_regression();
 void test_dx11_device_initialization_regression();
+void test_dx11_frame_analysis_lock_order();
 void test_dx11_vertex_dump_bounds_regression();
 void test_dx11_appended_vertex_layout_regression();
 void test_dx11_decompiler_literal_regression();
@@ -3531,6 +3532,7 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"F-003b", test_persist_write_failure_regression},
     {"F-163", test_dx11_loader_file_bounds_regression},
     {"F-005", test_dx11_device_initialization_regression},
+    {"Frame-analysis-lock-order", test_dx11_frame_analysis_lock_order},
     {"F-007", test_f007},
     {"F-008", test_dx11_vertex_dump_bounds_regression},
     {"F-324", test_dx11_appended_vertex_layout_regression},

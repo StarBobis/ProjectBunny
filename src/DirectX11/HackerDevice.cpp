@@ -364,8 +364,19 @@ void HackerDevice::CreatePinkHuntingResources()
 		LogInfo("  Created pink mode pixel shader: %d\n", hr);
 		if (SUCCEEDED(hr))
 		{
-			hr = mOrigDevice1->CreatePixelShader((DWORD*)blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &G->mPinkingShader);
-			CleanupShaderMaps(G->mPinkingShader);
+			Microsoft::WRL::ComPtr<ID3D11PixelShader> pinking_shader;
+			{
+				CriticalSectionGuard(&resource_creation_mode_lock);
+				hr = mOrigDevice1->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, pinking_shader.GetAddressOf());
+			}
+
+			// Frame analysis holds mCriticalSection when creating staging resources.
+			// Take it only after releasing the resource creation lock.
+			{
+				CriticalSectionGuard(&G->mCriticalSection);
+				CleanupShaderMaps(pinking_shader.Get());
+				G->mPinkingShader = pinking_shader.Detach();
+			}
 			if (FAILED(hr))
 				LogInfo("  Failed to create pinking pixel shader: %d\n", hr);
 			blob->Release();
@@ -384,12 +395,11 @@ void HackerDevice::Create3DMigotoResources()
 
 	// XXX: Ignoring the return values for now because so do our callers.
 
-	LockResourceCreationMode();
-
-	CreateIniParamResources();
+	{
+		CriticalSectionGuard(&resource_creation_mode_lock);
+		CreateIniParamResources();
+	}
 	CreatePinkHuntingResources();
-
-	UnlockResourceCreationMode();
 
 	optimise_command_lists(this);
 }
