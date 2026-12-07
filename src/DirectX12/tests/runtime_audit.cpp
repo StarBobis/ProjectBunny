@@ -10062,10 +10062,10 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 		MigotoCommandVmUtils::SetGlobal(L"$boundary", 10);
 		list->Dispatch(x, y, z);
 	};
-	auto captureOutput = [&](UINT offset) {
+	auto captureOutput = [&](UINT offset, ID3D12Resource *resource = nullptr) {
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-		barrier.Transition = {DX12WrapperRuntimeUtils::UnwrapResource(output.Get()), 0,
+		barrier.Transition = {DX12WrapperRuntimeUtils::UnwrapResource(resource ? resource : output.Get()), 0,
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
 		native->ResourceBarrier(1, &barrier);
 		native->CopyBufferRegion(readback.Get(), offset, barrier.Transition.pResource, 0, sizeof(UINT));
@@ -10315,14 +10315,70 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	DX12ModRefreshRuntimeStateAfterReload();
 	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
 	captureOutput(23 * sizeof(UINT));
+	// The table layout stays identical while the game alternates its output UAV.
+	// A copied table for the first dispatch must not write into its buffer again.
+	const D3D12_CPU_DESCRIPTOR_HANDLE alternateCpu{cpu.ptr - 2 * SIZE_T(stride)};
+	const D3D12_GPU_DESCRIPTOR_HANDLE alternateGpu{gpu.ptr - 2 * UINT64(stride)};
+	wrappedDevice->CreateShaderResourceView(input.Get(), &srv, alternateCpu);
+	wrappedDevice->CreateUnorderedAccessView(initialOutput.Get(), nullptr, &uav,
+		{alternateCpu.ptr + stride});
+	bind();
+	recording.list->SetComputeRootDescriptorTable(0, alternateGpu);
+	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
+	captureOutput(32 * sizeof(UINT), initialOutput.Get());
+	load(viewHash, true);
+	bind();
+	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
+	captureOutput(30 * sizeof(UINT));
+	recording.list->SetComputeRootDescriptorTable(0, alternateGpu);
+	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
+	captureOutput(31 * sizeof(UINT), initialOutput.Get());
+	DX12ModRestorePreSkinningUavReplacement(native);
 	std::filesystem::remove(iniPath);
 	Check(recording.list->Close());
 	auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
 	ID3D12CommandList *batch[]{native};
 	queue->ExecuteCommandLists(1, batch);
 	Drain(device, queue.Get());
+
+	// Rewrite the UAV at the same table address after the first submission
+	// has finished. The next dispatch must use the new output descriptor.
+	Check(recording.allocator->Reset());
+	Check(recording.list->Reset(recording.allocator.Get(), nullptr));
+	wrappedDevice->CreateUnorderedAccessView(output.Get(), nullptr, &uav,
+		{alternateCpu.ptr + stride});
+	Write(gameConstants.Get(), 5);
+	bind();
+	recording.list->SetComputeRootDescriptorTable(0, alternateGpu);
+	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
+	captureOutput(33 * sizeof(UINT));
+	captureOutput(34 * sizeof(UINT), initialOutput.Get());
+	DX12ModRestorePreSkinningUavReplacement(native);
+	Check(recording.list->Close());
+	queue->ExecuteCommandLists(1, batch);
+	Drain(device, queue.Get());
+
+	// A native producer changes only the physical descriptor in CPU staging.
+	// The wrapped copy into the live slot still carries its old logical ID.
+	Check(recording.allocator->Reset());
+	Check(recording.list->Reset(recording.allocator.Get(), nullptr));
+	wrappedDevice->CreateUnorderedAccessView(output.Get(), nullptr, &uav, stagingUav);
+	device->CreateUnorderedAccessView(DX12WrapperRuntimeUtils::UnwrapResource(initialOutput.Get()),
+		nullptr, &uav, stagingUav);
+	wrappedDevice->CopyDescriptorsSimple(1, {alternateCpu.ptr + stride}, stagingUav, heapDesc.Type);
+	Write(gameConstants.Get(), 9);
+	bind();
+	recording.list->SetComputeRootDescriptorTable(0, alternateGpu);
+	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
+	captureOutput(35 * sizeof(UINT));
+	captureOutput(36 * sizeof(UINT), initialOutput.Get());
+	DX12ModRestorePreSkinningUavReplacement(native);
+	Check(recording.list->Close());
+	queue->ExecuteCommandLists(1, batch);
+	Drain(device, queue.Get());
+
 	void *mapped = nullptr;
-	D3D12_RANGE reads{0, 30 * sizeof(UINT)};
+	D3D12_RANGE reads{0, 37 * sizeof(UINT)};
 	Check(readback->Map(0, &reads, &mapped));
 	const auto *values = static_cast<const UINT*>(mapped);
 	const bool indirectWrites = values[24] == 59 && values[25] == 59 && values[26] == 105 && values[27] == 105;
@@ -10333,6 +10389,15 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 		values[13] == 30 && values[14] == 31 && values[15] == 60 && values[16] == 61;
 	const bool replayed = values[5] == values[4] + 2 && values[6] == values[5] + 3 && values[7] == values[6] + 1;
 	const bool correct = values[0] == 11 && values[1] == 77 && values[2] == 77 && values[3] == 11 && values[8] == 11 && values[9] == 11;
+	const bool alternatingUavs = values[32] == 11 && values[30] == 77 && values[31] == 77;
+	const bool rewrittenUav = values[33] == 82 && values[34] == 77;
+	const bool copiedUav = values[35] == 82 && values[36] == 86;
+	if (!copiedUav)
+		std::fprintf(stderr, "Opaque UAV copy: previous=%u new=%u\n", values[35], values[36]);
+	if (!alternatingUavs)
+		std::fprintf(stderr, "Alternating UAVs: first=%u second=%u initial=%u\n", values[30], values[31], values[32]);
+	if (!rewrittenUav)
+		std::fprintf(stderr, "Rewritten UAV: new=%u previous=%u\n", values[33], values[34]);
 	D3D12_RANGE noWrites{};
 	readback->Unmap(0, &noWrites);
 	std::filesystem::remove(dataPath);
@@ -10343,6 +10408,9 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	Require(customWrites, "independent pre/post shader writes and restored game PSO, heap and UAV");
 	Require(replayed, "ordered GPU writes include each injected dispatch and only the unskipped game calls");
 	Require(correct, "native CS reads original then replacement SRVs and preserves the live UAV across staging reuse");
+	Require(alternatingUavs, "equal-layout pre-skin dispatches write each alternating UAV");
+	Require(rewrittenUav, "pre-skin dispatch observes a UAV rewritten at the same table address");
+	Require(copiedUav, "pre-skin dispatch observes physical copies with an unchanged logical UAV identity");
 }
 
 void TestAutomaticDraws(ID3D12Device *device)
