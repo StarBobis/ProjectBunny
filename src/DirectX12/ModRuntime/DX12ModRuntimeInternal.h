@@ -260,6 +260,8 @@ class DX12StaticIaReplacementTable
 public:
 	bool enabled = false;
 	UINT64 reloadGeneration = 0;
+	// Resolved views borrow native resources from this configuration generation.
+	std::shared_ptr<const DX12LoadedResourceMap> resourceOwner;
 	// IB content hash -> mod buffer resource name.
 	std::unordered_map<uint32_t, std::wstring> indexByHash;
 	// (vertexSlot << 32) | VB content hash -> mod buffer resource name.
@@ -1516,11 +1518,11 @@ BuildDx12StaticIaReplacementTable(
 		std::make_shared<DX12StaticIaReplacementTable>();
 	if (hasShaderIaTextureOverrideTriggers)
 		return table;
-	std::unordered_set<uint32_t> dynamicHashes;
 	for (const auto &bucket : textureOverrides) {
+		const uint32_t hash = bucket.first;
+		if (!hash)
+			continue;
 		for (const Bunny::TextureOverrideConfig &config : bucket.second) {
-			if (!config.hash || dynamicHashes.contains(config.hash))
-				continue;
 			const bool hasIaSwap =
 				!config.indexBufferResource.empty() ||
 				!config.vertexBufferResources.empty();
@@ -1531,15 +1533,12 @@ BuildDx12StaticIaReplacementTable(
 			const bool hasNonGeometryAction = std::any_of(
 				config.actions.begin(), config.actions.end(),
 				[](const Bunny::CommandListAction &action) {
-					return action.kind != Bunny::CommandListActionKind::ResourceAssignment &&
-						action.kind != Bunny::CommandListActionKind::SetIndexBuffer &&
-						action.kind != Bunny::CommandListActionKind::SetVertexBuffer &&
-						action.kind != Bunny::CommandListActionKind::VariableAssignment &&
-						action.kind != Bunny::CommandListActionKind::LocalVariableAssignment &&
-						action.kind != Bunny::CommandListActionKind::PostVariableAssignment;
+					return action.kind != Bunny::CommandListActionKind::SetIndexBuffer &&
+						action.kind != Bunny::CommandListActionKind::SetVertexBuffer;
 				});
 			const bool clean =
-				!config.handlingSkip &&
+				!config.handlingSkip && !config.matchIndexedDraw &&
+				!config.nativePaletteDrawCapture && !config.explicitNullBindings &&
 				!config.hasMatchVertexCount && !config.hasMatchIndexCount &&
 				!config.hasMatchInstanceCount && !config.hasMatchFirstVertex &&
 				!config.hasMatchFirstIndex && !config.hasMatchFirstInstance &&
@@ -1553,37 +1552,31 @@ BuildDx12StaticIaReplacementTable(
 				config.commandLists.post.empty() &&
 				!hasNonGeometryAction &&
 				config.drawReplaceThisResource.empty();
-			if (!hasIaSwap || !clean) {
-				dynamicHashes.insert(config.hash);
-				// Any non-static override on this hash makes the hash ambiguous:
-				// keep every section using it on the draw-time path.
-				table->indexByHash.erase(config.hash);
-				for (UINT slot = 0; slot < 32; ++slot) {
-					const uint64_t key =
-						(static_cast<uint64_t>(slot) << 32) |
-						static_cast<uint64_t>(config.hash);
-					table->vertexByHashAndSlot.erase(key);
-				}
-				continue;
-			}
+			bool eligible = hasIaSwap && clean;
 			if (!config.indexBufferResource.empty()) {
 				auto inserted = table->indexByHash.emplace(
-					config.hash, config.indexBufferResource);
+					hash, config.indexBufferResource);
 				if (!inserted.second &&
-				    inserted.first->second != config.indexBufferResource) {
-					// Conflicting replacements for the same hash: ambiguous.
-					table->indexByHash.erase(inserted.first);
-				}
+				    inserted.first->second != config.indexBufferResource)
+					eligible = false;
 			}
 			for (const auto &vb : config.vertexBufferResources) {
 				if (vb.first >= 32)
 					continue;
 				const uint64_t key =
 					(static_cast<uint64_t>(vb.first) << 32) |
-					static_cast<uint64_t>(config.hash);
+					hash;
 				auto inserted = table->vertexByHashAndSlot.emplace(key, vb.second);
 				if (!inserted.second && inserted.first->second != vb.second)
-					table->vertexByHashAndSlot.erase(inserted.first);
+					eligible = false;
+			}
+			if (!eligible) {
+				// All sections for this hash share one bucket. A later section
+				// cannot make a conflicting or draw-dependent binding static.
+				table->indexByHash.erase(hash);
+				for (UINT slot = 0; slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot)
+					table->vertexByHashAndSlot.erase((uint64_t{slot} << 32) | hash);
+				break;
 			}
 		}
 	}
@@ -2358,7 +2351,7 @@ bool DX12StaticTextureReplacementAllDescriptorOverridesStatic();
 // Returns false when the hash has no static replacement or the mod resource
 // failed to load; the caller then binds the original view unchanged.
 bool DX12ResolveStaticIaReplacement(
-	ID3D12Device *device,
+	ID3D12Device *device, ID3D12GraphicsCommandList *commandList, DX12SimulateContext *state,
 	bool indexBuffer,
 	UINT vertexSlot,
 	uint32_t contentHash,

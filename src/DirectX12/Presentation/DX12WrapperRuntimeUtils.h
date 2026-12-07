@@ -1257,7 +1257,7 @@ public:
 		bool redirected = false;
 		if (hash && device) {
 			redirected = DX12ResolveStaticIaReplacement(
-				device, true, 0, hash, view, redirectedView, nullptr, nullptr);
+				device, commandList, runtimeState, true, 0, hash, view, redirectedView, nullptr, nullptr);
 			// Resource-level fallback: DX11 matches buffers by the full
 			// resource hash (view-size independent). DX12's hash includes the
 			// bound view size, so a scene switch that changes the bound view
@@ -1281,7 +1281,7 @@ public:
 								static_cast<UINT>(view->Format), 0);
 						if (resourceHash && resourceHash != hash) {
 							redirected = DX12ResolveStaticIaReplacement(
-								device, true, 0, resourceHash, view,
+								device, commandList, runtimeState, true, 0, resourceHash, view,
 								redirectedView, nullptr, nullptr);
 						}
 					}
@@ -1355,7 +1355,7 @@ public:
 			bool redirected = false;
 			if (hash && device) {
 				redirected = DX12ResolveStaticIaReplacement(
-					device, false, slot, hash,
+					device, commandList, runtimeState, false, slot, hash,
 					nullptr, nullptr, &view, &redirectedViews[index]);
 				// Resource-level fallback (see TryRedirectStaticIaIndexBuffer):
 				// the hash includes the bound view size; retry with the full
@@ -1378,7 +1378,7 @@ public:
 									view.StrideInBytes, 0, slot);
 							if (resourceHash && resourceHash != hash) {
 								redirected = DX12ResolveStaticIaReplacement(
-									device, false, slot, resourceHash,
+								device, commandList, runtimeState, false, slot, resourceHash,
 									nullptr, nullptr, &view,
 									&redirectedViews[index]);
 							}

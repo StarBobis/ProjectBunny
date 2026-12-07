@@ -2300,6 +2300,8 @@ bool DX12ModRuntimeLoad(
 	// and reload generation published just above it.
 	gHasStaticTextureReplacements.store(
 		staticTextureReplacements->enabled ? 1 : 0, std::memory_order_release);
+	ReleaseLoadedResourcesLocked();
+	staticIaReplacements->resourceOwner = gLoadedResourceReadOwner;
 	gStaticIaReplacementSnapshot.store(
 		std::shared_ptr<const DX12StaticIaReplacementTable>(
 			staticIaReplacements),
@@ -2315,7 +2317,6 @@ bool DX12ModRuntimeLoad(
 		gVertexLimitRaiseConfigs.empty() ? 0 : 1);
 	gPreSkinMatchCsHashes.swap(preSkinMatchCsHashes);
 	gHasPreSkinVlrWithoutMatchCs = hasPreSkinVlrWithoutMatchCs;
-	ReleaseLoadedResourcesLocked();
 	gShaderOverridePsoMatchCache.clear();
 	gPresentCommandListExecutedPresent = -1;
 	decltype(gPreSkinSrvPositiveCache) discardedSrvViews;

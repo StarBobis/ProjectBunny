@@ -1974,7 +1974,8 @@ public:
 	static void RestoreStaleStaticIaBindings(
 		ID3D12GraphicsCommandList *commandList,
 		DX12SimulateContext *runtimeState,
-		const DX12IaReplacementExecutorCallbacks &callbacks)
+		const DX12IaReplacementExecutorCallbacks &callbacks,
+		bool previousConfiguration = false)
 	{
 		if (!commandList || !runtimeState)
 			return;
@@ -1990,14 +1991,14 @@ public:
 		// list instead of on every draw.
 		const UINT64 globalContentGeneration = DX12GetIaHashContentGeneration();
 		const UINT64 resolveEpoch = DX12GetIaHashResolveGeneration();
-		if (ia.staticReplacedLastCheckedContentGeneration == globalContentGeneration &&
+		if (!previousConfiguration && ia.staticReplacedLastCheckedContentGeneration == globalContentGeneration &&
 		    ia.staticReplacedLastCheckedResolveEpoch == resolveEpoch)
 			return;
 		ia.staticReplacedLastCheckedContentGeneration = globalContentGeneration;
 		ia.staticReplacedLastCheckedResolveEpoch = resolveEpoch;
 		// Evaluated only when this command list actually carries a redirected
 		// binding, so the volatile gate read stays off the common draw path.
-		const bool tableEnabled = DX12HasStaticIaReplacements();
+		const bool tableEnabled = !previousConfiguration && DX12HasStaticIaReplacements();
 		bool restoredAny = false;
 
 		if (ia.indexBufferStaticReplaced) {
