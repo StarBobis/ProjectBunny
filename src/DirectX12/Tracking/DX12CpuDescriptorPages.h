@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <wrl/client.h>
+#include "../Core/DX12HashUtils.h"
 
 // D3D12 permits a shader-visible descriptor heap as a copy destination only.
 // Keep opaque descriptors in sparse CPU heaps. CBVs with a complete native
@@ -37,6 +38,9 @@ class DX12CpuDescriptorPages
 	// Rewriting a slot clears its lost bit after a successful mirror write.
 	std::unique_ptr<std::atomic<uint64_t>[]> lost;
 	std::unique_ptr<std::atomic<uint64_t>[]> deferredCbv;
+	// One token per 64 slots, issued only when a consumer caches a copy.
+	inline static std::atomic<uint64_t> nextWriteVersion{1};
+	std::unique_ptr<std::atomic<uint64_t>[]> writeVersions;
 
 	void EnsureStorage()
 	{
@@ -50,6 +54,7 @@ class DX12CpuDescriptorPages
 		written = std::make_unique<std::atomic<uint64_t>[]>(words);
 		lost = std::make_unique<std::atomic<uint64_t>[]>(words);
 		deferredCbv = std::make_unique<std::atomic<uint64_t>[]>(words);
+		writeVersions = std::make_unique<std::atomic<uint64_t>[]>(words);
 		initialized.store(true, std::memory_order_release);
 	}
 
@@ -67,6 +72,12 @@ class DX12CpuDescriptorPages
 		return (UINT64_MAX >> (64 - count)) << bit;
 	}
 
+	void InvalidateWriteVersion(UINT word)
+	{
+		if (writeVersions[word].load(std::memory_order_relaxed))
+			writeVersions[word].store(0, std::memory_order_release);
+	}
+
 	void MarkWritten(UINT word, uint64_t mask, bool copied)
 	{
 		if (!copied) {
@@ -79,6 +90,7 @@ class DX12CpuDescriptorPages
 		}
 		if (deferredCbv[word].load(std::memory_order_relaxed) & mask)
 			deferredCbv[word].fetch_and(~mask, std::memory_order_release);
+		InvalidateWriteVersion(word);
 	}
 
 	SIZE_T EnsureBlock(UINT index)
@@ -113,6 +125,29 @@ public:
 
 	ID3D12Device *Device() const { return device; }
 
+	// Opaque copies can change physical bytes even when the logical view ID
+	// is unchanged. Each invalidated word receives a fresh process-wide token
+	// on observation, including after the application recreates a heap.
+	uint64_t PhysicalWriteFingerprint(UINT slot, UINT count) const
+	{
+		if (!count || slot >= capacity || count > capacity - slot ||
+			!initialized.load(std::memory_order_acquire))
+			return 0;
+		uint64_t hash = 0;
+		const UINT last = (slot + count - 1) / 64;
+		for (UINT word = slot / 64; word <= last; ++word) {
+			auto &entry = writeVersions[word];
+			uint64_t version = entry.load(std::memory_order_acquire);
+			if (!version) {
+				const auto fresh = nextWriteVersion.fetch_add(1, std::memory_order_relaxed);
+				if (entry.compare_exchange_strong(version, fresh, std::memory_order_acq_rel))
+					version = fresh;
+			}
+			hash = HashCombine64(hash, version);
+		}
+		return hash ? hash : 1;
+	}
+
 	void DeferConstantBufferView(UINT slot)
 	{
 		if (slot >= capacity)
@@ -122,6 +157,7 @@ public:
 		const uint64_t mask = UINT64_C(1) << (slot % 64);
 		if (!(deferredCbv[word].load(std::memory_order_relaxed) & mask))
 			deferredCbv[word].fetch_or(mask, std::memory_order_release);
+		InvalidateWriteVersion(word);
 	}
 
 	Footprint GetFootprint() const

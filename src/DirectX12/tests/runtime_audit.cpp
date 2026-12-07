@@ -10358,8 +10358,27 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	queue->ExecuteCommandLists(1, batch);
 	Drain(device, queue.Get());
 
+	// A native producer changes only the physical descriptor in CPU staging.
+	// The wrapped copy into the live slot still carries its old logical ID.
+	Check(recording.allocator->Reset());
+	Check(recording.list->Reset(recording.allocator.Get(), nullptr));
+	wrappedDevice->CreateUnorderedAccessView(output.Get(), nullptr, &uav, stagingUav);
+	device->CreateUnorderedAccessView(DX12WrapperRuntimeUtils::UnwrapResource(initialOutput.Get()),
+		nullptr, &uav, stagingUav);
+	wrappedDevice->CopyDescriptorsSimple(1, {alternateCpu.ptr + stride}, stagingUav, heapDesc.Type);
+	Write(gameConstants.Get(), 9);
+	bind();
+	recording.list->SetComputeRootDescriptorTable(0, alternateGpu);
+	DX12WrapperRuntimeUtils::Dispatch(native, 1, 1, 1, dispatch);
+	captureOutput(35 * sizeof(UINT));
+	captureOutput(36 * sizeof(UINT), initialOutput.Get());
+	DX12ModRestorePreSkinningUavReplacement(native);
+	Check(recording.list->Close());
+	queue->ExecuteCommandLists(1, batch);
+	Drain(device, queue.Get());
+
 	void *mapped = nullptr;
-	D3D12_RANGE reads{0, 35 * sizeof(UINT)};
+	D3D12_RANGE reads{0, 37 * sizeof(UINT)};
 	Check(readback->Map(0, &reads, &mapped));
 	const auto *values = static_cast<const UINT*>(mapped);
 	const bool indirectWrites = values[24] == 59 && values[25] == 59 && values[26] == 105 && values[27] == 105;
@@ -10372,6 +10391,9 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	const bool correct = values[0] == 11 && values[1] == 77 && values[2] == 77 && values[3] == 11 && values[8] == 11 && values[9] == 11;
 	const bool alternatingUavs = values[32] == 11 && values[30] == 77 && values[31] == 77;
 	const bool rewrittenUav = values[33] == 82 && values[34] == 77;
+	const bool copiedUav = values[35] == 82 && values[36] == 86;
+	if (!copiedUav)
+		std::fprintf(stderr, "Opaque UAV copy: previous=%u new=%u\n", values[35], values[36]);
 	if (!alternatingUavs)
 		std::fprintf(stderr, "Alternating UAVs: first=%u second=%u initial=%u\n", values[30], values[31], values[32]);
 	if (!rewrittenUav)
@@ -10388,6 +10410,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	Require(correct, "native CS reads original then replacement SRVs and preserves the live UAV across staging reuse");
 	Require(alternatingUavs, "equal-layout pre-skin dispatches write each alternating UAV");
 	Require(rewrittenUav, "pre-skin dispatch observes a UAV rewritten at the same table address");
+	Require(copiedUav, "pre-skin dispatch observes physical copies with an unchanged logical UAV identity");
 }
 
 void TestAutomaticDraws(ID3D12Device *device)

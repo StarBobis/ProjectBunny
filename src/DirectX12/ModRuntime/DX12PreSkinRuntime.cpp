@@ -4118,10 +4118,14 @@ static UINT64 PreSkinCopiedTableFingerprint(
 		DX12DescriptorHeapShadowUtils::ResolvedHeapSlot source;
 		if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(table.cpuStart,
 				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &source) ||
-			source.heap->heap != table.heap || !source.heap->stateLocks ||
+			source.heap->heap != table.heap || !source.heap->stateLocks || !source.heap->readable ||
 			source.slot >= source.heap->desc.NumDescriptors ||
 			table.count > source.heap->desc.NumDescriptors - source.slot)
 			return 0;
+		const UINT64 physicalVersion = source.heap->readable->PhysicalWriteFingerprint(source.slot, table.count);
+		if (!physicalVersion)
+			return 0;
+		hash = HashCombine64(hash, physicalVersion);
 		hash = HashCombine64(hash, table.root);
 		hash = HashCombine64(hash, table.count);
 		hash = HashCombine64(hash, table.cpuStart);
@@ -4301,11 +4305,13 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		}
 	}
 	bool hasPendingState = false;
-	const bool reuseCompatible = !requiresCountPatch;
-	const UINT64 copiedTableFingerprint = reuseCompatible ? PreSkinCopiedTableFingerprint(tables, bindingFingerprint) : 0;
-	if (reuseCompatible && TryReuseDeferredPreSkinDescriptorTable(
-									   commandList, computeShaderHash, copiedTableFingerprint, triggerHash,
-								   &hasPendingState))
+	// The abort key also identifies the selected section, replacement resources
+	// and SRV offsets; the cross-frame binding fingerprint alone omits these.
+	const UINT64 patchPlan = !requiresCountPatch && bindingFingerprint
+		? HashCombine64(bindingFingerprint, abortCacheKey) : 0;
+	const UINT64 copiedTableFingerprint = PreSkinCopiedTableFingerprint(tables, patchPlan);
+	if (TryReuseDeferredPreSkinDescriptorTable(commandList, computeShaderHash,
+			copiedTableFingerprint, triggerHash, &hasPendingState))
 	{
 		if (originalVertexCountOut)
 			*originalVertexCountOut = originalVertexCount;
@@ -4780,7 +4786,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	}
 	if (dedicatedHeap) {
 		RetainPreSkinDescriptorHeapForCommandList(commandList, dedicatedHeap.Get());
-		if (!outputUavResized && copiedTableFingerprint == PreSkinCopiedTableFingerprint(tables, bindingFingerprint)) {
+		if (!outputUavResized && copiedTableFingerprint == PreSkinCopiedTableFingerprint(tables, patchPlan)) {
 			state.bindingFingerprint = copiedTableFingerprint;
 			tlsCloneCache.Clear();
 			dedicatedHeap.CopyTo(&tlsCloneCache.heap);
