@@ -522,7 +522,7 @@ inline bool DX12HasStaticIaReplacements()
 // false when there is no static replacement so the caller binds the
 // original view unchanged.
 bool DX12ResolveStaticIaReplacement(
-	ID3D12Device *device,
+	ID3D12Device *device, ID3D12GraphicsCommandList *commandList, DX12SimulateContext *state,
 	bool indexBuffer,
 	UINT vertexSlot,
 	uint32_t contentHash,

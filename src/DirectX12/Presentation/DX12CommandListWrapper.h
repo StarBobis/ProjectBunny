@@ -604,6 +604,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			if (VertexCountPerInstance && InstanceCount)
 				MarkRenderedGraphicsWork();
+			RestoreReloadedIaBindings();
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Draw, VertexCountPerInstance, InstanceCount);
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Draw);
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
@@ -656,6 +657,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 	{
 			if (IndexCountPerInstance && InstanceCount)
 				MarkRenderedGraphicsWork();
+		RestoreReloadedIaBindings();
 		const auto gpu = MarkGpu(DX12GpuTimeline::Kind::DrawIndexed, IndexCountPerInstance, InstanceCount, StartIndexLocation);
 		DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Draw);
 		if (DX12Mcp::Tracing.load(std::memory_order_relaxed)) {
@@ -997,6 +999,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 
 		void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *pCommandList) override
 		{
+			RestoreReloadedIaBindings();
 			InvalidateIaSamples();
 			if (!mRuntimeState.recordedGraphicsWork && DX12RuntimeState::UsesRenderedRecordingClock()) {
 				const auto *state = DX12CommandListRuntime::GetStatePtrFast(
@@ -1317,6 +1320,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 
 		void STDMETHODCALLTYPE IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *pView) override
 		{
+			RestoreReloadedIaBindings();
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::InputAssembly);
 			if (DX12HotPathState::skipAll && mOrigIASetIndexBuffer) {
 				DX12_PROF_API_SCOPE(IASetIndexBuffer);
@@ -1331,6 +1335,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 
 		void STDMETHODCALLTYPE IASetVertexBuffers(UINT StartSlot, UINT NumViews, const D3D12_VERTEX_BUFFER_VIEW *pViews) override
 		{
+			RestoreReloadedIaBindings();
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::InputAssembly);
 			if (DX12HotPathState::skipAll && mOrigIASetVertexBuffers) {
 				DX12_PROF_API_SCOPE(IASetVertexBuffers);
@@ -1514,6 +1519,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset,
 			ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset) override
 		{
+			RestoreReloadedIaBindings();
 			InvalidateIaSamples();
 			if (MaxCommandCount && !mRuntimeState.recordedGraphicsWork &&
 				DX12RuntimeState::UsesRenderedRecordingClock() &&
@@ -1932,6 +1938,17 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		DX12Mcp::ReadbackRecording mMcpRecording;
 		DX12SubmittedTextureLayouts::Recording mTextureLayouts;
 		DX12GpuTimeline::RecordingPtr mGpuTimeline;
+		void RestoreReloadedIaBindings()
+		{
+			const auto &ia = mRuntimeState.ia;
+			if ((!ia.indexBufferStaticReplaced && !ia.vertexBufferStaticReplacedMask) ||
+				ia.staticIaReloadGeneration == DX12ModGetReloadGenerationFast())
+				return;
+			// Reload can disable every draw hook. Restore the old generation
+			// before forwarding a draw or accepting a new game IA binding.
+			DX12IaReplacementExecutor::RestoreStaleStaticIaBindings(mCommandList, &mRuntimeState,
+				DX12WrapperRuntimeUtils::MakeDirectIaReplacementCallbacks(), true);
+		}
 		void MarkRenderedGraphicsWork()
 		{
 			if (!mRuntimeState.recordedGraphicsWork && DX12RuntimeState::UsesRenderedRecordingClock() &&

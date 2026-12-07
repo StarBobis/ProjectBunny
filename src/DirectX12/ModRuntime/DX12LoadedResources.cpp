@@ -912,6 +912,7 @@ bool DX12StaticTextureReplacementAllDescriptorOverridesStatic()
 struct DX12StaticIaResolvedView
 {
 	bool resolved = false;
+	std::weak_ptr<ID3D12Resource> resource;
 	D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0;
 	UINT64 byteWidth = 0;
 	UINT stride = 0;
@@ -927,7 +928,7 @@ struct DX12StaticIaResolvedView
 // Returns false when the hash has no static replacement or the mod resource
 // failed to load; the caller then binds the original view unchanged.
 bool DX12ResolveStaticIaReplacement(
-	ID3D12Device *device,
+	ID3D12Device *device, ID3D12GraphicsCommandList *commandList, DX12SimulateContext *state,
 	bool indexBuffer,
 	UINT vertexSlot,
 	uint32_t contentHash,
@@ -940,7 +941,7 @@ bool DX12ResolveStaticIaReplacement(
 		*outIndexView = {};
 	if (outVertexView)
 		*outVertexView = {};
-	if (!device || !contentHash)
+	if (!device || !commandList || !contentHash)
 		return false;
 	if (!indexBuffer && vertexSlot >= 32)
 		return false;
@@ -959,6 +960,9 @@ bool DX12ResolveStaticIaReplacement(
 		(0xFFFFFFFFull << 32) | contentHash :
 		((static_cast<UINT64>(vertexSlot) << 32) | contentHash);
 	auto applyCached = [&](const DX12StaticIaResolvedView &view) {
+		const auto resource = view.resource.lock();
+		if (!resource)
+			return false;
 		if (indexBuffer) {
 			if (!outIndexView)
 				return false;
@@ -972,16 +976,20 @@ bool DX12ResolveStaticIaReplacement(
 					view.format :
 					(originalIndexView ? originalIndexView->Format :
 						DXGI_FORMAT_R32_UINT);
-			return true;
-		}
-		if (!outVertexView)
-			return false;
-		outVertexView->BufferLocation = view.gpuVa;
-		outVertexView->SizeInBytes = static_cast<UINT>(view.byteWidth);
-		outVertexView->StrideInBytes =
-			view.stride ? view.stride :
+		} else {
+			if (!outVertexView)
+				return false;
+			outVertexView->BufferLocation = view.gpuVa;
+			outVertexView->SizeInBytes = static_cast<UINT>(view.byteWidth);
+			outVertexView->StrideInBytes = view.stride ? view.stride :
 				(originalVertexView ? originalVertexView->StrideInBytes : 0);
-		return outVertexView->StrideInBytes != 0;
+			if (!outVertexView->StrideInBytes)
+				return false;
+		}
+		if (state && !state->ia.indexBufferStaticReplaced && !state->ia.vertexBufferStaticReplacedMask)
+			state->ia.staticIaReloadGeneration = generation;
+		DX12RetainRecordedPipelineObject(commandList, state, resource.get());
+		return true;
 	};
 	auto cached = tlsStaticIaCache.find(cacheKey);
 	if (cached != tlsStaticIaCache.end()) {
@@ -1003,7 +1011,7 @@ bool DX12ResolveStaticIaReplacement(
 
 	const std::shared_ptr<const DX12StaticIaReplacementTable> table =
 		LoadStaticIaReplacementSnapshot();
-	if (!table || !table->enabled)
+	if (!table || !table->enabled || table->reloadGeneration != generation)
 		return false;
 
 	const std::wstring *resourceName = nullptr;
@@ -1023,6 +1031,8 @@ bool DX12ResolveStaticIaReplacement(
 		return cacheAndReturn(false);
 
 	const auto resource = EnsureLoadedResourceForPreSkin(device, *resourceName);
+	if (generation != DX12ModGetReloadGenerationFast())
+		return false;
 	if (!resource || !resource->resource)
 		return cacheAndReturn(false);
 
@@ -1031,6 +1041,9 @@ bool DX12ResolveStaticIaReplacement(
 		return cacheAndReturn(false);
 
 	resolvedView.resolved = true;
+	// The table owns the loaded generation. A TLS entry can borrow its buffer
+	// while recording without keeping obsolete generations alive on idle threads.
+	resolvedView.resource = std::shared_ptr<ID3D12Resource>(table, resource->resource);
 	resolvedView.gpuVa = resource->resource->GetGPUVirtualAddress();
 	resolvedView.byteWidth = byteWidth;
 	resolvedView.stride = resource->stride;

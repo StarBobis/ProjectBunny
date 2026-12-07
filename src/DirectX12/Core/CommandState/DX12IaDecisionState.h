@@ -74,6 +74,7 @@ public:
 	// for staleness checks, so a rewritten or recreated game buffer can be
 	// detected and re-bound with the original view.
 	bool indexBufferStaticReplaced = false;
+	UINT64 staticIaReloadGeneration = 0;
 	D3D12_INDEX_BUFFER_VIEW indexBufferStaticOriginal = {};
 	D3D12_INDEX_BUFFER_VIEW indexBufferStaticReplacedView = {};
 	DX12BufferResourceSummary indexBufferStaticOriginalResource = {};
