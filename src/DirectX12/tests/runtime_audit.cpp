@@ -4741,6 +4741,86 @@ void TestStaticDrawAbort(ID3D12Device *device)
 	printf("PASS static draw abort: %llu WARP IA vertices\n", static_cast<unsigned long long>(actual));
 }
 
+void TestHotkeyDrawBranch(ID3D12Device *device)
+{
+	ComPtr<ID3D12Device> wrappedDevice = device;
+	void *pointer = wrappedDevice.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer),
+		"wrap hotkey draw test device");
+	wrappedDevice.Attach(static_cast<ID3D12Device *>(pointer));
+
+	auto pipeline = MakeVertexIdAuditPipeline(device, true);
+	DX12PsoShaderInfo shader{};
+	Require(DX12GetPipelineStateShaderInfo(pipeline.Get(), &shader) && shader.hasPS,
+		"find the hotkey draw pixel shader");
+	auto index = Buffer(wrappedDevice.Get(), D3D12_HEAP_TYPE_UPLOAD, 8);
+	Write(index.Get(), 0x00010000);
+	const D3D12_INDEX_BUFFER_VIEW view{index->GetGPUVirtualAddress(), 4, DXGI_FORMAT_R16_UINT};
+	const auto hash = DX12HashIaBufferContentView(view.BufferLocation, view.SizeInBytes, 0, view.Format, 0);
+	Require(hash != 0, "resolve the hotkey draw index buffer");
+
+	const auto path = std::filesystem::current_path() /
+		(L"hotkey-draw-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	{
+		std::ofstream ini(path);
+		ini << "[Constants]\nglobal $visible = 0\n"
+			"[KeyToggle]\nkey = F24\ntype = cycle\n$visible = 0,1\n"
+			"[ShaderOverrideIndex]\nhash = " << std::hex << shader.ps << '\n'
+			<< "checktextureoverride = ib\n[TextureOverrideIndex]\nhash = " << hash << '\n'
+			<< "match_indexed_draw = 1\nmatch_first_index = 0\nmatch_index_count = 2\nmatch_instance_count = 1\n"
+			   "if $visible == 0\nhandling = skip\nendif\n";
+	}
+	const bool loaded = DX12ModRuntimeLoad(path.c_str());
+	std::filesystem::remove(path);
+	Require(loaded && DX12ModHasActiveShaderOverrides(), "load the hotkey draw override");
+	DX12ModRefreshRuntimeStateAfterReload();
+
+	List recording(wrappedDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(
+		DX12WrapperRuntimeUtils::UnwrapCommandList(recording.list.Get()));
+	recording.list->SetPipelineState(pipeline.Get());
+	recording.list->IASetIndexBuffer(&view);
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(native);
+	Require(state != nullptr, "get hotkey draw command-list state");
+	const auto flags = DX12HotPathState::SourceState::Capture().BuildHookWorkFlags();
+	const auto callbacks = RecordingDrawCallbacks();
+	unsigned step = 0;
+	const auto draw = [&](bool visible) {
+		++step;
+		Require(MigotoCommandVmUtils::LookupVariable({}, L"$visible") == (visible ? 1 : 0),
+			"cycle hotkey publishes the expected variable");
+		recordedDraws.clear();
+		DX12WrapperRuntimeUtils::DrawIndexedInstanced(native, state, 2, 1, 0, 0, 0,
+			callbacks.drawIndexedInstanced, flags);
+		if (recordedDraws.size() != (visible ? 1u : 0u))
+			std::fprintf(stderr, "Draw step %u: expected visible=%u, forwarded=%zu\n",
+				step, visible ? 1u : 0u, recordedDraws.size());
+		Require(recordedDraws.size() == (visible ? 1u : 0u), visible ?
+			"the same indexed draw is forwarded in the visible state" :
+			"the same indexed draw is suppressed in the hidden state");
+	};
+	static bool keyDown = false;
+	const auto sample = [](bool pressed) {
+		keyDown = pressed;
+		std::optional<DX12FrameInput> input(std::in_place);
+		input->generation = DX12ModGetReloadGenerationFast();
+		DX12ModCaptureFrameKeyboard(input, [](int key) { return keyDown && key == VK_F24; });
+		DX12ModProcessIdleFrameKeys(nullptr, input);
+	};
+	sample(false);
+	draw(false);
+	draw(false);
+	sample(true);
+	draw(true);
+	sample(true);
+	draw(true);
+	sample(false);
+	sample(true);
+	draw(false);
+	sample(false);
+	Check(recording.list->Close());
+}
+
 void TestDrawCallParameters(ID3D12Device *device)
 {
 	auto pipeline = MakeVertexIdAuditPipeline(device);
@@ -11785,6 +11865,11 @@ int main(int argc, char **argv)
 			puts("PASS DX12 WARP static IA bindings");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--hotkey-draw-branch")) {
+			TestHotkeyDrawBranch(device.Get());
+			puts("PASS DX12 WARP hotkey draw branch");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--enhanced-texture-readback")) {
 			TestTexture(device.Get(), false, true);
 			return FinishGpuAudit(device.Get(), debug != nullptr);
@@ -11857,6 +11942,7 @@ int main(int argc, char **argv)
 		TestSwapChain(factory.Get(), device.Get());
 		TestOverlay(device.Get());
 		TestDrawCallParameters(device.Get());
+		TestHotkeyDrawBranch(device.Get());
 		TestBoundSrvProperties(device.Get());
 		TestOrderedGraphicsSrv(device.Get());
 		TestCallerInputLayout(device.Get());
