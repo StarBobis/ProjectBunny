@@ -11,6 +11,7 @@
 #include "slot_range_test_support.h"
 
 #include <climits>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -270,11 +271,30 @@ void test_dx11_ini_expression_regression()
         "negative underflow preserves signed zero");
     require_ini_expression(parse_float(L"1e99", value) && std::isinf(value) && value > 0,
         "literal overflow stays infinity");
+    require_ini_expression(parse_float(L"0x1p3", value) && value == 8.0f, "hex float retains the CRT fallback");
+    const int previous_thread_locale = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+    const std::string previous_numeric_locale = std::setlocale(LC_NUMERIC, nullptr);
+    const bool comma_locale = std::setlocale(LC_NUMERIC, "de-DE") && std::localeconv()->decimal_point[0] == ',';
+    const bool parsed_decimal = parse_float(L" +3.25", value) && value == 3.25f;
+    std::setlocale(LC_NUMERIC, previous_numeric_locale.c_str());
+    _configthreadlocale(previous_thread_locale);
+    require_ini_expression(comma_locale && parsed_decimal, "INI decimal point is independent of the Windows number locale");
+
+    for (const wchar_t* token : {L"1e99", L"-1e-99"}) {
+        CommandListExpression expression;
+        const std::wstring text(token);
+        require_ini_expression(expression.parse(&text, &ini_namespace, nullptr) && expression.static_evaluate(&value),
+            "overflow and underflow tokens remain valid in command-list expressions");
+        require_ini_expression(text.front() == L'-' ? value == 0.0f && std::signbit(value) : std::isinf(value) && value > 0,
+            "expression tokens preserve infinity and signed zero");
+    }
 
     std::fputs("Testing INI integer conversions\n", stderr);
     int integer = 0;
     require_ini_expression(parse_int(L"2147483647", integer) && integer == INT_MAX, "exact INT_MAX literal");
     require_ini_expression(parse_int(L"-2147483648", integer) && integer == INT_MIN, "exact INT_MIN literal");
+    require_ini_expression(parse_int(L" +16777217", integer) && integer == 16777217,
+        "leading whitespace and plus preserve the exact integer path above float precision");
     require_ini_expression(parse_int(L"999999999999999999999999999999999", integer) && integer == INT_MAX,
         "integer literal overflow saturates positive");
     require_ini_expression(parse_int(L"-999999999999999999999999999999999", integer) && integer == INT_MIN,

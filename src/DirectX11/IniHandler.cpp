@@ -12,10 +12,13 @@
 #include "McpAgent.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <climits>
 #include <cstdint>
 #include <cwctype>
 #include <iterator>
+#include <limits>
 #include <share.h>
 #include <string>
 #include <strsafe.h>
@@ -41,6 +44,7 @@
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <type_traits>
 
 #define INI_FILENAME L"d3dx.ini"
 
@@ -1381,10 +1385,51 @@ inline bool ConvertExpressionToFloat(float expr, float& out) noexcept
 	return true;
 }
 
+template<typename Number>
+static bool ReadAsciiIniLiteral(std::wstring_view text, Number& out)
+{
+    while (!text.empty() && std::iswspace(text.front()))
+        text.remove_prefix(1);
+    if (text.size() > 1 && text.front() == L'+' && text[1] != L'+' && text[1] != L'-')
+        text.remove_prefix(1);
+    if (text.empty())
+        return false;
+
+    std::string ascii;
+    ascii.reserve(text.size());
+    for (const wchar_t unit : text) {
+        if (unit > 0x7f)
+            return false;
+        ascii.push_back(static_cast<char>(unit));
+    }
+
+    Number parsed{};
+    const char* end = ascii.data() + ascii.size();
+    const auto result = std::from_chars(ascii.data(), end, parsed);
+    if (result.ptr != end)
+        return false;
+    if constexpr (std::is_same_v<Number, int>) {
+        if (result.ec == std::errc::result_out_of_range) {
+            out = ascii.front() == '-' ? INT_MIN : INT_MAX;
+            return true;
+        }
+    }
+    if (result.ec != std::errc{})
+        return false;
+    out = parsed;
+    return true;
+}
+
 bool ParseFloatValue(const wchar_t* section, const wchar_t* key, const wstring& val, float& out, bool warn = true, const wstring* ini_namespace_override = nullptr)
 {
-	if (migoto::ReadIniFloatLiteral(val.c_str(), out))
+	if (ReadAsciiIniLiteral(val, out))
 		return true;
+	// Retain hex floats and use the CRT's signed zero or denormal on underflow.
+	if (migoto::ReadIniFloatLiteral(val.c_str(), out)) {
+		if (errno == ERANGE && std::abs(out) >= 1.0f)
+			out = std::copysign(std::numeric_limits<float>::infinity(), out);
+		return true;
+	}
 	return ParseIniExpression(ini_namespace_override, section, key, val, out, warn, ConvertExpressionToFloat);
 }
 
@@ -1400,7 +1445,7 @@ float GetIniFloat(const wchar_t* section, const wchar_t* key, float def, bool* f
 
 bool ParseIntValue(const wchar_t* section, const wchar_t* key, const wstring& val, int& out, bool warn = false, const wstring* ini_namespace_override = nullptr)
 {
-	if (migoto::ReadIniIntegerLiteral(val.c_str(), out))
+	if (ReadAsciiIniLiteral(val, out) || migoto::ReadIniIntegerLiteral(val.c_str(), out))
 		return true;
 	return ParseIniExpression(ini_namespace_override, section, key, val, out, warn, migoto::ConvertExpressionToInt);
 }

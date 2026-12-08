@@ -148,4 +148,12 @@ void test_dx11_slot_range_cb_regression()
     Registry registry;
     for (wchar_t stage : std::wstring(L"vhdgpc"))
         exercise_cb_stage(device, registry, stage);
+
+    ResourceCopyTarget invalid;
+    invalid.type = ResourceCopyTargetType::CONSTANT_BUFFER;
+    invalid.shader_type = L'?';
+    invalid.slot = 0;
+    UINT offset = UINT_MAX, size = UINT_MAX;
+    require_batch(!invalid.GetResource(&device.state, nullptr, nullptr, &offset, nullptr, &size) && !offset && !size,
+        "CB range: an unknown shader stage returns an empty binding and clears the output window");
 }

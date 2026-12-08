@@ -67,6 +67,10 @@ static HackerDevice* prepare_devices_for_dx12_warning(IUnknown *unknown_device)
 
 	if (FAILED(unknown_device->QueryInterface(IID_ID3D12CommandQueue, (void**)&d3d12_queue)))
 		goto out;
+	if (!_D3D11On12CreateDevice) {
+		LogInfo("D3D11On12 compatibility overlay unavailable: provider lacks D3D11On12CreateDevice.\n");
+		goto out;
+	}
 
 	LogInfo("Preparing to enable D3D11On12 compatibility mode for overlay...\n");
 

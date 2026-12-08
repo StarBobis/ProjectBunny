@@ -543,7 +543,12 @@ HRESULT WINAPI D3D11On12CreateDevice(
 	_COM_Outptr_opt_ ID3D11DeviceContext** ppImmediateContext,
 	_Out_opt_ D3D_FEATURE_LEVEL* pChosenFeatureLevel)
 {
-	if (!InitD311()) return E_UNEXPECTED;
+	const bool initialized = InitD311();
+	if (!initialized || !_D3D11On12CreateDevice) {
+		if (ppDevice) *ppDevice = nullptr;
+		if (ppImmediateContext) *ppImmediateContext = nullptr;
+		return initialized ? HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND) : E_UNEXPECTED;
+	}
 	LogInfo("D3D11On12CreateDevice called.\n");
 
 	return (*_D3D11On12CreateDevice)(pDevice, Flags, pFeatureLevels, FeatureLevels, ppCommandQueues, NumQueues, NodeMask, ppDevice, ppImmediateContext, pChosenFeatureLevel);

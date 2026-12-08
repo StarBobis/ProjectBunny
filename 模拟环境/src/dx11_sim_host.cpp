@@ -1,5 +1,6 @@
 #include <Windows.h>
 #include <d3d11_1.h>
+#include <d3d11on12.h>
 #include <dxgi1_5.h>
 #include <winternl.h>
 #include <d3dkmthk.h>
@@ -63,6 +64,21 @@ public:
     // module until process exit; unloading is a separate, currently frozen test.
     PFN_D3D11_CREATE_DEVICE create = nullptr;
     PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN create_swapchain = nullptr;
+    void missing_on12_export() const
+    {
+        const auto create_on12 = reinterpret_cast<PFN_D3D11ON12_CREATE_DEVICE>(
+            GetProcAddress(module_, "D3D11On12CreateDevice"));
+        require(create_on12 != nullptr, "proxy exports D3D11On12CreateDevice");
+        auto* device = reinterpret_cast<ID3D11Device*>(1);
+        auto* context = reinterpret_cast<ID3D11DeviceContext*>(1);
+        auto level = D3D_FEATURE_LEVEL_11_0;
+        const HRESULT result = create_on12(nullptr, 0, nullptr, 0, nullptr, 0, 0, &device, &context, &level);
+        require(result == HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND) && !device && !context && level == D3D_FEATURE_LEVEL_11_0,
+            "missing D3D11On12 provider export fails and clears interface outputs");
+        require(create_on12(nullptr, 0, nullptr, 0, nullptr, 0, 0, nullptr, nullptr, nullptr) == result,
+            "missing D3D11On12 provider export allows omitted outputs");
+        std::puts("OPTIONAL_ON12_EXPORT=ERROR_PROC_NOT_FOUND");
+    }
     void shared_primary_binding() const
     {
         const auto entry = reinterpret_cast<decltype(&D3DKMTGetSharedPrimaryHandle)>(
@@ -442,6 +458,8 @@ void injected_device_failure(const Runtime& runtime, const wchar_t* runtime_path
     const auto expected_path = std::filesystem::path(runtime_path).parent_path() / L"dx11_fault_provider.dll";
     require(std::filesystem::equivalent(expected_path, std::filesystem::path(provider_path)),
         "fault provider belongs to this case directory");
+    require(!GetProcAddress(provider, "D3D11On12CreateDevice"), "chained test provider lacks the optional export");
+    runtime.missing_on12_export();
     using GetCounts = void (WINAPI*)(UINT*, UINT*);
     const auto get_counts = reinterpret_cast<GetCounts>(GetProcAddress(provider, "BunnyFaultGetCounts"));
     require(get_counts != nullptr, "resolve test-only injection counter");

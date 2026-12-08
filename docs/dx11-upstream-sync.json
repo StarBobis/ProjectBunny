@@ -5941,7 +5941,7 @@
     },
     {
       "sha": "a530a7057b1fdc5342e37d1e6c21dfded98b9599",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Refactor: Replace min/max macros with std::min/std::max",
       "upstreamPaths": [
         "D3D_Shaders/SignatureParser.cpp",
@@ -5956,17 +5956,19 @@
         "DirectX11/ResourceHash.h",
         "DirectX11/input.cpp"
       ],
-      "adaptation": "Review each call for signedness and width. Preserve the local ResourceHash overloads and log fixes.",
+      "adaptation": "Keep existing min/max calls and local build definitions; this upstream edit changes the spelling and macro handling, without introducing a feature or fixing a local execution path.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames a530a7057b1fdc5342e37d1e6c21dfded98b9599^ a530a7057b1fdc5342e37d1e6c21dfded98b9599"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "cmake",
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CMakeLists.txt"
+      ]
     },
     {
       "sha": "b29b4bfca4ce54f4da9fded9664083f3b95b5304",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Build: Add DirectX-Headers v1.620.2 to ThirdPartyLibs",
       "upstreamPaths": [
         "DirectX11/DirectX11.vcxproj",
@@ -6030,17 +6032,17 @@
         "ThirdPartyLibs/d3d12/src/d3dx12_property_format_table.cpp",
         "ThirdPartyLibs/d3d12/src/dxguids.cpp"
       ],
-      "adaptation": "Determine which DirectX-Headers interfaces the hook port requires and keep dependency scope in the DX11 CMake target.",
+      "adaptation": "Use the Windows SDK declarations already used by the local CMake build. This vendored header package is for the upstream ReShade tree.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames b29b4bfca4ce54f4da9fded9664083f3b95b5304^ b29b4bfca4ce54f4da9fded9664083f3b95b5304"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "src/DirectX11/CMakeLists.txt"
+      ]
     },
     {
       "sha": "a4ccf5623eb858df50adb8cd34d636ca788dbc9f",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Build: Add D3D11on12 to ThirdPartyLibs",
       "upstreamPaths": [
         "DirectX11/DirectX11.vcxproj",
@@ -6048,17 +6050,18 @@
         "ThirdPartyLibs/d3d911on12/include/d3d11on12.h",
         "ThirdPartyLibs/d3d911on12/include/d3d9on12.h"
       ],
-      "adaptation": "Identify the D3D11on12 header and export requirements for the compatibility path.",
+      "adaptation": "Existing Windows SDK d3d11on12.h supplies the public ABI; the vendored interop headers are tied to the upstream hook implementation.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames a4ccf5623eb858df50adb8cd34d636ca788dbc9f^ a4ccf5623eb858df50adb8cd34d636ca788dbc9f"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "src/DirectX11/D3D11Wrapper.cpp",
+        "src/DirectX11/HookedDXGI.cpp"
+      ]
     },
     {
       "sha": "ffd6fb95acdbd53ed0e260ade7e6eba19bc1f9f6",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Build: Add utfcpp v5.0.0 to ThirdPartyLibs",
       "upstreamPaths": [
         "DirectX11/DirectX11.vcxproj",
@@ -6073,17 +6076,17 @@
         "ThirdPartyLibs/utfcpp/source/utf8/cpp20.h",
         "ThirdPartyLibs/utfcpp/source/utf8/unchecked.h"
       ],
-      "adaptation": "Check which imported ReShade sources require utfcpp before adding a target dependency.",
+      "adaptation": "Retain the local bounded Win32 UTF-8 decoder. This commit adds a dependency but does not fix decoding on this branch.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames ffd6fb95acdbd53ed0e260ade7e6eba19bc1f9f6^ ffd6fb95acdbd53ed0e260ade7e6eba19bc1f9f6"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "src/DirectX11/IniHandler.cpp"
+      ]
     },
     {
       "sha": "31a0b93c31aad07aad4ee0414992b436934bea16",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Build: Import ReShade D3D hooking sources to ThirdPartyLibs",
       "upstreamPaths": [
         "ThirdPartyLibs/ReShade/include/reshade_api.hpp",
@@ -6161,17 +6164,18 @@
         "ThirdPartyLibs/ReShade/source/runtime.cpp",
         "ThirdPartyLibs/ReShade/source/runtime.hpp"
       ],
-      "adaptation": "Identify the DX11, DXGI and bridge sources required by the replacement and map them to the existing local ReShade hook manager.",
+      "adaptation": "The imported ReShade code supplies a different backend. The project retains Deviare (NktHookLib).",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 31a0b93c31aad07aad4ee0414992b436934bea16^ 31a0b93c31aad07aad4ee0414992b436934bea16"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "AGENTS.md",
+        "src/DirectX11/CMakeLists.txt"
+      ]
     },
     {
       "sha": "e8c71464100433388cfb41ef25cfcafd1e2adfe4",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Refactor: Move ReShade hook exporters from ThirdPartyLibs to project folder",
       "upstreamPaths": [
         "DirectX11/d3d11.cpp",
@@ -6183,34 +6187,35 @@
         "ThirdPartyLibs/ReShade/source/d3d12/d3d12.cpp",
         "ThirdPartyLibs/ReShade/source/dxgi/dxgi.cpp"
       ],
-      "adaptation": "Plan source placement and update the DX11 CMake target when integrating the new API entry points.",
+      "adaptation": "Upstream relocation of ReShade export sources has no counterpart in the local DX11 proxy target.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames e8c71464100433388cfb41ef25cfcafd1e2adfe4^ e8c71464100433388cfb41ef25cfcafd1e2adfe4"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "AGENTS.md",
+        "src/DirectX11/d3d11Wrapper.def"
+      ]
     },
     {
       "sha": "0de07546918a603daa7a425bfa330dd218166749",
-      "status": "pending",
+      "status": "skipped",
       "subject": "ReShade Hooks: Disable Win 7 support for D3D12",
       "upstreamPaths": [
         "ThirdPartyLibs/ReShade/source/d3d12/d3d12_command_queue.cpp",
         "ThirdPartyLibs/ReShade/source/d3d12/d3d12_command_queue.hpp",
         "ThirdPartyLibs/ReShade/source/d3d12/d3d12_device.cpp"
       ],
-      "adaptation": "Review which Windows version assumptions apply to the D3D12 pass-through inside the DX11 target.",
+      "adaptation": "Applies only to vendored ReShade D3D12 code. The separate local DX12 target does not use that source.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 0de07546918a603daa7a425bfa330dd218166749^ 0de07546918a603daa7a425bfa330dd218166749"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "src/DirectX12/CMakeLists.txt"
+      ]
     },
     {
       "sha": "0dd8386513e679c6fca839f1ff93a8b61cc2f1d4",
-      "status": "pending",
+      "status": "skipped",
       "subject": "ReShade: Adapt D3D hooking infrastructure for project integration",
       "upstreamPaths": [
         "ThirdPartyLibs/ReShade/source/addon_manager.hpp",
@@ -6221,17 +6226,19 @@
         "ThirdPartyLibs/ReShade/source/runtime.cpp",
         "ThirdPartyLibs/ReShade/source/runtime.hpp"
       ],
-      "adaptation": "Review ownership and initialization across the local and imported ReShade hook and runtime sources.",
+      "adaptation": "Upstream adapts the ReShade hook backend. Keep local Deviare loader hooks and the native entry-point interception verified for 78849a07.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 0dd8386513e679c6fca839f1ff93a8b61cc2f1d4^ 0dd8386513e679c6fca839f1ff93a8b61cc2f1d4"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "AGENTS.md",
+        "src/DirectX11/CMakeLists.txt",
+        "src/DirectX11/DLLMainHook.cpp"
+      ]
     },
     {
       "sha": "80ad7d1f39c5aabe788b00321c43a2ec192b01b6",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Refactor: Remove device and context hooking support",
       "upstreamPaths": [
         "Dependencies/d3dx.ini",
@@ -6250,17 +6257,19 @@
         "DirectX11/globals.h",
         "util.h"
       ],
-      "adaptation": "Test config and wrapper compatibility before removing device and context hook routes.",
+      "adaptation": "Upstream removes the native device/context hooks. Local hook=all remains supported and the native D3D11CreateDevice address captured before proxy loading must return wrapped objects.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 80ad7d1f39c5aabe788b00321c43a2ec192b01b6^ 80ad7d1f39c5aabe788b00321c43a2ec192b01b6"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed removal, local hook routing, and the native export test. dx11_proxy_smoke passed in build/upstream/dx11-batch5-other-ctest.log."
+      },
+      "files": [
+        "src/DirectX11/HookedDevice.cpp",
+        "src/DirectX11/HookedContext.cpp",
+        "src/DirectX11/tests/proxy_smoke.cpp"
+      ]
     },
     {
       "sha": "dd47af1254df39b1db4a7443847d570ec5cc3a5d",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Refactor: Remove legacy swap-chain upscaling support",
       "upstreamPaths": [
         "Dependencies/d3dx.ini",
@@ -6273,17 +6282,18 @@
         "DirectX11/cursor.h",
         "DirectX11/globals.h"
       ],
-      "adaptation": "Review compatibility for legacy swap-chain scaling and cursor-related configuration before removing support.",
+      "adaptation": "Keep the supported upscaling path and its separate fake back buffer binding and size reporting.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames dd47af1254df39b1db4a7443847d570ec5cc3a5d^ dd47af1254df39b1db4a7443847d570ec5cc3a5d"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "src/DirectX11/HackerDXGI.cpp",
+        "src/DirectX11/CommandList.cpp"
+      ]
     },
     {
       "sha": "2b90cb13678c048639d6990216b06b8d2a6280ec",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Refactor: Rename HackerDXGI to HackerSwapChain",
       "upstreamPaths": [
         "DirectX11/DirectX11.vcxproj",
@@ -6295,81 +6305,85 @@
         "DirectX11/HackerSwapChain.h",
         "DirectX11/HookedDXGI.cpp"
       ],
-      "adaptation": "Map local HackerDXGI source, headers and call sites when updating the wrapper.",
+      "adaptation": "The local wrapper is already HackerSwapChain. No functional change is required to adopt the upstream filename.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 2b90cb13678c048639d6990216b06b8d2a6280ec^ 2b90cb13678c048639d6990216b06b8d2a6280ec"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "src/DirectX11/HackerDXGI.cpp",
+        "src/DirectX11/HackerDXGI.h"
+      ]
     },
     {
       "sha": "dfd962484b3409d3df2e901a3a97206386e59025",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Refactor: Improve QueueHook API",
       "upstreamPaths": [
         "DirectX11/ReShadeRuntime.cpp",
         "DirectX11/ReShadeRuntime.hpp",
         "DirectX11/cursor.cpp"
       ],
-      "adaptation": "Review the queue-hook activation and retry contract against the existing local ReShade integration.",
+      "adaptation": "The changed queue protocol is for the upstream hook implementation. Local Deviare installation and ordering stay in place.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames dfd962484b3409d3df2e901a3a97206386e59025^ dfd962484b3409d3df2e901a3a97206386e59025"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "src/DirectX11/DLLMainHook.cpp",
+        "src/DirectX11/HookedDXGI.cpp"
+      ]
     },
     {
       "sha": "334ee11ec19c69cdf2171de7bc76160049ade8ef",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Refactor: Migrate CriticalSection hooks to MinHook",
       "upstreamPaths": [
         "DirectX11/lock.cpp"
       ],
-      "adaptation": "Verify CriticalSection dispatch, failure rollback and concurrent entry before replacing the current lock hooks.",
+      "adaptation": "The change replaces Deviare critical section hooks with MinHook. The chosen backend is Deviare.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 334ee11ec19c69cdf2171de7bc76160049ade8ef^ 334ee11ec19c69cdf2171de7bc76160049ade8ef"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "AGENTS.md",
+        "src/DirectX11/CMakeLists.txt"
+      ]
     },
     {
       "sha": "57ba14f42fb21746c19d06e281ee4a301c1c124b",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Style: Modernize HackerSwapChain declarations",
       "upstreamPaths": [
         "DirectX11/HackerSwapChain.cpp",
         "DirectX11/HackerSwapChain.h"
       ],
-      "adaptation": "Compare declaration changes with local wrapper ABI and method signatures.",
+      "adaptation": "Declaration style change from the upstream swap chain refactor; retain the local ABI and overrides.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 57ba14f42fb21746c19d06e281ee4a301c1c124b^ 57ba14f42fb21746c19d06e281ee4a301c1c124b"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "src/DirectX11/HackerDXGI.h"
+      ]
     },
     {
       "sha": "6b3c88e376e6fa8d3d99781b673c4985fa01a6cc",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Feature: Upgrade HackerSwapChain to IDXGISwapChain4",
       "upstreamPaths": [
         "DirectX11/HackerSwapChain.cpp",
         "DirectX11/HackerSwapChain.h"
       ],
-      "adaptation": "Verify QueryInterface, reference lifetime and inherited forwarding for IDXGISwapChain4.",
+      "adaptation": "Keep the tested local policy of rejecting IDXGISwapChain4 and wrapping interfaces through v3. Publishing v4 changes capability negotiation and would need a separate compatibility decision.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 6b3c88e376e6fa8d3d99781b673c4985fa01a6cc^ 6b3c88e376e6fa8d3d99781b673c4985fa01a6cc"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed upstream interface upgrade, the local QueryInterface policy and its assertions. Local DX11 regression passed."
+      },
+      "files": [
+        "src/DirectX11/HackerDXGI.cpp",
+        "src/DirectX11/tests/hunting_present_audit.cpp"
+      ]
     },
     {
       "sha": "c938099f89db61c464f7b4198f72474a9151583d",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Refactor: Remove Nektra D3D11 hooks and DLL entry points",
       "upstreamPaths": [
         "DirectX11/CommandList.cpp",
@@ -6393,17 +6407,19 @@
         "DirectX11/d3d11Wrapper.def",
         "DirectX11/globals.h"
       ],
-      "adaptation": "Review together with the replacement entry points in d690fe8c so the local proxy remains linkable and loadable.",
+      "adaptation": "Removal belongs to the backend migration and would undo supported native interception. The project retains Deviare.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames c938099f89db61c464f7b4198f72474a9151583d^ c938099f89db61c464f7b4198f72474a9151583d"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "AGENTS.md",
+        "src/DirectX11/DLLMainHook.cpp",
+        "src/DirectX11/D3D11Wrapper.cpp"
+      ]
     },
     {
       "sha": "d690fe8c48f619b75c3b00bfa0c525449f45cef4",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Refactor: Migrate D3D11 hooks to MinHook, migrate hooks protection from TLS to thread_local, rework DLL entry points",
       "upstreamPaths": [
         "Dependencies/d3dx.ini",
@@ -6430,34 +6446,41 @@
         "util.cpp",
         "util.h"
       ],
-      "adaptation": "Review entry points, recursive hook guards, logging and configuration; verify parity with local bootstrap and DLL exports.",
+      "adaptation": "Hook registration, TLS replacements and entry points are part of the MinHook migration. The verified local native interception remains with Deviare; no concrete TLS fault was demonstrated by this patch.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames d690fe8c48f619b75c3b00bfa0c525449f45cef4^ d690fe8c48f619b75c3b00bfa0c525449f45cef4"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "AGENTS.md",
+        "src/DirectX11/DLLMainHook.cpp",
+        "src/DirectX11/D3D11Wrapper.cpp"
+      ]
     },
     {
       "sha": "bf188b0d2092e83bb54ac444967656e6d2a8e090",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "subject": "Refactor: Activate D3D11on12 hooks (passthrough)",
       "upstreamPaths": [
         "DirectX11/DirectX11.vcxproj",
         "DirectX11/DirectX11.vcxproj.filters",
         "DirectX11/exports.def"
       ],
-      "adaptation": "Verify D3D11On12 export resolution, argument forwarding and failure behavior through the DX11 proxy.",
+      "adaptation": "The D3D11On12 passthrough already exists. Guard both the public export and the DXGI overlay path when the chain provider lacks the optional entry point. Return ERROR_PROC_NOT_FOUND as an HRESULT and clear optional COM outputs.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames bf188b0d2092e83bb54ac444967656e6d2a8e090^ bf188b0d2092e83bb54ac444967656e6d2a8e090"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "releaseBuild": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8, MSVC x64 Release and DX11 C++17 (build/upstream/dx11-batch5-release.log)",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix -R '^dx11_upstream_regression$' and ctest --test-dir build/dx11-zzmi-fix -E '^dx11_upstream_regression$' --parallel 2 --output-on-failure, 19/19 across two runs (build/upstream/dx11-batch5-main-ctest.log and dx11-batch5-other-ctest.log). Prior run with parallel 3 hit the 60-second main-test timeout; isolated execution passed without changing timeout. win64 dx11_sim_host.exe <proxy> injected-device-failure with the existing chained provider now returns ERROR_PROC_NOT_FOUND, accepts omitted outputs and still forwards both mandatory exports. Before change the same host and provider crashed with 0xC0000005 (build/upstream/dx11-on12-before.log and dx11-on12-after.log).",
+        "targetGame": "Pending: exercise the D3D11On12 compatibility overlay in a real DX12 application with the supported native provider."
+      },
+      "files": [
+        "src/DirectX11/D3D11Wrapper.cpp",
+        "src/DirectX11/d3d11Wrapper.def",
+        "src/DirectX11/HookedDXGI.cpp",
+        "模拟环境/src/dx11_sim_host.cpp"
+      ]
     },
     {
       "sha": "db7d56e5e681abb0c27dfc942c32ee40b0482f52",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Refactor: Activate D3D12 hooks (passthrough)",
       "upstreamPaths": [
         "DirectX11/DirectX11.vcxproj",
@@ -6466,13 +6489,14 @@
         "DirectX11/d3d12.cpp",
         "DirectX11/exports.def"
       ],
-      "adaptation": "Verify D3D12 pass-through inside the DX11 proxy without changing the separate local DX12 target.",
+      "adaptation": "Local DX12 functionality is implemented in the dedicated DX12 target. Upstream cross-export passthrough in the DX11 target is inapplicable.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames db7d56e5e681abb0c27dfc942c32ee40b0482f52^ db7d56e5e681abb0c27dfc942c32ee40b0482f52"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "src/DirectX11/d3d11Wrapper.def",
+        "src/DirectX12/CMakeLists.txt"
+      ]
     },
     {
       "sha": "410975e430dee91b8b5b453d23ce33c6fe94250f",
@@ -6492,7 +6516,7 @@
     },
     {
       "sha": "1a411cd9b15f41c81df01b1eda2031aea5840912",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Build: Remove Nektra-lib from ThirdPartyLibs",
       "upstreamPaths": [
         "ThirdPartyLibs/Nektra-lib/NktHookLib.h",
@@ -6502,17 +6526,18 @@
         "ThirdPartyLibs/Nektra-lib/nkthooklib64.pdb",
         "ThirdPartyLibs/Nektra-lib/nkthooklib64_debug.pdb"
       ],
-      "adaptation": "Remove the local Nektra dependency only after all remaining callers and link requirements have been replaced.",
+      "adaptation": "Deviare remains part of the production build. Its libraries are still required.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 1a411cd9b15f41c81df01b1eda2031aea5840912^ 1a411cd9b15f41c81df01b1eda2031aea5840912"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "AGENTS.md",
+        "src/DirectX11/CMakeLists.txt"
+      ]
     },
     {
       "sha": "980d5845a044ee9242dcb78345da94816e660aee",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Chore: Remove unused legacy DirectXGI project",
       "upstreamPaths": [
         "DirectXGI/DXGIWrapper.cpp",
@@ -6521,13 +6546,13 @@
         "DirectXGI/DirectXGI.vcxproj.filters",
         "DirectXGI/d3dxgiWrapper.def"
       ],
-      "adaptation": "Review local DXGI proxy target, exports and release packaging before removing the upstream legacy project equivalent.",
+      "adaptation": "Local CMake keeps a separately built DXGI proxy and its loader regressions. The upstream project removal would remove supported functionality.",
       "validation": {
-        "commands": [
-          "git -C build/upstream/XXMI-Libs-Package diff --name-only --no-renames 980d5845a044ee9242dcb78345da94816e660aee^ 980d5845a044ee9242dcb78345da94816e660aee"
-        ],
-        "result": "Upstream paths checked. Adaptation and runtime validation pending."
-      }
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      },
+      "files": [
+        "src/DirectXGI/CMakeLists.txt"
+      ]
     },
     {
       "sha": "6a7a27b85efca35a098471da5cabb92f18256f62",
@@ -7443,329 +7468,647 @@
     {
       "sha": "74d2c1c815523cac191af74a94b7c7e10ed0cd4e",
       "subject": "Merge upstream master",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamMergeResolutionFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "The merge-only resolution forwards the borrowed INI logging line when recreating pool resources. The local command carries the borrowed line through the pool and recreation calls.",
+      "validation": {
+        "releaseBuild": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8, MSVC x64 Release and DX11 C++17 (build/upstream/dx11-batch5-release.log)",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix -R '^dx11_upstream_regression$' and ctest --test-dir build/dx11-zzmi-fix -E '^dx11_upstream_regression$' --parallel 2 --output-on-failure, 19/19 across two runs (build/upstream/dx11-batch5-main-ctest.log and dx11-batch5-other-ctest.log). Prior run with parallel 3 hit the 60-second main-test timeout; isolated execution passed without changing timeout.",
+        "review": "git show --remerge-diff 74d2c1c8 reviewed; no originating branch patch was reapplied.",
+        "targetGame": "Pending: exercise pool recreation in the mod that uses the operation."
+      }
     },
     {
       "sha": "5144324b9491a1699061114bd584940e6194bfee",
       "subject": "Merge pull request #80 from Satan1c/pools/copy-element-target",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "No merge-only change. Both parents’ relevant work was reviewed at the originating commits.",
+      "validation": {
+        "review": "git show --remerge-diff 5144324b produced no file diff."
+      }
     },
     {
       "sha": "80acf0d65faa999af3ee97fb54011aad7fcf93dc",
       "subject": "Dispatch the per-stage pipeline calls in one place",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "The upstream refactor coalesces the per-stage switch. The local code already centralizes relevant batched calls, while scalar and slot-range binding have distinct ownership and counters. The diagnostic behavior from 691d2d5f is adapted separately.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "e29b2d8a5d59133e05be0631e4a90dea545c8f59",
       "subject": "Merge upstream master",
-      "status": "pending",
+      "status": "skipped",
       "upstreamMergeResolutionFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "The merge resolution preserves the real bb/back_buffer alias. Both aliases already use the real swap chain locally.",
+      "validation": {
+        "review": "git show --remerge-diff e29b2d8a and local resource-target parsing/routing."
+      }
     },
     {
       "sha": "28e0fada0ae1b2eb0be09793cb502a2aab2fd087",
       "subject": "Drop stale back buffer selector",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "This temporary removal was superseded by 691d2d5f. The local runtime uses separate bb and fake_bb selectors for upscaling.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "c7e10e10bbbd65cceb918257a1e999bcdfc32203",
       "subject": "Update swap chain target comments",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "Intermediate comment reflects a temporarily removed selector; both real and fake paths remain available locally.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "003659ea13f6a8384d32f0273975a77715d77a29",
       "subject": "Narrow swap chain alias comment",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "Intermediate alias comment was superseded when fake_bb returned. Local aliases are unchanged.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "ada7c22595036a5a1ef543cddd3c8aef535581fc",
       "subject": "Merge remote-tracking branch 'origin/copy/pipeline-calls' into copy/copy-info",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "No merge-only change. Both parents’ relevant work was reviewed at the originating commits.",
+      "validation": {
+        "review": "git show --remerge-diff ada7c225 produced no file diff."
+      }
     },
     {
       "sha": "375ef3486572b93edc28d206ded89cb983a940b6",
       "subject": "Refactor the resource copy pipeline into named stages",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "No upstream behavior change to transplant. Keep the local recreation checks, deferred publication, resource/view ownership and the ZZMI structured-buffer compatibility fix.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "a3446d8938916f43816c08cb8a95e306e67a9f72",
       "subject": "Share the scaffolding behind the resource property accessors",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "adaptation": "The local GetResolvedResourceProperty and ResourcePropertyResult already resolve once and retain declared, view and native metadata.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "c65a290785b2f91ac7fc41acbbad34847b1ae668",
       "subject": "Take the binding SetResource applies as one value",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "adaptation": "Upstream changes the internal binding representation. Local DeferredBinding and PublishResourceBinding carry the additional window and source metadata required by existing callers.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "0c015eb0c7f11e63439904734d6b05d01a39dace",
       "subject": "Bind each resource target through a call of its own",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "Upstream extraction does not add binding behavior. Preserve the local scalar and batch routing, output-write barriers and native slot calls.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "53d098e740e6e5e0cc35ab6eafa93c141813bf20",
       "subject": "Report what a resource target holds as one value",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "adaptation": "Keep the local descriptor and ownership contracts for region copies, views, deferred bindings and window metadata. The upstream aggregate is an internal refactor.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "d666283bf14ab1f12d67554c3788c937c83b44bf",
       "subject": "Restore swap chain target comments",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "This documentation-only restoration describes routes that already exist locally, with local faux-back-buffer behavior retained.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "691d2d5fa6b4bf80e68b75ed71715902043dba2e",
       "subject": "Report unknown shader types and restore swap chain paths",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/tests/slot_range_cb_regression.cpp"
+      ],
+      "adaptation": "Report unsupported shader stages on the scalar and slot range binding paths, clear invalid constant buffer windows, and retain the existing fake/real swap chain targets.",
+      "validation": {
+        "releaseBuild": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8, MSVC x64 Release and DX11 C++17 (build/upstream/dx11-batch5-release.log)",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix -R '^dx11_upstream_regression$' and ctest --test-dir build/dx11-zzmi-fix -E '^dx11_upstream_regression$' --parallel 2 --output-on-failure, 19/19 across two runs (build/upstream/dx11-batch5-main-ctest.log and dx11-batch5-other-ctest.log). Prior run with parallel 3 hit the 60-second main-test timeout; isolated execution passed without changing timeout. The WARP regression covers a valid CB window and verifies an invalid internal stage returns no resource and clears the byte offset and size.",
+        "targetGame": "Pending: confirm resource routing in a target game that uses a fake back buffer."
+      }
     },
     {
       "sha": "fb75735906112e442da745100e3d72f7b74c5b64",
       "subject": "Merge pipeline call fixes",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamMergeResolutionFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/tests/slot_range_cb_regression.cpp"
+      ],
+      "adaptation": "Retain explicit local depth view handling. Adapt the merge-only zero initialization for invalid CB stages without adopting the upstream aggregate or changing its valid outputs.",
+      "validation": {
+        "releaseBuild": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8, MSVC x64 Release and DX11 C++17 (build/upstream/dx11-batch5-release.log)",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix -R '^dx11_upstream_regression$' and ctest --test-dir build/dx11-zzmi-fix -E '^dx11_upstream_regression$' --parallel 2 --output-on-failure, 19/19 across two runs (build/upstream/dx11-batch5-main-ctest.log and dx11-batch5-other-ctest.log). Prior run with parallel 3 hit the 60-second main-test timeout; isolated execution passed without changing timeout.",
+        "review": "git show --remerge-diff fb757359 reviewed, including zeroed CB offset/size and the depth view resolution.",
+        "targetGame": "Pending: confirm the affected command lists in a target game."
+      }
     },
     {
       "sha": "9c908868baeedbd06a11a6f1e026c8d62b553ab4",
       "subject": "Tighten copy info accessors and helper access",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "adaptation": "Restricts access to helpers and changes checks in the upstream aggregate implementation. Local result and resource lifetime contracts remain in their own implementation.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "59fccc3fbbba945034be95736159ba51721cef6e",
       "subject": "Merge pull request #81 from Satan1c/copy/pipeline-calls",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "No merge-only change. Both parents’ relevant work was reviewed at the originating commits.",
+      "validation": {
+        "review": "git show --remerge-diff 59fccc3f produced no file diff."
+      }
     },
     {
       "sha": "8a7b8fda21d7927d355fba33569668f19c4b9359",
       "subject": "Parse INI numbers with std::from_chars",
-      "status": "pending",
+      "status": "validated",
       "upstreamFiles": [
         "DirectX11/IniHandler.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/IniHandler.cpp",
+        "src/DirectX11/tests/ini_expression_regression.cpp"
+      ],
+      "adaptation": "Use C++17 from_chars for whole ASCII integer and float literals. Preserve exact integer conversion with one explicit plus, integer saturation, the CRT fallback and local expression parsing.",
+      "validation": {
+        "releaseBuild": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8, MSVC x64 Release and DX11 C++17 (build/upstream/dx11-batch5-release.log)",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix -R '^dx11_upstream_regression$' and ctest --test-dir build/dx11-zzmi-fix -E '^dx11_upstream_regression$' --parallel 2 --output-on-failure, 19/19 across two runs (build/upstream/dx11-batch5-main-ctest.log and dx11-batch5-other-ctest.log). Prior run with parallel 3 hit the 60-second main-test timeout; isolated execution passed without changing timeout. dx11_ini_expression_regression runs the production parser with a German numeric locale and checks period-decimal float and +16777217 exactness."
+      }
     },
     {
       "sha": "0869da0844dabdf5d8019cf142de856a67642511",
       "subject": "Merge upstream master",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "No merge-only change. Both parents’ relevant work was reviewed at the originating commits.",
+      "validation": {
+        "review": "git show --remerge-diff 0869da08 produced no file diff."
+      }
     },
     {
       "sha": "0297310d0d1d7f18f88c25e2094870b31b6bd0aa",
       "subject": "Parse remaining command list floats with from_chars",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/IniHandler.cpp",
         "DirectX11/IniHandler.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "Intermediate token-path rewrite superseded by the CRT token read retained at 8e05afc5. The local bounded-prefix and binary paths remain in place.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "235b585310b5cb003648b2dd650e398bad55fb59",
       "subject": "Map float literal underflow to zero",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/IniHandler.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/IniHandler.cpp"
+      ],
+      "adaptation": "Intermediate underflow remapping was replaced by CRT fallback that keeps the signed zero and denormal provided by wcstof.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "06c2d357ae378374450bf12ee4527642e3d6e767",
       "subject": "Saturate out-of-range float literals explicitly",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/IniHandler.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/IniHandler.cpp"
+      ],
+      "adaptation": "Intermediate double narrowing and decimal-text underflow heuristic were removed at 8ebdc6db. Implement the final behavior using the existing CRT fallback.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "9dbbe7f5d34e2650b2ffd52d37fc320c668bead7",
       "subject": "Rewrap float literal comment",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/IniHandler.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/IniHandler.cpp"
+      ],
+      "adaptation": "Comment wrapping only; it describes the intermediate numeric implementation.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "8ebdc6dbea1f25e44733e35eb5edf4fe3cdc7375",
       "subject": "Use wcstof for out-of-range float literals",
-      "status": "pending",
+      "status": "validated",
       "upstreamFiles": [
         "DirectX11/IniHandler.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/IniHandler.cpp",
+        "src/DirectX11/tests/ini_expression_regression.cpp"
+      ],
+      "adaptation": "Use the existing CRT literal read when from_chars cannot supply a value, retaining hexadecimal float literals and CRT handling of values too small to represent normally.",
+      "validation": {
+        "releaseBuild": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8, MSVC x64 Release and DX11 C++17 (build/upstream/dx11-batch5-release.log)",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix -R '^dx11_upstream_regression$' and ctest --test-dir build/dx11-zzmi-fix -E '^dx11_upstream_regression$' --parallel 2 --output-on-failure, 19/19 across two runs (build/upstream/dx11-batch5-main-ctest.log and dx11-batch5-other-ctest.log). Prior run with parallel 3 hit the 60-second main-test timeout; isolated execution passed without changing timeout. dx11_ini_expression_regression checks the fallback and retained signed underflow result."
+      }
     },
     {
       "sha": "a4f67bc538d5b3ef95519a40dbb0a3ae38a40b76",
       "subject": "Stop mapping float token underflow to infinity",
-      "status": "pending",
+      "status": "validated",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/tests/ini_expression_regression.cpp"
+      ],
+      "adaptation": "Keep CRT underflow values and use the magnitude of the result to distinguish underflow from overflow before mapping to infinity.",
+      "validation": {
+        "releaseBuild": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8, MSVC x64 Release and DX11 C++17 (build/upstream/dx11-batch5-release.log)",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix -R '^dx11_upstream_regression$' and ctest --test-dir build/dx11-zzmi-fix -E '^dx11_upstream_regression$' --parallel 2 --output-on-failure, 19/19 across two runs (build/upstream/dx11-batch5-main-ctest.log and dx11-batch5-other-ctest.log). Prior run with parallel 3 hit the 60-second main-test timeout; isolated execution passed without changing timeout. The expression regression verifies negative zero on underflow."
+      }
     },
     {
       "sha": "7ce1cd4d72c6a800899238464a02c646d0a697ba",
       "subject": "Correct numeric literal parse comment",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/IniHandler.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/IniHandler.cpp"
+      ],
+      "adaptation": "Comment-only correction for the upstream helper names, which do not exist in the local adaptation.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "8e05afc593c0d9fe6b266bd80c2b734d1e7c066c",
       "subject": "Map float overflow to infinity explicitly again",
-      "status": "pending",
+      "status": "validated",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/IniHandler.cpp",
         "DirectX11/IniHandler.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/IniHandler.cpp",
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/tests/ini_expression_regression.cpp"
+      ],
+      "adaptation": "Normalize CRT floating overflow to signed infinity for DX11 literal, expression and argument parsing while preserving zero/denormal underflow and leaving shared DX12 behavior untouched.",
+      "validation": {
+        "releaseBuild": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8, MSVC x64 Release and DX11 C++17 (build/upstream/dx11-batch5-release.log)",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix -R '^dx11_upstream_regression$' and ctest --test-dir build/dx11-zzmi-fix -E '^dx11_upstream_regression$' --parallel 2 --output-on-failure, 19/19 across two runs (build/upstream/dx11-batch5-main-ctest.log and dx11-batch5-other-ctest.log). Prior run with parallel 3 hit the 60-second main-test timeout; isolated execution passed without changing timeout. dx11_ini_expression_regression verifies overflow and signed underflow through the DX11 evaluator."
+      }
     },
     {
       "sha": "be930fe002dee5a3b978223cbabe63403d910849",
       "subject": "Merge pull request #82 from Satan1c/cpp20/from-chars-ini-values",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "No merge-only change. Both parents’ relevant work was reviewed at the originating commits.",
+      "validation": {
+        "review": "git show --remerge-diff be930fe0 produced no file diff."
+      }
     },
     {
       "sha": "f5c302622ede2d670a14b910f243718476812329",
       "subject": "Keep imported hook sources on C++17",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/DirectX11.vcxproj"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CMakeLists.txt"
+      ],
+      "adaptation": "DX11 and its retained hook backend already build under the existing C++17 policy; the upstream per-file exception is unnecessary.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "b23ff601eb51b0cd485e78a3e6d7f9fbc3d46a23",
       "subject": "Build with C++20",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/DirectX11.vcxproj"
-      ]
+      ],
+      "files": [
+        "AGENTS.md",
+        "src/DirectX11/CMakeLists.txt"
+      ],
+      "adaptation": "C++20 is an upstream project setting. The local contract requires C++17 for DX11 and retains separate DX12 settings.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "54c68f140dd22b219deccf97216dbd9850b6f0c4",
       "subject": "Merge pull request #86 from Satan1c/cpp20/std-switch",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "No merge-only change. Both parents’ relevant work was reviewed at the originating commits.",
+      "validation": {
+        "review": "git show --remerge-diff 54c68f14 produced no file diff."
+      }
     },
     {
       "sha": "b2037cac94ec1bd37dfb70ff9cecca6a3c249e37",
       "subject": "Chore: Remove unused nvprofile sources",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/nvprofile.cpp",
         "DirectX11/nvprofile.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CMakeLists.txt",
+        "src/DirectX11/nvprofile.cpp",
+        "src/DirectX11/nvprofile.h"
+      ],
+      "adaptation": "The obsolete nvprofile translation unit is already excluded from the local CMake DX11 target. Removing historical unused source files adds no runtime fix.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "7ef914c739daf39f18fa1f747068e280ce004eba",
       "subject": "Refactor: Disable D3D12 exports",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/ReShadeRuntime.cpp",
         "DirectX11/exports.def"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/d3d11Wrapper.def",
+        "src/DirectX12/CMakeLists.txt"
+      ],
+      "adaptation": "The local DX11 definition file already avoids these DX12 passthrough exports. The local DX12 DLL stays separate.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "3ae684d28225da39b68964ee421d309f1cabc4ac",
       "subject": "Docs: Update README.md and BUILDING.md",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "README.md",
         "docs/BUILDING.md"
-      ]
+      ],
+      "files": [
+        "README.md",
+        "src/DirectX11/CMakeLists.txt"
+      ],
+      "adaptation": "Upstream build instructions reflect its vcxproj, vcpkg and hook changes. Local CMake build requirements and the Deviare agreement remain documented locally.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "ed912dc5b786cf274376f0228dc734c285783553",
       "subject": "Docs: Buffer resizing",
-      "status": "pending",
+      "status": "validated",
       "upstreamFiles": [
         "docs/ini-language-extensions/resources/README.md",
         "docs/ini-language-extensions/resources/buffer-resizing.md"
-      ]
+      ],
+      "files": [
+        "usage/dx11/texture-overrides.md"
+      ],
+      "adaptation": "The existing VitePress guide at 9c623a7f describes supported resize options, precedence and the local byte and UAV element bounds. Do not import upstream wording that assumes different internals.",
+      "validation": {
+        "docsBuild": "PASS: scripts/build-docs.ps1 -BasePath '/ProjectBunny/' via Windows PowerShell with bundled Bun available; VitePress production build."
+      }
     },
     {
       "sha": "6db4e6f67624d0885d21db8949ffbe1eca40c2ce",
       "subject": "Merge remote-tracking branch 'upstream/master' into copy/copy-info",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "No merge-only change. Both parents’ relevant work was reviewed at the originating commits.",
+      "validation": {
+        "review": "git show --remerge-diff 6db4e6f6 produced no file diff."
+      }
     },
     {
       "sha": "703e106000bb0bad04017052d3a4f03465b8d6db",
       "subject": "Clarify custom resource property lookup result",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "adaptation": "Local ResourcePropertyResult already distinguishes metadata and status. The upstream custom property helper rename is not used by local callers.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "57e6e723d78109fb881d79925ed19050bbc6e731",
       "subject": "Clarify why clearing a binding keeps the cache",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "The local unbound branch already explains that it sets is_null while retaining the allocation for reuse. Upstream only rewords that comment.",
+      "validation": {
+        "review": "Reviewed git show and the listed local code or build files. No runtime change to validate."
+      }
     },
     {
       "sha": "81c35a68666f5cdf87d486304d17af78c182ee09",
       "subject": "Initialize copy cache pointers once per destination",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "Initialize the cache resource/view/pool pointers in the selected named-resource or operation-owned branch, preserving device owner and invalidation behavior.",
+      "validation": {
+        "releaseBuild": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8, MSVC x64 Release and DX11 C++17 (build/upstream/dx11-batch5-release.log)",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix -R '^dx11_upstream_regression$' and ctest --test-dir build/dx11-zzmi-fix -E '^dx11_upstream_regression$' --parallel 2 --output-on-failure, 19/19 across two runs (build/upstream/dx11-batch5-main-ctest.log and dx11-batch5-other-ctest.log). Prior run with parallel 3 hit the 60-second main-test timeout; isolated execution passed without changing timeout.",
+        "targetGame": "Pending: exercise the mod’s named destination and temporary allocations through runtime reload."
+      }
     },
     {
       "sha": "b51b2d2e3cdc95e922378de6d22d0496722eb8b9",
       "subject": "Merge pull request #87 from Satan1c/copy/copy-info",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "No merge-only change. Both parents’ relevant work was reviewed at the originating commits.",
+      "validation": {
+        "review": "git show --remerge-diff b51b2d2e produced no file diff."
+      }
     }
   ],
   "round2AdversarialReview": {
