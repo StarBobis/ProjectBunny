@@ -4678,6 +4678,14 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 			return G->analyse_frame;
 		case ParamOverrideType::EFFECTIVE_DPI:
 			return get_effective_dpi();
+		case ParamOverrideType::CURSOR_VISIBLE:
+			if (!state) {
+				CURSORINFO cursor{};
+				cursor.cbSize = sizeof(cursor);
+				return CursorUpscalingBypass_GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING);
+			}
+			UpdateCursorInfo(state);
+			return !!(state->cursor_info.flags & CURSOR_SHOWING);
 		case ParamOverrideType::SLI:
 			return 0;
 		case ParamOverrideType::STEREO_ACTIVE:
@@ -4769,9 +4777,6 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 			return 0;
 		case ParamOverrideType::DRAW_HAS_OVERRIDE:
 			return DrawHasConfiguredOverride(state);
-		case ParamOverrideType::CURSOR_VISIBLE:
-			UpdateCursorInfo(state);
-			return !!(state->cursor_info.flags & CURSOR_SHOWING);
 		case ParamOverrideType::CURSOR_SCREEN_X:
 			UpdateCursorInfo(state);
 			return (float)state->cursor_info.ptScreenPos.x;
@@ -6516,6 +6521,16 @@ CommandListSyntaxTree::Walk CommandListOperator::walk()
 	return ret;
 }
 
+static void LogAssignmentValue(CommandListState* state, const char* prefix, float value)
+{
+    // Identity values can be too small for fixed decimal output. Let the
+    // frame-analysis writer format them so it also applies its usual locale.
+    if ((G->analyse_frame || gLogDebug) && value != 0.0f && std::abs(value) < 0.001f)
+        COMMAND_LIST_LOG(state, "%s%.9g\n", prefix, value);
+    else
+        COMMAND_LIST_LOG(state, "%s%f\n", prefix, value);
+}
+
 void ParamOverride::run(CommandListState *state)
 {
 	float *dest = &(G->iniParams[param_idx].*param_component);
@@ -6525,7 +6540,7 @@ void ParamOverride::run(CommandListState *state)
 
 	*dest = expression.evaluate(state);
 
-	COMMAND_LIST_LOG(state, "  ini param override = %f\n", *dest);
+	LogAssignmentValue(state, "  ini param override = ", *dest);
 
 	state->update_params |= (*dest != orig);
 }
@@ -6540,7 +6555,7 @@ void VariableAssignment::run(CommandListState *state)
 
 	var->fval = expression.evaluate(state);
 
-	COMMAND_LIST_LOG(state, "  = %f\n", var->fval);
+	LogAssignmentValue(state, "  = ", var->fval);
 
 	if (var->flags & VariableFlags::PERSIST)
 		G->user_config_dirty |= (var->fval != orig);
@@ -6553,7 +6568,7 @@ bool AssignmentCommand::optimise(HackerDevice *device)
 
 static bool operand_allowed_in_context(ParamOverrideType type, CommandListScope *scope)
 {
-	return scope || migoto::AllowedOutsideCommandList(type);
+	return scope || type == ParamOverrideType::CURSOR_VISIBLE || migoto::AllowedOutsideCommandList(type);
 }
 
 bool valid_variable_name(const wstring &name)
@@ -8187,6 +8202,7 @@ size_t CustomResourcePool::GetElementIndex(float id, bool use_ring_index, bool i
 
 	default:
 		assert(false);
+		return SIZE_MAX;
 	}
 }
 
@@ -9734,7 +9750,7 @@ void PoolVariableOperation::SetVariableValue(CommandListState* state, CommandLis
 
 	dst->fval = value;
 
-	COMMAND_LIST_LOG(state, "  = %f\n", dst->fval);
+	LogAssignmentValue(state, "  = ", dst->fval);
 
 	if (dst->flags & VariableFlags::PERSIST)
 		G->user_config_dirty |= (dst->fval != orig);

@@ -56,6 +56,22 @@ match_priority = -1
 
 这类创建/跟踪选项可能需要重启重建资源。不要把增大顶点数当作自动修复模型布局。
 
+## 缓冲区扩容
+
+在 `[TextureOverride]` 中同时填写正数 `override_vertex_count` 和 `override_byte_stride`。缓冲区容量等于两者相乘，单位为字节。容量超出支持范围时记录警告，并跳过这条扩容规则。
+
+```ini
+[TextureOverrideMeshBuffer]
+hash = 01234567
+override_vertex_count = 100000
+override_byte_stride = 32
+uav_byte_stride = 16
+```
+
+这个配置将容量设为 3,200,000 字节，对应 200,000 个 UAV 元素。省略 `uav_byte_stride` 时，UAV 元素总数取 `override_vertex_count`。视图从非零 `FirstElement` 开始时，只扩到该总数允许的剩余范围。
+
+`[Rendering]` 的 `allow_buffer_resize` 默认开启。关闭后，显式扩容与旧版 `VertexLimitRaise` 节名触发的 8,800,000 字节扩容都停用。
+
 ## 触发贴图规则
 
 需要在目标着色器绘制处检查指定槽时：

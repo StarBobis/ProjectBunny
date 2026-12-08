@@ -7,6 +7,7 @@
 #include "tests/IniKeyConditionCases.h"
 #include "IniHandler.h"
 #include "Profiling.h"
+#include "cursor.h"
 #include "slot_range_test_support.h"
 
 #include <climits>
@@ -34,6 +35,17 @@ static void test_logical_short_circuit(const std::wstring &ini_namespace, Comman
     CommandListVariable &gate)
 {
     dx11_slot_test::BatchDevice gpu;
+    const std::wstring cursor_condition = L"1 && cursor_showing";
+    CommandListExpression cursor_expression;
+    require_ini_expression(cursor_expression.parse(&cursor_condition, &ini_namespace, nullptr),
+        "cursor_showing parses in a Key or Preset condition without a command-list scope");
+    CURSORINFO cursor_before{sizeof(CURSORINFO)}, cursor_after{sizeof(CURSORINFO)};
+    const bool was_visible = CursorUpscalingBypass_GetCursorInfo(&cursor_before) && (cursor_before.flags & CURSOR_SHOWING);
+    const float visible = cursor_expression.evaluate(nullptr, gpu.device);
+    const bool still_visible = CursorUpscalingBypass_GetCursorInfo(&cursor_after) && (cursor_after.flags & CURSOR_SHOWING);
+    require_ini_expression((visible == 0.0f || visible == 1.0f) &&
+        (was_visible != still_visible || visible == static_cast<float>(still_visible)),
+        "cursor_showing reads Windows cursor visibility without a draw context");
     DrawCallInfo draw;
     draw.type = DrawCall::DrawIndexed;
     gpu.state.call_info = &draw;

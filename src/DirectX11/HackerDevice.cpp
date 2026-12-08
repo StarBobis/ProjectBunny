@@ -22,7 +22,6 @@
 
 #include <D3Dcompiler.h>
 #include <wrl/client.h>
-#include <codecvt>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -1579,19 +1578,21 @@ STDMETHODIMP HackerDevice::CreateUnorderedAccessView(THIS_
 	/* [annotation] */
 	__out_opt  ID3D11UnorderedAccessView **ppUAView)
 {
-	if (pDesc) {
-        int override_num_elements = -1;
+	if (pDesc && pDesc->ViewDimension == D3D11_UAV_DIMENSION_BUFFER) {
+        UINT total_elements = 0;
         {
             CriticalSectionLockGuard override_lifetime(&G->mCriticalSection, __FUNCTION__, __LINE__);
             TextureOverrideMatches matches;
             find_texture_overrides_for_resource(pResource, &matches, NULL);
-            for (auto* texture_override : matches)
-                if (texture_override->override_num_elements > override_num_elements)
-                    override_num_elements = texture_override->override_num_elements - pDesc->Buffer.FirstElement;
+            for (const auto* texture_override : matches) {
+                if (texture_override->override_num_elements > 0)
+                    total_elements = (std::max)(total_elements, static_cast<UINT>(texture_override->override_num_elements));
+            }
         }
-        if (override_num_elements != -1 && pDesc->Buffer.NumElements < override_num_elements) {
+        if (total_elements > pDesc->Buffer.FirstElement &&
+            total_elements - pDesc->Buffer.FirstElement > pDesc->Buffer.NumElements) {
             D3D11_UNORDERED_ACCESS_VIEW_DESC adjusted = *pDesc;
-            adjusted.Buffer.NumElements = override_num_elements;
+            adjusted.Buffer.NumElements = total_elements - pDesc->Buffer.FirstElement;
             return mOrigDevice1->CreateUnorderedAccessView(pResource, &adjusted, ppUAView);
         }
     }

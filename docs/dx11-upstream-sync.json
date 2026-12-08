@@ -7097,7 +7097,7 @@
     {
       "sha": "77fbbb1a27d97400be934a0924e98f6875f37084",
       "subject": "Fix /permissive- conformance errors in DirectX11 sources",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "D3D_Shaders/Assembler.cpp",
         "D3D_Shaders/SignatureParser.cpp",
@@ -7132,12 +7132,21 @@
         "log.h",
         "util.h",
         "vkeys.h"
-      ]
+      ],
+      "adaptation": "Upstream fixes source conformance for its stricter MSBuild flags. Local CMake C++17 builds and its guarded shader/INI parsers differ. The upstream annotation, macro and const-only sweep does not change the runtime feature set.",
+      "files": [
+        "src/DirectX11/CMakeLists.txt",
+        "src/D3D_Shaders/SignatureParser.cpp",
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "validation": {
+        "review": "Reviewed upstream 77fbbb1a diff against the local CMake/Deviare implementation."
+      }
     },
     {
       "sha": "a3a93d5701b0ca236e29b75794488bdc22412c47",
       "subject": "Merge upstream master",
-      "status": "pending",
+      "status": "skipped",
       "upstreamMergeResolutionFiles": [
         "DirectX11/DLLMainHook.cpp",
         "DirectX11/DLLMainHook.h",
@@ -7147,79 +7156,154 @@
         "DirectX11/HackerDevice.h",
         "DirectX11/HookedDXGI.cpp",
         "DirectX11/IniHandler.cpp"
-      ]
+      ],
+      "adaptation": "Resolves conflicting conformance changes across the removed Deviare loader and rewritten ReShade wrappers. The added shaderType const qualifier is internal to the upstream wrapper. Retain ProjectBunny's Deviare classes and tested native export interception.",
+      "files": [
+        "AGENTS.md",
+        "src/DirectX11/DLLMainHook.cpp",
+        "src/DirectX11/HackerDevice.cpp"
+      ],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= a3a93d57; separate parent changes and explicit resolutions checked."
+      }
     },
     {
       "sha": "563f933feaf89cddf17df074bc2275ebc25e7d9a",
       "subject": "Move existing profiling mode declaration",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/profiling.h"
-      ]
+      ],
+      "adaptation": "Drops the branch's redundant profiling mode declaration. ProjectBunny already declares one atomic mode and uses its current profiling collection ownership.",
+      "files": [
+        "src/DirectX11/profiling.h"
+      ],
+      "validation": {
+        "review": "Reviewed upstream 563f933f diff against the local CMake/Deviare implementation."
+      }
     },
     {
       "sha": "eb98a8ad9842001d62126712e1f2338d3871c7a8",
       "subject": "Include com_ptr before com_utils in hook glue",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/HackerContext.cpp",
         "DirectX11/HackerDevice.cpp",
         "DirectX11/HackerSwapChain.cpp"
-      ]
+      ],
+      "adaptation": "Adds ReShade com_ptr includes before its com_utils template. ProjectBunny uses native WRL helpers and Deviare wrappers at the corresponding sites.",
+      "files": [
+        "src/DirectX11/HackerContext.cpp",
+        "src/DirectX11/HackerDevice.cpp"
+      ],
+      "validation": {
+        "review": "Reviewed upstream eb98a8ad diff against the local CMake/Deviare implementation."
+      }
     },
     {
       "sha": "26db945aca430564065e3438077456c984e062a9",
       "subject": "Merge pull request #75 from Satan1c/cpp20/permissive-conformance",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "adaptation": "No independent changes beyond the conformance and wrapper decisions already recorded for its parents.",
+      "files": [],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= 26db945a; separate parent changes and explicit resolutions checked."
+      }
     },
     {
       "sha": "c576c0567364e99cb0d49692252f3b7e556a584b",
       "subject": "Replace deprecated <codecvt> with MultiByteToWideChar",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/HackerDevice.cpp",
         "DirectX11/Hunting.cpp",
         "DirectX11/IniHandler.cpp",
         "util.h"
-      ]
+      ],
+      "adaptation": "Local INI loading already uses an explicit Win32 UTF-8 decoder and reports the offending line for invalid data. Shader display headers use the bounded ReadShaderHeaderLine helper. Remove unused codecvt includes while preserving strict local error handling.",
+      "files": [
+        "src/DirectX11/IniHandler.cpp",
+        "src/DirectX11/HackerDevice.cpp",
+        "src/DirectX11/ShaderHeader.h",
+        "src/DirectX11/tests/ini_audit_regression.cpp"
+      ],
+      "validation": {
+        "runtime": "Pending target-game validation.",
+        "release": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8.",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19, build/upstream/dx11-batch3-repeat-ctest.log."
+      }
     },
     {
       "sha": "20fee27491b08607dd263e37b11f321948ceb9c7",
       "subject": "Merge upstream master",
-      "status": "pending",
+      "status": "skipped",
       "upstreamMergeResolutionFiles": [
         "DirectX11/HackerDevice.cpp"
-      ]
+      ],
+      "adaptation": "Shader file conversion merge uses upstream's new ReShade file path. Keep the existing bounded decoder at ProjectBunny's HackerDevice call sites.",
+      "files": [
+        "src/DirectX11/HackerDevice.cpp",
+        "src/DirectX11/ShaderHeader.h"
+      ],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= 20fee274; separate parent changes and explicit resolutions checked."
+      }
     },
     {
       "sha": "7e3b651511a7bd5fa368d4f0166cff5586105048",
       "subject": "Bound UTF-8 header line reads",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/HackerDevice.cpp",
         "DirectX11/Hunting.cpp",
         "util.h"
-      ]
+      ],
+      "adaptation": "Existing ReadShaderHeaderLine bounds the first-line search by the byte span, checks the Win32 size limit and handles empty or invalid UTF-8. The real guard-page regression exercises the non-NUL buffer boundary.",
+      "files": [
+        "src/DirectX11/ShaderHeader.h",
+        "src/DirectX11/Hunting.cpp",
+        "src/DirectX11/tests/hacker_device_audit_regression.cpp"
+      ],
+      "validation": {
+        "runtime": "Pending target-game validation.",
+        "release": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8.",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19, build/upstream/dx11-batch3-repeat-ctest.log."
+      }
     },
     {
       "sha": "32c45c03d0c0879da692645825adccd783d6f8ac",
       "subject": "Split namespaced ini file reader",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/IniHandler.cpp"
-      ]
+      ],
+      "adaptation": "ReadIniFileUtf8 already isolates file bytes, BOM and encoding from namespaced parsing, with explicit I/O and decode status. Preserve the current parser's include namespace and user config ordering.",
+      "files": [
+        "src/DirectX11/IniHandler.cpp",
+        "src/DirectX11/tests/ini_audit_regression.cpp"
+      ],
+      "validation": {
+        "runtime": "Pending target-game validation.",
+        "release": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8.",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19, build/upstream/dx11-batch3-repeat-ctest.log."
+      }
     },
     {
       "sha": "40e165d6bd55cb08a19f37f87b0426b4d6d0f39c",
       "subject": "Merge pull request #76 from Satan1c/cpp20/replace-codecvt",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "adaptation": "The final merge does not add resolution content. UTF-8 parsing and bounded shader-header handling were reviewed at each parent commit.",
+      "files": [],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= 40e165d6; separate parent changes and explicit resolutions checked."
+      }
     },
     {
       "sha": "c2d22f9966a4c61931ef5182af276c853f003808",
       "subject": "Fix compiler warnings in DirectX11 sources",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/FrameAnalysis.cpp",
@@ -7231,63 +7315,130 @@
         "DirectX11/Override.cpp",
         "DirectX11/Override.h",
         "DirectX11/ResourceHash.cpp"
-      ]
+      ],
+      "adaptation": "Retain local checked numeric conversions, ResourceHash log formats and buffer readback bounds. Apply the invalid pool mode return and integer INI defaults. Review exposed signed multiplication overflow and UAV length underflow, which are fixed with checked byte width and a largest-total-before-offset calculation.",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/IniHandler.cpp",
+        "src/DirectX11/HackerDevice.cpp",
+        "src/DirectX11/tests/ini_audit_regression.cpp",
+        "src/DirectX11/tests/hacker_device_audit_regression.cpp"
+      ],
+      "validation": {
+        "runtime": "Pending target-game validation.",
+        "release": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8.",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19, build/upstream/dx11-batch3-repeat-ctest.log.",
+        "followup": "A context-state filter assertion failed once in the full suite. The full suite rerun and 10 repeats of dx11_shader_filter_context_swap passed; no root cause was confirmed."
+      }
     },
     {
       "sha": "5dfe6bfc12f8617624bedd745b03cd9ea1cf0b2d",
       "subject": "Merge upstream master",
-      "status": "pending",
+      "status": "skipped",
       "upstreamMergeResolutionFiles": [
         "DirectX11/HackerDXGI.cpp",
         "DirectX11/HackerSwapChain.cpp",
         "DirectX11/ResourceHash.cpp"
-      ]
+      ],
+      "adaptation": "The explicit resolutions are MSVC narrowing and upstream swap-chain file relocation. Preserve ProjectBunny's different HackerDXGI lifetime code, ResourceHash formatting, and diagnostic paths.",
+      "files": [
+        "src/DirectX11/HackerDXGI.cpp",
+        "src/DirectX11/ResourceHash.cpp"
+      ],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= 5dfe6bfc; separate parent changes and explicit resolutions checked."
+      }
     },
     {
       "sha": "5b15d75fe0e6e721bb4495091a905f4abe376377",
       "subject": "Merge pull request #77 from Satan1c/cpp20/compiler-warnings",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "adaptation": "No additional resolution patch. Runtime-relevant fixes and local equivalents are recorded on c2d22f99.",
+      "files": [],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= 5b15d75f; separate parent changes and explicit resolutions checked."
+      }
     },
     {
       "sha": "93dfeb38debde349fe4f9c4511a8093f4e7f9234",
       "subject": "Log tiny values with enough digits to tell them from 0",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "adaptation": "Use nine significant digits for tiny nonzero IniParams, local/global variable and pool variable assignments. Use the existing FrameAnalysis writer and locale, allocating no temporary formatted string. Keep fixed decimal formatting for ordinary values.",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/tests/dump_range_regression.cpp"
+      ],
+      "validation": {
+        "runtime": "Pending target-game validation.",
+        "release": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8.",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19, build/upstream/dx11-batch3-repeat-ctest.log.",
+        "output": "Production FrameAnalysisContext log round-trips three tiny assignments and a regular 2.25 assignment, through the real parameter, variable, and pool commands."
+      }
     },
     {
       "sha": "84122aba290d85333f929442ae50fd22af381568",
       "subject": "Merge upstream master",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "adaptation": "No new resolution of diagnostics changes. The final logging implementation is already listed under 93dfeb38.",
+      "files": [],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= 84122aba; separate parent changes and explicit resolutions checked."
+      }
     },
     {
       "sha": "634d0e524e1ef7d6d2dbfc504b90546dfcec89d3",
       "subject": "Merge pull request #78 from Satan1c/fix/log-tiny-values",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "adaptation": "No separate merge resolution. Precision behavior is tested through the real FrameAnalysis log under 93dfeb38.",
+      "files": [],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= 634d0e52; separate parent changes and explicit resolutions checked."
+      }
     },
     {
       "sha": "4bb47f5c8d95edfbad16fee1ff11f6c9d3f20cf9",
       "subject": "Stop a custom resource's stride reading as a constant buffer's",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "adaptation": "GetResourceStride already exits the custom resource branch before CONSTANT_BUFFER. Preserve declared and native stride lookup for custom resources and constant stride only for CB bindings.",
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "validation": {
+        "runtime": "Pending target-game validation.",
+        "release": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8.",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19, build/upstream/dx11-batch3-repeat-ctest.log."
+      }
     },
     {
       "sha": "8d1779462ef91716d93f2e850c7d19b18e17f419",
       "subject": "Merge upstream master",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "adaptation": "No independent resolution. The stride flow is handled under 4bb47f5c.",
+      "files": [],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= 8d177946; separate parent changes and explicit resolutions checked."
+      }
     },
     {
       "sha": "9a66a473eb646278bb62a017678ffb38403cc2d6",
       "subject": "Merge pull request #79 from Satan1c/fix/stride-cb-break",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "adaptation": "No independent resolution. The stride flow is handled under 4bb47f5c.",
+      "files": [],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= 9a66a473; separate parent changes and explicit resolutions checked."
+      }
     },
     {
       "sha": "74d2c1c815523cac191af74a94b7c7e10ed0cd4e",

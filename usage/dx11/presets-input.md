@@ -36,6 +36,8 @@ preset = PresetExample
 
 cycle 中多个数值列表按位置配对。Key 直接设值用简单值；复杂表达式放到 `run` 的命令列表。
 
+`condition` 可以使用 `cursor_showing`，例如用 `condition = $menu_open && cursor_showing` 限定菜单打开且光标显示时才响应鼠标绑定。
+
 ## 暂停 Mod 按键
 
 ```ini

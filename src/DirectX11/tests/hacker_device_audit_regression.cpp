@@ -480,11 +480,48 @@ void test_buffer_resize_initial_data()
         configuration.clear();
     }
 }
+
+void test_uav_resize_first_element()
+{
+    ResourceOverrideAuditScope configuration;
+    BatchDevice device;
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = 256;
+    desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    desc.StructureByteStride = 4;
+    auto& overrides = G->mTextureOverrideMap[crc32c_hw(0, &desc, sizeof(desc))];
+    overrides.emplace_back().override_num_elements = 48;
+    overrides.emplace_back().override_num_elements = 40;
+    ComPtr<ID3D11Buffer> buffer;
+    require_batch(SUCCEEDED(device.device->CreateBuffer(&desc, nullptr, &buffer)), "UAV resize: create tracked structured buffer");
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+    view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    view.Buffer.NumElements = 3;
+    view.Buffer.FirstElement = 12;
+    ComPtr<ID3D11UnorderedAccessView> result;
+    require_batch(SUCCEEDED(device.device->CreateUnorderedAccessView(buffer.Get(), &view, &result)),
+        "UAV resize: create view with nonzero first element");
+    D3D11_UNORDERED_ACCESS_VIEW_DESC actual{};
+    result->GetDesc(&actual);
+    require_batch(actual.Buffer.FirstElement == 12 && actual.Buffer.NumElements == 36,
+        "UAV resize: take the largest override before subtracting FirstElement");
+
+    view.Buffer.FirstElement = 54;
+    result.Reset();
+    require_batch(SUCCEEDED(device.device->CreateUnorderedAccessView(buffer.Get(), &view, &result)),
+        "UAV resize: an override before the first element must leave the valid native view alone");
+    result->GetDesc(&actual);
+    require_batch(actual.Buffer.FirstElement == 54 && actual.Buffer.NumElements == 3,
+        "UAV resize: element count cannot underflow");
+}
 }
 
 void test_dx11_resource_override_validation_regression()
 {
     test_buffer_resize_initial_data();
+    test_uav_resize_first_element();
     ResourceOverrideAuditScope configuration; BatchDevice device;
     D3D11_TEXTURE2D_DESC original{};
     original.Width=4; original.Height=3; original.ArraySize=original.MipLevels=1;

@@ -155,6 +155,22 @@ void test_dx11_fuzzy_dimensions_regression()
     FuzzyMatch invalid;
     parse_fuzzy_numeric_match_expression(L"bad_field", &invalid);
     check_ini_audit(ini_warned, "DX11 invalid field reports an INI warning");
+
+    IniSectionStateScope sections;
+    ParseIniExcerpt(L"[TextureOverrideValidResize]\noverride_vertex_count=1000\noverride_byte_stride=32\nuav_byte_stride=16\n"
+        L"[TextureOverrideOverflowResize]\noverride_vertex_count=67108865\noverride_byte_stride=64\n");
+    TextureOverride normal, overflow;
+    normal.ini_section = L"TextureOverrideValidResize";
+    overflow.ini_section = L"TextureOverrideOverflowResize";
+    const bool saved_resize = G->allow_buffer_resize;
+    G->allow_buffer_resize = true;
+    parse_texture_override_common(normal.ini_section.c_str(), &normal, false);
+    parse_texture_override_common(overflow.ini_section.c_str(), &overflow, false);
+    G->allow_buffer_resize = saved_resize;
+    check_ini_audit(normal.override_byte_width == 32000 && normal.override_num_elements == 2000,
+        "buffer resize: valid INI values determine byte width and UAV length");
+    check_ini_audit(overflow.override_byte_width == -1 && overflow.override_num_elements == -1,
+        "buffer resize: INI multiplication beyond the representable byte width leaves both overrides unset");
 }
 
 void test_dx11_masked_flags_regression()

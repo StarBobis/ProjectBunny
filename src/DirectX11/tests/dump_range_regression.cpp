@@ -422,6 +422,50 @@ void check_shader_buffer_descriptions(DumpFixture &fixture)
     require_batch(expected.empty(), "shader buffer dump: observed typed, raw and structured SRV/UAV descriptions");
     G->mShaderOverrideMap.erase(hash);
 }
+
+void check_assignment_logging(DumpFixture& fixture)
+{
+    auto& device = fixture.device;
+    Registry registry;
+    registry.variable(L"$tiny_assignment", 0.0f);
+    registry.pool(L"pooltinyassignment", device, PoolIndexType::RING, 1);
+    CommandList commands;
+    CommandListScope scope;
+    scope.emplace_front();
+    commands.scope = &scope;
+    const std::wstring ini_namespace;
+    std::wstring param = L"1e-10", variable = L"-2e-10";
+    const int reserved = G->iniParamsReserved;
+    const auto saved_params = G->iniParams;
+    require_batch(ParseCommandListIniParamOverride(L"CommandListAssignmentLog", L"x", &param, &commands, &ini_namespace) &&
+        ParseCommandListVariableAssignment(L"CommandListAssignmentLog", L"$tiny_assignment", &variable,
+            nullptr, &commands, &commands, &commands, &ini_namespace), "assignment log: parse parameter and variable");
+    append(commands, L"$pooltinyassignment[0]", L"3e-10");
+    append(commands, L"$pooltinyassignment[0]", L"2.25");
+
+    require_batch(SUCCEEDED(device.device->CreateIniParamResources()), "assignment log: create production IniParams resource");
+    execute(commands, device);
+    G->iniParams = saved_params;
+    G->iniParamsReserved = reserved;
+    G->analyse_frame = false;
+    device.wrapper->FrameAnalysisLog("Close assignment log\n");
+
+    std::ifstream log(fixture.output.path / L"log.txt");
+    const std::array<float, 4> expected{{1e-10f, -2e-10f, 3e-10f, 2.25f}};
+    size_t values = 0;
+    for (std::string line; std::getline(log, line);) {
+        const auto separator = line.find(" = ");
+        if (separator == line.npos || line.find('[') != line.npos)
+            continue;
+        const char* number = line.c_str() + separator + 3;
+        char* end = nullptr;
+        const float parsed = std::strtof(number, &end);
+        require_batch(end != number && !*end && values < expected.size() && parsed == expected[values],
+            "assignment log: printed float round-trips to the assigned value");
+        ++values;
+    }
+    require_batch(values == expected.size(), "assignment log: all four assignment values were printed");
+}
 } // namespace
 
 void test_dx11_dump_range_regression()
@@ -430,6 +474,7 @@ void test_dx11_dump_range_regression()
     { DumpFixture fixture; check_bound_buffer_descriptions(fixture); }
     { DumpFixture fixture; check_bound_texture_descriptions(fixture); }
     { DumpFixture fixture; check_shader_buffer_descriptions(fixture); }
+    { DumpFixture fixture; check_assignment_logging(fixture); }
     { DumpFixture fixture; output = fixture.output.path; exercise_dump(fixture); }
     require_batch(!std::filesystem::exists(output), "dump: all real output/log/dedup files cleaned under exclusive build fixture");
 }

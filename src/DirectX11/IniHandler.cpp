@@ -23,7 +23,6 @@
 #include <sstream>
 #include <memory>
 #include <pcre2.h>
-#include <codecvt>
 
 #include "log.h"
 #include "Logging.h"
@@ -3089,25 +3088,21 @@ static void parse_texture_override_common(const wchar_t *id, TextureOverride *ov
 	if (G->allow_buffer_resize) 
 	{
 		// Handle buffer resize aka vertex limit raise feature.
-		int override_vertex_count = GetIniInt(id, L"override_vertex_count", -1.0f, &found);
+		const int override_vertex_count = GetIniInt(id, L"override_vertex_count", -1, nullptr);
 		if (override_vertex_count > 0) {
 			// Ensure that stride is specified.
-			int override_byte_stride = GetIniInt(id, L"override_byte_stride", -1, NULL);
+			const int override_byte_stride = GetIniInt(id, L"override_byte_stride", -1, nullptr);
 			if (override_byte_stride <= 0) {
 				LogOverlayW(LOG_DIRE, L"Failed to detect stride for override_vertex_count=%d, please set override_byte_stride!\n - [%ls]\n", override_vertex_count, override->ini_section.c_str());
 				return;
 			}
-			// Override buffer size according to section params.
-			override->override_byte_width = override_byte_stride * override_vertex_count;
-
-			// Handle UAV resize
-			int uav_byte_stride = GetIniInt(id, L"uav_byte_stride", -1.0f, &found);
-			if (uav_byte_stride > 0) {
-				// Use StructureByteStride override (useful when actual buffer stride is different from the one declared by a game)
-				override->override_num_elements = override_vertex_count * override_byte_stride / uav_byte_stride;
+			const auto byte_width = static_cast<int64_t>(override_byte_stride) * override_vertex_count;
+			if (byte_width > INT_MAX) {
+				LogOverlayW(LOG_WARNING, L"Buffer resize exceeds the supported byte width in [%ls]\n", override->ini_section.c_str());
 			} else {
-				// Use VertexCount override
-				override->override_num_elements = override_vertex_count;
+				override->override_byte_width = static_cast<int>(byte_width);
+				const int uav_stride = GetIniInt(id, L"uav_byte_stride", -1, nullptr);
+				override->override_num_elements = uav_stride > 0 ? override->override_byte_width / uav_stride : override_vertex_count;
 			}
 		} else if (wcsstr(override->ini_section.c_str(), L"VertexLimitRaise") != 0) {
 			// Fall back to ~8MB buffer to mimic original GIMI behaviour if `VertexLimitRaise` keyword is found in the section header.
