@@ -6894,103 +6894,205 @@
     {
       "sha": "77488ce30f688cd38878497c2a38ed6f7f83fa23",
       "subject": "Log tiny values with enough digits to tell them from 0",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "adaptation": "Temporary diagnostics patch removed by 921c5509. The final standalone diagnostics implementation is tracked under 93dfeb38.",
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show 77488ce3; inspected relative to local production code."
+      }
     },
     {
       "sha": "376979175eca0a335b8a72f4e1c61ea936705160",
       "subject": "Wrap negative pool indices the same way for every pool size",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "adaptation": "Existing migoto::RingPoolSlot wraps signed fractional indices using truncated double arithmetic, also rejecting nonfinite indices and an empty pool. Preserve the shared implementation.",
+      "files": [
+        "src/common/IniRingPool.h",
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/tests/pool_missing_regression.cpp"
+      ],
+      "validation": {
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19. Real WARP tests parse pool ranges and cover wrap, different length, bidirectional alias overlap, copying and reusing allocations, and null handling.",
+        "runtime": "Pending target-game validation."
+      }
     },
     {
       "sha": "94c6bf36a1e6e36976e5be1370338e6de4c3afd7",
       "subject": "Copy between pool ranges element by element",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h",
         "docs/ini-language-extensions/pools/pool-operations.md",
         "docs/ini-language-extensions/resources/slot-indexing.md"
-      ]
+      ],
+      "adaptation": "Parse paired resource pool ranges as an element operation using existing ring resolution, resource references, and destination allocation caches. Resolve root aliases before deciding overlap order. Default to copy and propagate bind flags for ref.",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h",
+        "src/DirectX11/tests/round8_pool_regression.cpp",
+        "usage/dx11/pools.md"
+      ],
+      "validation": {
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19. Real WARP tests parse pool ranges and cover wrap, different length, bidirectional alias overlap, copying and reusing allocations, and null handling.",
+        "runtime": "Pending target-game validation."
+      }
     },
     {
       "sha": "921c55093823080c175e7127ad6d1fd85223aa07",
       "subject": "Keep pool range fixes independent of logging",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "adaptation": "Removes already reviewed 77488ce3 diagnostics from the range branch. Keep range work independent of the later standalone log patch.",
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "validation": {
+        "review": "git -C build/upstream/XXMI-Libs-Package show 921c5509; inspected relative to local production code."
+      }
     },
     {
       "sha": "3f8e35bd9f438db9006141a95defd2697404db04",
       "subject": "Merge upstream master",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "adaptation": "Parent history only. Pool-range changes are handled in their individual entries.",
+      "files": [],
+      "validation": {
+        "review": "PASS: git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= --name-only 3f8e35bd returned no paths."
+      }
     },
     {
       "sha": "dd4bf73d09b375f8a4b5c68c2fd5caf33407d455",
       "subject": "Avoid per-draw allocation in pool range copy",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "adaptation": "Pass the parent INI line to the copy pipeline as a borrowed const pointer. There is no string copy per element or draw.",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "validation": {
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19. Real WARP tests parse pool ranges and cover wrap, different length, bidirectional alias overlap, copying and reusing allocations, and null handling.",
+        "runtime": "Pending target-game validation."
+      }
     },
     {
       "sha": "1acb4f7bc44bbf923e843ad9e1cb90ca0cd5476c",
       "subject": "Fix log line pointer constness",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "adaptation": "Keep the borrowed pointer const and update recreation helpers to accept a read-only command line. No const cast or mutable borrowed property is needed.",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "validation": {
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19. Real WARP tests parse pool ranges and cover wrap, different length, bidirectional alias overlap, copying and reusing allocations, and null handling.",
+        "runtime": "Pending target-game validation."
+      }
     },
     {
       "sha": "586d7144fa736046350ba6a5b443f0acb9209261",
       "subject": "Reuse a per-thread op for pool range copies",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp"
-      ]
+      ],
+      "adaptation": "Lease one scratch ResourceCopyOperation from thread-local storage, return it after clearing the borrowed source, and retain the actual resource caches on pool elements. A nested call acquires its own scratch operation.",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "validation": {
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19. Real WARP tests parse pool ranges and cover wrap, different length, bidirectional alias overlap, copying and reusing allocations, and null handling.",
+        "runtime": "Pending target-game validation."
+      }
     },
     {
       "sha": "916eb2efb29ae23e037c5085a5b08561cf496765",
       "subject": "Docs: Pool ranges accept copy as well as ref",
-      "status": "pending",
+      "status": "validated",
       "upstreamFiles": [
         "docs/ini-language-extensions/pools/pool-operations.md",
         "docs/ini-language-extensions/pools/resources.md",
         "docs/ini-language-extensions/resources/slot-indexing.md"
-      ]
+      ],
+      "adaptation": "Document copy, ref, unless_null, equal-length and overlap behavior in the existing VitePress pool reference.",
+      "files": [
+        "usage/dx11/pools.md"
+      ],
+      "validation": {
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19. Real WARP tests parse pool ranges and cover wrap, different length, bidirectional alias overlap, copying and reusing allocations, and null handling.",
+        "docsBuild": "PASS: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-docs.ps1 -BasePath /ProjectBunny/, VitePress 2 build."
+      }
     },
     {
       "sha": "c7e08e2b3d280cc4b61927e0612cdea4a6647eaa",
       "subject": "Fail pool range copies on errors instead of copying forward",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "adaptation": "Validate both source and destination before copying, including empty, non-finite, fractional ranges, unequal lengths and overlap from both ends of a ring. Ignore self copies. Guarded null sources do not address destinations as assignments.",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h",
+        "src/DirectX11/tests/round8_pool_regression.cpp",
+        "usage/dx11/pools.md"
+      ],
+      "validation": {
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19. Real WARP tests parse pool ranges and cover wrap, different length, bidirectional alias overlap, copying and reusing allocations, and null handling.",
+        "runtime": "Pending target-game validation."
+      }
     },
     {
       "sha": "d76d8780ca217a244d679e79db18f8373e7c1c88",
       "subject": "Drop pool range size checks that ResolveRange already makes",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "adaptation": "Use the existing ResolveRange to reject invalid or oversized ranges before overlap calculation. Keep only the equal-length and same-root overlap checks in the copy operation.",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h",
+        "src/DirectX11/tests/round8_pool_regression.cpp",
+        "usage/dx11/pools.md"
+      ],
+      "validation": {
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19. Real WARP tests parse pool ranges and cover wrap, different length, bidirectional alias overlap, copying and reusing allocations, and null handling.",
+        "runtime": "Pending target-game validation."
+      }
     },
     {
       "sha": "5b32e58d73e272a2367bd47157d8c689d8a71cc8",
       "subject": "Merge pull request #72 from Satan1c/fixes/identity-log-and-pool-ranges",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "adaptation": "No additional merge resolution to port. The overlapping range implementation and rejection behavior were verified together.",
+      "files": [],
+      "validation": {
+        "review": "PASS: git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= --name-only 5b32e58d returned no paths."
+      }
     },
     {
       "sha": "77fbbb1a27d97400be934a0924e98f6875f37084",

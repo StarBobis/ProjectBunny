@@ -6873,7 +6873,7 @@ template <typename ResourceType,
 	      ResourceType **ppTexture)
 	>
 static ResourceType* GetResourceFromPool(
-		wstring *ini_line,
+		const wstring *ini_line,
 		ResourceType *src_resource,
 		ResourceType *dst_resource,
 		ResourcePool *resource_pool,
@@ -9897,6 +9897,30 @@ static bool ParseFilterReference(const wchar_t* section, const wchar_t* key, con
     return true;
 }
 
+static CommandListCommand* parse_pool_range_operation(const wchar_t* section, ResourceCopyTarget& dst,
+    ResourceCopyTarget& src, ResourceCopyOptions options)
+{
+    if (dst.evaluation_mode != ResourceCopyTargetEvaluationMode::POOL_RANGE ||
+        src.evaluation_mode != ResourceCopyTargetEvaluationMode::POOL_RANGE) {
+        LogOverlayW(LOG_WARNING, L"A pool range requires a pipeline slot range or another pool range in [%ls]\n", section);
+        return nullptr;
+    }
+    if (!(options & ResourceCopyOptions::COPY_TYPE_MASK))
+        options |= ResourceCopyOptions::COPY;
+    if (options & ResourceCopyOptions::REFERENCE) {
+        auto* source = GetFlagsEndpoint(src);
+        auto* destination = GetFlagsEndpoint(dst);
+        if (!source || !destination || !source->AddFlags(destination->bind_flags, destination->misc_flags, true))
+            return nullptr;
+        DeferBindFlagsPropagation(source, destination);
+    }
+    auto operation = std::make_unique<PoolRangeCopyOperation>();
+    operation->src = std::move(src);
+    operation->dst = std::move(dst);
+    operation->options = options;
+    return operation.release();
+}
+
 bool ParseCommandListResourceCopyTargetDirective(
 	const wchar_t *section, const wchar_t *key, wstring *val, CommandList *command_list, const wstring *ini_namespace
 )
@@ -9979,6 +10003,9 @@ bool ParseCommandListResourceCopyTargetDirective(
 		if (dst.evaluation_mode == ResourceCopyTargetEvaluationMode::SLOT_RANGE ||
             src.evaluation_mode == ResourceCopyTargetEvaluationMode::SLOT_RANGE) {
             operation = parse_slot_range_operation(section, dst, src, options, command_list, ini_namespace);
+        } else if (dst.evaluation_mode == ResourceCopyTargetEvaluationMode::POOL_RANGE ||
+            src.evaluation_mode == ResourceCopyTargetEvaluationMode::POOL_RANGE) {
+            operation = parse_pool_range_operation(section, dst, src, options);
         } else if (src.IsRange() || dst.IsRange()) {
             return false;
         } else if (src.type == ResourceCopyTargetType::POOL) {
@@ -12345,7 +12372,7 @@ static bool IsConversionToStructuredBufferRequired(ID3D11View *view, UINT stride
 }
 
 static ID3D11Buffer *RecreateCompatibleBuffer(
-		wstring *ini_line,
+		const wstring *ini_line,
 		ResourceCopyTarget *src, // May be NULL
 		ResourceCopyTarget *dst, // May be NULL
 		ID3D11Buffer *src_resource,
@@ -12686,7 +12713,7 @@ template <typename ResourceType,
 	      ResourceType **ppTexture)
 	>
 static ResourceType* RecreateCompatibleTexture(
-		wstring *ini_line,
+		const wstring *ini_line,
 		ResourceCopyTarget *dst, // May be NULL
 		ResourceType *src_resource,
 		ResourceType *dst_resource,
@@ -12738,7 +12765,7 @@ static ResourceType* RecreateCompatibleTexture(
 }
 
 static bool RecreateCompatibleResource(
-		wstring *ini_line,
+		const wstring *ini_line,
 		ResourceCopyTarget *src, // May be NULL
 		ResourceCopyTarget *dst, // May be NULL
 		ID3D11Resource *src_resource,
@@ -13660,6 +13687,81 @@ void ClearViewCommand::clear_unknown_view(ID3D11View *view, CommandListState *st
 		uav->Release();
 }
 
+bool PoolRangeCopyOperation::optimise(HackerDevice* device)
+{
+    bool changed = false;
+    for (const auto* target : {&src, &dst}) {
+        changed = target->range_start->optimise(device) || changed;
+        changed = target->range_end->optimise(device) || changed;
+    }
+    return changed;
+}
+
+void PoolRangeCopyOperation::run(CommandListState* state)
+{
+    COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
+    unsigned source_first, destination_first, source_count, destination_count;
+    if (!src.ResolveRange(state, &source_first, &source_count) ||
+        !dst.ResolveRange(state, &destination_first, &destination_count))
+        return;
+    if (source_count != destination_count) {
+        LogOverlayW(LOG_WARNING, L"Pool range sizes differ (%u vs %u)\n - %ls\n",
+            destination_count, source_count, ini_line.c_str());
+        return;
+    }
+
+    const auto* destination_pool = dst.custom_resource_pool->ResolvePool();
+    bool reverse = false;
+    if (destination_pool == src.custom_resource_pool->ResolvePool()) {
+        const size_t size = destination_pool->GetPoolSize();
+        const size_t distance = (static_cast<uint64_t>(destination_first) + size - source_first) % size;
+        if (!distance)
+            return;
+        reverse = distance < source_count;
+        if (reverse && size - distance < source_count) {
+            LogOverlayW(LOG_WARNING, L"Overlapping pool ranges wrap onto each other\n - %ls\n", ini_line.c_str());
+            return;
+        }
+    }
+
+    // Elements own the destination cache. Take the scratch copy out of
+    // thread-local storage while it runs so reentrant calls cannot mutate it.
+    static thread_local std::unique_ptr<ResourceCopyOperation> available;
+    auto copy = std::move(available);
+    if (!copy)
+        copy = std::make_unique<ResourceCopyOperation>();
+    copy->options = options;
+    copy->src.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
+    copy->src.forbid_view_cache = src.forbid_view_cache;
+    ResourceCopyTarget destination;
+    destination.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
+    const bool reference = (options & ResourceCopyOptions::REFERENCE) != 0;
+    for (unsigned i = 0; i < source_count; ++i) {
+        const unsigned index = reverse ? source_count - 1 - i : i;
+        auto* element = PoolRangeElement(src.custom_resource_pool, source_first, index, false);
+        copy->src.SetCustomResource(element);
+        destination.SetCustomResource(destination_pool->resource_template);
+        Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+        Microsoft::WRL::ComPtr<ID3D11View> view;
+        ID3D11View* acquired_view = nullptr;
+        UINT stride = 0, offset = 0, size = 0, source_original_stride = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        bool size_is_length = false;
+        ResourceOriginalMetadata original_metadata;
+        if (element)
+            resource.Attach(copy->src.GetResource(state, &acquired_view, &stride, &offset, &format, &size,
+                reference ? &destination : nullptr, &size_is_length, &source_original_stride, &original_metadata));
+        view.Attach(acquired_view);
+        if (!resource && (options & ResourceCopyOptions::UNLESS_NULL))
+            continue;
+        destination.SetCustomResource(PoolRangeElement(dst.custom_resource_pool, destination_first, index, true));
+        copy->CopyResourceToResource(state, resource.Get(), view.Get(), stride, offset, format, size,
+            &destination, nullptr, false, size_is_length, source_original_stride, original_metadata, &ini_line);
+    }
+    copy->src.SetCustomResource(nullptr);
+    available = std::move(copy);
+}
+
 static bool SelectCopyRegion(CommandListState* state, ResourceCopyTarget& source,
     const ResourceCopyTarget& destination, ResourceCopyOptions options,
     ID3D11Resource* resource, UINT& offset, UINT& size);
@@ -13823,7 +13925,10 @@ static ID3D11View* UsableRefView(ResourceCopyTarget* destination, CommandListSta
 }
 
 void ResourceCopyOperation::CopyResourceToResource(
-	CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, ResourceCopyTarget* destination, DeferredBinding* deferred, bool preserve_source_view, bool source_size_is_length, UINT source_original_stride, ResourceOriginalMetadata original_metadata
+	CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset,
+	DXGI_FORMAT format, UINT buf_src_size, ResourceCopyTarget* destination, DeferredBinding* deferred,
+	bool preserve_source_view, bool source_size_is_length, UINT source_original_stride,
+	ResourceOriginalMetadata original_metadata, const wstring* copy_line
 )
 {
 	const bool plain_shader_ref = (dst.type == ResourceCopyTargetType::SHADER_RESOURCE ||
@@ -13989,7 +14094,7 @@ void ResourceCopyOperation::CopyResourceToResource(
             dst_custom_resource->InvalidateAliasMetadata();
         ResourceCopyTarget copy_source = src;
         if (source_size_is_length) copy_source.evaluation_mode = ResourceCopyTargetEvaluationMode::RESOURCE_REGION;
-        if (!RecreateCompatibleResource(&ini_line, &copy_source, &dst, src_resource, pp_cached_resource,
+        if (!RecreateCompatibleResource(copy_line ? copy_line : &ini_line, &copy_source, &dst, src_resource, pp_cached_resource,
             p_resource_pool, src_view, pp_cached_view, state, options, stride, offset, format, &buf_src_size, &buf_dst_size)) {
             COMMAND_LIST_LOG(state, "  error creating/updating destination resource\n");
             return;

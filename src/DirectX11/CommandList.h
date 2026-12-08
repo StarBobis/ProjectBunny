@@ -1290,7 +1290,7 @@ public:
 	~ResourceCopyOperation();
 	void ClearCachedView();
 
-	void CopyResourceToResource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, ResourceCopyTarget* destination = nullptr, DeferredBinding* deferred = nullptr, bool preserve_source_view = false, bool source_size_is_length = false, UINT source_original_stride = 0, ResourceOriginalMetadata original_metadata = {});
+	void CopyResourceToResource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, ResourceCopyTarget* destination = nullptr, DeferredBinding* deferred = nullptr, bool preserve_source_view = false, bool source_size_is_length = false, UINT source_original_stride = 0, ResourceOriginalMetadata original_metadata = {}, const std::wstring* copy_line = nullptr);
 	void CopyResourceToPool(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, bool source_size_is_length = false, UINT source_original_stride = 0, ResourceOriginalMetadata original_metadata = {});
 
 	void run(CommandListState*) override;
@@ -1377,6 +1377,14 @@ private:
         ResourceCopyTarget target, unsigned pool_index, bool fast_ref);
     std::mutex cache_mutex;
     std::vector<SlotRangeCopyCacheEntry> available_cache;
+};
+
+class PoolRangeCopyOperation : public CommandListCommand {
+public:
+    ResourceCopyTarget src, dst;
+    ResourceCopyOptions options = ResourceCopyOptions::INVALID;
+    void run(CommandListState*) override;
+    bool optimise(HackerDevice*) override;
 };
 
 class PoolCopyOperation : public CommandListCommand {
