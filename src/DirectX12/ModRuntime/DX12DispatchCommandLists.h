@@ -6,6 +6,9 @@ struct DX12DispatchPrograms;
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,
 	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
-	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings);
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings,
+	const std::vector<std::wstring> &extraRoots = {});
 void DX12PublishDispatchProgramsLocked(std::shared_ptr<const DX12DispatchPrograms> programs);
 bool DX12DispatchRegexHasCommandsLocked(const std::wstring &section);
+bool DX12RunNamedDispatchCommandList(
+	ID3D12GraphicsCommandList *commandList, const std::wstring &commandListName, UINT64 reloadGeneration);

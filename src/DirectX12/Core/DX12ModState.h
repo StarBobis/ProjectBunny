@@ -71,7 +71,8 @@ void DX12ModRetirePresentResources();
 bool DX12ModMayNeedPreSkinIaViewExpansion(
 	const D3D12_VERTEX_BUFFER_VIEW *views, const bool *hasViews, UINT count);
 bool DX12ModShouldProbePreSkinningForCs(uint64_t computeShaderHash);
-bool DX12ModTryCapturePaletteOnly(ID3D12GraphicsCommandList *commandList, uint64_t computeShaderHash);
+bool DX12ModTryCapturePaletteOnly(
+	ID3D12GraphicsCommandList *commandList, uint64_t computeShaderHash, bool *skipOriginalDispatch = nullptr);
 bool DX12ModShouldTrackPreSkinBindingsForCs(uint64_t computeShaderHash);
 class DX12PreSkinDispatchOverride;
 void DX12ModStoreCachedPreSkinningUavMatch(

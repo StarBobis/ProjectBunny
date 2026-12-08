@@ -65,6 +65,13 @@ struct DX12ComputeBufferSnapshot
 // An empty snapshot represents a null source. nullopt marks a non-usable binding.
 std::optional<DX12ComputeBufferSnapshot> DX12CaptureGameIaBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, UINT64 generation, const Bunny::CommandListAction &action);
+bool DX12SetTemporaryRecordingBufferSnapshot(
+	ID3D12GraphicsCommandList *list, const std::wstring &name, const DX12ComputeBufferSnapshot &snapshot);
+void DX12ClearTemporaryRecordingBufferSnapshot(
+	ID3D12GraphicsCommandList *list, const std::wstring &name);
+bool DX12FindRecordingComputeBuffer(
+	ID3D12GraphicsCommandList *list, const std::wstring &name, UINT64 generation,
+	ID3D12Resource **resourceOut, UINT64 *byteWidthOut, UINT *strideOut, D3D12_RESOURCE_STATES *stateOut);
 
 struct DX12RecordingComputeBuffer
 {

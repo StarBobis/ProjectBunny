@@ -4,6 +4,8 @@
 #include "DX12UploadPageAllocator.h"
 #include "DX12NativePaletteUploads.h"
 #include "DX12FrameBufferSnapshots.h"
+#include "DX12CustomCompute.h"
+#include "DX12DispatchCommandLists.h"
 #include <bitset>
 #include <cstring>
 #include <new>
@@ -3584,8 +3586,8 @@ static UINT64 NativePaletteOnlySrvMaskLocked(uint64_t shaderHash)
 		if (index >= gPreSkinTextureOverrides.size())
 			return 0;
 		const auto *config = gPreSkinTextureOverrides[index].config.get();
-		if (!config || !config->nativePaletteDrawCapture || config->nativePaletteSrvSlot >= 64 ||
-			config->preSkinMatchCsSrvHashes.empty())
+		if (!config || (!config->nativePaletteDrawCapture && config->nativePreSkinCommandList.empty()) ||
+			config->nativePaletteSrvSlot >= 64 || config->preSkinMatchCsSrvHashes.empty())
 			return 0;
 		mask |= UINT64{1} << config->nativePaletteSrvSlot;
 		for (const auto &requirement : config->preSkinMatchCsSrvHashes) {
@@ -3619,8 +3621,153 @@ static void CaptureNativePaletteForProducer(ID3D12GraphicsCommandList *commandLi
 			config.hash, config.nativePaletteGpuPeerRole);
 }
 
-bool DX12ModTryCapturePaletteOnly(ID3D12GraphicsCommandList *commandList, uint64_t computeShaderHash)
+struct DX12NativePreSkinDispatchRequest
 {
+	std::wstring commandListName;
+	std::wstring paletteResourceName;
+	std::wstring outputResourceName;
+	DX12DescriptorSummary outputDescriptor;
+	DX12DescriptorSummary paletteDescriptor;
+	bool hasPalette = false;
+	bool handlingSkip = false;
+};
+
+static bool ExecuteNativePreSkinCommandList(
+	ID3D12GraphicsCommandList *commandList,
+	const DX12NativePreSkinDispatchRequest &request,
+	UINT64 generation)
+{
+	if (!commandList || request.commandListName.empty() || request.outputResourceName.empty())
+		return false;
+	ID3D12Resource *nativeU0 = ResolvePreSkinBindingResource(request.outputDescriptor);
+	const UINT64 originalByteWidth = DescriptorViewSize(request.outputDescriptor);
+	if (!nativeU0 || !originalByteWidth)
+		return false;
+
+	bool setTempPalette = false;
+	if (!request.paletteResourceName.empty() && request.hasPalette) {
+		ID3D12Resource *paletteResource = ResolvePreSkinBindingResource(request.paletteDescriptor);
+		const UINT64 paletteBytes = DescriptorViewSize(request.paletteDescriptor);
+		const UINT paletteStride = request.paletteDescriptor.structureByteStride;
+		if (!paletteResource || !paletteBytes || !paletteStride)
+			return false;
+		DX12ComputeBufferSnapshot snapshot{};
+		snapshot.resource = paletteResource;
+		snapshot.byteWidth = paletteBytes;
+		snapshot.stride = paletteStride;
+		snapshot.format = DXGI_FORMAT_UNKNOWN;
+		snapshot.resourceOffset = request.paletteDescriptor.resourceOffset +
+			static_cast<UINT64>(request.paletteDescriptor.firstElement) * paletteStride;
+		snapshot.immutableUpload = false;
+		snapshot.readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+		setTempPalette = DX12SetTemporaryRecordingBufferSnapshot(
+			commandList, request.paletteResourceName, snapshot);
+		if (!setTempPalette)
+			return false;
+	}
+
+	const bool ran = DX12RunNamedDispatchCommandList(commandList, request.commandListName, generation);
+	if (setTempPalette)
+		DX12ClearTemporaryRecordingBufferSnapshot(commandList, request.paletteResourceName);
+	if (!ran)
+		return false;
+
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	if (FAILED(commandList->GetDevice(IID_PPV_ARGS(&device))) || !device)
+		return false;
+	auto *unwrappedDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(device.Get()));
+	ID3D12Resource *sourceOutResource = nullptr;
+	UINT64 modByteWidth = 0;
+	UINT modStride = 0;
+	D3D12_RESOURCE_STATES sourceOutState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	std::optional<DX12LoadedResourceRead> skinnedOutGuard;
+	if (!DX12FindRecordingComputeBuffer(
+			commandList, request.outputResourceName, generation,
+			&sourceOutResource, &modByteWidth, &modStride, &sourceOutState)) {
+		skinnedOutGuard.emplace(EnsureLoadedResourceForPreSkin(unwrappedDevice, request.outputResourceName));
+		if (!*skinnedOutGuard || !(*skinnedOutGuard)->uavResource || !(*skinnedOutGuard)->uavByteWidth || !(*skinnedOutGuard)->uavStride)
+			return false;
+		sourceOutResource = (*skinnedOutGuard)->uavResource;
+		modByteWidth = (*skinnedOutGuard)->uavByteWidth;
+		modStride = (*skinnedOutGuard)->uavStride;
+		sourceOutState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	}
+
+	const UINT modVertexCount = static_cast<UINT>(modByteWidth / modStride);
+	if (!modVertexCount)
+		return false;
+
+	ID3D12Resource *resizedUav = nullptr;
+	ID3D12Resource *resizedVertex = nullptr;
+	ID3D12DescriptorHeap *resizedHeap = nullptr;
+	D3D12_CPU_DESCRIPTOR_HANDLE resizedCpu = {};
+	if (!AcquirePreSkinOutputResizeCacheEntry(
+			unwrappedDevice, commandList, nativeU0,
+			modByteWidth, modStride, modVertexCount, originalByteWidth,
+			&resizedUav, &resizedVertex, &resizedHeap, &resizedCpu,
+			nullptr, nullptr))
+		return false;
+
+	D3D12_RESOURCE_BARRIER beforeCopy[2] = {};
+	UINT beforeCount = 0;
+	if (sourceOutState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+		beforeCopy[beforeCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		beforeCopy[beforeCount].Transition.pResource = sourceOutResource;
+		beforeCopy[beforeCount].Transition.StateBefore = sourceOutState;
+		beforeCopy[beforeCount].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		beforeCopy[beforeCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		++beforeCount;
+	}
+	beforeCopy[beforeCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	beforeCopy[beforeCount].Transition.pResource = resizedVertex;
+	beforeCopy[beforeCount].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+	beforeCopy[beforeCount].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+	beforeCopy[beforeCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	++beforeCount;
+	commandList->ResourceBarrier(beforeCount, beforeCopy);
+
+	commandList->CopyBufferRegion(resizedVertex, 0, sourceOutResource, 0, modByteWidth);
+
+	D3D12_RESOURCE_BARRIER afterCopy[2] = {};
+	UINT afterCount = 0;
+	if (sourceOutState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+		afterCopy[afterCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		afterCopy[afterCount].Transition.pResource = sourceOutResource;
+		afterCopy[afterCount].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		afterCopy[afterCount].Transition.StateAfter = sourceOutState;
+		afterCopy[afterCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		++afterCount;
+	}
+	afterCopy[afterCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	afterCopy[afterCount].Transition.pResource = resizedVertex;
+	afterCopy[afterCount].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+	afterCopy[afterCount].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+	afterCopy[afterCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	++afterCount;
+	commandList->ResourceBarrier(afterCount, afterCopy);
+
+	auto *rawList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	auto *listState = DX12CommandListRuntime::GetStatePtrFast(rawList);
+	DX12RetainRecordedPipelineObject(rawList, listState, sourceOutResource);
+	DX12RetainRecordedPipelineObject(rawList, listState, resizedVertex);
+
+	DX12ModRegisterPreSkinOutputResize(
+		commandList, nativeU0, resizedVertex, originalByteWidth, modByteWidth, modStride);
+
+	if (resizedUav)
+		resizedUav->Release();
+	if (resizedVertex)
+		resizedVertex->Release();
+	if (resizedHeap)
+		resizedHeap->Release();
+	return true;
+}
+
+bool DX12ModTryCapturePaletteOnly(
+	ID3D12GraphicsCommandList *commandList, uint64_t computeShaderHash, bool *skipOriginalDispatch)
+{
+	if (skipOriginalDispatch)
+		*skipOriginalDispatch = false;
 	// Pure capture leaves the native table alone, so it can run without a
 	// mirror. The explicit application switch still controls publication.
 	if (!gNativePaletteEnabled.load(std::memory_order_acquire) ||
@@ -3641,6 +3788,8 @@ bool DX12ModTryCapturePaletteOnly(ID3D12GraphicsCommandList *commandList, uint64
 	if (!DX12BindingTracker::CollectNativePaletteBindings(commandList, plan.srvMask, uavs, srvs))
 		return false;
 
+	DX12NativePreSkinDispatchRequest customRequest{};
+	bool runCustomPreSkin = false;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	if (generation != DX12ModGetReloadGenerationFast()) {
 		ReleaseSRWLockShared(&gModLock);
@@ -3648,9 +3797,28 @@ bool DX12ModTryCapturePaletteOnly(ID3D12GraphicsCommandList *commandList, uint64
 	}
 	DX12CurrentComputeUavBinding output{};
 	DX12UavHashTextureOverrideMatch match{};
-	if (FindPreSkinProducerByMatchCsLocked(uavs, srvs, {}, {}, computeShaderHash, nullptr, &output, &match))
-		CaptureNativePaletteForProducer(commandList, *match.config, output.descriptor, srvs, generation);
+	if (FindPreSkinProducerByMatchCsLocked(uavs, srvs, {}, {}, computeShaderHash, nullptr, &output, &match)) {
+		if (!match.config->nativePreSkinCommandList.empty()) {
+			customRequest.commandListName = match.config->nativePreSkinCommandList;
+			customRequest.paletteResourceName = match.config->nativePreSkinPaletteResource;
+			customRequest.outputResourceName = match.config->nativePreSkinOutputResource;
+			customRequest.outputDescriptor = output.descriptor;
+			customRequest.handlingSkip = match.config->handlingSkip;
+			if (const auto *palette = FindNativePaletteSrv(srvs, *match.config)) {
+				customRequest.paletteDescriptor = palette->descriptor;
+				customRequest.hasPalette = true;
+			}
+			runCustomPreSkin = true;
+		} else {
+			CaptureNativePaletteForProducer(commandList, *match.config, output.descriptor, srvs, generation);
+		}
+	}
 	ReleaseSRWLockShared(&gModLock);
+	if (runCustomPreSkin) {
+		if (ExecuteNativePreSkinCommandList(commandList, customRequest, generation) &&
+			customRequest.handlingSkip && skipOriginalDispatch)
+			*skipOriginalDispatch = true;
+	}
 	DX12_PROF_COUNT("NativePaletteSparseProbe");
 	return true;
 }

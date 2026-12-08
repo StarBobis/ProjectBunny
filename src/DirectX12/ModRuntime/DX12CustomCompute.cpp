@@ -2262,6 +2262,54 @@ void DX12ForgetRecordingBufferSnapshot(ID3D12GraphicsCommandList *commandList,
 	}
 }
 
+bool DX12SetTemporaryRecordingBufferSnapshot(
+	ID3D12GraphicsCommandList *commandList, const std::wstring &name, const DX12ComputeBufferSnapshot &snapshot)
+{
+	if (!commandList || name.empty() || !snapshot.resource || !snapshot.byteWidth)
+		return false;
+	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	auto *recording = RecordingSnapshots(list, true);
+	if (!recording)
+		return false;
+	recording->buffers.insert_or_assign(SnapshotKey(name), snapshot);
+	return true;
+}
+
+void DX12ClearTemporaryRecordingBufferSnapshot(
+	ID3D12GraphicsCommandList *commandList, const std::wstring &name)
+{
+	if (!commandList || name.empty())
+		return;
+	DX12ForgetRecordingBufferSnapshot(commandList, name, false);
+}
+
+bool DX12FindRecordingComputeBuffer(
+	ID3D12GraphicsCommandList *commandList, const std::wstring &name, UINT64 generation,
+	ID3D12Resource **resourceOut, UINT64 *byteWidthOut, UINT *strideOut, D3D12_RESOURCE_STATES *stateOut)
+{
+	if (!commandList || name.empty())
+		return false;
+	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+	if (!state || !state->recordingComputeResources)
+		return false;
+	const UINT64 effectiveGen = generation ? generation : DX12ModGetReloadGenerationFast();
+	const auto &buffers = state->recordingComputeResources->buffers;
+	const auto found = buffers.find({effectiveGen, SnapshotKey(name)});
+	if (found == buffers.end() || !found->second || !found->second->view.resource ||
+		!found->second->view.byteWidth || !found->second->view.stride)
+		return false;
+	if (resourceOut)
+		*resourceOut = found->second->view.resource.Get();
+	if (byteWidthOut)
+		*byteWidthOut = found->second->view.byteWidth;
+	if (strideOut)
+		*strideOut = found->second->view.stride;
+	if (stateOut)
+		*stateOut = found->second->state;
+	return true;
+}
+
 bool DX12NamedBufferReferenceExists(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session)
 {

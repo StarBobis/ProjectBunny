@@ -178,7 +178,8 @@ const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::ws
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,
 	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
-	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings)
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings,
+	const std::vector<std::wstring> &extraRoots)
 {
 	std::vector<std::wstring> roots;
 	for (const auto &[hash, group] : overrides)
@@ -187,6 +188,9 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 		if (std::any_of(group.shaderModels.begin(), group.shaderModels.end(),
 			[](const auto &model) { return model.starts_with("cs_"); }))
 			roots.push_back(group.section);
+	for (const auto &extra : extraRoots)
+		if (!extra.empty())
+			roots.push_back(extra);
 	auto programs = std::make_shared<DX12DispatchPrograms>();
 	programs->frameLimits = std::move(frameLimits);
 	programs->lists = Bunny::CompilePhasedCommandLists<decltype(programs->lists)>(ini, std::move(roots), true,
@@ -463,4 +467,32 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 	phase(true);
 	if (pendingUavWrites)
 		OrderCallerUavs(list);
+}
+
+bool DX12RunNamedDispatchCommandList(
+	ID3D12GraphicsCommandList *commandList, const std::wstring &commandListName, UINT64 reloadGeneration)
+{
+	if (!commandList || commandListName.empty())
+		return false;
+	std::shared_ptr<const DX12DispatchPrograms> programs;
+	{
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		if (reloadGeneration && reloadGeneration != gReloadGeneration) {
+			ReleaseSRWLockShared(&gModLock);
+			return false;
+		}
+		programs = activePrograms;
+		ReleaseSRWLockShared(&gModLock);
+	}
+	if (!programs)
+		return false;
+	const std::wstring *root = FindRoot(*programs, commandListName);
+	if (!root)
+		return false;
+	DX12DispatchCommandPlan plan{std::move(programs), reloadGeneration ? reloadGeneration : DX12ModGetReloadGenerationFast()};
+	plan.direct = root;
+	const auto noopDispatch = [](ID3D12GraphicsCommandList *, UINT, UINT, UINT) {};
+	const auto noopIssue = [](const DX12BoundDispatch *) {};
+	DX12RunDispatchCommands(plan, commandList, 0, 1, 1, 1, noopDispatch, noopIssue);
+	return true;
 }
