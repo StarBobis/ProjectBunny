@@ -20,6 +20,7 @@ std::shared_mutex gDescriptorHistoryLock;
 std::vector<RootSignatureRecord> gRootSignatures;
 static UINT64 gRootSignatureRegistrationGeneration = 0;
 std::vector<std::shared_ptr<DescriptorHeapRecord>> gDescriptorHeaps;
+std::atomic<uint64_t> gDescriptorHeapRetireGeneration{1};
 std::vector<size_t> gFreeDescriptorHeapSlots;
 std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
 std::unordered_map<ID3D12DescriptorHeap*, size_t> gDescriptorHeapByPtr;
@@ -526,6 +527,7 @@ std::shared_ptr<DescriptorHeapRecord> InvalidateDescriptorHeapLocked(ID3D12Descr
 		stateLocks->UnlockAllExclusive();
 	// Older lock-free reads can still be using the sparse slot storage.
 	gFreeDescriptorHeapSlots.push_back(heapIndex);
+	gDescriptorHeapRetireGeneration.fetch_add(1, std::memory_order_release);
 	BumpDescriptorQuerySerial();
 	return std::move(gDescriptorHeaps[heapIndex]);
 }
@@ -933,6 +935,7 @@ void CleanupTrackedResources()
 	}
 	decltype(gDescriptorHeaps) retired;
 	retired.swap(gDescriptorHeaps);
+	gDescriptorHeapRetireGeneration.fetch_add(1, std::memory_order_release);
 	ClearCpuDescriptorLedgerLocked();
 	gRootSignatures.clear();
 	gFreeDescriptorHeapSlots.clear();

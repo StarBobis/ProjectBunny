@@ -33,6 +33,98 @@ public:
 		UINT slot = 0;
 	};
 
+	struct ResolvedHeapSlotRaw
+	{
+		DescriptorHeapRecord *heap = nullptr;
+		size_t heapIndex = 0;
+		UINT slot = 0;
+	};
+
+	struct FastHeapPodEntry
+	{
+		SIZE_T cpuStart = 0;
+		UINT64 rangeBytes = 0;
+		DescriptorHeapRecord *heap = nullptr;
+		size_t heapIndex = 0;
+		UINT increment = 0;
+		UINT strideShift = 0;
+		D3D12_DESCRIPTOR_HEAP_TYPE type = D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES;
+		bool powerOfTwoStride = false;
+	};
+
+	struct FastHeapPodTlsCache
+	{
+		static constexpr size_t BucketCount = 256;
+		static constexpr size_t BucketMask = BucketCount - 1;
+		uint64_t retireGeneration = 0;
+		// Two MRU slots catch large shader-visible heaps (e.g. 1,000,000-slot = 32 MB)
+		// without colliding across 8 KB direct-mapped buckets.
+		FastHeapPodEntry bigMru[2]{};
+		std::array<FastHeapPodEntry, BucketCount> buckets{};
+		std::vector<std::shared_ptr<DescriptorHeapRecord>> pinnedHeaps;
+
+		void SyncRetireGeneration()
+		{
+			const uint64_t current = gDescriptorHeapRetireGeneration.load(std::memory_order_acquire);
+			if (retireGeneration == current)
+				return;
+			retireGeneration = current;
+			bigMru[0] = {};
+			bigMru[1] = {};
+			buckets.fill({});
+			pinnedHeaps.clear();
+		}
+
+		static bool MatchEntry(const FastHeapPodEntry &e, SIZE_T cpuHandle,
+			D3D12_DESCRIPTOR_HEAP_TYPE requiredType, ResolvedHeapSlotRaw *out)
+		{
+			if (!e.heap || cpuHandle < e.cpuStart)
+				return false;
+			const SIZE_T offset = cpuHandle - e.cpuStart;
+			if (static_cast<UINT64>(offset) >= e.rangeBytes)
+				return false;
+			if (requiredType != D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES && e.type != requiredType)
+				return false;
+			out->heap = e.heap;
+			out->heapIndex = e.heapIndex;
+			out->slot = static_cast<UINT>(e.powerOfTwoStride ? (offset >> e.strideShift) : (offset / e.increment));
+			return true;
+		}
+
+		void Insert(SIZE_T cpuHandle, const ResolvedHeapSlot &owned)
+		{
+			if (!owned.heap)
+				return;
+			DescriptorHeapRecord *raw = owned.heap.get();
+			bool alreadyPinned = false;
+			for (const auto &p : pinnedHeaps) {
+				if (p.get() == raw) {
+					alreadyPinned = true;
+					break;
+				}
+			}
+			if (!alreadyPinned)
+				pinnedHeaps.push_back(owned.heap);
+			FastHeapPodEntry entry{};
+			entry.cpuStart = raw->cpuStart;
+			entry.rangeBytes = static_cast<UINT64>(raw->increment) * static_cast<UINT64>(raw->desc.NumDescriptors);
+			entry.heap = raw;
+			entry.heapIndex = owned.heapIndex;
+			entry.increment = raw->increment;
+			entry.powerOfTwoStride = std::has_single_bit(raw->increment);
+			entry.strideShift = std::countr_zero(raw->increment);
+			entry.type = raw->desc.Type;
+			if (raw->gpuStart != 0 || raw->desc.NumDescriptors > 256) {
+				if (bigMru[0].heap != raw) {
+					bigMru[1] = bigMru[0];
+					bigMru[0] = entry;
+				}
+			} else {
+				buckets[(cpuHandle >> 13) & BucketMask] = entry;
+			}
+		}
+	};
+
 	struct HeapResolveCacheEntry
 	{
 		std::weak_ptr<DescriptorHeapRecord> heap;
@@ -61,6 +153,34 @@ public:
 	// per completed API call - the guarantee the multi-range path already
 	// provides via CommitPublishedRange - so queue the touched heaps here and
 	// let the caller commit each of them once after the range walk.
+	struct HeapVersionCommitSetRaw
+	{
+		static constexpr size_t Capacity = 16;
+		std::array<DescriptorHeapRecord *, Capacity> heaps{};
+		size_t count = 0;
+
+		void Add(DescriptorHeapRecord *heap)
+		{
+			if (!heap)
+				return;
+			for (size_t index = 0; index < count; ++index)
+				if (heaps[index] == heap)
+					return;
+			if (count < Capacity) {
+				heaps[count++] = heap;
+				return;
+			}
+			DX12DescriptorHeapStateUtils::CommitPublishedRange(heap);
+		}
+
+		void CommitAll()
+		{
+			for (size_t index = 0; index < count; ++index)
+				DX12DescriptorHeapStateUtils::CommitPublishedRange(heaps[index]);
+			count = 0;
+		}
+	};
+
 	struct HeapVersionCommitSet
 	{
 		static constexpr size_t Capacity = 16;
@@ -403,6 +523,29 @@ public:
 		HeapCacheStore(cpuHandle, *out);
 		ReleaseSRWLockShared(&gDescriptorLock);
 		RememberSequentialResolve(cpuHandle, *out);
+		return true;
+	}
+
+	static bool ResolveHeapSlotFastRaw(
+		SIZE_T cpuHandle,
+		D3D12_DESCRIPTOR_HEAP_TYPE requiredType,
+		ResolvedHeapSlotRaw *out)
+	{
+		if (!cpuHandle || !out)
+			return false;
+		static thread_local FastHeapPodTlsCache podCache;
+		podCache.SyncRetireGeneration();
+		if (FastHeapPodTlsCache::MatchEntry(podCache.bigMru[0], cpuHandle, requiredType, out) ||
+			FastHeapPodTlsCache::MatchEntry(podCache.bigMru[1], cpuHandle, requiredType, out) ||
+			FastHeapPodTlsCache::MatchEntry(podCache.buckets[(cpuHandle >> 13) & FastHeapPodTlsCache::BucketMask], cpuHandle, requiredType, out))
+			return true;
+		ResolvedHeapSlot owned;
+		if (!ResolveHeapSlotFast(cpuHandle, requiredType, &owned) || !owned.heap)
+			return false;
+		podCache.Insert(cpuHandle, owned);
+		out->heap = owned.heap.get();
+		out->heapIndex = owned.heapIndex;
+		out->slot = owned.slot;
 		return true;
 	}
 
