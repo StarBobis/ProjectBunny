@@ -6669,114 +6669,227 @@
     {
       "sha": "530340931eb2d6eb5f679fadaffc56e6608f5824",
       "subject": "Copy to pool elements through a local target",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "upstreamFiles": [
         "DirectX11/CommandList.cpp",
         "DirectX11/CommandList.h"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/tests/pool_range_flags_regression.cpp"
+      ],
+      "adaptation": "The existing CopyResourceToPool builds a local destination target, resolves assignment once per element, skips missing destinations, and passes local copy metadata without mutating the parsed command. Retain this implementation.",
+      "validation": {
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19. The production parser and WARP fixtures exercise whole-pool copies, proxy/locked reset, and missing pool elements.",
+        "runtime": "Pending target-game validation."
+      }
     },
     {
       "sha": "39c9c2691997c14f78c969213f4f55a77038d9b8",
       "subject": "Fix: Restore Debug build compatibility",
-      "status": "pending",
+      "status": "validated",
       "upstreamFiles": [
         "DirectX11/DirectX11.vcxproj",
         "DirectX11/HackerContext.cpp"
-      ]
+      ],
+      "files": [
+        "src/DirectX11/HackerContext.cpp",
+        "src/DirectX11/CMakeLists.txt"
+      ],
+      "adaptation": "TrackAndDivertUnmap already uses scoped lookup and cleanup without jumps across initialized variables. Keep the local cache ownership and upload tracking. The upstream vcxproj post-build xcopy does not apply to the CMake target.",
+      "validation": {
+        "build": "PASS: cmake --build build/dx11-upstream-debug --target DirectX11 --parallel 8, Debug x64 with MSVC and Ninja. See build/upstream/dx11-debug-build.log."
+      }
     },
     {
       "sha": "6e4abb5ac8ace4016ff028b3331506410a5f74f0",
       "subject": "Build: Replace vendored DirectX headers with pinned submodules",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         ".gitmodules"
-      ]
+      ],
+      "adaptation": "The commit changes upstream vendored Direct3D headers into git submodules. ProjectBunny CMake uses the Windows SDK and its existing local DirectX dependencies. Keep the local dependency layout and DX12 compatibility.",
+      "files": [
+        "CMakeLists.txt",
+        "src/DirectX11/CMakeLists.txt"
+      ],
+      "validation": {
+        "review": "git show 6e4abb5a and local build/workflow comparison. No runtime patch applies."
+      }
     },
     {
       "sha": "c3d51f7ff850e6408f0df1201bfa3646198b32c5",
       "subject": "Build: Define pinned vcpkg dependency configuration",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "vcpkg-configuration.json",
         "vcpkg.json"
-      ]
+      ],
+      "adaptation": "The new manifest and registry pins configure upstream's vcpkg/MSBuild toolchain. ProjectBunny's CMake targets own DirectXTK and PCRE2 resolution.",
+      "files": [
+        "CMakeLists.txt",
+        "3rdparty/pcre2/CMakeLists.txt",
+        "3rdparty/DirectXTK/CMakeLists.txt"
+      ],
+      "validation": {
+        "review": "git show c3d51f7f and local build/workflow comparison. No runtime patch applies."
+      }
     },
     {
       "sha": "2a66cb6c895abb437b4394c21b1d2fd4d00229c1",
       "subject": "Build: Migrate DirectX11 libraries to vcpkg",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/DirectX11.vcxproj"
-      ]
+      ],
+      "adaptation": "The vcxproj switches dependency lookup to vcpkg static triplets. Preserve CMake target linkage and Nektra Deviare.",
+      "files": [
+        "src/DirectX11/CMakeLists.txt",
+        "cmake/FindNektra.cmake"
+      ],
+      "validation": {
+        "review": "git show 2a66cb6c and local build/workflow comparison. No runtime patch applies."
+      }
     },
     {
       "sha": "f299f8623cc81083c592350cf805754d616ecbe9",
       "subject": "Build: Remove vendored vcpkg libraries from ThirdPartyLibs",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         ".gitignore"
-      ]
+      ],
+      "adaptation": "The removed archives and installed vcpkg headers are upstream-specific package outputs. The corresponding ProjectBunny dependencies are inputs to its CMake targets and cannot be removed.",
+      "files": [
+        "src/DirectX11/CMakeLists.txt",
+        "3rdparty/DirectXTK/CMakeLists.txt",
+        "3rdparty/pcre2/CMakeLists.txt"
+      ],
+      "validation": {
+        "review": "git show f299f862 and local build/workflow comparison. No runtime patch applies."
+      }
     },
     {
       "sha": "3159c74687c373acbf27282c3114980722de4700",
       "subject": "Build: Automate dependency restoration for Visual Studio",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         "DirectX11/DirectX11.vcxproj",
         "docs/BUILDING.md",
         "tools/build.ps1",
         "tools/restore-deps.ps1"
-      ]
+      ],
+      "adaptation": "The restore and build scripts target the upstream Visual Studio solution. ProjectBunny's DX11-only script already configures and builds a Ninja target, so preserve that entry point.",
+      "files": [
+        "scripts/build_release_dx11_x64.ps1"
+      ],
+      "validation": {
+        "review": "git show 3159c746 and local build/workflow comparison. No runtime patch applies."
+      }
     },
     {
       "sha": "5e700ecd8a25ebd02792cc6a7e7d69eac2c617be",
       "subject": "Build: Integrate dependency restoration into GitHub Actions",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         ".github/workflows/build.yml",
         ".github/workflows/zip-release.yml"
-      ]
+      ],
+      "adaptation": "The workflows package the upstream MSBuild outputs and cache vcpkg restore state. ProjectBunny has no corresponding native release workflow.",
+      "files": [
+        ".github/workflows/pages.yml"
+      ],
+      "validation": {
+        "review": "git show 5e700ecd and local build/workflow comparison. No runtime patch applies."
+      }
     },
     {
       "sha": "483d1c4a1e71eab83e0c41a05280cba2b9a241be",
       "subject": "Docs: Describe vendored D3D11-on-12 headers",
-      "status": "pending",
-      "upstreamFiles": []
+      "status": "skipped",
+      "upstreamFiles": [],
+      "adaptation": "Documents the upstream D3D9/11-on-12 header bundle for its ReShade build. ProjectBunny has no matching vendored bundle to document.",
+      "files": [
+        "src/DirectX11/CMakeLists.txt"
+      ],
+      "validation": {
+        "review": "git show 483d1c4a and local build/workflow comparison. No runtime patch applies."
+      }
     },
     {
       "sha": "5731b85464a293ef76367874a94bbcd3aa7696f8",
       "subject": "Docs: Explain retained D3D11 token format SDK header",
-      "status": "pending",
-      "upstreamFiles": []
+      "status": "skipped",
+      "upstreamFiles": [],
+      "adaptation": "Documents the upstream header location and dependency rationale. ProjectBunny binds the shader token decoder to its own include paths and SDK header layout.",
+      "files": [
+        "CMakeLists.txt",
+        "src/DirectX11/CMakeLists.txt"
+      ],
+      "validation": {
+        "review": "git show 5731b854 and local build/workflow comparison. No runtime patch applies."
+      }
     },
     {
       "sha": "287adb39c28103abdf1ebfe2c5652967169ff319",
       "subject": "Build: Make CI workflow manually dispatchable",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         ".github/workflows/build.yml"
-      ]
+      ],
+      "adaptation": "The dispatch trigger controls upstream's native build workflow. ProjectBunny's pages-only workflow has its own dispatch trigger.",
+      "files": [
+        ".github/workflows/pages.yml"
+      ],
+      "validation": {
+        "review": "git show 287adb39 and local build/workflow comparison. No runtime patch applies."
+      }
     },
     {
       "sha": "0582b07aeb77db00e983ad4bc480ca09e566bb08",
       "subject": "Build: Harden workflows and isolate release publishing permissions",
-      "status": "pending",
+      "status": "skipped",
       "upstreamFiles": [
         ".github/workflows/build.yml",
         ".github/workflows/zip-release.yml"
-      ]
+      ],
+      "adaptation": "Upstream separates read-only MSBuild jobs from a write-enabled tag release job. ProjectBunny has no native release workflow or equivalent publish job, and its existing Pages permissions concern a separate deployment.",
+      "files": [
+        ".github/workflows/pages.yml"
+      ],
+      "validation": {
+        "review": "git show 0582b07a and local build/workflow comparison. No runtime patch applies."
+      }
     },
     {
       "sha": "78849a075731366c6e302353adff16bfcf23cf74",
       "subject": "Fix: Hook already-loaded system DLLs directly",
-      "status": "pending",
-      "upstreamFiles": []
+      "status": "implemented-awaiting-validation",
+      "upstreamFiles": [
+        "ThirdPartyLibs/ReShade/source/hook_manager.cpp"
+      ],
+      "files": [
+        "src/DirectX11/DLLMainHook.cpp",
+        "src/DirectX11/tests/proxy_smoke.cpp"
+      ],
+      "adaptation": "The existing Deviare attach path patches the exports of a previously loaded native d3d11.dll via HookD3D11. Keep Deviare and its normal proxy export path. Add an actual DLL smoke test that retains the native creation pointer before loading the proxy, calls it afterwards, and confirms both wrapper vtables.",
+      "validation": {
+        "release": "PASS: cmake --build build/dx11-zzmi-fix --target dx11_upstream_regression dx11_apmi_producer_regression --parallel 8.",
+        "regression": "PASS: ctest --test-dir build/dx11-zzmi-fix --output-on-failure --parallel 3, 19/19 including dx11_proxy_smoke with native-before-proxy WARP creation, the ordinary export path, and hook=all.",
+        "runtime": "Pending target-game validation of pre-resolved imports."
+      }
     },
     {
       "sha": "b4e729ddb28a3b48e3c7e503283bc1b1d9120ac3",
       "subject": "Merge upstream master",
-      "status": "pending",
-      "upstreamMergeResolutionFiles": []
+      "status": "skipped",
+      "upstreamMergeResolutionFiles": [],
+      "adaptation": "The two-parent merge introduces no resolution content according to git show --remerge-diff. Its first-parent diff contains already reviewed changes from the other parent, including the ReShade/MinHook migration excluded by the Deviare project rule.",
+      "files": [
+        "AGENTS.md"
+      ],
+      "validation": {
+        "review": "PASS: git -C build/upstream/XXMI-Libs-Package show --remerge-diff --format= --name-only b4e729dd returned no paths."
+      }
     },
     {
       "sha": "77488ce30f688cd38878497c2a38ed6f7f83fa23",

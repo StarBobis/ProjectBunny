@@ -507,12 +507,13 @@ int serve_mcp_loading_fixture(const wchar_t* library, bool instant_exit)
 
 int run_child(const wchar_t* library, bool native_control, bool denied_interfaces, bool native_routing)
 {
+    PFN_D3D11_CREATE_DEVICE native_create = nullptr;
     if (native_control) {
         wchar_t system_dir[MAX_PATH]{};
         check(GetSystemDirectoryW(system_dir, MAX_PATH) != 0, "locate system runtime");
         const std::wstring native_path = std::wstring(system_dir) + L"\\d3d11.dll";
         HMODULE native = LoadLibraryW(native_path.c_str());
-        const auto native_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(native, "D3D11CreateDevice"));
+        native_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(native, "D3D11CreateDevice"));
         check(native_create != nullptr, "resolve native creation control");
         ComPtr<ID3D11Device> native_both, native_only;
         ComPtr<ID3D11DeviceContext> native_context, native_late;
@@ -547,6 +548,17 @@ int run_child(const wchar_t* library, bool native_control, bool denied_interface
     check(!GetModuleHandleW(L"DWrite.dll") && !GetModuleHandleW(L"d2d1.dll"),
         "proxy loading does not initialize DirectWrite or Direct2D");
     const auto create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(proxy, "D3D11CreateDevice"));
+    if (native_create) {
+        ComPtr<ID3D11Device> hooked_device;
+        ComPtr<ID3D11DeviceContext> hooked_context;
+        check(SUCCEEDED(native_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+            D3D11_SDK_VERSION, &hooked_device, nullptr, &hooked_context)),
+            "retained system creation pointer works after loading the proxy");
+        check(hooked_device && hooked_context &&
+            belongs_to_proxy((*reinterpret_cast<void***>(hooked_device.Get()))[3], proxy) &&
+            belongs_to_proxy((*reinterpret_cast<void***>(hooked_context.Get()))[14], proxy),
+            "Deviare intercepts calls through the already-resolved system export");
+    }
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
