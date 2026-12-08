@@ -92,6 +92,71 @@ void test_buffer_srv_validation(BatchDevice& device, Registry& registry)
     set_slot(device, L'c', 0, nullptr);
 }
 
+void test_structured_uav_to_vertex_buffer(BatchDevice& device, Registry& registry)
+{
+    constexpr UINT stride = 40;
+    constexpr UINT vertex_count = 4;
+    constexpr UINT size = stride * vertex_count;
+    auto& posed = registry.resource(L"resourcepose_copy", device);
+    posed.override_type = CustomResourceType::BUFFER;
+    posed.override_stride = stride;
+    posed.override_array = vertex_count;
+    posed.substantiated = false;
+
+    CommandList prepare, draw;
+    append(prepare, L"cs-u0", L"copy " + posed.name);
+    append(draw, posed.name, L"copy cs-u0");
+    append(draw, L"cs-u0", L"null");
+    append(draw, L"vb0", L"ref " + posed.name);
+    append(draw, L"vb3", L"ref " + posed.name);
+    PropagateDeferredBindFlags();
+
+    D3D11_BUFFER_DESC staging_desc{size, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    ComPtr<ID3D11Buffer> staging;
+    require_batch(SUCCEEDED(device.native->CreateBuffer(&staging_desc, nullptr, &staging)),
+        "pose copy: create native staging buffer for byte comparison");
+
+    ComPtr<ID3D11Resource> first_copy;
+    for (int pattern : {0x35, 0x6a}) {
+        execute(prepare, device);
+        ComPtr<ID3D11UnorderedAccessView> uav;
+        device.context->CSGetUnorderedAccessViews(0, 1, &uav);
+        require_batch(uav != nullptr, "pose copy: vertex buffer copies to a structured UAV");
+        ComPtr<ID3D11Resource> output;
+        uav->GetResource(&output);
+        ComPtr<ID3D11Buffer> output_buffer;
+        require_batch(SUCCEEDED(output.As(&output_buffer)), "pose copy: UAV contains a native buffer");
+        D3D11_BUFFER_DESC desc{};
+        output_buffer->GetDesc(&desc);
+        require_batch(desc.MiscFlags == D3D11_RESOURCE_MISC_BUFFER_STRUCTURED && desc.StructureByteStride == stride,
+            "pose copy: UAV retains the structured element layout");
+        unsigned char expected[size];
+        std::memset(expected, pattern, sizeof(expected));
+        device.context->UpdateSubresource(output.Get(), 0, nullptr, expected, 0, 0);
+
+        execute(draw, device);
+        for (UINT slot : {0u, 3u}) {
+            ComPtr<ID3D11Buffer> vb;
+            UINT bound_stride = 0, offset = 0;
+            device.context->IAGetVertexBuffers(slot, 1, &vb, &bound_stride, &offset);
+            require_batch(vb && vb.Get() == posed.resource && bound_stride == stride && offset == 0,
+                "pose copy: bind copied vertices with their logical stride");
+            vb->GetDesc(&desc);
+            require_batch(desc.ByteWidth == size && desc.BindFlags == D3D11_BIND_VERTEX_BUFFER &&
+                !desc.MiscFlags && !desc.StructureByteStride, "pose copy: allocate an ordinary vertex buffer");
+        }
+        if (!first_copy) first_copy = posed.resource;
+        require_batch(posed.resource == first_copy.Get(), "pose copy: reuse the vertex allocation across frames");
+        device.context->CopyResource(staging.Get(), posed.resource);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        require_batch(SUCCEEDED(device.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)),
+            "pose copy: map native vertex data");
+        const bool copied = std::memcmp(mapped.pData, expected, sizeof(expected)) == 0;
+        device.context->Unmap(staging.Get(), 0);
+        require_batch(copied, "pose copy: vertices match the current compute output byte for byte");
+    }
+}
+
 void test_invalid_creation_retry(BatchDevice& device, Registry& registry)
 {
     auto native = texture(device, 0xff002244);
@@ -256,6 +321,7 @@ void test_dx11_round7_descriptor_regression()
         "round7 descriptors: normalized automatic mip description reuses the same allocation");
     test_palette_buffer_copy(device, registry);
     test_buffer_srv_validation(device, registry);
+    test_structured_uav_to_vertex_buffer(device, registry);
     test_invalid_creation_retry(device, registry);
     test_depth_snapshot_options(device, registry);
     test_depth_snapshot_reuse(device, registry);

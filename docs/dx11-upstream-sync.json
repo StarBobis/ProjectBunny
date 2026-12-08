@@ -3,7 +3,7 @@
   "branch": "master",
   "baseline": "44378b1b3694bc28c0488f78f2d346f38a4f50d0",
   "baselineEvidence": "43/45 DX11 C/C++ files byte-identical at 7ee05173 and 44378b1b; ResourceHash.h adds const find_ptr; ResourceHash.cpp fixes two log formats. 44378b1b only changes upstream release workflow.",
-  "observedTip": "6c38aaf403a4053bcb0a9fd2677e7b08ba5f86ee",
+  "observedTip": "b51b2d2e3cdc95e922378de6d22d0496722eb8b9",
   "commits": [
     {
       "sha": "4269c75ba3ac9d5775771a190121daa5a292d664",
@@ -6665,6 +6665,741 @@
         "src/DirectX11/tests/dllmain_hook_audit_regression.cpp",
         "模拟环境/src/dx11_sim_host.cpp"
       ]
+    },
+    {
+      "sha": "530340931eb2d6eb5f679fadaffc56e6608f5824",
+      "subject": "Copy to pool elements through a local target",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "39c9c2691997c14f78c969213f4f55a77038d9b8",
+      "subject": "Fix: Restore Debug build compatibility",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/HackerContext.cpp"
+      ]
+    },
+    {
+      "sha": "6e4abb5ac8ace4016ff028b3331506410a5f74f0",
+      "subject": "Build: Replace vendored DirectX headers with pinned submodules",
+      "status": "pending",
+      "upstreamFiles": [
+        ".gitmodules"
+      ]
+    },
+    {
+      "sha": "c3d51f7ff850e6408f0df1201bfa3646198b32c5",
+      "subject": "Build: Define pinned vcpkg dependency configuration",
+      "status": "pending",
+      "upstreamFiles": [
+        "vcpkg-configuration.json",
+        "vcpkg.json"
+      ]
+    },
+    {
+      "sha": "2a66cb6c895abb437b4394c21b1d2fd4d00229c1",
+      "subject": "Build: Migrate DirectX11 libraries to vcpkg",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/DirectX11.vcxproj"
+      ]
+    },
+    {
+      "sha": "f299f8623cc81083c592350cf805754d616ecbe9",
+      "subject": "Build: Remove vendored vcpkg libraries from ThirdPartyLibs",
+      "status": "pending",
+      "upstreamFiles": [
+        ".gitignore"
+      ]
+    },
+    {
+      "sha": "3159c74687c373acbf27282c3114980722de4700",
+      "subject": "Build: Automate dependency restoration for Visual Studio",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/DirectX11.vcxproj",
+        "docs/BUILDING.md",
+        "tools/build.ps1",
+        "tools/restore-deps.ps1"
+      ]
+    },
+    {
+      "sha": "5e700ecd8a25ebd02792cc6a7e7d69eac2c617be",
+      "subject": "Build: Integrate dependency restoration into GitHub Actions",
+      "status": "pending",
+      "upstreamFiles": [
+        ".github/workflows/build.yml",
+        ".github/workflows/zip-release.yml"
+      ]
+    },
+    {
+      "sha": "483d1c4a1e71eab83e0c41a05280cba2b9a241be",
+      "subject": "Docs: Describe vendored D3D11-on-12 headers",
+      "status": "pending",
+      "upstreamFiles": []
+    },
+    {
+      "sha": "5731b85464a293ef76367874a94bbcd3aa7696f8",
+      "subject": "Docs: Explain retained D3D11 token format SDK header",
+      "status": "pending",
+      "upstreamFiles": []
+    },
+    {
+      "sha": "287adb39c28103abdf1ebfe2c5652967169ff319",
+      "subject": "Build: Make CI workflow manually dispatchable",
+      "status": "pending",
+      "upstreamFiles": [
+        ".github/workflows/build.yml"
+      ]
+    },
+    {
+      "sha": "0582b07aeb77db00e983ad4bc480ca09e566bb08",
+      "subject": "Build: Harden workflows and isolate release publishing permissions",
+      "status": "pending",
+      "upstreamFiles": [
+        ".github/workflows/build.yml",
+        ".github/workflows/zip-release.yml"
+      ]
+    },
+    {
+      "sha": "78849a075731366c6e302353adff16bfcf23cf74",
+      "subject": "Fix: Hook already-loaded system DLLs directly",
+      "status": "pending",
+      "upstreamFiles": []
+    },
+    {
+      "sha": "b4e729ddb28a3b48e3c7e503283bc1b1d9120ac3",
+      "subject": "Merge upstream master",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "77488ce30f688cd38878497c2a38ed6f7f83fa23",
+      "subject": "Log tiny values with enough digits to tell them from 0",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "376979175eca0a335b8a72f4e1c61ea936705160",
+      "subject": "Wrap negative pool indices the same way for every pool size",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "94c6bf36a1e6e36976e5be1370338e6de4c3afd7",
+      "subject": "Copy between pool ranges element by element",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h",
+        "docs/ini-language-extensions/pools/pool-operations.md",
+        "docs/ini-language-extensions/resources/slot-indexing.md"
+      ]
+    },
+    {
+      "sha": "921c55093823080c175e7127ad6d1fd85223aa07",
+      "subject": "Keep pool range fixes independent of logging",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "3f8e35bd9f438db9006141a95defd2697404db04",
+      "subject": "Merge upstream master",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "dd4bf73d09b375f8a4b5c68c2fd5caf33407d455",
+      "subject": "Avoid per-draw allocation in pool range copy",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "1acb4f7bc44bbf923e843ad9e1cb90ca0cd5476c",
+      "subject": "Fix log line pointer constness",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "586d7144fa736046350ba6a5b443f0acb9209261",
+      "subject": "Reuse a per-thread op for pool range copies",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "916eb2efb29ae23e037c5085a5b08561cf496765",
+      "subject": "Docs: Pool ranges accept copy as well as ref",
+      "status": "pending",
+      "upstreamFiles": [
+        "docs/ini-language-extensions/pools/pool-operations.md",
+        "docs/ini-language-extensions/pools/resources.md",
+        "docs/ini-language-extensions/resources/slot-indexing.md"
+      ]
+    },
+    {
+      "sha": "c7e08e2b3d280cc4b61927e0612cdea4a6647eaa",
+      "subject": "Fail pool range copies on errors instead of copying forward",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "d76d8780ca217a244d679e79db18f8373e7c1c88",
+      "subject": "Drop pool range size checks that ResolveRange already makes",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "5b32e58d73e272a2367bd47157d8c689d8a71cc8",
+      "subject": "Merge pull request #72 from Satan1c/fixes/identity-log-and-pool-ranges",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "77fbbb1a27d97400be934a0924e98f6875f37084",
+      "subject": "Fix /permissive- conformance errors in DirectX11 sources",
+      "status": "pending",
+      "upstreamFiles": [
+        "D3D_Shaders/Assembler.cpp",
+        "D3D_Shaders/SignatureParser.cpp",
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h",
+        "DirectX11/DLLMainHook.cpp",
+        "DirectX11/DLLMainHook.h",
+        "DirectX11/FrameAnalysis.cpp",
+        "DirectX11/FrameAnalysis.h",
+        "DirectX11/HackerContext.cpp",
+        "DirectX11/HackerContext.h",
+        "DirectX11/HackerDXGI.h",
+        "DirectX11/HackerDevice.cpp",
+        "DirectX11/HackerDevice.h",
+        "DirectX11/HookedDXGI.cpp",
+        "DirectX11/Hunting.cpp",
+        "DirectX11/IniHandler.cpp",
+        "DirectX11/Overlay.cpp",
+        "DirectX11/Overlay.h",
+        "DirectX11/Override.cpp",
+        "DirectX11/Override.h",
+        "DirectX11/ResourceHash.h",
+        "DirectX11/ShaderRegex.cpp",
+        "DirectX11/globals.h",
+        "DirectX11/input.cpp",
+        "DirectX11/lock.cpp",
+        "DirectX11/lock.h",
+        "DirectX11/nvprofile.cpp",
+        "DirectX11/profiling.h",
+        "HLSLDecompiler/DecompileHLSL.cpp",
+        "iid.cpp",
+        "log.h",
+        "util.h",
+        "vkeys.h"
+      ]
+    },
+    {
+      "sha": "a3a93d5701b0ca236e29b75794488bdc22412c47",
+      "subject": "Merge upstream master",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": [
+        "DirectX11/DLLMainHook.cpp",
+        "DirectX11/DLLMainHook.h",
+        "DirectX11/HackerContext.cpp",
+        "DirectX11/HackerDXGI.h",
+        "DirectX11/HackerDevice.cpp",
+        "DirectX11/HackerDevice.h",
+        "DirectX11/HookedDXGI.cpp",
+        "DirectX11/IniHandler.cpp"
+      ]
+    },
+    {
+      "sha": "563f933feaf89cddf17df074bc2275ebc25e7d9a",
+      "subject": "Move existing profiling mode declaration",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/profiling.h"
+      ]
+    },
+    {
+      "sha": "eb98a8ad9842001d62126712e1f2338d3871c7a8",
+      "subject": "Include com_ptr before com_utils in hook glue",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/HackerContext.cpp",
+        "DirectX11/HackerDevice.cpp",
+        "DirectX11/HackerSwapChain.cpp"
+      ]
+    },
+    {
+      "sha": "26db945aca430564065e3438077456c984e062a9",
+      "subject": "Merge pull request #75 from Satan1c/cpp20/permissive-conformance",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "c576c0567364e99cb0d49692252f3b7e556a584b",
+      "subject": "Replace deprecated <codecvt> with MultiByteToWideChar",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/HackerDevice.cpp",
+        "DirectX11/Hunting.cpp",
+        "DirectX11/IniHandler.cpp",
+        "util.h"
+      ]
+    },
+    {
+      "sha": "20fee27491b08607dd263e37b11f321948ceb9c7",
+      "subject": "Merge upstream master",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": [
+        "DirectX11/HackerDevice.cpp"
+      ]
+    },
+    {
+      "sha": "7e3b651511a7bd5fa368d4f0166cff5586105048",
+      "subject": "Bound UTF-8 header line reads",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/HackerDevice.cpp",
+        "DirectX11/Hunting.cpp",
+        "util.h"
+      ]
+    },
+    {
+      "sha": "32c45c03d0c0879da692645825adccd783d6f8ac",
+      "subject": "Split namespaced ini file reader",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/IniHandler.cpp"
+      ]
+    },
+    {
+      "sha": "40e165d6bd55cb08a19f37f87b0426b4d6d0f39c",
+      "subject": "Merge pull request #76 from Satan1c/cpp20/replace-codecvt",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "c2d22f9966a4c61931ef5182af276c853f003808",
+      "subject": "Fix compiler warnings in DirectX11 sources",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/FrameAnalysis.cpp",
+        "DirectX11/HackerContext.cpp",
+        "DirectX11/HackerDXGI.cpp",
+        "DirectX11/HackerDevice.cpp",
+        "DirectX11/Hunting.cpp",
+        "DirectX11/IniHandler.cpp",
+        "DirectX11/Override.cpp",
+        "DirectX11/Override.h",
+        "DirectX11/ResourceHash.cpp"
+      ]
+    },
+    {
+      "sha": "5dfe6bfc12f8617624bedd745b03cd9ea1cf0b2d",
+      "subject": "Merge upstream master",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": [
+        "DirectX11/HackerDXGI.cpp",
+        "DirectX11/HackerSwapChain.cpp",
+        "DirectX11/ResourceHash.cpp"
+      ]
+    },
+    {
+      "sha": "5b15d75fe0e6e721bb4495091a905f4abe376377",
+      "subject": "Merge pull request #77 from Satan1c/cpp20/compiler-warnings",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "93dfeb38debde349fe4f9c4511a8093f4e7f9234",
+      "subject": "Log tiny values with enough digits to tell them from 0",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "84122aba290d85333f929442ae50fd22af381568",
+      "subject": "Merge upstream master",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "634d0e524e1ef7d6d2dbfc504b90546dfcec89d3",
+      "subject": "Merge pull request #78 from Satan1c/fix/log-tiny-values",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "4bb47f5c8d95edfbad16fee1ff11f6c9d3f20cf9",
+      "subject": "Stop a custom resource's stride reading as a constant buffer's",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "8d1779462ef91716d93f2e850c7d19b18e17f419",
+      "subject": "Merge upstream master",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "9a66a473eb646278bb62a017678ffb38403cc2d6",
+      "subject": "Merge pull request #79 from Satan1c/fix/stride-cb-break",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "74d2c1c815523cac191af74a94b7c7e10ed0cd4e",
+      "subject": "Merge upstream master",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "5144324b9491a1699061114bd584940e6194bfee",
+      "subject": "Merge pull request #80 from Satan1c/pools/copy-element-target",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "80acf0d65faa999af3ee97fb54011aad7fcf93dc",
+      "subject": "Dispatch the per-stage pipeline calls in one place",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "e29b2d8a5d59133e05be0631e4a90dea545c8f59",
+      "subject": "Merge upstream master",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "28e0fada0ae1b2eb0be09793cb502a2aab2fd087",
+      "subject": "Drop stale back buffer selector",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "c7e10e10bbbd65cceb918257a1e999bcdfc32203",
+      "subject": "Update swap chain target comments",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "003659ea13f6a8384d32f0273975a77715d77a29",
+      "subject": "Narrow swap chain alias comment",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "ada7c22595036a5a1ef543cddd3c8aef535581fc",
+      "subject": "Merge remote-tracking branch 'origin/copy/pipeline-calls' into copy/copy-info",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "375ef3486572b93edc28d206ded89cb983a940b6",
+      "subject": "Refactor the resource copy pipeline into named stages",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "a3446d8938916f43816c08cb8a95e306e67a9f72",
+      "subject": "Share the scaffolding behind the resource property accessors",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "c65a290785b2f91ac7fc41acbbad34847b1ae668",
+      "subject": "Take the binding SetResource applies as one value",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "0c015eb0c7f11e63439904734d6b05d01a39dace",
+      "subject": "Bind each resource target through a call of its own",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "53d098e740e6e5e0cc35ab6eafa93c141813bf20",
+      "subject": "Report what a resource target holds as one value",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "d666283bf14ab1f12d67554c3788c937c83b44bf",
+      "subject": "Restore swap chain target comments",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "691d2d5fa6b4bf80e68b75ed71715902043dba2e",
+      "subject": "Report unknown shader types and restore swap chain paths",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "fb75735906112e442da745100e3d72f7b74c5b64",
+      "subject": "Merge pipeline call fixes",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "9c908868baeedbd06a11a6f1e026c8d62b553ab4",
+      "subject": "Tighten copy info accessors and helper access",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "59fccc3fbbba945034be95736159ba51721cef6e",
+      "subject": "Merge pull request #81 from Satan1c/copy/pipeline-calls",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "8a7b8fda21d7927d355fba33569668f19c4b9359",
+      "subject": "Parse INI numbers with std::from_chars",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/IniHandler.cpp"
+      ]
+    },
+    {
+      "sha": "0869da0844dabdf5d8019cf142de856a67642511",
+      "subject": "Merge upstream master",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "0297310d0d1d7f18f88c25e2094870b31b6bd0aa",
+      "subject": "Parse remaining command list floats with from_chars",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/IniHandler.cpp",
+        "DirectX11/IniHandler.h"
+      ]
+    },
+    {
+      "sha": "235b585310b5cb003648b2dd650e398bad55fb59",
+      "subject": "Map float literal underflow to zero",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/IniHandler.cpp"
+      ]
+    },
+    {
+      "sha": "06c2d357ae378374450bf12ee4527642e3d6e767",
+      "subject": "Saturate out-of-range float literals explicitly",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/IniHandler.cpp"
+      ]
+    },
+    {
+      "sha": "9dbbe7f5d34e2650b2ffd52d37fc320c668bead7",
+      "subject": "Rewrap float literal comment",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/IniHandler.cpp"
+      ]
+    },
+    {
+      "sha": "8ebdc6dbea1f25e44733e35eb5edf4fe3cdc7375",
+      "subject": "Use wcstof for out-of-range float literals",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/IniHandler.cpp"
+      ]
+    },
+    {
+      "sha": "a4f67bc538d5b3ef95519a40dbb0a3ae38a40b76",
+      "subject": "Stop mapping float token underflow to infinity",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "7ce1cd4d72c6a800899238464a02c646d0a697ba",
+      "subject": "Correct numeric literal parse comment",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/IniHandler.cpp"
+      ]
+    },
+    {
+      "sha": "8e05afc593c0d9fe6b266bd80c2b734d1e7c066c",
+      "subject": "Map float overflow to infinity explicitly again",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/IniHandler.cpp",
+        "DirectX11/IniHandler.h"
+      ]
+    },
+    {
+      "sha": "be930fe002dee5a3b978223cbabe63403d910849",
+      "subject": "Merge pull request #82 from Satan1c/cpp20/from-chars-ini-values",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "f5c302622ede2d670a14b910f243718476812329",
+      "subject": "Keep imported hook sources on C++17",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/DirectX11.vcxproj"
+      ]
+    },
+    {
+      "sha": "b23ff601eb51b0cd485e78a3e6d7f9fbc3d46a23",
+      "subject": "Build with C++20",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/DirectX11.vcxproj"
+      ]
+    },
+    {
+      "sha": "54c68f140dd22b219deccf97216dbd9850b6f0c4",
+      "subject": "Merge pull request #86 from Satan1c/cpp20/std-switch",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "b2037cac94ec1bd37dfb70ff9cecca6a3c249e37",
+      "subject": "Chore: Remove unused nvprofile sources",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/nvprofile.cpp",
+        "DirectX11/nvprofile.h"
+      ]
+    },
+    {
+      "sha": "7ef914c739daf39f18fa1f747068e280ce004eba",
+      "subject": "Refactor: Disable D3D12 exports",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/ReShadeRuntime.cpp",
+        "DirectX11/exports.def"
+      ]
+    },
+    {
+      "sha": "3ae684d28225da39b68964ee421d309f1cabc4ac",
+      "subject": "Docs: Update README.md and BUILDING.md",
+      "status": "pending",
+      "upstreamFiles": [
+        "README.md",
+        "docs/BUILDING.md"
+      ]
+    },
+    {
+      "sha": "ed912dc5b786cf274376f0228dc734c285783553",
+      "subject": "Docs: Buffer resizing",
+      "status": "pending",
+      "upstreamFiles": [
+        "docs/ini-language-extensions/resources/README.md",
+        "docs/ini-language-extensions/resources/buffer-resizing.md"
+      ]
+    },
+    {
+      "sha": "6db4e6f67624d0885d21db8949ffbe1eca40c2ce",
+      "subject": "Merge remote-tracking branch 'upstream/master' into copy/copy-info",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
+    },
+    {
+      "sha": "703e106000bb0bad04017052d3a4f03465b8d6db",
+      "subject": "Clarify custom resource property lookup result",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ]
+    },
+    {
+      "sha": "57e6e723d78109fb881d79925ed19050bbc6e731",
+      "subject": "Clarify why clearing a binding keeps the cache",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "81c35a68666f5cdf87d486304d17af78c182ee09",
+      "subject": "Initialize copy cache pointers once per destination",
+      "status": "pending",
+      "upstreamFiles": [
+        "DirectX11/CommandList.cpp"
+      ]
+    },
+    {
+      "sha": "b51b2d2e3cdc95e922378de6d22d0496722eb8b9",
+      "subject": "Merge pull request #87 from Satan1c/copy/copy-info",
+      "status": "pending",
+      "upstreamMergeResolutionFiles": []
     }
   ],
   "round2AdversarialReview": {

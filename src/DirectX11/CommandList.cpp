@@ -12460,10 +12460,18 @@ static ID3D11Buffer *RecreateCompatibleBuffer(
 		*buf_dst_size = new_desc.ByteWidth;
 	}
 
-	if (dst && dst->type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		CustomResource* dst_custom_resource = dst->GetCustomResource(state, true);
+	CustomResource* dst_custom_resource = dst && dst->type == ResourceCopyTargetType::CUSTOM_RESOURCE ?
+		dst->GetCustomResource(state, true) : nullptr;
+	const UINT destination_bind_flags = dst_custom_resource && dst_custom_resource->override_bind_flags != CustomResourceBindFlags::INVALID ?
+		static_cast<UINT>(dst_custom_resource->override_bind_flags) : new_desc.BindFlags;
+	// Structured shader output can be copied into geometry buffers, but the
+	// destination cannot inherit the structured storage flag from that output.
+	// Apply explicit resource overrides afterwards so they still take precedence.
+	if ((destination_bind_flags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_STREAM_OUTPUT)) &&
+		!(misc_flags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED))
+		new_desc.MiscFlags &= ~D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+	if (dst_custom_resource)
 		dst_custom_resource->OverrideBufferDesc(&new_desc);
-	}
 	// GetDesc clears the physical stride of non-structured buffers. The INI
 	// stride still determines the byte width above and the published metadata.
 	if (!(new_desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED))
