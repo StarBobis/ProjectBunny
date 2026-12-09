@@ -44,7 +44,7 @@ struct ShaderMatchWork {
 	std::shared_ptr<const DX12ShaderRegexCache> cache;
 	std::vector<ShaderRule> rules;
 	ShaderMatches result;
-	bool insertedNamedTypes = false;
+	bool insertedModuleData = false;
 };
 
 void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &model, std::vector<ShaderMatchWork> &work)
@@ -83,14 +83,16 @@ bool InsertDxilDeclarations(std::string &listing, const std::vector<std::string>
 	}
 	// Aggregates must be sized before instructions like getelementptr use them.
 	// Function prototypes can stay at the end, visible there to subsequent regex groups.
-	std::string types, functions;
+	std::string types, constants, functions;
 	for (std::string_view declaration : declarations) {
 		const auto line = NextDxilCodeLine(declaration);
 		if (present.insert(line).second) {
-			auto &block = Bunny::ShaderRegexEdits::IsDxilNamedType(line) ? types : functions;
+			auto &block = Bunny::ShaderRegexEdits::IsDxilNamedType(line) ? types :
+				Bunny::ShaderRegexEdits::IsDxilLocalConstant(line) ? constants : functions;
 			block.append(line).push_back('\n');
 		}
 	}
+	types.append(constants);
 	if (!types.empty())
 		listing.insert(typeInsertion, types);
 	if (!functions.empty())
@@ -131,7 +133,7 @@ bool ApplyRule(const ShaderRule &rule, std::string_view original, std::optional<
 	}
 	if (shader.dxil) {
 		if (!edit->declarations.empty())
-			shader.insertedNamedTypes |= InsertDxilDeclarations(*edited, edit->declarations);
+			shader.insertedModuleData |= InsertDxilDeclarations(*edited, edit->declarations);
 		// Even duplicate-only declarations follow the DXIL no-change rollback:
 		// edit commands require the successfully assembled replacement to be bound.
 		patched = true;
@@ -165,16 +167,17 @@ std::string_view NextDxilCodeLine(std::string_view &text)
 	return {};
 }
 
-bool DxilCodeChanged(std::string_view original, std::string_view edited, bool insertedNamedTypes)
+bool DxilCodeChanged(std::string_view original, std::string_view edited, bool insertedModuleData)
 {
 	// DXC drops unreferenced types but still re-encodes the container. If the
-	// original code is intact apart from extra type definitions, keep the game PSO.
+	// original code only gains unused types or local constants, keep the game PSO.
 	auto before = NextDxilCodeLine(original);
 	while (!edited.empty()) {
 		const auto after = NextDxilCodeLine(edited);
 		if (after == before)
 			before = NextDxilCodeLine(original);
-		else if (!insertedNamedTypes || !Bunny::ShaderRegexEdits::IsDxilNamedType(after))
+		else if (!insertedModuleData || (!Bunny::ShaderRegexEdits::IsDxilNamedType(after) &&
+			!Bunny::ShaderRegexEdits::IsDxilLocalConstant(after)))
 			return true;
 	}
 	return !before.empty();
@@ -225,7 +228,7 @@ bool MatchInstructions(ShaderMatchWork &shader, std::vector<byte_t> &bytes)
 				gameGroups.push_back(rule.index);
 		}
 		std::sort(gameGroups.begin(), gameGroups.end());
-		if (cacheable && *edited != original && DxilCodeChanged(original, *edited, shader.insertedNamedTypes)) {
+		if (cacheable && *edited != original && DxilCodeChanged(original, *edited, shader.insertedModuleData)) {
 			std::string diagnostics;
 			const auto result = DX12AssembleDxilReplacement(bytes, *edited, diagnostics);
 			if (result) {

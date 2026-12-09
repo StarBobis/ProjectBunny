@@ -3080,33 +3080,50 @@ struct ShaderRegexEdits {
 	std::vector<std::string> declarations;
 
 	bool ChangesBytecode() const { return replacement.has_value() || !declarations.empty(); }
-	static bool IsDxilNamedType(std::string_view line)
+	static std::string_view DxilAssignmentValue(std::string_view line, char prefix)
 	{
-		if (line.size() < 2 || line.front() != '%' || (line[1] >= '0' && line[1] <= '9'))
-			return false;
+		if (line.size() < 2 || line.front() != prefix || (line[1] >= '0' && line[1] <= '9'))
+			return {};
 		size_t end = line.find_first_of(" \t=", 1);
 		if (line[1] == '"') {
 			// LLVM escapes a quote inside an identifier as \22.
 			end = line.find('"', 2);
 			if (end == line.npos)
-				return false;
+				return {};
 			++end;
 		}
 		if (end == 1 || end == line.npos)
-			return false;
+			return {};
 		const auto equal = line.find_first_not_of(" \t", end);
 		if (equal == line.npos || line[equal] != '=')
+			return {};
+		const auto value = line.find_first_not_of(" \t", equal + 1);
+		return value == line.npos ? std::string_view{} : line.substr(value);
+	}
+
+	static bool IsDxilLocalConstant(std::string_view line)
+	{
+		const auto value = DxilAssignmentValue(line, '@');
+		const auto separator = value.find_first_of(" \t");
+		if (value.substr(0, separator) != "internal")
 			return false;
-		const auto keyword = line.find_first_not_of(" \t", equal + 1);
-		if (keyword == line.npos || !line.substr(keyword).starts_with("type"))
+		const auto keyword = value.find_first_not_of(" \t", separator);
+		return keyword != value.npos && (value.substr(keyword).starts_with("constant ") ||
+			value.substr(keyword).starts_with("constant\t"));
+	}
+
+	static bool IsDxilNamedType(std::string_view line)
+	{
+		const auto value = DxilAssignmentValue(line, '%');
+		if (!value.starts_with("type"))
 			return false;
-		const auto body = line.substr(keyword + 4);
+		const auto body = value.substr(4);
 		return !body.empty() && (body.front() == ' ' || body.front() == '\t' || body.front() == '{' || body.front() == '<');
 	}
 
 	static bool IsDxilDeclaration(std::string_view line)
 	{
-		return line.starts_with("declare ") || line.starts_with("declare\t") || IsDxilNamedType(line);
+		return line.starts_with("declare ") || line.starts_with("declare\t") || IsDxilNamedType(line) || IsDxilLocalConstant(line);
 	}
 };
 

@@ -22,7 +22,7 @@ using Header = migoto::ShaderRegexCacheHeader;
 // carries the identity and game-side command groups of an eligible DXIL edit.
 constexpr uint32_t dxbcFormatVersion = 1;
 constexpr uint32_t dxilFormatVersion = 2;
-constexpr uint32_t dxilPatchFormatVersion = 3;
+constexpr uint32_t dxilPatchFormatVersion = 4;
 constexpr uint64_t maxCachedBytecode = 128ull << 20;
 
 uint32_t Append(uint32_t seed, const void *data, size_t bytes)

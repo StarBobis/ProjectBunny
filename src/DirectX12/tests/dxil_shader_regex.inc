@@ -224,6 +224,15 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	dispatch(constant, "invalid LLVM IR", 17, false);
 	dispatch("i32 undef, i8 1\\)", "i32 undef, i8 0)", 17, false); // valid LLVM, invalid DXIL UAV write mask
 	dispatch("i32 1, i32 1, i32 1}", "i32 2, i32 1, i32 1}", 17, false); // changed PSV thread group size
+	const std::string constantDecl = "@modAnswer = internal constant i32 53, align 4\n";
+	constexpr auto readConstant = R"(%modValue = load i32, i32* @modAnswer, align 4\n${1}%modValue${2})";
+	dispatch(store, readConstant, 53, true, sameGroup + constantDecl + constantDecl);
+	dispatch(store, readConstant, 17, false, sameGroup + constantDecl + "@modAnswer = internal constant i32 7\n");
+	dispatch("^define void @main", nullptr, 17, false, sameGroup + constantDecl);
+	dispatch(store, readConstant, 53, true, firstGroup + constantDecl);
+	dispatch(store, readConstant, 17, false, sameGroup + "@modAnswer = private constant i32 71\n");
+	dispatch(store, readConstant, 71, true, sameGroup + "@modAnswer = internal constant i32 71, align 4\n");
+	dispatch(store, readConstant, 17, false, sameGroup + constantDecl + "@main = internal constant i32 7\n");
 	dispatch(store, useMaximum, 17, false); // unresolved reference
 	dispatch(store, useMaximum, 53, true, sameGroup + maximum + maximum);
 	dispatch(store, typedMaximum, 17, false, sameGroup + maximum + inner); // missing outer definition
