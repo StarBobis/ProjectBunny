@@ -10718,34 +10718,66 @@ static bool SkipEmptyPostDrawLink(CommandList& list, CommandListState* state)
 	return enabled && empty;
 }
 
+struct ElseIfProfile {
+	CommandList* list;
+	ElseIfCommand* command;
+	command_list_profiling_state sample;
+};
+
 void IfCommand::run(CommandListState *state)
 {
-	const bool condition = scalar_guard && G->ModRuntimeOptimizationsEnabled() &&
-		G->expression_short_circuit.load(std::memory_order_relaxed) && !G->analyse_frame && !gLogDebug
-		? scalar_guard->Evaluate(state) : expression.evaluate(state) != 0.0f;
-	if (condition) {
-		COMMAND_LIST_LOG(state, "%S: true {\n", ini_line.c_str());
-		state->extra_indent++;
-		if (state->post)
-			_RunCommandList(true_commands_post.get(), state, false);
-		else
-			_RunCommandList(true_commands_pre.get(), state, false);
-		state->extra_indent--;
-		COMMAND_LIST_LOG(state, "} endif\n");
-	} else {
-		COMMAND_LIST_LOG(state, "%S: false\n", ini_line.c_str());
-		if (!has_nested_else_if) {
-			COMMAND_LIST_LOG(state, "[%S] else {\n", section.c_str());
-			state->extra_indent++;
-		}
-		if (state->post)
-			_RunCommandList(false_commands_post.get(), state, false);
-		else
-			_RunCommandList(false_commands_pre.get(), state, false);
-		if (!has_nested_else_if) {
-			state->extra_indent--;
+	std::vector<ElseIfProfile> profiles;
+	for (IfCommand* branch = this;;) {
+		const bool condition = branch->scalar_guard && G->ModRuntimeOptimizationsEnabled() &&
+			G->expression_short_circuit.load(std::memory_order_relaxed) && !G->analyse_frame && !gLogDebug
+			? branch->scalar_guard->Evaluate(state) : branch->expression.evaluate(state) != 0.0f;
+		if (!condition)
+			COMMAND_LIST_LOG(state, "%S: false\n", branch->ini_line.c_str());
+
+		CommandList* otherwise = (state->post ? branch->false_commands_post : branch->false_commands_pre).get();
+		if (condition || !branch->has_nested_else_if) {
+			CommandList* selected = otherwise;
+			if (condition) {
+				COMMAND_LIST_LOG(state, "%S: true {\n", branch->ini_line.c_str());
+				selected = (state->post ? branch->true_commands_post : branch->true_commands_pre).get();
+			} else {
+				COMMAND_LIST_LOG(state, "[%S] else {\n", branch->section.c_str());
+			}
+			++state->extra_indent;
+			_RunCommandList(selected, state, false);
+			--state->extra_indent;
 			COMMAND_LIST_LOG(state, "} endif\n");
+			break;
 		}
+
+		// The parser represents a sibling elif as a single command in an
+		// artificial else list. Walking siblings does not enter another body.
+		auto* next = otherwise->commands.size() == 1 && otherwise->ResolveCommandList() == otherwise
+			? dynamic_cast<ElseIfCommand*>(otherwise->commands.front().get()) : nullptr;
+		if (!next) {
+			_RunCommandList(otherwise, state, false);
+			break;
+		}
+		if (state->aborted)
+			break;
+
+		command_list_profiling_state sample;
+		profile_command_list_start(otherwise, state, &sample);
+		if (otherwise->early_draw_gate) {
+			RunListWithEarlyDrawGate(otherwise, state, &sample);
+			profile_command_list_end(otherwise, state, &sample);
+			break;
+		}
+		profile_command_list_cmd_start(next, &sample);
+		if (sample.list_started || sample.cmd_started)
+			profiles.push_back({otherwise, next, std::move(sample)});
+		branch = next;
+	}
+
+	// Finish the profiling scopes in the same order as nested list returns.
+	for (auto it = profiles.rbegin(); it != profiles.rend(); ++it) {
+		profile_command_list_cmd_end(it->command, state, &it->sample);
+		profile_command_list_end(it->list, state, &it->sample);
 	}
 }
 

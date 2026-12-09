@@ -3,7 +3,7 @@
   "branch": "master",
   "baseline": "44378b1b3694bc28c0488f78f2d346f38a4f50d0",
   "baselineEvidence": "43/45 DX11 C/C++ files byte-identical at 7ee05173 and 44378b1b; ResourceHash.h adds const find_ptr; ResourceHash.cpp fixes two log formats. 44378b1b only changes upstream release workflow.",
-  "observedTip": "b51b2d2e3cdc95e922378de6d22d0496722eb8b9",
+  "observedTip": "578ee04c9a4921e015fccf30e8c9b552956c8490",
   "commits": [
     {
       "sha": "4269c75ba3ac9d5775771a190121daa5a292d664",
@@ -8108,6 +8108,206 @@
       "adaptation": "No merge-only change. Both parents’ relevant work was reviewed at the originating commits.",
       "validation": {
         "review": "git show --remerge-diff b51b2d2e produced no file diff."
+      }
+    },
+    {
+      "sha": "7f633fff2c82734b663028ad3b48db8f859e337b",
+      "status": "skipped",
+      "subject": "Resolve a resource once for every property an expression reads of it",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "adaptation": "The expression-lifetime cache was superseded by the run-lifetime cache at db450f40. No independent change to INI syntax or branch execution.",
+      "validation": {
+        "review": "git show 7f633fff; compared with local CommandList resource resolution and dispatch. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "db450f402535a33be360ef7ad1ffe7ab28e1ab62",
+      "status": "skipped",
+      "subject": "Resolve each resource once per command list run, not per read",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "adaptation": "The run-wide resolved-resource cache targets the upstream ResourceCopyInfo pipeline. Local property reads use current bindings, deferred bindings, and pool resolution with different lifetime rules. This optional optimization has no correctness fix for the local dispatcher and was not imported as part of the long-elif repair.",
+      "validation": {
+        "review": "git show db450f40; compared with local CommandList resource resolution and dispatch. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "f06e6324b1137bc740201a7f034affe094ddf10d",
+      "status": "skipped",
+      "subject": "Drop the resolves a custom shader's output merger restore invalidates",
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "Invalidates the run-wide cache after custom shader output merger restore. Local property reads obtain the current binding on every read and do not keep the upstream cache.",
+      "validation": {
+        "review": "git show f06e6324; compared with local CommandList resource resolution and dispatch. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "57ad81af323a9f2c49d58b20580a76c2a3408cd8",
+      "status": "skipped",
+      "subject": "Merge copy info fixes",
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "The merge-only resolution retains the upstream resolved_custom argument and reconciles texture-array and mip guards. Local getters read live COM texture descriptors, reject array queries on 3D textures, and preserve independent real and fake back-buffer routing.",
+      "validation": {
+        "review": "git show --remerge-diff 57ad81af; compared with local CommandList resource resolution and dispatch. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "425970ce830b324aa67e20157b8327c0178bc09c",
+      "status": "skipped",
+      "subject": "Fix resolve cache invalidation and ownership",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "adaptation": "The ownership, failed-recreate, and output merger invalidation fixes apply to the upstream cache. Local runtime has no run-wide resolve cache and resolves a dynamic pool target once per property read, including an unassigned element.",
+      "validation": {
+        "review": "git show 425970ce; compared with local CommandList resource resolution and dispatch. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "edd38b021fc3ba84a75474a3c37909cf7e9e5370",
+      "status": "skipped",
+      "subject": "Merge branch 'copy/copy-info' into cache/resolve-once",
+      "files": [
+        "src/DirectX11/CommandList.h"
+      ],
+      "adaptation": "The merge-only resolution combines declarations for the upstream ResolveForProperty and TryResolvePropertyMetadata helpers. Local GetResolvedResourceProperty uses a resolved target and does not depend on these helpers.",
+      "validation": {
+        "review": "git show --remerge-diff edd38b02; compared with local CommandList resource resolution and dispatch. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "44c2472e09264146d77ce642c9fcfdfeb7a52e46",
+      "status": "skipped",
+      "subject": "Merge commit '57e6e723d78109fb881d79925ed19050bbc6e731' into HEAD",
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "No merge-only changes. The upstream cache branch integrates the comment-only change already recorded at 57e6e723.",
+      "validation": {
+        "review": "git show --remerge-diff 44c2472e; compared with local CommandList resource resolution and dispatch. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "4956ec8229cc57689d2b073a0bec5b97f1d28fbb",
+      "status": "skipped",
+      "subject": "Merge upstream master",
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "No merge-only changes. Commands from each parent were reviewed individually.",
+      "validation": {
+        "review": "git show --remerge-diff 4956ec82; compared with local CommandList resource resolution and dispatch. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "4c23eed06aa7a67f1c676aa2252579a2f26b2683",
+      "status": "skipped",
+      "subject": "Reuse resolved custom resource in property reads",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h"
+      ],
+      "adaptation": "Local GetResolvedResourceProperty resolves a dynamic custom-resource pool element on a temporary target, clears the dynamic index expression, and uses that same resolved element for descriptor, region and spatial reads. The upstream cache interface is unnecessary to prevent a second index evaluation on these local paths.",
+      "validation": {
+        "review": "git show 4c23eed0; compared with local CommandList resource resolution and dispatch. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "835be5891d327df03cbbde3bf9bed60ad77ecfdc",
+      "status": "skipped",
+      "subject": "Merge pull request #88 from Satan1c/cache/resolve-once",
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "No merge-only changes. The new run-wide property read optimization and its dependent fixes were reviewed at their originating commits.",
+      "validation": {
+        "review": "git show --remerge-diff 835be589; compared with local CommandList resource resolution and dispatch. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "f0657f68704a29412a4baece115ceb64c6e0963a",
+      "status": "skipped",
+      "subject": "Use wstring_view in the command list tokeniser",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h",
+        "src/common/IniExpressionNumbers.h"
+      ],
+      "adaptation": "Local tokenise already walks a std::wstring_view of the expression and dispatches directly to the view-based float reader. Preserve local token masks and the shared number reader.",
+      "validation": {
+        "review": "git show f0657f68; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "001746ba9686c191a20dcece4574ef10c8dbac76",
+      "status": "skipped",
+      "subject": "Merge pull request #92 from Satan1c/cpp20/tokeniser-wstring-view",
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "The tokenizer adaptation was reviewed at f0657f68. No merge-only changes.",
+      "validation": {
+        "review": "git show --remerge-diff 001746ba; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "44807c297bcdd374452db455db77199893e6c9fe",
+      "status": "pending",
+      "subject": "Parse plain float literals with from_chars",
+      "files": [
+        "src/DirectX11/CommandList.cpp",
+        "src/common/IniExpressionNumbers.h",
+        "src/DirectX11/tests/ini_expression_regression.cpp"
+      ],
+      "adaptation": "The decimal prefix fast path changes parsing used by local command-list expressions and command arguments. Check locale-dependent token consumption, adjacent operators, hexadecimal and binary numbers, and CRT handling of denormals and special forms before porting. Keep it separate from the tested long-elif release fix.",
+      "validation": {
+        "review": "git show 44807c29; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "682132513154bb8a6f81d8fbcbbfe6558395f2b3",
+      "status": "skipped",
+      "subject": "Merge pull request #93 from Satan1c/cpp20/from-chars-parsing",
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "The pending implementation is tracked at 44807c29. No merge-only changes.",
+      "validation": {
+        "review": "git show --remerge-diff 68213251; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "b0ed4b5954e22b78995fbfa24e3c9f4bf26633f8",
+      "status": "skipped",
+      "subject": "Split operand lexing out of the expression tokeniser",
+      "files": [
+        "src/DirectX11/CommandList.cpp"
+      ],
+      "adaptation": "An internal lexer extraction without an intended grammar change. The local view-based tokenizer already handles resource boundaries, condition scope, operator masks and shared number parsing.",
+      "validation": {
+        "review": "git show b0ed4b59; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "578ee04c9a4921e015fccf30e8c9b552956c8490",
+      "status": "skipped",
+      "subject": "Merge pull request #94 from Satan1c/cpp20/tokeniser-lexer-split",
+      "files": [
+        "docs/dx11-upstream-sync.json"
+      ],
+      "adaptation": "The lexer extraction was reviewed at b0ed4b59. No merge-only changes.",
+      "validation": {
+        "review": "git show --remerge-diff 578ee04c; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
       }
     }
   ],

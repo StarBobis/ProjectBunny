@@ -1,8 +1,11 @@
 #include "CommandList.h"
 #include "HackerContext.h"
+#include "Profiling.h"
 #include "globals.h"
 #include <cstdio>
 #include <cstdlib>
+
+extern std::vector<std::shared_ptr<CommandList>> dynamically_allocated_command_lists;
 
 static void callback_check(bool value, const char* message)
 {
@@ -15,6 +18,75 @@ public:
     explicit CallbackCounterCommand(unsigned& target) : count(target) {}
     void run(CommandListState*) override { ++count; }
 };
+
+class RecordBranchCommand : public CommandListCommand {
+    int& selected;
+    int branch;
+public:
+    RecordBranchCommand(int& selected, int branch) : selected(selected), branch(branch) {}
+    void run(CommandListState*) override { selected = branch; }
+};
+
+static void test_long_elif_chain(CommandListState& state)
+{
+    const std::wstring name = L"$callback_regression_branch";
+    auto [selector, inserted] = command_list_globals.emplace(name,
+        CommandListVariable(name, 0.0f, VariableFlags::GLOBAL));
+    callback_check(inserted, "unique conditional fixture variable");
+
+    CommandList pre, post;
+    post.post = true;
+    CommandListScope scope;
+    scope.emplace_front();
+    pre.scope = &scope;
+    const size_t original_lists = registered_command_lists.size();
+    const size_t original_allocated = dynamically_allocated_command_lists.size();
+    auto parse = [&](const std::wstring& line) {
+        callback_check(ParseCommandListFlowControl(L"ConditionalRegression", &line, &pre, &post, nullptr),
+            "parse long if/elif/else chain in both phases");
+    };
+    int pre_selected = -1, post_selected = -1;
+    auto record = [&](int branch) {
+        pre.commands.push_back(std::make_shared<RecordBranchCommand>(pre_selected, branch));
+        post.commands.push_back(std::make_shared<RecordBranchCommand>(post_selected, branch));
+    };
+    for (int branch = 0; branch <= 389; ++branch) {
+        const wchar_t* keyword = branch == 0 ? L"if " : (branch % 2 ? L"elif " : L"else if ");
+        parse(keyword + name + L" == " + std::to_wstring(branch));
+        if (branch == 389)
+            parse(L"if " + name + L" != -1");
+        record(branch);
+        if (branch == 389)
+            parse(L"endif");
+    }
+    parse(L"else");
+    record(390);
+    parse(L"endif");
+
+    const auto previous_mode = Profiling::mode.load();
+    for (const auto mode : {Profiling::Mode::NONE, Profiling::Mode::TOP_COMMANDS, Profiling::Mode::TOP_COMMAND_LISTS}) {
+        Profiling::mode = mode;
+        for (const int index : {0, 249, 250, 389, -1}) {
+            selector->second.fval = static_cast<float>(index);
+            pre_selected = post_selected = -1;
+            const int expected = index < 0 ? 390 : index;
+            state.post = false;
+            RunLinkedCommandList(&pre).run(&state);
+            callback_check(pre_selected == expected && post_selected == -1, "long elif chain reaches selected pre branch");
+            state.post = true;
+            RunLinkedCommandList(&post).run(&state);
+            callback_check(post_selected == expected && state.command_list_depth == 0 && state.extra_indent == 0,
+                "long elif chain reaches selected post branch and unwinds");
+        }
+    }
+    clear_command_list_profiling();
+    Profiling::mode = previous_mode;
+    registered_command_lists.resize(original_lists);
+    pre.clear();
+    post.clear();
+    dynamically_allocated_command_lists.resize(original_allocated);
+    command_list_globals.erase(selector);
+}
 
 static bool parse_callback(CommandList& commands, const wchar_t* dst, const wchar_t* source)
 {
@@ -31,6 +103,8 @@ void test_dx11_command_list_callback_regression()
     HackerContext context(nullptr, nullptr);
     CommandListState state;
     state.mHackerContext = &context;
+    test_long_elif_chain(state);
+    state.post = false;
     const wchar_t* an = L"commandlistcallbackregressiona";
     const wchar_t* bn = L"commandlistcallbackregressionb";
     const wchar_t* cn = L"commandlistcallbackregressionc";
