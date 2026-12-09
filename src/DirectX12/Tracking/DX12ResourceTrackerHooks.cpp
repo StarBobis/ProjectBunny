@@ -877,12 +877,17 @@ static void RecordCopiedDescriptorBlock(
 		DescriptorPart<Detail> part(scope.sample, CpuStage::CopyMirrorSetup);
 		const auto *sourceHeap = resolvedBoth && numDescriptors <= source.heap->desc.NumDescriptors - source.slot
 			? source.heap : nullptr;
-		readable->Write(destination.slot, numDescriptors,
-			[&](D3D12_CPU_DESCRIPTOR_HANDLE dest, UINT offset, UINT count, SIZE_T blockBase) {
-				scope.readableCopies.Add<Detail>(readable->Device(), dest,
-					{srcDescriptorRangeStart.ptr + SIZE_T(offset) * increment}, count, blockBase, increment,
-					sourceHeap, scope.sample);
-			});
+		if (scope.nativePaletteOnly && sourceHeap && !sourceHeap->gpuStart) {
+			readable->RecordProvenanceRange(
+				destination.slot, numDescriptors, srcDescriptorRangeStart.ptr, increment);
+		} else {
+			readable->Write(destination.slot, numDescriptors,
+				[&](D3D12_CPU_DESCRIPTOR_HANDLE dest, UINT offset, UINT count, SIZE_T blockBase) {
+					scope.readableCopies.Add<Detail>(readable->Device(), dest,
+						{srcDescriptorRangeStart.ptr + SIZE_T(offset) * increment}, count, blockBase, increment,
+						sourceHeap, scope.sample);
+				});
+		}
 	}
 	if (!scope.recordLogical)
 		return;
