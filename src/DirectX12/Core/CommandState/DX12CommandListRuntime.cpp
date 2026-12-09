@@ -9,6 +9,7 @@
 #include "ModRuntime/DX12CustomCompute.h"
 #include "Core/DX12RecordingVariants.h"
 #include <d3d12.h>
+#include <bit>
 #include <unordered_set>
 
 
@@ -477,17 +478,22 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->unknownIndirectRoots = 0;
 	state->inlineWriteGeneration = 0;
 	state->streamOutputMask = 0;
+	for (UINT64 m = state->graphicsRootTableValidMask; m; m &= m - 1)
+		state->graphicsRootTables[std::countr_zero(m)].valid = false;
+	for (UINT64 m = state->graphicsRootDescriptorValidMask; m; m &= m - 1)
+		state->graphicsRootDescriptors[std::countr_zero(m)].valid = false;
+	for (UINT64 m = state->graphicsRootConstantValidMask; m; m &= m - 1) {
+		auto &c = state->graphicsRootConstants[std::countr_zero(m)];
+		c.valid = false;
+		c.rootParameterIndex = 0;
+		c.maxSet = 0;
+	}
+	state->graphicsRootTableValidMask = 0;
+	state->graphicsRootDescriptorValidMask = 0;
+	state->graphicsRootConstantValidMask = 0;
 	for (UINT root = 0; root < MaxRootParameters; ++root) {
-		state->graphicsRootTables[root] = RootTableState();
-		state->computeRootTables[root] = RootTableState();
-		state->graphicsRootDescriptors[root] = RootDescriptorState();
-		state->computeRootDescriptors[root] = RootDescriptorState();
-		// Root-constant payload arrays (64 UINT values + validity flags per
-		// root) are only read while valid==true; clearing the markers avoids
-		// re-zeroing ~43KB per command-list Reset.
-		state->graphicsRootConstants[root].valid = false;
-		state->graphicsRootConstants[root].rootParameterIndex = 0;
-		state->graphicsRootConstants[root].maxSet = 0;
+		state->computeRootTables[root].valid = false;
+		state->computeRootDescriptors[root].valid = false;
 		state->computeRootConstants[root].valid = false;
 		state->computeRootConstants[root].rootParameterIndex = 0;
 		state->computeRootConstants[root].maxSet = 0;
@@ -1730,9 +1736,12 @@ static void DX12RuntimeClearRootTables(DX12SimulateContext *state)
 {
 	if (!state)
 		return;
-	for (UINT root = 0; root < MaxRootParameters; ++root) {
-		state->graphicsRootTables[root] = RootTableState();
-		state->computeRootTables[root] = RootTableState();
+	for (UINT64 m = state->graphicsRootTableValidMask; m; m &= m - 1)
+		state->graphicsRootTables[std::countr_zero(m)].valid = false;
+	state->graphicsRootTableValidMask = 0;
+	if (state->computeRootTableValidCount) {
+		for (UINT root = 0; root < MaxRootParameters; ++root)
+			state->computeRootTables[root].valid = false;
 	}
 	state->graphicsRootTableValidCount = 0;
 	state->computeRootTableValidCount = 0;
@@ -2080,17 +2089,19 @@ bool DX12CommandListRuntime::RememberGraphicsRootSignature(
 		return firstObservation;
 
 	state->graphicsRootSignature = rootSignature;
-	for (UINT root = 0; root < MaxRootParameters; ++root) {
-		state->graphicsRootTables[root] = RootTableState();
-		state->graphicsRootDescriptors[root] = RootDescriptorState();
-		// Same marker-only clear as the command-list Reset above: the constant
-		// payload arrays (332B per root) are only read while valid==true, and
-		// re-zeroing them cost ~21KB on every root-signature change (measured
-		// 118 changes/frame).
-		state->graphicsRootConstants[root].valid = false;
-		state->graphicsRootConstants[root].rootParameterIndex = 0;
-		state->graphicsRootConstants[root].maxSet = 0;
+	for (UINT64 m = state->graphicsRootTableValidMask; m; m &= m - 1)
+		state->graphicsRootTables[std::countr_zero(m)].valid = false;
+	for (UINT64 m = state->graphicsRootDescriptorValidMask; m; m &= m - 1)
+		state->graphicsRootDescriptors[std::countr_zero(m)].valid = false;
+	for (UINT64 m = state->graphicsRootConstantValidMask; m; m &= m - 1) {
+		auto &c = state->graphicsRootConstants[std::countr_zero(m)];
+		c.valid = false;
+		c.rootParameterIndex = 0;
+		c.maxSet = 0;
 	}
+	state->graphicsRootTableValidMask = 0;
+	state->graphicsRootDescriptorValidMask = 0;
+	state->graphicsRootConstantValidMask = 0;
 	state->graphicsRootTableValidCount = 0;
 	DX12RuntimeBumpGraphicsDescriptorQuerySerial(state);
 	DX12RuntimeBumpAllRootBindingRevisions(
@@ -2179,10 +2190,12 @@ bool DX12CommandListRuntime::RememberRootDescriptorTable(
 	if (table.valid && table.baseDescriptor.ptr == baseDescriptor.ptr)
 		return firstObservation;
 	if (!table.valid) {
-		if (graphics)
+		if (graphics) {
 			++state->graphicsRootTableValidCount;
-		else
+			state->graphicsRootTableValidMask |= UINT64{1} << rootParameterIndex;
+		} else {
 			++state->computeRootTableValidCount;
+		}
 	}
 	// No zero-fill of the whole RootTableState here: the three plain fields are
 	// all assigned on the next two lines, and DX12RuntimeResolveRootTable below
@@ -2275,6 +2288,10 @@ void DX12CommandListRuntime::RememberGraphicsRootDescriptor(
 	}
 
 	descriptor.valid = newValid;
+	if (newValid)
+		state->graphicsRootDescriptorValidMask |= UINT64{1} << rootParameterIndex;
+	else
+		state->graphicsRootDescriptorValidMask &= ~(UINT64{1} << rootParameterIndex);
 	descriptor.rootParameterIndex = rootParameterIndex;
 	descriptor.type = type;
 	descriptor.address = address;
@@ -2349,6 +2366,10 @@ void DX12CommandListRuntime::RememberComputeRootDescriptor(
 	}
 
 	descriptor.valid = newValid;
+	if (newValid)
+		state->computeRootDescriptorValidMask |= UINT64{1} << rootParameterIndex;
+	else
+		state->computeRootDescriptorValidMask &= ~(UINT64{1} << rootParameterIndex);
 	descriptor.rootParameterIndex = rootParameterIndex;
 	descriptor.type = type;
 	descriptor.address = address;
@@ -2405,6 +2426,8 @@ void DX12CommandListRuntime::RememberGraphicsRoot32BitConstants(
 		state->graphicsRootConstants[rootParameterIndex];
 	if (DX12BindingTracker::SetRootConstantsLocked(
 			&constants, rootParameterIndex, destOffset, count, values)) {
+		if (constants.valid)
+			state->graphicsRootConstantValidMask |= UINT64{1} << rootParameterIndex;
 		DX12RuntimeBumpBindingQuerySerial(state);
 	}
 }

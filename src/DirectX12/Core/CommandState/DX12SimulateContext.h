@@ -398,6 +398,12 @@ public:
 	std::array<UINT64, MaxRootParameters> computeRootBindingRevisions = {};
 	UINT graphicsRootTableValidCount = 0;
 	UINT computeRootTableValidCount = 0;
+	UINT64 graphicsRootTableValidMask = 0;
+	UINT64 computeRootTableValidMask = 0;
+	UINT64 graphicsRootDescriptorValidMask = 0;
+	UINT64 computeRootDescriptorValidMask = 0;
+	UINT64 graphicsRootConstantValidMask = 0;
+	UINT64 computeRootConstantValidMask = 0;
 	ID3D12RootSignature *graphicsRootSignature = nullptr;
 	ID3D12RootSignature *computeRootSignature = nullptr;
 	RootTableState graphicsRootTables[MaxRootParameters] = {};

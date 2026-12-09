@@ -213,6 +213,29 @@ struct DescriptorHeapRecord
 	std::vector<std::vector<UINT64>> slotHistoryEpochs;
 	UINT64 slotHistorySession = 0;
 	volatile LONG64 liveSlots = 0;
+	static constexpr UINT LiveBlockShift = 8;
+	static constexpr UINT LiveBlockSlots = 1u << LiveBlockShift;
+	std::unique_ptr<std::atomic<uint16_t>[]> liveBlockCounts;
+	UINT liveBlockCountSize = 0;
+
+	void EnsureLiveBlockCounts()
+	{
+		if (liveBlockCountSize || !desc.NumDescriptors)
+			return;
+		const UINT blocks = (desc.NumDescriptors + LiveBlockSlots - 1) >> LiveBlockShift;
+		liveBlockCounts = std::make_unique<std::atomic<uint16_t>[]>(blocks);
+		for (UINT i = 0; i < blocks; ++i)
+			liveBlockCounts[i].store(0, std::memory_order_relaxed);
+		liveBlockCountSize = blocks;
+	}
+
+	uint16_t ReadLiveBlockCount(UINT slot) const
+	{
+		const UINT block = slot >> LiveBlockShift;
+		if (!liveBlockCounts || block >= liveBlockCountSize)
+			return 0;
+		return liveBlockCounts[block].load(std::memory_order_relaxed);
+	}
 
 	bool IsMaterialized() const
 	{

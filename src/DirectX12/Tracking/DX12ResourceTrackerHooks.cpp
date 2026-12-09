@@ -146,6 +146,8 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(
 	record.increment = device->GetDescriptorHandleIncrementSize(desc->Type);
 	DX12DescriptorHeapShadowUtils::CacheIncrementForType(
 		desc->Type, record.increment);
+	if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && desc->NumDescriptors)
+		record.EnsureLiveBlockCounts();
 	if (record.gpuStart &&
 		desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && desc->NumDescriptors)
 		record.readable = std::make_unique<DX12CpuDescriptorPages>(
@@ -238,9 +240,12 @@ static void ForgetOverwrittenNativePaletteSlotRaw(
 {
 	if (!slot.heap)
 		return;
+	if (slot.heap->liveBlockCounts && slot.heap->ReadLiveBlockCount(slot.slot) == 0)
+		return;
+	if (DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0)
+		return;
 	if (!slot.heap->IsMaterialized()) {
-		if (!slot.heap->chunkedSlots.ChunkExists(slot.slot) ||
-			DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0)
+		if (!slot.heap->chunkedSlots.ChunkExists(slot.slot))
 			return;
 		if (slot.heap->stateLocks && slot.heap->stateLocks->IsActive()) {
 			DescriptorHeapRecord::StateLocks::SlotIdentity identity;
@@ -248,8 +253,6 @@ static void ForgetOverwrittenNativePaletteSlotRaw(
 				identity.valueId == 0)
 				return;
 		}
-	} else if (DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0) {
-		return;
 	}
 	DX12DescriptorHeapShadowUtils::EraseDescriptor(dest.ptr);
 }
@@ -320,20 +323,7 @@ void DX12ResourceTrackerHookRuntime::ForgetOverwrittenNativePaletteSlot(D3D12_CP
 	if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
 			dest.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &slot) || !slot.heap)
 		return;
-	if (!slot.heap->IsMaterialized()) {
-		if (!slot.heap->chunkedSlots.ChunkExists(slot.slot) ||
-			DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0)
-			return;
-		if (slot.heap->stateLocks && slot.heap->stateLocks->IsActive()) {
-			DescriptorHeapRecord::StateLocks::SlotIdentity identity;
-			if (slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &identity) &&
-				identity.valueId == 0)
-				return;
-		}
-	} else if (DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0) {
-		return;
-	}
-	DX12DescriptorHeapShadowUtils::EraseDescriptor(dest.ptr);
+	ForgetOverwrittenNativePaletteSlotRaw(dest, slot);
 }
 
 static void RecordNativePaletteSlot(DescriptorRecord &&record)
@@ -819,8 +809,24 @@ static bool TryCopyCurrentDescriptorSlot(
 
 static bool PaletteRangeHasRecords(const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &slot, UINT count)
 {
-	if (!slot.heap)
+	if (!slot.heap || !count)
 		return false;
+	if (DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0)
+		return false;
+	if (slot.heap->liveBlockCounts) {
+		const UINT firstBlock = slot.slot >> DescriptorHeapRecord::LiveBlockShift;
+		const UINT lastBlock = (slot.slot + count - 1) >> DescriptorHeapRecord::LiveBlockShift;
+		bool any = false;
+		const UINT limit = (std::min)(lastBlock + 1, slot.heap->liveBlockCountSize);
+		for (UINT b = firstBlock; b < limit; ++b) {
+			if (slot.heap->liveBlockCounts[b].load(std::memory_order_relaxed) != 0) {
+				any = true;
+				break;
+			}
+		}
+		if (!any)
+			return false;
+	}
 	constexpr UINT chunkSlots = DX12ChunkedDescriptorStore<DescriptorRecord>::ChunkSlots;
 	if (!slot.heap->IsMaterialized() && count <= chunkSlots - slot.slot % chunkSlots) {
 		if (!slot.heap->chunkedSlots.ChunkExists(slot.slot))
@@ -833,7 +839,7 @@ static bool PaletteRangeHasRecords(const DX12DescriptorHeapShadowUtils::Resolved
 		if (slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &identity))
 			return identity.valueId != 0;
 	}
-	return DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) != 0;
+	return true;
 }
 
 // Records one already-expanded block of a descriptor copy: `numDescriptors`
