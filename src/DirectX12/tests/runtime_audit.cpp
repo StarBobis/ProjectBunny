@@ -10706,11 +10706,12 @@ void TestNativePaletteViewCoverage(ID3D12Device *device)
 	Require(palette.Parse(L"[DX12Gates]\ndescriptor_native_palette_views=1\n") &&
 		ordinary.Parse(L"[DX12Gates]\ndescriptor_mirror=0\n"), "parse descriptor modes");
 	Configure(palette, false);
-	Require(!CompleteLogicalViews() && !Enabled(Gate::DescriptorLogical) && !Enabled(Gate::DescriptorMirror) &&
+	Require(!CompleteLogicalViews() && !Enabled(Gate::DescriptorLogical) &&
+		Enabled(Gate::DescriptorMirror) && Enabled(Gate::ModDrawSrvLegacy) &&
 		Enabled(Gate::NativePaletteViews) && Enabled(Gate::ModPreskinProbe),
-		"palette input tracking keeps the producer hook independent of global descriptors");
+		"palette input tracking keeps the producer hook and draw SRV mirror independent of global logical descriptors");
 	Configure(ordinary, false, true);
-	Require(Enabled(Gate::NativePaletteViews) && !CompleteLogicalViews(),
+	Require(!Enabled(Gate::DescriptorMirror) && Enabled(Gate::NativePaletteViews) && !CompleteLogicalViews(),
 		"F10 does not change the view creation policy for existing heaps");
 
 	ComPtr<ID3D12Device> wrapped = device;

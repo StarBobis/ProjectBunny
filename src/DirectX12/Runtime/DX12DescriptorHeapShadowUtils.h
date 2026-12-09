@@ -38,18 +38,20 @@ public:
 		DescriptorHeapRecord *heap = nullptr;
 		size_t heapIndex = 0;
 		UINT slot = 0;
+		std::shared_ptr<DescriptorHeapRecord> owned = nullptr;
 	};
 
 	struct FastHeapPodEntry
 	{
 		SIZE_T cpuStart = 0;
 		UINT64 rangeBytes = 0;
-		DescriptorHeapRecord *heap = nullptr;
+		std::weak_ptr<DescriptorHeapRecord> weakHeap;
 		size_t heapIndex = 0;
 		UINT increment = 0;
 		UINT strideShift = 0;
 		D3D12_DESCRIPTOR_HEAP_TYPE type = D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES;
 		bool powerOfTwoStride = false;
+		bool valid = false;
 	};
 
 	struct FastHeapPodTlsCache
@@ -61,7 +63,6 @@ public:
 		// without colliding across 8 KB direct-mapped buckets.
 		FastHeapPodEntry bigMru[2]{};
 		std::array<FastHeapPodEntry, BucketCount> buckets{};
-		std::vector<std::shared_ptr<DescriptorHeapRecord>> pinnedHeaps;
 
 		void SyncRetireGeneration()
 		{
@@ -72,20 +73,29 @@ public:
 			bigMru[0] = {};
 			bigMru[1] = {};
 			buckets.fill({});
-			pinnedHeaps.clear();
 		}
 
 		static bool MatchEntry(const FastHeapPodEntry &e, SIZE_T cpuHandle,
 			D3D12_DESCRIPTOR_HEAP_TYPE requiredType, ResolvedHeapSlotRaw *out)
 		{
-			if (!e.heap || cpuHandle < e.cpuStart)
+			if (!e.valid || cpuHandle < e.cpuStart)
 				return false;
 			const SIZE_T offset = cpuHandle - e.cpuStart;
 			if (static_cast<UINT64>(offset) >= e.rangeBytes)
 				return false;
 			if (requiredType != D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES && e.type != requiredType)
 				return false;
-			out->heap = e.heap;
+			// Reuse the caller's control block across consecutive ranges in the
+			// same API call; cross-call TLS entries stay weak so retired mirrors
+			// release immediately without waiting for another TLS lookup.
+			if (e.weakHeap.owner_before(out->owned) || out->owned.owner_before(e.weakHeap))
+				out->owned = e.weakHeap.lock();
+			if (!out->owned || !out->owned->stateLocks || !out->owned->stateLocks->IsActive()) {
+				out->owned.reset();
+				out->heap = nullptr;
+				return false;
+			}
+			out->heap = out->owned.get();
 			out->heapIndex = e.heapIndex;
 			out->slot = static_cast<UINT>(e.powerOfTwoStride ? (offset >> e.strideShift) : (offset / e.increment));
 			return true;
@@ -96,31 +106,23 @@ public:
 			if (!owned.heap)
 				return;
 			DescriptorHeapRecord *raw = owned.heap.get();
-			bool alreadyPinned = false;
-			for (const auto &p : pinnedHeaps) {
-				if (p.get() == raw) {
-					alreadyPinned = true;
-					break;
-				}
-			}
-			if (!alreadyPinned)
-				pinnedHeaps.push_back(owned.heap);
 			FastHeapPodEntry entry{};
 			entry.cpuStart = raw->cpuStart;
 			entry.rangeBytes = static_cast<UINT64>(raw->increment) * static_cast<UINT64>(raw->desc.NumDescriptors);
-			entry.heap = raw;
+			entry.weakHeap = owned.heap;
 			entry.heapIndex = owned.heapIndex;
 			entry.increment = raw->increment;
 			entry.powerOfTwoStride = std::has_single_bit(raw->increment);
 			entry.strideShift = std::countr_zero(raw->increment);
 			entry.type = raw->desc.Type;
+			entry.valid = true;
 			if (raw->gpuStart != 0 || raw->desc.NumDescriptors > 256) {
-				if (bigMru[0].heap != raw) {
-					bigMru[1] = bigMru[0];
-					bigMru[0] = entry;
+				if (bigMru[0].weakHeap.owner_before(owned.heap) || owned.heap.owner_before(bigMru[0].weakHeap)) {
+					bigMru[1] = std::move(bigMru[0]);
+					bigMru[0] = std::move(entry);
 				}
 			} else {
-				buckets[(cpuHandle >> 13) & BucketMask] = entry;
+				buckets[(cpuHandle >> 13) & BucketMask] = std::move(entry);
 			}
 		}
 	};
@@ -543,7 +545,8 @@ public:
 		if (!ResolveHeapSlotFast(cpuHandle, requiredType, &owned) || !owned.heap)
 			return false;
 		podCache.Insert(cpuHandle, owned);
-		out->heap = owned.heap.get();
+		out->owned = std::move(owned.heap);
+		out->heap = out->owned.get();
 		out->heapIndex = owned.heapIndex;
 		out->slot = owned.slot;
 		return true;
