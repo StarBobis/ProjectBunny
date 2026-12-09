@@ -215,14 +215,43 @@ static void WriteReadableView(
 }
 
 template<class Writer>
+static void WriteReadableViewRaw(
+	const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &slot, Writer write)
+{
+	if (slot.heap && slot.heap->readable)
+		slot.heap->readable->Write(slot.slot, 1, [&](auto cpu, UINT, UINT, SIZE_T) { write(cpu); });
+}
+
+template<class Writer>
 static void WriteReadableView(D3D12_CPU_DESCRIPTOR_HANDLE dest, Gate mirrorGate, Writer write)
 {
 	if (!Enabled(mirrorGate))
 		return;
-	DX12DescriptorHeapShadowUtils::ResolvedHeapSlot slot;
-	if (DX12DescriptorHeapShadowUtils::ResolveHeapSlotFast(
+	DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw slot;
+	if (DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
 			dest.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &slot))
-		WriteReadableView(slot, write);
+		WriteReadableViewRaw(slot, write);
+}
+
+static void ForgetOverwrittenNativePaletteSlotRaw(
+	D3D12_CPU_DESCRIPTOR_HANDLE dest, const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &slot)
+{
+	if (!slot.heap)
+		return;
+	if (!slot.heap->IsMaterialized()) {
+		if (!slot.heap->chunkedSlots.ChunkExists(slot.slot) ||
+			DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0)
+			return;
+		if (slot.heap->stateLocks && slot.heap->stateLocks->IsActive()) {
+			DescriptorHeapRecord::StateLocks::SlotIdentity identity;
+			if (slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &identity) &&
+				identity.valueId == 0)
+				return;
+		}
+	} else if (DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0) {
+		return;
+	}
+	DX12DescriptorHeapShadowUtils::EraseDescriptor(dest.ptr);
 }
 
 template<bool Detail>
@@ -233,6 +262,24 @@ static void RecordConstantBufferView(ID3D12Device *device, const D3D12_CONSTANT_
 	DescriptorPart<Detail> whole(sample, CpuStage::CbvDetail, true);
 	const bool logical = Enabled(Gate::DescriptorCbv);
 	const bool mirror = Enabled(Gate::MirrorCbv);
+	if (!logical) {
+		DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw rawSlot;
+		const bool resolved = DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
+			dest.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &rawSlot);
+		if (mirror && resolved && rawSlot.heap && rawSlot.heap->readable) {
+			DescriptorPart<Detail> part(sample, CpuStage::CbvMirror);
+			if (desc && DX12DescriptorSlotArrayUtils::CanRecreateConstantBufferView(*desc)) {
+				rawSlot.heap->readable->DeferConstantBufferViewWithDesc(rawSlot.slot, *desc);
+			} else {
+				WriteReadableViewRaw(rawSlot, [&](auto cpu) { device->CreateConstantBufferView(desc, cpu); });
+			}
+		}
+		if (DX12StageGates::CompleteLogicalViews())
+			DX12ResourceTrackerHookRuntime::ForgetOverwrittenConstantBufferSlot(dest);
+		else if (Enabled(Gate::NativePaletteViews) && resolved)
+			ForgetOverwrittenNativePaletteSlotRaw(dest, rawSlot);
+		return;
+	}
 	DX12DescriptorHeapShadowUtils::ResolvedHeapSlot slot;
 	{
 		DescriptorPart<Detail> part(sample, CpuStage::CbvResolve);
@@ -248,11 +295,6 @@ static void RecordConstantBufferView(ID3D12Device *device, const D3D12_CONSTANT_
 	if (mirror) {
 		DescriptorPart<Detail> part(sample, CpuStage::CbvMirror);
 		WriteReadableView(slot, [&](auto cpu) { device->CreateConstantBufferView(desc, cpu); });
-	}
-	if (!logical) {
-		if (DX12StageGates::CompleteLogicalViews())
-			DX12ResourceTrackerHookRuntime::ForgetOverwrittenConstantBufferSlot(dest);
-		return;
 	}
 	if (desc)
 		DX12DescriptorHeapShadowUtils::RecordCreatedConstantBufferViewIfChanged<Detail>(desc, dest, slot, sample);
@@ -410,11 +452,15 @@ bool DX12ResourceTrackerHookRuntime::TryWriteStaticShaderResourceView(ID3D12Devi
 		"stage=applied,resource=%p,hash=%08x,dest=%llu,replacement=%p",
 		record.resource, textureHash, static_cast<unsigned long long>(destDescriptor.ptr), physical.resource.Get());
 
-	// The live record retains the physical view; equal logical descriptors can
-	// still differ after F10 or a new capture of the same resource section.
-	record.valueId = StaticReplacementDescriptorValueId(record.valueId, physical.identity);
-	DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(
-		std::move(record));
+	if (Enabled(Gate::DescriptorSrv)) {
+		// The live record retains the physical view; equal logical descriptors can
+		// still differ after F10 or a new capture of the same resource section.
+		record.valueId = StaticReplacementDescriptorValueId(record.valueId, physical.identity);
+		DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(
+			std::move(record));
+	} else if (Enabled(Gate::NativePaletteViews)) {
+		ForgetOverwrittenNativePaletteSlot(destDescriptor);
+	}
 	return true;
 }
 

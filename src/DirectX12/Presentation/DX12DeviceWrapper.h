@@ -715,8 +715,9 @@ class DeviceWrapper
 			}
 			const bool record = DX12StageGates::DescriptorWriteWork(
 				DX12StageGates::Gate::DescriptorSrv, DX12StageGates::Gate::MirrorSrv);
-			if (record && DX12ResourceTrackerHookRuntime::TryWriteStaticShaderResourceView(
-				mDevice, resource, pDesc, DestDescriptor))
+			if ((record || DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) &&
+				DX12ResourceTrackerHookRuntime::TryWriteStaticShaderResourceView(
+					mDevice, resource, pDesc, DestDescriptor))
 				return;
 			{
 				DX12_PROF_CREATE_SCOPE(DescriptorSrvWrapper, Original);

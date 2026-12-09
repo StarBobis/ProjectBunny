@@ -964,7 +964,10 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 	};
 	if (!state || !state->graphicsRootSignature || !state->cbvSrvUavHeap)
 		return reject("root_or_heap_unbound");
-	const auto logicalCount = DX12DirectDraw::GetLogicalHeapCount(state->cbvSrvUavHeap);
+	const auto reservedLogicalCount = DX12DirectDraw::GetLogicalHeapCount(state->cbvSrvUavHeap);
+	const UINT logicalCount = reservedLogicalCount ? reservedLogicalCount :
+		(DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) ?
+			state->cbvSrvUavHeap->GetDesc().NumDescriptors : 0);
 	if (!logicalCount)
 		return reject("heap_not_reserved");
 	static thread_local ComPtr<ID3D12RootSignature> cachedRoot;

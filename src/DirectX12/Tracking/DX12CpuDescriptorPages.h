@@ -22,6 +22,8 @@ class DX12CpuDescriptorPages
 		std::mutex creation;
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 		std::atomic<SIZE_T> base = 0;
+		std::unique_ptr<D3D12_CONSTANT_BUFFER_VIEW_DESC[]> cbvDescStorage;
+		std::atomic<D3D12_CONSTANT_BUFFER_VIEW_DESC *> cbvDescs = nullptr;
 	};
 
 	ID3D12Device *device;
@@ -111,6 +113,20 @@ class DX12CpuDescriptorPages
 		return block.base.load(std::memory_order_relaxed);
 	}
 
+	D3D12_CONSTANT_BUFFER_VIEW_DESC *EnsureCbvDescs(UINT index)
+	{
+		Block &block = blocks[index];
+		if (auto *descs = block.cbvDescs.load(std::memory_order_acquire))
+			return descs;
+		std::lock_guard lock(block.creation);
+		if (!block.cbvDescStorage) {
+			const UINT count = (std::min)(blockSize, capacity - (index << blockShift));
+			block.cbvDescStorage = std::make_unique<D3D12_CONSTANT_BUFFER_VIEW_DESC[]>(count);
+			block.cbvDescs.store(block.cbvDescStorage.get(), std::memory_order_release);
+		}
+		return block.cbvDescs.load(std::memory_order_relaxed);
+	}
+
 public:
 	struct Footprint
 	{
@@ -158,6 +174,19 @@ public:
 		if (!(deferredCbv[word].load(std::memory_order_relaxed) & mask))
 			deferredCbv[word].fetch_or(mask, std::memory_order_release);
 		InvalidateWriteVersion(word);
+	}
+
+	void DeferConstantBufferViewWithDesc(UINT slot, const D3D12_CONSTANT_BUFFER_VIEW_DESC &desc)
+	{
+		if (slot >= capacity)
+			return;
+		EnsureStorage();
+		if (auto *descs = EnsureCbvDescs(slot >> blockShift))
+			descs[slot & blockMask] = desc;
+		const UINT word = slot / 64;
+		const uint64_t mask = UINT64_C(1) << (slot % 64);
+		if (!(deferredCbv[word].load(std::memory_order_relaxed) & mask))
+			deferredCbv[word].fetch_or(mask, std::memory_order_release);
 	}
 
 	Footprint GetFootprint() const
@@ -232,14 +261,19 @@ public:
 			if (lost[word].load(std::memory_order_acquire) & opaque)
 				return false;
 			uint64_t deferred = cbvs >> bit;
-			while (deferred) {
-				const UINT index = std::countr_zero(deferred);
-				D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};
-				if (!readConstantBufferView(current + index, &desc))
-					return false;
-				device->CreateConstantBufferView(&desc,
-					{dest.ptr + (offset + index) * SIZE_T(increment)});
-				deferred &= deferred - 1;
+			if (deferred) {
+				const auto *inlineDescs = blocks[current >> blockShift].cbvDescs.load(std::memory_order_acquire);
+				while (deferred) {
+					const UINT index = std::countr_zero(deferred);
+					D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};
+					if (inlineDescs)
+						desc = inlineDescs[(current + index) & blockMask];
+					else if (!readConstantBufferView(current + index, &desc))
+						return false;
+					device->CreateConstantBufferView(&desc,
+						{dest.ptr + (offset + index) * SIZE_T(increment)});
+					deferred &= deferred - 1;
+				}
 			}
 			uint64_t valid = (written[word].load(std::memory_order_acquire) & opaque) >> bit;
 			const SIZE_T base = blocks[current >> blockShift].base.load(std::memory_order_acquire);
