@@ -549,7 +549,8 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 	if (state->recordingBufferSnapshots)
 		DX12InvalidateRecordingIaSamplesForBarriers(*state, count, barriers);
 	const auto flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-	const bool trackBuffers = flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_IA_BUFFER_REGION);
+	const bool trackBuffers = (flags & DX12HotPathState::FLAG_IA_BUFFER_REGION) ||
+		((flags & DX12HotPathState::FLAG_CUSTOM_COMPUTE) && DX12StageGates::CompleteLogicalViews());
 	const bool trackTextures = flags & DX12HotPathState::FLAG_TEXTURE_CAPTURE;
 	if (!trackBuffers && !trackTextures)
 		return;

@@ -240,6 +240,8 @@ static void ForgetOverwrittenNativePaletteSlotRaw(
 {
 	if (!slot.heap)
 		return;
+	if (slot.heap->liveSlotBits && !slot.heap->HasLiveSlotBit(slot.slot))
+		return;
 	if (slot.heap->liveBlockCounts && slot.heap->ReadLiveBlockCount(slot.slot) == 0)
 		return;
 	if (DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0)
@@ -813,6 +815,8 @@ static bool PaletteRangeHasRecords(const DX12DescriptorHeapShadowUtils::Resolved
 		return false;
 	if (DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0)
 		return false;
+	if (slot.heap->liveSlotBits)
+		return slot.heap->HasAnyLiveSlotBitInRange(slot.slot, count);
 	if (slot.heap->liveBlockCounts) {
 		const UINT firstBlock = slot.slot >> DescriptorHeapRecord::LiveBlockShift;
 		const UINT lastBlock = (slot.slot + count - 1) >> DescriptorHeapRecord::LiveBlockShift;
@@ -947,6 +951,12 @@ static void RecordCopiedDescriptorBlock(
 			static_cast<SIZE_T>(i) * increment;
 		const UINT srcSlot = source.slot + i;
 		const UINT dstSlot = destination.slot + i;
+		if (scope.nativePaletteOnly && chunkFast) {
+			const bool srcLive = !source.heap->liveSlotBits || source.heap->HasLiveSlotBit(srcSlot);
+			const bool dstLive = !destination.heap->liveSlotBits || destination.heap->HasLiveSlotBit(dstSlot);
+			if (!srcLive && !dstLive)
+				continue;
+		}
 		const UINT srcChunk = srcSlot / kChunkSlots;
 		const UINT dstChunk = dstSlot / kChunkSlots;
 		if (srcChunk != curSrcChunk) {

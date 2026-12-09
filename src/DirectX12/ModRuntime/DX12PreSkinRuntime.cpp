@@ -373,6 +373,7 @@ static void PublishPreSkinRedirectTargetRangeLocked(
 		range.gpuVirtualAddress = active.outputGpuVirtualAddress;
 		range.width = active.outputResourceWidth;
 		InterlockedExchange(&gHasPreSkinRedirectTargetRangesFast, 1);
+		gPreSkinRedirectRangeGeneration.fetch_add(1, std::memory_order_release);
 		return;
 	}
 	if (active.outputResource) {
@@ -391,6 +392,7 @@ static void RemovePreSkinRedirectTargetRangeLocked(const std::wstring &section)
 	gPreSkinRedirectTargetRangesBySection.erase(found);
 	if (gPreSkinRedirectTargetRangesBySection.empty())
 		InterlockedExchange(&gHasPreSkinRedirectTargetRangesFast, 0);
+	gPreSkinRedirectRangeGeneration.fetch_add(1, std::memory_order_release);
 }
 
 
@@ -539,7 +541,8 @@ bool DX12ModMayNeedPreSkinIaViewExpansion(
 	// those extents (usually zero to a handful), so the common case is a single
 	// lock-free flag read instead of a locked full-table scan with per-entry COM
 	// calls - and, for the IA bind gate, instead of the whole redirect walk.
-	if (InterlockedCompareExchange(&gHasPreSkinRedirectTargetRangesFast, 0, 0) == 0)
+	if (std::atomic_ref<LONG>(*const_cast<LONG *>(&gHasPreSkinRedirectTargetRangesFast))
+			.load(std::memory_order_acquire) == 0)
 		return false;
 
 	DX12_LOCK_ACQUIRE_SHARED(&gPreSkinLock, "Lock.preSkinShared");
@@ -6747,8 +6750,9 @@ bool DX12ModHasPreSkinOutputResizeBindings()
 // consumer record on opposite sides of that boundary.
 bool DX12ModHasPreSkinOutputResizeCacheEntries()
 {
-	return InterlockedCompareExchange(
-		&gHasPreSkinOutputResizeCacheEntriesFast, 0, 0) != 0;
+	return std::atomic_ref<LONG>(
+		*const_cast<LONG *>(&gHasPreSkinOutputResizeCacheEntriesFast))
+		.load(std::memory_order_acquire) != 0;
 }
 
 
@@ -6767,8 +6771,10 @@ void PublishPreSkinOutputResizeCacheRangeLocked(
 			continue;
 		// Widen only: the gate must stay a superset of every variant of this
 		// original allocation (per-stride / per-required-width cache keys).
-		if (width > range.width)
+		if (width > range.width) {
 			range.width = width;
+			gPreSkinOutputResizeCacheRangeGeneration.fetch_add(1, std::memory_order_release);
+		}
 		ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheRangeLock);
 		return;
 	}
@@ -6777,6 +6783,7 @@ void PublishPreSkinOutputResizeCacheRangeLocked(
 	range.width = width;
 	gPreSkinOutputResizeCacheRanges.push_back(range);
 	InterlockedExchange(&gHasPreSkinOutputResizeCacheRangesFast, 1);
+	gPreSkinOutputResizeCacheRangeGeneration.fetch_add(1, std::memory_order_release);
 	ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheRangeLock);
 }
 
@@ -6787,6 +6794,7 @@ void ClearPreSkinOutputResizeCacheRangesLocked()
 		&gPreSkinOutputResizeCacheRangeLock, "Lock.outputResizeCacheRange");
 	gPreSkinOutputResizeCacheRanges.clear();
 	InterlockedExchange(&gHasPreSkinOutputResizeCacheRangesFast, 0);
+	gPreSkinOutputResizeCacheRangeGeneration.fetch_add(1, std::memory_order_release);
 	ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheRangeLock);
 }
 
@@ -6802,8 +6810,8 @@ bool DX12ModHasPreSkinIaRedirectTargets()
 	if (gHasPreSkinOutputResizeBindings.load(std::memory_order_acquire) ||
 		DX12ModHasPreSkinOutputResizeCacheEntries())
 		return true;
-	return InterlockedCompareExchange(
-		&gHasPreSkinRedirectTargetRangesFast, 0, 0) != 0;
+	return std::atomic_ref<LONG>(*const_cast<LONG *>(&gHasPreSkinRedirectTargetRangesFast))
+		.load(std::memory_order_acquire) != 0;
 }
 
 
@@ -6817,8 +6825,157 @@ bool DX12ModHasUnenumerablePreSkinRedirectTargets()
 {
 	if (gHasVertexLimitRaiseConfigs != 0)
 		return true;
-	return InterlockedCompareExchange(
-		&gHasUnenumerablePreSkinRedirectTargets, 0, 0) != 0;
+	return std::atomic_ref<LONG>(*const_cast<LONG *>(&gHasUnenumerablePreSkinRedirectTargets))
+		.load(std::memory_order_acquire) != 0;
+}
+
+
+struct DX12PreSkinTlsVaRangeSnapshot
+{
+	UINT64 activeGeneration = 0;
+	UINT64 redirectRangeGeneration = 0;
+	UINT64 outputResizeGeneration = 0;
+	UINT64 cacheRangeGeneration = 0;
+	UINT64 minVa = UINT64_MAX;
+	UINT64 maxVaEnd = 0;
+	std::vector<DX12PreSkinRedirectTargetRange> ranges;
+};
+
+
+static void AppendPreSkinSnapshotRange(
+	DX12PreSkinTlsVaRangeSnapshot *snapshot, UINT64 va, UINT64 width)
+{
+	if (!snapshot || !va || !width)
+		return;
+	snapshot->ranges.push_back({va, width});
+	if (va < snapshot->minVa)
+		snapshot->minVa = va;
+	const UINT64 end = (width <= UINT64_MAX - va) ? (va + width) : UINT64_MAX;
+	if (end > snapshot->maxVaEnd)
+		snapshot->maxVaEnd = end;
+}
+
+
+bool DX12ModMayNeedPreSkinIaRedirectForViews(
+	const D3D12_VERTEX_BUFFER_VIEW *views, UINT count)
+{
+	if (DX12ModHasUnenumerablePreSkinRedirectTargets())
+		return true;
+	if (!views || !count)
+		return false;
+	const bool hasResizeBindings =
+		gHasPreSkinOutputResizeBindings.load(std::memory_order_acquire);
+	const bool hasCacheRanges =
+		std::atomic_ref<LONG>(
+			*const_cast<LONG *>(&gHasPreSkinOutputResizeCacheRangesFast))
+			.load(std::memory_order_acquire) != 0;
+	const bool hasRedirectRanges =
+		std::atomic_ref<LONG>(*const_cast<LONG *>(&gHasPreSkinRedirectTargetRangesFast))
+			.load(std::memory_order_acquire) != 0;
+	if (!hasResizeBindings && !hasCacheRanges && !hasRedirectRanges &&
+		!DX12ModHasPreSkinOutputResizeCacheEntries())
+		return false;
+
+	static thread_local DX12PreSkinTlsVaRangeSnapshot tlsSnapshot;
+	const UINT64 activeGen = static_cast<UINT64>(gPreSkinActiveGeneration);
+	const UINT64 redirectRangeGen =
+		gPreSkinRedirectRangeGeneration.load(std::memory_order_acquire);
+	const UINT64 resizeGen =
+		gPreSkinOutputResizeGeneration.load(std::memory_order_acquire);
+	const UINT64 cacheRangeGen =
+		gPreSkinOutputResizeCacheRangeGeneration.load(std::memory_order_acquire);
+
+	if (tlsSnapshot.activeGeneration != activeGen ||
+		tlsSnapshot.redirectRangeGeneration != redirectRangeGen ||
+		tlsSnapshot.outputResizeGeneration != resizeGen ||
+		tlsSnapshot.cacheRangeGeneration != cacheRangeGen) {
+		tlsSnapshot.ranges.clear();
+		tlsSnapshot.minVa = UINT64_MAX;
+		tlsSnapshot.maxVaEnd = 0;
+
+		if (hasRedirectRanges) {
+			DX12_LOCK_ACQUIRE_SHARED(&gPreSkinLock, "Lock.preSkinShared");
+			for (const auto &item : gPreSkinRedirectTargetRangesBySection)
+				AppendPreSkinSnapshotRange(
+					&tlsSnapshot, item.second.gpuVirtualAddress, item.second.width);
+			ReleaseSRWLockShared(&gPreSkinLock);
+		}
+		if (hasCacheRanges) {
+			DX12_LOCK_ACQUIRE_SHARED(
+				&gPreSkinOutputResizeCacheRangeLock, "Lock.outputResizeCacheRange");
+			for (const DX12PreSkinOutputResizeCacheRange &range :
+					gPreSkinOutputResizeCacheRanges)
+				AppendPreSkinSnapshotRange(
+					&tlsSnapshot, range.gpuVirtualAddress, range.width);
+			ReleaseSRWLockShared(&gPreSkinOutputResizeCacheRangeLock);
+		}
+		if (hasResizeBindings) {
+			DX12_LOCK_ACQUIRE_SHARED(&gPreSkinOutputResizeLock, "Lock.outputResizeShared");
+			for (const auto &item : gPreSkinOutputResizeMap) {
+				const DX12PreSkinOutputResizeEntry &entry = item.second;
+				const UINT64 width = entry.originalByteWidth ? entry.originalByteWidth : 1;
+				AppendPreSkinSnapshotRange(&tlsSnapshot, entry.originalGpuVa, width);
+			}
+			ReleaseSRWLockShared(&gPreSkinOutputResizeLock);
+		}
+		if (tlsSnapshot.ranges.size() > 1) {
+			std::sort(tlsSnapshot.ranges.begin(), tlsSnapshot.ranges.end(),
+				[](const DX12PreSkinRedirectTargetRange &a,
+				   const DX12PreSkinRedirectTargetRange &b) {
+					return a.gpuVirtualAddress < b.gpuVirtualAddress;
+				});
+			size_t outIdx = 0;
+			for (size_t i = 1; i < tlsSnapshot.ranges.size(); ++i) {
+				DX12PreSkinRedirectTargetRange &cur = tlsSnapshot.ranges[outIdx];
+				const DX12PreSkinRedirectTargetRange &next = tlsSnapshot.ranges[i];
+				if (next.gpuVirtualAddress - cur.gpuVirtualAddress <= cur.width) {
+					const UINT64 span =
+						next.gpuVirtualAddress - cur.gpuVirtualAddress + next.width;
+					if (span > cur.width)
+						cur.width = span;
+				} else {
+					tlsSnapshot.ranges[++outIdx] = next;
+				}
+			}
+			tlsSnapshot.ranges.resize(outIdx + 1);
+		}
+		tlsSnapshot.activeGeneration = activeGen;
+		tlsSnapshot.redirectRangeGeneration = redirectRangeGen;
+		tlsSnapshot.outputResizeGeneration = resizeGen;
+		tlsSnapshot.cacheRangeGeneration = cacheRangeGen;
+	}
+
+	if (tlsSnapshot.ranges.empty())
+		return false;
+
+	const UINT limit = count < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT
+		? count : D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+	const size_t rangeCount = tlsSnapshot.ranges.size();
+	const DX12PreSkinRedirectTargetRange *rangeData = tlsSnapshot.ranges.data();
+	for (UINT slot = 0; slot < limit; ++slot) {
+		const UINT64 va = views[slot].BufferLocation;
+		if (va < tlsSnapshot.minVa || va >= tlsSnapshot.maxVaEnd)
+			continue;
+		if (rangeCount <= 8) {
+			for (size_t r = 0; r < rangeCount; ++r) {
+				if (va >= rangeData[r].gpuVirtualAddress &&
+					va - rangeData[r].gpuVirtualAddress < rangeData[r].width)
+					return true;
+			}
+		} else {
+			const auto endIt = std::upper_bound(
+				rangeData, rangeData + rangeCount, va,
+				[](UINT64 value, const DX12PreSkinRedirectTargetRange &range) {
+					return value < range.gpuVirtualAddress;
+				});
+			if (endIt != rangeData) {
+				const DX12PreSkinRedirectTargetRange &prev = *(endIt - 1);
+				if (va - prev.gpuVirtualAddress < prev.width)
+					return true;
+			}
+		}
+	}
+	return false;
 }
 
 
@@ -6831,8 +6988,9 @@ bool DX12ModMayNeedPreSkinOutputResizeRedirect(
 {
 	if (!views || !hasViews || !count)
 		return false;
-	if (InterlockedCompareExchange(
-			&gHasPreSkinOutputResizeCacheRangesFast, 0, 0) != 0) {
+	if (std::atomic_ref<LONG>(
+			*const_cast<LONG *>(&gHasPreSkinOutputResizeCacheRangesFast))
+			.load(std::memory_order_acquire) != 0) {
 		bool found = false;
 		DX12_LOCK_ACQUIRE_SHARED(
 			&gPreSkinOutputResizeCacheRangeLock, "Lock.outputResizeCacheRange");

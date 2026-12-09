@@ -348,6 +348,8 @@ bool DX12ModHasUnenumerablePreSkinRedirectTargets();
 // retarget. A superset of what that resolver can match, never a subset.
 bool DX12ModMayNeedPreSkinOutputResizeRedirect(
 	const D3D12_VERTEX_BUFFER_VIEW *views, const bool *hasViews, UINT count);
+bool DX12ModMayNeedPreSkinIaRedirectForViews(
+	const D3D12_VERTEX_BUFFER_VIEW *views, UINT count);
 UINT64 DX12ModGetPreSkinOutputResizeGeneration();
 void DX12ModForgetPreSkinOutputResizesForCommandList(
 	ID3D12GraphicsCommandList *commandList);

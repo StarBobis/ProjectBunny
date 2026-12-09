@@ -52,9 +52,15 @@ static void SetLiveSlots(DescriptorHeapRecord *heap, LONG64 value)
 	if (!heap)
 		return;
 	InterlockedExchange64(&heap->liveSlots, value);
-	if (value == 0 && heap->liveBlockCounts) {
-		for (UINT i = 0; i < heap->liveBlockCountSize; ++i)
-			heap->liveBlockCounts[i].store(0, std::memory_order_relaxed);
+	if (value == 0) {
+		if (heap->liveBlockCounts) {
+			for (UINT i = 0; i < heap->liveBlockCountSize; ++i)
+				heap->liveBlockCounts[i].store(0, std::memory_order_relaxed);
+		}
+		if (heap->liveSlotBits) {
+			for (UINT i = 0; i < heap->liveSlotWordCount; ++i)
+				heap->liveSlotBits[i].store(0, std::memory_order_release);
+		}
 	}
 }
 
@@ -63,10 +69,17 @@ static void IncrementLiveSlots(DescriptorHeapRecord *heap, UINT slot = UINT_MAX)
 	if (!heap)
 		return;
 	InterlockedIncrement64(&heap->liveSlots);
-	if (slot != UINT_MAX && heap->liveBlockCounts) {
-		const UINT block = slot >> DescriptorHeapRecord::LiveBlockShift;
-		if (block < heap->liveBlockCountSize)
-			heap->liveBlockCounts[block].fetch_add(1, std::memory_order_relaxed);
+	if (slot != UINT_MAX) {
+		if (heap->liveSlotBits) {
+			const UINT word = slot >> 6;
+			if (word < heap->liveSlotWordCount)
+				heap->liveSlotBits[word].fetch_or(1ull << (slot & 63u), std::memory_order_release);
+		}
+		if (heap->liveBlockCounts) {
+			const UINT block = slot >> DescriptorHeapRecord::LiveBlockShift;
+			if (block < heap->liveBlockCountSize)
+				heap->liveBlockCounts[block].fetch_add(1, std::memory_order_relaxed);
+		}
 	}
 }
 
@@ -74,12 +87,19 @@ static void DecrementLiveSlots(DescriptorHeapRecord *heap, UINT slot = UINT_MAX)
 {
 	if (!heap)
 		return;
-	if (slot != UINT_MAX && heap->liveBlockCounts) {
-		const UINT block = slot >> DescriptorHeapRecord::LiveBlockShift;
-		if (block < heap->liveBlockCountSize) {
-			uint16_t cur = heap->liveBlockCounts[block].load(std::memory_order_relaxed);
-			while (cur > 0 && !heap->liveBlockCounts[block].compare_exchange_weak(
-					cur, static_cast<uint16_t>(cur - 1), std::memory_order_relaxed)) {}
+	if (slot != UINT_MAX) {
+		if (heap->liveSlotBits) {
+			const UINT word = slot >> 6;
+			if (word < heap->liveSlotWordCount)
+				heap->liveSlotBits[word].fetch_and(~(1ull << (slot & 63u)), std::memory_order_release);
+		}
+		if (heap->liveBlockCounts) {
+			const UINT block = slot >> DescriptorHeapRecord::LiveBlockShift;
+			if (block < heap->liveBlockCountSize) {
+				uint16_t cur = heap->liveBlockCounts[block].load(std::memory_order_relaxed);
+				while (cur > 0 && !heap->liveBlockCounts[block].compare_exchange_weak(
+						cur, static_cast<uint16_t>(cur - 1), std::memory_order_relaxed)) {}
+			}
 		}
 	}
 	LONG64 current = ReadLiveSlots(heap);

@@ -1041,6 +1041,10 @@ inline std::vector<DX12PreSkinOutputResizeCacheRange> gPreSkinOutputResizeCacheR
 
 inline volatile LONG gHasPreSkinOutputResizeCacheRangesFast = 0;
 
+inline std::atomic<UINT64> gPreSkinOutputResizeCacheRangeGeneration{1};
+
+inline std::atomic<UINT64> gPreSkinRedirectRangeGeneration{1};
+
 
 void PublishPreSkinOutputResizeCacheRangeLocked(
 	UINT64 originalGpuVa, UINT64 width);
