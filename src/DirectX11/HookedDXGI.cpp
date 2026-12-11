@@ -16,6 +16,7 @@
 
 #include "HookedDXGI.h"
 #include "HackerDXGI.h"
+#include "InitializationGate.h"
 
 #include "DLLMainHook.h"
 #include "log.h"
@@ -820,38 +821,51 @@ out_release:
 // This hook should work in all variants, including the CreateSwapChain1
 // and CreateSwapChainForHwnd
 
-static void HookFactory2CreateSwapChainMethods(IDXGIFactory2* dxgiFactory)
+// All factory creation entry points share these methods and their trampolines.
+// Only the installer writes the trampoline, before enabling the detour.
+class FactoryMethodHook {
+	InitializationGate installation;
+	SIZE_T hook_id = 0;
+
+public:
+	template<typename Method>
+	void Install(Method& original, void* target, Method detour, const char* name)
+	{
+		installation.Run([&] {
+			if (!hook_id) {
+				SIZE_T id = 0;
+				void* trampoline = nullptr;
+				DWORD error = cHookMgr.Hook(&id, &trampoline, target,
+					reinterpret_cast<void*>(detour), NKTHOOKLIB_DontEnableHooks);
+				if (error != ERROR_SUCCESS) {
+					LogInfo("  *** Failed to create %s hook (error %lu).\n", name, error);
+					return false;
+				}
+				original = reinterpret_cast<Method>(trampoline);
+				hook_id = id;
+			}
+
+			// Retry a failed enable on the existing hook, without creating a second one.
+			DWORD error = cHookMgr.EnableHook(hook_id, TRUE);
+			if (error != ERROR_SUCCESS) {
+				LogInfo("  *** Failed to enable %s hook (error %lu).\n", name, error);
+				return false;
+			}
+			LogInfo("  Successfully installed %s hook.\n", name);
+			return true;
+		});
+	}
+};
+
+static void HookFactory2CreateSwapChainMethods(IDXGIFactory2* factory)
 {
-	DWORD dwOsErr;
-	SIZE_T hook_id;
-
-	LogInfo("*** IDXGIFactory2 creating hooks for CreateSwapChain variants. \n");
-
-	dwOsErr = cHookMgr.Hook(&hook_id, (void**)&fnOrigCreateSwapChainForHwnd,
-		lpvtbl_CreateSwapChainForHwnd(dxgiFactory), Hooked_CreateSwapChainForHwnd, 0);
-
-	if (dwOsErr == ERROR_SUCCESS)
-		LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForHwnd hook.\n");
-	else
-		LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForHwnd hook.\n");
-
-
-	dwOsErr = cHookMgr.Hook(&hook_id, (void**)&fnOrigCreateSwapChainForCoreWindow,
-		lpvtbl_CreateSwapChainForCoreWindow(dxgiFactory), Hooked_CreateSwapChainForCoreWindow, 0);
-
-	if (dwOsErr == ERROR_SUCCESS)
-		LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForCoreWindow hook.\n");
-	else
-		LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForCoreWindow hook.\n");
-
-
-	dwOsErr = cHookMgr.Hook(&hook_id, (void**)&fnOrigCreateSwapChainForComposition,
-		lpvtbl_CreateSwapChainForComposition(dxgiFactory), Hooked_CreateSwapChainForComposition, 0);
-
-	if (dwOsErr == ERROR_SUCCESS)
-		LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForComposition hook.\n");
-	else
-		LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForComposition hook.\n");
+	static FactoryMethodHook hwnd, core_window, composition;
+	hwnd.Install(fnOrigCreateSwapChainForHwnd, lpvtbl_CreateSwapChainForHwnd(factory),
+		Hooked_CreateSwapChainForHwnd, "IDXGIFactory2->CreateSwapChainForHwnd");
+	core_window.Install(fnOrigCreateSwapChainForCoreWindow, lpvtbl_CreateSwapChainForCoreWindow(factory),
+		Hooked_CreateSwapChainForCoreWindow, "IDXGIFactory2->CreateSwapChainForCoreWindow");
+	composition.Install(fnOrigCreateSwapChainForComposition, lpvtbl_CreateSwapChainForComposition(factory),
+		Hooked_CreateSwapChainForComposition, "IDXGIFactory2->CreateSwapChainForComposition");
 }
 
 // -----------------------------------------------------------------------------
@@ -963,18 +977,9 @@ out_release:
 
 static void HookCreateSwapChain(void* factory)
 {
-	LogInfo("*** IDXGIFactory creating hook for CreateSwapChain. \n");
-
-	IDXGIFactory* dxgiFactory = reinterpret_cast<IDXGIFactory*>(factory);
-
-	SIZE_T hook_id;
-	DWORD dwOsErr = cHookMgr.Hook(&hook_id, (void**)&fnOrigCreateSwapChain,
-		lpvtbl_CreateSwapChain(dxgiFactory), Hooked_CreateSwapChain, 0);
-
-	if (dwOsErr == ERROR_SUCCESS)
-		LogInfo("  Successfully installed IDXGIFactory->CreateSwapChain hook.\n");
-	else
-		LogInfo("  *** Failed install IDXGIFactory->CreateSwapChain hook.\n");
+	static FactoryMethodHook swap_chain;
+	swap_chain.Install(fnOrigCreateSwapChain, lpvtbl_CreateSwapChain(static_cast<IDXGIFactory*>(factory)),
+		Hooked_CreateSwapChain, "IDXGIFactory->CreateSwapChain");
 }
 
 
@@ -1018,8 +1023,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory(REFIID riid, void **ppFactory)
 		return hr;
 	}
 
-	if (!fnOrigCreateSwapChain)
-		HookCreateSwapChain(*ppFactory);
+	HookCreateSwapChain(*ppFactory);
 
 	// With the addition of the platform_update, we need to allow for specifically
 	// creating a DXGIFactory2 instead of DXGIFactory1.  We want to always upcast
@@ -1035,8 +1039,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory(REFIID riid, void **ppFactory)
 		*ppFactory = (void*)dxgiFactory;
 		LogInfo("  Upcast QueryInterface(IDXGIFactory2) returned result = %x, factory = %p\n", res, dxgiFactory);
 
-		if (!fnOrigCreateSwapChainForHwnd)
-			HookFactory2CreateSwapChainMethods(dxgiFactory);
+		HookFactory2CreateSwapChainMethods(dxgiFactory);
 	}
 
 	LogInfo("  CreateDXGIFactory returned factory = %p, result = %x\n", *ppFactory, hr);
@@ -1090,8 +1093,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory1(REFIID riid, void **ppFactory1)
 		return hr;
 	}
 
-	if (!fnOrigCreateSwapChain)
-		HookCreateSwapChain(*ppFactory1);
+	HookCreateSwapChain(*ppFactory1);
 
 	// With the addition of the platform_update, we need to allow for specifically
 	// creating a DXGIFactory2 instead of DXGIFactory1.  We want to always upcast
@@ -1107,8 +1109,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory1(REFIID riid, void **ppFactory1)
 		*ppFactory1 = (void*)dxgiFactory;
 		LogInfo("  Upcast QueryInterface(IDXGIFactory2) returned result = %x, factory = %p\n", res, dxgiFactory);
 
-		if (!fnOrigCreateSwapChainForHwnd)
-			HookFactory2CreateSwapChainMethods(dxgiFactory);
+		HookFactory2CreateSwapChainMethods(dxgiFactory);
 	}
 
 	LogInfo("  CreateDXGIFactory1 returned factory = %p, result = %x\n", *ppFactory1, hr);
@@ -1155,8 +1156,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFa
 		return hr;
 	}
 
-	if (!fnOrigCreateSwapChain)
-		HookCreateSwapChain(*ppFactory2);
+	HookCreateSwapChain(*ppFactory2);
 
 	// We still upcast, even in CreateDXGIFactory2, because the game could
 	// have passed a lower version riid, and this way is safer. The version
@@ -1175,8 +1175,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFa
 		*ppFactory2 = (void*)dxgiFactory;
 		LogInfo("  Upcast QueryInterface(IDXGIFactory2) returned result = %x, factory = %p\n", res, dxgiFactory);
 
-		if (!fnOrigCreateSwapChainForHwnd)
-			HookFactory2CreateSwapChainMethods(dxgiFactory);
+		HookFactory2CreateSwapChainMethods(dxgiFactory);
 	}
 
 	LogInfo("  CreateDXGIFactory2 returned factory = %p, result = %x\n", *ppFactory2, hr);

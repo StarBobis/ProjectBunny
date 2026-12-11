@@ -3,7 +3,7 @@
   "branch": "master",
   "baseline": "44378b1b3694bc28c0488f78f2d346f38a4f50d0",
   "baselineEvidence": "43/45 DX11 C/C++ files byte-identical at 7ee05173 and 44378b1b; ResourceHash.h adds const find_ptr; ResourceHash.cpp fixes two log formats. 44378b1b only changes upstream release workflow.",
-  "observedTip": "578ee04c9a4921e015fccf30e8c9b552956c8490",
+  "observedTip": "eee4e2afae0c3b1fd2950572a59e23d6309f7c1d",
   "commits": [
     {
       "sha": "4269c75ba3ac9d5775771a190121daa5a292d664",
@@ -8308,6 +8308,178 @@
       "adaptation": "The lexer extraction was reviewed at b0ed4b59. No merge-only changes.",
       "validation": {
         "review": "git show --remerge-diff 578ee04c; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
+      }
+    },
+    {
+      "sha": "9bc9b468e21f3f3f856e62056ba029e17f884736",
+      "status": "pending",
+      "subject": "Fix: Disable COMDAT folding optimization",
+      "files": [
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/d3d12.cpp"
+      ],
+      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "validation": {
+        "inventory": "git diff --name-only 9bc9b468^1 9bc9b468",
+        "port": "Pending adaptation and validation."
+      }
+    },
+    {
+      "sha": "a2e2080fc0cdc5608fa411db54a3509a55cb7435",
+      "status": "pending",
+      "subject": "Count resource bind calls per frame",
+      "files": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/profiling.cpp",
+        "DirectX11/profiling.h"
+      ],
+      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "validation": {
+        "inventory": "git diff --name-only a2e2080f^1 a2e2080f",
+        "port": "Pending adaptation and validation."
+      }
+    },
+    {
+      "sha": "16ed4dafd28a9ef3a7d741ad26fad7ad259eb91e",
+      "status": "pending",
+      "subject": "Add slot cache for shader input bindings",
+      "files": [
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/DirectX11.vcxproj.filters",
+        "DirectX11/HackerContext.h",
+        "DirectX11/SlotCache.cpp",
+        "DirectX11/SlotCache.h"
+      ],
+      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "validation": {
+        "inventory": "git diff --name-only 16ed4daf^1 16ed4daf",
+        "port": "Pending adaptation and validation."
+      }
+    },
+    {
+      "sha": "edd691e43fb1fd9796397c48beb85ded686a1728",
+      "status": "pending",
+      "subject": "Route command list slot access through slot cache",
+      "files": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h"
+      ],
+      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "validation": {
+        "inventory": "git diff --name-only edd691e4^1 edd691e4",
+        "port": "Pending adaptation and validation."
+      }
+    },
+    {
+      "sha": "ad622ceaf486530beb5ab7880fbef059dadfddec",
+      "status": "pending",
+      "subject": "Track outputs with a generation counter",
+      "files": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/SlotCache.cpp",
+        "DirectX11/SlotCache.h"
+      ],
+      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "validation": {
+        "inventory": "git diff --name-only ad622cea^1 ad622cea",
+        "port": "Pending adaptation and validation."
+      }
+    },
+    {
+      "sha": "c0f2f10e1c973858fa9a10650f5123a97ede047c",
+      "status": "pending",
+      "subject": "Send slot cache once per draw scope",
+      "files": [
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h",
+        "DirectX11/HackerContext.cpp",
+        "DirectX11/SlotCache.h"
+      ],
+      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "validation": {
+        "inventory": "git diff --name-only c0f2f10e^1 c0f2f10e",
+        "port": "Pending adaptation and validation."
+      }
+    },
+    {
+      "sha": "f0862fa91bd70be76841cb53df71db7a981a523a",
+      "status": "pending",
+      "subject": "Defer stale SRV rebinds to the batched flush",
+      "files": [
+        "DirectX11/SlotCache.cpp"
+      ],
+      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "validation": {
+        "inventory": "git diff --name-only f0862fa9^1 f0862fa9",
+        "port": "Pending adaptation and validation."
+      }
+    },
+    {
+      "sha": "c1a10213b1bdce38b03072dd81625c2c35fe3b3a",
+      "status": "pending",
+      "subject": "Describe deferred stale SRV rebinds",
+      "files": [
+        "DirectX11/SlotCache.h"
+      ],
+      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "validation": {
+        "inventory": "git diff --name-only c1a10213^1 c1a10213",
+        "port": "Pending adaptation and validation."
+      }
+    },
+    {
+      "sha": "791347b6984aa1f78b521df7b77b09812d03371c",
+      "status": "pending",
+      "subject": "Warn about input/output bind conflicts in INI",
+      "files": [
+        "DirectX11/BindHazards.cpp",
+        "DirectX11/BindHazards.h",
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/DirectX11.vcxproj.filters",
+        "DirectX11/IniHandler.cpp"
+      ],
+      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "validation": {
+        "inventory": "git diff --name-only 791347b6^1 791347b6",
+        "port": "Pending adaptation and validation."
+      }
+    },
+    {
+      "sha": "8e1bd5f254265b44dbe26c6d3fe4f1c615fad3f5",
+      "status": "pending",
+      "subject": "Reset bind hazards on dynamic and mutated pools",
+      "files": [
+        "DirectX11/BindHazards.cpp"
+      ],
+      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "validation": {
+        "inventory": "git diff --name-only 8e1bd5f2^1 8e1bd5f2",
+        "port": "Pending adaptation and validation."
+      }
+    },
+    {
+      "sha": "eee4e2afae0c3b1fd2950572a59e23d6309f7c1d",
+      "status": "pending",
+      "subject": "Merge pull request #89 from Satan1c/cache/pending-binds",
+      "files": [
+        "DirectX11/BindHazards.cpp",
+        "DirectX11/BindHazards.h",
+        "DirectX11/CommandList.cpp",
+        "DirectX11/CommandList.h",
+        "DirectX11/DirectX11.vcxproj",
+        "DirectX11/DirectX11.vcxproj.filters",
+        "DirectX11/HackerContext.cpp",
+        "DirectX11/HackerContext.h",
+        "DirectX11/IniHandler.cpp",
+        "DirectX11/SlotCache.cpp",
+        "DirectX11/SlotCache.h",
+        "DirectX11/profiling.cpp",
+        "DirectX11/profiling.h"
+      ],
+      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "validation": {
+        "inventory": "git diff --name-only eee4e2af^1 eee4e2af",
+        "port": "Pending adaptation and validation."
       }
     }
   ],

@@ -1,6 +1,7 @@
 #include <Windows.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <dxgi1_2.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <array>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -118,6 +120,77 @@ public:
     }
     ~ProxyOverlayWindow() { if (handle) DestroyWindow(handle); }
 };
+
+int exercise_concurrent_factories(const wchar_t* library)
+{
+    HMODULE proxy = LoadLibraryExW(library, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    check(proxy != nullptr, "load proxy for concurrent DXGI factories");
+    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+    auto create_factory = reinterpret_cast<decltype(&CreateDXGIFactory)>(GetProcAddress(dxgi, "CreateDXGIFactory"));
+    auto create_factory1 = reinterpret_cast<decltype(&CreateDXGIFactory1)>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+    auto create_device = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(proxy, "D3D11CreateDevice"));
+    check(create_factory && create_factory1 && create_device, "resolve DXGI factories and DX11 device creation");
+
+    ComPtr<IDXGIFactory> first;
+    ComPtr<IDXGIFactory1> second;
+    std::promise<void> ready, start;
+    auto ready_signal = ready.get_future();
+    auto start_signal = start.get_future();
+    auto worker = std::async(std::launch::async, [&] {
+        ready.set_value();
+        start_signal.wait();
+        return create_factory1(IID_PPV_ARGS(&second));
+    });
+    ready_signal.wait();
+    start.set_value();
+    HRESULT result = create_factory(IID_PPV_ARGS(&first));
+    check(SUCCEEDED(worker.get()) && SUCCEEDED(result), "concurrent factory creation succeeds");
+
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    check(SUCCEEDED(create_device(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+        D3D11_SDK_VERSION, &device, nullptr, &context)), "create WARP device after factory installation");
+    for (IDXGIFactory* factory : {first.Get(), static_cast<IDXGIFactory*>(second.Get())}) {
+        ComPtr<IDXGIFactory2> factory2;
+        check(SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory2))), "query window swap chain factory");
+        ProxyOverlayWindow window;
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = 640;
+        desc.Height = 360;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        ComPtr<IDXGISwapChain1> chain;
+        check(FAILED(factory2->CreateSwapChainForHwnd(device.Get(), window.handle, &desc, nullptr, nullptr, &chain))
+            && !chain, "zero buffer count preserves the native swap chain failure");
+        desc.BufferCount = 2;
+        check(SUCCEEDED(factory2->CreateSwapChainForHwnd(device.Get(), window.handle, &desc, nullptr, nullptr, &chain))
+            && chain, "create window swap chain after a rejected descriptor");
+        check(belongs_to_proxy((*reinterpret_cast<void***>(chain.Get()))[8], proxy),
+            "both factories return a swap chain with proxy Present");
+        check(SUCCEEDED(chain->Present(0, 0)), "present a frame through each factory's swap chain");
+    }
+    return 0;
+}
+
+void verify_factory_install_log(const std::filesystem::path& fixture)
+{
+    const std::array<std::string, 4> methods = {
+        "IDXGIFactory->CreateSwapChain", "IDXGIFactory2->CreateSwapChainForHwnd",
+        "IDXGIFactory2->CreateSwapChainForCoreWindow", "IDXGIFactory2->CreateSwapChainForComposition"
+    };
+    std::array<unsigned, 4> installs{};
+    std::ifstream log(fixture / L"d3d11_log.txt");
+    check(log.is_open(), "open factory installation diagnostics");
+    for (std::string line; std::getline(log, line);) {
+        for (size_t i = 0; i < methods.size(); ++i) {
+            if (line == "  Successfully installed " + methods[i] + " hook.") ++installs[i];
+        }
+    }
+    for (unsigned count : installs) check(count == 1, "each factory method is installed exactly once");
+}
+
 void exercise_overlay(HMODULE proxy)
 {
     ProxyOverlayWindow window;
@@ -687,26 +760,20 @@ int run_parent(const wchar_t* library, const wchar_t* root)
     check(std::filesystem::create_directory(fixture), "create exclusive proxy fixture without overwriting files");
     const auto copied = fixture / L"d3d11.dll";
     std::filesystem::copy_file(library, copied);
-    {
-        std::ofstream ini(fixture / L"d3dx.ini", std::ios::binary);
-        ini << "[Logging]\ncalls=0\ndebug=0\n[System]\nallow_platform_update=1\n[Hunting]\nhunting=1\n[Constants]\nx=1\n";
-        check(ini.good(), "write owned isolated proxy configuration");
-    }
     wchar_t executable[MAX_PATH]{};
     check(GetModuleFileNameW(nullptr, executable, MAX_PATH) != 0, "locate proxy smoke executable");
     const ULONGLONG deadline = GetTickCount64() + 20000;
-    for (const auto* mode : {L"--child", L"--child-native-control", L"--child-hook-all", L"--child-denied-qi"}) {
-        if (std::wstring(mode) == L"--child-hook-all") {
-            std::ofstream ini(fixture / L"d3dx.ini",std::ios::binary | std::ios::trunc);
-            ini << "[Logging]\ncalls=0\ndebug=0\n[System]\nallow_platform_update=1\nhook=all\n[Hunting]\nhunting=1\n[Constants]\nx=1\n";
+    for (const auto* mode : {L"--child-factories", L"--child", L"--child-native-control", L"--child-hook-all", L"--child-denied-qi"}) {
+        const std::wstring child_mode(mode);
+        const bool check_factories = child_mode == L"--child-factories";
+        {
+            std::ofstream ini(fixture / L"d3dx.ini", std::ios::binary);
+            ini << "[Logging]\ncalls=" << check_factories << "\ndebug=0\n[System]\nallow_platform_update="
+                << (child_mode != L"--child-denied-qi") << '\n';
+            if (child_mode == L"--child-hook-all") ini << "hook=all\n";
+            ini << "[Hunting]\nhunting=1\n[Constants]\nx=1\n";
             ini.close();
-            check(!ini.fail(),"write owned native-routing configuration");
-        }
-        if (std::wstring(mode) == L"--child-denied-qi") {
-            std::ofstream ini(fixture / L"d3dx.ini",std::ios::binary | std::ios::trunc);
-            ini << "[Logging]\ncalls=0\ndebug=0\n[System]\nallow_platform_update=0\n[Hunting]\nhunting=1\n[Constants]\nx=1\n";
-            ini.close();
-            check(!ini.fail(),"write owned disabled-platform configuration");
+            check(!ini.fail(), "write isolated proxy configuration");
         }
         check(GetTickCount64() < deadline,"proxy children remain within aggregate timeout");
         std::wstring command = L"\"" + std::wstring(executable) + L"\" " + mode + L" \"" + copied.wstring() + L"\"";
@@ -729,6 +796,7 @@ int run_parent(const wchar_t* library, const wchar_t* root)
         CloseHandle(process.hProcess);
         std::fprintf(stderr, "proxy child exit=%08lx wait=%08lx fixture=%ls\n", code, wait, fixture.c_str());
         check(wait == WAIT_OBJECT_0 && obtained && code == 0, "proxy child completes successfully within timeout");
+        if (check_factories) verify_factory_install_log(fixture);
     }
     // Only remove this process's exclusively created fixture after child exit.
     check(std::filesystem::weakly_canonical(fixture).parent_path() == base,
@@ -744,6 +812,7 @@ int wmain(int argc, wchar_t** argv)
     try {
         check(argc == 3, "expected proxy DLL path and fixture parent, or --child and DLL path");
         const std::wstring mode(argv[1]);
+        if (mode == L"--child-factories") return exercise_concurrent_factories(argv[2]);
         if (mode == L"--mcp-live") return serve_mcp_fixture(argv[2]);
         if (mode == L"--mcp-provenance") return serve_mcp_fixture(argv[2], true);
         if (mode == L"--mcp-alternating") return serve_mcp_alternating_fixture(argv[2]);
