@@ -213,6 +213,72 @@ struct DescriptorHeapRecord
 	std::vector<std::vector<UINT64>> slotHistoryEpochs;
 	UINT64 slotHistorySession = 0;
 	volatile LONG64 liveSlots = 0;
+	static constexpr UINT LiveBlockShift = 8;
+	static constexpr UINT LiveBlockSlots = 1u << LiveBlockShift;
+	std::unique_ptr<std::atomic<uint16_t>[]> liveBlockCounts;
+	UINT liveBlockCountSize = 0;
+	std::unique_ptr<std::atomic<uint64_t>[]> liveSlotBits;
+	UINT liveSlotWordCount = 0;
+
+	void EnsureLiveBlockCounts()
+	{
+		if (liveBlockCountSize || !desc.NumDescriptors)
+			return;
+		const UINT blocks = (desc.NumDescriptors + LiveBlockSlots - 1) >> LiveBlockShift;
+		liveBlockCounts = std::make_unique<std::atomic<uint16_t>[]>(blocks);
+		for (UINT i = 0; i < blocks; ++i)
+			liveBlockCounts[i].store(0, std::memory_order_relaxed);
+		liveBlockCountSize = blocks;
+		const UINT words = (desc.NumDescriptors + 63u) >> 6;
+		liveSlotBits = std::make_unique<std::atomic<uint64_t>[]>(words);
+		for (UINT i = 0; i < words; ++i)
+			liveSlotBits[i].store(0, std::memory_order_relaxed);
+		liveSlotWordCount = words;
+	}
+
+	uint16_t ReadLiveBlockCount(UINT slot) const
+	{
+		const UINT block = slot >> LiveBlockShift;
+		if (!liveBlockCounts || block >= liveBlockCountSize)
+			return 0;
+		return liveBlockCounts[block].load(std::memory_order_relaxed);
+	}
+
+	bool HasLiveSlotBit(UINT slot) const
+	{
+		const UINT word = slot >> 6;
+		if (!liveSlotBits || word >= liveSlotWordCount)
+			return false;
+		return (liveSlotBits[word].load(std::memory_order_acquire) & (1ull << (slot & 63u))) != 0;
+	}
+
+	bool HasAnyLiveSlotBitInRange(UINT startSlot, UINT count) const
+	{
+		if (!liveSlotBits || !count || startSlot >= desc.NumDescriptors)
+			return false;
+		const UINT clampedEnd = (count > desc.NumDescriptors - startSlot)
+			? (desc.NumDescriptors - 1u)
+			: (startSlot + count - 1u);
+		const UINT firstWord = startSlot >> 6;
+		const UINT lastWord = clampedEnd >> 6;
+		if (firstWord >= liveSlotWordCount)
+			return false;
+		const UINT limitWord = lastWord < liveSlotWordCount ? lastWord : (liveSlotWordCount - 1u);
+		const uint64_t firstMask = ~0ull << (startSlot & 63u);
+		const uint64_t lastMask = (limitWord == lastWord)
+			? (~0ull >> (63u - (clampedEnd & 63u)))
+			: ~0ull;
+		if (firstWord == limitWord) {
+			return (liveSlotBits[firstWord].load(std::memory_order_acquire) & (firstMask & lastMask)) != 0;
+		}
+		if ((liveSlotBits[firstWord].load(std::memory_order_acquire) & firstMask) != 0)
+			return true;
+		for (UINT w = firstWord + 1u; w < limitWord; ++w) {
+			if (liveSlotBits[w].load(std::memory_order_acquire) != 0)
+				return true;
+		}
+		return (liveSlotBits[limitWord].load(std::memory_order_acquire) & lastMask) != 0;
+	}
 
 	bool IsMaterialized() const
 	{

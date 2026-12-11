@@ -71,7 +71,8 @@ void DX12ModRetirePresentResources();
 bool DX12ModMayNeedPreSkinIaViewExpansion(
 	const D3D12_VERTEX_BUFFER_VIEW *views, const bool *hasViews, UINT count);
 bool DX12ModShouldProbePreSkinningForCs(uint64_t computeShaderHash);
-bool DX12ModTryCapturePaletteOnly(ID3D12GraphicsCommandList *commandList, uint64_t computeShaderHash);
+bool DX12ModTryCapturePaletteOnly(
+	ID3D12GraphicsCommandList *commandList, uint64_t computeShaderHash, const std::array<UINT, 3> &groups, bool *skipOriginalDispatch);
 bool DX12ModShouldTrackPreSkinBindingsForCs(uint64_t computeShaderHash);
 class DX12PreSkinDispatchOverride;
 void DX12ModStoreCachedPreSkinningUavMatch(
@@ -347,6 +348,8 @@ bool DX12ModHasUnenumerablePreSkinRedirectTargets();
 // retarget. A superset of what that resolver can match, never a subset.
 bool DX12ModMayNeedPreSkinOutputResizeRedirect(
 	const D3D12_VERTEX_BUFFER_VIEW *views, const bool *hasViews, UINT count);
+bool DX12ModMayNeedPreSkinIaRedirectForViews(
+	const D3D12_VERTEX_BUFFER_VIEW *views, UINT count);
 UINT64 DX12ModGetPreSkinOutputResizeGeneration();
 void DX12ModForgetPreSkinOutputResizesForCommandList(
 	ID3D12GraphicsCommandList *commandList);

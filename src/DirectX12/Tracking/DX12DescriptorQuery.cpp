@@ -652,7 +652,7 @@ bool DX12FindNativePaletteView(SIZE_T cpuHandle, DX12DescriptorSummary *summary)
 		return false;
 	DescriptorRecord record;
 	if (!DX12DescriptorHeapShadowUtils::ReadDescriptorFromSlot(
-			cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &record))
+			cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &record) || record.staticReplacement)
 		return false;
 	FillDescriptorSummary(summary, record, false, false, false);
 	UINT64 generation = 0;

@@ -41,26 +41,67 @@ class DX12DescriptorSlotArrayUtils
 public:
 static LONG64 ReadLiveSlots(const DescriptorHeapRecord *heap)
 {
-	return heap ? InterlockedCompareExchange64(
-		const_cast<volatile LONG64*>(&heap->liveSlots), 0, 0) : 0;
+	if (!heap)
+		return 0;
+	return std::atomic_ref<LONG64>(*const_cast<LONG64 *>(&heap->liveSlots))
+		.load(std::memory_order_relaxed);
 }
 
 static void SetLiveSlots(DescriptorHeapRecord *heap, LONG64 value)
 {
-	if (heap)
-		InterlockedExchange64(&heap->liveSlots, value);
+	if (!heap)
+		return;
+	InterlockedExchange64(&heap->liveSlots, value);
+	if (value == 0) {
+		if (heap->liveBlockCounts) {
+			for (UINT i = 0; i < heap->liveBlockCountSize; ++i)
+				heap->liveBlockCounts[i].store(0, std::memory_order_relaxed);
+		}
+		if (heap->liveSlotBits) {
+			for (UINT i = 0; i < heap->liveSlotWordCount; ++i)
+				heap->liveSlotBits[i].store(0, std::memory_order_release);
+		}
+	}
 }
 
-static void IncrementLiveSlots(DescriptorHeapRecord *heap)
-{
-	if (heap)
-		InterlockedIncrement64(&heap->liveSlots);
-}
-
-static void DecrementLiveSlots(DescriptorHeapRecord *heap)
+static void IncrementLiveSlots(DescriptorHeapRecord *heap, UINT slot = UINT_MAX)
 {
 	if (!heap)
 		return;
+	InterlockedIncrement64(&heap->liveSlots);
+	if (slot != UINT_MAX) {
+		if (heap->liveSlotBits) {
+			const UINT word = slot >> 6;
+			if (word < heap->liveSlotWordCount)
+				heap->liveSlotBits[word].fetch_or(1ull << (slot & 63u), std::memory_order_release);
+		}
+		if (heap->liveBlockCounts) {
+			const UINT block = slot >> DescriptorHeapRecord::LiveBlockShift;
+			if (block < heap->liveBlockCountSize)
+				heap->liveBlockCounts[block].fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+}
+
+static void DecrementLiveSlots(DescriptorHeapRecord *heap, UINT slot = UINT_MAX)
+{
+	if (!heap)
+		return;
+	if (slot != UINT_MAX) {
+		if (heap->liveSlotBits) {
+			const UINT word = slot >> 6;
+			if (word < heap->liveSlotWordCount)
+				heap->liveSlotBits[word].fetch_and(~(1ull << (slot & 63u)), std::memory_order_release);
+		}
+		if (heap->liveBlockCounts) {
+			const UINT block = slot >> DescriptorHeapRecord::LiveBlockShift;
+			if (block < heap->liveBlockCountSize) {
+				uint16_t cur = heap->liveBlockCounts[block].load(std::memory_order_relaxed);
+				while (cur > 0 && !heap->liveBlockCounts[block].compare_exchange_weak(
+						cur, static_cast<uint16_t>(cur - 1), std::memory_order_relaxed)) {}
+			}
+		}
+	}
 	LONG64 current = ReadLiveSlots(heap);
 	while (current > 0) {
 		const LONG64 observed = InterlockedCompareExchange64(
@@ -236,7 +277,7 @@ static StoreCurrentSlotResult StoreCurrentRecordIfChanged(
 	CopyRecordValueForSlot(access.value, source, destCpuHandle);
 	if (!access.occupied) {
 		*access.occupancy = 1;
-		IncrementLiveSlots(heap);
+		IncrementLiveSlots(heap, slot);
 	}
 	return StoreCurrentSlotResult::Stored;
 }
@@ -306,7 +347,7 @@ static CopyCurrentSlotResult CopyChunkedSlotIfChanged(
 	CopyRecordValueForSlot(dest.value, *src.value, destCpuHandle);
 	if (!dest.occupied) {
 		*dest.occupancy = 1;
-		IncrementLiveSlots(destHeap);
+		IncrementLiveSlots(destHeap, destSlot);
 	}
 	return CopyCurrentSlotResult::Changed;
 }
@@ -321,7 +362,7 @@ static bool EraseCurrentRecord(DescriptorHeapRecord *heap, UINT slot, bool chunk
 	const DX12DescriptorHistoryWrite history(*heap, slot, access.value, nullptr);
 	*access.value = DescriptorRecord();
 	*access.occupancy = 0;
-	DecrementLiveSlots(heap);
+	DecrementLiveSlots(heap, slot);
 	return true;
 }
 

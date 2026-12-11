@@ -155,7 +155,7 @@ void Configure(const Ini &ini, bool huntingHudOnly, bool reload = false)
 	// overwritten while heap tracking was disabled.
 	if (palettePolicy) {
 		active |= NativePalettePolicy;
-		active &= ~(Bit(Gate::DescriptorLogical) | Bit(Gate::DescriptorMirror));
+		active &= ~Bit(Gate::DescriptorLogical);
 		if (!reload || (previous & paletteViews))
 			active |= paletteViews;
 	}
@@ -176,10 +176,12 @@ void Configure(const Ini &ini, bool huntingHudOnly, bool reload = false)
 		(!previouslyDeferred || logical);
 	if (logical)
 		active |= LogicalContinuous;
-	else
-		active &= ~(Bit(Gate::ModStaticSrv) |
-			Bit(Gate::ModPreskinApply) | Bit(Gate::ModPreskinPreload) |
+	else {
+		if (!(active & paletteViews))
+			active &= ~Bit(Gate::ModStaticSrv);
+		active &= ~(Bit(Gate::ModPreskinApply) | Bit(Gate::ModPreskinPreload) |
 			Bit(Gate::MirrorDeferCbv));
+	}
 	if (logicalViews)
 		active |= LogicalViewsContinuous;
 	else {
@@ -191,7 +193,7 @@ void Configure(const Ini &ini, bool huntingHudOnly, bool reload = false)
 		active |= MirrorContinuous;
 	else
 		active &= ~(Bit(Gate::ModPreskinApply) | Bit(Gate::ModPreskinPreload));
-	if (!logical || !mirror)
+	if ((!logical && !(active & paletteViews)) || !mirror)
 		active &= ~Bit(Gate::ModDrawSrvLegacy);
 	if (!DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed))
 		active &= ~(Bit(Gate::ModDrawSrvDirect) | Bit(Gate::ModDrawSrvStrict));

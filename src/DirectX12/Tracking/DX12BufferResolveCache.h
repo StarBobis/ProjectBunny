@@ -49,6 +49,7 @@ extern std::shared_mutex gDescriptorHistoryLock;
 extern std::vector<RootSignatureRecord> gRootSignatures;
 void DX12StoreRootSignatureRecord(RootSignatureRecord record);
 extern std::vector<std::shared_ptr<DescriptorHeapRecord>> gDescriptorHeaps;
+extern std::atomic<uint64_t> gDescriptorHeapRetireGeneration;
 extern std::vector<size_t> gFreeDescriptorHeapSlots;
 extern std::unordered_map<ID3D12RootSignature*, size_t> gRootSignatureByPtr;
 extern std::unordered_map<ID3D12DescriptorHeap*, size_t> gDescriptorHeapByPtr;

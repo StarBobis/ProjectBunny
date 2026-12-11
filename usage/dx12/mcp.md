@@ -98,7 +98,7 @@ Mod 键可以用 `tap`、`press` 和 `release`。对 Hold 键使用一对 press/
 
 F8 和 MCP 的帧抓取需要启用 `descriptor_history`，从下一个 Present 边界开始记录一帧的描述符历史。关闭常态 CBV 记录后，抓取仍可使用连续记录的 SRV、UAV 等视图元数据。历史以捕获开始时可用的视图为起点，未记录的绑定可能显示为未知。
 
-给使用原生 GPU 骨骼快照和贴图直绑的模组设置 `descriptor_native_palette_views = 1` 时，DX12 关闭全局槽记录和物理镜像，保留原生骨骼生产者需要的缓冲 SRV、UAV 槽信息。该模式在启动时确定。通过 F10 关闭 `descriptor_heap` 后，需重启游戏才能恢复原生视图跟踪。任意描述符槽匹配、旧贴图换绑和完整 F8 使用常规模式。
+给使用原生 GPU 骨骼快照和贴图直绑的模组设置 `descriptor_native_palette_views = 1` 时，DX12 关闭全局逻辑槽记录，保留原生骨骼生产者需要的缓冲 SRV、UAV 槽信息。默认开启的物理镜像支持绘制时的贴图换绑，可通过 `descriptor_mirror = 0` 关闭。该模式在启动时确定。通过 F10 关闭 `descriptor_heap` 后，需重启游戏才能恢复原生视图跟踪。任意描述符槽匹配和完整 F8 使用常规模式。
 
 `dx12_frame_timeline` 读取 F8 中的 draw/dispatch 顺序、命令列表、PSO、着色器、资源与输出绑定，并统计各阶段着色器关联的调用次数。`dx12_bindings(call_index=...)` 可分页查看某次调用的全部已记录绑定。`dx12_command_list_execution` 用 resource_trace 的 submit 事件号读取该次提交中的录制步骤，包括 GPU 拷贝、资源转换、PSO 和输出设置。
 

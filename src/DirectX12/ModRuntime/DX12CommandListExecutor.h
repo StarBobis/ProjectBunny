@@ -891,9 +891,11 @@ public:
 			if (mOrderedGraphicsSrvPatches && std::any_of(mOrderedGraphicsSrvPatches->begin(), mOrderedGraphicsSrvPatches->end(), matches))
 				std::erase_if(WritableOrderedSrvPatches(), matches);
 		};
+		const bool useLayoutDirectSrv = mUseDirectDrawLayout ||
+			(!DX12StageGates::CompleteLogicalViews() && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy));
 		const auto unbind = [&] {
 			discardSlotPatch();
-			if (mUseDirectDrawLayout && mReplacement)
+			if (useLayoutDirectSrv && mReplacement)
 				DX12QueueDirectDrawTexture(mDevice, mCommandList, target, L"null", mReloadGeneration, mOrderedGraphicsSrvPatches);
 			else
 				QueueGraphicsSrv(target, L"null", {});
@@ -909,7 +911,7 @@ public:
 				unbind();
 			return true;
 		}
-		if (graphicsSrv && mUseDirectDrawLayout && mReplacement) {
+		if (graphicsSrv && useLayoutDirectSrv && mReplacement) {
 			const bool queued = DX12QueueDirectDrawTexture(mDevice, mCommandList, target, source,
 				mReloadGeneration, mOrderedGraphicsSrvPatches);
 			if (queued || !preserveSrvOnNull) {

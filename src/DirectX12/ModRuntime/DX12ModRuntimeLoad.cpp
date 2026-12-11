@@ -238,7 +238,8 @@ uint64_t GetPreSkinCsHash(const Bunny::TextureOverrideConfig &config)
 bool IsComputePreSkinTextureOverride(const Bunny::TextureOverrideConfig &config)
 {
 	return config.hasCsHash && !config.preSkinMatchCsSrvHashes.empty() &&
-		(!config.preSkinCsSrvResources.empty() || config.nativePaletteDrawCapture);
+		(!config.preSkinCsSrvResources.empty() || config.nativePaletteDrawCapture ||
+		 !config.nativePreSkinCommandList.empty());
 }
 
 
@@ -1898,7 +1899,7 @@ bool DX12ModRuntimeLoad(
 	Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides, &iniLoad.warnings);
 	const bool nativePaletteTracking = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
 		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
-			return config.nativePaletteDrawCapture &&
+			return (config.nativePaletteDrawCapture || !config.nativePreSkinCommandList.empty()) &&
 				IsComputePreSkinTextureOverride(config);
 		});
 	});
@@ -2068,8 +2069,15 @@ bool DX12ModRuntimeLoad(
 		TextureOverridesHaveDrawSrvReplacement(textureOverrides);
 	bool computeRegexCommands = false;
 	bool dispatchResourceBindings = false;
+	std::vector<std::wstring> extraDispatchRoots;
+	for (const auto &bucket : textureOverrides) {
+		for (const auto &config : bucket.second) {
+			if (!config.nativePreSkinCommandList.empty())
+				extraDispatchRoots.push_back(config.nativePreSkinCommandList);
+		}
+	}
 	auto dispatchPrograms = DX12CompileDispatchPrograms(iniLoad.document, shaderOverrides, shaderRegexes,
-		customShaderElements, frameLimits, computeRegexCommands, dispatchResourceBindings);
+		customShaderElements, frameLimits, computeRegexCommands, dispatchResourceBindings, extraDispatchRoots);
 	bool hasExecutableShaderRegexes = computeRegexCommands ||
 		ShaderRegexesHaveExecutableGroup(shaderRegexes, !textureOverrides.empty());
 	bool hasShaderIaTextureOverrideTriggers =

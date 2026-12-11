@@ -2106,6 +2106,9 @@ public:
 	uint32_t nativePaletteGpuPeerRole = 0;
 	std::wstring nativePaletteRecording;
 	std::wstring nativePreviousPaletteRecording;
+	std::wstring nativePreSkinCommandList;
+	std::wstring nativePreSkinPaletteResource;
+	std::wstring nativePreSkinOutputResource;
 	uint32_t nativePaletteSrvSlot = 2;
 	uint32_t nativePaletteSrvSpace = 0;
 	// Unconditional replacement resource for "this = X" written at the top
@@ -2626,6 +2629,21 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			if (key == L"cs_palette_recording" || key == L"cs_palette_previous_recording") {
 				auto &name = key == L"cs_palette_recording" ? config.nativePaletteRecording : config.nativePreviousPaletteRecording;
 				name = MigotoTextureOverrideParserText::ResolveResourceReference(entry.value, entry.iniNamespace);
+				continue;
+			}
+			if (key == L"cs_preskin_command_list") {
+				config.nativePreSkinCommandList = IniDocumentText::ResolveNamespacedSectionReference(
+					IniDocumentText::Trim(entry.value), L"CommandList", entry.iniNamespace);
+				continue;
+			}
+			if (key == L"cs_preskin_palette_resource") {
+				config.nativePreSkinPaletteResource = MigotoTextureOverrideParserText::ResolveResourceReference(
+					IniDocumentText::Trim(entry.value), entry.iniNamespace);
+				continue;
+			}
+			if (key == L"cs_preskin_output_resource") {
+				config.nativePreSkinOutputResource = MigotoTextureOverrideParserText::ResolveResourceReference(
+					IniDocumentText::Trim(entry.value), entry.iniNamespace);
 				continue;
 			}
 			if (key == L"cs_palette_srv_slot") {

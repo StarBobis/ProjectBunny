@@ -65,6 +65,13 @@ struct DX12ComputeBufferSnapshot
 // An empty snapshot represents a null source. nullopt marks a non-usable binding.
 std::optional<DX12ComputeBufferSnapshot> DX12CaptureGameIaBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, UINT64 generation, const Bunny::CommandListAction &action);
+// Scoped to one named PreSkin invocation. Only an actual write in that
+// invocation can make its output eligible for IA redirection.
+struct DX12PreSkinComputeInvocation
+{
+	std::wstring paletteName, outputName;
+	DX12ComputeBufferSnapshot palette, output;
+};
 
 struct DX12RecordingComputeBuffer
 {
@@ -79,6 +86,7 @@ struct DX12RecordingComputeTexture;
 class DX12CustomComputeSession
 {
 public:
+	DX12PreSkinComputeInvocation *preSkin = nullptr;
 	Microsoft::WRL::ComPtr<ID3D12Resource> parameters;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> clearCpuHeap;
 	std::unordered_set<IUnknown *> retained;

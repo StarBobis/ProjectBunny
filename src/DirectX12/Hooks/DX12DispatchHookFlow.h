@@ -451,9 +451,12 @@ public:
 
 		DX12DispatchHookFlowGuard guard(InDispatchHookFlow);
 		DX12ModFlushDrawSrvReplacement(commandList);
-		if (DX12ModTryCapturePaletteOnly(commandList, dispatchDecision->computeShaderHash) ||
+		bool skipOriginalDispatch = false;
+		if (DX12ModTryCapturePaletteOnly(commandList, dispatchDecision->computeShaderHash,
+				{threadGroupCountX, threadGroupCountY, threadGroupCountZ}, &skipOriginalDispatch) ||
 			DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
-			issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			if (!skipOriginalDispatch)
+				issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			DX12ModRestorePreSkinningUavReplacement(commandList);
 			return;
 		}

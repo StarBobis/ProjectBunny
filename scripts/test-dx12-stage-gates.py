@@ -71,11 +71,16 @@ def verify_palette_reload(call, ini, startup):
     unchanged = reload_profile(call, ini, base)
     effective = {gate["key"] for gate in unchanged["items"] if gate["effective"]}
     mcp.require("descriptor_native_palette_views" in effective, unchanged)
+    mcp.require(unchanged["physical_mirror_reads"], unchanged)
+    mirror_off = reload_profile(call, ini, base + "descriptor_mirror = 0\n")
+    effective = {gate["key"] for gate in mirror_off["items"] if gate["effective"]}
+    mcp.require("descriptor_native_palette_views" in effective and not mirror_off["physical_mirror_reads"]
+                and "mod_draw_srv_legacy" not in effective, mirror_off)
     for setting in ("descriptor_heap = 0\n", "descriptor_heap = 1\n"):
         state = reload_profile(call, ini, base + setting)
         effective = {gate["key"] for gate in state["items"] if gate["effective"]}
-        mcp.require(not effective & {"descriptor_native_palette_views", "descriptor_logical", "descriptor_mirror",
-                                     "mod_preskin_probe"}, state)
+        mcp.require(not state["physical_mirror_reads"] and not effective &
+                    {"descriptor_native_palette_views", "descriptor_logical", "mod_preskin_probe", "mod_draw_srv_legacy"}, state)
 
 
 def probe(args, name, ini):
@@ -115,10 +120,10 @@ def probe(args, name, ini):
                 elif name == "native_palette":
                     mcp.require(gates["descriptor_native_palette_views"]["effective"] and
                                 not gates["descriptor_logical"]["effective"] and
-                                not gates["descriptor_mirror"]["effective"] and
+                                gates["descriptor_mirror"]["effective"] and gates["mod_draw_srv_legacy"]["effective"] and
                                 gates["mod_preskin_probe"]["effective"], gate_status)
                     mcp.require(not gate_status["logical_view_reads"] and
-                                not gate_status["physical_mirror_reads"], gate_status)
+                                gate_status["physical_mirror_reads"], gate_status)
                     timers = call("timing_background")
                     mcp.require(not timers["background"] and not timers["hud"], timers)
                     (work / "long-wait-test").touch()
@@ -174,8 +179,8 @@ def probe(args, name, ini):
                 elif name == "native_palette":
                     mcp.require({"CopyDescriptors.NativePalette", "CopyDescriptorsSimple.NativePalette"} <= stages,
                                 stages)
-                    mcp.require(not stages & {"CopyDescriptors.Record", "CopyDescriptorsSimple.Record",
-                                              "CopyDetail.MirrorSetup", "CopyDetail.MirrorDriver"}, stages)
+                    mcp.require({"CopyDetail.MirrorSetup", "CopyDetail.MirrorDriver"} <= stages, stages)
+                    mcp.require(not stages & {"CopyDescriptors.Record", "CopyDescriptorsSimple.Record"}, stages)
                     verify_palette_reload(call, work / "d3dx.ini", ini)
                 (work / "stop").touch()
                 mcp.require(target.wait(timeout=10) == 0, f"{name} workload did not stop cleanly")

@@ -10706,11 +10706,12 @@ void TestNativePaletteViewCoverage(ID3D12Device *device)
 	Require(palette.Parse(L"[DX12Gates]\ndescriptor_native_palette_views=1\n") &&
 		ordinary.Parse(L"[DX12Gates]\ndescriptor_mirror=0\n"), "parse descriptor modes");
 	Configure(palette, false);
-	Require(!CompleteLogicalViews() && !Enabled(Gate::DescriptorLogical) && !Enabled(Gate::DescriptorMirror) &&
+	Require(!CompleteLogicalViews() && !Enabled(Gate::DescriptorLogical) &&
+		Enabled(Gate::DescriptorMirror) && Enabled(Gate::ModDrawSrvLegacy) &&
 		Enabled(Gate::NativePaletteViews) && Enabled(Gate::ModPreskinProbe),
-		"palette input tracking keeps the producer hook independent of global descriptors");
+		"palette input tracking keeps the producer hook and draw SRV mirror independent of global logical descriptors");
 	Configure(ordinary, false, true);
-	Require(Enabled(Gate::NativePaletteViews) && !CompleteLogicalViews(),
+	Require(!Enabled(Gate::DescriptorMirror) && Enabled(Gate::NativePaletteViews) && !CompleteLogicalViews(),
 		"F10 does not change the view creation policy for existing heaps");
 
 	ComPtr<ID3D12Device> wrapped = device;
@@ -10739,7 +10740,7 @@ void TestNativePaletteViewCoverage(ID3D12Device *device)
 	D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
 	srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
 	srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-	srv.Buffer = {0, 16, 16};
+	srv.Buffer = {1, 15, 16};
 	D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
 	uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
 	uav.Buffer = {0, 16, 16};
@@ -10755,6 +10756,7 @@ void TestNativePaletteViewCoverage(ID3D12Device *device)
 	DX12DescriptorSummary view{};
 	Require(DX12FindNativePaletteView(slot(visible.Get(), 0).ptr, &view) &&
 		view.structureByteStride == 16 && view.huntHash, "copied native SRV is visible to the producer");
+	const UINT paletteHash = DX12HashDescriptorBufferView(&view, 0, view.viewSize);
 	Require(DX12FindNativePaletteView(slot(visible.Get(), 1).ptr, &view) &&
 		view.kind == "UAV" && view.resource == DX12WrapperRuntimeUtils::UnwrapResource(output.Get()),
 		"copied output UAV preserves resource identity");
@@ -10768,12 +10770,25 @@ void TestNativePaletteViewCoverage(ID3D12Device *device)
 
 	const auto config = std::filesystem::current_path() /
 		(L"sparse-palette-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+	const auto shaderPath = std::filesystem::path(config).replace_extension(L".cso");
+	constexpr char shaderSource[] =
+		"StructuredBuffer<uint4> palette:register(t0); RWStructuredBuffer<uint4> dst:register(u0);"
+		"[numthreads(1,1,1)] void main(){dst[0]=palette[0];}";
+	ComPtr<ID3DBlob> shader;
+	Check(D3DCompile(shaderSource, sizeof(shaderSource)-1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &shader, nullptr));
 	{
+		std::ofstream binary(shaderPath, std::ios::binary);
+		binary.write(static_cast<const char *>(shader->GetBufferPointer()), shader->GetBufferSize());
 		std::ofstream ini(config);
 		ini << "[ShaderOverridePalette]\nhash=0123456789abcdef\nchecktextureoverride=cs-t0\n"
-			"[TextureOverridePalette]\nhash=01234567\ncs_hash=0123456789abcdef\n"
-			"match_cs_t0_hash=abcdef01\ncs_palette_srv_slot=0\ncs_palette_capture_draw=1\n"
-			"cs_palette_gpu_history=1\n";
+			"[TextureOverridePalette]\nhash=01234567\ncs_hash=0123456789abcdef\nmatch_cs_t0_hash=" << std::hex << paletteHash <<
+			"\ncs_palette_srv_slot=0\ncs_preskin_palette_resource=ResourcePaletteInput\n"
+			"cs_preskin_command_list=CommandListSkin\ncs_preskin_output_resource=ResourceSkinned\nhandling=skip\n"
+			"[ResourcePaletteInput]\n[ResourceSkinned]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
+			"compute_scope=command_list\ncompute_full_write=1\n"
+			"[CommandListSkin]\nif thread_group_count_x == 2\nrun=CustomShaderSkin\nendif\n"
+			"[CustomShaderSkin]\ncs=" << shaderPath.filename().string() <<
+			"\ncs-t0=ResourcePaletteInput\ncs-u0=ResourceSkinned\ndispatch=1,1,1\n";
 	}
 	const bool loaded = DX12ModRuntimeLoad(config.c_str());
 	std::filesystem::remove(config);
@@ -10801,7 +10816,41 @@ void TestNativePaletteViewCoverage(ID3D12Device *device)
 		srvs.size() == 1 && uavs.size() == 1 &&
 		uavs.front().descriptor.resource == DX12WrapperRuntimeUtils::UnwrapResource(output.Get()),
 		"the actual producer collector resolves the native table in sparse mode");
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+	pipelineDesc.pRootSignature = DX12WrapperRuntimeUtils::UnwrapRootSignature(root.Get());
+	pipelineDesc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&pipeline)));
+	recording.list->SetPipelineState(pipeline.Get());
+	const std::array<UINT, 4> expected{41, 42, 43, 44};
+	void *mapped = nullptr;
+	const D3D12_RANGE noRead{};
+	Check(input->Map(0, &noRead, &mapped));
+	memset(mapped, 0, 48);
+	memcpy(static_cast<char *>(mapped) + 16, expected.data(), sizeof(expected));
+	input->Unmap(0, nullptr);
+
+	bool skipNative = false;
+	constexpr UINT64 producerHash = 0x0123456789abcdef;
+	Require(DX12ModTryCapturePaletteOnly(native, producerHash, {2, 1, 1}, &skipNative) && skipNative,
+		"a named PreSkin dispatch publishes its written output and honors handling=skip");
+	DX12PreSkinOutputResizeBinding redirect;
+	Require(DX12ModResolvePreSkinOutputResizeByGpuVa(native, output->GetGPUVirtualAddress(), &redirect) &&
+		redirect.resizedByteWidth == sizeof(expected), "IA resolves the buffer from this dispatch");
+	Require(DX12ModTryCapturePaletteOnly(native, producerHash, {1, 1, 1}, &skipNative) && !skipNative,
+		"a condition that issues no dispatch cannot skip the game using last invocation's output");
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(expected));
+	native->CopyBufferRegion(readback.Get(), 0, redirect.resizedResource, 0, sizeof(expected));
 	Check(recording.list->Close());
+	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	ID3D12CommandList *submitted[]{native};
+	queue->ExecuteCommandLists(1, submitted);
+	Drain(device, queue.Get());
+	Check(readback->Map(0, nullptr, &mapped));
+	const bool matched = memcmp(mapped, expected.data(), sizeof(expected)) == 0;
+	readback->Unmap(0, &noRead);
+	std::filesystem::remove(shaderPath);
+	Require(matched, "PreSkin reads a nonzero first element once and copies its result to the IA buffer");
 
 	const auto dest = slot(visible.Get(), 0);
 	const auto untracked = slot(staging.Get(), 2);
@@ -10961,8 +11010,12 @@ void TestLogicalViewsWithoutCbv(ID3D12Device *device)
 	TestNativePaletteUploads(device);
 }
 
-void TestPhysicalDescriptorShadowAllocation(ID3D12Device *device)
+void TestPhysicalDescriptorShadowAllocation(ID3D12Device *device, bool testPaletteCopies = false)
 {
+	if (testPaletteCopies) {
+		Bunny::IniDocument defaults;
+		DX12StageGates::Configure(defaults, false);
+	}
 	ComPtr<ID3D12Device> wrapped = device;
 	void *raw = wrapped.Detach();
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &raw),
@@ -11011,6 +11064,11 @@ void TestPhysicalDescriptorShadowAllocation(ID3D12Device *device)
 	source.heap.reset();
 	Require(retired.expired(), "the last reader releases the retired mirror without another heap event");
 
+	if (testPaletteCopies) {
+		Bunny::IniDocument palette;
+		Require(palette.Parse(L"[DX12Gates]\ndescriptor_native_palette_views=1\n"), "parse native palette mode");
+		DX12StageGates::Configure(palette, false);
+	}
 	const D3D12_DESCRIPTOR_HEAP_DESC smallVisibleDesc{type, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
 	Check(wrapped->CreateDescriptorHeap(&smallVisibleDesc, IID_PPV_ARGS(&visible)));
 	const auto cbvBase = visible->GetCPUDescriptorHandleForHeapStart();
@@ -11032,6 +11090,9 @@ void TestPhysicalDescriptorShadowAllocation(ID3D12Device *device)
 	const D3D12_CPU_DESCRIPTOR_HANDLE adjacentSrc[]{staging, {staging.ptr + increment}};
 	wrapped->CreateConstantBufferView(&second, adjacentSrc[1]);
 	wrapped->CopyDescriptors(2, scatterDst, nullptr, 2, adjacentSrc, nullptr, type);
+	// The application owns the CPU staging slots and can reuse them as
+	// soon as CopyDescriptors returns. The destination still names 'first'.
+	wrapped->CreateConstantBufferView(&second, staging);
 
 	void *uploadData = nullptr;
 	const D3D12_RANGE noRead{};
@@ -11760,6 +11821,7 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--native-palette-views")) {
 			TestNativePaletteViewCoverage(device.Get());
+			TestPhysicalDescriptorShadowAllocation(device.Get(), true);
 			puts("PASS DX12 native palette views without global descriptors");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}

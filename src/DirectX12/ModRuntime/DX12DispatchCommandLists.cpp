@@ -19,6 +19,7 @@ struct DX12DispatchCommandPlan {
 	const std::wstring *direct = nullptr;
 	std::vector<const std::wstring *> regex;
 	std::optional<std::vector<const std::wstring *>> dxilPatchRegex;
+	DX12PreSkinComputeInvocation *preSkin = nullptr;
 };
 
 namespace {
@@ -74,7 +75,15 @@ struct DispatchShaderCall {
 
 class DispatchRecording {
 public:
-	explicit DispatchRecording(ID3D12GraphicsCommandList *list) : list(list) {}
+	DispatchRecording(ID3D12GraphicsCommandList *list, DX12PreSkinComputeInvocation *preSkin) : list(list)
+	{
+		if (preSkin) {
+			compute = std::make_unique<DX12CustomComputeSession>();
+			compute->preSkin = preSkin;
+			if (!preSkin->paletteName.empty())
+				compute->snapshots.emplace(preSkin->paletteName, preSkin->palette);
+		}
+	}
 
 	DX12CommandListExecutor &Executor(const DrawCallParameters &call)
 	{
@@ -178,7 +187,8 @@ const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::ws
 std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,
 	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
-	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings)
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings,
+	const std::vector<std::wstring> &extraRoots)
 {
 	std::vector<std::wstring> roots;
 	for (const auto &[hash, group] : overrides)
@@ -187,6 +197,9 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 		if (std::any_of(group.shaderModels.begin(), group.shaderModels.end(),
 			[](const auto &model) { return model.starts_with("cs_"); }))
 			roots.push_back(group.section);
+	for (const auto &extra : extraRoots)
+		if (!extra.empty())
+			roots.push_back(extra);
 	auto programs = std::make_shared<DX12DispatchPrograms>();
 	programs->frameLimits = std::move(frameLimits);
 	programs->lists = Bunny::CompilePhasedCommandLists<decltype(programs->lists)>(ini, std::move(roots), true,
@@ -275,7 +288,8 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		issueGame(nullptr);
 		return;
 	}
-	DispatchRecording recording(list);
+	DispatchRecording recording(list, plan.preSkin);
+	bool preSkinFailed = false;
 	auto &shader = recording.shader;
 	bool computeSucceeded = false;
 	std::unordered_map<const Bunny::PhasedCommandList *, Bunny::CommandListExecution> frames;
@@ -383,7 +397,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 				shader->complete &= issued;
 				break;
 			}
-			if (action.kind == Kind::DispatchIndirect || !callerBindings)
+			if (plan.preSkin || action.kind == Kind::DispatchIndirect || !callerBindings)
 				break;
 			DX12InternalReplayScope replay;
 			DX12ModRestorePreSkinningUavReplacement(list);
@@ -421,6 +435,8 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 				shader = parent;
 				computeSucceeded = completed && child.issued && child.complete;
 			}
+			if (plan.preSkin && !computeSucceeded)
+				preSkinFailed = true;
 		} else {
 			completed = Bunny::RunNamedCpuChild{}(action, post, run, caller);
 		}
@@ -437,8 +453,10 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			return Bunny::RunPhasedCommandList(plan.programs->lists, root, post, frameFor,
 				[](const auto &) { return true; }, apply, 0, runChild, applyPrepared);
 		};
-		if (plan.direct && !run(*plan.direct))
+		if (plan.direct && !run(*plan.direct)) {
+			preSkinFailed = true;
 			return;
+		}
 		if (linkRegex)
 			for (const auto *root : regex)
 				if (!run(*root))
@@ -461,6 +479,31 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		}
 	}
 	phase(true);
+	if (plan.preSkin && preSkinFailed)
+		plan.preSkin->output = {};
 	if (pendingUavWrites)
 		OrderCallerUavs(list);
+}
+
+bool DX12RunNamedDispatchCommandList(
+	ID3D12GraphicsCommandList *commandList, const std::wstring &commandListName, UINT64 generation,
+	const std::array<UINT, 3> &groups, DX12PreSkinComputeInvocation &invocation)
+{
+	invocation.output = {};
+	if (!commandList || commandListName.empty() || invocation.outputName.empty())
+		return false;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	auto programs = generation == gReloadGeneration ? activePrograms : nullptr;
+	ReleaseSRWLockShared(&gModLock);
+	if (!programs)
+		return false;
+	DX12DispatchCommandPlan plan{std::move(programs), generation};
+	plan.direct = FindRoot(*plan.programs, commandListName);
+	if (!plan.direct)
+		return false;
+	plan.preSkin = &invocation;
+	const auto noopDispatch = [](ID3D12GraphicsCommandList *, UINT, UINT, UINT) {};
+	const auto noopIssue = [](const DX12BoundDispatch *) {};
+	DX12RunDispatchCommands(plan, commandList, 0, groups[0], groups[1], groups[2], noopDispatch, noopIssue);
+	return invocation.output.resource && generation == DX12ModGetReloadGenerationFast();
 }

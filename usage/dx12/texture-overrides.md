@@ -102,6 +102,11 @@ GPU 蒙皮相关路径还接受：
 | `original_vertex_count_offset` | 顶点数在 CBV 内的字节偏移，多个偏移用逗号分隔 |
 | `cs_palette_capture_draw` | 采集与原绘制关联的调色板输入 |
 | `cs_palette_srv_slot` / `cs_palette_srv_space` | 调色板 SRV 的槽位和寄存器空间 |
+| `cs_preskin_command_list` | 在匹配的原生蒙皮 Dispatch 处执行的命令列表 |
+| `cs_preskin_palette_resource` | 可选资源名，供本次命令列表读取原生调色板 SRV 的视图范围 |
+| `cs_preskin_output_resource` | 自定义计算在本次调用中写入的输出缓冲，运行时将其复制到 IA 可绑定的顶点缓冲 |
+
+在 `[DX12Gates]` 中启用 `descriptor_native_palette_views = 1` 后，可用 `cs_hash` 与 `match_cs_tN_hash` 选择蒙皮生产者，再用上述三个字段运行自定义蒙皮。输出资源的 `stride` 应与生成的顶点布局一致。默认继续执行游戏原生 Dispatch，供仍读取原 UAV 的其他阶段使用。仅在这些阶段也可以跳过时设置 `handling = skip`。命令列表未写入指定输出时，游戏仍会执行这次 Dispatch。
 
 `match_uav_bytes` 在当前解析器中只记录存在标记，不能把它当作已经验证的精确字节筛选。先用帧分析确认实际匹配与输出路径。
 

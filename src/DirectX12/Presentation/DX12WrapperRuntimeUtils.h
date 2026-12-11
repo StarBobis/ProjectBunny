@@ -1483,25 +1483,7 @@ public:
 	static bool PreSkinRedirectPossible(
 		const D3D12_VERTEX_BUFFER_VIEW *views, UINT count)
 	{
-		if (!DX12ModHasPreSkinIaRedirectTargets())
-			return false;
-		bool boundSlotValid[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
-		for (UINT slot = 0;
-			slot < count && slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot)
-			boundSlotValid[slot] = true;
-		// Mechanism 1: in-place view expansion / active-producer retarget, keyed
-		// by the active pre-skin output resource extent.
-		if (DX12ModMayNeedPreSkinIaViewExpansion(views, boundSlotValid, count))
-			return true;
-		// Mechanism 2: retarget onto the published resize mapping (frame-local
-		// publish map or the durable fence-owned cache).
-		if (DX12ModMayNeedPreSkinOutputResizeRedirect(views, boundSlotValid, count))
-			return true;
-		// Neither range set covers a bound view. Stay conservative for the paths
-		// that cannot be enumerated by VA range: the durable per-resource VLR
-		// expansion tag (honored only while a raise is configured) and an active
-		// output whose extent could not be published.
-		return DX12ModHasUnenumerablePreSkinRedirectTargets();
+		return DX12ModMayNeedPreSkinIaRedirectForViews(views, count);
 	}
 
 	static void IASetVertexBuffers(
@@ -1542,13 +1524,16 @@ public:
 		// view. Keep the DX12 resident IA capture, but avoid constructing two
 		// full temporary view arrays and walking both redirect pipelines.
 		bool hasStaticReplacements = false;
-		bool hasPreSkinResizeTargets = false;
+		bool mayRedirectPreSkin = false;
 		{
 			DX12_PROF_STAGE_SCOPE(IaBindRedirectPredicates);
 			hasStaticReplacements = DX12HasStaticIaReplacements();
-			hasPreSkinResizeTargets = DX12ModHasPreSkinIaRedirectTargets();
+			if (!hasStaticReplacements) {
+				mayRedirectPreSkin =
+					DX12WrapperRuntimeUtils::PreSkinRedirectPossible(views, count);
+			}
 		}
-		if (!hasStaticReplacements && !hasPreSkinResizeTargets) {
+		if (!hasStaticReplacements && !mayRedirectPreSkin) {
 			DX12_PROF_COUNT("Rm.IaBindFastPath");
 			bool changed = false;
 			{
@@ -1574,15 +1559,6 @@ public:
 			D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
 		DX12_PROF_STAGE_END(IaBindViewArraysClear);
 		const D3D12_VERTEX_BUFFER_VIEW *activeViews = views;
-		// Plan step 3.2: bind-time static IA replacement runs FIRST and per
-		// slot. The PreSkin redirect below must not gate it: a character draw
-		// binds the skinned positions (slot 0, pre-skin redirected) together
-		// with the static texcoords (slot 1, content-hash replaced). When the
-		// PreSkin VA map is already populated at bind time, the old
-		// all-or-nothing ordering skipped the static replacement for EVERY
-		// slot, so the draw read the game's small original texcoord buffer
-		// with the mod's oversized index buffer - broken UVs beyond the
-		// original vertex count.
 		if (hasStaticReplacements) {
 			DX12_PROF_STAGE_SCOPE(IaBindStaticRedirect);
 			if (TryRedirectStaticIaVertexBuffers(
@@ -1595,22 +1571,13 @@ public:
 				    D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)) {
 				activeViews = staticRedirectedViews;
 			}
+			mayRedirectPreSkin =
+				DX12WrapperRuntimeUtils::PreSkinRedirectPossible(activeViews, count);
 		}
-		// PreSkin output-resize redirect runs on the static-replaced views:
-		// the pre-skinned slots have no static entry (their content hash is
-		// rewritten every frame) and are retargeted to the resized buffer,
-		// while static-replaced slots (mod buffers) miss the pre-skin VA map
-		// and keep the replacement. It is skipped entirely while no pre-skin
-		// resize can retarget anything (see PreSkinRedirectPossible); without
-		// that gate every IA bind cleared a third 32-slot array and walked the
-		// redirect pipeline for nothing.
 		if (activeViews == views || activeViews == staticRedirectedViews) {
 			DX12_PROF_STAGE_SCOPE(IaBindPreSkinRedirect);
-			if (DX12WrapperRuntimeUtils::PreSkinRedirectPossible(activeViews, count)) {
+			if (mayRedirectPreSkin) {
 				const D3D12_VERTEX_BUFFER_VIEW *preSkinInput = activeViews;
-				// This array is distinct from either possible input and lives
-				// through capture/native dispatch. An inner-block third array
-				// left activeViews dangling on static + pre-skin redirection.
 				D3D12_VERTEX_BUFFER_VIEW *preSkinOutput = redirectedViews;
 				if (DX12PreSkinIaRedirectUtils::RedirectVertexBufferViews(
 					    commandList,
@@ -1623,8 +1590,6 @@ public:
 					activeViews = preSkinOutput;
 				}
 			} else {
-				// Counted so the gate's effect is visible in the TIMING log
-				// instead of assumed (one walk skipped per count).
 				DX12_PROF_COUNT("Rm.IaPreSkinRedirectGated");
 			}
 		}

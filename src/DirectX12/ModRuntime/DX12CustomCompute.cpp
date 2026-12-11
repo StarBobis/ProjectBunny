@@ -452,6 +452,7 @@ struct ResolvedBinding
 	std::shared_ptr<DX12RecordingComputeBuffer> recordingBuffer;
 	std::shared_ptr<DX12RecordingComputeTexture> recordingTexture;
 	std::wstring recordingName;
+	UINT sharedPreSkinStride = 0;
 
 	D3D12_RESOURCE_STATES *RecordingState() const
 	{
@@ -738,6 +739,8 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 			return false;
 		resolved.resource = resource->uavResource;
 		resolved.workingWrite = true;
+		if (session.preSkin && session.preSkin->outputName == SnapshotKey(resolvedName))
+			resolved.sharedPreSkinStride = resource->uavStride;
 		const ComputeBufferLayout current{resource->uavFormat, resource->uavStride};
 		const auto view = requested == resolvedName ? current : DeclaredLayout(requested, current);
 		if (!SetView(resolved, binding, view, resource->uavByteWidth))
@@ -3031,6 +3034,13 @@ static void PublishComputeWrites(const std::vector<ResolvedBinding> &resolved, D
 	for (const auto &slot : resolved) {
 		if (!slot.workingWrite)
 			continue;
+		if (auto *preSkin = session.preSkin) {
+			if (slot.recordingBuffer && slot.recordingName == preSkin->outputName)
+				preSkin->output = unconditional ? slot.recordingBuffer->view : DX12ComputeBufferSnapshot{};
+			else if (slot.sharedPreSkinStride)
+				preSkin->output = unconditional ? DX12ComputeBufferSnapshot{
+					slot.resource, UINT64(slot.elements) * slot.stride, slot.sharedPreSkinStride} : DX12ComputeBufferSnapshot{};
+		}
 		if (slot.recordingBuffer) {
 			slot.recordingBuffer->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 			slot.recordingBuffer->unconditionalWrite = unconditional;
