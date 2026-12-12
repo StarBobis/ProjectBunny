@@ -18,6 +18,7 @@ void TestDrawOverrideGate(ID3D12Device *wrappedDevice, ID3D12PipelineState *pipe
 		if (slots)
 			ini << "[Rendering]\ndraw_has_override_slots=" << slots << "\n";
 		ini << "[Constants]\nglobal $gate_outside=draw_has_override\n"
+			"global $gate_pre=0\nglobal $gate_visits=0\nglobal $gate_post=0\n"
 			"[ShaderOverrideGate]\nhash=" << std::hex << psHash << "\nrun=CommandListGate\npost=CommandListAfterGate\n"
 			"[CommandListGate]\n$gate_pre=draw_has_override\nif draw_has_override\n$gate_visits=$gate_visits+1\nendif\n"
 			"[CommandListAfterGate]\n$gate_post=draw_has_override\n";

@@ -43,6 +43,7 @@ public:
 	std::map<UINT64, D3D12_CPU_DESCRIPTOR_HANDLE> drawSrvCompatibleCpus;
 	std::map<UINT64, std::shared_ptr<const DX12TextureView>> staticViews;
 	bool failed = false;
+	bool allowBufferUav = true;
 	UINT64 byteWidth = 0;
 	UINT stride = 0;
 	UINT structureStride = 0;

@@ -8,8 +8,10 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <optional>
 #include <cwchar>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -38,11 +40,23 @@ class MigotoCommandVmUtils
 {
 public:
 	using ShortcutPermission = bool (*)();
-	using PoolCapacities = std::unordered_map<std::wstring, std::uint32_t>;
-	static void PublishPoolCapacities(std::shared_ptr<const PoolCapacities> sizes)
+	struct PoolDeclaration {
+		std::uint32_t size;
+		bool staticIndex;
+		std::function<std::optional<std::uint32_t>(float)> readMatchFormat;
+	};
+	using PoolRegistry = std::unordered_map<std::wstring, PoolDeclaration>;
+	using PoolBinding = std::shared_ptr<const PoolRegistry>;
+	static void PublishPoolRegistry(PoolBinding pools, bool globalsPublished, std::uint64_t generation)
 	{
+		// With Constants disabled no PublishGlobals call installs this identity.
+		if (!globalsPublished) {
+			std::lock_guard lock(VariableStore::globalsMutex);
+			VariableStore::current.poolRegistry = pools;
+			VariableStore::current.poolGeneration = generation;
+		}
 		std::lock_guard lock(poolRegistryMutex);
-		runtimePoolCapacities.swap(sizes);
+		runtimePoolRegistry.swap(pools);
 	}
 	static bool AllowShortcuts() { return true; }
 	inline static std::atomic<ShortcutPermission> runtimeShortcuts{AllowShortcuts};
@@ -56,7 +70,8 @@ public:
 	class GlobalVariables
 	{
 	public:
-		std::shared_ptr<const PoolCapacities> poolCapacities;
+		PoolBinding poolRegistry;
+		std::uint64_t poolGeneration = 0;
 		std::unordered_map<std::wstring, double> values;
 		std::unordered_set<std::wstring> locked;
 		std::vector<std::wstring> persistentNames;
@@ -108,7 +123,7 @@ public:
 
 	inline static std::atomic<FrameTiming> frameTiming{FrameTiming{0, 0, 0, 0}};
 
-	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
+	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition, IndirectDispatch, IndirectDraw };
 	using SrvStage = Bunny::CommandListShaderStage;
 	// SRV and CBV getters share stage binding observations. The fixed CBV stride needs none.
 	static constexpr unsigned GraphicsSrvProperties = 1, ComputeSrvProperties = 2, IaProperties = 4, TextureFilterProperty = 8;
@@ -116,6 +131,7 @@ public:
 	using BoundPropertyReader = float (*)(const void *, SrvStage, unsigned, migoto::ResourceProperty, bool constantBuffer);
 	using TextureFilterReader = float (*)(void *, SrvStage, unsigned, bool candidateOnly);
 	using ScissorReader = float (*)(const void *, unsigned, ParamOverrideType);
+	enum class BindingScope : std::uint8_t { All, Dispatch };
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
 	using ResourcePropertyReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceProperty);
 
@@ -156,6 +172,7 @@ public:
 		ExpressionContext context;
 		bool ok = true;
 		bool usesWindowSnapshot = false;
+		BindingScope bindingScope = BindingScope::All;
 		unsigned bindingProperties = 0;
 		std::uint64_t iaSlots = 0;
 		Mode mode;
@@ -163,7 +180,7 @@ public:
 	private:
 		migoto::logical::PlanBuilder *analysis = nullptr;
 		std::shared_ptr<const migoto::logical::Plan> plan;
-		std::shared_ptr<const PoolCapacities> poolCapacities;
+		std::shared_ptr<const PoolRegistry> poolRegistry;
 		struct OperandReplay {
 			const migoto::logical::EagerGroup &group;
 			std::vector<float> values;
@@ -194,7 +211,8 @@ public:
 		static std::shared_ptr<const migoto::logical::Plan> BuildPlan(const std::wstring &source)
 		{
 			auto result = std::make_shared<migoto::logical::Plan>();
-			migoto::logical::PlanBuilder builder(*result, HasRandomCall(source));
+			// An allocating FIFO read can change the next operand's result, just like random().
+			migoto::logical::PlanBuilder builder(*result, HasRandomCall(source) || source.find(L'[') != source.npos);
 			ExpressionParser syntax(source, {}, Mode::Validate);
 			syntax.analysis = &builder;
 			syntax.Parse();
@@ -275,6 +293,7 @@ public:
 		}
 
 		bool RejectedPoolOperand() const { return !ok && (parsedPoolOperand || (plan && plan->hasPoolOperand)); }
+		const PoolBinding *BoundPools() const { return poolRegistry ? &poolRegistry : nullptr; }
 
 		static bool ValidSyntax(const std::wstring &value, const ExpressionContext &context)
 		{
@@ -290,18 +309,20 @@ public:
 			return BuildPlan(value);
 		}
 
-		static unsigned BindingProperties(const std::wstring &value, std::uint64_t *readIaSlots = nullptr)
+		static unsigned BindingProperties(const std::wstring &value, std::uint64_t *readIaSlots = nullptr,
+			BindingScope scope = BindingScope::All)
 		{
 			if (value.find(L'-') == value.npos)
 				return 0;
 			ExpressionParser parser(value, {}, Mode::Validate);
+			parser.bindingScope = scope;
 			parser.Parse();
 			if (parser.ok && readIaSlots)
 				*readIaSlots |= parser.iaSlots;
 			return parser.ok ? parser.bindingProperties : 0;
 		}
 
-		float Parse()
+		float Parse(const PoolBinding *queuedPools = nullptr)
 		{
 			if (mode != Mode::Validate && (text->find(L"&&") != text->npos || text->find(L"||") != text->npos ||
 				HasRandomCall(*text) || text->find(L"->") != text->npos || text->find(L'#') != text->npos)) {
@@ -314,13 +335,18 @@ public:
 				// namespace and generation before any operand can sample or load a file.
 				if (!plan->namedPools.empty()) {
 					if (context.initializing) {
-						poolCapacities = context.initializing->poolCapacities;
+						poolRegistry = context.initializing->poolRegistry;
+					} else if (queuedPools) {
+						// Reload can race the preflight check. Never select a new FIFO from an old post.
+						poolRegistry = *queuedPools;
 					} else {
 						std::lock_guard lock(poolRegistryMutex);
-						poolCapacities = runtimePoolCapacities;
+						poolRegistry = runtimePoolRegistry;
 					}
-					for (const auto &name : plan->namedPools) {
-						if (context.iniEvaluation != IniEvaluation::Runtime || !FindPoolCapacity(name)) {
+					for (const auto &use : plan->namedPools) {
+						const auto *pool = FindPool(use.name);
+						if (context.iniEvaluation != IniEvaluation::Runtime || !pool ||
+							(pool->staticIndex && use.requiresDynamicIndex)) {
 							ok = false;
 							return 0.f;
 						}
@@ -335,7 +361,7 @@ public:
 				}
 				// Strict declarations must bind all variables before a random call
 				// can consume a sample. Values are still read in operand order.
-				if (context.requireDeclaredVariables && context.iniEvaluation == IniEvaluation::Runtime) {
+				if ((context.requireDeclaredVariables || plan->hasIndexedPool) && context.iniEvaluation == IniEvaluation::Runtime) {
 					for (const auto &name : plan->variables) {
 						if (!FindLocal(context, name) && !ValidUnscopedIdentifier(name)) {
 							ok = false;
@@ -579,22 +605,22 @@ public:
 			return {};
 		}
 
-		std::optional<std::uint32_t> FindPoolCapacity(const std::wstring &name) const
+		const PoolDeclaration *FindPool(const std::wstring &name) const
 		{
-			if (!poolCapacities)
+			if (!poolRegistry)
 				return {};
-			auto found = poolCapacities->end();
+			auto found = poolRegistry->end();
 			if (!context.iniNamespace.empty() && name[4] != L'\\') {
 				const auto scoped = L"pool\\" + MigotoIniCommandListUtils::ToLower(std::wstring(context.iniNamespace)) +
 					L"\\" + name.substr(4);
-				found = poolCapacities->find(scoped);
+				found = poolRegistry->find(scoped);
 			}
-			if (found == poolCapacities->end())
-				found = poolCapacities->find(name);
-			return found == poolCapacities->end() ? std::nullopt : std::optional<std::uint32_t>(found->second);
+			if (found == poolRegistry->end())
+				found = poolRegistry->find(name);
+			return found == poolRegistry->end() ? nullptr : &found->second;
 		}
 
-		float ParsePoolCapacity(bool shorthand)
+		float ParsePoolOperand(bool shorthand)
 		{
 			parsedPoolOperand = true;
 			if (analysis)
@@ -610,25 +636,60 @@ public:
 					break;
 			}
 			const auto name = MigotoIniCommandListUtils::ToLower(text->substr(start, pos - start));
-			if (context.iniEvaluation != IniEvaluation::Runtime || name.size() <= 4 || name.compare(0, 4, L"pool") ||
-				(!shorthand && (pos + 6 > text->size() || _wcsnicmp(text->data() + pos, L"->size", 6)))) {
+			if (context.iniEvaluation != IniEvaluation::Runtime || name.size() <= 4 || name.compare(0, 4, L"pool")) {
 				ok = false;
 				return 0.f;
 			}
-			if (!shorthand)
+			const bool binding = mode == Mode::Validate && context.requireDeclaredVariables && context.initializing;
+			const bool indexed = !shorthand && pos < text->size() && (*text)[pos] == L'[';
+			float index = 0.f;
+			bool dynamic = false;
+			if (indexed) {
+				const size_t startIndex = ++pos;
+				index = ParseOr();
+				if (analysis || binding) {
+					wchar_t *end;
+					const float literal = std::wcstof(text->c_str() + startIndex, &end);
+					dynamic = end != text->data() + pos || !std::isfinite(literal);
+					if (analysis)
+						analysis->plan.hasIndexedPool = true;
+				}
+				if (!Match(L"]") || !Match(L"->")) {
+					ok = false;
+					return 0.f;
+				}
+				const size_t member = pos;
+				while (pos < text->size() && IsIdentifierChar((*text)[pos]))
+					++pos;
+				if (ParseResourceProperty(MigotoIniCommandListUtils::ToLower(text->substr(member, pos - member))) !=
+					migoto::ResourceProperty::MatchFormat)
+					ok = false;
+			} else if (!shorthand) {
+				if (pos + 6 > text->size() || _wcsnicmp(text->data() + pos, L"->size", 6)) {
+					ok = false;
+					return 0.f;
+				}
 				pos += 6;
+			}
 			if (mode == Mode::Validate) {
-				if (analysis) {
-					auto &pools = analysis->plan.namedPools;
-					if (std::find(pools.begin(), pools.end(), name) == pools.end())
-						pools.push_back(name);
+				if (analysis)
+					analysis->plan.namedPools.push_back({name, dynamic});
+				if (binding) {
+					poolRegistry = context.initializing->poolRegistry;
+					const auto *pool = FindPool(name);
+					if (!pool || (dynamic && pool->staticIndex))
+						ok = false;
 				}
 				return 0.f;
 			}
-			const auto size = FindPoolCapacity(name);
-			if (!size)
-				ok = false;
-			return static_cast<float>(size.value_or(0));
+			if (const auto *pool = FindPool(name); ok && pool) {
+				if (!indexed)
+					return static_cast<float>(pool->size);
+				if (const auto format = pool->readMatchFormat(index))
+					return *format == UINT32_MAX ? ResourcePropertyResult::UNKNOWN : static_cast<float>(*format);
+			}
+			ok = false;
+			return 0.f;
 		}
 
 		float ParseTextureFilter(const std::wstring &name, bool candidateOnly)
@@ -642,7 +703,10 @@ public:
 				return 0;
 			}
 			if (mode == Mode::Validate) {
-				bindingProperties |= TextureFilterProperty | (stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties);
+				// Dispatch supports filters only on CS slots. Ordinary view and IA properties
+				// in the same expression are independent of this restriction.
+				if (stage == SrvStage::Compute || bindingScope == BindingScope::All)
+					bindingProperties |= TextureFilterProperty | (stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties);
 				if (analysis)
 					analysis->Identifier(name, !candidateOnly);
 				return 0;
@@ -665,11 +729,11 @@ public:
 				return ParseNumber();
 			if (pos < text->size() && (*text)[pos] == L'#') {
 				++pos;
-				return ParsePoolCapacity(true);
+				return ParsePoolOperand(true);
 			}
 			if (pos + 4 <= text->size() && ((*text)[pos] == L'p' || (*text)[pos] == L'P') &&
 				!_wcsnicmp(text->data() + pos, L"pool", 4))
-				return ParsePoolCapacity(false);
+				return ParsePoolOperand(false);
 			if (pos < text->size() && IsIdentifierStart((*text)[pos])) {
 				const std::wstring name = ParseIdentifier();
 				if (!Match(L"(")) {
@@ -786,9 +850,15 @@ public:
 						ok = false;
 						return 0.0f;
 					}
-					if (mode == Mode::Validate && context.iniEvaluation != IniEvaluation::Runtime &&
-						!ValidUnscopedIdentifier(name))
-						ok = false;
+					if (mode == Mode::Validate) {
+						// Cached plans defer $names to their execution scope. Reject invalid
+						// fixed operands before any FIFO selection or random sample.
+						const bool checkFixed = analysis && analysis->collectEager &&
+							name.front() != L'$' && text->find(L'[') != text->npos;
+						if ((checkFixed || context.iniEvaluation != IniEvaluation::Runtime || context.requireDeclaredVariables) &&
+							!ValidUnscopedIdentifier(name))
+							ok = false;
+					}
 					if (analysis)
 						analysis->Identifier(MigotoIniCommandListUtils::ToLower(name));
 					return mode == Mode::Validate ? 0.0f : LookupIdentifier(name);
@@ -810,7 +880,8 @@ public:
 				}
 				const bool random = normalized == L"random";
 				const auto *function = random ? nullptr : migoto::unary::Find(normalized);
-				if (!random && !function) {
+				if ((!random && !function) || (random && (context.iniEvaluation == IniEvaluation::IndirectDispatch ||
+					context.iniEvaluation == IniEvaluation::IndirectDraw))) {
 					ok = false;
 					return 0.0f;
 				}
@@ -961,7 +1032,19 @@ public:
 		bool ValidUnscopedIdentifier(const std::wstring &raw)
 		{
 			const auto name = MigotoIniCommandListUtils::ToLower(raw);
+			if (context.iniEvaluation == IniEvaluation::IndirectDispatch || context.iniEvaluation == IniEvaluation::IndirectDraw) {
+				if (migoto::ValidScalarVariableName(name) || name == L"draw_type" || name == L"draw_number" ||
+					name == L"dispatch_number" || name == L"indirect_offset")
+					return true;
+				if (context.iniEvaluation == IniEvaluation::IndirectDraw)
+					return name == L"vertex_count" || name == L"index_count" || name == L"instance_count" ||
+						name == L"first_vertex" || name == L"first_index" || name == L"first_instance";
+				return name == L"cs" || name == L"thread_group_count_x" || name == L"thread_group_count_y" ||
+					name == L"thread_group_count_z";
+			}
 			if (name.front() == L'$') {
+				if (context.iniEvaluation == IniEvaluation::Runtime && FindLocal(context, name))
+					return true;
 				if (const auto *globals = context.initializing)
 					return FindGlobal(*globals, name, context.iniNamespace) != globals->values.end();
 				std::lock_guard lock(VariableStore::globalsMutex);
@@ -974,6 +1057,14 @@ public:
 			if (migoto::ParseIniParameterName(name.c_str(), parameter))
 				return true;
 			const auto type = lookup_enum_val(ParamOverrideTypeNames, name.c_str(), ParamOverrideType::INVALID);
+			if (context.iniEvaluation == IniEvaluation::Runtime) {
+				unsigned slot = 0;
+				return type != ParamOverrideType::INVALID || FrameTiming::Find(name) ||
+					migoto::ShaderFilterStage(name) != std::wstring_view::npos ||
+					(name.compare(0, 7, L"scissor") == 0 && migoto::ParseIndexedScissor(name, slot) != ParamOverrideType::INVALID) ||
+					name == L"compute_dispatch_succeeded" ||
+					(name.size() == 8 && name.compare(0, 7, L"ps_hash") == 0 && name.back() >= L'0' && name.back() <= L'3');
+			}
 			if (type == ParamOverrideType::RES_WIDTH || type == ParamOverrideType::RES_HEIGHT || type == ParamOverrideType::EFFECTIVE_DPI)
 				usesWindowSnapshot = true;
 			return migoto::AllowedOutsideCommandList(type);
@@ -1101,9 +1192,25 @@ public:
 	class BranchFrame
 	{
 	public:
+		BranchFrame() = default;
+		BranchFrame(bool parent, bool current, bool taken, size_t depth = 0)
+			: parentActive(parent), active(current), branchTaken(taken), scopeDepth(depth) {}
+
 		bool parentActive = true;
 		bool active = true;
 		bool branchTaken = false;
+		bool section = false;
+		std::uint32_t localLayers = 0;
+		size_t scopeDepth = 0;
+	};
+
+	// The first affected post owns the branch's final pre values. All posts
+	// through end (exclusive) must see each other's updates to this same map.
+	class PostLocalScope
+	{
+	public:
+		size_t end;
+		std::unordered_map<std::wstring, double> values;
 	};
 
 	// Defer expression evaluation in the originating INI namespace.
@@ -1113,6 +1220,10 @@ public:
 		std::wstring name;
 		std::wstring expression;
 		std::wstring iniNamespace;
+		size_t localDepth = 0;
+		std::vector<PostLocalScope> locals;
+		// The registry owns only weak references to file pools.
+		PoolBinding pools;
 	};
 
 	class State
@@ -1150,6 +1261,40 @@ public:
 		{
 			if (!localScopes.empty())
 				localScopes.pop_back();
+		}
+
+		void LeaveBranchScope()
+		{
+			if (branches.empty())
+				return;
+			auto &frame = branches.back();
+			if (localScopes.size() <= frame.scopeDepth)
+				return;
+			// Only the queue suffix can see this arm. Fold its depths back to
+			// the parent so a sibling cannot pick up any of the same posts.
+			size_t first = postAssignments.size();
+			for (size_t depth = localScopes.size(); first && depth > frame.scopeDepth; --depth) {
+				const auto previous = first;
+				while (first && postAssignments[first - 1].localDepth >= depth)
+					postAssignments[--first].localDepth = frame.scopeDepth;
+				if (first != previous)
+					postAssignments[first].locals.push_back({postAssignments.size(), std::move(localScopes[depth - 1])});
+			}
+			frame.localLayers = 0;
+			localScopes.resize(frame.scopeDepth);
+		}
+
+		void UnwindBranches(size_t depth = 0)
+		{
+			while (branches.size() > depth) {
+				LeaveBranchScope();
+				branches.pop_back();
+			}
+		}
+
+		bool HasControlBranch() const
+		{
+			return !branches.empty() && !branches.back().section;
 		}
 
 		bool Active() const
@@ -1196,12 +1341,26 @@ public:
 
 		void DeclareLocal(const std::wstring &key, const std::wstring &value, std::wstring_view iniNamespace = {})
 		{
-			if (localScopes.empty())
-				PushLocalScope();
 			const auto name = ExtractVariableName(key);
 			if (migoto::ValidVariableName(name)) {
+				// Only materialize a branch scope when it actually declares a local.
+				if (!branches.empty()) {
+					auto &frame = branches.back();
+					const auto depth = localScopes.size();
+					// Split only this branch's own scope after a post. A nested command
+					// owns its own section scope even if its caller is inside an if.
+					if (depth == frame.scopeDepth || (depth == frame.scopeDepth + frame.localLayers &&
+						!postAssignments.empty() && postAssignments.back().localDepth == depth)) {
+						PushLocalScope();
+						++frame.localLayers;
+					}
+				} else if (localScopes.empty()) {
+					PushLocalScope();
+				}
 				const auto key = iniNamespace.empty() ? name : migoto::NamespacedVariable(name, iniNamespace);
-				localScopes.back()[key] = value.empty() ? 0.0 : Evaluate(value, iniNamespace);
+				// Self-reference reads the new local, including when it masks a global.
+				auto &local = localScopes.back()[key];
+				local = value.empty() ? 0.0 : Evaluate(value, iniNamespace);
 			}
 		}
 
@@ -1217,53 +1376,96 @@ public:
 			AssignExpression(NormalizeVariableName(key), value, iniNamespace);
 		}
 
-		void AssignExpression(const std::wstring &name, const std::wstring &expression, std::wstring_view iniNamespace)
+		void AssignExpression(const std::wstring &name, const std::wstring &expression, std::wstring_view iniNamespace,
+			const PoolBinding *queuedPools = nullptr)
 		{
 			if (name.empty())
 				return;
+			if (queuedPools) {
+				std::lock_guard lock(VariableStore::globalsMutex);
+				if (*queuedPools != VariableStore::current.poolRegistry)
+					return;
+			}
 			const auto context = Context(iniNamespace);
-			const auto read = [&]() -> std::optional<float> {
-				if (expression.empty())
-					return 0.f;
-				ExpressionParser parser(expression, context);
-				const float value = parser.Parse();
-				if (parser.RejectedPoolOperand())
-					return {};
-				return value;
-			};
+			float *iniTarget = nullptr;
 			migoto::IniParameterName parameter{};
 			if (localIniParams && migoto::ParseIniParameterName(name.c_str(), parameter)) {
-				if (static_cast<unsigned>(parameter.index) < localIniParamSlots) {
-					if (const auto value = read())
-						localIniParams[IniParamComponentOffset(parameter)] = *value;
-				}
+				if (static_cast<unsigned>(parameter.index) >= localIniParamSlots)
+					return;
+				iniTarget = localIniParams + IniParamComponentOffset(parameter);
+			}
+			auto *local = iniTarget ? nullptr : FindLocal(context, name);
+			if (!iniTarget && !local && IsLockedGlobal(context, name))
+				return;
+			// Keep the bound registry alive until the write is committed.
+			ExpressionParser parser(expression, context);
+			const float value = expression.empty() ? 0.f : parser.Parse(queuedPools);
+			if (parser.RejectedPoolOperand())
+				return;
+			// A callback may reload after reading a local or a literal. Check the
+			// queue's owner at commit even if this expression contains no getter.
+			if (!iniTarget && !local) {
+				SetScopedGlobal(context, name, value, false, queuedPools ? queuedPools : parser.BoundPools());
 				return;
 			}
-			if (auto *local = FindLocal(context, name)) {
-				if (const auto value = read())
-					*local = *value;
-				return;
+			std::unique_lock lock(VariableStore::globalsMutex, std::defer_lock);
+			if (queuedPools) {
+				lock.lock();
+				if (*queuedPools != VariableStore::current.poolRegistry)
+					return;
 			}
-			if (IsLockedGlobal(context, name))
-				return;
-			if (const auto value = read())
-				SetScopedGlobal(context, name, *value);
+			if (iniTarget)
+				*iniTarget = value;
+			else
+				*local = value;
 		}
 
-		void QueuePostAssign(const std::wstring &key, const std::wstring &value, std::wstring_view iniNamespace = {})
+		void QueuePostAssign(const std::wstring &key, const std::wstring &value, std::wstring_view iniNamespace = {},
+			std::optional<std::uint64_t> generation = {})
 		{
 			const auto text = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(key));
 			const auto name = text.rfind(L"post ", 0) == 0 ?
 				MigotoIniCommandListUtils::Trim(text.substr(5)) : text;
-			if ((!name.empty() && name.front() == L'$') || MigotoIniCommandListUtils::IsShaderConstantKey(name))
-				postAssignments.push_back({name, value, std::wstring(iniNamespace)});
+			if ((!name.empty() && name.front() == L'$') || MigotoIniCommandListUtils::IsShaderConstantKey(name)) {
+				PoolBinding pools;
+				if (!initializing) {
+					std::lock_guard lock(VariableStore::globalsMutex);
+					// Constants can publish the next registry while an older command is still running.
+					const auto &globals = VariableStore::current;
+					if (generation && *generation != globals.poolGeneration)
+						return;
+					pools = globals.poolRegistry;
+				}
+				postAssignments.push_back({name, value, std::wstring(iniNamespace), localScopes.size(), {}, std::move(pools)});
+			}
 		}
 
-		void FlushPostAssignments(size_t first = 0)
+		void FlushPostAssignments(size_t first = 0, bool includeEarlierScopes = true)
 		{
-			for (size_t i = first; i < postAssignments.size(); ++i) {
-				const auto &assignment = postAssignments[i];
-				AssignExpression(assignment.name, assignment.expression, assignment.iniNamespace);
+			if (first >= postAssignments.size())
+				return;
+			std::vector<PostLocalScope *> visible;
+			for (size_t i = includeEarlierScopes ? 0 : first; i < postAssignments.size(); ++i) {
+				auto &assignment = postAssignments[i];
+				// Inner branches close first. Reopen outer scopes first, including
+				// those crossing a partial flush's starting position.
+				for (auto it = assignment.locals.rbegin(); it != assignment.locals.rend(); ++it) {
+					if (it->end <= first)
+						continue;
+					visible.push_back(&*it);
+					localScopes.push_back(std::move(it->values));
+				}
+				if (i < first)
+					continue;
+				AssignExpression(assignment.name, assignment.expression, assignment.iniNamespace,
+					initializing ? nullptr : &assignment.pools);
+				while (!visible.empty() && visible.back()->end == i + 1) {
+					auto &scope = *visible.back();
+					scope.values.swap(localScopes.back());
+					scope.end = first;
+					localScopes.pop_back();
+					visible.pop_back();
+				}
 			}
 			postAssignments.resize(first);
 		}
@@ -1274,16 +1476,13 @@ public:
 			if (line.rfind(L"if ", 0) == 0) {
 				bool parent = Active();
 				bool condition = parent && EvaluateBool(line.substr(3), iniNamespace);
-				BranchFrame frame;
-				frame.parentActive = parent;
-				frame.active = condition;
-				frame.branchTaken = condition;
-				branches.push_back(frame);
+				branches.push_back({parent, condition, condition, localScopes.size()});
 				return;
 			}
+			if (!HasControlBranch())
+				return;
 			if (line.rfind(L"elif ", 0) == 0 || line.rfind(L"else if ", 0) == 0) {
-				if (branches.empty())
-					return;
+				LeaveBranchScope();
 				BranchFrame &frame = branches.back();
 				size_t prefix = line.rfind(L"elif ", 0) == 0 ? 5 : 8;
 				bool condition = frame.parentActive && !frame.branchTaken && EvaluateBool(line.substr(prefix), iniNamespace);
@@ -1292,17 +1491,14 @@ public:
 				return;
 			}
 			if (line == L"else") {
-				if (branches.empty())
-					return;
+				LeaveBranchScope();
 				BranchFrame &frame = branches.back();
 				frame.active = frame.parentActive && !frame.branchTaken;
 				frame.branchTaken = true;
 				return;
 			}
-			if (line == L"endif") {
-				if (!branches.empty())
-					branches.pop_back();
-			}
+			if (line == L"endif")
+				UnwindBranches(branches.size() - 1);
 		}
 	};
 
@@ -1552,7 +1748,8 @@ public:
 		return test(VariableStore::current);
 	}
 
-	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value, bool requireDeclared = false)
+	static void SetScopedGlobal(ExpressionContext context, const std::wstring &name, double value,
+		bool requireDeclared = false, const PoolBinding *expectedPools = nullptr)
 	{
 		auto write = [&](GlobalVariables &globals) {
 			const auto found = FindGlobal(globals, name, context.iniNamespace);
@@ -1574,7 +1771,10 @@ public:
 			return;
 		}
 		std::lock_guard<std::mutex> lock(VariableStore::globalsMutex);
-		write(VariableStore::current);
+		// Globals are replaced before the public pool table. A getter may already
+		// have completed when a later operand, or another thread, reloads the INI.
+		if (!expectedPools || *expectedPools == VariableStore::current.poolRegistry)
+			write(VariableStore::current);
 	}
 
 	static void SetGlobal(const std::wstring &name, double value)
@@ -1675,7 +1875,7 @@ public:
 
 	inline static std::atomic<bool> hasLockedGlobals{false};
 	inline static std::mutex poolRegistryMutex;
-	inline static std::shared_ptr<const PoolCapacities> runtimePoolCapacities;
+	inline static std::shared_ptr<const PoolRegistry> runtimePoolRegistry;
 
 	// True once a config has registered at least one persist declaration; the
 	// offline persistence test uses it to prove the registry was rebuilt.

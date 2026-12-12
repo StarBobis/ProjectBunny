@@ -47,12 +47,19 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	const auto hashTracking = [] {
 		return DX12HotPathState::NeedsTextureHashTracking(DX12HotPathState::HookWorkFlags);
 	};
-	constexpr auto hashRule = "[TextureOverrideExact]\nhash=abcd1234\nfilter_index=2\n"
+	constexpr auto hashRule = "[Constants]\nglobal $unused=0\n[TextureOverrideExact]\nhash=abcd1234\nfilter_index=2\n"
 		"[CommandListUnreachable]\n$unused=ps-t3\n";
 	reload("ps-t3->tocandidate", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY, hashRule);
 	Require(hashTracking(), "candidate-only expressions can need native content hashes");
 	reload("cs-t3->format", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, hashRule);
 	Require(!hashTracking(), "ordinary getters and unreachable filters do not track texture copies");
+	const auto computeRegex = std::string(hashRule) +
+		"[ShaderRegexComputeFilter]\nshader_model=cs_5_0\nrun=CommandListSharedFilter\n"
+		"[CommandListSharedFilter]\nif cs-t3->width || ps-t3->tocandidate\nhandling=skip\nendif\n";
+	reload("1", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, computeRegex);
+	Require(!hashTracking(), "a CS-only regex cannot observe a graphics filter in a shared list");
+	reload("1", stages, computeRegex + "[ShaderRegexPixelFilter]\nshader_model=ps_5_0\nrun=CommandListSharedFilter\n");
+	Require(hashTracking(), "a graphics caller still needs the filter in the shared list");
 	reload("cs-t3", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, "[TextureOverrideFuzzy]\nmatch_width=1\n");
 	Require(!hashTracking(), "dimension-only filters do not track texture copies");
 	const auto observingGraphics = [] {
@@ -66,6 +73,21 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	reload("1", 0, storeOnly + "ps-t3=null\n");
 	Require(observingGraphics() && !hashTracking(),
 		"a reachable nested slot write uses the resident table without enabling getters or hashes");
+	const auto tableRequested = [] {
+		return (DX12ModGetHotPathFlags() & DX12_MOD_HOT_GRAPHICS_SRV_TABLE) != 0;
+	};
+	const auto computeWrite = storeOnly +
+		"[ShaderRegexComputeWrite]\nshader_model=cs_5_0\nps-t0=null\nrun=CommandListSharedWrite\n"
+		"[CommandListSharedWrite]\nvs-t0=null\n";
+	reload("1", 0, computeWrite);
+	Require(!tableRequested() && !observingGraphics() && !hashTracking(),
+		"a CS-only regex cannot write graphics slots in its root or child");
+	reload("1", 0, computeWrite + "[ShaderRegexPixelWrite]\nshader_model=ps_5_0\nrun=CommandListSharedWrite\n");
+	Require(tableRequested() && observingGraphics(), "a graphics caller still requests the shared table");
+	reload("1", 0, computeWrite + "[Present]\nrun=CommandListSharedWrite\n");
+	Require(tableRequested() && observingGraphics(), "the game Present path still observes the shared table");
+	reload("1", 0, computeWrite + "ResourceCaptured=ref ps-t0\n[ResourceCaptured]\n");
+	Require(tableRequested() && observingGraphics(), "a Dispatch ref still requests the source graphics table");
 	reload("ps-t3->format || cs-t3->format", stages);
 
 	ComPtr<ID3D12Device> wrapped = device;
@@ -482,6 +504,40 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	dispatch(-0.0, false, -0.0);
 	Require(std::signbit(value(L"$root_index")) && value(L"$root_index") == 0 && !value(L"$root_member"),
 		"a released root SRV is unbound even when its old VA is nonzero");
+	D3D12_HEAP_DESC placement{};
+	placement.SizeInBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+	placement.Properties.Type = D3D12_HEAP_TYPE_UPLOAD;
+	placement.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+	ComPtr<ID3D12Heap> backing;
+	Check(wrapped->CreateHeap(&placement, IID_PPV_ARGS(&backing)));
+	auto placedDesc = buffer->GetDesc();
+	const auto placed = [&](UINT64 bytes) {
+		placedDesc.Width = bytes;
+		ComPtr<ID3D12Resource> resource;
+		Check(wrapped->CreatePlacedResource(backing.Get(), 0, &placedDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
+			nullptr, IID_PPV_ARGS(&resource)));
+		return resource;
+	};
+	{
+		auto earlier = placed(512);
+		const auto srvVa = earlier->GetGPUVirtualAddress();
+		// Only update the observation. Do not record a native reference to a disappearing alias.
+		DX12CommandListComputeBindingFlow::CaptureRootDescriptor(native, DX12CommandListRuntime::GetStatePtrFast(native),
+			1, D3D12_ROOT_PARAMETER_TYPE_SRV, srvVa + 32, false);
+		const auto rootFilter = [&](float expected, float size) {
+			dispatch(-0.0, false, -0.0);
+			const auto actual = value(L"$root_index");
+			Require(actual == expected && std::signbit(actual) == std::signbit(expected) &&
+				value(L"$root_member") == (expected != 0 ? 1 : 0), "filter uses the unique live root allocation");
+			check(L"cs-t127->size", size);
+		};
+		rootFilter(52, 512);
+		auto overlapping = placed(1024);
+		Require(overlapping->GetGPUVirtualAddress() == srvVa, "root SRV test needs a real placed alias");
+		rootFilter(-0.0f, -2);
+		earlier.Reset();
+		rootFilter(+0.0f, 1024);
+	}
 	list->SetComputeRootShaderResourceView(1, buffer->GetGPUVirtualAddress() + 32);
 	dispatch(-0.0, false, -0.0);
 	Require(value(L"$root_index") == 26 && value(L"$root_member"), "rebinding a live root restores the filter");
@@ -534,15 +590,15 @@ void TestBoundSrvProperties(ID3D12Device *device)
 
 	// The only reader is in a child reached through a phased call. Exercise
 	// the same plan through prepared actions and the interpreter fallback.
-	const auto loadProbe = [&](std::string_view body, UINT expectedStages = DX12_MOD_HOT_COMPUTE_SRV_PROPERTY) {
+	const auto loadProbe = [&](std::string_view body, UINT expected = DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, bool hash = true) {
 		std::ofstream(ini) << "[Constants]\nglobal $probe=-1\n[ShaderOverrideProbe]\nhash=" << std::hex
 			<< DX12ModHashShaderBytecode(cs.CS.pShaderBytecode, cs.CS.BytecodeLength)
 			<< "\nhandling=skip\nrun=CommandListParent\n[CommandListParent]\n" << body << exact.str();
 		Require(DX12ModRuntimeLoad(ini.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
 			"reload a Dispatch expression probe");
 		DX12ModRefreshRuntimeStateAfterReload();
-		Require(hashTracking() && (DX12ModGetHotPathFlags() & stages) == expectedStages,
-			"a phased expression activates the required stages and hash tracking");
+		Require(hashTracking() == hash && (DX12ModGetHotPathFlags() & properties) == expected,
+			"a phased expression activates only the required observations and hash tracking");
 	};
 	loadProbe("post run=CommandListChild\n[CommandListChild]\nif cs-t3->tocandidate\npre $probe=cs-t3\nendif\n");
 	bindDispatch();
@@ -565,6 +621,21 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	list->SetGraphicsRootDescriptorTable(1, gpu);
 	list->Dispatch(1, 1, 1);
 	Require(value(L"$probe") == 73, "a phased Dispatch reads both the graphics texture width and the CS filter");
+	loadProbe("post run=CommandListChild\n[CommandListChild]\npre $probe=ps-t3\n", 0, false);
+	loadProbe("post run=CommandListChild\n[CommandListChild]\npre $probe=ps-t3->tocandidate+cs-t3->width+vb4->stride\n",
+		DX12_MOD_HOT_COMPUTE_SRV_PROPERTY | DX12_MOD_HOT_IA_PROPERTY, false);
+	bindDispatch();
+	const D3D12_VERTEX_BUFFER_VIEW probeVertex{buffer->GetGPUVirtualAddress() + 32, 48, 16};
+	list->IASetVertexBuffers(4, 1, &probeVertex);
+	list->Dispatch(1, 1, 1);
+	Require(value(L"$probe") == 17, "a CS getter and IA stride do not make a graphics candidate available");
+	loadProbe("post run=CommandListChild\n[CommandListChild]\npre $probe=ps-t3->width+cs-t3->width+hs-t4->tocandidate\n",
+		stages, false);
+	bindDispatch();
+	list->SetGraphicsRootSignature(graphics.Get());
+	list->SetGraphicsRootDescriptorTable(1, gpu);
+	list->Dispatch(1, 1, 1);
+	Require(value(L"$probe") == 2, "ordinary getters still observe both tables without texture hash tracking");
 
 	wrapped->CopyDescriptorsSimple(1, first, source, heapDesc.Type);
 	std::filesystem::remove(file);
@@ -618,20 +689,6 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	list->SetComputeRootConstantBufferView(1, va);
 	check(L"cs-cb13->size", 65536);
 
-	D3D12_HEAP_DESC placement{};
-	placement.SizeInBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-	placement.Properties.Type = D3D12_HEAP_TYPE_UPLOAD;
-	placement.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
-	ComPtr<ID3D12Heap> backing;
-	Check(wrapped->CreateHeap(&placement, IID_PPV_ARGS(&backing)));
-	auto placedDesc = largeCb->GetDesc();
-	const auto placed = [&](UINT64 bytes) {
-		placedDesc.Width = bytes;
-		ComPtr<ID3D12Resource> resource;
-		Check(wrapped->CreatePlacedResource(backing.Get(), 0, &placedDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
-			nullptr, IID_PPV_ARGS(&resource)));
-		return resource;
-	};
 	auto original = placed(1024);
 	const auto placedVa = original->GetGPUVirtualAddress();
 	list->SetComputeRootConstantBufferView(1, placedVa + 256);

@@ -50,6 +50,17 @@ public:
 		return terminal;
 	}
 
+	static DrawCall CallType(std::optional<D3D12_INDIRECT_ARGUMENT_TYPE> terminal)
+	{
+		if (terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)
+			return DrawCall::DrawInstancedIndirect;
+		if (terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)
+			return DrawCall::DrawIndexedInstancedIndirect;
+		if (terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)
+			return DrawCall::DispatchIndirect;
+		return DrawCall::Invalid;
+	}
+
 	static void ObserveRootChanges(ID3D12CommandSignature *signature, DX12SimulateContext &state, bool trackCompute)
 	{
 		std::array<D3D12_INDIRECT_ARGUMENT_DESC, 8> local;

@@ -1796,12 +1796,6 @@ static void RegisterTexturePoolDefaultLocked(const std::wstring &name, const Bun
 		config->second.name = config->second.section = name;
 }
 
-// DX11 enumerates integer physical positions and passes them through the float pool API.
-static bool BroadcastReachesTextureSlot(size_t index)
-{
-	return static_cast<size_t>(static_cast<float>(index)) == index;
-}
-
 static std::optional<std::wstring> AccessTexturePoolSlot(const std::wstring &poolName, std::optional<size_t> slot,
 	float id, bool write, std::shared_ptr<const DX12TextureView> &view, uint32_t &matchFormat, UINT64 generation, bool physical = false)
 {
@@ -1812,11 +1806,11 @@ static std::optional<std::wstring> AccessTexturePoolSlot(const std::wstring &poo
 		ReleaseSRWLockExclusive(&gModLock);
 		return {};
 	}
-	auto &pool = gFileTexturePools.at(poolName);
+	auto &pool = *gFileTexturePools.at(poolName);
 	if (pool.fifo && !physical)
 		slot = pool.fifo->Select(id, write);
-	const bool broadcast = slot && pool.broadcast && BroadcastReachesTextureSlot(*slot);
 	if (write) {
+		const bool broadcast = pool.broadcast && pool.BroadcastReaches(*slot);
 		auto &element = pool.views[*slot];
 		if (physical) {
 			element.physicalDestination = true;
@@ -1826,25 +1820,19 @@ static std::optional<std::wstring> AccessTexturePoolSlot(const std::wstring &poo
 		if (!physical || view || element.published || element.readTemplate || broadcast) {
 			if (element.published)
 				retired = std::move(*element.published);
-			element.published = view;
-			if (view)
+			if (view) {
+				element.published = view;
 				element.matchFormat = matchFormat;
+			} else
+				element.Clear(broadcast ? pool.broadcastMatchFormat : pool.resource.matchFormat);
 		}
+	} else if (const auto *published = pool.ReadSlot(slot, matchFormat)) {
+		view = *published;
 	} else {
-		const auto published = slot ? pool.views.find(*slot) : pool.views.end();
-		if (published != pool.views.end() && published->second.published) {
-			view = *published->second.published;
-			matchFormat = published->second.matchFormat;
-		} else if (broadcast) {
-			view = *pool.broadcast;
-			matchFormat = pool.broadcastMatchFormat;
-		} else {
-			matchFormat = pool.resource.matchFormat;
-			if (slot)
-				pool.views[*slot].readTemplate = true;
-			file = L"\x1f" + poolName + L"[" + (slot ? std::to_wstring(*slot) : L"template") + L"]";
-			RegisterTexturePoolDefaultLocked(file, pool.resource);
-		}
+		if (slot)
+			pool.views[*slot].readTemplate = true;
+		file = L"\x1f" + poolName + L"[" + (slot ? std::to_wstring(*slot) : L"template") + L"]";
+		RegisterTexturePoolDefaultLocked(file, pool.resource);
 	}
 	ReleaseSRWLockExclusive(&gModLock);
 	return file;
@@ -1860,11 +1848,11 @@ static void ApplyWholeTexturePool(const Bunny::TexturePoolReference &ref, std::s
 	if (found == gFileTexturePools.end())
 		found = gFileTexturePools.find(operand.name);
 	if (found != gFileTexturePools.end() && generation == gReloadGeneration) {
-		auto &pool = found->second;
+		auto &pool = *found->second;
 		const bool reset = ref.source.name.empty();
 		const bool preserve = !reset && ref.unlessNull && !view;
 		for (auto &[index, element] : pool.views) {
-			const bool reachable = BroadcastReachesTextureSlot(index);
+			const bool reachable = pool.BroadcastReaches(index);
 			if (!reset && !reachable)
 				continue;
 			const bool marked = pool.staticDestinations ? pool.staticDestinations->contains(index) :
@@ -1877,7 +1865,7 @@ static void ApplyWholeTexturePool(const Bunny::TexturePoolReference &ref, std::s
 				if (!reset && view)
 					element.published.reset(); // The common broadcast owns the replacement.
 				else if (element.readTemplate || element.published || (reachable && pool.broadcast))
-					element.published = nullptr;
+					element.Clear(reachable && pool.broadcast ? pool.broadcastMatchFormat : pool.resource.matchFormat);
 			}
 			if (reset && pool.resetElementType)
 				element.physicalDestination = false;
@@ -1910,8 +1898,8 @@ static std::optional<std::wstring> ResolveTexturePoolOperand(const Bunny::Textur
 	auto found = gFileTexturePools.find(operand.scopedPool);
 	if (found == gFileTexturePools.end())
 		found = gFileTexturePools.find(operand.name);
-	const auto size = found != gFileTexturePools.end() && generation == gReloadGeneration ? found->second.size : 0;
-	const bool fifo = size && found->second.fifo;
+	const auto size = found != gFileTexturePools.end() && generation == gReloadGeneration ? found->second->size : 0;
+	const bool fifo = size && found->second->fifo;
 	const auto poolName = size ? found->first : std::wstring{};
 	ReleaseSRWLockShared(&gModLock);
 	if (!size)
@@ -1964,7 +1952,7 @@ static std::optional<TexturePoolRange> ResolveTexturePoolRange(const Bunny::Text
 		pool = gFileTexturePools.find(operand.name);
 	if (pool != gFileTexturePools.end() && generation == gReloadGeneration) {
 		range.name = pool->first;
-		range.capacity = pool->second.size;
+		range.capacity = pool->second->size;
 	}
 	ReleaseSRWLockShared(&gModLock);
 	if (!range.capacity)
@@ -2097,19 +2085,26 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 		// Unlimited aliases retain their lazy binding. A limited destination must distinguish
 		// a real buffer from an empty source before it claims an assignment.
 		const bool limited = admission && admission->limit;
-		const bool exists = limited ? DX12NamedBufferReferenceExists(device, list, name, session) :
-			!reference->unlessNull || (list && DX12CustomComputeBufferSnapshotSize(list, name, session)) ||
-			(session && session->writtenTextures.contains(Bunny::IniDocumentText::ToLower(name))) ||
-			EnsureLoadedResourceForCommandList(device, name);
+		const bool checkSource = limited || (device && list && gResourceAliases.HasAny() &&
+			gResourceAliases.Resolve(action.resource) != action.resource);
+		bool nullSource = false;
+		const bool available = checkSource && DX12NamedBufferReferenceExists(device, list, name, session, &nullSource);
+		const bool exists = limited ? available : !nullSource &&
+			(!reference->unlessNull || (list && DX12CustomComputeBufferSnapshotSize(list, name, session)) ||
+			 (session && session->writtenTextures.contains(Bunny::IniDocumentText::ToLower(name))) ||
+			 EnsureLoadedResourceForCommandList(device, name));
 		if (!exists) {
 			if (reference->unlessNull || !DX12DrawTextureCaptureUtils::Save(action.resource, {}, current))
 				return true;
 		} else {
 			if (limited && !admission->Enter())
 				return true;
+			// A self-reference keeps the current binding and its snapshot after quota admission.
+			if (!_wcsicmp(reference->target.c_str(), action.resource.c_str()))
+				return true;
 			const auto properties = DX12MatchFormatSnapshot();
 			const bool publishFormat = properties &&
-				(limited || DX12NamedBufferReferenceExists(device, list, name, session));
+				(checkSource ? available : DX12NamedBufferReferenceExists(device, list, name, session));
 			if (publishFormat)
 				matchFormat = DX12NamedMatchFormat(device, list, session, reference->target);
 			AcquireSRWLockExclusive(&gModLock);

@@ -218,7 +218,8 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		<< "\nrun=CustomShaderLine\npost run=CustomShaderPoint\nrun=CustomShaderStrip\n"
 		"post run=CustomShaderPatch\npost run=CustomShaderInvalid\n"
 		"[CustomShaderLine]\nvs=line.hlsl\nps=pre.hlsl\ntopology=line_strip\nif $x == 1\ndraw=3,0\nendif\n"
-		"[CustomShaderPoint]\nvs=point.hlsl\nps=post.hlsl\ntopology=point_list\nif $x == 0 || $x == 2 || $x >= 6\npost draw=1,0\nendif\n"
+		"[CustomShaderPoint]\nvs=point.hlsl\nps=post.hlsl\ntopology=point_list\nif $x == 0 || $x == 2 || $x >= 6\n"
+		"local $visible=1\nif $visible\npost draw=1,0\nendif\nendif\n"
 		"[CustomShaderStrip]\nvs=strip.hlsl\nps=pre.hlsl\ntopology=triangle_strip\nif $x == 5\ndraw=4,0\nendif\n"
 		"[CustomShaderPatch]\nvs=custom-vs.hlsl\nps=pre.hlsl\ntopology=3_control_point_patch_list\nif $x == 4\ndraw=3,0\nendif\n"
 		"[CustomShaderInvalid]\nvs=custom-vs.hlsl\nps=pre.hlsl\ntopology=999999999999_control_point_patch_list\nif $x == 4\ndraw=3,0\nendif\n";
@@ -282,7 +283,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		finish(game);
 		std::printf("Explicit topology with %s PSO. ", gamePipeline == pipeline.Get() ? "traditional" : "stream");
 		Require(submit(game) == std::array<UINT,width>{0xff00ff00,0xff0000ff,0xff00ffff,0xff00ff00,0xff00ff00,0xff0000ff,
-			0xff00ff00,0xff00ffff,0xff00ff00}, "explicit topology, bundle invalidation, rebinding and native game restoration");
+			0xff00ff00,0xff00ffff,0xff00ff00}, "post draw uses its branch local across topology changes, bundle invalidation and rebinding");
 	}
 	std::ofstream(dir / "outside-vs.hlsl") <<
 		"float4 main(uint i:SV_VertexID):SV_Position{return float4(i==1?3:-1,i==2?3:-1,-1,1);}";
@@ -424,7 +425,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	ComPtr<ID3D12Resource> depthTarget;
 	Check(device->CreateCommittedResource(&heaps, D3D12_HEAP_FLAG_NONE, &depthSurface, D3D12_RESOURCE_STATE_DEPTH_WRITE,
 		&depthClear, IID_PPV_ARGS(&depthTarget)));
-	const D3D12_DESCRIPTOR_HEAP_DESC dsvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+	const D3D12_DESCRIPTOR_HEAP_DESC dsvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2};
 	ComPtr<ID3D12DescriptorHeap> dsvHeap;
 	Check(device->CreateDescriptorHeap(&dsvDesc, IID_PPV_ARGS(&dsvHeap)));
 	const auto dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -468,6 +469,328 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		Require(submit(game) == std::array<UINT,width>{0,red,red,0,red,biased ? 0u : red,0,red,biased ? 0u : 0xff00ff00u},
 			"D16 separates integer bias, slope bias and signed clamp on traditional and stream pipelines");
 	}
+	// The D16 caller never writes depth. Its D24S8 stream counterpart writes depth
+	// and carries a dormant NEVER stencil test so the enable switch is observable.
+	auto stencilSurface = depthSurface;
+	stencilSurface.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+	ComPtr<ID3D12Resource> stencilTarget;
+	Check(device->CreateCommittedResource(&heaps, D3D12_HEAP_FLAG_NONE, &stencilSurface,
+		D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&stencilTarget)));
+	auto stencilDsv = dsv;
+	stencilDsv.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+	device->CreateDepthStencilView(stencilTarget.Get(), nullptr, stencilDsv);
+	auto stencilState = biasedDesc.DepthStencilState;
+	stencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+	stencilState.FrontFace = stencilState.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+		D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_NEVER};
+	auto stencilStream = biasStream;
+	const dx12stream::Layout biasLayout(&biasStreamDesc);
+	biasLayout.Write(stencilStream, dx12stream::DepthFormat, stencilSurface.Format);
+	biasLayout.Write(stencilStream, dx12stream::Depth, stencilState);
+	const D3D12_PIPELINE_STATE_STREAM_DESC stencilDesc{stencilStream.size(), stencilStream.data()};
+	ComPtr<ID3D12PipelineState> stencilPipeline;
+	Check(device2->CreatePipelineState(&stencilDesc, IID_PPV_ARGS(&stencilPipeline)));
+	const char *depthSettings[] = {
+		"depth_enable=\ndepth_enable=OFF\ndepth_enable=1\ndepth_func=never\n",
+		"depth_enable=$test == 1\ndepth_func=never\n",
+		"depth_func=\ndepth_func=d3d11_COMPARISON_always\ndepth_func=never\n",
+		"depth_enable=invalid\ndepth_enable=0\nstencil_enable=invalid\nstencil_enable=on\n"
+		"depth_write_mask=bad\ndepth_write_mask=all\ndepth_func=bad\ndepth_func=never\n",
+		"depth_write_mask=\ndepth_write_mask=D3D11_DEPTH_WRITE_MASK_ALL\ndepth_write_mask=zero\n",
+		"depth_write_mask=zero\ndepth_write_mask=all\n",
+		"stencil_enable=\nstencil_enable=$stencil && $test\nstencil_enable=off\n",
+		"stencil_enable=NO\nstencil_enable=YES\ndepth_enable=draw_type\ndepth_enable=0\ndepth_func=never\n"};
+	for (bool hasStencil : {false, true}) {
+		for (bool enabled : {false, true}) {
+			std::ostringstream depthConfig;
+			depthConfig << "global $x=0\nglobal $stencil=" << hasStencil << "\nglobal $test=" << enabled
+				<< "\n$test=1-$test\n[ShaderOverrideDepth]\nhash=" << std::hex
+				<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength) << '\n';
+			for (size_t i = 0; i < std::size(depthSettings); ++i)
+				depthConfig << "post run=CustomShaderDepth" << i << '\n';
+			for (size_t i = 0; i < std::size(depthSettings); ++i)
+				depthConfig << "[CustomShaderDepth" << i << "]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\n"
+					<< depthSettings[i] << "if $x == " << i << "\npost draw=3,0\nendif\n";
+			LoadPresentFixture(ini, depthConfig.str(), DX12ModLoadReason::UserReload);
+			Require(vm.Evaluate(L"$test") == (enabled ? 0 : 1), "Constants flips the switch after the CustomShader settings are read");
+			List game(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+			auto *list = game.list.Get();
+			auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+			begin(list, hasStencil ? stencilPipeline.Get() : biasedPipeline.Get());
+			const auto view = hasStencil ? stencilDsv : dsv;
+			list->OMSetRenderTargets(1, &rtv, FALSE, &view);
+			const auto clearFlags = hasStencil ? D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL : D3D12_CLEAR_FLAG_DEPTH;
+			list->ClearDepthStencilView(view, clearFlags, 0.8f, 0, 0, nullptr);
+			const D3D12_RECT blocked{2,0,3,1};
+			list->ClearDepthStencilView(view, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 1, &blocked);
+			list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			for (LONG x = 0; x < static_cast<LONG>(width); ++x) {
+				const D3D12_RECT rect{x,0,x+1,1};
+				const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
+				list->RSSetScissorRects(1, &rect);
+				list->RSSetViewports(1, &viewport);
+				const UINT arguments[]{x != 8, 1};
+				list->SetGraphicsRoot32BitConstants(0, 2, arguments, 0);
+				Vm::SetGlobal(L"$x", x);
+				(x == 8 ? native : list)->DrawInstanced(6, 1, 0, 0);
+				if (x >= 3 && x <= 5) {
+					// A farther native draw passes only when the red draw left depth untouched.
+					native->SetGraphicsRoot32BitConstant(0, 0, 0);
+					native->DrawInstanced(6, 1, 0, 0);
+				}
+			}
+			finish(game);
+			constexpr UINT red = 0xff0000ff, green = 0xff00ff00;
+			Require(submit(game) == std::array<UINT,width>{red,enabled ? 0u : red,red,hasStencil ? red : green,red,green,
+				hasStencil && enabled ? 0u : red,0,green},
+				"depth and stencil inherit invalid fields, apply first nonempty settings, reload and restore the caller PSO");
+		}
+	}
+	// Compare the reference against a cleared stencil and write it on success.
+	// A second, native draw can then observe exactly which bits the shader wrote.
+	const auto configureStencilMasks = [](auto &depth) {
+		depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+		depth.StencilEnable = TRUE;
+		depth.FrontFace = depth.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+			D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_EQUAL};
+		if constexpr (requires { depth.StencilReadMask; }) {
+			depth.StencilReadMask = 0x0f;
+			depth.StencilWriteMask = 0x02;
+		} else {
+			depth.FrontFace.StencilReadMask = 0x0f;
+			depth.BackFace.StencilReadMask = 0x8f;
+			depth.FrontFace.StencilWriteMask = 0x02;
+			depth.BackFace.StencilWriteMask = 0x06;
+		}
+	};
+	auto maskDesc = desc;
+	maskDesc.DSVFormat = stencilSurface.Format;
+	configureStencilMasks(maskDesc.DepthStencilState);
+	std::vector<ComPtr<ID3D12PipelineState>> maskPipelines(1);
+	Check(wrapped->CreateGraphicsPipelineState(&maskDesc, IID_PPV_ARGS(&maskPipelines.front())));
+	const auto addMaskStream = [&](auto field, auto depth) {
+		configureStencilMasks(depth);
+		auto bytes = stream;
+		layout.Write(bytes, dx12stream::DepthFormat, stencilSurface.Format, true);
+		layout.Write(bytes, field, depth, true);
+		const D3D12_PIPELINE_STATE_STREAM_DESC state{bytes.size(), bytes.data()};
+		ComPtr<ID3D12PipelineState> pso;
+		Check(device2->CreatePipelineState(&state, IID_PPV_ARGS(&pso)));
+		maskPipelines.push_back(std::move(pso));
+	};
+	addMaskStream(dx12stream::Depth, D3D12_DEPTH_STENCIL_DESC{});
+	addMaskStream(dx12stream::Depth1, D3D12_DEPTH_STENCIL_DESC1{});
+	D3D12_FEATURE_DATA_D3D12_OPTIONS14 stencilOptions{};
+	const bool separateMasks = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14,
+		&stencilOptions, sizeof(stencilOptions))) && stencilOptions.IndependentFrontAndBackStencilRefMaskSupported;
+	if (separateMasks)
+		addMaskStream(dx12stream::Depth2, D3D12_DEPTH_STENCIL_DESC2{});
+	std::printf("Stencil masks DEPTH_STENCIL2=%d\n", separateMasks);
+	const auto stencilPixels = [&](ID3D12PipelineState *source, const std::array<UINT,width> &refs, LONG firstProbe,
+		bool testDefaultDepth = false) {
+		List game(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = game.list.Get();
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		begin(list, source);
+		list->OMSetRenderTargets(1, &rtv, FALSE, &stencilDsv);
+		list->ClearDepthStencilView(stencilDsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1, 0, 0, nullptr);
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		const D3D12_VIEWPORT viewport{0,0,width,1,0,1};
+		list->RSSetViewports(1, &viewport);
+		for (LONG x = 0; x < static_cast<LONG>(width); ++x) {
+			const D3D12_RECT rect{x,0,x+1,1};
+			list->RSSetScissorRects(1, &rect);
+			if (testDefaultDepth && (x == 0 || x == 3 || x == 6))
+				list->ClearDepthStencilView(stencilDsv, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 1, &rect);
+			list->OMSetStencilRef(refs[x]);
+			const UINT arguments[]{x != 8, 1};
+			list->SetGraphicsRoot32BitConstants(0, 2, arguments, 0);
+			Vm::SetGlobal(L"$x", x);
+			(x == 8 ? native : list)->DrawInstanced(3, 1, 0, 0);
+			if (testDefaultDepth && (x == 2 || x == 5)) {
+				// Leave the first draw's depth intact. LESS rejects a second
+				// fragment at equal depth only if the first actually wrote it.
+				const float clear[4]{};
+				native->ClearRenderTargetView(rtv, clear, 1, &rect);
+				list->DrawInstanced(3, 1, 0, 0);
+			}
+			if (x >= firstProbe && x < 8) {
+				native->SetGraphicsRoot32BitConstant(0, 0, 0);
+				native->DrawInstanced(3, 1, 0, 0);
+			}
+		}
+		finish(game);
+		return submit(game);
+	};
+	// Reload through a malformed configuration and back. A valid first setting
+	// suppresses all later duplicates, including invalid ones.
+	for (bool invalid : {false, true, false}) {
+		const char *settings[] = {
+			invalid ? "stencil_read_mask=bad!\nstencil_read_mask=0\n" :
+				"stencil_read_mask=\nstencil_read_mask=0\nstencil_read_mask=invalid\n",
+			"front=CounterClockwise\nstencil_read_mask=0xF0\n",
+			invalid ? "stencil_read_mask=invalid\nstencil_read_mask=ff\nstencil_write_mask=7z\nstencil_write_mask=invalid\n" :
+				"stencil_read_mask=ff\n",
+			invalid ? "front=CounterClockwise\nstencil_read_mask=invalid\nstencil_read_mask=ff\n" :
+				"front=CounterClockwise\nstencil_read_mask=ff\n",
+			invalid ? "stencil_read_mask=0\nstencil_write_mask=\nstencil_write_mask=00\nstencil_write_mask=ff\n" :
+				"stencil_read_mask=0\nstencil_write_mask=ff\nstencil_write_mask=7z\n",
+			"front=CounterClockwise\nstencil_read_mask=0\nstencil_write_mask=101\n",
+			invalid ? "stencil_read_mask=0\nstencil_write_mask=7z\nstencil_write_mask=ff\n" :
+				"stencil_read_mask=0\nstencil_write_mask=ff\n",
+			invalid ? "front=CounterClockwise\nstencil_read_mask=0\nstencil_write_mask=invalid\nstencil_write_mask=0\n" :
+				"stencil_read_mask=0\n"};
+		std::ostringstream masks;
+		masks << "global $x=0\n[ShaderOverrideMasks]\nhash=" << std::hex
+			<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength) << '\n';
+		for (size_t i = 0; i < std::size(settings); ++i)
+			masks << "post run=CustomShaderMasks" << i << '\n';
+		for (size_t i = 0; i < std::size(settings); ++i)
+			masks << "[CustomShaderMasks" << i << "]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\n"
+				<< settings[i] << "if $x == " << i << "\npost draw=3,0\nendif\n";
+		std::ofstream(ini) << "[Constants]\n" << masks.str();
+		bool warnings = false, errors = false;
+		std::wstring status;
+		Require(DX12ModRuntimeLoad(ini.c_str(), &status, &warnings, &errors, DX12ModLoadReason::UserReload) &&
+			!errors && warnings == invalid && (!invalid || status.find(L" 6 warning(s)") != std::wstring::npos),
+			"warn once for each invalid first stencil mask, never for ignored duplicates or the corrected reload");
+		DX12HotPathState::Update();
+		for (const auto &source : maskPipelines) {
+			const bool independent = separateMasks && source.Get() == maskPipelines.back().Get();
+			std::array<UINT,width> refs{1,1,0x80,0x80,2,1,1,2,1};
+			if (invalid && independent)
+				refs[6] = refs[7] = 4;
+			auto pixels = stencilPixels(source.Get(), refs, 4);
+			constexpr UINT red = 0xff0000ff, green = 0xff00ff00;
+			// Opposite windings: exactly one inherited face tests bit 7 and writes bit 2.
+			if (invalid && independent && !pixels[2]) {
+				std::swap(pixels[2], pixels[3]);
+				std::swap(pixels[6], pixels[7]);
+			}
+			Require(pixels == std::array<UINT,width>{invalid ? 0u : red,red,invalid ? red : 0u,invalid && !independent ? red : 0u,
+				invalid ? red : green,green,invalid ? red : green,green,0},
+				"stencil mask inheritance, zero, hex low byte, invalid duplicates, reload and caller restoration");
+		}
+	}
+	// Identify the front winding with culling. Each later pair draws both
+	// windings, followed by a native EQUAL probe for bit 1 written by REPLACE.
+	for (bool back : {false, true, false}) {
+		const char *selected = back ? "stencil_back=" : "stencil_front=";
+		const char *other = back ? "stencil_front=" : "stencil_back=";
+		std::ostringstream faces;
+		faces << "[Constants]\nglobal $x=0\n[ShaderOverrideFaces]\nhash=" << std::hex
+			<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength) << '\n';
+		for (unsigned x = 0; x < 8; ++x)
+			faces << "post run=CustomShaderFace" << x << '\n';
+		for (unsigned x = 0; x < 8; ++x) {
+			faces << "[CustomShaderFace" << x << "]\nvs=custom-vs.hlsl\nps=pre.hlsl\n"
+				<< (x % 2 ? "front=CounterClockwise\n" : "front=Clockwise\n")
+				<< (x < 2 ? "cull=back\n" : "cull=none\n");
+			if (x == 2 || x == 3) {
+				faces << selected << '\n' << selected << "D3D11_COMPARISON_ALWAYS d3d11_stencil_op_REPLACE keep keep extra\n"
+					<< selected << "bad\n";
+			} else if (x == 4 || x == 5) {
+				faces << "depth_enable=on\ndepth_func=never\n" << selected << "always keep replace keep\n"
+					<< other << "always replace keep keep\n";
+			} else if (x == 6 || x == 7) {
+				faces << selected << "never keep keep replace\n" << other
+					<< (back ? "always invalid keep keep\n" : "always keep keep keep\n");
+			}
+			faces << "if $x == " << x << "\npost draw=3,0\nendif\n";
+		}
+		faces << "[CustomShaderFaceEnums]\nscope=caller\n"
+			"stencil_front=d3d11_comparison_less_equal D3D11_STENCIL_OP_INCR_SAT decr_sat invert\n"
+			"stencil_back=greater_equal incr decr zero\n";
+		std::ofstream(ini) << faces.str();
+		bool warnings = false, errors = false;
+		std::wstring status;
+		Require(DX12ModRuntimeLoad(ini.c_str(), &status, &warnings, &errors, DX12ModLoadReason::UserReload) &&
+			!errors && warnings == back && (!back || status.find(L" 2 warning(s)") != std::wstring::npos),
+			"invalid operations warn once each and later duplicate tuples are ignored");
+		DX12HotPathState::Update();
+		const auto elements = gCustomShaderElementSnapshot.load();
+		const auto entry = std::ranges::find_if(*elements, [](const auto &item) {
+			return !_wcsicmp(item.first.c_str(), L"CustomShaderFaceEnums");
+		});
+		auto merged = maskDesc;
+		auto &state = merged.DepthStencilState;
+		state.StencilEnable = FALSE;
+		Require(entry != elements->end() && Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(entry->second, merged) &&
+			!state.StencilEnable && state.StencilReadMask == 0x0f && state.StencilWriteMask == 0x02 &&
+			state.FrontFace.StencilFunc == D3D12_COMPARISON_FUNC_LESS_EQUAL &&
+			state.FrontFace.StencilPassOp == D3D12_STENCIL_OP_INCR_SAT &&
+			state.FrontFace.StencilDepthFailOp == D3D12_STENCIL_OP_DECR_SAT &&
+			state.FrontFace.StencilFailOp == D3D12_STENCIL_OP_INVERT &&
+			state.BackFace.StencilFunc == D3D12_COMPARISON_FUNC_GREATER_EQUAL &&
+			state.BackFace.StencilPassOp == D3D12_STENCIL_OP_INCR &&
+			state.BackFace.StencilDepthFailOp == D3D12_STENCIL_OP_DECR &&
+			state.BackFace.StencilFailOp == D3D12_STENCIL_OP_ZERO,
+			"caller-scoped face operations leave the stencil enable bit and caller masks unchanged");
+		for (const auto &source : maskPipelines) {
+			const auto pixels = stencilPixels(source.Get(), {0,0,2,2,2,2,2,2,2}, 2);
+			constexpr UINT red = 0xff0000ff, green = 0xff00ff00;
+			const unsigned front = pixels[0] == red ? 0 : 1;
+			const unsigned active = front ^ unsigned(back);
+			const unsigned opposite = active ^ 1;
+			Require(pixels[front] == red && !pixels[front ^ 1] &&
+				pixels[2 + active] == green && !pixels[2 + opposite] &&
+				pixels[4 + active] == green && !pixels[4 + opposite] &&
+				pixels[6 + active] == green && pixels[6 + opposite] == red && !pixels[8],
+				"front and back isolate pass, depth-fail and stencil-fail writes across PSO forms and reloads");
+		}
+	}
+	// WARP's DX11 null-state signature is 010. Exercise inherited and explicit
+	// stencil enable, a disabled control, a valid control and a native draw.
+	for (bool invalid : {true, false, true}) {
+		std::ostringstream resetConfig;
+		resetConfig << "[Constants]\nglobal $x=0\n[ShaderOverrideFaceReset]\nhash=" << std::hex
+			<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength) << '\n';
+		const char *conditions[]{"$x < 3", "$x >= 3 && $x < 6", "$x == 6", "$x == 7"};
+		for (unsigned i = 0; i < std::size(conditions); ++i)
+			resetConfig << "post run=CustomShaderFaceReset" << i << '\n';
+		for (unsigned i = 0; i < std::size(conditions); ++i) {
+			resetConfig << "[CustomShaderFaceReset" << i << "]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\n"
+				"depth_enable=off\ndepth_func=always\ndepth_write_mask=zero\n";
+			if (i)
+				resetConfig << "stencil_enable=" << (i == 2 ? "off" : "on") << '\n';
+			if (invalid && (i == 0 || i == 2))
+				resetConfig << "stencil_front=bad replace keep keep\n";
+			if (invalid && i == 1)
+				resetConfig << "stencil_back=always replace keep\n";
+			resetConfig << "stencil_front=always keep keep keep\nstencil_back=always keep keep keep\n"
+				<< "if " << conditions[i] << "\npost draw=3,0\nendif\n";
+		}
+		std::ofstream(ini) << resetConfig.str();
+		std::wstring status;
+		bool warnings = false, errors = false;
+		Require(DX12ModRuntimeLoad(ini.c_str(), &status, &warnings, &errors, DX12ModLoadReason::UserReload) &&
+			!errors && warnings == invalid && (!invalid || status.find(L" 3 warning(s)") != std::wstring::npos),
+			"invalid first comparisons and short tuples warn once per load even if stencil is disabled");
+		DX12HotPathState::Update();
+		const auto elements = gCustomShaderElementSnapshot.load();
+		const auto entry = std::ranges::find_if(*elements, [](const auto &item) {
+			return !_wcsicmp(item.first.c_str(), L"CustomShaderFaceReset0");
+		});
+		auto merged = maskDesc;
+		Bunny::DX12ExtendedPipelineOverrides overrides;
+		Require(entry != elements->end() &&
+			Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(entry->second, merged, &overrides),
+			"load the inherited stencil enable case");
+		const auto &state = merged.DepthStencilState;
+		Require(bool(state.DepthEnable) == invalid && bool(state.StencilEnable) != invalid &&
+			state.DepthFunc == (invalid ? D3D12_COMPARISON_FUNC_LESS : D3D12_COMPARISON_FUNC_ALWAYS) &&
+			state.DepthWriteMask == (invalid ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO) &&
+			state.StencilReadMask == (invalid ? 0xff : 0x0f) && state.StencilWriteMask == (invalid ? 0xff : 0x02) &&
+			overrides.stencilReadMask == invalid && overrides.stencilWriteMask == invalid && overrides.resetDepthBounds == invalid,
+			"reset all depth/stencil fields and extended subobject overrides only on enabled malformed faces");
+		for (const auto &source : maskPipelines) {
+			const auto pixels = stencilPixels(source.Get(), {2,2,2,2,2,2,2,2,2}, 8, true);
+			constexpr UINT red = 0xff0000ff;
+			const UINT conditional = invalid ? 0u : red;
+			Require(pixels == std::array<UINT,width>{conditional,red,conditional,conditional,red,conditional,red,red,0},
+				"invalid enabled faces bind default depth LESS with writes, disabled faces retain explicit depth settings");
+		}
+	}
 	if (biasOptions.DynamicDepthBiasSupported) {
 		std::ostringstream dynamicConfig;
 		dynamicConfig << "[ShaderOverrideDynamic]\nhash=" << std::hex
@@ -501,11 +824,11 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		Require(submit(game) == std::array<UINT,width>{0,0xff00ff00},
 			"skipping a static bias override preserves the game's current RSSetDepthBias for its next native draw");
 	}
-	const std::string biasPass = "[Present]\npost run=CustomShaderBiasPass\n"
+	const std::string biasPass = "global $factor=2\n$factor=0\n[Present]\npost run=CustomShaderBiasPass\n"
 		"[CustomShaderBiasPass]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\ndraw=3,0\n";
 	for (bool configured : {true, false}) {
 		LoadPresentFixture(ini, biasPass + (configured ?
-			"depth_bias=2.9 * 2\ndepth_bias_clamp=-0.125\nslope_scaled_depth_bias=1.5\n" :
+			"depth_bias=2.9 * $factor\ndepth_bias_clamp=-0.0625 * $factor\nslope_scaled_depth_bias=0.75 * $factor\n" :
 			"depth_bias=invalid\ndepth_bias_clamp=invalid\n"), DX12ModLoadReason::UserReload);
 		const auto elements = gCustomShaderElementSnapshot.load();
 		const auto spec = std::find_if(elements->begin(), elements->end(), [](const auto &entry) {
@@ -520,10 +843,56 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		Require(ReadPresentPixels(device, queue, clipChain.Get()) == std::array<UINT,2>{0xff0000ff,0xff0000ff},
 			"standalone Present submits its color-only pipeline with the configured bias");
 	}
+	// Deliberately reverse INI key order and include a duplicate random operand.
+	const auto replayShaderSettings = [] { SeedExpressionRandom(73u - 0x9e3779b9u * GetExpressionRandomSampleCount(), 41u); };
+	replayShaderSettings();
+	std::array<float, 5> samples;
+	for (auto &value : samples)
+		value = RandomExpressionValue(1024);
+	std::ostringstream orderedSettings;
+	orderedSettings << std::setprecision(std::numeric_limits<float>::max_digits10)
+		<< "namespace=Ordered\n[CustomShaderOrdered]\nscope=caller\nmax_executions_per_frame=\n"
+		<< "max_executions_per_frame=1+random(1024)\nmax_executions_per_frame=1\n"
+		<< "depth_bias=random(1024)\nstencil_enable=random(1024) === " << samples[2]
+		<< "\ndepth_enable=random(1024) === " << samples[1] << "\nalpha_to_coverage=random(1024) === " << samples[0]
+		<< "\nalpha_to_coverage=random(1024)\n";
+	std::ofstream(dir / "ordered.ini") << orderedSettings.str();
+	replayShaderSettings();
+	const auto beforeSettings = GetExpressionRandomSampleCount();
+	LoadPresentFixture(ini, "[Include]\ninclude=ordered.ini\n", DX12ModLoadReason::UserReload);
+	const auto orderedElements = gCustomShaderElementSnapshot.load();
+	const auto ordered = std::find_if(orderedElements->begin(), orderedElements->end(), [](const auto &item) {
+		return !item.second.iniNamespace.empty() && !_wcsicmp(item.second.originalSection.c_str(), L"CustomShaderOrdered");
+	});
+	auto orderedDesc = desc;
+	orderedDesc.DSVFormat = stencilSurface.Format;
+	orderedDesc.DepthStencilState.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+	orderedDesc.DepthStencilState.BackFace.StencilFunc = D3D12_COMPARISON_FUNC_NEVER;
+	Require(ordered != orderedElements->end() && GetExpressionRandomSampleCount() == beforeSettings + samples.size() &&
+		Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(ordered->second, orderedDesc) &&
+		orderedDesc.BlendState.AlphaToCoverageEnable && orderedDesc.DepthStencilState.DepthEnable &&
+		orderedDesc.DepthStencilState.StencilEnable && orderedDesc.RasterizerState.DepthBias == static_cast<int>(samples[3]),
+		"CustomShader samples each blend, depth, stencil and rasterizer field once in DX11 order");
+	const auto &enabledTests = orderedDesc.DepthStencilState;
+	Require(enabledTests.DepthFunc == D3D12_COMPARISON_FUNC_LESS && enabledTests.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO &&
+		!enabledTests.StencilReadMask && !enabledTests.StencilWriteMask &&
+		enabledTests.FrontFace.StencilFunc == D3D12_COMPARISON_FUNC_ALWAYS &&
+		enabledTests.FrontFace.StencilPassOp == D3D12_STENCIL_OP_REPLACE &&
+		enabledTests.BackFace.StencilFunc == D3D12_COMPARISON_FUNC_NEVER && enabledTests.BackFace.StencilPassOp == D3D12_STENCIL_OP_KEEP,
+		"enabling dormant tests fills unset enums without changing valid operations or zero masks");
+	ComPtr<ID3D12PipelineState> enabledPipeline;
+	Check(wrapped->CreateGraphicsPipelineState(&orderedDesc, IID_PPV_ARGS(&enabledPipeline)));
+	const auto *orderedSnapshot = LoadCommandExecutionRuntimeSnapshot();
+	Require(orderedSnapshot != nullptr, "publish the shader configuration snapshot");
+	auto *orderedLimit = Bunny::FindCommandFrameLimit(orderedSnapshot->frameLimits.get(), Bunny::IniDocumentText::ToLower(ordered->first));
+	Require(orderedLimit != nullptr, "publish the namespaced shader's first nonempty execution limit");
+	for (int i = 0; i < 1 + static_cast<int>(samples[4]); ++i)
+		Require(orderedLimit->Enter(), "admit the shader up to its limit evaluated after the rasterizer settings");
+	Require(!orderedLimit->Enter(), "the execution limit consumes exactly its own random sample");
 	// Zero source alpha leaves all four samples untouched only when alpha-to-coverage is enabled.
 	std::ofstream(dir / "coverage.hlsl") << constants << "float4 main():SV_Target{return float4(1,0,0,green);}";
 	std::ostringstream coverageConfig;
-	coverageConfig << "global $x=0\nglobal $coverage=1\n[ShaderOverrideCoverage]\nhash=" << std::hex
+	coverageConfig << "global $x=0\nglobal $coverage=1\n$coverage=0\n[ShaderOverrideCoverage]\nhash=" << std::hex
 		<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength) << '\n';
 	for (const char *name : {"Enabled", "Disabled", "Inherited", "Invalid", "OneSample", "TwoSamples", "InvalidMask"})
 		coverageConfig << "post run=CustomShader" << name << '\n';
@@ -531,10 +900,10 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		coverageConfig << "[CustomShader" << name << "]\nvs=custom-vs.hlsl\nps=coverage.hlsl\n"
 			<< setting << "if " << condition << "\npost draw=3,0\nendif\n";
 	};
-	coverageShader("Enabled", "alpha_to_coverage=$coverage == 1\nsample_mask=0xFFFFFFFF\n", "$x == 0 || $x == 4");
+	coverageShader("Enabled", "alpha_to_coverage=\nalpha_to_coverage=$coverage == 1\nalpha_to_coverage=off\nsample_mask=0xFFFFFFFF\n", "$x == 0 || $x == 4");
 	coverageShader("Disabled", "alpha_to_coverage=OFF\n", "$x == 1");
 	coverageShader("Inherited", "", "$x == 2");
-	coverageShader("Invalid", "alpha_to_coverage=not_a_boolean\n", "$x == 3");
+	coverageShader("Invalid", "alpha_to_coverage=not_a_boolean\nalpha_to_coverage=on\n", "$x == 3");
 	coverageShader("OneSample", "sample_mask=\nsample_mask=12\nsample_mask=0\n", "$x == 6"); // Only bit 1 is within 4x MSAA.
 	coverageShader("TwoSamples", "sample_mask=A\n", "$x == 7");
 	coverageShader("InvalidMask", "sample_mask=1oops\nsample_mask=F\n", "$x == 8");
@@ -1175,6 +1544,93 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		game.list->SetPipelineState(countPipeline.Get());
 		game.list->SetComputeRootSignature(root.Get());
 	};
+	std::ostringstream crossIni;
+	crossIni << "global $shared=20\nglobal $copy=0\nglobal $draws=4\nglobal $before=0\n"
+		"global $outer=20\nglobal $early=-1\nglobal $late=-1\nglobal $from_post=-1\n"
+		"[ShaderOverrideCross]\nhash=" << std::hex << DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)
+		<< "\npost $draws=$draws+1\nrun=CommandListCross\n"
+		"[CommandListCross]\nlocal $start=$draws\npost $before=$start\n"
+		"if 1\nlocal $shared=5\npost $shared=$shared+1\npost $copy=$shared\n"
+		"post local $temp=1+\npost local $temp=5\npost $temp=$temp+1\npost $from_post=$temp\n"
+		"post local $outer=$outer+1\n$early=$outer\n$outer=8\npost $late=$outer\nendif\n";
+	LoadPresentFixture(ini, crossIni.str(), DX12ModLoadReason::UserReload);
+	List crossDraw(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	bindCountDraw(crossDraw);
+	for (int draw = 0; draw < 2; ++draw) {
+		Vm::SetGlobal(L"$copy", 0);
+		crossDraw.list->DrawInstanced(3, 1, 0, 0);
+		Require(vm.Evaluate(L"$shared") == 20 && vm.Evaluate(L"$copy") == 6 &&
+			vm.Evaluate(L"$before") == 4 + draw && vm.Evaluate(L"$draws") == 5 + draw,
+			"ordinary dynamic run shares section and branch locals across exactly one draw's pre and post");
+		Require(vm.Evaluate(L"$from_post") == 6 && vm.Evaluate(L"$outer") == 20 &&
+			vm.Evaluate(L"$early") == 0 && vm.Evaluate(L"$late") == 9,
+			"post locals bind before later pre uses, initialize in post and leave the global unchanged");
+	}
+	Check(crossDraw.list->Close());
+	const auto assignmentScope = dir / "assignment-scope.ini";
+	std::ofstream(dir / "assignment-path.ini") << "namespace=Mods\\My Mod\n[Constants]\nglobal $choice=1\n";
+	std::ofstream(assignmentScope) << "namespace=Assign Scope.ini\n[Constants]\nglobal $value=10\n"
+		"[CommandListStep]\nlocal $temp=6\npre $value=$value+$temp\n$trace=$trace*10+2\n"
+		"post $value=$value+1\npost $\\mods\\my mod\\choice=$temp+1\n";
+	std::ostringstream assignmentIni;
+	assignmentIni << "global persist $writes=0\nglobal $trace=0\nglobal $value=1\nglobal $temp=100\n"
+		"global $caller=0\nglobal locked $fixed=8\nglobal $bad=42\nglobal $branch=42\nglobal $invalid=42\n"
+		"global $shared=20\nglobal $copy=0\nglobal $pool_format=0\n"
+		"[PoolAssign]\npool_index_type=ring\npool_size=2\nmatch_format=R16_UINT\n"
+		"[Include]\ninclude=assignment-scope.ini\ninclude=assignment-path.ini\nuser_config=assignment-save.ini\n"
+		"[ShaderOverrideAssign]\nhash=" << std::hex << DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)
+		<< "\npre run=CommandListOwner\npost run=CustomShaderAfter\n"
+		"[CommandListOwner]\nlocal $writes=100\nrun=CustomShaderAssign\n$caller=$writes\n$trace=$trace*10+4\n"
+		"[CustomShaderAssign]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\nlocal $temp=2\npre $temp=$temp+1\n"
+		"$writes=$writes+1\n$trace=$trace*10+1\n$fixed=random(5)\n$unbound=random(5)\n$runtime=9\n"
+		"$bad=$unbound+1\n$bad=1+\n$bad=unknown_operand+1\n$bad=$runtime+1\n"
+		"$pool_format=PoolAssign[$temp]->getmatchformat\n$bad=PoolAssign[$missing+random(5)]->originalformat\n"
+		"if 1\nlocal $branch=5\nendif\n$branch=$branch+1\nlocal $invalid=1+\n$invalid=$invalid+1\n"
+		"if 1\nlocal $shared=5\npost $shared=$shared+1\npost $copy=$shared\nendif\n"
+		"run=CommandList\\Assign Scope.ini\\Step\nif $writes == 1 && $temp == 3\ndraw=$temp,0\nendif\n"
+		"post $\\Assign Scope.ini\\value=$\\Assign Scope.ini\\value+1\npost $trace=$trace*10+3\n"
+		"[CustomShaderAfter]\nvs=custom-vs.hlsl\nps=pre.hlsl\n$trace=$trace*10+5\npost $trace=$trace*10+6\n";
+	LoadPresentFixture(ini, assignmentIni.str(), DX12ModLoadReason::UserReload);
+	Vm::SetGlobal(L"$runtime", 7);
+	Require(!Vm::PersistDirty(), "loading the fixture leaves persisted variables clean");
+	List assigned(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	begin(assigned.list.Get(), pipeline.Get());
+	bindCountDraw(assigned);
+	const auto assignmentSamples = GetExpressionRandomSampleCount();
+	assigned.list->DrawInstanced(3, 1, 0, 0);
+	Require(vm.Evaluate(L"$trace") == 123456 && vm.Evaluate(L"$writes") == 1 && Vm::PersistDirty() &&
+		vm.Evaluate(L"$caller") == 100 && vm.Evaluate(L"$temp") == 100 && vm.Evaluate(L"$value") == 1 &&
+		vm.Evaluate(L"$choice", L"Mods\\My Mod") == 7 &&
+		vm.Evaluate(L"$\\assign scope.ini\\value") == 18,
+		"game shader pre/post writes respect call order, private locals, scoped globals and persistence");
+	std::unordered_map<std::wstring, double> assignedGlobals;
+	Vm::CopyGlobals(&assignedGlobals);
+	Require(!assignedGlobals.contains(L"$unbound") && vm.Evaluate(L"$runtime") == 7 &&
+		vm.Evaluate(L"$fixed") == 8 && vm.Evaluate(L"$bad") == 42 && GetExpressionRandomSampleCount() == assignmentSamples,
+		"undeclared targets, locked globals, missing operands and syntax errors leave the VM unchanged");
+	Require(vm.Evaluate(L"$pool_format") == static_cast<int>(DXGI_FORMAT_R16_UINT),
+		"game shader assignments bind indexed pool metadata using their current local scope");
+	Require(vm.Evaluate(L"$branch") == 43 && vm.Evaluate(L"$invalid") == 43,
+		"expired branch locals and rejected declarations cannot shadow subsequent global writes");
+	Require(vm.Evaluate(L"$shared") == 20 && vm.Evaluate(L"$copy") == 6,
+		"the post half of an active branch keeps its own pre local without writing the global");
+	Vm::SetGlobal(L"$trace", 0);
+	assigned.list->DrawInstanced(3, 1, 0, 0);
+	finish(assigned);
+	Require(vm.Evaluate(L"$writes") == 2 && vm.Evaluate(L"$trace") == 123456 &&
+		vm.Evaluate(L"$\\assign scope.ini\\value") == 26,
+		"repeated calls still update variables when no draw survives the condition");
+	Require(submit(assigned).front() == red && vm.Evaluate(L"$writes") == 2,
+		"the draw sees the new values and submission does not repeat the assignments");
+	Require(DX12ModRuntimeReload() && !Vm::PersistDirty() && vm.Evaluate(L"$writes") == 2,
+		"reload restores the persisted value written by a game graphics shader");
+	LoadPresentFixture(ini, "global $writes=77\n");
+	Require(submit(assigned).front() == red && vm.Evaluate(L"$writes") == 77,
+		"replaying an old recording cannot write to the reloaded variable store");
+	std::filesystem::remove(assignmentScope);
+	std::filesystem::remove(dir / "assignment-path.ini");
+	std::filesystem::remove(dir / "assignment-save.ini");
+	LoadPresentFixture(ini, "");
 	List countA(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT), countB(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	bindCountDraw(countA);
 	countA.list->DrawInstanced(0, 0, 0, 0);
@@ -1273,8 +1729,139 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	countA.list->DrawInstanced(0, 0, 0, 0);
 	expectCount(countA, 5, 3, "A draw after Reset and ClearState");
 	Check(countA.list->Close());
+	const auto scopeFile = dir / "variable-phase.ini";
+	std::ofstream(scopeFile) << migoto::tests::namedVariableScope;
+	const auto variableIni = migoto::tests::NamedVariablePhaseIni(DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)) +
+		"[Include]\ninclude=variable-phase.ini\n";
+	for (const bool directPost : {false, true}) {
+		const auto rules = directPost ? "global $scope_index=0\n" + variableIni +
+			"[ShaderRegexScope]\nshader_model=ps_5_0\nfilter_index=7\npost $scope_index=ps\n" : variableIni;
+		LoadPresentFixture(ini, rules, DX12ModLoadReason::UserReload);
+		List variableDraw(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		bindCountDraw(variableDraw);
+		variableDraw.list->DrawInstanced(3, 1, 0, 0);
+		if (directPost)
+			Require(vm.Evaluate(L"$scope_index") == 7, "a direct post assignment selects the phased graphics path");
+		bool missing = false;
+		Vm::LookupVariable({}, L"$missing", nullptr, &missing);
+		Require(missing && vm.Evaluate(L"$trace") == 23 && vm.Evaluate(L"$observed") == 18 &&
+			vm.Evaluate(L"$\\phase test.ini\\value") == 18 && vm.Evaluate(L"$value") == 1 &&
+			vm.Evaluate(L"$temp") == 100 && vm.Evaluate(L"$fixed") == 8,
+			"named pre and post assignments preserve phase order, local shadowing, namespaces and locked globals");
+		Require(vm.Evaluate(L"$scope_result") == 11, "a nested branch updates the enclosing local");
+		Require(vm.Evaluate(L"$retained") == 19, "an unknown variable in an expression leaves the target unchanged");
+		for (const auto *name : migoto::tests::invalidNamedTargets) {
+			missing = false;
+			Vm::LookupVariable({}, name, nullptr, &missing);
+			Require(missing, "out-of-scope and qualified locals cannot create globals");
+		}
+		Check(variableDraw.list->Close());
+	}
+	std::filesystem::remove(scopeFile);
+
+	// One CPU invocation surrounds the native call. VS and PS hash roots run
+	// before the regex shared by both stages, with locals shared across phases.
+	const auto indirectRules = [&](const char *vsCommands, const char *extra) {
+		std::ostringstream rules;
+		rules << "global $iv=0\nglobal $ip=0\nglobal $ir=0\nglobal $ipost=0\nglobal $ikind=0\n"
+			"global $saved=91\nglobal $iafter=-1\n"
+			"global $drawlocal=99\nglobal $drawseen=-1\n"
+			"global $ioffset=0\nglobal $igeometry=-1\nglobal $idraw=-1\nglobal $idispatch=-1\n"
+			"[ShaderOverrideIndirectVS]\nhash=" << std::hex << DX12ModHashShaderBytecode(desc.VS.pShaderBytecode, desc.VS.BytecodeLength)
+			<< '\n' << vsCommands << "\n[ShaderOverrideIndirectPS]\nhash=" << DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)
+			<< "\n$ip=$iv+1\nrun=CommandListInspectDraw\n"
+			"[ShaderRegexIndirectShared]\nshader_model=vs_5_0 ps_5_0\n$ir=$ir+1\npost $ipost=$idraw\n"
+			"[CommandListInspectDraw]\nif draw_type == 5 || draw_type == 6\nlocal $saved=draw_number\n"
+			"pre $saved=$saved+1\npre $ikind=draw_type\n$ioffset=indirect_offset\n$idispatch=dispatch_number\n"
+			"$igeometry=vertex_count+instance_count+index_count+first_vertex+first_instance+first_index\n"
+			"post $idraw=$saved - 1\nendif\npost $iafter=$saved\n"
+			"if $idraw > 0\nrun=CommandListLateDraw\nendif\n"
+			"[CommandListLateDraw]\nlocal $drawlocal=7\npost $drawseen=$drawlocal\npost $drawlocal=42\n" << extra;
+		LoadPresentFixture(ini, rules.str(), DX12ModLoadReason::UserReload);
+	};
+	indirectRules("$iv=$iv+1", "[ShaderRegexComputeOnly]\nshader_model=cs_5_0\nhandling=skip\n");
+	ComPtr<ID3D12PipelineState> eagerPipeline;
+	Check(wrapped->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&eagerPipeline)));
+	List indirectGame(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *gameList = indirectGame.list.Get();
+	begin(gameList, eagerPipeline.Get());
+	bindCountDraw(indirectGame);
+	const UINT visible[]{0, 1};
+	gameList->SetGraphicsRoot32BitConstants(0, 2, visible, 0);
+	const auto indirectArgs = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, 128);
+	std::array<UINT, 32> indirectWords{};
+	indirectWords[4] = 3;
+	indirectWords[5] = 1;
+	indirectWords[10] = 3;
+	indirectWords[11] = 1;
+	indirectWords[12] = 1; // The game's index buffer starts with one unused element.
+	const auto writeArgs = [&] {
+		void *bytes = nullptr;
+		Check(indirectArgs->Map(0, nullptr, &bytes));
+		std::memcpy(bytes, indirectWords.data(), sizeof(indirectWords));
+		indirectArgs->Unmap(0, nullptr);
+	};
+	writeArgs();
+	const auto clipIndirect = [&](LONG x) {
+		const D3D12_RECT clip{x,0,x+1,1};
+		gameList->RSSetScissorRects(1, &clip);
+	};
+	const auto expectIndirect = [&](unsigned hits, unsigned kind, unsigned offset) {
+		Require(vm.Evaluate(L"$iv") == hits && vm.Evaluate(L"$ip") == hits + 1 && vm.Evaluate(L"$ir") == hits &&
+			vm.Evaluate(L"$ikind") == kind && vm.Evaluate(L"$ioffset") == offset && vm.Evaluate(L"$igeometry") == 0 &&
+			vm.Evaluate(L"$iafter") == 91 &&
+			vm.Evaluate(L"$drawlocal") == 99 && vm.Evaluate(L"$drawseen") == (hits == 1 ? 0 : 7) &&
+			vm.Evaluate(L"$idraw") == hits && vm.Evaluate(L"$ipost") == hits && vm.Evaluate(L"$idispatch") == 0,
+			"indirect draw observes CPU type and offset, shared group once and no GPU-provided geometry");
+	};
+	clipIndirect(0);
+	gameList->ExecuteIndirect(drawSig.Get(), 1, indirectArgs.Get(), 16, nullptr, 0);
+	expectIndirect(1, 5, 16);
+	gameList->SetPipelineState(eagerPipeline.Get());
+	clipIndirect(1);
+	gameList->ExecuteIndirect(indexSig.Get(), 1, indirectArgs.Get(), 40, nullptr, 0);
+	expectIndirect(2, 6, 40);
+	clipIndirect(2);
+	gameList->ExecuteIndirect(drawSig.Get(), 0, indirectArgs.Get(), 16, nullptr, 0);
+	expectIndirect(3, 5, 16);
+	clipIndirect(3);
+	gameList->ExecuteIndirect(indexSig.Get(), 1, indirectArgs.Get(), 40, indirectArgs.Get(), 96);
+	expectIndirect(4, 6, 40);
+	clipIndirect(4);
+	gameList->ExecuteIndirect(unknownSig.Get(), 1, indirectArgs.Get(), 16, nullptr, 0);
+	expectIndirect(4, 6, 40);
+	clipIndirect(5);
+	gameList->ExecuteIndirect(drawSig.Get(), 1, indirectArgs.Get(), 16, indirectArgs.Get(), 100);
+	expectIndirect(5, 5, 16);
+
+	// An unsupported stage, even an otherwise empty root or an unreachable
+	// post child, vetoes the entire chain. Never apply its skip to the GPU.
+	const auto rejectedDraw = [&](LONG x, const char *vsCommands, const char *extra, UINT maximum) {
+		indirectRules(vsCommands, extra);
+		for (const auto *key : {L"$iv", L"$ip", L"$ir", L"$ipost"})
+			Vm::SetGlobal(key, -1);
+		clipIndirect(x);
+		gameList->ExecuteIndirect(drawSig.Get(), maximum, indirectArgs.Get(), 16, nullptr, 0);
+		for (const auto *key : {L"$iv", L"$ip", L"$ir", L"$ipost"})
+			Require(vm.Evaluate(key) == -1, "a single unsupported graphics root rejects all indirect scalar work");
+	};
+	rejectedDraw(6, "ps-t0=null", "", 1);
+	rejectedDraw(2, "$iv=1", "[ShaderRegexUnsafe]\nshader_model=ps_5_0\nif 0\npost run=CommandListUnsafe\nendif\n"
+		"[CommandListUnsafe]\npost handling=abort\n", 0);
+	rejectedDraw(2, "$iv=cs", "", 0);
+	rejectedDraw(2, "run=CommandListBadScope", "[CommandListBadScope]\nif 0\nlocal $hidden=3\nelse\npre $hidden=7\nendif\n", 0);
+	rejectedDraw(2, "$iv=random(1)", "", 0);
+	rejectedDraw(7, "handling=skip", "", 1);
+	clipIndirect(8);
+	gameList->DrawInstanced(3, 1, 0, 0);
+	finish(indirectGame);
+	indirectWords[25] = 1; // Count changes after Close. Only the GPU can observe the final count.
+	writeArgs();
+	constexpr UINT nativeGreen = 0xff00ff00;
+	Require(submit(indirectGame) == std::array<UINT,width>{nativeGreen,nativeGreen,0,0,nativeGreen,
+		nativeGreen,nativeGreen,nativeGreen,0}, "native draw/indexed pixels, zero counts, fallback and direct skip survive reload");
 	LoadPresentFixture(ini, "");
-	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
+	for (const auto *name : {L"main.ini", L"ordered.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
 		L"strip.hlsl", L"coverage.hlsl", L"line-mode.hlsl", L"line-clear.hlsl", L"present-line.hlsl", L"outside-vs.hlsl", L"inclined.hlsl", L"green.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",
 		L"pixel-colors.hlsl", L"vertex-colors.buf", L"optional-names.ini", L"optional-spaces.ini", L"empty-colors.buf", L"abort-blue.hlsl"})
 		std::filesystem::remove(dir / name);

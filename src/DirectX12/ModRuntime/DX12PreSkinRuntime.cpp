@@ -5035,12 +5035,12 @@ static void TracePreSkinMatchVmValues(const Bunny::TextureOverrideConfig &config
 #endif
 
 static void RunPreSkinMatchVmActions(const Bunny::TextureOverrideConfig &config, MigotoCommandVmUtils::State &vm,
-	DX12PreSkinDispatchOverride *dispatch)
+	DX12PreSkinDispatchOverride *dispatch, UINT64 reloadGeneration)
 {
 	if (dispatch)
 		*dispatch = {config.handlingSkip};
 	for (const auto &action : config.actions) {
-		if (ApplyDx12CommandVmAction(vm, action, true) || !vm.Active() || !dispatch ||
+		if (ApplyDx12CommandVmAction(vm, action, true, nullptr, reloadGeneration) || !vm.Active() || !dispatch ||
 			action.kind != Bunny::CommandListActionKind::Dispatch)
 			continue;
 		std::array<UINT, 3> groups;
@@ -5485,7 +5485,7 @@ bool DX12ModApplyPreSkinningUavReplacement(
 		// is how per-frame flags like "$active0 = 1" reach [Key] conditions.
 		// Replay the section's VM actions here so those conditions can ever
 		// become true; without this the cycle key is permanently dead.
-		RunPreSkinMatchVmActions(config, vm, hasExplicitDispatch ? dispatchOverride : nullptr);
+		RunPreSkinMatchVmActions(config, vm, hasExplicitDispatch ? dispatchOverride : nullptr, reloadGeneration);
 		// DX11 BeforeDispatch semantics: a match_cs command list runs
 		// unconditionally, so cs-tN replacements apply with or without an
 		// explicit handling=skip + dispatch= override. Gating the table patch

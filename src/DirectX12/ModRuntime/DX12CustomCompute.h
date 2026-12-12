@@ -152,6 +152,8 @@ bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCom
 void DX12ForgetRecordingBufferSnapshot(
 	ID3D12GraphicsCommandList *commandList, const std::wstring &name, bool normalized = false);
 bool DX12NamedBufferReferenceExists(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const std::wstring &name, const DX12CustomComputeSession *session, bool *nullSource = nullptr);
+bool DX12HasInputBufferSnapshot(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session);
 UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session);

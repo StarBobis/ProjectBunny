@@ -132,4 +132,13 @@ inline size_t VariableTokenEnd(std::wstring_view str, size_t start, bool allowUp
 	return str.size();
 }
 
+inline bool ValidScalarVariableName(std::wstring_view name)
+{
+	if (name.substr(0, 2) != L"$\\")
+		return ValidVariableName(name);
+	const auto leaf = name.rfind(L'\\');
+	return leaf > 2 && VariableTokenEnd(name, 1) == name.size() &&
+		ValidVariableName(L"$" + std::wstring(name.substr(leaf + 1)));
+}
+
 } // namespace migoto

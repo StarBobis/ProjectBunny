@@ -458,6 +458,7 @@ enum class DX12CompiledDrawDecisionKind : uint32_t
 };
 
 class DX12CompiledPsoOverridePlan;
+struct DX12IndirectDrawPlan;
 
 class DX12CompiledDrawDecision
 {
@@ -488,6 +489,7 @@ public:
 	DX12DrawMatchUsage directTargetDrawMatchUsage;
 	std::shared_ptr<const std::vector<uint32_t>> indexedDrawCandidates;
 	std::shared_ptr<const DX12CompiledPsoOverridePlan> boundShaderPlan;
+	std::shared_ptr<const DX12IndirectDrawPlan> indirectDraw;
 	std::shared_ptr<const DX12ModIaReplacement> staticReplacementSnapshot;
 	bool staticReplacementReady = false;
 
@@ -515,6 +517,7 @@ public:
 		directTargetDrawMatchUsage = DX12DrawMatchUsage();
 		indexedDrawCandidates.reset();
 		boundShaderPlan.reset();
+		indirectDraw.reset();
 		staticReplacementSnapshot.reset();
 		staticReplacementReady = false;
 	}

@@ -26,10 +26,17 @@ struct EagerGroup {
 	std::vector<PrimarySpan> operands;
 };
 
+struct PoolOperand {
+	std::wstring name;
+	bool requiresDynamicIndex;
+};
+
 struct Plan {
 	std::vector<Chain> chains;
 	std::vector<EagerGroup> eagerGroups;
-	std::vector<std::wstring> variables, namedResources, namedPools;
+	std::vector<std::wstring> variables, namedResources;
+	std::vector<PoolOperand> namedPools;
+	bool hasIndexedPool = false;
 	bool hasPoolOperand = false;
 	bool namedPropertiesAreMatchFormats = true;
 	bool valid = false;

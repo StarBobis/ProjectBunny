@@ -134,9 +134,14 @@ bool DX12CommandListExecutor::PrepareDeferredPresetDraw(const Bunny::PhasedComma
 	if (std::ranges::any_of(body.post, [](const auto &action) { return Bunny::IsIndirectGraphicsDraw(action.kind); }))
 		return false;
 	CommandVmRunScope scope(&mVm, false);
+	Bunny::PhasedBranchLocals locals;
 	bool drew = false;
-	const auto runPhase = [&](const auto &actions) {
-		for (const auto &action : actions) {
+	const auto runPhase = [&](bool post) {
+		if (post)
+			locals.BeginPost(mVm, body);
+		for (const auto &action : post ? body.post : body.pre) {
+			if (locals.HandleAction(mVm, action, post))
+				continue;
 			if (action.kind == Kind::SignalPreset) {
 				if (mVm.Active() && action.presetCommand)
 					record.presetCommands.push_back(action.presetCommand);
@@ -163,6 +168,6 @@ bool DX12CommandListExecutor::PrepareDeferredPresetDraw(const Bunny::PhasedComma
 		}
 		return true;
 	};
-	const bool completed = runPhase(body.pre) && runPhase(body.post);
+	const bool completed = runPhase(false) && runPhase(true);
 	return drew || (completed && !record.spec.hasDrawCommand);
 }

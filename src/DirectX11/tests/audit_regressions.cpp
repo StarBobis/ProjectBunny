@@ -729,6 +729,19 @@ void test_present_phases()
     G->post_present_command_list.clear();
 }
 
+class ObserveStencilBinding final : public CommandListCommand {
+public:
+    unsigned calls = 0;
+    void run(CommandListState* state) override
+    {
+        ComPtr<ID3D11DepthStencilState> bound;
+        UINT ref = 0;
+        state->mOrigContext1->OMGetDepthStencilState(&bound, &ref);
+        require_batch(!bound && ref == 19, "invalid enabled stencil comparison binds the null state and keeps the shader reference");
+        ++calls;
+    }
+};
+
 void test_constants_abort()
 {
     IniParameterStateScope state;
@@ -760,6 +773,20 @@ void test_constants_abort()
         "multisample_enable=$bias < 0\nantialiased_line_enable=on\n"
         "[CustomShaderAuditBadRasterEnum]\nfill=unknown\nfill=wireframe\ncull=D3D11_CULL_INVALID\ncull=none\n"
         "multisample_enable=invalid\nmultisample_enable=on\nantialiased_line_enable=invalid\nantialiased_line_enable=on\n"
+        "[CustomShaderAuditDepth]\ndepth_enable=\ndepth_enable=$bias > 0\ndepth_enable=yes\n"
+        "stencil_enable=$bias < 0\nstencil_enable=off\ndepth_write_mask=D3D11_DEPTH_WRITE_MASK_ZERO\ndepth_write_mask=all\n"
+        "depth_func=\ndepth_func=d3d11_COMPARISON_always\ndepth_func=never\n"
+        "stencil_read_mask=\nstencil_read_mask=0\nstencil_read_mask=ff\nstencil_write_mask=0x101\nstencil_write_mask=0\n"
+        "[CustomShaderAuditBadDepth]\ndepth_enable=invalid\ndepth_enable=off\nstencil_enable=invalid\nstencil_enable=on\n"
+        "depth_write_mask=bad\ndepth_write_mask=zero\ndepth_func=bad\ndepth_func=always\n"
+        "stencil_read_mask=invalid\nstencil_read_mask=0\nstencil_write_mask=7z\nstencil_write_mask=0\n"
+        "[CustomShaderAuditMaskMerge]\ndepth_stencil_state_merge=true\nstencil_read_mask=7z\nstencil_write_mask=00\n"
+        "stencil_front=\nstencil_front=D3D11_COMPARISON_LESS_EQUAL d3d11_stencil_op_INCR_SAT invert decr extra\n"
+        "stencil_front=always keep keep keep\n"
+        "[CustomShaderAuditFaceErrors]\ndepth_stencil_state_merge=true\nstencil_ref=19\nstencil_front=never invalid INCR zero\n"
+        "stencil_back=bad replace decr_sat invalid\nstencil_back=always keep keep keep\n"
+        "[CustomShaderAuditShortFace]\nstencil_enable=true\nstencil_ref=19\nstencil_back=equal zero keep\n"
+        "[CustomShaderAuditOneFace]\nstencil_enable=true\nstencil_ref=19\nstencil_front=always keep keep keep\n"
         "[CustomShaderAuditPartialLine]\nrasterizer_state_merge=true\nantialiased_line_enable=\n"
         "antialiased_line_enable=off\nantialiased_line_enable=on\n", 0, true);
     device.wrapper->InitIniParams();
@@ -784,6 +811,87 @@ void test_constants_abort()
     require_batch(!fallback.MultisampleEnable && !fallback.AntialiasedLineEnable &&
         invalidMask.MultisampleEnable == -1 && invalidMask.AntialiasedLineEnable == -1,
         "invalid first line settings leave both mask fields inherited despite valid duplicates");
+    const auto& depth = customShaders.at(L"customshaderauditdepth").depth_stencil_desc;
+    const auto& invalidDepth = customShaders.at(L"customshaderauditbaddepth").depth_stencil_mask;
+    require_batch(!depth.DepthEnable && depth.StencilEnable && depth.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO &&
+        depth.DepthFunc == D3D11_COMPARISON_ALWAYS, "DX11 depth and stencil use declarations and the first nonempty enum");
+    require_batch(invalidDepth.DepthEnable == -1 && invalidDepth.StencilEnable == -1 &&
+        static_cast<UINT>(invalidDepth.DepthWriteMask) == UINT_MAX && static_cast<UINT>(invalidDepth.DepthFunc) == UINT_MAX,
+        "invalid first depth and stencil settings retain all four inheritance masks");
+    const auto& depthMask = customShaders.at(L"customshaderauditdepth").depth_stencil_mask;
+    require_batch(depth.StencilReadMask == 0 && depth.StencilWriteMask == 1 &&
+        depthMask.StencilReadMask == 0 && depthMask.StencilWriteMask == 0 &&
+        invalidDepth.StencilReadMask == 0xff && invalidDepth.StencilWriteMask == 0xff,
+        "DX11 uses the low byte of each first nonempty hex value and preserves invalid mask fields");
+    auto maskShader = customShaders.extract(L"customshaderauditmaskmerge");
+    D3D11_DEPTH_STENCIL_DESC callerDepth{};
+    // WARP normalizes the depth-fail operation to KEEP when depth testing is disabled.
+    callerDepth.DepthEnable = TRUE;
+    callerDepth.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    callerDepth.StencilEnable = TRUE;
+    callerDepth.StencilReadMask = 0x35;
+    callerDepth.StencilWriteMask = 0x53;
+    callerDepth.FrontFace = callerDepth.BackFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP,
+        D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_EQUAL};
+    ComPtr<ID3D11DepthStencilState> callerStencil;
+    require_batch(SUCCEEDED(device.native->CreateDepthStencilState(&callerDepth, &callerStencil)), "create caller stencil state");
+    maskShader.mapped().merge_depth_stencil_states(callerStencil.Get(), 0, device.native.Get());
+    require_batch(maskShader.mapped().depth_stencil_state != nullptr, "merge the zero write mask into the caller stencil state");
+    D3D11_DEPTH_STENCIL_DESC mergedDepth{};
+    maskShader.mapped().depth_stencil_state->GetDesc(&mergedDepth);
+    require_batch(mergedDepth.StencilReadMask == 0x35 && mergedDepth.StencilWriteMask == 0,
+        "invalid DX11 stencil read mask inherits the caller while an explicit zero write mask disables writes");
+    const bool validFaces = mergedDepth.FrontFace.StencilFunc == D3D11_COMPARISON_LESS_EQUAL &&
+        mergedDepth.FrontFace.StencilPassOp == D3D11_STENCIL_OP_INCR_SAT &&
+        mergedDepth.FrontFace.StencilDepthFailOp == D3D11_STENCIL_OP_INVERT &&
+        mergedDepth.FrontFace.StencilFailOp == D3D11_STENCIL_OP_DECR &&
+        mergedDepth.BackFace.StencilFunc == D3D11_COMPARISON_EQUAL &&
+        mergedDepth.BackFace.StencilPassOp == D3D11_STENCIL_OP_REPLACE;
+    if (!validFaces) {
+        const auto& front = mergedDepth.FrontFace;
+        const auto& back = mergedDepth.BackFace;
+        std::fprintf(stderr, "DX11 merged stencil front=%d/%d/%d/%d back=%d/%d/%d/%d\n",
+            front.StencilFunc, front.StencilPassOp, front.StencilDepthFailOp, front.StencilFailOp,
+            back.StencilFunc, back.StencilPassOp, back.StencilDepthFailOp, back.StencilFailOp);
+    }
+    require_batch(validFaces,
+        "the first complete DX11 front tuple changes only its own face and ignores a trailing word");
+    const auto& faceErrors = customShaders.at(L"customshaderauditfaceerrors");
+    const auto& badFace = faceErrors.depth_stencil_desc;
+    const auto& shortFace = customShaders.at(L"customshaderauditshortface");
+    require_batch(badFace.FrontFace.StencilFunc == D3D11_COMPARISON_NEVER &&
+        badFace.FrontFace.StencilPassOp == D3D11_STENCIL_OP_KEEP &&
+        badFace.FrontFace.StencilDepthFailOp == D3D11_STENCIL_OP_INCR &&
+        badFace.FrontFace.StencilFailOp == D3D11_STENCIL_OP_ZERO &&
+        badFace.BackFace.StencilFunc == 0 && badFace.BackFace.StencilPassOp == D3D11_STENCIL_OP_REPLACE &&
+        badFace.BackFace.StencilDepthFailOp == D3D11_STENCIL_OP_DECR_SAT &&
+        badFace.BackFace.StencilFailOp == D3D11_STENCIL_OP_KEEP &&
+        faceErrors.depth_stencil_mask.BackFace.StencilFunc == 0 &&
+        shortFace.depth_stencil_desc.BackFace.StencilFunc == 0 &&
+        shortFace.depth_stencil_desc.BackFace.StencilPassOp == D3D11_STENCIL_OP_KEEP &&
+        shortFace.depth_stencil_mask.BackFace.StencilPassOp == 0,
+        "DX11 invalid operations retain KEEP and malformed comparisons clear the face mask despite a zero enum");
+    for (const auto* name : {L"customshaderauditfaceerrors", L"customshaderauditshortface", L"customshaderauditoneface"}) {
+        auto node = customShaders.extract(name);
+        auto& shader = node.mapped();
+        auto observation = std::make_shared<ObserveStencilBinding>();
+        shader.command_list.commands = {observation};
+        shader.post_command_list.commands = {observation};
+        RunCustomShaderCommand command;
+        command.custom_shader = &shader;
+        for (const UINT ref : {61u, 62u}) {
+            device.context->OMSetDepthStencilState(callerStencil.Get(), ref);
+            command.run(&device.state);
+            ComPtr<ID3D11DepthStencilState> restored, rejected;
+            UINT saved = 0;
+            device.context->OMGetDepthStencilState(&restored, &saved);
+            require_batch(restored.Get() == callerStencil.Get() && saved == ref &&
+                device.native->CreateDepthStencilState(&shader.depth_stencil_desc, &rejected) == E_INVALIDARG && !rejected,
+                "WARP rejects the effective descriptor and CustomShader restores the original state and reference");
+        }
+        require_batch(observation->calls == 4, "both phases observe the fallback on repeated calls");
+    }
+    device.context->OMSetDepthStencilState(nullptr, 0);
     // Release the merged native state before the fixture unloads the WARP runtime.
     auto partialShader = customShaders.extract(L"customshaderauditpartialline");
     auto& partial = partialShader.mapped();
@@ -802,6 +910,31 @@ void test_constants_abort()
 #include "key_cycle_audit.inl"
 #include "texture_fifo_audit.inl"
 #include "preset_trigger_state_audit.inl"
+
+void test_named_pre_assignment()
+{
+    IniParameterStateScope saved;
+    AuditConfigScope config;
+    BatchDevice device;
+    IniParameterDeviceResources resources(device);
+    CycleAuditIncludeFile scope(config.config.parent_path(), migoto::tests::namedVariableScope);
+    constexpr std::uint64_t hash = 0x4083000034ULL;
+    cycle_audit_load(config, device, migoto::tests::NamedVariablePhaseIni(hash).c_str(), "include=f193-namespace.ini\n");
+    auto &shader = G->mShaderOverrideMap.at(hash);
+    DrawCallInfo call;
+    RunCommandList(device.device, device.wrapper.get(), &shader.command_list, &call, false);
+    require_batch(!command_list_globals.count(L"$missing") && cycle_audit_value(L"$trace") == 2 && cycle_audit_value(L"$observed") == 0 &&
+        cycle_audit_value(L"$\\phase test.ini\\value") == 18, "named pre assignments resolve locals and namespaces");
+    require_batch(cycle_audit_value(L"$scope_result") == 11, "a nested branch updates the enclosing local");
+    require_batch(cycle_audit_value(L"$retained") == 19, "an unknown variable in an expression leaves the target unchanged");
+    for (const auto *name : migoto::tests::invalidNamedTargets)
+        require_batch(!command_list_globals.count(name), "out-of-scope and qualified locals cannot create globals");
+    RunCommandList(device.device, device.wrapper.get(), &shader.post_command_list, &call, true);
+    require_batch(cycle_audit_value(L"$trace") == 23 && cycle_audit_value(L"$observed") == 18 &&
+        cycle_audit_value(L"$value") == 1 && cycle_audit_value(L"$temp") == 100 && cycle_audit_value(L"$fixed") == 8,
+        "named post commands see pre assignments and preserve shadowed and locked globals");
+    config.load("", 0, true);
+}
 
 void test_key_present_texture_pool()
 {
@@ -3683,6 +3816,7 @@ const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression
     {"F-193", test_f193},
     {"Constants-abort", test_constants_abort},
     {"Graphics-abort", test_graphics_abort},
+    {"named-pre-assignment", test_named_pre_assignment},
     {"Nested-graphics-draws", test_nested_graphics_draws},
     {"Auto-geometry-windows", test_auto_geometry_windows},
     {"Optional-game-index", test_optional_game_index},

@@ -66,6 +66,7 @@ public:
 	DX12IaHashTargetPlan drawTargetPlan;
 	DX12IaHashTargetPlan drawDirectTargetPlan;
 	DX12DrawMatchUsage drawMatchUsage;
+	std::shared_ptr<const DX12IndirectDrawPlan> indirectDraw;
 	bool drawDirectTextureChecksOnly = false;
 };
 

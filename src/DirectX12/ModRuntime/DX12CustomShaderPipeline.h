@@ -28,6 +28,15 @@
 
 namespace Bunny {
 
+// A legacy descriptor alone cannot identify overrides of extended stream fields.
+struct DX12ExtendedPipelineOverrides {
+	bool depthBias = false;
+	bool multisampleEnable = false;
+	bool stencilReadMask = false;
+	bool stencilWriteMask = false;
+	bool resetDepthBounds = false;
+};
+
 class DX12CustomShaderPipelineAssembler
 {
 public:
@@ -188,7 +197,21 @@ public:
 		return D3D12_BLEND_ONE;
 	}
 
-	static bool MergeCallerDrawState(const DX12CustomShaderElementSpec &spec, D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc)
+	static D3D12_DEPTH_STENCIL_DESC DefaultCallerDepth(DXGI_FORMAT format)
+	{
+		D3D12_DEPTH_STENCIL_DESC depth{};
+		depth.DepthEnable = format != DXGI_FORMAT_UNKNOWN;
+		depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+		depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+		depth.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK;
+		depth.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
+		depth.FrontFace = depth.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+			D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+		return depth;
+	}
+
+	static bool MergeCallerDrawState(const DX12CustomShaderElementSpec &spec, D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
+		DX12ExtendedPipelineOverrides *overrides = nullptr)
 	{
 		if ((!spec.callerGraphics && !spec.gameDrawBody) || spec.hasStage[5] ||
 			(spec.callerGraphics && spec.hasStage[0]) || spec.hasStage[1] || spec.hasStage[2] || spec.hasStage[3])
@@ -222,6 +245,37 @@ public:
 			desc.RasterizerState.DepthBiasClamp = *spec.depthBiasClamp;
 		if (spec.slopeScaledDepthBias)
 			desc.RasterizerState.SlopeScaledDepthBias = *spec.slopeScaledDepthBias;
+		if (spec.depthEnable.has_value())
+			desc.DepthStencilState.DepthEnable = *spec.depthEnable;
+		if (spec.stencilEnable.has_value())
+			desc.DepthStencilState.StencilEnable = *spec.stencilEnable;
+		if (spec.stencilReadMask)
+			desc.DepthStencilState.StencilReadMask = *spec.stencilReadMask;
+		if (spec.stencilWriteMask)
+			desc.DepthStencilState.StencilWriteMask = *spec.stencilWriteMask;
+		if (spec.stencilFront)
+			desc.DepthStencilState.FrontFace = StencilFace(*spec.stencilFront);
+		if (spec.stencilBack)
+			desc.DepthStencilState.BackFace = StencilFace(*spec.stencilBack);
+		if (spec.depthWriteAll.has_value())
+			desc.DepthStencilState.DepthWriteMask = *spec.depthWriteAll ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+		if (spec.depthComparisonIndex)
+			desc.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(
+				D3D12_COMPARISON_FUNC_NEVER + *spec.depthComparisonIndex);
+		// With stencil enabled, DX11 rejects a zero comparison and binds the
+		// null depth/stencil state. Other PSO state and the draw still apply.
+		const bool resetDepth = spec.invalidStencilFace && desc.DepthStencilState.StencilEnable;
+		if (resetDepth)
+			desc.DepthStencilState = DefaultCallerDepth(desc.DSVFormat);
+		else if (spec.depthEnable.value_or(false) || spec.stencilEnable.value_or(false))
+			CompleteEnabledTests(desc.DepthStencilState);
+		if (overrides) {
+			overrides->depthBias |= spec.depthBias.has_value();
+			overrides->multisampleEnable |= spec.multisampleEnable.has_value();
+			overrides->stencilReadMask |= resetDepth || spec.stencilReadMask.has_value();
+			overrides->stencilWriteMask |= resetDepth || spec.stencilWriteMask.has_value();
+			overrides->resetDepthBounds |= resetDepth;
+		}
 		if (spec.alphaToCoverage.has_value())
 			desc.BlendState.AlphaToCoverageEnable = *spec.alphaToCoverage;
 		if (spec.sampleMask)
@@ -245,34 +299,17 @@ public:
 				}
 			}
 		}
-		for (const auto &[key, raw] : spec.stateLines) {
-			const auto value = MigotoIniCommandListUtils::ToLower(raw);
+		for (const auto &line : spec.stateLines) {
+			const auto &key = line.first;
 			if (key == L"topology") {
 				// An independent VS/PS body has neither hull nor domain shaders.
 				if (!spec.gameDrawBody || !spec.hasTopology || spec.topology == DX12CustomShaderTopology::PatchList)
 					return false;
 				desc.PrimitiveTopologyType = TopologyTypeForPso(spec.topology);
-			} else if (key == L"depth_write_mask") {
-				if (value != L"zero" && value != L"all")
-					return false;
-				desc.DepthStencilState.DepthWriteMask = value == L"all" ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-			} else if (key == L"depth_func") {
-				constexpr std::wstring_view comparisons[]{L"never", L"less", L"equal", L"less_equal",
-					L"greater", L"not_equal", L"greater_equal", L"always"};
-				const auto found = std::find(std::begin(comparisons), std::end(comparisons), value);
-				if (found == std::end(comparisons))
-					return false;
-				desc.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(
-					D3D12_COMPARISON_FUNC_NEVER + (found - std::begin(comparisons)));
-			} else if (key == L"depth_enable" || key == L"stencil_enable") {
-				if (value != L"true" && value != L"false" && value != L"0" && value != L"1")
-					return false;
-				const BOOL enabled = value == L"true" || value == L"1";
-				if (key == L"depth_enable")
-					desc.DepthStencilState.DepthEnable = enabled;
-				else
-					desc.DepthStencilState.StencilEnable = enabled;
 			} else if (key != L"scope" && key != L"fill" && key != L"cull" && key != L"front" &&
+				key != L"depth_enable" && key != L"stencil_enable" && key != L"depth_write_mask" && key != L"depth_func" &&
+				key != L"stencil_read_mask" && key != L"stencil_write_mask" &&
+				key != L"stencil_front" && key != L"stencil_back" &&
 				key != L"blend" && key != L"alpha" && key != L"alpha_to_coverage" && key != L"sample_mask" && key != L"depth_clip_enable" &&
 				key != L"depth_bias" && key != L"depth_bias_clamp" && key != L"slope_scaled_depth_bias" &&
 				key != L"multisample_enable" && key != L"antialiased_line_enable" &&
@@ -386,6 +423,33 @@ public:
 	}
 
 private:
+	// Disabled tests may carry unchecked enum values in an otherwise valid
+	// caller PSO. Complete only invalid fields when an override enables them.
+	static void CompleteEnabledTests(D3D12_DEPTH_STENCIL_DESC &state)
+	{
+		const auto valid = [](D3D12_COMPARISON_FUNC value) {
+			return value >= D3D12_COMPARISON_FUNC_NEVER && value <= D3D12_COMPARISON_FUNC_ALWAYS;
+		};
+		if (state.DepthEnable && !valid(state.DepthFunc))
+			state.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+		if (!state.StencilEnable)
+			return;
+		for (auto *face : {&state.FrontFace, &state.BackFace}) {
+			if (!valid(face->StencilFunc))
+				face->StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+			for (auto *op : {&face->StencilFailOp, &face->StencilDepthFailOp, &face->StencilPassOp})
+				if (*op < D3D12_STENCIL_OP_KEEP || *op > D3D12_STENCIL_OP_DECR)
+					*op = D3D12_STENCIL_OP_KEEP;
+		}
+	}
+
+	static D3D12_DEPTH_STENCILOP_DESC StencilFace(const DX12CustomShaderStencilFace &face)
+	{
+		const auto op = [](unsigned index) { return static_cast<D3D12_STENCIL_OP>(D3D12_STENCIL_OP_KEEP + index); };
+		return {op(face.stencilFail), op(face.depthFail), op(face.pass),
+			static_cast<D3D12_COMPARISON_FUNC>(D3D12_COMPARISON_FUNC_NEVER + face.comparison)};
+	}
+
 	DX12CustomShaderPipelineAssembler() = delete;
 };
 

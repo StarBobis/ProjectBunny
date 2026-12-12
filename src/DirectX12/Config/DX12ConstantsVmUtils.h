@@ -143,14 +143,8 @@ private:
 
 		const auto name = declaration.name;
 		const bool qualified = name.substr(0, 2) == L"$\\";
-		if (qualified) {
-			const auto separator = name.rfind(L'\\');
-			if (separator <= 2 || migoto::VariableTokenEnd(name, 1) != name.size() ||
-				!migoto::ValidVariableName(L"$" + std::wstring(name.substr(separator + 1))))
-				return;
-		} else if (!migoto::ValidVariableName(name)) {
+		if (!migoto::ValidScalarVariableName(name))
 			return;
-		}
 		const auto key = qualified || action.iniNamespace.empty() ? std::wstring(name) :
 			migoto::NamespacedVariable(name, action.iniNamespace);
 		auto &globals = *state.initializing;

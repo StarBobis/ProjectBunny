@@ -40,7 +40,7 @@ run = CommandListApply
 | `drawinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次调用内独立 CS 写出的 16 字节参数。见[GPU 写入的绘制参数](./custom-shaders.md#gpu-写入的绘制参数) |
 | `drawindexedinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次独立 CS 写出的 20 字节参数，按绘制时的索引视图检查范围。 |
 | `drawindexedinstancedindirect = ResourceArgs, 字节偏移, 最大绘制数` | 批量提交游戏绘制替换。独立 CS 写出按顺序排列的 20 字节索引绘制参数，在最大条数对应的参数区之后写入一个 `uint` 实际条数。见[GPU 写入的绘制参数](./custom-shaders.md#gpu-写入的绘制参数)。 |
-| `handling = abort` | 结束当前按键回调、`[Constants]`、`[Present]`、普通计算覆盖或静态图形绘制列表当前阶段的调用链 |
+| `handling = abort` | 结束按键回调、`[Constants]`、`[Present]`、普通计算覆盖或图形覆盖当前阶段的调用链 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |
 | `draw = auto`、`drawindexed = auto` | 按 VB0 或索引视图的容量绘制一个实例 |
@@ -117,7 +117,55 @@ vb1->elementoffset(texcoord, 1) = 40
 
 ## pre / post
 
-支持命令列表链接的 `run`、`pre/pre run/prerun`、`post/post run/postrun` 写法；数值与 IniParams 还支持 `post` 赋值。
+支持命令列表链接的 `run`、`pre/pre run/prerun`、`post/post run/postrun` 写法。数值与 IniParams 还支持 `post` 赋值。
+
+普通命名列表里的 `pre $变量 = 表达式` 在默认赋值阶段执行。下面的列表把局部变量加一，再把结果 3 写入已声明的全局变量。包含文件可以通过 `$\Mod Name.ini\saved` 指定命名空间。
+
+```ini
+[Constants]
+global $saved = 0
+
+[CommandListRemember]
+local $next = 2
+pre $next = $next + 1
+pre $saved = $next
+```
+
+用于游戏绘制的普通命名列表在加载时检查 `$变量 = 表达式`、`pre $变量 = 表达式` 和 `post $变量 = 表达式`。先在 `[Constants]` 中声明全局变量，或在本段当前作用域内用 `local` 声明局部变量。写入只读全局变量、引用未声明的变量、名称不合法或表达式不完整时，会跳过这一行，原值保持不变。写入 `x87` 等 IniParams 分量无需声明变量。
+
+### 在绘制前后共用局部变量
+
+把下面的哈希换成目标图形着色器的哈希。覆盖段直接写了 `post $draws`，普通 `run` 会在游戏绘制前后分别执行子列表的对应阶段。
+
+```ini
+[Constants]
+global $draws = 0
+global $before = 0
+global $shared = 20
+global $copy = 0
+
+[ShaderOverrideCross]
+hash = 0123456789abcdef
+post $draws = $draws + 1
+run = CommandListCross
+
+[CommandListCross]
+local $start = $draws
+post $before = $start
+if 1
+    local $shared = 5
+    post $shared = $shared + 1
+    post $copy = $shared
+endif
+```
+
+第一次绘制后，`$draws` 为 1，`$before` 仍为 0。第二次分别为 2 和 1。分支里的两条 `post` 共用本次绘制的局部值，每次都把 6 写入 `$copy`。出了这个分支，`$shared` 仍是全局值 20。
+
+`post` 在执行时才计算右侧表达式。若在 `endif` 前再加一行 `pre $shared = 8`，两条 `post` 会从 8 开始计算，`$copy` 得到 9。前后阶段各自判断条件。若只有后半段进入某个分支，该分支的局部值从 0 开始，不会重跑前半段的初始化表达式。
+
+在分支里的两条 `post` 之间加入 `post handling = abort` 会跳过写入 `$copy` 的命令和调用方本阶段剩余的命令。已经更新的 `$draws` 和 `$before` 会保留。
+
+如果只需要在绘制后处理变量，可以把原例覆盖段中的计数和调用两行合并为 `post run = CommandListCross`。这样整段在绘制后执行一次，只有实际进入的分支会留下待执行的 `post` 赋值。即使已经走过 `endif`，这些赋值仍能在返回前按顺序读写对应分支的局部值，`$copy` 仍得到 6。若这两行只换成 `run = CommandListCross`，这份简化配置只执行前半段，`$copy` 保持初值 0。
 
 ### 在按键命令列表中提前结束
 
@@ -212,6 +260,19 @@ store = $pixel, ps-cb0, 0
 
 ## 清除可写缓冲区
 
+普通 `Buffer` 和 `StructuredBuffer` 可以通过 `bind_flags = unordered_access` 启用清除。[bind_flags](./resources#文件资源) 中有可识别的标志时，`clear` 和计算着色器使用同一套 UAV 写入规则。只有实际引用的缓冲区允许写入时，才能通过别名清除它。
+
+```ini
+[ResourceCounters]
+type = StructuredBuffer
+stride = 16
+array = 4
+bind_flags = shader_resource unordered_access
+
+[CommandListResetCounters]
+clear = ResourceCounters 0
+```
+
 在绘制或计算命令列表中，`clear` 可以清除整个命名的 `RWStructuredBuffer`，或使用 1、2、4 个 32 位分量的 `RWBuffer`（`FLOAT`、`UINT`、`SINT`）。支持 `compute_scope=recording` 和解析到这些缓冲区的资源别名。后续派发可以立即读取结果。若用 `clear` 写入 `dispatchindirect` 的参数缓冲区，每条间接派发都会读到上一次清除所写的线程组数。
 
 ```ini
@@ -259,7 +320,7 @@ release_transition_type = cosine
 
 需要游戏绑定的混合 `[Present]` 则在本帧首个游戏绘制时记录元素。元素内的条件在记录时读取，信号在交换链真正提交对应绘制时发出。同次主交换链 Present 会把元素与调用方的信号一起计入 `unique_triggers_required`。键盘组合和控制器沿用进入该次 Present 时的输入状态。不可用的着色器、未进入的绘制分支和只记录后丢弃的元素都不会发出元素信号。
 
-普通游戏 `[ShaderOverride]` 也可以用 `run` 或 `post run` 调用同时声明 VS 和 PS 的独立 CustomShader。显式的 `draw`、`drawindexed` 使用游戏当时的渲染目标、视口、裁剪区、根签名和已绑定资源。前者在原始游戏绘制之前运行，后者在其后运行。着色器可以读取与游戏根签名兼容的资源，或只依靠 `SV_VertexID` 生成顶点。元素内的 Preset 信号在游戏命令列表提交后生效。该入口支持条件、局部变量和兼容的混合、光栅化状态。声明独立输出、间接绘制或嵌套 `run` 的元素会跳过。
+普通游戏 `[ShaderOverride]` 也可以用 `run` 或 `post run` 调用同时声明 VS 和 PS 的独立 CustomShader。显式的 `draw`、`drawindexed` 使用游戏当时的渲染目标、视口、裁剪区、根签名和已绑定资源。前者在原始游戏绘制之前运行，后者在其后运行。着色器可以读取与游戏根签名兼容的资源，或只依靠 `SV_VertexID` 生成顶点。元素内的 Preset 信号在游戏命令列表提交后生效。该入口支持条件、局部变量、[全局变量赋值](./custom-shaders.md#在游戏绘制中更新全局变量)和兼容的混合、光栅化状态。可以调用普通命名子表。声明独立输出、间接绘制或嵌套调用其他 CustomShader 的元素会跳过。
 
 元素内的 `ib = Resource名称` 和 `ib = ref Resource名称` 从该行起为后续 `drawindexed` 选用命名索引缓冲区。请给只读缓冲区声明 `format = R16_UINT` 或 `R32_UINT`。`ib = null`、缺少资源、格式不匹配或索引范围越界都会跳过受影响的索引绘制。下一次有效赋值可继续绘制，普通 `draw` 可照常执行。游戏在当前录制中设置过索引缓冲区（包括显式解绑）后，元素才能临时绑定自己的缓冲区，并在绘制后恢复游戏绑定。
 

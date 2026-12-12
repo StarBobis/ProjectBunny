@@ -585,7 +585,7 @@ bool SetView(ResolvedBinding &resolved, const ComputeBinding &binding,
 	return true;
 }
 
-static bool RecordingBufferLayout(const std::wstring &name, DX12ComputeBufferSnapshot &view,
+static bool RecordingBufferLayout(const std::wstring &name, bool write, DX12ComputeBufferSnapshot &view,
 	bool &publishToLaterDraws, bool &fullWrite)
 {
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
@@ -593,7 +593,9 @@ static bool RecordingBufferLayout(const std::wstring &name, DX12ComputeBufferSna
 	const bool scoped = entry != gModResources.end() && entry->second.recordingComputeResource;
 	if (scoped) {
 		const auto &config = entry->second;
-		if (ResourceConfigLooksLikeBuffer(config) && config.filename.empty() && config.data.empty()) {
+		// A denied recording stays scoped. Its empty layout prevents allocation or reuse.
+		if ((!write || config.bufferUavBinding.value_or(true)) && ResourceConfigLooksLikeBuffer(config) &&
+			config.filename.empty() && config.data.empty()) {
 			const auto layout = ResolveModBufferLayout(config, 0);
 			view.format = layout.format;
 			view.stride = config.format.empty() ? layout.stride : DX12PsoInputLayoutUtils::FormatSize(view.format);
@@ -722,7 +724,8 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	DX12ComputeBufferSnapshot localView;
 	bool publishToLaterDraws = false;
 	bool fullWrite = false;
-	if (RecordingBufferLayout(resolvedName, localView, publishToLaterDraws, fullWrite)) {
+	if (RecordingBufferLayout(resolvedName, binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV, localView,
+		publishToLaterDraws, fullWrite)) {
 		const ComputeBufferLayout layout{localView.format, localView.stride};
 		return ResolveRecordingBuffer(device, list, binding, resolvedName, localView,
 			requested == resolvedName ? layout : DeclaredLayout(requested, layout), publishToLaterDraws, fullWrite, session, resolved);
@@ -1170,7 +1173,8 @@ bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 	AcquireSRWLockShared(&gModLock);
 	const auto config = gModResources.find(reference.name);
 	const bool writable = config != gModResources.end() &&
-		(!_wcsicmp(config->second.type.c_str(), L"RWBuffer") || !_wcsicmp(config->second.type.c_str(), L"RWStructuredBuffer"));
+		config->second.bufferUavBinding.value_or(!_wcsicmp(config->second.type.c_str(), L"RWBuffer") ||
+			!_wcsicmp(config->second.type.c_str(), L"RWStructuredBuffer"));
 	ReleaseSRWLockShared(&gModLock);
 	if (!writable)
 		return false;
@@ -1418,6 +1422,16 @@ static ComPtr<ID3D12Resource> BoundStoreUpload(ID3D12Device *device, ID3D12Graph
 	return DX12StoreCbv::AcquireUpload(address, required, identity, bytes);
 }
 
+static bool FailedBufferWithoutAllocation(const std::wstring &name, UINT64 generation)
+{
+	AcquireSRWLockShared(&gModLock);
+	const auto loaded = gLoadedResources.find(name);
+	const bool empty = generation == gReloadGeneration && loaded != gLoadedResources.end() && loaded->second.failed &&
+		!loaded->second.resource && !loaded->second.uavResource && !loaded->second.srvResource && !loaded->second.primaryTextureView;
+	ReleaseSRWLockShared(&gModLock);
+	return empty;
+}
+
 static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const DX12CustomComputeSession *session, UINT64 generation, const DX12ComputeResourceRef &reference,
 	std::shared_ptr<const DX12TextureView> *texture = nullptr, bool requireReadOnlyDeclaration = false, bool *nullSource = nullptr)
@@ -1453,15 +1467,8 @@ static DX12ComputeBufferSnapshot ResolveNamedReadOnlyUploadLocked(ID3D12Device *
 			return {};
 	}
 	if (!view && !EnsureLoadedResourceForCommandList(device, reference.name)) {
-		if (nullSource) {
-			// Failed initialization leaves no physical resource. A live GPU-owned
-			// allocation or a declaration reserved for compute must still reject the draw.
-			AcquireSRWLockShared(&gModLock);
-			const auto loaded = gLoadedResources.find(reference.name);
-			*nullSource = generation == gReloadGeneration && loaded != gLoadedResources.end() && loaded->second.failed &&
-				!loaded->second.resource && !loaded->second.uavResource && !loaded->second.srvResource && !loaded->second.primaryTextureView;
-			ReleaseSRWLockShared(&gModLock);
-		}
+		if (nullSource)
+			*nullSource = FailedBufferWithoutAllocation(reference.name, generation);
 		return {};
 	}
 	DX12ComputeBufferSnapshot upload;
@@ -1603,7 +1610,7 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 	}
 	if (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_DESC)) {
 		if (!DX12FrameAnalysis::WriteCommandDescription(directory, number, action.dump->label, desc,
-			gpuWritten ? buffer.structureStride : buffer.stride, captureId))
+			gpuWritten ? buffer.structureStride : buffer.stride, captureId, generation))
 			DX12FrameAnalysis::LogCommandDumpSkip(directory, number, action.dump->label, "description_write_failed", captureId);
 	}
 	if (texture) {
@@ -1638,7 +1645,7 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 	if (FAILED(buffer.resource->Map(0, &range, &mapped)))
 		return;
 	const bool written = DX12FrameAnalysis::WriteCommandBuffer(directory, number, action.dump->label,
-		formats, mapped, buffer.byteWidth, buffer.stride, captureId);
+		formats, mapped, buffer.byteWidth, buffer.stride, captureId, generation);
 	buffer.resource->Unmap(0, &noWrite);
 	if (!written)
 		DX12_LOG("DX12CommandDump", "event=write_failed directory=%S occurrence=%llu", directory, number);
@@ -1698,7 +1705,7 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	if (local)
 		*local = value;
 	else
-		MigotoCommandVmUtils::SetScopedGlobal(context, action.key, value, true);
+		MigotoCommandVmUtils::SetScopedGlobal(context, action.key, value, true, index.BoundPools());
 }
 
 static bool IsUploadHeap(D3D12_HEAP_TYPE type)
@@ -2280,16 +2287,34 @@ void DX12ForgetRecordingBufferSnapshot(ID3D12GraphicsCommandList *commandList,
 }
 
 bool DX12NamedBufferReferenceExists(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
-	const std::wstring &name, const DX12CustomComputeSession *session)
+	const std::wstring &name, const DX12CustomComputeSession *session, bool *nullSource)
 {
+	if (nullSource)
+		*nullSource = false;
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
 	const auto key = SnapshotKey(name);
 	DX12ComputeBufferSnapshot frameSnapshot;
-	if (const auto *snapshot = FindInputBufferSnapshot(device, RecordingSnapshots(list, false), key, session, frameSnapshot))
+	if (const auto *snapshot = FindInputBufferSnapshot(device, RecordingSnapshots(list, false), key, session, frameSnapshot)) {
+		// A device mismatch leaves frameSnapshot empty. Only local or recorded copies publish null.
+		if (nullSource)
+			*nullSource = !snapshot->resource && snapshot != &frameSnapshot;
 		return bool(snapshot->resource);
-	if (DX12FindWrittenComputeBuffer(session, name) || (session && session->writtenTextures.contains(key)))
+	}
+	if (DX12FindWrittenComputeBuffer(session, name) || (session && session->writtenTextures.contains(key)) ||
+		EnsureLoadedResourceForCommandList(device, name))
 		return true;
-	return EnsureLoadedResourceForCommandList(device, name);
+	if (nullSource)
+		*nullSource = FailedBufferWithoutAllocation(name, DX12ModGetReloadGenerationFast());
+	return false;
+}
+
+bool DX12HasInputBufferSnapshot(ID3D12GraphicsCommandList *commandList,
+	const std::wstring &name, const DX12CustomComputeSession *session)
+{
+	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
+	DX12ComputeBufferSnapshot frameSnapshot;
+	// A null snapshot masks the resident resource just as a successful copy does.
+	return FindInputBufferSnapshot(nullptr, RecordingSnapshots(list, false), SnapshotKey(name), session, frameSnapshot) != nullptr;
 }
 
 UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandList,
@@ -2589,15 +2614,21 @@ static bool CoversRawRootWindow(UINT64 byteWidth, UINT64 originalWindow)
 }
 
 static float GpuAddressSrvProperty(D3D12_GPU_VIRTUAL_ADDRESS address, migoto::ResourceProperty property,
-	const std::optional<DX12BufferProperties> &assignedBuffer = std::nullopt)
+	const std::optional<DX12BufferProperties> &assignedBuffer = std::nullopt, ID3D12GraphicsCommandList *rootList = nullptr)
 {
 	if (!address)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	if (property != migoto::ResourceProperty::ByteSize)
 		return BufferViewProperty({DXGI_FORMAT_UNKNOWN, 0}, property);
 	DX12BufferResourceSummary allocation{};
-	if (!DX12ResolveTrackedBufferResourceByGpuVa(address, 1, &allocation))
+	ComPtr<ID3D12Resource> root;
+	if (rootList) {
+		root = DX12AcquireObservedBuffer(nullptr, rootList, address, allocation);
+		if (!root)
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	} else if (!DX12ResolveTrackedBufferResourceByGpuVa(address, 1, &allocation)) {
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	}
 	const UINT64 originalWindow = RootBufferRemainingBytes(allocation);
 	if (!originalWindow)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
@@ -2644,7 +2675,7 @@ static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandL
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	const auto &binding = *current;
 	if (binding.rootDescriptor)
-		return GpuAddressSrvProperty(binding.gpuVirtualAddress, property, assignedBuffer);
+		return GpuAddressSrvProperty(binding.gpuVirtualAddress, property, assignedBuffer, list);
 	DescriptorRecord record;
 	if (!binding.hasDescriptor || !DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding.descriptor.cpuHandle, &record))
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
@@ -2875,13 +2906,11 @@ float DX12BoundCbvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list
 		address = view.BufferLocation;
 		viewBytes = view.SizeInBytes;
 	}
-	if (!address || address % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
+	if (!device || !address || address % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	DX12BufferResourceSummary allocation;
-	ComPtr<ID3D12Resource> resource;
-	resource.Attach(DX12AcquireUniqueBufferAllocation(address, allocation));
-	ComPtr<ID3D12Device> owner;
-	if (!resource || FAILED(resource->GetDevice(IID_PPV_ARGS(&owner))) || DX12Wrapper::Unwrap(owner.Get()) != DX12Wrapper::Unwrap(device))
+	const auto resource = DX12AcquireObservedBuffer(device, list, address, allocation);
+	if (!resource)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	const UINT64 available = RootBufferRemainingBytes(allocation);
 	if (viewBytes > available)

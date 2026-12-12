@@ -53,8 +53,12 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		return std::string(static_cast<const char *>(part), length);
 	};
 	const auto expectedRoot = partBytes(code.data, code.size, DXC_PART_ROOT_SIGNATURE);
+	const auto indirect = DX12IndirectCommand::CreateSignature(wrapped, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+		sizeof(D3D12_DISPATCH_ARGUMENTS));
+	Require(bool(indirect), "create a compute signature for linked DXIL regex commands");
+	const auto noWork = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(D3D12_DISPATCH_ARGUMENTS));
 	const auto dispatch = [&](const char *pattern, const char *replacement, UINT expected, bool edited,
-		const std::string &extraRules = {}, std::string_view temps = {}) {
+		const std::string &extraRules = {}, std::string_view temps = {}, bool verifyIndirect = false) {
 		const auto expect = [&](bool passed, const char *message) {
 			if (!passed)
 				Require(false, (std::string(message) + " [" + pattern + " -> " +
@@ -101,6 +105,13 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		expect(vm.Evaluate(L"$edited") == previous + edited && vm.Evaluate(L"$changed") == patch + edited &&
 			vm.Evaluate(L"$original") == original + !edited && vm.Evaluate(L"$which") == (edited ? 9 : 3),
 			"linked commands and filter_index follow the accepted instruction text");
+		if (verifyIndirect) {
+			MigotoCommandVmUtils::SetGlobal(L"$which", -1);
+			recording.list->ExecuteIndirect(indirect.Get(), 0, noWork.Get(), 0, nullptr, 0);
+			expect(vm.Evaluate(L"$edited") == previous + 2 * edited && vm.Evaluate(L"$changed") == patch + 2 * edited &&
+				vm.Evaluate(L"$original") == original + 2 * !edited && vm.Evaluate(L"$which") == (edited ? 9 : 3),
+				"indirect regex commands follow the accepted or rolled back DXIL pipeline");
+		}
 		barrier.Transition = {output.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
 		recording.list->ResourceBarrier(1, &barrier);
 		recording.list->CopyBufferRegion(rb.Get(), 0, output.Get(), 0, sizeof(UINT));
@@ -277,11 +288,11 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	dispatch("not_present", "wrong", 17, false, exportOnly);
 	Require(!std::filesystem::exists(exported), "a cold DXIL miss cleans its generated candidate");
 	std::filesystem::remove(exportDir);
-	dispatch(constant, "${1}53${2}", 53, true);
+	dispatch(constant, "${1}53${2}", 53, true, {}, {}, true);
 	dispatch(constant, "${1}53${2}", 17, false, "[ShaderRegexDError]\nshader_model=cs_6_0\n[ShaderRegexDError.Pattern]\ni32 53\n"
 		"[ShaderRegexDError.Pattern.Replace]\n${undefined_capture}\n");
 	dispatch("BufferStore\\(uav,", "comment-only(uav,", 17, false);
-	dispatch(constant, "invalid LLVM IR", 17, false);
+	dispatch(constant, "invalid LLVM IR", 17, false, {}, {}, true);
 	dispatch("i32 undef, i8 1\\)", "i32 undef, i8 0)", 17, false); // valid LLVM, invalid DXIL UAV write mask
 	dispatch("i32 1, i32 1, i32 1}", "i32 2, i32 1, i32 1}", 17, false); // changed PSV thread group size
 	const std::string constantDecl = "@modAnswer = internal constant i32 53, align 4\n";
@@ -538,7 +549,9 @@ void TestDxilShaderRegex(ID3D12Device *device, DxilCachePass cachePass = DxilCac
 	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$draw_hits") == 1,
 		"matching SM6 VS and PS link one command group on the real draw path");
 	Check(draw.list->Close());
-	std::ofstream(ini) << "[Constants]\nglobal $draw_edits=0\n[ShaderRegexGraphics]\nshader_model=vs_6_0 ps_6_0\n"
+	std::ofstream(ini) << "[Constants]\nglobal $draw_edits=0\nglobal $post_edits=0\n"
+		"[ShaderRegexGraphics]\nshader_model=vs_6_0 ps_6_0\nfilter_index=-3.5\n"
+		"post $post_edits=$post_edits+$draw_edits*(vs == -3.5 && ps == -3.5)\n"
 		"$draw_edits=$draw_edits+1\nhandling=skip\n"
 		"[ShaderRegexGraphics.Pattern]\nfloat 1\\.000000e\\+00\\)\n"
 		"[ShaderRegexGraphics.Pattern.Replace]\nfloat 5.000000e-01)\n";
@@ -553,6 +566,8 @@ void TestDxilShaderRegex(ID3D12Device *device, DxilCachePass cachePass = DxilCac
 	editedDraw.list->DrawInstanced(3, 1, 0, 0);
 	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$draw_edits") == 1,
 		"VS and PS with accepted DXIL replacements link one command group");
+	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$post_edits") == 1,
+		"the shared graphics post assignment runs once after pre, reading both bound DXIL patch indices");
 	Check(editedDraw.list->Close());
 	TestDxilRegexReplacement(device, wrapped.Get(), ini);
 	std::filesystem::remove(record);

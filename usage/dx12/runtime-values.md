@@ -6,8 +6,8 @@
 | `frame_number` | 帧号从 0 开始，每次主交换链正式 Present 返回后加 1 |
 | `frame_time` | 相邻两次正式 Present 入口之间的秒数，第一次从 DLL 启动起算 |
 | `fps` | 按 DX11 算法平滑后的帧率，收到两个有效时间点后开始有值 |
-| `draw_type` | `DrawInstanced` 为 3，`DrawIndexedInstanced` 为 4，直接 `Dispatch` 为 8。计算蒙皮覆盖命中已登记的间接派发时为 9 |
-| `indirect_offset` | 计算蒙皮覆盖命中已登记的间接派发时，读取参数缓冲区中命令数组的起始字节偏移。直接调用、未知签名及调用之外均为 0 |
+| `draw_type` | `DrawInstanced` 为 3，`DrawIndexedInstanced` 为 4，直接 `Dispatch` 为 8。已登记的间接签名以 Draw、DrawIndexed、Dispatch 结束时分别为 5、6、9。签名未知时，命中的蒙皮覆盖读到 0，普通着色器命令不执行 |
+| `indirect_offset` | 已登记的间接绘制或间接派发读取参数缓冲区中命令数组的起始字节偏移。直接调用、未知签名及调用之外均为 0 |
 | `thread_group_count_x`、`thread_group_count_y`、`thread_group_count_z` | 当前直接派发在三个方向上的原始线程组数 |
 | `vertex_count`、`index_count` | 当前绘制每个实例的顶点数或索引数，另一项为 0 |
 | `instance_count`、`first_instance` | 当前绘制的实例数和起始实例 |
@@ -39,17 +39,11 @@
 
 直接绘制的 ShaderOverride 和它调用的命令列表在 pre、post 阶段都能读到原绘制参数。即使顶点数或实例数为 0，`draw_type` 仍按实际入口取值。在 Constants、Present 和 Key 中，上表的绘制参数均为 0。和 DX11 一样，索引绘制的 `first_vertex` 先按 32 位无符号数解释，再转换成 float32，例如基顶点 −1 在表达式中读作 4294967296。
 
-在通过 `cs_hash` 和 `match_cs_tN_hash` 命中的蒙皮覆盖段内，三个线程组参数始终取自游戏的原始 `Dispatch`。即使覆盖段用 `dispatch` 改写实际组数，`post` 赋值也能在派发返回后读到原始组数。普通计算着色器的 ShaderOverride 和命中的 ShaderRegex 也能读取这些参数，包括它们调用的命名列表。即使前面已经发起过额外派发，后续表达式读取的仍是游戏的原始组数。图形绘制和独立 Present 中的线程组数为 0。
+直接派发通过 `cs_hash` 和 `match_cs_tN_hash` 命中蒙皮覆盖时，三个线程组参数始终取自游戏的原始 `Dispatch`。即使覆盖段用 `dispatch` 改写实际组数，`post` 赋值也能在派发返回后读到原始组数。普通计算着色器的 ShaderOverride 和命中的 ShaderRegex 也能读取这些参数，包括它们调用的命名列表。即使前面已经发起过额外派发，后续表达式读取的仍是游戏的原始组数。图形绘制和独立 Present 中的线程组数为 0。
 
 `draw_number` 和 `dispatch_number` 分别读取当前游戏命令列表包装器收到的绘制和计算派发调用次数，首个同类调用读到 1。计数在 pre 和 post 命令前更新，零数量、被跳过和未匹配覆盖的游戏调用也计入。Mod 自己发出的绘制和派发，以及绕过包装器的原生调用，不增加这两个数。
 
 各个列表独立计数。对同一对象调用 Reset、ClearState、Present、执行 bundle、重复提交已有列表或按 F10 重载配置时，先前录制的次数仍然保留。新建列表从零开始。独立 Present、按键回调等没有当前游戏录制列表的命令读到 NaN。该值按录制时的 API 调用顺序计算。
-
-`ExecuteIndirect` 的签名已登记且以 Draw、DrawIndexed 或 Dispatch 结束时，各计一次调用，包括参数或计数缓冲指定零次执行的情形。签名类型未知、网格绘制和光线追踪不计入。
-
-游戏的 `ExecuteIndirect` 命中计算蒙皮 TextureOverride 时，段内的普通赋值和 `post` 赋值每次录制调用各执行一次。已登记且以 Dispatch 结束的签名返回 `draw_type = 9`，无法识别的签名返回 0。三个 `thread_group_count_*` 均为 0，表示录制时无法获取组数。GPU 仍从游戏的参数和计数缓冲区读取实际工作量。普通计算和图形 ShaderOverride 暂不执行间接调用的命令列表。
-
-`indirect_offset` 取自游戏传入的 `ArgumentBufferOffset`，与计数缓冲区的偏移无关。即使一次调用包含多条命令，读取的也是整个数组的起点。表达式将 64 位字节偏移转换为 float32，较大的偏移可能发生舍入。
 
 游戏直接命令列表中的 Draw 和 Dispatch 覆盖可以读取 `scissor0_left` 到 `scissor15_bottom`。索引范围为 0–15，省略索引时使用 0。未绑定的矩形和无游戏命令列表的独立命令返回 0。Reset 和 ClearState 清除当前列表的记录。
 
@@ -62,3 +56,25 @@ if res_height > 0
     $wide = res_width / res_height > 1.7
 endif
 ```
+
+## ExecuteIndirect
+
+已登记的命令签名以 Draw、DrawIndexed 或 Dispatch 结束时，按录制的 API 调用计一次绘制或派发。即使执行上限或计数缓冲区中的值为 0，也计一次。签名类型未知、网格绘制和光线追踪不计入。
+
+`indirect_offset` 取自游戏传入的 `ArgumentBufferOffset`，与计数缓冲区的偏移无关。即使一次调用包含多条命令，读取的也是整个数组的起点。表达式将 64 位字节偏移转换为 float32，较大的偏移可能发生舍入。
+
+### 普通着色器命令
+
+上述三种已登记的签名支持 ShaderOverride 和 ShaderRegex 中的标量赋值、条件分支和 `run = CommandList…`。默认在每次录制时运行一次 pre，在游戏 API 返回后运行一次 post。即使实际执行零条命令，这两个阶段也会运行。签名未知时，两者都跳过。
+
+表达式可读取变量、`draw_type`、`draw_number`、`dispatch_number` 和 `indirect_offset`。间接派发还可读取 `cs` 和三个线程组数。间接绘制还可读取 `vertex_count`、`index_count`、`instance_count`、`first_vertex`、`first_index` 和 `first_instance`。录制时不回读 GPU 参数，因此这些几何参数和线程组数均为 0。
+
+间接调用中的命名列表也遵守[命令列表](./command-lists.md)的变量作用域。赋值只能写入当前可见的局部变量或已声明且未锁定的全局变量。pre 和 post 分别判断条件，局部变量在 post 中从声明处开始可见，仅在本次调用的两个阶段之间传递。
+
+显式着色器替换只遮蔽对应阶段的正则命令，哈希命令仍可执行。同一正则组命中多个未被遮蔽的图形阶段时，本次调用只运行一次该组的 pre 和一次 post。关闭 `mod_draw_post` 时，间接绘制也跳过 post。
+
+若生效的匹配段或其命名列表中含有 `handling`（包括 `handling = skip`）、资源操作、绘制、派发、重放、CustomShader、`random()` 等不支持的命令，整组普通 pre 和 post 都会跳过。未进入的条件分支也参与检查。游戏的原始 `ExecuteIndirect` 始终照常执行一次。
+
+### 蒙皮覆盖
+
+即使普通着色器命令跳过，命中的[蒙皮 TextureOverride](./texture-overrides#计算输出替换) 仍可在录制时运行普通赋值和 `post` 赋值。已登记的间接派发返回 `draw_type = 9` 和参数数组的起始偏移。签名未知时，`draw_type` 和 `indirect_offset` 均为 0。三个 `thread_group_count_*` 始终为 0，实际工作量由 GPU 从游戏的缓冲区读取。

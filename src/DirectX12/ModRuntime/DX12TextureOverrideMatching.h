@@ -21,6 +21,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <wrl/client.h>
 
 // Ownership-taking variant of the published execution snapshot, for callers
 // that must hold it beyond the current query (e.g. executor member caches). One
@@ -75,6 +76,10 @@ const DX12CurrentShaderResourceBinding *DX12FindObservedBinding(ID3D12GraphicsCo
 	Bunny::CommandListShaderStage stage, UINT slot, D3D12_DESCRIPTOR_RANGE_TYPE type,
 	const DX12SimulateContext *state, std::vector<DX12CurrentShaderResourceBinding> &bindings);
 
+// Root addresses describe a live allocation, which may change without a rebind.
+Microsoft::WRL::ComPtr<ID3D12Resource> DX12AcquireObservedBuffer(ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, UINT64 address, DX12BufferResourceSummary &allocation);
+
 struct DX12ComputeResourceRef;
 class DX12CustomComputeSession;
 
@@ -106,14 +111,27 @@ bool FindTargetTextureOverride(
 
 DX12ResolvedGraphicsSrvBinding ResolveTextureViewBinding(const Bunny::CommandListTarget &target, const DX12TextureView &view);
 
-// Resolve one replacement resource for a descriptor target, with its draw texture when requested.
+struct DX12LoadedSrvView
+{
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu = {};
+	UINT stride = 0, elements = 0;
+};
+
+struct DX12AssignedDescriptor {
+	std::vector<DX12ResolvedGraphicsSrvBinding> bindings;
+	std::shared_ptr<const DX12TextureView> texture;
+	DX12LoadedSrvView srv;
+};
+
+// Keep the original view alive until the slot is changed or the executor is reset.
 bool BuildResolvedDescriptorBindingsForResourceOverride(
 	ID3D12Device *device,
 	ID3D12GraphicsCommandList *commandList,
 	const Bunny::CommandListTarget &target,
 	const std::wstring &resourceName,
-	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings,
-	std::shared_ptr<const DX12TextureView> *drawTexture, std::wstring *selectedName = nullptr, bool resolvedName = false);
+	DX12AssignedDescriptor &assigned, std::wstring *selectedName = nullptr, bool resolvedName = false);
 
 // Resolve the command list's current graphics SRV bindings into replacement
 // bindings, and cache the result on the runtime state for the descriptor query

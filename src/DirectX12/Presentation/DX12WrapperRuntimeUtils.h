@@ -1005,8 +1005,9 @@ public:
 
 	static void ExecuteIndirect(
 		ID3D12GraphicsCommandList *commandList,
+		DX12SimulateContext &state,
 		ID3D12CommandSignature *commandSignature,
-		bool dispatch,
+		DrawCall type,
 		UINT maxCommandCount,
 		ID3D12Resource *argumentBuffer,
 		UINT64 argumentBufferOffset,
@@ -1018,30 +1019,55 @@ public:
 		ID3D12Resource *unwrappedArgumentBuffer = UnwrapResource(argumentBuffer);
 		ID3D12Resource *unwrappedCountBuffer = UnwrapResource(countBuffer);
 		ID3D12CommandSignature *unwrappedCommandSignature = UnwrapCommandSignature(commandSignature);
-		DX12ExecuteIndirectRuntime::Execute(
-			commandList,
-			unwrappedCommandSignature,
-			dispatch,
-			maxCommandCount,
-			unwrappedArgumentBuffer,
-			argumentBufferOffset,
-			unwrappedCountBuffer,
-			countBufferOffset,
-			original ? original : DirectExecuteIndirect);
-		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		if (unwrappedCommandSignature && (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE |
-			DX12HotPathState::FLAG_DISPATCH_BINDINGS | DX12HotPathState::FLAG_STORE_CBV | DX12HotPathState::FLAG_COMPUTE_SRV_PROPERTY |
-			DX12HotPathState::FLAG_GRAPHICS_SRV_PROPERTY))) {
-			if (auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
+		const auto issueGame = [&] {
+			DX12ExecuteIndirectRuntime::Execute(
+				commandList,
+				unwrappedCommandSignature,
+				type == DrawCall::DispatchIndirect,
+				maxCommandCount,
+				unwrappedArgumentBuffer,
+				argumentBufferOffset,
+				unwrappedCountBuffer,
+				countBufferOffset,
+				original ? original : DirectExecuteIndirect);
+			const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+			if (unwrappedCommandSignature && (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE |
+				DX12HotPathState::FLAG_DISPATCH_BINDINGS | DX12HotPathState::FLAG_STORE_CBV | DX12HotPathState::FLAG_COMPUTE_SRV_PROPERTY |
+				DX12HotPathState::FLAG_GRAPHICS_SRV_PROPERTY))) {
 				// Indirect arguments may replace root descriptors. Require new explicit
 				// bindings before another Store reads game buffers.
-				state->storeCbv.reset();
+				state.storeCbv.reset();
 				const bool trackCompute = (flags & (DX12HotPathState::FLAG_CUSTOM_COMPUTE | DX12HotPathState::FLAG_DISPATCH_BINDINGS |
 					DX12HotPathState::FLAG_COMPUTE_SRV_PROPERTY)) != 0;
 				if (trackCompute || (flags & DX12HotPathState::FLAG_GRAPHICS_SRV_PROPERTY))
-					DX12ExecuteIndirectRuntime::ObserveRootChanges(unwrappedCommandSignature, *state, trackCompute);
+					DX12ExecuteIndirectRuntime::ObserveRootChanges(unwrappedCommandSignature, state, trackCompute);
+			}
+		};
+		if (type != DrawCall::Invalid && !DX12InternalReplayState::IsActive()) {
+			const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
+			const bool overrides = (flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
+			if (overrides && type == DrawCall::DispatchIndirect &&
+				DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch)) {
+				const auto *decision = DX12CommandListRuntime::EnsureDispatchDecision(&state, true,
+					(flags & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0);
+				if (decision && decision->commands && !decision->hasShaderOverrideSkip) {
+					const auto commands = decision->commands;
+					DX12RunIndirectDispatchCommands(*commands, commandList, state,
+						argumentBufferOffset, std::cref(issueGame));
+					return;
+				}
+			} else if (overrides && (type == DrawCall::DrawInstancedIndirect || type == DrawCall::DrawIndexedInstancedIndirect) &&
+				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawMatch) &&
+				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply)) {
+				const auto *decision = DX12CommandListRuntime::EnsureDrawDecision(&state, true);
+				if (decision && decision->indirectDraw && !decision->hasShaderOverrideSkip) {
+					const auto plan = decision->indirectDraw;
+					DX12RunIndirectDrawCommands(*plan, state, type, argumentBufferOffset, std::cref(issueGame));
+					return;
+				}
 			}
 		}
+		issueGame();
 	}
 
 	static HRESULT QueueSignal(

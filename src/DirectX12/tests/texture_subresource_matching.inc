@@ -333,7 +333,7 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 		std::ofstream ini(path);
 		ini << "[Constants]\nglobal $base_index=3\nglobal $filter_value=9\nglobal $vertex_filter=9\n"
 			"global $filter_commands=0\nglobal $candidate=-1\nglobal $unbound=-1\n[ShaderOverrideFilterProbe]\nhash=" << std::hex << shaderHash <<
-			"\nrun=CommandListReadFilter\n[CommandListReadFilter]\n$filter_value=PS-t3\n$vertex_filter=vs-t3\n"
+			"\nrun=CommandListReadFilter\n[CommandListReadFilter]\npre $filter_value=PS-t3\n$vertex_filter=vs-t3\n"
 			"$candidate=ps-t3->tocandidate\n$unbound=ps-t3 === -0.0\n" << rules;
 		ini.close();
 		bool warned = false;

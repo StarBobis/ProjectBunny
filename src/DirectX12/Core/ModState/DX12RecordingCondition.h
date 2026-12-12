@@ -361,11 +361,12 @@ public:
 		if (branch == Branch::If) {
 			const bool parent = vm.Active();
 			const bool active = parent && Evaluate(vm, iniNamespace, preparedKeys);
-			vm.branches.push_back({parent, active, active});
+			vm.branches.push_back({parent, active, active, vm.localScopes.size()});
 			return;
 		}
-		if (vm.branches.empty())
+		if (!vm.HasControlBranch())
 			return;
+		vm.LeaveBranchScope();
 		if (branch == Branch::EndIf) {
 			vm.branches.pop_back();
 			return;

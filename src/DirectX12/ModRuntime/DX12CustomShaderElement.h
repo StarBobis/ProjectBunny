@@ -110,6 +110,11 @@ public:
 struct PhasedCommandList;
 struct GameShaderDrawBody;
 
+// Zero-based offsets from COMPARISON_NEVER and STENCIL_OP_KEEP.
+struct DX12CustomShaderStencilFace {
+	unsigned char comparison, pass, depthFail, stencilFail;
+};
+
 class DX12CustomShaderElementSpec
 {
 public:
@@ -140,6 +145,14 @@ public:
 	std::optional<int> depthBias;
 	std::optional<float> depthBiasClamp;
 	std::optional<float> slopeScaledDepthBias;
+	std::optional<bool> depthEnable;
+	std::optional<bool> stencilEnable;
+	std::optional<unsigned char> stencilReadMask;
+	std::optional<unsigned char> stencilWriteMask;
+	std::optional<DX12CustomShaderStencilFace> stencilFront, stencilBack;
+	bool invalidStencilFace = false; // A missing face inherits. A malformed one can invalidate the state.
+	std::optional<bool> depthWriteAll;
+	std::optional<unsigned> depthComparisonIndex; // Offset from COMPARISON_NEVER in both APIs.
 	bool hasTopology = false;
 	DX12CustomShaderTopology topology = DX12CustomShaderTopology::TriangleList;
 	unsigned patchControlPoints = 0;
@@ -192,7 +205,8 @@ public:
 	// section. Returns false when the section carries no stage files and no
 	// render state, i.e. it is an ordinary command list that happens to live
 	// under the CustomShader prefix.
-	static bool BuildSpec(const CommandListConfig &config, DX12CustomShaderElementSpec *out)
+	static bool BuildSpec(const CommandListConfig &config, DX12CustomShaderElementSpec *out,
+		const IniNumericParseContext &context = {})
 	{
 		if (!out)
 			return false;
@@ -266,49 +280,90 @@ public:
 		const auto mask = firstSetting(L"sample_mask");
 		if (mask != out->stateLines.end())
 			out->sampleMask = migoto::ReadIniHexMask(mask->second);
-		const auto bias = firstSetting(L"depth_bias");
-		if (bias != out->stateLines.end())
-			out->depthBias = MigotoCommandVmUtils::ReadStaticIniInteger(
-				MigotoIniCommandListUtils::ToLower(bias->second), out->iniNamespace);
-		const auto readFloat = [&](std::wstring_view key) -> std::optional<float> {
+		const auto readStencilMask = [&](std::wstring_view key) -> std::optional<unsigned char> {
 			const auto line = firstSetting(key);
 			if (line == out->stateLines.end())
 				return std::nullopt;
-			return MigotoCommandVmUtils::ReadStaticIniFloat(
-				MigotoIniCommandListUtils::ToLower(line->second), out->iniNamespace);
+			// DX11 assigns the hexadecimal UINT to a UINT8 descriptor field.
+			if (const auto value = migoto::ReadIniHexMask(line->second))
+				return static_cast<unsigned char>(*value);
+			if (context.warnings)
+				context.warnings->push_back(config.sourcePath + L" [" + config.section + L"] invalid " +
+					line->first + L"=" + line->second);
+			return std::nullopt;
 		};
-		out->depthBiasClamp = readFloat(L"depth_bias_clamp");
-		out->slopeScaledDepthBias = readFloat(L"slope_scaled_depth_bias");
+		out->stencilReadMask = readStencilMask(L"stencil_read_mask");
+		out->stencilWriteMask = readStencilMask(L"stencil_write_mask");
+		const auto readFace = [&](std::wstring_view key) -> std::optional<DX12CustomShaderStencilFace> {
+			const auto line = firstSetting(key);
+			if (line == out->stateLines.end())
+				return std::nullopt;
+			const auto face = ParseStencilFace(config, line->first, line->second, context);
+			out->invalidStencilFace |= !face;
+			return face;
+		};
+		out->stencilFront = readFace(L"stencil_front");
+		out->stencilBack = readFace(L"stencil_back");
 		const auto readBool = [&](std::wstring_view key) -> std::optional<bool> {
 			const auto line = firstSetting(key);
 			if (line == out->stateLines.end())
 				return std::nullopt;
 			return MigotoCommandVmUtils::ReadStaticIniBoolean(
-				MigotoIniCommandListUtils::ToLower(line->second), out->iniNamespace);
+				MigotoIniCommandListUtils::ToLower(line->second), out->iniNamespace, context.huntingMode, context.declarations);
 		};
+		// Keep random() calls in DX11 blend, depth/stencil and rasterizer order.
+		out->alphaToCoverage = readBool(L"alpha_to_coverage");
+		out->depthEnable = readBool(L"depth_enable");
+		out->stencilEnable = readBool(L"stencil_enable");
+		const auto writeMask = enumSetting(L"depth_write_mask", L"d3d11_depth_write_mask_");
+		if (writeMask == L"zero" || writeMask == L"all")
+			out->depthWriteAll = writeMask == L"all";
+		const auto func = enumSetting(L"depth_func", L"d3d11_comparison_");
+		const auto found = std::ranges::find(ComparisonNames, func);
+		if (found != std::end(ComparisonNames))
+			out->depthComparisonIndex = static_cast<unsigned>(found - std::begin(ComparisonNames));
+		const auto bias = firstSetting(L"depth_bias");
+		if (bias != out->stateLines.end())
+			out->depthBias = MigotoCommandVmUtils::ReadStaticIniInteger(
+				MigotoIniCommandListUtils::ToLower(bias->second), out->iniNamespace, context.huntingMode, context.declarations);
+		const auto readFloat = [&](std::wstring_view key) -> std::optional<float> {
+			const auto line = firstSetting(key);
+			if (line == out->stateLines.end())
+				return std::nullopt;
+			return MigotoCommandVmUtils::ReadStaticIniFloat(
+				MigotoIniCommandListUtils::ToLower(line->second), out->iniNamespace, context.huntingMode, context.declarations);
+		};
+		out->depthBiasClamp = readFloat(L"depth_bias_clamp");
+		out->slopeScaledDepthBias = readFloat(L"slope_scaled_depth_bias");
 		out->depthClipEnable = readBool(L"depth_clip_enable");
 		out->multisampleEnable = readBool(L"multisample_enable");
 		out->antialiasedLineEnable = readBool(L"antialiased_line_enable");
-		return anyState || out->hasFill || out->hasCull || out->hasFrontDirection;
+		return anyState || out->hasFill || out->hasCull || out->hasFrontDirection || out->alphaToCoverage.has_value();
+	}
+
+	static void AddToRegistry(const CommandListConfig &config,
+		std::unordered_map<std::wstring, DX12CustomShaderElementSpec> &registry,
+		int iniParamsRegister, const IniNumericParseContext &context)
+	{
+		if (!IsCustomShaderSectionName(config.section))
+			return;
+		DX12CustomShaderElementSpec spec;
+		if (BuildSpec(config, &spec, context)) {
+			spec.iniParamsRegister = iniParamsRegister;
+			registry[config.section] = std::move(spec);
+		}
 	}
 
 	static void BuildRegistry(
 		const CommandListMap &commandLists,
 		std::unordered_map<std::wstring, DX12CustomShaderElementSpec> *registry,
-		int iniParamsRegister = migoto::DefaultIniParamsRegister)
+		int iniParamsRegister = migoto::DefaultIniParamsRegister, const IniNumericParseContext &context = {})
 	{
 		if (!registry)
 			return;
 		registry->clear();
-		for (const auto &item : commandLists) {
-			if (!IsCustomShaderSectionName(item.first))
-				continue;
-			DX12CustomShaderElementSpec spec;
-			if (BuildSpec(item.second, &spec)) {
-				spec.iniParamsRegister = iniParamsRegister;
-				(*registry)[item.first] = std::move(spec);
-			}
-		}
+		for (const auto &item : commandLists)
+			AddToRegistry(item.second, *registry, iniParamsRegister, context);
 	}
 
 	// -------------------------------------------------------------------
@@ -432,6 +487,53 @@ public:
 	}
 
 private:
+	static constexpr std::wstring_view ComparisonNames[]{L"never", L"less", L"equal", L"less_equal",
+		L"greater", L"not_equal", L"greater_equal", L"always"};
+
+	static std::optional<DX12CustomShaderStencilFace> ParseStencilFace(const CommandListConfig &config,
+		const std::wstring &key, const std::wstring &value, const IniNumericParseContext &context)
+	{
+		const auto warn = [&](const wchar_t *detail) {
+			if (context.warnings)
+				context.warnings->push_back(config.sourcePath + L" [" + config.section + L"] " + detail +
+					L" " + key + L"=" + value);
+		};
+		// DX11 copies into MAX_PATH, then scans four 32-character buffers.
+		// A fifth token is ignored. A missing field rejects the entire face.
+		if (value.size() >= MAX_PATH)
+			warn(L"truncated");
+		const auto tokens = SplitTokens(MigotoIniCommandListUtils::ToLower(value.substr(0, MAX_PATH - 1)));
+		if (tokens.size() < 4 || std::any_of(tokens.begin(), tokens.begin() + 4,
+			[](const auto &token) { return token.size() >= 32; })) {
+			warn(L"invalid stencil tuple");
+			return std::nullopt;
+		}
+		const auto index = [&](std::wstring_view token, std::wstring_view prefix, const auto &names,
+			const wchar_t *message) -> std::optional<unsigned char> {
+			if (token.starts_with(prefix))
+				token.remove_prefix(prefix.size());
+			const auto found = std::ranges::find(names, token);
+			if (found == std::end(names)) {
+				warn(message);
+				return std::nullopt;
+			}
+			return static_cast<unsigned char>(found - std::begin(names));
+		};
+		constexpr std::wstring_view operations[]{L"keep", L"zero", L"replace", L"incr_sat",
+			L"decr_sat", L"invert", L"incr", L"decr"};
+		const auto comparison = index(tokens[0], L"d3d11_comparison_", ComparisonNames, L"invalid comparison");
+		const auto op = [&](size_t slot, const wchar_t *message) {
+			return index(tokens[slot], L"d3d11_stencil_op_", operations, message).value_or(0); // DX11 defaults to KEEP.
+		};
+		const auto pass = op(1, L"invalid pass operation");
+		const auto depthFail = op(2, L"invalid depth-fail operation");
+		const auto stencilFail = op(3, L"invalid stencil-fail operation");
+		// DX11 can leave a zero comparison enum. Avoid submitting an invalid PSO.
+		if (!comparison)
+			return std::nullopt;
+		return DX12CustomShaderStencilFace{*comparison, pass, depthFail, stencilFail};
+	}
+
 	static std::vector<std::wstring> SplitTokens(const std::wstring &text)
 	{
 		std::vector<std::wstring> tokens;
@@ -478,8 +580,8 @@ private:
 		std::wstring k = MigotoIniCommandListUtils::ToLower(
 			MigotoIniCommandListUtils::Trim(key));
 		out->stateLines.emplace_back(k, MigotoIniCommandListUtils::Trim(value));
-		if (k == L"fill" || k == L"cull" || k == L"front")
-			return false; // BuildSpec reads the first nonempty entry of each enum.
+		if (k == L"fill" || k == L"cull" || k == L"front" || k == L"alpha_to_coverage")
+			return false; // BuildSpec reads the first nonempty entry.
 		if (k == L"scope") {
 			out->callerGraphics = !_wcsicmp(out->stateLines.back().second.c_str(), L"caller");
 			return out->callerGraphics;
@@ -503,11 +605,6 @@ private:
 			return true;
 		}
 
-		if (k == L"alpha_to_coverage") {
-			out->alphaToCoverage = MigotoCommandVmUtils::ReadStaticIniBoolean(
-				MigotoIniCommandListUtils::ToLower(out->stateLines.back().second), out->iniNamespace);
-			return out->alphaToCoverage.has_value();
-		}
 		if (k == L"blend") {
 			DX12CustomShaderBlendSlot slot;
 			bool disabled = false;

@@ -120,7 +120,6 @@ inline Bunny::MigotoKeyBindingUtils::FrameState gKeyFrame;
 inline Bunny::CpuCommandLists gKeyCommandLists;
 
 struct DX12PresentProgram;
-void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements, bool hasOverrides);
 std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocument &ini,
 	const std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec> &elements,
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, int iniParamsRegister, bool &hasElementPresets, bool &readsGameIa);
@@ -683,13 +682,6 @@ public:
 
 class DX12LoadedResource;
 
-
-struct DX12LoadedSrvView
-{
-	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
-	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-	D3D12_CPU_DESCRIPTOR_HANDLE cpu = {};
-};
 
 struct DX12PreSkinSrvPositiveCacheValue
 {
@@ -1371,13 +1363,8 @@ public:
 
 void DX12ModRecordGraphicsPipelineState(ID3D12Device *device, ID3D12PipelineState *pipeline,
 	const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, std::shared_ptr<const DX12GraphicsStreamState> stream);
-// A legacy descriptor alone cannot identify overrides of these extended stream fields.
-struct DX12ExtendedRasterizerOverrides {
-	bool depthBias = false;
-	bool multisampleEnable = false;
-};
 HRESULT DX12CreateDerivedGraphicsPipeline(const DX12StoredPso &source,
-	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result, DX12ExtendedRasterizerOverrides overrides = {});
+	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result, Bunny::DX12ExtendedPipelineOverrides overrides = {});
 
 inline std::unordered_map<ID3D12PipelineState*, DX12StoredPso> gPsoRecords;
 
@@ -1913,7 +1900,8 @@ bool TextureOverridesHaveDrawSrvReplacement(
 
 
 
-unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UINT64 *readIaSlots = nullptr);
+unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UINT64 *readIaSlots = nullptr,
+	MigotoCommandVmUtils::BindingScope scope = MigotoCommandVmUtils::BindingScope::All);
 float DX12PresentIaProperty(ID3D12Device *device, const std::wstring &name, bool vertex, migoto::ResourceProperty property,
 	const DrawCallParameters &call);
 bool DrawCommandsNeedIaState(const Bunny::CommandListMap &lists,
@@ -2026,7 +2014,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
 	snapshot->drawOverrideGate = std::move(drawOverrideGate);
 	snapshot->frameLimits = std::move(frameLimits);
-	snapshot->tracksMatchFormat = std::ranges::any_of(pools, [](const auto &pool) { return pool.second.resource.matchFormat != UINT32_MAX; });
+	snapshot->tracksMatchFormat = std::ranges::any_of(pools, [](const auto &pool) { return pool.second->resource.matchFormat != UINT32_MAX; });
 	snapshot->resourceProperties.reserve(resources.size());
 	for (const auto &[name, config] : resources) {
 		snapshot->tracksMatchFormat |= config.matchFormat != UINT32_MAX;
@@ -3562,6 +3550,7 @@ public:
 	DX12IaHashTargetPlan drawDirectTargetPlan;
 	DX12DrawMatchUsage drawMatchUsage;
 	DX12DrawMatchUsage drawDirectDrawMatchUsage;
+	std::shared_ptr<const DX12IndirectDrawPlan> indirectDraw;
 	bool drawDirectTextureChecksOnly = false;
 	bool staticReplacementReady = false;
 };
@@ -3622,7 +3611,8 @@ bool TryLoadCompiledPsoDrawDecisionMetadata(
 	DX12IaHashTargetPlan *drawDirectTargetPlan,
 	DX12DrawMatchUsage *drawMatchUsage,
 	DX12DrawMatchUsage *drawDirectDrawMatchUsage,
-	bool *drawDirectTextureChecksOnly);
+	bool *drawDirectTextureChecksOnly,
+	std::shared_ptr<const DX12IndirectDrawPlan> &indirectDraw);
 
 
 std::shared_ptr<const DX12ModIaReplacement> DX12ModFindStaticReplacementSnapshotForPso(
@@ -3770,7 +3760,8 @@ bool TryFindCachedShaderOverrideDirectTextureChecksOnlyForPsoLocked(
 
 bool TryFindCachedShaderOverrideDrawMatchUsageForPsoLocked(
 	ID3D12PipelineState *pipelineState,
-	DX12DrawMatchUsage *drawMatchUsage);
+	DX12DrawMatchUsage *drawMatchUsage,
+	std::shared_ptr<const DX12IndirectDrawPlan> &indirectDraw);
 
 
 void FindShaderOverridesForPsoLocked(

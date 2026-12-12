@@ -81,7 +81,7 @@ const DX12IaBufferHash *FindIaVertexSlot(
 
 inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 	const Bunny::CommandListAction &action, bool includePost,
-	const Bunny::CommandFrameLimits *frameLimits = nullptr)
+	const Bunny::CommandFrameLimits *frameLimits = nullptr, std::optional<UINT64> generation = {})
 {
 	switch (action.kind) {
 	case Bunny::CommandListActionKind::AnalyseOptions:
@@ -111,7 +111,7 @@ inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 		return true;
 	case Bunny::CommandListActionKind::PostVariableAssignment:
 		if (includePost && vm.Active())
-			vm.QueuePostAssign(action.key, action.value, action.iniNamespace);
+			vm.QueuePostAssign(action.key, action.value, action.iniNamespace, generation);
 		return true;
 	case Bunny::CommandListActionKind::LocalVariableAssignment:
 		if (vm.Active()) {
@@ -179,11 +179,6 @@ inline std::vector<float> SnapshotDx12ElementIniParams()
 			return found == globals.end() ? 0.0 : found->second;
 		});
 }
-
-struct DX12AssignedDescriptor {
-	std::vector<DX12ResolvedGraphicsSrvBinding> bindings;
-	std::shared_ptr<const DX12TextureView> texture;
-};
 
 struct DX12AssignedIaAllocation {
 	UINT64 size = 0;
@@ -275,12 +270,14 @@ public:
 		size_t branchDepth = 0;
 		size_t postStart = 0;
 		bool flushPost = false;
+		UINT64 postGeneration = 0;
 		float *previousIniParams = nullptr;
 		unsigned previousIniParamSlots = 0;
 
-		CommandVmRunScope(MigotoCommandVmUtils::State *vmState, bool flushPostAssignments)
+		CommandVmRunScope(MigotoCommandVmUtils::State *vmState, bool flushPostAssignments,
+			UINT64 generation = DX12ModGetReloadGenerationFast())
 			: state(vmState),
-			  flushPost(flushPostAssignments)
+			  flushPost(flushPostAssignments), postGeneration(generation)
 		{
 			if (!state)
 				return;
@@ -288,20 +285,33 @@ public:
 			postStart = state->postAssignments.size();
 			previousIniParams = state->localIniParams;
 			previousIniParamSlots = state->localIniParamSlots;
-			state->PushLocalScope();
+			if (flushPost) {
+				// Defer visibility of section locals until their declaration, just as in an if arm.
+				const bool active = state->Active();
+				auto &frame = state->branches.emplace_back(active, active, active, state->localScopes.size());
+				frame.section = true;
+			} else {
+				state->PushLocalScope();
+			}
 		}
 
 		~CommandVmRunScope()
 		{
 			if (!state)
 				return;
-			if (state->branches.size() > branchDepth)
-				state->branches.resize(branchDepth);
-			if (flushPost)
-				state->FlushPostAssignments(postStart);
+			state->UnwindBranches(branchDepth);
+			// An earlier closed scope cannot span this invocation's queue suffix.
+			if (flushPost) {
+				// The caller may have captured a pre local before it queued its first post.
+				if (postGeneration == DX12ModGetReloadGenerationFast())
+					state->FlushPostAssignments(postStart, false);
+				else
+					state->postAssignments.resize(postStart);
+			} else {
+				state->PopLocalScope();
+			}
 			state->localIniParams = previousIniParams;
 			state->localIniParamSlots = previousIniParamSlots;
-			state->PopLocalScope();
 		}
 	};
 
@@ -901,10 +911,18 @@ public:
 		const bool graphicsSrv = target.kind == Bunny::CommandListTargetKind::ShaderResource &&
 			(target.stage == Bunny::CommandListShaderStage::Pixel ||
 			 target.stage == Bunny::CommandListShaderStage::Vertex);
-		if (graphicsSrv)
+		const bool uav = target.kind == Bunny::CommandListTargetKind::UnorderedAccessView;
+		if (graphicsSrv || uav)
 			observedDynamicCommandState = true;
-		const auto reference = graphicsSrv ? DX12ComputeResourceRef::Capture(resourceName) : DX12ComputeResourceRef{};
-		const auto &source = graphicsSrv ? reference.name : resourceName;
+		// Reuse the CS slot captured above. An alias can be rebound by a concurrent command list.
+		const bool slotUav = uav && mExecuteCommands && target.stage == Bunny::CommandListShaderStage::Compute;
+		const bool resolveName = graphicsSrv || (uav && !slotUav);
+		const auto reference = resolveName ? DX12ComputeResourceRef::Capture(resourceName) : DX12ComputeResourceRef{};
+		const auto &source = slotUav ? mComputeResources.at({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, target.slot}).name :
+			resolveName ? reference.name : resourceName;
+		// Match ResolveBuffer: a copy is read-only and must not promote the hidden upload to a UAV.
+		if (uav && mCommandList && DX12HasInputBufferSnapshot(mCommandList, source, mComputeSession.get()))
+			return false;
 		const auto discardSlotPatch = [&] {
 			if (!graphicsSrv)
 				return;
@@ -955,23 +973,18 @@ public:
 				return queued;
 			}
 		}
-		std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
-		std::shared_ptr<const DX12TextureView> drawTexture;
+		DX12AssignedDescriptor assigned;
 		std::wstring selectedName;
 		if (!BuildResolvedDescriptorBindingsForResourceOverride(
-				mDevice,
-				mCommandList,
-				target,
-				source,
-				&resolvedBindings,
-				&drawTexture, &selectedName, graphicsSrv)) {
+				mDevice, mCommandList, target, source, assigned, &selectedName, graphicsSrv)) {
 			if (graphicsSrv && !preserveSrvOnNull)
 				unbind();
 			return false;
 		}
-		mShaderResourceOverrideBindingsByTarget[cacheKey] = {std::move(resolvedBindings), drawTexture};
-		if (graphicsSrv && drawTexture)
-			QueueGraphicsSrv(target, selectedName, drawTexture);
+		auto &stored = mShaderResourceOverrideBindingsByTarget[cacheKey];
+		stored = std::move(assigned);
+		if (graphicsSrv && stored.texture)
+			QueueGraphicsSrv(target, selectedName, stored.texture);
 		// UI-texture bookkeeping: pixel-stage shader-resource assignments in
 		// the current run ("ps-t100 = ResourceFoo") are recorded by name so a
 		// following custom element draw can reproduce DX11's "current SRV
@@ -1677,7 +1690,7 @@ public:
 		if (!mExecuteCommands || !mDevice || !mCommandList || !EnterCommandList(list.section))
 			return true;
 		std::vector<float> uncachedIniParams;
-		CommandVmRunScope vmScope(&mVm, includePost);
+		CommandVmRunScope vmScope(&mVm, includePost, mReloadGeneration);
 		if (found->second.localComputeIniParams) {
 			constexpr unsigned slots = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
 			const auto depth = mCommandListStack.size();
@@ -2312,12 +2325,17 @@ public:
 				if (admission.PreserveOnFailure())
 					return;
 				if (!keepOnFailure) {
-					if (admission.limit && copyNamed) {
+					// Getters see a local failed copy. Clear the shared alias only for a confirmed null or a limited copy.
+					if (copyNamed && (admission.limit || (gResourceAliases.HasAny() && gResourceAliases.Resolve(name) != name))) {
 						const auto terminal = gResourceAliases.Resolve(source);
-						if (DX12NamedBufferReferenceExists(mDevice, mCommandList, terminal, mComputeSession.get()) ||
-							!DX12DrawTextureCaptureUtils::Save(name, {}, mReloadGeneration))
+						bool nullSource = false;
+						if (DX12NamedBufferReferenceExists(mDevice, mCommandList, terminal, mComputeSession.get(), &nullSource))
 							return;
-						DX12ForgetRecordingBufferSnapshot(mCommandList, name);
+						if (admission.limit || nullSource) {
+							if (!DX12DrawTextureCaptureUtils::Save(name, {}, mReloadGeneration))
+								return;
+							DX12ForgetRecordingBufferSnapshot(mCommandList, name);
+						}
 					}
 					mComputeSession->snapshots.insert_or_assign(Bunny::IniDocumentText::ToLower(name),
 						DX12ComputeBufferSnapshot{});
@@ -2488,7 +2506,7 @@ public:
 			if (!mDescriptorTargetScratch.empty())
 				PrimeDescriptorTextureOverrideCacheForTargets(&mDescriptorTargetScratch);
 		}
-		CommandVmRunScope vmScope(&mVm, includePost);
+		CommandVmRunScope vmScope(&mVm, includePost, mReloadGeneration);
 		for (size_t index = 0; index < commandList.actions.size(); ++index) {
 			const auto &action = commandList.actions[index];
 			if (ApplyRecordingCondition(actionPlan, index, action.iniNamespace) || ApplyVmAction(action, includePost)) {
@@ -2596,7 +2614,7 @@ public:
 			if (!mDescriptorTargetScratch.empty())
 				PrimeDescriptorTextureOverrideCacheForTargets(&mDescriptorTargetScratch);
 		}
-		CommandVmRunScope vmScope(&mVm, includePost);
+		CommandVmRunScope vmScope(&mVm, includePost, mReloadGeneration);
 		const size_t *inactiveBranchTargets = plan && plan->inactiveBranchTargets.size() == actions.size() ?
 			plan->inactiveBranchTargets.data() : nullptr;
 		size_t skippedActions = 0;
@@ -2737,7 +2755,7 @@ public:
 			observedDynamicCommandState = true;
 			const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
 			if (mExecuteCommands && snapshot)
-				ApplyDx12CommandVmAction(mVm, action, includePost, snapshot->frameLimits.get());
+				ApplyDx12CommandVmAction(mVm, action, includePost, snapshot->frameLimits.get(), mReloadGeneration);
 			return true;
 		}
 		if (action.kind == Bunny::CommandListActionKind::SetInputLayoutElement) {
@@ -2758,7 +2776,7 @@ public:
 			observedDynamicCommandState = true;
 			return true;
 		}
-		if (!ApplyDx12CommandVmAction(mVm, action, includePost))
+		if (!ApplyDx12CommandVmAction(mVm, action, includePost, nullptr, mReloadGeneration))
 			return false;
 		observedDynamicCommandState = true;
 		return true;

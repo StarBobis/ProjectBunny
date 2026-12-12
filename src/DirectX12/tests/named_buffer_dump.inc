@@ -98,7 +98,7 @@ static void TestGpuCommandDumpLifetime(ID3D12Device *device, ID3D12Device *wrapp
 	begin();
 	const UINT marker = 99;
 	Require(captureId != retiredCapture && !DX12FrameAnalysis::WriteCommandBuffer(dir, 1, L"stale",
-		DX12AnalysisOptions::Binary, &marker, sizeof(marker), sizeof(marker), retiredCapture),
+		DX12AnalysisOptions::Binary, &marker, sizeof(marker), sizeof(marker), retiredCapture, DX12ModGetReloadGenerationFast()),
 		"even a caller holding the new directory cannot publish a retired occurrence");
 	submit(late);
 	Drain(device, queue.Get());
@@ -111,8 +111,21 @@ static void TestGpuCommandDumpLifetime(ID3D12Device *device, ID3D12Device *wrapp
 	const UINT64 previousGeneration = DX12ModGetReloadGenerationFast();
 	reload();
 	Require(!DX12FrameAnalysis::WriteCommandBuffer(dir, 1, L"stale",
-		DX12AnalysisOptions::Binary, &marker, sizeof(marker), sizeof(marker), captureId, previousGeneration),
+		DX12AnalysisOptions::BothFormats, &marker, sizeof(marker), sizeof(marker), captureId, previousGeneration) &&
+		!std::filesystem::exists(std::filesystem::path(dir) / L"cmd-000001-stale.txt"),
 		"the staged publication checks for an intervening F10");
+	// A reload can leave the capture active while retiring its named resource views.
+	const auto describe = [&](UINT64 session, UINT64 generation) {
+		const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 3, 2, 1, 2,
+			DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+		return DX12FrameAnalysis::WriteCommandDescription(dir, 1, L"snapshot", desc, 0, session, generation);
+	};
+	const auto currentGeneration = DX12ModGetReloadGenerationFast();
+	const auto description = std::filesystem::path(dir) / L"cmd-000001-snapshot.dsc";
+	Require(!describe(retiredCapture, currentGeneration) && !describe(captureId, previousGeneration) &&
+		!std::filesystem::exists(description), "a retired capture or configuration cannot publish a named description");
+	Require(describe(captureId, currentGeneration) && content(description).starts_with("type=Texture2D width=3 height=2 "),
+		"the current configuration can publish its description in the same capture");
 	finish();
 	Require(payloads().empty() && content(std::filesystem::path(dir) / L"log.jsonl").find(
 		"\"occurrence\":1,\"reason\":\"configuration_reloaded\"") != std::string::npos,

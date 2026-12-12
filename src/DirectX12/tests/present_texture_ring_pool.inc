@@ -31,9 +31,10 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 			fprintf(stderr, "%s: %08x %08x expected %08x\n", description, values[0], values[1], expected);
 		Require(values == std::array{expected, expected}, description);
 	};
-	constexpr auto key = "[KeyPaint]\nkey=XB2_A\ntype=hold\nrun=CommandListChoose\n[CommandListChoose]\n"
+	constexpr auto key = "[ResourcePoolBuffer]\ntype=Buffer\nformat=R32_UINT\narray=4\nbind_flags=unordered_access\n"
+		"[KeyPaint]\nkey=XB2_A\ntype=hold\nrun=CommandListChoose\n[CommandListChoose]\n"
 		"$presses=$presses+1\nlocal $i=-1.9\nPoolPaint[$i]=unless_null ResourcePaint ref\n"
-		"PoolPaint[inf]=null\nResourceSelected=ref PoolPaint[$i+5]\n"
+		"PoolPaint[inf]=null\nPoolPaint[$i]=ref ResourcePoolBuffer\nResourceSelected=ref PoolPaint[$i+5]\n"
 		"post $releases=$releases+1\npost local $j=3\npost PoolPaint[$j]=null unless_null\n"
 		"post ResourceSelected=ref PoolPaint[1]\n[Present]\npost run=CustomShaderShow\n";
 	Input::hardware = {};
@@ -46,7 +47,7 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
 	present();
 	present();
-	pixels(red, "a physical key press loads the previously unused file using its local Ring index");
+	pixels(red, "a physical key press loads the file and a writable buffer cannot replace the texture in that Ring slot");
 	MigotoCommandVmUtils::State vm;
 	Require(vm.Evaluate(L"$presses") == 1 && vm.Evaluate(L"$releases") == 0, "a held trigger executes the pool write once");
 	port.state.Gamepad.wButtons = 0;
@@ -170,6 +171,67 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 	pixels(blue, "Key and Present select the broadcast allocation and its matching format");
 	port.state.Gamepad.wButtons = 0;
 	present();
+	Require(vm.Evaluate(L"PoolMeta[1]->originalformat") == static_cast<int>(DXGI_FORMAT_R16_UINT),
+		"physical copies publish their source metadata to the individual destination");
+	load("$presses=PoolPaint[-1.9]->getmatchformat\n$releases=37\n"
+		"$releases=1 || PoolFixed[$paint]->originalformat\n$releases=PoolFixed[1+0]->originalformat\n"
+		"$releases=PoolFixed[inf]->getmatchformat\n$releases=PoolPaint[$missing]->originalformat\n"
+		"$releases=PoolPaint[*]->originalformat\n$releases=PoolPaint[0:1]->getmatchformat\n"
+		"$releases=PoolMeta[1]->originalformat\n"
+		"[PoolFixed]\npool_index_type=static\npool_size=2\noriginal_format=UNKNOWN\n"
+		"[PoolQueue]\npool_index_type=fifo\nmatch_format=R32_UINT\n"
+		"[PoolAlloc]\npool_index_type=fifo\npool_size=2\npool_allocate_slot_on_missing=1\nmatch_format=R32_UINT\n"
+		"[Present]\nlocal $i=-1.9\nPoolPaint[$i]=null\nPoolFixed[+1e0]=ref ResourcePaint\n"
+		"PoolQueue[0]=ref ResourcePaint\nPoolAlloc[1]=ref ResourcePaint\nPoolAlloc[2]=null\n"
+		"$releases=PoolAlloc[unknown_operand]->originalformat\n$releases=PoolAlloc[x2147483647]->originalformat\n"
+		"$releases=1 || PoolAlloc[$missing]->getmatchformat\n$releases=PoolFixed[1e100]->originalformat+PoolAlloc[0]->originalformat\n"
+		"$releases=unknown_operand+PoolAlloc[0]->originalformat\n$releases=PoolAlloc[DXGI_FORMAT_BAD]->getmatchformat\n"
+		"if PoolPaint[$i+5]->originalformat == DXGI_FORMAT_R32_UINT && PoolFixed[-1.9]->getmatchformat == DXGI_FORMAT_R16_UINT\n"
+		"$paint=PoolQueue[-0]->getmatchformat\nResourceSelected=ref PoolQueue[0]\nendif\n"
+		"PoolPaint[*]=ref ResourcePaint\nPoolPaint[0]=null\nPoolPaint[*]=null\nPoolFixed[*]=null\n"
+		"post run=CustomShaderShow\n", DX12ModLoadReason::UserReload);
+	Require(vm.Evaluate(L"$presses") == static_cast<int>(DXGI_FORMAT_R32_UINT) && vm.Evaluate(L"$releases") == 37 &&
+		vm.Evaluate(L"PoolFixed[+1e0]->originalformat") == 0 && vm.Evaluate(L"PoolPaint[inf]->originalformat") == -1,
+		"Constants sees the new template and rejects invalid, retired and nonliteral Static indices");
+	present();
+	pixels(blue, "a missing FIFO format query leaves the signed-zero owner's texture in place");
+	Require(vm.Evaluate(L"$releases") == 37, "invalid pool operands preserve prior assignments");
+	Require(vm.Evaluate(L"$paint") == static_cast<int>(DXGI_FORMAT_R32_UINT) &&
+		vm.Evaluate(L"PoolQueue[0]->getmatchformat") == static_cast<int>(DXGI_FORMAT_R16_UINT),
+		"nonallocating FIFO misses return template metadata without evicting the current owner");
+	Require(vm.Evaluate(L"PoolAlloc[3]->getmatchformat") == static_cast<int>(DXGI_FORMAT_R16_UINT) &&
+		vm.Evaluate(L"PoolAlloc[1]->originalformat") == static_cast<int>(DXGI_FORMAT_R32_UINT),
+		"opt-in FIFO reads claim the next physical slot, keeping its previous matching format");
+	Require(vm.Evaluate(L"PoolPaint[0]->originalformat") == static_cast<int>(DXGI_FORMAT_R16_UINT) &&
+		vm.Evaluate(L"PoolPaint[1]->getmatchformat") == static_cast<int>(DXGI_FORMAT_R16_UINT) &&
+		vm.Evaluate(L"PoolFixed[+1e0]->originalformat") == static_cast<int>(DXGI_FORMAT_R16_UINT),
+		"null and whole-pool reset retain broadcast and per-slot match formats");
+	for (const bool changed : {false, true}) {
+		std::string commands =
+			"$presses=PoolShape->Size\n$paint=PoolShape[-1]->originalformat\n$releases=37\n"
+			"[PoolShape]\nfilename=pool-default.dds\ncolor_space=linear\nformat=R8G8B8A8_UNORM\n"
+			"width=64\nheight=32\nmips=4\narray=3\narray_size=5\noriginal_format=R16_UINT\n";
+		commands += changed ? "pool_size=7\nmatch_format=UNKNOWN\n" : "pool_size=2\nmatch_format=\n";
+		commands += "[PoolFirst]\nmatch_format=\nmatch_format=DXGI_FORMAT_R32_UINT\nmatch_format=R16_UINT\n"
+			"[PoolInvalid]\noriginal_format=R16_UINT\nmatch_format=INVALID_FORMAT\n"
+			"[PoolOmitted]\npool_size=1\n"
+			"[Present]\n$releases=PoolShape[0]->array\n$releases=PoolShape[0]->Size\n"
+			"$releases=PoolPaint[0]->width\n$releases=PoolPaint[0]->height\n"
+			"$releases=PoolPaint[0]->mips\n$releases=PoolPaint[0]->format\n"
+			"ResourceSelected=ref PoolShape[-1]\npost run=CustomShaderShow\n";
+		load(commands.c_str(), DX12ModLoadReason::UserReload);
+		const auto capacity = changed ? 7 : 2;
+		const int match = changed ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R16_UINT;
+		Require(vm.Evaluate(L"$presses") == capacity && vm.Evaluate(L"#PoolShape") == capacity &&
+			vm.Evaluate(L"$paint") == match && vm.Evaluate(L"PoolShape[-1]->getmatchformat") == match,
+			"F10 separates pool capacity from texture dimensions and array counts, and empty match_format falls back");
+		Require(vm.Evaluate(L"PoolFirst[0]->getmatchformat") == static_cast<int>(DXGI_FORMAT_R32_UINT) &&
+			vm.Evaluate(L"PoolInvalid[0]->originalformat") == -1 && vm.Evaluate(L"PoolOmitted[0]->originalformat") == -1,
+			"the first nonempty match_format wins, including an invalid value that masks original_format");
+		present();
+		Require(vm.Evaluate(L"$releases") == 37, "unsupported indexed properties leave the existing assignment intact");
+		pixels(green, "reading the file still binds its DDS view independently of the pool declarations");
+	}
 	std::ofstream(dir / L"capacity-scope.ini") << migoto::tests::poolSizeNamespace;
 	for (unsigned size : {3u, 9u}) {
 		const auto commands = migoto::tests::PoolCapacityIni(size) +

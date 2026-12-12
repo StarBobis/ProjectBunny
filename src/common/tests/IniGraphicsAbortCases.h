@@ -7,6 +7,34 @@
 
 namespace migoto::tests {
 
+inline constexpr char namedVariableScope[] =
+    "namespace=Phase Test.ini\n[Constants]\nglobal $value=10\n"
+    "[CommandListLocal]\nlocal $temp=2\npre $temp=$temp+5\npre $value=$value+$temp\npre $trace=$trace*10+2\n"
+    "if 1\nlocal $step=4\nif 1\npre $temp=$temp+$step\nendif\nendif\npre $scope_result=$temp\n"
+    "pre $retained=$unknown+4\n"
+    "if 0\nlocal $if_only=1\nelse\npre $if_only=31\nendif\n"
+    "if 0\nlocal $block_only=1\nendif\npre $block_only=32\n"
+    "local $\\phase\\invalid=1\npre $\\phase\\invalid=33\n"
+    "prep $trace=99\npre pre $trace=98\npre post $trace=97\n"
+    "pre $trace=1 +\npre $value=\npre $missing=4\n";
+
+inline constexpr std::array<const wchar_t *, 5> invalidNamedTargets{
+    L"$if_only", L"$block_only", L"$\\phase test.ini\\if_only", L"$\\phase test.ini\\block_only", L"$\\phase\\invalid"
+};
+
+inline std::string NamedVariablePhaseIni(std::uint64_t hash)
+{
+    std::ostringstream ini;
+    ini << "global $trace=0\nglobal $value=1\nglobal $temp=100\nglobal $observed=0\nglobal locked $fixed=8\n"
+        "global $scope_result=0\nglobal $retained=19\n"
+        "[ShaderOverrideVariablePhases]\nhash=" << std::hex << hash <<
+        "\npre run=CommandListBefore\npost run=CommandListAfter\n"
+        "[CommandListBefore]\nrun=CommandList\\Phase Test.ini\\Local\n"
+        "pre  $\\Phase Test.ini\\value = $\\Phase Test.ini\\value + 1\npre $fixed=1\n"
+        "[CommandListAfter]\npost $observed=$\\Phase Test.ini\\value\npost $trace=$trace*10+3\n";
+    return ini.str();
+}
+
 inline constexpr std::array<const wchar_t *, 8> graphicsAbortCounters{
     L"$tail", L"$explicitpost", L"$a", L"$b", L"$hashpost", L"$regexpost", L"$pspre", L"$pspost"
 };

@@ -47,9 +47,16 @@ filename = diffuse.dds
 | `data` | 内联初始数据。支持十六进制字节、带格式的数值和双引号文本 |
 | `stride` | 缓冲区步长，以字节计，支持静态整数表达式 |
 | `byte_width` | 缓冲区的创建大小，以字节计，支持静态整数表达式 |
+| `bind_flags` | 对 `Buffer`、`StructuredBuffer` 及其 `RW` 变体，声明是否允许创建 UAV 供计算着色器写入或 [clear 命令](./command-lists#清除可写缓冲区) 使用 |
 | `width`、`height` | 纹理宽高的声明值。录制期间创建的可写二维纹理也使用这些尺寸。`width` 可用作缓冲区字节数 |
 | `array` 或 `array_size` | 数组大小配置，表达式可通过 `->array` 读取 |
 | `mips` | 设置 `->mips` 的声明值。文件纹理仍使用文件自带的 mip 链 |
+
+省略 `bind_flags` 或所有标志都无法识别时，计算着色器按绑定需求创建 UAV，`clear` 只接受 `RW` 类型。只要有一个可识别的标志，就按声明判断这两种写入是否允许。包含 `unordered_access` 时允许写入，单独填写 `shader_resource` 会禁止写入，即使声明为 `RWBuffer`。别名按实际引用的缓冲区判断，`compute_scope = recording` 也遵循此规则。
+
+多个标志用空格分隔，名称忽略大小写。同一节取首个非空值，超过 259 个 UTF-16 代码单元时会告警并截断。`bind_flags` 只识别短名称。`0`、`128`、`0x80` 和 `D3D11_BIND_UNORDERED_ACCESS` 均属未知标志。未知标志会逐个告警，其他标志仍然生效。例如 `bind_flags = shader_resource unknown unordered_access` 仍允许写入。DX12 这里只检查 UAV 权限，其他标志不会改变读取或其他绑定，也不会验证整组标志能否用于 DX11 资源创建。
+
+`ref` 指向的实际缓冲区决定能否写入。`copy` 和 `copy recording` 得到的缓冲区快照仍然只读，目标声明中的 `unordered_access` 不会把快照转换为可写缓冲区。纹理池也不接收缓冲区。
 
 缓冲区优先使用 `byte_width`，即使 `width` 写在它后面。两个键都只读取各自第一个非空值，表达式在加载和重载时求值。`byte_width` 省略、为 `-1` 或表达式无效时，使用非负的 `width`。无效表达式会产生警告。
 
@@ -83,7 +90,7 @@ PNG 默认读取 sRGB 标记或值为 45455 的 gAMA 块。其他 WIC 图像读�
 
 例如，颜色贴图可以指定 `color_space = sRGB`，数值贴图可以指定 `color_space = Linear`。文件中取值为 128 的 8 位 RGB 分量分别会读成约 0.216 和 0.502。替换游戏纹理时同样使用文件资源选定的颜色空间。填入无法识别的值会产生配置警告，并回到自动判断。按 F10 重载后，新录制的命令使用更新后的设置。
 
-DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。DX11 的 `bind_flags`、`original_dhash` 等字段仍待支持。
+DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。纹理的 `bind_flags` 和 `original_dhash` 仍待支持。
 
 ## 资源别名
 
@@ -97,6 +104,29 @@ ResourceSelected = ref ResourceVariantA
 ```
 
 对于文件纹理和从图形槽捕获的纹理，`ref` 保存这一行执行时的视图。上例执行后，即使将 `ResourceVariantA` 改绑到另一张图或设为 `null`，`ResourceSelected` 仍能读取原图。游戏写入原纹理后，这个引用也能看到新内容。
+
+缓冲区别名指向目标名称。`ResourceA = ref ResourceA` 保留当前引用或快照。`ResourceA = copy recording ResourceA` 重新复制当前内容，生成只读快照。
+
+在绘制命令中替换已有缓冲区别名时，`copy`、省略 `copy` 的普通赋值和 `ref` 遇到已确认的空资源都会清空别名。写上 `unless_null` 可保留原目标。显式写 `null` 始终清空目标，即使同时写了 `unless_null`。
+
+```ini
+[ResourceSelectedBuffer]
+[ResourceValues]
+type = Buffer
+format = R32_UINT
+data = 01000000
+
+[ResourceEmpty]
+
+[CommandListSelectBuffer]
+ResourceSelectedBuffer = ref ResourceValues
+; 空源加 unless_null 后保留对 ResourceValues 的引用
+ResourceSelectedBuffer = copy ResourceEmpty unless_null
+; 省略 unless_null 后清空别名
+ResourceSelectedBuffer = copy ResourceEmpty
+```
+
+未设置复制次数上限时，复制未声明的名称、尚未写入的录制缓冲区，或与目标布局不兼容的非空缓冲区，都会保留已有缓冲区别名。复制未声明的名称后，同一次命令列表内的属性查询仍会读到失败值 `-2`。请使用 `null` 明确解除引用。
 
 用 `max_copies_per_frame` 限制同一帧内向一个命名资源赋值的次数。例如，下列配置每帧只允许一次非空来源的引用或复制，多处命令共用这个次数。
 
@@ -186,7 +216,7 @@ cs-t7 = ResourceSlice
 
 ## 按索引保存纹理引用
 
-`[Pool…]` 可以声明一组循环使用的纹理槽。下例把红色纹理放入槽 1，再通过普通命名资源让着色器读取它。首次读取尚未赋值的槽时，会从该池声明的文件加载纹理。
+`[Pool…]` 可以声明一组循环使用的纹理槽。下例把红色纹理放入槽 1，再通过普通命名资源让着色器读取它。用 `ref` 首次读取尚未赋值的槽时，会从该池声明的文件加载纹理。只查询池容量或匹配格式时不会加载文件。
 
 ```ini
 [PoolPaint]
@@ -255,7 +285,34 @@ endif
 
 包含文件内的命令优先读取当前命名空间的同名池，然后查找全局池。也可以用 `#Pool\Mod Name.ini\Paint` 指定命名空间。`[Constants]` 应先声明变量，再用赋值命令读取容量。Key 或 Preset 触发的命令列表也可使用此查询。`condition=`、包含文件条件、`pool_size=` 等静态配置字段只接受各自允许的操作数。
 
+池容量由 `pool_size` 决定。纹理的 `width`、`height`、`mips` 和数组层数 `array` 或 `array_size` 都不会改变槽位数。
+
 DX12 的这个查询用于整池。DX11 中 `#PoolPaint[$id]` 表示所选物理槽，`PoolPaint[$id]->Size` 表示元素的资源字节数，这两个按元素查询仍待迁移。
+
+### 查询池中纹理的匹配格式
+
+`PoolPaint[$i]->getmatchformat` 和 `PoolPaint[$i]->originalformat` 读取相同的匹配格式。未写入的槽沿用池声明。成功引用纹理后，槽会记住来源当时的匹配格式。单槽或整池置空保留该值，F10 重载后重新读取池声明。
+
+池段会跳过空的 `match_format`，采用第一个非空值。没有非空值时回退到 `original_format`。两项都省略时返回 -1。非空但无法识别的格式也返回 -1，并阻止回退。显式填写 `UNKNOWN` 返回 0。
+
+```ini
+[PoolPaint]
+pool_size = 2
+filename = paint.dds
+match_format = R16_UINT
+
+[ResourceSelected]
+
+[Present]
+local $i = -1
+if PoolPaint[$i]->getmatchformat == DXGI_FORMAT_R16_UINT
+  ResourceSelected = ref PoolPaint[$i]
+endif
+```
+
+上例先读取槽 1 的匹配格式，条件满足后才加载 `paint.dds`。文件实际使用的格式可以与 `match_format` 不同。命名资源支持的 `->width`、`->height`、`->mips`、`->array` 和 `->format` 目前不能直接用于池下标。把这些查询写在赋值右侧时，目标变量保留原值。
+
+下标与单槽引用遵循相同规则。Ring 遇到无穷值或 NaN 时返回 -1。Static 只接受有限浮点数字面量。FIFO 查询缺失 UID 时默认返回模板的匹配格式，已有 UID 不受影响。设置 `pool_allocate_slot_on_missing = 1` 后，查询也会占用下一槽并读取该槽之前的匹配格式。
 
 ### 使用固定索引的 Static 池
 

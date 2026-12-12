@@ -7,6 +7,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"
+#include "ModRuntime/DX12DispatchCommandLists.h"
 #include "ModRuntime/DX12UploadPageAllocator.h"
 #include "ModRuntime/DX12FrameBufferSnapshots.h"
 #include "ModRuntime/DX12DirectDrawSrv.h"
@@ -221,6 +222,163 @@ void TestShaderRegexExclusions()
 	gShaderRegexes.clear();
 }
 
+void TestNamedScalarWrites()
+{
+	using Vm = MigotoCommandVmUtils;
+	Bunny::IniDocument ini;
+	Require(ini.Parse(
+		L"[Constants]\nglobal $value=20\nglobal $copy=0\nglobal locked $fixed=8\n"
+		L"global $plain=41\nglobal $later=42\nglobal $invalid=43\nglobal $shadow=0\n"
+		L"[CommandListScalar]\nlocal $tmp=2\n$tmp=$tmp+1\n$tmp=1+\npre $value=$value+$tmp\n"
+		L"post $tmp=$tmp+2\npost $tmp=1+\npost $copy=$tmp\npost x87=$tmp\n"
+		L"$plain=1+\n$plain=$missing+random(9)\n$plain=unknown_operand\n"
+		L"post $later=1+\npost $later=$runtime+1\npost $later=unknown_operand\n"
+		L"$invalid=\npost $invalid=\n$unknown=random(9)\npost $1bad=random(9)\n"
+		L"$bad-name=random(9)\npost $runtime=random(9)\n$fixed=random(9)\n"
+		L"if 1\nlocal $fixed=4\npost $fixed=$fixed+1\npost $shadow=$fixed\nendif\n"
+		L"post $fixed=random(9)\npost $invalid=$expired\nif 1\nlocal $expired=7\nendif\n"),
+		"parse scalar writes before assigning them to command phases");
+	for (bool phased : {false, true}) {
+		Bunny::CommandListMap flat;
+		Bunny::CpuCommandLists split;
+		const auto samples = GetExpressionRandomSampleCount();
+		const auto compile = [&](Vm::GlobalVariables &globals) {
+			if (phased)
+				split = Bunny::CompilePhasedCommandLists<Bunny::CpuCommandLists>(ini, {L"CommandListScalar"}, true,
+					[](const auto &) { return true; }, [](const auto &) { return true; }, &globals);
+			else
+				Bunny::MigotoCommandListParser::ParseSections(ini, &flat, {}, nullptr, &globals);
+		};
+		Require(Bunny::DX12ConstantsVmUtils::Initialize(ini, {}, nullptr, {}, Vm::AllowShortcuts,
+			Vm::UnknownSettingsPolicy::Observe, {}, compile).status == Vm::SettingsPublishStatus::Applied,
+			"compile named writes against the declaration snapshot");
+		Vm::SetGlobal(L"$runtime", 7);
+		Vm::State vm;
+		if (phased) {
+			split.at(L"commandlistscalar").vm.PushLocalScope();
+			for (bool post : {false, true})
+				Require(Bunny::RunCpuCommandPhase(split, L"CommandListScalar", post, [](const auto &) { return true; },
+					[](Vm::State &state, const auto &action) {
+						Require(ApplyDx12CommandVmAction(state, action, false), "apply phased scalar");
+					}), "execute named scalar phase");
+		} else {
+			DX12CommandListExecutor::CommandVmRunScope execution(&vm, true);
+			for (const auto &action : flat.at(L"CommandListScalar").actions)
+				Require(ApplyDx12CommandVmAction(vm, action, true), "apply flat scalar");
+		}
+		Require(vm.Evaluate(L"$value") == 23 && vm.Evaluate(L"$copy") == 5 && vm.Evaluate(L"x87") == 5 &&
+			vm.Evaluate(L"$fixed") == 8 && vm.Evaluate(L"$shadow") == 5,
+			"valid pre and post writes retain locals, IniParams and local shadowing of locked globals");
+		std::unordered_map<std::wstring, double> globals;
+		Vm::CopyGlobals(&globals);
+		Require(vm.Evaluate(L"$plain") == 41 && vm.Evaluate(L"$later") == 42 && vm.Evaluate(L"$invalid") == 43 &&
+			vm.Evaluate(L"$runtime") == 7 && !globals.contains(L"$unknown") && !globals.contains(L"$1bad") &&
+			!globals.contains(L"$bad-name") && GetExpressionRandomSampleCount() == samples,
+			"invalid expressions and undeclared writes in either phase have no side effects");
+		Vm::ClearGlobals();
+	}
+}
+
+void TestFlatPostBranchLocals()
+{
+	using Vm = MigotoCommandVmUtils;
+	Bunny::IniDocument ini;
+	Require(ini.Parse(L"[Constants]\nglobal $value=100\nglobal $nested=0\nglobal $outer=0\n"
+		L"global $fallback=0\nglobal $other=0\nglobal $seen=0\n"
+		L"global $early=0\nglobal $late=0\n"
+		L"[CommandListFlat]\nif 1\nlocal $value=3\npost $value=$value+1\n$value=10\n"
+		L"if 1\nlocal $delta=4\npost $value=$value+$delta\npost $nested=$value\n$delta=7\nendif\n"
+		L"post $outer=$value\nelse\npost $outer=99\nendif\n"
+		L"if 0\nlocal $value=88\npost $other=$value\nelse\nlocal $value=9\npost $other=$value\nendif\n"
+		L"if 1\nlocal $offset=2\npost $early=$value+$offset\nlocal $value=7\npost $late=$value+$offset\nendif\n"
+		L"if 1\npost $value=$value+1\nendif\npost $fallback=$value\n"
+		L"[CommandListSection]\nlocal $offset=4\npost $early=$value+$offset\n"
+		L"local $value=3\n$value=12\npost $late=$value+$offset\n"
+		L"[CommandListTail]\nif 1\nlocal $value=4\npost $seen=$value\npost $value=$value+1\nendif\n"),
+		"parse flat deferred branch assignments");
+	Bunny::DX12ConstantsVmUtils::Initialize(ini);
+	Bunny::CommandListMap lists;
+	Bunny::MigotoCommandListParser::ParseSections(ini, &lists);
+	Vm::State vm;
+	const auto run = [&](const wchar_t *name) {
+		for (const auto &action : lists.at(name).actions)
+			Require(ApplyDx12CommandVmAction(vm, action, true), "execute parsed flat action");
+	};
+	{
+		DX12CommandListExecutor::CommandVmRunScope scope(&vm, true);
+		run(L"CommandListFlat");
+		Require(vm.Evaluate(L"$value") == 100 && vm.Evaluate(L"$nested") == 0,
+			"closed pre branches hide their locals before deferred assignments execute");
+	}
+	Require(vm.Evaluate(L"$nested") == 18 && vm.Evaluate(L"$outer") == 18 && vm.Evaluate(L"$other") == 9,
+		"post reads final pre values and shares writes only with its active enclosing branches");
+	Require(vm.Evaluate(L"$early") == 102 && vm.Evaluate(L"$late") == 9,
+		"a later declaration only shadows the global for subsequent posts");
+	Require(vm.Evaluate(L"$value") == 101 && vm.Evaluate(L"$fallback") == 101 && vm.localScopes.empty(),
+		"outside a retained branch lookup falls back to the global");
+	run(L"CommandListTail");
+	auto copy = vm;
+	vm.FlushPostAssignments(1);
+	Require(vm.Evaluate(L"$seen") == 0 && vm.Evaluate(L"$value") == 101,
+		"a partial flush updates the retained local without writing the shadowed global");
+	copy.FlushPostAssignments();
+	Require(vm.Evaluate(L"$seen") == 4 && copy.localScopes.empty() && copy.postAssignments.empty(),
+		"copying a VM gives its queued posts independent branch values");
+	vm.FlushPostAssignments();
+	Require(vm.Evaluate(L"$seen") == 5 && vm.localScopes.empty() && vm.postAssignments.empty(),
+		"the remaining post sees the update and releases the retained scope");
+	{
+		DX12CommandListExecutor::CommandVmRunScope interrupted(&vm, true);
+		for (const auto &action : lists.at(L"CommandListTail").actions) {
+			Require(ApplyDx12CommandVmAction(vm, action, true), "queue branch posts before early return");
+			if (vm.postAssignments.size() == 2)
+				break;
+		}
+	}
+	Require(vm.Evaluate(L"$seen") == 4 && vm.Evaluate(L"$value") == 101 &&
+		vm.branches.empty() && vm.localScopes.empty() && vm.postAssignments.empty(),
+		"leaving before endif flushes the current posts and unwinds both local scopes");
+	{
+		DX12CommandListExecutor::CommandVmRunScope parent(&vm, true);
+		vm.ApplyControlFlow(L"if 1");
+		vm.DeclareLocal(L"local $value", L"2");
+		vm.QueuePostAssign(L"$seen", L"$value");
+		{
+			DX12CommandListExecutor::CommandVmRunScope child(&vm, true);
+			vm.DeclareLocal(L"local $value", L"7");
+			vm.QueuePostAssign(L"$other", L"$value");
+			vm.DeclareLocal(L"local $offset", L"1");
+			vm.QueuePostAssign(L"$other", L"$other+$offset");
+		}
+		Require(vm.Evaluate(L"$value") == 2 && vm.Evaluate(L"$other") == 8 && vm.postAssignments.size() == 1,
+			"a child command flushes its own posts and releases its section inside the caller's open arm");
+		vm.ApplyControlFlow(L"endif");
+	}
+	Require(vm.Evaluate(L"$seen") == 2 && vm.Evaluate(L"$value") == 101 && vm.localScopes.empty(),
+		"the outer command still owns its open branch and earlier queued post");
+	{
+		DX12CommandListExecutor::CommandVmRunScope section(&vm, true);
+		run(L"CommandListSection");
+		vm.Assign(L"$seen", L"0");
+		{
+			DX12CommandListExecutor::CommandVmRunScope child(&vm, true);
+			run(L"CommandListTail");
+		}
+		Require(vm.Evaluate(L"$seen") == 4 && vm.Evaluate(L"$value") == 12 && vm.postAssignments.size() == 2,
+			"child flush leaves the parent section and its queued writes intact");
+		vm.ApplyControlFlow(L"else");
+		const auto end = DX12RecordingCondition::Compile(L"endif");
+		Require(end.has_value(), "compile unmatched endif");
+		end->Apply(vm, {});
+		Require(vm.Active() && vm.Evaluate(L"$value") == 12,
+			"unmatched branch delimiters cannot close the enclosing section");
+	}
+	Require(vm.Evaluate(L"$early") == 105 && vm.Evaluate(L"$late") == 16 && vm.Evaluate(L"$value") == 101 &&
+		vm.branches.empty() && vm.localScopes.empty() && vm.postAssignments.empty(),
+		"section declarations only shadow globals in posts following the declaration");
+	Vm::ClearGlobals();
+}
+
 void TestLockedVariables()
 {
 	using Vm = MigotoCommandVmUtils;
@@ -234,7 +392,7 @@ void TestLockedVariables()
 		output.close();
 		Require(output.good(), "write variable fixture");
 	};
-	write(L"main.ini", "[Include]\ninclude=a.ini\ninclude=b.ini\ninclude=c.ini\nuser_config=saved.ini\n"
+	write(L"main.ini", "[Include]\ninclude=a.ini\ninclude=b.ini\ninclude=c.ini\ninclude=d.ini\nuser_config=saved.ini\n"
 		"[Constants]\nglobal persist $root=3\n");
 	write(L"a.ini", "namespace=Mod A\n[Constants]\n$variant=random(99)\n"
 		"persist locked global $variant=1.5\nglobal $variant=9\npost $variant=random(99)\n"
@@ -243,12 +401,16 @@ void TestLockedVariables()
 		"if $root == 3\n$probe=$future+$bad\nendif\n"
 		"[CommandListShadow]\nlocal $variant=4\n$variant=$variant+1\n$probe=$variant\n"
 		"post $variant=6\npost $probe=$variant\npost $\\mod a\\variant=random(99)\n"
+		"[CommandListQualified]\nlocal $base=6\n$\\mods\\my mod\\choice=$base\npost $\\mods\\my mod\\choice=$base+1\n"
+		"post $\\mods\\my mod\\choice=1+\npost $\\mods\\my mod\\fixed=random(99)\n"
+		"$\\mods\\my mod\\missing=random(99)\n$\\mods\\my mod\\bad-name=random(99)\n"
 		"[KeyMode]\nkey=F2\ntype=cycle\ncondition=$probe==6\n"
 		"$variant=random(9),2,3\n$probe=6,7\n");
 	write(L"b.ini", "namespace=Skin\\\xe7\x8c\xab-mod\n[Constants]\nglobal persist $variant=20\n"
 		"global persist $root=4\nglobal $step=2\n"
 		"[KeyChange]\nkey=F3\ntype=hold\ncondition=$variant==40\n$variant=$step+3\n");
 	write(L"c.ini", "namespace=C\n[Constants]\npersist $variant=30\n");
+	write(L"d.ini", "namespace=Mods\\My Mod\n[Constants]\nglobal persist $choice=1\nglobal locked $fixed=9\n");
 	write(L"saved.ini", "[Constants]\n$variant=40\n$only_locked=random(99)\n$root=50\n");
 	Bunny::CommandListMap lists;
 	std::vector<Keys::Binding> bindings;
@@ -256,8 +418,11 @@ void TestLockedVariables()
 		Bunny::MigotoIniLoadResult config;
 		Require(Bunny::MigotoIniLoader::LoadWithIncludes(root.c_str(), &config) &&
 			config.errors.empty() && config.warnings.empty(), "load included variable configs and user save");
-		Bunny::MigotoCommandListParser::ParseSections(config.document, &lists);
-		Bunny::DX12ConstantsVmUtils::Initialize(config.document, config.userConfigPath);
+		const auto bind = [&](Vm::GlobalVariables &globals) {
+			Bunny::MigotoCommandListParser::ParseSections(config.document, &lists, {}, nullptr, &globals);
+		};
+		Bunny::DX12ConstantsVmUtils::Initialize(config.document, config.userConfigPath, nullptr, {}, Vm::AllowShortcuts,
+			Vm::UnknownSettingsPolicy::Observe, {}, bind);
 		Keys::ParseSections(config.document, &bindings);
 	};
 	const auto before = GetExpressionRandomSampleCount();
@@ -288,6 +453,14 @@ void TestLockedVariables()
 		vm.Evaluate(L"$\\c\\variant") == 40 && Vm::PersistDirty(), "key conditions, cycle and hold use owner");
 	Keys::ProcessBindings(bindings, keyState, [](int) { return false; }, {}, ignoreCommand);
 	Require(vm.Evaluate(L"$variant", b) == 40, "hold release restores its own saved value");
+	vm.PushLocalScope();
+	for (const auto &action : lists.at(L"CommandList\\Mod A\\Qualified").actions)
+		Require(ApplyDx12CommandVmAction(vm, action, true), "execute a cross-namespace write");
+	Require(vm.Evaluate(L"$choice", L"Mods\\My Mod") == 6, "a whole scalar target retains spaces in a nested namespace");
+	vm.FlushPostAssignments();
+	vm.PopLocalScope();
+	Require(vm.Evaluate(L"$choice", L"Mods\\My Mod") == 7 && vm.Evaluate(L"$fixed", L"Mods\\My Mod") == 9,
+		"qualified post writes require an exact writable declaration and valid initializer");
 	vm.Assign(L"$variant", L"44", b);
 	Vm::SetGlobal(L"$\\mod a\\variant", 0);
 	Require(vm.Evaluate(L"$\\mod a\\variant") == 1.5 && GetExpressionRandomSampleCount() == before,
@@ -296,19 +469,96 @@ void TestLockedVariables()
 	std::wstring saved;
 	Require(Bunny::MigotoIniLoaderPath::ReadFileText(user.wstring(), &saved) &&
 		saved.find(L"$\\skin\\\u732b-mod\\variant = 44") != std::wstring::npos &&
+		saved.find(L"$\\mods\\my mod\\choice = 7") != std::wstring::npos &&
 		saved.find(L"$\\c\\variant = 40") != std::wstring::npos &&
 		saved.find(L"mod a") == std::wstring::npos, "UTF-8 save contains only mutable persistent targets");
 	write(L"a.ini", "namespace=Mod A\n[Constants]\nglobal persist $variant=12\n");
 	reload();
 	Require(!Vm::PersistDirty() && vm.Evaluate(L"$variant", L"Mod A") == 12 &&
+		vm.Evaluate(L"$choice", L"Mods\\My Mod") == 7 &&
 		vm.Evaluate(L"$variant", b) == 44 && vm.Evaluate(L"$root", b) == 4 &&
 		vm.Evaluate(L"$\\c\\variant") == 40, "new save round trips and reload replaces flags");
 	vm.Assign(L"$variant", L"13", L"Mod A");
 	Require(vm.Evaluate(L"$variant", L"Mod A") == 13 && Vm::PersistDirty(), "reloaded declaration is writable");
 	Vm::ClearGlobals();
-	for (const auto *file : {L"main.ini", L"a.ini", L"b.ini", L"c.ini", L"saved.ini"})
+	for (const auto *file : {L"main.ini", L"a.ini", L"b.ini", L"c.ini", L"d.ini", L"saved.ini"})
 		std::filesystem::remove(dir / file);
 	std::filesystem::remove(dir);
+}
+
+void TestSectionLocalPostOrder()
+{
+	using Vm = MigotoCommandVmUtils;
+	Bunny::IniDocument ini;
+	Require(ini.Parse(
+		L"[Constants]\nglobal $shared=20\nglobal $early=-1\nglobal $late=-1\nrun=CommandListOwner\n"
+		L"[CommandListOwner]\nlocal $offset=4\nif $shared==20\npost $early=$shared+$offset\nendif\n"
+		L"post $shared=31\nlocal $shared=5\n$shared=$shared+1\npost $shared=$shared+$offset\npost $late=$shared\n"
+		L"[CommandListPreOnly]\nlocal $shared=6\n"), "parse section-local post order");
+	Require(Bunny::DX12ConstantsVmUtils::Initialize(ini).status == Vm::SettingsPublishStatus::Applied,
+		"run section locals across both phases");
+	Vm::State vm;
+	Require(vm.Evaluate(L"$early") == 24 && vm.Evaluate(L"$shared") == 31 && vm.Evaluate(L"$late") == 10,
+		"earlier post tests and writes resolve the global until the declaration comes into scope");
+	const auto lists = Bunny::CompileCpuCommandLists(ini, {L"CommandListPreOnly"});
+	Require(lists.at(L"commandlistpreonly").post.empty(), "pre-only locals do not schedule post work");
+}
+
+void TestLocalDeclarationOrder()
+{
+	using Vm = MigotoCommandVmUtils;
+	Bunny::IniDocument ini;
+	Require(ini.Parse(
+		L"[Constants]\nglobal $shared=20\nglobal $self=-1\nglobal $parent=-1\nglobal $selfpost=-1\n"
+		L"global $after=-1\nglobal $failed=-1\nglobal $retry=-1\nrun=CommandListProbe\n"
+		L"[CommandListProbe]\nif 1\nlocal $shared=$shared+1\npre $self=$shared\npost $selfpost=$shared\n"
+		L"local $shared=54+random(17)\nif 1\nlocal $shared=33\n$parent=$shared\nendif\n$after=$shared\nendif\n"
+		L"if 1\nlocal $shared=1+\n$failed=$shared\nlocal $shared=7\n$retry=$shared\nendif\n"
+		L"[CommandListBind]\nlocal $counter=$counter+1\npre $self=$counter\n"), "parse local declaration scope");
+	Bunny::CommandListMap parsed;
+	const auto bind = [&](Vm::GlobalVariables &globals) {
+		Bunny::MigotoCommandListParser::ParseSections(ini, &parsed, {}, nullptr, &globals);
+	};
+	const auto before = GetExpressionRandomSampleCount();
+	Require(Bunny::DX12ConstantsVmUtils::Initialize(ini, {}, nullptr, {}, Vm::AllowShortcuts,
+		Vm::UnknownSettingsPolicy::Observe, {}, bind).status == Vm::SettingsPublishStatus::Applied,
+		"bind named locals and execute both phases from Constants");
+	Vm::State vm;
+	Require(vm.Evaluate(L"$self") == 1 && vm.Evaluate(L"$parent") == 1 && vm.Evaluate(L"$after") == 1 &&
+		vm.Evaluate(L"$selfpost") == 1 && GetExpressionRandomSampleCount() == before,
+		"self-reference binds before initialization and rejected redeclarations do not evaluate");
+	Require(vm.Evaluate(L"$failed") == 20 && vm.Evaluate(L"$retry") == 7 && vm.Evaluate(L"$shared") == 20,
+		"a failed initializer leaves the global visible and permits a later declaration");
+	Require(parsed.at(L"CommandListBind").actions.size() == 2, "strict parsing binds a self-reference without a global");
+}
+
+void TestPhasedBranchLocals()
+{
+	using Vm = MigotoCommandVmUtils;
+	Bunny::IniDocument ini;
+	Require(ini.Parse(
+		L"[Constants]\nglobal $shared=20\nglobal $before=0\nglobal $copy=0\nglobal $outside=0\n"
+		L"global $scale=50\nglobal $alternate=0\nglobal $switch=0\nglobal $aborted=0\nrun=CommandListScope\n"
+		L"[CommandListScope]\nif random(1) >= 0\nlocal $unused=0\nendif\n"
+		L"if 1\npost $before=$shared\nlocal $shared=5\npre $shared=$shared+1\n"
+		L"  if 1\nlocal $scale=4\npost $shared=$shared+$scale\nendif\n"
+		L"  post $copy=$shared+$scale\nendif\npost $outside=$shared\n"
+		L"if $switch\nlocal $shared=random(9)\npost $shared=$shared+1\npost $alternate=$shared\n"
+		L"else\nlocal $shared=12\n$switch=1\npost $alternate=$shared\nendif\n"
+		L"if 1\nlocal $shared=13\nif 1\nlocal $scale=7\nrun=CommandListStop\n"
+		L"$shared=27\npost $aborted=$shared*$scale\nendif\nendif\n"
+		L"[CommandListStop]\npre handling=abort\n"),
+		"parse shared branch locals in a phased command list");
+	const auto before = GetExpressionRandomSampleCount();
+	Require(Bunny::DX12ConstantsVmUtils::Initialize(ini).status == Vm::SettingsPublishStatus::Applied,
+		"execute both phases of the named list during Constants");
+	Vm::State vm;
+	Require(vm.Evaluate(L"$before") == 20 && vm.Evaluate(L"$copy") == 60 && vm.Evaluate(L"$outside") == 20 &&
+		vm.Evaluate(L"$shared") == 20 && vm.Evaluate(L"$scale") == 50,
+		"post sees final pre values at each declaration, and nested scopes end independently");
+	Require(vm.Evaluate(L"$alternate") == 1 && GetExpressionRandomSampleCount() == before + 1,
+		"post switching arms neither inherits a sibling local nor reruns pre-only conditions and initializers");
+	Require(vm.Evaluate(L"$aborted") == 91, "post sees all open branch locals after a nested pre abort");
 }
 
 void TestConstantsAbort()
@@ -483,6 +733,231 @@ public:
 		return ERROR_SUCCESS;
 	}
 };
+
+void TestDispatchPhaseReload()
+{
+	using Vm = MigotoCommandVmUtils;
+	const auto dir = CreateAuditFixtureDirectory(L"phase-reload-", "create dispatch phase fixture");
+	const auto root = dir / L"main.ini";
+	const auto load = [&](bool indirect) {
+		std::ofstream file(root);
+		file << "[Constants]\nglobal $before=37\nglobal $seen=37\nglobal $pick=37\nx87=37\n"
+			"[ShaderOverrideEpoch]\nhash=1020304050607080\nrun=CommandListEpoch\n"
+			"[CommandListEpoch]\nif 1\n";
+		if (indirect)
+			file << "local $m=57\n$before=$m\npost $seen=$m\nendif\n";
+		else
+			file << "local $m=PoolEpoch[5]->originalformat\n$before=$m\npost $seen=$m\npost x87=$m\n"
+				"post $pick=PoolEpoch[7]->getmatchformat\nendif\n"
+				"[PoolEpoch]\npool_index_type=fifo\npool_size=2\npool_allocate_slot_on_missing=1\nmatch_format=R16_UINT\n";
+		file.close();
+		Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"load a scalar dispatch program without a device");
+	};
+	Vm::State vm;
+	DX12PsoShaderInfo shader{};
+	shader.hasCS = true;
+	shader.cs = 0x1020304050607080ULL;
+	auto state = std::make_unique<DX12SimulateContext>();
+	const auto run = [&](bool indirect, bool draw, bool reload) {
+		load(indirect);
+		bool skip = false;
+		auto commands = DX12ModCompileDispatchCommands(nullptr, shader, skip);
+		Require(commands && !skip, "compile dispatch phase actions");
+		unsigned calls = 0;
+		const auto issue = [&] {
+			++calls;
+			Require(vm.Evaluate(L"$before") == 57 && vm.Evaluate(L"$seen") == 37, "pre precedes native dispatch");
+			if (reload)
+				load(indirect);
+		};
+		if (draw) {
+			AcquireSRWLockExclusive(&gModLock);
+			const auto graphics = DX12CompileIndirectDrawPlanLocked({&gShaderOverrides.at(shader.cs)});
+			ReleaseSRWLockExclusive(&gModLock);
+			Require(bool(graphics), "compile indirect graphics phase actions");
+			DX12RunIndirectDrawCommands(*graphics, *state, DrawCall::DrawInstancedIndirect, 0, issue);
+		} else if (indirect) {
+			DX12RunIndirectDispatchCommands(*commands, nullptr, *state, 0, issue);
+		} else {
+			DX12RunDispatchCommands(*commands, nullptr, 0, 1, 1, 1, nullptr, [&](const DX12BoundDispatch *) { issue(); });
+		}
+		const auto expected = reload ? 37 : 57;
+		Require(calls == 1 && vm.Evaluate(L"$seen") == expected, "only the originating phase can export a local");
+		if (!indirect) {
+			Require(vm.Evaluate(L"x87") == expected && vm.Evaluate(L"$pick") == expected,
+				"prepared parameters and pool getters stop at a native reload");
+			if (reload)
+				Require(gFileTexturePools.at(L"poolepoch")->fifo->Select(9, false) == 0,
+					"retired post did not claim the first incoming FIFO slot");
+		}
+	};
+	const unsigned saved = DX12RecordingVariants::Mask();
+	const auto interpret = static_cast<unsigned>(DX12RecordingVariants::Option::InterpretComputeActions);
+	for (const auto mask : {saved & ~interpret, saved | interpret}) {
+		DX12RecordingVariants::Set(mask);
+		run(false, false, false);
+		run(false, false, true);
+	}
+	DX12RecordingVariants::Set(saved);
+	for (const bool draw : {false, true}) {
+		run(true, draw, false);
+		run(true, draw, true);
+	}
+	std::filesystem::remove(root);
+	std::filesystem::remove(dir);
+}
+
+void TestPoolGetterGeneration()
+{
+	using Vm = MigotoCommandVmUtils;
+	const auto dir = CreateAuditFixtureDirectory(L"pool-reload-", "create CPU pool reload fixture");
+	auto root = dir / L"main.ini";
+	const auto write = [&](const char *format) {
+		std::ofstream(root) << "[Constants]\nglobal $guard=37\nglobal $incoming=0\nglobal persist $touch=0\n"
+			"global $pick=37\n$incoming=PoolEpoch[0]->originalformat\n"
+			"[PoolEpoch]\npool_index_type=fifo\npool_size=2\npool_allocate_slot_on_missing=1\nmatch_format=" << format << "\n"
+			"[CommandListPostEpoch]\nif 1\nlocal $m=PoolEpoch[5]->originalformat\n"
+			"post $guard=$m\npost $pick=PoolEpoch[7]->getmatchformat\nendif\n";
+	};
+	write("R16_UINT");
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial),
+		"load the first pool generation without a device");
+	Vm::State vm;
+	vm.call.type = DrawCall::Draw;
+	vm.DeclareLocal(L"local $slot", L"37");
+	const std::wstring query = L"PoolEpoch[draw_has_override+2]->getmatchformat";
+	Require(vm.Evaluate(query) == static_cast<int>(DXGI_FORMAT_R16_UINT) && vm.Evaluate(L"$incoming") == static_cast<int>(DXGI_FORMAT_R16_UINT),
+		"the incoming Constants and the live VM both resolve the first pool");
+
+	const auto postGeneration = DX12ModGetReloadGenerationFast();
+	const auto epochActions = gCommandLists.at(L"CommandListPostEpoch").actions;
+	const auto queueBranch = [&] {
+		for (const auto &action : epochActions)
+			Require(ApplyDx12CommandVmAction(vm, action, true, nullptr, postGeneration),
+				"execute parsed branch before a deferred flush");
+		Require(vm.postAssignments.size() == 2 && vm.branches.empty(), "queue the local and the FIFO read");
+	};
+	queueBranch();
+	Vm::SetGlobal(L"$touch", 1);
+	vm.FlushPostAssignments();
+	Require(Vm::PersistDirty() && vm.Evaluate(L"$guard") == static_cast<int>(DXGI_FORMAT_R16_UINT) &&
+		vm.Evaluate(L"$pick") == static_cast<int>(DXGI_FORMAT_R16_UINT), "same-generation persistent edits keep both posts live");
+	Vm::ClearPersistDirty();
+	queueBranch();
+
+	// Keep the displaced pool alive as it would be while another reader waits
+	// on gModLock. Trigger real reloads at two deterministic operand boundaries.
+	auto displaced = gFileTexturePools.at(L"poolepoch");
+	std::weak_ptr<Bunny::FileTexturePool> weak = displaced;
+	write("R32_UINT");
+	vm.drawContext = &root;
+	vm.drawHasOverride = [](void *path) {
+		Require(DX12ModRuntimeLoad(static_cast<std::filesystem::path *>(path)->c_str(), nullptr, nullptr, nullptr,
+			DX12ModLoadReason::UserReload), "reload during a pool expression");
+		return false;
+	};
+	vm.Assign(L"$slot", query);
+	Require(vm.Evaluate(L"$incoming") == static_cast<int>(DXGI_FORMAT_R32_UINT) && vm.Evaluate(L"$slot") == 37,
+		"retirement before slot selection rejects a still-owned old FIFO");
+	displaced.reset();
+	Require(weak.expired(), "cached plans and queued posts do not keep displaced pools alive");
+	// Constants selected slot 0. An old read of UID 7 would steal slot 1.
+	vm.FlushPostAssignments(1);
+	vm.FlushPostAssignments();
+	// A command holding an older snapshot may reach its first post after Constants published new globals.
+	for (const auto &action : epochActions) {
+		if (action.kind == Bunny::CommandListActionKind::PostVariableAssignment)
+			Require(ApplyDx12CommandVmAction(vm, action, true, nullptr, postGeneration),
+				"consume a post from the old command snapshot");
+	}
+	Require(vm.postAssignments.empty(), "an old invocation cannot queue a read against the incoming registry");
+	Require(vm.postAssignments.empty() && vm.localScopes.size() == 1 &&
+		vm.Evaluate(L"$guard") == 37 && vm.Evaluate(L"$pick") == 37 &&
+		gFileTexturePools.at(L"poolepoch")->fifo->Select(9, false) == 1,
+		"retired branch posts neither publish a local nor claim a slot in the replacement FIFO");
+
+	// Eager operands run right-to-left. The old getter has already returned
+	// when the draw operand replaces the global variable store.
+	write("R16_UINT");
+	const std::wstring lateReload = L"draw_has_override + PoolEpoch[7]->originalformat";
+	vm.Assign(L"$guard", lateReload);
+	Require(vm.Evaluate(L"$incoming") == static_cast<int>(DXGI_FORMAT_R16_UINT) && vm.Evaluate(L"$guard") == 37,
+		"a previously read format cannot overwrite the incoming globals");
+	vm.drawHasOverride = [](void *) { Vm::SetGlobal(L"$touch", 1); return false; };
+	vm.Assign(L"$guard", lateReload);
+	Require(Vm::PersistDirty() && vm.Evaluate(L"$guard") == static_cast<int>(DXGI_FORMAT_R16_UINT),
+		"a same-generation persistent write does not invalidate the pool binding");
+	Vm::ClearPersistDirty();
+	vm.drawHasOverride = nullptr;
+	vm.drawContext = nullptr;
+
+	write("R32_UINT");
+	const auto gates = DX12StageGates::effective.fetch_and(~DX12StageGates::Bit(DX12StageGates::Gate::ModConstants));
+	const bool loaded = DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload);
+	DX12StageGates::effective.store(gates);
+	vm.Assign(L"$guard", query);
+	Require(loaded && vm.Evaluate(L"$incoming") == static_cast<int>(DXGI_FORMAT_R16_UINT) && vm.Evaluate(L"$guard") == static_cast<int>(DXGI_FORMAT_R32_UINT),
+		"disabling Constants retains variables and binds their writes to the newly published pool");
+	vm.QueuePostAssign(L"$pick", query, {}, DX12ModGetReloadGenerationFast());
+	vm.FlushPostAssignments();
+	Require(vm.Evaluate(L"$pick") == static_cast<int>(DXGI_FORMAT_R32_UINT),
+		"the retained globals accept posts from the new generation with Constants disabled");
+
+	Bunny::CommandListAction action;
+	action.kind = Bunny::CommandListActionKind::SetShaderConstant;
+	action.key = L"x";
+	action.value = query;
+	const auto plan = BuildDx12InterpretedTextureActionsPlan({action}, true);
+	float params[4] = {};
+	vm.localIniParams = params;
+	vm.localIniParamSlots = 1;
+	size_t index = 0;
+	Require(plan.ApplyComputeAction(vm, index, action) && params[0] == static_cast<int>(DXGI_FORMAT_R32_UINT),
+		"prepared compute parameters read the current pool");
+	std::ofstream(root) << "[Constants]\nglobal $guard=37\n";
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"publish a configuration without pools");
+	params[0] = 37;
+	vm.Assign(L"$guard", query);
+	Require(plan.ApplyComputeAction(vm, index, action) && params[0] == 37 && vm.Evaluate(L"$guard") == 37 &&
+		gFileTexturePools.empty(), "removing a pool invalidates both ordinary and prepared assignments");
+
+	const auto reloadEmpty = [&] {
+		Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"reload a configuration with no file pools");
+	};
+	vm.QueuePostAssign(L"$guard", L"42");
+	vm.FlushPostAssignments();
+	Require(vm.Evaluate(L"$guard") == 42, "posts still commit without a file pool");
+	vm.QueuePostAssign(L"$guard", L"43");
+	vm.QueuePostAssign(L"x", L"44");
+	reloadEmpty();
+	vm.FlushPostAssignments();
+	Require(vm.Evaluate(L"$guard") == 37 && params[0] == 37, "separate pool-free loads retire deferred writes");
+	{
+		DX12CommandListExecutor::CommandVmRunScope scope(&vm, true);
+		vm.DeclareLocal(L"local $from_old", L"45");
+		reloadEmpty();
+		vm.QueuePostAssign(L"$guard", L"$from_old");
+	}
+	Require(vm.postAssignments.empty() && vm.Evaluate(L"$guard") == 37,
+		"reload before the first post cannot export a pre local from the old invocation");
+
+	vm.drawContext = &root;
+	vm.drawHasOverride = [](void *path) {
+		Require(DX12ModRuntimeLoad(static_cast<std::filesystem::path *>(path)->c_str(), nullptr, nullptr, nullptr,
+			DX12ModLoadReason::UserReload), "reload while evaluating a post without any pool operand");
+		return false;
+	};
+	const auto generation = DX12ModGetReloadGenerationFast();
+	vm.QueuePostAssign(L"$guard", L"draw_has_override+46");
+	vm.FlushPostAssignments();
+	Require(DX12ModGetReloadGenerationFast() != generation && vm.Evaluate(L"$guard") == 37,
+		"a reload after preflight rejects the old post at global commit");
+	std::filesystem::remove(root);
+	std::filesystem::remove(dir);
+}
 
 // Run in a fresh process because [Input] input is evaluated only once.
 void TestEarlyConfig()
@@ -2895,6 +3370,11 @@ void TestKeyStaticSettings()
 	std::filesystem::remove(dir);
 }
 
+constexpr char lateChildFixture[] =
+	"global $gate=0\nglobal $outer=51\nglobal $seen=-1\nglobal $entered=0\n"
+	"[CommandListParent]\nif $gate\nrun=CommandListChild\nendif\n$gate=1\n"
+	"[CommandListChild]\nlocal $outer=7\n$entered=$entered+1\npost $outer=$outer+1\npost $seen=$outer\n";
+
 void TestKeyConditions()
 {
 	using Vm = MigotoCommandVmUtils;
@@ -2932,6 +3412,31 @@ void TestKeyConditions()
 		poll(key);
 		return vm.Evaluate(L"$ks_hits");
 	}, Require);
+
+	std::ofstream(root) << "[Constants]\n" << lateChildFixture << "[KeyHold]\nkey=F6\ntype=hold\nrun=CommandListParent\n";
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr), "load held key with conditional child");
+	poll(VK_F6);
+	poll(VK_F6);
+	Require(vm.Evaluate(L"$entered") == 0 && vm.Evaluate(L"$seen") == -1,
+		"a held key does not rerun pre or enter the child early");
+	poll(0);
+	Require(vm.Evaluate(L"$seen") == 1 && vm.Evaluate(L"$outer") == 51,
+		"first entry on key release starts at zero and masks the global");
+	poll(VK_F6);
+	poll(0);
+	Require(vm.Evaluate(L"$entered") == 1 && vm.Evaluate(L"$seen") == 8,
+		"a later press initializes the child before its release");
+	Vm::SetGlobal(L"$gate", 0);
+	poll(VK_F6);
+	poll(0);
+	Require(vm.Evaluate(L"$entered") == 1 && vm.Evaluate(L"$seen") == 9 && vm.Evaluate(L"$outer") == 51,
+		"a post-only release reuses the same named local across presses");
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"reload the named key child");
+	poll(VK_F6);
+	poll(0);
+	Require(vm.Evaluate(L"$seen") == 1 && vm.Evaluate(L"$outer") == 51,
+		"reload gives the post-only child a fresh local");
 	std::filesystem::remove(root);
 	std::filesystem::remove(dir);
 }
@@ -3689,7 +4194,8 @@ void TestDeferredGraphicsPresetSignals(ID3D12Device *device, ID3D12CommandQueue 
 		"$duplicate=0\nrun=CustomShaderOver\n$duplicate=1\nrun=CustomShaderOver\nrun=CustomShaderMissing\n"
 		"[CustomShaderUnder]\nvs=preset-vs.hlsl\nps=preset-red.hlsl\ncull=none\ndraw=3,0\n"
 		"[CustomShaderOver]\nmax_executions_per_frame=1\nvs=preset-vs.hlsl\nps=preset-blue.hlsl\ncull=none\n"
-		"local $visible=$draw\nif $visible\npreset=Pair\npost preset=PostBody\nif $veto || $duplicate\npost exclude_preset=Pair\nendif\ndraw=3,0\nendif\n"
+		"local $visible=$draw\nif $visible\npreset=Pair\nlocal $emit=0\n$emit=1\nif $emit\npost preset=PostBody\nendif\n"
+		"if $veto || $duplicate\npost exclude_preset=Pair\nendif\ndraw=3,0\nendif\n"
 		"[CustomShaderMissing]\nvs=preset-vs.hlsl\nps=missing-preset-ps.hlsl\npreset=Wrong\ndraw=3,0\n";
 	load("global $physical=0\nglobal $other=0\n[KeyHeld]\nkey=CTRL F24\ntype=hold\n$physical=1\n"
 		"[KeyAlsoHeld]\nkey=CTRL F24\ntype=hold\n$other=1\n");
@@ -3748,7 +4254,7 @@ void TestDeferredGraphicsPresetSignals(ID3D12Device *device, ID3D12CommandQueue 
 	std::printf("Mixed graphics preset pair=%g post=%g failed-pipeline=%g\n",
 		vm.Evaluate(L"$gate"), vm.Evaluate(L"$body"), vm.Evaluate(L"$wrong"));
 	Require(vm.Evaluate(L"$gate") == 7 && vm.Evaluate(L"$body") == 9 && vm.Evaluate(L"$wrong") == 0,
-		"one submitted element joins its caller and both phases before Preset sampling; an unavailable pipeline stays silent");
+		"the submitted element's post preset sees the final pre local and joins its caller before sampling");
 	present();
 	const auto pixels = ReadPresentPixels(device, queue, chain);
 	std::printf("Mixed red/blue overlap pixels %08x %08x\n", pixels[0], pixels[1]);
@@ -4089,6 +4595,23 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		Require(vm.Evaluate(L"$before") == before && vm.Evaluate(L"$after") == before + 1,
 			"pre and post observe opposite sides of native Present");
 	}
+
+	load(std::string(lateChildFixture) + "[Present]\nrun=CommandListParent\n");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$entered") == 0 && vm.Evaluate(L"$seen") == 1 && vm.Evaluate(L"$outer") == 51,
+		"Present post can enter a named child skipped before the first frame");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$entered") == 1 && vm.Evaluate(L"$seen") == 8 && vm.Evaluate(L"$outer") == 51,
+		"Present pre initializes the same local once its condition opens");
+
+	load(std::string(lateChildFixture) + "[PresetLate]\nrun=CommandListParent\n[Present]\nif !$gate\npreset=Late\nendif\n");
+	Check(chain->Present(0, 0));
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$gate") == 1 && vm.Evaluate(L"$entered") == 0 && vm.Evaluate(L"$seen") == -1,
+		"preset activation only runs the parent pre phase");
+	Check(chain->Present(0, 0));
+	Require(vm.Evaluate(L"$seen") == 1 && vm.Evaluate(L"$outer") == 51,
+		"preset release enters a fresh child local without writing the global");
 
 	TestNamedResourceFrameLimits(device, queue, chain, load);
 	load("global $present_gate=0\n[Rendering]\ndraw_has_override_slots=ps-t3\n"
@@ -4577,6 +5100,24 @@ void TestLatencyCommandRouting(ID3D12Device *device)
 		L"  draw=31,0\n"
 		L"endif\n"
 		L"draw=41,0\n"
+		L"[CommandListBranchLocals]\nlocal $scope_outer=8\n"
+		L"if $latency_case == 0\n"
+		L"  local $scope_value=5\n"
+		L"  if $scope_value == 5\n"
+		L"    local $scope_inner=9\n"
+		L"    draw=$scope_value+$scope_inner,0\n"
+		L"  else\n"
+		L"    draw=99,0\n"
+		L"  endif\n"
+		L"  draw=$scope_value+$scope_inner,0\n"
+		L"elif $latency_case == 1\n"
+		L"  local $scope_value=6\n"
+		L"  draw=$scope_value,0\n"
+		L"else\n"
+		L"  local $scope_value=7\n"
+		L"  draw=$scope_value,0\n"
+		L"endif\n"
+		L"draw=$scope_value+$scope_outer,0\n"
 		L"[CommandListOpenBranch]\nif 0\ndraw=99,0\n"
 		L"[CommandListDescriptorCheck]\nchecktextureoverride=ps-t0\n"
 		L"[CommandListPreparedReference]\n"
@@ -4627,6 +5168,25 @@ void TestLatencyCommandRouting(ID3D12Device *device)
 			sequential.draws[0].count == expected && routed.draws[0].count == expected &&
 			sequential.draws[1].count == 41 && routed.draws[1].count == 41,
 			"routing keeps nested if, elif, else and commands after endif equivalent");
+	}
+	const auto &scoped = lists.at(L"CommandListBranchLocals").actions;
+	const auto scopedPlan = BuildDx12InterpretedTextureActionsPlan(scoped);
+	Require(scopedPlan.inactiveBranchTargets.size() == scoped.size(), "compile jumps across nested local declarations");
+	MigotoCommandVmUtils::SetGlobal(L"$scope_value", 42);
+	MigotoCommandVmUtils::SetGlobal(L"$scope_inner", 30);
+	for (bool prepared : {false, true}) {
+		for (UINT test = 0; test < 3; ++test) {
+			MigotoCommandVmUtils::SetGlobal(L"$latency_case", test);
+			DX12ModIaReplacement result;
+			DX12CommandListExecutor executor(device, native.list.Get(), ia, {}, &result);
+			executor.SetExecutionMode(true, true);
+			executor.RunActions(scoped, 0, false, nullptr, prepared ? &scopedPlan : nullptr);
+			Require(result.draws.size() == (test ? 2u : 3u) && result.draws.back().count == 50,
+				"endif reveals the global and retains the list local in both draw paths");
+			Require(test ? result.draws[0].count == test + 5 :
+				result.draws[0].count == 14 && result.draws[1].count == 35,
+				"nested endif preserves the outer local and adjacent elif/else use independent locals");
+		}
 	}
 }
 
@@ -4780,9 +5340,81 @@ void TestStaticDrawAbort(ID3D12Device *device)
 	check("[ShaderRegexA]\nshader_model=vs_5_0\nrun=CommandListMissing\nhandling=abort\n"
 		"[ShaderRegexB]\nshader_model=vs_5_0\n$blocked=77\nhandling=skip\n", {9});
 	Require(MigotoCommandVmUtils::LookupVariable({}, L"$blocked") != 77, "an unreachable dynamic group has no side effects");
-	check("run=CommandListSideEffect\n[CommandListSideEffect]\n$untouched=57\n"
+	check("run=CommandListSideEffect\n[Constants]\nglobal $untouched=0\n[CommandListSideEffect]\n$untouched=57\n"
 		"[CommandListUnrelated]\nhandling=abort\n", {9});
 	Require(MigotoCommandVmUtils::LookupVariable({}, L"$untouched") == 57, "unrelated dynamic list remains executable");
+	// Root post writes select the phased draw executor. A restored branch local
+	// is distinguishable from the global of the same name and an empty slot.
+	std::ofstream(path) << "[Constants]\nglobal $m=101\nglobal $before=37\nglobal $seen=37\n"
+		"[ShaderOverrideEpoch]\nhash=" << std::hex << shader.vs << "\n"
+		"if 1\nlocal $m=57\n$before=$m\npost $seen=$m\nendif\n";
+	const auto loadPhase = [&] {
+		return DX12ModRuntimeLoad(path.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload);
+	};
+	const auto checkPhase = [&](bool reload, bool pausePublication) {
+		using Vm = MigotoCommandVmUtils;
+		Require(loadPhase(), "load dynamic draw phase fixture");
+		DX12ModRefreshRuntimeStateAfterReload();
+		wrapped->SetPipelineState(pipeline.Get());
+		const auto generation = DX12ModGetReloadGenerationFast();
+		auto *state = DX12CommandListRuntime::GetStatePtrFast(native.list.Get());
+		unsigned calls = 0;
+		bool sawPre = false, loaded = false, pending = false, timedOut = false;
+		std::barrier<> ready(2);
+		std::jthread loader, gate;
+		const auto atDraw = [&] {
+			++calls;
+			sawPre = Vm::LookupVariable({}, L"$before") == 57 && Vm::LookupVariable({}, L"$seen") == 37;
+			if (!reload || calls != 1)
+				return;
+			if (!pausePublication) {
+				loaded = loadPhase();
+				return;
+			}
+			// Loading acquires this mutex after PublishGlobals and before gModLock.
+			// The watchdog releases it even if the draw unexpectedly waits on it.
+			gate = std::jthread([&](std::stop_token stop) {
+				std::unique_lock hold(gDX12ComputeBindingMutex, std::try_to_lock);
+				ready.arrive_and_wait();
+				if (!hold) {
+					timedOut = true;
+					return;
+				}
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+				while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				timedOut = !stop.stop_requested();
+			});
+			ready.arrive_and_wait();
+			loader = std::jthread([&] { loaded = loadPhase(); });
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+			while (Vm::LookupVariable({}, L"$before") != 37 && std::chrono::steady_clock::now() < deadline)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			pending = Vm::LookupVariable({}, L"$before") == 37 && DX12ModGetReloadGenerationFast() == generation;
+		};
+		static thread_local const decltype(atDraw) *boundary;
+		boundary = &atDraw;
+		DX12WrapperRuntimeUtils::DrawInstanced(native.list.Get(), state, 3, 1, 0, 0,
+			[](ID3D12GraphicsCommandList *list, UINT count, UINT instances, UINT start, UINT first) {
+				list->DrawInstanced(count, instances, start, first);
+				(*boundary)();
+			}, DX12HotPathState::SourceState::Capture().BuildHookWorkFlags());
+		boundary = nullptr;
+		vertices += 3;
+		if (gate.joinable()) {
+			gate.request_stop();
+			gate.join();
+			loader.join();
+		}
+		Require(calls == 1 && sawPre && (!reload || (loaded && DX12ModGetReloadGenerationFast() != generation)),
+			"one native draw runs between the dynamic phases and completes the requested reload");
+		Require(!pausePublication || (pending && !timedOut), "post reached the split publication window");
+		Require(Vm::LookupVariable({}, L"$seen") == (reload ? 37 : 57),
+			"only a live dynamic draw may publish its captured branch local");
+	};
+	checkPhase(false, false);
+	checkPhase(true, false);
+	checkPhase(true, true);
 	Bunny::IniDocument gates;
 	Require(gates.Parse(L"[DX12Gates]\nmod_draw_post=0\n"), "disable post-draw work");
 	DX12StageGates::Configure(gates, false, true);
@@ -4893,6 +5525,8 @@ void TestDrawCallParameters(ID3D12Device *device)
 	auto load = [&](const char *links) {
 		std::ofstream ini(path);
 		ini << "[Constants]\nglobal $outside = draw_type + vertex_count + first_vertex\n"
+			"global $visits=0\nglobal $nonempty=0\nglobal $kind=0\nglobal $vertices=0\nglobal $indices=0\n"
+			"global $instances=0\nglobal $base=0\nglobal $start=0\nglobal $first=0\nglobal $after=0\nglobal $after_kind=0\n"
 			"[ShaderOverrideContext]\nhash=" << std::hex << shaderInfo.vs << '\n' << links
 			<< "[CommandListMixed]\nchecktextureoverride=vb0\nrun=CommandListCapture\n"
 			"[CommandListCapture]\n$visits = $visits + 1\n"
@@ -5306,7 +5940,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 	D3D12_RESOURCE_DESC tex{};
 	tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	constexpr UINT width = 151;
+	constexpr UINT width = 154;
 	constexpr UINT readbackPitch = (width * sizeof(UINT) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
 		/ D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 	tex.Width = width;
@@ -5494,7 +6128,8 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 			if (static_cast<int>(i) == skipped)
 				body << "handling=skip\n";
 		}
-		body << "\n[ShaderRegexPatchGeometry]\nshader_model=gs_5_0\nfilter_index=-9.5\nrun=CommandListGeometryModel\n"
+		body << "\n[Constants]\nglobal $matched_geometry_model=0\n"
+			"[ShaderRegexPatchGeometry]\nshader_model=gs_5_0\nfilter_index=-9.5\nrun=CommandListGeometryModel\n"
 			"[CommandListGeometryModel]\n$matched_geometry_model = $matched_geometry_model + 1\n";
 		load(body.str().c_str());
 	};
@@ -5947,6 +6582,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 
 	std::ostringstream stageRules;
 	stageRules << "[Constants]\nglobal $by_hash=0\nglobal $by_ps=0\nglobal $shared=0\n"
+		"global $ps_index=0\nglobal $vs_index=0\nglobal $cs_missing=0\n"
 		"[ShaderOverrideExact]\nhash=" << std::hex << shaders.ps << "\nrun=CommandListHash\n"
 		"[CommandListHash]\n$by_hash=$by_hash+1\n$ps_index=ps\n$vs_index=vs\n$cs_missing=cs === -0.0\n"
 		"[ShaderRegexPixel]\nshader_model=ps_5_0\nfilter_index=-3.5\nrun=CommandListPixel\n[ShaderRegexPixel.Pattern]\n" << vertexColor <<
@@ -5986,6 +6622,41 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	list->SetPipelineState(pipeline.Get());
 	commandDraw(list, 137, 1, 1);
 
+	// A masked PS resource action cannot disqualify the active hash or VS.
+	// Once both stages are explicit, the shared regex has no active link.
+	const D3D12_INDIRECT_ARGUMENT_DESC drawArgument{D3D12_INDIRECT_ARGUMENT_TYPE_DRAW};
+	const D3D12_COMMAND_SIGNATURE_DESC indirectDesc{sizeof(D3D12_DRAW_ARGUMENTS), 1, &drawArgument};
+	ComPtr<ID3D12CommandSignature> indirectSignature;
+	Check(wrapped->CreateCommandSignature(&indirectDesc, nullptr, IID_PPV_ARGS(&indirectSignature)));
+	const auto indirectBuffer = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(D3D12_DRAW_ARGUMENTS));
+	std::ostringstream indirectRules;
+	indirectRules << "[Constants]\nglobal $indirect_hash=0\nglobal $indirect_shared=0\n"
+		"[ShaderOverrideExact]\nhash=" << std::hex << shaders.ps << "\n$indirect_hash=draw_type\n"
+		"[ShaderRegexPixel]\nshader_model=ps_5_0\nps-t0=null\n"
+		"[ShaderRegexShared]\nshader_model=vs_5_0 ps_5_0\n$indirect_shared=$indirect_shared+1\n";
+	const auto checkIndirectStages = [&](unsigned hashKind, unsigned shared) {
+		MigotoCommandVmUtils::SetGlobal(L"$indirect_hash", 0);
+		MigotoCommandVmUtils::SetGlobal(L"$indirect_shared", 0);
+		list->ExecuteIndirect(indirectSignature.Get(), 0, indirectBuffer.Get(), 0, nullptr, 0);
+		MigotoCommandVmUtils::State vm;
+		Require(vm.Evaluate(L"$indirect_hash") == hashKind && vm.Evaluate(L"$indirect_shared") == shared,
+			"indirect scalar eligibility follows the currently bound stages");
+	};
+	writeFix(shaders.ps, "ps", greenShader);
+	loadRules(indirectRules.str());
+	list->SetPipelineState(pipeline.Get());
+	checkIndirectStages(5, 1);
+	writeFix(shaders.vs, "vs", halfAlpha);
+	loadRules(indirectRules.str());
+	list->SetPipelineState(pipeline.Get());
+	checkIndirectStages(5, 0);
+	std::filesystem::remove(psFile);
+	std::filesystem::remove(vsFile);
+	loadRules(indirectRules.str());
+	checkIndirectStages(5, 0); // Old binding still uses the explicit stages.
+	list->SetPipelineState(pipeline.Get());
+	checkIndirectStages(0, 0); // The newly visible PS action now rejects the full group.
+
 	const auto skipRule = patchRule(blueMov, "handling=skip\n");
 	loadRules(skipRule);
 	regexDraw(138, pipeline.Get());
@@ -6019,7 +6690,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		"[ShaderRegexMiss.Pattern]\nnever_matches_this_shader\n");
 	partner(147, "ps == 1", "[ShaderRegexPatchOnly]\nshader_model=ps_5_0\n[ShaderRegexPatchOnly.Pattern]\n" +
 		vertexColor + "\n[ShaderRegexPatchOnly.Pattern.Replace]\n" + blueMov + "\n");
-	partner(148, "ps == 1", "[ShaderRegexBad]\nshader_model=ps_5_0\nfilter_index=$undeclared\n"
+	partner(148, "ps == 1", "[Constants]\nglobal $marker=0\n[ShaderRegexBad]\nshader_model=ps_5_0\nfilter_index=$undeclared\n"
 		"filter_index=21\nrun=CommandListEmpty\n[CommandListEmpty]\n$marker=1\n");
 	std::ostringstream exactPixel;
 	exactPixel << "[ShaderOverridePixelFilter]\nhash=" << std::hex << shaders.ps << "\nfilter_index=17\n";
@@ -6028,6 +6699,22 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	regexDraw(149, pipeline.Get());
 	loadRules(conditional + "17\nhandling=skip\nendif\n");
 	regexDraw(150, pipeline.Get());
+	loadRules("[Constants]\nglobal $post_index=0\n[ShaderRegexReader]\nshader_model=vs_5_0\n"
+		"post $post_index=$post_index*10+ps\n[ShaderRegexIndex]\nshader_model=ps_5_0\nfilter_index=3\n"
+		"[ShaderRegexIndex.Pattern]\n" + vertexColor + "\n");
+	regexDraw(151, pipeline.Get());
+	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$post_index") == 3,
+		"a post-only graphics regex reads a matching partner's filter index");
+	regexDraw(152, greenPipeline.Get());
+	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$post_index") == 30,
+		"a different bound pixel shader misses the pattern and contributes zero");
+	std::ostringstream postHash;
+	postHash << "[Constants]\nglobal $post_index=0\n[ShaderOverrideReader]\nhash=" << std::hex << shaders.vs <<
+		"\nvb31->elementoffset(color,0)=8\npost $post_index=ps\n[ShaderRegexIndex]\nshader_model=ps_5_0\nfilter_index=7\n";
+	loadRules(postHash.str());
+	regexDraw(153, pipeline.Get());
+	Require(MigotoCommandVmUtils::State{}.Evaluate(L"$post_index") == 7,
+		"the reloaded hash override keeps its pre layout and reads the updated index in post");
 	std::filesystem::remove(path);
 	Check(list->Close());
 	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -6091,7 +6778,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 		blue, blue, red, 0, red, 0, red, red, blue, green, green, blue, blue, red,
 		red, red, blue, 0x80ff0000,
 		green, green, red, green, red, red, 0, red, red, 0, 0,
-		0, red, 0, 0, blue, 0, red, 0};
+		0, red, 0, 0, blue, 0, red, 0, red, green, blue};
 	for (size_t i = 0; i < actual.size(); ++i)
 		if (actual[i] != expected[i])
 			fprintf(stderr, "layout pixel %zu: got %08x, expected %08x\n", i, actual[i], expected[i]);
@@ -6954,25 +7641,68 @@ void TestNamedComputeBufferViews(ID3D12Device *device)
 		ini << "[ResourceTypedSource]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\narray=2\n"
 			"data=0000803F000000400000404000008040\n"
 			"[ResourceTypedOutput]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=2\n"
+			"bind_flags=vertex_buffer shader_resource unordered_access\n"
+			"[ResourceReadOnlyView]\ntype=RWBuffer\nformat=R32_UINT\narray=4\nbind_flags=bad shader_resource unknown\n"
+			"[ResourceUnknownView]\ntype=Buffer\nformat=R32_UINT\narray=4\nbind_flags=unknown\n"
+			"[ResourceMixedView]\ntype=Buffer\nformat=R32_UINT\narray=4\nbind_flags=constant_buffer unordered_access\n"
 			"[ResourceStructuredOutput]\ntype=RWStructuredBuffer\nstride=16\narray=2\n";
 	}
 	const bool loaded = DX12ModRuntimeLoad(path.c_str());
 	std::filesystem::remove(path);
 	Require(loaded, "load named compute buffer views");
 	List recording(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	std::vector<DX12AssignedDescriptor> assignments;
 	const auto resolve = [&](const wchar_t *name, Bunny::CommandListTargetKind kind, UINT slot) {
 		Bunny::CommandListTarget target;
 		target.stage = Bunny::CommandListShaderStage::Compute;
 		target.kind = kind;
 		target.slot = slot;
-		std::vector<DX12ResolvedGraphicsSrvBinding> bindings;
+		auto &assigned = assignments.emplace_back();
+		const auto &bindings = assigned.bindings;
 		Require(BuildResolvedDescriptorBindingsForResourceOverride(device, recording.list.Get(), target,
-			name, &bindings, nullptr) && bindings.size() == 1, "resolve a named compute buffer");
+			name, assigned) && bindings.size() == 1, "resolve a named compute buffer");
 		Require(bindings.front().binding.descriptor.cpuHandle != 0, "resolved compute view has a descriptor");
 		return bindings.front().binding.descriptor;
 	};
 	using Kind = Bunny::CommandListTargetKind;
 	const auto source = resolve(L"ResourceTypedSource", Kind::ShaderResource, 0);
+	const auto readOnly = resolve(L"ResourceReadOnlyView", Kind::ShaderResource, 1);
+	Bunny::CommandListTarget denied;
+	denied.stage = Bunny::CommandListShaderStage::Compute;
+	denied.kind = Kind::UnorderedAccessView;
+	denied.slot = 0;
+	DX12AssignedDescriptor rejected;
+	Require(readOnly.numElements == 4 && !BuildResolvedDescriptorBindingsForResourceOverride(device,
+		recording.list.Get(), denied, L"ResourceReadOnlyView", rejected) && rejected.bindings.empty(),
+		"a shader-resource-only declaration permits an SRV but blocks the UAV working allocation");
+	Require(resolve(L"ResourceUnknownView", Kind::UnorderedAccessView, 0).numElements == 4 &&
+		resolve(L"ResourceMixedView", Kind::UnorderedAccessView, 0).numElements == 4,
+		"unknown-only flags preserve automatic UAV selection and known combinations retain their UAV bit");
+	// Rebuild the same named SRV twice. The original typed view will also
+	// be used by the GPU below after both of these descriptor replacements.
+	auto loadedSource = EnsureLoadedResourceForPreSkin(device, L"ResourceTypedSource");
+	Require(loadedSource && EnsureResourceSrvLocked(device, loadedSource.Get(), loadedSource->stride, 64),
+		"prepare a widened graphics SRV");
+	DX12CommandListExecutor draw(device, recording.list.Get(), {}, {}, nullptr);
+	const Bunny::CommandListTarget pixel{Kind::ShaderResource, Bunny::CommandListShaderStage::Pixel, 3};
+	Require(draw.ApplySetDescriptorResourceAction(pixel, L"ResourceTypedSource"), "assign a named pixel buffer");
+	const DX12TextureOverrideTargetCacheKey key{static_cast<uint32_t>(pixel.kind), static_cast<uint32_t>(pixel.stage), 3};
+	const auto &stored = draw.mShaderResourceOverrideBindingsByTarget.at(key);
+	Require(EnsureResourceSrvLocked(device, loadedSource.Get(), 8, 96, DXGI_FORMAT_R32G32_FLOAT),
+		"resize and reinterpret the named buffer");
+	auto secondPixel = pixel;
+	secondPixel.slot = 4;
+	Require(draw.ApplySetDescriptorResourceAction(secondPixel, L"ResourceTypedSource") &&
+		draw.mVm.Evaluate(L"ps-t4->size") == 32 && draw.mVm.Evaluate(L"ps-t3->size") == 64,
+		"two slots keep separate views of a rebuilt named buffer");
+	Require(draw.ApplySetDescriptorResourceAction(secondPixel, L"null") &&
+		draw.mVm.Evaluate(L"ps-t4->size") == -2 && draw.mVm.Evaluate(L"ps-t3->size") == 64,
+		"clearing one slot preserves the earlier buffer assignment");
+	const auto &saved = stored.bindings.front().binding.descriptor;
+	Require(stored.srv.resource && stored.srv.heap && saved.resource == stored.srv.resource.Get() &&
+		saved.cpuHandle == stored.srv.heap->GetCPUDescriptorHandleForHeapStart().ptr &&
+		stored.srv.resource->GetDesc().Width == 64 && saved.viewSize == 32 &&
+		saved.numElements * saved.structureByteStride == 32, "the old graphics SRV owns its heap and unpadded view");
 	const auto typed = resolve(L"ResourceTypedOutput", Kind::UnorderedAccessView, 0);
 	const auto structured = resolve(L"ResourceStructuredOutput", Kind::UnorderedAccessView, 1);
 	Require(source.viewFormat == DXGI_FORMAT_R32G32B32A32_FLOAT && !source.structureByteStride &&
@@ -8333,11 +9063,48 @@ void TestCustomComputeCommands(ID3D12Device *device)
 			"[ResourceClearFloat]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=2\ncompute_scope=recording\n"
 			"[ResourceClearOut]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
 			"[ResourceClearInvalidStride]\ntype=RWStructuredBuffer\nstride=3\narray=4\ncompute_scope=recording\n"
+			"[ResourceClearBound]\ntype=Buffer\nformat=R32G32B32A32_UINT\narray=2\n"
+			"bind_flags=\nbind_flags=shader_resource  Unordered_Access\nbind_flags=shader_resource\n"
+			"[ResourceClearBoundWords]\ntype=StructuredBuffer\nstride=16\narray=2\nbind_flags=unknown unordered_access bad\n"
+			"[ResourceWriteAlias]\ntype=RWStructuredBuffer\nstride=16\nbind_flags=unordered_access\n"
+			"[ResourceMixedTarget]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\narray=1\nbind_flags=unordered_access\n"
+			"[ResourceMixedAlias]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\narray=1\nbind_flags=unordered_access\n"
+			"[ResourceMixedResult]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
+			"[ResourceMissingAlias]\ntype=Buffer\nformat=R32G32B32A32_FLOAT\narray=1\nbind_flags=unordered_access\n"
+			"[ResourceEmptyTyped]\ntype=Buffer\nformat=R32_UINT\nbyte_width=0\n"
+			"[ResourceShortTyped]\ntype=Buffer\nformat=R32_UINT\ndata=04000000\n"
+			"[CommandListMissingAlias]\nResourceMissingAlias=ref ResourceMixedTarget\n"
+			"ResourceMissingAlias=ref ResourceMissingAlias\nResourceMissingAlias=copy ResourceDoesNotExist\n"
+			"if ResourceMissingAlias->size == -2\nhandling=skip\nendif\n"
+			"ResourceMissingAlias=copy ResourceLockedScoped\nResourceMissingAlias=copy ResourceShortTyped\nResourceMissingAlias=copy ResourceEmptyTyped unless_null\n"
+			"ResourceMissingAlias=ref ResourceEmptyTyped unless_null\nclear=ResourceMissingAlias 4 3 2 1\n"
+			"ResourceMissingAlias=copy ResourceEmptyTyped\nclear=ResourceMissingAlias 23\n"
+			"[CustomShaderReadMixed]\ncs=" << second.filename().string() <<
+			"\ncs-t0=ResourceMixedAlias\ncs-u0=ResourceMixedResult\ndispatch=1,1,1\n"
+			"[CommandListMixedBinding]\nResourceMixedAlias=ref ResourceMixedTarget\ncs-u3=ResourceMixedAlias\n"
+			"ResourceMixedAlias=ref ResourceLockedWork\ncs-u4=ResourceMixedAlias\n"
+			"ResourceMixedAlias=copy recording ResourceComputeInput\nResourceMixedAlias=ref ResourceMixedAlias\n"
+			"ResourceMixedAlias=copy recording ResourceMixedAlias\nclear=ResourceMixedAlias 23\ncs-u5=ResourceMixedAlias\n"
+			"ResourceMixedAlias=copy ResourceDoesNotExist unless_null\nrun=CustomShaderReadMixed\n"
+			"if compute_dispatch_succeeded\nhandling=skip\nendif\n"
+			"[ResourceLockedWork]\ntype=RWStructuredBuffer\nstride=16\narray=1\nbind_flags=shader_resource\n"
+			"[ResourceLockedScoped]\ntype=RWStructuredBuffer\nstride=16\narray=1\ncompute_scope=recording\nbind_flags=shader_resource\n"
+			"[CustomShaderCheckWrite]\ncs=" << second.filename().string() <<
+			"\ncs-t0=ResourceComputeInput\ncs-u0=ResourceWriteAlias\ndispatch=1,1,1\n"
+			"[CommandListCheckWrite]\nResourceWriteAlias=ref ResourceClearBoundWords\nrun=CustomShaderCheckWrite\n"
+			"if compute_dispatch_succeeded\nResourceWriteAlias=ref ResourceLockedWork\nrun=CustomShaderCheckWrite\n"
+			"if !compute_dispatch_succeeded\nResourceWriteAlias=ref ResourceLockedScoped\nrun=CustomShaderCheckWrite\n"
+			"if !compute_dispatch_succeeded\nhandling=skip\nendif\nendif\nendif\n"
+			"[ResourceClearReadOnly]\ntype=Buffer\nformat=R32_UINT\narray=4\nbind_flags=shader_resource\nbind_flags=unordered_access\n"
+			"[ResourceClearUnknownFlag]\ntype=StructuredBuffer\nstride=16\narray=1\nbind_flags=unordered_access_bad\n"
 			"[CommandListRejectClear]\nclear=ResourceClearInvalidStride 9\nclear=ResourceComputeInput 9\n"
-			"[ResourceClearWords]\ntype=RWStructuredBuffer\nstride=16\narray=2\n"
+			"clear=ResourceClearReadOnly 9\nclear=ResourceClearUnknownFlag 9\n"
+			"clear=ResourceLockedWork 9\nclear=ResourceLockedScoped 9\n"
+			"[ResourceClearWords]\ntype=RWStructuredBuffer\nstride=16\narray=2\nbind_flags=unknown\n"
 			"[ResourceClearInt]\ntype=RWBuffer\nformat=R32G32B32A32_UINT\narray=2\n"
 			"[ResourceClearAlias]\n"
 			"[CommandListClearBuffers]\nResourceClearAlias=ref ResourceClearFloat\n"
+			"clear=ResourceClearBound int 5 6 7 8\nclear=ResourceClearBoundWords 0x7abcdef0\n"
 			"clear=ResourceClearAlias 2.5 -3 4\nrun=CustomShaderReadClear\n"
 			"clear=ResourceClearWords 0xf1234567 0xffffffff\nclear=ResourceClearInt int 7.75 13 0XFEDCBA98\n"
 			"if 0\nclear=ResourceClearInt\nendif\nclear=ResourceUnknown\nclear=ResourceComputeInput 3\n"
@@ -8559,7 +9326,8 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	DX12ModIaReplacement cleared;
 	Require(RunNamedCommandList(device, nativeList, L"CommandListClearBuffers", &cleared, &pending),
 		"run ordered clears and a shader consuming a recording-scoped clear");
-	const auto clearReadback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 160);
+	constexpr UINT clearBytes = 240;
+	const auto clearReadback = Buffer(device, D3D12_HEAP_TYPE_READBACK, clearBytes);
 	const auto captureClear = [&](const wchar_t *name, UINT sourceOffset, UINT destOffset) {
 		const auto buffer = EnsureLoadedResourceForPreSkin(device, name);
 		Require(buffer && buffer->uavResource, "named clear produced a writable buffer");
@@ -8577,6 +9345,32 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	Require(RunNamedCommandList(device, nativeList, L"CommandListClearZero", &cleared, &pending),
 		"an omitted clear value overwrites a nonzero resource");
 	captureClear(L"ResourceClearInt", 16, 48);
+	captureClear(L"ResourceClearBound", 16, 160);
+	captureClear(L"ResourceClearBoundWords", 16, 176);
+	DX12ModIaReplacement writeCheck;
+	Require(RunNamedCommandList(device, nativeList, L"CommandListCheckWrite", &writeCheck, &pending) && writeCheck.skip &&
+		gResourceAliases.Resolve(L"ResourceWriteAlias") == L"ResourceLockedScoped",
+		"an alias writes the clearable buffer but cannot grant UAV access to resident or recording-only targets");
+	captureClear(L"ResourceClearBoundWords", 0, 192);
+	const auto firstWords = EnsureLoadedResourceForPreSkin(device, L"ResourceClearBoundWords");
+	Require(firstWords && firstWords->allowBufferUav && firstWords->uavResource,
+		"retain the original writable record across configuration reloads");
+	DX12ModIaReplacement mixedBinding;
+	Require(RunNamedCommandList(device, nativeList, L"CommandListMixedBinding", &mixedBinding, &pending) && mixedBinding.skip,
+		"read a recording copy after alias reassignment, rejected writes and an unavailable optional replacement");
+	const auto mixedTarget = EnsureLoadedResourceForPreSkin(device, L"ResourceMixedTarget");
+	const auto mixedAlias = EnsureLoadedResourceForPreSkin(device, L"ResourceMixedAlias");
+	const auto mixedLocked = EnsureLoadedResourceForPreSkin(device, L"ResourceLockedWork");
+	Require(mixedTarget && mixedTarget->uavResource && mixedLocked && !mixedLocked->uavResource &&
+		mixedAlias && !mixedAlias->uavResource && input && !input->uavResource &&
+		DX12CustomComputeBufferSnapshotSize(nativeList, L"ResourceMixedAlias", nullptr) == 16,
+		"only the writable terminal gets a working UAV; copies never promote the alias or the input upload");
+	captureClear(L"ResourceMixedResult", 0, 208);
+	DX12ModIaReplacement missingAlias;
+	Require(RunNamedCommandList(device, nativeList, L"CommandListMissingAlias", &missingAlias, &pending) && missingAlias.skip &&
+		gResourceAliases.Resolve(L"ResourceMissingAlias") == L"null",
+		"unavailable and optional sources preserve the alias until a confirmed empty source clears it");
+	captureClear(L"ResourceMixedTarget", 0, 224);
 	UINT regionOutputOffset = 64;
 	for (const auto *name : {L"CommandListRegionCpu", L"CommandListRegionGpu", L"CommandListRegionTail"}) {
 		DX12ModIaReplacement regionResult;
@@ -8823,12 +9617,23 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	TestCapturedComputeTexture(device, wrapped.Get(), path, fileShader, nativeRoot.Get(), nativePipeline.Get(), gameOutput.Get());
 	std::filesystem::remove(fileShader);
 	{
-		std::ofstream empty(path);
-		empty << "[Constants]\n";
+		std::ofstream reload(path);
+		reload << "[Constants]\n[ResourceClearBound]\ntype=Buffer\nformat=R32G32B32A32_UINT\narray=2\n"
+			"[ResourceClearBoundWords]\ntype=StructuredBuffer\nstride=16\narray=2\nbind_flags=shader_resource\n"
+			"[CommandListClearRemoved]\nclear=ResourceClearBound 9\nclear=ResourceClearBoundWords 9\n";
 	}
-	Require(DX12ModRuntimeLoad(path.c_str()), "reload between recording the constant array and GPU submission");
+	Require(DX12ModRuntimeLoad(path.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"reload between recording the constant array and GPU submission");
 	std::filesystem::remove(path);
 	DX12ModRefreshRuntimeStateAfterReload();
+	Require(CommandListRuntimeEffect(L"CommandListClearRemoved", true) &&
+		!RunNamedCommandList(device, nativeList, L"CommandListClearRemoved", &rejectedClear, &pending),
+		"removing bind_flags on reload revokes clear on the new named buffer");
+	const auto reloadedWords = EnsureLoadedResourceForPreSkin(device, L"ResourceClearBoundWords");
+	Require(reloadedWords && reloadedWords.Get() != firstWords.Get() && !reloadedWords->allowBufferUav &&
+		!EnsureResourceUavLocked(device, nativeList, reloadedWords.Get(), 16, 0, true) && !reloadedWords->uavResource &&
+		firstWords->allowBufferUav && firstWords->uavResource && firstWords->resource != reloadedWords->resource,
+		"the old reader keeps its writable allocation while the reloaded name remains read-only");
 	Check(recording.list->Close());
 	const auto queue = Queue(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	recording.Submit(queue.Get());
@@ -8840,7 +9645,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	memcpy(actual.data(), mapped, sizeof(actual));
 	const D3D12_RANGE noWrite{};
 	readback->Unmap(0, &noWrite);
-	const D3D12_RANGE clearRange{0, 160};
+	const D3D12_RANGE clearRange{0, clearBytes};
 	Check(clearReadback->Map(0, &clearRange, &mapped));
 	const std::array clearFloats{7.5f, -9.f, 12.f, 12.f};
 	const std::array<unsigned, 12> clearWords{0xf1234567, 0xf1234567, 0xf1234567, 0xf1234567,
@@ -8851,7 +9656,15 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	const bool regionsMatch = !memcmp(static_cast<const char *>(mapped) + 64, regionValues.data(), sizeof(regionValues));
 	const std::array nativeRegions{33.f, 39.f, 0.f, 3.f, 33.f, 39.f, 0.f, 3.f, 15.f, 18.f, 0.f, 3.f};
 	const bool nativeRegionsMatch = !memcmp(static_cast<const char *>(mapped) + 112, nativeRegions.data(), sizeof(nativeRegions));
+	const std::array<UINT, 8> explicitClears{5, 6, 7, 8, 0x7abcdef0, 0x7abcdef0, 0x7abcdef0, 0x7abcdef0};
+	const std::array<float, 4> writeResult{3, 6, 9, 12};
+	const std::array<float, 4> preservedAlias{4, 3, 2, 1};
+	const bool explicitMatch = !memcmp(static_cast<const char *>(mapped) + 160, explicitClears.data(), sizeof(explicitClears)) &&
+		!memcmp(static_cast<const char *>(mapped) + 192, writeResult.data(), sizeof(writeResult)) &&
+		!memcmp(static_cast<const char *>(mapped) + 208, writeResult.data(), sizeof(writeResult)) &&
+		!memcmp(static_cast<const char *>(mapped) + 224, preservedAlias.data(), sizeof(preservedAlias));
 	clearReadback->Unmap(0, &noWrite);
+	Require(explicitMatch, "typed and structured explicit UAV clears survive a reload before GPU submission");
 	Require(nativeRegionsMatch, "default and upload VB regions use allocation offsets; an empty high slot preserves the target");
 	Require(regionsMatch, "upload and UAV regions, source mutation, invalid replacement and clipped tail");
 	Require(clearsMatch, "GPU readback matched float, structured, exact integer and default-zero clear values after reload");
@@ -9991,10 +10804,28 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	const auto included = fixes / L"threads.h";
 	std::ofstream(included) << "#define THREADS 7\n";
 	std::ofstream(dxilText) << "#include \"threads.h\"\n[numthreads(THREADS,1,1)] void main() {}";
-	std::ofstream(config) << "[Rendering]\ncache_shaders=1\n";
+	std::ostringstream indirectRules;
+	indirectRules << "[Rendering]\ncache_shaders=1\n[Constants]\nglobal $ihash=0\nglobal $iregex=0\n"
+		"[ShaderOverrideIndirect]\nhash=" << std::hex << DX12ModHashShaderBytecode(dxilCode.data, dxilCode.size) <<
+		"\nif draw_type == 9\n$ihash=$ihash+1\nendif\n"
+		"[ShaderRegexIndirect]\nshader_model=cs_6_0\nif draw_type == 9\n$iregex=$iregex+1\nendif\n";
+	std::ofstream(config) << indirectRules.str() << "[ShaderRegexMasked]\nshader_model=cs_6_0\nps-t0=null\n";
+	const auto indirectSignature = DX12IndirectCommand::CreateSignature(wrapped.Get(),
+		D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(D3D12_DISPATCH_ARGUMENTS));
+	Require(bool(indirectSignature), "create indirect signature for explicit DXIL replacement");
+	const auto noWork = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(D3D12_DISPATCH_ARGUMENTS));
+	const auto checkIndirect = [&](bool masked) {
+		MigotoCommandVmUtils::State vm;
+		const auto hashHits = vm.Evaluate(L"$ihash"), regexHits = vm.Evaluate(L"$iregex");
+		list->ExecuteIndirect(indirectSignature.Get(), 0, noWork.Get(), 0, nullptr, 0);
+		Require(vm.Evaluate(L"$ihash") == hashHits + 1 && vm.Evaluate(L"$iregex") == regexHits + !masked,
+			"explicit DXIL shader fixes mask only regex commands on ExecuteIndirect");
+	};
 	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, config.c_str());
 	list->SetPipelineState(dxilGame.Get());
 	dispatch(9);
+	checkIndirect(true);
+	std::ofstream(config) << indirectRules.str();
 	std::vector<unsigned char> dxilBytes;
 	std::string targetModel;
 	Require(ReadFileBytes(dxilBinary.c_str(), &dxilBytes) &&
@@ -10019,6 +10850,8 @@ void TestCachedComputePipeline(ID3D12Device *device)
 	Check(wrapped->CreateComputePipelineState(&dxilDesc, IID_PPV_ARGS(&cleanDxil)));
 	list->SetPipelineState(cleanDxil.Get());
 	dispatch(12); // Never feed a DXIL game container to the DXBC assembler.
+	checkIndirect(false);
+	std::ofstream(config) << "[Rendering]\ncache_shaders=1\n";
 	Require(!std::filesystem::exists(fixes / (std::wstring(dxilName, 19) + L".bin")), "rejected DXIL assembly leaves no cache");
 	std::filesystem::remove(csAsm);
 	std::filesystem::remove(dump);
@@ -10415,8 +11248,10 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	// shader chain before its skip. Post starts a fresh chain after native.
 	{
 		std::ofstream ini(iniPath);
-		ini << "[ShaderOverrideOrdinary]\nhash=" << std::hex << shaderInfo.cs
+		ini << "[Constants]\nglobal $scope_value=42\n[ShaderOverrideOrdinary]\nhash=" << std::hex << shaderInfo.cs
 			<< "\nlocal $xy=thread_group_count_x+thread_group_count_y\n"
+			"if thread_group_count_y == 4\nlocal $scope_value=5\nx85=$scope_value\n"
+			"else\nlocal $scope_value=6\nx85=$scope_value\nendif\ny85=$scope_value\n"
 			"run=CommandListStop\nhandling=skip\npost $after=$xy+thread_group_count_z+$boundary\n"
 			"[CommandListStop]\nif thread_group_count_y == 7\npre handling=abort\nendif\n"
 			"[ShaderRegexTail]\nshader_model=cs_5_0\n$tail=$tail+1\npost $posttail=$posttail+1\n";
@@ -10436,6 +11271,19 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	DX12WrapperRuntimeUtils::Dispatch(native, 3, 4, 2, dispatch);
 	Require(recordedDraws.size() == 1 && value(L"$after") == 9 && value(L"$tail") == 1 && value(L"$posttail") == 2,
 		"cached ordinary dispatch evaluates skip at its script position and runs post with current groups");
+	const unsigned savedVariants = DX12RecordingVariants::Mask();
+	const auto interpret = static_cast<unsigned>(DX12RecordingVariants::Option::InterpretComputeActions);
+	for (const auto mask : {savedVariants & ~interpret, savedVariants | interpret}) {
+		DX12RecordingVariants::Set(mask);
+		for (UINT y : {4u, 5u}) {
+			MigotoCommandVmUtils::SetGlobal(L"x85", -1);
+			MigotoCommandVmUtils::SetGlobal(L"y85", -1);
+			DX12WrapperRuntimeUtils::Dispatch(native, 3, y, 2, dispatch);
+			Require(value(L"x85") == y + 1 && value(L"y85") == 42 && recordedDraws.size() == 1,
+				"prepared and interpreted dispatch parameters read branch locals then the unshadowed global");
+		}
+	}
+	DX12RecordingVariants::Set(savedVariants);
 	// One thread increments the current UAV per non-empty dispatch. Read back
 	// after each invocation to check GPU ordering independently of the recorder.
 	constexpr char increment[] = "RWStructuredBuffer<uint> dst : register(u0);"
@@ -10752,6 +11600,154 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	Require(rewrittenUav, "pre-skin dispatch observes a UAV rewritten at the same table address");
 	Require(copiedUav, "pre-skin dispatch observes physical copies with an unchanged logical UAV identity");
 	Require(indirectGroups, "indirect dispatch honors the GPU count, argument offset and original groups despite a script override");
+
+	// Exercise the ordinary hash + regex path without a pre-skin rule.
+	Check(recording.allocator->Reset());
+	Check(recording.list->Reset(recording.allocator.Get(), nullptr));
+	const auto loadIndirect = [&](const char *extra) {
+		std::ofstream(iniPath) << "[Constants]\nglobal $ihits=0\nglobal $itail=0\nglobal $ipost=0\n"
+			"global $ioffset=0\nglobal $ikind=0\nglobal $igroups=-1\nglobal $ipre=0\nglobal $ilast=0\nglobal $unsafe=0\n"
+			"global $later=17\nglobal $early=-1\nglobal $late=-1\n"
+			"global $arm=91\nglobal $iinside=0\nglobal $iafter=0\nglobal $itime=0\nglobal $iphases=0\n"
+			"global $postonly=77\nglobal $iobserved=-1\nglobal $flip=0\n"
+			"global $childvalue=99\nglobal $childpost=77\nglobal $childseen=-1\n"
+			"global $boundary=0\nglobal $saw_pre=-1\nglobal $saw_post=-1\n"
+			"[ShaderOverrideInspect]\nhash=" << std::hex << shaderInfo.cs <<
+			"\nmodel=cs_5_0\nif draw_type == 9\nrun=CommandListInspect\nendif\n"
+			"[CommandListInspect]\nlocal $saved=dispatch_number\n$ihits=$ihits+1\n$ioffset=indirect_offset\n"
+			"post $ipost=$saved\npost $ikind=draw_type\npost $igroups=thread_group_count_x+thread_group_count_y+thread_group_count_z\n"
+			<< extra << "\n[ShaderRegexInspect]\nshader_model=cs_5_0\nexclude_hash=" << (shaderInfo.cs ^ 1ull)
+			<< "\n$itail=$itail+1\n$ipre=$ihits\npost $ilast=$ipost\n"
+			"[ShaderRegexExcluded]\nshader_model=cs_5_0\nexclude_hash=" << shaderInfo.cs << "\nps-t0=null\n";
+		Require(DX12ModRuntimeLoad(iniPath.c_str()), "load ordinary indirect dispatch commands");
+		DX12ModRefreshRuntimeStateAfterReload();
+		std::filesystem::remove(iniPath);
+		bind();
+	};
+	loadIndirect("post $early=$later\nlocal $later=42\npost $late=$later\n"
+		"if draw_type == 9\nlocal $arm=indirect_offset\npre $arm=$arm+1\npre  $itime=$arm\n"
+		"if $arm >= 9\nlocal $inner=3\npre $arm=$arm+$inner\npost $iinside=$arm+$inner\nendif\n"
+		"endif\npost $iafter=$arm\nif $flip\nlocal $postonly=42\npost $iobserved=$postonly\n"
+		"run=CommandListLateChild\nendif\n$flip=1\n"
+		"$iphases=0\npre run=CommandListBoth\npost run=CommandListBoth\n"
+		"[CommandListLateChild]\nlocal $childvalue=7\npost local $childpost\npre $childpost=8\n"
+		"post $childseen=$childvalue*10+$childpost\npost $childvalue=42\npost $childpost=43\n"
+		"[CommandListBoth]\npre $iphases=$iphases*10+1\npost $iphases=$iphases*10+2\n");
+	const auto prior = DX12CommandListRuntime::GetCallNumbers(native);
+	Require(prior.has_value(), "ordinary indirect dispatch has a recording context");
+	recording.list->ExecuteIndirect(known.Get(), 0, arguments.Get(), 8, nullptr, 0);
+	Require(value(L"$ihits") == 1 && value(L"$itail") == 1 && value(L"$ipre") == 1 && value(L"$ipost") == prior->dispatch + 1 &&
+		value(L"$ilast") == prior->dispatch + 1 && value(L"$ikind") == 9 && value(L"$igroups") == 0 &&
+		value(L"$ioffset") == 8, "zero maximum still runs both phases with a shared child local before the regex tail");
+	Require(value(L"$itime") == 9 && value(L"$iinside") == 15 && value(L"$iafter") == 91 &&
+		value(L"$early") == 17 && value(L"$late") == 42 && value(L"$later") == 17 &&
+		value(L"$iobserved") == 0 && value(L"$postonly") == 77 && value(L"$iphases") == 1212,
+		"indirect compute restores nested branch locals, shadows a post-only arm and normalizes explicit phases");
+	const auto checkLateChild = [&](int expected) {
+		Require(value(L"$childseen") == expected && value(L"$childvalue") == 99 && value(L"$childpost") == 77,
+			"a named child first reached in post shadows globals even when its pre declarations were skipped");
+	};
+	checkLateChild(0);
+	recording.list->ExecuteIndirect(known.Get(), 2, arguments.Get(), 8, arguments.Get(), sizeof(UINT));
+	Require(value(L"$ihits") == 2 && value(L"$ipost") == prior->dispatch + 2,
+		"GPU count zero is still one recording invocation");
+	Require(value(L"$iobserved") == 42, "a pre arm entered on the next call initializes its post import");
+	checkLateChild(78);
+	MigotoCommandVmUtils::SetGlobal(L"$flip", 0);
+	recording.list->SetComputeRoot32BitConstant(2, 7, 0);
+	recording.list->ExecuteIndirect(known.Get(), 2, arguments.Get(), 8, arguments.Get(), 0);
+	captureOutput(39 * sizeof(UINT));
+	Require(value(L"$iobserved") == 0, "branch values never leak from an earlier indirect call");
+	checkLateChild(0);
+	recording.list->SetComputeRoot32BitConstant(2, 8, 0);
+	recording.list->ExecuteIndirect(opaque.Get(), 1, arguments.Get(), 8, nullptr, 0);
+	Require(value(L"$ihits") == 3 && value(L"$itail") == 3 && value(L"$ipost") == prior->dispatch + 3,
+		"an unknown signature cannot run the ordinary linked commands");
+	captureOutput(40 * sizeof(UINT));
+	loadIndirect("pre $saw_pre=$boundary\npost $saw_post=$boundary");
+	MigotoCommandVmUtils::SetGlobal(L"$boundary", 17);
+	MigotoCommandVmUtils::SetGlobal(L"$saw_post", -1);
+	const auto boundary = [](ID3D12GraphicsCommandList *list, ID3D12CommandSignature *signature, UINT maximum,
+		ID3D12Resource *args, UINT64 offset, ID3D12Resource *counts, UINT64 countOffset) {
+		MigotoCommandVmUtils::State vm;
+		Require(vm.Evaluate(L"$saw_pre") == 17 && vm.Evaluate(L"$saw_post") == -1,
+			"ordinary pre has run but post is still pending when the game call is forwarded");
+		list->ExecuteIndirect(signature, maximum, args, offset, counts, countOffset);
+		MigotoCommandVmUtils::SetGlobal(L"$boundary", 23);
+	};
+	auto *indirectState = DX12CommandListRuntime::GetStatePtrFast(native);
+	Require(indirectState != nullptr, "the indirect boundary uses the wrapper's registered state");
+	DX12WrapperRuntimeUtils::ExecuteIndirect(native, *indirectState, known.Get(), DrawCall::DispatchIndirect,
+		0, arguments.Get(), 8, nullptr, 0, boundary);
+	Require(value(L"$saw_post") == 23, "post observes the return from the native ExecuteIndirect");
+	// No graphics root or hash override is present. The synthetic import is
+	// qualified by the compiler, although a source local cannot be qualified.
+	const auto childIni = std::filesystem::current_path() / (stem + L"-indirect.ini");
+	std::ofstream(childIni) << "namespace=Indirect Scope.ini\n[CommandListRead]\nif draw_type == 9\n"
+		"local $temp=1\npre $temp=$temp+indirect_offset\npre $found=$temp\npost $restored=$temp\n"
+		"endif\npost $outside=$temp\n";
+	std::ofstream(iniPath) << "[Constants]\nglobal $temp=91\nglobal $found=0\nglobal $restored=0\nglobal $outside=0\n"
+		"[ShaderRegexOnly]\nshader_model=cs_5_0\nrun=CommandList\\Indirect Scope.ini\\Read\n"
+		"[Include]\ninclude=" << childIni.filename().string() << '\n';
+	const bool loadedScope = DX12ModRuntimeLoad(iniPath.c_str());
+	std::filesystem::remove(iniPath);
+	std::filesystem::remove(childIni);
+	Require(loadedScope, "load a namespaced compute-only indirect list");
+	DX12ModRefreshRuntimeStateAfterReload();
+	bind();
+	recording.list->ExecuteIndirect(known.Get(), 0, arguments.Get(), 8, nullptr, 0);
+	Require(value(L"$found") == 9 && value(L"$restored") == 9 && value(L"$outside") == 91,
+		"compute-only regexes resolve named pre writes and restore qualified branch locals without leaking them");
+	for (bool rejectHash : {true, false}) {
+		const char *unsupported = "ps-t0=null\n";
+		const char *scalar = "$sibling=$sibling+1\n";
+		std::ofstream(iniPath) << "[Constants]\nglobal $sibling=0\n[ShaderOverrideRoot]\nhash=" << std::hex
+			<< shaderInfo.cs << '\n' << (rejectHash ? unsupported : scalar)
+			<< "[ShaderRegexRoot]\nshader_model=cs_5_0\n" << (rejectHash ? scalar : unsupported);
+		Require(DX12ModRuntimeLoad(iniPath.c_str()), "load linked root with only filtered actions");
+		DX12ModRefreshRuntimeStateAfterReload();
+		std::filesystem::remove(iniPath);
+		bind();
+		recording.list->ExecuteIndirect(known.Get(), 0, arguments.Get(), 8, nullptr, 0);
+		Require(value(L"$sibling") == 0, "filtered empty roots still reject sibling commands on ExecuteIndirect");
+		recording.list->Dispatch(0, 1, 1);
+		Require(value(L"$sibling") == 1, "filtering ordinary direct dispatch actions remains unchanged");
+	}
+	UINT writeIndex = 41;
+	for (const char *unsafe : {"post handling=skip", "if 0\ncs-t0=null\nendif", "post draw=from_caller",
+		"pre $undeclared=3", "pre $saved=$unknown+4", "local $\\bad\\name=2", "pre $saved=",
+		"$undeclared=3", "post $undeclared=3", "local $saved=cs-t3",
+		"if 0\npre $saved=cs-t0->width\nendif", "post $saved=ps-t1->height",
+		"run=CustomShaderMissing", "run=CommandListMissing", "run=CommandListInspect", "checktextureoverride=cs-t0",
+		"post $unsafe=Random(1)", "post $unsafe=ResourceMissing->size", "dispatch=1,1,1", "handling=skip"}) {
+		loadIndirect(unsafe);
+		recording.list->SetComputeRoot32BitConstant(2, writeIndex, 0);
+		recording.list->ExecuteIndirect(known.Get(), 1, arguments.Get(), 8, nullptr, 0);
+		Require(value(L"$ihits") == 0 && value(L"$ipost") == 0 && value(L"$itail") == 0,
+			"a rejected child prevents partial execution of the entire linked program");
+		captureOutput(writeIndex++ * sizeof(UINT));
+	}
+	std::ofstream(iniPath) << "[ShaderOverrideOnlySkip]\nhash=" << std::hex << shaderInfo.cs << "\nhandling=skip\n";
+	Require(DX12ModRuntimeLoad(iniPath.c_str()), "load an unconditional root-only compute skip");
+	DX12ModRefreshRuntimeStateAfterReload();
+	std::filesystem::remove(iniPath);
+	bind();
+	recording.list->SetComputeRoot32BitConstant(2, writeIndex, 0);
+	recording.list->ExecuteIndirect(known.Get(), 1, arguments.Get(), 8, nullptr, 0);
+	recording.list->SetComputeRoot32BitConstant(2, 0, 0);
+	recording.list->Dispatch(1, 1, 1); // Must skip this direct call and leave the indirect output intact.
+	captureOutput(writeIndex++ * sizeof(UINT));
+	Check(recording.list->Close());
+	queue->ExecuteCommandLists(1, batch);
+	Drain(device, queue.Get());
+	D3D12_RANGE indirectReads{39 * sizeof(UINT), writeIndex * sizeof(UINT)};
+	Check(readback->Map(0, &indirectReads, &mapped));
+	const auto *results = static_cast<const UINT *>(mapped);
+	bool preserved = results[39] == 27 && results[40] == 28;
+	for (UINT i = 41; i < writeIndex; ++i)
+		preserved &= results[i] == 20 + i;
+	readback->Unmap(0, &noWrites);
+	Require(preserved, "ordinary, opaque and unsupported calls preserve the original groups, SRV, CBV and root constant");
 }
 
 void TestAutomaticDraws(ID3D12Device *device)
@@ -11773,6 +12769,8 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--early-config")) {
 			TestEarlyConfig();
+			TestPoolGetterGeneration();
+			TestDispatchPhaseReload();
 			return 0;
 		}
 		if (argc == 2 && !strcmp(argv[1], "--shader-regex-runtime")) {
@@ -12115,6 +13113,9 @@ int main(int argc, char **argv)
 		TestFileConditions();
 		TestShaderRegexExclusions();
 		TestLockedVariables();
+		TestSectionLocalPostOrder();
+		TestLocalDeclarationOrder();
+		TestPhasedBranchLocals();
 		TestConstantsAbort();
 		TestInactiveUserSettings();
 		TestUnknownSettingsCleanup();
@@ -12133,6 +13134,8 @@ int main(int argc, char **argv)
 		TestLogicalExpressions();
 		TestGraphicsConstants();
 		TestExpressionNumbers();
+		TestNamedScalarWrites();
+		TestFlatPostBranchLocals();
 		TestUnaryMath();
 		DpiProbe::Test();
 		TestFrameTiming();

@@ -2169,6 +2169,25 @@ void FillSyntheticTextureBinding(
 
 
 
+Microsoft::WRL::ComPtr<ID3D12Resource> DX12AcquireObservedBuffer(ID3D12Device *device,
+	ID3D12GraphicsCommandList *list, UINT64 address, DX12BufferResourceSummary &allocation)
+{
+	Microsoft::WRL::ComPtr<ID3D12Resource> live;
+	live.Attach(DX12AcquireUniqueBufferAllocation(address, allocation));
+	if (!live)
+		return {};
+	Microsoft::WRL::ComPtr<ID3D12Device> caller, owner;
+	if (!device) {
+		if (!list || FAILED(list->GetDevice(IID_PPV_ARGS(&caller))))
+			return {};
+		device = caller.Get();
+	}
+	if (FAILED(live->GetDevice(IID_PPV_ARGS(&owner))) ||
+		DX12Wrapper::Unwrap(owner.Get()) != DX12Wrapper::Unwrap(device))
+		return {};
+	return live;
+}
+
 float DX12TextureFilterQuery::Observed(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12ComputeResourceRef *assignment, const DX12CustomComputeSession *session, UINT64 generation) const
 {
@@ -2183,7 +2202,7 @@ float DX12TextureFilterQuery::Observed(ID3D12Device *device, ID3D12GraphicsComma
 	Microsoft::WRL::ComPtr<ID3D12Resource> retained;
 	if (current->rootDescriptor) {
 		DX12BufferResourceSummary allocation;
-		retained.Attach(DX12AcquireUniqueBufferAllocation(current->gpuVirtualAddress, allocation));
+		retained = DX12AcquireObservedBuffer(device, list, current->gpuVirtualAddress, allocation);
 		if (!retained)
 			return Unbound();
 	} else {
@@ -2466,14 +2485,9 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	ID3D12GraphicsCommandList *commandList,
 	const Bunny::CommandListTarget &target,
 	const std::wstring &resourceName,
-	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings,
-	std::shared_ptr<const DX12TextureView> *drawTexture, std::wstring *selectedName, bool resolvedName)
+	DX12AssignedDescriptor &assigned, std::wstring *selectedName, bool resolvedName)
 {
-	if (drawTexture)
-		*drawTexture = nullptr;
-	if (!resolvedBindings)
-		return false;
-	resolvedBindings->clear();
+	assigned = {};
 	if (!device || !commandList || resourceName.empty())
 		return false;
 
@@ -2487,9 +2501,8 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 		DX12_LOG_DEBUG("DX12DrawSrvReplacement", "stage=resolve_done,resource=%S,ok=%d",
 			resourceName.c_str(), view ? 1 : 0);
 		if (view) {
-			if (drawTexture)
-				*drawTexture = view;
-			resolvedBindings->push_back(ResolveTextureViewBinding(target, *view));
+			assigned.texture = view;
+			assigned.bindings.push_back(ResolveTextureViewBinding(target, *view));
 			return true;
 		}
 	}
@@ -2507,13 +2520,13 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	std::string kind(DescriptorKind::SRV);
 
 	if (target.kind == Bunny::CommandListTargetKind::ShaderResource) {
-		if (!EnsureResourceSrvLocked(device, resource.Get(), stride, 0, viewFormat))
+		auto &srv = assigned.srv;
+		if (!EnsureResourceSrvLocked(device, resource.Get(), stride, 0, viewFormat, &srv))
 			return false;
-		bindingResource = resource->srvResource ? resource->srvResource : resource->resource;
-		viewBytes = resource->srvByteWidth ? resource->srvByteWidth : resource->byteWidth;
-		stride = resource->srvStride;
-		cpuHandle = resource->srvCpu.ptr;
-		kind = std::string(DescriptorKind::SRV);
+		bindingResource = srv.resource.Get();
+		viewBytes = UINT64(srv.elements) * srv.stride;
+		stride = srv.stride;
+		cpuHandle = srv.cpu.ptr;
 	} else if (target.kind == Bunny::CommandListTargetKind::ConstantBuffer) {
 		kind = std::string(DescriptorKind::CBV);
 	} else if (target.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
@@ -2544,6 +2557,6 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	synthetic.resourceHash = HashDescriptorBindingResource(synthetic.binding);
 	synthetic.descriptorHash =
 		HashDescriptorBinding(commandList, device, synthetic.binding);
-	resolvedBindings->push_back(std::move(synthetic));
+	assigned.bindings.push_back(std::move(synthetic));
 	return true;
 }

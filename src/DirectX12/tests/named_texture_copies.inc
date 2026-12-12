@@ -2,6 +2,8 @@ void TestNamedTextureCopies(ID3D12Device *device)
 {
 	const auto ini = std::filesystem::current_path() / (L"texture-copies-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
 	std::ofstream(ini) << "[ResourceBound]\nmatch_format=R16_UINT\n[ResourceMsaa]\n[ResourceResolved]\n[ResourceSaved]\n[ResourceObserved]\n[ResourceEmpty]\n[ResourceScratch]\n"
+		"[ResourceBufferSource]\ntype=Buffer\nformat=R32_UINT\ndata=01000000\n"
+		"[ResourceBufferEmpty]\ntype=Buffer\nformat=R32_UINT\nbyte_width=0\n"
 		"[CommandListBind]\nResourceBound=ref ps-t0\n[CommandListResolve]\nResourceResolved=resolve_msaa ResourceBound\n"
 		"[CommandListResolveSlot]\nResourceResolved=resolve_msaa ps-t0\n"
 		"[CommandListResolveCopy]\nResourceMsaa=copy ResourceBound\nResourceResolved=resolve_msaa ResourceMsaa\n"
@@ -10,6 +12,15 @@ void TestNamedTextureCopies(ID3D12Device *device)
 		"ResourceScratch=ref ResourceEmpty unless_null\nResourceScratch=resolve_msaa ResourceEmpty unless_null\n"
 		"ResourceScratch=copy ResourceMissing unless_null\nResourceScratch=ref ResourceMissing unless_null\n"
 		"ResourceScratch=resolve_msaa ResourceMissing unless_null\n"
+		"[CommandListRetainAlias]\nResourceScratch=ref ResourceSaved\nResourceScratch=ref ResourceBufferSource\n"
+		"ResourceScratch=copy ResourceMissing\nResourceScratch=copy ResourceBufferEmpty unless_null\n"
+		"ResourceScratch=ref ResourceBufferEmpty unless_null\nResourceScratch=ref ResourceScratch\n"
+		"[CommandListEmptyBufferCopy]\nResourceScratch=copy ResourceBufferEmpty\n"
+		"[CommandListEmptyBufferRef]\nResourceScratch=ref ResourceBufferEmpty\n"
+		"[CommandListEmptyBufferDefault]\nResourceScratch=ResourceBufferEmpty\n"
+		"[CommandListCopyEmpty]\nResourceScratch=ref ResourceSaved\nResourceScratch=copy ResourceEmpty\n"
+		"[CommandListRefEmpty]\nResourceScratch=ref ResourceSaved\nResourceScratch=ref ResourceEmpty\n"
+		"[CommandListResolveEmpty]\nResourceScratch=ref ResourceSaved\nResourceScratch=resolve_msaa ResourceEmpty\n"
 		"[CommandListCopyNull]\nResourceScratch=ref ResourceSaved\nResourceScratch=copy null unless_null\n"
 		"[CommandListRefNull]\nResourceScratch=ref ResourceSaved\nResourceScratch=ref null unless_null\n"
 		"[CommandListResolveNull]\nResourceScratch=ref ResourceSaved\nResourceScratch=resolve_msaa null unless_null\n"
@@ -108,15 +119,30 @@ void TestNamedTextureCopies(ID3D12Device *device)
 		Require(resolved != previous && desc.Width == width && desc.DepthOrArraySize == 2 && desc.SampleDesc.Count == 1 &&
 			desc.Format == format, "resolve to an independent full-array single-sample texture");
 		run(commands, L"CommandListSave");
-		snapshots.emplace(current(L"ResourceSaved"));
+		auto *saved = current(L"ResourceSaved");
+		snapshots.emplace(saved);
 		run(commands, L"CommandListSingleSample");
 		Require(current(L"ResourceResolved") == resolved, "an unsupported single-sample resolve preserves the destination");
 		run(commands, L"CommandListOptional");
 		Require(current(L"ResourceScratch") == current(L"ResourceSaved"), "optional empty and missing sources retain the previous texture");
+		const auto cleared = [] {
+			return !gLoadedResources.at(L"ResourceScratch").primaryTextureView && gResourceAliases.Resolve(L"ResourceScratch") == L"null";
+		};
+		for (const auto *clear : {L"CommandListEmptyBufferCopy", L"CommandListEmptyBufferDefault", L"CommandListEmptyBufferRef"}) {
+			run(commands, L"CommandListRetainAlias");
+			Require(gResourceAliases.Resolve(L"ResourceScratch") == L"ResourceBufferSource",
+				"an undeclared copy, optional empty sources and self-reference preserve the buffer alias");
+			run(commands, clear);
+			Require(cleared() && current(L"ResourceSaved") == saved,
+				"a declared empty buffer clears its alias and any previous texture under the same name");
+		}
+		for (const auto *clear : {L"CommandListCopyEmpty", L"CommandListRefEmpty", L"CommandListResolveEmpty"}) {
+			run(commands, clear);
+			Require(cleared(), "a runtime empty texture clears without unless_null");
+		}
 		for (const auto *clear : {L"CommandListCopyNull", L"CommandListRefNull", L"CommandListResolveNull"}) {
 			run(commands, clear);
-			Require(!gLoadedResources.at(L"ResourceScratch").primaryTextureView && gResourceAliases.Resolve(L"ResourceScratch") == L"null",
-				"an explicit null clears even with unless_null");
+			Require(cleared(), "an explicit null clears even with unless_null");
 		}
 		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);

@@ -236,13 +236,13 @@ bool DX12FrameAnalysis::WriteBoundDescription(const std::wstring &path, const D3
 }
 
 bool DX12FrameAnalysis::WriteCommandDescription(const wchar_t *directory, UINT64 number, const std::wstring &label,
-	const D3D12_RESOURCE_DESC &desc, UINT stride, UINT64 captureId)
+	const D3D12_RESOURCE_DESC &desc, UINT stride, UINT64 captureId, UINT64 generation)
 {
 	const auto name = CommandDumpBase(directory, number, label) + L".dsc";
 	bool skipped = false;
 	return PublishNewDumpFile(name, L"wx", [&](FILE *file) {
 		return WriteResourceDescription(file, desc, stride);
-	}, skipped, captureId) && !skipped;
+	}, skipped, captureId, generation) && !skipped;
 }
 
 static bool WriteCommandJpeg(FILE *file, const DumpTask &task, void *mapped)

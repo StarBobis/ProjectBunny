@@ -140,7 +140,8 @@ void FoldStaticShaderDrawAborts(const Bunny::IniDocument &ini, const std::vector
 }
 
 std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(const Bunny::IniDocument &ini,
-	Bunny::ShaderOverrideMap &overrides, Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements)
+	Bunny::ShaderOverrideMap &overrides, Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
+	MigotoCommandVmUtils::GlobalVariables &declarations)
 {
 	if (overrides.empty() && regexes.empty())
 		return {};
@@ -151,13 +152,26 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 				 !_wcsicmp(entry.key.c_str(), L"post handling"));
 		});
 	});
-	// A shader that delegates its geometry must return to its caller at the
-	// original statement, including the caller's explicitly phased actions.
+	// Delegated geometry and variable writes must run at the original statement,
+	// including the caller's explicitly phased actions.
 	std::vector<std::wstring> delegated;
 	for (const auto &[name, element] : elements)
-		if (element.gameDrawBody && element.gameDrawBody->callsChildren)
+		if (element.gameDrawBody && (element.gameDrawBody->callsChildren || !element.gameDrawBody->assignments.empty()))
 			delegated.push_back(Bunny::IniDocumentText::ToLower(name));
-	if (!hasAbort && delegated.empty())
+	// The flat draw executor runs only pre actions and queues named post lists.
+	// A scalar written directly in a shader's post phase needs the phased VM.
+	std::unordered_set<std::wstring> postRoots;
+	const auto collectPostRoot = [&](const auto &config) {
+		if (std::ranges::find(config.actions, Bunny::CommandListActionKind::PostVariableAssignment,
+			&Bunny::CommandListAction::kind) != config.actions.end())
+			postRoots.insert(Bunny::IniDocumentText::ToLower(config.section));
+	};
+	for (const auto &[hash, config] : overrides)
+		collectPostRoot(config);
+	for (const auto &[name, group] : regexes)
+		if (MatchesGraphicsShader(group))
+			collectPostRoot(group);
+	if (!hasAbort && delegated.empty() && postRoots.empty())
 		return {};
 	std::vector<std::wstring> roots;
 	for (const auto &[hash, config] : overrides)
@@ -168,8 +182,9 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 	if (hasAbort)
 		FoldStaticShaderDrawAborts(ini, roots, overrides, regexes);
 	auto program = std::make_shared<Bunny::DynamicShaderDrawProgram>();
+	program->dynamicRoots = std::move(postRoots);
 	program->lists = Bunny::CompilePhasedCommandLists<decltype(program->lists)>(ini, std::move(roots), true,
-		[](const auto &) { return true; }, [](const auto &) { return true; });
+		[](const auto &) { return true; }, [](const auto &) { return true; }, &declarations);
 	const auto affected = FindDrawPhaseCallers(program->lists, std::move(delegated));
 	for (auto &[hash, config] : overrides) {
 		auto name = Bunny::IniDocumentText::ToLower(config.section);
@@ -1161,31 +1176,34 @@ struct RecordingRequirements {
 	unsigned bindingProperties = 0;
 };
 
-unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UINT64 *readIaSlots)
+unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UINT64 *readIaSlots,
+	MigotoCommandVmUtils::BindingScope scope)
 {
 	using Kind = Bunny::CommandListActionKind;
-	using Parser = MigotoCommandVmUtils::ExpressionParser;
+	const auto reads = [&](const std::wstring &expression) {
+		return MigotoCommandVmUtils::ExpressionParser::BindingProperties(expression, readIaSlots, scope);
+	};
 	if (action.kind == Kind::ControlFlow) {
 		for (const std::wstring_view prefix : {L"if ", L"elif ", L"else if "})
 			if (action.key.starts_with(prefix))
-				return Parser::BindingProperties(action.key.substr(prefix.size()), readIaSlots);
+				return reads(action.key.substr(prefix.size()));
 	} else if (action.kind == Kind::VariableAssignment || action.kind == Kind::LocalVariableAssignment ||
 		action.kind == Kind::PostVariableAssignment || action.kind == Kind::SetShaderConstant ||
 		action.kind == Kind::StoreBufferFloat) {
-		return Parser::BindingProperties(action.value, readIaSlots);
+		return reads(action.value);
 	}
-	unsigned stages = action.inputLayout ? Parser::BindingProperties(action.inputLayout->indexExpression, readIaSlots) : 0;
+	unsigned stages = action.inputLayout ? reads(action.inputLayout->indexExpression) : 0;
 	if (action.poolReference) {
 		for (const auto *operand : {&action.poolReference->source, &action.poolReference->destination}) {
 			if (!operand->index.empty())
-				stages |= Parser::BindingProperties(operand->index, readIaSlots);
+				stages |= reads(operand->index);
 			if (!operand->rangeEnd.empty())
-				stages |= Parser::BindingProperties(operand->rangeEnd, readIaSlots);
+				stages |= reads(operand->rangeEnd);
 		}
 	}
 	if (action.bufferRegion) {
-		stages |= Parser::BindingProperties(action.bufferRegion->offset, readIaSlots);
-		stages |= Parser::BindingProperties(action.bufferRegion->length, readIaSlots);
+		stages |= reads(action.bufferRegion->offset);
+		stages |= reads(action.bufferRegion->length);
 		const bool index = action.target.kind == Bunny::CommandListTargetKind::IndexBuffer;
 		if (index || action.target.kind == Bunny::CommandListTargetKind::VertexBuffer) {
 			stages |= MigotoCommandVmUtils::IaProperties;
@@ -1194,7 +1212,7 @@ unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UI
 		}
 	}
 	for (const auto &argument : action.drawExpressions)
-		stages |= Parser::BindingProperties(argument.second, readIaSlots);
+		stages |= reads(argument.second);
 	return stages;
 }
 
@@ -1217,16 +1235,18 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 {
 	// Inspect reachable source actions at reload. An unsupported compiled plan may
 	// still execute an automatic draw through the VM when its condition is true.
+	using BindingScope = MigotoCommandVmUtils::BindingScope;
 	RecordingRequirements result;
 	std::vector<std::wstring> pending;
-	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions) {
+	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions, BindingScope scope) {
 		for (const auto &action : actions) {
 			result.nativeIaRegions |= action.bufferRegion && (action.target.kind == Bunny::CommandListTargetKind::VertexBuffer ||
 				action.target.kind == Bunny::CommandListTargetKind::IndexBuffer);
 			result.drawNeedsIa |= Bunny::IsAutomaticDraw(action.kind) ||
 				action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect || SamplesIaBuffer(action);
-			result.bindingProperties |= Dx12CommandBindingProperties(action);
-			if (action.kind == Bunny::CommandListActionKind::SetShaderResource &&
+			result.bindingProperties |= Dx12CommandBindingProperties(action, nullptr, scope);
+			// Dispatch cannot write graphics slots, but a resource assignment can read them via ref.
+			if (scope == BindingScope::All && action.kind == Bunny::CommandListActionKind::SetShaderResource &&
 				(action.target.stage == Bunny::CommandListShaderStage::Vertex ||
 				 action.target.stage == Bunny::CommandListShaderStage::Pixel))
 				result.bindingProperties |= DX12GraphicsSrvTableAccess;
@@ -1240,39 +1260,43 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 				pending.push_back(action.commandList);
 		}
 	};
-	const auto scanOverride = [&](const auto &config) {
+	const auto scanOverride = [&](const auto &config, BindingScope scope = BindingScope::All) {
 		for (const auto *links : {&config.commandLists.pre, &config.commandLists.main, &config.commandLists.post})
 			pending.insert(pending.end(), links->begin(), links->end());
-		scan(config.actions);
+		scan(config.actions, scope);
 	};
 	std::unordered_map<std::wstring, const Bunny::CommandListConfig *> byName;
 	byName.reserve(lists.size());
 	for (const auto &[name, list] : lists)
 		byName.emplace(Bunny::IniDocumentText::ToLower(name), &list);
 	std::unordered_set<const Bunny::CommandListConfig *> visited;
-	std::unordered_map<std::wstring, bool> gameElementsNeedingIa;
+	std::unordered_map<std::wstring, const Bunny::DX12CustomShaderElementSpec *> gameElements;
 	if (elements) {
 		for (const auto &[name, element] : *elements) {
 			const auto &body = element.gameDrawBody;
-			if (body && (body->needsObservedIa || element.hasTopology || body->drawsIndexed))
-				gameElementsNeedingIa.emplace(Bunny::IniDocumentText::ToLower(name), body->needsObservedIa);
+			if (body && (body->needsObservedIa || element.hasTopology || body->drawsIndexed || !body->assignments.empty()))
+				gameElements.emplace(Bunny::IniDocumentText::ToLower(name), &element);
 		}
 	}
-	const auto scanPending = [&](bool fromShaderOverride) {
+	const auto scanPending = [&](bool fromShaderOverride, BindingScope scope = BindingScope::All) {
 		while (!pending.empty()) {
 			const auto name = Bunny::IniDocumentText::ToLower(pending.back());
 			pending.pop_back();
 			if (fromShaderOverride) {
-				const auto element = gameElementsNeedingIa.find(name);
-				if (element != gameElementsNeedingIa.end()) {
-					result.drawNeedsIa = true;
-					if (element->second)
+				const auto element = gameElements.find(name);
+				if (element != gameElements.end()) {
+					const auto &body = *element->second->gameDrawBody;
+					result.drawNeedsIa |= body.needsObservedIa || element->second->hasTopology || body.drawsIndexed;
+					if (body.needsObservedIa)
 						result.bindingProperties |= MigotoCommandVmUtils::IaProperties;
+					// Explicitly phased assignments can be absent from the flat action list.
+					for (const auto &[action, target] : body.assignments)
+						result.bindingProperties |= Dx12CommandBindingProperties(*action);
 				}
 			}
 			const auto list = byName.find(name);
 			if (list != byName.end() && visited.insert(list->second).second)
-				scan(list->second->actions);
+				scan(list->second->actions, scope);
 		}
 	};
 	for (const auto &[hash, shader] : shaders)
@@ -1286,11 +1310,13 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	for (const auto &[hash, group] : textures)
 		for (const auto &texture : group)
 			scanOverride(texture);
+	scanPending(false);
+	// Visit shared lists in the broader scope first. A CS-only regex must not
+	// re-enable unsupported graphics filters through its flat action list.
 	for (const auto &[name, regex] : regexes)
 		if (!MatchesGraphicsShader(regex))
-			scanOverride(regex);
-
-	scanPending(false);
+			scanOverride(regex, BindingScope::Dispatch);
+	scanPending(false, BindingScope::Dispatch);
 	return result;
 }
 
@@ -1722,8 +1748,10 @@ static bool IsGameGeometryList(const std::wstring &name)
 }
 
 static std::shared_ptr<const Bunny::GameShaderDrawBody> BuildGameDrawBody(
-	const std::shared_ptr<const Bunny::ShaderDrawLists> &lists, const Bunny::PhasedCommandList &root)
+	const std::shared_ptr<const Bunny::ShaderDrawLists> &lists, const Bunny::PhasedCommandList &root,
+	const MigotoCommandVmUtils::GlobalVariables &declarations)
 {
+	using Vm = MigotoCommandVmUtils;
 	using Kind = Bunny::CommandListActionKind;
 	Bunny::GameShaderDrawBody body{lists, &root};
 	std::vector<const Bunny::PhasedCommandList *> pending{&root};
@@ -1773,6 +1801,13 @@ static std::shared_ptr<const Bunny::GameShaderDrawBody> BuildGameDrawBody(
 					if (section != &root)
 						return {};
 					break;
+				case Kind::VariableAssignment: {
+					auto &target = body.assignments[&action];
+					const auto found = Vm::FindGlobal(declarations, action.key, action.iniNamespace);
+					if (found != declarations.values.end() && !declarations.locked.contains(found->first))
+						target = found->first;
+					break;
+				}
 				case Kind::ControlFlow: case Kind::SignalPreset: case Kind::LocalVariableAssignment:
 					break;
 				default:
@@ -1781,13 +1816,15 @@ static std::shared_ptr<const Bunny::GameShaderDrawBody> BuildGameDrawBody(
 			}
 		}
 	}
-	return hasDrawOrAbort ? std::make_shared<Bunny::GameShaderDrawBody>(std::move(body)) : nullptr;
+	return hasDrawOrAbort || !body.assignments.empty() ? std::make_shared<Bunny::GameShaderDrawBody>(std::move(body)) : nullptr;
 }
 
 // Compile phased actions once per INI generation. Both the game and Present
 // executors retain the original INI statement's identity when a preset is signalled.
-void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements, bool hasOverrides)
+static void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements, bool hasOverrides,
+	MigotoCommandVmUtils::GlobalVariables &declarations)
 {
+	using Kind = Bunny::CommandListActionKind;
 	std::vector<std::wstring> roots;
 	for (const auto &[name, spec] : elements) {
 		const auto *section = ini.FindSection(name.c_str());
@@ -1795,15 +1832,34 @@ void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 			(hasOverrides || std::ranges::any_of(section->entries, [](const auto &entry) { return bool(entry.presetCommand); })))
 			roots.push_back(name);
 	}
+	// Bind names in source order, before splitting pre and post actions.
+	std::optional<Bunny::CommandListDeclarations> variables;
+	const auto acceptSection = [&](const auto &name) {
+		// Named children bind against the same declaration table in the phased compiler.
+		variables.reset();
+		if (IsGameGeometryList(name))
+			return true;
+		if (!Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(name))
+			return false;
+		if (hasOverrides)
+			variables.emplace(&declarations);
+		return true;
+	};
+	const auto acceptAction = [&](auto &action) {
+		if (!PrepareGameIaReference(action, ini))
+			return false;
+		if (!variables)
+			return true;
+		if (action.kind == Kind::VariableAssignment)
+			return variables->ValidAssignment(action.key, action.value, action.iniNamespace);
+		return variables->Observe(action);
+	};
 	auto bodies = std::make_shared<const Bunny::ShaderDrawLists>(Bunny::CompilePhasedCommandLists<Bunny::ShaderDrawLists>(
-		ini, std::move(roots), true, [](const auto &name) {
-			return Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(name) || IsGameGeometryList(name);
-		}, [&](auto &action) { return PrepareGameIaReference(action, ini); }));
+		ini, std::move(roots), true, acceptSection, acceptAction, hasOverrides ? &declarations : nullptr));
 	for (auto &[name, spec] : elements) {
 		const auto found = bodies->find(Bunny::IniDocumentText::ToLower(name));
 		if (found == bodies->end() || spec.callerGraphics)
 			continue;
-		using Kind = Bunny::CommandListActionKind;
 		const auto &body = found->second;
 		const auto any = [&](auto match) {
 			return std::ranges::any_of(body.pre, match) || std::ranges::any_of(body.post, match);
@@ -1812,7 +1868,7 @@ void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 		if (hasOverrides && !spec.hasOutputAssignment &&
 			!spec.hasStage[1] && !spec.hasStage[2] && !spec.hasStage[3] && !spec.hasStage[5] &&
 			_wcsicmp(spec.stageFiles[0].c_str(), L"null") && _wcsicmp(spec.stageFiles[4].c_str(), L"null"))
-			spec.gameDrawBody = BuildGameDrawBody(bodies, body);
+			spec.gameDrawBody = BuildGameDrawBody(bodies, body, declarations);
 		if (hasPreset) {
 			spec.hasDrawCommand |= any([](const auto &action) {
 				return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed || Bunny::IsAutomaticDraw(action.kind) ||
@@ -1977,26 +2033,69 @@ bool DX12ModRuntimeLoad(
 	const bool hasIniErrors = !iniLoad.errors.empty();
 	auto presets = Bunny::BindPresetCommands(iniLoad.document, iniLoad.warnings);
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
+	DX12CustomShaderElementMap customShaderElements;
+	int iniParamsRegister = migoto::DefaultIniParamsRegister;
+	if (iniLoad.document.GetString(L"Rendering", L"ini_params", &option)) {
+		const auto requested = Vm::ReadEarlyIniInteger(option, huntingMode);
+		if (requested)
+			iniParamsRegister = migoto::IniParamsBindingRegister(*requested);
+		if (!requested || *requested != iniParamsRegister)
+			iniLoad.warnings.push_back(L"Invalid [Rendering] ini_params = " + option);
+	}
 	Bunny::NamedFrameLimits resourceLimits;
-	std::shared_ptr<const Vm::PoolCapacities> poolCapacities;
+	Vm::PoolBinding poolRegistry;
+	const auto poolGeneration = gReloadGeneration + 1;
+	Vm::GlobalVariables gameDeclarations;
+	bool gameGraphics = false;
 	auto parseDeclaredSections = [&](Vm::GlobalVariables &declarations) {
 		resourceLimits = Bunny::MigotoResourceParser::ParseSections(iniLoad.document, resources, resourceColorSpace,
 			huntingMode, declarations, iniLoad.warnings, &texturePools);
-		if (!texturePools.empty()) {
-			auto sizes = std::make_shared<Vm::PoolCapacities>();
-			sizes->reserve(texturePools.size());
-			for (const auto &[name, pool] : texturePools)
-				sizes->emplace(name, pool.size);
-			poolCapacities = std::move(sizes);
+		// A queued post must distinguish two loads even when both lack file pools.
+		{
+			auto registry = std::make_shared<Vm::PoolRegistry>();
+			registry->reserve(texturePools.size());
+			for (const auto &[name, pool] : texturePools) {
+				// Constants and runtime queries share this generation's actual FIFO.
+				// A cached declaration cannot keep retired GPU views alive after F10.
+				auto read = [weak = std::weak_ptr(pool), generation = poolGeneration](float index) -> std::optional<uint32_t> {
+					const auto current = weak.lock();
+					if (!current)
+						return {};
+					AcquireSRWLockExclusive(&gModLock);
+					// Only the incoming Constants can see the next registry before
+					// publication. Loads are serialized by gKeyFrameMutex.
+					std::optional<uint32_t> format;
+					if (generation == gReloadGeneration || generation == gReloadGeneration + 1)
+						format = current->ReadMatchFormat(index);
+					ReleaseSRWLockExclusive(&gModLock);
+					return format;
+				};
+				registry->emplace(name, Vm::PoolDeclaration{pool->size, pool->staticDestinations != nullptr, std::move(read)});
+			}
+			poolRegistry = std::move(registry);
 		}
-		declarations.poolCapacities = poolCapacities;
+		declarations.poolRegistry = poolRegistry;
+		declarations.poolGeneration = poolGeneration;
 		keyBindings = Bunny::MigotoKeyBindingUtils::ReadIniParamOverrides(iniLoad.document, &iniLoad.warnings, huntingMode, &declarations);
 		Bunny::ReadPresetSettings(presets, iniLoad.document, iniLoad.warnings, huntingMode, declarations);
-		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings, &declarations);
-		const Bunny::IniNumericParseContext context{huntingMode, &declarations};
+		const Bunny::IniNumericParseContext context{huntingMode, &declarations, &iniLoad.warnings};
+		// DX11 reads CustomShader settings before Constants commands or saved assignments run.
+		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings,
+			&declarations, [&](const Bunny::CommandListConfig &config) {
+				Bunny::DX12CustomShaderElementParser::AddToRegistry(config, customShaderElements, iniParamsRegister, context);
+			});
 		Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides, &iniLoad.warnings, context);
 		Bunny::MigotoShaderRegexParser::ParseSections(iniLoad.document, &shaderRegexes, iniLoad.warnings, context);
 		Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides, &iniLoad.warnings, context);
+		gameGraphics = !shaderOverrides.empty() ||
+			std::ranges::any_of(shaderRegexes, [](const auto &entry) { return MatchesGraphicsShader(entry.second); });
+		// Only declarations can grant write access. Constants replay and later
+		// command lists can also populate the live VM with undeclared names.
+		if (gameGraphics || !shaderRegexes.empty()) {
+			gameDeclarations.values = declarations.values;
+			gameDeclarations.locked = declarations.locked;
+			gameDeclarations.poolRegistry = declarations.poolRegistry;
+		}
 	};
 	Vm::SettingsLoadResult settings{};
 	if (runConstants) {
@@ -2074,25 +2173,10 @@ bool DX12ModRuntimeLoad(
 		for (const auto &trigger : binding.triggers)
 			huntingKeys.IncludeDevices(trigger.combination);
 	}
-	// Custom shader elements are rebuilt from the parsed command lists (the
-	// same action stream the draw executor consumes) so the registry and the
-	// bodies can never diverge.
-	std::unordered_map<std::wstring, Bunny::DX12CustomShaderElementSpec>
-		customShaderElements;
-	int iniParamsRegister = migoto::DefaultIniParamsRegister;
-	if (iniLoad.document.GetString(L"Rendering", L"ini_params", &option)) {
-		const auto requested = Vm::ReadEarlyIniInteger(option, huntingMode);
-		if (requested)
-			iniParamsRegister = migoto::IniParamsBindingRegister(*requested);
-		if (!requested || *requested != iniParamsRegister)
-			iniLoad.warnings.push_back(L"Invalid [Rendering] ini_params = " + option);
-	}
-	Bunny::DX12CustomShaderElementParser::BuildRegistry(commandLists, &customShaderElements, iniParamsRegister);
-	const bool gameGraphics = !shaderOverrides.empty() ||
-		std::ranges::any_of(shaderRegexes, [](const auto &entry) { return MatchesGraphicsShader(entry.second); });
 	if (!presets.empty() || gameGraphics)
-		BindGraphicsShaderBodies(iniLoad.document, customShaderElements, gameGraphics);
-	auto dynamicShaderDraws = BuildPhasedShaderDraws(iniLoad.document, shaderOverrides, shaderRegexes, customShaderElements);
+		BindGraphicsShaderBodies(iniLoad.document, customShaderElements, gameGraphics, gameDeclarations);
+	auto dynamicShaderDraws = BuildPhasedShaderDraws(iniLoad.document, shaderOverrides, shaderRegexes,
+		customShaderElements, gameDeclarations);
 	// Reflection and PSO creation share owned bytecode for this configuration.
 	Bunny::DX12CustomShaderCompile::ClearCache();
 	bool presentHasElementPresets = false, presentReadsGameIa = false;
@@ -2155,7 +2239,7 @@ bool DX12ModRuntimeLoad(
 		}
 	}
 	auto dispatchPrograms = DX12CompileDispatchPrograms(iniLoad.document, shaderOverrides, shaderRegexes,
-		customShaderElements, frameLimits, computeRegexCommands, dispatchResourceBindings, extraDispatchRoots);
+		customShaderElements, frameLimits, computeRegexCommands, dispatchResourceBindings, gameDeclarations, extraDispatchRoots);
 	bool hasExecutableShaderRegexes = computeRegexCommands ||
 		ShaderRegexesHaveExecutableGroup(shaderRegexes, !textureOverrides.empty());
 	bool hasShaderIaTextureOverrideTriggers =
@@ -2332,7 +2416,7 @@ bool DX12ModRuntimeLoad(
 	gTextureOverrides.swap(textureOverrides);
 	gModResources.swap(resources);
 	gFileTexturePools.swap(texturePools);
-	Vm::PublishPoolCapacities(std::move(poolCapacities));
+	Vm::PublishPoolRegistry(std::move(poolRegistry), runConstants, poolGeneration);
 	gCommandLists.swap(commandLists);
 	gHasCommandLists.store(!gCommandLists.empty(), std::memory_order_release);
 	gKeyFrame = {};
@@ -3206,8 +3290,11 @@ void DX12PreparedComputeParameter::Assign(MigotoCommandVmUtils::State &vm,
 	else if (!variable.empty())
 		value = static_cast<float>(Vm::ReadPreparedUserVariable(context, variable,
 			qualifiedVariable.empty() ? nullptr : &qualifiedVariable));
-	else
-		value = static_cast<float>(vm.Evaluate(action.value, action.iniNamespace));
+	else {
+		// Preserve invalid assignments and carry a pool binding through the write.
+		vm.AssignExpression(key, action.value, action.iniNamespace);
+		return;
+	}
 	if (vm.localIniParams)
 		vm.localIniParams[destinationOffset] = value;
 	else

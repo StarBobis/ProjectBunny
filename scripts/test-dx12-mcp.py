@@ -320,14 +320,21 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
              "dump=DdS JpEg ResourceAlias\ndump=JpS ResourceImage\npost dump=ResourceImage\ndump=ResourceMissing\n" + graphics_shader +
              "dump=ResourceImage\ndump=JpG_DdS ResourceImage\ndump=jps_dds ResourceCursor\ndump=desc ResourceCube\ndump=jpg ResourceCube\n"
              "dump=jpeg_dds ResourcePaletteSingle\nif frame_analysis\nResourceCopy=copy ResourceImage\ndump=ResourceCopy\n"
+             # Resolving a single-sample 4x4 cube must leave the previous 3x2 GPU copy intact.
+             "ResourceCopy=resolve_msaa ResourceCube\n"
              "dump=desc ResourceCopy\nResourceCopyAlias=ref ResourceCopy\nResourceCopy=ref ResourceCube\n"
              "dump=desc jpg_dds ResourceCopyAlias\n"
+             # The pinned copy survives a failed resolve into a cleared name until its alias is refreshed.
+             "ResourceRetry=ref ResourceCopyAlias\nResourceRetryAlias=ref ResourceRetry\nResourceRetry=null\n"
+             "ResourceRetry=resolve_msaa ResourceCube\ndump=desc jpg_dds ResourceRetry\n"
+             "dump=desc ResourceRetryAlias\nResourceRetryAlias=ref ResourceRetry\ndump=desc jpg_dds ResourceRetryAlias\n"
              "ResourceNative=ref ps-t3\ndump=desc dds ResourceNative\nResourcePinned=ref ResourceNative\n"
              "ResourceNative=ref ResourceCube\ndump=desc ResourcePinned\nResourceRebound=ref ResourceNative\ndump=desc ResourceRebound\n"
              "dump=jpg dds ResourceRebound\n"
              "ResourceCleared=ref ResourcePinned\nResourceCleared=null\ndump=desc ResourceCleared\nendif\n"
              "[ResourceImage]\nfilename=named-mips.dds\ncolor_space=sRGB\n[ResourceAlias]\n[ResourceCursor]\n"
              "[ResourceCopy]\n[ResourceCopyAlias]\n[ResourceNative]\n"
+             "[ResourceRetry]\n[ResourceRetryAlias]\n"
              "[ResourceCube]\nfilename=named-cube.dds\n[ResourceMissing]\nfilename=missing-dump.dds\n"
              "[ResourcePinned]\n[ResourceRebound]\n[ResourceCleared]\n"
              "[ResourcePalette]\nfilename=named-palette.dds\n[ResourcePaletteAlias]\n[ResourceShortPalette]\nfilename=short-palette.dds\n"
@@ -367,6 +374,7 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
                           "[shaderoverrideanalysisgraphics]-resourcecube.dsc",
                           "[shaderoverrideanalysisgraphics]-resourcecopy.dsc",
                           "[shaderoverrideanalysisgraphics]-resourcecopyalias.dsc",
+                          "[shaderoverrideanalysisgraphics]-resourceretryalias.dsc",
                           "[shaderoverrideanalysisgraphics]-resourcenative.dsc",
                           "[shaderoverrideanalysisgraphics]-resourcepinned.dsc",
                           "[shaderoverrideanalysisgraphics]-resourcerebound.dsc",
@@ -379,12 +387,23 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
         skip_numbers = {(row["target"].lower(), row["occurrence"]) for row in skip_rows}
         require(skipped == {"[shaderoverrideanalysisgraphics]-resourcecopy": "no_immutable_texture_upload",
                             "[shaderoverrideanalysisgraphics]-resourcecopyalias": "no_immutable_texture_upload",
+                            "[shaderoverrideanalysisgraphics]-resourceretry": "no_immutable_upload",
+                            "[shaderoverrideanalysisgraphics]-resourceretryalias": "no_immutable_upload",
                             "[shaderoverrideanalysisgraphics]-resourcecube": "texture_write_failed",
                             "[shaderoverrideanalysisgraphics]-resourcerebound": "texture_write_failed",
                             "[shaderoverrideanalysisgraphics]-resourcenative": "no_immutable_texture_upload" if mips else "partial_or_reinterpreted_view",
                             "[shaderoverrideanalysisgraphics]-resourcecleared": "no_immutable_upload",
                             "[shaderoverrideanalysiscompute]-resourcemissing": "no_immutable_upload",
                             "[shaderoverrideanalysiscompute]-resourceshortpalette": "no_immutable_upload"}, skipped)
+        # Multiple draws may repeat a target. Each occurrence must have the expected reason.
+        require(len(skip_rows) == len(skip_numbers) and
+                all(skipped[row["target"].lower()] == row["reason"] for row in skip_rows), skip_rows)
+        retry = "[shaderoverrideanalysisgraphics]-resourceretry"
+        empty = sorted(n for target, n in skip_numbers if target == retry)
+        pinned = sorted(int(p.name.split("-")[1]) for p in files if p.name.lower().endswith("-resourceretryalias.dsc"))
+        refreshed = sorted(n for target, n in skip_numbers if target == retry + "alias")
+        require(len(empty) == len(pinned) == len(refreshed) and
+                all(a < b < c for a, b, c in zip(empty, pinned, refreshed)), (empty, pinned, refreshed))
         for path in files:
             data = path.read_bytes()
             if path.suffix == ".jpg":
@@ -403,7 +422,7 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
                     if path.name.lower().endswith("-resourcenative.dsc"):
                         _, occurrence, target = path.stem.lower().split("-", 2)
                         require((target, int(occurrence)) in skip_numbers, path.name)
-                elif path.name.lower().endswith(("-resourcecopy.dsc", "-resourcecopyalias.dsc")):
+                elif path.name.lower().endswith(("-resourcecopy.dsc", "-resourcecopyalias.dsc", "-resourceretryalias.dsc")):
                     # The alias keeps the 3x2 GPU copy even after its source is rebound to the cube.
                     # Only the combined request should skip pixels on this descriptor's occurrence.
                     expected = {"type": "Texture2D", "width": "3", "height": "2", "mips": "2",

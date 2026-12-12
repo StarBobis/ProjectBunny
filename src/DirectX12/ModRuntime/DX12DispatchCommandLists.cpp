@@ -3,30 +3,165 @@
 #include "Config/DX12CpuCommandLists.h"
 #include "DX12ShaderFixIndex.h"
 
-struct DX12DispatchList : Bunny::PhasedCommandList {
+struct DX12IndirectList : Bunny::PhasedCommandList {
+	bool indirectScalar = true;
+};
+
+struct DX12DispatchList : DX12IndirectList {
 	DX12InterpretedTextureActionsPlan prePlan, postPlan;
 };
 
 struct DX12DispatchPrograms {
 	std::unordered_map<std::wstring, DX12DispatchList> lists;
+	std::unordered_map<std::wstring, DX12IndirectList> graphics;
 	DX12CustomShaderElementMap shaders;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
+};
+
+struct DX12IndirectDrawPlan {
+	UINT64 generation = 0;
+	std::shared_ptr<const DX12DispatchPrograms> programs;
+	std::vector<const DX12IndirectList *> roots;
+};
+
+struct DX12DispatchRegexLinks {
+	std::vector<const std::wstring *> roots;
+	bool indirectScalar = true;
+
+	void Link(const std::wstring *root, bool scalar)
+	{
+		if (root)
+			roots.push_back(root);
+		// An unsupported action can leave an empty direct-Dispatch body.
+		// It still disqualifies this linked group of indirect commands.
+		indirectScalar &= scalar;
+	}
 };
 
 struct DX12DispatchCommandPlan {
 	std::shared_ptr<const DX12DispatchPrograms> programs;
 	UINT64 generation;
 	const std::wstring *direct = nullptr;
-	std::vector<const std::wstring *> regex;
-	std::optional<std::vector<const std::wstring *>> dxilPatchRegex;
+	bool directIndirectScalar = true;
+	DX12DispatchRegexLinks regex;
+	std::optional<DX12DispatchRegexLinks> dxilPatchRegex;
 	DX12PreSkinComputeInvocation *preSkin = nullptr;
 	std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot> textureRules;
+
+	const DX12DispatchRegexLinks *LinkedRegex(unsigned explicitStages) const
+	{
+		if (explicitStages & (1u << DX12ShaderFixIndex::compute))
+			return nullptr;
+		return (explicitStages & DX12BoundDxilRegexBit(DX12ShaderFixIndex::compute)) && dxilPatchRegex ?
+			&*dxilPatchRegex : &regex;
+	}
 };
 
 namespace {
 // Swapped with the shader tables under gModLock. A recording keeps its
 // generation alive through both phases, even if another thread reloads.
 std::shared_ptr<const DX12DispatchPrograms> activePrograms;
+
+// Inspect before the ordinary Dispatch compiler drops unsupported actions.
+// Even an inactive branch or a post-only child can disqualify an entire root.
+bool IsIndirectScalar(const std::wstring &key, const Bunny::CommandListAction *action,
+	MigotoCommandVmUtils::IniEvaluation evaluation)
+{
+	if (!action)
+		return key == L"hash" || key == L"model" || key == L"shader_model" ||
+			key == L"exclude_hash" || key == L"filter_index" || key == L"temps";
+	using Kind = Bunny::CommandListActionKind;
+	using Vm = MigotoCommandVmUtils;
+	Vm::ExpressionContext context;
+	context.iniEvaluation = evaluation;
+	switch (action->kind) {
+	case Kind::VariableAssignment:
+		return migoto::ValidScalarVariableName(action->key) && !action->value.empty() &&
+			Vm::ExpressionParser::ValidSyntax(action->value, context);
+	case Kind::LocalVariableAssignment:
+		return migoto::ValidVariableName(Vm::ExtractVariableName(action->key)) &&
+			(action->value.empty() || Vm::ExpressionParser::ValidSyntax(action->value, context));
+	case Kind::ControlFlow:
+		for (const std::wstring_view prefix : {L"if ", L"elif ", L"else if "})
+			if (action->key.starts_with(prefix))
+				return Vm::ExpressionParser::ValidSyntax(action->key.substr(prefix.size()), context);
+		return action->key == L"else" || action->key == L"endif";
+	case Kind::Run:
+		return !action->batchDraws && MigotoIniCommandListUtils::StartsWithI(action->commandList, L"CommandList");
+	default:
+		return false;
+	}
+}
+
+struct IndirectDependencies {
+	std::vector<DX12IndirectList *> parents;
+	unsigned remaining = 0;
+	unsigned depth = 0;
+};
+
+// Resolve from the leaves. Missing children, cycles and chains deeper than
+// RunPhasedCommandList supports remain ineligible regardless of map order.
+void ResolveIndirectCalls(auto &lists)
+{
+	std::unordered_map<DX12IndirectList *, IndirectDependencies> graph;
+	std::vector<DX12IndirectList *> ready;
+	for (auto &[name, body] : lists) {
+		if (!body.indirectScalar)
+			continue;
+		body.indirectScalar = false;
+		auto &node = graph[&body];
+		for (const auto *actions : {&body.pre, &body.post}) {
+			for (const auto &action : *actions) {
+				if (action.kind != Bunny::CommandListActionKind::Run)
+					continue;
+				++node.remaining;
+				const auto child = lists.find(Bunny::IniDocumentText::ToLower(action.commandList));
+				if (child != lists.end())
+					graph[&child->second].parents.push_back(&body);
+			}
+		}
+		if (!node.remaining)
+			ready.push_back(&body);
+	}
+	while (!ready.empty()) {
+		auto *body = ready.back();
+		ready.pop_back();
+		body->indirectScalar = true;
+		const auto &child = graph.at(body);
+		for (auto *parent : child.parents) {
+			auto &node = graph.at(parent);
+			node.depth = (std::max)(node.depth, child.depth + 1);
+			if (--node.remaining == 0 && node.depth <= Bunny::MaxCommandListDepth)
+				ready.push_back(parent);
+		}
+	}
+}
+
+template<class Lists>
+Lists CompileIndirectLists(const Bunny::IniDocument &ini, std::vector<std::wstring> roots,
+	MigotoCommandVmUtils::GlobalVariables &declarations, MigotoCommandVmUtils::IniEvaluation evaluation,
+	const auto &acceptAction)
+{
+	// Keep the strict indirect declaration check separate. Ordinary Dispatch
+	// must retain its existing syntax and duplicate-local filtering.
+	std::optional<Bunny::CommandListDeclarations> named;
+	const auto enter = [&](const std::wstring &name) {
+		if (name.starts_with(L"commandlist") || name.starts_with(L"builtincommandlist"))
+			named.emplace(&declarations);
+		else
+			named.reset();
+		return true;
+	};
+	const auto inspect = [&](DX12IndirectList &body, const std::wstring &key, const Bunny::CommandListAction *action) {
+		if (body.indirectScalar)
+			body.indirectScalar = IsIndirectScalar(key, action, evaluation) &&
+				(!action || !named || named->AcceptNamedAction(*action, key.starts_with(L"post ")));
+	};
+	auto lists = Bunny::CompilePhasedCommandLists<Lists>(ini, std::move(roots),
+		evaluation == MigotoCommandVmUtils::IniEvaluation::IndirectDispatch, enter, acceptAction, nullptr, inspect);
+	ResolveIndirectCalls(lists);
+	return lists;
+}
 
 bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 {
@@ -197,9 +332,12 @@ void OrderCallerUavs(ID3D12GraphicsCommandList *list)
 	list->ResourceBarrier(1, &barrier);
 }
 
-const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::wstring &name)
+const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::wstring &name,
+	bool *indirectScalar = nullptr)
 {
 	auto it = programs.lists.find(Bunny::IniDocumentText::ToLower(name));
+	if (indirectScalar)
+		*indirectScalar = it != programs.lists.end() && it->second.indirectScalar;
 	return it != programs.lists.end() && (!it->second.pre.empty() || !it->second.post.empty()) ? &it->first : nullptr;
 }
 }
@@ -208,22 +346,33 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	const Bunny::IniDocument &ini, const Bunny::ShaderOverrideMap &overrides,
 	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits, bool &computeRegexCommands, bool &usesResourceBindings,
-	const std::vector<std::wstring> &extraRoots)
+	MigotoCommandVmUtils::GlobalVariables &declarations, const std::vector<std::wstring> &extraRoots)
 {
 	std::vector<std::wstring> roots;
 	for (const auto &[hash, group] : overrides)
 		roots.push_back(group.section);
-	for (const auto &[name, group] : regexes)
+	auto graphicRoots = roots;
+	for (const auto &[name, group] : regexes) {
 		if (std::any_of(group.shaderModels.begin(), group.shaderModels.end(),
 			[](const auto &model) { return model.starts_with("cs_"); }))
 			roots.push_back(group.section);
+		if (std::ranges::any_of(group.shaderModels, [](const auto &model) { return !model.starts_with("cs_"); }))
+			graphicRoots.push_back(group.section);
+	}
 	for (const auto &extra : extraRoots)
 		if (!extra.empty())
 			roots.push_back(extra);
 	auto programs = std::make_shared<DX12DispatchPrograms>();
 	programs->frameLimits = std::move(frameLimits);
-	programs->lists = Bunny::CompilePhasedCommandLists<decltype(programs->lists)>(ini, std::move(roots), true,
-		[](const auto &) { return true; }, SupportsDispatchAction);
+	programs->lists = CompileIndirectLists<decltype(programs->lists)>(ini, std::move(roots), declarations,
+		MigotoCommandVmUtils::IniEvaluation::IndirectDispatch, SupportsDispatchAction);
+	// Graphics regex roots must never enable dispatch or resource tracking.
+	programs->graphics = CompileIndirectLists<decltype(programs->graphics)>(ini, std::move(graphicRoots), declarations,
+		MigotoCommandVmUtils::IniEvaluation::IndirectDraw, [](const auto &action) {
+			using Kind = Bunny::CommandListActionKind;
+			return action.kind == Kind::VariableAssignment || action.kind == Kind::LocalVariableAssignment ||
+				action.kind == Kind::ControlFlow || (action.kind == Kind::Run && !Bunny::IsCpuCustomShader(action.commandList));
+		});
 	// The cs line declares the independent pipeline. Only reachable compute
 	// shaders can be invoked while recording an ordinary Dispatch.
 	for (const auto &[name, spec] : elements) {
@@ -263,22 +412,40 @@ void DX12CollectDispatchBindingProperties(const DX12DispatchPrograms &programs, 
 	for (const auto &[name, body] : programs.lists) {
 		if ((properties & mask) == mask)
 			return;
-		for (const auto *phase : {&body.pre, &body.post}) {
-			for (const auto &action : *phase) {
-				// A Dispatch can also inspect the game's graphics descriptors and IA.
-				// Only compute slots have a TextureOverride context here.
-				unsigned reads = Dx12CommandBindingProperties(action);
-				if (!(reads & Vm::ComputeSrvProperties))
-					reads &= ~Vm::TextureFilterProperty;
-				properties |= reads;
-			}
-		}
+		for (const auto *phase : {&body.pre, &body.post})
+			for (const auto &action : *phase)
+				properties |= Dx12CommandBindingProperties(action, nullptr, Vm::BindingScope::Dispatch);
 	}
 }
 
 void DX12PublishDispatchProgramsLocked(std::shared_ptr<const DX12DispatchPrograms> programs)
 {
 	activePrograms = std::move(programs);
+}
+
+std::shared_ptr<const DX12IndirectDrawPlan> DX12CompileIndirectDrawPlanLocked(
+	const std::vector<const Bunny::ShaderOverrideConfig *> &configs)
+{
+	if (!activePrograms || configs.empty())
+		return {};
+	// The graphics matcher already ordered and de-duplicated the live roots,
+	// including per-stage replacement masking and DXIL patch selection.
+	const auto &lists = activePrograms->graphics;
+	std::shared_ptr<DX12IndirectDrawPlan> plan;
+	for (const auto *config : configs) {
+		const auto found = lists.find(Bunny::IniDocumentText::ToLower(config->section));
+		if (found == lists.end() || !found->second.indirectScalar)
+			return {};
+		if (found->second.pre.empty() && found->second.post.empty())
+			continue;
+		if (!plan) {
+			plan = std::make_shared<DX12IndirectDrawPlan>();
+			plan->programs = activePrograms;
+			plan->generation = gReloadGeneration;
+		}
+		plan->roots.push_back(&found->second);
+	}
+	return plan;
 }
 
 bool DX12DispatchRegexHasCommandsLocked(const std::wstring &section)
@@ -298,17 +465,20 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 		if (patch && patch->source == DX12ShaderFixSource::DxilRegex)
 			plan.dxilPatchRegex.emplace();
 		if (direct != gShaderOverrides.end())
-			plan.direct = FindRoot(*plan.programs, direct->second.section);
+			plan.direct = FindRoot(*plan.programs, direct->second.section, &plan.directIndirectScalar);
 		for (const auto &[name, group] : gShaderRegexes) {
-			const auto *root = FindRoot(*plan.programs, group.section);
-			if (root && DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel))
-				plan.regex.push_back(root);
-			if (root && plan.dxilPatchRegex && DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel, true))
-				plan.dxilPatchRegex->push_back(root);
+			bool scalar;
+			const auto *root = FindRoot(*plan.programs, group.section, &scalar);
+			if (!root && scalar)
+				continue;
+			if (DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel))
+				plan.regex.Link(root, scalar);
+			if (plan.dxilPatchRegex && DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel, true))
+				plan.dxilPatchRegex->Link(root, scalar);
 		}
 	}
 	// Preserve the original constant-time skip path when it is the sole command.
-	const bool hasRegex = !plan.regex.empty() || (plan.dxilPatchRegex && !plan.dxilPatchRegex->empty());
+	const bool hasRegex = !plan.regex.roots.empty() || (plan.dxilPatchRegex && !plan.dxilPatchRegex->roots.empty());
 	if (plan.direct && !hasRegex && unconditionalSkip) {
 		const auto &body = plan.programs->lists.at(*plan.direct);
 		if (body.pre.size() == 1 && body.pre.front().kind == Bunny::CommandListActionKind::HandlingSkip && body.post.empty())
@@ -323,13 +493,94 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 	return std::make_shared<const DX12DispatchCommandPlan>(std::move(plan));
 }
 
+// Constants publishes the new variable store before the command tables change.
+// Check both identities at each phase boundary, never across the native call.
+bool DX12CommandPhaseCurrent(UINT64 generation)
+{
+	if (generation != DX12ModGetReloadGenerationFast())
+		return false;
+	using Store = MigotoCommandVmUtils::VariableStore;
+	std::lock_guard lock(Store::globalsMutex);
+	return generation == Store::current.poolGeneration;
+}
+
+static void RunIndirectScalarCommands(UINT64 generation, ID3D12GraphicsCommandList *computeList, std::optional<DrawDispatchNumbers> numbers,
+	DrawCall type, UINT64 argumentOffset, const std::function<void()> &issueGame, const auto &runPhase)
+{
+	std::unordered_map<const DX12IndirectList *, Bunny::CommandListExecution> frames;
+	const auto frameFor = [&](const DX12IndirectList &body) -> Bunny::CommandListExecution & {
+		auto [it, inserted] = frames.try_emplace(&body);
+		if (inserted) {
+			auto &vm = it->second.vm;
+			vm.PushLocalScope();
+			vm.call.type = type;
+			vm.call.IndirectOffset = argumentOffset;
+			vm.callNumbers = numbers;
+			if (computeList) {
+				vm.resourceContext = &computeList;
+				vm.shaderFilter = [](const void *ctx, size_t stage) {
+					return DX12ReadBoundShaderFilter(*static_cast<ID3D12GraphicsCommandList *const *>(ctx), stage);
+				};
+			}
+		}
+		return it->second;
+	};
+	const auto assign = [](auto &vm, const Bunny::CommandListAction &action) {
+		if (action.kind == Bunny::CommandListActionKind::VariableAssignment)
+			vm.Assign(action.key, action.value, action.iniNamespace);
+		else if (action.kind == Bunny::CommandListActionKind::LocalVariableAssignment)
+			vm.DeclareLocal(action.key, action.value, action.iniNamespace);
+	};
+	if (DX12CommandPhaseCurrent(generation))
+		runPhase(false, frameFor, assign);
+	issueGame();
+	if ((type == DrawCall::DispatchIndirect || DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawPost)) &&
+		DX12CommandPhaseCurrent(generation))
+		runPhase(true, frameFor, assign);
+}
+
+void DX12RunIndirectDrawCommands(const DX12IndirectDrawPlan &plan, const DX12SimulateContext &state,
+	DrawCall type, UINT64 argumentOffset, const std::function<void()> &issueGame)
+{
+	const auto phase = [&](bool post, const auto &frameFor, const auto &assign) {
+		for (const auto *root : plan.roots) {
+			if (!Bunny::RunResolvedPhasedCommandList(plan.programs->graphics, *root, post, frameFor,
+				[](const auto &) { return true; }, assign, 0, Bunny::RunNamedCpuChild{}))
+				break;
+		}
+	};
+	RunIndirectScalarCommands(plan.generation, nullptr, state.callNumbers, type, argumentOffset, issueGame, phase);
+}
+
+void DX12RunIndirectDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &state, UINT64 argumentOffset, const std::function<void()> &issueGame)
+{
+	const auto *regex = plan.LinkedRegex(state.boundExplicitStages);
+	if (!plan.directIndirectScalar || (regex && !regex->indirectScalar) ||
+		(!plan.direct && (!regex || regex->roots.empty()))) {
+		issueGame();
+		return;
+	}
+	const auto phase = [&](bool post, const auto &frameFor, const auto &assign) {
+		const auto run = [&](const std::wstring *root) {
+			return Bunny::RunPhasedCommandList(plan.programs->lists, *root, post, frameFor,
+				[](const auto &) { return true; }, assign, 0, Bunny::RunNamedCpuChild{});
+		};
+		if (plan.direct && !run(plan.direct))
+			return;
+		if (regex)
+			for (const auto *root : regex->roots)
+				if (!run(root))
+					break;
+	};
+	RunIndirectScalarCommands(plan.generation, list, state.callNumbers, DrawCall::DispatchIndirect, argumentOffset, issueGame, phase);
+}
+
 void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
 	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const DX12GameDispatch &issueGame)
 {
-	const bool linkRegex = (explicitStages & (1u << DX12ShaderFixIndex::compute)) == 0;
-	const auto &regex = (explicitStages & DX12BoundDxilRegexBit(DX12ShaderFixIndex::compute)) && plan.dxilPatchRegex ?
-		*plan.dxilPatchRegex : plan.regex;
-	if (!plan.direct && (!linkRegex || regex.empty())) {
+	const auto *regex = plan.LinkedRegex(explicitStages);
+	if ((!plan.direct && (!regex || regex->roots.empty())) || !DX12CommandPhaseCurrent(plan.generation)) {
 		issueGame(nullptr);
 		return;
 	}
@@ -507,8 +758,8 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			preSkinFailed = true;
 			return;
 		}
-		if (linkRegex)
-			for (const auto *root : regex)
+		if (regex)
+			for (const auto *root : regex->roots)
 				if (!run(*root))
 					break;
 	};
@@ -528,7 +779,8 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			issueGame(&bound);
 		}
 	}
-	phase(true);
+	if (DX12CommandPhaseCurrent(plan.generation))
+		phase(true);
 	if (plan.preSkin && preSkinFailed)
 		plan.preSkin->output = {};
 	if (pendingUavWrites)

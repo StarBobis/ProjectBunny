@@ -53,6 +53,10 @@ draw = 3, 0
 
 独立 Present 绘制使用单采样后备缓冲，只有 `sample_mask` 的最低一位决定该采样是否可写。光栅化默认使用实心填充，正面按顺时针判断。
 
+图形状态中支持表达式的开关和深度偏移值使用 `[Constants]` 的变量声明值。比如先写 `global $depth = 1`，再写 `$depth = 0`，那么 `depth_enable = $depth` 仍然开启。普通赋值和保存的用户设置在这些图形状态求值后才生效。
+
+同一节中，先计算 `alpha_to_coverage`、深度和模板开关，再计算光栅化设置，最后计算 `max_executions_per_frame`。如果多项使用 `random()`，调整这些键的书写顺序不会改变取样次序。每帧执行次数也取本节第一条非空设置，包括带命名空间的配置。
+
 `depth_clip_enable` 取节内第一条非空设置。省略或值无效时，游戏绘制沿用调用者的深度裁剪设置，独立 Present 绘制默认开启深度裁剪。
 
 两个线条开关分别取第一条非空设置，支持加载时布尔表达式。省略或值无效时，游戏绘制沿用调用者相应设置，独立 Present 的两项默认均关闭。它们只选择线条的光栅化算法，渲染目标的采样数仍由游戏或后备缓冲决定。[微软 D3D12 光栅化说明](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_rasterizer_desc)
@@ -63,7 +67,47 @@ draw = 3, 0
 
 游戏管线启用动态深度偏移时，显式配置了以上任一偏移值的自定义绘制会跳过，以保留游戏通过 `RSSetDepthBias` 设置的当前值。[DirectX 动态深度偏移规范](https://microsoft.github.io/DirectX-Specs/d3d/VulkanOn12.html#depth-bias-state)
 
-深度、模板、采样器和逐目标混合的完整 DX11 状态集合不视为兼容。需要这些状态时，先核对当前执行路径，避免得到默认状态却误以为配置生效。
+### 游戏绘制的深度和模板测试
+
+在游戏绘制调用的图形 CustomShader 中，可以单独覆盖以下设置。它们也适用于 `scope = caller`。独立 Present 使用仅颜色的后备缓冲，深度和模板测试保持关闭。
+
+| 字段 | 设置 |
+| --- | --- |
+| `depth_enable` | 开关深度测试。关闭后也不会写入深度 |
+| `depth_write_mask` | `zero` 禁止写入，`all` 允许写入。可带 `D3D11_DEPTH_WRITE_MASK_` 前缀 |
+| `depth_func` | `never`、`less`、`equal`、`less_equal`、`greater`、`not_equal`、`greater_equal` 或 `always`。可带 `D3D11_COMPARISON_` 前缀 |
+| `stencil_enable` | 开关模板测试。开启时需要带模板的深度缓冲，参考值取自游戏当前设置 |
+| `stencil_read_mask` | 选择模板比较使用的位。例如 `0F` 只比较低四位，`00` 使比较双方的值都变成零 |
+| `stencil_write_mask` | 选择模板操作可以改写的位。例如 `F0` 仅允许改写高四位，`00` 保留原模板值 |
+| `stencil_front`、`stencil_back` | 分别设置正面、背面的模板比较和操作。省略的一面沿用游戏设置 |
+
+如果游戏原本关闭某项测试，管线中可能没有有效的比较函数或模板操作。重新开启时，缺少的深度比较使用 `less`，模板比较使用 `always`，模板操作使用 `keep`。已有的有效设置和零掩码保持不变。
+
+两个模板掩码均按十六进制读取，`0x` 前缀可省略，取最低 8 位。显式指定的掩码同时作用于正面和背面。若游戏分别设置了正面和背面掩码，省略或写错的那一项仍分别沿用原值。首个非空值无效时，每次加载只对该项警告一次。设置掩码不会自动开启模板测试。
+
+每项取节内第一条非空设置，后续同名设置不会生效。深度设置和模板开关在省略或无效时沿用调用者设置。两个开关支持 `on/off`、`yes/no`、`true/false`、`1/0` 和加载时求值的布尔表达式。按 F10 重载后重新求值。
+
+`stencil_front` 和 `stencil_back` 都按 **比较函数、模板与深度均通过时的操作、仅深度失败时的操作、模板失败时的操作** 顺序填写。比较函数与 `depth_func` 相同。操作可用 `keep`、`zero`、`replace`、`incr_sat`、`decr_sat`、`invert`、`incr`、`decr`，可带 `D3D11_STENCIL_OP_` 前缀。设置这些操作不会自动开启模板测试。
+
+例如，以下配置在正面通过深度测试时将当前模板参考值写入允许修改的位，背面保留原有比较和操作。
+
+```ini
+stencil_enable = on
+stencil_front = always replace keep keep
+```
+
+每面只读取前四项。单个操作无效时，仅该操作改用 `keep` 并告警。缺项、单项超过 31 个字符或比较函数无效时，加载会告警。若绘制时开启了模板测试（包括沿用游戏的开启状态），整组深度和模板设置都会恢复默认值。此时关闭模板测试，有深度缓冲时使用 `less` 比较并允许写入深度。若模板测试本来就关闭，则保留指定的深度设置。
+
+DX12 省略某一面时沿用游戏中该面的设置，与 DX11 的 `depth_stencil_state_merge = true` 一致。DX11 未合并状态时，开启模板测试但省略一面也可能触发整组回退。跨版本配置建议明确写出两面。
+
+例如，要按游戏当前的深度比较规则绘制一层颜色，同时保留原深度，可在图形元素里加上这两行。
+
+```ini
+depth_enable = on
+depth_write_mask = zero
+```
+
+采样器和逐目标混合仍只支持部分 DX11 设置。
 
 ## 沿用调用者的图形管线
 
@@ -80,7 +124,7 @@ drawindexed = from_caller
 
 像素着色器的输入签名和资源寄存器须与继承的顶点输出及根签名相容。该调用沿用已经绑定的渲染目标。管线创建失败时跳过这条自定义绘制，后续绘制继续使用游戏原管线。
 
-游戏绘制中的 CustomShader 省略 `alpha_to_coverage` 或设置值无效时，沿用游戏管线的设置。在支持多重采样的颜色目标上，开启后 alpha 为 0 的片元会保留目标原色，alpha 为 1 的片元覆盖全部原本可写的采样。独立 Present 图形元素默认关闭该选项。
+`alpha_to_coverage` 取节内第一条非空设置。省略或设置值无效时，游戏绘制沿用调用者的设置，独立 Present 图形元素默认关闭该选项。在支持多重采样的颜色目标上，开启后 alpha 为 0 的片元会保留目标原色，alpha 为 1 的片元覆盖全部原本可写的采样。
 
 `sample_mask` 为零时所有采样都保留原色。同一节取第一次非空设置。省略该项或十六进制值无效时，游戏绘制沿用调用者的掩码，独立 Present 绘制默认开放所有采样。
 
@@ -256,11 +300,41 @@ filename = layer-indices.buf
 
 若子表执行 `handling = abort`，之前记录的绘制保留，中止会返回到发起调用的图形覆盖。`max_executions_per_frame` 按 CustomShader 调用次数计数。
 
+### 在游戏绘制中更新全局变量
+
+从游戏的图形覆盖调用 VS/PS CustomShader 时，着色器和它的普通命名子表可以给 `[Constants]` 中声明的全局变量赋值。下面的例子在每次调用时递增计数，只在第一次调用时绘制。调用方可以在 `run` 返回后读取 `$last_layer`。
+
+```ini
+[Constants]
+global $layers = 0
+global $last_layer = 0
+
+[CustomShaderLayer]
+vs = layer-vs.hlsl
+ps = layer-ps.hlsl
+pre $layers = $layers + 1
+if $layers == 1
+    draw = 3, 0
+endif
+post $last_layer = $layers
+```
+
+无前缀赋值和 `pre` 赋值在前半段按顺序执行，`post` 在后半段执行。两个阶段都在这次调用内完成。变量在录制时更新，后续条件和绘制参数立即看到新值。即使条件跳过了绘制，已经执行的赋值也会保留。重复提交同一份录制不会重复赋值。
+
+本段中已执行的 `local` 声明优先于同名全局变量。着色器和各子表的局部变量相互隔离，同一段的前后两阶段共享本次调用的局部值。分支内的变量只在对应分支中有效，见[在绘制前后共用局部变量](./command-lists.md#在绘制前后共用局部变量)。包含文件先查本命名空间，再查全局，也可用 `$\Mod Name.ini\layers` 指定完整名称。`global persist` 变量的值改变后，按已有的用户设置保存规则写回。
+
+这个游戏图形入口会跳过写入未声明目标或 `locked` 全局变量的赋值。右侧引用未声明变量、未知名称或表达式不完整时，也会跳过该次赋值。其他命令在运行时写出的临时名称不能代替全局声明。
+
+例如，`local $layers = 1 +` 的初值不完整，局部声明会被忽略。紧跟的 `$layers = $layers + 1` 仍会更新示例中的全局变量。若先成功声明了 `local $layers = 2`，再写 `$layers = 1 +`，局部值仍是 2，全局值不变。
+
 ### 在游戏绘制中提前结束命令列表
 
 从图形 `ShaderOverride` 或 `ShaderRegex` 调用命名列表时，`handling = abort` 会结束当前阶段的调用链。下面的着色器先绘制一次。当 `$stop` 为真时，它跳过自己的后续命令、父列表的 `handling = skip`，以及链接到同一游戏着色器的后续 ShaderRegex 命令，原游戏绘制继续执行。
 
 ```ini
+[Constants]
+global $stop = 1
+
 [CommandListLayer]
 run = CustomShaderLayer
 handling = skip
@@ -274,7 +348,9 @@ if $stop
 endif
 ```
 
-在相应的 `ShaderOverride` 中用 `pre run = CommandListLayer` 调用。将 `handling = skip` 写在 `run` 之前，则中止后仍跳过原绘制。已经记录的绘制会保留；只有实际调用的 CustomShader 才消耗 `max_executions_per_frame`。其他着色阶段和原游戏绘制后的 `post` 命令各自执行。要在 `post` 中结束当前调用链，可写 `post handling = abort`。
+在相应的 `ShaderOverride` 中用 `pre run = CommandListLayer` 调用。将 `handling = skip` 写在 `run` 之前，则中止后仍跳过原绘制。已经记录的绘制和已执行的赋值会保留。只有实际调用的 CustomShader 才消耗 `max_executions_per_frame`。
+
+`pre` 中止会跳过这次 CustomShader 自身的 `post`。正常进入 `post` 时，它也在原游戏绘制之前执行。若把例子中的命令改为 `post handling = abort`，它会在着色器的后半段中止，并跳过父列表尚未执行的 `handling = skip`。其他着色阶段和游戏绘制后独立发起的 `post` 命令仍可执行。
 
 ## 录制期计算缓冲区和原生输入
 

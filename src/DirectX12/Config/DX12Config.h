@@ -27,6 +27,7 @@
 #include <bit>
 #include <cwctype>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -659,6 +660,8 @@ class CommandListAction
 {
 public:
 	CommandListActionKind kind = CommandListActionKind::Run;
+	// Pairs pre branch locals with their declaration sites in post. Zero means no handoff.
+	uint32_t branchLocalSlot = 0;
 	std::wstring commandList;
 	CommandListTarget target;
 	std::wstring resource;
@@ -851,7 +854,8 @@ public:
 		const IniEntry &entry, CommandListAction *action);
 	static void ParseSections(const IniDocument &ini, CommandListMap *commandLists,
 		std::optional<unsigned> huntingMode = {}, std::vector<std::wstring> *warnings = nullptr,
-		MigotoCommandVmUtils::GlobalVariables *declarations = nullptr);
+		MigotoCommandVmUtils::GlobalVariables *declarations = nullptr,
+		const std::function<void(const CommandListConfig &)> &onCustomShader = {});
 };
 
 
@@ -1025,6 +1029,8 @@ static bool IsRenderStateKey(const std::wstring &value)
 		value == L"scope" || value == L"alpha" || value == L"front" || value == L"fill" ||
 		value == L"sample_mask" || value == L"alpha_to_coverage" || value == L"depth_enable" || value == L"depth_write_mask" ||
 		value == L"depth_func" || value == L"depth_clip_enable" || value == L"stencil_enable" ||
+		value == L"stencil_read_mask" || value == L"stencil_write_mask" ||
+		value == L"stencil_front" || value == L"stencil_back" ||
 		value == L"depth_bias" || value == L"depth_bias_clamp" || value == L"slope_scaled_depth_bias" ||
 		value == L"multisample_enable" || value == L"antialiased_line_enable" ||
 		value.starts_with(L"blend_factor[");
@@ -1736,8 +1742,104 @@ inline bool MigotoCommandListParser::ParseSectionAction(const IniEntry &entry, C
 	return true;
 }
 
+// Check scalar writes while the INI declaration snapshot is still available.
+// Walk both arms without evaluating conditions, random() or any draw operands.
+class CommandListDeclarations
+{
+	using Vm = MigotoCommandVmUtils;
+	std::vector<std::unordered_map<std::wstring, double>> scopes;
+	Vm::GlobalVariables *globals;
+
+	Vm::ExpressionContext Context(std::wstring_view iniNamespace)
+	{
+		Vm::ExpressionContext context;
+		context.initializing = globals;
+		context.localScopes = &scopes;
+		context.iniNamespace = iniNamespace;
+		context.requireDeclaredVariables = globals != nullptr;
+		return context;
+	}
+
+public:
+	explicit CommandListDeclarations(Vm::GlobalVariables *declarations) : globals(declarations) {}
+
+	bool AcceptNamedAction(const CommandListAction &action, bool post = false)
+	{
+		if (action.kind == CommandListActionKind::VariableAssignment)
+			return ValidAssignment(action.key, action.value, action.iniNamespace);
+		if (action.kind == CommandListActionKind::PostVariableAssignment) {
+			// The flat parser retains the prefix. IniParams such as post x87
+			// are not user variables and do not require a declaration.
+			const auto name = Vm::ExtractVariableName(action.key);
+			return name.empty() || ValidAssignment(name, action.value, action.iniNamespace);
+		}
+		// The declaration is in scope for later statements in either phase.
+		return (post && action.kind != CommandListActionKind::LocalVariableAssignment) || Observe(action);
+	}
+
+	bool IsLocal(const std::wstring &name, std::wstring_view iniNamespace)
+	{
+		return Vm::FindLocal(Context(iniNamespace), name) != nullptr;
+	}
+
+	bool ValidAssignment(const std::wstring &name, const std::wstring &value, std::wstring_view iniNamespace)
+	{
+		if (value.empty())
+			return false;
+		// DX11 reads a destination as a whole argument. An included file may
+		// have spaces in any directory. Require an exact declaration below.
+		if (globals && name.starts_with(L"$\\")) {
+			const auto leaf = name.rfind(L'\\');
+			if (leaf <= 2 || !migoto::ValidVariableName(L"$" + name.substr(leaf + 1)))
+				return false;
+		} else if (!migoto::ValidScalarVariableName(name)) {
+			return false;
+		}
+		if (globals && !IsLocal(name, iniNamespace)) {
+			const auto target = Vm::FindGlobal(*globals, name, iniNamespace);
+			if (target == globals->values.end() || globals->locked.contains(target->first))
+				return false;
+		}
+		return Vm::ExpressionParser::ValidSyntax(value, Context(iniNamespace));
+	}
+
+	bool Observe(const CommandListAction &action)
+	{
+		const auto &key = action.key;
+		if (action.kind == CommandListActionKind::ControlFlow) {
+			if (key.starts_with(L"if ")) {
+				if (scopes.empty())
+					scopes.emplace_back();
+				scopes.emplace_back();
+			} else if (scopes.size() > 1) {
+				if (key == L"endif")
+					scopes.pop_back();
+				else if (key == L"else" || key.starts_with(L"elif ") || key.starts_with(L"else if "))
+					scopes.back().clear();
+			}
+		} else if (action.kind == CommandListActionKind::LocalVariableAssignment) {
+			const auto name = Vm::ExtractVariableName(key);
+			if (!migoto::ValidVariableName(name) || IsLocal(name, action.iniNamespace))
+				return false;
+			if (scopes.empty())
+				scopes.emplace_back();
+			// DX11 binds the destination before parsing its initializer. Rejecting
+			// that expression also removes the declaration from the current arm.
+			auto &locals = scopes.back();
+			const auto it = locals.try_emplace(action.iniNamespace.empty() ? name :
+				migoto::NamespacedVariable(name, action.iniNamespace)).first;
+			if (!action.value.empty() && !Vm::ExpressionParser::ValidSyntax(action.value, Context(action.iniNamespace))) {
+				locals.erase(it);
+				return false;
+			}
+		}
+		return true;
+	}
+};
+
 inline void MigotoCommandListParser::ParseSections(const IniDocument &ini, CommandListMap *commandLists,
-	std::optional<unsigned> huntingMode, std::vector<std::wstring> *warnings, MigotoCommandVmUtils::GlobalVariables *declarations)
+	std::optional<unsigned> huntingMode, std::vector<std::wstring> *warnings, MigotoCommandVmUtils::GlobalVariables *declarations,
+	const std::function<void(const CommandListConfig &)> &onCustomShader)
 {
 	if (!commandLists)
 		return;
@@ -1748,20 +1850,43 @@ inline void MigotoCommandListParser::ParseSections(const IniDocument &ini, Comma
 			continue;
 
 		CommandListConfig config;
-		if (IsCustomShaderName(section.name))
-			config.frameLimit = ReadFrameLimit(section.FindGlobalSetting(L"max_executions_per_frame"), huntingMode, declarations, warnings);
 		config.section = section.name;
 		config.originalSection = section.originalName.empty() ? section.name : section.originalName;
 		config.sourcePath = section.sourcePath;
 		config.sourceDir = section.sourceDir;
 		config.iniNamespace = section.iniNamespace;
 
-		for (const IniEntry &entry : section.entries) {
+		const bool namedList = MigotoCommandListParserText::StartsWithI(section.name, L"CommandList") ||
+			MigotoCommandListParserText::StartsWithI(section.name, L"BuiltInCommandList");
+		CommandListDeclarations scope(declarations);
+		const auto append = [&](const IniEntry &entry) {
 			CommandListAction action;
-			if (ParseSectionAction(entry, action, section.name, &ini))
+			if (ParseSectionAction(entry, action, section.name, &ini) && (!namedList || scope.AcceptNamedAction(action)))
 				config.actions.push_back(std::move(action));
+		};
+		for (const IniEntry &entry : section.entries) {
+			// Phased lists consume their own prefix. Normalize only scalar writes
+			// in the flat list here, leaving other pre commands to their parsers.
+			if (!namedList || !entry.hasEquals || _wcsnicmp(entry.key.c_str(), L"pre ", 4)) {
+				append(entry);
+				continue;
+			}
+			auto name = IniDocumentText::ToLower(IniDocumentText::Trim(entry.key.substr(4)));
+			if (!name.starts_with(L"$")) {
+				append(entry);
+				continue;
+			}
+			auto normalized = entry;
+			normalized.key = std::move(name);
+			append(normalized);
 		}
 
+		if (IsCustomShaderName(section.name)) {
+			// DX11 samples random() in shader state before this section's execution limit.
+			if (onCustomShader)
+				onCustomShader(config);
+			config.frameLimit = ReadFrameLimit(section.FindFirstSetting(L"max_executions_per_frame"), huntingMode, declarations, warnings);
+		}
 		(*commandLists)[config.section] = config;
 		if (section.iniNamespace.empty())
 			(*commandLists)[config.originalSection] = config;
@@ -1786,6 +1911,7 @@ struct IniNumericParseContext
 {
 	std::optional<unsigned> huntingMode;
 	MigotoCommandVmUtils::GlobalVariables *declarations = nullptr;
+	std::vector<std::wstring> *warnings = nullptr;
 };
 
 inline float ReadShaderFilterIndex(const IniEntry &entry, std::vector<std::wstring> *warnings,
@@ -2906,6 +3032,8 @@ public:
 	bool hasArraySize = false;
 	bool negativeArraySize = false;
 	bool hasByteWidth = false;
+	// Without a recognized flag, keep automatic UAV selection and the legacy RW-only clear rule.
+	std::optional<bool> bufferUavBinding;
 	bool recordingComputeResource = false;
 	bool publishRecordingComputeBuffer = false;
 	bool fullWriteComputeBuffer = false;
@@ -2918,6 +3046,14 @@ struct FileTextureSlot {
 	bool readTemplate = false;
 	bool physicalDestination = false;
 	uint32_t matchFormat = UINT32_MAX;
+
+	void Clear(uint32_t inheritedFormat)
+	{
+		// DX11 unbinds the view but keeps the selected resource's metadata.
+		if (!published)
+			matchFormat = inheritedFormat;
+		published = nullptr;
+	}
 };
 
 struct FileTexturePool {
@@ -2931,9 +3067,43 @@ struct FileTexturePool {
 	std::optional<std::shared_ptr<const DX12TextureView>> broadcast;
 	bool allDestinations = false;
 	uint32_t broadcastMatchFormat = UINT32_MAX;
+
+	// DX11 enumerates integer physical positions through the float pool API.
+	static bool BroadcastReaches(size_t index)
+	{
+		return static_cast<size_t>(static_cast<float>(index)) == index;
+	}
+
+	// A metadata query must not register a file, warm a template or create a slot.
+	const std::shared_ptr<const DX12TextureView> *ReadSlot(std::optional<size_t> slot, uint32_t &format) const
+	{
+		if (slot) {
+			const auto found = views.find(*slot);
+			if (found != views.end() && found->second.published) {
+				format = found->second.matchFormat;
+				return &*found->second.published;
+			}
+			if (broadcast && BroadcastReaches(*slot)) {
+				format = broadcastMatchFormat;
+				return &*broadcast;
+			}
+		}
+		format = resource.matchFormat;
+		return nullptr;
+	}
+
+	uint32_t ReadMatchFormat(float index)
+	{
+		const auto slot = fifo ? fifo->Select(index, false) : migoto::RingPoolSlot(index, size);
+		if (!slot && !fifo)
+			return UINT32_MAX;
+		uint32_t format;
+		ReadSlot(slot, format);
+		return format;
+	}
 };
 
-using FileTexturePoolMap = std::unordered_map<std::wstring, FileTexturePool>;
+using FileTexturePoolMap = std::unordered_map<std::wstring, std::shared_ptr<FileTexturePool>>;
 
 class MigotoResourceParser
 {
@@ -2949,6 +3119,29 @@ public:
 class MigotoResourceParserText
 {
 public:
+	static std::optional<bool> ParseBufferUavBinding(const IniEntry &entry, std::vector<std::wstring> &warnings)
+	{
+		using Bind = CustomResourceBindFlags;
+		Bind flags = Bind::INVALID;
+		// Match ParseResourceSection's input limit and space-only separators.
+		wchar_t values[MAX_PATH];
+		if (wcsncpy_s(values, entry.value.c_str(), _TRUNCATE))
+			warnings.push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+				L" bind_flags exceeds MAX_PATH, value truncated");
+		wchar_t *context = nullptr;
+		for (auto *name = wcstok_s(values, L" ", &context); name; name = wcstok_s(nullptr, L" ", &context)) {
+			const auto flag = lookup_enum_val(CustomResourceBindFlagNames, static_cast<const wchar_t *>(name), Bind::INVALID);
+			if (flag == Bind::INVALID)
+				warnings.push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+					L" unknown bind_flags option: " + name);
+			flags |= flag;
+		}
+		// DX11 replaces inferred bindings only when at least one option was recognized.
+		if (flags == Bind::INVALID)
+			return {};
+		return (flags & Bind::UNORDERED_ACCESS) != 0;
+	}
+
 static bool ParseUInt(const std::wstring &text, uint32_t *value)
 {
 	if (!value)
@@ -3162,11 +3355,17 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 			if ((type.empty() || type == L"texture" || type == L"texture2d") && config.data.empty() && !config.recordingComputeResource) {
 				const auto targets = isStatic ? std::make_shared<std::unordered_set<size_t>>() : nullptr;
 				section.fileTexturePool = FileTexturePoolIndex{static_cast<uint32_t>(poolSize), targets};
-				pools->emplace(IniDocumentText::ToLower(section.name), FileTexturePool{static_cast<uint32_t>(poolSize), std::move(config),
-					isFifo ? std::make_unique<TextureFifo>(poolSize, allocateOnRead) : nullptr, targets, resetElementType, {}});
+				pools->emplace(IniDocumentText::ToLower(section.name), std::make_shared<FileTexturePool>(FileTexturePool{static_cast<uint32_t>(poolSize), std::move(config),
+					isFifo ? std::make_unique<TextureFifo>(poolSize, allocateOnRead) : nullptr, targets, resetElementType, {}}));
 			}
-		} else
+		} else {
+			if (const auto *flags = section.FindFirstSetting(L"bind_flags")) {
+				const auto type = IniDocumentText::ToLower(config.type);
+				if (type == L"buffer" || type == L"structuredbuffer" || type == L"rwbuffer" || type == L"rwstructuredbuffer")
+					config.bufferUavBinding = MigotoResourceParserText::ParseBufferUavBinding(*flags, warnings);
+			}
 			resources[section.name] = std::move(config);
+		}
 	}
 	if (!limits.empty())
 		for (const auto *section : sections)

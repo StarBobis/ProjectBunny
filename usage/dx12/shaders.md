@@ -8,9 +8,15 @@ hash = 0123456789abcdef
 CheckTextureOverride = ps-t0
 ```
 
-Hash 使用 64 位着色器标识。也可用 `handling = skip` 跳过命中着色器的操作，或在命中时调用命令列表。
+Hash 使用 64 位着色器标识。命中后可以调用命令列表。对直接绘制和直接派发，`handling = skip` 可跳过游戏的原始调用。
 
 一次绘制同时命中多个图形着色器时，按 VS → HS → DS → GS → PS 执行对应的覆盖命令。计算派发按 CS 匹配。同一着色器可能被多个物体共用。要限定到部件，结合资源检查与 TextureOverride 的绘制条件。
+
+### 间接绘制与派发
+
+游戏通过 [`ExecuteIndirect`](./runtime-values#executeindirect) 发出绘制或派发时，只有已登记且以 Draw、DrawIndexed 或 Dispatch 结束的命令签名会触发普通 ShaderOverride 和 ShaderRegex 命令。可使用标量赋值、条件和命名 CommandList。
+
+只要参与本次匹配的命令中出现 `handling = skip`、`checktextureoverride` 等不支持的操作，整组普通 pre 和 post 命令都会跳过，游戏的原始调用仍会执行。这个检查也覆盖命名列表和未进入的条件分支。[蒙皮覆盖](./texture-overrides#计算输出替换)单独处理。
 
 ### 计算派发的前后命令
 
@@ -29,7 +35,7 @@ endif
 post $last_groups = $groups
 ```
 
-`handling = skip` 生效后，post 仍会运行。`pre handling = abort` 会结束本次前置命令链，包括尚未执行的后续正则组。原始派发是否执行取决于此前是否已经执行过 `skip`。
+直接派发的 `handling = skip` 生效后，post 仍会运行。`pre handling = abort` 会结束本次前置命令链，包括尚未执行的后续正则组。原始派发是否执行取决于此前是否已经执行过 `skip`。
 
 要用游戏当前的 CS 和绑定资源再派发一次，可在上述哈希段、计算正则组或它们运行的 CommandList 中写 `dispatch = x, y, z`。三个参数按命令所在位置求值，小数向零取整，每个方向允许 0 到 65535。零组为空派发，越界和非有限值会跳过该条命令。`draw = from_caller` 会使用游戏原始的三个线程组数。
 
@@ -333,6 +339,8 @@ endif
 `filter_index` 也接受数值表达式。引用 `[Constants]` 中的全局变量时，它读取本次加载的声明初值。例如，声明 `$bias = -4` 后，`filter_index = $bias - 2.25` 得到 `-6.25`。之后在命令列表里修改 `$bias` 会影响运行时变量，索引保持到下次重新加载。
 
 按哈希指定的 `filter_index` 优先。若该阶段没有直接指定索引，首个提供索引的匹配正则组生效，顺序与正则替换相同。只含 `filter_index` 的组也能提供索引。显式 ShaderFixes 会屏蔽对应阶段的正则索引，直接按原始哈希指定的索引仍可读取。按 F10 后，命令用新规则查询各自命令列表上已绑定的阶段。
+
+图形 `[ShaderOverride]` 和 `[ShaderRegex]` 主节可直接写 `post $last_ps = ps`，在该次绘制的 post 阶段将像素着色器索引保存到已声明的全局变量。同一个正则组同时匹配多个图形阶段时，这条赋值只执行一次。
 
 | 当前阶段 | 表达式读数 |
 |---|---|

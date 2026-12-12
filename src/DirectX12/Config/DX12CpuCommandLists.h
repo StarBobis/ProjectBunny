@@ -2,6 +2,8 @@
 
 #include "DX12Config.h"
 #include "IniCommandListPhases.h"
+#include <type_traits>
+#include <utility>
 
 namespace Bunny {
 
@@ -12,6 +14,7 @@ inline constexpr unsigned MaxCommandListDepth = 16;
 
 struct PhasedCommandList {
 	std::vector<CommandListAction> pre, post;
+	uint32_t sectionLocalSlot = 0;
 };
 
 using ShaderDrawLists = std::unordered_map<std::wstring, PhasedCommandList>;
@@ -22,6 +25,8 @@ struct GameShaderDrawBody {
 	bool callsChildren = false;
 	bool needsObservedIa = false;
 	bool drawsIndexed = false;
+	// Keys belong to lists. Empty targets may only update an active section local.
+	std::unordered_map<const CommandListAction *, std::wstring> assignments;
 };
 
 struct DynamicShaderDrawProgram {
@@ -35,28 +40,124 @@ struct DynamicShaderDrawRoot {
 };
 
 struct DynamicShaderDrawMatch {
+	struct LocalFrame;
+	std::vector<LocalFrame> postLocals;
 	std::shared_ptr<const DynamicShaderDrawProgram> program;
 	std::vector<DynamicShaderDrawRoot> roots;
 	uint64_t generation = 0;
 	bool hasPost = false;
 };
 
+// Inline graphics commands borrow their caller's VM. Only the saved branch
+// locals belong to the pre/post pair, just as for a named command list.
+class PhasedBranchLocals {
+	using State = MigotoCommandVmUtils::State;
+	// Keep the open scope's index until the arm exits, including via a child abort.
+	struct Slot {
+		size_t depth = SIZE_MAX;
+		std::optional<std::unordered_map<std::wstring, double>> values;
+
+		void Save(State &vm)
+		{
+			if (depth < vm.localScopes.size())
+				values.emplace(std::move(vm.localScopes[depth]));
+			depth = SIZE_MAX;
+		}
+	};
+	std::vector<Slot> slots;
+
+	void Track(State &vm, const CommandListAction &action)
+	{
+		const auto slot = action.branchLocalSlot;
+		if (slots.size() < slot)
+			slots.resize(slot);
+		if (action.kind == CommandListActionKind::LocalVariableAssignment)
+			slots[slot - 1].depth = vm.branches.back().scopeDepth;
+		else
+			slots[slot - 1].Save(vm);
+	}
+
+	void Restore(State &vm, const CommandListAction &action) const
+	{
+		if (vm.localScopes.empty() || (!vm.branches.empty() && vm.localScopes.size() == vm.branches.back().scopeDepth))
+			vm.PushLocalScope();
+		// Post can enter an arm skipped by pre. Its uninitialised local must
+		// still shadow a same-named global without running the initializer.
+		auto &value = vm.localScopes.back()[action.key];
+		const auto index = action.branchLocalSlot - 1;
+		if (index < slots.size() && slots[index].values) {
+			const auto &locals = *slots[index].values;
+			if (const auto it = locals.find(action.key); it != locals.end())
+				value = it->second;
+		}
+	}
+
+public:
+	bool empty() const noexcept { return slots.empty(); }
+	void Clear() { slots.clear(); }
+
+	// Earlier post actions bind before a later section-local declaration.
+	// Reintroduce pre values at those declarations, as for branch locals.
+	void BeginPost(State &vm, const PhasedCommandList &body)
+	{
+		const auto slot = body.sectionLocalSlot;
+		if (!slot || vm.localScopes.empty())
+			return;
+		if (slots.size() < slot)
+			slots.resize(slot);
+		slots[slot - 1].values.emplace(std::move(vm.localScopes.back()));
+		vm.localScopes.back().clear();
+	}
+
+	void SaveOpen(State &vm)
+	{
+		for (auto &slot : slots)
+			slot.Save(vm);
+	}
+
+	// Only synthetic post imports are consumed. Pre declarations and branch
+	// exits still need the normal VM action after tracking their scope.
+	bool HandleAction(State &vm, const CommandListAction &action, bool post)
+	{
+		if (!action.branchLocalSlot)
+			return false;
+		if (vm.Active()) {
+			if (post)
+				Restore(vm, action);
+			else if (!vm.branches.empty())
+				Track(vm, action);
+		}
+		return post;
+	}
+};
+
 struct CommandListExecution {
 	MigotoCommandVmUtils::State vm;
 	bool running = false;
+	PhasedBranchLocals branchLocals;
 };
 
 struct CpuCommandList : PhasedCommandList, CommandListExecution {};
 
 using CpuCommandLists = std::unordered_map<std::wstring, CpuCommandList>;
 
-inline void PruneEmptyCpuBranches(std::vector<CommandListAction> &actions)
+// The cached PSO match records eligible sections only. Values belong to a
+// private copy for one draw and never retain the pre executor's VM callbacks.
+struct DynamicShaderDrawMatch::LocalFrame {
+	const PhasedCommandList *body;
+	std::optional<std::unordered_map<std::wstring, double>> section;
+	decltype(CommandListExecution::branchLocals) branches;
+};
+
+inline void PruneEmptyCpuBranches(std::vector<CommandListAction> &actions, bool post = false)
 {
 	std::vector<size_t> starts;
 	size_t out = 0, lastEffect = 0;
 	for (auto &action : actions) {
 		if (action.kind != CommandListActionKind::ControlFlow) {
-			lastEffect = out + 1;
+			// An imported local alone must not make post evaluate the condition.
+			if (!post || !action.branchLocalSlot)
+				lastEffect = out + 1;
 		} else if (action.key.starts_with(L"if ")) {
 			starts.push_back(out);
 		} else if (action.key == L"endif" && !starts.empty()) {
@@ -79,9 +180,11 @@ inline bool IsCpuCustomShader(const std::wstring &name)
 	return IsCustomShaderName(name);
 }
 
-template<class Lists, class AcceptSection, class AcceptAction>
+template<class Lists, class AcceptSection, class AcceptAction, class Inspect = std::nullptr_t>
 Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring> queue,
-	bool runCustomShaders, const AcceptSection &acceptSection, const AcceptAction &acceptAction)
+	bool runCustomShaders, const AcceptSection &acceptSection, const AcceptAction &acceptAction,
+	MigotoCommandVmUtils::GlobalVariables *namedDeclarations = nullptr,
+	const Inspect &inspect = nullptr)
 {
 	using Kind = CommandListActionKind;
 	Lists lists;
@@ -95,6 +198,13 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 		if (!inserted)
 			continue;
 		auto &body = it->second;
+		std::vector<uint32_t> branches;
+		uint32_t localSlots = 0;
+		// Check named locals in source order before splitting phases, even
+		// when no global declaration table is available during compilation.
+		std::optional<CommandListDeclarations> scope;
+		if (name.starts_with(L"commandlist") || name.starts_with(L"builtincommandlist"))
+			scope.emplace(namedDeclarations);
 		for (auto entry : section->entries) {
 			const auto key = IniDocumentText::ToLower(entry.key);
 			const bool post = key.starts_with(L"post ");
@@ -109,9 +219,15 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 			if (entry.hasEquals && IniDocumentText::ToLower(entry.key) == L"handling" &&
 				IniDocumentText::ToLower(IniDocumentText::Trim(entry.value)) == L"abort")
 				action.kind = Kind::HandlingAbort;
-			else if (!MigotoCommandListParser::ParseSectionAction(entry, action, section->name, &ini))
+			else if (!MigotoCommandListParser::ParseSectionAction(entry, action, section->name, &ini)) {
+				if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
+					inspect(body, key, nullptr);
 				continue;
-			if (!acceptAction(action))
+			}
+			// Inspect normalized source actions, before filtering or creating post imports.
+			if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
+				inspect(body, key, &action);
+			if (!acceptAction(action) || (scope && !scope->AcceptNamedAction(action, post)))
 				continue;
 			// DX11 parses static global declarations before it splits commands into phases.
 			if (explicitPhase && action.kind == Kind::VariableAssignment &&
@@ -128,10 +244,72 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 			const bool inheritedRun = action.kind == Kind::Run && !shaderRun;
 			if (!explicitPhase && (action.kind == Kind::ControlFlow || inheritedRun || action.kind == Kind::HandlingAbort))
 				body.post.push_back(action);
+			// Assign each arm independently before the phases prune empty branches.
+			// Import at the declaration, so earlier post commands still see the global.
+			if (!explicitPhase && action.kind == Kind::ControlFlow) {
+				if (action.key.starts_with(L"if ")) {
+					branches.push_back(0);
+				} else if (!branches.empty()) {
+					action.branchLocalSlot = std::exchange(branches.back(), 0u);
+					if (action.key == L"endif")
+						branches.pop_back();
+				}
+			} else if ((!post || scope) && action.kind == Kind::LocalVariableAssignment) {
+				const auto local = MigotoCommandVmUtils::ExtractVariableName(action.key);
+				if (migoto::ValidVariableName(local)) {
+					auto &slot = branches.empty() ? body.sectionLocalSlot : branches.back();
+					if (!slot)
+						slot = ++localSlots;
+					if (!branches.empty())
+						action.branchLocalSlot = slot;
+					auto &restore = body.post.emplace_back();
+					restore.kind = Kind::LocalVariableAssignment;
+					restore.branchLocalSlot = slot;
+					restore.key = action.iniNamespace.empty() ? local : migoto::NamespacedVariable(local, action.iniNamespace);
+					if (post) {
+						// Bind post locals before subsequent pre writes. Only post
+						// executes the initializer, after restoring the pre value.
+						auto &declaration = body.pre.emplace_back();
+						declaration.kind = Kind::LocalVariableAssignment;
+						declaration.branchLocalSlot = std::exchange(action.branchLocalSlot, 0u);
+						declaration.key = action.key;
+						declaration.iniNamespace = action.iniNamespace;
+						if (action.value.empty())
+							continue;
+					}
+				}
+			}
 			(post ? body.post : body.pre).push_back(std::move(action));
 		}
 		PruneEmptyCpuBranches(body.pre);
-		PruneEmptyCpuBranches(body.post);
+		PruneEmptyCpuBranches(body.post, true);
+		// A named list may first run in post when its caller changes branches.
+		// Keep its imports so a skipped pre still shadows same-named globals.
+		// Imports alone must not create a post phase.
+		if (body.sectionLocalSlot) {
+			const auto first = std::ranges::find(body.post, 0u, &CommandListAction::branchLocalSlot);
+			if (first == body.post.end())
+				body.post.clear();
+			else if (!scope && std::ranges::find(first, body.post.end(), body.sectionLocalSlot,
+				&CommandListAction::branchLocalSlot) == body.post.end())
+				body.post.erase(body.post.begin(), first);
+		}
+		// Drop slots belonging to pre-only branches before any execution.
+		if (localSlots) {
+			std::vector<uint32_t> kept(localSlots + 1);
+			uint32_t count = 0;
+			for (auto &action : body.post) {
+				if (!action.branchLocalSlot)
+					continue;
+				auto &slot = kept[action.branchLocalSlot];
+				if (!slot)
+					slot = ++count;
+				action.branchLocalSlot = slot;
+			}
+			for (auto &action : body.pre)
+				action.branchLocalSlot = kept[action.branchLocalSlot];
+			body.sectionLocalSlot = kept[body.sectionLocalSlot];
+		}
 	}
 	return lists;
 }
@@ -174,6 +352,10 @@ struct NoPreparedCpuAction {
 	bool operator()(const List &, bool, MigotoCommandVmUtils::State &, size_t &, const CommandListAction &) const { return false; }
 };
 
+template<class Lists, class Body, class ExecutionFor, class Allow, class Apply, class Invoke, class Prepare = NoPreparedCpuAction>
+bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const ExecutionFor &executionFor,
+	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare = {});
+
 template<class Lists, class ExecutionFor, class Allow, class Apply, class Invoke, class Prepare = NoPreparedCpuAction>
 bool RunPhasedCommandList(Lists &lists, const std::wstring &name, bool post, const ExecutionFor &executionFor,
 	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare = {})
@@ -183,17 +365,36 @@ bool RunPhasedCommandList(Lists &lists, const std::wstring &name, bool post, con
 	const auto it = lists.find(IniDocumentText::ToLower(name));
 	if (it == lists.end())
 		return true;
-	const auto &actions = post ? it->second.post : it->second.pre;
+	return RunResolvedPhasedCommandList(lists, it->second, post, executionFor, allow, apply, depth, invoke, prepare);
+}
+
+// PSO roots are already linked. Child calls keep the usual depth and scope checks.
+template<class Lists, class Body, class ExecutionFor, class Allow, class Apply, class Invoke, class Prepare>
+bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const ExecutionFor &executionFor,
+	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare)
+{
+	const auto &actions = post ? commands.post : commands.pre;
 	if (actions.empty())
 		return true;
-	auto &body = executionFor(it->second);
+	auto &body = executionFor(commands);
 	if (body.running)
 		return true;
 	CpuListCallScope executing(body);
-	body.vm.branches.clear();
+	body.vm.UnwindBranches();
+	if (post)
+		body.branchLocals.BeginPost(body.vm, commands);
+	else
+		body.branchLocals.Clear();
+	const auto abortPhase = [&] {
+		if (!post)
+			body.branchLocals.SaveOpen(body.vm);
+		return false;
+	};
 	for (size_t index = 0; index < actions.size(); ++index) {
 		const auto &action = actions[index];
-		if (prepare(it->second, post, body.vm, index, action))
+		if (body.branchLocals.HandleAction(body.vm, action, post))
+			continue;
+		if (prepare(commands, post, body.vm, index, action))
 			continue;
 		if (action.kind == CommandListActionKind::ControlFlow) {
 			body.vm.ApplyControlFlow(action.rawLine.empty() ? action.key : action.rawLine, action.iniNamespace);
@@ -202,13 +403,13 @@ bool RunPhasedCommandList(Lists &lists, const std::wstring &name, bool post, con
 		if (!body.vm.Active())
 			continue;
 		if (action.kind == CommandListActionKind::HandlingAbort)
-			return false;
+			return abortPhase();
 		if (action.kind == CommandListActionKind::Run) {
 			const auto run = [&](bool childPost) {
 				return RunPhasedCommandList(lists, action.commandList, childPost, executionFor, allow, apply, depth + 1, invoke, prepare);
 			};
 			if (!invoke(action, post, run, body.vm))
-				return false;
+				return abortPhase();
 		} else {
 			apply(body.vm, action);
 		}

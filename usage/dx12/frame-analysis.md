@@ -60,6 +60,8 @@ post analyse_options = persist dump_vb
 
 在绘制或派发覆盖中写 `dump = Resource名称`，F8 实际采集的那一帧会把资源写入捕获目录。命名上传缓冲默认同时生成 `.buf` 和 `.txt`。只需要一种缓冲格式时，在目标前写 `buf` 或 `txt`。二进制保存全部资源字节，文本按完整的 16 字节寄存器显示浮点分量。
 
+如果在写入期间按 F10 重载，尚未发布的命名资源描述和缓冲文件会被丢弃。要导出重载后的资源，请重新按 F8 采集。
+
 `dump = desc Resource名称` 只生成 `.dsc`，记录该次命令实际选中的资源。缓冲描述包含分配字节数和步长，纹理描述包含原始宽高、mip 数、数组层数、DXGI 格式和采样参数。两者都包含 D3D12 对齐量、布局和资源标志。用 `dump = desc buf ResourceWeights` 或 `dump = desc dds ResourceAlbedo` 可同时保存描述与数据，两份文件使用相同的序号。即使设置了 `dump_mips = 0`，描述仍保留资源的完整尺寸。
 
 对设置了 `compute_scope = recording` 的命名缓冲，可在同一次命令列表执行中先用 `clear` 或自定义计算着色器写入，再用 `dump = desc Resource名称` 查看 GPU 工作分配。描述中的 `byte_width` 是该分配的完整字节数，`flags` 记录实际 D3D12 资源标志，允许 UAV 的位为 `0x4`。`stride` 记录底层结构化缓冲的结构大小，普通 typed 或 raw 缓冲为 0。只读命名上传缓冲的描述沿用其绑定步长。在直接命令列表中，`dump = buf Resource名称` 和 `dump = txt Resource名称` 保存执行到这条命令时的 GPU 内容。可与 `desc` 合用。后续的清除或再次写入不会改动先前的转储。新一次录制需重新写入缓冲，清空别名后该别名也会跳过。

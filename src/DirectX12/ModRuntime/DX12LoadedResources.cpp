@@ -195,6 +195,7 @@ void BuildLoadedBufferResource(
 	result->resource.byteWidth = byteWidth;
 	result->resource.stride = layout.stride;
 	result->resource.structureStride = layout.structureStride;
+	result->resource.allowBufferUav = config.bufferUavBinding.value_or(true);
 	result->resource.format = layout.format;
 	result->resource.path = path;
 	result->available = true;
@@ -340,7 +341,7 @@ bool EnsureResourceUavLocked(
 	const std::unordered_set<std::wstring> *activePreSkinSections,
 	DXGI_FORMAT format)
 {
-	if (!device || !commandList || !resource || !resource->resource)
+	if (!device || !commandList || !resource || !resource->resource || !resource->allowBufferUav)
 		return false;
 	if (!allowInactiveExplicitMatchCs &&
 	    (!activePreSkinSections ||
@@ -445,20 +446,25 @@ bool EnsureResourceSrvLocked(
 	static std::array<std::mutex, 64> viewLocks;
 	const auto shard = (reinterpret_cast<UINT_PTR>(resource) >> 4) % viewLocks.size();
 	const std::lock_guard lock(viewLocks[shard]);
-	const auto captureView = [&]() {
-		if (view) {
-			view->cpu = resource->srvCpu;
-			view->heap = resource->srvHeap;
-			view->resource = resource->srvResource ? resource->srvResource : resource->resource;
-		}
-		return true;
-	};
 	if (format != DXGI_FORMAT_UNKNOWN)
 		elementStride = DX12PsoInputLayoutUtils::FormatSize(format);
 	else if (!elementStride)
 		elementStride = resource->stride ? resource->stride : 4;
 	if (!elementStride)
 		return false;
+	// A widened pre-skin backing still exposes only the declared elements.
+	const UINT elements = static_cast<UINT>(
+		(std::min)(resource->byteWidth / elementStride, static_cast<UINT64>(UINT_MAX)));
+	const auto captureView = [&]() {
+		if (view) {
+			view->stride = elementStride;
+			view->elements = elements;
+			view->cpu = resource->srvCpu;
+			view->heap = resource->srvHeap;
+			view->resource = resource->srvResource ? resource->srvResource : resource->resource;
+		}
+		return true;
+	};
 	const UINT64 srvByteWidth = (std::max)(resource->byteWidth, minByteWidth);
 	if (resource->srvHeap && resource->srvCpu.ptr &&
 	    resource->srvStride == elementStride && resource->srvByteWidth >= srvByteWidth &&
@@ -549,8 +555,7 @@ bool EnsureResourceSrvLocked(
 	srvDesc.Format = format;
 	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	srvDesc.Buffer.FirstElement = 0;
-	srvDesc.Buffer.NumElements = static_cast<UINT>(
-		(std::min)(resource->byteWidth / elementStride, static_cast<UINT64>(UINT_MAX)));
+	srvDesc.Buffer.NumElements = elements;
 	srvDesc.Buffer.StructureByteStride = format == DXGI_FORMAT_UNKNOWN ? elementStride : 0;
 	srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
 

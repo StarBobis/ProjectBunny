@@ -95,7 +95,7 @@ this = ResourceWideImage
 
 | 字段 | 用途 |
 | --- | --- |
-| `handling = skip` | 跳过原始绘制 |
+| `handling = skip` | 跳过游戏的直接绘制 |
 | `ib`、`vbN` | 索引、顶点缓冲 |
 | `ps-tN`、`vs-tN` | 指定纹理/缓冲 SRV |
 | `this` | 替换命中的贴图资源 |
@@ -124,7 +124,7 @@ GPU 蒙皮相关路径还接受：
 
 在 `[DX12Gates]` 中启用 `descriptor_native_palette_views = 1` 后，可用 `cs_hash` 与 `match_cs_tN_hash` 选择蒙皮生产者，再用上述三个字段运行自定义蒙皮。输出资源的 `stride` 应与生成的顶点布局一致。默认继续执行游戏原生 Dispatch，供仍读取原 UAV 的其他阶段使用。仅在这些阶段也可以跳过时设置 `handling = skip`。命令列表未写入指定输出时，游戏仍会执行这次 Dispatch。
 
-这里的 `handling = skip` 只影响直接派发。游戏通过 `ExecuteIndirect` 发起间接派发时，即使命中蒙皮覆盖，原始调用仍会执行。可用 [`draw_type` 和 `indirect_offset`](./runtime-values) 识别已登记的间接派发并读取参数偏移。
+这里的 `handling = skip` 只影响直接派发。游戏通过 [`ExecuteIndirect`](./runtime-values#executeindirect) 发起间接派发时，即使命中蒙皮覆盖，原始调用仍会执行。`dispatch` 也不会改写游戏参数缓冲区中的线程组数。
 
 `match_uav_bytes` 在当前解析器中只记录存在标记，不能把它当作已经验证的精确字节筛选。先用帧分析确认实际匹配与输出路径。
 
@@ -132,7 +132,9 @@ GPU 蒙皮相关路径还接受：
 
 这类配置依赖游戏蒙皮流程。先确定输出由哪个 dispatch 生产、哪次 draw 消费，再调整输入、输出容量与 dispatch；只改最终 draw 无法保证动画正确。
 
-启用蒙皮探测需要着色器覆盖中的 `checktextureoverride` 触发器。命中直接派发时，段内可读取 `draw_type` 和三个 `thread_group_count_*` 参数。普通赋值在派发前执行，`post $变量 = 表达式` 在派发返回后求值。
+启用蒙皮探测需要着色器覆盖中的 `checktextureoverride` 触发器。本次间接调用匹配的 ShaderOverride 含有这个触发器时，[普通着色器命令](./shaders#间接绘制与派发)整组跳过，蒙皮探测仍可命中。命中后，TextureOverride 段内的普通赋值在游戏调用前执行，`post $变量 = 表达式` 在调用返回后求值。
+
+直接派发的 `draw_type` 为 8，三个 `thread_group_count_*` 参数取自游戏的原始组数。已登记的间接派发返回 `draw_type = 9`，`indirect_offset` 给出参数数组的起始字节偏移。签名未知时，若仍命中蒙皮覆盖，这两项均为 0。间接调用的三个线程组参数均为 0。
 
 使用 `cs_palette_capture_draw = 1` 配合 `copy palette vb0` 可在绘制时取得绑定顶点流所用的调色板副本。`copy recording palette vb0` 可将副本传递给同一命令列表中的后续命令。调色板合并和蒙皮可由模组通过自定义 CS 执行。
 

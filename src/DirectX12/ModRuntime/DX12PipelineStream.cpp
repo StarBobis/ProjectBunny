@@ -119,19 +119,6 @@ D3D12_RASTERIZER_DESC DefaultRasterizer()
 	return desc;
 }
 
-D3D12_DEPTH_STENCIL_DESC DefaultDepth(DXGI_FORMAT format)
-{
-	D3D12_DEPTH_STENCIL_DESC desc{};
-	desc.DepthEnable = format != DXGI_FORMAT_UNKNOWN;
-	desc.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-	desc.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
-	desc.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK;
-	desc.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
-	desc.FrontFace = desc.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
-		D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
-	return desc;
-}
-
 // Extended rasterizers store a float DepthBias. Keep it in the original
 // stream until a CustomShader explicitly supplies an integer replacement.
 template<class To, class From>
@@ -156,6 +143,20 @@ void CopyDepthFields(To &to, const From &from)
 	to.DepthWriteMask = from.DepthWriteMask;
 	to.DepthFunc = from.DepthFunc;
 	to.StencilEnable = from.StencilEnable;
+	// Round-trip the operations in both directions. DEPTH_STENCIL2 stores
+	// independent masks alongside them, which must stay on the original faces.
+	const auto copyFace = [](auto &dst, const auto &src) {
+		dst.StencilFunc = src.StencilFunc;
+		dst.StencilPassOp = src.StencilPassOp;
+		dst.StencilDepthFailOp = src.StencilDepthFailOp;
+		dst.StencilFailOp = src.StencilFailOp;
+	};
+	copyFace(to.FrontFace, from.FrontFace);
+	copyFace(to.BackFace, from.BackFace);
+	if constexpr (requires { to.StencilReadMask; from.StencilReadMask; }) {
+		to.StencilReadMask = from.StencilReadMask;
+		to.StencilWriteMask = from.StencilWriteMask;
+	}
 }
 
 D3D12_GRAPHICS_PIPELINE_STATE_DESC GraphicsDesc(const Layout &layout, const void *base)
@@ -181,7 +182,8 @@ D3D12_GRAPHICS_PIPELINE_STATE_DESC GraphicsDesc(const Layout &layout, const void
 	desc.SampleMask = layout.Read(base, Mask, UINT_MAX);
 	desc.BlendState = layout.Read(base, Blend, DefaultBlend());
 	desc.RasterizerState = layout.Read(base, Raster, DefaultRasterizer());
-	desc.DepthStencilState = layout.Read(base, Depth, DefaultDepth(desc.DSVFormat));
+	desc.DepthStencilState = layout.Read(base, Depth,
+		Bunny::DX12CustomShaderPipelineAssembler::DefaultCallerDepth(desc.DSVFormat));
 	if (layout.offsets[Raster1.type])
 		CopyRasterFields(desc.RasterizerState, layout.Read(base, Raster1));
 	if (layout.offsets[Raster2.type]) {
@@ -228,7 +230,7 @@ public:
 	}
 
 	HRESULT Create(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
-		ID3D12PipelineState **result, DX12ExtendedRasterizerOverrides overrides) const
+		ID3D12PipelineState **result, Bunny::DX12ExtendedPipelineOverrides overrides) const
 	{
 		Microsoft::WRL::ComPtr<ID3D12Device2> device2;
 		const HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&device2));
@@ -278,16 +280,33 @@ public:
 		if (layout.offsets[Depth1.type]) {
 			auto depth = layout.Read(bytes.data(), Depth1);
 			CopyDepthFields(depth, desc.DepthStencilState);
+			if (overrides.resetDepthBounds)
+				depth.DepthBoundsTestEnable = FALSE;
 			layout.Write(data, Depth1, depth);
 		} else if (layout.offsets[Depth2.type]) {
 			auto depth = layout.Read(bytes.data(), Depth2);
 			CopyDepthFields(depth, desc.DepthStencilState);
+			if (overrides.resetDepthBounds)
+				depth.DepthBoundsTestEnable = FALSE;
+			// DEPTH_STENCIL2 can have distinct masks per face. Leave both originals
+			// untouched unless a mask was supplied or the whole state was reset.
+			if (overrides.stencilReadMask)
+				depth.FrontFace.StencilReadMask = depth.BackFace.StencilReadMask = desc.DepthStencilState.StencilReadMask;
+			if (overrides.stencilWriteMask)
+				depth.FrontFace.StencilWriteMask = depth.BackFace.StencilWriteMask = desc.DepthStencilState.StencilWriteMask;
 			layout.Write(data, Depth2, depth);
 		} else {
 			const auto &depth = desc.DepthStencilState;
-			const auto defaults = DefaultDepth(desc.DSVFormat);
+			const auto defaults = Bunny::DX12CustomShaderPipelineAssembler::DefaultCallerDepth(desc.DSVFormat);
+			const auto changedFace = [&](const D3D12_DEPTH_STENCILOP_DESC &face) {
+				const auto &initial = defaults.FrontFace; // Both defaults are ALWAYS / KEEP.
+				return face.StencilFunc != initial.StencilFunc || face.StencilPassOp != initial.StencilPassOp ||
+					face.StencilDepthFailOp != initial.StencilDepthFailOp || face.StencilFailOp != initial.StencilFailOp;
+			};
 			const bool changed = depth.DepthEnable != defaults.DepthEnable || depth.DepthWriteMask != defaults.DepthWriteMask ||
-				depth.DepthFunc != defaults.DepthFunc || depth.StencilEnable != defaults.StencilEnable;
+				depth.DepthFunc != defaults.DepthFunc || depth.StencilEnable != defaults.StencilEnable ||
+				depth.StencilReadMask != defaults.StencilReadMask || depth.StencilWriteMask != defaults.StencilWriteMask ||
+				changedFace(depth.FrontFace) || changedFace(depth.BackFace);
 			layout.Write(data, Depth, depth, changed);
 		}
 		const D3D12_PIPELINE_STATE_STREAM_DESC stream{data.size(), data.data()};
@@ -301,7 +320,7 @@ private:
 };
 
 HRESULT DX12CreateDerivedGraphicsPipeline(const DX12StoredPso &source,
-	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result, DX12ExtendedRasterizerOverrides overrides)
+	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result, Bunny::DX12ExtendedPipelineOverrides overrides)
 {
 	if (source.stream)
 		return source.stream->Create(source.device, desc, result, overrides);
