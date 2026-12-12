@@ -108,13 +108,17 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		recording.list->ResourceBarrier(1, &barrier);
 		Check(recording.list->Close());
 		ID3D12CommandList *batch[]{DX12WrapperRuntimeUtils::UnwrapCommandList(recording.list.Get())};
-		queue->ExecuteCommandLists(1, batch);
-		Drain(device, queue.Get());
-		void *mapped = nullptr;
-		Check(rb->Map(0, nullptr, &mapped));
-		const auto value = *static_cast<const UINT *>(mapped);
-		rb->Unmap(0, nullptr);
-		expect(value == expected, "SM6 dispatch wrote the expected constant into the GPU UAV");
+		// Replay each accepted patch with the same PSO and no F10. Each run resets the UAV to its sentinel.
+		const UINT executions = edited ? 2u : 1u;
+		for (UINT i = 0; i < executions; ++i) {
+			queue->ExecuteCommandLists(1, batch);
+			Drain(device, queue.Get());
+			void *mapped = nullptr;
+			Check(rb->Map(0, nullptr, &mapped));
+			const auto value = *static_cast<const UINT *>(mapped);
+			rb->Unmap(0, nullptr);
+			expect(value == expected, "each SM6 dispatch writes the expected value into the GPU UAV");
+		}
 		return vm.Evaluate(L"$declared") == declared + 1;
 	};
 	constexpr auto constant = "(i32 undef, i32 )17(, i32 undef)";
@@ -128,6 +132,11 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	const std::string inner = "%ModInner = type { i32, i32 }\n";
 	const std::string outer = "%\"Mod=Outer\" = type { %ModInner }\n";
 	const std::string localDecl = "@modLocal = internal global i32 11, align 4\n";
+	const std::string table = "@modTable = internal unnamed_addr constant [3 x i32] [i32 11, i32 53, i32 71], align 4\n";
+	const std::string otherTable = "@modTable = internal unnamed_addr constant [3 x i32] [i32 11, i32 71, i32 53], align 4\n";
+	constexpr auto lookup =
+		R"(%cell = getelementptr inbounds [3 x i32], [3 x i32]* @modTable, i32 0, i32 1\n)"
+		R"(%modValue = load i32, i32* %cell, align 4\n${1}%modValue${2})";
 	constexpr auto typedMaximum =
 		R"(%modSlot = alloca %"Mod=Outer", align 4\n)"
 		R"(%modField = getelementptr inbounds %"Mod=Outer", %"Mod=Outer"* %modSlot, i32 0, i32 0, i32 1\n)"
@@ -146,13 +155,19 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		};
 		std::string cachedMaximum = typedMaximum;
 		cachedMaximum.replace(cachedMaximum.find("i32 53"), 6, "i32 %modLimit");
-		cachedMaximum.insert(0, R"(store i32 53, i32* @modLocal, align 4\n%modLimit = load i32, i32* @modLocal, align 4\n)");
+		cachedMaximum.insert(0,
+			R"(%seed = load i32, i32* @modLocal, align 4\n%step = load i32, i32* @modStep, align 4\n)"
+			R"(%next = add i32 %seed, %step\nstore i32 %next, i32* @modLocal, align 4\n)"
+			R"(%modLimit = load i32, i32* @modLocal, align 4\n)");
 		const auto result = cachedMaximum.find("%modResult");
 		cachedMaximum.replace(cachedMaximum.rfind("%modResult"), 10, "${result}");
 		cachedMaximum.replace(result, 10, "$result");
-		const auto valid = [&] {
-			return dispatch(declaredStore.c_str(), cachedMaximum.c_str(), 53, true,
-				firstGroup + maximum + inner + localDecl + sameGroup + outer, "result");
+		const auto valid = [&](UINT seed = 11, UINT step = 42) {
+			const auto declarations = firstGroup + maximum + inner +
+				"@modLocal = internal addrspace(0) global i32 " + std::to_string(seed) + ", align 4\n" +
+				"@modStep = internal addrspace(0) constant i32 " + std::to_string(step) + ", align 4\n";
+			Require(dispatch(declaredStore.c_str(), cachedMaximum.c_str(), seed + step, true,
+				declarations + sameGroup + outer, "result"), "the cached declaration group links exactly once at recording");
 		};
 		if (cachePass == DxilCachePass::Write) {
 			Require(!std::filesystem::exists(path), "first process starts with an empty cache");
@@ -211,10 +226,22 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		const auto badStamp = stamp();
 		valid();
 		Require(std::filesystem::last_write_time(path) != badStamp, "re-signing detects a damaged nonzero digest despite a matching record checksum");
+		const auto globalStamp = stamp();
+		valid(17);
+		Require(std::filesystem::last_write_time(path) != globalStamp, "changing only the global initializer invalidates the old patch");
+		const auto constantStamp = stamp();
+		valid(17, 54);
+		Require(std::filesystem::last_write_time(path) != constantStamp, "changing only the constant initializer invalidates the old patch");
 		dispatch("different_instruction", "unused", 17, false);
 		const auto miss = stamp();
 		dispatch("different_instruction", "unused", 17, false);
 		Require(std::filesystem::last_write_time(path) == miss, "an eligible replacement that misses reuses its match-only result");
+		Require(dispatch(store, lookup, 53, true, firstGroup + table), "the table declaration links on a cold patch");
+		const auto tableStamp = stamp();
+		Require(dispatch(store, lookup, 53, true, firstGroup + table) && std::filesystem::last_write_time(path) == tableStamp,
+			"the signed table patch and both groups survive F10");
+		Require(dispatch(store, lookup, 71, true, firstGroup + otherTable) && std::filesystem::last_write_time(path) != tableStamp,
+			"changing the table contents invalidates the cached shader");
 		dispatch("different_instruction", nullptr, 17, false, sameGroup + maximum);
 		Require(doc.LoadFromFile(ini.c_str()), "load the declaration-only cache configuration");
 		const auto onlyDeclarations = DX12ShaderRegexCache::FromIni(doc, true, false);
@@ -264,6 +291,19 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	dispatch("^define void @main", nullptr, 17, false, sameGroup + constantDecl);
 	dispatch(store, readConstant, 53, true, firstGroup + constantDecl);
 	dispatch(store, readConstant, 17, false, sameGroup + "@modAnswer = private constant i32 71\n");
+	dispatch(store, lookup, 53, true, sameGroup + table + table);
+	dispatch("^define void @main", nullptr, 17, false, sameGroup + table);
+	Require(!dispatch(store, lookup, 17, false, firstGroup + table + sameGroup + otherTable),
+		"conflicting lookup tables roll back both declaration and replacement commands");
+	dispatch(store, lookup, 17, false, sameGroup + "@modTable = internal unnamed_addr constant [2 x i32] [i32 11, i32 53]\n");
+	for (const auto *unsupported : {"internal unnamed_addr addrspace(3)", "internal unnamed_addr unnamed_addr",
+		"internal local_unnamed_addr", "private unnamed_addr"}) {
+		dispatch(constant, "${1}53${2}", 17, false, sameGroup + "@modTable = " + unsupported + " constant i32 53\n");
+		Require(!gShaderRegexes.contains(L"ShaderRegexAEdit"), unsupported);
+	}
+	Require(dispatch(store, lookup, 71, true, firstGroup +
+		"@modTable = internal unnamed_addr addrspace(0) constant [3 x i32] [i32 11, i32 71, i32 53], align 4\n"),
+		"a later group can read the explicitly addressed constant table after F10");
 	dispatch(store, readConstant, 71, true, sameGroup + "@modAnswer = internal constant i32 71, align 4\n");
 	dispatch(store, readConstant, 71, true, sameGroup + "@modAnswer = internal addrspace(0) constant i32 71, align 4\n");
 	dispatch(store, readConstant, 17, false, sameGroup + constantDecl + "@main = internal constant i32 7\n");
@@ -278,6 +318,20 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	dispatch(store, useLocal, 17, false, sameGroup + "@modLocal = internal global i32, align 4\n");
 	dispatch(store, useLocal, 17, false, sameGroup + "@modLocal = internal global float 1.0, align 4\n");
 	dispatch(store, useLocal, 17, false, sameGroup + "@modLocal = external global i32\n");
+	// Use a self-contained replacement so a missing symbol cannot mask a parser error.
+	for (const auto *unsupported : {
+		"internal addrspace(1) global i32 11", "internal addrspace(3) global i32 11",
+		"internal addrspace(1) constant i32 11", "internal addrspace(3) constant i32 11",
+		"private addrspace(0) global i32 11", "external addrspace(0) constant i32",
+		"internal unnamed_addr global i32 11", "internal addrspace(0) unnamed_addr constant i32 11",
+		"internal addrspace(0) addrspace(3) global i32 11", "internal addrspace(0) constant"}) {
+		dispatch(constant, "${1}53${2}", 17, false, sameGroup + "@modLocal = " + unsupported + "\n");
+		Require(!gShaderRegexes.contains(L"ShaderRegexAEdit"), unsupported);
+	}
+	Require(!dispatch(store, readConstant, 17, false, firstGroup + "@modAnswer = internal addrspace(0) constant i32, align 4\n") &&
+		gShaderRegexes.contains(L"ShaderRegex0Declaration"), "an invalid constant initializer rolls back both linked groups at assembly");
+	Require(!dispatch(store, useLocal, 17, false, firstGroup + "@modLocal = internal addrspace(0) global i32, align 4\n") &&
+		gShaderRegexes.contains(L"ShaderRegex0Declaration"), "an invalid global initializer rolls back both linked groups at assembly");
 	Require(dispatch(store, useLocal, 59, true, firstGroup + "@modLocal = internal addrspace(0) global i32 17, align 4\n"),
 		"a later group reads and updates the reloaded per-invocation initializer");
 	const std::string sharedDecl = "@modScratch = external addrspace(3) global i32, align 4\n";

@@ -1170,7 +1170,8 @@ unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UI
 			if (action.key.starts_with(prefix))
 				return Parser::BindingProperties(action.key.substr(prefix.size()), readIaSlots);
 	} else if (action.kind == Kind::VariableAssignment || action.kind == Kind::LocalVariableAssignment ||
-		action.kind == Kind::PostVariableAssignment || action.kind == Kind::SetShaderConstant) {
+		action.kind == Kind::PostVariableAssignment || action.kind == Kind::SetShaderConstant ||
+		action.kind == Kind::StoreBufferFloat) {
 		return Parser::BindingProperties(action.value, readIaSlots);
 	}
 	unsigned stages = action.inputLayout ? Parser::BindingProperties(action.inputLayout->indexExpression, readIaSlots) : 0;
@@ -1225,6 +1226,16 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 			result.drawNeedsIa |= Bunny::IsAutomaticDraw(action.kind) ||
 				action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect || SamplesIaBuffer(action);
 			result.bindingProperties |= Dx12CommandBindingProperties(action);
+			if (action.kind == Bunny::CommandListActionKind::SetShaderResource &&
+				(action.target.stage == Bunny::CommandListShaderStage::Vertex ||
+				 action.target.stage == Bunny::CommandListShaderStage::Pixel))
+				result.bindingProperties |= DX12GraphicsSrvTableAccess;
+			if (action.kind == Bunny::CommandListActionKind::ResourceAssignment &&
+				!(result.bindingProperties & DX12GraphicsSrvTableAccess)) {
+				const auto source = DX12GraphicsTextureSource::Parse(action.value);
+				if (source && source->resource.empty())
+					result.bindingProperties |= DX12GraphicsSrvTableAccess;
+			}
 			if (action.kind == Bunny::CommandListActionKind::Run)
 				pending.push_back(action.commandList);
 		}
@@ -2256,6 +2267,7 @@ bool DX12ModRuntimeLoad(
 	}
 	auto requirements = FindRecordingRequirements(commandLists, shaderOverrides, textureOverrides, shaderRegexes,
 		&customShaderElements, !presentProgram);
+	DX12CollectDispatchBindingProperties(*dispatchPrograms, requirements.bindingProperties);
 	// Explicit post calls belong to the phased Present graph. It can require
 	// the game IA even when the legacy recording list has no unqualified run.
 	if (presentReadsGameIa)

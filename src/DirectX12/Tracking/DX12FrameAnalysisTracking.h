@@ -56,7 +56,7 @@ public:
 	static bool WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
 		unsigned formats, const void *data, UINT64 bytes, UINT stride, UINT64 captureId, UINT64 generation = 0);
 	static bool WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
-		const DX12TextureView &texture, UINT64 captureId);
+		unsigned formats, const DX12TextureView &texture, UINT64 captureId, UINT64 generation);
 	static bool WriteBoundDescription(const std::wstring &path, const D3D12_RESOURCE_DESC &desc, UINT64 captureId);
 	static bool GetBoundBufferDescription(UINT64 address, ID3D12Resource *expectedResource,
 		UINT64 expectedGeneration, UINT64 resourceIdentityLimit, D3D12_RESOURCE_DESC &desc);

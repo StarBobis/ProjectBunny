@@ -55,6 +55,17 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	Require(!hashTracking(), "ordinary getters and unreachable filters do not track texture copies");
 	reload("cs-t3", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, "[TextureOverrideFuzzy]\nmatch_width=1\n");
 	Require(!hashTracking(), "dimension-only filters do not track texture copies");
+	const auto observingGraphics = [] {
+		return (DX12HotPathState::srvPropertyEpoch[0].load(std::memory_order_relaxed) & 1) != 0;
+	};
+	const std::string storeOnly = "[Constants]\nglobal $probe=0\n[ShaderOverrideStoreOnly]\nhash=123456789abcdef0\n"
+		"run=CommandListNested\n[CommandListNested]\nstore=$probe,vs-cb0,0\n";
+	reload("1", 0, storeOnly + "[CommandListUnusedWrite]\nps-t3=null\n");
+	Require((DX12ModGetHotPathFlags() & DX12_MOD_HOT_STORE_CBV) && !observingGraphics(),
+		"a CBV store and an unreachable slot write do not observe graphics SRV tables");
+	reload("1", 0, storeOnly + "ps-t3=null\n");
+	Require(observingGraphics() && !hashTracking(),
+		"a reachable nested slot write uses the resident table without enabling getters or hashes");
 	reload("ps-t3->format || cs-t3->format", stages);
 
 	ComPtr<ID3D12Device> wrapped = device;
@@ -334,12 +345,52 @@ void TestBoundSrvProperties(ID3D12Device *device)
 			"ordinary null for a denied stage cannot remove the allowed stage's game patch");
 		list->SetGraphicsRootSignature(denyHull.Get());
 		list->SetGraphicsRootDescriptorTable(0, gpu);
+		DX12CommandListExecutor both(device, native, {}, {DrawCall::DrawInstanced, 3}, &replacement);
+		Require(both.ApplySetDescriptorResourceAction(vs, L"ResourceImage") &&
+			both.mVm.Evaluate(L"ps-t3->width == 16 && ps-t3 === 0.0 && ps-t3->tocandidate == 0"),
+			"writing VS on an ALL table leaves the unassigned PS reading its native SRV");
+		Require(both.ApplySetDescriptorResourceAction(ps, L"null") &&
+			both.ReadGraphicsTexture(vs, saved) && saved && saved->resource &&
+			both.mVm.Evaluate(L"vs-t3->width == 1 && vs-t3 == 11 && vs-t3->tocandidate"),
+			"PS null leaves the logical VS texture available for ref, property and filter");
+		Require(both.ApplySetDescriptorResourceAction(vs, L"ResourceImage") &&
+			both.ReadGraphicsTexture(ps, saved) && !saved &&
+			both.mVm.Evaluate(L"ps-t3->width == -2 && ps-t3 === -0.0 && ps-t3->tocandidate == 0"),
+			"a later VS write does not revive an explicitly cleared PS binding");
 		auto virtualSlot = ps;
 		virtualSlot.slot = 100;
 		Require(draw.ApplySetDescriptorResourceAction(virtualSlot, L"ResourceImage") &&
 			draw.ReadGraphicsTexture(virtualSlot, saved) && saved && saved->resource &&
 			draw.mVm.Evaluate(L"ps-t100 == 11 && ps-t100->tocandidate && ps-t100->width == 1"),
 			"an undeclared virtual slot still supports ref, filter and property reads on an allowed stage");
+	}
+	{
+		// Hide a switch away from the ALL table while the graphics hooks are idle.
+		// Rebinding its old signature must not resurrect the previous table.
+		reload("1", 0);
+		list->SetGraphicsRootSignature(denyPixel.Get());
+		list->SetGraphicsRootDescriptorTable(0, next);
+		reload("ps-t3", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY,
+			"[ResourceImage]\nfilename=" + file.filename().string() +
+			"\n[TextureOverrideGame]\nmatch_width=16\nfilter_index=16\n");
+		const auto verify = [&](bool rebound) {
+			filter(L"ps-t3", rebound ? 16.0f : -0.0f);
+			DX12CommandListExecutor draw(device, native, {}, {DrawCall::DrawInstanced, 3}, &replacement);
+			const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, 3};
+			std::shared_ptr<const DX12TextureView> saved;
+			Require(rebound || !draw.ReadGraphicsTexture(target, saved), "F10 cannot revive a stale table for ref");
+			Require(draw.ApplySetDescriptorResourceAction(target, L"ResourceImage") &&
+				draw.ReadGraphicsTexture(target, saved) && saved && saved->resource,
+				"a logical texture remains available while physical bindings are incomplete");
+			const bool patched = draw.mOrderedGraphicsSrvPatches && !draw.mOrderedGraphicsSrvPatches->empty();
+			Require(patched == rebound, "F10 requires a fresh game table before a physical SRV write");
+		};
+		verify(false);
+		list->SetDescriptorHeaps(1, heap.GetAddressOf());
+		list->SetGraphicsRootSignature(denyHull.Get());
+		verify(false);
+		list->SetGraphicsRootDescriptorTable(0, gpu);
+		verify(true);
 	}
 	const auto loadDispatch = [&](std::string_view rules, std::string_view assignments = {}) {
 		std::ofstream(ini) << "[Constants]\nglobal $index=9\nglobal $member=9\nglobal $after=9\nglobal $commands=0\n"
@@ -355,6 +406,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 		Require(DX12ModRuntimeLoad(ini.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "reload Dispatch filters");
 		DX12ModRefreshRuntimeStateAfterReload();
 		Require((DX12ModGetHotPathFlags() & stages) == DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, "Dispatch SRV filters enable only CS observations");
+		Require(!observingGraphics(), "Dispatch replacements do not enable graphics SRV table observations");
 	};
 	const auto bindDispatch = [&] {
 		list->SetDescriptorHeaps(1, heap.GetAddressOf());
@@ -479,6 +531,40 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	dispatch(71, true, 71);
 	writePixel(blue);
 	dispatch(72, true, 72);
+
+	// The only reader is in a child reached through a phased call. Exercise
+	// the same plan through prepared actions and the interpreter fallback.
+	const auto loadProbe = [&](std::string_view body, UINT expectedStages = DX12_MOD_HOT_COMPUTE_SRV_PROPERTY) {
+		std::ofstream(ini) << "[Constants]\nglobal $probe=-1\n[ShaderOverrideProbe]\nhash=" << std::hex
+			<< DX12ModHashShaderBytecode(cs.CS.pShaderBytecode, cs.CS.BytecodeLength)
+			<< "\nhandling=skip\nrun=CommandListParent\n[CommandListParent]\n" << body << exact.str();
+		Require(DX12ModRuntimeLoad(ini.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"reload a Dispatch expression probe");
+		DX12ModRefreshRuntimeStateAfterReload();
+		Require(hashTracking() && (DX12ModGetHotPathFlags() & stages) == expectedStages,
+			"a phased expression activates the required stages and hash tracking");
+	};
+	loadProbe("post run=CommandListChild\n[CommandListChild]\nif cs-t3->tocandidate\npre $probe=cs-t3\nendif\n");
+	bindDispatch();
+	const auto originalMask = DX12RecordingVariants::Mask();
+	constexpr auto interpret = static_cast<unsigned>(DX12RecordingVariants::Option::InterpretComputeActions);
+	for (const auto mask : {originalMask & ~interpret, originalMask | interpret}) {
+		DX12RecordingVariants::Set(mask);
+		MigotoCommandVmUtils::SetGlobal(L"$probe", -1);
+		list->Dispatch(1, 1, 1);
+		Require(value(L"$probe") == 72, "an explicitly phased child reads the current CS filter");
+	}
+	DX12RecordingVariants::Set(originalMask);
+	loadProbe("store=$probe, ResourceValues, cs-t3->tocandidate\n[ResourceValues]\ntype=Buffer\nformat=R32_FLOAT\ndata=0000004000008040\n");
+	bindDispatch();
+	list->Dispatch(1, 1, 1);
+	Require(value(L"$probe") == 4, "a store index can be the sole CS filter reader");
+	loadProbe("post run=CommandListChild\n[CommandListChild]\npre $probe=ps-t3->width+cs-t3\n", stages);
+	bindDispatch();
+	list->SetGraphicsRootSignature(graphics.Get());
+	list->SetGraphicsRootDescriptorTable(1, gpu);
+	list->Dispatch(1, 1, 1);
+	Require(value(L"$probe") == 73, "a phased Dispatch reads both the graphics texture width and the CS filter");
 
 	wrapped->CopyDescriptorsSimple(1, first, source, heapDesc.Type);
 	std::filesystem::remove(file);

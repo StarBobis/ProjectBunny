@@ -233,7 +233,7 @@ std::shared_ptr<const DX12ShaderRegexCache> DX12ShaderRegexCache::FromIni(const 
 		AppendText(serialized, section.iniNamespace);
 		// Enabling an SM6 declaration or temps group can shift group IDs even for DXBC.
 		if (Bunny::IniDocumentText::ToLower(section.name).ends_with(L".insertdeclarations")) {
-			constexpr std::wstring_view revision = L"DXIL declare 4";
+			constexpr std::wstring_view revision = L"DXIL declare 5";
 			key = HashText(key, revision);
 			AppendText(serialized, revision);
 		}

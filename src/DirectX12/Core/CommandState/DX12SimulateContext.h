@@ -321,8 +321,12 @@ struct DX12BoundSrvObservations {
 		return this;
 	}
 
+	bool HasSignature(UINT64 current) const {
+		return (current & 1) && current == epoch && signature;
+	}
+
 	bool CanRead(UINT64 current, UINT root, bool rootDescriptor) const {
-		return (current & 1) && current == epoch && signature && (rootDescriptor || heap) &&
+		return HasSignature(current) && (rootDescriptor || heap) &&
 			root < 64 && (roots & (UINT64{1} << root));
 	}
 };

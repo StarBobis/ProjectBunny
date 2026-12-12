@@ -1476,7 +1476,7 @@ float DX12CommandListExecutor::ReadTextureFilter(Bunny::CommandListShaderStage s
 	if (mOrderedGraphicsSrvPatches) {
 		// Direct batches can retain a replacement without a logical descriptor.
 		for (const auto &patch : *mOrderedGraphicsSrvPatches) {
-			if (!patch.textureView || !OrderedPatchMatches(patch, target))
+			if (!OrderedPatchReadable(patch, target))
 				continue;
 			if (!patch.textureView->resource)
 				return query.Unbound();

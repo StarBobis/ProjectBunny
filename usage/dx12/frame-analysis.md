@@ -68,6 +68,10 @@ post analyse_options = persist dump_vb
 
 对一维 DDS 纹理和从受支持图像加载的二维纹理，`dump = dds Resource名称` 和 `dump = Resource名称` 都会生成 DDS。导出使用加载后的像素及其颜色空间。抓帧前修改磁盘文件时，已驻留的纹理仍导出原内容，F10 重新加载后才会使用新图像。在 `[Hunting]` 中设置 `dump_mips = 1` 会保留全部 mip、数组切片与立方体面。设为 `0` 只导出第一张图的最高分辨率层。一维纹理在两种设置下均保留 DDS 的 1D 维度。
 
+命名二维文件纹理还可以导出 JPEG 预览。`dump = jpg ResourceAlbedo` 只保存第一张图的最高分辨率层，不含透明通道。`jpeg` 和 `jps` 也生成 `.jpg`。需要同时保留原始像素时，用 `dump = jpg dds ResourceAlbedo`，两个文件共用序号。即使 JPEG 写入失败，仍会尝试写入 DDS，并在同一序号下记录失败原因。可再加 `desc` 保存描述。
+
+`dump = jpg_dds ResourceAlbedo` 优先生成 JPEG，失败时才按 `dump_mips` 设置生成 DDS。`jpeg_dds` 和 `jps_dds` 含义相同。一维纹理、BC 压缩纹理等不支持 JPEG 预览的资源会走这条回退路径。只请求 `jpg` 时，失败会在 `log.jsonl` 中记录 `CommandDumpSkipped`。这些 JPEG 选项仅用于命令列表的 `dump`。
+
 ```ini
 [ShaderOverrideCapture]
 hash = 0123456789abcdef
@@ -83,7 +87,46 @@ dump = txt ResourceWeights
 
 要查看游戏纹理的描述，可在图形覆盖中先写 `ResourceCaptured = ref ps-t3`，再写 `dump = desc ResourceCaptured`。游戏二维纹理即使只绑定一个 mip，`.dsc` 仍记录底层分配的宽高、格式和完整 mip 数。命名引用保留赋值时选中的纹理，清空引用后再次执行会跳过。若同时请求 `desc dds`，游戏纹理会生成描述，`log.jsonl` 的 `CommandDumpSkipped` 行记录同一序号下跳过像素导出的原因。
 
-DDS 像素导出需要文件加载器创建的完整只读视图，或对该视图的命名引用。GPU 复制结果、截取的游戏纹理、部分视图和 3D 纹理的像素会跳过。当前 `dump` 命令接受命名资源，直接指定绑定槽或资源区间的写法暂不支持。
+纹理像素导出需要文件加载器创建的完整只读视图，或对该视图的命名引用。GPU 副本和游戏纹理可以导出二维分配描述。直接指定绑定槽、资源区间等 [DX11 定点导出写法](../dx11/frame-analysis#定点导出) 暂不支持。
+
+#### 同时导出 JPEG、DDS 和 GPU 副本描述
+
+将 `Albedo.png` 放在这份 INI 旁，把 `hash` 换成目标绘制的像素着色器哈希。已有匹配的图形覆盖时，把 `if` 到 `endif` 的命令放入该段，保留下方三个资源段。[复制纹理](./resources#保存纹理副本) 需要正在录制的直接命令列表。按 F10 重载后，开启 Hunting 并在目标可见时按 F8。
+
+```ini
+[ShaderOverrideDumpImage]
+hash = 0123456789abcdef
+if frame_analysis
+    dump = jpg dds ResourceProbeImage
+    ResourceProbeCopy = copy ResourceProbeImage
+    ResourceProbeSaved = ref ResourceProbeCopy
+    ResourceProbeCopy = null
+    dump = desc ResourceProbeSaved
+    ResourceProbeSaved = null
+endif
+
+[ResourceProbeImage]
+filename = Albedo.png
+
+[ResourceProbeCopy]
+
+[ResourceProbeSaved]
+```
+
+第一条 `dump` 生成同一序号的 `.jpg` 和 `.dds`。`ref` 保留赋值时的 GPU 副本，清空 `ResourceProbeCopy` 后，第二条 `dump` 仍能以 `ResourceProbeSaved` 的名字生成另一个序号的 `.dsc`。复制失败时会保留目标原有的内容。每次保存引用后都要清空 `ResourceProbeCopy`，这样下次复制失败时就不会读到旧副本。导出后再清空 `ResourceProbeSaved`，释放这条引用。
+
+把第二条 `dump` 改为 `dump = desc jpg_dds ResourceProbeSaved` 时，仍可得到描述。GPU 副本没有可供导出的只读上传数据，日志会记录 `no_immutable_texture_upload`。导出器不会用原文件的像素代替副本内容。
+
+在 `log.jsonl` 中搜索 `CommandDumpSkipped`，用 `target` 核对段名和资源名，用 `occurrence` 对照文件序号。例如 `7` 对应 `cmd-000007-`。同序号的其他格式可能已成功写入。
+
+| 纹理导出的 `reason` | 排查方法 |
+| --- | --- |
+| `no_immutable_upload` | 检查文件路径和图像内容是否有效，确认别名尚未清空。 |
+| `no_immutable_texture_upload` | 游戏纹理或 GPU 副本没有可用的文件上传数据。二维纹理可改用 `desc`。 |
+| `partial_or_reinterpreted_view` | 检查视图是否只覆盖部分 mip、切片，或使用了与分配不同的格式。 |
+| `unsupported_texture_dimension` | 多重采样纹理和三维纹理不能通过此命令导出像素。 |
+| `texture_write_failed` | 检查输出目录及同序号文件。BC 压缩纹理可改用 `dds` 或 `jpg_dds`。 |
+| `description_write_failed` | 检查捕获目录能否写入，以及同名 `.dsc` 是否已存在。 |
 
 ## 读数据
 

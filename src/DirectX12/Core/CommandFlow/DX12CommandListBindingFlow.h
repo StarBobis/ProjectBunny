@@ -92,8 +92,8 @@ public:
 			return;
 		}
 
-		// Record a repeated heap binding as well when F10 has just enabled a getter.
-		if (runtimeState && (flags & (DX12HotPathState::FLAG_GRAPHICS_SRV_PROPERTY | DX12HotPathState::FLAG_COMPUTE_SRV_PROPERTY))) {
+		// Record repeated heap bindings when F10 has just enabled a table consumer.
+		if (runtimeState && (flags & (DX12HotPathState::FLAG_GRAPHICS_SRV_TABLE | DX12HotPathState::FLAG_COMPUTE_SRV_PROPERTY))) {
 			for (unsigned stage = 0; stage < 2; ++stage)
 				if (auto *observed = runtimeState->srvObservations[stage].Observe(DX12HotPathState::srvPropertyEpoch[stage].load(std::memory_order_relaxed)))
 					observed->heap = true;

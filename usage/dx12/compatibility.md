@@ -28,7 +28,7 @@
 | clear | 可清除命名的可写计算缓冲区，见[命令列表](./command-lists) |
 | store | 绘制和派发命令列表可从命名上传缓冲区或游戏各着色阶段的 `*-cbN` 上传缓冲区读取 float32 到标量，见[命令列表](./command-lists#从缓冲区读取标量) |
 | analyse_options | F8 捕获支持按绑定选取资源和 `persist`，见[帧分析](./frame-analysis#按调用选择导出资源) |
-| 通用 dump 命令 | 可用 F8/F9 抓取资源与着色器 |
+| `dump` 命令 | F8 录制期间可[导出命名资源](./frame-analysis#在命令列表中导出命名资源)，包括二维文件纹理的 JPEG 预览和二维纹理 GPU 副本的描述。暂不支持直接指定绑定槽或资源区间 |
 | Preset 标量覆盖、激活条件、逐帧触发与排除 | 支持命名空间、命令去重、线性和余弦过渡，见[命令列表](./command-lists#用-preset-按帧覆盖变量) |
 | 输入暂停模式、DX11 全局 Device/Rendering/Logging | 不按 DX11 语义执行 |
 | 显式实例绘制 | 替换绘制支持 `drawinstanced` 和 `drawindexedinstanced`。独立 Present 图形元素支持前者 |

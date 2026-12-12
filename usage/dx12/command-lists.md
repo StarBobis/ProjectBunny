@@ -222,9 +222,13 @@ clear = ResourceCounters 0xffffffff
 
 省略数值时写零。对于带格式的缓冲区，可提供最多四个数值，未填写的分量沿用最后一个值。任何一个十六进制值或 `int` 都会选用整数清除。十六进制保留原始 32 位，十进制按整数清除时截去小数部分。结构化缓冲区的每个 32 位字都使用第一个值。此命令目前只接受命名缓冲区，普通纹理、绑定槽和区域留待支持。
 
+## 帧分析命令
+
+F8 录制期间，`analyse_options` 可[按调用选择导出资源](./frame-analysis#按调用选择导出资源)。在绘制或派发命令中用 `dump` 可[导出命名资源](./frame-analysis#在命令列表中导出命名资源)。例如，`dump = jpg_dds ResourceAlbedo` 优先生成二维文件纹理的 JPEG 预览，`dump = desc ResourceSnapshot` 可查看二维纹理 GPU 副本的分配描述。
+
 ## 不可套用的命令
 
-F8 录制期间可用 `analyse_options` 控制当前绘制、派发及后续调用导出的资源，见[帧分析](./frame-analysis#按调用选择导出资源)。通用 `dump`、命令列表 `ref` 回调和池重置仍待实现。
+`dump` 暂不接受直接绑定槽或资源区间。命令列表 `ref` 回调和池重置仍待实现。
 
 
 ## 用 Preset 按帧覆盖变量

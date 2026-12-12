@@ -286,6 +286,17 @@ $result = call i32 @dx.op.binary.i32(i32 39, i32 17, i32 53)\n${1}${result}${2}
 
 同一声明段可添加模块内的只读常量。每行写一个带名称的 `internal constant` 定义。例如，加入 `@modAnswer = internal constant i32 53, align 4` 后，同组或后续组的替换指令可用 `%modValue = load i32, i32* @modAnswer, align 4` 读取 53。只插入未引用的常量时，继续使用原着色器；重名且内容不同的定义会使本次补丁回退。
 
+F9 文本中的只读查找表可保留 `internal unnamed_addr constant` 写法。`unnamed_addr` 表示只关心常量的内容，仍可按名称引用它。显式指定默认地址空间时写成 `internal unnamed_addr addrspace(0) constant`。沿用上例的 `ShaderRegexMaxWrite` 主节和 Pattern，下面的替换从表中取下标 1 的值，将 53 写入原有 UAV。
+
+```ini
+[ShaderRegexMaxWrite.Pattern.Replace]
+%cell = getelementptr inbounds [3 x i32], [3 x i32]* @modTable, i32 0, i32 1\n
+%modValue = load i32, i32* %cell, align 4\n${1}%modValue${2}
+
+[ShaderRegexMaxWrite.InsertDeclarations]
+@modTable = internal unnamed_addr constant [3 x i32] [i32 11, i32 53, i32 71], align 4
+```
+
 需要在多条指令间读写同一个值时，可声明带初值的 `internal global`。每次着色器调用都有独立的变量，同组或后续组插入的指令可按名称访问。默认地址空间也可显式写成 `internal addrspace(0) global`。沿用上面的 `ShaderRegexMaxWrite` 主节和 Pattern，把替换和声明两节改成下面的内容，即可读取初值 11，加上 42，写回变量后再读出 53 送往 UAV。
 
 ```ini

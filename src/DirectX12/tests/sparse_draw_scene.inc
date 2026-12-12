@@ -588,6 +588,24 @@ void TestSparseDrawScene(ID3D12Device *device)
 		deniedPipelineDesc.pRootSignature = deniedRoot.Get();
 		ComPtr<ID3D12PipelineState> deniedPipeline;
 		Check(wrapped->CreateGraphicsPipelineState(&deniedPipelineDesc, IID_PPV_ARGS(&deniedPipeline)));
+		List commands(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = commands.list.Get();
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		const auto canQueue = [&] {
+			const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Vertex, 0};
+			std::shared_ptr<DX12DirectDrawPatchList> patches;
+			return DX12QueueDirectDrawTexture(device, native, target, L"null", DX12ModGetReloadGenerationFast(), patches);
+		};
+		list->SetPipelineState(deniedPipeline.Get());
+		list->SetGraphicsRootSignature(deniedRoot.Get());
+		list->SetDescriptorHeaps(1, visible.GetAddressOf());
+		list->SetGraphicsRootDescriptorTable(0, srvGpu);
+		Require(canQueue(), "the direct-only game table is initially observed");
+		std::ofstream(iniPath) << "[Constants]\nglobal $idle=1\n";
+		Require(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "pause direct tracking");
+		DX12ModRefreshRuntimeStateAfterReload();
+		list->SetGraphicsRootSignature(root.Get());
+		list->SetGraphicsRootDescriptorTable(0, srvGpu);
 		std::ofstream(iniPath) << "[Constants]\nglobal $direct_hit=0\nglobal $direct_null=0\nglobal $direct_miss=0\nglobal $direct_denied=0\n"
 			"[ShaderOverrideScene]\nhash=" << std::hex << shaders.ps << "\nchecktextureoverride=ib\n"
 			"[TextureOverrideObject]\nhash=" << indexHashes.front() << "\nmatch_index_count=3\n"
@@ -601,14 +619,15 @@ void TestSparseDrawScene(ID3D12Device *device)
 			"vs-t0=ResourceAtlas\n$direct_miss=vs-t0 === 0.0 && vs-t0->tocandidate == 0\n"
 			"ps-t0=ResourceSingleRow\n$direct_denied=ps-t0 === -0.0 && ps-t0->tocandidate == 0 && ps-t0->height == 1\n"
 			"drawindexed=from_caller\n";
-		Require(DX12ModRuntimeLoad(iniPath.c_str()), "load direct SRV filter rules");
+		Require(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load direct SRV filter rules");
 		DX12ModRefreshRuntimeStateAfterReload();
-		List commands(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
-		auto *list = commands.list.Get();
 		list->SetPipelineState(deniedPipeline.Get());
+		Require(!canQueue(), "direct SRV writes cannot reuse tables from before F10");
 		list->SetGraphicsRootSignature(deniedRoot.Get());
 		list->SetDescriptorHeaps(1, visible.GetAddressOf());
+		Require(!canQueue(), "a repeated signature and heap do not rebind the direct table");
 		list->SetGraphicsRootDescriptorTable(0, srvGpu);
+		Require(canQueue(), "the direct table is usable after a complete rebind with logical views disabled");
 		list->OMSetRenderTargets(1, &rtv, TRUE, nullptr);
 		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		list->IASetIndexBuffer(&indexViews.front());

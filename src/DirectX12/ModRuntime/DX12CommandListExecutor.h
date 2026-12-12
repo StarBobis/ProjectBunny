@@ -837,6 +837,23 @@ public:
 		}
 	}
 
+	bool CurrentGraphicsSrvBindings(const Bunny::CommandListTarget &target,
+		std::vector<DX12CurrentShaderResourceBinding> &bindings) const
+	{
+		const auto *state = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+		const auto epoch = DX12HotPathState::srvPropertyEpoch[0].load(std::memory_order_relaxed);
+		if (!state || !state->srvObservations[0].HasSignature(epoch) || !state->srvObservations[0].heap)
+			return false;
+		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList, false,
+			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &bindings, DX12ShaderStageAccess(target.stage).second))
+			return false;
+		std::erase_if(bindings, [&](const auto &binding) {
+			return !state->srvObservations[0].CanRead(epoch, binding.rootParameterIndex, false) ||
+				!DescriptorBindingMatchesTarget(binding, target);
+		});
+		return !bindings.empty();
+	}
+
 	// A null assignment needs a real descriptor of the destination's type.
 	void QueueGraphicsSrv(const Bunny::CommandListTarget &target, const std::wstring &name,
 		const std::shared_ptr<const DX12TextureView> &view)
@@ -844,13 +861,12 @@ public:
 		if (!mReplacement)
 			return;
 		std::vector<DX12CurrentShaderResourceBinding> native;
-		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList, false,
-			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &native, DX12ShaderStageAccess(target.stage).second))
+		if (!CurrentGraphicsSrvBindings(target, native))
 			return;
 		std::vector<DX12DrawSrvPatchRequest> requests;
 		const bool pixel = target.stage == Bunny::CommandListShaderStage::Pixel;
 		for (const auto &binding : native) {
-			if (!DescriptorBindingMatchesTarget(binding, target) || !DX12DrawSrvReplacementUtils::BindingCanBePatched(binding))
+			if (!DX12DrawSrvReplacementUtils::BindingCanBePatched(binding))
 				continue;
 			auto selected = view ? view : DX12DrawTextureCaptureUtils::NullView(mDevice, mCommandList,
 				target, binding.hasDescriptor ? &binding.descriptor : nullptr, mReloadGeneration);
@@ -1975,6 +1991,15 @@ public:
 			!DX12GraphicsSrvStageDenied(mCommandList, target.stage);
 	}
 
+	bool OrderedPatchReadable(const DX12ModIaReplacement::DrawSrvTablePatch &patch,
+		const Bunny::CommandListTarget &target) const
+	{
+		// An ordinary ALL table has one physical patch but distinct logical
+		// assignments per stage. Direct patches carry their own stage.
+		return patch.textureView && (patch.binding.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL ||
+			patch.layoutOnlyStage != D3D12_SHADER_VISIBILITY_ALL) && OrderedPatchMatches(patch, target);
+	}
+
 	const D3D12_VERTEX_BUFFER_VIEW *VertexViewForRegion(unsigned slot, ID3D12Resource *&allocation) const;
 	const D3D12_INDEX_BUFFER_VIEW *IndexViewForRegion(ID3D12Resource *&allocation) const;
 	float ReadIaProperty(std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) const;
@@ -1993,7 +2018,7 @@ public:
 		const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
 		if (mOrderedGraphicsSrvPatches) {
 			for (const auto &patch : *mOrderedGraphicsSrvPatches) {
-				if (patch.textureView && OrderedPatchMatches(patch, target))
+				if (OrderedPatchReadable(patch, target))
 					return DX12ViewProperty(patch.textureView->resource.Get(), patch.textureView->desc.Format, property);
 			}
 		}
@@ -2021,7 +2046,7 @@ public:
 	{
 		if (mOrderedGraphicsSrvPatches) {
 			for (const auto &patch : *mOrderedGraphicsSrvPatches) {
-				if (patch.textureView && OrderedPatchMatches(patch, target)) {
+				if (OrderedPatchReadable(patch, target)) {
 					view = patch.textureView;
 					return true;
 				}
@@ -2035,11 +2060,10 @@ public:
 			return view || assigned->second.bindings.empty();
 		}
 		std::vector<DX12CurrentShaderResourceBinding> bindings;
-		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList, false,
-			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &bindings, DX12ShaderStageAccess(target.stage).second))
+		if (!CurrentGraphicsSrvBindings(target, bindings))
 			return false;
 		for (const auto &binding : bindings) {
-			if (binding.hasDescriptor && DescriptorBindingMatchesTarget(binding, target) &&
+			if (binding.hasDescriptor &&
 				DX12DrawTextureCaptureUtils::ReadView(mDevice, binding.descriptor.cpuHandle, view))
 				return true;
 		}

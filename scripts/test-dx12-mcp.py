@@ -294,8 +294,10 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
     header = [124, 0x2100f, 2, 3, 12, 0, 2] + [0] * 11
     rgba = [32, 0x41, 0, 32, 0xff, 0xff00, 0xff0000, 0xff000000]
     header = b"DDS " + struct.pack("<31I", *(header + rgba + [0x401008, 0, 0, 0, 0]))
-    dark = bytes.fromhex("0a2233ff 142337ff 0f333aff 104144ff 114448ff 124951ff 213141ff")
-    light = bytes.fromhex("ff1352ff ef1446ff df2542ff c53412ff d62521ff ed452aff 417191ff")
+    # Keep the GPU's top-left red sample dark/light. Separate RGB channels
+    # and reverse row brightness so swaps and row errors survive JPEG loss.
+    dark = bytes.fromhex("022a5eff 0d3569ff 184074ff 21497dff 2c5488ff 375f93ff 213141ff")
+    light = bytes.fromhex("fad4aaff ecc69cff deb88eff 926c42ff a07a50ff ae885eff 417191ff")
     source.write_bytes(header + dark)
     cube = bytes(range(96))  # Six faces, two mips of one BC1 block each.
     bc1 = [32, 4, int.from_bytes(b"DXT1", "little"), 0, 0, 0, 0, 0]
@@ -315,12 +317,17 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
     rules = (shader + "if thread_group_count_y == 1\nResourceCursor=ref ResourceImage\nResourceAlias=ref ResourceCursor\n"
              "ResourceCursor=ref ResourceCube\nResourcePaletteAlias=ref ResourcePalette\ncs-t1=ResourceAlias\nendif\n"
              "dump=desc dds ResourcePaletteAlias\ndump=desc ResourceShortPalette\n"
-             "dump=DdS ResourceAlias\npost dump=ResourceImage\ndump=ResourceMissing\n" + graphics_shader +
-             "dump=ResourceImage\ndump=ResourceCursor\ndump=desc ResourceCube\ndump=ResourcePaletteSingle\nif frame_analysis\nResourceCopy=copy ResourceImage\ndump=ResourceCopy\n"
+             "dump=DdS JpEg ResourceAlias\ndump=JpS ResourceImage\npost dump=ResourceImage\ndump=ResourceMissing\n" + graphics_shader +
+             "dump=ResourceImage\ndump=JpG_DdS ResourceImage\ndump=jps_dds ResourceCursor\ndump=desc ResourceCube\ndump=jpg ResourceCube\n"
+             "dump=jpeg_dds ResourcePaletteSingle\nif frame_analysis\nResourceCopy=copy ResourceImage\ndump=ResourceCopy\n"
+             "dump=desc ResourceCopy\nResourceCopyAlias=ref ResourceCopy\nResourceCopy=ref ResourceCube\n"
+             "dump=desc jpg_dds ResourceCopyAlias\n"
              "ResourceNative=ref ps-t3\ndump=desc dds ResourceNative\nResourcePinned=ref ResourceNative\n"
              "ResourceNative=ref ResourceCube\ndump=desc ResourcePinned\nResourceRebound=ref ResourceNative\ndump=desc ResourceRebound\n"
+             "dump=jpg dds ResourceRebound\n"
              "ResourceCleared=ref ResourcePinned\nResourceCleared=null\ndump=desc ResourceCleared\nendif\n"
-             "[ResourceImage]\nfilename=named-mips.dds\ncolor_space=sRGB\n[ResourceAlias]\n[ResourceCursor]\n[ResourceCopy]\n[ResourceNative]\n"
+             "[ResourceImage]\nfilename=named-mips.dds\ncolor_space=sRGB\n[ResourceAlias]\n[ResourceCursor]\n"
+             "[ResourceCopy]\n[ResourceCopyAlias]\n[ResourceNative]\n"
              "[ResourceCube]\nfilename=named-cube.dds\n[ResourceMissing]\nfilename=missing-dump.dds\n"
              "[ResourcePinned]\n[ResourceRebound]\n[ResourceCleared]\n"
              "[ResourcePalette]\nfilename=named-palette.dds\n[ResourcePaletteAlias]\n[ResourceShortPalette]\nfilename=short-palette.dds\n"
@@ -351,26 +358,44 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
         files = sorted(root.glob("cmd-*"))
         names = {p.name.lower().split("-", 2)[2] for p in files}
         require(names == {"[shaderoverrideanalysiscompute]-resourcealias.dds",
+                          "[shaderoverrideanalysiscompute]-resourcealias.jpg",
+                          "[shaderoverrideanalysiscompute]-resourceimage.jpg",
                           "[shaderoverrideanalysiscompute]-resourcepalettealias.dds",
                           "[shaderoverrideanalysiscompute]-resourcepalettealias.dsc",
                           "[shaderoverrideanalysiscompute]-resourceimage.dds",
                           "[shaderoverrideanalysisgraphics]-resourcecursor.dds",
                           "[shaderoverrideanalysisgraphics]-resourcecube.dsc",
+                          "[shaderoverrideanalysisgraphics]-resourcecopy.dsc",
+                          "[shaderoverrideanalysisgraphics]-resourcecopyalias.dsc",
                           "[shaderoverrideanalysisgraphics]-resourcenative.dsc",
                           "[shaderoverrideanalysisgraphics]-resourcepinned.dsc",
                           "[shaderoverrideanalysisgraphics]-resourcerebound.dsc",
+                          "[shaderoverrideanalysisgraphics]-resourcerebound.dds",
                           "[shaderoverrideanalysisgraphics]-resourcepalettesingle.dds",
-                          "[shaderoverrideanalysisgraphics]-resourceimage.dds"}, names)
+                          "[shaderoverrideanalysisgraphics]-resourceimage.dds",
+                          "[shaderoverrideanalysisgraphics]-resourceimage.jpg"}, names)
         skip_rows = [row for row in read_manifest(root) if row.get("func") == "CommandDumpSkipped"]
         skipped = {row["target"].lower(): row["reason"] for row in skip_rows}
         skip_numbers = {(row["target"].lower(), row["occurrence"]) for row in skip_rows}
         require(skipped == {"[shaderoverrideanalysisgraphics]-resourcecopy": "no_immutable_texture_upload",
+                            "[shaderoverrideanalysisgraphics]-resourcecopyalias": "no_immutable_texture_upload",
+                            "[shaderoverrideanalysisgraphics]-resourcecube": "texture_write_failed",
+                            "[shaderoverrideanalysisgraphics]-resourcerebound": "texture_write_failed",
                             "[shaderoverrideanalysisgraphics]-resourcenative": "no_immutable_texture_upload" if mips else "partial_or_reinterpreted_view",
                             "[shaderoverrideanalysisgraphics]-resourcecleared": "no_immutable_upload",
                             "[shaderoverrideanalysiscompute]-resourcemissing": "no_immutable_upload",
                             "[shaderoverrideanalysiscompute]-resourceshortpalette": "no_immutable_upload"}, skipped)
         for path in files:
             data = path.read_bytes()
+            if path.suffix == ".jpg":
+                # Explicit JPEG + DDS share an occurrence. Auto succeeds on RGBA, but
+                # the BC1 cube and 1D palette above must retain their exact DDS bytes.
+                paired = path.name.lower().endswith("-resourcealias.jpg")
+                require(data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9") and
+                        path.with_suffix(".dds").exists() == paired, path.name)
+                if paired:
+                    (work / f"preview-{mips}.jpg").write_bytes(data)
+                continue
             if path.suffix == ".dsc":
                 if path.name.lower().endswith(("-resourcenative.dsc", "-resourcepinned.dsc")):
                     expected = {"type": "Texture2D", "width": "16", "height": "8", "mips": "3",
@@ -378,6 +403,13 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
                     if path.name.lower().endswith("-resourcenative.dsc"):
                         _, occurrence, target = path.stem.lower().split("-", 2)
                         require((target, int(occurrence)) in skip_numbers, path.name)
+                elif path.name.lower().endswith(("-resourcecopy.dsc", "-resourcecopyalias.dsc")):
+                    # The alias keeps the 3x2 GPU copy even after its source is rebound to the cube.
+                    # Only the combined request should skip pixels on this descriptor's occurrence.
+                    expected = {"type": "Texture2D", "width": "3", "height": "2", "mips": "2",
+                                "array": "1", "format": '"R8G8B8A8_UNORM_SRGB"', "format_id": "29"}
+                    _, occurrence, target = path.stem.lower().split("-", 2)
+                    require(((target, int(occurrence)) in skip_numbers) == target.endswith("-resourcecopyalias"), path.name)
                 elif path.name.lower().endswith("-resourcepalettealias.dsc"):
                     require(path.with_suffix(".dds").exists(), path.name)
                     expected = {"type": "Texture1D", "width": "5", "height": "1", "mips": "3",
@@ -399,7 +431,11 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
                         and struct.unpack_from("<5I", data, 128) == (61, 2, 0, 2 if array and mips else 1, 0)
                         and data[148:] == expected, (path.name, data.hex()))
                 continue
-            if path.name.lower().endswith("-resourcecursor.dds"):
+            if path.name.lower().endswith(("-resourcecursor.dds", "-resourcerebound.dds")):
+                # Only the explicit pair reports JPEG failure. The independent
+                # DDS request must succeed on that very occurrence, even for BC1.
+                _, occurrence, target = path.stem.lower().split("-", 2)
+                require(((target, int(occurrence)) in skip_numbers) == target.endswith("-resourcerebound"), path.name)
                 require(data[:4] == b"DDS " and data[84:88] == b"DXT1" and struct.unpack_from("<II", data, 12) == (4, 4)
                         and struct.unpack_from("<I", data, 28)[0] == 1 + mips
                         and struct.unpack_from("<I", data, 112)[0] == (0xfe00 if mips else 0)
@@ -412,6 +448,23 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
     (work / "captured-graphics-texture").unlink()
     (work / "capture-copied-texture").unlink()
     (work / "capture-mip-subview").unlink()
+
+    # Decode the previews through the production WIC loader to check the top mip,
+    # row pitch and which resident image was used on either side of the reload.
+    capture(graphics_shader + "dump=ResourceDark\ndump=ResourceLight\n"
+            "[ResourceDark]\nfilename=preview-1.jpg\n[ResourceLight]\nfilename=preview-0.jpg\n", global_options="dds")
+    root = Path(client.tool("capture_status", pid=pid)["path"])
+    for label, expected in (("ResourceDark", dark), ("ResourceLight", light)):
+        previews = list(root.glob(f"cmd-*-{label}.dds"))
+        require(previews, label)
+        for path in previews:
+            data = path.read_bytes()
+            require(data[:4] == b"DDS " and data[84:88] == b"DX10" and
+                    struct.unpack_from("<5I", data, 128) == (29, 3, 0, 1, 0), (path.name, data[:148].hex()))
+            rgba = data[148:]
+            require(struct.unpack_from("<II", data, 12) == (2, 3) and len(rgba) == 24 and
+                    (min(rgba[::4]) > 128 if label == "ResourceLight" else max(rgba[::4]) < 64) and
+                    all(abs(a - b) <= 16 for a, b in zip(rgba, expected[:24])), (path.name, rgba.hex()))
 
 
 def check_bound_buffer_descriptions(client, pid, shader, capture, manifest):

@@ -24,7 +24,8 @@ enum DX12ModHotPathFlagBits : UINT32
 	DX12_MOD_HOT_COMPUTE_SRV_PROPERTY = 1u << 12,
 	DX12_MOD_HOT_IA_PROPERTY = 1u << 13,
 	DX12_MOD_HOT_IA_BUFFER_REGION = 1u << 14,
-	DX12_MOD_HOT_TEXTURE_FILTER_HASH = 1u << 15
+	DX12_MOD_HOT_TEXTURE_FILTER_HASH = 1u << 15,
+	DX12_MOD_HOT_GRAPHICS_SRV_TABLE = 1u << 16
 };
 UINT32 DX12ModGetHotPathFlags();
 // Owned by the draw-SRV deferred restore (DX12DrawSrvReplacementUtils.h):
@@ -83,6 +84,7 @@ public:
 	static constexpr UINT64 FLAG_IA_PROPERTY = 1ull << 19;
 	static constexpr UINT64 FLAG_IA_BUFFER_REGION = 1ull << 20;
 	static constexpr UINT64 FLAG_TEXTURE_FILTER_HASH = 1ull << 21;
+	static constexpr UINT64 FLAG_GRAPHICS_SRV_TABLE = 1ull << 22;
 	// Odd epochs mean that the stage has been observed continuously since its last activation.
 	inline static std::atomic<UINT64> iaPropertyEpoch{};
 	inline static std::atomic<UINT64> srvPropertyEpoch[2]{};
@@ -115,6 +117,7 @@ public:
 		bool textureFilterHash = false;
 		bool storeCbv = false;
 		bool graphicsSrvProperty = false, computeSrvProperty = false, iaProperty = false;
+		bool graphicsSrvTable = false;
 
 		static SourceState Capture()
 		{
@@ -143,6 +146,7 @@ public:
 			state.dispatchBindings = (modFlags & DX12_MOD_HOT_DISPATCH_BINDINGS) != 0;
 			state.iaProperty = (modFlags & DX12_MOD_HOT_IA_PROPERTY) != 0;
 			state.graphicsSrvProperty = (modFlags & DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY) != 0;
+			state.graphicsSrvTable = (modFlags & DX12_MOD_HOT_GRAPHICS_SRV_TABLE) != 0;
 			state.computeSrvProperty = (modFlags & DX12_MOD_HOT_COMPUTE_SRV_PROPERTY) != 0;
 			state.textureCapture = (modFlags & DX12_MOD_HOT_TEXTURE_CAPTURE) != 0;
 			state.textureFilterHash = (modFlags & DX12_MOD_HOT_TEXTURE_FILTER_HASH) != 0;
@@ -195,6 +199,11 @@ public:
 				flags |= FLAG_TEXTURE_FILTER_HASH;
 			if (storeCbv)
 				flags |= FLAG_STORE_CBV;
+			// Nested writes and refs may use a table already tracked for another
+			// feature. They must not enable new hooks or native descriptor getters.
+			if (graphicsSrvProperty || drawSrvSlotReplacement || textureCapture ||
+				(graphicsSrvTable && NeedsGraphicsBindingState() && NeedsGraphicsResidentDescriptorState(flags)))
+				flags |= FLAG_GRAPHICS_SRV_TABLE;
 			return flags;
 		}
 
@@ -394,8 +403,13 @@ public:
 		const UINT64 changedFlags = sourceFlags ^ (previousWord & ~FLAG_DRAWSRV_PENDING_RESTORE);
 		if (changedFlags & FLAG_IA_PROPERTY)
 			iaPropertyEpoch.fetch_add(1, std::memory_order_relaxed);
-		if (changedFlags & FLAG_GRAPHICS_SRV_PROPERTY)
+		// Direct replacements track tables even when logical view getters are off.
+		// Switching getter mode also invalidates root descriptors that table-only
+		// tracking did not observe.
+		if (changedFlags & FLAG_GRAPHICS_SRV_TABLE)
 			srvPropertyEpoch[0].fetch_add(1, std::memory_order_relaxed);
+		else if (changedFlags & FLAG_GRAPHICS_SRV_PROPERTY)
+			srvPropertyEpoch[0].fetch_add(2, std::memory_order_relaxed);
 		if (changedFlags & FLAG_COMPUTE_SRV_PROPERTY)
 			srvPropertyEpoch[1].fetch_add(1, std::memory_order_relaxed);
 		UINT64 flags;

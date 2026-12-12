@@ -326,6 +326,8 @@ inline volatile LONG gHasTextureOverrides = 0;
 inline volatile LONG gHasShaderDescriptorTextureOverrideTriggers = 0;
 inline volatile LONG gHasCustomCompute = 0;
 inline volatile LONG gHasDispatchResourceBindings = 0;
+// Runtime-only bit alongside the expression flags in gBindingProperties.
+inline constexpr unsigned DX12GraphicsSrvTableAccess = 1u << 30;
 inline volatile LONG gBindingProperties = 0;
 inline volatile LONG gHasNativeIaRegions = 0;
 

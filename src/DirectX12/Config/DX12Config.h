@@ -1279,22 +1279,16 @@ inline bool ParseNamedUavClear(const std::wstring &value, CommandListAction &act
 
 inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring &section, CommandListAction &action)
 {
+	constexpr unsigned formats = DX12AnalysisOptions::NamedTextureFormats | DX12AnalysisOptions::BothFormats |
+		DX12AnalysisOptions::Description;
 	NamedResourceDump dump;
 	for (size_t pos = value.find_first_not_of(L" \t"); pos != std::wstring::npos;) {
 		const auto end = value.find_first_of(L" \t", pos);
 		const auto option = IniDocumentText::ToLower(value.substr(pos, end - pos));
-		if (option == L"buf")
-			dump.formats |= DX12AnalysisOptions::Binary;
-		else if (option == L"txt")
-			dump.formats |= DX12AnalysisOptions::Text;
-		else if (option == L"dds")
-			dump.formats |= DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_DDS);
-		else if (option == L"desc")
-			dump.formats |= DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_DESC);
-		else {
-			action.resource = value.substr(pos);
-			if (section.empty() || !MigotoIniCommandListUtils::IsResourceAssignmentKey(action.resource))
+		if (MigotoIniCommandListUtils::IsResourceAssignmentKey(option)) {
+			if (section.empty())
 				return false;
+			action.resource = value.substr(pos);
 			dump.formats = migoto::DefaultFrameAnalysisFormats(dump.formats, false, FrameAnalysisOptions::FMT_2D_DDS);
 			dump.label = L"[" + section + L"]-" + action.resource;
 			for (auto &ch : dump.label)
@@ -1304,6 +1298,16 @@ inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring
 			action.kind = CommandListActionKind::DumpResource;
 			return true;
 		}
+		unsigned format = 0;
+		for (const auto &[name, flag] : FrameAnalysisOptionNames) {
+			if (name && option == name) {
+				format = DX12AnalysisOptions::Bits(flag);
+				break;
+			}
+		}
+		if (!format || (format & ~formats))
+			return false;
+		dump.formats |= format;
 		pos = value.find_first_not_of(L" \t", end);
 	}
 	return false;
@@ -3214,9 +3218,13 @@ struct ShaderRegexEdits {
 		const auto linkage = takeWord();
 		if (linkage == "internal") {
 			auto storage = takeWord();
+			// DXC emits unnamed_addr before the optional address space for constant lookup tables.
+			const bool unnamedAddress = storage == "unnamed_addr";
+			if (unnamedAddress)
+				storage = takeWord();
 			if (storage == "addrspace(0)")
 				storage = takeWord();
-			return (storage == "constant" || storage == "global") && !value.empty();
+			return (storage == "constant" || (!unnamedAddress && storage == "global")) && !value.empty();
 		}
 		// DXC represents HLSL groupshared storage as an external TGSM global.
 		return linkage == "external" && takeWord() == "addrspace(3)" && takeWord() == "global" && !value.empty();

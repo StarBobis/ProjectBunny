@@ -254,6 +254,28 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 	return programs;
 }
 
+void DX12CollectDispatchBindingProperties(const DX12DispatchPrograms &programs, unsigned &properties)
+{
+	// Explicit pre/post commands and their children can be absent from the
+	// flat recording lists. Use the actions shared by both execution modes.
+	using Vm = MigotoCommandVmUtils;
+	constexpr unsigned mask = Vm::GraphicsSrvProperties | Vm::ComputeSrvProperties | Vm::IaProperties | Vm::TextureFilterProperty;
+	for (const auto &[name, body] : programs.lists) {
+		if ((properties & mask) == mask)
+			return;
+		for (const auto *phase : {&body.pre, &body.post}) {
+			for (const auto &action : *phase) {
+				// A Dispatch can also inspect the game's graphics descriptors and IA.
+				// Only compute slots have a TextureOverride context here.
+				unsigned reads = Dx12CommandBindingProperties(action);
+				if (!(reads & Vm::ComputeSrvProperties))
+					reads &= ~Vm::TextureFilterProperty;
+				properties |= reads;
+			}
+		}
+	}
+}
+
 void DX12PublishDispatchProgramsLocked(std::shared_ptr<const DX12DispatchPrograms> programs)
 {
 	activePrograms = std::move(programs);

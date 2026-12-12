@@ -236,8 +236,10 @@ UINT32 DX12ModGetHotPathFlags()
 	{
 		flags |= DX12_MOD_HOT_SHADER_DESCRIPTOR_TRACK;
 	}
+	const unsigned stages = gBindingProperties;
+	if ((hasDrawOverrideWork || present) && (stages & DX12GraphicsSrvTableAccess))
+		flags |= DX12_MOD_HOT_GRAPHICS_SRV_TABLE;
 	if (CompleteLogicalViews() && (hasDrawOverrideWork || present || (hasShaderOverrides && Enabled(Gate::ModDispatch)))) {
-		const unsigned stages = gBindingProperties;
 		if (gHasNativeIaRegions)
 			flags |= DX12_MOD_HOT_IA_BUFFER_REGION;
 		if (stages & MigotoCommandVmUtils::IaProperties)

@@ -1589,9 +1589,11 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 	const auto desc = resource->GetDesc();
 	const char *pixelSkip = nullptr;
 	if (texture) {
-		const bool captured2D = texture->gameAllocation && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		// Named GPU copies have neither a game allocation ID nor a file upload.
+		// Their pinned 2D allocation still supplies the complete description.
+		const bool describe2D = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && (formats & DX12AnalysisOptions::Description);
 		pixelSkip = TexturePixelDumpSkipReason(*texture, desc);
-		if (pixelSkip && !captured2D) {
+		if (pixelSkip && !describe2D) {
 			DX12FrameAnalysis::LogCommandDumpSkip(directory, number, action.dump->label, pixelSkip, captureId);
 			return;
 		}
@@ -1605,11 +1607,11 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 			DX12FrameAnalysis::LogCommandDumpSkip(directory, number, action.dump->label, "description_write_failed", captureId);
 	}
 	if (texture) {
-		if (!(formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_DDS)))
+		if (!(formats & DX12AnalysisOptions::NamedTextureFormats))
 			return;
 		if (pixelSkip)
 			DX12FrameAnalysis::LogCommandDumpSkip(directory, number, action.dump->label, pixelSkip, captureId);
-		else if (!DX12FrameAnalysis::WriteCommandTexture(directory, number, action.dump->label, *texture, captureId))
+		else if (!DX12FrameAnalysis::WriteCommandTexture(directory, number, action.dump->label, formats, *texture, captureId, generation))
 			DX12FrameAnalysis::LogCommandDumpSkip(directory, number, action.dump->label, "texture_write_failed", captureId);
 		return;
 	}

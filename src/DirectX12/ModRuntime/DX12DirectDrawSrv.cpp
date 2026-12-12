@@ -962,7 +962,9 @@ DX12DirectDrawPassLayout DX12GetDirectDrawPassLayout(ID3D12PipelineState *pipeli
 bool DX12GraphicsSrvStageDenied(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage)
 {
 	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
-	const auto *layout = state ? GraphicsSrvLayout(state->graphicsRootSignature) : nullptr;
+	if (!state || !state->srvObservations[0].HasSignature(DX12HotPathState::srvPropertyEpoch[0].load(std::memory_order_relaxed)))
+		return false;
+	const auto *layout = GraphicsSrvLayout(state->graphicsRootSignature);
 	return layout && (layout->flags & DX12ShaderStageAccess(stage).second);
 }
 
@@ -987,6 +989,10 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 	};
 	if (!state || !state->graphicsRootSignature || !state->cbvSrvUavHeap)
 		return reject("root_or_heap_unbound");
+	const auto epoch = DX12HotPathState::srvPropertyEpoch[0].load(std::memory_order_relaxed);
+	const auto &observed = state->srvObservations[0];
+	if (!observed.HasSignature(epoch) || !observed.heap)
+		return reject("root_or_heap_unobserved");
 	const auto reservedLogicalCount = DX12DirectDraw::GetLogicalHeapCount(state->cbvSrvUavHeap);
 	const UINT logicalCount = reservedLogicalCount ? reservedLogicalCount :
 		(DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) ?
@@ -1014,7 +1020,8 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 				target.slot < range.baseShaderRegister || target.slot - range.baseShaderRegister >= range.numDescriptors)
 				continue;
 			slotDeclared = true;
-			if (!table.valid || table.baseDescriptor.ptr < heapStart || !stride ||
+			if (!observed.CanRead(epoch, parameter.rootParameterIndex, false) ||
+				!table.valid || table.baseDescriptor.ptr < heapStart || !stride ||
 				(table.baseDescriptor.ptr - heapStart) % stride != 0)
 				continue;
 			const UINT64 offset = UINT64(range.effectiveOffset) + target.slot - range.baseShaderRegister;

@@ -6,6 +6,7 @@
 #include "DX12Runtime.h"
 #include "Config/DX12ShaderDirectory.h"
 #include "Config/DX12HuntingHotkeys.h"
+#include "ComScope.h"
 #include "StagedFile.h"
 #include "DxgiFormatNames.h"
 #include <wrl/wrappers/corewrappers.h>
@@ -244,15 +245,43 @@ bool DX12FrameAnalysis::WriteCommandDescription(const wchar_t *directory, UINT64
 	}, skipped, captureId) && !skipped;
 }
 
-bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
-	const DX12TextureView &texture, UINT64 captureId)
+static bool WriteCommandJpeg(FILE *file, const DumpTask &task, void *mapped)
 {
+	// DX11 previews subresource zero. D3D12 can omit the last row's padding
+	// from the mapped range, so give WIC only the bytes through its last pixel.
+	const auto &layout = task.textureLayouts.front();
+	const UINT pitch = layout.Footprint.RowPitch;
+	const UINT64 rowBytes = task.textureRowSizes.front();
+	const auto &desc = task.desc;
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || DirectX::IsCompressed(desc.Format) ||
+		!desc.Height || task.textureRows.front() != desc.Height || !rowBytes || rowBytes > pitch)
+		return false;
+	const UINT64 bytes = UINT64(desc.Height - 1) * pitch + rowBytes;
+	if (layout.Offset > task.copyBytes || bytes > task.copyBytes - layout.Offset || bytes > UINT_MAX)
+		return false;
+	ComScope apartment;
+	if (!apartment)
+		return false;
+	const DirectX::Image image{static_cast<size_t>(desc.Width), desc.Height, desc.Format, pitch,
+		static_cast<size_t>(bytes), static_cast<uint8_t *>(mapped) + layout.Offset};
+	DirectX::Blob jpeg;
+	return SUCCEEDED(DirectX::SaveToWICMemory(image, DirectX::WIC_FLAGS_NONE,
+		DirectX::GetWICCodec(DirectX::WIC_CODEC_JPEG), jpeg)) && jpeg.GetBufferSize() &&
+		fwrite(jpeg.GetBufferPointer(), 1, jpeg.GetBufferSize(), file) == jpeg.GetBufferSize();
+}
+
+bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
+	unsigned formats, const DX12TextureView &texture, UINT64 captureId, UINT64 generation)
+{
+	const bool fallback = (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_AUTO)) != 0;
+	const bool jpeg = fallback || (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_JPS));
+	const bool dds = (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_DDS)) != 0;
 	DumpTask task;
 	task.isTexture = true;
 	task.desc = texture.resource->GetDesc();
 	task.binding.descriptor.hasSrvDesc = true;
 	task.binding.descriptor.srvDesc = texture.desc;
-	task.dumpMipmaps = DX12HuntingHotkeys::Instance().FrameCaptureSettings().dumpMipmaps;
+	task.dumpMipmaps = (dds || fallback) && DX12HuntingHotkeys::Instance().FrameCaptureSettings().dumpMipmaps;
 	const UINT count = task.dumpMipmaps ? UINT(task.desc.DepthOrArraySize) * task.desc.MipLevels : 1;
 	task.textureLayouts.resize(count);
 	task.textureRows.resize(count);
@@ -262,17 +291,23 @@ bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 num
 	if (!task.copyBytes || task.copyBytes > SIZE_MAX || task.copyBytes > texture.fileUpload->GetDesc().Width)
 		return false;
 
-	const std::wstring name = CommandDumpBase(directory, number, label) + L".dds";
+	const auto base = CommandDumpBase(directory, number, label);
 	const D3D12_RANGE read{0, static_cast<SIZE_T>(task.copyBytes)}, noWrite{};
 	void *mapped = nullptr;
 	if (FAILED(texture.fileUpload->Map(0, &read, &mapped)))
 		return false;
-	bool skipped = false;
-	const bool written = PublishNewDumpFile(name, L"wbx", [&](FILE *file) {
-		return DX12ResourceDumpDdsUtils::WriteTextureFile(file, task, mapped);
-	}, skipped, captureId);
+	const auto write = [&](const wchar_t *extension, const auto &encode) {
+		bool skipped = false;
+		return PublishNewDumpFile(base + extension, L"wbx", [&](FILE *file) {
+			return encode(file, task, mapped);
+		}, skipped, captureId, generation) && !skipped;
+	};
+	const bool jpegOk = !jpeg || write(L".jpg", WriteCommandJpeg);
+	// Explicit "jpg dds" requests both files even if the JPEG encoder fails.
+	const bool needDds = dds || (fallback && !jpegOk);
+	const bool ddsOk = !needDds || write(L".dds", DX12ResourceDumpDdsUtils::WriteTextureFile);
 	texture.fileUpload->Unmap(0, &noWrite);
-	return written && !skipped;
+	return (jpegOk || fallback) && ddsOk;
 }
 
 void DX12FrameAnalysis::LogCommandDumpSkip(const wchar_t *directory, UINT64 number, const std::wstring &label, const char *reason, UINT64 captureId)

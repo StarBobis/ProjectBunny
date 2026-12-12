@@ -749,7 +749,10 @@ const DX12CurrentShaderResourceBinding *DX12FindObservedBinding(ID3D12GraphicsCo
 	const bool compute = stage == Bunny::CommandListShaderStage::Compute;
 	const auto [visibility, denied] = DX12ShaderStageAccess(stage);
 	const UINT64 epoch = DX12HotPathState::srvPropertyEpoch[compute].load(std::memory_order_relaxed);
-	if (!state || !(epoch & 1) || state->srvObservations[compute].epoch != epoch)
+	if (!state || !state->srvObservations[compute].HasSignature(epoch))
+		return nullptr;
+	// A direct draw can observe its tables without observing native view contents.
+	if (!compute && !(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & DX12HotPathState::FLAG_GRAPHICS_SRV_PROPERTY))
 		return nullptr;
 	if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(list, compute,
 		type, slot, 0, &bindings, denied, type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV))
