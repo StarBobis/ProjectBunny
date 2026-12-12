@@ -1868,6 +1868,17 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	indirectRules("$iv=$iv+1", "[ShaderRegexComputeOnly]\nshader_model=cs_5_0\nhandling=skip\n");
 	ComPtr<ID3D12PipelineState> eagerPipeline;
 	Check(wrapped->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&eagerPipeline)));
+	// Warm the PSO cache before a fresh recording. Its first indirect call
+	// must receive the same callback plan as a cold pipeline lookup.
+	{
+		auto warm = std::make_unique<DX12SimulateContext>();
+		warm->pipelineState = DX12WrapperRuntimeUtils::UnwrapPipelineState(eagerPipeline.Get());
+		DX12CommandListRuntime::CompileDrawDecision(warm.get(), true);
+		Require(warm->drawDecision.indirectDraw != nullptr, "compile the indirect draw plan");
+		warm->drawDecision.Reset();
+		DX12CommandListRuntime::CompileDrawDecision(warm.get(), true);
+		Require(warm->drawDecision.indirectDraw != nullptr, "cache hits retain the indirect draw plan");
+	}
 	List indirectGame(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	auto *gameList = indirectGame.list.Get();
 	begin(gameList, eagerPipeline.Get());

@@ -1272,6 +1272,13 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 		return reject("Rm.DirectDrawSrvNoRuntimeState");
 	if (runtime->boundReplacement)
 		return reject("Rm.DirectDrawSrvShaderReplacement");
+	if (!runtime->cbvSrvUavHeap)
+		return reject("Rm.DirectDrawSrvMissingBindings");
+	if (!runtime->cbvSrvUavHeapHasReservedSlots) {
+		if (runtime->cbvSrvUavHeap->GetDesc().NumDescriptors == D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
+			DX12_PROF_COUNT("Rm.DirectDrawSrvUnreservedMillionSlotHeap");
+		return reject("Rm.DirectDrawSrvNoReservedHeap");
+	}
 	DX12ModFlushDrawSrvReplacement(list);
 	const auto &observed = runtime->srvObservations[0];
 	const auto epoch = DX12HotPathState::srvPropertyEpoch[0].load(std::memory_order_relaxed);

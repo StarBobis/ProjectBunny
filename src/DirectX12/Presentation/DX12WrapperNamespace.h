@@ -17,7 +17,17 @@ namespace DX12Wrapper
 	bool WrapDXGIFactoryResult(REFIID riid, void **factory);
 	bool WrapDXGISwapChainResult(REFIID riid, void **swapChain);
 	IUnknown *Unwrap(IUnknown *object);
+	ID3D12Resource *UnwrapResource(ID3D12Resource *resource);
+	ID3D12PipelineState *UnwrapPipelineState(ID3D12PipelineState *pipelineState);
+	ID3D12RootSignature *UnwrapRootSignature(ID3D12RootSignature *rootSignature);
+	ID3D12DescriptorHeap *UnwrapDescriptorHeap(ID3D12DescriptorHeap *heap);
+	ID3D12CommandList *UnwrapCommandList(ID3D12CommandList *commandList);
 	ID3D12Resource *UnwrapBarrierResource(ID3D12Resource *resource);
+	void UnwrapResourceBarrierArray(
+		const D3D12_RESOURCE_BARRIER *source,
+		UINT count,
+		std::vector<D3D12_RESOURCE_BARRIER> *storage,
+		const D3D12_RESOURCE_BARRIER **result);
 	void Shutdown();
 }
 

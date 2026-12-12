@@ -289,12 +289,84 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 		return WrapperBase::UnwrapObject(object);
 	}
 
+	ID3D12Resource *UnwrapResource(ID3D12Resource *resource)
+	{
+		if (auto *native = ResourceWrapper::TryUnwrap(resource))
+			return native;
+		return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(resource));
+	}
+
+	ID3D12PipelineState *UnwrapPipelineState(ID3D12PipelineState *pipelineState)
+	{
+		if (auto *native = PipelineStateWrapper::TryUnwrap(pipelineState))
+			return native;
+		return static_cast<ID3D12PipelineState *>(WrapperBase::UnwrapObject(pipelineState));
+	}
+
+	ID3D12RootSignature *UnwrapRootSignature(ID3D12RootSignature *rootSignature)
+	{
+		if (auto *native = RootSignatureWrapper::TryUnwrap(rootSignature))
+			return native;
+		return static_cast<ID3D12RootSignature *>(WrapperBase::UnwrapObject(rootSignature));
+	}
+
+	ID3D12DescriptorHeap *UnwrapDescriptorHeap(ID3D12DescriptorHeap *heap)
+	{
+		if (auto *native = DescriptorHeapWrapper::TryUnwrap(heap))
+			return native;
+		return static_cast<ID3D12DescriptorHeap *>(WrapperBase::UnwrapObject(heap));
+	}
+
+	ID3D12CommandList *UnwrapCommandList(ID3D12CommandList *commandList)
+	{
+		if (auto *native = GraphicsCommandListWrapper::TryUnwrap(commandList))
+			return native;
+		return static_cast<ID3D12CommandList *>(WrapperBase::UnwrapObject(commandList));
+	}
+
 	ID3D12Resource *UnwrapBarrierResource(ID3D12Resource *resource)
 	{
 		if (!DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::LookupBarrierResources))
 			if (auto *native = ResourceWrapper::TryUnwrap(resource))
 				return native;
 		return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(resource));
+	}
+
+	void UnwrapResourceBarrierArray(
+		const D3D12_RESOURCE_BARRIER *source,
+		UINT count,
+		std::vector<D3D12_RESOURCE_BARRIER> *storage,
+		const D3D12_RESOURCE_BARRIER **result)
+	{
+		if (!result)
+			return;
+		*result = source;
+		if (!source || !storage || !count)
+			return;
+		const void *resourceVtable = ResourceWrapper::InterfaceTable();
+		auto unwrapFast = [resourceVtable](ID3D12Resource *res) -> ID3D12Resource * {
+			if (!res)
+				return nullptr;
+			if (auto *native = ResourceWrapper::TryUnwrapWithTable(res, resourceVtable))
+				return native;
+			return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(res));
+		};
+		// Preserve native-only arrays. Once a wrapper is found, translate the
+		// rest in one pass using the same rules as the instrumented path.
+		for (UINT i = 0; i < count; ++i) {
+			D3D12_RESOURCE_BARRIER translated;
+			if (!DX12WrapperRuntimeUtils::TranslateChangedResourceBarrier(source[i], translated, unwrapFast))
+				continue;
+			storage->resize(count);
+			std::copy_n(source, i, storage->begin());
+			(*storage)[i] = translated;
+			for (++i; i < count; ++i) {
+				if (!DX12WrapperRuntimeUtils::TranslateChangedResourceBarrier(source[i], (*storage)[i], unwrapFast))
+					(*storage)[i] = source[i];
+			}
+			*result = storage->data();
+			return;
+		}
 	}
 
 void Shutdown()

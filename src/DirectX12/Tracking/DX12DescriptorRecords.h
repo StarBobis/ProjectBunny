@@ -213,35 +213,19 @@ struct DescriptorHeapRecord
 	std::vector<std::vector<UINT64>> slotHistoryEpochs;
 	UINT64 slotHistorySession = 0;
 	volatile LONG64 liveSlots = 0;
-	static constexpr UINT LiveBlockShift = 8;
-	static constexpr UINT LiveBlockSlots = 1u << LiveBlockShift;
-	std::unique_ptr<std::atomic<uint16_t>[]> liveBlockCounts;
-	UINT liveBlockCountSize = 0;
+	volatile LONG hasEverHadLiveSlot = 0;
 	std::unique_ptr<std::atomic<uint64_t>[]> liveSlotBits;
 	UINT liveSlotWordCount = 0;
 
 	void EnsureLiveBlockCounts()
 	{
-		if (liveBlockCountSize || !desc.NumDescriptors)
+		if (liveSlotWordCount || !desc.NumDescriptors)
 			return;
-		const UINT blocks = (desc.NumDescriptors + LiveBlockSlots - 1) >> LiveBlockShift;
-		liveBlockCounts = std::make_unique<std::atomic<uint16_t>[]>(blocks);
-		for (UINT i = 0; i < blocks; ++i)
-			liveBlockCounts[i].store(0, std::memory_order_relaxed);
-		liveBlockCountSize = blocks;
 		const UINT words = (desc.NumDescriptors + 63u) >> 6;
 		liveSlotBits = std::make_unique<std::atomic<uint64_t>[]>(words);
 		for (UINT i = 0; i < words; ++i)
 			liveSlotBits[i].store(0, std::memory_order_relaxed);
 		liveSlotWordCount = words;
-	}
-
-	uint16_t ReadLiveBlockCount(UINT slot) const
-	{
-		const UINT block = slot >> LiveBlockShift;
-		if (!liveBlockCounts || block >= liveBlockCountSize)
-			return 0;
-		return liveBlockCounts[block].load(std::memory_order_relaxed);
 	}
 
 	bool HasLiveSlotBit(UINT slot) const

@@ -656,6 +656,26 @@ bool DX12FindNativePaletteView(SIZE_T cpuHandle, DX12DescriptorSummary *summary)
 		return false;
 	FillDescriptorSummary(summary, record, false, false, false);
 	UINT64 generation = 0;
+	if (!DX12CommandListStateCapture::ShouldTrackResourceStates() && summary->resource) {
+		D3D12_RESOURCE_DESC desc{};
+		UINT64 gpuVa = 0;
+		UINT heapType = 0;
+		bool hasHeapType = false;
+		if (DX12LookupTrackedResourceFast(
+				summary->resource, &desc, &gpuVa, &heapType, &hasHeapType, &generation)) {
+			if (!summary->hasResourceDesc) {
+				summary->resourceDesc = desc;
+				summary->hasResourceDesc = true;
+				if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && summary->gpuVirtualAddress == 0)
+					summary->gpuVirtualAddress = gpuVa;
+			}
+			if (!summary->hasResourceHeapType && hasHeapType) {
+				summary->resourceHeapType = heapType;
+				summary->hasResourceHeapType = true;
+			}
+			return generation && generation == record.viewResourceGeneration;
+		}
+	}
 	CompleteDescriptorSummaryResourceInfo(summary, false, &generation);
 	return generation && generation == record.viewResourceGeneration;
 }

@@ -55,12 +55,12 @@ public:
 
 	static ID3D12CommandList *UnwrapCommandList(ID3D12CommandList *commandList)
 	{
-		return reinterpret_cast<ID3D12CommandList*>(UnwrapD3D12Child(commandList));
+		return DX12Wrapper::UnwrapCommandList(commandList);
 	}
 
 	static ID3D12DescriptorHeap *UnwrapDescriptorHeap(ID3D12DescriptorHeap *heap)
 	{
-		return reinterpret_cast<ID3D12DescriptorHeap*>(UnwrapD3D12Child(heap));
+		return DX12Wrapper::UnwrapDescriptorHeap(heap);
 	}
 
 	static ID3D12Fence *UnwrapFence(ID3D12Fence *fence)
@@ -70,7 +70,7 @@ public:
 
 	static ID3D12GraphicsCommandList *UnwrapGraphicsCommandList(ID3D12GraphicsCommandList *commandList)
 	{
-		return reinterpret_cast<ID3D12GraphicsCommandList*>(UnwrapD3D12Child(commandList));
+		return static_cast<ID3D12GraphicsCommandList*>(DX12Wrapper::UnwrapCommandList(commandList));
 	}
 
 	static ID3D12Heap *UnwrapHeap(ID3D12Heap *heap)
@@ -91,8 +91,7 @@ public:
 	static ID3D12PipelineState *UnwrapPipelineState(ID3D12PipelineState *pipelineState)
 	{
 		DX12_PROF_STAGE_BEGIN(UnwrapObj);
-		ID3D12PipelineState *result =
-			reinterpret_cast<ID3D12PipelineState*>(UnwrapD3D12Child(pipelineState));
+		ID3D12PipelineState *result = DX12Wrapper::UnwrapPipelineState(pipelineState);
 		DX12_PROF_STAGE_END(UnwrapObj);
 		return result;
 	}
@@ -110,12 +109,12 @@ public:
 
 	static ID3D12Resource *UnwrapResource(ID3D12Resource *resource)
 	{
-		return reinterpret_cast<ID3D12Resource*>(UnwrapD3D12Child(resource));
+		return DX12Wrapper::UnwrapResource(resource);
 	}
 
 	static ID3D12RootSignature *UnwrapRootSignature(ID3D12RootSignature *rootSignature)
 	{
-		return reinterpret_cast<ID3D12RootSignature*>(UnwrapD3D12Child(rootSignature));
+		return DX12Wrapper::UnwrapRootSignature(rootSignature);
 	}
 
 	static ID3D12StateObject *UnwrapStateObject(ID3D12StateObject *stateObject)
@@ -280,12 +279,13 @@ public:
 		}
 	}
 
+	template<class Unwrap>
 	static bool TranslateChangedResourceBarrier(const D3D12_RESOURCE_BARRIER &source,
-		D3D12_RESOURCE_BARRIER &result)
+		D3D12_RESOURCE_BARRIER &result, Unwrap unwrap)
 	{
 		switch (source.Type) {
 		case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION: {
-			auto *resource = DX12Wrapper::UnwrapBarrierResource(source.Transition.pResource);
+			auto *resource = unwrap(source.Transition.pResource);
 			if (resource == source.Transition.pResource)
 				return false;
 			result = source;
@@ -293,8 +293,8 @@ public:
 			return true;
 		}
 		case D3D12_RESOURCE_BARRIER_TYPE_ALIASING: {
-			auto *before = DX12Wrapper::UnwrapBarrierResource(source.Aliasing.pResourceBefore);
-			auto *after = DX12Wrapper::UnwrapBarrierResource(source.Aliasing.pResourceAfter);
+			auto *before = unwrap(source.Aliasing.pResourceBefore);
+			auto *after = unwrap(source.Aliasing.pResourceAfter);
 			if (before == source.Aliasing.pResourceBefore && after == source.Aliasing.pResourceAfter)
 				return false;
 			result = source;
@@ -302,7 +302,7 @@ public:
 			return true;
 		}
 		case D3D12_RESOURCE_BARRIER_TYPE_UAV: {
-			auto *resource = DX12Wrapper::UnwrapBarrierResource(source.UAV.pResource);
+			auto *resource = unwrap(source.UAV.pResource);
 			if (resource == source.UAV.pResource)
 				return false;
 			result = source;
@@ -328,6 +328,10 @@ public:
 		DX12_PROF_COUNT("Rm.BarrierUnwrap");
 		DX12_PROF_ADD_ITEMS("Rm.BarrierUnwrap", static_cast<LONG64>(count));
 		const unsigned variants = DX12RecordingVariants::Mask();
+		if (variants == 0) {
+			DX12Wrapper::UnwrapResourceBarrierArray(source, count, storage, result);
+			return;
+		}
 		const bool reuseProbe = DX12RecordingVariants::UseBarrierBatchProbe(variants);
 		const bool repeatProbe = (variants & static_cast<unsigned>(DX12RecordingVariants::Option::RepeatRecordingWork)) != 0;
 		// Keep native-only arrays zero-copy. Once a wrapper is found, unwrap
@@ -338,7 +342,7 @@ public:
 				if (!UnwrapResourceBarrier(&source[i], &translated))
 					continue;
 			} else if (!repeatProbe) {
-				if (!TranslateChangedResourceBarrier(source[i], translated))
+				if (!TranslateChangedResourceBarrier(source[i], translated, DX12Wrapper::UnwrapBarrierResource))
 					continue;
 			} else {
 				const auto &barrier = source[i];
@@ -1245,7 +1249,7 @@ public:
 		DX12_PROF_STAGE_END(BarrierCapture);
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::BarrierForward);
-			if (!skipReadback)
+			if (!skipReadback && DX12ReadbackHasWantedResources())
 				DX12ReadbackForwardBarriers(commandList, numBarriers, activeBarriers, original);
 			else if (original)
 				original(commandList, numBarriers, activeBarriers);
@@ -1482,6 +1486,7 @@ public:
 		const bool changed = DX12CommandListStateFlow::CaptureIndexBuffer(
 			commandList, runtimeState, activeView);
 		if (runtimeState && runtimeState->drawDecision.indexedDrawCandidates &&
+			!runtimeState->drawDecision.indexedDrawCandidates->empty() &&
 			!DX12InternalReplayState::IsActive())
 			DX12CommandListRuntime::PrepareBoundIndexVerdict(runtimeState);
 		if (!changed)
@@ -1776,13 +1781,15 @@ public:
 				commandList, runtimeState, rootParameterIndex, baseDescriptor, false);
 			if (!changed)
 				return;
-		} else {
+		} else if (DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) &
+				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE) {
 			// Same deferred-restore safety net as the graphics path: the
 			// game's handle targets its own heap.
 			DX12ModFlushDrawSrvReplacement(commandList);
 		}
-		DX12ModRewriteBundleRootDescriptorTable(
-			commandList, false, rootParameterIndex, &baseDescriptor);
+		if (!runtimeState || runtimeState->isBundle)
+			DX12ModRewriteBundleRootDescriptorTable(
+				commandList, false, rootParameterIndex, &baseDescriptor);
 		if (original) original(commandList, rootParameterIndex, baseDescriptor);
 		else commandList->SetComputeRootDescriptorTable(rootParameterIndex, baseDescriptor);
 	}
@@ -1812,9 +1819,12 @@ public:
 			// heap; restore it before forwarding if a patched mirror is still
 			// bound (reload race safety net - the DrawSrv feature normally
 			// keeps graphics binding capture enabled).
-			DX12ModFlushDrawSrvReplacement(commandList);
-			DX12ModRewriteBundleRootDescriptorTable(
-				commandList, true, rootParameterIndex, &baseDescriptor);
+			if (DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) &
+					DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)
+				DX12ModFlushDrawSrvReplacement(commandList);
+			if (!runtimeState || runtimeState->isBundle)
+				DX12ModRewriteBundleRootDescriptorTable(
+					commandList, true, rootParameterIndex, &baseDescriptor);
 			if (original) original(commandList, rootParameterIndex, baseDescriptor);
 			else commandList->SetGraphicsRootDescriptorTable(rootParameterIndex, baseDescriptor);
 		}
@@ -1823,8 +1833,9 @@ public:
 				commandList, runtimeState, rootParameterIndex, baseDescriptor, true);
 			if (!changed)
 				return;
-			DX12ModRewriteBundleRootDescriptorTable(
-				commandList, true, rootParameterIndex, &baseDescriptor);
+			if (!runtimeState || runtimeState->isBundle)
+				DX12ModRewriteBundleRootDescriptorTable(
+					commandList, true, rootParameterIndex, &baseDescriptor);
 			if (original) original(commandList, rootParameterIndex, baseDescriptor);
 			else commandList->SetGraphicsRootDescriptorTable(rootParameterIndex, baseDescriptor);
 		}

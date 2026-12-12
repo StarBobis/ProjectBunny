@@ -2,6 +2,15 @@
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "DX12ModRuntimeInternal.h"
 #include "DX12DirectDrawSrv.h"
+#include "Core/DX12DirectDrawConfig.h"
+
+static bool CommandListHasReservedDirectHeap(ID3D12GraphicsCommandList *commandList)
+{
+	if (!DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed))
+		return false;
+	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(commandList);
+	return runtime && runtime->cbvSrvUavHeapHasReservedSlots;
+}
 
 // A mirror swaps heaps and restores every bound table, including untouched
 // siblings. An F10 observation gap can leave one of those handles stale.
@@ -171,6 +180,80 @@ bool DX12ModPrepareDirectDrawGroup(ID3D12GraphicsCommandList *commandList,
 		return false;
 	DX12_PROF_COUNT("Rm.DirectDrawGroups");
 	return true;
+}
+
+bool DX12ModPrepareDirectDrawRun(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, size_t first, size_t count, DX12OrderedDrawBatch &batch)
+{
+	if (!commandList || !CommandListHasReservedDirectHeap(commandList) ||
+		commandList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) || !count ||
+		first > base.draws.size() || count > base.draws.size() - first)
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	device.Attach(AcquireModDevice(commandList));
+	if (!device)
+		return false;
+	std::vector<std::vector<DX12ModIaReplacement::DrawSrvTablePatch>> merged;
+	if (!base.drawSrvPatches.empty())
+		merged.resize(count);
+	std::vector<DX12DirectDrawPatches> patches(count);
+	bool anyPatch = false;
+	for (size_t index = 0; index < count; ++index) {
+		const auto &draw = base.draws[first + index];
+		if (draw.requiresCallerPipeline || draw.callerPipeline || draw.blendFactorMask)
+			return false;
+		if (base.drawSrvPatches.empty()) {
+			if (draw.orderedSrvPatches && !draw.orderedSrvPatches->empty()) {
+				patches[index] = *draw.orderedSrvPatches;
+				anyPatch = true;
+			}
+		} else {
+			CollectOrderedDrawSrvPatches(base, draw, merged[index]);
+			patches[index] = merged[index];
+			if (!merged[index].empty())
+				anyPatch = true;
+		}
+	}
+	if (!anyPatch)
+		return false;
+	if (!DX12PrepareDirectDrawBatch(device.Get(), commandList, patches, batch))
+		return false;
+	DX12_PROF_COUNT("Rm.DirectDrawGroups");
+	return true;
+}
+
+bool DX12ModPrepareDirectSinglePatchSet(ID3D12GraphicsCommandList *commandList,
+	const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &patchList, DX12OrderedDrawBatch &batch)
+{
+	if (!commandList || !CommandListHasReservedDirectHeap(commandList) ||
+		commandList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) || patchList.empty())
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	device.Attach(AcquireModDevice(commandList));
+	if (!device)
+		return false;
+	const std::array<DX12DirectDrawPatches, 1> patches{patchList};
+	return DX12PrepareDirectDrawBatch(device.Get(), commandList, patches, batch);
+}
+
+bool DX12ModPrepareDirectOrderedDraw(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch)
+{
+	if (!commandList || !CommandListHasReservedDirectHeap(commandList) ||
+		commandList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) ||
+		draw.requiresCallerPipeline || draw.callerPipeline || draw.blendFactorMask)
+		return false;
+	if (base.drawSrvPatches.empty()) {
+		if (!draw.orderedSrvPatches || draw.orderedSrvPatches->empty())
+			return false;
+		return DX12ModPrepareDirectSinglePatchSet(commandList, *draw.orderedSrvPatches, batch);
+	}
+	std::vector<DX12ModIaReplacement::DrawSrvTablePatch> merged;
+	CollectOrderedDrawSrvPatches(base, draw, merged);
+	return DX12ModPrepareDirectSinglePatchSet(commandList, merged, batch);
 }
 
 void DX12ModBindOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,

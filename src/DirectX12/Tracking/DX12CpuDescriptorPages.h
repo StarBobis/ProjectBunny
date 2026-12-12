@@ -53,6 +53,9 @@ class DX12CpuDescriptorPages
 	const UINT blockMask;
 	const UINT numBlocks;
 	std::unique_ptr<Block[]> blocks;
+	// Compact flat array of per-block MirrorSlot* pointers (256B = 4 cache lines)
+	// so EnsureSlots avoids striding across 120B Block mutex structs on 1M+ writes/s.
+	std::atomic<MirrorSlot *> fastSlots[MaxBlocks]{};
 	std::atomic<bool> anyWritten = false;
 
 	// One token per 64 slots, allocated and issued lazily only when a consumer
@@ -98,20 +101,31 @@ class DX12CpuDescriptorPages
 		}
 	}
 
-	MirrorSlot *EnsureSlots(UINT index)
+	MirrorSlot *EnsureSlotsSlow(UINT index)
 	{
 		if (!anyWritten.load(std::memory_order_relaxed))
 			anyWritten.store(true, std::memory_order_release);
 		Block &block = blocks[index];
-		if (auto *s = block.slots.load(std::memory_order_acquire))
+		if (auto *s = block.slots.load(std::memory_order_acquire)) {
+			fastSlots[index].store(s, std::memory_order_release);
 			return s;
+		}
 		std::lock_guard lock(block.creation);
 		if (!block.slotStorage) {
 			const UINT count = (std::min)(blockSize, capacity - (index << blockShift));
 			block.slotStorage = std::make_unique<MirrorSlot[]>(count);
 			block.slots.store(block.slotStorage.get(), std::memory_order_release);
 		}
-		return block.slots.load(std::memory_order_relaxed);
+		MirrorSlot *s = block.slots.load(std::memory_order_relaxed);
+		fastSlots[index].store(s, std::memory_order_release);
+		return s;
+	}
+
+	MirrorSlot *EnsureSlots(UINT index)
+	{
+		if (auto *s = fastSlots[index].load(std::memory_order_acquire))
+			return s;
+		return EnsureSlotsSlow(index);
 	}
 
 	SIZE_T EnsureBlock(UINT index)
@@ -272,7 +286,7 @@ public:
 			const UINT blk = current >> blockShift;
 			const UINT inBlock = current & blockMask;
 			const UINT n = (std::min)(count - offset, blockSize - inBlock);
-			const MirrorSlot *s = blocks[blk].slots.load(std::memory_order_acquire);
+			const MirrorSlot *s = fastSlots[blk].load(std::memory_order_acquire);
 			if (!s) {
 				offset += n;
 				continue;

@@ -35,7 +35,7 @@ struct Page
 std::mutex wantedLock;
 std::unordered_map<ID3D12Resource*, ULONGLONG> wanted;
 ULONGLONG lastWantedSweep = 0;
-std::atomic<size_t> wantedCount{0};
+auto &wantedCount = gDX12ReadbackWantedCount;
 
 std::mutex pageLock;
 std::vector<std::unique_ptr<Page>> sparePages;

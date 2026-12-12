@@ -88,15 +88,22 @@ void DX12ModStoreCachedPreSkinningUavMatch(
 	const DX12PreSkinDispatchOverride *dispatchOverride = nullptr);
 
 #include "ModState/DX12ModIaReplacement.h"
-inline std::atomic<UINT64> gIndependentIndexedDrawRanges{0};
-inline UINT64 DX12IndependentIndexedDrawRangeBit(UINT first, UINT count)
+inline constexpr size_t kIndependentIndexedDrawRangeWords = 32; // 2048-bit bloom filter
+inline std::atomic<bool> gHasIndependentIndexedDrawRanges{false};
+inline std::array<std::atomic<UINT64>, kIndependentIndexedDrawRangeWords> gIndependentIndexedDrawRanges{};
+inline UINT DX12IndependentIndexedDrawRangeSlot(UINT first, UINT count)
 {
-	return UINT64{1} << (((first * 0x9e3779b9u) ^ count) & 63);
+	UINT hash = (first * 0x9e3779b1u) ^ (count * 0x85ebca6bu);
+	hash ^= hash >> 13;
+	return hash & (static_cast<UINT>(kIndependentIndexedDrawRangeWords * 64u) - 1u);
 }
 inline bool DX12ModMayHaveIndependentIndexedDraw(UINT first, UINT count)
 {
-	return (gIndependentIndexedDrawRanges.load(std::memory_order_relaxed) &
-		DX12IndependentIndexedDrawRangeBit(first, count)) != 0;
+	if (!gHasIndependentIndexedDrawRanges.load(std::memory_order_relaxed))
+		return false;
+	const UINT slot = DX12IndependentIndexedDrawRangeSlot(first, count);
+	return (gIndependentIndexedDrawRanges[slot >> 6].load(std::memory_order_relaxed) &
+		(UINT64{1} << (slot & 63u))) != 0;
 }
 bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &runtime, const DrawCallParameters &call,
@@ -133,6 +140,12 @@ bool DX12ModPrepareDirectCallerDraw(ID3D12GraphicsCommandList *commandList,
 	const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch);
 bool DX12ModPrepareDirectDrawGroup(ID3D12GraphicsCommandList *commandList,
 	const DX12ModIaReplacement &base, size_t first, size_t count, DX12OrderedDrawBatch &batch);
+bool DX12ModPrepareDirectDrawRun(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, size_t first, size_t count, DX12OrderedDrawBatch &batch);
+bool DX12ModPrepareDirectSinglePatchSet(ID3D12GraphicsCommandList *commandList,
+	const std::vector<DX12ModIaReplacement::DrawSrvTablePatch> &patches, DX12OrderedDrawBatch &batch);
+bool DX12ModPrepareDirectOrderedDraw(ID3D12GraphicsCommandList *commandList,
+	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch);
 void DX12ModBindOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
 	const DX12OrderedDrawBatch &batch, size_t drawIndex);
 void DX12ModRestoreOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
@@ -392,6 +405,13 @@ bool DX12ResolveTrackedBufferResourceByGpuVa(
 	UINT64 gpuVirtualAddress, UINT64 size, DX12BufferResourceSummary *summary);
 UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension);
 UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource);
+bool DX12LookupTrackedResourceFast(
+	ID3D12Resource *resource,
+	D3D12_RESOURCE_DESC *outDesc,
+	UINT64 *outGpuVa,
+	UINT *outHeapType,
+	bool *outHasHeapType,
+	UINT64 *outGeneration);
 // Fast path: try GPU VA → ResourceWrapper lookup (sorted vector) before
 // falling back to the full gBufferResourceByGpuVa std::map search.
 bool DX12TryResolveFromGpuVaWrapper(
@@ -508,6 +528,13 @@ bool DX12StaticTextureReplacementAllDescriptorOverridesStatic();
 // read costs a recomputation and never a wrong result.
 inline std::atomic<int> gHasStaticTextureReplacements{0};
 inline std::atomic<int> gHasStaticIaReplacements{0};
+inline std::atomic<size_t> gDX12ReadbackWantedCount{0};
+inline std::atomic<UINT64> gDX12RootSignatureEpoch{1};
+
+inline bool DX12ReadbackHasWantedResources()
+{
+	return gDX12ReadbackWantedCount.load(std::memory_order_acquire) != 0;
+}
 
 // Cheap gate so descriptor-copy hot paths can skip all patch work when no
 // static replacement table is active.

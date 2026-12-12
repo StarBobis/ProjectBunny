@@ -8,6 +8,7 @@
 
 #include "DX12WrapperCore.h"
 #include "Tracking/DX12SubmittedTextureLayouts.h"
+#include <cstring>
 
 namespace DX12WrapperDetail
 {
@@ -28,6 +29,9 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			: WrapperBase(commandList), mCommandListType(commandList->GetType())
 		{
 			mCommandList = commandList;
+			if (!interfaceTable.load(std::memory_order_relaxed))
+				interfaceTable.store(GetInterfaceTable(static_cast<ID3D12CommandList *>(this)), std::memory_order_release);
+			mRuntimeState.isBundle = (mCommandListType == D3D12_COMMAND_LIST_TYPE_BUNDLE);
 			mTextureLayouts.Attach(commandList);
 		// Embed RuntimeState in the wrapper for O(1) access, as DX11 does.
 		mRuntimeState.callNumbers.emplace();
@@ -650,7 +654,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					StartVertexLocation, StartInstanceLocation]() {
 					mOrigDrawInstanced(mCommandList, VertexCountPerInstance,
 						InstanceCount, StartVertexLocation, StartInstanceLocation);
-				})) {
+				},
+				false)) {
 			return;
 		}
 		DX12WrapperRuntimeUtils::DrawInstanced(
@@ -971,7 +976,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 
 		void STDMETHODCALLTYPE ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers) override
 		{
-			mTextureLayouts.Legacy(NumBarriers, pBarriers);
+			if (DX12SubmittedTextureLayouts::HasEnhancedTextures())
+				mTextureLayouts.Legacy(NumBarriers, pBarriers);
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Barrier, NumBarriers);
 			const bool tracing = DX12Mcp::Tracing.load(std::memory_order_relaxed);
 			if ((tracing || DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) && pBarriers) {
@@ -1004,7 +1010,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 						pBarriers, NumBarriers, &unwrappedBarriers, &activeBarriers);
 				}
 				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::BarrierForward);
-				if (!CanReadback())
+				if (!CanReadback() || !DX12ReadbackHasWantedResources())
 					mOrigResourceBarrier(mCommandList, NumBarriers, activeBarriers);
 				else
 					DX12ReadbackForwardBarriers(mCommandList, NumBarriers, activeBarriers, mOrigResourceBarrier);
@@ -1077,7 +1083,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			// swap it in for the emitted call (the trackers captured the
 			// game's logical heaps above). activeHeaps points to the mutable
 			// unwrapped copy whenever a rewrite is possible.
-			if (activeHeaps && NumDescriptorHeaps)
+			if (activeHeaps && NumDescriptorHeaps && mCommandListType == D3D12_COMMAND_LIST_TYPE_BUNDLE)
 				DX12ModRewriteBundleDescriptorHeaps(
 					mCommandList, NumDescriptorHeaps,
 					const_cast<ID3D12DescriptorHeap **>(activeHeaps));
@@ -1997,6 +2003,24 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		bool mPassBlocksCopy = false;
 		bool mPassSuspends = false;
 		DX12SimulateContext mRuntimeState;
+
+		static ID3D12GraphicsCommandList *TryUnwrap(ID3D12CommandList *commandList)
+		{
+			const void *table = interfaceTable.load(std::memory_order_acquire);
+			if (!commandList || !table || GetInterfaceTable(commandList) != table)
+				return nullptr;
+			return static_cast<GraphicsCommandListWrapper *>(commandList)->mCommandList;
+		}
+
+	private:
+		static const void *GetInterfaceTable(ID3D12CommandList *commandList)
+		{
+			const void *table;
+			std::memcpy(&table, commandList, sizeof(table));
+			return table;
+		}
+
+		inline static std::atomic<const void *> interfaceTable{nullptr};
 	};
 
 

@@ -7,6 +7,7 @@
 #include "DX12WrapperCore.h"
 #include "Runtime/DX12SubmitWakeTrace.h"
 #include "Tracking/DX12SubmittedTextureLayouts.h"
+#include <cstring>
 
 namespace DX12WrapperDetail
 {
@@ -425,6 +426,8 @@ namespace DX12WrapperDetail
 			: WrapperBase(heap)
 		{
 			mHeap = heap;
+			if (!interfaceTable.load(std::memory_order_relaxed))
+				interfaceTable.store(GetInterfaceTable(static_cast<ID3D12DescriptorHeap *>(this)), std::memory_order_release);
 			// Descriptor heap metadata and start handles are immutable after
 			// creation. Cache them so SetDescriptorHeaps and descriptor-copy
 			// paths do not cross the wrapper/native COM boundary repeatedly.
@@ -534,6 +537,24 @@ namespace DX12WrapperDetail
 		D3D12_DESCRIPTOR_HEAP_DESC mDesc = {};
 		D3D12_CPU_DESCRIPTOR_HANDLE mCpuStart = {};
 		D3D12_GPU_DESCRIPTOR_HANDLE mGpuStart = {};
+
+		static ID3D12DescriptorHeap *TryUnwrap(ID3D12DescriptorHeap *heap)
+		{
+			const void *table = interfaceTable.load(std::memory_order_acquire);
+			if (!heap || !table || GetInterfaceTable(heap) != table)
+				return nullptr;
+			return static_cast<DescriptorHeapWrapper *>(heap)->mHeap;
+		}
+
+	private:
+		static const void *GetInterfaceTable(ID3D12DescriptorHeap *heap)
+		{
+			const void *table;
+			std::memcpy(&table, heap, sizeof(table));
+			return table;
+		}
+
+		inline static std::atomic<const void *> interfaceTable{nullptr};
 	};
 
 

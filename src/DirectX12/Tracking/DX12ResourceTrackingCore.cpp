@@ -51,21 +51,112 @@ static UINT64 gDescriptorEpoch = 0;
 static UINT64 gDescriptorHistorySession = 0;
 static UINT64 gDescriptorHistoryFirstEpoch = 0;
 
-UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension)
+static constexpr size_t kResourceGenCacheSlots = 512;
+struct alignas(64) ResourceGenEpochSlot
 {
-	dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+	std::atomic<UINT64> epoch{1};
+};
+static std::array<ResourceGenEpochSlot, kResourceGenCacheSlots> gResourceGenEpochs;
+
+static size_t ResourceGenSlot(ID3D12Resource *resource)
+{
+	const uintptr_t addr = reinterpret_cast<uintptr_t>(resource) >> 4;
+	return static_cast<size_t>(addr ^ (addr >> 9) ^ (addr >> 18)) & (kResourceGenCacheSlots - 1);
+}
+
+static void BumpResourceGenEpochLocked(ID3D12Resource *resource)
+{
+	if (resource)
+		gResourceGenEpochs[ResourceGenSlot(resource)].epoch.fetch_add(1, std::memory_order_release);
+}
+
+static void BumpAllResourceGenEpochsLocked()
+{
+	for (auto &slot : gResourceGenEpochs)
+		slot.epoch.fetch_add(1, std::memory_order_release);
+}
+
+struct TrackedResourceTlsEntry
+{
+	ID3D12Resource *resource = nullptr;
+	UINT64 epoch = 0;
 	UINT64 generation = 0;
+	D3D12_RESOURCE_DIMENSION dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+	bool found = false;
+	bool hasHeapType = false;
+	UINT heapType = 0;
+	UINT64 gpuVirtualAddress = 0;
+	D3D12_RESOURCE_DESC desc = {};
+};
+
+static const TrackedResourceTlsEntry &ResolveTrackedResourceTls(ID3D12Resource *resource)
+{
+	static thread_local std::array<TrackedResourceTlsEntry, kResourceGenCacheSlots> tlsCache{};
+	const size_t slot = ResourceGenSlot(resource);
+	const auto &slotEpoch = gResourceGenEpochs[slot].epoch;
+	const UINT64 epoch = slotEpoch.load(std::memory_order_acquire);
+	TrackedResourceTlsEntry &entry = tlsCache[slot];
+	if (entry.resource == resource && entry.epoch == epoch)
+		return entry;
+
+	TrackedResourceTlsEntry fresh{};
+	fresh.resource = resource;
 	AcquireSRWLockShared(&gResourceLock);
 	const auto found = gResourceByPtr.find(resource);
 	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
 		const auto &record = gResources[found->second];
 		if (record.resource) {
-			dimension = record.desc.Dimension;
-			generation = record.identityGeneration;
+			fresh.found = true;
+			fresh.generation = record.identityGeneration;
+			fresh.dimension = record.desc.Dimension;
+			fresh.desc = record.desc;
+			fresh.gpuVirtualAddress = record.gpuVirtualAddress;
+			fresh.heapType = static_cast<UINT>(record.heapType);
+			fresh.hasHeapType = record.hasHeapType;
 		}
 	}
+	fresh.epoch = slotEpoch.load(std::memory_order_relaxed);
 	ReleaseSRWLockShared(&gResourceLock);
-	return generation;
+	entry = fresh;
+	return entry;
+}
+
+UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension)
+{
+	dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+	if (!resource)
+		return 0;
+	const TrackedResourceTlsEntry &entry = ResolveTrackedResourceTls(resource);
+	if (!entry.found)
+		return 0;
+	dimension = entry.dimension;
+	return entry.generation;
+}
+
+bool DX12LookupTrackedResourceFast(
+	ID3D12Resource *resource,
+	D3D12_RESOURCE_DESC *outDesc,
+	UINT64 *outGpuVa,
+	UINT *outHeapType,
+	bool *outHasHeapType,
+	UINT64 *outGeneration)
+{
+	if (!resource)
+		return false;
+	const TrackedResourceTlsEntry &entry = ResolveTrackedResourceTls(resource);
+	if (!entry.found)
+		return false;
+	if (outDesc)
+		*outDesc = entry.desc;
+	if (outGpuVa)
+		*outGpuVa = entry.gpuVirtualAddress;
+	if (outHeapType)
+		*outHeapType = entry.heapType;
+	if (outHasHeapType)
+		*outHasHeapType = entry.hasHeapType;
+	if (outGeneration)
+		*outGeneration = entry.generation;
+	return true;
 }
 
 UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource)
@@ -594,15 +685,20 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 		for (ID3D12Resource *alias : gResourceAliasesByIndex[index]) {
 			auto aliasFound = gResourceByPtr.find(alias);
 			if (aliasFound != gResourceByPtr.end() &&
-				aliasFound->second == index)
+				aliasFound->second == index) {
 				gResourceByPtr.erase(aliasFound);
+				BumpResourceGenEpochLocked(alias);
+			}
 		}
 		gResourceAliasesByIndex[index].clear();
 	} else {
 		// Compatibility fallback for records created before the reverse index.
 		gResourceByPtr.erase(resource);
-		if (canonical != resource)
+		BumpResourceGenEpochLocked(resource);
+		if (canonical != resource) {
 			gResourceByPtr.erase(canonical);
+			BumpResourceGenEpochLocked(canonical);
+		}
 	}
 	// Invalidate canonical cache entries for this resource
 	AcquireSRWLockExclusive(&gCanonicalCacheLock);
@@ -855,10 +951,18 @@ void RecordResource(
 		if (existing.gpuVirtualAddress && (existing.gpuVirtualAddress != record.gpuVirtualAddress || !record.size))
 			RemoveBufferAddressLocked(existing.gpuVirtualAddress, index);
 		gResources[found->second] = record;
+		// Replacing a record also changes the metadata seen through older
+		// interface aliases, even when this call only used the canonical pointer.
+		if (index < gResourceAliasesByIndex.size()) {
+			for (auto *alias : gResourceAliasesByIndex[index])
+				if (alias != resource && alias != canonical)
+					BumpResourceGenEpochLocked(alias);
+		}
 		auto addAlias = [index](ID3D12Resource *alias) {
 			if (!alias)
 				return;
 			gResourceByPtr[alias] = index;
+			BumpResourceGenEpochLocked(alias);
 			if (index >= gResourceAliasesByIndex.size())
 				gResourceAliasesByIndex.resize(index + 1);
 			auto &aliases = gResourceAliasesByIndex[index];
@@ -892,6 +996,7 @@ void RecordResource(
 			if (!alias)
 				return;
 			gResourceByPtr[alias] = index;
+			BumpResourceGenEpochLocked(alias);
 			auto &aliases = gResourceAliasesByIndex[index];
 			if (std::find(aliases.begin(), aliases.end(), alias) == aliases.end())
 				aliases.push_back(alias);
@@ -940,6 +1045,7 @@ void CleanupTrackedResources()
 	gRootSignatures.clear();
 	gFreeDescriptorHeapSlots.clear();
 	gRootSignatureByPtr.clear();
+	gDX12RootSignatureEpoch.fetch_add(1, std::memory_order_release);
 	gDescriptorHeapByPtr.clear();
 	gDescriptorHeapByCpuStart.clear();
 	gPsoRoots.clear();
@@ -953,6 +1059,7 @@ void CleanupTrackedResources()
 	gFreeResourceSlots.clear();
 	gLiveResourceCount = 0;
 	gResourceByPtr.clear();
+	BumpAllResourceGenEpochsLocked();
 	gResourceAliasesByIndex.clear();
 	gBufferResourceByGpuVa.clear();
 	gAliasedBufferResources.clear();
@@ -1529,6 +1636,7 @@ void DX12StoreRootSignatureRecord(RootSignatureRecord record)
 		gRootSignatureByPtr[record.rootSignature] = gRootSignatures.size();
 		gRootSignatures.push_back(std::move(record));
 	}
+	gDX12RootSignatureEpoch.fetch_add(1, std::memory_order_release);
 	ReleaseSRWLockExclusive(&gDescriptorLock);
 }
 

@@ -944,7 +944,9 @@ public:
 				std::erase_if(WritableOrderedSrvPatches(), matches);
 		};
 		const bool useLayoutDirectSrv = mUseDirectDrawLayout ||
-			(!DX12StageGates::CompleteLogicalViews() && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy));
+			(!DX12StageGates::CompleteLogicalViews() &&
+				(DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) ||
+				 DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy)));
 		const auto unbind = [&] {
 			discardSlotPatch();
 			if (useLayoutDirectSrv && mReplacement)

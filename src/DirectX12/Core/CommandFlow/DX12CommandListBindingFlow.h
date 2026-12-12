@@ -32,8 +32,11 @@ public:
 	{
 		if (DX12InternalReplayState::IsActive())
 			return;
-		DX12ModRestorePreSkinningUavReplacement(commandList);
-		DX12ModFlushDrawSrvReplacement(commandList);
+		if (DX12HasActivePreSkinReplacement())
+			DX12ModRestorePreSkinningUavReplacement(commandList);
+		if (DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) &
+				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)
+			DX12ModFlushDrawSrvReplacement(commandList);
 	}
 
 	static void ResolveDescriptorHeaps(

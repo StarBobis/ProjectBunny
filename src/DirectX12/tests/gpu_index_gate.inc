@@ -291,9 +291,19 @@ void TestGpuIndexGate(ID3D12Device *device, bool typed = false)
 	Require(DX12ModRuntimeReload(DX12ModLoadReason::UserReload, ini.c_str()), "load an indexed override without a shader override");
 	DX12HotPathState::Update();
 	const auto rangeSnapshot = SnapshotCommandExecutionRuntimeShared();
-	Require(rangeSnapshot && DX12ModMayHaveIndependentIndexedDraw(68, 3) &&
-		rangeSnapshot->independentIndexedOverrides.at(rangeSnapshot->IndexedRangeKey(4, 3)).contains(ibHash) &&
+	// 4 and 68 collided in the old 64-bit prefilter. Find a real collision
+	// for the current filter without relying on a particular hash function.
+	const UINT configuredSlot = DX12IndependentIndexedDrawRangeSlot(4, 3);
+	UINT collision = 5;
+	while (collision < 65536 && DX12IndependentIndexedDrawRangeSlot(collision, 3) != configuredSlot)
+		++collision;
+	Require(rangeSnapshot && DX12ModMayHaveIndependentIndexedDraw(4, 3) &&
+		!DX12ModMayHaveIndependentIndexedDraw(68, 3) &&
 		!rangeSnapshot->independentIndexedOverrides.contains(rangeSnapshot->IndexedRangeKey(68, 3)),
+		"the expanded prefilter distinguishes the former collision without losing the configured range");
+	Require(collision < 65536 && DX12ModMayHaveIndependentIndexedDraw(collision, 3) &&
+		rangeSnapshot->independentIndexedOverrides.at(rangeSnapshot->IndexedRangeKey(4, 3)).contains(ibHash) &&
+		!rangeSnapshot->independentIndexedOverrides.contains(rangeSnapshot->IndexedRangeKey(collision, 3)),
 		"reload publishes exact index ranges even when two ranges share the coarse bit");
 	const auto independent = [&](ID3D12PipelineState *state, UINT first, UINT64 triangles) {
 		List recording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);

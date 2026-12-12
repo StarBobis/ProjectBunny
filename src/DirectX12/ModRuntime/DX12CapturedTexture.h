@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Core/CommandState/DX12TextureTransitions.h"
+#include <map>
 #include <vector>
 
 // File textures and owned snapshots can be sampled and copied without changing their shared read state.

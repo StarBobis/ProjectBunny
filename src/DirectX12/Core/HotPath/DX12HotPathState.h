@@ -28,6 +28,13 @@ enum DX12ModHotPathFlagBits : UINT32
 	DX12_MOD_HOT_GRAPHICS_SRV_TABLE = 1u << 16
 };
 UINT32 DX12ModGetHotPathFlags();
+inline volatile LONG gHasActivePreSkinReplacement = 0;
+
+inline bool DX12HasActivePreSkinReplacement()
+{
+	return std::atomic_ref<LONG>(*const_cast<LONG *>(&gHasActivePreSkinReplacement))
+		.load(std::memory_order_relaxed) != 0;
+}
 // Owned by the draw-SRV deferred restore (DX12DrawSrvReplacementUtils.h):
 // true while any command list has a patched mirror heap still bound. Read by
 // SourceState::Capture so the published HookWorkFlags word keeps the

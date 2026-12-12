@@ -2345,7 +2345,10 @@ bool DX12ModRuntimeLoad(
 		!iaMergedVertexTextureOverridePrefilterByVertexCount.empty();
 	std::shared_ptr<const std::vector<uint32_t>> indexedDrawCandidates;
 	// Hash-zero rules can match a binding without consulting its view hash.
-	if (!iaIndexTextureOverrideIndex.empty() && !iaIndexTextureOverrideIndex.contains(0)) {
+	// Publish an empty candidate set too when no non-independent IB rule exists
+	// (e.g. all IB rules use match_indexed_draw = 1), so IB-only PSO checks can
+	// prove zero non-independent matches without entering HandleDrawOverrides.
+	if (!iaIndexTextureOverrideIndex.contains(0)) {
 		auto hashes = std::make_shared<std::vector<uint32_t>>();
 		hashes->reserve(iaIndexTextureOverrideIndex.size());
 		for (const auto &entry : iaIndexTextureOverrideIndex)
@@ -2392,7 +2395,7 @@ bool DX12ModRuntimeLoad(
 	// Only exact filters consume the texture hash cache maintained on copies.
 	if (commandExecutionRuntimeSnapshot->textureOverridesByHash.empty())
 		requirements.bindingProperties &= ~MigotoCommandVmUtils::TextureFilterProperty;
-	hasIaResidentStateRequirements |= commandExecutionRuntimeSnapshot->independentIndexedRanges != 0;
+	hasIaResidentStateRequirements |= commandExecutionRuntimeSnapshot->hasIndependentIndexedRanges;
 	BuildDx12PreSkinTextureOverrideIndex(
 		textureOverrides, textureOverrideSectionIds, *commandExecutionRuntimeSnapshot,
 		&preSkinTextureOverrides,
@@ -2464,7 +2467,14 @@ bool DX12ModRuntimeLoad(
 	gCommandExecutionRuntimeSnapshot.store(
 		commandExecutionRuntimeSnapshot,
 		std::memory_order_release);
-	gIndependentIndexedDrawRanges.store(commandExecutionRuntimeSnapshot->independentIndexedRanges, std::memory_order_release);
+	for (size_t i = 0; i < kIndependentIndexedDrawRangeWords; ++i) {
+		gIndependentIndexedDrawRanges[i].store(
+			commandExecutionRuntimeSnapshot->independentIndexedRanges[i],
+			std::memory_order_release);
+	}
+	gHasIndependentIndexedDrawRanges.store(
+		commandExecutionRuntimeSnapshot->hasIndependentIndexedRanges,
+		std::memory_order_release);
 	// Bump the publish generation AFTER the store. TLS readers either observe
 	// the old generation (and keep using their cached old snapshot, still
 	// alive through their owning reference) or the new one and reload.

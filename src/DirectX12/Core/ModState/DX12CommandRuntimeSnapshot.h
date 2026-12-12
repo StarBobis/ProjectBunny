@@ -118,7 +118,8 @@ public:
 	}
 	std::unordered_map<UINT64, IndexedOverridesByHash>
 		independentIndexedOverrides;
-	UINT64 independentIndexedRanges = 0;
+	std::array<UINT64, 32> independentIndexedRanges{};
+	bool hasIndependentIndexedRanges = false;
 	std::vector<DX12TriggeredTextureOverride>
 		textureOverridesWithoutDrawContext;
 	std::vector<DX12TriggeredTextureOverride>

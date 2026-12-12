@@ -7,6 +7,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "ModRuntime/DX12CustomCompute.h"
+#include "Core/DX12DirectDrawConfig.h"
 #include "Core/DX12RecordingVariants.h"
 #include <d3d12.h>
 #include <bit>
@@ -411,6 +412,24 @@ bool DX12CommandListRuntime::Unregister(ID3D12GraphicsCommandList *commandList)
 	return removed;
 }
 
+static void ClearComputeRootBindings(DX12SimulateContext *state)
+{
+	for (UINT64 m = state->computeRootTableValidMask; m; m &= m - 1)
+		state->computeRootTables[std::countr_zero(m)].valid = false;
+	for (UINT64 m = state->computeRootDescriptorValidMask; m; m &= m - 1)
+		state->computeRootDescriptors[std::countr_zero(m)].valid = false;
+	for (UINT64 m = state->computeRootConstantValidMask; m; m &= m - 1) {
+		auto &c = state->computeRootConstants[std::countr_zero(m)];
+		c.valid = false;
+		c.rootParameterIndex = 0;
+		c.maxSet = 0;
+	}
+	state->computeRootTableValidMask = 0;
+	state->computeRootDescriptorValidMask = 0;
+	state->computeRootConstantValidMask = 0;
+	state->computeRootTableValidCount = 0;
+}
+
 static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 {
 	if (!state)
@@ -439,12 +458,15 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->iaContentEpoch = 1;
 
 	state->cbvSrvUavHeap = nullptr;
+	state->cbvSrvUavHeapHasReservedSlots = false;
 	state->samplerHeap = nullptr;
 	state->cbvSrvUavHeapVersion = 0;
 	state->lastSetHeapsCount = 0xFFFFFFFF;
 	state->lastSetHeapsInput[0] = nullptr;
 	state->lastSetHeapsInput[1] = nullptr;
 	state->runtimeCbvSrvUavHeapResolved = false;
+	state->runtimeCbvSrvUavPowerOfTwo = false;
+	state->runtimeCbvSrvUavIncrementShift = 0;
 	state->runtimeCbvSrvUavHeap = DX12DescriptorHeapSummary();
 	state->runtimeSamplerHeapResolved = false;
 	state->runtimeSamplerHeap = DX12DescriptorHeapSummary();
@@ -470,7 +492,6 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->graphicsRootBindingRevisions = {};
 	state->computeRootBindingRevisions = {};
 	state->graphicsRootTableValidCount = 0;
-	state->computeRootTableValidCount = 0;
 	state->graphicsRootSignature = nullptr;
 	state->computeRootSignature = nullptr;
 	state->inlineLayoutGeneration = 0;
@@ -491,13 +512,7 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->graphicsRootTableValidMask = 0;
 	state->graphicsRootDescriptorValidMask = 0;
 	state->graphicsRootConstantValidMask = 0;
-	for (UINT root = 0; root < MaxRootParameters; ++root) {
-		state->computeRootTables[root].valid = false;
-		state->computeRootDescriptors[root].valid = false;
-		state->computeRootConstants[root].valid = false;
-		state->computeRootConstants[root].rootParameterIndex = 0;
-		state->computeRootConstants[root].maxSet = 0;
-	}
+	ClearComputeRootBindings(state);
 	state->boundReplacement.reset();
 	state->boundGamePipeline = nullptr;
 	state->boundExplicitStages = 0;
@@ -589,7 +604,8 @@ void DX12CommandListRuntime::ObserveComputeResourceBarriers(
 		const UINT64 resourceGeneration = (relevantBuffer || trackTextures) ?
 			DX12TrackedResourceGeneration(resource, dimension) : 0;
 		if (!relevantBuffer || !resourceGeneration || dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-			known.erase(resource);
+			if (!known.empty())
+				known.erase(resource);
 			if (trackTextures && resourceGeneration && dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
 				state->capturedTextureStates.Observe(resourceGeneration, transition, pending);
 			continue;
@@ -652,22 +668,22 @@ void DX12CommandListRuntime::Reset(
 	DX12CommandListRuntime::TlsInvalidateIfMatch(commandList);
 }
 
-DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
+static void BuildDispatchDecisionInPlace(
 	ID3D12PipelineState *pipelineState,
 	bool hasShaderOverrides,
-	bool needsPreSkinProbe)
+	bool needsPreSkinProbe,
+	DX12CompiledDispatchDecision &decision)
 {
-	DX12CompiledDispatchDecision decision;
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 	DX12PsoDecisionCacheUtils::ClearIfReloadChanged(reloadGeneration);
-	if (DX12PsoDecisionCacheUtils::TryLoadDispatch(
+	if (const auto *cached = DX12PsoDecisionCacheUtils::TryLoadDispatchPtr(
 			pipelineState,
 			reloadGeneration,
 			hasShaderOverrides,
-			needsPreSkinProbe,
-			&decision)) {
+			needsPreSkinProbe)) {
 		DX12_PROF_COUNT("Rm.DispatchDecisionPsoCacheHits");
-		return decision;
+		decision = *cached;
+		return;
 	}
 
 	DX12_PROF_COUNT("Rm.DispatchDecisionPsoCacheMisses");
@@ -683,7 +699,7 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 			hasShaderOverrides,
 			needsPreSkinProbe,
 			decision);
-		return decision;
+		return;
 	}
 
 	DX12PsoShaderInfo shaderInfo = {};
@@ -697,7 +713,7 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 			hasShaderOverrides,
 			needsPreSkinProbe,
 			decision);
-		return decision;
+		return;
 	}
 
 	const uint64_t csHash = shaderInfo.cs;
@@ -719,7 +735,7 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 			hasShaderOverrides,
 			needsPreSkinProbe,
 			decision);
-		return decision;
+		return;
 	}
 
 	if (shaderOverrideSkip || commands) {
@@ -734,7 +750,7 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 			hasShaderOverrides,
 			needsPreSkinProbe,
 			decision);
-		return decision;
+		return;
 	}
 
 	decision.SetNoPreSkinCandidate(
@@ -747,6 +763,15 @@ DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
 		hasShaderOverrides,
 		needsPreSkinProbe,
 		decision);
+}
+
+DX12CompiledDispatchDecision DX12CommandListRuntime::BuildDispatchDecision(
+	ID3D12PipelineState *pipelineState,
+	bool hasShaderOverrides,
+	bool needsPreSkinProbe)
+{
+	DX12CompiledDispatchDecision decision;
+	BuildDispatchDecisionInPlace(pipelineState, hasShaderOverrides, needsPreSkinProbe, decision);
 	return decision;
 }
 
@@ -769,13 +794,13 @@ static void BuildDrawDecisionInPlace(
 	DX12_PROF_STAGE_SCOPE(DrawDecisionBuild);
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 	DX12PsoDecisionCacheUtils::ClearIfReloadChanged(reloadGeneration);
-	if (DX12PsoDecisionCacheUtils::TryLoadDraw(
+	if (const auto *cached = DX12PsoDecisionCacheUtils::TryLoadDrawPtr(
 			pipelineState,
 			reloadGeneration,
 			hasShaderOverrides,
-			explicitStages,
-			&decision)) {
+			explicitStages)) {
 		DX12_PROF_COUNT("Rm.DrawDecisionPsoCacheHits");
+		decision = *cached;
 		return;
 	}
 
@@ -859,7 +884,7 @@ const DX12CompiledDispatchDecision *DX12CommandListRuntime::EnsureDispatchDecisi
 	}
 
 	DX12_PROF_COUNT("Rm.DispatchDecisionCacheMisses");
-	state->dispatchDecision = BuildDispatchDecision(pipeline, hasShaderOverrides, needsPreSkinProbe);
+	BuildDispatchDecisionInPlace(pipeline, hasShaderOverrides, needsPreSkinProbe, state->dispatchDecision);
 	state->cachedCsHash = state->dispatchDecision.computeShaderHash;
 	state->cachedCsHashValid = state->dispatchDecision.hasComputeShader;
 	return &state->dispatchDecision;
@@ -945,18 +970,12 @@ void DX12CommandListRuntime::RememberPipelineState(
 	state->cachedCsHash = 0;
 	state->pipelineState = pipelineState;
 	DX12CommandListRuntime::InvalidateResolvedDrawPlan(state);
-	if (!pipelineState) {
-		state->cachedCsHash = 0;
-		state->cachedCsHashValid = false;
-	}
 
 	// Resolve immutable PSO policy at the state transition, matching DX11's
 	// current-shader model. Draw/dispatch then consume command-list-local state.
 	const UINT64 flags = DX12HotPathState::HookWorkFlags;
 	const bool shaderOverrides =
 		(flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
-	const bool preSkinProbe =
-		(flags & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0;
 	// A build replaces the complete decision (cache assignment or a setter
 	// that calls Reset itself). Pre-clearing it doubled the plan-array clears
 	// on every PSO switch. Disabled consumers still need an explicit reset.
@@ -964,15 +983,11 @@ void DX12CommandListRuntime::RememberPipelineState(
 		DX12CommandListRuntime::CompileDrawDecision(state, true);
 	else
 		state->drawDecision.Reset();
-	if (state->drawDecision.indexedDrawCandidates)
+	if (state->drawDecision.indexedDrawCandidates && !state->drawDecision.indexedDrawCandidates->empty())
 		DX12CommandListRuntime::PrepareBoundIndexVerdict(state);
-	if (shaderOverrides || preSkinProbe) {
-		state->dispatchDecision = BuildDispatchDecision(pipelineState, shaderOverrides, preSkinProbe);
-		state->cachedCsHash = state->dispatchDecision.computeShaderHash;
-		state->cachedCsHashValid = state->dispatchDecision.hasComputeShader;
-	} else {
-		state->dispatchDecision.Reset();
-	}
+	// Defer dispatch decision lookup until Dispatch actually runs on this PSO:
+	// graphics PSOs (~80%+ of SetPipelineState calls) never execute Dispatch.
+	state->dispatchDecision.Reset();
 }
 
 void DX12CommandListRuntime::RememberPipelineState(
@@ -1412,7 +1427,8 @@ void DX12CommandListRuntime::PrepareBoundIndexVerdict(DX12SimulateContext *state
 {
 	const auto &decision = state->drawDecision;
 	auto &ia = state->ia;
-	if (!decision.indexedDrawCandidates || !ia.hasIndexBuffer || ia.indexBufferStaticReplaced ||
+	if (!decision.indexedDrawCandidates || decision.indexedDrawCandidates->empty() ||
+		!ia.hasIndexBuffer || ia.indexBufferStaticReplaced ||
 		state->staticTemplateIaApplied || decision.staticReplacementReady ||
 		decision.pipelineState != state->pipelineState ||
 		decision.reloadGeneration != DX12ModGetReloadGenerationFast())
@@ -1746,10 +1762,9 @@ static void DX12RuntimeClearRootTables(DX12SimulateContext *state)
 	for (UINT64 m = state->graphicsRootTableValidMask; m; m &= m - 1)
 		state->graphicsRootTables[std::countr_zero(m)].valid = false;
 	state->graphicsRootTableValidMask = 0;
-	if (state->computeRootTableValidCount) {
-		for (UINT root = 0; root < MaxRootParameters; ++root)
-			state->computeRootTables[root].valid = false;
-	}
+	for (UINT64 m = state->computeRootTableValidMask; m; m &= m - 1)
+		state->computeRootTables[std::countr_zero(m)].valid = false;
+	state->computeRootTableValidMask = 0;
 	state->graphicsRootTableValidCount = 0;
 	state->computeRootTableValidCount = 0;
 }
@@ -1778,20 +1793,23 @@ static bool DX12RuntimeResolveHeapSummary(
 		summary->increment != 0;
 }
 
-static void DX12RuntimeFillRootTableFromHeap(
+static bool DX12RuntimeFillRootTableFromHeap(
 	RootTableState *table,
-	const DX12DescriptorHeapSummary &heap)
+	const DX12DescriptorHeapSummary &heap,
+	bool powerOfTwoIncrement,
+	UINT incrementShift)
 {
 	if (!table || !table->valid ||
 			heap.increment == 0 || heap.gpuStart == 0 ||
 			table->baseDescriptor.ptr < heap.gpuStart) {
-		return;
+		return false;
 	}
 
-	const UINT64 tableBaseIndex =
-		(table->baseDescriptor.ptr - heap.gpuStart) / heap.increment;
+	const UINT64 byteOffset = table->baseDescriptor.ptr - heap.gpuStart;
+	const UINT64 tableBaseIndex = powerOfTwoIncrement ?
+		(byteOffset >> incrementShift) : (byteOffset / heap.increment);
 	if (tableBaseIndex >= heap.numDescriptors)
-		return;
+		return false;
 
 	table->runtimeHeapResolved = true;
 	table->runtimeHeap = heap.heap;
@@ -1806,6 +1824,7 @@ static void DX12RuntimeFillRootTableFromHeap(
 		heap.cpuStart + static_cast<SIZE_T>(tableBaseIndex) * heap.increment;
 	table->runtimeTableGpuStart =
 		heap.gpuStart + tableBaseIndex * heap.increment;
+	return true;
 }
 
 static void DX12RuntimeInvalidateRootTableResolution(
@@ -1832,13 +1851,14 @@ static void DX12RuntimeResolveRootTable(
 {
 	if (!state || !table || !table->valid)
 		return;
-	DX12RuntimeInvalidateRootTableResolution(table);
-
 	if (state->runtimeCbvSrvUavHeapResolved &&
 			state->runtimeCbvSrvUavHeap.heap == state->cbvSrvUavHeap &&
-			table->baseDescriptor.ptr >= state->runtimeCbvSrvUavHeap.gpuStart) {
-		DX12RuntimeFillRootTableFromHeap(table, state->runtimeCbvSrvUavHeap);
+			DX12RuntimeFillRootTableFromHeap(
+				table, state->runtimeCbvSrvUavHeap,
+				state->runtimeCbvSrvUavPowerOfTwo, state->runtimeCbvSrvUavIncrementShift)) {
+		return;
 	}
+	DX12RuntimeInvalidateRootTableResolution(table);
 }
 
 static void DX12RuntimeBumpBindingQuerySerial(DX12SimulateContext *state)
@@ -1942,6 +1962,8 @@ void DX12CommandListRuntime::SetDescriptorHeaps(
 		return;
 
 	state->cbvSrvUavHeap = cbvSrvUavHeap;
+	state->cbvSrvUavHeapHasReservedSlots = cbvSrvUavHeap &&
+		DX12DirectDraw::GetLogicalHeapCount(cbvSrvUavHeap) != 0;
 	state->samplerHeap = samplerHeap;
 	// Cache the heap content version at bind time so the draw hot path never
 	// takes the global descriptor lock (see cbvSrvUavHeapVersion comment).
@@ -1967,6 +1989,10 @@ void DX12CommandListRuntime::SetDescriptorHeaps(
 			cbvSrvUavHeap,
 			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 			&state->runtimeCbvSrvUavHeap);
+	state->runtimeCbvSrvUavPowerOfTwo = state->runtimeCbvSrvUavHeapResolved &&
+		std::has_single_bit(state->runtimeCbvSrvUavHeap.increment);
+	state->runtimeCbvSrvUavIncrementShift = state->runtimeCbvSrvUavPowerOfTwo ?
+		static_cast<UINT>(std::countr_zero(state->runtimeCbvSrvUavHeap.increment)) : 0u;
 	state->runtimeSamplerHeapResolved =
 		DX12RuntimeResolveHeapSummary(
 			samplerHeap,
@@ -2009,6 +2035,14 @@ void DX12CommandListRuntime::SetDescriptorHeaps(
 	ReleaseSRWLockExclusive(&shard.lock);
 }
 
+struct ComputeRootMaskEntry
+{
+	ID3D12RootSignature *signature = nullptr;
+	UINT64 epoch = 0;
+	UINT64 usedMask = 0;
+	bool valid = false;
+};
+
 bool DX12CommandListRuntime::RememberComputeRootSignature(
 	DX12SimulateContext *state,
 	ID3D12RootSignature *rootSignature)
@@ -2030,50 +2064,50 @@ bool DX12CommandListRuntime::RememberComputeRootSignature(
 	// parameters dirty (DXVK: bindingsDirty = all bits).
 	state->computeRootDirtyMask = ~0ull;
 	state->computeRootUsedMaskValid = false;
-	// Compute which root parameters this signature exposes to the shader so
-	// later churn on unrelated parameters does not invalidate the binding
-	// cache. Missing metadata keeps the mask invalid (conservative: any dirty
-	// bit then invalidates).
-	DX12RootSignatureSummary summary;
-	if (rootSignature && DX12GetRootSignatureSummary(rootSignature, &summary) &&
-		summary.parsed) {
-		UINT64 usedMask = 0;
-		for (const DX12RootParameterSummary &parameter : summary.parameters) {
-			if (parameter.rootParameterIndex >= MaxRootParameters)
-				continue;
-			// Match CollectPreSkinBindings' affectsPreSkinBindings test:
-			// descriptor tables with CBV/SRV/UAV ranges, root descriptors,
-			// and root constants are observed by the probe; sampler-only
-			// parameters are not, so churn on them must not invalidate.
-			bool affectsPreSkinBindings =
-				parameter.parameterType !=
-					D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-			for (const DX12RootDescriptorRangeSummary &range : parameter.ranges) {
-				if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ||
-					range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
-					range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
-					affectsPreSkinBindings = true;
-					break;
+	// Cache rootSignature -> computeRootUsedMask per thread guarded by
+	// gDX12RootSignatureEpoch so SetComputeRootSignature avoids taking
+	// gDescriptorLock and deep-copying DX12RootSignatureSummary vectors.
+	if (rootSignature) {
+		static constexpr size_t kComputeRootMaskSlots = 16;
+		static thread_local std::array<ComputeRootMaskEntry, kComputeRootMaskSlots> tlsMaskCache{};
+		const UINT64 epoch = gDX12RootSignatureEpoch.load(std::memory_order_acquire);
+		const uintptr_t addr = reinterpret_cast<uintptr_t>(rootSignature) >> 4;
+		ComputeRootMaskEntry &cached = tlsMaskCache[static_cast<size_t>(addr ^ (addr >> 6)) & (kComputeRootMaskSlots - 1)];
+		if (cached.signature == rootSignature && cached.epoch == epoch) {
+			state->computeRootUsedMask = cached.usedMask;
+			state->computeRootUsedMaskValid = cached.valid;
+		} else {
+			DX12RootSignatureSummary summary;
+			bool maskValid = false;
+			UINT64 usedMask = 0;
+			if (DX12GetRootSignatureSummary(rootSignature, &summary) && summary.parsed) {
+				for (const DX12RootParameterSummary &parameter : summary.parameters) {
+					if (parameter.rootParameterIndex >= MaxRootParameters)
+						continue;
+					bool affectsPreSkinBindings =
+						parameter.parameterType !=
+							D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+					for (const DX12RootDescriptorRangeSummary &range : parameter.ranges) {
+						if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ||
+							range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+							range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+							affectsPreSkinBindings = true;
+							break;
+						}
+					}
+					if (affectsPreSkinBindings)
+						usedMask |= 1ull << parameter.rootParameterIndex;
 				}
+				maskValid = true;
 			}
-			if (affectsPreSkinBindings)
-				usedMask |= 1ull << parameter.rootParameterIndex;
+			const UINT64 resolvedEpoch = gDX12RootSignatureEpoch.load(std::memory_order_acquire);
+			if (resolvedEpoch == epoch)
+				cached = {rootSignature, resolvedEpoch, usedMask, maskValid};
+			state->computeRootUsedMask = usedMask;
+			state->computeRootUsedMaskValid = maskValid;
 		}
-		state->computeRootUsedMask = usedMask;
-		state->computeRootUsedMaskValid = true;
 	}
-	for (UINT root = 0; root < MaxRootParameters; ++root) {
-		state->computeRootTables[root] = RootTableState();
-		state->computeRootDescriptors[root] = RootDescriptorState();
-		// Same marker-only clear as the command-list Reset below: the constant
-		// payload arrays (332B per root) are only read while valid==true, and
-		// re-zeroing them cost ~21KB on every root-signature change (measured
-		// 118 changes/frame).
-		state->computeRootConstants[root].valid = false;
-		state->computeRootConstants[root].rootParameterIndex = 0;
-		state->computeRootConstants[root].maxSet = 0;
-	}
-	state->computeRootTableValidCount = 0;
+	ClearComputeRootBindings(state);
 	DX12RuntimeBumpAllRootBindingRevisions(
 		&state->computeRootBindingRevisions);
 	DX12RuntimeBumpComputeBindingSerial(state);
@@ -2202,6 +2236,7 @@ bool DX12CommandListRuntime::RememberRootDescriptorTable(
 			state->graphicsRootTableValidMask |= UINT64{1} << rootParameterIndex;
 		} else {
 			++state->computeRootTableValidCount;
+			state->computeRootTableValidMask |= UINT64{1} << rootParameterIndex;
 		}
 	}
 	// No zero-fill of the whole RootTableState here: the three plain fields are
@@ -2376,6 +2411,11 @@ void DX12CommandListRuntime::RememberComputeRootDescriptor(
 	descriptor.rootParameterIndex = rootParameterIndex;
 	descriptor.type = type;
 	descriptor.address = address;
+	const UINT64 bit = UINT64{1} << rootParameterIndex;
+	if (newValid)
+		state->computeRootDescriptorValidMask |= bit;
+	else
+		state->computeRootDescriptorValidMask &= ~bit;
 	state->computeRootDirtyMask |= 1ull << rootParameterIndex;
 	DX12RuntimeBumpComputeBindingSerial(state);
 	if (DX12RuntimeComputeDescriptorQueryUsesRoot(
@@ -2502,6 +2542,8 @@ void DX12CommandListRuntime::RememberComputeRoot32BitConstants(
 		state->computeRootConstants[rootParameterIndex];
 	if (DX12BindingTracker::SetRootConstantsLocked(
 			&constants, rootParameterIndex, destOffset, count, values)) {
+		if (constants.valid)
+			state->computeRootConstantValidMask |= UINT64{1} << rootParameterIndex;
 		state->computeRootDirtyMask |= 1ull << rootParameterIndex;
 		DX12RuntimeBumpComputeBindingSerial(state);
 		DX12RuntimeBumpBindingQuerySerial(state);

@@ -204,7 +204,7 @@ UINT32 DX12ModGetHotPathFlags()
 		gHasTextureOverrides != 0 &&
 		gHasShaderTriggeredTextureOverrides != 0;
 	const bool hasIndependentIndexedDraws =
-		gIndependentIndexedDrawRanges.load(std::memory_order_relaxed) != 0;
+		gHasIndependentIndexedDrawRanges.load(std::memory_order_relaxed);
 	const bool hasDrawOverrideWork = Enabled(Gate::ModDrawMatch) &&
 		(hasShaderOverrides || hasTextureOverrides || hasIndependentIndexedDraws);
 	const bool present = gHasPresentRuntimeEffect != 0 && Enabled(Gate::ModPresent);

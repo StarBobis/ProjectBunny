@@ -941,7 +941,7 @@ inline DX12PreSkinReplacementShard &PreSkinReplacementShardFor(
 // count of entries across all shards (incremented on insert of a new key,
 // decremented on erase); readers only test zero / non-zero, so the count
 // keeps the exact old flag semantics while the table is sharded.
-inline volatile LONG gHasActivePreSkinReplacement = 0;
+// gHasActivePreSkinReplacement is shared with the binding flow in DX12HotPathState.h.
 
 class DX12RetiredPreSkinResource
 {
@@ -2087,8 +2087,10 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 					triggered.indexBuffer = true;
 					const auto range = snapshot->IndexedRangeKey(config.matchFirstIndex.value, config.matchIndexCount.value);
 					snapshot->independentIndexedOverrides[range][config.hash].push_back(triggered);
-					snapshot->independentIndexedRanges |= DX12IndependentIndexedDrawRangeBit(
+					const UINT rangeSlot = DX12IndependentIndexedDrawRangeSlot(
 						config.matchFirstIndex.value, config.matchIndexCount.value);
+					snapshot->independentIndexedRanges[rangeSlot >> 6] |= UINT64{1} << (rangeSlot & 63u);
+					snapshot->hasIndependentIndexedRanges = true;
 				}
 				continue;
 			}

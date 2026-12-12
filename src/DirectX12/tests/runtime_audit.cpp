@@ -748,6 +748,35 @@ public:
 	}
 };
 
+void TestComputeRootInvalidation()
+{
+	using Runtime = DX12CommandListRuntime;
+	auto state = std::make_unique<DX12SimulateContext>();
+	constexpr UINT last = MaxRootParameters - 1;
+	constexpr UINT value = 37;
+	const auto bind = [&] {
+		Runtime::RememberRootDescriptorTable(state.get(), false, 1, {64});
+		Runtime::RememberComputeRootDescriptor(state.get(), last, D3D12_ROOT_PARAMETER_TYPE_SRV, 256);
+		Runtime::RememberComputeRoot32BitConstants(state.get(), 3, 0, 1, &value);
+		Require(state->computeRootTables[1].valid && state->computeRootDescriptors[last].valid &&
+			state->computeRootConstants[3].valid, "record sparse compute roots");
+	};
+	const auto checkCleared = [&] {
+		Require(!state->computeRootDescriptors[last].valid && !state->computeRootTables[1].valid &&
+			!state->computeRootTableValidCount && !state->computeRootConstants[3].valid &&
+			!state->computeRootConstants[3].maxSet, "invalidate all previously bound compute roots");
+	};
+	bind();
+	Runtime::RememberComputeRootDescriptor(state.get(), last, D3D12_ROOT_PARAMETER_TYPE_SRV, 0);
+	Require(!state->computeRootDescriptors[last].valid, "explicitly unbind the last compute root");
+	bind();
+	Runtime::Reset(state.get(), nullptr);
+	checkCleared();
+	bind();
+	Runtime::Reset(state.get(), nullptr);
+	checkCleared();
+}
+
 void TestDispatchPhaseReload()
 {
 	using Vm = MigotoCommandVmUtils;
@@ -12114,6 +12143,13 @@ void TestNativePaletteViewCoverage(ID3D12Device *device)
 	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr));
 	ComPtr<ID3D12RootSignature> root;
 	Check(wrapped->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(), IID_PPV_ARGS(&root)));
+	{
+		auto state = std::make_unique<DX12SimulateContext>();
+		using Runtime = DX12CommandListRuntime;
+		Runtime::RememberComputeRootDescriptor(state.get(), 2, D3D12_ROOT_PARAMETER_TYPE_SRV, input->GetGPUVirtualAddress());
+		Runtime::RememberComputeRootSignature(state.get(), DX12WrapperRuntimeUtils::UnwrapRootSignature(root.Get()));
+		Require(!state->computeRootDescriptors[2].valid, "changing compute signature invalidates root descriptors");
+	}
 	List recording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	recording.list->SetComputeRootSignature(root.Get());
 	ID3D12DescriptorHeap *heaps[]{visible.Get()};
@@ -12938,6 +12974,7 @@ int main(int argc, char **argv)
 			TestEarlyConfig();
 			TestPoolIndexGetter();
 			TestPoolGetterGeneration();
+			TestComputeRootInvalidation();
 			TestDispatchPhaseReload();
 			return 0;
 		}

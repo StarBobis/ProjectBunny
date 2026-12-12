@@ -38,7 +38,7 @@ public:
 
 		const auto &ia = state->ia;
 		const auto &decision = state->drawDecision;
-		if (!decision.indexedDrawCandidates || decision.staticReplacementReady ||
+		if (!decision.indexedDrawCandidates || decision.indexedDrawCandidates->empty() || decision.staticReplacementReady ||
 			decision.pipelineState != state->pipelineState ||
 			decision.reloadGeneration != ia.indexCandidateReloadGeneration ||
 			decision.reloadGeneration != DX12ModGetReloadGenerationFast() ||
@@ -62,8 +62,7 @@ public:
 	// the entry tax (flag re-reads, telemetry counts, decision validation).
 	// Safe only when no per-draw bookkeeping can apply, hence the gates:
 	//   - hunt / frame analysis / shader dump need per-draw recording;
-	//   - shader descriptor tracking and draw-SRV slot replacement record
-	//     binding events before the interpreter's noop forward;
+	//   - shader descriptor tracking and live readback need binding events;
 	//   - redirected static IA / template IA bindings need the restore checks
 	//     the interpreter performs before forwarding;
 	//   - a pending present replacement must be recorded first;
@@ -74,7 +73,8 @@ public:
 	static bool TryForwardNoopDraw(
 		DX12SimulateContext *runtimeState,
 		UINT64 drawFlags,
-		Fn &&executeOriginal)
+		Fn &&executeOriginal,
+		bool indexed = true)
 	{
 		if (!runtimeState)
 			return false;
@@ -86,7 +86,7 @@ public:
 				DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE |
 				DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
 				DX12HotPathState::FLAG_SHADER_DESCRIPTOR_TRACK |
-				DX12HotPathState::FLAG_DRAW_SRV_SLOT_REPLACEMENT))
+				DX12HotPathState::FLAG_LIVE_READBACK))
 			return false;
 		if (DX12FrameAnalysisState::IsCaptureRequested())
 			return false;
@@ -100,8 +100,14 @@ public:
 			return false;
 		const DX12CompiledDrawDecision &decision = runtimeState->drawDecision;
 		if (!decision.resolved ||
-				decision.pipelineState != runtimeState->pipelineState ||
-				decision.kind != DX12CompiledDrawDecisionKind::NoopNeverMatches)
+				decision.pipelineState != runtimeState->pipelineState)
+			return false;
+		const bool noopForDraw =
+			decision.kind == DX12CompiledDrawDecisionKind::NoopNeverMatches ||
+			(decision.kind == DX12CompiledDrawDecisionKind::NeedsIaHash &&
+				decision.indexedDrawCandidates && !decision.staticReplacementReady &&
+				(!indexed || decision.indexedDrawCandidates->empty()));
+		if (!noopForDraw)
 			return false;
 		if (decision.reloadGeneration != DX12ModGetReloadGenerationFast())
 			return false;

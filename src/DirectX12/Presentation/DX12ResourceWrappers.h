@@ -281,6 +281,18 @@ namespace DX12WrapperDetail
 
 		ResourceRecord *GetResourceRecord() override { return &mRecord; }
 
+		static const void *InterfaceTable()
+		{
+			return interfaceTable.load(std::memory_order_acquire);
+		}
+
+		static ID3D12Resource *TryUnwrapWithTable(ID3D12Resource *resource, const void *table)
+		{
+			if (!resource || !table || GetInterfaceTable(resource) != table)
+				return nullptr;
+			return static_cast<ResourceWrapper *>(resource)->mResource;
+		}
+
 		static ID3D12Resource *TryUnwrap(ID3D12Resource *resource)
 		{
 			const void *table = interfaceTable.load(std::memory_order_acquire);
