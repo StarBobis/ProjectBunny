@@ -282,6 +282,63 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		Require(submit(game) == std::array<UINT,width>{0xff00ff00,0xff0000ff,0xff00ffff,0xff00ff00,0xff00ff00,0xff0000ff,
 			0xff00ff00,0xff00ffff,0xff00ff00}, "explicit topology, bundle invalidation, rebinding and native game restoration");
 	}
+	std::ofstream(dir / "outside-vs.hlsl") <<
+		"float4 main(uint i:SV_VertexID):SV_Position{return float4(i==1?3:-1,i==2?3:-1,-1,1);}";
+	const char *clipSettings[] = {"depth_clip_enable=OFF\n", "depth_clip_enable=$clip == 1\n", "",
+		"depth_clip_enable=invalid\ndepth_clip_enable=0\n", "depth_clip_enable=$clip == 0\n",
+		"depth_clip_enable=\ndepth_clip_enable=ON\ndepth_clip_enable=0\n", "depth_clip_enable=0\n"};
+	std::ostringstream clipConfig;
+	clipConfig << "global $x=0\nglobal $clip=1\n[ShaderOverrideDepthClip]\nhash=" << std::hex
+		<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength) << '\n';
+	for (size_t i = 0; i < std::size(clipSettings); ++i)
+		clipConfig << "post run=CustomShaderClip" << i << '\n';
+	for (size_t i = 0; i < std::size(clipSettings); ++i)
+		clipConfig << "[CustomShaderClip" << i << "]\nvs=outside-vs.hlsl\nps=pre.hlsl\ncull=none\n"
+			<< clipSettings[i] << "if $x == " << i << "\npost draw=3,0\nendif\n";
+	LoadPresentFixture(ini, clipConfig.str(), DX12ModLoadReason::UserReload);
+	Vm::SetGlobal(L"$clip", 0); // The PSO uses the value evaluated at load.
+	auto unclippedRaster = desc.RasterizerState;
+	unclippedRaster.DepthClipEnable = FALSE;
+	auto unclippedStream = stream;
+	dx12stream::Layout(&streamDesc).Write(unclippedStream, dx12stream::Raster, unclippedRaster);
+	const D3D12_PIPELINE_STATE_STREAM_DESC unclippedDesc{unclippedStream.size(), unclippedStream.data()};
+	ComPtr<ID3D12PipelineState> unclippedPipeline;
+	Check(device2->CreatePipelineState(&unclippedDesc, IID_PPV_ARGS(&unclippedPipeline)));
+	for (auto *source : {pipeline.Get(), unclippedPipeline.Get()}) {
+		List game(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = game.list.Get();
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		begin(list, source);
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		for (LONG x = 0; x < static_cast<LONG>(width); ++x) {
+			const D3D12_RECT rect{x,0,x+1,1};
+			const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
+			list->RSSetScissorRects(1, &rect);
+			list->RSSetViewports(1, &viewport);
+			const UINT arguments[]{x != 7, 1};
+			list->SetGraphicsRoot32BitConstants(0, 2, arguments, 0);
+			Vm::SetGlobal(L"$x", x);
+			(x == 7 ? native : list)->DrawInstanced(3, 1, 0, 0);
+		}
+		finish(game);
+		const UINT red = 0xff0000ff, inherited = source == pipeline.Get() ? 0 : red;
+		Require(submit(game) == std::array<UINT,width>{red,0,inherited,inherited,red,0,red,0xff00ff00,0},
+			"depth clipping honors aliases, load-time expressions, first nonempty values, inheritance and game PSO restoration");
+	}
+	std::ofstream(dir / "green.hlsl") << "float4 main():SV_Target{return float4(0,1,0,1);}";
+	const std::string presentClip = "[Present]\npost run=CustomShaderBackground\npost run=CustomShaderOutside\n"
+		"[CustomShaderBackground]\nvs=custom-vs.hlsl\nps=green.hlsl\ncull=none\ndraw=3,0\n"
+		"[CustomShaderOutside]\nvs=outside-vs.hlsl\nps=pre.hlsl\ncull=none\ndraw=3,0\n";
+	ComPtr<IDXGISwapChain3> clipChain;
+	Check(chain->QueryInterface(IID_PPV_ARGS(&clipChain)));
+	for (const auto &[setting, color] : std::array<std::pair<const char *, UINT>, 4>{{
+		{"depth_clip_enable=off\n", 0xff0000ff}, {"depth_clip_enable=on\n", 0xff00ff00},
+		{"depth_clip_enable=invalid\n", 0xff00ff00}, {"", 0xff00ff00}}}) {
+		LoadPresentFixture(ini, presentClip + setting, DX12ModLoadReason::UserReload);
+		Check(chain->Present(0, 0));
+		Require(ReadPresentPixels(device, queue, clipChain.Get()) == std::array<UINT,2>{color,color},
+			"standalone Present clips outside geometry by default and reloads the explicit depth clip setting");
+	}
 	// Zero source alpha leaves all four samples untouched only when alpha-to-coverage is enabled.
 	std::ofstream(dir / "coverage.hlsl") << constants << "float4 main():SV_Target{return float4(1,0,0,green);}";
 	std::ostringstream coverageConfig;
@@ -865,7 +922,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	std::filesystem::remove(dir / "auto-window-ps.hlsl");
 	LoadPresentFixture(ini, "");
 	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
-		L"strip.hlsl", L"coverage.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",
+		L"strip.hlsl", L"coverage.hlsl", L"outside-vs.hlsl", L"green.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",
 		L"pixel-colors.hlsl", L"vertex-colors.buf", L"optional-names.ini", L"optional-spaces.ini", L"empty-colors.buf", L"abort-blue.hlsl"})
 		std::filesystem::remove(dir / name);
 	std::filesystem::remove(dir);

@@ -83,16 +83,16 @@ bool InsertDxilDeclarations(std::string &listing, const std::vector<std::string>
 	}
 	// Aggregates must be sized before instructions like getelementptr use them.
 	// Function prototypes can stay at the end, visible there to subsequent regex groups.
-	std::string types, constants, functions;
+	std::string types, variables, functions;
 	for (std::string_view declaration : declarations) {
 		const auto line = NextDxilCodeLine(declaration);
 		if (present.insert(line).second) {
 			auto &block = Bunny::ShaderRegexEdits::IsDxilNamedType(line) ? types :
-				Bunny::ShaderRegexEdits::IsDxilLocalConstant(line) ? constants : functions;
+				Bunny::ShaderRegexEdits::IsDxilModuleVariable(line) ? variables : functions;
 			block.append(line).push_back('\n');
 		}
 	}
-	types.append(constants);
+	types.append(variables);
 	if (!types.empty())
 		listing.insert(typeInsertion, types);
 	if (!functions.empty())
@@ -170,14 +170,14 @@ std::string_view NextDxilCodeLine(std::string_view &text)
 bool DxilCodeChanged(std::string_view original, std::string_view edited, bool insertedModuleData)
 {
 	// DXC drops unreferenced types but still re-encodes the container. If the
-	// original code only gains unused types or local constants, keep the game PSO.
+	// original code only gains unused types or module variables, keep the game PSO.
 	auto before = NextDxilCodeLine(original);
 	while (!edited.empty()) {
 		const auto after = NextDxilCodeLine(edited);
 		if (after == before)
 			before = NextDxilCodeLine(original);
 		else if (!insertedModuleData || (!Bunny::ShaderRegexEdits::IsDxilNamedType(after) &&
-			!Bunny::ShaderRegexEdits::IsDxilLocalConstant(after)))
+			!Bunny::ShaderRegexEdits::IsDxilModuleVariable(after)))
 			return true;
 	}
 	return !before.empty();

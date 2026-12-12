@@ -2715,6 +2715,11 @@ if __name__ == "__main__":
         workload = work / ("analysis_options_workload.exe" if args.analysis_options_only else args.workload.name)
         shutil.copyfile(args.dll, work / "d3d12.dll")
         shutil.copyfile(args.workload, workload)
+        if args.analysis_options_only:
+            # The buffer-dump fixture compiles a cs_6_0 CustomShader in the proxy process.
+            dxc = Path(__file__).resolve().parents[1] / "third_party" / "dxc"
+            for dependency in ("dxcompiler.dll", "dxil.dll"):
+                shutil.copyfile(dxc / dependency, work / dependency)
         if args.debug_layer:
             (work / "debug-layer").touch()
         if args.regex_cache_only:

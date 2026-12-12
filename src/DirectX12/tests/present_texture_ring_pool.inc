@@ -119,6 +119,21 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 	Require(!DX12ModPresentReplacementPendingForCurrentPresent(), "pool expressions execute directly at Present");
 	present();
 	pixels(0, "the next pre phase observes the preceding post clear");
+	load("[PoolFixed]\npool_size=2\npool_index_type=static\nfilename=pool-default.dds\ncolor_space=linear\n"
+		"[KeyFixed]\nkey=XB2_A\ntype=hold\nrun=CommandListFixedKey\n"
+		"[CommandListFixedKey]\nPoolFixed[+1e0]=ref ResourcePaint\nPoolFixed[$paint]=null\n"
+		"post PoolFixed[3]=null\n[Present]\nResourceSelected=ref PoolFixed[-1.9]\n"
+		"ResourceSelected=ref PoolFixed[0+0]\npost run=CustomShaderShow\n", DX12ModLoadReason::UserReload);
+	present();
+	pixels(green, "standalone Present reads a static slot's file template");
+	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
+	present();
+	present();
+	pixels(blue, "the Key and Present programs share the fixed slot and reject expression indices");
+	port.state.Gamepad.wButtons = 0;
+	present();
+	present();
+	pixels(0, "the Key post phase clears the static slot drawn by Present");
 	Input::hardware = {};
 	for (const auto *name : {L"pool-vs.hlsl", L"pool-ps.hlsl", L"pool-source.dds", L"pool-default.dds", L"pool-phases.ini"})
 		std::filesystem::remove(dir / name);

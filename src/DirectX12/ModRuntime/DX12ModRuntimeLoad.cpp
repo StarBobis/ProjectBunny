@@ -1896,25 +1896,12 @@ bool DX12ModRuntimeLoad(
 	const auto configuredHunting = huntingKeys.configuredMode;
 	const bool hasIniErrors = !iniLoad.errors.empty();
 	auto presets = Bunny::BindPresetCommands(iniLoad.document, iniLoad.warnings);
-	Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides, &iniLoad.warnings);
-	const bool nativePaletteTracking = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
-		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
-			return (config.nativePaletteDrawCapture || !config.nativePreSkinCommandList.empty()) &&
-				IsComputePreSkinTextureOverride(config);
-		});
-	});
-	const bool gpuPaletteHistory = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
-		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
-			return config.nativePaletteGpuHistory && config.nativePaletteDrawCapture &&
-				config.nativePaletteRecording.empty() && config.nativePreviousPaletteRecording.empty() &&
-				IsComputePreSkinTextureOverride(config);
-		});
-	});
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
 	Bunny::NamedFrameLimits resourceLimits;
 	auto parseDeclaredSections = [&](Vm::GlobalVariables &declarations) {
 		resourceLimits = Bunny::MigotoResourceParser::ParseSections(iniLoad.document, resources, resourceColorSpace,
 			huntingMode, declarations, iniLoad.warnings, &texturePools);
+		Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides, &iniLoad.warnings);
 		keyBindings = Bunny::MigotoKeyBindingUtils::ReadIniParamOverrides(iniLoad.document, &iniLoad.warnings, huntingMode, &declarations);
 		Bunny::ReadPresetSettings(presets, iniLoad.document, iniLoad.warnings, huntingMode, declarations);
 		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings, &declarations);
@@ -1931,6 +1918,19 @@ bool DX12ModRuntimeLoad(
 		Vm::GlobalVariables empty;
 		parseDeclaredSections(empty);
 	}
+	const bool nativePaletteTracking = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
+		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
+			return (config.nativePaletteDrawCapture || !config.nativePreSkinCommandList.empty()) &&
+				IsComputePreSkinTextureOverride(config);
+		});
+	});
+	const bool gpuPaletteHistory = std::any_of(textureOverrides.begin(), textureOverrides.end(), [](const auto &bucket) {
+		return std::any_of(bucket.second.begin(), bucket.second.end(), [](const auto &config) {
+			return config.nativePaletteGpuHistory && config.nativePaletteDrawCapture &&
+				config.nativePaletteRecording.empty() && config.nativePreviousPaletteRecording.empty() &&
+				IsComputePreSkinTextureOverride(config);
+		});
+	});
 	if (settings.status != Vm::SettingsPublishStatus::Applied) {
 		if (statusMessage) {
 			if (settings.status == Vm::SettingsPublishStatus::WipeFailed)

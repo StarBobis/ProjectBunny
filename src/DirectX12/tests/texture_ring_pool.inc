@@ -11,6 +11,10 @@ void TestTextureRingPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 		ini << "[PoolPaint]\npool_size=2\npool_index_type=ring\npool_lazy_initialization=1\npool_keep_alive_frames=-1\n"
 			"pool_spatial_radius=4\npool_future_option=7\nmax_copies_per_frame=0\nfilename=" << firstFile.filename().string() << "\ncolor_space=linear\n"
 			"[PoolZero]\npool_size=0\n[PoolNegative]\npool_size=-2\n"
+			"[PoolFixed]\npool_index_type=StAtIc\npool_size=" << (templatePixel == green ? 2 : 3)
+			<< "\nfilename=" << firstFile.filename().string() << "\ncolor_space=linear\n"
+			"[PoolReadClaims]\npool_index_type=fifo\npool_size=2\npool_allocate_slot_on_missing=1\n"
+			"filename=" << firstFile.filename().string() << "\ncolor_space=linear\n"
 			"[PoolUnknownMode]\npool_index_type=typo\nfilename=" << firstFile.filename().string() << "\ncolor_space=linear\n"
 			"[ResourceRed]\nfilename=" << redFile.filename().string() << "\ncolor_space=linear\n"
 			"[ResourceSelected]\n[ResourcePaintSource]\n[ResourcePoolOutput]\ntype=RWBuffer\nformat=R32_UINT\narray=1\n"
@@ -23,13 +27,23 @@ void TestTextureRingPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 			"[CommandListAbsent]\nResourceSelected=ref ResourceRed\nResourceSelected=ref PoolZero[0]\nResourceSelected=ref PoolNegative[0]\n"
 			"[CommandListNonfinite]\nResourceSelected=ref ResourceRed\nResourceSelected=ref PoolPaint[inf]\n"
 			"[CommandListDefault]\nResourceSelected=ref PoolUnknownMode[3]\n"
+			"[CommandListFixedPaint]\nPoolFixed[+1e0]=ref ResourceRed\n"
+			"[CommandListFixedLast]\nResourceSelected=ref PoolFixed[-1.9]\n"
+			"[CommandListFixedOther]\nResourceSelected=ref PoolFixed[2]\n"
+			"[CommandListFixedClear]\nPoolFixed[3]=null\n"
+			"[CommandListFixedInvalid]\nlocal $i=0\nResourceSelected=ref ResourceRed\n"
+			"ResourceSelected=ref PoolFixed[$i]\nResourceSelected=ref PoolFixed[1+1]\n"
+			"ResourceSelected=ref PoolFixed[nan]\nResourceSelected=ref PoolFixed[1e999]\n"
+			"[CommandListFixedSideEffect]\nPoolReadClaims[10]=ref ResourceRed\nPoolReadClaims[11]=null\n"
+			"PoolFixed[0+0]=ref PoolReadClaims[20]\nResourceSelected=ref PoolReadClaims[10]\n"
 			"[CustomShaderSamplePaint]\ncs=" << shader.filename().string()
 			<< "\ncs-t1=ResourceSelected\ncs-u0=ResourcePoolOutput\ndispatch=1,1,1\n";
 		ini.close();
 		Require(DX12ModRuntimeLoad(path.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load texture ring pool");
 		DX12ModRefreshRuntimeStateAfterReload();
 	};
-	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 10 * sizeof(UINT));
+	std::array<UINT, 17> pixels{};
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(pixels));
 	const auto run = [&](List &list, const wchar_t *name) {
 		DX12ModIaReplacement result;
 		std::vector<DX12PendingResourceViewRequest> pending;
@@ -58,6 +72,9 @@ void TestTextureRingPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 	run(old, L"CommandListPaint");
 	sample(old, L"CommandListOdd", 0);
 	sample(old, L"CommandListEven", 1);
+	run(old, L"CommandListFixedPaint");
+	sample(old, L"CommandListFixedLast", 10);
+	sample(old, L"CommandListFixedOther", 11);
 	Check(old.list->Close());
 	setup(later);
 	sample(later, L"CommandListOdd", 2);
@@ -68,10 +85,17 @@ void TestTextureRingPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 	sample(later, L"CommandListAbsent", 7);
 	sample(later, L"CommandListNonfinite", 8);
 	sample(later, L"CommandListDefault", 9);
+	sample(later, L"CommandListFixedLast", 12);
+	run(later, L"CommandListFixedClear");
+	sample(later, L"CommandListFixedLast", 13);
+	sample(later, L"CommandListFixedInvalid", 14);
+	sample(later, L"CommandListFixedSideEffect", 15);
 	Check(later.list->Close());
 	load(blue);
 	setup(fresh);
 	sample(fresh, L"CommandListOdd", 5);
+	run(fresh, L"CommandListFixedPaint");
+	sample(fresh, L"CommandListFixedLast", 16);
 	Check(fresh.list->Close());
 	std::filesystem::remove(firstFile);
 	std::filesystem::remove(redFile);
@@ -86,15 +110,15 @@ void TestTextureRingPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 	later.Submit(queue.Get());
 	fresh.Submit(queue.Get());
 	Drain(device, queue.Get());
-	std::array<UINT, 10> pixels{};
 	void *mapped = nullptr;
 	const D3D12_RANGE range{0, sizeof(pixels)}, noWrite{};
 	Check(readback->Map(0, &range, &mapped));
 	memcpy(pixels.data(), mapped, sizeof(pixels));
 	readback->Unmap(0, &noWrite);
-	const std::array<UINT, 10> expected{red, green, red, 0, green, blue, red, red, 0, green};
+	const std::array<UINT, 17> expected{red, green, red, 0, green, blue, red, red, 0, green,
+		red, green, red, 0, red, red, blue};
 	if (pixels != expected)
 		for (UINT pixel : pixels)
 			fprintf(stderr, "pool pixel %08x\n", pixel);
-	Require(pixels == expected, "ring expression bounds, stable texture refs, explicit null, cross-recording state and F10");
+	Require(pixels == expected, "ring expressions and static literals, rejected indices without FIFO allocation, cross-recording state and F10");
 }

@@ -212,6 +212,23 @@ post run = CustomShaderShow
 
 `CustomShaderShow` 的像素着色器可通过 `ps-t3 = ResourceSelected` 读取选中的纹理。后续阶段重新绑定或清空池槽时，已经保存到 `ResourceSelected` 的视图仍然有效。
 
+### 使用固定索引的 Static 池
+
+`pool_index_type = static` 在加载 INI 时确定每次引用的槽位，适合命令始终使用同一槽的文件纹理。方括号内填写有限浮点数字面量。下例中的 `-1.9` 向零截断为 `-1`，在两个槽中循环到槽 1，所以读回的是刚写入的红色纹理。
+
+```ini
+[PoolFixed]
+pool_index_type = static
+pool_size = 2
+filename = default.dds
+
+[CommandListFixed]
+PoolFixed[1] = ref ResourceRed
+ResourceSelected = ref PoolFixed[-1.9]
+```
+
+变量、算术表达式、NaN 和无穷值会使整条 Static 引用命令失效。若目标索引无效，该命令也会跳过源池的读取。F10 会按新声明的池大小重新确定槽位。
+
 ### 按 UID 轮换的 FIFO 池
 
 `pool_index_type = fifo` 适合按对象标识保存最近分配的纹理。写入新 UID 时依次占用下一槽。池满时淘汰最早获得槽的 UID。再次读取或更新已有 UID 都会沿用它的槽。UID 取索引表达式的 32 位浮点位型，因此 `0` 与 `-0` 各占一个键，`inf` 和 NaN 位型也可用作键。

@@ -205,6 +205,8 @@ public:
 		}
 		if (spec.hasFrontDirection)
 			desc.RasterizerState.FrontCounterClockwise = !spec.frontClockwise;
+		if (spec.depthClipEnable.has_value())
+			desc.RasterizerState.DepthClipEnable = *spec.depthClipEnable;
 		if (spec.alphaToCoverage.has_value())
 			desc.BlendState.AlphaToCoverageEnable = *spec.alphaToCoverage;
 		if (spec.sampleMask)
@@ -247,18 +249,16 @@ public:
 					return false;
 				desc.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(
 					D3D12_COMPARISON_FUNC_NEVER + (found - std::begin(comparisons)));
-			} else if (key == L"depth_enable" || key == L"stencil_enable" || key == L"depth_clip_enable") {
+			} else if (key == L"depth_enable" || key == L"stencil_enable") {
 				if (value != L"true" && value != L"false" && value != L"0" && value != L"1")
 					return false;
 				const BOOL enabled = value == L"true" || value == L"1";
 				if (key == L"depth_enable")
 					desc.DepthStencilState.DepthEnable = enabled;
-				else if (key == L"stencil_enable")
-					desc.DepthStencilState.StencilEnable = enabled;
 				else
-					desc.RasterizerState.DepthClipEnable = enabled;
+					desc.DepthStencilState.StencilEnable = enabled;
 			} else if (key != L"scope" && key != L"fill" && key != L"cull" && key != L"front" &&
-				key != L"blend" && key != L"alpha" && key != L"alpha_to_coverage" && key != L"sample_mask" &&
+				key != L"blend" && key != L"alpha" && key != L"alpha_to_coverage" && key != L"sample_mask" && key != L"depth_clip_enable" &&
 				!key.starts_with(L"blend_factor[")) {
 				return false;
 			}
@@ -317,7 +317,7 @@ public:
 		rasterizer->DepthBias = 0;
 		rasterizer->DepthBiasClamp = 0.0f;
 		rasterizer->SlopeScaledDepthBias = 0.0f;
-		rasterizer->DepthClipEnable = TRUE;
+		rasterizer->DepthClipEnable = spec.depthClipEnable.value_or(true);
 		rasterizer->MultisampleEnable = FALSE;
 		rasterizer->AntialiasedLineEnable = FALSE;
 		rasterizer->ForcedSampleCount = 0;

@@ -38,12 +38,15 @@ draw = 3, 0
 | `alpha_to_coverage` | 多重采样目标使用像素着色器输出的 alpha 生成采样覆盖掩码。支持 `on`、`off` 及加载时求值的布尔表达式 |
 | `sample_mask` | 用十六进制掩码指定可写的采样，`0x` 前缀可省略。例如在 4× MSAA 下，`A` 开放采样 1 和 3，`12` 只开放采样 1 |
 | `cull` | none/front/back |
+| `depth_clip_enable` | 是否按近、远裁剪平面裁剪几何体。支持 `on`、`off`、`true`、`false` 和加载时求值的布尔表达式 |
 | `topology` | point_list、line_list/strip、triangle_list/strip 及支持的邻接/patch 形式 |
 | `o0`–`o7` | 自定义元素识别的渲染目标槽。值含 `bb` 时使用后备缓冲 |
 
 混合操作支持 add、subtract、rev_subtract、min、max；常用因子为 zero、one、src_alpha、inv_src_alpha、src_color、dest_color 及对应逆值。
 
 独立 Present 绘制使用单采样后备缓冲，只有 `sample_mask` 的最低一位决定该采样是否可写。光栅化默认使用实心填充，正面按顺时针判断。
+
+`depth_clip_enable` 取节内第一条非空设置。省略或值无效时，游戏绘制沿用调用者的深度裁剪设置，独立 Present 绘制默认开启深度裁剪。
 
 深度、模板、采样器和逐目标混合的完整 DX11 状态集合不视为兼容。需要这些状态时，先核对当前执行路径，避免得到默认状态却误以为配置生效。
 

@@ -1798,7 +1798,7 @@ static std::optional<std::wstring> ResolveTexturePoolOperand(const Bunny::Textur
 	const std::wstring &iniNamespace, MigotoCommandVmUtils::State &vm, UINT64 generation, bool write,
 	std::shared_ptr<const DX12TextureView> &view)
 {
-	if (operand.index.empty())
+	if (operand.scopedPool.empty())
 		return operand.name;
 	AcquireSRWLockShared(&gModLock);
 	auto found = gFileTexturePools.find(operand.scopedPool);
@@ -1810,18 +1810,21 @@ static std::optional<std::wstring> ResolveTexturePoolOperand(const Bunny::Textur
 	ReleaseSRWLockShared(&gModLock);
 	if (!size)
 		return {};
-	auto context = vm.Context(iniNamespace);
-	context.requireDeclaredVariables = true;
-	using Parser = MigotoCommandVmUtils::ExpressionParser;
-	Parser parser(operand.index, context, Parser::Mode::Validated);
-	const float id = parser.Parse();
-	if (!parser.ok)
-		return {};
-	if (fifo)
-		return AccessFifoTexture(poolName, id, write, view, generation);
-	const auto slot = migoto::RingPoolSlot(id, size);
-	if (!slot)
-		return std::wstring{};
+	auto slot = operand.staticSlot;
+	if (!slot) {
+		auto context = vm.Context(iniNamespace);
+		context.requireDeclaredVariables = true;
+		using Parser = MigotoCommandVmUtils::ExpressionParser;
+		Parser parser(operand.index, context, Parser::Mode::Validated);
+		const float id = parser.Parse();
+		if (!parser.ok)
+			return {};
+		if (fifo)
+			return AccessFifoTexture(poolName, id, write, view, generation);
+		slot = migoto::RingPoolSlot(id, size);
+		if (!slot)
+			return std::wstring{};
+	}
 	// An INI resource name cannot start with this separator. Each slot gets its
 	// own file allocation on first access and follows normal generation retirement.
 	auto name = L"\x1f" + poolName + L"[" + std::to_wstring(*slot) + L"]";

@@ -233,6 +233,19 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	dispatch(store, readConstant, 17, false, sameGroup + "@modAnswer = private constant i32 71\n");
 	dispatch(store, readConstant, 71, true, sameGroup + "@modAnswer = internal constant i32 71, align 4\n");
 	dispatch(store, readConstant, 17, false, sameGroup + constantDecl + "@main = internal constant i32 7\n");
+	const std::string sharedDecl = "@modScratch = external addrspace(3) global i32, align 4\n";
+	constexpr auto useShared =
+		R"(store i32 53, i32 addrspace(3)* @modScratch, align 4\n)"
+		R"(%modValue = load i32, i32 addrspace(3)* @modScratch, align 4\n${1}%modValue${2})";
+	dispatch(store, useShared, 53, true, sameGroup + sharedDecl + sharedDecl);
+	dispatch("^define void @main", nullptr, 17, false, sameGroup + sharedDecl);
+	Require(!dispatch(store, useShared, 17, false, firstGroup + sharedDecl + sameGroup +
+		"@modScratch = external addrspace(3) global [2 x i32], align 4\n"),
+		"conflicting groupshared declarations restore the game shader and commands");
+	dispatch(store, useShared, 17, false, sameGroup + "@modScratch = external addrspace(3) global i32 7\n");
+	dispatch(store, useShared, 17, false, sameGroup + "@modScratch = external addrspace(1) global i32\n");
+	Require(dispatch(store, useShared, 53, true, firstGroup + sharedDecl),
+		"a later edit can use groupshared memory from a preceding group after reload");
 	dispatch(store, useMaximum, 17, false); // unresolved reference
 	dispatch(store, useMaximum, 53, true, sameGroup + maximum + maximum);
 	dispatch(store, typedMaximum, 17, false, sameGroup + maximum + inner); // missing outer definition

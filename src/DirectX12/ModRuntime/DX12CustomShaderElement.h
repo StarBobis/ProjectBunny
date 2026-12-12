@@ -134,6 +134,7 @@ public:
 	DX12CustomShaderCull cull = DX12CustomShaderCull::Back;
 	bool hasFrontDirection = false;
 	bool frontClockwise = false; // DX11 "front = Clockwise" default
+	std::optional<bool> depthClipEnable;
 	bool hasTopology = false;
 	DX12CustomShaderTopology topology = DX12CustomShaderTopology::TriangleList;
 	unsigned patchControlPoints = 0;
@@ -231,10 +232,17 @@ public:
 		}
 		// Like the DX11 CustomShader section lookup, the first nonempty declaration wins,
 		// even when its contents are invalid.
-		const auto mask = std::find_if(out->stateLines.begin(), out->stateLines.end(),
-			[](const auto &line) { return line.first == L"sample_mask" && !line.second.empty(); });
+		const auto firstSetting = [&](std::wstring_view key) {
+			return std::find_if(out->stateLines.begin(), out->stateLines.end(),
+				[key](const auto &line) { return line.first == key && !line.second.empty(); });
+		};
+		const auto mask = firstSetting(L"sample_mask");
 		if (mask != out->stateLines.end())
 			out->sampleMask = migoto::ReadIniHexMask(mask->second);
+		const auto clip = firstSetting(L"depth_clip_enable");
+		if (clip != out->stateLines.end())
+			out->depthClipEnable = MigotoCommandVmUtils::ReadStaticIniBoolean(
+				MigotoIniCommandListUtils::ToLower(clip->second), out->iniNamespace);
 		return anyState;
 	}
 
