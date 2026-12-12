@@ -575,10 +575,20 @@ void TestSparseDrawScene(ID3D12Device *device)
 	{
 		// Keep expression reads outside the timing samples. Only the replacement
 		// DDS has one row, so the native atlas can never satisfy this rule.
-		auto shared = parameter;
-		shared.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		// The game can change t1 independently of t0. The unused t2 table is
+		// never bound and must not block a draw or require a dummy descriptor.
+		const D3D12_DESCRIPTOR_RANGE ranges[]{
+			{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+			{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0},
+			{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, 0}};
+		D3D12_ROOT_PARAMETER shared[]{parameter, parameter, parameter};
+		for (UINT i = 0; i < ARRAYSIZE(shared); ++i) {
+			shared[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+			shared[i].DescriptorTable = {1, &ranges[i]};
+		}
 		auto deniedDesc = rootDesc;
-		deniedDesc.pParameters = &shared;
+		deniedDesc.NumParameters = ARRAYSIZE(shared);
+		deniedDesc.pParameters = shared;
 		deniedDesc.Flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS;
 		ComPtr<ID3DBlob> encoded;
 		ComPtr<ID3D12RootSignature> deniedRoot;
@@ -600,12 +610,29 @@ void TestSparseDrawScene(ID3D12Device *device)
 		list->SetGraphicsRootSignature(deniedRoot.Get());
 		list->SetDescriptorHeaps(1, visible.GetAddressOf());
 		list->SetGraphicsRootDescriptorTable(0, srvGpu);
+		wrapped->CreateShaderResourceView(nullptr, &srv, {srvCpu.ptr + 2 * SIZE_T(srvStride)});
+		const D3D12_GPU_DESCRIPTOR_HANDLE nullKeep{srvGpu.ptr + 2 * UINT64(srvStride)};
+		list->SetGraphicsRootDescriptorTable(1, nullKeep);
 		Require(canQueue(), "the direct-only game table is initially observed");
+		ComPtr<ID3D12DescriptorHeap> alternate;
+		const D3D12_DESCRIPTOR_HEAP_DESC other{heapType, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+		Check(wrapped->CreateDescriptorHeap(&other, IID_PPV_ARGS(&alternate)));
+		list->SetDescriptorHeaps(1, alternate.GetAddressOf());
+		list->SetDescriptorHeaps(1, visible.GetAddressOf());
+		Require(!canQueue(), "returning to the original heap does not resurrect direct t0");
+		list->SetGraphicsRootDescriptorTable(1, nullKeep);
+		Require(!canQueue(), "rebinding t1 cannot revive t0 on the original heap");
+		list->SetGraphicsRootDescriptorTable(0, srvGpu);
+		Require(canQueue(), "direct t0 resumes after its own rebind");
 		std::ofstream(iniPath) << "[Constants]\nglobal $idle=1\n";
 		Require(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "pause direct tracking");
 		DX12ModRefreshRuntimeStateAfterReload();
 		list->SetGraphicsRootSignature(root.Get());
 		list->SetGraphicsRootDescriptorTable(0, srvGpu);
+		// The blue channel needs both the replacement t0 and the live t1.
+		// Replaying the pre-F10 null t1 would erase it.
+		list->SetGraphicsRootSignature(deniedRoot.Get());
+		list->SetGraphicsRootDescriptorTable(1, {srvGpu.ptr + srvStride});
 		std::ofstream(iniPath) << "[Constants]\nglobal $direct_hit=0\nglobal $direct_null=0\nglobal $direct_miss=0\nglobal $direct_denied=0\n"
 			"[ShaderOverrideScene]\nhash=" << std::hex << shaders.ps << "\nchecktextureoverride=ib\n"
 			"[TextureOverrideObject]\nhash=" << indexHashes.front() << "\nmatch_index_count=3\n"
@@ -633,18 +660,44 @@ void TestSparseDrawScene(ID3D12Device *device)
 		list->IASetIndexBuffer(&indexViews.front());
 		const D3D12_VERTEX_BUFFER_VIEW markerView{originalMarkers->GetGPUVirtualAddress(), markerBytes, sizeof(float)};
 		list->IASetVertexBuffers(0, 1, &markerView);
-		const D3D12_VIEWPORT viewport{0, 0, 1, 1, 0, 1};
-		const D3D12_RECT scissor{0, 0, 1, 1};
-		list->RSSetViewports(1, &viewport);
+		const float clear[4]{};
+		native->ClearRenderTargetView(rtv, clear, 0, nullptr);
+		const D3D12_RECT scissor{0, 0, 3, 1};
 		list->RSSetScissorRects(1, &scissor);
+		const auto pixelAt = [&](float x) {
+			const D3D12_VIEWPORT viewport{x, 0, 1, 1, 0, 1};
+			list->RSSetViewports(1, &viewport);
+			list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		};
 		const UINT before = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed);
-		list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		pixelAt(0);
+		Require(DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed) == before + 1,
+			"filter reads preserve the direct batch with descriptor ledgers disabled");
+		pixelAt(1);
+		list->SetGraphicsRootDescriptorTable(1, nullKeep);
+		pixelAt(2);
+		D3D12_RESOURCE_BARRIER copy{};
+		copy.Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		native->ResourceBarrier(1, &copy);
+		D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+		dst.PlacedFootprint.Footprint = {texture.Format, columns, rows, 1, pitch};
+		const D3D12_TEXTURE_COPY_LOCATION src{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+		native->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
 		Check(list->Close());
 		ID3D12CommandList *submitted[]{DX12WrapperRuntimeUtils::UnwrapCommandList(list)};
 		queue->ExecuteCommandLists(1, submitted);
 		Drain(device, queue.Get());
-		Require(DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed) == before + 1,
-			"filter reads preserve the direct batch with descriptor ledgers disabled");
+		Require(DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed) == before + 3,
+			"a repeated draw and the fully rebound draw both retain the direct path");
+		const D3D12_RANGE pixels{0, 3 * sizeof(UINT)}, noWrites{};
+		void *mapped = nullptr;
+		Check(readback->Map(0, &pixels, &mapped));
+		const auto *rgba = static_cast<const UINT *>(mapped);
+		const auto blue = [](UINT pixel) { return pixel == 0xff8000ffu || pixel == 0xff7f00ffu; };
+		const bool preserved = blue(rgba[0]) && blue(rgba[1]);
+		const bool rebound = rgba[2] == 0xff0000ffu;
+		readback->Unmap(0, &noWrites);
+		Require(preserved && rebound, "direct t0 writes preserve the live t1 through F10 until the game explicitly rebinds it");
 		Require(MigotoCommandVmUtils::LookupVariable({}, L"$direct_hit") == 1,
 			"filter and candidate read the queued direct texture before drawing");
 		Require(MigotoCommandVmUtils::LookupVariable({}, L"$direct_null") == 1,

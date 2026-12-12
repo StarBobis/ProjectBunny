@@ -1062,7 +1062,7 @@ public:
 				const auto *decision = DX12CommandListRuntime::EnsureDrawDecision(&state, true);
 				if (decision && decision->indirectDraw && !decision->hasShaderOverrideSkip) {
 					const auto plan = decision->indirectDraw;
-					DX12RunIndirectDrawCommands(*plan, state, type, argumentBufferOffset, std::cref(issueGame));
+					DX12RunIndirectDrawCommands(*plan, commandList, state, type, argumentBufferOffset, std::cref(issueGame));
 					return;
 				}
 			}

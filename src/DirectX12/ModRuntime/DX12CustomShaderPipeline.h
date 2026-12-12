@@ -309,7 +309,7 @@ public:
 			} else if (key != L"scope" && key != L"fill" && key != L"cull" && key != L"front" &&
 				key != L"depth_enable" && key != L"stencil_enable" && key != L"depth_write_mask" && key != L"depth_func" &&
 				key != L"stencil_read_mask" && key != L"stencil_write_mask" &&
-				key != L"stencil_front" && key != L"stencil_back" &&
+				key != L"stencil_front" && key != L"stencil_back" && key != L"stencil_ref" &&
 				key != L"blend" && key != L"alpha" && key != L"alpha_to_coverage" && key != L"sample_mask" && key != L"depth_clip_enable" &&
 				key != L"depth_bias" && key != L"depth_bias_clamp" && key != L"slope_scaled_depth_bias" &&
 				key != L"multisample_enable" && key != L"antialiased_line_enable" &&

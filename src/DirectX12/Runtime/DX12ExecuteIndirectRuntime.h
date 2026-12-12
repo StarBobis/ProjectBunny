@@ -119,6 +119,7 @@ public:
 				break;
 			case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
 				DX12CommandListRuntime::RememberComputeRootDescriptor(&state, arg.UnorderedAccessView.RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_UAV, 0);
+				state.srvObservations[1].roots &= ~(UINT64{1} << arg.UnorderedAccessView.RootParameterIndex);
 				break;
 			case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
 				DX12CommandListRuntime::RememberComputeRoot32BitConstants(&state, arg.Constant.RootParameterIndex,

@@ -342,6 +342,9 @@ public:
 
 	ID3D12PipelineState *pipelineState = nullptr;
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
+	// A direct wrapper starts at zero. A bundle inherits its parent's value
+	// at execution, so it can only supply a known value after an explicit set.
+	std::optional<std::array<UINT, 2>> stencilRefs;
 	// Owned by a wrapped command-list object, across recordings and config reloads.
 	std::optional<DrawDispatchNumbers> callNumbers;
 	// Shadow the last valid RSSetScissorRects on the current recording.
@@ -436,9 +439,14 @@ public:
 	ID3D12CommandAllocator *recordingAllocator = nullptr;
 	DX12RecordedPipelines *recordingPipelines = nullptr; // Owned by recordingAllocator until its next Reset.
 
+	ID3D12PipelineState *GamePipeline() const
+	{
+		return boundGamePipeline ? boundGamePipeline : pipelineState;
+	}
+
 	ID3D12PipelineState *BoundPipeline() const
 	{
-		return boundReplacement ? boundReplacement->pipeline.Get() : pipelineState;
+		return boundReplacement ? boundReplacement->pipeline.Get() : GamePipeline();
 	}
 
 	// Compute shader hash cache, equivalent to DX11 current compute shader state.

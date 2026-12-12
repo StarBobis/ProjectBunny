@@ -25,5 +25,6 @@ namespace ResourcePropertyResult {
 }
 
 namespace migoto {
+enum class BoundView { Srv, Cbv, Uav };
 enum class ResourceProperty { Width, Height, ArraySize, MipLevels, Format, ByteSize, Stride, Offset, MatchFormat };
 }

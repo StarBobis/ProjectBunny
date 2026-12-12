@@ -1,31 +1,37 @@
 enum class DxilCachePass { None, Write, Read };
 
 void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &ini,
-	DxilCachePass cachePass = DxilCachePass::None)
+	DxilCachePass cachePass = DxilCachePass::None, bool structured = false)
 {
-	const auto cacheDirectory = ini.parent_path() / L"cache";
+	const auto cacheDirectory = ini.parent_path() / (structured ? L"structured-cache" : L"cache");
 	std::string diagnostics;
-	const auto code = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+	const auto code = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(structured ?
+		"RWStructuredBuffer<uint> output : register(u0); [RootSignature(\"UAV(u0)\")] "
+		"[numthreads(1,1,1)] void main(){output[1]=17;}" :
 		"RWByteAddressBuffer output : register(u0); [RootSignature(\"UAV(u0)\")] "
 		"[numthreads(1,1,1)] void main(){output.Store(0,17);}", (ini.parent_path() / L"write.hlsl").wstring(),
 		"cs_6_0", diagnostics);
 	Require(bool(code), diagnostics.c_str());
 	constexpr std::string_view privateData = "game metadata";
-	ComPtr<ID3DBlob> tagged;
-	Check(D3DSetBlobPart(code.data, code.size, D3D_BLOB_PRIVATE_DATA, 0, privateData.data(), privateData.size(), &tagged));
 	ComPtr<IDxcUtils> utils;
 	Check(DX12DxilToolFactory()(CLSID_DxcUtils, IID_PPV_ARGS(&utils)));
-	ComPtr<IDxcBlobEncoding> gameBlob;
-	Check(utils->CreateBlobFromPinned(tagged->GetBufferPointer(), static_cast<UINT32>(tagged->GetBufferSize()), DXC_CP_ACP, &gameBlob));
 	ComPtr<IDxcValidator> validator;
 	Check(DX12DxilToolFactory(true)(CLSID_DxcValidator, IID_PPV_ARGS(&validator)));
-	ComPtr<IDxcOperationResult> validation;
-	Check(validator->Validate(gameBlob.Get(), DxcValidatorFlags_Default, &validation));
-	HRESULT status;
-	Check(validation->GetStatus(&status));
-	Check(status);
-	ComPtr<IDxcBlob> game;
-	Check(validation->GetResult(&game));
+	const auto tagAndSign = [&](const auto &shader) {
+		ComPtr<ID3DBlob> tagged;
+		Check(D3DSetBlobPart(shader.data, shader.size, D3D_BLOB_PRIVATE_DATA, 0, privateData.data(), privateData.size(), &tagged));
+		ComPtr<IDxcBlobEncoding> copy;
+		Check(utils->CreateBlob(tagged->GetBufferPointer(), static_cast<UINT32>(tagged->GetBufferSize()), DXC_CP_ACP, &copy));
+		ComPtr<IDxcOperationResult> validation;
+		Check(validator->Validate(copy.Get(), DxcValidatorFlags_Default, &validation));
+		HRESULT status;
+		Check(validation->GetStatus(&status));
+		Check(status);
+		ComPtr<IDxcBlob> result;
+		Check(validation->GetResult(&result));
+		return result;
+	};
+	const auto game = tagAndSign(code);
 	ComPtr<ID3D12RootSignature> root;
 	Check(device->CreateRootSignature(0, game->GetBufferPointer(), game->GetBufferSize(), IID_PPV_ARGS(&root)));
 	D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
@@ -38,6 +44,10 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	const auto sentinel = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(UINT));
 	Write(sentinel.Get(), 0xdeadbeef);
 	auto bufferDesc = rb->GetDesc();
+	const UINT writeOffset = structured ? sizeof(UINT) : 0;
+	const auto secondCoordinate = structured ? "0" : "undef";
+	if (structured)
+		bufferDesc.Width = 4 * sizeof(UINT); // Also contain an erroneous write at stride 8.
 	bufferDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 	D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
 	ComPtr<ID3D12Resource> output;
@@ -76,13 +86,13 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 			if (replacement)
 				file << "[ShaderRegexAEdit.Pattern.Replace]\n" << replacement << "\n";
 			file << extraRules << "[ShaderRegexBOriginal]\nshader_model=cs_6_0\ntemps=unused\nfilter_index=3\n$original=$original+1\n$which=cs\n[ShaderRegexBOriginal.Pattern]\n"
-				"i32 undef, i32 17, i32 undef\n"
+				"i32 " << secondCoordinate << ", i32 17, i32 undef\n"
 				"[ShaderRegexCChanged]\nshader_model=cs_6_0\n$changed=$changed+1\n$which=cs\n[ShaderRegexCChanged.Pattern]\n"
-				"i32 undef, i32 (?:53|%modValue), i32 undef\n";
+				"i32 " << secondCoordinate << ", i32 (?:53|%modValue), i32 undef\n";
 		}
 		DX12Input::CompleteReload(DX12ModLoadReason::UserReload, ini.c_str());
 		List recording(wrapped, D3D12_COMMAND_LIST_TYPE_COMPUTE);
-		recording.list->CopyBufferRegion(output.Get(), 0, sentinel.Get(), 0, sizeof(UINT));
+		recording.list->CopyBufferRegion(output.Get(), writeOffset, sentinel.Get(), 0, sizeof(UINT));
 		D3D12_RESOURCE_BARRIER barrier{};
 		barrier.Transition = {output.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
 		recording.list->ResourceBarrier(1, &barrier);
@@ -114,7 +124,7 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		}
 		barrier.Transition = {output.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
 		recording.list->ResourceBarrier(1, &barrier);
-		recording.list->CopyBufferRegion(rb.Get(), 0, output.Get(), 0, sizeof(UINT));
+		recording.list->CopyBufferRegion(rb.Get(), 0, output.Get(), writeOffset, sizeof(UINT));
 		barrier.Transition = {output.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
 		recording.list->ResourceBarrier(1, &barrier);
 		Check(recording.list->Close());
@@ -130,9 +140,16 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 			rb->Unmap(0, nullptr);
 			expect(value == expected, "each SM6 dispatch writes the expected value into the GPU UAV");
 		}
-		return vm.Evaluate(L"$declared") == declared + 1;
+		const auto declarationRuns = vm.Evaluate(L"$declared") - declared;
+		expect(declarationRuns == 0 || declarationRuns == 1, "a declaration command runs at most once per recording");
+		return declarationRuns == 1;
 	};
 	constexpr auto constant = "(i32 undef, i32 )17(, i32 undef)";
+	constexpr auto element = "(i32 0, i32 )17(, i32 undef)";
+	const std::string metadataGroup = "[ShaderRegex0Stride]\nshader_model=cs_6_0\n$declared=$declared+1\n"
+		"[ShaderRegex0Stride.Pattern]\n";
+	const auto badStride = metadataGroup + "!\\{i32 1, i32 4\\}\n"
+		"[ShaderRegex0Stride.Pattern.Replace]\n!{i32 1, i32 8}\n";
 	constexpr auto store = R"(^([ \t]*call void @dx\.op\.bufferStore[^\n]*?i32 undef, i32 )17(, i32 undef))";
 	const std::string declaredStore = std::string(R"((?=[\s\S]*^declare i32 @dx\.op\.binary\.i32\())") + store;
 	constexpr auto useMaximum = R"(%modValue = call i32 @dx.op.binary.i32(i32 39, i32 17, i32 53)\n${1}%modValue${2})";
@@ -174,6 +191,10 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		cachedMaximum.replace(cachedMaximum.rfind("%modResult"), 10, "${result}");
 		cachedMaximum.replace(result, 10, "$result");
 		const auto valid = [&](UINT seed = 11, UINT step = 42) {
+			if (structured) {
+				dispatch(element, "${1}53${2}", 53, true, {}, {}, true);
+				return;
+			}
 			const auto declarations = firstGroup + maximum + inner +
 				"@modLocal = internal addrspace(0) global i32 " + std::to_string(seed) + ", align 4\n" +
 				"@modStep = internal addrspace(0) constant i32 " + std::to_string(step) + ", align 4\n";
@@ -192,7 +213,11 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 			"second process sees the first process's record");
 		valid();
 		Require(std::filesystem::last_write_time(path) == firstProcessStamp, "second process reuses the signed patch");
-		dispatch(constant, "invalid LLVM IR", 17, false);
+		if (structured)
+			Require(!dispatch(element, "${1}53${2}", 17, false, badStride, {}, true),
+				"an incompatible stride unlinks the metadata edit even during indirect recording");
+		else
+			dispatch(constant, "invalid LLVM IR", 17, false);
 		Require(std::filesystem::last_write_time(path) == firstProcessStamp, "invalid F10 configuration leaves the old record intact");
 		valid();
 		Require(std::filesystem::last_write_time(path) == firstProcessStamp, "restoring the original rules reuses their record");
@@ -214,6 +239,33 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		DX12ShaderRegexDiskResult record;
 		Require(cache->Read(hash, "cs", *key, eligible, gameEligible, record) && !record.bytecode.empty() &&
 			!record.gameGroups.empty() && record.groups != record.gameGroups, "record retains distinct edited and game command groups");
+		if (structured) {
+			const auto other = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+				"RWStructuredBuffer<uint2> output : register(u0); [RootSignature(\"UAV(u0)\")] "
+				"[numthreads(1,1,1)] void main(){output[1].x=53;}", (ini.parent_path() / L"wide.hlsl").wstring(),
+				"cs_6_0", diagnostics);
+			Require(bool(other), diagnostics.c_str());
+			const auto wide = tagAndSign(other);
+			const std::span<const uint8_t> bytes(static_cast<const uint8_t *>(wide->GetBufferPointer()), wide->GetBufferSize());
+			for (const auto kind : {DXC_PART_ROOT_SIGNATURE, DXC_PART_PRIVATE_DATA, DXC_FOURCC('P','S','V','0')})
+				Require(partBytes(input.data(), input.size(), kind) == partBytes(bytes.data(), bytes.size(), kind),
+					"the signed stride mismatch preserves the game root, private data and PSV");
+			cache->Store(hash, "cs", *key, record.groups, record.gameGroups, bytes, DX12ModGetReloadGenerationFast());
+			DX12ShaderRegexDiskResult stored;
+			Require(cache->Read(hash, "cs", *key, eligible, gameEligible, stored) &&
+				std::ranges::equal(stored.bytecode, bytes) && !DX12ValidateCachedDxilReplacement(input, stored.bytecode),
+				"a checksum-valid signed patch with a different structured UAV stride fails the interface check");
+			const auto wideStamp = stamp();
+			valid();
+			Require(std::filesystem::last_write_time(path) != wideStamp &&
+				cache->Read(hash, "cs", *key, eligible, gameEligible, stored) && stored.groups == record.groups &&
+				stored.gameGroups == record.gameGroups && DX12ValidateCachedDxilReplacement(input, stored.bytecode),
+				"F10 rebuilds the incompatible patch and both command group sets");
+			const auto repairedStamp = stamp();
+			valid();
+			Require(std::filesystem::last_write_time(path) == repairedStamp, "the repaired structured patch is reused");
+			return;
+		}
 		for (size_t i = 0; i < key->patch.size(); ++i) {
 			auto other = *key;
 			other.patch[i][0] ^= 1;
@@ -249,8 +301,14 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		Require(std::filesystem::last_write_time(path) == miss, "an eligible replacement that misses reuses its match-only result");
 		Require(dispatch(store, lookup, 53, true, firstGroup + table), "the table declaration links on a cold patch");
 		const auto tableStamp = stamp();
+		Require(!dispatch(store, lookup, 17, false, firstGroup + table + sameGroup + otherTable),
+			"conflicting tables restore the game shader without linking the declaration command");
+		Require(gShaderRegexes.contains(L"ShaderRegex0Declaration") && gShaderRegexes.contains(L"ShaderRegexAEdit"),
+			"both table declarations survive parsing and conflict during assembly");
+		Require(std::filesystem::exists(path) && std::filesystem::last_write_time(path) == tableStamp,
+			"a failed table assembly leaves the previous signed record intact");
 		Require(dispatch(store, lookup, 53, true, firstGroup + table) && std::filesystem::last_write_time(path) == tableStamp,
-			"the signed table patch and both groups survive F10");
+			"restoring the valid table after F10 reuses its signed patch and links both groups");
 		Require(dispatch(store, lookup, 71, true, firstGroup + otherTable) && std::filesystem::last_write_time(path) != tableStamp,
 			"changing the table contents invalidates the cached shader");
 		dispatch("different_instruction", nullptr, 17, false, sameGroup + maximum);
@@ -262,6 +320,26 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		Require(declarationKey && declarationFile.read(reinterpret_cast<char *>(&header), sizeof(header)) &&
 			header.Matches(declarationKey->version, declarationKey->rules) && !header.patched,
 			"a declaration-only miss uses the source and validator keyed cache");
+		return;
+	}
+	if (structured) {
+		const auto checkValid = [&](const std::string &extraRules = {}) {
+			const bool linked = dispatch(element, "${1}53${2}", 53, true, extraRules);
+			Require(extraRules.empty() || linked, "equivalent resource metadata keeps both command groups");
+			const auto selected = DX12ModGetReplacementPipelineState(native);
+			Require(selected && DX12ValidateCachedDxilReplacement(
+				{static_cast<const uint8_t *>(game->GetBufferPointer()), game->GetBufferSize()}, selected->shaders.back()->bytes),
+				"a signed edit retains the structured UAV layout");
+		};
+		checkValid();
+		checkValid(metadataGroup + "!\\{null, (!\\d+), null, null\\}\n"
+			"[ShaderRegex0Stride.Pattern.Replace]\n!{!990, ${1}, null, null}\\n!990 = !{}\n");
+		checkValid(metadataGroup + "!\\{i32 1, i32 4\\}\n"
+			"[ShaderRegex0Stride.Pattern.Replace]\n!{i32 1, i32 4, i32 3, i32 0}\n");
+		// Change just the metadata stride. Reflection can still report the original uint element size.
+		Require(!dispatch(element, "${1}53${2}", 17, false, badStride),
+			"F10 rolls back both groups when the driver would write to byte 8 instead of byte 4");
+		checkValid();
 		return;
 	}
 	dispatch("not_present", "wrong", 17, false);
@@ -414,7 +492,8 @@ void TestDxilShaderRegex(ID3D12Device *device, DxilCachePass cachePass = DxilCac
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "wrap DXIL regex device");
 	wrapped.Attach(static_cast<ID3D12Device *>(pointer));
 	if (cachePass != DxilCachePass::None) {
-		TestDxilRegexReplacement(device, wrapped.Get(), std::filesystem::current_path() / L"d3dx.ini", cachePass);
+		for (const bool structured : {false, true})
+			TestDxilRegexReplacement(device, wrapped.Get(), std::filesystem::current_path() / L"d3dx.ini", cachePass, structured);
 		return;
 	}
 	const auto directory = std::filesystem::current_path() /
@@ -570,6 +649,7 @@ void TestDxilShaderRegex(ID3D12Device *device, DxilCachePass cachePass = DxilCac
 		"the shared graphics post assignment runs once after pre, reading both bound DXIL patch indices");
 	Check(editedDraw.list->Close());
 	TestDxilRegexReplacement(device, wrapped.Get(), ini);
+	TestDxilRegexReplacement(device, wrapped.Get(), ini, DxilCachePass::None, true);
 	std::filesystem::remove(record);
 	std::filesystem::remove(cache);
 	std::filesystem::remove(ini);

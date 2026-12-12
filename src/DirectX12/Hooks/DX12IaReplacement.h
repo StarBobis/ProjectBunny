@@ -88,6 +88,39 @@ public:
 	}
 };
 
+// The stencil reference is dynamic OM state, independent of the PSO. A
+// temporary shared reference must also restore an asymmetric caller pair.
+class DX12StencilReferenceScope
+{
+public:
+	bool Bind(ID3D12GraphicsCommandList *list, const std::optional<std::array<UINT, 2>> &current, UINT reference)
+	{
+		if (!current)
+			return false;
+		original = *current;
+		if (original[0] == reference && original[1] == reference)
+			return true;
+		if (original[0] != original[1] && FAILED(list->QueryInterface(IID_PPV_ARGS(&extended))))
+			return false;
+		commandList = list;
+		list->OMSetStencilRef(reference);
+		return true;
+	}
+
+	~DX12StencilReferenceScope()
+	{
+		if (extended)
+			extended->OMSetFrontAndBackStencilRef(original[0], original[1]);
+		else if (commandList)
+			commandList->OMSetStencilRef(original[0]);
+	}
+
+private:
+	ID3D12GraphicsCommandList *commandList = nullptr;
+	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList8> extended;
+	std::array<UINT, 2> original{};
+};
+
 class DX12CallerPipelineScope
 {
 public:
@@ -106,8 +139,10 @@ public:
 		auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 		if (!state || !state->pipelineState)
 			return;
-		original = state->BoundPipeline();
 		DX12InternalReplayScope replay;
+		if (draw && draw->stencilRef && !stencil.Bind(list, state->stencilRefs, *draw->stencilRef))
+			return;
+		original = state->BoundPipeline();
 		list->SetPipelineState(pipeline);
 		DX12RetainRecordedPipelineObject(list, state, pipeline);
 		if (topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED && topology != state->ia.primitiveTopology) {
@@ -143,6 +178,7 @@ private:
 	ID3D12PipelineState *original = nullptr;
 	D3D12_PRIMITIVE_TOPOLOGY originalTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	std::optional<std::array<float, 4>> originalFactor;
+	DX12StencilReferenceScope stencil;
 };
 
 class DX12IaReplacementDrawExecutor

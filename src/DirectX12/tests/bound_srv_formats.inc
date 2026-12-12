@@ -29,6 +29,11 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	reload("cs-t3->mips", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
 	reload("ds-t3->unknown", 0);
 	reload("ds-t3->stride", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
+	reload("cs-u0->format", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
+	reload("CS-U63->size", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
+	for (const auto *getter : {"cs-u64->format", "ps-u0->size", "vs-u0->width", "cs-u0->offset", "cs-u1->tocandidate", "cs-u0"})
+		reload(getter, 0);
+	reload("cs-u0->originalformat || ps-u63->getmatchformat", 0);
 	reload("cs-cb13->stride", 0);
 	reload("hs-cb14->size", 0);
 	reload("xs-cb1->offset", 0);
@@ -122,7 +127,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	parameters[1].Descriptor.ShaderRegister = 127;
 	const auto compute = root(2);
 	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-	ComPtr<ID3D12DescriptorHeap> heap;
+	ComPtr<ID3D12DescriptorHeap> heap, alternate;
 	Check(wrapped->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap)));
 	const auto stride = device->GetDescriptorHandleIncrementSize(heapDesc.Type);
 	const auto first = heap->GetCPUDescriptorHandleForHeapStart();
@@ -273,10 +278,18 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	const auto samples = GetExpressionRandomSampleCount();
 	check(L"ps-t128->format + random(1)", 0);
 	check(L"ps-cb14->stride + random(1)", 0);
+	check(L"cs-u64->size + random(1)", 0);
+	check(L"cs-u0->getmatchformat", -1);
+	check(L"ps-u63->originalformat", -1);
 	Require(GetExpressionRandomSampleCount() == samples, "invalid register rejected before sampling");
 	MigotoCommandVmUtils::ExpressionContext setting;
 	setting.iniEvaluation = MigotoCommandVmUtils::IniEvaluation::Setting;
 	Require(!MigotoCommandVmUtils::ExpressionParser::ValidSyntax(L"cs-t1->format", setting), "a static setting has no bound descriptor");
+	for (const auto mode : {MigotoCommandVmUtils::IniEvaluation::Setting, MigotoCommandVmUtils::IniEvaluation::IndirectDispatch,
+		MigotoCommandVmUtils::IniEvaluation::IndirectDraw}) {
+		setting.iniEvaluation = mode;
+		Require(!MigotoCommandVmUtils::ExpressionParser::ValidSyntax(L"cs-u0->size", setting), "UAV reads require a direct command context");
+	}
 	// F10 may run while this same game list is open. Its diagnostic state predates
 	// the binding to the first view made while neither getter was tracking.
 	reload("1", 0);
@@ -336,7 +349,8 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	{
 		reload("ps-t3", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY,
 			"[ResourceImage]\nfilename=" + file.filename().string() +
-			"\n[TextureOverrideImage]\nmatch_width=1\nfilter_index=11\n");
+			"\n[TextureOverrideImage]\nmatch_width=1\nfilter_index=11\n"
+			"[TextureOverrideBuffer]\nmatch_usage=dynamic\nmatch_byte_width=512\nfilter_index=52\n");
 		list->SetDescriptorHeaps(1, heap.GetAddressOf());
 		list->SetGraphicsRootSignature(denyPixel.Get());
 		list->SetGraphicsRootDescriptorTable(0, gpu);
@@ -365,6 +379,26 @@ void TestBoundSrvProperties(ID3D12Device *device)
 			draw.mOrderedGraphicsSrvPatches->front().textureView->resource &&
 			draw.mVm.Evaluate(L"vs-t3 == 11 && vs-t3->tocandidate && ps-t3 === -0.0 && ps-t3->width == -2"),
 			"ordinary null for a denied stage cannot remove the allowed stage's game patch");
+		list->SetGraphicsRootSignature(graphics.Get());
+		list->SetGraphicsRootDescriptorTable(1, gpu);
+		DX12ModIaReplacement ordered;
+		DX12CommandListExecutor rewrite(device, native, {}, {DrawCall::DrawInstanced, 3}, &ordered);
+		Require(rewrite.ApplySetDescriptorResourceAction(ps, L"ResourceImage") &&
+			!rewrite.ApplySetDescriptorResourceAction(ps, L"ResourceAbsent", true) &&
+			rewrite.ReadGraphicsTexture(ps, saved) && saved && saved->resource &&
+			rewrite.mVm.Evaluate(L"ps-t3 == 11 && ps-t3->width == 1"),
+			"unless_null preserves the queued texture on a failed assignment");
+		DX12ModIaReplacement::DrawCall firstDraw{};
+		firstDraw.count = 3;
+		rewrite.AppendOrderedDraw(firstDraw);
+		Require(rewrite.ApplySetDescriptorResourceAction(ps, L"ResourceLargeRoot") &&
+			rewrite.mOrderedGraphicsSrvPatches && rewrite.mOrderedGraphicsSrvPatches->empty() &&
+			!rewrite.ReadGraphicsTexture(ps, saved) && !saved &&
+			rewrite.mVm.Evaluate(L"ps-t3 == 52 && ps-t3->tocandidate && ps-t3->size == 512 && ps-t3->stride == 4"),
+			"replacing a DDS with a buffer clears the current patch, ref and texture properties");
+		const auto &snapshot = ordered.draws.front().orderedSrvPatches;
+		Require(snapshot && snapshot->size() == 1 && snapshot->front().textureView->resource,
+			"the preceding draw retains its original DDS snapshot");
 		list->SetGraphicsRootSignature(denyHull.Get());
 		list->SetGraphicsRootDescriptorTable(0, gpu);
 		DX12CommandListExecutor both(device, native, {}, {DrawCall::DrawInstanced, 3}, &replacement);
@@ -379,6 +413,26 @@ void TestBoundSrvProperties(ID3D12Device *device)
 			both.ReadGraphicsTexture(ps, saved) && !saved &&
 			both.mVm.Evaluate(L"ps-t3->width == -2 && ps-t3 === -0.0 && ps-t3->tocandidate == 0"),
 			"a later VS write does not revive an explicitly cleared PS binding");
+		Require(both.ApplySetDescriptorResourceAction(ps, L"ResourceLargeRoot") &&
+			both.mOrderedGraphicsSrvPatches && both.mOrderedGraphicsSrvPatches->size() == 1 &&
+			both.mOrderedGraphicsSrvPatches->front().textureView->resource &&
+			both.mVm.Evaluate(L"ps-t3->size == 512 && vs-t3->width == 1"),
+			"a PS buffer does not discard the VS texture on a shared table");
+		Require(both.ApplySetDescriptorResourceAction(vs, L"ResourceLargeRoot") &&
+			both.mOrderedGraphicsSrvPatches->empty(), "the VS buffer retires its own shared-table patch");
+		// Both stages can write the same DDS. Only the last writer owns the
+		// physical patch, even when the texture and descriptor are identical.
+		Require(both.ApplySetDescriptorResourceAction(vs, L"ResourceImage") &&
+			both.ApplySetDescriptorResourceAction(ps, L"ResourceImage") &&
+			both.ApplySetDescriptorResourceAction(vs, L"ResourceLargeRoot") &&
+			both.mOrderedGraphicsSrvPatches->size() == 1 &&
+			both.ReadGraphicsTexture(ps, saved) && saved && saved->resource &&
+			both.mOrderedGraphicsSrvPatches->front().textureView == saved &&
+			both.mVm.Evaluate(L"vs-t3->size == 512 && vs-t3 == 52 && ps-t3->width == 1 && ps-t3 == 11"),
+			"a VS buffer preserves the later PS write to the same ALL slot");
+		Require(both.ApplySetDescriptorResourceAction(ps, L"ResourceLargeRoot") &&
+			both.mOrderedGraphicsSrvPatches->empty() && !both.ReadGraphicsTexture(ps, saved) && !saved,
+			"the PS buffer retires its own shared-table patch and texture reference");
 		auto virtualSlot = ps;
 		virtualSlot.slot = 100;
 		Require(draw.ApplySetDescriptorResourceAction(virtualSlot, L"ResourceImage") &&
@@ -413,6 +467,75 @@ void TestBoundSrvProperties(ID3D12Device *device)
 		verify(false);
 		list->SetGraphicsRootDescriptorTable(0, gpu);
 		verify(true);
+	}
+	{
+		// The VS table changes while tracking is paused. Rebinding only the PS
+		// target is enough to queue its write, but cannot safely switch heaps.
+		list->SetGraphicsRootSignature(graphics.Get());
+		list->SetGraphicsRootDescriptorTable(0, next);
+		list->SetGraphicsRootDescriptorTable(1, gpu);
+		reload("1", 0);
+		list->SetGraphicsRootDescriptorTable(0, gpu);
+		reload("ps-t3", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY,
+			"[ResourceImage]\nfilename=" + file.filename().string() + "\n");
+		list->SetGraphicsRootSignature(graphics.Get());
+		list->SetDescriptorHeaps(1, heap.GetAddressOf());
+		list->SetGraphicsRootDescriptorTable(1, gpu);
+		DX12ModIaReplacement base, single;
+		DX12CommandListExecutor draw(device, native, {}, {DrawCall::DrawIndexedInstanced, 0, 3, 1}, &base);
+		const Bunny::CommandListTarget ps{Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, 3};
+		Require(draw.ApplySetDescriptorResourceAction(ps, L"ResourceImage") &&
+			draw.mOrderedGraphicsSrvPatches && draw.mOrderedGraphicsSrvPatches->size() == 1,
+			"the rebound PS table accepts a patch independently of the stale VS table");
+		DX12ModIaReplacement::DrawCall firstDraw{}, secondDraw{};
+		firstDraw.indexed = secondDraw.indexed = true;
+		firstDraw.count = secondDraw.count = 3;
+		firstDraw.preferDirectBatch = true; // This scene has no reserved direct slots or graphics PSO.
+		secondDraw.orderedSrvPatches = draw.mOrderedGraphicsSrvPatches;
+		DX12OrderedDrawBatch batch;
+		Require(!DX12ModPrepareOrderedDrawBatch(native, base, firstDraw, secondDraw, batch),
+			"a direct pair cannot fall back to a mirror containing a stale VS table");
+		Require(!DX12ModApplyOrderedDrawSrvReplacement(native, base, secondDraw, &single),
+			"the individual draw fallback cannot reintroduce the stale table");
+		Require(draw.mVm.Evaluate(L"vs-t3->width") == -2,
+			"rejecting the mirror does not mark the stale VS table as observed");
+		list->SetGraphicsRootDescriptorTable(0, gpu);
+		Require(DX12ModPrepareOrderedDrawBatch(native, base, firstDraw, secondDraw, batch) &&
+			!batch.direct && batch.roots.size() == 2,
+			"the non-strict mirror fallback resumes once both bound tables are current");
+		DX12ModBindOrderedDrawBatch(native, batch, 0);
+		DX12ModBindOrderedDrawBatch(native, batch, 1);
+		DX12ModRestoreOrderedDrawBatch(native, batch);
+		Require(DX12ModApplyOrderedDrawSrvReplacement(native, base, secondDraw, &single),
+			"the individual mirror also resumes after the VS rebind");
+		DX12ModRestoreDrawSrvReplacement(native, &single);
+		DX12ModFlushDrawSrvReplacement(native);
+		Require(draw.mVm.Evaluate(L"vs-t3->width") == 16,
+			"both mirror restores preserve the new VS binding");
+
+		// An identical heap set preserves both tables. A real A -> B -> A
+		// transition invalidates them even though their old addresses fit A.
+		list->SetDescriptorHeaps(1, heap.GetAddressOf());
+		check(L"vs-t3->width", 16);
+		check(L"ps-t3->width", 16);
+		Check(wrapped->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&alternate)));
+		list->SetDescriptorHeaps(1, alternate.GetAddressOf());
+		list->SetDescriptorHeaps(1, heap.GetAddressOf());
+		check(L"vs-t3->width", -2);
+		check(L"ps-t3->width", -2);
+		DX12OrderedDrawBatch rebound;
+		Require(!DX12ModPrepareOrderedDrawBatch(native, base, firstDraw, secondDraw, rebound) &&
+			!DX12ModApplyOrderedDrawSrvReplacement(native, base, secondDraw, &single),
+			"returning to the original heap alone cannot replay a saved patch");
+		list->SetGraphicsRootDescriptorTable(1, gpu);
+		Require(DX12ModPrepareOrderedDrawBatch(native, base, firstDraw, secondDraw, rebound) &&
+			rebound.roots.size() == 1 && rebound.roots.front() == 1,
+			"a real heap change discards the VS table, so rebinding only the PS target suffices");
+		DX12ModBindOrderedDrawBatch(native, rebound, 0);
+		DX12ModBindOrderedDrawBatch(native, rebound, 1);
+		DX12ModRestoreOrderedDrawBatch(native, rebound);
+		check(L"vs-t3->width", -2);
+		check(L"ps-t3->width", 16);
 	}
 	const auto loadDispatch = [&](std::string_view rules, std::string_view assignments = {}) {
 		std::ofstream(ini) << "[Constants]\nglobal $index=9\nglobal $member=9\nglobal $after=9\nglobal $commands=0\n"
@@ -636,6 +759,192 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	list->SetGraphicsRootDescriptorTable(1, gpu);
 	list->Dispatch(1, 1, 1);
 	Require(value(L"$probe") == 2, "ordinary getters still observe both tables without texture hash tracking");
+
+	// A CS UAV has its own register namespace, even if the game uses the same
+	// index for another descriptor kind. The shader never consumes these views.
+	{
+		const D3D12_DESCRIPTOR_RANGE outputs{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 0};
+		parameters[0] = {};
+		parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		parameters[0].DescriptorTable = {1, &outputs};
+		parameters[1] = {};
+		parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		parameters[1].Descriptor.ShaderRegister = 63;
+		const auto outputRoot = root(2);
+		auto outputCs = cs;
+		outputCs.pRootSignature = outputRoot.Get();
+		ComPtr<ID3D12PipelineState> outputPipeline;
+		Check(wrapped->CreateComputePipelineState(&outputCs, IID_PPV_ARGS(&outputPipeline)));
+		ComPtr<ID3D12DescriptorHeap> outputHeap;
+		Check(wrapped->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&outputHeap)));
+		const auto u0 = outputHeap->GetCPUDescriptorHandleForHeapStart();
+		const D3D12_CPU_DESCRIPTOR_HANDLE u1{u0.ptr + stride}, copied{source.ptr + stride};
+		const auto writable = [&](D3D12_RESOURCE_DESC layout) {
+			layout.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+			ComPtr<ID3D12Resource> result;
+			Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &layout,
+				D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&result)));
+			return result;
+		};
+		const auto data = writable(buffer->GetDesc());
+		auto counterLayout = buffer->GetDesc();
+		counterLayout.Width = D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT;
+		const auto counter = writable(counterLayout);
+		const auto outputTexture = writable(texture->GetDesc());
+		D3D12_UNORDERED_ACCESS_VIEW_DESC structured{};
+		structured.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+		structured.Buffer.FirstElement = 1;
+		structured.Buffer.NumElements = 3;
+		structured.Buffer.StructureByteStride = 16;
+		wrapped->CreateUnorderedAccessView(data.Get(), counter.Get(), &structured, u0);
+		D3D12_UNORDERED_ACCESS_VIEW_DESC slice{};
+		slice.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+		slice.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+		slice.Texture2DArray.MipSlice = 1;
+		slice.Texture2DArray.FirstArraySlice = 1;
+		slice.Texture2DArray.ArraySize = 1;
+		wrapped->CreateUnorderedAccessView(outputTexture.Get(), nullptr, &slice, u1);
+		List outputCommands(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *outputList = outputCommands.list.Get();
+		auto *outputNative = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(outputList));
+		DX12ModIaReplacement outputReplacement;
+		DX12CommandListExecutor outputExecutor(device, outputNative, {}, {}, &outputReplacement);
+		const auto checkOutput = [&](const wchar_t *expression, float expected) {
+			const auto actual = outputExecutor.mVm.Evaluate(expression, {});
+			if (actual != expected)
+				fprintf(stderr, "bound UAV %ls returned %g, expected %g\n", expression, actual, expected);
+			Require(actual == expected, "UAV expression reads the observed compute output");
+		};
+		const auto bindOutputs = [&] {
+			outputList->SetDescriptorHeaps(1, outputHeap.GetAddressOf());
+			outputList->SetComputeRootSignature(outputRoot.Get());
+			outputList->SetComputeRootDescriptorTable(0, outputHeap->GetGPUDescriptorHandleForHeapStart());
+			outputList->SetComputeRootUnorderedAccessView(1, data->GetGPUVirtualAddress() + 32);
+		};
+		loadProbe("post run=CommandListChild\n[CommandListChild]\npre $probe=cs-u0->size+cs-u1->width+cs-u63->size\n",
+			DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, false);
+		outputList->SetPipelineState(outputPipeline.Get());
+		bindOutputs();
+		checkOutput(L"cs-u0->size", 256);
+		checkOutput(L"CS-U0->Stride", 16);
+		checkOutput(L"cs-u0->format", -1);
+		checkOutput(L"cs-u0->width", -4);
+		checkOutput(L"cs-t0->size", -2);
+		checkOutput(L"cs-cb0->size", -2);
+		checkOutput(L"cs-u1->format", DXGI_FORMAT_R8G8B8A8_UINT);
+		checkOutput(L"cs-u1->width", 16);
+		checkOutput(L"cs-u1->height", 8);
+		checkOutput(L"cs-u1->array", 2);
+		checkOutput(L"cs-u1->mips", 3);
+		checkOutput(L"cs-u1->size", -3);
+		checkOutput(L"cs-u1->stride", -3);
+		checkOutput(L"cs-u63->size", 256);
+		checkOutput(L"cs-u63->format", -1);
+		checkOutput(L"cs-u63->stride", -1);
+		checkOutput(L"cs-u63->array", -4);
+		for (const auto mask : {originalMask & ~interpret, originalMask | interpret}) {
+			DX12RecordingVariants::Set(mask);
+			MigotoCommandVmUtils::SetGlobal(L"$probe", -1);
+			outputList->Dispatch(1, 1, 1);
+			Require(value(L"$probe") == 528, "Dispatch reads full data allocations and the texture extent");
+		}
+		DX12RecordingVariants::Set(originalMask);
+		auto typed = structured;
+		typed.Format = DXGI_FORMAT_R32_UINT;
+		typed.Buffer.StructureByteStride = 0;
+		wrapped->CreateUnorderedAccessView(data.Get(), nullptr, &typed, copied);
+		wrapped->CopyDescriptorsSimple(1, u0, copied, heapDesc.Type);
+		checkOutput(L"cs-u0->format", DXGI_FORMAT_R32_UINT);
+		checkOutput(L"cs-u0->stride", -1);
+		checkOutput(L"cs-u0->size", 256);
+		typed.Format = DXGI_FORMAT_R32_TYPELESS;
+		typed.Buffer.FirstElement = 4; // RAW offsets must be aligned to 16 bytes.
+		typed.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+		wrapped->CreateUnorderedAccessView(data.Get(), nullptr, &typed, u0);
+		checkOutput(L"cs-u0->format", DXGI_FORMAT_R32_TYPELESS);
+		checkOutput(L"cs-u0->stride", -1);
+		wrapped->CreateUnorderedAccessView(nullptr, nullptr, &typed, u0);
+		checkOutput(L"cs-u0->format", -2);
+		auto defaultLayout = texture->GetDesc();
+		defaultLayout.DepthOrArraySize = defaultLayout.MipLevels = 1;
+		defaultLayout.Format = DXGI_FORMAT_R32_UINT;
+		const auto single = writable(defaultLayout);
+		wrapped->CreateUnorderedAccessView(single.Get(), nullptr, nullptr, u1);
+		checkOutput(L"cs-u1->format", DXGI_FORMAT_R32_UINT);
+		wrapped->CopyDescriptorsSimple(1, u0, copied, heapDesc.Type);
+		loadProbe("cs-u0=ResourcePending\n$probe=cs-u0->size\ncs-u0=null\n$probe=$probe*10+cs-u0->size\n"
+			"[ResourcePending]\ntype=Buffer\nformat=R32_UINT\narray=128\n", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, false);
+		bindOutputs();
+		outputList->Dispatch(1, 1, 1);
+		Require(value(L"$probe") == -12, "pending output and explicit null hide the native slot without replay");
+		checkOutput(L"cs-u0->size", 256);
+		// A pending assignment can be inspected without executing a replay.
+		// The logical result alone cannot establish which address the GPU used.
+		loadProbe("cs-u63=ResourcePending\n$probe=cs-u63->size\ncs-u63=null\n$probe=$probe*10+cs-u63->size\n"
+			"[ResourcePending]\ntype=Buffer\nstride=4\narray=128\n", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, false);
+		bindOutputs();
+		outputList->Dispatch(1, 1, 1);
+		Require(value(L"$probe") == -12, "pending root assignments mask the original without changing it");
+		checkOutput(L"cs-u63->size", 256);
+		reload("1", 0);
+		reload("cs-u0->format || cs-u63->size", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
+		checkOutput(L"cs-u0->format", -2);
+		checkOutput(L"cs-u63->size", -2);
+		bindOutputs();
+		checkOutput(L"cs-u0->format", DXGI_FORMAT_R32_UINT);
+		checkOutput(L"cs-u63->size", 256);
+		// Changing the heap invalidates table arguments, including after switching
+		// back. Root GPU addresses remain independently observable.
+		outputList->SetDescriptorHeaps(1, heap.GetAddressOf());
+		checkOutput(L"cs-u0->size", -2);
+		checkOutput(L"cs-u63->size", 256);
+		outputList->SetDescriptorHeaps(1, outputHeap.GetAddressOf());
+		checkOutput(L"cs-u0->size", -2);
+		outputList->SetComputeRootDescriptorTable(0, outputHeap->GetGPUDescriptorHandleForHeapStart());
+		checkOutput(L"cs-u0->size", 256);
+		outputList->SetPipelineState(pipeline.Get());
+		outputList->SetComputeRootSignature(compute.Get());
+		checkOutput(L"cs-u0->size", -2);
+		checkOutput(L"cs-u63->size", -2);
+		outputList->SetPipelineState(outputPipeline.Get());
+		outputList->SetComputeRootSignature(outputRoot.Get());
+		checkOutput(L"cs-u0->size", -2);
+		checkOutput(L"cs-u63->size", -2);
+		bindOutputs();
+		checkOutput(L"cs-u0->size", 256);
+		checkOutput(L"cs-u63->size", 256);
+		D3D12_INDIRECT_ARGUMENT_DESC args[2]{};
+		args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW;
+		args[0].UnorderedAccessView.RootParameterIndex = 1;
+		args[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+		const D3D12_COMMAND_SIGNATURE_DESC signatureDesc{24, 2, args, 0};
+		ComPtr<ID3D12CommandSignature> signature;
+		Check(wrapped->CreateCommandSignature(&signatureDesc, outputRoot.Get(), IID_PPV_ARGS(&signature)));
+		const auto arguments = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, 24);
+		const UINT64 payload[]{data->GetGPUVirtualAddress(), 0, 0};
+		void *mapped = nullptr;
+		Check(arguments->Map(0, nullptr, &mapped));
+		memcpy(mapped, payload, sizeof(payload));
+		arguments->Unmap(0, nullptr);
+		outputList->ExecuteIndirect(signature.Get(), 1, arguments.Get(), 0, nullptr, 0);
+		checkOutput(L"cs-u63->size", -2);
+		checkOutput(L"cs-u0->size", 256);
+		outputList->SetComputeRootUnorderedAccessView(1, data->GetGPUVirtualAddress() + 32);
+		checkOutput(L"cs-u63->size", 256);
+		// Only the observation sees this temporary root. A recorded GPU address
+		// must remain valid through Close, even on a list never submitted.
+		auto temporary = writable(buffer->GetDesc());
+		wrapped->CreateUnorderedAccessView(temporary.Get(), nullptr, &typed, u0);
+		DX12CommandListComputeBindingFlow::CaptureRootDescriptor(outputNative, DX12CommandListRuntime::GetStatePtrFast(outputNative),
+			1, D3D12_ROOT_PARAMETER_TYPE_UAV, temporary->GetGPUVirtualAddress() + 32, false);
+		checkOutput(L"cs-u0->size", 256);
+		checkOutput(L"cs-u63->size", 256);
+		temporary.Reset();
+		checkOutput(L"cs-u0->size", -2);
+		checkOutput(L"cs-u63->format", -2);
+		wrapped->CopyDescriptorsSimple(1, u0, copied, heapDesc.Type);
+		Check(outputList->Close());
+	}
 
 	wrapped->CopyDescriptorsSimple(1, first, source, heapDesc.Type);
 	std::filesystem::remove(file);

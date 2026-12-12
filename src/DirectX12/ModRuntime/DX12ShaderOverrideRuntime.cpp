@@ -2580,12 +2580,16 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 			draw.callerPipeline = pipeline;
 			draw.blendFactor = spec.blendFactor;
 			draw.blendFactorMask = spec.blendFactorMask;
+			draw.stencilRef = spec.stencilRef;
 			invocation.draws.push_back(std::move(draw));
 		}
 	};
 	bool completed;
-	if (body.callsChildren || !body.assignments.empty()) {
-		const DrawCommandFrames frameFor(mVm, !body.assignments.empty());
+	// DX11 binds an element's conditions in its own section. Even a read-only
+	// shader must not resolve a global through a local in the calling override.
+	if (body.callsChildren || !body.assignments.empty() ||
+		std::ranges::any_of(mVm.localScopes, [](const auto &scope) { return !scope.empty(); })) {
+		const DrawCommandFrames frameFor(mVm, true);
 		const auto run = [&](bool post) {
 			return Bunny::RunPhasedCommandList(*body.lists, spec.section, post, frameFor,
 				[](const auto &) { return true; }, apply, 0, Bunny::RunNamedCpuChild{});

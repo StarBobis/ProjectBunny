@@ -755,7 +755,7 @@ const DX12CurrentShaderResourceBinding *DX12FindObservedBinding(ID3D12GraphicsCo
 	if (!compute && !(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & DX12HotPathState::FLAG_GRAPHICS_SRV_PROPERTY))
 		return nullptr;
 	if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(list, compute,
-		type, slot, 0, &bindings, denied, type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV))
+		type, slot, 0, &bindings, denied, type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV))
 		return nullptr;
 	for (const auto &binding : bindings) {
 		if (binding.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&

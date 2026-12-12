@@ -12,6 +12,9 @@ void TestNamedTextureCopies(ID3D12Device *device)
 		"ResourceScratch=ref ResourceEmpty unless_null\nResourceScratch=resolve_msaa ResourceEmpty unless_null\n"
 		"ResourceScratch=copy ResourceMissing unless_null\nResourceScratch=ref ResourceMissing unless_null\n"
 		"ResourceScratch=resolve_msaa ResourceMissing unless_null\n"
+		"[CommandListRetainTexture]\nResourceScratch=ref ResourceSaved\nResourceScratch=copy ResourceBufferEmpty unless_null\n"
+		"ResourceScratch=ref ResourceBufferEmpty unless_null\nResourceScratch=copy ResourceMissing\n"
+		"[CommandListMissingReference]\nResourceScratch=ref ResourceMissing\n"
 		"[CommandListRetainAlias]\nResourceScratch=ref ResourceSaved\nResourceScratch=ref ResourceBufferSource\n"
 		"ResourceScratch=copy ResourceMissing\nResourceScratch=copy ResourceBufferEmpty unless_null\n"
 		"ResourceScratch=ref ResourceBufferEmpty unless_null\nResourceScratch=ref ResourceScratch\n"
@@ -129,6 +132,12 @@ void TestNamedTextureCopies(ID3D12Device *device)
 			return !gLoadedResources.at(L"ResourceScratch").primaryTextureView && gResourceAliases.Resolve(L"ResourceScratch") == L"null";
 		};
 		for (const auto *clear : {L"CommandListEmptyBufferCopy", L"CommandListEmptyBufferDefault", L"CommandListEmptyBufferRef"}) {
+			run(commands, L"CommandListRetainTexture");
+			Require(gResourceAliases.Resolve(L"ResourceScratch") == L"ResourceScratch" && current(L"ResourceScratch") == saved,
+				"optional empty buffers and an undeclared copy preserve a pinned texture");
+			run(commands, clear);
+			Require(cleared() && current(L"ResourceSaved") == saved,
+				"a declared empty buffer clears the pinned texture without an intervening buffer alias");
 			run(commands, L"CommandListRetainAlias");
 			Require(gResourceAliases.Resolve(L"ResourceScratch") == L"ResourceBufferSource",
 				"an undeclared copy, optional empty sources and self-reference preserve the buffer alias");
@@ -136,6 +145,14 @@ void TestNamedTextureCopies(ID3D12Device *device)
 			Require(cleared() && current(L"ResourceSaved") == saved,
 				"a declared empty buffer clears its alias and any previous texture under the same name");
 		}
+		run(commands, L"CommandListRetainTexture");
+		run(commands, L"CommandListMissingReference");
+		Require(gResourceAliases.Resolve(L"ResourceScratch") == L"ResourceScratch" && current(L"ResourceScratch") == saved,
+			"an undeclared reference preserves the pinned texture");
+		run(commands, L"CommandListRetainAlias");
+		run(commands, L"CommandListMissingReference");
+		Require(gResourceAliases.Resolve(L"ResourceScratch") == L"ResourceBufferSource",
+			"an undeclared reference preserves the buffer alias");
 		for (const auto *clear : {L"CommandListCopyEmpty", L"CommandListRefEmpty", L"CommandListResolveEmpty"}) {
 			run(commands, clear);
 			Require(cleared(), "a runtime empty texture clears without unless_null");
@@ -213,6 +230,8 @@ void TestNamedTextureCopies(ID3D12Device *device)
 	std::ofstream(ini) << "[Constants]\n";
 	Require(DX12ModRuntimeLoad(ini.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "retire named copies before replay");
 	DX12ModRefreshRuntimeStateAfterReload();
+	Require(!gLoadedResources.contains(L"ResourceSaved") && gResourceAliases.Resolve(L"ResourceScratch") == L"ResourceScratch",
+		"reload discards the pinned texture and the explicit null binding");
 	for (LONG i = 0; i <= RetiredLoadedResourcePresentDelay; ++i)
 		DX12RuntimeState::IncrementPresentCount(DX12RuntimeState::BeginPresent());
 	RetireExpiredLoadedResources();

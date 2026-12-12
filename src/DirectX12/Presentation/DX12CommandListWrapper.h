@@ -33,6 +33,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		mRuntimeState.callNumbers.emplace();
 		DX12CommandListRuntime::RegisterDirectState(commandList, &mRuntimeState);
 		mRuntimeState.streamOutputTracked = true;
+		ResetStencilRefs();
 		// Cache device pointer once at construction to eliminate per-draw QI.
 		commandList->GetDevice(IID_PPV_ARGS(&mRuntimeState.device));
 			RegisterWrapperPointer(static_cast<ID3D12Object*>(this));
@@ -565,6 +566,14 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			return hr;
 		}
 
+		void ResetStencilRefs()
+		{
+			if (mCommandListType == D3D12_COMMAND_LIST_TYPE_DIRECT)
+				mRuntimeState.stencilRefs.emplace();
+			else
+				mRuntimeState.stencilRefs.reset();
+		}
+
 		HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) override
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Reset);
@@ -574,6 +583,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mCommandList, &mRuntimeState, pAllocator, pInitialState, nullptr);
 			if (SUCCEEDED(hr)) {
 				mGpuTimeline.reset();
+				ResetStencilRefs();
 				mRuntimeState.scissorRectCount = 0;
 				mMcpRecording.Reset();
 				mTextureLayouts.Reset();
@@ -591,6 +601,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		DX12_PROF_STAGE_BEGIN(ClearState);
 			ID3D12PipelineState *state = DX12WrapperRuntimeUtils::UnwrapPipelineState(pPipelineState);
 			mCommandList->ClearState(state);
+			ResetStencilRefs();
 			mRuntimeState.scissorRectCount = 0;
 			mRuntimeState.independentComputeAllowed = false;
 			mPredicated = false;
@@ -930,6 +941,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		void STDMETHODCALLTYPE OMSetStencilRef(UINT StencilRef) override
 		{
 		DX12_PROF_STAGE_BEGIN(OMSetStencilRef);
+			mRuntimeState.stencilRefs = std::array{StencilRef, StencilRef};
 			mCommandList->OMSetStencilRef(StencilRef);
 		DX12_PROF_STAGE_END(OMSetStencilRef);
 		}
@@ -1005,17 +1017,19 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			RestoreReloadedIaBindings();
 			InvalidateIaSamples();
-			if (!mRuntimeState.recordedGraphicsWork && DX12RuntimeState::UsesRenderedRecordingClock()) {
-				const auto *state = DX12CommandListRuntime::GetStatePtrFast(
-					static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(pCommandList)));
-				if (state && state->recordedGraphicsWork)
-					MarkRenderedGraphicsWork();
-			}
+			auto *bundle = DX12WrapperRuntimeUtils::UnwrapGraphicsCommandList(pCommandList);
+			const auto *state = DX12CommandListRuntime::GetStatePtrFast(bundle);
+			if (!mRuntimeState.recordedGraphicsWork && DX12RuntimeState::UsesRenderedRecordingClock() &&
+				state && state->recordedGraphicsWork)
+				MarkRenderedGraphicsWork();
+			// An unwrapped bundle may have changed either reference without a callback.
+			if (!state || bundle == pCommandList)
+				mRuntimeState.stencilRefs.reset();
+			else if (state->stencilRefs)
+				mRuntimeState.stencilRefs = state->stencilRefs;
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::ExecuteBundle);
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::ExecuteBundle);
 		DX12_PROF_STAGE_BEGIN(ExecuteBundle);
-			ID3D12GraphicsCommandList *bundle =
-				DX12WrapperRuntimeUtils::UnwrapGraphicsCommandList(pCommandList);
 			// The bundle's tables were recorded against the game's heap:
 			// restore it before the bundle observes descriptor-heap state.
 			DX12ModFlushDrawSrvReplacement(mCommandList);
@@ -1862,6 +1876,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		DX12_PROF_STAGE_BEGIN(OMSetFrontBackStencil);
 			ID3D12GraphicsCommandList8 *commandList8 = CommandList8Raw();
 			if (commandList8) {
+				mRuntimeState.stencilRefs = std::array{FrontStencilRef, BackStencilRef};
 				commandList8->OMSetFrontAndBackStencilRef(FrontStencilRef, BackStencilRef);
 			}
 		DX12_PROF_STAGE_END(OMSetFrontBackStencil);

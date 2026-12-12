@@ -46,8 +46,8 @@ using DX12BoundDispatch = std::function<void(UINT, UINT, UINT)>;
 using DX12GameDispatch = std::function<void(const DX12BoundDispatch *)>;
 void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
 	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const DX12GameDispatch &issueGame);
-void DX12RunIndirectDrawCommands(const DX12IndirectDrawPlan &plan, const DX12SimulateContext &state,
-	DrawCall type, UINT64 argumentOffset, const std::function<void()> &issueGame);
+void DX12RunIndirectDrawCommands(const DX12IndirectDrawPlan &plan, ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &state, DrawCall type, UINT64 argumentOffset, const std::function<void()> &issueGame);
 void DX12RunIndirectDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &state, UINT64 argumentOffset, const std::function<void()> &issueGame);
 bool DX12ModNeedsShaderDescriptorTracking();

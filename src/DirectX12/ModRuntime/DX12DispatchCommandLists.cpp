@@ -266,17 +266,13 @@ public:
 			DX12CommandListExecutor::ReadGameIaProperty(list, vertexSlot, property, call);
 	}
 
-	float BoundCbvProperty(MigotoCommandVmUtils::SrvStage stage, UINT slot, migoto::ResourceProperty property) const
+	float BoundProperty(MigotoCommandVmUtils::SrvStage stage, UINT slot, migoto::ResourceProperty property, migoto::BoundView view) const
 	{
 		const auto &slots = shader && executor ? executor->mComputeResources : callerResources;
-		return DX12BoundCbvProperty(Device(), list, stage, slot, property, slots);
-	}
-
-	float BoundSrvProperty(MigotoCommandVmUtils::SrvStage stage, UINT slot, migoto::ResourceProperty property) const
-	{
+		if (view != migoto::BoundView::Srv)
+			return DX12BoundCbvOrUavProperty(Device(), list, stage, slot, property, view, slots);
 		if (stage != MigotoCommandVmUtils::SrvStage::Compute)
 			return executor ? executor->ReadBoundSrvProperty(stage, slot, property) : DX12BoundSrvProperty(list, stage, slot, property);
-		const auto &slots = shader && executor ? executor->mComputeResources : callerResources;
 		const auto found = slots.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
 		if (found == slots.end())
 			return DX12BoundSrvProperty(list, stage, slot, property);
@@ -504,7 +500,7 @@ bool DX12CommandPhaseCurrent(UINT64 generation)
 	return generation == Store::current.poolGeneration;
 }
 
-static void RunIndirectScalarCommands(UINT64 generation, ID3D12GraphicsCommandList *computeList, std::optional<DrawDispatchNumbers> numbers,
+static void RunIndirectScalarCommands(UINT64 generation, ID3D12GraphicsCommandList *list, std::optional<DrawDispatchNumbers> numbers,
 	DrawCall type, UINT64 argumentOffset, const std::function<void()> &issueGame, const auto &runPhase)
 {
 	std::unordered_map<const DX12IndirectList *, Bunny::CommandListExecution> frames;
@@ -516,8 +512,8 @@ static void RunIndirectScalarCommands(UINT64 generation, ID3D12GraphicsCommandLi
 			vm.call.type = type;
 			vm.call.IndirectOffset = argumentOffset;
 			vm.callNumbers = numbers;
-			if (computeList) {
-				vm.resourceContext = &computeList;
+			if (list) {
+				vm.resourceContext = &list;
 				vm.shaderFilter = [](const void *ctx, size_t stage) {
 					return DX12ReadBoundShaderFilter(*static_cast<ID3D12GraphicsCommandList *const *>(ctx), stage);
 				};
@@ -539,8 +535,8 @@ static void RunIndirectScalarCommands(UINT64 generation, ID3D12GraphicsCommandLi
 		runPhase(true, frameFor, assign);
 }
 
-void DX12RunIndirectDrawCommands(const DX12IndirectDrawPlan &plan, const DX12SimulateContext &state,
-	DrawCall type, UINT64 argumentOffset, const std::function<void()> &issueGame)
+void DX12RunIndirectDrawCommands(const DX12IndirectDrawPlan &plan, ID3D12GraphicsCommandList *list,
+	const DX12SimulateContext &state, DrawCall type, UINT64 argumentOffset, const std::function<void()> &issueGame)
 {
 	const auto phase = [&](bool post, const auto &frameFor, const auto &assign) {
 		for (const auto *root : plan.roots) {
@@ -549,7 +545,7 @@ void DX12RunIndirectDrawCommands(const DX12IndirectDrawPlan &plan, const DX12Sim
 				break;
 		}
 	};
-	RunIndirectScalarCommands(plan.generation, nullptr, state.callNumbers, type, argumentOffset, issueGame, phase);
+	RunIndirectScalarCommands(plan.generation, list, state.callNumbers, type, argumentOffset, issueGame, phase);
 }
 
 void DX12RunIndirectDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
@@ -615,9 +611,8 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			vm.scissor = [](const void *ctx, unsigned slot, ParamOverrideType edge) {
 				return DX12CommandListExecutor::ReadGameScissor(static_cast<const DispatchRecording *>(ctx)->list, slot, edge);
 			};
-			vm.boundProperty = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property, bool cbv) {
-				const auto &recording = *static_cast<const DispatchRecording *>(ctx);
-				return cbv ? recording.BoundCbvProperty(stage, slot, property) : recording.BoundSrvProperty(stage, slot, property);
+			vm.boundProperty = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property, migoto::BoundView view) {
+				return static_cast<const DispatchRecording *>(ctx)->BoundProperty(stage, slot, property, view);
 			};
 			vm.resourceDeclared = DX12NamedResourceDeclared;
 			vm.resourceProperty = [](const void *ctx, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {

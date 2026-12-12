@@ -774,16 +774,16 @@ void test_constants_abort()
         "[CustomShaderAuditBadRasterEnum]\nfill=unknown\nfill=wireframe\ncull=D3D11_CULL_INVALID\ncull=none\n"
         "multisample_enable=invalid\nmultisample_enable=on\nantialiased_line_enable=invalid\nantialiased_line_enable=on\n"
         "[CustomShaderAuditDepth]\ndepth_enable=\ndepth_enable=$bias > 0\ndepth_enable=yes\n"
-        "stencil_enable=$bias < 0\nstencil_enable=off\ndepth_write_mask=D3D11_DEPTH_WRITE_MASK_ZERO\ndepth_write_mask=all\n"
+        "stencil_enable=$bias < 0\nstencil_enable=off\nstencil_ref=0\nstencil_ref=2\ndepth_write_mask=D3D11_DEPTH_WRITE_MASK_ZERO\ndepth_write_mask=all\n"
         "depth_func=\ndepth_func=d3d11_COMPARISON_always\ndepth_func=never\n"
         "stencil_read_mask=\nstencil_read_mask=0\nstencil_read_mask=ff\nstencil_write_mask=0x101\nstencil_write_mask=0\n"
         "[CustomShaderAuditBadDepth]\ndepth_enable=invalid\ndepth_enable=off\nstencil_enable=invalid\nstencil_enable=on\n"
         "depth_write_mask=bad\ndepth_write_mask=zero\ndepth_func=bad\ndepth_func=always\n"
         "stencil_read_mask=invalid\nstencil_read_mask=0\nstencil_write_mask=7z\nstencil_write_mask=0\n"
-        "[CustomShaderAuditMaskMerge]\ndepth_stencil_state_merge=true\nstencil_read_mask=7z\nstencil_write_mask=00\n"
+        "[CustomShaderAuditMaskMerge]\ndepth_stencil_state_merge=true\nstencil_read_mask=7z\nstencil_write_mask=00\nstencil_ref=invalid\nstencil_ref=0\n"
         "stencil_front=\nstencil_front=D3D11_COMPARISON_LESS_EQUAL d3d11_stencil_op_INCR_SAT invert decr extra\n"
         "stencil_front=always keep keep keep\n"
-        "[CustomShaderAuditFaceErrors]\ndepth_stencil_state_merge=true\nstencil_ref=19\nstencil_front=never invalid INCR zero\n"
+        "[CustomShaderAuditFaceErrors]\ndepth_stencil_state_merge=true\nstencil_ref=\nstencil_ref=15-$bias\nstencil_ref=0\nstencil_front=never invalid INCR zero\n"
         "stencil_back=bad replace decr_sat invalid\nstencil_back=always keep keep keep\n"
         "[CustomShaderAuditShortFace]\nstencil_enable=true\nstencil_ref=19\nstencil_back=equal zero keep\n"
         "[CustomShaderAuditOneFace]\nstencil_enable=true\nstencil_ref=19\nstencil_front=always keep keep keep\n"
@@ -835,7 +835,10 @@ void test_constants_abort()
         D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_EQUAL};
     ComPtr<ID3D11DepthStencilState> callerStencil;
     require_batch(SUCCEEDED(device.native->CreateDepthStencilState(&callerDepth, &callerStencil)), "create caller stencil state");
-    maskShader.mapped().merge_depth_stencil_states(callerStencil.Get(), 0, device.native.Get());
+    maskShader.mapped().merge_depth_stencil_states(callerStencil.Get(), 37, device.native.Get());
+    const auto& explicitZero = customShaders.at(L"customshaderauditdepth");
+    require_batch(maskShader.mapped().stencil_ref == 37 && explicitZero.stencil_ref == 0 && explicitZero.stencil_ref_mask == 0,
+        "invalid first DX11 reference inherits the caller while explicit zero replaces it");
     require_batch(maskShader.mapped().depth_stencil_state != nullptr, "merge the zero write mask into the caller stencil state");
     D3D11_DEPTH_STENCIL_DESC mergedDepth{};
     maskShader.mapped().depth_stencil_state->GetDesc(&mergedDepth);

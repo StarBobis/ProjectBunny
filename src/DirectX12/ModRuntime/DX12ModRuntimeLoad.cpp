@@ -155,9 +155,12 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 	// Delegated geometry and variable writes must run at the original statement,
 	// including the caller's explicitly phased actions.
 	std::vector<std::wstring> delegated;
-	for (const auto &[name, element] : elements)
-		if (element.gameDrawBody && (element.gameDrawBody->callsChildren || !element.gameDrawBody->assignments.empty()))
+	for (const auto &[name, element] : elements) {
+		// A caller-scoped stencil reference must stay active through nested post draws.
+		const auto &body = element.gameDrawBody;
+		if ((element.callerGraphics && element.stencilRef) || (body && (body->callsChildren || !body->assignments.empty())))
 			delegated.push_back(Bunny::IniDocumentText::ToLower(name));
+	}
 	// The flat draw executor runs only pre actions and queues named post lists.
 	// A scalar written directly in a shader's post phase needs the phased VM.
 	std::unordered_set<std::wstring> postRoots;
@@ -2057,18 +2060,19 @@ bool DX12ModRuntimeLoad(
 			for (const auto &[name, pool] : texturePools) {
 				// Constants and runtime queries share this generation's actual FIFO.
 				// A cached declaration cannot keep retired GPU views alive after F10.
-				auto read = [weak = std::weak_ptr(pool), generation = poolGeneration](float index) -> std::optional<uint32_t> {
+				auto read = [weak = std::weak_ptr(pool), generation = poolGeneration](
+					float index, Vm::PoolProperty property) -> std::optional<float> {
 					const auto current = weak.lock();
 					if (!current)
 						return {};
 					AcquireSRWLockExclusive(&gModLock);
 					// Only the incoming Constants can see the next registry before
 					// publication. Loads are serialized by gKeyFrameMutex.
-					std::optional<uint32_t> format;
+					std::optional<float> result;
 					if (generation == gReloadGeneration || generation == gReloadGeneration + 1)
-						format = current->ReadMatchFormat(index);
+						result = current->ReadProperty(index, property);
 					ReleaseSRWLockExclusive(&gModLock);
-					return format;
+					return result;
 				};
 				registry->emplace(name, Vm::PoolDeclaration{pool->size, pool->staticDestinations != nullptr, std::move(read)});
 			}

@@ -306,6 +306,7 @@ public:
 		bool requiresCallerPipeline = false;
 		std::array<float, 4> blendFactor{};
 		unsigned blendFactorMask = 0;
+		std::optional<UINT> stencilRef;
 		bool beforeOriginal = false;
 
 		static DrawCall FromAction(const Bunny::CommandListAction &action, const uint32_t *args)

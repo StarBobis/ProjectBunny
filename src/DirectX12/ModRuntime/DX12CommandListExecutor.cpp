@@ -2050,6 +2050,18 @@ static void ApplyTexturePoolReference(const Bunny::CommandListAction &action, Mi
 		DX12ForgetRecordingBufferSnapshot(list, normalized, true);
 }
 
+bool DX12CommandListExecutor::HasAliasOrTextureView(const std::wstring &name)
+{
+	if (gResourceAliases.HasAny() && gResourceAliases.Resolve(name) != name)
+		return true;
+	// Saving a texture pins its current view and removes the name from the alias table.
+	AcquireSRWLockShared(&gModLock);
+	const auto found = gLoadedResources.find(name);
+	const bool pinned = found != gLoadedResources.end() && found->second.primaryTextureView;
+	ReleaseSRWLockShared(&gModLock);
+	return pinned;
+}
+
 // A named texture reference keeps the current view even if the source name is rebound.
 bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device,
 	ID3D12GraphicsCommandList *list, DX12CustomComputeSession *session, std::optional<UINT64> generation,
@@ -2085,10 +2097,12 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 		// Unlimited aliases retain their lazy binding. A limited destination must distinguish
 		// a real buffer from an empty source before it claims an assignment.
 		const bool limited = admission && admission->limit;
-		const bool checkSource = limited || (device && list && gResourceAliases.HasAny() &&
-			gResourceAliases.Resolve(action.resource) != action.resource);
+		const bool checkSource = limited || (device && list && HasAliasOrTextureView(action.resource));
 		bool nullSource = false;
 		const bool available = checkSource && DX12NamedBufferReferenceExists(device, list, name, session, &nullSource);
+		// An undeclared source cannot replace an existing binding. A live transient buffer needs no section.
+		if (checkSource && !limited && !available && !nullSource && !DX12NamedResourceDeclared(nullptr, name, {}, false))
+			return true;
 		const bool exists = limited ? available : !nullSource &&
 			(!reference->unlessNull || (list && DX12CustomComputeBufferSnapshotSize(list, name, session)) ||
 			 (session && session->writtenTextures.contains(Bunny::IniDocumentText::ToLower(name))) ||

@@ -15,6 +15,7 @@ inline constexpr unsigned MaxCommandListDepth = 16;
 struct PhasedCommandList {
 	std::vector<CommandListAction> pre, post;
 	uint32_t sectionLocalSlot = 0;
+	bool hasLateLocals = false;
 };
 
 using ShaderDrawLists = std::unordered_map<std::wstring, PhasedCommandList>;
@@ -257,6 +258,8 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 			} else if ((!post || scope) && action.kind == Kind::LocalVariableAssignment) {
 				const auto local = MigotoCommandVmUtils::ExtractVariableName(action.key);
 				if (migoto::ValidVariableName(local)) {
+					if (branches.empty() && !body.pre.empty())
+						body.hasLateLocals = true;
 					auto &slot = branches.empty() ? body.sectionLocalSlot : branches.back();
 					if (!slot)
 						slot = ++localSlots;
@@ -329,9 +332,40 @@ public:
 	CpuListCallScope(const CpuListCallScope &) = delete;
 	CpuListCallScope &operator=(const CpuListCallScope &) = delete;
 	explicit CpuListCallScope(CommandListExecution &body) : body(body) { body.running = true; }
-	~CpuListCallScope() { body.running = false; }
+	~CpuListCallScope()
+	{
+		// An abort may skip declarations whose values a later post still needs.
+		if (pending && !pending->empty())
+			body.vm.localScopes[section].merge(*pending);
+		body.running = false;
+	}
+
+	void DeferLocals()
+	{
+		auto &scopes = body.vm.localScopes;
+		if (scopes.empty() || scopes.back().empty())
+			return;
+		// Draw frames may inherit outer scopes. An abort can leave an open arm above this one.
+		section = scopes.size() - 1;
+		pending.emplace(std::move(scopes.back()));
+		scopes.back().clear();
+	}
+
+	void BindLocal(const CommandListAction &action)
+	{
+		if (!pending || pending->empty() || !body.vm.branches.empty())
+			return;
+		auto name = MigotoCommandVmUtils::ExtractVariableName(action.key);
+		if (!action.iniNamespace.empty())
+			name = migoto::NamespacedVariable(name, action.iniNamespace);
+		if (auto node = pending->extract(name))
+			body.vm.localScopes[section].insert(std::move(node));
+	}
+
 private:
 	CommandListExecution &body;
+	size_t section = 0;
+	std::optional<std::unordered_map<std::wstring, double>> pending;
 };
 
 struct RunNamedCpuChild {
@@ -383,8 +417,13 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 	body.vm.UnwindBranches();
 	if (post)
 		body.branchLocals.BeginPost(body.vm, commands);
-	else
+	else {
 		body.branchLocals.Clear();
+		// Repeated calls keep local values, but their names become visible
+		// only at the declaration, including in their own initializer.
+		if (commands.hasLateLocals)
+			executing.DeferLocals();
+	}
 	const auto abortPhase = [&] {
 		if (!post)
 			body.branchLocals.SaveOpen(body.vm);
@@ -411,6 +450,8 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 			if (!invoke(action, post, run, body.vm))
 				return abortPhase();
 		} else {
+			if (action.kind == CommandListActionKind::LocalVariableAssignment)
+				executing.BindLocal(action);
 			apply(body.vm, action);
 		}
 	}

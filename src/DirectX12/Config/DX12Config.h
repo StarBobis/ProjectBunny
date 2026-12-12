@@ -1030,7 +1030,7 @@ static bool IsRenderStateKey(const std::wstring &value)
 		value == L"sample_mask" || value == L"alpha_to_coverage" || value == L"depth_enable" || value == L"depth_write_mask" ||
 		value == L"depth_func" || value == L"depth_clip_enable" || value == L"stencil_enable" ||
 		value == L"stencil_read_mask" || value == L"stencil_write_mask" ||
-		value == L"stencil_front" || value == L"stencil_back" ||
+		value == L"stencil_front" || value == L"stencil_back" || value == L"stencil_ref" ||
 		value == L"depth_bias" || value == L"depth_bias_clamp" || value == L"slope_scaled_depth_bias" ||
 		value == L"multisample_enable" || value == L"antialiased_line_enable" ||
 		value.starts_with(L"blend_factor[");
@@ -3092,14 +3092,20 @@ struct FileTexturePool {
 		return nullptr;
 	}
 
-	uint32_t ReadMatchFormat(float index)
+	float ReadProperty(float index, MigotoCommandVmUtils::PoolProperty property)
 	{
 		const auto slot = fifo ? fifo->Select(index, false) : migoto::RingPoolSlot(index, size);
+		if (property == MigotoCommandVmUtils::PoolProperty::Index) {
+			// A FIFO miss reads the template (-1). An invalid Ring index has no resource (-3).
+			if (!slot)
+				return fifo ? -1.f : -3.f;
+			return static_cast<float>(*slot);
+		}
 		if (!slot && !fifo)
-			return UINT32_MAX;
+			return ResourcePropertyResult::UNKNOWN;
 		uint32_t format;
 		ReadSlot(slot, format);
-		return format;
+		return format == UINT32_MAX ? ResourcePropertyResult::UNKNOWN : static_cast<float>(format);
 	}
 };
 

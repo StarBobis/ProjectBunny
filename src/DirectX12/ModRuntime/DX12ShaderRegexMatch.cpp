@@ -243,7 +243,7 @@ bool MatchInstructions(ShaderMatchWork &shader, std::vector<byte_t> &bytes, uint
 		std::sort(gameGroups.begin(), gameGroups.end());
 		if (cacheable && *edited != original && DxilCodeChanged(original, *edited, shader.insertedModuleData)) {
 			std::string diagnostics;
-			const auto result = DX12AssembleDxilReplacement(bytes, *edited, diagnostics);
+			const auto result = DX12AssembleDxilReplacement(bytes, *edited, diagnostics, original);
 			if (result) {
 				const auto *begin = static_cast<const uint8_t *>(result->GetBufferPointer());
 				std::vector<uint8_t> bytecode(begin, begin + result->GetBufferSize());

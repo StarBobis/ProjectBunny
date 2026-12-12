@@ -4,6 +4,7 @@
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
 #include <d3d11.h>
+#include <cstring>
 
 class DX12ResourceDumpBufferTextUtils
 {
@@ -124,11 +125,6 @@ public:
 			task.binding.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
 	}
 
-	static char GenericBufferType(const DumpTask &task)
-	{
-		return BindingIsConstantBuffer(task) ? 'c' : '?';
-	}
-
 	static int GenericBufferIndex(const DumpTask &task)
 	{
 		if (task.sourceKind != DumpTaskSource::Descriptor)
@@ -157,28 +153,27 @@ public:
 		if (stride)
 			fprintf(file, "stride: %u\n", stride);
 
-		const char components[] = "xyzw";
-		const char type = GenericBufferType(task);
+		// The readback already starts at sourceOffset. Keep absolute register
+		// coordinates and emit only whole, naturally aligned floats in the view.
+		const UINT64 skip = (sizeof(float) - offset % sizeof(float)) % sizeof(float);
+		if (task.copyBytes <= skip)
+			return true;
+		const UINT64 firstWord = offset / sizeof(float) + (skip != 0);
+		UINT64 wordCount = (task.copyBytes - skip) / sizeof(float);
+		if (task.sourceKind == DumpTaskSource::Resource)
+			wordCount -= wordCount % 4; // Named dumps use complete float4 registers.
+
+		const char *type = BindingIsConstantBuffer(task) ? "cb" : "buf";
 		const int index = GenericBufferIndex(task);
-		const UINT64 registerBase = offset / 16;
-		for (UINT64 row = 0; row + 16 <= task.copyBytes; row += 16) {
-			const float *values = reinterpret_cast<const float*>(data + row);
-			const UINT64 registerIndex = registerBase + row / 16;
-			UINT componentStart = 0;
-			if (row == 0)
-				componentStart = static_cast<UINT>((offset % 16) / 4);
-			for (UINT component = componentStart; component < 4; ++component) {
-				if (index == -1) {
-					fprintf(file, "buf[%llu].%c: %.9g\n",
-						static_cast<unsigned long long>(registerIndex),
-						components[component], values[component]);
-				} else {
-					fprintf(file, "%cb%i[%llu].%c: %.9g\n",
-						type, index,
-						static_cast<unsigned long long>(registerIndex),
-						components[component], values[component]);
-				}
-			}
+		for (UINT64 i = 0; i < wordCount; ++i) {
+			float value;
+			std::memcpy(&value, data + skip + i * sizeof(value), sizeof(value));
+			const UINT64 word = firstWord + i;
+			const char component = "xyzw"[word % 4];
+			if (index == -1)
+				fprintf(file, "buf[%llu].%c: %.9g\n", word / 4, component, value);
+			else
+				fprintf(file, "%s%i[%llu].%c: %.9g\n", type, index, word / 4, component, value);
 		}
 		return true;
 	}

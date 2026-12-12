@@ -67,7 +67,7 @@ endif
 
 上述三种已登记的签名支持 ShaderOverride 和 ShaderRegex 中的标量赋值、条件分支和 `run = CommandList…`。默认在每次录制时运行一次 pre，在游戏 API 返回后运行一次 post。即使实际执行零条命令，这两个阶段也会运行。签名未知时，两者都跳过。
 
-表达式可读取变量、`draw_type`、`draw_number`、`dispatch_number` 和 `indirect_offset`。间接派发还可读取 `cs` 和三个线程组数。间接绘制还可读取 `vertex_count`、`index_count`、`instance_count`、`first_vertex`、`first_index` 和 `first_instance`。录制时不回读 GPU 参数，因此这些几何参数和线程组数均为 0。
+表达式可读取变量、`draw_type`、`draw_number`、`dispatch_number` 和 `indirect_offset`。间接派发还可读取 `cs` 和三个线程组数。间接绘制可用 `vs`、`hs`、`ds`、`gs`、`ps` 读取[当前图形阶段的着色器索引](./shaders#在命令列表中读取另一个阶段的着色器)，也可读取 `vertex_count`、`index_count`、`instance_count`、`first_vertex`、`first_index` 和 `first_instance`。录制时不回读 GPU 参数，因此这些几何参数和线程组数均为 0。
 
 间接调用中的命名列表也遵守[命令列表](./command-lists.md)的变量作用域。赋值只能写入当前可见的局部变量或已声明且未锁定的全局变量。pre 和 post 分别判断条件，局部变量在 post 中从声明处开始可见，仅在本次调用的两个阶段之间传递。
 

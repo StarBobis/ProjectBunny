@@ -107,7 +107,7 @@ ResourceSelected = ref ResourceVariantA
 
 缓冲区别名指向目标名称。`ResourceA = ref ResourceA` 保留当前引用或快照。`ResourceA = copy recording ResourceA` 重新复制当前内容，生成只读快照。
 
-在绘制命令中替换已有缓冲区别名时，`copy`、省略 `copy` 的普通赋值和 `ref` 遇到已确认的空资源都会清空别名。写上 `unless_null` 可保留原目标。显式写 `null` 始终清空目标，即使同时写了 `unless_null`。
+在绘制命令中，`copy`、省略 `copy` 的普通赋值和 `ref` 遇到已确认的空资源，都会清空目标原有的缓冲区别名或纹理视图。加上 `unless_null` 可以保留目标。显式写 `null` 始终清空目标，即使同时写了 `unless_null`。
 
 ```ini
 [ResourceSelectedBuffer]
@@ -126,7 +126,9 @@ ResourceSelectedBuffer = copy ResourceEmpty unless_null
 ResourceSelectedBuffer = copy ResourceEmpty
 ```
 
-未设置复制次数上限时，复制未声明的名称、尚未写入的录制缓冲区，或与目标布局不兼容的非空缓冲区，都会保留已有缓冲区别名。复制未声明的名称后，同一次命令列表内的属性查询仍会读到失败值 `-2`。请使用 `null` 明确解除引用。
+上例中的 `[ResourceEmpty]` 已声明，但没有内容。若把它声明为 `type = Buffer`、`format = R32_UINT`、`byte_width = 0`，它也是空源。执行 `ResourceSelected = copy ResourceEmpty` 会清空前例保存的纹理视图。声明了 `filename` 但文件缺失的纹理也按空源处理。
+
+未设置复制次数上限时，若 `ResourceMissing` 既没有资源段，也没有可用的临时资源，`ref ResourceMissing` 和 `copy ResourceMissing` 都会保留已有缓冲区别名或纹理视图。若 `copy ResourceMissing` 未加 `unless_null`，同一命令列表内紧接着读取目标的 `->size` 会得到失败值 `-2`。复制尚未写入的录制缓冲区或与目标布局不兼容的非空缓冲区，也会保留原有缓冲区别名。请使用 `null` 明确解除引用。
 
 用 `max_copies_per_frame` 限制同一帧内向一个命名资源赋值的次数。例如，下列配置每帧只允许一次非空来源的引用或复制，多处命令共用这个次数。
 
@@ -267,7 +269,7 @@ post run = CustomShaderShow
 
 ### 在命令中读取池容量
 
-`PoolPaint->Size` 和 `#PoolPaint` 都返回池声明的槽位数。Static、Ring、FIFO 文件纹理池在第一次写入前即可查询。查询不会加载模板纹理、占用槽位或改变 FIFO 的淘汰顺序。F10 重载后，命令读取新配置的容量。
+`PoolPaint->Size`、`#PoolPaint` 和不带下标的 `PoolPaint->Index` 都返回池声明的槽位数。Static、Ring、FIFO 文件纹理池在第一次写入前即可查询。查询不会加载模板纹理、占用槽位或改变 FIFO 的淘汰顺序。F10 重载后，命令读取新配置的容量。
 
 ```ini
 [Constants]
@@ -287,7 +289,23 @@ endif
 
 池容量由 `pool_size` 决定。纹理的 `width`、`height`、`mips` 和数组层数 `array` 或 `array_size` 都不会改变槽位数。
 
-DX12 的这个查询用于整池。DX11 中 `#PoolPaint[$id]` 表示所选物理槽，`PoolPaint[$id]->Size` 表示元素的资源字节数，这两个按元素查询仍待迁移。
+### 查询物理槽号
+
+`#PoolPaint[$id]` 和 `PoolPaint[$id]->Index` 返回从 0 开始的物理槽号。查询不会加载纹理。槽号 0 有效，判断是否选中槽位可用 `>= 0`。DX11 的 `PoolPaint[$id]->Size` 查询元素的资源字节数，DX12 尚未支持。
+
+```ini
+[PoolPaint]
+pool_size = 3
+pool_index_type = ring
+
+[Present]
+local $id = -1.9
+local $slot = #PoolPaint[$id]
+```
+
+上例先向零截断到 -1，再循环到槽 2。Ring 下标为 NaN 或无穷值时返回 -3。Static 只接受有限浮点数字面量。
+
+FIFO 查询已登记的 UID 时返回其槽号，默认查询缺失 UID 时返回 -1。设置 `pool_allocate_slot_on_missing = 1` 后，缺失 UID 会占用下一槽，池满时会淘汰旧 UID。清空槽内容会保留 UID 对应关系，F10 重载时重新建立映射。
 
 ### 查询池中纹理的匹配格式
 

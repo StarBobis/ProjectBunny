@@ -249,12 +249,13 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 		port.state.Gamepad.wButtons = 0;
 		present();
 	}
-	load("$presses=28\n$presses=#PoolPaint[0]\n$presses=PoolPaint[0]->Size\n$presses=PoolPaint->Width\n"
+	load("$presses=28\n$paint=#PoolPaint[0]\n$presses=#PoolPaint[*]\n$presses=PoolPaint[0]->Size\n$presses=PoolPaint->Width\n"
 		"$presses=#PoolQueue\n$presses=#PoolSpatial\n$presses=#PoolBuffer\n"
 		"$releases=#PoolSetting\n[PoolSpatial]\npool_index_type=spatial\n[PoolBuffer]\ntype=buffer\n"
 		"[PoolSetting]\npool_size=#PoolPaint\n", DX12ModLoadReason::UserReload);
+	Require(vm.Evaluate(L"$paint") == 0, "a valid pool index can assign physical slot zero");
 	Require(vm.Evaluate(L"$presses") == 28 && vm.Evaluate(L"$releases") == 1,
-		"retired, unsupported and indexed pools leave the assignment intact and static settings use their default");
+		"retired pools, unsupported types and invalid members leave the assignment intact and static settings use their default");
 	load("[PoolOne]\npool_index_type=fifo\npool_size=1\npool_allocate_slot_on_missing=1\nfilename=pool-default.dds\n"
 		"[Present]\nPoolOne[47]=ref ResourcePaint\n$presses=#PoolOne\nResourceSelected=ref PoolOne[47]\n"
 		"post run=CustomShaderShow\n", DX12ModLoadReason::UserReload);

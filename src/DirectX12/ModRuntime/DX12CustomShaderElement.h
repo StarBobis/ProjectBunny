@@ -147,6 +147,7 @@ public:
 	std::optional<float> slopeScaledDepthBias;
 	std::optional<bool> depthEnable;
 	std::optional<bool> stencilEnable;
+	std::optional<unsigned> stencilRef;
 	std::optional<unsigned char> stencilReadMask;
 	std::optional<unsigned char> stencilWriteMask;
 	std::optional<DX12CustomShaderStencilFace> stencilFront, stencilBack;
@@ -315,6 +316,13 @@ public:
 		out->alphaToCoverage = readBool(L"alpha_to_coverage");
 		out->depthEnable = readBool(L"depth_enable");
 		out->stencilEnable = readBool(L"stencil_enable");
+		const auto reference = firstSetting(L"stencil_ref");
+		if (reference != out->stateLines.end()) {
+			out->stencilRef = MigotoCommandVmUtils::ReadStaticIniInteger(
+				MigotoIniCommandListUtils::ToLower(reference->second), out->iniNamespace, context.huntingMode, context.declarations);
+			if (!out->stencilRef && context.warnings)
+				context.warnings->push_back(config.sourcePath + L" [" + config.section + L"] invalid stencil_ref=" + reference->second);
+		}
 		const auto writeMask = enumSetting(L"depth_write_mask", L"d3d11_depth_write_mask_");
 		if (writeMask == L"zero" || writeMask == L"all")
 			out->depthWriteAll = writeMask == L"all";

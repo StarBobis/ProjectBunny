@@ -1,7 +1,10 @@
 #include "DX12DxilDisassembly.h"
 #include "DX12ShaderModelParse.h"
 #include <algorithm>
+#include <d3d12shader.h>
 #include <map>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -41,6 +44,125 @@ bool ReadParts(IDxcContainerReflection *reflection, IDxcBlob *container, Parts &
 bool RegeneratedPart(UINT32 kind)
 {
 	return kind == DXC_PART_DXIL || kind == DXC_PART_REFLECTION_DATA || kind == DXC_PART_SHADER_HASH;
+}
+
+std::string_view MetadataBlock(std::string_view listing)
+{
+	const auto start = listing.find("\n!");
+	return start == listing.npos ? std::string_view{} : listing.substr(start + 1);
+}
+
+// DXC can report the element type's size while the driver uses the stride
+// recorded in !dx.resources. Follow the actual references, since assembly
+// can renumber metadata nodes or replace a null list with an empty one.
+bool ResourceStrides(const Parts &parts, std::string_view text, std::vector<std::string> &strides)
+{
+	ComPtr<IDxcBlobUtf8> listing;
+	if (text.empty()) {
+		const auto &program = parts.at(DXC_PART_DXIL);
+		listing = DX12DisassembleDxil({static_cast<const uint8_t *>(program->GetBufferPointer()), program->GetBufferSize()});
+		if (!listing)
+			return false;
+		text = MetadataBlock({listing->GetStringPointer(), listing->GetStringLength()});
+	}
+	if (text.empty())
+		return false;
+	std::unordered_map<std::string_view, std::string_view> nodes;
+	while (!text.empty()) {
+		const auto end = text.find_first_of("\r\n");
+		const auto line = text.substr(0, end);
+		text.remove_prefix(end == text.npos ? text.size() : end + 1);
+		if (line.starts_with('!') && line.ends_with('}')) {
+			const auto split = line.find(" = !{");
+			if (split != line.npos)
+				nodes.emplace(line.substr(0, split), line.substr(split + 5, line.size() - split - 6));
+		}
+	}
+	nodes.emplace("null", "");
+	const auto take = [](std::string_view &args) {
+		const auto end = args.find(", ");
+		const auto id = args.substr(0, end);
+		args.remove_prefix(end == args.npos ? args.size() : end + 2);
+		return id;
+	};
+	const auto root = nodes.find("!dx.resources");
+	if (root == nodes.end() || !nodes.contains(root->second))
+		return false;
+	auto resources = nodes.at(root->second);
+	// The first two resource lists are SRVs and UAVs. Their final operand
+	// is either null or the extended view properties, including stride.
+	for (unsigned list = 0; list < 2; ++list) {
+		const auto group = take(resources);
+		if (!nodes.contains(group))
+			return false;
+		auto entries = nodes.at(group);
+		while (!entries.empty()) {
+			const auto entry = nodes.find(take(entries));
+			if (entry == nodes.end())
+				return false;
+			const auto record = entry->second;
+			const auto last = record.rfind(", ");
+			if (last == record.npos)
+				return false;
+			const auto properties = nodes.find(record.substr(last + 2));
+			if (properties == nodes.end())
+				return false;
+			auto fields = properties->second;
+			std::string_view stride;
+			while (!fields.empty()) {
+				const auto tag = take(fields);
+				if (fields.empty())
+					return false;
+				const auto value = take(fields);
+				if (tag == "i32 1") { // DXIL structured buffer stride
+					if (!stride.empty() && stride != value)
+						return false;
+					stride = value;
+				}
+			}
+			strides.emplace_back(stride);
+		}
+	}
+	return !strides.empty();
+}
+
+// PSV can be identical for structured buffers with different element strides.
+// Reflect the executable program itself, including when the optional STAT part was stripped.
+bool SameResourceBindings(IDxcUtils *utils, const Parts &original, const Parts &edited,
+	std::string_view originalListing = {}, std::string_view editedListing = {})
+{
+	const auto reflect = [utils](const Parts &parts, ComPtr<ID3D12ShaderReflection> &reflection, D3D12_SHADER_DESC &desc) {
+		const auto &program = parts.at(DXC_PART_DXIL);
+		const DxcBuffer data{program->GetBufferPointer(), program->GetBufferSize(), DXC_CP_ACP};
+		return SUCCEEDED(utils->CreateReflection(&data, IID_PPV_ARGS(&reflection))) && reflection &&
+			SUCCEEDED(reflection->GetDesc(&desc));
+	};
+	ComPtr<ID3D12ShaderReflection> game, patch;
+	D3D12_SHADER_DESC before{}, after{};
+	if (!reflect(original, game, before) || !reflect(edited, patch, after) || before.BoundResources != after.BoundResources)
+		return false;
+	bool structured = false;
+	for (UINT i = 0; i < before.BoundResources; ++i) {
+		D3D12_SHADER_INPUT_BIND_DESC a{}, b{};
+		// NumSamples carries the structure stride for structured SRVs and UAVs.
+		if (FAILED(game->GetResourceBindingDesc(i, &a)) || FAILED(patch->GetResourceBindingDesc(i, &b)) ||
+			a.Type != b.Type || a.Space != b.Space || a.BindPoint != b.BindPoint || a.BindCount != b.BindCount ||
+			a.Dimension != b.Dimension || a.ReturnType != b.ReturnType || a.NumSamples != b.NumSamples)
+			return false;
+		structured |= a.Type == D3D_SIT_STRUCTURED || a.Type == D3D_SIT_UAV_RWSTRUCTURED ||
+			a.Type == D3D_SIT_UAV_APPEND_STRUCTURED || a.Type == D3D_SIT_UAV_CONSUME_STRUCTURED ||
+			a.Type == D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER;
+	}
+	if (!structured)
+		return true;
+	// Matching already has the canonical game listing. Instruction-only
+	// replacements retain its entire metadata block byte for byte.
+	const auto metadata = MetadataBlock(originalListing);
+	if (!metadata.empty() && metadata == MetadataBlock(editedListing))
+		return true;
+	std::vector<std::string> gameStrides, patchStrides;
+	return ResourceStrides(original, metadata, gameStrides) && ResourceStrides(edited, {}, patchStrides) &&
+		gameStrides == patchStrides;
 }
 
 // F9 text omits root signatures and private data. Everything else outside
@@ -88,7 +210,7 @@ bool RetailSignature(std::span<const uint8_t> bytes)
 }
 
 Microsoft::WRL::ComPtr<IDxcBlob> DX12AssembleDxilReplacement(std::span<const uint8_t> original,
-	std::string_view listing, std::string &diagnostics)
+	std::string_view listing, std::string &diagnostics, std::string_view originalListing)
 {
 	const auto create = DX12DxilToolFactory();
 	const auto validator = SigningValidator();
@@ -139,6 +261,10 @@ Microsoft::WRL::ComPtr<IDxcBlob> DX12AssembleDxilReplacement(std::span<const uin
 			diagnostics = "DXIL validator returned a container without a retail signature";
 			return {};
 		}
+		if (!SameResourceBindings(utils.Get(), before, after, originalListing, listing)) {
+			diagnostics = "edited shader changes resource bindings or their view layout, or reflection failed";
+			return {};
+		}
 	}
 	return signedContainer;
 }
@@ -172,5 +298,5 @@ bool DX12ValidateCachedDxilReplacement(std::span<const uint8_t> original, std::s
 	std::string diagnostics;
 	const auto verified = Finish(hr, op, "cached DXIL validation failed", diagnostics);
 	return verified && verified->GetBufferSize() == cached.size() &&
-		!memcmp(verified->GetBufferPointer(), cached.data(), cached.size());
+		!memcmp(verified->GetBufferPointer(), cached.data(), cached.size()) && SameResourceBindings(utils.Get(), before, after);
 }

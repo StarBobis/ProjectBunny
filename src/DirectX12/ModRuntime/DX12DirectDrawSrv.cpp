@@ -1062,6 +1062,7 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 class DX12DirectDrawBatch
 {
 public:
+	bool tablesOnly = false;
 	std::shared_ptr<const Variant> pipeline;
 	ComPtr<ID3D12PipelineState> original;
 	std::vector<OriginalGraphicsTable> originalTables;
@@ -1272,6 +1273,11 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	if (runtime->boundReplacement)
 		return reject("Rm.DirectDrawSrvShaderReplacement");
 	DX12ModFlushDrawSrvReplacement(list);
+	const auto &observed = runtime->srvObservations[0];
+	const auto epoch = DX12HotPathState::srvPropertyEpoch[0].load(std::memory_order_relaxed);
+	if (!observed.HasSignature(epoch) || !observed.heap)
+		return reject("Rm.DirectDrawSrvUnobservedTable");
+	const auto unobserved = runtime->graphicsRootTableValidMask & ~observed.roots;
 	static thread_local CommandListBindingState snapshot;
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawSnapshotBindings);
@@ -1299,6 +1305,8 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 				return reject("Rm.DirectDrawSrvMissingResource");
 			if (patch.binding.tableHeap != snapshot.cbvSrvUavHeap)
 				return reject("Rm.DirectDrawSrvHeapChanged");
+			if (unobserved & (UINT64{1} << patch.binding.rootParameterIndex))
+				return reject("Rm.DirectDrawSrvUnobservedTable");
 			const auto &table = snapshot.graphicsTables[patch.binding.rootParameterIndex];
 			if (!table.valid || table.baseDescriptor.ptr != patch.binding.tableGpuStart.ptr)
 				return reject("Rm.DirectDrawSrvTableChanged");
@@ -1321,6 +1329,17 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	auto result = std::make_shared<DX12DirectDrawBatch>();
 	result->pipeline = pipeline;
 	result->original = snapshot.pipelineState;
+	if (unobserved) {
+		// A signature switch would replay tables last seen before F10.
+		// A validated one-slot table can be redirected in place without
+		// disturbing any of the game's other root arguments.
+		for (const auto &slot : pipeline->slots) {
+			if (slot.targetRoot != slot.key.root || slot.key.offset)
+				return reject("Rm.DirectDrawSrvUnobservedTable");
+			result->originalTables.push_back({slot.key.root, snapshot.graphicsTables[slot.key.root].baseDescriptor});
+		}
+		result->tablesOnly = true;
+	}
 	result->replacements.resize(patches.size());
 	std::vector<ComPtr<ReservedSrvEntry>> slotLeases;
 	slotLeases.reserve(keys.size());
@@ -1341,7 +1360,8 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 			result->replacements[draw].push_back(handle);
 		}
 	}
-	result->CaptureOriginalArguments(snapshot);
+	if (!result->tablesOnly)
+		result->CaptureOriginalArguments(snapshot);
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawRetainBindings);
 		RetainPreSkinDescriptorHeapForCommandList(list, snapshot.cbvSrvUavHeap);
@@ -1386,7 +1406,7 @@ void DX12BindDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDr
 {
 	DX12_PROF_STAGE_SCOPE(DirectDrawBind);
 	DX12InternalReplayScope internalReplay;
-	if (draw == 0) {
+	if (draw == 0 && !batch.tablesOnly) {
 		{
 			DX12_PROF_STAGE_SCOPE(DirectDrawSetPipelineState);
 			list->SetPipelineState(batch.pipeline->pso.Get());
@@ -1411,6 +1431,10 @@ void DX12RestoreDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12Direc
 {
 	DX12_PROF_STAGE_SCOPE(DirectDrawRestore);
 	DX12InternalReplayScope internalReplay;
+	if (batch.tablesOnly) {
+		batch.ApplyOriginalArguments(list);
+		return;
+	}
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawRestorePipelineState);
 		list->SetPipelineState(batch.original.Get());

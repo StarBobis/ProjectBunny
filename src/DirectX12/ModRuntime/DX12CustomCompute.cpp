@@ -2878,11 +2878,12 @@ static ComPtr<ID3D12Resource> AcquireRootBuffer(ID3D12Device *device, D3D12_GPU_
 	return resource;
 }
 
-float DX12BoundCbvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage,
-	UINT slot, migoto::ResourceProperty property, const DX12DispatchSlotMap &assignments)
+float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage,
+	UINT slot, migoto::ResourceProperty property, migoto::BoundView kind, const DX12DispatchSlotMap &assignments)
 {
+	const auto type = kind == migoto::BoundView::Uav ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
 	if (stage == Bunny::CommandListShaderStage::Compute) {
-		const auto assigned = assignments.find({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot});
+		const auto assigned = assignments.find({type, slot});
 		if (assigned != assignments.end()) {
 			// The physical view is prepared only when the dispatch is issued. Do not
 			// expose the old game window as the window of a pending substitution.
@@ -2892,9 +2893,24 @@ float DX12BoundCbvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list
 	}
 	std::vector<DX12CurrentShaderResourceBinding> bindings;
 	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
-	const auto *binding = DX12FindObservedBinding(list, stage, slot, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, state, bindings);
+	const auto *binding = DX12FindObservedBinding(list, stage, slot, type, state, bindings);
 	if (!binding)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	if (kind == migoto::BoundView::Uav) {
+		if (binding->rootDescriptor) {
+			DX12BufferResourceSummary allocation{};
+			const auto resource = DX12AcquireObservedBuffer(device, list, binding->gpuVirtualAddress, allocation);
+			return DX12ViewProperty(resource.Get(), DXGI_FORMAT_UNKNOWN, property);
+		}
+		// The counter is independent of the data allocation. Use one descriptor write
+		// for the identity, view format and structured stride, even after a heap copy.
+		const auto &view = binding->descriptor;
+		if (!binding->hasDescriptor || view.kind != DescriptorKind::UAV)
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		ComPtr<ID3D12Resource> resource;
+		resource.Attach(DX12AcquireTrackedViewResource(view.resource, view.viewResourceGeneration));
+		return DX12ViewProperty(resource.Get(), static_cast<DXGI_FORMAT>(view.viewFormat), property, view.structureByteStride);
+	}
 
 	auto address = binding->gpuVirtualAddress;
 	UINT viewBytes = 0;

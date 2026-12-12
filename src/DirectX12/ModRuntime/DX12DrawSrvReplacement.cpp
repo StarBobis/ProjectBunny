@@ -3,7 +3,25 @@
 #include "DX12ModRuntimeInternal.h"
 #include "DX12DirectDrawSrv.h"
 
-
+// A mirror swaps heaps and restores every bound table, including untouched
+// siblings. An F10 observation gap can leave one of those handles stale.
+static bool PrepareDrawSrvMirror(ID3D12GraphicsCommandList *list)
+{
+	const auto epoch = DX12HotPathState::srvPropertyEpoch[0].load(std::memory_order_relaxed);
+	if (!(epoch & 1))
+		return true;
+	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+	if (!state || !state->graphicsRootTableValidMask)
+		return true;
+	const auto &observed = state->srvObservations[0];
+	if (observed.HasSignature(epoch) && observed.heap && !(state->graphicsRootTableValidMask & ~observed.roots))
+		return true;
+	if (list->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+		return true;
+	// Preserve the failed-apply contract before resuming the original draw.
+	DX12ModFlushDrawSrvReplacement(list);
+	return false;
+}
 
 bool DX12ModApplyDrawSrvReplacement(
 	ID3D12GraphicsCommandList *commandList,
@@ -11,7 +29,8 @@ bool DX12ModApplyDrawSrvReplacement(
 	bool executeOriginalDraw)
 {
 	if (!commandList || !replacement || replacement->drawSrvPatches.empty() ||
-		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy))
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) ||
+		!PrepareDrawSrvMirror(commandList))
 		return false;
 	ID3D12Device *device = AcquireModDevice(commandList);
 	if (!device)
@@ -101,7 +120,7 @@ bool DX12ModPrepareOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
 		if (useLegacy)
 			DX12_PROF_COUNT("Rm.DirectDrawSrvFallbacks");
 	}
-	const bool prepared = useLegacy &&
+	const bool prepared = useLegacy && PrepareDrawSrvMirror(commandList) &&
 		DX12DrawSrvReplacementUtils::PrepareOrderedBatch(device, commandList, patches, batch);
 	device->Release();
 	return prepared;

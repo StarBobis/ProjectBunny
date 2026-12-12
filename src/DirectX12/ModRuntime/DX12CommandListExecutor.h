@@ -408,10 +408,11 @@ public:
 		mVm.scissor = [](const void *context, unsigned slot, ParamOverrideType edge) {
 			return ReadGameScissor(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, slot, edge);
 		};
-		mVm.boundProperty = [](const void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property, bool cbv) {
+		mVm.boundProperty = [](const void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, migoto::ResourceProperty property, migoto::BoundView view) {
 			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
-			return cbv ? DX12BoundCbvProperty(executor.mDevice, executor.mCommandList, stage, slot, property, executor.mComputeResources) :
-				executor.ReadBoundSrvProperty(stage, slot, property);
+			if (view == migoto::BoundView::Srv)
+				return executor.ReadBoundSrvProperty(stage, slot, property);
+			return DX12BoundCbvOrUavProperty(executor.mDevice, executor.mCommandList, stage, slot, property, view, executor.mComputeResources);
 		};
 		mVm.resourceDeclared = DX12NamedResourceDeclared;
 		mVm.resourceProperty = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {
@@ -717,7 +718,7 @@ public:
 		if (!mCallerGraphicsStates.empty()) {
 			observedDynamicCommandState = true;
 			draw.requiresCallerPipeline = std::any_of(mCallerGraphicsStates.begin(), mCallerGraphicsStates.end(),
-				[](const auto *state) { return state->hasStage[4]; });
+				[](const auto *state) { return state->hasStage[4] || state->stencilRef.has_value(); });
 			const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
 			if (runtime) {
 				draw.callerPipeline = DX12ResolveCallerGraphicsPipeline(runtime->pipelineState, runtime->boundReplacement.get(),
@@ -729,6 +730,8 @@ public:
 								draw.blendFactor[i] = state->blendFactor[i];
 						}
 						draw.blendFactorMask |= state->blendFactorMask;
+						if (state->stencilRef)
+							draw.stencilRef = state->stencilRef;
 					}
 				} else if (!draw.requiresCallerPipeline) {
 					draw.callerPipeline = mActiveLayoutPipeline;
@@ -864,6 +867,11 @@ public:
 		return !bindings.empty();
 	}
 
+	static const char *GraphicsSrvPatchSource(const Bunny::CommandListTarget &target)
+	{
+		return target.stage == Bunny::CommandListShaderStage::Pixel ? "ps-t" : "vs-t";
+	}
+
 	// A null assignment needs a real descriptor of the destination's type.
 	void QueueGraphicsSrv(const Bunny::CommandListTarget &target, const std::wstring &name,
 		const std::shared_ptr<const DX12TextureView> &view)
@@ -874,13 +882,12 @@ public:
 		if (!CurrentGraphicsSrvBindings(target, native))
 			return;
 		std::vector<DX12DrawSrvPatchRequest> requests;
-		const bool pixel = target.stage == Bunny::CommandListShaderStage::Pixel;
 		for (const auto &binding : native) {
 			if (!DX12DrawSrvReplacementUtils::BindingCanBePatched(binding))
 				continue;
 			auto selected = view ? view : DX12DrawTextureCaptureUtils::NullView(mDevice, mCommandList,
 				target, binding.hasDescriptor ? &binding.descriptor : nullptr, mReloadGeneration);
-			DX12DrawSrvReplacementUtils::AddOrReplaceRequest(binding, selected, name, false, pixel ? "ps-t" : "vs-t", &requests);
+			DX12DrawSrvReplacementUtils::AddOrReplaceRequest(binding, selected, name, false, GraphicsSrvPatchSource(target), &requests);
 		}
 		if (!requests.empty())
 			DX12DrawSrvReplacementUtils::QueueRequests(requests, &WritableOrderedSrvPatches());
@@ -926,7 +933,13 @@ public:
 		const auto discardSlotPatch = [&] {
 			if (!graphicsSrv)
 				return;
-			const auto matches = [this, &target](const auto &p) { return OrderedPatchMatches(p, target); };
+			const auto matches = [this, &target](const auto &p) {
+				// An ordinary ALL table can still carry another stage's last write.
+				if (p.binding.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL &&
+					p.layoutOnlyStage == D3D12_SHADER_VISIBILITY_ALL && p.source != GraphicsSrvPatchSource(target))
+					return false;
+				return OrderedPatchMatches(p, target);
+			};
 			if (mOrderedGraphicsSrvPatches && std::any_of(mOrderedGraphicsSrvPatches->begin(), mOrderedGraphicsSrvPatches->end(), matches))
 				std::erase_if(WritableOrderedSrvPatches(), matches);
 		};
@@ -985,6 +998,8 @@ public:
 		stored = std::move(assigned);
 		if (graphicsSrv && stored.texture)
 			QueueGraphicsSrv(target, selectedName, stored.texture);
+		else if (graphicsSrv)
+			discardSlotPatch(); // A buffer replaces the logical SRV without queuing a texture.
 		// UI-texture bookkeeping: pixel-stage shader-resource assignments in
 		// the current run ("ps-t100 = ResourceFoo") are recorded by name so a
 		// following custom element draw can reproduce DX11's "current SRV
@@ -2120,6 +2135,7 @@ public:
 		return true;
 	}
 
+	static bool HasAliasOrTextureView(const std::wstring &name);
 	static bool AssignNamedReference(const Bunny::CommandListAction &action, ID3D12Device *device = nullptr,
 		ID3D12GraphicsCommandList *list = nullptr, DX12CustomComputeSession *session = nullptr,
 		std::optional<UINT64> generation = {}, Bunny::ResourceCopyAdmission *admission = nullptr,
@@ -2325,8 +2341,8 @@ public:
 				if (admission.PreserveOnFailure())
 					return;
 				if (!keepOnFailure) {
-					// Getters see a local failed copy. Clear the shared alias only for a confirmed null or a limited copy.
-					if (copyNamed && (admission.limit || (gResourceAliases.HasAny() && gResourceAliases.Resolve(name) != name))) {
+					// Getters see a local failed copy. Clear the shared binding only for a confirmed null or a limited copy.
+					if (copyNamed && (admission.limit || HasAliasOrTextureView(name))) {
 						const auto terminal = gResourceAliases.Resolve(source);
 						bool nullSource = false;
 						if (DX12NamedBufferReferenceExists(mDevice, mCommandList, terminal, mComputeSession.get(), &nullSource))

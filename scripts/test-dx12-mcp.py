@@ -314,6 +314,23 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
     palette_file.write_bytes(array_header + palette)
     (work / "single-palette.dds").write_bytes(palette_header + struct.pack("<2I", 1, 0) + palette[:8])
     (work / "short-palette.dds").write_bytes(array_header + palette[:-1])
+
+    # The same 12 slices describe a flat array or two cubes of six faces each.
+    def layer_header(cubes, width=4):
+        base = [124, 0x2100f, 4, width, width * 4, 0, 3] + [0] * 11 + dx10
+        caps = [0x401008, 0xfe00 if cubes else 0, 0, 0, 0]
+        return b"DDS " + struct.pack("<36I", *base, *caps, 29, 3, 4 if cubes else 0, 2 if cubes else 12, 0)
+
+    # Distinct top rows survive JPEG loss. Each other mip has its own slice and level marker.
+    tail = b"".join(bytes((face, mip, 120 + 3 * face + mip, 255)) * size
+                    for face in range(12) for mip, size in enumerate((16, 4, 1)) if face or mip)
+    tiles = b"".join(bytes((r, r + 40, r + 92, 255)) * 4 for r in (4, 37, 70, 103)) + tail
+    sky = b"".join(bytes((r, r - 38, r - 80, 255)) * 4 for r in (249, 216, 183, 150)) + tail
+    (work / "tiles.dds").write_bytes(layer_header(False) + tiles)
+    (work / "sky.dds").write_bytes(layer_header(True) + sky)
+    (work / "short-sky.dds").write_bytes(layer_header(True) + sky[:-1])
+    (work / "rect-sky.dds").write_bytes(layer_header(True, 3) + bytes(12 * (12 + 2 + 1) * 4))
+    layer_previews = {}
     rules = (shader + "if thread_group_count_y == 1\nResourceCursor=ref ResourceImage\nResourceAlias=ref ResourceCursor\n"
              "ResourceCursor=ref ResourceCube\nResourcePaletteAlias=ref ResourcePalette\ncs-t1=ResourceAlias\nendif\n"
              "dump=desc dds ResourcePaletteAlias\ndump=desc ResourceShortPalette\n"
@@ -331,10 +348,15 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
              "ResourceNative=ref ps-t3\ndump=desc dds ResourceNative\nResourcePinned=ref ResourceNative\n"
              "ResourceNative=ref ResourceCube\ndump=desc ResourcePinned\nResourceRebound=ref ResourceNative\ndump=desc ResourceRebound\n"
              "dump=jpg dds ResourceRebound\n"
+             "dump=jpg dds ResourceTiles\ndump=jpg dds ResourceSky\nResourceSkyAlias=ref ResourceSky\n"
+             "dump=dds ResourceSkyAlias\ndump=dds ResourceSkyAlias\ndump=jpg_dds ResourceSkyAlias\n"
+             "dump=jpg_dds ResourceShortSky\ndump=jpg dds ResourceRectSky\n"
              "ResourceCleared=ref ResourcePinned\nResourceCleared=null\ndump=desc ResourceCleared\nendif\n"
              "[ResourceImage]\nfilename=named-mips.dds\ncolor_space=sRGB\n[ResourceAlias]\n[ResourceCursor]\n"
              "[ResourceCopy]\n[ResourceCopyAlias]\n[ResourceNative]\n"
              "[ResourceRetry]\n[ResourceRetryAlias]\n"
+             "[ResourceTiles]\nfilename=tiles.dds\n[ResourceSky]\nfilename=sky.dds\n[ResourceSkyAlias]\n"
+             "[ResourceShortSky]\nfilename=short-sky.dds\n[ResourceRectSky]\nfilename=rect-sky.dds\n"
              "[ResourceCube]\nfilename=named-cube.dds\n[ResourceMissing]\nfilename=missing-dump.dds\n"
              "[ResourcePinned]\n[ResourceRebound]\n[ResourceCleared]\n"
              "[ResourcePalette]\nfilename=named-palette.dds\n[ResourcePaletteAlias]\n[ResourceShortPalette]\nfilename=short-palette.dds\n"
@@ -380,6 +402,12 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
                           "[shaderoverrideanalysisgraphics]-resourcerebound.dsc",
                           "[shaderoverrideanalysisgraphics]-resourcerebound.dds",
                           "[shaderoverrideanalysisgraphics]-resourcepalettesingle.dds",
+                          "[shaderoverrideanalysisgraphics]-resourcetiles.dds",
+                          "[shaderoverrideanalysisgraphics]-resourcetiles.jpg",
+                          "[shaderoverrideanalysisgraphics]-resourcesky.dds",
+                          "[shaderoverrideanalysisgraphics]-resourcesky.jpg",
+                          "[shaderoverrideanalysisgraphics]-resourceskyalias.dds",
+                          "[shaderoverrideanalysisgraphics]-resourceskyalias.jpg",
                           "[shaderoverrideanalysisgraphics]-resourceimage.dds",
                           "[shaderoverrideanalysisgraphics]-resourceimage.jpg"}, names)
         skip_rows = [row for row in read_manifest(root) if row.get("func") == "CommandDumpSkipped"]
@@ -389,6 +417,8 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
                             "[shaderoverrideanalysisgraphics]-resourcecopyalias": "no_immutable_texture_upload",
                             "[shaderoverrideanalysisgraphics]-resourceretry": "no_immutable_upload",
                             "[shaderoverrideanalysisgraphics]-resourceretryalias": "no_immutable_upload",
+                            "[shaderoverrideanalysisgraphics]-resourceshortsky": "no_immutable_upload",
+                            "[shaderoverrideanalysisgraphics]-resourcerectsky": "no_immutable_upload",
                             "[shaderoverrideanalysisgraphics]-resourcecube": "texture_write_failed",
                             "[shaderoverrideanalysisgraphics]-resourcerebound": "texture_write_failed",
                             "[shaderoverrideanalysisgraphics]-resourcenative": "no_immutable_texture_upload" if mips else "partial_or_reinterpreted_view",
@@ -404,16 +434,30 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
         refreshed = sorted(n for target, n in skip_numbers if target == retry + "alias")
         require(len(empty) == len(pinned) == len(refreshed) and
                 all(a < b < c for a, b, c in zip(empty, pinned, refreshed)), (empty, pinned, refreshed))
+
+        # A repeated DDS request gets its own occurrence even when the alias still points to the same faces.
+        def emitted(suffix):
+            return [p for p in files if p.name.lower().endswith("-resource" + suffix)]
+
+        flat_dds, cube_dds = emitted("tiles.dds"), emitted("sky.dds")
+        aliases, auto = emitted("skyalias.dds"), emitted("skyalias.jpg")
+        numbers = [int(p.name.split("-")[1]) for p in flat_dds + cube_dds + aliases + auto]
+        require(len(flat_dds) == len(cube_dds) == len(auto) and len(aliases) == 2 * len(auto) and
+                len(numbers) == len(set(numbers)) and all(p.with_suffix(".jpg").exists() for p in flat_dds + cube_dds),
+                numbers)
         for path in files:
             data = path.read_bytes()
             if path.suffix == ".jpg":
                 # Explicit JPEG + DDS share an occurrence. Auto succeeds on RGBA, but
                 # the BC1 cube and 1D palette above must retain their exact DDS bytes.
-                paired = path.name.lower().endswith("-resourcealias.jpg")
+                paired = path.name.lower().endswith(("-resourcealias.jpg", "-resourcetiles.jpg", "-resourcesky.jpg"))
                 require(data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9") and
                         path.with_suffix(".dds").exists() == paired, path.name)
-                if paired:
+                if path.name.lower().endswith("-resourcealias.jpg"):
                     (work / f"preview-{mips}.jpg").write_bytes(data)
+                elif path.name.lower().endswith(("-resourcetiles.jpg", "-resourcesky.jpg", "-resourceskyalias.jpg")):
+                    top = (tiles if path.name.lower().endswith("-resourcetiles.jpg") else sky)[:64]
+                    require(layer_previews.setdefault(data, top) == top, path.name)
                 continue
             if path.suffix == ".dsc":
                 if path.name.lower().endswith(("-resourcenative.dsc", "-resourcepinned.dsc")):
@@ -450,6 +494,17 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
                         and struct.unpack_from("<5I", data, 128) == (61, 2, 0, 2 if array and mips else 1, 0)
                         and data[148:] == expected, (path.name, data.hex()))
                 continue
+            if path.name.lower().endswith(("-resourcetiles.dds", "-resourcesky.dds", "-resourceskyalias.dds")):
+                flat = path.name.lower().endswith("-resourcetiles.dds")
+                cubes = mips and not flat
+                count = (12 if flat else 2) if mips else 1
+                expected = tiles if flat else sky
+                require(data[:4] == b"DDS " and data[84:88] == b"DX10" and struct.unpack_from("<II", data, 12) == (4, 4)
+                        and struct.unpack_from("<I", data, 28)[0] == (3 if mips else 1)
+                        and struct.unpack_from("<I", data, 112)[0] == (0xfe00 if cubes else 0)
+                        and struct.unpack_from("<5I", data, 128) == (29, 3, 4 if cubes else 0, count, 0)
+                        and data[148:] == (expected if mips else expected[:64]), (path.name, data.hex()))
+                continue
             if path.name.lower().endswith(("-resourcecursor.dds", "-resourcerebound.dds")):
                 # Only the explicit pair reports JPEG failure. The independent
                 # DDS request must succeed on that very occurrence, even for BC1.
@@ -470,10 +525,16 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
 
     # Decode the previews through the production WIC loader to check the top mip,
     # row pitch and which resident image was used on either side of the reload.
-    capture(graphics_shader + "dump=ResourceDark\ndump=ResourceLight\n"
-            "[ResourceDark]\nfilename=preview-1.jpg\n[ResourceLight]\nfilename=preview-0.jpg\n", global_options="dds")
+    cases = [("ResourceDark", "preview-1.jpg", dark[:24]), ("ResourceLight", "preview-0.jpg", light[:24])]
+    # Decode each distinct JPEG once, including previews from both dump_mips settings.
+    for i, (jpeg, top) in enumerate(layer_previews.items()):
+        filename = f"layer-{i}.jpg"
+        (work / filename).write_bytes(jpeg)
+        cases.append((f"ResourceLayer{i}", filename, top))
+    capture(graphics_shader + "".join(f"dump={label}\n" for label, _, _ in cases) +
+            "".join(f"[{label}]\nfilename={filename}\n" for label, filename, _ in cases), global_options="dds")
     root = Path(client.tool("capture_status", pid=pid)["path"])
-    for label, expected in (("ResourceDark", dark), ("ResourceLight", light)):
+    for label, _, expected in cases:
         previews = list(root.glob(f"cmd-*-{label}.dds"))
         require(previews, label)
         for path in previews:
@@ -481,9 +542,11 @@ def check_named_texture_dumps(client, pid, work, shader, graphics_shader, captur
             require(data[:4] == b"DDS " and data[84:88] == b"DX10" and
                     struct.unpack_from("<5I", data, 128) == (29, 3, 0, 1, 0), (path.name, data[:148].hex()))
             rgba = data[148:]
-            require(struct.unpack_from("<II", data, 12) == (2, 3) and len(rgba) == 24 and
-                    (min(rgba[::4]) > 128 if label == "ResourceLight" else max(rgba[::4]) < 64) and
-                    all(abs(a - b) <= 16 for a, b in zip(rgba, expected[:24])), (path.name, rgba.hex()))
+            shape = (4, 4) if label.startswith("ResourceLayer") else (2, 3)
+            require(struct.unpack_from("<II", data, 12) == shape and len(rgba) == len(expected) == shape[0] * shape[1] * 4 and
+                    all(abs(a - b) <= 16 for a, b in zip(rgba, expected)), (path.name, rgba.hex()))
+            if label in ("ResourceDark", "ResourceLight"):
+                require(min(rgba[::4]) > 128 if label == "ResourceLight" else max(rgba[::4]) < 64, path.name)
 
 
 def check_bound_buffer_descriptions(client, pid, shader, capture, manifest):
@@ -554,7 +617,7 @@ def check_bound_shader_buffer_descriptions(client, pid, work, shader, capture, m
                ("UAV", 0): (0, 0, 0, 0, vertices), ("SRV", 6): (16, 0, 0, 0, vertices[16:]),
                ("UAV", 4): (16, 0, 0, 0, vertices[16:])}
     for name, rules, options in [
-            ("combined", "", roles + " buf desc"), ("metadata", "", roles + " desc"),
+            ("combined", "", roles + " buf txt desc"), ("metadata", "", roles + " desc"),
             ("counter", shader + "analyse_options=dump_rt buf desc\n", "dds"),
             ("null", shader + "analyse_options=dump_tex desc\n", "dds"), ("restored", "", roles + " buf")]:
         for marker, active in (("counter-game-uav", name == "counter"), ("null-static-srv", name == "null")):
@@ -562,7 +625,8 @@ def check_bound_shader_buffer_descriptions(client, pid, work, shader, capture, m
                 (work / marker).touch()
             else:
                 (work / marker).unlink(missing_ok=True)
-        capture(rules, formats={"SRV": "buf", "UAV": "buf"}, global_options=options)
+        buffer_format = "both" if name == "combined" else "buf"
+        capture(rules, formats={"SRV": buffer_format, "UAV": buffer_format}, global_options=options)
         root = Path(client.tool("capture_status", pid=pid)["path"])
         rows = list(manifest.read_manifest(root))
         bindings = [r for r in rows if r.get("func") == "BindResource" and r["dim"] == "BUFFER" and
@@ -592,6 +656,17 @@ def check_bound_shader_buffer_descriptions(client, pid, work, shader, capture, m
                 require(not row["file"] and not row["text"], row)
             else:
                 require(row["file"] and manifest.artifact_file(root, row["file"]).read_bytes() == data, (name, row))
+            if name == "combined":
+                # u1 starts at byte four and ends at the first register boundary.
+                # u2 and u3 share bytes but need different slot and stride labels.
+                lines = manifest.artifact_file(root, row["text"]).read_text(encoding="ascii").splitlines()
+                headers = ([f"offset: {offset}"] if offset else []) + ([f"stride: {stride}"] if stride else [])
+                labels = [f"buf{slot[1]}[{byte // 16}].{'xyzw'[byte % 16 // 4]}"
+                          for byte in range(offset, offset + len(data), 4)]
+                entries = [line.split(": ", 1) for line in lines[len(headers):]]
+                require(lines[:len(headers)] == headers and [key for key, _ in entries] == labels, (row, lines))
+                if width == len(vertices):
+                    require(struct.pack(f"<{len(entries)}f", *(float(v) for _, v in entries)) == data, (row, lines))
         if name in ("metadata", "null"):
             queued = next(r for r in rows if r.get("func") == "ResourceDumpTasksQueued")
             result = next(r for r in rows if r.get("func") == "ResourceCopyResult")
@@ -842,6 +917,10 @@ def run_analysis_options(client, target, work):
             for row in short_rows:
                 data = manifest.artifact_file(root, row["file"]).read_bytes()
                 require((row["offset"], row["bytes"], data) == (256, 6, struct.pack("<IH", 7, 13)), (row, data))
+                # Only x is complete. The two trailing bytes must stay in the binary alone.
+                lines = manifest.artifact_file(root, row["text"]).read_text(encoding="ascii").splitlines()
+                require(len(lines) == 2 and lines[0] == "offset: 256" and lines[1].startswith("cb6[16].x: ")
+                        and struct.pack("<f", float(lines[1].split(": ", 1)[1])) == data[:4], (row, lines))
         if (work / "analysis-format-aliases").exists():
             index_rows = {row["index_count"]: row for row in bindings if row.get("role") == "IB"}
             require(set(index_rows) == {1, 2, 3} and index_rows[1]["file"] == index_rows[3]["file"] and
@@ -915,10 +994,10 @@ def run_analysis_options(client, target, work):
     short_cbv.touch()
     _, compute, graphics, ia = capture(shader +
         "if cs-cb0->size == 2304 && cs-cb0->offset == 256 && cs-cb1->size == 256 && cs-cb1->offset == 512"
-        " && cs-cb3->size == -2 && cs-cb13->offset == -2 && cs-cb6->size == 6 && cs-cb6->offset == 256\nanalyse_options=dump_cb buf\nendif\n" +
+        " && cs-cb3->size == -2 && cs-cb13->offset == -2 && cs-cb6->size == 6 && cs-cb6->offset == 256\nanalyse_options=dump_cb buf txt\nendif\n" +
         graphics_shader + "if ps-cb11->size == 768 && ps-cb11->offset == 1024 && vs-cb12->size == 512"
         " && vs-cb12->offset == 2048 && vs-cb11->size == -2\nanalyse_options=dump_depth\nendif\n",
-        {"CBV": "buf"}, global_options="dump_ib")
+        {"CBV": "both"}, global_options="dump_ib")
     require(compute == {"CBV"} and graphics == {"DSV"} and not ia, (compute, graphics, ia))
     short_cbv.unlink()
     null_cbv = work / "null-static-cbv"

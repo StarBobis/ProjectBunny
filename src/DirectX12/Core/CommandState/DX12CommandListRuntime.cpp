@@ -846,7 +846,7 @@ const DX12CompiledDispatchDecision *DX12CommandListRuntime::EnsureDispatchDecisi
 	if (!state)
 		return nullptr;
 
-	auto *pipeline = state->boundGamePipeline ? state->boundGamePipeline : state->pipelineState;
+	auto *pipeline = state->GamePipeline();
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 	if (state->dispatchDecision.resolved &&
 	    state->dispatchDecision.pipelineState == pipeline &&
@@ -872,8 +872,12 @@ const DX12CompiledDrawDecision *DX12CommandListRuntime::EnsureDrawDecision(
 	if (!state)
 		return nullptr;
 
+	// When PSO tracking is idle, SetPipelineState records only the game
+	// binding. F10 can enable draw commands before the next native bind.
+	const bool idleBind = hasShaderOverrides && !state->pipelineBindingGeneration &&
+		state->pipelineState != state->GamePipeline() && !state->boundReplacement;
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
-	if (state->drawDecision.resolved &&
+	if (!idleBind && state->drawDecision.resolved &&
 	    state->drawDecision.pipelineState == state->pipelineState &&
 	    state->drawDecision.reloadGeneration == reloadGeneration &&
 	    state->drawDecision.MatchesGlobals(hasShaderOverrides)) {
@@ -882,7 +886,10 @@ const DX12CompiledDrawDecision *DX12CommandListRuntime::EnsureDrawDecision(
 	}
 
 	DX12_PROF_COUNT("Rm.DrawDecisionCacheMisses");
-	DX12CommandListRuntime::CompileDrawDecision(state, hasShaderOverrides);
+	if (idleBind)
+		RememberPipelineState(state, state->GamePipeline(), state->boundExplicitStages);
+	else
+		CompileDrawDecision(state, hasShaderOverrides);
 	return &state->drawDecision;
 }
 
@@ -1712,14 +1719,14 @@ ID3D12PipelineState *DX12CommandListRuntime::GetPipelineState(
 
 	DX12SimulateContext *state = DX12CommandListRuntime::GetStatePtrFast(commandList);
 	if (state)
-		return state->pipelineState;
+		return state->GamePipeline();
 
 	DX12CommandListRuntimeShard &shard = DX12CommandListRuntime::ShardFor(commandList);
 	AcquireSRWLockShared(&shard.lock);
 	std::unordered_map<ID3D12GraphicsCommandList*, DX12SimulateContext>::iterator it =
 		shard.states.find(commandList);
 	ID3D12PipelineState *result =
-		it == shard.states.end() ? nullptr : it->second.pipelineState;
+		it == shard.states.end() ? nullptr : it->second.GamePipeline();
 	ReleaseSRWLockShared(&shard.lock);
 	return result;
 }
@@ -2349,7 +2356,7 @@ void DX12CommandListRuntime::RememberComputeRootDescriptor(
 		}
 		state->observedRootBuffers |= UINT64{1} << rootParameterIndex;
 	}
-	if (type == D3D12_ROOT_PARAMETER_TYPE_SRV || type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+	if (type == D3D12_ROOT_PARAMETER_TYPE_SRV || type == D3D12_ROOT_PARAMETER_TYPE_CBV || type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
 		if (auto *observed = state->srvObservations[1].Observe(DX12HotPathState::srvPropertyEpoch[1].load(std::memory_order_relaxed)))
 			observed->roots |= UINT64{1} << rootParameterIndex;
 	}

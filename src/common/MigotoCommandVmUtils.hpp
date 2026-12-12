@@ -40,10 +40,11 @@ class MigotoCommandVmUtils
 {
 public:
 	using ShortcutPermission = bool (*)();
+	enum class PoolProperty { Index, MatchFormat };
 	struct PoolDeclaration {
 		std::uint32_t size;
 		bool staticIndex;
-		std::function<std::optional<std::uint32_t>(float)> readMatchFormat;
+		std::function<std::optional<float>(float, PoolProperty)> readProperty;
 	};
 	using PoolRegistry = std::unordered_map<std::wstring, PoolDeclaration>;
 	using PoolBinding = std::shared_ptr<const PoolRegistry>;
@@ -125,10 +126,10 @@ public:
 
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition, IndirectDispatch, IndirectDraw };
 	using SrvStage = Bunny::CommandListShaderStage;
-	// SRV and CBV getters share stage binding observations. The fixed CBV stride needs none.
+	// SRV, CBV and UAV getters share stage binding observations. The fixed CBV stride needs none.
 	static constexpr unsigned GraphicsSrvProperties = 1, ComputeSrvProperties = 2, IaProperties = 4, TextureFilterProperty = 8;
 	using IaPropertyReader = float (*)(const void *, std::optional<unsigned> vertexSlot, migoto::ResourceProperty, const DrawCallParameters &);
-	using BoundPropertyReader = float (*)(const void *, SrvStage, unsigned, migoto::ResourceProperty, bool constantBuffer);
+	using BoundPropertyReader = float (*)(const void *, SrvStage, unsigned, migoto::ResourceProperty, migoto::BoundView);
 	using TextureFilterReader = float (*)(void *, SrvStage, unsigned, bool candidateOnly);
 	using ScissorReader = float (*)(const void *, unsigned, ParamOverrideType);
 	enum class BindingScope : std::uint8_t { All, Dispatch };
@@ -641,7 +642,8 @@ public:
 				return 0.f;
 			}
 			const bool binding = mode == Mode::Validate && context.requireDeclaredVariables && context.initializing;
-			const bool indexed = !shorthand && pos < text->size() && (*text)[pos] == L'[';
+			const bool indexed = pos < text->size() && (*text)[pos] == L'[';
+			auto property = PoolProperty::Index;
 			float index = 0.f;
 			bool dynamic = false;
 			if (indexed) {
@@ -654,22 +656,30 @@ public:
 					if (analysis)
 						analysis->plan.hasIndexedPool = true;
 				}
-				if (!Match(L"]") || !Match(L"->")) {
+				if (!Match(L"]") || (!shorthand && !Match(L"->"))) {
 					ok = false;
 					return 0.f;
 				}
-				const size_t member = pos;
-				while (pos < text->size() && IsIdentifierChar((*text)[pos]))
-					++pos;
-				if (ParseResourceProperty(MigotoIniCommandListUtils::ToLower(text->substr(member, pos - member))) !=
-					migoto::ResourceProperty::MatchFormat)
-					ok = false;
+				if (!shorthand) {
+					const size_t member = pos;
+					while (pos < text->size() && IsIdentifierChar((*text)[pos]))
+						++pos;
+					const auto key = MigotoIniCommandListUtils::ToLower(text->substr(member, pos - member));
+					if (ParseResourceProperty(key) == migoto::ResourceProperty::MatchFormat)
+						property = PoolProperty::MatchFormat;
+					else if (key != L"index")
+						ok = false;
+				}
 			} else if (!shorthand) {
-				if (pos + 6 > text->size() || _wcsnicmp(text->data() + pos, L"->size", 6)) {
+				// DX11 treats an unindexed Index as the pool size, just like #PoolName.
+				if (pos + 6 <= text->size() && !_wcsnicmp(text->data() + pos, L"->size", 6))
+					pos += 6;
+				else if (pos + 7 <= text->size() && !_wcsnicmp(text->data() + pos, L"->index", 7))
+					pos += 7;
+				else {
 					ok = false;
 					return 0.f;
 				}
-				pos += 6;
 			}
 			if (mode == Mode::Validate) {
 				if (analysis)
@@ -685,8 +695,8 @@ public:
 			if (const auto *pool = FindPool(name); ok && pool) {
 				if (!indexed)
 					return static_cast<float>(pool->size);
-				if (const auto format = pool->readMatchFormat(index))
-					return *format == UINT32_MAX ? ResourcePropertyResult::UNKNOWN : static_cast<float>(*format);
+				if (const auto value = pool->readProperty(index, property))
+					return *value;
 			}
 			ok = false;
 			return 0.f;
@@ -780,12 +790,13 @@ public:
 						if (name.size() > 4 && name[2] == L'-') {
 							const bool cbv = !_wcsnicmp(name.c_str() + 3, L"cb", 2);
 							const bool uav = towlower(name[3]) == L'u';
+							const auto stage = Bunny::ShaderStageFromInitial(towlower(name[0]));
 							const auto slotProperty = cbv && member == L"offset" ? migoto::ResourceProperty::Offset : property;
 							uint32_t slot;
 							if (!slotProperty || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, cbv ? 5 : 4, &slot) ||
 								slot >= (cbv ? 14u : uav ? 64u : 128u) ||
-								(uav && (*slotProperty != migoto::ResourceProperty::MatchFormat ||
-									(towlower(name[0]) != L'c' && towlower(name[0]) != L'p')))) {
+								(uav && stage != SrvStage::Compute &&
+									(stage != SrvStage::Pixel || *slotProperty != migoto::ResourceProperty::MatchFormat))) {
 								ok = false;
 								return 0;
 							}
@@ -799,12 +810,12 @@ public:
 									return 0;
 								}
 							}
-							const auto stage = Bunny::ShaderStageFromInitial(towlower(name[0]));
 							if (mode == Mode::Validate) {
 								bindingProperties |= stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties;
 								return 0;
 							}
-							return context.boundProperty ? context.boundProperty(context.resourceContext, stage, slot, *slotProperty, cbv) :
+							const auto view = cbv ? migoto::BoundView::Cbv : uav ? migoto::BoundView::Uav : migoto::BoundView::Srv;
+							return context.boundProperty ? context.boundProperty(context.resourceContext, stage, slot, *slotProperty, view) :
 								ResourcePropertyResult::RESOURCE_NOT_FOUND;
 						}
 						if (!property ||
@@ -1036,9 +1047,12 @@ public:
 				if (migoto::ValidScalarVariableName(name) || name == L"draw_type" || name == L"draw_number" ||
 					name == L"dispatch_number" || name == L"indirect_offset")
 					return true;
-				if (context.iniEvaluation == IniEvaluation::IndirectDraw)
+				if (context.iniEvaluation == IniEvaluation::IndirectDraw) {
+					if (migoto::ShaderFilterStage(name) != std::wstring_view::npos)
+						return name != L"cs";
 					return name == L"vertex_count" || name == L"index_count" || name == L"instance_count" ||
 						name == L"first_vertex" || name == L"first_index" || name == L"first_instance";
+				}
 				return name == L"cs" || name == L"thread_group_count_x" || name == L"thread_group_count_y" ||
 					name == L"thread_group_count_z";
 			}
