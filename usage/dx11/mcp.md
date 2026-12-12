@@ -4,7 +4,7 @@ DX11 DLL 可以通过本机 MCP 触发现有按键动作，并按狩猎 hash、�
 
 ## 连接
 
-在游戏现有的 `d3dx.ini` 中添加 `[System]` 下的 `mcp_enabled = 1`。需要 Hunting 和原生 F8 时，将 `[Hunting]` 下的 `hunting` 设置为 `1`，然后启动游戏。更新 DLL 后需要重启游戏。
+在游戏现有的 `d3dx.ini` 中添加 `[System]` 下的 `mcp_enabled = 1`。需要原生 F8 时，将 `[Hunting]` 下的 `hunting` 设为 `1`，或用 `2` 启动并在抓帧前切换到 `1`。更新 DLL 后需要重启游戏。
 
 解压仓库根目录的 `projectbunny-dx11-mcp.zip` 后，可用技能附带的桥连接游戏。需要 Windows 和 64 位 Python 3.9 或更新版本。客户端配置使用实际解压路径。
 
@@ -41,11 +41,14 @@ DX11 DLL 可以通过本机 MCP 触发现有按键动作，并按狩猎 hash、�
 | --- | --- |
 | F10，重载配置和 ShaderFixes | `f10` |
 | 只重载配置 | `Hunting.reload_config` |
+| 只刷新 ShaderFixes | `Hunting.reload_fixes` |
 | Ctrl+Alt+F10，清除持久设置后重载 | `ctrl+alt+f10`，同时传 `confirm_wipe: true` |
 | F8 | `f8`，开启 hold 模式时分别传 `phase: "press"` 与 `phase: "release"` |
 | Ctrl+F9 | `ctrl+f9`，循环到需要的性能显示模式 |
 | 下一个 IB | `Hunting.next_indexbuffer` |
 | 触发 `[KeyExample]` | `KeyExample.key` 或 `KeyExample.back` |
+
+`dispatched: true` 表示至少一个动作已派发。配置重载在 Present 中处理，等帧号推进后再查 `dx11_hotkeys` 或预期状态。刷新 ShaderFixes 时检查着色器重载日志或屏幕提示。更新 DLL 本身仍需重启。
 
 `dx11_profiling` 返回 Ctrl+F9 面板里的文本，包括 Top Command Lists 和 Top Commands。用 `dx11_log_tail` 读取主日志或当前 F8 的 `log.txt`，后者包含原生抓帧的命令执行记录。
 
@@ -53,7 +56,7 @@ DX11 DLL 可以通过本机 MCP 触发现有按键动作，并按狩猎 hash、�
 
 ## 启动前监控和闪退记录
 
-使用支持监控的新 DLL，在启动游戏前调用 `dx11_monitor_start`，例如 `{"target_exe":"ZenlessZoneZero.exe"}`。也可以给桥传入 `--monitor-exe ZenlessZoneZero.exe` 自动提前开始。监控用 64 位 Python，通过 Windows 本机会话的共享内存从 DLL 加载入口接收记录。磁盘日志关闭时也能收到。渲染控制仍由 `mcp_enabled` 管理，预先开启监控只接收诊断数据。
+使用支持监控的新 DLL，在启动游戏前调用 `dx11_monitor_start`，例如 `{"target_exe":"ZenlessZoneZero.exe"}`。技能客户端可用 `python scripts/dx11.py watch --exe ZenlessZoneZero.exe`，直接运行仓库桥时可用 `python scripts/dx11-mcp.py --monitor-exe ZenlessZoneZero.exe`。监控用 64 位 Python，通过 Windows 本机会话的共享内存从 DLL 加载入口接收记录。磁盘日志关闭时也能收到。渲染控制仍由 `mcp_enabled` 管理，预先开启监控只接收诊断数据。
 
 循环调用 `dx11_monitor_poll`，把上次的 `next_seq` 传给 `after_seq`，并可指定 `wait_ms` 等待新事件。启动时会收到 DLL 加载、配置解析和 D3D11 初始化的阶段及日志，进入渲染后会收到 Present 心跳。结果中的 `no_progress` 表示已超过设定时间没有阶段或帧进展，`phase` 会保留最后一个检查点。进程退出后会返回退出状态和可用的退出码，之前接收的记录仍可读取。
 
@@ -216,4 +219,9 @@ python scripts/unity/capture_apmi_palette_producer.py --pid 12345 --scene team -
 
 ## 捕获时点和 F8 回退
 
-实时回读使用 staging 复制，在匹配的调用处同步取回字节。默认在调用前读取输入缓冲，在调用后读取 UAV 或 stream output。可用 `phase` 显式选择时点。大缓冲区可能使该帧等待 GPU，优先传 `offset` 和 `length`。延迟上下文录制与重放、其他 swap chain/context，以及完整的 API 调用串使用原生 F8。通过 MCP 触发 F8 后，用 `dx11_frame_analysis_files` 列出产物，再用 `dx11_frame_analysis_read` 读取所需文件。纹理字节保留在原生 F8 路径中。
+实时回读使用 staging 复制，在匹配的调用处同步取回字节。默认在调用前读取输入缓冲，在调用后读取 UAV 或 stream output。可用 `phase` 显式选择时点。大缓冲区可能使该帧等待 GPU，优先传 `offset` 和 `length`。延迟上下文、纹理字节和完整的 API 调用记录按现有 `analyse_options` 走原生 F8。
+
+1. 用 `dx11_status` 记下 `frame_analysis_dir` 和 Hunting 状态。`capture_active` 为真时再按 F8 会中止当前抓帧。若 `hunting` 为 `2`，先确认有 `Hunting.toggle_hunting` 绑定，调用后复查已变为 `1`。
+2. 调用 `dx11_hotkey`，传 `{"action":"f8"}`。若配置了 `hold`，分别发送 `press` 和 `release`。等到目录变为新的非空路径且 `capture_active` 为假。大场景可能暂时无法响应，超时先复查状态。目录名精确到秒，避免同一秒重复抓帧。
+3. 用 `dx11_frame_analysis_files` 的 `offset` 分页，每页最多 128 项。将 `files` 中的原始文件名作为 `name` 传给 `dx11_frame_analysis_read`。按 `next_offset` 续读至 `total_bytes`，逐块解码 `bytes_base64`，每块最多 24 KiB。工具跟随指向本次 `deduped` 或 `share_dupes` 共用的 `FrameAnalysisDeduped` 的文件链接。始终传顶层文件名。
+4. 列表和读取都使用目标的当前 F8 目录，读取期间避免发起下一次抓帧。若为本次抓帧临时开启了 Hunting，结束后恢复原状态。
