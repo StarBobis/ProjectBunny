@@ -8262,16 +8262,17 @@
     },
     {
       "sha": "44807c297bcdd374452db455db77199893e6c9fe",
-      "status": "pending",
+      "status": "validated",
       "subject": "Parse plain float literals with from_chars",
       "files": [
         "src/DirectX11/CommandList.cpp",
         "src/common/IniExpressionNumbers.h",
         "src/DirectX11/tests/ini_expression_regression.cpp"
       ],
-      "adaptation": "The decimal prefix fast path changes parsing used by local command-list expressions and command arguments. Check locale-dependent token consumption, adjacent operators, hexadecimal and binary numbers, and CRT handling of denormals and special forms before porting. Keep it separate from the tested long-elif release fix.",
+      "adaptation": "Parse ordinary DX11 decimal prefixes with C++17 from_chars. Keep both DX11 callers on the same reader and use the existing CRT reader for special forms, range errors, alternate numeric locales and rounding modes. The shared parser used by DX12 is unchanged.",
       "validation": {
-        "review": "git show 44807c29; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
+        "review": "git show 44807c29; compared the expression and command argument paths with the shared numeric reader.",
+        "cpuRegression": "ctest --test-dir build/dx11-upstream-dec12 -R dx11_ini_expression_regression --output-on-failure: production expression parsing, token boundaries, binary and hexadecimal forms, range and special values, alternate locale and halfway rounding."
       }
     },
     {
@@ -8281,7 +8282,7 @@
       "files": [
         "docs/dx11-upstream-sync.json"
       ],
-      "adaptation": "The pending implementation is tracked at 44807c29. No merge-only changes.",
+      "adaptation": "The implementation is tracked at 44807c29. No merge-only changes.",
       "validation": {
         "review": "git show --remerge-diff 68213251; compared with local view-based tokenization and numeric parsing. No runtime patch applied for this upstream SHA."
       }
@@ -8312,16 +8313,18 @@
     },
     {
       "sha": "9bc9b468e21f3f3f856e62056ba029e17f884736",
-      "status": "pending",
+      "status": "validated",
       "subject": "Fix: Disable COMDAT folding optimization",
       "files": [
-        "DirectX11/DirectX11.vcxproj",
-        "DirectX11/d3d12.cpp"
+        "cmake/CompilerOptions.cmake",
+        "src/DirectX11/CMakeLists.txt",
+        "src/DirectX11/tests/proxy_smoke.cpp",
+        "docs/Build-and-Integration.md"
       ],
-      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "adaptation": "Use /OPT:NOICF for the DirectX11 proxy DLL in every MSVC configuration, preserving /OPT:REF in non-Debug builds. This repository does not build upstream DirectX11/d3d12.cpp or its per-export volatile tags. The separate DX12 runtime uses its own exports.",
       "validation": {
-        "inventory": "git diff --name-only 9bc9b468^1 9bc9b468",
-        "port": "Pending adaptation and validation."
+        "link": "MSVC x64 Release DirectX11 build: generated link flags include /OPT:REF /OPT:NOICF /LTCG. dumpbin /exports d3d11.dll and the matching d3d11.map: all 96 addresses differ across the 44 exports, 45 DXGI wrapper methods and 7 DXGI callbacks. The older local DLL also had 96 distinct addresses in this sample.",
+        "runtime": "The dx11_proxy_smoke test loads the actual Release DLL and compares ordinal exports and CBTProc using GetProcAddress. External hook combinations in the target game remain untested."
       }
     },
     {

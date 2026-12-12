@@ -44,9 +44,14 @@ function(set_target_msvc_options TARGET)
         target_compile_options(${TARGET} PRIVATE /MP)
 
         # Linker options
+        set(comdat_folding "$<$<NOT:$<CONFIG:Debug>>:/OPT:ICF>")
+        if("PRESERVE_FUNCTION_ADDRESSES" IN_LIST ARGN)
+            set(comdat_folding /OPT:NOICF)
+        endif()
         target_link_options(${TARGET} PRIVATE
-            $<$<CONFIG:Debug>:/DEBUG>
-            $<$<NOT:$<CONFIG:Debug>>:/DEBUG /OPT:REF /OPT:ICF>
+            /DEBUG
+            $<$<NOT:$<CONFIG:Debug>>:/OPT:REF>
+            ${comdat_folding}
             $<$<CONFIG:Release>:/LTCG>   # Link Time Code Generation
             $<$<CONFIG:Release>:/INCREMENTAL:NO>
         )

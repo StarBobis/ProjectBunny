@@ -166,7 +166,8 @@ target_compile_definitions(DirectX11 PRIVATE
     $<$<CONFIG:Debug>:_DEBUG_LAYER=1>
 )
 
-set_target_msvc_options(DirectX11)
+# Hook registration relies on distinct wrapper and export addresses.
+set_target_msvc_options(DirectX11 PRESERVE_FUNCTION_ADDRESSES)
 set_target_common_definitions(DirectX11)
 if(MSVC)
     # F-113 AV diagnostics: map file for RVA -> function lookup.

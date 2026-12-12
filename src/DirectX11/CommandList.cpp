@@ -27,6 +27,9 @@
 #include <WICTextureLoader.h>
 #include <algorithm>
 #include <cerrno>
+#include <cfenv>
+#include <charconv>
+#include <clocale>
 #include <iterator>
 #include <map>
 #include <cstring>
@@ -5070,9 +5073,70 @@ static size_t FindResourceCopyTargetTokenEnd(std::wstring_view str, size_t start
 // Defined below, next to the other operand context helpers.
 static bool operand_allowed_in_context(ParamOverrideType type, CommandListScope* scope);
 
+static bool TryReadPlainDecimal(std::wstring_view text, float& value, size_t& length)
+{
+    if (text.empty())
+        return false;
+    // Single digits are exact under every CRT locale and rounding mode.
+    if (text.size() == 1 && text[0] >= L'0' && text[0] <= L'9') {
+        value = static_cast<float>(text[0] - L'0');
+        length = 1;
+        return true;
+    }
+    if (text.size() > 1 && text[0] == L'0' &&
+        (text[1] == L'b' || text[1] == L'B' || text[1] == L'x' || text[1] == L'X'))
+        return false;
+    char digits[64];
+    size_t count = 0;
+    for (const wchar_t c : text) {
+        if ((c < L'0' || c > L'9') && c != L'.' && c != L'e' && c != L'E' && c != L'+' && c != L'-')
+            break;
+        if (count == sizeof(digits))
+            return false;
+        // Leave large exponents, including the CRT range-error cases, to wcstof.
+        if (c == L'e' || c == L'E') {
+            size_t exponent = count + 1;
+            if (exponent < text.size() && (text[exponent] == L'-' || text[exponent] == L'+'))
+                ++exponent;
+            if (exponent + 1 < text.size() && text[exponent] >= L'0' && text[exponent] <= L'9' &&
+                text[exponent + 1] >= L'0' && text[exponent + 1] <= L'9')
+                return false;
+        }
+        digits[count++] = static_cast<char>(c);
+    }
+    if (!count)
+        return false;
+
+    const char* first = digits;
+    if (*first == '+') {
+        if (count < 2 || (digits[1] != '.' && (digits[1] < '0' || digits[1] > '9')))
+            return false;
+        ++first;
+    }
+
+    float parsed;
+    const auto result = std::from_chars(first, digits + count, parsed);
+    if (result.ec != std::errc{} || std::abs(parsed) < (std::numeric_limits<float>::min)())
+        return false; // The CRT handles signed zero, subnormals and range errors.
+
+    const auto consumed = static_cast<size_t>(result.ptr - digits);
+    if (consumed < text.size() && std::wstring_view(L"#bBxX").find(text[consumed]) != std::wstring_view::npos)
+        return false; // CRT special values and binary/hexadecimal literals.
+
+    const char* decimal = std::localeconv()->decimal_point;
+    if (decimal[0] != '.' || decimal[1] != '\0' || std::fegetround() != FE_TONEAREST)
+        return false;
+
+    value = parsed;
+    length = consumed;
+    return true;
+}
+
 static bool ReadDx11ExpressionNumber(std::wstring_view text, float& value, size_t& length)
 {
     errno = 0;
+    if (TryReadPlainDecimal(text, value, length))
+        return true;
     if (!migoto::ReadExpressionNumber(text, value, length))
         return false;
     if (errno == ERANGE && std::abs(value) >= 1.0f)

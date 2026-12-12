@@ -11,6 +11,7 @@
 #include "slot_range_test_support.h"
 
 #include <climits>
+#include <cfenv>
 #include <clocale>
 #include <cmath>
 #include <cstdio>
@@ -276,9 +277,33 @@ void test_dx11_ini_expression_regression()
     const std::string previous_numeric_locale = std::setlocale(LC_NUMERIC, nullptr);
     const bool comma_locale = std::setlocale(LC_NUMERIC, "de-DE") && std::localeconv()->decimal_point[0] == ',';
     const bool parsed_decimal = parse_float(L" +3.25", value) && value == 3.25f;
+    const std::wstring comma_expression_text = L"3,25+2";
+    CommandListExpression comma_expression;
+    const bool parsed_comma = comma_expression.parse(&comma_expression_text, &ini_namespace, nullptr) &&
+        comma_expression.static_evaluate(&value) && value == 5.25f;
     std::setlocale(LC_NUMERIC, previous_numeric_locale.c_str());
     _configthreadlocale(previous_thread_locale);
     require_ini_expression(comma_locale && parsed_decimal, "INI decimal point is independent of the Windows number locale");
+    require_ini_expression(parsed_comma, "direct expression parser retains the caller's decimal separator");
+
+    for (const auto& probe : {std::pair{L".5e1+2.25-3", 4.25f}, std::pair{L"0b101+0x1p3", 13.0f},
+        std::pair{L"1e-40", std::wcstof(L"1e-40", nullptr)}}) {
+        const std::wstring text(probe.first);
+        CommandListExpression expression;
+        require_ini_expression(expression.parse(&text, &ini_namespace, nullptr) &&
+            expression.static_evaluate(&value) && value == probe.second,
+            "decimal prefixes, adjacent operators and CRT literal fallbacks preserve expression results");
+    }
+
+    const int previous_rounding = std::fegetround();
+    require_ini_expression(std::fesetround(FE_UPWARD) == 0, "set upward rounding for the CRT comparison");
+    const std::wstring tie(L"1.000000059604644775390625");
+    const float crt_tie = std::wcstof(tie.c_str(), nullptr);
+    CommandListExpression tie_expression;
+    const bool parsed_tie = tie_expression.parse(&tie, &ini_namespace, nullptr) &&
+        tie_expression.static_evaluate(&value) && value == crt_tie;
+    std::fesetround(previous_rounding);
+    require_ini_expression(parsed_tie, "direct expression tokens preserve CRT rounding semantics");
 
     for (const wchar_t* token : {L"1e99", L"-1e-99"}) {
         CommandListExpression expression;

@@ -189,7 +189,8 @@ cmake --build --preset release
 | Debug 专属 | `/Od`、`/RTC1`、`/GS` |
 | 仅 Release | `/O2`、`/GL`、`/LTCG`、`/INCREMENTAL:NO` |
 | 所有非 Debug 配置 | `/Gy`（函数级链接）、`/GS-`（关闭缓冲安全检查） |
-| 公共 | `/MP`；链接 `/DEBUG`（非 Debug 追加 `/OPT:REF /OPT:ICF`）；Ninja 生成器追加 `/NOLOGO` |
+| 公共 | `/MP`，链接 `/DEBUG`，非 Debug 追加 `/OPT:REF` 并默认使用 `/OPT:ICF`，Ninja 追加 `/NOLOGO` |
+| DirectX11 DLL | `/OPT:NOICF` 保留包装函数和导出的独立入口地址 |
 | 预处理 | `_DEBUG`/`NDEBUG`、`UNICODE`、`_UNICODE`、`_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES{,_COUNT}=1`、`_WINDOWS` |
 
 静态 CRT（`/MT`）意味着**部署 DLL 不需要额外安装 VC++ 运行库**。

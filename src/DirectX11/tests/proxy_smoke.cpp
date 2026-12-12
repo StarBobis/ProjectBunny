@@ -4,6 +4,7 @@
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -616,8 +617,16 @@ int run_child(const wchar_t* library, bool native_control, bool denied_interface
     check(proxy != nullptr, "load actual built proxy DLL and execute DllMain");
     for (const char* name : {"D3D11CreateDevice", "D3D11CreateDeviceAndSwapChain", "CBTProc"})
         check(GetProcAddress(proxy, name) != nullptr, "resolve actual proxy export");
-    for (const WORD ordinal : {17, 18})
-        check(GetProcAddress(proxy, MAKEINTRESOURCEA(ordinal)) != nullptr, "resolve creation export ordinal");
+    // The named ABI entries at ordinals 1..43 are independent hook targets.
+    std::array<FARPROC, 43> entries{};
+    const auto cbt = GetProcAddress(proxy, "CBTProc");
+    for (WORD i = 0; i < entries.size(); ++i) {
+        const auto address = GetProcAddress(proxy, MAKEINTRESOURCEA(i + 1));
+        check(address != nullptr, "resolve DX11 proxy export ordinal");
+        check(address != cbt && std::find(entries.begin(), entries.begin() + i, address) == entries.begin() + i,
+            "independent DX11 exports have distinct entry addresses");
+        entries[i] = address;
+    }
     check(!GetModuleHandleW(L"DWrite.dll") && !GetModuleHandleW(L"d2d1.dll"),
         "proxy loading does not initialize DirectWrite or Direct2D");
     const auto create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(proxy, "D3D11CreateDevice"));
