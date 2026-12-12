@@ -3,6 +3,7 @@
 #pragma once
 
 #include "DX12WrapperCore.h"
+#include <cstring>
 #include <wrl/client.h>
 
 namespace DX12WrapperDetail
@@ -15,6 +16,8 @@ namespace DX12WrapperDetail
 			: WrapperBase(pipelineState)
 		{
 			mPipelineState = pipelineState;
+			if (!interfaceTable.load(std::memory_order_relaxed))
+				interfaceTable.store(GetInterfaceTable(static_cast<ID3D12PipelineState *>(this)), std::memory_order_release);
 			RegisterWrapperPointer(static_cast<ID3D12Object*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12DeviceChild*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12Pageable*>(this));
@@ -102,6 +105,24 @@ namespace DX12WrapperDetail
 	public:
 		std::atomic<long> mRefCount{1};
 		ID3D12PipelineState *mPipelineState = nullptr;
+
+		static ID3D12PipelineState *TryUnwrap(ID3D12PipelineState *pipelineState)
+		{
+			const void *table = interfaceTable.load(std::memory_order_acquire);
+			if (!pipelineState || !table || GetInterfaceTable(pipelineState) != table)
+				return nullptr;
+			return static_cast<PipelineStateWrapper *>(pipelineState)->mPipelineState;
+		}
+
+	private:
+		static const void *GetInterfaceTable(ID3D12PipelineState *pipelineState)
+		{
+			const void *table;
+			std::memcpy(&table, pipelineState, sizeof(table));
+			return table;
+		}
+
+		inline static std::atomic<const void *> interfaceTable{nullptr};
 	};
 
 	class RootSignatureWrapper final : public ID3D12RootSignature, public WrapperBase
@@ -111,6 +132,8 @@ namespace DX12WrapperDetail
 			: WrapperBase(rootSignature)
 		{
 			mRootSignature = rootSignature;
+			if (!interfaceTable.load(std::memory_order_relaxed))
+				interfaceTable.store(GetInterfaceTable(static_cast<ID3D12RootSignature *>(this)), std::memory_order_release);
 			RegisterWrapperPointer(static_cast<ID3D12Object*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12DeviceChild*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12RootSignature*>(this));
@@ -190,6 +213,24 @@ namespace DX12WrapperDetail
 	public:
 		std::atomic<long> mRefCount{1};
 		ID3D12RootSignature *mRootSignature = nullptr;
+
+		static ID3D12RootSignature *TryUnwrap(ID3D12RootSignature *rootSignature)
+		{
+			const void *table = interfaceTable.load(std::memory_order_acquire);
+			if (!rootSignature || !table || GetInterfaceTable(rootSignature) != table)
+				return nullptr;
+			return static_cast<RootSignatureWrapper *>(rootSignature)->mRootSignature;
+		}
+
+	private:
+		static const void *GetInterfaceTable(ID3D12RootSignature *rootSignature)
+		{
+			const void *table;
+			std::memcpy(&table, rootSignature, sizeof(table));
+			return table;
+		}
+
+		inline static std::atomic<const void *> interfaceTable{nullptr};
 	};
 
 	class QueryHeapWrapper final : public ID3D12QueryHeap, public WrapperBase

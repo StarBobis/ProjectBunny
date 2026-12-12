@@ -27,7 +27,7 @@ namespace DX12WrapperDetail
 	inline std::atomic<UINT64> gWrapperRegistryGeneration{1};
 	inline std::unordered_map<IUnknown*, WrapperBase*> gIdentityMap;
 	inline std::unordered_map<IUnknown*, WrapperBase*> gWrapperMap;
-	inline constexpr UINT kWrapperPointerSlots = 256;
+	inline constexpr UINT kWrapperPointerSlots = 512;
 	struct alignas(64) WrapperPointerEpoch
 	{
 		std::atomic<UINT64> generation{1};
@@ -37,7 +37,7 @@ namespace DX12WrapperDetail
 	inline UINT WrapperPointerSlot(IUnknown *object)
 	{
 		const UINT_PTR address = reinterpret_cast<UINT_PTR>(object) >> 4;
-		return static_cast<UINT>(address ^ (address >> 8) ^ (address >> 16)) & (kWrapperPointerSlots - 1);
+		return static_cast<UINT>(address ^ (address >> 9) ^ (address >> 18)) & (kWrapperPointerSlots - 1);
 	}
 
 	// Wrapper creation is serialized per identity shard, not on one global
@@ -604,7 +604,7 @@ namespace DX12WrapperDetail
 			bool removed = false;
 			for (IUnknown *pointer : mWrapperPointers) {
 				if (gWrapperMap.erase(pointer)) {
-					if (DX12RecordingVariants::UseWrapperPointerCache(DX12RecordingVariants::Mask())) {
+					{
 						DX12_PROF_STAGE_SCOPE(WrapperPointerEpochWrite);
 						gWrapperPointerEpochs[WrapperPointerSlot(pointer)].generation.fetch_add(1, std::memory_order_release);
 					}
@@ -679,6 +679,15 @@ namespace DX12WrapperDetail
 		{
 			if (!wrapperPointer)
 				return;
+			// Single-inheritance COM hierarchies (e.g. ID3D12Resource2 ->
+			// ID3D12Resource1 -> ID3D12Resource -> ... -> ID3D12Object) cast to
+			// the identical interface pointer. Skip duplicates before taking the
+			// exclusive registry lock so wrapper construction registers once
+			// instead of 3-14x and avoids repeated TLS stripe invalidations.
+			for (IUnknown *existing : mWrapperPointers) {
+				if (existing == wrapperPointer)
+					return;
+			}
 			DX12_DIAG_QPC(lockBegin);
 			AcquireSRWLockExclusive(&gWrapperLock);
 			const auto lockWait = DX12_DIAG_ELAPSED_US(lockBegin);
@@ -687,7 +696,7 @@ namespace DX12WrapperDetail
 			// A negative cache entry can outlive a native object at this address.
 			// Invalidate its stripe at registration as well as removal, within the
 			// same registry lock used to read the mapping on a cache miss.
-			if (DX12RecordingVariants::UseWrapperPointerCache(DX12RecordingVariants::Mask())) {
+			{
 				DX12_PROF_STAGE_SCOPE(WrapperPointerEpochWrite);
 				gWrapperPointerEpochs[WrapperPointerSlot(wrapperPointer)].generation.fetch_add(1, std::memory_order_release);
 			}
@@ -731,20 +740,14 @@ namespace DX12WrapperDetail
 			if (!object)
 				return nullptr;
 
-			// A cache hit only cares about changes to mappings in the same stripe.
-			// Unrelated transient wrappers must not invalidate a whole barrier batch.
+			// Per-stripe epoch TLS cache: unrelated transient wrapper churn only
+			// invalidates its own stripe instead of flushing all cached PSOs/resources.
 			static thread_local UnwrapCacheEntry stripedCache[kWrapperPointerSlots];
-			static thread_local UnwrapCacheEntry legacyCache[64];
-			const UINT64 mode = DX12RecordingVariants::State();
-			const bool striped = DX12RecordingVariants::UseWrapperPointerCache(static_cast<unsigned>(mode));
-			const UINT64 modeEpoch = striped ? mode & ~uint64_t{DX12RecordingVariants::allowedMask} : 0;
-			const UINT cacheSlot = striped ? WrapperPointerSlot(object) :
-				static_cast<UINT>((reinterpret_cast<UINT_PTR>(object) >> 4) & 63);
-			const auto &epoch = striped ? gWrapperPointerEpochs[cacheSlot].generation : gWrapperRegistryGeneration;
+			const UINT cacheSlot = WrapperPointerSlot(object);
+			const auto &epoch = gWrapperPointerEpochs[cacheSlot].generation;
 			const UINT64 generation = epoch.load(std::memory_order_acquire);
-			UnwrapCacheEntry &entry = striped ? stripedCache[cacheSlot] : legacyCache[cacheSlot];
-			if (entry.wrapper == object && entry.generation == generation && entry.modeEpoch == modeEpoch &&
-				(!striped || DX12RecordingVariants::State() == mode))
+			UnwrapCacheEntry &entry = stripedCache[cacheSlot];
+			if (entry.wrapper == object && entry.generation == generation)
 				return entry.object;
 
 			DX12_PROF_STAGE_SCOPE(WrapperUnwrapMiss);
@@ -760,7 +763,6 @@ namespace DX12WrapperDetail
 			entry.wrapper = object;
 			entry.object = result;
 			entry.generation = resolvedGeneration;
-			entry.modeEpoch = modeEpoch;
 			return result;
 		}
 

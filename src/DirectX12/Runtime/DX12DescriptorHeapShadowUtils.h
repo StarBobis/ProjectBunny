@@ -23,6 +23,127 @@
 // are static; all data members are public (per project convention).
 
 
+// Asymmetric RCU guard for lock-free raw DescriptorHeapRecord* lookups.
+// Hot-path readers execute a single relaxed thread-local depth increment/decrement
+// (zero atomic RMWs, zero shared_ptr control-block traffic). Cold-path heap
+// retirement calls FlushProcessWriteBuffers() after bumping
+// gDescriptorHeapRetireGeneration and waits for in-flight readers before
+// releasing the retired DescriptorHeapRecord and its mirror immediately.
+class DX12DescriptorHeapRcu
+{
+public:
+	struct alignas(64) ReaderSlot
+	{
+		std::atomic<uint32_t> depth{0};
+		DWORD tid = 0;
+	};
+
+	struct Registry
+	{
+		SRWLOCK lock = SRWLOCK_INIT;
+		std::vector<std::shared_ptr<ReaderSlot>> readers;
+	};
+
+	static Registry &GetRegistry()
+	{
+		static Registry *instance = new Registry();
+		return *instance;
+	}
+
+	struct ThreadRegistration
+	{
+		std::shared_ptr<ReaderSlot> slot;
+		ReaderSlot *rawSlot = nullptr;
+		std::vector<std::shared_ptr<DescriptorHeapRecord>> deferred;
+
+		ThreadRegistration()
+		{
+			slot = std::make_shared<ReaderSlot>();
+			slot->tid = GetCurrentThreadId();
+			rawSlot = slot.get();
+			auto &reg = GetRegistry();
+			AcquireSRWLockExclusive(&reg.lock);
+			reg.readers.push_back(slot);
+			ReleaseSRWLockExclusive(&reg.lock);
+		}
+
+		~ThreadRegistration()
+		{
+			deferred.clear();
+			auto &reg = GetRegistry();
+			AcquireSRWLockExclusive(&reg.lock);
+			std::erase(reg.readers, slot);
+			ReleaseSRWLockExclusive(&reg.lock);
+		}
+	};
+
+	static ThreadRegistration &CurrentThread()
+	{
+		static thread_local ThreadRegistration reg;
+		return reg;
+	}
+
+	struct ReadGuard
+	{
+		ThreadRegistration &reg;
+		uint32_t prevDepth;
+
+		ReadGuard()
+			: reg(CurrentThread()),
+			  prevDepth(reg.rawSlot->depth.load(std::memory_order_relaxed))
+		{
+			reg.rawSlot->depth.store(prevDepth + 1, std::memory_order_relaxed);
+			std::atomic_signal_fence(std::memory_order_seq_cst);
+		}
+
+		~ReadGuard()
+		{
+			std::atomic_signal_fence(std::memory_order_seq_cst);
+			reg.rawSlot->depth.store(prevDepth, std::memory_order_relaxed);
+			if (prevDepth == 0 && !reg.deferred.empty())
+				reg.deferred.clear();
+		}
+
+		ReadGuard(const ReadGuard &) = delete;
+		ReadGuard &operator=(const ReadGuard &) = delete;
+	};
+
+	static void SynchronizeAndRetire(std::shared_ptr<DescriptorHeapRecord> &&retired)
+	{
+		if (!retired)
+			return;
+		auto &self = CurrentThread();
+		if (self.rawSlot->depth.load(std::memory_order_relaxed) != 0) {
+			self.deferred.push_back(std::move(retired));
+			return;
+		}
+		// Guarantee all cores see the incremented gDescriptorHeapRetireGeneration
+		// and drain any prior reader depth writes before sampling reader slots.
+		FlushProcessWriteBuffers();
+		auto &reg = GetRegistry();
+		const DWORD selfTid = self.rawSlot->tid;
+		for (UINT spins = 0; ; ++spins) {
+			bool busy = false;
+			AcquireSRWLockShared(&reg.lock);
+			for (const auto &reader : reg.readers) {
+				if (reader && reader->tid != selfTid &&
+					reader->depth.load(std::memory_order_acquire) != 0) {
+					busy = true;
+					break;
+				}
+			}
+			ReleaseSRWLockShared(&reg.lock);
+			if (!busy)
+				break;
+			if (spins < 64)
+				YieldProcessor();
+			else
+				SwitchToThread();
+		}
+		retired.reset();
+	}
+};
+
 class DX12DescriptorHeapShadowUtils
 {
 public:
@@ -38,30 +159,32 @@ public:
 		DescriptorHeapRecord *heap = nullptr;
 		size_t heapIndex = 0;
 		UINT slot = 0;
-		std::shared_ptr<DescriptorHeapRecord> owned = nullptr;
 	};
 
 	struct FastHeapPodEntry
 	{
 		SIZE_T cpuStart = 0;
 		UINT64 rangeBytes = 0;
-		std::weak_ptr<DescriptorHeapRecord> weakHeap;
+		DescriptorHeapRecord *heap = nullptr;
 		size_t heapIndex = 0;
 		UINT increment = 0;
 		UINT strideShift = 0;
 		D3D12_DESCRIPTOR_HEAP_TYPE type = D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES;
 		bool powerOfTwoStride = false;
-		bool valid = false;
 	};
 
 	struct FastHeapPodTlsCache
 	{
+		static constexpr size_t BigMruCount = 16;
 		static constexpr size_t BucketCount = 256;
 		static constexpr size_t BucketMask = BucketCount - 1;
 		uint64_t retireGeneration = 0;
-		// Two MRU slots catch large shader-visible heaps (e.g. 1,000,000-slot = 32 MB)
-		// without colliding across 8 KB direct-mapped buckets.
-		FastHeapPodEntry bigMru[2]{};
+		UINT bigMruUsed = 0;
+		// 1-slot last-hit fast check for sequential CBV/descriptor ring traffic.
+		FastHeapPodEntry lastHit{};
+		// 16 MRU slots hold all shader-visible and large (>256-slot) CPU staging
+		// heaps without thrashing into gDescriptorLock.
+		FastHeapPodEntry bigMru[BigMruCount]{};
 		std::array<FastHeapPodEntry, BucketCount> buckets{};
 
 		void SyncRetireGeneration()
@@ -70,35 +193,51 @@ public:
 			if (retireGeneration == current)
 				return;
 			retireGeneration = current;
-			bigMru[0] = {};
-			bigMru[1] = {};
+			lastHit = {};
+			bigMruUsed = 0;
+			for (size_t i = 0; i < BigMruCount; ++i)
+				bigMru[i] = {};
 			buckets.fill({});
 		}
 
 		static bool MatchEntry(const FastHeapPodEntry &e, SIZE_T cpuHandle,
 			D3D12_DESCRIPTOR_HEAP_TYPE requiredType, ResolvedHeapSlotRaw *out)
 		{
-			if (!e.valid || cpuHandle < e.cpuStart)
+			if (!e.heap || cpuHandle < e.cpuStart)
 				return false;
 			const SIZE_T offset = cpuHandle - e.cpuStart;
 			if (static_cast<UINT64>(offset) >= e.rangeBytes)
 				return false;
 			if (requiredType != D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES && e.type != requiredType)
 				return false;
-			// Reuse the caller's control block across consecutive ranges in the
-			// same API call; cross-call TLS entries stay weak so retired mirrors
-			// release immediately without waiting for another TLS lookup.
-			if (e.weakHeap.owner_before(out->owned) || out->owned.owner_before(e.weakHeap))
-				out->owned = e.weakHeap.lock();
-			if (!out->owned || !out->owned->stateLocks || !out->owned->stateLocks->IsActive()) {
-				out->owned.reset();
-				out->heap = nullptr;
-				return false;
-			}
-			out->heap = out->owned.get();
+			out->heap = e.heap;
 			out->heapIndex = e.heapIndex;
 			out->slot = static_cast<UINT>(e.powerOfTwoStride ? (offset >> e.strideShift) : (offset / e.increment));
 			return true;
+		}
+
+		bool Lookup(SIZE_T cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE requiredType, ResolvedHeapSlotRaw *out)
+		{
+			if (MatchEntry(lastHit, cpuHandle, requiredType, out))
+				return true;
+			for (UINT i = 0; i < bigMruUsed; ++i) {
+				if (MatchEntry(bigMru[i], cpuHandle, requiredType, out)) {
+					const FastHeapPodEntry hit = bigMru[i];
+					if (i > 0) {
+						for (UINT j = i; j > 0; --j)
+							bigMru[j] = bigMru[j - 1];
+						bigMru[0] = hit;
+					}
+					lastHit = hit;
+					return true;
+				}
+			}
+			const FastHeapPodEntry &bucket = buckets[(cpuHandle >> 13) & BucketMask];
+			if (MatchEntry(bucket, cpuHandle, requiredType, out)) {
+				lastHit = bucket;
+				return true;
+			}
+			return false;
 		}
 
 		void Insert(SIZE_T cpuHandle, const ResolvedHeapSlot &owned)
@@ -109,20 +248,33 @@ public:
 			FastHeapPodEntry entry{};
 			entry.cpuStart = raw->cpuStart;
 			entry.rangeBytes = static_cast<UINT64>(raw->increment) * static_cast<UINT64>(raw->desc.NumDescriptors);
-			entry.weakHeap = owned.heap;
+			entry.heap = raw;
 			entry.heapIndex = owned.heapIndex;
 			entry.increment = raw->increment;
 			entry.powerOfTwoStride = std::has_single_bit(raw->increment);
 			entry.strideShift = std::countr_zero(raw->increment);
 			entry.type = raw->desc.Type;
-			entry.valid = true;
+			lastHit = entry;
 			if (raw->gpuStart != 0 || raw->desc.NumDescriptors > 256) {
-				if (bigMru[0].weakHeap.owner_before(owned.heap) || owned.heap.owner_before(bigMru[0].weakHeap)) {
-					bigMru[1] = std::move(bigMru[0]);
-					bigMru[0] = std::move(entry);
+				UINT existing = bigMruUsed;
+				for (UINT i = 0; i < bigMruUsed; ++i) {
+					if (bigMru[i].heap == raw) {
+						existing = i;
+						break;
+					}
+				}
+				if (existing < bigMruUsed) {
+					for (UINT j = existing; j > 0; --j)
+						bigMru[j] = bigMru[j - 1];
+					bigMru[0] = entry;
+				} else {
+					const UINT limit = bigMruUsed < BigMruCount ? bigMruUsed++ : static_cast<UINT>(BigMruCount - 1);
+					for (UINT j = limit; j > 0; --j)
+						bigMru[j] = bigMru[j - 1];
+					bigMru[0] = entry;
 				}
 			} else {
-				buckets[(cpuHandle >> 13) & BucketMask] = std::move(entry);
+				buckets[(cpuHandle >> 13) & BucketMask] = entry;
 			}
 		}
 	};
@@ -528,6 +680,8 @@ public:
 		return true;
 	}
 
+	// Caller MUST hold an active DX12DescriptorHeapRcu::ReadGuard for the
+	// lifetime of `out->heap`.
 	static bool ResolveHeapSlotFastRaw(
 		SIZE_T cpuHandle,
 		D3D12_DESCRIPTOR_HEAP_TYPE requiredType,
@@ -537,16 +691,18 @@ public:
 			return false;
 		static thread_local FastHeapPodTlsCache podCache;
 		podCache.SyncRetireGeneration();
-		if (FastHeapPodTlsCache::MatchEntry(podCache.bigMru[0], cpuHandle, requiredType, out) ||
-			FastHeapPodTlsCache::MatchEntry(podCache.bigMru[1], cpuHandle, requiredType, out) ||
-			FastHeapPodTlsCache::MatchEntry(podCache.buckets[(cpuHandle >> 13) & FastHeapPodTlsCache::BucketMask], cpuHandle, requiredType, out))
+		if (podCache.Lookup(cpuHandle, requiredType, out))
 			return true;
 		ResolvedHeapSlot owned;
 		if (!ResolveHeapSlotFast(cpuHandle, requiredType, &owned) || !owned.heap)
 			return false;
+		// Re-sync retire generation and verify heap is still active before
+		// caching its raw pointer, preventing stale insertion across retire.
+		podCache.SyncRetireGeneration();
+		if (!owned.heap->stateLocks || !owned.heap->stateLocks->IsActive())
+			return false;
 		podCache.Insert(cpuHandle, owned);
-		out->owned = std::move(owned.heap);
-		out->heap = out->owned.get();
+		out->heap = owned.heap.get();
 		out->heapIndex = owned.heapIndex;
 		out->slot = owned.slot;
 		return true;
@@ -929,6 +1085,50 @@ public:
 				*resolved.heap.get(), resolved.slot, outRecord);
 		UnlockHeapSlot(resolved, false);
 		return found;
+	}
+
+	// Lock-free RCU-guarded slot read with live-bit early out and no
+	// shared_ptr refcount churn on the common chunked Mod-mode path.
+	static bool ReadDescriptorFromSlotRaw(
+		SIZE_T cpuHandle,
+		D3D12_DESCRIPTOR_HEAP_TYPE requiredType,
+		DescriptorRecord *outRecord)
+	{
+		if (!outRecord)
+			return false;
+		{
+			DX12DescriptorHeapRcu::ReadGuard rcuGuard;
+			ResolvedHeapSlotRaw resolved;
+			if (!ResolveHeapSlotFastRaw(cpuHandle, requiredType, &resolved) || !resolved.heap)
+				return false;
+			DescriptorHeapRecord &heap = *resolved.heap;
+			if (!heap.IsMaterialized() && heap.stateLocks && heap.stateLocks->IsActive() &&
+					!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess()) {
+				if (!DX12DescriptorSlotArrayUtils::HasAnyLiveSlotsFast(&heap))
+					return false;
+				if (heap.liveSlotBits && !heap.HasLiveSlotBit(resolved.slot))
+					return false;
+				if (!heap.chunkedSlots.ChunkExists(resolved.slot))
+					return false;
+				for (UINT attempt = 0; attempt < 4; ++attempt) {
+					DescriptorHeapRecord::StateLocks::SlotIdentity before;
+					if (!heap.stateLocks->ObserveSlotIdentity(resolved.slot, &before))
+						break;
+					DescriptorRecord record;
+					const bool found = DX12DescriptorSlotArrayUtils::CopyCurrentRecord(
+						heap, resolved.slot, &record, true);
+					DescriptorHeapRecord::StateLocks::SlotIdentity after;
+					if (heap.stateLocks->ObserveSlotIdentity(resolved.slot, &after) &&
+							before.version == after.version) {
+						if (found)
+							*outRecord = std::move(record);
+						return found;
+					}
+				}
+				return false;
+			}
+		}
+		return ReadDescriptorFromSlot(cpuHandle, requiredType, outRecord);
 	}
 
 	static bool CopyReadableDescriptors(const ResolvedHeapSlot &source, UINT count,

@@ -185,6 +185,8 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedDescriptorHeap(
 		gDescriptorHeapByCpuStart[published->cpuStart] = heapIndex;
 	BumpDescriptorQuerySerial();
 	ReleaseSRWLockExclusive(&gDescriptorLock);
+	if (retired)
+		DX12DescriptorHeapRcu::SynchronizeAndRetire(std::move(retired));
 }
 
 void DX12ResourceTrackerHookRuntime::RecordCreatedRootSignature(
@@ -229,22 +231,63 @@ static void WriteReadableView(D3D12_CPU_DESCRIPTOR_HANDLE dest, Gate mirrorGate,
 {
 	if (!Enabled(mirrorGate))
 		return;
+	DX12DescriptorHeapRcu::ReadGuard rcuGuard;
 	DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw slot;
 	if (DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
 			dest.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &slot))
 		WriteReadableViewRaw(slot, write);
 }
 
+struct DescriptorCopyHeapMemo
+{
+	uint64_t retireGeneration = 0;
+	DX12DescriptorHeapShadowUtils::FastHeapPodEntry last{};
+
+	bool Resolve(SIZE_T handle, D3D12_DESCRIPTOR_HEAP_TYPE requiredType,
+		DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw *out)
+	{
+		const uint64_t current = gDescriptorHeapRetireGeneration.load(std::memory_order_acquire);
+		if (retireGeneration == current) {
+			if (DX12DescriptorHeapShadowUtils::FastHeapPodTlsCache::MatchEntry(last, handle, requiredType, out))
+				return true;
+		} else {
+			retireGeneration = current;
+			last = {};
+		}
+		const uint64_t genBefore = gDescriptorHeapRetireGeneration.load(std::memory_order_acquire);
+		if (DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(handle, requiredType, out)) {
+			DescriptorHeapRecord *raw = out->heap;
+			if (gDescriptorHeapRetireGeneration.load(std::memory_order_acquire) == genBefore &&
+				raw->stateLocks && raw->stateLocks->IsActive()) {
+				last.cpuStart = raw->cpuStart;
+				last.rangeBytes = static_cast<UINT64>(raw->increment) * static_cast<UINT64>(raw->desc.NumDescriptors);
+				last.heap = raw;
+				last.heapIndex = out->heapIndex;
+				last.increment = raw->increment;
+				last.powerOfTwoStride = std::has_single_bit(raw->increment);
+				last.strideShift = std::countr_zero(raw->increment);
+				last.type = raw->desc.Type;
+				retireGeneration = genBefore;
+			}
+			return true;
+		}
+		*out = {};
+		return false;
+	}
+};
+
+static thread_local DescriptorCopyHeapMemo gCbvHeapMemo;
+static thread_local DescriptorCopyHeapMemo gSrvHeapMemo;
+static thread_local DescriptorCopyHeapMemo gUavHeapMemo;
+
 static void ForgetOverwrittenNativePaletteSlotRaw(
 	D3D12_CPU_DESCRIPTOR_HANDLE dest, const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &slot)
 {
 	if (!slot.heap)
 		return;
+	if (!DX12DescriptorSlotArrayUtils::HasAnyLiveSlotsFast(slot.heap))
+		return;
 	if (slot.heap->liveSlotBits && !slot.heap->HasLiveSlotBit(slot.slot))
-		return;
-	if (slot.heap->liveBlockCounts && slot.heap->ReadLiveBlockCount(slot.slot) == 0)
-		return;
-	if (DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0)
 		return;
 	if (!slot.heap->IsMaterialized()) {
 		if (!slot.heap->chunkedSlots.ChunkExists(slot.slot))
@@ -254,6 +297,11 @@ static void ForgetOverwrittenNativePaletteSlotRaw(
 			if (slot.heap->stateLocks->ObserveSlotIdentity(slot.slot, &identity) &&
 				identity.valueId == 0)
 				return;
+			if (!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess()) {
+				if (DX12DescriptorSlotArrayUtils::EraseCurrentRecord(slot.heap, slot.slot, true))
+					DX12DescriptorHeapStateUtils::PublishValue(slot.heap, slot.slot, 0);
+				return;
+			}
 		}
 	}
 	DX12DescriptorHeapShadowUtils::EraseDescriptor(dest.ptr);
@@ -268,8 +316,9 @@ static void RecordConstantBufferView(ID3D12Device *device, const D3D12_CONSTANT_
 	const bool logical = Enabled(Gate::DescriptorCbv);
 	const bool mirror = Enabled(Gate::MirrorCbv);
 	if (!logical) {
+		DX12DescriptorHeapRcu::ReadGuard rcuGuard;
 		DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw rawSlot;
-		const bool resolved = DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
+		const bool resolved = gCbvHeapMemo.Resolve(
 			dest.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &rawSlot);
 		if (mirror && resolved && rawSlot.heap && rawSlot.heap->readable) {
 			DescriptorPart<Detail> part(sample, CpuStage::CbvMirror);
@@ -321,6 +370,7 @@ void DX12ResourceTrackerHookRuntime::ForgetOverwrittenConstantBufferSlot(D3D12_C
 
 void DX12ResourceTrackerHookRuntime::ForgetOverwrittenNativePaletteSlot(D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
+	DX12DescriptorHeapRcu::ReadGuard rcuGuard;
 	DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw slot;
 	if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
 			dest.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &slot) || !slot.heap)
@@ -337,6 +387,38 @@ static void RecordNativePaletteSlot(DescriptorRecord &&record)
 	else if (DX12DescriptorHeapShadowUtils::WriteDescriptorToSlot(record.cpuHandle, std::move(record)))
 		return;
 	ReleaseDescriptorRecordResources(&record);
+}
+
+static void RecordNativePaletteSlotRaw(
+	DescriptorRecord &&record,
+	const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw *rawSlot)
+{
+	if (!record.viewResourceGeneration) {
+		if (rawSlot && rawSlot->heap)
+			ForgetOverwrittenNativePaletteSlotRaw({record.cpuHandle}, *rawSlot);
+		else
+			DX12ResourceTrackerHookRuntime::ForgetOverwrittenNativePaletteSlot({record.cpuHandle});
+		ReleaseDescriptorRecordResources(&record);
+		return;
+	}
+	if (rawSlot && rawSlot->heap && !rawSlot->heap->IsMaterialized() &&
+			rawSlot->heap->stateLocks && rawSlot->heap->stateLocks->IsActive() &&
+			!DX12ResourceTrackingPolicyUtils::NeedsSerializedDescriptorAccess()) {
+		const auto result = DX12DescriptorSlotArrayUtils::StoreCurrentRecordIfChanged(
+			rawSlot->heap, rawSlot->slot, record, record.cpuHandle, true);
+		if (result == DX12DescriptorSlotArrayUtils::StoreCurrentSlotResult::Stored &&
+				!rawSlot->heap->IsMaterialized()) {
+			DX12DescriptorHeapStateUtils::PublishValue(rawSlot->heap, rawSlot->slot, record.valueId);
+			ReleaseDescriptorRecordResources(&record);
+			return;
+		}
+		if (result == DX12DescriptorSlotArrayUtils::StoreCurrentSlotResult::Unchanged) {
+			ReleaseDescriptorRecordResources(&record);
+			return;
+		}
+	}
+	if (!DX12DescriptorHeapShadowUtils::WriteDescriptorToSlot(record.cpuHandle, std::move(record)))
+		ReleaseDescriptorRecordResources(&record);
 }
 
 void DX12ResourceTrackerHookRuntime::RecordCreatedConstantBufferView(ID3D12Device *device,
@@ -389,21 +471,63 @@ static DescriptorRecord DescribeCreatedSrv(
 	return record;
 }
 
+static DescriptorRecord DescribeCreatedSrvNativePalette(
+	ID3D12Device *device,
+	ID3D12Resource *resource,
+	const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
+	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
+{
+	DescriptorRecord record;
+	SetDescriptorKind(&record, DescriptorKind::SRV_ID);
+	record.cpuHandle = destDescriptor.ptr;
+	// NativePaletteViews only writes into heap slots (which never own COM refs),
+	// so skip the transient AddRef/Release pair on the caller-owned resource.
+	record.resource = resource;
+	record.ownsResource = false;
+	if (desc) {
+		record.srv = *desc;
+		record.hasDesc = true;
+		FillSrvBufferView(&record);
+	}
+	// NativePaletteViews only consumes viewResourceGeneration + buffer SRV layout,
+	// never descriptorHuntHash. Resolve via the lock-free TLS resource-generation cache
+	// and fall back to DX12ComputeDescriptorHuntHash only if the async resource worker
+	// hasn't registered this buffer yet.
+	record.viewResourceGeneration = DX12TrackedBufferGeneration(resource);
+	if (!record.viewResourceGeneration)
+		record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record, &record.viewResourceGeneration);
+	PrepareDescriptorValueId(&record);
+	return record;
+}
+
 void DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(ID3D12Device *device,
 	ID3D12Resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
 	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
 {
+	if (!Enabled(Gate::DescriptorSrv) && Enabled(Gate::NativePaletteViews)) {
+		const bool mirror = Enabled(Gate::MirrorSrv);
+		const bool isBufferSrv = resource && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER;
+		DX12DescriptorHeapRcu::ReadGuard rcuGuard;
+		DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw rawSlot;
+		const bool resolved = gSrvHeapMemo.Resolve(
+			destDescriptor.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &rawSlot);
+		if (mirror && resolved)
+			WriteReadableViewRaw(rawSlot, [&](auto cpu) { device->CreateShaderResourceView(resource, desc, cpu); });
+		if (!isBufferSrv) {
+			if (resolved)
+				ForgetOverwrittenNativePaletteSlotRaw(destDescriptor, rawSlot);
+			return;
+		}
+		RecordNativePaletteSlotRaw(
+			DescribeCreatedSrvNativePalette(device, resource, desc, destDescriptor),
+			resolved ? &rawSlot : nullptr);
+		return;
+	}
 	WriteReadableView(destDescriptor, Gate::MirrorSrv,
 		[&](auto cpu) { device->CreateShaderResourceView(resource, desc, cpu); });
 	if (Enabled(Gate::DescriptorSrv))
 		DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(
 			DescribeCreatedSrv(device, resource, desc, destDescriptor));
-	else if (Enabled(Gate::NativePaletteViews)) {
-		if (resource && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
-			RecordNativePaletteSlot(DescribeCreatedSrv(device, resource, desc, destDescriptor));
-		else
-			ForgetOverwrittenNativePaletteSlot(destDescriptor);
-	}
 }
 
 static UINT64 StaticReplacementDescriptorValueId(
@@ -463,15 +587,43 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedUnorderedAccessView(
 	const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc,
 	D3D12_CPU_DESCRIPTOR_HANDLE destDescriptor)
 {
-	WriteReadableView(destDescriptor, Gate::MirrorUav,
-		[&](auto cpu) { device->CreateUnorderedAccessView(resource, counterResource, desc, cpu); });
-	const bool paletteOnly = Enabled(Gate::NativePaletteViews);
-	if (!Enabled(Gate::DescriptorUav) && !paletteOnly)
-		return;
-	if (paletteOnly && (!resource || !desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER)) {
-		ForgetOverwrittenNativePaletteSlot(destDescriptor);
+	const bool paletteOnly = !Enabled(Gate::DescriptorUav) && Enabled(Gate::NativePaletteViews);
+	if (paletteOnly) {
+		const bool mirror = Enabled(Gate::MirrorUav);
+		const bool isBufferUav = resource && desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER;
+		DX12DescriptorHeapRcu::ReadGuard rcuGuard;
+		DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw rawSlot;
+		const bool resolved = gUavHeapMemo.Resolve(
+			destDescriptor.ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &rawSlot);
+		if (mirror && resolved)
+			WriteReadableViewRaw(rawSlot, [&](auto cpu) { device->CreateUnorderedAccessView(resource, counterResource, desc, cpu); });
+		if (!isBufferUav) {
+			if (resolved)
+				ForgetOverwrittenNativePaletteSlotRaw(destDescriptor, rawSlot);
+			return;
+		}
+		DescriptorRecord record;
+		SetDescriptorKind(&record, DescriptorKind::UAV_ID);
+		record.cpuHandle = destDescriptor.ptr;
+		record.counterResource = counterResource;
+		if (counterResource)
+			record.counterResourceGeneration = DX12TrackedBufferGeneration(counterResource);
+		record.resource = resource;
+		record.ownsResource = false;
+		record.uav = *desc;
+		record.hasDesc = true;
+		FillUavBufferView(&record);
+		record.viewResourceGeneration = DX12TrackedBufferGeneration(resource);
+		if (!record.viewResourceGeneration)
+			record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record, &record.viewResourceGeneration);
+		PrepareDescriptorValueId(&record);
+		RecordNativePaletteSlotRaw(std::move(record), resolved ? &rawSlot : nullptr);
 		return;
 	}
+	WriteReadableView(destDescriptor, Gate::MirrorUav,
+		[&](auto cpu) { device->CreateUnorderedAccessView(resource, counterResource, desc, cpu); });
+	if (!Enabled(Gate::DescriptorUav))
+		return;
 	DescriptorRecord record;
 	SetDescriptorKind(&record, DescriptorKind::UAV_ID);
 	record.cpuHandle = destDescriptor.ptr;
@@ -488,10 +640,7 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedUnorderedAccessView(
 	// DX12ComputeDescriptorHuntHash); 0 disables the cache for this record.
 	record.descriptorHuntHash = DX12ComputeDescriptorHuntHash(device, record, &record.viewResourceGeneration);
 	PrepareDescriptorValueId(&record);
-	if (paletteOnly)
-		RecordNativePaletteSlot(std::move(record));
-	else
-		DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(std::move(record));
+	DX12DescriptorHeapShadowUtils::RecordCreatedDescriptorIfChanged(std::move(record));
 }
 
 void DX12ResourceTrackerHookRuntime::RecordCreatedRenderTargetView(
@@ -593,18 +742,6 @@ struct DescriptorCopyHeapRange
 		entry.type = slot.heap->desc.Type;
 		powerOfTwoStride = std::has_single_bit(entry.increment);
 		strideShift = std::countr_zero(entry.increment);
-	}
-};
-
-struct DescriptorCopyHeapMemo
-{
-	bool Resolve(SIZE_T handle, D3D12_DESCRIPTOR_HEAP_TYPE requiredType,
-		DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw *out)
-	{
-		if (DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(handle, requiredType, out))
-			return true;
-		*out = {};
-		return false;
 	}
 };
 
@@ -770,7 +907,9 @@ static bool TryCopyCurrentDescriptorSlot(
 		++scope.directPathCalls;
 	DescriptorHeapRecord::StateLocks::SlotIdentity publishedSource;
 	UINT64 checkedSourceValueId = 0;
-	if (scope.reuseVersion) {
+	const bool destKnownEmpty = scope.nativePaletteOnly &&
+		dest->liveSlotBits && !dest->HasLiveSlotBit(destSlot);
+	if (scope.reuseVersion && !destKnownEmpty) {
 		DescriptorPart<Detail> part(scope.sample, CpuStage::CopyVersionProbe);
 		if (source.stateLocks->ObserveSlotIdentity(srcSlot, &publishedSource)) {
 			checkedSourceValueId = publishedSource.valueId;
@@ -793,7 +932,7 @@ static bool TryCopyCurrentDescriptorSlot(
 		DescriptorPart<Detail> part(scope.sample, CpuStage::CopySlotStore);
 		result = DX12DescriptorSlotArrayUtils::CopyChunkedSlotIfChanged(
 			dest, destSlot, source, srcSlot, destHandle, &valueId, checkedSourceValueId,
-			scope.reuseVersion, scope.recordCbvs);
+			scope.reuseVersion && !destKnownEmpty, scope.recordCbvs, scope.nativePaletteOnly);
 	}
 	if (result == Result::LockRequired || source.IsMaterialized() || dest->IsMaterialized())
 		return false;
@@ -813,24 +952,10 @@ static bool PaletteRangeHasRecords(const DX12DescriptorHeapShadowUtils::Resolved
 {
 	if (!slot.heap || !count)
 		return false;
-	if (DX12DescriptorSlotArrayUtils::ReadLiveSlots(slot.heap) == 0)
+	if (!DX12DescriptorSlotArrayUtils::HasAnyLiveSlotsFast(slot.heap))
 		return false;
 	if (slot.heap->liveSlotBits)
 		return slot.heap->HasAnyLiveSlotBitInRange(slot.slot, count);
-	if (slot.heap->liveBlockCounts) {
-		const UINT firstBlock = slot.slot >> DescriptorHeapRecord::LiveBlockShift;
-		const UINT lastBlock = (slot.slot + count - 1) >> DescriptorHeapRecord::LiveBlockShift;
-		bool any = false;
-		const UINT limit = (std::min)(lastBlock + 1, slot.heap->liveBlockCountSize);
-		for (UINT b = firstBlock; b < limit; ++b) {
-			if (slot.heap->liveBlockCounts[b].load(std::memory_order_relaxed) != 0) {
-				any = true;
-				break;
-			}
-		}
-		if (!any)
-			return false;
-	}
 	constexpr UINT chunkSlots = DX12ChunkedDescriptorStore<DescriptorRecord>::ChunkSlots;
 	if (!slot.heap->IsMaterialized() && count <= chunkSlots - slot.slot % chunkSlots) {
 		if (!slot.heap->chunkedSlots.ChunkExists(slot.slot))
@@ -919,12 +1044,25 @@ static void RecordCopiedDescriptorBlock(
 		!sourceMaterialized && !destinationMaterialized && !scope.serializeSlots;
 	// Scattered CopyDescriptors commonly expands into single-slot blocks.
 	// This path skips the range walk and its chunk-boundary bookkeeping.
-	if (numDescriptors == 1 &&
-		chunkFast && source.heap->chunkedSlots.ChunkExists(source.slot) &&
-		destination.heap->chunkedSlots.ChunkExists(destination.slot) &&
-		TryCopyCurrentDescriptorSlot<Detail, Counters>(scope, destination.heap, destination.slot,
-			*source.heap, source.slot, destDescriptorRangeStart.ptr))
-		return;
+	if (numDescriptors == 1 && chunkFast) {
+		if (scope.nativePaletteOnly && source.heap->liveSlotBits &&
+				!source.heap->HasLiveSlotBit(source.slot)) {
+			if (destination.heap->chunkedSlots.ChunkExists(destination.slot)) {
+				if (DX12DescriptorSlotArrayUtils::EraseCurrentRecord(destination.heap, destination.slot, true)) {
+					DX12DescriptorHeapStateUtils::PublishRangeValue(destination.heap, destination.slot, 0);
+					scope.commitSet.Add(destination.heap);
+					if constexpr (Counters)
+						++scope.changedCalls;
+				}
+				return;
+			}
+		} else if (source.heap->chunkedSlots.ChunkExists(source.slot) &&
+				destination.heap->chunkedSlots.ChunkExists(destination.slot) &&
+				TryCopyCurrentDescriptorSlot<Detail, Counters>(scope, destination.heap, destination.slot,
+					*source.heap, source.slot, destDescriptorRangeStart.ptr)) {
+			return;
+		}
+	}
 	const bool reverse = destDescriptorRangeStart.ptr > srcDescriptorRangeStart.ptr;
 	// Chunk presence is cached per 4096-slot chunk boundary, so a contiguous
 	// range pays two chunk-pointer loads per chunk instead of per slot.
@@ -951,15 +1089,16 @@ static void RecordCopiedDescriptorBlock(
 			static_cast<SIZE_T>(i) * increment;
 		const UINT srcSlot = source.slot + i;
 		const UINT dstSlot = destination.slot + i;
+		bool srcLiveForPalette = true;
 		if (scope.nativePaletteOnly && chunkFast) {
-			const bool srcLive = !source.heap->liveSlotBits || source.heap->HasLiveSlotBit(srcSlot);
+			srcLiveForPalette = !source.heap->liveSlotBits || source.heap->HasLiveSlotBit(srcSlot);
 			const bool dstLive = !destination.heap->liveSlotBits || destination.heap->HasLiveSlotBit(dstSlot);
-			if (!srcLive && !dstLive)
+			if (!srcLiveForPalette && !dstLive)
 				continue;
 		}
 		const UINT srcChunk = srcSlot / kChunkSlots;
 		const UINT dstChunk = dstSlot / kChunkSlots;
-		if (srcChunk != curSrcChunk) {
+		if (srcLiveForPalette && srcChunk != curSrcChunk) {
 			curSrcChunk = srcChunk;
 			curSrcChunkOk = chunkFast &&
 				source.heap->chunkedSlots.ChunkExists(srcSlot);
@@ -977,6 +1116,15 @@ static void RecordCopiedDescriptorBlock(
 			curDstChunk = dstChunk;
 			curDstChunkOk = chunkFast &&
 				destination.heap->chunkedSlots.ChunkExists(dstSlot);
+		}
+		if (!srcLiveForPalette && chunkFast && curDstChunkOk && !curDstMaterialized) {
+			if (DX12DescriptorSlotArrayUtils::EraseCurrentRecord(destination.heap, dstSlot, true)) {
+				DX12DescriptorHeapStateUtils::PublishRangeValue(destination.heap, dstSlot, 0);
+				scope.commitSet.Add(destination.heap);
+				if constexpr (Counters)
+					++scope.changedCalls;
+			}
+			continue;
 		}
 		const bool directCopy = chunkFast && curSrcChunkOk && curDstChunkOk && !curDstMaterialized;
 		if (directCopy && TryCopyCurrentDescriptorSlot<Detail, Counters>(
@@ -1087,6 +1235,7 @@ static void RecordCopiedDescriptorsImpl(
 	// the lock-free chunk path off, and the per-block materialization reads
 	// still gate that path, so a mid-call flip cannot be missed by more than the
 	// blocks already in flight when it happens.
+	DX12DescriptorHeapRcu::ReadGuard rcuGuard;
 	DescriptorCopyCallScope scope;
 	if constexpr (Detail)
 		scope.sample = sample;
@@ -1201,6 +1350,7 @@ void DX12ResourceTrackerHookRuntime::RecordCopiedDescriptorsSimple(
 	// Single-block API call: the same per-call preparation, block recording and
 	// single heap-version commit the multi-range path uses, with the range walk
 	// reduced to this one block.
+	DX12DescriptorHeapRcu::ReadGuard rcuGuard;
 	DescriptorCopyCallScope scope;
 	scope.heapType = descriptorHeapsType;
 	scope.increment = increment;

@@ -363,6 +363,7 @@ public:
 	DX12CommandListTrackingCache trackingCache;
 
 	ID3D12DescriptorHeap *cbvSrvUavHeap = nullptr;
+	bool cbvSrvUavHeapHasReservedSlots = false;
 	ID3D12DescriptorHeap *samplerHeap = nullptr;
 	// Heap version at SetDescriptorHeaps. Consumers of live descriptor contents
 	// use DX12GetDescriptorHeapVersion to observe later writes to the bound heap.
@@ -375,6 +376,8 @@ public:
 	UINT lastSetHeapsCount = 0xFFFFFFFF;
 	ID3D12DescriptorHeap *lastSetHeapsInput[2] = {};
 	bool runtimeCbvSrvUavHeapResolved = false;
+	bool runtimeCbvSrvUavPowerOfTwo = false;
+	UINT runtimeCbvSrvUavIncrementShift = 0;
 	DX12DescriptorHeapSummary runtimeCbvSrvUavHeap = {};
 	bool runtimeSamplerHeapResolved = false;
 	DX12DescriptorHeapSummary runtimeSamplerHeap = {};
@@ -463,6 +466,7 @@ public:
 	// Set during Reset from the command list; device must outlive the command list
 	// per DX12 spec (device -> command list is a parent-child relationship).
 	ID3D12Device *device = nullptr;
+	bool isBundle = false;
 
 	DX12SimulateContextComputeTemplate resolvedCompute;
 	// Resident descriptor-query results, keyed by descriptor-only serials so

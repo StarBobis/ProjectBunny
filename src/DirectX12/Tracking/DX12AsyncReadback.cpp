@@ -35,7 +35,7 @@ struct Page
 std::mutex wantedLock;
 std::unordered_map<ID3D12Resource*, ULONGLONG> wanted;
 ULONGLONG lastWantedSweep = 0;
-std::atomic<size_t> wantedCount{0};
+auto &wantedCount = gDX12ReadbackWantedCount;
 
 std::mutex pageLock;
 std::vector<std::unique_ptr<Page>> sparePages;
@@ -459,6 +459,47 @@ void DX12ReadbackRecordBuffer(ID3D12GraphicsCommandList *list, ID3D12Resource *t
 {
 	if (!list || !target || !size)
 		return;
+	// Per-frame dynamic upload buffers (bone palettes, uniform/staging rings, dynamic UI/particles)
+	// overwrite the exact same (target, targetOffset) across consecutive Present frames. They can
+	// never match a static IA mesh content hash, yet blindly mirroring every CopyBufferRegion
+	// into a readback heap emits hundreds of extra GPU DMA copies, queue->Signal() fences, and
+	// background Map/memcpy/gBufferContentLock cycles per frame.
+	if (!DX12FrameAnalysisState::IsActive() && !DX12HuntIsEnabled()) {
+		struct HotDynamicBufferSlot
+		{
+			ID3D12Resource *target = nullptr;
+			UINT64 offset = 0;
+			UINT32 lastPresent = 0;
+			UINT16 streak = 0;
+		};
+		static constexpr size_t kHotSlots = 2048;
+		static thread_local std::array<HotDynamicBufferSlot, kHotSlots> hotTable{};
+		const UINT32 present = static_cast<UINT32>(DX12RuntimeState::GetPresentCount());
+		const UINT64 mixed = (reinterpret_cast<UINT64>(target) * 0x9e3779b97f4a7c15ull) ^
+			(targetOffset * 0xbf58476d1ce4e5b9ull);
+		HotDynamicBufferSlot &slot = hotTable[static_cast<size_t>((mixed ^ (mixed >> 16)) & (kHotSlots - 1))];
+		if (slot.target == target && slot.offset == targetOffset) {
+			if (present != slot.lastPresent) {
+				const UINT32 gap = present - slot.lastPresent;
+				slot.lastPresent = present;
+				if (gap <= 16u) {
+					if (slot.streak < 64u)
+						++slot.streak;
+				} else {
+					slot.streak = 1u;
+				}
+			}
+			if (slot.streak >= 4u) {
+				if (slot.streak == 4u) {
+					slot.streak = 5u;
+					DX12InvalidateBufferContentRange(target, targetOffset, size);
+				}
+				return;
+			}
+		} else {
+			slot = {target, targetOffset, present, 1u};
+		}
+	}
 	auto record = GetRecording(list);
 	Capture capture;
 	capture.target = target;

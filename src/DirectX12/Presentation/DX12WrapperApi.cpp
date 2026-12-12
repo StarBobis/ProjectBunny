@@ -289,12 +289,135 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 		return WrapperBase::UnwrapObject(object);
 	}
 
+	ID3D12Resource *UnwrapResource(ID3D12Resource *resource)
+	{
+		if (auto *native = ResourceWrapper::TryUnwrap(resource))
+			return native;
+		return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(resource));
+	}
+
+	ID3D12PipelineState *UnwrapPipelineState(ID3D12PipelineState *pipelineState)
+	{
+		if (auto *native = PipelineStateWrapper::TryUnwrap(pipelineState))
+			return native;
+		return static_cast<ID3D12PipelineState *>(WrapperBase::UnwrapObject(pipelineState));
+	}
+
+	ID3D12RootSignature *UnwrapRootSignature(ID3D12RootSignature *rootSignature)
+	{
+		if (auto *native = RootSignatureWrapper::TryUnwrap(rootSignature))
+			return native;
+		return static_cast<ID3D12RootSignature *>(WrapperBase::UnwrapObject(rootSignature));
+	}
+
+	ID3D12DescriptorHeap *UnwrapDescriptorHeap(ID3D12DescriptorHeap *heap)
+	{
+		if (auto *native = DescriptorHeapWrapper::TryUnwrap(heap))
+			return native;
+		return static_cast<ID3D12DescriptorHeap *>(WrapperBase::UnwrapObject(heap));
+	}
+
+	ID3D12CommandList *UnwrapCommandList(ID3D12CommandList *commandList)
+	{
+		if (auto *native = GraphicsCommandListWrapper::TryUnwrap(commandList))
+			return native;
+		return static_cast<ID3D12CommandList *>(WrapperBase::UnwrapObject(commandList));
+	}
+
 	ID3D12Resource *UnwrapBarrierResource(ID3D12Resource *resource)
 	{
 		if (!DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::LookupBarrierResources))
 			if (auto *native = ResourceWrapper::TryUnwrap(resource))
 				return native;
 		return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(resource));
+	}
+
+	void UnwrapResourceBarrierArray(
+		const D3D12_RESOURCE_BARRIER *source,
+		UINT count,
+		std::vector<D3D12_RESOURCE_BARRIER> *storage,
+		const D3D12_RESOURCE_BARRIER **result)
+	{
+		if (!result)
+			return;
+		*result = source;
+		if (!source || !storage || !count)
+			return;
+		const void *resourceVtable =
+			DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::LookupBarrierResources)
+				? nullptr : ResourceWrapper::InterfaceTable();
+		auto unwrapFast = [resourceVtable](ID3D12Resource *res) -> ID3D12Resource * {
+			if (!res)
+				return nullptr;
+			if (auto *native = ResourceWrapper::TryUnwrapWithTable(res, resourceVtable))
+				return native;
+			return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(res));
+		};
+		for (UINT i = 0; i < count; ++i) {
+			const D3D12_RESOURCE_BARRIER &b = source[i];
+			D3D12_RESOURCE_BARRIER translated;
+			bool changed = false;
+			switch (b.Type) {
+			case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION: {
+				ID3D12Resource *r = unwrapFast(b.Transition.pResource);
+				if (r != b.Transition.pResource) {
+					translated = b;
+					translated.Transition.pResource = r;
+					changed = true;
+				}
+				break;
+			}
+			case D3D12_RESOURCE_BARRIER_TYPE_ALIASING: {
+				ID3D12Resource *before = unwrapFast(b.Aliasing.pResourceBefore);
+				ID3D12Resource *after = unwrapFast(b.Aliasing.pResourceAfter);
+				if (before != b.Aliasing.pResourceBefore || after != b.Aliasing.pResourceAfter) {
+					translated = b;
+					translated.Aliasing.pResourceBefore = before;
+					translated.Aliasing.pResourceAfter = after;
+					changed = true;
+				}
+				break;
+			}
+			case D3D12_RESOURCE_BARRIER_TYPE_UAV: {
+				ID3D12Resource *r = unwrapFast(b.UAV.pResource);
+				if (r != b.UAV.pResource) {
+					translated = b;
+					translated.UAV.pResource = r;
+					changed = true;
+				}
+				break;
+			}
+			default:
+				break;
+			}
+			if (!changed)
+				continue;
+			storage->resize(count);
+			D3D12_RESOURCE_BARRIER *dst = storage->data();
+			if (i)
+				std::memcpy(dst, source, static_cast<size_t>(i) * sizeof(D3D12_RESOURCE_BARRIER));
+			dst[i] = translated;
+			for (UINT j = i + 1; j < count; ++j) {
+				D3D12_RESOURCE_BARRIER cur = source[j];
+				switch (cur.Type) {
+				case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
+					cur.Transition.pResource = unwrapFast(cur.Transition.pResource);
+					break;
+				case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
+					cur.Aliasing.pResourceBefore = unwrapFast(cur.Aliasing.pResourceBefore);
+					cur.Aliasing.pResourceAfter = unwrapFast(cur.Aliasing.pResourceAfter);
+					break;
+				case D3D12_RESOURCE_BARRIER_TYPE_UAV:
+					cur.UAV.pResource = unwrapFast(cur.UAV.pResource);
+					break;
+				default:
+					break;
+				}
+				dst[j] = cur;
+			}
+			*result = dst;
+			return;
+		}
 	}
 
 void Shutdown()

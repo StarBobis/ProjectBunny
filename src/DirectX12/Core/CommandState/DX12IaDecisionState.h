@@ -163,13 +163,30 @@ public:
 		pipelineState = nullptr;
 		reloadGeneration = 0;
 		computeShaderHash = 0;
-		commands.reset();
+		if (commands)
+			commands.reset();
 		resolved = false;
 		hasComputeShader = false;
 		hasPreSkinCandidate = false;
 		hasShaderOverrideSkip = false;
 		hasActiveShaderOverrides = false;
 		hasActivePreSkinProbe = false;
+	}
+
+	void AssignFastFrom(const DX12CompiledDispatchDecision &src)
+	{
+		kind = src.kind;
+		pipelineState = src.pipelineState;
+		reloadGeneration = src.reloadGeneration;
+		computeShaderHash = src.computeShaderHash;
+		if (commands.get() != src.commands.get())
+			commands = src.commands;
+		resolved = src.resolved;
+		hasComputeShader = src.hasComputeShader;
+		hasPreSkinCandidate = src.hasPreSkinCandidate;
+		hasShaderOverrideSkip = src.hasShaderOverrideSkip;
+		hasActiveShaderOverrides = src.hasActiveShaderOverrides;
+		hasActivePreSkinProbe = src.hasActivePreSkinProbe;
 	}
 
 	void SetNoComputeShader(
@@ -490,6 +507,65 @@ public:
 	std::shared_ptr<const DX12CompiledPsoOverridePlan> boundShaderPlan;
 	std::shared_ptr<const DX12ModIaReplacement> staticReplacementSnapshot;
 	bool staticReplacementReady = false;
+
+	void AssignFastFrom(const DX12CompiledDrawDecision &src)
+	{
+		if (src.kind == DX12CompiledDrawDecisionKind::NoopNeverMatches &&
+				kind == DX12CompiledDrawDecisionKind::NoopNeverMatches &&
+				!src.staticReplacementReady && !staticReplacementReady &&
+				!src.boundShaderPlan && !boundShaderPlan &&
+				!src.indexedDrawCandidates && !indexedDrawCandidates) {
+			pipelineState = src.pipelineState;
+			reloadGeneration = src.reloadGeneration;
+			explicitStages = src.explicitStages;
+			resolved = src.resolved;
+			hasActiveShaderOverrides = src.hasActiveShaderOverrides;
+			hasShaderOverrides = src.hasShaderOverrides;
+			hasShaderOverrideSkip = src.hasShaderOverrideSkip;
+			return;
+		}
+		kind = src.kind;
+		pipelineState = src.pipelineState;
+		reloadGeneration = src.reloadGeneration;
+		explicitStages = src.explicitStages;
+		resolved = src.resolved;
+		hasActiveShaderOverrides = src.hasActiveShaderOverrides;
+		hasShaderOverrides = src.hasShaderOverrides;
+		hasShaderOverrideSkip = src.hasShaderOverrideSkip;
+		targetPlanResolved = src.targetPlanResolved;
+		targetPlanHasIaTargets = src.targetPlanHasIaTargets;
+		targetPlanHasDescriptorTargets = src.targetPlanHasDescriptorTargets;
+		directTargetPlanResolved = src.directTargetPlanResolved;
+		directTextureChecksOnly = src.directTextureChecksOnly;
+		negativeCacheSafe = src.negativeCacheSafe;
+		shaderOverrideNegativeCacheAllowed = src.shaderOverrideNegativeCacheAllowed;
+		descriptorTargetsStatic = src.descriptorTargetsStatic;
+		if (src.targetPlan.descriptorTargets.empty()) {
+			if (!targetPlan.descriptorTargets.empty() || !targetPlan.HasSameIaHashTargets(src.targetPlan) ||
+					targetPlan.hasTextureOverrideChecks != src.targetPlan.hasTextureOverrideChecks ||
+					targetPlan.hasDescriptorTargets != src.targetPlan.hasDescriptorTargets)
+				targetPlan.AssignRequirementsOnly(src.targetPlan);
+		} else {
+			targetPlan = src.targetPlan;
+		}
+		if (src.directTargetPlan.descriptorTargets.empty()) {
+			if (!directTargetPlan.descriptorTargets.empty() || !directTargetPlan.HasSameIaHashTargets(src.directTargetPlan) ||
+					directTargetPlan.hasTextureOverrideChecks != src.directTargetPlan.hasTextureOverrideChecks ||
+					directTargetPlan.hasDescriptorTargets != src.directTargetPlan.hasDescriptorTargets)
+				directTargetPlan.AssignRequirementsOnly(src.directTargetPlan);
+		} else {
+			directTargetPlan = src.directTargetPlan;
+		}
+		targetDrawMatchUsage = src.targetDrawMatchUsage;
+		directTargetDrawMatchUsage = src.directTargetDrawMatchUsage;
+		if (indexedDrawCandidates.get() != src.indexedDrawCandidates.get())
+			indexedDrawCandidates = src.indexedDrawCandidates;
+		if (boundShaderPlan.get() != src.boundShaderPlan.get())
+			boundShaderPlan = src.boundShaderPlan;
+		if (staticReplacementSnapshot.get() != src.staticReplacementSnapshot.get())
+			staticReplacementSnapshot = src.staticReplacementSnapshot;
+		staticReplacementReady = src.staticReplacementReady;
+	}
 
 	void Reset()
 	{

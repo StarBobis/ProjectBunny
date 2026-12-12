@@ -2020,6 +2020,7 @@ void DX12ModCaptureFrameKeyboard(std::optional<DX12FrameInput> &input, bool (*re
 		return;
 	auto &sample = input->keyboard.emplace();
 	sample.tick = GetTickCount64();
+	sample.queried.set();
 	if (!readKey)
 		readKey = DX12HuntingHotkeys::KeyDown;
 	migoto::VirtualKeySnapshot keyboard;
@@ -2074,7 +2075,12 @@ void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::option
 			const auto sampled = input && input->generation == gReloadGeneration && input->keyboard ? &*input->keyboard : nullptr;
 			const auto clock = [sampled] { return gKeyFrame.ObserveTime(sampled ? sampled->tick : GetTickCount64()); };
 			const auto keyDown = [sampled](int vk) {
-				return sampled ? (static_cast<unsigned>(vk) < sampled->down.size() && sampled->down.test(vk)) : DX12HuntingHotkeys::KeyDown(vk);
+				if (sampled && static_cast<unsigned>(vk) < sampled->down.size() && sampled->queried.test(vk))
+					return sampled->down.test(vk);
+				const bool down = DX12HuntingHotkeys::KeyDown(vk);
+				if (down)
+					DX12HuntingHotkeys::NotifyLiveModKeyDown();
+				return down;
 			};
 			const auto presets = [&] { Bunny::UpdatePresets(gPresets, gKeyFrame, run, clock); };
 			if (input && input->generation == gReloadGeneration) {

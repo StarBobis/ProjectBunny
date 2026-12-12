@@ -7,6 +7,7 @@
 #include "IniForegroundWindow.h"
 #include "DX12FrameInput.h"
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -238,6 +239,33 @@ public:
 	}
 
 	static bool KeyDown(int vk) { return GetAsyncKeyState(vk) < 0; }
+	static void NotifyLiveModKeyDown() { liveModKeyDown.store(true, std::memory_order_relaxed); }
+	static bool ConsumeLiveModKeyDown() { return liveModKeyDown.exchange(false, std::memory_order_relaxed); }
+
+	static constexpr bool IsHuntingOnlyAction(DX12UiActionBits action)
+	{
+		switch (action) {
+		case Action::HuntPreviousVS:
+		case Action::HuntNextVS:
+		case Action::HuntPreviousPS:
+		case Action::HuntNextPS:
+		case Action::HuntPreviousCS:
+		case Action::HuntNextCS:
+		case Action::HuntPreviousIB:
+		case Action::HuntNextIB:
+		case Action::HuntPreviousVB:
+		case Action::HuntNextVB:
+		case Action::HuntReset:
+		case Action::HuntMarkVS:
+		case Action::HuntMarkPS:
+		case Action::HuntMarkCS:
+		case Action::HuntMarkIB:
+		case Action::HuntMarkVB:
+			return true;
+		default:
+			return false;
+		}
+	}
 
 	template <class ReadKey>
 	void Install(Bindings bindings, ReadKey read, migoto::XInputReader reader = nullptr, UINT64 generation = 0)
@@ -275,7 +303,7 @@ public:
 
 	template <class ReadKey>
 	LONG Poll(ReadKey read, ULONGLONG now, std::optional<DX12FrameInput> *sample = nullptr,
-		migoto::InputWindowSource windows = {})
+		migoto::InputWindowSource windows = {}, bool skipInactiveHunting = false)
 	{
 		std::lock_guard lock(mutex);
 		if (!migoto::ForegroundAllowsInput(current.checkWindow, current.additionalTitle, windows)) {
@@ -302,6 +330,10 @@ public:
 		if (migoto::InputBindingSuppressed(blocked, migoto::InputDisableScope::ALL))
 			return actions;
 		for (size_t i = 0; i < current.chords.size(); ++i) {
+			if (skipInactiveHunting && IsHuntingOnlyAction(specs[i].action)) {
+				current.chords[i].down = false;
+				continue;
+			}
 			if (current.chords[i].Pressed(down, controllers.snapshot, now, specs[i].repeatable, current.repeatRate))
 				actions |= static_cast<LONG>(specs[i].action);
 		}
@@ -394,4 +426,5 @@ private:
 	migoto::XInputPoller controllers;
 	migoto::XInputGuideLibrary guide;
 	migoto::XInputReader controllerReader = XInputGetState;
+	inline static std::atomic<bool> liveModKeyDown{false};
 };

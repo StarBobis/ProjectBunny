@@ -123,6 +123,26 @@ public:
 	static constexpr size_t InitialEntriesPerKind = 4096;
 	inline static thread_local size_t DispatchGrowthBudget = InitialEntriesPerKind;
 	inline static thread_local size_t DrawGrowthBudget = InitialEntriesPerKind;
+	static constexpr size_t DrawFastSlotsCount = 512;
+	static constexpr size_t DispatchFastSlotsCount = 128;
+	struct DrawFastSlot
+	{
+		ID3D12PipelineState *pipelineState = nullptr;
+		UINT64 reloadGeneration = 0;
+		unsigned explicitStages = 0;
+		bool activeShaderOverrides = false;
+		const DX12CompiledDrawDecision *entry = nullptr;
+	};
+	struct DispatchFastSlot
+	{
+		ID3D12PipelineState *pipelineState = nullptr;
+		UINT64 reloadGeneration = 0;
+		bool activeShaderOverrides = false;
+		bool activePreSkinProbe = false;
+		const DX12CompiledDispatchDecision *entry = nullptr;
+	};
+	inline static thread_local std::array<DrawFastSlot, DrawFastSlotsCount> DrawFastSlots{};
+	inline static thread_local std::array<DispatchFastSlot, DispatchFastSlotsCount> DispatchFastSlots{};
 	inline static thread_local std::unordered_map<
 		DX12PsoDecisionCacheDispatchKey,
 		DX12PsoDecisionCacheDispatchEntry,
@@ -131,6 +151,12 @@ public:
 		DX12PsoDecisionCacheDrawKey,
 		DX12PsoDecisionCacheDrawEntry,
 		DX12PsoDecisionCacheDrawKeyHash> DrawEntries;
+
+	static size_t FastPsoSlot(ID3D12PipelineState *pso, size_t mask)
+	{
+		const uintptr_t addr = reinterpret_cast<uintptr_t>(pso) >> 4;
+		return static_cast<size_t>(addr ^ (addr >> 9)) & mask;
+	}
 
 	static void ClearIfReloadChanged(UINT64 reloadGeneration)
 	{
@@ -144,7 +170,36 @@ public:
 				CacheFormatVersionCurrent;
 			DX12PsoDecisionCacheUtils::DispatchEntries.clear();
 			DX12PsoDecisionCacheUtils::DrawEntries.clear();
+			DX12PsoDecisionCacheUtils::DrawFastSlots.fill({});
+			DX12PsoDecisionCacheUtils::DispatchFastSlots.fill({});
 		}
+	}
+
+	static const DX12CompiledDispatchDecision *TryLoadDispatchPtr(
+		ID3D12PipelineState *pipelineState,
+		UINT64 reloadGeneration,
+		bool activeShaderOverrides,
+		bool activePreSkinProbe)
+	{
+		DispatchFastSlot &fast = DispatchFastSlots[FastPsoSlot(pipelineState, DispatchFastSlotsCount - 1)];
+		if (fast.entry && fast.pipelineState == pipelineState &&
+			fast.reloadGeneration == reloadGeneration &&
+			fast.activeShaderOverrides == activeShaderOverrides &&
+			fast.activePreSkinProbe == activePreSkinProbe)
+			return fast.entry;
+
+		DX12PsoDecisionCacheDispatchKey key;
+		key.pipelineState = pipelineState;
+		key.reloadGeneration = reloadGeneration;
+		key.activeShaderOverrides = activeShaderOverrides;
+		key.activePreSkinProbe = activePreSkinProbe;
+
+		auto it = DX12PsoDecisionCacheUtils::DispatchEntries.find(key);
+		if (it != DX12PsoDecisionCacheUtils::DispatchEntries.end()) {
+			fast = {pipelineState, reloadGeneration, activeShaderOverrides, activePreSkinProbe, &it->second.decision};
+			return &it->second.decision;
+		}
+		return nullptr;
 	}
 
 	static bool TryLoadDispatch(
@@ -156,20 +211,9 @@ public:
 	{
 		if (!decision)
 			return false;
-
-		DX12PsoDecisionCacheDispatchKey key;
-		key.pipelineState = pipelineState;
-		key.reloadGeneration = reloadGeneration;
-		key.activeShaderOverrides = activeShaderOverrides;
-		key.activePreSkinProbe = activePreSkinProbe;
-
-		std::unordered_map<
-			DX12PsoDecisionCacheDispatchKey,
-			DX12PsoDecisionCacheDispatchEntry,
-			DX12PsoDecisionCacheDispatchKeyHash>::iterator it =
-			DX12PsoDecisionCacheUtils::DispatchEntries.find(key);
-		if (it != DX12PsoDecisionCacheUtils::DispatchEntries.end()) {
-			*decision = it->second.decision;
+		if (const auto *found = TryLoadDispatchPtr(
+				pipelineState, reloadGeneration, activeShaderOverrides, activePreSkinProbe)) {
+			*decision = *found;
 			return true;
 		}
 		return false;
@@ -190,14 +234,46 @@ public:
 
 		if (DX12PsoDecisionCacheUtils::DispatchEntries.find(key) ==
 				DX12PsoDecisionCacheUtils::DispatchEntries.end()) {
+			const size_t before = DX12PsoDecisionCacheUtils::DispatchEntries.size();
 			DX12FeatureCacheGrowthUtils::EnsureBudget(
 				&DX12PsoDecisionCacheUtils::DispatchGrowthBudget,
 				&DX12PsoDecisionCacheUtils::DispatchEntries,
-				DX12PsoDecisionCacheUtils::DispatchEntries.size() + 1);
+				before + 1);
+			if (DX12PsoDecisionCacheUtils::DispatchEntries.size() < before)
+				DX12PsoDecisionCacheUtils::DispatchFastSlots.fill({});
 		}
 		DX12PsoDecisionCacheDispatchEntry &entry =
 			DX12PsoDecisionCacheUtils::DispatchEntries[key];
 		entry.decision = decision;
+		DispatchFastSlots[FastPsoSlot(pipelineState, DispatchFastSlotsCount - 1)] = {
+			pipelineState, reloadGeneration, activeShaderOverrides, activePreSkinProbe, &entry.decision};
+	}
+
+	static const DX12CompiledDrawDecision *TryLoadDrawPtr(
+		ID3D12PipelineState *pipelineState,
+		UINT64 reloadGeneration,
+		bool activeShaderOverrides,
+		unsigned explicitStages)
+	{
+		DrawFastSlot &fast = DrawFastSlots[FastPsoSlot(pipelineState, DrawFastSlotsCount - 1)];
+		if (fast.entry && fast.pipelineState == pipelineState &&
+			fast.reloadGeneration == reloadGeneration &&
+			fast.activeShaderOverrides == activeShaderOverrides &&
+			fast.explicitStages == explicitStages)
+			return fast.entry;
+
+		DX12PsoDecisionCacheDrawKey key;
+		key.pipelineState = pipelineState;
+		key.reloadGeneration = reloadGeneration;
+		key.activeShaderOverrides = activeShaderOverrides;
+		key.explicitStages = explicitStages;
+
+		auto it = DX12PsoDecisionCacheUtils::DrawEntries.find(key);
+		if (it != DX12PsoDecisionCacheUtils::DrawEntries.end()) {
+			fast = {pipelineState, reloadGeneration, explicitStages, activeShaderOverrides, &it->second.decision};
+			return &it->second.decision;
+		}
+		return nullptr;
 	}
 
 	static bool TryLoadDraw(
@@ -209,20 +285,9 @@ public:
 	{
 		if (!decision)
 			return false;
-
-		DX12PsoDecisionCacheDrawKey key;
-		key.pipelineState = pipelineState;
-		key.reloadGeneration = reloadGeneration;
-		key.activeShaderOverrides = activeShaderOverrides;
-		key.explicitStages = explicitStages;
-
-		std::unordered_map<
-			DX12PsoDecisionCacheDrawKey,
-			DX12PsoDecisionCacheDrawEntry,
-			DX12PsoDecisionCacheDrawKeyHash>::iterator it =
-			DX12PsoDecisionCacheUtils::DrawEntries.find(key);
-		if (it != DX12PsoDecisionCacheUtils::DrawEntries.end()) {
-			*decision = it->second.decision;
+		if (const auto *found = TryLoadDrawPtr(
+				pipelineState, reloadGeneration, activeShaderOverrides, explicitStages)) {
+			*decision = *found;
 			return true;
 		}
 		return false;
@@ -243,14 +308,19 @@ public:
 
 		if (DX12PsoDecisionCacheUtils::DrawEntries.find(key) ==
 				DX12PsoDecisionCacheUtils::DrawEntries.end()) {
+			const size_t before = DX12PsoDecisionCacheUtils::DrawEntries.size();
 			DX12FeatureCacheGrowthUtils::EnsureBudget(
 				&DX12PsoDecisionCacheUtils::DrawGrowthBudget,
 				&DX12PsoDecisionCacheUtils::DrawEntries,
-				DX12PsoDecisionCacheUtils::DrawEntries.size() + 1);
+				before + 1);
+			if (DX12PsoDecisionCacheUtils::DrawEntries.size() < before)
+				DX12PsoDecisionCacheUtils::DrawFastSlots.fill({});
 		}
 		DX12PsoDecisionCacheDrawEntry &entry =
 			DX12PsoDecisionCacheUtils::DrawEntries[key];
 		entry.decision = decision;
+		DrawFastSlots[FastPsoSlot(pipelineState, DrawFastSlotsCount - 1)] = {
+			pipelineState, reloadGeneration, explicitStages, activeShaderOverrides, &entry.decision};
 	}
 };
 

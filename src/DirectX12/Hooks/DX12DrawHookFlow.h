@@ -25,34 +25,47 @@ public:
 	static bool CanForwardBoundIndexedDraw(
 		const DX12SimulateContext *state, UINT64 flags, UINT count, UINT first)
 	{
-		if (!state || first || !count || !state->ia.indexCandidateAbsent ||
-			DX12ModMayHaveIndependentIndexedDraw(first, count))
+		if (!state || !count || DX12ModMayHaveIndependentIndexedDraw(first, count))
+			return false;
+		const auto &decision = state->drawDecision;
+		if (!decision.indexedDrawCandidates || decision.staticReplacementReady ||
+			decision.pipelineState != state->pipelineState ||
+			decision.reloadGeneration != DX12ModGetReloadGenerationFast())
+			return false;
+		const bool emptyCandidates = decision.indexedDrawCandidates->empty();
+		if (!emptyCandidates && !state->ia.indexCandidateAbsent)
 			return false;
 		constexpr UINT64 blocked = DX12HotPathState::FLAG_HUNT_ENABLED |
 			DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
-			DX12HotPathState::FLAG_LIVE_READBACK | DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
+			DX12HotPathState::FLAG_LIVE_READBACK |
 			DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE;
 		if ((flags & blocked) || !(flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) ||
+			((flags & DX12HotPathState::FLAG_PRESENT_REPLACEMENT) &&
+				DX12ModPresentReplacementPendingForCurrentPresent()) ||
 			DX12FrameAnalysisState::IsCaptureRequested() || DX12IaReplacementDrawScope::IsExecuting())
 			return false;
 
 		const auto &ia = state->ia;
-		const auto &decision = state->drawDecision;
-		if (!decision.indexedDrawCandidates || decision.staticReplacementReady ||
-			decision.pipelineState != state->pipelineState ||
-			decision.reloadGeneration != ia.indexCandidateReloadGeneration ||
-			decision.reloadGeneration != DX12ModGetReloadGenerationFast() ||
-			state->staticTemplateIaApplied || ia.indexBufferStaticReplaced || ia.vertexBufferStaticReplacedMask ||
+		if (state->staticTemplateIaApplied || ia.indexBufferStaticReplaced || ia.vertexBufferStaticReplacedMask)
+			return false;
+		if (emptyCandidates)
+			return true;
+		if (decision.reloadGeneration != ia.indexCandidateReloadGeneration ||
 			!ia.hasIndexBuffer || !ia.indexBufferHashValid || ia.indexBufferHash != ia.indexCandidateHash ||
 			ia.indexBufferHashResolveGeneration != DX12GetIaHashResolveGeneration())
 			return false;
 
-		// A subrange can have its own override even when the whole-view hash
-		// misses. Let the existing draw matcher resolve those draws.
 		const auto format = ia.indexBuffer.Format;
 		if (format != DXGI_FORMAT_R16_UINT && format != DXGI_FORMAT_R32_UINT)
 			return false;
-		return UINT64(count) * DX12IaRegion::IndexFormatStride(format) == ia.indexBuffer.SizeInBytes;
+		// When prefilter tables are count-independent, an absent whole-view IB
+		// hash proves no IB TextureOverride can match any subrange either
+		// (same invariant as DX12ModIaSnapshotDefinitelyAbsent). Only require
+		// full-buffer range when count-sensitive prefilters are active.
+		if (DX12ModIaPrefilterCountSensitive() &&
+			(first || UINT64(count) * DX12IaRegion::IndexFormatStride(format) != ia.indexBuffer.SizeInBytes))
+			return false;
+		return true;
 	}
 
 	// Per-PSO noop fast path for the command-list wrapper: when the compiled
@@ -74,7 +87,8 @@ public:
 	static bool TryForwardNoopDraw(
 		DX12SimulateContext *runtimeState,
 		UINT64 drawFlags,
-		Fn &&executeOriginal)
+		Fn &&executeOriginal,
+		bool indexed = true)
 	{
 		if (!runtimeState)
 			return false;
@@ -85,8 +99,7 @@ public:
 		if (drawFlags & (DX12HotPathState::FLAG_HUNT_ENABLED |
 				DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE |
 				DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
-				DX12HotPathState::FLAG_SHADER_DESCRIPTOR_TRACK |
-				DX12HotPathState::FLAG_DRAW_SRV_SLOT_REPLACEMENT))
+				DX12HotPathState::FLAG_SHADER_DESCRIPTOR_TRACK))
 			return false;
 		if (DX12FrameAnalysisState::IsCaptureRequested())
 			return false;
@@ -100,8 +113,14 @@ public:
 			return false;
 		const DX12CompiledDrawDecision &decision = runtimeState->drawDecision;
 		if (!decision.resolved ||
-				decision.pipelineState != runtimeState->pipelineState ||
-				decision.kind != DX12CompiledDrawDecisionKind::NoopNeverMatches)
+				decision.pipelineState != runtimeState->pipelineState)
+			return false;
+		const bool noopForDraw =
+			decision.kind == DX12CompiledDrawDecisionKind::NoopNeverMatches ||
+			(decision.kind == DX12CompiledDrawDecisionKind::NeedsIaHash &&
+				decision.indexedDrawCandidates && !decision.staticReplacementReady &&
+				(!indexed || decision.indexedDrawCandidates->empty()));
+		if (!noopForDraw)
 			return false;
 		if (decision.reloadGeneration != DX12ModGetReloadGenerationFast())
 			return false;

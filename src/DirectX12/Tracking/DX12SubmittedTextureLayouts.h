@@ -1,9 +1,17 @@
 #pragma once
 
+#include <atomic>
 #include <d3d12.h>
 #include <wrl/client.h>
 
 namespace DX12SubmittedTextureLayouts {
+
+inline std::atomic<bool> gHasEnhancedTextures{false};
+
+inline bool HasEnhancedTextures()
+{
+	return gHasEnhancedTextures.load(std::memory_order_relaxed);
+}
 
 enum class Kind { Unsafe, Untracked, Legacy, Enhanced };
 

@@ -497,7 +497,7 @@ std::shared_ptr<const Variant> ResolveVariant(ID3D12Device *device, const Comman
 		CountDirectDrawRejection(variant->failure);
 		variant->pso.Reset();
 	}
-	if (variants.size() >= 64)
+	if (variants.size() >= 512)
 		variants.erase(variants.begin());
 	variants.push_back(variant);
 	return variant->pso ? variant : nullptr;
@@ -1245,6 +1245,13 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 		return reject("Rm.DirectDrawSrvNoRuntimeState");
 	if (runtime->boundReplacement)
 		return reject("Rm.DirectDrawSrvShaderReplacement");
+	if (!runtime->cbvSrvUavHeap)
+		return reject("Rm.DirectDrawSrvMissingBindings");
+	if (!runtime->cbvSrvUavHeapHasReservedSlots) {
+		if (runtime->cbvSrvUavHeap->GetDesc().NumDescriptors == D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1)
+			DX12_PROF_COUNT("Rm.DirectDrawSrvUnreservedMillionSlotHeap");
+		return reject("Rm.DirectDrawSrvNoReservedHeap");
+	}
 	DX12ModFlushDrawSrvReplacement(list);
 	static thread_local CommandListBindingState snapshot;
 	{

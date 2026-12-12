@@ -255,10 +255,11 @@ public:
 	inline static volatile LONG PendingActions = 0;
 
 	template <class ReadKey>
-	static std::optional<DX12FrameInput> PollKeyboard(ReadKey read, ULONGLONG now, migoto::InputWindowSource windows = {})
+	static std::optional<DX12FrameInput> PollKeyboard(ReadKey read, ULONGLONG now, migoto::InputWindowSource windows = {},
+		bool skipInactiveHunting = false)
 	{
 		std::optional<DX12FrameInput> input;
-		const LONG actions = DX12HuntingHotkeys::Instance().Poll(read, now, &input, windows);
+		const LONG actions = DX12HuntingHotkeys::Instance().Poll(read, now, &input, windows, skipInactiveHunting);
 		if (actions)
 			InterlockedOr(&PendingActions, actions);
 		return input;
@@ -266,7 +267,60 @@ public:
 
 	static std::optional<DX12FrameInput> PollKeyboard()
 	{
-		return PollKeyboard(DX12HuntingHotkeys::KeyDown, GetTickCount64());
+		const ULONGLONG now = GetTickCount64();
+		static DWORD sLastInputTick = 0;
+		static bool sLastAnyKeyDown = true;
+		static ULONGLONG sLastFullPollMs = 0;
+		static bool sHasInputTick = false;
+
+		LASTINPUTINFO lii{ sizeof(LASTINPUTINFO), 0 };
+		const bool gotLastInput = GetLastInputInfo(&lii) != FALSE;
+		const bool modKeyWasDown = DX12HuntingHotkeys::ConsumeLiveModKeyDown();
+		const bool idle = gotLastInput && sHasInputTick &&
+			lii.dwTime == sLastInputTick &&
+			!sLastAnyKeyDown && !modKeyWasDown &&
+			(now - sLastFullPollMs) < 100;
+
+		const bool skipInactiveHunting = !DX12HuntIsEnabled();
+		if (idle) {
+			auto input = PollKeyboard([](int) { return false; }, now, {}, skipInactiveHunting);
+			if (input) {
+				auto &kb = input->keyboard.emplace();
+				kb.tick = now;
+				kb.queried.set();
+			}
+			return input;
+		}
+
+		DX12KeyboardSample sharedSample{};
+		sharedSample.tick = now;
+		bool anyDown = false;
+		auto cachedRead = [&](int vk) -> bool {
+			if (static_cast<unsigned>(vk) < 256u) {
+				if (sharedSample.queried.test(vk))
+					return sharedSample.down.test(vk);
+				const bool down = DX12HuntingHotkeys::KeyDown(vk);
+				sharedSample.queried.set(vk, true);
+				sharedSample.down.set(vk, down);
+				if (down)
+					anyDown = true;
+				return down;
+			}
+			const bool down = DX12HuntingHotkeys::KeyDown(vk);
+			if (down)
+				anyDown = true;
+			return down;
+		};
+		auto input = PollKeyboard(cachedRead, now, {}, skipInactiveHunting);
+		if (input)
+			input->keyboard = sharedSample;
+		if (gotLastInput) {
+			sLastInputTick = lii.dwTime;
+			sHasInputTick = true;
+		}
+		sLastAnyKeyDown = anyDown;
+		sLastFullPollMs = now;
+		return input;
 	}
 
 	static bool Consume()

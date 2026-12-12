@@ -18,7 +18,6 @@ constexpr GUID journalKey{0x9d252d71, 0x738f, 0x4ef0, {0xa4, 0x80, 0x93, 0xf1, 0
 
 // This lock orders CPU submissions with a dump's query-and-submit transaction. It never protects a GPU wait.
 std::recursive_mutex submitLock;
-std::atomic<bool> hasEnhancedTextures{};
 std::atomic<bool> lostIdentity{};
 UINT64 nextQueue = 0;
 #ifdef PROJECTBUNNY_DX12_AUDIT
@@ -203,12 +202,12 @@ void QueueUse::Observe() const
 
 bool HasTextureHistory(ID3D12Resource *resource)
 {
-	return hasEnhancedTextures.load(std::memory_order_acquire) && Get<Texture>(resource, textureKey);
+	return gHasEnhancedTextures.load(std::memory_order_acquire) && Get<Texture>(resource, textureKey);
 }
 
 bool NeedsSubmission(ID3D12CommandQueue *queue)
 {
-	if (!hasEnhancedTextures.load(std::memory_order_acquire))
+	if (!gHasEnhancedTextures.load(std::memory_order_acquire))
 		return false;
 	const auto stamp = Get<QueueIdentity>(queue, queueKey);
 	return !stamp || !stamp->device || stamp->device->enhanced.load(std::memory_order_acquire);
@@ -227,7 +226,7 @@ State SubmissionScope::Lookup(ID3D12CommandQueue *queue, ID3D12Resource *resourc
 {
 	if (!queue || !resource)
 		return {};
-	if (!hasEnhancedTextures.load(std::memory_order_acquire))
+	if (!gHasEnhancedTextures.load(std::memory_order_acquire))
 		return {Kind::Untracked};
 	if (lostIdentity.load(std::memory_order_acquire))
 		return {};
@@ -399,7 +398,7 @@ void Created(IUnknown *createdObject, const D3D12_RESOURCE_DESC &desc, D3D12_BAR
 	if (!createdObject || desc.Dimension <= D3D12_RESOURCE_DIMENSION_BUFFER)
 		return;
 	std::lock_guard guard(submitLock);
-	hasEnhancedTextures.store(true, std::memory_order_release);
+	gHasEnhancedTextures.store(true, std::memory_order_release);
 	ComPtr<ID3D12Resource> physical;
 	if (FAILED(createdObject->QueryInterface(IID_PPV_ARGS(&physical)))) {
 		lostIdentity.store(true, std::memory_order_release);
@@ -507,7 +506,7 @@ void Recording::Enhanced(UINT count, const D3D12_BARRIER_GROUP *groups)
 			continue;
 		if (batch->device)
 			batch->device->enhanced.store(true, std::memory_order_release);
-		hasEnhancedTextures.store(true, std::memory_order_release);
+		gHasEnhancedTextures.store(true, std::memory_order_release);
 		for (UINT i = 0; i < group.NumBarriers; ++i) {
 			const auto &barrier = group.pTextureBarriers[i];
 			if (!barrier.pResource)

@@ -7,6 +7,7 @@
 
 struct DX12KeyboardSample {
 	std::bitset<256> down;
+	std::bitset<256> queried;
 	ULONGLONG tick = 0;
 };
 

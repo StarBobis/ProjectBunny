@@ -315,7 +315,7 @@ inline volatile UINT64 gReloadGeneration = 1;
 
 inline volatile UINT64 gShaderOverrideNegativeCacheGeneration = 1;
 
-inline volatile LONG gHasVertexLimitRaiseConfigs = 0;
+// gHasVertexLimitRaiseConfigs lives in Core/DX12ModState.h for inline IA fast-path gating.
 
 inline volatile LONG gHasShaderOverrides = 0;
 
@@ -592,13 +592,13 @@ public:
 	UINT64 width = 0;
 };
 inline std::unordered_map<std::wstring, DX12PreSkinRedirectTargetRange> gPreSkinRedirectTargetRangesBySection;
-inline LONG gHasPreSkinRedirectTargetRangesFast = 0;
+// gHasPreSkinRedirectTargetRangesFast lives in Core/DX12ModState.h for inline IA fast-path gating.
 
 // Conservative escape for an active pre-skin output whose extent could not be
 // enumerated (not a buffer, or no published VA). The IA bind gate must never
 // answer "no redirect possible" from a range set that is missing a live
 // target, so such a publication latches this flag and the gate stays open.
-inline LONG gHasUnenumerablePreSkinRedirectTargets = 0;
+// gHasUnenumerablePreSkinRedirectTargets lives in Core/DX12ModState.h for inline IA fast-path gating.
 
 // A successful producer match proves that this configured section participates
 // in PreSkin for the current mod configuration. Keep that proof independently
@@ -947,7 +947,7 @@ inline DX12PreSkinReplacementShard &PreSkinReplacementShardFor(
 // count of entries across all shards (incremented on insert of a new key,
 // decremented on erase); readers only test zero / non-zero, so the count
 // keeps the exact old flag semantics while the table is sharded.
-inline volatile LONG gHasActivePreSkinReplacement = 0;
+// gHasActivePreSkinReplacement lives in Core/DX12ModState.h for inline binding-mutation gating.
 
 class DX12RetiredPreSkinResource
 {
@@ -1012,7 +1012,7 @@ inline constexpr size_t PreSkinOutputResizeCacheCapacity = 32;
 
 inline volatile LONG gHasPendingPreSkinOutputResizeSubmissionWorkFast = 0;
 
-inline volatile LONG gHasPreSkinOutputResizeCacheEntriesFast = 0;
+// gHasPreSkinOutputResizeCacheEntriesFast lives in Core/DX12ModState.h for inline IA fast-path gating.
 
 // Published VA extent of every entry in the fence-owned resize cache above.
 // The IA bind gate (DX12WrapperRuntimeUtils::PreSkinRedirectPossible) has to
@@ -1039,7 +1039,7 @@ inline SRWLOCK gPreSkinOutputResizeCacheRangeLock = SRWLOCK_INIT;
 
 inline std::vector<DX12PreSkinOutputResizeCacheRange> gPreSkinOutputResizeCacheRanges;
 
-inline volatile LONG gHasPreSkinOutputResizeCacheRangesFast = 0;
+// gHasPreSkinOutputResizeCacheRangesFast lives in Core/DX12ModState.h for inline IA fast-path gating.
 
 inline std::atomic<UINT64> gPreSkinOutputResizeCacheRangeGeneration{1};
 
@@ -2088,8 +2088,10 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 					triggered.indexBuffer = true;
 					const auto range = snapshot->IndexedRangeKey(config.matchFirstIndex.value, config.matchIndexCount.value);
 					snapshot->independentIndexedOverrides[range][config.hash].push_back(triggered);
-					snapshot->independentIndexedRanges |= DX12IndependentIndexedDrawRangeBit(
+					const UINT rangeSlot = DX12IndependentIndexedDrawRangeSlot(
 						config.matchFirstIndex.value, config.matchIndexCount.value);
+					snapshot->independentIndexedRanges[rangeSlot >> 6] |= UINT64{1} << (rangeSlot & 63u);
+					snapshot->hasIndependentIndexedRanges = true;
 				}
 				continue;
 			}
@@ -3900,7 +3902,7 @@ inline std::unordered_map<IUnknown*, DX12PreSkinOutputResizeEntryMap>
 
 inline SRWLOCK gPreSkinOutputResizeLock = SRWLOCK_INIT;
 
-inline std::atomic<bool> gHasPreSkinOutputResizeBindings{false};
+// gHasPreSkinOutputResizeBindings lives in Core/DX12ModState.h for inline IA fast-path gating.
 
 inline std::atomic<UINT64> gPreSkinOutputResizeGeneration{1};
 
