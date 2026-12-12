@@ -376,6 +376,8 @@ public:
 		  mTargetTextureOverrideCache(mScratch->targetTextureOverrideCache)
 	{
 		mVm.call = call;
+		if (call.type != DrawCall::Invalid)
+			mVm.callNumbers = DX12CommandListRuntime::GetCallNumbers(mCommandList);
 		mVm.resourceContext = this;
 		mVm.shaderFilter = [](const void *context, size_t stage) {
 			return DX12ReadBoundShaderFilter(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, stage);

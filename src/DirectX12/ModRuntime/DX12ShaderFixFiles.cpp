@@ -1,12 +1,26 @@
 #include "DX12ShaderFixFiles.h"
 #include "DX12ModRuntimeInternal.h"
 #include "ShaderTools/DX12ShaderModelParse.h"
+#include "ShaderTools/DX12DxbcDisassembly.h"
 #include "D3D_Shaders/stdafx.h"
 #include "../../common/FxcShaderCompiler.h"
 #include "../../common/ShaderBinaryCache.h"
 #include "../../common/StagedFile.h"
 #include <io.h>
 #include <wrl/wrappers/corewrappers.h>
+
+bool DX12DisassembleDxbc(std::vector<uint8_t> &bytes, std::vector<uint8_t> &listing, DX12DxbcDisassemblyOptions options)
+{
+	// The disassembler records previously unseen encodings in global instruction tables.
+	const std::lock_guard lock(gDX12ShaderAssemblyLock);
+	try {
+		return SUCCEEDED(disassembler(&bytes, &listing, nullptr, 0, true, options.showCustomData,
+			options.patchCbOffsets)) && !listing.empty();
+	} catch ([[maybe_unused]] const std::exception &error) {
+		DX12_LOG("DX12Shader", "dxbc_disassembly=%s", error.what());
+		return false;
+	}
+}
 
 namespace {
 using Microsoft::WRL::Wrappers::FileHandle;

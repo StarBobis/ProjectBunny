@@ -30,6 +30,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			mCommandList = commandList;
 			mTextureLayouts.Attach(commandList);
 		// Embed RuntimeState in the wrapper for O(1) access, as DX11 does.
+		mRuntimeState.callNumbers.emplace();
 		DX12CommandListRuntime::RegisterDirectState(commandList, &mRuntimeState);
 		mRuntimeState.streamOutputTracked = true;
 		// Cache device pointer once at construction to eliminate per-draw QI.
@@ -602,6 +603,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			UINT VertexCountPerInstance, UINT InstanceCount,
 			UINT StartVertexLocation, UINT StartInstanceLocation) override
 		{
+			++mRuntimeState.callNumbers->draw;
 			if (VertexCountPerInstance && InstanceCount)
 				MarkRenderedGraphicsWork();
 			RestoreReloadedIaBindings();
@@ -655,6 +657,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation,
 		INT BaseVertexLocation, UINT StartInstanceLocation) override
 	{
+			++mRuntimeState.callNumbers->draw;
 			if (IndexCountPerInstance && InstanceCount)
 				MarkRenderedGraphicsWork();
 		RestoreReloadedIaBindings();
@@ -710,6 +713,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 
 	void STDMETHODCALLTYPE Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override
 	{
+		++mRuntimeState.callNumbers->dispatch;
 		const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Dispatch, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 		DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Dispatch);
 		if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
@@ -1521,9 +1525,14 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			RestoreReloadedIaBindings();
 			InvalidateIaSamples();
-			if (MaxCommandCount && !mRuntimeState.recordedGraphicsWork &&
-				DX12RuntimeState::UsesRenderedRecordingClock() &&
-				DX12ExecuteIndirectRuntime::HasGraphicsDraw(DX12WrapperRuntimeUtils::UnwrapCommandSignature(pCommandSignature)))
+			const auto terminal = DX12ExecuteIndirectRuntime::TerminalArgument(pCommandSignature);
+			const bool draw = terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW || terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+			if (draw)
+				++mRuntimeState.callNumbers->draw;
+			else if (terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)
+				++mRuntimeState.callNumbers->dispatch;
+			if (MaxCommandCount && !mRuntimeState.recordedGraphicsWork && DX12RuntimeState::UsesRenderedRecordingClock() &&
+				(draw || terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH))
 				MarkRenderedGraphicsWork();
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::ExecuteIndirect, MaxCommandCount, ArgumentBufferOffset, CountBufferOffset);
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::ExecuteIndirect);

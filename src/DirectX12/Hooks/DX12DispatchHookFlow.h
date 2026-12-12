@@ -553,6 +553,7 @@ public:
 			dispatchDecision->computeShaderHash);
 		DX12_DIAG_QPC(prepareProbeBegin);
 		MigotoCommandVmUtils::State vm;
+		vm.callNumbers = effectiveState->callNumbers;
 		vm.call.type = DrawCall::Dispatch;
 		vm.call.ThreadGroupCountX = threadGroupCountX;
 		vm.call.ThreadGroupCountY = threadGroupCountY;

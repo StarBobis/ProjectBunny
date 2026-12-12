@@ -17,6 +17,12 @@ enum class DrawCall {
 	DispatchIndirect             = 9,
 };
 
+struct DrawDispatchNumbers
+{
+	std::uint32_t draw = 0;
+	std::uint32_t dispatch = 0;
+};
+
 struct DrawCallParameters
 {
 	DrawCall type = DrawCall::Invalid;

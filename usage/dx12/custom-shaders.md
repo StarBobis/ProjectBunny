@@ -37,7 +37,9 @@ draw = 3, 0
 | `blend` | `disable` 或 `操作 源因子 目标因子` |
 | `alpha_to_coverage` | 多重采样目标使用像素着色器输出的 alpha 生成采样覆盖掩码。支持 `on`、`off` 及加载时求值的布尔表达式 |
 | `sample_mask` | 用十六进制掩码指定可写的采样，`0x` 前缀可省略。例如在 4× MSAA 下，`A` 开放采样 1 和 3，`12` 只开放采样 1 |
-| `cull` | none/front/back |
+| `fill` | `solid`、`wireframe`，也接受 `D3D11_FILL_SOLID`、`D3D11_FILL_WIREFRAME` |
+| `cull` | `none`、`front`、`back`，可带 `D3D11_CULL_` 前缀 |
+| `front` | 用 `Clockwise` 或 `CounterClockwise` 指定正面绕序 |
 | `depth_clip_enable` | 是否按近、远裁剪平面裁剪几何体。支持 `on`、`off`、`true`、`false` 和加载时求值的布尔表达式 |
 | `depth_bias` | 有符号整数深度偏移。实际偏移量依赖深度缓冲格式 |
 | `slope_scaled_depth_bias` | 乘以三角形最大深度斜率的浮点系数 |

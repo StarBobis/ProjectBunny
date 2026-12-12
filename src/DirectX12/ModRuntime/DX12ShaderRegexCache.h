@@ -1,4 +1,5 @@
 #pragma once
+#include "ShaderTools/DX12DxbcDisassembly.h"
 
 #include <cstdint>
 #include <array>
@@ -29,7 +30,7 @@ class DX12ShaderRegexCache
 {
 public:
 	static std::shared_ptr<const DX12ShaderRegexCache> FromIni(const Bunny::IniDocument &ini,
-		bool writeEnabled, bool assembleSignatureComments);
+		bool writeEnabled, bool assembleSignatureComments, DX12DxbcDisassemblyOptions dxbc = {});
 
 	std::optional<DX12ShaderRegexCacheKey> Key(std::string_view renderer,
 		std::span<const unsigned char> original = {}) const;
@@ -44,6 +45,7 @@ private:
 	std::filesystem::path Path(std::uint64_t hash, const char *stage) const;
 	std::filesystem::path directory;
 	std::uint32_t rules = 0;
+	std::uint32_t dxbcRules = 0;
 	std::optional<DX12CacheDigest> rulesDigest;
 	bool writable = false;
 };

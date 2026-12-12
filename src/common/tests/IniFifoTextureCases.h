@@ -8,6 +8,25 @@ namespace migoto::tests {
 
 inline constexpr std::uint32_t fifoRed = 0xff0000ff, fifoGreen = 0xff00ff00, fifoBlue = 0xffff0000;
 
+inline constexpr char poolSizeNamespace[] = "namespace=Pool Scope.ini\n[PoolCapacity]\npool_size=7\n"
+	"[CommandListSizes]\n$scoped = #PoolCapacity\n$fallback = PoolFixed->Size\n";
+
+// Both runtimes load the same empty pools and execute these Constants and Present commands.
+inline std::string PoolCapacityIni(unsigned size)
+{
+	return "global $capacity=0\nglobal $fixed=0\nglobal $fifo=0\nglobal $scoped=0\n"
+		"global $fallback=0\nglobal $qualified=0\nglobal $guard=37\nglobal $fromkey=0\n"
+		"$capacity=PoolCapacity->Size\n$fixed=#PoolFixed\n$fifo=#PoolQueue\n"
+		"$guard=1 || #PoolMissing\n$guard=PoolEmpty->Size\n"
+		"[PoolCapacity]\npool_size=" + std::to_string(size) +
+		"\n[PoolFixed]\npool_index_type=static\npool_size=5\n"
+		"[PoolQueue]\npool_index_type=fifo\npool_size=4\npool_allocate_slot_on_missing=1\n"
+		"[PoolEmpty]\npool_size=0\n"
+		"[Present]\nrun=CommandList\\Pool Scope.ini\\Sizes\npost $qualified=#Pool\\Pool Scope.ini\\Capacity + 2\n"
+		"[KeyCapacity]\nkey=XB2_A\ntype=hold\ncondition=#PoolCapacity == 0\nrun=CommandListKeyCapacity\n"
+		"[CommandListKeyCapacity]\n$fromkey=PoolQueue->Size\n";
+}
+
 struct FifoTextureSample {
 	const char *resource;
 	std::uint32_t pixel;
@@ -66,6 +85,39 @@ inline std::string FifoTextureIni(const std::string &prefix)
 		"ResourceResetFifo=ref PoolResetFifo[22]\nResourceResetFifoMissing=ref PoolResetFifo[33]\n"
 		"PoolResetFifo[22]=ref ResourceGreen\nPoolResetFifo[33]=ref ResourceRed\nResourceResetFifoOwner=ref PoolResetFifo[22]\n";
 	return ini;
+}
+
+inline constexpr FifoTextureSample poolRangeSamples[]{
+	{"ResourceBroadcast", fifoRed}, {"ResourceWrapped", fifoGreen}, {"ResourceSkipped", fifoRed},
+	{"ResourceShiftRight", fifoGreen}, {"ResourceShiftLeft", 0}, {"ResourceUnchanged", fifoGreen},
+	{"ResourcePhysical", fifoGreen}, {"ResourceMissingKey", fifoGreen}, {"ResourceOwner", fifoRed},
+	{"ResourceCleared", 0}, {"ResourceCold", fifoGreen}, {"ResourceWarm", 0}
+};
+
+inline std::string TexturePoolRangeIni(const std::string &green, const std::string &red)
+{
+	std::string ini = "[PoolRangeA]\npool_size=4\nfilename=" + green +
+		"\n[PoolRangeB]\npool_index_type=static\npool_size=4\nfilename=" + green +
+		"\n[PoolRangeF]\npool_index_type=fifo\npool_size=2\nfilename=" + green +
+		"\n[PoolRangeEmpty]\npool_size=2\nfilename=" + green +
+		"\n[ResourceRangeGreen]\nfilename=" + green + "\n[ResourceRangeRed]\nfilename=" + red + "\n[ResourceRangeNull]\n";
+	for (const auto &sample : poolRangeSamples)
+		ini += std::string("[") + sample.resource + "]\n";
+	return ini + "[CommandListRanges]\nlocal $last=2.7\nPoolRangeA[*]=ref ResourceRangeRed\n"
+		"ResourceBroadcast=ref PoolRangeA[3]\nPoolRangeA[1]=ref ResourceRangeGreen\nPoolRangeA[2]=null\n"
+		"PoolRangeB[*]=ref ResourceRangeRed\nPoolRangeB[0:$last]=ref PoolRangeA[-3:-1] unless_null\n"
+		"ResourceWrapped=ref PoolRangeB[0]\nResourceSkipped=ref PoolRangeB[1]\n"
+		"PoolRangeA[1:3]=ref PoolRangeA[0:2]\nResourceShiftRight=ref PoolRangeA[2]\n"
+		"PoolRangeA[0:2]=ref PoolRangeA[1:3]\nResourceShiftLeft=ref PoolRangeA[2]\n"
+		"PoolRangeA[2:4]=ref PoolRangeA[0:2]\nPoolRangeA[0:3]=ref PoolRangeB[1:2]\n"
+		"PoolRangeA[1:1]=ref PoolRangeB[nan:0]\nPoolRangeA[1:1]=ref PoolRangeB[0.9:0.5]\n"
+		"ResourceUnchanged=ref PoolRangeA[1]\nPoolRangeF[10]=ref ResourceRangeGreen\n"
+		"PoolRangeF[*]=ref ResourceRangeRed\nPoolRangeF[1:1]=ref PoolRangeA[1:1]\n"
+		"PoolRangeB[3:3]=ref PoolRangeF[1:1]\nResourcePhysical=ref PoolRangeB[3]\n"
+		"ResourceMissingKey=ref PoolRangeF[55]\nPoolRangeF[22]=ref ResourceRangeGreen\nResourceOwner=ref PoolRangeF[10]\n"
+		"PoolRangeB[*]=null\nResourceCleared=ref PoolRangeB[3]\n"
+		"ResourceWarm=ref PoolRangeEmpty[0]\nPoolRangeEmpty[*]=ref ResourceRangeNull\n"
+		"ResourceWarm=ref PoolRangeEmpty[0]\nResourceCold=ref PoolRangeEmpty[1]\n";
 }
 
 }

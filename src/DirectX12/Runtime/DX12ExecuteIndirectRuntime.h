@@ -40,16 +40,14 @@ public:
 		signature->SetPrivateData(terminalArgumentKey, sizeof(type), &type);
 	}
 
-	static bool HasGraphicsDraw(ID3D12CommandSignature *signature)
+	static std::optional<D3D12_INDIRECT_ARGUMENT_TYPE> TerminalArgument(ID3D12CommandSignature *signature)
 	{
 		D3D12_INDIRECT_ARGUMENT_TYPE terminal{};
 		UINT bytes = sizeof(terminal);
 		if (!signature || FAILED(signature->GetPrivateData(terminalArgumentKey, &bytes, &terminal)) ||
 			bytes != sizeof(terminal))
-			return false;
-		return terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
-			terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ||
-			terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+			return std::nullopt;
+		return terminal;
 	}
 
 	static void ObserveRootChanges(ID3D12CommandSignature *signature, DX12SimulateContext &state, bool trackCompute)
@@ -163,6 +161,7 @@ public:
 
 		PreSkinProbe &probe = ScratchProbe();
 		MigotoCommandVmUtils::State vm;
+		vm.callNumbers = DX12CommandListRuntime::GetCallNumbers(commandList);
 		PreparePreSkinProbe(commandList, &probe, vm);
 
 		if (originalExecuteIndirect) {

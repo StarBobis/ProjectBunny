@@ -12,6 +12,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "DX12ShaderModelParse.h"
+#include "DX12DxbcDisassembly.h"
 #include "DX12DxilDisassembly.h"
 #include "ShaderDirectory.h"
 #include <mutex>
@@ -66,6 +67,7 @@ static UINT64 gPsoSerial = 0;
 enum class ShaderDumpPhase { Idle, Requested, Capturing, Ready, Running };
 static std::atomic<ShaderDumpPhase> gShaderDumpPhase{ShaderDumpPhase::Idle};
 static std::wstring gRequestedShaderDirectory;
+static bool gRequestedPatchCbOffsets = false;
 
 typedef HRESULT(WINAPI *PFN_D3D_DISASSEMBLE)(
 	LPCVOID, SIZE_T, UINT, LPCSTR, ID3DBlob**);
@@ -467,12 +469,22 @@ static IDxcCompiler3 *DxilDisassembler()
 	return compiler.Get();
 }
 
-static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const ShaderRecord &record, bool &skipped)
+static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const ShaderRecord &record,
+	bool patchCbOffsets, bool &skipped)
 {
+	const auto writeAnnotated = [&] {
+		// DX11 manual dumps always retain undecipherable data for reassembly.
+		auto bytecode = record.bytecode;
+		std::vector<uint8_t> listing;
+		return DX12DisassembleDxbc(bytecode, listing, {patchCbOffsets, true}) &&
+			WriteNewDumpFile(path, listing.data(), listing.size(), skipped);
+	};
+	if (patchCbOffsets)
+		return writeAnnotated();
 	if (!EnsureD3DDisassemble())
 		return false;
 
-	ID3DBlob *disassembly = nullptr;
+	Microsoft::WRL::ComPtr<ID3DBlob> disassembly;
 	const UINT flags = D3D_DISASM_ENABLE_DEFAULT_VALUE_PRINTS | D3D_DISASM_DISABLE_DEBUG_INFO;
 	HRESULT hr = gD3DDisassemble(
 		record.bytecode.data(), record.bytecode.size(), flags, nullptr, &disassembly);
@@ -482,8 +494,9 @@ static bool WriteDXBCDisassemblyFile(const std::filesystem::path &path, const Sh
 		return false;
 	}
 
-	const bool written = WriteNewDumpFile(path, disassembly->GetBufferPointer(), disassembly->GetBufferSize(), skipped);
-	disassembly->Release();
+	const std::string_view text(static_cast<const char *>(disassembly->GetBufferPointer()), disassembly->GetBufferSize());
+	const bool written = text.find("undecipherable custom data") != text.npos ?
+		writeAnnotated() : WriteNewDumpFile(path, text.data(), text.size(), skipped);
 	return written;
 }
 
@@ -532,7 +545,7 @@ std::string_view DX12DxilDisassemblerVersion()
 	return revision;
 }
 
-static bool WriteShaderDisassemblyFile(const wchar_t *dir, const ShaderRecord &record, bool &skipped)
+static bool WriteShaderDisassemblyFile(const wchar_t *dir, const ShaderRecord &record, bool patchCbOffsets, bool &skipped)
 {
 	const auto path = ShaderDumpPath(dir, record, L".asm.txt");
 	skipped = HaveDumpFile(path);
@@ -547,7 +560,7 @@ static bool WriteShaderDisassemblyFile(const wchar_t *dir, const ShaderRecord &r
 		}
 		return WriteNewDumpFile(path, text->GetStringPointer(), text->GetStringLength(), skipped);
 	}
-	return WriteDXBCDisassemblyFile(path, record, skipped);
+	return WriteDXBCDisassemblyFile(path, record, patchCbOffsets, skipped);
 }
 
 struct ShaderAnalysisRecord
@@ -1652,7 +1665,7 @@ void DX12DumpFrameAnalysis(UINT64 session)
 
 static void DX12DumpShaderRecords(
 	const std::vector<ShaderRecord> &shaders, const std::vector<PsoRecord> &psos,
-	const wchar_t *statusPrefix, const wchar_t *dir)
+	const wchar_t *statusPrefix, const wchar_t *dir, bool patchCbOffsets)
 {
 	if (!*dir) {
 		DX12OverlayStatusState::SetStatus(L"F9 shader dump disabled: override_directory is empty");
@@ -1683,7 +1696,7 @@ static void DX12DumpShaderRecords(
 				writtenShaders++;
 		}
 		skipped = false;
-		if (WriteShaderDisassemblyFile(dir, shader, skipped)) {
+		if (WriteShaderDisassemblyFile(dir, shader, patchCbOffsets, skipped)) {
 			if (skipped)
 				skippedDisassembly++;
 			else
@@ -1709,6 +1722,7 @@ static void DX12DumpShaderRecords(
 struct ShaderDumpThreadArgs
 {
 	std::wstring directory;
+	bool patchCbOffsets = false;
 	std::vector<ShaderRecord> shaders;
 	std::vector<PsoRecord> psos;
 };
@@ -1724,7 +1738,7 @@ static DWORD WINAPI DX12ShaderDumpThreadProc(void *param)
 	ShaderDumpThreadArgs *args = static_cast<ShaderDumpThreadArgs*>(param);
 	__try {
 		if (args)
-			DX12DumpShaderRecords(args->shaders, args->psos, L"frame shaders", args->directory.c_str());
+			DX12DumpShaderRecords(args->shaders, args->psos, L"frame shaders", args->directory.c_str(), args->patchCbOffsets);
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
 		DX12_LOG_TEXT("F9 shader dump failed after exception=0x%lx\n", GetExceptionCode());
@@ -1737,7 +1751,8 @@ static DWORD WINAPI DX12ShaderDumpThreadProc(void *param)
 
 void DX12RequestShaderDump()
 {
-	auto directory = DX12GetShaderFixesDirectory();
+	bool patchCbOffsets = false;
+	auto directory = DX12GetShaderFixesDirectory(&patchCbOffsets);
 	if (directory.empty()) {
 		DX12OverlayStatusState::SetStatus(L"F9 shader dump disabled: override_directory is empty");
 		return;
@@ -1748,6 +1763,7 @@ void DX12RequestShaderDump()
 	const bool available = gShaderDumpPhase.load() == ShaderDumpPhase::Idle;
 	if (available) {
 		gRequestedShaderDirectory.swap(directory);
+		gRequestedPatchCbOffsets = patchCbOffsets;
 		gShaderDumpPhase.store(ShaderDumpPhase::Requested);
 	}
 	ReleaseSRWLockExclusive(&gDumpLock);
@@ -1808,6 +1824,7 @@ void DX12DumpCapturedFrameShaders()
 		return;
 	}
 	args->directory.swap(gRequestedShaderDirectory);
+	args->patchCbOffsets = gRequestedPatchCbOffsets;
 	SnapshotFrameShadersAndPsos(frameInfos, &args->shaders, &args->psos);
 	DX12_LOG_TEXT("F9 captured frame shaders: framePsos=%zu shaders=%zu psos=%zu\n",
 		frameInfos.size(), args->shaders.size(), args->psos.size());

@@ -119,6 +119,11 @@ public:
 	static void GetTrackingCacheFast(ID3D12GraphicsCommandList *commandList, DX12CommandListTrackingCache &out);
 	static DX12CommandListTrackingState GetTrackingState(ID3D12GraphicsCommandList *commandList);
 	static DX12SimulateContext *GetStatePtrFast(ID3D12GraphicsCommandList *commandList);
+	static std::optional<DrawDispatchNumbers> GetCallNumbers(ID3D12GraphicsCommandList *commandList)
+	{
+		const auto *state = commandList ? GetStatePtrFast(commandList) : nullptr;
+		return state ? state->callNumbers : std::nullopt;
+	}
 	static void TlsInvalidateIfMatch(ID3D12GraphicsCommandList *commandList);
 
 	static void Register(ID3D12GraphicsCommandList *commandList);

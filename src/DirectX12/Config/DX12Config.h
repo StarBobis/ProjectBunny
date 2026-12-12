@@ -639,6 +639,7 @@ struct TexturePoolOperand {
 	std::wstring name;
 	std::wstring scopedPool;
 	std::wstring index;
+	std::wstring rangeEnd;
 	std::optional<size_t> staticSlot;
 	bool allSlots = false;
 };
@@ -1330,6 +1331,16 @@ inline bool ParseTexturePoolOperand(const std::wstring &text, const std::wstring
 			operand.allSlots = destination && pool && pool->fileTexturePool.has_value();
 			return operand.allSlots;
 		}
+		const auto colon = index.find(L':');
+		if (colon != index.npos) {
+			if (!pool || !pool->fileTexturePool)
+				return false;
+			operand.index = IniDocumentText::Trim(index.substr(0, colon));
+			operand.rangeEnd = IniDocumentText::Trim(index.substr(colon + 1));
+			using Parser = MigotoCommandVmUtils::ExpressionParser;
+			return !operand.index.empty() && !operand.rangeEnd.empty() &&
+				Parser::ValidSyntax(operand.index) && Parser::ValidSyntax(operand.rangeEnd);
+		}
 		if (pool && pool->fileTexturePool && pool->fileTexturePool->staticDestinations) {
 			float literal;
 			if (!migoto::ReadIniFloatLiteral(index.c_str(), literal))
@@ -1352,8 +1363,10 @@ inline bool ParseTexturePoolReference(const std::wstring &key, const ResourceRef
 	reference.unlessNull = options.unlessNull;
 	if (!ParseTexturePoolOperand(key, iniNamespace, reference.destination, ini, true))
 		return false;
-	if (!Text::EqualsI(options.source, L"null") && (reference.destination.allSlots || !options.reference ||
+	if (!Text::EqualsI(options.source, L"null") && (!options.reference ||
 		!ParseTexturePoolOperand(options.source, iniNamespace, reference.source, ini)))
+		return false;
+	if (reference.destination.rangeEnd.empty() != reference.source.rangeEnd.empty())
 		return false;
 	action.kind = CommandListActionKind::ResourceAssignment;
 	action.resource = key;
@@ -2891,6 +2904,12 @@ public:
 
 using ResourceMap = std::unordered_map<std::wstring, ResourceConfig>;
 
+struct FileTextureSlot {
+	std::optional<std::shared_ptr<const DX12TextureView>> published;
+	bool readTemplate = false;
+	bool physicalDestination = false;
+};
+
 struct FileTexturePool {
 	uint32_t size;
 	ResourceConfig resource;
@@ -2898,7 +2917,9 @@ struct FileTexturePool {
 	std::shared_ptr<std::unordered_set<size_t>> staticDestinations;
 	bool resetElementType;
 	// An absent view reads the template. An engaged null explicitly unbinds the slot.
-	std::unordered_map<size_t, std::optional<std::shared_ptr<const DX12TextureView>>> views;
+	std::unordered_map<size_t, FileTextureSlot> views;
+	std::optional<std::shared_ptr<const DX12TextureView>> broadcast;
+	bool allDestinations = false;
 };
 
 using FileTexturePoolMap = std::unordered_map<std::wstring, FileTexturePool>;
@@ -2988,7 +3009,7 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 				if (!isStatic && !isFifo && type != L"ring")
 					warnings.push_back(L"Unknown pool_index_type in [" + section.name + L"], using ring");
 			}
-			if (const auto *entry = section.FindFirstSetting(L"pool_element_type_switch_reset"); isStatic && entry) {
+			if (const auto *entry = section.FindFirstSetting(L"pool_element_type_switch_reset")) {
 				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
 					entry->iniNamespace, huntingMode, &declarations);
 				resetElementType = value.value_or(true);

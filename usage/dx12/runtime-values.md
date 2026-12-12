@@ -40,7 +40,11 @@
 
 在通过 `cs_hash` 和 `match_cs_tN_hash` 命中的蒙皮覆盖段内，三个线程组参数始终取自游戏的原始 `Dispatch`。即使覆盖段用 `dispatch` 改写实际组数，`post` 赋值也能在派发返回后读到原始组数。普通计算着色器的 ShaderOverride 和命中的 ShaderRegex 也能读取这些参数，包括它们调用的命名列表。即使前面已经发起过额外派发，后续表达式读取的仍是游戏的原始组数。图形绘制和独立 Present 中的线程组数为 0。
 
-间接命令参数以及 `draw_number` 和 `dispatch_number` 的逐调用计数仍待对齐。
+`draw_number` 和 `dispatch_number` 分别读取当前游戏命令列表包装器收到的绘制和计算派发调用次数，首个同类调用读到 1。计数在 pre 和 post 命令前更新，零数量、被跳过和未匹配覆盖的游戏调用也计入。Mod 自己发出的绘制和派发，以及绕过包装器的原生调用，不增加这两个数。
+
+各个列表独立计数。对同一对象调用 Reset、ClearState、Present、执行 bundle、重复提交已有列表或按 F10 重载配置时，先前录制的次数仍然保留。新建列表从零开始。独立 Present、按键回调等没有当前游戏录制列表的命令读到 NaN。该值按录制时的 API 调用顺序计算。
+
+`ExecuteIndirect` 的签名已登记且以 Draw、DrawIndexed 或 Dispatch 结束时，各计一次调用，包括参数或计数缓冲指定零次执行的情形。签名类型未知、网格绘制和光线追踪不计入。间接参数与 GPU 实际执行数另计。
 
 游戏直接命令列表中的 Draw 和 Dispatch 覆盖可以读取 `scissor0_left` 到 `scissor15_bottom`。索引范围为 0–15，省略索引时使用 0。未绑定的矩形和无游戏命令列表的独立命令返回 0。Reset 和 ClearState 清除当前列表的记录。
 

@@ -1,6 +1,7 @@
 #include "DX12ModRuntimeInternal.h"
 #include "D3D_Shaders/stdafx.h"
 #include "DX12ShaderFixFiles.h"
+#include "DX12ShaderFixIndex.h"
 #include "DX12ShaderRegexCache.h"
 #include "ShaderTools/DX12DxilDisassembly.h"
 #include "ShaderTools/DX12DxilRegexTemps.h"
@@ -43,6 +44,7 @@ struct ShaderMatchWork {
 	UINT64 hash;
 	bool dxil;
 	std::shared_ptr<const DX12ShaderRegexCache> cache;
+	DX12DxbcDisassemblyOptions dxbc;
 	std::vector<ShaderRule> rules;
 	ShaderMatches result;
 	bool insertedModuleData = false;
@@ -55,7 +57,7 @@ void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &mode
 	const bool dxil = model[3] == '6';
 	if (!dxil && model[3] != '4' && model[3] != '5')
 		return;
-	ShaderMatchWork shader{stage, hash, dxil, diskCache};
+	ShaderMatchWork shader{stage, hash, dxil, diskCache, gShaderFixIndex.dxbc};
 	for (const auto &[name, group] : gShaderRegexes) {
 		if (!group.excludedHashes.contains(hash) && ShaderModelMatchesRegex(group, model)) {
 			// SSA names only take effect in replacements. A temps-only DXIL
@@ -202,16 +204,8 @@ bool MatchInstructions(ShaderMatchWork &shader, std::vector<byte_t> &bytes)
 		}
 		original = {dxil->GetStringPointer(), dxil->GetStringLength()};
 	} else {
-		// The shared disassembler records unrecognised encodings in its process-wide lookup table.
-		const std::lock_guard lock(gDX12ShaderAssemblyLock);
-		try {
-			const auto hr = disassembler(&bytes, &assembly, nullptr, 0, true);
-			if (FAILED(hr) || assembly.empty()) {
-				DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,disassembly=0x%08lx", shader.stage, shader.hash, hr);
-				return false;
-			}
-		} catch ([[maybe_unused]] const std::exception &error) {
-			DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,disassembly=%s", shader.stage, shader.hash, error.what());
+		if (!DX12DisassembleDxbc(bytes, assembly, shader.dxbc)) {
+			DX12_LOG("DX12ShaderRegex", "stage=%s,hash=%016llx,dxbc_disassembly_failed=1", shader.stage, shader.hash);
 			return false;
 		}
 		original = {reinterpret_cast<const char *>(assembly.data()), assembly.size()};

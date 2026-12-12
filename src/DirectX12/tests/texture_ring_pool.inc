@@ -38,11 +38,15 @@ void TestTextureRingPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 			"PoolFixed[0+0]=ref PoolReadClaims[20]\nResourceSelected=ref PoolReadClaims[10]\n"
 			"[CustomShaderSamplePaint]\ncs=" << shader.filename().string()
 			<< "\ncs-t1=ResourceSelected\ncs-u0=ResourcePoolOutput\ndispatch=1,1,1\n";
+		ini << migoto::tests::TexturePoolRangeIni(firstFile.filename().string(), redFile.filename().string());
+		for (const auto &sample : migoto::tests::poolRangeSamples)
+			ini << "[CommandListSelect" << sample.resource << "]\nResourceSelected=ref " << sample.resource << "\n";
 		ini.close();
 		Require(DX12ModRuntimeLoad(path.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load texture ring pool");
 		DX12ModRefreshRuntimeStateAfterReload();
 	};
-	std::array<UINT, 17> pixels{};
+	constexpr size_t rangeStart = 17;
+	std::array<UINT, rangeStart + std::size(migoto::tests::poolRangeSamples)> pixels{};
 	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(pixels));
 	const auto run = [&](List &list, const wchar_t *name) {
 		DX12ModIaReplacement result;
@@ -75,6 +79,11 @@ void TestTextureRingPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 	run(old, L"CommandListFixedPaint");
 	sample(old, L"CommandListFixedLast", 10);
 	sample(old, L"CommandListFixedOther", 11);
+	run(old, L"CommandListRanges");
+	for (UINT i = 0; i < std::size(migoto::tests::poolRangeSamples); ++i) {
+		const std::string name = std::string("CommandListSelect") + migoto::tests::poolRangeSamples[i].resource;
+		sample(old, std::wstring(name.begin(), name.end()).c_str(), static_cast<UINT>(rangeStart) + i);
+	}
 	Check(old.list->Close());
 	setup(later);
 	sample(later, L"CommandListOdd", 2);
@@ -117,8 +126,15 @@ void TestTextureRingPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 	readback->Unmap(0, &noWrite);
 	const std::array<UINT, 17> expected{red, green, red, 0, green, blue, red, red, 0, green,
 		red, green, red, 0, red, red, blue};
-	if (pixels != expected)
+	if (!std::equal(expected.begin(), expected.end(), pixels.begin()))
 		for (UINT pixel : pixels)
 			fprintf(stderr, "pool pixel %08x\n", pixel);
-	Require(pixels == expected, "ring expressions and static literals, rejected indices without FIFO allocation, cross-recording state and F10");
+	Require(std::equal(expected.begin(), expected.end(), pixels.begin()),
+		"ring expressions and static literals, rejected indices without FIFO allocation, cross-recording state and F10");
+	for (size_t i = 0; i < std::size(migoto::tests::poolRangeSamples); ++i) {
+		const auto &sample = migoto::tests::poolRangeSamples[i];
+		if (pixels[rangeStart + i] != sample.pixel)
+			fprintf(stderr, "%s range RGBA %08x expected %08x\n", sample.resource, pixels[rangeStart + i], sample.pixel);
+		Require(pixels[rangeStart + i] == sample.pixel, sample.resource);
+	}
 }

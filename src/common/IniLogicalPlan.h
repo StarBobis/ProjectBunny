@@ -29,7 +29,8 @@ struct EagerGroup {
 struct Plan {
 	std::vector<Chain> chains;
 	std::vector<EagerGroup> eagerGroups;
-	std::vector<std::wstring> variables, namedResources;
+	std::vector<std::wstring> variables, namedResources, namedPools;
+	bool hasPoolOperand = false;
 	bool valid = false;
 
 	const EagerGroup *FindEager(size_t start) const

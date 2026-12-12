@@ -104,7 +104,7 @@ uint32_t Checksum(uint64_t hash, const char *stage, const Header &header,
 }
 
 std::shared_ptr<const DX12ShaderRegexCache> DX12ShaderRegexCache::FromIni(const Bunny::IniDocument &ini,
-	bool writeEnabled, bool assembleSignatureComments)
+	bool writeEnabled, bool assembleSignatureComments, DX12DxbcDisassemblyOptions dxbc)
 {
 	std::wstring value;
 	if (!ini.GetString(L"Rendering", L"cache_directory", &value))
@@ -147,6 +147,8 @@ std::shared_ptr<const DX12ShaderRegexCache> DX12ShaderRegexCache::FromIni(const 
 		}
 	}
 	cache->rules = key;
+	const uint8_t flags = (dxbc.patchCbOffsets ? 1u : 0u) | (dxbc.showCustomData ? 2u : 0u);
+	cache->dxbcRules = flags ? Append(key, &flags, sizeof(flags)) : key;
 	cache->rulesDigest = Digest(serialized.data(), serialized.size());
 	return cache;
 }
@@ -155,7 +157,7 @@ std::optional<DX12ShaderRegexCacheKey> DX12ShaderRegexCache::Key(std::string_vie
 	std::span<const unsigned char> original) const
 {
 	DX12ShaderRegexCacheKey key{renderer.empty() ? dxbcFormatVersion : dxilFormatVersion,
-		Append(rules, renderer.data(), renderer.size())};
+		renderer.empty() ? dxbcRules : Append(rules, renderer.data(), renderer.size())};
 	if (original.empty())
 		return key;
 	const auto toolchain = ToolchainDigest(renderer);

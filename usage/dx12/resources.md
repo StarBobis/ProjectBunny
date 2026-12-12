@@ -212,6 +212,28 @@ post run = CustomShaderShow
 
 `CustomShaderShow` 的像素着色器可通过 `ps-t3 = ResourceSelected` 读取选中的纹理。后续阶段重新绑定或清空池槽时，已经保存到 `ResourceSelected` 的视图仍然有效。
 
+### 在命令中读取池容量
+
+`PoolPaint->Size` 和 `#PoolPaint` 都返回池声明的槽位数。Static、Ring、FIFO 文件纹理池在第一次写入前即可查询。查询不会加载模板纹理、占用槽位或改变 FIFO 的淘汰顺序。F10 重载后，命令读取新配置的容量。
+
+```ini
+[Constants]
+global $slots = 0
+$slots = PoolPaint->Size
+
+[PoolPaint]
+pool_size = 8
+
+[Present]
+if #PoolPaint > 4
+  run = CommandListLargePool
+endif
+```
+
+包含文件内的命令优先读取当前命名空间的同名池，然后查找全局池。也可以用 `#Pool\Mod Name.ini\Paint` 指定命名空间。`[Constants]` 应先声明变量，再用赋值命令读取容量。Key 或 Preset 触发的命令列表也可使用此查询。`condition=`、包含文件条件、`pool_size=` 等静态配置字段只接受各自允许的操作数。
+
+DX12 的这个查询用于整池。DX11 中 `#PoolPaint[$id]` 表示所选物理槽，`PoolPaint[$id]->Size` 表示元素的资源字节数，这两个按元素查询仍待迁移。
+
 ### 使用固定索引的 Static 池
 
 `pool_index_type = static` 在加载 INI 时确定每次引用的槽位，适合命令始终使用同一槽的文件纹理。方括号内填写有限浮点数字面量。下例中的 `-1.9` 向零截断为 `-1`，在两个槽中循环到槽 1，所以读回的是刚写入的红色纹理。
@@ -266,6 +288,20 @@ ResourceSelected = ref PoolPaint[0]
 Ring 池中仅从模板读取的槽继续使用模板。FIFO 池保留已登记 UID 的槽号和下一次淘汰位置。已清空的 UID 读到空视图，未登记的 UID 仍遵循 `pool_allocate_slot_on_missing`。
 
 Static 池会在解析写入命令时标记目标槽，即使该命令位于未执行的分支。第一次通配清空会清除标记槽中已经读入或写入的纹理。尚未加载的文件模板在首次读取时仍可取得。默认设置下，这次清空也会撤销目标标记。之后用固定索引重新写入的值可以通过 `PoolFixed[1] = null` 单独清空。若希望每次 `PoolFixed[*] = null` 都清空这些槽，请在池段设置 `pool_element_type_switch_reset = 0`。
+
+### 成批引用文件纹理
+
+`PoolPaint[*] = ref ResourcePaint` 会将当前纹理赋给所有物理槽，之后更改源名称的绑定不影响这些引用。对 FIFO 池执行此操作会保留 UID 的位置和淘汰顺序。读取尚未登记的 UID 仍遵循该池的缺失键设置。
+
+```ini
+[CommandListCopyPaint]
+PoolPaint[*] = ref ResourceRed
+PoolSaved[0:2] = ref PoolPaint[-1:1] unless_null
+```
+
+两个区间都包含首尾位置，长度必须相等。端点可使用变量和算术表达式，向零截断后按各池容量回绕。例如 `[-1:1]` 依次选中末槽、槽 0 和槽 1。非有限值、结束位置小于开始位置、跨越超过一圈和长度不同的区间都会跳过整条命令。`unless_null` 逐槽保留空源所对应的原目标。
+
+同池区间单侧重叠时会按保留源数据的方向赋值；相同区间和从首尾两侧同时重叠的区间会跳过。批量引用需要显式填写 `ref`。双端区间可用于文件纹理池之间的引用，整池清空使用 `PoolSaved[*] = null`。
 
 ## 保存纹理副本
 

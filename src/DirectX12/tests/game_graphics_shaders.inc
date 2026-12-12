@@ -331,6 +331,30 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		"[CustomShaderOutside]\nvs=outside-vs.hlsl\nps=pre.hlsl\ncull=none\ndraw=3,0\n";
 	ComPtr<IDXGISwapChain3> clipChain;
 	Check(chain->QueryInterface(IID_PPV_ARGS(&clipChain)));
+	const auto rasterEnums = [&](const char *settings, D3D12_FILL_MODE fill, D3D12_CULL_MODE cull, BOOL ccw) {
+		LoadPresentFixture(ini, std::string("[Present]\npost run=CustomShaderBackground\npost run=CustomShaderShape\n"
+			"[CustomShaderBackground]\nvs=custom-vs.hlsl\nps=green.hlsl\ncull=none\ndraw=3,0\n"
+			"[CustomShaderShape]\nvs=custom-vs.hlsl\nps=pre.hlsl\ndraw=3,0\n") + settings, DX12ModLoadReason::UserReload);
+		const auto elements = gCustomShaderElementSnapshot.load();
+		const auto entry = std::find_if(elements->begin(), elements->end(), [](const auto &item) {
+			return !_wcsicmp(item.first.c_str(), L"CustomShaderShape");
+		});
+		Require(entry != elements->end(), "loaded Present rasterizer enum fixture");
+		D3D12_RASTERIZER_DESC raster{};
+		Bunny::DX12CustomShaderPipelineAssembler::FillRasterizerDesc(entry->second, &raster);
+		Require(raster.FillMode == fill && raster.CullMode == cull && raster.FrontCounterClockwise == ccw,
+			"rasterizer enums use the first nonempty declaration and accept DX11 names");
+		Check(chain->Present(0, 0));
+		return ReadPresentPixels(device, queue, clipChain.Get());
+	};
+	Require(rasterEnums("fill=\nfill=d3d11_FILL_wireframe\nfill=solid\ncull=D3D11_CULL_NONE\ncull=back\n"
+		"front=CounterClockwise\nfront=Clockwise\n", D3D12_FILL_MODE_WIREFRAME, D3D12_CULL_MODE_NONE, TRUE)
+		== std::array<UINT,2>{0xff00ff00, 0xff00ff00}, "wireframe leaves both interior pixels green");
+	Require(rasterEnums("fill=D3D11_FILL_SOLID\ncull=none\nfront=Clockwise\n", D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE)
+		== std::array<UINT,2>{0xff0000ff, 0xff0000ff}, "reloading solid fill covers both pixels in red");
+	const auto rasterDefaults = rasterEnums("", D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE);
+	Require(rasterEnums("fill=unknown\nfill=wireframe\ncull=D3D11_CULL_INVALID\ncull=none\nfront=unknown\nfront=CounterClockwise\n",
+		D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE) == rasterDefaults, "invalid first enums retain Present defaults");
 	for (const auto &[setting, color] : std::array<std::pair<const char *, UINT>, 4>{{
 		{"depth_clip_enable=off\n", 0xff0000ff}, {"depth_clip_enable=on\n", 0xff00ff00},
 		{"depth_clip_enable=invalid\n", 0xff00ff00}, {"", 0xff00ff00}}}) {
@@ -1075,6 +1099,132 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	std::filesystem::remove(dir / "empty-optional.ib");
 	std::filesystem::remove(dir / "auto-window-vs.hlsl");
 	std::filesystem::remove(dir / "auto-window-ps.hlsl");
+	// Recording counts belong to the list object, including calls before enabling a Mod.
+	LoadPresentFixture(ini, "");
+	const char countCs[] = "[numthreads(1,1,1)] void main(){}";
+	ComPtr<ID3DBlob> countCode;
+	Check(D3DCompile(countCs, sizeof(countCs) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &countCode, nullptr));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC countDesc{};
+	countDesc.pRootSignature = root.Get();
+	countDesc.CS = {countCode->GetBufferPointer(), countCode->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> countPipeline;
+	Check(wrapped->CreateComputePipelineState(&countDesc, IID_PPV_ARGS(&countPipeline)));
+	const auto bindCountDraw = [&](List &game) {
+		auto *list = game.list.Get();
+		list->SetPipelineState(pipeline.Get());
+		list->SetGraphicsRootSignature(root.Get());
+		const UINT args[]{1,1};
+		list->SetGraphicsRoot32BitConstants(0, 2, args, 0);
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		list->IASetIndexBuffer(&ib);
+		list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+		const D3D12_VIEWPORT viewport{0,0,width,1,0,1};
+		const D3D12_RECT rect{0,0,width,1};
+		list->RSSetViewports(1, &viewport);
+		list->RSSetScissorRects(1, &rect);
+	};
+	const auto bindCountDispatch = [&](List &game) {
+		game.list->SetPipelineState(countPipeline.Get());
+		game.list->SetComputeRootSignature(root.Get());
+	};
+	List countA(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT), countB(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	bindCountDraw(countA);
+	countA.list->DrawInstanced(0, 0, 0, 0);
+	auto *countNative = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(countA.list.Get()));
+	countNative->DrawInstanced(0, 0, 0, 0); // An original callback bypasses the wrapper.
+	bindCountDispatch(countA);
+	countA.list->Dispatch(0, 1, 1);
+	List countBundle(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_BUNDLE);
+	countBundle.list->SetPipelineState(pipeline.Get());
+	countBundle.list->SetGraphicsRootSignature(root.Get());
+	const UINT bundleArgs[]{1,1};
+	countBundle.list->SetGraphicsRoot32BitConstants(0, 2, bundleArgs, 0);
+	countBundle.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	countBundle.list->DrawInstanced(0, 0, 0, 0);
+	Check(countBundle.list->Close());
+	std::ostringstream countIni;
+	countIni << "global $draw=-1\nglobal $dispatch=-1\nglobal $postdraw=-1\nglobal $postdispatch=-1\n"
+		"global $nested=-1\nglobal $present=-1\n[Present]\n$present=draw_number\n[PresetCountNested]\n$nested=2\n"
+		"[ShaderOverrideCountDraw]\nhash=" << std::hex << DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)
+		<< "\npre run=CommandListCountPre\npre run=CustomShaderNestedCount\nhandling=skip\npost run=CommandListCountPost\n"
+		"[CustomShaderNestedCount]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\n"
+		"if draw_number == 2 && dispatch_number == 1\npreset=CountNested\ndraw=3,0\nendif\n"
+		"[ShaderOverrideCountDispatch]\nhash=" << DX12ModHashShaderBytecode(countDesc.CS.pShaderBytecode, countDesc.CS.BytecodeLength)
+		<< "\npre run=CommandListCountPre\nhandling=skip\npost run=CommandListCountPost\n"
+		"[CommandListCountPre]\n$draw=draw_number\n$dispatch=dispatch_number\n"
+		"[CommandListCountPost]\npost $postdraw=draw_number\npost $postdispatch=dispatch_number\n";
+	LoadPresentFixture(ini, countIni.str(), DX12ModLoadReason::UserReload);
+	const auto expectCount = [&](List &game, unsigned draw, unsigned dispatch, const char *operation) {
+		const auto preDraw = vm.Evaluate(L"$draw"), preDispatch = vm.Evaluate(L"$dispatch");
+		const auto postDraw = vm.Evaluate(L"$postdraw"), postDispatch = vm.Evaluate(L"$postdispatch");
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(game.list.Get()));
+		const auto recorded = DX12CommandListRuntime::GetCallNumbers(native);
+		if (preDraw != draw || preDispatch != dispatch || postDraw != draw || postDispatch != dispatch)
+			std::fprintf(stderr, "%s expected %u/%u, recording %g/%g, pre %g/%g, post %g/%g, nested %g\n", operation,
+				draw, dispatch, recorded ? double(recorded->draw) : -1., recorded ? double(recorded->dispatch) : -1.,
+				preDraw, preDispatch, postDraw, postDispatch, vm.Evaluate(L"$nested"));
+		Require(preDraw == draw && preDispatch == dispatch && postDraw == draw && postDispatch == dispatch,
+			"draw and dispatch command lists read their own object counters in both phases");
+	};
+	bindCountDraw(countA);
+	countA.list->DrawIndexedInstanced(0, 0, 0, 0, 0);
+	expectCount(countA, 2, 1, "A indexed draw after reload");
+	bindCountDispatch(countB);
+	countB.list->Dispatch(1, 0, 1);
+	expectCount(countB, 0, 1, "B dispatch");
+	const auto makeSignature = [&](ID3D12Device *owner, D3D12_INDIRECT_ARGUMENT_TYPE terminal, UINT stride) {
+		const D3D12_INDIRECT_ARGUMENT_DESC argument{terminal};
+		const D3D12_COMMAND_SIGNATURE_DESC signatureDesc{stride, 1, &argument};
+		ComPtr<ID3D12CommandSignature> signature;
+		Check(owner->CreateCommandSignature(&signatureDesc, nullptr, IID_PPV_ARGS(&signature)));
+		return signature;
+	};
+	auto drawSig = makeSignature(wrapped.Get(), D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(D3D12_DRAW_ARGUMENTS));
+	auto indexSig = makeSignature(wrapped.Get(), D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, sizeof(D3D12_DRAW_INDEXED_ARGUMENTS));
+	auto dispatchSig = makeSignature(wrapped.Get(), D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(D3D12_DISPATCH_ARGUMENTS));
+	auto unknownSig = makeSignature(device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(D3D12_DRAW_ARGUMENTS));
+	const auto zeroArguments = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256);
+	void *argumentBytes = nullptr;
+	Check(zeroArguments->Map(0, nullptr, &argumentBytes));
+	std::memset(argumentBytes, 0, 256);
+	static_cast<UINT *>(argumentBytes)[61] = 2;
+	zeroArguments->Unmap(0, nullptr);
+	countA.list->ExecuteIndirect(drawSig.Get(), 4, zeroArguments.Get(), 0, zeroArguments.Get(), 240);
+	countA.list->ExecuteIndirect(indexSig.Get(), 4, zeroArguments.Get(), 0, zeroArguments.Get(), 244);
+	countA.list->ExecuteIndirect(unknownSig.Get(), 1, zeroArguments.Get(), 0, nullptr, 0);
+	bindCountDispatch(countA);
+	countA.list->ExecuteIndirect(dispatchSig.Get(), 0, zeroArguments.Get(), 0, nullptr, 0);
+	countA.list->Dispatch(1, 1, 1);
+	expectCount(countA, 4, 3, "A dispatch after indirect");
+	bindCountDraw(countB);
+	countB.list->ExecuteBundle(countBundle.list.Get());
+	countB.list->ExecuteBundle(countBundle.list.Get());
+	bindCountDraw(countB);
+	countB.list->DrawInstanced(0, 0, 0, 0);
+	expectCount(countB, 1, 1, "B draw after bundle");
+	auto *bundleNative = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(countBundle.list.Get()));
+	const auto bundleCounts = DX12CommandListRuntime::GetCallNumbers(bundleNative);
+	Require(bundleCounts && bundleCounts->draw == 1 && bundleCounts->dispatch == 0,
+		"executing the bundle twice retains the one draw recorded in that bundle object");
+	Check(countA.list->Close());
+	Check(countB.list->Close());
+	for (unsigned replay = 0; replay < 2; ++replay) {
+		ID3D12CommandList *batch[]{countA.list.Get(), countB.list.Get()};
+		wrappedQueue->ExecuteCommandLists(2, batch);
+		Drain(device, queue);
+	}
+	Check(chain->Present(0, 0));
+	Drain(device, queue); // The flip still owns the back buffer after the submitted recordings have drained.
+	Require(vm.Evaluate(L"$nested") == 2, "the submitted explicit custom draw observed its caller's count");
+	Require(std::isnan(vm.Evaluate(L"$present")) && std::isnan(vm.Evaluate(L"dispatch_number")) &&
+		!Vm::ReadStaticIniInteger(L"draw_number"), "list counters require a game recording context");
+	Check(countA.allocator->Reset());
+	Check(countA.list->Reset(countA.allocator.Get(), nullptr));
+	countA.list->ClearState(nullptr);
+	bindCountDraw(countA);
+	countA.list->DrawInstanced(0, 0, 0, 0);
+	expectCount(countA, 5, 3, "A draw after Reset and ClearState");
+	Check(countA.list->Close());
 	LoadPresentFixture(ini, "");
 	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
 		L"strip.hlsl", L"coverage.hlsl", L"outside-vs.hlsl", L"inclined.hlsl", L"green.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",

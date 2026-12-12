@@ -154,7 +154,8 @@ public:
 		DX12_LOG_TEXT(
 			"\n*** 3DMigoto DX12 runtime initialized - build swapchain-boundary-v1+crash-code-v2+pso-owned-storage-v3 ***\n");
 
-		DX12SetShaderDumpDirectory(Config.Ini(), ConfigLoaded ? Config.Path().c_str() : nullptr);
+		DX12SetShaderDumpDirectory(Config.Ini(), ConfigLoaded ? Config.Path().c_str() : nullptr,
+			!DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad));
 		if (ConfigLoaded) {
 			bool mcp = false;
 			bool backgroundTimings = false;

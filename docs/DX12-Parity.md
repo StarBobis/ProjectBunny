@@ -4,11 +4,11 @@
 
 | 功能范围 | 当前已接入 | 待对齐 |
 | --- | --- | --- |
-| ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器，驱动拒绝显式文件时可回退到当前正则补丁，绘制命令按各阶段实际绑定的文件来源链接，命令列表可读取六阶段的 `filter_index`，DXBC 正则结果可跨进程复用，SM6 可匹配、改写 F9 的 DXIL 文本，并按实际绑定的阶段运行命令，验证过的 DXIL 补丁可跨进程复用，SM6 可插入模块级函数声明、单行命名类型定义、模块内只读常量和计算着色器的线程组共享内存，替换文本支持按名分配临时 SSA 值 | DXIL 其余可写全局变量及其他全局声明与类型声明 |
+| ShaderRegex | 模型匹配、逐组排除着色器 Hash（`66848dd`）、DXBC Pattern 命中后运行绘制命令列表，Pattern.Replace 可改写图形和计算着色器，支持插入声明和按名分配临时寄存器，驱动拒绝显式文件时可回退到当前正则补丁，绘制命令按各阶段实际绑定的文件来源链接，命令列表可读取六阶段的 `filter_index`，DXBC 正则结果可跨进程复用，SM6 可匹配、改写 F9 的 DXIL 文本，并按实际绑定的阶段运行命令，验证过的 DXIL 补丁可跨进程复用，SM6 可插入模块级函数声明、单行命名类型定义、模块内只读常量和计算着色器的线程组共享内存，替换文本支持按名分配临时 SSA 值，DXBC 反汇编支持常量缓冲索引和未知自定义数据的显示选项 | DXIL 其余可写全局变量及其他全局声明与类型声明 |
 | 表达式、变量和命名空间 | INI 文件头 `condition`（`8c4b49e`），表达式中的 `DXGI_FORMAT_*` 和 `D3D11_BIND_*` 常量（`67a230c`），早期配置读取顺序（`ffa7773`），float32 字面量、算术、数值比较与条件判断，位模式比较（`8ea57d6`），21 个共享一元数学函数（`d82316d`），6 个共享位运算与移位运算符（`3ac9c70`），有界随机数、含随机调用时二元运算的求值顺序、按 DX11 规则对已支持的操作数执行逻辑短路（`ed422c8`），Key 与普通数值配置按 DX11 核对操作数作用域，CPU 端 IniParams 分量别名、标量按命名空间解析、只读声明、标量持久化、保留未加载 Mod 的数值设置、原子保存、按 `clear_unknown_settings` 跨重载确认并清理未知项、通过可配置热键清空当前用户设置，Preset 的激活、排除及每帧去重，命名纹理的数组层数和 mip 总数、命名资源的 DXGI 格式、六个着色阶段绑定槽的当前 SRV 格式及底层纹理宽、高、数组层数和 mip 总数，已提交的独立和混合 Present 图形元素及普通游戏 ShaderOverride 内显式绘制元素的 Preset 信号 | 资源池运行时持久化 |
 | 命令列表和触发时机 | 基本 run、阶段链接、按键命名列表、`[Constants]` 标量初始化和独立 `[Present]` 的嵌套 abort。独立 Present 在原生呈现前后运行，覆盖无绘制帧。绘制、普通 Dispatch 和独立 Present 共享 CustomShader 的每帧执行额度，支持按名称重置，绘制与派发支持把命名上传缓冲及六个着色阶段绑定的常量缓冲中的 float32 读入标量，命名资源的每帧复制限制及重置，静态图形覆盖中嵌套命令列表的 pre/post abort，静态图形 ShaderRegex 同阶段的 abort 传播，以及动态图形 ShaderOverride、ShaderRegex 和游戏 VS/PS CustomShader 调用链内的阶段中止 | 依赖游戏绑定的 Present、资源命令及其余动态子命令的 abort 传播，回调和代理、资源命令的 pre/post、清理事件 |
-| 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、直接绘制的类型和六项参数、计算蒙皮和普通 CS 的直接派发类型和线程组数，游戏直接命令列表中绘制与派发的裁剪矩形，普通 CS 哈希和正则命令的 pre/post、skip 与 abort，当前 CS 上的显式派发及原始组数重放，普通计算覆盖调用有独立 CS 和 Mod 资源的 CustomShader，游戏 CS 的逐条 SRV/UAV/CBV 改绑（有界描述符表、根缓冲区和内联常量，支持文件与 GPU 缓冲区）、独立 CustomShader 的显式常量缓冲区、有界常量缓冲区数组，以及游戏描述符表 CBV/SRV（含写入时替换的 DDS）、游戏表 UAV 的有界数组及追加、消费和显式增减计数器、根 CBV、内联根常量及结构化和原始缓冲区根 SRV/UAV 的继承，独立 CS 的静态和表采样器、有界采样器数组与比较取样、SM 6.0–6.5 的常量下标无界采样器数组、命名 DDS 的一维、二维、体纹理、数组、立方体与完整 mip 输入，以及从图形 SRV 捕获的游戏纹理输入。独立 CS 与游戏派发均按赋值时的视图读取命名纹理，并支持计算 SRV 的 unless_null 可选赋值，Key 的 IniParams 分量过渡及与 Preset 共享的恢复行为，Key/Preset 回调的本地优先、全局回退和跨命名空间引用 | 游戏 CS 整个无界表的改绑、短尾根 CBV 的未知默认堆状态、内联常量的向量分量级用量、动态下标的无界采样器及使用新式句柄的无界声明、无法确认复制状态的非整元素根 SRV/UAV、间接调用上下文、draw_has_override 的其余绑定目标、绘制与派发计数、IniParams 绑定、Preset、暂停 |
-| 资源与匹配 | 基本文件资源、DDS 与 WIC 纹理的颜色空间、别名、固定 PS/VS 槽的纹理视图捕获、命名命令列表和 TextureOverride 顶层的顺序改绑、显式解绑与空槽捕获、从 PS/VS 槽或命名纹理复制整张资源（支持省略 copy）、保存命名纹理当前视图、按名称清空、Present 按赋值时的视图绘制、Hash 和绘制条件、无哈希的纹理宽高与分辨率匹配、绘制和计算命令列表中的命名资源宽高 getter、按指定槽读取 draw_has_override、清除命名的可写计算缓冲区，纹理深度、数组层数、mip 数及底层 DXGI 格式的条件匹配、默认堆资源三种 GPU 创建能力的显式掩码匹配、上传堆着色器输入的动态用法及 CPU 访问掩码、二维纹理多重采样数与质量、描述符表、命名资源与根描述符所指缓冲区的完整分配字节数匹配，独立按资源类型或默认堆匹配，以及命名缓冲和六阶段 SRV 槽的字节数和步长 getter、常量缓冲固定步长，以及游戏命令列表中的 IB/VB 格式、步长、大小和绘制相对偏移、独立 Present 元素内显式绑定的 IB/VB 属性，普通 draw/dispatch 的常量缓冲窗口大小和偏移、自定义缓冲声明尺寸、初始数据的截断或补零、引号文本及显式或按资源格式推断的数值编码、命名多采样颜色纹理的 resolve_msaa，以及从完整命名缓冲或当前 IB、vb0–vb31 的底层分配按字节复制 Region(offset,length)，游戏绘制、派发、Key 和独立 Present 均可按索引写入、清空和读取文件纹理 Ring 池及按 float32 位模式识别 UID 的 FIFO 池，Static 文件纹理池在加载配置时解析有限数字面量索引，三种文件纹理池均支持整池清空，TextureOverride 的 match_priority 支持加载期整数表达式 | 通用复制、创建选项、其他资源池类型和执行入口、区域引用和游戏绑定窗口、动态槽、范围、资源和着色器 getter、其余描述匹配、dHash Filter、贴图快照、GPU 写入缓冲的同步 store |
+| 运行时参数和输入 | 窗口、光标、键盘和 XInput 共用 Key 开关与循环、按变量同步或按位置步进、可选环绕、按键和释放延时、按前台进程或完整窗口标题过滤输入、按加载来源或全局范围禁用快捷键、逐档条件和命令、标量线性和余弦过渡、按下和释放的命令列表时序、标量持久化、Hunting 模式及定位热键注册（`2fe507f`）、帧分析实时状态（`bdfa277`）、帧号、逐帧时间、DX11 平滑帧率、每个游戏命令列表的绘制与派发计数、直接绘制的类型和六项参数、计算蒙皮和普通 CS 的直接派发类型和线程组数，游戏直接命令列表中绘制与派发的裁剪矩形，普通 CS 哈希和正则命令的 pre/post、skip 与 abort，当前 CS 上的显式派发及原始组数重放，普通计算覆盖调用有独立 CS 和 Mod 资源的 CustomShader，游戏 CS 的逐条 SRV/UAV/CBV 改绑（有界描述符表、根缓冲区和内联常量，支持文件与 GPU 缓冲区）、独立 CustomShader 的显式常量缓冲区、有界常量缓冲区数组，以及游戏描述符表 CBV/SRV（含写入时替换的 DDS）、游戏表 UAV 的有界数组及追加、消费和显式增减计数器、根 CBV、内联根常量及结构化和原始缓冲区根 SRV/UAV 的继承，独立 CS 的静态和表采样器、有界采样器数组与比较取样、SM 6.0–6.5 的常量下标无界采样器数组、命名 DDS 的一维、二维、体纹理、数组、立方体与完整 mip 输入，以及从图形 SRV 捕获的游戏纹理输入。独立 CS 与游戏派发均按赋值时的视图读取命名纹理，并支持计算 SRV 的 unless_null 可选赋值，Key 的 IniParams 分量过渡及与 Preset 共享的恢复行为，Key/Preset 回调的本地优先、全局回退和跨命名空间引用 | 游戏 CS 整个无界表的改绑、短尾根 CBV 的未知默认堆状态、内联常量的向量分量级用量、动态下标的无界采样器及使用新式句柄的无界声明、无法确认复制状态的非整元素根 SRV/UAV、间接调用上下文、draw_has_override 的其余绑定目标、IniParams 绑定、Preset、暂停 |
+| 资源与匹配 | 基本文件资源、DDS 与 WIC 纹理的颜色空间、别名、固定 PS/VS 槽的纹理视图捕获、命名命令列表和 TextureOverride 顶层的顺序改绑、显式解绑与空槽捕获、从 PS/VS 槽或命名纹理复制整张资源（支持省略 copy）、保存命名纹理当前视图、按名称清空、Present 按赋值时的视图绘制、Hash 和绘制条件、无哈希的纹理宽高与分辨率匹配、绘制和计算命令列表中的命名资源宽高 getter、按指定槽读取 draw_has_override、清除命名的可写计算缓冲区，纹理深度、数组层数、mip 数及底层 DXGI 格式的条件匹配、默认堆资源三种 GPU 创建能力的显式掩码匹配、上传堆着色器输入的动态用法及 CPU 访问掩码、二维纹理多重采样数与质量、描述符表、命名资源与根描述符所指缓冲区的完整分配字节数匹配，独立按资源类型或默认堆匹配，以及命名缓冲和六阶段 SRV 槽的字节数和步长 getter、常量缓冲固定步长，以及游戏命令列表中的 IB/VB 格式、步长、大小和绘制相对偏移、独立 Present 元素内显式绑定的 IB/VB 属性，普通 draw/dispatch 的常量缓冲窗口大小和偏移、自定义缓冲声明尺寸、初始数据的截断或补零、引号文本及显式或按资源格式推断的数值编码、命名多采样颜色纹理的 resolve_msaa，以及从完整命名缓冲或当前 IB、vb0–vb31 的底层分配按字节复制 Region(offset,length)，游戏绘制、派发、Key 和独立 Present 均可按索引写入、清空和读取文件纹理 Ring 池及按 float32 位模式识别 UID 的 FIFO 池，Static 文件纹理池在加载配置时解析有限数字面量索引，三种文件纹理池均支持容量查询、整池清空与引用广播、等长物理槽区间引用，TextureOverride 的 match_priority 支持加载期整数表达式 | 通用复制、创建选项、其他资源池类型和执行入口、区域引用和游戏绑定窗口、动态槽、范围、资源和着色器 getter、其余描述匹配、dHash Filter、贴图快照、GPU 写入缓冲的同步 store |
 | 图形与计算 | IB/VB 和 SRV 替换、图形自定义元素、部分计算蒙皮、按原始哈希自动发现 VS/HS/DS/GS/PS/CS 二进制替换，按 DX11 优先级和源文件时间选择缓存，按游戏模型编译 ShaderFixes 的 HLSL（FXC／DXC）、用 DX11 汇编器替换 DXBC 指令并保留或重建签名、在驱动拒绝替换时按游戏 PSO 保留上次可用的阶段组合、通过 `override_directory` 同时选择替换、F9 和 MCP 的着色器目录、显式实例绘制（`73f4e70`）、从当前 VB0/IB 自动推导绘制数量、带 GPU 命令列表的自定义 CS、独立 CS 的命名缓冲区间接派发、直接计算派发命令中的组数表达式、按绘制切换图形 SRV、独立 Present 元素逐条绑定 Mod 索引和顶点缓冲、游戏图形 PSO 的输入布局与二进制替换及调用者 PS 组合，设备和管线库的图形与计算流入口、原生 PSO 销毁后的活动记录回收与已录制替换管线的保留，独立 Present 的命名只读缓冲间接绘制、同列表内计算写入的非索引与索引间接绘制参数，游戏 ShaderOverride 的图形 CustomShader 可显式指定拓扑、按绘制切换本地只读索引缓冲与 vb0–vb31 顶点缓冲，并恢复调用者的绑定，支持用 unless_null 保留先前的顶点缓冲或索引缓冲，游戏图形 CustomShader 支持按当前 VB0/IB 窗口执行三种自动计数绘制，显式与自动绘制均可委托给普通命名子列表，传统和 stream 图形 PSO 支持 alpha_to_coverage 和十六进制 sample_mask，游戏图形与独立 Present 的 CustomShader 支持按配置设置 depth_clip_enable 和三项静态深度偏移 | ShaderFixes 的 DXIL 汇编、新 SDK 子对象、图形状态合并、流输出、图形 CustomShader 的其他 IA 源与绑定方式、跨列表 GPU 参数、文本补丁 |
 | 分析与设备配置 | Hunting 和性能 HUD 可配置快捷键、导航重复速率、F8/F9、DX12 日志、MCP 的快捷键、命令列表、抓帧产物、资源追踪与独立日志监控、定点 buffer GPU 读回、Draw/Dispatch 执行前后缓冲区、Texture2D dHash、提交与帧时间线，上传堆 VB 抓帧避免非法状态转换，F8 支持全局及逐次分析选项、按绘制或派发筛选绑定类别及导出格式、深度读取，以及单平面 DDS 的完整 mip 和数组导出，F8 帧内按命令导出驻留的命名上传缓冲，单 Direct 队列的增强屏障纹理读回与布局恢复，命令列表可导出完整只读命名一维和二维文件纹理及其引用的 DDS，支持为命名上传缓冲、文件纹理、从游戏 SRV 捕获的二维纹理和同一次录制中已写入的局部计算缓冲导出 .dsc 资源描述，Direct 命令列表可按 dump 指令执行时点导出录制域 GPU 缓冲的二进制和文本，F8 可自动导出绑定 CB、VB、IB、缓冲 SRV/UAV 的物理分配描述，以及二维 SRV、UAV、RTV、DSV 的完整纹理描述，并可跨空 Present 等待游戏提交首批绘制或派发 | 完整 GPU 命令重放、原生 render pass 内定点读回、其他 Loader/Device/Rendering/Logging 设置 |
 
@@ -54,6 +54,24 @@
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
 
+## 2026-12-12 调用计数、纹理池区间与容量、DXBC 汇编选项和光栅枚举
+
+迁移基线为 `36b321a3`。
+
+| DX11 功能 | DX12 适用范围和验收方法 |
+| --- | --- |
+| `draw_number`、`dispatch_number` | 每个游戏命令列表分别累计两类录制调用。已知签名的 ExecuteIndirect 按一次 API 调用计数。覆盖直接调用、跳过、F10 首次启用、多个列表、Reset 和 bundle/队列重复提交。 |
+| 纹理池物理槽区间 | `Pool[*]=ref ResourceName` 按槽广播。两个等长区间可逐槽引用；按 DX11 的规则处理同池重叠、回绕、空源和 FIFO 映射。DX11/DX12 使用同一组 12 个颜色结果。 |
+| `PoolName->Size` 和 `#PoolName` | 查询本次加载的文件纹理池容量，覆盖作用域、首次读之前、满槽 FIFO、按键命令以及 F10 变更容量。 |
+| 两项 DXBC 反汇编设置 | `patch_assembly_cb_offsets` 和 `disassemble_undecipherable_custom_data` 改变相应的 DXBC 文本。定向测试使用同一个带 RDEF 与自定义数据块的计算着色器，分别核对 F9、ShaderRegex 与缓存。 |
+| `fill`、`cull`、`front` | 读取首个非空枚举。前两项支持 DX11 的带前缀拼写。DX11 检查原生 rasterizer 描述；DX12 在独立 Present 中读取线框和实心绘制的像素。 |
+
+计数用例通过两个独立的命名列表分别读取 pre 和 post，通过游戏 CustomShader 的条件绘制及 Preset 信号观察嵌套上下文。另有两处 DX11 写法待迁移：普通命名列表中的显式 `pre $var=...`，以及游戏 CustomShader 正文中直接对全局变量赋值。DX11 的两种段均经 `IniHandler.cpp` 的 `ParseCommandList` 解析，变量写入由 `CommandList.cpp` 的 `VariableAssignment` 执行。
+
+本批 46 项 DX12 Release CTest 分两次通过。45 项记录于 `build/parity-next-02-release-other-final.log`。`dx12_game_graphics_shaders` 此前在最后一次 Present 后销毁交换链时触发 D3D12 调试层 #921；用例在同一队列等待围栏后通过，用时 4.52 秒，见 `build/parity-next-02-game-fenced.log`。生产 DLL 与前 45 项所用版本一致。
+
+DX11 Release 的 `Constants-abort`、`FIFO-texture`、`P-SHADER-STAGE`、`DXBC-rendering-options` 已通过。DX12 的 DXBC 用例核对了 F9 导出的原始字节码，再将 `.bin` 移出替换目录进行下一次 F10，以保留真实 Mod 中显式修复的优先级。VitePress 构建通过。x64 Release TIMING 的 `dx12_stage_gates` 在 30.33 秒内通过五种配置，见 `build/parity-next-02-timing-gates.log`。该构建 DLL 与 PDB 的 SHA-256 分别为 `8EA015834EAC5918D96F0F502947B22AE9DEBBD61293461A6BFD9F8DC795E1D8` 和 `D38647E94E56C32938E084A4FC98873E7F926C7710A850FA238F3BE91A1559D1`。本机未挂载 SSMT4 的 K 盘，部署与游戏实测待进行。
+
 ## 2026-12-12 文件纹理池整池清空、静态深度偏移、DXIL 临时值与匹配优先级
 
 对照起点为本地检查点 `8d3d4cfc`。本节按功能记录验收范围和停止时的验证结果。
@@ -69,7 +87,7 @@
 
 x64 Release TIMING 也已构建。TIMING 的 CTest 在最后一个 native_palette 配置触及 60 秒总时限。直接运行相同的测试程序时，mirror、logical、hot_reload、without_cbv、native_palette 五组原有断言全部通过，见 `build/parity-resume-timing-profiles.log`。构建的 DLL SHA-256 为 `ADF11CDB7DECBF9647876A4BE8730AE7366848741B61E9FDA69AB423DAC6F0FF`，配套 PDB 为 `11D75B99ED50A035AF33820097AE1E2532E5D32AE41960FAE814D08E7C87BB91`。宿主机没有 K 盘，SSMT4 部署、物理显卡和游戏验证仍待进行。
 
-总目标仍有适用项待迁移。已在 DX11 找到生产入口的下一批包括按上下文维护的 `draw_number` / `dispatch_number`、Rendering 的汇编选项，以及物理槽区间的引用。硬件和目标游戏验证单独记录。
+本批结束时排定的调用计数、DXBC 汇编选项和物理槽区间引用，见上方对应批次的验证记录。
 
 ## 2026-12-12 静态纹理池、深度裁剪与线程组共享内存
 

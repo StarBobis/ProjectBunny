@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Core/CommandState/DX12BinaryPipeline.h"
+#include "ShaderTools/DX12DxbcDisassembly.h"
 #include "../../common/ShaderBinaryCache.h"
 #include <algorithm>
 #include <atomic>
@@ -17,6 +18,7 @@ struct DX12ShaderFixIndex {
 	int includeMode = 0;
 	bool cacheShaders = false;
 	bool assembleSignatureComments = false;
+	DX12DxbcDisassemblyOptions dxbc;
 	std::error_code scanError;
 
 	static const wchar_t *StageName(size_t stage)

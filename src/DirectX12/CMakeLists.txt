@@ -410,6 +410,8 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_hunting_descriptor_current COMMAND dx12_runtime_audit --hunting-descriptors)
     add_test(NAME dx12_hunting_focus COMMAND dx12_runtime_audit --hunting-ia-navigation)
     add_test(NAME dx12_shader_regex_runtime COMMAND dx12_runtime_audit --shader-regex-runtime)
+    add_test(NAME dx12_dxbc_listing_options COMMAND dx12_runtime_audit --dxbc-listing-options)
+    set_tests_properties(dx12_dxbc_listing_options PROPERTIES TIMEOUT 60)
     add_test(NAME dx12_dxil_shader_regex COMMAND dx12_runtime_audit --dxil-shader-regex)
     add_test(NAME dx12_dxil_patch_cache COMMAND ${CMAKE_COMMAND}
         "-DAUDIT=$<TARGET_FILE:dx12_runtime_audit>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/dxil_patch_cache.cmake")

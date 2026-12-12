@@ -301,6 +301,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		if (inserted) {
 			vm.PushLocalScope();
 			vm.call.type = DrawCall::Dispatch;
+			vm.callNumbers = DX12CommandListRuntime::GetCallNumbers(list);
 			vm.call.ThreadGroupCountX = x;
 			vm.call.ThreadGroupCountY = y;
 			vm.call.ThreadGroupCountZ = z;

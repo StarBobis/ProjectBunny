@@ -39,7 +39,10 @@
 #include "ModRuntime/DX12CustomShaderCompile.h"
 #include "ShaderRegexCache.h"
 #include "ModRuntime/DX12ShaderRegexCache.h"
+#include "ModRuntime/DX12ShaderFixIndex.h"
 #include "ShaderTools/DX12DxilDisassembly.h"
+#include "ShaderTools/DX12DxbcDisassembly.h"
+#include "D3D_Shaders/stdafx.h"
 #include "tests/IniHuntingModeCases.h"
 #include "tests/IniGraphicsConstantCases.h"
 #include <iomanip>
@@ -537,7 +540,13 @@ void TestEarlyConfig()
 	const float last = migoto::tests::WriteEarlyReloadOptions(file);
 	file.close();
 	const auto before = GetExpressionRandomSampleCount();
-	Require(reload() && GetExpressionRandomSampleCount() == before + 6 &&
+	Bunny::IniDocument startup;
+	Require(startup.LoadFromFile(root.c_str()), "read startup shader directory configuration");
+	DX12SetShaderDumpDirectory(startup, root.c_str(), false);
+	Require(GetExpressionRandomSampleCount() == before, "deferred full startup leaves expression reads to the rendering pass");
+	Require(reload() && GetExpressionRandomSampleCount() == before + 11 &&
+		gShaderFixIndex.cacheShaders && gShaderFixIndex.assembleSignatureComments && gShaderFixIndex.includeMode == 1 &&
+		gShaderFixIndex.dxbc.showCustomData && gShaderFixIndex.dxbc.patchCbOffsets &&
 		MigotoCommandVmUtils::State{}.Evaluate(L"$early_sample") == last && bytes().find("$unloaded") == std::string::npos,
 		"reload samples cleanup before Constants and retains startup-only input");
 	const auto allowShortcuts = MigotoCommandVmUtils::runtimeShortcuts.load();
@@ -9749,6 +9758,7 @@ void TestPipelineLifetime(ID3D12Device *device)
 }
 
 #include "dxil_shader_regex.inc"
+#include "dxbc_listing_options.inc"
 
 void TestCachedComputePipeline(ID3D12Device *device)
 {
@@ -11787,6 +11797,10 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--dxil-shader-regex")) {
 			TestDxilShaderRegex(device.Get());
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--dxbc-listing-options")) {
+			TestDxbcListingOptions(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && (!strcmp(argv[1], "--dxil-patch-cache-write") || !strcmp(argv[1], "--dxil-patch-cache-read"))) {

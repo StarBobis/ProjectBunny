@@ -430,19 +430,61 @@ static std::filesystem::path ShaderFixesDirectory(const Bunny::IniDocument &ini,
 	return error ? std::filesystem::path{} : (config.parent_path() / L"ShaderFixes").lexically_normal();
 }
 
-void DX12SetShaderDumpDirectory(const Bunny::IniDocument &ini, const wchar_t *configPath)
+static bool ShaderListingOption(const Bunny::IniDocument &ini, const wchar_t *name, std::vector<std::wstring> *warnings)
+{
+	const auto *rendering = ini.FindSection(L"Rendering");
+	if (!rendering)
+		return false;
+	const auto warn = [&](const Bunny::IniEntry &entry, const wchar_t *reason) {
+		const auto message = entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+			L" [Rendering] " + name + L": " + reason + L" (" + entry.value + L")";
+		if (warnings)
+			warnings->push_back(message);
+		else
+			DX12_LOG_TEXT("%S\n", message.c_str());
+	};
+	bool rootSeen = false;
+	for (const auto &entry : rendering->entries) {
+		if (!entry.hasEquals || _wcsicmp(entry.key.c_str(), name))
+			continue;
+		if (entry.value.empty())
+			warn(entry, L"missing value");
+		else if (entry.iniNamespace.empty()) {
+			if (rootSeen)
+				warn(entry, L"duplicate key");
+			rootSeen = true;
+		}
+	}
+	const auto *entry = rendering->FindGlobalSetting(name);
+	if (!entry)
+		return false;
+	const auto value = MigotoCommandVmUtils::ReadEarlyIniBoolean(entry->value);
+	if (!value)
+		warn(*entry, L"invalid boolean expression");
+	return value.value_or(false);
+}
+
+// Diagnostics-only reloads publish the F9 settings independently of shader fixes.
+static bool shaderDumpPatchCbOffsets = false;
+
+void DX12SetShaderDumpDirectory(const Bunny::IniDocument &ini, const wchar_t *configPath, bool evaluateListingOption)
 {
 	bool configured;
 	auto directory = ShaderFixesDirectory(ini, configPath, configured).wstring();
+	// With a full load pending its Rendering pass owns expression evaluation.
+	const bool patchCbOffsets = evaluateListingOption && ShaderListingOption(ini, L"patch_assembly_cb_offsets", nullptr);
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	gShaderFixesDir.swap(directory);
+	shaderDumpPatchCbOffsets = patchCbOffsets;
 	ReleaseSRWLockExclusive(&gModLock);
 }
 
-std::wstring DX12GetShaderFixesDirectory()
+std::wstring DX12GetShaderFixesDirectory(bool *patchCbOffsets)
 {
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	auto directory = gShaderFixesDir;
+	if (patchCbOffsets)
+		*patchCbOffsets = shaderDumpPatchCbOffsets;
 	ReleaseSRWLockShared(&gModLock);
 	return directory;
 }
@@ -1133,9 +1175,12 @@ unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UI
 	}
 	unsigned stages = action.inputLayout ? Parser::BindingProperties(action.inputLayout->indexExpression, readIaSlots) : 0;
 	if (action.poolReference) {
-		for (const auto *operand : {&action.poolReference->source, &action.poolReference->destination})
+		for (const auto *operand : {&action.poolReference->source, &action.poolReference->destination}) {
 			if (!operand->index.empty())
 				stages |= Parser::BindingProperties(operand->index, readIaSlots);
+			if (!operand->rangeEnd.empty())
+				stages |= Parser::BindingProperties(operand->rangeEnd, readIaSlots);
+		}
 	}
 	if (action.bufferRegion) {
 		stages |= Parser::BindingProperties(action.bufferRegion->offset, readIaSlots);
@@ -1891,16 +1936,39 @@ bool DX12ModRuntimeLoad(
 	const auto resourceColorSpace = Bunny::MigotoResourceParser::ReadDefaultColorSpace(iniLoad.document, iniLoad.warnings);
 	const auto cleanup = Bunny::DX12ConstantsVmUtils::ReadCleanupPolicy(iniLoad.document);
 	huntingKeys.ReadInputSettings(iniLoad.document, iniLoad.warnings, DX12HuntingHotkeys::Instance().NeedsInitialInputSetting());
+	DX12ShaderFixIndex shaderFixes;
+	std::wstring option;
+	if (iniLoad.document.GetString(L"Rendering", L"cache_shaders", &option))
+		shaderFixes.cacheShaders = Vm::ReadEarlyIniBoolean(option).value_or(false);
 	const auto shortcuts = ReadExpressionShortcutPolicy(iniLoad.document, configPath);
+	if (iniLoad.document.GetString(L"Rendering", L"assemble_signature_comments", &option))
+		shaderFixes.assembleSignatureComments = Vm::ReadEarlyIniBoolean(option).value_or(false);
+	shaderFixes.dxbc.showCustomData = ShaderListingOption(iniLoad.document, L"disassemble_undecipherable_custom_data", &iniLoad.warnings);
+	shaderFixes.dxbc.patchCbOffsets = ShaderListingOption(iniLoad.document, L"patch_assembly_cb_offsets", &iniLoad.warnings);
+	if (iniLoad.document.GetString(L"Rendering", L"recursive_include", &option)) {
+		bool alias = false;
+		const auto lower = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(option));
+		shaderFixes.includeMode = migoto::ReadIniBooleanAlias(lower, alias) ? int(alias) :
+			Vm::ReadEarlyIniInteger(lower).value_or(0);
+	}
 	huntingKeys.ReadHuntingSettings(iniLoad.document, iniLoad.warnings);
 	const auto configuredHunting = huntingKeys.configuredMode;
 	const bool hasIniErrors = !iniLoad.errors.empty();
 	auto presets = Bunny::BindPresetCommands(iniLoad.document, iniLoad.warnings);
 	const auto huntingMode = migoto::LoadedHuntingMode(configuredHunting.value_or(DX12HuntGetMode()));
 	Bunny::NamedFrameLimits resourceLimits;
+	std::shared_ptr<const Vm::PoolCapacities> poolCapacities;
 	auto parseDeclaredSections = [&](Vm::GlobalVariables &declarations) {
 		resourceLimits = Bunny::MigotoResourceParser::ParseSections(iniLoad.document, resources, resourceColorSpace,
 			huntingMode, declarations, iniLoad.warnings, &texturePools);
+		if (!texturePools.empty()) {
+			auto sizes = std::make_shared<Vm::PoolCapacities>();
+			sizes->reserve(texturePools.size());
+			for (const auto &[name, pool] : texturePools)
+				sizes->emplace(name, pool.size);
+			poolCapacities = std::move(sizes);
+		}
+		declarations.poolCapacities = poolCapacities;
 		keyBindings = Bunny::MigotoKeyBindingUtils::ReadIniParamOverrides(iniLoad.document, &iniLoad.warnings, huntingMode, &declarations);
 		Bunny::ReadPresetSettings(presets, iniLoad.document, iniLoad.warnings, huntingMode, declarations);
 		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings, &declarations);
@@ -1958,7 +2026,6 @@ bool DX12ModRuntimeLoad(
 	if (!settingsNotice.empty()) {
 		DX12_LOG("DX12UserConfig", "path=%S message=%S", iniLoad.userConfigPath.c_str(), settingsNotice.c_str());
 	}
-	DX12ShaderFixIndex shaderFixes;
 	bool configuredDirectory;
 	shaderFixes.directory = ShaderFixesDirectory(iniLoad.document, configPath, configuredDirectory);
 	if (configuredDirectory && !shaderFixes.directory.empty()) {
@@ -1975,18 +2042,8 @@ bool DX12ModRuntimeLoad(
 	const bool sameFixDirectory = previousDirectory == shaderFixes.directory ||
 		(!previousDirectory.empty() && !shaderFixes.directory.empty() &&
 			std::filesystem::equivalent(previousDirectory, shaderFixes.directory, identityError));
-	std::wstring option;
-	if (iniLoad.document.GetString(L"Rendering", L"cache_shaders", &option))
-		shaderFixes.cacheShaders = Vm::ReadEarlyIniBoolean(option).value_or(false);
-	if (iniLoad.document.GetString(L"Rendering", L"assemble_signature_comments", &option))
-		shaderFixes.assembleSignatureComments = Vm::ReadEarlyIniBoolean(option).value_or(false);
-	if (iniLoad.document.GetString(L"Rendering", L"recursive_include", &option)) {
-		bool alias = false;
-		const auto lower = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(option));
-		shaderFixes.includeMode = migoto::ReadIniBooleanAlias(lower, alias) ? int(alias) :
-			Vm::ReadEarlyIniInteger(lower).value_or(0);
-	}
-	auto regexCache = DX12ShaderRegexCache::FromIni(iniLoad.document, shaderFixes.cacheShaders, shaderFixes.assembleSignatureComments);
+	auto regexCache = DX12ShaderRegexCache::FromIni(iniLoad.document, shaderFixes.cacheShaders,
+		shaderFixes.assembleSignatureComments, shaderFixes.dxbc);
 	shaderFixes.Scan();
 	if (shaderFixes.scanError)
 		DX12_LOG("DX12ShaderFixes", "scan_error=%d directory=%S", shaderFixes.scanError.value(), shaderFixes.directory.c_str());
@@ -2238,6 +2295,7 @@ bool DX12ModRuntimeLoad(
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	SetBasePaths(configPath);
 	gShaderFixesDir = shaderFixes.directory.native();
+	shaderDumpPatchCbOffsets = shaderFixes.dxbc.patchCbOffsets;
 	DX12PublishDispatchProgramsLocked(std::move(dispatchPrograms));
 	gShaderOverrides.swap(shaderOverrides);
 	gDynamicShaderDrawProgram = std::move(dynamicShaderDraws);
@@ -2249,6 +2307,7 @@ bool DX12ModRuntimeLoad(
 	gTextureOverrides.swap(textureOverrides);
 	gModResources.swap(resources);
 	gFileTexturePools.swap(texturePools);
+	Vm::PublishPoolCapacities(std::move(poolCapacities));
 	gCommandLists.swap(commandLists);
 	gHasCommandLists.store(!gCommandLists.empty(), std::memory_order_release);
 	gKeyFrame = {};

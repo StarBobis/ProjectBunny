@@ -1763,8 +1763,14 @@ static void RegisterTexturePoolDefaultLocked(const std::wstring &name, const Bun
 		config->second.name = config->second.section = name;
 }
 
+// DX11 enumerates integer physical positions and passes them through the float pool API.
+static bool BroadcastReachesTextureSlot(size_t index)
+{
+	return static_cast<size_t>(static_cast<float>(index)) == index;
+}
+
 static std::optional<std::wstring> AccessTexturePoolSlot(const std::wstring &poolName, std::optional<size_t> slot,
-	float id, bool write, std::shared_ptr<const DX12TextureView> &view, UINT64 generation)
+	float id, bool write, std::shared_ptr<const DX12TextureView> &view, UINT64 generation, bool physical = false)
 {
 	std::shared_ptr<const DX12TextureView> retired;
 	std::wstring file;
@@ -1774,22 +1780,30 @@ static std::optional<std::wstring> AccessTexturePoolSlot(const std::wstring &poo
 		return {};
 	}
 	auto &pool = gFileTexturePools.at(poolName);
-	if (pool.fifo)
+	if (pool.fifo && !physical)
 		slot = pool.fifo->Select(id, write);
+	const bool broadcast = slot && pool.broadcast && BroadcastReachesTextureSlot(*slot);
 	if (write) {
-		auto &published = pool.views[*slot];
-		if (published)
-			retired = std::move(*published);
-		published = view;
+		auto &element = pool.views[*slot];
+		if (physical) {
+			element.physicalDestination = true;
+			if (pool.staticDestinations)
+				pool.staticDestinations->insert(*slot);
+		}
+		if (!physical || view || element.published || element.readTemplate || broadcast) {
+			if (element.published)
+				retired = std::move(*element.published);
+			element.published = view;
+		}
 	} else {
 		const auto published = slot ? pool.views.find(*slot) : pool.views.end();
-		if (published != pool.views.end() && published->second)
-			view = *published->second;
+		if (published != pool.views.end() && published->second.published)
+			view = *published->second.published;
+		else if (broadcast)
+			view = *pool.broadcast;
 		else {
-			// A static destination can be marked by a command in an untaken branch.
-			// A later range reset affects it only if its template has already been read.
-			if (slot && pool.staticDestinations && pool.staticDestinations->contains(*slot))
-				pool.views.try_emplace(*slot);
+			if (slot)
+				pool.views[*slot].readTemplate = true;
 			file = L"\x1f" + poolName + L"[" + (slot ? std::to_wstring(*slot) : L"template") + L"]";
 			RegisterTexturePoolDefaultLocked(file, pool.resource);
 		}
@@ -1798,24 +1812,50 @@ static std::optional<std::wstring> AccessTexturePoolSlot(const std::wstring &poo
 	return file;
 }
 
-static void ClearTexturePoolSlots(const Bunny::TexturePoolOperand &operand, UINT64 generation)
+static void ApplyWholeTexturePool(const Bunny::TexturePoolReference &ref, std::shared_ptr<const DX12TextureView> view,
+	UINT64 generation)
 {
 	std::vector<std::shared_ptr<const DX12TextureView>> retired;
+	const auto &operand = ref.destination;
 	AcquireSRWLockExclusive(&gModLock);
 	auto found = gFileTexturePools.find(operand.scopedPool);
 	if (found == gFileTexturePools.end())
 		found = gFileTexturePools.find(operand.name);
 	if (found != gFileTexturePools.end() && generation == gReloadGeneration) {
 		auto &pool = found->second;
-		for (auto &[index, published] : pool.views) {
-			if (pool.staticDestinations && !pool.staticDestinations->contains(index))
+		const bool reset = ref.source.name.empty();
+		const bool preserve = !reset && ref.unlessNull && !view;
+		for (auto &[index, element] : pool.views) {
+			const bool reachable = BroadcastReachesTextureSlot(index);
+			if (!reset && !reachable)
 				continue;
-			if (published && *published)
-				retired.push_back(std::move(*published));
-			published = nullptr;
+			const bool marked = pool.staticDestinations ? pool.staticDestinations->contains(index) :
+				element.published.has_value() || element.physicalDestination;
+			if (reset && !marked && !(reachable && pool.allDestinations))
+				continue;
+			if (!preserve) {
+				if (element.published && *element.published)
+					retired.push_back(std::move(*element.published));
+				if (!reset && view)
+					element.published.reset(); // The common broadcast owns the replacement.
+				else if (element.readTemplate || element.published || (reachable && pool.broadcast))
+					element.published = nullptr;
+			}
+			if (reset && pool.resetElementType)
+				element.physicalDestination = false;
 		}
-		if (pool.staticDestinations && pool.resetElementType)
-			pool.staticDestinations->clear();
+		if (!preserve && (view || pool.broadcast)) {
+			if (pool.broadcast && *pool.broadcast)
+				retired.push_back(std::move(*pool.broadcast));
+			pool.broadcast = std::move(view);
+		}
+		if (!reset)
+			pool.allDestinations = true;
+		else if (pool.resetElementType) {
+			pool.allDestinations = false;
+			if (pool.staticDestinations)
+				pool.staticDestinations->clear();
+		}
 	}
 	ReleaseSRWLockExclusive(&gModLock);
 }
@@ -1861,13 +1901,92 @@ static std::optional<std::wstring> ResolveTexturePoolOperand(const Bunny::Textur
 	return AccessTexturePoolSlot(poolName, slot, id, write, view, generation);
 }
 
+struct TexturePoolRange {
+	std::wstring name;
+	uint32_t capacity;
+	uint32_t first;
+	uint32_t count;
+
+	size_t PhysicalSlot(uint32_t offset) const
+	{
+		const size_t position = (uint64_t(first) + offset) % capacity;
+		return *migoto::RingPoolSlot(static_cast<float>(position), capacity);
+	}
+};
+
+static std::optional<TexturePoolRange> ResolveTexturePoolRange(const Bunny::TexturePoolOperand &operand,
+	const std::wstring &iniNamespace, MigotoCommandVmUtils::State &vm, UINT64 generation)
+{
+	TexturePoolRange range{};
+	AcquireSRWLockShared(&gModLock);
+	auto pool = gFileTexturePools.find(operand.scopedPool);
+	if (pool == gFileTexturePools.end())
+		pool = gFileTexturePools.find(operand.name);
+	if (pool != gFileTexturePools.end() && generation == gReloadGeneration) {
+		range.name = pool->first;
+		range.capacity = pool->second.size;
+	}
+	ReleaseSRWLockShared(&gModLock);
+	if (!range.capacity)
+		return {};
+	auto context = vm.Context(iniNamespace);
+	context.requireDeclaredVariables = true;
+	using Parser = MigotoCommandVmUtils::ExpressionParser;
+	Parser first(operand.index, context, Parser::Mode::Validated);
+	const double start = first.Parse();
+	Parser last(operand.rangeEnd, context, Parser::Mode::Validated);
+	const double end = last.Parse();
+	const double count = std::trunc(end) - std::trunc(start) + 1;
+	if (!first.ok || !last.ok || !std::isfinite(start) || !std::isfinite(end) || end < start ||
+		end - start >= range.capacity || count < 1 || count > range.capacity)
+		return {};
+	range.first = static_cast<uint32_t>(*migoto::RingPoolSlot(static_cast<float>(start), range.capacity));
+	range.count = static_cast<uint32_t>(count);
+	return range;
+}
+
+static void CopyTexturePoolRange(const Bunny::CommandListAction &action, MigotoCommandVmUtils::State &vm,
+	ID3D12Device *device, ID3D12GraphicsCommandList *list, DX12CustomComputeSession *session, UINT64 generation)
+{
+	const auto &ref = *action.poolReference;
+	const auto source = ResolveTexturePoolRange(ref.source, action.iniNamespace, vm, generation);
+	if (!source)
+		return;
+	const auto destination = ResolveTexturePoolRange(ref.destination, action.iniNamespace, vm, generation);
+	if (!destination || source->count != destination->count)
+		return;
+	bool reverse = false;
+	if (source->name == destination->name) {
+		const auto distance = (uint64_t(destination->first) + source->capacity - source->first) % source->capacity;
+		reverse = distance < source->count;
+		if (!distance || (reverse && source->capacity - distance < source->count))
+			return;
+	}
+	for (uint32_t i = 0; i < source->count; ++i) {
+		const auto index = reverse ? source->count - 1 - i : i;
+		std::shared_ptr<const DX12TextureView> view;
+		const auto file = AccessTexturePoolSlot(source->name, source->PhysicalSlot(index), 0, false, view, generation, true);
+		if (!file)
+			return;
+		if (!file->empty()) {
+			const auto state = DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, *file, view);
+			if (state == DX12NamedTextureResult::OtherResource || state == DX12NamedTextureResult::Unavailable)
+				continue;
+		}
+		if ((view && device && view->device != device) || (!view && ref.unlessNull))
+			continue;
+		if (!AccessTexturePoolSlot(destination->name, destination->PhysicalSlot(index), 0, true, view, generation, true))
+			return;
+	}
+}
+
 static void ApplyTexturePoolReference(const Bunny::CommandListAction &action, MigotoCommandVmUtils::State &vm,
 	ID3D12Device *device, ID3D12GraphicsCommandList *list, DX12CustomComputeSession *session,
 	UINT64 generation, Bunny::ResourceCopyAdmission *admission)
 {
 	const auto &ref = *action.poolReference;
-	if (ref.destination.allSlots) {
-		ClearTexturePoolSlots(ref.destination, generation);
+	if (!ref.destination.rangeEnd.empty()) {
+		CopyTexturePoolRange(action, vm, device, list, session, generation);
 		return;
 	}
 	std::shared_ptr<const DX12TextureView> view;
@@ -1879,6 +1998,10 @@ static void ApplyTexturePoolReference(const Bunny::CommandListAction &action, Mi
 		const auto state = DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, name, view);
 		if (state == DX12NamedTextureResult::OtherResource || state == DX12NamedTextureResult::Unavailable)
 			return;
+	}
+	if (ref.destination.allSlots) {
+		ApplyWholeTexturePool(ref, std::move(view), generation);
+		return;
 	}
 	if (!view && ref.unlessNull && !ref.source.name.empty())
 		return;

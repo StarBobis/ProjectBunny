@@ -239,6 +239,28 @@ public:
 			return std::find_if(out->stateLines.begin(), out->stateLines.end(),
 				[key](const auto &line) { return line.first == key && !line.second.empty(); });
 		};
+		const auto enumSetting = [&](std::wstring_view key, std::wstring_view prefix = {}) {
+			const auto line = firstSetting(key);
+			if (line == out->stateLines.end())
+				return std::wstring{};
+			auto name = MigotoIniCommandListUtils::ToLower(line->second);
+			if (!prefix.empty() && name.starts_with(prefix))
+				name.erase(0, prefix.size());
+			return name;
+		};
+		const auto fill = enumSetting(L"fill", L"d3d11_fill_");
+		out->hasFill = fill == L"solid" || fill == L"wireframe";
+		if (fill == L"wireframe")
+			out->fill = DX12CustomShaderFill::Wireframe;
+		const auto cull = enumSetting(L"cull", L"d3d11_cull_");
+		out->hasCull = cull == L"none" || cull == L"front" || cull == L"back";
+		if (cull == L"front")
+			out->cull = DX12CustomShaderCull::Front;
+		else if (cull == L"none")
+			out->cull = DX12CustomShaderCull::None;
+		const auto front = enumSetting(L"front");
+		out->hasFrontDirection = front == L"clockwise" || front == L"counterclockwise";
+		out->frontClockwise = front == L"clockwise";
 		const auto mask = firstSetting(L"sample_mask");
 		if (mask != out->stateLines.end())
 			out->sampleMask = migoto::ReadIniHexMask(mask->second);
@@ -259,7 +281,7 @@ public:
 		if (clip != out->stateLines.end())
 			out->depthClipEnable = MigotoCommandVmUtils::ReadStaticIniBoolean(
 				MigotoIniCommandListUtils::ToLower(clip->second), out->iniNamespace);
-		return anyState;
+		return anyState || out->hasFill || out->hasCull || out->hasFrontDirection;
 	}
 
 	static void BuildRegistry(
@@ -448,6 +470,8 @@ private:
 		std::wstring k = MigotoIniCommandListUtils::ToLower(
 			MigotoIniCommandListUtils::Trim(key));
 		out->stateLines.emplace_back(k, MigotoIniCommandListUtils::Trim(value));
+		if (k == L"fill" || k == L"cull" || k == L"front")
+			return false; // BuildSpec reads the first nonempty entry of each enum.
 		if (k == L"scope") {
 			out->callerGraphics = !_wcsicmp(out->stateLines.back().second.c_str(), L"caller");
 			return out->callerGraphics;
@@ -498,34 +522,6 @@ private:
 			out->blendSlots[0].alphaSrc = slot.src;
 			out->blendSlots[0].alphaDst = slot.dst;
 			out->hasAlphaBlend = true;
-			return true;
-		}
-		if (k == L"fill") {
-			std::wstring v = MigotoIniCommandListUtils::ToLower(
-				MigotoIniCommandListUtils::Trim(value));
-			if (v == L"wireframe") out->fill = DX12CustomShaderFill::Wireframe;
-			else if (v == L"solid") out->fill = DX12CustomShaderFill::Solid;
-			else return false;
-			out->hasFill = true;
-			return true;
-		}
-		if (k == L"cull") {
-			std::wstring v = MigotoIniCommandListUtils::ToLower(
-				MigotoIniCommandListUtils::Trim(value));
-			if (v == L"none") out->cull = DX12CustomShaderCull::None;
-			else if (v == L"front") out->cull = DX12CustomShaderCull::Front;
-			else if (v == L"back") out->cull = DX12CustomShaderCull::Back;
-			else return false;
-			out->hasCull = true;
-			return true;
-		}
-		if (k == L"front") {
-			std::wstring v = MigotoIniCommandListUtils::ToLower(
-				MigotoIniCommandListUtils::Trim(value));
-			if (v == L"clockwise") out->frontClockwise = true;
-			else if (v == L"counterclockwise") out->frontClockwise = false;
-			else return false;
-			out->hasFrontDirection = true;
 			return true;
 		}
 		if (k == L"topology") {

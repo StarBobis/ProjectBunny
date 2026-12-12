@@ -76,6 +76,7 @@ void test_dx11_zbuffer_view_ownership_regression();
 void test_dx11_hunting_shader_selection_regression();
 void test_dx11_ini_lookup_performance();
 void test_dx11_file_publication_regression();
+void test_dx11_round4_config_regression();
 void test_persist_write_failure_regression();
 void test_dx11_device_initialization_regression();
 void test_dx11_frame_analysis_lock_order();
@@ -753,7 +754,10 @@ void test_constants_abort()
         "[ShaderOverrideAuditFilter]\nhash=123456789abcdef0\nfilter_index=$bias-2.25\n"
         "[ShaderRegexAuditFilter]\nshader_model=ps_5_0\nfilter_index=$bias+3.5\n"
         "[TextureOverrideAuditRank]\nhash=1234abcd\nmatch_priority=\nmatch_priority=$bias / 3\nmatch_priority=99\n"
-        "[TextureOverrideAuditBadRank]\nhash=1234abce\nmatch_priority=draw_type\nmatch_priority=99\n", 0, true);
+        "[TextureOverrideAuditBadRank]\nhash=1234abce\nmatch_priority=draw_type\nmatch_priority=99\n"
+        "[CustomShaderAuditRasterEnum]\nfill=\nfill=D3D11_FILL_WIREFRAME\nfill=solid\n"
+        "cull=D3D11_CULL_NONE\ncull=back\nfront=CounterClockwise\nfront=Clockwise\n"
+        "[CustomShaderAuditBadRasterEnum]\nfill=unknown\nfill=wireframe\ncull=D3D11_CULL_INVALID\ncull=none\n", 0, true);
     device.wrapper->InitIniParams();
     require_batch(command_list_globals.at(L"$bias").fval == 20 &&
         G->mShaderOverrideMap.at(0x123456789abcdef0ULL).filter_index == -6.25f &&
@@ -763,6 +767,11 @@ void test_constants_abort()
     const auto &invalidRank = G->mTextureOverrideMap.at(0x1234abce).front();
     require_batch(rank.has_match_priority && rank.priority == -1 && !invalidRank.has_match_priority && !invalidRank.priority,
         "TextureOverride takes the first nonempty priority and evaluates it in the declaration namespace");
+    const auto& raster = customShaders.at(L"customshaderauditrasterenum").rs_desc;
+    const auto& fallback = customShaders.at(L"customshaderauditbadrasterenum").rs_desc;
+    require_batch(raster.FillMode == D3D11_FILL_WIREFRAME && raster.CullMode == D3D11_CULL_NONE && raster.FrontCounterClockwise &&
+        fallback.FillMode == D3D11_FILL_SOLID && fallback.CullMode == D3D11_CULL_BACK,
+        "DX11 rasterizer enums honor prefixes and first nonempty values, including invalid first values");
 }
 #include "key_cycle_audit.inl"
 #include "texture_fifo_audit.inl"
@@ -3542,6 +3551,7 @@ void test_dx11_to_candidate_cost()
 
 struct AuditCase { const char* id; void (*run)(); };
 const AuditCase audit_cases[] = {{"F-003", test_dx11_file_publication_regression},
+    {"DXBC-rendering-options", test_dx11_round4_config_regression},
     {"F-003b", test_persist_write_failure_regression},
     {"F-163", test_dx11_loader_file_bounds_regression},
     {"F-005", test_dx11_device_initialization_regression},

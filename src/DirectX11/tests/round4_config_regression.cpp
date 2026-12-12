@@ -25,6 +25,9 @@ public:
     std::wstring user = G->user_config;
     int dirty = G->user_config_dirty;
     bool saved_resize = G->allow_buffer_resize;
+    bool saved_offsets = G->patch_cb_offsets, saved_custom_data = G->disassemble_undecipherable_custom_data;
+    bool saved_cache = G->CACHE_SHADERS, saved_signatures = G->assemble_signature_comments;
+    int saved_includes = G->recursive_include;
     bool initialized = G->gConfigInitialized;
     bool foreground = G->check_foreground_window, disabled = G->disable_input, input_initialized = G->disable_input_initialized;
     InputDisableScope input_scope = G->input_disable_scope;
@@ -58,6 +61,8 @@ public:
         G->allow_buffer_resize = saved_resize;
         G->check_foreground_window = foreground; G->disable_input = disabled; G->disable_input_initialized = input_initialized;
         G->input_disable_scope = input_scope; G->hunting = hunting;
+        G->patch_cb_offsets = saved_offsets; G->disassemble_undecipherable_custom_data = saved_custom_data;
+        G->CACHE_SHADERS = saved_cache; G->assemble_signature_comments = saved_signatures; G->recursive_include = saved_includes;
         G->mod_runtime_optimizations = runtime_optimizations; G->expression_short_circuit = short_circuit;
         G->gShowWarnings = warnings; G->user_config = user;
         G->user_config_dirty = dirty; G->gConfigInitialized = initialized;
@@ -112,6 +117,25 @@ void test_dx11_round4_config_regression()
     LoadConfigFile();
     check(G->check_foreground_window && G->clear_unknown_settings && G->mod_runtime_optimizations &&
         G->expression_short_circuit && command_list_globals.at(L"$early_sample").fval == last &&
-        GetExpressionRandomSampleCount() == samples + 6, "DX11 early settings execute in order before Constants");
-
+        G->CACHE_SHADERS && G->assemble_signature_comments && G->recursive_include == 1 &&
+        G->patch_cb_offsets && G->disassemble_undecipherable_custom_data &&
+        GetExpressionRandomSampleCount() == samples + 11, "DX11 early settings execute in order before Constants");
+    const auto listing = [&](const std::string& options, bool offsets, bool custom, const char *scenario) {
+        std::ofstream(files.config, std::ios::trunc) << "[Logging]\nlog_level=disabled\nshow_warnings=0\n"
+            "[System]\nskip_early_includes_load=0\n[Rendering]\n" << options;
+        WritePrivateProfileStringW(nullptr, nullptr, nullptr, files.config.c_str());
+        ClearKeyBindings();
+        const auto before = GetExpressionRandomSampleCount();
+        LoadConfigFile();
+        check(G->patch_cb_offsets == offsets && G->disassemble_undecipherable_custom_data == custom &&
+            GetExpressionRandomSampleCount() == before, scenario);
+    };
+    listing("patch_assembly_cb_offsets=true\npatch_assembly_cb_offsets=false\n"
+        "disassemble_undecipherable_custom_data=\ndisassemble_undecipherable_custom_data=true\n", true, true, "DX11 retains the first nonempty root listing option");
+    listing("patch_assembly_cb_offsets=invalid\npatch_assembly_cb_offsets=true\n"
+        "disassemble_undecipherable_custom_data=invalid\ndisassemble_undecipherable_custom_data=true\n", false, false, "DX11 retains the invalid first root listing option");
+    std::ofstream(files.settings, std::ios::trunc) << "namespace=ListingOverride\n[Rendering]\n"
+        "patch_assembly_cb_offsets=true\npatch_assembly_cb_offsets=false\ndisassemble_undecipherable_custom_data=true\n";
+    listing("patch_assembly_cb_offsets=true\ndisassemble_undecipherable_custom_data=false\n"
+        "[Include]\ninclude=" + files.settings.filename().string() + "\n", false, true, "DX11 applies the last included global listing option");
 }

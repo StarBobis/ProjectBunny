@@ -38,6 +38,12 @@ class MigotoCommandVmUtils
 {
 public:
 	using ShortcutPermission = bool (*)();
+	using PoolCapacities = std::unordered_map<std::wstring, std::uint32_t>;
+	static void PublishPoolCapacities(std::shared_ptr<const PoolCapacities> sizes)
+	{
+		std::lock_guard lock(poolRegistryMutex);
+		runtimePoolCapacities.swap(sizes);
+	}
 	static bool AllowShortcuts() { return true; }
 	inline static std::atomic<ShortcutPermission> runtimeShortcuts{AllowShortcuts};
 	struct RuntimeDiagnostics {
@@ -50,6 +56,7 @@ public:
 	class GlobalVariables
 	{
 	public:
+		std::shared_ptr<const PoolCapacities> poolCapacities;
 		std::unordered_map<std::wstring, double> values;
 		std::unordered_set<std::wstring> locked;
 		std::vector<std::wstring> persistentNames;
@@ -116,6 +123,7 @@ public:
 	public:
 		std::vector<std::unordered_map<std::wstring, double>> *localScopes = nullptr;
 		const DrawCallParameters *call = nullptr;
+		const DrawDispatchNumbers *callNumbers = nullptr;
 		std::wstring_view iniNamespace;
 		GlobalVariables *initializing = nullptr;
 		bool requireDeclaredVariables = false;
@@ -153,6 +161,7 @@ public:
 	private:
 		migoto::logical::PlanBuilder *analysis = nullptr;
 		std::shared_ptr<const migoto::logical::Plan> plan;
+		std::shared_ptr<const PoolCapacities> poolCapacities;
 		struct OperandReplay {
 			const migoto::logical::EagerGroup &group;
 			std::vector<float> values;
@@ -165,6 +174,7 @@ public:
 			std::shared_ptr<const migoto::logical::Plan> plan;
 		};
 
+		bool parsedPoolOperand = false;
 		static bool HasRandomCall(std::wstring_view source)
 		{
 			for (auto pos = source.find(L'('); pos != source.npos; pos = source.find(L'(', pos + 1)) {
@@ -262,6 +272,8 @@ public:
 		{
 		}
 
+		bool RejectedPoolOperand() const { return !ok && (parsedPoolOperand || (plan && plan->hasPoolOperand)); }
+
 		static bool ValidSyntax(const std::wstring &value, const ExpressionContext &context)
 		{
 			ExpressionParser syntax(value, context, Mode::Validate);
@@ -290,7 +302,7 @@ public:
 		float Parse()
 		{
 			if (mode != Mode::Validate && (text->find(L"&&") != text->npos || text->find(L"||") != text->npos ||
-				HasRandomCall(*text) || text->find(L"->") != text->npos)) {
+				HasRandomCall(*text) || text->find(L"->") != text->npos || text->find(L'#') != text->npos)) {
 				plan = GetPlan();
 				if (!plan->valid) {
 					ok = false;
@@ -298,6 +310,20 @@ public:
 				}
 				// A cached plan contains only spellings. Resolve declarations in this
 				// namespace and generation before any operand can sample or load a file.
+				if (!plan->namedPools.empty()) {
+					if (context.initializing) {
+						poolCapacities = context.initializing->poolCapacities;
+					} else {
+						std::lock_guard lock(poolRegistryMutex);
+						poolCapacities = runtimePoolCapacities;
+					}
+					for (const auto &name : plan->namedPools) {
+						if (context.iniEvaluation != IniEvaluation::Runtime || !FindPoolCapacity(name)) {
+							ok = false;
+							return 0.f;
+						}
+					}
+				}
 				for (const auto &name : plan->namedResources) {
 					if (context.iniEvaluation != IniEvaluation::Runtime || !context.resourceDeclared ||
 						!context.resourceDeclared(name, context.iniNamespace)) {
@@ -550,6 +576,58 @@ public:
 			return {};
 		}
 
+		std::optional<std::uint32_t> FindPoolCapacity(const std::wstring &name) const
+		{
+			if (!poolCapacities)
+				return {};
+			auto found = poolCapacities->end();
+			if (!context.iniNamespace.empty() && name[4] != L'\\') {
+				const auto scoped = L"pool\\" + MigotoIniCommandListUtils::ToLower(std::wstring(context.iniNamespace)) +
+					L"\\" + name.substr(4);
+				found = poolCapacities->find(scoped);
+			}
+			if (found == poolCapacities->end())
+				found = poolCapacities->find(name);
+			return found == poolCapacities->end() ? std::nullopt : std::optional<std::uint32_t>(found->second);
+		}
+
+		float ParsePoolCapacity(bool shorthand)
+		{
+			parsedPoolOperand = true;
+			if (analysis)
+				analysis->plan.hasPoolOperand = true;
+			const size_t start = pos;
+			migoto::NamespaceScanner scope;
+			for (; pos < text->size(); ++pos) {
+				const wchar_t ch = (*text)[pos];
+				if (scope.Consume(ch, *text, pos))
+					continue;
+				if (iswspace(ch) || wcschr(L"[]()+*/%=<>!&|^~$@#,", ch) ||
+					(ch == L'-' && text->compare(pos, 2, L"->") == 0))
+					break;
+			}
+			const auto name = MigotoIniCommandListUtils::ToLower(text->substr(start, pos - start));
+			if (context.iniEvaluation != IniEvaluation::Runtime || name.size() <= 4 || name.compare(0, 4, L"pool") ||
+				(!shorthand && (pos + 6 > text->size() || _wcsnicmp(text->data() + pos, L"->size", 6)))) {
+				ok = false;
+				return 0.f;
+			}
+			if (!shorthand)
+				pos += 6;
+			if (mode == Mode::Validate) {
+				if (analysis) {
+					auto &pools = analysis->plan.namedPools;
+					if (std::find(pools.begin(), pools.end(), name) == pools.end())
+						pools.push_back(name);
+				}
+				return 0.f;
+			}
+			const auto size = FindPoolCapacity(name);
+			if (!size)
+				ok = false;
+			return static_cast<float>(size.value_or(0));
+		}
+
 		float ParsePrimaryValue()
 		{
 			SkipSpaces();
@@ -561,6 +639,13 @@ public:
 			}
 			if (pos < text->size() && IsNumberStart((*text)[pos]))
 				return ParseNumber();
+			if (pos < text->size() && (*text)[pos] == L'#') {
+				++pos;
+				return ParsePoolCapacity(true);
+			}
+			if (pos + 4 <= text->size() && ((*text)[pos] == L'p' || (*text)[pos] == L'P') &&
+				!_wcsnicmp(text->data() + pos, L"pool", 4))
+				return ParsePoolCapacity(false);
 			if (pos < text->size() && IsIdentifierStart((*text)[pos])) {
 				const std::wstring name = ParseIdentifier();
 				if (!Match(L"(")) {
@@ -988,6 +1073,7 @@ public:
 	public:
 		std::vector<std::unordered_map<std::wstring, double>> localScopes;
 		DrawCallParameters call;
+		std::optional<DrawDispatchNumbers> callNumbers;
 		std::optional<unsigned> huntingMode;
 		GlobalVariables *initializing = nullptr;
 		const void *resourceContext = nullptr;
@@ -1028,6 +1114,7 @@ public:
 			ExpressionContext context;
 			context.localScopes = &localScopes;
 			context.call = &call;
+			context.callNumbers = callNumbers ? &*callNumbers : nullptr;
 			context.iniNamespace = iniNamespace;
 			context.initializing = initializing;
 			context.huntingMode = huntingMode;
@@ -1085,22 +1172,33 @@ public:
 		{
 			if (name.empty())
 				return;
+			const auto context = Context(iniNamespace);
+			const auto read = [&]() -> std::optional<float> {
+				if (expression.empty())
+					return 0.f;
+				ExpressionParser parser(expression, context);
+				const float value = parser.Parse();
+				if (parser.RejectedPoolOperand())
+					return {};
+				return value;
+			};
 			migoto::IniParameterName parameter{};
 			if (localIniParams && migoto::ParseIniParameterName(name.c_str(), parameter)) {
-				if (static_cast<unsigned>(parameter.index) < localIniParamSlots)
-					localIniParams[IniParamComponentOffset(parameter)] = expression.empty() ? 0.f :
-						static_cast<float>(Evaluate(expression, iniNamespace));
+				if (static_cast<unsigned>(parameter.index) < localIniParamSlots) {
+					if (const auto value = read())
+						localIniParams[IniParamComponentOffset(parameter)] = *value;
+				}
 				return;
 			}
-			const auto context = Context(iniNamespace);
 			if (auto *local = FindLocal(context, name)) {
-				*local = expression.empty() ? 0.0 : Evaluate(expression, iniNamespace);
+				if (const auto value = read())
+					*local = *value;
 				return;
 			}
 			if (IsLockedGlobal(context, name))
 				return;
-			const double value = expression.empty() ? 0.0 : Evaluate(expression, iniNamespace);
-			SetScopedGlobal(context, name, value);
+			if (const auto value = read())
+				SetScopedGlobal(context, name, *value);
 		}
 
 		void QueuePostAssign(const std::wstring &key, const std::wstring &value, std::wstring_view iniNamespace = {})
@@ -1312,6 +1410,10 @@ public:
 					call.type == DrawCall::Dispatch || call.type == DrawCall::DispatchIndirect ||
 					context.drawHasOverride(context.drawContext);
 			if (normalized == L"draw_type") return static_cast<float>(call.type);
+			if (normalized == L"draw_number") return context.callNumbers ?
+				static_cast<float>(context.callNumbers->draw) : std::numeric_limits<float>::quiet_NaN();
+			if (normalized == L"dispatch_number") return context.callNumbers ?
+				static_cast<float>(context.callNumbers->dispatch) : std::numeric_limits<float>::quiet_NaN();
 			if (normalized == L"compute_dispatch_succeeded") return context.computeDispatchSucceeded;
 			if (normalized == L"vertex_count") return static_cast<float>(call.VertexCount);
 			if (normalized == L"index_count") return static_cast<float>(call.IndexCount);
@@ -1522,6 +1624,8 @@ public:
 	}
 
 	inline static std::atomic<bool> hasLockedGlobals{false};
+	inline static std::mutex poolRegistryMutex;
+	inline static std::shared_ptr<const PoolCapacities> runtimePoolCapacities;
 
 	// True once a config has registered at least one persist declaration; the
 	// offline persistence test uses it to prove the registry was rebuilt.

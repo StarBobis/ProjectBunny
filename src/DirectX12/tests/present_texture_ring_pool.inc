@@ -140,7 +140,51 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 	pixels(blue, "a Present retains the selected Ring texture across its own whole-range clear");
 	present();
 	pixels(0, "the following Present observes the cleared Ring slot");
+	load("[PoolKeyRange]\npool_size=2\npool_index_type=static\nfilename=pool-default.dds\n"
+		"[KeyRanges]\nkey=XB2_A\ntype=hold\nrun=CommandListRangeKey\n"
+		"[CommandListRangeKey]\nPoolPaint[*]=ref ResourcePaint\npost PoolPaint[*]=null\n"
+		"[Present]\nPoolKeyRange[0:1]=ref PoolPaint[-1:0]\nResourceSelected=ref PoolKeyRange[1]\n"
+		"post run=CustomShaderShow\n", DX12ModLoadReason::UserReload);
+	present();
+	pixels(green, "independent Present copies a wrapped physical template range");
+	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
+	present();
+	present();
+	pixels(blue, "a Key broadcasts a file view to the range read by Present");
+	port.state.Gamepad.wButtons = 0;
+	present();
+	present();
+	pixels(0, "Present observes the range after the Key release clears its source");
+	std::ofstream(dir / L"capacity-scope.ini") << migoto::tests::poolSizeNamespace;
+	for (unsigned size : {3u, 9u}) {
+		const auto commands = migoto::tests::PoolCapacityIni(size) +
+			"[Include]\ninclude=capacity-scope.ini\n";
+		load(commands.c_str(), DX12ModLoadReason::UserReload);
+		Require(vm.Evaluate(L"$capacity") == size && vm.Evaluate(L"$fixed") == 5 &&
+			vm.Evaluate(L"$fifo") == 4 && vm.Evaluate(L"$guard") == 37,
+			"Constants reads the incoming generation's empty pools and rejects missing pool assignments");
+		present();
+		Require(vm.Evaluate(L"$scoped") == 7 && vm.Evaluate(L"$fallback") == 5 &&
+			vm.Evaluate(L"$qualified") == 9, "Present and nested commands resolve local, global and qualified pool names");
+		port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
+		present();
+		Require(vm.Evaluate(L"$fromkey") == 4, "a Key command reads the pool after its invalid Key condition was discarded");
+		port.state.Gamepad.wButtons = 0;
+		present();
+	}
+	load("$presses=28\n$presses=#PoolPaint[0]\n$presses=PoolPaint[0]->Size\n$presses=PoolPaint->Width\n"
+		"$presses=#PoolQueue\n$presses=#PoolSpatial\n$presses=#PoolBuffer\n"
+		"$releases=#PoolSetting\n[PoolSpatial]\npool_index_type=spatial\n[PoolBuffer]\ntype=buffer\n"
+		"[PoolSetting]\npool_size=#PoolPaint\n", DX12ModLoadReason::UserReload);
+	Require(vm.Evaluate(L"$presses") == 28 && vm.Evaluate(L"$releases") == 1,
+		"retired, unsupported and indexed pools leave the assignment intact and static settings use their default");
+	load("[PoolOne]\npool_index_type=fifo\npool_size=1\npool_allocate_slot_on_missing=1\nfilename=pool-default.dds\n"
+		"[Present]\nPoolOne[47]=ref ResourcePaint\n$presses=#PoolOne\nResourceSelected=ref PoolOne[47]\n"
+		"post run=CustomShaderShow\n", DX12ModLoadReason::UserReload);
+	present();
+	Require(vm.Evaluate(L"$presses") == 1, "allocated FIFO retains its configured capacity");
+	pixels(blue, "reading the capacity of a full single-slot FIFO preserves its owner and texture");
 	Input::hardware = {};
-	for (const auto *name : {L"pool-vs.hlsl", L"pool-ps.hlsl", L"pool-source.dds", L"pool-default.dds", L"pool-phases.ini"})
+	for (const auto *name : {L"pool-vs.hlsl", L"pool-ps.hlsl", L"pool-source.dds", L"pool-default.dds", L"pool-phases.ini", L"capacity-scope.ini"})
 		std::filesystem::remove(dir / name);
 }

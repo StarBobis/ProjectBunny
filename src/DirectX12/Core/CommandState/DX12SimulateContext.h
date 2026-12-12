@@ -3,6 +3,7 @@
 // Simulate-context draw/compute templates and resolved runtime state.
 // Split out of Core/DX12CommandState.h; include that umbrella header from existing code.
 #include "../DX12Diagnostics.h"
+#include "../../../common/DrawCallParameters.h"
 #include "DX12CallerOutputs.h"
 #include "DX12TextureTransitions.h"
 #include "DX12BinaryPipeline.h"
@@ -337,6 +338,8 @@ public:
 
 	ID3D12PipelineState *pipelineState = nullptr;
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
+	// Owned by a wrapped command-list object, across recordings and config reloads.
+	std::optional<DrawDispatchNumbers> callNumbers;
 	// Shadow the last valid RSSetScissorRects on the current recording.
 	D3D12_RECT scissorRects[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
 	UINT scissorRectCount = 0;
