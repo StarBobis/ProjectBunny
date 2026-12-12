@@ -19,6 +19,10 @@ Bunny::CpuCommandLists BuildKeyCommandLists(const Bunny::IniDocument &ini,
 		};
 		return std::ranges::any_of(item.second.pre, setsStage) || std::ranges::any_of(item.second.post, setsStage);
 	});
+	for (auto &[name, list] : lists) {
+		list.vm.resourceDeclared = DX12CpuResourceMatchFormatDeclared;
+		list.vm.resourceProperty = DX12CpuResourceMatchFormat;
+	}
 	return lists;
 }
 

@@ -174,5 +174,55 @@ void TestDxbcListingOptions(ID3D12Device *device)
 	configure("patch_assembly_cb_offsets=true\ndisassemble_undecipherable_custom_data=false\n"
 		"[Include]\ninclude=child.ini\n", false);
 	dispatch(false, true);
+	const auto candidate = cache / (std::wstring(stem) + L"_regex.txt");
+	const auto readCandidate = [&] {
+		std::ifstream file(candidate, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(file), {});
+	};
+	constexpr auto edit = "[ShaderRegexWrite]\nshader_model=cs_5_0\n[ShaderRegexWrite.Pattern]\n^ret$\n"
+		"[ShaderRegexWrite.Pattern.Replace]\nnop\\nret\n";
+	const auto exportRules = std::string("export_fixed=1\n") + edit;
+	// A cache entry created with export disabled remains usable. Only a cold
+	// evaluation has candidate source and may publish or remove a listing.
+	configure(edit);
+	dispatch(false, false);
+	Require(!std::filesystem::exists(candidate), "export defaults to off");
+	configure(exportRules.c_str());
+	dispatch(false, false);
+	Require(!std::filesystem::exists(candidate), "enabling export alone leaves a cache hit alone");
+	Require(std::filesystem::remove(dat), "force a cold evaluation of the edited shader");
+	configure(exportRules.c_str());
+	dispatch(false, false);
+	const auto generated = readCandidate();
+	Require(generated.starts_with("//[ShaderRegexWrite]\n") && generated.find("\nnop\nret") != generated.npos,
+		"DXBC candidate names only the editing group and contains its actual instructions");
+	const auto lockedRules = std::string("export_fixed=1\npatch_assembly_cb_offsets=1\n") + edit;
+	const auto reading = CreateFileW(candidate.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+	Require(reading != INVALID_HANDLE_VALUE, "hold the old export open without delete sharing");
+	configure(lockedRules.c_str());
+	dispatch(true, false);
+	CloseHandle(reading);
+	Require(readCandidate() == generated, "a reader denying rename leaves the complete old export intact");
+	configure("export_fixed=1\n");
+	dispatch(false, false);
+	Require(!std::filesystem::exists(candidate), "a cold match-only reload removes stale generated text");
+	std::ofstream(candidate) << "user-authored assembly";
+	configure(exportRules.c_str());
+	dispatch(false, false);
+	Require(readCandidate() == "user-authored assembly", "a colliding user filename survives a cold patch");
+	auto edited = generated;
+	edited.replace(edited.find("\nnop\n"), 5, "\nret\n"); // Keep both the generated header and footer, and the same length.
+	std::ofstream(candidate, std::ios::binary) << edited;
+	configure("export_fixed=1\n");
+	dispatch(false, false);
+	Require(readCandidate() == edited, "a user edit to a generated listing survives stale cleanup");
+	std::ofstream(candidate, std::ios::binary) << generated;
+	std::ofstream(ini) << "[Rendering]\nexport_fixed=1\ncache_directory=" << cache.string()
+		<< "\n[ShaderRegexModelOnly]\nshader_model=cs_5_0\n";
+	DX12Input::CompleteReload(DX12ModLoadReason::UserReload, ini.c_str());
+	List modelOnly(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+	modelOnly.list->SetPipelineState(pipeline.Get());
+	Check(modelOnly.list->Close());
+	Require(!std::filesystem::exists(candidate), "a model-only rule without commands cleans up at the next game bind");
 	std::filesystem::remove_all(dir);
 }

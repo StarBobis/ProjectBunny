@@ -2043,10 +2043,11 @@ public:
 		if (!source)
 			return false;
 		std::shared_ptr<const DX12TextureView> view;
+		uint32_t matchFormat = UINT32_MAX;
 		if (!source->resource.empty()) {
 			const auto name = Bunny::MigotoCommandListParserText::ResolveResourceReference(source->resource, action.iniNamespace);
 			const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
-			const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(mDevice, mCommandList, mComputeSession.get(), resolved, view);
+			const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(mDevice, mCommandList, mComputeSession.get(), resolved, view, &matchFormat, &name);
 			if (result == DX12NamedTextureResult::OtherResource || result == DX12NamedTextureResult::Unavailable)
 				return result == DX12NamedTextureResult::Unavailable; // Other resources use the buffer path.
 		} else if (!ReadGraphicsTexture(source->target, view)) {
@@ -2065,7 +2066,7 @@ public:
 			}
 		}
 		const auto &name = action.resource;
-		if (DX12DrawTextureCaptureUtils::Save(name, view, mReloadGeneration)) {
+		if (DX12DrawTextureCaptureUtils::Save(name, view, mReloadGeneration, matchFormat)) {
 			if (mComputeSession)
 				mComputeSession->snapshots.erase(Bunny::IniDocumentText::ToLower(name));
 			DX12ForgetRecordingBufferSnapshot(mCommandList, name);

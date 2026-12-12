@@ -1,3 +1,5 @@
+#include "game_line_rasterization.inc"
+
 // An ordinary game command list renders a one-row offscreen target. Its own root
 // constants, viewport and scissor stay bound across both injected stages.
 void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
@@ -557,6 +559,16 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	layout.Write(stream, dx12stream::Mask, 1u, true);
 	const D3D12_PIPELINE_STATE_STREAM_DESC maskedStream{stream.size(), stream.data()};
 	Check(device2->CreatePipelineState(&maskedStream, IID_PPV_ARGS(&maskedStreamPso)));
+	const auto resolveMsaa = [&](ID3D12GraphicsCommandList *list) {
+		D3D12_RESOURCE_BARRIER resolve[2]{};
+		resolve[0].Transition = {msaa.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
+		resolve[1].Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST};
+		list->ResourceBarrier(2, resolve);
+		list->ResolveSubresource(target.Get(), 0, msaa.Get(), 0, surface.Format);
+		for (auto &barrier : resolve)
+			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		list->ResourceBarrier(2, resolve);
+	};
 	for (auto *source : {enabledPso.Get(), defaultStreamPso.Get(), maskedStreamPso.Get()}) {
 		List game(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 		auto *list = game.list.Get();
@@ -572,14 +584,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 			Vm::SetGlobal(L"$x", x);
 			list->DrawInstanced(3, 1, 0, 0);
 		}
-		D3D12_RESOURCE_BARRIER resolve[2]{};
-		resolve[0].Transition = {msaa.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
-		resolve[1].Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST};
-		list->ResourceBarrier(2, resolve);
-		list->ResolveSubresource(target.Get(), 0, msaa.Get(), 0, surface.Format);
-		for (auto &barrier : resolve)
-			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-		list->ResourceBarrier(2, resolve);
+		resolveMsaa(list);
 		finish(game);
 		const bool gameCoverage = source == enabledPso.Get();
 		const UINT gameLevel = gameCoverage ? 128 : source == maskedStreamPso.Get() ? 64 : 255;
@@ -590,6 +595,49 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		Require(submit(game) == std::array<UINT,width>{0,gameLevel,transparentRed,transparentRed,
 			color(255,0,255),color(0,gameLevel,gameLevel),color(64,0,64),color(128,0,128),color(gameLevel,0,gameLevel)},
 			"4x MSAA resolves coverage and hexadecimal masks while preserving the game's mask, write channels and PSO");
+	}
+	TestGameLineRasterization(wrapped.Get(), device2.Get(), desc, ini, biasOptions, rasterOptions, [&](ID3D12PipelineState *pso) {
+		List game(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = game.list.Get();
+		begin(list, pso);
+		const D3D12_VIEWPORT viewport{0, 0, width, 1, 0, 1};
+		const D3D12_RECT scissor{0, 0, width, 1};
+		list->RSSetViewports(1, &viewport);
+		list->RSSetScissorRects(1, &scissor);
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+		const UINT args[]{1, 0}; // The calling VS hides the original line during the mod pass.
+		list->SetGraphicsRoot32BitConstants(0, 2, args, 0);
+		list->DrawInstanced(2, 1, 0, 0);
+		resolveMsaa(list);
+		finish(game);
+		return submit(game);
+	});
+	DXGI_SWAP_CHAIN_DESC chainDesc{};
+	Check(chain->GetDesc(&chainDesc));
+	const auto height = chainDesc.BufferDesc.Height;
+	Require(height != 0, "line fixture has a back buffer");
+	std::ofstream(dir / "present-line.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position{return float4(i?1:-1,"
+		<< (1.0 - 2.0 * (height / 2 + 0.5) / height) << ",0,1);}";
+	std::ofstream(dir / "line-clear.hlsl") << "float4 main():SV_Target{return 0;}";
+	for (bool enabled : {true, false}) {
+		const std::string config = "[Present]\npost run=CustomShaderClear\npost run=CustomShaderLine\n"
+			"[CustomShaderClear]\nvs=custom-vs.hlsl\nps=line-clear.hlsl\ncull=none\no0=set_viewport bb\ndraw=3,0\n"
+			"[CustomShaderLine]\nvs=present-line.hlsl\nps=pre.hlsl\ntopology=line_list\no0=set_viewport bb\ndraw=2,0\n";
+		LoadPresentFixture(ini, config + (enabled ? "multisample_enable=1\nantialiased_line_enable=on\n" :
+			"multisample_enable=invalid\n"), DX12ModLoadReason::UserReload);
+		const auto elements = gCustomShaderElementSnapshot.load();
+		const auto element = std::find_if(elements->begin(), elements->end(), [](const auto &entry) {
+			return !_wcsicmp(entry.first.c_str(), L"CustomShaderLine");
+		});
+		Require(element != elements->end(), "standalone Present publishes its line element");
+		D3D12_RASTERIZER_DESC raster{};
+		Bunny::DX12CustomShaderPipelineAssembler::FillRasterizerDesc(element->second, &raster);
+		Require(bool(raster.MultisampleEnable) == enabled && bool(raster.AntialiasedLineEnable) == enabled,
+			"standalone Present applies both requested bits and restores both defaults after reload");
+		Check(chain->Present(0, 0));
+		const auto pixels = ReadPresentPixels(device, queue, clipChain.Get());
+		Require((pixels[0] & 0xffffff) == 255 && (pixels[1] & 0xffffff) == 255,
+			"standalone Present draws the horizontal line through the sampled row");
 	}
 	// The game and the element share the game's two-stream input layout. Neither
 	// shader synthesizes COLOR from SV_VertexID, so the pixels identify the live VBs.
@@ -1227,7 +1275,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	Check(countA.list->Close());
 	LoadPresentFixture(ini, "");
 	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
-		L"strip.hlsl", L"coverage.hlsl", L"outside-vs.hlsl", L"inclined.hlsl", L"green.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",
+		L"strip.hlsl", L"coverage.hlsl", L"line-mode.hlsl", L"line-clear.hlsl", L"present-line.hlsl", L"outside-vs.hlsl", L"inclined.hlsl", L"green.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",
 		L"pixel-colors.hlsl", L"vertex-colors.buf", L"optional-names.ini", L"optional-spaces.ini", L"empty-colors.buf", L"abort-blue.hlsl"})
 		std::filesystem::remove(dir / name);
 	std::filesystem::remove(dir);

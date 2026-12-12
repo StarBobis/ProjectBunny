@@ -683,7 +683,8 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 }
 
 DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	const DX12CustomComputeSession *session, const std::wstring &name, std::shared_ptr<const DX12TextureView> &view)
+	const DX12CustomComputeSession *session, const std::wstring &name, std::shared_ptr<const DX12TextureView> &view,
+	uint32_t *matchFormat, const std::wstring *sourceName)
 {
 	if (!_wcsicmp(name.c_str(), L"null"))
 		return DX12NamedTextureResult::Resolved;
@@ -694,6 +695,17 @@ DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *
 	const auto loaded = gLoadedResources.find(name);
 	if (loaded != gLoadedResources.end())
 		view = loaded->second.primaryTextureView;
+	const auto properties = matchFormat ? DX12MatchFormatSnapshot() : nullptr;
+	// Capture the format and the pinned allocation from the same publication.
+	const auto readFormat = [&] {
+		if (!properties)
+			return true;
+		if (sourceName && gResourceAliases.Resolve(*sourceName) != name)
+			return false;
+		*matchFormat = properties->MatchFormat(sourceName ? *sourceName : name);
+		return true;
+	};
+	const bool consistent = !view || readFormat();
 	const auto config = gModResources.find(name);
 	const bool staticSection = !view && config != gModResources.end() && !config->second.recordingComputeResource;
 	const bool textureSection = staticSection && DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(config->second);
@@ -702,10 +714,20 @@ DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *
 		(textureSection || (config->second.type.empty() && !config->second.hasByteWidth && !config->second.hasStride && !config->second.hasArraySize)) &&
 		(loaded == gLoadedResources.end() || (!loaded->second.resource && !loaded->second.uavResource && !loaded->second.srvResource));
 	ReleaseSRWLockShared(&gModLock);
+	if (!consistent)
+		return DX12NamedTextureResult::Unavailable;
 	if (view)
 		return !device || view->device == device ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::Unavailable;
 	if (fileTexture && device) {
 		DX12DdsTextureLoadUtils::EnsureResidentTexture(device, name, false, &view);
+		if (view && properties) {
+			AcquireSRWLockShared(&gModLock);
+			const auto loaded = gLoadedResources.find(name);
+			const bool same = loaded != gLoadedResources.end() && loaded->second.primaryTextureView == view && readFormat();
+			ReleaseSRWLockShared(&gModLock);
+			if (!same)
+				return DX12NamedTextureResult::Unavailable;
+		}
 		if (view && view->device != device)
 			return DX12NamedTextureResult::Unavailable;
 		return view ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::MissingFile;
@@ -758,7 +780,7 @@ bool DX12DrawTextureCaptureUtils::ReadView(ID3D12Device *device, SIZE_T cpuHandl
 }
 
 bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shared_ptr<const DX12TextureView> &pinned,
-	UINT64 generation)
+	UINT64 generation, uint32_t matchFormat)
 {
 	if (!pinned || !pinned->resource) {
 		DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
@@ -787,6 +809,8 @@ bool DX12DrawTextureCaptureUtils::Save(const std::wstring &name, const std::shar
 		ReleaseSRWLockExclusive(&gModLock);
 		return false;
 	}
+	if (const auto *properties = LoadCommandExecutionRuntimeSnapshot())
+		properties->SetMatchFormat(name, matchFormat);
 	auto &entry = gLoadedResources[name];
 	if (entry.primaryTextureView == pinned) {
 		gResourceAliases.Remove(name);

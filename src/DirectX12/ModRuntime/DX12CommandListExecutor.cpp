@@ -1770,7 +1770,7 @@ static bool BroadcastReachesTextureSlot(size_t index)
 }
 
 static std::optional<std::wstring> AccessTexturePoolSlot(const std::wstring &poolName, std::optional<size_t> slot,
-	float id, bool write, std::shared_ptr<const DX12TextureView> &view, UINT64 generation, bool physical = false)
+	float id, bool write, std::shared_ptr<const DX12TextureView> &view, uint32_t &matchFormat, UINT64 generation, bool physical = false)
 {
 	std::shared_ptr<const DX12TextureView> retired;
 	std::wstring file;
@@ -1794,14 +1794,19 @@ static std::optional<std::wstring> AccessTexturePoolSlot(const std::wstring &poo
 			if (element.published)
 				retired = std::move(*element.published);
 			element.published = view;
+			if (view)
+				element.matchFormat = matchFormat;
 		}
 	} else {
 		const auto published = slot ? pool.views.find(*slot) : pool.views.end();
-		if (published != pool.views.end() && published->second.published)
+		if (published != pool.views.end() && published->second.published) {
 			view = *published->second.published;
-		else if (broadcast)
+			matchFormat = published->second.matchFormat;
+		} else if (broadcast) {
 			view = *pool.broadcast;
-		else {
+			matchFormat = pool.broadcastMatchFormat;
+		} else {
+			matchFormat = pool.resource.matchFormat;
 			if (slot)
 				pool.views[*slot].readTemplate = true;
 			file = L"\x1f" + poolName + L"[" + (slot ? std::to_wstring(*slot) : L"template") + L"]";
@@ -1813,7 +1818,7 @@ static std::optional<std::wstring> AccessTexturePoolSlot(const std::wstring &poo
 }
 
 static void ApplyWholeTexturePool(const Bunny::TexturePoolReference &ref, std::shared_ptr<const DX12TextureView> view,
-	UINT64 generation)
+	uint32_t matchFormat, UINT64 generation)
 {
 	std::vector<std::shared_ptr<const DX12TextureView>> retired;
 	const auto &operand = ref.destination;
@@ -1847,6 +1852,8 @@ static void ApplyWholeTexturePool(const Bunny::TexturePoolReference &ref, std::s
 		if (!preserve && (view || pool.broadcast)) {
 			if (pool.broadcast && *pool.broadcast)
 				retired.push_back(std::move(*pool.broadcast));
+			if (view)
+				pool.broadcastMatchFormat = matchFormat;
 			pool.broadcast = std::move(view);
 		}
 		if (!reset)
@@ -1862,7 +1869,7 @@ static void ApplyWholeTexturePool(const Bunny::TexturePoolReference &ref, std::s
 
 static std::optional<std::wstring> ResolveTexturePoolOperand(const Bunny::TexturePoolOperand &operand,
 	const std::wstring &iniNamespace, MigotoCommandVmUtils::State &vm, UINT64 generation, bool write,
-	std::shared_ptr<const DX12TextureView> &view)
+	std::shared_ptr<const DX12TextureView> &view, uint32_t &matchFormat)
 {
 	if (operand.scopedPool.empty())
 		return operand.name;
@@ -1898,7 +1905,7 @@ static std::optional<std::wstring> ResolveTexturePoolOperand(const Bunny::Textur
 			!range.Set(view->resource->GetDesc(), view->desc, view->gameAllocation))
 			return {};
 	}
-	return AccessTexturePoolSlot(poolName, slot, id, write, view, generation);
+	return AccessTexturePoolSlot(poolName, slot, id, write, view, matchFormat, generation);
 }
 
 struct TexturePoolRange {
@@ -1965,7 +1972,8 @@ static void CopyTexturePoolRange(const Bunny::CommandListAction &action, MigotoC
 	for (uint32_t i = 0; i < source->count; ++i) {
 		const auto index = reverse ? source->count - 1 - i : i;
 		std::shared_ptr<const DX12TextureView> view;
-		const auto file = AccessTexturePoolSlot(source->name, source->PhysicalSlot(index), 0, false, view, generation, true);
+		uint32_t matchFormat = UINT32_MAX;
+		const auto file = AccessTexturePoolSlot(source->name, source->PhysicalSlot(index), 0, false, view, matchFormat, generation, true);
 		if (!file)
 			return;
 		if (!file->empty()) {
@@ -1975,7 +1983,7 @@ static void CopyTexturePoolRange(const Bunny::CommandListAction &action, MigotoC
 		}
 		if ((view && device && view->device != device) || (!view && ref.unlessNull))
 			continue;
-		if (!AccessTexturePoolSlot(destination->name, destination->PhysicalSlot(index), 0, true, view, generation, true))
+		if (!AccessTexturePoolSlot(destination->name, destination->PhysicalSlot(index), 0, true, view, matchFormat, generation, true))
 			return;
 	}
 }
@@ -1990,27 +1998,29 @@ static void ApplyTexturePoolReference(const Bunny::CommandListAction &action, Mi
 		return;
 	}
 	std::shared_ptr<const DX12TextureView> view;
-	const auto source = ResolveTexturePoolOperand(ref.source, action.iniNamespace, vm, generation, false, view);
+	uint32_t matchFormat = UINT32_MAX;
+	const auto source = ResolveTexturePoolOperand(ref.source, action.iniNamespace, vm, generation, false, view, matchFormat);
 	if (!source || (view && device && view->device != device))
 		return;
 	if (!source->empty()) {
 		const auto name = gResourceAliases.Resolve(*source);
-		const auto state = DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, name, view);
+		const auto state = DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, name, view,
+			ref.source.scopedPool.empty() ? &matchFormat : nullptr, &*source);
 		if (state == DX12NamedTextureResult::OtherResource || state == DX12NamedTextureResult::Unavailable)
 			return;
 	}
 	if (ref.destination.allSlots) {
-		ApplyWholeTexturePool(ref, std::move(view), generation);
+		ApplyWholeTexturePool(ref, std::move(view), matchFormat, generation);
 		return;
 	}
 	if (!view && ref.unlessNull && !ref.source.name.empty())
 		return;
-	const auto destination = ResolveTexturePoolOperand(ref.destination, action.iniNamespace, vm, generation, true, view);
+	const auto destination = ResolveTexturePoolOperand(ref.destination, action.iniNamespace, vm, generation, true, view, matchFormat);
 	if (!destination || destination->empty())
 		return;
 	if (view && admission && !admission->Enter())
 		return;
-	if (!DX12DrawTextureCaptureUtils::Save(*destination, view, generation))
+	if (!DX12DrawTextureCaptureUtils::Save(*destination, view, generation, matchFormat))
 		return;
 	const auto normalized = Bunny::IniDocumentText::ToLower(*destination);
 	if (session)
@@ -2038,8 +2048,9 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 	const bool clear = reference->target.empty();
 	const auto name = clear ? std::wstring{} : gResourceAliases.Resolve(reference->target);
 	std::shared_ptr<const DX12TextureView> view;
+	uint32_t matchFormat = UINT32_MAX;
 	const auto result = clear ? DX12NamedTextureResult::Resolved :
-		DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, name, view);
+		DX12DrawTextureCaptureUtils::ReadNamedView(device, list, session, name, view, &matchFormat, &reference->target);
 	if (result == DX12NamedTextureResult::Unavailable)
 		return true;
 	if (result != DX12NamedTextureResult::OtherResource) {
@@ -2047,7 +2058,7 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 			return true;
 		if (view && view->resource && admission && !admission->Enter())
 			return true;
-		if (!DX12DrawTextureCaptureUtils::Save(action.resource, view, current))
+		if (!DX12DrawTextureCaptureUtils::Save(action.resource, view, current, matchFormat))
 			return true;
 	} else {
 		// Unlimited aliases retain their lazy binding. A limited destination must distinguish
@@ -2063,13 +2074,20 @@ bool DX12CommandListExecutor::AssignNamedReference(const Bunny::CommandListActio
 		} else {
 			if (limited && !admission->Enter())
 				return true;
-			AcquireSRWLockShared(&gModLock);
-			if (current != gReloadGeneration) {
-				ReleaseSRWLockShared(&gModLock);
+			const auto properties = DX12MatchFormatSnapshot();
+			const bool publishFormat = properties &&
+				(limited || DX12NamedBufferReferenceExists(device, list, name, session));
+			if (publishFormat)
+				matchFormat = DX12NamedMatchFormat(device, list, session, reference->target);
+			AcquireSRWLockExclusive(&gModLock);
+			if (current != gReloadGeneration || (publishFormat && gResourceAliases.Resolve(reference->target) != name)) {
+				ReleaseSRWLockExclusive(&gModLock);
 				return true;
 			}
 			gResourceAliases.AddNormalized(reference->normalizedName, reference->target);
-			ReleaseSRWLockShared(&gModLock);
+			if (publishFormat)
+				properties->SetMatchFormat(reference->normalizedName, matchFormat);
+			ReleaseSRWLockExclusive(&gModLock);
 		}
 	}
 	if (session)

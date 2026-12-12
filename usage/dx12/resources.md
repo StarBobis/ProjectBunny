@@ -1,5 +1,24 @@
 # 资源与引用
 
+## 命名资源的匹配格式
+
+`match_format` 在资源分配前即可读取。其值独立于文件或视图实际使用的 `format`。可填 DXGI 格式名、带 `DXGI_FORMAT_` 前缀的格式名或十进制编号。`UNKNOWN` 返回 0。省略或填入无法识别的格式返回 -1。`original_format` 是旧键，同一节内 `match_format` 首项优先，空值或无效值也会覆盖旧键。
+
+```ini
+[ResourcePaint]
+filename = paint.dds
+match_format = R16_UINT
+
+[ResourceSaved]
+[CommandListSavePaint]
+ResourceSaved = ref ResourcePaint
+if ResourceSaved->getmatchformat == DXGI_FORMAT_R16_UINT
+    ResourceSaved = null
+endif
+```
+
+`->originalformat` 与 `->getmatchformat` 读取同一值。成功的命名资源引用、复制与物理槽引用会传递所选资源当时的匹配格式。目标置空或复制失败会保留原值，成功捕获管线绑定则将目标值设为 -1。重载会按新 INI 重新初始化。直接读取 `ps-t0->getmatchformat` 等管线槽得到 -1。未声明的资源名会使表达式无效。
+
 ## 文件资源
 
 ```ini

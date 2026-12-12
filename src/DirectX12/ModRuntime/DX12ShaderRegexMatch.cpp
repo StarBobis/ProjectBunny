@@ -25,6 +25,7 @@ struct ShaderRule {
 	uint32_t index;
 	Pattern pattern;
 	std::shared_ptr<const Bunny::ShaderRegexEdits> edits;
+	std::wstring exportName;
 };
 
 struct ShaderMatches {
@@ -37,7 +38,7 @@ struct ShaderMatches {
 std::shared_ptr<const DX12ShaderRegexCache> diskCache;
 std::unordered_map<UINT64, ShaderMatches> shaderMatches;
 bool hasPatterns = false;
-bool hasPatches = false;
+bool needsFixMatch = false;
 
 struct ShaderMatchWork {
 	const char *stage;
@@ -63,7 +64,8 @@ void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &mode
 			// SSA names only take effect in replacements. A temps-only DXIL
 			// pattern remains eligible when another group's edit is rejected.
 			const bool matchOnly = dxil && group.edits && !group.edits->ChangesBytecode();
-			shader.rules.push_back({group.groupIndex, group.pattern, matchOnly ? nullptr : group.edits});
+			shader.rules.push_back({group.groupIndex, group.pattern, matchOnly ? nullptr : group.edits,
+				diskCache && diskCache->ExportsFixed() && group.edits ? group.section : std::wstring{}});
 		}
 	}
 	work.push_back(std::move(shader));
@@ -191,7 +193,7 @@ bool DxilCodeChanged(std::string_view original, std::string_view edited, bool in
 	return !before.empty();
 }
 
-bool MatchInstructions(ShaderMatchWork &shader, std::vector<byte_t> &bytes)
+bool MatchInstructions(ShaderMatchWork &shader, std::vector<byte_t> &bytes, uint64_t generation)
 {
 	std::vector<byte_t> assembly;
 	Microsoft::WRL::ComPtr<IDxcBlobUtf8> dxil;
@@ -214,10 +216,21 @@ bool MatchInstructions(ShaderMatchWork &shader, std::vector<byte_t> &bytes)
 	std::optional<std::string> edited;
 	bool patched = false;
 	bool cacheable = true;
+	std::wstring exportGroups;
 	for (const auto &rule : shader.rules) {
-		if (rule.pattern && ApplyRule(rule, original, edited, patched, cacheable, shader))
-			shader.result.groups.push_back(rule.index);
+		bool groupPatched = false;
+		if (!rule.pattern || !ApplyRule(rule, original, edited, groupPatched, cacheable, shader))
+			continue;
+		shader.result.groups.push_back(rule.index);
+		patched |= groupPatched;
+		if (groupPatched && !rule.exportName.empty())
+			exportGroups.append(L"[").append(rule.exportName).append(L"]");
 	}
+	// DX11 exports the actual text submitted to the assembler, including a
+	// rejected candidate. This diagnostic is independent of the binary cache.
+	if (shader.cache && shader.cache->ExportsFixed())
+		shader.cache->ExportCandidate(shader.hash, shader.stage, generation, exportGroups,
+			patched ? std::string_view(*edited) : std::string_view{}, shader.dxil);
 
 	if (!patched)
 		return cacheable;
@@ -282,6 +295,7 @@ void ResolveShader(ShaderMatchWork &shader, uint64_t generation)
 	}
 	std::string_view renderer;
 	std::vector<byte_t> original;
+	bool canReadCache = bool(shader.cache);
 	if (shader.cache && shader.dxil) {
 		// Model-only SM6 rules need neither the DXC module nor instruction cache files.
 		const bool hasReplacement = std::any_of(shader.rules.begin(), shader.rules.end(),
@@ -291,9 +305,9 @@ void ResolveShader(ShaderMatchWork &shader, uint64_t generation)
 		if (hasReplacement)
 			original = DX12CopyOriginalShaderBytecode(shader.stage, shader.hash);
 		if (renderer.empty() || (hasReplacement && original.empty()))
-			shader.cache.reset();
+			canReadCache = false;
 	}
-	const auto cacheKey = shader.cache ? shader.cache->Key(renderer, original) : std::nullopt;
+	const auto cacheKey = canReadCache ? shader.cache->Key(renderer, original) : std::nullopt;
 	if (cacheKey) {
 		std::vector<uint32_t> eligible, gameEligible;
 		for (const auto &rule : shader.rules) {
@@ -318,7 +332,9 @@ void ResolveShader(ShaderMatchWork &shader, uint64_t generation)
 	}
 	if (needsAssembly && original.empty())
 		original = DX12CopyOriginalShaderBytecode(shader.stage, shader.hash);
-	const bool complete = !needsAssembly || MatchInstructions(shader, original);
+	if (!needsAssembly && shader.cache && shader.cache->ExportsFixed())
+		shader.cache->ExportCandidate(shader.hash, shader.stage, generation, {}, {}, shader.dxil);
+	const bool complete = !needsAssembly || MatchInstructions(shader, original, generation);
 	std::sort(shader.result.groups.begin(), shader.result.groups.end());
 	if (complete && cacheKey) {
 		const auto bytes = shader.result.patch ? std::span<const unsigned char>(shader.result.patch->bytes) :
@@ -336,9 +352,12 @@ bool DX12ResetShaderRegexMatchesLocked(std::shared_ptr<const DX12ShaderRegexCach
 	shaderMatches.clear();
 	hasPatterns = std::any_of(gShaderRegexes.begin(), gShaderRegexes.end(),
 		[](const auto &entry) { return bool(entry.second.pattern); });
-	hasPatches = std::any_of(gShaderRegexes.begin(), gShaderRegexes.end(),
+	// With export enabled, even a cold model-only or nonmatching group may
+	// need to remove a stale candidate. An empty config leaves the directory alone.
+	needsFixMatch = (diskCache && diskCache->ExportsFixed() && !gShaderRegexes.empty()) ||
+		std::any_of(gShaderRegexes.begin(), gShaderRegexes.end(),
 		[](const auto &entry) { return entry.second.edits && entry.second.edits->ChangesBytecode(); });
-	return hasPatches;
+	return needsFixMatch;
 }
 
 std::shared_ptr<const DX12FixedShader> DX12ShaderRegexPatchLocked(UINT64 hash)
@@ -362,7 +381,7 @@ bool DX12ShaderRegexMatchedLocked(const Bunny::ShaderRegexConfig &group, uint64_
 void DX12AcquireShaderOverrideMatchLock(ID3D12PipelineState *pipelineState, bool needFilterValues)
 {
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
-	while (hasPatches || ((hasPatterns || (diskCache && !gShaderRegexes.empty())) &&
+	while (needsFixMatch || ((hasPatterns || (diskCache && !gShaderRegexes.empty())) &&
 		(needFilterValues || DX12ModHasActiveShaderOverrides()))) {
 		DX12PsoShaderInfo info;
 		if (!DX12GetPipelineStateShaderInfo(pipelineState, &info))
@@ -395,7 +414,7 @@ void DX12AcquireShaderFixSnapshotLock(ID3D12PipelineState *pipelineState)
 	UINT64 prepared = 0;
 	for (;;) {
 		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-		if (!hasPatches || prepared == gReloadGeneration)
+		if (!needsFixMatch || prepared == gReloadGeneration)
 			return;
 		const auto found = gPsoRecords.find(pipelineState);
 		if (found == gPsoRecords.end() || found->second.replacement ||

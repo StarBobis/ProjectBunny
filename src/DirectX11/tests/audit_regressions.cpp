@@ -757,7 +757,11 @@ void test_constants_abort()
         "[TextureOverrideAuditBadRank]\nhash=1234abce\nmatch_priority=draw_type\nmatch_priority=99\n"
         "[CustomShaderAuditRasterEnum]\nfill=\nfill=D3D11_FILL_WIREFRAME\nfill=solid\n"
         "cull=D3D11_CULL_NONE\ncull=back\nfront=CounterClockwise\nfront=Clockwise\n"
-        "[CustomShaderAuditBadRasterEnum]\nfill=unknown\nfill=wireframe\ncull=D3D11_CULL_INVALID\ncull=none\n", 0, true);
+        "multisample_enable=$bias < 0\nantialiased_line_enable=on\n"
+        "[CustomShaderAuditBadRasterEnum]\nfill=unknown\nfill=wireframe\ncull=D3D11_CULL_INVALID\ncull=none\n"
+        "multisample_enable=invalid\nmultisample_enable=on\nantialiased_line_enable=invalid\nantialiased_line_enable=on\n"
+        "[CustomShaderAuditPartialLine]\nrasterizer_state_merge=true\nantialiased_line_enable=\n"
+        "antialiased_line_enable=off\nantialiased_line_enable=on\n", 0, true);
     device.wrapper->InitIniParams();
     require_batch(command_list_globals.at(L"$bias").fval == 20 &&
         G->mShaderOverrideMap.at(0x123456789abcdef0ULL).filter_index == -6.25f &&
@@ -772,6 +776,28 @@ void test_constants_abort()
     require_batch(raster.FillMode == D3D11_FILL_WIREFRAME && raster.CullMode == D3D11_CULL_NONE && raster.FrontCounterClockwise &&
         fallback.FillMode == D3D11_FILL_SOLID && fallback.CullMode == D3D11_CULL_BACK,
         "DX11 rasterizer enums honor prefixes and first nonempty values, including invalid first values");
+    const auto& enabledMask = customShaders.at(L"customshaderauditrasterenum").rs_mask;
+    const auto& invalidMask = customShaders.at(L"customshaderauditbadrasterenum").rs_mask;
+    require_batch(raster.MultisampleEnable && raster.AntialiasedLineEnable &&
+        !enabledMask.MultisampleEnable && !enabledMask.AntialiasedLineEnable,
+        "DX11 enables both line options from a declaration expression and a boolean literal");
+    require_batch(!fallback.MultisampleEnable && !fallback.AntialiasedLineEnable &&
+        invalidMask.MultisampleEnable == -1 && invalidMask.AntialiasedLineEnable == -1,
+        "invalid first line settings leave both mask fields inherited despite valid duplicates");
+    // Release the merged native state before the fixture unloads the WARP runtime.
+    auto partialShader = customShaders.extract(L"customshaderauditpartialline");
+    auto& partial = partialShader.mapped();
+    require_batch(partial.rs_override == 2 && partial.rs_mask.MultisampleEnable == -1 &&
+        !partial.rs_mask.AntialiasedLineEnable && !partial.rs_desc.AntialiasedLineEnable,
+        "an explicit false following an empty entry overrides just the selected line field");
+    ComPtr<ID3D11RasterizerState> caller;
+    require_batch(SUCCEEDED(device.native->CreateRasterizerState(&raster, &caller)), "create caller WARP rasterizer state");
+    partial.merge_rasterizer_states(caller.Get(), device.native.Get());
+    require_batch(partial.rs_state != nullptr, "merge a partial line override into the WARP state");
+    D3D11_RASTERIZER_DESC merged{};
+    partial.rs_state->GetDesc(&merged);
+    require_batch(merged.MultisampleEnable && !merged.AntialiasedLineEnable,
+        "native line-state merge preserves caller multisampling while disabling antialiased lines");
 }
 #include "key_cycle_audit.inl"
 #include "texture_fifo_audit.inl"

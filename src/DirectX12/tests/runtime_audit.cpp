@@ -8022,12 +8022,17 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	const auto file = path.parent_path() / (path.stem().wstring() + L"-extents.dds");
 	WriteSinglePixelDds(file, 0xff00ff00);
 	std::ofstream(child) << "namespace=Extent-Mod\n[ResourceLocal]\nwidth=0\nheight=7\narray=0\nmips=5\n[ResourceEmpty]\n"
-		"[ResourceBufferDeclared]\ntype=Buffer\nformat=R32_UINT\ndata=01000000\narray=7\nmips=0\n"
+		"[ResourceBufferDeclared]\ntype=Buffer\nformat=R32_UINT\nmatch_format=R16_UINT\ndata=01000000\narray=7\nmips=0\n"
 		"[ResourceDeclaredNegative]\narray=-5\n"
 		"[ResourceBufferAlias]\nformat=-1\n[ResourceFormatCopy]\n[ResourceUntyped]\ntype=Buffer\nstride=4\ndata=01000000\n"
 		"[ResourceFormatDeclared]\nformat=DXGI_FORMAT_R32_FLOAT\n[ResourceFormatView]\nformat=R8G8B8A8_UINT\n"
-		"[ResourceUnknownEmpty]\nformat=unknown\n"
+		"[ResourceUnknownEmpty]\nformat=unknown\nmatch_format=UNKNOWN\n"
+		"[ResourceBadMatch]\noriginal_format=R16_UINT\nmatch_format=bogus\nmatch_format=R32_UINT\n"
+		"[ResourceBlankMatch]\noriginal_format=R16_UINT\nmatch_format=\nmatch_format=R32_UINT\n"
+		"[ResourceMatchCopy]\n[ResourceMatchRetained]\n[ResourceLegacyMatch]\noriginal_format=DXGI_FORMAT_R32_UINT\n"
 		"[ResourceBuffer]\ntype=Buffer\nformat=R32_UINT\ndata=01000000\n[ResourceCopyTarget]\n[CommandListCheckDimensions]\nResourceFormatView=ref ResourceBufferDeclared\n"
+		"ResourceMatchCopy=copy ResourceBufferDeclared\nResourceMatchRetained=ref ResourceBufferDeclared\n"
+		"ResourceMatchRetained=null\nResourceMatchRetained=copy ResourceEmpty unless_null\n"
 		"ResourceFormatCopy=copy ResourceBuffer\nif ResourceFormatCopy->format == DXGI_FORMAT_R32_UINT\n"
 		"ResourceFormatCopy=copy ResourceUntyped\nif ResourceFormatCopy->format == -1\nResourceBufferAlias=ref ResourceBufferDeclared\nResourceCopyTarget=ref ResourceBuffer\nResourceCopyTarget=copy ResourceUnavailable\nif ResourceCopyTarget->width == -2 && ResourceLocal->width == 0 && ResourceLocal->height == 7"
 		" && Resource\\Extent-Mod\\Local->width == 0 && Resource-wide->height == 8"
@@ -8039,6 +8044,10 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 		" && ResourceGlobal->size == -3 && ResourceEmpty->size == -2 && ResourceCopyTarget->size == -2 && null->size == -2"
 		" && ResourceBufferDeclared->stride == 4 && ResourceUntyped->stride == 4 && ResourceBufferAlias->stride == 4"
 		" && ResourceFormatDeclared->stride == 4 && ResourceGlobal->stride == -3 && ResourceEmpty->stride == -2 && null->stride == -2"
+		" && ResourceMatchCopy->getmatchformat == DXGI_FORMAT_R16_UINT && ResourceMatchRetained->originalformat == DXGI_FORMAT_R16_UINT"
+		" && ResourceBufferAlias->getmatchformat == DXGI_FORMAT_R16_UINT && ResourceLegacyMatch->originalformat == DXGI_FORMAT_R32_UINT"
+		" && ResourceBadMatch->getmatchformat == -1 && ResourceBlankMatch->originalformat == -1 && ResourceUnknownEmpty->getmatchformat == 0"
+		" && ps-t0->getmatchformat == -1 && cs-cb0->originalformat == -1 && null->originalformat == -1 && o0->getmatchformat == -1"
 		" && ResourceLocal->Array == 0 && ResourceLocal->Mips == 5 && ResourceEmpty->array == -2"
 		" && ResourceBufferDeclared->array == 7 && ResourceBufferDeclared->mips == 0 && ResourceDeclaredNegative->array == -5"
 		" && ResourceBufferAlias->array == -4 && ResourceBufferAlias->mips == -4 && null->mips == -2"
@@ -8050,8 +8059,15 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commands.list.Get()));
 	const auto check = [&](const std::string &fileName, bool expectMatch, DX12ModLoadReason reason = DX12ModLoadReason::UserReload) {
 		std::ofstream(path) << "[Include]\ninclude=" << child.filename().string() <<
-			"\n[ResourceLocal]\nwidth=55\nheight=44\n[Resource-wide]\nheight=8\n[ResourceGlobal]\narray=-1\nmips=-1\nformat=UNKNOWN\ncolor_space=Linear\nfilename=" << fileName <<
+			"\n[ResourceLocal]\nwidth=55\nheight=44\n[Resource-wide]\nheight=8\n[ResourceGlobal]\narray=-1\nmips=-1\nformat=UNKNOWN\nmatch_format=57\ncolor_space=Linear\nfilename=" << fileName <<
 			"\n"
+			"[ResourceMatchPinned]\noriginal_format=R32_FLOAT\n[ResourceMatchCopyTexture]\nmatch_format=R32_UINT\n"
+			"[ResourceMatchLimited]\nmax_copies_per_frame=1\n[ResourceMatchMissing]\nfilename=missing-format.dds\n"
+			"[ResourceMatchOther]\nmatch_format=R8G8_UNORM\nfilename=" << fileName << "\n"
+			"[CommandListTextureMeta]\nResourceMatchPinned=ref ResourceGlobal\nResourceMatchLimited=ref ResourceGlobal\n"
+			"ResourceMatchCopyTexture=copy ResourceMatchPinned\nResourceGlobal=null\n"
+			"ResourceMatchLimited=ref ResourceMatchOther\nResourceMatchPinned=ref ResourceMatchMissing unless_null\n"
+			"if ResourceMatchPinned->getmatchformat == 57 && ResourceMatchCopyTexture->originalformat == 57 && ResourceMatchLimited->getmatchformat == 57\nhandling=skip\nendif\n"
 			"[CommandListExtentRoot]\nrun=CommandList\\Extent-Mod\\CheckDimensions\n"
 			"[CommandListBadExtent]\nif ResourceUndeclared->width == -2\nhandling=skip\nendif\n";
 		Require(DX12ModRuntimeLoad(path.c_str(), nullptr, nullptr, nullptr, reason), "load resource getter scopes");
@@ -8066,6 +8082,13 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 		DX12ModIaReplacement bad;
 		RunNamedCommandList(device, native, L"CommandListBadExtent", &bad, nullptr);
 		Require(!bad.skip, "an undeclared resource section is an invalid operand, not an empty resource");
+		Require(formatCheck.mVm.Evaluate(L"ResourceMatchPinned->originalformat") == static_cast<float>(DXGI_FORMAT_R32_FLOAT),
+			"reload restores matching metadata even after the previous reference was cleared");
+		if (expectMatch) {
+			DX12ModIaReplacement transfer;
+			RunNamedCommandList(device, native, L"CommandListTextureMeta", &transfer, nullptr);
+			Require(transfer.skip, "a texture ref and a distinct allocation copy preserve format across source clear and missing source");
+		}
 	};
 	check(file.filename().string(), true, DX12ModLoadReason::Initial);
 	check("absent-extent.dds", false);
@@ -8106,6 +8129,8 @@ void TestNamedResourceExtents(ID3D12Device *device, ID3D12Device *wrapped, const
 		"cached array and mip getters use the reloaded declaration in its own scope");
 	const std::wstring format = L"ResourceFormatFresh->format + random(1)";
 	const auto beforeFormat = GetExpressionRandomSampleCount();
+	Require(vm.Evaluate(L"random(1) + ResourceUnboundMatch->getmatchformat", L"Extent-Mod") == 0 &&
+		GetExpressionRandomSampleCount() == beforeFormat, "an undeclared metadata target rejects the expression before sampling");
 	Require(vm.Evaluate(format, L"Extent-Mod") == 0 && GetExpressionRandomSampleCount() == beforeFormat,
 		"undeclared format getter invalidates the expression before sampling");
 	std::ofstream(child, std::ios::app) << "[ResourceFormatFresh]\nformat=DXGI_FORMAT_16\n";
@@ -11457,7 +11482,7 @@ static void TestRecordingConditions()
 	const auto configure = [](Vm::State &vm, DX12RecordingConditionTestInputs &input) {
 		vm.resourceContext = &input;
 		vm.drawContext = &input;
-		vm.resourceDeclared = [](const std::wstring &name, std::wstring_view) {
+		vm.resourceDeclared = [](const void *, const std::wstring &name, std::wstring_view, bool) {
 			return _wcsicmp(name.c_str(), L"ResourceMissing") != 0;
 		};
 		vm.resourceProperty = [](const void *data, const std::wstring &name, std::wstring_view, migoto::ResourceProperty property) -> std::optional<float> {

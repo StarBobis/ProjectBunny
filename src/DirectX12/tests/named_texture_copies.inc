@@ -1,7 +1,7 @@
 void TestNamedTextureCopies(ID3D12Device *device)
 {
 	const auto ini = std::filesystem::current_path() / (L"texture-copies-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
-	std::ofstream(ini) << "[ResourceBound]\n[ResourceMsaa]\n[ResourceResolved]\n[ResourceSaved]\n[ResourceObserved]\n[ResourceEmpty]\n[ResourceScratch]\n"
+	std::ofstream(ini) << "[ResourceBound]\nmatch_format=R16_UINT\n[ResourceMsaa]\n[ResourceResolved]\n[ResourceSaved]\n[ResourceObserved]\n[ResourceEmpty]\n[ResourceScratch]\n"
 		"[CommandListBind]\nResourceBound=ref ps-t0\n[CommandListResolve]\nResourceResolved=resolve_msaa ResourceBound\n"
 		"[CommandListResolveSlot]\nResourceResolved=resolve_msaa ps-t0\n"
 		"[CommandListResolveCopy]\nResourceMsaa=copy ResourceBound\nResourceResolved=resolve_msaa ResourceMsaa\n"
@@ -79,6 +79,8 @@ void TestNamedTextureCopies(ID3D12Device *device)
 		commands.list->SetGraphicsRootSignature(root.Get());
 		commands.list->SetGraphicsRootDescriptorTable(0, gpu);
 		run(commands, L"CommandListBind");
+		Require(DX12CpuResourceMatchFormat(nullptr, L"ResourceBound", {}, migoto::ResourceProperty::MatchFormat) == -1.f,
+			"successful pipeline capture clears the prior matching format");
 		for (UINT slice = 0; slice < 2; ++slice) {
 			D3D12_RENDER_TARGET_VIEW_DESC target{};
 			target.Format = format;

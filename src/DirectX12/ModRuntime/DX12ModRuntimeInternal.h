@@ -1369,8 +1369,13 @@ public:
 
 void DX12ModRecordGraphicsPipelineState(ID3D12Device *device, ID3D12PipelineState *pipeline,
 	const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, std::shared_ptr<const DX12GraphicsStreamState> stream);
+// A legacy descriptor alone cannot identify overrides of these extended stream fields.
+struct DX12ExtendedRasterizerOverrides {
+	bool depthBias = false;
+	bool multisampleEnable = false;
+};
 HRESULT DX12CreateDerivedGraphicsPipeline(const DX12StoredPso &source,
-	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result, bool overrideDepthBias = false);
+	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result, DX12ExtendedRasterizerOverrides overrides = {});
 
 inline std::unordered_map<ID3D12PipelineState*, DX12StoredPso> gPsoRecords;
 
@@ -1966,6 +1971,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 
 void BuildDx12CommandListPhaseRuntimeEffectIndexes(
 	const Bunny::CommandListMap &commandLists,
+	const DX12CustomShaderElementMap &elements,
 	const std::unordered_map<std::wstring, bool> &textureOverridePreEffect,
 	const std::unordered_map<std::wstring, bool> &textureOverridePostEffect,
 	std::unordered_map<std::wstring, bool> *commandListPreEffect,
@@ -1999,7 +2005,7 @@ inline void BindDx12RunTargets(DX12InterpretedTextureActionsPlan &plan,
 
 inline std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot>
 BuildDx12CommandExecutionRuntimeSnapshot(
-	const Bunny::ResourceMap &resources,
+	const Bunny::ResourceMap &resources, const Bunny::FileTexturePoolMap &pools,
 	DX12DrawOverrideGateConfig drawOverrideGate,
 	const Bunny::CommandListMap &commandLists,
 	const std::unordered_map<std::wstring, bool> &commandListRuntimeEffect,
@@ -2018,12 +2024,15 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		std::make_shared<DX12CommandExecutionRuntimeSnapshot>();
 	snapshot->drawOverrideGate = std::move(drawOverrideGate);
 	snapshot->frameLimits = std::move(frameLimits);
+	snapshot->tracksMatchFormat = std::ranges::any_of(pools, [](const auto &pool) { return pool.second.resource.matchFormat != UINT32_MAX; });
 	snapshot->resourceProperties.reserve(resources.size());
-	for (const auto &[name, config] : resources)
+	for (const auto &[name, config] : resources) {
+		snapshot->tracksMatchFormat |= config.matchFormat != UINT32_MAX;
 		snapshot->resourceProperties.emplace(Bunny::IniDocumentText::ToLower(name),
 			DX12NamedResourcePropertyConfig{name, config.textureWidth, config.textureHeight,
 				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels,
-				config.hasStride ? config.stride : UINT32_MAX, ParseDx12ResourceFormat(config.format)});
+				config.hasStride ? config.stride : UINT32_MAX, ParseDx12ResourceFormat(config.format), config.matchFormat});
+	}
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =

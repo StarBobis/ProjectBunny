@@ -224,6 +224,29 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		return;
 	}
 	dispatch("not_present", "wrong", 17, false);
+	const auto sourceHash = DX12ModHashShaderBytecode(game->GetBufferPointer(), game->GetBufferSize());
+	wchar_t exportStem[64];
+	swprintf_s(exportStem, L"%016llx-cs", sourceHash);
+	const auto exportDir = ini.parent_path() / L"export_only";
+	const auto exported = exportDir / (std::wstring(exportStem) + L"_regex.txt");
+	const auto readExport = [&] {
+		std::ifstream file(exported, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(file), {});
+	};
+	const auto exportOnly = "[Rendering]\nexport_fixed=1\ncache_shaders=0\ncache_directory=" + exportDir.string() + "\n";
+	dispatch(constant, "invalid LLVM IR", 17, false, exportOnly);
+	const auto rejected = readExport();
+	Require(rejected.starts_with(";[ShaderRegexAEdit]\n") && rejected.find("invalid LLVM IR") != rejected.npos &&
+		!std::filesystem::exists(exportDir / (std::wstring(exportStem) + L"_dx12_regex.dat")),
+		"failed DXIL assembly exports its diagnostic candidate even with binary cache writes disabled");
+	dispatch(declaredStore.c_str(), useMaximum, 53, true, firstGroup + maximum + exportOnly);
+	const auto successful = readExport();
+	Require(successful.starts_with(";[ShaderRegex0Declaration][ShaderRegexAEdit]\n") &&
+		successful.find("%modValue = call i32 @dx.op.binary.i32") != successful.npos,
+		"a later F10 replaces the owned diagnostic with the ordered groups and accepted source");
+	dispatch("not_present", "wrong", 17, false, exportOnly);
+	Require(!std::filesystem::exists(exported), "a cold DXIL miss cleans its generated candidate");
+	std::filesystem::remove(exportDir);
 	dispatch(constant, "${1}53${2}", 53, true);
 	dispatch(constant, "${1}53${2}", 17, false, "[ShaderRegexDError]\nshader_model=cs_6_0\n[ShaderRegexDError.Pattern]\ni32 53\n"
 		"[ShaderRegexDError.Pattern.Replace]\n${undefined_capture}\n");

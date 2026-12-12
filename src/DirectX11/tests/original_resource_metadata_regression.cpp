@@ -52,6 +52,9 @@ public:
         out << "[Logging]\nlog_level=disabled\nshow_warnings=0\n[Hunting]\nhunting=0\n"
             "[System]\nskip_early_includes_load=0\n[Include]\nuser_config=" << settings.filename().string() << "\n"
             "[ResourceOriginalOmitted]\n"
+            "[ResourceMatchZero]\noriginal_format=R32_UINT\nmatch_format=UNKNOWN\n"
+            "[ResourceMatchBadFirst]\noriginal_format=R16_UINT\nmatch_format=invalid\nmatch_format=R32_UINT\n"
+            "[ResourceMatchEmptyFirst]\noriginal_format=R16_UINT\nmatch_format=\nmatch_format=R32_UINT\n"
             "[ResourceOriginalValid]\noriginal_format=DXGI_FORMAT_R32_UINT\noriginal_dhash=fedcba9876543210\n"
             "[ResourceOriginalMaximum]\noriginal_format=R16_UINT\noriginal_dhash=ffffffffffffffff\n"
             "[ResourceOriginalInvalid]\noriginal_format=definitely_invalid\noriginal_dhash=1234garbage\n"
@@ -157,6 +160,10 @@ void exercise(BatchDevice& device)
     check(!customResources.at(L"resourcematchempty").match_format_valid &&
         !customResources.at(L"resourcematchempty").match_dhash_set,
         "match metadata: explicitly empty new keys cannot fall back to valid legacy aliases");
+    check(original_format(device, L"resourcematchzero") == 0 && original_format(device, L"resourcematchbadfirst") == -1 &&
+        original_format(device, L"resourcematchemptyfirst") == -1 && original_format(device, L"null") == -1 &&
+        original_format(device, L"cs-cb0") == -1 && original_format(device, L"o0") == -1,
+        "match metadata: zero, invalid or empty first entry and noncustom target getter");
     Registry registry;
     auto pixels = texture(device, 0x90abcdef);
     auto view = srv(device, pixels.Get());

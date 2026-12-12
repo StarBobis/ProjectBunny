@@ -30,7 +30,11 @@ class DX12ShaderRegexCache
 {
 public:
 	static std::shared_ptr<const DX12ShaderRegexCache> FromIni(const Bunny::IniDocument &ini,
-		bool writeEnabled, bool assembleSignatureComments, DX12DxbcDisassemblyOptions dxbc = {});
+		bool writeEnabled, bool assembleSignatureComments, DX12DxbcDisassemblyOptions dxbc = {}, bool exportFixed = false);
+
+	bool ExportsFixed() const { return exportFixed; }
+	void ExportCandidate(std::uint64_t hash, const char *stage, std::uint64_t generation,
+		std::wstring_view groups = {}, std::string_view listing = {}, bool dxil = false) const;
 
 	std::optional<DX12ShaderRegexCacheKey> Key(std::string_view renderer,
 		std::span<const unsigned char> original = {}) const;
@@ -48,4 +52,5 @@ private:
 	std::uint32_t dxbcRules = 0;
 	std::optional<DX12CacheDigest> rulesDigest;
 	bool writable = false;
+	bool exportFixed = false;
 };

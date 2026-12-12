@@ -16,8 +16,8 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 		std::ofstream ini(config);
 		ini << "[Constants]\nglobal $presses=0\nglobal $releases=0\nglobal $paint=1\n" << commands
 			<< "[ResourceSelected]\nfilename=pool-default.dds\ncolor_space=linear\n"
-			"[ResourcePaint]\nfilename=pool-source.dds\ncolor_space=linear\n"
-			"[PoolPaint]\npool_size=2\nfilename=pool-default.dds\ncolor_space=linear\n"
+			"[ResourcePaint]\nfilename=pool-source.dds\ncolor_space=linear\nmatch_format=R16_UINT\n"
+			"[PoolPaint]\npool_size=2\nfilename=pool-default.dds\ncolor_space=linear\nmatch_format=R32_UINT\n"
 			"[CustomShaderShow]\nvs=pool-vs.hlsl\nps=pool-ps.hlsl\ncull=none\no0=set_viewport bb\n"
 			"ps-t3=ResourceSelected\ndraw=3,0\n";
 		ini.close();
@@ -155,6 +155,21 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 	present();
 	present();
 	pixels(0, "Present observes the range after the Key release clears its source");
+	load("[Constants]\nglobal $original=-9\n$original=ResourcePaint->originalformat\n"
+		"[KeyMeta]\nkey=XB2_A\ntype=hold\nrun=CommandListMeta\n"
+		"[CommandListMeta]\nif ResourcePaint->getmatchformat == DXGI_FORMAT_R16_UINT\nPoolPaint[*]=ref ResourcePaint\nendif\n"
+		"[PoolMeta]\npool_size=2\n[Present]\nPoolMeta[0:1]=ref PoolPaint[-1:0]\nResourceSelected=ref PoolMeta[1]\n"
+		"post if ResourceSelected->originalformat == DXGI_FORMAT_R16_UINT || ResourceSelected->getmatchformat == DXGI_FORMAT_R32_UINT\n"
+		"post run=CustomShaderShow\npost endif\n", DX12ModLoadReason::UserReload);
+	Require(vm.Evaluate(L"$original") == static_cast<float>(DXGI_FORMAT_R16_UINT), "Constants reads metadata from the incoming declaration");
+	present();
+	pixels(green, "Present reads the file template's matching format after a physical range reference");
+	port.state.Gamepad.wButtons = XINPUT_GAMEPAD_A;
+	present();
+	present();
+	pixels(blue, "Key and Present select the broadcast allocation and its matching format");
+	port.state.Gamepad.wButtons = 0;
+	present();
 	std::ofstream(dir / L"capacity-scope.ini") << migoto::tests::poolSizeNamespace;
 	for (unsigned size : {3u, 9u}) {
 		const auto commands = migoto::tests::PoolCapacityIni(size) +

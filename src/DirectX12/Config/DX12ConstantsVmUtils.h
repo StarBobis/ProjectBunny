@@ -20,6 +20,18 @@ class DX12ConstantsVmUtils
 public:
 	using Vm = MigotoCommandVmUtils;
 
+	static const ResourceConfig *DeclaredResource(const void *context, const std::wstring &name, std::wstring_view ns)
+	{
+		const auto &resources = *static_cast<const ResourceMap *>(context);
+		const auto scoped = MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(ns));
+		for (const auto *key : {&scoped, &name}) {
+			const auto found = std::ranges::find_if(resources, [&](const auto &item) { return !_wcsicmp(item.first.c_str(), key->c_str()); });
+			if (found != resources.end())
+				return &found->second;
+		}
+		return nullptr;
+	}
+
 	static Vm::SettingsLoadResult Initialize(const IniDocument &ini, const std::wstring &userConfigPath = {},
 		const IniDocument *reloadConfig = nullptr, const Vm::SettingsReloadSnapshot &reload = {},
 		Vm::ShortcutPermission shortcuts = Vm::AllowShortcuts)
@@ -31,7 +43,7 @@ public:
 	static Vm::SettingsLoadResult Initialize(const IniDocument &ini, const std::wstring &userConfigPath,
 		const IniDocument *reloadConfig, const Vm::SettingsReloadSnapshot &reload, Vm::ShortcutPermission shortcuts,
 		Vm::UnknownSettingsPolicy policy, std::optional<unsigned> huntingMode = {},
-		const std::function<void(Vm::GlobalVariables &)> &onDeclarations = {})
+		const std::function<void(Vm::GlobalVariables &)> &onDeclarations = {}, const ResourceMap *resources = nullptr)
 	{
 		Vm::GlobalVariables globals;
 		globals.shortcuts = shortcuts;
@@ -43,6 +55,18 @@ public:
 			for (auto &[name, body] : lists) {
 				body.vm.initializing = &globals;
 				body.vm.huntingMode = huntingMode;
+				if (resources) {
+					body.vm.resourceContext = resources;
+					body.vm.resourceDeclared = [](const void *context, const std::wstring &name, std::wstring_view ns, bool matchFormatOnly) {
+						return matchFormatOnly && DeclaredResource(context, name, ns) != nullptr;
+					};
+					body.vm.resourceProperty = [](const void *context, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) -> std::optional<float> {
+						const auto *resource = DeclaredResource(context, name, ns);
+						if (!resource || property != migoto::ResourceProperty::MatchFormat)
+							return {};
+						return resource->matchFormat == UINT32_MAX ? -1.f : static_cast<float>(resource->matchFormat);
+					};
+				}
 			}
 			auto &constants = root->second;
 			// Global declarations and orphaned user settings are discovered at

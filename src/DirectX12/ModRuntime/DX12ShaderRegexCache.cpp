@@ -39,6 +39,107 @@ std::optional<DX12CacheDigest> Digest(const void *data, size_t size)
 	return hash;
 }
 
+constexpr std::string_view exportMark = " ProjectBunny DX12 ShaderRegex SHA256 ";
+
+std::string ExportFooter(const DX12CacheDigest &digest, bool dxil)
+{
+	std::string footer = dxil ? "\n;" : "\n//";
+	footer.append(exportMark);
+	constexpr char hex[] = "0123456789abcdef";
+	for (const auto byte : digest) {
+		footer.push_back(hex[byte >> 4]);
+		footer.push_back(hex[byte & 15]);
+	}
+	footer.push_back('\n');
+	return footer;
+}
+
+// Verify against the same open handle that can mark the old file for deletion.
+// A writer cannot change it between validation and publication. Reparse points,
+// user-authored files, incomplete exports and hand-edited bodies are preserved.
+bool IsOwnedExport(HANDLE file, bool dxil)
+{
+	BY_HANDLE_FILE_INFORMATION info{};
+	LARGE_INTEGER length{};
+	if (!GetFileInformationByHandle(file, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+		!GetFileSizeEx(file, &length))
+		return false;
+	const auto footerSize = ExportFooter({}, dxil).size();
+	if (length.QuadPart <= static_cast<LONGLONG>(footerSize) || length.QuadPart > ULONG_MAX)
+		return false;
+	LARGE_INTEGER end{};
+	end.QuadPart = -static_cast<LONGLONG>(footerSize);
+	std::string footer(footerSize, '\0');
+	DWORD read = 0;
+	if (!SetFilePointerEx(file, end, nullptr, FILE_END) ||
+		!ReadFile(file, footer.data(), static_cast<DWORD>(footer.size()), &read, nullptr) ||
+		read != footer.size() || std::string_view(footer).substr(dxil ? 2 : 3, exportMark.size()) != exportMark ||
+		!SetFilePointerEx(file, {}, nullptr, FILE_BEGIN))
+		return false;
+	BCRYPT_HASH_HANDLE hash = nullptr;
+	if (BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0) < 0)
+		return false;
+	std::array<unsigned char, 16384> buffer;
+	auto remaining = static_cast<uint64_t>(length.QuadPart) - footerSize;
+	while (remaining) {
+		const auto count = static_cast<DWORD>((std::min)(remaining, static_cast<uint64_t>(buffer.size())));
+		if (!ReadFile(file, buffer.data(), count, &read, nullptr) || read != count ||
+			BCryptHashData(hash, buffer.data(), count, 0) < 0)
+			break;
+		remaining -= count;
+	}
+	DX12CacheDigest digest;
+	const bool valid = !remaining && BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0) >= 0;
+	BCryptDestroyHash(hash);
+	return valid && footer == ExportFooter(digest, dxil);
+}
+
+// Rename the exact file that passed verification. The handle denies other
+// writers and deleters. Both the backup name and rollback are create-only.
+DWORD RenameExport(HANDLE file, const std::wstring &destination)
+{
+	if (destination.size() > 32767)
+		return ERROR_FILENAME_EXCED_RANGE;
+	const auto nameBytes = static_cast<DWORD>(destination.size() * sizeof(wchar_t));
+	std::vector<unsigned char> storage(sizeof(FILE_RENAME_INFO) + nameBytes, 0);
+	const auto rename = reinterpret_cast<FILE_RENAME_INFO *>(storage.data());
+	rename->FileNameLength = nameBytes;
+	memcpy(rename->FileName, destination.data(), nameBytes);
+	return SetFileInformationByHandle(file, FileRenameInfo, rename, static_cast<DWORD>(storage.size())) ?
+		ERROR_SUCCESS : GetLastError();
+}
+
+DWORD MoveExportAside(HANDLE old, const std::wstring &path, std::wstring &backup)
+{
+	static std::atomic<uint64_t> sequence{};
+	for (unsigned attempt = 0; attempt < 32; ++attempt) {
+		backup = path + L".previous." + std::to_wstring(GetCurrentProcessId()) + L"." +
+			std::to_wstring(sequence.fetch_add(1, std::memory_order_relaxed));
+		const auto error = RenameExport(old, backup);
+		if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS)
+			return error;
+	}
+	return ERROR_ALREADY_EXISTS;
+}
+
+DWORD DiscardOwnedExport(HANDLE file)
+{
+	FILE_DISPOSITION_INFO disposition{TRUE};
+	return SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition)) ?
+		ERROR_SUCCESS : GetLastError();
+}
+
+DWORD PublishWithBackup(HANDLE old, const std::wstring &path, const std::wstring &backup, migoto::StagedFile &staged)
+{
+	const auto published = staged.PublishNew(path);
+	// If another writer acquired the name, rollback also refuses to replace
+	// it. The complete old export remains accessible at the logged backup.
+	const auto finished = published ? RenameExport(old, path) : DiscardOwnedExport(old);
+	if (finished)
+		DX12_LOG("DX12ShaderRegex", "candidate_previous_retained=%S,error=%lu", backup.c_str(), finished);
+	return published ? published : finished;
+}
+
 void AppendText(std::string &out, std::wstring_view text)
 {
 	const uint64_t size = text.size() * sizeof(wchar_t);
@@ -104,7 +205,7 @@ uint32_t Checksum(uint64_t hash, const char *stage, const Header &header,
 }
 
 std::shared_ptr<const DX12ShaderRegexCache> DX12ShaderRegexCache::FromIni(const Bunny::IniDocument &ini,
-	bool writeEnabled, bool assembleSignatureComments, DX12DxbcDisassemblyOptions dxbc)
+	bool writeEnabled, bool assembleSignatureComments, DX12DxbcDisassemblyOptions dxbc, bool exportFixed)
 {
 	std::wstring value;
 	if (!ini.GetString(L"Rendering", L"cache_directory", &value))
@@ -121,6 +222,7 @@ std::shared_ptr<const DX12ShaderRegexCache> DX12ShaderRegexCache::FromIni(const 
 	auto cache = std::make_shared<DX12ShaderRegexCache>();
 	cache->directory = std::move(path);
 	cache->writable = writeEnabled;
+	cache->exportFixed = exportFixed;
 	auto key = Append(0, &assembleSignatureComments, sizeof(assembleSignatureComments));
 	std::string serialized(1, static_cast<char>(assembleSignatureComments));
 	for (const auto &section : ini.Sections()) {
@@ -174,6 +276,81 @@ std::filesystem::path DX12ShaderRegexCache::Path(uint64_t hash, const char *stag
 	wchar_t name[64];
 	swprintf_s(name, L"%016llx-%hs_dx12_regex.dat", hash, stage);
 	return directory / name;
+}
+
+void DX12ShaderRegexCache::ExportCandidate(uint64_t hash, const char *stage, uint64_t generation,
+	std::wstring_view groups, std::string_view listing, bool dxil) const
+{
+	if (!exportFixed)
+		return;
+	wchar_t filename[64];
+	swprintf_s(filename, L"%016llx-%hs_regex.txt", hash, stage);
+	const auto path = (directory / filename).native();
+	migoto::StagedFile staged;
+	if (!groups.empty()) {
+		const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, groups.data(),
+			static_cast<int>(groups.size()), nullptr, 0, nullptr, nullptr);
+		if (!size)
+			return;
+		std::string text = dxil ? ";" : "//";
+		const auto offset = text.size();
+		text.resize(offset + size);
+		if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, groups.data(),
+			static_cast<int>(groups.size()), text.data() + offset, size, nullptr, nullptr))
+			return;
+		text.push_back('\n');
+		text.append(listing);
+		const auto digest = Digest(text.data(), text.size());
+		if (!digest)
+			return;
+		text.append(ExportFooter(*digest, dxil));
+		FILE *file = nullptr;
+		if (staged.Open(&file, path, _wfopen_s, L"wbx")) {
+			DX12_LOG("DX12ShaderRegex", "candidate_open_failed=%S", path.c_str());
+			return;
+		}
+		const bool written = fwrite(text.data(), 1, text.size(), file) == text.size();
+		if (fclose(file) || !written) {
+			DX12_LOG("DX12ShaderRegex", "candidate_write_failed=%S", path.c_str());
+			return;
+		}
+	}
+	// Serialize cold workers for this cache. Keep verification and bulk writes
+	// outside gModLock. Only the final name change must be atomic with F10.
+	static std::mutex publishMutex;
+	const std::lock_guard lock(publishMutex);
+	const auto old = CreateFileW(path.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr,
+		OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	if (old == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_NOT_FOUND) {
+		DX12_LOG("DX12ShaderRegex", "candidate_target_unavailable=%S", path.c_str());
+		return;
+	}
+	if (old != INVALID_HANDLE_VALUE && !IsOwnedExport(old, dxil)) {
+		CloseHandle(old);
+		DX12_LOG("DX12ShaderRegex", "candidate_preserved=%S", path.c_str());
+		return;
+	}
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const bool current = generation == gReloadGeneration;
+	DWORD error = ERROR_SUCCESS;
+	if (current) {
+		if (old == INVALID_HANDLE_VALUE) {
+			if (!groups.empty())
+				error = staged.PublishNew(path);
+		} else if (groups.empty())
+			error = DiscardOwnedExport(old);
+		else {
+			std::wstring backup;
+			error = MoveExportAside(old, path, backup);
+			if (!error)
+				error = PublishWithBackup(old, path, backup, staged);
+		}
+	}
+	if (old != INVALID_HANDLE_VALUE)
+		CloseHandle(old);
+	ReleaseSRWLockShared(&gModLock);
+	if (error)
+		DX12_LOG("DX12ShaderRegex", "candidate_publish_failed=%S,error=%lu", path.c_str(), error);
 }
 
 bool DX12ShaderRegexCache::Read(uint64_t hash, const char *stage, const DX12ShaderRegexCacheKey &key,

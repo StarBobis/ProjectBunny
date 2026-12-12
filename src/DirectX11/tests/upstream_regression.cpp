@@ -1053,7 +1053,8 @@ int main(int argc, char** argv)
     if (audit_item) {
         bool passed = false;
         try {
-            if (!test_dx11_audit_item(audit_item)) throw std::runtime_error("unknown audit item");
+            if (!std::strcmp(audit_item, "resource-match-format")) test_dx11_original_resource_metadata_regression();
+            else if (!test_dx11_audit_item(audit_item)) throw std::runtime_error("unknown audit item");
             std::printf("PASS audit item: %s\n", audit_item);
             passed = true;
         } catch (const std::exception& error) {

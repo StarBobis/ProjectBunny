@@ -41,6 +41,8 @@ draw = 3, 0
 | `cull` | `none`、`front`、`back`，可带 `D3D11_CULL_` 前缀 |
 | `front` | 用 `Clockwise` 或 `CounterClockwise` 指定正面绕序 |
 | `depth_clip_enable` | 是否按近、远裁剪平面裁剪几何体。支持 `on`、`off`、`true`、`false` 和加载时求值的布尔表达式 |
+| `multisample_enable` | 开启时使用宽四边形线条算法，优先于 `antialiased_line_enable` |
+| `antialiased_line_enable` | 关闭 `multisample_enable` 时，开启此项选择基于 Alpha 的抗锯齿线条，关闭则选择普通线条 |
 | `depth_bias` | 有符号整数深度偏移。实际偏移量依赖深度缓冲格式 |
 | `slope_scaled_depth_bias` | 乘以三角形最大深度斜率的浮点系数 |
 | `depth_bias_clamp` | 限制常量及斜率偏移之和。正值指定上限，负值指定下限，零表示不限幅 |
@@ -52,6 +54,10 @@ draw = 3, 0
 独立 Present 绘制使用单采样后备缓冲，只有 `sample_mask` 的最低一位决定该采样是否可写。光栅化默认使用实心填充，正面按顺时针判断。
 
 `depth_clip_enable` 取节内第一条非空设置。省略或值无效时，游戏绘制沿用调用者的深度裁剪设置，独立 Present 绘制默认开启深度裁剪。
+
+两个线条开关分别取第一条非空设置，支持加载时布尔表达式。省略或值无效时，游戏绘制沿用调用者相应设置，独立 Present 的两项默认均关闭。它们只选择线条的光栅化算法，渲染目标的采样数仍由游戏或后备缓冲决定。[微软 D3D12 光栅化说明](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_rasterizer_desc)
+
+使用新版 `RASTERIZER2` 的游戏只记录最终线条模式。对游戏的宽四边形线条单独设置 `multisample_enable = off` 会切回普通线条，要选 Alpha 抗锯齿可同时写 `antialiased_line_enable = on`。游戏原来使用窄四边形线条时，省略 `multisample_enable` 可保留窄线，包括只设置 `antialiased_line_enable` 的情况。显式写 `multisample_enable = on` 会选宽线。[微软线条模式转换规范](https://microsoft.github.io/DirectX-Specs/d3d/VulkanOn12.html#line-rasterization-updates)
 
 三种深度偏移设置也各自取第一条非空值，支持加载时数值表达式。`depth_bias` 将表达式结果向零取整。省略或解析失败的字段在游戏绘制中继承调用者值，在独立 Present 中取零。独立 Present 使用仅颜色的后备缓冲。要通过深度比较观察偏移，可在绑定了深度缓冲的游戏绘制中使用。
 

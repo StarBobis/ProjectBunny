@@ -1529,6 +1529,7 @@ bool CommandListHasPhaseRuntimeEffect(
 
 void BuildDx12CommandListPhaseRuntimeEffectIndexes(
 	const Bunny::CommandListMap &commandLists,
+	const DX12CustomShaderElementMap &elements,
 	const std::unordered_map<std::wstring, bool> &textureOverridePreEffect,
 	const std::unordered_map<std::wstring, bool> &textureOverridePostEffect,
 	std::unordered_map<std::wstring, bool> *commandListPreEffect,
@@ -1539,6 +1540,14 @@ void BuildDx12CommandListPhaseRuntimeEffectIndexes(
 
 	commandListPreEffect->clear();
 	commandListPostEffect->clear();
+	// A game VS/PS invocation runs both halves of its compiled body in the caller's
+	// requested phase. The flat action list can omit an explicitly phased draw.
+	for (const auto &[name, spec] : elements) {
+		if (spec.gameDrawBody) {
+			commandListPreEffect->emplace(name, true);
+			commandListPostEffect->emplace(name, true);
+		}
+	}
 	const bool anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreEffect);
 	const bool anyTextureOverridePostRuntimeEffect =
@@ -1951,6 +1960,7 @@ bool DX12ModRuntimeLoad(
 		shaderFixes.includeMode = migoto::ReadIniBooleanAlias(lower, alias) ? int(alias) :
 			Vm::ReadEarlyIniInteger(lower).value_or(0);
 	}
+	const bool exportFixed = ShaderListingOption(iniLoad.document, L"export_fixed", &iniLoad.warnings);
 	huntingKeys.ReadHuntingSettings(iniLoad.document, iniLoad.warnings);
 	const auto configuredHunting = huntingKeys.configuredMode;
 	const bool hasIniErrors = !iniLoad.errors.empty();
@@ -1981,7 +1991,7 @@ bool DX12ModRuntimeLoad(
 	if (runConstants) {
 		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
-			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections);
+			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections, &resources);
 	} else {
 		Vm::GlobalVariables empty;
 		parseDeclaredSections(empty);
@@ -2043,7 +2053,7 @@ bool DX12ModRuntimeLoad(
 		(!previousDirectory.empty() && !shaderFixes.directory.empty() &&
 			std::filesystem::equivalent(previousDirectory, shaderFixes.directory, identityError));
 	auto regexCache = DX12ShaderRegexCache::FromIni(iniLoad.document, shaderFixes.cacheShaders,
-		shaderFixes.assembleSignatureComments, shaderFixes.dxbc);
+		shaderFixes.assembleSignatureComments, shaderFixes.dxbc, exportFixed);
 	shaderFixes.Scan();
 	if (shaderFixes.scanError)
 		DX12_LOG("DX12ShaderFixes", "scan_error=%d directory=%S", shaderFixes.scanError.value(), shaderFixes.directory.c_str());
@@ -2175,7 +2185,7 @@ bool DX12ModRuntimeLoad(
 		&textureOverridePreRuntimeEffect,
 		&textureOverridePostRuntimeEffect);
 	BuildDx12CommandListPhaseRuntimeEffectIndexes(
-		commandLists,
+		commandLists, customShaderElements,
 		textureOverridePreRuntimeEffect,
 		textureOverridePostRuntimeEffect,
 		&commandListPreRuntimeEffect,
@@ -2268,7 +2278,7 @@ bool DX12ModRuntimeLoad(
 		CompiledShaderOverridePlansNeedResidentIaState(compiledShaderOverridePlans) ||
 		requirements.drawNeedsIa;
 	commandExecutionRuntimeSnapshot = BuildDx12CommandExecutionRuntimeSnapshot(
-		resources, std::move(drawOverrideGate), commandLists,
+		resources, texturePools, std::move(drawOverrideGate), commandLists,
 		commandListRuntimeEffect,
 		commandListPreRuntimeEffect,
 		commandListPostRuntimeEffect,
@@ -2301,8 +2311,8 @@ bool DX12ModRuntimeLoad(
 	gDynamicShaderDrawProgram = std::move(dynamicShaderDraws);
 	std::swap(gShaderFixIndex, shaderFixes);
 	gShaderRegexes.swap(shaderRegexes);
-	const bool regexPatches = DX12ResetShaderRegexMatchesLocked(std::move(regexCache));
-	gHasShaderFixCandidates.store(regexPatches || (!gShaderFixIndex.directory.empty() &&
+	const bool needsRegexMatch = DX12ResetShaderRegexMatchesLocked(std::move(regexCache));
+	gHasShaderFixCandidates.store(needsRegexMatch || (!gShaderFixIndex.directory.empty() &&
 		(gShaderFixIndex.HasCandidates() || !gShaderOverrides.empty())), std::memory_order_release);
 	gTextureOverrides.swap(textureOverrides);
 	gModResources.swap(resources);

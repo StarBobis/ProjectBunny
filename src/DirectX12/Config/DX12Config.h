@@ -1026,6 +1026,7 @@ static bool IsRenderStateKey(const std::wstring &value)
 		value == L"sample_mask" || value == L"alpha_to_coverage" || value == L"depth_enable" || value == L"depth_write_mask" ||
 		value == L"depth_func" || value == L"depth_clip_enable" || value == L"stencil_enable" ||
 		value == L"depth_bias" || value == L"depth_bias_clamp" || value == L"slope_scaled_depth_bias" ||
+		value == L"multisample_enable" || value == L"antialiased_line_enable" ||
 		value.starts_with(L"blend_factor[");
 }
 
@@ -2890,6 +2891,7 @@ public:
 	uint32_t arraySize = 0;
 	uint32_t byteWidth = 0;
 	// UINT32_MAX is the DX11 -1 fallback to the physical texture extent.
+	uint32_t matchFormat = UINT32_MAX;
 	uint32_t textureWidth = UINT32_MAX;
 	uint32_t textureHeight = UINT32_MAX;
 	uint32_t textureMipLevels = UINT32_MAX;
@@ -2908,6 +2910,7 @@ struct FileTextureSlot {
 	std::optional<std::shared_ptr<const DX12TextureView>> published;
 	bool readTemplate = false;
 	bool physicalDestination = false;
+	uint32_t matchFormat = UINT32_MAX;
 };
 
 struct FileTexturePool {
@@ -2920,6 +2923,7 @@ struct FileTexturePool {
 	std::unordered_map<size_t, FileTextureSlot> views;
 	std::optional<std::shared_ptr<const DX12TextureView>> broadcast;
 	bool allDestinations = false;
+	uint32_t broadcastMatchFormat = UINT32_MAX;
 };
 
 using FileTexturePoolMap = std::unordered_map<std::wstring, FileTexturePool>;
@@ -3051,6 +3055,20 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 		config.sourcePath = section.sourcePath;
 		config.sourceDir = section.sourceDir;
 		config.iniNamespace = section.iniNamespace;
+		const IniEntry *matchFormat = nullptr;
+		for (const auto &entry : section.entries) {
+			if (entry.hasEquals && (!pool || !entry.value.empty()) && !_wcsicmp(entry.key.c_str(), L"match_format")) {
+				matchFormat = &entry;
+				break;
+			}
+		}
+		if (!matchFormat)
+			matchFormat = section.FindFirstSetting(L"original_format");
+		if (matchFormat) {
+			config.matchFormat = ParseFormatString(IniDocumentText::Trim(matchFormat->value).c_str(), true);
+			if (config.matchFormat == UINT32_MAX)
+				warnings.push_back(L"Unknown " + matchFormat->key + L"=" + matchFormat->value + L" in [" + config.originalSection + L"]");
+		}
 		config.textureWidth = read(width);
 		config.textureHeight = read(section.FindFirstSetting(L"height"));
 		config.textureMipLevels = read(section.FindFirstSetting(L"mips"));

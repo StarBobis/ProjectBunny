@@ -212,6 +212,10 @@ public:
 			desc.RasterizerState.FrontCounterClockwise = !spec.frontClockwise;
 		if (spec.depthClipEnable.has_value())
 			desc.RasterizerState.DepthClipEnable = *spec.depthClipEnable;
+		if (spec.multisampleEnable.has_value())
+			desc.RasterizerState.MultisampleEnable = *spec.multisampleEnable;
+		if (spec.antialiasedLineEnable.has_value())
+			desc.RasterizerState.AntialiasedLineEnable = *spec.antialiasedLineEnable;
 		if (spec.depthBias)
 			desc.RasterizerState.DepthBias = *spec.depthBias;
 		if (spec.depthBiasClamp)
@@ -271,6 +275,7 @@ public:
 			} else if (key != L"scope" && key != L"fill" && key != L"cull" && key != L"front" &&
 				key != L"blend" && key != L"alpha" && key != L"alpha_to_coverage" && key != L"sample_mask" && key != L"depth_clip_enable" &&
 				key != L"depth_bias" && key != L"depth_bias_clamp" && key != L"slope_scaled_depth_bias" &&
+				key != L"multisample_enable" && key != L"antialiased_line_enable" &&
 				!key.starts_with(L"blend_factor[")) {
 				return false;
 			}
@@ -330,8 +335,8 @@ public:
 		rasterizer->DepthBiasClamp = spec.depthBiasClamp.value_or(0.0f);
 		rasterizer->SlopeScaledDepthBias = spec.slopeScaledDepthBias.value_or(0.0f);
 		rasterizer->DepthClipEnable = spec.depthClipEnable.value_or(true);
-		rasterizer->MultisampleEnable = FALSE;
-		rasterizer->AntialiasedLineEnable = FALSE;
+		rasterizer->MultisampleEnable = spec.multisampleEnable.value_or(false);
+		rasterizer->AntialiasedLineEnable = spec.antialiasedLineEnable.value_or(false);
 		rasterizer->ForcedSampleCount = 0;
 		rasterizer->ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 	}

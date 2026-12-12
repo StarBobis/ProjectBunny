@@ -45,6 +45,7 @@ struct DX12NamedResourcePropertyConfig {
 	uint32_t width, height, arraySize, mipLevels;
 	uint32_t stride;
 	DXGI_FORMAT format;
+	mutable uint32_t matchFormat = UINT32_MAX;
 
 	uint32_t DeclaredProperty(migoto::ResourceProperty property) const
 	{
@@ -74,6 +75,27 @@ public:
 	DX12DrawOverrideGateConfig drawOverrideGate;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 	std::unordered_map<std::wstring, DX12NamedResourcePropertyConfig> resourceProperties;
+	// Resource metadata is copied at assignment. The declarations and their storage live for this reload.
+	bool tracksMatchFormat = false;
+
+	uint32_t MatchFormat(const std::wstring &name) const
+	{
+		if (!tracksMatchFormat)
+			return UINT32_MAX;
+		const auto entry = resourceProperties.find(Bunny::IniDocumentText::ToLower(name));
+		return entry == resourceProperties.end() ? UINT32_MAX :
+			std::atomic_ref(entry->second.matchFormat).load(std::memory_order_relaxed);
+	}
+
+	void SetMatchFormat(const std::wstring &name, uint32_t value) const
+	{
+		if (!tracksMatchFormat)
+			return;
+		const auto entry = resourceProperties.find(Bunny::IniDocumentText::ToLower(name));
+		if (entry != resourceProperties.end())
+			std::atomic_ref(entry->second.matchFormat).store(value, std::memory_order_relaxed);
+	}
+
 	bool anyTextureOverridePreRuntimeEffect = false;
 	bool anyTextureOverridePostRuntimeEffect = false;
 	std::unordered_map<std::wstring, bool> commandListRuntimeEffect;
@@ -161,6 +183,12 @@ CommandExecutionRuntimeSnapshotTlsRef()
 	}
 }
 
+
+inline std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot> DX12MatchFormatSnapshot()
+{
+	const auto &snapshot = CommandExecutionRuntimeSnapshotTlsRef();
+	return snapshot && snapshot->tracksMatchFormat ? snapshot : nullptr;
+}
 
 // Borrowed view of the published snapshot for the calling thread, or nullptr
 // when none is published. Cheap: the TLS reference above already holds one

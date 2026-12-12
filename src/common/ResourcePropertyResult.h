@@ -25,5 +25,5 @@ namespace ResourcePropertyResult {
 }
 
 namespace migoto {
-enum class ResourceProperty { Width, Height, ArraySize, MipLevels, Format, ByteSize, Stride, Offset };
+enum class ResourceProperty { Width, Height, ArraySize, MipLevels, Format, ByteSize, Stride, Offset, MatchFormat };
 }

@@ -31,6 +31,7 @@ struct Plan {
 	std::vector<EagerGroup> eagerGroups;
 	std::vector<std::wstring> variables, namedResources, namedPools;
 	bool hasPoolOperand = false;
+	bool namedPropertiesAreMatchFormats = true;
 	bool valid = false;
 
 	const EagerGroup *FindEager(size_t start) const

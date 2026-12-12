@@ -386,6 +386,10 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 		}
 	}
 	readsGameIa = false;
+	for (auto &[name, list] : lists) {
+		list.vm.resourceDeclared = DX12CpuResourceMatchFormatDeclared;
+		list.vm.resourceProperty = DX12CpuResourceMatchFormat;
+	}
 	program->frameLimits = std::move(frameLimits);
 	program->lists = std::move(lists);
 	return program;

@@ -1254,6 +1254,7 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 {
 	if (!input.resource || !input.byteWidth)
 		return false;
+	const auto properties = DX12MatchFormatSnapshot();
 	const auto sourceDesc = input.resource->GetDesc();
 	if (sourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || inputOffset > sourceDesc.Width ||
 		input.byteWidth > sourceDesc.Width - inputOffset)
@@ -1300,6 +1301,7 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 	copy.stride = layout.stride;
 	copy.format = layout.format;
 	copy.structureStride = structureStride;
+	copy.matchFormat = input.matchFormat.value_or(UINT32_MAX);
 	copy.ownsCopy = true;
 	auto *from = DX12WrapperRuntimeUtils::UnwrapResource(input.resource.Get());
 	auto *to = DX12WrapperRuntimeUtils::UnwrapResource(copy.resource.Get());
@@ -1328,6 +1330,8 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 	if (recording)
 		recording->buffers.insert_or_assign(key, copy);
 	session.snapshots.insert_or_assign(key, std::move(copy));
+	if (properties)
+		properties->SetMatchFormat(destination, input.matchFormat.value_or(UINT32_MAX));
 	gResourceAliases.Remove(destination);
 	return true;
 }
@@ -1785,6 +1789,7 @@ bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 	DX12ComputeBufferSource input;
 	if (!ResolveComputeBufferSource(device, name, RecordingSnapshots(list, false), session, input))
 		return false;
+	input.view.matchFormat = DX12NamedMatchFormat(device, list, &session, source);
 	const auto layout = DeclaredLayout(source, {input.view.format, input.view.stride});
 	if (region)
 		return RecordRegionSnapshot(device, list, destination, input.view, input.state, layout, *region, session, admission, recording);
@@ -2107,6 +2112,7 @@ bool DX12CopyCustomComputeNativePalette(ID3D12Device *device, ID3D12GraphicsComm
 	DX12CustomComputeSession &session, bool recording, bool previousFrame, Bunny::ResourceCopyAdmission *admission, bool peer)
 {
 	auto *list = FindBufferCopyList(commandList);
+	const auto properties = DX12MatchFormatSnapshot();
 	DX12NativeDrawPaletteUpload upload;
 	if (!list || destination.empty() || !DX12AcquireNativeDrawPalette(device, view, &upload, previousFrame, list, peer))
 		return false;
@@ -2134,10 +2140,13 @@ bool DX12CopyCustomComputeNativePalette(ID3D12Device *device, ID3D12GraphicsComm
 	DX12ComputeBufferSnapshot slice{
 		std::move(upload.resource), upload.byteWidth, layout.stride, layout.format, upload.resourceOffset,
 		!upload.gpuRecording, readState, std::move(upload.gpuSlot)};
+	slice.matchFormat = UINT32_MAX;
 	Retain(list, session, slice.resource.Get());
 	if (snapshots)
 		snapshots->buffers.insert_or_assign(key, slice);
 	session.snapshots.insert_or_assign(key, std::move(slice));
+	if (properties)
+		properties->SetMatchFormat(destination, UINT32_MAX);
 	gResourceAliases.Remove(destination);
 	DX12_PROF_COUNT("NativePaletteDirectView");
 	return true;
@@ -2479,10 +2488,46 @@ static auto FindResourceDeclaration(const DX12CommandExecutionRuntimeSnapshot &c
 	return entry;
 }
 
-bool DX12NamedResourceDeclared(const std::wstring &name, std::wstring_view iniNamespace)
+bool DX12NamedResourceDeclared(const void *, const std::wstring &name, std::wstring_view iniNamespace, bool)
 {
 	const auto *config = LoadCommandExecutionRuntimeSnapshot();
 	return config && FindResourceDeclaration(*config, name, iniNamespace) != config->resourceProperties.end();
+}
+
+bool DX12CpuResourceMatchFormatDeclared(const void *context, const std::wstring &name, std::wstring_view ns, bool matchFormatOnly)
+{
+	return matchFormatOnly && DX12NamedResourceDeclared(context, name, ns, true);
+}
+
+static float MatchFormatResult(uint32_t value)
+{
+	return value == UINT32_MAX ? ResourcePropertyResult::UNKNOWN : static_cast<float>(value);
+}
+
+std::optional<float> DX12CpuResourceMatchFormat(const void *, const std::wstring &name,
+	std::wstring_view iniNamespace, migoto::ResourceProperty property)
+{
+	const auto *config = LoadCommandExecutionRuntimeSnapshot();
+	if (property != migoto::ResourceProperty::MatchFormat || !config)
+		return {};
+	const auto entry = FindResourceDeclaration(*config, name, iniNamespace);
+	if (entry == config->resourceProperties.end())
+		return {};
+	return MatchFormatResult(std::atomic_ref(entry->second.matchFormat).load(std::memory_order_relaxed));
+}
+
+uint32_t DX12NamedMatchFormat(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const std::wstring &name)
+{
+	const auto config = DX12MatchFormatSnapshot();
+	if (!config)
+		return UINT32_MAX;
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+	DX12ComputeBufferSnapshot frame;
+	if (const auto *copy = FindInputBufferSnapshot(device, RecordingSnapshots(native, false), SnapshotKey(name), session, frame);
+		copy && copy->resource && copy->matchFormat)
+		return *copy->matchFormat;
+	return config->MatchFormat(name);
 }
 
 static float ResourceFormatResult(DXGI_FORMAT format)
@@ -2719,6 +2764,8 @@ std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12G
 	const auto entry = FindResourceDeclaration(*config, name, iniNamespace);
 	if (entry == config->resourceProperties.end())
 		return {}; // DX11 rejects a resource section that was never declared.
+	if (property == migoto::ResourceProperty::MatchFormat)
+		return MatchFormatResult(DX12NamedMatchFormat(device, list, session, entry->second.name));
 	const uint32_t declared = entry->second.DeclaredProperty(property);
 	if (declared != UINT32_MAX)
 		return property == migoto::ResourceProperty::Format ? static_cast<float>(declared) : static_cast<float>(static_cast<int32_t>(declared));

@@ -60,6 +60,7 @@ struct DX12ComputeBufferSnapshot
 	Microsoft::WRL::ComPtr<IUnknown> gpuSlot;
 	UINT structureStride = 0;
 	bool ownsCopy = false;
+	std::optional<uint32_t> matchFormat;
 };
 
 // An empty snapshot represents a null source. nullopt marks a non-usable binding.
@@ -161,7 +162,11 @@ float DX12BoundSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListSh
 float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, migoto::ResourceProperty property, UINT callerSlot = UINT_MAX);
 
-bool DX12NamedResourceDeclared(const std::wstring &name, std::wstring_view iniNamespace);
+bool DX12NamedResourceDeclared(const void *, const std::wstring &name, std::wstring_view iniNamespace, bool matchFormatOnly);
+bool DX12CpuResourceMatchFormatDeclared(const void *, const std::wstring &name, std::wstring_view iniNamespace, bool matchFormatOnly);
+std::optional<float> DX12CpuResourceMatchFormat(const void *, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceProperty property);
+uint32_t DX12NamedMatchFormat(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const std::wstring &name);
 std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const std::wstring &name, std::wstring_view iniNamespace, migoto::ResourceProperty property);
 DX12RecordingComputeBuffer *DX12FindWrittenComputeBuffer(

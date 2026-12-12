@@ -39,6 +39,25 @@ inline constexpr Field<D3D12_DEPTH_STENCIL_DESC2> Depth2{D3D12_PIPELINE_STATE_SU
 inline constexpr Field<D3D12_RASTERIZER_DESC1> Raster1{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1};
 inline constexpr Field<D3D12_RASTERIZER_DESC2> Raster2{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2};
 
+inline void ReadLegacyLineSettings(D3D12_LINE_RASTERIZATION_MODE mode, D3D12_RASTERIZER_DESC &desc)
+{
+	desc.MultisampleEnable = mode == D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_WIDE ||
+		mode == D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW;
+	desc.AntialiasedLineEnable = mode == D3D12_LINE_RASTERIZATION_MODE_ALPHA_ANTIALIASED;
+}
+
+inline D3D12_LINE_RASTERIZATION_MODE MergeLineMode(D3D12_LINE_RASTERIZATION_MODE source,
+	const D3D12_RASTERIZER_DESC &desc, bool overrideMultisample)
+{
+	// NARROW has no D3D11 equivalent. AA alone cannot change a quadrilateral
+	// line. Explicit multisample=true requests the legacy wide mode.
+	if (source == D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW && !overrideMultisample)
+		return source;
+	if (desc.MultisampleEnable)
+		return D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_WIDE;
+	return desc.AntialiasedLineEnable ? D3D12_LINE_RASTERIZATION_MODE_ALPHA_ANTIALIASED : D3D12_LINE_RASTERIZATION_MODE_ALIASED;
+}
+
 void RecordModPipeline(ID3D12PipelineState *pipeline, const D3D12_PIPELINE_STATE_STREAM_DESC &desc);
 
 struct Subobject {

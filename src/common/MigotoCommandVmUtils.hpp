@@ -135,7 +135,7 @@ public:
 		BoundPropertyReader boundProperty = nullptr;
 		IaPropertyReader iaProperty = nullptr;
 		ScissorReader scissor = nullptr;
-		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
+		bool (*resourceDeclared)(const void *, const std::wstring &, std::wstring_view, bool matchFormatOnly) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		bool (*drawHasOverride)(void *) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;
@@ -326,7 +326,7 @@ public:
 				}
 				for (const auto &name : plan->namedResources) {
 					if (context.iniEvaluation != IniEvaluation::Runtime || !context.resourceDeclared ||
-						!context.resourceDeclared(name, context.iniNamespace)) {
+						!context.resourceDeclared(context.resourceContext, name, context.iniNamespace, plan->namedPropertiesAreMatchFormats)) {
 						ok = false;
 						return 0;
 					}
@@ -571,6 +571,7 @@ public:
 			if (member == L"array") return Property::ArraySize;
 			if (member == L"mips") return Property::MipLevels;
 			if (member == L"format") return Property::Format;
+			if (member == L"getmatchformat" || member == L"originalformat") return Property::MatchFormat;
 			if (member == L"size") return Property::ByteSize;
 			if (member == L"stride") return Property::Stride;
 			return {};
@@ -659,6 +660,15 @@ public:
 							++pos;
 						const auto member = MigotoIniCommandListUtils::ToLower(text->substr(memberStart, pos - memberStart));
 						const auto property = ParseResourceProperty(member);
+						if (property == migoto::ResourceProperty::MatchFormat) {
+							const auto key = MigotoIniCommandListUtils::ToLower(name);
+							uint32_t slot = 0;
+							if (key == L"od" || key == L"bb" || key == L"r_bb" || key == L"f_bb" || key == L"iniparams" ||
+								key == L"cursor_mask" || key == L"cursor_color" ||
+								(key.front() == L'o' && MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 1, &slot) && slot < 8) ||
+								(key.compare(0, 2, L"so") == 0 && MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) && slot < 4))
+								return ResourcePropertyResult::UNKNOWN;
+						}
 						const bool index = !_wcsicmp(name.c_str(), L"ib");
 						if (index || !_wcsnicmp(name.c_str(), L"vb", 2)) {
 							uint32_t slot = 0;
@@ -667,6 +677,8 @@ public:
 								ok = false;
 								return 0;
 							}
+							if (*iaMember == migoto::ResourceProperty::MatchFormat)
+								return ResourcePropertyResult::UNKNOWN;
 							if (mode == Mode::Validate) {
 								bindingProperties |= IaProperties;
 								iaSlots |= std::uint64_t{1} << (index ? 32u : slot);
@@ -678,13 +690,18 @@ public:
 						}
 						if (name.size() > 4 && name[2] == L'-') {
 							const bool cbv = !_wcsnicmp(name.c_str() + 3, L"cb", 2);
+							const bool uav = towlower(name[3]) == L'u';
 							const auto slotProperty = cbv && member == L"offset" ? migoto::ResourceProperty::Offset : property;
 							uint32_t slot;
 							if (!slotProperty || !MigotoIniCommandListUtils::ParseUnsignedSuffix(name, cbv ? 5 : 4, &slot) ||
-								slot >= (cbv ? 14u : 128u)) {
+								slot >= (cbv ? 14u : uav ? 64u : 128u) ||
+								(uav && (*slotProperty != migoto::ResourceProperty::MatchFormat ||
+									(towlower(name[0]) != L'c' && towlower(name[0]) != L'p')))) {
 								ok = false;
 								return 0;
 							}
+							if (*slotProperty == migoto::ResourceProperty::MatchFormat)
+								return ResourcePropertyResult::UNKNOWN;
 							if (cbv) {
 								if (*slotProperty == migoto::ResourceProperty::Stride)
 									return ResourcePropertyResult::ConstantBufferStride;
@@ -708,6 +725,7 @@ public:
 						}
 						if (mode == Mode::Validate) {
 							if (analysis && _wcsicmp(name.c_str(), L"null")) {
+								analysis->plan.namedPropertiesAreMatchFormats &= *property == migoto::ResourceProperty::MatchFormat;
 								auto &names = analysis->plan.namedResources;
 								const auto key = MigotoIniCommandListUtils::ToLower(name);
 								if (std::find(names.begin(), names.end(), key) == names.end())
@@ -716,7 +734,7 @@ public:
 							return 0.f;
 						}
 						if (!_wcsicmp(name.c_str(), L"null"))
-							return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+							return *property == migoto::ResourceProperty::MatchFormat ? ResourcePropertyResult::UNKNOWN : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 						if (ok && context.resourceProperty) {
 							const auto value = context.resourceProperty(context.resourceContext, name, context.iniNamespace, *property);
 							if (value)
@@ -885,7 +903,7 @@ public:
 			if (pos == start + 2 && pos + 2 < text->size() && (*text)[pos] == L'-' &&
 				towlower((*text)[start + 1]) == L's' && Bunny::ShaderStageFromInitial(towlower((*text)[start])) != SrvStage::Unknown) {
 				size_t digits = pos + 1;
-				if (towlower((*text)[digits]) == L't')
+				if (towlower((*text)[digits]) == L't' || towlower((*text)[digits]) == L'u')
 					++digits;
 				else if (!_wcsnicmp(text->c_str() + digits, L"cb", 2))
 					digits += 2;
@@ -1082,7 +1100,7 @@ public:
 		BoundPropertyReader boundProperty = nullptr;
 		IaPropertyReader iaProperty = nullptr;
 		ScissorReader scissor = nullptr;
-		bool (*resourceDeclared)(const std::wstring &, std::wstring_view) = nullptr;
+		bool (*resourceDeclared)(const void *, const std::wstring &, std::wstring_view, bool matchFormatOnly) = nullptr;
 		float (*shaderFilter)(const void *, size_t stage) = nullptr;
 		bool (*drawHasOverride)(void *) = nullptr;
 		std::uint64_t (*pixelSrvProperty)(void *, unsigned, PixelSrvProperty) = nullptr;

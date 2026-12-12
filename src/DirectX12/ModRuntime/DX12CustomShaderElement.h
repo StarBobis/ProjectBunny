@@ -135,6 +135,8 @@ public:
 	bool hasFrontDirection = false;
 	bool frontClockwise = false; // DX11 "front = Clockwise" default
 	std::optional<bool> depthClipEnable;
+	std::optional<bool> multisampleEnable;
+	std::optional<bool> antialiasedLineEnable;
 	std::optional<int> depthBias;
 	std::optional<float> depthBiasClamp;
 	std::optional<float> slopeScaledDepthBias;
@@ -277,10 +279,16 @@ public:
 		};
 		out->depthBiasClamp = readFloat(L"depth_bias_clamp");
 		out->slopeScaledDepthBias = readFloat(L"slope_scaled_depth_bias");
-		const auto clip = firstSetting(L"depth_clip_enable");
-		if (clip != out->stateLines.end())
-			out->depthClipEnable = MigotoCommandVmUtils::ReadStaticIniBoolean(
-				MigotoIniCommandListUtils::ToLower(clip->second), out->iniNamespace);
+		const auto readBool = [&](std::wstring_view key) -> std::optional<bool> {
+			const auto line = firstSetting(key);
+			if (line == out->stateLines.end())
+				return std::nullopt;
+			return MigotoCommandVmUtils::ReadStaticIniBoolean(
+				MigotoIniCommandListUtils::ToLower(line->second), out->iniNamespace);
+		};
+		out->depthClipEnable = readBool(L"depth_clip_enable");
+		out->multisampleEnable = readBool(L"multisample_enable");
+		out->antialiasedLineEnable = readBool(L"antialiased_line_enable");
 		return anyState || out->hasFill || out->hasCull || out->hasFrontDirection;
 	}
 
