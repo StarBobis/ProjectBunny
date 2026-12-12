@@ -3,6 +3,7 @@
 #include "DX12Hooks.h"
 #include "DX12Tracking.h"
 #include "ShaderTools/DX12ShaderModelParse.h"
+#include "ShaderTools/DX12ShaderReflection.h"
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
@@ -13,6 +14,7 @@
 #include "ModRuntime/DX12DirectDrawSrv.h"
 #include "Presentation/DX12SwapChainQueues.h"
 #include "Runtime/DX12GpuTimeline.h"
+#include "Runtime/DX12SkinProbe.h"
 #include "Runtime/DX12Mcp.h"
 #include "tests/IniUnaryMathCases.h"
 #include "tests/IniArithmeticCases.h"
@@ -7342,6 +7344,491 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 		TestDrawOverrideGate(wrappedDevice.Get(), pipeline.Get(), root.Get(), visible.Get(), shaderInfo.ps);
 }
 
+void TestSkinProbeAndReflection(ID3D12Device *device)
+{
+	// Part A: Static DXIL (PSV0 v1) + DXBC (RDEF) shader resource reflection.
+	{
+		// Build a synthetic DXBC container carrying PSV0 v1 (esize=24, matching SM6 DXIL).
+		std::vector<uint8_t> psvChunk;
+		auto appendU32 = [&](std::vector<uint8_t> &buf, uint32_t v) {
+			const uint8_t *p = reinterpret_cast<const uint8_t *>(&v);
+			buf.insert(buf.end(), p, p + 4);
+		};
+		appendU32(psvChunk, 48u); // sizeof(PSVRuntimeInfo3)
+		psvChunk.resize(psvChunk.size() + 48u, 0);
+		appendU32(psvChunk, 5u);  // resourceCount
+		appendU32(psvChunk, 24u); // sizeof(PSVResourceBindInfo1)
+		auto appendRes = [&](uint32_t resType, uint32_t space, uint32_t lo, uint32_t hi, uint32_t kind) {
+			appendU32(psvChunk, resType);
+			appendU32(psvChunk, space);
+			appendU32(psvChunk, lo);
+			appendU32(psvChunk, hi);
+			appendU32(psvChunk, kind);
+			appendU32(psvChunk, 0u);
+		};
+		appendRes(2, 0, 0, 0, 13); // b0 CBuffer
+		appendRes(3, 0, 0, 0, 7);  // t0 Texture2DArray
+		appendRes(5, 0, 1, 1, 12); // t1 StructuredBuffer
+		appendRes(3, 0, 2, 2, 2);  // t2 Texture2D
+		appendRes(3, 0, 3, 3, 2);  // t3 Texture2D
+
+		std::vector<uint8_t> dxbc(36, 0);
+		memcpy(dxbc.data(), "DXBC", 4);
+		const uint32_t oneChunk = 1u;
+		const uint32_t chunkOff = 36u;
+		memcpy(dxbc.data() + 28, &oneChunk, 4);
+		memcpy(dxbc.data() + 32, &chunkOff, 4);
+		const uint32_t psvFourCC = dx12_shader_parse::MakeFourCC('P', 'S', 'V', '0');
+		appendU32(dxbc, psvFourCC);
+		appendU32(dxbc, static_cast<uint32_t>(psvChunk.size()));
+		dxbc.insert(dxbc.end(), psvChunk.begin(), psvChunk.end());
+
+		dx12_shader_reflection::ShaderResourceLayout psvLayout{};
+		Require(dx12_shader_reflection::ParseShaderResourceLayout(dxbc.data(), dxbc.size(), &psvLayout),
+			"PSV0 v1 container reflection parses cleanly");
+		Require(psvLayout.source == "psv0", "PSV0 v1 reports psv0 source");
+		Require(psvLayout.HasSrvTexture2d(2) && psvLayout.HasSrvTexture2d(3) &&
+			!psvLayout.HasSrvTexture2d(0) && !psvLayout.HasSrvTexture2d(1),
+			"PSV0 v1 distinguishes Texture2D slots t2/t3 from Texture2DArray t0 and StructuredBuffer t1");
+		Require(psvLayout.HasSrvTexture(0) && psvLayout.HasSrvBuffer(1) && psvLayout.cbvMask == 1ull,
+			"PSV0 v1 populates texture, buffer and CBV bitmasks");
+
+		// Bounds safety against malformed blobs (overflowing chunk offset and resource count).
+		std::vector<uint8_t> malformed(40, 0);
+		memcpy(malformed.data(), "DXBC", 4);
+		const uint32_t badCount = 0xFFFFFFFFu;
+		memcpy(malformed.data() + 28, &badCount, 4);
+		dx12_shader_reflection::ShaderResourceLayout emptyLayout{};
+		Require(!dx12_shader_reflection::ParseShaderResourceLayout(malformed.data(), malformed.size(), &emptyLayout),
+			"malformed DXBC container is rejected without OOB access");
+	}
+
+	// Part B: End-to-end DX12SkinProbe lineage + reflection under descriptor_native_palette_views=1.
+	using namespace DX12StageGates;
+	Bunny::IniDocument ordinary, sparse;
+	Require(ordinary.Parse(L"") && sparse.Parse(L"[DX12Gates]\ndescriptor_native_palette_views=1\n"),
+		"parse stage gate configs for skin probe audit");
+	Configure(sparse, false);
+
+	ComPtr<ID3D12Device> wrapped = device;
+	void *raw = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &raw), "wrap device for skin probe audit");
+	wrapped.Attach(static_cast<ID3D12Device *>(raw));
+
+	const char csSrc[] =
+		"cbuffer SkinParams : register(b0) { uint vertexCount; };\n"
+		"StructuredBuffer<uint> PosIn : register(t0);\n"
+		"StructuredBuffer<uint> BlendIn : register(t1);\n"
+		"StructuredBuffer<float4> PaletteIn : register(t2);\n"
+		"RWStructuredBuffer<uint> SkinnedOut : register(u0);\n"
+		"[numthreads(64,1,1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+		"  if (id.x < vertexCount) SkinnedOut[id.x] = PosIn[id.x] ^ BlendIn[id.x] ^ asuint(PaletteIn[0].x);\n"
+		"}\n";
+	const char vsSrc[] =
+		"float4 main(float3 pos : POSITION) : SV_Position { return float4(pos, 1.0); }\n";
+	const char psMainSrc[] =
+		"cbuffer PsParams : register(b0) { float4 tint; };\n"
+		"StructuredBuffer<float4> LightBuf : register(t1);\n"
+		"Texture2D OutlineTex : register(t2);\n"
+		"Texture2D DiffuseTex : register(t3);\n"
+		"SamplerState Samp : register(s0);\n"
+		"float4 main(float4 p : SV_Position) : SV_Target {\n"
+		"  return DiffuseTex.Sample(Samp, p.xy) * OutlineTex.Sample(Samp, p.xy) * LightBuf[0] * tint;\n"
+		"}\n";
+	const char psOutlineSrc[] =
+		"Texture2D OutlineTex : register(t2);\n"
+		"SamplerState Samp : register(s0);\n"
+		"float4 main(float4 p : SV_Position) : SV_Target { return OutlineTex.Sample(Samp, p.xy); }\n";
+
+	ComPtr<ID3DBlob> csBlob, vsBlob, psMainBlob, psOutlineBlob, errBlob;
+	Check(D3DCompile(csSrc, sizeof(csSrc) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &csBlob, &errBlob));
+	Check(D3DCompile(vsSrc, sizeof(vsSrc) - 1, nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, &errBlob));
+	Check(D3DCompile(psMainSrc, sizeof(psMainSrc) - 1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psMainBlob, &errBlob));
+	Check(D3DCompile(psOutlineSrc, sizeof(psOutlineSrc) - 1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psOutlineBlob, &errBlob));
+
+	// Compute root signature: param 0 = root CBV b0, param 1 = descriptor table (t0..t2 SRV, u0 UAV).
+	const D3D12_DESCRIPTOR_RANGE csRanges[]{
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3}
+	};
+	D3D12_ROOT_PARAMETER csParams[2]{};
+	csParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	csParams[0].Descriptor = {0, 0};
+	csParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	csParams[1].DescriptorTable = {2, csRanges};
+	const D3D12_ROOT_SIGNATURE_DESC csRsDesc{2, csParams};
+	ComPtr<ID3DBlob> csRsBlob;
+	Check(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, &errBlob));
+	ComPtr<ID3D12RootSignature> csRootSig;
+	Check(wrapped->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(), IID_PPV_ARGS(&csRootSig)));
+
+	D3D12_COMPUTE_PIPELINE_STATE_DESC csPsoDesc{};
+	csPsoDesc.pRootSignature = csRootSig.Get();
+	csPsoDesc.CS = {csBlob->GetBufferPointer(), csBlob->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> csPso;
+	Check(wrapped->CreateComputePipelineState(&csPsoDesc, IID_PPV_ARGS(&csPso)));
+
+	// Graphics root signature matching psMain & psOutline.
+	const D3D12_DESCRIPTOR_RANGE gfxRanges[]{
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0}
+	};
+	D3D12_ROOT_PARAMETER gfxParams[2]{};
+	gfxParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	gfxParams[0].Descriptor = {0, 0};
+	gfxParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParams[1].DescriptorTable = {1, gfxRanges};
+	D3D12_STATIC_SAMPLER_DESC staticSamp{};
+	staticSamp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+	staticSamp.AddressU = staticSamp.AddressV = staticSamp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	staticSamp.ShaderRegister = 0;
+	staticSamp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	const D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{
+		2, gfxParams, 1, &staticSamp, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+	ComPtr<ID3DBlob> gfxRsBlob;
+	Check(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &gfxRsBlob, &errBlob));
+	ComPtr<ID3D12RootSignature> gfxRootSig;
+	Check(wrapped->CreateRootSignature(0, gfxRsBlob->GetBufferPointer(), gfxRsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRootSig)));
+
+	const D3D12_INPUT_ELEMENT_DESC inputElems[]{
+		{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}
+	};
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gfxPsoDesc{};
+	gfxPsoDesc.pRootSignature = gfxRootSig.Get();
+	gfxPsoDesc.VS = {vsBlob->GetBufferPointer(), vsBlob->GetBufferSize()};
+	gfxPsoDesc.PS = {psMainBlob->GetBufferPointer(), psMainBlob->GetBufferSize()};
+	gfxPsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gfxPsoDesc.SampleMask = UINT_MAX;
+	gfxPsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gfxPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gfxPsoDesc.InputLayout = {inputElems, 1};
+	gfxPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gfxPsoDesc.NumRenderTargets = 1;
+	gfxPsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gfxPsoDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> psMainPso, psOutlinePso;
+	Check(wrapped->CreateGraphicsPipelineState(&gfxPsoDesc, IID_PPV_ARGS(&psMainPso)));
+	gfxPsoDesc.PS = {psOutlineBlob->GetBufferPointer(), psOutlineBlob->GetBufferSize()};
+	Check(wrapped->CreateGraphicsPipelineState(&gfxPsoDesc, IID_PPV_ARGS(&psOutlinePso)));
+
+	// Confirm PSO registration cached static reflection for CS and both PS shaders.
+	const uint64_t psMainHash = DX12ModHashShaderBytecode(psMainBlob->GetBufferPointer(), psMainBlob->GetBufferSize());
+	const uint64_t psOutlineHash = DX12ModHashShaderBytecode(psOutlineBlob->GetBufferPointer(), psOutlineBlob->GetBufferSize());
+	const uint64_t csHash = DX12ModHashShaderBytecode(csBlob->GetBufferPointer(), csBlob->GetBufferSize());
+	const auto psMainLayout = DX12GetShaderResourceLayout(psMainHash);
+	const auto psOutlineLayout = DX12GetShaderResourceLayout(psOutlineHash);
+	const auto csLayout = DX12GetShaderResourceLayout(csHash);
+	Require(psMainLayout && psMainLayout->HasSrvTexture2d(2) && psMainLayout->HasSrvTexture2d(3) &&
+		psMainLayout->HasSrvBuffer(1) && !psMainLayout->HasSrvTexture2d(0),
+		"PSO creation caches main PS static SRV layout");
+	Require(psOutlineLayout && psOutlineLayout->HasSrvTexture2d(2) && !psOutlineLayout->HasSrvTexture2d(3),
+		"PSO creation caches outline PS static SRV layout (distinguishing t2-only outline from t2+t3 main)");
+	Require(csLayout && csLayout->srvBufferMask == 0x7ull && csLayout->uavBufferMask == 0x1ull &&
+		csLayout->cbvMask == 0x1ull, "PSO creation caches CS static buffer layout");
+
+	// Create test buffers (64 vertices: pos=40B, blend=32B 4-bone, paletteA/B=32*64B, skinnedOut=40B UAV).
+	auto makeBuf = [&](UINT64 bytes, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_FLAGS flags,
+		D3D12_RESOURCE_STATES initial) -> ComPtr<ID3D12Resource> {
+		D3D12_HEAP_PROPERTIES hp{};
+		hp.Type = heapType;
+		D3D12_RESOURCE_DESC rd{};
+		rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		rd.Width = bytes;
+		rd.Height = 1;
+		rd.DepthOrArraySize = 1;
+		rd.MipLevels = 1;
+		rd.SampleDesc.Count = 1;
+		rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		rd.Flags = flags;
+		ComPtr<ID3D12Resource> res;
+		Check(wrapped->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initial, nullptr, IID_PPV_ARGS(&res)));
+		return res;
+	};
+
+	const auto posBuf = makeBuf(64 * 40, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+	const auto blendBuf = makeBuf(64 * 32, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+	const auto palBufA = makeBuf(32 * 64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+	const auto palBufB = makeBuf(32 * 64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+	const auto skinnedOutBuf = makeBuf(64 * 40, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	const auto staticVbBuf = makeBuf(64 * 40, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+	const auto texcoordBuf = makeBuf(64 * 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+	const auto cbvBuf = makeBuf(256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+	const auto ibBuf = makeBuf(24, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+
+	// Populate upload IB, Blend, and Texcoord bytes so both IA view hashes and the DX11 hash bridge
+	// produce deterministic bit-for-bit 3DMigoto CRC32C hashes.
+	const uint16_t indices[12]{0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4};
+	std::vector<uint8_t> blendBytes(64 * 32);
+	std::vector<uint8_t> texcoordBytes(64 * 16);
+	for (size_t i = 0; i < blendBytes.size(); ++i)
+		blendBytes[i] = static_cast<uint8_t>((i * 13 + 7) & 0xFF);
+	for (size_t i = 0; i < texcoordBytes.size(); ++i)
+		texcoordBytes[i] = static_cast<uint8_t>((i * 29 + 3) & 0xFF);
+	{
+		void *mapped = nullptr;
+		Check(ibBuf->Map(0, nullptr, &mapped));
+		memcpy(mapped, indices, sizeof(indices));
+		ibBuf->Unmap(0, nullptr);
+
+		Check(blendBuf->Map(0, nullptr, &mapped));
+		memcpy(mapped, blendBytes.data(), blendBytes.size());
+		blendBuf->Unmap(0, nullptr);
+
+		Check(texcoordBuf->Map(0, nullptr, &mapped));
+		memcpy(mapped, texcoordBytes.data(), texcoordBytes.size());
+		texcoordBuf->Unmap(0, nullptr);
+	}
+
+	// Create a wrapped Direct queue and a DEFAULT-heap 4x4 RGBA8 texture uploaded + transitioned to
+	// PIXEL_SHADER_RESOURCE, staged in a CPU descriptor heap and copied into the shader-visible heap
+	// (testing NativePaletteViews provenance + Subresource-0 barrier tracking + one-shot readback).
+	D3D12_COMMAND_QUEUE_DESC qDesc{};
+	qDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+	ComPtr<ID3D12CommandQueue> queue;
+	Check(wrapped->CreateCommandQueue(&qDesc, IID_PPV_ARGS(&queue)));
+
+	D3D12_HEAP_PROPERTIES defaultHp{};
+	defaultHp.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC texDesc{};
+	texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	texDesc.Width = 4;
+	texDesc.Height = 4;
+	texDesc.DepthOrArraySize = 1;
+	texDesc.MipLevels = 1;
+	texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	texDesc.SampleDesc.Count = 1;
+	texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+	ComPtr<ID3D12Resource> diffuseTex;
+	Check(wrapped->CreateCommittedResource(
+		&defaultHp, D3D12_HEAP_FLAG_NONE, &texDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&diffuseTex)));
+
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT texUploadFp{};
+	UINT texUploadRows = 0;
+	UINT64 texUploadRowBytes = 0, texUploadTotal = 0;
+	wrapped->GetCopyableFootprints(&texDesc, 0, 1, 0, &texUploadFp, &texUploadRows, &texUploadRowBytes, &texUploadTotal);
+	const auto texUploadBuf = makeBuf(texUploadTotal, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+	uint8_t texPixels[4 * 16]{};
+	for (size_t i = 0; i < sizeof(texPixels); ++i)
+		texPixels[i] = static_cast<uint8_t>((i * 17 + 0x5A) & 0xFF);
+	{
+		void *mapped = nullptr;
+		Check(texUploadBuf->Map(0, nullptr, &mapped));
+		auto *dst = static_cast<uint8_t *>(mapped) + texUploadFp.Offset;
+		for (UINT r = 0; r < 4; ++r)
+			memcpy(dst + r * texUploadFp.Footprint.RowPitch, texPixels + r * 16, 16);
+		texUploadBuf->Unmap(0, nullptr);
+
+		List uploadList(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		D3D12_TEXTURE_COPY_LOCATION srcLoc{}, dstLoc{};
+		srcLoc.pResource = texUploadBuf.Get();
+		srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		srcLoc.PlacedFootprint = texUploadFp;
+		dstLoc.pResource = diffuseTex.Get();
+		dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		dstLoc.SubresourceIndex = 0;
+		uploadList.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+		D3D12_RESOURCE_BARRIER texBarrier{};
+		texBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		texBarrier.Transition.pResource = diffuseTex.Get();
+		texBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		texBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+		texBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+		uploadList.list->ResourceBarrier(1, &texBarrier);
+		Check(uploadList.list->Close());
+		ID3D12CommandList *uploadBatch[]{uploadList.list.Get()};
+		queue->ExecuteCommandLists(1, uploadBatch);
+		ComPtr<ID3D12Fence> uploadFence;
+		Check(wrapped->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&uploadFence)));
+		Check(queue->Signal(uploadFence.Get(), 1));
+		HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		Require(ev != nullptr, "create upload fence event");
+		if (uploadFence->GetCompletedValue() < 1) {
+			Check(uploadFence->SetEventOnCompletion(1, ev));
+			WaitForSingleObject(ev, 2000);
+		}
+		CloseHandle(ev);
+	}
+
+	constexpr auto heapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	const D3D12_DESCRIPTOR_HEAP_DESC stagingHeapDesc{heapType, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+	ComPtr<ID3D12DescriptorHeap> stagingHeap;
+	Check(wrapped->CreateDescriptorHeap(&stagingHeapDesc, IID_PPV_ARGS(&stagingHeap)));
+	const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{heapType, 16, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	ComPtr<ID3D12DescriptorHeap> descHeap;
+	Check(wrapped->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&descHeap)));
+	const UINT inc = wrapped->GetDescriptorHandleIncrementSize(heapType);
+	auto stagingSlot = [&](UINT i) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+		return {stagingHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(i) * inc};
+	};
+	auto cpuSlot = [&](UINT i) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+		return {descHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(i) * inc};
+	};
+	auto gpuSlot = [&](UINT i) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+		return {descHeap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(i) * inc};
+	};
+
+	// Stage ps-t2 and ps-t3 Texture2D SRVs in the CPU staging heap and copy to shader-visible slots 8..11.
+	{
+		D3D12_SHADER_RESOURCE_VIEW_DESC bufSrv1{};
+		bufSrv1.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+		bufSrv1.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		bufSrv1.Buffer = {0, 16, 16};
+		wrapped->CreateShaderResourceView(texcoordBuf.Get(), &bufSrv1, stagingSlot(1));
+
+		D3D12_SHADER_RESOURCE_VIEW_DESC texSrv{};
+		texSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		texSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		texSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		texSrv.Texture2D.MipLevels = 1;
+		wrapped->CreateShaderResourceView(diffuseTex.Get(), &texSrv, stagingSlot(2));
+		wrapped->CreateShaderResourceView(diffuseTex.Get(), &texSrv, stagingSlot(3));
+		wrapped->CopyDescriptorsSimple(3, cpuSlot(9), stagingSlot(1), heapType);
+	}
+
+	auto writeTable = [&](UINT base, ID3D12Resource *palRes) {
+		D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+		srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+		srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		srv.Buffer = {0, 64, 40};
+		wrapped->CreateShaderResourceView(posBuf.Get(), &srv, cpuSlot(base + 0));
+		srv.Buffer = {0, 64, 32};
+		wrapped->CreateShaderResourceView(blendBuf.Get(), &srv, cpuSlot(base + 1));
+		srv.Buffer = {0, 32, 64};
+		wrapped->CreateShaderResourceView(palRes, &srv, cpuSlot(base + 2));
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+		uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+		uav.Buffer = {0, 64, 40};
+		wrapped->CreateUnorderedAccessView(skinnedOutBuf.Get(), nullptr, &uav, cpuSlot(base + 3));
+	};
+	writeTable(0, palBufA.Get()); // Frame 0 table
+	writeTable(4, palBufB.Get()); // Frame 1 table (rotating palette)
+
+	// Arm 2-frame skin probe.
+	const std::string armResp = DX12SkinProbe::Arm(2);
+	Require(DX12Mcp::SkinProbeActive.load(std::memory_order_acquire) &&
+		armResp.find("\"state\":\"armed\"") != std::string::npos,
+		"SKIN_PROBE_ARM activates probe");
+
+	for (unsigned frame = 0; frame < 2; ++frame) {
+		List rec(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		ID3D12DescriptorHeap *heaps[]{descHeap.Get()};
+		rec.list->SetDescriptorHeaps(1, heaps);
+		rec.list->SetComputeRootSignature(csRootSig.Get());
+		rec.list->SetPipelineState(csPso.Get());
+		rec.list->SetComputeRootConstantBufferView(0, cbvBuf->GetGPUVirtualAddress());
+		rec.list->SetComputeRootDescriptorTable(1, gpuSlot(frame * 4));
+		rec.list->Dispatch(1, 1, 1);
+
+		rec.list->SetGraphicsRootSignature(gfxRootSig.Get());
+		rec.list->SetGraphicsRootConstantBufferView(0, cbvBuf->GetGPUVirtualAddress());
+		rec.list->SetGraphicsRootDescriptorTable(1, gpuSlot(8));
+		D3D12_INDEX_BUFFER_VIEW ibv{ibBuf->GetGPUVirtualAddress(), 24, DXGI_FORMAT_R16_UINT};
+		D3D12_VERTEX_BUFFER_VIEW vbsSkinned[2]{
+			{skinnedOutBuf->GetGPUVirtualAddress(), 64 * 40, 40},
+			{texcoordBuf->GetGPUVirtualAddress(), 64 * 16, 16}
+		};
+		rec.list->IASetIndexBuffer(&ibv);
+		rec.list->IASetVertexBuffers(0, 2, vbsSkinned);
+		rec.list->SetPipelineState(psMainPso.Get());
+		rec.list->DrawIndexedInstanced(6, 1, 0, 0, 0);
+		rec.list->SetPipelineState(psOutlinePso.Get());
+		rec.list->DrawIndexedInstanced(6, 1, 6, 0, 0);
+
+		// Unrelated static draw using non-skinned VB0.
+		D3D12_VERTEX_BUFFER_VIEW vbStatic{staticVbBuf->GetGPUVirtualAddress(), 64 * 40, 40};
+		rec.list->IASetVertexBuffers(0, 1, &vbStatic);
+		rec.list->SetPipelineState(psMainPso.Get());
+		rec.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		Check(rec.list->Close());
+
+		DX12SkinProbe::TickPresent();
+	}
+
+	Require(!DX12Mcp::SkinProbeActive.load(std::memory_order_acquire),
+		"skin probe automatically disarms after requested frames");
+	const std::string statusJson = DX12SkinProbe::Status();
+	Require(statusJson.find("\"state\":\"ready\"") != std::string::npos &&
+		statusJson.find("\"preskin_count\":1") != std::string::npos &&
+		statusJson.find("\"draw_count\":3") != std::string::npos &&
+		statusJson.find("\"linked_draw_count\":2") != std::string::npos &&
+		statusJson.find("\"native_palette_views\":true") != std::string::npos,
+		"skin probe status reports 1 merged preskin, 3 deduplicated draws, 2 linked draws");
+
+	const std::string preskinsJson = DX12SkinProbe::Results(0, "preskins", 0);
+	DX12DescriptorSummary posSummary{}, blendSummary{};
+	Require(DX12FindNativePaletteView(cpuSlot(0).ptr, &posSummary) &&
+		DX12FindNativePaletteView(cpuSlot(1).ptr, &blendSummary),
+		"read native palette summaries for hash comparison");
+	char posHashHex[16], blendHashHex[16];
+	sprintf_s(posHashHex, "%08x", DX12HashDescriptorBufferView(&posSummary, posBuf->GetGPUVirtualAddress(), 64 * 40));
+	sprintf_s(blendHashHex, "%08x", DX12HashDescriptorBufferView(&blendSummary, blendBuf->GetGPUVirtualAddress(), 64 * 32));
+
+	auto calcExpectedDx11BufHash = [](const void *bytes, UINT byteWidth, UINT bindFlags) -> std::string {
+		const uint32_t dataCrc = bytes ? crc32c_append(0, static_cast<const uint8_t *>(bytes), byteWidth) : 0;
+		D3D11_BUFFER_DESC bd{};
+		bd.ByteWidth = byteWidth;
+		bd.Usage = D3D11_USAGE_DEFAULT;
+		bd.BindFlags = bindFlags;
+		const uint32_t h = crc32c_append(dataCrc, reinterpret_cast<const uint8_t *>(&bd), sizeof(bd));
+		char hex[16];
+		sprintf_s(hex, "%08x", h);
+		return hex;
+	};
+	const std::string expectedVlrHex = calcExpectedDx11BufHash(
+		nullptr, 64 * 40, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_STREAM_OUTPUT);
+	const std::string expectedBlendFullHex = calcExpectedDx11BufHash(
+		blendBytes.data(), 64 * 32, D3D11_BIND_VERTEX_BUFFER);
+	const std::string expectedBlendReachHex = calcExpectedDx11BufHash(
+		blendBytes.data(), 8 * 32, D3D11_BIND_VERTEX_BUFFER);
+	const std::string expectedIbHex = calcExpectedDx11BufHash(
+		indices, sizeof(indices), D3D11_BIND_INDEX_BUFFER);
+	const std::string expectedVb1FullHex = calcExpectedDx11BufHash(
+		texcoordBytes.data(), 64 * 16, D3D11_BIND_VERTEX_BUFFER);
+	const std::string expectedVb1ReachHex = calcExpectedDx11BufHash(
+		texcoordBytes.data(), 8 * 16, D3D11_BIND_VERTEX_BUFFER);
+	uint32_t expectedTexHash = 0;
+	Require(DX12TextureHashUtils::Texture2DTopMipHashFromRows(texDesc, texPixels, 16, 16, 4, &expectedTexHash) &&
+		expectedTexHash != 0, "compute expected DX11 Texture2D hash");
+	char expectedTexHex[16];
+	sprintf_s(expectedTexHex, "%08x", expectedTexHash);
+
+	Require(preskinsJson.find("\"position_slot\":0") != std::string::npos &&
+		preskinsJson.find("\"blend_slot\":1") != std::string::npos &&
+		preskinsJson.find("\"blend_stride\":32") != std::string::npos &&
+		preskinsJson.find("\"palette_slot\":2") != std::string::npos &&
+		preskinsJson.find("\"recommended_shader\":\"generic_lbs_skin_dx12.cso\"") != std::string::npos &&
+		preskinsJson.find("\"dynamic\":true") != std::string::npos &&
+		preskinsJson.find("\"cbvs\":[{\"slot\":0") != std::string::npos &&
+		preskinsJson.find(posHashHex) != std::string::npos &&
+		preskinsJson.find(blendHashHex) != std::string::npos &&
+		preskinsJson.find(expectedVlrHex) != std::string::npos &&
+		preskinsJson.find(expectedBlendFullHex) != std::string::npos &&
+		preskinsJson.find(expectedBlendReachHex) != std::string::npos,
+		"skin probe infers t0/t1/t2 roles, 4-bone shader, dynamic palette, root CBV, and exact DX11 VLR/Blend hashes");
+
+	const std::string drawsJson = DX12SkinProbe::Results(0, "draws", 0);
+	Require(drawsJson.find("\"preskin_id\":0") != std::string::npos &&
+		drawsJson.find("\"preskin_id\":null") != std::string::npos &&
+		drawsJson.find("\"first\":0,\"count\":6") != std::string::npos &&
+		drawsJson.find("\"first\":6,\"count\":6") != std::string::npos &&
+		drawsJson.find("\"first\":0,\"count\":3") != std::string::npos &&
+		drawsJson.find(expectedIbHex) != std::string::npos &&
+		drawsJson.find(expectedVb1FullHex) != std::string::npos &&
+		drawsJson.find(expectedVb1ReachHex) != std::string::npos &&
+		drawsJson.find("\"slot\":3") != std::string::npos &&
+		drawsJson.find(expectedTexHex) != std::string::npos,
+		"skin probe links skinned draws and populates exact DX11 IB, VB1, and PS Texture2D hashes");
+
+	const std::string shadersJson = DX12SkinProbe::Results(0, "shaders", 0);
+	Require(shadersJson.find("\"srv_texture2d_slots\":[2,3]") != std::string::npos &&
+		shadersJson.find("\"srv_texture2d_slots\":[2]") != std::string::npos &&
+		shadersJson.find("\"srv_buffer_slots\":[0,1,2]") != std::string::npos,
+		"skin probe exports Phase 2 static shader resource layouts for PS and CS");
+
+	DX12SkinProbe::Clear();
+	Configure(ordinary, false);
+}
+
 void TestNativePaletteUploads(ID3D12Device *device)
 {
 	using Bytes = std::vector<unsigned char>;
@@ -9957,6 +10444,118 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	Require(!sliceAvailable(), "a new recording starts with an unobserved vertex slot");
 	Check(reloadList.list->Close());
 	DeleteFileW(path.c_str());
+}
+
+void TestPersistentRwTexture2D(ID3D12Device *device)
+{
+	const auto directory = CreateAuditFixtureDirectory(L"persistent-rw-tex-", "create persistent RWTexture2D fixture");
+	const auto cleanup = std::unique_ptr<const std::filesystem::path, void (*)(const std::filesystem::path *)>(
+		&directory, [](const std::filesystem::path *path) {
+			std::error_code error;
+			std::filesystem::remove_all(*path, error);
+		});
+	const auto ini = directory / L"test.ini";
+	{
+		std::ofstream bake(directory / L"bake.hlsl");
+		bake << "RWTexture2D<float4> outTex : register(u0);\n"
+			"Texture1D<float4> IniParams : register(t120);\n"
+			"[numthreads(4, 4, 1)]\n"
+			"void main(uint3 dt : SV_DispatchThreadID) {\n"
+			"    if (dt.x < 4 && dt.y < 4) outTex[dt.xy] = IniParams[87];\n"
+			"}\n";
+		std::ofstream sampleCs(directory / L"sample.hlsl");
+		sampleCs << "Texture2D<float4> inTex : register(t0);\n"
+			"SamplerState samLinear : register(s0);\n"
+			"RWStructuredBuffer<float4> outBuf : register(u0);\n"
+			"[numthreads(1, 1, 1)]\n"
+			"void main() {\n"
+			"    outBuf[0] = inTex.SampleLevel(samLinear, float2(0.5, 0.5), 0);\n"
+			"}\n";
+		std::ofstream config(ini);
+		config << "[ResourceBakedSkin]\ntype=Texture2D\nwidth=4\nheight=4\nformat=R8G8B8A8_UNORM\nmode=uav\n"
+			"[ResourceSampleOut]\ntype=RWStructuredBuffer\nstride=16\narray=1\n"
+			"[CustomShaderBake]\ncs=bake.hlsl\ndispatch=1,1,1\n"
+			"[CustomShaderSample]\ncs=sample.hlsl\ndispatch=1,1,1\n"
+			"[CommandListBakeOnce]\nx87=0.20\ny87=0.40\nz87=0.80\nw87=1.0\ncs-u0=ResourceBakedSkin\nrun=CustomShaderBake\ncs-u0=null\n"
+			"[CommandListSampleLater]\ncs-t0=ResourceBakedSkin\ncs-u0=ResourceSampleOut\nrun=CustomShaderSample\ncs-t0=null\ncs-u0=null\n";
+	}
+	Require(DX12ModRuntimeLoad(ini.c_str()), "load persistent RWTexture2D INI");
+	DX12ModRefreshRuntimeStateAfterReload();
+
+	ComPtr<ID3D12Device> wrapped = device;
+	void *rawDevice = wrapped.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &rawDevice), "wrap persistent RWTexture2D device");
+	wrapped.Attach(static_cast<ID3D12Device *>(rawDevice));
+
+	const D3D12_ROOT_SIGNATURE_DESC emptyRootDesc{};
+	ComPtr<ID3DBlob> rootBytes, dummyCs;
+	Check(D3D12SerializeRootSignature(&emptyRootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rootBytes, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(wrapped->CreateRootSignature(0, rootBytes->GetBufferPointer(), rootBytes->GetBufferSize(), IID_PPV_ARGS(&root)));
+	constexpr char noopCs[] = "[numthreads(1,1,1)] void main() {}";
+	Check(D3DCompile(noopCs, sizeof(noopCs) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &dummyCs, nullptr));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+	psoDesc.pRootSignature = DX12WrapperRuntimeUtils::UnwrapRootSignature(root.Get());
+	psoDesc.CS = {dummyCs->GetBufferPointer(), dummyCs->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pso;
+	Check(wrapped->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso)));
+
+	D3D12_COMMAND_QUEUE_DESC qDesc{};
+	qDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+	ComPtr<ID3D12CommandQueue> queue;
+	Check(device->CreateCommandQueue(&qDesc, IID_PPV_ARGS(&queue)));
+
+	// CommandList 1: bake color into persistent ResourceBakedSkin (mode=uav).
+	List list1(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *native1 = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list1.list.Get()));
+	list1.list->SetPipelineState(pso.Get());
+	list1.list->SetComputeRootSignature(root.Get());
+	DX12ModIaReplacement rep1;
+	Require(RunNamedCommandList(device, native1, L"CommandListBakeOnce", &rep1, nullptr), "bake persistent RWTexture2D");
+	Check(list1.list->Close());
+	ID3D12CommandList *batch1[]{native1};
+	queue->ExecuteCommandLists(1, batch1);
+	Drain(device, queue.Get());
+
+	// Verify ReadNamedView resolves ResourceBakedSkin as a persistent primaryTextureView for 3D ps-t* binding!
+	std::shared_ptr<const DX12TextureView> namedView;
+	Require(DX12DrawTextureCaptureUtils::ReadNamedView(device, nullptr, nullptr, L"ResourceBakedSkin", namedView) ==
+		DX12NamedTextureResult::Resolved && namedView && namedView->resource,
+		"ReadNamedView resolves persistent RWTexture2D for 3D draw SRV binding");
+
+	// CommandList 2 (separate recording, no re-bake!): sample ResourceBakedSkin and read back pixel.
+	List list2(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *native2 = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list2.list.Get()));
+	list2.list->SetPipelineState(pso.Get());
+	list2.list->SetComputeRootSignature(root.Get());
+	DX12ModIaReplacement rep2;
+	Require(RunNamedCommandList(device, native2, L"CommandListSampleLater", &rep2, nullptr), "sample persistent RWTexture2D across command lists");
+	auto sampleOut = EnsureLoadedResourceForPreSkin(device, L"ResourceSampleOut");
+	Require(sampleOut && sampleOut->uavResource, "sample output buffer allocated");
+
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 16);
+	D3D12_RESOURCE_BARRIER copyBarrier{};
+	copyBarrier.Transition = {sampleOut->uavResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	native2->ResourceBarrier(1, &copyBarrier);
+	native2->CopyBufferRegion(readback.Get(), 0, sampleOut->uavResource, 0, 16);
+	Check(list2.list->Close());
+	ID3D12CommandList *batch2[]{native2};
+	queue->ExecuteCommandLists(1, batch2);
+	Drain(device, queue.Get());
+
+	void *mapped = nullptr;
+	const D3D12_RANGE readRange{0, 16};
+	Check(readback->Map(0, &readRange, &mapped));
+	std::array<float, 4> rgba{};
+	std::memcpy(rgba.data(), mapped, sizeof(rgba));
+	const D3D12_RANGE emptyRange{0, 0};
+	readback->Unmap(0, &emptyRange);
+	Require(std::fabs(rgba[0] - 0.20f) < 0.02f &&
+		std::fabs(rgba[1] - 0.40f) < 0.02f &&
+		std::fabs(rgba[2] - 0.80f) < 0.02f &&
+		std::fabs(rgba[3] - 1.00f) < 0.02f,
+		"persistent RWTexture2D retains baked RGBA8 texels across command lists");
 }
 
 void TestNativeComputeTables(ID3D12Device *device, bool renderedClock = false)
@@ -13312,6 +13911,16 @@ int main(int argc, char **argv)
 			TestHuntingActiveIaBuffers(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--skin-probe")) {
+			TestSkinProbeAndReflection(device.Get());
+			puts("PASS DX12 skin probe and static shader reflection");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--persistent-rw-texture")) {
+			TestPersistentRwTexture2D(device.Get());
+			puts("PASS DX12 persistent RWTexture2D");
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc != 1 && !benchmark && !(argc == 2 && !strcmp(argv[1], "--hunting-descriptors"))) {
 			fprintf(stderr, "Invalid DX12 audit arguments beginning with '%s'\n", argv[1]);
 			return 2;
@@ -13378,6 +13987,8 @@ int main(int argc, char **argv)
 		TestStaticIaBindings(device.Get());
 		TestImmutableUploadAllocator(device.Get());
 		TestNativePaletteUploads(device.Get());
+		TestSkinProbeAndReflection(device.Get());
+		TestPersistentRwTexture2D(device.Get());
 		TestDeclaredModBufferArrays(device.Get());
 		TestNamedComputeBufferViews(device.Get());
 		TestCustomComputeCommands(device.Get());

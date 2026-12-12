@@ -2809,7 +2809,7 @@ bool ResourceConfigLooksLikeBuffer(const Bunny::ResourceConfig &config)
 {
 	std::wstring type = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(config.type));
 	if (type.empty())
-		return true;
+		return !config.modeUav;
 	return type == L"buffer" ||
 		IsStructuredBufferType(type) ||
 		type == L"byteaddressbuffer" ||

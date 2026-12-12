@@ -447,6 +447,7 @@ struct ResolvedBinding
 	UINT64 firstElement = 0;
 	bool workingRead = false;
 	bool workingWrite = false;
+	bool restoreInitialAfterWrite = false;
 	D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 	D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	std::shared_ptr<DX12RecordingComputeBuffer> recordingBuffer;
@@ -472,6 +473,7 @@ struct WorkingResourceUse
 {
 	bool write;
 	D3D12_RESOURCE_STATES initialState, readState;
+	bool restoreInitialAfterWrite = false;
 };
 
 std::wstring SnapshotKey(const std::wstring &name)
@@ -857,6 +859,30 @@ static bool ResolveTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list
 	if (write) {
 		if (binding.dimension != D3D_SRV_DIMENSION_TEXTURE2D && binding.dimension != D3D_SRV_DIMENSION_TEXTURE2DARRAY)
 			return false;
+		bool isPersistentRw = false;
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto cfgIt = gModResources.find(name);
+		if (cfgIt != gModResources.end())
+			isPersistentRw = IsPersistentRwTextureConfig(cfgIt->second);
+		ReleaseSRWLockShared(&gModLock);
+		if (isPersistentRw) {
+			if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+				return false;
+			std::shared_ptr<const DX12TextureView> persistentView;
+			EnsurePersistentRwTexture(device, name, &persistentView);
+			if (!persistentView || persistentView->device != device || !persistentView->resource ||
+				persistentView->desc.ViewDimension != static_cast<D3D12_SRV_DIMENSION>(binding.dimension))
+				return false;
+			resolved.resource = persistentView->resource;
+			resolved.format = persistentView->desc.Format;
+			resolved.slices = binding.dimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY
+				? persistentView->desc.Texture2DArray.ArraySize
+				: 1;
+			resolved.workingWrite = true;
+			resolved.initialState = DX12ModTextureReadState;
+			resolved.restoreInitialAfterWrite = true;
+			return true;
+		}
 		auto *recording = RecordingResources(list);
 		if (!recording)
 			return false;
@@ -2851,7 +2877,8 @@ static bool AddComputeUse(ComputeUses &working, const ResolvedBinding &slot)
 		return true;
 	const auto current = slot.RecordingState() ? *slot.RecordingState() : slot.initialState;
 	auto *resource = DX12WrapperRuntimeUtils::UnwrapResource(slot.resource.Get());
-	const auto [entry, inserted] = working.try_emplace(resource, WorkingResourceUse{slot.workingWrite, current, slot.readState});
+	const auto [entry, inserted] = working.try_emplace(resource,
+		WorkingResourceUse{slot.workingWrite, current, slot.readState, slot.restoreInitialAfterWrite});
 	if (!inserted && (entry->second.write || slot.workingWrite || entry->second.initialState != current))
 		return false;
 	entry->second.readState |= slot.readState;
@@ -3095,6 +3122,8 @@ static void BuildComputeBarriers(const ComputeUses &working, std::vector<D3D12_R
 			before.push_back(order);
 		} else if (use.write) {
 			before.push_back(Transition(resource, current, uav));
+			if (use.restoreInitialAfterWrite)
+				after.push_back(Transition(resource, uav, current));
 		} else if ((current & use.readState) != use.readState) {
 			before.push_back(Transition(resource, current, use.readState));
 			after.push_back(Transition(resource, use.readState, current));

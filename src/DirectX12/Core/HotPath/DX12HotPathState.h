@@ -92,6 +92,7 @@ public:
 	static constexpr UINT64 FLAG_IA_BUFFER_REGION = 1ull << 20;
 	static constexpr UINT64 FLAG_TEXTURE_FILTER_HASH = 1ull << 21;
 	static constexpr UINT64 FLAG_GRAPHICS_SRV_TABLE = 1ull << 22;
+	static constexpr UINT64 FLAG_SKIN_PROBE = 1ull << 23;
 	// Odd epochs mean that the stage has been observed continuously since its last activation.
 	inline static std::atomic<UINT64> iaPropertyEpoch{};
 	inline static std::atomic<UINT64> srvPropertyEpoch[2]{};
@@ -117,6 +118,7 @@ public:
 		bool iaResidentState = false;
 		bool drawSrvSlotReplacement = false;
 		bool liveReadback = false;
+		bool skinProbe = false;
 		bool customCompute = false;
 		bool iaBufferRegion = false;
 		bool dispatchBindings = false;
@@ -148,6 +150,7 @@ public:
 			state.drawSrvSlotReplacement =
 				(modFlags & DX12_MOD_HOT_DRAW_SRV_SLOT_REPLACEMENT) != 0;
 			state.liveReadback = DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed) != 0;
+			state.skinProbe = DX12Mcp::SkinProbeActive.load(std::memory_order_relaxed);
 			state.customCompute = (modFlags & DX12_MOD_HOT_CUSTOM_COMPUTE) != 0;
 			state.iaBufferRegion = (modFlags & DX12_MOD_HOT_IA_BUFFER_REGION) != 0;
 			state.dispatchBindings = (modFlags & DX12_MOD_HOT_DISPATCH_BINDINGS) != 0;
@@ -190,6 +193,8 @@ public:
 				flags |= FLAG_DRAW_SRV_SLOT_REPLACEMENT;
 			if (liveReadback)
 				flags |= FLAG_LIVE_READBACK;
+			if (skinProbe)
+				flags |= FLAG_SKIN_PROBE;
 			if (customCompute)
 				flags |= FLAG_CUSTOM_COMPUTE;
 			if (iaBufferRegion)
@@ -221,7 +226,7 @@ public:
 
 		bool NeedsRecordWork() const
 		{
-			return liveReadback || huntEnabled || presentReplacement || customCompute || textureCapture || storeCbv || iaProperty || NeedsModDrawWork();
+			return liveReadback || skinProbe || huntEnabled || presentReplacement || customCompute || textureCapture || storeCbv || iaProperty || NeedsModDrawWork();
 		}
 
 		bool NeedsModDrawWork() const
@@ -241,7 +246,7 @@ public:
 
 		bool NeedsGraphicsBindingState() const
 		{
-			return NeedsHeavyTracking() || shaderDescriptorTrack || customCompute || dispatchBindings || textureCapture || storeCbv || graphicsSrvProperty ||
+			return NeedsHeavyTracking() || skinProbe || shaderDescriptorTrack || customCompute || dispatchBindings || textureCapture || storeCbv || graphicsSrvProperty ||
 				drawSrvSlotReplacement;
 		}
 
@@ -258,7 +263,7 @@ public:
 
 	static bool NeedsResidentIaState(UINT64 flags)
 	{
-		return HasAnyFlag(flags, FLAG_HUNT_ENABLED | FLAG_IA_RESIDENT_STATE | FLAG_IA_PROPERTY | FLAG_LIVE_READBACK);
+		return HasAnyFlag(flags, FLAG_HUNT_ENABLED | FLAG_IA_RESIDENT_STATE | FLAG_IA_PROPERTY | FLAG_LIVE_READBACK | FLAG_SKIN_PROBE);
 	}
 
 	static bool NeedsGraphicsResidentDescriptorState(UINT64 flags)
@@ -268,7 +273,7 @@ public:
 			FLAG_DRAW_SRV_SLOT_REPLACEMENT |
 			FLAG_SHADER_DESCRIPTOR_TRACK | FLAG_GRAPHICS_SRV_PROPERTY |
 			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS | FLAG_TEXTURE_CAPTURE |
-			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
+			FLAG_STORE_CBV | FLAG_LIVE_READBACK | FLAG_SKIN_PROBE |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -310,7 +315,7 @@ public:
 	{
 		return HasAnyFlag(
 			flags,
-			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
+			FLAG_STORE_CBV | FLAG_LIVE_READBACK | FLAG_SKIN_PROBE |
 			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS | FLAG_COMPUTE_SRV_PROPERTY |
 			FLAG_PRE_SKIN_PROBE |
 			FLAG_PRE_SKIN_BINDING_TRACK |

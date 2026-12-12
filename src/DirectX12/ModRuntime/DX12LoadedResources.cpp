@@ -640,7 +640,11 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 		ReleaseSRWLockShared(&gModLock);
 		return ready;
 	}
+	const auto cfgPreCheck = gModResources.find(name);
+	const bool isPersistentRw = cfgPreCheck != gModResources.end() && IsPersistentRwTextureConfig(cfgPreCheck->second);
 	ReleaseSRWLockShared(&gModLock);
+	if (isPersistentRw)
+		return EnsurePersistentRwTexture(device, name, view);
 	if (allowBuffer)
 		EnsureLoadedResourceForCommandList(device, name);
 
@@ -687,6 +691,135 @@ DX12LoadedResource *DX12DdsTextureLoadUtils::EnsureResidentTexture(ID3D12Device 
 	return record;
 }
 
+bool IsPersistentRwTextureConfig(const Bunny::ResourceConfig &config)
+{
+	if (config.recordingComputeResource || !config.filename.empty() || !config.data.empty())
+		return false;
+	const std::wstring type = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(config.type));
+	if (type == L"rwtexture2d" || type == L"rwtexture2darray")
+		return true;
+	return config.modeUav && (type.empty() || type == L"texture" || type == L"texture2d" || type == L"texture2darray");
+}
+
+DX12LoadedResource *EnsurePersistentRwTexture(
+	ID3D12Device *device, const std::wstring &name,
+	std::shared_ptr<const DX12TextureView> *view)
+{
+	if (!device || name.empty())
+		return nullptr;
+
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	auto existing = gLoadedResources.find(name);
+	if (existing != gLoadedResources.end() && (existing->second.failed ||
+		(existing->second.drawSrvTextureResource && existing->second.primaryTextureView))) {
+		auto *ready = existing->second.failed ? nullptr : &existing->second;
+		if (view && ready)
+			*view = ready->primaryTextureView;
+		ReleaseSRWLockShared(&gModLock);
+		return ready;
+	}
+	const auto configIt = gModResources.find(name);
+	if (configIt == gModResources.end() || !IsPersistentRwTextureConfig(configIt->second)) {
+		ReleaseSRWLockShared(&gModLock);
+		return nullptr;
+	}
+	const Bunny::ResourceConfig config = configIt->second;
+	const UINT64 generation = DX12ModGetReloadGenerationFast();
+	ReleaseSRWLockShared(&gModLock);
+
+	const std::wstring lowerType = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(config.type));
+	const bool isArray = lowerType == L"rwtexture2darray" || lowerType == L"texture2darray" ||
+		(config.hasArraySize && config.arraySize > 1);
+	const UINT slices = config.hasArraySize ? config.arraySize : 1;
+	const DXGI_FORMAT format = ParseDx12ResourceFormat(config.format);
+
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+	constexpr auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+	const bool validParams = config.textureWidth > 0 && config.textureWidth <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+		config.textureHeight > 0 && config.textureHeight <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+		slices > 0 && slices <= D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION && (isArray || slices == 1) &&
+		format != DXGI_FORMAT_UNKNOWN &&
+		SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+		(support.Support1 & required) == required &&
+		(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
+
+	ID3D12Resource *texture = nullptr;
+	ID3D12DescriptorHeap *srvHeap = nullptr;
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	if (validParams) {
+		D3D12_HEAP_PROPERTIES heapProps{};
+		heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+		heapProps.CreationNodeMask = 1;
+		heapProps.VisibleNodeMask = 1;
+
+		D3D12_RESOURCE_DESC desc{};
+		desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		desc.Width = config.textureWidth;
+		desc.Height = config.textureHeight;
+		desc.DepthOrArraySize = static_cast<UINT16>(slices);
+		desc.MipLevels = 1;
+		desc.Format = format;
+		desc.SampleDesc.Count = 1;
+		desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+		desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+		if (SUCCEEDED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+				DX12ModTextureReadState, nullptr, IID_PPV_ARGS(&texture))) && texture) {
+			if (DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, &srvHeap) && srvHeap) {
+				srvDesc.Format = format;
+				srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+				if (isArray) {
+					srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+					srvDesc.Texture2DArray.MipLevels = 1;
+					srvDesc.Texture2DArray.ArraySize = slices;
+				} else {
+					srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+					srvDesc.Texture2D.MipLevels = 1;
+				}
+				device->CreateShaderResourceView(texture, &srvDesc, srvHeap->GetCPUDescriptorHandleForHeapStart());
+			} else {
+				texture->Release();
+				texture = nullptr;
+			}
+		}
+	}
+
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	if (generation != DX12ModGetReloadGenerationFast()) {
+		ReleaseSRWLockExclusive(&gModLock);
+		if (srvHeap) srvHeap->Release();
+		if (texture) texture->Release();
+		return nullptr;
+	}
+	auto &record = gLoadedResources[name];
+	record.name = name;
+	if (!record.drawSrvTextureResource && !record.failed) {
+		if (texture && srvHeap) {
+			record.drawSrvTextureResource = texture;
+			record.drawSrvHeap = srvHeap;
+			record.drawSrvCpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
+			record.drawSrvDimension = srvDesc.ViewDimension;
+			record.drawSrvFormat = format;
+			record.drawSrvWidth = config.textureWidth;
+			record.drawSrvHeight = config.textureHeight;
+			record.drawSrvMipLevels = 1;
+			record.primaryTextureView = std::make_shared<DX12TextureView>(device, texture, srvDesc, srvHeap, 0);
+			texture = nullptr;
+			srvHeap = nullptr;
+		} else {
+			record.failed = true;
+		}
+	}
+	DX12LoadedResource *outRecord = record.failed ? nullptr : &record;
+	if (view && outRecord)
+		*view = outRecord->primaryTextureView;
+	ReleaseSRWLockExclusive(&gModLock);
+
+	if (srvHeap) srvHeap->Release();
+	if (texture) texture->Release();
+	return outRecord;
+}
+
 DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const std::wstring &name, std::shared_ptr<const DX12TextureView> &view,
 	uint32_t *matchFormat, const std::wstring *sourceName)
@@ -713,9 +846,10 @@ DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *
 	const bool consistent = !view || readFormat();
 	const auto config = gModResources.find(name);
 	const bool staticSection = !view && config != gModResources.end() && !config->second.recordingComputeResource;
-	const bool textureSection = staticSection && DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(config->second);
+	const bool persistentRwTexture = staticSection && IsPersistentRwTextureConfig(config->second);
+	const bool textureSection = staticSection && !persistentRwTexture && DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(config->second);
 	const bool fileTexture = textureSection && (!config->second.filename.empty() || !config->second.data.empty());
-	const bool empty = staticSection && config->second.filename.empty() && config->second.data.empty() &&
+	const bool empty = staticSection && !persistentRwTexture && config->second.filename.empty() && config->second.data.empty() &&
 		(textureSection || (config->second.type.empty() && !config->second.hasByteWidth && !config->second.hasStride && !config->second.hasArraySize)) &&
 		(loaded == gLoadedResources.end() || (!loaded->second.resource && !loaded->second.uavResource && !loaded->second.srvResource));
 	ReleaseSRWLockShared(&gModLock);
@@ -723,6 +857,12 @@ DX12NamedTextureResult DX12DrawTextureCaptureUtils::ReadNamedView(ID3D12Device *
 		return DX12NamedTextureResult::Unavailable;
 	if (view)
 		return !device || view->device == device ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::Unavailable;
+	if (persistentRwTexture && device) {
+		EnsurePersistentRwTexture(device, name, &view);
+		if (view && view->device != device)
+			return DX12NamedTextureResult::Unavailable;
+		return view ? DX12NamedTextureResult::Resolved : DX12NamedTextureResult::Unavailable;
+	}
 	if (fileTexture && device) {
 		DX12DdsTextureLoadUtils::EnsureResidentTexture(device, name, false, &view);
 		if (view && properties) {

@@ -1884,6 +1884,7 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	match.matchedHash = hash;
 	match.resourceHash = hash;
 	executor.RunTextureOverride(match, 0, false);
+	executor.PrepareOriginalDraw();
 	output.geometryOnSrvFailure = true;
 	return DX12ModGetReloadGenerationFast() == generation && (executor.Changed() || ReplacementHasAnyEffect(output));
 }

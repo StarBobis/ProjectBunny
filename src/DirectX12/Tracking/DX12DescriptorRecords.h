@@ -178,6 +178,15 @@ public:
 	}
 };
 
+struct NativeTexture2DSrvRecord
+{
+	ID3D12Resource *resource = nullptr;
+	UINT64 resourceGeneration = 0;
+	DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+	UINT16 mostDetailedMip = 0;
+	UINT16 mipLevels = 0;
+};
+
 // Normal Mod mode stores one DescriptorRecord per occupied slot directly in the
 // heap's chunked dense store. Descriptor copies then move the record with a
 // plain field copy (mirroring RenderDoc's dst.CopyFrom(src)) instead of
@@ -203,6 +212,10 @@ struct DescriptorHeapRecord
 	// mode. Chunk bodies are allocated lazily, so multi-million-slot heaps
 	// only pay for the regions the game actually writes.
 	DX12ChunkedDescriptorStore<DescriptorRecord> chunkedSlots;
+	// Lightweight creation-time Texture2D SRV metadata for NativePaletteViews + SkinProbe
+	// (resolved on shader-visible heaps via readable->TryReadProvenance, zero CopyDescriptors cost).
+	DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord> nativeTexture2DSrvs;
+	std::atomic<bool> hasNativeTexture2DSrvs{false};
 	// Whole-heap dense compatibility adapter, materialized only when
 	// Dump/Hunt tracking needs the full descriptor history. The chunked store
 	// stays alive (and stale) after materialization; every access prefers the

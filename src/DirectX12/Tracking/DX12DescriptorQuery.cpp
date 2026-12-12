@@ -680,6 +680,81 @@ bool DX12FindNativePaletteView(SIZE_T cpuHandle, DX12DescriptorSummary *summary)
 	return generation && generation == record.viewResourceGeneration;
 }
 
+bool DX12FindNativeTexture2DSrv(SIZE_T cpuHandle, DX12DescriptorSummary *summary)
+{
+	if (!cpuHandle || !summary)
+		return false;
+	*summary = {};
+	if (!DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
+		if (!DX12FindDescriptorSummaryByCpuHandle(cpuHandle, summary))
+			return false;
+		return summary->kind == DescriptorKind::SRV &&
+			summary->viewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+			summary->resource != nullptr;
+	}
+
+	auto tryReadSlot = [](const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &slot,
+		NativeTexture2DSrvRecord *outRec) -> bool {
+		if (!slot.heap || !slot.heap->stateLocks || !slot.heap->stateLocks->IsActive() ||
+			!slot.heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire))
+			return false;
+		const auto *chunk = slot.heap->nativeTexture2DSrvs.ChunkForSlot(slot.slot);
+		if (!chunk)
+			return false;
+		const uint32_t off = slot.slot & (DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>::ChunkSlots - 1);
+		SRWLOCK *lock = slot.heap->stateLocks->LockForSlot(slot.slot);
+		AcquireSRWLockShared(lock);
+		const bool ok = chunk->occupied[off] != 0 && chunk->values[off].resource != nullptr;
+		if (ok)
+			*outRec = chunk->values[off];
+		ReleaseSRWLockShared(lock);
+		return ok;
+	};
+
+	NativeTexture2DSrvRecord rec{};
+	bool found = false;
+	{
+		DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw slot;
+		if (!DX12DescriptorHeapShadowUtils::ResolveHeapSlotFastRaw(
+				cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, &slot) || !slot.heap)
+			return false;
+
+		found = tryReadSlot(slot, &rec);
+	}
+	if (!found || !rec.resource || !rec.resourceGeneration)
+		return false;
+
+	D3D12_RESOURCE_DESC resDesc{};
+	UINT heapType = 0;
+	bool hasHeapType = false;
+	UINT64 liveGen = 0;
+	if (!DX12LookupTrackedResourceFast(
+			rec.resource, &resDesc, nullptr, &heapType, &hasHeapType, &liveGen) ||
+		!liveGen || liveGen != rec.resourceGeneration ||
+		resDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+		return false;
+	}
+
+	summary->kind = DescriptorKind::SRV;
+	summary->cpuHandle = cpuHandle;
+	summary->resource = rec.resource;
+	summary->viewResourceGeneration = rec.resourceGeneration;
+	summary->resourceDesc = resDesc;
+	summary->hasResourceDesc = true;
+	summary->resourceHeapType = heapType;
+	summary->hasResourceHeapType = hasHeapType;
+	summary->hasDesc = true;
+	summary->hasSrvDesc = true;
+	summary->viewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	summary->viewFormat = static_cast<UINT>(rec.viewFormat != DXGI_FORMAT_UNKNOWN ? rec.viewFormat : resDesc.Format);
+	summary->srvDesc.Format = static_cast<DXGI_FORMAT>(summary->viewFormat);
+	summary->srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	summary->srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	summary->srvDesc.Texture2D.MostDetailedMip = rec.mostDetailedMip;
+	summary->srvDesc.Texture2D.MipLevels = rec.mipLevels ? rec.mipLevels : resDesc.MipLevels;
+	return true;
+}
+
 class DX12DescriptorQueryBatchUtils
 {
 public:
