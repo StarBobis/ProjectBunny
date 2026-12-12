@@ -3056,14 +3056,15 @@ thread_local CandidateBindingSpy* CandidateBindingSpy::active = nullptr;
 struct CandidateRoutingCase {
     const char* name;
     bool query, match, enabled, unused_query;
+    unsigned cached_ps_reads;
 };
 constexpr CandidateRoutingCase candidate_routing_cases[] = {
-    {"legacy_hit", false, true, true, false},
-    {"legacy_miss", false, false, true, false},
-    {"explicit_hit", true, true, true, false},
-    {"explicit_miss", true, false, true, false},
-    {"explicit_disabled", true, true, false, false},
-    {"legacy_with_unused_query", false, true, true, true},
+    {"legacy_hit", false, true, true, false, 4},
+    {"legacy_miss", false, false, true, false, 2},
+    {"explicit_hit", true, true, true, false, 4},
+    {"explicit_miss", true, false, true, false, 2},
+    {"explicit_disabled", true, true, false, false, 0},
+    {"legacy_with_unused_query", false, true, true, true, 4},
 };
 
 struct CandidatePerfWorkload {
@@ -3246,28 +3247,34 @@ void test_dx11_to_candidate_regression()
             "[TextureOverrideCandidateCompatibility]\nhash=5a17c0de\n"
             "$compat_pre=$compat_pre+1\npost $compat_post=$compat_post+1\n" +
             (test.unused_query ? "[CommandListUnusedCompatibilityQuery]\nif ib->tocandidate\nx=1\nendif\n" : "");
-        config.load(text.c_str(), 0, true);
-        set_hash(texture.Get(), test.match ? 0x5a17c0de : 0x5a17c0df);
-        set_slot(device, L'p', 127, view.Get());
-        Profiling::mode = Profiling::Mode::SUMMARY;
-        Profiling::texture_override_candidates_lookup_overhead.clear();
-        CandidateBindingSpy spy(device.context.Get());
-        device.wrapper->DrawIndexed(6, 0, 0);
         const unsigned full_checks = test.enabled && (!test.query || test.match) ? 4 : 0;
         const unsigned candidate_queries = test.enabled && test.query ? 4 : 0;
         const unsigned phase_commands = test.enabled && test.match ? 2 : 0;
-        require_batch(spy.ps_calls == full_checks + candidate_queries && spy.vb_calls == 0 && spy.ib_calls == 0,
-            "candidate compatibility: only the configured route issues native queries");
-        require_batch(Profiling::texture_override_candidates_lookup_overhead.count == full_checks,
-            "candidate compatibility: new misses skip the old full lookup; legacy has no extra lookup");
-        require_batch(command_list_globals.at(L"$compat_pre").fval == phase_commands &&
-            command_list_globals.at(L"$compat_post").fval == phase_commands,
-            "candidate compatibility: each shader-stage entry executes TO pre/post commands once");
-        const unsigned observed_checks = Profiling::texture_override_candidates_lookup_overhead.count;
-        std::printf("TO_COMPATIBILITY={\"case\":\"%s\",\"nativePSReads\":%u,\"candidateQueries\":%u,\"fullChecks\":%u,\"preCommands\":%u,\"postCommands\":%u}\n",
-            test.name, spy.ps_calls, spy.ps_calls - observed_checks, observed_checks,
-            static_cast<unsigned>(command_list_globals.at(L"$compat_pre").fval),
-            static_cast<unsigned>(command_list_globals.at(L"$compat_post").fval));
+        for (bool optimized : {false, true}) {
+            config.load(text.c_str(), 0, true, "", optimized ? "mod_runtime_optimizations=1\n" : "mod_runtime_optimizations=0\n");
+            set_hash(texture.Get(), test.match ? 0x5a17c0de : 0x5a17c0df);
+            set_slot(device, L'p', 127, view.Get());
+            Profiling::mode = Profiling::Mode::SUMMARY;
+            Profiling::texture_override_candidates_lookup_overhead.clear();
+            CandidateBindingSpy spy(device.context.Get());
+            device.wrapper->DrawIndexed(6, 0, 0);
+            const unsigned observed_checks = Profiling::texture_override_candidates_lookup_overhead.count;
+            const unsigned pre = static_cast<unsigned>(command_list_globals.at(L"$compat_pre").fval);
+            const unsigned post = static_cast<unsigned>(command_list_globals.at(L"$compat_post").fval);
+            std::printf("TO_COMPATIBILITY={\"case\":\"%s\",\"optimized\":%s,\"nativePSReads\":%u,\"fullChecks\":%u,\"preCommands\":%u,\"postCommands\":%u}\n",
+                test.name, optimized ? "true" : "false", spy.ps_calls, observed_checks, pre, post);
+            // Both shader stages run in each phase. Misses retain one binding read
+            // per phase. On hits, each TO assignment ends the binding snapshot.
+            const unsigned expected_reads = optimized ? test.cached_ps_reads : full_checks + candidate_queries;
+            require_batch(spy.ps_calls == expected_reads && spy.vb_calls == 0 && spy.ib_calls == 0 &&
+                (!spy.ps_calls || (spy.ps_first == 127 && spy.ps_count == 1)),
+                "candidate compatibility: only the configured route issues native queries");
+            require_batch(observed_checks == full_checks,
+                "candidate compatibility: new misses skip the old full lookup; legacy has no extra lookup");
+            require_batch(command_list_globals.at(L"$compat_pre").fval == phase_commands &&
+                command_list_globals.at(L"$compat_post").fval == phase_commands,
+                "candidate compatibility: each shader-stage entry executes TO pre/post commands once");
+        }
     }
     config.load("", 0, true);
     Profiling::mode = Profiling::Mode::NONE;

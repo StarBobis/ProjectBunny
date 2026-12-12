@@ -128,6 +128,13 @@ void test_samples_and_summary()
         Profiling::clear(); sample.Finish(true);
     }
     check(local.count == 0 && local.hits == 0 && local.cpu.QuadPart == 0, "clear discards old-window CPU/count/hit updates");
+    Profiling::mode = Profiling::Mode::NONE;
+    Profiling::RecordShaderResourceBind(10);
+    Profiling::RecordConstantBufferBind(10);
+    Profiling::mode = Profiling::Mode::SUMMARY;
+    Profiling::RecordShaderResourceBind(2);
+    Profiling::RecordShaderResourceBind(3);
+    Profiling::RecordConstantBufferBind(4);
     {
         Profiling::Sample sample(Profiling::texture_override_fuzzy_match_overhead); sample.Finish(true);
         Profiling::Sample lookup(Profiling::texture_override_candidates_lookup_overhead); lookup.Finish(false);
@@ -136,6 +143,12 @@ void test_samples_and_summary()
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Profiling::update_txt();
     const auto& text = Profiling::text;
+    check(text.find(L"Shader resource binds: 2.00 calls/frame (5.00 slots/frame)") != std::wstring::npos &&
+        text.find(L"Constant buffer binds: 1.00 calls/frame (4.00 slots/frame)") != std::wstring::npos,
+        "summary counts native binding calls and slots only while enabled");
+    check(Profiling::shader_resource_bind_calls == 0 && Profiling::shader_resource_slots_bound == 0 &&
+        Profiling::constant_buffer_bind_calls == 0 && Profiling::constant_buffer_slots_bound == 0,
+        "a new summary interval starts with empty binding counts");
     const auto rebuild = text.find(L"TO candidates rebuild");
     const auto lookup = text.find(L"TO candidates lookup");
     check(rebuild != std::wstring::npos && lookup != std::wstring::npos &&

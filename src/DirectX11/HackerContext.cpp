@@ -597,7 +597,7 @@ void HackerContext::ProcessShaderOverride(ShaderOverride *shaderOverride, bool i
 		}
 	}
 
-	RunCommandList(mHackerDevice, this, &shaderOverride->command_list, &data->call_info, false);
+	RunCommandListInScope(mHackerDevice, this, &shaderOverride->command_list, &data->call_info, false, data->slot_cache);
 
 	if (ENABLE_LEGACY_FILTERS) {
 		// Deprecated since the logic can be moved into the shaders with far more flexibility
@@ -925,6 +925,7 @@ ShaderOverride* HackerContext::FindDrawShaderOverride(uint64_t hash, ShaderOverr
 
 void HackerContext::BeforeDraw(DrawContext &data)
 {
+	SlotCacheRunScope cache_scope(mOrigContext1, &data.slot_cache);
 	AdvanceTextureMatchCall();
 	draw_number++;
 
@@ -1124,6 +1125,8 @@ void HackerContext::BeforeDraw(DrawContext &data)
 	if (!G->auto_check_texture_slots.empty() && !data.call_info.skip)
 		AutoCheckTextureOverridesIndependent(data);
 
+	if (data.slot_cache)
+		data.slot_cache->Barrier();
 	OverrideInputLayout();
 
 out_profile:
@@ -1147,7 +1150,7 @@ void HackerContext::AutoCheckTextureOverridesIndependent(DrawContext& data)
 	state.resource = data.call_info.indirect_buffer ?
 		reinterpret_cast<ID3D11Resource**>(data.call_info.indirect_buffer) : nullptr;
 	state.post = false;
-	::AutoCheckTextureOverridesIndependent(&state, false);
+	::AutoCheckTextureOverridesIndependent(&state, false, &data.slot_cache);
 }
 
 void HackerContext::AutoCheckTextureOverridesIndependent(DispatchContext* context)
@@ -1166,11 +1169,12 @@ void HackerContext::AutoCheckTextureOverridesIndependent(DispatchContext* contex
 	state.resource = context->call_info.indirect_buffer ?
 		reinterpret_cast<ID3D11Resource**>(context->call_info.indirect_buffer) : nullptr;
 	state.post = false;
-	::AutoCheckTextureOverridesIndependent(&state, true);
+	::AutoCheckTextureOverridesIndependent(&state, true, &context->slot_cache);
 }
 
 void HackerContext::AfterDraw(DrawContext &data)
 {
+	SlotCacheRunScope cache_scope(mOrigContext1, &data.slot_cache);
 	int i;
 	Profiling::State profiling_state;
 
@@ -1182,10 +1186,13 @@ void HackerContext::AfterDraw(DrawContext &data)
 
 	for (i = 0; i < 5; i++) {
 		if (data.post_commands[i]) {
-			RunCommandList(mHackerDevice, this, data.post_commands[i], &data.call_info, true);
+			RunCommandListInScope(mHackerDevice, this, data.post_commands[i], &data.call_info, true, data.slot_cache);
 		}
 	}
 
+	if (data.slot_cache)
+		data.slot_cache->Barrier();
+	data.slot_cache.reset();
 	if (data.oldVertexShader) {
 		ID3D11VertexShader *ret;
 		ret = SwitchVSShader(data.oldVertexShader);
@@ -1920,6 +1927,7 @@ STDMETHODIMP_(void) HackerContext::SOSetTargets(THIS_
 
 bool HackerContext::BeforeDispatch(DispatchContext *context)
 {
+	SlotCacheRunScope cache_scope(mOrigContext1, &context->slot_cache);
 	AdvanceTextureMatchCall();
 	dispatch_number++;
 
@@ -1952,7 +1960,7 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 			// lot of it's logic doesn't really apply to
 			// compute shaders. The main thing we care
 			// about is the command list, so just run that:
-			RunCommandList(mHackerDevice, this, &rule->command_list, &context->call_info, false);
+			RunCommandListInScope(mHackerDevice, this, &rule->command_list, &context->call_info, false, context->slot_cache);
 		}
 	}
 
@@ -1960,13 +1968,19 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 	if (!G->auto_check_texture_slots.empty() && !context->call_info.skip)
 		AutoCheckTextureOverridesIndependent(context);
 
+	if (context->slot_cache)
+		context->slot_cache->Barrier();
 	return !context->call_info.skip;
 }
 
 void HackerContext::AfterDispatch(DispatchContext *context)
 {
+	SlotCacheRunScope cache_scope(mOrigContext1, &context->slot_cache);
 	if (context->post_commands)
-		RunCommandList(mHackerDevice, this, context->post_commands, &context->call_info, true);
+		RunCommandListInScope(mHackerDevice, this, context->post_commands, &context->call_info, true, context->slot_cache);
+	if (context->slot_cache)
+		context->slot_cache->Barrier();
+	context->slot_cache.reset();
     textureOverrideCache.Clear();
 
 	if (!auto_check_texture_scopes.empty() &&

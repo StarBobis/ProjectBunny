@@ -17,7 +17,6 @@ extract = runpy.run_path(str(ROOT / 'scripts/test-dx11-pool-flags.py'))['method'
 def main():
     source = (ROOT / 'src/DirectX11/CommandList.cpp').read_bytes().decode('latin1')
     hashing = (ROOT / 'src/DirectX11/ResourceHash.cpp').read_bytes().decode('latin1')
-    util = (ROOT / 'src/common/util.h').read_bytes().decode('latin1')
     header = (ROOT / 'src/DirectX11/CommandList.h').read_bytes().decode('latin1')
     methods = '\n'.join(extract(hashing if signature.startswith(('float BitCast', 'float Encode', 'uint64_t Hash', 'uint32_t Hash')) else source, signature) for signature in (
         'float BitCastToFloat(', 'float EncodeFloat30(',
@@ -31,6 +30,7 @@ def main():
         'bool NeedsResourceResolution()', 'bool ResourceCopyTarget::NeedsResourceResolution()', 1) + '\n' + methods
     harness = r'''
 #include <d3d11.h>
+#include "ResourcePropertyResult.h"
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -50,9 +50,6 @@ struct CustomResource {
     UINT buf_size = 0;
 };
 enum class ResourceCopyTargetType { CUSTOM_RESOURCE, VERTEX_BUFFER, CONSTANT_BUFFER };
-namespace ResourcePropertyResult {
-constexpr float UNKNOWN = -1, RESOURCE_NOT_FOUND = -2, NOT_A_BUFFER = -3;
-}
 class ResourceCopyTarget {
 public:
     ResourceCopyTargetType type = ResourceCopyTargetType::VERTEX_BUFFER;
@@ -144,8 +141,8 @@ int main() {
     output = ROOT / 'build/dx11-property-regression'
     output.mkdir(parents=True, exist_ok=True)
     cpp = output / 'properties.cpp'
-    cpp.write_text(harness + extract(util, 'static UINT dxgi_format_size(') + methods + tests, encoding='utf-8')
-    subprocess.run(['cl', '/nologo', '/std:c++17', '/EHsc', '/W4', str(cpp),
+    cpp.write_text(harness + methods + tests, encoding='utf-8')
+    subprocess.run(['cl', '/nologo', '/std:c++17', '/EHsc', '/W4', '/I', str(ROOT / 'src/common'), str(cpp),
                     '/Fe:properties.exe', '/link', 'd3d11.lib'], cwd=output, check=True)
     subprocess.run([str(output / 'properties.exe')], check=True)
     print('PASS: WARP getters, overrides, missing/non-buffer errors, COM reference balance, float30 boundaries')

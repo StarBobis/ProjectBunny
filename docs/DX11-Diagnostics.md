@@ -623,6 +623,8 @@ monitor_performance_interval = 1.0
 
 **GPU Performance Impacting Stats (costs are guidelines only)**：`IniParams GPU resource updates`、`Full resource copies`（标注 High cost）、`By-Reference resource copies`（Low cost）、`Inter-device resource copies`（Extremely high cost）、`MSAA resources resolved`（High cost）、`Region buffer copies`、`Resources cleared`、`Resources [re]created`（High cost）、`Resource pool swaps`（Low cost）、`max_copies_per_frame exceeded`、`Injected draw/dispatch calls`、`Skipped draw calls`、`max_executions_per_frame exceeded`。
 
+`Shader resource binds` 和 `Constant buffer binds` 分别统计命令列表实际向 D3D11 提交的 SRV 和常量缓冲绑定。每行显示每帧平均调用次数和槽位数。一次调用绑定四个连续槽位，计为一次调用、四个槽位。
+
 另有 `TO candidates rebuild`、`TO candidates lookup`、`Texture update hits`（`profiling.cpp:389-402`）。
 
 命令列表 Top 表按“含子列表 / 不含子列表”两列给出 CPU 每帧耗时与 fps 代价，并标出 `pre` / `post` 与所属节名（`profiling.cpp:405-442`）；命令 Top 表按命令行的 `pre` / `post` 耗时排序（`profiling.cpp:444-491`）。

@@ -22,6 +22,8 @@ set_source_files_properties(DirectX11.rc PROPERTIES OBJECT_DEPENDS
 add_library(DirectX11 SHARED
     # DirectX11 自身源文件
     CommandList.cpp
+    BindHazards.cpp
+    SlotCache.cpp
     CrashDiagnostics.cpp
     CrashDiagnostics.h
     cursor.cpp
@@ -332,6 +334,7 @@ if(BUILD_TESTING)
         tests/persist_settings_v2_regression.cpp
         tests/persist_write_failure_regression.cpp
         tests/slot_batch_regression.cpp
+        tests/slot_cache_regression.cpp
         tests/pool_range_flags_regression.cpp
         tests/texture_override_cache_regression.cpp
         tests/f197_override_lifetime_regression.cpp
@@ -459,6 +462,7 @@ if(BUILD_TESTING)
     add_test(NAME dx11_upstream_regression COMMAND dx11_upstream_regression)
     add_test(NAME dx11_shader_filter_context_swap COMMAND dx11_upstream_regression --audit-item Shader-filter-context-swap)
     add_test(NAME dx11_ini_expression_regression COMMAND dx11_upstream_regression --ini-expressions)
+    add_test(NAME dx11_slot_bindings COMMAND dx11_upstream_regression --slot-bindings)
     set_tests_properties(dx11_upstream_regression PROPERTIES TIMEOUT 60)
     add_executable(dx11_toolkit_audio tests/toolkit_audio_regression.cpp)
     target_compile_definitions(dx11_toolkit_audio PRIVATE _WIN32_WINNT=0x0603)

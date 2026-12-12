@@ -19,6 +19,7 @@
 #include "lock.h"
 
 #include "CommandList.h"
+#include "SlotCache.h"
 #include "ResourcePropertyResult.h"
 #include "IniShaderStage.h"
 #include <type_traits>
@@ -380,13 +381,25 @@ static void CommandListFlushState(CommandListState *state)
 	}
 }
 
+static void EnableCommandSlotCache(CommandListState& state, std::unique_ptr<SlotCache>& owner)
+{
+    if (G->ModRuntimeOptimizationsEnabled() && !G->analyse_frame && !gLogDebug &&
+        Profiling::mode.load(std::memory_order_relaxed) != Profiling::Mode::TOP_COMMANDS &&
+        state.mOrigContext1 && (!owner || SlotCache::CanUseContext(state.mOrigContext1))) {
+        state.slot_cache_owner = &owner;
+        state.slot_cache = owner.get();
+    } else if (owner) {
+        owner->Barrier();
+    }
+}
+
 static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list,
 		DrawCallInfo *call_info,
 		ID3D11Resource **resource,
 		ID3D11View *view,
-		bool post)
+		bool post, std::unique_ptr<SlotCache>* shared_cache = nullptr)
 {
 	CommandList* resolved = command_list->ResolveCommandList();
 	if (resolved->commands.empty() && G->ModRuntimeOptimizationsEnabled())
@@ -397,6 +410,10 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	state.mHackerContext = mHackerContext;
 	state.mOrigDevice1 = mHackerDevice->GetPassThroughOrigDevice1();
 	state.mOrigContext1 = mHackerContext->GetPassThroughOrigContext1();
+	std::unique_ptr<SlotCache> local_cache;
+	auto& owner = shared_cache ? *shared_cache : local_cache;
+	EnableCommandSlotCache(state, owner);
+	SlotCacheRunScope active_cache(state.mOrigContext1, &owner, !shared_cache);
 
 	state.call_info = call_info;
 	state.resource = resource;
@@ -409,6 +426,13 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	if (!post && !state.input_layout_overrides.empty())
 		UpdateInputLayout(command_list->ini_section.c_str(), &state);
 	CommandListFlushState(&state);
+}
+
+void RunCommandListInScope(HackerDevice* device, HackerContext* context, CommandList* list,
+    DrawCallInfo* call, bool post, std::unique_ptr<SlotCache>& cache)
+{
+    auto** resource = call ? reinterpret_cast<ID3D11Resource**>(call->indirect_buffer) : nullptr;
+    RunCommandListComplete(device, context, list, call, resource, nullptr, post, &cache);
 }
 
 void RunCommandList(HackerDevice *mHackerDevice,
@@ -471,6 +495,8 @@ static const float* FindEmptyListGuard(const CommandList &list)
 }
 static void GetShaderResourcesBatch(CommandListState* state, wchar_t stage, UINT first, UINT count,
 		ID3D11ShaderResourceView** views);
+static void GetCommandShaderResources(CommandListState* state, wchar_t stage, UINT first, UINT count,
+        ID3D11ShaderResourceView** views);
 
 void optimise_command_lists(HackerDevice *device)
 {
@@ -1413,6 +1439,8 @@ bool DrawHasConfiguredOverride(CommandListState* state)
 		info->type == DrawCall::Dispatch || info->type == DrawCall::DispatchIndirect)
 		return true;
 	const bool profile = DrawGateDiagnosticsEnabled();
+	if (state->slot_cache)
+		state->slot_cache->Flush();
 	if (info->override_candidate != DrawOverrideCandidate::Unqueried)
 		return MeasureDrawGate(Profiling::draw_gate_memo, profile, [&] {
 			return info->override_candidate == DrawOverrideCandidate::Possible;
@@ -1543,11 +1571,7 @@ public:
 				continue;
 			const UINT count = last[stage] - first[stage] + 1;
 			ID3D11ShaderResourceView** stage_views = &views[stage][first[stage]];
-			switch (stage) {
-			case 0: state->mOrigContext1->PSGetShaderResources(first[stage], count, stage_views); break;
-			case 1: state->mOrigContext1->VSGetShaderResources(first[stage], count, stage_views); break;
-			case 2: state->mOrigContext1->CSGetShaderResources(first[stage], count, stage_views); break;
-			}
+			GetCommandShaderResources(state, L"pvc"[stage], first[stage], count, stage_views);
 		}
 
 		ID3D11Buffer* vertex_buffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
@@ -1625,12 +1649,9 @@ void FetchCurrentAutoCheckBinding(CommandListState* state, const ResourceCopyTar
 	switch (target.type) {
 	case ResourceCopyTargetType::SHADER_RESOURCE: {
 		ID3D11ShaderResourceView* view = nullptr;
-		switch (target.shader_type) {
-		case L'p': state->mOrigContext1->PSGetShaderResources(target.slot, 1, &view); break;
-		case L'v': state->mOrigContext1->VSGetShaderResources(target.slot, 1, &view); break;
-		case L'c': state->mOrigContext1->CSGetShaderResources(target.slot, 1, &view); break;
-		default: return;
-		}
+		if (AutoCheckShaderStageIndex(target.shader_type) < 0)
+			return;
+		GetCommandShaderResources(state, target.shader_type, target.slot, 1, &view);
 		binding->view.Attach(view);
 		if (binding->view)
 			binding->view->GetResource(binding->resource.GetAddressOf());
@@ -1896,7 +1917,8 @@ static std::shared_ptr<CheckTextureOverrideCommand> MakeAutoCheckTarget(const Au
 	return check;
 }
 
-void AutoCheckTextureOverridesIndependent(CommandListState* state, bool dispatch)
+void AutoCheckTextureOverridesIndependent(CommandListState* state, bool dispatch,
+	std::unique_ptr<SlotCache>* shared_cache)
 {
 	if (!state)
 		return;
@@ -1932,6 +1954,9 @@ void AutoCheckTextureOverridesIndependent(CommandListState* state, bool dispatch
 	const auto& targets = !use_plan || exclude_checked ? remaining : plan;
 	if (targets.empty())
 		return;
+	if (shared_cache)
+		EnableCommandSlotCache(*state, *shared_cache);
+	SlotCacheRunScope active_cache(state->mOrigContext1, shared_cache);
 
 	// Claim these slots before executing any TO list. A nested
 	// checktextureoverride inside a TO list must not run them again.
@@ -2375,6 +2400,8 @@ void DrawCommand::eval_three_args(INT result[5], CommandListState* state)
 
 void DrawCommand::run(CommandListState *state)
 {
+    if (state->slot_cache)
+        state->slot_cache->Flush();
 	HackerContext *mHackerContext = state->mHackerContext;
 	ID3D11DeviceContext *mOrigContext1 = state->mOrigContext1;
 	DrawCallInfo *info = state->call_info;
@@ -3621,6 +3648,8 @@ public:
 			viewport_saved = false;
 		}
 		if (outputs_saved) {
+			if (state->slot_cache)
+				state->slot_cache->OnOutputsChanged();
 			restore_om_state(state->mOrigContext1, &outputs);
 			outputs_saved = false;
 			if (state->slot_batch_stats)
@@ -10540,6 +10569,49 @@ void RunCommand(CommandListCommand* command, CommandListState* state)
 {
 	if (state->depth_snapshot.operation && !PreservesDepthSnapshot(*command, state->depth_snapshot))
 		state->depth_snapshot = {};
+	if (state->slot_cache || state->slot_cache_owner) {
+		const auto& kind = typeid(*command);
+		if (kind == typeid(ResourceCopyOperation)) {
+			const auto* copy = static_cast<ResourceCopyOperation*>(command);
+			// Index/member expressions may query bindings outside GetResource.
+			if (state->slot_cache && (copy->src.slot_expression || copy->dst.slot_expression || copy->src.pool_dynamic_index_expression ||
+				copy->dst.pool_dynamic_index_expression || copy->src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE ||
+				copy->dst.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE))
+				state->slot_cache->Flush();
+		} else if (kind == typeid(SlotRangeCopyOperation) || kind == typeid(IfCommand) ||
+			kind == typeid(ElseIfCommand) || kind == typeid(RunCustomShaderCommand) ||
+			kind == typeid(CheckTextureOverrideCommand)) {
+			if (state->slot_cache)
+				state->slot_cache->Flush();
+		} else if (kind == typeid(ShaderResourceBindBatch) || kind == typeid(ShaderResourceFetchBatch)) {
+			const auto& operations = static_cast<ShaderResourceBatch*>(command)->operations;
+			if (state->slot_cache && std::any_of(operations.begin(), operations.end(), [](const auto& operation) {
+				return typeid(*operation) != typeid(ResourceCopyOperation);
+			}))
+				state->slot_cache->Flush();
+		} else if (kind != typeid(RunExplicitCommandList) && kind != typeid(RunLinkedCommandList) &&
+			kind != typeid(LiteralAssignmentBatch) && kind != typeid(SkipCommand) && kind != typeid(AbortCommand) &&
+			kind != typeid(DirectTextureCheckBatch) && kind != typeid(AutoCheckTextureOverrideCommand)) {
+			// Opaque commands, including overlay and frame-analysis code, may both
+			// observe and mutate the native pipeline outside the command-list helpers.
+			auto* cache = state->slot_cache;
+			auto* owner = state->slot_cache_owner;
+			if (cache)
+				cache->Barrier();
+			state->slot_cache = nullptr;
+			state->slot_cache_owner = nullptr;
+			try {
+				command->run(state);
+			} catch (...) {
+				state->slot_cache = cache;
+				state->slot_cache_owner = owner;
+				throw;
+			}
+			state->slot_cache = cache;
+			state->slot_cache_owner = owner;
+			return;
+		}
+	}
 	command->run(state);
 }
 
@@ -11035,6 +11107,55 @@ static void release_slots(T** array, unsigned count, unsigned keep = UINT_MAX)
         if (i != keep && array[i]) array[i]->Release();
 }
 
+static SlotCache* GetCommandSlotCache(CommandListState* state)
+{
+    if (!state->slot_cache && state->slot_cache_owner) {
+        auto& owner = *state->slot_cache_owner;
+        if (!owner && SlotCache::CanUseContext(state->mOrigContext1))
+            owner.reset(new (std::nothrow) SlotCache(state->mOrigContext1));
+        state->slot_cache = owner.get();
+        if (!owner)
+            state->slot_cache_owner = nullptr;
+    }
+    return state->slot_cache;
+}
+
+static void GetCommandConstantBuffers(CommandListState* state, wchar_t stage, UINT first, UINT count,
+    ID3D11Buffer** buffers, UINT* offsets, UINT* sizes)
+{
+    if (auto* cache = GetCommandSlotCache(state))
+        cache->GetConstantBuffers(stage, first, count, buffers, offsets, sizes);
+    else
+        dx11_slots::GetConstantBuffers(state->mOrigContext1, stage, first, count, buffers, offsets, sizes);
+}
+
+static void SetCommandConstantBuffers(CommandListState* state, wchar_t stage, UINT first, UINT count,
+    ID3D11Buffer* const* buffers, const UINT* offsets, const UINT* sizes)
+{
+    if (auto* cache = GetCommandSlotCache(state))
+        cache->SetConstantBuffers(stage, first, count, buffers, offsets, sizes);
+    else
+        dx11_slots::SetConstantBuffers(state->mOrigContext1, stage, first, count, buffers, offsets, sizes);
+}
+
+static void GetCommandShaderResources(CommandListState* state, wchar_t stage, UINT first, UINT count,
+    ID3D11ShaderResourceView** views)
+{
+    if (auto* cache = GetCommandSlotCache(state))
+        cache->GetShaderResources(stage, first, count, views);
+    else
+        dx11_slots::GetShaderResources(state->mOrigContext1, stage, first, count, views);
+}
+
+static void SetCommandShaderResources(CommandListState* state, wchar_t stage, UINT first, UINT count,
+    ID3D11ShaderResourceView* const* views)
+{
+    if (auto* cache = GetCommandSlotCache(state))
+        cache->SetShaderResources(stage, first, count, views);
+    else
+        dx11_slots::SetShaderResources(state->mOrigContext1, stage, first, count, views);
+}
+
 static void LogUnknownShaderStage(wchar_t stage)
 {
     LogOverlayW(LOG_DIRE, L"BUG: Unknown shader type: '%lc'\n", stage);
@@ -11072,31 +11193,7 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 	switch(type) {
 	case ResourceCopyTargetType::CONSTANT_BUFFER:
 	{
-		switch (shader_type) {
-		case L'v':
-			mOrigContext1->VSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		case L'h':
-			mOrigContext1->HSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		case L'd':
-			mOrigContext1->DSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		case L'g':
-			mOrigContext1->GSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		case L'p':
-			mOrigContext1->PSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		case L'c':
-			mOrigContext1->CSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		default:
-			if (offset) *offset = 0;
-			if (buf_size) *buf_size = 0;
-			LogUnknownShaderStage(shader_type);
-			return nullptr;
-		}
+		GetCommandConstantBuffers(state, shader_type, slot, 1, &buf, offset, buf_size);
 		// Derive data offset in bytes from FirstConstant, where each constant is 16 bytes long (4 * 32-bit components).
 		// FirstConstant specifies index of the first constant of CB region that is currently visible to shaders (bound via VSSetConstantBuffers1).
 		// Runtime sets *FirstConstant (pointer!) to NULL if it is not defined in VSSetConstantBuffers(1) call used to bind CB.
@@ -11111,29 +11208,7 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 		return buf;
 	}
 	case ResourceCopyTargetType::SHADER_RESOURCE:
-		switch(shader_type) {
-		case L'v':
-			mOrigContext1->VSGetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'h':
-			mOrigContext1->HSGetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'd':
-			mOrigContext1->DSGetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'g':
-			mOrigContext1->GSGetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'p':
-			mOrigContext1->PSGetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'c':
-			mOrigContext1->CSGetShaderResources(slot, 1, &resource_view);
-			break;
-		default:
-			LogUnknownShaderStage(shader_type);
-			return NULL;
-		}
+		GetCommandShaderResources(state, shader_type, slot, 1, &resource_view);
 
 		if (!resource_view)
 			return NULL;
@@ -11382,6 +11457,10 @@ void ResourceCopyTarget::SetResource(
     if (IsRange()) return;
     const unsigned slot = ResolveSlot(state);
     if (slot == UINT_MAX) return;
+    if (state->slot_cache && (type == ResourceCopyTargetType::RENDER_TARGET ||
+        type == ResourceCopyTargetType::DEPTH_STENCIL_TARGET || type == ResourceCopyTargetType::STREAM_OUTPUT ||
+        type == ResourceCopyTargetType::UNORDERED_ACCESS_VIEW))
+        state->slot_cache->OnOutputsChanged();
 
 	switch(type) {
 	case ResourceCopyTargetType::CONSTANT_BUFFER:
@@ -11389,93 +11468,21 @@ void ResourceCopyTarget::SetResource(
 		buf = (ID3D11Buffer*)res;
 
 		if (!buf_size) {
-			if (offset > 0)
-				LogOverlayW(LOG_DIRE, L"BUG: SetResource called with offset=%d but buf_size=0 for CONSTANT_BUFFER, falling back to plugging the entire buffer\n", offset);
-			switch (shader_type) {
-				case L'v':
-					mOrigContext1->VSSetConstantBuffers(slot, 1, &buf);
-					return;
-				case L'h':
-					mOrigContext1->HSSetConstantBuffers(slot, 1, &buf);
-					return;
-				case L'd':
-					mOrigContext1->DSSetConstantBuffers(slot, 1, &buf);
-					return;
-				case L'g':
-					mOrigContext1->GSSetConstantBuffers(slot, 1, &buf);
-					return;
-				case L'p':
-					mOrigContext1->PSSetConstantBuffers(slot, 1, &buf);
-					return;
-				case L'c':
-					mOrigContext1->CSSetConstantBuffers(slot, 1, &buf);
-					return;
-			default:
-				LogUnknownShaderStage(shader_type);
-				return;
-			}
-		} else {
-			// Derive FirstConstant from data offset in bytes, where each constant is 16 bytes long (4 * 32-bit components).
-			// FirstConstant specifies index of the first constant of CB region that is currently visible to shaders (bound via VSSetConstantBuffers1).
 			if (offset)
-				offset /= 16;
-			// Derive NumConstants from data size in bytes, where each constant is 16 bytes long (4 * 32-bit components).
-			// NumConstants define length of CB region in constants that is currently visible to shaders (bound via VSSetConstantBuffers1).
-			if (buf_size)
-				buf_size /= 16;
-			switch (shader_type) {
-				case L'v':
-					mOrigContext1->VSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				case L'h':
-					mOrigContext1->HSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				case L'd':
-					mOrigContext1->DSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				case L'g':
-					mOrigContext1->GSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				case L'p':
-					mOrigContext1->PSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				case L'c':
-					mOrigContext1->CSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				default:
-					LogUnknownShaderStage(shader_type);
-					return;
-			}
+				LogOverlayW(LOG_DIRE, L"BUG: SetResource called with offset=%d but buf_size=0 for CONSTANT_BUFFER, falling back to plugging the entire buffer\n", offset);
+			SetCommandConstantBuffers(state, shader_type, slot, 1, &buf, nullptr, nullptr);
+		} else {
+			offset /= 16;
+			buf_size /= 16;
+			SetCommandConstantBuffers(state, shader_type, slot, 1, &buf, &offset, &buf_size);
 		}
-		break;
+		return;
 
 	case ResourceCopyTargetType::SHADER_RESOURCE:
 		if (state->mHackerContext)
 			state->mHackerContext->InvalidateDrawOverrideBindings();
 		resource_view = (ID3D11ShaderResourceView*)view;
-		switch(shader_type) {
-		case L'v':
-			mOrigContext1->VSSetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'h':
-			mOrigContext1->HSSetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'd':
-			mOrigContext1->DSSetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'g':
-			mOrigContext1->GSSetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'p':
-			mOrigContext1->PSSetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'c':
-			mOrigContext1->CSSetShaderResources(slot, 1, &resource_view);
-			break;
-		default:
-			LogUnknownShaderStage(shader_type);
-			return;
-		}
+		SetCommandShaderResources(state, shader_type, slot, 1, &resource_view);
 		break;
 
 	// TODO: case ResourceCopyTargetType::SAMPLER: // Not an ID3D11Resource, need to think about this one
@@ -14484,15 +14491,7 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 static void GetShaderResourcesBatch(CommandListState* state, wchar_t stage, UINT first, UINT count,
     ID3D11ShaderResourceView** views)
 {
-    switch (stage) {
-    case L'v': state->mOrigContext1->VSGetShaderResources(first, count, views); break;
-    case L'h': state->mOrigContext1->HSGetShaderResources(first, count, views); break;
-    case L'd': state->mOrigContext1->DSGetShaderResources(first, count, views); break;
-    case L'g': state->mOrigContext1->GSGetShaderResources(first, count, views); break;
-    case L'p': state->mOrigContext1->PSGetShaderResources(first, count, views); break;
-    case L'c': state->mOrigContext1->CSGetShaderResources(first, count, views); break;
-    default: LogUnknownShaderStage(stage); return;
-    }
+    GetCommandShaderResources(state, stage, first, count, views);
     if (auto* stats = state->slot_batch_stats) {
         ++stats->get_calls;
         stats->srv_slots_read += count;
@@ -14504,15 +14503,7 @@ static void SetShaderResourcesBatch(CommandListState* state, wchar_t stage, UINT
 {
     if (state->mHackerContext)
         state->mHackerContext->InvalidateDrawOverrideBindings();
-    switch (stage) {
-    case L'v': state->mOrigContext1->VSSetShaderResources(first, count, views); break;
-    case L'h': state->mOrigContext1->HSSetShaderResources(first, count, views); break;
-    case L'd': state->mOrigContext1->DSSetShaderResources(first, count, views); break;
-    case L'g': state->mOrigContext1->GSSetShaderResources(first, count, views); break;
-    case L'p': state->mOrigContext1->PSSetShaderResources(first, count, views); break;
-    case L'c': state->mOrigContext1->CSSetShaderResources(first, count, views); break;
-    default: LogUnknownShaderStage(stage); return;
-    }
+    SetCommandShaderResources(state, stage, first, count, views);
     if (state->slot_batch_stats) ++state->slot_batch_stats->set_calls;
 }
 
@@ -14901,15 +14892,7 @@ static void GetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 		break;
 	case ResourceCopyTargetType::CONSTANT_BUFFER:
         if (state->slot_batch_stats) ++state->slot_batch_stats->cb_get_calls;
-		switch (target.shader_type) {
-			case L'v': context->VSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
-			case L'h': context->HSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
-			case L'd': context->DSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
-			case L'g': context->GSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
-			case L'p': context->PSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
-			case L'c': context->CSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
-			default: LogUnknownShaderStage(target.shader_type); return;
-		}
+		GetCommandConstantBuffers(state, target.shader_type, first, count, buffers, cb_offsets, cb_sizes);
 		// Same unit conversion as GetResource(): constants -> bytes
 		for (unsigned i = 0; i < count; i++) {
 			cb_offsets[i] *= 16;
@@ -14954,6 +14937,8 @@ static void SetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 		SetShaderResourcesBatch(state, target.shader_type, first, count, (ID3D11ShaderResourceView *const *)views);
 		break;
 	case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
+        if (state->slot_cache)
+            state->slot_cache->OnOutputsChanged();
         if (state->slot_batch_stats) ++state->slot_batch_stats->uav_set_calls;
 		std::fill_n(uav_counters, count, UINT(-1));
 		if (target.shader_type == L'c') {
@@ -14968,29 +14953,12 @@ static void SetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 			LogUnknownShaderStage(target.shader_type);
 		break;
 	case ResourceCopyTargetType::CONSTANT_BUFFER:
-		if (cb_regions) {
-            if (state->slot_batch_stats) ++state->slot_batch_stats->cb1_set_calls;
-			switch (target.shader_type) {
-				case L'v': context->VSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
-				case L'h': context->HSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
-				case L'd': context->DSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
-				case L'g': context->GSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
-				case L'p': context->PSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
-				case L'c': context->CSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
-				default: LogUnknownShaderStage(target.shader_type); break;
-			}
-			break;
+		if (state->slot_batch_stats) {
+			if (cb_regions) ++state->slot_batch_stats->cb1_set_calls;
+			else ++state->slot_batch_stats->cb_set_calls;
 		}
-		if (state->slot_batch_stats) ++state->slot_batch_stats->cb_set_calls;
-		switch (target.shader_type) {
-			case L'v': context->VSSetConstantBuffers(first, count, buffers); break;
-			case L'h': context->HSSetConstantBuffers(first, count, buffers); break;
-			case L'd': context->DSSetConstantBuffers(first, count, buffers); break;
-			case L'g': context->GSSetConstantBuffers(first, count, buffers); break;
-			case L'p': context->PSSetConstantBuffers(first, count, buffers); break;
-			case L'c': context->CSSetConstantBuffers(first, count, buffers); break;
-			default: LogUnknownShaderStage(target.shader_type); break;
-		}
+		SetCommandConstantBuffers(state, target.shader_type, first, count, buffers,
+			cb_regions ? cb_first : nullptr, cb_regions ? cb_counts : nullptr);
 		break;
 	}
 }

@@ -28,6 +28,8 @@ void test_dx11_color_detection_options_regression();
 void test_dx11_log_level_regression();
 void test_dx11_input_toggle_hold_regression();
 void test_dx11_ini_expression_regression();
+void test_dx11_slot_cache_regression();
+void test_dx11_bind_hazards_regression();
 void test_dx11_layout_override_regression();
 void test_dx11_tokenizer_regression();
 void test_dx11_time_locked_regression();
@@ -1040,8 +1042,8 @@ int main(int argc, char** argv)
         (!std::strcmp(argv[1], "--user32-hooks") || !std::strcmp(argv[1], "--full") || !std::strcmp(argv[1], "--texture-match-hooked") ||
          !std::strcmp(argv[1], "--texture-match") || !std::strcmp(argv[1], "--overlay-text") ||
          !std::strcmp(argv[1], "--shader-regex-exclusions") || !std::strcmp(argv[1], "--depth-copy") ||
-         !std::strcmp(argv[1], "--ini-expressions"))))) {
-        std::fputs("Usage: dx11_upstream_regression [--full | --audit-item F-NNN | --texture-match | --texture-match-hooked | --overlay-text | --shader-regex-exclusions | --depth-copy | --ini-expressions]\n", stderr);
+         !std::strcmp(argv[1], "--ini-expressions") || !std::strcmp(argv[1], "--slot-bindings"))))) {
+        std::fputs("Usage: dx11_upstream_regression [--full | --audit-item F-NNN | --texture-match | --texture-match-hooked | --overlay-text | --shader-regex-exclusions | --depth-copy | --ini-expressions | --slot-bindings]\n", stderr);
         return EXIT_FAILURE;
     }
     RegressionTlsScope runtime_tls;
@@ -1064,6 +1066,11 @@ int main(int argc, char** argv)
     }
     test_dx11_version_regression();
     try {
+        if (argc == 2 && std::string(argv[1]) == "--slot-bindings") {
+            test_dx11_bind_hazards_regression();
+            test_dx11_slot_cache_regression();
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--ini-expressions") {
             test_dx11_ini_expression_regression();
             return 0;
@@ -1191,6 +1198,8 @@ int main(int argc, char** argv)
     test_hash_map_erase();
     test_dx11_layout_override_regression();
     test_dx11_ini_expression_regression();
+    test_dx11_slot_cache_regression();
+    test_dx11_bind_hazards_regression();
     test_dx11_tokenizer_regression();
     test_dx11_time_locked_regression();
     test_dx11_frame_timing_regression();

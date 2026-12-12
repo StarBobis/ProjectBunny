@@ -61,6 +61,7 @@ struct ShaderResourceBatchStats {
 
 class CustomShaderStateScope;
 class ResourceCopyOperation;
+class SlotCache;
 class CustomResource;
 
 class CommandListState {
@@ -83,6 +84,8 @@ public:
 	HackerContext *mHackerContext;
 	ID3D11Device1 *mOrigDevice1;
 	ID3D11DeviceContext1 *mOrigContext1;
+	SlotCache* slot_cache = nullptr;
+	std::unique_ptr<SlotCache>* slot_cache_owner = nullptr;
 
 	// Used to avoid querying the render target dimensions twice in the
 	// common case we are going to store both width & height in separate
@@ -1744,7 +1747,8 @@ bool AutoCheckTextureOverrides(CommandListState* state,
 // Replacement-mode pass for configured slots that have no checktextureoverride
 // in the loaded command lists. Runs both pre and post TO lists at the call
 // site; `dispatch` filters to cs-tN slots. Covered-by-check slots are skipped.
-void AutoCheckTextureOverridesIndependent(CommandListState* state, bool dispatch);
+void AutoCheckTextureOverridesIndependent(CommandListState* state, bool dispatch,
+	std::unique_ptr<SlotCache>* shared_cache = nullptr);
 
 // Fills auto_check_texture_slot_has_check after command lists are optimised.
 // Public for regression tests.
@@ -1914,6 +1918,8 @@ void RunCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, DrawCallInfo *call_info,
 		bool post);
+void RunCommandListInScope(HackerDevice* device, HackerContext* context, CommandList* list,
+		DrawCallInfo* call, bool post, std::unique_ptr<SlotCache>& cache);
 void RunResourceCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, ID3D11Resource **resource,

@@ -38,6 +38,8 @@ ps-t1 = ref ResourceSnapshot
 
 建议明确写出 `copy/ref`，避免把默认行为当作所有目标都一致。
 
+当同一阶段先执行 `ps-t0 = ref ResourceA`，随后又执行 `o0 = ref ResourceA`，加载 INI 时可能出现 `may overlap as input ps-t0 and output o0`。如果两个视图读写同一子资源，D3D11 会解除冲突的输入绑定。要先采样再写入，可在采样的 draw 完成后执行 `ps-t0 = null`，再绑定输出。静态检查能识别同一个命名资源或固定池元素，动态索引的实际绑定取决于运行时。
+
 ## 修饰选项
 
 | 选项 | 意义 |

@@ -6,6 +6,8 @@
 #include <filesystem>
 #include "slot_range_test_support.h"
 
+extern std::vector<std::shared_ptr<CommandList>> dynamically_allocated_command_lists;
+
 namespace {
 void check_ini_audit(bool condition, const char* message)
 {
@@ -335,3 +337,80 @@ void test_dx11_custom_shader_sample_mask()
 }
 
 #include "ini_lookup_performance.inl"
+
+void test_dx11_bind_hazards_regression()
+{
+    IniWarningScope warnings;
+    IniSectionStateScope sections;
+    // Preserve live parser state while the fixture creates named pool elements and branch lists.
+    CustomResources original_resources;
+    CustomResourcePools original_pools;
+    original_resources.swap(customResources);
+    original_pools.swap(customResourcePools);
+    const auto registered_before = registered_command_lists.size();
+    const auto allocated_before = dynamically_allocated_command_lists.size();
+
+    ParseIniExcerpt(L"[ResourceHazardProbe]\n"
+        L"[PoolHazardStatic]\npool_size=2\npool_index_type=static\n"
+        L"[PoolHazardDynamic]\npool_size=2\npool_index_type=ring\n");
+    ParseResourceSection(L"ResourceHazardProbe", nullptr);
+    ParseResourcePoolSection(L"PoolHazardStatic");
+    ParseResourcePoolSection(L"PoolHazardDynamic");
+
+    const auto parse = [&](const wchar_t* section, const wchar_t* commands, const char* conflict) {
+        IniAuditLogCapture log;
+        CommandList pre, post;
+        const auto ini = std::wstring(L"[") + section + L"]\n" + commands;
+        ParseIniExcerpt(ini.c_str());
+        ini_warned = false;
+        ParseCommandList(section, &pre, &post, nullptr, false);
+        const auto messages = log.read();
+        check_ini_audit(!contains_ini_audit_text(messages, "Unrecognised entry") &&
+            !contains_ini_audit_text(messages, "Scope unbalanced"), "bind hazard fixture parses complete commands");
+        if (conflict) {
+            check_ini_audit(ini_warned && contains_ini_audit_text(messages, conflict),
+                "bind hazard warning names the resource and both conflicting slots");
+        } else {
+            check_ini_audit(!ini_warned && !contains_ini_audit_text(messages, "may overlap as input"),
+                "independent or unprovable input/output pairs produce no bind warning");
+        }
+    };
+
+    parse(L"CommandListHazardForward",
+        L"ps-t2=ref ResourceHazardProbe\nx=1\no1=ref ResourceHazardProbe\n",
+        "resourcehazardprobe may overlap as input ps-t2 and output o1");
+    parse(L"CommandListHazardReverse",
+        L"if 1\nif 0\npost cs-u3=ref ResourceHazardProbe\npost cs-t4=ref ResourceHazardProbe\nendif\nendif\n",
+        "resourcehazardprobe may overlap as input cs-t4 and output cs-u3");
+    parse(L"CommandListHazardPhase",
+        L"ps-t0=ref ResourceHazardProbe\npost o0=ref ResourceHazardProbe\n", nullptr);
+    parse(L"CommandListHazardBranch",
+        L"if 1\nps-t0=ref ResourceHazardProbe\nelse\no0=ref ResourceHazardProbe\nendif\n"
+        L"ps-t3=ref ResourceHazardProbe\n", nullptr);
+    parse(L"CommandListHazardUnbind",
+        L"ps-t0=ref ResourceHazardProbe\nps-t0=null\no0=ref ResourceHazardProbe\n", nullptr);
+    parse(L"CommandListHazardReassign",
+        L"ps-t0=ref ResourceHazardProbe\nResourceHazardProbe=null\no0=ref ResourceHazardProbe\n", nullptr);
+    parse(L"CommandListHazardConditionalBind",
+        L"ps-t0=ref unless_null ResourceHazardProbe\no0=ref ResourceHazardProbe\n", nullptr);
+    parse(L"CommandListHazardCopy",
+        L"ps-t1=ref copy ResourceHazardProbe\no2=ref ResourceHazardProbe\n", nullptr);
+    parse(L"CommandListHazardStatic",
+        L"ps-t1=ref PoolHazardStatic[0]\no2=ref PoolHazardStatic[2]\n",
+        "poolhazardstatic_0 may overlap as input ps-t1 and output o2");
+    parse(L"CommandListHazardSeparateElements",
+        L"ps-t1=ref PoolHazardStatic[0]\no2=ref PoolHazardStatic[1]\n", nullptr);
+    parse(L"CommandListHazardDynamic",
+        L"ps-t1=ref PoolHazardDynamic[0]\no2=ref PoolHazardDynamic[1]\n", nullptr);
+    parse(L"CommandListHazardDynamicBarrier",
+        L"ps-t0=ref ResourceHazardProbe\nps-t1=ref PoolHazardDynamic[1]\no2=ref ResourceHazardProbe\n", nullptr);
+    parse(L"CommandListHazardMutatedPool",
+        L"ps-t1=ref PoolHazardStatic[0]\nPoolHazardStatic=null\no2=ref PoolHazardStatic[0]\n", nullptr);
+    parse(L"CommandListHazardRange",
+        L"ps-t1=ref PoolHazardStatic[0]\nPoolHazardStatic[0:1]=ref ps-t[2:3]\no2=ref PoolHazardStatic[0]\n", nullptr);
+
+    registered_command_lists.resize(registered_before);
+    dynamically_allocated_command_lists.resize(allocated_before);
+    customResourcePools.swap(original_pools);
+    customResources.swap(original_resources);
+}

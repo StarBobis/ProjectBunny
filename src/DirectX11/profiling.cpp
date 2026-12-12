@@ -57,6 +57,8 @@ namespace Profiling {
 	unsigned msaa_resolutions;
 	unsigned buffer_region_copies;
 	unsigned views_cleared;
+	unsigned shader_resource_bind_calls, shader_resource_slots_bound;
+	unsigned constant_buffer_bind_calls, constant_buffer_slots_bound;
 	unsigned resources_created;
 	unsigned resource_pool_swaps;
 	unsigned max_copies_per_frame_exceeded;
@@ -81,6 +83,27 @@ Profiling::CollectionToken Profiling::GetCollectionToken()
 {
     std::lock_guard<std::mutex> lock(profiling_samples_mutex);
     return collection_token;
+}
+
+static void RecordBind(unsigned slots, unsigned& calls, unsigned& slots_bound)
+{
+    if (Profiling::mode.load(std::memory_order_relaxed) != Profiling::Mode::SUMMARY)
+        return;
+    std::lock_guard<std::mutex> lock(profiling_samples_mutex);
+    if (Profiling::mode.load(std::memory_order_relaxed) == Profiling::Mode::SUMMARY) {
+        ++calls;
+        slots_bound += slots;
+    }
+}
+
+void Profiling::RecordShaderResourceBind(unsigned slots)
+{
+    RecordBind(slots, shader_resource_bind_calls, shader_resource_slots_bound);
+}
+
+void Profiling::RecordConstantBufferBind(unsigned slots)
+{
+    RecordBind(slots, constant_buffer_bind_calls, constant_buffer_slots_bound);
 }
 
 bool Profiling::IsCurrentCollection(const CollectionToken& token)
@@ -424,6 +447,13 @@ static void update_txt_summary(LARGE_INTEGER collection_duration, LARGE_INTEGER 
 	);
 	Profiling::text += buf;
 
+	_snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
+	    L"Shader resource binds: %.2f calls/frame (%.2f slots/frame)\n"
+	    L"Constant buffer binds: %.2f calls/frame (%.2f slots/frame)\n",
+	    double(Profiling::shader_resource_bind_calls) / frames, double(Profiling::shader_resource_slots_bound) / frames,
+	    double(Profiling::constant_buffer_bind_calls) / frames, double(Profiling::constant_buffer_slots_bound) / frames);
+	Profiling::text += buf;
+
 	if (G->implicit_post_checktextureoverride_used && !Profiling::cto_warning.empty())
 		Profiling::text += L"\nImplicit post checktextureoverrides were not optimised out\n";
     const auto append_lookup = [&](const wchar_t* label, const Profiling::Overhead& overhead) {
@@ -681,6 +711,8 @@ void Profiling::clear()
 	msaa_resolutions = 0;
 	buffer_region_copies = 0;
 	views_cleared = 0;
+	shader_resource_bind_calls = shader_resource_slots_bound = 0;
+	constant_buffer_bind_calls = constant_buffer_slots_bound = 0;
 	resources_created = 0;
 	resource_pool_swaps = 0;
 	max_copies_per_frame_exceeded = 0;

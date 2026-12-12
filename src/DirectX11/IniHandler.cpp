@@ -1,4 +1,5 @@
 #include "ConfiguredTextureSlots.h"
+#include "BindHazards.h"
 #include "../common/StagedFile.h"
 #include "../common/ShaderDirectory.h"
 #include "IniIncludeCondition.h"
@@ -2304,6 +2305,21 @@ static bool ParseCommandListLine(const wchar_t *ini_section,
 	return ParseCommandListLine(ini_section, lhs, &srhs, raw_line, command_list, command_list, NULL, NULL, ini_namespace);
 }
 
+static void CheckNewBinds(BindHazardTracker& tracker, const CommandList& list, size_t before,
+        const wchar_t* section, const std::wstring& ini_namespace)
+{
+    // Endif moves the branch bodies into their IfCommand and shortens the list.
+    if (list.commands.size() < before)
+        tracker.Reset();
+    for (size_t i = before; i < list.commands.size(); ++i) {
+        if (const auto conflict = tracker.Observe(*list.commands[i])) {
+			IniWarningW(L"%ls may overlap as input %ls and output %ls. D3D11 can drop the input bind if the output writes a subresource read by the input.\n - [%ls] @ [%ls]\n",
+                conflict->resource.c_str(), conflict->input_slot.c_str(), conflict->output_slot.c_str(),
+                section, ini_namespace.c_str());
+        }
+    }
+}
+
 // This tries to parse each line in a section in order as part of a command
 // list. A list of keys that may be parsed elsewhere can be passed in so that
 // it can warn about unrecognised keys and detect duplicate keys that aren't
@@ -2319,6 +2335,7 @@ static void ParseCommandList(const wchar_t *id,
 	CommandList *command_list, *explicit_command_list;
 	IniSectionSet whitelisted_keys;
 	CommandListScope scope;
+	BindHazardTracker pre_binds, post_binds;
 	int i;
 
 	// Safety check to make sure we are keeping the command list section
@@ -2391,8 +2408,13 @@ static void ParseCommandList(const wchar_t *id,
 			}
 		}
 
+		const size_t pre_count = pre_command_list->commands.size();
+		const size_t post_count = post_command_list ? post_command_list->commands.size() : 0;
 		if (ParseCommandListLine(id, key_ptr, val, raw_line, command_list, explicit_command_list, pre_command_list, post_command_list, &entry->ini_namespace)) {
 			LogInfoW(L"  %ls\n", raw_line->c_str());
+			CheckNewBinds(pre_binds, *pre_command_list, pre_count, id, entry->ini_namespace);
+			if (post_command_list)
+				CheckNewBinds(post_binds, *post_command_list, post_count, id, entry->ini_namespace);
 			continue;
 		}
 

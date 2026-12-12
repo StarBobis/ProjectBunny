@@ -8272,7 +8272,8 @@
       "adaptation": "Parse ordinary DX11 decimal prefixes with C++17 from_chars. Keep both DX11 callers on the same reader and use the existing CRT reader for special forms, range errors, alternate numeric locales and rounding modes. The shared parser used by DX12 is unchanged.",
       "validation": {
         "review": "git show 44807c29; compared the expression and command argument paths with the shared numeric reader.",
-        "cpuRegression": "ctest --test-dir build/dx11-upstream-dec12 -R dx11_ini_expression_regression --output-on-failure: production expression parsing, token boundaries, binary and hexadecimal forms, range and special values, alternate locale and halfway rounding."
+        "cpuRegression": "ctest --test-dir build/dx11-upstream-dec12 -R dx11_ini_expression_regression --output-on-failure: production expression parsing, token boundaries, binary and hexadecimal forms, range and special values, alternate locale and halfway rounding.",
+        "microbenchmark": "MSVC /O2, six alternating-order samples, same CPU inputs: median ordinary decimal cost 111.75 -> 79.9 ns/token, fallback corpus 84.75 -> 89.05 ns/token. This measures numeric prefixes only."
       }
     },
     {
@@ -8329,160 +8330,169 @@
     },
     {
       "sha": "a2e2080fc0cdc5608fa411db54a3509a55cb7435",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "subject": "Count resource bind calls per frame",
       "files": [
-        "DirectX11/CommandList.cpp",
-        "DirectX11/profiling.cpp",
-        "DirectX11/profiling.h"
+        "src/DirectX11/profiling.cpp",
+        "src/DirectX11/profiling.h",
+        "src/DirectX11/SlotCache.cpp",
+        "src/DirectX11/tests/profiling_generation_regression.cpp",
+        "src/DirectX11/tests/slot_cache_regression.cpp",
+        "docs/DX11-Diagnostics.md"
       ],
-      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "adaptation": "Count calls and slots where DX11 command-list bindings reach native setters, on both immediate and batched paths. Keep the local summary collection and interval reset semantics.",
       "validation": {
-        "inventory": "git diff --name-only a2e2080f^1 a2e2080f",
-        "port": "Pending adaptation and validation."
+        "upstream": "git show a2e2080f",
+        "local": "PASS: MSVC x64 C++17 Release build; ctest --test-dir build/dx11-upstream-dec12 -R dx11_slot_bindings --output-on-failure. Full regression checks disabled collection, row values and next-window reset. WARP Draw compares actual binding counts with batching on and off.",
+        "runtime": "Target game and hardware driver testing deferred by user."
       }
     },
     {
       "sha": "16ed4dafd28a9ef3a7d741ad26fad7ad259eb91e",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "subject": "Add slot cache for shader input bindings",
       "files": [
-        "DirectX11/DirectX11.vcxproj",
-        "DirectX11/DirectX11.vcxproj.filters",
-        "DirectX11/HackerContext.h",
-        "DirectX11/SlotCache.cpp",
-        "DirectX11/SlotCache.h"
+        "src/DirectX11/SlotCache.cpp",
+        "src/DirectX11/SlotCache.h",
+        "src/DirectX11/CMakeLists.txt",
+        "src/DirectX11/tests/slot_cache_regression.cpp"
       ],
-      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "adaptation": "Add a C++17 per-scope cache for six shader stages. Retain COM references, validate ranges and constant-buffer windows, and use native getters when D3D11 can reject or normalize a bind.",
       "validation": {
-        "inventory": "git diff --name-only 16ed4daf^1 16ed4daf",
-        "port": "Pending adaptation and validation."
+        "upstream": "git show 16ed4daf",
+        "local": "PASS: MSVC x64 C++17 Release build; ctest --test-dir build/dx11-upstream-dec12 -R dx11_slot_bindings --output-on-failure. WARP differential checks cover sparse and last slots, six stages, retained COM ownership, whole and windowed constants, invalid batch behavior and rebinding after a conflict.",
+        "runtime": "Target game and hardware driver testing deferred by user."
       }
     },
     {
       "sha": "edd691e43fb1fd9796397c48beb85ded686a1728",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "subject": "Route command list slot access through slot cache",
       "files": [
-        "DirectX11/CommandList.cpp",
-        "DirectX11/CommandList.h"
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h",
+        "src/DirectX11/SlotCache.cpp",
+        "src/DirectX11/tests/slot_cache_regression.cpp",
+        "src/DirectX11/tests/audit_regressions.cpp"
       ],
-      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "adaptation": "Route single, range and optimized batch SRV/CB operations through common setters and the active scope. Preserve the native route when optimization is off, the context is deferred or multithread-protected, or a binding requires native validation.",
       "validation": {
-        "inventory": "git diff --name-only edd691e4^1 edd691e4",
-        "port": "Pending adaptation and validation."
+        "upstream": "git show edd691e4",
+        "candidateRouting": "PASS: dx11_upstream_regression --audit-item P-TO-CANDIDATE with six configurations and optimization off/on. Explicit-hit native PS reads dropped from 8 to 4; both modes kept 4 full checks, 2 pre commands and 2 post commands. P-TO-DRAW-GATE, P-TO-CANDIDATE-PERF and P-TO-CANDIDATE-COST also passed.",
+        "local": "PASS: MSVC x64 C++17 Release build; ctest --test-dir build/dx11-upstream-dec12 -R dx11_slot_bindings --output-on-failure. Real command-list parsing and WARP context readback cover immediate and cached paths, exception prefix, nested calls and protected-context cross-thread rebinding.",
+        "runtime": "Target game and hardware driver testing deferred by user."
       }
     },
     {
       "sha": "ad622ceaf486530beb5ab7880fbef059dadfddec",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "subject": "Track outputs with a generation counter",
       "files": [
-        "DirectX11/CommandList.cpp",
-        "DirectX11/SlotCache.cpp",
-        "DirectX11/SlotCache.h"
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/SlotCache.cpp",
+        "src/DirectX11/SlotCache.h",
+        "src/DirectX11/tests/slot_cache_regression.cpp"
       ],
-      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "adaptation": "Publish previous binds before output changes. Invalidate SRV knowledge by output generation so a subsequent read observes the binding retained by D3D11.",
       "validation": {
-        "inventory": "git diff --name-only ad622cea^1 ad622cea",
-        "port": "Pending adaptation and validation."
+        "upstream": "git show ad622cea",
+        "local": "PASS: MSVC x64 C++17 Release build; ctest --test-dir build/dx11-upstream-dec12 -R dx11_slot_bindings --output-on-failure. WARP compares the SRV observed after an overlapping RTV bind against the native context, then verifies the slot can be rebound after output removal.",
+        "runtime": "Target game and hardware driver testing deferred by user."
       }
     },
     {
       "sha": "c0f2f10e1c973858fa9a10650f5123a97ede047c",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "subject": "Send slot cache once per draw scope",
       "files": [
-        "DirectX11/CommandList.cpp",
-        "DirectX11/CommandList.h",
-        "DirectX11/HackerContext.cpp",
-        "DirectX11/SlotCache.h"
+        "src/DirectX11/CommandList.cpp",
+        "src/DirectX11/CommandList.h",
+        "src/DirectX11/HackerContext.cpp",
+        "src/DirectX11/HackerContext.h",
+        "src/DirectX11/tests/slot_cache_regression.cpp"
       ],
-      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "adaptation": "Share lazy bindings across eligible shader overrides within each pre- or post-draw phase. Preserve native visibility at the draw and command boundaries, including unwinding.",
       "validation": {
-        "inventory": "git diff --name-only c0f2f10e^1 c0f2f10e",
-        "port": "Pending adaptation and validation."
+        "upstream": "git show c0f2f10e",
+        "local": "PASS: MSVC x64 C++17 Release build; ctest --test-dir build/dx11-upstream-dec12 -R dx11_slot_bindings --output-on-failure. A wrapped WARP Draw runs vertex and pixel overrides, reads the resulting pixels, checks both post slots and compares actual native bind counts.",
+        "runtime": "Target game and hardware driver testing deferred by user."
       }
     },
     {
       "sha": "f0862fa91bd70be76841cb53df71db7a981a523a",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "subject": "Defer stale SRV rebinds to the batched flush",
       "files": [
-        "DirectX11/SlotCache.cpp"
+        "src/DirectX11/SlotCache.cpp",
+        "src/DirectX11/tests/slot_cache_regression.cpp"
       ],
-      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "adaptation": "Batch adjacent stale SRV writes only while their values are still valid for the same output generation. Retain native validation of potential conflicts and flush before observable reads.",
       "validation": {
-        "inventory": "git diff --name-only f0862fa9^1 f0862fa9",
-        "port": "Pending adaptation and validation."
+        "upstream": "git show f0862fa9",
+        "local": "PASS: MSVC x64 C++17 Release build; ctest --test-dir build/dx11-upstream-dec12 -R dx11_slot_bindings --output-on-failure. WARP tests cover pending and sparse writes, overlap with a bound render target, release and subsequent rebind. Draw output is compared with batching disabled.",
+        "runtime": "Target game and hardware driver testing deferred by user."
       }
     },
     {
       "sha": "c1a10213b1bdce38b03072dd81625c2c35fe3b3a",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "subject": "Describe deferred stale SRV rebinds",
       "files": [
-        "DirectX11/SlotCache.h"
+        "src/DirectX11/SlotCache.h",
+        "src/DirectX11/SlotCache.cpp"
       ],
-      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "adaptation": "Document the local output-change, stale-binding and flush contract alongside the implementation of f0862fa9.",
       "validation": {
-        "inventory": "git diff --name-only c1a10213^1 c1a10213",
-        "port": "Pending adaptation and validation."
+        "upstream": "git show c1a10213",
+        "local": "PASS: MSVC x64 C++17 Release build; ctest --test-dir build/dx11-upstream-dec12 -R dx11_slot_bindings --output-on-failure. Reviewed declarations and implementation against the output-conflict and rebind regression. This upstream change only documents behavior.",
+        "runtime": "Target game and hardware driver testing deferred by user."
       }
     },
     {
       "sha": "791347b6984aa1f78b521df7b77b09812d03371c",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "subject": "Warn about input/output bind conflicts in INI",
       "files": [
-        "DirectX11/BindHazards.cpp",
-        "DirectX11/BindHazards.h",
-        "DirectX11/DirectX11.vcxproj",
-        "DirectX11/DirectX11.vcxproj.filters",
-        "DirectX11/IniHandler.cpp"
+        "src/DirectX11/BindHazards.cpp",
+        "src/DirectX11/BindHazards.h",
+        "src/DirectX11/IniHandler.cpp",
+        "src/DirectX11/CMakeLists.txt",
+        "src/DirectX11/tests/ini_audit_regression.cpp",
+        "usage/dx11/resource-copy.md"
       ],
-      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "adaptation": "Track definite static resource identities independently in pre and post INI lists. Warn on opposing input/output roles and describe the subresource overlap condition. Preserve command order and runtime binding semantics.",
       "validation": {
-        "inventory": "git diff --name-only 791347b6^1 791347b6",
-        "port": "Pending adaptation and validation."
+        "upstream": "git show 791347b6",
+        "local": "PASS: MSVC x64 C++17 Release build; ctest --test-dir build/dx11-upstream-dec12 -R dx11_slot_bindings --output-on-failure. Actual parser tests verify both bind orders, pre/post isolation, slot replacement and null unbinds; warning text identifies the resource and slots.",
+        "runtime": "Target game and hardware driver testing deferred by user."
       }
     },
     {
       "sha": "8e1bd5f254265b44dbe26c6d3fe4f1c615fad3f5",
-      "status": "pending",
+      "status": "implemented-awaiting-validation",
       "subject": "Reset bind hazards on dynamic and mutated pools",
       "files": [
-        "DirectX11/BindHazards.cpp"
+        "src/DirectX11/BindHazards.cpp",
+        "src/DirectX11/IniHandler.cpp",
+        "src/DirectX11/tests/ini_audit_regression.cpp"
       ],
-      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "adaptation": "Discard uncertain binding identities at dynamic pool accesses, mutated pools, indirect control flow and range operations. Forget static aliases when their custom resource is reassigned.",
       "validation": {
-        "inventory": "git diff --name-only 8e1bd5f2^1 8e1bd5f2",
-        "port": "Pending adaptation and validation."
+        "upstream": "git show 8e1bd5f2",
+        "local": "PASS: MSVC x64 C++17 Release build; ctest --test-dir build/dx11-upstream-dec12 -R dx11_slot_bindings --output-on-failure. Parser regression checks static pool hits and clearing of diagnostic state after dynamic indices, pool mutation, range operations and flow changes.",
+        "runtime": "Target game and hardware driver testing deferred by user."
       }
     },
     {
       "sha": "eee4e2afae0c3b1fd2950572a59e23d6309f7c1d",
-      "status": "pending",
+      "status": "skipped",
       "subject": "Merge pull request #89 from Satan1c/cache/pending-binds",
       "files": [
-        "DirectX11/BindHazards.cpp",
-        "DirectX11/BindHazards.h",
-        "DirectX11/CommandList.cpp",
-        "DirectX11/CommandList.h",
-        "DirectX11/DirectX11.vcxproj",
-        "DirectX11/DirectX11.vcxproj.filters",
-        "DirectX11/HackerContext.cpp",
-        "DirectX11/HackerContext.h",
-        "DirectX11/IniHandler.cpp",
-        "DirectX11/SlotCache.cpp",
-        "DirectX11/SlotCache.h",
-        "DirectX11/profiling.cpp",
-        "DirectX11/profiling.h"
+        "docs/dx11-upstream-sync.json"
       ],
-      "adaptation": "Pending upstream review. This change is outside the DXGI factory hook installation fix.",
+      "adaptation": "The merge joins 9bc9b468 and 8e1bd5f2. All nine PR #89 branch changes are accounted for separately; the merge has no additional resolution to port.",
       "validation": {
-        "inventory": "git diff --name-only eee4e2af^1 eee4e2af",
-        "port": "Pending adaptation and validation."
+        "merge": "git rev-list --parents -n1 eee4e2af; git show --remerge-diff --format= eee4e2af and git show --cc --format= eee4e2af both produced empty diffs."
       }
     }
   ],

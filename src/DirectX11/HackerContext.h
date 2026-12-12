@@ -10,6 +10,7 @@
 #include "TextureUploadTracking.h"
 
 #include "CommandList.h"
+#include "SlotCache.h"
 
 #include "DHash64Gpu.h"
 #include "HackerInputLayout.h"
@@ -37,6 +38,7 @@ struct ShaderOverride;
 
 struct DrawContext
 {
+	std::unique_ptr<SlotCache> slot_cache;
 	ID3D11PixelShader *oldPixelShader;
 	ID3D11VertexShader *oldVertexShader;
 	CommandList *post_commands[5];
@@ -57,6 +59,7 @@ struct DrawContext
 
 struct DispatchContext
 {
+	std::unique_ptr<SlotCache> slot_cache;
 	CommandList *post_commands;
 	DrawCallInfo call_info;
 
