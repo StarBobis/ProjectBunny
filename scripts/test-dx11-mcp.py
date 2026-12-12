@@ -56,6 +56,50 @@ class Mcp:
         return base64.b64decode(self.tool("capture_bytes", capture_id=capture_id)["bytes_base64"])
 
 
+def verify_frame_analysis(mcp, folder):
+    before = mcp.tool("status")
+    assert not before["capture_active"] and before["hunting"] == 1, before
+    mcp.tool("hotkey", action="f8")
+    deadline = time.monotonic() + 3
+    while True:
+        state = mcp.tool("status")
+        root = state["frame_analysis_dir"]
+        if root and root != before["frame_analysis_dir"] and not state["capture_active"]:
+            break
+        assert time.monotonic() < deadline, state
+    files = mcp.tool("frame_analysis_files")["files"]
+    assert "log.txt" in files and any(".buf" in name for name in files), files
+    assert mcp.tool("frame_analysis_read", name="log.txt")["total_bytes"] > 0
+    assert mcp.tool("log_tail", source="f8", lines=1)["lines"]
+    name = next(item for item in files if item.endswith(".buf"))
+    chunk = mcp.tool("frame_analysis_read", name=name, offset=4, length=12)
+    assert chunk["next_offset"] == chunk["total_bytes"] == 16, chunk
+    assert struct.unpack("<3I", base64.b64decode(chunk["bytes_base64"])) == (1, 2, 3)
+    eof = mcp.tool("frame_analysis_read", name=name, offset=16)
+    assert eof["next_offset"] == 16 and not eof["bytes_base64"], eof
+    past_end = mcp.request("tools/call", name="dx11_frame_analysis_read", arguments={"name": name, "offset": 17})
+    assert past_end.get("isError"), past_end
+
+    # Native symlinks fall back to hard links on Windows without symlink privileges.
+    directory = Path(root)
+    rejected = ["../d3dx.ini", "log.txt:stream"]
+    if (directory / name).is_symlink():
+        shared = folder / "FrameAnalysisDeduped"
+        shared.mkdir()
+        (shared / "shared.buf").write_bytes(b"shared")
+        (directory / "shared.buf").symlink_to(shared / "shared.buf")
+        data = mcp.tool("frame_analysis_read", name="shared.buf")
+        assert base64.b64decode(data["bytes_base64"]) == b"shared"
+        (directory / "outside.buf").symlink_to(folder / "d3dx.ini")
+        rejected.append("outside.buf")
+        listing = mcp.tool("frame_analysis_files")
+        assert "shared.buf" in listing["files"] and "outside.buf" not in listing["files"], listing
+        assert listing["total"] == len(files) + 1, listing
+    for invalid in rejected:
+        error = mcp.request("tools/call", name="dx11_frame_analysis_read", arguments={"name": invalid})
+        assert error.get("isError"), (invalid, error)
+
+
 def verify(mcp, pid, folder):
     assert mcp.request("initialize", protocolVersion="2025-06-18")["protocolVersion"] == "2025-06-18"
     assert len(mcp.request("tools/list")["tools"]) >= 15
@@ -83,6 +127,10 @@ def verify(mcp, pid, folder):
     assert capture["type"] == 2 and capture["draw"] == 2, capture
     assert capture["index_range"] == {"offset": 4, "length": 12, "index_width": 4}, capture
     assert struct.unpack("<III", mcp.bytes(exact["id"])) == (1, 2, 3)
+    saved = mcp.tool("capture_save", capture_id=exact["id"])
+    assert Path(saved["path"]).read_bytes() == struct.pack("<III", 1, 2, 3)
+    pending = mcp.tool("capture", kind="ib", hash="12345678", frames=120)
+    assert mcp.tool("capture_cancel", capture_id=pending["id"])["state"] == "cancelled"
     instanced = mcp.tool("capture", kind="ib", draw=3, indexed_range=True)
     capture = mcp.wait_capture(instanced["id"])["capture"]
     assert capture["type"] == 4 and capture["first_index"] == 1, capture
@@ -180,20 +228,19 @@ def verify(mcp, pid, folder):
     expired = mcp.request("tools/call", name="dx11_profiling",
                           arguments={"snapshot_id":whole["snapshot_id"], "length":8192})
     assert expired["structuredContent"]["code"] == "PROFILE_SNAPSHOT_EXPIRED", expired
-    mcp.tool("hotkey", action="f8")
-    deadline = time.monotonic() + 3
-    while True:
-        state = mcp.tool("status")
-        if state["frame_analysis_dir"] and not state["capture_active"]:
-            break
-        assert time.monotonic() < deadline, state
-    files = mcp.tool("frame_analysis_files")["files"]
-    assert "log.txt" in files and any(".buf" in name for name in files), files
-    assert mcp.tool("frame_analysis_read", name="log.txt")["total_bytes"] > 0
+    verify_frame_analysis(mcp, folder)
     blocked = mcp.request("tools/call", name="dx11_hotkey", arguments={"action": "ctrl+alt+f10"})
     assert blocked.get("isError"), blocked
     with (folder / "d3dx.ini").open("a", encoding="ascii") as ini:
         ini.write("\n[KeyMcpReloaded]\nkey=VK_F11\n")
+    # A successful dispatch alone cannot tell us which half of F10 ran.
+    replacement = folder / "ShaderFixes" / (textures["ps_hash"] + "-ps_replace.txt")
+    replacement.write_text("float4 main(): SV_Target { return float4(0, 1, 0, 1); }\n", encoding="ascii")
+    assert mcp.tool("hotkey", action="Hunting.reload_fixes")["dispatched"]
+    log = mcp.tool("log_tail", source="runtime", lines=300)["lines"]
+    assert any("successfully reloaded shader: " + replacement.name in line for line in log), log[-10:]
+    bindings = mcp.tool("hotkeys", offset=48)["bindings"]
+    assert not any(row["id"].lower() == "keymcpreloaded.key" for row in bindings), bindings
     assert mcp.tool("hotkey", action="f10")["dispatched"]
     bindings = mcp.tool("hotkeys", offset=48)["bindings"]
     assert any(row["id"].lower() == "keymcpreloaded.key" for row in bindings), bindings
@@ -233,10 +280,11 @@ def main(harness, dll):
         lists = [f"CommandListMcpProfilingLongNameForPagedSnapshots{index:04d}" for index in range(700)]
         profile_runs = "".join(f"run={name}\n" for name in lists)
         profile_lists = "".join(f"[{name}]\n$mcp_profile_tick = $mcp_profile_tick + 1\n" for name in lists)
+        (folder / "ShaderFixes").mkdir()
         (folder / "d3dx.ini").write_text(
-            "[Logging]\ncalls=1\n[System]\nmcp_enabled=1\nallow_platform_update=1\n"
-            "[Rendering]\ntrack_region_hashes=1\n"
-            "[Hunting]\nhunting=1\nanalyse_frame=VK_F8\nanalyse_options=dump_ib buf\nmonitor_performance_interval=0.01\n"
+            "[Logging]\nlog_level=info\nunbuffered=1\n[System]\nmcp_enabled=1\nallow_platform_update=1\n"
+            "[Rendering]\ntrack_region_hashes=1\noverride_directory=ShaderFixes\n"
+            "[Hunting]\nhunting=1\nanalyse_frame=VK_F8\nanalyse_options=dump_ib buf symlink\nmonitor_performance_interval=0.01\n"
             "[KeyMcpFixture]\nkey=VK_F12\n"
             "[Constants]\nglobal $mcp_profile_tick = 0\n"
             "[ResourceMcpPending]\ntype=Buffer\nformat=R32_UINT\nbyte_width=16\n"
@@ -253,8 +301,8 @@ def main(harness, dll):
                                         "[numthreads(1,1,1)] void main() { output[0] = 99; }", encoding="ascii")
         with subprocess.Popen([str(harness), "--mcp-live", str(copy)], cwd=folder) as game:
             try:
-                with subprocess.Popen([sys.executable, str(BRIDGE), "--pid", str(game.pid)], stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE, encoding="utf-8") as server:
+                command = [sys.executable, str(BRIDGE), "--pid", str(game.pid), "--output-dir", str(folder)]
+                with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8") as server:
                     try:
                         verify(Mcp(server), game.pid, folder)
                     finally:
@@ -301,6 +349,9 @@ def main(harness, dll):
 
 
 def verify_monitor(mcp, harness, dll, folder):
+    from dx11_mcp_monitor import Monitor, Transport
+
+    transport = Transport()
     start = mcp.tool("monitor_start", target_exe=harness.name, stall_ms=450)
     assert start["state"] == "monitoring", start
     assert start["stall_ms"] == 450 and start["present_stall_ms"] == 2000, start
@@ -312,12 +363,22 @@ def verify_monitor(mcp, harness, dll, folder):
         "[Hunting]\nhunting=2\n", encoding="ascii")
     cursor = start["next_seq"]
 
-    def until(pid, condition):
+    def poll_game(game, **args):
+        # The transport retains earlier launches, including exited processes with a reused PID.
+        started = transport.creation_time(int(game._handle))
+        assert started, game.pid
+        result = mcp.tool("monitor_poll", pid=game.pid, **args)
+        for field in ("sessions", "events"):
+            assert all(item["pid"] == game.pid for item in result[field]), result[field]
+            result[field] = [item for item in result[field] if item["process_start"] == started]
+        return result
+
+    def until(game, condition):
         nonlocal cursor
         deadline = time.monotonic() + 8
         records = []
         while time.monotonic() < deadline:
-            result = mcp.tool("monitor_poll", after_seq=cursor, limit=256, wait_ms=150, pid=pid)
+            result = poll_game(game, after_seq=cursor, limit=256, wait_ms=150)
             cursor = result["next_seq"]
             records.extend(result["events"])
             if condition(result, records):
@@ -326,7 +387,7 @@ def verify_monitor(mcp, harness, dll, folder):
 
     with subprocess.Popen([str(harness), "--mcp-pre-present-crash", str(copied)], cwd=folder) as game:
         try:
-            data = until(game.pid, lambda reply, _: any(s["state"] == "no_progress" and
+            data = until(game, lambda reply, _: any(s["state"] == "no_progress" and
                          s["phase"] == "d3d11_device_ready" for s in reply["sessions"]))
             assert any(item["kind"] == "attach" and item["detail"] == 0 for item in data), data[:5]
             assert any(item["kind"] == "info" and "successfully initialized" in item["message"] for item in data)
@@ -334,19 +395,19 @@ def verify_monitor(mcp, harness, dll, folder):
             assert game.pid not in mcp.tool("discover")["pids"]
             (folder / "crash").touch()
             game.wait(timeout=5)
-            data = until(game.pid, lambda _, records: any(item["kind"] == "process_exit" for item in records))
+            data = until(game, lambda _, records: any(item["kind"] == "process_exit" for item in records))
             assert next(item for item in data if item["kind"] == "process_exit")["exit_code"] == 0xC0000005
         finally:
             if game.poll() is None:
                 game.kill()
                 game.wait()
-        retained = mcp.tool("monitor_poll", pid=game.pid, after_seq=0, limit=256)
+        retained = poll_game(game, after_seq=0, limit=256)
         assert retained["sessions"][0]["state"] == "exited" and retained["events"][0]["kind"] == "attach"
 
     with subprocess.Popen([str(harness), "--mcp-instant-crash", str(copied)], cwd=folder) as game:
         try:
             game.wait(timeout=5)
-            data = until(game.pid, lambda _, records: any(item["kind"] == "process_exit" for item in records))
+            data = until(game, lambda _, records: any(item["kind"] == "process_exit" for item in records))
             assert game.returncode == 0xC0000005
             assert any(item["kind"] == "attach" and item["detail"] == 0 for item in data)
             assert any(item["kind"] == "phase" and item["message"] == "dll_attached" for item in data)
@@ -358,10 +419,9 @@ def verify_monitor(mcp, harness, dll, folder):
 
     with subprocess.Popen([str(harness), "--mcp-live", str(copied)], cwd=folder) as game:
         try:
-            data = until(game.pid, lambda reply, _: any(s["state"] == "presenting" for s in reply["sessions"]))
+            data = until(game, lambda reply, _: any(s["state"] == "presenting" for s in reply["sessions"]))
             present = next(item for item in data if item["kind"] == "present")
             # Exercise recovery from a real producer event with its original attach omitted.
-            from dx11_mcp_monitor import Monitor, Transport
             reader = Monitor()
             reader.transport = Transport()
             reader.target_exe = harness.name.casefold()
@@ -376,14 +436,14 @@ def verify_monitor(mcp, harness, dll, folder):
             deadline = time.monotonic() + 2.3
             frames = set()
             while time.monotonic() < deadline:
-                snapshot = mcp.tool("monitor_poll", pid=game.pid, after_seq=cursor, wait_ms=100)
+                snapshot = poll_game(game, after_seq=cursor, wait_ms=100)
                 cursor = snapshot["next_seq"]
                 current, = snapshot["sessions"]
                 assert current["state"] == "presenting" and current["stall_threshold_ms"] == 2000, current
                 frames.add(current["last_frame"])
             assert len(frames) >= 2, frames
             (folder / "pause-present").touch()
-            until(game.pid, lambda reply, _: any(s["state"] == "no_progress" and
+            until(game, lambda reply, _: any(s["state"] == "no_progress" and
                   s["stall_threshold_ms"] == 2000 for s in reply["sessions"]))
         finally:
             (folder / "stop").touch()
@@ -392,7 +452,7 @@ def verify_monitor(mcp, harness, dll, folder):
             except subprocess.TimeoutExpired:
                 game.kill()
                 game.wait()
-        data = until(game.pid, lambda _, records: any(item["kind"] == "process_exit" for item in records))
+        data = until(game, lambda _, records: any(item["kind"] == "process_exit" for item in records))
         assert next(item for item in data if item["kind"] == "process_exit")["exit_code"] == 0
 
     assert mcp.tool("monitor_stop")["state"] == "stopped"
@@ -678,6 +738,8 @@ def verify_provenance(mcp, pid):
 
     ib_capture = mcp.tool("capture", kind="ib", indexed_range=True)
     ib = mcp.wait_capture(ib_capture["id"])["capture"]["buffer"]
+    pending = mcp.tool("resource_trace", ib_hash=ib["resource_hash"], frames=120)
+    assert mcp.tool("resource_trace_cancel", trace_id=pending["trace_id"])["state"] == "cancelled"
     for malformed in ("12", [], [None], [ib["resource_hash"], ib["resource_hash"]]):
         invalid = mcp.request("tools/call", name="dx11_resource_trace", arguments={"ib_hashes": malformed})
         assert invalid.get("isError") and invalid["structuredContent"]["code"] == "TRACE_SELECTOR_INVALID", invalid

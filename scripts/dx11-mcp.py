@@ -288,7 +288,9 @@ class Bridge:
         self.add("status", "Read live DX11 frame, Hunting and F8 capture state.", lambda p: p.request("STATUS"))
         self.add("hotkeys", "List the active INI action IDs and their configured key bindings, including mod keys.",
                  lambda p, offset=0: p.request("KEYS", offset), paging)
-        self.add("hotkey", "Invoke a registered action by ID. Aliases include F10, F8, Ctrl+F9 and Ctrl+Alt+F10.",
+        self.add("hotkey", "F10 dispatches Hunting.reload_config and Hunting.reload_fixes. Use either ID alone "
+                 "for a single action. F8 needs Hunting mode 1. Check status for a new, completed F8 directory. "
+                 "Ctrl+F9 cycles profiling. Ctrl+Alt+F10 clears persistent settings and requires confirm_wipe.",
                  self.hotkey, {"action": string("INI action ID or supported shortcut alias."),
                                "phase": choice("Emit a press, release, or both. F8 hold uses explicit press/release.",
                                                "tap", "press", "release", default="tap"),
@@ -383,7 +385,7 @@ class Bridge:
                                  "lines": integer("Lines to return.", 1, 300, 100)})
         self.add("frame_analysis_files", "List files from the current native F8 directory for fallback.",
                  self.analysis_files, paging)
-        self.add("frame_analysis_read", "Read a chunk of a file from the current native F8 directory.",
+        self.add("frame_analysis_read", "Read a file by its listed F8 name, including native deduplicated links.",
                  self.analysis_read, {"name": string("File name from frame_analysis_files."), **paging,
                                       "length": integer("Bytes in one chunk.", 1, CHUNK, CHUNK)}, ("name",))
 
@@ -573,12 +575,31 @@ class Bridge:
         return {**capture, "path": str(path)}
 
     @staticmethod
+    def analysis_directory(state):
+        root = state["frame_analysis_dir"]
+        if not root:
+            raise PipeError("No native F8 capture directory is available.")
+        return Path(root).resolve(strict=True)
+
+    @staticmethod
+    def analysis_path(directory, name):
+        if Path(name).name != name or ":" in name:
+            raise ValueError("Use a file name from frame_analysis_files.")
+        path = (directory / name).resolve(strict=True)
+        # FrameAnalysisContext::get_deduped_dir uses the sibling store for share_dupes.
+        # Compare the resolved file to literal locations so a redirected store cannot expand access.
+        allowed = (directory, directory / "deduped", directory.parent / "FrameAnalysisDeduped")
+        if path.parent not in allowed or ":" in path.name or not path.is_file():
+            raise ValueError("The requested F8 file is outside the capture or its deduplicated stores.")
+        return path
+
+    @staticmethod
     def log_tail(pipe, source="runtime", lines=100):
         state = pipe.request("STATUS")
-        root = state["frame_analysis_dir"]
-        if source == "f8" and not root:
-            raise PipeError("No native F8 capture directory is available.")
-        path = Path(root) / "log.txt" if source == "f8" else Path(state["log_path"])
+        if source == "f8":
+            path = Bridge.analysis_path(Bridge.analysis_directory(state), "log.txt")
+        else:
+            path = Path(state["log_path"])
         with path.open("rb") as stream:
             size = stream.seek(0, os.SEEK_END)
             stream.seek(max(0, size - 65536))
@@ -587,23 +608,26 @@ class Bridge:
 
     @staticmethod
     def analysis_files(pipe, offset=0):
-        root = pipe.request("STATUS")["frame_analysis_dir"]
-        if not root:
-            raise PipeError("No native F8 capture directory is available.")
-        files = sorted(path.name for path in Path(root).iterdir() if path.is_file())
-        return {"directory": root, "total": len(files), "files": files[offset:offset + 128]}
+        state = pipe.request("STATUS")
+        directory = Bridge.analysis_directory(state)
+        files = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    try:
+                        Bridge.analysis_path(directory, entry.name)
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+                elif not entry.is_file(follow_symlinks=False):
+                    continue
+                files.append(entry.name)
+        files.sort()
+        return {"directory": state["frame_analysis_dir"], "total": len(files), "files": files[offset:offset + 128]}
 
     @staticmethod
     def analysis_read(pipe, name, offset=0, length=CHUNK):
-        root = pipe.request("STATUS")["frame_analysis_dir"]
-        if not root:
-            raise PipeError("No native F8 capture directory is available.")
-        directory = Path(root).resolve(strict=True)
-        if Path(name).name != name or ":" in name:
-            raise ValueError("Use a file name from frame_analysis_files.")
-        path = (directory / name).resolve(strict=True)
-        if path.parent != directory or not path.is_file():
-            raise ValueError("The requested F8 file is outside the capture directory.")
+        directory = Bridge.analysis_directory(pipe.request("STATUS"))
+        path = Bridge.analysis_path(directory, name)
         with path.open("rb") as stream:
             size = stream.seek(0, os.SEEK_END)
             if offset > size:
