@@ -2136,6 +2136,7 @@ public:
 	std::wstring iniNamespace;
 	uint32_t hash = 0;
 	std::shared_ptr<const TextureDimensionMatch> dimensions;
+	float filterIndex = migoto::UnsetShaderFilterIndex;
 	bool handlingSkip = false;
 	std::wstring indexBufferResource;
 	std::map<uint32_t, std::wstring> vertexBufferResources;
@@ -2851,6 +2852,8 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				config.matchPriority = *priority;
 				config.hasMatchPriority = true;
 			}
+			if (const auto *filter = section.FindFirstSetting(L"filter_index"))
+				config.filterIndex = ReadShaderFilterIndex(*filter, warnings, context);
 			(*textureOverrides)[config.hash].push_back(std::move(config));
 		}
 	}
@@ -3045,7 +3048,6 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 		const auto read = [&](const IniEntry *entry) {
 			return ReadStaticIntegerSetting(entry, huntingMode, &declarations, &warnings).value_or(-1);
 		};
-		const auto *width = section.FindFirstSetting(L"width");
 		const auto *array = section.FindFirstSetting(L"array");
 		ResourceConfig config;
 		config.colorSpace = automatic;
@@ -3069,7 +3071,8 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 			if (config.matchFormat == UINT32_MAX)
 				warnings.push_back(L"Unknown " + matchFormat->key + L"=" + matchFormat->value + L" in [" + config.originalSection + L"]");
 		}
-		config.textureWidth = read(width);
+		const int width = read(section.FindFirstSetting(L"width"));
+		config.textureWidth = width;
 		config.textureHeight = read(section.FindFirstSetting(L"height"));
 		config.textureMipLevels = read(section.FindFirstSetting(L"mips"));
 		const auto slices = ReadStaticIntegerSetting(array, huntingMode, &declarations, &warnings);
@@ -3091,8 +3094,12 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 			}
 			return static_cast<uint32_t>(value);
 		};
-		const auto *byteWidth = section.FindFirstSetting(L"byte_width");
-		const auto bytes = bufferSize(byteWidth);
+		// DX12 accepts width as a buffer fallback. A DX11 byte_width, even zero, takes precedence.
+		const auto bytes = bufferSize(section.FindFirstSetting(L"byte_width"));
+		if (bytes || width >= 0) {
+			config.byteWidth = bytes.value_or(static_cast<uint32_t>(width));
+			config.hasByteWidth = true;
+		}
 		if (const auto stride = bufferSize(section.FindFirstSetting(L"stride"))) {
 			config.stride = *stride;
 			config.hasStride = true;
@@ -3143,12 +3150,6 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 				}
 				config.hasArraySize = value != UINT32_MAX;
 				config.arraySize = config.hasArraySize ? value : 0;
-			} else if (&entry == byteWidth && bytes) {
-				config.byteWidth = *bytes;
-				config.hasByteWidth = true;
-			} else if (&entry == width && static_cast<int32_t>(config.textureWidth) >= 0) {
-				config.byteWidth = config.textureWidth;
-				config.hasByteWidth = true;
 			}
 		}
 
@@ -3211,8 +3212,12 @@ struct ShaderRegexEdits {
 			return word;
 		};
 		const auto linkage = takeWord();
-		if (linkage == "internal")
-			return takeWord() == "constant" && !value.empty();
+		if (linkage == "internal") {
+			auto storage = takeWord();
+			if (storage == "addrspace(0)")
+				storage = takeWord();
+			return (storage == "constant" || storage == "global") && !value.empty();
+		}
 		// DXC represents HLSL groupshared storage as an external TGSM global.
 		return linkage == "external" && takeWord() == "addrspace(3)" && takeWord() == "global" && !value.empty();
 	}

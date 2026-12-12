@@ -4,6 +4,7 @@
 #include "DX12CustomCompute.h"
 #include "Core/DX12DirectDrawConfig.h"
 #include "Core/DX12RecordingVariants.h"
+#include "Core/Models/DX12ShaderStageAccess.h"
 #include "Runtime/DX12GpuTimeline.h"
 #include "IaBufferElementCount.h"
 #include <string_view>
@@ -877,6 +878,22 @@ struct CachedPassLayout
 	DX12DirectDrawPassLayout layout;
 };
 
+const DX12RootSignatureSummary *GraphicsSrvLayout(ID3D12RootSignature *root)
+{
+	if (!root)
+		return nullptr;
+	static thread_local ComPtr<ID3D12RootSignature> cachedRoot;
+	static thread_local DX12RootSignatureSummary layout;
+	if (cachedRoot.Get() != root) {
+		if (!DX12GetRootSignatureSummary(root, &layout) || !layout.parsed) {
+			cachedRoot.Reset();
+			return nullptr;
+		}
+		cachedRoot = root;
+	}
+	return &layout;
+}
+
 void TraceDirectTexturePass(const DX12SimulateContext *state, UINT slot, D3D12_SHADER_VISIBILITY stage,
 	const char *result)
 {
@@ -942,6 +959,13 @@ DX12DirectDrawPassLayout DX12GetDirectDrawPassLayout(ID3D12PipelineState *pipeli
 	return entry.layout;
 }
 
+bool DX12GraphicsSrvStageDenied(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage)
+{
+	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+	const auto *layout = state ? GraphicsSrvLayout(state->graphicsRootSignature) : nullptr;
+	return layout && (layout->flags & DX12ShaderStageAccess(stage).second);
+}
+
 bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const Bunny::CommandListTarget &target, const std::wstring &resourceName, UINT64 generation,
 	std::shared_ptr<DX12DirectDrawPatchList> &patches)
@@ -955,8 +979,7 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 	if (!device || target.kind != Bunny::CommandListTargetKind::ShaderResource ||
 		(target.stage != Bunny::CommandListShaderStage::Pixel && target.stage != Bunny::CommandListShaderStage::Vertex))
 		return false;
-	const auto stage = target.stage == Bunny::CommandListShaderStage::Pixel ?
-		D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX;
+	const auto [stage, denied] = DX12ShaderStageAccess(target.stage);
 	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
 	const auto reject = [&](const char *reason) {
 		TraceDirectTexturePass(state, target.slot, stage, reason);
@@ -970,20 +993,16 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 			state->cbvSrvUavHeap->GetDesc().NumDescriptors : 0);
 	if (!logicalCount)
 		return reject("heap_not_reserved");
-	static thread_local ComPtr<ID3D12RootSignature> cachedRoot;
-	static thread_local DX12RootSignatureSummary layout;
-	if (cachedRoot.Get() != state->graphicsRootSignature) {
-		if (!DX12GetRootSignatureSummary(state->graphicsRootSignature, &layout) || !layout.parsed) {
-			cachedRoot.Reset();
-			return reject("root_layout_unavailable");
-		}
-		cachedRoot = state->graphicsRootSignature;
-	}
+	const auto *layout = GraphicsSrvLayout(state->graphicsRootSignature);
+	if (!layout)
+		return reject("root_layout_unavailable");
+	if (layout->flags & denied)
+		return reject("stage_access_denied");
 	const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	const UINT64 heapStart = state->cbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart().ptr;
 	DX12CurrentShaderResourceBinding binding;
 	bool slotDeclared = false;
-	for (const auto &parameter : layout.parameters) {
+	for (const auto &parameter : layout->parameters) {
 		if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
 			(parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
 			parameter.shaderVisibility != stage) ||

@@ -1453,6 +1453,39 @@ const std::vector<DX12ResolvedGraphicsSrvBinding> *DX12CommandListExecutor::Reso
 	return &scratch;
 }
 
+float DX12CommandListExecutor::ReadTextureFilter(Bunny::CommandListShaderStage stage, unsigned slot, bool candidateOnly)
+{
+	observedDynamicCommandState = true;
+	const auto &call = mVm.call;
+	const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
+	if (!mCommandList || !snapshot || stage == Bunny::CommandListShaderStage::Compute || call.type == DrawCall::Invalid ||
+		call.type == DrawCall::Dispatch || call.type == DrawCall::DispatchIndirect)
+		return candidateOnly ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+
+	const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
+	const DX12TextureFilterQuery query{*snapshot, target, call, candidateOnly};
+	const DX12TextureOverrideTargetCacheKey key{static_cast<UINT>(target.kind), static_cast<UINT>(stage), slot};
+	const auto assigned = mShaderResourceOverrideBindingsByTarget.find(key);
+	if (assigned != mShaderResourceOverrideBindingsByTarget.end()) {
+		// Logical assignments remain available to custom shaders even when
+		// the game's root signature denies the stage.
+		if (DX12GraphicsSrvStageDenied(mCommandList, stage))
+			return query.Unbound();
+		return query.Resolved(assigned->second.bindings);
+	}
+	if (mOrderedGraphicsSrvPatches) {
+		// Direct batches can retain a replacement without a logical descriptor.
+		for (const auto &patch : *mOrderedGraphicsSrvPatches) {
+			if (!patch.textureView || !OrderedPatchMatches(patch, target))
+				continue;
+			if (!patch.textureView->resource)
+				return query.Unbound();
+			return query.Resolved({ResolveTextureViewBinding(target, *patch.textureView)});
+		}
+	}
+	return query.Observed(mDevice, mCommandList);
+}
+
 bool DX12CommandListExecutor::ReadDrawHasOverride()
 {
 	observedDynamicCommandState = true;

@@ -1170,7 +1170,7 @@ unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UI
 			if (action.key.starts_with(prefix))
 				return Parser::BindingProperties(action.key.substr(prefix.size()), readIaSlots);
 	} else if (action.kind == Kind::VariableAssignment || action.kind == Kind::LocalVariableAssignment ||
-		action.kind == Kind::SetShaderConstant) {
+		action.kind == Kind::PostVariableAssignment || action.kind == Kind::SetShaderConstant) {
 		return Parser::BindingProperties(action.value, readIaSlots);
 	}
 	unsigned stages = action.inputLayout ? Parser::BindingProperties(action.inputLayout->indexExpression, readIaSlots) : 0;
@@ -2289,6 +2289,9 @@ bool DX12ModRuntimeLoad(
 		compiledCommandListPlans,
 		compiledTextureOverridePlans,
 		compiledShaderOverridePlans, frameLimits);
+	// Only exact filters consume the texture hash cache maintained on copies.
+	if (commandExecutionRuntimeSnapshot->textureOverridesByHash.empty())
+		requirements.bindingProperties &= ~MigotoCommandVmUtils::TextureFilterProperty;
 	hasIaResidentStateRequirements |= commandExecutionRuntimeSnapshot->independentIndexedRanges != 0;
 	BuildDx12PreSkinTextureOverrideIndex(
 		textureOverrides, textureOverrideSectionIds, *commandExecutionRuntimeSnapshot,

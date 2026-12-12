@@ -383,6 +383,9 @@ public:
 			return DX12ReadBoundShaderFilter(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, stage);
 		};
 		mVm.drawContext = this;
+		mVm.textureFilter = [](void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, bool candidateOnly) {
+			return static_cast<DX12CommandListExecutor *>(context)->ReadTextureFilter(stage, slot, candidateOnly);
+		};
 		mVm.drawHasOverride = [](void *context) {
 			return static_cast<DX12CommandListExecutor *>(context)->ReadDrawHasOverride();
 		};
@@ -842,7 +845,7 @@ public:
 			return;
 		std::vector<DX12CurrentShaderResourceBinding> native;
 		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList, false,
-			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &native))
+			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &native, DX12ShaderStageAccess(target.stage).second))
 			return;
 		std::vector<DX12DrawSrvPatchRequest> requests;
 		const bool pixel = target.stage == Bunny::CommandListShaderStage::Pixel;
@@ -889,7 +892,7 @@ public:
 		const auto discardSlotPatch = [&] {
 			if (!graphicsSrv)
 				return;
-			const auto matches = [&target](const auto &p) { return OrderedPatchMatches(p, target); };
+			const auto matches = [this, &target](const auto &p) { return OrderedPatchMatches(p, target); };
 			if (mOrderedGraphicsSrvPatches && std::any_of(mOrderedGraphicsSrvPatches->begin(), mOrderedGraphicsSrvPatches->end(), matches))
 				std::erase_if(WritableOrderedSrvPatches(), matches);
 		};
@@ -916,7 +919,11 @@ public:
 		if (graphicsSrv && useLayoutDirectSrv && mReplacement) {
 			const bool queued = DX12QueueDirectDrawTexture(mDevice, mCommandList, target, source,
 				mReloadGeneration, mOrderedGraphicsSrvPatches);
-			if (queued || !preserveSrvOnNull) {
+			// A denied game stage may still supply a logical input to a custom
+			// shader. Resolve that input through the ordinary assignment path.
+			if (queued || !DX12GraphicsSrvStageDenied(mCommandList, target.stage)) {
+				if (!queued && preserveSrvOnNull)
+					return false;
 				if (!queued)
 					discardSlotPatch();
 				if (target.stage == Bunny::CommandListShaderStage::Pixel) {
@@ -929,8 +936,8 @@ public:
 					InvalidateGraphicsSrvBindingCaches();
 					InvalidateTargetCaches();
 				}
+				return queued;
 			}
-			return queued;
 		}
 		std::vector<DX12ResolvedGraphicsSrvBinding> resolvedBindings;
 		std::shared_ptr<const DX12TextureView> drawTexture;
@@ -1457,6 +1464,7 @@ public:
 	}
 
 	bool ReadDrawHasOverride();
+	float ReadTextureFilter(Bunny::CommandListShaderStage stage, unsigned slot, bool candidateOnly);
 	bool SlotHasDrawOverride(const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target);
 	const std::vector<DX12ResolvedGraphicsSrvBinding> *ResolveTargetBindings(
 		const DX12CommandExecutionRuntimeSnapshot &snapshot, const Bunny::CommandListTarget &target,
@@ -1958,12 +1966,13 @@ public:
 	// Phase 3 capture mode: "ResourceX = ref ps-tN"/"ref vs-tN" executed at
 	// draw time snapshots the texture currently bound at that slot into the
 	// placeholder resource X (live reference, see DX12DrawTextureCaptureUtils).
-	static bool OrderedPatchMatches(const DX12ModIaReplacement::DrawSrvTablePatch &patch,
-		const Bunny::CommandListTarget &target)
+	bool OrderedPatchMatches(const DX12ModIaReplacement::DrawSrvTablePatch &patch,
+		const Bunny::CommandListTarget &target) const
 	{
 		const auto stage = DX12ShaderStageAccess(target.stage).first;
 		return !patch.compute && (patch.layoutOnlyStage == D3D12_SHADER_VISIBILITY_ALL || patch.layoutOnlyStage == stage) &&
-			DescriptorBindingMatchesTarget(patch.binding, target);
+			DescriptorBindingMatchesTarget(patch.binding, target) &&
+			!DX12GraphicsSrvStageDenied(mCommandList, target.stage);
 	}
 
 	const D3D12_VERTEX_BUFFER_VIEW *VertexViewForRegion(unsigned slot, ID3D12Resource *&allocation) const;
@@ -2027,7 +2036,7 @@ public:
 		}
 		std::vector<DX12CurrentShaderResourceBinding> bindings;
 		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList, false,
-			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &bindings))
+			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &bindings, DX12ShaderStageAccess(target.stage).second))
 			return false;
 		for (const auto &binding : bindings) {
 			if (binding.hasDescriptor && DescriptorBindingMatchesTarget(binding, target) &&

@@ -23,7 +23,8 @@ enum DX12ModHotPathFlagBits : UINT32
 	DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY = 1u << 11,
 	DX12_MOD_HOT_COMPUTE_SRV_PROPERTY = 1u << 12,
 	DX12_MOD_HOT_IA_PROPERTY = 1u << 13,
-	DX12_MOD_HOT_IA_BUFFER_REGION = 1u << 14
+	DX12_MOD_HOT_IA_BUFFER_REGION = 1u << 14,
+	DX12_MOD_HOT_TEXTURE_FILTER_HASH = 1u << 15
 };
 UINT32 DX12ModGetHotPathFlags();
 // Owned by the draw-SRV deferred restore (DX12DrawSrvReplacementUtils.h):
@@ -81,6 +82,7 @@ public:
 	static constexpr UINT64 FLAG_COMPUTE_SRV_PROPERTY = 1ull << 18;
 	static constexpr UINT64 FLAG_IA_PROPERTY = 1ull << 19;
 	static constexpr UINT64 FLAG_IA_BUFFER_REGION = 1ull << 20;
+	static constexpr UINT64 FLAG_TEXTURE_FILTER_HASH = 1ull << 21;
 	// Odd epochs mean that the stage has been observed continuously since its last activation.
 	inline static std::atomic<UINT64> iaPropertyEpoch{};
 	inline static std::atomic<UINT64> srvPropertyEpoch[2]{};
@@ -110,6 +112,7 @@ public:
 		bool iaBufferRegion = false;
 		bool dispatchBindings = false;
 		bool textureCapture = false;
+		bool textureFilterHash = false;
 		bool storeCbv = false;
 		bool graphicsSrvProperty = false, computeSrvProperty = false, iaProperty = false;
 
@@ -142,6 +145,7 @@ public:
 			state.graphicsSrvProperty = (modFlags & DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY) != 0;
 			state.computeSrvProperty = (modFlags & DX12_MOD_HOT_COMPUTE_SRV_PROPERTY) != 0;
 			state.textureCapture = (modFlags & DX12_MOD_HOT_TEXTURE_CAPTURE) != 0;
+			state.textureFilterHash = (modFlags & DX12_MOD_HOT_TEXTURE_FILTER_HASH) != 0;
 			state.storeCbv = (modFlags & DX12_MOD_HOT_STORE_CBV) != 0;
 			return state;
 		}
@@ -187,6 +191,8 @@ public:
 				flags |= FLAG_COMPUTE_SRV_PROPERTY;
 			if (textureCapture)
 				flags |= FLAG_TEXTURE_CAPTURE;
+			if (textureFilterHash)
+				flags |= FLAG_TEXTURE_FILTER_HASH;
 			if (storeCbv)
 				flags |= FLAG_STORE_CBV;
 			return flags;
@@ -330,7 +336,7 @@ public:
 			FLAG_HUNT_ENABLED |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE |
-			FLAG_SHADER_DESCRIPTOR_TRACK) ||
+			FLAG_SHADER_DESCRIPTOR_TRACK | FLAG_TEXTURE_FILTER_HASH) ||
 			// With logical descriptors off, fixed slots use root layout and
 			// Mod resources. No rule can consume a native texture content hash.
 			(HasAnyFlag(flags, FLAG_DRAW_SRV_SLOT_REPLACEMENT) && DX12StageGates::CompleteLogicalViews());

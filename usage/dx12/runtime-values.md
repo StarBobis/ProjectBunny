@@ -6,7 +6,8 @@
 | `frame_number` | 帧号从 0 开始，每次主交换链正式 Present 返回后加 1 |
 | `frame_time` | 相邻两次正式 Present 入口之间的秒数，第一次从 DLL 启动起算 |
 | `fps` | 按 DX11 算法平滑后的帧率，收到两个有效时间点后开始有值 |
-| `draw_type` | `DrawInstanced` 为 3，`DrawIndexedInstanced` 为 4，直接 `Dispatch` 的普通计算覆盖和计算蒙皮覆盖均为 8 |
+| `draw_type` | `DrawInstanced` 为 3，`DrawIndexedInstanced` 为 4，直接 `Dispatch` 为 8。计算蒙皮覆盖命中已登记的间接派发时为 9 |
+| `indirect_offset` | 计算蒙皮覆盖命中已登记的间接派发时，读取参数缓冲区中命令数组的起始字节偏移。直接调用、未知签名及调用之外均为 0 |
 | `thread_group_count_x`、`thread_group_count_y`、`thread_group_count_z` | 当前直接派发在三个方向上的原始线程组数 |
 | `vertex_count`、`index_count` | 当前绘制每个实例的顶点数或索引数，另一项为 0 |
 | `instance_count`、`first_instance` | 当前绘制的实例数和起始实例 |
@@ -44,7 +45,11 @@
 
 各个列表独立计数。对同一对象调用 Reset、ClearState、Present、执行 bundle、重复提交已有列表或按 F10 重载配置时，先前录制的次数仍然保留。新建列表从零开始。独立 Present、按键回调等没有当前游戏录制列表的命令读到 NaN。该值按录制时的 API 调用顺序计算。
 
-`ExecuteIndirect` 的签名已登记且以 Draw、DrawIndexed 或 Dispatch 结束时，各计一次调用，包括参数或计数缓冲指定零次执行的情形。签名类型未知、网格绘制和光线追踪不计入。间接参数与 GPU 实际执行数另计。
+`ExecuteIndirect` 的签名已登记且以 Draw、DrawIndexed 或 Dispatch 结束时，各计一次调用，包括参数或计数缓冲指定零次执行的情形。签名类型未知、网格绘制和光线追踪不计入。
+
+游戏的 `ExecuteIndirect` 命中计算蒙皮 TextureOverride 时，段内的普通赋值和 `post` 赋值每次录制调用各执行一次。已登记且以 Dispatch 结束的签名返回 `draw_type = 9`，无法识别的签名返回 0。三个 `thread_group_count_*` 均为 0，表示录制时无法获取组数。GPU 仍从游戏的参数和计数缓冲区读取实际工作量。普通计算和图形 ShaderOverride 暂不执行间接调用的命令列表。
+
+`indirect_offset` 取自游戏传入的 `ArgumentBufferOffset`，与计数缓冲区的偏移无关。即使一次调用包含多条命令，读取的也是整个数组的起点。表达式将 64 位字节偏移转换为 float32，较大的偏移可能发生舍入。
 
 游戏直接命令列表中的 Draw 和 Dispatch 覆盖可以读取 `scissor0_left` 到 `scissor15_bottom`。索引范围为 0–15，省略索引时使用 0。未绑定的矩形和无游戏命令列表的独立命令返回 0。Reset 和 ClearState 清除当前列表的记录。
 

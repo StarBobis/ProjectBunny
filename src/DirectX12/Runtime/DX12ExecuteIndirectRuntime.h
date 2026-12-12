@@ -141,6 +141,7 @@ public:
 	static void Execute(
 		ID3D12GraphicsCommandList *commandList,
 		ID3D12CommandSignature *commandSignature,
+		bool dispatch,
 		UINT maxCommandCount,
 		ID3D12Resource *argumentBuffer,
 		UINT64 argumentBufferOffset,
@@ -162,6 +163,11 @@ public:
 		PreSkinProbe &probe = ScratchProbe();
 		MigotoCommandVmUtils::State vm;
 		vm.callNumbers = DX12CommandListRuntime::GetCallNumbers(commandList);
+		// One VM per API call. The GPU supplies the actual group sizes at execution.
+		if (dispatch) {
+			vm.call.type = DrawCall::DispatchIndirect;
+			vm.call.IndirectOffset = argumentBufferOffset;
+		}
 		PreparePreSkinProbe(commandList, &probe, vm);
 
 		if (originalExecuteIndirect) {

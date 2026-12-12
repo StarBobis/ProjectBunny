@@ -80,14 +80,14 @@ public:
 		lastFiniteNonzeroLiteral = SafeDrawTypeDivisor(value);
 	}
 
-	void Identifier(std::wstring_view name)
+	void Identifier(std::wstring_view name, bool fixedResource = false)
 	{
 		++nodes;
 		if (collectEager && name.front() == L'$')
 			plan.variables.emplace_back(name);
 		lastDrawType = name == L"draw_type";
 		lastFiniteNonzeroLiteral = false;
-		if (name.front() == L'$' || lastDrawType || name == L"nan" || name == L"inf" || name == L"infinity" ||
+		if (fixedResource || name.front() == L'$' || lastDrawType || name == L"nan" || name == L"inf" || name == L"infinity" ||
 			name == L"vertex_count" || name == L"index_count" || name == L"instance_count" ||
 			name == L"first_vertex" || name == L"first_index" || name == L"first_instance" ||
 			name == L"thread_group_count_x" || name == L"thread_group_count_y" || name == L"thread_group_count_z")

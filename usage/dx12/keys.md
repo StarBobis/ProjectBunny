@@ -44,7 +44,27 @@ $variant = 0, 1, 2
 
 F8–F12 和小键盘已用于内置工具，Mod 按键尽量避开。
 
-DX12 的 Key 参考字段为 `key`、`back`、`type`、`condition`、`run` 和 `$变量` 的值列表。多个变量列表按循环位置配对。
+一个按键段可以重复写 `key` 和 `back` 来绑定多个按键。多个变量列表按循环位置配对。
+
+## 加载时确定的按键设置
+
+`delay`、`release_delay`、循环开关 `smart` 和 `wrap`，以及非循环按键的 `transition` 和 `release_transition`，都可以用全局变量的声明值计算。下面的按键按住 100 毫秒后生效，再用 200 毫秒把 `$zoom` 从 1 调到 2。
+
+```ini
+[Constants]
+global $unit = 100
+global $zoom = 1
+$unit = 500
+
+[KeyZoom]
+key = RBUTTON
+type = hold
+delay = $unit
+transition = $unit * 2
+$zoom = 2
+```
+
+每次加载时先读取变量声明和按键设置，再执行 `[Constants]` 中的普通赋值。因此 `$unit = 500` 会改变变量的运行时值，按键延时仍为 100 毫秒。上述设置、`type` 和过渡曲线重复填写时，各取第一条非空值。循环按键的过渡时间按档写整数毫秒，例如 `transition = 0, 100, 200`。详见[循环、延时和过渡](./mods#控制循环的起点和边界)。
 
 ## 按键条件
 

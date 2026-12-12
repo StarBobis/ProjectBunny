@@ -3,14 +3,14 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	const auto ini = std::filesystem::current_path() / (L"bound-srv-formats-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
 	constexpr UINT stages = DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY | DX12_MOD_HOT_COMPUTE_SRV_PROPERTY;
 	constexpr UINT properties = stages | DX12_MOD_HOT_IA_PROPERTY;
-	const auto reload = [&](std::string_view condition, UINT expected) {
+	const auto reload = [&](std::string_view condition, UINT expected, std::string_view rules = {}) {
 		std::ofstream(ini) << "[ShaderOverrideBoundFormats]\nhash=0123456789abcdef\nrun=commandlistFORMAT\n"
 			"[CommandListFormat]\nif " << condition << "\nhandling=skip\nendif\n"
 			"[CommandListUnused]\nif cs-t0->format || ps-t0->format\nhandling=skip\nendif\n"
 			"[ResourceLargeRoot]\ntype=Buffer\nstride=4\narray=128\n"
 			"[ResourceTailRoot]\ntype=Buffer\nstride=4\narray=56\n"
 			"[ResourceShortRoot]\ntype=Buffer\nstride=4\narray=55\n"
-			"[ResourceUnalignedRoot]\ntype=Buffer\nstride=1\narray=225\n";
+			"[ResourceUnalignedRoot]\ntype=Buffer\nstride=1\narray=225\n" << rules;
 		Require(DX12ModRuntimeLoad(ini.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load bound SRV format conditions");
 		DX12ModRefreshRuntimeStateAfterReload();
 		const auto actual = DX12ModGetHotPathFlags() & properties;
@@ -19,6 +19,10 @@ void TestBoundSrvProperties(ID3D12Device *device)
 		Require(actual == expected, "only reachable, valid slot expressions request stage tracking");
 	};
 	reload("ps-t128->format", 0);
+	reload("ps-t128", 0);
+	reload("vs-t128->tocandidate", 0);
+	reload("gs-t127->tocandidate", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
+	reload("ds-t127", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
 	reload("xs-t3->format", 0);
 	reload("gs-t128->format", 0);
 	reload("ds-t3->width", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
@@ -36,6 +40,21 @@ void TestBoundSrvProperties(ID3D12Device *device)
 		reload(getter, DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
 	reload("ps-t3->format", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
 	reload("cs-t127->format", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
+	reload("cs-t127", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
+	reload("CS-T0->TOCANDIDATE", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
+	reload("cs-t128", 0);
+	reload("cs-t128->tocandidate", 0);
+	const auto hashTracking = [] {
+		return DX12HotPathState::NeedsTextureHashTracking(DX12HotPathState::HookWorkFlags);
+	};
+	constexpr auto hashRule = "[TextureOverrideExact]\nhash=abcd1234\nfilter_index=2\n"
+		"[CommandListUnreachable]\n$unused=ps-t3\n";
+	reload("ps-t3->tocandidate", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY, hashRule);
+	Require(hashTracking(), "candidate-only expressions can need native content hashes");
+	reload("cs-t3->format", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, hashRule);
+	Require(!hashTracking(), "ordinary getters and unreachable filters do not track texture copies");
+	reload("cs-t3", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, "[TextureOverrideFuzzy]\nmatch_width=1\n");
+	Require(!hashTracking(), "dimension-only filters do not track texture copies");
 	reload("ps-t3->format || cs-t3->format", stages);
 
 	ComPtr<ID3D12Device> wrapped = device;
@@ -64,6 +83,7 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	const auto graphics = root(5);
 	parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 	const auto denyHull = root(1, D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS);
+	const auto denyPixel = root(1, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS);
 	parameters[1] = {};
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
 	parameters[1].Descriptor.ShaderRegister = 127;
@@ -236,7 +256,234 @@ void TestBoundSrvProperties(ID3D12Device *device)
 	check(L"cs-t3->format", DXGI_FORMAT_R8G8B8A8_UINT);
 	reload("cs-t3->format == DXGI_FORMAT_R8G8B8A8_UINT", DX12_MOD_HOT_COMPUTE_SRV_PROPERTY);
 	check(L"cs-t3->format", DXGI_FORMAT_R8G8B8A8_UINT);
+	const auto filter = [&](const wchar_t *expression, float expected) {
+		DrawCallParameters call{DrawCall::DrawInstanced, 3};
+		DX12CommandListExecutor draw(device, native, {}, call, &replacement);
+		const auto value = draw.mVm.Evaluate(expression);
+		Require(value == expected && std::signbit(value) == std::signbit(expected),
+			"filter reads only live graphics SRVs observed in this tracking epoch");
+	};
+	list->SetGraphicsRootSignature(graphics.Get());
+	list->SetGraphicsRootDescriptorTable(0, gpu);
+	reload("vs-t3", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY, "[TextureOverrideBound]\nmatch_width=16\nfilter_index=7\n");
+	filter(L"vs-t3", -0.0f);
+	{
+		DX12CommandListExecutor draw(device, native, {}, {DrawCall::DrawInstanced, 3}, &replacement);
+		Require(!draw.mVm.Evaluate(L"0 && ps-t3") && !draw.observedDynamicCommandState,
+			"short circuit skips a fixed SRV filter read");
+		Require(!draw.mVm.Evaluate(L"0 && ps-t3->tocandidate") && draw.observedDynamicCommandState,
+			"candidate queries retain DX11 eager evaluation");
+	}
+	list->SetDescriptorHeaps(1, heap.GetAddressOf());
+	list->SetGraphicsRootSignature(graphics.Get());
+	for (UINT i = 0; i < 5; ++i)
+		list->SetGraphicsRootDescriptorTable(i, gpu);
+	for (const auto *name : {L"vs-t3", L"ps-t3", L"hs-t3", L"ds-t3", L"gs-t3"})
+		filter(name, 7);
+	list->SetGraphicsRootSignature(denyHull.Get());
+	list->SetGraphicsRootDescriptorTable(0, gpu);
+	filter(L"hs-t3", -0.0f);
+	filter(L"hs-t3->tocandidate", 0);
+	filter(L"gs-t3->tocandidate", 1);
+	reload("ps-t3->tocandidate", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY);
+	filter(L"ps-t3", +0.0f);
+	filter(L"ps-t3->tocandidate", 0);
+	// Run the ordinary Dispatch wrapper with the same t3 table and t127 root.
+	// The shader does not consume either descriptor, so rewrites require no queue fence.
+	constexpr char sourceCs[] = "[numthreads(1,1,1)] void main() {}";
+	ComPtr<ID3DBlob> code;
+	Check(D3DCompile(sourceCs, sizeof(sourceCs) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, nullptr));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC cs{};
+	cs.pRootSignature = compute.Get();
+	cs.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pipeline;
+	Check(wrapped->CreateComputePipelineState(&cs, IID_PPV_ARGS(&pipeline)));
+	const auto file = ini.parent_path() / (ini.stem().wstring() + L".dds");
+	WriteSinglePixelDds(file, 0xff00ff00);
+	{
+		reload("ps-t3", DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY,
+			"[ResourceImage]\nfilename=" + file.filename().string() +
+			"\n[TextureOverrideImage]\nmatch_width=1\nfilter_index=11\n");
+		list->SetDescriptorHeaps(1, heap.GetAddressOf());
+		list->SetGraphicsRootSignature(denyPixel.Get());
+		list->SetGraphicsRootDescriptorTable(0, gpu);
+		const Bunny::CommandListTarget ps{Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, 3};
+		const Bunny::CommandListTarget vs{Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Vertex, 3};
+		const auto generation = DX12ModGetReloadGenerationFast();
+		std::shared_ptr<DX12DirectDrawPatchList> direct;
+		Require(!DX12QueueDirectDrawTexture(device, native, ps, L"ResourceImage", generation, direct) &&
+			direct && direct->empty(), "direct SRV write rejects a denied stage on an ALL table");
+		Require(DX12QueueDirectDrawTexture(device, native, vs, L"ResourceImage", generation, direct) &&
+			!DX12QueueDirectDrawTexture(device, native, ps, L"null", generation, direct) &&
+			direct->size() == 1 && direct->front().layoutOnlyStage == D3D12_SHADER_VISIBILITY_VERTEX,
+			"denied direct null leaves the allowed stage intact");
+
+		DX12CommandListExecutor draw(device, native, {}, {DrawCall::DrawInstanced, 3}, &replacement);
+		std::shared_ptr<const DX12TextureView> saved;
+		Require(!draw.ReadGraphicsTexture(ps, saved), "a denied game view cannot be captured by reference");
+		Require(draw.ApplySetDescriptorResourceAction(ps, L"ResourceImage") &&
+			(!draw.mOrderedGraphicsSrvPatches || draw.mOrderedGraphicsSrvPatches->empty()) &&
+			draw.ReadGraphicsTexture(ps, saved) && saved && saved->resource &&
+			draw.mVm.Evaluate(L"ps-t3->width == 1 && ps-t3 === -0.0 && ps-t3->tocandidate == 0"),
+			"the custom shader retains its logical texture without exposing it to game filters or patching the ALL table");
+		Require(draw.ApplySetDescriptorResourceAction(vs, L"ResourceImage") &&
+			draw.ApplySetDescriptorResourceAction(ps, L"null") &&
+			draw.mOrderedGraphicsSrvPatches && draw.mOrderedGraphicsSrvPatches->size() == 1 &&
+			draw.mOrderedGraphicsSrvPatches->front().textureView->resource &&
+			draw.mVm.Evaluate(L"vs-t3 == 11 && vs-t3->tocandidate && ps-t3 === -0.0 && ps-t3->width == -2"),
+			"ordinary null for a denied stage cannot remove the allowed stage's game patch");
+		list->SetGraphicsRootSignature(denyHull.Get());
+		list->SetGraphicsRootDescriptorTable(0, gpu);
+		auto virtualSlot = ps;
+		virtualSlot.slot = 100;
+		Require(draw.ApplySetDescriptorResourceAction(virtualSlot, L"ResourceImage") &&
+			draw.ReadGraphicsTexture(virtualSlot, saved) && saved && saved->resource &&
+			draw.mVm.Evaluate(L"ps-t100 == 11 && ps-t100->tocandidate && ps-t100->width == 1"),
+			"an undeclared virtual slot still supports ref, filter and property reads on an allowed stage");
+	}
+	const auto loadDispatch = [&](std::string_view rules, std::string_view assignments = {}) {
+		std::ofstream(ini) << "[Constants]\nglobal $index=9\nglobal $member=9\nglobal $after=9\nglobal $commands=0\n"
+			"global $root_index=9\nglobal $root_member=9\nglobal $selected=9\nglobal $selected_member=9\nglobal $preserved=9\n"
+			"global $cleared=9\nglobal $large=9\nglobal $short=9\nglobal $table_buffer=9\n"
+			"[ShaderOverrideFilter]\nhash=" << std::hex << DX12ModHashShaderBytecode(cs.CS.pShaderBytecode, cs.CS.BytecodeLength)
+			<< "\nrun=CommandListFilter\npost $after=cs-t3\n[CommandListFilter]\n$index=CS-t3\n$member=cs-t3->ToCandidate\n"
+			"$root_index=cs-t127\n$root_member=cs-t127->tocandidate\n" << assignments << "[ResourceImage]\nfilename=" << file.filename().string()
+			<< "\n[ResourceLargeRoot]\ntype=Buffer\nstride=4\narray=128\n[ResourceShortRoot]\ntype=Buffer\nstride=4\narray=55\n"
+			"[TextureOverrideRoot]\nmatch_byte_width=256\nfilter_index=26\n"
+			"[TextureOverrideLarge]\nmatch_byte_width=512\nfilter_index=52\n"
+			"[TextureOverrideDynamic]\nmatch_usage=dynamic\nmatch_byte_width=512\nfilter_index=52\n" << rules;
+		Require(DX12ModRuntimeLoad(ini.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "reload Dispatch filters");
+		DX12ModRefreshRuntimeStateAfterReload();
+		Require((DX12ModGetHotPathFlags() & stages) == DX12_MOD_HOT_COMPUTE_SRV_PROPERTY, "Dispatch SRV filters enable only CS observations");
+	};
+	const auto bindDispatch = [&] {
+		list->SetDescriptorHeaps(1, heap.GetAddressOf());
+		list->SetComputeRootSignature(compute.Get());
+		list->SetComputeRootDescriptorTable(0, gpu);
+		list->SetComputeRootShaderResourceView(1, buffer->GetGPUVirtualAddress() + 32);
+	};
+	const auto value = [](const wchar_t *name) { return MigotoCommandVmUtils::LookupVariable({}, name); };
+	const auto dispatch = [&](double expected, int member, double after) {
+		MigotoCommandVmUtils::SetGlobal(L"$index", 99);
+		MigotoCommandVmUtils::SetGlobal(L"$member", 99);
+		MigotoCommandVmUtils::SetGlobal(L"$after", 99);
+		list->Dispatch(3, 1, 1);
+		const auto equals = [](double x, double y) { return x == y && std::signbit(x) == std::signbit(y); };
+		if (!equals(value(L"$index"), expected) || value(L"$member") != member || !equals(value(L"$after"), after))
+			fprintf(stderr, "Dispatch filter got %a, %g, %a expected %a, %d, %a\n",
+				value(L"$index"), value(L"$member"), value(L"$after"), expected, member, after);
+		Require(equals(value(L"$index"), expected) && value(L"$member") == member && equals(value(L"$after"), after),
+			"Dispatch pre/post reads the live CS slot and preserves signed zero");
+		Require(value(L"$commands") == 0, "Dispatch membership never executes TextureOverride commands");
+	};
+	list->SetPipelineState(pipeline.Get());
+	bindDispatch();
+	loadDispatch("[TextureOverrideImage]\nmatch_width=16\nfilter_index=0\n$commands=1\n");
+	dispatch(-0.0, false, -0.0);
+	bindDispatch();
+	dispatch(+0.0, true, +0.0);
+	Require(value(L"$root_index") == 26, "root SRV uses the full tracked allocation");
+	loadDispatch("[TextureOverrideReloaded]\nmatch_width=16\nfilter_index=7.5\n"
+		"[TextureOverrideDrawOnly]\nmatch_width=16\nmatch_vertex_count=3\nmatch_priority=99\nfilter_index=8\n");
+	dispatch(7.5, true, 7.5);
+	list->SetComputeRootDescriptorTable(0, next);
+	dispatch(26, true, 26);
+	list->SetComputeRootDescriptorTable(0, gpu);
+	loadDispatch("[TextureOverrideFile]\nmatch_width=1\nfilter_index=11\n",
+		"cs-t3=ResourceLargeRoot\n$table_buffer=cs-t3\ncs-t3=ResourceImage\n$selected=cs-t3\n$selected_member=cs-t3->tocandidate\ncs-t3=ResourceAbsent unless_null\n"
+		"$preserved=cs-t3\ncs-t3=null\n$cleared=cs-t3->tocandidate\n"
+		"cs-t127=ResourceLargeRoot\n$large=cs-t127\ncs-t127=ResourceShortRoot\n$short=cs-t127\nhandling=skip\n");
+	bindDispatch();
+	dispatch(+0.0, false, -0.0);
+	Require(value(L"$selected") == 0 && !value(L"$selected_member"), "incompatible texture keeps the game view");
+	list->SetComputeRootDescriptorTable(0, next);
+	dispatch(26, true, -0.0);
+	Require(value(L"$table_buffer") == 52, "table SRV uses the compatible structured buffer replacement");
+	list->SetComputeRootDescriptorTable(0, gpu);
+	D3D12_SHADER_RESOURCE_VIEW_DESC nullView{};
+	nullView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	nullView.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	nullView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	nullView.Texture2D.MipLevels = 1;
+	auto desc = texture->GetDesc();
+	desc.DepthOrArraySize = 1;
+	desc.Format = nullView.Format;
+	ComPtr<ID3D12Resource> expired;
+	Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+		D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&expired)));
+	wrapped->CreateShaderResourceView(expired.Get(), &nullView, first);
+	expired.Reset();
+	dispatch(-0.0, false, -0.0);
+	Require(std::signbit(value(L"$selected")) && value(L"$selected") == 0 && !value(L"$selected_member"),
+		"a released resource cannot supply a replacement layout");
+	wrapped->CreateShaderResourceView(nullptr, &nullView, first);
+	dispatch(-0.0, false, -0.0);
+	Require(value(L"$selected") == 11 && value(L"$selected_member") && value(L"$preserved") == 11 && !value(L"$cleared"),
+		"a typed null accepts a compatible DDS, unless_null retains it and explicit null clears it");
+	Require(value(L"$large") == 52 && value(L"$short") == 26, "root SRV replacement validates the whole remaining byte window");
+	auto transient = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_DEFAULT);
+	// Record the observation without putting a dangling reference on the native
+	// list. D3D12 requires every recorded root resource to survive Close.
+	DX12CommandListComputeBindingFlow::CaptureRootDescriptor(native, DX12CommandListRuntime::GetStatePtrFast(native),
+		1, D3D12_ROOT_PARAMETER_TYPE_SRV, transient->GetGPUVirtualAddress() + 32, false);
+	transient.Reset();
+	dispatch(-0.0, false, -0.0);
+	Require(std::signbit(value(L"$root_index")) && value(L"$root_index") == 0 && !value(L"$root_member"),
+		"a released root SRV is unbound even when its old VA is nonzero");
+	list->SetComputeRootShaderResourceView(1, buffer->GetGPUVirtualAddress() + 32);
+	dispatch(-0.0, false, -0.0);
+	Require(value(L"$root_index") == 26 && value(L"$root_member"), "rebinding a live root restores the filter");
+
+	// Keep one SRV while two uploads change its content hash. Only the copy
+	// hooks can publish these writes, since there are no texture transitions.
+	desc.Width = desc.Height = desc.MipLevels = 1;
+	ComPtr<ID3D12Resource> streamed;
+	Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&streamed)));
+	wrapped->CreateShaderResourceView(streamed.Get(), &nullView, first);
+	const auto pixelHash = [&](UINT pixel) {
+		uint32_t hash = 0;
+		Require(DX12TextureHashUtils::Texture2DTopMipHashFromRows(desc, reinterpret_cast<const BYTE *>(&pixel),
+			sizeof(pixel), sizeof(pixel), 1, &hash), "hash one RGBA texel");
+		return hash;
+	};
+	constexpr UINT red = 0xff0000ff, blue = 0xffff0000;
+	std::ostringstream exact;
+	exact << std::hex << std::setfill('0')
+		<< "[TextureOverrideRed]\nhash=" << std::setw(8) << pixelHash(red) << "\nfilter_index=71\n"
+		<< "[TextureOverrideBlue]\nhash=" << std::setw(8) << pixelHash(blue) << "\nfilter_index=72\n";
+	loadDispatch(exact.str(), "handling=skip\n");
+	Require(hashTracking() && !DX12HotPathState::NeedsGraphicsResidentDescriptorState(DX12HotPathState::HookWorkFlags),
+		"CS-only exact filters track texture writes without graphics bindings");
+	bindDispatch();
+	dispatch(+0.0, false, +0.0);
+	const auto queue = Queue(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto writePixel = [&](UINT pixel) {
+		auto upload = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_UPLOAD, 512);
+		Write(upload.Get(), pixel);
+		D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+		dst.pResource = streamed.Get();
+		dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		src.pResource = upload.Get();
+		src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		device->GetCopyableFootprints(&desc, 0, 1, 0, &src.PlacedFootprint, nullptr, nullptr, nullptr);
+		List producer(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		producer.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		Check(producer.list->Close());
+		ID3D12CommandList *batch[]{producer.list.Get()};
+		queue->ExecuteCommandLists(1, batch);
+		Drain(device, queue.Get());
+		DX12ReadbackPublishReady();
+	};
+	writePixel(red);
+	dispatch(71, true, 71);
+	writePixel(blue);
+	dispatch(72, true, 72);
+
+	wrapped->CopyDescriptorsSimple(1, first, source, heapDesc.Type);
+	std::filesystem::remove(file);
 	reload("gs-cb13->size || cs-cb13->offset", stages);
+	Require(!hashTracking(), "reloading CBV getters retires copy tracking");
 	const D3D12_DESCRIPTOR_RANGE cbRange{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 2, 11, 0, 0};
 	parameters[0] = {};
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;

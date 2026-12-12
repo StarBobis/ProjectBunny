@@ -169,6 +169,22 @@ endif
 
 空槽返回 -2。重载首次启用属性跟踪后，命令列表要再次绑定该槽，才能读取它的当前值。视图已绑定但无法确定底层分配时，大小和偏移返回 -1。绘制命令列表内成功改绑后，后续条件读取新视图。
 
+## 查询当前槽的纹理覆盖
+
+在游戏绘制命令列表中，`ps-t3` 的数值是当前像素着色器 t3 槽命中的纹理覆盖索引。要区分未命中和索引为 0 的匹配，可以先判断 `ps-t3->tocandidate`。
+
+```ini
+[Constants]
+global $material = 0
+
+[CommandListReadMaterial]
+if ps-t3->tocandidate
+    $material = ps-t3
+endif
+```
+
+普通游戏派发中可将上例的 `ps-t3` 换成 `cs-t3`。查询只读取匹配结果。有关空槽、多个规则的优先级和重载行为，见[纹理覆盖索引](./texture-overrides#在命令列表中查询匹配)。
+
 ## 读取各阶段 SRV 槽的格式和尺寸
 
 绘制或派发命令列表可以用 `vs-tN->format`、`hs-tN->format`、`ds-tN->format`、`gs-tN->format`、`ps-tN->format` 和 `cs-tN->format` 读取对应着色阶段的 SRV 格式。相同槽号可以在不同阶段绑定不同视图。根签名禁止某个阶段访问时，读取该阶段的游戏槽返回 -2。`N` 是寄存器空间 0 中的十进制槽号，范围为 0 到 127。

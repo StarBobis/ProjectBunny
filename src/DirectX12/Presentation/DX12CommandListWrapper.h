@@ -1527,9 +1527,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			InvalidateIaSamples();
 			const auto terminal = DX12ExecuteIndirectRuntime::TerminalArgument(pCommandSignature);
 			const bool draw = terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW || terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+			const bool dispatch = terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
 			if (draw)
 				++mRuntimeState.callNumbers->draw;
-			else if (terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)
+			else if (dispatch)
 				++mRuntimeState.callNumbers->dispatch;
 			if (MaxCommandCount && !mRuntimeState.recordedGraphicsWork && DX12RuntimeState::UsesRenderedRecordingClock() &&
 				(draw || terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH))
@@ -1544,6 +1545,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12WrapperRuntimeUtils::ExecuteIndirect(
 				mCommandList,
 				pCommandSignature,
+				dispatch,
 				MaxCommandCount,
 				pArgumentBuffer,
 				ArgumentBufferOffset,

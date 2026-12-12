@@ -42,6 +42,12 @@ post draw = from_caller
 
 这个例子在 post 派发一次。将最后一行改成 `post dispatch = thread_group_count_x, 1, 1` 可以只沿 X 方向派发。F10 可重载这些命令。
 
+#### 查询游戏 CS 的纹理覆盖
+
+普通游戏 `Dispatch` 的前后命令和命名命令列表可以读取空间 0 的 `cs-t0` 至 `cs-t127`。例如，在计算着色器覆盖段中用 `$index = cs-t3` 读取该槽命中的 [TextureOverride 索引](./texture-overrides.md)，用 `if cs-t3->tocandidate` 判断是否命中。显式设置 `filter_index = 0` 也算命中。查询不会执行覆盖段的命令。派发的顶点、索引和实例数量均按 0 匹配。
+
+未绑定或重载后尚未观察到的槽、已释放的描述符资源，以及无法确定唯一跟踪分配的根缓冲槽返回 `-0.0`，已绑定且没有匹配时返回 `+0.0`，两者的 `->tocandidate` 都返回 0。兼容的 `cs-tN` 替换从赋值行生效，描述符表槽可用 `null` 清空。查询只检查所读槽，实际派发还要满足其余槽和资源状态的要求。这项查询不适用于独立 CustomShader 或间接派发。
+
 #### 替换游戏 CS 的输入和输出
 
 `cs-tN` 和 `cs-uN` 从赋值位置起生效。下面的游戏派发从 `ResourceNewInput` 读取，写到原来的 UAV。post 再把输出改到 `ResourceResult`，用同一游戏 CS 和组数再运行一次。下次游戏调用从游戏自己的绑定开始。
@@ -279,6 +285,17 @@ $result = call i32 @dx.op.binary.i32(i32 39, i32 17, i32 53)\n${1}${result}${2}
 ```
 
 同一声明段可添加模块内的只读常量。每行写一个带名称的 `internal constant` 定义。例如，加入 `@modAnswer = internal constant i32 53, align 4` 后，同组或后续组的替换指令可用 `%modValue = load i32, i32* @modAnswer, align 4` 读取 53。只插入未引用的常量时，继续使用原着色器；重名且内容不同的定义会使本次补丁回退。
+
+需要在多条指令间读写同一个值时，可声明带初值的 `internal global`。每次着色器调用都有独立的变量，同组或后续组插入的指令可按名称访问。默认地址空间也可显式写成 `internal addrspace(0) global`。沿用上面的 `ShaderRegexMaxWrite` 主节和 Pattern，把替换和声明两节改成下面的内容，即可读取初值 11，加上 42，写回变量后再读出 53 送往 UAV。
+
+```ini
+[ShaderRegexMaxWrite.Pattern.Replace]
+%seed = load i32, i32* @modLocal, align 4\n%next = add i32 %seed, 42\n
+store i32 %next, i32* @modLocal, align 4\n%modValue = load i32, i32* @modLocal, align 4\n${1}%modValue${2}
+
+[ShaderRegexMaxWrite.InsertDeclarations]
+@modLocal = internal global i32 11, align 4
+```
 
 SM6 计算着色器可在该段声明 HLSL 的 `groupshared` 线程组共享内存。例如，声明 `@modScratch = external addrspace(3) global i32, align 4` 后，替换指令可执行 `store i32 53, i32 addrspace(3)* @modScratch, align 4`。同一线程组跨线程读写时，按算法需要在替换指令中加入同步。未使用的单独声明保留原着色器。
 

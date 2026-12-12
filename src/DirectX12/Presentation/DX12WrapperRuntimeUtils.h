@@ -1006,6 +1006,7 @@ public:
 	static void ExecuteIndirect(
 		ID3D12GraphicsCommandList *commandList,
 		ID3D12CommandSignature *commandSignature,
+		bool dispatch,
 		UINT maxCommandCount,
 		ID3D12Resource *argumentBuffer,
 		UINT64 argumentBufferOffset,
@@ -1020,6 +1021,7 @@ public:
 		DX12ExecuteIndirectRuntime::Execute(
 			commandList,
 			unwrappedCommandSignature,
+			dispatch,
 			maxCommandCount,
 			unwrappedArgumentBuffer,
 			argumentBufferOffset,

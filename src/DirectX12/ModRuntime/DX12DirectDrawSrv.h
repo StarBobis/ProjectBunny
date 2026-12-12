@@ -34,6 +34,7 @@ Microsoft::WRL::ComPtr<ID3D12Resource> DX12AcquireRecordedComputeBuffer(ID3D12De
 	ID3D12GraphicsCommandList *list, UINT64 bytes);
 Microsoft::WRL::ComPtr<ID3D12Resource> DX12AcquireRecordedDrawArgumentPage(ID3D12Device *device,
 	ID3D12GraphicsCommandList *list);
+bool DX12GraphicsSrvStageDenied(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage);
 bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const Bunny::CommandListTarget &target, const std::wstring &resourceName, UINT64 generation,
 	std::shared_ptr<DX12DirectDrawPatchList> &patches);

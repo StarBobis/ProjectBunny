@@ -742,6 +742,30 @@ D3D12_DESCRIPTOR_RANGE_TYPE DescriptorRangeTypeForTarget(
 }
 
 
+const DX12CurrentShaderResourceBinding *DX12FindObservedBinding(ID3D12GraphicsCommandList *list,
+	Bunny::CommandListShaderStage stage, UINT slot, D3D12_DESCRIPTOR_RANGE_TYPE type,
+	const DX12SimulateContext *state, std::vector<DX12CurrentShaderResourceBinding> &bindings)
+{
+	const bool compute = stage == Bunny::CommandListShaderStage::Compute;
+	const auto [visibility, denied] = DX12ShaderStageAccess(stage);
+	const UINT64 epoch = DX12HotPathState::srvPropertyEpoch[compute].load(std::memory_order_relaxed);
+	if (!state || !(epoch & 1) || state->srvObservations[compute].epoch != epoch)
+		return nullptr;
+	if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(list, compute,
+		type, slot, 0, &bindings, denied, type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV))
+		return nullptr;
+	for (const auto &binding : bindings) {
+		if (binding.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
+			binding.shaderVisibility != visibility)
+			continue;
+		if (!state->srvObservations[compute].CanRead(epoch, binding.rootParameterIndex, binding.rootDescriptor) ||
+			(compute && (state->unknownIndirectRoots & (UINT64{1} << binding.rootParameterIndex))))
+			continue;
+		return &binding;
+	}
+	return nullptr;
+}
+
 bool DescriptorBindingMatchesTarget(
 	const DX12CurrentShaderResourceBinding &binding,
 	const Bunny::CommandListTarget &target)
@@ -2083,7 +2107,7 @@ void ResolveGraphicsSrvBindings(
 	bool needHashes,
 	ID3D12GraphicsCommandList *commandList,
 	ID3D12Device *cachedDevice,
-	const std::vector<DX12CurrentShaderResourceBinding> &bindings,
+	std::span<const DX12CurrentShaderResourceBinding> bindings,
 	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings)
 {
 	if (!resolvedBindings)
@@ -2141,6 +2165,77 @@ void FillSyntheticTextureBinding(
 }
 
 
+
+float DX12TextureFilterQuery::Observed(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12ComputeResourceRef *assignment, const DX12CustomComputeSession *session, UINT64 generation) const
+{
+	// Diagnostic bindings may predate a tracking epoch after F10.
+	std::vector<DX12CurrentShaderResourceBinding> observed;
+	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+	const auto *current = DX12FindObservedBinding(list, target.stage, target.slot, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, state, observed);
+	if (!current)
+		return Unbound();
+	// Keep the observed allocation alive through matching, including replacement
+	// validation. A dead descriptor must not be mistaken for a typed null.
+	Microsoft::WRL::ComPtr<ID3D12Resource> retained;
+	if (current->rootDescriptor) {
+		DX12BufferResourceSummary allocation;
+		retained.Attach(DX12AcquireUniqueBufferAllocation(current->gpuVirtualAddress, allocation));
+		if (!retained)
+			return Unbound();
+	} else {
+		const auto &view = current->descriptor;
+		if (!current->hasDescriptor || view.kind != DescriptorKind::SRV)
+			return Unbound();
+		if (view.resource) {
+			retained.Attach(DX12AcquireTrackedViewResource(view.resource, view.viewResourceGeneration));
+			if (!retained)
+				return Unbound();
+		}
+	}
+	// A typed null game descriptor still provides a valid layout for a replacement.
+	if (assignment) {
+		if (const auto value = AssignedCompute(device, list, *state, *current, *assignment, session, generation))
+			return *value;
+	}
+	if (!retained)
+		return Unbound();
+	std::vector<DX12ResolvedGraphicsSrvBinding> resolved;
+	ResolveGraphicsSrvBindings(!snapshot.textureOverridesByHash.empty(), list, device, {current, 1}, &resolved);
+	return Resolved(resolved);
+}
+
+float DX12TextureFilterQuery::Resolved(const std::vector<DX12ResolvedGraphicsSrvBinding> &bindings) const
+{
+	if (bindings.empty())
+		return Unbound();
+
+	std::vector<DX12TextureOverrideMatch> matches;
+	if (!FindDescriptorTextureOverridesFromResolvedBindings(&snapshot, target, bindings,
+		call.VertexCount, call.IndexCount, call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance,
+		candidateOnly ? nullptr : &matches))
+		return 0.0f;
+	if (candidateOnly)
+		return 1.0f;
+
+	// DX11 processes exact hashes first, then fuzzy rules. Each group orders by priority and section name.
+	const auto later = [](const Bunny::TextureOverrideConfig &left, const Bunny::TextureOverrideConfig &right) {
+		if (bool(left.dimensions) != bool(right.dimensions))
+			return bool(left.dimensions);
+		if (left.matchPriority != right.matchPriority)
+			return left.matchPriority > right.matchPriority;
+		return left.section > right.section;
+	};
+	const Bunny::TextureOverrideConfig *selected = nullptr;
+	for (const auto &match : matches) {
+		const auto *config = match.config;
+		if (config->filterIndex == migoto::UnsetShaderFilterIndex)
+			continue;
+		if (!selected || later(*config, *selected))
+			selected = config;
+	}
+	return migoto::MatchedShaderFilterValue(selected ? selected->filterIndex : migoto::UnsetShaderFilterIndex);
+}
 
 bool FindDescriptorTextureOverridesFromResolvedBindings(
 	const DX12CommandExecutionRuntimeSnapshot *snapshot,
@@ -2353,6 +2448,16 @@ void FillSyntheticBufferBinding(
 }
 
 
+DX12ResolvedGraphicsSrvBinding ResolveTextureViewBinding(const Bunny::CommandListTarget &target, const DX12TextureView &view)
+{
+	DX12ResolvedGraphicsSrvBinding resolved;
+	FillSyntheticTextureBinding(target, view.resource.Get(), view.desc.Format, &resolved.binding);
+	if (view.resource)
+		DX12TryGetTextureHash(view.resource.Get(), &resolved.resourceHash);
+	resolved.descriptorHash = resolved.resourceHash;
+	return resolved;
+}
+
 bool BuildResolvedDescriptorBindingsForResourceOverride(
 	ID3D12Device *device,
 	ID3D12GraphicsCommandList *commandList,
@@ -2381,12 +2486,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 		if (view) {
 			if (drawTexture)
 				*drawTexture = view;
-			uint32_t textureHash = 0;
-			DX12TryGetTextureHash(view->resource.Get(), &textureHash);
-			DX12ResolvedGraphicsSrvBinding synthetic;
-			FillSyntheticTextureBinding(target, view->resource.Get(), view->desc.Format, &synthetic.binding);
-			synthetic.resourceHash = synthetic.descriptorHash = textureHash;
-			resolvedBindings->push_back(std::move(synthetic));
+			resolvedBindings->push_back(ResolveTextureViewBinding(target, *view));
 			return true;
 		}
 	}

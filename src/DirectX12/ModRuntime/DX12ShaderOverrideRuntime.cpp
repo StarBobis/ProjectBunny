@@ -242,6 +242,8 @@ UINT32 DX12ModGetHotPathFlags()
 			flags |= DX12_MOD_HOT_IA_BUFFER_REGION;
 		if (stages & MigotoCommandVmUtils::IaProperties)
 			flags |= DX12_MOD_HOT_IA_PROPERTY;
+		if (stages & MigotoCommandVmUtils::TextureFilterProperty)
+			flags |= DX12_MOD_HOT_TEXTURE_FILTER_HASH;
 		if (stages & MigotoCommandVmUtils::GraphicsSrvProperties)
 			flags |= DX12_MOD_HOT_GRAPHICS_SRV_PROPERTY;
 		if (stages & MigotoCommandVmUtils::ComputeSrvProperties)

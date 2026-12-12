@@ -111,9 +111,10 @@ public:
 	enum class IniEvaluation { Runtime, Setting, FileCondition, KeyCondition };
 	using SrvStage = Bunny::CommandListShaderStage;
 	// SRV and CBV getters share stage binding observations. The fixed CBV stride needs none.
-	static constexpr unsigned GraphicsSrvProperties = 1, ComputeSrvProperties = 2, IaProperties = 4;
+	static constexpr unsigned GraphicsSrvProperties = 1, ComputeSrvProperties = 2, IaProperties = 4, TextureFilterProperty = 8;
 	using IaPropertyReader = float (*)(const void *, std::optional<unsigned> vertexSlot, migoto::ResourceProperty, const DrawCallParameters &);
 	using BoundPropertyReader = float (*)(const void *, SrvStage, unsigned, migoto::ResourceProperty, bool constantBuffer);
+	using TextureFilterReader = float (*)(void *, SrvStage, unsigned, bool candidateOnly);
 	using ScissorReader = float (*)(const void *, unsigned, ParamOverrideType);
 	enum class PixelSrvProperty { Format, Width, Height, Mips, DeclaredTexture, ColorTargetCount };
 	using ResourcePropertyReader = std::optional<float> (*)(const void *, const std::wstring &, std::wstring_view, migoto::ResourceProperty);
@@ -133,6 +134,7 @@ public:
 
 		ResourcePropertyReader resourceProperty = nullptr;
 		BoundPropertyReader boundProperty = nullptr;
+		TextureFilterReader textureFilter = nullptr;
 		IaPropertyReader iaProperty = nullptr;
 		ScissorReader scissor = nullptr;
 		bool (*resourceDeclared)(const void *, const std::wstring &, std::wstring_view, bool matchFormatOnly) = nullptr;
@@ -290,7 +292,7 @@ public:
 
 		static unsigned BindingProperties(const std::wstring &value, std::uint64_t *readIaSlots = nullptr)
 		{
-			if (value.find(L"->") == value.npos)
+			if (value.find(L'-') == value.npos)
 				return 0;
 			ExpressionParser parser(value, {}, Mode::Validate);
 			parser.Parse();
@@ -629,6 +631,27 @@ public:
 			return static_cast<float>(size.value_or(0));
 		}
 
+		float ParseTextureFilter(const std::wstring &name, bool candidateOnly)
+		{
+			const auto stage = Bunny::ShaderStageFromInitial(towlower(name.front()));
+			uint32_t slot;
+			if (context.iniEvaluation != IniEvaluation::Runtime || stage == SrvStage::Unknown ||
+				name.size() < 5 || _wcsnicmp(name.c_str() + 1, L"s-t", 3) ||
+				!MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 4, &slot) || slot >= 128) {
+				ok = false;
+				return 0;
+			}
+			if (mode == Mode::Validate) {
+				bindingProperties |= TextureFilterProperty | (stage == SrvStage::Compute ? ComputeSrvProperties : GraphicsSrvProperties);
+				if (analysis)
+					analysis->Identifier(name, !candidateOnly);
+				return 0;
+			}
+			if (context.textureFilter)
+				return context.textureFilter(context.drawContext, stage, slot, candidateOnly);
+			return candidateOnly ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+		}
+
 		float ParsePrimaryValue()
 		{
 			SkipSpaces();
@@ -659,6 +682,8 @@ public:
 						while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 							++pos;
 						const auto member = MigotoIniCommandListUtils::ToLower(text->substr(memberStart, pos - memberStart));
+						if (member == L"tocandidate")
+							return ParseTextureFilter(name, true);
 						const auto property = ParseResourceProperty(member);
 						if (property == migoto::ResourceProperty::MatchFormat) {
 							const auto key = MigotoIniCommandListUtils::ToLower(name);
@@ -743,6 +768,8 @@ public:
 						ok = false;
 						return 0.f;
 					}
+					if (name.size() > 4 && name[0] != L'$' && name[2] == L'-')
+						return ParseTextureFilter(name, false);
 					float constant;
 					switch (migoto::ReadGraphicsConstant(name, constant)) {
 					case migoto::GraphicsConstant::Value:
@@ -899,7 +926,7 @@ public:
 			}
 			while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 				++pos;
-			// Consume the stage separator only for a register followed by member access.
+			// A contiguous stage/register spelling is a target. A spaced minus remains subtraction.
 			if (pos == start + 2 && pos + 2 < text->size() && (*text)[pos] == L'-' &&
 				towlower((*text)[start + 1]) == L's' && Bunny::ShaderStageFromInitial(towlower((*text)[start])) != SrvStage::Unknown) {
 				size_t digits = pos + 1;
@@ -910,7 +937,9 @@ public:
 				size_t end = digits;
 				while (end < text->size() && (*text)[end] >= L'0' && (*text)[end] <= L'9')
 					++end;
-				if (digits > pos + 1 && end > digits && text->compare(end, 2, L"->") == 0)
+				const bool texture = towlower((*text)[pos + 1]) == L't';
+				if (digits > pos + 1 && end > digits && (text->compare(end, 2, L"->") == 0 ||
+					(texture && (end == text->size() || !IsIdentifierChar((*text)[end])))))
 					pos = end;
 			}
 			// DX11 permits UTF and hyphens in resource section names. Consume
@@ -1098,6 +1127,7 @@ public:
 
 		ResourcePropertyReader resourceProperty = nullptr;
 		BoundPropertyReader boundProperty = nullptr;
+		TextureFilterReader textureFilter = nullptr;
 		IaPropertyReader iaProperty = nullptr;
 		ScissorReader scissor = nullptr;
 		bool (*resourceDeclared)(const void *, const std::wstring &, std::wstring_view, bool matchFormatOnly) = nullptr;
@@ -1139,6 +1169,7 @@ public:
 			context.resourceContext = resourceContext;
 			context.resourceProperty = resourceProperty;
 			context.boundProperty = boundProperty;
+			context.textureFilter = textureFilter;
 			context.iaProperty = iaProperty;
 			context.scissor = scissor;
 			context.resourceDeclared = resourceDeclared;
@@ -1442,6 +1473,7 @@ public:
 			if (normalized == L"thread_group_count_x") return static_cast<float>(call.ThreadGroupCountX);
 			if (normalized == L"thread_group_count_y") return static_cast<float>(call.ThreadGroupCountY);
 			if (normalized == L"thread_group_count_z") return static_cast<float>(call.ThreadGroupCountZ);
+			if (normalized == L"indirect_offset") return static_cast<float>(call.IndirectOffset);
 			if (normalized.size() == 8 && normalized.compare(0, 7, L"ps_hash") == 0 &&
 				normalized.back() >= L'0' && normalized.back() <= L'3')
 				return static_cast<std::uint16_t>(call.PixelShaderHash >> (16 * (normalized.back() - L'0')));

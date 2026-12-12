@@ -329,6 +329,72 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 	expect({L"TextureOverrideTypeless", L"TextureOverrideNumeric"});
 	drawGate(true);
 
+	const auto loadFilter = [&](const char *rules, bool expectWarning = false) {
+		std::ofstream ini(path);
+		ini << "[Constants]\nglobal $base_index=3\nglobal $filter_value=9\nglobal $vertex_filter=9\n"
+			"global $filter_commands=0\nglobal $candidate=-1\nglobal $unbound=-1\n[ShaderOverrideFilterProbe]\nhash=" << std::hex << shaderHash <<
+			"\nrun=CommandListReadFilter\n[CommandListReadFilter]\n$filter_value=PS-t3\n$vertex_filter=vs-t3\n"
+			"$candidate=ps-t3->tocandidate\n$unbound=ps-t3 === -0.0\n" << rules;
+		ini.close();
+		bool warned = false;
+		Require(DX12ModRuntimeLoad(path.c_str(), nullptr, &warned) && warned == expectWarning, "reload bound texture filters");
+		std::filesystem::remove(path);
+		DX12ModRefreshRuntimeStateAfterReload();
+		commands.list->SetPipelineState(pipeline);
+		commands.list->SetGraphicsRootSignature(root);
+		commands.list->SetDescriptorHeaps(1, heaps);
+		commands.list->SetGraphicsRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
+	};
+	const auto readFilter = [&](ID3D12Resource *resource, double expected, bool candidate, UINT vertices = 3) {
+		writeSrv(heap.Get(), 0, resource, view);
+		MigotoCommandVmUtils::SetGlobal(L"$filter_value", 91);
+		MigotoCommandVmUtils::SetGlobal(L"$vertex_filter", 92);
+		const auto callbacks = RecordingDrawCallbacks();
+		DX12WrapperRuntimeUtils::DrawInstanced(native, DX12CommandListRuntime::GetStatePtrFast(native),
+			vertices, 1, 0, 0, callbacks.drawInstanced, DX12HotPathState::SourceState::Capture().BuildHookWorkFlags());
+		const double ps = MigotoCommandVmUtils::LookupVariable({}, L"$filter_value");
+		const double vs = MigotoCommandVmUtils::LookupVariable({}, L"$vertex_filter");
+		if (ps != expected || std::signbit(ps) != std::signbit(expected) || vs != 0 || !std::signbit(vs))
+			fprintf(stderr, "texture filter expected %a, PS %a, vertex (invisible binding) %a\n", expected, ps, vs);
+		Require(ps == expected && std::signbit(ps) == std::signbit(expected) && vs == 0 && std::signbit(vs),
+			"shader override reads the current texture filter and preserves the sign of zero");
+		Require(MigotoCommandVmUtils::LookupVariable({}, L"$candidate") == double(candidate) &&
+			MigotoCommandVmUtils::LookupVariable({}, L"$unbound") == double(expected == 0 && std::signbit(expected)),
+			"membership is independent of filter value and bitwise comparison distinguishes signed zero");
+		Require(MigotoCommandVmUtils::LookupVariable({}, L"$filter_commands") == 0,
+			"reading an index does not execute matched texture commands");
+	};
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	// The only binding consumer is the expression in a named list. No checktextureoverride or draw gate enables tracking.
+	loadFilter("[TextureOverrideType]\nmatch_format=R8G8B8A8_TYPELESS\n$filter_commands=1\n");
+	readFilter(typeless.Get(), 1, true);
+	readFilter(typed.Get(), +0.0, false);
+	readFilter(nullptr, -0.0, false);
+	loadFilter("[TextureOverrideExact]\nhash=5a0182ad\nmatch_priority=90\nfilter_index=22\n"
+		"[TextureOverrideFuzzya]\nmatch_width=8\nmatch_vertex_count=3\nmatch_priority=-7\nfilter_index=$base_index/2\nfilter_index=99\n"
+		"[TextureOverrideFuzzyZ]\nmatch_width=8\nmatch_vertex_count=3\nmatch_priority=-7\nfilter_index=16\n"
+		"[TextureOverrideDefault]\nmatch_width=8\nmatch_priority=20\nfilter_index=3.402823466e38\n");
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+	view.Texture2DArray = {0, 1, 0, 1};
+	readFilter(image.Get(), 1.5, true);
+	readFilter(image.Get(), 22, true, 4);
+	loadFilter("[TextureOverrideReloaded]\nmatch_width=8\nfilter_index=-0.0\n");
+	readFilter(image.Get(), -0.0, true);
+	loadFilter("[TextureOverrideZero]\nmatch_width=8\nfilter_index=0\n");
+	readFilter(image.Get(), +0.0, true);
+	loadFilter("[TextureOverrideInvalid]\nmatch_width=8\nfilter_index=draw_type\n", true);
+	readFilter(image.Get(), 1, true);
+	bool window = false;
+	Require(!MigotoCommandVmUtils::ValidKeyCondition(L"ps-t3", {}, window) &&
+		!MigotoCommandVmUtils::ReadStaticIniExpression(L"ps-t3") &&
+		MigotoCommandVmUtils::ExpressionParser::BindingProperties(L"ps-t128") == 0 &&
+		std::isnan(MigotoCommandVmUtils::EvaluateExpression({}, L"ps-t3")),
+		"texture indices require a runtime graphics context and valid SRV registers");
+	view = {};
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Texture2D.MipLevels = 1;
+
 	// A hash rule enables the cross-draw resolved SRV cache. The matching
 	// resource starts in the second slot, and both slots retain their GPU handles.
 	loadFormats("[TextureOverrideTypedProbe]\nmatch_format=R8G8B8A8_TYPELESS\n$format_visits=$format_visits+1\n"

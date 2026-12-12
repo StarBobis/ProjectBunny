@@ -2843,6 +2843,58 @@ void TestForegroundFrameInput(IDXGISwapChain1 *chain)
 	std::filesystem::remove(dir);
 }
 
+void TestKeyStaticSettings()
+{
+	using Keys = Bunny::MigotoKeyBindingUtils;
+	const auto dir = CreateAuditFixtureDirectory(L"key-settings-", "create static Key settings fixture");
+	const auto root = dir / L"main.ini";
+	const auto mod = dir / L"keys.ini";
+	std::ofstream(root) << "[Constants]\nglobal $unit=1000\n[Include]\ninclude=keys.ini\n";
+	std::ofstream(mod) << "namespace=keys\n[Constants]\nglobal $unit=10\nglobal $sync=0\n$unit=90\n$sync=1\n"
+		"[KeyFade]\nkey=H\ntype=hold\ntype=toggle\ndelay=\ndelay=$UNIT\nrelease_delay=$unit*2\n"
+		"transition=$unit*4\ntransition=0\ntransition_type=linear\ntransition_type=cosine\n"
+		"release_transition=$unit*8\nrelease_transition_type=cosine\nrelease_transition_type=linear\nx0=8\n"
+		"[KeyStep]\nkey=C\ntype=cycle\nsmart=$sync\nwrap=$sync\ny0=0,1\n";
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr), "load namespaced Key timing and cycle settings");
+	MigotoCommandVmUtils::State vm;
+	auto frame = [&](ULONGLONG tick, int pressed) {
+		Keys::ProcessBindings(gKeyBindings, gKeyFrame, [pressed](int key) { return key == pressed; }, {},
+			[](const std::wstring &name, bool post) { DX12CommandListExecutor::RunKeyCommandPhase(name, post); },
+			[tick] { return tick; });
+	};
+	frame(100, 'H');
+	frame(109, 'H');
+	Require(gKeyFrame.pending.empty() && vm.Evaluate(L"$unit", L"keys") == 90, "Constants ran after Key settings were read");
+	frame(110, 'H');
+	frame(120, 'H');
+	Require(vm.Evaluate(L"x0") == 2, "first nonempty delay and linear fade use the local declaration");
+	frame(150, 'H');
+	frame(160, 0);
+	frame(179, 0);
+	Require(vm.Evaluate(L"x0") == 8 && !gKeyFrame.saves.empty(), "hold stays active until its release deadline");
+	frame(180, 0);
+	frame(200, 0);
+	Require(std::abs(vm.Evaluate(L"x0") - 6.828427) < 1e-5, "first release curve at one quarter of the declared duration");
+	frame(260, 0);
+	Require(vm.Evaluate(L"x0") == 0 && gKeyFrame.pending.empty() && gKeyFrame.saves.empty(), "completed release retires the hold");
+	auto step = [&](ULONGLONG tick) {
+		frame(tick, 'C');
+		frame(tick + 1, 0);
+		return vm.Evaluate(L"y0");
+	};
+	Require(step(300) == 0 && step(310) == 1 && step(320) == 1, "smart and wrap remain disabled after Constants");
+
+	std::ofstream(mod) << "namespace=keys\n[KeyStep]\nkey=C\ntype=cycle\nsmart=$sync\nsmart=false\nwrap=$sync\nwrap=false\n"
+		"delay=$sync\ndelay=100\ntransition=bad\ntransition=100\ny0=0,1\n";
+	bool warned = false;
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, &warned, nullptr, DX12ModLoadReason::UserReload) && warned,
+		"removed declarations and invalid timing settings are diagnosed on reload");
+	Require(step(400) == 1 && step(410) == 0, "invalid first values use immediate, smart and wrapping defaults despite duplicates");
+	std::filesystem::remove(mod);
+	std::filesystem::remove(root);
+	std::filesystem::remove(dir);
+}
+
 void TestKeyConditions()
 {
 	using Vm = MigotoCommandVmUtils;
@@ -6762,6 +6814,10 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 			"\n[ResourceInlineCut]\ntype=Buffer\nformat=R8_UINT\nstride=$buffer_words\narray=1\ndata=01020304\n"
 			"[ResourceNoOverrides]\ntype=Buffer\nbyte_width=-1\narray=-1\nstride=-1\ndata=010203\n"
 			"[ResourceZeroWidth]\ntype=Buffer\nbyte_width=0\narray=8\nstride=1\ndata=01\n"
+			"[ResourceExplicitBytes]\ntype=Buffer\nbyte_width=$buffer_words+1\nwidth=7\nBYTE_WIDTH=8\ndata=01020304\n"
+			"[ResourceAliasZero]\ntype=Buffer\nbyte_width=0\nwidth=7\ndata=01\n"
+			"[ResourceAliasDefault]\ntype=Buffer\nwidth=2\nbyte_width=-1\ndata=010203\n"
+			"[ResourceAliasInvalid]\ntype=Buffer\nbyte_width=$missing\nbyte_width=1\nwidth=3\ndata=0102\n"
 			"[ResourceZeroArray]\ntype=Buffer\narray=0\nstride=1\ndata=01\n"
 			"[ResourceNegativeArray]\ntype=Buffer\narray=-2\nstride=1\ndata=01\n"
 			"[ResourceNegativeAlias]\ntype=Buffer\narray_size=-2\nstride=1\ndata=01\n"
@@ -6814,7 +6870,7 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 		"reject a declared array with no known element width");
 	Require(!EnsureLoadedResourceForPreSkin(device, L"ResourceMissingFile"),
 		"a missing declared file cannot become a zero array");
-	for (const auto *name : {L"ResourceZeroWidth", L"ResourceZeroArray", L"ResourceNegativeArray",
+	for (const auto *name : {L"ResourceZeroWidth", L"ResourceAliasZero", L"ResourceZeroArray", L"ResourceNegativeArray",
 		L"ResourceNegativeAlias", L"ResourceUnknownElement", L"ResourceOverflow", L"ResourceBadStructure",
 		L"ResourcePartialStructure", L"ResourcePartialExplicit"})
 		Require(!EnsureLoadedResourceForCommandList(device, name), "invalid buffer size rejects initial data");
@@ -6845,6 +6901,9 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 	verifyInitialData(L"ResourceFileCut", 0, {'A', 'B', 'C'});
 	verifyInitialData(L"ResourceFileGrow", 4, {'A', 'B', 'C', 'D', 0, 0, 0, 0});
 	verifyInitialData(L"ResourceInlineCut", 2, {1, 2});
+	verifyInitialData(L"ResourceExplicitBytes", 0, {1, 2, 3});
+	verifyInitialData(L"ResourceAliasDefault", 0, {1, 2});
+	verifyInitialData(L"ResourceAliasInvalid", 0, {1, 2, 0});
 	verifyInitialData(L"ResourceNoOverrides", 0, {1, 2, 3});
 	verifyInitialData(L"ResourceWidthWins", 0, {1, 0, 0, 0});
 	verifyInitialData(L"ResourcePartialPlain", 4, {1, 2, 3, 4, 0, 0});
@@ -6868,6 +6927,7 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 		std::ofstream ini(path);
 		ini << "[ResourceClothDecision]\ntype=RWBuffer\nformat=R32G32B32A32_FLOAT\narray=7\n"
 			"[Constants]\nglobal $buffer_words=5\n"
+			"[ResourceExplicitBytes]\ntype=Buffer\nwidth=1\nbyte_width=$buffer_words+1\ndata=01020304\n"
 			"[ResourceFileCut]\ntype=Buffer\nformat=R8_UINT\narray=2\nbyte_width=$buffer_words+1\nfilename="
 			<< file.filename().string() << "\n[ResourceZeroWidth]\ntype=Buffer\nstride=0x2\narray=2\ndata=0506\n"
 			"[ResourceQuotedWide]\ntype=Buffer\ndata=\"new\"\n"
@@ -6879,6 +6939,7 @@ void TestDeclaredModBufferArrays(ID3D12Device *device)
 	verify(L"ResourceClothDecision", 7 * 16, DXGI_FORMAT_R32G32B32A32_FLOAT);
 	verifyInitialData(L"ResourceFileCut", 0, {'A', 'B', 'C', 'D', 0, 0});
 	verifyInitialData(L"ResourceZeroWidth", 2, {5, 6, 0, 0});
+	verifyInitialData(L"ResourceExplicitBytes", 0, {1, 2, 3, 4, 0, 0});
 	verifyInitialData(L"ResourceQuotedWide", 0, {'n', 'e', 'w'});
 	verifyInitialData(L"ResourceInvalidInline", 0, {0xff, 0xff, 0xff, 0x7f, 0, 0});
 	std::filesystem::remove(file);
@@ -10161,6 +10222,8 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 			<< "\ncs-t0=ResourceInput\nhandling=skip\nlocal $gy=1+2*(thread_group_count_y == 8)\nif thread_group_count_y == 10\n$gy=65536\nendif\ndispatch=2,$gy,4\n"
 			"$visits=$visits+1\n$kind=draw_type\n$gate=draw_has_override\n$x=thread_group_count_x\n"
 			"local $y=thread_group_count_y\nif draw_type == 8\nx87=$y\nendif\n"
+			"$number=dispatch_number\npost $after_kind=draw_type\npost $after_number=dispatch_number\n"
+			"$arg_offset=indirect_offset\npost $after_offset=indirect_offset\n"
 			"post $after=$y + thread_group_count_z + $boundary\n";
 		if (requireSecondSrv)
 			ini << "cs-t1=ResourceInput\n";
@@ -10603,12 +10666,58 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	captureOutput(35 * sizeof(UINT));
 	captureOutput(36 * sizeof(UINT), initialOutput.Get());
 	DX12ModRestorePreSkinningUavReplacement(native);
+
+	// The same compute PSO can be used with both registered and opaque signatures.
+	// The two counts precede the argument array. Enable only the second API call after Close.
+	const auto known = DX12IndirectCommand::CreateSignature(wrappedDevice.Get(), D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+		sizeof(D3D12_DISPATCH_ARGUMENTS));
+	const auto opaque = DX12IndirectCommand::CreateSignature(device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+		sizeof(D3D12_DISPATCH_ARGUMENTS) + sizeof(UINT));
+	Require(known && opaque, "create wrapped and native indirect dispatch signatures");
+	constexpr UINT words[10]{0, 0, 2, 3, 4};
+	const auto arguments = Buffer(wrappedDevice.Get(), D3D12_HEAP_TYPE_UPLOAD, sizeof(words));
+	void *bytes = nullptr;
+	Check(arguments->Map(0, nullptr, &bytes));
+	std::memcpy(bytes, words, sizeof(words));
+	arguments->Unmap(0, nullptr);
+	bind();
+	recording.list->SetComputeRoot32BitConstant(2, 1, 0);
+	MigotoCommandVmUtils::SetGlobal(L"$boundary", 0);
+	const auto indirect = [&](ID3D12CommandSignature *signature, UINT offset, UINT kind, UINT number) {
+		const auto visits = value(L"$visits");
+		const auto expectedOffset = kind ? 2 * sizeof(UINT) : 0;
+		recording.list->ExecuteIndirect(signature, 2, arguments.Get(), 2 * sizeof(UINT), arguments.Get(), offset);
+		Require(value(L"$arg_offset") == expectedOffset && value(L"$after_offset") == expectedOffset,
+			"indirect_offset is the start of the argument array, independent of the count buffer offset");
+		Require(value(L"$visits") == visits + 1 && value(L"$kind") == kind && value(L"$after_kind") == kind &&
+			value(L"$number") == number && value(L"$after_number") == number &&
+			value(L"$x") == 0 && value(L"$after") == 0 && value(L"$gate") == 1,
+			"one pre/post context per indirect API call with zero group sizes and no inferred type");
+	};
+	indirect(known.Get(), sizeof(UINT), 9, 1);
+	captureOutput(37 * sizeof(UINT));
+	indirect(known.Get(), 0, 9, 2);
+	captureOutput(38 * sizeof(UINT));
+	indirect(opaque.Get(), sizeof(UINT), 0, 2);
+	bind();
+	DX12WrapperRuntimeUtils::Dispatch(native, 2, 5, 1, dispatch);
+	Require(value(L"$kind") == 8 && value(L"$after_kind") == 8 && value(L"$x") == 2 && value(L"x87") == 5,
+		"direct dispatch restores its own argument context after ExecuteIndirect");
+	Require(value(L"$arg_offset") == 0 && value(L"$after_offset") == 0 && value(L"indirect_offset") == 0,
+		"direct dispatch and expressions outside a call have no argument offset");
+	MigotoCommandVmUtils::State largeOffset;
+	largeOffset.call.type = DrawCall::DispatchIndirect;
+	largeOffset.call.IndirectOffset = (UINT64{1} << 32) + 4;
+	Require(largeOffset.Evaluate(L"indirect_offset") == 4294967296.0f,
+		"the VM converts the full 64-bit offset to float32 without truncating it to UINT");
+	DX12ModRestorePreSkinningUavReplacement(native);
 	Check(recording.list->Close());
+	Write(arguments.Get(), 1);
 	queue->ExecuteCommandLists(1, batch);
 	Drain(device, queue.Get());
 
 	void *mapped = nullptr;
-	D3D12_RANGE reads{0, 37 * sizeof(UINT)};
+	D3D12_RANGE reads{0, 39 * sizeof(UINT)};
 	Check(readback->Map(0, &reads, &mapped));
 	const auto *values = static_cast<const UINT*>(mapped);
 	const bool indirectWrites = values[24] == 59 && values[25] == 59 && values[26] == 105 && values[27] == 105;
@@ -10622,6 +10731,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	const bool alternatingUavs = values[32] == 11 && values[30] == 77 && values[31] == 77;
 	const bool rewrittenUav = values[33] == 82 && values[34] == 77;
 	const bool copiedUav = values[35] == 82 && values[36] == 86;
+	const bool indirectGroups = values[37] == 82 && values[38] == 87;
 	if (!copiedUav)
 		std::fprintf(stderr, "Opaque UAV copy: previous=%u new=%u\n", values[35], values[36]);
 	if (!alternatingUavs)
@@ -10641,6 +10751,7 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	Require(alternatingUavs, "equal-layout pre-skin dispatches write each alternating UAV");
 	Require(rewrittenUav, "pre-skin dispatch observes a UAV rewritten at the same table address");
 	Require(copiedUav, "pre-skin dispatch observes physical copies with an unchanged logical UAV identity");
+	Require(indirectGroups, "indirect dispatch honors the GPU count, argument offset and original groups despite a script override");
 }
 
 void TestAutomaticDraws(ID3D12Device *device)
@@ -12012,6 +12123,7 @@ int main(int argc, char **argv)
 		TestHuntingModes();
 		TestHuntingActiveIaBuffers(device.Get());
 		TestProfilingStageOverview();
+		TestKeyStaticSettings();
 		TestKeyConditions();
 		TestControllerInputs();
 		TestSharedModTriggers();

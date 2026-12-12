@@ -127,6 +127,7 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		"[ShaderRegex0Declaration.Pattern]\n^define void @main\n[ShaderRegex0Declaration.InsertDeclarations]\n";
 	const std::string inner = "%ModInner = type { i32, i32 }\n";
 	const std::string outer = "%\"Mod=Outer\" = type { %ModInner }\n";
+	const std::string localDecl = "@modLocal = internal global i32 11, align 4\n";
 	constexpr auto typedMaximum =
 		R"(%modSlot = alloca %"Mod=Outer", align 4\n)"
 		R"(%modField = getelementptr inbounds %"Mod=Outer", %"Mod=Outer"* %modSlot, i32 0, i32 0, i32 1\n)"
@@ -144,12 +145,14 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 			return std::filesystem::last_write_time(path);
 		};
 		std::string cachedMaximum = typedMaximum;
+		cachedMaximum.replace(cachedMaximum.find("i32 53"), 6, "i32 %modLimit");
+		cachedMaximum.insert(0, R"(store i32 53, i32* @modLocal, align 4\n%modLimit = load i32, i32* @modLocal, align 4\n)");
 		const auto result = cachedMaximum.find("%modResult");
 		cachedMaximum.replace(cachedMaximum.rfind("%modResult"), 10, "${result}");
 		cachedMaximum.replace(result, 10, "$result");
 		const auto valid = [&] {
 			return dispatch(declaredStore.c_str(), cachedMaximum.c_str(), 53, true,
-				firstGroup + maximum + inner + sameGroup + outer, "result");
+				firstGroup + maximum + inner + localDecl + sameGroup + outer, "result");
 		};
 		if (cachePass == DxilCachePass::Write) {
 			Require(!std::filesystem::exists(path), "first process starts with an empty cache");
@@ -262,7 +265,21 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	dispatch(store, readConstant, 53, true, firstGroup + constantDecl);
 	dispatch(store, readConstant, 17, false, sameGroup + "@modAnswer = private constant i32 71\n");
 	dispatch(store, readConstant, 71, true, sameGroup + "@modAnswer = internal constant i32 71, align 4\n");
+	dispatch(store, readConstant, 71, true, sameGroup + "@modAnswer = internal addrspace(0) constant i32 71, align 4\n");
 	dispatch(store, readConstant, 17, false, sameGroup + constantDecl + "@main = internal constant i32 7\n");
+	constexpr auto useLocal =
+		R"(%seed = load i32, i32* @modLocal, align 4\n%next = add i32 %seed, 42\n)"
+		R"(store i32 %next, i32* @modLocal, align 4\n%modValue = load i32, i32* @modLocal, align 4\n${1}%modValue${2})";
+	dispatch(store, useLocal, 53, true, sameGroup + localDecl + localDecl);
+	dispatch("^define void @main", nullptr, 17, false, sameGroup + localDecl);
+	Require(!dispatch(store, useLocal, 17, false, firstGroup + localDecl + sameGroup +
+		"@modLocal = internal global i32 17, align 4\n"),
+		"conflicting initializers roll back the variable and the edit using it");
+	dispatch(store, useLocal, 17, false, sameGroup + "@modLocal = internal global i32, align 4\n");
+	dispatch(store, useLocal, 17, false, sameGroup + "@modLocal = internal global float 1.0, align 4\n");
+	dispatch(store, useLocal, 17, false, sameGroup + "@modLocal = external global i32\n");
+	Require(dispatch(store, useLocal, 59, true, firstGroup + "@modLocal = internal addrspace(0) global i32 17, align 4\n"),
+		"a later group reads and updates the reloaded per-invocation initializer");
 	const std::string sharedDecl = "@modScratch = external addrspace(3) global i32, align 4\n";
 	constexpr auto useShared =
 		R"(store i32 53, i32 addrspace(3)* @modScratch, align 4\n)"

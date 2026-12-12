@@ -20,6 +20,7 @@ struct DX12DispatchCommandPlan {
 	std::vector<const std::wstring *> regex;
 	std::optional<std::vector<const std::wstring *>> dxilPatchRegex;
 	DX12PreSkinComputeInvocation *preSkin = nullptr;
+	std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot> textureRules;
 };
 
 namespace {
@@ -75,9 +76,9 @@ struct DispatchShaderCall {
 
 class DispatchRecording {
 public:
-	DispatchRecording(ID3D12GraphicsCommandList *list, DX12PreSkinComputeInvocation *preSkin) : list(list)
+	DispatchRecording(ID3D12GraphicsCommandList *list, const DX12DispatchCommandPlan &plan) : list(list), plan(plan)
 	{
-		if (preSkin) {
+		if (auto *preSkin = plan.preSkin) {
 			compute = std::make_unique<DX12CustomComputeSession>();
 			compute->preSkin = preSkin;
 			if (!preSkin->paletteName.empty())
@@ -110,10 +111,7 @@ public:
 			issue(nullptr, nullptr);
 			return true;
 		}
-		auto &session = executor ? executor->mComputeSession : compute;
-		if (!session)
-			session = std::make_unique<DX12CustomComputeSession>();
-		return DX12DispatchWithResourceBindings(Device(), list, slots, *session, generation, groups, issue);
+		return DX12DispatchWithResourceBindings(Device(), list, slots, Session(), generation, groups, issue);
 	}
 
 	std::optional<DX12ComputeResourceRef> CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const Bunny::CommandListAction &action)
@@ -150,11 +148,32 @@ public:
 		return DX12AssignedComputeSrvProperty(Device(), list, executor ? executor->mComputeSession.get() : compute.get(), found->second, property, shader ? UINT_MAX : slot);
 	}
 
+	float TextureFilter(MigotoCommandVmUtils::SrvStage stage, UINT slot, bool candidateOnly)
+	{
+		if (stage != MigotoCommandVmUtils::SrvStage::Compute || shader || !plan.textureRules)
+			return candidateOnly ? 0.0f : std::numeric_limits<float>::quiet_NaN();
+		const Bunny::CommandListTarget target{Bunny::CommandListTargetKind::ShaderResource, stage, slot};
+		const DrawCallParameters call{DrawCall::Dispatch};
+		const DX12TextureFilterQuery query{*plan.textureRules, target, call, candidateOnly};
+		const auto found = callerResources.find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
+		if (found == callerResources.end())
+			return query.Observed(device.Get(), list);
+		return query.Observed(Device(), list, &found->second, &Session(), plan.generation);
+	}
+
 	DX12DispatchSlotMap callerResources;
 	DispatchShaderCall *shader = nullptr;
 
 	ID3D12GraphicsCommandList *list;
 private:
+	DX12CustomComputeSession &Session()
+	{
+		auto &session = executor ? executor->mComputeSession : compute;
+		if (!session)
+			session = std::make_unique<DX12CustomComputeSession>();
+		return *session;
+	}
+
 	ID3D12Device *Device() const
 	{
 		if (!device)
@@ -162,6 +181,7 @@ private:
 		return device.Get();
 	}
 
+	const DX12DispatchCommandPlan &plan;
 	mutable Microsoft::WRL::ComPtr<ID3D12Device> device;
 	std::unique_ptr<DX12CustomComputeSession> compute;
 	DX12IaHashState emptyIa;
@@ -272,6 +292,9 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 		if (body.pre.size() == 1 && body.pre.front().kind == Bunny::CommandListActionKind::HandlingSkip && body.post.empty())
 			plan.direct = nullptr;
 	}
+	// Pin the rules from the same publication as the command lists through both phases.
+	if (plan.direct || hasRegex)
+		plan.textureRules = SnapshotCommandExecutionRuntimeShared();
 	ReleaseSRWLockExclusive(&gModLock);
 	if (!plan.direct && !hasRegex)
 		return {};
@@ -288,7 +311,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		issueGame(nullptr);
 		return;
 	}
-	DispatchRecording recording(list, plan.preSkin);
+	DispatchRecording recording(list, plan);
 	bool preSkinFailed = false;
 	auto &shader = recording.shader;
 	bool computeSucceeded = false;
@@ -306,6 +329,10 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			vm.call.ThreadGroupCountY = y;
 			vm.call.ThreadGroupCountZ = z;
 			vm.resourceContext = &recording;
+			vm.drawContext = &recording;
+			vm.textureFilter = [](void *ctx, MigotoCommandVmUtils::SrvStage stage, unsigned slot, bool candidateOnly) {
+				return static_cast<DispatchRecording *>(ctx)->TextureFilter(stage, slot, candidateOnly);
+			};
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
 				return DX12ReadBoundShaderFilter(static_cast<const DispatchRecording *>(ctx)->list, stage);
 			};

@@ -16,6 +16,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -68,6 +70,31 @@ bool DescriptorBindingMatchesTarget(
 	const DX12CurrentShaderResourceBinding &binding,
 	const Bunny::CommandListTarget &target);
 
+// The returned binding belongs to the supplied vector and was observed in the current tracking epoch.
+const DX12CurrentShaderResourceBinding *DX12FindObservedBinding(ID3D12GraphicsCommandList *list,
+	Bunny::CommandListShaderStage stage, UINT slot, D3D12_DESCRIPTOR_RANGE_TYPE type,
+	const DX12SimulateContext *state, std::vector<DX12CurrentShaderResourceBinding> &bindings);
+
+struct DX12ComputeResourceRef;
+class DX12CustomComputeSession;
+
+// Evaluate a slot without executing the matching TextureOverride command lists.
+struct DX12TextureFilterQuery {
+	const DX12CommandExecutionRuntimeSnapshot &snapshot;
+	const Bunny::CommandListTarget &target;
+	const DrawCallParameters &call;
+	bool candidateOnly;
+
+	float Unbound() const { return candidateOnly ? 0.0f : -0.0f; }
+	float Resolved(const std::vector<DX12ResolvedGraphicsSrvBinding> &bindings) const;
+	float Observed(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+		const DX12ComputeResourceRef *assignment = nullptr, const DX12CustomComputeSession *session = nullptr,
+		UINT64 generation = 0) const;
+	std::optional<float> AssignedCompute(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+		const DX12SimulateContext &state, const DX12CurrentShaderResourceBinding &original,
+		const DX12ComputeResourceRef &assignment, const DX12CustomComputeSession *session, UINT64 generation) const;
+};
+
 // Find the texture overrides that match a command-list target for this draw.
 bool FindTargetTextureOverride(
 	ID3D12GraphicsCommandList *commandList,
@@ -76,6 +103,8 @@ bool FindTargetTextureOverride(
 	uint32_t firstVertex, uint32_t firstIndex, uint32_t firstInstance,
 	std::vector<DX12TextureOverrideMatch> *matches,
 	const std::vector<DX12CurrentShaderResourceBinding> *preResolvedGraphicsSrvs = nullptr);
+
+DX12ResolvedGraphicsSrvBinding ResolveTextureViewBinding(const Bunny::CommandListTarget &target, const DX12TextureView &view);
 
 // Resolve one replacement resource for a descriptor target, with its draw texture when requested.
 bool BuildResolvedDescriptorBindingsForResourceOverride(
@@ -93,7 +122,7 @@ void ResolveGraphicsSrvBindings(
 	bool needHashes,
 	ID3D12GraphicsCommandList *commandList,
 	ID3D12Device *cachedDevice,
-	const std::vector<DX12CurrentShaderResourceBinding> &bindings,
+	std::span<const DX12CurrentShaderResourceBinding> bindings,
 	std::vector<DX12ResolvedGraphicsSrvBinding> *resolvedBindings);
 
 class DX12GraphicsSrvCacheKey;

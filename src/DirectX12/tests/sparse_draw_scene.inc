@@ -572,6 +572,69 @@ void TestSparseDrawScene(ID3D12Device *device)
 		Require(exact, "the GPU sampled the exact position, normal and tangent bytes without rasterizing");
 		printf("native vertex stream sampling matched all %zu bytes\n", sizeof(rows));
 	}
+	{
+		// Keep expression reads outside the timing samples. Only the replacement
+		// DDS has one row, so the native atlas can never satisfy this rule.
+		auto shared = parameter;
+		shared.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		auto deniedDesc = rootDesc;
+		deniedDesc.pParameters = &shared;
+		deniedDesc.Flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS;
+		ComPtr<ID3DBlob> encoded;
+		ComPtr<ID3D12RootSignature> deniedRoot;
+		Check(D3D12SerializeRootSignature(&deniedDesc, D3D_ROOT_SIGNATURE_VERSION_1, &encoded, nullptr));
+		Check(wrapped->CreateRootSignature(0, encoded->GetBufferPointer(), encoded->GetBufferSize(), IID_PPV_ARGS(&deniedRoot)));
+		auto deniedPipelineDesc = desc;
+		deniedPipelineDesc.pRootSignature = deniedRoot.Get();
+		ComPtr<ID3D12PipelineState> deniedPipeline;
+		Check(wrapped->CreateGraphicsPipelineState(&deniedPipelineDesc, IID_PPV_ARGS(&deniedPipeline)));
+		std::ofstream(iniPath) << "[Constants]\nglobal $direct_hit=0\nglobal $direct_null=0\nglobal $direct_miss=0\nglobal $direct_denied=0\n"
+			"[ShaderOverrideScene]\nhash=" << std::hex << shaders.ps << "\nchecktextureoverride=ib\n"
+			"[TextureOverrideObject]\nhash=" << indexHashes.front() << "\nmatch_index_count=3\n"
+			"run_direct_draw_batch=CommandListDirectFilter\n"
+			"[TextureOverrideSingleRow]\nmatch_width=4\nmatch_height=1\nfilter_index=7.25\n"
+			"[ResourceSingleRow]\nfilename=" << name << ".dds\n"
+			"[ResourceAtlas]\nfilename=" << name << "-caller.dds\n"
+			"[CommandListDirectFilter]\nvs-t0=ResourceSingleRow\n"
+			"$direct_hit=vs-t0 == 7.25 && vs-t0->tocandidate == 1\n"
+			"vs-t0=null\n$direct_null=vs-t0 === -0.0 && vs-t0->tocandidate == 0\n"
+			"vs-t0=ResourceAtlas\n$direct_miss=vs-t0 === 0.0 && vs-t0->tocandidate == 0\n"
+			"ps-t0=ResourceSingleRow\n$direct_denied=ps-t0 === -0.0 && ps-t0->tocandidate == 0 && ps-t0->height == 1\n"
+			"drawindexed=from_caller\n";
+		Require(DX12ModRuntimeLoad(iniPath.c_str()), "load direct SRV filter rules");
+		DX12ModRefreshRuntimeStateAfterReload();
+		List commands(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = commands.list.Get();
+		list->SetPipelineState(deniedPipeline.Get());
+		list->SetGraphicsRootSignature(deniedRoot.Get());
+		list->SetDescriptorHeaps(1, visible.GetAddressOf());
+		list->SetGraphicsRootDescriptorTable(0, srvGpu);
+		list->OMSetRenderTargets(1, &rtv, TRUE, nullptr);
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		list->IASetIndexBuffer(&indexViews.front());
+		const D3D12_VERTEX_BUFFER_VIEW markerView{originalMarkers->GetGPUVirtualAddress(), markerBytes, sizeof(float)};
+		list->IASetVertexBuffers(0, 1, &markerView);
+		const D3D12_VIEWPORT viewport{0, 0, 1, 1, 0, 1};
+		const D3D12_RECT scissor{0, 0, 1, 1};
+		list->RSSetViewports(1, &viewport);
+		list->RSSetScissorRects(1, &scissor);
+		const UINT before = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed);
+		list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		Check(list->Close());
+		ID3D12CommandList *submitted[]{DX12WrapperRuntimeUtils::UnwrapCommandList(list)};
+		queue->ExecuteCommandLists(1, submitted);
+		Drain(device, queue.Get());
+		Require(DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed) == before + 1,
+			"filter reads preserve the direct batch with descriptor ledgers disabled");
+		Require(MigotoCommandVmUtils::LookupVariable({}, L"$direct_hit") == 1,
+			"filter and candidate read the queued direct texture before drawing");
+		Require(MigotoCommandVmUtils::LookupVariable({}, L"$direct_null") == 1,
+			"unbinding a direct texture immediately returns negative zero and no candidate");
+		Require(MigotoCommandVmUtils::LookupVariable({}, L"$direct_miss") == 1,
+			"rebinding a nonmatching direct texture returns positive zero and no candidate");
+		Require(MigotoCommandVmUtils::LookupVariable({}, L"$direct_denied") == 1,
+			"a denied direct assignment preserves the logical input without patching the shared game slot");
+	}
 	for (const auto &extension : {".ini", ".ib", ".dds", ".cso"})
 		std::filesystem::remove(name + extension);
 	std::filesystem::remove(name + "-palette.cso");

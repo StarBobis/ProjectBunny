@@ -3233,6 +3233,17 @@ void test_dx11_to_candidate_regression()
     set_hash(texture.Get(), 0x5a17c0de);
     require_batch(evaluate(L"ps-t127->tocandidate") == 1, "candidate: returning hash recomputes match");
 
+    config.load("global $base_index=3\n"
+        "[TextureOverrideExact]\nhash=5a17c0de\nmatch_priority=90\nfilter_index=22\n"
+        "[TextureOverrideFuzzya]\nmatch_width=8\nmatch_vertex_count=9\nmatch_priority=-7\nfilter_index=$base_index/2\n"
+        "[TextureOverrideFuzzyZ]\nmatch_width=8\nmatch_vertex_count=9\nmatch_priority=-7\nfilter_index=16\n"
+        "[TextureOverrideDefault]\nmatch_width=8\nmatch_priority=20\n", 0, true);
+    require_batch(evaluate(L"ps-t127") == 1.5f,
+        "filter: fuzzy indices follow exact hashes, with priority then original section spelling as tie breakers");
+    ++info.VertexCount;
+    require_batch(evaluate(L"ps-t127") == 22, "filter: the exact index survives a fuzzy match with no index");
+    --info.VertexCount;
+
     const char* fuzzy =
         "global $candidate_commands=0\n[TextureOverrideCandidateFuzzy]\n"
         "match_type=Texture2D\nmatch_width=res_width\nmatch_height=8\nmatch_index_count=6\n"

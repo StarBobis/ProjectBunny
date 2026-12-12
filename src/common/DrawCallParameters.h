@@ -36,4 +36,5 @@ struct DrawCallParameters
 	std::uint32_t ThreadGroupCountY = 0;
 	std::uint32_t ThreadGroupCountZ = 0;
 	std::uint64_t PixelShaderHash = 0;
+	std::uint64_t IndirectOffset = 0;
 };

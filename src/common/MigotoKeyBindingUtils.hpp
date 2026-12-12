@@ -155,7 +155,7 @@ public:
 		ReadInputBindings(ini, *bindings, warnings);
 	}
 
-	// Like DX11, snapshot numeric Key targets after global declarations and before Constants runs.
+	// Like DX11, snapshot Key options and IniParams after global declarations and before Constants runs.
 	static std::vector<Binding> ReadIniParamOverrides(const IniDocument &ini, std::vector<std::wstring> *warnings,
 		std::optional<unsigned> huntingMode = {}, MigotoCommandVmUtils::GlobalVariables *declarations = nullptr)
 	{
@@ -172,13 +172,35 @@ public:
 		});
 		for (const auto *keySection : sections) {
 			const auto &section = *keySection;
+			if (!section.FindFirstSetting(L"key") && !section.FindFirstSetting(L"back")) {
+				if (warnings)
+					warnings->push_back(section.name + L": missing key");
+				continue;
+			}
 			auto &binding = bindings.emplace_back();
 			binding.section = section.name;
 			binding.inputScope = section.inputScope;
 			binding.originalSection = section.originalName.empty() ? section.name : section.originalName;
-			std::wstring type;
-			if (ini.GetString(section.name.c_str(), L"type", &type))
-				binding.type = ParseBindingType(type);
+			if (const auto *type = section.FindFirstSetting(L"type"))
+				binding.type = ParseBindingType(type->value);
+			const auto delay = [&](const wchar_t *key) {
+				return ReadStaticIntegerSetting(section.FindFirstSetting(key), huntingMode, declarations, warnings).value_or(0);
+			};
+			binding.delays = {delay(L"delay"), delay(L"release_delay")};
+			if (binding.type == BindingType::Cycle) {
+				const auto flag = [&](const wchar_t *key) {
+					const auto *entry = section.FindFirstSetting(key);
+					if (!entry)
+						return true;
+					const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(entry->value),
+						entry->iniNamespace, huntingMode, declarations);
+					if (!value && warnings)
+						warnings->push_back(section.name + L": invalid " + key + L": " + entry->value);
+					return value.value_or(true);
+				};
+				binding.cycle.wrap = flag(L"wrap");
+				binding.cycle.smart = flag(L"smart");
+			}
 
 			std::map<std::wstring, VariableValues> parameters;
 			for (const auto &entry : section.entries) {
@@ -218,6 +240,9 @@ public:
 			}
 			for (auto &[name, variable] : parameters)
 				binding.variables.push_back(std::move(variable));
+			for (auto key : {L"transition", L"release_transition", L"transition_type", L"release_transition_type"})
+				if (const auto *entry = section.FindFirstSetting(key))
+					ReadTransitions(binding, key, entry->value, entry->iniNamespace, warnings, huntingMode, declarations);
 		}
 		return bindings;
 	}
@@ -226,30 +251,13 @@ public:
 	{
 		for (auto &binding : bindings) {
 			const auto &section = *ini.FindSection(binding.section.c_str());
-			bool havePressDelay = false, haveReleaseDelay = false, haveCondition = false;
+			bool haveCondition = false;
 			bool usesWindowSnapshot = false;
 			for (const IniEntry &entry : section.entries) {
 				if (!entry.hasEquals)
 					continue;
 				std::wstring key = IniDocumentText::ToLower(IniDocumentText::Trim(entry.key));
 				std::wstring value = IniDocumentText::Trim(entry.value);
-				if (key == L"delay" || key == L"release_delay") {
-					const bool press = key == L"delay";
-					bool &seen = press ? havePressDelay : haveReleaseDelay;
-					if (!seen && !value.empty()) {
-						seen = true; // DX11 uses the first scalar setting in the section.
-						const auto delay = MigotoCommandVmUtils::ReadStaticIniInteger(IniDocumentText::ToLower(value), entry.iniNamespace);
-						if (!delay && warnings)
-							warnings->push_back(section.name + L": invalid " + key + L": " + value);
-						(press ? binding.delays.press : binding.delays.release) = delay.value_or(0);
-					}
-					continue;
-				}
-				if (key == L"transition" || key == L"release_transition" ||
-					key == L"transition_type" || key == L"release_transition_type") {
-					ReadTransitions(binding, key, value, entry.iniNamespace, warnings);
-					continue;
-				}
 				if (key == L"condition") {
 					if (haveCondition || value.empty())
 						continue;
@@ -275,13 +283,6 @@ public:
 						}
 						validate(binding.condition);
 					}
-					continue;
-				}
-				if (binding.type == BindingType::Cycle && (key == L"wrap" || key == L"smart")) {
-					const auto flag = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(value), entry.iniNamespace);
-					if (!flag && warnings)
-						warnings->push_back(section.name + L": invalid " + key + L": " + value);
-					(key == L"wrap" ? binding.cycle.wrap : binding.cycle.smart) = flag.value_or(true);
 					continue;
 				}
 				if (key == L"key" || key == L"back") {
