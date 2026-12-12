@@ -39,6 +39,9 @@ draw = 3, 0
 | `sample_mask` | 用十六进制掩码指定可写的采样，`0x` 前缀可省略。例如在 4× MSAA 下，`A` 开放采样 1 和 3，`12` 只开放采样 1 |
 | `cull` | none/front/back |
 | `depth_clip_enable` | 是否按近、远裁剪平面裁剪几何体。支持 `on`、`off`、`true`、`false` 和加载时求值的布尔表达式 |
+| `depth_bias` | 有符号整数深度偏移。实际偏移量依赖深度缓冲格式 |
+| `slope_scaled_depth_bias` | 乘以三角形最大深度斜率的浮点系数 |
+| `depth_bias_clamp` | 限制常量及斜率偏移之和。正值指定上限，负值指定下限，零表示不限幅 |
 | `topology` | point_list、line_list/strip、triangle_list/strip 及支持的邻接/patch 形式 |
 | `o0`–`o7` | 自定义元素识别的渲染目标槽。值含 `bb` 时使用后备缓冲 |
 
@@ -47,6 +50,10 @@ draw = 3, 0
 独立 Present 绘制使用单采样后备缓冲，只有 `sample_mask` 的最低一位决定该采样是否可写。光栅化默认使用实心填充，正面按顺时针判断。
 
 `depth_clip_enable` 取节内第一条非空设置。省略或值无效时，游戏绘制沿用调用者的深度裁剪设置，独立 Present 绘制默认开启深度裁剪。
+
+三种深度偏移设置也各自取第一条非空值，支持加载时数值表达式。`depth_bias` 将表达式结果向零取整。省略或解析失败的字段在游戏绘制中继承调用者值，在独立 Present 中取零。独立 Present 使用仅颜色的后备缓冲。要通过深度比较观察偏移，可在绑定了深度缓冲的游戏绘制中使用。
+
+游戏管线启用动态深度偏移时，显式配置了以上任一偏移值的自定义绘制会跳过，以保留游戏通过 `RSSetDepthBias` 设置的当前值。[DirectX 动态深度偏移规范](https://microsoft.github.io/DirectX-Specs/d3d/VulkanOn12.html#depth-bias-state)
 
 深度、模板、采样器和逐目标混合的完整 DX11 状态集合不视为兼容。需要这些状态时，先核对当前执行路径，避免得到默认状态却误以为配置生效。
 

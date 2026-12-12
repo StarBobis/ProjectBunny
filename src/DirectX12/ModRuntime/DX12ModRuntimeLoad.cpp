@@ -1901,13 +1901,13 @@ bool DX12ModRuntimeLoad(
 	auto parseDeclaredSections = [&](Vm::GlobalVariables &declarations) {
 		resourceLimits = Bunny::MigotoResourceParser::ParseSections(iniLoad.document, resources, resourceColorSpace,
 			huntingMode, declarations, iniLoad.warnings, &texturePools);
-		Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides, &iniLoad.warnings);
 		keyBindings = Bunny::MigotoKeyBindingUtils::ReadIniParamOverrides(iniLoad.document, &iniLoad.warnings, huntingMode, &declarations);
 		Bunny::ReadPresetSettings(presets, iniLoad.document, iniLoad.warnings, huntingMode, declarations);
 		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings, &declarations);
-		const Bunny::ShaderFilterParseContext context{huntingMode, &declarations};
+		const Bunny::IniNumericParseContext context{huntingMode, &declarations};
 		Bunny::MigotoShaderOverrideParser::ParseSections(iniLoad.document, &shaderOverrides, &iniLoad.warnings, context);
 		Bunny::MigotoShaderRegexParser::ParseSections(iniLoad.document, &shaderRegexes, iniLoad.warnings, context);
+		Bunny::MigotoTextureOverrideParser::ParseSections(iniLoad.document, &textureOverrides, &iniLoad.warnings, context);
 	};
 	Vm::SettingsLoadResult settings{};
 	if (runConstants) {

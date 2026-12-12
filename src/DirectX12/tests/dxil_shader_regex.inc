@@ -54,7 +54,7 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	};
 	const auto expectedRoot = partBytes(code.data, code.size, DXC_PART_ROOT_SIGNATURE);
 	const auto dispatch = [&](const char *pattern, const char *replacement, UINT expected, bool edited,
-		const std::string &extraRules = {}) {
+		const std::string &extraRules = {}, std::string_view temps = {}) {
 		const auto expect = [&](bool passed, const char *message) {
 			if (!passed)
 				Require(false, (std::string(message) + " [" + pattern + " -> " +
@@ -65,11 +65,13 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 			if (cachePass != DxilCachePass::None)
 				file << "[Rendering]\ncache_directory=" << cacheDirectory.string() << "\ncache_shaders=1\n";
 			file << "[Constants]\nglobal $edited=0\nglobal $original=0\nglobal $changed=0\nglobal $which=0\nglobal $declared=0\n"
-				"[ShaderRegexAEdit]\nshader_model=cs_6_0\nfilter_index=9\n$edited=$edited+1\n[ShaderRegexAEdit.Pattern]\n"
-				<< pattern << "\n";
+				"[ShaderRegexAEdit]\nshader_model=cs_6_0\nfilter_index=9\n$edited=$edited+1\n";
+			if (!temps.empty())
+				file << "temps=" << temps << "\n";
+			file << "[ShaderRegexAEdit.Pattern]\n" << pattern << "\n";
 			if (replacement)
 				file << "[ShaderRegexAEdit.Pattern.Replace]\n" << replacement << "\n";
-			file << extraRules << "[ShaderRegexBOriginal]\nshader_model=cs_6_0\nfilter_index=3\n$original=$original+1\n$which=cs\n[ShaderRegexBOriginal.Pattern]\n"
+			file << extraRules << "[ShaderRegexBOriginal]\nshader_model=cs_6_0\ntemps=unused\nfilter_index=3\n$original=$original+1\n$which=cs\n[ShaderRegexBOriginal.Pattern]\n"
 				"i32 undef, i32 17, i32 undef\n"
 				"[ShaderRegexCChanged]\nshader_model=cs_6_0\n$changed=$changed+1\n$which=cs\n[ShaderRegexCChanged.Pattern]\n"
 				"i32 undef, i32 (?:53|%modValue), i32 undef\n";
@@ -141,8 +143,13 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 			std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - std::chrono::hours(48));
 			return std::filesystem::last_write_time(path);
 		};
+		std::string cachedMaximum = typedMaximum;
+		const auto result = cachedMaximum.find("%modResult");
+		cachedMaximum.replace(cachedMaximum.rfind("%modResult"), 10, "${result}");
+		cachedMaximum.replace(result, 10, "$result");
 		const auto valid = [&] {
-			return dispatch(declaredStore.c_str(), typedMaximum, 53, true, firstGroup + maximum + inner + sameGroup + outer);
+			return dispatch(declaredStore.c_str(), cachedMaximum.c_str(), 53, true,
+				firstGroup + maximum + inner + sameGroup + outer, "result");
 		};
 		if (cachePass == DxilCachePass::Write) {
 			Require(!std::filesystem::exists(path), "first process starts with an empty cache");
@@ -172,7 +179,7 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 		std::vector<uint32_t> eligible, gameEligible;
 		for (const auto &[name, group] : gShaderRegexes) {
 			eligible.push_back(group.groupIndex);
-			if (!group.edits)
+			if (!group.edits || !group.edits->ChangesBytecode())
 				gameEligible.push_back(group.groupIndex);
 		}
 		DX12ShaderRegexDiskResult record;
@@ -246,6 +253,25 @@ void TestDxilRegexReplacement(ID3D12Device *device, ID3D12Device *wrapped, const
 	dispatch(store, useShared, 17, false, sameGroup + "@modScratch = external addrspace(1) global i32\n");
 	Require(dispatch(store, useShared, 53, true, firstGroup + sharedDecl),
 		"a later edit can use groupshared memory from a preceding group after reload");
+	// Explicitly quoted names, including hex-escaped bytes and literal dollar
+	// signs, belong to the author. Allocate the two temps around them.
+	constexpr auto useTemps =
+		R"(%"_\\2E0.0" = add i32 40, 10\n%"literal$$scratch" = add i32 %"_\\2E0.0", 1\n)"
+		R"(${scratch} = add i32 %"literal\\24scratch", 1\n$scratchMore = add i32 $scratch, 1\n)"
+		R"(%modValue = add i32 ${scratchMore}, 0\n${1}%modValue${2})";
+	dispatch(store, useTemps, 53, true, {}, "scratchMore scratch scratch");
+	const std::string firstTempGroup = "[ShaderRegex0First]\nshader_model=cs_6_0\ntemps=scratch\n"
+		"$declared=$declared+1\n[ShaderRegex0First.Pattern]\n" + std::string(store) +
+		"\n[ShaderRegex0First.Pattern.Replace]\n$scratch = add i32 17, 1\\n${1}17${2}\n";
+	constexpr auto nextTemp = R"($scratch = add i32 52, 1\n%modValue = add i32 ${scratch}, 0\n${1}%modValue${2})";
+	Require(dispatch(store, nextTemp, 53, true, firstTempGroup, "scratch"),
+		"separate matching groups can reuse a temp name without redefining the earlier SSA value");
+	dispatch(store, R"($scratch = add i32 1, 2\n$scratch = add i32 3, 4\n${1}$scratch${2})",
+		17, false, {}, "scratch"); // SSA permits one definition.
+	std::string captureConflict = store;
+	captureConflict.replace(captureConflict.find("(["), 1, "(?<scratch>");
+	dispatch(captureConflict.c_str(), useTemps, 17, false, {}, "scratch scratchMore");
+	dispatch(store, useTemps, 53, true, {}, "scratchMore scratch"); // F10 recovery
 	dispatch(store, useMaximum, 17, false); // unresolved reference
 	dispatch(store, useMaximum, 53, true, sameGroup + maximum + maximum);
 	dispatch(store, typedMaximum, 17, false, sameGroup + maximum + inner); // missing outer definition
@@ -334,7 +360,7 @@ void TestDxilShaderRegex(ID3D12Device *device, DxilCachePass cachePass = DxilCac
 			"[ShaderRegexExcluded]\nshader_model=cs_6_0\nexclude_hash=" << std::hex << info.cs <<
 			"\n$unexpected=2\n[ShaderRegexExcluded.Pattern]\n.*\n"
 			"[ShaderRegexEdit]\nshader_model=cs_5_0 cs_6_0\ntemps=tmp\n$unexpected=3\n[ShaderRegexEdit.Pattern]\n.*\n"
-			"[ShaderRegexEdit.Pattern.Replace]\nret\n"
+			"[ShaderRegexEdit.Pattern.Replace]\nret\n[ShaderRegexEdit.InsertDeclarations]\ndcl_temps 1\n"
 			"[ShaderRegexDecl]\nshader_model=cs_6_0\n$unexpected=4\n[ShaderRegexDecl.Pattern]\n.*\n"
 			"[ShaderRegexDecl.InsertDeclarations]\ndcl_temps 1\n"
 			"[ShaderRegexDxilModelOnly]\nshader_model=ps_5_0 ps_6_0\n[ShaderRegexDxilModelOnly.InsertDeclarations]\n"

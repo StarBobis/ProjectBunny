@@ -751,12 +751,18 @@ void test_constants_abort()
     }
     config.load("global $bias=-4\n$bias=20\n"
         "[ShaderOverrideAuditFilter]\nhash=123456789abcdef0\nfilter_index=$bias-2.25\n"
-        "[ShaderRegexAuditFilter]\nshader_model=ps_5_0\nfilter_index=$bias+3.5\n", 0, true);
+        "[ShaderRegexAuditFilter]\nshader_model=ps_5_0\nfilter_index=$bias+3.5\n"
+        "[TextureOverrideAuditRank]\nhash=1234abcd\nmatch_priority=\nmatch_priority=$bias / 3\nmatch_priority=99\n"
+        "[TextureOverrideAuditBadRank]\nhash=1234abce\nmatch_priority=draw_type\nmatch_priority=99\n", 0, true);
     device.wrapper->InitIniParams();
     require_batch(command_list_globals.at(L"$bias").fval == 20 &&
         G->mShaderOverrideMap.at(0x123456789abcdef0ULL).filter_index == -6.25f &&
         shader_regex_groups.at(L"ShaderRegexAuditFilter").filter_index == -0.5f,
         "shader settings use declaration values before Constants commands change the global");
+    const auto &rank = G->mTextureOverrideMap.at(0x1234abcd).front();
+    const auto &invalidRank = G->mTextureOverrideMap.at(0x1234abce).front();
+    require_batch(rank.has_match_priority && rank.priority == -1 && !invalidRank.has_match_priority && !invalidRank.priority,
+        "TextureOverride takes the first nonempty priority and evaluates it in the declaration namespace");
 }
 #include "key_cycle_audit.inl"
 #include "texture_fifo_audit.inl"

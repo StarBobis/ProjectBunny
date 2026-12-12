@@ -32,7 +32,7 @@ drawindexed = 300, 0, 0
 | `match_msaa` | 二维纹理的每像素采样数，单采样为 1 |
 | `match_msaa_quality` | 二维纹理创建时指定的多重采样质量索引，普通单采样为 0 |
 | `match_format` | 原始纹理资源的 DXGI 格式，按相等匹配 |
-| `match_priority` | 匹配优先级 |
+| `match_priority` | 匹配优先级。加载或 F10 重载时按节内第一条非空设置求值，可引用已声明的变量，例如 `match_priority = $layer * 2`。表达式结果向零截断为整数，无效时告警并取默认值 0 |
 | `match_indexed_draw = 1` | 直接按 IB 哈希和精确的索引范围触发，无需着色器覆盖段 |
 
 数值匹配支持比较形式。资源 Hash 匹配范围过宽时，先加 draw 条件，不用碰运气的目录排序解决。

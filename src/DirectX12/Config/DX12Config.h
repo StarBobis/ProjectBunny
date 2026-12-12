@@ -33,10 +33,13 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 // Configuration data models and parsers shared by the DX12 runtime.
 // This file is intentionally independent of the hook implementations.
+
+struct DX12TextureView;
 
 namespace Bunny {
 
@@ -69,6 +72,12 @@ public:
 	std::shared_ptr<const PresetCommand> presetCommand;
 };
 
+struct FileTexturePoolIndex {
+	uint32_t size;
+	// Static resource destinations acquire their element type when DX11 parses the command.
+	std::shared_ptr<std::unordered_set<size_t>> staticDestinations;
+};
+
 class IniSection {
 public:
 	std::wstring name;
@@ -78,8 +87,7 @@ public:
 	std::wstring iniNamespace;
 	migoto::InputDisableScope inputScope = migoto::InputDisableScope::ALL;
 	std::vector<IniEntry> entries;
-	// Set by resource declaration parsing for active file pools. Zero denotes dynamic indexing.
-	std::optional<uint32_t> staticTexturePoolSize;
+	std::optional<FileTexturePoolIndex> fileTexturePool;
 
 	// Prefixed sections are namespaced on include. DX11 keeps the first nonempty key.
 	const IniEntry *FindFirstSetting(const wchar_t *key) const
@@ -632,6 +640,7 @@ struct TexturePoolOperand {
 	std::wstring scopedPool;
 	std::wstring index;
 	std::optional<size_t> staticSlot;
+	bool allSlots = false;
 };
 
 struct TexturePoolReference {
@@ -1015,6 +1024,7 @@ static bool IsRenderStateKey(const std::wstring &value)
 		value == L"scope" || value == L"alpha" || value == L"front" || value == L"fill" ||
 		value == L"sample_mask" || value == L"alpha_to_coverage" || value == L"depth_enable" || value == L"depth_write_mask" ||
 		value == L"depth_func" || value == L"depth_clip_enable" || value == L"stencil_enable" ||
+		value == L"depth_bias" || value == L"depth_bias_clamp" || value == L"slope_scaled_depth_bias" ||
 		value.starts_with(L"blend_factor[");
 }
 
@@ -1298,7 +1308,7 @@ inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring
 }
 
 inline bool ParseTexturePoolOperand(const std::wstring &text, const std::wstring &iniNamespace, TexturePoolOperand &operand,
-	const IniDocument *ini)
+	const IniDocument *ini, bool destination = false)
 {
 	using Text = MigotoCommandListParserText;
 	if (Text::IsResourceAssignmentKey(text)) {
@@ -1314,13 +1324,19 @@ inline bool ParseTexturePoolOperand(const std::wstring &text, const std::wstring
 	auto index = text.substr(open + 1, text.size() - open - 2);
 	if (ini) {
 		const auto *pool = ini->FindSection(operand.scopedPool.c_str());
-		if (!pool || !pool->staticTexturePoolSize)
+		if (!pool || !pool->fileTexturePool)
 			pool = ini->FindSection(operand.name.c_str());
-		if (pool && pool->staticTexturePoolSize.value_or(0)) {
+		if (index == L"*") {
+			operand.allSlots = destination && pool && pool->fileTexturePool.has_value();
+			return operand.allSlots;
+		}
+		if (pool && pool->fileTexturePool && pool->fileTexturePool->staticDestinations) {
 			float literal;
 			if (!migoto::ReadIniFloatLiteral(index.c_str(), literal))
 				return false;
-			operand.staticSlot = migoto::RingPoolSlot(literal, *pool->staticTexturePoolSize);
+			operand.staticSlot = migoto::RingPoolSlot(literal, pool->fileTexturePool->size);
+			if (destination && operand.staticSlot)
+				pool->fileTexturePool->staticDestinations->insert(*operand.staticSlot);
 			return operand.staticSlot.has_value();
 		}
 	}
@@ -1334,9 +1350,9 @@ inline bool ParseTexturePoolReference(const std::wstring &key, const ResourceRef
 	using Text = MigotoCommandListParserText;
 	TexturePoolReference reference;
 	reference.unlessNull = options.unlessNull;
-	if (!ParseTexturePoolOperand(key, iniNamespace, reference.destination, ini))
+	if (!ParseTexturePoolOperand(key, iniNamespace, reference.destination, ini, true))
 		return false;
-	if (!Text::EqualsI(options.source, L"null") && (!options.reference ||
+	if (!Text::EqualsI(options.source, L"null") && (reference.destination.allSlots || !options.reference ||
 		!ParseTexturePoolOperand(options.source, iniNamespace, reference.source, ini)))
 		return false;
 	action.kind = CommandListActionKind::ResourceAssignment;
@@ -1748,14 +1764,14 @@ inline void UpdateCommandBranchDepth(const CommandListAction &action, int &depth
 		--depth;
 }
 
-struct ShaderFilterParseContext
+struct IniNumericParseContext
 {
 	std::optional<unsigned> huntingMode;
 	MigotoCommandVmUtils::GlobalVariables *declarations = nullptr;
 };
 
 inline float ReadShaderFilterIndex(const IniEntry &entry, std::vector<std::wstring> *warnings,
-	const ShaderFilterParseContext &context)
+	const IniNumericParseContext &context)
 {
 	const auto text = IniDocumentText::Trim(entry.value);
 	float value;
@@ -1822,7 +1838,7 @@ public:
 	static bool ParseHash(const std::wstring &text, uint64_t *value);
 	static void ParseSections(
 		const IniDocument &ini, ShaderOverrideMap *shaderOverrides, std::vector<std::wstring> *warnings = nullptr,
-		const ShaderFilterParseContext &context = {});
+		const IniNumericParseContext &context = {});
 };
 
 
@@ -1858,7 +1874,7 @@ inline bool MigotoShaderOverrideParser::ParseHash(const std::wstring &text, uint
 
 inline void MigotoShaderOverrideParser::ParseSections(
 	const IniDocument &ini, ShaderOverrideMap *shaderOverrides, std::vector<std::wstring> *warnings,
-	const ShaderFilterParseContext &context)
+	const IniNumericParseContext &context)
 {
 	if (!shaderOverrides)
 		return;
@@ -2169,7 +2185,8 @@ class MigotoTextureOverrideParser
 public:
 	static bool ParseHash(const std::wstring &text, uint32_t *value);
 	static void ParseSections(
-		const IniDocument &ini, TextureOverrideMap *textureOverrides, std::vector<std::wstring> *warnings = nullptr);
+		const IniDocument &ini, TextureOverrideMap *textureOverrides, std::vector<std::wstring> *warnings = nullptr,
+		const IniNumericParseContext &context = {});
 };
 
 
@@ -2214,7 +2231,6 @@ static bool ParseSrvIndexedKey(
 	return true;
 }
 
-static bool ParseInt(const std::wstring &text, int *value);
 static bool ParseUInt(const std::wstring &text, uint32_t *value);
 static bool ParseNumericMatch(const std::wstring &text, NumericMatch *match);
 static bool ParseUInt64(const std::wstring &text, uint64_t *value);
@@ -2249,24 +2265,6 @@ inline bool MigotoTextureOverrideParser::ParseHash(const std::wstring &text, uin
 	}
 
 	*value = parsed;
-	return true;
-}
-
-inline bool MigotoTextureOverrideParserText::ParseInt(const std::wstring &text, int *value)
-{
-	if (!value)
-		return false;
-
-	std::wstring trimmed = IniDocumentText::Trim(text);
-	if (trimmed.empty())
-		return false;
-
-	wchar_t *end = nullptr;
-	long parsed = std::wcstol(trimmed.c_str(), &end, 0);
-	if (!end || *IniDocumentText::Trim(end).c_str())
-		return false;
-
-	*value = static_cast<int>(parsed);
 	return true;
 }
 
@@ -2353,15 +2351,23 @@ inline std::wstring MigotoTextureOverrideParserText::ResolveResourceReference(
 }
 
 inline void MigotoTextureOverrideParser::ParseSections(
-	const IniDocument &ini, TextureOverrideMap *textureOverrides, std::vector<std::wstring> *warnings)
+	const IniDocument &ini, TextureOverrideMap *textureOverrides, std::vector<std::wstring> *warnings,
+	const IniNumericParseContext &context)
 {
 	if (!textureOverrides)
 		return;
 
 	textureOverrides->clear();
-	for (const IniSection &section : ini.Sections()) {
-		if (!MigotoIniCommandListUtils::StartsWithI(section.name, L"TextureOverride"))
-			continue;
+	std::vector<const IniSection *> sections;
+	for (const auto &section : ini.Sections())
+		if (MigotoIniCommandListUtils::StartsWithI(section.name, L"TextureOverride"))
+			sections.push_back(&section);
+	// DX11 samples load-time expressions in the order of its case-insensitive section map.
+	std::sort(sections.begin(), sections.end(), [](const IniSection *a, const IniSection *b) {
+		return _wcsicmp(a->name.c_str(), b->name.c_str()) < 0;
+	});
+	for (const auto *source : sections) {
+		const auto &section = *source;
 
 		TextureOverrideConfig config;
 		config.section = section.name;
@@ -2574,14 +2580,8 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 
-			if (key == L"match_priority") {
-				int value = 0;
-				if (MigotoTextureOverrideParserText::ParseInt(entry.value, &value)) {
-					config.matchPriority = value;
-					config.hasMatchPriority = true;
-				}
+			if (key == L"match_priority")
 				continue;
-			}
 
 			if (key == L"cs_hash") {
 				uint64_t value = 0;
@@ -2831,8 +2831,14 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			config.hasMatchVertexCount || config.hasMatchIndexCount ||
 			config.hasMatchInstanceCount || config.hasMatchFirstVertex ||
 			config.hasMatchFirstIndex || config.hasMatchFirstInstance;
-		if (hasHash || config.dimensions || config.hasVertexLimitRaise || config.hasCsHash || hasDrawContextMatch)
-			(*textureOverrides)[config.hash].push_back(config);
+		if (hasHash || config.dimensions || config.hasVertexLimitRaise || config.hasCsHash || hasDrawContextMatch) {
+			if (const auto priority = ReadStaticIntegerSetting(section.FindFirstSetting(L"match_priority"),
+				context.huntingMode, context.declarations, warnings)) {
+				config.matchPriority = *priority;
+				config.hasMatchPriority = true;
+			}
+			(*textureOverrides)[config.hash].push_back(std::move(config));
+		}
 	}
 
 	for (auto &bucket : *textureOverrides) {
@@ -2889,6 +2895,10 @@ struct FileTexturePool {
 	uint32_t size;
 	ResourceConfig resource;
 	std::unique_ptr<TextureFifo> fifo;
+	std::shared_ptr<std::unordered_set<size_t>> staticDestinations;
+	bool resetElementType;
+	// An absent view reads the template. An engaged null explicitly unbinds the slot.
+	std::unordered_map<size_t, std::optional<std::shared_ptr<const DX12TextureView>>> views;
 };
 
 using FileTexturePoolMap = std::unordered_map<std::wstring, FileTexturePool>;
@@ -2962,9 +2972,9 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 		auto &section = *source;
 		const bool pool = MigotoIniCommandListUtils::StartsWithI(section.name, L"Pool");
 		int poolSize = 0;
-		bool isFifo = false, isStatic = false, allocateOnRead = false;
+		bool isFifo = false, isStatic = false, allocateOnRead = false, resetElementType = true;
 		if (pool) {
-			section.staticTexturePoolSize.reset();
+			section.fileTexturePool.reset();
 			const auto *mode = section.FindFirstSetting(L"pool_index_type");
 			poolSize = ReadStaticIntegerSetting(section.FindFirstSetting(L"pool_size"), huntingMode, &declarations, &warnings).value_or(1);
 			if (poolSize < 1)
@@ -2977,6 +2987,13 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 					continue;
 				if (!isStatic && !isFifo && type != L"ring")
 					warnings.push_back(L"Unknown pool_index_type in [" + section.name + L"], using ring");
+			}
+			if (const auto *entry = section.FindFirstSetting(L"pool_element_type_switch_reset"); isStatic && entry) {
+				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
+					entry->iniNamespace, huntingMode, &declarations);
+				resetElementType = value.value_or(true);
+				if (!value)
+					warnings.push_back(L"Invalid pool_element_type_switch_reset in [" + section.name + L"]");
 			}
 			const auto *timeout = section.FindFirstSetting(L"pool_expiration_timeout_frames");
 			if (!timeout)
@@ -3099,9 +3116,10 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 		if (pool) {
 			const auto type = IniDocumentText::ToLower(config.type);
 			if ((type.empty() || type == L"texture" || type == L"texture2d") && config.data.empty() && !config.recordingComputeResource) {
-				section.staticTexturePoolSize = isStatic ? poolSize : 0;
+				const auto targets = isStatic ? std::make_shared<std::unordered_set<size_t>>() : nullptr;
+				section.fileTexturePool = FileTexturePoolIndex{static_cast<uint32_t>(poolSize), targets};
 				pools->emplace(IniDocumentText::ToLower(section.name), FileTexturePool{static_cast<uint32_t>(poolSize), std::move(config),
-					isFifo ? std::make_unique<TextureFifo>(poolSize, allocateOnRead) : nullptr});
+					isFifo ? std::make_unique<TextureFifo>(poolSize, allocateOnRead) : nullptr, targets, resetElementType, {}});
 			}
 		} else
 			resources[section.name] = std::move(config);
@@ -3202,7 +3220,7 @@ class MigotoShaderRegexParser
 public:
 	static void ParseSections(
 		const IniDocument &ini, ShaderRegexMap *shaderRegexes, std::vector<std::wstring> &warnings,
-		const ShaderFilterParseContext &context = {});
+		const IniNumericParseContext &context = {});
 };
 
 
@@ -3265,7 +3283,7 @@ static void AppendShaderModels(
 
 inline void MigotoShaderRegexParser::ParseSections(
 	const IniDocument &ini, ShaderRegexMap *shaderRegexes, std::vector<std::wstring> &warnings,
-	const ShaderFilterParseContext &context)
+	const IniNumericParseContext &context)
 {
 	if (!shaderRegexes)
 		return;
@@ -3408,9 +3426,9 @@ inline void MigotoShaderRegexParser::ParseSections(
 		const auto dxilDeclarations = std::ranges::count_if(edit.declarations, ShaderRegexEdits::IsDxilDeclaration);
 		if (std::erase_if(group.shaderModels, [&](const std::string &model) {
 			const bool sm6 = model.size() >= 6 && model.compare(2, 3, "_6_") == 0;
-			return sm6 ? !edit.temps.empty() || dxilDeclarations != std::ssize(edit.declarations) : dxilDeclarations != 0;
+			return sm6 ? dxilDeclarations != std::ssize(edit.declarations) : dxilDeclarations != 0;
 		}))
-			warnings.push_back(group.sourcePath + L" [" + name + L"] temps or InsertDeclarations incompatible with shader model; incompatible models disabled");
+			warnings.push_back(group.sourcePath + L" [" + name + L"] InsertDeclarations incompatible with shader model; incompatible models disabled");
 		if (!group.pattern) {
 			if (edit.replacement && !disabled.contains(name)) {
 				warnings.push_back(group.sourcePath + L" [" + name + L"] replacement requires .Pattern; group disabled");

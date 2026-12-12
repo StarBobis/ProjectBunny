@@ -251,6 +251,22 @@ ResourceSelected = ref PoolObjectPaint[11]
 
 显式向新 UID 写入 `null` 会分配并清空槽。使用 `unless_null` 读取空的命名源时会跳过整次赋值，保留下一次分配的位置。F10 会清除 UID 映射，已经录制的绘制和计算命令仍持有各自选定的纹理。
 
+### 一次清空池中的纹理引用
+
+`PoolPaint[*] = null` 清空池内已用作资源目标的槽。`null unless_null` 同样执行清空。已保存到普通命名资源或已录制进 GPU 命令的视图仍可使用。下面的 Ring 池操作会保留 `ResourceSaved` 的红色纹理，再从槽 0 读取时得到空视图。
+
+```ini
+[CommandListResetPaint]
+PoolPaint[0] = ref ResourceRed
+ResourceSaved = ref PoolPaint[0]
+PoolPaint[*] = null
+ResourceSelected = ref PoolPaint[0]
+```
+
+Ring 池中仅从模板读取的槽继续使用模板。FIFO 池保留已登记 UID 的槽号和下一次淘汰位置。已清空的 UID 读到空视图，未登记的 UID 仍遵循 `pool_allocate_slot_on_missing`。
+
+Static 池会在解析写入命令时标记目标槽，即使该命令位于未执行的分支。第一次通配清空会清除标记槽中已经读入或写入的纹理。尚未加载的文件模板在首次读取时仍可取得。默认设置下，这次清空也会撤销目标标记。之后用固定索引重新写入的值可以通过 `PoolFixed[1] = null` 单独清空。若希望每次 `PoolFixed[*] = null` 都清空这些槽，请在池段设置 `pool_element_type_switch_reset = 0`。
+
 ## 保存纹理副本
 
 ```ini

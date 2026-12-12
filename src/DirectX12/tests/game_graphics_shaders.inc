@@ -339,6 +339,161 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 		Require(ReadPresentPixels(device, queue, clipChain.Get()) == std::array<UINT,2>{color,color},
 			"standalone Present clips outside geometry by default and reloads the explicit depth clip setting");
 	}
+	// At the center of a one-pixel viewport the unbiased depth is 0.5 and dz/dx is 0.5.
+	// Emit both windings so the rasterizer default of a stream without that subobject works too.
+	const std::string inclined =
+		"uint k=i%3;if(i>=3)k=2-k;return float4(k==1?3:-1,k==2?3:-1,k==1?1.25:0.25,1);}";
+	std::ofstream(dir / "inclined.hlsl") << "float4 main(uint i:SV_VertexID):SV_Position{" << inclined;
+	const std::string gameInclined = constants + "float4 main(uint i:SV_VertexID):SV_Position{"
+		"if(hide)return float4(0,0,0,1);" + inclined;
+	ComPtr<ID3DBlob> inclinedVs;
+	Check(D3DCompile(gameInclined.data(), gameInclined.size(), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &inclinedVs, nullptr));
+	auto biasedDesc = desc;
+	biasedDesc.VS = {inclinedVs->GetBufferPointer(), inclinedVs->GetBufferSize()};
+	biasedDesc.DSVFormat = DXGI_FORMAT_D16_UNORM;
+	biasedDesc.DepthStencilState.DepthEnable = TRUE;
+	biasedDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+	biasedDesc.RasterizerState.DepthBias = 8192;
+	ComPtr<ID3D12PipelineState> biasedPipeline, defaultBiasPipeline;
+	Check(wrapped->CreateGraphicsPipelineState(&biasedDesc, IID_PPV_ARGS(&biasedPipeline)));
+	std::vector<std::byte> biasStream;
+	layout.Write(biasStream, dx12stream::Root, root.Get(), true);
+	layout.Write(biasStream, dx12stream::VS, biasedDesc.VS, true);
+	layout.Write(biasStream, dx12stream::PS, desc.PS, true);
+	layout.Write(biasStream, dx12stream::Topology, desc.PrimitiveTopologyType, true);
+	layout.Write(biasStream, dx12stream::Targets, D3D12_RT_FORMAT_ARRAY{{surface.Format}, 1}, true);
+	layout.Write(biasStream, dx12stream::DepthFormat, biasedDesc.DSVFormat, true);
+	layout.Write(biasStream, dx12stream::Depth, biasedDesc.DepthStencilState, true);
+	const D3D12_PIPELINE_STATE_STREAM_DESC biasStreamDesc{biasStream.size(), biasStream.data()};
+	Check(device2->CreatePipelineState(&biasStreamDesc, IID_PPV_ARGS(&defaultBiasPipeline)));
+	std::vector<ComPtr<ID3D12PipelineState>> biasSources{biasedPipeline, defaultBiasPipeline};
+	const auto addExtendedBias = [&](auto field, auto raster) {
+		raster.FillMode = D3D12_FILL_MODE_SOLID;
+		raster.CullMode = D3D12_CULL_MODE_BACK;
+		raster.DepthClipEnable = TRUE;
+		raster.DepthBias = 8192.5f;
+		auto extended = biasStream;
+		layout.Write(extended, field, raster, true);
+		const D3D12_PIPELINE_STATE_STREAM_DESC extendedDesc{extended.size(), extended.data()};
+		ComPtr<ID3D12PipelineState> pso;
+		Check(device2->CreatePipelineState(&extendedDesc, IID_PPV_ARGS(&pso)));
+		biasSources.push_back(std::move(pso));
+	};
+	D3D12_FEATURE_DATA_D3D12_OPTIONS16 biasOptions{};
+	D3D12_FEATURE_DATA_D3D12_OPTIONS19 rasterOptions{};
+	if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &biasOptions, sizeof(biasOptions))) &&
+		biasOptions.DynamicDepthBiasSupported)
+		addExtendedBias(dx12stream::Raster1, D3D12_RASTERIZER_DESC1{});
+	if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &rasterOptions, sizeof(rasterOptions))) &&
+		rasterOptions.RasterizerDesc2Supported && biasOptions.DynamicDepthBiasSupported)
+		addExtendedBias(dx12stream::Raster2, D3D12_RASTERIZER_DESC2{});
+	std::printf("Depth bias rasterizer1=%d rasterizer2=%d\n", !!biasOptions.DynamicDepthBiasSupported,
+		!!(rasterOptions.RasterizerDesc2Supported && biasOptions.DynamicDepthBiasSupported));
+	auto depthSurface = surface;
+	depthSurface.Format = biasedDesc.DSVFormat;
+	depthSurface.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+	D3D12_CLEAR_VALUE depthClear{};
+	depthClear.Format = depthSurface.Format;
+	depthClear.DepthStencil.Depth = 0.56f;
+	ComPtr<ID3D12Resource> depthTarget;
+	Check(device->CreateCommittedResource(&heaps, D3D12_HEAP_FLAG_NONE, &depthSurface, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+		&depthClear, IID_PPV_ARGS(&depthTarget)));
+	const D3D12_DESCRIPTOR_HEAP_DESC dsvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+	ComPtr<ID3D12DescriptorHeap> dsvHeap;
+	Check(device->CreateDescriptorHeap(&dsvDesc, IID_PPV_ARGS(&dsvHeap)));
+	const auto dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateDepthStencilView(depthTarget.Get(), nullptr, dsv);
+	const char *biasSettings[] = {"depth_bias=8192\n", "depth_bias=0\n",
+		"depth_bias=16384\ndepth_bias_clamp=\ndepth_bias_clamp=0.02\ndepth_bias_clamp=0\n",
+		"depth_bias=0\nslope_scaled_depth_bias=1\n", "depth_bias=0\nslope_scaled_depth_bias=$slope\ndepth_bias_clamp=0.01\n",
+		"depth_bias=invalid\ndepth_bias=0\n", "depth_bias=0\nslope_scaled_depth_bias=-1\ndepth_bias_clamp=-0.05\n",
+		"depth_bias=-8192.9 * 2\n"};
+	std::ostringstream biasConfig;
+	biasConfig << "global $x=0\nglobal $slope=1\n[ShaderOverrideBias]\nhash=" << std::hex
+		<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength) << '\n';
+	for (size_t i = 0; i < std::size(biasSettings); ++i)
+		biasConfig << "post run=CustomShaderBias" << i << '\n';
+	for (size_t i = 0; i < std::size(biasSettings); ++i)
+		biasConfig << "[CustomShaderBias" << i << "]\nvs=inclined.hlsl\nps=pre.hlsl\n"
+			<< biasSettings[i] << "if $x == " << i << "\npost draw=6,0\nendif\n";
+	LoadPresentFixture(ini, biasConfig.str(), DX12ModLoadReason::UserReload);
+	for (const auto &source : biasSources) {
+		List game(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = game.list.Get();
+		begin(list, source.Get());
+		list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+		list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.56f, 0, 0, nullptr);
+		const D3D12_RECT lowDepth{6,0,8,1};
+		list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.4f, 0, 1, &lowDepth);
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		for (LONG x = 0; x < static_cast<LONG>(width); ++x) {
+			const D3D12_RECT rect{x,0,x+1,1};
+			const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
+			list->RSSetScissorRects(1, &rect);
+			list->RSSetViewports(1, &viewport);
+			const UINT arguments[]{x != 8, 1};
+			list->SetGraphicsRoot32BitConstants(0, 2, arguments, 0);
+			Vm::SetGlobal(L"$x", x);
+			list->DrawInstanced(6, 1, 0, 0);
+		}
+		finish(game);
+		const UINT red = 0xff0000ff;
+		const bool biased = source.Get() != defaultBiasPipeline.Get();
+		Require(submit(game) == std::array<UINT,width>{0,red,red,0,red,biased ? 0u : red,0,red,biased ? 0u : 0xff00ff00u},
+			"D16 separates integer bias, slope bias and signed clamp on traditional and stream pipelines");
+	}
+	if (biasOptions.DynamicDepthBiasSupported) {
+		std::ostringstream dynamicConfig;
+		dynamicConfig << "[ShaderOverrideDynamic]\nhash=" << std::hex
+			<< DX12ModHashShaderBytecode(desc.PS.pShaderBytecode, desc.PS.BytecodeLength)
+			<< "\npost run=CustomShaderBias\n[CustomShaderBias]\nvs=inclined.hlsl\nps=pre.hlsl\ndepth_bias=0\npost draw=6,0\n";
+		LoadPresentFixture(ini, dynamicConfig.str(), DX12ModLoadReason::UserReload);
+		auto dynamicDesc = biasedDesc;
+		dynamicDesc.Flags = D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS;
+		ComPtr<ID3D12PipelineState> dynamicPipeline;
+		Check(wrapped->CreateGraphicsPipelineState(&dynamicDesc, IID_PPV_ARGS(&dynamicPipeline)));
+		List game(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = game.list.Get();
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		ComPtr<ID3D12GraphicsCommandList9> list9;
+		Check(game.list.As(&list9));
+		begin(list, dynamicPipeline.Get());
+		list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+		list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.56f, 0, 0, nullptr);
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		list9->RSSetDepthBias(-8192, 0, 0);
+		for (LONG x = 0; x < 2; ++x) {
+			const D3D12_RECT rect{x,0,x+1,1};
+			const D3D12_VIEWPORT viewport{static_cast<float>(x),0,1,1,0,1};
+			list->RSSetScissorRects(1, &rect);
+			list->RSSetViewports(1, &viewport);
+			const UINT arguments[]{x == 0, 1};
+			list->SetGraphicsRoot32BitConstants(0, 2, arguments, 0);
+			(x == 0 ? list : native)->DrawInstanced(6, 1, 0, 0);
+		}
+		finish(game);
+		Require(submit(game) == std::array<UINT,width>{0,0xff00ff00},
+			"skipping a static bias override preserves the game's current RSSetDepthBias for its next native draw");
+	}
+	const std::string biasPass = "[Present]\npost run=CustomShaderBiasPass\n"
+		"[CustomShaderBiasPass]\nvs=custom-vs.hlsl\nps=pre.hlsl\ncull=none\ndraw=3,0\n";
+	for (bool configured : {true, false}) {
+		LoadPresentFixture(ini, biasPass + (configured ?
+			"depth_bias=2.9 * 2\ndepth_bias_clamp=-0.125\nslope_scaled_depth_bias=1.5\n" :
+			"depth_bias=invalid\ndepth_bias_clamp=invalid\n"), DX12ModLoadReason::UserReload);
+		const auto elements = gCustomShaderElementSnapshot.load();
+		const auto spec = std::find_if(elements->begin(), elements->end(), [](const auto &entry) {
+			return !_wcsicmp(entry.first.c_str(), L"CustomShaderBiasPass");
+		});
+		Require(spec != elements->end(), "publish the standalone Present depth bias element");
+		D3D12_RASTERIZER_DESC raster{};
+		Bunny::DX12CustomShaderPipelineAssembler::FillRasterizerDesc(spec->second, &raster);
+		Require(raster.DepthBias == (configured ? 5 : 0) && raster.DepthBiasClamp == (configured ? -0.125f : 0.0f) &&
+			raster.SlopeScaledDepthBias == (configured ? 1.5f : 0.0f), "standalone Present builds all three bias fields on reload");
+		Check(chain->Present(0, 0));
+		Require(ReadPresentPixels(device, queue, clipChain.Get()) == std::array<UINT,2>{0xff0000ff,0xff0000ff},
+			"standalone Present submits its color-only pipeline with the configured bias");
+	}
 	// Zero source alpha leaves all four samples untouched only when alpha-to-coverage is enabled.
 	std::ofstream(dir / "coverage.hlsl") << constants << "float4 main():SV_Target{return float4(1,0,0,green);}";
 	std::ostringstream coverageConfig;
@@ -922,7 +1077,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	std::filesystem::remove(dir / "auto-window-ps.hlsl");
 	LoadPresentFixture(ini, "");
 	for (const auto *name : {L"main.ini", L"custom-vs.hlsl", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
-		L"strip.hlsl", L"coverage.hlsl", L"outside-vs.hlsl", L"green.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",
+		L"strip.hlsl", L"coverage.hlsl", L"outside-vs.hlsl", L"inclined.hlsl", L"green.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",
 		L"pixel-colors.hlsl", L"vertex-colors.buf", L"optional-names.ini", L"optional-spaces.ini", L"empty-colors.buf", L"abort-blue.hlsl"})
 		std::filesystem::remove(dir / name);
 	std::filesystem::remove(dir);

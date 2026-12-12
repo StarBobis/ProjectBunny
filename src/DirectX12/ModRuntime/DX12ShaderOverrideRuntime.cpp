@@ -2577,6 +2577,7 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 		}
 		SetCallerLayoutValues(snapshot.inputElements, layout);
 	}
+	bool overrideDepthBias = false;
 	const bool merged = layoutSupported && std::all_of(states.begin(), states.end(), [&](const auto *state) {
 		if (state->hasStage[0]) {
 			if (desc.HS.BytecodeLength || desc.DS.BytecodeLength || desc.GS.BytecodeLength)
@@ -2585,6 +2586,7 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 		}
 		if (state->hasStage[4])
 			pixelOverride = state;
+		overrideDepthBias |= state->depthBias.has_value();
 		return Bunny::DX12CustomShaderPipelineAssembler::MergeCallerDrawState(*state, desc);
 	});
 	std::array<Bunny::DX12CustomShaderBytecode, 2> compiled;
@@ -2609,7 +2611,7 @@ Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 		return bytecode.BytecodeLength != 0;
 	};
 	if (merged && setStage(vertexOverride, 0, 0, desc.VS) && setStage(pixelOverride, 4, 1, desc.PS))
-		DX12CreateDerivedGraphicsPipeline(snapshot, desc, variant.GetAddressOf());
+		DX12CreateDerivedGraphicsPipeline(snapshot, desc, variant.GetAddressOf(), overrideDepthBias);
 	if (!variant)
 		DX12_LOG("DX12CallerGraphics", "status=pipeline_unavailable,section=%S", states.empty() ? L"input layout" : states.back()->section.c_str());
 

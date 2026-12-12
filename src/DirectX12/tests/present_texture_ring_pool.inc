@@ -122,7 +122,7 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 	load("[PoolFixed]\npool_size=2\npool_index_type=static\nfilename=pool-default.dds\ncolor_space=linear\n"
 		"[KeyFixed]\nkey=XB2_A\ntype=hold\nrun=CommandListFixedKey\n"
 		"[CommandListFixedKey]\nPoolFixed[+1e0]=ref ResourcePaint\nPoolFixed[$paint]=null\n"
-		"post PoolFixed[3]=null\n[Present]\nResourceSelected=ref PoolFixed[-1.9]\n"
+		"post PoolFixed[*]=null unless_null\n[Present]\nResourceSelected=ref PoolFixed[-1.9]\n"
 		"ResourceSelected=ref PoolFixed[0+0]\npost run=CustomShaderShow\n", DX12ModLoadReason::UserReload);
 	present();
 	pixels(green, "standalone Present reads a static slot's file template");
@@ -133,7 +133,13 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 	port.state.Gamepad.wButtons = 0;
 	present();
 	present();
-	pixels(0, "the Key post phase clears the static slot drawn by Present");
+	pixels(0, "the Key post phase clears the assigned static slots drawn by Present");
+	load("[Present]\nif $paint\nPoolPaint[1]=ref ResourcePaint\n$paint=0\nendif\n"
+		"ResourceSelected=ref PoolPaint[1]\nPoolPaint[*]=null\npost run=CustomShaderShow\n", DX12ModLoadReason::UserReload);
+	present();
+	pixels(blue, "a Present retains the selected Ring texture across its own whole-range clear");
+	present();
+	pixels(0, "the following Present observes the cleared Ring slot");
 	Input::hardware = {};
 	for (const auto *name : {L"pool-vs.hlsl", L"pool-ps.hlsl", L"pool-source.dds", L"pool-default.dds", L"pool-phases.ini"})
 		std::filesystem::remove(dir / name);

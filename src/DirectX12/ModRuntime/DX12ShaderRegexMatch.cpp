@@ -3,6 +3,7 @@
 #include "DX12ShaderFixFiles.h"
 #include "DX12ShaderRegexCache.h"
 #include "ShaderTools/DX12DxilDisassembly.h"
+#include "ShaderTools/DX12DxilRegexTemps.h"
 #include <unordered_set>
 
 namespace {
@@ -56,8 +57,12 @@ void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &mode
 		return;
 	ShaderMatchWork shader{stage, hash, dxil, diskCache};
 	for (const auto &[name, group] : gShaderRegexes) {
-		if (!group.excludedHashes.contains(hash) && ShaderModelMatchesRegex(group, model))
-			shader.rules.push_back({group.groupIndex, group.pattern, group.edits});
+		if (!group.excludedHashes.contains(hash) && ShaderModelMatchesRegex(group, model)) {
+			// SSA names only take effect in replacements. A temps-only DXIL
+			// pattern remains eligible when another group's edit is rejected.
+			const bool matchOnly = dxil && group.edits && !group.edits->ChangesBytecode();
+			shader.rules.push_back({group.groupIndex, group.pattern, matchOnly ? nullptr : group.edits});
+		}
 	}
 	work.push_back(std::move(shader));
 }
@@ -106,7 +111,7 @@ bool ApplyRule(const ShaderRule &rule, std::string_view original, std::optional<
 	const std::string_view current = edited ? std::string_view(*edited) : original;
 	const auto *edit = rule.edits.get();
 	unsigned count = 0;
-	if (edit && !edit->temps.empty() && !migoto::ReadShaderRegexTempCount(current, count, LogAssembly))
+	if (!shader.dxil && edit && !edit->temps.empty() && !migoto::ReadShaderRegexTempCount(current, count, LogAssembly))
 		return false;
 	const bool replace = edit && edit->replacement.has_value();
 	if (!replace) {
@@ -121,8 +126,9 @@ bool ApplyRule(const ShaderRule &rule, std::string_view original, std::optional<
 	if (!edited)
 		edited.emplace(original);
 	if (replace) {
-		const int rc = migoto::ReplaceShaderRegexWithTemps(rule.pattern.get(), *edited, *edit->replacement,
-			edit->temps, count, LogAssembly);
+		const int rc = shader.dxil && !edit->temps.empty() ?
+			dx12_dxil_regex::ReplaceWithTemps(rule.pattern.get(), *edited, *edit->replacement, edit->temps) :
+			migoto::ReplaceShaderRegexWithTemps(rule.pattern.get(), *edited, *edit->replacement, edit->temps, count, LogAssembly);
 		if (rc <= 0) {
 			if (rc < 0) {
 				cacheable = false;

@@ -1763,10 +1763,10 @@ static void RegisterTexturePoolDefaultLocked(const std::wstring &name, const Bun
 		config->second.name = config->second.section = name;
 }
 
-static std::optional<std::wstring> AccessFifoTexture(const std::wstring &poolName, float id,
-	bool write, std::shared_ptr<const DX12TextureView> &view, UINT64 generation)
+static std::optional<std::wstring> AccessTexturePoolSlot(const std::wstring &poolName, std::optional<size_t> slot,
+	float id, bool write, std::shared_ptr<const DX12TextureView> &view, UINT64 generation)
 {
-	std::optional<std::shared_ptr<const DX12TextureView>> retired;
+	std::shared_ptr<const DX12TextureView> retired;
 	std::wstring file;
 	AcquireSRWLockExclusive(&gModLock);
 	if (generation != gReloadGeneration) {
@@ -1774,24 +1774,50 @@ static std::optional<std::wstring> AccessFifoTexture(const std::wstring &poolNam
 		return {};
 	}
 	auto &pool = gFileTexturePools.at(poolName);
-	auto &fifo = *pool.fifo;
-	const auto slot = fifo.Select(id, write);
+	if (pool.fifo)
+		slot = pool.fifo->Select(id, write);
 	if (write) {
-		// Select the owner and publish the view in the same critical section.
-		// An old command list can never write a new owner's slot by physical index.
-		auto &published = fifo.slots[*slot].published;
-		retired = std::move(published);
+		auto &published = pool.views[*slot];
+		if (published)
+			retired = std::move(*published);
 		published = view;
-	} else if (slot && fifo.slots[*slot].published) {
-		view = *fifo.slots[*slot].published;
 	} else {
-		// A default file is immutable. Pin its name here and load it outside
-		// the mod lock, even when a concurrent write evicts the key meanwhile.
-		file = L"\x1f" + poolName + L"[" + (slot ? std::to_wstring(*slot) : L"template") + L"]";
-		RegisterTexturePoolDefaultLocked(file, pool.resource);
+		const auto published = slot ? pool.views.find(*slot) : pool.views.end();
+		if (published != pool.views.end() && published->second)
+			view = *published->second;
+		else {
+			// A static destination can be marked by a command in an untaken branch.
+			// A later range reset affects it only if its template has already been read.
+			if (slot && pool.staticDestinations && pool.staticDestinations->contains(*slot))
+				pool.views.try_emplace(*slot);
+			file = L"\x1f" + poolName + L"[" + (slot ? std::to_wstring(*slot) : L"template") + L"]";
+			RegisterTexturePoolDefaultLocked(file, pool.resource);
+		}
 	}
 	ReleaseSRWLockExclusive(&gModLock);
 	return file;
+}
+
+static void ClearTexturePoolSlots(const Bunny::TexturePoolOperand &operand, UINT64 generation)
+{
+	std::vector<std::shared_ptr<const DX12TextureView>> retired;
+	AcquireSRWLockExclusive(&gModLock);
+	auto found = gFileTexturePools.find(operand.scopedPool);
+	if (found == gFileTexturePools.end())
+		found = gFileTexturePools.find(operand.name);
+	if (found != gFileTexturePools.end() && generation == gReloadGeneration) {
+		auto &pool = found->second;
+		for (auto &[index, published] : pool.views) {
+			if (pool.staticDestinations && !pool.staticDestinations->contains(index))
+				continue;
+			if (published && *published)
+				retired.push_back(std::move(*published));
+			published = nullptr;
+		}
+		if (pool.staticDestinations && pool.resetElementType)
+			pool.staticDestinations->clear();
+	}
+	ReleaseSRWLockExclusive(&gModLock);
 }
 
 static std::optional<std::wstring> ResolveTexturePoolOperand(const Bunny::TexturePoolOperand &operand,
@@ -1811,36 +1837,28 @@ static std::optional<std::wstring> ResolveTexturePoolOperand(const Bunny::Textur
 	if (!size)
 		return {};
 	auto slot = operand.staticSlot;
+	float id = 0;
 	if (!slot) {
 		auto context = vm.Context(iniNamespace);
 		context.requireDeclaredVariables = true;
 		using Parser = MigotoCommandVmUtils::ExpressionParser;
 		Parser parser(operand.index, context, Parser::Mode::Validated);
-		const float id = parser.Parse();
+		id = parser.Parse();
 		if (!parser.ok)
 			return {};
-		if (fifo)
-			return AccessFifoTexture(poolName, id, write, view, generation);
-		slot = migoto::RingPoolSlot(id, size);
-		if (!slot)
-			return std::wstring{};
-	}
-	// An INI resource name cannot start with this separator. Each slot gets its
-	// own file allocation on first access and follows normal generation retirement.
-	auto name = L"\x1f" + poolName + L"[" + std::to_wstring(*slot) + L"]";
-	AcquireSRWLockShared(&gModLock);
-	const bool ready = generation == gReloadGeneration && gModResources.contains(name);
-	ReleaseSRWLockShared(&gModLock);
-	if (!ready) {
-		AcquireSRWLockExclusive(&gModLock);
-		if (generation != gReloadGeneration) {
-			ReleaseSRWLockExclusive(&gModLock);
-			return {};
+		if (!fifo) {
+			slot = migoto::RingPoolSlot(id, size);
+			if (!slot)
+				return std::wstring{};
 		}
-		RegisterTexturePoolDefaultLocked(name, gFileTexturePools.at(poolName).resource);
-		ReleaseSRWLockExclusive(&gModLock);
 	}
-	return name;
+	if (write && view && !fifo) {
+		DX12CapturedTextureRange range;
+		if (!view->resource || view->desc.Format == DXGI_FORMAT_UNKNOWN ||
+			!range.Set(view->resource->GetDesc(), view->desc, view->gameAllocation))
+			return {};
+	}
+	return AccessTexturePoolSlot(poolName, slot, id, write, view, generation);
 }
 
 static void ApplyTexturePoolReference(const Bunny::CommandListAction &action, MigotoCommandVmUtils::State &vm,
@@ -1848,6 +1866,10 @@ static void ApplyTexturePoolReference(const Bunny::CommandListAction &action, Mi
 	UINT64 generation, Bunny::ResourceCopyAdmission *admission)
 {
 	const auto &ref = *action.poolReference;
+	if (ref.destination.allSlots) {
+		ClearTexturePoolSlots(ref.destination, generation);
+		return;
+	}
 	std::shared_ptr<const DX12TextureView> view;
 	const auto source = ResolveTexturePoolOperand(ref.source, action.iniNamespace, vm, generation, false, view);
 	if (!source || (view && device && view->device != device))

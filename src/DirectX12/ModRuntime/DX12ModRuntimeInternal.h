@@ -1370,7 +1370,7 @@ public:
 void DX12ModRecordGraphicsPipelineState(ID3D12Device *device, ID3D12PipelineState *pipeline,
 	const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, std::shared_ptr<const DX12GraphicsStreamState> stream);
 HRESULT DX12CreateDerivedGraphicsPipeline(const DX12StoredPso &source,
-	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result);
+	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result, bool overrideDepthBias = false);
 
 inline std::unordered_map<ID3D12PipelineState*, DX12StoredPso> gPsoRecords;
 

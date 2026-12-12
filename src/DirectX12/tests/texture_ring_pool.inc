@@ -33,7 +33,7 @@ void TestTextureRingPool(ID3D12Device *device, ID3D12Device *wrapped, const std:
 			"[CommandListFixedClear]\nPoolFixed[3]=null\n"
 			"[CommandListFixedInvalid]\nlocal $i=0\nResourceSelected=ref ResourceRed\n"
 			"ResourceSelected=ref PoolFixed[$i]\nResourceSelected=ref PoolFixed[1+1]\n"
-			"ResourceSelected=ref PoolFixed[nan]\nResourceSelected=ref PoolFixed[1e999]\n"
+			"ResourceSelected=ref PoolFixed[nan]\nResourceSelected=ref PoolFixed[1e999]\nResourceSelected=ref PoolFixed[*]\n"
 			"[CommandListFixedSideEffect]\nPoolReadClaims[10]=ref ResourceRed\nPoolReadClaims[11]=null\n"
 			"PoolFixed[0+0]=ref PoolReadClaims[20]\nResourceSelected=ref PoolReadClaims[10]\n"
 			"[CustomShaderSamplePaint]\ncs=" << shader.filename().string()

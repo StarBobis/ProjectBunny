@@ -1,19 +1,10 @@
 #pragma once
 
 #include "IniFifoPool.h"
-#include <memory>
 #include <unordered_map>
 #include <vector>
 
-struct DX12TextureView;
-
 namespace Bunny {
-
-struct TextureFifoSlot {
-	std::uint32_t key;
-	// An unwritten slot reads its file default. A published null explicitly clears it.
-	std::optional<std::shared_ptr<const DX12TextureView>> published;
-};
 
 // The runtime protects ownership and the published view together with gModLock.
 class TextureFifo {
@@ -34,20 +25,20 @@ public:
 		if (!selected)
 			return {};
 		if (selected->claimed) {
-			if (selected->index == slots.size())
-				slots.push_back({selected->key, {}});
+			if (selected->index == keys.size())
+				keys.push_back(selected->key);
 			else {
-				auto &slot = slots[selected->index];
-				owners.erase(slot.key);
-				slot.key = selected->key;
+				auto &key = keys[selected->index];
+				owners.erase(key);
+				key = selected->key;
 			}
 			owners.emplace(selected->key, selected->index);
 		}
 		return selected->index;
 	}
 
-	std::vector<TextureFifoSlot> slots;
 private:
+	std::vector<std::uint32_t> keys;
 	unsigned capacity;
 	bool allocateOnRead;
 	std::size_t lastReplacement;

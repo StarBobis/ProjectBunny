@@ -22,7 +22,7 @@ using Header = migoto::ShaderRegexCacheHeader;
 // carries the identity and game-side command groups of an eligible DXIL edit.
 constexpr uint32_t dxbcFormatVersion = 1;
 constexpr uint32_t dxilFormatVersion = 2;
-constexpr uint32_t dxilPatchFormatVersion = 5;
+constexpr uint32_t dxilPatchFormatVersion = 6;
 constexpr uint64_t maxCachedBytecode = 128ull << 20;
 
 uint32_t Append(uint32_t seed, const void *data, size_t bytes)
@@ -129,10 +129,9 @@ std::shared_ptr<const DX12ShaderRegexCache> DX12ShaderRegexCache::FromIni(const 
 		key = HashText(key, section.name);
 		AppendText(serialized, section.name);
 		AppendText(serialized, section.iniNamespace);
-		// Enabling an SM6 declaration group can shift group IDs even for DXBC.
-		// Only configurations with declaration sections need to retire old records.
+		// Enabling an SM6 declaration or temps group can shift group IDs even for DXBC.
 		if (Bunny::IniDocumentText::ToLower(section.name).ends_with(L".insertdeclarations")) {
-			constexpr std::wstring_view revision = L"DXIL declare 2";
+			constexpr std::wstring_view revision = L"DXIL declare 3";
 			key = HashText(key, revision);
 			AppendText(serialized, revision);
 		}
@@ -140,6 +139,8 @@ std::shared_ptr<const DX12ShaderRegexCache> DX12ShaderRegexCache::FromIni(const 
 		key = Append(key, &count, sizeof(count));
 		serialized.append(reinterpret_cast<const char *>(&count), sizeof(count));
 		for (const auto &entry : section.entries) {
+			if (entry.hasEquals && !_wcsicmp(entry.key.c_str(), L"temps"))
+				key = HashText(key, L"DXIL SSA temps 1");
 			key = HashText(key, entry.rawLine);
 			AppendText(serialized, entry.rawLine);
 			AppendText(serialized, entry.iniNamespace);

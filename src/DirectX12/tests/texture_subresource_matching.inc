@@ -254,6 +254,27 @@ void TestTextureSubresourceMatching(ID3D12Device *device, ID3D12Device *wrapped,
 			Require(MigotoCommandVmUtils::LookupVariable({}, L"$format_visits") == double(expected),
 				"checktextureoverride runs only matching commands across both slots");
 	};
+	const auto priorityOrder = [&](int initial, const char *firstSetting, unsigned expected, bool warned = false) {
+		const std::string rules = "[Constants]\nglobal $rank=" + std::to_string(initial) +
+			"\nglobal $priority_order=0\n[TextureOverrideVariable]\nmatch_width=8\nmatch_priority=\nmatch_priority=" +
+			firstSetting + "\nmatch_priority=99\n$priority_order=$priority_order*10+1\n"
+			"[TextureOverrideHigh]\nmatch_width=8\nmatch_priority=1\n$priority_order=$priority_order*10+3\n"
+			"[TextureOverrideLow]\nmatch_width=8\nmatch_priority=-1\n$priority_order=$priority_order*10+2\n";
+		loadFormats(rules.c_str(), warned, "ps-t3", "checktextureoverride=ps-t3\n");
+		view = {};
+		view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+		view.Texture2DArray = {0, 1, 0, 1};
+		bind(image.Get(), view);
+		MigotoCommandVmUtils::SetGlobal(L"$rank", -initial);
+		drawGate(true);
+		Require(MigotoCommandVmUtils::LookupVariable({}, L"$priority_order") == expected,
+			"checktextureoverride executes priorities from the first nonempty load-time integer setting");
+	};
+	priorityOrder(-5, "$rank / 2", 123);
+	priorityOrder(5, "$rank / 2", 231);
+	priorityOrder(5, "draw_type", 213, true);
+
 	loadFormats("[TextureOverrideFourSamples]\nmatch_msaa=width / 2\nmatch_width=8\nmatch_msaa_quality=0\n"
 		"[TextureOverrideHigherQuality]\nmatch_msaa_quality=> 0\n"
 		"[TextureOverrideSingleSample]\nmatch_msaa=1\nmatch_msaa_quality=! 1\n", false);

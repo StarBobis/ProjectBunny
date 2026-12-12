@@ -135,6 +135,9 @@ public:
 	bool hasFrontDirection = false;
 	bool frontClockwise = false; // DX11 "front = Clockwise" default
 	std::optional<bool> depthClipEnable;
+	std::optional<int> depthBias;
+	std::optional<float> depthBiasClamp;
+	std::optional<float> slopeScaledDepthBias;
 	bool hasTopology = false;
 	DX12CustomShaderTopology topology = DX12CustomShaderTopology::TriangleList;
 	unsigned patchControlPoints = 0;
@@ -239,6 +242,19 @@ public:
 		const auto mask = firstSetting(L"sample_mask");
 		if (mask != out->stateLines.end())
 			out->sampleMask = migoto::ReadIniHexMask(mask->second);
+		const auto bias = firstSetting(L"depth_bias");
+		if (bias != out->stateLines.end())
+			out->depthBias = MigotoCommandVmUtils::ReadStaticIniInteger(
+				MigotoIniCommandListUtils::ToLower(bias->second), out->iniNamespace);
+		const auto readFloat = [&](std::wstring_view key) -> std::optional<float> {
+			const auto line = firstSetting(key);
+			if (line == out->stateLines.end())
+				return std::nullopt;
+			return MigotoCommandVmUtils::ReadStaticIniFloat(
+				MigotoIniCommandListUtils::ToLower(line->second), out->iniNamespace);
+		};
+		out->depthBiasClamp = readFloat(L"depth_bias_clamp");
+		out->slopeScaledDepthBias = readFloat(L"slope_scaled_depth_bias");
 		const auto clip = firstSetting(L"depth_clip_enable");
 		if (clip != out->stateLines.end())
 			out->depthClipEnable = MigotoCommandVmUtils::ReadStaticIniBoolean(

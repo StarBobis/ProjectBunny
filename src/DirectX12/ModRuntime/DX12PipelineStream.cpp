@@ -132,8 +132,8 @@ D3D12_DEPTH_STENCIL_DESC DefaultDepth(DXGI_FORMAT format)
 	return desc;
 }
 
-// Only these common fields are edited by MergeCallerDrawState. Keep the original
-// extended descriptor for replay, including float bias, line mode and stencil masks.
+// Extended rasterizers store a float DepthBias. Keep it in the original
+// stream until a CustomShader explicitly supplies an integer replacement.
 template<class To, class From>
 void CopyRasterFields(To &to, const From &from)
 {
@@ -141,6 +141,8 @@ void CopyRasterFields(To &to, const From &from)
 	to.CullMode = from.CullMode;
 	to.FrontCounterClockwise = from.FrontCounterClockwise;
 	to.DepthClipEnable = from.DepthClipEnable;
+	to.DepthBiasClamp = from.DepthBiasClamp;
+	to.SlopeScaledDepthBias = from.SlopeScaledDepthBias;
 }
 
 template<class To, class From>
@@ -219,7 +221,7 @@ public:
 	}
 
 	HRESULT Create(ID3D12Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
-		ID3D12PipelineState **result) const
+		ID3D12PipelineState **result, bool overrideDepthBias) const
 	{
 		Microsoft::WRL::ComPtr<ID3D12Device2> device2;
 		const HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&device2));
@@ -247,16 +249,21 @@ public:
 		if (layout.offsets[Raster1.type]) {
 			auto raster = layout.Read(bytes.data(), Raster1);
 			CopyRasterFields(raster, desc.RasterizerState);
+			if (overrideDepthBias)
+				raster.DepthBias = static_cast<float>(desc.RasterizerState.DepthBias);
 			layout.Write(data, Raster1, raster);
 		} else if (layout.offsets[Raster2.type]) {
 			auto raster = layout.Read(bytes.data(), Raster2);
 			CopyRasterFields(raster, desc.RasterizerState);
+			if (overrideDepthBias)
+				raster.DepthBias = static_cast<float>(desc.RasterizerState.DepthBias);
 			layout.Write(data, Raster2, raster);
 		} else {
 			const auto &raster = desc.RasterizerState;
 			const auto defaults = DefaultRasterizer();
 			const bool changed = raster.FillMode != defaults.FillMode || raster.CullMode != defaults.CullMode ||
-				raster.FrontCounterClockwise != defaults.FrontCounterClockwise || raster.DepthClipEnable != defaults.DepthClipEnable;
+				raster.FrontCounterClockwise != defaults.FrontCounterClockwise || raster.DepthClipEnable != defaults.DepthClipEnable ||
+				raster.DepthBias != 0 || raster.DepthBiasClamp != 0.0f || raster.SlopeScaledDepthBias != 0.0f;
 			layout.Write(data, Raster, raster, changed);
 		}
 		if (layout.offsets[Depth1.type]) {
@@ -285,10 +292,10 @@ private:
 };
 
 HRESULT DX12CreateDerivedGraphicsPipeline(const DX12StoredPso &source,
-	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result)
+	const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState **result, bool overrideDepthBias)
 {
 	if (source.stream)
-		return source.stream->Create(source.device, desc, result);
+		return source.stream->Create(source.device, desc, result, overrideDepthBias);
 	return DX12DeviceHooks::CreateGraphicsPipelineStateOriginal(source.device, &desc, IID_PPV_ARGS(result));
 }
 

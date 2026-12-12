@@ -193,6 +193,11 @@ public:
 		if ((!spec.callerGraphics && !spec.gameDrawBody) || spec.hasStage[5] ||
 			(spec.callerGraphics && spec.hasStage[0]) || spec.hasStage[1] || spec.hasStage[2] || spec.hasStage[3])
 			return false;
+		// Rebinding a PSO resets any RSSetDepthBias values on the list. A stored
+		// descriptor cannot supply the live values needed for inheritance or restore.
+		if ((desc.Flags & D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS) &&
+			(spec.depthBias || spec.depthBiasClamp || spec.slopeScaledDepthBias))
+			return false;
 		if (spec.hasFill)
 			desc.RasterizerState.FillMode = spec.fill == DX12CustomShaderFill::Solid ?
 				D3D12_FILL_MODE_SOLID : D3D12_FILL_MODE_WIREFRAME;
@@ -207,6 +212,12 @@ public:
 			desc.RasterizerState.FrontCounterClockwise = !spec.frontClockwise;
 		if (spec.depthClipEnable.has_value())
 			desc.RasterizerState.DepthClipEnable = *spec.depthClipEnable;
+		if (spec.depthBias)
+			desc.RasterizerState.DepthBias = *spec.depthBias;
+		if (spec.depthBiasClamp)
+			desc.RasterizerState.DepthBiasClamp = *spec.depthBiasClamp;
+		if (spec.slopeScaledDepthBias)
+			desc.RasterizerState.SlopeScaledDepthBias = *spec.slopeScaledDepthBias;
 		if (spec.alphaToCoverage.has_value())
 			desc.BlendState.AlphaToCoverageEnable = *spec.alphaToCoverage;
 		if (spec.sampleMask)
@@ -259,6 +270,7 @@ public:
 					desc.DepthStencilState.StencilEnable = enabled;
 			} else if (key != L"scope" && key != L"fill" && key != L"cull" && key != L"front" &&
 				key != L"blend" && key != L"alpha" && key != L"alpha_to_coverage" && key != L"sample_mask" && key != L"depth_clip_enable" &&
+				key != L"depth_bias" && key != L"depth_bias_clamp" && key != L"slope_scaled_depth_bias" &&
 				!key.starts_with(L"blend_factor[")) {
 				return false;
 			}
@@ -314,9 +326,9 @@ public:
 		}
 		rasterizer->FrontCounterClockwise =
 			spec.hasFrontDirection && !spec.frontClockwise ? TRUE : FALSE;
-		rasterizer->DepthBias = 0;
-		rasterizer->DepthBiasClamp = 0.0f;
-		rasterizer->SlopeScaledDepthBias = 0.0f;
+		rasterizer->DepthBias = spec.depthBias.value_or(0);
+		rasterizer->DepthBiasClamp = spec.depthBiasClamp.value_or(0.0f);
+		rasterizer->SlopeScaledDepthBias = spec.slopeScaledDepthBias.value_or(0.0f);
 		rasterizer->DepthClipEnable = spec.depthClipEnable.value_or(true);
 		rasterizer->MultisampleEnable = FALSE;
 		rasterizer->AntialiasedLineEnable = FALSE;

@@ -260,7 +260,15 @@ shader_model = cs_6_0
 declare i32 @dx.op.binary.i32(i32, i32, i32) nounwind readnone
 ```
 
-Pattern 命中后，原型按书写顺序添加，已有的相同行只保留一次。也可以在前一组用 Pattern 和声明添加原型，随后由另一组调用。省略 Pattern 时只按模型和哈希链接命令。SM6 的临时值用未占用的 SSA 名称（如 `%modValue`）。`temps` 和 `dcl_` 声明适用于 SM4／SM5，含有这些设置的组会停用其 SM6 模型。
+Pattern 命中后，原型按书写顺序添加，已有的相同行只保留一次。也可以在前一组用 Pattern 和声明添加原型，随后由另一组调用。省略 Pattern 时只按模型和哈希链接命令。`dcl_` 声明适用于 SM4／SM5。
+
+SM6 的 `temps` 会为替换指令分配未占用的 SSA 名称，保留游戏原有的数字编号。在上例的主节添加 `temps = result`，再将替换行改为下面这一行，即可省去手动选择 `%modValue`。
+
+```ini
+$result = call i32 @dx.op.binary.i32(i32 39, i32 17, i32 53)\n${1}${result}${2}
+```
+
+在同一组内，`$result` 和 `${result}` 引用同一个值，每条执行路径上的用法须满足 DXIL 的 SSA 规则，包括每个名称只能定义一次。多组可各自声明 `result`，每组使用独立的名称。与 Pattern 命名捕获重名会禁用该组。替换文本中需要保留字面美元符号时可写 `$$`。
 
 声明段也支持 DXIL 命名类型。例如，`ShaderRegexBatch` 的替换指令要使用 `%ModBatch` 时，先定义元素，再定义包含这组元素的类型。每个类型占一行。Pattern 命中后，类型定义会插在函数体之前，可以用于同组或后续组的 `alloca`、`getelementptr` 等指令。与原文或前面已插入的定义逐行相同的声明会去重。
 
