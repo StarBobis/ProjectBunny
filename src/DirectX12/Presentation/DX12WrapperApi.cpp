@@ -355,7 +355,26 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 		// rest in one pass using the same rules as the instrumented path.
 		for (UINT i = 0; i < count; ++i) {
 			D3D12_RESOURCE_BARRIER translated;
-			if (!DX12WrapperRuntimeUtils::TranslateChangedResourceBarrier(source[i], translated, unwrapFast))
+			const D3D12_RESOURCE_BARRIER &b = source[i];
+			bool changed = false;
+			if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+				ID3D12Resource *r = nullptr;
+				if (b.Transition.pResource) {
+					r = ResourceWrapper::TryUnwrapBarrierTransitionWithTable(
+						b.Transition.pResource, resourceVtable,
+						b.Transition.Subresource, b.Flags, b.Transition.StateAfter);
+					if (!r)
+						r = static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(b.Transition.pResource));
+				}
+				if (r != b.Transition.pResource) {
+					translated = b;
+					translated.Transition.pResource = r;
+					changed = true;
+				}
+			} else {
+				changed = DX12WrapperRuntimeUtils::TranslateChangedResourceBarrier(b, translated, unwrapFast);
+			}
+			if (!changed)
 				continue;
 			storage->resize(count);
 			std::copy_n(source, i, storage->begin());

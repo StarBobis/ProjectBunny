@@ -499,6 +499,9 @@ bool DX12GetResourceCurrentState(
 	D3D12_RESOURCE_STATES *stateOut,
 	bool *knownOut,
 	bool *barrierTrackedOut);
+bool DX12GetTextureSubresource0State(
+	ID3D12Resource *resource,
+	D3D12_RESOURCE_STATES *stateOut);
 
 // Write-time static texture replacement (plan step 3.1). Implemented in the
 // mod TU (ModRuntime/DX12LoadedResources.cpp) and consumed by the tracking TU descriptor
@@ -594,6 +597,7 @@ void DX12ReleaseRetainedResource(ID3D12Resource *resource);
 bool DX12FindDescriptorSummaryByCpuHandle(
 	SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 bool DX12FindNativePaletteView(SIZE_T cpuHandle, DX12DescriptorSummary *summary);
+bool DX12FindNativeTexture2DSrv(SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 bool DX12FindDescriptorSummaryByCpuHandleLight(
 	SIZE_T cpuHandle, DX12DescriptorSummary *summary);
 void DX12FindDescriptorSummariesByCpuHandle(

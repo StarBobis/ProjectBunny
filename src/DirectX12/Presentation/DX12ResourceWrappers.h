@@ -293,6 +293,28 @@ namespace DX12WrapperDetail
 			return static_cast<ResourceWrapper *>(resource)->mResource;
 		}
 
+		static ID3D12Resource *TryUnwrapBarrierTransitionWithTable(
+			ID3D12Resource *resource,
+			const void *table,
+			UINT subresource,
+			D3D12_RESOURCE_BARRIER_FLAGS flags,
+			D3D12_RESOURCE_STATES stateAfter)
+		{
+			if (!resource || !table || GetInterfaceTable(resource) != table)
+				return nullptr;
+			auto *wrapper = static_cast<ResourceWrapper *>(resource);
+			if (flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY &&
+				(subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || subresource == 0) &&
+				wrapper->mRecord.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+				!(wrapper->mRecord.desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+					D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+					D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
+				std::atomic_ref<uint32_t>(wrapper->mRecord.trackedSubresource0State)
+					.store(static_cast<uint32_t>(stateAfter), std::memory_order_relaxed);
+			}
+			return wrapper->mResource;
+		}
+
 		static ID3D12Resource *TryUnwrap(ID3D12Resource *resource)
 		{
 			const void *table = interfaceTable.load(std::memory_order_acquire);

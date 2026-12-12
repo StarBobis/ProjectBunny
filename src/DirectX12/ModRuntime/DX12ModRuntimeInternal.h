@@ -1373,6 +1373,10 @@ void ReleaseLoadedResourcesLocked();
 
 bool ResourceConfigLooksLikeBuffer(const Bunny::ResourceConfig &config);
 bool SupportsModBufferView(ID3D12Device *device, DXGI_FORMAT format, bool writable);
+bool IsPersistentRwTextureConfig(const Bunny::ResourceConfig &config);
+DX12LoadedResource *EnsurePersistentRwTexture(
+	ID3D12Device *device, const std::wstring &name,
+	std::shared_ptr<const DX12TextureView> *view = nullptr);
 
 
 std::vector<DX12VertexLimitRaiseConfig> CollectVertexLimitRaiseConfigs(

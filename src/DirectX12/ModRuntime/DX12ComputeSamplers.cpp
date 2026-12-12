@@ -190,15 +190,20 @@ bool DX12ComputeSamplerTable::Prepare(ID3D12Device *device, const DX12SimulateCo
 			continue;
 		}
 		DX12LiveComputeSampler sampler{{}, destination, slot.comparison};
-		if (!DX12BoundTableSource(device, state, *table, slot.slot, sampler.source))
-			return false;
+		if (!DX12BoundTableSource(device, state, *table, slot.slot, sampler.source)) {
+			if (slot.comparison || !WriteSampler(device, destination, DefaultSampler(), false))
+				return false;
+			continue;
+		}
 		const bool ready = sampler.Refresh(device);
 		if (root->version < 0x11 || (table->flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE)) {
 			if (!ready)
 				WriteSampler(device, destination, DefaultSampler(slot.comparison), slot.comparison);
 			live.push_back(sampler);
-		} else if (!ready)
-			return false;
+		} else if (!ready) {
+			if (slot.comparison || !WriteSampler(device, destination, DefaultSampler(), false))
+				return false;
+		}
 	}
 	return true;
 }

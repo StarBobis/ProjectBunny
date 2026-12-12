@@ -235,11 +235,125 @@ static void WriteReadableView(D3D12_CPU_DESCRIPTOR_HANDLE dest, Gate mirrorGate,
 		WriteReadableViewRaw(slot, write);
 }
 
+static void ClearNativeTexture2DSrvSlotRaw(
+	const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &slot)
+{
+	if (!slot.heap || !slot.heap->stateLocks || !slot.heap->stateLocks->IsActive())
+		return;
+	if (!slot.heap->hasNativeTexture2DSrvs.load(std::memory_order_relaxed))
+		return;
+	auto *chunk = slot.heap->nativeTexture2DSrvs.ChunkForSlot(slot.slot);
+	if (!chunk)
+		return;
+	const uint32_t off = slot.slot & (DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>::ChunkSlots - 1);
+	SRWLOCK *lock = slot.heap->stateLocks->LockForSlot(slot.slot);
+	AcquireSRWLockExclusive(lock);
+	if (chunk->occupied[off]) {
+		chunk->occupied[off] = 0;
+		chunk->values[off] = {};
+	}
+	ReleaseSRWLockExclusive(lock);
+}
+
+static void StoreNativeTexture2DSrvSlotRaw(
+	const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &slot,
+	ID3D12Resource *resource,
+	const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
+{
+	if (!slot.heap || !slot.heap->stateLocks || !slot.heap->stateLocks->IsActive())
+		return;
+	if (!resource || (desc && desc->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D)) {
+		ClearNativeTexture2DSrvSlotRaw(slot);
+		return;
+	}
+	D3D12_RESOURCE_DESC resDesc{};
+	UINT64 gen = 0;
+	if (!DX12LookupTrackedResourceFast(resource, &resDesc, nullptr, nullptr, nullptr, &gen) || !gen) {
+		DX12ResourceCollectQueue::WaitForSubmittedSequence(
+			DX12ResourceCollectQueue::LastSubmittedSequence(), "NativeTexture2DSrvIdentity");
+		if (!DX12LookupTrackedResourceFast(resource, &resDesc, nullptr, nullptr, nullptr, &gen) || !gen) {
+			ClearNativeTexture2DSrvSlotRaw(slot);
+			return;
+		}
+	}
+	if (resDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+		ClearNativeTexture2DSrvSlotRaw(slot);
+		return;
+	}
+	SRWLOCK *lock = slot.heap->stateLocks->LockForSlot(slot.slot);
+	AcquireSRWLockExclusive(lock);
+	auto *chunk = slot.heap->nativeTexture2DSrvs.EnsureChunkForSlot(slot.slot);
+	if (chunk) {
+		const uint32_t off = slot.slot & (DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>::ChunkSlots - 1);
+		NativeTexture2DSrvRecord rec{};
+		rec.resource = resource;
+		rec.resourceGeneration = gen;
+		rec.viewFormat = desc ? desc->Format : resDesc.Format;
+		rec.mostDetailedMip = static_cast<UINT16>(desc ? (std::min<UINT>)(desc->Texture2D.MostDetailedMip, 0xFFFFu) : 0u);
+		rec.mipLevels = static_cast<UINT16>(desc ? (std::min<UINT>)(desc->Texture2D.MipLevels, 0xFFFFu) : resDesc.MipLevels);
+		chunk->values[off] = rec;
+		chunk->occupied[off] = 1;
+		slot.heap->hasNativeTexture2DSrvs.store(true, std::memory_order_release);
+	}
+	ReleaseSRWLockExclusive(lock);
+}
+
+static void CopyStagingNativeTexture2DSrvRangeRaw(
+	const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &dest,
+	const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &src,
+	UINT count)
+{
+	if (!dest.heap || !src.heap || !count || !dest.heap->stateLocks || !src.heap->stateLocks ||
+		!dest.heap->stateLocks->IsActive() || !src.heap->stateLocks->IsActive())
+		return;
+	const bool srcHas = src.heap->hasNativeTexture2DSrvs.load(std::memory_order_acquire);
+	const bool dstHas = dest.heap->hasNativeTexture2DSrvs.load(std::memory_order_relaxed);
+	if (!srcHas && !dstHas)
+		return;
+	const UINT maxSrc = src.slot < src.heap->desc.NumDescriptors ? src.heap->desc.NumDescriptors - src.slot : 0;
+	const UINT maxDst = dest.slot < dest.heap->desc.NumDescriptors ? dest.heap->desc.NumDescriptors - dest.slot : 0;
+	const UINT n = (std::min)(count, (std::min)(maxSrc, maxDst));
+	for (UINT i = 0; i < n; ++i) {
+		const UINT sSlot = src.slot + i;
+		const UINT dSlot = dest.slot + i;
+		NativeTexture2DSrvRecord copied{};
+		bool hasSrc = false;
+		if (srcHas) {
+			if (const auto *sChunk = src.heap->nativeTexture2DSrvs.ChunkForSlot(sSlot)) {
+				const uint32_t sOff = sSlot & (DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>::ChunkSlots - 1);
+				SRWLOCK *sLock = src.heap->stateLocks->LockForSlot(sSlot);
+				AcquireSRWLockShared(sLock);
+				if (sChunk->occupied[sOff]) {
+					copied = sChunk->values[sOff];
+					hasSrc = true;
+				}
+				ReleaseSRWLockShared(sLock);
+			}
+		}
+		if (hasSrc) {
+			SRWLOCK *dLock = dest.heap->stateLocks->LockForSlot(dSlot);
+			AcquireSRWLockExclusive(dLock);
+			if (auto *dChunk = dest.heap->nativeTexture2DSrvs.EnsureChunkForSlot(dSlot)) {
+				const uint32_t dOff = dSlot & (DX12ChunkedDescriptorStore<NativeTexture2DSrvRecord>::ChunkSlots - 1);
+				dChunk->values[dOff] = copied;
+				dChunk->occupied[dOff] = 1;
+				dest.heap->hasNativeTexture2DSrvs.store(true, std::memory_order_release);
+			}
+			ReleaseSRWLockExclusive(dLock);
+		} else if (dstHas) {
+			DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw sub = dest;
+			sub.slot = dSlot;
+			ClearNativeTexture2DSrvSlotRaw(sub);
+		}
+	}
+}
+
 static void ForgetOverwrittenNativePaletteSlotRaw(
 	D3D12_CPU_DESCRIPTOR_HANDLE dest, const DX12DescriptorHeapShadowUtils::ResolvedHeapSlotRaw &slot)
 {
 	if (!slot.heap)
 		return;
+	ClearNativeTexture2DSrvSlotRaw(slot);
 	if (!DX12DescriptorSlotArrayUtils::HasAnyLiveSlotsFast(slot.heap))
 		return;
 	if (slot.heap->liveSlotBits && !slot.heap->HasLiveSlotBit(slot.slot))
@@ -429,10 +543,14 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedShaderResourceView(ID3D12Devic
 		if (mirror && resolved)
 			WriteReadableViewRaw(rawSlot, [&](auto cpu) { device->CreateShaderResourceView(resource, desc, cpu); });
 		if (!isBufferSrv) {
-			if (resolved)
+			if (resolved) {
 				ForgetOverwrittenNativePaletteSlotRaw(destDescriptor, rawSlot);
+				StoreNativeTexture2DSrvSlotRaw(rawSlot, resource, desc);
+			}
 			return;
 		}
+		if (resolved)
+			ClearNativeTexture2DSrvSlotRaw(rawSlot);
 		RecordNativePaletteSlotRaw(
 			DescribeCreatedSrv(device, resource, desc, destDescriptor, true),
 			resolved ? &rawSlot : nullptr);
@@ -879,6 +997,9 @@ static void RecordCopiedDescriptorBlock(
 					{srcDescriptorRangeStart.ptr + SIZE_T(offset) * increment}, count, blockBase, increment,
 					sourceHeap, scope.sample);
 			});
+	}
+	if (scope.nativePaletteOnly && resolvedBoth) {
+		CopyStagingNativeTexture2DSrvRangeRaw(destination, source, numDescriptors);
 	}
 	if (!scope.recordLogical)
 		return;

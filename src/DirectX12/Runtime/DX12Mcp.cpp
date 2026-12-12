@@ -4,6 +4,7 @@
 #include "Runtime/DX12McpReadback.h"
 #include "Runtime/DX12SubmitWakeTrace.h"
 #include "Runtime/DX12GpuTimeline.h"
+#include "Runtime/DX12SkinProbe.h"
 #include "Core/DX12RecordingVariants.h"
 
 #include <sddl.h>
@@ -354,6 +355,20 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		return DX12GpuTimeline::Status(true);
 	if (command == "GPU_TIMELINE_EVENTS" && fields.size() == 3 && unsignedArg(1, argument) && unsignedArg(2, offset))
 		return DX12GpuTimeline::Read(argument, offset);
+	if (command == "SKIN_PROBE_ARM" && (fields.size() == 1 || (fields.size() == 2 && unsignedArg(1, argument))))
+		return DX12SkinProbe::Arm(fields.size() == 2 ? argument : 2u);
+	if (command == "SKIN_PROBE_STATUS" && fields.size() == 1)
+		return DX12SkinProbe::Status();
+	if (command == "SKIN_PROBE_CLEAR" && fields.size() == 1) {
+		DX12SkinProbe::Clear();
+		return DX12SkinProbe::Status();
+	}
+	if (command == "SKIN_PROBE_RESULTS") {
+		if (fields.size() == 4 && Number(fields[1], id) && unsignedArg(3, offset))
+			return DX12SkinProbe::Results(id, fields[2], offset);
+		if (fields.size() == 3 && Number(fields[1], id) && unsignedArg(2, offset))
+			return DX12SkinProbe::Results(id, "draws", offset);
+	}
 	return Error("Unknown command or invalid arguments.");
 }
 
@@ -419,6 +434,7 @@ void Configure(bool active, unsigned startupTraceFrames)
 	enabled.store(active, std::memory_order_release);
 	if (!active) {
 		DX12GpuTimeline::Stop();
+		DX12SkinProbe::Clear();
 		StopTrace();
 		LiveStop();
 		closePending.store(true, std::memory_order_release);
@@ -435,6 +451,7 @@ void Close()
 {
 	enabled.store(false, std::memory_order_release);
 	DX12GpuTimeline::Active.store(0, std::memory_order_release);
+	DX12Mcp::SkinProbeActive.store(false, std::memory_order_release);
 	if (pipeLock.try_lock()) {
 		CloseLocked();
 		pipeLock.unlock();
@@ -462,6 +479,7 @@ void ServicePresent(IDXGISwapChain *swapChain)
 		return;
 	TickTrace();
 	LivePresent();
+	DX12SkinProbe::TickPresent();
 	const auto now = GetTickCount64();
 	if (pipe == INVALID_HANDLE_VALUE) {
 		if (now < retryAt)

@@ -20,6 +20,7 @@ struct ResourceRecord
 	D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
 	bool hasCurrentState = false;
 	bool stateTrackedByBarrier = false;
+	alignas(4) uint32_t trackedSubresource0State = 0xFFFFFFFFu;
 };
 
 class DX12ResourcePublishedState

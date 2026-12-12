@@ -14,6 +14,7 @@
 #include "DX12Presentation.h"
 #include "DX12ShaderModelParse.h"
 #include "DX12DxbcDisassembly.h"
+#include "DX12ShaderReflection.h"
 #include "DX12DxilDisassembly.h"
 #include "ShaderDirectory.h"
 #include <mutex>
@@ -391,6 +392,7 @@ static void RecordShaderLocked(
 		memcpy(record.bytecode.data(), bytecode.pShaderBytecode, bytecode.BytecodeLength);
 		record.firstPsoIndex = psoIndex;
 		record.useCount = 1;
+		DX12RegisterShaderResourceLayout(hash, bytecode.pShaderBytecode, bytecode.BytecodeLength);
 		gShaders.emplace(key, std::move(record));
 	} else {
 		it->second.useCount++;

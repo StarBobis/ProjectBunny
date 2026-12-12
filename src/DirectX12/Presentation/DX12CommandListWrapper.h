@@ -4,6 +4,7 @@
 
 #include "Runtime/DX12McpReadback.h"
 #include "Runtime/DX12GpuTimeline.h"
+#include "Runtime/DX12SkinProbe.h"
 #include "ModRuntime/DX12CustomCompute.h"
 
 #include "DX12WrapperCore.h"
@@ -692,6 +693,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed))
 			capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::DrawIndexed,
 				IndexCountPerInstance, StartIndexLocation, CanReadback());
+		if (DX12Mcp::SkinProbeActive.load(std::memory_order_relaxed))
+			DX12SkinProbe::ObserveDrawIndexed(mCommandList, mRuntimeState,
+				IndexCountPerInstance, InstanceCount, StartIndexLocation,
+				BaseVertexLocation, StartInstanceLocation);
 		const UINT64 drawFlags = DX12HotPathState::HookWorkFlags;
 		if (!(drawFlags & (DX12HotPathState::MASK_DRAW_WORK |
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)) &&
@@ -739,6 +744,9 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		if (DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed))
 			capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::Dispatch,
 				ThreadGroupCountX, 0, CanReadback());
+		if (DX12Mcp::SkinProbeActive.load(std::memory_order_relaxed))
+			DX12SkinProbe::ObserveDispatch(mCommandList, mRuntimeState,
+				ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 		const UINT64 dispatchFlags = DX12HotPathState::HookWorkFlags;
 		if ((!(dispatchFlags & (DX12HotPathState::MASK_DISPATCH_WORK |
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) && mOrigDispatch) {

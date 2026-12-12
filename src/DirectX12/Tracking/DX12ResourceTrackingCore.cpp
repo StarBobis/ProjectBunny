@@ -409,6 +409,8 @@ void InitializeDescriptorHeapRecord(DescriptorHeapRecord *record)
 	if (!record || record->desc.NumDescriptors == 0)
 		return;
 	record->chunkedSlots.Initialize(record->desc.NumDescriptors);
+	record->nativeTexture2DSrvs.Initialize(record->desc.NumDescriptors);
+	record->hasNativeTexture2DSrvs.store(false, std::memory_order_relaxed);
 	record->stateLocks = std::make_unique<DescriptorHeapRecord::StateLocks>(
 		record->desc.NumDescriptors);
 	DX12DescriptorSlotArrayUtils::SetLiveSlots(record, 0);
@@ -1968,6 +1970,13 @@ void DX12RecordResourceBarrierImmediate(UINT numBarriers, const D3D12_RESOURCE_B
 			if (record->hasCurrentState)
 				record->currentState = barrier.Transition.StateAfter;
 			record->stateTrackedByBarrier = true;
+			if (barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY &&
+				(barrier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
+					barrier.Transition.Subresource == 0) &&
+				record->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+				std::atomic_ref<uint32_t>(record->trackedSubresource0State)
+					.store(static_cast<uint32_t>(barrier.Transition.StateAfter), std::memory_order_relaxed);
+			}
 			if (record->publishedState)
 				record->publishedState->PublishState(*record);
 		};
@@ -2016,6 +2025,47 @@ bool DX12GetResourceCurrentState(
 		*knownOut = known;
 	if (barrierTrackedOut && record)
 		*barrierTrackedOut = record->stateTrackedByBarrier;
+	ReleaseSRWLockShared(&gResourceLock);
+	return known;
+}
+
+bool DX12GetTextureSubresource0State(
+	ID3D12Resource *resource,
+	D3D12_RESOURCE_STATES *stateOut)
+{
+	if (stateOut)
+		*stateOut = D3D12_RESOURCE_STATE_COMMON;
+	if (!resource)
+		return false;
+
+	auto wrapper = DX12AcquireWrapperResourceRecord(resource);
+	if (wrapper.record) {
+		const uint32_t sub0 = std::atomic_ref<const uint32_t>(wrapper.record->trackedSubresource0State)
+			.load(std::memory_order_relaxed);
+		if (sub0 != 0xFFFFFFFFu) {
+			if (stateOut)
+				*stateOut = static_cast<D3D12_RESOURCE_STATES>(sub0);
+			return true;
+		}
+	}
+
+	AcquireSRWLockShared(&gResourceLock);
+	const size_t *index = FindTrackedResourceIndexLocked(resource);
+	const ResourceRecord *physical = index && *index < gResources.size() ? &gResources[*index] : nullptr;
+	if (physical) {
+		const uint32_t sub0 = std::atomic_ref<const uint32_t>(physical->trackedSubresource0State)
+			.load(std::memory_order_relaxed);
+		if (sub0 != 0xFFFFFFFFu) {
+			if (stateOut)
+				*stateOut = static_cast<D3D12_RESOURCE_STATES>(sub0);
+			ReleaseSRWLockShared(&gResourceLock);
+			return true;
+		}
+	}
+	const ResourceRecord *record = (wrapper.record && wrapper.record->hasCurrentState) ? wrapper.record : physical;
+	const bool known = record && record->resource && record->hasCurrentState;
+	if (known && stateOut)
+		*stateOut = record->currentState;
 	ReleaseSRWLockShared(&gResourceLock);
 	return known;
 }
