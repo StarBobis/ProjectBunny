@@ -308,6 +308,37 @@ public:
 	UINT64 overrideNumElements = 0;
 };
 
+class DX12CreationTextureOverrideRule
+{
+public:
+	std::shared_ptr<const Bunny::TextureOverrideConfig> config;
+	mutable std::atomic<uint32_t> currentIteration{0};
+	bool hasDescOverride = false;
+	bool hasBehaviorOverride = false;
+};
+
+class DX12CreationTextureOverrideTable
+{
+public:
+	// Sorted lowest-priority first so highest-priority rules overwrite earlier ones (DX11 parity).
+	std::vector<std::shared_ptr<DX12CreationTextureOverrideRule>> rules;
+	bool allowBufferResize = true;
+	bool hasDescOverrides = false;
+	bool hasDenyCpuRead = false;
+	bool hasExpandRegionCopy = false;
+};
+
+struct DX12CreatedResourceBehavior
+{
+	bool denyCpuRead = false;
+	bool expandRegionCopy = false;
+};
+
+inline std::atomic<std::shared_ptr<const DX12CreationTextureOverrideTable>> gCreationTextureOverrideTable;
+inline std::atomic<bool> gAllowBufferResize{true};
+inline SRWLOCK gCreatedResourceBehaviorLock = SRWLOCK_INIT;
+inline std::unordered_map<ID3D12Resource *, DX12CreatedResourceBehavior> gCreatedResourceBehaviors;
+
 inline std::vector<DX12VertexLimitRaiseConfig> gVertexLimitRaiseConfigs;
 
 // Written under gModLock on reload; read on the hot path per Draw/Dispatch.
@@ -2137,6 +2168,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 			}
 			if (config.dimensions) {
 				snapshot->textureOverridesByUsage[config.dimensions->usage].push_back(triggered);
+				snapshot->hasAnyDimensionRules = true;
 				snapshot->hasBufferDimensionRules |= config.dimensions->SupportsType(D3D12_RESOURCE_DIMENSION_BUFFER);
 			} else if (config.hash)
 				snapshot->textureOverridesByHash[config.hash].push_back(triggered);

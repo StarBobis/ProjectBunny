@@ -144,6 +144,7 @@ additional_foreground_window = My Controller
 | `track_region_hashes` | `0` | 设为 `1` 时启用全部缓冲数据缓存（覆盖 `cache_resource_data` 为 `all`）并放宽 `draw_has_override` 对已绑定 IB/VB 的快速放行 |
 | `dhash_mip_size` | `256` | GPU 感知哈希（dHash）计算优先选取的最小 mip 尺寸（`0` 表示始终使用 mip 0） |
 | `dhash_allow_rehash` | `0` | 设为 `1` 时在纹理经 `CopyTextureRegion`/`CopyResource` 更新后允许重新计算 dHash，默认复用首次哈希缓存 |
+| `allow_buffer_resize` | `1` | 控制 `[TextureOverride*]` 的创建期缓冲区扩容（`override_byte_width` / `override_byte_stride` + `override_vertex_count` 及 `VertexLimitRaise` 回退）；设为 `0` 时禁止扩容 |
 | `mod_runtime_optimizations` | `1` | 运行期等价优化开关（关闭可做诊断对照） |
 | `expression_short_circuit` | `1` | 逻辑表达式 `&&`/`||` 安全短路开关 |
 

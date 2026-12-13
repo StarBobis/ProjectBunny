@@ -838,14 +838,28 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					dstFootprint ? UINT_MAX : activeDst->SubresourceIndex,
 					srcFootprint ? UINT_MAX : activeSrc->SubresourceIndex);
 			}
-			mCommandList->CopyTextureRegion(activeDst, DstX, DstY, DstZ, activeSrc, pSrcBox);
+			UINT activeDstX = DstX;
+			D3D12_BOX expandedSrcBox = {};
+			const D3D12_BOX *activeSrcBox = pSrcBox;
+			if (DX12HasExpandRegionCopyOverrides() && activeSrcBox && activeDst && activeSrc &&
+				activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+				activeSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+				activeDst->pResource && activeSrc->pResource) {
+				if (DX12ModExpandRegionCopyBox(
+						activeDst->pResource, activeDst->SubresourceIndex,
+						activeSrc->pResource, activeSrc->SubresourceIndex,
+						*activeSrcBox, &activeDstX, &expandedSrcBox)) {
+					activeSrcBox = &expandedSrcBox;
+				}
+			}
+			mCommandList->CopyTextureRegion(activeDst, activeDstX, DstY, DstZ, activeSrc, activeSrcBox);
 			if (activeDst && activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && activeDst->pResource)
 				DX12DHashMarkSubresourceUpdated(activeDst->pResource, activeDst->SubresourceIndex);
 			if (DX12HotPathState::NeedsTextureHashTracking(copyFlags) && activeSrc && activeDst &&
 				activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
 				activeDst->SubresourceIndex == 0 && activeDst->pResource) {
 				DX12ReadbackRecordTextureCopy(mCommandList, activeDst->pResource,
-					DstX, DstY, DstZ, CanReadback() ? activeSrc : nullptr, pSrcBox);
+					activeDstX, DstY, DstZ, CanReadback() ? activeSrc : nullptr, activeSrcBox);
 			}
 		}
 

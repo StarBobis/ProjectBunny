@@ -150,19 +150,45 @@ bool RunClearThisTextureOverrides(
 			}
 		}
 	}
-	if (inv.viewSummary.hasResourceDesc) {
-		const auto usage = inv.viewSummary.hasResourceHeapType ?
-			Bunny::TextureDimensionMatch::UsageForHeap(inv.viewSummary.resourceHeapType) :
-			std::optional<Bunny::TextureDimensionMatch::Usage>(Bunny::TextureDimensionMatch::Default);
-		if (usage) {
-			const auto &candidates = inv.snapshot->textureOverridesByUsage[*usage];
-			for (const auto &triggered : candidates) {
-				if (!triggered.config || !triggered.config->dimensions)
-					continue;
-				if (!triggered.config->dimensions->Matches(inv.viewSummary.resourceDesc, 0))
-					continue;
-				if (seenSections.insert(triggered.config->section).second)
-					matched.push_back(triggered.config);
+	if (inv.viewSummary.hasResourceDesc && inv.snapshot->hasAnyDimensionRules) {
+		const UINT heapType = inv.viewSummary.hasResourceHeapType ?
+			inv.viewSummary.resourceHeapType : static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
+		Bunny::TextureDimensionMatch::Usage usages[2];
+		const size_t usageCount = Bunny::TextureDimensionMatch::UsagesForResource(
+			heapType, inv.viewSummary.resourceDesc, usages);
+		if (usageCount > 0) {
+			Bunny::TextureMatchViewContext viewCtx{};
+			if (inv.viewSummary.kind == DescriptorKind::RTV)
+				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+			else if (inv.viewSummary.kind == DescriptorKind::DSV)
+				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
+			else if (inv.viewSummary.kind == DescriptorKind::UAV) {
+				viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+				if (inv.viewSummary.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+					if (inv.viewSummary.bufferViewRaw)
+						viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
+					if (inv.viewSummary.structureByteStride) {
+						viewCtx.structureByteStride = inv.viewSummary.structureByteStride;
+						viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured);
+					}
+					const UINT64 bytes = inv.viewSummary.bufferViewBytes ? inv.viewSummary.bufferViewBytes : inv.viewSummary.viewSize;
+					if (bytes > 0) {
+						viewCtx.hasUavByteWidth = true;
+						viewCtx.uavByteWidth = bytes;
+					}
+				}
+			}
+			const uint64_t resolution = DX12GetTextureMatchResolution();
+			for (size_t u = 0; u < usageCount; ++u) {
+				const auto &candidates = inv.snapshot->textureOverridesByUsage[usages[u]];
+				for (const auto &triggered : candidates) {
+					if (!triggered.config || !triggered.config->dimensions)
+						continue;
+					if (!triggered.config->dimensions->Matches(inv.viewSummary.resourceDesc, resolution, heapType, viewCtx))
+						continue;
+					if (seenSections.insert(triggered.config->section).second)
+						matched.push_back(triggered.config);
+				}
 			}
 		}
 	}

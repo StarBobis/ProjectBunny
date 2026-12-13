@@ -3513,7 +3513,6 @@ bool FindMatchCsTextureOverrideLocked(
 	const std::vector<DX12CurrentRootConstants> &rootConstants,
 	DX12UavHashTextureOverrideMatch *match)
 {
-	(void)uavs;
 	(void)cbvs;
 	(void)rootConstants;
 	if (!csHash)
@@ -3531,6 +3530,18 @@ bool FindMatchCsTextureOverrideLocked(
 		if (!config || !IsComputePreSkinTextureOverride(*config) ||
 			GetPreSkinCsHash(*config) != csHash)
 			continue;
+		if (config->hasMatchUavBytes) {
+			bool anyMatchingUav = false;
+			for (const auto &uav : uavs) {
+				if (IsPreSkinMatchCsUavCandidate(uav) &&
+					config->MatchesUavBytes(DescriptorViewSize(uav.descriptor))) {
+					anyMatchingUav = true;
+					break;
+				}
+			}
+			if (!anyMatchingUav)
+				continue;
+		}
 		// Building the old bool-cache key already found and hashed EVERY
 		// configured SRV. Compare those same live inputs directly instead:
 		// misses can stop at the first mismatch, and hits need neither a hash
@@ -3946,11 +3957,13 @@ bool FindPreSkinProducerByMatchCsLocked(
 	const DX12CurrentComputeUavBinding *chosenBinding = nullptr;
 	for (auto it = uavs.rbegin(); it != uavs.rend(); ++it)
 	{
-		if (IsPreSkinMatchCsUavCandidate(*it))
-		{
-			chosenBinding = &(*it);
-			break;
-		}
+		if (!IsPreSkinMatchCsUavCandidate(*it))
+			continue;
+		if (candidateMatch.config->hasMatchUavBytes &&
+			!candidateMatch.config->MatchesUavBytes(DescriptorViewSize(it->descriptor)))
+			continue;
+		chosenBinding = &(*it);
+		break;
 	}
 	if (!chosenBinding)
 	{

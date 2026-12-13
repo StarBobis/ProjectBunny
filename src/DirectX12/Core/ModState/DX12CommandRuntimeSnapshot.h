@@ -113,6 +113,7 @@ public:
 	std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>
 		textureOverridesByHash;
 	std::array<std::vector<DX12TriggeredTextureOverride>, Bunny::TextureDimensionMatch::UsageCount> textureOverridesByUsage;
+	bool hasAnyDimensionRules = false;
 	bool hasBufferDimensionRules = false;
 	using IndexedOverridesByHash = std::unordered_map<uint32_t, std::vector<DX12TriggeredTextureOverride>>;
 	static constexpr UINT64 IndexedRangeKey(UINT first, UINT count)

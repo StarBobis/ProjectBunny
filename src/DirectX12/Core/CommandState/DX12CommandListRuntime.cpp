@@ -454,8 +454,8 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	// entries exactly as before.
 	DX12CommandListRuntime::RebuildActiveIaStatePreservingRedirectNegatives(
 		&state->ia);
-	state->iaEpoch = 1;
-	state->iaContentEpoch = 1;
+	state->iaEpoch = state->iaEpoch ? (state->iaEpoch + 1) : 1;
+	state->iaContentEpoch = state->iaContentEpoch ? (state->iaContentEpoch + 1) : 1;
 
 	state->cbvSrvUavHeap = nullptr;
 	state->cbvSrvUavHeapHasReservedSlots = false;
@@ -470,20 +470,15 @@ static void DX12RuntimeResetStateForRecording(DX12SimulateContext *state)
 	state->runtimeCbvSrvUavHeap = DX12DescriptorHeapSummary();
 	state->runtimeSamplerHeapResolved = false;
 	state->runtimeSamplerHeap = DX12DescriptorHeapSummary();
-	state->bindingQuerySerial = 1;
-	state->graphicsDescriptorQuerySerial = 1;
-	state->computeDescriptorQuerySerial = 1;
-	state->computeDescriptorBindingVersion = 1;
-	// The serial/version counters above restart for the new recording, but a
-	// deterministic game replays the exact same bind sequence and lands on the
-	// exact same counter values. A probe verdict or binding snapshot captured
-	// under the previous recording's counters would then alias with an
-	// unrelated dispatch in this one: the previous recording's last negative
-	// verdict was observed swallowing the modded skinning dispatch every
-	// other frame (PreSkin visibly dropping frames). Drop the counter-keyed
-	// single-entry state here; the content-keyed caches (localProbeCache,
-	// stable fingerprints, shared probe cache) validate by fingerprint and
-	// legitimately survive Reset.
+	state->bindingQuerySerial = state->bindingQuerySerial ? (state->bindingQuerySerial + 1) : 1;
+	state->graphicsDescriptorQuerySerial = state->graphicsDescriptorQuerySerial ? (state->graphicsDescriptorQuerySerial + 1) : 1;
+	state->computeDescriptorQuerySerial = state->computeDescriptorQuerySerial ? (state->computeDescriptorQuerySerial + 1) : 1;
+	state->computeDescriptorBindingVersion = state->computeDescriptorBindingVersion ? (state->computeDescriptorBindingVersion + 1) : 1;
+	// Keep the serial/version counters strictly monotonic across Reset so
+	// thread-local and per-context caches keyed on (commandList, serial) can
+	// never alias across recordings when a deterministic game replays the exact
+	// same bind sequence. Also drop the counter-keyed single-entry compute
+	// snapshot here; the content-keyed caches validate by fingerprint.
 	state->resolvedCompute.probeResultValid = false;
 	state->resolvedCompute.bindingsValid = false;
 	state->computeRootDirtyMask = 0;

@@ -319,8 +319,42 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 // Tracks the game's direct command queue from the ExecuteCommandLists
 // wrapper so the overlay submit lands on the same queue the game renders to.
 void DX12ModOnQueueSubmit();
+struct DX12PreparedResourceCreation
+{
+	bool descModified = false;
+	bool clearValueModified = false;
+	bool denyCpuRead = false;
+	bool expandRegionCopy = false;
+};
+
 bool DX12ModAdjustBufferResourceDesc(D3D12_RESOURCE_DESC *desc, const char *source);
 bool DX12ModAdjustBufferResourceDesc1(D3D12_RESOURCE_DESC1 *desc, const char *source);
+bool DX12ModAdjustResourceDesc(
+	D3D12_RESOURCE_DESC *desc,
+	UINT heapType,
+	D3D12_HEAP_FLAGS heapFlags,
+	const D3D12_CLEAR_VALUE *inClearValue,
+	D3D12_CLEAR_VALUE *outClearValue,
+	bool consumeIteration,
+	const char *source,
+	DX12PreparedResourceCreation *outResult = nullptr);
+bool DX12ModAdjustResourceDesc1(
+	D3D12_RESOURCE_DESC1 *desc,
+	UINT heapType,
+	D3D12_HEAP_FLAGS heapFlags,
+	const D3D12_CLEAR_VALUE *inClearValue,
+	D3D12_CLEAR_VALUE *outClearValue,
+	bool consumeIteration,
+	const char *source,
+	DX12PreparedResourceCreation *outResult = nullptr);
+void DX12ModRecordCreatedResourceBehavior(
+	ID3D12Resource *resource, bool denyCpuRead, bool expandRegionCopy);
+void DX12ModForgetCreatedResourceBehavior(ID3D12Resource *resource);
+bool DX12ModShouldDenyCpuRead(ID3D12Resource *resource);
+bool DX12ModExpandRegionCopyBox(
+	ID3D12Resource *dstResource, UINT dstSubresource,
+	ID3D12Resource *srcResource, UINT srcSubresource,
+	const D3D12_BOX &srcBox, UINT *outDstX, D3D12_BOX *outBox);
 bool DX12ModAdjustUavDesc(
 	ID3D12Resource *resource, D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, const char *source);
 bool DX12ModResolveExpandedPreSkinBufferWidth(
@@ -564,8 +598,26 @@ bool DX12StaticTextureReplacementAllDescriptorOverridesStatic();
 // read costs a recomputation and never a wrong result.
 inline std::atomic<int> gHasStaticTextureReplacements{0};
 inline std::atomic<int> gHasStaticIaReplacements{0};
+inline std::atomic<int> gHasCreationResourceOverrides{0};
+inline std::atomic<int> gHasDenyCpuReadOverrides{0};
+inline std::atomic<int> gHasExpandRegionCopyOverrides{0};
 inline std::atomic<size_t> gDX12ReadbackWantedCount{0};
 inline std::atomic<UINT64> gDX12RootSignatureEpoch{1};
+
+inline bool DX12HasCreationResourceOverrides()
+{
+	return gHasCreationResourceOverrides.load(std::memory_order_relaxed) != 0;
+}
+
+inline bool DX12HasDenyCpuReadOverrides()
+{
+	return gHasDenyCpuReadOverrides.load(std::memory_order_relaxed) != 0;
+}
+
+inline bool DX12HasExpandRegionCopyOverrides()
+{
+	return gHasExpandRegionCopyOverrides.load(std::memory_order_relaxed) != 0;
+}
 
 inline bool DX12ReadbackHasWantedResources()
 {

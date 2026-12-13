@@ -282,10 +282,10 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 
 `TextureOverride` 段除 `hash`、6 项绘制参数匹配（`match_vertex_count` / `index_count` / `instance_count` / `first_vertex` / `first_index` / `first_instance`）、`match_priority`（支持加载期静态整数表达式）、`cs_hash`、`match_cs_tN_hash`/`match_srvN_hash` 与扩容键外，还支持：
 
-- **资源描述与格式匹配**（无 `hash` 规则）：`match_width`、`match_height`、`match_depth`、`match_array`、`match_mips`、`match_type`、`match_usage`（`default`/`dynamic`）、`match_cpu_access_flags`、`match_bind_flags`、`match_byte_width`、`match_msaa`、`match_msaa_quality`、`match_format`；
+- **资源描述与格式匹配**（无 `hash` 规则，支持 SRV/UAV/CBV/RTV/DSV/IB/VB 全槽位及创建期）：`match_width`、`match_height`、`match_depth`、`match_array`、`match_mips`、`match_type`、`match_usage`（`default`/`immutable`/`dynamic`/`staging`，其中 `immutable` 匹配 DEFAULT 堆只读无 RT/DS/UAV 标志资源，`staging` 匹配 READBACK 堆）、`match_cpu_access_flags`（`dynamic`=`write`、`staging`=`read`、`default`/`immutable`=`0`）、全 8 位 `match_bind_flags`、`match_misc_flags`（`texturecube`/`buffer_allow_raw_views`/`buffer_structured`/`shared`/`tiled` 等）、`match_byte_width`、`match_stride`、`match_uav_bytes`（支持 `=`/`!`/`<`/`<=`/`>`/`>=` 真实数值匹配，同时作用于普通 UAV 槽与 PreSkin 计算 UAV 匹配）、`match_msaa`、`match_msaa_quality`、`match_format`；
+- **创建期资源覆写与行为标志**：`Format`（支持 DXGI 格式名或十进制枚举，修改格式时自动同步匹配的 `pOptimizedClearValue->Format`）、`Width`、`Height`、`width_multiply`、`height_multiply`（按 `match_priority` 由低到高依次叠加，溢出时安全回退原始描述）、`Iteration`（1-based 逗号分隔创建序号，与 `GetResourceAllocationInfo*` + `CreatePlacedResource*` 配对预览而不提前消耗计数）、`override_byte_width` / `override_byte_stride` + `override_vertex_count`（受 `[Rendering] allow_buffer_resize` 默认 `1` 门控，覆盖全部 `Create*Resource*` 与 `GetResourceAllocationInfo*` 变体）、`deny_cpu_read = 1`（对含 CPU 读意图的 `Map` 及 `ReadFromSubresource` 返回 `E_ACCESSDENIED`，保留只写 `Map({0,0})`）、`expand_region_copy = 1`（对匹配目标的二维 `CopyTextureRegion` 将 `DstX`/`srcBox.left` 扩展为 `0`、`srcBox.right` 扩展为 `min(dstMipWidth, srcMipWidth)`）；
 - **查询与直达绘制**：`filter_index`（加载期静态浮点表达式）、`match_indexed_draw = 1`（支持纯贴图 SRV 替换，无需 `handling = skip`）；
 - **蒙皮与骨骼调色板**：`original_vertex_count_offset`、`cs_palette_capture_draw`、`cs_palette_gpu_history`、`cs_palette_gpu_peer`、`cs_palette_recording`、`cs_palette_previous_recording`、`cs_palette_srv_slot`、`cs_palette_srv_space`、`cs_preskin_command_list`、`cs_preskin_palette_resource`、`cs_preskin_output_resource`。
-- **注意**：`match_uav_bytes` 的数值仍被丢弃（只置存在标记，用于禁用静态贴图/IA 快路径）。
 
 `ShaderOverride` 支持 `hash`（最多 16 位十六进制，超长告警并忽略）、`handling`（`skip`/`abort`）、`filter_index`、`model` 及全部通用命令列表动作。
 
@@ -715,10 +715,10 @@ dispatch = 64, 1, 1
 
 ## 11. 待确认事项
 
-已由源码判定、**不需实机确认**的事项（列出以免被误列为未知）：
+已由源码与 WARP + D3D12 调试层回归确认并已对齐的事项：
 
-- **`match_uav_bytes`**：数值被丢弃，只保留存在标记；该标记只影响段的执行路径，不参与筛选（§2.11）。
-- **`post` 的目标集合**：只接受 `$变量` 与 `xNN` 常量，其它目标（如 `post ps-t0`）被静默丢弃（§3.3）。
+- **`match_uav_bytes`**：已实现真实数值模糊匹配（`=`/`!`/`<`/`<=`/`>`/`>=`），同时参与普通描述符 UAV 模糊匹配与 PreSkin 计算 UAV 匹配（§2.11）。
+- **`post` 的目标集合**：支持标量、`xNN`、资源绑定/复制/赋值、`clear`/`store`、`run`、`CheckTextureOverride`、`handling = abort` 等完整后置阶段命令（§3.1）。
 
 以下为写文档时**无法仅凭源码判定**、需要实机或运行日志确认的点：
 

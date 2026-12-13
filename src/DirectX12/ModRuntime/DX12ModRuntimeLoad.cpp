@@ -266,7 +266,7 @@ std::vector<DX12VertexLimitRaiseConfig> CollectVertexLimitRaiseConfigs(
 	std::vector<DX12VertexLimitRaiseConfig> configs;
 	for (const auto &bucket : textureOverrides) {
 		for (const Bunny::TextureOverrideConfig &config : bucket.second) {
-			if (!config.hasVertexLimitRaise || !config.overrideByteWidth)
+			if (config.dimensions || !config.hasVertexLimitRaise || !config.overrideByteWidth)
 				continue;
 			DX12VertexLimitRaiseConfig out;
 			out.section = config.originalSection.empty() ? config.section : config.originalSection;
@@ -682,9 +682,70 @@ bool IsVlrBufferResizeCandidate(
 }
 
 
-bool AdjustBufferResourceDescCommon(D3D12_RESOURCE_DESC *desc, const char *source)
+static bool IsTypelessDxgiFormat(DXGI_FORMAT fmt)
 {
-	if (!desc)
+	switch (fmt) {
+	case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+	case DXGI_FORMAT_R32G32B32_TYPELESS:
+	case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+	case DXGI_FORMAT_R32G32_TYPELESS:
+	case DXGI_FORMAT_R32G8X24_TYPELESS:
+	case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+	case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+	case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+	case DXGI_FORMAT_R16G16_TYPELESS:
+	case DXGI_FORMAT_R32_TYPELESS:
+	case DXGI_FORMAT_R24G8_TYPELESS:
+	case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+	case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+	case DXGI_FORMAT_R8G8_TYPELESS:
+	case DXGI_FORMAT_R16_TYPELESS:
+	case DXGI_FORMAT_R8_TYPELESS:
+	case DXGI_FORMAT_BC1_TYPELESS:
+	case DXGI_FORMAT_BC2_TYPELESS:
+	case DXGI_FORMAT_BC3_TYPELESS:
+	case DXGI_FORMAT_BC4_TYPELESS:
+	case DXGI_FORMAT_BC5_TYPELESS:
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+	case DXGI_FORMAT_BC6H_TYPELESS:
+	case DXGI_FORMAT_BC7_TYPELESS:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool CreationRuleMatchesUsage(
+	const Bunny::TextureDimensionMatch &dim, UINT heapType, const D3D12_RESOURCE_DESC &desc)
+{
+	if (heapType == 0)
+		return dim.SupportsType(desc.Dimension);
+	Bunny::TextureDimensionMatch::Usage usages[2];
+	const size_t count = Bunny::TextureDimensionMatch::UsagesForResource(heapType, desc, usages);
+	for (size_t i = 0; i < count; ++i) {
+		if (usages[i] == dim.usage)
+			return true;
+	}
+	return false;
+}
+
+static bool CreationRuleIterationMatches(
+	const DX12CreationTextureOverrideRule &rule, bool consumeIteration)
+{
+	const auto &iterations = rule.config->iterations;
+	if (iterations.empty())
+		return true;
+	const uint32_t current = consumeIteration
+		? (rule.currentIteration.fetch_add(1, std::memory_order_relaxed) + 1)
+		: (rule.currentIteration.load(std::memory_order_relaxed) + 1);
+	return std::find(iterations.begin(), iterations.end(), current) != iterations.end();
+}
+
+static bool AdjustBufferResourceDescCommon(D3D12_RESOURCE_DESC *desc, const char *source)
+{
+	if (!desc || !gAllowBufferResize.load(std::memory_order_relaxed))
 		return false;
 	if (gHasVertexLimitRaiseConfigs == 0)
 		return false;
@@ -713,15 +774,157 @@ bool AdjustBufferResourceDescCommon(D3D12_RESOURCE_DESC *desc, const char *sourc
 	return true;
 }
 
-
-bool DX12ModAdjustBufferResourceDesc(D3D12_RESOURCE_DESC *desc, const char *source)
+bool DX12ModAdjustResourceDesc(
+	D3D12_RESOURCE_DESC *desc,
+	UINT heapType,
+	D3D12_HEAP_FLAGS heapFlags,
+	const D3D12_CLEAR_VALUE *inClearValue,
+	D3D12_CLEAR_VALUE *outClearValue,
+	bool consumeIteration,
+	const char *source,
+	DX12PreparedResourceCreation *outResult)
 {
-	return AdjustBufferResourceDescCommon(desc, source);
+	if (outResult)
+		*outResult = {};
+	if (!desc)
+		return false;
+	if (!DX12HasCreationResourceOverrides() && gHasVertexLimitRaiseConfigs == 0)
+		return false;
+
+	const D3D12_RESOURCE_DESC origDesc = *desc;
+	D3D12_RESOURCE_DESC workingDesc = origDesc;
+	bool descChanged = false;
+	bool formatChanged = false;
+	bool denyCpuRead = false;
+	bool expandRegionCopy = false;
+
+	const auto table = gCreationTextureOverrideTable.load(std::memory_order_acquire);
+	if (table && !table->rules.empty()) {
+		const uint64_t resolution = DX12GetTextureMatchResolution();
+		Bunny::TextureMatchViewContext viewCtx{};
+		if (heapFlags & D3D12_HEAP_FLAG_SHARED)
+			viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::Shared);
+		const UINT matchHeapType = heapType ? heapType : static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
+
+		bool abortedDescOverride = false;
+		for (const auto &rule : table->rules) {
+			if (!rule || !rule->config || !rule->config->dimensions)
+				continue;
+			const auto &cfg = *rule->config;
+			if (!CreationRuleMatchesUsage(*cfg.dimensions, heapType, origDesc))
+				continue;
+			if (!cfg.dimensions->Matches(origDesc, resolution, matchHeapType, viewCtx))
+				continue;
+			if (!CreationRuleIterationMatches(*rule, consumeIteration))
+				continue;
+
+			denyCpuRead |= cfg.denyCpuRead;
+			expandRegionCopy |= cfg.expandRegionCopy;
+
+			if (!rule->hasDescOverride || abortedDescOverride)
+				continue;
+
+			if (origDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+				if (table->allowBufferResize && cfg.overrideByteWidth > 0 &&
+					workingDesc.Width < cfg.overrideByteWidth) {
+					workingDesc.Width = cfg.overrideByteWidth;
+					descChanged = true;
+				}
+				continue;
+			}
+
+			if (cfg.hasOverrideFormat && cfg.overrideFormat != DXGI_FORMAT_UNKNOWN &&
+				workingDesc.Format != cfg.overrideFormat) {
+				workingDesc.Format = cfg.overrideFormat;
+				descChanged = true;
+				formatChanged = true;
+			}
+			if (cfg.overrideWidth > 0) {
+				workingDesc.Width = static_cast<UINT64>(cfg.overrideWidth);
+				descChanged = true;
+			}
+			if (cfg.overrideHeight > 0 &&
+				(origDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+				 origDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)) {
+				workingDesc.Height = static_cast<UINT>(cfg.overrideHeight);
+				descChanged = true;
+			}
+			if (cfg.hasWidthMultiply) {
+				const double scaled = static_cast<double>(workingDesc.Width) * static_cast<double>(cfg.overrideWidthMultiply);
+				if (!std::isfinite(scaled) || scaled < 1.0 || scaled > static_cast<double>(UINT_MAX)) {
+					DX12_LOG("DX12TextureOverrideCreate",
+						"event=width_multiply_overflow,section=%ls,source=%s,origWidth=%llu,mul=%f",
+						cfg.section.c_str(), source ? source : "",
+						static_cast<unsigned long long>(origDesc.Width), cfg.overrideWidthMultiply);
+					workingDesc = origDesc;
+					descChanged = false;
+					formatChanged = false;
+					abortedDescOverride = true;
+					continue;
+				}
+				workingDesc.Width = static_cast<UINT64>(scaled);
+				descChanged = true;
+			}
+			if (cfg.hasHeightMultiply &&
+				(origDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+				 origDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)) {
+				const double scaled = static_cast<double>(workingDesc.Height) * static_cast<double>(cfg.overrideHeightMultiply);
+				if (!std::isfinite(scaled) || scaled < 1.0 || scaled > static_cast<double>(UINT_MAX)) {
+					DX12_LOG("DX12TextureOverrideCreate",
+						"event=height_multiply_overflow,section=%ls,source=%s,origHeight=%u,mul=%f",
+						cfg.section.c_str(), source ? source : "",
+						origDesc.Height, cfg.overrideHeightMultiply);
+					workingDesc = origDesc;
+					descChanged = false;
+					formatChanged = false;
+					abortedDescOverride = true;
+					continue;
+				}
+				workingDesc.Height = static_cast<UINT>(scaled);
+				descChanged = true;
+			}
+		}
+	}
+
+	if (origDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+		AdjustBufferResourceDescCommon(&workingDesc, source)) {
+		descChanged = true;
+	}
+
+	bool clearValueModified = false;
+	if (formatChanged && inClearValue && outClearValue &&
+		!IsTypelessDxgiFormat(workingDesc.Format) &&
+		inClearValue->Format == origDesc.Format &&
+		workingDesc.Format != inClearValue->Format) {
+		*outClearValue = *inClearValue;
+		outClearValue->Format = workingDesc.Format;
+		clearValueModified = true;
+	}
+
+	if (descChanged)
+		*desc = workingDesc;
+
+	if (outResult) {
+		outResult->descModified = descChanged;
+		outResult->clearValueModified = clearValueModified;
+		outResult->denyCpuRead = denyCpuRead;
+		outResult->expandRegionCopy = expandRegionCopy;
+	}
+	return descChanged;
 }
 
-
-bool DX12ModAdjustBufferResourceDesc1(D3D12_RESOURCE_DESC1 *desc, const char *source)
+bool DX12ModAdjustResourceDesc1(
+	D3D12_RESOURCE_DESC1 *desc,
+	UINT heapType,
+	D3D12_HEAP_FLAGS heapFlags,
+	const D3D12_CLEAR_VALUE *inClearValue,
+	D3D12_CLEAR_VALUE *outClearValue,
+	bool consumeIteration,
+	const char *source,
+	DX12PreparedResourceCreation *outResult)
 {
+	if (outResult)
+		*outResult = {};
 	if (!desc)
 		return false;
 	D3D12_RESOURCE_DESC desc0 = {};
@@ -735,9 +938,172 @@ bool DX12ModAdjustBufferResourceDesc1(D3D12_RESOURCE_DESC1 *desc, const char *so
 	desc0.SampleDesc = desc->SampleDesc;
 	desc0.Layout = desc->Layout;
 	desc0.Flags = desc->Flags;
-	if (!AdjustBufferResourceDescCommon(&desc0, source))
+	const bool changed = DX12ModAdjustResourceDesc(
+		&desc0, heapType, heapFlags, inClearValue, outClearValue,
+		consumeIteration, source, outResult);
+	if (!changed)
 		return false;
 	desc->Width = desc0.Width;
+	desc->Height = desc0.Height;
+	desc->Format = desc0.Format;
+	return true;
+}
+
+bool DX12ModAdjustBufferResourceDesc(D3D12_RESOURCE_DESC *desc, const char *source)
+{
+	return DX12ModAdjustResourceDesc(
+		desc, 0, D3D12_HEAP_FLAG_NONE, nullptr, nullptr, false, source, nullptr);
+}
+
+bool DX12ModAdjustBufferResourceDesc1(D3D12_RESOURCE_DESC1 *desc, const char *source)
+{
+	return DX12ModAdjustResourceDesc1(
+		desc, 0, D3D12_HEAP_FLAG_NONE, nullptr, nullptr, false, source, nullptr);
+}
+
+void DX12ModRecordCreatedResourceBehavior(
+	ID3D12Resource *resource, bool denyCpuRead, bool expandRegionCopy)
+{
+	if (!resource || (!denyCpuRead && !expandRegionCopy))
+		return;
+	AcquireSRWLockExclusive(&gCreatedResourceBehaviorLock);
+	auto &entry = gCreatedResourceBehaviors[resource];
+	entry.denyCpuRead |= denyCpuRead;
+	entry.expandRegionCopy |= expandRegionCopy;
+	ReleaseSRWLockExclusive(&gCreatedResourceBehaviorLock);
+}
+
+void DX12ModForgetCreatedResourceBehavior(ID3D12Resource *resource)
+{
+	if (!resource)
+		return;
+	if (!DX12HasDenyCpuReadOverrides() && !DX12HasExpandRegionCopyOverrides())
+		return;
+	AcquireSRWLockExclusive(&gCreatedResourceBehaviorLock);
+	gCreatedResourceBehaviors.erase(resource);
+	ReleaseSRWLockExclusive(&gCreatedResourceBehaviorLock);
+}
+
+static bool ResourceMatchesBehaviorOverride(
+	ID3D12Resource *resource, bool checkDenyCpuRead, bool checkExpandRegionCopy)
+{
+	if (!resource)
+		return false;
+	{
+		AcquireSRWLockShared(&gCreatedResourceBehaviorLock);
+		const auto it = gCreatedResourceBehaviors.find(resource);
+		const bool hit = it != gCreatedResourceBehaviors.end() &&
+			((checkDenyCpuRead && it->second.denyCpuRead) ||
+			 (checkExpandRegionCopy && it->second.expandRegionCopy));
+		ReleaseSRWLockShared(&gCreatedResourceBehaviorLock);
+		if (hit)
+			return true;
+	}
+
+	const DX12CommandExecutionRuntimeSnapshot *snapshot = LoadCommandExecutionRuntimeSnapshot();
+	if (!snapshot)
+		return false;
+
+	const auto configMatchesFlag = [&](const Bunny::TextureOverrideConfig &cfg) {
+		return (checkDenyCpuRead && cfg.denyCpuRead) ||
+			(checkExpandRegionCopy && cfg.expandRegionCopy);
+	};
+
+	const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+		uint32_t hash = 0;
+		if (DX12TryGetTextureHash(resource, &hash) && hash != 0) {
+			const auto bucket = snapshot->textureOverridesByHash.find(hash);
+			if (bucket != snapshot->textureOverridesByHash.end()) {
+				for (const auto &triggered : bucket->second) {
+					if (triggered.config && configMatchesFlag(*triggered.config))
+						return true;
+				}
+			}
+		}
+	} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc.Width > 0) {
+		const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = resource->GetGPUVirtualAddress();
+		if (gpuVa != 0) {
+			DX12BufferResourceSummary bufSummary{};
+			const bool resolved = DX12ResolveTrackedBufferResourceByGpuVa(gpuVa, desc.Width, &bufSummary);
+			const uint32_t hash = DX12HashBufferResourceView(resolved ? &bufSummary : nullptr, gpuVa, desc.Width);
+			if (hash != 0) {
+				const auto bucket = snapshot->textureOverridesByHash.find(hash);
+				if (bucket != snapshot->textureOverridesByHash.end()) {
+					for (const auto &triggered : bucket->second) {
+						if (triggered.config && configMatchesFlag(*triggered.config))
+							return true;
+					}
+				}
+			}
+		}
+	}
+
+	if (!snapshot->hasAnyDimensionRules)
+		return false;
+
+	D3D12_HEAP_PROPERTIES heapProps{};
+	D3D12_HEAP_FLAGS heapFlags = D3D12_HEAP_FLAG_NONE;
+	if (FAILED(resource->GetHeapProperties(&heapProps, &heapFlags)))
+		return false;
+
+	Bunny::TextureDimensionMatch::Usage usages[2];
+	const size_t usageCount = Bunny::TextureDimensionMatch::UsagesForResource(
+		static_cast<UINT>(heapProps.Type), desc, usages);
+	if (usageCount == 0)
+		return false;
+
+	const uint64_t resolution = DX12GetTextureMatchResolution();
+	Bunny::TextureMatchViewContext viewCtx{};
+	if (heapFlags & D3D12_HEAP_FLAG_SHARED)
+		viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::Shared);
+	for (size_t i = 0; i < usageCount; ++i) {
+		for (const auto &triggered : snapshot->textureOverridesByUsage[usages[i]]) {
+			if (!triggered.config || !triggered.config->dimensions ||
+				!triggered.config->iterations.empty() || !configMatchesFlag(*triggered.config))
+				continue;
+			if (triggered.config->dimensions->Matches(desc, resolution, static_cast<UINT>(heapProps.Type), viewCtx))
+				return true;
+		}
+	}
+	return false;
+}
+
+bool DX12ModShouldDenyCpuRead(ID3D12Resource *resource)
+{
+	if (!DX12HasDenyCpuReadOverrides() || !resource)
+		return false;
+	return ResourceMatchesBehaviorOverride(resource, true, false);
+}
+
+bool DX12ModExpandRegionCopyBox(
+	ID3D12Resource *dstResource, UINT dstSubresource,
+	ID3D12Resource *srcResource, UINT srcSubresource,
+	const D3D12_BOX &srcBox, UINT *outDstX, D3D12_BOX *outBox)
+{
+	if (!DX12HasExpandRegionCopyOverrides() || !dstResource || !srcResource || !outDstX || !outBox)
+		return false;
+	if (!ResourceMatchesBehaviorOverride(dstResource, false, true))
+		return false;
+
+	const D3D12_RESOURCE_DESC dstDesc = dstResource->GetDesc();
+	const D3D12_RESOURCE_DESC srcDesc = srcResource->GetDesc();
+	if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+		srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+		return false;
+
+	const UINT dstMips = dstDesc.MipLevels ? dstDesc.MipLevels : 1u;
+	const UINT srcMips = srcDesc.MipLevels ? srcDesc.MipLevels : 1u;
+	const UINT dstMip = dstSubresource % dstMips;
+	const UINT srcMip = srcSubresource % srcMips;
+	const UINT dstMipWidth = (std::max)(1u, static_cast<UINT>(dstDesc.Width >> (std::min)(dstMip, 31u)));
+	const UINT srcMipWidth = (std::max)(1u, static_cast<UINT>(srcDesc.Width >> (std::min)(srcMip, 31u)));
+	const UINT expandedRight = (std::min)(dstMipWidth, srcMipWidth);
+
+	*outDstX = 0;
+	*outBox = srcBox;
+	outBox->left = 0;
+	outBox->right = expandedRight;
 	return true;
 }
 
@@ -2531,6 +2897,14 @@ bool DX12ModRuntimeLoad(
 			Vm::ReadEarlyIniInteger(lower).value_or(0);
 	}
 	const bool exportFixed = ShaderListingOption(iniLoad.document, L"export_fixed", &iniLoad.warnings);
+	bool allowBufferResize = true;
+	if (iniLoad.document.GetString(L"Rendering", L"allow_buffer_resize", &option)) {
+		const auto parsed = Vm::ReadEarlyIniBoolean(option);
+		if (parsed)
+			allowBufferResize = *parsed;
+		else
+			iniLoad.warnings.push_back(L"Invalid [Rendering] allow_buffer_resize: " + option);
+	}
 	huntingKeys.ReadHuntingSettings(iniLoad.document, iniLoad.warnings);
 	const auto configuredHunting = huntingKeys.configuredMode;
 	const bool hasIniErrors = !iniLoad.errors.empty();
@@ -2764,7 +3138,7 @@ bool DX12ModRuntimeLoad(
 		declarations.poolGeneration = poolGeneration;
 		keyBindings = Bunny::MigotoKeyBindingUtils::ReadIniParamOverrides(iniLoad.document, &iniLoad.warnings, huntingMode, &declarations);
 		Bunny::ReadPresetSettings(presets, iniLoad.document, iniLoad.warnings, huntingMode, declarations);
-		const Bunny::IniNumericParseContext context{huntingMode, &declarations, &iniLoad.warnings};
+		const Bunny::IniNumericParseContext context{huntingMode, &declarations, &iniLoad.warnings, allowBufferResize};
 		// DX11 reads CustomShader settings before Constants commands or saved assignments run.
 		Bunny::MigotoCommandListParser::ParseSections(iniLoad.document, &commandLists, huntingMode, &iniLoad.warnings,
 			&declarations, [&](const Bunny::CommandListConfig &config) {
@@ -2907,7 +3281,38 @@ bool DX12ModRuntimeLoad(
 	}
 #endif
 	std::vector<DX12VertexLimitRaiseConfig> vertexLimitRaiseConfigs =
-		CollectVertexLimitRaiseConfigs(textureOverrides);
+		allowBufferResize ? CollectVertexLimitRaiseConfigs(textureOverrides) : std::vector<DX12VertexLimitRaiseConfig>{};
+	auto creationTable = std::make_shared<DX12CreationTextureOverrideTable>();
+	creationTable->allowBufferResize = allowBufferResize;
+	bool anyDenyCpuRead = false;
+	bool anyExpandRegionCopy = false;
+	for (const auto &bucket : textureOverrides) {
+		for (const Bunny::TextureOverrideConfig &config : bucket.second) {
+			anyDenyCpuRead |= config.denyCpuRead;
+			anyExpandRegionCopy |= config.expandRegionCopy;
+			if (!config.dimensions)
+				continue;
+			const bool hasDesc = config.HasCreationDescOverride();
+			const bool hasBehavior = config.HasCreationBehaviorOverride();
+			if (!hasDesc && !hasBehavior)
+				continue;
+			auto rule = std::make_shared<DX12CreationTextureOverrideRule>();
+			rule->config = std::make_shared<const Bunny::TextureOverrideConfig>(config);
+			rule->hasDescOverride = hasDesc;
+			rule->hasBehaviorOverride = hasBehavior;
+			creationTable->hasDescOverrides |= hasDesc;
+			creationTable->hasDenyCpuRead |= config.denyCpuRead;
+			creationTable->hasExpandRegionCopy |= config.expandRegionCopy;
+			creationTable->rules.push_back(std::move(rule));
+		}
+	}
+	std::sort(creationTable->rules.begin(), creationTable->rules.end(),
+		[](const auto &lhs, const auto &rhs) {
+			if (lhs->config->matchPriority != rhs->config->matchPriority)
+				return lhs->config->matchPriority < rhs->config->matchPriority;
+			return Bunny::IniDocumentText::ToLower(lhs->config->section) <
+				Bunny::IniDocumentText::ToLower(rhs->config->section);
+		});
 	bool hasPreSkinTextureOverrideCandidates =
 		HasPreSkinTextureOverrideCandidates(
 			textureOverrides, &preSkinMatchCsHashes,
@@ -3232,6 +3637,21 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(
 		&gHasVertexLimitRaiseConfigs,
 		gVertexLimitRaiseConfigs.empty() ? 0 : 1);
+	gAllowBufferResize.store(allowBufferResize, std::memory_order_release);
+	const bool hasCreationOverrides = !creationTable->rules.empty();
+	gCreationTextureOverrideTable.store(
+		std::shared_ptr<const DX12CreationTextureOverrideTable>(std::move(creationTable)),
+		std::memory_order_release);
+	gHasCreationResourceOverrides.store(
+		(hasCreationOverrides || !gVertexLimitRaiseConfigs.empty()) ? 1 : 0,
+		std::memory_order_release);
+	gHasDenyCpuReadOverrides.store(anyDenyCpuRead ? 1 : 0, std::memory_order_release);
+	gHasExpandRegionCopyOverrides.store(anyExpandRegionCopy ? 1 : 0, std::memory_order_release);
+	{
+		AcquireSRWLockExclusive(&gCreatedResourceBehaviorLock);
+		gCreatedResourceBehaviors.clear();
+		ReleaseSRWLockExclusive(&gCreatedResourceBehaviorLock);
+	}
 	gPreSkinMatchCsHashes.swap(preSkinMatchCsHashes);
 	gHasPreSkinVlrWithoutMatchCs = hasPreSkinVlrWithoutMatchCs;
 	gShaderOverridePsoMatchCache.clear();

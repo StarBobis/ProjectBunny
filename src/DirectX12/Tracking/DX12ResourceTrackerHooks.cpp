@@ -57,6 +57,64 @@ const D3D12_RESOURCE_DESC1 *DX12ResourceTrackerHookRuntime::PrepareResourceDesc1
 	return DX12ModAdjustBufferResourceDesc1(storage, source) ? storage : desc;
 }
 
+const D3D12_RESOURCE_DESC *DX12ResourceTrackerHookRuntime::PrepareResourceDescForCreation(
+	const D3D12_RESOURCE_DESC *desc,
+	D3D12_RESOURCE_DESC *storage,
+	UINT heapType,
+	D3D12_HEAP_FLAGS heapFlags,
+	const D3D12_CLEAR_VALUE *inClearValue,
+	D3D12_CLEAR_VALUE *outClearValue,
+	const D3D12_CLEAR_VALUE **clearValueOut,
+	const char *source,
+	DX12PreparedResourceCreation *preparedOut)
+{
+	if (clearValueOut)
+		*clearValueOut = inClearValue;
+	if (preparedOut)
+		*preparedOut = {};
+	if (!desc || !storage || !DX12HasCreationResourceOverrides())
+		return desc;
+	*storage = *desc;
+	DX12PreparedResourceCreation prepared{};
+	const bool modified = DX12ModAdjustResourceDesc(
+		storage, heapType, heapFlags, inClearValue, outClearValue,
+		true, source, &prepared);
+	if (preparedOut)
+		*preparedOut = prepared;
+	if (clearValueOut && prepared.clearValueModified && outClearValue)
+		*clearValueOut = outClearValue;
+	return modified ? storage : desc;
+}
+
+const D3D12_RESOURCE_DESC1 *DX12ResourceTrackerHookRuntime::PrepareResourceDesc1ForCreation(
+	const D3D12_RESOURCE_DESC1 *desc,
+	D3D12_RESOURCE_DESC1 *storage,
+	UINT heapType,
+	D3D12_HEAP_FLAGS heapFlags,
+	const D3D12_CLEAR_VALUE *inClearValue,
+	D3D12_CLEAR_VALUE *outClearValue,
+	const D3D12_CLEAR_VALUE **clearValueOut,
+	const char *source,
+	DX12PreparedResourceCreation *preparedOut)
+{
+	if (clearValueOut)
+		*clearValueOut = inClearValue;
+	if (preparedOut)
+		*preparedOut = {};
+	if (!desc || !storage || !DX12HasCreationResourceOverrides())
+		return desc;
+	*storage = *desc;
+	DX12PreparedResourceCreation prepared{};
+	const bool modified = DX12ModAdjustResourceDesc1(
+		storage, heapType, heapFlags, inClearValue, outClearValue,
+		true, source, &prepared);
+	if (preparedOut)
+		*preparedOut = prepared;
+	if (clearValueOut && prepared.clearValueModified && outClearValue)
+		*clearValueOut = outClearValue;
+	return modified ? storage : desc;
+}
+
 bool DX12ResourceTrackerHookRuntime::ShouldRecordCreatedResource(const D3D12_RESOURCE_DESC *desc)
 {
 	// Buffers must always stay tracked for IA/buffer replacement, GPU-VA lookup,

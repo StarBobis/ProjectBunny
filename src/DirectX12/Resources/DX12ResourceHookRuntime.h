@@ -21,6 +21,26 @@ public:
 		const D3D12_RESOURCE_DESC1 *desc,
 		D3D12_RESOURCE_DESC1 *storage,
 		const char *source);
+	static const D3D12_RESOURCE_DESC *PrepareResourceDescForCreation(
+		const D3D12_RESOURCE_DESC *desc,
+		D3D12_RESOURCE_DESC *storage,
+		UINT heapType,
+		D3D12_HEAP_FLAGS heapFlags,
+		const D3D12_CLEAR_VALUE *inClearValue,
+		D3D12_CLEAR_VALUE *outClearValue,
+		const D3D12_CLEAR_VALUE **clearValueOut,
+		const char *source,
+		DX12PreparedResourceCreation *preparedOut);
+	static const D3D12_RESOURCE_DESC1 *PrepareResourceDesc1ForCreation(
+		const D3D12_RESOURCE_DESC1 *desc,
+		D3D12_RESOURCE_DESC1 *storage,
+		UINT heapType,
+		D3D12_HEAP_FLAGS heapFlags,
+		const D3D12_CLEAR_VALUE *inClearValue,
+		D3D12_CLEAR_VALUE *outClearValue,
+		const D3D12_CLEAR_VALUE **clearValueOut,
+		const char *source,
+		DX12PreparedResourceCreation *preparedOut);
 	static bool ShouldRecordCreatedResource(const D3D12_RESOURCE_DESC *desc);
 	static void RecordCreatedDescriptorHeap(
 		HRESULT hr, ID3D12Device *device, const D3D12_DESCRIPTOR_HEAP_DESC *desc, void **heap);

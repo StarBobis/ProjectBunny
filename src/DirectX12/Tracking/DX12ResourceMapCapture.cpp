@@ -266,6 +266,13 @@ HRESULT DX12ResourceTrackerHookRuntime::WrappedResourceMap(
 {
 	if (!resource)
 		return E_POINTER;
+	if (DX12HasDenyCpuReadOverrides() &&
+		(!readRange || readRange->End > readRange->Begin) &&
+		DX12ModShouldDenyCpuRead(resource)) {
+		if (data)
+			*data = nullptr;
+		return E_ACCESSDENIED;
+	}
 
 	HRESULT hr = E_FAIL;
 	{

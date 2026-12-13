@@ -1713,18 +1713,37 @@ bool DX12CommandListExecutor::SlotHasDrawOverride(const DX12CommandExecutionRunt
 	if (snapshot.hasBufferDimensionRules && boundVa) {
 		DX12BufferResourceSummary summary{};
 		if (resolveBufferWithHeap(boundVa, boundSize, &summary) && summary.hasResourceDesc) {
-			const auto usage = summary.hasResourceHeapType ?
-				Bunny::TextureDimensionMatch::UsageForHeap(summary.resourceHeapType) :
-				std::optional<Bunny::TextureDimensionMatch::Usage>(Bunny::TextureDimensionMatch::Default);
-			if (usage) {
-				const auto &candidates = snapshot.textureOverridesByUsage[*usage];
-				for (const auto &candidate : candidates) {
-					if (!candidate.config || !candidate.config->dimensions)
-						continue;
-					if (candidate.config->dimensions->Matches(summary.resourceDesc, 0) &&
-						TextureOverrideMatchesDrawContext(*candidate.config, call.VertexCount, call.IndexCount,
-							call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance))
-						return true;
+			const UINT heapType = summary.hasResourceHeapType ?
+				summary.resourceHeapType : static_cast<UINT>(D3D12_HEAP_TYPE_DEFAULT);
+			Bunny::TextureDimensionMatch::Usage usages[2];
+			const size_t usageCount = Bunny::TextureDimensionMatch::UsagesForResource(
+				heapType, summary.resourceDesc, usages);
+			if (usageCount > 0) {
+				Bunny::TextureMatchViewContext viewCtx{};
+				if (target.kind == Bunny::CommandListTargetKind::IndexBuffer) {
+					viewCtx.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::INDEX_BUFFER);
+					const DXGI_FORMAT fmt = mCurrentIaState.hasIndexBuffer ?
+						mCurrentIaState.indexView.Format : (ia ? ia->indexBuffer.Format : DXGI_FORMAT_UNKNOWN);
+					viewCtx.structureByteStride = fmt == DXGI_FORMAT_R16_UINT ? 2u :
+						(fmt == DXGI_FORMAT_R32_UINT ? 4u : 0u);
+				} else {
+					viewCtx.extraBindFlags = static_cast<uint32_t>(CustomResourceBindFlags::VERTEX_BUFFER);
+					if (const auto *v = FindIaVertexSlot(mCurrentIaState, target.slot))
+						viewCtx.structureByteStride = v->vertexView.StrideInBytes;
+					else if (ia && target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && ia->hasVertexBuffer[target.slot])
+						viewCtx.structureByteStride = ia->vertexBuffers[target.slot].StrideInBytes;
+				}
+				const uint64_t resolution = DX12GetTextureMatchResolution();
+				for (size_t u = 0; u < usageCount; ++u) {
+					const auto &candidates = snapshot.textureOverridesByUsage[usages[u]];
+					for (const auto &candidate : candidates) {
+						if (!candidate.config || !candidate.config->dimensions)
+							continue;
+						if (candidate.config->dimensions->Matches(summary.resourceDesc, resolution, heapType, viewCtx) &&
+							TextureOverrideMatchesDrawContext(*candidate.config, call.VertexCount, call.IndexCount,
+								call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance))
+							return true;
+					}
 				}
 			}
 		}

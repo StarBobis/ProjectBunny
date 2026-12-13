@@ -2895,6 +2895,7 @@ struct IniNumericParseContext
 	std::optional<unsigned> huntingMode;
 	MigotoCommandVmUtils::GlobalVariables *declarations = nullptr;
 	std::vector<std::wstring> *warnings = nullptr;
+	bool allowBufferResize = true;
 };
 
 inline float ReadShaderFilterIndex(const IniEntry &entry, std::vector<std::wstring> *warnings,
@@ -3115,10 +3116,19 @@ public:
 	bool enabled = false;
 };
 
+struct TextureMatchViewContext
+{
+	uint32_t extraBindFlags = 0;
+	uint32_t extraMiscFlags = 0;
+	uint32_t structureByteStride = 0;
+	uint64_t uavByteWidth = 0;
+	bool hasUavByteWidth = false;
+};
+
 class TextureDimensionMatch
 {
 public:
-	enum Usage : unsigned { Default, Dynamic, UsageCount };
+	enum Usage : unsigned { Default, Immutable, Dynamic, Staging, UsageCount };
 	Usage usage = Default;
 	static std::optional<Usage> UsageForHeap(UINT heapType)
 	{
@@ -3126,16 +3136,74 @@ public:
 		case D3D12_HEAP_TYPE_DEFAULT: return Default;
 		case D3D12_HEAP_TYPE_UPLOAD:
 		case D3D12_HEAP_TYPE_GPU_UPLOAD: return Dynamic;
+		case D3D12_HEAP_TYPE_READBACK: return Staging;
 		default: return std::nullopt;
 		}
 	}
 
-	migoto::FuzzyNumericMatch width, height, depth, array, mips, samples, sampleQuality, byteWidth;
+	static size_t UsagesForResource(UINT heapType, const D3D12_RESOURCE_DESC &desc, Usage (&out)[2])
+	{
+		switch (heapType) {
+		case D3D12_HEAP_TYPE_DEFAULT: {
+			size_t count = 0;
+			out[count++] = Default;
+			constexpr D3D12_RESOURCE_FLAGS kWritableFlags =
+				D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+				D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+				D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+			if ((desc.Flags & kWritableFlags) == 0)
+				out[count++] = Immutable;
+			return count;
+		}
+		case D3D12_HEAP_TYPE_UPLOAD:
+		case D3D12_HEAP_TYPE_GPU_UPLOAD:
+			out[0] = Dynamic;
+			return 1;
+		case D3D12_HEAP_TYPE_READBACK:
+			out[0] = Staging;
+			return 1;
+		default:
+			return 0;
+		}
+	}
+
+	static uint32_t InferBindFlags(const D3D12_RESOURCE_DESC &desc, UINT heapType, uint32_t extraBindFlags)
+	{
+		using Bind = CustomResourceBindFlags;
+		uint32_t flags = extraBindFlags;
+		if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+			flags |= static_cast<uint32_t>(Bind::RENDER_TARGET);
+		if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+			flags |= static_cast<uint32_t>(Bind::DEPTH_STENCIL);
+		if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+			flags |= static_cast<uint32_t>(Bind::UNORDERED_ACCESS);
+		if (heapType != D3D12_HEAP_TYPE_READBACK &&
+			!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+			if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || extraBindFlags == 0)
+				flags |= static_cast<uint32_t>(Bind::SHADER_RESOURCE);
+		}
+		return flags;
+	}
+
+	static uint32_t InferMiscFlags(const D3D12_RESOURCE_DESC &desc, const TextureMatchViewContext &viewCtx)
+	{
+		uint32_t flags = viewCtx.extraMiscFlags;
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && viewCtx.structureByteStride != 0)
+			flags |= static_cast<uint32_t>(ResourceMiscFlags::BufferStructured);
+		if (desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)
+			flags |= static_cast<uint32_t>(ResourceMiscFlags::Tiled);
+		return flags;
+	}
+
+	migoto::FuzzyNumericMatch width, height, depth, array, mips, samples, sampleQuality, byteWidth, stride, uavBytes;
+	bool hasUavBytes = false;
 	std::optional<DXGI_FORMAT> format;
 	D3D12_RESOURCE_DIMENSION type = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 
-	D3D12_RESOURCE_FLAGS bindMask = D3D12_RESOURCE_FLAG_NONE;
-	D3D12_RESOURCE_FLAGS bindValue = D3D12_RESOURCE_FLAG_NONE;
+	uint32_t bindMask = 0;
+	uint32_t bindValue = 0;
+	uint32_t miscMask = 0;
+	uint32_t miscValue = 0;
 
 	bool SetBindFlags(const std::wstring &setting)
 	{
@@ -3144,27 +3212,27 @@ public:
 		if (migoto::ParseMaskedFlags(setting, value, mask, CustomResourceBindFlagNames, token) !=
 				migoto::MaskedFlagsResult::Parsed || (value & ~mask))
 			return false;
+		bindMask = mask;
+		bindValue = value;
+		return true;
+	}
 
-		// Only these bind capabilities have explicit resource creation bits in
-		// both APIs. Looking at the currently bound view would lose other bits.
-		using Bind = CustomResourceBindFlags;
-		static constexpr std::pair<Bind, D3D12_RESOURCE_FLAGS> flags[] = {
-			{Bind::RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET},
-			{Bind::DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL},
-			{Bind::UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS},
-		};
-		for (const auto &[bind, native] : flags) {
-			const auto bit = static_cast<unsigned>(bind);
-			if (mask & bit) bindMask |= native;
-			if (value & bit) bindValue |= native;
-			mask &= ~bit;
-		}
-		return mask == 0;
+	bool SetMiscFlags(const std::wstring &setting)
+	{
+		unsigned value, mask;
+		std::wstring token;
+		if (migoto::ParseMaskedFlags(setting, value, mask, ResourceMiscFlagNames, token) !=
+				migoto::MaskedFlagsResult::Parsed || (value & ~mask))
+			return false;
+		miscMask = mask;
+		miscValue = value;
+		return true;
 	}
 
 	migoto::FuzzyNumericMatch *FindField(std::wstring_view key)
 	{
 		if (key == L"match_byte_width") return &byteWidth;
+		if (key == L"match_stride") return &stride;
 		if (key == L"match_width") return &width;
 		if (key == L"match_height") return &height;
 		if (key == L"match_depth") return &depth;
@@ -3177,12 +3245,13 @@ public:
 
 	bool SupportsType(D3D12_RESOURCE_DIMENSION dimension) const
 	{
-		if (usage == Dynamic && dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+		if ((usage == Dynamic || usage == Staging) && dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
 			return false;
 		if (type != D3D12_RESOURCE_DIMENSION_UNKNOWN && dimension != type)
 			return false;
 		using Op = migoto::FuzzyMatchOp;
-		if (dimension != D3D12_RESOURCE_DIMENSION_BUFFER && byteWidth.op != Op::ALWAYS)
+		if (dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+				(byteWidth.op != Op::ALWAYS || stride.op != Op::ALWAYS || hasUavBytes))
 			return false;
 		if (dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
 				(samples.op != Op::ALWAYS || sampleQuality.op != Op::ALWAYS))
@@ -3198,10 +3267,15 @@ public:
 		}
 	}
 
-	bool Matches(const D3D12_RESOURCE_DESC &desc, uint64_t resolution) const
+	bool Matches(const D3D12_RESOURCE_DESC &desc, uint64_t resolution,
+		UINT heapType = D3D12_HEAP_TYPE_DEFAULT,
+		const TextureMatchViewContext &viewCtx = {}) const
 	{
-		if (!SupportsType(desc.Dimension) || (format && desc.Format != *format) ||
-				(desc.Flags & bindMask) != bindValue)
+		if (!SupportsType(desc.Dimension) || (format && desc.Format != *format))
+			return false;
+		if (bindMask && (InferBindFlags(desc, heapType, viewCtx.extraBindFlags) & bindMask) != bindValue)
+			return false;
+		if (miscMask && (InferMiscFlags(desc, viewCtx) & miscMask) != miscValue)
 			return false;
 		const auto operand = [&](migoto::FuzzyMatchOperandType field, unsigned value) {
 			using Field = migoto::FuzzyMatchOperandType;
@@ -3222,8 +3296,13 @@ public:
 				return false;
 			return expr.matches_common(value, operand(expr.rhs_type1, expr.val) * operand(expr.rhs_type2, 1));
 		};
-		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-			return matches(byteWidth, desc.Width);
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+			if (!matches(byteWidth, desc.Width) || !matches(stride, viewCtx.structureByteStride))
+				return false;
+			if (hasUavBytes)
+				return viewCtx.hasUavByteWidth && matches(uavBytes, viewCtx.uavByteWidth);
+			return true;
+		}
 		if (!matches(width, static_cast<unsigned>(desc.Width)) || !matches(height, desc.Height) ||
 				!matches(samples, desc.SampleDesc.Count) || !matches(sampleQuality, desc.SampleDesc.Quality))
 			return false;
@@ -3293,6 +3372,7 @@ public:
 	NumericMatch matchFirstVertex;
 	NumericMatch matchFirstIndex;
 	NumericMatch matchFirstInstance;
+	migoto::FuzzyNumericMatch matchUavBytes;
 	uint64_t csHash = 0;
 	bool hasMatchPriority = false;
 	int matchPriority = 0;
@@ -3302,8 +3382,38 @@ public:
 	uint64_t overrideByteWidth = 0;
 	uint32_t uavByteStride = 0;
 	uint64_t overrideNumElements = 0;
+	// Creation-time resource overrides & behavior flags (DX11 TextureOverride parity)
+	DXGI_FORMAT overrideFormat = DXGI_FORMAT_UNKNOWN;
+	bool hasOverrideFormat = false;
+	int overrideWidth = -1;
+	int overrideHeight = -1;
+	float overrideWidthMultiply = 1.0f;
+	float overrideHeightMultiply = 1.0f;
+	bool hasWidthMultiply = false;
+	bool hasHeightMultiply = false;
+	std::vector<uint32_t> iterations;
+	bool expandRegionCopy = false;
+	bool denyCpuRead = false;
 	CommandListLinks commandLists;
 	std::vector<CommandListAction> actions;
+
+	bool HasCreationDescOverride() const
+	{
+		return hasOverrideFormat || overrideWidth > 0 || overrideHeight > 0 ||
+			hasWidthMultiply || hasHeightMultiply || overrideByteWidth != 0;
+	}
+
+	bool HasCreationBehaviorOverride() const
+	{
+		return expandRegionCopy || denyCpuRead;
+	}
+
+	bool MatchesUavBytes(uint64_t bytes) const
+	{
+		if (!hasMatchUavBytes || matchUavBytes.op == migoto::FuzzyMatchOp::ALWAYS)
+			return true;
+		return matchUavBytes.matches_common(bytes, matchUavBytes.val);
+	}
 };
 
 using TextureOverrideList = std::vector<TextureOverrideConfig>;
@@ -3507,10 +3617,12 @@ inline void MigotoTextureOverrideParser::ParseSections(
 		bool hasHash = false;
 		bool hasHashKey = false;
 		bool hasDimension = false;
+		bool hasUavBytesEntry = false;
 		bool validDimensions = true;
 		TextureDimensionMatch dimensions;
 		const IniEntry *formatEntry = nullptr;
 		const IniEntry *bindFlagsEntry = nullptr;
+		const IniEntry *miscFlagsEntry = nullptr;
 		const IniEntry *cpuAccessEntry = nullptr;
 		const IniEntry *usageEntry = nullptr;
 		const auto parseDrawMatch = [&](const std::wstring &value, NumericMatch &match, bool &hasMatch) {
@@ -3619,6 +3731,12 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				hasDimension = true;
 				if (!bindFlagsEntry)
 					bindFlagsEntry = &entry;
+				continue;
+			}
+			if (key == L"match_misc_flags") {
+				hasDimension = true;
+				if (!miscFlagsEntry)
+					miscFlagsEntry = &entry;
 				continue;
 			}
 			if (key == L"match_cpu_access_flags") {
@@ -3750,10 +3868,29 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 			if (key == L"match_uav_bytes") {
-				validDimensions = false;
-				uint64_t value = 0;
-				if (MigotoTextureOverrideParserText::ParseUInt64(entry.value, &value)) {
+				hasUavBytesEntry = true;
+				const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
+				const wchar_t *error = nullptr;
+				migoto::FuzzyNumericMatch parsedExpr;
+				const auto parsed = migoto::ParseFuzzyNumericMatch(value.c_str(), &parsedExpr, error);
+				if (value.empty() || value.find_last_of(L" =!<>*/") == value.size() - 1 ||
+					parsed == migoto::FuzzyParseResult::Invalid) {
+					validDimensions = false;
+					if (warnings)
+						warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+							L" invalid match_uav_bytes=" + entry.value + L" in [" + config.originalSection + L"]");
+				} else {
+					if (parsed == migoto::FuzzyParseResult::ZeroDivisor) {
+						wchar_t *end = nullptr;
+						std::wcstoul(error, &end, 10);
+						if (*end)
+							validDimensions = false;
+						DX12_LOG("TextureOverride", "section=%ls,zero_divisor_using_one", config.section.c_str());
+					}
+					config.matchUavBytes = parsedExpr;
 					config.hasMatchUavBytes = true;
+					dimensions.uavBytes = parsedExpr;
+					dimensions.hasUavBytes = true;
 				}
 				continue;
 			}
@@ -3867,12 +4004,129 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				continue;
 			}
 
+			if (key == L"override_byte_width") {
+				uint64_t value = 0;
+				if (MigotoTextureOverrideParserText::ParseUInt64(entry.value, &value) && value > 0) {
+					config.overrideByteWidth = value;
+					config.hasVertexLimitRaise = true;
+				} else if (warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid override_byte_width=" + entry.value + L" in [" + config.originalSection + L"]");
+				}
+				continue;
+			}
+
 			if (key == L"uav_byte_stride") {
 				uint32_t value = 0;
 				if (MigotoTextureOverrideParserText::ParseUInt(entry.value, &value)) {
 					config.uavByteStride = value;
 					config.hasVertexLimitRaise = true;
 				}
+				continue;
+			}
+
+			if (key == L"format") {
+				const auto trimmed = IniDocumentText::Trim(entry.value);
+				if (!trimmed.empty() && trimmed != L"-1") {
+					const auto named = ParseFormatString(trimmed.c_str(), true);
+					if (named != static_cast<DXGI_FORMAT>(-1)) {
+						config.overrideFormat = named;
+						config.hasOverrideFormat = true;
+					} else if (const auto numeric = ReadStaticIntegerSetting(&entry, context.huntingMode, context.declarations, nullptr);
+						numeric && *numeric >= 0) {
+						config.overrideFormat = static_cast<DXGI_FORMAT>(*numeric);
+						config.hasOverrideFormat = true;
+					} else if (warnings) {
+						warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+							L" invalid Format=" + entry.value + L" in [" + config.originalSection + L"]");
+					}
+				}
+				continue;
+			}
+
+			if (key == L"width") {
+				if (const auto parsed = ReadStaticIntegerSetting(&entry, context.huntingMode, context.declarations, warnings);
+					parsed && *parsed > 0) {
+					config.overrideWidth = *parsed;
+				}
+				continue;
+			}
+
+			if (key == L"height") {
+				if (const auto parsed = ReadStaticIntegerSetting(&entry, context.huntingMode, context.declarations, warnings);
+					parsed && *parsed > 0) {
+					config.overrideHeight = *parsed;
+				}
+				continue;
+			}
+
+			if (key == L"width_multiply" || key == L"height_multiply") {
+				const auto trimmed = IniDocumentText::Trim(entry.value);
+				float parsed = 0.0f;
+				bool ok = migoto::ReadIniFloatLiteral(trimmed.c_str(), parsed);
+				if (!ok) {
+					if (const auto expr = MigotoCommandVmUtils::ReadStaticIniExpression(
+						trimmed, entry.iniNamespace, context.huntingMode, context.declarations)) {
+						parsed = *expr;
+						ok = true;
+					}
+				}
+				if (ok && std::isfinite(parsed) && parsed > 0.0f) {
+					if (key == L"width_multiply") {
+						config.overrideWidthMultiply = parsed;
+						config.hasWidthMultiply = parsed != 1.0f;
+					} else {
+						config.overrideHeightMultiply = parsed;
+						config.hasHeightMultiply = parsed != 1.0f;
+					}
+				} else if (warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid " + key + L"=" + entry.value + L" in [" + config.originalSection + L"]");
+				}
+				continue;
+			}
+
+			if (key == L"iteration") {
+				config.iterations.clear();
+				bool hadError = false;
+				for (size_t start = 0; ; ) {
+					const size_t sep = entry.value.find(L',', start);
+					const auto token = IniDocumentText::Trim(entry.value.substr(start,
+						sep == std::wstring::npos ? sep : sep - start));
+					if (!token.empty()) {
+						uint32_t iter = 0;
+						if (MigotoTextureOverrideParserText::ParseUInt(token, &iter) && iter > 0) {
+							config.iterations.push_back(iter);
+						} else {
+							hadError = true;
+						}
+					}
+					if (sep == std::wstring::npos)
+						break;
+					start = sep + 1;
+				}
+				if (hadError && warnings) {
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid Iteration=" + entry.value + L" in [" + config.originalSection + L"]");
+				}
+				continue;
+			}
+
+			if (key == L"expand_region_copy") {
+				if (const auto parsed = MigotoCommandVmUtils::ReadEarlyIniBoolean(entry.value))
+					config.expandRegionCopy = *parsed;
+				else if (warnings)
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid expand_region_copy=" + entry.value + L" in [" + config.originalSection + L"]");
+				continue;
+			}
+
+			if (key == L"deny_cpu_read") {
+				if (const auto parsed = MigotoCommandVmUtils::ReadEarlyIniBoolean(entry.value))
+					config.denyCpuRead = *parsed;
+				else if (warnings)
+					warnings->push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+						L" invalid deny_cpu_read=" + entry.value + L" in [" + config.originalSection + L"]");
 				continue;
 			}
 
@@ -3890,10 +4144,16 @@ inline void MigotoTextureOverrideParser::ParseSections(
 			MigotoCommandListParser::ParseLinksFromEntry(key, entry.value, &config.commandLists);
 		}
 
+		if (hasUavBytesEntry && !hasHash && !config.hasCsHash && config.preSkinMatchCsSrvHashes.empty())
+			hasDimension = true;
 		if (usageEntry && !hasHash) {
 			const auto value = IniDocumentText::ToLower(IniDocumentText::Trim(usageEntry->value));
-			if (value == L"dynamic" || value == L"d3d11_usage_dynamic" || value == L"2")
+			if (value == L"immutable" || value == L"d3d11_usage_immutable" || value == L"1")
+				dimensions.usage = TextureDimensionMatch::Immutable;
+			else if (value == L"dynamic" || value == L"d3d11_usage_dynamic" || value == L"2")
 				dimensions.usage = TextureDimensionMatch::Dynamic;
+			else if (value == L"staging" || value == L"d3d11_usage_staging" || value == L"3")
+				dimensions.usage = TextureDimensionMatch::Staging;
 			else if (value != L"default" && value != L"d3d11_usage_default" && value != L"0")
 				validDimensions = false;
 		}
@@ -3908,10 +4168,11 @@ inline void MigotoTextureOverrideParser::ParseSections(
 					warnings->push_back(cpuAccessEntry->sourcePath + L":" + std::to_wstring(cpuAccessEntry->lineNumber) +
 						L" invalid match_cpu_access_flags=" + cpuAccessEntry->value + L" in [" + config.originalSection + L"]");
 			} else {
-				// The supported heap usages have fixed CPU access. Eliminate an
+				// Each heap usage has fixed CPU access semantics. Eliminate an
 				// impossible mask before building the draw-time candidate lists.
-				const unsigned access = dimensions.usage == TextureDimensionMatch::Dynamic ?
-					static_cast<unsigned>(ResourceCPUAccessFlags::WRITE) : 0;
+				const unsigned access =
+					dimensions.usage == TextureDimensionMatch::Dynamic ? static_cast<unsigned>(ResourceCPUAccessFlags::WRITE) :
+					dimensions.usage == TextureDimensionMatch::Staging ? static_cast<unsigned>(ResourceCPUAccessFlags::READ) : 0u;
 				if ((access & mask) != value)
 					validDimensions = false;
 			}
@@ -3923,11 +4184,20 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				validDimensions = false;
 				if (warnings)
 					warnings->push_back(bindFlagsEntry->sourcePath + L":" + std::to_wstring(bindFlagsEntry->lineNumber) +
-						L" invalid or unsupported match_bind_flags=" + bindFlagsEntry->value + L" in [" + config.originalSection +
-						L"]; use a mask of render_target, depth_stencil or unordered_access");
+						L" invalid match_bind_flags=" + bindFlagsEntry->value + L" in [" + config.originalSection + L"]");
 			}
 		} else if (bindFlagsEntry && warnings) {
 			warnings->push_back(L"Both hash and match_bind_flags in [" + config.originalSection + L"]; using hash");
+		}
+		if (miscFlagsEntry && !hasHash) {
+			if (!dimensions.SetMiscFlags(IniDocumentText::ToLower(IniDocumentText::Trim(miscFlagsEntry->value)))) {
+				validDimensions = false;
+				if (warnings)
+					warnings->push_back(miscFlagsEntry->sourcePath + L":" + std::to_wstring(miscFlagsEntry->lineNumber) +
+						L" invalid match_misc_flags=" + miscFlagsEntry->value + L" in [" + config.originalSection + L"]");
+			}
+		} else if (miscFlagsEntry && warnings) {
+			warnings->push_back(L"Both hash and match_misc_flags in [" + config.originalSection + L"]; using hash");
 		}
 		if (formatEntry && !hasHash) {
 			const auto &value = formatEntry->value;
@@ -3945,18 +4215,36 @@ inline void MigotoTextureOverrideParser::ParseSections(
 				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE1D) ||
 				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
 				dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_TEXTURE3D);
-			if (!hasMatchingType || !validDimensions || hasHashKey || config.hasVertexLimitRaise || !config.preSkinCsSrvResources.empty()) {
+			const bool invalidVlrOnNonBuffer = config.hasVertexLimitRaise &&
+				!dimensions.SupportsType(D3D12_RESOURCE_DIMENSION_BUFFER);
+			if (!hasMatchingType || !validDimensions || hasHashKey || invalidVlrOnNonBuffer || !config.preSkinCsSrvResources.empty()) {
 				DX12_LOG("TextureOverride", "section=%ls,invalid_dimension_rule", config.section.c_str());
 				continue;
 			}
 			config.dimensions = std::make_shared<const TextureDimensionMatch>(dimensions);
 		}
 		MigotoCommandListParser::ResolveLinks(&config.commandLists, section.iniNamespace);
-		if (config.overrideByteStride && config.overrideVertexCount)
-			config.overrideByteWidth =
-				static_cast<uint64_t>(config.overrideByteStride) * config.overrideVertexCount;
-		if (config.uavByteStride && config.overrideByteWidth)
-			config.overrideNumElements = config.overrideByteWidth / config.uavByteStride;
+		if (!context.allowBufferResize) {
+			config.hasVertexLimitRaise = false;
+			config.overrideByteStride = 0;
+			config.overrideVertexCount = 0;
+			config.overrideByteWidth = 0;
+			config.uavByteStride = 0;
+			config.overrideNumElements = 0;
+		} else {
+			if (!config.overrideByteWidth && config.overrideByteStride && config.overrideVertexCount) {
+				config.overrideByteWidth =
+					static_cast<uint64_t>(config.overrideByteStride) * config.overrideVertexCount;
+			} else if (!config.overrideByteWidth && !config.overrideVertexCount && hasHash &&
+				wcsstr(config.originalSection.c_str(), L"VertexLimitRaise") != nullptr) {
+				config.overrideByteWidth = 8800000;
+				config.hasVertexLimitRaise = true;
+			}
+			if (config.uavByteStride && config.overrideByteWidth)
+				config.overrideNumElements = config.overrideByteWidth / config.uavByteStride;
+			else if (config.overrideVertexCount && config.overrideByteWidth)
+				config.overrideNumElements = config.overrideVertexCount;
+		}
 		const bool hasDrawContextMatch =
 			config.hasMatchVertexCount || config.hasMatchIndexCount ||
 			config.hasMatchInstanceCount || config.hasMatchFirstVertex ||

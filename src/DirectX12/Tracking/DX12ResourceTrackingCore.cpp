@@ -757,6 +757,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	ReleaseSRWLockExclusive(&gCanonicalCacheLock);
 	DX12InvalidateTextureHash(record.resource);
 	DX12DHashForgetResource(record.resource);
+	DX12ModForgetCreatedResourceBehavior(record.resource);
 	// The resource is mid-destruction: drop its wanted-texture pin without a
 	// Release (resourceDying=true; releasing would re-enter the destructor).
 	DX12ReadbackForgetWantedTexture(record.resource, true);
@@ -764,6 +765,7 @@ void InvalidateResourceLocked(ID3D12Resource *resource)
 	if (canonical != record.resource) {
 		DX12InvalidateTextureHash(canonical);
 		DX12DHashForgetResource(canonical);
+		DX12ModForgetCreatedResourceBehavior(canonical);
 	}
 	if (canonical != record.resource)
 		DX12ReadbackForgetWantedTexture(canonical, true);

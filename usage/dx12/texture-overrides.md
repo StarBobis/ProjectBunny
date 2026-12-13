@@ -25,10 +25,13 @@ drawindexed = 300, 0, 0
 | `match_array` | 一维或二维纹理的数组层数，普通非数组纹理取 1，立方体的每个面计为一层 |
 | `match_mips` | 一维、二维或三维纹理的完整 mip 级数，单级纹理取 1 |
 | `match_type` | 只按资源类型筛选，可写 `Buffer`、`Texture1D`、`Texture2D` 或 `Texture3D` |
-| `match_usage` | `default` 匹配 DEFAULT 堆中的纹理或缓冲。显式指定 `dynamic` 可匹配目标槽绑定的 UPLOAD 或 GPU_UPLOAD 堆缓冲 |
-| `match_cpu_access_flags` | 匹配指定用法下的 CPU 访问位。默认用法为 `0`，动态上传缓冲为 `write` |
-| `match_bind_flags` | 按资源创建时声明的渲染目标、深度模板或无序访问能力筛选 |
-| `match_byte_width` | 缓冲区的完整分配字节数，可用数值比较或 `res_width * res_height` 等表达式。支持描述符表、命名缓冲绑定以及 GPU 地址可解析的根描述符 |
+| `match_usage` | `default` 匹配 DEFAULT 堆中的纹理或缓冲；`immutable` 匹配 DEFAULT 堆只读资源（无 RT/DS/UAV 标志）；`dynamic` 匹配 UPLOAD / GPU_UPLOAD 堆缓冲；`staging` 匹配 READBACK 堆缓冲 |
+| `match_cpu_access_flags` | 匹配指定用法下的 CPU 访问位：`default`/`immutable` 为 `0`，`dynamic` 为 `write`，`staging` 为 `read` |
+| `match_bind_flags` | 支持全套 DX11 绑定标志掩码（`vertex_buffer`、`index_buffer`、`constant_buffer`、`shader_resource`、`stream_output`、`render_target`、`depth_stencil`、`unordered_access` 等），结合资源创建位（含 `DENY_SHADER_RESOURCE`）与当前绑定槽位推断 |
+| `match_misc_flags` | 支持 DX11 杂项标志掩码（`texturecube`、`buffer_allow_raw_views`、`buffer_structured`、`shared`、`tiled` 等），结合当前视图与资源属性推断 |
+| `match_byte_width` | 缓冲区的完整分配字节数，可用数值比较或 `res_width * res_height` 等表达式。支持描述符表、命名缓冲绑定、IA 顶点/索引缓冲以及 GPU 地址可解析的根描述符 |
+| `match_stride` | 缓冲区元素步长（结构化 SRV/UAV 的 `StructureByteStride`、顶点缓冲的 `StrideInBytes` 或索引缓冲的 `2`/`4` 字节步长），支持数值比较表达式 |
+| `match_uav_bytes` | UAV 缓冲区视图字节数，支持 `=`/`!`/`<`/`<=`/`>`/`>=` 数值比较表达式，可用于独立模糊 UAV 匹配或 PreSkin 计算输出匹配 |
 | `match_msaa` | 二维纹理的每像素采样数，单采样为 1 |
 | `match_msaa_quality` | 二维纹理创建时指定的多重采样质量索引，普通单采样为 0 |
 | `match_format` | 原始纹理资源的 DXGI 格式，按相等匹配 |
@@ -83,11 +86,9 @@ this = ResourceWideImage
 
 尺寸表达式的除数写成 `0` 时按 DX11 的约定用 `1` 计算。空表达式、残缺表达式、无效绘制条件、额外的未支持 `match_*` 资源条件会使整个无哈希尺寸段失效。
 
-省略 `match_usage` 等同于 `default`（`D3D11_USAGE_DEFAULT` 或 `0`）。要筛选着色器读取的上传缓冲，写 `match_usage = dynamic`（`D3D11_USAGE_DYNAMIC` 或 `2`）。同段再写 `match_cpu_access_flags = +write -read` 和 `match_byte_width = 256`，可以选出 256 字节的动态上传缓冲。`write` 的位值为 `0x10000`，`read` 为 `0x20000`，该访问条件也可写为 `0x10000 / 0x30000`。只写 `match_cpu_access_flags = write` 时仍使用默认用法，两项条件不能同时成立。READBACK 堆、自定义堆和无法确定所属堆的资源会跳过。
+省略 `match_usage` 等同于 `default`（`D3D11_USAGE_DEFAULT` 或 `0`）。四种用法均已支持：`immutable`（`1`）匹配 DEFAULT 堆中无 RT/DS/UAV 写入标志的只读纹理和缓冲；`dynamic`（`2`）匹配 UPLOAD / GPU_UPLOAD 堆缓冲（CPU 访问位 `write` = `0x10000`）；`staging`（`3`）匹配 READBACK 堆缓冲（CPU 访问位 `read` = `0x20000`）。自定义堆和无法确定所属堆的资源会跳过。
 
-例如，`match_bind_flags = +render_target -unordered_access` 匹配可用作渲染目标、且没有无序访问能力的资源，即使当前通过 SRV 读取也能命中。用 `+` 要求该位为 1，用 `-` 要求为 0。可用的名称是 `render_target`（`0x20`）、`depth_stencil`（`0x40`）和 `unordered_access`（`0x80`）。十六进制按 DX11 的“值 / 掩码”书写，上例也可写成 `0x20 / 0xa0`。
-
-仅写裸名称或不带掩码的十六进制数，会要求比较全部 DX11 绑定位。DX12 无法还原完整的 DX11 绑定位，因此这种写法、包含其他位的掩码或拼写有误的标志会使整个无哈希段失效，并给出配置警告。
+`match_bind_flags` 支持全套 DX11 绑定标志与 `+`/`-` 掩码及 `0x值 / 0x掩码` 语法：创建期和无 `DENY_SHADER_RESOURCE` 的非 READBACK 纹理默认包含 `shader_resource` 位，绑定在 `vbN`/`ib`/`*-cbN`/`*-tN`/`*-uN`/`o0..7`/`oD` 时会自动附加对应绑定标志。例如 `match_bind_flags = +depth_stencil -shader_resource` 仅命中带 `DENY_SHADER_RESOURCE` 的深度纹理，`match_bind_flags = +vertex_buffer` + `match_stride = 24` 可在 `checktextureoverride = vb0` 时按顶点步长精准匹配。`match_misc_flags` 同样支持 `+`/`-` 掩码与十六进制掩码（如 `+texturecube`、`+buffer_allow_raw_views`、`+buffer_structured`、`+shared`、`+tiled`）。重复标志、不可能的位组合或语法错误仍会使该无哈希段失效并给出配置警告。
 
 同一段同时写 `hash` 与尺寸、格式、用法或访问标志时，按 `hash` 匹配。要让两类规则各自生效，请写成两个段。执行 `checktextureoverride` 时先处理精确哈希段，再按 `match_priority` 从低到高处理命中的资源描述段。精确哈希段的无条件 `this` 替换可以在创建 SRV 时生效。尺寸和格式段在检查绑定槽时执行，允许同一纹理按绘制条件选择不同操作。
 
@@ -101,9 +102,16 @@ this = ResourceWideImage
 | `this` | 替换命中的贴图资源 |
 | `override_byte_stride` | 扩容相关顶点字节步长 |
 | `override_vertex_count` | 扩容相关顶点数 |
+| `override_byte_width` | 创建期缓冲区目标字节数（覆盖或替代 `override_byte_stride * override_vertex_count`，受 `[Rendering] allow_buffer_resize` 门控） |
 | `uav_byte_stride` | 输出缓冲步长 |
+| `Format` | 创建期覆写纹理格式（支持 DXGI 格式名或枚举值，并自动同步匹配的 `pOptimizedClearValue->Format`） |
+| `Width`、`Height` | 创建期覆写纹理宽、高（像素） |
+| `width_multiply`、`height_multiply` | 创建期按比例缩放纹理宽、高（按 `match_priority` 由低到高叠加；溢出时回退原描述） |
+| `Iteration` | 1-based 逗号分隔创建序号（如 `Iteration = 2, 4`），仅对命中的第 N 次资源创建生效；`GetResourceAllocationInfo*` 预览时不消耗计数 |
+| `deny_cpu_read = 1` | 拒绝匹配资源的 CPU 读 `Map`（`pReadRange == nullptr` 或 `End > Begin`）与 `ReadFromSubresource`（返回 `E_ACCESSDENIED`），保留只写 `Map({0,0})` |
+| `expand_region_copy = 1` | 对匹配目标的二维 `CopyTextureRegion` 将水平复制范围扩展为整行宽度（`DstX = 0`、`left = 0`、`right = min(dstMipWidth, srcMipWidth)`） |
 
-`this` 与阶段槽赋值可放在分支中，由变量决定当前资源。资源路径必须存在；扩容参数不能替代真实数据和骨骼计算。
+`this` 与阶段槽赋值可放在分支中，由变量决定当前资源。资源路径必须存在；扩容参数不能替代真实数据和骨骼计算。创建期覆写同样作用于 `CreateCommittedResource*`、`CreatePlacedResource*`（与 `GetResourceAllocationInfo*` 成对生效）及 `CreateReservedResource*`。
 
 ## 计算输出替换
 
@@ -126,7 +134,7 @@ GPU 蒙皮相关路径还接受：
 
 这里的 `handling = skip` 只影响直接派发。游戏通过 [`ExecuteIndirect`](./runtime-values#executeindirect) 发起间接派发时，即使命中蒙皮覆盖，原始调用仍会执行。`dispatch` 也不会改写游戏参数缓冲区中的线程组数。
 
-`match_uav_bytes` 在当前解析器中只记录存在标记，不能把它当作已经验证的精确字节筛选。先用帧分析确认实际匹配与输出路径。
+`match_uav_bytes` 已支持真实数值比较（如 `match_uav_bytes = 512`、`match_uav_bytes >= 4096`），既可在带 `cs_hash` 的 PreSkin 覆盖中筛选输出 UAV，也可在无哈希模糊 `[TextureOverride*]` 中直接筛选 `ps-uN`/`cs-uN` UAV 缓冲区视图。
 
 `original_vertex_count_offset` 使用 4 字节对齐的偏移，例如 `0, 16`。指定的偏移必须都在 CBV 范围内，且原值都等于原顶点数。省略此项时，自动改写仅用于原顶点数恰好出现一次的 CBV。
 

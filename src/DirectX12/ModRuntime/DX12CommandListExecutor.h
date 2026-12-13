@@ -1465,24 +1465,72 @@ public:
 				}
 			}
 		}
-		if (hasDesc) {
-			const auto usage = (summary && summary->hasResourceHeapType) ?
-				Bunny::TextureDimensionMatch::UsageForHeap(summary->resourceHeapType) :
-				std::optional<Bunny::TextureDimensionMatch::Usage>(Bunny::TextureDimensionMatch::Default);
-			if (usage) {
-				const UINT viewFormat = summary ? summary->viewFormat : 0u;
-				const auto &candidates = snapshot->textureOverridesByUsage[*usage];
-				for (const auto &triggered : candidates) {
-					if (!triggered.config || !triggered.config->dimensions)
-						continue;
-					if (!triggered.config->dimensions->Matches(desc, viewFormat))
-						continue;
-					if (!drawMatches(*triggered.config))
-						continue;
-					if (!matches)
-						return true;
-					if (seenSections.insert(triggered.config->section).second)
-						foundConfigs.push_back(triggered.config);
+		if (hasDesc && snapshot->hasAnyDimensionRules) {
+			UINT heapType = D3D12_HEAP_TYPE_DEFAULT;
+			if (summary && summary->hasResourceHeapType) {
+				heapType = summary->resourceHeapType;
+			} else if (resource) {
+				D3D12_HEAP_PROPERTIES props{};
+				if (SUCCEEDED(resource->GetHeapProperties(&props, nullptr)))
+					heapType = static_cast<UINT>(props.Type);
+			}
+			Bunny::TextureDimensionMatch::Usage usages[2];
+			const size_t usageCount = Bunny::TextureDimensionMatch::UsagesForResource(heapType, desc, usages);
+			if (usageCount > 0) {
+				Bunny::TextureMatchViewContext viewCtx{};
+				if (summary) {
+					if (summary->kind == DescriptorKind::SRV) {
+						viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
+						if (summary->viewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE ||
+							summary->viewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY)
+							viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::TextureCube);
+						if (summary->viewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+							if (summary->bufferViewRaw)
+								viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
+							if (summary->structureByteStride) {
+								viewCtx.structureByteStride = summary->structureByteStride;
+								viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured);
+							}
+						}
+					} else if (summary->kind == DescriptorKind::UAV) {
+						viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+						if (summary->viewDimension == D3D12_UAV_DIMENSION_BUFFER ||
+							desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+							if (summary->bufferViewRaw)
+								viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews);
+							if (summary->structureByteStride) {
+								viewCtx.structureByteStride = summary->structureByteStride;
+								viewCtx.extraMiscFlags |= static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferStructured);
+							}
+							const UINT64 bytes = summary->bufferViewBytes ? summary->bufferViewBytes : summary->viewSize;
+							if (bytes > 0) {
+								viewCtx.hasUavByteWidth = true;
+								viewCtx.uavByteWidth = bytes;
+							}
+						}
+					} else if (summary->kind == DescriptorKind::RTV) {
+						viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+					} else if (summary->kind == DescriptorKind::DSV) {
+						viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
+					} else if (summary->kind == DescriptorKind::CBV) {
+						viewCtx.extraBindFlags |= static_cast<uint32_t>(CustomResourceBindFlags::CONSTANT_BUFFER);
+					}
+				}
+				const uint64_t resolution = DX12GetTextureMatchResolution();
+				for (size_t u = 0; u < usageCount; ++u) {
+					const auto &candidates = snapshot->textureOverridesByUsage[usages[u]];
+					for (const auto &triggered : candidates) {
+						if (!triggered.config || !triggered.config->dimensions)
+							continue;
+						if (!triggered.config->dimensions->Matches(desc, resolution, heapType, viewCtx))
+							continue;
+						if (!drawMatches(*triggered.config))
+							continue;
+						if (!matches)
+							return true;
+						if (seenSections.insert(triggered.config->section).second)
+							foundConfigs.push_back(triggered.config);
+					}
 				}
 			}
 		}

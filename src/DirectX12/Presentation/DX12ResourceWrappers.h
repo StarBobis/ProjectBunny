@@ -237,6 +237,8 @@ namespace DX12WrapperDetail
 			const D3D12_BOX *pSrcBox) override
 		{
 			DX12_PROF_CREATE_SCOPE(ResourceReadWriteWrapper, Original);
+			if (DX12HasDenyCpuReadOverrides() && DX12ModShouldDenyCpuRead(mResource))
+				return E_ACCESSDENIED;
 			return mResource->ReadFromSubresource(
 				pDstData, DstRowPitch, DstDepthPitch, SrcSubresource, pSrcBox);
 		}
