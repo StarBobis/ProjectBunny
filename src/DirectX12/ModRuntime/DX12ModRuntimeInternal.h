@@ -93,10 +93,13 @@ inline volatile LONG gDeferredInitialModLoadState = 0;
 
 inline DWORD gDeferredInitialModLoadStartTick = 0;
 
-// Fixed startup delay before the first mod config load: gives the game a few
+// Default startup delay before the first mod config load: gives the game a few
 // presented frames and two quiet seconds to finish its own sensitive startup
-// before the reload parses every ini and touches GPU objects.
+// before the reload parses every ini and touches GPU objects. Configurable via
+// [System] config_initialization_delay (seconds).
 inline constexpr DWORD kDeferredInitialModLoadDelayMs = 2000;
+inline DWORD gDeferredInitialModLoadDelayMs = kDeferredInitialModLoadDelayMs;
+inline LONG gDeferredInitialModLoadMinPresent = 2;
 
 inline Bunny::ShaderOverrideMap gShaderOverrides;
 
@@ -1631,7 +1634,8 @@ bool ProducerMatchesReplacementTarget(
 void SetBasePaths(const wchar_t *configPath);
 
 
-void DX12ModScheduleInitialLoad(const wchar_t *configPath);
+void DX12ModScheduleInitialLoad(const wchar_t *configPath,
+	std::optional<int> configInitDelaySeconds, bool skipEarlyIncludes);
 
 
 void DX12ModMaybeRunDeferredInitialLoad();

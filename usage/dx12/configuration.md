@@ -109,6 +109,11 @@ additional_foreground_window = My Controller
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `clear_unknown_settings` | `1`（模板显式设为 `0`） | `0` 保留未加载 Mod 的已保存变量；`1` 在连续两次显式重载观察到相同未知项后清理 |
+| `settings_auto_save_interval` | `60` | 持久设置自动保存间隔（秒）；负值禁用周期自动保存 |
+| `screen_width` / `screen_height` | 自动探测（无效范围回退 `1920`/`1080`） | 窗口/后备缓冲尺寸无效时的 `window_width`/`window_height` 回退值（有效范围 `640..15360` / `480..8640`） |
+| `dll_initialization_delay` | `0`（需重启） | 启动初始化延迟毫秒数 |
+| `skip_early_includes_load` | `1`（需重启） | 启动阶段是否跳过早期延迟加载等待 |
+| `config_initialization_delay` | 省略时 `2` 秒（需重启） | 首次延迟加载等待秒数（`0` 表示首帧立即加载，负值不等待） |
 | `force_detect_color_space` | `0` | 设为 `1` 时对未声明 `color_space` 的 PNG/JPG/WIC 纹理自动检测 sRGB（见[资源与引用](./resources)） |
 | `mcp_enabled` | `0` | 设为 `1` 开启本机 DX12 MCP 命名管道，支持 F10 重载开关 |
 | `mcp_trace_startup_frames` | `0`（需重启） | 范围 `1`–`300`；在首个 Present 前即自动开启资源上传追踪窗口 |
@@ -146,9 +151,9 @@ expression_short_circuit = 1
 
 例如在 `if $enabled && vertex_count > 0` 中，若 `$enabled` 为 0，就会跳过右侧比较。整个逻辑子表达式都满足 DX11 的可跳过条件时才会短路。`0 && random(1)` 仍会取一次随机数，含有时间读取或普通加减法的逻辑子表达式也会对两侧求值。
 
-任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。在 DX12 中，`[Logging]` 仅区分是否处于 `debug` 级别（控制 TIMING 调试日志与表达式短路），不会像 DX11 那样生成常规 `d3d11_log.txt`。
+任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。`[Logging]` 还支持 `show_warnings`（默认 `1`，控制警告叠加层提示）、`unbuffered`（TIMING 构建实时刷新日志）、`force_cpu_affinity`、`waitfordebugger` 与 `crash_dump`/`crash`（TIMING 构建崩溃转储控制）。
 
-`[Hunting]` 支持 `hunting`（`0`/`1`/`2`，省略时重载保留当前状态；`0` 禁用 Hunting 热键且运行时值 `hunting` 保持为 `2`）、`repeat_rate`（默认 `6` 次/秒，`0` 关闭长按连发）、`overlay_buffer_hash_lifetime`（默认 `-1` 不自动过期，非负整数按未出现帧数淘汰 IB/VB 候选）、`dump_mips`（默认 `1`）、`analyse_options` 及各内置热键（详见[定位与导出](./hunting)与[帧分析](./frame-analysis)）。
+`[Hunting]` 支持 `hunting`（`0`/`1`/`2`，省略时重载保留当前状态；`0` 禁用 Hunting 热键且运行时值 `hunting` 保持为 `2`）、`repeat_rate`（默认 `6` 次/秒，`0` 关闭长按连发）、`overlay_buffer_hash_lifetime`（默认 `-1` 不自动过期，非负整数按未出现帧数淘汰 IB/VB 候选）、`dump_mips`（默认 `1`）、`analyse_options`、`verbose_overlay`、`monitor_performance_interval`（性能 HUD 刷新间隔秒数）、`tune_enable`/`tune_step`/`tune1_up`–`tune4_down` 及各内置热键（详见[定位与导出](./hunting)与[帧分析](./frame-analysis)）。`[Include] exclude_recursive` 支持与 DX11 一致的 PCRE2 通配符（`*`、`?`、中间与后缀通配）。
 
 `[DX12Gates]` 提供 46 个按阶段开关，可隔离 Mod 管线、描述符逻辑记录、物理镜像、`texture_hash_eager` 和 `descriptor_native_palette_views`（需启动时启用）；完整列表见[MCP 逐阶段性能测试](./mcp#逐阶段性能测试)。
 

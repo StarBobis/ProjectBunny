@@ -203,11 +203,8 @@ GBK / ANSI 编码的 ini 可以读，但其中的非 ASCII 路径与变量名依
 ### 3.3 排除规则
 
 - 名称以 `disabled` 开头（忽略大小写）的**文件或目录**会被自动排除，无需 `exclude_recursive`。
-- `exclude_recursive` 规则整体忽略大小写，支持两种形态：
-  - **精确同名**：如 `exclude_recursive = desktop.ini`；
-  - **以 `*` 结尾的前缀匹配**：如 `exclude_recursive = DISABLED*`。
-- **只有以 `*` 结尾才是通配前缀**。出现在中间的 `*`（如 `a*b`）不是通配：它既不进入通配分支也不进入前缀分支，只能匹配名字**恰好为 `a*b`** 的条目，不会排除 `abc` 或 `aFoo`。
-- 规则恰好是 `*` 时，剥掉 `*` 后前缀为空，会匹配所有名称——等于排除该目录下的全部条目。
+- `exclude_recursive` 规则整体忽略大小写，与 DX11 一致使用 **PCRE2 glob** 匹配（支持前缀、中间、后缀 `*` 及单字符 `?`，例如 `DISABLED*`、`*.disabled.ini`、`a*b.ini`、`mod?.ini`）。
+- 无法转换或编译的通配符会产生配置警告并跳过该规则。
 
 ### 3.4 失败路径
 
@@ -329,12 +326,12 @@ CommandList\Mods\Sub\foo.ini\Bar
 | `[TextureOverride*]` | `MigotoTextureOverrideParser::ParseSections` | 资源 / 绘制 / 蒙皮匹配与替换 |
 | `[ShaderOverride*]` | `MigotoShaderOverrideParser::ParseSections` | 着色器 Hash 匹配 |
 | `[ShaderRegex*]` | `MigotoShaderRegexParser::ParseSections` | DXBC 与 SM6 DXIL 着色器模式匹配与改写 |
-| `[System]` | `DX12RuntimeControl.h`、`DX12HuntingHotkeys.h`、`DX12ConstantsVmUtils.h`、`DX12Config.h` | 11 个运行期/启动控制键（`native_passthrough`、`hunting_hud_only`、`reserve_direct_draw_slots`、`recording_variants`、`mcp_enabled`、`timing_background`、`mcp_trace_startup_frames`、`check_foreground_window`、`additional_foreground_window`、`clear_unknown_settings`、`force_detect_color_space`） |
+| `[System]` | `DX12RuntimeControl.h`、`DX12HuntingHotkeys.h`、`DX12ConstantsVmUtils.h`、`DX12Config.h`、`DX12ModRuntimeLoad.cpp` | 运行期/启动控制键（`native_passthrough`、`hunting_hud_only`、`reserve_direct_draw_slots`、`recording_variants`、`mcp_enabled`、`timing_background`、`mcp_trace_startup_frames`、`check_foreground_window`、`additional_foreground_window`、`clear_unknown_settings`、`force_detect_color_space`、`settings_auto_save_interval`、`screen_width`/`screen_height`、`dll_initialization_delay`、`skip_early_includes_load`、`config_initialization_delay`） |
 | `[DX12Gates]` | `DX12StageGates::Configure`（`src/DirectX12/Core/DX12StageGates.h`） | 46 个逐阶段门控开关（Mod 管线、描述符逻辑记录、物理镜像、`texture_hash_eager`、`descriptor_native_palette_views`），支持 F10 刷新与 MCP `dx12_stage_gates` 查询 |
 | `[Rendering]` | `DX12ModRuntimeLoad.cpp`、`DX12ShaderRegexCache.cpp` | 13 个配置键：`override_directory`、`cache_directory`、`cache_shaders`、`ini_params`、`export_fixed`、`assemble_signature_comments`、`disassemble_undecipherable_custom_data`、`patch_assembly_cb_offsets`、`recursive_include`、`draw_has_override_slots`、`track_region_hashes`、`mod_runtime_optimizations`、`expression_short_circuit` |
-| `[Logging]` | `migoto::ReadIniLogVerbosity`（`src/common/IniLogSettings.h`） | 读取 `log_level`（或旧式 `calls`+`debug`）；DX12 仅在级别为 `DEBUG` 时开启 `DX12DiagLog::SetDebugEnabled`（TIMING/MCP）并关闭表达式短路 |
+| `[Logging]` | `migoto::ReadIniLogVerbosity`、`DX12RuntimeControl.h`、`DX12ModRuntimeLoad.cpp` | `log_level`/`calls`/`debug`、`show_warnings`（控制警告叠加层）、`unbuffered`（TIMING 实时刷盘）、`force_cpu_affinity`、`waitfordebugger`、`crash_dump`/`crash`（TIMING 崩溃转储控制） |
 | `[Input]` | `DX12HuntingHotkeys.h` | 热键初始状态 `input`（`on`/`off`）、禁用范围 `input_disable_mode`（`mods`/`all`）与切换键 `toggle_input` |
-| `[Hunting]` | `DX12HuntingHotkeys.h`、`DX12ModRuntimeLoad.cpp` | `hunting`（`0`/`1`/`2`）、`overlay_buffer_hash_lifetime`、`repeat_rate`、`dump_mips`、`analyse_options` 及 22 个可重绑热键 |
+| `[Hunting]` | `DX12HuntingHotkeys.h`、`DX12ModRuntimeLoad.cpp` | `hunting`（`0`/`1`/`2`）、`overlay_buffer_hash_lifetime`、`repeat_rate`、`dump_mips`、`analyse_options`、`verbose_overlay`、`monitor_performance_interval`、`tune_enable`/`tune_step`/`tune1_up`–`tune4_down` 及 22 个可重绑热键 |
 
 自定义着色器元素是从**同一份命令列表**重建出来的（`BuildRegistry`），因此注册表与命令体不会不一致。
 
@@ -483,7 +480,7 @@ global persist $some_persistent_variable = 1
 
 自动保存节律与 DX11 对齐：`AutoSaveIntervalSeconds = 60`，计时器初始为 0，所以**加载后的第一次变更会立即写盘**，之后的变更最多落后一个间隔。
 
-> **注意**：60 秒是 DX12 侧的**硬编码常量**（对齐 DX11 `[System] settings_auto_save_interval` 的默认值）；`[System]` 中的其余 11 个键（见 §5.1）已接入 DX12，仅 `settings_auto_save_interval` 暂未从 INI 读取。
+> **说明**：自动保存间隔通过 `[System] settings_auto_save_interval` 配置（默认 60 秒，负值禁用周期自动保存），F10 重载后即时生效。
 
 ### 8.4 文件格式
 
@@ -624,7 +621,7 @@ DX12 已实现按帧触发的标量预设（`src/DirectX12/ModRuntime/DX12Preset
 | `[DX12Gates]` | 无 | DX12 专有，46 个逐阶段门控开关（§5.1） |
 | `[Logging]` | 完整 4 级文件日志与崩溃转储 | 读取 `log_level`/`calls`/`debug`，但仅区分 `DEBUG`（控制 TIMING 调试诊断与短路）；日志文件与崩溃转储仅 TIMING 构建生成 |
 | `[Rendering]` | 完整设备与着色器渲染配置 | 已接入 13 项着色器目录/缓存/`ini_params`/短路优化键（§5.1）；`[Device]`/`[Profile]`/`[Stereo]`/`[ConvergenceMap]` 不适用 |
-| `[System] settings_auto_save_interval` | 生效（默认 60） | 不生效；60 秒是硬编码常量 |
+| `[System] settings_auto_save_interval` | 生效（默认 60） | 生效（默认 60，负值禁用周期保存） |
 | 布尔值解析 | 宽松 | 非法布尔值**解析失败**，保留原默认值 |
 | 整数解析 | 宽松 | 尾部残留字符 → 解析失败；支持 `0x` / 八进制 |
 | 键段多 `key` 行 | 多键共享状态 | 多个键盘、鼠标、手柄组合共用同一状态 |
@@ -658,7 +655,7 @@ DX12 已实现按帧触发的标量预设（`src/DirectX12/ModRuntime/DX12Preset
 15. **内置热键按各自组合键与 `[Input]` 状态判定**（§6.1、§9.4）。注意随包 `reload_config = no_modifiers VK_F10` 与 `wipe_user_config = ctrl alt no_shift VK_F10`，以及 `input_disable_mode = all` 暂停输入时会连同 Hunting/F10 一并屏蔽。
 16. **小键盘 `.` 由各绑定中的 `VK_DECIMAL` / `no_VK_DECIMAL` 控制**（§9.4）。CS 导航默认带 `VK_DECIMAL`，其余默认狩猎热键带 `no_VK_DECIMAL`。
 17. **主 INI 解析器不去引号**（§2.3）。只有进程门控的 lite 解析器会剥掉 `[Loader] target` / `loader` 的首尾双引号。
-18. **`exclude_recursive` 的 `*` 只在末尾有效**（§3.3）。中间带 `*` 的模式（如 `a*b`）只能匹配名字恰好为 `a*b` 的条目。
+18. **`exclude_recursive` 仅匹配文件名/目录名本身**（§3.3），按 PCRE2 glob 规则忽略大小写匹配。
 
 ---
 

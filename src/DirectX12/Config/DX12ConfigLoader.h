@@ -2,6 +2,7 @@
 
 #include "DX12Config.h"
 #include "bounded_path_format.h"
+#include "ShaderRegexMatch.h"
 
 #include <filesystem>
 #include <map>
@@ -10,6 +11,58 @@
 // INI include traversal and process-level loader configuration.
 
 namespace Bunny {
+
+class CompiledGlobList
+{
+public:
+	CompiledGlobList() = default;
+	~CompiledGlobList() { Clear(); }
+	CompiledGlobList(const CompiledGlobList &) = delete;
+	CompiledGlobList &operator=(const CompiledGlobList &) = delete;
+	CompiledGlobList(CompiledGlobList &&other) noexcept : codes(std::move(other.codes)) {}
+	CompiledGlobList &operator=(CompiledGlobList &&other) noexcept
+	{
+		if (this != &other) {
+			Clear();
+			codes = std::move(other.codes);
+		}
+		return *this;
+	}
+
+	void Compile(const std::vector<std::wstring> &patterns, std::vector<std::wstring> *warnings = nullptr)
+	{
+		Clear();
+		for (const std::wstring &raw : patterns) {
+			const std::wstring trimmed = IniDocumentText::Trim(raw);
+			if (trimmed.empty())
+				continue;
+			migoto::ShaderRegexCode *code = migoto::CompileGlobPattern(trimmed);
+			if (code)
+				codes.push_back(code);
+			else if (warnings)
+				warnings->push_back(L"Invalid exclude_recursive glob pattern: " + trimmed);
+		}
+	}
+
+	bool Matches(std::wstring_view name) const
+	{
+		for (const migoto::ShaderRegexCode *code : codes) {
+			if (migoto::MatchCompiledGlob(code, name))
+				return true;
+		}
+		return false;
+	}
+
+	void Clear()
+	{
+		for (migoto::ShaderRegexCode *code : codes)
+			migoto::FreeShaderRegex(code);
+		codes.clear();
+	}
+
+private:
+	std::vector<migoto::ShaderRegexCode *> codes;
+};
 
 
 
@@ -97,25 +150,20 @@ static bool IsDisabledName(const std::wstring &name)
 	return StartsWithI(name, L"disabled") || StartsWithI(name, L"DISABLED");
 }
 
+static bool ShouldExcludeRecursive(const std::wstring &name, const CompiledGlobList &compiledPatterns)
+{
+	if (IsDisabledName(name))
+		return true;
+	return compiledPatterns.Matches(name);
+}
+
 static bool ShouldExcludeRecursive(const std::wstring &name, const std::vector<std::wstring> &patterns)
 {
 	if (IsDisabledName(name))
 		return true;
-
-	for (const std::wstring &pattern : patterns) {
-		std::wstring lowerName = IniDocumentText::ToLower(name);
-		std::wstring lowerPattern = IniDocumentText::ToLower(IniDocumentText::Trim(pattern));
-		if (lowerPattern.empty())
-			continue;
-		if (lowerPattern == lowerName)
-			return true;
-		if (lowerPattern.back() == L'*') {
-			lowerPattern.pop_back();
-			if (lowerName.rfind(lowerPattern, 0) == 0)
-				return true;
-		}
-	}
-	return false;
+	CompiledGlobList compiled;
+	compiled.Compile(patterns);
+	return compiled.Matches(name);
 }
 
 static bool ReadFileText(const std::wstring &path, std::wstring *text)
@@ -225,7 +273,7 @@ static void QueueIncludes(std::vector<IniSection> &sections, LoaderState &state)
 }
 
 static void LoadDirectoryRecursive(
-	const std::wstring &dir, const std::vector<std::wstring> &excludeRecursive,
+	const std::wstring &dir, const CompiledGlobList &excludeRecursive,
 	const std::wstring &recursiveRoot, LoaderState *state)
 {
 	if (!state)
@@ -356,6 +404,8 @@ static void LoadQueuedIncludes(LoaderState &state)
 			return _wcsicmp(a.section.name.c_str(), b.section.name.c_str()) < 0;
 		});
 		for (const auto &batch : current) {
+			CompiledGlobList compiledExcludes;
+			bool excludesCompiled = false;
 			for (const auto &entry : batch.section.entries) {
 				const bool recursive = !_wcsicmp(entry.key.c_str(), L"include_recursive");
 				if (!entry.hasEquals || (!recursive && _wcsicmp(entry.key.c_str(), L"include")))
@@ -365,7 +415,11 @@ static void LoadQueuedIncludes(LoaderState &state)
 					state.includesComplete = false;
 					state.warnings.push_back(entry.key + L" path rejected: " + entry.value);
 				} else if (recursive) {
-					LoadDirectoryRecursive(path, batch.excludes, path, &state);
+					if (!excludesCompiled) {
+						compiledExcludes.Compile(batch.excludes, &state.warnings);
+						excludesCompiled = true;
+					}
+					LoadDirectoryRecursive(path, compiledExcludes, path, &state);
 				} else {
 					LoadFile(path, MakeRelativeNamespace(state.rootDir, path), &state);
 				}

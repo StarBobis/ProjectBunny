@@ -87,6 +87,16 @@ public:
 	{
 		return sDebugEnabled.load(std::memory_order_relaxed) || DX12McpMonitor::WantsDebugLog();
 	}
+	static void SetUnbuffered(bool enabled)
+	{
+		sUnbuffered.store(enabled, std::memory_order_relaxed);
+		if (sLog)
+			setvbuf(sLog, nullptr, enabled ? _IONBF : _IOFBF, enabled ? 0 : 4096);
+	}
+	static bool IsUnbuffered()
+	{
+		return sUnbuffered.load(std::memory_order_relaxed);
+	}
 
 	static void Fields(const char *func, const char *fmt, ...);
 	static void FieldsV(const char *func, const char *fmt, va_list args, bool flush);
@@ -186,6 +196,7 @@ private:
 
 	inline static FILE *sLog = nullptr;
 	inline static std::atomic<bool> sDebugEnabled{false};
+	inline static std::atomic<bool> sUnbuffered{false};
 	inline static HANDLE sThread = nullptr;
 	inline static HANDLE sEvent = nullptr;
 	inline static SRWLOCK sQueueLock = SRWLOCK_INIT;
@@ -883,12 +894,16 @@ private:
 			// kWindowMinFrames so it can never shrink the window back to the
 			// 15-frame sample this replaced. Its summed present-to-present
 			// interval is the window's own elapsed time.
+			const LONG64 configuredUs = DX12ProfilingHud::ConfiguredRefreshIntervalUs();
+			const bool configuredReached =
+				configuredUs > 0 && sWindowFrameIntervalUs >= configuredUs;
 			const bool framesReached =
-				sWindowFrames >= DX12ProfilingHud::kWindowFrames;
+				configuredUs <= 0 && sWindowFrames >= DX12ProfilingHud::kWindowFrames;
 			const bool fallbackReached =
+				configuredUs <= 0 &&
 				sWindowFrames >= DX12ProfilingHud::kWindowMinFrames &&
 				sWindowFrameIntervalUs >= DX12ProfilingHud::WindowFallbackUs();
-			if (!framesReached && !fallbackReached)
+			if (!configuredReached && !framesReached && !fallbackReached)
 				return;
 		}
 		if (sWindowFrames <= 0)
@@ -1081,6 +1096,8 @@ inline bool DX12DiagLog::Open()
 	sLog = _wfsopen(path, L"w", _SH_DENYNO);
 	if (!sLog)
 		return false;
+	if (sUnbuffered.load(std::memory_order_relaxed))
+		setvbuf(sLog, nullptr, _IONBF, 0);
 
 	return EnsurePumpThread();
 #endif
@@ -1351,7 +1368,7 @@ inline void DX12DiagLog::WriteFormatted(const char *func, const char *extra, boo
 		snprintf(line, sizeof(line), "time=%s,func=%s\n", timePlain, func);
 	}
 	EnqueueLine(line);
-	if (flush)
+	if (flush || sUnbuffered.load(std::memory_order_relaxed))
 		Flush();
 }
 

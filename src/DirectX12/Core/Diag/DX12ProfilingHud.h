@@ -251,11 +251,33 @@ public:
 	static constexpr LONG kWindowFallbackFps = 20;
 
 	// Longest a window may last before it is reported regardless of its frame
-	// count: the target frame count at kWindowFallbackFps (3s for 60 frames).
+	// count: the target frame count at kWindowFallbackFps (3s for 60 frames),
+	// or the explicitly configured [Hunting] monitor_performance_interval.
 	static LONG64 WindowFallbackUs()
 	{
+		const LONG64 configured = sRefreshIntervalUs.load(std::memory_order_relaxed);
+		if (configured > 0)
+			return configured;
 		return static_cast<LONG64>(kWindowFrames) * 1000000 /
 			kWindowFallbackFps;
+	}
+
+	static void SetRefreshIntervalSeconds(float seconds)
+	{
+		if (!(seconds > 0.0f)) {
+			sRefreshIntervalUs.store(0, std::memory_order_relaxed);
+			return;
+		}
+		if (seconds < 0.1f)
+			seconds = 0.1f;
+		else if (seconds > 60.0f)
+			seconds = 60.0f;
+		sRefreshIntervalUs.store(static_cast<LONG64>(seconds * 1000000.0f), std::memory_order_relaxed);
+	}
+
+	static LONG64 ConfiguredRefreshIntervalUs()
+	{
+		return sRefreshIntervalUs.load(std::memory_order_relaxed);
 	}
 
 	// --- state ---------------------------------------------------------------
@@ -425,6 +447,7 @@ private:
 	inline static volatile LONG64 sVersion = 0;
 	inline static std::atomic<LONG> sMode{ static_cast<LONG>(Mode::Off) };
 	inline static std::atomic<LONG> sFrozen{ 0 };
+	inline static std::atomic<LONG64> sRefreshIntervalUs{ 0 };
 	inline static std::atomic<UINT64> sHookWorkFlags{ 0 };
 	// Measured screen budget, in rows and characters. See DX12ProfilingBudget.
 	inline static std::atomic<int> sBudgetRows{ DX12ProfilingLayout::kDefaultReportRows };

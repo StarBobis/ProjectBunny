@@ -327,6 +327,7 @@ public:
 
 // DX12RuntimeControl schedules and runs the deferred initial mod load.
 // The definitions live in ModRuntime/DX12ModRuntimeLoad.cpp.
-extern void DX12ModScheduleInitialLoad(const wchar_t *configPath);
+extern void DX12ModScheduleInitialLoad(const wchar_t *configPath,
+	std::optional<int> configInitDelaySeconds = std::nullopt, bool skipEarlyIncludes = true);
 extern void DX12ModMaybeRunDeferredInitialLoad();
 

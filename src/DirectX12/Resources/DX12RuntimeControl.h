@@ -139,9 +139,43 @@ public:
 			Config.Ini().GetInt(L"System", L"recording_variants", &recordingVariants);
 		if (recordingVariants >= 0 && recordingVariants <= static_cast<int>(DX12RecordingVariants::allowedMask))
 			DX12RecordingVariants::Set(static_cast<unsigned>(recordingVariants));
+		bool unbufferedLog = false;
+		bool showWarnings = true;
+		bool forceCpuAffinity = false;
+		int waitForDebugger = 0;
+		bool crashDumpEnabled = true;
+		int legacyCrashHandler = 0;
+		int dllInitDelayMs = 0;
+		bool skipEarlyIncludesLoad = true;
+		std::optional<int> configInitDelaySeconds;
+		if (ConfigLoaded) {
+			Config.Ini().GetBool(L"Logging", L"unbuffered", &unbufferedLog);
+			Config.Ini().GetBool(L"Logging", L"show_warnings", &showWarnings);
+			Config.Ini().GetBool(L"Logging", L"force_cpu_affinity", &forceCpuAffinity);
+			Config.Ini().GetInt(L"Logging", L"waitfordebugger", &waitForDebugger);
+			Config.Ini().GetBool(L"Logging", L"crash_dump", &crashDumpEnabled);
+			Config.Ini().GetInt(L"Logging", L"crash", &legacyCrashHandler);
+			Config.Ini().GetInt(L"System", L"dll_initialization_delay", &dllInitDelayMs);
+			Config.Ini().GetBool(L"System", L"skip_early_includes_load", &skipEarlyIncludesLoad);
+			int parsedConfigDelay = 0;
+			if (Config.Ini().GetInt(L"System", L"config_initialization_delay", &parsedConfigDelay))
+				configInitDelaySeconds = parsedConfigDelay;
+		}
+		DX12DiagLog::SetUnbuffered(unbufferedLog);
+		DX12OverlayStatusState::SetShowWarnings(showWarnings);
+		if (forceCpuAffinity)
+			SetProcessAffinityMask(GetCurrentProcess(), 1);
+		if (waitForDebugger > 0) {
+			while (!IsDebuggerPresent())
+				Sleep(250);
+			if (waitForDebugger > 1)
+				__debugbreak();
+		}
+		if (dllInitDelayMs > 0)
+			Sleep(static_cast<DWORD>(dllInitDelayMs));
 #if DX12_TIMING_BUILD
 		DX12DiagLog::Open();
-		if (!NativePassthrough) {
+		if (!NativePassthrough && (crashDumpEnabled || legacyCrashHandler != 0)) {
 			// The tracked runtime parks the log writer before appending a crash report.
 			DX12CrashReportInstall();
 			DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash);
@@ -173,7 +207,7 @@ public:
 				DX12_LOG_FLUSH("DX12HuntingHudOnly", "status=scheduled,descriptor_tracking=%s",
 					DX12StageGates::CompleteLogical() ? "full" : "partial_or_off");
 			} else {
-				DX12ModScheduleInitialLoad(Config.Path().c_str());
+				DX12ModScheduleInitialLoad(Config.Path().c_str(), configInitDelaySeconds, skipEarlyIncludesLoad);
 				DX12OverlayStatusState::SetStatus(L"DX12 mod load deferred until startup reload");
 				DX12_LOG("DX12ModRuntimeDeferredLoad",
 					"\"status\":\"scheduled\",\"path\":\"%S\"", Config.Path().c_str());
@@ -211,10 +245,15 @@ public:
 		keys.ReadForegroundSettings(ini, warnings);
 		keys.ReadInputSettings(ini, warnings, true);
 		const auto hunting = keys.configuredMode;
+		const bool verboseOverlay = keys.verboseOverlay;
+		const bool tuneEnable = keys.tuneEnable;
+		const float tuneStep = keys.tuneStep;
+		const auto perfInterval = keys.monitorPerformanceInterval;
 		DX12HuntingHotkeys::Instance().Install(std::move(keys), DX12HuntingHotkeys::KeyDown);
 		int hashLifetime = -1;
 		ini.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &hashLifetime);
-		DX12HuntApplyConfiguration(hunting, hashLifetime);
+		DX12ProfilingHud::SetRefreshIntervalSeconds(perfInterval.value_or(0.0f));
+		DX12HuntApplyConfiguration(hunting, hashLifetime, verboseOverlay, tuneEnable, tuneStep);
 		for (const auto &warning : warnings)
 			DX12_LOG("DX12HuntingHudOnly", "warning=%S", warning.c_str());
 		DX12HotPathState::Update();
@@ -253,15 +292,15 @@ public:
 class DX12UiActions
 {
 public:
-	inline static volatile LONG PendingActions = 0;
+	inline static volatile LONG64 PendingActions = 0;
 
 	template <class ReadKey>
 	static std::optional<DX12FrameInput> PollKeyboard(ReadKey read, ULONGLONG now, migoto::InputWindowSource windows = {})
 	{
 		std::optional<DX12FrameInput> input;
-		const LONG actions = DX12HuntingHotkeys::Instance().Poll(read, now, &input, windows);
+		const LONG64 actions = DX12HuntingHotkeys::Instance().Poll(read, now, &input, windows);
 		if (actions)
-			InterlockedOr(&PendingActions, actions);
+			InterlockedOr64(&PendingActions, actions);
 		return input;
 	}
 
@@ -275,17 +314,17 @@ public:
 		// Fast path: UI actions are rare (hotkeys / overlay requests only).
 		// The previous code exchanged the shared flag on every present; a
 		// plain volatile read keeps the common no-action frame lock-free.
-		const LONG pending = PendingActions;
+		const LONG64 pending = PendingActions;
 		if (!pending)
 			return false;
-		const LONG actions = InterlockedExchange(&PendingActions, 0);
+		const LONG64 actions = InterlockedExchange64(&PendingActions, 0);
 		if (!actions)
 			return false;
 		Apply(actions);
 		return true;
 	}
 
-	static void Apply(LONG actions)
+	static void Apply(LONG64 actions)
 	{
 		if (HasAction(actions, DX12UiActionBits::InputToggled))
 			DX12OverlayStatusState::SetTemporary(DX12HuntingHotkeys::Instance().InputStatus(), 1500);
@@ -327,6 +366,22 @@ public:
 				DX12HuntCopySelectedHash(HuntCopyTarget::VB);
 			if (HasAction(actions, DX12UiActionBits::HuntReset))
 				DX12HuntResetSelection();
+			if (HasAction(actions, DX12UiActionBits::Tune1Up))
+				DX12HuntTuneAdjust(0, 1);
+			if (HasAction(actions, DX12UiActionBits::Tune1Down))
+				DX12HuntTuneAdjust(0, -1);
+			if (HasAction(actions, DX12UiActionBits::Tune2Up))
+				DX12HuntTuneAdjust(1, 1);
+			if (HasAction(actions, DX12UiActionBits::Tune2Down))
+				DX12HuntTuneAdjust(1, -1);
+			if (HasAction(actions, DX12UiActionBits::Tune3Up))
+				DX12HuntTuneAdjust(2, 1);
+			if (HasAction(actions, DX12UiActionBits::Tune3Down))
+				DX12HuntTuneAdjust(2, -1);
+			if (HasAction(actions, DX12UiActionBits::Tune4Up))
+				DX12HuntTuneAdjust(3, 1);
+			if (HasAction(actions, DX12UiActionBits::Tune4Down))
+				DX12HuntTuneAdjust(3, -1);
 		}
 		if (HasAction(actions, DX12UiActionBits::FrameAnalysis))
 			RunFrameAnalysisRequest();
@@ -376,9 +431,9 @@ public:
 		return text;
 	}
 
-	static bool HasAction(LONG actions, DX12UiActionBits action)
+	static bool HasAction(LONG64 actions, DX12UiActionBits action)
 	{
-		return (actions & static_cast<LONG>(action)) != 0;
+		return (actions & static_cast<LONG64>(action)) != 0;
 	}
 
 	static bool RunFrameAnalysisRequest()

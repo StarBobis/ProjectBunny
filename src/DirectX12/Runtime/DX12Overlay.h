@@ -64,8 +64,22 @@ public:
 		ReleaseSRWLockExclusive(&state.lock);
 	}
 
+	inline static std::atomic<bool> sShowWarnings{true};
+
+	static void SetShowWarnings(bool enabled)
+	{
+		sShowWarnings.store(enabled, std::memory_order_relaxed);
+	}
+
+	static bool ShowWarningsEnabled()
+	{
+		return sShowWarnings.load(std::memory_order_relaxed);
+	}
+
 	static void SetWarning(const wchar_t *status)
 	{
+		if (!sShowWarnings.load(std::memory_order_relaxed))
+			return;
 		DX12OverlayStatusState &state = Get();
 		AcquireSRWLockExclusive(&state.lock);
 		NotifyLocked(status, RGB(255, 220, 0), 6000);

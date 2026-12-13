@@ -717,17 +717,17 @@ void TestSettingsHotkeys()
 	install(L"[Hunting]\n", {}, 0);
 	Require(poll({VK_CONTROL, VK_MENU, VK_F10}) == 0 &&
 		poll({VK_DECIMAL, VK_F10}) == 0 && poll({VK_RWIN, VK_F10}) == 0 &&
-		poll({VK_F10}) == static_cast<LONG>(DX12UiActionBits::ModReload), "legacy configs keep the unmodified F10 binding only");
+		poll({VK_F10}) == static_cast<LONG64>(DX12UiActionBits::ModReload), "legacy configs keep the unmodified F10 binding only");
 	install(L"[Hunting]\nreload_config=\nwipe_user_config=no_shift bogus VK_F10\n", {}, 1);
 	Require(poll({VK_F10}) == 0, "empty or malformed chord is disabled as a whole");
 	install(L"[Hunting]\nreload_config=Prnt Scrn\nwipe_user_config=no_modifiers\n", {}, 1);
-	Require(poll({}) == 0 && poll({VK_SNAPSHOT}) == static_cast<LONG>(DX12UiActionBits::ModReload),
+	Require(poll({}) == 0 && poll({VK_SNAPSHOT}) == static_cast<LONG64>(DX12UiActionBits::ModReload),
 		"legacy key with spaces works and a wipe requires a positive key");
 	const auto duplicate = L"[Hunting]\nreload_config=ctrl no_0x41 F7\nwipe_user_config=ctrl no_0x41 F7\n";
 	install(duplicate, {VK_CONTROL, VK_F7}, 0);
 	Require(poll({VK_CONTROL, VK_F7}) == 0 &&
 		poll({VK_CONTROL, 'A', VK_F7}) == 0 &&
-		poll({VK_CONTROL, VK_F7}) == (static_cast<LONG>(DX12UiActionBits::ModReload) | static_cast<LONG>(DX12UiActionBits::WipeUserConfig)), "rebind while held waits for release before dispatching shared chords");
+		poll({VK_CONTROL, VK_F7}) == (static_cast<LONG64>(DX12UiActionBits::ModReload) | static_cast<LONG64>(DX12UiActionBits::WipeUserConfig)), "rebind while held waits for release before dispatching shared chords");
 	install(duplicate, {}, 0);
 	Require(poll({VK_CONTROL, VK_F7}) == 0, "unchanged held binding survives reinstall");
 	poll({});
@@ -1118,8 +1118,8 @@ void TestEarlyConfig()
 	load(DX12ModLoadReason::Initial);
 	const auto input = DX12UiActions::PollKeyboard([](int vk) { return vk == 'K'; }, 1000, Window::Absent());
 	Require(input && input->blocked == migoto::InputDisableScope::NONE && DX12UiActions::PendingActions ==
-		static_cast<LONG>(DX12UiActionBits::HuntNextPS), "startup input and foreground defaults allow the real Hunting action");
-	InterlockedExchange(&DX12UiActions::PendingActions, 0);
+		static_cast<LONG64>(DX12UiActionBits::HuntNextPS), "startup input and foreground defaults allow the real Hunting action");
+	InterlockedExchange64(&DX12UiActions::PendingActions, 0);
 	load(DX12ModLoadReason::UserReload);
 	Require(bytes() == original, "first reload with an invalid cleanup option preserves every saved byte");
 	load(DX12ModLoadReason::UserReload);
@@ -1161,11 +1161,11 @@ void TestEarlyConfig()
 	Window window;
 	Require(window.Valid(), "create window to check the sampled foreground option");
 	auto poll = [&](unsigned tick, migoto::InputWindowSource windowSource) {
-		InterlockedExchange(&DX12UiActions::PendingActions, 0);
+		InterlockedExchange64(&DX12UiActions::PendingActions, 0);
 		DX12UiActions::PollKeyboard([](int key) { return key == VK_F23; }, tick, windowSource);
-		return InterlockedExchange(&DX12UiActions::PendingActions, 0);
+		return InterlockedExchange64(&DX12UiActions::PendingActions, 0);
 	};
-	const auto next = static_cast<LONG>(DX12UiActionBits::HuntNextPS);
+	const auto next = static_cast<LONG64>(DX12UiActionBits::HuntNextPS);
 	Require(!poll(3000, Window::Absent()) && poll(3000, Window::Own()) == next &&
 		!poll(3199, Window::Own()) && poll(3200, Window::Own()) == next,
 		"foreground and Hunting repeat rate use their expected random samples");
@@ -1174,6 +1174,147 @@ void TestEarlyConfig()
 	std::filesystem::remove(saved);
 	std::filesystem::remove(root);
 	std::filesystem::remove(dir);
+}
+
+void TestIncludeGlobsAndGlobalSettings()
+{
+	using Vm = MigotoCommandVmUtils;
+	const auto dir = CreateAuditFixtureDirectory(L"f1-globs-globals-", "create F1 fixture directory");
+	const auto mods = dir / L"Mods";
+	const auto skippedDir = mods / L"skip_me_folder";
+	const auto keptDir = mods / L"keep_folder";
+	std::filesystem::create_directories(skippedDir);
+	std::filesystem::create_directories(keptDir);
+
+	std::ofstream(mods / L"active.ini") << "[Constants]\nglobal $active_loaded = 1\n";
+	std::ofstream(mods / L"alpha_beta.ini") << "[Constants]\nglobal $middle_glob_loaded = 1\n";
+	std::ofstream(mods / L"foo.disabled.ini") << "[Constants]\nglobal $suffix_glob_loaded = 1\n";
+	std::ofstream(mods / L"mod7.ini") << "[Constants]\nglobal $qmark_glob_loaded = 1\n";
+	std::ofstream(mods / L"mod12.ini") << "[Constants]\nglobal $mod12_loaded = 1\n";
+	std::ofstream(skippedDir / L"nested.ini") << "[Constants]\nglobal $skipped_dir_loaded = 1\n";
+	std::ofstream(keptDir / L"inside.ini") << "[Constants]\nglobal $kept_dir_loaded = 1\n";
+
+	const auto root = dir / L"d3dx.ini";
+	std::ofstream(root)
+		<< "[Include]\n"
+		<< "include_recursive = Mods\n"
+		<< "exclude_recursive = alpha*beta.ini\n"
+		<< "exclude_recursive = *.disabled.ini\n"
+		<< "exclude_recursive = mod?.ini\n"
+		<< "exclude_recursive = *skip_me*\n"
+		<< "[System]\n"
+		<< "settings_auto_save_interval = 15\n"
+		<< "screen_width = 2560\n"
+		<< "screen_height = 1440\n"
+		<< "[Logging]\n"
+		<< "show_warnings = 0\n"
+		<< "unbuffered = 1\n"
+		<< "[Hunting]\n"
+		<< "hunting = 1\n"
+		<< "verbose_overlay = 1\n"
+		<< "monitor_performance_interval = 0.5\n"
+		<< "tune_enable = 1\n"
+		<< "tune_step = 0.25\n"
+		<< "tune1_up = F18\n"
+		<< "tune1_down = F19\n"
+		<< "tune4_up = F20\n"
+		<< "repeat_rate = 0\n"
+		<< "[Constants]\n"
+		<< "global $root_ok = 1\n";
+
+	bool warnings = false;
+	bool errors = false;
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, &warnings, &errors, DX12ModLoadReason::UserReload) && !errors && !warnings,
+		"F1 config with PCRE2 globs and global settings loads cleanly");
+
+	Vm::State vm;
+	Require(vm.Evaluate(L"$root_ok") == 1.0f, "root loaded");
+	Require(vm.Evaluate(L"$\\mods\\active.ini\\active_loaded") == 1.0f, "unmatched file loaded");
+	Require(vm.Evaluate(L"$\\mods\\mod12.ini\\mod12_loaded") == 1.0f, "two-char suffix not excluded by single ?");
+	Require(vm.Evaluate(L"$\\mods\\keep_folder\\inside.ini\\kept_dir_loaded") == 1.0f, "unmatched subdirectory loaded");
+	Require(vm.Evaluate(L"$\\mods\\alpha_beta.ini\\middle_glob_loaded") == 0.0f, "middle wildcard glob excludes alpha_beta.ini");
+	Require(vm.Evaluate(L"$\\mods\\foo.disabled.ini\\suffix_glob_loaded") == 0.0f, "suffix wildcard glob excludes *.disabled.ini");
+	Require(vm.Evaluate(L"$\\mods\\mod7.ini\\qmark_glob_loaded") == 0.0f, "question-mark glob excludes mod7.ini");
+	Require(vm.Evaluate(L"$\\mods\\skip_me_folder\\nested.ini\\skipped_dir_loaded") == 0.0f, "directory glob excludes *skip_me*");
+
+	// Verify [System] settings_auto_save_interval & screen_width/height fallback.
+	Require(DX12UserConfigSave::AutoSaveIntervalSeconds == 15, "settings_auto_save_interval applied");
+	Require(DX12VmFrameVariablesUtils::FallbackScreenWidth() == 2560 &&
+		DX12VmFrameVariablesUtils::FallbackScreenHeight() == 1440, "screen_width/height applied");
+	DX12VmFrameVariablesUtils::FrameSnapshot tinyFrame;
+	tinyFrame.windowWidth = 320.0;
+	tinyFrame.windowHeight = 240.0;
+	Require(DX12VmFrameVariablesUtils::ResolveWindowWidth(tinyFrame) == 2560.0 &&
+		DX12VmFrameVariablesUtils::ResolveWindowHeight(tinyFrame) == 1440.0,
+		"configured screen_width/height used when window/res/rt are below minimum");
+
+	// Verify [Logging] show_warnings and unbuffered.
+	Require(!DX12OverlayStatusState::ShowWarningsEnabled(), "show_warnings=0 disables warning overlay");
+	Require(DX12DiagLog::IsUnbuffered(), "unbuffered=1 enables unbuffered log flag");
+	DX12OverlayStatusState::SetStatus(L"F1 baseline status");
+	DX12OverlayStatusState::SetWarning(L"F1 suppressed warning");
+	wchar_t overlayStatus[128] = {};
+	COLORREF overlayColor = 0;
+	Require(DX12OverlayStatusState::GetTransientStatus(overlayStatus, ARRAYSIZE(overlayStatus), &overlayColor) &&
+		wcscmp(overlayStatus, L"F1 baseline status") == 0,
+		"SetWarning suppressed while show_warnings=0");
+
+	// Verify [Hunting] monitor_performance_interval, verbose_overlay, tune_enable/step/hotkeys.
+	Require(DX12ProfilingHud::ConfiguredRefreshIntervalUs() == 500000, "monitor_performance_interval=0.5 applied");
+	Require(DX12HuntVerboseOverlay() && DX12HuntTuneEnabled(), "verbose_overlay and tune_enable applied");
+	const float tune1Before = DX12HuntGetTuneValue(0);
+	const float tune4Before = DX12HuntGetTuneValue(3);
+	InterlockedExchange64(&DX12UiActions::PendingActions, 0);
+	DX12UiActions::PollKeyboard([](int vk) { return vk == VK_F18 || vk == VK_F20; }, 5000);
+	Require(DX12UiActions::Consume(), "tune1_up and tune4_up dispatched");
+	Require(std::fabs(DX12HuntGetTuneValue(0) - (tune1Before + 0.25f)) < 1e-5f &&
+		std::fabs(DX12HuntGetTuneValue(3) - (tune4Before + 0.25f)) < 1e-5f,
+		"tune_up advances values by tune_step");
+	DX12UiActions::PollKeyboard([](int) { return false; }, 5100);
+	DX12UiActions::PollKeyboard([](int vk) { return vk == VK_F19; }, 5200);
+	Require(DX12UiActions::Consume() && std::fabs(DX12HuntGetTuneValue(0) - tune1Before) < 1e-5f,
+		"tune_down decreases value by tune_step");
+	wchar_t huntText[512] = {};
+	DX12HuntComposeOverlayText(huntText, ARRAYSIZE(huntText));
+	Require(wcsstr(huntText, L"Mode: skip") != nullptr && wcsstr(huntText, L"Tune:[") != nullptr,
+		"verbose_overlay appends mode and tune values");
+
+	// Verify boundary & negative/clamped cases on reload.
+	std::ofstream(root)
+		<< "[System]\n"
+		<< "settings_auto_save_interval = -5\n"
+		<< "screen_width = 100\n"
+		<< "screen_height = 99999\n"
+		<< "[Logging]\n"
+		<< "show_warnings = 1\n"
+		<< "unbuffered = 0\n"
+		<< "[Hunting]\n"
+		<< "hunting = 2\n"
+		<< "monitor_performance_interval = 0.01\n";
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, &warnings, &errors, DX12ModLoadReason::UserReload) && !errors && !warnings,
+		"reload boundary F1 settings");
+	Require(DX12UserConfigSave::AutoSaveIntervalSeconds == -5, "negative autosave interval preserved to disable periodic save");
+	Require(DX12VmFrameVariablesUtils::FallbackScreenWidth() == 1920 &&
+		DX12VmFrameVariablesUtils::FallbackScreenHeight() == 1080,
+		"out-of-range screen_width/height clamped to DX11 1920x1080 defaults");
+	Require(DX12OverlayStatusState::ShowWarningsEnabled() && !DX12DiagLog::IsUnbuffered(),
+		"show_warnings and unbuffered reset on reload");
+	Require(DX12ProfilingHud::ConfiguredRefreshIntervalUs() == 100000,
+		"monitor_performance_interval clamped to 0.1s floor");
+
+	// Verify startup config_initialization_delay scheduling helper.
+	DX12ModScheduleInitialLoad(root.c_str(), 0, true);
+	Require(gDeferredInitialModLoadDelayMs == 0 && gDeferredInitialModLoadMinPresent == 0,
+		"config_initialization_delay=0 removes 2s startup wait");
+	DX12ModScheduleInitialLoad(root.c_str(), 5, true);
+	Require(gDeferredInitialModLoadDelayMs == 5000, "config_initialization_delay=5 sets 5000ms delay");
+	DX12ModScheduleInitialLoad(L"");
+
+	// Restore default clean state for subsequent tests in the same process.
+	std::ofstream(root) << "[Constants]\n";
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"restore default state after F1 test");
+	std::filesystem::remove_all(dir);
 }
 
 void TestConfiguredInputScopes()
@@ -1201,14 +1342,14 @@ void TestConfiguredInputScopes()
 			return message.find(L"duplicate [Key\\DirectAlias\\Direct]") != std::wstring::npos;
 		}), "duplicate namespaced Key is diagnosed at its source");
 	Vm::State vm;
-	LONG actions = 0;
+	LONG64 actions = 0;
 	auto frame = [&](std::string_view keys, bool hunt = false) {
 		auto read = [&](int vk) {
 			return vk == VK_F23 ? hunt : vk >= 'A' && vk <= 'Z' && keys.find(static_cast<char>(vk)) != keys.npos;
 		};
 		const auto sample = DX12UiActions::PollKeyboard(read, GetTickCount64());
 		Require(sample.has_value(), "foreground check is disabled for scope fixture");
-		actions = InterlockedExchange(&DX12UiActions::PendingActions, 0);
+		actions = InterlockedExchange64(&DX12UiActions::PendingActions, 0);
 		Keys::ProcessBindings(gKeyBindings, gKeyFrame, read, sample->controllers,
 			[](const std::wstring &command, bool post) { DX12CommandListExecutor::RunKeyCommandPhase(command, post); },
 			GetTickCount64, sample->blocked);
@@ -1221,7 +1362,7 @@ void TestConfiguredInputScopes()
 
 	load("off", "all");
 	frame("T", true);
-	Require(actions == static_cast<LONG>(DX12UiActionBits::InputToggled), "same-frame all-mode disable gates Hunting before polling");
+	Require(actions == static_cast<LONG64>(DX12UiActionBits::InputToggled), "same-frame all-mode disable gates Hunting before polling");
 	const auto settings = dir / L"d3dx_user.ini";
 	HANDLE guard = CreateFileW(settings.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
 	Require(guard != INVALID_HANDLE_VALUE, "lock settings during input policy replacement");
@@ -1233,13 +1374,13 @@ void TestConfiguredInputScopes()
 	frame("R", true);
 	Require(!actions && vm.Evaluate(L"$root_value") == 0, "failed reload keeps all mode and its blocked tool keys");
 	frame("T", true);
-	Require(actions == (static_cast<LONG>(DX12UiActionBits::InputToggled) | static_cast<LONG>(DX12UiActionBits::FrameAnalysis)),
+	Require(actions == (static_cast<LONG64>(DX12UiActionBits::InputToggled) | static_cast<LONG64>(DX12UiActionBits::FrameAnalysis)),
 		"toggle re-enables a held Hunting binding in the same frame");
 	// Reload while the toggle remains held. DX11 registers a fresh toggle listener.
 	load("on", "invalid");
 	frame("THR");
 	Require(vm.Evaluate(L"$root_value") == 1 && vm.Evaluate(L"$held_value") == 3 &&
-		actions == static_cast<LONG>(DX12UiActionBits::InputToggled), "invalid mode defaults to mods and reload resets the toggle edge");
+		actions == static_cast<LONG64>(DX12UiActionBits::InputToggled), "invalid mode defaults to mods and reload resets the toggle edge");
 	frame("");
 	frame("T");
 	frame("");
@@ -1496,7 +1637,7 @@ void TestHuntingKeyBindings()
 			return std::find(keys.begin(), keys.end(), vk) != keys.end();
 		}, tick);
 	};
-	auto mask = [](A action) { return static_cast<LONG>(action); };
+	auto mask = [](A action) { return static_cast<LONG64>(action); };
 	install(L"", 0);
 	Require(!poll(1000, {}), "release all previous bindings");
 	Require(poll(1001, {VK_NUMPAD2}) == mask(A::HuntNextPS) && !poll(1100, {VK_NUMPAD2}) &&
@@ -1600,9 +1741,9 @@ void TestHuntingModes()
 			DX12HuntIsEnabled() == (test.loaded == 1) && DX12HuntNeedsHotPath() == DX12HuntIsEnabled(),
 			"early Constants and active tracking agree with the installed mode");
 		poll(0);
-		Require(poll(VK_F15) == static_cast<LONG>(Action::ModReload) && poll(VK_F14) == static_cast<LONG>(Action::ProfHudCycle),
+		Require(poll(VK_F15) == static_cast<LONG64>(Action::ModReload) && poll(VK_F14) == static_cast<LONG64>(Action::ProfHudCycle),
 			"reload and performance controls survive hard-disable");
-		Require(poll(VK_F16) == (test.keys ? static_cast<LONG>(Action::HuntToggle) : 0),
+		Require(poll(VK_F16) == (test.keys ? static_cast<LONG64>(Action::HuntToggle) : 0),
 			"only a registered Hunting toggle reaches dispatch");
 		// A toggle already queued before reload must also respect hard-disable.
 		DX12HuntToggle();
@@ -3361,7 +3502,7 @@ void TestForegroundFrameInput(IDXGISwapChain1 *chain)
 	auto accepted = poll(Window::Own());
 	DX12ModProcessIdleFrameKeys(nullptr, accepted);
 	Require(accepted && Source::reads[1] == 1 && keysRead && gKeyFrame.pending.at(L"$focus").target == 8 &&
-		InterlockedExchange(&DX12UiActions::PendingActions, 0) == static_cast<LONG>(DX12UiActionBits::FrameAnalysis),
+		InterlockedExchange64(&DX12UiActions::PendingActions, 0) == static_cast<LONG64>(DX12UiActionBits::FrameAnalysis),
 		"own process accepts both UI and Mod press on one sample");
 	gKeyFrame.pending.at(L"$focus").activation_time = GetTickCount64() - 1000001;
 	port.state.Gamepad.wButtons = 0;
@@ -13663,6 +13804,7 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--early-config")) {
 			TestEarlyConfig();
+			TestIncludeGlobsAndGlobalSettings();
 			TestPoolIndexGetter();
 			TestPoolGetterGeneration();
 			TestComputeRootInvalidation();

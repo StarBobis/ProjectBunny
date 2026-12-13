@@ -507,12 +507,26 @@ std::wstring DX12GetShaderFixesDirectory(bool *patchCbOffsets)
 	return directory;
 }
 
-void DX12ModScheduleInitialLoad(const wchar_t *configPath)
+void DX12ModScheduleInitialLoad(const wchar_t *configPath,
+	std::optional<int> configInitDelaySeconds, bool skipEarlyIncludes)
 {
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	SetBasePaths(configPath);
 	gPendingInitialConfigPath = configPath ? configPath : L"";
 	gDeferredInitialModLoadStartTick = GetTickCount();
+	if (configInitDelaySeconds.has_value()) {
+		if (*configInitDelaySeconds < 0) {
+			gDeferredInitialModLoadDelayMs = 0;
+			gDeferredInitialModLoadMinPresent = 0;
+		} else {
+			const uint64_t ms = static_cast<uint64_t>(*configInitDelaySeconds) * 1000ull;
+			gDeferredInitialModLoadDelayMs = ms > MAXDWORD ? MAXDWORD : static_cast<DWORD>(ms);
+			gDeferredInitialModLoadMinPresent = skipEarlyIncludes ? 0 : 0;
+		}
+	} else {
+		gDeferredInitialModLoadDelayMs = skipEarlyIncludes ? kDeferredInitialModLoadDelayMs : 0;
+		gDeferredInitialModLoadMinPresent = skipEarlyIncludes ? 2 : 0;
+	}
 	InterlockedExchange(&gDeferredInitialModLoadState,
 		gPendingInitialConfigPath.empty() ? 0 : 1);
 	ReleaseSRWLockExclusive(&gModLock);
@@ -526,9 +540,13 @@ void DX12ModMaybeRunDeferredInitialLoad()
 
 	std::wstring configPath;
 	DWORD startTick = 0;
+	DWORD delayMs = kDeferredInitialModLoadDelayMs;
+	LONG minPresent = 2;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	configPath = gPendingInitialConfigPath;
 	startTick = gDeferredInitialModLoadStartTick;
+	delayMs = gDeferredInitialModLoadDelayMs;
+	minPresent = gDeferredInitialModLoadMinPresent;
 	ReleaseSRWLockShared(&gModLock);
 
 	if (configPath.empty()) {
@@ -538,7 +556,7 @@ void DX12ModMaybeRunDeferredInitialLoad()
 
 	const LONG present = DX12RuntimeState::GetPresentCount();
 	const DWORD elapsedMs = GetTickCount() - startTick;
-	if (present <= 2 || elapsedMs < kDeferredInitialModLoadDelayMs) {
+	if (present <= minPresent || elapsedMs < delayMs) {
 		InterlockedExchange(&gDeferredInitialModLoadState, 1);
 		return;
 	}
@@ -2011,7 +2029,53 @@ bool DX12ModRuntimeLoad(
 					L" unsupported analyse_options token: " + unknown);
 		}
 	}
+	bool showWarnings = true;
+	bool unbufferedLog = false;
+	if (const auto *logging = iniLoad.document.FindSection(L"Logging")) {
+		if (const auto *entry = logging->FindGlobalSetting(L"unbuffered")) {
+			const auto parsed = Vm::ReadEarlyIniBoolean(entry->value);
+			unbufferedLog = parsed.value_or(false);
+			if (!parsed)
+				iniLoad.warnings.push_back(L"Invalid [Logging] unbuffered: " + entry->value);
+		}
+		if (const auto *entry = logging->FindGlobalSetting(L"show_warnings")) {
+			const auto parsed = Vm::ReadEarlyIniBoolean(entry->value);
+			showWarnings = parsed.value_or(true);
+			if (!parsed)
+				iniLoad.warnings.push_back(L"Invalid [Logging] show_warnings: " + entry->value);
+		}
+	}
 	huntingKeys.ReadForegroundSettings(iniLoad.document, iniLoad.warnings);
+	int autoSaveInterval = 60;
+	int fallbackScreenWidth = 0;
+	int fallbackScreenHeight = 0;
+	if (const auto *system = iniLoad.document.FindSection(L"System")) {
+		if (const auto *entry = system->FindGlobalSetting(L"settings_auto_save_interval")) {
+			const auto parsed = Vm::ReadEarlyIniInteger(entry->value);
+			if (parsed)
+				autoSaveInterval = *parsed;
+			else
+				iniLoad.warnings.push_back(L"Invalid [System] settings_auto_save_interval: " + entry->value);
+		}
+		if (const auto *entry = system->FindGlobalSetting(L"screen_width")) {
+			const auto parsed = Vm::ReadEarlyIniInteger(entry->value);
+			if (parsed)
+				fallbackScreenWidth = (*parsed < 640 || *parsed > 15360) ? 1920 : *parsed;
+			else {
+				fallbackScreenWidth = 1920;
+				iniLoad.warnings.push_back(L"Invalid [System] screen_width: " + entry->value);
+			}
+		}
+		if (const auto *entry = system->FindGlobalSetting(L"screen_height")) {
+			const auto parsed = Vm::ReadEarlyIniInteger(entry->value);
+			if (parsed)
+				fallbackScreenHeight = (*parsed < 480 || *parsed > 8640) ? 1080 : *parsed;
+			else {
+				fallbackScreenHeight = 1080;
+				iniLoad.warnings.push_back(L"Invalid [System] screen_height: " + entry->value);
+			}
+		}
+	}
 	const auto resourceColorSpace = Bunny::MigotoResourceParser::ReadDefaultColorSpace(iniLoad.document, iniLoad.warnings);
 	const auto cleanup = Bunny::DX12ConstantsVmUtils::ReadCleanupPolicy(iniLoad.document);
 	huntingKeys.ReadInputSettings(iniLoad.document, iniLoad.warnings, DX12HuntingHotkeys::Instance().NeedsInitialInputSetting());
@@ -2555,6 +2619,10 @@ bool DX12ModRuntimeLoad(
 	const bool callerOutputTracking = std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
 		[](const auto &entry) { return entry.second.callerGraphics && entry.second.hasOutputAssignment; });
 	gDX12CallerOutputGeneration.store(callerOutputTracking ? gReloadGeneration : 0, std::memory_order_release);
+	const bool verboseOverlay = huntingKeys.verboseOverlay;
+	const bool tuneEnable = huntingKeys.tuneEnable;
+	const float tuneStep = huntingKeys.tuneStep;
+	const auto perfInterval = huntingKeys.monitorPerformanceInterval;
 	DX12HuntingHotkeys::Instance().Install(std::move(huntingKeys), DX12HuntingHotkeys::KeyDown, controllerReader, gReloadGeneration);
 	InterlockedExchange64(
 		reinterpret_cast<volatile LONG64*>(&gShaderOverrideNegativeCacheGeneration),
@@ -2587,6 +2655,11 @@ bool DX12ModRuntimeLoad(
 	ReleaseSRWLockExclusive(&gModLock);
 	computeBindings.unlock();
 	discardedSrvViews.clear();
+	DX12UserConfigSave::AutoSaveIntervalSeconds = autoSaveInterval;
+	DX12VmFrameVariablesUtils::SetFallbackScreenSize(fallbackScreenWidth, fallbackScreenHeight);
+	DX12OverlayStatusState::SetShowWarnings(showWarnings);
+	DX12DiagLog::SetUnbuffered(unbufferedLog);
+	DX12ProfilingHud::SetRefreshIntervalSeconds(perfInterval.value_or(0.0f));
 	bool mcpEnabled = false;
 	iniLoad.document.GetBool(L"System", L"mcp_enabled", &mcpEnabled);
 	DX12Mcp::Configure(mcpEnabled);
@@ -2594,7 +2667,7 @@ bool DX12ModRuntimeLoad(
 	DX12McpMonitor::Emit(DX12McpMonitor::Kind::Info, "mod_config_loaded");
 	int bufferHashLifetime = -1;
 	iniLoad.document.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &bufferHashLifetime);
-	DX12HuntApplyConfiguration(configuredHunting, bufferHashLifetime);
+	DX12HuntApplyConfiguration(configuredHunting, bufferHashLifetime, verboseOverlay, tuneEnable, tuneStep);
 	ClearPreSkinRuntimeState();
 	DX12ConfigureNativePaletteTracking(nativePaletteTracking &&
 		DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinProbe), gpuPaletteHistory);

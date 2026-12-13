@@ -36,6 +36,19 @@ public:
 		double cursorHotspotY = 0.0;
 	};
 
+	static void SetFallbackScreenSize(int width, int height)
+	{
+		if (width > 0 && (width < 640 || width > 15360))
+			width = 1920;
+		if (height > 0 && (height < 480 || height > 8640))
+			height = 1080;
+		fallbackScreenWidth.store(width, std::memory_order_relaxed);
+		fallbackScreenHeight.store(height, std::memory_order_relaxed);
+	}
+
+	static int FallbackScreenWidth() { return fallbackScreenWidth.load(std::memory_order_relaxed); }
+	static int FallbackScreenHeight() { return fallbackScreenHeight.load(std::memory_order_relaxed); }
+
 	static unsigned ReadEffectiveDpi()
 	{
 		const auto dpi = sampledDpi.load(std::memory_order_relaxed);
@@ -233,7 +246,11 @@ public:
 			return frame.resWidth;
 		if (frame.rtWidth >= 640.0)
 			return frame.rtWidth;
-		return PositiveSignedDimension(GetSystemMetrics(SM_CXSCREEN));
+		const int configured = fallbackScreenWidth.load(std::memory_order_relaxed);
+		if (configured >= 640)
+			return static_cast<double>(configured);
+		const double sys = PositiveSignedDimension(GetSystemMetrics(SM_CXSCREEN));
+		return sys > 0.0 ? sys : 1920.0;
 	}
 
 	static double ResolveWindowHeight(const FrameSnapshot &frame)
@@ -244,7 +261,11 @@ public:
 			return frame.resHeight;
 		if (frame.rtHeight >= 480.0)
 			return frame.rtHeight;
-		return PositiveSignedDimension(GetSystemMetrics(SM_CYSCREEN));
+		const int configured = fallbackScreenHeight.load(std::memory_order_relaxed);
+		if (configured >= 480)
+			return static_cast<double>(configured);
+		const double sys = PositiveSignedDimension(GetSystemMetrics(SM_CYSCREEN));
+		return sys > 0.0 ? sys : 1080.0;
 	}
 
 	static double ResolveScaledCursor(double windowCoord, double screenCoord, double dimension)
@@ -278,6 +299,8 @@ public:
 	}
 private:
 	inline static std::atomic<unsigned> sampledDpi{0};
+	inline static std::atomic<int> fallbackScreenWidth{0};
+	inline static std::atomic<int> fallbackScreenHeight{0};
 };
 
 

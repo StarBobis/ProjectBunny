@@ -103,6 +103,10 @@ static int gPendingDirection = 0; // protected by gHuntLock
 static UINT64 gPresentFrames = 0;
 static int gBufferHashLifetime = -1;
 static UINT64 gLastOverlayStatsFrame = 0;
+static std::atomic<bool> gVerboseOverlay{false};
+static std::atomic<bool> gTuneEnabled{false};
+static float gTuneStep = 1.0f;
+static float gTuneValues[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 
 static HuntIaBuffer MakeIaView(
 	const char *role, UINT slot, UINT64 gpuVa, UINT size, UINT stride, UINT format)
@@ -636,14 +640,53 @@ void DX12HuntToggle()
 		SetHuntingModeLocked(migoto::ToggledHuntingMode(DX12HuntGetMode()));
 }
 
-void DX12HuntApplyConfiguration(std::optional<unsigned> configured, int bufferHashLifetime)
+void DX12HuntApplyConfiguration(
+	std::optional<unsigned> configured, int bufferHashLifetime,
+	bool verboseOverlay, bool tuneEnable, float tuneStep)
 {
 	std::lock_guard lock(gHuntingModeMutex);
 	AcquireSRWLockExclusive(&gHuntLock);
 	gBufferHashLifetime = bufferHashLifetime;
+	gTuneStep = std::isfinite(tuneStep) ? tuneStep : 1.0f;
 	ReleaseSRWLockExclusive(&gHuntLock);
+	gVerboseOverlay.store(verboseOverlay, std::memory_order_relaxed);
+	gTuneEnabled.store(tuneEnable, std::memory_order_relaxed);
 	gHuntingKeysEnabled = !configured || *configured != HUNTING_MODE_DISABLED;
 	SetHuntingModeLocked(migoto::LoadedHuntingMode(configured.value_or(DX12HuntGetMode())));
+}
+
+bool DX12HuntVerboseOverlay()
+{
+	return gVerboseOverlay.load(std::memory_order_relaxed);
+}
+
+bool DX12HuntTuneEnabled()
+{
+	return gTuneEnabled.load(std::memory_order_relaxed);
+}
+
+float DX12HuntGetTuneValue(unsigned index)
+{
+	if (index >= 4)
+		return 0.0f;
+	AcquireSRWLockShared(&gHuntLock);
+	const float value = gTuneValues[index];
+	ReleaseSRWLockShared(&gHuntLock);
+	return value;
+}
+
+void DX12HuntTuneAdjust(unsigned index, int delta)
+{
+	if (index >= 4 || !DX12HuntIsEnabled() || !gTuneEnabled.load(std::memory_order_relaxed))
+		return;
+	AcquireSRWLockExclusive(&gHuntLock);
+	gTuneValues[index] += static_cast<float>(delta) * gTuneStep;
+	const float updated = gTuneValues[index];
+	ReleaseSRWLockExclusive(&gHuntLock);
+	DX12_LOG("DX12HuntTune", "index=%u,value=%.6f", index + 1, updated);
+	wchar_t status[96];
+	swprintf_s(status, L"Value %u tuned to %.4g", index + 1, updated);
+	DX12OverlayStatusState::SetStatus(status);
 }
 
 
@@ -884,6 +927,15 @@ void DX12HuntComposeOverlayText(wchar_t *buffer, size_t bufferCount)
 		if (gVB.selectedHash) {
 			offset += swprintf_s(buffer + offset, bufferCount - offset,
 				L"%lsVB %08x", first ? L"" : L"   ", vb);
+		}
+	}
+	if (gVerboseOverlay.load(std::memory_order_relaxed) && offset + 2 < bufferCount) {
+		offset += swprintf_s(buffer + offset, bufferCount - offset,
+			L"\nMode: skip  Frame:%llu", static_cast<unsigned long long>(gPresentFrames));
+		if (gTuneEnabled.load(std::memory_order_relaxed) && offset + 2 < bufferCount) {
+			offset += swprintf_s(buffer + offset, bufferCount - offset,
+				L"  Tune:[%.3g, %.3g, %.3g, %.3g]",
+				gTuneValues[0], gTuneValues[1], gTuneValues[2], gTuneValues[3]);
 		}
 	}
 	ReleaseSRWLockShared(&gHuntLock);

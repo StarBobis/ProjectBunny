@@ -10,35 +10,43 @@
 #include <mutex>
 #include <vector>
 
-enum class DX12UiActionBits : LONG
+enum class DX12UiActionBits : LONG64
 {
-	HuntToggle = 1 << 0,
-	HuntPreviousVS = 1 << 1,
-	HuntNextVS = 1 << 2,
-	HuntPreviousPS = 1 << 3,
-	HuntNextPS = 1 << 4,
-	HuntPreviousCS = 1 << 5,
-	HuntNextCS = 1 << 6,
-	HuntPreviousIB = 1 << 7,
-	HuntNextIB = 1 << 8,
-	HuntPreviousVB = 1 << 9,
-	HuntNextVB = 1 << 10,
+	HuntToggle = 1ll << 0,
+	HuntPreviousVS = 1ll << 1,
+	HuntNextVS = 1ll << 2,
+	HuntPreviousPS = 1ll << 3,
+	HuntNextPS = 1ll << 4,
+	HuntPreviousCS = 1ll << 5,
+	HuntNextCS = 1ll << 6,
+	HuntPreviousIB = 1ll << 7,
+	HuntNextIB = 1ll << 8,
+	HuntPreviousVB = 1ll << 9,
+	HuntNextVB = 1ll << 10,
 	// Profiling HUD. Deliberately outside the hunting gate below: the HUD is
 	// useful with hunting off, and switching it on must not enable the heavy
 	// tracking that hunting implies.
-	ProfHudCycle = 1 << 11,
-	HuntReset = 1 << 12,
-	FrameAnalysis = 1 << 13,
-	ShaderDump = 1 << 14,
-	ModReload = 1 << 15,
-	ProfHudFreeze = 1 << 16,
-	HuntMarkVS = 1 << 17,
-	HuntMarkPS = 1 << 18,
-	HuntMarkCS = 1 << 19,
-	HuntMarkIB = 1 << 20,
-	HuntMarkVB = 1 << 21,
-	WipeUserConfig = 1 << 22,
-	InputToggled = 1 << 23,
+	ProfHudCycle = 1ll << 11,
+	HuntReset = 1ll << 12,
+	FrameAnalysis = 1ll << 13,
+	ShaderDump = 1ll << 14,
+	ModReload = 1ll << 15,
+	ProfHudFreeze = 1ll << 16,
+	HuntMarkVS = 1ll << 17,
+	HuntMarkPS = 1ll << 18,
+	HuntMarkCS = 1ll << 19,
+	HuntMarkIB = 1ll << 20,
+	HuntMarkVB = 1ll << 21,
+	WipeUserConfig = 1ll << 22,
+	InputToggled = 1ll << 23,
+	Tune1Up = 1ll << 24,
+	Tune1Down = 1ll << 25,
+	Tune2Up = 1ll << 26,
+	Tune2Down = 1ll << 27,
+	Tune3Up = 1ll << 28,
+	Tune3Down = 1ll << 29,
+	Tune4Up = 1ll << 30,
+	Tune4Down = 1ll << 31,
 };
 
 // Present polls these bindings even when hunting is off. Input edges survive
@@ -78,6 +86,14 @@ class DX12HuntingHotkeys
 		{ Action::ProfHudFreeze, L"freeze_performance_monitor", L"no_modifiers no_VK_DECIMAL VK_F12", false },
 		{ Action::ModReload, L"reload_config", L"no_modifiers no_VK_DECIMAL VK_F10", false },
 		{ Action::WipeUserConfig, L"wipe_user_config", L"", false },
+		{ Action::Tune1Up, L"tune1_up", L"", true },
+		{ Action::Tune1Down, L"tune1_down", L"", true },
+		{ Action::Tune2Up, L"tune2_up", L"", true },
+		{ Action::Tune2Down, L"tune2_down", L"", true },
+		{ Action::Tune3Up, L"tune3_up", L"", true },
+		{ Action::Tune3Down, L"tune3_down", L"", true },
+		{ Action::Tune4Up, L"tune4_up", L"", true },
+		{ Action::Tune4Down, L"tune4_down", L"", true },
 	};
 
 	class Chord
@@ -184,10 +200,22 @@ public:
 
 		std::optional<unsigned> configuredMode;
 		DX12AnalysisOptions::CaptureSettings capture;
+		bool verboseOverlay = false;
+		bool tuneEnable = false;
+		float tuneStep = 1.0f;
+		std::optional<float> monitorPerformanceInterval;
 		void ReadHuntingSettings(const Bunny::IniDocument &ini, std::vector<std::wstring> &warnings)
 		{
 			std::wstring text;
 			const auto *hunting = ini.FindSection(L"Hunting");
+			if (const auto *interval = hunting ? hunting->FindGlobalSetting(L"monitor_performance_interval") : nullptr) {
+				wchar_t *end = nullptr;
+				const float parsed = std::wcstof(interval->value.c_str(), &end);
+				if (end && end != interval->value.c_str() && *end == L'\0' && std::isfinite(parsed) && parsed > 0.0f)
+					monitorPerformanceInterval = parsed;
+				else
+					warnings.push_back(L"Invalid [Hunting] monitor_performance_interval: " + interval->value);
+			}
 			if (const auto *mips = hunting ? hunting->FindGlobalSetting(L"dump_mips") : nullptr) {
 				const auto enabled = MigotoCommandVmUtils::ReadEarlyIniBoolean(mips->value);
 				capture.dumpMipmaps = enabled.value_or(true);
@@ -207,6 +235,28 @@ public:
 					warnings.push_back(L"Invalid [Hunting] hunting: " + mode->value);
 			}
 			const bool registerHunting = configuredMode != HUNTING_MODE_DISABLED;
+			if (registerHunting && hunting) {
+				if (const auto *verbose = hunting->FindGlobalSetting(L"verbose_overlay")) {
+					const auto enabled = MigotoCommandVmUtils::ReadEarlyIniBoolean(verbose->value);
+					verboseOverlay = enabled.value_or(false);
+					if (!enabled)
+						warnings.push_back(L"Invalid [Hunting] verbose_overlay: " + verbose->value);
+				}
+				if (const auto *tune = hunting->FindGlobalSetting(L"tune_enable")) {
+					const auto enabled = MigotoCommandVmUtils::ReadEarlyIniBoolean(tune->value);
+					tuneEnable = enabled.value_or(false);
+					if (!enabled)
+						warnings.push_back(L"Invalid [Hunting] tune_enable: " + tune->value);
+				}
+				if (const auto *step = hunting->FindGlobalSetting(L"tune_step")) {
+					wchar_t *end = nullptr;
+					const float parsed = std::wcstof(step->value.c_str(), &end);
+					if (end && end != step->value.c_str() && *end == L'\0' && std::isfinite(parsed))
+						tuneStep = parsed;
+					else
+						warnings.push_back(L"Invalid [Hunting] tune_step: " + step->value);
+				}
+			}
 			const auto *entry = registerHunting && hunting ? hunting->FindGlobalSetting(L"repeat_rate") : nullptr;
 			if (entry) {
 				if (const auto rate = MigotoCommandVmUtils::ReadEarlyIniInteger(entry->value, configuredMode))
@@ -274,7 +324,7 @@ public:
 	}
 
 	template <class ReadKey>
-	LONG Poll(ReadKey read, ULONGLONG now, std::optional<DX12FrameInput> *sample = nullptr,
+	LONG64 Poll(ReadKey read, ULONGLONG now, std::optional<DX12FrameInput> *sample = nullptr,
 		migoto::InputWindowSource windows = {})
 	{
 		std::lock_guard lock(mutex);
@@ -287,12 +337,12 @@ public:
 			controllers.Update(now / 1000, current.ports, controllerReader);
 		migoto::VirtualKeySnapshot snapshot;
 		auto down = [&](int vk) { return snapshot.Down(vk, read); };
-		LONG actions = 0;
+		LONG64 actions = 0;
 		if (!current.toggleInput.Empty()) {
 			const bool pressed = current.toggleInput.Active(down, controllers.snapshot);
 			if (pressed && !toggleDown) {
 				inputEnabled = !inputEnabled;
-				actions |= static_cast<LONG>(Action::InputToggled);
+				actions |= static_cast<LONG64>(Action::InputToggled);
 			}
 			toggleDown = pressed;
 		}
@@ -303,7 +353,7 @@ public:
 			return actions;
 		for (size_t i = 0; i < current.chords.size(); ++i) {
 			if (current.chords[i].Pressed(down, controllers.snapshot, now, specs[i].repeatable, current.repeatRate))
-				actions |= static_cast<LONG>(specs[i].action);
+				actions |= static_cast<LONG64>(specs[i].action);
 		}
 		return actions;
 	}
@@ -328,19 +378,19 @@ public:
 		return inputEnabled ? L"Enabled mods key bindings" : L"Disabled mods key bindings";
 	}
 
-	static LONG FindAction(std::wstring_view name)
+	static LONG64 FindAction(std::wstring_view name)
 	{
 		const std::wstring key(name);
 		for (const auto &spec : specs) {
 			if (!_wcsicmp(key.c_str(), Name(spec)))
-				return static_cast<LONG>(spec.action);
+				return static_cast<LONG64>(spec.action);
 		}
-		if (!_wcsicmp(key.c_str(), L"toggle_input")) return static_cast<LONG>(Action::InputToggled);
-		if (!_wcsicmp(key.c_str(), L"F8")) return static_cast<LONG>(Action::FrameAnalysis);
-		if (!_wcsicmp(key.c_str(), L"F9")) return static_cast<LONG>(Action::ShaderDump);
-		if (!_wcsicmp(key.c_str(), L"F10")) return static_cast<LONG>(Action::ModReload);
-		if (!_wcsicmp(key.c_str(), L"F11")) return static_cast<LONG>(Action::ProfHudCycle);
-		if (!_wcsicmp(key.c_str(), L"F12")) return static_cast<LONG>(Action::ProfHudFreeze);
+		if (!_wcsicmp(key.c_str(), L"toggle_input")) return static_cast<LONG64>(Action::InputToggled);
+		if (!_wcsicmp(key.c_str(), L"F8")) return static_cast<LONG64>(Action::FrameAnalysis);
+		if (!_wcsicmp(key.c_str(), L"F9")) return static_cast<LONG64>(Action::ShaderDump);
+		if (!_wcsicmp(key.c_str(), L"F10")) return static_cast<LONG64>(Action::ModReload);
+		if (!_wcsicmp(key.c_str(), L"F11")) return static_cast<LONG64>(Action::ProfHudCycle);
+		if (!_wcsicmp(key.c_str(), L"F12")) return static_cast<LONG64>(Action::ProfHudFreeze);
 		return 0;
 	}
 

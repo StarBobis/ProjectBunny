@@ -32,9 +32,15 @@ bool DX12HuntShouldSkipDraw(
 	INT baseVertex);
 bool DX12HuntShouldSkipDispatch(ID3D12GraphicsCommandList *commandList);
 unsigned DX12HuntGetMode();
-void DX12HuntApplyConfiguration(std::optional<unsigned> configured, int bufferHashLifetime = -1);
+void DX12HuntApplyConfiguration(
+	std::optional<unsigned> configured, int bufferHashLifetime = -1,
+	bool verboseOverlay = false, bool tuneEnable = false, float tuneStep = 1.0f);
 bool DX12HuntIsEnabled();
 bool DX12HuntNeedsHotPath();
+bool DX12HuntVerboseOverlay();
+bool DX12HuntTuneEnabled();
+float DX12HuntGetTuneValue(unsigned index);
+void DX12HuntTuneAdjust(unsigned index, int delta);
 void DX12HuntToggle();
 void DX12HuntOnPresent();
 void DX12HuntPreviousVS();
