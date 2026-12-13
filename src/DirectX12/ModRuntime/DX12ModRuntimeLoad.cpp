@@ -3983,6 +3983,8 @@ bool DX12ModRuntimeLoad(
 	const bool verboseOverlay = huntingKeys.verboseOverlay;
 	const bool tuneEnable = huntingKeys.tuneEnable;
 	const float tuneStep = huntingKeys.tuneStep;
+	const auto markingMode = huntingKeys.markingMode;
+	const uint32_t markingActions = huntingKeys.markingActions;
 	const auto perfInterval = huntingKeys.monitorPerformanceInterval;
 	DX12HuntingHotkeys::Instance().Install(std::move(huntingKeys), DX12HuntingHotkeys::KeyDown, controllerReader, gReloadGeneration);
 	InterlockedExchange64(
@@ -4028,7 +4030,8 @@ bool DX12ModRuntimeLoad(
 	DX12McpMonitor::Emit(DX12McpMonitor::Kind::Info, "mod_config_loaded");
 	int bufferHashLifetime = -1;
 	iniLoad.document.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &bufferHashLifetime);
-	DX12HuntApplyConfiguration(configuredHunting, bufferHashLifetime, verboseOverlay, tuneEnable, tuneStep);
+	DX12HuntApplyConfiguration(configuredHunting, bufferHashLifetime, verboseOverlay, tuneEnable, tuneStep,
+		markingMode, markingActions);
 	ClearPreSkinRuntimeState();
 	DX12ConfigureNativePaletteTracking(nativePaletteTracking &&
 		DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinProbe), gpuPaletteHistory);
@@ -5010,4 +5013,39 @@ void BuildDx12CompiledShaderOverridePlans(
 			&plan);
 		(*compiledPlans)[item.second.section] = std::move(plan);
 	}
+}
+
+bool DX12ModReloadShaderFixesOnly()
+{
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	if (gShaderFixIndex.directory.empty()) {
+		ReleaseSRWLockExclusive(&gModLock);
+		DX12OverlayStatusState::SetWarning(L"Reload ShaderFixes skipped: override_directory is empty");
+		return false;
+	}
+	for (auto &stage : gShaderFixIndex.hashes)
+		stage.clear();
+	gShaderFixIndex.scanError.clear();
+	gShaderFixIndex.Scan();
+	++gReloadGeneration;
+	InterlockedExchange64(
+		reinterpret_cast<volatile LONG64 *>(&gShaderOverrideNegativeCacheGeneration),
+		static_cast<LONG64>(gReloadGeneration));
+	for (auto &item : gPsoRecords) {
+		gShaderFixIndex.PrepareReload(item.second.previousReplacement, item.second.replacement, true);
+		item.second.replacementNoopGeneration = 0;
+	}
+	const bool hasAnyShaderFix = gShaderFixIndex.HasCandidates();
+	const bool hasRegexFixes = !gShaderRegexes.empty();
+	gHasShaderFixCandidates.store(hasRegexFixes || hasAnyShaderFix || !gShaderOverrides.empty(), std::memory_order_release);
+	if (hasAnyShaderFix)
+		DX12HotPathState::augmentedRootActive.store(true, std::memory_order_release);
+	const UINT64 gen = gReloadGeneration;
+	ReleaseSRWLockExclusive(&gModLock);
+	DX12HotPathState::Update();
+	DX12CommandListRuntime::BumpTrackingGeneration();
+	DX12_LOG("DX12ModReloadShaderFixes", "\"status\":\"ok\",\"generation\":%llu,\"hasFixes\":%s",
+		static_cast<unsigned long long>(gen), hasAnyShaderFix ? "true" : "false");
+	DX12OverlayStatusState::SetTemporary(L"Reloaded ShaderFixes", 2000);
+	return true;
 }

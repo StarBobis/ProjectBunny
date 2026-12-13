@@ -207,10 +207,11 @@ ID3D12PipelineState *DX12CommandListStateCapture::PipelineState(
 	ID3D12PipelineState *pipelineState)
 {
 	const UINT64 generation = DX12ModGetReloadGenerationFast();
+	const bool showOriginal = DX12HuntIsShowingOriginal();
 	std::shared_ptr<const DX12BinaryPipeline> replacement;
 	bool retryBinding = false;
 	unsigned explicitStages = 0;
-	if (pipelineState && DX12ModHasShaderFixes()) {
+	if (pipelineState && !showOriginal && DX12ModHasShaderFixes()) {
 		DX12_PROF_STAGE_SCOPE(PsoCacheLookup);
 		replacement = DX12ModGetReplacementPipelineState(pipelineState, &retryBinding, &explicitStages);
 	}

@@ -458,3 +458,17 @@ void DX12AcquireShaderFixSnapshotLock(ID3D12PipelineState *pipelineState)
 		ReleaseSRWLockExclusive(&gModLock);
 	}
 }
+
+bool DX12ModFindShaderRegexPatchBytes(UINT64 hash, std::vector<uint8_t> &outBytes)
+{
+	outBytes.clear();
+	if (!hash)
+		return false;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const auto it = shaderMatches.find(hash);
+	if (it != shaderMatches.end() && it->second.patch && !it->second.patch->bytes.empty()) {
+		outBytes.assign(it->second.patch->bytes.begin(), it->second.patch->bytes.end());
+	}
+	ReleaseSRWLockShared(&gModLock);
+	return !outBytes.empty();
+}

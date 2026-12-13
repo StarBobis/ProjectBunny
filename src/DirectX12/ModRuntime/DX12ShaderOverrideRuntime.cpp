@@ -3329,3 +3329,191 @@ void DX12ModClearIaReplacementRuntimeCaches()
 	ClearShaderOverrideNegativeCache();
 	ClearCompiledPsoPlans();
 }
+
+namespace {
+
+struct HuntMarkingPsoEntry {
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> pink;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> zero;
+	bool pinkAttempted = false;
+	bool zeroAttempted = false;
+};
+
+struct HuntMarkingShaderKey {
+	bool isPink = false;
+	bool isSm6 = false;
+	UINT numRenderTargets = 0;
+
+	bool operator==(const HuntMarkingShaderKey &) const = default;
+};
+
+struct HuntMarkingShaderKeyHash {
+	size_t operator()(const HuntMarkingShaderKey &k) const noexcept
+	{
+		return (static_cast<size_t>(k.numRenderTargets) << 2) |
+			(static_cast<size_t>(k.isSm6 ? 1 : 0) << 1) |
+			static_cast<size_t>(k.isPink ? 1 : 0);
+	}
+};
+
+std::mutex gHuntMarkingMutex;
+std::unordered_map<ID3D12PipelineState *, HuntMarkingPsoEntry> gHuntMarkingPsoCache;
+std::unordered_map<HuntMarkingShaderKey, std::vector<unsigned char>, HuntMarkingShaderKeyHash> gHuntMarkingShaderCache;
+
+bool EnsureHuntMarkingPixelShader(bool isPink, bool isSm6, UINT numRenderTargets, std::vector<unsigned char> &outBytes)
+{
+	outBytes.clear();
+	if (numRenderTargets == 0 || numRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
+		return false;
+	const HuntMarkingShaderKey key{ isPink, isSm6, numRenderTargets };
+	{
+		std::lock_guard lock(gHuntMarkingMutex);
+		const auto it = gHuntMarkingShaderCache.find(key);
+		if (it != gHuntMarkingShaderCache.end()) {
+			outBytes = it->second;
+			return !outBytes.empty();
+		}
+	}
+
+	std::string hlsl = "struct HuntOut {\n";
+	for (UINT i = 0; i < numRenderTargets; ++i)
+		hlsl += "  float4 c" + std::to_string(i) + " : SV_Target" + std::to_string(i) + ";\n";
+	hlsl += "};\nHuntOut main() {\n  HuntOut o;\n";
+	const char *color = isPink ? "float4(1.0, 0.0, 1.0, 1.0)" : "float4(0.0, 0.0, 0.0, 0.0)";
+	for (UINT i = 0; i < numRenderTargets; ++i)
+		hlsl += "  o.c" + std::to_string(i) + " = " + color + ";\n";
+	hlsl += "  return o;\n}\n";
+
+	std::vector<unsigned char> compiled;
+	if (isSm6) {
+		std::string diag;
+		auto bc = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+			hlsl, isPink ? L"hunt_pink_ps.hlsl" : L"hunt_zero_ps.hlsl", "ps_6_0", diag);
+		if (bc && bc.data && bc.size) {
+			const auto *p = static_cast<const unsigned char *>(bc.data);
+			compiled.assign(p, p + bc.size);
+		}
+	} else {
+		Microsoft::WRL::ComPtr<ID3DBlob> blob, err;
+		if (SUCCEEDED(D3DCompile(hlsl.data(), hlsl.size(), isPink ? "hunt_pink_ps.hlsl" : "hunt_zero_ps.hlsl",
+				nullptr, nullptr, "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err)) && blob) {
+			const auto *p = static_cast<const unsigned char *>(blob->GetBufferPointer());
+			compiled.assign(p, p + blob->GetBufferSize());
+		}
+	}
+
+	{
+		std::lock_guard lock(gHuntMarkingMutex);
+		gHuntMarkingShaderCache[key] = compiled;
+	}
+	outBytes = std::move(compiled);
+	return !outBytes.empty();
+}
+
+} // namespace
+
+void DX12ModForgetHuntMarkingPipeline(ID3D12PipelineState *pipeline)
+{
+	if (!pipeline)
+		return;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> dropPink, dropZero;
+	{
+		std::lock_guard lock(gHuntMarkingMutex);
+		const auto it = gHuntMarkingPsoCache.find(pipeline);
+		if (it != gHuntMarkingPsoCache.end()) {
+			dropPink = std::move(it->second.pink);
+			dropZero = std::move(it->second.zero);
+			gHuntMarkingPsoCache.erase(it);
+		}
+	}
+}
+
+void DX12ModClearHuntMarkingPipelines()
+{
+	std::unordered_map<ID3D12PipelineState *, HuntMarkingPsoEntry> dropped;
+	{
+		std::lock_guard lock(gHuntMarkingMutex);
+		dropped.swap(gHuntMarkingPsoCache);
+	}
+}
+
+ID3D12PipelineState *DX12ModGetHuntMarkingPipeline(ID3D12PipelineState *gamePso, DX12HuntMarkingMode mode)
+{
+	if (!gamePso || (mode != DX12HuntMarkingMode::Pink && mode != DX12HuntMarkingMode::Zero))
+		return nullptr;
+	auto *unwrapped = DX12WrapperRuntimeUtils::UnwrapPipelineState(gamePso);
+	if (!unwrapped)
+		return nullptr;
+	const bool isPink = mode == DX12HuntMarkingMode::Pink;
+	{
+		std::lock_guard lock(gHuntMarkingMutex);
+		const auto it = gHuntMarkingPsoCache.find(unwrapped);
+		if (it != gHuntMarkingPsoCache.end()) {
+			if (isPink && it->second.pinkAttempted)
+				return it->second.pink.Get();
+			if (!isPink && it->second.zeroAttempted)
+				return it->second.zero.Get();
+		}
+	}
+
+	DX12StoredPso snapshot;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+	bool validGraphics = false;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	const auto found = gPsoRecords.find(unwrapped);
+	if (found != gPsoRecords.end() && found->second.kind == DX12PsoKind::Graphics &&
+		found->second.device && found->second.graphicsDesc.NumRenderTargets > 0) {
+		CopyPsoCreationSnapshot(found->second, &snapshot);
+		device = snapshot.device;
+		root = snapshot.graphicsRootSignature;
+		validGraphics = true;
+	}
+	ReleaseSRWLockShared(&gModLock);
+
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> created;
+	if (validGraphics && device) {
+		std::string model;
+		bool isSm6 = false;
+		const D3D12_SHADER_BYTECODE &refShader = snapshot.graphicsDesc.PS.pShaderBytecode && snapshot.graphicsDesc.PS.BytecodeLength ?
+			snapshot.graphicsDesc.PS : snapshot.graphicsDesc.VS;
+		if (dx12_shader_parse::GetShaderModelFromBytes(refShader.pShaderBytecode, refShader.BytecodeLength, &model) &&
+			model.size() >= 5 && model[3] == '6') {
+			isSm6 = true;
+		}
+		std::vector<unsigned char> psBytes;
+		if (EnsureHuntMarkingPixelShader(isPink, isSm6, snapshot.graphicsDesc.NumRenderTargets, psBytes)) {
+			auto desc = snapshot.graphicsDesc;
+			desc.PS = { psBytes.data(), psBytes.size() };
+			desc.CachedPSO = {};
+			desc.BlendState.AlphaToCoverageEnable = FALSE;
+			desc.BlendState.IndependentBlendEnable = FALSE;
+			for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+				desc.BlendState.RenderTarget[i].BlendEnable = FALSE;
+				desc.BlendState.RenderTarget[i].LogicOpEnable = FALSE;
+				desc.BlendState.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+			}
+			DX12CreateDerivedGraphicsPipeline(snapshot, desc, created.GetAddressOf());
+		}
+	}
+
+	ID3D12PipelineState *result = nullptr;
+	{
+		std::lock_guard lock(gHuntMarkingMutex);
+		auto &entry = gHuntMarkingPsoCache[unwrapped];
+		if (isPink) {
+			if (!entry.pinkAttempted) {
+				entry.pink = std::move(created);
+				entry.pinkAttempted = true;
+			}
+			result = entry.pink.Get();
+		} else {
+			if (!entry.zeroAttempted) {
+				entry.zero = std::move(created);
+				entry.zeroAttempted = true;
+			}
+			result = entry.zero.Get();
+		}
+	}
+	return result;
+}

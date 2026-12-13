@@ -172,6 +172,13 @@ public:
 			return;
 		}
 
+		if (DX12HuntIsShowingOriginal()) {
+			if (huntEnabled && DX12HuntIsEnabled())
+				RecordHuntDraw(commandList, draw);
+			ExecuteHuntDrawAction(commandList, runtimeState, draw, callbacks, DX12HuntDrawAction::Original);
+			return;
+		}
+
 		// A compiled NoopNeverMatches decision is a PSO-level proof that no
 		// draw on this PSO can reach an override.  Keep that decision at the
 		// SetPipelineState/draw boundary instead of paying the DX11-style
@@ -222,7 +229,9 @@ public:
 		if (DX12HotPathState::skipBindings && huntEnabled && !needsModWork) {
 			DX12_PROF_COUNT("FastForward");
 			RecordHuntDraw(commandList, draw);
-			if (ShouldSkipHuntDraw(commandList, draw)) {
+			const auto huntAction = GetHuntDrawAction(commandList, draw);
+			if (huntAction != DX12HuntDrawAction::Normal) {
+				ExecuteHuntDrawAction(commandList, runtimeState, draw, callbacks, huntAction);
 				return;
 			}
 			DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw);
@@ -240,10 +249,13 @@ public:
 		if (shouldRecordBindingEvents)
 			RecordBindingDraw(commandList, draw);
 		if (huntEnabled) {
-			// Keep bindings active while Hunting suppresses their draws.
+			// Keep bindings active while Hunting suppresses or marks their draws.
 			RecordHuntDraw(commandList, draw);
-			if (ShouldSkipHuntDraw(commandList, draw))
+			const auto huntAction = GetHuntDrawAction(commandList, draw);
+			if (huntAction != DX12HuntDrawAction::Normal) {
+				ExecuteHuntDrawAction(commandList, runtimeState, draw, callbacks, huntAction);
 				return;
+			}
 		}
 		if (!needsModWork) {
 			DX12_PROF_COUNT("FastForward");
@@ -280,6 +292,67 @@ public:
 				commandList, draw, *runtimeState, callbacks,
 				residentDrawDecision, flagsWord))
 			return;
+		DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw);
+	}
+
+	static DX12HuntDrawAction GetHuntDrawAction(
+		ID3D12GraphicsCommandList *commandList,
+		const DX12IaDrawInvocation &draw)
+	{
+		return DX12HuntGetDrawAction(
+			commandList, draw.indexed,
+			draw.indexed ? 0 : draw.vertexCount,
+			draw.indexed ? draw.indexCount : 0,
+			draw.indexed ? 0 : draw.firstVertex,
+			draw.indexed ? draw.firstIndex : 0,
+			draw.indexed ? draw.baseVertex : 0);
+	}
+
+	static void ExecuteHuntDrawAction(
+		ID3D12GraphicsCommandList *commandList,
+		DX12SimulateContext *runtimeState,
+		const DX12IaDrawInvocation &draw,
+		const DX12IaReplacementExecutorCallbacks &callbacks,
+		DX12HuntDrawAction action)
+	{
+		if (action == DX12HuntDrawAction::Skip)
+			return;
+		DX12SimulateContext *state = runtimeState ? runtimeState :
+			DX12CommandListRuntime::GetStatePtrFast(commandList);
+		if (action == DX12HuntDrawAction::Original) {
+			ID3D12PipelineState *restorePso = nullptr;
+			if (state && state->boundReplacement && state->boundGamePipeline) {
+				restorePso = state->BoundPipeline();
+				DX12InternalReplayScope replay;
+				commandList->SetPipelineState(state->boundGamePipeline);
+			}
+			DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw, false);
+			if (restorePso) {
+				DX12InternalReplayScope replay;
+				commandList->SetPipelineState(restorePso);
+			}
+			return;
+		}
+		if (action == DX12HuntDrawAction::Pink || action == DX12HuntDrawAction::Zero) {
+			ID3D12PipelineState *gamePso = state ?
+				(state->boundGamePipeline ? state->boundGamePipeline : state->pipelineState) : nullptr;
+			ID3D12PipelineState *markPso = DX12ModGetHuntMarkingPipeline(
+				gamePso, action == DX12HuntDrawAction::Pink ? DX12HuntMarkingMode::Pink : DX12HuntMarkingMode::Zero);
+			if (!markPso)
+				return; // Fallback to skip when a marking PSO cannot be derived (e.g. depth-only pass).
+			ID3D12PipelineState *restorePso = state ? state->BoundPipeline() : gamePso;
+			DX12RetainRecordedPipelineObject(commandList, state, markPso);
+			{
+				DX12InternalReplayScope replay;
+				commandList->SetPipelineState(markPso);
+			}
+			DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw, false);
+			if (restorePso) {
+				DX12InternalReplayScope replay;
+				commandList->SetPipelineState(restorePso);
+			}
+			return;
+		}
 		DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw);
 	}
 

@@ -498,12 +498,21 @@ DX12 的分阶段执行器（`src/DirectX12/Config/DX12CpuCommandLists.h`）在�
 
 | 操作 | 状态 |
 | --- | --- |
-| `dump` 直接指定绑定槽或资源区间 | 未实现（命名资源 `dump` 已支持） |
-| `[Filter*]` 与运行时 INI dHash 匹配、`SnapshotInitial/OriginalTextures` | 未实现（MCP `dx12_texture_dhash` 可采样） |
+| `dump` 直接指定绑定槽、池槽或资源区间 | 待 F15 补齐（命名资源 `dump` 已支持） |
 
 ---
 
-## 7. 重载与同步
+## 7. 重载、Hunting 与同步
+
+### 7.0 Hunting 完整配置与热键
+
+`[Hunting]` 完整支持以下多目标导航、标记模式、标记动作与热重载项（源码：`src/DirectX12/Config/DX12HuntingHotkeys.h`、`src/DirectX12/ShaderTools/DX12ShaderHunt.cpp`）：
+
+- **同时多目标锁定**：VS、PS、CS、GS、DS、HS、IB、VB、RT 各自独立维护候选与当前选中项，可同时选中多类目标并按 `done_hunting`（小键盘 `+`）统一清空；未激活任何类别时保持零额外遍历开销。支持 `previous_geometryshader`/`next_geometryshader`/`mark_geometryshader`、`previous_domainshader`/`next_domainshader`/`mark_domainshader`、`previous_hullshader`/`next_hullshader`/`mark_hullshader`、`previous_rendertarget`/`next_rendertarget`/`mark_rendertarget` 及 `previous_vertexbuffer_slot`/`next_vertexbuffer_slot`（按 `vb0`–`vb31` 单槽过滤 VB）。
+- **`marking_mode` 与 `next_marking_mode`**：支持 `skip`（跳过绘制/派发）、`original`（跳过 ShaderFix/覆盖直通原着色器）、`pink`（派生无混合洋红 `(1,0,1,1)` 像素着色器 PSO 渲染）、`mono`（正常渲染不跳过）、`zero`（派生无混合全零 `(0,0,0,0)` 像素着色器 PSO 渲染）；F10 重载时若 INI 中 `marking_mode` 未修改则保留运行期循环状态（与 DX11 一致）。
+- **`marking_actions`**：支持 `clipboard`、`hlsl`（将 DXBC SM4/SM5 反编译到 `ShaderFixes/<hash>-<stage>_replace.txt`）、`asm`（导出 `.txt` 汇编或 DXIL）、`regex`（存在 `ShaderRegex` 补丁时导出补丁后字节码）、`mono_snapshot`（在下次 Present 叠字合成前捕获后缓冲 JPEG）与 `snapshot_if_pink`（仅 `marking_mode = pink` 时触发快照），默认 `clipboard hlsl`。
+- **`show_original`**：长按直通键（支持在 `hunting = 2` 软关闭时生效），按下期间跳过图形/计算 ShaderFix、`ShaderOverride`/`ShaderRegex`、Present 覆盖与间接绘制修改，松开即恢复。
+- **`reload_fixes`**：仅重新扫描并热重载 `override_directory` 中的 `ShaderFixes`，递增管线重载代次而不重新解析 `d3dx.ini`、也不重置 `[Constants]` 运行时标量、资源池与 Preset。
 
 ### 7.1 配置重载
 

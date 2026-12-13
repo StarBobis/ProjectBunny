@@ -63,6 +63,7 @@ static void RetirePipeline(ID3D12PipelineState *pipeline, UINT64 index)
 	DX12ForgetPsoRootSignature(index, pipeline);
 	ReleaseStoredPso(&previous);
 	DX12ForgetDirectDrawVariants(pipeline, index);
+	DX12ModForgetHuntMarkingPipeline(pipeline);
 }
 
 void DX12DiscardUntrackedPipeline(ID3D12PipelineState *pipeline, UINT64 index)

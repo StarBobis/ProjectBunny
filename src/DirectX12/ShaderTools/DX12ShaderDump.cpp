@@ -12,6 +12,7 @@
 #include <wrl/wrappers/corewrappers.h>
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
+#include "Presentation/DX12SwapChainQueues.h"
 #include "DX12ShaderModelParse.h"
 #include "DX12DxbcDisassembly.h"
 #include "DX12ShaderReflection.h"
@@ -2078,4 +2079,209 @@ void DX12DumpCapturedFrameShaders()
 		return;
 	}
 	CloseHandle(thread);
+}
+
+bool DX12HuntDumpMarkedShader(const char *stage, UINT64 hash, uint32_t markingActions, std::wstring *outSummary)
+{
+	if (!stage || !*stage || !hash || !(markingActions & DX12HuntMarkingAction::DumpMask))
+		return false;
+
+	bool patchCbOffsets = false;
+	std::wstring dir = DX12GetShaderFixesDirectory(&patchCbOffsets);
+	if (dir.empty()) {
+		if (outSummary)
+			*outSummary = L"override_directory is empty";
+		return false;
+	}
+	std::error_code dirError;
+	std::filesystem::create_directories(dir, dirError);
+	if (dirError) {
+		if (outSummary)
+			*outSummary = L"failed to create ShaderFixes directory";
+		return false;
+	}
+
+	ShaderRecord record;
+	{
+		AcquireSRWLockShared(&gDumpLock);
+		const auto it = gShaders.find(MakeShaderKey(stage, hash));
+		if (it != gShaders.end())
+			record = it->second;
+		ReleaseSRWLockShared(&gDumpLock);
+	}
+	if (record.bytecode.empty()) {
+		if (outSummary)
+			*outSummary = L"shader bytecode not found";
+		return false;
+	}
+
+	if (markingActions & DX12HuntMarkingAction::Regex) {
+		std::vector<uint8_t> patchedBytes;
+		if (DX12ModFindShaderRegexPatchBytes(hash, patchedBytes) && !patchedBytes.empty())
+			record.bytecode = std::move(patchedBytes);
+	}
+
+	bool wroteAny = false;
+	bool skipped = false;
+	const bool isDxil = ShaderIsDXIL(record);
+	const bool wantAsm = (markingActions & DX12HuntMarkingAction::Asm) != 0;
+	const bool wantHlsl = (markingActions & DX12HuntMarkingAction::Hlsl) != 0;
+	const bool wantRegex = (markingActions & DX12HuntMarkingAction::Regex) != 0;
+
+	if (wantAsm || (wantRegex && !wantHlsl) || (wantHlsl && isDxil)) {
+		if (WriteShaderDisassemblyFileWithSuffix(dir.c_str(), record, L".txt", patchCbOffsets, skipped))
+			wroteAny = true;
+	}
+	if (wantHlsl && !isDxil) {
+		DX12ShaderExportConfig cfg = DX12GetShaderExportConfig();
+		if (cfg.exportHlsl <= 0)
+			cfg.exportHlsl = 1;
+		cfg.patchCbOffsets = patchCbOffsets;
+		if (WriteShaderHlslFile(dir.c_str(), record, cfg, dir, skipped))
+			wroteAny = true;
+	}
+	if (outSummary) {
+		if (wroteAny)
+			*outSummary = skipped ? L"already exists in ShaderFixes" : L"dumped to ShaderFixes";
+		else
+			*outSummary = L"dump failed";
+	}
+	return wroteAny;
+}
+
+bool DX12HuntWriteSnapshotJpeg(IDXGISwapChain *swapChain, const std::wstring &fullPath)
+{
+	if (!swapChain || fullPath.empty())
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+	queue.Attach(DX12SwapChainQueues::Acquire(swapChain));
+	if (!queue)
+		return false;
+
+	UINT backIndex = 0;
+	Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
+	if (SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&chain3))) && chain3)
+		backIndex = chain3->GetCurrentBackBufferIndex();
+	Microsoft::WRL::ComPtr<ID3D12Resource> backBuffer;
+	if (FAILED(swapChain->GetBuffer(backIndex, IID_PPV_ARGS(&backBuffer))) || !backBuffer)
+		return false;
+
+	ID3D12Resource *rawBack = DX12WrapperRuntimeUtils::UnwrapResource(backBuffer.Get());
+	ID3D12CommandQueue *rawQueue = static_cast<ID3D12CommandQueue *>(DX12Wrapper::Unwrap(queue.Get()));
+	if (!rawBack || !rawQueue)
+		return false;
+
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	if (FAILED(rawBack->GetDevice(IID_PPV_ARGS(&device))) || !device)
+		return false;
+	const D3D12_RESOURCE_DESC desc = rawBack->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width == 0 || desc.Height == 0)
+		return false;
+
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+	UINT numRows = 0;
+	UINT64 rowSize = 0;
+	UINT64 totalBytes = 0;
+	device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &numRows, &rowSize, &totalBytes);
+	if (!totalBytes || totalBytes > SIZE_MAX)
+		return false;
+
+	D3D12_HEAP_PROPERTIES readbackHeap{};
+	readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
+	D3D12_RESOURCE_DESC bufDesc{};
+	bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	bufDesc.Width = totalBytes;
+	bufDesc.Height = 1;
+	bufDesc.DepthOrArraySize = 1;
+	bufDesc.MipLevels = 1;
+	bufDesc.SampleDesc.Count = 1;
+	bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+	Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+	if (FAILED(device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))))
+		return false;
+	Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList;
+	Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+	if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+		FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&cmdList))) ||
+		FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+		return false;
+
+	D3D12_RESOURCE_BARRIER toCopy{};
+	toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	toCopy.Transition = { rawBack, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE };
+	cmdList->ResourceBarrier(1, &toCopy);
+
+	D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+	dstLoc.pResource = readback.Get();
+	dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	dstLoc.PlacedFootprint = footprint;
+	D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+	srcLoc.pResource = rawBack;
+	srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	srcLoc.SubresourceIndex = 0;
+	cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+	std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+	cmdList->ResourceBarrier(1, &toCopy);
+	if (FAILED(cmdList->Close()))
+		return false;
+
+	{
+		DX12InternalReplayScope replay;
+		ID3D12CommandList *lists[1] = { cmdList.Get() };
+		rawQueue->ExecuteCommandLists(1, lists);
+		if (FAILED(rawQueue->Signal(fence.Get(), 1)))
+			return false;
+	}
+	if (fence->GetCompletedValue() < 1) {
+		HANDLE evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		if (!evt)
+			return false;
+		const HRESULT hr = fence->SetEventOnCompletion(1, evt);
+		if (SUCCEEDED(hr))
+			WaitForSingleObject(evt, 5000);
+		CloseHandle(evt);
+		if (FAILED(hr) || fence->GetCompletedValue() < 1)
+			return false;
+	}
+
+	const D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(totalBytes) };
+	const D3D12_RANGE noWrite{};
+	void *mapped = nullptr;
+	if (FAILED(readback->Map(0, &readRange, &mapped)) || !mapped)
+		return false;
+
+	bool ok = false;
+	{
+		ComScope apartment;
+		if (apartment) {
+			const UINT64 pitch = footprint.Footprint.RowPitch;
+			const UINT64 sliceBytes = UINT64(desc.Height - 1) * pitch + rowSize;
+			if (footprint.Offset + sliceBytes <= totalBytes && sliceBytes <= UINT_MAX) {
+				const DirectX::Image image{ static_cast<size_t>(desc.Width), desc.Height, desc.Format,
+					static_cast<size_t>(pitch), static_cast<size_t>(sliceBytes),
+					static_cast<uint8_t *>(mapped) + footprint.Offset };
+				DirectX::Blob jpeg;
+				if (SUCCEEDED(DirectX::SaveToWICMemory(image, DirectX::WIC_FLAGS_NONE,
+						DirectX::GetWICCodec(DirectX::WIC_CODEC_JPEG), jpeg)) && jpeg.GetBufferSize()) {
+					std::error_code dirError;
+					const auto parent = std::filesystem::path(fullPath).parent_path();
+					if (!parent.empty())
+						std::filesystem::create_directories(parent, dirError);
+					migoto::StagedFile staged;
+					FILE *file = nullptr;
+					if (staged.Open(&file, fullPath, _wfopen_s, L"wbx") == 0) {
+						const bool written = fwrite(jpeg.GetBufferPointer(), 1, jpeg.GetBufferSize(), file) == jpeg.GetBufferSize();
+						if (fclose(file) == 0 && written)
+							ok = (staged.Replace(fullPath) == ERROR_SUCCESS);
+					}
+				}
+			}
+		}
+	}
+	readback->Unmap(0, &noWrite);
+	return ok;
 }

@@ -619,6 +619,7 @@ public:
 			// guarantee intact - nothing is ever created from this path - while
 			// still letting the HUD be read in a session with no mod loaded.
 			DX12_DIAG_QPC_RESET(sliceBegin);
+			DX12HuntCapturePendingSnapshot(swapChain);
 			if (!composed && !presentCall.overlayDrawn && !DX12IsAutoOverlaySuppressedForCurrentPresent() &&
 				DX12NativeOverlayReady(swapChain))
 				DX12PresentOverlayCompose(swapChain);
@@ -664,6 +665,7 @@ public:
 		const bool dumpShaders = DX12ShaderDumpEndCapture();
 		DX12_PROF_ADD_US("Present.capture_bookkeeping", DX12_DIAG_ELAPSED_US(sliceBegin));
 		DX12_DIAG_QPC_RESET(sliceBegin);
+		DX12HuntCapturePendingSnapshot(swapChain);
 		// Every overlay source for this frame - the mod [Present] custom
 		// elements, the hunting text, transient notices and the profiling HUD -
 		// is composed into ONE command list and submitted with ONE
@@ -1085,6 +1087,24 @@ public:
 					DX12ExecuteIndirectRuntime::ObserveRootChanges(unwrappedCommandSignature, state, trackCompute);
 			}
 		};
+		if (DX12HuntIsShowingOriginal() && !DX12InternalReplayState::IsActive()) {
+			ID3D12PipelineState *restorePso = nullptr;
+			if (state.boundReplacement && state.boundGamePipeline) {
+				restorePso = state.BoundPipeline();
+				DX12InternalReplayScope replay;
+				commandList->SetPipelineState(state.boundGamePipeline);
+			}
+			DX12ExecuteIndirectRuntime::Execute(
+				commandList, unwrappedCommandSignature, type == DrawCall::DispatchIndirect,
+				maxCommandCount, unwrappedArgumentBuffer, argumentBufferOffset,
+				unwrappedCountBuffer, countBufferOffset,
+				original ? original : DirectExecuteIndirect);
+			if (restorePso) {
+				DX12InternalReplayScope replay;
+				commandList->SetPipelineState(restorePso);
+			}
+			return;
+		}
 		if (type != DrawCall::Invalid && !DX12InternalReplayState::IsActive()) {
 			const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
 			const bool overrides = (flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;

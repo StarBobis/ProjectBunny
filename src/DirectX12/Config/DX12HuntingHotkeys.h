@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DX12Config.h"
+#include "../Core/CommandFlow/DX12HuntListModels.h"
 #include "../Runtime/DX12Mcp.h"
 #include "IniHuntingMode.h"
 #include "MigotoInputCombination.h"
@@ -47,6 +48,24 @@ enum class DX12UiActionBits : LONG64
 	Tune3Down = 1ll << 29,
 	Tune4Up = 1ll << 30,
 	Tune4Down = 1ll << 31,
+	HuntPreviousGS = 1ll << 32,
+	HuntNextGS = 1ll << 33,
+	HuntMarkGS = 1ll << 34,
+	HuntPreviousDS = 1ll << 35,
+	HuntNextDS = 1ll << 36,
+	HuntMarkDS = 1ll << 37,
+	HuntPreviousHS = 1ll << 38,
+	HuntNextHS = 1ll << 39,
+	HuntMarkHS = 1ll << 40,
+	HuntPreviousRT = 1ll << 41,
+	HuntNextRT = 1ll << 42,
+	HuntMarkRT = 1ll << 43,
+	HuntPreviousVBSlot = 1ll << 44,
+	HuntNextVBSlot = 1ll << 45,
+	HuntNextMarkingMode = 1ll << 46,
+	ReloadFixes = 1ll << 47,
+	ShowOriginalDown = 1ll << 48,
+	ShowOriginalUp = 1ll << 49,
 };
 
 // Present polls these bindings even when hunting is off. Input edges survive
@@ -94,6 +113,22 @@ class DX12HuntingHotkeys
 		{ Action::Tune3Down, L"tune3_down", L"", true },
 		{ Action::Tune4Up, L"tune4_up", L"", true },
 		{ Action::Tune4Down, L"tune4_down", L"", true },
+		{ Action::HuntPreviousGS, L"previous_geometryshader", L"", true },
+		{ Action::HuntNextGS, L"next_geometryshader", L"", true },
+		{ Action::HuntMarkGS, L"mark_geometryshader", L"", false },
+		{ Action::HuntPreviousDS, L"previous_domainshader", L"", true },
+		{ Action::HuntNextDS, L"next_domainshader", L"", true },
+		{ Action::HuntMarkDS, L"mark_domainshader", L"", false },
+		{ Action::HuntPreviousHS, L"previous_hullshader", L"", true },
+		{ Action::HuntNextHS, L"next_hullshader", L"", true },
+		{ Action::HuntMarkHS, L"mark_hullshader", L"", false },
+		{ Action::HuntPreviousRT, L"previous_rendertarget", L"", true },
+		{ Action::HuntNextRT, L"next_rendertarget", L"", true },
+		{ Action::HuntMarkRT, L"mark_rendertarget", L"", false },
+		{ Action::HuntPreviousVBSlot, L"previous_vertexbuffer_slot", L"", true },
+		{ Action::HuntNextVBSlot, L"next_vertexbuffer_slot", L"", true },
+		{ Action::HuntNextMarkingMode, L"next_marking_mode", L"", false },
+		{ Action::ReloadFixes, L"reload_fixes", L"", false },
 	};
 
 	class Chord
@@ -138,6 +173,8 @@ public:
 		std::array<Chord, std::size(specs)> chords;
 		std::array<std::wstring, std::size(specs)> text;
 		std::wstring toggleInputText;
+		std::wstring showOriginalText;
+		migoto::InputCombination showOriginal;
 		std::optional<int> repeatRate;
 		unsigned ports = 0;
 		bool usesGuide = false;
@@ -203,7 +240,44 @@ public:
 		bool verboseOverlay = false;
 		bool tuneEnable = false;
 		float tuneStep = 1.0f;
+		std::optional<DX12HuntMarkingMode> markingMode;
+		uint32_t markingActions = DX12HuntMarkingAction::Default;
 		std::optional<float> monitorPerformanceInterval;
+
+		static std::optional<DX12HuntMarkingMode> ParseMarkingMode(const std::wstring &raw)
+		{
+			if (!_wcsicmp(raw.c_str(), L"skip")) return DX12HuntMarkingMode::Skip;
+			if (!_wcsicmp(raw.c_str(), L"original")) return DX12HuntMarkingMode::Original;
+			if (!_wcsicmp(raw.c_str(), L"pink")) return DX12HuntMarkingMode::Pink;
+			if (!_wcsicmp(raw.c_str(), L"mono")) return DX12HuntMarkingMode::Mono;
+			if (!_wcsicmp(raw.c_str(), L"zero")) return DX12HuntMarkingMode::Zero;
+			return std::nullopt;
+		}
+
+		static uint32_t ParseMarkingActions(const std::wstring &raw, std::vector<std::wstring> &warnings)
+		{
+			uint32_t mask = DX12HuntMarkingAction::None;
+			size_t pos = 0;
+			while (pos < raw.size()) {
+				while (pos < raw.size() && (iswspace(raw[pos]) || raw[pos] == L','))
+					++pos;
+				const size_t start = pos;
+				while (pos < raw.size() && !iswspace(raw[pos]) && raw[pos] != L',')
+					++pos;
+				if (pos == start)
+					break;
+				const std::wstring tok = raw.substr(start, pos - start);
+				if (!_wcsicmp(tok.c_str(), L"clipboard")) mask |= DX12HuntMarkingAction::Clipboard;
+				else if (!_wcsicmp(tok.c_str(), L"hlsl")) mask |= DX12HuntMarkingAction::Hlsl;
+				else if (!_wcsicmp(tok.c_str(), L"asm") || !_wcsicmp(tok.c_str(), L"assembly")) mask |= DX12HuntMarkingAction::Asm;
+				else if (!_wcsicmp(tok.c_str(), L"regex") || !_wcsicmp(tok.c_str(), L"shaderregex")) mask |= DX12HuntMarkingAction::Regex;
+				else if (!_wcsicmp(tok.c_str(), L"mono_snapshot")) mask |= DX12HuntMarkingAction::MonoSnapshot;
+				else if (!_wcsicmp(tok.c_str(), L"snapshot_if_pink")) mask |= DX12HuntMarkingAction::SnapshotIfPink;
+				else if (!_wcsicmp(tok.c_str(), L"none")) { /* explicit empty action set */ }
+				else warnings.push_back(L"Invalid [Hunting] marking_actions token: " + tok);
+			}
+			return mask;
+		}
 		void ReadHuntingSettings(const Bunny::IniDocument &ini, std::vector<std::wstring> &warnings)
 		{
 			std::wstring text;
@@ -255,6 +329,24 @@ public:
 						tuneStep = parsed;
 					else
 						warnings.push_back(L"Invalid [Hunting] tune_step: " + step->value);
+				}
+				if (const auto *mm = hunting->FindGlobalSetting(L"marking_mode")) {
+					const auto parsed = ParseMarkingMode(mm->value);
+					if (parsed)
+						markingMode = *parsed;
+					else if (!mm->value.empty())
+						warnings.push_back(L"Invalid [Hunting] marking_mode: " + mm->value);
+				}
+				if (const auto *ma = hunting->FindGlobalSetting(L"marking_actions")) {
+					markingActions = ParseMarkingActions(ma->value, warnings);
+				}
+				if (const auto *so = hunting->FindGlobalSetting(L"show_original")) {
+					showOriginalText = so->value.substr(0, MAX_PATH - 1);
+					if (!showOriginalText.empty()) {
+						if (!showOriginal.Parse(showOriginalText))
+							warnings.push_back(L"Invalid [Hunting] show_original: " + so->value);
+						IncludeDevices(showOriginal);
+					}
 				}
 			}
 			const auto *entry = registerHunting && hunting ? hunting->FindGlobalSetting(L"repeat_rate") : nullptr;
@@ -319,6 +411,10 @@ public:
 			inputInitialized = true;
 		}
 		toggleDown = false; // Reload creates a fresh toggle listener in DX11.
+		if (showOriginalDown && bindings.showOriginal != current.showOriginal) {
+			showOriginalDown = false;
+			DX12HuntSetShowOriginal(false);
+		}
 		bindingGeneration = generation;
 		current = std::move(bindings);
 	}
@@ -349,8 +445,20 @@ public:
 		const auto blocked = inputEnabled ? migoto::InputDisableScope::NONE : current.disableMode;
 		if (sample)
 			sample->emplace(controllers.snapshot, bindingGeneration, blocked);
-		if (migoto::InputBindingSuppressed(blocked, migoto::InputDisableScope::ALL))
+		if (migoto::InputBindingSuppressed(blocked, migoto::InputDisableScope::ALL)) {
+			if (showOriginalDown) {
+				showOriginalDown = false;
+				actions |= static_cast<LONG64>(Action::ShowOriginalUp);
+			}
 			return actions;
+		}
+		if (!current.showOriginal.Empty()) {
+			const bool pressed = current.showOriginal.Active(down, controllers.snapshot);
+			if (pressed != showOriginalDown) {
+				showOriginalDown = pressed;
+				actions |= static_cast<LONG64>(pressed ? Action::ShowOriginalDown : Action::ShowOriginalUp);
+			}
+		}
 		for (size_t i = 0; i < current.chords.size(); ++i) {
 			if (current.chords[i].Pressed(down, controllers.snapshot, now, specs[i].repeatable, current.repeatRate))
 				actions |= static_cast<LONG64>(specs[i].action);
@@ -386,6 +494,7 @@ public:
 				return static_cast<LONG64>(spec.action);
 		}
 		if (!_wcsicmp(key.c_str(), L"toggle_input")) return static_cast<LONG64>(Action::InputToggled);
+		if (!_wcsicmp(key.c_str(), L"show_original")) return static_cast<LONG64>(Action::ShowOriginalDown);
 		if (!_wcsicmp(key.c_str(), L"F8")) return static_cast<LONG64>(Action::FrameAnalysis);
 		if (!_wcsicmp(key.c_str(), L"F9")) return static_cast<LONG64>(Action::ShaderDump);
 		if (!_wcsicmp(key.c_str(), L"F10")) return static_cast<LONG64>(Action::ModReload);
@@ -412,6 +521,7 @@ public:
 	{
 		std::lock_guard lock(mutex);
 		std::string result = "[{\"id\":\"toggle_input\",\"binding\":" + DX12Mcp::Quote(current.toggleInputText) + "}";
+		result += ",{\"id\":\"show_original\",\"binding\":" + DX12Mcp::Quote(current.showOriginalText) + "}";
 		for (size_t i = 0; i < std::size(specs); ++i) {
 			result += ",{\"id\":" + DX12Mcp::Quote(Name(specs[i])) +
 				",\"binding\":" + DX12Mcp::Quote(current.text[i]) + "}";
@@ -441,6 +551,7 @@ private:
 	bool inputInitialized = false;
 	bool inputEnabled = true;
 	bool toggleDown = false;
+	bool showOriginalDown = false;
 	migoto::XInputPoller controllers;
 	migoto::XInputGuideLibrary guide;
 	migoto::XInputReader controllerReader = XInputGetState;

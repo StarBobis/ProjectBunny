@@ -8097,6 +8097,682 @@ void TestF13CustomShaderIndirectParity(ID3D12Device *device)
 	std::puts("PASS DX12 F13 CustomShader graphics/compute full parity, IniParams root injection & ExecuteIndirect resource ops");
 }
 
+void TestF14HuntingFullParity(ID3D12Device *device)
+{
+	ParityGpuContext ctx(device);
+	const auto dir = CreateParityTempDir(L"dx12-f14-hunting-");
+	const auto rootIni = dir / L"d3dx.ini";
+	const auto shaderFixesDir = dir / L"ShaderFixes";
+	std::filesystem::create_directories(shaderFixesDir);
+
+	auto loadIni = [&](const std::string &text) {
+		std::ofstream out(rootIni);
+		out << text;
+		out.close();
+		ParityRequire(DX12ModRuntimeLoad(rootIni.c_str()), "F14 DX12ModRuntimeLoad");
+		DX12ModRefreshRuntimeStateAfterReload();
+		DX12HotPathState::Update();
+	};
+	auto writeText = [](const std::filesystem::path &path, const std::string &text) {
+		std::ofstream out(path);
+		out << text;
+		ParityRequire(out.good(), "F14 write text");
+	};
+	auto hexHash64 = [](uint64_t h) {
+		char buf[32];
+		std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+		return std::string(buf);
+	};
+	auto overlayText = []() {
+		wchar_t buf[1024] = {};
+		DX12HuntComposeOverlayText(buf, ARRAYSIZE(buf));
+		return std::wstring(buf);
+	};
+	auto makeBuffer = [&](UINT64 bytes, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initialState,
+		D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+		D3D12_HEAP_PROPERTIES hp{ heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0 };
+		D3D12_RESOURCE_DESC d{};
+		d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		d.Width = bytes;
+		d.Height = 1;
+		d.DepthOrArraySize = 1;
+		d.MipLevels = 1;
+		d.SampleDesc.Count = 1;
+		d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		d.Flags = flags;
+		ComPtr<ID3D12Resource> res;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, initialState, nullptr,
+			IID_PPV_ARGS(&res)), "F14 create buffer");
+		return res;
+	};
+	auto makeRt = [&]() {
+		D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0 };
+		D3D12_RESOURCE_DESC d{};
+		d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		d.Width = 4;
+		d.Height = 4;
+		d.DepthOrArraySize = 1;
+		d.MipLevels = 1;
+		d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		d.SampleDesc.Count = 1;
+		d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		ComPtr<ID3D12Resource> res;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&res)), "F14 create RT");
+		return res;
+	};
+
+	const auto rt0 = makeRt();
+	const auto rt1 = makeRt();
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "F14 rtvHeap");
+	const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtv1{ rtv0.ptr + rtvInc };
+	ctx.wrappedDevice->CreateRenderTargetView(rt0.Get(), nullptr, rtv0);
+	ctx.wrappedDevice->CreateRenderTargetView(rt1.Get(), nullptr, rtv1);
+	const D3D12_VIEWPORT vp4{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+	const D3D12_RECT sc4{ 0, 0, 4, 4 };
+
+	// Empty graphics root signature
+	D3D12_ROOT_SIGNATURE_DESC emptyRsDesc{ 0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+	ComPtr<ID3DBlob> emptyRsBlob;
+	ParityCheckHr(D3D12SerializeRootSignature(&emptyRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &emptyRsBlob, nullptr), "serialize emptyRs");
+	ComPtr<ID3D12RootSignature> emptyRs;
+	ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, emptyRsBlob->GetBufferPointer(), emptyRsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&emptyRs)), "create emptyRs");
+
+	// Shaders for standard Red, Green, Regex-target, 5-stage tess+GS, and Compute
+	const auto vsFs = CompileHlsl(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	const auto psRed = CompileHlsl("float4 main() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }\n", "main", "ps_5_0");
+	const auto psGreen = CompileHlsl("float4 main() : SV_Target { return float4(0.0, 1.0, 0.0, 1.0); }\n", "main", "ps_5_0");
+	const auto psRegexSrc = CompileHlsl("float4 main() : SV_Target { return float4(0.5, 0.25, 0.75, 1.0); }\n", "main", "ps_5_0");
+
+	const auto vsPatch = CompileHlsl(
+		"struct V { float4 pos : POSITION; };\n"
+		"V main(uint id : SV_VertexID) { V o; o.pos = float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0); return o; }\n",
+		"main", "vs_5_0");
+	const auto hsPatch = CompileHlsl(
+		"struct V { float4 pos : POSITION; };\n"
+		"struct HSConst { float edge[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };\n"
+		"HSConst PCF(InputPatch<V, 3> p) { HSConst c; c.edge[0]=1; c.edge[1]=1; c.edge[2]=1; c.inside=1; return c; }\n"
+		"[domain(\"tri\")][partitioning(\"integer\")][outputtopology(\"triangle_cw\")][outputcontrolpoints(3)][patchconstantfunc(\"PCF\")]\n"
+		"V main(InputPatch<V, 3> p, uint i : SV_OutputControlPointID) { return p[i]; }\n",
+		"main", "hs_5_0");
+	const auto dsPatch = CompileHlsl(
+		"struct V { float4 pos : POSITION; };\n"
+		"struct HSConst { float edge[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };\n"
+		"[domain(\"tri\")] V main(HSConst c, float3 b : SV_DomainLocation, const OutputPatch<V, 3> p) {\n"
+		"  V o; o.pos = p[0].pos * b.x + p[1].pos * b.y + p[2].pos * b.z; return o;\n"
+		"}\n", "main", "ds_5_0");
+	const auto gsPatch = CompileHlsl(
+		"struct V { float4 pos : POSITION; };\n"
+		"struct G { float4 pos : SV_Position; };\n"
+		"[maxvertexcount(3)] void main(triangle V input[3], inout TriangleStream<G> s) {\n"
+		"  for (int i = 0; i < 3; ++i) { G g; g.pos = input[i].pos; s.Append(g); }\n"
+		"}\n", "main", "gs_5_0");
+	const auto psCyan = CompileHlsl("float4 main() : SV_Target { return float4(0.0, 1.0, 1.0, 1.0); }\n", "main", "ps_5_0");
+
+	const uint64_t psRedHash = DX12ModHashShaderBytecode(psRed->GetBufferPointer(), psRed->GetBufferSize());
+	const uint64_t psGreenHash = DX12ModHashShaderBytecode(psGreen->GetBufferPointer(), psGreen->GetBufferSize());
+	const uint64_t psRegexHash = DX12ModHashShaderBytecode(psRegexSrc->GetBufferPointer(), psRegexSrc->GetBufferSize());
+	const uint64_t gsHash = DX12ModHashShaderBytecode(gsPatch->GetBufferPointer(), gsPatch->GetBufferSize());
+	const uint64_t dsHash = DX12ModHashShaderBytecode(dsPatch->GetBufferPointer(), dsPatch->GetBufferSize());
+	const uint64_t hsHash = DX12ModHashShaderBytecode(hsPatch->GetBufferPointer(), hsPatch->GetBufferSize());
+
+	auto makeGfxPso = [&](ID3DBlob *vs, ID3DBlob *hs, ID3DBlob *ds, ID3DBlob *gs, ID3DBlob *ps,
+		D3D12_PRIMITIVE_TOPOLOGY_TYPE topo, bool alphaBlend = false) {
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = emptyRs.Get();
+		pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+		if (hs) pd.HS = { hs->GetBufferPointer(), hs->GetBufferSize() };
+		if (ds) pd.DS = { ds->GetBufferPointer(), ds->GetBufferSize() };
+		if (gs) pd.GS = { gs->GetBufferPointer(), gs->GetBufferSize() };
+		pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		if (alphaBlend) {
+			pd.BlendState.RenderTarget[0].BlendEnable = TRUE;
+			pd.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+			pd.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+			pd.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+			pd.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+			pd.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+			pd.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+		}
+		pd.SampleMask = UINT_MAX;
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.PrimitiveTopologyType = topo;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		ParityCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "F14 create gfx PSO");
+		return pso;
+	};
+
+	const auto psoRed = makeGfxPso(vsFs.Get(), nullptr, nullptr, nullptr, psRed.Get(), D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, true);
+	const auto psoGreen = makeGfxPso(vsFs.Get(), nullptr, nullptr, nullptr, psGreen.Get(), D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+	const auto psoRegex = makeGfxPso(vsFs.Get(), nullptr, nullptr, nullptr, psRegexSrc.Get(), D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+	const auto psoFive = makeGfxPso(vsPatch.Get(), hsPatch.Get(), dsPatch.Get(), gsPatch.Get(), psCyan.Get(), D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH);
+
+	// Compute PSO writing 111u (replaced by ShaderFix writing 222u)
+	const auto csOrig = CompileHlsl(
+		"RWStructuredBuffer<uint> outBuf : register(u0);\n"
+		"[numthreads(1,1,1)] void main() { outBuf[0] = 111u; }\n", "main", "cs_5_0");
+	const uint64_t csOrigHash = DX12ModHashShaderBytecode(csOrig->GetBufferPointer(), csOrig->GetBufferSize());
+	D3D12_ROOT_PARAMETER csParam{};
+	csParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+	csParam.Descriptor = { 0, 0 };
+	D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 1, &csParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> csRsBlob;
+	ParityCheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &csRsBlob, nullptr), "serialize csRs");
+	ComPtr<ID3D12RootSignature> csRs;
+	ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, csRsBlob->GetBufferPointer(), csRsBlob->GetBufferSize(),
+		IID_PPV_ARGS(&csRs)), "create csRs");
+	D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+	cpd.pRootSignature = csRs.Get();
+	cpd.CS = { csOrig->GetBufferPointer(), csOrig->GetBufferSize() };
+	ComPtr<ID3D12PipelineState> psoCs;
+	ParityCheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&psoCs)), "create psoCs");
+	const auto csOut = makeBuffer(64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+
+	// Two distinct IBs and two distinct VBs (slot 0 and slot 1)
+	auto makeUploadWith = [&](const void *data, UINT64 size) {
+		auto buf = makeBuffer(size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+		void *p = nullptr;
+		ParityCheckHr(buf->Map(0, nullptr, &p), "map upload");
+		std::memcpy(p, data, static_cast<size_t>(size));
+		buf->Unmap(0, nullptr);
+		return buf;
+	};
+	const uint16_t idxA[4] = { 0, 1, 2, 0 };
+	const uint32_t idxB[4] = { 2, 1, 0, 0 };
+	const float vbDataA[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	const float vbDataB[16] = { 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24 };
+	const auto ibA = makeUploadWith(idxA, sizeof(idxA));
+	const auto ibB = makeUploadWith(idxB, sizeof(idxB));
+	const auto vbA = makeUploadWith(vbDataA, sizeof(vbDataA));
+	const auto vbB = makeUploadWith(vbDataB, sizeof(vbDataB));
+	const D3D12_INDEX_BUFFER_VIEW ibvA{ ibA->GetGPUVirtualAddress(), 6, DXGI_FORMAT_R16_UINT };
+	const D3D12_INDEX_BUFFER_VIEW ibvB{ ibB->GetGPUVirtualAddress(), 12, DXGI_FORMAT_R32_UINT };
+	const D3D12_VERTEX_BUFFER_VIEW vbvA{ vbA->GetGPUVirtualAddress(), 32, 16 };
+	const D3D12_VERTEX_BUFFER_VIEW vbvB{ vbB->GetGPUVirtualAddress(), 64, 32 };
+
+	// --- Subtest 1: Simultaneous Multi-Target Hunting (VS/PS/GS/DS/HS/CS/IB/VB/VB-Slot/RT) ---
+	{
+		loadIni("[Rendering]\noverride_directory=" + shaderFixesDir.string() +
+			"\n[Hunting]\nhunting=1\nverbose_overlay=1\nmarking_mode=skip\n");
+		DX12HuntResetSelection();
+
+		// Activate all 9 categories simultaneously
+		DX12HuntNextVS();
+		DX12HuntNextPS();
+		DX12HuntNextGS();
+		DX12HuntNextDS();
+		DX12HuntNextHS();
+		DX12HuntNextCS();
+		DX12HuntNextIB();
+		DX12HuntNextVB();
+		DX12HuntNextRT();
+
+		// Record draws covering 5-stage tess+GS, standard draw, 2 IBs, 2 VB slots, 2 RTs, and compute
+		ctx.Reset();
+		const float black[4] = { 0, 0, 0, 1 };
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoRed.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetIndexBuffer(&ibvA);
+		const D3D12_VERTEX_BUFFER_VIEW vbsBoth[2] = { vbvA, vbvB };
+		ctx.list->IASetVertexBuffers(0, 2, vbsBoth);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->SetPipelineState(psoFive.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+		ctx.list->IASetIndexBuffer(&ibvB);
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+		ctx.list->SetComputeRootSignature(csRs.Get());
+		ctx.list->SetPipelineState(psoCs.Get());
+		ctx.list->SetComputeRootUnorderedAccessView(0, csOut->GetGPUVirtualAddress());
+		ctx.list->Dispatch(1, 1, 1);
+		ctx.SubmitAndWait();
+		DX12HuntOnPresent();
+
+		const std::wstring ov = overlayText();
+		ParityRequire(ov.find(L"VS:1/") != std::wstring::npos && ov.find(L"PS:1/") != std::wstring::npos &&
+			ov.find(L"CS:1/1") != std::wstring::npos && ov.find(L"IB:1/2") != std::wstring::npos &&
+			ov.find(L"VB:1/2") != std::wstring::npos && ov.find(L"GS:1/1") != std::wstring::npos &&
+			ov.find(L"DS:1/1") != std::wstring::npos && ov.find(L"HS:1/1") != std::wstring::npos &&
+			ov.find(L"RT:1/2") != std::wstring::npos,
+			"F14 simultaneous multi-target hunting populates and selects all 9 categories concurrently");
+		wchar_t gsTok[32], dsTok[32], hsTok[32];
+		swprintf_s(gsTok, L"GS %016llx", static_cast<unsigned long long>(gsHash));
+		swprintf_s(dsTok, L"DS %016llx", static_cast<unsigned long long>(dsHash));
+		swprintf_s(hsTok, L"HS %016llx", static_cast<unsigned long long>(hsHash));
+		ParityRequire(ov.find(gsTok) != std::wstring::npos && ov.find(dsTok) != std::wstring::npos &&
+			ov.find(hsTok) != std::wstring::npos,
+			"F14 overlay displays armed GS/DS/HS hashes simultaneously");
+
+		// Test VB Slot filtering: cycle to slot 0 (only vbvA) and slot 1 (only vbvB)
+		DX12HuntResetSelection();
+		DX12HuntNextVB();
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoRed.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 2, vbsBoth);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		DX12HuntOnPresent();
+		ParityRequire(overlayText().find(L"VB:1/2") != std::wstring::npos && DX12HuntGetSelectedVBSlot() == -1,
+			"F14 VB hunting sees both slots when slot filter is -1");
+
+		DX12HuntNextVBSlot(); // slot 0
+		ParityRequire(DX12HuntGetSelectedVBSlot() == 0, "F14 next_vertexbuffer_slot selects slot 0");
+		DX12HuntNextVB();
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoRed.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 2, vbsBoth);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		DX12HuntOnPresent();
+		ParityRequire(overlayText().find(L"VB:1/1[slot0]") != std::wstring::npos,
+			"F14 VB slot 0 filter isolates slot 0 buffer only");
+
+		// Test RenderTarget hunting: skip ONLY the selected RT while leaving the other RT untouched
+		DX12HuntResetSelection();
+		DX12HuntNextRT();
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoRed.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		DX12HuntOnPresent();
+		ParityRequire(overlayText().find(L"RT:1/2") != std::wstring::npos, "F14 RT hunting selects 1 of 2 RTs");
+
+		// Draw again to both RTs: exactly one RT must be skipped (black) and the other rendered (red)
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoRed.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		const auto pxRt0 = ReadTexturePixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		const auto pxRt1 = ReadTexturePixel(ctx, rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		const bool rt0Red = (pxRt0[0] == 255 && pxRt0[1] == 0 && pxRt0[2] == 0);
+		const bool rt1Red = (pxRt1[0] == 255 && pxRt1[1] == 0 && pxRt1[2] == 0);
+		const bool rt0Black = (pxRt0[0] == 0 && pxRt0[1] == 0 && pxRt0[2] == 0);
+		const bool rt1Black = (pxRt1[0] == 0 && pxRt1[1] == 0 && pxRt1[2] == 0);
+		ParityRequire((rt0Black && rt1Red) || (rt1Black && rt0Red),
+			"F14 RT hunting skips exclusively the selected render target while rendering the other");
+		DX12HuntResetSelection();
+	}
+
+	// --- Subtest 2: marking_mode & next_marking_mode (skip/original/pink/mono/zero) on GPU ---
+	{
+		// Install blue ShaderFix for psRed and 222u ShaderFix for csOrig
+		writeText(shaderFixesDir / (hexHash64(psRedHash) + "-ps_replace.txt"),
+			"float4 main() : SV_Target { return float4(0.0, 0.0, 1.0, 1.0); }\n");
+		writeText(shaderFixesDir / (hexHash64(csOrigHash) + "-cs_replace.txt"),
+			"RWStructuredBuffer<uint> outBuf : register(u0);\n"
+			"[numthreads(1,1,1)] void main() { outBuf[0] = 222u; }\n");
+
+		loadIni("[Rendering]\noverride_directory=" + shaderFixesDir.string() +
+			"\n[Hunting]\nhunting=1\nverbose_overlay=1\nmarking_mode=skip\nnext_marking_mode=VK_F20\n");
+		DX12HuntResetSelection();
+		DX12HuntNextPS();
+		DX12HuntNextCS();
+
+		auto runRedAndCs = [&]() {
+			const float clearVal[4] = { 0.0f, 0.25f, 0.0f, 1.0f }; // dark green clear (0,64,0,255) distinguishes skip vs zero!
+			ctx.Reset();
+			ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+			ctx.list->ClearRenderTargetView(rtv0, clearVal, 0, nullptr);
+			ctx.list->RSSetViewports(1, &vp4);
+			ctx.list->RSSetScissorRects(1, &sc4);
+			ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+			ctx.list->SetPipelineState(psoRed.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.list->SetComputeRootSignature(csRs.Get());
+			ctx.list->SetPipelineState(psoCs.Get());
+			ctx.list->SetComputeRootUnorderedAccessView(0, csOut->GetGPUVirtualAddress());
+			ctx.list->Dispatch(1, 1, 1);
+			ctx.SubmitAndWait();
+			DX12HuntOnPresent();
+			return ReadTexturePixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		};
+
+		// Warm up so PS and CS become visited & selected
+		runRedAndCs();
+		ParityRequire(overlayText().find(L"PS:1/1") != std::wstring::npos && overlayText().find(L"CS:1/1") != std::wstring::npos,
+			"F14 PS and CS armed for marking_mode tests");
+
+		// 2A: skip -> dark green clear (0,64,0,255) preserved, CS skipped (sentinel stays 999u)
+		{
+			auto zeroUpload = makeUploadWith("\xe7\x03\x00\x00", 4); // 999u
+			ctx.Reset();
+			D3D12_RESOURCE_BARRIER toCopy{};
+			toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			toCopy.Transition = { csOut.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST };
+			ctx.list->ResourceBarrier(1, &toCopy);
+			ctx.list->CopyBufferRegion(csOut.Get(), 0, zeroUpload.Get(), 0, 4);
+			std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+			ctx.list->ResourceBarrier(1, &toCopy);
+			ctx.SubmitAndWait();
+		}
+		ParityRequire(DX12HuntGetMarkingMode() == DX12HuntMarkingMode::Skip, "F14 initial marking_mode is skip");
+		auto px = runRedAndCs();
+		auto csVal = ReadBufferUints(ctx, csOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 1)[0];
+		ParityRequire(px[0] == 0 && px[1] == 64 && px[2] == 0 && px[3] == 255 && csVal == 999u,
+			"F14 marking_mode=skip suppresses both matched draw and compute dispatch");
+
+		// 2B: cycle via next_marking_mode hotkey (VK_F20) -> original
+		InterlockedExchange64(&DX12UiActions::PendingActions, 0);
+		DX12UiActions::PollKeyboard([](int vk) { return vk == VK_F20; }, 10000);
+		ParityRequire(DX12UiActions::Consume() && DX12HuntGetMarkingMode() == DX12HuntMarkingMode::Original,
+			"F14 next_marking_mode cycles skip -> original");
+		DX12UiActions::PollKeyboard([](int) { return false; }, 10100);
+		px = runRedAndCs();
+		csVal = ReadBufferUints(ctx, csOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 1)[0];
+		ParityRequire(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255 && csVal == 111u,
+			"F14 marking_mode=original bypasses ShaderFix for both graphics (red) and compute (111u)");
+
+		// 2C: cycle -> pink -> GPU renders magenta (255,0,255,255)
+		DX12HuntNextMarkingMode();
+		ParityRequire(DX12HuntGetMarkingMode() == DX12HuntMarkingMode::Pink &&
+			overlayText().find(L"Mode: pink") != std::wstring::npos, "F14 cycles to pink");
+		px = runRedAndCs();
+		ParityRequire(px[0] == 255 && px[1] == 0 && px[2] == 255 && px[3] == 255,
+			"F14 marking_mode=pink renders bright magenta (255,0,255,255) on WARP GPU");
+
+		// Reload with UNCHANGED marking_mode=skip in INI -> runtime pink mode must be preserved (DX11 parity)!
+		loadIni("[Rendering]\noverride_directory=" + shaderFixesDir.string() +
+			"\n[Hunting]\nhunting=1\nverbose_overlay=1\nmarking_mode=skip\nnext_marking_mode=VK_F20\n");
+		ParityRequire(DX12HuntGetMarkingMode() == DX12HuntMarkingMode::Pink,
+			"F14 reload preserves cycled marking_mode when INI marking_mode is unchanged");
+		// Re-arm PS after reload
+		DX12HuntNextPS();
+		runRedAndCs();
+
+		// 2D: cycle -> mono -> renders modded blue (0,0,255,255) without skipping
+		DX12HuntNextMarkingMode();
+		ParityRequire(DX12HuntGetMarkingMode() == DX12HuntMarkingMode::Mono &&
+			overlayText().find(L"Mode: mono") != std::wstring::npos, "F14 cycles to mono");
+		px = runRedAndCs();
+		ParityRequire(px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255,
+			"F14 marking_mode=mono renders draw cleanly without skipping");
+
+		// 2E: cycle -> zero -> derived Zero PSO writes exact (0,0,0,0) (alpha=0 proves execution, not skip!)
+		DX12HuntNextMarkingMode();
+		ParityRequire(DX12HuntGetMarkingMode() == DX12HuntMarkingMode::Zero &&
+			overlayText().find(L"Mode: zero") != std::wstring::npos, "F14 cycles to zero");
+		px = runRedAndCs();
+		ParityRequire(px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 0,
+			"F14 marking_mode=zero renders exact (0,0,0,0) via derived zero PSO on WARP GPU");
+
+		// 2F: cycle wraps zero -> skip
+		DX12HuntNextMarkingMode();
+		ParityRequire(DX12HuntGetMarkingMode() == DX12HuntMarkingMode::Skip, "F14 next_marking_mode wraps zero -> skip");
+		DX12HuntResetSelection();
+	}
+
+	// --- Subtest 3: marking_actions (clipboard, hlsl, asm, regex, mono_snapshot, snapshot_if_pink) ---
+	{
+		// Clean ShaderFixes before mark dump tests
+		std::filesystem::remove_all(shaderFixesDir);
+		std::filesystem::create_directories(shaderFixesDir);
+
+		// 3A: clipboard + hlsl + asm on psGreen (SM5 DXBC)
+		loadIni("[Rendering]\noverride_directory=" + shaderFixesDir.string() +
+			"\n[Hunting]\nhunting=1\nmarking_mode=skip\nmarking_actions=clipboard hlsl asm\n");
+		DX12HuntResetSelection();
+		DX12HuntNextPS();
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoGreen.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		DX12HuntOnPresent();
+
+		DX12HuntCopySelectedHash(HuntCopyTarget::PS);
+		const std::string greenHex = hexHash64(psGreenHash);
+		const std::wstring greenHexW(greenHex.begin(), greenHex.end());
+		ParityRequire(DX12HuntGetLastMarkedHash() == greenHexW,
+			"F14 marking_actions=clipboard records exact PS hash");
+		const auto asmPath = shaderFixesDir / (greenHex + "-ps.txt");
+		const auto hlslPath = shaderFixesDir / (greenHex + "-ps_replace.txt");
+		ParityRequire(std::filesystem::exists(asmPath) && std::filesystem::file_size(asmPath) > 0,
+			"F14 marking_actions=asm writes ShaderFixes/<hash>-ps.txt");
+		ParityRequire(std::filesystem::exists(hlslPath) && std::filesystem::file_size(hlslPath) > 0,
+			"F14 marking_actions=hlsl decompiles DXBC to ShaderFixes/<hash>-ps_replace.txt");
+
+		// 3B: regex marking action writes regex-patched ASM
+		std::filesystem::remove_all(shaderFixesDir);
+		std::filesystem::create_directories(shaderFixesDir);
+		loadIni("[Rendering]\noverride_directory=" + shaderFixesDir.string() +
+			"\n[Hunting]\nhunting=1\nmarking_mode=skip\nmarking_actions=regex asm\n"
+			"[ShaderRegexF14Mark]\nshader_model=ps_5_0\n"
+			"[ShaderRegexF14Mark.Pattern]\nmov (o0\\.xyzw), l\\(0\\.500000,0\\.250000,0\\.750000,1\\.000000\\)\n"
+			"[ShaderRegexF14Mark.Pattern.Replace]\nmov $1, l(0.125000,0.875000,0.500000,1.000000)\n");
+		DX12HuntResetSelection();
+		DX12HuntNextPS();
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoRegex.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		DX12HuntOnPresent();
+
+		DX12HuntCopySelectedHash(HuntCopyTarget::PS);
+		const auto regexDumpPath = shaderFixesDir / (hexHash64(psRegexHash) + "-ps.txt");
+		ParityRequire(std::filesystem::exists(regexDumpPath), "F14 marking_actions=regex writes patched ASM file");
+		std::ifstream regIn(regexDumpPath);
+		const std::string regText((std::istreambuf_iterator<char>(regIn)), std::istreambuf_iterator<char>());
+		ParityRequire(regText.find("0.125") != std::string::npos && regText.find("0.875") != std::string::npos,
+			"F14 marking_actions=regex exports regex-patched shader instructions");
+
+		// 3C: mono_snapshot + snapshot_if_pink on real WARP composition swapchain
+		loadIni("[Rendering]\noverride_directory=" + shaderFixesDir.string() +
+			"\n[Hunting]\nhunting=1\nmarking_mode=skip\nmarking_actions=mono_snapshot snapshot_if_pink\n");
+		DX12HuntResetSelection();
+		DX12HuntNextPS();
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoGreen.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		DX12HuntOnPresent();
+
+		DX12HuntCopySelectedHash(HuntCopyTarget::PS);
+		ParityRequire(!DX12HuntHasPendingSnapshot(),
+			"F14 snapshot_if_pink suppresses mono_snapshot when marking_mode != pink");
+
+		DX12HuntSetMarkingMode(DX12HuntMarkingMode::Pink);
+		DX12HuntCopySelectedHash(HuntCopyTarget::PS);
+		ParityRequire(DX12HuntHasPendingSnapshot(),
+			"F14 mono_snapshot arms snapshot when marking_mode == pink");
+
+		ComPtr<IDXGIFactory4> factory;
+		ParityCheckHr(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "create DXGI factory for snapshot");
+		ComPtr<IDXGIFactory4> wrappedFactory = factory;
+		void *factoryPtr = wrappedFactory.Detach();
+		ParityRequire(DX12Wrapper::WrapDXGIFactoryResult(__uuidof(IDXGIFactory4), &factoryPtr), "wrap DXGI factory");
+		wrappedFactory.Attach(static_cast<IDXGIFactory4 *>(factoryPtr));
+
+		DXGI_SWAP_CHAIN_DESC1 scDesc{};
+		scDesc.Width = scDesc.Height = 64;
+		scDesc.BufferCount = 2;
+		scDesc.SampleDesc.Count = 1;
+		scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+		scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		ComPtr<IDXGISwapChain1> swapChain;
+		ParityCheckHr(wrappedFactory->CreateSwapChainForComposition(ctx.queue.Get(), &scDesc, nullptr, &swapChain),
+			"create composition swapchain");
+		ParityCheckHr(swapChain->Present(0, 0), "Present triggers mono_snapshot capture");
+		// Drain the direct queue before releasing the swapchain so overlay compose work completes cleanly.
+		++ctx.fenceValue;
+		ParityCheckHr(ctx.queue->Signal(ctx.fence.Get(), ctx.fenceValue), "signal queue after snapshot Present");
+		if (ctx.fence->GetCompletedValue() < ctx.fenceValue) {
+			ParityCheckHr(ctx.fence->SetEventOnCompletion(ctx.fenceValue, ctx.fenceEvent), "wait snapshot Present");
+			ParityRequire(WaitForSingleObject(ctx.fenceEvent, 15000) == WAIT_OBJECT_0, "snapshot Present GPU drain");
+		}
+		ctx.DumpDebugMessages();
+		ParityRequire(!DX12HuntHasPendingSnapshot(), "F14 snapshot cleared after Present");
+		const auto jpgPath = shaderFixesDir / (greenHex + "-ps.jpg");
+		ParityRequire(std::filesystem::exists(jpgPath) && std::filesystem::file_size(jpgPath) > 32,
+			"F14 mono_snapshot writes valid JPEG file on Present");
+		{
+			std::ifstream jf(jpgPath, std::ios::binary);
+			unsigned char hdr[2]{};
+			jf.read(reinterpret_cast<char *>(hdr), 2);
+			ParityRequire(hdr[0] == 0xFF && hdr[1] == 0xD8, "F14 mono_snapshot output has valid JPEG SOI header");
+		}
+		DX12HuntResetSelection();
+	}
+
+	// --- Subtest 4 & 5: show_original Hold Key + reload_fixes Hotkey ---
+	{
+		std::filesystem::remove_all(shaderFixesDir);
+		std::filesystem::create_directories(shaderFixesDir);
+		writeText(shaderFixesDir / (hexHash64(psRedHash) + "-ps_replace.txt"),
+			"float4 main() : SV_Target { return float4(0.0, 0.0, 1.0, 1.0); }\n");
+		writeText(shaderFixesDir / (hexHash64(csOrigHash) + "-cs_replace.txt"),
+			"RWStructuredBuffer<uint> outBuf : register(u0);\n"
+			"[numthreads(1,1,1)] void main() { outBuf[0] = 222u; }\n");
+
+		std::ostringstream ini;
+		ini << "[Rendering]\noverride_directory=" << shaderFixesDir.string() << "\n"
+			<< "[Constants]\nglobal $keep_me = 1\n"
+			<< "[Hunting]\nhunting=2\nshow_original=VK_F21\nreload_fixes=VK_F22\n"
+			<< "[ShaderOverrideSkipGreen]\nhash=" << std::hex << psGreenHash << "\nhandling=skip\n";
+		loadIni(ini.str());
+		MigotoCommandVmUtils::SetGlobal(L"$keep_me", 42.0);
+
+		auto renderBothAndCs = [&](std::array<uint8_t, 4> &outPx0, std::array<uint8_t, 4> &outPx1, uint32_t &outCs) {
+			const float black[4] = { 0, 0, 0, 1 };
+			ctx.Reset();
+			ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+			ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+			ctx.list->RSSetViewports(1, &vp4);
+			ctx.list->RSSetScissorRects(1, &sc4);
+			ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+			ctx.list->SetPipelineState(psoRed.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+
+			ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+			ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+			ctx.list->SetPipelineState(psoGreen.Get());
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+
+			ctx.list->SetComputeRootSignature(csRs.Get());
+			ctx.list->SetPipelineState(psoCs.Get());
+			ctx.list->SetComputeRootUnorderedAccessView(0, csOut->GetGPUVirtualAddress());
+			ctx.list->Dispatch(1, 1, 1);
+			ctx.SubmitAndWait();
+			outPx0 = ReadTexturePixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+			outPx1 = ReadTexturePixel(ctx, rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+			outCs = ReadBufferUints(ctx, csOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 1)[0];
+		};
+
+		std::array<uint8_t, 4> px0{}, px1{};
+		uint32_t csVal = 0;
+
+		// Normal modded state: rt0=blue (ShaderFix), rt1=black (handling=skip), cs=222u (ShaderFix)
+		renderBothAndCs(px0, px1, csVal);
+		ParityRequire(px0[2] == 255 && px0[0] == 0 && px1[1] == 0 && csVal == 222u,
+			"F14 baseline modded state applies ShaderFixes and ShaderOverride skip");
+
+		// Press & hold show_original (VK_F21)
+		InterlockedExchange64(&DX12UiActions::PendingActions, 0);
+		DX12UiActions::PollKeyboard([](int vk) { return vk == VK_F21; }, 20000);
+		ParityRequire(DX12UiActions::Consume() && DX12HuntIsShowingOriginal(),
+			"F14 holding show_original activates original-rendering mode");
+		renderBothAndCs(px0, px1, csVal);
+		ParityRequire(px0[0] == 255 && px0[2] == 0 && px1[1] == 255 && csVal == 111u,
+			"F14 show_original bypasses graphics ShaderFix (red), ShaderOverride skip (green) and compute ShaderFix (111u)");
+
+		// Release show_original (VK_F21)
+		DX12UiActions::PollKeyboard([](int) { return false; }, 20100);
+		ParityRequire(DX12UiActions::Consume() && !DX12HuntIsShowingOriginal(),
+			"F14 releasing show_original restores modded mode");
+		renderBothAndCs(px0, px1, csVal);
+		ParityRequire(px0[2] == 255 && px0[0] == 0 && px1[1] == 0 && csVal == 222u,
+			"F14 releasing show_original immediately re-applies ShaderFixes and overrides");
+
+		// Subtest 5: modify ShaderFix on disk (blue -> yellow) and trigger reload_fixes (VK_F22)
+		writeText(shaderFixesDir / (hexHash64(psRedHash) + "-ps_replace.txt"),
+			"float4 main() : SV_Target { return float4(1.0, 1.0, 0.0, 1.0); }\n");
+		DX12UiActions::PollKeyboard([](int vk) { return vk == VK_F22; }, 20200);
+		ParityRequire(DX12UiActions::Consume(), "F14 reload_fixes hotkey consumed");
+		DX12UiActions::PollKeyboard([](int) { return false; }, 20300);
+
+		renderBothAndCs(px0, px1, csVal);
+		ParityRequire(px0[0] == 255 && px0[1] == 255 && px0[2] == 0 && px0[3] == 255,
+			"F14 reload_fixes hot-reloads modified ShaderFix (yellow) on GPU");
+		std::unordered_map<std::wstring, double> globals;
+		MigotoCommandVmUtils::CopyGlobals(&globals);
+		const auto keepIt = globals.find(L"$keep_me");
+		ParityRequire(keepIt != globals.end() && keepIt->second == 42.0,
+			"F14 reload_fixes preserves [Constants] runtime global variables without full INI reload");
+	}
+
+	DX12HuntSetShowOriginal(false);
+	DX12HuntApplyConfiguration(HUNTING_MODE_DISABLED);
+	DX12ModClearHuntMarkingPipelines();
+	ParityRequire(ctx.debugErrorCount == 0, "F14 zero D3D12 Debug Layer errors");
+	std::filesystem::remove_all(dir);
+	std::puts("PASS DX12 F14 Hunting full parity (multi-target VS/PS/GS/DS/HS/CS/IB/VB/VB-Slot/RT, marking_mode, marking_actions, show_original, reload_fixes)");
+}
+
 } // namespace
 
 bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
@@ -8143,6 +8819,10 @@ bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--customshader-indirect-parity") == 0) {
 		TestF13CustomShaderIndirectParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--hunting-full-parity") == 0) {
+		TestF14HuntingFullParity(device);
 		return true;
 	}
 	return false;

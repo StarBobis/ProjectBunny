@@ -459,7 +459,8 @@ void PublishDx12PresentProgram(std::shared_ptr<DX12PresentProgram> program, bool
 
 bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bool post)
 {
-	if (!hasPresentProgram.load(std::memory_order_acquire) || !DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent))
+	if (DX12HuntIsShowingOriginal() || !hasPresentProgram.load(std::memory_order_acquire) ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent))
 		return false;
 	std::lock_guard lock(gKeyFrameMutex);
 	if (!presentProgram)

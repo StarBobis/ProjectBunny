@@ -277,6 +277,30 @@ public:
 			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
+		const bool huntEnabled = (flagsWord & DX12HotPathState::FLAG_HUNT_ENABLED) != 0;
+		const auto executeRawOriginalDispatch = [&]() {
+			DX12SimulateContext *st = runtimeState ? runtimeState :
+				DX12CommandListRuntime::GetStatePtrFast(commandList);
+			ID3D12PipelineState *restorePso = nullptr;
+			if (st && st->boundReplacement && st->boundGamePipeline) {
+				restorePso = st->BoundPipeline();
+				DX12InternalReplayScope replay;
+				commandList->SetPipelineState(st->boundGamePipeline);
+			}
+			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+			if (restorePso) {
+				DX12InternalReplayScope replay;
+				commandList->SetPipelineState(restorePso);
+			}
+		};
+		if (DX12HuntIsShowingOriginal()) {
+			if (huntEnabled && DX12HuntIsEnabled())
+				DX12HuntRecordDispatch(commandList);
+			DX12ModRestorePreSkinningUavReplacement(commandList);
+			DX12ModFlushDrawSrvReplacement(commandList);
+			executeRawOriginalDispatch();
+			return;
+		}
 		std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
 		if (runtimeState && runtimeState->boundReplacement &&
 			runtimeState->boundReplacement->augmentedRootSignature) {
@@ -292,7 +316,6 @@ public:
 			(flagsWord & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0 &&
 			DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch);
 		const bool needsPreSkinProbe = (flagsWord & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0;
-		const bool huntEnabled = (flagsWord & DX12HotPathState::FLAG_HUNT_ENABLED) != 0;
 		const bool shouldRecordBindingEvents =
 			DX12HotPathState::NeedsBindingEventRecording(flagsWord);
 		const bool needsDispatchDecision =
@@ -312,7 +335,12 @@ public:
 			if (DX12HotPathState::skipBindings && huntEnabled) {
 				DX12_PROF_COUNT("FastForward");
 				DX12HuntRecordDispatch(commandList);
-				if (DX12HuntShouldSkipDispatch(commandList)) {
+				const auto act = DX12HuntGetDispatchAction(commandList);
+				if (act == DX12HuntDrawAction::Skip)
+					return;
+				if (act == DX12HuntDrawAction::Original) {
+					shaderFixRoot.reset();
+					executeRawOriginalDispatch();
 					return;
 				}
 				originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
@@ -328,7 +356,12 @@ public:
 			}
 			if (huntEnabled) {
 				DX12HuntRecordDispatch(commandList);
-				if (DX12HuntShouldSkipDispatch(commandList)) {
+				const auto act = DX12HuntGetDispatchAction(commandList);
+				if (act == DX12HuntDrawAction::Skip)
+					return;
+				if (act == DX12HuntDrawAction::Original) {
+					shaderFixRoot.reset();
+					executeRawOriginalDispatch();
 					return;
 				}
 			}
@@ -360,7 +393,12 @@ public:
 			DX12ModRestorePreSkinningUavReplacement(commandList);
 			DX12ModFlushDrawSrvReplacement(commandList);
 			DX12HuntRecordDispatch(commandList);
-			if (DX12HuntShouldSkipDispatch(commandList)) {
+			const auto act = DX12HuntGetDispatchAction(commandList);
+			if (act == DX12HuntDrawAction::Skip)
+				return;
+			if (act == DX12HuntDrawAction::Original) {
+				shaderFixRoot.reset();
+				executeRawOriginalDispatch();
 				return;
 			}
 			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
@@ -376,7 +414,14 @@ public:
 		}
 		if (huntEnabled) {
 			DX12HuntRecordDispatch(commandList);
-			if (DX12HuntShouldSkipDispatch(commandList)) {
+			const auto act = DX12HuntGetDispatchAction(commandList);
+			if (act == DX12HuntDrawAction::Skip)
+				return;
+			if (act == DX12HuntDrawAction::Original) {
+				shaderFixRoot.reset();
+				DX12ModRestorePreSkinningUavReplacement(commandList);
+				DX12ModFlushDrawSrvReplacement(commandList);
+				executeRawOriginalDispatch();
 				return;
 			}
 		}

@@ -248,12 +248,14 @@ public:
 		const bool verboseOverlay = keys.verboseOverlay;
 		const bool tuneEnable = keys.tuneEnable;
 		const float tuneStep = keys.tuneStep;
+		const auto markingMode = keys.markingMode;
+		const uint32_t markingActions = keys.markingActions;
 		const auto perfInterval = keys.monitorPerformanceInterval;
 		DX12HuntingHotkeys::Instance().Install(std::move(keys), DX12HuntingHotkeys::KeyDown);
 		int hashLifetime = -1;
 		ini.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &hashLifetime);
 		DX12ProfilingHud::SetRefreshIntervalSeconds(perfInterval.value_or(0.0f));
-		DX12HuntApplyConfiguration(hunting, hashLifetime, verboseOverlay, tuneEnable, tuneStep);
+		DX12HuntApplyConfiguration(hunting, hashLifetime, verboseOverlay, tuneEnable, tuneStep, markingMode, markingActions);
 		for (const auto &warning : warnings)
 			DX12_LOG("DX12HuntingHudOnly", "warning=%S", warning.c_str());
 		DX12HotPathState::Update();
@@ -329,6 +331,13 @@ public:
 		if (HasAction(actions, DX12UiActionBits::InputToggled))
 			DX12OverlayStatusState::SetTemporary(DX12HuntingHotkeys::Instance().InputStatus(), 1500);
 
+		if (HasAction(actions, DX12UiActionBits::ShowOriginalDown))
+			DX12HuntSetShowOriginal(true);
+		if (HasAction(actions, DX12UiActionBits::ShowOriginalUp))
+			DX12HuntSetShowOriginal(false);
+		if (HasAction(actions, DX12UiActionBits::ReloadFixes))
+			DX12ModReloadShaderFixesOnly();
+
 		const bool huntToggleRequested = HasAction(actions, DX12UiActionBits::HuntToggle);
 
 		if (huntToggleRequested)
@@ -346,6 +355,18 @@ public:
 				DX12HuntPreviousCS();
 			if (HasAction(actions, DX12UiActionBits::HuntNextCS))
 				DX12HuntNextCS();
+			if (HasAction(actions, DX12UiActionBits::HuntPreviousGS))
+				DX12HuntPreviousGS();
+			if (HasAction(actions, DX12UiActionBits::HuntNextGS))
+				DX12HuntNextGS();
+			if (HasAction(actions, DX12UiActionBits::HuntPreviousDS))
+				DX12HuntPreviousDS();
+			if (HasAction(actions, DX12UiActionBits::HuntNextDS))
+				DX12HuntNextDS();
+			if (HasAction(actions, DX12UiActionBits::HuntPreviousHS))
+				DX12HuntPreviousHS();
+			if (HasAction(actions, DX12UiActionBits::HuntNextHS))
+				DX12HuntNextHS();
 			if (HasAction(actions, DX12UiActionBits::HuntPreviousIB))
 				DX12HuntPreviousIB();
 			if (HasAction(actions, DX12UiActionBits::HuntNextIB))
@@ -354,16 +375,34 @@ public:
 				DX12HuntPreviousVB();
 			if (HasAction(actions, DX12UiActionBits::HuntNextVB))
 				DX12HuntNextVB();
+			if (HasAction(actions, DX12UiActionBits::HuntPreviousVBSlot))
+				DX12HuntPreviousVBSlot();
+			if (HasAction(actions, DX12UiActionBits::HuntNextVBSlot))
+				DX12HuntNextVBSlot();
+			if (HasAction(actions, DX12UiActionBits::HuntPreviousRT))
+				DX12HuntPreviousRT();
+			if (HasAction(actions, DX12UiActionBits::HuntNextRT))
+				DX12HuntNextRT();
 			if (HasAction(actions, DX12UiActionBits::HuntMarkVS))
 				DX12HuntCopySelectedHash(HuntCopyTarget::VS);
 			if (HasAction(actions, DX12UiActionBits::HuntMarkPS))
 				DX12HuntCopySelectedHash(HuntCopyTarget::PS);
 			if (HasAction(actions, DX12UiActionBits::HuntMarkCS))
 				DX12HuntCopySelectedHash(HuntCopyTarget::CS);
+			if (HasAction(actions, DX12UiActionBits::HuntMarkGS))
+				DX12HuntCopySelectedHash(HuntCopyTarget::GS);
+			if (HasAction(actions, DX12UiActionBits::HuntMarkDS))
+				DX12HuntCopySelectedHash(HuntCopyTarget::DS);
+			if (HasAction(actions, DX12UiActionBits::HuntMarkHS))
+				DX12HuntCopySelectedHash(HuntCopyTarget::HS);
 			if (HasAction(actions, DX12UiActionBits::HuntMarkIB))
 				DX12HuntCopySelectedHash(HuntCopyTarget::IB);
 			if (HasAction(actions, DX12UiActionBits::HuntMarkVB))
 				DX12HuntCopySelectedHash(HuntCopyTarget::VB);
+			if (HasAction(actions, DX12UiActionBits::HuntMarkRT))
+				DX12HuntCopySelectedHash(HuntCopyTarget::RT);
+			if (HasAction(actions, DX12UiActionBits::HuntNextMarkingMode))
+				DX12HuntNextMarkingMode();
 			if (HasAction(actions, DX12UiActionBits::HuntReset))
 				DX12HuntResetSelection();
 			if (HasAction(actions, DX12UiActionBits::Tune1Up))

@@ -1679,6 +1679,7 @@ void DX12ModMaybeRunDeferredInitialLoad();
 
 void ReleaseStoredPso(DX12StoredPso *record);
 void DX12DetachPipelineRecordLocked(ID3D12PipelineState *pipeline, DX12StoredPso &previous);
+void DX12ModForgetHuntMarkingPipeline(ID3D12PipelineState *pipeline);
 
 
 void StoreShaderBytecode(

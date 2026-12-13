@@ -384,7 +384,7 @@ public:
 	{
 	}
 
-	void ExecuteOriginalDraw(const DX12IaDrawInvocation &draw) const
+	void ExecuteOriginalDraw(const DX12IaDrawInvocation &draw, bool useShaderFixRoot = true) const
 	{
 		if (!commandList || !callbacks)
 			return;
@@ -396,8 +396,8 @@ public:
 		std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
 		if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList)) {
 			++st->depthWriteVersion;
-			if (!DX12InternalReplayState::IsActive() && st->boundReplacement &&
-				st->boundReplacement->augmentedRootSignature) {
+			if (useShaderFixRoot && !DX12InternalReplayState::IsActive() && !DX12HuntIsShowingOriginal() &&
+				st->boundReplacement && st->boundReplacement->augmentedRootSignature) {
 				DX12InternalReplayScope replay;
 				shaderFixRoot.emplace().Bind(commandList, *st,
 					st->boundReplacement->augmentedRootSignature.Get(),

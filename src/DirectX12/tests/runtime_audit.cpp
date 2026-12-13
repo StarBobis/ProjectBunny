@@ -2940,10 +2940,12 @@ void TestHuntingActiveIaBuffers(ID3D12Device *device)
 	bind(firstIndex.Get(), 0);
 	record();
 	DX12HuntOnPresent();
-	Require(overlayHas(L"IB:0/0  VB:1/1"),
-		"switching focus clears the prior category and deduplicates vertex slots");
+	Require(overlayHas(L"IB:2/2  VB:1/1"),
+		"simultaneous multi-target hunting retains prior categories and deduplicates vertex slots");
 	Require(DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0),
-		"the focused vertex candidate still suppresses its draw");
+		"the selected vertex/index candidates still suppress matching draws");
+	DX12HuntResetSelection();
+	Require(overlayHas(L"IB:0/0  VB:0/0"), "done hunting clears all IA candidates");
 	DX12HuntPreviousIB();
 	bind(firstIndex.Get(), 0);
 	record();

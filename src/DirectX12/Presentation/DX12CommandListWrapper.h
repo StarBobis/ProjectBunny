@@ -1009,7 +1009,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12Mcp::Record(DX12Mcp::Operation::Pipeline, mCommandList,
 					DX12WrapperRuntimeUtils::UnwrapPipelineState(pPipelineState));
 			if (DX12HotPathState::skipAll && mOrigSetPipelineState &&
-				!mRuntimeState.boundReplacement && !DX12ModHasShaderFixes()) {
+				!mRuntimeState.boundReplacement && !DX12ModHasShaderFixes() && !DX12HuntIsShowingOriginal()) {
 				DX12_PROF_API_SCOPE(SetPipelineState);
 				// Wrapper mode hands the game wrapped child objects; the
 				// skip-all fast path must still unwrap them before the
@@ -1453,10 +1453,11 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (!DX12InternalReplayState::IsActive()) {
 				const UINT64 generation = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
 				const bool capture = DX12FrameAnalysisState::CapturesDraws();
-				if (generation || capture || mRuntimeState.callerOutputs.Metadata()) {
+				const bool huntRt = DX12HuntTracksRenderTargets();
+				if (generation || capture || huntRt || mRuntimeState.callerOutputs.Metadata()) {
 					mRuntimeState.callerOutputs.Remember(mRuntimeState.device, NumRenderTargetDescriptors,
 						pRenderTargetDescriptors, RTsSingleHandleToDescriptorRange != FALSE,
-						pDepthStencilDescriptor, generation, capture || generation != 0);
+						pDepthStencilDescriptor, generation, capture || huntRt || generation != 0);
 				}
 			}
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
