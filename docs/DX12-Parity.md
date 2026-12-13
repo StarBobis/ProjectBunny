@@ -54,6 +54,24 @@
 
 以上脚本语义已通过本地回归，游戏内 Mod 的组合行为仍需目标环境复测。
 
+## 2026-12-13 DX11→DX12 全量功能对齐（F1–F15，`d8406dd0`–`3156e902`）
+
+基于 `1a5d1b92` 完成全部 15 项跨 API 功能模块对齐（排除 3D Vision `[Stereo]`/`[ConvergenceMap]`/`[Profile]`、DX11 延迟上下文与 `proxy_d3d11` 等 DX11 专有项），每一项均经 WARP GPU + D3D12 调试层（`debugErrorCount == 0`）专项回归验证并逐提交推送至 `main`：
+
+- **F1–F5**（`d8406dd0`、`7d4c9fb3`、`b630d535`、`a61f3793`、`9969ed09`）：INI 递归排除与全局设置、命令列表代理与作用域、4 类 Clear 事件与 3 个内置段及 `special = draw_3dmigoto_overlay`、完整 `pre`/`post` 恢复与全链路 `abort` 传播、全部 6 阶段目标/输出目标/动态槽与闭区间槽范围。
+- **F6–F10**（`81746879`、`d41448ef`、`5e86e613`、`7f58aaa3`、`3db22ff5`）：通用复制选项与 `->Region` 引用、完整 `clear` 与 GPU 同步 `store`、通用资源/变量/空间池与持久化/过期/代理、`@` 身份与完整资源/6 阶段着色器反射 Getter 及 `->HashRegion`/`->SpatialHash`、GPU 感知哈希 dHash 与 `[Filter*]` 及 `Snapshot/Restore*Textures`。
+- **F11–F15**（`300f6091`、`99f81aca`、`af20b6b1`、`0914fa45`、`3156e902`）：`TextureOverride` 创建期覆写与完整模糊匹配、SM6 DXIL 汇编替换/DXBC HLSL 反编译/DXIL 声明扩展、`CustomShader` 5 图形阶段/逐 RT 混合/Stream Output/根签名 `IniParams` 注入/Agility SDK 子对象 29/原生 `ExecuteIndirect` 完整支持、Hunting 多目标同时锁定/`marking_mode`/`marking_actions`/`show_original`/`reload_fixes`，以及 F8 帧分析全量 `analyse_options`、扩展 `dump =`（槽位/范围/池/区域）与原生 Render Pass 内延迟读回。
+
+**全量终验结果（基线 `3156e902`）**：
+
+- **DX12 x64 Release 全量 CTest**：`ctest --test-dir build/cmake-x64-release -R "^dx12_" --output-on-failure` **61/61 全部通过**（用时 117.19 秒，其中 `dx12_analysis_options_capture` 83.19 秒、`dx12_runtime_audit` 7.75 秒、`dx12_frame_analysis_full_parity` 0.19 秒，所有新增 WARP GPU 专项测试均通过 D3D12 调试层零报错检查）。
+- **DX11 x64 C++17 构建与回归**：`DirectX11`（`d3d11.dll`）与 `dx11_upstream_regression` 在 `build/dx11-upstream-dec12` 构建通过；单独运行 `dx11_upstream_regression` **1/1 通过**（用时 29.87 秒）。
+- **DX12 x64 TIMING 构建与 `dx12_stage_gates`**：`scripts/build_release_timing_x64.ps1` 构建通过，`dx12_stage_gates` **1/1 通过**（用时 25.82 秒）。TIMING 产物 SHA-256：
+  - `d3d12.dll`：`E87796341330C09BA132411120B1899CFA8B34BD6D3E4625557DF895E0D41DCB`
+  - `d3d12.pdb`：`919A6B0A434D3707E8C3EDE5DDCA93C38151059E2731E0EFE011C39DF3D9F24B`
+- **VitePress 2 文档站**：`usage/` 执行 `npm.cmd run docs:build` 通过（用时 3.02 秒）。
+- **待目标环境验证**：宿主机未挂载 `K:\ssmt4_1\resources\DX12`（`Test-Path` 返回 `False`），SSMT4 实机部署与真实游戏内组合场景回归待在挂载目标机上执行。
+
 ## 2026-12-13 实时蒙皮探针、静态 DXIL 反射、持久 RWTexture2D UAV 与纯贴图绘制修复（PR #24 / `121b56dc`）
 
 合并 `b709ce8c` 与 `121b56dc`，并补充 PR #21（`a3333b8b`）的根签名失效、间接绘制与描述符所有权修复。
