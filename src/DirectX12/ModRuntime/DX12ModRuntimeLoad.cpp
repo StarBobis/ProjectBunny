@@ -175,11 +175,17 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 			delegated.push_back(Bunny::IniDocumentText::ToLower(name));
 	}
 	// The flat draw executor runs only pre actions and queues named post lists.
-	// A scalar written directly in a shader's post phase needs the phased VM.
+	// Any direct post action (scalar, binding, resource, draw, clear, etc.) in a
+	// shader or reachable command list needs the phased VM.
 	std::unordered_set<std::wstring> postRoots;
+	const auto hasPostAction = [](const std::vector<Bunny::CommandListAction> &actions) {
+		return std::ranges::any_of(actions, [](const Bunny::CommandListAction &action) {
+			return action.kind == Bunny::CommandListActionKind::PostVariableAssignment ||
+				action.phase == Bunny::CommandListActionPhase::PostOnly;
+		});
+	};
 	const auto collectPostRoot = [&](const auto &config) {
-		if (std::ranges::find(config.actions, Bunny::CommandListActionKind::PostVariableAssignment,
-			&Bunny::CommandListAction::kind) != config.actions.end())
+		if (hasPostAction(config.actions))
 			postRoots.insert(Bunny::IniDocumentText::ToLower(config.section));
 	};
 	for (const auto &[hash, config] : overrides)
@@ -187,6 +193,15 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 	for (const auto &[name, group] : regexes)
 		if (MatchesGraphicsShader(group))
 			collectPostRoot(group);
+	for (const auto &section : ini.Sections()) {
+		if (!Bunny::MigotoCommandListParserText::IsExplicitCommandListSection(section.name))
+			continue;
+		const bool hasPostEntry = std::ranges::any_of(section.entries, [](const auto &entry) {
+			return entry.hasEquals && !_wcsnicmp(Bunny::IniDocumentText::Trim(entry.key).c_str(), L"post ", 5);
+		});
+		if (hasPostEntry)
+			delegated.push_back(Bunny::IniDocumentText::ToLower(section.name));
+	}
 	if (!hasAbort && delegated.empty() && postRoots.empty())
 		return {};
 	std::vector<std::wstring> roots;
@@ -1327,8 +1342,8 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	// still execute an automatic draw through the VM when its condition is true.
 	using BindingScope = MigotoCommandVmUtils::BindingScope;
 	RecordingRequirements result;
-	std::vector<std::wstring> pending;
-	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions, BindingScope scope) {
+	std::vector<std::pair<std::wstring, BindingScope>> pending;
+	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions, BindingScope scope, bool allowGraphicsWrite) {
 		for (const auto &action : actions) {
 			result.nativeIaRegions |= action.bufferRegion && (action.target.kind == Bunny::CommandListTargetKind::VertexBuffer ||
 				action.target.kind == Bunny::CommandListTargetKind::IndexBuffer);
@@ -1336,7 +1351,7 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 				action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect || SamplesIaBuffer(action);
 			result.bindingProperties |= Dx12CommandBindingProperties(action, nullptr, scope);
 			// Dispatch cannot write graphics slots, but a resource assignment can read them via ref.
-			if (scope == BindingScope::All && action.kind == Bunny::CommandListActionKind::SetShaderResource &&
+			if (allowGraphicsWrite && action.kind == Bunny::CommandListActionKind::SetShaderResource &&
 				(action.target.stage == Bunny::CommandListShaderStage::Vertex ||
 				 action.target.stage == Bunny::CommandListShaderStage::Pixel))
 				result.bindingProperties |= DX12GraphicsSrvTableAccess;
@@ -1346,20 +1361,25 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 				if (source && source->resource.empty())
 					result.bindingProperties |= DX12GraphicsSrvTableAccess;
 			}
-			if (action.kind == Bunny::CommandListActionKind::Run)
-				pending.push_back(action.commandList);
+			if (action.kind == Bunny::CommandListActionKind::Run) {
+				// Explicitly phased child runs inside command lists are also collected by DX12CollectDispatchBindingProperties
+				// under BindingScope::Dispatch so compute overrides do not activate graphics-only texture filter tracking.
+				const auto childScope = action.phase == Bunny::CommandListActionPhase::Default ? scope : BindingScope::Dispatch;
+				pending.emplace_back(action.commandList, childScope);
+			}
 		}
 	};
 	const auto scanOverride = [&](const auto &config, BindingScope scope = BindingScope::All) {
 		for (const auto *links : {&config.commandLists.pre, &config.commandLists.main, &config.commandLists.post})
-			pending.insert(pending.end(), links->begin(), links->end());
-		scan(config.actions, scope);
+			for (const auto &link : *links)
+				pending.emplace_back(link, scope);
+		scan(config.actions, scope, scope == BindingScope::All);
 	};
 	std::unordered_map<std::wstring, const Bunny::CommandListConfig *> byName;
 	byName.reserve(lists.size());
 	for (const auto &[name, list] : lists)
 		byName.emplace(Bunny::IniDocumentText::ToLower(name), &list);
-	std::unordered_set<const Bunny::CommandListConfig *> visited;
+	std::unordered_map<const Bunny::CommandListConfig *, unsigned> visitedScopes;
 	std::unordered_map<std::wstring, const Bunny::DX12CustomShaderElementSpec *> gameElements;
 	if (elements) {
 		for (const auto &[name, element] : *elements) {
@@ -1368,10 +1388,12 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 				gameElements.emplace(Bunny::IniDocumentText::ToLower(name), &element);
 		}
 	}
-	const auto scanPending = [&](bool fromShaderOverride, BindingScope scope = BindingScope::All) {
+	const auto scanPending = [&](bool fromShaderOverride, bool allowGraphicsWrite = true) {
 		while (!pending.empty()) {
-			const auto name = Bunny::IniDocumentText::ToLower(pending.back());
+			const auto item = std::move(pending.back());
 			pending.pop_back();
+			const auto name = Bunny::IniDocumentText::ToLower(item.first);
+			const auto scope = item.second;
 			if (fromShaderOverride) {
 				const auto element = gameElements.find(name);
 				if (element != gameElements.end()) {
@@ -1385,13 +1407,18 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 				}
 			}
 			const auto list = byName.find(name);
-			if (list != byName.end() && visited.insert(list->second).second) {
-				scan(list->second->actions, scope);
+			if (list != byName.end()) {
+				const unsigned scopeBits = (scope == BindingScope::All ? 3u : 1u) | (allowGraphicsWrite ? 4u : 0u);
+				auto &seenBits = visitedScopes[list->second];
+				if ((seenBits & scopeBits) == scopeBits)
+					continue;
+				seenBits |= scopeBits;
+				scan(list->second->actions, scope, allowGraphicsWrite);
 				if (proxyGraph && !proxyGraph->Empty()) {
 					if (const auto sources = proxyGraph->sourcesByDestination.find(name);
 						sources != proxyGraph->sourcesByDestination.end()) {
 						for (const auto &source : sources->second)
-							pending.push_back(source);
+							pending.emplace_back(source, scope);
 					}
 				}
 			}
@@ -1402,19 +1429,19 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	for (const auto &[name, regex] : regexes)
 		if (MatchesGraphicsShader(regex))
 			scanOverride(regex);
-	scanPending(true);
+	scanPending(true, true);
 	if (gamePresent)
-		pending.emplace_back(L"Present");
+		pending.emplace_back(L"Present", BindingScope::All);
 	for (const auto &[hash, group] : textures)
 		for (const auto &texture : group)
 			scanOverride(texture);
-	scanPending(false);
+	scanPending(false, true);
 	// Visit shared lists in the broader scope first. A CS-only regex must not
 	// re-enable unsupported graphics filters through its flat action list.
 	for (const auto &[name, regex] : regexes)
 		if (!MatchesGraphicsShader(regex))
 			scanOverride(regex, BindingScope::Dispatch);
-	scanPending(false, BindingScope::Dispatch);
+	scanPending(false, false);
 	return result;
 }
 
@@ -1501,6 +1528,8 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::Dispatch:
 		case Bunny::CommandListActionKind::SetCommandListProxy:
 		case Bunny::CommandListActionKind::DrawOverlay:
+		case Bunny::CommandListActionKind::HandlingAbort:
+		case Bunny::CommandListActionKind::PostVariableAssignment:
 			return true;
 		case Bunny::CommandListActionKind::SetRenderState:
 			if (MigotoIniCommandListUtils::EqualsI(action.value, L"null") &&
@@ -1564,9 +1593,21 @@ void BuildDx12RuntimeEffectIndexes(
 					config.commandLists.main, commandLists, commandListEffect) ||
 				TextureOverrideActionsHaveRuntimeEffect(
 					config, true, commandLists, commandListEffect);
+			const bool postActionEffect = std::any_of(config.actions.begin(), config.actions.end(),
+				[&](const Bunny::CommandListAction &action) {
+					if (action.phase == Bunny::CommandListActionPhase::PostOnly ||
+						action.kind == Bunny::CommandListActionKind::PostVariableAssignment)
+						return true;
+					if (action.kind == Bunny::CommandListActionKind::Run)
+						return CommandListLinksHaveRuntimeEffect({ action.commandList }, commandLists, commandListEffect);
+					return action.kind == Bunny::CommandListActionKind::CheckTextureOverride;
+				});
 			const bool postEffect =
+				postActionEffect ||
 				CommandListLinksHaveRuntimeEffect(
-					config.commandLists.post, commandLists, commandListEffect);
+					config.commandLists.post, commandLists, commandListEffect) ||
+				CommandListLinksHaveRuntimeEffect(
+					config.commandLists.main, commandLists, commandListEffect);
 			(*textureOverridePreEffect)[config.section] = preEffect;
 			(*textureOverridePostEffect)[config.section] = postEffect;
 		}
@@ -1594,6 +1635,10 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	bool anyTextureOverridePreEffect,
 	bool anyTextureOverridePostEffect)
 {
+	if (!includePost && action.phase == Bunny::CommandListActionPhase::PostOnly)
+		return false;
+	if (includePost && action.phase == Bunny::CommandListActionPhase::PreOnly)
+		return false;
 	switch (action.kind) {
 	case Bunny::CommandListActionKind::Run:
 		return CommandListHasPhaseRuntimeEffect(
@@ -1637,6 +1682,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::GpuDrawGate:
 	case Bunny::CommandListActionKind::SetCommandListProxy:
 	case Bunny::CommandListActionKind::DrawOverlay:
+	case Bunny::CommandListActionKind::HandlingAbort:
 		return true;
 	case Bunny::CommandListActionKind::SetRenderState:
 		return MigotoIniCommandListUtils::EqualsI(action.value, L"null") &&
@@ -2456,7 +2502,14 @@ bool DX12ModRuntimeLoad(
 				storeCbv = Bunny::MigotoCommandListParser::ParseActionFromEntry(L"store", entry.value, &action) &&
 					action.target.kind == Bunny::CommandListTargetKind::ConstantBuffer;
 			}
-			if (!entry.hasEquals || !Bunny::MigotoCommandListParserText::IsResourceAssignmentKey(entry.key))
+			if (!entry.hasEquals)
+				continue;
+			std::wstring assignmentKey = Bunny::IniDocumentText::Trim(entry.key);
+			if (Bunny::MigotoCommandListParserText::StartsWithI(assignmentKey, L"post "))
+				assignmentKey = Bunny::IniDocumentText::Trim(assignmentKey.substr(5));
+			else if (Bunny::MigotoCommandListParserText::StartsWithI(assignmentKey, L"pre "))
+				assignmentKey = Bunny::IniDocumentText::Trim(assignmentKey.substr(4));
+			if (!Bunny::MigotoCommandListParserText::IsResourceAssignmentKey(assignmentKey))
 				continue;
 			if (const auto source = DX12GraphicsTextureSource::Parse(entry.value)) {
 				capturesSlot |= source->resource.empty();
@@ -3143,7 +3196,7 @@ bool AppendActionToCompiledPlan(
 	const Bunny::CommandListAction &action,
 	DX12CompiledCommandListPlan *plan)
 {
-	if (!plan)
+	if (!plan || action.phase != Bunny::CommandListActionPhase::Default)
 		return false;
 
 	auto targetNeedsDescriptorBindings = [](const Bunny::CommandListTarget &target) {
@@ -3465,7 +3518,7 @@ bool CompileCommandListPlanRecursive(
 		if (action.kind == Bunny::CommandListActionKind::Run)
 		{
 			DX12CompiledCommandListPlan childPlan;
-			if (action.batchDraws || !CompileCommandListPlanRecursive(
+			if (action.batchDraws || action.phase != Bunny::CommandListActionPhase::Default || !CompileCommandListPlanRecursive(
 					action.commandList, commandLists, compiledPlans, visiting, &childPlan, proxyGraph))
 			{
 				plan.unsupported = true;
@@ -3694,7 +3747,8 @@ void BuildDx12CompiledTextureOverridePlans(
 						switch (action.kind) {
 						case Bunny::CommandListActionKind::Run: {
 							auto commandPlan = compiledCommandListPlans.find(action.commandList);
-							if (action.batchDraws || commandPlan == compiledCommandListPlans.end() ||
+							if (action.batchDraws || action.phase != Bunny::CommandListActionPhase::Default ||
+								commandPlan == compiledCommandListPlans.end() ||
 								commandPlan->second.unsupported) {
 								plan.hasUnsupportedCommandActions = true;
 								break;

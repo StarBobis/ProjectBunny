@@ -1855,14 +1855,37 @@ public:
 			DX12_DIAG_ELAPSED_US(applySegmentBegin));
 		DX12_PROF_COUNT("IaApplied");
 		DX12_DIAG_QPC_RESET(applySegmentBegin);
-		DX12ModRunPostShaderOverrideReplacement(
-			commandList, runtimeState.pipelineState, iaState, draw.Parameters(), replacement);
-		if (replacement->dynamicDrawPost) {
-			drawExecutor.ExecuteDispatches(*replacement);
-			const bool postSrvs = std::ranges::any_of(replacement->draws, [](const auto &call) { return bool(call.orderedSrvPatches); });
-			drawExecutor.ExecuteDynamicDraws(*replacement, *restoreIa, draw, postSrvs);
-		} else if (!replacement->gameShaders.empty())
-			drawExecutor.ExecuteGameShaders(*replacement);
+		if (replacement->HasPostDrawCommands() || !replacement->queuedPostTextureOverrides.empty()) {
+			replacement->draws.clear();
+			replacement->dispatches.clear();
+			replacement->gameShaders.clear();
+			replacement->drawSrvPatches.clear();
+			replacement->originalDraw = {};
+			replacement->hasIndexBuffer = false;
+			replacement->indexBuffer = {};
+			replacement->vertexBufferStartSlot = 0;
+			replacement->vertexBuffers.clear();
+			DX12ModRunPostShaderOverrideReplacement(
+				commandList, runtimeState.pipelineState, iaState, draw.Parameters(), replacement);
+			const bool hasPostIa = replacement->hasIndexBuffer || !replacement->vertexBuffers.empty();
+			const bool hasPostDraws = !replacement->draws.empty() || !replacement->gameShaders.empty();
+			if (!replacement->dispatches.empty())
+				drawExecutor.ExecuteDispatches(*replacement);
+			if (hasPostDraws) {
+				DX12IaReplacementBindingExecutor postIaExecutor(commandList, callbacks);
+				if (hasPostIa)
+					postIaExecutor.Apply(*replacement);
+				const bool postSrvs = !replacement->drawSrvPatches.empty() ||
+					std::ranges::any_of(replacement->draws, [](const auto &call) { return bool(call.orderedSrvPatches); });
+				drawExecutor.ExecuteDynamicDraws(*replacement, *restoreIa, draw, postSrvs);
+				if (hasPostIa)
+					postIaExecutor.Restore(*replacement, *restoreIa);
+			} else if (hasPostIa) {
+				// Explicit post IA bindings without a post draw persist into subsequent game calls (DX11 parity).
+				DX12IaReplacementBindingExecutor postIaExecutor(commandList, callbacks);
+				postIaExecutor.Apply(*replacement);
+			}
+		}
 		DX12_PROF_CPU_STAGE(
 			"IaReplacement", "apply_post_override", draw.indexed ? 1u : 0u, 1,
 			DX12_DIAG_ELAPSED_US(applySegmentBegin));

@@ -196,7 +196,7 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 
 `SetThisResource` 需要一个**已按描述符命中**的目标；没有命中目标时是空操作，并写诊断日志 `DX12SetThisResourceDiag` / `skipped_no_target`（`DX12CommandListExecutor.h:507`）。因此按 IA 绑定命中的覆盖段里，`this` 没有可替换对象。
 
-`handling` 识别 `skip`（跳过原始直接绘制/派发）与 `abort`（含 `pre handling = abort`、`post handling = abort`，结束当前阶段调用链，支持按键回调、`[Constants]`、`[Present]`、普通计算覆盖与图形覆盖/正则链）；其它取值（如 `handling = force`）不被识别。
+`handling` 识别 `skip`（跳过原始直接绘制/派发/Clear）与 `abort`（含 `pre handling = abort`、`post handling = abort` 与同时作用于两阶段的裸 `handling = abort`），在按键回调、`[Constants]`、独立与游戏绑定 `[Present]`、Clear 事件、`TextureOverride`（含 `CheckTextureOverride`）、普通计算覆盖、图形覆盖/正则链及自定义着色器子调用中逐层传播；其它取值（如 `handling = force`）不被识别。
 
 ### 2.8 `CheckTextureOverride`
 
@@ -277,8 +277,9 @@ DX12 的分阶段执行器（`src/DirectX12/Config/DX12CpuCommandLists.h`）在�
 - 无前缀命令与 `pre ...` 在前置阶段执行；`post ...` 在后置阶段执行（例如绘制/派发/原生 Present 返回后，或 `hold`/`toggle` 释放时）。
 - `pre` 与 `post` 分别求值分支条件，同一分支块内声明的 `local` 变量会在本次调用的 `pre` 与 `post` 之间传递并隔离于外层同名全局变量。
 - `post` 表达式在真正进入 post 阶段执行时求值（因此需要恢复旧值时应先在 pre 保存到临时变量）。
-- 除 `post $var =` / `post xNN =` 外，特定上下文还支持 `post run =`、`post handling = abort`、`post draw` / `post dispatch`、`post preset`、`post dump`、`post analyse_options`、`post reset_per_frame_limits`、`post cs-tN/uN/cbN` 与 `post Pool[...] = null`。
-- **仍不支持任意 DX11 风格 `post <图形资源绑定>` 自动恢复**（如 `post ps-t0 = ResourceX` 不会作为图形绑定延后恢复执行）。
+- 除 `post $var =` / `post xNN =` 外，全部通用命令均支持单层 `pre ` / `post ` 前缀（重复前缀如 `pre pre`/`pre post` 会被拒绝）：包括资源绑定（`ps-tN`/`vs-tN`/`cs-tN`/`cs-uN`/`*-cbN`/`ib`/`vbN`）、资源赋值/复制/别名/采样/池操作、`run =`、`CheckTextureOverride =`、`CommandListA = ...`、`draw`/`dispatch`、`clear`/`store`/`dump`/`preset`/`analyse_options`/`reset_per_frame_limits`/`special = draw_3dmigoto_overlay` 与 `handling = abort`。
+- 在图形与计算覆盖中，原始绘制/派发返回后会先恢复游戏原始 SRV/IA/计算描述符绑定，再执行 `post` 阶段的复制、赋值、绘制或派发，并在 `post draw` / `post dispatch` 结束后再次恢复调用者绑定；若 `post` 阶段仅显式改绑 `post vbN` / `post ib` 而未发起 `post draw`，该 IA 改绑会按 DX11 语义持续生效到后续游戏绘制。
+- 裸 `run = CustomShader*` 按 DX11 语义仅在 `pre` 阶段运行一次（依次执行其自身的 `pre` 与 `post` 并在退出时恢复调用者计算资源表）；显式 `post run = CustomShader*` 则延后到 `post` 阶段执行。
 
 ---
 

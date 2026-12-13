@@ -2093,7 +2093,8 @@ void DX12ModRunPostShaderOverrideReplacement(
 	const DrawCallParameters &call,
 	DX12ModIaReplacement *replacement)
 {
-	if (!replacement || !commandList || !pipelineState || !DX12ModHasActiveShaderOverrides() ||
+	if (!replacement || !commandList || !pipelineState ||
+		(!DX12ModHasActiveShaderOverrides() && !DX12ModHasActiveTextureOverrides()) ||
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawPost))
 		return;
 	if (!replacement->HasPostDrawCommands() &&
@@ -2117,6 +2118,7 @@ void DX12ModRunPostShaderOverrideReplacement(
 	for (const DX12ModIaReplacement::QueuedTextureOverridePost &queued :
 	     replacement->queuedPostTextureOverrides)
 		executor.RunQueuedPostTextureOverride(queued);
+	executor.PrepareOriginalDraw();
 	const bool resourcesChanged = ApplyPendingResourceViewsForCommandList(
 		device, commandList, iaState, pendingResourceViews, replacement);
 	if (resourcesChanged)
@@ -2473,6 +2475,7 @@ private:
 void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDrawMatch &match, bool post)
 {
 	observedDynamicCommandState = true;
+	BoolScope suppressQueuedPost(&mSuppressQueuedTextureOverridePost, true);
 	// A native draw can return after Constants has published new globals but
 	// before the fast generation changes. Never restore the old frame there.
 	if (match.generation != mReloadGeneration || !DX12CommandPhaseCurrent(match.generation))
@@ -2482,13 +2485,15 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 	const DrawCommandFrames frameFor(mVm);
 	if (post && !match.postLocals.empty())
 		frameFor.RestorePostLocals(match);
-	const auto apply = [&](auto &vm, const Bunny::CommandListAction &action) {
+	const auto apply = [&](auto &vm, const Bunny::CommandListAction &action) -> bool {
 		if (ApplyDx12CommandVmAction(vm, action, false, limits))
-			return;
+			return true;
 		std::swap(mVm, vm);
-		if (!ApplyVmAction(action, false))
-			ApplyDrawAction(action, 0, post, nullptr);
+		bool completed = true;
+		if (!ApplyVmAction(action, post, post))
+			completed = ApplyDrawAction(action, 0, post, nullptr, nullptr, 0, post);
 		std::swap(mVm, vm);
+		return completed;
 	};
 	const auto child = [&](const Bunny::CommandListAction &action, bool inheritedPost, const auto &run, auto &caller) {
 		if (!Bunny::IsCpuCustomShader(action.commandList))
@@ -2506,9 +2511,10 @@ void DX12CommandListExecutor::RunDynamicDrawPhase(const Bunny::DynamicShaderDraw
 			if (spec != elements->end()) {
 				if (spec->second.IsComputeOnly()) {
 					std::swap(mVm, caller);
-					RunCustomCompute(*config, false);
+					bool completed = true;
+					RunCustomCompute(*config, false, &completed);
 					std::swap(mVm, caller);
-					return true;
+					return completed;
 				}
 				if (!spec->second.callerGraphics && spec->second.hasStage[0] && spec->second.hasStage[4]) {
 					std::swap(mVm, caller);

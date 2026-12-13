@@ -199,6 +199,8 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::LocalVariableAssignment:
 	case Kind::SetShaderConstant:
 	case Kind::SetCommandListProxy:
+	case Kind::CheckTextureOverride:
+	case Kind::DrawOverlay:
 		return true;
 	default:
 		return false;
@@ -230,10 +232,23 @@ public:
 	DX12CommandListExecutor &Executor(const DrawCallParameters &call)
 	{
 		if (!executor) {
-			executor = std::make_unique<DX12CommandListExecutor>(Device(), list, emptyIa, call, nullptr);
+			executor = std::make_unique<DX12CommandListExecutor>(Device(), list, emptyIa, call, &dummyReplacement);
 			executor->mComputeSession = std::move(compute);
 		}
 		return *executor;
+	}
+
+	DX12ModIaReplacement dummyReplacement;
+
+	DX12DispatchSlotMap SaveComputeResources() const
+	{
+		return executor ? executor->mComputeResources : DX12DispatchSlotMap{};
+	}
+
+	void RestoreComputeResources(DX12DispatchSlotMap saved)
+	{
+		if (executor)
+			executor->mComputeResources = std::move(saved);
 	}
 
 	bool Dispatch(const DX12DispatchSlotMap &slots, UINT64 generation, const std::array<UINT, 3> &groups,
@@ -639,11 +654,24 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 	bool skip = false;
 	bool callerBindings = true;
 	bool pendingUavWrites = false;
-	const auto apply = [&](auto &vm, const Bunny::CommandListAction &action) {
+	bool inPostPhase = false;
+	const auto apply = [&](auto &vm, const Bunny::CommandListAction &action) -> bool {
 		using Kind = Bunny::CommandListActionKind;
 		switch (action.kind) {
 		case Kind::HandlingSkip:
 			skip = true;
+			break;
+		case Kind::CheckTextureOverride: {
+			auto &executor = recording.Executor(vm.call);
+			recording.dummyReplacement.skip = false;
+			const bool explicitPostBoth = inPostPhase && action.phase == Bunny::CommandListActionPhase::PostOnly;
+			const bool completed = executor.RunCheckTextureOverrideTarget(action.target, 1, inPostPhase, explicitPostBoth);
+			if (!inPostPhase && recording.dummyReplacement.skip)
+				skip = true;
+			return completed;
+		}
+		case Kind::DrawOverlay:
+			DX12SuppressAutoOverlayForCurrentPresent();
 			break;
 		case Kind::SetConstantBuffer:
 		case Kind::SetShaderResource:
@@ -724,6 +752,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		default:
 			ApplyDx12CommandVmAction(vm, action, false, plan.programs->frameLimits.get());
 		}
+		return true;
 	};
 	const auto runChild = [&](const Bunny::CommandListAction &action, bool post, const auto &run,
 		MigotoCommandVmUtils::State &caller) {
@@ -734,12 +763,14 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			const auto spec = plan.programs->shaders.find(name);
 			auto *limit = Bunny::FindCommandFrameLimit(plan.programs->frameLimits.get(), name);
 			if (spec != plan.programs->shaders.end() && (!limit || limit->Enter())) {
+				auto savedComputeResources = recording.SaveComputeResources();
 				DispatchShaderCall child{spec->second};
 				if (child.spec.localComputeIniParams)
 					child.parameters.resize(Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 4);
 				const auto parent = std::exchange(shader, &child);
 				completed = run(false) && run(true);
 				shader = parent;
+				recording.RestoreComputeResources(std::move(savedComputeResources));
 				computeSucceeded = completed && child.issued && child.complete;
 			}
 			if (plan.preSkin && !computeSucceeded)
@@ -756,6 +787,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		return prepared && (post ? body.postPlan : body.prePlan).ApplyComputeAction(vm, index, action);
 	};
 	const auto phase = [&](bool post) {
+		inPostPhase = post;
 		const auto run = [&](const std::wstring &root) {
 			return Bunny::RunPhasedCommandList(plan.programs->lists, root, post, frameFor,
 				[](const auto &) { return true; }, apply, 0, runChild, applyPrepared);

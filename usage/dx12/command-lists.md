@@ -45,7 +45,7 @@ run = CommandListApply
 | `drawinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次调用内独立 CS 写出的 16 字节参数。见[GPU 写入的绘制参数](./custom-shaders.md#gpu-写入的绘制参数) |
 | `drawindexedinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次独立 CS 写出的 20 字节参数，按绘制时的索引视图检查范围。 |
 | `drawindexedinstancedindirect = ResourceArgs, 字节偏移, 最大绘制数` | 批量提交游戏绘制替换。独立 CS 写出按顺序排列的 20 字节索引绘制参数，在最大条数对应的参数区之后写入一个 `uint` 实际条数。见[GPU 写入的绘制参数](./custom-shaders.md#gpu-写入的绘制参数)。 |
-| `handling = abort`、`pre`/`post handling = abort` | 结束按键回调、`[Constants]`、`[Present]`、普通计算覆盖或图形覆盖当前阶段的调用链 |
+| `handling = abort`、`pre`/`post handling = abort` | 结束按键回调、`[Constants]`、独立与游戏绑定 `[Present]`、Clear 事件、`TextureOverride`/`CheckTextureOverride`、普通计算覆盖或图形覆盖当前阶段的调用链并向上传播 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |
 | `draw = auto`、`drawindexed = auto` | 按 VB0 或索引视图的容量绘制一个实例 |
@@ -238,7 +238,7 @@ post $value = 3
 
 `[Constants]` 通过 `run` 调用的标量命令列表也能终止调用它的阶段。用户设置文件中的持久变量赋值按执行顺序恢复，若在抵达该赋值前终止，变量保留当时的值。
 
-不要将 DX11 任意 `post <资源命令>` 或自定义资源复制语义整体迁移。需要恢复时先确认该类型命令的执行路径。
+图形、计算、`TextureOverride`、混合 `[Present]` 和 Clear 事件均支持单层 `pre ` / `post ` 前缀的资源绑定、复制、赋值、绘制/派发与 `handling = abort`（重复前缀如 `pre pre`/`pre post` 会被忽略）。在 `ShaderOverride` 中，原始绘制/派发结束后会自动恢复游戏绑定，再执行 `post` 阶段的复制、改绑和 `post draw`/`post dispatch`；若 `post` 阶段仅改绑 `post vbN`/`post ib` 而没有 `post draw`，改绑会持续作用于后续游戏绘制（与 DX11 一致）。裸 `run = CustomShader*` 仅在 `pre` 阶段运行一次，显式 `post run = CustomShader*` 在 `post` 阶段运行。
 
 ## 从缓冲区读取标量
 

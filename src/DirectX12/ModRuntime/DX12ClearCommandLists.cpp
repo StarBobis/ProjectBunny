@@ -181,9 +181,11 @@ bool RunClearThisTextureOverrides(
 		match.matchedHash = inv.viewSummary.huntHash;
 		match.descriptorHash = inv.viewSummary.huntHash;
 		inv.dummyReplacement.skip = false;
-		executor.RunTextureOverride(match, 1, post);
+		const bool completed = executor.RunTextureOverride(match, 1, post, post);
 		if (!post && inv.dummyReplacement.skip)
 			skip = true;
+		if (!completed)
+			return false;
 	}
 	return true;
 }
@@ -219,7 +221,7 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 		}
 		return it->second;
 	};
-	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
+	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) -> bool {
 		using Kind = Bunny::CommandListActionKind;
 		switch (action.kind) {
 		case Kind::HandlingSkip:
@@ -228,13 +230,17 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			break;
 		case Kind::CheckTextureOverride:
 			if (action.target.kind == Bunny::CommandListTargetKind::This) {
-				RunClearThisTextureOverrides(inv, post, skip);
+				if (!RunClearThisTextureOverrides(inv, post, skip))
+					return false;
 			} else {
 				auto &executor = inv.EnsureExecutor(vm.call);
 				inv.dummyReplacement.skip = false;
-				executor.RunCheckTextureOverrideTarget(action.target, 1, post);
+				const bool explicitPostBoth = post && action.phase == Bunny::CommandListActionPhase::PostOnly;
+				const bool completed = executor.RunCheckTextureOverrideTarget(action.target, 1, post, explicitPostBoth);
 				if (!post && inv.dummyReplacement.skip)
 					skip = true;
+				if (!completed)
+					return false;
 			}
 			break;
 		case Kind::DrawOverlay:
@@ -268,6 +274,7 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			ApplyDx12CommandVmAction(vm, action, false, programs.frameLimits.get(), inv.generation);
 			break;
 		}
+		return true;
 	};
 	const auto runChild = [&](const Bunny::CommandListAction &action, bool childPost, const auto &run,
 		MigotoCommandVmUtils::State &caller) {
@@ -282,12 +289,13 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			return true;
 		}
 		auto &executor = inv.EnsureExecutor(caller.call);
+		bool completed = true;
 		if (const auto *config = executor.SnapshotCommandListConfig(specIt->second.section)) {
 			std::swap(executor.mVm, caller);
-			executor.RunCustomCompute(*config, childPost);
+			executor.RunCustomCompute(*config, childPost, &completed);
 			std::swap(executor.mVm, caller);
 		}
-		return true;
+		return completed;
 	};
 	Bunny::RunPhasedCommandList(programs.lists, rootName, post, frameFor,
 		[](const auto &) { return true; }, apply, 0, runChild);

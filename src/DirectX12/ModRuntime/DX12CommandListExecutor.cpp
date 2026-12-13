@@ -2191,7 +2191,7 @@ bool RunNamedCommandList(
 	DX12CommandListExecutor executor(
 		device, commandList, emptyIa, {},
 		replacement, pendingResourceViews);
-	executor.RunCommandListLinks(Bunny::CommandListLinks{ {}, { name }, {} }, true);
+	executor.RunNamedRootBothPhases(name);
 #if DX12_TIMING_BUILD
 	const MigotoCommandVmUtils::ExpressionContext vmProbeContext;
 	DX12_LOG_FLUSH("DX12PresentDiag",

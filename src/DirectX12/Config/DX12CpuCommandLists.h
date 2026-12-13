@@ -220,6 +220,13 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 			if (explicitPhase) {
 				const auto prefix = post ? 5u : 4u;
 				entry.key = IniDocumentText::Trim(entry.key.substr(prefix));
+				const auto innerLower = IniDocumentText::ToLower(entry.key);
+				if (innerLower.empty() || innerLower.starts_with(L"pre ") || innerLower.starts_with(L"post ") ||
+					innerLower.starts_with(L"pre\t") || innerLower.starts_with(L"post\t")) {
+					if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
+						inspect(body, key, nullptr);
+					continue;
+				}
 				entry.rawLine = IniDocumentText::Trim(entry.rawLine);
 				entry.rawLine.erase(0, prefix);
 			}
@@ -232,6 +239,8 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 					inspect(body, key, nullptr);
 				continue;
 			}
+			if (explicitPhase)
+				action.phase = post ? CommandListActionPhase::PostOnly : CommandListActionPhase::PreOnly;
 			// Inspect normalized source actions, before filtering or creating post imports.
 			if constexpr (!std::is_same_v<Inspect, std::nullptr_t>)
 				inspect(body, key, &action);
@@ -251,7 +260,8 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 				IsCpuCustomShader(action.commandList);
 			const bool inheritedRun = action.kind == Kind::Run && !shaderRun;
 			if (!explicitPhase && (action.kind == Kind::ControlFlow || inheritedRun ||
-				action.kind == Kind::HandlingAbort || action.kind == Kind::SetCommandListProxy))
+				action.kind == Kind::HandlingAbort || action.kind == Kind::SetCommandListProxy ||
+				action.kind == Kind::CheckTextureOverride))
 				body.post.push_back(action);
 			// Assign each arm independently before the phases prune empty branches.
 			// Import at the declaration, so earlier post commands still see the global.
@@ -467,7 +477,12 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 		} else {
 			if (action.kind == CommandListActionKind::LocalVariableAssignment)
 				executing.BindLocal(action);
-			apply(body.vm, action);
+			if constexpr (std::is_same_v<decltype(apply(body.vm, action)), bool>) {
+				if (!apply(body.vm, action))
+					return abortPhase();
+			} else {
+				apply(body.vm, action);
+			}
 		}
 	}
 	return true;
