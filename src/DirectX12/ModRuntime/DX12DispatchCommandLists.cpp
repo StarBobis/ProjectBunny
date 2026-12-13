@@ -914,7 +914,7 @@ static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3
 		case Kind::DumpResource:
 			if (DX12FrameAnalysisState::IsCapturing()) {
 				auto &executor = recording.Executor(vm.call);
-				DX12DumpNamedResource(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, action);
+				DX12DumpNamedResource(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, action, &vm);
 			}
 			break;
 		case Kind::StoreBufferFloat: {

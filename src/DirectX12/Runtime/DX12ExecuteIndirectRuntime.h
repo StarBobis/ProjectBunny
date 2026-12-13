@@ -28,6 +28,7 @@ public:
 	// The native signature owns this metadata even if two wrappers expose the same object.
 	inline static constexpr GUID rootChangesKey{0x1e8e7bb1, 0x525a, 0x4717, {0x94, 0xd1, 0x17, 0xab, 0xa1, 0x87, 0xf6, 0x61}};
 	inline static constexpr GUID terminalArgumentKey{0xfba9342e, 0x1324, 0x4b78, {0xb3, 0x8a, 0x94, 0xaf, 0xd8, 0x07, 0x4c, 0x15}};
+	inline static constexpr GUID byteStrideKey{0x3c91a20e, 0x8471, 0x49c2, {0x9a, 0x12, 0x6f, 0x4b, 0x09, 0x5e, 0xd1, 0x22}};
 
 	static void RecordRootChanges(IUnknown *object, const D3D12_COMMAND_SIGNATURE_DESC &desc)
 	{
@@ -38,6 +39,18 @@ public:
 			desc.pArgumentDescs);
 		const auto type = desc.pArgumentDescs[desc.NumArgumentDescs - 1].Type;
 		signature->SetPrivateData(terminalArgumentKey, sizeof(type), &type);
+		const UINT stride = desc.ByteStride;
+		signature->SetPrivateData(byteStrideKey, sizeof(stride), &stride);
+	}
+
+	static UINT ByteStride(ID3D12CommandSignature *signature)
+	{
+		UINT stride = 0;
+		UINT bytes = sizeof(stride);
+		if (!signature || FAILED(signature->GetPrivateData(byteStrideKey, &bytes, &stride)) ||
+			bytes != sizeof(stride))
+			return 0;
+		return stride;
 	}
 
 	static std::optional<D3D12_INDIRECT_ARGUMENT_TYPE> TerminalArgument(ID3D12CommandSignature *signature)

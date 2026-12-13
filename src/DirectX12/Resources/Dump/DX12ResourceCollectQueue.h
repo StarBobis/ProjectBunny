@@ -137,7 +137,10 @@ public:
 	bool sourceRetained = false;
 	bool dumpMipmaps = true;
 	unsigned bufferFormats = 0;
+	unsigned textureFormats = 0;
+	unsigned callOptions = 0;
 	std::wstring primaryFile;
+	std::wstring jpegFile;
 	std::wstring textFile;
 	std::wstring fileName;
 	std::string dedupeKey;

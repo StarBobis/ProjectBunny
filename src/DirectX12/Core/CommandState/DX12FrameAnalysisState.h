@@ -3,6 +3,7 @@
 // Frame-analysis runtime state (capture, marking, selection).
 // Split out of Core/DX12CommandState.h; include that umbrella header from existing code.
 #include "../DX12Diagnostics.h"
+#include <unordered_set>
 
 struct DX12CommandBufferReadback;
 
@@ -15,6 +16,10 @@ public:
 	inline static bool capturing = false;
 	inline static bool dumpPending = false;
 	inline static UINT captureFramesRemaining = 0;
+	inline static UINT captureFrameNumber = 1;
+	inline static std::atomic<bool> analyseFrameHeld{ false };
+	inline static std::atomic<bool> holdModeActive{ false };
+	inline static std::unordered_set<const void *> seenClearRtResources;
 	inline static std::atomic<LONG> fastStateFlags{ 0 };
 	inline static std::atomic<UINT64> fastCapturingSession{0};
 	inline static wchar_t path[MAX_PATH] = {};
@@ -25,6 +30,7 @@ public:
 	inline static std::vector<std::shared_ptr<DX12CommandBufferReadback>> commandReadbacks;
 	inline static UINT64 commandReadbackBytes = 0;
 	inline static constexpr UINT CaptureFramesPerDump = 1;
+	inline static constexpr UINT MaxHoldCaptureFrames = 64;
 	static constexpr LONG FLAG_ACTIVE = 1 << 0;
 	static constexpr LONG FLAG_CAPTURE_REQUESTED = 1 << 1;
 	static constexpr LONG FLAG_CAPTURING = 1 << 2;
@@ -96,6 +102,9 @@ private:
 		commandDumpNumber = 0;
 		commandReadbacks.clear();
 		commandReadbackBytes = 0;
+		seenClearRtResources.clear();
+		captureFrameNumber = 1;
+		holdModeActive.store(false, std::memory_order_release);
 		active = true;
 		captureRequested = false;
 		capturing = false;
@@ -117,11 +126,14 @@ public:
 			return;
 		}
 		commandReadbacks.clear();
+		seenClearRtResources.clear();
 		active = false;
 		captureRequested = false;
 		capturing = false;
 		dumpPending = false;
 		captureFramesRemaining = 0;
+		captureFrameNumber = 1;
+		holdModeActive.store(false, std::memory_order_release);
 		PublishFastStateLocked();
 		CloseLogLocked();
 		ReleaseSRWLockExclusive(&lock);
@@ -144,9 +156,49 @@ public:
 			captureRequested = false;
 			capturing = true;
 			captureFramesRemaining = CaptureFramesPerDump;
+			captureFrameNumber = 1;
+			seenClearRtResources.clear();
 			PublishFastStateLocked();
 		}
 		ReleaseSRWLockExclusive(&lock);
+	}
+
+	static void SetAnalyseFrameHeld(bool held)
+	{
+		analyseFrameHeld.store(held, std::memory_order_release);
+	}
+
+	static bool IsAnalyseFrameHeld()
+	{
+		return analyseFrameHeld.load(std::memory_order_acquire);
+	}
+
+	static void SetHoldMode(bool enabled)
+	{
+		holdModeActive.store(enabled, std::memory_order_release);
+	}
+
+	static bool IsHoldMode()
+	{
+		return holdModeActive.load(std::memory_order_acquire);
+	}
+
+	static UINT CurrentFrameNumber()
+	{
+		AcquireSRWLockShared(&lock);
+		const UINT frame = captureFrameNumber;
+		ReleaseSRWLockShared(&lock);
+		return frame;
+	}
+
+	static bool TryMarkClearRtSeen(const void *resource)
+	{
+		if (!resource || !IsCapturing())
+			return false;
+		AcquireSRWLockExclusive(&lock);
+		const bool inserted = capturing && seenClearRtResources.insert(resource).second;
+		ReleaseSRWLockExclusive(&lock);
+		return inserted;
 	}
 
 	static UINT64 EndCapture(UINT64 expected = 0)
@@ -159,6 +211,14 @@ public:
 			return false;
 		AcquireSRWLockExclusive(&lock);
 		if (active && capturing && (!expected || expected == captureId)) {
+			if (holdModeActive.load(std::memory_order_acquire) &&
+				analyseFrameHeld.load(std::memory_order_acquire) &&
+				captureFrameNumber < MaxHoldCaptureFrames) {
+				++captureFrameNumber;
+				seenClearRtResources.clear();
+				ReleaseSRWLockExclusive(&lock);
+				return false;
+			}
 			if (captureFramesRemaining > 1) {
 				captureFramesRemaining--;
 				ReleaseSRWLockExclusive(&lock);

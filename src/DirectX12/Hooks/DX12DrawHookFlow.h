@@ -248,6 +248,21 @@ public:
 			analysisCall.emplace();
 		if (shouldRecordBindingEvents)
 			RecordBindingDraw(commandList, draw);
+		if (analysisCall && runtimeState && !runtimeState->inRenderPass &&
+			(DX12AnalysisOptions::CurrentCallOptionsFast() & DX12AnalysisOptions::ClearRt)) {
+			if (const auto &meta = runtimeState->callerOutputs.Metadata()) {
+				const float zeroColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+				for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+					const auto &entry = (*meta)[i];
+					if (!entry.tracked || !entry.source.ptr || !entry.descriptor.resource)
+						continue;
+					if (DX12FrameAnalysisState::TryMarkClearRtSeen(entry.descriptor.resource)) {
+						DX12InternalReplayScope replay;
+						commandList->ClearRenderTargetView(entry.source, zeroColor, 0, nullptr);
+					}
+				}
+			}
+		}
 		if (huntEnabled) {
 			// Keep bindings active while Hunting suppresses or marks their draws.
 			RecordHuntDraw(commandList, draw);

@@ -3,6 +3,7 @@
 // Dump output file writer.
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
+#include <Shlwapi.h>
 #include <d3d11.h>
 #include <array>
 #include <cstddef>
@@ -196,7 +197,37 @@ static void WriteBindingFiles(const std::wstring &directory, const std::wstring 
 {
 	using namespace DX12AnalysisOptions;
 	task.skipNote = nullptr;
-	if (task.isTexture || (task.bufferFormats & Binary)) {
+	task.jpegFile.clear();
+	if (task.isTexture) {
+		const unsigned texFmt = task.textureFormats ? task.textureFormats : Fmt2dDds;
+		const bool wantAuto = (texFmt & Fmt2dAuto) != 0;
+		const bool wantJpeg = wantAuto || (texFmt & Fmt2dJps) != 0;
+		const bool wantDds = (texFmt & Fmt2dDds) != 0;
+		const auto dot = primaryName.rfind(L'.');
+		const std::wstring stem = dot != std::wstring::npos ? primaryName.substr(0, dot) : primaryName;
+		bool jpegOk = false;
+		if (wantJpeg) {
+			const std::wstring jpgName = stem + L".jpg";
+			jpegOk = DX12FrameAnalysis::WriteTaskJpegFile((directory + jpgName).c_str(), task, mapped);
+			if (jpegOk)
+				task.jpegFile = jpgName;
+		}
+		const bool needDds = wantDds || (wantAuto && !jpegOk);
+		if (needDds) {
+			if (!primaryReady)
+				primaryReady = WritePrimaryFile((directory + primaryName).c_str(), task, mapped);
+			if (primaryReady)
+				task.primaryFile = primaryName;
+			else
+				task.skipNote = "primary_file_write_failed";
+		} else if (jpegOk) {
+			task.primaryFile = task.jpegFile;
+		} else {
+			task.skipNote = "jpeg_encode_failed";
+		}
+		return;
+	}
+	if (task.bufferFormats & Binary) {
 		if (!primaryReady)
 			primaryReady = WritePrimaryFile((directory + primaryName).c_str(), task, mapped);
 		if (primaryReady)
@@ -204,7 +235,7 @@ static void WriteBindingFiles(const std::wstring &directory, const std::wstring 
 		else
 			task.skipNote = "primary_file_write_failed";
 	}
-	if (!task.isTexture && (task.bufferFormats & Text)) {
+	if (task.bufferFormats & Text) {
 		std::wstring view = TextView(task);
 		auto [first, inserted] = textViews.try_emplace(fileHash, view);
 		std::wstring name = primaryName.substr(0, primaryName.rfind(L'.'));
@@ -222,6 +253,29 @@ static void WriteBindingFiles(const std::wstring &directory, const std::wstring 
 		if (task.primaryFile.empty())
 			task.primaryFile = name;
 	}
+}
+
+static const char *CreateDedupedFileLink(const std::wstring &linkPath, const std::wstring &dedupePath, bool useSymlink)
+{
+	if (linkPath.empty() || dedupePath.empty())
+		return nullptr;
+	if (GetFileAttributesW(dedupePath.c_str()) == INVALID_FILE_ATTRIBUTES)
+		return nullptr;
+	if (GetFileAttributesW(linkPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+		return "exists";
+	if (useSymlink) {
+		wchar_t relativePath[MAX_PATH] = {};
+		const wchar_t *target = dedupePath.c_str();
+		if (PathRelativePathToW(relativePath, linkPath.c_str(), 0, dedupePath.c_str(), 0) && relativePath[0])
+			target = relativePath;
+		if (CreateSymbolicLinkW(linkPath.c_str(), target, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+			return "symlink";
+	}
+	if (CreateHardLinkW(linkPath.c_str(), dedupePath.c_str(), nullptr))
+		return "hardlink";
+	if (CopyFileW(dedupePath.c_str(), linkPath.c_str(), TRUE))
+		return "copy";
+	return nullptr;
 }
 
 static void WriteMappedBindings(const wchar_t *dedupeDir, DumpTask &task,

@@ -5,6 +5,7 @@
 #include "DX12DescriptorArena.h"
 
 struct DX12TextureView;
+class DumpTask;
 
 class DX12FrameAnalysis
 {
@@ -54,14 +55,25 @@ public:
 	static void LogCommandDumpSkip(const wchar_t *directory, UINT64 number, const std::wstring &label, const char *reason, UINT64 captureId);
 	static void FinishCommandReadbacks(const wchar_t *directory, UINT64 captureId);
 	static bool WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
-		unsigned formats, const void *data, UINT64 bytes, UINT stride, UINT64 captureId, UINT64 generation);
+		unsigned formats, const void *data, UINT64 bytes, UINT stride, UINT64 captureId, UINT64 generation,
+		const wchar_t *prefix = nullptr);
 	static bool WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
 		unsigned formats, const DX12TextureView &texture, UINT64 captureId, UINT64 generation);
+	static bool WriteCommandTextureReadback(const wchar_t *directory, UINT64 number, const std::wstring &label,
+		unsigned formats, const D3D12_RESOURCE_DESC &desc, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &footprint,
+		UINT rows, UINT64 rowBytes, const void *data, UINT64 bytes, UINT64 captureId, UINT64 generation,
+		const wchar_t *prefix = nullptr);
+	static bool WriteTaskJpegFile(const wchar_t *path, const DumpTask &task, const void *mappedData);
+	static bool WriteImmediateUpdateBuffer(const wchar_t *prefix, const void *resourcePtr,
+		const void *data, UINT64 bytes, unsigned options);
+	static bool WriteImmediateUpdateTexture(const wchar_t *prefix, const void *resourcePtr,
+		const D3D12_RESOURCE_DESC &desc, const void *srcData, UINT srcRowPitch, unsigned options);
 	static bool WriteBoundDescription(const std::wstring &path, const D3D12_RESOURCE_DESC &desc, UINT64 captureId);
 	static bool GetBoundBufferDescription(UINT64 address, ID3D12Resource *expectedResource,
 		UINT64 expectedGeneration, UINT64 resourceIdentityLimit, D3D12_RESOURCE_DESC &desc);
 	static bool WriteCommandDescription(const wchar_t *directory, UINT64 number, const std::wstring &label,
-		const D3D12_RESOURCE_DESC &desc, UINT stride, UINT64 captureId, UINT64 generation);
+		const D3D12_RESOURCE_DESC &desc, UINT stride, UINT64 captureId, UINT64 generation,
+		const wchar_t *prefix = nullptr);
 
 	static bool GetPath(wchar_t *path, size_t pathCount)
 	{

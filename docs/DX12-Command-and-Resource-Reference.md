@@ -472,7 +472,7 @@ DX12 的分阶段执行器（`src/DirectX12/Config/DX12CpuCommandLists.h`）在�
 
 - **格式解析**（`ParseDx12ResourceFormat`，`DX12ModRuntimeLoad.cpp`）：通过共享 `ParseFormatString` 接受十进制 DXGI 枚举值以及完整 DXGI 格式名（大小写不敏感，可带或不带 `DXGI_FORMAT_` 前缀），供索引缓冲、格式化缓冲、持久 `RWTexture2D` UAV、`data` 类型编码与 `->format` 使用。
 - **DDS 维度支持**（`src/DirectX12/ModRuntime/DX12DdsLayout.cpp`）：支持 `Texture1D`、`Texture1DArray`、`Texture2D`、`Texture2DArray`、`Texture3D`、`TextureCube` 与 `TextureCubeArray` 及其完整 mip 链；`color_space`（`sRGB`/`Linear`）可覆盖支持线性/sRGB 变体的格式视图。
-- 纹理的 `bind_flags` 与 `original_dhash` 仍待支持。
+- 纹理 `bind_flags`、`width_multiply`/`height_multiply`、`msaa`/`msaa_quality`、`misc_flags`、`match_dhash`/`original_dhash`/`match_confidence` 均已完整接入。
 
 ### 6.5 资源与绘制绑定
 
@@ -494,11 +494,19 @@ DX12 的分阶段执行器（`src/DirectX12/Config/DX12CpuCommandLists.h`）在�
 - 别名随配置重载清空。
 - 捕获只支持 2D 纹理 SRV。
 
-### 6.7 当前仍不支持的 DX11 资源与命令操作
+### 6.7 DX11 资源与命令对齐状态与原生 Render Pass 延迟读回
 
-| 操作 | 状态 |
+所有跨 API 的 DX11 资源与命令列表操作（含 F1–F15 全量特性）均已在 DX12 中接入。仅以下 genuinely DX11-only 驱动与旧版立体项不适用：
+
+| 项目 | 说明 |
 | --- | --- |
-| `dump` 直接指定绑定槽、池槽或资源区间 | 待 F15 补齐（命名资源 `dump` 已支持） |
+| 3D Vision `[Stereo]`/`[ConvergenceMap]`/`[Profile]`、DX11 延迟上下文 `kill_deferred`/`deferred_ctx_*`、DX11 `proxy_d3d11`/`allow_platform_update`/`allow_create_device` | DX11 驱动专有项，D3D12 不适用 |
+
+F8 帧分析扩展能力（源码：`DX12AnalysisBufferFormats.h`、`DX12FrameAnalysisState.h`、`DX12AsyncReadback.cpp`、`DX12CustomCompute.cpp`、`DX12ResourceDump.h`、`DX12CommandListWrapper.h`）：
+
+- **全量 `analyse_options`**：支持 `dump_rt`/`dump_depth`/`dump_tex`/`dump_cb`/`dump_vb`/`dump_ib`/`dump_indirect`、`buf`/`txt`/`desc`/`dds`/`jpg`/`jpeg`/`jps`/`jpg_dds`/`jps_dds`、`persist`、`clear_rt`（每帧会话首次绘制绑定清零且不重复清零）、`hold`（长按 `analyse_frame` 跨多帧持续捕获并以 `<frameNo>.` 前缀区分）、`dump_on_unmap`、`dump_on_update`（`WriteToSubresource`/`CopyBufferRegion`/`CopyTextureRegion`/`CopyResource`）、`share_dupes`（共享同级 `FrameAnalysisDeduped`）、`symlink`（优先相对符号链接，依次回退硬链接与复制）、`filename_reg`、`filename_handle` 与 `mono`。
+- **扩展 `dump =` 目标**：除 plain 命名 `Resource*` 外，支持命名资源 `->Region(offset, size)`、通用池与文件纹理池单槽/区间（`Pool[i]`/`Pool[a:b]`）、以及全部管线槽/动态槽/闭区间槽范围（`ib`、`vbN`/`vb[$i]`、`soN`、`o0..7`/`o[a:b]`、`oD`、`bb`/`r_bb`/`f_bb`、`iniparams`、`*-cbN`/`*-tN`/`*-uN`/`ps-t[a:b]`），并自动解析实时资源状态进行安全 GPU 读回。
+- **原生 Render Pass 延迟读回**：在 `ID3D12GraphicsCommandList4::BeginRenderPass`..`EndRenderPass` 内部触发的 `dump =` 与 `dump_indirect` 读回不会在 Render Pass 内插入非法 `ResourceBarrier` 或 `Copy*`；非 suspending pass 会记录 `RenderPassReadbackDeferred` 并保留源资源引用，在 `EndRenderPass()` 返回后立即刷出全部延迟读回；suspending pass 或未正常结束便 Reset/Close 的通道会安全记为 `unsafe_copy_scope` / `recording_discarded`。
 
 ---
 

@@ -9,6 +9,7 @@
 #include "../ModRuntime/DX12CustomCompute.h"
 #include "../Runtime/DX12SubmitWakeTrace.h"
 #include "../Runtime/DX12GpuTimeline.h"
+#include "../Tracking/DX12CommandBufferReadback.h"
 
 // Frame-boundary breadcrumb DX12MarkStage is declared in Core/Diag/DX12Diag.h
 // (TIMING: real store; RELEASE: inline no-op).
@@ -1054,6 +1055,76 @@ public:
 		ID3D12Resource *unwrappedCountBuffer = UnwrapResource(countBuffer);
 		ID3D12CommandSignature *unwrappedCommandSignature = UnwrapCommandSignature(commandSignature);
 		const auto issueGame = [&] {
+			if (!DX12InternalReplayState::IsActive() && unwrappedArgumentBuffer &&
+				DX12FrameAnalysisState::IsCapturing() && commandList &&
+				commandList->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+				const unsigned opts = DX12AnalysisOptions::CurrentCallOptionsFast();
+				if (opts & DX12AnalysisOptions::Indirect) {
+					UINT stride = DX12ExecuteIndirectRuntime::ByteStride(unwrappedCommandSignature);
+					if (!stride) {
+						if (type == DrawCall::DrawIndexedInstancedIndirect) stride = 20;
+						else if (type == DrawCall::DrawInstancedIndirect) stride = 16;
+						else stride = 12;
+					}
+					const D3D12_RESOURCE_DESC argDesc = unwrappedArgumentBuffer->GetDesc();
+					const UINT64 requestedBytes = static_cast<UINT64>(stride) * (maxCommandCount ? maxCommandCount : 1u);
+					if (argDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && argumentBufferOffset < argDesc.Width) {
+						const UINT64 copyBytes = (std::min)(requestedBytes, argDesc.Width - argumentBufferOffset);
+						wchar_t dir[MAX_PATH];
+						UINT64 num = 0, capId = 0;
+						if (copyBytes && DX12FrameAnalysisState::ReserveCommandDump(dir, num, capId)) {
+							auto job = std::make_shared<DX12CommandBufferReadback>();
+							job->label = L"args";
+							job->filePrefix = L"indirect";
+							job->occurrence = num;
+							job->stride = stride;
+							job->ignoreReloadGeneration = true;
+							job->formats = (opts & DX12AnalysisOptions::BothFormats) ?
+								(opts & DX12AnalysisOptions::BothFormats) : DX12AnalysisOptions::BothFormats;
+							D3D12_RESOURCE_STATES argState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+							bool stateKnown = false;
+							DX12GetResourceCurrentState(unwrappedArgumentBuffer, &argState, &stateKnown, nullptr);
+							if (!stateKnown)
+								argState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+							if (const auto *reason = DX12FrameAnalysisState::RegisterCommandReadback(capId, copyBytes, job))
+								DX12FrameAnalysis::LogCommandDumpSkip(dir, num, job->label, reason, capId);
+							else {
+								DX12InternalReplayScope replay;
+								DX12RecordCommandBufferReadback(commandList, unwrappedArgumentBuffer, argState,
+									argumentBufferOffset, copyBytes, job);
+							}
+						}
+					}
+					if (unwrappedCountBuffer) {
+						const D3D12_RESOURCE_DESC cntDesc = unwrappedCountBuffer->GetDesc();
+						wchar_t dir[MAX_PATH];
+						UINT64 num = 0, capId = 0;
+						if (cntDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && countBufferOffset + 4 <= cntDesc.Width &&
+							DX12FrameAnalysisState::ReserveCommandDump(dir, num, capId)) {
+							auto job = std::make_shared<DX12CommandBufferReadback>();
+							job->label = L"count";
+							job->filePrefix = L"indirect";
+							job->occurrence = num;
+							job->stride = 4;
+							job->ignoreReloadGeneration = true;
+							job->formats = (opts & DX12AnalysisOptions::BothFormats) ?
+								(opts & DX12AnalysisOptions::BothFormats) : DX12AnalysisOptions::BothFormats;
+							D3D12_RESOURCE_STATES cntState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+							bool stateKnown = false;
+							DX12GetResourceCurrentState(unwrappedCountBuffer, &cntState, &stateKnown, nullptr);
+							if (!stateKnown)
+								cntState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+							if (const auto *reason = DX12FrameAnalysisState::RegisterCommandReadback(capId, 4, job))
+								DX12FrameAnalysis::LogCommandDumpSkip(dir, num, job->label, reason, capId);
+							else {
+								DX12InternalReplayScope replay;
+								DX12RecordCommandBufferReadback(commandList, unwrappedCountBuffer, cntState,
+									countBufferOffset, 4, job);
+							}
+						}
+					}
+				}
+			}
 			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
 			if (!DX12InternalReplayState::IsActive() && state.boundReplacement &&
 				state.boundReplacement->augmentedRootSignature) {

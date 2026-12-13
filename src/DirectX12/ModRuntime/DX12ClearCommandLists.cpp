@@ -305,7 +305,7 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 		case Kind::DumpResource:
 			if (DX12FrameAnalysisState::IsCapturing()) {
 				auto &executor = inv.EnsureExecutor(vm.call);
-				DX12DumpNamedResource(executor.mDevice, inv.commandList, executor.mComputeSession.get(), inv.generation, action);
+				DX12DumpNamedResource(executor.mDevice, inv.commandList, executor.mComputeSession.get(), inv.generation, action, &vm);
 			}
 			break;
 		case Kind::StoreBufferFloat: {

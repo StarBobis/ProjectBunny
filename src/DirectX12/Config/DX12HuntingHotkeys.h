@@ -2,6 +2,7 @@
 
 #include "DX12Config.h"
 #include "../Core/CommandFlow/DX12HuntListModels.h"
+#include "../Core/CommandState/DX12FrameAnalysisState.h"
 #include "../Runtime/DX12Mcp.h"
 #include "IniHuntingMode.h"
 #include "MigotoInputCombination.h"
@@ -446,6 +447,7 @@ public:
 		if (sample)
 			sample->emplace(controllers.snapshot, bindingGeneration, blocked);
 		if (migoto::InputBindingSuppressed(blocked, migoto::InputDisableScope::ALL)) {
+			DX12FrameAnalysisState::SetAnalyseFrameHeld(false);
 			if (showOriginalDown) {
 				showOriginalDown = false;
 				actions |= static_cast<LONG64>(Action::ShowOriginalUp);
@@ -462,6 +464,8 @@ public:
 		for (size_t i = 0; i < current.chords.size(); ++i) {
 			if (current.chords[i].Pressed(down, controllers.snapshot, now, specs[i].repeatable, current.repeatRate))
 				actions |= static_cast<LONG64>(specs[i].action);
+			if (specs[i].action == Action::FrameAnalysis)
+				DX12FrameAnalysisState::SetAnalyseFrameHeld(current.chords[i].down);
 		}
 		return actions;
 	}

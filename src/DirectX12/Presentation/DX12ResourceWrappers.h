@@ -224,9 +224,19 @@ namespace DX12WrapperDetail
 							offset,
 							pSrcData,
 							static_cast<size_t>(bytes));
+						if (DX12FrameAnalysisState::IsCapturing() &&
+							(DX12AnalysisOptions::ActiveOptionsFast() & DX12AnalysisOptions::DumpOnUpdate)) {
+							DX12FrameAnalysis::WriteImmediateUpdateBuffer(
+								L"update", mResource, pSrcData, bytes, DX12AnalysisOptions::ActiveOptionsFast());
+						}
 					} else {
 						DX12InvalidateBufferContent(mResource);
 					}
+				} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && DstSubresource == 0 &&
+					DX12FrameAnalysisState::IsCapturing() &&
+					(DX12AnalysisOptions::ActiveOptionsFast() & DX12AnalysisOptions::DumpOnUpdate)) {
+					DX12FrameAnalysis::WriteImmediateUpdateTexture(
+						L"update", mResource, desc, pSrcData, SrcRowPitch, DX12AnalysisOptions::ActiveOptionsFast());
 				}
 			}
 			return hr;

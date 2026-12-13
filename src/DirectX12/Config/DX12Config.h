@@ -676,11 +676,6 @@ struct InputLayoutCommand {
 	std::wstring indexExpression;
 };
 
-struct NamedResourceDump {
-	std::wstring label;
-	unsigned formats = 0;
-};
-
 enum class ResourceCopyOptionFlags : uint32_t
 {
 	None           = 0,
@@ -787,6 +782,24 @@ struct TexturePoolOperand {
 	std::wstring rangeEnd;
 	std::optional<size_t> staticSlot;
 	bool allSlots = false;
+};
+
+enum class DumpTargetKind : uint8_t {
+	NamedResource = 0,
+	PipelineSlot,
+	PoolSlot,
+};
+
+struct NamedResourceDump {
+	std::wstring label;
+	std::wstring sectionName;
+	unsigned formats = 0;
+	DumpTargetKind targetKind = DumpTargetKind::NamedResource;
+	CommandListTarget slotTarget{};
+	TexturePoolOperand poolOperand{};
+	bool hasRegion = false;
+	std::wstring regionOffsetExpr;
+	std::wstring regionSizeExpr;
 };
 
 enum class PoolDirectiveKind : uint8_t {
@@ -1843,27 +1856,97 @@ inline bool ParseNamedUavClear(const std::wstring &value, const std::wstring &in
 	return true;
 }
 
-inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring &section, CommandListAction &action)
+inline std::wstring SanitizeDumpLabel(std::wstring label)
+{
+	for (auto &ch : label) {
+		if (ch < 32 || wcschr(L"<>:\"/\\|?*", ch))
+			ch = L'_';
+	}
+	return label;
+}
+
+inline bool SplitDumpRegionSuffix(const std::wstring &targetExpr, std::wstring &outBase,
+	bool &outHasRegion, std::wstring &outOffsetExpr, std::wstring &outSizeExpr)
+{
+	outHasRegion = false;
+	outOffsetExpr.clear();
+	outSizeExpr.clear();
+	size_t arrowPos = std::wstring::npos;
+	int parenDepth = 0;
+	int bracketDepth = 0;
+	for (size_t i = 0; i + 1 < targetExpr.size(); ++i) {
+		const wchar_t ch = targetExpr[i];
+		if (ch == L'(') ++parenDepth;
+		else if (ch == L')' && parenDepth > 0) --parenDepth;
+		else if (ch == L'[') ++bracketDepth;
+		else if (ch == L']' && bracketDepth > 0) --bracketDepth;
+		else if (parenDepth == 0 && bracketDepth == 0 && ch == L'-' && targetExpr[i + 1] == L'>') {
+			arrowPos = i;
+			break;
+		}
+	}
+	if (arrowPos == std::wstring::npos) {
+		outBase = IniDocumentText::Trim(targetExpr);
+		return !outBase.empty();
+	}
+	outBase = IniDocumentText::Trim(targetExpr.substr(0, arrowPos));
+	const std::wstring suffix = IniDocumentText::Trim(targetExpr.substr(arrowPos));
+	if (outBase.empty() || !MigotoIniCommandListUtils::StartsWithI(suffix, L"->region(") || suffix.back() != L')')
+		return false;
+	const std::wstring args = suffix.substr(9, suffix.size() - 10);
+	size_t comma = std::wstring::npos;
+	int argParens = 0;
+	int argBrackets = 0;
+	for (size_t i = 0; i < args.size(); ++i) {
+		const wchar_t ch = args[i];
+		if (ch == L'(') ++argParens;
+		else if (ch == L')' && argParens > 0) --argParens;
+		else if (ch == L'[') ++argBrackets;
+		else if (ch == L']' && argBrackets > 0) --argBrackets;
+		else if (ch == L',' && argParens == 0 && argBrackets == 0) {
+			comma = i;
+			break;
+		}
+	}
+	if (comma == std::wstring::npos)
+		return false;
+	outOffsetExpr = IniDocumentText::Trim(args.substr(0, comma));
+	outSizeExpr = IniDocumentText::Trim(args.substr(comma + 1));
+	using Parser = MigotoCommandVmUtils::ExpressionParser;
+	if (outOffsetExpr.empty() || outSizeExpr.empty() ||
+		!Parser::ValidSyntax(outOffsetExpr) || !Parser::ValidSyntax(outSizeExpr))
+		return false;
+	outHasRegion = true;
+	return true;
+}
+
+inline bool HasTopLevelWhitespace(const std::wstring &text)
+{
+	int parenDepth = 0;
+	int bracketDepth = 0;
+	for (wchar_t ch : text) {
+		if (ch == L'(') ++parenDepth;
+		else if (ch == L')' && parenDepth > 0) --parenDepth;
+		else if (ch == L'[') ++bracketDepth;
+		else if (ch == L']' && bracketDepth > 0) --bracketDepth;
+		else if (parenDepth == 0 && bracketDepth == 0 && (ch == L' ' || ch == L'\t'))
+			return true;
+	}
+	return false;
+}
+
+inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring &section,
+	const std::wstring &iniNamespace, CommandListAction &action)
 {
 	constexpr unsigned formats = DX12AnalysisOptions::NamedTextureFormats | DX12AnalysisOptions::BothFormats |
 		DX12AnalysisOptions::Description;
+	if (section.empty())
+		return false;
 	NamedResourceDump dump;
+	dump.sectionName = section;
 	for (size_t pos = value.find_first_not_of(L" \t"); pos != std::wstring::npos;) {
 		const auto end = value.find_first_of(L" \t", pos);
 		const auto option = IniDocumentText::ToLower(value.substr(pos, end - pos));
-		if (MigotoIniCommandListUtils::IsResourceAssignmentKey(option)) {
-			if (section.empty())
-				return false;
-			action.resource = value.substr(pos);
-			dump.formats = migoto::DefaultFrameAnalysisFormats(dump.formats, false, FrameAnalysisOptions::FMT_2D_DDS);
-			dump.label = L"[" + section + L"]-" + action.resource;
-			for (auto &ch : dump.label)
-				if (ch < 32 || wcschr(L"<>:\"/\\|?*", ch))
-					ch = L'_';
-			action.dump = std::make_shared<const NamedResourceDump>(std::move(dump));
-			action.kind = CommandListActionKind::DumpResource;
-			return true;
-		}
 		unsigned format = 0;
 		for (const auto &[name, flag] : FrameAnalysisOptionNames) {
 			if (name && option == name) {
@@ -1871,10 +1954,57 @@ inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring
 				break;
 			}
 		}
-		if (!format || (format & ~formats))
+		if (format && (format & formats) == format && end != std::wstring::npos) {
+			dump.formats |= format;
+			pos = value.find_first_not_of(L" \t", end);
+			continue;
+		}
+		const std::wstring targetExpr = IniDocumentText::Trim(value.substr(pos));
+		if (targetExpr.empty() || HasTopLevelWhitespace(targetExpr))
 			return false;
-		dump.formats |= format;
-		pos = value.find_first_not_of(L" \t", end);
+		std::wstring baseTarget;
+		if (!SplitDumpRegionSuffix(targetExpr, baseTarget, dump.hasRegion, dump.regionOffsetExpr, dump.regionSizeExpr))
+			return false;
+		const std::wstring baseLower = IniDocumentText::ToLower(baseTarget);
+		if (MigotoIniCommandListUtils::IsResourceAssignmentKey(baseLower)) {
+			dump.targetKind = DumpTargetKind::NamedResource;
+			action.resource = MigotoCommandListParserText::ResolveResourceReference(baseTarget, iniNamespace);
+		} else if (MigotoCommandListParserText::StartsWithI(baseTarget, L"Pool") &&
+			baseTarget.find(L'[') != std::wstring::npos && baseTarget.back() == L']') {
+			const size_t open = baseTarget.find(L'[');
+			const std::wstring poolStem = IniDocumentText::Trim(baseTarget.substr(0, open));
+			const std::wstring inner = IniDocumentText::Trim(baseTarget.substr(open + 1, baseTarget.size() - open - 2));
+			if (poolStem.size() <= 4 || inner.empty())
+				return false;
+			dump.targetKind = DumpTargetKind::PoolSlot;
+			dump.poolOperand.name = IniDocumentText::ToLower(poolStem);
+			dump.poolOperand.scopedPool = IniDocumentText::ToLower(
+				IniDocumentText::ResolveNamespacedSectionReference(poolStem, L"Pool", iniNamespace));
+			const size_t colon = inner.find(L':');
+			using Parser = MigotoCommandVmUtils::ExpressionParser;
+			if (colon != std::wstring::npos) {
+				dump.poolOperand.index = IniDocumentText::Trim(inner.substr(0, colon));
+				dump.poolOperand.rangeEnd = IniDocumentText::Trim(inner.substr(colon + 1));
+				if (dump.poolOperand.index.empty() || dump.poolOperand.rangeEnd.empty() ||
+					!Parser::ValidSyntax(dump.poolOperand.index) || !Parser::ValidSyntax(dump.poolOperand.rangeEnd))
+					return false;
+			} else {
+				dump.poolOperand.index = inner;
+				if (!Parser::ValidSyntax(dump.poolOperand.index))
+					return false;
+			}
+			action.resource.clear();
+		} else if (MigotoCommandListParser::ParseTarget(baseTarget, &dump.slotTarget, true, true)) {
+			dump.targetKind = DumpTargetKind::PipelineSlot;
+			action.resource.clear();
+		} else {
+			return false;
+		}
+		dump.formats = migoto::DefaultFrameAnalysisFormats(dump.formats, false, FrameAnalysisOptions::FMT_2D_DDS);
+		dump.label = SanitizeDumpLabel(L"[" + section + L"]-" + targetExpr);
+		action.dump = std::make_shared<const NamedResourceDump>(std::move(dump));
+		action.kind = CommandListActionKind::DumpResource;
+		return true;
 	}
 	return false;
 }
@@ -2199,7 +2329,7 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return bool(action->presetCommand);
 	}
 	if (key == L"dump")
-		return ParseNamedResourceDump(value, section, *action);
+		return ParseNamedResourceDump(value, section, entry ? entry->iniNamespace : L"", *action);
 	if (key == L"store") {
 		size_t first = std::wstring::npos;
 		size_t second = std::wstring::npos;

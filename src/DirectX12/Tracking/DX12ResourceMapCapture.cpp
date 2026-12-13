@@ -236,9 +236,20 @@ static void CaptureResourceMapWrites(
 		DX12InvalidateBufferContent(resource);
 		return;
 	}
+	const bool dumpOnUnmap = DX12FrameAnalysisState::IsCapturing() &&
+		(DX12AnalysisOptions::ActiveOptionsFast() & DX12AnalysisOptions::DumpOnUnmap) != 0;
 	// CPU upload memory may be overwritten immediately after Unmap. Capture
 	// the caller-owned written range while this mapping is still valid.
-	if (!IsCpuMappableUploadResource(resource)) {
+	bool isUpload = IsCpuMappableUploadResource(resource);
+	if (!isUpload && dumpOnUnmap) {
+		D3D12_HEAP_PROPERTIES heapProps{};
+		D3D12_HEAP_FLAGS heapFlags{};
+		if (SUCCEEDED(resource->GetHeapProperties(&heapProps, &heapFlags)) &&
+			heapProps.Type == D3D12_HEAP_TYPE_UPLOAD) {
+			isUpload = true;
+		}
+	}
+	if (!isUpload) {
 		static volatile LONG captureSkipLogCounter = 0;
 		if ((InterlockedIncrement(&captureSkipLogCounter) & 0xFF) == 1) {
 			DX12_LOG("DX12BufferCaptureSkip",
@@ -255,6 +266,10 @@ static void CaptureResourceMapWrites(
 			DX12Mcp::Record(DX12Mcp::Operation::UploadSample, nullptr, resource,
 				nullptr, offset, 0, bytes, subresource, 0, 0, data);
 		DX12CacheBufferContentRange(resource, offset, data, static_cast<size_t>(bytes));
+		if (dumpOnUnmap) {
+			DX12FrameAnalysis::WriteImmediateUpdateBuffer(
+				L"unmap", resource, data, bytes, DX12AnalysisOptions::ActiveOptionsFast());
+		}
 	}
 }
 
@@ -281,7 +296,10 @@ HRESULT DX12ResourceTrackerHookRuntime::WrappedResourceMap(
 	}
 	{
 		DX12_PROF_CREATE_SCOPE(ResourceMapHook, Record);
-		if (SUCCEEDED(hr) && data && *data && IsCpuMappableTrackedResource(resource)) {
+		if (SUCCEEDED(hr) && data && *data &&
+			(IsCpuMappableTrackedResource(resource) ||
+			 (DX12FrameAnalysisState::IsCapturing() &&
+			  (DX12AnalysisOptions::ActiveOptionsFast() & DX12AnalysisOptions::DumpOnUnmap)))) {
 			TrackResourceMap(resource, subresource, *data);
 		}
 	}

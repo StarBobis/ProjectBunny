@@ -10,6 +10,7 @@
 
 #include "DX12WrapperCore.h"
 #include "Tracking/DX12SubmittedTextureLayouts.h"
+#include "Tracking/DX12CommandBufferReadback.h"
 #include <cstring>
 
 namespace DX12WrapperDetail
@@ -562,6 +563,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Close);
 		// RAII scope: the old END line sat AFTER the return and never ran.
 		DX12_PROF_STAGE_SCOPE(CloseCmdList);
+			if (mRuntimeState.inRenderPass || mPassBlocksCopy)
+				DX12DiscardDeferredRenderPassReadbacks(mCommandList, "unsafe_copy_scope");
 			const HRESULT hr = DX12WrapperRuntimeUtils::CloseCommandList(mCommandList, mRuntimeState, nullptr);
 			{
 				DX12_PROF_STAGE_SCOPE(ClosePublishTextureLayouts);
@@ -597,9 +600,13 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mMcpRecording.Reset();
 				mTextureLayouts.Reset();
 				mPassBlocksCopy = false;
+				mPassSuspends = false;
 				mPredicated = false;
 				mProtected = false;
+				mRuntimeState.inRenderPass = false;
+				mRuntimeState.renderPassSuspends = false;
 				mRuntimeState.independentComputeAllowed = true;
+				DX12DiscardDeferredRenderPassReadbacks(mCommandList, "recording_discarded");
 			}
 			return hr;
 		}
@@ -810,6 +817,32 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12ReadbackRecordBuffer(mCommandList, dstResource, DstOffset,
 					CanReadback() ? srcResource : nullptr, SrcOffset, NumBytes);
 			}
+			if (!DX12InternalReplayState::IsActive() && dstResource && NumBytes &&
+				DX12FrameAnalysisState::IsCapturing() && mCommandListType == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+				CanReadback()) {
+				const unsigned opts = DX12AnalysisOptions::ActiveOptionsFast();
+				if (opts & DX12AnalysisOptions::DumpOnUpdate) {
+					wchar_t dir[MAX_PATH];
+					UINT64 num = 0, capId = 0;
+					if (DX12FrameAnalysisState::ReserveCommandDump(dir, num, capId)) {
+						auto job = std::make_shared<DX12CommandBufferReadback>();
+						wchar_t lbl[96];
+						swprintf_s(lbl, L"buf@%p", dstResource);
+						job->label = lbl;
+						job->filePrefix = L"update";
+						job->occurrence = num;
+						job->ignoreReloadGeneration = true;
+						job->formats = (opts & DX12AnalysisOptions::BothFormats) ?
+							(opts & DX12AnalysisOptions::BothFormats) : DX12AnalysisOptions::BothFormats;
+						if (const auto *reason = DX12FrameAnalysisState::RegisterCommandReadback(capId, NumBytes, job))
+							DX12FrameAnalysis::LogCommandDumpSkip(dir, num, job->label, reason, capId);
+						else {
+							DX12InternalReplayScope replay;
+							DX12RecordCommandBufferReadback(mCommandList, dstResource, D3D12_RESOURCE_STATE_COPY_DEST, DstOffset, NumBytes, job);
+						}
+					}
+				}
+			}
 		}
 
 		void STDMETHODCALLTYPE CopyTextureRegion(
@@ -865,6 +898,37 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12ReadbackRecordTextureCopy(mCommandList, activeDst->pResource,
 					activeDstX, DstY, DstZ, CanReadback() ? activeSrc : nullptr, activeSrcBox);
 			}
+			if (!DX12InternalReplayState::IsActive() && activeDst && activeDst->pResource &&
+				activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+				DX12FrameAnalysisState::IsCapturing() && mCommandListType == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+				CanReadback()) {
+				const unsigned opts = DX12AnalysisOptions::ActiveOptionsFast();
+				if (opts & DX12AnalysisOptions::DumpOnUpdate) {
+					const D3D12_RESOURCE_DESC d = activeDst->pResource->GetDesc();
+					if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1) {
+						wchar_t dir[MAX_PATH];
+						UINT64 num = 0, capId = 0;
+						if (DX12FrameAnalysisState::ReserveCommandDump(dir, num, capId)) {
+							auto job = std::make_shared<DX12CommandBufferReadback>();
+							wchar_t lbl[96];
+							swprintf_s(lbl, L"tex@%p", activeDst->pResource);
+							job->label = lbl;
+							job->filePrefix = L"update";
+							job->occurrence = num;
+							job->ignoreReloadGeneration = true;
+							job->formats = migoto::DefaultFrameAnalysisFormats(opts, false, FrameAnalysisOptions::FMT_2D_DDS);
+							const UINT64 estBytes = d.Width * d.Height * 4;
+							if (const auto *reason = DX12FrameAnalysisState::RegisterCommandReadback(capId, estBytes ? estBytes : 4, job))
+								DX12FrameAnalysis::LogCommandDumpSkip(dir, num, job->label, reason, capId);
+							else {
+								DX12InternalReplayScope replay;
+								DX12RecordCommandTextureReadback(mCommandList, activeDst->pResource,
+									D3D12_RESOURCE_STATE_COPY_DEST, activeDst->SubresourceIndex, job);
+							}
+						}
+					}
+				}
+			}
 		}
 
 		void STDMETHODCALLTYPE CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) override
@@ -899,6 +963,51 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					DX12ReadbackRecordBuffer(mCommandList, dst, 0, CanReadback() ? src : nullptr, 0, desc.Width);
 				else if (textures && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
 					DX12ReadbackRecordTexture(mCommandList, dst, CanReadback() ? src : nullptr);
+			}
+			if (!DX12InternalReplayState::IsActive() && dst &&
+				DX12FrameAnalysisState::IsCapturing() && mCommandListType == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+				CanReadback()) {
+				const unsigned opts = DX12AnalysisOptions::ActiveOptionsFast();
+				if (opts & DX12AnalysisOptions::DumpOnUpdate) {
+					const auto desc = dst->GetDesc();
+					wchar_t dir[MAX_PATH];
+					UINT64 num = 0, capId = 0;
+					if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc.Width > 0 &&
+						DX12FrameAnalysisState::ReserveCommandDump(dir, num, capId)) {
+						auto job = std::make_shared<DX12CommandBufferReadback>();
+						wchar_t lbl[96];
+						swprintf_s(lbl, L"buf@%p", dst);
+						job->label = lbl;
+						job->filePrefix = L"update";
+						job->occurrence = num;
+						job->ignoreReloadGeneration = true;
+						job->formats = (opts & DX12AnalysisOptions::BothFormats) ?
+							(opts & DX12AnalysisOptions::BothFormats) : DX12AnalysisOptions::BothFormats;
+						if (const auto *reason = DX12FrameAnalysisState::RegisterCommandReadback(capId, desc.Width, job))
+							DX12FrameAnalysis::LogCommandDumpSkip(dir, num, job->label, reason, capId);
+						else {
+							DX12InternalReplayScope replay;
+							DX12RecordCommandBufferReadback(mCommandList, dst, D3D12_RESOURCE_STATE_COPY_DEST, 0, desc.Width, job);
+						}
+					} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count == 1 &&
+						DX12FrameAnalysisState::ReserveCommandDump(dir, num, capId)) {
+						auto job = std::make_shared<DX12CommandBufferReadback>();
+						wchar_t lbl[96];
+						swprintf_s(lbl, L"tex@%p", dst);
+						job->label = lbl;
+						job->filePrefix = L"update";
+						job->occurrence = num;
+						job->ignoreReloadGeneration = true;
+						job->formats = migoto::DefaultFrameAnalysisFormats(opts, false, FrameAnalysisOptions::FMT_2D_DDS);
+						const UINT64 estBytes = desc.Width * desc.Height * 4;
+						if (const auto *reason = DX12FrameAnalysisState::RegisterCommandReadback(capId, estBytes ? estBytes : 4, job))
+							DX12FrameAnalysis::LogCommandDumpSkip(dir, num, job->label, reason, capId);
+						else {
+							DX12InternalReplayScope replay;
+							DX12RecordCommandTextureReadback(mCommandList, dst, D3D12_RESOURCE_STATE_COPY_DEST, 0, job);
+						}
+					}
+				}
 			}
 			DX12_PROF_STAGE_END(CopyResourceOp);
 		}
@@ -1780,9 +1889,12 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				commandList4->BeginRenderPass(NumRenderTargets, pRenderTargets, pDepthStencil, Flags);
 				mPassBlocksCopy = true;
 				mPassSuspends = (Flags & D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS) != 0;
+				mRuntimeState.inRenderPass = true;
+				mRuntimeState.renderPassSuspends = mPassSuspends;
 				mRuntimeState.independentComputeAllowed = false;
 				mRuntimeState.callerOutputs.Invalidate();
-				if (DX12FrameAnalysisState::CapturesDraws() && NumRenderTargets <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT &&
+				if ((DX12FrameAnalysisState::CapturesDraws() || DX12HuntTracksRenderTargets()) &&
+					NumRenderTargets <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT &&
 					(!NumRenderTargets || pRenderTargets)) {
 					std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> colors{};
 					for (UINT i = 0; i < NumRenderTargets; ++i)
@@ -1803,7 +1915,13 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				commandList4->EndRenderPass();
 				mRuntimeState.callerOutputs.Invalidate();
 				mPassBlocksCopy = mPassSuspends;
+				mRuntimeState.inRenderPass = false;
+				mRuntimeState.renderPassSuspends = mPassSuspends;
 				mRuntimeState.independentComputeAllowed = CanReadback();
+				if (!mPassSuspends) {
+					DX12InternalReplayScope replay;
+					DX12FlushDeferredRenderPassReadbacks(mCommandList);
+				}
 			}
 		DX12_PROF_STAGE_END(EndRenderPass);
 		}

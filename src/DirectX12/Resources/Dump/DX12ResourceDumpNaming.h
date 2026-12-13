@@ -174,6 +174,81 @@ static void BuildFileName(const DumpTask &task, wchar_t *fileName, size_t fileNa
 		ext);
 }
 
+static void BuildPerCallLinkName(
+	const DumpTask &task, unsigned options, bool holdMode, UINT frameNumber,
+	const wchar_t *extension, wchar_t *outName, size_t outCount)
+{
+	if (!outName || outCount == 0)
+		return;
+	outName[0] = L'\0';
+	const wchar_t *ext = (extension && extension[0]) ? extension : (task.isTexture ? L"dds" : L"buf");
+	wchar_t callPart[48] = {};
+	wchar_t regPart[48] = {};
+	wchar_t handlePart[32] = {};
+	wchar_t shaderPart[96] = {};
+	const void *resourcePtr = task.source;
+	if (task.sourceKind == DumpTaskSource::InputAssembler) {
+		if (holdMode)
+			swprintf_s(callPart, L"%u.d%06llu", frameNumber, static_cast<unsigned long long>(task.iaBuffer.drawId));
+		else
+			swprintf_s(callPart, L"d%06llu", static_cast<unsigned long long>(task.iaBuffer.drawId));
+		if (task.iaBuffer.role == IaBufferRole::IB)
+			swprintf_s(regPart, L"ib");
+		else
+			swprintf_s(regPart, L"vb%u", task.iaBuffer.slot);
+		if (!resourcePtr)
+			resourcePtr = task.iaBuffer.resource.resource;
+		if (HasAnyShaderHash(task.iaBuffer.shaderInfo))
+			BuildShaderHashNamePart(task.iaBuffer.shaderInfo, shaderPart, ARRAYSIZE(shaderPart));
+	} else {
+		DX12FrameResourceBinding outputBinding;
+		const DX12FrameResourceBinding *binding = &task.binding;
+		UINT64 drawId = binding->drawId;
+		UINT64 dispatchId = binding->dispatchId;
+		UINT64 serial = binding->eventSerial;
+		if (task.sourceKind == DumpTaskSource::Output) {
+			outputBinding = DX12ResourceDumpCore::ResourceBindingFromOutputBinding(task.outputBinding);
+			binding = &outputBinding;
+			drawId = task.outputBinding.drawId;
+			dispatchId = task.outputBinding.dispatchId;
+			serial = task.outputBinding.eventSerial;
+		}
+		wchar_t eventPrefix[32] = {};
+		FormatEventPrefixWithSerial(drawId, dispatchId, serial, eventPrefix, ARRAYSIZE(eventPrefix));
+		if (holdMode)
+			swprintf_s(callPart, L"%u.%ls", frameNumber, eventPrefix);
+		else
+			wcsncpy_s(callPart, eventPrefix, _TRUNCATE);
+		char semanticSlot[32] = {};
+		if (task.sourceKind == DumpTaskSource::Output) {
+			if (task.outputBinding.kind == DescriptorKind::DSV)
+				swprintf_s(regPart, L"oD");
+			else
+				swprintf_s(regPart, L"o%u", task.outputBinding.slot);
+		} else if (DX12ResourceDumpPolicy::BuildSemanticSlot(*binding, semanticSlot, ARRAYSIZE(semanticSlot))) {
+			swprintf_s(regPart, L"%S", semanticSlot);
+		} else {
+			swprintf_s(regPart, L"%S-r%u",
+				DX12ResourceDumpPolicy::ShortBindSpace(binding->bindSpace),
+				binding->rootParameterIndex);
+		}
+		if (!resourcePtr)
+			resourcePtr = binding->descriptor.resource;
+		if (HasAnyShaderHash(binding->shaderInfo))
+			BuildShaderHashNamePart(binding->shaderInfo, shaderPart, ARRAYSIZE(shaderPart));
+	}
+	if ((options & DX12AnalysisOptions::FilenameHandle) && resourcePtr)
+		swprintf_s(handlePart, L"@%p", resourcePtr);
+
+	if (options & DX12AnalysisOptions::FilenameReg) {
+		swprintf_s(outName, outCount, L"%ls-%ls%ls%ls.%ls",
+			regPart, callPart, handlePart, shaderPart, ext);
+	} else {
+		swprintf_s(outName, outCount, L"%ls-%ls%ls%ls.%ls",
+			callPart, regPart, handlePart, shaderPart, ext);
+	}
+}
+
 
 static void BuildOutputDedupeKey(
 	const DX12FrameOutputBinding &output, const DX12FrameResourceBinding &binding,

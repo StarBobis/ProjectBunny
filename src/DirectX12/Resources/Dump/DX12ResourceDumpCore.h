@@ -106,13 +106,38 @@ static uint32_t HashBytes(uint32_t seed, const void *data, size_t size)
 	}
 }
 
-static bool GetDedupedDirectory(const wchar_t *dir, wchar_t *path, size_t pathCount)
+static bool GetDedupedDirectory(const wchar_t *dir, bool shareDupes, wchar_t *path, size_t pathCount)
 {
+	if (!dir || !path || pathCount == 0)
+		return false;
+	if (shareDupes) {
+		wcsncpy_s(path, pathCount, dir, _TRUNCATE);
+		const size_t len = wcslen(path);
+		if (len > 0 && (path[len - 1] == L'\\' || path[len - 1] == L'/'))
+			path[len - 1] = L'\0';
+		wchar_t *slash = wcsrchr(path, L'\\');
+		wchar_t *fslash = wcsrchr(path, L'/');
+		if (fslash && (!slash || fslash > slash))
+			slash = fslash;
+		if (slash) {
+			slash[1] = L'\0';
+			if (wcscat_s(path, pathCount, L"FrameAnalysisDeduped") != 0) {
+				SetLastError(ERROR_FILENAME_EXCED_RANGE);
+				return false;
+			}
+			return DX12ResourceDumpCore::EnsureDirectory(path);
+		}
+	}
 	if (_snwprintf_s(path, pathCount, _TRUNCATE, L"%s\\deduped", dir) < 0) {
 		SetLastError(ERROR_FILENAME_EXCED_RANGE);
 		return false;
 	}
 	return DX12ResourceDumpCore::EnsureDirectory(path);
+}
+
+static bool GetDedupedDirectory(const wchar_t *dir, wchar_t *path, size_t pathCount)
+{
+	return GetDedupedDirectory(dir, false, path, pathCount);
 }
 static const char *RootDescriptorKindName(UINT rangeType)
 {

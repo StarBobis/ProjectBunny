@@ -57,11 +57,14 @@ struct Selection {
 	CaptureSettings settings;
 	std::array<std::unordered_map<std::uint64_t, unsigned>, 2> masks;
 	unsigned Options(std::uint64_t draw, std::uint64_t dispatch) const;
+	bool AnyHasFlag(unsigned flag) const;
 };
 
 void Reset(std::uint64_t session, CaptureSettings settings = {});
 void EndCapture();
 Selection Snapshot();
+unsigned ActiveOptionsFast();
+unsigned CurrentCallOptionsFast();
 
 class Call {
 public:
@@ -72,6 +75,7 @@ public:
 
 	static void Bind(std::uint64_t session, std::uint64_t id, bool dispatch);
 	static void Trigger(unsigned options);
+	static std::optional<unsigned> CurrentOneShot();
 private:
 	inline static thread_local Call *current = nullptr;
 	Call *parent = nullptr;

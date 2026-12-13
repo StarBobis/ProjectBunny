@@ -8773,6 +8773,915 @@ void TestF14HuntingFullParity(ID3D12Device *device)
 	std::puts("PASS DX12 F14 Hunting full parity (multi-target VS/PS/GS/DS/HS/CS/IB/VB/VB-Slot/RT, marking_mode, marking_actions, show_original, reload_fixes)");
 }
 
+void TestF15FrameAnalysisFullParity(ID3D12Device *device)
+{
+	using namespace Bunny;
+	const auto dir = CreateParityTempDir(L"dx12_f15_frame_analysis_");
+	const auto iniPath = dir / L"d3dx.ini";
+	const auto captureRoot = dir / L"captures";
+	std::filesystem::create_directories(captureRoot);
+
+	ParityGpuContext ctx(device);
+
+	const auto readBytes = [](const std::filesystem::path &path) {
+		std::ifstream f(path, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(f), {});
+	};
+	const auto listFiles = [](const std::filesystem::path &folder, const std::wstring &prefix, const std::wstring &ext) {
+		std::vector<std::filesystem::path> out;
+		if (!std::filesystem::exists(folder))
+			return out;
+		for (const auto &entry : std::filesystem::directory_iterator(folder)) {
+			if (!entry.is_regular_file())
+				continue;
+			const auto name = IniDocumentText::ToLower(entry.path().filename().wstring());
+			if (!prefix.empty() && !name.starts_with(prefix))
+				continue;
+			if (!ext.empty() && IniDocumentText::ToLower(entry.path().extension().wstring()) != ext)
+				continue;
+			out.push_back(entry.path());
+		}
+		std::sort(out.begin(), out.end());
+		return out;
+	};
+	const auto reloadIni = [&](const std::string &text) {
+		std::ofstream(iniPath) << text;
+		ParityRequire(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"F15 reload d3dx.ini");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+
+	const D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+	const D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+	const auto makeBufDesc = [](UINT64 width) {
+		D3D12_RESOURCE_DESC d{};
+		d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		d.Width = width;
+		d.Height = 1;
+		d.DepthOrArraySize = 1;
+		d.MipLevels = 1;
+		d.SampleDesc.Count = 1;
+		d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		return d;
+	};
+	const auto makeTex2dDesc = [](UINT w, UINT h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags) {
+		D3D12_RESOURCE_DESC d{};
+		d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		d.Width = w;
+		d.Height = h;
+		d.DepthOrArraySize = 1;
+		d.MipLevels = 1;
+		d.Format = fmt;
+		d.SampleDesc.Count = 1;
+		d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+		d.Flags = flags;
+		return d;
+	};
+
+	// Shared shaders & pipelines
+	const auto vsFullBlob = CompileHlsl(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };\n"
+		"  return float4(p[id % 3], 0.5, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	const auto vsLeftFullYBlob = CompileHlsl(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1, -1), float2(-1, 1), float2(0, -1) };\n"
+		"  return float4(p[id % 3], 0.5, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	const auto vsRightFullYBlob = CompileHlsl(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(0, -1), float2(0, 0), float2(1, -1) };\n"
+		"  return float4(p[id % 3], 0.5, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	const auto psGreenBlob = CompileHlsl("float4 main() : SV_Target { return float4(0, 1, 0, 1); }\n", "main", "ps_5_0");
+	const auto psBlueBlob = CompileHlsl("float4 main() : SV_Target { return float4(0, 0, 1, 1); }\n", "main", "ps_5_0");
+	const auto psSampleExtBlob = CompileHlsl(
+		"Texture2D t0 : register(t0);\n"
+		"Texture2D t1 : register(t1);\n"
+		"cbuffer cb0 : register(b0) { float4 c0; };\n"
+		"float4 main() : SV_Target {\n"
+		"  return t0.Load(int3(0,0,0)) * 0.25 + t1.Load(int3(0,0,0)) * 0.25 + c0 * 0.5;\n"
+		"}\n", "main", "ps_5_0");
+
+	const uint64_t psGreenHash = DX12ModHashShaderBytecode(psGreenBlob->GetBufferPointer(), psGreenBlob->GetBufferSize());
+	const uint64_t psSampleExtHash = DX12ModHashShaderBytecode(psSampleExtBlob->GetBufferPointer(), psSampleExtBlob->GetBufferSize());
+
+	// Root signature: [0]=SRV table(t0..t1), [1]=Root CBV(b0)
+	D3D12_DESCRIPTOR_RANGE srvRange{};
+	srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	srvRange.NumDescriptors = 2;
+	srvRange.BaseShaderRegister = 0;
+	D3D12_ROOT_PARAMETER rp[2]{};
+	rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	rp[0].DescriptorTable = { 1, &srvRange };
+	rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	rp[1].Descriptor = { 0, 0 };
+	rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+	rsDesc.NumParameters = 2;
+	rsDesc.pParameters = rp;
+	rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	ParityCheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "F15 serialize RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)),
+		"F15 create RS");
+
+	const auto makePso = [&](ID3DBlob *vs, ID3DBlob *ps, DXGI_FORMAT dsvFmt) {
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = gfxRs.Get();
+		pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+		pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.DSVFormat = dsvFmt;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		ParityCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "F15 create PSO");
+		return pso;
+	};
+	const auto psoGreen = makePso(vsFullBlob.Get(), psGreenBlob.Get(), DXGI_FORMAT_UNKNOWN);
+	const auto psoGreenLeft = makePso(vsLeftFullYBlob.Get(), psGreenBlob.Get(), DXGI_FORMAT_UNKNOWN);
+	const auto psoBlueRight = makePso(vsRightFullYBlob.Get(), psBlueBlob.Get(), DXGI_FORMAT_UNKNOWN);
+	const auto psoSampleExt = makePso(vsFullBlob.Get(), psSampleExtBlob.Get(), DXGI_FORMAT_D32_FLOAT);
+
+	// -----------------------------------------------------------------------
+	// Subtest 1: Full analyse_options tokens
+	//   1A: dump_on_unmap + dump_on_update (WriteToSubresource + CopyBufferRegion)
+	//   1B: clear_rt (clears once per session, does NOT re-clear on 2nd draw)
+	//   1C: dump_indirect (ExecuteIndirect args + count buffer readback)
+	//   1D: hold (multi-frame capture while analyse_frame held, <frameNo>. prefix)
+	//   1E: jpg / jpg_dds / share_dupes / symlink / filename_reg / filename_handle
+	// -----------------------------------------------------------------------
+	{
+		// 1A: dump_on_unmap + dump_on_update
+		reloadIni("[Hunting]\nhunting = 1\nanalyse_options = dump_on_unmap dump_on_update buf dds\n");
+		const auto cap1A = captureRoot / L"cap1A";
+		wchar_t capDir[MAX_PATH] = {};
+		UINT64 capId = 0;
+		ParityRequire(DX12FrameAnalysisState::BeginAtDirectoryForAudit(cap1A.c_str()), "F15 1A begin audit dir");
+		DX12FrameAnalysis::RequestCapture();
+		DX12FrameAnalysis::BeginCapture();
+		ParityRequire(DX12FrameAnalysisState::GetPath(capDir, MAX_PATH, &capId), "F15 1A get path");
+		DX12CaptureLedger::BeginCapture(101);
+		const UINT64 ledgerId = DX12CaptureLedger::CurrentCaptureSessionId();
+
+		// Map/Unmap upload buffer
+		const auto buf64 = makeBufDesc(64);
+		ComPtr<ID3D12Resource> unmapBuf;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &buf64,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&unmapBuf)), "F15 1A unmapBuf");
+		const std::array<uint32_t, 4> unmapSentinel{ 0xDEADBEEFu, 0xCAFEBABEu, 0x11223344u, 0x55667788u };
+		{
+			void *p = nullptr;
+			ParityCheckHr(unmapBuf->Map(0, nullptr, &p), "F15 1A map");
+			std::memcpy(p, unmapSentinel.data(), sizeof(unmapSentinel));
+			const D3D12_RANGE written{ 0, sizeof(unmapSentinel) };
+			unmapBuf->Unmap(0, &written);
+		}
+		const auto unmapFiles = listFiles(cap1A, L"unmap-", L".buf");
+		ParityRequire(!unmapFiles.empty(), "F15 1A dump_on_unmap emitted unmap-*.buf");
+		const auto unmapBytes = readBytes(unmapFiles.front());
+		ParityRequire(unmapBytes.size() == sizeof(unmapSentinel) &&
+			std::memcmp(unmapBytes.data(), unmapSentinel.data(), sizeof(unmapSentinel)) == 0,
+			"F15 1A dump_on_unmap captured exact written bytes");
+
+		// WriteToSubresource on custom CPU-accessible L0 Texture2D + CopyBufferRegion GPU readback
+		D3D12_HEAP_PROPERTIES customCpuHeap{};
+		customCpuHeap.Type = D3D12_HEAP_TYPE_CUSTOM;
+		customCpuHeap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+		customCpuHeap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+		customCpuHeap.CreationNodeMask = 1;
+		customCpuHeap.VisibleNodeMask = 1;
+		const auto texUpdateDesc = makeTex2dDesc(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+		ComPtr<ID3D12Resource> writeSubTex;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&customCpuHeap, D3D12_HEAP_FLAG_NONE, &texUpdateDesc,
+			D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&writeSubTex)), "F15 1A writeSubTex");
+		std::array<uint32_t, 16> texPixels{};
+		texPixels.fill(0xFF00CC44u);
+		const D3D12_RANGE emptyRead{ 0, 0 };
+		ParityCheckHr(writeSubTex->Map(0, &emptyRead, nullptr), "F15 1A Map before WriteToSubresource");
+		ParityCheckHr(writeSubTex->WriteToSubresource(0, nullptr, texPixels.data(), 16, 64),
+			"F15 1A WriteToSubresource");
+		writeSubTex->Unmap(0, nullptr);
+
+		ComPtr<ID3D12Resource> srcCopyBuf, dstCopyBuf;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &buf64,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&srcCopyBuf)), "F15 1A srcCopyBuf");
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &buf64,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&dstCopyBuf)), "F15 1A dstCopyBuf");
+		const std::array<uint32_t, 4> copySentinel{ 0xAABBCCDDu, 0x13579BDFu, 0x2468ACE0u, 0xFEDCBA98u };
+		{
+			void *p = nullptr;
+			ParityCheckHr(srcCopyBuf->Map(0, nullptr, &p), "F15 1A map srcCopyBuf");
+			std::memcpy(p, copySentinel.data(), sizeof(copySentinel));
+			srcCopyBuf->Unmap(0, nullptr);
+		}
+		ctx.Reset();
+		ctx.list->CopyBufferRegion(dstCopyBuf.Get(), 0, srcCopyBuf.Get(), 0, sizeof(copySentinel));
+		ctx.SubmitAndWait();
+		DX12ReadbackPublishReady();
+
+		ParityRequire(DX12FrameAnalysis::EndCapture(capId) == capId, "F15 1A end capture");
+		DX12FrameAnalysis::FinishCommandReadbacks(capDir, capId);
+		DX12FrameAnalysis::End(capId);
+		DX12CaptureLedger::EndCapture(ledgerId, capId);
+		DX12CaptureLedger::Clear(ledgerId);
+
+		const auto updateDdsFiles = listFiles(cap1A, L"update-", L".dds");
+		const auto updateBufFiles = listFiles(cap1A, L"update-", L".buf");
+		const bool sawWriteSubTex = !updateDdsFiles.empty() && readBytes(updateDdsFiles.front()).starts_with("DDS ");
+		bool sawCopyBuf = false;
+		for (const auto &p : updateBufFiles) {
+			const auto b = readBytes(p);
+			if (b.size() == sizeof(copySentinel) && std::memcmp(b.data(), copySentinel.data(), sizeof(copySentinel)) == 0)
+				sawCopyBuf = true;
+		}
+		ParityRequire(sawWriteSubTex && sawCopyBuf,
+			"F15 1A dump_on_update captured both WriteToSubresource Texture2D (.dds) and CopyBufferRegion (.buf) payloads");
+	}
+
+	{
+		// 1B: clear_rt clears unseen bound RT once per session, does not re-clear on 2nd draw
+		reloadIni("[Hunting]\nhunting = 1\nanalyse_options = clear_rt\n");
+		const auto rtDesc = makeTex2dDesc(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+		ComPtr<ID3D12Resource> rtClear;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtClear)), "F15 1B rtClear");
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "F15 1B rtvHeap");
+		const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rtClear.Get(), nullptr, rtvH);
+
+		// Pre-fill RT with RED before capture starts
+		const float red[4] = { 1, 0, 0, 1 };
+		const D3D12_VIEWPORT vp4{ 0, 0, 4, 4, 0, 1 };
+		const D3D12_RECT sc4{ 0, 0, 4, 4 };
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtvH, red, 0, nullptr);
+		ctx.SubmitAndWait();
+
+		const auto cap1B = captureRoot / L"cap1B";
+		wchar_t capDir[MAX_PATH] = {};
+		UINT64 capId = 0;
+		ParityRequire(DX12FrameAnalysisState::BeginAtDirectoryForAudit(cap1B.c_str()), "F15 1B begin audit dir");
+		DX12FrameAnalysis::RequestCapture();
+		DX12FrameAnalysis::BeginCapture();
+		ParityRequire(DX12FrameAnalysisState::GetPath(capDir, MAX_PATH, &capId), "F15 1B get path");
+		DX12CaptureLedger::BeginCapture(102);
+		const UINT64 ledgerId = DX12CaptureLedger::CurrentCaptureSessionId();
+
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		// Draw 1: left half GREEN -> clear_rt clears RED to (0,0,0,0) first
+		ctx.list->SetPipelineState(psoGreenLeft.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		// Draw 2: right half BLUE -> must NOT re-clear left half GREEN!
+		ctx.list->SetPipelineState(psoBlueRight.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		ParityRequire(DX12FrameAnalysis::EndCapture(capId) == capId, "F15 1B end capture");
+		DX12FrameAnalysis::End(capId);
+		DX12CaptureLedger::EndCapture(ledgerId, capId);
+		DX12CaptureLedger::Clear(ledgerId);
+
+		const auto pxLeft = ReadTexturePixel(ctx, rtClear.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, 3);
+		const auto pxRight = ReadTexturePixel(ctx, rtClear.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 2, 3);
+		const auto pxTopRight = ReadTexturePixel(ctx, rtClear.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 3, 0);
+		ParityRequire(pxLeft[0] == 0 && pxLeft[1] == 255 && pxLeft[2] == 0 &&
+			pxRight[0] == 0 && pxRight[1] == 0 && pxRight[2] == 255 &&
+			pxTopRight[0] == 0 && pxTopRight[1] == 0 && pxTopRight[2] == 0 && pxTopRight[3] == 0,
+			"F15 1B clear_rt cleared pre-existing RED to transparent black once without wiping Draw 1 on Draw 2");
+	}
+
+	{
+		// 1C: dump_indirect dumps ExecuteIndirect args and count buffers
+		reloadIni("[Hunting]\nhunting = 1\nanalyse_options = dump_indirect buf txt\n");
+		D3D12_INDIRECT_ARGUMENT_DESC argDesc{};
+		argDesc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+		D3D12_COMMAND_SIGNATURE_DESC sigDesc{};
+		sigDesc.ByteStride = sizeof(D3D12_DRAW_ARGUMENTS);
+		sigDesc.NumArgumentDescs = 1;
+		sigDesc.pArgumentDescs = &argDesc;
+		ComPtr<ID3D12CommandSignature> cmdSig;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommandSignature(&sigDesc, nullptr, IID_PPV_ARGS(&cmdSig)), "F15 1C cmdSig");
+
+		const auto buf64 = makeBufDesc(64);
+		ComPtr<ID3D12Resource> argBuf, cntBuf;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &buf64,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&argBuf)), "F15 1C argBuf");
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &buf64,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cntBuf)), "F15 1C cntBuf");
+		const D3D12_DRAW_ARGUMENTS drawArgs{ 3u, 1u, 0u, 0u };
+		const UINT drawCount = 1u;
+		{
+			void *p = nullptr;
+			ParityCheckHr(argBuf->Map(0, nullptr, &p), "F15 1C map argBuf");
+			std::memcpy(p, &drawArgs, sizeof(drawArgs));
+			argBuf->Unmap(0, nullptr);
+			ParityCheckHr(cntBuf->Map(0, nullptr, &p), "F15 1C map cntBuf");
+			std::memcpy(p, &drawCount, sizeof(drawCount));
+			cntBuf->Unmap(0, nullptr);
+		}
+		const auto rtDesc = makeTex2dDesc(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+		ComPtr<ID3D12Resource> rtInd;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtInd)), "F15 1C rtInd");
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "F15 1C rtvHeap");
+		const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rtInd.Get(), nullptr, rtvH);
+
+		const auto cap1C = captureRoot / L"cap1C";
+		wchar_t capDir[MAX_PATH] = {};
+		UINT64 capId = 0;
+		ParityRequire(DX12FrameAnalysisState::BeginAtDirectoryForAudit(cap1C.c_str()), "F15 1C begin audit dir");
+		DX12FrameAnalysis::RequestCapture();
+		DX12FrameAnalysis::BeginCapture();
+		ParityRequire(DX12FrameAnalysisState::GetPath(capDir, MAX_PATH, &capId), "F15 1C get path");
+		DX12CaptureLedger::BeginCapture(103);
+		const UINT64 ledgerId = DX12CaptureLedger::CurrentCaptureSessionId();
+
+		const D3D12_VIEWPORT vp4{ 0, 0, 4, 4, 0, 1 };
+		const D3D12_RECT sc4{ 0, 0, 4, 4 };
+		ctx.Reset();
+		ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetPipelineState(psoGreen.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->ExecuteIndirect(cmdSig.Get(), 1, argBuf.Get(), 0, cntBuf.Get(), 0);
+		ctx.SubmitAndWait();
+		DX12ReadbackPublishReady();
+
+		ParityRequire(DX12FrameAnalysis::EndCapture(capId) == capId, "F15 1C end capture");
+		DX12FrameAnalysis::FinishCommandReadbacks(capDir, capId);
+		DX12FrameAnalysis::End(capId);
+		DX12CaptureLedger::EndCapture(ledgerId, capId);
+		DX12CaptureLedger::Clear(ledgerId);
+
+		const auto indBufs = listFiles(cap1C, L"indirect-", L".buf");
+		const auto indTxts = listFiles(cap1C, L"indirect-", L".txt");
+		bool sawArgs = false, sawCount = false;
+		for (const auto &p : indBufs) {
+			const auto b = readBytes(p);
+			if (b.size() == sizeof(drawArgs) && std::memcmp(b.data(), &drawArgs, sizeof(drawArgs)) == 0)
+				sawArgs = true;
+			if (b.size() == sizeof(drawCount) && std::memcmp(b.data(), &drawCount, sizeof(drawCount)) == 0)
+				sawCount = true;
+		}
+		ParityRequire(sawArgs && sawCount && indTxts.size() >= 2,
+			"F15 1C dump_indirect captured both ExecuteIndirect arguments and count buffer in .buf and .txt");
+	}
+
+	{
+		// 1D: hold multi-frame capture keeps capturing while analyse_frame held and prefixes <frameNo>.
+		reloadIni("[Hunting]\nhunting = 1\nanalyse_options = hold buf\n");
+		const auto cap1D = captureRoot / L"cap1D";
+		wchar_t capDir[MAX_PATH] = {};
+		UINT64 capId = 0;
+		ParityRequire(DX12FrameAnalysisState::BeginAtDirectoryForAudit(cap1D.c_str()), "F15 1D begin audit dir");
+		DX12FrameAnalysis::RequestCapture();
+		DX12FrameAnalysis::BeginCapture();
+		ParityRequire(DX12FrameAnalysisState::GetPath(capDir, MAX_PATH, &capId), "F15 1D get path");
+		DX12CaptureLedger::BeginCapture(104);
+		const UINT64 ledgerId = DX12CaptureLedger::CurrentCaptureSessionId();
+
+		ParityRequire(DX12FrameAnalysisState::IsHoldMode() && DX12FrameAnalysisState::CurrentFrameNumber() == 1,
+			"F15 1D hold mode active at frame 1");
+		DX12FrameAnalysisState::SetAnalyseFrameHeld(true);
+		const uint32_t f1Word = 0x11111111u;
+		const uint32_t f2Word = 0x22222222u;
+		ParityRequire(DX12FrameAnalysis::WriteCommandBuffer(capDir, 1, L"frame1",
+			DX12AnalysisOptions::Binary, &f1Word, sizeof(f1Word), 4, capId, 0), "F15 1D write frame 1 dump");
+		// While held, EndCapture advances to frame 2 and returns 0!
+		ParityRequire(DX12FrameAnalysis::EndCapture(capId) == 0 &&
+			DX12FrameAnalysisState::IsCapturing() &&
+			DX12FrameAnalysisState::CurrentFrameNumber() == 2,
+			"F15 1D EndCapture while analyse_frame held keeps capturing and increments frame to 2");
+		ParityRequire(DX12FrameAnalysis::WriteCommandBuffer(capDir, 2, L"frame2",
+			DX12AnalysisOptions::Binary, &f2Word, sizeof(f2Word), 4, capId, 0), "F15 1D write frame 2 dump");
+		DX12FrameAnalysisState::SetAnalyseFrameHeld(false);
+		ParityRequire(DX12FrameAnalysis::EndCapture(capId) == capId,
+			"F15 1D EndCapture after release completes hold session");
+		DX12FrameAnalysis::End(capId);
+		DX12CaptureLedger::EndCapture(ledgerId, capId);
+		DX12CaptureLedger::Clear(ledgerId);
+
+		const auto f1Files = listFiles(cap1D, L"1.cmd-", L".buf");
+		const auto f2Files = listFiles(cap1D, L"2.cmd-", L".buf");
+		ParityRequire(f1Files.size() == 1 && f2Files.size() == 1,
+			"F15 1D hold mode emitted frame-prefixed 1.cmd-* and 2.cmd-* files");
+	}
+
+	{
+		// 1E: jpg / jpg_dds + share_dupes + symlink + filename_reg + filename_handle
+		const auto cap1E_A = captureRoot / L"FrameAnalysis-A";
+		const auto cap1E_B = captureRoot / L"FrameAnalysis-B";
+		std::filesystem::create_directories(cap1E_A);
+		std::filesystem::create_directories(cap1E_B);
+
+		wchar_t sharedDirA[MAX_PATH] = {}, sharedDirB[MAX_PATH] = {};
+		ParityRequire(DX12ResourceDumpCore::GetDedupedDirectory(cap1E_A.c_str(), true, sharedDirA, MAX_PATH) &&
+			DX12ResourceDumpCore::GetDedupedDirectory(cap1E_B.c_str(), true, sharedDirB, MAX_PATH) &&
+			std::wstring(sharedDirA) == std::wstring(sharedDirB) &&
+			std::wstring(sharedDirA).ends_with(L"FrameAnalysisDeduped"),
+			"F15 1E share_dupes resolves both captures to shared sibling FrameAnalysisDeduped directory");
+		ParityRequire(DX12ResourceDumpCore::EnsureDirectory(sharedDirA), "F15 1E create shared deduped dir");
+
+		// Build a 4x4 RGBA8 DumpTask and write jpg_dds + per-call link with filename_reg | filename_handle | symlink | hold
+		DumpTask task;
+		task.isTexture = true;
+		task.sourceKind = DumpTaskSource::Output;
+		task.outputBinding.drawId = 7;
+		task.outputBinding.slot = 0;
+		task.outputBinding.kind = DescriptorKind::RTV;
+		task.source = reinterpret_cast<ID3D12Resource *>(uintptr_t{ 0x12340000 });
+		task.desc = makeTex2dDesc(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+		task.textureFormats = DX12AnalysisOptions::Fmt2dJps;
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+		UINT rows = 0;
+		UINT64 rowBytes = 0, totalBytes = 0;
+		ctx.nativeDevice->GetCopyableFootprints(&task.desc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+		task.copyBytes = totalBytes;
+		task.textureLayouts.push_back(fp);
+		task.textureRows.push_back(rows);
+		task.textureRowSizes.push_back(rowBytes);
+		std::vector<uint8_t> pixels(static_cast<size_t>(totalBytes), 0);
+		for (UINT y = 0; y < 4; ++y) {
+			for (UINT x = 0; x < 4; ++x) {
+				auto *px = pixels.data() + y * fp.Footprint.RowPitch + x * 4;
+				px[0] = 255; px[1] = 128; px[2] = 0; px[3] = 255;
+			}
+		}
+		DX12ResourceDumpFileWriter::TextViews textViews;
+		DX12ResourceDumpFileWriter::WriteMappedBindings(sharedDirA, task, {}, pixels.data(), textViews);
+		ParityRequire(!task.jpegFile.empty() && task.primaryFile == task.jpegFile &&
+			std::filesystem::exists(std::filesystem::path(sharedDirA) / task.jpegFile),
+			"F15 1E jpg texture option emitted JPEG file into shared deduped dir");
+		const auto jpgBytes = readBytes(std::filesystem::path(sharedDirA) / task.jpegFile);
+		ParityRequire(jpgBytes.size() > 16 &&
+			static_cast<uint8_t>(jpgBytes[0]) == 0xFF && static_cast<uint8_t>(jpgBytes[1]) == 0xD8,
+			"F15 1E JPEG starts with valid SOI marker 0xFF 0xD8");
+
+		// jpg_dds fallback on BC1_UNORM (compressed formats cannot be JPEG-encoded -> falls back to DDS!)
+		DumpTask bcTask = task;
+		bcTask.desc = makeTex2dDesc(4, 4, DXGI_FORMAT_BC1_UNORM, D3D12_RESOURCE_FLAG_NONE);
+		bcTask.textureFormats = DX12AnalysisOptions::Fmt2dAuto;
+		bcTask.textureLayouts.clear();
+		bcTask.textureRows.clear();
+		bcTask.textureRowSizes.clear();
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT bfp{};
+		UINT brows = 0;
+		UINT64 browBytes = 0, btotal = 0;
+		ctx.nativeDevice->GetCopyableFootprints(&bcTask.desc, 0, 1, 0, &bfp, &brows, &browBytes, &btotal);
+		bcTask.copyBytes = btotal;
+		bcTask.textureLayouts.push_back(bfp);
+		bcTask.textureRows.push_back(brows);
+		bcTask.textureRowSizes.push_back(browBytes);
+		std::vector<uint8_t> bcPixels(static_cast<size_t>(btotal), 0);
+		DX12ResourceDumpFileWriter::WriteMappedBindings(sharedDirA, bcTask, {}, bcPixels.data(), textViews);
+		ParityRequire(bcTask.jpegFile.empty() && bcTask.primaryFile.ends_with(L".dds") &&
+			std::filesystem::exists(std::filesystem::path(sharedDirA) / bcTask.primaryFile),
+			"F15 1E jpg_dds fell back to .dds for compressed BC1_UNORM texture format");
+
+		// Per-call link naming with filename_reg | filename_handle | symlink | hold
+		wchar_t linkName[MAX_PATH] = {};
+		const unsigned linkOpts = DX12AnalysisOptions::Symlink | DX12AnalysisOptions::FilenameReg |
+			DX12AnalysisOptions::FilenameHandle | DX12AnalysisOptions::Hold;
+		DX12ResourceDumpNaming::BuildPerCallLinkName(task, linkOpts, true, 3, L"jpg", linkName, MAX_PATH);
+		const std::wstring linkNameStr(linkName);
+		ParityRequire(linkNameStr.starts_with(L"o0-3.d000007@") && linkNameStr.ends_with(L".jpg"),
+			"F15 1E filename_reg + filename_handle + hold built o0-3.d000007@<ptr>.jpg");
+		const std::wstring linkFull = (cap1E_A / linkNameStr).wstring();
+		const std::wstring dedupeFull = (std::filesystem::path(sharedDirA) / task.jpegFile).wstring();
+		const char *linkKind = DX12ResourceDumpFileWriter::CreateDedupedFileLink(linkFull, dedupeFull, true);
+		ParityRequire(linkKind != nullptr && readBytes(linkFull) == jpgBytes,
+			"F15 1E symlink/hardlink/copy per-call link resolves to exact deduped JPEG bytes");
+	}
+
+	// -----------------------------------------------------------------------
+	// Subtest 2: Extended dump = targets
+	//   Named ->Region, vb[$slot]->Region, ib, ps-cb0->Region, iniparams->Region,
+	//   ps-t[0:1] slot range, o0, oD, PoolBuf[0:1], PoolTex[0], plus negative/skip cases
+	// -----------------------------------------------------------------------
+	{
+		// Write fixture binary & DDS files
+		const std::array<uint32_t, 8> buf0Words{ 10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u };
+		const std::array<uint32_t, 4> buf1Words{ 101u, 102u, 103u, 104u };
+		std::ofstream(dir / L"buf0.bin", std::ios::binary).write(reinterpret_cast<const char *>(buf0Words.data()), sizeof(buf0Words));
+		std::ofstream(dir / L"buf1.bin", std::ios::binary).write(reinterpret_cast<const char *>(buf1Words.data()), sizeof(buf1Words));
+		WriteSolidRgba8Dds(dir / L"pool_red.dds", 255, 0, 0, 255);
+
+		std::ostringstream ini;
+		ini << "[Hunting]\nhunting = 1\nanalyse_options = buf dds\n"
+			"[Constants]\nglobal $slot = 0\nx0 = 1.5\ny0 = 2.5\nz0 = 3.5\nw0 = 4.5\n"
+			"[ResourceBuf0]\ntype = Buffer\nstride = 4\nfilename = buf0.bin\n"
+			"[ResourceBuf1]\ntype = Buffer\nstride = 4\nfilename = buf1.bin\n"
+			"[PoolBuf]\ntype = Buffer\nstride = 4\npool_index_type = ring\npool_size = 2\n"
+			"[PoolTex]\npool_index_type = ring\npool_size = 2\nfilename = pool_red.dds\n"
+			"[ShaderOverrideExtDump]\nhash = " << std::hex << psSampleExtHash << std::dec << "\n"
+			"PoolBuf[0] = ref ResourceBuf0\n"
+			"PoolBuf[1] = ref ResourceBuf1\n"
+			"dump = buf ResourceBuf0->Region(4, 8)\n"
+			"dump = buf vb[$slot]->Region(4, 8)\n"
+			"dump = buf ib\n"
+			"dump = buf ps-cb0->Region(0, 16)\n"
+			"dump = buf iniparams->Region(0, 16)\n"
+			"dump = jpg ps-t[0:1]\n"
+			"dump = jpg desc o0\n"
+			"dump = dds desc oD\n"
+			"dump = buf PoolBuf[0:1]\n"
+			"dump = jpg PoolTex[0]\n"
+			"dump = buf ResourceBuf0->Region(9999, 8)\n"
+			"dump = jpg ps-t99\n"
+			"dump = buf o0->Region(0, 4)\n";
+		reloadIni(ini.str());
+
+		// GPU VB (DEFAULT heap!), IB (UPLOAD), CB0 (UPLOAD), SRV t0/t1 (DEFAULT textures), RT o0, DSV oD
+		const auto vbUploadDesc = makeBufDesc(32);
+		ComPtr<ID3D12Resource> vbUpload, vbDefault, ibUpload, cbUpload;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &vbUploadDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&vbUpload)), "F15 S2 vbUpload");
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &vbUploadDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&vbDefault)), "F15 S2 vbDefault");
+		const std::array<uint32_t, 8> vbWords{ 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 5u, 6u, 7u, 8u };
+		{
+			void *p = nullptr;
+			ParityCheckHr(vbUpload->Map(0, nullptr, &p), "F15 S2 map vbUpload");
+			std::memcpy(p, vbWords.data(), sizeof(vbWords));
+			vbUpload->Unmap(0, nullptr);
+		}
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &vbUploadDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&ibUpload)), "F15 S2 ibUpload");
+		const std::array<uint32_t, 3> ibWords{ 0u, 1u, 2u };
+		{
+			void *p = nullptr;
+			ParityCheckHr(ibUpload->Map(0, nullptr, &p), "F15 S2 map ibUpload");
+			std::memcpy(p, ibWords.data(), sizeof(ibWords));
+			ibUpload->Unmap(0, nullptr);
+		}
+		const auto cbDesc = makeBufDesc(256);
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cbUpload)), "F15 S2 cbUpload");
+		const std::array<float, 4> cbVals{ 1.0f, 2.0f, 3.0f, 4.0f };
+		{
+			void *p = nullptr;
+			ParityCheckHr(cbUpload->Map(0, nullptr, &p), "F15 S2 map cbUpload");
+			std::memcpy(p, cbVals.data(), sizeof(cbVals));
+			cbUpload->Unmap(0, nullptr);
+		}
+
+		const auto rtDesc = makeTex2dDesc(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+		const auto dsvDesc = makeTex2dDesc(4, 4, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+		ComPtr<ID3D12Resource> texT0, texT1, rtO0, dsvOd;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&texT0)), "F15 S2 texT0");
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&texT1)), "F15 S2 texT1");
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtO0)), "F15 S2 rtO0");
+		D3D12_CLEAR_VALUE dsvClear{ DXGI_FORMAT_D32_FLOAT, {} };
+		dsvClear.DepthStencil.Depth = 0.5f;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &dsvDesc,
+			D3D12_RESOURCE_STATE_DEPTH_WRITE, &dsvClear, IID_PPV_ARGS(&dsvOd)), "F15 S2 dsvOd");
+
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		D3D12_DESCRIPTOR_HEAP_DESC dsvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		D3D12_DESCRIPTOR_HEAP_DESC srvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap, srvHeap;
+		ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "F15 S2 rtvHeap");
+		ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&dsvHeap)), "F15 S2 dsvHeap");
+		ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&srvHeap)), "F15 S2 srvHeap");
+		const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+		const UINT srvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		const auto rtvT0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvT1{ rtvT0.ptr + rtvInc };
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvO0{ rtvT0.ptr + 2 * rtvInc };
+		const auto dsvH = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(texT0.Get(), nullptr, rtvT0);
+		ctx.wrappedDevice->CreateRenderTargetView(texT1.Get(), nullptr, rtvT1);
+		ctx.wrappedDevice->CreateRenderTargetView(rtO0.Get(), nullptr, rtvO0);
+		ctx.wrappedDevice->CreateDepthStencilView(dsvOd.Get(), nullptr, dsvH);
+
+		D3D12_SHADER_RESOURCE_VIEW_DESC srvD{};
+		srvD.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		srvD.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		srvD.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		srvD.Texture2D.MipLevels = 1;
+		const auto srvCpu0 = srvHeap->GetCPUDescriptorHandleForHeapStart();
+		const D3D12_CPU_DESCRIPTOR_HANDLE srvCpu1{ srvCpu0.ptr + srvInc };
+		ctx.wrappedDevice->CreateShaderResourceView(texT0.Get(), &srvD, srvCpu0);
+		ctx.wrappedDevice->CreateShaderResourceView(texT1.Get(), &srvD, srvCpu1);
+
+		// Initialize vbDefault, texT0 (green), texT1 (blue), rtO0 (magenta), dsvOd (0.5)
+		const float green[4] = { 0, 1, 0, 1 };
+		const float blue[4] = { 0, 0, 1, 1 };
+		const float magenta[4] = { 1, 0, 1, 1 };
+		ctx.Reset();
+		ctx.list->CopyBufferRegion(vbDefault.Get(), 0, vbUpload.Get(), 0, 32);
+		ctx.list->ClearRenderTargetView(rtvT0, green, 0, nullptr);
+		ctx.list->ClearRenderTargetView(rtvT1, blue, 0, nullptr);
+		ctx.list->ClearRenderTargetView(rtvO0, magenta, 0, nullptr);
+		ctx.list->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, nullptr);
+		D3D12_RESOURCE_BARRIER initBarriers[3]{};
+		initBarriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		initBarriers[0].Transition = { vbDefault.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER };
+		initBarriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		initBarriers[1].Transition = { texT0.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+		initBarriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		initBarriers[2].Transition = { texT1.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+		ctx.list->ResourceBarrier(3, initBarriers);
+		ctx.SubmitAndWait();
+
+		const auto capS2 = captureRoot / L"capS2";
+		wchar_t capDir[MAX_PATH] = {};
+		UINT64 capId = 0;
+		ParityRequire(DX12FrameAnalysisState::BeginAtDirectoryForAudit(capS2.c_str()), "F15 S2 begin audit dir");
+		DX12FrameAnalysis::RequestCapture();
+		DX12FrameAnalysis::BeginCapture();
+		ParityRequire(DX12FrameAnalysisState::GetPath(capDir, MAX_PATH, &capId), "F15 S2 get path");
+		DX12CaptureLedger::BeginCapture(105);
+		const UINT64 ledgerId = DX12CaptureLedger::CurrentCaptureSessionId();
+
+		ID3D12DescriptorHeap *heaps[] = { srvHeap.Get() };
+		const D3D12_VERTEX_BUFFER_VIEW vbv{ vbDefault->GetGPUVirtualAddress(), 32, 4 };
+		const D3D12_INDEX_BUFFER_VIEW ibv{ ibUpload->GetGPUVirtualAddress(), 12, DXGI_FORMAT_R32_UINT };
+		const D3D12_VIEWPORT vp4{ 0, 0, 4, 4, 0, 1 };
+		const D3D12_RECT sc4{ 0, 0, 4, 4 };
+
+		ctx.Reset();
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->SetGraphicsRootConstantBufferView(1, cbUpload->GetGPUVirtualAddress());
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->IASetIndexBuffer(&ibv);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->OMSetRenderTargets(1, &rtvO0, FALSE, &dsvH);
+		ctx.list->SetPipelineState(psoSampleExt.Get());
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+		ctx.SubmitAndWait();
+		DX12ReadbackPublishReady();
+
+		ParityRequire(DX12FrameAnalysis::EndCapture(capId) == capId, "F15 S2 end capture");
+		DX12FrameAnalysis::FinishCommandReadbacks(capDir, capId);
+		DX12FrameAnalysis::End(capId);
+		DX12CaptureLedger::EndCapture(ledgerId, capId);
+		DX12CaptureLedger::Clear(ledgerId);
+
+		const auto findCmdFile = [&](const std::wstring &substr, const std::wstring &ext) -> std::filesystem::path {
+			for (const auto &p : listFiles(capS2, L"cmd-", ext)) {
+				const auto name = IniDocumentText::ToLower(p.filename().wstring());
+				if (name.find(substr) != std::wstring::npos)
+					return p;
+			}
+			return {};
+		};
+		const auto pResRegion = findCmdFile(L"resourcebuf0", L".buf");
+		const auto pVbRegion = findCmdFile(L"vb[$slot]", L".buf");
+		const auto pIb = findCmdFile(L"-ib.", L".buf");
+		const auto pCb0 = findCmdFile(L"ps-cb0", L".buf");
+		const auto pIniParams = findCmdFile(L"iniparams", L".buf");
+		const auto pT0 = findCmdFile(L"_slot0.", L".jpg");
+		const auto pT1 = findCmdFile(L"_slot1.", L".jpg");
+		const auto pO0Jpg = findCmdFile(L"-o0.", L".jpg");
+		const auto pO0Dsc = findCmdFile(L"-o0.", L".dsc");
+		const auto pOdDds = findCmdFile(L"-od.", L".dds");
+		const auto pOdDsc = findCmdFile(L"-od.", L".dsc");
+		const auto pPoolBuf0 = findCmdFile(L"poolbuf[0]", L".buf");
+		const auto pPoolBuf1 = findCmdFile(L"poolbuf[1]", L".buf");
+		const auto pPoolTex0 = findCmdFile(L"pooltex[0]", L".jpg");
+
+		ParityRequire(!pResRegion.empty(), "F15 S2 ResourceBuf0->Region(4,8) dumped");
+		{
+			const auto b = readBytes(pResRegion);
+			const std::array<uint32_t, 2> exp{ 20u, 30u };
+			ParityRequire(b.size() == 8 && std::memcmp(b.data(), exp.data(), 8) == 0,
+				"F15 S2 ResourceBuf0->Region(4,8) exact slice bytes");
+		}
+		ParityRequire(!pVbRegion.empty(), "F15 S2 vb[$slot]->Region(4,8) dumped from DEFAULT GPU VB");
+		{
+			const auto b = readBytes(pVbRegion);
+			const std::array<uint32_t, 2> exp{ 0x22222222u, 0x33333333u };
+			ParityRequire(b.size() == 8 && std::memcmp(b.data(), exp.data(), 8) == 0,
+				"F15 S2 vb[$slot]->Region(4,8) exact GPU VB bytes");
+		}
+		ParityRequire(!pIb.empty(), "F15 S2 ib dumped");
+		{
+			const auto b = readBytes(pIb);
+			ParityRequire(b.size() == 12 && std::memcmp(b.data(), ibWords.data(), 12) == 0,
+				"F15 S2 ib exact index bytes");
+		}
+		ParityRequire(!pCb0.empty(), "F15 S2 ps-cb0->Region(0,16) dumped");
+		{
+			const auto b = readBytes(pCb0);
+			ParityRequire(b.size() == 16 && std::memcmp(b.data(), cbVals.data(), 16) == 0,
+				"F15 S2 ps-cb0->Region(0,16) exact constant buffer floats");
+		}
+		ParityRequire(!pIniParams.empty(), "F15 S2 iniparams->Region(0,16) dumped");
+		{
+			const auto b = readBytes(pIniParams);
+			const std::array<float, 4> expIni{ 1.5f, 2.5f, 3.5f, 4.5f };
+			ParityRequire(b.size() == 16 && std::memcmp(b.data(), expIni.data(), 16) == 0,
+				"F15 S2 iniparams->Region(0,16) exact IniParams floats");
+		}
+		const auto isValidJpeg = [&](const std::filesystem::path &p) {
+			if (p.empty()) return false;
+			const auto b = readBytes(p);
+			return b.size() > 16 && static_cast<uint8_t>(b[0]) == 0xFF && static_cast<uint8_t>(b[1]) == 0xD8;
+		};
+		ParityRequire(isValidJpeg(pT0) && isValidJpeg(pT1),
+			"F15 S2 ps-t[0:1] slot range dumped valid JPEGs for both slot 0 and slot 1");
+		ParityRequire(isValidJpeg(pO0Jpg) && !pO0Dsc.empty() &&
+			readBytes(pO0Dsc).find("type=Texture2D width=4 height=4") != std::string::npos,
+			"F15 S2 o0 dumped valid JPEG and .dsc");
+		ParityRequire(!pOdDds.empty() && readBytes(pOdDds).starts_with("DDS ") && !pOdDsc.empty() &&
+			readBytes(pOdDsc).find("D32_FLOAT") != std::string::npos,
+			"F15 S2 oD dumped valid DDS and D32_FLOAT .dsc");
+		ParityRequire(!pPoolBuf0.empty() && readBytes(pPoolBuf0).size() == sizeof(buf0Words) &&
+			!pPoolBuf1.empty() && readBytes(pPoolBuf1).size() == sizeof(buf1Words),
+			"F15 S2 PoolBuf[0:1] general pool range dumped both buffer slots");
+		ParityRequire(isValidJpeg(pPoolTex0),
+			"F15 S2 PoolTex[0] file texture pool dumped valid JPEG");
+
+		const auto logS2 = readBytes(capS2 / L"log.jsonl");
+		ParityRequire(logS2.find("\"reason\":\"region_out_of_bounds\"") != std::string::npos &&
+			logS2.find("\"reason\":\"slot_unbound\"") != std::string::npos &&
+			logS2.find("\"reason\":\"region_not_supported_for_texture\"") != std::string::npos,
+			"F15 S2 negative/boundary dump targets cleanly logged CommandDumpSkipped reasons");
+	}
+
+	// -----------------------------------------------------------------------
+	// Subtest 3: Native Render Pass (BeginRenderPass / EndRenderPass) deferred readback
+	//   - Both GPU texture (o0) and DEFAULT-heap GPU buffer (vb0->Region) deferred inside Render Pass
+	//   - Flushed cleanly right after EndRenderPass() with 0 D3D12 Debug Layer errors!
+	//   - Suspending pass cleanly skips with unsafe_copy_scope and 0 Debug Layer errors!
+	// -----------------------------------------------------------------------
+	{
+		ComPtr<ID3D12GraphicsCommandList4> list4;
+		ParityCheckHr(ctx.list.As(&list4), "F15 S3 QueryInterface ID3D12GraphicsCommandList4");
+
+		std::ostringstream ini;
+		ini << "[Hunting]\nhunting = 1\nanalyse_options = buf dds\n"
+			"[ShaderOverrideRpDump]\nhash = " << std::hex << psGreenHash << std::dec << "\n"
+			"dump = jpg o0\n"
+			"dump = buf vb0->Region(0, 16)\n";
+		reloadIni(ini.str());
+
+		const auto rtDesc = makeTex2dDesc(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+		ComPtr<ID3D12Resource> rtPass;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtPass)), "F15 S3 rtPass");
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "F15 S3 rtvHeap");
+		const auto rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rtPass.Get(), nullptr, rtvH);
+
+		const auto vbDesc = makeBufDesc(32);
+		ComPtr<ID3D12Resource> vbUp, vbDef;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &vbDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&vbUp)), "F15 S3 vbUp");
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &vbDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&vbDef)), "F15 S3 vbDef");
+		const std::array<uint32_t, 4> rpVbWords{ 0xFEEDFACEu, 0x12345678u, 0x9ABCDEF0u, 0x0BADF00Du };
+		{
+			void *p = nullptr;
+			ParityCheckHr(vbUp->Map(0, nullptr, &p), "F15 S3 map vbUp");
+			std::memcpy(p, rpVbWords.data(), sizeof(rpVbWords));
+			vbUp->Unmap(0, nullptr);
+		}
+		ctx.Reset();
+		ctx.list->CopyBufferRegion(vbDef.Get(), 0, vbUp.Get(), 0, sizeof(rpVbWords));
+		D3D12_RESOURCE_BARRIER toVb{};
+		toVb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		toVb.Transition = { vbDef.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER };
+		ctx.list->ResourceBarrier(1, &toVb);
+		ctx.SubmitAndWait();
+
+		const auto capS3 = captureRoot / L"capS3";
+		wchar_t capDir[MAX_PATH] = {};
+		UINT64 capId = 0;
+		ParityRequire(DX12FrameAnalysisState::BeginAtDirectoryForAudit(capS3.c_str()), "F15 S3 begin audit dir");
+		DX12FrameAnalysis::RequestCapture();
+		DX12FrameAnalysis::BeginCapture();
+		ParityRequire(DX12FrameAnalysisState::GetPath(capDir, MAX_PATH, &capId), "F15 S3 get path");
+		DX12CaptureLedger::BeginCapture(106);
+		const UINT64 ledgerId = DX12CaptureLedger::CurrentCaptureSessionId();
+
+		D3D12_RENDER_PASS_RENDER_TARGET_DESC rpRt{};
+		rpRt.cpuDescriptor = rtvH;
+		rpRt.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR;
+		rpRt.BeginningAccess.Clear.ClearValue.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rpRt.BeginningAccess.Clear.ClearValue.Color[3] = 1.0f;
+		rpRt.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+
+		const D3D12_VERTEX_BUFFER_VIEW vbv{ vbDef->GetGPUVirtualAddress(), 32, 4 };
+		const D3D12_VIEWPORT vp4{ 0, 0, 4, 4, 0, 1 };
+		const D3D12_RECT sc4{ 0, 0, 4, 4 };
+
+		ctx.Reset();
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetPipelineState(psoGreen.Get());
+		// Normal Render Pass -> queues deferred texture + buffer readbacks, flushes right after EndRenderPass()!
+		list4->BeginRenderPass(1, &rpRt, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		list4->EndRenderPass();
+		ctx.SubmitAndWait();
+		DX12ReadbackPublishReady();
+
+		// Suspending Render Pass -> cleanly skips with unsafe_copy_scope, 0 Debug Layer errors!
+		ComPtr<ID3D12CommandAllocator> resumeAlloc;
+		ComPtr<ID3D12GraphicsCommandList> resumeList;
+		ComPtr<ID3D12GraphicsCommandList4> resumeList4;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&resumeAlloc)),
+			"F15 S3 resume allocator");
+		ParityCheckHr(ctx.wrappedDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, resumeAlloc.Get(), nullptr,
+			IID_PPV_ARGS(&resumeList)), "F15 S3 resume list");
+		ParityCheckHr(resumeList.As(&resumeList4), "F15 S3 resume list4");
+		D3D12_RENDER_PASS_RENDER_TARGET_DESC rpPreserve = rpRt;
+		rpPreserve.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+		ctx.Reset();
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &sc4);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->SetPipelineState(psoGreen.Get());
+		list4->BeginRenderPass(1, &rpPreserve, nullptr, D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		list4->EndRenderPass();
+		ParityCheckHr(ctx.list->Close(), "F15 S3 close suspending list");
+		resumeList4->BeginRenderPass(1, &rpPreserve, nullptr, D3D12_RENDER_PASS_FLAG_RESUMING_PASS);
+		resumeList4->EndRenderPass();
+		ParityCheckHr(resumeList->Close(), "F15 S3 close resuming list");
+		ID3D12CommandList *pairLists[2] = { ctx.list.Get(), resumeList.Get() };
+		ctx.queue->ExecuteCommandLists(2, pairLists);
+		++ctx.fenceValue;
+		ParityCheckHr(ctx.queue->Signal(ctx.fence.Get(), ctx.fenceValue), "F15 S3 signal fence");
+		if (ctx.fence->GetCompletedValue() < ctx.fenceValue) {
+			ParityCheckHr(ctx.fence->SetEventOnCompletion(ctx.fenceValue, ctx.fenceEvent), "F15 S3 fence event");
+			ParityRequire(WaitForSingleObject(ctx.fenceEvent, 15000) == WAIT_OBJECT_0, "F15 S3 wait fence");
+		}
+		ctx.DumpDebugMessages();
+		DX12ReadbackPublishReady();
+
+		ParityRequire(DX12FrameAnalysis::EndCapture(capId) == capId, "F15 S3 end capture");
+		DX12FrameAnalysis::FinishCommandReadbacks(capDir, capId);
+		DX12FrameAnalysis::End(capId);
+		DX12CaptureLedger::EndCapture(ledgerId, capId);
+		DX12CaptureLedger::Clear(ledgerId);
+
+		const auto rpJpgs = listFiles(capS3, L"cmd-", L".jpg");
+		const auto rpBufs = listFiles(capS3, L"cmd-", L".buf");
+		const auto rpLog = readBytes(capS3 / L"log.jsonl");
+		ParityRequire(rpLog.find("\"func\":\"RenderPassReadbackDeferred\"") != std::string::npos &&
+			rpLog.find("\"kind\":\"texture\"") != std::string::npos &&
+			rpLog.find("\"kind\":\"buffer\"") != std::string::npos &&
+			rpLog.find("\"reason\":\"unsafe_copy_scope\"") != std::string::npos,
+			"F15 S3 logged RenderPassReadbackDeferred for texture & buffer and skipped suspending pass cleanly");
+		ParityRequire(rpJpgs.size() == 1 && rpBufs.size() == 1,
+			"F15 S3 flushed deferred Render Pass o0 .jpg and vb0 .buf after EndRenderPass");
+		const auto jpgB = readBytes(rpJpgs.front());
+		const auto bufB = readBytes(rpBufs.front());
+		ParityRequire(jpgB.size() > 16 && static_cast<uint8_t>(jpgB[0]) == 0xFF && static_cast<uint8_t>(jpgB[1]) == 0xD8 &&
+			bufB.size() == sizeof(rpVbWords) && std::memcmp(bufB.data(), rpVbWords.data(), sizeof(rpVbWords)) == 0,
+			"F15 S3 deferred Render Pass outputs contain valid JPEG and exact GPU vertex buffer bytes");
+	}
+
+	// Clean up
+	reloadIni("[Constants]\n");
+	ParityRequire(ctx.debugErrorCount == 0, "F15 zero D3D12 Debug Layer errors across all Frame Analysis & Render Pass tests");
+	std::filesystem::remove_all(dir);
+	std::puts("PASS DX12 F15 Frame Analysis F8 full parity (analyse_options, dump_indirect, dump_on_unmap/update, clear_rt, hold, share_dupes/symlink/jpg, extended dump targets & Render Pass deferred readback)");
+}
+
 } // namespace
 
 bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
@@ -8823,6 +9732,10 @@ bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--hunting-full-parity") == 0) {
 		TestF14HuntingFullParity(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--frame-analysis-full-parity") == 0) {
+		TestF15FrameAnalysisFullParity(device);
 		return true;
 	}
 	return false;

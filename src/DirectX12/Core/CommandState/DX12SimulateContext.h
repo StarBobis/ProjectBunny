@@ -364,6 +364,8 @@ public:
 	UINT64 depthWriteVersion = 1;
 	IUnknown *commandListIdentity = nullptr;
 	bool independentComputeAllowed = true;
+	bool inRenderPass = false;
+	bool renderPassSuspends = false;
 	bool streamOutputTracked = false;
 	UINT streamOutputMask = 0;
 	D3D12_STREAM_OUTPUT_BUFFER_VIEW streamOutputViews[D3D12_SO_BUFFER_SLOT_COUNT] = {};

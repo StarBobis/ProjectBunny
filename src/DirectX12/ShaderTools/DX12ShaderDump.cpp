@@ -203,10 +203,17 @@ static bool PublishNewDumpFile(const std::wstring &name, const wchar_t *mode, co
 	return error == ERROR_SUCCESS || skipped;
 }
 
-static std::wstring CommandDumpBase(const wchar_t *directory, UINT64 number, const std::wstring &label)
+static std::wstring CommandDumpBase(const wchar_t *directory, UINT64 number, const std::wstring &label,
+	const wchar_t *customPrefix = nullptr)
 {
-	wchar_t prefix[40];
-	swprintf_s(prefix, L"cmd-%06llu-", number);
+	const wchar_t *tag = (customPrefix && customPrefix[0]) ? customPrefix : L"cmd";
+	wchar_t prefix[64];
+	if (DX12FrameAnalysisState::IsHoldMode()) {
+		swprintf_s(prefix, L"%u.%ls-%06llu-",
+			DX12FrameAnalysisState::CurrentFrameNumber(), tag, static_cast<unsigned long long>(number));
+	} else {
+		swprintf_s(prefix, L"%ls-%06llu-", tag, static_cast<unsigned long long>(number));
+	}
 	std::wstring base = std::wstring(directory) + L"\\" + prefix;
 	// Leave room for the temporary suffix used by StagedFile. Retain the
 	// occurrence number even when the authored section/target exceeds MAX_PATH.
@@ -239,19 +246,21 @@ bool DX12FrameAnalysis::WriteBoundDescription(const std::wstring &path, const D3
 }
 
 bool DX12FrameAnalysis::WriteCommandDescription(const wchar_t *directory, UINT64 number, const std::wstring &label,
-	const D3D12_RESOURCE_DESC &desc, UINT stride, UINT64 captureId, UINT64 generation)
+	const D3D12_RESOURCE_DESC &desc, UINT stride, UINT64 captureId, UINT64 generation, const wchar_t *prefix)
 {
-	const auto name = CommandDumpBase(directory, number, label) + L".dsc";
+	const auto name = CommandDumpBase(directory, number, label, prefix) + L".dsc";
 	bool skipped = false;
 	return PublishNewDumpFile(name, L"wx", [&](FILE *file) {
 		return WriteResourceDescription(file, desc, stride);
 	}, skipped, captureId, generation) && !skipped;
 }
 
-static bool WriteCommandJpeg(FILE *file, const DumpTask &task, void *mapped)
+static bool WriteCommandJpeg(FILE *file, const DumpTask &task, const void *mapped)
 {
 	// DX11 previews subresource zero. D3D12 can omit the last row's padding
 	// from the mapped range, so give WIC only the bytes through its last pixel.
+	if (!file || !mapped || task.textureLayouts.empty() || task.textureRows.empty() || task.textureRowSizes.empty())
+		return false;
 	const auto &layout = task.textureLayouts.front();
 	const UINT pitch = layout.Footprint.RowPitch;
 	const UINT64 rowBytes = task.textureRowSizes.front();
@@ -266,11 +275,30 @@ static bool WriteCommandJpeg(FILE *file, const DumpTask &task, void *mapped)
 	if (!apartment)
 		return false;
 	const DirectX::Image image{static_cast<size_t>(desc.Width), desc.Height, desc.Format, pitch,
-		static_cast<size_t>(bytes), static_cast<uint8_t *>(mapped) + layout.Offset};
+		static_cast<size_t>(bytes), const_cast<uint8_t *>(static_cast<const uint8_t *>(mapped) + layout.Offset)};
 	DirectX::Blob jpeg;
 	return SUCCEEDED(DirectX::SaveToWICMemory(image, DirectX::WIC_FLAGS_NONE,
 		DirectX::GetWICCodec(DirectX::WIC_CODEC_JPEG), jpeg)) && jpeg.GetBufferSize() &&
 		fwrite(jpeg.GetBufferPointer(), 1, jpeg.GetBufferSize(), file) == jpeg.GetBufferSize();
+}
+
+bool DX12FrameAnalysis::WriteTaskJpegFile(const wchar_t *path, const DumpTask &task, const void *mappedData)
+{
+	if (!path || !mappedData || !task.isTexture)
+		return false;
+	if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+		return true;
+	FILE *file = _wfsopen(path, L"wb", _SH_DENYNO);
+	if (!file)
+		return false;
+	bool ok = WriteCommandJpeg(file, task, mappedData);
+	if (ferror(file) || fflush(file) != 0)
+		ok = false;
+	if (fclose(file) != 0)
+		ok = false;
+	if (!ok)
+		DeleteFileW(path);
+	return ok;
 }
 
 bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
@@ -313,6 +341,40 @@ bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 num
 	return (jpegOk || fallback) && ddsOk;
 }
 
+bool DX12FrameAnalysis::WriteCommandTextureReadback(const wchar_t *directory, UINT64 number, const std::wstring &label,
+	unsigned formats, const D3D12_RESOURCE_DESC &desc, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &footprint,
+	UINT rows, UINT64 rowBytes, const void *data, UINT64 bytes, UINT64 captureId, UINT64 generation,
+	const wchar_t *prefix)
+{
+	if (!directory || !data || !bytes)
+		return false;
+	const bool fallback = (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_AUTO)) != 0;
+	const bool jpeg = fallback || (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_JPS)) != 0;
+	const bool dds = (formats & DX12AnalysisOptions::Bits(FrameAnalysisOptions::FMT_2D_DDS)) != 0 || (!jpeg && !fallback);
+	DumpTask task;
+	task.isTexture = true;
+	task.desc = desc;
+	task.desc.MipLevels = 1;
+	task.desc.DepthOrArraySize = 1;
+	task.dumpMipmaps = false;
+	task.copyBytes = bytes;
+	task.textureLayouts.push_back(footprint);
+	task.textureRows.push_back(rows);
+	task.textureRowSizes.push_back(rowBytes);
+
+	const auto base = CommandDumpBase(directory, number, label, prefix);
+	const auto write = [&](const wchar_t *extension, const auto &encode) {
+		bool skipped = false;
+		return PublishNewDumpFile(base + extension, L"wbx", [&](FILE *file) {
+			return encode(file, task, data);
+		}, skipped, captureId, generation) && !skipped;
+	};
+	const bool jpegOk = !jpeg || write(L".jpg", WriteCommandJpeg);
+	const bool needDds = dds || (fallback && !jpegOk);
+	const bool ddsOk = !needDds || write(L".dds", DX12ResourceDumpDdsUtils::WriteTextureFile);
+	return (jpegOk || fallback) && ddsOk;
+}
+
 void DX12FrameAnalysis::LogCommandDumpSkip(const wchar_t *directory, UINT64 number, const std::wstring &label, const char *reason, UINT64 captureId)
 {
 	char fields[4096];
@@ -322,9 +384,10 @@ void DX12FrameAnalysis::LogCommandDumpSkip(const wchar_t *directory, UINT64 numb
 }
 
 bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 number, const std::wstring &label,
-	unsigned formats, const void *data, UINT64 bytes, UINT stride, UINT64 captureId, UINT64 generation)
+	unsigned formats, const void *data, UINT64 bytes, UINT stride, UINT64 captureId, UINT64 generation,
+	const wchar_t *prefix)
 {
-	const auto base = CommandDumpBase(directory, number, label);
+	const auto base = CommandDumpBase(directory, number, label, prefix);
 	DumpTask task;
 	task.sourceKind = DumpTaskSource::Resource;
 	task.copyBytes = bytes;
@@ -340,6 +403,69 @@ bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 numb
 	const bool binaryOk = !(formats & DX12AnalysisOptions::Binary) || write(false);
 	const bool textOk = !(formats & DX12AnalysisOptions::Text) || write(true);
 	return binaryOk && textOk;
+}
+
+bool DX12FrameAnalysis::WriteImmediateUpdateBuffer(const wchar_t *prefix, const void *resourcePtr,
+	const void *data, UINT64 bytes, unsigned options)
+{
+	if (!prefix || !data || !bytes || bytes > (64ull << 20))
+		return false;
+	wchar_t directory[MAX_PATH];
+	UINT64 number = 0, captureId = 0;
+	if (!DX12FrameAnalysisState::ReserveCommandDump(directory, number, captureId))
+		return false;
+	const uint32_t hash = DX12ResourceDumpCore::HashBytes(0, data, static_cast<size_t>(bytes));
+	wchar_t label[96];
+	swprintf_s(label, L"%08x@%p", hash, resourcePtr);
+	unsigned formats = options & (DX12AnalysisOptions::BothFormats | DX12AnalysisOptions::Description);
+	if (!(formats & DX12AnalysisOptions::BothFormats))
+		formats |= DX12AnalysisOptions::BothFormats;
+	const bool ok = WriteCommandBuffer(directory, number, label, formats, data, bytes, 0, captureId, 0, prefix);
+	if (ok) {
+		char fields[512];
+		sprintf_s(fields, "\"func\":\"DumpOn%S\",\"occurrence\":%llu,\"resource\":\"%p\",\"hash\":\"%08x\",\"bytes\":%llu",
+			prefix, static_cast<unsigned long long>(number), resourcePtr, hash, static_cast<unsigned long long>(bytes));
+		DX12FrameAnalysisState::LogJsonFields(fields, directory, captureId);
+	}
+	return ok;
+}
+
+bool DX12FrameAnalysis::WriteImmediateUpdateTexture(const wchar_t *prefix, const void *resourcePtr,
+	const D3D12_RESOURCE_DESC &desc, const void *srcData, UINT srcRowPitch, unsigned options)
+{
+	if (!prefix || !srcData || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+		!desc.Width || !desc.Height || !srcRowPitch)
+		return false;
+	const UINT64 rowBytes = DX12TextureHashUtils::Texture2DTopMipRowBytes(desc.Format, static_cast<UINT>(desc.Width));
+	if (!rowBytes || rowBytes > srcRowPitch)
+		return false;
+	const UINT64 totalBytes = static_cast<UINT64>(desc.Height - 1) * srcRowPitch + rowBytes;
+	if (!totalBytes || totalBytes > (64ull << 20))
+		return false;
+	wchar_t directory[MAX_PATH];
+	UINT64 number = 0, captureId = 0;
+	if (!DX12FrameAnalysisState::ReserveCommandDump(directory, number, captureId))
+		return false;
+	const uint32_t hash = DX12ResourceDumpCore::HashBytes(0, srcData, static_cast<size_t>(totalBytes));
+	wchar_t label[96];
+	swprintf_s(label, L"%08x@%p", hash, resourcePtr);
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+	fp.Offset = 0;
+	fp.Footprint.Format = desc.Format;
+	fp.Footprint.Width = static_cast<UINT>(desc.Width);
+	fp.Footprint.Height = desc.Height;
+	fp.Footprint.Depth = 1;
+	fp.Footprint.RowPitch = srcRowPitch;
+	unsigned formats = migoto::DefaultFrameAnalysisFormats(options, false, FrameAnalysisOptions::FMT_2D_DDS);
+	const bool ok = WriteCommandTextureReadback(directory, number, label, formats, desc, fp,
+		desc.Height, rowBytes, srcData, totalBytes, captureId, 0, prefix);
+	if (ok) {
+		char fields[512];
+		sprintf_s(fields, "\"func\":\"DumpOn%S\",\"occurrence\":%llu,\"resource\":\"%p\",\"hash\":\"%08x\",\"bytes\":%llu",
+			prefix, static_cast<unsigned long long>(number), resourcePtr, hash, static_cast<unsigned long long>(totalBytes));
+		DX12FrameAnalysisState::LogJsonFields(fields, directory, captureId);
+	}
+	return ok;
 }
 
 static void RecordShaderLocked(

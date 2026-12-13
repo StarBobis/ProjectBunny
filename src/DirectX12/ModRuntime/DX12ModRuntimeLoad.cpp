@@ -3964,6 +3964,14 @@ bool DX12ModRuntimeLoad(
 					if (isOutputTargetText(val.substr(0, sp)))
 						return true;
 				}
+				if (key == L"dump") {
+					size_t lastSp = val.find_last_of(L" \t");
+					std::wstring tail = lastSp == std::wstring::npos ? val : val.substr(lastSp + 1);
+					if (const size_t arrow = tail.find(L"->"); arrow != std::wstring::npos)
+						tail = tail.substr(0, arrow);
+					if (isOutputTargetText(tail))
+						return true;
+				}
 				Bunny::ResourceCopyOptionFlags copyFlags = Bunny::ResourceCopyOptionFlags::None;
 				const std::wstring rhs = Bunny::MigotoCommandListParserText::StripCopyOptions(val, copyFlags);
 				return isOutputTargetText(rhs);
