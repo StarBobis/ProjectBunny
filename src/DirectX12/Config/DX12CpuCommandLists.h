@@ -33,6 +33,7 @@ struct GameShaderDrawBody {
 struct DynamicShaderDrawProgram {
 	ShaderDrawLists lists;
 	std::unordered_set<std::wstring> dynamicRoots;
+	std::unordered_map<std::wstring, std::vector<std::wstring>> proxySources;
 };
 
 struct DynamicShaderDrawRoot {
@@ -188,6 +189,7 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 	const Inspect &inspect = nullptr)
 {
 	using Kind = CommandListActionKind;
+	const auto proxyGraph = CollectCommandListProxyGraph(ini);
 	Lists lists;
 	while (!queue.empty()) {
 		const auto name = IniDocumentText::ToLower(queue.back());
@@ -198,6 +200,11 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 		auto [it, inserted] = lists.try_emplace(name);
 		if (!inserted)
 			continue;
+		if (const auto sources = proxyGraph.sourcesByDestination.find(name);
+			sources != proxyGraph.sourcesByDestination.end()) {
+			for (const auto &source : sources->second)
+				queue.push_back(source);
+		}
 		auto &body = it->second;
 		std::vector<uint32_t> branches;
 		uint32_t localSlots = 0;
@@ -243,7 +250,8 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 			const bool shaderRun = runCustomShaders && action.kind == Kind::Run &&
 				IsCpuCustomShader(action.commandList);
 			const bool inheritedRun = action.kind == Kind::Run && !shaderRun;
-			if (!explicitPhase && (action.kind == Kind::ControlFlow || inheritedRun || action.kind == Kind::HandlingAbort))
+			if (!explicitPhase && (action.kind == Kind::ControlFlow || inheritedRun ||
+				action.kind == Kind::HandlingAbort || action.kind == Kind::SetCommandListProxy))
 				body.post.push_back(action);
 			// Assign each arm independently before the phases prune empty branches.
 			// Import at the declaration, so earlier post commands still see the global.
@@ -388,24 +396,31 @@ struct NoPreparedCpuAction {
 
 template<class Lists, class Body, class ExecutionFor, class Allow, class Apply, class Invoke, class Prepare = NoPreparedCpuAction>
 bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const ExecutionFor &executionFor,
-	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare = {});
+	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare = {},
+	const DX12CommandListProxyStore *proxies = nullptr);
 
 template<class Lists, class ExecutionFor, class Allow, class Apply, class Invoke, class Prepare = NoPreparedCpuAction>
 bool RunPhasedCommandList(Lists &lists, const std::wstring &name, bool post, const ExecutionFor &executionFor,
-	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare = {})
+	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare = {},
+	const DX12CommandListProxyStore *proxies = nullptr)
 {
-	if (depth > MaxCommandListDepth || !allow(name))
+	if (depth > MaxCommandListDepth)
 		return true;
-	const auto it = lists.find(IniDocumentText::ToLower(name));
+	const auto &store = proxies ? *proxies : DX12CommandListProxyStore::Instance();
+	const auto resolved = store.ResolveLower(name);
+	if (!allow(resolved))
+		return true;
+	const auto it = lists.find(resolved);
 	if (it == lists.end())
 		return true;
-	return RunResolvedPhasedCommandList(lists, it->second, post, executionFor, allow, apply, depth, invoke, prepare);
+	return RunResolvedPhasedCommandList(lists, it->second, post, executionFor, allow, apply, depth, invoke, prepare, proxies);
 }
 
 // PSO roots are already linked. Child calls keep the usual depth and scope checks.
 template<class Lists, class Body, class ExecutionFor, class Allow, class Apply, class Invoke, class Prepare>
 bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const ExecutionFor &executionFor,
-	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare)
+	const Allow &allow, const Apply &apply, unsigned depth, const Invoke &invoke, const Prepare &prepare,
+	const DX12CommandListProxyStore *proxies)
 {
 	const auto &actions = post ? commands.post : commands.pre;
 	if (actions.empty())
@@ -445,7 +460,7 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 			return abortPhase();
 		if (action.kind == CommandListActionKind::Run) {
 			const auto run = [&](bool childPost) {
-				return RunPhasedCommandList(lists, action.commandList, childPost, executionFor, allow, apply, depth + 1, invoke, prepare);
+				return RunPhasedCommandList(lists, action.commandList, childPost, executionFor, allow, apply, depth + 1, invoke, prepare, proxies);
 			};
 			if (!invoke(action, post, run, body.vm))
 				return abortPhase();
@@ -460,11 +475,12 @@ bool RunResolvedPhasedCommandList(Lists &lists, Body &commands, bool post, const
 
 template<class Allow, class Apply, class Invoke = RunNamedCpuChild>
 bool RunCpuCommandPhase(CpuCommandLists &lists, const std::wstring &name, bool post,
-	const Allow &allow, const Apply &apply, unsigned depth = 0, const Invoke &invoke = {})
+	const Allow &allow, const Apply &apply, unsigned depth = 0, const Invoke &invoke = {},
+	const DX12CommandListProxyStore *proxies = nullptr)
 {
 	return RunPhasedCommandList(lists, name, post, [](CpuCommandList &list) -> CommandListExecution & {
 		return list;
-	}, allow, apply, depth, invoke);
+	}, allow, apply, depth, invoke, NoPreparedCpuAction{}, proxies);
 }
 
 } // namespace Bunny

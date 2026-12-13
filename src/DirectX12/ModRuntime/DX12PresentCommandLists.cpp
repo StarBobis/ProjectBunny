@@ -104,6 +104,7 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::VariableAssignment:
 	case Kind::LocalVariableAssignment:
 	case Kind::SetShaderConstant:
+	case Kind::SetCommandListProxy:
 		return true;
 	case Kind::Run:
 		return !action.batchDraws;
@@ -218,8 +219,9 @@ public:
 		return reads;
 	}
 
-	PresentIaAnalysis(const Bunny::CpuCommandLists &lists, const Bunny::CommandFrameLimits *limits, const Reads &reads)
-		: lists(lists), limits(limits), reads(reads) {}
+	PresentIaAnalysis(const Bunny::CpuCommandLists &lists, const Bunny::CommandFrameLimits *limits, const Reads &reads,
+		const std::unordered_set<std::wstring> &proxyDestinations)
+		: lists(lists), limits(limits), reads(reads), proxyDestinations(proxyDestinations) {}
 
 	bool IsSelfContained()
 	{
@@ -233,6 +235,7 @@ private:
 	const Bunny::CpuCommandLists &lists;
 	const Bunny::CommandFrameLimits *limits;
 	const Reads &reads;
+	const std::unordered_set<std::wstring> &proxyDestinations;
 	// A list can be reached from several parents. Analyze each phase at most
 	// once per call depth. Recursive graphs retain the game recording path.
 	std::unordered_map<const Bunny::CpuCommandList *, std::unordered_map<unsigned, PresentIaFlow>> cache;
@@ -292,6 +295,10 @@ private:
 				step.normal = UINT64{1} << action.target.slot;
 			} else if (action.kind == Kind::Run && flow.normal) {
 				const auto child = Bunny::IniDocumentText::ToLower(action.commandList);
+				if (proxyDestinations.contains(child)) {
+					valid = false;
+					return {};
+				}
 				const bool shader = Bunny::IsCpuCustomShader(child);
 				bool childPost = post;
 				migoto::RunExplicitCommandListPhases(shader || action.key != L"run", childPost, [&] {
@@ -378,7 +385,8 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 		[](const auto &entry) { return NeedsGameInputLayout(entry.second); }))
 		return {};
 	if (!iaReads.empty()) {
-		if (!PresentIaAnalysis(lists, frameLimits.get(), iaReads).IsSelfContained())
+		const auto proxyGraph = Bunny::CollectCommandListProxyGraph(ini);
+		if (!PresentIaAnalysis(lists, frameLimits.get(), iaReads, proxyGraph.destinations).IsSelfContained())
 			return {};
 		for (auto &[name, list] : lists) {
 			list.vm.resourceContext = program.get();

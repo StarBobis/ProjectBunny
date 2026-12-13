@@ -81,14 +81,21 @@ std::optional<Bunny::StaticShaderDrawCommands> CompileStaticDraw(const Bunny::In
 }
 
 template<class Lists>
-std::unordered_set<std::wstring> FindDrawPhaseCallers(const Lists &lists, std::vector<std::wstring> pending = {})
+std::unordered_set<std::wstring> FindDrawPhaseCallers(const Lists &lists, std::vector<std::wstring> pending = {},
+	const std::unordered_map<std::wstring, std::vector<std::wstring>> *proxySources = nullptr)
 {
 	using Kind = Bunny::CommandListActionKind;
 	std::unordered_multimap<std::wstring, std::wstring> callers;
+	if (proxySources) {
+		for (const auto &[dst, sources] : *proxySources) {
+			for (const auto &src : sources)
+				callers.emplace(Bunny::IniDocumentText::ToLower(src), dst);
+		}
+	}
 	for (const auto &[name, body] : lists) {
 		for (const auto *phase : {&body.pre, &body.post}) {
 			for (const auto &action : *phase) {
-				if (action.kind == Kind::HandlingAbort)
+				if (action.kind == Kind::HandlingAbort || action.kind == Kind::SetCommandListProxy)
 					pending.push_back(name);
 				else if (action.kind == Kind::Run)
 					callers.emplace(Bunny::IniDocumentText::ToLower(action.commandList), name);
@@ -114,10 +121,13 @@ bool MatchesGraphicsShader(const Bunny::ShaderRegexConfig &group)
 }
 
 void FoldStaticShaderDrawAborts(const Bunny::IniDocument &ini, const std::vector<std::wstring> &roots,
-	Bunny::ShaderOverrideMap &overrides, Bunny::ShaderRegexMap &regexes)
+	Bunny::ShaderOverrideMap &overrides, Bunny::ShaderRegexMap &regexes,
+	const Bunny::CommandListProxyGraph &proxyGraph)
 {
 	auto lists = Bunny::CompilePhasedCommandLists<Bunny::CpuCommandLists>(ini, roots, false,
-		[&](const auto &name) { return IsStaticDrawSection(*ini.FindSection(name.c_str())); },
+		[&](const auto &name) {
+			return !proxyGraph.destinations.contains(name) && IsStaticDrawSection(*ini.FindSection(name.c_str()));
+		},
 		[](const auto &) { return true; });
 	const auto staticAborts = FindDrawPhaseCallers(lists);
 	// Initialization and F10 publish the stage gates before loading this generation.
@@ -141,7 +151,7 @@ void FoldStaticShaderDrawAborts(const Bunny::IniDocument &ini, const std::vector
 
 std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(const Bunny::IniDocument &ini,
 	Bunny::ShaderOverrideMap &overrides, Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap &elements,
-	MigotoCommandVmUtils::GlobalVariables &declarations)
+	MigotoCommandVmUtils::GlobalVariables &declarations, const Bunny::CommandListProxyGraph &proxyGraph)
 {
 	if (overrides.empty() && regexes.empty())
 		return {};
@@ -155,6 +165,8 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 	// Delegated geometry and variable writes must run at the original statement,
 	// including the caller's explicitly phased actions.
 	std::vector<std::wstring> delegated;
+	for (const auto &dst : proxyGraph.destinations)
+		delegated.push_back(dst);
 	for (const auto &[name, element] : elements) {
 		// A caller-scoped stencil reference must stay active through nested post draws.
 		const auto &body = element.gameDrawBody;
@@ -183,12 +195,13 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 		if (MatchesGraphicsShader(group))
 			roots.push_back(name);
 	if (hasAbort)
-		FoldStaticShaderDrawAborts(ini, roots, overrides, regexes);
+		FoldStaticShaderDrawAborts(ini, roots, overrides, regexes, proxyGraph);
 	auto program = std::make_shared<Bunny::DynamicShaderDrawProgram>();
 	program->dynamicRoots = std::move(postRoots);
+	program->proxySources = proxyGraph.sourcesByDestination;
 	program->lists = Bunny::CompilePhasedCommandLists<decltype(program->lists)>(ini, std::move(roots), true,
 		[](const auto &) { return true; }, [](const auto &) { return true; }, &declarations);
-	const auto affected = FindDrawPhaseCallers(program->lists, std::move(delegated));
+	const auto affected = FindDrawPhaseCallers(program->lists, std::move(delegated), &program->proxySources);
 	for (auto &[hash, config] : overrides) {
 		auto name = Bunny::IniDocumentText::ToLower(config.section);
 		if (!config.drawAborts.Any() && affected.contains(name)) {
@@ -739,12 +752,13 @@ bool CommandListActionHasTextureOverrideTrigger(
 	const Bunny::CommandListAction &action,
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, bool> *triggerCache,
-	std::set<std::wstring> *visiting)
+	std::set<std::wstring> *visiting,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	switch (action.kind) {
 	case Bunny::CommandListActionKind::Run:
 		return CommandListHasTextureOverrideTrigger(
-			action.commandList, commandLists, triggerCache, visiting);
+			action.commandList, commandLists, triggerCache, visiting, proxyGraph);
 	case Bunny::CommandListActionKind::CheckTextureOverride:
 		return true;
 	default:
@@ -757,7 +771,8 @@ bool CommandListHasTextureOverrideTrigger(
 	const std::wstring &name,
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, bool> *triggerCache,
-	std::set<std::wstring> *visiting)
+	std::set<std::wstring> *visiting,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	if (!triggerCache || !visiting)
 		return false;
@@ -773,9 +788,20 @@ bool CommandListHasTextureOverrideTrigger(
 	if (it != commandLists.end()) {
 		for (const Bunny::CommandListAction &action : it->second.actions) {
 			if (CommandListActionHasTextureOverrideTrigger(
-				    action, commandLists, triggerCache, visiting)) {
+				    action, commandLists, triggerCache, visiting, proxyGraph)) {
 				triggered = true;
 				break;
+			}
+		}
+	}
+	if (!triggered && proxyGraph && !proxyGraph->Empty()) {
+		const auto sources = proxyGraph->sourcesByDestination.find(Bunny::IniDocumentText::ToLower(name));
+		if (sources != proxyGraph->sourcesByDestination.end()) {
+			for (const auto &source : sources->second) {
+				if (CommandListHasTextureOverrideTrigger(source, commandLists, triggerCache, visiting, proxyGraph)) {
+					triggered = true;
+					break;
+				}
 			}
 		}
 	}
@@ -788,12 +814,13 @@ bool CommandListHasTextureOverrideTrigger(
 bool CommandListLinksHaveTextureOverrideTrigger(
 	const std::vector<std::wstring> &links,
 	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache)
+	std::unordered_map<std::wstring, bool> *triggerCache,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::set<std::wstring> visiting;
 	for (const std::wstring &link : links) {
 		if (CommandListHasTextureOverrideTrigger(
-			    link, commandLists, triggerCache, &visiting))
+			    link, commandLists, triggerCache, &visiting, proxyGraph))
 			return true;
 	}
 	return false;
@@ -819,7 +846,8 @@ bool CommandListHasDescriptorTextureOverrideTrigger(
 	const std::wstring &name,
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, bool> *triggerCache,
-	std::set<std::wstring> *visiting)
+	std::set<std::wstring> *visiting,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	if (!triggerCache || !visiting)
 		return false;
@@ -835,9 +863,20 @@ bool CommandListHasDescriptorTextureOverrideTrigger(
 	if (it != commandLists.end()) {
 		for (const Bunny::CommandListAction &action : it->second.actions) {
 			if (CommandListActionHasDescriptorTextureOverrideTrigger(
-				    action, commandLists, triggerCache, visiting)) {
+				    action, commandLists, triggerCache, visiting, proxyGraph)) {
 				triggered = true;
 				break;
+			}
+		}
+	}
+	if (!triggered && proxyGraph && !proxyGraph->Empty()) {
+		const auto sources = proxyGraph->sourcesByDestination.find(Bunny::IniDocumentText::ToLower(name));
+		if (sources != proxyGraph->sourcesByDestination.end()) {
+			for (const auto &source : sources->second) {
+				if (CommandListHasDescriptorTextureOverrideTrigger(source, commandLists, triggerCache, visiting, proxyGraph)) {
+					triggered = true;
+					break;
+				}
 			}
 		}
 	}
@@ -851,7 +890,8 @@ bool CommandListHasIaTextureOverrideTrigger(
 	const std::wstring &name,
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, bool> *triggerCache,
-	std::set<std::wstring> *visiting)
+	std::set<std::wstring> *visiting,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	if (!triggerCache || !visiting)
 		return false;
@@ -867,9 +907,20 @@ bool CommandListHasIaTextureOverrideTrigger(
 	if (it != commandLists.end()) {
 		for (const Bunny::CommandListAction &action : it->second.actions) {
 			if (CommandListActionHasIaTextureOverrideTrigger(
-				    action, commandLists, triggerCache, visiting)) {
+				    action, commandLists, triggerCache, visiting, proxyGraph)) {
 				triggered = true;
 				break;
+			}
+		}
+	}
+	if (!triggered && proxyGraph && !proxyGraph->Empty()) {
+		const auto sources = proxyGraph->sourcesByDestination.find(Bunny::IniDocumentText::ToLower(name));
+		if (sources != proxyGraph->sourcesByDestination.end()) {
+			for (const auto &source : sources->second) {
+				if (CommandListHasIaTextureOverrideTrigger(source, commandLists, triggerCache, visiting, proxyGraph)) {
+					triggered = true;
+					break;
+				}
 			}
 		}
 	}
@@ -883,12 +934,13 @@ bool CommandListActionHasDescriptorTextureOverrideTrigger(
 	const Bunny::CommandListAction &action,
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, bool> *triggerCache,
-	std::set<std::wstring> *visiting)
+	std::set<std::wstring> *visiting,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	switch (action.kind) {
 	case Bunny::CommandListActionKind::Run:
 		return CommandListHasDescriptorTextureOverrideTrigger(
-			action.commandList, commandLists, triggerCache, visiting);
+			action.commandList, commandLists, triggerCache, visiting, proxyGraph);
 	case Bunny::CommandListActionKind::CheckTextureOverride:
 		return TargetNeedsDescriptorBindings(action.target);
 	default:
@@ -901,12 +953,13 @@ bool CommandListActionHasIaTextureOverrideTrigger(
 	const Bunny::CommandListAction &action,
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, bool> *triggerCache,
-	std::set<std::wstring> *visiting)
+	std::set<std::wstring> *visiting,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	switch (action.kind) {
 	case Bunny::CommandListActionKind::Run:
 		return CommandListHasIaTextureOverrideTrigger(
-			action.commandList, commandLists, triggerCache, visiting);
+			action.commandList, commandLists, triggerCache, visiting, proxyGraph);
 	case Bunny::CommandListActionKind::CheckTextureOverride:
 		return TargetNeedsIaBindings(action.target);
 	default:
@@ -918,12 +971,13 @@ bool CommandListActionHasIaTextureOverrideTrigger(
 bool CommandListLinksHaveDescriptorTextureOverrideTrigger(
 	const std::vector<std::wstring> &links,
 	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache)
+	std::unordered_map<std::wstring, bool> *triggerCache,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::set<std::wstring> visiting;
 	for (const std::wstring &link : links) {
 		if (CommandListHasDescriptorTextureOverrideTrigger(
-			    link, commandLists, triggerCache, &visiting))
+			    link, commandLists, triggerCache, &visiting, proxyGraph))
 			return true;
 	}
 	return false;
@@ -933,12 +987,13 @@ bool CommandListLinksHaveDescriptorTextureOverrideTrigger(
 bool CommandListLinksHaveIaTextureOverrideTrigger(
 	const std::vector<std::wstring> &links,
 	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache)
+	std::unordered_map<std::wstring, bool> *triggerCache,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::set<std::wstring> visiting;
 	for (const std::wstring &link : links) {
 		if (CommandListHasIaTextureOverrideTrigger(
-			    link, commandLists, triggerCache, &visiting))
+			    link, commandLists, triggerCache, &visiting, proxyGraph))
 			return true;
 	}
 	return false;
@@ -948,31 +1003,33 @@ bool CommandListLinksHaveIaTextureOverrideTrigger(
 bool ShaderOverrideHasTextureOverrideTrigger(
 	const Bunny::ShaderOverrideConfig &config,
 	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache)
+	std::unordered_map<std::wstring, bool> *triggerCache,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::set<std::wstring> visiting;
 	for (const Bunny::CommandListAction &action : config.actions) {
 		if (CommandListActionHasTextureOverrideTrigger(
-			    action, commandLists, triggerCache, &visiting))
+			    action, commandLists, triggerCache, &visiting, proxyGraph))
 			return true;
 	}
 	return CommandListLinksHaveTextureOverrideTrigger(
-		config.commandLists.pre, commandLists, triggerCache) ||
+		config.commandLists.pre, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveTextureOverrideTrigger(
-			config.commandLists.main, commandLists, triggerCache) ||
+			config.commandLists.main, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveTextureOverrideTrigger(
-			config.commandLists.post, commandLists, triggerCache);
+			config.commandLists.post, commandLists, triggerCache, proxyGraph);
 }
 
 
 bool ShaderOverridesHaveTextureOverrideTrigger(
 	const Bunny::ShaderOverrideMap &shaderOverrides,
-	const Bunny::CommandListMap &commandLists)
+	const Bunny::CommandListMap &commandLists,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::unordered_map<std::wstring, bool> triggerCache;
 	for (const auto &item : shaderOverrides) {
 		if (ShaderOverrideHasTextureOverrideTrigger(
-			    item.second, commandLists, &triggerCache))
+			    item.second, commandLists, &triggerCache, proxyGraph))
 			return true;
 	}
 	return false;
@@ -982,31 +1039,33 @@ bool ShaderOverridesHaveTextureOverrideTrigger(
 bool ShaderOverrideHasDescriptorTextureOverrideTrigger(
 	const Bunny::ShaderOverrideConfig &config,
 	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache)
+	std::unordered_map<std::wstring, bool> *triggerCache,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::set<std::wstring> visiting;
 	for (const Bunny::CommandListAction &action : config.actions) {
 		if (CommandListActionHasDescriptorTextureOverrideTrigger(
-			    action, commandLists, triggerCache, &visiting))
+			    action, commandLists, triggerCache, &visiting, proxyGraph))
 			return true;
 	}
 	return CommandListLinksHaveDescriptorTextureOverrideTrigger(
-		config.commandLists.pre, commandLists, triggerCache) ||
+		config.commandLists.pre, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveDescriptorTextureOverrideTrigger(
-			config.commandLists.main, commandLists, triggerCache) ||
+			config.commandLists.main, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveDescriptorTextureOverrideTrigger(
-			config.commandLists.post, commandLists, triggerCache);
+			config.commandLists.post, commandLists, triggerCache, proxyGraph);
 }
 
 
 bool ShaderOverridesHaveDescriptorTextureOverrideTrigger(
 	const Bunny::ShaderOverrideMap &shaderOverrides,
-	const Bunny::CommandListMap &commandLists)
+	const Bunny::CommandListMap &commandLists,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::unordered_map<std::wstring, bool> triggerCache;
 	for (const auto &item : shaderOverrides) {
 		if (ShaderOverrideHasDescriptorTextureOverrideTrigger(
-			    item.second, commandLists, &triggerCache))
+			    item.second, commandLists, &triggerCache, proxyGraph))
 			return true;
 	}
 	return false;
@@ -1016,31 +1075,33 @@ bool ShaderOverridesHaveDescriptorTextureOverrideTrigger(
 bool ShaderOverrideHasIaTextureOverrideTrigger(
 	const Bunny::ShaderOverrideConfig &config,
 	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache)
+	std::unordered_map<std::wstring, bool> *triggerCache,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::set<std::wstring> visiting;
 	for (const Bunny::CommandListAction &action : config.actions) {
 		if (CommandListActionHasIaTextureOverrideTrigger(
-			    action, commandLists, triggerCache, &visiting))
+			    action, commandLists, triggerCache, &visiting, proxyGraph))
 			return true;
 	}
 	return CommandListLinksHaveIaTextureOverrideTrigger(
-		config.commandLists.pre, commandLists, triggerCache) ||
+		config.commandLists.pre, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveIaTextureOverrideTrigger(
-			config.commandLists.main, commandLists, triggerCache) ||
+			config.commandLists.main, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveIaTextureOverrideTrigger(
-			config.commandLists.post, commandLists, triggerCache);
+			config.commandLists.post, commandLists, triggerCache, proxyGraph);
 }
 
 
 bool ShaderOverridesHaveIaTextureOverrideTrigger(
 	const Bunny::ShaderOverrideMap &shaderOverrides,
-	const Bunny::CommandListMap &commandLists)
+	const Bunny::CommandListMap &commandLists,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::unordered_map<std::wstring, bool> triggerCache;
 	for (const auto &item : shaderOverrides) {
 		if (ShaderOverrideHasIaTextureOverrideTrigger(
-			    item.second, commandLists, &triggerCache))
+			    item.second, commandLists, &triggerCache, proxyGraph))
 			return true;
 	}
 	return false;
@@ -1050,31 +1111,33 @@ bool ShaderOverridesHaveIaTextureOverrideTrigger(
 bool ShaderRegexHasTextureOverrideTrigger(
 	const Bunny::ShaderRegexConfig &config,
 	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache)
+	std::unordered_map<std::wstring, bool> *triggerCache,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::set<std::wstring> visiting;
 	for (const Bunny::CommandListAction &action : config.actions) {
 		if (CommandListActionHasTextureOverrideTrigger(
-			    action, commandLists, triggerCache, &visiting))
+			    action, commandLists, triggerCache, &visiting, proxyGraph))
 			return true;
 	}
 	return CommandListLinksHaveTextureOverrideTrigger(
-		config.commandLists.pre, commandLists, triggerCache) ||
+		config.commandLists.pre, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveTextureOverrideTrigger(
-			config.commandLists.main, commandLists, triggerCache) ||
+			config.commandLists.main, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveTextureOverrideTrigger(
-			config.commandLists.post, commandLists, triggerCache);
+			config.commandLists.post, commandLists, triggerCache, proxyGraph);
 }
 
 
 bool ShaderRegexesHaveTextureOverrideTrigger(
 	const Bunny::ShaderRegexMap &shaderRegexes,
-	const Bunny::CommandListMap &commandLists)
+	const Bunny::CommandListMap &commandLists,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::unordered_map<std::wstring, bool> triggerCache;
 	for (const auto &item : shaderRegexes) {
 		if (ShaderRegexHasTextureOverrideTrigger(
-			    item.second, commandLists, &triggerCache))
+			    item.second, commandLists, &triggerCache, proxyGraph))
 			return true;
 	}
 	return false;
@@ -1104,31 +1167,33 @@ bool ShaderRegexesHaveExecutableGroup(
 bool ShaderRegexHasDescriptorTextureOverrideTrigger(
 	const Bunny::ShaderRegexConfig &config,
 	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache)
+	std::unordered_map<std::wstring, bool> *triggerCache,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::set<std::wstring> visiting;
 	for (const Bunny::CommandListAction &action : config.actions) {
 		if (CommandListActionHasDescriptorTextureOverrideTrigger(
-			    action, commandLists, triggerCache, &visiting))
+			    action, commandLists, triggerCache, &visiting, proxyGraph))
 			return true;
 	}
 	return CommandListLinksHaveDescriptorTextureOverrideTrigger(
-		config.commandLists.pre, commandLists, triggerCache) ||
+		config.commandLists.pre, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveDescriptorTextureOverrideTrigger(
-			config.commandLists.main, commandLists, triggerCache) ||
+			config.commandLists.main, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveDescriptorTextureOverrideTrigger(
-			config.commandLists.post, commandLists, triggerCache);
+			config.commandLists.post, commandLists, triggerCache, proxyGraph);
 }
 
 
 bool ShaderRegexesHaveDescriptorTextureOverrideTrigger(
 	const Bunny::ShaderRegexMap &shaderRegexes,
-	const Bunny::CommandListMap &commandLists)
+	const Bunny::CommandListMap &commandLists,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::unordered_map<std::wstring, bool> triggerCache;
 	for (const auto &item : shaderRegexes) {
 		if (ShaderRegexHasDescriptorTextureOverrideTrigger(
-			    item.second, commandLists, &triggerCache))
+			    item.second, commandLists, &triggerCache, proxyGraph))
 			return true;
 	}
 	return false;
@@ -1138,31 +1203,33 @@ bool ShaderRegexesHaveDescriptorTextureOverrideTrigger(
 bool ShaderRegexHasIaTextureOverrideTrigger(
 	const Bunny::ShaderRegexConfig &config,
 	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, bool> *triggerCache)
+	std::unordered_map<std::wstring, bool> *triggerCache,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::set<std::wstring> visiting;
 	for (const Bunny::CommandListAction &action : config.actions) {
 		if (CommandListActionHasIaTextureOverrideTrigger(
-			    action, commandLists, triggerCache, &visiting))
+			    action, commandLists, triggerCache, &visiting, proxyGraph))
 			return true;
 	}
 	return CommandListLinksHaveIaTextureOverrideTrigger(
-		config.commandLists.pre, commandLists, triggerCache) ||
+		config.commandLists.pre, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveIaTextureOverrideTrigger(
-			config.commandLists.main, commandLists, triggerCache) ||
+			config.commandLists.main, commandLists, triggerCache, proxyGraph) ||
 		CommandListLinksHaveIaTextureOverrideTrigger(
-			config.commandLists.post, commandLists, triggerCache);
+			config.commandLists.post, commandLists, triggerCache, proxyGraph);
 }
 
 
 bool ShaderRegexesHaveIaTextureOverrideTrigger(
 	const Bunny::ShaderRegexMap &shaderRegexes,
-	const Bunny::CommandListMap &commandLists)
+	const Bunny::CommandListMap &commandLists,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	std::unordered_map<std::wstring, bool> triggerCache;
 	for (const auto &item : shaderRegexes) {
 		if (ShaderRegexHasIaTextureOverrideTrigger(
-			    item.second, commandLists, &triggerCache))
+			    item.second, commandLists, &triggerCache, proxyGraph))
 			return true;
 	}
 	return false;
@@ -1252,7 +1319,8 @@ static bool SamplesIaBuffer(const Bunny::CommandListAction &action)
 
 static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListMap &lists,
 	const Bunny::ShaderOverrideMap &shaders, const Bunny::TextureOverrideMap &textures,
-	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap *elements = nullptr, bool gamePresent = true)
+	const Bunny::ShaderRegexMap &regexes, const DX12CustomShaderElementMap *elements = nullptr, bool gamePresent = true,
+	const Bunny::CommandListProxyGraph *proxyGraph = nullptr)
 {
 	// Inspect reachable source actions at reload. An unsupported compiled plan may
 	// still execute an automatic draw through the VM when its condition is true.
@@ -1316,8 +1384,16 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 				}
 			}
 			const auto list = byName.find(name);
-			if (list != byName.end() && visited.insert(list->second).second)
+			if (list != byName.end() && visited.insert(list->second).second) {
 				scan(list->second->actions, scope);
+				if (proxyGraph && !proxyGraph->Empty()) {
+					if (const auto sources = proxyGraph->sourcesByDestination.find(name);
+						sources != proxyGraph->sourcesByDestination.end()) {
+						for (const auto &source : sources->second)
+							pending.push_back(source);
+					}
+				}
+			}
 		}
 	};
 	for (const auto &[hash, shader] : shaders)
@@ -1422,6 +1498,7 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::SetConstantBuffer:
 		case Bunny::CommandListActionKind::SetUnorderedAccessView:
 		case Bunny::CommandListActionKind::Dispatch:
+		case Bunny::CommandListActionKind::SetCommandListProxy:
 			return true;
 		case Bunny::CommandListActionKind::HandlingSkip:
 		case Bunny::CommandListActionKind::Draw:
@@ -1447,7 +1524,8 @@ void BuildDx12RuntimeEffectIndexes(
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, bool> *commandListEffect,
 	std::unordered_map<std::wstring, bool> *textureOverridePreEffect,
-	std::unordered_map<std::wstring, bool> *textureOverridePostEffect)
+	std::unordered_map<std::wstring, bool> *textureOverridePostEffect,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	if (!commandListEffect || !textureOverridePreEffect || !textureOverridePostEffect)
 		return;
@@ -1455,6 +1533,13 @@ void BuildDx12RuntimeEffectIndexes(
 	commandListEffect->clear();
 	textureOverridePreEffect->clear();
 	textureOverridePostEffect->clear();
+
+	if (proxyGraph && !proxyGraph->Empty()) {
+		for (const auto &item : commandLists) {
+			if (proxyGraph->destinations.contains(Bunny::IniDocumentText::ToLower(item.first)))
+				(*commandListEffect)[item.first] = true;
+		}
+	}
 
 	for (const auto &item : commandLists) {
 		std::set<std::wstring> visiting;
@@ -1542,6 +1627,7 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::Dispatch:
 	case Bunny::CommandListActionKind::DispatchIndirect:
 	case Bunny::CommandListActionKind::GpuDrawGate:
+	case Bunny::CommandListActionKind::SetCommandListProxy:
 		return true;
 	default:
 		return false;
@@ -1591,13 +1677,22 @@ void BuildDx12CommandListPhaseRuntimeEffectIndexes(
 	const std::unordered_map<std::wstring, bool> &textureOverridePreEffect,
 	const std::unordered_map<std::wstring, bool> &textureOverridePostEffect,
 	std::unordered_map<std::wstring, bool> *commandListPreEffect,
-	std::unordered_map<std::wstring, bool> *commandListPostEffect)
+	std::unordered_map<std::wstring, bool> *commandListPostEffect,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	if (!commandListPreEffect || !commandListPostEffect)
 		return;
 
 	commandListPreEffect->clear();
 	commandListPostEffect->clear();
+	if (proxyGraph && !proxyGraph->Empty()) {
+		for (const auto &item : commandLists) {
+			if (proxyGraph->destinations.contains(Bunny::IniDocumentText::ToLower(item.first))) {
+				commandListPreEffect->emplace(item.first, true);
+				commandListPostEffect->emplace(item.first, true);
+			}
+		}
+	}
 	// A game VS/PS invocation runs both halves of its compiled body in the caller's
 	// requested phase. The flat action list can omit an explicitly phased draw.
 	for (const auto &[name, spec] : elements) {
@@ -1770,7 +1865,7 @@ static bool IsGameGeometryList(const std::wstring &name)
 
 static std::shared_ptr<const Bunny::GameShaderDrawBody> BuildGameDrawBody(
 	const std::shared_ptr<const Bunny::ShaderDrawLists> &lists, const Bunny::PhasedCommandList &root,
-	const MigotoCommandVmUtils::GlobalVariables &declarations)
+	const MigotoCommandVmUtils::GlobalVariables &declarations, const Bunny::CommandListProxyGraph &proxyGraph)
 {
 	using Vm = MigotoCommandVmUtils;
 	using Kind = Bunny::CommandListActionKind;
@@ -1794,12 +1889,25 @@ static std::shared_ptr<const Bunny::GameShaderDrawBody> BuildGameDrawBody(
 				case Kind::Run: {
 					if (!IsGameGeometryList(action.commandList))
 						return {};
-					const auto found = lists->find(Bunny::IniDocumentText::ToLower(action.commandList));
+					const auto lower = Bunny::IniDocumentText::ToLower(action.commandList);
+					const auto found = lists->find(lower);
 					if (found != lists->end())
 						pending.push_back(&found->second);
+					if (const auto sources = proxyGraph.sourcesByDestination.find(lower);
+						sources != proxyGraph.sourcesByDestination.end()) {
+						for (const auto &source : sources->second) {
+							if (const auto srcFound = lists->find(Bunny::IniDocumentText::ToLower(source));
+								srcFound != lists->end())
+								pending.push_back(&srcFound->second);
+						}
+					}
 					body.callsChildren = true;
 					break;
 				}
+				case Kind::SetCommandListProxy:
+					body.callsChildren = true;
+					hasDrawOrAbort = true;
+					break;
 				case Kind::SetVertexBuffer: {
 					const auto source = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.value);
 					if (action.target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
@@ -1843,7 +1951,7 @@ static std::shared_ptr<const Bunny::GameShaderDrawBody> BuildGameDrawBody(
 // Compile phased actions once per INI generation. Both the game and Present
 // executors retain the original INI statement's identity when a preset is signalled.
 static void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderElementMap &elements, bool hasOverrides,
-	MigotoCommandVmUtils::GlobalVariables &declarations)
+	MigotoCommandVmUtils::GlobalVariables &declarations, const Bunny::CommandListProxyGraph &proxyGraph)
 {
 	using Kind = Bunny::CommandListActionKind;
 	std::vector<std::wstring> roots;
@@ -1889,7 +1997,7 @@ static void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomSh
 		if (hasOverrides && !spec.hasOutputAssignment &&
 			!spec.hasStage[1] && !spec.hasStage[2] && !spec.hasStage[3] && !spec.hasStage[5] &&
 			_wcsicmp(spec.stageFiles[0].c_str(), L"null") && _wcsicmp(spec.stageFiles[4].c_str(), L"null"))
-			spec.gameDrawBody = BuildGameDrawBody(bodies, body, declarations);
+			spec.gameDrawBody = BuildGameDrawBody(bodies, body, declarations, proxyGraph);
 		if (hasPreset) {
 			spec.hasDrawCommand |= any([](const auto &action) {
 				return action.kind == Kind::Draw || action.kind == Kind::DrawIndexed || Bunny::IsAutomaticDraw(action.kind) ||
@@ -2165,11 +2273,14 @@ bool DX12ModRuntimeLoad(
 			gameDeclarations.poolRegistry = declarations.poolRegistry;
 		}
 	};
+	const auto proxyGraph = Bunny::CollectCommandListProxyGraph(iniLoad.document);
+	Bunny::DX12CommandListProxyStore stagedProxies;
 	Vm::SettingsLoadResult settings{};
 	if (runConstants) {
 		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
-			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections, &resources);
+			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections, &resources,
+			&stagedProxies);
 	} else {
 		Vm::GlobalVariables empty;
 		parseDeclaredSections(empty);
@@ -2242,9 +2353,9 @@ bool DX12ModRuntimeLoad(
 			huntingKeys.IncludeDevices(trigger.combination);
 	}
 	if (!presets.empty() || gameGraphics)
-		BindGraphicsShaderBodies(iniLoad.document, customShaderElements, gameGraphics, gameDeclarations);
+		BindGraphicsShaderBodies(iniLoad.document, customShaderElements, gameGraphics, gameDeclarations, proxyGraph);
 	auto dynamicShaderDraws = BuildPhasedShaderDraws(iniLoad.document, shaderOverrides, shaderRegexes,
-		customShaderElements, gameDeclarations);
+		customShaderElements, gameDeclarations, proxyGraph);
 	// Reflection and PSO creation share owned bytecode for this configuration.
 	Bunny::DX12CustomShaderCompile::ClearCache();
 	bool presentHasElementPresets = false, presentReadsGameIa = false;
@@ -2293,8 +2404,8 @@ bool DX12ModRuntimeLoad(
 			nullptr);
 	bool hasShaderTriggeredTextureOverrides =
 		!textureOverrides.empty() &&
-		(ShaderOverridesHaveTextureOverrideTrigger(shaderOverrides, commandLists) ||
-		 ShaderRegexesHaveTextureOverrideTrigger(shaderRegexes, commandLists));
+		(ShaderOverridesHaveTextureOverrideTrigger(shaderOverrides, commandLists, &proxyGraph) ||
+		 ShaderRegexesHaveTextureOverrideTrigger(shaderRegexes, commandLists, &proxyGraph));
 	bool hasDrawSrvTextureReplacementOverrides =
 		TextureOverridesHaveDrawSrvReplacement(textureOverrides);
 	bool computeRegexCommands = false;
@@ -2312,14 +2423,14 @@ bool DX12ModRuntimeLoad(
 		ShaderRegexesHaveExecutableGroup(shaderRegexes, !textureOverrides.empty());
 	bool hasShaderIaTextureOverrideTriggers =
 		!textureOverrides.empty() &&
-		(ShaderOverridesHaveIaTextureOverrideTrigger(shaderOverrides, commandLists) ||
-		 ShaderRegexesHaveIaTextureOverrideTrigger(shaderRegexes, commandLists));
+		(ShaderOverridesHaveIaTextureOverrideTrigger(shaderOverrides, commandLists, &proxyGraph) ||
+		 ShaderRegexesHaveIaTextureOverrideTrigger(shaderRegexes, commandLists, &proxyGraph));
 
 
 	bool hasShaderDescriptorTextureOverrideTriggers =
 		hasShaderTriggeredTextureOverrides &&
-		(ShaderOverridesHaveDescriptorTextureOverrideTrigger(shaderOverrides, commandLists) ||
-		 ShaderRegexesHaveDescriptorTextureOverrideTrigger(shaderRegexes, commandLists));
+		(ShaderOverridesHaveDescriptorTextureOverrideTrigger(shaderOverrides, commandLists, &proxyGraph) ||
+		 ShaderRegexesHaveDescriptorTextureOverrideTrigger(shaderRegexes, commandLists, &proxyGraph));
 	const bool hasCustomCompute = std::any_of(customShaderElements.begin(), customShaderElements.end(),
 		[](const auto &entry) { return entry.second.IsComputeOnly(true); });
 	bool capturesSlot = false, copiesSlot = false, copiesName = false, storeCbv = false;
@@ -2346,13 +2457,15 @@ bool DX12ModRuntimeLoad(
 		textureOverrides, commandLists,
 		&commandListRuntimeEffect,
 		&textureOverridePreRuntimeEffect,
-		&textureOverridePostRuntimeEffect);
+		&textureOverridePostRuntimeEffect,
+		&proxyGraph);
 	BuildDx12CommandListPhaseRuntimeEffectIndexes(
 		commandLists, customShaderElements,
 		textureOverridePreRuntimeEffect,
 		textureOverridePostRuntimeEffect,
 		&commandListPreRuntimeEffect,
-		&commandListPostRuntimeEffect);
+		&commandListPostRuntimeEffect,
+		&proxyGraph);
 	{
 		std::set<std::wstring> visiting;
 		presentRuntimeEffect =
@@ -2380,7 +2493,7 @@ bool DX12ModRuntimeLoad(
 		&iaVertexTextureOverridePrefilterByVertexCount,
 		&iaMergedVertexTextureOverridePrefilterByVertexCount);
 	BuildDx12CompiledCommandListPlans(
-		commandLists, &compiledCommandListPlans);
+		commandLists, &compiledCommandListPlans, &proxyGraph);
 	BuildDx12CompiledTextureOverridePlans(
 		textureOverrides, textureOverrideSectionIds, compiledCommandListPlans,
 		&compiledTextureOverridePlans);
@@ -2421,7 +2534,7 @@ bool DX12ModRuntimeLoad(
 		indexedDrawCandidates = std::move(hashes);
 	}
 	auto requirements = FindRecordingRequirements(commandLists, shaderOverrides, textureOverrides, shaderRegexes,
-		&customShaderElements, !presentProgram);
+		&customShaderElements, !presentProgram, &proxyGraph);
 	DX12CollectDispatchBindingProperties(*dispatchPrograms, requirements.bindingProperties);
 	// Explicit post calls belong to the phased Present graph. It can require
 	// the game IA even when the legacy recording list has no unqualified run.
@@ -2455,7 +2568,7 @@ bool DX12ModRuntimeLoad(
 		textureOverrideSectionIds,
 		compiledCommandListPlans,
 		compiledTextureOverridePlans,
-		compiledShaderOverridePlans, frameLimits);
+		compiledShaderOverridePlans, frameLimits, proxyGraph.destinations);
 	// Only exact filters consume the texture hash cache maintained on copies.
 	if (commandExecutionRuntimeSnapshot->textureOverridesByHash.empty())
 		requirements.bindingProperties &= ~MigotoCommandVmUtils::TextureFilterProperty;
@@ -2500,8 +2613,10 @@ bool DX12ModRuntimeLoad(
 	gCustomShaderElementSnapshot.store(
 		std::make_shared<const DX12CustomShaderElementMap>(gCustomShaderElements),
 		std::memory_order_release);
-	// Resource aliases are runtime state rebuilt from the new generation.
+	// Resource aliases and command-list proxies are runtime state rebuilt from the new generation.
 	gResourceAliases.Clear();
+	Bunny::DX12CommandListProxyStore::Instance().Publish(std::move(stagedProxies));
+	gCommandListProxyGraph = proxyGraph;
 	gVlrResourceCandidates.swap(vlrResourceCandidates);
 	gCommandListPreRuntimeEffect.swap(commandListPreRuntimeEffect);
 	gTextureOverridePreRuntimeEffect.swap(textureOverridePreRuntimeEffect);
@@ -3281,7 +3396,8 @@ bool CompileCommandListPlanRecursive(
 	const Bunny::CommandListMap &commandLists,
 	std::unordered_map<std::wstring, DX12CompiledCommandListPlan> *compiledPlans,
 	std::unordered_set<std::wstring> *visiting,
-	DX12CompiledCommandListPlan *outPlan)
+	DX12CompiledCommandListPlan *outPlan,
+	const Bunny::CommandListProxyGraph *proxyGraph = nullptr)
 {
 	if (!compiledPlans || !visiting || !outPlan)
 		return false;
@@ -3304,8 +3420,9 @@ bool CompileCommandListPlanRecursive(
 		return false;
 	}
 
-	// Inlining a limited shader would bypass the shared admission check in RunCommandList.
-	if (listIt->second.frameLimit) {
+	// Inlining a limited shader or a runtime proxy target would bypass live resolution.
+	if (listIt->second.frameLimit ||
+		(proxyGraph && proxyGraph->destinations.contains(Bunny::IniDocumentText::ToLower(name)))) {
 		(*compiledPlans)[name].unsupported = true;
 		visiting->erase(name);
 		return false;
@@ -3318,7 +3435,7 @@ bool CompileCommandListPlanRecursive(
 		{
 			DX12CompiledCommandListPlan childPlan;
 			if (action.batchDraws || !CompileCommandListPlanRecursive(
-					action.commandList, commandLists, compiledPlans, visiting, &childPlan))
+					action.commandList, commandLists, compiledPlans, visiting, &childPlan, proxyGraph))
 			{
 				plan.unsupported = true;
 				break;
@@ -3344,7 +3461,8 @@ bool CompileCommandListPlanRecursive(
 
 void BuildDx12CompiledCommandListPlans(
 	const Bunny::CommandListMap &commandLists,
-	std::unordered_map<std::wstring, DX12CompiledCommandListPlan> *compiledPlans)
+	std::unordered_map<std::wstring, DX12CompiledCommandListPlan> *compiledPlans,
+	const Bunny::CommandListProxyGraph *proxyGraph)
 {
 	if (!compiledPlans)
 		return;
@@ -3355,7 +3473,7 @@ void BuildDx12CompiledCommandListPlans(
 		std::unordered_set<std::wstring> visiting;
 		DX12CompiledCommandListPlan plan;
 		CompileCommandListPlanRecursive(
-			item.first, commandLists, compiledPlans, &visiting, &plan);
+			item.first, commandLists, compiledPlans, &visiting, &plan, proxyGraph);
 	}
 }
 

@@ -956,6 +956,20 @@ inline void DX12ShaderOverrideIaTargetPlanUtils::CollectCommandListLocked(
 			textureOverrideTargetsCollected, collectTextureOverrideTargets,
 			hasDirectNonTextureEffect);
 	}
+	if (!gCommandListProxyGraph.Empty()) {
+		const auto lower = Bunny::IniDocumentText::ToLower(name);
+		if (hasDirectNonTextureEffect && gCommandListProxyGraph.destinations.contains(lower))
+			*hasDirectNonTextureEffect = true;
+		if (const auto sources = gCommandListProxyGraph.sourcesByDestination.find(lower);
+			sources != gCommandListProxyGraph.sourcesByDestination.end()) {
+			for (const auto &source : sources->second) {
+				CollectCommandListLocked(
+					source, depth + 1, commandListStack, targetPlan,
+					textureOverrideTargetsCollected, collectTextureOverrideTargets,
+					hasDirectNonTextureEffect);
+			}
+		}
+	}
 
 	if (commandListStack)
 		commandListStack->erase(name);
@@ -1170,10 +1184,23 @@ static void CollectDynamicPostLocals(Bunny::DynamicShaderDrawMatch &match)
 {
 	using Kind = Bunny::CommandListActionKind;
 	std::vector<const Bunny::PhasedCommandList *> queue;
+	std::unordered_set<std::wstring> queuedNames;
 	const auto enqueue = [&](const std::wstring &name) {
-		const auto it = match.program->lists.find(Bunny::IniDocumentText::ToLower(name));
-		if (it != match.program->lists.end() && !it->second.post.empty())
-			queue.push_back(&it->second);
+		std::vector<std::wstring> pending{ Bunny::IniDocumentText::ToLower(name) };
+		while (!pending.empty()) {
+			auto current = std::move(pending.back());
+			pending.pop_back();
+			if (!queuedNames.insert(current).second)
+				continue;
+			if (const auto it = match.program->lists.find(current);
+				it != match.program->lists.end() && !it->second.post.empty())
+				queue.push_back(&it->second);
+			if (const auto sources = match.program->proxySources.find(current);
+				sources != match.program->proxySources.end()) {
+				for (const auto &source : sources->second)
+					pending.push_back(Bunny::IniDocumentText::ToLower(source));
+			}
+		}
 	};
 	for (const auto &root : match.roots)
 		enqueue(root.section);
@@ -2547,7 +2574,7 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
 		if (action.kind == Kind::VariableAssignment) {
 			AssignGameShaderVariable(body, vm, action);
-		} else if (action.kind == Kind::LocalVariableAssignment) {
+		} else if (action.kind == Kind::LocalVariableAssignment || action.kind == Kind::SetCommandListProxy) {
 			ApplyDx12CommandVmAction(vm, action, false);
 		} else if (action.kind == Kind::SignalPreset && action.presetCommand) {
 			invocation.presets.push_back(action.presetCommand);

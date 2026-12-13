@@ -1317,6 +1317,292 @@ void TestIncludeGlobsAndGlobalSettings()
 	std::filesystem::remove_all(dir);
 }
 
+void TestCommandListProxies()
+{
+	using Vm = MigotoCommandVmUtils;
+	const auto dir = CreateAuditFixtureDirectory(L"cmd-proxies-", "create command list proxy fixture");
+	const auto root = dir / L"d3dx.ini";
+	const auto lib = dir / L"lib.ini";
+	const auto foreign = dir / L"foreign.ini";
+
+	// 1. Cross-namespace non-empty protection & syntax validation.
+	std::ofstream(lib) <<
+		"[CommandListFilled]\n"
+		"x = 1\n"
+		"[CommandListPostOnly]\n"
+		"post x = 3\n"
+		"[CommandListEmpty]\n"
+		"[CommandListSameNsTest]\n"
+		"CommandListFilled = ref CommandListGlobalSource\n";
+	std::ofstream(foreign) <<
+		"[CommandListRejectFilled]\n"
+		"CommandList\\lib.ini\\Filled = ref CommandListGlobalSource\n"
+		"[CommandListRejectPostOnly]\n"
+		"CommandList\\lib.ini\\PostOnly = ref CommandListGlobalSource\n"
+		"[CommandListAllowNull]\n"
+		"CommandList\\lib.ini\\Filled = null\n"
+		"[CommandListAllowEmpty]\n"
+		"CommandList\\lib.ini\\Empty = ref CommandListGlobalSource\n"
+		"[CommandListAllowGlobal]\n"
+		"CommandListGlobalSource = ref CommandList\\lib.ini\\Filled\n";
+	std::ofstream(root) <<
+		"[Include]\n"
+		"include = lib.ini\n"
+		"include = foreign.ini\n"
+		"[Constants]\n"
+		"global $trace = 0\n"
+		"global $post_seen = 0\n"
+		"global $present_val = 0\n"
+		"global $key_val = 0\n"
+		"global $draw_pre = 0\n"
+		"global $draw_post = 0\n"
+		"global $draw_after_abort = 0\n"
+		"global $cs_pre = 0\n"
+		"global $cs_post = 0\n"
+		// Initial bind + immediate invocation during [Constants]
+		"CommandListHook = ref CommandListImplA\n"
+		"run = CommandListHook\n"
+		// Flattening chain: Chain captures ImplA directly
+		"CommandListChain = reference CommandListHook\n"
+		"[CommandListGlobalSource]\n"
+		"x = 2\n"
+		"[CommandListGlobalRejectForeign]\n"
+		"CommandList\\lib.ini\\Filled = ref CommandListGlobalSource\n"
+		"[CommandListInvalidSyntax]\n"
+		"CommandListHook = nulljunk\n"
+		"CommandListHook = copy CommandListImplA\n"
+		"CommandListHook = ref\n"
+		"CommandListHook = ResourceMissing\n"
+		"CommandListHook = ref CommandListMissing\n"
+		"CommandListHook = ref CommandListImplA garbage\n"
+		"[CommandListHook]\n"
+		"$trace = $trace * 10 + 1\n"
+		"$key_val = 10\n"
+		"$present_val = 100\n"
+		"[CommandListEmptyHook]\n"
+		"[CommandListChain]\n"
+		"$trace = $trace * 10 + 9\n"
+		"[CommandListImplA]\n"
+		"$trace = $trace * 10 + 2\n"
+		"$key_val = 20\n"
+		"$present_val = 200\n"
+		"local $loc = 42\n"
+		"post $post_seen = $loc\n"
+		"$cs_pre = 11\n"
+		"post $cs_post = $loc + 1\n"
+		"$draw_pre = 7\n"
+		"post $draw_post = $loc\n"
+		"[CommandListImplB]\n"
+		"$trace = $trace * 10 + 3\n"
+		"$key_val = 30\n"
+		"$present_val = 300\n"
+		"$cs_pre = 22\n"
+		"post $cs_post = 88\n"
+		"$draw_pre = 9\n"
+		"post $draw_post = 99\n"
+		"handling = skip\n"
+		"handling = abort\n"
+		"[CommandListRebindToB]\n"
+		"CommandListHook = ref CommandListImplB\n"
+		"[CommandListClearHook]\n"
+		"CommandListHook = null\n"
+		"[CommandListBindEmptyToA]\n"
+		"CommandListEmptyHook = ref CommandListImplA\n"
+		"[CommandListBindEmptyToB]\n"
+		"CommandListEmptyHook = ref CommandListImplB\n"
+		"[CommandListTryCycleAtoChain]\n"
+		"CommandListImplA = ref CommandListChain\n"
+		"[CommandListClearChain]\n"
+		"CommandListChain = null\n"
+		"[KeyInvokeHook]\n"
+		"key = F13\n"
+		"run = CommandListHook\n"
+		"[KeyRebindB]\n"
+		"key = F14\n"
+		"run = CommandListRebindToB\n"
+		"[KeyClearHook]\n"
+		"key = F15\n"
+		"run = CommandListClearHook\n"
+		"[KeyInvokeChain]\n"
+		"key = F16\n"
+		"run = CommandListChain\n"
+		"[KeyTryCycle]\n"
+		"key = F17\n"
+		"run = CommandListTryCycleAtoChain\n"
+		"[KeyClearChain]\n"
+		"key = F18\n"
+		"run = CommandListClearChain\n"
+		"[Present]\n"
+		"run = CommandListHook\n"
+		"[ShaderOverrideDrawProxy]\n"
+		"hash = 0000000011223344\n"
+		"run = CommandListEmptyHook\n"
+		"$draw_after_abort = 5\n"
+		"[ShaderOverrideCsProxy]\n"
+		"hash = 0000000055667788\n"
+		"run = CommandListEmptyHook\n";
+
+	Bunny::MigotoIniLoadResult loaded;
+	Require(Bunny::MigotoIniLoader::LoadWithIncludes(root.c_str(), &loaded), "load proxy test INI");
+	Bunny::CommandListMap parsedLists;
+	Bunny::MigotoCommandListParser::ParseSections(loaded.document, &parsedLists);
+	const auto countProxyActions = [&](const std::wstring &sectionName) {
+		const auto it = parsedLists.find(sectionName);
+		if (it == parsedLists.end())
+			return size_t(0);
+		return static_cast<size_t>(std::ranges::count(it->second.actions,
+			Bunny::CommandListActionKind::SetCommandListProxy, &Bunny::CommandListAction::kind));
+	};
+	Require(countProxyActions(L"CommandList\\foreign.ini\\RejectFilled") == 0,
+		"foreign namespace cannot override non-empty pre command list");
+	Require(countProxyActions(L"CommandList\\foreign.ini\\RejectPostOnly") == 0,
+		"foreign namespace cannot override non-empty post-only command list");
+	Require(countProxyActions(L"CommandListGlobalRejectForeign") == 0,
+		"global caller cannot override foreign non-empty namespaced command list");
+	Require(countProxyActions(L"CommandList\\lib.ini\\SameNsTest") == 1,
+		"same namespace can override its own non-empty command list");
+	Require(countProxyActions(L"CommandList\\foreign.ini\\AllowNull") == 1,
+		"foreign namespace can reset non-empty command list to null");
+	Require(countProxyActions(L"CommandList\\foreign.ini\\AllowEmpty") == 1,
+		"foreign namespace can populate empty namespaced command list");
+	Require(countProxyActions(L"CommandList\\foreign.ini\\AllowGlobal") == 1,
+		"foreign namespace can override non-empty global command list");
+	Require(countProxyActions(L"CommandListInvalidSyntax") == 0,
+		"invalid proxy syntax forms are all rejected");
+
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"load runtime with command list proxies");
+	Vm::State vm;
+	// [Constants] ran CommandListHook -> ImplA (appended digit 2 in pre; post has local restore + $post_seen)
+	Require(vm.Evaluate(L"$trace") == 2 && vm.Evaluate(L"$post_seen") == 42,
+		"Constants proxy assignment immediately redirects run and preserves pre->post locals");
+
+	// Key execution resolves live proxy (currently ImplA)
+	DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListHook", false);
+	Require(vm.Evaluate(L"$key_val") == 20, "Key run forwards through active proxy to ImplA");
+
+	// Present execution resolves live proxy (currently ImplA)
+	DX12PresentCall presentCall;
+	DX12ModRunPresentPhase(nullptr, presentCall, false);
+	DX12ModRunPresentPhase(nullptr, presentCall, true);
+	Require(vm.Evaluate(L"$present_val") == 200 && vm.Evaluate(L"$post_seen") == 42,
+		"Present forwards through active proxy to ImplA");
+
+	// Rebind Hook -> ImplB via Key command list
+	DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListRebindToB", false);
+	DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListHook", false);
+	Require(vm.Evaluate(L"$key_val") == 30, "Key rebind redirects Hook to ImplB");
+	DX12ModRunPresentPhase(nullptr, presentCall, false);
+	Require(vm.Evaluate(L"$present_val") == 300, "Present immediately observes live rebind to ImplB");
+
+	// Clear Hook = null restores Hook's own body while Chain keeps flattened root (ImplA)
+	DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListClearHook", false);
+	DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListHook", false);
+	Require(vm.Evaluate(L"$key_val") == 10, "null proxy reset restores original CommandListHook body");
+	DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListChain", false);
+	Require(vm.Evaluate(L"$key_val") == 20, "flattened Chain keeps captured ImplA root after Hook cleared");
+
+	// Cycle rejection: ImplA = ref Chain (where Chain -> ImplA) must be rejected cleanly
+	Require(!Bunny::DX12CommandListProxyStore::Instance().Set(L"CommandListImplA", L"CommandListImplA"),
+		"direct self-cycle rejected");
+	DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListTryCycleAtoChain", false);
+	Require(Bunny::DX12CommandListProxyStore::Instance().ResolveLower(L"CommandListImplA") == L"commandlistimpla",
+		"indirect cycle ImplA -> Chain -> ImplA rejected");
+	// Clearing Chain breaks the cycle, allowing ImplA -> Chain to succeed on retry
+	DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListClearChain", false);
+	DX12CommandListExecutor::RunKeyCommandPhase(L"CommandListTryCycleAtoChain", false);
+	Require(Bunny::DX12CommandListProxyStore::Instance().ResolveLower(L"CommandListImplA") == L"commandlistchain",
+		"proxy retries and succeeds once cycle is removed");
+	Bunny::DX12CommandListProxyStore::Instance().Set(L"CommandListImplA", L"null");
+
+	// Compute Dispatch shader override calling initially-empty CommandListEmptyHook
+	Vm::SetGlobal(L"$cs_pre", 0.0);
+	Vm::SetGlobal(L"$cs_post", 0.0);
+	Vm::SetGlobal(L"$draw_pre", 0.0);
+	Vm::SetGlobal(L"$draw_post", 0.0);
+	DX12PsoShaderInfo csShader{};
+	csShader.hasCS = true;
+	csShader.cs = 0x55667788ull;
+	csShader.csModel = "cs_5_0";
+	bool csSkip = false;
+	auto csPlan = DX12ModCompileDispatchCommands(nullptr, csShader, csSkip);
+	Require(csPlan && !csSkip, "compile dispatch plan calling proxy destination");
+	// Initially unproxied -> empty body runs without changing $cs_pre/$cs_post
+	unsigned csCalls = 0;
+	DX12RunDispatchCommands(*csPlan, nullptr, 0, 1, 1, 1, nullptr, [&](const DX12BoundDispatch *) { ++csCalls; });
+	Require(csCalls == 1 && vm.Evaluate(L"$cs_pre") == 0 && vm.Evaluate(L"$cs_post") == 0,
+		"unproxied empty hook in dispatch runs native call without side effects");
+	// Bind EmptyHook -> ImplA and run dispatch: pre + post + local handoff must execute!
+	Bunny::DX12CommandListProxyStore::Instance().Set(L"CommandListEmptyHook", L"CommandListImplA");
+	DX12RunDispatchCommands(*csPlan, nullptr, 0, 1, 1, 1, nullptr, [&](const DX12BoundDispatch *) { ++csCalls; });
+	Require(csCalls == 2 && vm.Evaluate(L"$cs_pre") == 11 && vm.Evaluate(L"$cs_post") == 43,
+		"proxied empty hook in dispatch executes ImplA pre/post and preserves locals");
+	// Rebind EmptyHook -> ImplB (has handling=skip & handling=abort): native dispatch skipped!
+	Bunny::DX12CommandListProxyStore::Instance().Set(L"CommandListEmptyHook", L"CommandListImplB");
+	DX12RunDispatchCommands(*csPlan, nullptr, 0, 1, 1, 1, nullptr, [&](const DX12BoundDispatch *) { ++csCalls; });
+	Require(csCalls == 2 && vm.Evaluate(L"$cs_pre") == 22 && vm.Evaluate(L"$cs_post") == 88,
+		"proxied empty hook rebound to ImplB skips native dispatch and runs post");
+
+	// Graphics ShaderOverride calling initially-empty CommandListEmptyHook via DynamicShaderDrawProgram
+	Require(gDynamicShaderDrawProgram != nullptr &&
+		gDynamicShaderDrawProgram->dynamicRoots.contains(L"shaderoverridedrawproxy"),
+		"graphics shader override reaching proxy destination uses phased dynamic draw program");
+	{
+		Bunny::DynamicShaderDrawMatch drawMatch;
+		drawMatch.program = gDynamicShaderDrawProgram;
+		drawMatch.generation = DX12ModGetReloadGenerationFast();
+		drawMatch.roots.push_back({ L"shaderoverridedrawproxy", 1u });
+		drawMatch.hasPost = true;
+		// Populate postLocals for ImplA (mirrors BuildGraphicsOverrideMatchLocked)
+		const auto implAIt = gDynamicShaderDrawProgram->lists.find(L"commandlistimpla");
+		Require(implAIt != gDynamicShaderDrawProgram->lists.end(), "ImplA compiled into dynamic draw program");
+		drawMatch.postLocals.push_back({ &implAIt->second });
+
+		Bunny::DX12CommandListProxyStore::Instance().Set(L"CommandListEmptyHook", L"CommandListImplA");
+		DX12IaHashState emptyIa = EmptyIaHashState();
+		DX12ModIaReplacement rep;
+		DX12CommandListExecutor exec(nullptr, nullptr, emptyIa, {}, &rep);
+		exec.RunDynamicDrawPhase(drawMatch, false);
+		Require(!rep.skip && vm.Evaluate(L"$draw_pre") == 7 && vm.Evaluate(L"$draw_after_abort") == 5,
+			"graphics draw pre phase executes proxied ImplA and continues caller");
+		Require(rep.dynamicDrawPost && rep.dynamicDrawPost->hasPost, "graphics draw saves post locals across phases");
+		DX12CommandListExecutor postExec(nullptr, nullptr, emptyIa, {}, &rep);
+		postExec.RunDynamicDrawPhase(*rep.dynamicDrawPost, true);
+		Require(vm.Evaluate(L"$draw_post") == 42,
+			"graphics draw post phase restores ImplA pre local via dynamic proxy");
+
+		// Rebind to ImplB (skip + abort): stops caller before $draw_after_abort!
+		Vm::SetGlobal(L"$draw_after_abort", 0.0);
+		Bunny::DX12CommandListProxyStore::Instance().Set(L"CommandListEmptyHook", L"CommandListImplB");
+		DX12ModIaReplacement repB;
+		DX12CommandListExecutor execB(nullptr, nullptr, emptyIa, {}, &repB);
+		execB.RunDynamicDrawPhase(drawMatch, false);
+		Require(repB.skip && vm.Evaluate(L"$draw_pre") == 9 && vm.Evaluate(L"$draw_after_abort") == 0,
+			"graphics draw proxied to ImplB applies skip and propagates handling=abort");
+	}
+
+	// Flat executor (RunCommandListLinks) also respects live proxies and marks dynamic state
+	{
+		Bunny::DX12CommandListProxyStore::Instance().Set(L"CommandListEmptyHook", L"CommandListImplB");
+		DX12IaHashState emptyIa = EmptyIaHashState();
+		DX12ModIaReplacement rep;
+		DX12CommandListExecutor exec(nullptr, nullptr, emptyIa, {}, &rep);
+		exec.RunCommandListLinks(Bunny::CommandListLinks{ {}, { L"CommandListEmptyHook" }, {} }, false);
+		Require(rep.skip && exec.observedDynamicCommandState,
+			"flat executor resolves live proxy and disables static PSO template caching");
+	}
+
+	// Reload clears runtime proxies and re-applies [Constants] cleanly
+	std::ofstream(root) << "[Constants]\nglobal $after_reload = 1\n[CommandListHook]\n[CommandListImplA]\n";
+	Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"reload clears runtime command list proxies");
+	Require(!Bunny::DX12CommandListProxyStore::Instance().HasAny(),
+		"proxy store is empty after reload without Constants proxies");
+
+	std::filesystem::remove_all(dir);
+	puts("PASS DX12 command list proxies");
+}
+
 void TestConfiguredInputScopes()
 {
 	using Vm = MigotoCommandVmUtils;
@@ -13805,6 +14091,7 @@ int main(int argc, char **argv)
 		if (argc == 2 && !strcmp(argv[1], "--early-config")) {
 			TestEarlyConfig();
 			TestIncludeGlobsAndGlobalSettings();
+			TestCommandListProxies();
 			TestPoolIndexGetter();
 			TestPoolGetterGeneration();
 			TestComputeRootInvalidation();

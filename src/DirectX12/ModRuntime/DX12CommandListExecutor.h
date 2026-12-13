@@ -123,6 +123,10 @@ inline bool ApplyDx12CommandVmAction(MigotoCommandVmUtils::State &vm,
 		if (vm.Active())
 			vm.AssignSymbol(action.key, action.value, action.iniNamespace);
 		return true;
+	case Bunny::CommandListActionKind::SetCommandListProxy:
+		if (vm.Active())
+			Bunny::DX12CommandListProxyStore::Instance().Set(action.commandList, action.resource);
+		return true;
 	default:
 		return false;
 	}
@@ -1582,14 +1586,21 @@ public:
 		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
 		if (!snapshot)
 			return {};
-		const auto found = snapshot->commandLists.find(name);
+		const bool proxyCandidate = Bunny::DX12CommandListProxyStore::Instance().HasAny() ||
+			(!snapshot->commandListProxyDestinations.empty() &&
+			 snapshot->commandListProxyDestinations.contains(Bunny::IniDocumentText::ToLower(name)));
+		if (proxyCandidate)
+			observedDynamicCommandState = true;
+		const std::wstring resolved = proxyCandidate ?
+			Bunny::DX12CommandListProxyStore::Instance().ResolveSection(name) : name;
+		const auto found = snapshot->commandLists.find(resolved);
 		return found == snapshot->commandLists.end() ? nullptr : found->second.get();
 	}
 
 	const Bunny::CommandListConfig *ResolveRunTarget(const Bunny::CommandListAction &action,
 		const DX12InterpretedTextureActionsPlan *plan, size_t index)
 	{
-		if (plan && !plan->runTargets.empty())
+		if (plan && !plan->runTargets.empty() && plan->runTargets[index])
 			return plan->runTargets[index].get();
 		return SnapshotCommandListConfig(action.commandList);
 	}
@@ -2613,6 +2624,7 @@ public:
 			case Bunny::CommandListActionKind::SetShader:
 			case Bunny::CommandListActionKind::SetShaderConstant:
 			case Bunny::CommandListActionKind::SetRenderState:
+			case Bunny::CommandListActionKind::SetCommandListProxy:
 				break;
 			}
 		}
@@ -2734,6 +2746,7 @@ public:
 		case Bunny::CommandListActionKind::SetShader:
 		case Bunny::CommandListActionKind::SetShaderConstant:
 		case Bunny::CommandListActionKind::SetRenderState:
+		case Bunny::CommandListActionKind::SetCommandListProxy:
 			break;
 		}
 	}
@@ -2790,7 +2803,8 @@ public:
 			return true;
 		}
 		if ((action.kind == Bunny::CommandListActionKind::SignalPreset ||
-			action.kind == Bunny::CommandListActionKind::AnalyseOptions) && !mExecuteCommands) {
+			action.kind == Bunny::CommandListActionKind::AnalyseOptions ||
+			action.kind == Bunny::CommandListActionKind::SetCommandListProxy) && !mExecuteCommands) {
 			observedDynamicCommandState = true;
 			return true;
 		}

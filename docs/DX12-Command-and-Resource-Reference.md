@@ -61,6 +61,8 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 
 ### 1.4 名称解析与命名空间
 
+- `CommandListA = [ref|reference] CommandListB` / `CommandListA = null`（`SetCommandListProxy`，`src/DirectX12/Config/DX12CommandListProxyStore.h`）：运行时回调代理。目标与非空源都必须是已声明的 `[CommandList*]`/`[BuiltInCommandList*]` 节；绑定时展平到源的当前根目标，自动拒绝自环与间接环，禁止跨命名空间覆盖非空命令列表（允许覆盖空列表、跨命名空间置 `null` 恢复原体或覆盖全局节）。未写 `pre`/`post` 前缀时同时进入 `pre` 与 `post` 阶段；支持 `[Constants]`、`[Key*]`、`[Present]`、图形绘制覆盖、计算派发与 `TextureOverride`；重载时原子清空并重新应用 `[Constants]` 中的代理赋值。
+
 - `run = X`：`X` 以 `CommandList` / `BuiltInCommandList` / `CustomShader` / `BuiltInCustomShader` 开头，或精确等于 `Present` / `Constants` 时，按显式节名解析；否则按 `CommandList` + 名称在当前命名空间内解析（`src/DirectX12/Config/DX12Config.h:705`，`ResolveCommandListReference`）。
 - 资源引用：`ref ` 前缀会被剥掉后按 `Resource` 命名空间解析（`:717`，`ResolveResourceReference`）。绑定值上也可直接写 `ref `：`ps-tN = ref ResourceX` 与 `ps-tN = ResourceX` 等价（`src/DirectX12/ModRuntime/DX12ResourceAliasStore.h:109`）。
 - `$foo` 先查当前命名空间内的局部变量和全局声明，再查根全局变量。`$\Example\foo` 直接访问该命名空间的全局变量。
@@ -453,7 +455,6 @@ DX12 的分阶段执行器（`src/DirectX12/Config/DX12CpuCommandLists.h`）在�
 | `copy_desc` | 未实现 |
 | 动态槽（`ps-t[$i]`）与槽范围（`ps-t[0:3]`） | 未实现 |
 | 非文件纹理池、`spatial` 池、池超时淘汰、变量池 | 未实现（文件纹理 `ring`/`fifo`/`static` 池已支持） |
-| 命令列表 `ref` 回调 | 未实现 |
 | `dump` 直接指定绑定槽或资源区间 | 未实现（命名资源 `dump` 已支持） |
 | `clear` 清除纹理、绑定槽或区域 | 未实现（命名可写缓冲 `clear` 已支持） |
 | `store` 同步回读 GPU 写入的默认堆缓冲 | 未实现（命名上传缓冲与游戏上传 CBV 的 `store` 已支持） |

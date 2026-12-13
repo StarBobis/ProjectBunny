@@ -14,6 +14,7 @@ struct DX12DispatchList : DX12IndirectList {
 struct DX12DispatchPrograms {
 	std::unordered_map<std::wstring, DX12DispatchList> lists;
 	std::unordered_map<std::wstring, DX12IndirectList> graphics;
+	std::unordered_set<std::wstring> proxyDestinations;
 	DX12CustomShaderElementMap shaders;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 };
@@ -157,8 +158,12 @@ Lists CompileIndirectLists(const Bunny::IniDocument &ini, std::vector<std::wstri
 			body.indirectScalar = IsIndirectScalar(key, action, evaluation) &&
 				(!action || !named || named->AcceptNamedAction(*action, key.starts_with(L"post ")));
 	};
+	const auto proxyGraph = Bunny::CollectCommandListProxyGraph(ini);
 	auto lists = Bunny::CompilePhasedCommandLists<Lists>(ini, std::move(roots),
 		evaluation == MigotoCommandVmUtils::IniEvaluation::IndirectDispatch, enter, acceptAction, nullptr, inspect);
+	for (const auto &destination : proxyGraph.destinations)
+		if (const auto it = lists.find(destination); it != lists.end())
+			it->second.indirectScalar = false;
 	ResolveIndirectCalls(lists);
 	return lists;
 }
@@ -193,6 +198,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::VariableAssignment:
 	case Kind::LocalVariableAssignment:
 	case Kind::SetShaderConstant:
+	case Kind::SetCommandListProxy:
 		return true;
 	default:
 		return false;
@@ -334,7 +340,11 @@ const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::ws
 	auto it = programs.lists.find(Bunny::IniDocumentText::ToLower(name));
 	if (indirectScalar)
 		*indirectScalar = it != programs.lists.end() && it->second.indirectScalar;
-	return it != programs.lists.end() && (!it->second.pre.empty() || !it->second.post.empty()) ? &it->first : nullptr;
+	if (it == programs.lists.end())
+		return nullptr;
+	const bool active = !it->second.pre.empty() || !it->second.post.empty() ||
+		programs.proxyDestinations.contains(it->first);
+	return active ? &it->first : nullptr;
 }
 }
 
@@ -360,6 +370,7 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 			roots.push_back(extra);
 	auto programs = std::make_shared<DX12DispatchPrograms>();
 	programs->frameLimits = std::move(frameLimits);
+	programs->proxyDestinations = Bunny::CollectCommandListProxyGraph(ini).destinations;
 	programs->lists = CompileIndirectLists<decltype(programs->lists)>(ini, std::move(roots), declarations,
 		MigotoCommandVmUtils::IniEvaluation::IndirectDispatch, SupportsDispatchAction);
 	// Graphics regex roots must never enable dispatch or resource tracking.

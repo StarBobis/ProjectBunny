@@ -43,12 +43,16 @@ public:
 	static Vm::SettingsLoadResult Initialize(const IniDocument &ini, const std::wstring &userConfigPath,
 		const IniDocument *reloadConfig, const Vm::SettingsReloadSnapshot &reload, Vm::ShortcutPermission shortcuts,
 		Vm::UnknownSettingsPolicy policy, std::optional<unsigned> huntingMode = {},
-		const std::function<void(Vm::GlobalVariables &)> &onDeclarations = {}, const ResourceMap *resources = nullptr)
+		const std::function<void(Vm::GlobalVariables &)> &onDeclarations = {}, const ResourceMap *resources = nullptr,
+		DX12CommandListProxyStore *stagedProxies = nullptr)
 	{
 		Vm::GlobalVariables globals;
 		globals.shortcuts = shortcuts;
 		globals.savePath = userConfigPath;
 		globals.saveOwner = migoto::NormalizePersistentConfigPath(userConfigPath);
+		DX12CommandListProxyStore localProxies;
+		DX12CommandListProxyStore &activeProxies = stagedProxies ? *stagedProxies : localProxies;
+		activeProxies.Clear();
 		auto lists = CompileCpuCommandLists(ini, {L"constants"});
 		const auto root = lists.find(L"constants");
 		if (root != lists.end()) {
@@ -106,12 +110,12 @@ public:
 					!MigotoIniCommandListUtils::StartsWithI(name, L"BuiltInCustomShader");
 			};
 			auto apply = [&](Vm::State &vm, const CommandListAction &action) {
-				ApplyAction(vm, action, fromUserConfig(action));
+				ApplyAction(vm, action, fromUserConfig(action), activeProxies);
 			};
 			// InitIniParams starts a fresh execution for each phase.
-			RunCpuCommandPhase(lists, L"constants", false, allow, apply);
+			RunCpuCommandPhase(lists, L"constants", false, allow, apply, 0, RunNamedCpuChild{}, &activeProxies);
 			globals.initializationPersistDirty = false; // DX11 clears the dirty bit between root phases.
-			RunCpuCommandPhase(lists, L"constants", true, allow, apply);
+			RunCpuCommandPhase(lists, L"constants", true, allow, apply, 0, RunNamedCpuChild{}, &activeProxies);
 		}
 		if (reloadConfig) {
 			for (const auto &[name, value] : globals.savedUnknowns) {
@@ -123,7 +127,10 @@ public:
 				migoto::RecordUnknownSetting(globals.confirmedUnknowns, name, value);
 			}
 		}
-		return Vm::PublishGlobals(std::move(globals), policy, reload);
+		const auto result = Vm::PublishGlobals(std::move(globals), policy, reload);
+		if (!stagedProxies && result.status == Vm::SettingsPublishStatus::Applied)
+			DX12CommandListProxyStore::Instance().Publish(std::move(localProxies));
+		return result;
 	}
 
 	static Vm::UnknownSettingsPolicy ReadCleanupPolicy(const IniDocument &ini)
@@ -223,7 +230,8 @@ private:
 			globals.savedUnknowns[name] = value;
 	}
 
-	static void ApplyAction(Vm::State &state, const CommandListAction &action, bool fromUserConfig)
+	static void ApplyAction(Vm::State &state, const CommandListAction &action, bool fromUserConfig,
+		DX12CommandListProxyStore &proxies)
 	{
 		const auto &ns = action.iniNamespace;
 		switch (action.kind) {
@@ -244,6 +252,9 @@ private:
 			break;
 		case CommandListActionKind::SetShaderConstant:
 			state.AssignSymbol(action.key, action.value, ns);
+			break;
+		case CommandListActionKind::SetCommandListProxy:
+			proxies.Set(action.commandList, action.resource);
 			break;
 		default:
 			break;

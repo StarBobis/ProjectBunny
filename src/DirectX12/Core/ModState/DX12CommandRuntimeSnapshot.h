@@ -101,6 +101,7 @@ public:
 	std::unordered_map<std::wstring, bool> commandListRuntimeEffect;
 	std::unordered_map<std::wstring, bool> commandListPreRuntimeEffect;
 	std::unordered_map<std::wstring, bool> commandListPostRuntimeEffect;
+	std::unordered_set<std::wstring> commandListProxyDestinations;
 	std::unordered_map<std::wstring, std::shared_ptr<const Bunny::CommandListConfig>>
 		commandLists;
 	std::unordered_map<const Bunny::CommandListConfig *, DX12InterpretedTextureActionsPlan>

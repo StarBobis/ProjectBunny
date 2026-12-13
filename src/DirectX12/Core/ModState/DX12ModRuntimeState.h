@@ -45,6 +45,8 @@ inline std::vector<std::wstring> gVlrResourceCandidates;
 
 inline std::unordered_map<std::wstring, bool> gCommandListPreRuntimeEffect;
 
+inline Bunny::CommandListProxyGraph gCommandListProxyGraph;
+
 inline std::unordered_map<std::wstring, bool> gTextureOverridePreRuntimeEffect;
 
 inline std::unordered_map<std::wstring, bool> gTextureOverridePostRuntimeEffect;

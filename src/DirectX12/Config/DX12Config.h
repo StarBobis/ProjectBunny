@@ -14,6 +14,7 @@
 #include "IniPresetTrigger.h"
 #include "IniClearValues.h"
 #include "IniRingPool.h"
+#include "DX12CommandListProxyStore.h"
 #include "DX12TextureFifo.h"
 #include "InputLayoutOverride.h"
 #include "FuzzyNumericMatch.h"
@@ -598,7 +599,8 @@ enum class CommandListActionKind
 	ResetPerFrameLimit,
 	AnalyseOptions,
 	DumpResource,
-	GpuDrawGate
+	GpuDrawGate,
+	SetCommandListProxy
 };
 
 inline bool IsIndirectGraphicsDraw(CommandListActionKind kind)
@@ -934,6 +936,11 @@ static std::shared_ptr<const PreparedResourceReference> PrepareNamedReference(
 	static bool IsExplicitCommandListSection(const std::wstring &section)
 	{
 		return MigotoIniCommandListUtils::IsExplicitCommandListSection(section);
+	}
+
+	static bool IsCommandListProxySection(const std::wstring &section)
+	{
+		return StartsWithI(section, L"CommandList") || StartsWithI(section, L"BuiltInCommandList");
 	}
 
 static bool ParseVertexBufferTarget(const std::wstring &text, uint32_t *slot)
@@ -1421,6 +1428,81 @@ inline bool ParseBufferRegionCopy(const std::wstring &value, size_t member, cons
 	return true;
 }
 
+inline const IniSection *FindCommandListProxySection(
+	const IniDocument &ini, const std::wstring &name, const std::wstring &iniNamespace)
+{
+	const auto trimmed = IniDocumentText::Trim(name);
+	if (!MigotoCommandListParserText::IsCommandListProxySection(trimmed))
+		return nullptr;
+	if (!iniNamespace.empty()) {
+		const auto scoped = MigotoCommandListParserText::ResolveCommandListReference(trimmed, iniNamespace);
+		if (const auto *section = ini.FindSection(scoped.c_str()))
+			return section;
+	}
+	return ini.FindSection(trimmed.c_str());
+}
+
+inline bool ParseCommandListProxy(const std::wstring &key, const std::wstring &value,
+	const IniEntry *entry, const IniDocument *ini, CommandListAction &action)
+{
+	if (!ini)
+		return false;
+	std::wstring dstKey = key;
+	if (dstKey.starts_with(L"pre "))
+		dstKey = IniDocumentText::Trim(dstKey.substr(4));
+	if (!MigotoCommandListParserText::StartsWithI(dstKey, L"CommandList"))
+		return false;
+	const std::wstring callerNamespace = entry ? entry->iniNamespace : L"";
+	const IniSection *dstSection = FindCommandListProxySection(*ini, dstKey, callerNamespace);
+	if (!dstSection)
+		return false;
+	std::wstring source = IniDocumentText::Trim(value);
+	if (source.empty())
+		return false;
+	if (source.size() >= 4 && !_wcsnicmp(source.c_str(), L"ref", 3) && (source[3] == L' ' || source[3] == L'\t'))
+		source = IniDocumentText::Trim(source.substr(4));
+	else if (source.size() >= 10 && !_wcsnicmp(source.c_str(), L"reference", 9) && (source[9] == L' ' || source[9] == L'\t'))
+		source = IniDocumentText::Trim(source.substr(10));
+	if (source.empty())
+		return false;
+	std::wstring resolvedSource;
+	if (!MigotoCommandListParserText::EqualsI(source, L"null")) {
+		const IniSection *srcSection = FindCommandListProxySection(*ini, source, callerNamespace);
+		if (!srcSection)
+			return false;
+		if (!dstSection->entries.empty() && !dstSection->iniNamespace.empty() &&
+			_wcsicmp(dstSection->iniNamespace.c_str(), callerNamespace.c_str()) != 0)
+			return false;
+		resolvedSource = srcSection->name;
+	}
+	action.kind = CommandListActionKind::SetCommandListProxy;
+	action.commandList = dstSection->name;
+	action.resource = std::move(resolvedSource);
+	return true;
+}
+
+inline CommandListProxyGraph CollectCommandListProxyGraph(const IniDocument &ini)
+{
+	CommandListProxyGraph graph;
+	for (const IniSection &section : ini.Sections()) {
+		for (const IniEntry &entry : section.entries) {
+			if (!entry.hasEquals)
+				continue;
+			std::wstring key = IniDocumentText::ToLower(IniDocumentText::Trim(entry.key));
+			if (key.starts_with(L"pre "))
+				key = IniDocumentText::Trim(key.substr(4));
+			else if (key.starts_with(L"post "))
+				key = IniDocumentText::Trim(key.substr(5));
+			if (!MigotoCommandListParserText::StartsWithI(key, L"CommandList"))
+				continue;
+			CommandListAction action;
+			if (ParseCommandListProxy(key, IniDocumentText::Trim(entry.value), &entry, &ini, action))
+				graph.Record(action.commandList, action.resource);
+		}
+	}
+	return graph;
+}
+
 inline bool MigotoCommandListParser::ParseActionFromEntry(
 	const std::wstring &key, const std::wstring &value, CommandListAction *action, const IniEntry *entry, const std::wstring &section,
 	const IniDocument *ini)
@@ -1464,6 +1546,9 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		action->kind = CommandListActionKind::ResetPerFrameLimit;
 		return IsCustomShaderName(value) || MigotoCommandListParserText::StartsWithI(value, L"Resource");
 	}
+	if (MigotoCommandListParserText::StartsWithI(key, L"CommandList") ||
+		MigotoCommandListParserText::StartsWithI(key, L"pre CommandList"))
+		return ParseCommandListProxy(key, value, entry, ini, *action);
 	if (key.rfind(L"vb", 0) == 0 && key.find(L"->") != std::wstring::npos)
 		return ParseInputLayoutCommand(key, value, action);
 	if (key == L"run" || key == L"run_draw_batch" || key == L"run_direct_draw_batch") {

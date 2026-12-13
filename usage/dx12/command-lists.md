@@ -28,6 +28,7 @@ run = CommandListApply
 | `local $变量 = 表达式` | 局部值 |
 | `if/else if/elif/else/endif` | 分支 |
 | `run = CommandList名称`、`pre`/`post run = CommandList名称` | 按阶段调用命名列表 |
+| `CommandListA = ref CommandListB`、`CommandListA = null` | 运行时回调代理：将 `CommandListA` 重定向到 `CommandListB` 当前根目标，或用 `null` 恢复原体（禁止跨命名空间覆盖非空列表、拒绝成环、重载清空） |
 | `run_draw_batch = CommandList名称` | 调用并成对准备连续两个显式索引绘制的 SRV 表 |
 | `run_direct_draw_batch = CommandList名称` | 优先用原堆的预留槽完成连续两个显式索引绘制的换绑 |
 | `run = CustomShader名称` | 调用自定义着色器。普通计算覆盖可运行带独立 CS 的段，调用后通过 `compute_dispatch_succeeded` 读取结果。[计算示例](./shaders.md#计算派发的前后命令) |
