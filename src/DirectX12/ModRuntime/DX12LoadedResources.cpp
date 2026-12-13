@@ -1462,6 +1462,25 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 		RetirePreSkinDescriptorHeap(resource->drawSrvHeap);
 		resource->drawSrvHeap = nullptr;
 	}
+	if (resource->rtvHeap) {
+		RetirePreSkinDescriptorHeap(resource->rtvHeap);
+		resource->rtvHeap = nullptr;
+	}
+	if (resource->dsvHeap) {
+		RetirePreSkinDescriptorHeap(resource->dsvHeap);
+		resource->dsvHeap = nullptr;
+	}
+	if (resource->soBuffer) {
+		RetirePreSkinResource(resource->soBuffer);
+		resource->soBuffer = nullptr;
+	}
+	if (resource->soCounter) {
+		RetirePreSkinResource(resource->soCounter);
+		resource->soCounter = nullptr;
+	}
+	resource->soByteWidth = 0;
+	resource->rtvCpu = {};
+	resource->dsvCpu = {};
 	for (std::map<UINT64, ID3D12DescriptorHeap*>::iterator heapIt =
 		     resource->drawSrvCompatibleHeaps.begin();
 	     heapIt != resource->drawSrvCompatibleHeaps.end(); ++heapIt) {
@@ -1473,4 +1492,355 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 	RetireStaticViews(*resource);
 	resource->primaryTextureView.reset();
 	resource->drawSrvCpu = {};
+}
+
+static DXGI_FORMAT ResolveDepthResourceBackingFormat(DXGI_FORMAT depthFormat, DXGI_FORMAT *outSrvFormat)
+{
+	switch (depthFormat) {
+	case DXGI_FORMAT_D32_FLOAT:
+	case DXGI_FORMAT_R32_TYPELESS:
+		if (outSrvFormat) *outSrvFormat = DXGI_FORMAT_R32_FLOAT;
+		return DXGI_FORMAT_R32_TYPELESS;
+	case DXGI_FORMAT_D16_UNORM:
+	case DXGI_FORMAT_R16_TYPELESS:
+		if (outSrvFormat) *outSrvFormat = DXGI_FORMAT_R16_UNORM;
+		return DXGI_FORMAT_R16_TYPELESS;
+	case DXGI_FORMAT_D24_UNORM_S8_UINT:
+	case DXGI_FORMAT_R24G8_TYPELESS:
+		if (outSrvFormat) *outSrvFormat = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+		return DXGI_FORMAT_R24G8_TYPELESS;
+	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+	case DXGI_FORMAT_R32G8X24_TYPELESS:
+		if (outSrvFormat) *outSrvFormat = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+		return DXGI_FORMAT_R32G8X24_TYPELESS;
+	default:
+		if (outSrvFormat) *outSrvFormat = DXGI_FORMAT_R32_FLOAT;
+		return DXGI_FORMAT_R32_TYPELESS;
+	}
+}
+
+bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &name,
+	Microsoft::WRL::ComPtr<ID3D12Resource> &outResource, D3D12_CPU_DESCRIPTOR_HANDLE &outRtv,
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap, D3D12_RESOURCE_STATES &outRestoreState)
+{
+	if (!device || name.empty())
+		return false;
+	const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	auto &entry = gLoadedResources[resolved];
+	if (entry.rtvHeap && entry.rtvCpu.ptr && entry.drawSrvTextureResource) {
+		outResource = entry.drawSrvTextureResource;
+		outRtv = entry.rtvCpu;
+		outHeap = entry.rtvHeap;
+		outRestoreState = DX12ModTextureReadState;
+		ReleaseSRWLockExclusive(&gModLock);
+		return true;
+	}
+	ID3D12Resource *existingTex = entry.drawSrvTextureResource;
+	if (!existingTex && entry.primaryTextureView)
+		existingTex = entry.primaryTextureView->resource.Get();
+	if (existingTex) {
+		const auto desc = existingTex->GetDesc();
+		Microsoft::WRL::ComPtr<ID3D12Device> owner;
+		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+			SUCCEEDED(existingTex->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get() == device) {
+			const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+			Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap;
+			if (SUCCEEDED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvHeap)))) {
+				const auto cpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+				device->CreateRenderTargetView(existingTex, nullptr, cpu);
+				entry.rtvHeap = rtvHeap.Detach();
+				entry.rtvCpu = cpu;
+				if (!entry.drawSrvTextureResource) {
+					existingTex->AddRef();
+					entry.drawSrvTextureResource = existingTex;
+				}
+				outResource = existingTex;
+				outRtv = cpu;
+				outHeap = entry.rtvHeap;
+				outRestoreState = DX12ModTextureReadState;
+				ReleaseSRWLockExclusive(&gModLock);
+				return true;
+			}
+		}
+	}
+	const auto cfgIt = gModResources.find(resolved);
+	if (cfgIt == gModResources.end()) {
+		ReleaseSRWLockExclusive(&gModLock);
+		return false;
+	}
+	const auto cfg = cfgIt->second;
+	ReleaseSRWLockExclusive(&gModLock);
+
+	const UINT width = cfg.textureWidth != UINT32_MAX && cfg.textureWidth > 0 ? cfg.textureWidth : 1u;
+	const UINT height = cfg.textureHeight != UINT32_MAX && cfg.textureHeight > 0 ? cfg.textureHeight : 1u;
+	const UINT arraySize = cfg.hasArraySize && cfg.arraySize > 0 ? cfg.arraySize : 1u;
+	const UINT mips = cfg.textureMipLevels != UINT32_MAX && cfg.textureMipLevels > 0 ? cfg.textureMipLevels : 1u;
+	DXGI_FORMAT fmt = cfg.format.empty() ? DXGI_FORMAT_R8G8B8A8_UNORM : ParseDx12ResourceFormat(cfg.format);
+	if (fmt == DXGI_FORMAT_UNKNOWN)
+		fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+	D3D12_RESOURCE_DESC desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = width;
+	desc.Height = height;
+	desc.DepthOrArraySize = static_cast<UINT16>(arraySize);
+	desc.MipLevels = static_cast<UINT16>(mips);
+	desc.Format = fmt;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	if (cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS))
+		desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+	D3D12_HEAP_PROPERTIES heapProps{ D3D12_HEAP_TYPE_DEFAULT };
+	heapProps.CreationNodeMask = heapProps.VisibleNodeMask = 1;
+	Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap, srvHeap;
+	const D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+			DX12ModTextureReadState, nullptr, IID_PPV_ARGS(&texture))) ||
+		FAILED(device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap))) ||
+		!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, srvHeap.GetAddressOf()))
+		return false;
+
+	const auto rtvCpu = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateRenderTargetView(texture.Get(), nullptr, rtvCpu);
+	const auto srvDesc = DX12DefaultTextureSrv(desc);
+	const auto srvCpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateShaderResourceView(texture.Get(), &srvDesc, srvCpu);
+	auto primary = std::make_shared<DX12TextureView>(device, texture.Get(), srvDesc, srvHeap.Get(), 0);
+
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	auto &slot = gLoadedResources[resolved];
+	if (slot.rtvHeap && slot.rtvCpu.ptr && slot.drawSrvTextureResource) {
+		outResource = slot.drawSrvTextureResource;
+		outRtv = slot.rtvCpu;
+		outHeap = slot.rtvHeap;
+		outRestoreState = DX12ModTextureReadState;
+		ReleaseSRWLockExclusive(&gModLock);
+		return true;
+	}
+	ReleaseLoadedResourceObjects(&slot);
+	slot.name = resolved;
+	slot.path = L"<render_target>";
+	slot.drawSrvTextureResource = texture.Get();
+	slot.drawSrvTextureResource->AddRef();
+	slot.drawSrvHeap = srvHeap.Get();
+	slot.drawSrvHeap->AddRef();
+	slot.drawSrvCpu = srvCpu;
+	slot.drawSrvFormat = fmt;
+	slot.drawSrvDimension = srvDesc.ViewDimension;
+	slot.drawSrvWidth = width;
+	slot.drawSrvHeight = height;
+	slot.drawSrvMipLevels = mips;
+	slot.primaryTextureView = std::move(primary);
+	slot.rtvHeap = rtvHeap.Get();
+	slot.rtvHeap->AddRef();
+	slot.rtvCpu = rtvCpu;
+	ReleaseSRWLockExclusive(&gModLock);
+
+	outResource = std::move(texture);
+	outRtv = rtvCpu;
+	outHeap = std::move(rtvHeap);
+	outRestoreState = DX12ModTextureReadState;
+	return true;
+}
+
+bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &name,
+	Microsoft::WRL::ComPtr<ID3D12Resource> &outResource, D3D12_CPU_DESCRIPTOR_HANDLE &outDsv,
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap, D3D12_RESOURCE_STATES &outRestoreState)
+{
+	if (!device || name.empty())
+		return false;
+	const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	auto &entry = gLoadedResources[resolved];
+	if (entry.dsvHeap && entry.dsvCpu.ptr && entry.drawSrvTextureResource) {
+		outResource = entry.drawSrvTextureResource;
+		outDsv = entry.dsvCpu;
+		outHeap = entry.dsvHeap;
+		outRestoreState = DX12ModTextureReadState;
+		ReleaseSRWLockExclusive(&gModLock);
+		return true;
+	}
+	const auto cfgIt = gModResources.find(resolved);
+	if (cfgIt == gModResources.end()) {
+		ReleaseSRWLockExclusive(&gModLock);
+		return false;
+	}
+	const auto cfg = cfgIt->second;
+	ReleaseSRWLockExclusive(&gModLock);
+
+	const UINT width = cfg.textureWidth != UINT32_MAX && cfg.textureWidth > 0 ? cfg.textureWidth : 1u;
+	const UINT height = cfg.textureHeight != UINT32_MAX && cfg.textureHeight > 0 ? cfg.textureHeight : 1u;
+	DXGI_FORMAT dsvFmt = cfg.format.empty() ? DXGI_FORMAT_D32_FLOAT : ParseDx12ResourceFormat(cfg.format);
+	if (dsvFmt == DXGI_FORMAT_UNKNOWN || dsvFmt == DXGI_FORMAT_R32_TYPELESS)
+		dsvFmt = DXGI_FORMAT_D32_FLOAT;
+	else if (dsvFmt == DXGI_FORMAT_R16_TYPELESS)
+		dsvFmt = DXGI_FORMAT_D16_UNORM;
+	else if (dsvFmt == DXGI_FORMAT_R24G8_TYPELESS)
+		dsvFmt = DXGI_FORMAT_D24_UNORM_S8_UINT;
+	else if (dsvFmt == DXGI_FORMAT_R32G8X24_TYPELESS)
+		dsvFmt = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+	DXGI_FORMAT srvFmt = DXGI_FORMAT_R32_FLOAT;
+	const DXGI_FORMAT backingFmt = ResolveDepthResourceBackingFormat(dsvFmt, &srvFmt);
+
+	D3D12_RESOURCE_DESC desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = width;
+	desc.Height = height;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.Format = backingFmt;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+	D3D12_HEAP_PROPERTIES heapProps{ D3D12_HEAP_TYPE_DEFAULT };
+	heapProps.CreationNodeMask = heapProps.VisibleNodeMask = 1;
+	Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsvHeap, srvHeap;
+	const D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+			DX12ModTextureReadState, nullptr, IID_PPV_ARGS(&texture))) ||
+		FAILED(device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap))) ||
+		!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, srvHeap.GetAddressOf()))
+		return false;
+
+	D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+	dsvDesc.Format = dsvFmt;
+	dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+	const auto dsvCpu = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateDepthStencilView(texture.Get(), &dsvDesc, dsvCpu);
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = srvFmt;
+	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srvDesc.Texture2D.MipLevels = 1;
+	const auto srvCpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
+	device->CreateShaderResourceView(texture.Get(), &srvDesc, srvCpu);
+	auto primary = std::make_shared<DX12TextureView>(device, texture.Get(), srvDesc, srvHeap.Get(), 0);
+
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	auto &slot = gLoadedResources[resolved];
+	if (slot.dsvHeap && slot.dsvCpu.ptr && slot.drawSrvTextureResource) {
+		outResource = slot.drawSrvTextureResource;
+		outDsv = slot.dsvCpu;
+		outHeap = slot.dsvHeap;
+		outRestoreState = DX12ModTextureReadState;
+		ReleaseSRWLockExclusive(&gModLock);
+		return true;
+	}
+	ReleaseLoadedResourceObjects(&slot);
+	slot.name = resolved;
+	slot.path = L"<depth_stencil>";
+	slot.drawSrvTextureResource = texture.Get();
+	slot.drawSrvTextureResource->AddRef();
+	slot.drawSrvHeap = srvHeap.Get();
+	slot.drawSrvHeap->AddRef();
+	slot.drawSrvCpu = srvCpu;
+	slot.drawSrvFormat = srvFmt;
+	slot.drawSrvDimension = srvDesc.ViewDimension;
+	slot.drawSrvWidth = width;
+	slot.drawSrvHeight = height;
+	slot.drawSrvMipLevels = 1;
+	slot.primaryTextureView = std::move(primary);
+	slot.dsvHeap = dsvHeap.Get();
+	slot.dsvHeap->AddRef();
+	slot.dsvCpu = dsvCpu;
+	ReleaseSRWLockExclusive(&gModLock);
+
+	outResource = std::move(texture);
+	outDsv = dsvCpu;
+	outHeap = std::move(dsvHeap);
+	outRestoreState = DX12ModTextureReadState;
+	return true;
+}
+
+bool DX12EnsureNamedStreamOutputBuffer(ID3D12Device *device, const std::wstring &name,
+	Microsoft::WRL::ComPtr<ID3D12Resource> &outBuffer, Microsoft::WRL::ComPtr<ID3D12Resource> &outCounter,
+	UINT64 &outByteWidth, D3D12_RESOURCE_STATES &outRestoreState)
+{
+	if (!device || name.empty())
+		return false;
+	const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+	constexpr D3D12_RESOURCE_STATES kSoReadState =
+		D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	auto &entry = gLoadedResources[resolved];
+	if (entry.soBuffer && entry.soCounter && entry.soByteWidth) {
+		outBuffer = entry.soBuffer;
+		outCounter = entry.soCounter;
+		outByteWidth = entry.soByteWidth;
+		outRestoreState = kSoReadState;
+		ReleaseSRWLockExclusive(&gModLock);
+		return true;
+	}
+	const auto cfgIt = gModResources.find(resolved);
+	if (cfgIt == gModResources.end()) {
+		ReleaseSRWLockExclusive(&gModLock);
+		return false;
+	}
+	const auto cfg = cfgIt->second;
+	ReleaseSRWLockExclusive(&gModLock);
+
+	UINT64 bytes = cfg.hasByteWidth && cfg.byteWidth > 0 ? UINT64(cfg.byteWidth) :
+		(cfg.hasArraySize && cfg.arraySize > 0 && cfg.hasStride && cfg.stride > 0 ? UINT64(cfg.arraySize) * cfg.stride :
+		(cfg.hasStride && cfg.stride > 0 ? UINT64(cfg.stride) * 64u : 256u));
+	bytes = (std::max)(bytes, UINT64{ 16 });
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	defaultHeap.CreationNodeMask = defaultHeap.VisibleNodeMask = 1;
+	D3D12_RESOURCE_DESC bufDesc{};
+	bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	bufDesc.Width = bytes;
+	bufDesc.Height = 1;
+	bufDesc.DepthOrArraySize = 1;
+	bufDesc.MipLevels = 1;
+	bufDesc.SampleDesc.Count = 1;
+	bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+	D3D12_RESOURCE_DESC counterDesc = bufDesc;
+	counterDesc.Width = 256;
+
+	Microsoft::WRL::ComPtr<ID3D12Resource> buffer, counter;
+	if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+			kSoReadState, nullptr, IID_PPV_ARGS(&buffer))) ||
+		FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &counterDesc,
+			D3D12_RESOURCE_STATE_STREAM_OUT, nullptr, IID_PPV_ARGS(&counter))))
+		return false;
+
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	auto &slot = gLoadedResources[resolved];
+	if (slot.soBuffer && slot.soCounter && slot.soByteWidth) {
+		outBuffer = slot.soBuffer;
+		outCounter = slot.soCounter;
+		outByteWidth = slot.soByteWidth;
+		outRestoreState = kSoReadState;
+		ReleaseSRWLockExclusive(&gModLock);
+		return true;
+	}
+	ReleaseLoadedResourceObjects(&slot);
+	slot.name = resolved;
+	slot.path = L"<stream_output>";
+	slot.soBuffer = buffer.Get();
+	slot.soBuffer->AddRef();
+	slot.soCounter = counter.Get();
+	slot.soCounter->AddRef();
+	slot.soByteWidth = bytes;
+	slot.resource = buffer.Get();
+	slot.resource->AddRef();
+	slot.byteWidth = bytes;
+	slot.stride = cfg.stride;
+	slot.structureStride = cfg.stride;
+	slot.format = cfg.format.empty() ? DXGI_FORMAT_UNKNOWN : ParseDx12ResourceFormat(cfg.format);
+	ReleaseSRWLockExclusive(&gModLock);
+
+	outBuffer = std::move(buffer);
+	outCounter = std::move(counter);
+	outByteWidth = bytes;
+	outRestoreState = kSoReadState;
+	return true;
 }

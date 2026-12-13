@@ -110,18 +110,22 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::Run:
 		return !action.batchDraws;
 	case Kind::ResourceAssignment:
-		return action.poolReference || action.preparedResourceReference;
+		return (action.poolReference && !action.sourceTarget) || action.preparedResourceReference;
 	case Kind::SetVertexBuffer:
-		return action.target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && DX12IsNamedGraphicsBinding(action);
+		return !action.target.HasDynamicTarget() && !action.sourceTarget && !action.poolReference &&
+			action.target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && DX12IsNamedGraphicsBinding(action);
 	case Kind::SetIndexBuffer:
-		return DX12IsNamedGraphicsBinding(action);
+		return !action.sourceTarget && !action.poolReference && DX12IsNamedGraphicsBinding(action);
 	case Kind::SetShaderResource:
-		return action.target.stage == Bunny::CommandListShaderStage::Pixel &&
+		return !action.target.HasDynamicTarget() && !action.sourceTarget && !action.poolReference &&
+			action.target.stage == Bunny::CommandListShaderStage::Pixel &&
 			action.target.slot < Bunny::DX12CustomShaderPipelineAssembler::kTableRegisterCount &&
 			action.target.slot != static_cast<UINT>(iniParamsRegister) &&
 			DX12IsNamedGraphicsBinding(action);
 	case Kind::SetShader:
 		return element;
+	case Kind::SetRenderTarget:
+	case Kind::SetDepthStencil:
 	case Kind::SetRenderState:
 		if (action.key == L"od" || (action.key.size() == 2 && action.key.front() == L'o' && iswdigit(action.key[1]))) {
 			const auto value = Bunny::IniDocumentText::ToLower(action.value);

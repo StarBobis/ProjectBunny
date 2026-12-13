@@ -354,6 +354,7 @@ public:
 	bool independentComputeAllowed = true;
 	bool streamOutputTracked = false;
 	UINT streamOutputMask = 0;
+	D3D12_STREAM_OUTPUT_BUFFER_VIEW streamOutputViews[D3D12_SO_BUFFER_SLOT_COUNT] = {};
 	std::shared_ptr<DX12RecordingBufferSnapshots> recordingBufferSnapshots;
 	bool recordedGraphicsWork = false;
 	std::shared_ptr<DX12StoreCbv::Recording> storeCbv;

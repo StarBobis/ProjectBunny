@@ -20,7 +20,8 @@
 | 纹理 `filter_index` 与 `->tocandidate` | 绘制和普通游戏派发可[查询固定 SRV 槽的匹配](./texture-overrides#在命令列表中查询匹配)，支持空间 0 的 t0 到 t127 |
 | ShaderRegex 磁盘缓存 | DXBC、DXIL 均支持跨启动复用命中、未命中和补丁。DXIL 补丁重新校验签名和游戏管线接口。见[缓存配置](./shaders#跨启动复用-shaderregex-结果) |
 | ShaderRegex DXIL 指令改写 | 从 F9 导出的 DXIL 文本改写指令，保留根签名，使用 DXC 重新汇编、签名验证，并核对资源绑定与结构化缓冲区步长 |
-| Pool 与 Region | `[Pool*]` 支持文件纹理的 `ring`、`fifo` 和静态池（`#Pool`、`Pool->size`/`index`、`Pool[i]`、`Pool[*]`、区间复制与重置）；缓冲区支持 `->Region(offset, length)`。暂不支持动态槽（`ps-t[$i]`）、槽范围（`ps-t[0:3]`）、`spatial` 池、池超时淘汰及非文件纹理池 |
+| 6 阶段目标、输出/流输出、动态槽与槽范围 | 全面支持 `vs`/`hs`/`ds`/`gs`/`ps`/`cs` 6 阶段目标、`o0`–`o7`/`oD`/`so0`–`so3` 重绑与自动恢复、`bb`/`r_bb`/`f_bb`/`iniparams`/`cursor_mask`/`cursor_color` 只读源、动态槽表达式（如 `ps-t[$i]`、`vb[$i]`、`o[$i]`、`so[$i]`、`cs-t[$i]`）以及闭区间槽范围（如 `ps-t[0:2]`、`cs-t[$a:$b]`、Pool↔槽区间、重叠槽到槽快照与 `CheckTextureOverride` 区间传播） |
+| Pool 与 Region | `[Pool*]` 支持文件纹理的 `ring`、`fifo` 和静态池（`#Pool`、`Pool->size`/`index`、`Pool[i]`、`Pool[*]`、区间复制/引用、`Pool[a:b]` 与槽范围互拷/检查及重置）；缓冲区支持 `->Region(offset, length)`。暂不支持 `spatial` 池、池超时淘汰及非文件纹理池 |
 | 资源 getter、`#`、dHash | 绘制和派发命令列表可读取命名资源和 `ib`/`vbN`/`*-cbN`/`cs-u0..63`/`null` 的 `->width`、`->height`、`->array`、`->mips`、`->format`、`->offset`、`->stride`、`->size`、`->getmatchformat`、`->originalformat`，以及六个着色阶段 SRV 的格式和尺寸；池支持 `#Pool`、`#Pool[i]`、`Pool->size`/`index` 与 `Pool[i]->index`/`getmatchformat`/`originalformat`。暂不支持 `@` 及运行时 INI 内 dHash 匹配（dHash 可通过 MCP `dx12_texture_dhash` 采样） |
 | 一元数学函数、二进制字面量、幂、float32 位模式比较、位运算、位移 | 可用，见[表达式](./expressions) |
 | `random(上限)` | 可用，支持变量、负上限和嵌套表达式 |
@@ -33,7 +34,7 @@
 | 输入暂停模式、`[Rendering]`、`[Logging]`、`[Device]` | `[Input]` 暂停模式（`input`/`input_disable_mode`/`toggle_input`）与 13 项 `[Rendering]` 配置已接入（见[INI 与命名空间](./configuration)）；`[Logging]` 仅用于切换 `debug` 诊断与短路；DX11 `[Device]` 项不适用 |
 | 显式实例绘制 | 替换绘制与独立 Present 图形元素均支持 `drawinstanced`、`drawindexed`、`drawindexedinstanced` 和 `draw`/`drawindexed = auto` |
 | 间接绘制、间接派发与原生 `ExecuteIndirect` | [独立 Present 图形元素](./custom-shaders#present-间接绘制)支持 `drawinstancedindirect` 和单参数 `drawindexedinstancedindirect`（参数来自 Mod 只读缓冲）；游戏绘制替换支持单次及批量 `drawindexedinstancedindirect` 读取同次计算写入的参数；独立计算 CustomShader 支持 [`dispatchindirect`](./shaders)；原生 `ExecuteIndirect` 支持 `ShaderOverride`/`ShaderRegex` 标量前后置回调、`indirect_offset` 与 PreSkin 间接派发 |
-| DX11 输入布局设置器、Stream Output | 输入布局支持作用域内的 `vb0..vb31->ElementFormat(semantic, index)` 与 `ElementOffset`（见[命令列表](./command-lists)）；Stream Output 不直接迁移 |
+| DX11 输入布局设置器、Stream Output | 输入布局支持作用域内的 `vb0..vb31->ElementFormat(semantic, index)` 与 `ElementOffset`（见[命令列表](./command-lists)）；Stream Output 支持 `so0`–`so3` / `so[$i]` 重绑恢复、`post soN` 与 `copy soN`（`CustomShader` 自定义 SO 管线流声明待后续补齐） |
 | DX11 立体驱动配置 | 不适用 |
 
 ## 迁移顺序

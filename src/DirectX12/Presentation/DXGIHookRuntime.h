@@ -57,6 +57,7 @@ public:
 		if (!PrimarySwapChainIdentity) {
 			PrimarySwapChainIdentity = identity;
 			PrimarySwapChainObject.store(swapChain, std::memory_order_release);
+			DX12RuntimeState::SetActiveSwapChain(swapChain);
 			selected = true;
 		}
 		primary = PrimarySwapChainIdentity == identity;
@@ -86,6 +87,7 @@ public:
 		if (PrimarySwapChainIdentity == identity) {
 			PrimarySwapChainObject.store(nullptr, std::memory_order_release);
 			PrimarySwapChainIdentity = nullptr;
+			DX12RuntimeState::ClearActiveSwapChain(swapChain);
 			DX12SetTextureMatchResolution(0, 0);
 			forgotten = true;
 		}

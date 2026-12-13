@@ -134,7 +134,9 @@ public:
 		const DX12ModIaReplacement::DrawCall *draw = nullptr, D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
 		: commandList(list)
 	{
-		const bool hasDynamicState = draw && (draw->scissorEnable.has_value() || draw->unbindRenderTargets);
+		const bool hasDynamicState = draw && (draw->scissorEnable.has_value() || draw->unbindRenderTargets ||
+			(draw->outputOverride && draw->outputOverride->Any()) ||
+			(draw->streamOutputOverride && draw->streamOutputOverride->Any()));
 		if (!pipeline && !hasDynamicState)
 			return;
 		auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
@@ -181,12 +183,102 @@ public:
 				list->RSSetScissorRects(originalScissorCount, originalScissors.data());
 			}
 		}
-		if (draw && draw->unbindRenderTargets) {
+		if (draw && (draw->unbindRenderTargets || (draw->outputOverride && draw->outputOverride->Any()))) {
 			const UINT64 generation = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
-			if (generation && state->callerOutputs.RestorableViews(generation))
-				outputScope.emplace(list, state->callerOutputs, generation, DX12OutputViews{});
+			const DX12OutputViews *callerViews = generation ? state->callerOutputs.RestorableViews(generation) : nullptr;
+			DX12OutputViews merged = callerViews ? *callerViews : DX12OutputViews{};
+			if (draw->unbindRenderTargets) {
+				merged.colorCount = 0;
+				merged.colors = {};
+				merged.depth = {};
+			}
+			if (draw->outputOverride && draw->outputOverride->Any()) {
+				const auto &ov = *draw->outputOverride;
+				for (const auto &heap : ov.retainedHeaps)
+					if (heap)
+						DX12RetainRecordedPipelineObject(list, state, heap.Get());
+				for (UINT slot = 0; slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++slot) {
+					if (!(ov.rtMask & (1u << slot)))
+						continue;
+					merged.colors[slot] = ov.rts[slot];
+					if (ov.rts[slot].ptr && slot + 1 > merged.colorCount)
+						merged.colorCount = slot + 1;
+					if (ov.rtResources[slot]) {
+						DX12RetainRecordedPipelineObject(list, state, ov.rtResources[slot].Get());
+						if (ov.rtRestoreStates[slot] != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+							D3D12_RESOURCE_BARRIER b{};
+							b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+							b.Transition = { ov.rtResources[slot].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+								ov.rtRestoreStates[slot], D3D12_RESOURCE_STATE_RENDER_TARGET };
+							enterBarriers.push_back(b);
+							std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+							exitBarriers.push_back(b);
+						}
+					}
+				}
+				while (merged.colorCount > 0 && !merged.colors[merged.colorCount - 1].ptr)
+					--merged.colorCount;
+				// D3D12 requires every handle in [0, colorCount) to be non-null; drop trailing if an interior slot became null.
+				for (UINT slot = 0; slot < merged.colorCount; ++slot) {
+					if (!merged.colors[slot].ptr) {
+						merged.colorCount = slot;
+						break;
+					}
+				}
+				if (ov.hasDepth) {
+					merged.depth = ov.dsv;
+					if (ov.dsvResource) {
+						DX12RetainRecordedPipelineObject(list, state, ov.dsvResource.Get());
+						if (ov.dsvRestoreState != D3D12_RESOURCE_STATE_DEPTH_WRITE) {
+							D3D12_RESOURCE_BARRIER b{};
+							b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+							b.Transition = { ov.dsvResource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+								ov.dsvRestoreState, D3D12_RESOURCE_STATE_DEPTH_WRITE };
+							enterBarriers.push_back(b);
+							std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+							exitBarriers.push_back(b);
+						}
+					}
+				}
+			}
+			if (!enterBarriers.empty()) {
+				list->ResourceBarrier(static_cast<UINT>(enterBarriers.size()), enterBarriers.data());
+				enterBarriers.clear();
+			}
+			if (callerViews)
+				outputScope.emplace(list, state->callerOutputs, generation, merged);
 			else
-				list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+				merged.Bind(list);
+		}
+		if (draw && draw->streamOutputOverride && draw->streamOutputOverride->Any()) {
+			const auto &ov = *draw->streamOutputOverride;
+			std::copy_n(state->streamOutputViews, D3D12_SO_BUFFER_SLOT_COUNT, originalSoViews.begin());
+			auto mergedSo = originalSoViews;
+			for (UINT slot = 0; slot < D3D12_SO_BUFFER_SLOT_COUNT; ++slot) {
+				if (!(ov.slotMask & (1u << slot)))
+					continue;
+				mergedSo[slot] = ov.views[slot];
+				if (ov.resources[slot]) {
+					DX12RetainRecordedPipelineObject(list, state, ov.resources[slot].Get());
+					if (ov.restoreStates[slot] != D3D12_RESOURCE_STATE_STREAM_OUT) {
+						D3D12_RESOURCE_BARRIER b{};
+						b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+						b.Transition = { ov.resources[slot].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+							ov.restoreStates[slot], D3D12_RESOURCE_STATE_STREAM_OUT };
+						enterBarriers.push_back(b);
+						std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+						exitBarriers.push_back(b);
+					}
+				}
+				if (ov.counterResources[slot])
+					DX12RetainRecordedPipelineObject(list, state, ov.counterResources[slot].Get());
+			}
+			if (!enterBarriers.empty()) {
+				list->ResourceBarrier(static_cast<UINT>(enterBarriers.size()), enterBarriers.data());
+				enterBarriers.clear();
+			}
+			list->SOSetTargets(0, D3D12_SO_BUFFER_SLOT_COUNT, mergedSo.data());
+			restoreStreamOutput = true;
 		}
 		active = true;
 	}
@@ -196,7 +288,11 @@ public:
 		if (!active)
 			return;
 		DX12InternalReplayScope replay;
+		if (restoreStreamOutput)
+			commandList->SOSetTargets(0, D3D12_SO_BUFFER_SLOT_COUNT, originalSoViews.data());
 		outputScope.reset();
+		if (!exitBarriers.empty())
+			commandList->ResourceBarrier(static_cast<UINT>(exitBarriers.size()), exitBarriers.data());
 		if (restoreScissors && originalScissorCount > 0)
 			commandList->RSSetScissorRects(originalScissorCount, originalScissors.data());
 		if (originalFactor)
@@ -219,6 +315,10 @@ private:
 	std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> originalScissors{};
 	bool restoreScissors = false;
 	std::optional<DX12CallerOutputScope> outputScope;
+	std::array<D3D12_STREAM_OUTPUT_BUFFER_VIEW, D3D12_SO_BUFFER_SLOT_COUNT> originalSoViews{};
+	bool restoreStreamOutput = false;
+	std::vector<D3D12_RESOURCE_BARRIER> enterBarriers;
+	std::vector<D3D12_RESOURCE_BARRIER> exitBarriers;
 };
 
 class DX12IaReplacementDrawExecutor
@@ -1775,9 +1875,11 @@ public:
 				!replacement->originalDraw.callerPipeline &&
 				!replacement->originalDraw.scissorEnable.has_value() &&
 				!replacement->originalDraw.unbindRenderTargets &&
+				!replacement->originalDraw.outputOverride &&
+				!replacement->originalDraw.streamOutputOverride &&
 				std::none_of(replacement->draws.begin(), replacement->draws.end(),
 					[](const auto &d) { return d.requiresCallerPipeline || d.callerPipeline || d.blendFactorMask ||
-						d.scissorEnable.has_value() || d.unbindRenderTargets; });
+						d.scissorEnable.has_value() || d.unbindRenderTargets || d.outputOverride || d.streamOutputOverride; });
 			if (canUseSharedDirect) {
 				sharedDirectBatch.emplace();
 				if (DX12ModPrepareDirectSinglePatchSet(commandList, replacement->drawSrvPatches, *sharedDirectBatch)) {
@@ -1808,7 +1910,8 @@ public:
 				if (hasDrawSrvPatches || originalHasOrderedSrvs) {
 					if (DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
 						!original.requiresCallerPipeline && !original.callerPipeline && !original.blendFactorMask &&
-						!original.scissorEnable.has_value() && !original.unbindRenderTargets) {
+						!original.scissorEnable.has_value() && !original.unbindRenderTargets &&
+						!original.outputOverride && !original.streamOutputOverride) {
 						originalDirectBatch.emplace();
 						if (DX12ModPrepareDirectOrderedDraw(commandList, *replacement, original, *originalDirectBatch)) {
 							DX12ModBindOrderedDrawBatch(commandList, *originalDirectBatch, 0);
@@ -1865,6 +1968,8 @@ public:
 			replacement->indexBuffer = {};
 			replacement->vertexBufferStartSlot = 0;
 			replacement->vertexBuffers.clear();
+			replacement->outputOverride.reset();
+			replacement->streamOutputOverride.reset();
 			DX12ModRunPostShaderOverrideReplacement(
 				commandList, runtimeState.pipelineState, iaState, draw.Parameters(), replacement);
 			const bool hasPostIa = replacement->hasIndexBuffer || !replacement->vertexBuffers.empty();
@@ -1880,10 +1985,37 @@ public:
 				drawExecutor.ExecuteDynamicDraws(*replacement, *restoreIa, draw, postSrvs);
 				if (hasPostIa)
 					postIaExecutor.Restore(*replacement, *restoreIa);
-			} else if (hasPostIa) {
-				// Explicit post IA bindings without a post draw persist into subsequent game calls (DX11 parity).
-				DX12IaReplacementBindingExecutor postIaExecutor(commandList, callbacks);
-				postIaExecutor.Apply(*replacement);
+			} else {
+				if (hasPostIa) {
+					// Explicit post IA bindings without a post draw persist into subsequent game calls (DX11 parity).
+					DX12IaReplacementBindingExecutor postIaExecutor(commandList, callbacks);
+					postIaExecutor.Apply(*replacement);
+				}
+				if (replacement->streamOutputOverride && replacement->streamOutputOverride->Any()) {
+					auto *mutState = DX12CommandListRuntime::GetStatePtrFast(commandList);
+					const auto &ov = *replacement->streamOutputOverride;
+					std::array<D3D12_STREAM_OUTPUT_BUFFER_VIEW, D3D12_SO_BUFFER_SLOT_COUNT> mergedSo{};
+					if (mutState)
+						std::copy_n(mutState->streamOutputViews, D3D12_SO_BUFFER_SLOT_COUNT, mergedSo.begin());
+					for (UINT slot = 0; slot < D3D12_SO_BUFFER_SLOT_COUNT; ++slot) {
+						if (!(ov.slotMask & (1u << slot)))
+							continue;
+						mergedSo[slot] = ov.views[slot];
+						if (mutState) {
+							mutState->streamOutputViews[slot] = ov.views[slot];
+							if (ov.views[slot].BufferLocation)
+								mutState->streamOutputMask |= (1u << slot);
+							else
+								mutState->streamOutputMask &= ~(1u << slot);
+							if (ov.resources[slot])
+								DX12RetainRecordedPipelineObject(commandList, mutState, ov.resources[slot].Get());
+							if (ov.counterResources[slot])
+								DX12RetainRecordedPipelineObject(commandList, mutState, ov.counterResources[slot].Get());
+						}
+					}
+					DX12InternalReplayScope replay;
+					commandList->SOSetTargets(0, D3D12_SO_BUFFER_SLOT_COUNT, mergedSo.data());
+				}
 			}
 		}
 		DX12_PROF_CPU_STAGE(

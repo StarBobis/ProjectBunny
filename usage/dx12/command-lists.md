@@ -34,7 +34,7 @@ run = CommandListApply
 | `run = CustomShader名称` | 调用自定义着色器。普通计算覆盖可运行带独立 CS 的段，调用后通过 `compute_dispatch_succeeded` 读取结果。[计算示例](./shaders.md#计算派发的前后命令) |
 | `reset_per_frame_limits = CustomShader名称` 或 `reset_per_frame_limits = Resource名称` | 清零该着色器的本帧调用次数或该资源的本帧赋值次数。包含文件优先匹配同一命名空间的目标，其次匹配全局目标。 |
 | `preset = 名称`、`exclude_preset = 名称` | 向命名 `[Preset*]` 发出本帧触发或排除信号 |
-| `CheckTextureOverride = ps-t0` / `CheckTextureOverride = this` | 检查固定槽的覆盖规则；在四个 `[Clear*]` 事件段中可用 `this` 匹配当前被清除的视图 |
+| `CheckTextureOverride = ps-t0` / `ps-t[$i]` / `ps-t[0:2]` / `PoolX[0:2]` / `o0` / `oD` / `so0` / `this` | 检查固定槽、动态槽、槽范围、资源池区间或输出目标的覆盖规则；在四个 `[Clear*]` 事件段中可用 `this` 匹配当前被清除的视图 |
 | `special = draw_3dmigoto_overlay` | 在 `[Present]` 或命令列表中手动指定 3DMigoto 叠字/HUD 的绘制顺序，并抑制帧尾重复绘制 |
 | `gpu_draw_gate = Resource名称` | 读取同次计算写入的录制缓冲，由 GPU 决定提交替换绘制或保留原绘制 |
 | `handling = skip` | 跳过原始 draw/dispatch |
@@ -50,10 +50,11 @@ run = CommandListApply
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |
 | `draw = auto`、`drawindexed = auto` | 按 VB0 或索引视图的容量绘制一个实例 |
 | `drawindexedinstanced = auto` | 按索引视图容量绘制，保留调用者实例范围 |
-| `ib/vbN = Resource名称` | 模型缓冲绑定 |
+| `ib/vbN/vb[$i] = Resource名称` | 模型缓冲绑定（支持动态槽表达式） |
+| `o0..o7`/`o[$i]`/`oD`/`so0..so3`/`so[$i] = Resource名称\|null` | 渲染目标（RTV）、深度模板目标（DSV）与流输出目标（SO）重绑与绘制后自动恢复（支持 `post soN` 持久化与 `copy oN/oD/soN`） |
 | `vbN->elementformat(语义, 索引) = 格式`、`vbN->elementoffset(语义, 索引) = 字节偏移` | 在游戏 `ShaderOverride` 作用域内修改顶点输入布局 |
-| `this = Resource名称`、`ps-tN/vs-tN/cs-tN = ...` | 命中贴图或阶段 SRV 绑定（支持 `unless_null`） |
-| `阶段-cbN`、`ps-uN/cs-uN` | 受相应执行路径支持的 CB/UAV 绑定 |
+| `this = Resource名称`、`<vs\|hs\|ds\|gs\|ps\|cs>-tN/t[$i]/t[a:b] = ...` | 命中贴图、全部 6 个着色阶段 SRV、动态槽与闭区间槽范围绑定（支持广播、Pool↔槽区间、重叠槽到槽快照、`bb`/`iniparams`/`cursor_*` 源及 `unless_null`） |
+| `<vs\|hs\|ds\|gs\|ps\|cs>-cbN/cb[$i]/cb[a:b]`、`ps-uN/cs-uN`（含动态槽/范围） | 全 6 阶段 CBV 与 PS/CS UAV 绑定 |
 | `ResourceA = ref/copy/resolve_msaa/sample ...`、`->Region(偏移, 长度)` | 资源别名、纹理或缓冲快照、MSAA 解析、IA 采样与缓冲区段复制（详见[资源与引用](./resources)） |
 | `Pool名称[索引] = ref ...`、`Pool名称[*] = null/ref ...`、`PoolA[a:b] = ref PoolB[c:d]` | 文件纹理池单槽读写、整池清空/广播与区间引用（详见[资源与引用](./resources#按索引保存纹理引用)） |
 | `store = $变量, Resource/阶段-cbN, 下标` | 从驻留上传缓冲或游戏 CBV 读取 float32 到标量 |

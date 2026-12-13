@@ -979,7 +979,7 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 		DX12WriteDirectDrawPatches(patches);
 	DX12_PROF_STAGE_SCOPE(DirectDrawQueueTextureByLayout);
 	if (!device || target.kind != Bunny::CommandListTargetKind::ShaderResource ||
-		(target.stage != Bunny::CommandListShaderStage::Pixel && target.stage != Bunny::CommandListShaderStage::Vertex))
+		!Bunny::IsGraphicsShaderStage(target.stage))
 		return false;
 	const auto [stage, denied] = DX12ShaderStageAccess(target.stage);
 	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);

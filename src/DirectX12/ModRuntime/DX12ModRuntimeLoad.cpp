@@ -847,7 +847,11 @@ bool TargetNeedsDescriptorBindings(const Bunny::CommandListTarget &target)
 {
 	return target.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
 		target.kind == Bunny::CommandListTargetKind::ShaderResource ||
-		target.kind == Bunny::CommandListTargetKind::UnorderedAccessView;
+		target.kind == Bunny::CommandListTargetKind::UnorderedAccessView ||
+		target.kind == Bunny::CommandListTargetKind::RenderTarget ||
+		target.kind == Bunny::CommandListTargetKind::DepthStencil ||
+		target.kind == Bunny::CommandListTargetKind::StreamOutput ||
+		target.kind == Bunny::CommandListTargetKind::PoolRange;
 }
 
 
@@ -1264,7 +1268,7 @@ bool TextureOverridesHaveDrawSrvReplacement(
 			    config.hasConditionalThisReplacement ||
 			    std::any_of(config.actions.begin(), config.actions.end(), [](const auto &action) {
 				    return action.preferDirectDrawBatch || (action.kind == Bunny::CommandListActionKind::SetShaderResource &&
-					    (action.target.stage == Bunny::CommandListShaderStage::Pixel || action.target.stage == Bunny::CommandListShaderStage::Vertex));
+					    Bunny::IsGraphicsShaderStage(action.target.stage));
 			    }))
 				return true;
 		}
@@ -1297,6 +1301,20 @@ unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UI
 		return reads(action.value);
 	}
 	unsigned stages = action.inputLayout ? reads(action.inputLayout->indexExpression) : 0;
+	if (!action.target.slotExpression.empty())
+		stages |= reads(action.target.slotExpression);
+	if (!action.target.rangeStartExpression.empty())
+		stages |= reads(action.target.rangeStartExpression);
+	if (!action.target.rangeEndExpression.empty())
+		stages |= reads(action.target.rangeEndExpression);
+	if (action.sourceTarget) {
+		if (!action.sourceTarget->slotExpression.empty())
+			stages |= reads(action.sourceTarget->slotExpression);
+		if (!action.sourceTarget->rangeStartExpression.empty())
+			stages |= reads(action.sourceTarget->rangeStartExpression);
+		if (!action.sourceTarget->rangeEndExpression.empty())
+			stages |= reads(action.sourceTarget->rangeEndExpression);
+	}
 	if (action.poolReference) {
 		for (const auto *operand : {&action.poolReference->source, &action.poolReference->destination}) {
 			if (!operand->index.empty())
@@ -1352,8 +1370,10 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 			result.bindingProperties |= Dx12CommandBindingProperties(action, nullptr, scope);
 			// Dispatch cannot write graphics slots, but a resource assignment can read them via ref.
 			if (allowGraphicsWrite && action.kind == Bunny::CommandListActionKind::SetShaderResource &&
-				(action.target.stage == Bunny::CommandListShaderStage::Vertex ||
-				 action.target.stage == Bunny::CommandListShaderStage::Pixel))
+				Bunny::IsGraphicsShaderStage(action.target.stage))
+				result.bindingProperties |= DX12GraphicsSrvTableAccess;
+			if (action.sourceTarget && action.sourceTarget->kind == Bunny::CommandListTargetKind::ShaderResource &&
+				Bunny::IsGraphicsShaderStage(action.sourceTarget->stage))
 				result.bindingProperties |= DX12GraphicsSrvTableAccess;
 			if (action.kind == Bunny::CommandListActionKind::ResourceAssignment &&
 				!(result.bindingProperties & DX12GraphicsSrvTableAccess)) {
@@ -1525,6 +1545,9 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::ResourceAssignment:
 		case Bunny::CommandListActionKind::SetConstantBuffer:
 		case Bunny::CommandListActionKind::SetUnorderedAccessView:
+		case Bunny::CommandListActionKind::SetRenderTarget:
+		case Bunny::CommandListActionKind::SetDepthStencil:
+		case Bunny::CommandListActionKind::SetStreamOutput:
 		case Bunny::CommandListActionKind::Dispatch:
 		case Bunny::CommandListActionKind::SetCommandListProxy:
 		case Bunny::CommandListActionKind::DrawOverlay:
@@ -1681,6 +1704,9 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::DispatchIndirect:
 	case Bunny::CommandListActionKind::GpuDrawGate:
 	case Bunny::CommandListActionKind::SetCommandListProxy:
+	case Bunny::CommandListActionKind::SetRenderTarget:
+	case Bunny::CommandListActionKind::SetDepthStencil:
+	case Bunny::CommandListActionKind::SetStreamOutput:
 	case Bunny::CommandListActionKind::DrawOverlay:
 	case Bunny::CommandListActionKind::HandlingAbort:
 		return true;
@@ -1985,7 +2011,7 @@ static std::shared_ptr<const Bunny::GameShaderDrawBody> BuildGameDrawBody(
 				case Kind::Draw: case Kind::HandlingAbort:
 					hasDrawOrAbort = true;
 					break;
-				case Kind::SetShader: case Kind::SetRenderState:
+				case Kind::SetShader: case Kind::SetRenderState: case Kind::SetRenderTarget: case Kind::SetDepthStencil:
 					if (section != &root)
 						return {};
 					break;
@@ -2509,8 +2535,18 @@ bool DX12ModRuntimeLoad(
 				assignmentKey = Bunny::IniDocumentText::Trim(assignmentKey.substr(5));
 			else if (Bunny::MigotoCommandListParserText::StartsWithI(assignmentKey, L"pre "))
 				assignmentKey = Bunny::IniDocumentText::Trim(assignmentKey.substr(4));
-			if (!Bunny::MigotoCommandListParserText::IsResourceAssignmentKey(assignmentKey))
+			const bool poolOrResourceKey = Bunny::MigotoCommandListParserText::IsResourceAssignmentKey(assignmentKey) ||
+				Bunny::MigotoCommandListParserText::StartsWithI(assignmentKey, L"Pool");
+			if (!poolOrResourceKey) {
+				Bunny::CommandListTarget lhsTarget;
+				if (Bunny::MigotoCommandListParser::ParseTarget(assignmentKey, &lhsTarget, false, true)) {
+					if (const auto source = DX12GraphicsTextureSource::Parse(entry.value)) {
+						capturesSlot |= source->resource.empty();
+						copiesSlot |= source->resource.empty() && source->operation != DX12GraphicsTextureSource::Operation::Reference;
+					}
+				}
 				continue;
+			}
 			if (const auto source = DX12GraphicsTextureSource::Parse(entry.value)) {
 				capturesSlot |= source->resource.empty();
 				const bool transfer = source->operation != DX12GraphicsTextureSource::Operation::Reference;
@@ -2799,23 +2835,43 @@ bool DX12ModRuntimeLoad(
 	PublishDx12PresentProgram(std::move(presentProgram), presentHasElementPresets);
 	gLoaded = true;
 	++gReloadGeneration;
-	const bool hasUnbindOutputsCall = std::any_of(iniLoad.document.Sections().begin(), iniLoad.document.Sections().end(),
+	const bool hasCallerOutputAction = std::any_of(iniLoad.document.Sections().begin(), iniLoad.document.Sections().end(),
 		[](const Bunny::IniSection &section) {
 			if (section.sourcePath == L"<builtin>")
 				return false;
 			return std::any_of(section.entries.begin(), section.entries.end(), [](const Bunny::IniEntry &entry) {
 				if (!entry.hasEquals)
 					return false;
-				const auto key = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(entry.key));
+				std::wstring key = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(entry.key));
+				if (key.starts_with(L"pre "))
+					key = Bunny::IniDocumentText::Trim(key.substr(4));
+				else if (key.starts_with(L"post "))
+					key = Bunny::IniDocumentText::Trim(key.substr(5));
 				const auto val = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(entry.value));
-				if ((key == L"run" || key == L"pre run" || key == L"post run") &&
-					val == L"builtincommandlistunbindallrendertargets")
+				if (key == L"run" && val == L"builtincommandlistunbindallrendertargets")
 					return true;
-				return (key == L"od" || (key.size() == 2 && key[0] == L'o' && key[1] >= L'0' && key[1] <= L'7')) &&
-					val == L"null";
+				auto isOutputTargetText = [](const std::wstring &text) {
+					Bunny::CommandListTarget t;
+					if (!Bunny::MigotoCommandListParser::ParseTarget(text, &t, true, true))
+						return false;
+					return t.kind == Bunny::CommandListTargetKind::RenderTarget ||
+						t.kind == Bunny::CommandListTargetKind::DepthStencil ||
+						t.kind == Bunny::CommandListTargetKind::BackBuffer;
+				};
+				if (isOutputTargetText(key))
+					return true;
+				if (key == L"checktextureoverride" && isOutputTargetText(val))
+					return true;
+				std::wstring rhs = val;
+				if (rhs.starts_with(L"ref "))
+					rhs = Bunny::IniDocumentText::Trim(rhs.substr(4));
+				else if (rhs.starts_with(L"copy "))
+					rhs = Bunny::IniDocumentText::Trim(rhs.substr(5));
+				Bunny::MigotoCommandListParserText::StripUnlessNull(rhs);
+				return isOutputTargetText(rhs);
 			});
 		});
-	const bool callerOutputTracking = hasUnbindOutputsCall || std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
+	const bool callerOutputTracking = hasCallerOutputAction || std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
 		[](const auto &entry) { return entry.second.callerGraphics && entry.second.hasOutputAssignment; });
 	gDX12CallerOutputGeneration.store(callerOutputTracking ? gReloadGeneration : 0, std::memory_order_release);
 	const bool verboseOverlay = huntingKeys.verboseOverlay;
@@ -3196,7 +3252,8 @@ bool AppendActionToCompiledPlan(
 	const Bunny::CommandListAction &action,
 	DX12CompiledCommandListPlan *plan)
 {
-	if (!plan || action.phase != Bunny::CommandListActionPhase::Default)
+	if (!plan || action.phase != Bunny::CommandListActionPhase::Default ||
+		action.target.HasDynamicTarget() || action.sourceTarget || action.poolReference)
 		return false;
 
 	auto targetNeedsDescriptorBindings = [](const Bunny::CommandListTarget &target) {

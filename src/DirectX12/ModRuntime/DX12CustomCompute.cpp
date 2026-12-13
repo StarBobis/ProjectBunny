@@ -2274,8 +2274,7 @@ bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCom
 	if (!device || !list || destination.empty() || stage == Stage::Unknown)
 		return false;
 	const bool compute = stage == Stage::Compute;
-	const auto visibility = stage == Stage::Vertex ? D3D12_SHADER_VISIBILITY_VERTEX :
-		stage == Stage::Pixel ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_ALL;
+	const auto visibility = compute ? D3D12_SHADER_VISIBILITY_ALL : DX12ShaderStageAccess(stage).first;
 	std::vector<DX12CurrentShaderResourceBinding> bindings;
 	if (!DX12BindingTracker::GetCurrentShaderResourceBindings(
 			list, compute, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, &bindings))

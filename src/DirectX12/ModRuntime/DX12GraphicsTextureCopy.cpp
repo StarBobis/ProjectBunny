@@ -24,11 +24,73 @@ std::optional<DX12GraphicsTextureSource> DX12GraphicsTextureSource::Parse(const 
 		source.resource = std::move(text);
 		return source;
 	}
-	if (!Bunny::MigotoCommandListParser::ParseTarget(text, &source.target) ||
-		source.target.kind != Bunny::CommandListTargetKind::ShaderResource ||
-		(source.target.stage != Bunny::CommandListShaderStage::Pixel && source.target.stage != Bunny::CommandListShaderStage::Vertex))
+	if (!Bunny::MigotoCommandListParser::ParseTarget(text, &source.target, true, false))
+		return {};
+	const bool validTextureTarget =
+		(source.target.kind == Bunny::CommandListTargetKind::ShaderResource && Bunny::IsGraphicsShaderStage(source.target.stage)) ||
+		source.target.kind == Bunny::CommandListTargetKind::RenderTarget ||
+		source.target.kind == Bunny::CommandListTargetKind::DepthStencil ||
+		source.target.kind == Bunny::CommandListTargetKind::BackBuffer ||
+		source.target.kind == Bunny::CommandListTargetKind::IniParams ||
+		source.target.kind == Bunny::CommandListTargetKind::CursorMask ||
+		source.target.kind == Bunny::CommandListTargetKind::CursorColor;
+	if (!validTextureTarget)
 		return {};
 	return source;
+}
+
+bool DX12ResolveDynamicSlot(MigotoCommandVmUtils::State &vm, const Bunny::CommandListTarget &target,
+	const std::wstring &iniNamespace, uint32_t *outSlot)
+{
+	if (!outSlot)
+		return false;
+	if (!target.IsDynamicSlot()) {
+		*outSlot = target.slot;
+		return true;
+	}
+	const uint32_t limit = target.MaxSlotCount();
+	if (!limit)
+		return false;
+	auto context = vm.Context(iniNamespace);
+	context.requireDeclaredVariables = true;
+	using Parser = MigotoCommandVmUtils::ExpressionParser;
+	Parser parser(target.slotExpression, context, Parser::Mode::Validated);
+	const double value = parser.Parse();
+	if (!parser.ok || !std::isfinite(value) || value < 0.0)
+		return false;
+	const double truncated = std::trunc(value);
+	if (truncated >= static_cast<double>(limit))
+		return false;
+	*outSlot = static_cast<uint32_t>(truncated);
+	return true;
+}
+
+bool DX12ResolveSlotRange(MigotoCommandVmUtils::State &vm, const Bunny::CommandListTarget &target,
+	const std::wstring &iniNamespace, uint32_t *outFirst, uint32_t *outCount)
+{
+	if (!outFirst || !outCount || !target.IsRange())
+		return false;
+	const uint32_t limit = target.MaxSlotCount();
+	if (!limit)
+		return false;
+	auto context = vm.Context(iniNamespace);
+	context.requireDeclaredVariables = true;
+	using Parser = MigotoCommandVmUtils::ExpressionParser;
+	Parser startParser(target.rangeStartExpression, context, Parser::Mode::Validated);
+	const double start = startParser.Parse();
+	Parser endParser(target.rangeEndExpression, context, Parser::Mode::Validated);
+	const double end = endParser.Parse();
+	if (!startParser.ok || !endParser.ok || !std::isfinite(start) || !std::isfinite(end) ||
+		end < start || start < 0.0 || end >= static_cast<double>(limit))
+		return false;
+	const double low = std::trunc(start);
+	const double high = std::trunc(end);
+	const double length = high - low + 1.0;
+	if (length < 1.0 || length > static_cast<double>(limit))
+		return false;
+	*outFirst = static_cast<uint32_t>(low);
+	*outCount = static_cast<uint32_t>(length);
+	return true;
 }
 
 namespace {
@@ -160,4 +222,411 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 	list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 	return std::make_shared<DX12TextureView>(device, texture.Get(), view, heap.Get(), 0);
+}
+
+namespace {
+DXGI_FORMAT DepthFormatToSrvFormat(DXGI_FORMAT format)
+{
+	switch (format) {
+	case DXGI_FORMAT_D32_FLOAT:
+	case DXGI_FORMAT_R32_TYPELESS:
+		return DXGI_FORMAT_R32_FLOAT;
+	case DXGI_FORMAT_D16_UNORM:
+	case DXGI_FORMAT_R16_TYPELESS:
+		return DXGI_FORMAT_R16_UNORM;
+	case DXGI_FORMAT_D24_UNORM_S8_UINT:
+	case DXGI_FORMAT_R24G8_TYPELESS:
+		return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+	case DXGI_FORMAT_R32G8X24_TYPELESS:
+		return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+	default:
+		return format;
+	}
+}
+
+DXGI_FORMAT DepthFormatToTypelessBacking(DXGI_FORMAT format)
+{
+	switch (format) {
+	case DXGI_FORMAT_D32_FLOAT:            return DXGI_FORMAT_R32_TYPELESS;
+	case DXGI_FORMAT_D16_UNORM:            return DXGI_FORMAT_R16_TYPELESS;
+	case DXGI_FORMAT_D24_UNORM_S8_UINT:    return DXGI_FORMAT_R24G8_TYPELESS;
+	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32G8X24_TYPELESS;
+	default:                               return format;
+	}
+}
+
+std::shared_ptr<const DX12TextureView> UploadRgba8Texture2D(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	UINT width, UINT height, const std::vector<uint8_t> &rgba)
+{
+	if (!device || !width || !height || rgba.size() < size_t(width) * size_t(height) * 4u)
+		return {};
+	D3D12_RESOURCE_DESC desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = width;
+	desc.Height = height;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+	UINT numRows = 0;
+	UINT64 rowSize = 0, totalBytes = 0;
+	device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &numRows, &rowSize, &totalBytes);
+	if (!totalBytes)
+		return {};
+
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	defaultHeap.CreationNodeMask = defaultHeap.VisibleNodeMask = 1;
+	D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD };
+	uploadHeap.CreationNodeMask = uploadHeap.VisibleNodeMask = 1;
+	D3D12_RESOURCE_DESC upDesc{};
+	upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	upDesc.Width = totalBytes;
+	upDesc.Height = 1;
+	upDesc.DepthOrArraySize = 1;
+	upDesc.MipLevels = 1;
+	upDesc.SampleDesc.Count = 1;
+	upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+	Microsoft::WRL::ComPtr<ID3D12Resource> texture, upload;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture))) ||
+		FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))) ||
+		!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
+		return {};
+
+	void *mapped = nullptr;
+	D3D12_RANGE noRead{ 0, 0 };
+	if (FAILED(upload->Map(0, &noRead, &mapped)) || !mapped)
+		return {};
+	auto *dst = static_cast<uint8_t *>(mapped) + footprint.Offset;
+	for (UINT y = 0; y < height; ++y)
+		std::memcpy(dst + size_t(y) * footprint.Footprint.RowPitch, rgba.data() + size_t(y) * width * 4u, size_t(width) * 4u);
+	upload->Unmap(0, nullptr);
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+	srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srv.Texture2D.MipLevels = 1;
+	device->CreateShaderResourceView(texture.Get(), &srv, heap->GetCPUDescriptorHandleForHeapStart());
+
+	if (list && list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+		auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+		DX12RetainRecordedPipelineObject(list, state, texture.Get());
+		DX12RetainRecordedPipelineObject(list, state, upload.Get());
+		D3D12_TEXTURE_COPY_LOCATION copyDst{ texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION copySrc{};
+		copySrc.pResource = upload.Get();
+		copySrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		copySrc.PlacedFootprint = footprint;
+		DX12InternalReplayScope replay;
+		list->CopyTextureRegion(&copyDst, 0, 0, 0, &copySrc, nullptr);
+		const auto toRead = Transition(texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, DX12ModTextureReadState);
+		list->ResourceBarrier(1, &toRead);
+	} else {
+		std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts{ footprint };
+		if (!DX12DdsTextureLoadUtils::ExecuteTextureUpload(device, texture.Get(), upload.Get(), 1, layouts))
+			return {};
+	}
+	auto result = std::make_shared<DX12TextureView>(device, texture.Get(), srv, heap.Get(), 0);
+	result->fileUpload = upload;
+	return result;
+}
+}
+
+std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::CaptureIniParams(
+	ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64)
+{
+	if (!device)
+		return {};
+	const auto params = SnapshotDx12ElementIniParams();
+	const UINT texelCount = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+	const size_t byteSize = size_t(texelCount) * 4u * sizeof(float);
+
+	D3D12_RESOURCE_DESC desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+	desc.Width = texelCount;
+	desc.Height = 1;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+	UINT numRows = 0;
+	UINT64 rowSize = 0, totalBytes = 0;
+	device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &numRows, &rowSize, &totalBytes);
+	if (!totalBytes)
+		return {};
+
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	defaultHeap.CreationNodeMask = defaultHeap.VisibleNodeMask = 1;
+	D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD };
+	uploadHeap.CreationNodeMask = uploadHeap.VisibleNodeMask = 1;
+	D3D12_RESOURCE_DESC upDesc{};
+	upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	upDesc.Width = totalBytes;
+	upDesc.Height = 1;
+	upDesc.DepthOrArraySize = 1;
+	upDesc.MipLevels = 1;
+	upDesc.SampleDesc.Count = 1;
+	upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+	Microsoft::WRL::ComPtr<ID3D12Resource> texture, upload;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture))) ||
+		FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))) ||
+		!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
+		return {};
+
+	void *mapped = nullptr;
+	D3D12_RANGE noRead{ 0, 0 };
+	if (FAILED(upload->Map(0, &noRead, &mapped)) || !mapped)
+		return {};
+	std::memset(mapped, 0, static_cast<size_t>(totalBytes));
+	const size_t copyBytes = (std::min)(byteSize, params.size() * sizeof(float));
+	if (copyBytes)
+		std::memcpy(static_cast<uint8_t *>(mapped) + footprint.Offset, params.data(), copyBytes);
+	upload->Unmap(0, nullptr);
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+	srv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+	srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+	srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srv.Texture1D.MipLevels = 1;
+	device->CreateShaderResourceView(texture.Get(), &srv, heap->GetCPUDescriptorHandleForHeapStart());
+
+	if (list && list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+		auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+		DX12RetainRecordedPipelineObject(list, state, texture.Get());
+		DX12RetainRecordedPipelineObject(list, state, upload.Get());
+		D3D12_TEXTURE_COPY_LOCATION copyDst{ texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, { 0 } };
+		D3D12_TEXTURE_COPY_LOCATION copySrc{};
+		copySrc.pResource = upload.Get();
+		copySrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		copySrc.PlacedFootprint = footprint;
+		DX12InternalReplayScope replay;
+		list->CopyTextureRegion(&copyDst, 0, 0, 0, &copySrc, nullptr);
+		const auto toRead = Transition(texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_COPY_DEST, DX12ModTextureReadState);
+		list->ResourceBarrier(1, &toRead);
+	} else {
+		std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts{ footprint };
+		if (!DX12DdsTextureLoadUtils::ExecuteTextureUpload(device, texture.Get(), upload.Get(), 1, layouts))
+			return {};
+	}
+	auto result = std::make_shared<DX12TextureView>(device, texture.Get(), srv, heap.Get(), 0);
+	result->fileUpload = upload;
+	return result;
+}
+
+std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::CaptureCursor(
+	ID3D12Device *device, ID3D12GraphicsCommandList *list, bool color)
+{
+	if (!device)
+		return {};
+	CURSORINFO ci{};
+	ci.cbSize = sizeof(ci);
+	HCURSOR cursor = nullptr;
+	if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor)
+		cursor = ci.hCursor;
+	if (!cursor)
+		cursor = LoadCursorW(nullptr, IDC_ARROW);
+	if (!cursor)
+		return {};
+	ICONINFO ii{};
+	if (!GetIconInfo(cursor, &ii))
+		return {};
+	HBITMAP bitmap = color ? ii.hbmColor : ii.hbmMask;
+	std::shared_ptr<const DX12TextureView> result;
+	if (bitmap) {
+		BITMAP bm{};
+		if (GetObjectW(bitmap, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
+			const UINT width = static_cast<UINT>(bm.bmWidth);
+			const UINT height = static_cast<UINT>(bm.bmHeight);
+			BITMAPINFO bmi{};
+			bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+			bmi.bmiHeader.biWidth = bm.bmWidth;
+			bmi.bmiHeader.biHeight = -bm.bmHeight; // top-down
+			bmi.bmiHeader.biPlanes = 1;
+			bmi.bmiHeader.biBitCount = 32;
+			bmi.bmiHeader.biCompression = BI_RGB;
+			std::vector<uint8_t> pixels(size_t(width) * size_t(height) * 4u, 0);
+			HDC dc = GetDC(nullptr);
+			if (dc) {
+				if (GetDIBits(dc, bitmap, 0, height, pixels.data(), &bmi, DIB_RGB_COLORS)) {
+					for (size_t i = 0; i + 3 < pixels.size(); i += 4)
+						std::swap(pixels[i], pixels[i + 2]); // BGRA -> RGBA
+					result = UploadRgba8Texture2D(device, list, width, height, pixels);
+				}
+				ReleaseDC(nullptr, dc);
+			}
+		}
+	}
+	if (ii.hbmColor)
+		DeleteObject(ii.hbmColor);
+	if (ii.hbmMask)
+		DeleteObject(ii.hbmMask);
+	return result;
+}
+
+std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadBackBuffer(
+	ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64, bool copy)
+{
+	if (!device)
+		return {};
+	Microsoft::WRL::ComPtr<ID3D12Resource> backBuffer;
+	if (!DX12RuntimeState::AcquireCurrentBackBuffer(&backBuffer) || !backBuffer)
+		return {};
+	Microsoft::WRL::ComPtr<ID3D12Device> owner;
+	if (FAILED(backBuffer->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != device)
+		return {};
+	auto desc = backBuffer->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+		return {};
+	if (!copy) {
+		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+		if (!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
+			return {};
+		const auto view = DX12DefaultTextureSrv(desc);
+		device->CreateShaderResourceView(backBuffer.Get(), &view, heap->GetCPUDescriptorHandleForHeapStart());
+		return std::make_shared<DX12TextureView>(device, backBuffer.Get(), view, heap.Get(), 0);
+	}
+	if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+		return {};
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+	if (!state || !state->independentComputeAllowed)
+		return {};
+	D3D12_RESOURCE_STATES before = D3D12_RESOURCE_STATE_PRESENT;
+	D3D12_RESOURCE_DIMENSION dim = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+	const UINT64 alloc = DX12TrackedResourceGeneration(backBuffer.Get(), dim);
+	if (!alloc || !state->capturedTextureStates.Find(alloc, 0, before)) {
+		// If the backbuffer is currently bound as an RTV on this recording, its state is RENDER_TARGET.
+		if (const auto &meta = state->callerOutputs.Metadata()) {
+			for (UINT i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+				if ((*meta)[i].tracked && (*meta)[i].retainedResource.get() == backBuffer.Get()) {
+					before = D3D12_RESOURCE_STATE_RENDER_TARGET;
+					break;
+				}
+			}
+		}
+	}
+	desc.Alignment = 0;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+	desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+	D3D12_HEAP_PROPERTIES props{ D3D12_HEAP_TYPE_DEFAULT };
+	props.CreationNodeMask = props.VisibleNodeMask = 1;
+	Microsoft::WRL::ComPtr<ID3D12Resource> copyTex;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	if (FAILED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&copyTex))) ||
+		!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
+		return {};
+	const auto view = DX12DefaultTextureSrv(desc);
+	device->CreateShaderResourceView(copyTex.Get(), &view, heap->GetCPUDescriptorHandleForHeapStart());
+	DX12RetainRecordedPipelineObject(list, state, backBuffer.Get());
+	DX12RetainRecordedPipelineObject(list, state, copyTex.Get());
+	DX12InternalReplayScope replay;
+	if (!(before & D3D12_RESOURCE_STATE_COPY_SOURCE)) {
+		const auto toSrc = Transition(backBuffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		list->ResourceBarrier(1, &toSrc);
+	}
+	list->CopyResource(copyTex.Get(), backBuffer.Get());
+	std::vector<D3D12_RESOURCE_BARRIER> afterBarriers;
+	if (!(before & D3D12_RESOURCE_STATE_COPY_SOURCE))
+		afterBarriers.push_back(Transition(backBuffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, before));
+	afterBarriers.push_back(Transition(copyTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, DX12ModTextureReadState));
+	list->ResourceBarrier(static_cast<UINT>(afterBarriers.size()), afterBarriers.data());
+	return std::make_shared<DX12TextureView>(device, copyTex.Get(), view, heap.Get(), 0);
+}
+
+std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadOutputTarget(
+	ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12OutputDescriptor &output,
+	bool isDepth, bool copy, UINT64)
+{
+	if (!device || !output.tracked || !output.retainedResource)
+		return {};
+	ID3D12Resource *sourceRes = output.retainedResource.get();
+	Microsoft::WRL::ComPtr<ID3D12Device> owner;
+	if (FAILED(sourceRes->GetDevice(IID_PPV_ARGS(&owner))) || owner.Get() != device)
+		return {};
+	auto srcDesc = sourceRes->GetDesc();
+	if (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		return {};
+	const DXGI_FORMAT viewFormat = isDepth ? DepthFormatToSrvFormat(srcDesc.Format) :
+		(output.descriptor.viewFormat ? static_cast<DXGI_FORMAT>(output.descriptor.viewFormat) : srcDesc.Format);
+	auto makeSrv = [&](const D3D12_RESOURCE_DESC &d) {
+		auto v = DX12DefaultTextureSrv(d);
+		v.Format = viewFormat;
+		return v;
+	};
+	if (!copy) {
+		if (srcDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+			return {};
+		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+		if (!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
+			return {};
+		const auto view = makeSrv(srcDesc);
+		device->CreateShaderResourceView(sourceRes, &view, heap->GetCPUDescriptorHandleForHeapStart());
+		D3D12_RESOURCE_DIMENSION dim = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+		const UINT64 alloc = DX12TrackedResourceGeneration(sourceRes, dim);
+		return std::make_shared<DX12TextureView>(device, sourceRes, view, heap.Get(), alloc);
+	}
+	if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+		return {};
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+	if (!state || !state->independentComputeAllowed)
+		return {};
+	D3D12_RESOURCE_STATES before = isDepth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+	D3D12_RESOURCE_DIMENSION dim = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+	const UINT64 alloc = DX12TrackedResourceGeneration(sourceRes, dim);
+	if (alloc) {
+		D3D12_RESOURCE_STATES tracked{};
+		if (state->capturedTextureStates.Find(alloc, 0, tracked))
+			before = tracked;
+	}
+	auto dstDesc = srcDesc;
+	dstDesc.Alignment = 0;
+	dstDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+	if (isDepth) {
+		dstDesc.Format = DepthFormatToTypelessBacking(srcDesc.Format);
+		dstDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+	} else {
+		dstDesc.Flags = dstDesc.SampleDesc.Count == 1 ? D3D12_RESOURCE_FLAG_NONE :
+			(dstDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+	}
+	D3D12_HEAP_PROPERTIES props{ D3D12_HEAP_TYPE_DEFAULT };
+	props.CreationNodeMask = props.VisibleNodeMask = 1;
+	Microsoft::WRL::ComPtr<ID3D12Resource> copyTex;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+	if (FAILED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &dstDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&copyTex))) ||
+		!DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
+		return {};
+	const auto view = makeSrv(dstDesc);
+	device->CreateShaderResourceView(copyTex.Get(), &view, heap->GetCPUDescriptorHandleForHeapStart());
+	DX12RetainRecordedPipelineObject(list, state, sourceRes);
+	DX12RetainRecordedPipelineObject(list, state, copyTex.Get());
+	DX12InternalReplayScope replay;
+	if (!(before & D3D12_RESOURCE_STATE_COPY_SOURCE)) {
+		const auto toSrc = Transition(sourceRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		list->ResourceBarrier(1, &toSrc);
+	}
+	list->CopyResource(copyTex.Get(), sourceRes);
+	std::vector<D3D12_RESOURCE_BARRIER> afterBarriers;
+	if (!(before & D3D12_RESOURCE_STATE_COPY_SOURCE))
+		afterBarriers.push_back(Transition(sourceRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, before));
+	afterBarriers.push_back(Transition(copyTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, DX12ModTextureReadState));
+	list->ResourceBarrier(static_cast<UINT>(afterBarriers.size()), afterBarriers.data());
+	return std::make_shared<DX12TextureView>(device, copyTex.Get(), view, heap.Get(), 0);
 }

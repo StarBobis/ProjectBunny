@@ -547,8 +547,25 @@ enum class CommandListTargetKind
 	ConstantBuffer,
 	ShaderResource,
 	UnorderedAccessView,
-	This
+	This,
+	RenderTarget,
+	DepthStencil,
+	StreamOutput,
+	BackBuffer,
+	IniParams,
+	CursorMask,
+	CursorColor,
+	PoolRange
 };
+
+inline bool IsGraphicsShaderStage(CommandListShaderStage stage)
+{
+	return stage == CommandListShaderStage::Vertex ||
+		stage == CommandListShaderStage::Hull ||
+		stage == CommandListShaderStage::Domain ||
+		stage == CommandListShaderStage::Geometry ||
+		stage == CommandListShaderStage::Pixel;
+}
 
 class CommandListTarget
 {
@@ -556,6 +573,27 @@ public:
 	CommandListTargetKind kind = CommandListTargetKind::Unknown;
 	CommandListShaderStage stage = CommandListShaderStage::Unknown;
 	uint32_t slot = 0;
+	std::wstring slotExpression;
+	std::wstring rangeStartExpression;
+	std::wstring rangeEndExpression;
+	std::wstring poolName;
+
+	bool IsDynamicSlot() const { return !slotExpression.empty(); }
+	bool IsRange() const { return !rangeStartExpression.empty() && !rangeEndExpression.empty(); }
+	bool HasDynamicTarget() const { return IsDynamicSlot() || IsRange() || !poolName.empty(); }
+
+	uint32_t MaxSlotCount() const
+	{
+		switch (kind) {
+		case CommandListTargetKind::RenderTarget:        return 8u;
+		case CommandListTargetKind::VertexBuffer:        return 32u;
+		case CommandListTargetKind::StreamOutput:        return 4u;
+		case CommandListTargetKind::ShaderResource:      return 128u;
+		case CommandListTargetKind::UnorderedAccessView: return 64u;
+		case CommandListTargetKind::ConstantBuffer:      return 14u;
+		default:                                         return 0u;
+		}
+	}
 };
 
 enum class CommandListActionKind
@@ -586,6 +624,9 @@ enum class CommandListActionKind
 	SetConstantBuffer,
 	SetShaderResource,
 	SetUnorderedAccessView,
+	SetRenderTarget,
+	SetDepthStencil,
+	SetStreamOutput,
 	SetShader,
 	SetShaderConstant,
 	SetRenderState,
@@ -687,6 +728,8 @@ public:
 	std::shared_ptr<const NamedResourceDump> dump;
 	std::shared_ptr<const BufferRegionCopy> bufferRegion;
 	std::shared_ptr<const TexturePoolReference> poolReference;
+	std::optional<CommandListTarget> sourceTarget;
+	bool sourceCopy = false;
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
@@ -847,7 +890,8 @@ class MigotoCommandListParser
 public:
 	static bool ParseSectionAction(const IniEntry &entry, CommandListAction &action, const std::wstring &section = {},
 		const IniDocument *ini = nullptr);
-	static bool ParseTarget(const std::wstring &text, CommandListTarget *target);
+	static bool ParseTarget(const std::wstring &text, CommandListTarget *target,
+		bool allowSourceOnly = false, bool allowRange = false);
 	static bool ParseActionFromRawLine(const std::wstring &rawLine, CommandListAction *action);
 	static bool ParseActionFromEntry(
 		const std::wstring &key, const std::wstring &value, CommandListAction *action, const IniEntry *entry = nullptr,
@@ -972,19 +1016,15 @@ static bool ParseShaderStagePrefix(
 	if (!MigotoIniCommandListUtils::ParseShaderStagePrefix(text, prefixLength, &parsedStage))
 		return false;
 
-	if (parsedStage == L'v') {
-		*stage = CommandListShaderStage::Vertex;
-		return true;
+	switch (parsedStage) {
+	case L'v': *stage = CommandListShaderStage::Vertex;   return true;
+	case L'h': *stage = CommandListShaderStage::Hull;     return true;
+	case L'd': *stage = CommandListShaderStage::Domain;   return true;
+	case L'g': *stage = CommandListShaderStage::Geometry; return true;
+	case L'p': *stage = CommandListShaderStage::Pixel;    return true;
+	case L'c': *stage = CommandListShaderStage::Compute;  return true;
+	default: return false;
 	}
-	if (parsedStage == L'p') {
-		*stage = CommandListShaderStage::Pixel;
-		return true;
-	}
-	if (parsedStage == L'c') {
-		*stage = CommandListShaderStage::Compute;
-		return true;
-	}
-	return false;
 }
 
 // Store reads the underlying buffer and can address every DX11 shader stage.
@@ -1066,19 +1106,116 @@ static void ResolveCommandListVector(
 
 };
 
-inline bool MigotoCommandListParser::ParseTarget(const std::wstring &text, CommandListTarget *target)
+inline bool MigotoCommandListParser::ParseTarget(
+	const std::wstring &text, CommandListTarget *target, bool allowSourceOnly, bool allowRange)
 {
 	if (!target)
 		return false;
 	*target = CommandListTarget();
 
-	std::wstring value = IniDocumentText::ToLower(IniDocumentText::Trim(text));
+	const std::wstring trimmed = IniDocumentText::Trim(text);
+	if (trimmed.empty())
+		return false;
+
+	// Dynamic slot [expr] or slot range [start:end] (DX11 ParseTargetSlotExpression parity).
+	const size_t open = trimmed.find(L'[');
+	if (open != std::wstring::npos && trimmed.back() == L']') {
+		const std::wstring prefix = IniDocumentText::ToLower(trimmed.substr(0, open));
+		const std::wstring inner = IniDocumentText::Trim(trimmed.substr(open + 1, trimmed.size() - open - 2));
+		if (inner.empty())
+			return false;
+
+		CommandListTargetKind dynKind = CommandListTargetKind::Unknown;
+		CommandListShaderStage dynStage = CommandListShaderStage::Unknown;
+		bool rangeAllowed = false;
+
+		if (prefix == L"o") {
+			dynKind = CommandListTargetKind::RenderTarget;
+		} else if (prefix == L"vb") {
+			dynKind = CommandListTargetKind::VertexBuffer;
+		} else if (prefix == L"so") {
+			dynKind = CommandListTargetKind::StreamOutput;
+		} else {
+			size_t prefixLength = 0;
+			if (MigotoCommandListParserText::ParseShaderStagePrefix(prefix, &prefixLength, &dynStage)) {
+				const std::wstring suffix = prefix.substr(prefixLength);
+				if (suffix == L"t") {
+					dynKind = CommandListTargetKind::ShaderResource;
+					rangeAllowed = true;
+				} else if (suffix == L"cb") {
+					dynKind = CommandListTargetKind::ConstantBuffer;
+					rangeAllowed = true;
+				} else if (suffix == L"u" && (dynStage == CommandListShaderStage::Pixel || dynStage == CommandListShaderStage::Compute)) {
+					dynKind = CommandListTargetKind::UnorderedAccessView;
+					rangeAllowed = true;
+				}
+			}
+		}
+		if (dynKind == CommandListTargetKind::Unknown)
+			return false;
+
+		const size_t colon = inner.find(L':');
+		using Parser = MigotoCommandVmUtils::ExpressionParser;
+		if (colon == std::wstring::npos) {
+			if (!Parser::ValidSyntax(inner))
+				return false;
+			target->kind = dynKind;
+			target->stage = dynStage;
+			target->slotExpression = inner;
+			return true;
+		}
+		if (!allowRange || !rangeAllowed || inner.find(L':', colon + 1) != std::wstring::npos)
+			return false;
+		const std::wstring startExpr = IniDocumentText::Trim(inner.substr(0, colon));
+		const std::wstring endExpr = IniDocumentText::Trim(inner.substr(colon + 1));
+		if (startExpr.empty() || endExpr.empty() || !Parser::ValidSyntax(startExpr) || !Parser::ValidSyntax(endExpr))
+			return false;
+		target->kind = dynKind;
+		target->stage = dynStage;
+		target->rangeStartExpression = startExpr;
+		target->rangeEndExpression = endExpr;
+		return true;
+	}
+
+	std::wstring value = IniDocumentText::ToLower(trimmed);
 	if (value == L"ib") {
 		target->kind = CommandListTargetKind::IndexBuffer;
 		return true;
 	}
+	if (value == L"od") {
+		target->kind = CommandListTargetKind::DepthStencil;
+		return true;
+	}
+	if (allowSourceOnly) {
+		if (value == L"bb" || value == L"r_bb" || value == L"f_bb") {
+			target->kind = CommandListTargetKind::BackBuffer;
+			return true;
+		}
+		if (value == L"iniparams") {
+			target->kind = CommandListTargetKind::IniParams;
+			return true;
+		}
+		if (value == L"cursor_mask") {
+			target->kind = CommandListTargetKind::CursorMask;
+			return true;
+		}
+		if (value == L"cursor_color") {
+			target->kind = CommandListTargetKind::CursorColor;
+			return true;
+		}
+	}
 
 	uint32_t slot = 0;
+	if (value.size() == 2 && value[0] == L'o' && value[1] >= L'0' && value[1] <= L'7') {
+		target->kind = CommandListTargetKind::RenderTarget;
+		target->slot = static_cast<uint32_t>(value[1] - L'0');
+		return true;
+	}
+	if (value.size() == 3 && value[0] == L's' && value[1] == L'o' && value[2] >= L'0' && value[2] <= L'3') {
+		target->kind = CommandListTargetKind::StreamOutput;
+		target->slot = static_cast<uint32_t>(value[2] - L'0');
+		return true;
+	}
 	if (MigotoCommandListParserText::ParseVertexBufferTarget(value, &slot)) {
 		target->kind = CommandListTargetKind::VertexBuffer;
 		target->slot = slot;
@@ -1392,11 +1529,33 @@ inline bool ParseTexturePoolReference(const std::wstring &key, const ResourceRef
 	reference.unlessNull = options.unlessNull;
 	if (!ParseTexturePoolOperand(key, iniNamespace, reference.destination, ini, true))
 		return false;
-	if (!Text::EqualsI(options.source, L"null") && (!options.reference ||
-		!ParseTexturePoolOperand(options.source, iniNamespace, reference.source, ini)))
+	if (!Text::EqualsI(options.source, L"null")) {
+		if (options.reference && ParseTexturePoolOperand(options.source, iniNamespace, reference.source, ini)) {
+			if (reference.destination.rangeEnd.empty() != reference.source.rangeEnd.empty())
+				return false;
+		} else {
+			// Allow PoolName[a:b] = [ref|copy] ps-t[0:2] or PoolName[$i] = [ref|copy] ps-t[$j] / o0 / bb / etc.
+			std::wstring srcText = options.source;
+			bool copyOp = false;
+			if (!options.reference && Text::StartsWithI(srcText, L"copy ")) {
+				copyOp = true;
+				srcText = IniDocumentText::Trim(srcText.substr(5));
+			} else if (!options.reference) {
+				copyOp = true;
+			}
+			CommandListTarget srcTarget;
+			if (!MigotoCommandListParser::ParseTarget(srcText, &srcTarget, true, true))
+				return false;
+			if (!reference.destination.rangeEnd.empty() && !srcTarget.IsRange())
+				return false;
+			if (reference.destination.rangeEnd.empty() && srcTarget.IsRange())
+				return false;
+			action.sourceTarget = std::move(srcTarget);
+			action.sourceCopy = copyOp;
+		}
+	} else if (!reference.destination.rangeEnd.empty()) {
 		return false;
-	if (reference.destination.rangeEnd.empty() != reference.source.rangeEnd.empty())
-		return false;
+	}
 	action.kind = CommandListActionKind::ResourceAssignment;
 	action.resource = key;
 	action.poolReference = std::make_shared<const TexturePoolReference>(std::move(reference));
@@ -1615,7 +1774,28 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 			action->target.kind = CommandListTargetKind::This;
 			return true;
 		}
-		return MigotoCommandListParser::ParseTarget(value, &action->target);
+		if (MigotoCommandListParser::ParseTarget(value, &action->target, false, true))
+			return true;
+		if (MigotoCommandListParserText::StartsWithI(value, L"Pool")) {
+			TexturePoolOperand poolOp;
+			const std::wstring ns = entry ? entry->iniNamespace : L"";
+			if (ParseTexturePoolOperand(value, ns, poolOp, ini, false) && !poolOp.allSlots) {
+				action->target = CommandListTarget();
+				action->target.kind = CommandListTargetKind::PoolRange;
+				action->target.poolName = poolOp.name;
+				if (!poolOp.rangeEnd.empty()) {
+					action->target.rangeStartExpression = poolOp.index;
+					action->target.rangeEndExpression = poolOp.rangeEnd;
+				} else if (!poolOp.index.empty()) {
+					action->target.slotExpression = poolOp.index;
+				}
+				TexturePoolReference ref;
+				ref.source = std::move(poolOp);
+				action->poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
+				return true;
+			}
+		}
+		return false;
 	}
 
 	if (key == L"handling") {
@@ -1743,11 +1923,6 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return true;
 	}
 
-	if (MigotoCommandListParserText::IsRenderStateKey(key)) {
-		action->kind = CommandListActionKind::SetRenderState;
-		return true;
-	}
-
 	if (key == L"this") {
 		// Deferred "replace the matched this-texture" assignment. Kept out
 		// of ParseTarget because "this" names no fixed register: it resolves
@@ -1757,8 +1932,9 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return !action->resource.empty();
 	}
 
+	const std::wstring targetKey = entry ? IniDocumentText::Trim(entry->key) : key;
 	CommandListTarget target;
-	if (MigotoCommandListParser::ParseTarget(key, &target)) {
+	if (MigotoCommandListParser::ParseTarget(targetKey, &target, false, true)) {
 		switch (target.kind) {
 		case CommandListTargetKind::IndexBuffer:
 			action->kind = CommandListActionKind::SetIndexBuffer;
@@ -1775,15 +1951,69 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		case CommandListTargetKind::UnorderedAccessView:
 			action->kind = CommandListActionKind::SetUnorderedAccessView;
 			break;
+		case CommandListTargetKind::RenderTarget:
+			action->kind = CommandListActionKind::SetRenderTarget;
+			break;
+		case CommandListTargetKind::DepthStencil:
+			action->kind = CommandListActionKind::SetDepthStencil;
+			break;
+		case CommandListTargetKind::StreamOutput:
+			action->kind = CommandListActionKind::SetStreamOutput;
+			break;
 		default:
 			return false;
 		}
 		action->target = target;
 		action->resource = value;
-		if (target.kind == CommandListTargetKind::ShaderResource && (target.stage == CommandListShaderStage::Pixel ||
-			target.stage == CommandListShaderStage::Vertex || target.stage == CommandListShaderStage::Compute))
+		if (target.kind == CommandListTargetKind::ShaderResource ||
+		    target.kind == CommandListTargetKind::ConstantBuffer ||
+		    target.kind == CommandListTargetKind::UnorderedAccessView ||
+		    target.kind == CommandListTargetKind::RenderTarget ||
+		    target.kind == CommandListTargetKind::DepthStencil ||
+		    target.kind == CommandListTargetKind::StreamOutput) {
 			action->preserveSrvOnNull = MigotoCommandListParserText::StripUnlessNull(action->resource);
-		return !action->resource.empty();
+		}
+		if (action->resource.empty())
+			return false;
+		// Check if RHS is a Pool operand (single or range) or a pipeline/special source target (fixed, dynamic, or range).
+		std::wstring rhs = IniDocumentText::Trim(action->resource);
+		bool rhsCopy = false;
+		bool rhsRef = false;
+		if (MigotoCommandListParserText::StartsWithI(rhs, L"ref ")) {
+			rhsRef = true;
+			rhs = IniDocumentText::Trim(rhs.substr(4));
+		} else if (MigotoCommandListParserText::StartsWithI(rhs, L"copy ")) {
+			rhsCopy = true;
+			rhs = IniDocumentText::Trim(rhs.substr(5));
+		}
+		if (MigotoCommandListParserText::StartsWithI(rhs, L"Pool")) {
+			TexturePoolOperand poolOp;
+			const std::wstring ns = entry ? entry->iniNamespace : L"";
+			if (ParseTexturePoolOperand(rhs, ns, poolOp, ini, false) && !poolOp.allSlots) {
+				if (!target.IsRange() && !poolOp.rangeEnd.empty())
+					return false;
+				TexturePoolReference ref;
+				ref.source = std::move(poolOp);
+				ref.unlessNull = action->preserveSrvOnNull;
+				action->poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
+				action->sourceCopy = rhsCopy || !rhsRef;
+				return true;
+			}
+		}
+		CommandListTarget srcTarget;
+		if (MigotoCommandListParser::ParseTarget(rhs, &srcTarget, true, true)) {
+			if (!target.IsRange() && srcTarget.IsRange())
+				return false;
+			action->sourceTarget = std::move(srcTarget);
+			action->sourceCopy = rhsCopy;
+			return true;
+		}
+		return true;
+	}
+
+	if (MigotoCommandListParserText::IsRenderStateKey(key)) {
+		action->kind = CommandListActionKind::SetRenderState;
+		return true;
 	}
 	return false;
 }
@@ -1853,8 +2083,13 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	         action->kind == CommandListActionKind::SetConstantBuffer ||
 	         action->kind == CommandListActionKind::SetShaderResource ||
 	         action->kind == CommandListActionKind::SetUnorderedAccessView ||
-	         action->kind == CommandListActionKind::SetThisResource)
-		action->resource = MigotoCommandListParserText::ResolveResourceReference(action->resource, iniNamespace);
+	         action->kind == CommandListActionKind::SetRenderTarget ||
+	         action->kind == CommandListActionKind::SetDepthStencil ||
+	         action->kind == CommandListActionKind::SetStreamOutput ||
+	         action->kind == CommandListActionKind::SetThisResource) {
+		if (!action->sourceTarget && !action->poolReference)
+			action->resource = MigotoCommandListParserText::ResolveResourceReference(action->resource, iniNamespace);
+	}
 	else if (action->kind == CommandListActionKind::ResourceAssignment) {
 		// The assignment key is itself a resource name (or an absolute
 		// namespaced one); resolve it so the registration and the lookup
@@ -3176,6 +3411,7 @@ public:
 	bool hasByteWidth = false;
 	// Without a recognized flag, keep automatic UAV selection and the legacy RW-only clear rule.
 	std::optional<bool> bufferUavBinding;
+	uint32_t bindFlagsMask = 0;
 	bool recordingComputeResource = false;
 	bool publishRecordingComputeBuffer = false;
 	bool fullWriteComputeBuffer = false;
@@ -3268,7 +3504,7 @@ public:
 class MigotoResourceParserText
 {
 public:
-	static std::optional<bool> ParseBufferUavBinding(const IniEntry &entry, std::vector<std::wstring> &warnings)
+	static std::optional<uint32_t> ParseBindFlagsMask(const IniEntry &entry, std::vector<std::wstring> &warnings)
 	{
 		using Bind = CustomResourceBindFlags;
 		Bind flags = Bind::INVALID;
@@ -3285,10 +3521,17 @@ public:
 					L" unknown bind_flags option: " + name);
 			flags |= flag;
 		}
-		// DX11 replaces inferred bindings only when at least one option was recognized.
 		if (flags == Bind::INVALID)
 			return {};
-		return (flags & Bind::UNORDERED_ACCESS) != 0;
+		return static_cast<uint32_t>(flags);
+	}
+
+	static std::optional<bool> ParseBufferUavBinding(const IniEntry &entry, std::vector<std::wstring> &warnings)
+	{
+		const auto mask = ParseBindFlagsMask(entry, warnings);
+		if (!mask)
+			return {};
+		return (*mask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
 	}
 
 static bool ParseUInt(const std::wstring &text, uint32_t *value)
@@ -3511,9 +3754,13 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 			}
 		} else {
 			if (const auto *flags = section.FindFirstSetting(L"bind_flags")) {
-				const auto type = IniDocumentText::ToLower(config.type);
-				if (type == L"buffer" || type == L"structuredbuffer" || type == L"rwbuffer" || type == L"rwstructuredbuffer")
-					config.bufferUavBinding = MigotoResourceParserText::ParseBufferUavBinding(*flags, warnings);
+				const auto parsedMask = MigotoResourceParserText::ParseBindFlagsMask(*flags, warnings);
+				if (parsedMask) {
+					config.bindFlagsMask = *parsedMask;
+					const auto type = IniDocumentText::ToLower(config.type);
+					if (type == L"buffer" || type == L"structuredbuffer" || type == L"rwbuffer" || type == L"rwstructuredbuffer")
+						config.bufferUavBinding = (*parsedMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
+				}
 			}
 			resources[section.name] = std::move(config);
 		}

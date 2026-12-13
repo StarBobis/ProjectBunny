@@ -92,19 +92,11 @@ public:
 		if (lower.size() < 3 || lower[2] != L'-')
 			return false;
 
-		if (lower[0] == L'v' && lower[1] == L's') {
+		if (lower[1] == L's' &&
+			(lower[0] == L'v' || lower[0] == L'h' || lower[0] == L'd' ||
+			 lower[0] == L'g' || lower[0] == L'p' || lower[0] == L'c')) {
 			*prefixLength = 3;
-			*stagePrefix = L'v';
-			return true;
-		}
-		if (lower[0] == L'p' && lower[1] == L's') {
-			*prefixLength = 3;
-			*stagePrefix = L'p';
-			return true;
-		}
-		if (lower[0] == L'c' && lower[1] == L's') {
-			*prefixLength = 3;
-			*stagePrefix = L'c';
+			*stagePrefix = lower[0];
 			return true;
 		}
 		return false;

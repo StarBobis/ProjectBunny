@@ -2150,12 +2150,8 @@ void FillSyntheticTextureBinding(
 	*binding = DX12CurrentShaderResourceBinding();
 	binding->shaderRegister = target.slot;
 	binding->registerSpace = 0;
-	binding->shaderVisibility =
-		target.stage == Bunny::CommandListShaderStage::Vertex ?
-			D3D12_SHADER_VISIBILITY_VERTEX :
-		target.stage == Bunny::CommandListShaderStage::Pixel ?
-			D3D12_SHADER_VISIBILITY_PIXEL :
-			D3D12_SHADER_VISIBILITY_ALL;
+	binding->shaderVisibility = target.stage == Bunny::CommandListShaderStage::Compute ?
+		D3D12_SHADER_VISIBILITY_ALL : DX12ShaderStageAccess(target.stage).first;
 	if (!resource)
 		return;
 	binding->hasDescriptor = true;
@@ -2375,31 +2371,28 @@ void AppendResolvedBindingsToDescriptorTextureOverrideCache(
 				matchesByTarget);
 			continue;
 		}
-		if (resolved.binding.shaderVisibility == D3D12_SHADER_VISIBILITY_VERTEX ||
-			resolved.binding.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL) {
-			AppendGraphicsSrvTextureOverrideCandidatesForTarget(
-				snapshot,
-				resolved,
-				DX12TextureOverrideTargetCacheKey{
-					static_cast<uint32_t>(kind),
-					static_cast<uint32_t>(Bunny::CommandListShaderStage::Vertex),
-					resolved.binding.shaderRegister
-				},
-				allowedSectionIds,
-				matchesByTarget);
-		}
-		if (resolved.binding.shaderVisibility == D3D12_SHADER_VISIBILITY_PIXEL ||
-			resolved.binding.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL) {
-			AppendGraphicsSrvTextureOverrideCandidatesForTarget(
-				snapshot,
-				resolved,
-				DX12TextureOverrideTargetCacheKey{
-					static_cast<uint32_t>(kind),
-					static_cast<uint32_t>(Bunny::CommandListShaderStage::Pixel),
-					resolved.binding.shaderRegister
-				},
-				allowedSectionIds,
-				matchesByTarget);
+		static constexpr Bunny::CommandListShaderStage kGraphicsStages[] = {
+			Bunny::CommandListShaderStage::Vertex,
+			Bunny::CommandListShaderStage::Hull,
+			Bunny::CommandListShaderStage::Domain,
+			Bunny::CommandListShaderStage::Geometry,
+			Bunny::CommandListShaderStage::Pixel,
+		};
+		for (const Bunny::CommandListShaderStage stage : kGraphicsStages) {
+			const auto vis = DX12ShaderStageAccess(stage).first;
+			if (resolved.binding.shaderVisibility == vis ||
+				resolved.binding.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL) {
+				AppendGraphicsSrvTextureOverrideCandidatesForTarget(
+					snapshot,
+					resolved,
+					DX12TextureOverrideTargetCacheKey{
+						static_cast<uint32_t>(kind),
+						static_cast<uint32_t>(stage),
+						resolved.binding.shaderRegister
+					},
+					allowedSectionIds,
+					matchesByTarget);
+			}
 		}
 	}
 }
@@ -2420,12 +2413,8 @@ void FillSyntheticBufferBinding(
 	*binding = DX12CurrentShaderResourceBinding();
 	binding->shaderRegister = target.slot;
 	binding->registerSpace = 0;
-	binding->shaderVisibility =
-		target.stage == Bunny::CommandListShaderStage::Vertex ?
-			D3D12_SHADER_VISIBILITY_VERTEX :
-		target.stage == Bunny::CommandListShaderStage::Pixel ?
-			D3D12_SHADER_VISIBILITY_PIXEL :
-			D3D12_SHADER_VISIBILITY_ALL;
+	binding->shaderVisibility = target.stage == Bunny::CommandListShaderStage::Compute ?
+		D3D12_SHADER_VISIBILITY_ALL : DX12ShaderStageAccess(target.stage).first;
 	if (!resource)
 		return;
 	binding->hasDescriptor = true;

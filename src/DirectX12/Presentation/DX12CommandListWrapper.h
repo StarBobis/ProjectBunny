@@ -1387,12 +1387,16 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (!DX12InternalReplayState::IsActive() && StartSlot <= D3D12_SO_BUFFER_SLOT_COUNT &&
 				NumViews <= D3D12_SO_BUFFER_SLOT_COUNT - StartSlot) {
 				for (UINT i = 0; i < NumViews; ++i) {
-					const UINT bit = 1u << (StartSlot + i);
+					const UINT slot = StartSlot + i;
+					const UINT bit = 1u << slot;
 					if (pViews && pViews[i].BufferLocation) {
 						mRuntimeState.streamOutputMask |= bit;
+						mRuntimeState.streamOutputViews[slot] = pViews[i];
 						InvalidateIaSamples();
-					} else
+					} else {
 						mRuntimeState.streamOutputMask &= ~bit;
+						mRuntimeState.streamOutputViews[slot] = {};
+					}
 				}
 			}
 			mCommandList->SOSetTargets(StartSlot, NumViews, pViews);

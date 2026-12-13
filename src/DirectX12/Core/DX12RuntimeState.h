@@ -5,6 +5,7 @@
 #include "DX12CoreModels.h"
 #include "DX12StageGates.h"
 #include "FrameClock.h"
+#include <dxgi1_4.h>
 
 enum class DX12RuntimeMode : LONG
 {
@@ -48,6 +49,45 @@ public:
 	static HINSTANCE GetModule()
 	{
 		return module;
+	}
+
+	inline static SRWLOCK activeSwapChainLock = SRWLOCK_INIT;
+	inline static IDXGISwapChain *activeSwapChain = nullptr;
+
+	static void SetActiveSwapChain(IDXGISwapChain *swapChain)
+	{
+		AcquireSRWLockExclusive(&activeSwapChainLock);
+		activeSwapChain = swapChain;
+		ReleaseSRWLockExclusive(&activeSwapChainLock);
+	}
+
+	static void ClearActiveSwapChain(IDXGISwapChain *swapChain)
+	{
+		AcquireSRWLockExclusive(&activeSwapChainLock);
+		if (activeSwapChain == swapChain)
+			activeSwapChain = nullptr;
+		ReleaseSRWLockExclusive(&activeSwapChainLock);
+	}
+
+	static bool AcquireCurrentBackBuffer(ID3D12Resource **outBuffer)
+	{
+		if (!outBuffer)
+			return false;
+		*outBuffer = nullptr;
+		AcquireSRWLockShared(&activeSwapChainLock);
+		IDXGISwapChain *chain = activeSwapChain;
+		bool ok = false;
+		if (chain) {
+			UINT index = 0;
+			IDXGISwapChain3 *chain3 = nullptr;
+			if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain3))) && chain3) {
+				index = chain3->GetCurrentBackBufferIndex();
+				chain3->Release();
+			}
+			ok = SUCCEEDED(chain->GetBuffer(index, IID_PPV_ARGS(outBuffer))) && *outBuffer != nullptr;
+		}
+		ReleaseSRWLockShared(&activeSwapChainLock);
+		return ok;
 	}
 
 	static uint64_t BeginPresent(uint64_t ticks = migoto::GetSystemTicks());

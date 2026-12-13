@@ -665,7 +665,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			auto &executor = recording.Executor(vm.call);
 			recording.dummyReplacement.skip = false;
 			const bool explicitPostBoth = inPostPhase && action.phase == Bunny::CommandListActionPhase::PostOnly;
-			const bool completed = executor.RunCheckTextureOverrideTarget(action.target, 1, inPostPhase, explicitPostBoth);
+			const bool completed = executor.RunCheckTextureOverrideAction(action, 1, inPostPhase, explicitPostBoth);
 			if (!inPostPhase && recording.dummyReplacement.skip)
 				skip = true;
 			return completed;
@@ -677,14 +677,29 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		case Kind::SetShaderResource:
 		case Kind::SetUnorderedAccessView: {
 			const auto type = DescriptorRangeTypeForTarget(action.target.kind);
-			const auto slot = std::make_pair(type, action.target.slot);
-			auto reference = recording.CaptureSlot(type, action);
-			if (!reference)
-				break;
-			if (!plan.programs->shaders.empty())
-				recording.Executor(vm.call).mComputeResources.insert_or_assign(slot, *reference);
-			if (!shader)
-				callerResources.insert_or_assign(slot, std::move(*reference));
+			auto applySingleSlot = [&](uint32_t slotIndex) {
+				const auto slot = std::make_pair(type, slotIndex);
+				auto reference = recording.CaptureSlot(type, action);
+				if (!reference)
+					return;
+				if (!plan.programs->shaders.empty())
+					recording.Executor(vm.call).mComputeResources.insert_or_assign(slot, *reference);
+				if (!shader)
+					callerResources.insert_or_assign(slot, std::move(*reference));
+			};
+			if (action.target.IsRange()) {
+				uint32_t first = 0, count = 0;
+				if (DX12ResolveSlotRange(vm, action.target, action.iniNamespace, &first, &count)) {
+					for (uint32_t i = 0; i < count; ++i)
+						applySingleSlot(first + i);
+				}
+			} else if (action.target.IsDynamicSlot()) {
+				uint32_t dynSlot = 0;
+				if (DX12ResolveDynamicSlot(vm, action.target, action.iniNamespace, &dynSlot))
+					applySingleSlot(dynSlot);
+			} else {
+				applySingleSlot(action.target.slot);
+			}
 			break;
 		}
 		case Kind::DumpResource:

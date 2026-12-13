@@ -236,7 +236,7 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 				auto &executor = inv.EnsureExecutor(vm.call);
 				inv.dummyReplacement.skip = false;
 				const bool explicitPostBoth = post && action.phase == Bunny::CommandListActionPhase::PostOnly;
-				const bool completed = executor.RunCheckTextureOverrideTarget(action.target, 1, post, explicitPostBoth);
+				const bool completed = executor.RunCheckTextureOverrideAction(action, 1, post, explicitPostBoth);
 				if (!post && inv.dummyReplacement.skip)
 					skip = true;
 				if (!completed)
@@ -268,7 +268,7 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 		case Kind::SetShaderResource:
 		case Kind::SetUnorderedAccessView:
 			if (action.target.stage == Bunny::CommandListShaderStage::Compute)
-				inv.EnsureExecutor(vm.call).ApplySetDescriptorResourceAction(action.target, action.resource, action.preserveSrvOnNull);
+				inv.EnsureExecutor(vm.call).ApplyDescriptorTargetAction(action);
 			break;
 		default:
 			ApplyDx12CommandVmAction(vm, action, false, programs.frameLimits.get(), inv.generation);

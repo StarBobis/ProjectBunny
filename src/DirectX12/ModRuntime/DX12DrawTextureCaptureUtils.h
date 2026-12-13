@@ -4,9 +4,11 @@
 #include <string>
 #include <memory>
 #include <optional>
+#include <wrl/client.h>
 #include "Config/DX12Config.h"
 
 struct DX12TextureView;
+struct DX12OutputDescriptor;
 class DX12CustomComputeSession;
 enum class DX12NamedTextureResult { OtherResource, Unavailable, MissingFile, Resolved };
 class DX12DescriptorSummary;
@@ -18,6 +20,22 @@ struct DX12GraphicsTextureSource {
 	bool unlessNull = false;
 	static std::optional<DX12GraphicsTextureSource> Parse(const std::wstring &value);
 };
+
+bool DX12ResolveDynamicSlot(MigotoCommandVmUtils::State &vm, const Bunny::CommandListTarget &target,
+	const std::wstring &iniNamespace, uint32_t *outSlot);
+bool DX12ResolveSlotRange(MigotoCommandVmUtils::State &vm, const Bunny::CommandListTarget &target,
+	const std::wstring &iniNamespace, uint32_t *outFirst, uint32_t *outCount);
+
+bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &name,
+	Microsoft::WRL::ComPtr<ID3D12Resource> &outResource, D3D12_CPU_DESCRIPTOR_HANDLE &outRtv,
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap, D3D12_RESOURCE_STATES &outRestoreState);
+bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &name,
+	Microsoft::WRL::ComPtr<ID3D12Resource> &outResource, D3D12_CPU_DESCRIPTOR_HANDLE &outDsv,
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> &outHeap, D3D12_RESOURCE_STATES &outRestoreState);
+bool DX12EnsureNamedStreamOutputBuffer(ID3D12Device *device, const std::wstring &name,
+	Microsoft::WRL::ComPtr<ID3D12Resource> &outBuffer, Microsoft::WRL::ComPtr<ID3D12Resource> &outCounter,
+	UINT64 &outByteWidth, D3D12_RESOURCE_STATES &outRestoreState);
+
 class DX12DrawTextureCaptureUtils
 {
 public:
@@ -31,4 +49,9 @@ public:
 	static std::shared_ptr<const DX12TextureView> Copy(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 		const DX12TextureView &source, UINT64 generation, DX12GraphicsTextureSource::Operation operation);
 	static bool Save(const std::wstring &name, const std::shared_ptr<const DX12TextureView> &view, UINT64 generation, uint32_t matchFormat = UINT32_MAX);
+	static std::shared_ptr<const DX12TextureView> CaptureIniParams(ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64 generation);
+	static std::shared_ptr<const DX12TextureView> CaptureCursor(ID3D12Device *device, ID3D12GraphicsCommandList *list, bool color);
+	static std::shared_ptr<const DX12TextureView> ReadBackBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list, UINT64 generation, bool copy);
+	static std::shared_ptr<const DX12TextureView> ReadOutputTarget(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+		const DX12OutputDescriptor &output, bool isDepth, bool copy, UINT64 generation);
 };

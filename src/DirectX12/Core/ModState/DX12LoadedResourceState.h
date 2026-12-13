@@ -39,6 +39,11 @@ public:
 	ID3D12DescriptorHeap *uavHeap = nullptr;
 	ID3D12DescriptorHeap *srvHeap = nullptr;
 	ID3D12DescriptorHeap *drawSrvHeap = nullptr;
+	ID3D12DescriptorHeap *rtvHeap = nullptr;
+	ID3D12DescriptorHeap *dsvHeap = nullptr;
+	ID3D12Resource *soBuffer = nullptr;
+	ID3D12Resource *soCounter = nullptr;
+	UINT64 soByteWidth = 0;
 	std::map<UINT64, ID3D12DescriptorHeap*> drawSrvCompatibleHeaps;
 	std::map<UINT64, D3D12_CPU_DESCRIPTOR_HANDLE> drawSrvCompatibleCpus;
 	std::map<UINT64, std::shared_ptr<const DX12TextureView>> staticViews;
@@ -51,6 +56,8 @@ public:
 	D3D12_CPU_DESCRIPTOR_HANDLE uavCpu = {};
 	D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = {};
 	D3D12_CPU_DESCRIPTOR_HANDLE drawSrvCpu = {};
+	D3D12_CPU_DESCRIPTOR_HANDLE rtvCpu = {};
+	D3D12_CPU_DESCRIPTOR_HANDLE dsvCpu = {};
 	UINT64 uavByteWidth = 0;
 	UINT uavStride = 0;
 	DXGI_FORMAT uavFormat = DXGI_FORMAT_UNKNOWN;

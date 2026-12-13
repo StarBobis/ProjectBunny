@@ -1470,7 +1470,7 @@ const std::vector<DX12ResolvedGraphicsSrvBinding> *DX12CommandListExecutor::Reso
 	if (overridden != mShaderResourceOverrideBindingsByTarget.end())
 		return &overridden->second.bindings;
 	if (target.kind == Bunny::CommandListTargetKind::ShaderResource &&
-		(target.stage == Bunny::CommandListShaderStage::Pixel || target.stage == Bunny::CommandListShaderStage::Vertex))
+		Bunny::IsGraphicsShaderStage(target.stage))
 		return GetResolvedGraphicsSrvBindingsForTarget(target);
 
 	std::vector<DX12CurrentShaderResourceBinding> bindings;
@@ -2036,6 +2036,90 @@ static void CopyTexturePoolRange(const Bunny::CommandListAction &action, MigotoC
 		if (!AccessTexturePoolSlot(destination->name, destination->PhysicalSlot(index), 0, true, view, matchFormat, generation, true))
 			return;
 	}
+}
+
+bool DX12CommandListExecutor::ReadPoolRangeTextureViews(const Bunny::TexturePoolOperand &operand,
+	const std::wstring &iniNamespace, std::vector<std::shared_ptr<const DX12TextureView>> &outViews,
+	std::vector<std::wstring> *outLabels)
+{
+	outViews.clear();
+	if (outLabels)
+		outLabels->clear();
+	const auto range = ResolveTexturePoolRange(operand, iniNamespace, mVm, mReloadGeneration);
+	if (!range)
+		return false;
+	outViews.resize(range->count);
+	if (outLabels)
+		outLabels->resize(range->count);
+	for (uint32_t i = 0; i < range->count; ++i) {
+		std::shared_ptr<const DX12TextureView> view;
+		uint32_t matchFormat = UINT32_MAX;
+		const auto file = AccessTexturePoolSlot(range->name, range->PhysicalSlot(i), 0, false, view, matchFormat, mReloadGeneration, true);
+		if (!file)
+			return false;
+		if (!file->empty()) {
+			const auto state = DX12DrawTextureCaptureUtils::ReadNamedView(mDevice, mCommandList, mComputeSession.get(), *file, view);
+			if (state == DX12NamedTextureResult::OtherResource || state == DX12NamedTextureResult::Unavailable)
+				view.reset();
+		}
+		if (view && mDevice && view->device != mDevice)
+			view.reset();
+		outViews[i] = std::move(view);
+		if (outLabels)
+			(*outLabels)[i] = file->empty() ? range->name : *file;
+	}
+	return true;
+}
+
+bool DX12CommandListExecutor::WritePoolRangeTextureViews(const Bunny::TexturePoolOperand &operand,
+	const std::wstring &iniNamespace, const std::vector<std::shared_ptr<const DX12TextureView>> &views, bool unlessNull)
+{
+	const auto range = ResolveTexturePoolRange(operand, iniNamespace, mVm, mReloadGeneration);
+	if (!range || range->count != views.size())
+		return false;
+	for (uint32_t i = 0; i < range->count; ++i) {
+		auto view = views[i];
+		if ((!view || !view->resource) && unlessNull)
+			continue;
+		if (view && mDevice && view->device != mDevice)
+			continue;
+		uint32_t matchFormat = UINT32_MAX;
+		if (!AccessTexturePoolSlot(range->name, range->PhysicalSlot(i), 0, true, view, matchFormat, mReloadGeneration, true))
+			return false;
+	}
+	return true;
+}
+
+bool DX12CommandListExecutor::ReadPoolSingleTextureView(const Bunny::TexturePoolOperand &operand,
+	const std::wstring &iniNamespace, std::shared_ptr<const DX12TextureView> &outView, std::wstring *outLabel)
+{
+	outView.reset();
+	uint32_t matchFormat = UINT32_MAX;
+	const auto source = ResolveTexturePoolOperand(operand, iniNamespace, mVm, mReloadGeneration, false, outView, matchFormat);
+	if (!source)
+		return false;
+	if (!source->empty()) {
+		const auto resolved = gResourceAliases.Resolve(*source);
+		const auto state = DX12DrawTextureCaptureUtils::ReadNamedView(mDevice, mCommandList, mComputeSession.get(), resolved, outView);
+		if (state == DX12NamedTextureResult::OtherResource || state == DX12NamedTextureResult::Unavailable)
+			outView.reset();
+	}
+	if (outView && mDevice && outView->device != mDevice)
+		outView.reset();
+	if (outLabel)
+		*outLabel = source->empty() ? operand.name : *source;
+	return true;
+}
+
+bool DX12CommandListExecutor::WritePoolSingleTextureView(const Bunny::TexturePoolOperand &operand,
+	const std::wstring &iniNamespace, const std::shared_ptr<const DX12TextureView> &view, bool unlessNull)
+{
+	if ((!view || !view->resource) && unlessNull)
+		return true;
+	auto copyView = view;
+	uint32_t matchFormat = UINT32_MAX;
+	const auto dest = ResolveTexturePoolOperand(operand, iniNamespace, mVm, mReloadGeneration, true, copyView, matchFormat);
+	return static_cast<bool>(dest);
 }
 
 static void ApplyTexturePoolReference(const Bunny::CommandListAction &action, MigotoCommandVmUtils::State &vm,

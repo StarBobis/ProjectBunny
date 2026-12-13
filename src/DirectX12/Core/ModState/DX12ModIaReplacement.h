@@ -267,7 +267,38 @@ public:
 		drawSrvPatches.clear();
 		drawSrvApplyState.ResetForDraw();
 		customElementRecords.clear();
+		outputOverride.reset();
+		streamOutputOverride.reset();
 	}
+
+	struct OutputOverrideState
+	{
+		UINT rtMask = 0;
+		std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rts{};
+		std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtResources{};
+		std::array<D3D12_RESOURCE_STATES, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtRestoreStates{};
+		bool hasDepth = false;
+		D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
+		Microsoft::WRL::ComPtr<ID3D12Resource> dsvResource;
+		D3D12_RESOURCE_STATES dsvRestoreState = D3D12_RESOURCE_STATE_COMMON;
+		std::vector<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>> retainedHeaps;
+
+		bool Any() const { return rtMask != 0 || hasDepth; }
+	};
+
+	struct StreamOutputOverrideState
+	{
+		UINT slotMask = 0;
+		std::array<D3D12_STREAM_OUTPUT_BUFFER_VIEW, D3D12_SO_BUFFER_SLOT_COUNT> views{};
+		std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, D3D12_SO_BUFFER_SLOT_COUNT> resources{};
+		std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, D3D12_SO_BUFFER_SLOT_COUNT> counterResources{};
+		std::array<D3D12_RESOURCE_STATES, D3D12_SO_BUFFER_SLOT_COUNT> restoreStates{};
+
+		bool Any() const { return slotMask != 0; }
+	};
+
+	std::shared_ptr<const OutputOverrideState> outputOverride;
+	std::shared_ptr<const StreamOutputOverrideState> streamOutputOverride;
 
 	std::optional<bool> drawHasOverride;
 	bool skip = false;
@@ -309,6 +340,8 @@ public:
 		std::optional<UINT> stencilRef;
 		std::optional<bool> scissorEnable;
 		bool unbindRenderTargets = false;
+		std::shared_ptr<const OutputOverrideState> outputOverride;
+		std::shared_ptr<const StreamOutputOverrideState> streamOutputOverride;
 		bool beforeOriginal = false;
 
 		static DrawCall FromAction(const Bunny::CommandListAction &action, const uint32_t *args)

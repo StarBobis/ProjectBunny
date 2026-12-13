@@ -228,6 +228,8 @@ public:
 					anyState = true;
 				break;
 			case CommandListActionKind::SetRenderState:
+			case CommandListActionKind::SetRenderTarget:
+			case CommandListActionKind::SetDepthStencil:
 				if (ApplyRenderStateLine(action.key, action.value, out))
 					anyState = true;
 				break;

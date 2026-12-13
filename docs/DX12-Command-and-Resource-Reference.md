@@ -49,8 +49,9 @@ run / run_draw_batch / run_direct_draw_batch → reset_per_frame_limits → pres
 → dispatch / dispatchindirect → dump / analyse_options / store / clear
 → vs/hs/ds/gs/ps/cs → pre/post $x | pre/post xNN → local $x → $x | global $x | persist $x
 → Resource* / Pool*（ref/copy/resolve_msaa/sample/->Region/区间/整池重置）
-→ xNN/yNN/zNN/wNN → 渲染状态键（blend/alpha/blend_factor/cull/fill/front/topology/depth_*/stencil_*/sample_mask/alpha_to_coverage/oN）
-→ vbN->elementformat / vbN->elementoffset → this → ib | vbN | <stage>-cbN | <stage>-tN | <stage>-uN
+→ xNN/yNN/zNN/wNN → vbN->elementformat / vbN->elementoffset → this
+→ 绑定目标（ib | vbN/vb[$i] | o0..o7/o[$i]/oD | so0..so3/so[$i] | <6阶段>-cb/t/u 静态/动态槽/范围）
+→ 渲染状态键（blend/alpha/blend_factor/cull/fill/front/topology/depth_*/stencil_*/sample_mask/alpha_to_coverage）
 ```
 
 键名统一转小写后比较，因此 `RUN`、`Run`、`run` 等价。值的大小写按各命令单独判定（`skip`、`auto`、`from_caller` 等均小写比较）。
@@ -169,12 +170,20 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 | 键 | 含义 | 约束 |
 | --- | --- | --- |
 | `ib` | 索引缓冲 | — |
-| `vbN` | 顶点缓冲 | `N` 为十进制数字 |
-| `vs-cbN` / `ps-cbN` / `cs-cbN` | 常量缓冲 | 阶段前缀仅 `vs` / `ps` / `cs` |
-| `vs-tN` / `ps-tN` / `cs-tN` | 着色器资源视图（SRV） | 同上 |
-| `ps-uN` / `cs-uN` | 无序访问视图（UAV） | **仅 `ps` 与 `cs`**，`vs-uN` 不被识别 |
+| `vbN` / `vb[<expr>]` | 顶点缓冲 | `0–31`；动态表达式越界或非有限值时跳过 |
+| `o0`–`o7` / `o[<expr>]` / `oD` | 渲染目标（RTV）与深度模板目标（DSV） | `o0`–`o7`、`oD` 支持重绑自定义渲染目标/深度纹理或置 `null`，绘制后自动恢复调用者原 RTV/DSV；也支持作为 `copy` 源与 `CheckTextureOverride` 目标 |
+| `so0`–`so3` / `so[<expr>]` | 流输出目标（Stream Output） | 支持 `so0`–`so3` 重绑命名流输出缓冲或置 `null`、`post soN` 无 post 绘制持久化以及 `Resource = copy soN` |
+| `<stage>-cbN` / `<stage>-cb[<expr>]` / `<stage>-cb[<start>:<end>]` | 常量缓冲 | 全部 6 个着色阶段（`vs`、`hs`、`ds`、`gs`、`ps`、`cs`）；槽位 `0–13` |
+| `<stage>-tN` / `<stage>-t[<expr>]` / `<stage>-t[<start>:<end>]` | 着色器资源视图（SRV） | 全部 6 个着色阶段（`vs`、`hs`、`ds`、`gs`、`ps`、`cs`）；槽位 `0–127` |
+| `ps-uN` / `cs-uN`（及动态槽/范围） | 无序访问视图（UAV） | **仅 `ps` 与 `cs`**；槽位 `0–7`（`ps`）或 `0–63`（`cs`） |
+| `bb` / `r_bb` / `f_bb`、`iniparams`、`cursor_mask`、`cursor_color` | 只读特殊源（仅右侧） | 可用于 `Resource = copy <src>` 或绑定右侧源（捕获主交换链当前后缓冲、CPU `IniParams` 1D 纹理或当前 Win32 系统光标掩码/彩色位图） |
 
-槽位号由 `ParseUnsignedSuffix` 解析，只接受纯十进制数字（`src/common/MigotoIniCommandListUtils.hpp:56`）。
+槽范围 `[start:end]` 为闭区间（含两端），按 DX11 规则求值并截断到零，负界、反向或超出槽位上限时跳过本条命令：
+
+- **单源广播**：`<stage>-t[a:b] = ResourceX` / `null` / 单个槽源，将单源依次写入区间内每个槽位。
+- **Pool ↔ 槽区间**：`<stage>-t[a:b] = [ref|copy] PoolX[c:d]` 与 `PoolX[c:d] = [ref|copy] <stage>-t[a:b]`，两端长度必须相等，否则忽略。
+- **槽到槽区间**：`<stage>-t[a:b] = [ref|copy] <stage2>-t[c:d]`，两端长度相等且**先整体快照源区间再写入**，重叠区间（如 `ps-t[1:2] = ref ps-t[0:1]`）不发生覆盖串扰。
+- **`CheckTextureOverride` 区间**：`CheckTextureOverride = <stage>-t[a:b]` 或 `PoolX[a:b]` 依次匹配并执行每个槽的覆盖段，命中 `handling = abort` 时立即中止后续槽与当前阶段。
 
 绑定值必须非空，否则该条命令被丢弃（`DX12Config.h:939`）。
 
@@ -226,7 +235,7 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 | `ResourceA = ref ResourceB [unless_null]` | 注册资源别名（缓冲为名称别名；纹理固定赋值时的视图）。 |
 | `ResourceA = null` | 清空名称引用（即使写成 `null unless_null` 仍清空）。 |
 | `ResourceA = ref ps-tN` / `ref vs-tN` | 捕获当前图形 SRV 槽的活动纹理视图引用。 |
-| `ResourceA = copy ps-tN` / `copy vs-tN` / `copy ResourceB`（可省略 `copy`） | 在直接命令列表中由 GPU 复制整张纹理或缓冲区快照（支持 `unless_null`）；`copy recording ...` 在同条命令列表内共享只读缓冲快照；`copy [recording] [previous\|peer] palette vbN` 捕获原生蒙皮骨骼调色板。 |
+| `ResourceA = copy ps-tN` / `vs-tN` / `hs-tN` / `ds-tN` / `gs-tN` / `o0..o7` / `oD` / `so0..so3` / `bb` / `iniparams` / `cursor_mask` / `cursor_color` / `ResourceB`（可省略 `copy`） | 在直接命令列表中由 GPU 复制整张纹理、输出目标、流输出或缓冲区快照（支持 `unless_null`）；`copy recording ...` 在同条命令列表内共享只读缓冲快照；`copy [recording] [previous\|peer] palette vbN` 捕获原生蒙皮骨骼调色板。 |
 | `ResourceA = resolve_msaa ps-tN` / `vs-tN` / `ResourceB` | 将多重采样颜色纹理（全部数组切片）解析到单采样命名纹理快照。 |
 | `ResourceA = sample vbN [行数] [reuse]` / `sample ib [typed] [reuse]` | 在绘制命令中对当前 VB/IB 采样供同次自定义计算读取。 |
 | `ResourceA = copy <Resource\|ib\|vb0..vb31>->Region(offset, length)` | 按底层物理字节偏移和长度复制缓冲区片段。 |
