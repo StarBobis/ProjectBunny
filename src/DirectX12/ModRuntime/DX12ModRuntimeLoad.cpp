@@ -1296,9 +1296,16 @@ unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UI
 			if (action.key.starts_with(prefix))
 				return reads(action.key.substr(prefix.size()));
 	} else if (action.kind == Kind::VariableAssignment || action.kind == Kind::LocalVariableAssignment ||
-		action.kind == Kind::PostVariableAssignment || action.kind == Kind::SetShaderConstant ||
-		action.kind == Kind::StoreBufferFloat) {
+		action.kind == Kind::PostVariableAssignment || action.kind == Kind::SetShaderConstant) {
 		return reads(action.value);
+	} else if (action.kind == Kind::StoreBufferFloat) {
+		unsigned stages = reads(action.value);
+		if (!action.target.slotExpression.empty())
+			stages |= reads(action.target.slotExpression);
+		std::wstring poolName, poolIdx;
+		if (MigotoCommandVmUtils::ParsePoolVariableSyntax(action.key, poolName, poolIdx))
+			stages |= reads(poolIdx);
+		return stages;
 	}
 	unsigned stages = action.inputLayout ? reads(action.inputLayout->indexExpression) : 0;
 	if (!action.target.slotExpression.empty())
@@ -1396,6 +1403,27 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 				result.bindingProperties |= DX12GraphicsSrvTableAccess;
 				if (action.sourceTarget->kind == Bunny::CommandListTargetKind::ConstantBuffer)
 					result.bindingProperties |= MigotoCommandVmUtils::GraphicsSrvProperties;
+			}
+			if (action.kind == Bunny::CommandListActionKind::StoreBufferFloat &&
+				action.target.kind != Bunny::CommandListTargetKind::Unknown) {
+				if (action.target.kind == Bunny::CommandListTargetKind::VertexBuffer ||
+					action.target.kind == Bunny::CommandListTargetKind::IndexBuffer) {
+					result.nativeIaRegions = true;
+					result.bindingProperties |= MigotoCommandVmUtils::IaProperties;
+				} else if (action.target.kind == Bunny::CommandListTargetKind::ShaderResource ||
+					action.target.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
+					if (Bunny::IsGraphicsShaderStage(action.target.stage))
+						result.bindingProperties |= DX12GraphicsSrvTableAccess | MigotoCommandVmUtils::GraphicsSrvProperties;
+					else if (action.target.stage == Bunny::CommandListShaderStage::Compute)
+						result.bindingProperties |= MigotoCommandVmUtils::ComputeSrvProperties;
+				}
+			}
+			if (action.kind == Bunny::CommandListActionKind::ClearUav &&
+				action.target.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
+				if (Bunny::IsGraphicsShaderStage(action.target.stage))
+					result.bindingProperties |= DX12GraphicsSrvTableAccess | MigotoCommandVmUtils::GraphicsSrvProperties;
+				else if (action.target.stage == Bunny::CommandListShaderStage::Compute)
+					result.bindingProperties |= MigotoCommandVmUtils::ComputeSrvProperties;
 			}
 			if (action.kind == Bunny::CommandListActionKind::ResourceAssignment &&
 				!(result.bindingProperties & DX12GraphicsSrvTableAccess)) {
@@ -2354,7 +2382,19 @@ bool DX12ModRuntimeLoad(
 					ReleaseSRWLockExclusive(&gModLock);
 					return result;
 				};
-				registry->emplace(name, Vm::PoolDeclaration{pool->size, pool->staticDestinations != nullptr, std::move(read)});
+				auto write = [weak = std::weak_ptr(pool), generation = poolGeneration](
+					float index, float value) -> bool {
+					const auto current = weak.lock();
+					if (!current)
+						return false;
+					AcquireSRWLockExclusive(&gModLock);
+					bool written = false;
+					if (generation == gReloadGeneration || generation == gReloadGeneration + 1)
+						written = current->WriteVariable(index, value);
+					ReleaseSRWLockExclusive(&gModLock);
+					return written;
+				};
+				registry->emplace(name, Vm::PoolDeclaration{pool->size, pool->staticDestinations != nullptr, std::move(read), std::move(write)});
 			}
 			poolRegistry = std::move(registry);
 		}
@@ -2857,6 +2897,7 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(&gHasPresentRuntimeEffect, presentRuntimeEffect && !presentProgram ? 1 : 0);
 	PublishDx12PresentProgram(std::move(presentProgram), presentHasElementPresets);
 	gLoaded = true;
+	DX12ClearPendingUavWrites();
 	++gReloadGeneration;
 	const bool hasCallerOutputAction = std::any_of(iniLoad.document.Sections().begin(), iniLoad.document.Sections().end(),
 		[](const Bunny::IniSection &section) {
@@ -2885,6 +2926,13 @@ bool DX12ModRuntimeLoad(
 					return true;
 				if (key == L"checktextureoverride" && isOutputTargetText(val))
 					return true;
+				if (key == L"clear") {
+					size_t sp = 0;
+					while (sp < val.size() && !iswspace(val[sp]))
+						++sp;
+					if (isOutputTargetText(val.substr(0, sp)))
+						return true;
+				}
 				Bunny::ResourceCopyOptionFlags copyFlags = Bunny::ResourceCopyOptionFlags::None;
 				const std::wstring rhs = Bunny::MigotoCommandListParserText::StripCopyOptions(val, copyFlags);
 				return isOutputTargetText(rhs);

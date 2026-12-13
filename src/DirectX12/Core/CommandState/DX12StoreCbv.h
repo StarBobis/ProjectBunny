@@ -21,6 +21,8 @@ struct Recording {
 
 UINT64 UploadIdentity(D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes);
 Microsoft::WRL::ComPtr<ID3D12Resource> AcquireUpload(D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes, UINT64 identity, UINT64 &width);
+Microsoft::WRL::ComPtr<ID3D12Resource> AcquireBuffer(D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes, UINT64 identity, UINT64 &width, bool &isUpload, D3D12_RESOURCE_STATES &state);
+void MarkDefaultBufferGpuWritten(ID3D12Resource *resource);
 void ObserveHeap(DX12SimulateContext &state, ID3D12DescriptorHeap *heap);
 void Observe(DX12SimulateContext &state, bool graphics, UINT rootIndex, UINT64 identity);
 }

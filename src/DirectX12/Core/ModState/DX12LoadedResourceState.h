@@ -75,6 +75,8 @@ public:
 	DX12CapturedTextureRange capturedTexture;
 	std::shared_ptr<const DX12TextureView> primaryTextureView;
 	D3D12_RESOURCE_STATES uavState = D3D12_RESOURCE_STATE_COPY_DEST;
+	uint32_t uavGpuSubmitted = 0;
+	const void *uavDirtyOnList = nullptr;
 	std::wstring name;
 	std::wstring path;
 

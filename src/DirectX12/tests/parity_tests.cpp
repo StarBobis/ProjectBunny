@@ -63,6 +63,7 @@ public:
 	ComPtr<ID3D12Fence> fence;
 	UINT64 fenceValue = 0;
 	HANDLE fenceEvent = nullptr;
+	mutable UINT64 debugErrorCount = 0;
 
 	explicit ParityGpuContext(ID3D12Device *device)
 		: nativeDevice(device)
@@ -113,6 +114,7 @@ public:
 			if (SUCCEEDED(infoQueue->GetMessage(i, msg, &len)) &&
 				(msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ||
 				 msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR)) {
+				++debugErrorCount;
 				std::fprintf(stderr, "D3D12[%d]: %s\n", static_cast<int>(msg->Severity), msg->pDescription);
 			}
 		}
@@ -2935,6 +2937,765 @@ void TestCopyOptionsRegionAndResourceOptions(ID3D12Device *rawDevice)
 	std::puts("PASS DX12 F6 copy options, Region refs, CBV windows, and full Resource options");
 }
 
+void TestFullClearAndGpuSyncStore(ID3D12Device *device)
+{
+	using namespace Bunny;
+	using Vm = MigotoCommandVmUtils;
+
+	const auto dir = CreateParityTempDir(L"dx12_f7_clear_store_");
+	const auto root = dir / L"d3dx.ini";
+	const auto dummyTexPath = dir / L"dummy.dds";
+	WriteSolidRgba8Dds(dummyTexPath, 10, 20, 30, 255);
+
+	// --- Part 1: Parser & boundary/failure checks for full clear and store ---
+	{
+		const std::wstring iniText =
+			L"[Constants]\n"
+			L"global $i = 0\n"
+			L"global $k = 1\n"
+			L"global $v = 0\n"
+			L"[ResourceRt]\n"
+			L"type = Texture2D\n"
+			L"width = 4\n"
+			L"height = 4\n"
+			L"format = R8G8B8A8_UNORM\n"
+			L"bind_flags = render_target shader_resource\n"
+			L"[ResourceGpuOut]\n"
+			L"type = RWStructuredBuffer\n"
+			L"stride = 4\n"
+			L"byte_width = 16\n"
+			L"[PoolFloats]\n"
+			L"pool_index_type = ring\n"
+			L"pool_size = 4\n"
+			L"pool_variable_default_value = -5.0\n"
+			L"filename = dummy.dds\n"
+			L"[CommandListParseCheck]\n"
+			L"clear = o0 0 1 0 1\n"
+			L"clear = o[$i] 0 0 1 1\n"
+			L"clear = oD depth 0.5\n"
+			L"clear = oD stencil 0x2A\n"
+			L"clear = oD depth stencil 0.4 3\n"
+			L"clear = oD 0.4 3\n"
+			L"clear = cs-u0 int 0x11223344\n"
+			L"clear = ps-u[$i] 0.25 0.5 0.75 1.0\n"
+			L"clear = ResourceRt 1 0 1 1\n"
+			L"clear = bad_unknown_target 1 0 0 1\n"
+			L"clear = o0 badtoken\n"
+			L"store = $v, ResourceGpuOut, 0\n"
+			L"store = $PoolFloats[1 + $k], ResourceGpuOut, 2\n"
+			L"store = $v, ps-cb0, 0\n"
+			L"store = $v, cs-u[$i], 1\n"
+			L"store = $v, ps-t0, 0\n"
+			L"store = $v, vb0, 3\n"
+			L"store = $v, ib, 0\n"
+			L"store = $v, bad_unknown_src, 0\n"
+			L"store = notavar, ResourceGpuOut, 0\n";
+
+		IniDocument doc;
+		ParityRequire(doc.Parse(iniText.c_str()), "parse F7 INI");
+		ResourceMap resources;
+		FileTexturePoolMap pools;
+		Vm::GlobalVariables globals;
+		std::vector<std::wstring> warnings;
+		MigotoResourceParser::ParseSections(doc, resources, TextureColorSpace::Automatic, 0, globals, warnings, &pools);
+		CommandListMap lists;
+		MigotoCommandListParser::ParseSections(doc, &lists);
+		const auto it = lists.find(L"CommandListParseCheck");
+		ParityRequire(it != lists.end(), "CommandListParseCheck parsed");
+		const auto &actions = it->second.actions;
+		size_t clearCount = 0;
+		size_t storeCount = 0;
+		bool sawDepthOnly = false, sawStencilOnly = false, sawBothDsv = false, sawBareDsv = false;
+		bool sawPoolStore = false, sawVbStore = false, sawIbStore = false, sawDynUavStore = false;
+		for (const auto &a : actions) {
+			if (a.kind == CommandListActionKind::ClearUav) {
+				++clearCount;
+				ParityRequire(static_cast<bool>(a.clearSpec), "ClearUav populates clearSpec");
+				if (a.target.kind == CommandListTargetKind::DepthStencil) {
+					const auto &s = *a.clearSpec;
+					if (s.clearDepth && !s.clearStencil && std::fabs(s.dsvDepth - 0.5f) < 1e-5f)
+						sawDepthOnly = true;
+					else if (!s.clearDepth && s.clearStencil && s.dsvStencil == 0x2A)
+						sawStencilOnly = true;
+					else if (s.clearDepth && s.clearStencil && std::fabs(s.dsvDepth - 0.4f) < 1e-5f && s.dsvStencil == 3)
+						sawBothDsv = true;
+					else if (!s.clearDepth && !s.clearStencil && std::fabs(s.dsvDepth - 0.4f) < 1e-5f && s.dsvStencil == 3)
+						sawBareDsv = true;
+				}
+			} else if (a.kind == CommandListActionKind::StoreBufferFloat) {
+				++storeCount;
+				if (a.key == L"$poolfloats[1 + $k]" && a.resource == L"ResourceGpuOut")
+					sawPoolStore = true;
+				else if (a.target.kind == CommandListTargetKind::VertexBuffer && a.target.slot == 0)
+					sawVbStore = true;
+				else if (a.target.kind == CommandListTargetKind::IndexBuffer)
+					sawIbStore = true;
+				else if (a.target.kind == CommandListTargetKind::UnorderedAccessView && a.target.IsDynamicSlot())
+					sawDynUavStore = true;
+			}
+		}
+		ParityRequire(clearCount == 9, "F7 parser accepted exactly 9 valid clear commands and rejected 2 invalid ones");
+		ParityRequire(storeCount == 7, "F7 parser accepted exactly 7 valid store commands and rejected 2 invalid ones");
+		ParityRequire(sawDepthOnly && sawStencilOnly && sawBothDsv && sawBareDsv,
+			"F7 parser preserved DX11 depth/stencil flags and pre-propagation values");
+		ParityRequire(sawPoolStore && sawVbStore && sawIbStore && sawDynUavStore,
+			"F7 parser accepted $Pool[expr] destination and pipeline buffer slot sources");
+		const auto pit = pools.find(L"poolfloats");
+		ParityRequire(pit != pools.end() && pit->second && std::fabs(pit->second->variableDefault - (-5.0f)) < 1e-5f,
+			"F7 parser captured pool_variable_default_value");
+	}
+
+	// --- Shared WARP GPU resources for Parts 2 & 3 ---
+	ParityGpuContext ctx(device);
+	D3D12_HEAP_PROPERTIES defaultHeap{};
+	defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_HEAP_PROPERTIES uploadHeap{};
+	uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+	D3D12_RESOURCE_DESC rtDesc{};
+	rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rtDesc.Width = 4;
+	rtDesc.Height = 4;
+	rtDesc.DepthOrArraySize = 1;
+	rtDesc.MipLevels = 1;
+	rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rtDesc.SampleDesc.Count = 1;
+	rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> rtMain, rtAux;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtMain)), "F7 rtMain");
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtAux)), "F7 rtAux");
+
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "F7 rtvHeap");
+	const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtvHandles[2] = {
+		rtvHeap->GetCPUDescriptorHandleForHeapStart(),
+		{ rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(rtvInc) }
+	};
+	ctx.wrappedDevice->CreateRenderTargetView(rtMain.Get(), nullptr, rtvHandles[0]);
+	ctx.wrappedDevice->CreateRenderTargetView(rtAux.Get(), nullptr, rtvHandles[1]);
+
+	// D24_UNORM_S8_UINT DSV + D32_FLOAT depth-only DSV
+	D3D12_RESOURCE_DESC ds24Desc{};
+	ds24Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	ds24Desc.Width = 4;
+	ds24Desc.Height = 4;
+	ds24Desc.DepthOrArraySize = 1;
+	ds24Desc.MipLevels = 1;
+	ds24Desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+	ds24Desc.SampleDesc.Count = 1;
+	ds24Desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+	ComPtr<ID3D12Resource> ds24, ds32;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&defaultHeap, D3D12_HEAP_FLAG_NONE, &ds24Desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&ds24)), "F7 ds24");
+	D3D12_RESOURCE_DESC ds32Desc = ds24Desc;
+	ds32Desc.Format = DXGI_FORMAT_D32_FLOAT;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&defaultHeap, D3D12_HEAP_FLAG_NONE, &ds32Desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&ds32)), "F7 ds32");
+
+	D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> dsvHeap;
+	ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)), "F7 dsvHeap");
+	const UINT dsvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE dsv24H = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE dsv32H{ dsv24H.ptr + SIZE_T(dsvInc) };
+	ctx.wrappedDevice->CreateDepthStencilView(ds24.Get(), nullptr, dsv24H);
+	ctx.wrappedDevice->CreateDepthStencilView(ds32.Get(), nullptr, dsv32H);
+
+	// Graphics Root Signature: [0] Table SRV(t0), [1] Table CBV(b0), [2] Root CBV(b1)
+	D3D12_DESCRIPTOR_RANGE srvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+	D3D12_DESCRIPTOR_RANGE cbvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER gfxParams[3]{};
+	gfxParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParams[0].DescriptorTable = { 1, &srvRange };
+	gfxParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	gfxParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParams[1].DescriptorTable = { 1, &cbvRange };
+	gfxParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	gfxParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	gfxParams[2].Descriptor = { 1, 0 };
+	gfxParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{ 3, gfxParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	ParityCheckHr(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "F7 gfx RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)), "F7 create gfx RS");
+
+	// Compute Root Signature: [0] Table UAV(u0)
+	D3D12_DESCRIPTOR_RANGE uavRange{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER csParam{};
+	csParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	csParam.DescriptorTable = { 1, &uavRange };
+	csParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 1, &csParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	rsBlob.Reset(); rsErr.Reset();
+	ParityCheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "F7 cs RS");
+	ComPtr<ID3D12RootSignature> csRs;
+	ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&csRs)), "F7 create cs RS");
+
+	const auto vsNear = CompileHlsl(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0);\n"
+		"  return float4(p, 0.25, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	const auto vsFar = CompileHlsl(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0);\n"
+		"  return float4(p, 0.75, 1.0);\n"
+		"}\n", "main", "vs_5_0");
+	const auto psTriggerClear = CompileHlsl("float4 main() : SV_Target { return float4(1, 0, 0, 1); }", "main", "ps_5_0");
+	const auto psTriggerDsv = CompileHlsl("float4 main() : SV_Target { return float4(0.8, 0.1, 0.2, 1); }", "main", "ps_5_0");
+	const auto psTriggerD32 = CompileHlsl("float4 main() : SV_Target { return float4(0.3, 0.4, 0.5, 1); }", "main", "ps_5_0");
+	const auto psGreenDepthStencil = CompileHlsl("float4 main() : SV_Target { return float4(0, 1, 0, 1); }", "main", "ps_5_0");
+	const auto psSampleT0 = CompileHlsl(
+		"Texture2D<float4> tex0 : register(t0);\n"
+		"float4 main() : SV_Target { return tex0.Load(int3(1, 1, 0)); }\n", "main", "ps_5_0");
+	const auto psSampleT0Rt = CompileHlsl(
+		"Texture2D<float4> tex0 : register(t0);\n"
+		"float4 main() : SV_Target { return tex0.Load(int3(0, 0, 0)); }\n", "main", "ps_5_0");
+	const auto psTriggerStoreGfx = CompileHlsl("float4 main() : SV_Target { return float4(0.2, 0.6, 0.9, 1); }", "main", "ps_5_0");
+	const auto csGameDummy = CompileHlsl(
+		"RWStructuredBuffer<uint> outBuf : register(u0);\n"
+		"[numthreads(1, 1, 1)]\n"
+		"void main() { outBuf[0] = 0x11111111u; }\n", "main", "cs_5_0");
+	const auto csGameStoreTrigger = CompileHlsl(
+		"RWStructuredBuffer<float> outBuf : register(u0);\n"
+		"[numthreads(1, 1, 1)]\n"
+		"void main() { outBuf[3] = outBuf[3]; }\n", "main", "cs_5_0");
+
+	const uint64_t psTriggerClearHash = DX12ModHashShaderBytecode(psTriggerClear->GetBufferPointer(), psTriggerClear->GetBufferSize());
+	const uint64_t psTriggerDsvHash = DX12ModHashShaderBytecode(psTriggerDsv->GetBufferPointer(), psTriggerDsv->GetBufferSize());
+	const uint64_t psTriggerD32Hash = DX12ModHashShaderBytecode(psTriggerD32->GetBufferPointer(), psTriggerD32->GetBufferSize());
+	const uint64_t psSampleT0Hash = DX12ModHashShaderBytecode(psSampleT0->GetBufferPointer(), psSampleT0->GetBufferSize());
+	const uint64_t psSampleT0RtHash = DX12ModHashShaderBytecode(psSampleT0Rt->GetBufferPointer(), psSampleT0Rt->GetBufferSize());
+	const uint64_t psTriggerStoreGfxHash = DX12ModHashShaderBytecode(psTriggerStoreGfx->GetBufferPointer(), psTriggerStoreGfx->GetBufferSize());
+	const uint64_t csGameDummyHash = DX12ModHashShaderBytecode(csGameDummy->GetBufferPointer(), csGameDummy->GetBufferSize());
+	const uint64_t csGameStoreTriggerHash = DX12ModHashShaderBytecode(csGameStoreTrigger->GetBufferPointer(), csGameStoreTrigger->GetBufferSize());
+
+	auto makeGfxPso = [&](ID3DBlob *vs, ID3DBlob *ps, DXGI_FORMAT dsvFmt, bool enableDsTest, UINT rtCount = 1) {
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = gfxRs.Get();
+		pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+		pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.DepthStencilState.DepthEnable = enableDsTest ? TRUE : FALSE;
+		pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+		pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+		pd.DepthStencilState.StencilEnable = enableDsTest ? TRUE : FALSE;
+		pd.DepthStencilState.StencilReadMask = 0xFF;
+		pd.DepthStencilState.StencilWriteMask = 0x00;
+		pd.DepthStencilState.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_EQUAL;
+		pd.DepthStencilState.FrontFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+		pd.DepthStencilState.FrontFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+		pd.DepthStencilState.FrontFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+		pd.DepthStencilState.BackFace = pd.DepthStencilState.FrontFace;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = rtCount;
+		for (UINT i = 0; i < rtCount; ++i)
+			pd.RTVFormats[i] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.DSVFormat = dsvFmt;
+		pd.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		ParityCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "F7 gfx PSO");
+		return pso;
+	};
+	auto makeCsPso = [&](ID3DBlob *cs) {
+		D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = csRs.Get();
+		pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
+		ComPtr<ID3D12PipelineState> pso;
+		ParityCheckHr(ctx.wrappedDevice->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso)), "F7 cs PSO");
+		return pso;
+	};
+
+	const auto psoTriggerClear = makeGfxPso(vsNear.Get(), psTriggerClear.Get(), DXGI_FORMAT_UNKNOWN, false, 2);
+	const auto psoTriggerDsv = makeGfxPso(vsNear.Get(), psTriggerDsv.Get(), DXGI_FORMAT_D24_UNORM_S8_UINT, false, 1);
+	const auto psoTriggerD32 = makeGfxPso(vsNear.Get(), psTriggerD32.Get(), DXGI_FORMAT_D32_FLOAT, false, 1);
+	const auto psoDsNear = makeGfxPso(vsNear.Get(), psGreenDepthStencil.Get(), DXGI_FORMAT_D24_UNORM_S8_UINT, true, 1);
+	const auto psoDsFar = makeGfxPso(vsFar.Get(), psGreenDepthStencil.Get(), DXGI_FORMAT_D24_UNORM_S8_UINT, true, 1);
+	const auto psoSampleT0 = makeGfxPso(vsNear.Get(), psSampleT0.Get(), DXGI_FORMAT_UNKNOWN, false, 1);
+	const auto psoSampleT0Rt = makeGfxPso(vsNear.Get(), psSampleT0Rt.Get(), DXGI_FORMAT_UNKNOWN, false, 1);
+	const auto psoTriggerStoreGfx = makeGfxPso(vsNear.Get(), psTriggerStoreGfx.Get(), DXGI_FORMAT_UNKNOWN, false, 1);
+	const auto psoCsGameDummy = makeCsPso(csGameDummy.Get());
+	const auto psoCsGameStoreTrigger = makeCsPso(csGameStoreTrigger.Get());
+
+	// Custom compute shaders written to disk
+	{
+		const auto csRead3d = CompileHlsl(
+			"Texture3D<uint> vol : register(t0);\n"
+			"RWStructuredBuffer<uint> outBuf : register(u0);\n"
+			"[numthreads(1, 1, 1)]\n"
+			"void main() { outBuf[0] = vol.Load(int4(1, 1, 1, 0)); }\n", "main", "cs_5_0");
+		std::ofstream out(dir / L"cs_read3d.cso", std::ios::binary);
+		out.write(static_cast<const char *>(csRead3d->GetBufferPointer()), csRead3d->GetBufferSize());
+	}
+	{
+		const auto csWriteFloats = CompileHlsl(
+			"RWStructuredBuffer<float> dst : register(u0);\n"
+			"[numthreads(1, 1, 1)]\n"
+			"void main() {\n"
+			"  dst[0] = 12.5;\n"
+			"  dst[1] = -3.25;\n"
+			"  dst[2] = 99.0;\n"
+			"  dst[3] = 7.5;\n"
+			"}\n", "main", "cs_5_0");
+		std::ofstream out(dir / L"cs_write_floats.cso", std::ios::binary);
+		out.write(static_cast<const char *>(csWriteFloats->GetBufferPointer()), csWriteFloats->GetBufferSize());
+	}
+
+	const D3D12_VIEWPORT vp4{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+	const D3D12_RECT scissor4{ 0, 0, 4, 4 };
+	const float black[4] = { 0, 0, 0, 1 };
+
+	// --- Part 2: WARP GPU Full `clear` (o0, o[$i], ResourceRt, oD depth+stencil, D32_FLOAT stencil skip, RWTexture2D/3D, RWByteAddressBuffer, Region UAV, cs-u0) ---
+	{
+		std::ofstream(root) <<
+			"[Constants]\n"
+			"global $slot = 1\n"
+			"[ResourceRt]\n"
+			"type = Texture2D\n"
+			"width = 4\n"
+			"height = 4\n"
+			"format = R8G8B8A8_UNORM\n"
+			"bind_flags = render_target shader_resource\n"
+			"[ResourceRwTex2D]\n"
+			"type = RWTexture2D\n"
+			"width = 4\n"
+			"height = 4\n"
+			"format = R8G8B8A8_UNORM\n"
+			"[ResourceRwTex3D]\n"
+			"type = RWTexture3D\n"
+			"width = 2\n"
+			"height = 2\n"
+			"depth = 2\n"
+			"format = R32_UINT\n"
+			"[ResourceVolOut]\n"
+			"type = RWStructuredBuffer\n"
+			"stride = 4\n"
+			"byte_width = 16\n"
+			"[ResourceRawUav]\n"
+			"type = RWByteAddressBuffer\n"
+			"byte_width = 16\n"
+			"[ResourceBigUav]\n"
+			"type = RWStructuredBuffer\n"
+			"stride = 4\n"
+			"byte_width = 32\n"
+			"[ResourceSubUav]\n"
+			"[CustomShaderRead3D]\n"
+			"cs = cs_read3d.cso\n"
+			"cs-t0 = ResourceRwTex3D\n"
+			"cs-u0 = ResourceVolOut\n"
+			"dispatch = 1, 1, 1\n"
+			"[ShaderOverrideClearAll]\n"
+			"hash = " << HexHash16(psTriggerClearHash) << "\n"
+			"clear = o0 0 1 0 1\n"
+			"clear = o[$slot] 0 0 1 1\n"
+			"clear = ResourceRt 1 0 1 1\n"
+			"clear = ResourceRwTex2D 0.25 0.5 0.75 1.0\n"
+			"clear = ResourceRwTex3D int 0x11223344\n"
+			"run = CustomShaderRead3D\n"
+			"clear = ResourceRawUav int 0xDEADBEEF\n"
+			"clear = ResourceBigUav int 0x12345678\n"
+			"ResourceSubUav = ref ResourceBigUav->Region(16, 16)\n"
+			"clear = ResourceSubUav int 0xCAFEBABE\n"
+			"handling = skip\n"
+			"[ShaderOverrideClearDsv]\n"
+			"hash = " << HexHash16(psTriggerDsvHash) << "\n"
+			"clear = oD depth 0.5\n"
+			"clear = oD stencil 0x2A\n"
+			"handling = skip\n"
+			"[ShaderOverrideClearD32Stencil]\n"
+			"hash = " << HexHash16(psTriggerD32Hash) << "\n"
+			"clear = oD stencil 5\n"
+			"handling = skip\n"
+			"[ShaderOverrideSampleRw2D]\n"
+			"hash = " << HexHash16(psSampleT0Hash) << "\n"
+			"ps-t0 = ResourceRwTex2D\n"
+			"[ShaderOverrideSampleRt]\n"
+			"hash = " << HexHash16(psSampleT0RtHash) << "\n"
+			"ps-t0 = ResourceRt\n"
+			"[ShaderOverrideCsUavClear]\n"
+			"hash = " << HexHash16(csGameDummyHash) << "\n"
+			"clear = cs-u0 int 0x55667788\n"
+			"handling = skip\n";
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"load F7 Part 2 clear INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+
+		// Game UAV buffer for cs-u0 clear test
+		D3D12_RESOURCE_DESC uavBufDesc{};
+		uavBufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		uavBufDesc.Width = 16;
+		uavBufDesc.Height = 1;
+		uavBufDesc.DepthOrArraySize = 1;
+		uavBufDesc.MipLevels = 1;
+		uavBufDesc.SampleDesc.Count = 1;
+		uavBufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		uavBufDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		ComPtr<ID3D12Resource> gameCsUav;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&gameCsUav)), "F7 gameCsUav");
+
+		D3D12_DESCRIPTOR_HEAP_DESC shDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> shHeap;
+		ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&shDesc, IID_PPV_ARGS(&shHeap)), "F7 Part2 heap");
+		const UINT inc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		D3D12_SHADER_RESOURCE_VIEW_DESC srvD{};
+		srvD.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		srvD.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		srvD.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		srvD.Texture2D.MipLevels = 1;
+		ctx.wrappedDevice->CreateShaderResourceView(rtMain.Get(), &srvD, shHeap->GetCPUDescriptorHandleForHeapStart());
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uavD{};
+		uavD.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+		uavD.Buffer.NumElements = 4;
+		uavD.Buffer.StructureByteStride = 4;
+		ctx.wrappedDevice->CreateUnorderedAccessView(gameCsUav.Get(), nullptr, &uavD,
+			D3D12_CPU_DESCRIPTOR_HANDLE{ shHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(inc) });
+		ID3D12DescriptorHeap *heaps[] = { shHeap.Get() };
+
+		ctx.Reset();
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, shHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(2, rtvHandles, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtvHandles[0], black, 0, nullptr);
+		ctx.list->ClearRenderTargetView(rtvHandles[1], black, 0, nullptr);
+		// Trigger all RT/RWTexture/RWBuffer/Region clears
+		ctx.list->SetPipelineState(psoTriggerClear.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		// Trigger compute UAV slot clear on gameCsUav
+		ctx.list->SetComputeRootSignature(csRs.Get());
+		ctx.list->SetComputeRootDescriptorTable(0,
+			D3D12_GPU_DESCRIPTOR_HANDLE{ shHeap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(inc) });
+		ctx.list->SetPipelineState(psoCsGameDummy.Get());
+		ctx.list->Dispatch(1, 1, 1);
+		ctx.SubmitAndWait();
+
+		const auto pxO0 = ReadTexturePixel(ctx, rtMain.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		const auto pxO1 = ReadTexturePixel(ctx, rtAux.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		ParityRequire(pxO0[0] == 0 && pxO0[1] == 255 && pxO0[2] == 0, "clear = o0 0 1 0 1 cleared o0 to GREEN");
+		ParityRequire(pxO1[0] == 0 && pxO1[1] == 0 && pxO1[2] == 255, "clear = o[$slot] 0 0 1 1 cleared dynamic o1 to BLUE");
+
+		// Verify ResourceRwTex2D & ResourceRt via sampling draws
+		ctx.Reset();
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, shHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtvHandles[0], FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtvHandles[0], black, 0, nullptr);
+		ctx.list->SetPipelineState(psoSampleT0.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->OMSetRenderTargets(1, &rtvHandles[1], FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtvHandles[1], black, 0, nullptr);
+		ctx.list->SetPipelineState(psoSampleT0Rt.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto pxRw2D = ReadTexturePixel(ctx, rtMain.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		const auto pxResRt = ReadTexturePixel(ctx, rtAux.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		ParityRequire(pxRw2D[0] >= 62 && pxRw2D[0] <= 66 && pxRw2D[1] >= 126 && pxRw2D[1] <= 130 &&
+			pxRw2D[2] >= 189 && pxRw2D[2] <= 193,
+			"clear = ResourceRwTex2D 0.25 0.5 0.75 1.0 cleared RWTexture2D");
+		ParityRequire(pxResRt[0] == 255 && pxResRt[1] == 0 && pxResRt[2] == 255,
+			"clear = ResourceRt 1 0 1 1 cleared named RT resource to MAGENTA");
+
+		// Verify RWTexture3D, RWByteAddressBuffer, Region UAV clear, & game cs-u0 clear
+		{
+			const auto volOut = EnsureLoadedResourceForPreSkin(ctx.nativeDevice.Get(), L"ResourceVolOut");
+			ParityRequire(volOut && volOut->uavResource, "ResourceVolOut allocated");
+			const auto w = ReadBufferUints(ctx, volOut->uavResource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 1);
+			ParityRequire(w[0] == 0x11223344u, "clear = ResourceRwTex3D int 0x11223344 cleared RWTexture3D");
+		}
+		{
+			const auto rawUav = EnsureLoadedResourceForPreSkin(ctx.nativeDevice.Get(), L"ResourceRawUav");
+			ParityRequire(rawUav && rawUav->uavResource, "ResourceRawUav allocated");
+			const auto w = ReadBufferUints(ctx, rawUav->uavResource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+			ParityRequire(w[0] == 0xDEADBEEFu && w[3] == 0xDEADBEEFu,
+				"clear = ResourceRawUav int 0xDEADBEEF cleared RWByteAddressBuffer");
+		}
+		{
+			const auto bigUav = EnsureLoadedResourceForPreSkin(ctx.nativeDevice.Get(), L"ResourceBigUav");
+			ParityRequire(bigUav && bigUav->uavResource, "ResourceBigUav allocated");
+			const auto w = ReadBufferUints(ctx, bigUav->uavResource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 8);
+			ParityRequire(w[0] == 0x12345678u && w[3] == 0x12345678u &&
+				w[4] == 0xCAFEBABEu && w[7] == 0xCAFEBABEu,
+				"clear = ResourceSubUav int 0xCAFEBABE cleared only Region(16, 16) leaving prefix intact");
+		}
+		{
+			const auto w = ReadBufferUints(ctx, gameCsUav.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+			ParityRequire(w[0] == 0x55667788u && w[3] == 0x55667788u,
+				"clear = cs-u0 int 0x55667788 cleared bound game compute UAV slot");
+		}
+
+		// Verify oD depth+stencil clear on D24_UNORM_S8_UINT and clean stencil-only skip on D32_FLOAT
+		ctx.Reset();
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtvHandles[0], FALSE, &dsv24H);
+		ctx.list->ClearRenderTargetView(rtvHandles[0], black, 0, nullptr);
+		ctx.list->ClearDepthStencilView(dsv24H, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.9f, 0x00, 0, nullptr);
+		// Trigger clear = oD depth 0.5 + clear = oD stencil 0x2A
+		ctx.list->SetPipelineState(psoTriggerDsv.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		// Draw near (z=0.25 < 0.5) with matching stencil 0x2A -> MUST PASS (GREEN) into rtMain
+		ctx.list->OMSetStencilRef(0x2A);
+		ctx.list->SetPipelineState(psoDsNear.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		// Draw far (z=0.75 > 0.5) with matching stencil 0x2A -> MUST FAIL depth (stays BLACK) into rtAux
+		ctx.list->OMSetRenderTargets(1, &rtvHandles[1], FALSE, &dsv24H);
+		ctx.list->ClearRenderTargetView(rtvHandles[1], black, 0, nullptr);
+		ctx.list->SetPipelineState(psoDsFar.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		// Draw near with wrong stencil 0x11 -> MUST FAIL stencil (stays BLACK) into rtAux
+		ctx.list->OMSetStencilRef(0x11);
+		ctx.list->SetPipelineState(psoDsNear.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		// Trigger clear = oD stencil 5 on depth-only D32_FLOAT -> MUST cleanly skip with zero Debug Layer errors!
+		ctx.list->OMSetRenderTargets(1, &rtvHandles[1], FALSE, &dsv32H);
+		ctx.list->SetPipelineState(psoTriggerD32.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto pxDsPass = ReadTexturePixel(ctx, rtMain.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		const auto pxDsFail = ReadTexturePixel(ctx, rtAux.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		ParityRequire(pxDsPass[0] == 0 && pxDsPass[1] == 255 && pxDsPass[2] == 0,
+			"clear = oD depth 0.5 + stencil 0x2A passed z=0.25 with stencil 0x2A");
+		ParityRequire(pxDsFail[0] == 0 && pxDsFail[1] == 0 && pxDsFail[2] == 0,
+			"clear = oD depth 0.5 + stencil 0x2A rejected z=0.75 and mismatched stencil 0x11");
+		ParityRequire(ctx.debugErrorCount == 0, "F7 Part 2 produced zero D3D12 Debug Layer errors");
+	}
+
+	// --- Part 3: WARP GPU Synchronous `store` (Default-Heap Named & Pipeline Buffers + $Pool[$i] + Reload Reset) ---
+	{
+		// Helper to create & upload a DEFAULT-heap buffer of floats, left in finalState
+		auto createDefaultFloatBuf = [&](const std::array<float, 4> &vals, UINT64 sizeBytes,
+			D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES finalState) {
+			D3D12_RESOURCE_DESC bd{};
+			bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			bd.Width = sizeBytes;
+			bd.Height = 1;
+			bd.DepthOrArraySize = 1;
+			bd.MipLevels = 1;
+			bd.SampleDesc.Count = 1;
+			bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			bd.Flags = flags;
+			ComPtr<ID3D12Resource> defBuf, upBuf;
+			ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+				&defaultHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&defBuf)), "F7 defBuf");
+			D3D12_RESOURCE_DESC ud = bd;
+			ud.Flags = D3D12_RESOURCE_FLAG_NONE;
+			ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+				&uploadHeap, D3D12_HEAP_FLAG_NONE, &ud, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upBuf)), "F7 upBuf");
+			void *mapped = nullptr;
+			ParityCheckHr(upBuf->Map(0, nullptr, &mapped), "map upBuf");
+			std::memset(mapped, 0, static_cast<size_t>(sizeBytes));
+			std::memcpy(mapped, vals.data(), sizeof(vals));
+			upBuf->Unmap(0, nullptr);
+			ctx.Reset();
+			ctx.list->CopyBufferRegion(defBuf.Get(), 0, upBuf.Get(), 0, sizeBytes);
+			if (finalState != D3D12_RESOURCE_STATE_COMMON && finalState != D3D12_RESOURCE_STATE_COPY_DEST) {
+				D3D12_RESOURCE_BARRIER b{};
+				b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				b.Transition = { defBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, finalState };
+				ctx.list->ResourceBarrier(1, &b);
+			}
+			ctx.SubmitAndWait();
+			return defBuf;
+		};
+
+		const auto gameDefaultCb = createDefaultFloatBuf({ 3.5f, -8.25f, 42.0f, 1.0f }, 256,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+		const auto gameDefaultSrv = createDefaultFloatBuf({ 11.25f, 22.5f, 33.75f, 44.0f }, 64,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		const auto gameDefaultVb = createDefaultFloatBuf({ 5.5f, 6.25f, 7.75f, 8.5f }, 64,
+			D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+		const auto gameDefaultUav = createDefaultFloatBuf({ 101.5f, -202.25f, 303.0f, 404.5f }, 64,
+			D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+		std::ofstream(root) <<
+			"[Constants]\n"
+			"global $uid = 42\n"
+			"global $gpu0 = 0\n"
+			"global $gpu1 = 0\n"
+			"global $gpu_oob = 99\n"
+			"global $read_pool_set = 0\n"
+			"global $read_pool_default = 0\n"
+			"global $read_fifo_set = 0\n"
+			"global $read_fifo_other = 0\n"
+			"global $pool_sum = 0\n"
+			"global $cb_table = 0\n"
+			"global $cb_root = 0\n"
+			"global $srv_val = 0\n"
+			"global $vb_val = 0\n"
+			"global $uav_val = 0\n"
+			"[ResourceGpuOut]\n"
+			"type = RWStructuredBuffer\n"
+			"stride = 4\n"
+			"byte_width = 16\n"
+			"[PoolFloats]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 4\n"
+			"pool_variable_default_value = -5.0\n"
+			"filename = dummy.dds\n"
+			"[PoolFifo]\n"
+			"pool_index_type = fifo\n"
+			"pool_size = 4\n"
+			"pool_variable_default_value = -7.0\n"
+			"filename = dummy.dds\n"
+			"[CustomShaderWriteGpuOut]\n"
+			"cs = cs_write_floats.cso\n"
+			"cs-u0 = ResourceGpuOut\n"
+			"dispatch = 1, 1, 1\n"
+			"[ShaderOverrideProduceGpuOut]\n"
+			"hash = " << HexHash16(psTriggerClearHash) << "\n"
+			"run = CustomShaderWriteGpuOut\n"
+			"handling = skip\n"
+			"[ShaderOverrideStoreGfx]\n"
+			"hash = " << HexHash16(psTriggerStoreGfxHash) << "\n"
+			"store = $gpu0, ResourceGpuOut, 0\n"
+			"store = $gpu1, ResourceGpuOut, 1\n"
+			"store = $gpu_oob, ResourceGpuOut, 999\n"
+			"store = $PoolFloats[1], ResourceGpuOut, 2\n"
+			"store = $PoolFifo[$uid], ResourceGpuOut, 3\n"
+			"$read_pool_set = $PoolFloats[1]\n"
+			"$read_pool_default = $PoolFloats[0]\n"
+			"$read_fifo_set = $PoolFifo[$uid]\n"
+			"$read_fifo_other = $PoolFifo[99]\n"
+			"$pool_sum = $PoolFloats[1] + $PoolFifo[$uid]\n"
+			"store = $cb_table, ps-cb0, 1\n"
+			"store = $cb_root, ps-cb1, 2\n"
+			"store = $srv_val, ps-t0, 2\n"
+			"store = $vb_val, vb0, 3\n"
+			"handling = skip\n"
+			"[ShaderOverrideStoreCs]\n"
+			"hash = " << HexHash16(csGameStoreTriggerHash) << "\n"
+			"store = $uav_val, cs-u0, 1\n"
+			"handling = skip\n";
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"load F7 Part 3 GPU store INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+
+		// Step A: Execute CustomShaderWriteGpuOut in CL 1 and wait for GPU completion
+		ctx.Reset();
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtvHandles[0], FALSE, nullptr);
+		ctx.list->SetPipelineState(psoTriggerClear.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		// Step B: Bind game DEFAULT-heap CB/SRV/VB/UAV and trigger store in CL 2
+		D3D12_DESCRIPTOR_HEAP_DESC shDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		ComPtr<ID3D12DescriptorHeap> shHeap;
+		ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&shDesc, IID_PPV_ARGS(&shHeap)), "F7 Part3 heap");
+		const UINT inc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		// Slot 0: SRV for gameDefaultSrv
+		D3D12_SHADER_RESOURCE_VIEW_DESC bufSrv{};
+		bufSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+		bufSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		bufSrv.Buffer.NumElements = 4;
+		bufSrv.Buffer.StructureByteStride = 4;
+		ctx.wrappedDevice->CreateShaderResourceView(gameDefaultSrv.Get(), &bufSrv, shHeap->GetCPUDescriptorHandleForHeapStart());
+		// Slot 1: CBV for gameDefaultCb
+		D3D12_CONSTANT_BUFFER_VIEW_DESC bufCbv{ gameDefaultCb->GetGPUVirtualAddress(), 256 };
+		ctx.wrappedDevice->CreateConstantBufferView(&bufCbv,
+			D3D12_CPU_DESCRIPTOR_HANDLE{ shHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(inc) });
+		// Slot 2: UAV for gameDefaultUav
+		D3D12_UNORDERED_ACCESS_VIEW_DESC bufUav{};
+		bufUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+		bufUav.Buffer.NumElements = 4;
+		bufUav.Buffer.StructureByteStride = 4;
+		ctx.wrappedDevice->CreateUnorderedAccessView(gameDefaultUav.Get(), nullptr, &bufUav,
+			D3D12_CPU_DESCRIPTOR_HANDLE{ shHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(inc) * 2 });
+		ID3D12DescriptorHeap *heaps[] = { shHeap.Get() };
+
+		ctx.Reset();
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, shHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->SetGraphicsRootDescriptorTable(1,
+			D3D12_GPU_DESCRIPTOR_HANDLE{ shHeap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(inc) });
+		ctx.list->SetGraphicsRootConstantBufferView(2, gameDefaultCb->GetGPUVirtualAddress());
+		const D3D12_VERTEX_BUFFER_VIEW vbv{ gameDefaultVb->GetGPUVirtualAddress(), 16, 4 };
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtvHandles[0], FALSE, nullptr);
+		ctx.list->SetPipelineState(psoTriggerStoreGfx.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		// Compute UAV store
+		ctx.list->SetComputeRootSignature(csRs.Get());
+		ctx.list->SetComputeRootDescriptorTable(0,
+			D3D12_GPU_DESCRIPTOR_HANDLE{ shHeap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(inc) * 2 });
+		ctx.list->SetPipelineState(psoCsGameStoreTrigger.Get());
+		ctx.list->Dispatch(1, 1, 1);
+		ctx.SubmitAndWait();
+
+		Vm::State vm;
+		ParityRequire(std::fabs(vm.Evaluate(L"$gpu0") - 12.5) < 1e-4, "store read ResourceGpuOut[0] == 12.5 from DEFAULT heap");
+		ParityRequire(std::fabs(vm.Evaluate(L"$gpu1") - (-3.25)) < 1e-4, "store read ResourceGpuOut[1] == -3.25 from DEFAULT heap");
+		ParityRequire(std::fabs(vm.Evaluate(L"$gpu_oob") - 0.0) < 1e-4, "store out-of-bounds offset returned 0.0");
+		ParityRequire(std::fabs(vm.Evaluate(L"$read_pool_set") - 99.0) < 1e-4, "store into $PoolFloats[1] persisted 99.0");
+		ParityRequire(std::fabs(vm.Evaluate(L"$read_pool_default") - (-5.0)) < 1e-4, "unset $PoolFloats[0] returned pool_variable_default_value -5.0");
+		ParityRequire(std::fabs(vm.Evaluate(L"$read_fifo_set") - 7.5) < 1e-4, "store into $PoolFifo[$uid] persisted 7.5");
+		ParityRequire(std::fabs(vm.Evaluate(L"$read_fifo_other") - (-7.0)) < 1e-4, "unset $PoolFifo[99] returned pool_variable_default_value -7.0");
+		ParityRequire(std::fabs(vm.Evaluate(L"$pool_sum") - 106.5) < 1e-4, "expression evaluated $PoolFloats[1] + $PoolFifo[$uid] == 106.5");
+		ParityRequire(std::fabs(vm.Evaluate(L"$cb_table") - (-8.25)) < 1e-4, "store read DEFAULT-heap table ps-cb0[1] == -8.25");
+		ParityRequire(std::fabs(vm.Evaluate(L"$cb_root") - 42.0) < 1e-4, "store read DEFAULT-heap root ps-cb1[2] == 42.0");
+		ParityRequire(std::fabs(vm.Evaluate(L"$srv_val") - 33.75) < 1e-4, "store read DEFAULT-heap ps-t0[2] == 33.75");
+		ParityRequire(std::fabs(vm.Evaluate(L"$vb_val") - 8.5) < 1e-4, "store read DEFAULT-heap vb0[3] == 8.5");
+		ParityRequire(std::fabs(vm.Evaluate(L"$uav_val") - (-202.25)) < 1e-4, "store read DEFAULT-heap cs-u0[1] == -202.25");
+		ParityRequire(ctx.debugErrorCount == 0, "F7 Part 3 produced zero D3D12 Debug Layer errors");
+
+		// Step C: Reload (F10) resets pool variables cleanly to updated pool_variable_default_value
+		std::ofstream(root) <<
+			"[Constants]\n"
+			"global $after_reload = 0\n"
+			"[PoolFloats]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 4\n"
+			"pool_variable_default_value = 123.0\n"
+			"filename = dummy.dds\n"
+			"[Present]\n"
+			"$after_reload = $PoolFloats[1]\n";
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"reload F7 pool variable reset INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+		DX12PresentCall presentCall;
+		DX12ModRunPresentPhase(nullptr, presentCall, false);
+		Vm::State vmReload;
+		ParityRequire(std::fabs(vmReload.Evaluate(L"$after_reload") - 123.0) < 1e-4,
+			"reload reset $PoolFloats[1] to updated pool_variable_default_value 123.0");
+	}
+
+	// Clean up
+	std::ofstream(root) << "[Constants]\n";
+	ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"restore clean state after F7 test");
+	DX12ModRefreshRuntimeStateAfterReload();
+	std::filesystem::remove_all(dir);
+	std::puts("PASS DX12 F7 full clear (RTV/DSV/UAV/textures/slots) and GPU synchronous store + $Pool[...]");
+}
+
 } // namespace
 
 bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
@@ -2953,6 +3714,10 @@ bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--copy-options-region-resource") == 0) {
 		TestCopyOptionsRegionAndResourceOptions(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--clear-and-gpu-store") == 0) {
+		TestFullClearAndGpuSyncStore(device);
 		return true;
 	}
 	return false;

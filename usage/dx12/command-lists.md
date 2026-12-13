@@ -57,8 +57,8 @@ run = CommandListApply
 | `<vs\|hs\|ds\|gs\|ps\|cs>-cbN/cb[$i]/cb[a:b]`、`ps-uN/cs-uN`（含动态槽/范围） | 全 6 阶段 CBV 与 PS/CS UAV 绑定 |
 | `ResourceA = ref/copy/resolve_msaa/sample ...`、`->Region(偏移, 长度)` | 资源别名、纹理或缓冲快照、MSAA 解析、IA 采样与缓冲区段复制（详见[资源与引用](./resources)） |
 | `Pool名称[索引] = ref ...`、`Pool名称[*] = null/ref ...`、`PoolA[a:b] = ref PoolB[c:d]` | 文件纹理池单槽读写、整池清空/广播与区间引用（详见[资源与引用](./resources#按索引保存纹理引用)） |
-| `store = $变量, Resource/阶段-cbN, 下标` | 从驻留上传缓冲或游戏 CBV 读取 float32 到标量 |
-| `clear = Resource名称 [值...]` | 清除命名的可写计算缓冲区 |
+| `store = $变量\|$Pool[$i], Resource/管线槽, 下标` | 从驻留上传缓冲、已提交默认堆 UAV/SO 缓冲或绑定的 `*-cbN`/`*-tN`/`*-uN`/`vbN`/`ib`/`soN` 同步读回 float32 到标量或池变量 `$Pool[$i]` |
+| `clear = 目标 [int\|depth\|stencil] [值...]` | 清除命名 RTV/DSV/UAV 纹理（1D/2D/2DArray/3D）、RW/Raw 缓冲、可写 `->Region` 引用，以及 `o0`–`o7`/`o[$i]`/`oD`/`bb`/`ps-uN`/`cs-uN` 管线槽 |
 | `analyse_options = ...`、`dump = [格式...] Resource名称` | F8 帧分析期间按调用选择导出项或导出命名资源 |
 | `xN/yN/zN/wN = 表达式` | IniParams 分量 |
 
@@ -243,7 +243,7 @@ post $value = 3
 
 ## 从缓冲区读取标量
 
-绘制和派发命令列表可以用 `store` 从已加载的命名缓冲区读取一个 32 位浮点数。目标是已声明的全局或局部标量，下一条命令就能使用它。资源可以通过 `ref` 别名指定。
+绘制、派发和自定义计算命令列表可以用 `store` 从命名缓冲区或绑定的游戏管线缓冲区读取一个 32 位浮点数。目标可以是已声明的全局/局部标量，也可以是池变量 `$Pool名称[下标表达式]`（在表达式中用 `$Pool名称[下标]` 读取，未写入槽返回 `[Pool*]` 的 `pool_variable_default_value`，默认 `0`），下一条命令即可使用。资源可以通过 `ref` 别名指定。
 
 ```ini
 [ResourceSamples]
@@ -251,53 +251,46 @@ type = Buffer
 format = R32_FLOAT
 filename = samples.buf
 
+[PoolValues]
+pool_index_type = ring
+pool_size = 4
+pool_variable_default_value = -5.0
+
 [CommandListRead]
 local $sample = 0
 store = $sample, ResourceSamples, 1
-if $sample > 0.5
+store = $PoolValues[1], ResourceGpuOut, 2
+if $sample > 0.5 && $PoolValues[1] > 0
     handling = skip
 endif
 ```
 
 下标从底层缓冲区的第一个 float 开始。例中的 `1` 读取字节 4 至 7；`1.75` 读取相同位置。有效下标超出缓冲末尾时写入 0。空资源、负数、非有限或超过 32 位无符号整数范围的下标会保留原值。锁定变量也保留原值。
 
-本路径读取当前驻留的上传缓冲区。F10 重新加载资源后，后续命令读取新内容。对于已创建 GPU 可写副本、录制范围资源或 GPU 拷贝快照，`store` 保留变量原值。
+- **上传堆快路径**：命名上传缓冲与游戏上传堆 CBV 直接从 CPU 映射读取，无 GPU 同步。
+- **默认堆同步 GPU 读回**：已提交到队列的持久化默认堆 UAV 缓冲（如前一命令列表派发写入的 `RWStructuredBuffer`）、流输出缓冲，以及游戏绑定在 `vs/hs/ds/gs/ps/cs-cbN`（经 `CopyBufferRegion`/`CopyResource` 写入的默认堆 CBV）、`*-tN`、`ps-uN`/`cs-uN`、`vbN`、`ib`、`soN`（含动态槽如 `cs-u[$i]`）上的默认堆缓冲，会通过独立同步拷贝列表与围栏读回实际 GPU 浮点值，并遵循 D3D12 隐式状态衰减规则保持调试层零报错。
+- **安全保护**：对于仍在当前未提交命令列表中新建/清空/复制的缓冲副本（`copy` 快照、录制域缓冲或本条命令列表刚清/写的 UAV）、从未写入的未初始化默认堆 CBV、已释放资源、可别名的 placed resource 以及重载前/已关闭命令列表上的过期绑定，`store` 均保持目标原值不变，不读取未执行或无效字节。
 
-游戏绑定的上传缓冲区可以通过 `vs-cbN`、`hs-cbN`、`ds-cbN`、`gs-cbN`、`ps-cbN` 和 `cs-cbN` 读取。槽位 N 为 0 至 13，使用寄存器空间 0。根 CBV 和描述符表 CBV 都遵循根签名的阶段可见性。根签名禁止某阶段访问时，该阶段的读取会保留标量原值。同一绘制在顶点和像素阶段分别绑定 b0 时，下列命令各自读取对应缓冲区的第一个 float。
+## 清除渲染目标、深度模板、纹理与 UAV 缓冲区
 
-```ini
-local $first = 0
-local $pixel = 0
-store = $first, vs-cb0, 0
-store = $pixel, ps-cb0, 0
-```
+`clear` 支持 DX11 顺序无关的参数语法 `clear = <目标> [int|depth|stencil] [v0 [v1 [v2 [v3]]]]`，可用于绘制、计算、`[Clear*]` 事件和 `[CustomShader*]` 命令列表：
 
-下标始终从底层缓冲区字节 0 开始，即使绑定窗口从字节 256 开始，或所读位置超出窗口。命令读取录制当时 CPU 可访问的上传内存。空槽、已释放资源、默认堆、可别名的 placed resource 和内联根常量会保留标量原值。F10 后需要重新绑定，描述符必须在启用此功能后创建或重写。执行间接命令或 bundle 后也需重新绑定。
-
-## 清除可写缓冲区
-
-普通 `Buffer` 和 `StructuredBuffer` 可以通过 `bind_flags = unordered_access` 启用清除。[bind_flags](./resources#文件资源) 中有可识别的标志时，`clear` 和计算着色器使用同一套 UAV 写入规则。只有实际引用的缓冲区允许写入时，才能通过别名清除它。
+- **渲染目标与后缓冲**：`o0`–`o7`、动态槽 `o[$i]`、`bb`/`r_bb`/`f_bb` 以及带 `bind_flags = render_target` 的命名纹理，执行 `ClearRenderTargetView`（使用 4 通道浮点颜色，未填写通道沿用最后一个值）。
+- **深度与模板目标**：`oD` 与带 `bind_flags = depth_stencil` 的命名深度纹理，支持 `depth`、`stencil`、`depth stencil` 或省略关键字（同时清除）；深度/模板值在通道广播前按 DX11 规则提取（例如 `clear = oD 0.4 3` 清除深度 `0.4`、模板 `3`）。对不含模板平面的深度格式（如 `D32_FLOAT`）请求仅清除 `stencil` 时安全跳过而不触发 D3D12 调试层错误；清除 `oD` 会递增深度写入版本使 `reuse_unchanged` 快照正确失效。
+- **UAV 纹理与缓冲区**：命名持久/录制域 `RWTexture1D`/`RWTexture2D`/`RWTexture2DArray`/`RWTexture3D`、`RWBuffer`/`RWStructuredBuffer`/`RWByteAddressBuffer`/`AppendStructuredBuffer`/`ConsumeStructuredBuffer`、可写 `ref Resource->Region(offset, length)` 缓冲区子区域，以及当前绑定的 `ps-u0..7`、`cs-u0..63`、`ps-u[$i]`、`cs-u[$i]` 管线槽（支持根 UAV 与描述符表 UAV）。
 
 ```ini
-[ResourceCounters]
-type = StructuredBuffer
-stride = 16
-array = 4
-bind_flags = shader_resource unordered_access
-
-[CommandListResetCounters]
-clear = ResourceCounters 0
+[CommandListClearDemo]
+clear = o0 0 1 0 1
+clear = oD depth 0.5
+clear = oD stencil 0x2A
+clear = ResourceRwTex2D 0.25 0.5 0.75 1.0
+clear = ResourceRwTex3D int 0x11223344
+clear = ResourceSubUav int 0xCAFEBABE
+clear = cs-u0 int 0x55667788
 ```
 
-在绘制或计算命令列表中，`clear` 可以清除整个命名的 `RWStructuredBuffer`，或使用 1、2、4 个 32 位分量的 `RWBuffer`（`FLOAT`、`UINT`、`SINT`）。支持 `compute_scope=recording` 和解析到这些缓冲区的资源别名。后续派发可以立即读取结果。若用 `clear` 写入 `dispatchindirect` 的参数缓冲区，每条间接派发都会读到上一次清除所写的线程组数。
-
-```ini
-[CommandListPrepare]
-clear = ResourceFloatPairs 0.5 1
-clear = ResourceCounters 0xffffffff
-```
-
-省略数值时写零。对于带格式的缓冲区，可提供最多四个数值，未填写的分量沿用最后一个值。任何一个十六进制值或 `int` 都会选用整数清除。十六进制保留原始 32 位，十进制按整数清除时截去小数部分。结构化缓冲区的每个 32 位字都使用第一个值。此命令目前只接受命名缓冲区，普通纹理、绑定槽和区域留待支持。
+省略数值时写零。任何十六进制字面量或 `int` 关键字都会选用整数清除（`ClearUnorderedAccessViewUint`），否则对可浮点清除格式使用 `ClearUnorderedAccessViewFloat`。普通 `Buffer` 和 `StructuredBuffer` 可通过 `bind_flags = unordered_access` 启用清除。
 
 ## 帧分析命令
 

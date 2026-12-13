@@ -38,6 +38,12 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	const DX12CustomComputeSession *session, UINT64 generation, MigotoCommandVmUtils::State &vm,
 	const Bunny::CommandListAction &action);
 
+bool DX12ClearCommandTarget(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const Bunny::CommandListAction &action, MigotoCommandVmUtils::State &vm,
+	DX12CustomComputeSession &session, UINT64 generation,
+	const DX12ModIaReplacement::OutputOverrideState *activeOutputOverride = nullptr,
+	const DX12DispatchSlotMap *activeComputeResources = nullptr);
+
 float DX12ReadBoundShaderFilter(ID3D12GraphicsCommandList *commandList, size_t stage);
 
 bool AppendResourceViewsForCommandList(
@@ -2287,6 +2293,12 @@ public:
 					}
 				} else if (action.kind == Bunny::CommandListActionKind::ResourceAssignment) {
 					ApplyResourceAssignment(action);
+				} else if (action.kind == Bunny::CommandListActionKind::ClearUav) {
+					ApplyUavClear(action, generation);
+				} else if (action.kind == Bunny::CommandListActionKind::StoreBufferFloat) {
+					observedDynamicCommandState = true;
+					if (mExecuteCommands && mDevice && mCommandList)
+						DX12StoreBufferFloat(mDevice, mCommandList, mComputeSession.get(), generation, mVm, action);
 				} else if (action.kind == Bunny::CommandListActionKind::Dispatch || action.kind == Bunny::CommandListActionKind::DispatchIndirect) {
 					if (DispatchCustomShaderAction(found->second, action, mVm, generation)) {
 						dispatched = true;
@@ -2784,11 +2796,12 @@ public:
 	void ApplyUavClear(const Bunny::CommandListAction &action, UINT64 generation)
 	{
 		observedDynamicCommandState = true;
-		if (!mExecuteCommands || !action.clearValues || !mDevice || !mCommandList)
+		if (!mExecuteCommands || (!action.clearValues && !action.clearSpec) || !mDevice || !mCommandList)
 			return;
 		if (!mComputeSession)
 			mComputeSession = std::make_unique<DX12CustomComputeSession>();
-		if (DX12ClearNamedComputeBuffer(mDevice, mCommandList, action.resource, *action.clearValues, *mComputeSession, generation))
+		if (DX12ClearCommandTarget(mDevice, mCommandList, action, mVm, *mComputeSession, generation,
+				&mOutputOverride, &mComputeResources))
 			mChanged = true;
 	}
 

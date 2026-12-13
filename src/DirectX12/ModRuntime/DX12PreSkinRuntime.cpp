@@ -1912,6 +1912,8 @@ void DX12ModNotifyCommandListsSubmitted(
 {
 	if (!queue || !commandLists || !numCommandLists)
 		return;
+	if (DX12HasPendingUavWrites())
+		DX12NotifyLoadedUavWritesSubmitted(numCommandLists, commandLists);
 	if (gGpuPalettePending.load(std::memory_order_acquire)) {
 		std::lock_guard lock(gNativePaletteLock);
 		for (UINT i = 0; i < numCommandLists; ++i) {
@@ -2016,7 +2018,8 @@ bool DX12ModNeedsCommandListSubmissionNotifications()
 	// for them on the game's submission thread.
 	return gHasPendingPreSkinSubmissionWorkFast != 0 ||
 		gHasPendingPreSkinOutputResizeSubmissionWorkFast != 0 ||
-		gGpuPalettePending.load(std::memory_order_acquire) != 0;
+		gGpuPalettePending.load(std::memory_order_acquire) != 0 ||
+		DX12HasPendingUavWrites();
 }
 
 

@@ -302,22 +302,53 @@ bool DX12TryResolveFromGpuVaWrapper(
 	return true;
 }
 
+void DX12StoreCbv::MarkDefaultBufferGpuWritten(ID3D12Resource *resource)
+{
+	if (!resource)
+		return;
+	AcquireSRWLockShared(&gResourceLock);
+	const auto found = gResourceByPtr.find(resource);
+	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
+		auto &record = gResources[found->second];
+		if (record.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+			record.hasHeapType && record.heapType == D3D12_HEAP_TYPE_DEFAULT)
+			std::atomic_ref<uint32_t>(record.gpuCopyWritten).store(1u, std::memory_order_release);
+	}
+	ReleaseSRWLockShared(&gResourceLock);
+}
+
 UINT64 DX12StoreCbv::UploadIdentity(D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes)
 {
 	// Wrapper-local VA records do not carry the global creation identity or heap metadata.
 	DX12BufferResourceSummary allocation;
 	if (!address || !bytes || !DX12ResolveTrackedBufferResourceByGpuVa(address, bytes, &allocation) ||
 		!allocation.hasResourceDesc || allocation.resourceOffset >= allocation.resourceDesc.Width ||
-		bytes > allocation.resourceDesc.Width - allocation.resourceOffset || !allocation.hasResourceHeapType ||
-		(allocation.resourceHeapType != D3D12_HEAP_TYPE_UPLOAD &&
-		allocation.resourceHeapType != D3D12_HEAP_TYPE_GPU_UPLOAD))
+		bytes > allocation.resourceDesc.Width - allocation.resourceOffset || !allocation.hasResourceHeapType)
 		return 0;
-	return allocation.resourceGeneration;
+	if (allocation.resourceHeapType == D3D12_HEAP_TYPE_UPLOAD ||
+		allocation.resourceHeapType == D3D12_HEAP_TYPE_GPU_UPLOAD)
+		return allocation.resourceGeneration;
+	if (allocation.resourceHeapType == D3D12_HEAP_TYPE_DEFAULT) {
+		bool gpuWritten = false;
+		AcquireSRWLockShared(&gResourceLock);
+		const auto found = gResourceByPtr.find(allocation.resource);
+		if (found != gResourceByPtr.end() && found->second < gResources.size()) {
+			const auto &record = gResources[found->second];
+			gpuWritten = record.identityGeneration == allocation.resourceGeneration &&
+				!record.hasPlacedHeapRange &&
+				std::atomic_ref<uint32_t>(const_cast<uint32_t &>(record.gpuCopyWritten)).load(std::memory_order_acquire) != 0;
+		}
+		ReleaseSRWLockShared(&gResourceLock);
+		return gpuWritten ? allocation.resourceGeneration : 0;
+	}
+	return 0;
 }
 
-Microsoft::WRL::ComPtr<ID3D12Resource> DX12StoreCbv::AcquireUpload(
-	D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes, UINT64 identity, UINT64 &width)
+Microsoft::WRL::ComPtr<ID3D12Resource> DX12StoreCbv::AcquireBuffer(
+	D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes, UINT64 identity, UINT64 &width, bool &isUpload, D3D12_RESOURCE_STATES &state)
 {
+	isUpload = false;
+	state = D3D12_RESOURCE_STATE_COMMON;
 	DX12BufferResourceSummary allocation;
 	if (!DX12ResolveTrackedBufferResourceByGpuVa(address, bytes, &allocation) || allocation.resourceGeneration != identity)
 		return {};
@@ -328,16 +359,32 @@ Microsoft::WRL::ComPtr<ID3D12Resource> DX12StoreCbv::AcquireUpload(
 		const auto &record = gResources[found->second];
 		// Placed allocation aliases can share the same VA while both objects are
 		// live. A root CBV alone cannot identify their physical byte origin.
+		const bool uploadHeap = record.hasHeapType &&
+			(record.heapType == D3D12_HEAP_TYPE_UPLOAD || record.heapType == D3D12_HEAP_TYPE_GPU_UPLOAD);
+		const bool writtenDefaultHeap = record.hasHeapType &&
+			record.heapType == D3D12_HEAP_TYPE_DEFAULT &&
+			std::atomic_ref<uint32_t>(const_cast<uint32_t &>(record.gpuCopyWritten)).load(std::memory_order_acquire) != 0;
 		if (record.identityGeneration == identity && !record.hasPlacedHeapRange &&
-			record.hasHeapType && (record.heapType == D3D12_HEAP_TYPE_UPLOAD || record.heapType == D3D12_HEAP_TYPE_GPU_UPLOAD) &&
+			(uploadHeap || writtenDefaultHeap) &&
 			address >= record.gpuVirtualAddress && address < record.gpuVirtualAddressRealEnd &&
 			bytes <= record.gpuVirtualAddressRealEnd - address && DX12ResourceSnapshotUtils::TryAddRef(record.resource)) {
 			width = record.desc.Width;
+			isUpload = uploadHeap;
+			state = record.hasCurrentState ? record.currentState : D3D12_RESOURCE_STATE_COMMON;
 			resource.Attach(record.resource);
 		}
 	}
 	ReleaseSRWLockShared(&gResourceLock);
 	return resource;
+}
+
+Microsoft::WRL::ComPtr<ID3D12Resource> DX12StoreCbv::AcquireUpload(
+	D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes, UINT64 identity, UINT64 &width)
+{
+	bool isUpload = false;
+	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+	auto resource = AcquireBuffer(address, bytes, identity, width, isUpload, state);
+	return isUpload ? resource : Microsoft::WRL::ComPtr<ID3D12Resource>{};
 }
 
 UINT64 gBufferResolveInvalidationEpoch = 0;

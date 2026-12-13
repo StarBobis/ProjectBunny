@@ -438,6 +438,8 @@ bool EnsureResourceUavLocked(
 		if (resource->uavResource)
 			RetirePreSkinResourceForCommandList(commandList, resource->uavResource);
 		resource->uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		std::atomic_ref(resource->uavGpuSubmitted).store(0u, std::memory_order_release);
+		std::atomic_ref(resource->uavDirtyOnList).store(nullptr, std::memory_order_release);
 	}
 	resource->uavCpu = cpu;
 	resource->uavHeap = heap;
@@ -1549,6 +1551,8 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 		RetirePreSkinResource(resource->uavResource);
 		std::atomic_ref(resource->uavResource).store(nullptr, std::memory_order_release);
 	}
+	std::atomic_ref(resource->uavGpuSubmitted).store(0u, std::memory_order_release);
+	std::atomic_ref(resource->uavDirtyOnList).store(nullptr, std::memory_order_release);
 	if (resource->uavHeap) {
 		RetirePreSkinDescriptorHeap(resource->uavHeap);
 		resource->uavHeap = nullptr;

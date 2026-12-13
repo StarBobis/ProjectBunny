@@ -40,12 +40,49 @@ class MigotoCommandVmUtils
 {
 public:
 	using ShortcutPermission = bool (*)();
-	enum class PoolProperty { Index, MatchFormat };
+	enum class PoolProperty { Index, MatchFormat, Variable };
 	struct PoolDeclaration {
-		std::uint32_t size;
-		bool staticIndex;
+		std::uint32_t size = 0;
+		bool staticIndex = false;
 		std::function<std::optional<float>(float, PoolProperty)> readProperty;
+		std::function<bool(float, float)> writeVariable;
 	};
+	static bool ParsePoolVariableSyntax(const std::wstring &text, std::wstring &outPoolName, std::wstring &outIndexExpr)
+	{
+		size_t start = 0;
+		while (start < text.size() && iswspace(text[start]))
+			++start;
+		size_t end = text.size();
+		while (end > start && iswspace(text[end - 1]))
+			--end;
+		if (end - start < 7 || text[start] != L'$' || text[end - 1] != L']')
+			return false;
+		if (_wcsnicmp(text.data() + start + 1, L"pool", 4) != 0)
+			return false;
+		size_t p = start + 1;
+		migoto::NamespaceScanner scope;
+		for (; p < end; ++p) {
+			const wchar_t ch = text[p];
+			if (scope.Consume(ch, text, p))
+				continue;
+			if (ch == L'[')
+				break;
+			if (iswspace(ch) || wcschr(L"]()+*/%=<>!&|^~$@#,", ch))
+				return false;
+		}
+		if (p >= end || text[p] != L'[' || p <= start + 5)
+			return false;
+		outPoolName = MigotoIniCommandListUtils::ToLower(text.substr(start + 1, p - (start + 1)));
+		outIndexExpr = text.substr(p + 1, (end - 1) - (p + 1));
+		size_t idxStart = 0;
+		while (idxStart < outIndexExpr.size() && iswspace(outIndexExpr[idxStart]))
+			++idxStart;
+		size_t idxEnd = outIndexExpr.size();
+		while (idxEnd > idxStart && iswspace(outIndexExpr[idxEnd - 1]))
+			--idxEnd;
+		outIndexExpr = outIndexExpr.substr(idxStart, idxEnd - idxStart);
+		return !outPoolName.empty() && !outIndexExpr.empty();
+	}
 	using PoolRegistry = std::unordered_map<std::wstring, PoolDeclaration>;
 	using PoolBinding = std::shared_ptr<const PoolRegistry>;
 	static void PublishPoolRegistry(PoolBinding pools, bool globalsPublished, std::uint64_t generation)
@@ -326,7 +363,8 @@ public:
 		float Parse(const PoolBinding *queuedPools = nullptr)
 		{
 			if (mode != Mode::Validate && (text->find(L"&&") != text->npos || text->find(L"||") != text->npos ||
-				HasRandomCall(*text) || text->find(L"->") != text->npos || text->find(L'#') != text->npos)) {
+				HasRandomCall(*text) || text->find(L"->") != text->npos || text->find(L'#') != text->npos ||
+				text->find(L'[') != text->npos)) {
 				plan = GetPlan();
 				if (!plan->valid) {
 					ok = false;
@@ -621,7 +659,7 @@ public:
 			return found == poolRegistry->end() ? nullptr : &found->second;
 		}
 
-		float ParsePoolOperand(bool shorthand)
+		float ParsePoolOperand(bool shorthand, bool variableAccess = false)
 		{
 			parsedPoolOperand = true;
 			if (analysis)
@@ -643,9 +681,13 @@ public:
 			}
 			const bool binding = mode == Mode::Validate && context.requireDeclaredVariables && context.initializing;
 			const bool indexed = pos < text->size() && (*text)[pos] == L'[';
-			auto property = PoolProperty::Index;
+			auto property = variableAccess ? PoolProperty::Variable : PoolProperty::Index;
 			float index = 0.f;
 			bool dynamic = false;
+			if (variableAccess && !indexed) {
+				ok = false;
+				return 0.f;
+			}
 			if (indexed) {
 				const size_t startIndex = ++pos;
 				index = ParseOr();
@@ -656,11 +698,11 @@ public:
 					if (analysis)
 						analysis->plan.hasIndexedPool = true;
 				}
-				if (!Match(L"]") || (!shorthand && !Match(L"->"))) {
+				if (!Match(L"]") || (!shorthand && !variableAccess && !Match(L"->"))) {
 					ok = false;
 					return 0.f;
 				}
-				if (!shorthand) {
+				if (!shorthand && !variableAccess) {
 					const size_t member = pos;
 					while (pos < text->size() && IsIdentifierChar((*text)[pos]))
 						++pos;
@@ -740,6 +782,23 @@ public:
 			if (pos < text->size() && (*text)[pos] == L'#') {
 				++pos;
 				return ParsePoolOperand(true);
+			}
+			if (pos + 5 <= text->size() && (*text)[pos] == L'$' &&
+				!_wcsnicmp(text->data() + pos + 1, L"pool", 4)) {
+				size_t probe = pos + 1;
+				migoto::NamespaceScanner scope;
+				for (; probe < text->size(); ++probe) {
+					const wchar_t ch = (*text)[probe];
+					if (scope.Consume(ch, *text, probe))
+						continue;
+					if (iswspace(ch) || wcschr(L"[]()+*/%=<>!&|^~$@#,", ch) ||
+						(ch == L'-' && text->compare(probe, 2, L"->") == 0))
+						break;
+				}
+				if (probe > pos + 5 && probe < text->size() && (*text)[probe] == L'[') {
+					++pos;
+					return ParsePoolOperand(false, true);
+				}
 			}
 			if (pos + 4 <= text->size() && ((*text)[pos] == L'p' || (*text)[pos] == L'P') &&
 				!_wcsnicmp(text->data() + pos, L"pool", 4))
@@ -1789,6 +1848,31 @@ public:
 		// have completed when a later operand, or another thread, reloads the INI.
 		if (!expectedPools || *expectedPools == VariableStore::current.poolRegistry)
 			write(VariableStore::current);
+	}
+
+	static bool WritePoolVariable(const ExpressionContext &context, const std::wstring &poolName,
+		float indexValue, float value, const PoolBinding *boundPools = nullptr)
+	{
+		PoolBinding registry;
+		if (boundPools && *boundPools) {
+			registry = *boundPools;
+		} else {
+			std::lock_guard<std::mutex> lock(poolRegistryMutex);
+			registry = runtimePoolRegistry;
+		}
+		if (!registry || poolName.size() <= 4)
+			return false;
+		auto found = registry->end();
+		if (!context.iniNamespace.empty() && poolName[4] != L'\\') {
+			const auto scoped = L"pool\\" + MigotoIniCommandListUtils::ToLower(std::wstring(context.iniNamespace)) +
+				L"\\" + poolName.substr(4);
+			found = registry->find(scoped);
+		}
+		if (found == registry->end())
+			found = registry->find(poolName);
+		if (found == registry->end() || !found->second.writeVariable)
+			return false;
+		return found->second.writeVariable(indexValue, value);
 	}
 
 	static void SetGlobal(const std::wstring &name, double value)

@@ -1268,8 +1268,12 @@ void ClearPreSkinHeapCompletionPointsLocked(
 void DX12ModNotifyCommandListsSubmitted(
 	ID3D12CommandQueue *queue, UINT numCommandLists, ID3D12CommandList *const *commandLists);
 
-
 bool DX12ModNeedsCommandListSubmissionNotifications();
+
+void DX12MarkLoadedUavWritePending(ID3D12GraphicsCommandList *commandList, ID3D12Resource *uavResource);
+void DX12NotifyLoadedUavWritesSubmitted(UINT numCommandLists, ID3D12CommandList *const *commandLists);
+void DX12ClearPendingUavWrites();
+bool DX12HasPendingUavWrites();
 
 
 void DX12ModRunPresentMaintenance();

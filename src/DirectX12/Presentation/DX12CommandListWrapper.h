@@ -790,6 +790,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			ID3D12Resource *srcResource =
 				DX12WrapperRuntimeUtils::UnwrapResource(pSrcBuffer);
 			InvalidateIaSamples(dstResource);
+			if (dstResource)
+				DX12StoreCbv::MarkDefaultBufferGpuWritten(dstResource);
 			DX12ModRecordNativePaletteCopy(mCommandList, dstResource, DstOffset, srcResource, SrcOffset, NumBytes);
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::CopyBuffer, mCommandList, dstResource, srcResource,
@@ -857,6 +859,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			auto *dst = DX12WrapperRuntimeUtils::UnwrapResource(pDstResource);
 			auto *src = DX12WrapperRuntimeUtils::UnwrapResource(pSrcResource);
 			InvalidateIaSamples(dst);
+			if (dst)
+				DX12StoreCbv::MarkDefaultBufferGpuWritten(dst);
 			// Revoke a prior regional snapshot for a whole-resource overwrite.
 			DX12ModRecordNativePaletteCopy(mCommandList, dst, 0, src, 0, 0);
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed) && dst && src) {

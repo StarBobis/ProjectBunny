@@ -247,7 +247,9 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 | `ResourceA = resolve_msaa ps-tN` / `vs-tN` / `ResourceB` | 将多重采样颜色纹理（全部数组切片）解析到单采样命名纹理快照。 |
 | `ResourceA = sample vbN [行数] [reuse]` / `sample ib [typed] [reuse]` | 在绘制命令中对当前 VB/IB 采样供同次自定义计算读取。 |
 | `ResourceA = copy <Resource\|ib\|vb0..vb31>->Region(offset, length)` | 按底层物理字节偏移和长度复制缓冲区片段。 |
-| `PoolX[i] = ref ...` / `PoolX[*] = null\|ref ...` / `PoolA[a:b] = ref PoolB[c:d]` | 文件纹理池（`ring`、`fifo`、`static`）单槽读写、整池清空、广播与等长物理槽区间引用。 |
+| `PoolX[i] = ref ...` / `PoolX[*] = null\|ref ...` / `PoolA[a:b] = ref PoolB[c:d]` | 文件纹理池（`ring`、`fifo`、`static`）单槽读写、整池清空、广播与等长物理槽区间引用；支持 `pool_variable_default_value` 与 `$PoolX[idx]` 表达式读取及 `store = $PoolX[idx], ...` 写入。 |
+| `clear = <目标> [int\|depth\|stencil] [v0..v3]` | 通用清除命令：支持命名 RTV/DSV/UAV 纹理（1D/2D/2DArray/3D）、RW 缓冲/`RWByteAddressBuffer`/可写 `->Region` 引用，以及 `o0`–`o7`/`o[$i]`、`oD`（`depth`/`stencil`，无模板格式自动屏蔽模板位并递增 `depthWriteVersion`）、`bb`/`r_bb`/`f_bb` 与 `ps-u0..7`/`cs-u0..63`/`*-u[$i]` 管线槽。 |
+| `store = $变量\|$Pool[idx], <源>, 下标` | 从命名上传缓冲、已提交默认堆 UAV/SO 缓冲，或绑定的 `*-cbN`/`*-tN`/`*-uN`/`vbN`/`ib`/`soN`（含动态槽与 GPU 同步默认堆读回）读取 float32 写入标量或池变量（未提交当前录制副本/写入与未初始化默认堆安全跳过）。 |
 
 别名链最多跟随 **16** 跳，随 F10 配置重载清空；文件纹理资源赋值还受 `[Resource*] max_copies_per_frame` 与 `reset_per_frame_limits` 控制。
 

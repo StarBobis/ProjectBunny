@@ -26,8 +26,8 @@
 | 一元数学函数、二进制字面量、幂、float32 位模式比较、位运算、位移 | 可用，见[表达式](./expressions) |
 | `random(上限)` | 可用，支持变量、负上限和嵌套表达式 |
 | `locked` | 支持只读全局标量，声明和持久化规则见[表达式](./expressions) |
-| clear | 可清除命名的可写计算缓冲区，见[命令列表](./command-lists) |
-| store | 绘制和派发命令列表可从命名上传缓冲区或游戏各着色阶段的 `*-cbN` 上传缓冲区读取 float32 到标量，见[命令列表](./command-lists#从缓冲区读取标量) |
+| clear | 完整支持命名 RTV/DSV/UAV 纹理（1D/2D/2DArray/3D）、RW/Raw 缓冲、可写 `->Region` 引用，以及 `o0`–`o7`/`o[$i]`/`oD`（`depth`/`stencil`）/`bb`/`ps-uN`/`cs-uN` 管线槽清除，见[命令列表](./command-lists#清除渲染目标深度模板纹理与-uav-缓冲区) |
+| store | 支持命名上传缓冲、已提交默认堆 UAV/SO 缓冲及游戏 `*-cbN`/`*-tN`/`*-uN`/`vbN`/`ib`/`soN`（含默认堆同步 GPU 读回）写入全局/局部标量或 `$Pool[$i]` 池变量，见[命令列表](./command-lists#从缓冲区读取标量) |
 | analyse_options | F8 捕获支持按绑定选取资源和 `persist`，见[帧分析](./frame-analysis#按调用选择导出资源) |
 | `dump` 命令 | F8 录制期间可[导出命名资源](./frame-analysis#在命令列表中导出命名资源)，包括二维文件纹理的 JPEG 预览和二维纹理 GPU 副本的描述。暂不支持直接指定绑定槽或资源区间 |
 | Preset 标量覆盖、激活条件、逐帧触发与排除 | 支持命名空间、命令去重、线性和余弦过渡，见[命令列表](./command-lists#用-preset-按帧覆盖变量) |
