@@ -289,6 +289,11 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 
 `ShaderOverride` 支持 `hash`（最多 16 位十六进制，超长告警并忽略）、`handling`（`skip`/`abort`）、`filter_index`、`model` 及全部通用命令列表动作。
 
+- **`ShaderFixes` 与 `[Rendering]` 着色器工具链**：
+  - `ShaderFixes/<hash>-<stage>.txt` 同时支持 DXBC SM4/SM5 汇编与 SM6 DXIL LLVM IR 汇编（自动剥离 UTF-8 BOM、保留根签名与私有数据、零售 `dxil.dll` 签名校验、资源绑定与结构化步长核对、`cache_shaders = 1` 缓存 `.bin` 并校验防篡改、F10 热重载与失败回退）。
+  - `[Rendering]` 完整支持 `export_hlsl`（`0` 关闭、`1` 反编译 HLSL、`2` 附带 `Original ASM`、`3` 另用 FXC 重编译并附带 `Recompiled ASM` / `HLSL errors`；用于 DXBC SM4/SM5 自动缓存与 F9 导出）、`export_shaders`（自动导出 `.txt` 反汇编）、`export_binary`（自动导出 `.bin`）、`export_fixed`（导出 `ShaderRegex` `_regex.txt` 与 `ShaderFixes` `_fixed.bin`）、`dump_usage`（按 DX11 XML 格式导出含 `<PeerShaders>` 与静态反射寄存器的 `ShaderUsage.txt`）、`shader_hash`（`3dmigoto` 默认 FNV-1a / `embedded` 容器内置哈希 / `bytecode` 白名单区块 CRC32C）、`texture_hash`（默认 `1` 完整行精确哈希，`0` 兼容 DX11 v1.2 `width*height*array` 字节预算）。
+  - SM6 `ShaderRegex` `.InsertDeclarations` 支持模块级 `declare` 原型、单行/多行/压缩 `<{...}>`/不透明命名类型定义、模块内只读常量与 `unnamed_addr` 查找表、默认地址空间可写全局变量（`internal`/`addrspace(0)`/默认链接）与全局别名（`alias`）、`external` 与隐式 `addrspace(3) global ... undef` 线程组共享内存、`define internal ... { ... }` 内部辅助函数、`attributes #N = { ... }` 属性组与非 `!dx.*` 元数据节点（`!N = !{...}`）。
+
 ---
 
 ## 3. pre / post 阶段模型

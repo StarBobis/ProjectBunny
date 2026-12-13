@@ -45,6 +45,8 @@ public:
 			"\"status\":\"done_sync\",\"result\":\"%s\",\"elapsedMs\":%lu",
 			ok ? "ok" : "failed", elapsed);
 		DX12ModRefreshRuntimeStateAfterReload();
+		if (ok)
+			DX12DumpShaderUsageIfEnabled();
 		DX12McpMonitor::Emit(ok ? DX12McpMonitor::Kind::Info : DX12McpMonitor::Kind::Warning,
 			ok ? "config_reload_finished" : "config_reload_failed");
 		DX12McpMonitor::Emit(DX12McpMonitor::Kind::Phase, "config_load_finished");

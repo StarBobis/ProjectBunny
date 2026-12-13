@@ -162,6 +162,8 @@ add_library(DirectX12 SHARED
     # Shader dump & hunt
     ShaderTools/DX12ShaderDump.cpp
     ShaderTools/DX12DxilAssembly.cpp
+    ShaderTools/DX12HlslDecompile.h
+    ShaderTools/DX12HlslDecompile.cpp
     ShaderTools/DX12ShaderModelParse.h
     ShaderTools/DX12ShaderReflection.h
     ShaderTools/DX12ShaderReflection.cpp
@@ -209,6 +211,7 @@ add_library(DirectX12 SHARED
     ${CMAKE_SOURCE_DIR}/src/common/ShaderRegexAssembly.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/Assembler.cpp
     ${CMAKE_SOURCE_DIR}/src/D3D_Shaders/SignatureParser.cpp
+    ${CMAKE_SOURCE_DIR}/src/HLSLDecompiler/DecompileHLSL.cpp
 
     # 3Dmigoto config/runtime model used only by DX12
     ${CMAKE_SOURCE_DIR}/src/common/ini_parser_lite.cpp
@@ -227,6 +230,9 @@ target_include_directories(DirectX12 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/ModRuntime
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/src/HLSLDecompiler
+    ${CMAKE_SOURCE_DIR}/src/BinaryDecompiler
+    ${CMAKE_SOURCE_DIR}/src/BinaryDecompiler/include
     ${CMAKE_SOURCE_DIR}/3rdparty
     ${CMAKE_SOURCE_DIR}/3rdparty/crc32c-hw-1.0.5/include
 )
@@ -235,6 +241,7 @@ set_source_files_properties(ModRuntime/DX12DdsLayout.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/DirectXTK/Inc")
 
 target_link_libraries(DirectX12 PRIVATE
+    BinaryDecompiler
     DirectXTex
     Nektra::NktHookLib
     pcre2-8-static
@@ -439,12 +446,13 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_identity_getters_reflection_hashes COMMAND dx12_runtime_audit --identity-getters-reflection-hashes)
 	add_test(NAME dx12_dhash_filters_snapshots COMMAND dx12_runtime_audit --dhash-filters-snapshots)
 	add_test(NAME dx12_texture_override_creation_fuzzy COMMAND dx12_runtime_audit --texture-override-creation-fuzzy)
+	add_test(NAME dx12_shaderfixes_dxil_decompile_decls COMMAND dx12_runtime_audit --shaderfixes-dxil-decompile-decls)
     set_tests_properties(dx12_runtime_audit dx12_game_graphics_shaders dx12_static_draw_abort dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_gpu_indexed_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays
         dx12_gpu_index_gate dx12_gpu_index_gate_typed dx12_legacy_barrier_resources dx12_direct_srv_slot_lifetime
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_bound_srv_formats dx12_physical_descriptor_shadow
         dx12_logical_views_without_cbv
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime
         dx12_native_palette_uploads dx12_gpu_native_palette_uploads dx12_cached_compute_pipeline dx12_async_barrier_collect
-        dx12_skin_probe dx12_persistent_rw_texture dx12_clear_builtin_overlay dx12_post_restore_and_abort dx12_stages_dynamic_slots_ranges dx12_copy_options_region_resource dx12_clear_and_gpu_store dx12_general_pools dx12_identity_getters_reflection_hashes dx12_dhash_filters_snapshots dx12_texture_override_creation_fuzzy
+        dx12_skin_probe dx12_persistent_rw_texture dx12_clear_builtin_overlay dx12_post_restore_and_abort dx12_stages_dynamic_slots_ranges dx12_copy_options_region_resource dx12_clear_and_gpu_store dx12_general_pools dx12_identity_getters_reflection_hashes dx12_dhash_filters_snapshots dx12_texture_override_creation_fuzzy dx12_shaderfixes_dxil_decompile_decls
         dx12_sparse_draw_scene dx12_graphics_stream dx12_library_graphics_stream dx12_pipeline_lifetime PROPERTIES TIMEOUT 60)
 endif()

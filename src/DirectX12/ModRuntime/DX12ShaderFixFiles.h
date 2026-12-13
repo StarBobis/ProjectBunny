@@ -20,6 +20,8 @@ struct DX12ShaderFixOptions {
 	bool assembleSignatureComments;
 	int includeMode;
 	UINT64 generation;
+	bool exportFixed = false;
+	std::wstring cacheDirectory;
 };
 
 // An empty selection preserves the game stage. False requests another bind after an I/O failure.

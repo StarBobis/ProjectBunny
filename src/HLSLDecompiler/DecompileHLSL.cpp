@@ -37,7 +37,26 @@
 #include <excpt.h>
 
 #include "assert.h"
+#if MIGOTO_DX == 12
+#include <ctime>
+#include "DirectX12/Core/Diag/DX12Diag.h"
+#define LogInfo DX12_LOG_TEXT
+#define LogInfoNoNL DX12_LOG_TEXT
+#define LogDebug(...) do { if (DX12_TIMING_BUILD && DX12DiagLog::DebugEnabled()) DX12_LOG_TEXT(__VA_ARGS__); } while (0)
+static bool DecompileDebugEnabled() { return DX12_TIMING_BUILD && DX12DiagLog::DebugEnabled(); }
+static std::string LogTime()
+{
+	char cTime[32] = {};
+	tm timestruct{};
+	time_t ltime = time(0);
+	localtime_s(&timestruct, &ltime);
+	asctime_s(cTime, sizeof(cTime), &timestruct);
+	return std::string(cTime);
+}
+#else
 #include "log.h"
+static bool DecompileDebugEnabled() { return gLogDebug; }
+#endif
 #include "version.h"
 
 // MSVC insists we use MS's secure version of scanf, which in turn insists we
@@ -395,7 +414,7 @@ public:
 			return false;
 
 		string line1, line2;
-		if (gLogDebug)
+		if (DecompileDebugEnabled())
 		{
 			line1 = string(c + 0);
 			line1 = line1.substr(0, line1.find('\n'));
@@ -428,7 +447,7 @@ public:
 	{
 		string interpolation = "";
 
-		for each(Declaration declaration in shader->asPhase[MAIN_PHASE].ppsDecl[0])
+		for (const Declaration &declaration : shader->asPhase[MAIN_PHASE].ppsDecl[0])
 		{
 			if (declaration.eOpcode == OPCODE_DCL_INPUT_PS)
 			{
@@ -3757,7 +3776,7 @@ public:
 							string regName1(pos1 + ShadowPos1.length(), strchr(pos1 + ShadowPos1.length(), '.') + 2);
 							string regName2(pos2 + ShadowPos2.length(), strchr(pos2 + ShadowPos2.length(), '.') + 2);
 							string regName3(pos3 + ShadowPos3.length(), strchr(pos3 + ShadowPos3.length(), '.') + 2);
-							char *pos = std::min(std::min(pos1, pos2), pos3);
+							char *pos = (std::min)((std::min)(pos1, pos2), pos3);
 							while (*--pos != '\n');
 							char buf[512];
 							if (G->MatrixPos_MUL1.empty())
@@ -4130,7 +4149,7 @@ public:
 				// The swizzle is a bit more complicated than the mask here,
 				// because it represents extra 32bit offsets in the structure,
 				// which is one whole index in the "val" array in our fake type.
-				char *swiz_offset = "";
+				const char *swiz_offset = "";
 				switch (swiz_offsets[component]) {
 					case  0: break;
 					case  4: swiz_offset = "+1"; break;
@@ -4279,11 +4298,11 @@ public:
 	string GetComponentStrFromInstruction(Instruction * instr, int opIndex)
 	{
 		assert(instr != NULL);
-		char * componentX = "x";
-		char * componentY = "y";
-		char * componentZ = "z";
-		char * componentW = "w";
-		char * component[] = { componentX, componentY, componentZ, componentW };
+		const char * componentX = "x";
+		const char * componentY = "y";
+		const char * componentZ = "z";
+		const char * componentW = "w";
+		const char * component[] = { componentX, componentY, componentZ, componentW };
 
 
 		char buff[opcodeSize];

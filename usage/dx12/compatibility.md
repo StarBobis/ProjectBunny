@@ -14,8 +14,8 @@
 | ShaderRegex 无 Pattern 的模型筛选 | 可用 |
 | ShaderRegex PCRE2 Pattern 指令匹配 | DXBC SM4／SM5、DXIL SM6 可用，支持 F10 重载 |
 | ShaderRegex Pattern.Replace | DXBC 和保持原管线接口的 DXIL 图形与计算着色器可用，支持捕获引用和 F10 重载 |
-| ShaderRegex InsertDeclarations 与 temps | DXBC SM4／SM5 支持逐行插入声明和分配临时寄存器。DXIL SM6 支持用 `.InsertDeclarations` 添加命名类型、模块内只读常量、默认地址空间的模块内可写变量、线程组共享内存和模块级函数原型，并可用 `temps` 自动分配 SSA 名称 |
-| 显式 ShaderFixes 与 ShaderRegex 绘制命令 | 按实际绑定的着色器阶段决定优先级，支持 F10 和历史文件回退 |
+| ShaderRegex InsertDeclarations 与 temps | DXBC SM4／SM5 支持逐行插入声明和分配临时寄存器。DXIL SM6 全面支持单行/多行/压缩/不透明命名类型、模块内只读常量与 `unnamed_addr` 查找表、默认地址空间可写全局变量与 `alias`、计算着色器 `external` 与隐式 `addrspace(3) global ... undef` 线程组共享内存、`declare` 原型、`define internal` 内部辅助函数、`attributes #N` 属性组与非 `!dx.*` 元数据节点，并可用 `temps` 自动分配 SSA 名称 |
+| 显式 ShaderFixes 与 ShaderRegex 绘制命令 | 支持 VS/HS/DS/GS/PS/CS 的 `.bin`、HLSL `_replace.txt`、DXBC `.txt` 与 SM6 DXIL `.txt` 汇编替换（含零售签名校验与 `.bin` 缓存防篡改重建），按实际绑定的着色器阶段决定优先级，支持 F10 热重载与历史文件回退 |
 | 着色器 `filter_index` | 可从命令列表读取六个阶段的索引，支持 ShaderOverride 和 ShaderRegex |
 | 纹理 `filter_index` 与 `->tocandidate` | 绘制和普通游戏派发可[查询固定 SRV 槽的匹配](./texture-overrides#在命令列表中查询匹配)，支持空间 0 的 t0 到 t127 |
 | ShaderRegex 磁盘缓存 | DXBC、DXIL 均支持跨启动复用命中、未命中和补丁。DXIL 补丁重新校验签名和游戏管线接口。见[缓存配置](./shaders#跨启动复用-shaderregex-结果) |
@@ -32,7 +32,7 @@
 | analyse_options | F8 捕获支持按绑定选取资源和 `persist`，见[帧分析](./frame-analysis#按调用选择导出资源) |
 | `dump` 命令 | F8 录制期间可[导出命名资源](./frame-analysis#在命令列表中导出命名资源)，包括二维文件纹理的 JPEG 预览和二维纹理 GPU 副本的描述。暂不支持直接指定绑定槽或资源区间 |
 | Preset 标量覆盖、激活条件、逐帧触发与排除 | 支持命名空间、命令去重、线性和余弦过渡，见[命令列表](./command-lists#用-preset-按帧覆盖变量) |
-| 输入暂停模式、`[Rendering]`、`[Logging]`、`[Device]` | `[Input]` 暂停模式（`input`/`input_disable_mode`/`toggle_input`）与 14 项 `[Rendering]` 配置已接入（含 `allow_buffer_resize`、`dhash_mip_size`、`dhash_allow_rehash`、`cache_resource_data`、`track_region_hashes` 等，见[INI 与命名空间](./configuration)）；`[Logging]` 支持 `log_level`/`show_warnings`/`unbuffered`；DX11 `[Device]` 项不适用 |
+| 输入暂停模式、`[Rendering]`、`[Logging]`、`[Device]` | `[Input]` 暂停模式（`input`/`input_disable_mode`/`toggle_input`）与完整 `[Rendering]` 配置已接入（含 `export_hlsl`/`export_shaders`/`export_binary`/`export_fixed`/`dump_usage`/`shader_hash`/`texture_hash`/`allow_buffer_resize`/`dhash_mip_size`/`dhash_allow_rehash`/`cache_resource_data`/`track_region_hashes` 等，见[INI 与命名空间](./configuration)）；`[Logging]` 支持 `log_level`/`show_warnings`/`unbuffered`；DX11 `[Device]` 项不适用 |
 | 显式实例绘制 | 替换绘制与独立 Present 图形元素均支持 `drawinstanced`、`drawindexed`、`drawindexedinstanced` 和 `draw`/`drawindexed = auto` |
 | 间接绘制、间接派发与原生 `ExecuteIndirect` | [独立 Present 图形元素](./custom-shaders#present-间接绘制)支持 `drawinstancedindirect` 和单参数 `drawindexedinstancedindirect`（参数来自 Mod 只读缓冲）；游戏绘制替换支持单次及批量 `drawindexedinstancedindirect` 读取同次计算写入的参数；独立计算 CustomShader 支持 [`dispatchindirect`](./shaders)；原生 `ExecuteIndirect` 支持 `ShaderOverride`/`ShaderRegex` 标量前后置回调、`indirect_offset` 与 PreSkin 间接派发 |
 | DX11 输入布局设置器、Stream Output | 输入布局支持作用域内的 `vb0..vb31->ElementFormat(semantic, index)` 与 `ElementOffset`（见[命令列表](./command-lists)）；Stream Output 支持 `so0`–`so3` / `so[$i]` 重绑恢复、`post soN` 与 `copy soN`（`CustomShader` 自定义 SO 管线流声明待后续补齐） |

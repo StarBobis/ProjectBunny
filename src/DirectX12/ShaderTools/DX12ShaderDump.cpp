@@ -16,6 +16,7 @@
 #include "DX12DxbcDisassembly.h"
 #include "DX12ShaderReflection.h"
 #include "DX12DxilDisassembly.h"
+#include "DX12HlslDecompile.h"
 #include "ShaderDirectory.h"
 #include <mutex>
 #include "Core/Models/DX12PipelineStream.h"
@@ -343,7 +344,8 @@ bool DX12FrameAnalysis::WriteCommandBuffer(const wchar_t *directory, UINT64 numb
 static void RecordShaderLocked(
 	const D3D12_SHADER_BYTECODE &bytecode, const char *stage,
 	UINT64 psoIndex, PsoRecord &pso, DX12PsoShaderInfo &info,
-	std::shared_ptr<DX12TessellationAndGeometryShaders> *extra = nullptr)
+	std::shared_ptr<DX12TessellationAndGeometryShaders> *extra = nullptr,
+	std::vector<ShaderRecord> *newlyAdded = nullptr)
 {
 	if (!bytecode.pShaderBytecode || bytecode.BytecodeLength == 0)
 		return;
@@ -393,7 +395,9 @@ static void RecordShaderLocked(
 		record.firstPsoIndex = psoIndex;
 		record.useCount = 1;
 		DX12RegisterShaderResourceLayout(hash, bytecode.pShaderBytecode, bytecode.BytecodeLength);
-		gShaders.emplace(key, std::move(record));
+		auto inserted = gShaders.emplace(key, std::move(record));
+		if (newlyAdded)
+			newlyAdded->push_back(inserted.first->second);
 	} else {
 		it->second.useCount++;
 	}
@@ -582,9 +586,10 @@ std::string_view DX12DxilDisassemblerVersion()
 	return revision;
 }
 
-static bool WriteShaderDisassemblyFile(const wchar_t *dir, const ShaderRecord &record, bool patchCbOffsets, bool &skipped)
+static bool WriteShaderDisassemblyFileWithSuffix(const wchar_t *dir, const ShaderRecord &record,
+	const wchar_t *suffix, bool patchCbOffsets, bool &skipped)
 {
-	const auto path = ShaderDumpPath(dir, record, L".asm.txt");
+	const auto path = ShaderDumpPath(dir, record, suffix);
 	skipped = HaveDumpFile(path);
 	if (skipped)
 		return true;
@@ -598,6 +603,62 @@ static bool WriteShaderDisassemblyFile(const wchar_t *dir, const ShaderRecord &r
 		return WriteNewDumpFile(path, text->GetStringPointer(), text->GetStringLength(), skipped);
 	}
 	return WriteDXBCDisassemblyFile(path, record, patchCbOffsets, skipped);
+}
+
+static bool WriteShaderDisassemblyFile(const wchar_t *dir, const ShaderRecord &record, bool patchCbOffsets, bool &skipped)
+{
+	return WriteShaderDisassemblyFileWithSuffix(dir, record, L".asm.txt", patchCbOffsets, skipped);
+}
+
+static bool WriteShaderHlslFile(const wchar_t *dir, const ShaderRecord &record,
+	const DX12ShaderExportConfig &config, const std::wstring &overrideDir, bool &skipped)
+{
+	skipped = false;
+	if (config.exportHlsl <= 0 || ShaderIsDXIL(record))
+		return false;
+	if (!overrideDir.empty() && HaveDumpFile(ShaderDumpPath(overrideDir.c_str(), record, L"_bad.txt"))) {
+		skipped = true;
+		return true;
+	}
+	const auto path = ShaderDumpPath(dir, record, L"_replace.txt");
+	skipped = HaveDumpFile(path);
+	if (skipped)
+		return true;
+	DX12HlslDecompileOptions opts;
+	opts.exportLevel = config.exportHlsl;
+	opts.iniParamsRegister = config.iniParamsRegister;
+	opts.patchCbOffsets = config.patchCbOffsets;
+	std::string hlsl;
+	std::string diagnostics;
+	if (!DX12DecompileDxbcToHlsl(record.bytecode, opts, hlsl, nullptr, &diagnostics)) {
+		if (!diagnostics.empty())
+			DX12_LOG_TEXT("HLSL decompile skipped for %016llx-%s: %s\n",
+				static_cast<unsigned long long>(record.hash), record.stage.c_str(), diagnostics.c_str());
+		return false;
+	}
+	return WriteNewDumpFile(path, hlsl.data(), hlsl.size(), skipped);
+}
+
+static void AutoExportNewShaders(const std::vector<ShaderRecord> &shaders, const DX12ShaderExportConfig &config)
+{
+	if (shaders.empty() || config.cacheDirectory.empty())
+		return;
+	if (!config.exportBinary && !config.exportShaders && config.exportHlsl <= 0)
+		return;
+	std::error_code dirError;
+	std::filesystem::create_directories(config.cacheDirectory, dirError);
+	if (dirError)
+		return;
+	const std::wstring overrideDir = DX12GetShaderFixesDirectory();
+	for (const ShaderRecord &shader : shaders) {
+		bool skipped = false;
+		if (config.exportBinary)
+			WriteShaderFile(config.cacheDirectory.c_str(), shader, skipped);
+		if (config.exportShaders)
+			WriteShaderDisassemblyFileWithSuffix(config.cacheDirectory.c_str(), shader, L".txt", config.patchCbOffsets, skipped);
+		if (config.exportHlsl >= 1)
+			WriteShaderHlslFile(config.cacheDirectory.c_str(), shader, config, overrideDir, skipped);
+	}
 }
 
 struct ShaderAnalysisRecord
@@ -1294,6 +1355,12 @@ bool DX12RecordGraphicsPipelineState(
 		return false;
 	DX12CollectRetiredPipelines();
 
+	const DX12ShaderExportConfig exportConfig = DX12GetShaderExportConfig();
+	const bool wantsAutoExport = !exportConfig.cacheDirectory.empty() &&
+		(exportConfig.exportBinary || exportConfig.exportShaders || exportConfig.exportHlsl >= 1);
+	std::vector<ShaderRecord> newlyAdded;
+	std::vector<ShaderRecord> *collect = wantsAutoExport ? &newlyAdded : nullptr;
+
 	AcquireSRWLockExclusive(&gDumpLock);
 	UINT64 psoIndex = ++gPsoSerial;
 	PsoRecord pso;
@@ -1303,11 +1370,11 @@ bool DX12RecordGraphicsPipelineState(
 	pso.kind = "graphics";
 	pso.index = psoIndex;
 	DX12RecordPsoRootSignature(psoIndex, pso.kind.c_str(), pipelineState, desc->pRootSignature);
-	RecordShaderLocked(desc->VS, "vs", psoIndex, pso, info);
-	RecordShaderLocked(desc->PS, "ps", psoIndex, pso, info);
-	RecordShaderLocked(desc->DS, "ds", psoIndex, pso, info, &extra);
-	RecordShaderLocked(desc->HS, "hs", psoIndex, pso, info, &extra);
-	RecordShaderLocked(desc->GS, "gs", psoIndex, pso, info, &extra);
+	RecordShaderLocked(desc->VS, "vs", psoIndex, pso, info, nullptr, collect);
+	RecordShaderLocked(desc->PS, "ps", psoIndex, pso, info, nullptr, collect);
+	RecordShaderLocked(desc->DS, "ds", psoIndex, pso, info, &extra, collect);
+	RecordShaderLocked(desc->HS, "hs", psoIndex, pso, info, &extra, collect);
+	RecordShaderLocked(desc->GS, "gs", psoIndex, pso, info, &extra, collect);
 	info.extraGraphics = std::move(extra);
 	RecordPsoInputLayoutLocked(psoIndex, desc->InputLayout);
 	const size_t shadersInPso = pso.shaders.size();
@@ -1321,6 +1388,8 @@ bool DX12RecordGraphicsPipelineState(
 	ReleaseSRWLockExclusive(&gDumpLock);
 	if (!tracked)
 		DX12DiscardUntrackedPipeline(pipelineState, psoIndex);
+	if (!newlyAdded.empty())
+		AutoExportNewShaders(newlyAdded, exportConfig);
 
 	DX12FrameAnalysis::LogJsonFunc("ID3D12Device::CreateGraphicsPipelineState",
 		"\"pso\":%llu,\"shaders\":%llu,\"cachedShaders\":%llu,\"cachedPsos\":%llu",
@@ -1340,6 +1409,12 @@ bool DX12RecordComputePipelineState(
 		return false;
 	DX12CollectRetiredPipelines();
 
+	const DX12ShaderExportConfig exportConfig = DX12GetShaderExportConfig();
+	const bool wantsAutoExport = !exportConfig.cacheDirectory.empty() &&
+		(exportConfig.exportBinary || exportConfig.exportShaders || exportConfig.exportHlsl >= 1);
+	std::vector<ShaderRecord> newlyAdded;
+	std::vector<ShaderRecord> *collect = wantsAutoExport ? &newlyAdded : nullptr;
+
 	AcquireSRWLockExclusive(&gDumpLock);
 	UINT64 psoIndex = ++gPsoSerial;
 	PsoRecord pso;
@@ -1348,7 +1423,7 @@ bool DX12RecordComputePipelineState(
 	pso.kind = "compute";
 	pso.index = psoIndex;
 	DX12RecordPsoRootSignature(psoIndex, pso.kind.c_str(), pipelineState, desc->pRootSignature);
-	RecordShaderLocked(desc->CS, "cs", psoIndex, pso, info);
+	RecordShaderLocked(desc->CS, "cs", psoIndex, pso, info, nullptr, collect);
 	gPsos.push_back(std::move(pso));
 	RecordPsoShaderSummaryLocked(info);
 	const bool tracked = DX12TrackPipelineLifetimeLocked(pipelineState, psoIndex);
@@ -1359,6 +1434,8 @@ bool DX12RecordComputePipelineState(
 	ReleaseSRWLockExclusive(&gDumpLock);
 	if (!tracked)
 		DX12DiscardUntrackedPipeline(pipelineState, psoIndex);
+	if (!newlyAdded.empty())
+		AutoExportNewShaders(newlyAdded, exportConfig);
 
 	DX12FrameAnalysis::LogJsonFunc("ID3D12Device::CreateComputePipelineState",
 		"\"pso\":%llu,\"cachedShaders\":%llu,\"cachedPsos\":%llu",
@@ -1377,6 +1454,12 @@ void DX12RecordPipelineStateStream(
 		return;
 
 	DX12CollectRetiredPipelines();
+	const DX12ShaderExportConfig exportConfig = DX12GetShaderExportConfig();
+	const bool wantsAutoExport = !exportConfig.cacheDirectory.empty() &&
+		(exportConfig.exportBinary || exportConfig.exportShaders || exportConfig.exportHlsl >= 1);
+	std::vector<ShaderRecord> newlyAdded;
+	std::vector<ShaderRecord> *collect = wantsAutoExport ? &newlyAdded : nullptr;
+
 	const uint8_t *stream = static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream);
 	size_t offset = 0;
 	size_t shadersInPso = 0;
@@ -1409,7 +1492,7 @@ void DX12RecordPipelineStateStream(
 		if (stage) {
 			const D3D12_SHADER_BYTECODE *bytecode =
 				reinterpret_cast<const D3D12_SHADER_BYTECODE*>(stream + payloadOffset);
-			RecordShaderLocked(*bytecode, stage, psoIndex, pso, info, &extra);
+			RecordShaderLocked(*bytecode, stage, psoIndex, pso, info, &extra, collect);
 		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) {
 			rootSignature = *reinterpret_cast<ID3D12RootSignature *const*>(stream + payloadOffset);
 		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) {
@@ -1437,6 +1520,8 @@ void DX12RecordPipelineStateStream(
 	ReleaseSRWLockExclusive(&gDumpLock);
 	if (!tracked)
 		DX12DiscardUntrackedPipeline(pipelineState, psoIndex);
+	if (!newlyAdded.empty())
+		AutoExportNewShaders(newlyAdded, exportConfig);
 
 	if (tracked)
 		dx12stream::RecordModPipeline(pipelineState, *desc);
@@ -1619,6 +1704,109 @@ static void WriteShaderUsageFiles(
 	}
 }
 
+static const char *UsageXmlTagForStage(const std::string &stage)
+{
+	if (stage == "vs")
+		return "VertexShader";
+	if (stage == "hs")
+		return "HullShader";
+	if (stage == "ds")
+		return "DomainShader";
+	if (stage == "gs")
+		return "GeometryShader";
+	if (stage == "ps")
+		return "PixelShader";
+	if (stage == "cs")
+		return "ComputeShader";
+	return nullptr;
+}
+
+bool DX12DumpShaderUsageIfEnabled(const wchar_t *overrideDir)
+{
+	const DX12ShaderExportConfig config = DX12GetShaderExportConfig();
+	if (!config.dumpUsage)
+		return false;
+	std::wstring dir = (overrideDir && *overrideDir) ? std::wstring(overrideDir) : DX12GetShaderFixesDirectory();
+	if (dir.empty())
+		dir = config.cacheDirectory;
+	if (dir.empty())
+		return false;
+	std::error_code dirError;
+	std::filesystem::create_directories(dir, dirError);
+	if (dirError)
+		return false;
+
+	std::vector<ShaderRecord> shaders;
+	std::vector<PsoRecord> psos;
+	SnapshotShadersAndPsos(&shaders, &psos);
+
+	std::unordered_map<std::string, uint64_t> hashByKey;
+	hashByKey.reserve(shaders.size());
+	for (const ShaderRecord &shader : shaders)
+		hashByKey.emplace(MakeShaderKey(shader.stage.c_str(), shader.hash), shader.hash);
+
+	std::unordered_map<std::string, std::set<uint64_t>> peersByKey;
+	for (const PsoRecord &pso : psos) {
+		if (pso.shaders.size() < 2)
+			continue;
+		for (const std::string &key : pso.shaders) {
+			auto &peers = peersByKey[key];
+			for (const std::string &other : pso.shaders) {
+				if (other == key)
+					continue;
+				if (const auto found = hashByKey.find(other); found != hashByKey.end())
+					peers.insert(found->second);
+			}
+		}
+	}
+
+	const auto path = (std::filesystem::path(dir) / L"ShaderUsage.txt").native();
+	migoto::StagedFile staged;
+	FILE *file = nullptr;
+	if (staged.Open(&file, path, _wfopen_s, L"wbx") != 0)
+		return false;
+
+	const char *stages[] = {"vs", "hs", "ds", "gs", "ps", "cs"};
+	for (const char *stage : stages) {
+		std::vector<const ShaderRecord *> stageShaders;
+		for (const ShaderRecord &shader : shaders) {
+			if (shader.stage == stage)
+				stageShaders.push_back(&shader);
+		}
+		std::sort(stageShaders.begin(), stageShaders.end(),
+			[](const ShaderRecord *a, const ShaderRecord *b) { return a->hash < b->hash; });
+		const char *tag = UsageXmlTagForStage(stage);
+		for (const ShaderRecord *shader : stageShaders) {
+			fprintf(file, "<%s hash=\"%016llx\" uses=\"%llu\" first_pso=\"%llu\">\n",
+				tag, static_cast<unsigned long long>(shader->hash),
+				static_cast<unsigned long long>(shader->useCount),
+				static_cast<unsigned long long>(shader->firstPsoIndex));
+			const std::string key = MakeShaderKey(shader->stage.c_str(), shader->hash);
+			if (const auto peerIt = peersByKey.find(key); peerIt != peersByKey.end() && !peerIt->second.empty()) {
+				fprintf(file, "  <PeerShaders>");
+				for (uint64_t peerHash : peerIt->second)
+					fprintf(file, "%016llx ", static_cast<unsigned long long>(peerHash));
+				fprintf(file, "</PeerShaders>\n");
+			}
+			if (const auto layout = DX12GetShaderResourceLayout(shader->hash)) {
+				for (const auto &binding : layout->bindings) {
+					const char *elem = binding.bindingClass == dx12_shader_reflection::BindingClass::UAV ? "UAV" : "Register";
+					const char *prefix = binding.bindingClass == dx12_shader_reflection::BindingClass::CBV ? "cb" :
+						binding.bindingClass == dx12_shader_reflection::BindingClass::SRV ? "t" :
+						binding.bindingClass == dx12_shader_reflection::BindingClass::UAV ? "u" : "s";
+					fprintf(file, "  <%s id=\"%s%u\" space=\"%u\" count=\"%u\"/>\n",
+						elem, prefix, binding.reg, binding.space, binding.count);
+				}
+			}
+			fprintf(file, "</%s>\n", tag);
+		}
+	}
+	const bool ok = !ferror(file);
+	if (fclose(file) != 0 || !ok)
+		return false;
+	return staged.Replace(path) == ERROR_SUCCESS;
+}
+
 void DX12DumpFrameAnalysis(UINT64 session)
 {
 	wchar_t dir[MAX_PATH];
@@ -1720,6 +1908,8 @@ static void DX12DumpShaderRecords(
 	DX12_LOG_TEXT("F9 shader dump begin: dir=%S shaders=%zu psos=%zu mode=%S\n",
 		dir, shaders.size(), psos.size(), statusPrefix ? statusPrefix : L"frame");
 
+	const DX12ShaderExportConfig exportConfig = DX12GetShaderExportConfig();
+	const std::wstring overrideDir(dir);
 	UINT writtenShaders = 0;
 	UINT writtenDisassembly = 0;
 	UINT skippedShaders = 0;
@@ -1738,6 +1928,12 @@ static void DX12DumpShaderRecords(
 				skippedDisassembly++;
 			else
 				writtenDisassembly++;
+		}
+		if (exportConfig.exportHlsl >= 1) {
+			bool hlslSkipped = false;
+			DX12ShaderExportConfig f9Export = exportConfig;
+			f9Export.patchCbOffsets = patchCbOffsets;
+			WriteShaderHlslFile(dir, shader, f9Export, overrideDir, hlslSkipped);
 		}
 	}
 

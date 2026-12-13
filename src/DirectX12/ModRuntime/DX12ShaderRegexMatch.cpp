@@ -73,16 +73,30 @@ void CollectShaderLocked(const char *stage, UINT64 hash, const std::string &mode
 
 std::string_view NextDxilCodeLine(std::string_view &text);
 
+std::string NormalizeDxilDeclaration(std::string_view declaration, bool collapseLines)
+{
+	std::string normalized;
+	while (!declaration.empty()) {
+		const auto line = NextDxilCodeLine(declaration);
+		if (line.empty())
+			continue;
+		if (!normalized.empty())
+			normalized.push_back(collapseLines ? ' ' : '\n');
+		normalized.append(line);
+	}
+	return normalized;
+}
+
 bool InsertDxilDeclarations(std::string &listing, const std::vector<std::string> &declarations)
 {
-	std::unordered_set<std::string_view> present;
+	std::unordered_set<std::string> present;
 	std::string_view source = listing;
 	size_t typeInsertion = 0;
 	bool inPreamble = true;
 	while (!source.empty()) {
 		const auto line = NextDxilCodeLine(source);
 		if (Bunny::ShaderRegexEdits::IsDxilDeclaration(line))
-			present.insert(line);
+			present.emplace(line);
 		if (inPreamble) {
 			inPreamble = line.starts_with("target ") || line.starts_with("source_filename ") ||
 				Bunny::ShaderRegexEdits::IsDxilNamedType(line);
@@ -91,22 +105,38 @@ bool InsertDxilDeclarations(std::string &listing, const std::vector<std::string>
 		}
 	}
 	// Aggregates must be sized before instructions like getelementptr use them.
-	// Function prototypes can stay at the end, visible there to subsequent regex groups.
-	std::string types, variables, functions;
+	// Function prototypes, internal helpers, attribute groups and metadata stay
+	// at the end, visible there to subsequent regex groups.
+	std::string types, variables, functions, attributes, metadata;
 	for (std::string_view declaration : declarations) {
-		const auto line = NextDxilCodeLine(declaration);
-		if (present.insert(line).second) {
-			auto &block = Bunny::ShaderRegexEdits::IsDxilNamedType(line) ? types :
-				Bunny::ShaderRegexEdits::IsDxilModuleVariable(line) ? variables : functions;
-			block.append(line).push_back('\n');
-		}
+		const bool isType = Bunny::ShaderRegexEdits::IsDxilNamedType(declaration);
+		const bool isAttr = Bunny::ShaderRegexEdits::IsDxilAttributeGroup(declaration);
+		const bool isVar = !isType && !isAttr && Bunny::ShaderRegexEdits::IsDxilModuleVariable(declaration);
+		const bool isMeta = !isType && !isAttr && !isVar && Bunny::ShaderRegexEdits::IsDxilMetadataNode(declaration);
+		const std::string normalized = NormalizeDxilDeclaration(declaration, isType || isAttr);
+		if (normalized.empty() || !present.insert(normalized).second)
+			continue;
+		if (isType)
+			types.append(normalized).push_back('\n');
+		else if (isVar)
+			variables.append(normalized).push_back('\n');
+		else if (isAttr)
+			attributes.append(normalized).push_back('\n');
+		else if (isMeta)
+			metadata.append(normalized).push_back('\n');
+		else
+			functions.append(normalized).push_back('\n');
 	}
+	const bool insertedHeaderData = !types.empty() || !variables.empty();
+	const bool insertedTailData = !attributes.empty() || !metadata.empty();
 	types.append(variables);
 	if (!types.empty())
 		listing.insert(typeInsertion, types);
-	if (!functions.empty())
-		listing.append("\n").append(functions);
-	return !types.empty();
+	std::string tail;
+	tail.append(functions).append(attributes).append(metadata);
+	if (!tail.empty())
+		listing.append("\n").append(tail);
+	return insertedHeaderData || insertedTailData;
 }
 
 bool ApplyRule(const ShaderRule &rule, std::string_view original, std::optional<std::string> &edited,
@@ -179,15 +209,17 @@ std::string_view NextDxilCodeLine(std::string_view &text)
 
 bool DxilCodeChanged(std::string_view original, std::string_view edited, bool insertedModuleData)
 {
-	// DXC drops unreferenced types but still re-encodes the container. If the
-	// original code only gains unused types or module variables, keep the game PSO.
+	// DXC drops unreferenced types/globals/attributes/metadata but still re-encodes
+	// the container. If the original code only gains unused module data, keep the game PSO.
 	auto before = NextDxilCodeLine(original);
 	while (!edited.empty()) {
 		const auto after = NextDxilCodeLine(edited);
 		if (after == before)
 			before = NextDxilCodeLine(original);
 		else if (!insertedModuleData || (!Bunny::ShaderRegexEdits::IsDxilNamedType(after) &&
-			!Bunny::ShaderRegexEdits::IsDxilModuleVariable(after)))
+			!Bunny::ShaderRegexEdits::IsDxilModuleVariable(after) &&
+			!Bunny::ShaderRegexEdits::IsDxilAttributeGroup(after) &&
+			!Bunny::ShaderRegexEdits::IsDxilMetadataNode(after)))
 			return true;
 	}
 	return !before.empty();

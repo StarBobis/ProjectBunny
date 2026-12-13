@@ -521,8 +521,102 @@ static bool ShaderListingOption(const Bunny::IniDocument &ini, const wchar_t *na
 	return value.value_or(false);
 }
 
+static std::filesystem::path ShaderCacheDirectory(const Bunny::IniDocument &ini, const wchar_t *configPath,
+	bool fallbackWhenAbsent, bool &configured)
+{
+	std::wstring value;
+	configured = ini.GetString(L"Rendering", L"cache_directory", &value);
+	if (configured)
+		return migoto::ResolveShaderDirectory(DX12RuntimeState::GetModule(), value);
+	if (!fallbackWhenAbsent)
+		return {};
+	if (!configPath || !*configPath)
+		return migoto::ResolveShaderDirectory(DX12RuntimeState::GetModule(), L"ShaderCache");
+	std::error_code error;
+	const auto config = std::filesystem::absolute(configPath, error);
+	return error ? std::filesystem::path{} : (config.parent_path() / L"ShaderCache").lexically_normal();
+}
+
+static DX12ShaderHashType ReadShaderHashType(const Bunny::IniDocument &ini, std::vector<std::wstring> *warnings)
+{
+	std::wstring option;
+	if (!ini.GetString(L"Rendering", L"shader_hash", &option))
+		return DX12ShaderHashType::Fnv;
+	const auto lower = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(option));
+	if (lower.empty() || lower == L"3dmigoto" || lower == L"fnv")
+		return DX12ShaderHashType::Fnv;
+	if (lower == L"embedded")
+		return DX12ShaderHashType::Embedded;
+	if (lower == L"bytecode")
+		return DX12ShaderHashType::Bytecode;
+	if (warnings)
+		warnings->push_back(L"Invalid [Rendering] shader_hash: " + option);
+	return DX12ShaderHashType::Fnv;
+}
+
+static int ReadTextureHashVersion(const Bunny::IniDocument &ini, std::vector<std::wstring> *warnings)
+{
+	std::wstring option;
+	if (!ini.GetString(L"Rendering", L"texture_hash", &option))
+		return 1; // DX12 defaults to accurate full-row hashing when omitted.
+	const auto trimmed = Bunny::IniDocumentText::Trim(option);
+	if (trimmed.empty())
+		return 1;
+	const auto parsed = MigotoCommandVmUtils::ReadEarlyIniInteger(trimmed);
+	if (!parsed || (*parsed != 0 && *parsed != 1)) {
+		if (warnings)
+			warnings->push_back(L"Invalid [Rendering] texture_hash: " + option);
+		return 1;
+	}
+	return *parsed;
+}
+
+static int ReadExportHlslLevel(const Bunny::IniDocument &ini, std::vector<std::wstring> *warnings)
+{
+	std::wstring option;
+	if (!ini.GetString(L"Rendering", L"export_hlsl", &option))
+		return 0;
+	const auto trimmed = Bunny::IniDocumentText::Trim(option);
+	if (trimmed.empty())
+		return 0;
+	const auto parsed = MigotoCommandVmUtils::ReadEarlyIniInteger(trimmed);
+	if (!parsed || *parsed < 0 || *parsed > 3) {
+		if (warnings)
+			warnings->push_back(L"Invalid [Rendering] export_hlsl: " + option);
+		return 0;
+	}
+	return *parsed;
+}
+
 // Diagnostics-only reloads publish the F9 settings independently of shader fixes.
 static bool shaderDumpPatchCbOffsets = false;
+static std::atomic<int> gTextureHashVersion{1};
+static DX12ShaderExportConfig gShaderExportConfig;
+
+void DX12SetTextureHashVersion(int version)
+{
+	gTextureHashVersion.store(version == 0 ? 0 : 1, std::memory_order_release);
+}
+
+int DX12GetTextureHashVersion()
+{
+	return gTextureHashVersion.load(std::memory_order_acquire);
+}
+
+void DX12SetShaderExportConfig(const DX12ShaderExportConfig &config)
+{
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	gShaderExportConfig = config;
+	ReleaseSRWLockExclusive(&gModLock);
+}
+
+DX12ShaderExportConfig DX12GetShaderExportConfig()
+{
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	DX12ShaderExportConfig copy = gShaderExportConfig;
+	ReleaseSRWLockShared(&gModLock);
+	return copy;
+}
 
 void DX12SetShaderDumpDirectory(const Bunny::IniDocument &ini, const wchar_t *configPath, bool evaluateListingOption)
 {
@@ -530,9 +624,27 @@ void DX12SetShaderDumpDirectory(const Bunny::IniDocument &ini, const wchar_t *co
 	auto directory = ShaderFixesDirectory(ini, configPath, configured).wstring();
 	// With a full load pending its Rendering pass owns expression evaluation.
 	const bool patchCbOffsets = evaluateListingOption && ShaderListingOption(ini, L"patch_assembly_cb_offsets", nullptr);
+	const auto hashType = ReadShaderHashType(ini, nullptr);
+	const int texHashVersion = ReadTextureHashVersion(ini, nullptr);
+	DX12ShaderExportConfig exportCfg;
+	if (evaluateListingOption) {
+		exportCfg.exportHlsl = ReadExportHlslLevel(ini, nullptr);
+		exportCfg.exportShaders = ShaderListingOption(ini, L"export_shaders", nullptr);
+		exportCfg.exportBinary = ShaderListingOption(ini, L"export_binary", nullptr);
+		exportCfg.exportFixed = ShaderListingOption(ini, L"export_fixed", nullptr);
+		exportCfg.dumpUsage = ShaderListingOption(ini, L"dump_usage", nullptr);
+		exportCfg.patchCbOffsets = patchCbOffsets;
+		bool cacheConfigured = false;
+		const bool needsCache = exportCfg.exportHlsl >= 1 || exportCfg.exportShaders || exportCfg.exportBinary || exportCfg.exportFixed;
+		exportCfg.cacheDirectory = ShaderCacheDirectory(ini, configPath, needsCache, cacheConfigured).wstring();
+	}
+	DX12SetShaderHashType(hashType);
+	DX12SetTextureHashVersion(texHashVersion);
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	gShaderFixesDir.swap(directory);
 	shaderDumpPatchCbOffsets = patchCbOffsets;
+	if (evaluateListingOption)
+		gShaderExportConfig = std::move(exportCfg);
 	ReleaseSRWLockExclusive(&gModLock);
 }
 
@@ -2897,6 +3009,13 @@ bool DX12ModRuntimeLoad(
 			Vm::ReadEarlyIniInteger(lower).value_or(0);
 	}
 	const bool exportFixed = ShaderListingOption(iniLoad.document, L"export_fixed", &iniLoad.warnings);
+	const bool exportShaders = ShaderListingOption(iniLoad.document, L"export_shaders", &iniLoad.warnings);
+	const bool exportBinary = ShaderListingOption(iniLoad.document, L"export_binary", &iniLoad.warnings);
+	const bool dumpUsage = ShaderListingOption(iniLoad.document, L"dump_usage", &iniLoad.warnings);
+	const int exportHlsl = ReadExportHlslLevel(iniLoad.document, &iniLoad.warnings);
+	const DX12ShaderHashType shaderHashType = ReadShaderHashType(iniLoad.document, &iniLoad.warnings);
+	const int textureHashVersion = ReadTextureHashVersion(iniLoad.document, &iniLoad.warnings);
+	shaderFixes.exportFixed = exportFixed;
 	bool allowBufferResize = true;
 	if (iniLoad.document.GetString(L"Rendering", L"allow_buffer_resize", &option)) {
 		const auto parsed = Vm::ReadEarlyIniBoolean(option);
@@ -3219,6 +3338,18 @@ bool DX12ModRuntimeLoad(
 			iniLoad.warnings.push_back(L"Cannot create shader override directory " + shaderFixes.directory.wstring() +
 				L" (Windows error " + std::to_wstring(error.value()) + L")");
 	}
+	bool configuredCacheDirectory = false;
+	const bool needsCacheDir = exportHlsl >= 1 || exportShaders || exportBinary || exportFixed;
+	shaderFixes.cacheDirectory = ShaderCacheDirectory(iniLoad.document, configPath, needsCacheDir, configuredCacheDirectory);
+	DX12ShaderExportConfig exportConfig;
+	exportConfig.cacheDirectory = shaderFixes.cacheDirectory.wstring();
+	exportConfig.exportHlsl = exportHlsl;
+	exportConfig.iniParamsRegister = iniParamsRegister;
+	exportConfig.exportShaders = exportShaders;
+	exportConfig.exportBinary = exportBinary;
+	exportConfig.exportFixed = exportFixed;
+	exportConfig.dumpUsage = dumpUsage;
+	exportConfig.patchCbOffsets = shaderFixes.dxbc.patchCbOffsets;
 	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
 	const auto previousDirectory = gShaderFixIndex.directory;
 	ReleaseSRWLockShared(&gModLock);
@@ -3537,6 +3668,9 @@ bool DX12ModRuntimeLoad(
 	DX12ClearInheritedComputePage();
 	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
 	SetBasePaths(configPath);
+	DX12SetShaderHashType(shaderHashType);
+	DX12SetTextureHashVersion(textureHashVersion);
+	gShaderExportConfig = std::move(exportConfig);
 	gShaderFixesDir = shaderFixes.directory.native();
 	shaderDumpPatchCbOffsets = shaderFixes.dxbc.patchCbOffsets;
 	DX12PublishDispatchProgramsLocked(std::move(dispatchPrograms));

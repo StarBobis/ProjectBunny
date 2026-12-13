@@ -5334,6 +5334,68 @@ struct ShaderRegexEdits {
 	std::vector<std::string> declarations;
 
 	bool ChangesBytecode() const { return replacement.has_value() || !declarations.empty(); }
+
+	static int DxilBraceDelta(std::string_view text)
+	{
+		int delta = 0;
+		bool quoted = false;
+		bool inComment = false;
+		for (size_t i = 0; i < text.size(); ++i) {
+			const char ch = text[i];
+			if (ch == '\n') {
+				inComment = false;
+				quoted = false;
+				continue;
+			}
+			if (inComment)
+				continue;
+			if (ch == '"')
+				quoted = !quoted;
+			else if (ch == ';' && !quoted)
+				inComment = true;
+			else if (!quoted) {
+				if (ch == '{')
+					++delta;
+				else if (ch == '}')
+					--delta;
+			}
+		}
+		return delta;
+	}
+
+	static bool HasBalancedDxilBraces(std::string_view text, bool requireBraces)
+	{
+		int depth = 0;
+		bool seenOpen = false;
+		bool quoted = false;
+		bool inComment = false;
+		for (size_t i = 0; i < text.size(); ++i) {
+			const char ch = text[i];
+			if (ch == '\n') {
+				inComment = false;
+				quoted = false;
+				continue;
+			}
+			if (inComment)
+				continue;
+			if (ch == '"')
+				quoted = !quoted;
+			else if (ch == ';' && !quoted)
+				inComment = true;
+			else if (!quoted) {
+				if (ch == '{') {
+					++depth;
+					seenOpen = true;
+				} else if (ch == '}') {
+					--depth;
+					if (depth < 0)
+						return false;
+				}
+			}
+		}
+		return depth == 0 && (!requireBraces || seenOpen);
+	}
+
 	static std::string_view DxilAssignmentValue(std::string_view line, char prefix)
 	{
 		if (line.size() < 2 || line.front() != prefix || (line[1] >= '0' && line[1] <= '9'))
@@ -5357,6 +5419,8 @@ struct ShaderRegexEdits {
 
 	static bool IsDxilModuleVariable(std::string_view line)
 	{
+		if (line.find('\n') != line.npos)
+			return false;
 		auto value = DxilAssignmentValue(line, '@');
 		const auto takeWord = [&value]() {
 			const auto end = value.find_first_of(" \t");
@@ -5368,6 +5432,8 @@ struct ShaderRegexEdits {
 		const auto linkage = takeWord();
 		if (linkage == "internal") {
 			auto storage = takeWord();
+			if (storage == "alias")
+				return !value.empty();
 			// DXC emits unnamed_addr before the optional address space for constant lookup tables.
 			const bool unnamedAddress = storage == "unnamed_addr";
 			if (unnamedAddress)
@@ -5376,8 +5442,27 @@ struct ShaderRegexEdits {
 				storage = takeWord();
 			return (storage == "constant" || (!unnamedAddress && storage == "global")) && !value.empty();
 		}
-		// DXC represents HLSL groupshared storage as an external TGSM global.
-		return linkage == "external" && takeWord() == "addrspace(3)" && takeWord() == "global" && !value.empty();
+		if (linkage == "external") {
+			// DXC represents HLSL groupshared storage as an external TGSM global.
+			return takeWord() == "addrspace(3)" && takeWord() == "global" && !value.empty();
+		}
+		if (linkage == "addrspace(3)") {
+			// DXC also emits groupshared storage with an undef initializer and implicit external linkage.
+			return takeWord() == "global" && !value.empty();
+		}
+		if (linkage == "global" || linkage == "constant" || linkage == "alias")
+			return !value.empty();
+		if (linkage == "unnamed_addr") {
+			auto storage = takeWord();
+			if (storage == "addrspace(0)")
+				storage = takeWord();
+			return storage == "constant" && !value.empty();
+		}
+		if (linkage == "addrspace(0)") {
+			const auto storage = takeWord();
+			return (storage == "global" || storage == "constant") && !value.empty();
+		}
+		return false;
 	}
 
 	static bool IsDxilNamedType(std::string_view line)
@@ -5386,12 +5471,91 @@ struct ShaderRegexEdits {
 		if (!value.starts_with("type"))
 			return false;
 		const auto body = value.substr(4);
-		return !body.empty() && (body.front() == ' ' || body.front() == '\t' || body.front() == '{' || body.front() == '<');
+		if (body.empty())
+			return false;
+		const char first = body.front();
+		if (first != ' ' && first != '\t' && first != '\n' && first != '\r' && first != '{' && first != '<')
+			return false;
+		return HasBalancedDxilBraces(body, false);
+	}
+
+	static bool IsDxilFunctionDefinition(std::string_view text)
+	{
+		if (!text.starts_with("define ") && !text.starts_with("define\t"))
+			return false;
+		const auto firstTok = text.find_first_not_of(" \t", 6);
+		if (firstTok == text.npos)
+			return false;
+		const auto rest = text.substr(firstTok);
+		if (!rest.starts_with("internal ") && !rest.starts_with("internal\t"))
+			return false;
+		const auto lparen = rest.find('(');
+		const auto lbrace = rest.find('{');
+		if (lparen == rest.npos || lbrace == rest.npos || lparen > lbrace)
+			return false;
+		return HasBalancedDxilBraces(text, true);
+	}
+
+	static bool IsDxilAttributeGroup(std::string_view line)
+	{
+		if (!line.starts_with("attributes ") && !line.starts_with("attributes\t"))
+			return false;
+		const auto hashPos = line.find_first_not_of(" \t", 10);
+		if (hashPos == line.npos || line[hashPos] != '#')
+			return false;
+		size_t pos = hashPos + 1;
+		const size_t digitsStart = pos;
+		while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9')
+			++pos;
+		if (pos == digitsStart)
+			return false;
+		const auto eqPos = line.find_first_not_of(" \t", pos);
+		if (eqPos == line.npos || line[eqPos] != '=')
+			return false;
+		const auto openPos = line.find_first_not_of(" \t\r\n", eqPos + 1);
+		if (openPos == line.npos || line[openPos] != '{')
+			return false;
+		return HasBalancedDxilBraces(line.substr(openPos), true);
+	}
+
+	static bool IsDxilMetadataNode(std::string_view line)
+	{
+		if (line.size() < 6 || line.front() != '!' || line.find('\n') != line.npos)
+			return false;
+		size_t pos = 1;
+		while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t' && line[pos] != '=')
+			++pos;
+		if (pos == 1 || pos >= line.size())
+			return false;
+		const auto name = line.substr(1, pos - 1);
+		// Reserve !dx.* named metadata for the compiler/shader interface.
+		if (name.starts_with("dx."))
+			return false;
+		const auto eqPos = line.find_first_not_of(" \t", pos);
+		if (eqPos == line.npos || line[eqPos] != '=')
+			return false;
+		auto rhs = line.substr(eqPos + 1);
+		const auto rhsStart = rhs.find_first_not_of(" \t");
+		if (rhsStart == rhs.npos)
+			return false;
+		rhs.remove_prefix(rhsStart);
+		if (rhs.starts_with("distinct ") || rhs.starts_with("distinct\t")) {
+			const auto afterDistinct = rhs.find_first_not_of(" \t", 8);
+			if (afterDistinct == rhs.npos)
+				return false;
+			rhs.remove_prefix(afterDistinct);
+		}
+		if (!rhs.starts_with("!{"))
+			return false;
+		return HasBalancedDxilBraces(rhs, true);
 	}
 
 	static bool IsDxilDeclaration(std::string_view line)
 	{
-		return line.starts_with("declare ") || line.starts_with("declare\t") || IsDxilNamedType(line) || IsDxilModuleVariable(line);
+		return line.starts_with("declare ") || line.starts_with("declare\t") ||
+			IsDxilNamedType(line) || IsDxilModuleVariable(line) ||
+			IsDxilFunctionDefinition(line) || IsDxilAttributeGroup(line) ||
+			IsDxilMetadataNode(line);
 	}
 };
 
@@ -5514,8 +5678,36 @@ inline void MigotoShaderRegexParser::ParseSections(
 			const auto *suffix = section.name.c_str() + groupName.size();
 			if (!_wcsicmp(suffix, L".InsertDeclarations")) {
 				auto &lines = edits[groupName].declarations;
-				for (const auto &entry : section.entries)
-					lines.push_back(migoto::NarrowShaderRegexText(IniDocumentText::Trim(entry.rawLine)));
+				std::string block;
+				int braceDepth = 0;
+				for (const auto &entry : section.entries) {
+					const auto narrow = migoto::NarrowShaderRegexText(IniDocumentText::Trim(entry.rawLine));
+					if (narrow.empty())
+						continue;
+					if (!block.empty()) {
+						block.push_back('\n');
+						block.append(narrow);
+						braceDepth += ShaderRegexEdits::DxilBraceDelta(narrow);
+						if (braceDepth <= 0) {
+							lines.push_back(std::move(block));
+							block.clear();
+							braceDepth = 0;
+						}
+						continue;
+					}
+					const int delta = ShaderRegexEdits::DxilBraceDelta(narrow);
+					if (delta > 0 &&
+						(narrow.starts_with("define ") || narrow.starts_with("define\t") ||
+						 narrow.front() == '%' || narrow.starts_with("attributes ") ||
+						 narrow.starts_with("attributes\t"))) {
+						block = narrow;
+						braceDepth = delta;
+					} else {
+						lines.push_back(narrow);
+					}
+				}
+				if (!block.empty())
+					lines.push_back(std::move(block));
 				continue;
 			}
 			const bool replace = !_wcsicmp(suffix, L".Pattern.Replace");

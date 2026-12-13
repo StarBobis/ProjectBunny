@@ -7,7 +7,11 @@
 #include "DX12ShaderFixFiles.h"
 #include "DX12DispatchCommandLists.h"
 #include "ShaderTools/DX12ShaderReflection.h"
+#include "ShaderTools/DX12ShaderModelParse.h"
 #include "Config/DX12CpuCommandLists.h"
+#include "Config/DX12ShaderDirectory.h"
+#include "crc32c.h"
+#include <intrin.h>
 
 
 void ReleaseStoredPso(DX12StoredPso *record)
@@ -144,15 +148,95 @@ void DeepCopyComputeDesc(
 }
 
 
-uint64_t DX12ModHashShaderBytecode(const void *data, size_t size)
+namespace {
+std::atomic<uint32_t> gDX12ShaderHashType{static_cast<uint32_t>(DX12ShaderHashType::Fnv)};
+
+uint64_t HashShaderFnv1a(const void *data, size_t size)
 {
-	const unsigned char *bytes = static_cast<const unsigned char*>(data);
+	const unsigned char *bytes = static_cast<const unsigned char *>(data);
 	uint64_t hash = 14695981039346656037ull;
 	for (size_t i = 0; i < size; ++i) {
 		hash ^= bytes[i];
 		hash *= 1099511628211ull;
 	}
 	return hash;
+}
+
+bool IsWhitelistedBytecodeChunk(uint32_t fourCC)
+{
+	return fourCC == dx12_shader_parse::MakeFourCC('S', 'H', 'D', 'R') ||
+		fourCC == dx12_shader_parse::MakeFourCC('S', 'H', 'E', 'X') ||
+		fourCC == dx12_shader_parse::MakeFourCC('I', 'S', 'G', 'N') ||
+		fourCC == dx12_shader_parse::MakeFourCC('I', 'S', 'G', '1') ||
+		fourCC == dx12_shader_parse::MakeFourCC('P', 'C', 'S', 'G') ||
+		fourCC == dx12_shader_parse::MakeFourCC('P', 'S', 'G', '1') ||
+		fourCC == dx12_shader_parse::MakeFourCC('O', 'S', 'G', 'N') ||
+		fourCC == dx12_shader_parse::MakeFourCC('O', 'S', 'G', '5') ||
+		fourCC == dx12_shader_parse::MakeFourCC('O', 'S', 'G', '1') ||
+		fourCC == dx12_shader_parse::MakeFourCC('D', 'X', 'I', 'L');
+}
+
+uint32_t HashShaderBytecodeChunks(const uint8_t *bytes, size_t size)
+{
+	if (!bytes || size < 32 || memcmp(bytes, "DXBC", 4) != 0)
+		return 0;
+	uint32_t chunkCount = 0;
+	if (!dx12_shader_parse::ReadU32LE(bytes, size, 28, &chunkCount))
+		return 0;
+	if (chunkCount > (size - 32) / sizeof(uint32_t))
+		return 0;
+	uint32_t hash = 0;
+	for (uint32_t i = 0; i < chunkCount; ++i) {
+		uint32_t chunkOffset = 0;
+		if (!dx12_shader_parse::ReadU32LE(bytes, size, 32 + sizeof(uint32_t) * i, &chunkOffset))
+			return 0;
+		if (chunkOffset > size || size - chunkOffset < 8)
+			return 0;
+		uint32_t chunkFourCC = 0;
+		uint32_t chunkSize = 0;
+		memcpy(&chunkFourCC, bytes + chunkOffset, sizeof(chunkFourCC));
+		if (!dx12_shader_parse::ReadU32LE(bytes, size, chunkOffset + 4, &chunkSize))
+			return 0;
+		if (chunkSize > size - chunkOffset - 8)
+			return 0;
+		if (IsWhitelistedBytecodeChunk(chunkFourCC))
+			hash = crc32c_append(hash, bytes + chunkOffset + 8, chunkSize);
+	}
+	return hash;
+}
+}
+
+void DX12SetShaderHashType(DX12ShaderHashType type)
+{
+	gDX12ShaderHashType.store(static_cast<uint32_t>(type), std::memory_order_release);
+}
+
+DX12ShaderHashType DX12GetShaderHashType()
+{
+	return static_cast<DX12ShaderHashType>(gDX12ShaderHashType.load(std::memory_order_acquire));
+}
+
+uint64_t DX12ModHashShaderBytecode(const void *data, size_t size)
+{
+	if (!data || size == 0)
+		return HashShaderFnv1a(data, size);
+	const auto mode = DX12GetShaderHashType();
+	if (mode == DX12ShaderHashType::Fnv)
+		return HashShaderFnv1a(data, size);
+	const auto *bytes = static_cast<const uint8_t *>(data);
+	if (size < 32 || memcmp(bytes, "DXBC", 4) != 0)
+		return HashShaderFnv1a(data, size);
+	if (mode == DX12ShaderHashType::Embedded) {
+		uint32_t h0 = 0, h1 = 0;
+		memcpy(&h0, bytes + 4, sizeof(h0));
+		memcpy(&h1, bytes + 8, sizeof(h1));
+		return _byteswap_uint64(static_cast<uint64_t>(h0) | (static_cast<uint64_t>(h1) << 32));
+	}
+	if (mode == DX12ShaderHashType::Bytecode) {
+		const uint32_t chunkHash = HashShaderBytecodeChunks(bytes, size);
+		return chunkHash ? static_cast<uint64_t>(chunkHash) : HashShaderFnv1a(data, size);
+	}
+	return HashShaderFnv1a(data, size);
 }
 
 
@@ -3017,7 +3101,7 @@ std::shared_ptr<const DX12BinaryPipeline> DX12ModGetReplacementPipelineState(
 	const auto *previousStages = previous ? &previous->shaders : nullptr;
 	DX12PipelineShaderFiles files;
 	const DX12ShaderFixOptions options{gShaderFixIndex.cacheShaders, gShaderFixIndex.assembleSignatureComments,
-		gShaderFixIndex.includeMode, generation};
+		gShaderFixIndex.includeMode, generation, gShaderFixIndex.exportFixed, gShaderFixIndex.cacheDirectory.native()};
 	bool candidate = false;
 	if (graphics) {
 		for (size_t i = 0; i < DX12GraphicsShaderFields.size(); ++i) {

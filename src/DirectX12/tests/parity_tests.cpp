@@ -7,6 +7,10 @@
 #include "ModRuntime/DX12ModRuntimeInternal.h"
 #include "ModRuntime/DX12ClearCommandLists.h"
 #include "ModRuntime/DX12DHashGpu.h"
+#include "ModRuntime/DX12CustomShaderCompile.h"
+#include "ShaderTools/DX12DxilDisassembly.h"
+#include "ShaderTools/DX12HlslDecompile.h"
+#include "Config/DX12ShaderDirectory.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -6399,6 +6403,705 @@ void TestTextureOverrideCreationAndFuzzyMatching(ID3D12Device *device)
 	std::puts("PASS DX12 F11 TextureOverride creation-time overrides, deny_cpu_read, expand_region_copy & complete fuzzy matching");
 }
 
+void TestShaderFixesDxilDecompileAndDecls(ID3D12Device *device)
+{
+	const auto dir = CreateParityTempDir(L"dx12-f12-shaderfixes-decompile-decls-");
+	const auto fixesDir = dir / L"ShaderFixes";
+	const auto cacheDir = dir / L"ShaderCache";
+	const auto usageDir = dir / L"UsageOut";
+	const auto root = dir / L"d3dx.ini";
+	std::filesystem::create_directories(fixesDir);
+	std::filesystem::create_directories(cacheDir);
+	std::filesystem::create_directories(usageDir);
+
+	auto loadIni = [&](const std::string &content, bool *outWarnings = nullptr) {
+		std::ofstream(root, std::ios::binary) << content;
+		bool warnings = false;
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, &warnings, nullptr, DX12ModLoadReason::UserReload),
+			"load F12 test INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+		if (outWarnings)
+			*outWarnings = warnings;
+	};
+
+	auto readFileText = [](const std::filesystem::path &p) {
+		std::ifstream in(p, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(in), {});
+	};
+
+	ParityGpuContext ctx(device);
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	D3D12_HEAP_PROPERTIES uploadHeap{ D3D12_HEAP_TYPE_UPLOAD };
+	D3D12_HEAP_PROPERTIES readbackHeap{ D3D12_HEAP_TYPE_READBACK };
+
+	// Ensure clean FNV default hashing before recording shaders.
+	loadIni("[Rendering]\nshader_hash = 3dmigoto\ntexture_hash = 1\n");
+
+	// =========================================================================
+	// Part 1: ShaderFixes SM6 DXIL .txt assembly (Graphics PS + Compute CS +
+	//         UTF-8 BOM + cache .bin + tamper rebuild + F10 live edit/rollback +
+	//         export_fixed)
+	// =========================================================================
+	{
+		std::string diag;
+		const auto vsDxil = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+			"float4 main(uint vid : SV_VertexID) : SV_Position {\n"
+			"  float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+			"  return float4(p, 0.0, 1.0);\n"
+			"}\n",
+			(dir / L"sm6_vs.hlsl").wstring(), "vs_6_0", diag);
+		ParityRequire(bool(vsDxil), diag.c_str());
+
+		const auto psDxil = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+			"float4 main() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }\n",
+			(dir / L"sm6_ps.hlsl").wstring(), "ps_6_0", diag);
+		ParityRequire(bool(psDxil), diag.c_str());
+
+		const auto csDxil = Bunny::DX12CustomShaderCompile::CompileReplacementDxil(
+			"RWByteAddressBuffer output : register(u0);\n"
+			"[RootSignature(\"UAV(u0)\")]\n"
+			"[numthreads(1,1,1)] void main() { output.Store(0, 17); }\n",
+			(dir / L"sm6_cs.hlsl").wstring(), "cs_6_0", diag);
+		ParityRequire(bool(csDxil), diag.c_str());
+
+		const uint64_t psHash = DX12ModHashShaderBytecode(psDxil.data, psDxil.size);
+		const uint64_t csHash = DX12ModHashShaderBytecode(csDxil.data, csDxil.size);
+
+		// Create empty graphics RS and embedded compute RS
+		D3D12_ROOT_SIGNATURE_DESC emptyRsDesc{};
+		ComPtr<ID3DBlob> rsBlob;
+		ParityCheckHr(D3D12SerializeRootSignature(&emptyRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, nullptr), "serialize empty RS");
+		ComPtr<ID3D12RootSignature> gfxRs, csRs;
+		ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)), "create gfx RS");
+		ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, csDxil.data, csDxil.size, IID_PPV_ARGS(&csRs)), "create SM6 cs RS");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC gpsoDesc{};
+		gpsoDesc.pRootSignature = gfxRs.Get();
+		gpsoDesc.VS = { vsDxil.data, vsDxil.size };
+		gpsoDesc.PS = { psDxil.data, psDxil.size };
+		gpsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		gpsoDesc.SampleMask = UINT_MAX;
+		gpsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		gpsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		gpsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		gpsoDesc.NumRenderTargets = 1;
+		gpsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		gpsoDesc.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> gfxPso;
+		ParityCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gpsoDesc, IID_PPV_ARGS(&gfxPso)), "create SM6 gfx PSO");
+
+		D3D12_COMPUTE_PIPELINE_STATE_DESC cpsoDesc{};
+		cpsoDesc.pRootSignature = csRs.Get();
+		cpsoDesc.CS = { csDxil.data, csDxil.size };
+		ComPtr<ID3D12PipelineState> csPso;
+		ParityCheckHr(ctx.wrappedDevice->CreateComputePipelineState(&cpsoDesc, IID_PPV_ARGS(&csPso)), "create SM6 cs PSO");
+
+		// Create 4x4 RGBA8 RT + readback, and 16-byte UAV + readback
+		D3D12_RESOURCE_DESC rtDesc{};
+		rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		rtDesc.Width = 4;
+		rtDesc.Height = 4;
+		rtDesc.DepthOrArraySize = 1;
+		rtDesc.MipLevels = 1;
+		rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rtDesc.SampleDesc.Count = 1;
+		rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		ComPtr<ID3D12Resource> rtTex;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtTex)), "create F12 RT");
+
+		D3D12_RESOURCE_DESC uavDesc{};
+		uavDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		uavDesc.Width = 256;
+		uavDesc.Height = 1;
+		uavDesc.DepthOrArraySize = 1;
+		uavDesc.MipLevels = 1;
+		uavDesc.Format = DXGI_FORMAT_UNKNOWN;
+		uavDesc.SampleDesc.Count = 1;
+		uavDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		uavDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		ComPtr<ID3D12Resource> uavBuf;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavDesc,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&uavBuf)), "create F12 UAV");
+
+		D3D12_RESOURCE_DESC rbBufDesc = uavDesc;
+		rbBufDesc.Width = 4096;
+		rbBufDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+		ComPtr<ID3D12Resource> rbBuf;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &rbBufDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbBuf)), "create F12 readback");
+
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "create F12 RTV heap");
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rtTex.Get(), nullptr, rtvH);
+
+		auto runGfxPixel = [&]() -> std::array<uint8_t, 4> {
+			ctx.Reset();
+			const float clearCol[4] = { 0, 0, 0, 1 };
+			ctx.list->ClearRenderTargetView(rtvH, clearCol, 0, nullptr);
+			D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+			D3D12_RECT sc{ 0, 0, 4, 4 };
+			ctx.list->RSSetViewports(1, &vp);
+			ctx.list->RSSetScissorRects(1, &sc);
+			ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+			ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+			ctx.list->SetPipelineState(gfxPso.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+
+			D3D12_RESOURCE_BARRIER b1{};
+			b1.Transition = { rtTex.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			ctx.list->ResourceBarrier(1, &b1);
+
+			D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+			UINT rows = 0;
+			UINT64 rowBytes = 0, totalBytes = 0;
+			ctx.wrappedDevice->GetCopyableFootprints(&rtDesc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+			D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+			dstLoc.pResource = rbBuf.Get();
+			dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+			dstLoc.PlacedFootprint = fp;
+			D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+			srcLoc.pResource = rtTex.Get();
+			srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+			srcLoc.SubresourceIndex = 0;
+			ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+			D3D12_RESOURCE_BARRIER b2{};
+			b2.Transition = { rtTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET };
+			ctx.list->ResourceBarrier(1, &b2);
+			ctx.SubmitAndWait();
+
+			void *mapped = nullptr;
+			D3D12_RANGE r{ 0, 16 };
+			ParityCheckHr(rbBuf->Map(0, &r, &mapped), "map F12 RT readback");
+			std::array<uint8_t, 4> px{};
+			std::memcpy(px.data(), mapped, 4);
+			D3D12_RANGE nw{ 0, 0 };
+			rbBuf->Unmap(0, &nw);
+			return px;
+		};
+
+		auto runCsValue = [&]() -> uint32_t {
+			ctx.Reset();
+			ctx.list->SetComputeRootSignature(csRs.Get());
+			ctx.list->SetComputeRootUnorderedAccessView(0, uavBuf->GetGPUVirtualAddress());
+			ctx.list->SetPipelineState(csPso.Get());
+			ctx.list->Dispatch(1, 1, 1);
+
+			D3D12_RESOURCE_BARRIER b1{};
+			b1.Transition = { uavBuf.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			ctx.list->ResourceBarrier(1, &b1);
+			ctx.list->CopyBufferRegion(rbBuf.Get(), 0, uavBuf.Get(), 0, sizeof(uint32_t));
+			D3D12_RESOURCE_BARRIER b2{};
+			b2.Transition = { uavBuf.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+			ctx.list->ResourceBarrier(1, &b2);
+			ctx.SubmitAndWait();
+
+			void *mapped = nullptr;
+			D3D12_RANGE r{ 0, sizeof(uint32_t) };
+			ParityCheckHr(rbBuf->Map(0, &r, &mapped), "map F12 UAV readback");
+			const uint32_t val = *static_cast<const uint32_t *>(mapped);
+			D3D12_RANGE nw{ 0, 0 };
+			rbBuf->Unmap(0, &nw);
+			return val;
+		};
+
+		// Baseline original shaders
+		const auto basePx = runGfxPixel();
+		ParityRequire(basePx[0] == 255 && basePx[1] == 0 && basePx[2] == 0, "SM6 baseline PS outputs red");
+		ParityRequire(runCsValue() == 17u, "SM6 baseline CS writes 17");
+
+		// Disassemble SM6 PS & CS, edit IR, save into ShaderFixes/<hash>-<stage>.txt
+		const auto psDisasm = DX12DisassembleDxil({ static_cast<const uint8_t *>(psDxil.data), psDxil.size });
+		const auto csDisasm = DX12DisassembleDxil({ static_cast<const uint8_t *>(csDxil.data), csDxil.size });
+		ParityRequire(bool(psDisasm) && bool(csDisasm), "disassemble SM6 PS and CS");
+
+		std::string psIr(psDisasm->GetStringPointer(), psDisasm->GetStringLength());
+		// Swap channel 0 (1.0 -> 0.0) and channel 1 (0.0 -> 1.0) in dx.op.storeOutput.f32
+		const auto rStore = psIr.find("i8 0, float 1.000000e+00)");
+		const auto gStore = psIr.find("i8 1, float 0.000000e+00)");
+		ParityRequire(rStore != std::string::npos && gStore != std::string::npos, "find SM6 PS output stores");
+		psIr.replace(rStore, std::strlen("i8 0, float 1.000000e+00)"), "i8 0, float 0.000000e+00)");
+		const auto gStore2 = psIr.find("i8 1, float 0.000000e+00)");
+		psIr.replace(gStore2, std::strlen("i8 1, float 0.000000e+00)"), "i8 1, float 1.000000e+00)");
+
+		std::string csIr(csDisasm->GetStringPointer(), csDisasm->GetStringLength());
+		const auto csValPos = csIr.find("i32 17, i32 undef");
+		ParityRequire(csValPos != std::string::npos, "find SM6 CS store value 17");
+		std::string csIr42 = csIr;
+		csIr42.replace(csValPos, std::strlen("i32 17"), "i32 42");
+		std::string csIr99 = csIr;
+		csIr99.replace(csValPos, std::strlen("i32 17"), "i32 99");
+
+		const auto psTxtPath = fixesDir / (std::wstring(L"") + std::filesystem::path(HexHash16(psHash) + "-ps.txt").wstring());
+		const auto csTxtPath = fixesDir / (std::wstring(L"") + std::filesystem::path(HexHash16(csHash) + "-cs.txt").wstring());
+		const auto psBinPath = fixesDir / (std::filesystem::path(HexHash16(psHash) + "-ps.bin").wstring());
+		const auto csBinPath = fixesDir / (std::filesystem::path(HexHash16(csHash) + "-cs.bin").wstring());
+		const auto csFixedBinPath = cacheDir / (std::filesystem::path(HexHash16(csHash) + "-cs_fixed.bin").wstring());
+
+		// Write PS .txt with a UTF-8 BOM to test BOM stripping
+		{
+			std::ofstream f(psTxtPath, std::ios::binary);
+			const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
+			f.write(reinterpret_cast<const char *>(bom), 3);
+			f.write(psIr.data(), static_cast<std::streamsize>(psIr.size()));
+		}
+		{
+			std::ofstream f(csTxtPath, std::ios::binary);
+			f.write(csIr42.data(), static_cast<std::streamsize>(csIr42.size()));
+		}
+
+		std::ostringstream ini;
+		ini << "[Rendering]\n"
+			<< "override_directory = " << fixesDir.string() << "\n"
+			<< "cache_directory = " << cacheDir.string() << "\n"
+			<< "cache_shaders = 1\n"
+			<< "export_fixed = 1\n";
+		loadIni(ini.str());
+
+		const auto fixedPx = runGfxPixel();
+		ParityRequire(fixedPx[0] == 0 && fixedPx[1] == 255 && fixedPx[2] == 0,
+			"ShaderFixes SM6 PS .txt assembly replaced red with green on GPU");
+		ParityRequire(runCsValue() == 42u, "ShaderFixes SM6 CS .txt assembly replaced 17 with 42 on GPU");
+		ParityRequire(std::filesystem::exists(psBinPath) && std::filesystem::exists(csBinPath),
+			"ShaderFixes SM6 .txt assembly cached .bin files");
+		ParityRequire(std::filesystem::exists(csFixedBinPath),
+			"export_fixed=1 exported ShaderFixes fixed binary into cache_directory");
+
+		// Tamper with cached cs .bin digest while preserving timestamp -> must revalidate & reassemble from .txt
+		{
+			const auto savedTime = std::filesystem::last_write_time(csBinPath);
+			std::string binData = readFileText(csBinPath);
+			ParityRequire(binData.size() > 32, "cached SM6 .bin non-empty");
+			binData[4] ^= static_cast<char>(0x80);
+			{
+				std::ofstream out(csBinPath, std::ios::binary | std::ios::trunc);
+				out.write(binData.data(), static_cast<std::streamsize>(binData.size()));
+			}
+			std::filesystem::last_write_time(csBinPath, savedTime);
+		}
+		loadIni(ini.str());
+		ParityRequire(runCsValue() == 42u, "tampered SM6 .bin cache was rejected and cleanly reassembled from .txt");
+
+		// Live F10 edit -> 99
+		{
+			const auto nextTime = std::filesystem::last_write_time(csTxtPath) + std::chrono::seconds(4);
+			{
+				std::ofstream f(csTxtPath, std::ios::binary | std::ios::trunc);
+				f.write(csIr99.data(), static_cast<std::streamsize>(csIr99.size()));
+			}
+			std::filesystem::last_write_time(csTxtPath, nextTime);
+		}
+		loadIni(ini.str());
+		ParityRequire(runCsValue() == 99u, "F10 live edit on SM6 .txt updated GPU output to 99");
+
+		// Broken LLVM IR edit -> rolls back to previous valid replacement (99)
+		{
+			const auto badTime = std::filesystem::last_write_time(csTxtPath) + std::chrono::seconds(4);
+			{
+				std::ofstream f(csTxtPath, std::ios::binary | std::ios::trunc);
+				f << "; broken LLVM IR\nthis is not valid dxil\n";
+			}
+			std::filesystem::last_write_time(csTxtPath, badTime);
+		}
+		loadIni(ini.str());
+		ParityRequire(runCsValue() == 99u, "broken SM6 .txt edit rolled back to previous valid ShaderFixes replacement");
+
+		// Removing fix files restores original game shader (17)
+		std::filesystem::remove(csTxtPath);
+		std::filesystem::remove(csBinPath);
+		std::filesystem::remove(psTxtPath);
+		std::filesystem::remove(psBinPath);
+		loadIni(ini.str());
+		ParityRequire(runCsValue() == 17u, "removing SM6 .txt restores game shader (17)");
+
+		// =========================================================================
+		// Part 4 (reusing SM6 csPso): Extended SM6 DXIL InsertDeclarations on GPU
+		// =========================================================================
+		const auto extExportDir = dir / L"ExtDeclExport";
+		auto runExtDeclCase = [&](const char *label, const std::string &replaceText, const std::string &declsText, uint32_t expected) {
+			std::ostringstream s;
+			s << "[Rendering]\nexport_fixed = 1\ncache_shaders = 0\ncache_directory = " << extExportDir.string() << "\n"
+				<< "[Constants]\nglobal $decl_hit = 0\n"
+				<< "[ShaderRegexExtDecl]\nshader_model = cs_6_0\n$decl_hit = $decl_hit + 1\n"
+				<< "[ShaderRegexExtDecl.Pattern]\n"
+				<< "^([ \\t]*call void @dx\\.op\\.bufferStore[^\\n]*?i32 undef, i32 )17(, i32 undef)\n"
+				<< "[ShaderRegexExtDecl.Pattern.Replace]\n" << replaceText << "\n"
+				<< "[ShaderRegexExtDecl.InsertDeclarations]\n" << declsText << "\n";
+			bool warn = false;
+			loadIni(s.str(), &warn);
+			if (warn)
+				std::fprintf(stderr, "F12 Part 4 warning in %s\n", label);
+			ParityRequire(!warn, label);
+			const uint32_t got = runCsValue();
+			if (got != expected) {
+				const auto candidatePath = extExportDir / (std::filesystem::path(HexHash16(csHash) + "-cs_regex.txt").wstring());
+				const std::string cand = readFileText(candidatePath);
+				std::string d;
+				DX12AssembleDxilReplacement(
+					{ static_cast<const uint8_t *>(csDxil.data), csDxil.size },
+					cand, d);
+				std::fprintf(stderr, "F12 Part 4 %s: got=%u expected=%u diag=%s\n", label, got, expected, d.c_str());
+			}
+			ParityRequire(got == expected, label);
+			std::unordered_map<std::wstring, double> g;
+			MigotoCommandVmUtils::CopyGlobals(&g);
+			ParityRequire(g[L"$decl_hit"] == 1.0, "extended SM6 DXIL InsertDeclarations command ran");
+		};
+
+		// 4a: Multi-line struct + packed struct + implicit-external addrspace(3) TGSM + attributes #99 + numbered metadata
+		runExtDeclCase("multi-line struct + packed struct + implicit-external TGSM + attributes #99 + numbered metadata",
+			"%s_alloca = alloca %ModMulti, align 4\\n"
+			"%s_f1 = getelementptr inbounds %ModMulti, %ModMulti* %s_alloca, i32 0, i32 1\\n"
+			"store i32 30, i32* %s_f1, align 4\\n"
+			"%s_v1 = load i32, i32* %s_f1, align 4\\n"
+			"%p_alloca = alloca %ModPacked, align 4\\n"
+			"%p_f0 = getelementptr inbounds %ModPacked, %ModPacked* %p_alloca, i32 0, i32 0\\n"
+			"store i32 23, i32* %p_f0, align 4\\n"
+			"%p_v0 = load i32, i32* %p_f0, align 4\\n"
+			"%tgsm_ptr = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* @modTgsm, i32 0, i32 1\\n"
+			"store i32 %p_v0, i32 addrspace(3)* %tgsm_ptr, align 4\\n"
+			"%tgsm_val = load i32, i32 addrspace(3)* %tgsm_ptr, align 4\\n"
+			"%mx = call i32 @dx.op.binary.i32(i32 39, i32 %s_v1, i32 50)\\n"
+			"%sum = add i32 %mx, %tgsm_val\\n"
+			"${1}%sum${2}",
+			"%ModMulti = type {\n"
+			"  i32,\n"
+			"  i32\n"
+			"}\n"
+			"%ModPacked = type <{ i32, i32 }>\n"
+			"@modTgsm = addrspace(3) global [2 x i32] undef, align 4\n"
+			"declare i32 @dx.op.binary.i32(i32, i32, i32) #99\n"
+			"attributes #99 = { nounwind readnone }\n"
+			"!999 = !{i32 1}",
+			73u);
+
+		// 4b: Unused metadata/attribute/multi-line type alone must NOT replace game PSO
+		const std::string noopDeclIni =
+			"[Constants]\n"
+			"global $noop_hit = 0\n"
+			"[ShaderRegexNoopDecl]\n"
+			"shader_model = cs_6_0\n"
+			"$noop_hit = $noop_hit + 1\n"
+			"[ShaderRegexNoopDecl.Pattern]\n"
+			"^define void @main\n"
+			"[ShaderRegexNoopDecl.InsertDeclarations]\n"
+			"%UnusedMulti = type {\n"
+			"  i32\n"
+			"}\n"
+			"attributes #98 = { nounwind }\n"
+			"!998 = !{i32 9}\n";
+		loadIni(noopDeclIni);
+		ParityRequire(runCsValue() == 17u, "unused-only extended DXIL declarations preserve game PSO (17)");
+		ParityRequire(!DX12ModGetReplacementPipelineState(DX12WrapperRuntimeUtils::UnwrapPipelineState(csPso.Get())),
+			"unused-only extended DXIL declarations create no replacement PSO");
+
+		// 4c: Invalid !dx.* reserved metadata & unbalanced braces are rejected cleanly with warnings
+		{
+			bool badMetaWarn = false;
+			loadIni(
+				"[ShaderRegexBadMeta]\nshader_model = cs_6_0\n"
+				"[ShaderRegexBadMeta.Pattern]\n^define void @main\n"
+				"[ShaderRegexBadMeta.InsertDeclarations]\n!dx.resources = !{}\n",
+				&badMetaWarn);
+			ParityRequire(badMetaWarn && !gShaderRegexes.contains(L"ShaderRegexBadMeta"),
+				"reserved !dx.* metadata in InsertDeclarations is rejected");
+
+			bool badBraceWarn = false;
+			loadIni(
+				"[ShaderRegexBadBrace]\nshader_model = cs_6_0\n"
+				"[ShaderRegexBadBrace.Pattern]\n^define void @main\n"
+				"[ShaderRegexBadBrace.InsertDeclarations]\n%Unclosed = type {\n  i32\n",
+				&badBraceWarn);
+			ParityRequire(badBraceWarn && !gShaderRegexes.contains(L"ShaderRegexBadBrace"),
+				"unbalanced braces in InsertDeclarations are rejected");
+		}
+
+		// 4d: Verify default-linkage addrspace(0) global & internal helper function recognition
+		ParityRequire(Bunny::ShaderRegexEdits::IsDxilModuleVariable("@modG = addrspace(3) global [4 x i32] undef, align 4"),
+			"recognize implicit-external addrspace(3) groupshared global");
+		ParityRequire(Bunny::ShaderRegexEdits::IsDxilModuleVariable("@modW = global i32 5, align 4"),
+			"recognize default-linkage addrspace(0) global");
+		ParityRequire(Bunny::ShaderRegexEdits::IsDxilModuleVariable("@modA = internal alias i32, i32* @modW"),
+			"recognize internal global alias");
+		ParityRequire(Bunny::ShaderRegexEdits::IsDxilFunctionDefinition("define internal i32 @modFn(i32 %x) {\n  ret i32 %x\n}"),
+			"recognize multi-line internal helper function definition");
+		ParityRequire(!Bunny::ShaderRegexEdits::IsDxilFunctionDefinition("define void @main() {\n  ret void\n}"),
+			"reject non-internal entry function overwrite in InsertDeclarations");
+	}
+
+	// =========================================================================
+	// Part 2: DXBC HLSL Decompilation (export_hlsl 1/2/3) + GPU Recompile Parity
+	// =========================================================================
+	{
+		const char *vsSrc =
+			"float4 main(uint vid : SV_VertexID) : SV_Position {\n"
+			"  float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+			"  return float4(p, 0.0, 1.0);\n"
+			"}\n";
+		const char *psSrc =
+			"cbuffer Params : register(b0) { float4 tint; };\n"
+			"float4 main(float4 pos : SV_Position) : SV_Target {\n"
+			"  return float4(tint.x * 0.5, tint.y, tint.z * 0.25, 1.0);\n"
+			"}\n";
+		ComPtr<ID3DBlob> vsBlob, psBlob, err;
+		ParityCheckHr(D3DCompile(vsSrc, std::strlen(vsSrc), "f12_vs.hlsl", nullptr, nullptr, "main", "vs_5_0",
+			D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsBlob, &err), "compile SM5 VS");
+		ParityCheckHr(D3DCompile(psSrc, std::strlen(psSrc), "f12_ps.hlsl", nullptr, nullptr, "main", "ps_5_0",
+			D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psBlob, &err), "compile SM5 PS");
+
+		const std::span<const uint8_t> psSpan(
+			static_cast<const uint8_t *>(psBlob->GetBufferPointer()), psBlob->GetBufferSize());
+		std::string hlsl1, hlsl2, hlsl3, model1;
+		ParityRequire(DX12DecompileDxbcToHlsl(psSpan, {1, 120, false}, hlsl1, &model1) && model1 == "ps_5_0",
+			"DX12DecompileDxbcToHlsl level 1 succeeds for ps_5_0");
+		ParityRequire(hlsl1.find("void main(") != std::string::npos &&
+			hlsl1.find("Original ASM") == std::string::npos &&
+			hlsl1.find("Recompiled ASM") == std::string::npos,
+			"export_hlsl=1 outputs HLSL only");
+
+		ParityRequire(DX12DecompileDxbcToHlsl(psSpan, {2, 120, false}, hlsl2),
+			"DX12DecompileDxbcToHlsl level 2 succeeds");
+		ParityRequire(hlsl2.find("Original ASM") != std::string::npos &&
+			hlsl2.find("Recompiled ASM") == std::string::npos,
+			"export_hlsl=2 appends Original ASM comment");
+
+		ParityRequire(DX12DecompileDxbcToHlsl(psSpan, {3, 120, false}, hlsl3),
+			"DX12DecompileDxbcToHlsl level 3 succeeds");
+		ParityRequire(hlsl3.find("Original ASM") != std::string::npos &&
+			hlsl3.find("Recompiled ASM") != std::string::npos &&
+			hlsl3.find("HLSL errors") == std::string::npos,
+			"export_hlsl=3 appends both Original ASM and Recompiled ASM cleanly");
+
+		// Recompile decompiled HLSL and verify identical GPU pixel output
+		ComPtr<ID3DBlob> recompiledPs, recompileErr;
+		ParityCheckHr(D3DCompile(hlsl1.data(), hlsl1.size(), "decompiled_ps.hlsl", nullptr, nullptr, "main", "ps_5_0",
+			D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &recompiledPs, &recompileErr), "recompile decompiled HLSL");
+
+		D3D12_ROOT_PARAMETER rp{};
+		rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+		rp.Descriptor.ShaderRegister = 0;
+		rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		D3D12_ROOT_SIGNATURE_DESC rsd{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+		ComPtr<ID3DBlob> rsSer;
+		ParityCheckHr(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsSer, nullptr), "serialize CBV RS");
+		ComPtr<ID3D12RootSignature> rs;
+		ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsSer->GetBufferPointer(), rsSer->GetBufferSize(), IID_PPV_ARGS(&rs)), "create CBV RS");
+
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+		pd.pRootSignature = rs.Get();
+		pd.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+		pd.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+		pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		pd.SampleMask = UINT_MAX;
+		pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pd.NumRenderTargets = 1;
+		pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		pd.SampleDesc.Count = 1;
+
+		// Enable auto-export (Part 3) right before creating original PSO so auto-export runs too!
+		const auto autoCache = dir / L"AutoExportCache";
+		std::ostringstream exportIni;
+		exportIni << "[Rendering]\n"
+			<< "override_directory = " << usageDir.string() << "\n"
+			<< "cache_directory = " << autoCache.string() << "\n"
+			<< "export_shaders = 1\n"
+			<< "export_binary = 1\n"
+			<< "export_hlsl = 2\n"
+			<< "dump_usage = 1\n";
+		loadIni(exportIni.str());
+
+		ComPtr<ID3D12PipelineState> origPso, recompPso;
+		ParityCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&origPso)), "create orig SM5 PSO");
+		pd.PS = { recompiledPs->GetBufferPointer(), recompiledPs->GetBufferSize() };
+		ParityCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&recompPso)), "create recompiled SM5 PSO");
+
+		// Verify auto-export created .bin, .txt (ASM), and _replace.txt (HLSL + Original ASM) in cache_directory
+		const uint64_t vsHash = DX12ModHashShaderBytecode(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize());
+		const uint64_t psHash = DX12ModHashShaderBytecode(psBlob->GetBufferPointer(), psBlob->GetBufferSize());
+		const auto psAutoBin = autoCache / (std::filesystem::path(HexHash16(psHash) + "-ps.bin").wstring());
+		const auto psAutoTxt = autoCache / (std::filesystem::path(HexHash16(psHash) + "-ps.txt").wstring());
+		const auto psAutoHlsl = autoCache / (std::filesystem::path(HexHash16(psHash) + "-ps_replace.txt").wstring());
+		ParityRequire(std::filesystem::exists(psAutoBin) && std::filesystem::file_size(psAutoBin) == psBlob->GetBufferSize(),
+			"export_binary=1 auto-exported original .bin");
+		ParityRequire(std::filesystem::exists(psAutoTxt) && readFileText(psAutoTxt).find("ps_5_0") != std::string::npos,
+			"export_shaders=1 auto-exported original ASM .txt");
+		const std::string autoHlslText = readFileText(psAutoHlsl);
+		ParityRequire(std::filesystem::exists(psAutoHlsl) &&
+			autoHlslText.find("void main(") != std::string::npos &&
+			autoHlslText.find("Original ASM") != std::string::npos,
+			"export_hlsl=2 auto-exported decompiled _replace.txt with Original ASM");
+
+		// Verify dump_usage=1 writes ShaderUsage.txt with XML shader, peer shader & static reflection registers
+		ParityRequire(DX12DumpShaderUsageIfEnabled(), "DX12DumpShaderUsageIfEnabled wrote ShaderUsage.txt");
+		const std::string usageText = readFileText(usageDir / L"ShaderUsage.txt");
+		ParityRequire(usageText.find("<PixelShader hash=\"" + HexHash16(psHash) + "\"") != std::string::npos &&
+			usageText.find("<VertexShader hash=\"" + HexHash16(vsHash) + "\"") != std::string::npos &&
+			usageText.find("<PeerShaders>") != std::string::npos &&
+			usageText.find("id=\"cb0\"") != std::string::npos,
+			"ShaderUsage.txt contains XML stages, PeerShaders and reflected cb0 register");
+
+		// Compare GPU pixel output of original vs decompiled+recompiled PSO
+		D3D12_RESOURCE_DESC cbDesc{};
+		cbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		cbDesc.Width = 256;
+		cbDesc.Height = 1;
+		cbDesc.DepthOrArraySize = 1;
+		cbDesc.MipLevels = 1;
+		cbDesc.Format = DXGI_FORMAT_UNKNOWN;
+		cbDesc.SampleDesc.Count = 1;
+		cbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> cbBuf, rbBuf;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+			D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cbBuf)), "create CB");
+		cbDesc.Width = 4096;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbBuf)), "create RB");
+		{
+			void *p = nullptr;
+			ParityCheckHr(cbBuf->Map(0, nullptr, &p), "map CB");
+			const float tint[4] = { 1.0f, 0.75f, 1.0f, 1.0f };
+			std::memcpy(p, tint, sizeof(tint));
+			cbBuf->Unmap(0, nullptr);
+		}
+		D3D12_RESOURCE_DESC rtDesc{};
+		rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		rtDesc.Width = 4;
+		rtDesc.Height = 4;
+		rtDesc.DepthOrArraySize = 1;
+		rtDesc.MipLevels = 1;
+		rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		rtDesc.SampleDesc.Count = 1;
+		rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		ComPtr<ID3D12Resource> rtTex;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+			D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtTex)), "create RT");
+		D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+		ComPtr<ID3D12DescriptorHeap> rtvHeap;
+		ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "create RTV heap");
+		const D3D12_CPU_DESCRIPTOR_HANDLE rtvH = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+		ctx.wrappedDevice->CreateRenderTargetView(rtTex.Get(), nullptr, rtvH);
+
+		auto drawWith = [&](ID3D12PipelineState *pso) -> std::array<uint8_t, 4> {
+			ctx.Reset();
+			const float zero[4] = { 0, 0, 0, 0 };
+			ctx.list->ClearRenderTargetView(rtvH, zero, 0, nullptr);
+			D3D12_VIEWPORT vp{ 0, 0, 4, 4, 0, 1 };
+			D3D12_RECT sc{ 0, 0, 4, 4 };
+			ctx.list->RSSetViewports(1, &vp);
+			ctx.list->RSSetScissorRects(1, &sc);
+			ctx.list->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+			ctx.list->SetGraphicsRootSignature(rs.Get());
+			ctx.list->SetGraphicsRootConstantBufferView(0, cbBuf->GetGPUVirtualAddress());
+			ctx.list->SetPipelineState(pso);
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+
+			D3D12_RESOURCE_BARRIER b1{};
+			b1.Transition = { rtTex.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+			ctx.list->ResourceBarrier(1, &b1);
+			D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+			UINT rows = 0;
+			UINT64 rowBytes = 0, totalBytes = 0;
+			ctx.wrappedDevice->GetCopyableFootprints(&rtDesc, 0, 1, 0, &fp, &rows, &rowBytes, &totalBytes);
+			D3D12_TEXTURE_COPY_LOCATION dst{ rbBuf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fp };
+			D3D12_TEXTURE_COPY_LOCATION src{};
+			src.pResource = rtTex.Get();
+			src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+			ctx.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+			D3D12_RESOURCE_BARRIER b2{};
+			b2.Transition = { rtTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET };
+			ctx.list->ResourceBarrier(1, &b2);
+			ctx.SubmitAndWait();
+
+			void *p = nullptr;
+			D3D12_RANGE r{ 0, 16 };
+			ParityCheckHr(rbBuf->Map(0, &r, &p), "map RT RB");
+			std::array<uint8_t, 4> px{};
+			std::memcpy(px.data(), p, 4);
+			D3D12_RANGE nw{ 0, 0 };
+			rbBuf->Unmap(0, &nw);
+			return px;
+		};
+
+		const auto origPx = drawWith(origPso.Get());
+		const auto recompPx = drawWith(recompPso.Get());
+		ParityRequire(origPx == recompPx && origPx[0] >= 127 && origPx[0] <= 128 &&
+			origPx[1] >= 190 && origPx[1] <= 192 && origPx[2] >= 63 && origPx[2] <= 64,
+			"decompiled+recompiled SM5 HLSL produces identical GPU pixel output");
+
+		// =========================================================================
+		// Part 3b: shader_hash (3dmigoto / embedded / bytecode) + texture_hash (0 vs 1)
+		// =========================================================================
+		ComPtr<ID3DBlob> psWithPriv;
+		const char privPayload[] = "F12-private-metadata-chunk";
+		ParityCheckHr(D3DSetBlobPart(psBlob->GetBufferPointer(), psBlob->GetBufferSize(),
+			D3D_BLOB_PRIVATE_DATA, 0, privPayload, sizeof(privPayload), &psWithPriv), "attach PRIV chunk");
+
+		loadIni("[Rendering]\nshader_hash = 3dmigoto\n");
+		const uint64_t fnvBase = DX12ModHashShaderBytecode(psBlob->GetBufferPointer(), psBlob->GetBufferSize());
+		const uint64_t fnvPriv = DX12ModHashShaderBytecode(psWithPriv->GetBufferPointer(), psWithPriv->GetBufferSize());
+		ParityRequire(fnvBase != fnvPriv, "shader_hash=3dmigoto (FNV) changes when PRIV chunk is appended");
+
+		loadIni("[Rendering]\nshader_hash = embedded\n");
+		const uint64_t embBase = DX12ModHashShaderBytecode(psBlob->GetBufferPointer(), psBlob->GetBufferSize());
+		uint32_t eh0 = 0, eh1 = 0;
+		std::memcpy(&eh0, static_cast<const uint8_t *>(psBlob->GetBufferPointer()) + 4, 4);
+		std::memcpy(&eh1, static_cast<const uint8_t *>(psBlob->GetBufferPointer()) + 8, 4);
+		const uint64_t expectedEmb = _byteswap_uint64(static_cast<uint64_t>(eh0) | (static_cast<uint64_t>(eh1) << 32));
+		ParityRequire(embBase == expectedEmb && embBase != fnvBase,
+			"shader_hash=embedded reads byteswapped DXBC embedded hash");
+
+		loadIni("[Rendering]\nshader_hash = bytecode\n");
+		const uint64_t bcBase = DX12ModHashShaderBytecode(psBlob->GetBufferPointer(), psBlob->GetBufferSize());
+		const uint64_t bcPriv = DX12ModHashShaderBytecode(psWithPriv->GetBufferPointer(), psWithPriv->GetBufferSize());
+		ParityRequire(bcBase != 0 && bcBase == bcPriv && bcBase != fnvBase,
+			"shader_hash=bytecode hashes whitelisted chunks and ignores PRIV metadata");
+
+		// texture_hash: 1 (accurate default) vs 0 (legacy v1.2 width*height*array budget)
+		D3D12_RESOURCE_DESC thDesc{};
+		thDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		thDesc.Width = 4;
+		thDesc.Height = 4;
+		thDesc.DepthOrArraySize = 1;
+		thDesc.MipLevels = 1;
+		thDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		thDesc.SampleDesc.Count = 1;
+		std::array<uint8_t, 64> texA{};
+		std::array<uint8_t, 64> texB{};
+		for (size_t i = 0; i < 16; ++i)
+			texA[i] = texB[i] = static_cast<uint8_t>(i + 1);
+		texA[32] = 0x11;
+		texB[32] = 0xEE; // differs only in row 2 (beyond v1.2 4*4*1=16 byte budget)
+
+		loadIni("[Rendering]\ntexture_hash = 1\n");
+		uint32_t hA1 = 0, hB1 = 0;
+		ParityRequire(DX12TextureHashUtils::Texture2DTopMipHashFromRows(thDesc, texA.data(), 16, 16, 4, &hA1) &&
+			DX12TextureHashUtils::Texture2DTopMipHashFromRows(thDesc, texB.data(), 16, 16, 4, &hB1) &&
+			hA1 != hB1, "texture_hash=1 hashes full rows and distinguishes row 2");
+
+		loadIni("[Rendering]\ntexture_hash = 0\n");
+		uint32_t hA0 = 0, hB0 = 0;
+		ParityRequire(DX12TextureHashUtils::Texture2DTopMipHashFromRows(thDesc, texA.data(), 16, 16, 4, &hA0) &&
+			DX12TextureHashUtils::Texture2DTopMipHashFromRows(thDesc, texB.data(), 16, 16, 4, &hB0) &&
+			hA0 == hB0 && hA0 != hA1, "texture_hash=0 uses DX11 v1.2 legacy byte budget");
+
+		// Omitting texture_hash restores DX12 accurate default (1)
+		loadIni("[Constants]\n");
+		ParityRequire(DX12GetTextureHashVersion() == 1 && DX12GetShaderHashType() == DX12ShaderHashType::Fnv,
+			"omitting shader_hash and texture_hash restores DX12 defaults (3dmigoto, 1)");
+	}
+
+	ParityRequire(ctx.debugErrorCount == 0, "F12 zero D3D12 Debug Layer errors");
+	std::filesystem::remove_all(dir);
+	std::puts("PASS DX12 F12 ShaderFixes DXIL .txt assembly, DXBC HLSL decompilation, [Rendering] export/hash options & extended SM6 DXIL InsertDeclarations");
+}
+
 } // namespace
 
 bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
@@ -6437,6 +7140,10 @@ bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--texture-override-creation-fuzzy") == 0) {
 		TestTextureOverrideCreationAndFuzzyMatching(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--shaderfixes-dxil-decompile-decls") == 0) {
+		TestShaderFixesDxilDecompileAndDecls(device);
 		return true;
 	}
 	return false;

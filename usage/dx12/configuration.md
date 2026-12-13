@@ -131,10 +131,16 @@ additional_foreground_window = My Controller
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `override_directory` | `<d3dx.ini 目录>\ShaderFixes` | `ShaderFixes` 加载与 F9 导出目录；显式设为空（`override_directory =`）将禁用加载与 F9 导出 |
-| `cache_directory` | `<override_directory>\Cache` | `ShaderRegex` 磁盘缓存目录 |
-| `cache_shaders` | `0` | 设为 `1` 时跨启动缓存 `ShaderRegex` 匹配与补丁结果 |
+| `cache_directory` | `<d3dx.ini 目录>\ShaderCache`（启用自动导出时回退） | `ShaderRegex` 磁盘缓存与自动着色器导出目录 |
+| `cache_shaders` | `0` | 设为 `1` 时跨启动缓存 `ShaderFixes` `.bin` 与 `ShaderRegex` 匹配/补丁结果 |
+| `shader_hash` | `3dmigoto` | 着色器哈希模式：`3dmigoto`（64 位 FNV-1a）、`embedded`（DXBC/DXIL 容器头部内嵌哈希）或 `bytecode`（白名单字节码与签名区块 CRC32C） |
+| `texture_hash` | `1`（省略时） | 二维纹理内容哈希模式：`1` 为完整行精确哈希；显式设 `0` 使用 DX11 v1.2 `width*height*array` 字节预算 |
 | `ini_params` | `120` | `IniParams` 在自定义计算着色器和独立 Present 着色器中绑定的 `t` 槽号（`0`–`127`；负值禁用） |
-| `export_fixed` | `0` | 是否导出补丁或编译后的着色器产物 |
+| `export_fixed` | `0` | 设为 `1` 时导出 `ShaderRegex` 候选文本（`_regex.txt`）与 `ShaderFixes` 编译/汇编二进制（`_fixed.bin`） |
+| `export_shaders` | `0` | 设为 `1` 时自动将首次见到的游戏着色器反汇编为 `cache_directory/<哈希>-<阶段>.txt`（支持 DXBC 与 DXIL） |
+| `export_hlsl` | `0` | 自动使用内置反编译器将 DXBC SM4/SM5 着色器导出为 `_replace.txt`（`1` 仅 HLSL、`2` 含原 ASM、`3` 含重编译 ASM；同时作用于 F9 导出） |
+| `export_binary` | `0` | 设为 `1` 时自动将首次见到的游戏着色器原始字节码导出为 `cache_directory/<哈希>-<阶段>.bin` |
+| `dump_usage` | `0` | 设为 `1` 时按 DX11 XML 格式导出含 `<PeerShaders>` 与静态反射寄存器的 `ShaderUsage.txt` |
 | `assemble_signature_comments` | `1` | DXBC 汇编时是否校验/保留签名注释 |
 | `disassemble_undecipherable_custom_data` | `0` | F9 反汇编 DXBC 时保留无法识别的自定义数据段 |
 | `patch_assembly_cb_offsets` | `0` | F9 反汇编 DXBC 时修补常量缓冲偏移注释 |

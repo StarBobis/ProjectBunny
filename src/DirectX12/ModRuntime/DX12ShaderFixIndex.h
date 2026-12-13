@@ -14,9 +14,11 @@
 struct DX12ShaderFixIndex {
 	static constexpr size_t compute = DX12GraphicsShaderFields.size();
 	std::filesystem::path directory;
+	std::filesystem::path cacheDirectory;
 	std::array<std::unordered_set<UINT64>, compute + 1> hashes;
 	int includeMode = 0;
 	bool cacheShaders = false;
+	bool exportFixed = false;
 	bool assembleSignatureComments = false;
 	DX12DxbcDisassemblyOptions dxbc;
 	std::error_code scanError;
