@@ -157,8 +157,8 @@ data = R32_FLOAT 1 2 3 4
 
 `color_space` 的取值语义与 WIC/DDS 差异见 [Texture Color Space](ini-language-extensions/resources/loading.md) 与 [Resource Options](ini-language-extensions/resources/resource-options.md)。要点：
 
-* `sRGB` → WIC 强制 sRGB 格式 / DDS 启用 force-sRGB。
-* `Linear` → WIC 抑制 sRGB 元数据处理；**不会**把已经是 sRGB 的 DDS 格式改回线性。
+* `sRGB` → WIC 强制 sRGB 格式 / DDS 启用 `DDS_LOADER_FORCE_SRGB`。
+* `Linear` → WIC 抑制 sRGB 元数据处理；对存在对应线性格式的 DDS 传入 `DDS_LOADER_IGNORE_SRGB`（由 DirectXTK `DDSTextureLoader` 调用 `MakeLinear(format)` 去掉 sRGB 标记）。
 * 省略时，若 `[System] force_detect_color_space = true`（默认 `false`），会在第一个 PNG IDAT 之前检查是否存在完整的 sRGB chunk；扫描不校验 CRC，也不从 iCCP 推断 sRGB。
 
 ---
@@ -211,7 +211,7 @@ data = R32_FLOAT 1 2 3 4
 <目标> = <选项...> <源>
 ```
 
-目标是管线槽（`ps-t0`、`vs-cb0`、`vb0`、`ib0`、`o0`、`so0`、`u0`…）、自定义资源（`ResourceFoo`）、池（`PoolFoo`、`PoolFoo[0]`、`PoolFoo[0:3]`）或 `null`；源同理。
+目标是管线槽（`ps-t0`、`vs-cb0`、`vb0`、`ib`、`o0`、`so0`、`ps-u0`、`cs-u0`…）、自定义资源（`ResourceFoo`）、池（`PoolFoo`、`PoolFoo[0]`、`PoolFoo[0:3]`）、`ps-t[FilterFoo]` 或 `null`；源同理。
 
 ### 5.2 选项表
 
@@ -228,6 +228,7 @@ data = R32_FLOAT 1 2 3 4
 | `mono` | — | 单目（立体化相关） |
 | `set_viewport` | — | 复制后按资源尺寸设置视口 |
 | `resolve_msaa` | — | 解析 MSAA（依赖设备对目标格式的 `D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE` 支持，**无回退实现**） |
+| `reuse_unchanged` | — | 仅适用于整张深度模板 `oD` 复制到命名自定义资源：当同次绘制深度内容未变时复用已有快照以降低开销 |
 
 `copy`/`copy_desc`/`resolve_msaa` 归入 `COPY_MASK`（`0xc9`）；再加上 `ref` 构成 `COPY_TYPE_MASK`（`0xcb`），用于判定“是否隐含复制语义”。`COPY_MASK` 里还包含一个没有任何选项名可以设置的 `0x40` 位，对用户不可见。
 
@@ -245,6 +246,7 @@ data = R32_FLOAT 1 2 3 4
 
 * 复制的常量缓冲存储从偏移 0 开始，并作为**完整缓冲区**绑定，即使尺寸小于 `SetConstantBuffers1` 的 256 字节粒度。只有**显式 `ref` 的 `Region`** 才会发布常量缓冲窗口。
 * 引用一个没有指定 `Region` 的普通源到常量缓冲槽，会恢复整缓冲区绑定；需要窗口语义时必须显式写 `->Region(...)`。
+* 从结构化 UAV 缓冲区向几何缓冲（VB / IB / SO）复制时，除非显式覆盖标志，否则会自动清除 `D3D11_RESOURCE_MISC_BUFFER_STRUCTURED`（并对非结构化缓冲将 `StructureByteStride` 归零），避免创建非法组合。
 * `no_view_cache` 会在操作结束时释放缓存视图；`src.forbid_view_cache` 也会阻止缓存。
 * 每帧复制次数由 `[Resource*]` 的 `max_copies_per_frame` 限制，默认 `0`（不限制）。
 
@@ -253,7 +255,7 @@ data = R32_FLOAT 1 2 3 4
 * 源的动态槽表达式非法 → 视为“源不存在”：普通赋值会**清空**目标，`unless_null` 则保留目标。
 * 目标槽范围非法 → 该范围操作被**跳过**，目标绑定保持不变。这与上一种“源非法导致清空”不同。
 * 范围赋值要求两端都写出显式边界，且包含的元素个数必须相同；`ps-t[3:5] = ref PoolSaved`（整池作为源）被拒绝。
-* 池到池的 `copy` 不被支持，只能用 `ref` 与 `copy_desc`。
+* 整池到整池（`PoolA = copy PoolB`）不支持 `copy`；但**池范围到池范围**支持等长物理槽区间的 `copy` 与 `ref`（如 `PoolTarget[0:2] = copy PoolSaved[-1:1]`，`PoolRangeCopyOperation`）。
 * 池范围始终选择**物理 Ring 包装后的槽位**，不执行键查找，也不改变键映射。
 
 详见 [Dynamic Slots and Slot Ranges](ini-language-extensions/resources/slot-indexing.md) 与 [Whole-Pool Operations](ini-language-extensions/pools/pool-operations.md)。
@@ -348,6 +350,7 @@ so[$slot] = ref ResourceOutput->Region($byte_offset, $byte_count)
 * `->Format` 返回数值 DXGI 格式，优先级见 §4.2。
 * `->Offset` / `->Size` 只对 VB / IB / CB 槽与自定义资源有明确意义，不要假设任意自定义资源的 `Offset` 都有意义。
 * `->SourceStride` 只对**自定义**资源有意义（管线槽不支持）。
+* `->TOCandidate` 查询目标是否存在适用的 `[TextureOverride*]` 候选（返回 `0`/`1`，不执行 TO 命令；命中 `filter_index = 0` 也返回 `1`）。
 * `->HashRegion(offset, size)` 与 `->SpatialHash(x, y, z, cell_size)` 需要可用的 CPU 侧快照，见 §11.2。
 
 ### 9.3 `#` 池元数据
@@ -417,16 +420,16 @@ dhash_allow_rehash = 0
 
 **距离小只说明“不同的位少”，不保证两图相同。**
 
-表达式层：`TextureTarget->HammingDistance(ResourceReference)`。参数必须是**资源引用**（自定义资源或带相应元数据的池元素），不是内联十六进制或数值表达式；结果为 `0`–`64`，不可用时为 `-1`，目标资源或所需运行时设备/上下文缺失时为 `-2`。
+表达式层：`TextureTarget->HammingDistance(ResourceOrFilter)`。参数可为 **`[Filter*]` 或资源引用**（自定义资源或带相应元数据的池元素），不是内联十六进制或数值表达式；结果为 `0`–`64`，不可用时为 `-1`，目标资源或所需运行时设备/上下文缺失时为 `-2`。
 
 ```ini
-[ResourceReferenceImage]
-original_format = R8G8B8A8_UNORM
-original_dhash = 0123456789abcdef
+[FilterReferenceImage]
+match_format = R8G8B8A8_UNORM
+match_dhash = 0123456789abcdef
 
 [CommandListCheckReferenceTexture]
 $reference_matches = 0
-$reference_distance = ps-t0->HammingDistance(ResourceReferenceImage)
+$reference_distance = ps-t0->HammingDistance(FilterReferenceImage)
 if $reference_distance >= 0
     if $reference_distance <= 8
         $reference_matches = 1
@@ -434,17 +437,16 @@ if $reference_distance >= 0
 endif
 ```
 
-上例是**片段**：它假定 `ps-t0` 已经是可采样的、已跟踪且已初始化的 Texture2D，且调用点选对了钩子。`original_format` 只是参考元数据，不会转换 `ps-t0` 或强制其采样格式。完整规则见 [Perceptual Texture Hashes](ini-language-extensions/resources/perceptual-hash.md)。
+上例是**片段**：它假定 `ps-t0` 已经是可采样的、已跟踪且已初始化的 Texture2D，且调用点选对了钩子。`match_format`/`original_format` 只是参考元数据，不会转换 `ps-t0` 或强制其采样格式。完整规则见 [Perceptual Texture Hashes](ini-language-extensions/resources/perceptual-hash.md) 与 [Filter 与贴图筛选](../usage/dx11/filters.md)。
 
-### 10.5 参考元数据驱动的自动匹配
+### 10.5 `[Filter*]` 与参考元数据驱动的自动匹配
 
-除了显式的 `HammingDistance` 表达式，还存在一条“用参考元数据自动挑选被替换槽位”的路径（`TextureOverrideOperation`，`src/DirectX11/TextureMatch.cpp`）：
+新配置推荐使用独立的 `[Filter*]` 节（支持 `match_dhash`、`match_format`、`match_confidence`）配合 `ps-t[FilterMatch] = ref ResourceReplacement`、`run = SnapshotInitialTextures` / `post run = RestoreInitialTextures` 进行像素着色器槽位自动筛选（`src/DirectX11/TextureMatch.cpp`），同时兼容旧版 `[Resource*]` + `ps->MatchTextures(...)` + `SnapshotOriginalTextures`/`RestoreOriginalTextures`：
 
-* 前提：参考资源必须声明了 `match_dhash`（或 `original_dhash`）、格式有效、`match_confidence` 有限。
-* 阈值：`limit = (1 - match_confidence) * 64`。默认 `match_confidence = 0.75` 对应阈值 `16`。
-* 在像素着色器声明的 SRV 槽范围内逐槽计算 dHash；**参考格式已声明且与该槽视图格式不同**的槽会被跳过。
-* 取距离最小的槽执行替换；同一距离的多个槽都可被替换。
-* 需要立即上下文与像素着色器的原始绑定快照；配置重载会使旧快照失效。
+* **Filter 元数据与引用**：支持 `FilterAlias = ref FilterSource`、`FilterAlias = null`（恢复自身字段），以及表达式 `@FilterMatch`、`FilterMatch->Format`、`FilterMatch->Confidence`。
+* **前提**：必须声明 64 位十六进制 `match_dhash`（或旧 `original_dhash`）；`match_format` 省略时不限格式，声明时按原始 SRV 格式过滤；`match_confidence` 默认 `0.75`，夹取到 `[0, 1]`。
+* **阈值与竞争**：允许位差 `floor((1 - match_confidence) * 64)`（默认 `16`）；同一次 draw 内后续距离 `<=` 当前最佳距离的赋值可覆盖；显式 `ps-t[FilterMatch] = null` 会解绑并占据该最佳距离，未初始化空资源或绑定失败则不占用最佳名额。
+* **快照时机**：`SnapshotInitialTextures` 与 `RestoreInitialTextures` 默认均在 pre 列表执行（在游戏原 draw 后恢复需显式写 `post run = RestoreInitialTextures`）；旧名 `RestoreOriginalTextures` 为兼容性默认 post。配置重载使旧快照失效。
 
 ---
 
@@ -564,7 +566,7 @@ DX11 为每个被跟踪的原生资源计算 32 位哈希（CRC32C）：
 限制：
 
 * 上述覆盖**只对二维与三维纹理生效**（`override_resource_desc` 对 `D3D11_TEXTURE1D_DESC` 直接返回 true，不做任何覆盖）。
-* 缓冲区只支持 `override_byte_width` 的**扩容**（`desc->ByteWidth < override_byte_width` 时才扩容）。
+* 缓冲区只支持 `override_byte_width` 的**扩容**（`desc->ByteWidth < override_byte_width` 时才扩容）；若 `override_vertex_count * override_byte_stride` 溢出或超过 `INT_MAX`，解析器报错 `Buffer resize exceeds the supported byte width` 并跳过该扩容规则（同时缓冲 UAV 的 `FirstElement` 采用无符号算术避免溢出）。
 * 顶点上限提升功能受 `[Rendering] allow_buffer_resize` 控制（默认 `true`）；关闭时相关键被忽略。
 * 段名包含 `VertexLimitRaise` 时，在 `allow_buffer_resize` 打开的前提下回落到约 8.8 MB（8800000 字节）的缓冲。
 * 覆盖生效后若资源创建失败，日志会输出 `Resource creation failed with matching TextureOverride` 并附带描述符。
@@ -594,7 +596,7 @@ DX11 为每个被跟踪的原生资源计算 32 位哈希（CRC32C）：
 
 ## 14. API 限制与已知边界
 
-* **槽位数量**遵循 D3D11 的普通上限：着色器资源槽 `D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT`（128）、常量缓冲槽 `D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT`（64）、像素/计算 UAV 槽 `D3D11_PS_CS_UAV_REGISTER_COUNT`（8，`D3D11_1` 设备上为 `D3D11_1_UAV_SLOT_COUNT` = 64）。
+* **槽位数量**遵循 D3D11 的上限：着色器资源槽 `D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT`（128）、常量缓冲槽 `D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT`（**14**，槽 `0`–`13`）、像素/计算 UAV 槽 `D3D11_PS_CS_UAV_REGISTER_COUNT`（8，`D3D11_1` 设备与命令列表解析器上限为 `D3D11_1_UAV_SLOT_COUNT` = 64）。
 * **常量缓冲窗口**：偏移与尺寸需 256 字节对齐，尺寸 ≤ 65536 字节（`SetConstantBuffers1` 的粒度与上限）。
 * **流输出**：原生 API 只接受偏移；未点名的槽以 append 方式重新绑定，其偏移不可查询。
 * **感知哈希**：仅 Texture2D、非数组、非 MSAA、立即上下文、同设备、已被上传跟踪路径记录、采样格式支持 `SHADER_SAMPLE`。

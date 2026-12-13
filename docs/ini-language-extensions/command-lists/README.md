@@ -8,6 +8,18 @@ With the additional INI runtime features implemented in the XXMI DLL, the origin
 
 The limit applies to nested command-list execution and prevents excessively deep or accidental infinitely recursive command-lists.
 
+Deep `if` / `elif` / `else` chains are evaluated iteratively rather than recursively, preventing stack overflow on long dispatch tables.
+
+## Texture Snapshot and Restore Commands
+
+Command lists provide built-in `run` targets for saving and restoring initial bound textures within a draw:
+
+- `run = SnapshotInitialTextures` (alias: `SnapshotOriginalTextures`): defaults to the **`pre`** phase; captures the initial bound texture state before mod overrides modify slots.
+- `run = RestoreInitialTextures`: defaults to the **`pre`** phase; restores the captured texture snapshot immediately during pre-draw logic.
+- `run = RestoreOriginalTextures`: legacy command that defaults to the **`post`** phase; restores original textures after the draw call completes.
+
+Use explicit `pre` / `post` prefixes when a different execution phase is required.
+
 ## Proxy Command Lists
 
 Command lists support **proxying by reference**, similar to copy-by-reference for resources.

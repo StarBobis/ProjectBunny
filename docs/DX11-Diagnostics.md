@@ -4,13 +4,13 @@
 
 > **证据说明**
 >
-> - 本文的结论来自对当前工作树源码的静态阅读（下列文件与行号即证据），**本轮没有启动游戏、没有编译、没有联网**。
-> - 凡是涉及“实际运行后会看到什么”的描述，只引用仓库里已经公开的文档（`usage/dx11/*.md`）与源码中写死的字符串，未在本轮实测的步骤一律标注为“未在本轮验证”。
+> - 本文的结论来自对当前工作树源码的静态阅读（下列文件与行号即证据），不代替实机游戏验收。
+> - 凡是涉及“实际运行后会看到什么”的描述，均依据仓库内公开的用户文档（`usage/dx11/*.md`）与源码中写死的字符串/逻辑。
 > - 章节 §2、§3、§5 的选项表是对已有 `usage/dx11/hunting.md`、`usage/dx11/frame-analysis.md` 的复用与扩展，链接为仓库内相对路径。
 
 相关文档：
 
-- 使用者文档：[`usage/dx11/hunting.md`](../usage/dx11/hunting.md)、[`usage/dx11/frame-analysis.md`](../usage/dx11/frame-analysis.md)、[`usage/dx11/troubleshooting.md`](../usage/dx11/troubleshooting.md)、[`usage/dx11/configuration.md`](../usage/dx11/configuration.md)、[`usage/dx11/keys.md`](../usage/dx11/keys.md)
+- 使用者文档：[`usage/dx11/hunting.md`](../usage/dx11/hunting.md)、[`usage/dx11/frame-analysis.md`](../usage/dx11/frame-analysis.md)、[`usage/dx11/mcp.md`](../usage/dx11/mcp.md)、[`usage/dx11/troubleshooting.md`](../usage/dx11/troubleshooting.md)、[`usage/dx11/configuration.md`](../usage/dx11/configuration.md)、[`usage/dx11/keys.md`](../usage/dx11/keys.md)
 - 维护者文档：[`docs/DX11-Upstream-Sync.md`](DX11-Upstream-Sync.md)、[`docs/DX11-Log-Level-Review.md`](DX11-Log-Level-Review.md)
 
 ---
@@ -21,7 +21,7 @@
 | --- | --- |
 | 想找到某个效果用的着色器 / 顶点缓冲 / 索引缓冲 | [§2 Hunting](#2-hunting定位着色器与缓冲) |
 | 想导出某一帧的资源、缓冲、纹理 | [§3 帧分析](#3-帧分析frame-analysis) |
-| 只想抓某个 draw 的某几个缓冲 | [§3.6 定点 dump](#36-定点-dumppre--post) |
+| 只想抓某个 draw 的某几个缓冲 / 自动化采集 | [§3.6 定点 dump](#36-定点-dumppre--post)、[§4.5 MCP 与启动前监控](#45-dx11-mcp-与启动前监控) |
 | 想知道 DLL 读到了哪些配置、警告了什么 | [§4 日志](#4-日志) 、 [§5 故障](#5-配置--编译--匹配--加载故障) |
 | Mod 不生效、Hash 对不上、资源加载失败 | [§5 故障](#5-配置--编译--匹配--加载故障) |
 | 想复现问题并验证改动 | [§6 调试构建](#6-调试构建与回归) |
@@ -40,7 +40,7 @@ DX11 DLL 以**自身所在目录**为基准找配置：
 | `d3dx.ini` | `d3d11.dll` 同目录 | `src/DirectX11/IniHandler.cpp:5034-5043`（`GetModuleFileName(migoto_handle, ...)` 后拼接 `INI_FILENAME`） |
 | `d3d11_log.txt` | `d3d11.dll` 同目录 | `src/DirectX11/IniHandler.cpp:5041-5043`（同目录拼接 `L"d3d11_log.txt"`） |
 
-`config/d3dx.ini` 是**仓库自带的 DX12 配置**，文件头已声明 `[Hunting]`、`[Device]`、`[Rendering]`、`[Logging]` 属于 DX11 运行时专有段而被移除（`config/d3dx.ini:4-8`）。因此 DX11 的 hunting / 日志 / 渲染选项必须写在**游戏目录里那份 `d3dx.ini`**（或被它 `[Include]` 的文件）上，仓库内这份模板不提供它们。
+仓库内的 DX11 完整参考模板位于 `Dependencies/d3dx.ini`（包含 `[Hunting]`、`[Logging]`、`[Rendering]`、`[Device]` 等段）；而 `config/d3dx.ini` 是 DX12 专用的发布模板。实际运行 DX11 时，请以 **`d3d11.dll` 同目录里的 `d3dx.ini`**（或被它 `[Include]` 的文件）为准。
 
 ### 1.2 启动顺序
 
@@ -83,7 +83,7 @@ hunting = 2
 
 ### 2.2 注册的 hunting 命令
 
-`ParseHuntingSection()`（`src/DirectX11/Hunting.cpp:2056-2187`）用 `RegisterIniKeyBinding(L"Hunting", L"<命令名>", ...)` 注册以下命令。**命令名是稳定接口**，按键由 INI 绑定决定；本仓库 `config/d3dx.ini` 不含 `[Hunting]` 段，所以 DX11 侧的绑定需由游戏适配包或用户 INI 提供（键位表见 [`usage/dx11/hunting.md`](../usage/dx11/hunting.md)）。
+`ParseHuntingSection()`（`src/DirectX11/Hunting.cpp:2056-2187`）用 `RegisterIniKeyBinding(L"Hunting", L"<命令名>", ...)` 注册以下命令。**命令名是稳定接口**，默认按键见 `Dependencies/d3dx.ini` 的 `[Hunting]` 段与 [`usage/dx11/hunting.md`](../usage/dx11/hunting.md)，并可由游戏适配包或用户 INI 覆盖。
 
 | 命令名 | 作用 | 证据 |
 | --- | --- | --- |
@@ -171,6 +171,7 @@ hunting = 2
    `Frame Analysis Context is missing: Restart the game with hunting enabled`（`Hunting.cpp:1326-1329`），并直接返回——这条提示意味着**本次会话的上下文不是被分析的上下文**，按提示重启游戏并开着 hunting 启动即可。
 2. **不能重复触发**：分析已在进行时再次按下，会在分析日志里写 `----- Frame analysis aborted -----` 并结束本次会话（`Hunting.cpp:1332-1338`）。
 3. **`hunting` 必须处于 ENABLED**，否则静默返回（`Hunting.cpp:1340-1341`）。
+4. **连续空帧等待**：启动帧分析后，若当前 `Present` 没有发生可分析的 Draw/Dispatch，会话不会立刻落空退出，而是最多等待连续 `migoto::MaxEmptyAnalysisPresents`（8）个 `Present`；超过上限才写 `No analysable Draw or Dispatch in 8 consecutive presents.` 并结束（`src/DirectX11/FrameAnalysis.cpp:98`）。
 
 ### 3.2 输出目录与日志文件
 
@@ -199,7 +200,7 @@ analyse_options: 00000000
 
 ### 3.3 `analyse_options` 全部选项
 
-来源：`src/DirectX11/globals.h:192-243`（`FrameAnalysisOptionNames`），解析入口 `parse_enum_option_string<wchar_t *, FrameAnalysisOptions>`（`Hunting.cpp:2165-2169`）。**默认值全部为不写即不生效**；`analyse_options` 缺省时是 `FrameAnalysisOptions::INVALID`（`Hunting.cpp:2169`）。
+来源：`src/common/FrameAnalysisOptions.h:6-111`（`FrameAnalysisOptions` 与 `FrameAnalysisOptionNames`），解析入口 `parse_enum_option_string<wchar_t *, FrameAnalysisOptions>`（`Hunting.cpp:2165-2169`）。**默认值全部为不写即不生效**；`analyse_options` 缺省时是 `FrameAnalysisOptions::INVALID`（`Hunting.cpp:2169`）。
 
 **选项名拼错会被静默忽略**：名字表里查不到的 token 会被丢弃，并在屏幕上给出 `WARNING: Unknown option: <名字>`（`src/common/util.h:344-357`），因此写错一个名字不会报错，只会让对应选项失效（见 §5.1）。
 
@@ -213,6 +214,7 @@ analyse_options: 00000000
 | `dump_cb` | 常量缓冲 |
 | `dump_vb` | 顶点缓冲 |
 | `dump_ib` | 索引缓冲 |
+| `dump_indirect` | `DrawIndexedInstancedIndirect` 等间接绘制的参数缓冲（输出名为 `indirect-args`，支持 `buf`/`txt`；`FrameAnalysis.cpp:1920`、`:3003`） |
 
 **格式选择（决定怎么存）**
 
@@ -230,20 +232,20 @@ analyse_options: 00000000
 | 选项 | 含义 | 证据 / 注意事项 |
 | --- | --- | --- |
 | `clear_rt` | 首次使用目标时清空渲染目标 / UAV | `FrameAnalysis.cpp:2837`、`FrameAnalysis.cpp:2869`；**会改变画面** |
-| `persist` | 该选项保留到后续帧 | `globals.h:178`；由 `FrameAnalysisTrigger()` 处理（`FrameAnalysis.cpp:2890`） |
-| `mono` | 单目输出 | 立体位（`STEREO_MASK = 0x00030000`，`globals.h:180`）在 `FrameAnalysisOptionNames` 里**没有可解析的名字**，INI 无法请求立体输出；非延迟上下文会强制 MONO（`FrameAnalysis.cpp:2977-2978`、`:3034-3035`） |
-| `filename_reg` | 文件名先按寄存器排序 | `globals.h:220` |
-| `filename_handle` | 文件名追加 `@<指针>` | `globals.h:221` |
-| `log` | **已废弃**，解析后不再产生任何效果（现在始终写日志） | `globals.h:222` |
-| `hold` | 按住键连续抓帧 | `globals.h:223`；会话在松开时结束 |
-| `dump_on_unmap` | 捕获 Map/Unmap 更新 | `globals.h:224` |
-| `dump_on_update` | 捕获 UpdateSubresource 更新 | `globals.h:225` |
-| `deferred_ctx_immediate` | 用即时上下文抓延迟上下文资源 | `globals.h:226` |
-| `deferred_ctx_accurate` | 延后抓取以保留更新后的数据（会额外保存一份资源） | `globals.h:227` |
-| `share_dupes` | 去重文件跨抓帧目录共享 | `globals.h:228`；目录变为 `<dll 目录>\FrameAnalysisDeduped`（`FrameAnalysis.cpp:2015-2027`） |
-| `symlink` | 去重文件用符号链接代替硬链接 | `globals.h:229` |
+| `persist` | 该选项保留到后续帧 | `FrameAnalysisOptions.h:45`；由 `FrameAnalysisTrigger()` 处理（`FrameAnalysis.cpp:2890`） |
+| `mono` | 单目输出 | 立体位（`STEREO_MASK = 0x00030000`，`FrameAnalysisOptions.h:47`）在 `FrameAnalysisOptionNames` 里**没有可解析的名字**，INI 无法请求立体输出；非延迟上下文会强制 MONO（`FrameAnalysis.cpp:2977-2978`、`:3034-3035`） |
+| `filename_reg` | 文件名先按寄存器排序 | `FrameAnalysisOptions.h:88` |
+| `filename_handle` | 文件名追加 `@<指针>` | `FrameAnalysisOptions.h:89` |
+| `log` | **已废弃**，解析后不再产生任何效果（现在始终写日志） | `FrameAnalysisOptions.h:90` |
+| `hold` | 按住键连续抓帧 | `FrameAnalysisOptions.h:91`；会话在松开时结束 |
+| `dump_on_unmap` | 捕获 Map/Unmap 更新 | `FrameAnalysisOptions.h:92` |
+| `dump_on_update` | 捕获 UpdateSubresource 更新 | `FrameAnalysisOptions.h:93` |
+| `deferred_ctx_immediate` | 用即时上下文抓延迟上下文资源 | `FrameAnalysisOptions.h:94` |
+| `deferred_ctx_accurate` | 延后抓取以保留更新后的数据（会额外保存一份资源） | `FrameAnalysisOptions.h:95` |
+| `share_dupes` | 去重文件跨抓帧目录共享 | `FrameAnalysisOptions.h:96`；目录变为 `<dll 目录>\FrameAnalysisDeduped`（`FrameAnalysis.cpp:2015-2027`） |
+| `symlink` | 去重文件用符号链接代替硬链接 | `FrameAnalysisOptions.h:97` |
 
-**历史组合项（仍可解析）**：`dump_rt_jps`、`dump_rt_dds`、`dump_depth_jps`（源码注释标明 *Doesn't work yet*）、`dump_depth_dds`、`dump_tex_jps`、`dump_tex_dds`、`dump_cb_txt`、`dump_vb_txt`、`dump_ib_txt`（`globals.h:231-240`）。
+**历史组合项（仍可解析）**：`dump_rt_jps`、`dump_rt_dds`、`dump_depth_jps`（源码注释标明 *Doesn't work yet*）、`dump_depth_dds`、`dump_tex_jps`、`dump_tex_dds`、`dump_cb_txt`、`dump_vb_txt`、`dump_ib_txt`（`FrameAnalysisOptions.h:100-108`）。
 
 **未指定格式时的兜底**：`set_default_dump_formats()` 按调用场景分叉（`FrameAnalysis.cpp:2923-2943`）：
 
@@ -281,6 +283,8 @@ analyse_options = dump_cb dump_vb dump_ib buf txt
 污染标记的读法（`FrameAnalysis.cpp:2092-2103`）：`=!M!` 表示存在 **M**ap 污染，`U` 为 **U**pdate 污染，`C` 为 **C**opy 污染，`S` 为 **S**（region）污染；多个字母会同时出现。看到 `=!MU!` 说明这个 Hash 不可直接用于 `[TextureOverride] hash=`，需要先处理污染。
 
 文本缓冲的内容格式由 `DumpBufferTxt()` 决定（`FrameAnalysis.cpp:824-862`）：按 `float4` 逐分量打印，标签为 `buf[i].c`（通用缓冲）或 `cb0[i].c` / `vb0[i].c` / `ib0[i].c`（带类型与索引）。**它不按 SRV/UAV 的真实元素格式解码**，所以不能把 `buf0[3].y` 直接当成结构体字段读。文件名后缀规则（`-buf0.txt`、`-buf1.txt` 等槽位后缀）见 [`usage/dx11/frame-analysis.md`](../usage/dx11/frame-analysis.md)。
+
+**多 mip / 纹理数组 / 立方体贴图的 DDS 导出与去重命名**（`src/DirectX11/FrameAnalysisDDS.cpp:13-57`）：当 `[Hunting] dump_mips = 1`（默认）且纹理包含多个 mip 或数组切片（`MipLevels > 1 || ArraySize > 1`）时，通过 `DirectX::CaptureTexture` 导出完整 mip 链与全部数组切片/立方体面；去重目录中的文件会在扩展名前追加 `-full-<crc32c>` 以区分低层 mip 或数组切片变化。若 `dump_mips = 0`，仅导出顶层表面，多表面纹理在去重目录下追加 `-top` 后缀。
 
 ### 3.5 `Dump timing` 汇总
 
@@ -392,7 +396,8 @@ log_level = info
 | `unbuffered` | `false` | `setvbuf(_IONBF)`，无需 `fflush` 即可实时看到日志 | `IniHandler.cpp:5076-5080` |
 | `force_cpu_affinity` | `false` | `SetProcessAffinityMask(process, 1)`，把进程绑到 0 号 CPU | `IniHandler.cpp:5083-5088` |
 | `waitfordebugger` | `0` | `>0` 时循环等待调试器附加；`>1` 时附加后 `__debugbreak()` | `IniHandler.cpp:5091-5100` |
-| `crash` | `false` | 安装崩溃处理器（`install_crash_handler`） | `IniHandler.cpp:5102-5104` |
+| `crash` | `false` | 安装旧式崩溃处理器（`install_crash_handler`）；开启时会抑制 `crash_dump` | `IniHandler.cpp:5102-5104`、`CrashDiagnostics.cpp:97` |
+| `crash_dump` | `true` | 在未处理异常时自动将 `dx11_crash_<时间戳>_pid<PID>.txt`/`.dmp` 写入 `CrashDumps\`（不可写时回退到 `%TEMP%\3Dmigoto-DX11-CrashDumps`）；若设置了旧式 `crash = 1` 则不安装 | `src/DirectX11/CrashDiagnostics.cpp:25`、`:95-106` |
 | `dump_all_profiles` | `false` | 导出全部 profile | `IniHandler.cpp:5106` |
 | `debug_locks` | `false` | 打开锁依赖检查 | `IniHandler.cpp:5108-5109` |
 | `show_warnings` | `true` | 是否在配置加载后发出失败提示音 | `IniHandler.cpp:5111` |
@@ -419,7 +424,20 @@ Select-String -Path .\d3d11_log.txt -Pattern 'Unknown section|Duplicate|not foun
 
 1. 先把 `log_level` 设为 `debug` 复现一次，再降到 `info` 长期使用——`debug` 会把每次 API 包装调用写进日志，体积增长很快。
 2. 需要“边跑边看”时加 `unbuffered = 1`，日志立即落盘（`IniHandler.cpp:5076`）。
-3. 提交问题时的清单见 [`usage/dx11/troubleshooting.md`](../usage/dx11/troubleshooting.md)（游戏与版本、DLL 版本、加载方式、复现步骤、相关 INI、`d3d11_log.txt`）。
+3. 提交问题时的清单见 [`usage/dx11/troubleshooting.md`](../usage/dx11/troubleshooting.md)（游戏与版本、DLL 版本、加载方式、复现步骤、相关 INI、`d3d11_log.txt` 及 `CrashDumps\` 诊断包）。
+
+### 4.5 DX11 MCP 与启动前监控
+
+DX11 DLL 内置本机命名管道 MCP 端点（`\\.\pipe\ProjectBunny-DX11-<PID>`）与启动前共享内存监控通道：
+
+- **开启方式**：在 `d3dx.ini` 的 `[System]` 下设置 `mcp_enabled = 1`（默认 `0`）。启动前共享内存监控不依赖 `mcp_enabled` 即可收集 DLL 加载、配置解析、初始化与 `Present` 心跳诊断事件。
+- **桥脚本与分发包**：开发时可直接运行仓库里的 `scripts/dx11-mcp.py`（依赖同目录 `scripts/dx11_mcp_monitor.py`）；用户侧也可解压根目录的 `projectbunny-dx11-mcp.zip`。共注册 **29** 个 `dx11_*` 工具，涵盖：
+  - 进程发现与启动前监控：`dx11_discover`、`dx11_monitor_start`、`dx11_monitor_poll`、`dx11_monitor_stop`
+  - 状态、快捷键、性能与日志：`dx11_status`、`dx11_hotkeys`、`dx11_hotkey`、`dx11_hunting`、`dx11_profiling`（支持分块快照）、`dx11_log_tail`
+  - 实时定点抓缓冲 / 着色器 / 贴图 dHash：`dx11_capture`、`dx11_capture_status`、`dx11_capture_cancel`、`dx11_capture_bytes`、`dx11_capture_save`、`dx11_custom_buffers`、`dx11_custom_buffer`、`dx11_shaders`、`dx11_shader`、`dx11_texture_dhash`
+  - 缓冲区 CPU 上传回溯（`resource_provenance`）：`dx11_resource_trace`、`dx11_resource_trace_status`、`dx11_resource_trace_cancel`、`dx11_resource_trace_list`、`dx11_resource_trace_chain`、`dx11_resource_trace_event`、`dx11_resource_trace_bytes`
+  - F8 目录回退读取：`dx11_frame_analysis_files`、`dx11_frame_analysis_read`
+- 完整参数、错误码、多进程控制与 Unity 骨骼取证配合流程见 [`usage/dx11/mcp.md`](../usage/dx11/mcp.md)。
 
 ---
 
@@ -431,7 +449,7 @@ Select-String -Path .\d3d11_log.txt -Pattern 'Unknown section|Duplicate|not foun
 
 | 告警（原文） | 位置 | 含义与处理 |
 | --- | --- | --- |
-| `Unknown section type` + 换行 + ` - [%ls] @ [%ls]` | `:508` | 节名不在白名单内。该消息源码含 `\n`，屏幕/日志上是两行。合法节见 `:96-142`：命令列表类 `TextureOverride`/`CommandList`/`Constants`/`Present`/`ShaderOverride`/`CustomShader`/`ShaderRegex`/`BuiltInCommandList`/`BuiltInCustomShader`/`ClearRenderTargetView`/`ClearDepthStencilView`/`ClearUnorderedAccessViewUint`/`ClearUnorderedAccessViewFloat`；普通节 `Pool`/`Resource`/`Key`/`Include`/`Preset`/`Hunting`/`Logging`/`System`/`Input`/`Device`/`Rendering`/`Loader`/`Profile`/`Stereo`/`ConvergenceMap` |
+| `Unknown section type` + 换行 + ` - [%ls] @ [%ls]` | `:508` | 节名不在白名单内。该消息源码含 `\n`，屏幕/日志上是两行。合法节见 `:96-142`：命令列表类 `TextureOverride`/`CommandList`/`Constants`/`Present`/`ShaderOverride`/`CustomShader`/`ShaderRegex`/`BuiltInCommandList`/`BuiltInCustomShader`/`ClearRenderTargetView`/`ClearDepthStencilView`/`ClearUnorderedAccessViewUint`/`ClearUnorderedAccessViewFloat`；普通节 `Pool`/`Resource`/`Filter`/`Key`/`Include`/`Preset`/`Hunting`/`Logging`/`System`/`Input`/`Device`/`Rendering`/`Loader`/`Profile`/`Stereo`/`ConvergenceMap` |
 | `Duplicate section found` | `:481` | 同名节重复 |
 | `Empty section header` | `:446` | `[` 后面没有名字 |
 | `Entry outside of section` | `:568`、`:581` | 节外出现键值行 |
@@ -505,6 +523,10 @@ Select-String -Path .\d3d11_log.txt -Pattern 'Unknown section|Duplicate|not foun
 | `Pool variables persistence is not supported for "%ls" index type` | `:2516` | 该索引类型不支持持久化 |
 | `Specified spatial radius "%d" is below minimum "1"` | `:2497` | 半径至少为 1 |
 | `Resource pool rejected: template filename path too long` | `:2506` | 缩短模板路径 |
+| `%ls may overlap as input %ls and output %ls. D3D11 can drop the input bind...` | `IniHandler.cpp:2316`、`BindHazards.cpp` | 同一个静态资源被同时按引用绑定为输入槽与输出槽（RTV/DSV/UAV/SO），D3D11 运行时可能解绑输入槽；改为 `copy` 或解绑冲突槽位 |
+| `Buffer resize exceeds the supported byte width in [%ls]` | `IniHandler.cpp:3168` | `[TextureOverride]` 的 `override_byte_stride` × 顶点/元素数超出 32 位字节宽度上限 |
+| `reuse_unchanged requires a full oD copy to a named custom resource` | `CommandList.cpp:9942` | `reuse_unchanged` 仅允许用于将 `oD` 整张 `copy` 到具名自定义 `[Resource*]` |
+| `A pool range requires a pipeline slot range or another pool range` / `Pool range sizes differ` / `Overlapping pool ranges wrap onto each other` / `Slot range and pool range sizes differ` / `Incompatible slot/pool range bounds` | `CommandList.cpp:10025`、`:13845`、`:13859`、`:15226`、`:15231` | 池范围 `copy`/`ref`（如 `PoolA[0:2] = copy PoolB[-1:1]` 或槽位范围互传）的区间配对、长度不一致或同池重叠回绕错误 |
 
 资源文件的查找规则（相对所属 INI 优先）见 [`usage/dx11/configuration.md`](../usage/dx11/configuration.md)；把 INI 移目录时必须一起移动配套资源，或改写 `filename`。
 
@@ -557,24 +579,37 @@ powershell -File scripts\build-cmake.ps1 -Configuration Debug -Platform x64 -Rel
 
 ### 6.3 回归测试
 
-`-DBUILD_TESTING=ON` 时会额外生成 `dx11_upstream_regression` 等目标并注册 ctest 用例（`src/DirectX11/CMakeLists.txt:157-457`）：
+`-DBUILD_TESTING=ON` 时会在 `src/DirectX11/CMakeLists.txt:454-529` 注册 **20** 项 CTest 用例（其中 `dx11_apmi_producer_regression` 仅在 x64 启用，Python/Git 相关用例需找到对应解释器/工具）：
 
 | ctest 名称 | 说明 |
 | --- | --- |
-| `dx11_upstream_regression` | 主回归集（超时 60 秒，`src/DirectX11/CMakeLists.txt:443`） |
-| `dx11_overlay_text_regression` | 覆盖层文字回归 |
-| `dx11_texture_match_regression` / `dx11_texture_match_hooked_regression` | 纹理匹配回归 |
-| `dx11_proxy_smoke` | 代理 DLL 冒烟（超时 30 秒） |
-| `dx11_legacy_version_regression` | 旧版版本号读取回归 |
-| `dx11_version_generator_regression` | 版本头生成脚本回归（需要 Python 与 Git） |
+| `dx11_upstream_regression` | 主回归集（超时 60 秒；覆盖 INI/表达式/Pool/Region/ShaderRegex/dHash/Filter/SlotCache/DDS Mip 等） |
+| `dx11_shader_filter_context_swap` | 审计项 `Shader-filter-context-swap` 专项 |
+| `dx11_ini_expression_regression` | INI 表达式专项（`--ini-expressions`） |
+| `dx11_slot_bindings` | 槽位绑定与 SlotCache 专项（`--slot-bindings`） |
+| `dx11_toolkit_audio` | DirectXTK 音频初始化/回归（独立可执行文件） |
+| `dx11_user32_hooks` | User32 Hook 专项（`--user32-hooks`） |
+| `dx11_overlay_text_regression` | 覆盖层文字回归（`--overlay-text`，Unicode/缓存/GDI/WARP 合成/缩放） |
+| `dx11_texture_match_regression` / `dx11_texture_match_hooked_regression` | 纹理匹配回归（直连与 Hook 路径） |
+| `dx11_proxy_smoke` | 代理 DLL 冒烟（独立宿主，超时 30 秒） |
+| `dx11_legacy_version_regression` | 旧版版本号读取回归（`MIGOTO_DX=12` 兼容校验） |
+| `dx11_version_generator_regression` | 版本头生成脚本回归（`scripts/test-dx11-version.py`，需 Python 与 Git） |
+| `dx11_apmi_producer_regression` | APMI native palette 生产者采集回归（仅 x64，超时 15 秒） |
+| `dx11_crash_diagnostics_regression` | 崩溃自诊断回归（`scripts/test-dx11-crash.py`，驱动 `dx11_crash_diagnostics_host`，超时 55 秒） |
+| `dx11_mcp_regression` | DX11 MCP 基础连接/快捷键/抓取/F8 回退回归（`scripts/test-dx11-mcp.py`） |
+| `dx11_mcp_provenance_regression` | DX11 MCP 缓冲区上传回溯回归（`--provenance`） |
+| `dx11_mcp_monitor_regression` | DX11 MCP 启动前共享内存监控回归（`--monitor`） |
+| `dx11_mcp_map_reload_regression` | DX11 MCP `Map` 期间热重载/读取回归（`--map-reload`） |
+| `dx11_mcp_multi_target_regression` | DX11 MCP 多进程目标路由回归（`--multi-target`） |
+| `dx11_mcp_alternating_devices_regression` | DX11 MCP 多设备交替 Present 回归（`--alternating`，超时 35 秒） |
 
-已公开的运行方式（**本轮未执行**）：
+示例运行方式（在配置了 `-DBUILD_TESTING=ON` 的构建目录，例如 `build\dx11-upstream-en` 下执行）：
 
 ```powershell
-ctest --test-dir build\dx11-dump-validation --output-on-failure
+ctest --test-dir build\dx11-upstream-en --output-on-failure
 ```
 
-该命令出自 [`usage/dx11/troubleshooting.md`](../usage/dx11/troubleshooting.md)，用于 Overlay 专项（覆盖 Unicode、并发缓存、GDI 句柄释放、COM 状态不变、WARP 合成与交换链缩放）。文档同时写明：**它不替代目标游戏全屏、HDR、内核驱动与其他 Hook 的兼容性验收**。
+另见 [`usage/dx11/troubleshooting.md`](../usage/dx11/troubleshooting.md) 与 [`docs/Build-and-Integration.md`](Build-and-Integration.md#7-测试)。所有本地 CTest 均**不替代目标游戏全屏、HDR、内核驱动与其他 Hook 的兼容性验收**。
 
 ### 6.4 上游同步检查
 
@@ -582,7 +617,7 @@ ctest --test-dir build\dx11-dump-validation --output-on-failure
 python scripts\check-dx11-upstream.py
 ```
 
-报告写在 `build\upstream\dx11-check.json`；基线与逐提交状态在 `docs\dx11-upstream-sync.json`，规则见仓库根 [`AGENTS.md`](../AGENTS.md) 与 [`docs/DX11-Upstream-Sync.md`](DX11-Upstream-Sync.md)。**本轮由经理执行上游检查，没有新提交。**
+报告写在 `build\upstream\dx11-check.json`；基线与逐提交状态在 `docs\dx11-upstream-sync.json`，规则见仓库根 [`AGENTS.md`](../AGENTS.md) 与 [`docs/DX11-Upstream-Sync.md`](DX11-Upstream-Sync.md)。
 
 ---
 
@@ -625,7 +660,13 @@ monitor_performance_interval = 1.0
 
 `Shader resource binds` 和 `Constant buffer binds` 分别统计命令列表实际向 D3D11 提交的 SRV 和常量缓冲绑定。每行显示每帧平均调用次数和槽位数。一次调用绑定四个连续槽位，计为一次调用、四个槽位。
 
-另有 `TO candidates rebuild`、`TO candidates lookup`、`Texture update hits`（`profiling.cpp:389-402`）。
+另有 `TO candidates rebuild`、`TO candidates lookup`、`Expression OM queries`、`Expression CB queries` 与 `Texture update hits`（`profiling.cpp:467-520`）。
+
+在 `[Rendering]` 中按需开启以下诊断开关后，`SUMMARY` 模式还会追加三组细粒度计数器（`profiling.cpp:477-517`）：
+
+- `profile_draw_gate = 1`：`Draw gate first checks`、`Draw gate same-draw cache`、`Draw gate IB/VB/SRV Get`、`Draw gate candidate checks`、`Draw gate pre/post miss entry`；
+- `profile_shader_regex_links = 1`：`ShaderRegex guarded/empty/skipped/dispatched empty links`；
+- `profile_post_draw_entry = 1`：`Post draw guarded/empty/skipped/dispatched empty miss links`。
 
 命令列表 Top 表按“含子列表 / 不含子列表”两列给出 CPU 每帧耗时与 fps 代价，并标出 `pre` / `post` 与所属节名（`profiling.cpp:405-442`）；命令 Top 表按命令行的 `pre` / `post` 耗时排序（`profiling.cpp:444-491`）。
 
@@ -644,7 +685,7 @@ monitor_performance_interval = 1.0
 
 - `hold` 连续抓帧 + `dds` 全量纹理会快速吃满磁盘（[`usage/dx11/frame-analysis.md`](../usage/dx11/frame-analysis.md)）。
 - `clear_rt` 会在首次使用目标时清空渲染目标/UAV，**会改变被观测画面本身**（`FrameAnalysis.cpp:2837`、`:2869`）。
-- 延迟上下文默认不全局抓取；需要精确定位资源时才用 `deferred_ctx_accurate`，代价是额外保存一份资源（`globals.h:227`）。
+- 延迟上下文默认不全局抓取；需要精确定位资源时才用 `deferred_ctx_accurate`，代价是额外保存一份资源（`FrameAnalysisOptions.h:95`）。
 
 ---
 
@@ -655,8 +696,8 @@ monitor_performance_interval = 1.0
 | 标识符 | 含义 | 位置 |
 | --- | --- | --- |
 | `ParseHuntingSection()` | 解析 `[Hunting]` 全部选项与键绑定 | `src/DirectX11/Hunting.cpp:2056` |
-| `FrameAnalysisOptionNames` | 帧分析选项名表 | `src/DirectX11/globals.h:192` |
-| `FrameAnalysisOptions` | 帧分析选项位掩码 | `src/DirectX11/globals.h:139` |
+| `FrameAnalysisOptionNames` | 帧分析选项名表 | `src/common/FrameAnalysisOptions.h:59` |
+| `FrameAnalysisOptions` | 帧分析选项位掩码 | `src/common/FrameAnalysisOptions.h:6` |
 | `FrameAnalysisContext` | 帧分析上下文（`IID_FrameAnalysisContext`） | `src/DirectX11/FrameAnalysis.h` |
 | `FrameAnalysisFilename()` | 资源文件名生成 | `src/DirectX11/FrameAnalysis.cpp:2029` |
 | `FrameAnalysisTiming` / `DumpTimer` / `DumpStage` | 导出阶段计时 | `src/DirectX11/FrameAnalysisTiming.h` |
@@ -670,8 +711,6 @@ monitor_performance_interval = 1.0
 
 ### 8.2 本文未覆盖 / 待确认
 
-- 本文所有结论均来自源码静态阅读；**没有在本轮启动游戏验证 hunting 面板、帧分析产物、性能数值或任何示例 INI 的运行结果**。
-- 帧分析产物的**具体文件名示例**由源码的格式化规则推导（`%06i-`、`=%08x`、`-vs=%016I64x` 等），未与真实抓帧目录逐一比对。
-- `[Hunting]` 各命令的**默认按键**不在本仓库内（`config/d3dx.ini` 明确是 DX12 配置），键位以游戏适配包与 [`usage/dx11/hunting.md`](../usage/dx11/hunting.md) 为准。
-- `usage/dx11/troubleshooting.md` 提到的 `build/dx11-dump-validation` 构建目录本轮不存在，相关 ctest 未运行。
-- DX12 侧的对应能力不在本文范围，见 [`docs/DX12-崩溃自诊断.md`](DX12-崩溃自诊断.md)。
+- 本文结论来自源码静态阅读；涉及目标游戏的实机表现（Hunting 面板、帧分析产物、性能数值、全屏/HDR/第三方 Hook 兼容性）需在具体游戏环境另行验证。
+- `[Hunting]` 各命令的默认按键以 `Dependencies/d3dx.ini`、游戏适配包与 [`usage/dx11/hunting.md`](../usage/dx11/hunting.md) 为准（`config/d3dx.ini` 是 DX12 模板）。
+- DX12 侧的诊断、帧分析、崩溃自诊断与 MCP 见 [`docs/DX12-Diagnostics-and-Compatibility.md`](DX12-Diagnostics-and-Compatibility.md) 与 [`docs/DX12-崩溃自诊断.md`](DX12-崩溃自诊断.md)。

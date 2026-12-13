@@ -27,13 +27,15 @@ analyse_options = dump_cb dump_vb dump_ib buf txt
 | `dump_indirect` | 单独抓取 `DrawIndexedInstancedIndirect` 的参数。`dump_ib` 也会抓取这些参数 |
 | `buf/txt` | 二进制/解码文本缓冲 |
 | `dds` | DDS 纹理；完整数据可能很大 |
-| `jpg/jps` | 较小的预览图片，不能覆盖所有资源 |
-| `jps_dds` | 可预览时用 JPS，否则 DDS |
+| `jpg/jpeg/jps` | 较小的预览图片，不能覆盖所有资源（`jpeg` 与 `jpg` 等价） |
+| `jpg_dds/jpeg_dds/jps_dds` | 可预览时用 JPG/JPS，否则回退 DDS |
 | `desc` | 资源描述 |
+| `persist` | 在命令列表中更新本次抓帧后续调用的默认 `analyse_options` |
 | `hold` | 按住键连续抓帧 |
 | `clear_rt` | 首次使用目标时清空，可能改变效果 |
 | `filename_reg` | 文件名先按寄存器排序 |
-| `mono/stereo` | 单目/立体输出 |
+| `filename_handle` | 文件名包含底层 D3D 资源句柄 |
+| `mono` | 单目输出（不拆分左右眼立体视图；没有名为 `stereo` 的选项） |
 | `dump_on_unmap` | 捕获 Map/Unmap 更新 |
 | `dump_on_update` | 捕获 UpdateSubresource 更新 |
 | `share_dupes` | 跨抓帧目录共享去重文件 |

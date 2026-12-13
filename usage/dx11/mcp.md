@@ -19,7 +19,9 @@ DX11 DLL 可以通过本机 MCP 触发现有按键动作，并按狩猎 hash、�
 }
 ~~~
 
-`dx11_discover` 返回 `pids` 和 `targets`。每个目标列出 PID、可执行文件名和可用的 `target_id`。在 `stdio` 前加 `--pid` 可设置默认实例，加 `--output-dir` 可指定抓取结果目录。技能入口默认保存到 `%LOCALAPPDATA%/ProjectBunny/mcp-captures`。同一 Windows 账户可以使用 MCP 接口。开发时也可直接运行仓库里的 `scripts/dx11-mcp.py`，将仓库作为桥来源。
+`dx11_discover` 返回 `pids` 和 `targets`。每个目标列出 PID、可执行文件名和可用的 `target_id`。在 `stdio` 前加 `--pid` 可设置默认实例，加 `--output-dir` 可指定抓取结果目录，加 `--monitor`、`--monitor-exe`、`--monitor-level` 可在启动桥时即开启共享内存监控。技能入口默认保存到 `%LOCALAPPDATA%/ProjectBunny/mcp-captures`，仓库桥 `scripts/dx11-mcp.py` 默认保存到 `<仓库>/build/mcp-captures`（另存文件名格式 `dx11-<pid>-<capture_id>.bin`/`.dxbc`）。同一 Windows 账户可以使用 MCP 接口。开发时也可直接运行仓库里的 `scripts/dx11-mcp.py`，将仓库作为桥来源。
+
+`dx11_status` 的 `features` 列表公布当前 DLL 支持的可选能力：`profiling_chunks`、`indexed_range`、`custom_resource_errors`、`texture_dhash`、`resource_provenance`、`resource_caller_frames`、`resource_trace_ib_groups`、`apmi_palette_producer`。
 
 ### 多进程控制
 
@@ -42,7 +44,7 @@ DX11 DLL 可以通过本机 MCP 触发现有按键动作，并按狩猎 hash、�
 | F10，重载配置和 ShaderFixes | `f10` |
 | 只重载配置 | `Hunting.reload_config` |
 | 只刷新 ShaderFixes | `Hunting.reload_fixes` |
-| Ctrl+Alt+F10，清除持久设置后重载 | `ctrl+alt+f10`，同时传 `confirm_wipe: true` |
+| Ctrl+Alt+F10，清除持久设置后重载 | `ctrl+alt+f10` 或 `Hunting.wipe_user_config`，均须同时传 `confirm_wipe: true` |
 | F8 | `f8`，开启 hold 模式时分别传 `phase: "press"` 与 `phase: "release"` |
 | Ctrl+F9 | `ctrl+f9`，循环到需要的性能显示模式 |
 | 下一个 IB | `Hunting.next_indexbuffer` |
@@ -50,46 +52,46 @@ DX11 DLL 可以通过本机 MCP 触发现有按键动作，并按狩猎 hash、�
 
 `dispatched: true` 表示至少一个动作已派发。配置重载在 Present 中处理，等帧号推进后再查 `dx11_hotkeys` 或预期状态。刷新 ShaderFixes 时检查着色器重载日志或屏幕提示。更新 DLL 本身仍需重启。
 
-`dx11_profiling` 返回 Ctrl+F9 面板里的文本，包括 Top Command Lists 和 Top Commands。用 `dx11_log_tail` 读取主日志或当前 F8 的 `log.txt`，后者包含原生抓帧的命令执行记录。
+`dx11_profiling` 返回 Ctrl+F9 面板里的文本，包括 Top Command Lists 和 Top Commands。用 `dx11_log_tail` 读取日志（`source` 可选 `"runtime"` 默认或 `"f8"`，`lines` 1–300 默认 100，尾部读取上限 64 KiB；`source: "f8"` 仅读取顶层 `log.txt`，延迟上下文的 `log-*.txt` 请用 `dx11_frame_analysis_files` 与 `dx11_frame_analysis_read`）。
 
-直接调用 `dx11_profiling {}` 会读完整面板。需要分块时，先调用 `{"length":8192}` 建立快照。后续传同一个 `snapshot_id`、上次的 `next_offset` 和 `length`，直到 `next_offset == total_bytes`。偏移和长度按 UTF-8 字节计算，块在字符边界结束。发起新快照会替换旧快照。
+直接调用 `dx11_profiling {}` 会读完整面板。需要分块时，先调用 `{"length":8192}`（范围 `4`–`24576` 字节）建立快照。后续传同一个 `snapshot_id`、上次的 `next_offset` 和 `length`，直到 `next_offset == total_bytes`。偏移和长度按 UTF-8 字节计算，块在字符边界结束。发起新快照会替换旧快照；过期快照或非法范围分别返回 `PROFILE_SNAPSHOT_EXPIRED` 和 `PROFILE_RANGE_INVALID`。
 
 ## 启动前监控和闪退记录
 
 使用支持监控的新 DLL，在启动游戏前调用 `dx11_monitor_start`，例如 `{"target_exe":"ZenlessZoneZero.exe"}`。技能客户端可用 `python scripts/dx11.py watch --exe ZenlessZoneZero.exe`，直接运行仓库桥时可用 `python scripts/dx11-mcp.py --monitor-exe ZenlessZoneZero.exe`。监控用 64 位 Python，通过 Windows 本机会话的共享内存从 DLL 加载入口接收记录。磁盘日志关闭时也能收到。渲染控制仍由 `mcp_enabled` 管理，预先开启监控只接收诊断数据。
 
-循环调用 `dx11_monitor_poll`，把上次的 `next_seq` 传给 `after_seq`，并可指定 `wait_ms` 等待新事件。启动时会收到 DLL 加载、配置解析和 D3D11 初始化的阶段及日志，进入渲染后会收到 Present 心跳。结果中的 `no_progress` 表示已超过设定时间没有阶段或帧进展，`phase` 会保留最后一个检查点。进程退出后会返回退出状态和可用的退出码，之前接收的记录仍可读取。
+循环调用 `dx11_monitor_poll`（支持 `after_seq`、`limit` 1–256 默认 128、`wait_ms` 0–30000 默认 0、`pid`），把上次的 `next_seq` 传给 `after_seq`，并可指定 `wait_ms` 等待新事件。启动时会收到 DLL 加载、配置解析和 D3D11 初始化的阶段及日志，进入渲染后会收到 Present 心跳。结果中的 `no_progress` 表示已超过设定时间没有阶段或帧进展，`phase` 会保留最后一个检查点。进程退出后会返回退出状态和可用的退出码，之前接收的记录仍可读取。
 
-`stall_ms` 用于启动阶段。进入 Present 后，桥按一秒心跳计算渲染阈值，最低为 2000 ms。启动返回 `present_stall_ms`，会话状态返回当前适用的 `stall_threshold_ms`。
+`stall_ms`（范围 `100`–`60000` 毫秒，默认 `5000`）用于启动阶段。进入 Present 后，桥按一秒心跳计算渲染阈值，最低为 2000 ms。启动返回 `present_stall_ms`，会话状态返回当前适用的 `stall_threshold_ms`。
 
 默认采集启动 INFO 和运行时 WARNING，可以按需设 `level: "info"` 或 `"debug"`。高频日志超过缓冲上限时，结果会报告丢失数。结束时调用 `dx11_monitor_stop`，同一个桥进程仍可查询最近记录。换桥后可以从仍存活的进程身份或 DLL 定期发布的身份记录重新关联会话。若 Windows 在执行 DLL 加载入口前就终止进程，此时没有 DLL 内部记录可采集。
 
 ## 定点读取
 
-1. 从 `dx11_hunting` 读取当前选中的 IB/VB hash，或使用 overlay 给出的 hash。
-2. 调用 `dx11_capture`，例如 `{"kind":"ib","hash":"1234abcd","frames":30}`，等待指定 hash 在接下来的帧中出现。已知 shader stage、slot、draw 序号或 `resource_id` 时可以继续缩小范围。
-3. 用 `dx11_capture_status` 查询捕获 ID。状态为 `ready` 后，用 `dx11_capture_bytes` 分块读取，或用 `dx11_capture_save` 保存整份数据。新任务会替换上一个已结束的结果，需先保存想保留的内容。
+1. 从 `dx11_hunting`（`kind` 支持 `ib`、`vb`、`vs`、`hs`、`ds`、`gs`、`ps`、`cs`、`rt`，哈希列表每页 256 项；`rt` 返回 `selected`/`position`/`total`）读取当前选中的 IB/VB hash，或使用 overlay 给出的 hash。
+2. 调用 `dx11_capture`，例如 `{"kind":"ib","hash":"1234abcd","frames":30}`，等待指定 hash 在接下来的帧中出现（`kind` 支持 `draw`、`ib`、`vb`、`cb`、`srv`、`uav`、`so`、`indirect`；`stage` 支持 `vs`、`hs`、`ds`、`gs`、`ps`、`cs`、`om`、`ia`、`so`；`slot` 为 `0`–`127`；`source` 可选 `any` 默认/`game`/`mod`；`frames` 为 `1`–`120` 默认 `30`；`length` 上限 64 MiB，`0` 表示读至末尾）。已知 shader stage、slot、draw 序号或 `resource_id` 时可以继续缩小范围。
+3. 用 `dx11_capture_status` 查询捕获 ID，或用 `dx11_capture_cancel` 取消尚未完成的捕获。除 `ready`/`device_changed`/`mapped` 外，还可能返回 `pending`、`cancelled`、`no_matching_draw`、`unsupported`、`range_out_of_bounds`、`range_too_large`、`readback_failed`。状态为 `ready` 后，用 `dx11_capture_bytes` 分块读取（每块 `1`–`24576` 字节），或用 `dx11_capture_save` 保存整份数据。新任务会替换上一个已结束的结果，需先保存想保留的内容。
 
 Live 控制可由不同交换链的 Present 响应。待处理抓取绑定于接收请求的 context，`frames` 只统计该 context 的后续 Present。其他设备交替呈现时，原抓取继续等待原 context 的绘制。原 context 销毁时，抓取结束为 `device_changed`，可在新 context 重新定位后再抓取。缓冲区在有效 Map 期间返回 `mapped`，即使期间热重载切换了 MCP 开关。Unmap 完成后可重新读取。
 
-`hash_mode` 可指定 `resource` 或 `region`。资源 hash 沿用狩猎系统的资源标识，动态缓冲区每帧的字节仍会变化。区域 hash 沿用 Hunting 的范围算法，捕获结果记录命中时的区域和格式。相同 hash 的实例可用 draw、slot 或 `resource_id` 区分。未登记在 Hunting 的资源使用绑定位置或资源 ID 定位。
+`hash_mode` 可指定 `auto`（默认）、`resource` 或 `region`。资源 hash 沿用狩猎系统的资源标识，动态缓冲区每帧的字节仍会变化。区域 hash 沿用 Hunting 的范围算法，捕获结果记录命中时的区域和格式。相同 hash 的实例可用 draw、slot 或 `resource_id` 区分。未登记在 Hunting 的资源使用绑定位置或资源 ID 定位。
 
-IB 抓取传 `{"kind":"ib","indexed_range":true}` 时，只等直接 `DrawIndexed` 或 `DrawIndexedInstanced`，并根据绑定偏移、起始索引和索引数读取实际使用的字节。此模式省略 `offset` 和 `length`。与 F8 的完整 IB 对比时，用结果的 `index_range.offset` 和 `index_range.length` 在 F8 的 `.buf` 里截取同一段。
+IB 抓取传 `{"kind":"ib","indexed_range":true}` 时，只等直接 `DrawIndexed` 或 `DrawIndexedInstanced`，并根据绑定偏移、起始索引和索引数读取实际使用的字节。此模式省略 `offset` 和 `length`（用于非 `ib` 或同时传入非零 `offset`/`length` 时返回 `INDEXED_RANGE_INVALID`）。与 F8 的完整 IB 对比时，用结果的 `index_range.offset` 和 `index_range.length` 在 F8 的 `.buf` 里截取同一段。
 
-实时选取支持 IB、VB、CB、buffer SRV/UAV、stream output 和 indirect 参数，也能取得 draw/dispatch 参数及绑定的 shader ID。`source: "mod"` 可选取模组命令列表或 CustomShader 发起的 draw/dispatch。用 `dx11_custom_buffers` 找到命名空间下的声明，再用 `dx11_custom_buffer` 读取已初始化的 mod buffer。`dx11_shaders` 可列出启用 MCP 后保留的 DXBC，包括已实例化的 CustomShader。用 `dx11_shader` 将指定 shader 的字节放入捕获结果。
+实时选取支持 IB、VB、CB、buffer SRV/UAV、stream output 和 indirect 参数，也能取得 draw/dispatch 参数及绑定的 shader ID。`source: "mod"` 可选取模组命令列表或 CustomShader 发起的 draw/dispatch。用 `dx11_custom_buffers`（与 `dx11_hotkeys`、`dx11_shaders` 均为每页 48 项）找到命名空间下的声明，再用 `dx11_custom_buffer` 读取已初始化的 mod buffer（支持 `offset` 与最大 64 MiB 的 `length`，返回 `capture_id` 供 `dx11_capture_bytes`/`dx11_capture_save` 读取，并会替换上一个已结束的捕获结果）。`dx11_shaders` 可列出启用 MCP 后保留的 DXBC，包括已实例化的 CustomShader。用 `dx11_shader` 将指定 shader 的字节放入捕获结果。
 
 按名读取自定义 buffer 的结构化错误分别报告 `CUSTOM_RESOURCE_NOT_FOUND`、`CUSTOM_RESOURCE_UNINITIALIZED`、`CUSTOM_RESOURCE_NULL`、`CUSTOM_RESOURCE_NO_INSTANCE`、`CUSTOM_RESOURCE_NOT_BUFFER` 和 `CUSTOM_RESOURCE_WRONG_DEVICE`，分别对应名称不存在、尚未初始化、当前为 null、缺少底层实例、对象类型不符和设备不符。
 
 ### 回溯蒙皮缓冲区的 CPU 上传
 
-支持的 DLL 在 `dx11_status.features` 中公布 `resource_provenance`。用 `dx11_resource_trace` 为当前设备开启短时间观测，再用同一目标和 `trace_id` 读取结果。选择原始 IB 资源哈希时，可附带 `first_index` 和 `index_count` 区分共用 IB 的部件。也可以使用 `uav_hash`、`cs_hash` 或同一进程的 `resource_id`。后面三项同时提供时需要同时命中。角色、场景和部件均由实际绑定决定。
+支持的 DLL 在 `dx11_status.features` 中公布 `resource_provenance`。用 `dx11_resource_trace` 为当前设备开启短时间观测（`frames` 范围 `1`–`120` 默认 `2`，`producer_frames` 范围 `0`–`24` 默认 `0`），再用同一目标和 `trace_id` 读取结果。选择单个原始 IB 资源哈希（`ib_hash`）时，可附带 `first_index` 和 `index_count` 区分共用 IB 的部件；选择一组 IB 时用 `ib_hashes`（1–16 个互异哈希，与 `ib_hash`/`uav_hash`/`cs_hash`/`resource_id` 互斥，且不可与 `first_index`/`index_count` 同用）。也可以使用 `uav_hash`、`cs_hash` 或同一进程的 `resource_id`，三项同时提供时需要同时命中。角色、场景和部件均由实际绑定决定。
 
 ~~~json
 {"ib_hash":"4e993b0e","first_index":0,"index_count":37203,"frames":2}
 ~~~
 
 1. 用 `dx11_resource_trace_status` 等待 `ready`。遇到 `no_match` 时查看 `miss_reason`、`indexed_draws`、`dispatches`、`dropped` 和 `command_list_gaps`。也可用 `dx11_resource_trace_cancel` 提前结束并读取已经收集的证据。
-2. 用 `dx11_resource_trace_list` 列出命中项，用 `next_offset` 分页。同哈希资源通过底层 `resource_id` 区分。
+2. 用 `dx11_resource_trace_list` 列出命中项（每页 32 项），用 `next_offset` 分页。同哈希资源通过底层 `resource_id` 区分。
 3. 将命中项的 `submission` 传给 `dx11_resource_trace_chain`。IB 锚点从 DrawIndexed 的 VB0 往前追经过的 Copy、CS 输出 UAV 和 CS-t0/t1/t2。CS 或 UAV 锚点列出输入来源和后续能关联的 VB0 消费者。
 4. 用 `dx11_resource_trace_event` 读取链中某个 `submission` 的完整字段。每个事件包含资源实例、描述符、区间、录制和提交的帧与 context，以及 CPU 源字节的 CRC32C 和长度。调用栈能解析时，还会给出首个 DLL 外的调用方模块和偏移。
 
@@ -103,7 +105,7 @@ CreateBuffer 初始数据的哈希在启用 MCP 后随资源保存，后续绑�
 {"resource_id":42,"sample_resource_id":42,"sample_bytes":12288,"frames":2}
 ~~~
 
-用 `dx11_resource_trace_bytes` 读取某条更新的 Base64 数据。匹配实例才保存字节。每次观测最多保留 8192 条提交和 4 MiB 样本。CPU 哈希预算为每个事件 16 MiB、每次观测 128 MiB，超限原因分别在 `cpu_source_state` 和 `sample_state` 中报告。`dx11_resource_trace_chain` 的 `truncated` 标记受事件或链路上限影响的结果。新观测会替换已结束的结果。
+用 `dx11_resource_trace_bytes` 读取某条更新的 Base64 数据。匹配实例才保存字节。单次上传的 `sample_bytes` 上限为 60 KiB，每次观测最多保留 8192 条提交和 4 MiB 样本。CPU 哈希预算为每个事件 16 MiB、每次观测 128 MiB，超限原因分别在 `cpu_source_state` 和 `sample_state` 中报告。`dx11_resource_trace_chain` 的 `truncated` 标记受事件或链路上限影响的结果。新观测会替换已结束的结果。
 
 APMI 可对角色详情、大世界、编组逐一复用这一路径。上述选择器取自编组页的 F8 样例。该样例的第 57 行上传到随后在第 72 行绑定为 CS-t2 的实例。第 74 行的 UAV 实例在第 2863 行用作 VB0，第 2868 行绑定 IB `4e993b0e`，第 2891 行绘制 37203 个索引。选择器使用实际 `IASetIndexBuffer` 资源哈希。
 
@@ -213,7 +215,7 @@ python scripts/unity/capture_apmi_palette_producer.py --pid 12345 --scene team -
 }
 ~~~
 
-普通 IB 哈希使用 `hash_mode: "resource"`。区域哈希还要传入底层 IB 的 `resource_hash`，匹配时按实际索引范围核对区域字节。每次可指定 1 至 8 个互异的 PS 槽位。调用后用 `dx11_capture_status` 轮询同一个 ID。结果中的 `capture.slots` 列出槽号、状态、格式、纹理大小及可用的 16 位十六进制 `dhash`。空槽报告 `unbound`，无法计算的纹理报告 `unavailable`。
+普通 IB 哈希使用 `hash_mode: "resource"`。区域哈希还要传入底层 IB 的 `resource_hash`，匹配时按实际索引范围核对区域字节。每次可指定 1 至 8 个互异的 PS 槽位，可选 `frames`（`1`–`120`，默认 `30`）。调用后用 `dx11_capture_status` 轮询同一个 ID。结果中的 `capture.slots` 列出槽号、状态（`ready`、`unbound`、`not_texture2d` 或 `unavailable`）、格式、纹理大小及可用的 16 位十六进制 `dhash`。空槽报告 `unbound`，绑定非二维纹理资源时报告 `not_texture2d`，无法计算的纹理报告 `unavailable`。
 
 支持的 DLL 会在 `dx11_status.features` 中公布 `texture_dhash`。实时查询在绑定视图可见的 mip 范围内，根据已跟踪的上传选择最新的可用层级并计算 dHash。模组匹配继续由 `dhash_allow_rehash` 决定是否更新自己的缓存。缺少当前版本的缓存时，计算可能等待 GPU，建议只传需要核对的槽位。
 

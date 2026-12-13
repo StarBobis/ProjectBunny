@@ -23,15 +23,18 @@ run = CommandListApply
 
 | 语法 | 用途 |
 | --- | --- |
-| `$变量 = 表达式` | 更新数值 |
+| `global`/`global persist`/`global locked $变量 = 表达式` | 在 `[Constants]` 声明全局、持久或只读变量 |
+| `$变量 = 表达式`、`pre`/`post $变量 = 表达式` | 按阶段更新标量数值 |
 | `local $变量 = 表达式` | 局部值 |
 | `if/else if/elif/else/endif` | 分支 |
-| `run = CommandList名称` | 调用 |
+| `run = CommandList名称`、`pre`/`post run = CommandList名称` | 按阶段调用命名列表 |
 | `run_draw_batch = CommandList名称` | 调用并成对准备连续两个显式索引绘制的 SRV 表 |
 | `run_direct_draw_batch = CommandList名称` | 优先用原堆的预留槽完成连续两个显式索引绘制的换绑 |
 | `run = CustomShader名称` | 调用自定义着色器。普通计算覆盖可运行带独立 CS 的段，调用后通过 `compute_dispatch_succeeded` 读取结果。[计算示例](./shaders.md#计算派发的前后命令) |
 | `reset_per_frame_limits = CustomShader名称` 或 `reset_per_frame_limits = Resource名称` | 清零该着色器的本帧调用次数或该资源的本帧赋值次数。包含文件优先匹配同一命名空间的目标，其次匹配全局目标。 |
+| `preset = 名称`、`exclude_preset = 名称` | 向命名 `[Preset*]` 发出本帧触发或排除信号 |
 | `CheckTextureOverride = ps-t0` | 检查固定槽的覆盖规则 |
+| `gpu_draw_gate = Resource名称` | 读取同次计算写入的录制缓冲，由 GPU 决定提交替换绘制或保留原绘制 |
 | `handling = skip` | 跳过原始 draw/dispatch |
 | `cs-tN = Resource名称`、`cs-uN = Resource名称`、`cs-cbN = Resource名称` | 指定后续游戏计算派发或独立 CustomShader 的输入、输出或常量缓冲区。`cs-cbN = null` 使对应常量读零。[资源改绑示例](./shaders.md#替换游戏-cs-的输入和输出) |
 | `dispatch = x, y, z` | 在普通计算覆盖里按三个表达式的组数派发 |
@@ -40,15 +43,20 @@ run = CommandListApply
 | `drawinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次调用内独立 CS 写出的 16 字节参数。见[GPU 写入的绘制参数](./custom-shaders.md#gpu-写入的绘制参数) |
 | `drawindexedinstancedindirect = ResourceArgs, 字节偏移` | 独立 Present 图形 CustomShader 读取只读参数。游戏绘制替换可读取同次独立 CS 写出的 20 字节参数，按绘制时的索引视图检查范围。 |
 | `drawindexedinstancedindirect = ResourceArgs, 字节偏移, 最大绘制数` | 批量提交游戏绘制替换。独立 CS 写出按顺序排列的 20 字节索引绘制参数，在最大条数对应的参数区之后写入一个 `uint` 实际条数。见[GPU 写入的绘制参数](./custom-shaders.md#gpu-写入的绘制参数)。 |
-| `handling = abort` | 结束按键回调、`[Constants]`、`[Present]`、普通计算覆盖或图形覆盖当前阶段的调用链 |
+| `handling = abort`、`pre`/`post handling = abort` | 结束按键回调、`[Constants]`、`[Present]`、普通计算覆盖或图形覆盖当前阶段的调用链 |
 | `drawinstanced = 顶点数, 实例数, 首顶点, 首实例` | 以给定实例范围绘制 |
 | `drawindexedinstanced = 索引数, 实例数, 首索引, 基顶点, 首实例` | 使用当前索引绑定绘制，基顶点可为负数 |
 | `draw = auto`、`drawindexed = auto` | 按 VB0 或索引视图的容量绘制一个实例 |
 | `drawindexedinstanced = auto` | 按索引视图容量绘制，保留调用者实例范围 |
 | `ib/vbN = Resource名称` | 模型缓冲绑定 |
-| `ps-tN/vs-tN/cs-tN` | SRV 绑定 |
+| `vbN->elementformat(语义, 索引) = 格式`、`vbN->elementoffset(语义, 索引) = 字节偏移` | 在游戏 `ShaderOverride` 作用域内修改顶点输入布局 |
+| `this = Resource名称`、`ps-tN/vs-tN/cs-tN = ...` | 命中贴图或阶段 SRV 绑定（支持 `unless_null`） |
 | `阶段-cbN`、`ps-uN/cs-uN` | 受相应执行路径支持的 CB/UAV 绑定 |
-| `ResourceA = ref ResourceB` | 资源别名 |
+| `ResourceA = ref/copy/resolve_msaa/sample ...`、`->Region(偏移, 长度)` | 资源别名、纹理或缓冲快照、MSAA 解析、IA 采样与缓冲区段复制（详见[资源与引用](./resources)） |
+| `Pool名称[索引] = ref ...`、`Pool名称[*] = null/ref ...`、`PoolA[a:b] = ref PoolB[c:d]` | 文件纹理池单槽读写、整池清空/广播与区间引用（详见[资源与引用](./resources#按索引保存纹理引用)） |
+| `store = $变量, Resource/阶段-cbN, 下标` | 从驻留上传缓冲或游戏 CBV 读取 float32 到标量 |
+| `clear = Resource名称 [值...]` | 清除命名的可写计算缓冲区 |
+| `analyse_options = ...`、`dump = [格式...] Resource名称` | F8 帧分析期间按调用选择导出项或导出命名资源 |
 | `xN/yN/zN/wN = 表达式` | IniParams 分量 |
 
 命令能被解析与能在所有钩子执行是两回事。绘制、纹理捕获、计算和自定义元素各自需要相应资源上下文。
@@ -289,7 +297,7 @@ F8 录制期间，`analyse_options` 可[按调用选择导出资源](./frame-ana
 
 ## 不可套用的命令
 
-`dump` 暂不接受直接绑定槽或资源区间。命令列表 `ref` 回调和池重置仍待实现。
+`dump` 暂不接受直接绑定槽或资源区间。命令列表 `ref` 回调仍待实现。文件纹理池已支持 `Pool[*] = null` 整池清空，详见[一次清空池中的纹理引用](./resources#一次清空池中的纹理引用)。
 
 
 ## 用 Preset 按帧覆盖变量

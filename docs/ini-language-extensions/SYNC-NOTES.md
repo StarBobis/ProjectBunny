@@ -43,3 +43,13 @@ Local production regressions cover selected parser, pool, copy/reference, WARP r
 | `278c4e63b7f82bfe4c024693aaf3bef996d35bc9` | Final tree excludes the removed accessory-mesh/material-borrowing examples and links. |
 
 These adaptations retain the later Input default-on and logging fallback rules, type-filtered pool resets and `clear_unknown_settings`. Hashes are explicitly collision-prone; binary literals accept 64 bits but float variables do not preserve arbitrary 64-bit integers. Store is an absolute backing float index and each command maps independently. CB reference windows and physical copy bounds are distinguished. Example variables and dependencies are explicit; examples are not claimed to have been executed as whole game configurations. The range reference records syntax/semantics, not a measured performance claim or a guarantee of CB per-slot execution.
+
+## Later upstream & local DX11 additions (through `eee4e2af`)
+
+Beyond the `9e75c140` documentation tree baseline, later synced upstream commits (tracked through `eee4e2af`, 510 commits total in [`docs/dx11-upstream-sync.json`](../dx11-upstream-sync.json)) and ProjectBunny DX11 additions are reflected across the topic pages above:
+
+- **DDS linear loading (`DDS_LOADER_IGNORE_SRGB`)**: updated [`resources/loading.md`](resources/loading.md) and [`resources/resource-options.md`](resources/resource-options.md) to reflect that `color_space = linear` strips sRGB via `MakeLinear` on DDS loads.
+- **`[Filter*]` texture filter sections & metadata**: documented `[Filter*]`, `ps-t[Filter*]`, `Filter->Confidence`, `->GetMatchFormat`, `->TOCandidate`, and `->HammingDistance(Filter)` in [`resources/perceptual-hash.md`](resources/perceptual-hash.md) and [`resources/resource-metadata.md`](resources/resource-metadata.md).
+- **Pool-range-to-pool-range `copy`/`ref`**: documented in [`pools/pool-operations.md`](pools/pool-operations.md) and [`resources/slot-indexing.md`](resources/slot-indexing.md).
+- **Command-list & expression additions**: documented `SnapshotInitialTextures` / `RestoreInitialTextures` vs `RestoreOriginalTextures`, iterative `elif` chains, `expression_short_circuit`, `DRAW_HAS_OVERRIDE`, and out-of-command-list `cursor_showing`.
+- **Runtime optimization & diagnostics**: documented `[Input] optimize_hotkey_dispatch` and `[Logging] crash_dump`; `SlotCache` and static input/output bind-hazard diagnostics are covered in [`docs/DX11-Diagnostics.md`](../DX11-Diagnostics.md).

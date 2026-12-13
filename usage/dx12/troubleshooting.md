@@ -12,28 +12,35 @@
 
 ## 按键无效
 
-让游戏处于前台，松开 Ctrl、Alt、Shift、Win 和小键盘 `.`，再按 F10。定位操作先用小键盘 0 开启，检查 Num Lock。如果改绑过，检查 `[Hunting]` 下对应的键名和组合键。留空会禁用该操作，无法解析的组合键会在重载时产生警告。
+默认 `check_foreground_window = 0` 时不限制前台窗口；若启用了 `[System] check_foreground_window = 1`，请确保游戏窗口或 `additional_foreground_window` 指定的窗口位于前台。按随包模板的 `reload_config`（`no_modifiers VK_F10`）时松开 Ctrl、Alt、Shift 和 Win；若省略了该键使用内置回退，还需松开小键盘 `.`。
+
+还要排查以下几项：
+
+- **输入暂停**：检查 `[Input]` 的 `input` 是否被 `toggle_input` 切到 `off`（`input_disable_mode = all` 会连同 Hunting 与 F10 一并屏蔽）。
+- **Hunting 关闭或禁用**：定位与 F8 需要 `[Hunting] hunting` 不为 `0` 且已按小键盘 0 开启，并检查 Num Lock。
+- **阶段门控与启动延迟**：确认 `[DX12Gates]` 未关闭 `mod_keys`；游戏启动初期约有 2 秒且至少 3 次 Present 的延迟加载窗口。
+- **自定义改绑**：检查 `[Hunting]` 下对应的键名和组合键，留空会禁用该操作，无法解析的组合键会在重载时产生警告。
 
 Mod 自定义按键还需检查重复绑定和 `condition`。
 
 ## 修改默认值无效
 
-持久变量会恢复保存值。退出游戏，备份并移走配置指定的用户设置文件（默认 `d3dx_user.ini`），再启动。
+持久变量会恢复保存值。可以在游戏内按 `wipe_user_config`（随包模板为 `Ctrl+Alt+F10`）清空用户设置并重载默认配置，或退出游戏后备份并移走配置指定的用户设置文件（默认 `d3dx_user.ini`）再启动。如需自动清理已移除 Mod 的残留设置，可将 `[System] clear_unknown_settings` 设为 `1`（两次显式重载确认相同未知项后清理）。
 
 ## 画面异常或崩溃
 
-先禁用全部 Mod，再重启。若恢复正常，逐个启用以定位触发项；若仍异常，恢复上一个 DLL 与配套配置对比。
+先禁用全部 Mod 或在 `[System]` 设置 `native_passthrough = 1` 重启做原生对照。若恢复正常，再逐个启用 Mod 或用 `[DX12Gates]` 逐阶段定位触发项；若 `d3d12.dll` 未介入（例如迟加载触发 `DX12BootstrapWarning` 或 `[Loader] target` 门控拒绝，可在调试器看到 `[Bunny-D3D12Gate]`），需核对加载时机与目标进程名。若无 Mod 仍异常，恢复上一个 DLL 与配套配置对比。
 
 ## 收集诊断
 
 提供游戏版本、DLL 版本、加载方式、触发步骤、相关 INI，并说明禁用 Mod 后的结果。
 
-TIMING 版优先附上 DLL 部署目录的 `d3d12_log.txt`。日志较大时先读取尾部：
+`d3d12_log.txt` 与 `d3d12_crash_*.dmp`/`.txt` 仅在 **TIMING 构建**中生成，固定位于 `d3d12.dll` 部署目录。日志较大时先读取尾部：
 
 ```powershell
 Get-Content .\d3d12_log.txt -Tail 200
 ```
 
-崩溃时如生成 `d3d12_crash_*.dmp` 或 `d3d12_crash_*.txt`，一并保留。并非每次崩溃都能生成报告。
+崩溃时如生成 `d3d12_crash_*.dmp` 或 `d3d12_crash_*.txt`，一并保留，也可用 [DX12 MCP 崩溃转储与日志监控](./mcp#启动、卡死和闪退日志) 在启动前采集并在退出后读取。并非每次崩溃都能生成报告。
 
-每次复现后及时另存日志，避免下一次启动或部署覆盖。TIMING 构建脚本会把旧日志轮转为 `d3d12_log.before_*.txt`。
+每次复现后及时另存日志，避免下一次启动或部署覆盖：TIMING 版 DLL 启动时会把上一份日志轮转为 `d3d12_log_<时间戳tick>.txt`，构建脚本部署时则会轮转为 `d3d12_log.before_*.txt`。

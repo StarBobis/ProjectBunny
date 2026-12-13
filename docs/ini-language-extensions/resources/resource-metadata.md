@@ -69,7 +69,7 @@ Named `DXGI_FORMAT_*` values can be used as numeric expression literals. An inva
 
 ### `OriginalFormat`
 
-`ResourceReference->OriginalFormat` returns the numeric DXGI format declared by `original_format` in that custom resource's section. It describes a reference resource's expected format, rather than changing the allocation or reporting its current view format. The default is `-1`; an invalid format also leaves `-1`. Pipeline targets return `-1` for this getter. The declaration can be read before the custom resource has a native allocation.
+`ResourceReference->OriginalFormat` (or the alias `ResourceReference->GetMatchFormat`) returns the numeric DXGI format declared by `original_format` in that custom resource's section (or `match_format` on a `[Filter*]` section). It describes a reference resource's expected format, rather than changing the allocation or reporting its current view format. The default is `-1`; an invalid format also leaves `-1`. Pipeline targets return `-1` for this getter. The declaration can be read before the custom resource has a native allocation.
 
 ```ini
 [ResourceReference]
@@ -162,6 +162,14 @@ $foo_stride = PoolFoo[0]->Stride       ; 4
 ```
 
 Pipeline slots, such as `vb0`, are not supported by `SourceStride`.
+
+### `TOCandidate`
+
+`Target->TOCandidate` returns `1` if the resolved resource currently matches any fuzzy `[TextureOverride*]` candidate (or `0` otherwise), enabling fast short-circuit checks before running full `CheckTextureOverride` logic. It is supported on pipeline slots, `this`, custom resources, and `[Filter*]` targets.
+
+### `[Filter*]` Metadata (`Confidence`, `@Filter`)
+
+On a `[Filter*]` section, `@FilterName` returns a compact numeric identity for the active (resolved) filter target, `FilterName->Confidence` returns its configured `match_confidence` threshold (default `0.75`), and `FilterName->Format` / `FilterName->OriginalFormat` / `FilterName->GetMatchFormat` return its configured `match_format` DXGI enum value (or `-1` if unset). See [Perceptual Texture Hashes](perceptual-hash.md#filter-texture-filter-sections).
 
 ### Performance
 

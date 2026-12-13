@@ -33,15 +33,23 @@ global $enabled = 1
 
 | 节 | 用途 |
 | --- | --- |
+| `[Loader]` | 外部加载器与进程门控（`target`、`module`、`loader` 等） |
+| `[System]` | 前台输入检查、MCP 服务、启动模式、直绑预留槽与色彩空间检测 |
+| `[Rendering]` | 着色器目录、缓存、`IniParams` 寄存器与运行期求值优化 |
+| `[Logging]` | 日志级别（`log_level = debug` 控制调试诊断与表达式短路） |
+| `[Hunting]` | Hunting 模式、F8 帧分析选项、性能 HUD 与内置快捷键 |
+| `[Input]` | 快捷键的初始状态、开关键和禁用范围 |
+| `[DX12Gates]` | 按阶段启停 Mod 管线、描述符记录与物理镜像（详见[MCP 逐阶段性能测试](./mcp#逐阶段性能测试)） |
 | `[Constants]` | 全局变量、持久声明与 IniParams 初始化 |
 | `[Present]` | 每帧命令 |
-| `[Input]` | 快捷键的初始状态、开关键和禁用范围 |
 | `[Key名称]` | 按键 |
-| `[CommandList名称]` | 复用命令 |
-| `[Resource名称]` | 文件资源、占位资源 |
+| `[Preset名称]` | 按帧触发/排除的标量覆盖与过渡预设 |
+| `[CommandList名称]` / `[BuiltInCommandList名称]` | 复用命令与内置命令列表 |
+| `[Resource名称]` | 文件资源、占位资源、可写计算缓冲与持久 `RWTexture2D` |
+| `[Pool名称]` | 文件纹理资源池（`ring`、`fifo` 与静态池） |
 | `[TextureOverride名称]` | 资源与绘制匹配 |
 | `[ShaderOverride名称]` | 按着色器 Hash 匹配 |
-| `[CustomShader名称]` | 自定义绘制/计算 |
+| `[CustomShader名称]` / `[BuiltInCustomShader名称]` | 自定义绘制/计算 |
 | `[ShaderRegex名称]` | 按模型、排除哈希和 DXBC／DXIL 指令匹配运行绘制或派发命令，用 Pattern.Replace 改写 DXBC 指令或保持原管线接口的 DXIL 指令 |
 
 解析器识别部分 DX11 节名用于兼容，不等于运行时实现其功能。完整边界见[兼容范围](./compatibility)。
@@ -96,7 +104,39 @@ additional_foreground_window = My Controller
 
 模板中的 `[Loader] target/module/loader` 描述外部加载方式；`module` 为 `d3d12.dll`。`launch`、`require_admin`、`delay` 等是否生效由所用加载器决定。
 
-DX12 的设备、Hunting 与日志输出选项见 DX12 配置模板。表达式求值还支持以下两个与 DX11 同名的开关，默认均为 1。
+`[System]` 还支持以下运行期控制项（标“需重启”的项只在进程启动时读取）：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `clear_unknown_settings` | `1`（模板显式设为 `0`） | `0` 保留未加载 Mod 的已保存变量；`1` 在连续两次显式重载观察到相同未知项后清理 |
+| `force_detect_color_space` | `0` | 设为 `1` 时对未声明 `color_space` 的 PNG/JPG/WIC 纹理自动检测 sRGB（见[资源与引用](./resources)） |
+| `mcp_enabled` | `0` | 设为 `1` 开启本机 DX12 MCP 命名管道，支持 F10 重载开关 |
+| `mcp_trace_startup_frames` | `0`（需重启） | 范围 `1`–`300`；在首个 Present 前即自动开启资源上传追踪窗口 |
+| `timing_background` | `0` | TIMING 构建中即使关闭性能 HUD 也记录 API 明细计时 |
+| `recording_variants` | `0` | 录制路径性能对照位掩码（`0`–`2047`，详见[MCP 录制变体](./mcp#读取-gpu-命令时间戳)） |
+| `reserve_direct_draw_slots` | `0`（需重启） | 建堆时为 `run_direct_draw_batch` 预留可见 CBV/SRV/UAV 描述符槽 |
+| `hunting_hud_only` | `0`（需重启） | 仅保留交换链 HDR、MCP、Hunting 与性能 HUD，跳过 Mod 加载和描述符记录 |
+| `native_passthrough` | `0`（需重启） | 直接转发原生 D3D12 接口，跳过运行时钩子、Mod 加载和 MCP，用于无 Mod 帧率对照 |
+
+### `[Rendering]`、`[Hunting]`、`[Logging]` 与 `[DX12Gates]`
+
+`[Rendering]` 支持以下与 DX11 同名的键：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `override_directory` | `<d3dx.ini 目录>\ShaderFixes` | `ShaderFixes` 加载与 F9 导出目录；显式设为空（`override_directory =`）将禁用加载与 F9 导出 |
+| `cache_directory` | `<override_directory>\Cache` | `ShaderRegex` 磁盘缓存目录 |
+| `cache_shaders` | `0` | 设为 `1` 时跨启动缓存 `ShaderRegex` 匹配与补丁结果 |
+| `ini_params` | `120` | `IniParams` 在自定义计算着色器和独立 Present 着色器中绑定的 `t` 槽号（`0`–`127`；负值禁用） |
+| `export_fixed` | `0` | 是否导出补丁或编译后的着色器产物 |
+| `assemble_signature_comments` | `1` | DXBC 汇编时是否校验/保留签名注释 |
+| `disassemble_undecipherable_custom_data` | `0` | F9 反汇编 DXBC 时保留无法识别的自定义数据段 |
+| `patch_assembly_cb_offsets` | `0` | F9 反汇编 DXBC 时修补常量缓冲偏移注释 |
+| `recursive_include` | `1` | `ShaderFixes` 编译 HLSL 时是否允许递归查找头文件 |
+| `draw_has_override_slots` | 空 | 为 `draw_has_override` 配置参与检测的绑定槽位列表 |
+| `track_region_hashes` | `0` | 控制区域哈希追踪兼容标志 |
+| `mod_runtime_optimizations` | `1` | 运行期等价优化开关（关闭可做诊断对照） |
+| `expression_short_circuit` | `1` | 逻辑表达式 `&&`/`||` 安全短路开关 |
 
 ```ini
 [Rendering]
@@ -106,8 +146,12 @@ expression_short_circuit = 1
 
 例如在 `if $enabled && vertex_count > 0` 中，若 `$enabled` 为 0，就会跳过右侧比较。整个逻辑子表达式都满足 DX11 的可跳过条件时才会短路。`0 && random(1)` 仍会取一次随机数，含有时间读取或普通加减法的逻辑子表达式也会对两侧求值。
 
-任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。
+任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。在 DX12 中，`[Logging]` 仅区分是否处于 `debug` 级别（控制 TIMING 调试日志与表达式短路），不会像 DX11 那样生成常规 `d3d11_log.txt`。
 
-这两个开关在 `[Constants]` 之前读取，引用 Mod 变量（如 `$enabled`）时会回退到 1。`[System]` 的 `check_foreground_window`、`clear_unknown_settings`，以及 `[Input] input` 和 `[Hunting] repeat_rate` 也在此阶段读取。请使用字面量或不依赖 Mod 变量的表达式，例如 `repeat_rate = 2 * 2`。`[Input] input` 只在首次加载时生效。
+`[Hunting]` 支持 `hunting`（`0`/`1`/`2`，省略时重载保留当前状态；`0` 禁用 Hunting 热键且运行时值 `hunting` 保持为 `2`）、`repeat_rate`（默认 `6` 次/秒，`0` 关闭长按连发）、`overlay_buffer_hash_lifetime`（默认 `-1` 不自动过期，非负整数按未出现帧数淘汰 IB/VB 候选）、`dump_mips`（默认 `1`）、`analyse_options` 及各内置热键（详见[定位与导出](./hunting)与[帧分析](./frame-analysis)）。
 
-F10 重载 Mod 配置；DLL 与注入方式变更需要重启。
+`[DX12Gates]` 提供 46 个按阶段开关，可隔离 Mod 管线、描述符逻辑记录、物理镜像、`texture_hash_eager` 和 `descriptor_native_palette_views`（需启动时启用）；完整列表见[MCP 逐阶段性能测试](./mcp#逐阶段性能测试)。
+
+`mod_runtime_optimizations` 与 `expression_short_circuit` 在 `[Constants]` 之前读取，引用 Mod 变量（如 `$enabled`）时会回退到 1。`[System]` 的 `check_foreground_window`、`clear_unknown_settings`，以及 `[Input] input` 和 `[Hunting] repeat_rate` 也在此阶段读取。请使用字面量或不依赖 Mod 变量的表达式，例如 `repeat_rate = 2 * 2`。`[Input] input` 只在首次加载时生效。
+
+F10 重载 Mod 配置和可热更新的 `[DX12Gates]`；DLL、注入方式和标注“需重启”的启动项变更需要重启。

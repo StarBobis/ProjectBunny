@@ -27,4 +27,13 @@ Actions selected by the current disable mode are paused before their input butto
 
 If multiple bindings invoke the same HOLD, the first Down saves the original values. A repeated Down keeps that saved snapshot while still executing the activation command list and its queued post behavior. The first Up restores once; subsequent Up events do not restore again.
 
+## `optimize_hotkey_dispatch`
+
+```ini
+[Input]
+optimize_hotkey_dispatch = 1
+```
+
+Defaults to `1` (`true`) and is re-read on configuration reload. When enabled, hotkey polling skips redundant dispatch work for inactive/unaffected bindings while preserving existing `[Input]` disable modes, foreground checks, and HOLD/CYCLE semantics. Set to `0` to fall back to unoptimized per-binding dispatch when troubleshooting input edge cases.
+
 Regression coverage uses real registered actions and override logic with an in-memory button backend. It does not send operating-system keyboard events or verify a target game's foreground behavior.

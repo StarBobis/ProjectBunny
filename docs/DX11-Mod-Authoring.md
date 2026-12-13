@@ -50,7 +50,7 @@ exclude_recursive = desktop.ini
 - 命名空间 = 相对 DLL 目录的路径 + 文件名，例如 `Mods\Example\mod.ini`。
 - 带前缀的节被改写为 `前缀\命名空间\原名`，即 `ShaderOverride\Mods\Example\mod.ini\Foo`。
 - **不改写**的节（全局入口，所有 Mod 共享）：`[Constants]`、`[Present]`、`[ClearRenderTargetView]`、`[ClearDepthStencilView]`、`[ClearUnorderedAccessViewUint]`、`[ClearUnorderedAccessViewFloat]`，以及 `[Hunting]`、`[Logging]`、`[System]`、`[Input]`、`[Device]`、`[Rendering]`、`[Loader]`、`[Profile]`、`[Stereo]`、`[ConvergenceMap]`。判定依据是这些节在源码登记表里是**精确匹配**而不是前缀匹配（`IniHandler.cpp:96-133`、`:195-219`）。
-- 会被改写的节（带前缀）：`TextureOverride`、`CommandList`、`ShaderOverride`、`CustomShader`、`ShaderRegex`、`BuiltInCommandList`、`BuiltInCustomShader`、`Pool`、`Resource`、`Key`、`Include`、`Preset`。
+- 会被改写的节（带前缀）：`TextureOverride`、`CommandList`、`ShaderOverride`、`CustomShader`、`ShaderRegex`、`BuiltInCommandList`、`BuiltInCustomShader`、`Pool`、`Resource`、`Filter`、`Key`、`Include`、`Preset`。
 - 全局节允许被递归加载的文件**追加或覆盖**键值（`IniHandler.cpp:456-463`、`:603-606`）；带前缀的节重名会给出警告 `Duplicate section found`（`IniHandler.cpp:479-484`）。
 
 需要稳定的跨 Mod 接口时，在文件**开头**显式改命名空间（`IniHandler.cpp:540-566`）：
@@ -76,7 +76,7 @@ $enabled = 1
 | 顺序 | 阶段 | 说明 |
 | --- | --- | --- |
 | 1 | `[Constants]` | 唯一允许分配全局变量的命令列表，必须最先 |
-| 2 | `[Resource*]`、`[Pool*]` | 命令列表可以引用资源，资源必须先于命令列表 |
+| 2 | `[Filter*]`、`[Resource*]`、`[Pool*]` | `ParseFilterSections()` 先于 `ParseResourceSections()` 解析，供命令列表与资源引用 |
 | 3 | `[Preset*]`、`[Key*]` | 依赖 `[Constants]` 分配的变量 |
 | 4 | `[CustomShader*]` | 编译着色器 |
 | 5 | `[CommandList*]` | 显式命令列表 |
@@ -315,7 +315,7 @@ Possible Mod Conflict: Duplicate TextureOverride hash=%08lx
 | 命中了规则，但都没有 `filter_index` | `1.0` |
 | 命中了多条规则 | 列表中**最后一个**带 `filter_index` 的值（作用域见本节末尾） |
 
-`-0.0` 与 `0.0` 用 `==` 比较是相等的，这是为兼容旧配置保留的行为。要区分"槽位没绑资源"和"没有候选"，得在着色器里用 `asint()` 读符号位——那是 HLSL 函数，不是 INI 表达式，见 [1.6](#16-命令表与表达式速查)。
+`-0.0` 与 `0.0` 用 `==` 比较是相等的，这是为兼容旧配置保留的行为。要在 INI 表达式里区分“槽位没绑资源”和“没有候选”，可以直接使用位模式比较运算符 `===` / `!==`（如 `ps-t0 === -0.0`），或使用 `ps-t0->TOCandidate`；在着色器侧则仍可用 HLSL 的 `asint()` 读符号位。
 
 顺序上要注意作用域，两条路径的追加顺序不同：
 
@@ -353,25 +353,26 @@ iteration = 1, 2
 
 失败路径：
 
-- `override_vertex_count` 大于 0 但没给 `override_byte_stride`：警告 `Failed to detect stride for override_vertex_count=...` 并放弃该节（`IniHandler.cpp:3523-3530`）。
+- `override_vertex_count` 大于 0 但没给 `override_byte_stride`：警告 `Failed to detect stride for override_vertex_count=...` 并放弃该节。
+- `override_vertex_count * override_byte_stride` 溢出或超过 `INT_MAX`：警告 `Buffer resize exceeds the supported byte width in [...]` 并跳过该扩容规则。
 - 节名里含 `VertexLimitRaise` 但没写 `override_vertex_count`：按约 8 MB 兜底（`IniHandler.cpp:3543-3546`）。
 - 同一个 Hash 下有多条规则写了不同的 `override_byte_width`，取**最大**值并应用到该 Hash 的所有规则（`IniHandler.cpp:3811-3848`）。
 - 尺寸倍率为负或溢出 `UINT` 会被拒绝（`HackerDevice.cpp:1950-1962`）。
 - `width` / `height` 写成负数（且不是 `-1` 这个"未设置"哨兵）：警告 `ERROR: Invalid resource override [...]`，该次覆盖被放弃（`HackerDevice.cpp:1939-1946`）。
 - `[Rendering] allow_buffer_resize = 0` 时，`override_byte_stride` / `override_vertex_count` / `uav_byte_stride` 以及节名含 `VertexLimitRaise` 的 8.8 MB 兜底**整组被静默忽略**，不产生任何警告（`IniHandler.cpp:3520-3550`）。
 
-### 3.8 dHash 感知匹配
+### 3.8 `[Filter*]` 与 dHash 感知匹配
 
-除了按 Hash 和描述匹配，还有按**感知哈希**匹配贴图的方式，只支持像素着色器（`src/DirectX11/CommandList.cpp:8693`、`:9630-9651`）：
+除了按 Hash 和描述匹配，还支持按**感知哈希**自动筛选当前像素着色器贴图槽位（`src/DirectX11/TextureMatch.cpp`）。新配置推荐使用独立的 `[Filter*]` 节配合 `ps-t[FilterMatch]` 与 `SnapshotInitialTextures`/`RestoreInitialTextures`（同时兼容旧版 `[Resource*]` + `ps->MatchTextures(ResourceMatchFilter)` + `SnapshotOriginalTextures`/`RestoreOriginalTextures`）：
 
 ```ini
-[TextureOverrideExample]
-hash = 01234567
-run = SnapshotOriginalTextures
-ps->MatchTextures(ResourceMatchFilter) = ref ResourceReplacement
-run = RestoreOriginalTextures
+[ShaderOverrideExample]
+hash = 0123456789abcdef
+run = SnapshotInitialTextures
+ps-t[FilterMatch] = ref ResourceReplacement
+post run = RestoreInitialTextures
 
-[ResourceMatchFilter]
+[FilterMatch]
 match_dhash = 1363895a02495a04
 match_format = BC3_UNORM
 match_confidence = 0.75
@@ -380,13 +381,12 @@ match_confidence = 0.75
 filename = replacement.dds
 ```
 
-- 过滤资源必须声明 `match_dhash`（也接受别名 `original_dhash`）；值为 1～16 位十六进制，不足 16 位按高位补零（`IniHandler.cpp:2425-2427`、`:1598-1599`）。未声明或解析失败则不参与匹配（`src/DirectX11/TextureMatch.cpp:115-117`）。
-- `match_confidence` 默认 `0.75`，限制到 `[0,1]`，非法非有限值回退到默认（`IniHandler.cpp:2428-2433`）；允许距离为 `floor((1-confidence)*64)`，**含边界**（`TextureMatch.cpp:119-120`）。
-- 比较始终使用**原始**贴图。同一次绘制内，后续候选的距离小于或等于当前最佳距离时可以覆盖。显式赋值 `null` 会解绑匹配的槽位（`TextureOverrideOperation::run`）。
-- 必须保留 `run = RestoreOriginalTextures`，否则替换绑定会泄漏到后续绘制。
+- `[Filter*]` 支持 `match_dhash`（64 位十六进制，必填）、`match_format`（按原始 SRV 格式过滤，省略时不限）、`match_confidence`（默认 `0.75`，夹取到 `[0,1]`，允许位差 `floor((1-confidence)*64)` 含边界）。命令列表支持 `FilterAlias = ref FilterMatch`、`FilterAlias = null` 恢复自身配置，表达式支持 `@FilterMatch`、`FilterMatch->Format`、`FilterMatch->Confidence` 与 `ps-t0->HammingDistance(FilterMatch)`。
+- 比较始终使用快照中的**原始**贴图。同一次绘制内，后续候选的距离小于或等于当前最佳距离时可以覆盖。显式 `ps-t[FilterMatch] = null` 会解绑匹配槽并占用当前最佳距离；未初始化的空自定义资源或 SRV 创建/绑定失败不占用最佳名额。
+- `run = SnapshotInitialTextures` 与 `run = RestoreInitialTextures` 默认都在 pre 列表执行（让游戏执行原 draw 后清理须显式写 `post run = RestoreInitialTextures`；旧名 `RestoreOriginalTextures` 为兼容旧配置仍默认 post）。
 - 首次计算 dHash 可能触发同步 GPU 读回，不能当作零成本操作。
 
-完整语义见[声明资源](../usage/dx11/resources.md#按-dhash-匹配像素着色器贴图槽位)。
+完整语义见[Filter 与贴图筛选](../usage/dx11/filters.md)和[声明资源](../usage/dx11/resources.md#按-dhash-匹配像素着色器贴图槽位)。
 
 ### 3.9 声明与绑定资源（`[Resource*]`）
 
@@ -696,7 +696,11 @@ dump_usage = 0
 | 重名节 | `Duplicate section found` | `IniHandler.cpp:481` |
 | 键写在了节外 | `Entry outside of section` | `IniHandler.cpp:568` |
 | INI 不是 UTF-8 | `INI file is UTF-16 encoded, not UTF-8` / `Invalid UTF-8 in` | `IniHandler.cpp:861`、`:872` |
-| 同一个文件被重复包含 | `File included multiple times` | `IniHandler.cpp:1883` |
+| 同一个文件被重复包含 | `File included multiple times` | `IniHandler.cpp` |
+| INI 输入/输出绑定冲突 | `may overlap as input ... and output ...` | `IniHandler.cpp` / `BindHazards.cpp` |
+| 缓冲区扩容字节数溢出 | `Buffer resize exceeds the supported byte width in` | `IniHandler.cpp` |
+| `reuse_unchanged` 目标或源不合要求 | `reuse_unchanged requires a full oD copy to a named custom resource` | `CommandList.cpp` |
+| 池范围复制语法/等长/重叠告警 | `A pool range requires...` / `Pool range sizes differ` / `Overlapping pool ranges wrap onto each other` | `CommandList.cpp` |
 
 ---
 

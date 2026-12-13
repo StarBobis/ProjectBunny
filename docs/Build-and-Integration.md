@@ -18,18 +18,22 @@
 
 | 路径 | 内容 |
 | --- | --- |
-| [`CMakeLists.txt`](../CMakeLists.txt) | 顶层工程定义（项目名 `3DMigotoDX12`，版本 `1.3.16`） |
-| [`CMakePresets.json`](../CMakePresets.json) | 6 个配置预设：Ninja 的 x64 Debug/Release 与 Win32 Debug/Release，另有 MSBuild（VS 17 2022）的 x64 Debug/Release |
+| [`CMakeLists.txt`](../CMakeLists.txt) | 顶层工程定义（项目名 `3DMigotoDX12`，版本 `1.3.16`，共 41 行） |
+| [`CMakePresets.json`](../CMakePresets.json) | 6 个配置预设（Ninja 的 x64/Win32 Debug/Release、MSBuild VS 17 2022 的 x64 Debug/Release）与 2 个构建预设（`default`、`release`） |
 | [`cmake/`](../cmake/) | `CompilerOptions.cmake`、`FindNektra.cmake`、`GenerateDX11Version.cmake` |
 | [`src/`](../src/) | 各运行时源码：`DirectX11`、`DirectX12`、`DirectXGI`、`D3DCompiler_46`、`D3DCompiler`、`D3D_Shaders`、`BinaryDecompiler`、`HLSLDecompiler`、`common` |
 | [`3rdparty/`](../3rdparty/) | `Nektra`（预编译）、`pcre2`、`DirectXTK`、`DirectXTex`、`MinHook`、`ReShade`、`crc32c-hw-1.0.5`（源码编译） |
 | [`third_party/dxc/`](../third_party/dxc/) | 官方 DXC 运行时投放（`dxcompiler.dll` + `dxil.dll`），见 [`README.md`](../third_party/dxc/README.md) |
+| [`resources/`](../resources/) | 嵌入 DX11 资源的字体等资产（`fonts/couriersmall.spritefont`） |
 | [`config/d3dx.ini`](../config/d3dx.ini) | 出厂配置模板（DX12 版） |
 | [`Dependencies/`](../Dependencies/) | DX11 侧模板 `d3dx.ini` 与 `d3dcompiler_47.dll` 参考件 |
-| [`scripts/`](../scripts/) | 构建、部署、发布、文档与测试脚本 |
+| [`examples/`](../examples/) | DX12 模组移植示例（如 `eldreda-dx12-port`、`remielle-racequeen-dx12-port`） |
+| [`scripts/`](../scripts/) | 构建、部署、发布、文档、MCP 桥接与测试脚本（含 `scripts/unity/`） |
+| [`projectbunny-dx11-mcp.zip`](../projectbunny-dx11-mcp.zip) | 面向用户的 DX11 MCP 技能分发包 |
 | [`build_config.json`](../build_config.json) | 开发部署目标表 |
 | [`usage/`](../usage/) | VitePress 2 用户文档站 |
 | [`docs/`](../docs/) | 仓库内部文档（本文件所在目录） |
+| [`AGENTS.md`](../AGENTS.md) | 仓库级工程约定（DX11 上游同步、DX12 规范、构建与日志约定） |
 | [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) | 文档站 CI |
 | [`模拟环境/`](../模拟环境/) | DX11 代理加载宿主等测试宿主源码 |
 
@@ -42,7 +46,10 @@
 | `dxgi` | `dxgi.dll` | SHARED | C++17 | DXGI 包装器（`CreateDXGIFactory*` 等） |
 | `D3DCompiler_46` | `d3dcompiler_47.dll` | SHARED | C++17 | D3DCompiler 包装器，输出名沿用 `_47` |
 | `BinaryDecompiler` | — | STATIC | C++17 | DXBC 反汇编/反射，供 DX11 链接 |
-| `DirectXTK` | — | STATIC | C++17 | 文本/精灵渲染，供 DX11 链接 |
+| `DirectXTK` | — | STATIC | C++17 | 文本/精灵/DDS 读取/音频，供 DX11 链接（DX12 仅包含其头文件） |
+| `DirectXTex` | — | STATIC | C++17 | 多 mip/数组/立方体 DDS 抓取与编解码，供 DX11/DX12 链接 |
+| `minhook` | — | STATIC | C17 | 轻量 Hook 库，供 DX11 与 DX12 TIMING 构建链接 |
+| `pcre2-8-static` | — | STATIC | C17 | PCRE2 10.49（含 SLJIT）静态库，供 DX11/DX12 ShaderRegex 链接 |
 | `crc32c` | — | STATIC | C++17 | CRC32C 硬件实现，供 DX11/DX12 链接 |
 | `D3D_Shaders` | `D3D_Shaders.exe` | EXE | C++17 | 离线着色器汇编/反汇编工具 |
 | `dxc`（非 CMake 目标） | `dxcompiler.dll` + `dxil.dll` | 预编译投放 | — | DX12 `[CustomShaderX]` 的 SM6 运行时编译器 |
@@ -66,21 +73,21 @@
 
 **DX11（`d3d11.dll`）** — [`src/DirectX11/CMakeLists.txt`](../src/DirectX11/CMakeLists.txt)
 
-- 链接：`BinaryDecompiler`、`DirectXTK`、`Nektra::NktHookLib`、`crc32c`、`XINPUT9_1_0.lib`、`d3dcompiler.lib`、`DXGI.lib`、`Shlwapi.lib`、`Dbghelp.lib`，以及源码静态构建的 `pcre2-8-static`、`DirectXTex` 和 `minhook`。
-- 直接编译进目标（而非链接库）的共享源文件：[`src/common/iid.cpp`](../src/common/iid.cpp)、[`src/common/ini_parser_lite.cpp`](../src/common/ini_parser_lite.cpp)、[`src/common/util.cpp`](../src/common/util.cpp)、[`src/D3D_Shaders/Assembler.cpp`](../src/D3D_Shaders/Assembler.cpp)、[`src/D3D_Shaders/SignatureParser.cpp`](../src/D3D_Shaders/SignatureParser.cpp)、[`src/HLSLDecompiler/DecompileHLSL.cpp`](../src/HLSLDecompiler/DecompileHLSL.cpp)。
+- 链接：`BinaryDecompiler`、`DirectXTK`、`DirectXTex`、`minhook`、`pcre2-8-static`、`Nektra::NktHookLib`、`crc32c`、`XINPUT9_1_0.lib`、`d3dcompiler.lib`、`DXGI.lib`、`Shlwapi.lib`、`Dbghelp.lib`、`Advapi32.lib`。
+- 直接编译进目标（而非链接库）的共享与第三方源文件：[`src/common/iid.cpp`](../src/common/iid.cpp)、[`src/common/ini_parser_lite.cpp`](../src/common/ini_parser_lite.cpp)、[`src/common/ExpressionFunctions.cpp`](../src/common/ExpressionFunctions.cpp)、[`src/common/FrameRate.cpp`](../src/common/FrameRate.cpp)、[`src/common/util.cpp`](../src/common/util.cpp)、[`src/common/ShaderRegexMatch.cpp`](../src/common/ShaderRegexMatch.cpp)、[`src/common/ShaderRegexAssembly.cpp`](../src/common/ShaderRegexAssembly.cpp)、[`src/D3D_Shaders/Assembler.cpp`](../src/D3D_Shaders/Assembler.cpp)、[`src/D3D_Shaders/SignatureParser.cpp`](../src/D3D_Shaders/SignatureParser.cpp)、[`src/HLSLDecompiler/DecompileHLSL.cpp`](../src/HLSLDecompiler/DecompileHLSL.cpp)，以及 [`3rdparty/ReShade/hook.cpp`](../3rdparty/ReShade/hook.cpp) 与 [`3rdparty/ReShade/dll_log.cpp`](../3rdparty/ReShade/dll_log.cpp)。
 - 预处理器定义（关键项）：`MIGOTO_DX=11`、`CRC32C_STATIC=1`、`PCRE2_STATIC`、`PCRE2_CODE_UNIT_WIDTH=8`、`DX11_VERSION_GENERATED=1`、`_USRDLL`，以及来自 `set_target_common_definitions` 的 `UNICODE`/`_UNICODE`；Debug 额外 `_DEBUG_LAYER=1`（宏名带前导下划线）。
 - 导出面由 [`d3d11Wrapper.def`](../src/DirectX11/d3d11Wrapper.def) 固定：按序号导出 `D3D11CreateDevice`、`D3D11CreateDeviceAndSwapChain`、`D3DKMT*`、`OpenAdapter10*`、`D3D11Core*`、`D3D11On12CreateDevice`，另加非序号的 `CBTProc`（外部 Loader 入口）。
 - 链接期强制引用 `CreateDXGIFactory`（x64）或 `_CreateDXGIFactory@8`（x86），避免被优化掉。
-- MSVC 构建（Debug 与 Release **都是**）链接 `/MAP`，用于把崩溃 RVA 映射回函数名；条件是 `if(MSVC)`，不是 Debug 专属。
+- MSVC 构建（Debug 与 Release **都是**）编译加 `/Zi`、链接加 `/MAP` 与 `/OPT:NOICF`，用于保留各导出与包装函数独立入口地址，并将崩溃 RVA 映射回函数名。
 
 **DX12（`d3d12.dll`）** — [`src/DirectX12/CMakeLists.txt`](../src/DirectX12/CMakeLists.txt)
 
-- 链接：`Nektra::NktHookLib`、`crc32c`、`dxgi.lib`、`d3dcompiler.lib`、`windowscodecs.lib`、`ole32.lib`、`User32.lib`、`Gdi32.lib`、`comctl32.lib`、`Dwmapi.lib`、`Shlwapi.lib`、`dbghelp.lib`。
-- 共享源文件：[`src/common/ini_parser_lite.cpp`](../src/common/ini_parser_lite.cpp)（DX12 复用 DX11 的 INI 解析器）。
+- 链接：`DirectXTex`、`Nektra::NktHookLib`、`pcre2-8-static`、`crc32c`、`dxgi.lib`、`d3dcompiler.lib`、`bcrypt.lib`、`windowscodecs.lib`、`ole32.lib`、`XINPUT9_1_0.lib`、`User32.lib`、`Advapi32.lib`、`Gdi32.lib`、`comctl32.lib`、`Dwmapi.lib`、`Shlwapi.lib`、`dbghelp.lib`；`DX12_RELEASE_TIMING=ON` 时额外链接 `minhook`。
+- 共享源文件：[`src/DirectX11/DHash64Gpu.cpp`](../src/DirectX11/DHash64Gpu.cpp)、[`src/common/ShaderRegexMatch.cpp`](../src/common/ShaderRegexMatch.cpp)、[`src/common/ShaderRegexAssembly.cpp`](../src/common/ShaderRegexAssembly.cpp)、[`src/D3D_Shaders/Assembler.cpp`](../src/D3D_Shaders/Assembler.cpp)、[`src/D3D_Shaders/SignatureParser.cpp`](../src/D3D_Shaders/SignatureParser.cpp)、[`src/common/ini_parser_lite.cpp`](../src/common/ini_parser_lite.cpp)、[`src/common/ExpressionFunctions.cpp`](../src/common/ExpressionFunctions.cpp)、[`src/common/FrameRate.cpp`](../src/common/FrameRate.cpp)；`ModRuntime/DX12DdsLayout.cpp` 另加 `3rdparty/DirectXTK/Inc` 头文件搜索路径。
 - 预处理器定义：`MIGOTO_DX=12`、`_USRDLL`。
 - MSVC 附加开关：`/bigobj`（Debug 符号超出默认 COFF 段上限）、Release 追加 `/Gw` 与 `/Zc:inline`。
 - 导出面由 [`d3d12Wrapper.def`](../src/DirectX12/d3d12Wrapper.def) 固定：`D3D12CreateDevice`、`D3D12GetDebugInterface`、`D3D12GetInterface`、`D3D12CreateRootSignatureDeserializer` 等按序号 `@99`–`@117` 导出，另加 `CBTProc`。
-- `DX12_RELEASE_TIMING=ON` 时额外编译 [`Core/Diag/DX12CrashReport.cpp`](../src/DirectX12/Core/Diag/DX12CrashReport.cpp)（崩溃自诊断）。
+- `DX12_RELEASE_TIMING=ON` 时额外编译 [`Core/Diag/DX12CrashReport.cpp`](../src/DirectX12/Core/Diag/DX12CrashReport.cpp)（崩溃自诊断）并链接 `minhook`。
 
 **DXGI（`dxgi.dll`）** — [`src/DirectXGI/CMakeLists.txt`](../src/DirectXGI/CMakeLists.txt)
 
@@ -106,8 +113,11 @@
 | 库 | 形态 | 说明 |
 | --- | --- | --- |
 | `Nektra`（`NktHookLib`） | 预编译 `.lib`（x86/x64 × Debug/Release） | [`cmake/FindNektra.cmake`](../cmake/FindNektra.cmake) 按 `CMAKE_SIZEOF_VOID_P` 与配置选择；头文件缺失时只警告不报错 |
-| `pcre2` | 10.49 源码静态构建 | 包含 SLJIT，源码归档位于 `3rdparty/pcre2`，配置时从本地解包 |
-| `DirectXTK` | 源码编译 | 仅 DX11 链接，提供 `SpriteBatch`、DDS 读取和工具包音频模块，着色器由 Windows SDK 的 FXC 编译 |
+| `pcre2` | 10.49 源码静态构建 | 包含 SLJIT（`PCRE2_SUPPORT_JIT=ON` 强制开启），源码归档位于 `3rdparty/pcre2`，配置时从本地解包，供 DX11/DX12 链接 |
+| `DirectXTK` | 源码编译 | DX11 链接（`SpriteBatch`、DDS 读取、音频，着色器由 Windows SDK 的 FXC 编译）；DX12 仅引用 `Inc` 头文件 |
+| `DirectXTex` | 源码编译 | DX11 与 DX12 共用（多 mip/数组/立方体 DDS 抓取与编解码） |
+| `MinHook` | 源码编译 | DX11 链接，DX12 仅 `DX12_RELEASE_TIMING=ON` 时链接 |
+| `ReShade` | 源码直接编入 DX11 | `3rdparty/ReShade/hook.cpp` 与 `dll_log.cpp` |
 | `crc32c-hw-1.0.5` | 源码编译 | DX11 与 DX12 共用 |
 
 ---
@@ -116,10 +126,10 @@
 
 ### 2.1 CMake 结构
 
-顶层 [`CMakeLists.txt`](../CMakeLists.txt)（共 38 行）节选：
+顶层 [`CMakeLists.txt`](../CMakeLists.txt)（共 41 行）节选：
 
 ```cmake
-# 节选自顶层 CMakeLists.txt（该文件共 38 行）
+# 节选自顶层 CMakeLists.txt（该文件共 41 行）
 cmake_minimum_required(VERSION 3.20)
 project(3DMigotoDX12 VERSION 1.3.16 ...)   # 省略 DESCRIPTION / LANGUAGES
 include(CTest)                     # 提供 BUILD_TESTING（默认 ON）
@@ -171,7 +181,7 @@ DX12 目标在自己的 `CMakeLists.txt` 内以 `target_compile_features(DirectX
 - `ERROR: CMake not found.` / `ERROR: Ninja not found.`
 - `ERROR: Cannot locate Visual Studio with VC tools (vswhere + fallback scan both failed).`
 
-生成器固定为 `Ninja`（脚本不读 `CMakePresets.json`）。`CMakePresets.json` 是给 IDE / 手工使用准备的等价预设：
+生成器固定为 `Ninja`（脚本不读 `CMakePresets.json`）。`CMakePresets.json` 是给 IDE / 手工使用准备的 6 个配置预设（含 2 个构建预设 `default` 与 `release`；注意 `msvc-debug-x64` / `msvc-release-x64` 使用多配置 `Visual Studio 17 2022` 生成器，其预设里的 `CMAKE_BUILD_TYPE` 不决定构建配置，构建时需显式传 `--config Debug|Release`）：
 
 ```powershell
 cmake --preset release          # Ninja，build/x64/release
@@ -203,10 +213,12 @@ cmake --build --preset release
 | --- | --- | --- |
 | `BUILD_TESTING` | ON（由 `include(CTest)` 提供） | 是否注册 CTest 与构建测试可执行文件 |
 | `DX12_RELEASE_TIMING` | OFF | 在非 Debug 构建里启用**诊断日志（写文件/写线程）与崩溃自诊断**；计时探针与 F11 剖面 HUD 不受此开关控制 |
-| `DX12_AUDIT_TESTS` | OFF | 构建 DX12 审计可执行文件（需 `BUILD_TESTING=ON`） |
+| `DX12_AUDIT_TESTS` | OFF | 构建 DX12 审计可执行文件（4 个目标、最多 51 项 CTest，需 `BUILD_TESTING=ON`） |
 | `DX11_AUDIT_ASAN_LOCKS` | OFF | 用 AddressSanitizer 插桩锁清理回归（仅 MSVC x64） |
 | `DX11_AUDIT_ASAN_DECOMPILER` | OFF | 用 AddressSanitizer 插桩反编译器越界回归（仅 MSVC x64） |
 | `DX11_VERSION_TAG` | 空（缓存变量） | 覆盖 DX11 版本资源的 tag 来源 |
+| `NEKTRA_DIR` | `${CMAKE_SOURCE_DIR}/3rdparty/Nektra` | 覆盖 `FindNektra.cmake` 查找 `NktHookLib` 头文件与预编译 `.lib` 的目录 |
+| `PCRE2_SUPPORT_JIT` | ON（`FORCE`） | `3rdparty/pcre2/CMakeLists.txt` 强制开启 ShaderRegex SLJIT 支持 |
 
 `DX12_RELEASE_TIMING` 的三个后果：定义 `DX12_RELEASE_TIMING`、把 `Core/Diag/DX12CrashReport.cpp` 加入目标、以及让 `DX12DiagLog::Open()` 真正打开日志文件并起写线程。
 
@@ -263,7 +275,7 @@ build/cmake-<platform>-<config>[-timing]      # 例如 build/cmake-x64-release�
 6. **构建**：`cmake --build <buildDir> --target <targets>`。目标集合为
    - 默认：`DirectX12`
    - `-ReleasePackage`：`DirectX11 DirectX12 D3DCompiler_46`
-7. **收集产物**：从**构建树**复制 `src/DirectX11/d3d11.dll`、`src/DirectX12/d3d12.dll`、`src/D3DCompiler_46/d3dcompiler_47.dll`、`src/DirectXGI/dxgi.dll` 到 `x64/<Config>`（Win32 时为 `x32/<Config>`）。源路径 `<buildDir>/src/<Target>/<dll>` 与生成脚本里的 `TARGET_FILE` 一致；**只复制存在的文件**，缺失不报错。
+7. **收集产物**：先对**必需产物**做存在性检查（`-ReleasePackage` 要求 `src/DirectX11/d3d11.dll`、`src/DirectX12/d3d12.dll`、`src/D3DCompiler_46/d3dcompiler_47.dll` 全部存在，常规模式要求 `src/DirectX12/d3d12.dll` 存在，缺失直接 `Write-Error` 并 `exit 1`）；随后将构建树中存在的 `d3d11.dll`、`d3d12.dll`、`d3dcompiler_47.dll`、`dxgi.dll` 复制到 `x64/<Config>`（Win32 时为 `x32/<Config>`）。源路径 `<buildDir>/src/<Target>/<dll>` 与生成脚本里的 `TARGET_FILE` 一致。
 8. **部署与启动**：仅 `-Platform x64` 且非 `-ReleasePackage` 时执行，见第 4 节。
 
 > `dxgi` 目标不在任何脚本的目标集合里，因此 `dxgi.dll` 在上述流程中不会被构建，也就不会被复制到 `x64/<Config>`。需要该产物时须手工 `cmake --build <buildDir> --target dxgi`。
@@ -275,7 +287,7 @@ build/cmake-<platform>-<config>[-timing]      # 例如 build/cmake-x64-release�
 | [`scripts/build_release_x64.ps1`](../scripts/build_release_x64.ps1) | `Release` + `x64` 的日常构建，转调 `build-cmake.ps1` |
 | [`scripts/build_release.ps1`](../scripts/build_release.ps1) | 默认 x64 Release 的兼容入口，转调上一个脚本 |
 | [`scripts/build_release_timing_x64.ps1`](../scripts/build_release_timing_x64.ps1) | `Release` + `DX12_RELEASE_TIMING=ON`，用于在优化构建里读热路径分阶段计时 |
-| [`scripts/build_release_dx11_x64.ps1`](../scripts/build_release_dx11_x64.ps1) | **只**构建 DX11 Release DLL，不部署、不启动游戏；默认构建目录 `build\dx11-release-x64`，显式传 `-DBUILD_TESTING=OFF`。产物留在构建树内，**不复制**到 `x64\Release` |
+| [`scripts/build_release_dx11_x64.ps1`](../scripts/build_release_dx11_x64.ps1) | **只**构建 DX11 Release DLL，不部署、不启动游戏；支持 `-BuildDirectory`（默认 `build\dx11-release-x64`）与 `-Parallel`（1–128，默认 `6`），显式传 `-DBUILD_TESTING=OFF`。通过 `vswhere` 找 MSVC，且要求 `cmake`/`ninja` 在 `PATH` 中；产物留在构建树内，**不复制**到 `x64\Release` |
 
 `build_release_timing_x64.ps1` 与普通 Release 一样会覆盖已部署的 `d3d12.dll`，且计时插桩本身有开销：只能用它读分阶段数据，不能拿它测帧率；测完要回到 `build_release_x64.ps1` 重建干净的 Release。
 
@@ -285,7 +297,7 @@ TIMING 的 PDB 同理：PDB 也在构建树内（`TARGET_PDB = src\DirectX12\d3d
 
 ### 3.3 清理
 
-[`scripts/clean_build_result.ps1`](../scripts/clean_build_result.ps1) 删除仓库内的：`build`、`CMakeFiles`、`CMakeCache.txt`、`cmake_install.cmake`、`build-debug-current.log`、`build-last.log`，以及 `x64`（除非传 `-KeepOutput`）。
+[`scripts/clean_build_result.ps1`](../scripts/clean_build_result.ps1) 删除仓库内的：`build`、`CMakeFiles`、`CMakeCache.txt`、`cmake_install.cmake`、`build-debug-current.log`、`build-last.log`，以及 `x64`（除非传 `-KeepOutput`）；注意该脚本**不会**清理 Win32 产物目录 `x32`。
 
 脚本带路径护栏：任何不在项目根之下的目标路径直接抛错拒绝删除；`-WhatIf` 只打印不删除。
 
@@ -334,10 +346,10 @@ TIMING 的 PDB 同理：PDB 也在构建树内（`TARGET_PDB = src\DirectX12\d3d
 | 字段 | 缺失时的默认 | 说明 |
 | --- | --- | --- |
 | `TargetExe` | 空 | 目标可执行文件绝对路径；为空表示不启动游戏 |
-| `WorkingDirectory` | `Split-Path -Parent TargetExe` | 启动工作目录 |
+| `WorkingDirectory` | 属性缺失时取 `Split-Path -Parent TargetExe`；写为空字符串 `""` 时保持为空 | 启动工作目录 |
 | `LaunchArguments` | 空 | 传给 `Start-Process` 的参数 |
-| `CopyToTargetDirectory` | `true` | 是否复制 `d3d12.dll` |
-| `CopyToTargetDirectoryPath` | 空 | 主复制目录；为空且有 `TargetExe` 时取其所在目录 |
+| `CopyToTargetDirectory` | `true` | 是否复制 `d3d12.dll` 到主复制目录（注意：`ExtraCopyToTargetDirectoryPaths` 在 `CopyToTargetDirectory = false` 但 `LaunchGame = true` 时仍会被复制） |
+| `CopyToTargetDirectoryPath` | 空 | 主复制目录；为空且有 `TargetExe` 时取其所在目录；两者都为空时整个部署/启动流程提前返回 |
 | `ExtraCopyToTargetDirectoryPaths` | 空 | 额外复制目录数组 |
 | `LaunchGame` | `true` | 是否在部署后启动游戏 |
 | `Notice` | — | 仅供人阅读的备注，脚本不解析 |
@@ -389,10 +401,10 @@ DX11 与 DX12 的 `d3dx.ini` 查找规则不同：
 
 | 开关 | 说明 |
 | --- | --- |
-| `-Version X.Y.Z` | 显式指定版本；省略时自动把发布仓库上最新的 `vX.Y.Z` 的 patch 加一；首次发布必须显式传 `-Version` |
+| `-Version X.Y.Z` | 显式指定版本；省略时查询 `releases?per_page=100` 取最大的 `vX.Y.Z`（不区分 draft/prerelease）并把 patch 加一；首次发布必须显式传 `-Version` |
 | `-Token` | GitHub Token；优先级为 `-Token` → `GITHUB_TOKEN` → `GH_TOKEN` → Windows Git Credential Manager |
 | `-SkipBuild` | 跳过本地构建，复用 `x64\Release` 中已有产物 |
-| `-PackageOnly` | 只本地打包，不创建 Release；**需要**同时给 `-Version` |
+| `-PackageOnly` | 只本地打包，不创建 Release；**需要**同时给 `-Version`，但仍会检查 `main` 分支并执行 `git fetch origin main` 与落后校验 |
 
 ### 5.2 前置检查
 
@@ -408,7 +420,7 @@ DX11 与 DX12 的 `d3dx.ini` 查找规则不同：
 
 发布 zip 为**扁平布局**（`ProjectBunny-PACKAGE-vX.Y.Z.zip`），内容：
 
-`d3d11.dll`、`d3dcompiler_47.dll`、`d3d12.dll`、`dxcompiler.dll`、`dxil.dll`、`LICENSE.txt`、`d3dx.ini`（取自 [`config/d3dx.ini`](../config/d3dx.ini)），以及存在时的 `dxc-LICENSE.TXT`。
+`d3d11.dll`、`d3dcompiler_47.dll`、`d3d12.dll`、`dxcompiler.dll`、`dxil.dll`、`LICENSE.txt`、`DirectXTK-LICENSE.txt`、`DirectXTex-LICENSE.txt`、`MinHook-LICENSE.txt`、`ReShade-LICENSE.txt`、`PCRE2-LICENSE.txt`、`d3dx.ini`（取自 DX12 模板 [`config/d3dx.ini`](../config/d3dx.ini)），以及存在时的 `dxc-LICENSE.TXT`。
 
 同时生成 `build/Manifest.json`，包含 `version`、`configuration`（`Release`）、`architecture`（`x64`）、每个文件的 `sha256` 与 `source_commit`。打包时会对 `.dll`/`.exe` 校验 PE 头与 AMD64 machine 字段；校验和不冒充上游签名格式。
 
@@ -423,6 +435,8 @@ DX11 与 DX12 的 `d3dx.ini` 查找规则不同：
 | 日志 | 产生者 | 位置 | 何时存在 |
 | --- | --- | --- | --- |
 | `d3d11_log.txt` | DX11 运行时 | `d3d11.dll` 所在目录 | 依 `[Logging]` 配置；`log_level = disabled/warning/info/debug`（大小写不敏感），缺失、为空或非法时才回退到旧的 `calls`/`debug` 组合。文件以 `"w"` 模式打开，**每次启动都会覆盖**，DX11 侧没有轮转 |
+| `CrashDumps\dx11_crash_*.txt` / `.dmp` | DX11 崩溃自诊断 | `d3d11.dll` 所在目录的 `CrashDumps\`（不可写时回退 `%TEMP%\3Dmigoto-DX11-CrashDumps`） | `[Logging] crash_dump` 默认 `1` 时未处理异常触发（若开启旧式 `crash = 1` 则抑制） |
+| `hooks_log.txt` | DX11 ReShade Hook 层 | 进程工作目录 | ReShade 挂钩路径（`3rdparty/ReShade/dll_log.cpp`）启用日志时生成 |
 | `d3d12_log.txt` | DX12 运行时 | `d3d12.dll` 所在目录 | **仅 TIMING 构建**写日志文件；普通 Release 不写文件，聚合/写线程只在 HUD 打开时按需启动 |
 | `d3d12_log_<tick>.txt` | DX12 运行时 | 同上 | TIMING 构建启动时把上一份 `d3d12_log.txt` 复制留存 |
 | `d3d12_log.jsonl` | — | 部署目录 | 仓库内没有生成该文件的代码路径；只被部署脚本轮转（见[待确认事项](#11-待确认事项)） |
@@ -462,7 +476,7 @@ TIMING 构建启动时（[`DX12DiagLog::Open()`](../src/DirectX12/Core/Diag/DX12
 - 崩溃自诊断仅在 `DX12_RELEASE_TIMING=ON` 时编入。报告写入 `d3d12_crash_<stamp>.txt`，minidump 写入 `d3d12_crash_<stamp>.dmp`，两者都在 `d3d12.dll` 所在目录。
 - 崩溃报告的符号化依赖**本地 PDB**（dbghelp 守卫会关闭符号服务器），因此 TIMING 部署必须连 PDB 一起复制；缺 PDB 时报告只记录模块 + 偏移。
 - DX11 与 DX12 的帧分析输出目录同名规则：`FrameAnalysis-%Y-%m-%d-%H%M%S`，位于 DLL 所在目录。DX12 在目录内另写 `log.jsonl`。
-- DX12 的 F9 着色器抓取写入 `d3d12.dll` 所在目录下的 **`ShaderFixes`**（[`GetShaderFixesDirectory()`](../src/DirectX12/ShaderTools/DX12ShaderDump.cpp)），内含 `<hash>-<stage>.bin`、`<hash>-<stage>.asm.txt`、`ShaderAnalysis.txt`、`PsoResourceSummaryDX12.txt`、`ShaderUsage.txt`、`pso_log.txt`。
+- DX12 的 F9 着色器抓取目录由 [`DX12GetShaderFixesDirectory()`](../src/DirectX12/ModRuntime/DX12ModRuntimeLoad.cpp)（声明见 [`Config/DX12ShaderDirectory.h`](../src/DirectX12/Config/DX12ShaderDirectory.h)）决定：遵循 `[Rendering] override_directory`（省略时默认 `<d3dx.ini 所在目录>\ShaderFixes`，显式设为空字符串则禁用文件匹配/抓取），内含 `<hash>-<stage>.bin`、`<hash>-<stage>.asm.txt`、`ShaderAnalysis.txt`、`PsoResourceSummaryDX12.txt`、`ShaderUsage.txt`、`pso_log.txt`。
 - 部署脚本在复制 DLL 前会删除目标目录下的 `ShaderDumpDX12` 目录；当前 DX12 源码里没有生成该目录的代码路径（着色器抓取写的是 `ShaderFixes`），见[待确认事项](#11-待确认事项)。
 
 ### 6.5 读取与分析
@@ -474,13 +488,11 @@ Get-Content .\d3d12_log.txt -Tail 200
 Select-String -Path .\d3d12_log.txt -Pattern 'failed|unsupported|warning|error' | Select-Object -Last 50
 ```
 
-[`scripts/analyze-dx12-log.ps1`](../scripts/analyze-dx12-log.ps1) 汇总帧时间线、PreSkin 缓存命中率、API 墙钟 TOP15、Create original/record 拆分与热路径单次开销（`-Watch` 额外盯三个优化相关桶）：
+[`scripts/analyze-dx12-log.ps1`](../scripts/analyze-dx12-log.ps1) 用于离线汇总帧时间线与 API 桶（依赖 `rg`）。脚本默认日志路径写死为 `D:\SSMTCacheFolder\3Dmigoto\ZZMIDX12\d3d12_log.txt`，与常用路径 `D:\MMTCacheFolder\...` 不同，**必须用 `-Log` 显式指定**；此外脚本正则仍按早期未加引号的 `key=value` 与旧 `preskin_bind_cache` 编写，与当前 `DX12Diag.h` `WriteDirect` 的 JSON 键值对输出存在格式漂移（见[待确认事项](#11-待确认事项)）。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\analyze-dx12-log.ps1 -Log 'D:\MMTCacheFolder\3Dmigoto\ZZMIDX12\d3d12_log.txt'
 ```
-
-脚本默认日志路径写死为 `D:\SSMTCacheFolder\3Dmigoto\ZZMIDX12\d3d12_log.txt`，与实际常用路径 `D:\MMTCacheFolder\...` 不同，**必须用 `-Log` 显式指定**。该脚本依赖 `rg`（ripgrep）。
 
 ---
 
@@ -488,56 +500,92 @@ powershell -ExecutionPolicy Bypass -File scripts\analyze-dx12-log.ps1 -Log 'D:\M
 
 ### 7.1 CTest 注册项
 
-顶层 `include(CTest)` 打开 `BUILD_TESTING`。DX11 子工程在 `BUILD_TESTING=ON` 时注册以下测试：
+顶层 `include(CTest)` 打开 `BUILD_TESTING`。DX11 子工程（[`src/DirectX11/CMakeLists.txt`](../src/DirectX11/CMakeLists.txt)）在 `BUILD_TESTING=ON` 时共注册 **20** 项 CTest：
 
-| 测试名 | 命令 | 超时 |
+| 测试名 | 命令 / 说明 | 超时 / 条件 |
 | --- | --- | --- |
 | `dx11_legacy_version_regression` | `dx11_legacy_version_regression` | 默认 |
-| `dx11_version_generator_regression` | `scripts/test-dx11-version.py --source-root <root> --work-dir build/version-generator-regression` | 默认；**仅当同时找到 Python3 与 Git 时注册** |
-| `dx11_upstream_regression` | `dx11_upstream_regression` | 60 秒 |
+| `dx11_version_generator_regression` | `scripts/test-dx11-version.py --source-root <root> --work-dir build/version-generator-regression` | 需找到 Python3 与 Git |
+| `dx11_upstream_regression` | `dx11_upstream_regression`（全量主回归） | 60 秒 |
+| `dx11_shader_filter_context_swap` | `dx11_upstream_regression --audit-item Shader-filter-context-swap` | 默认 |
+| `dx11_ini_expression_regression` | `dx11_upstream_regression --ini-expressions` | 默认 |
+| `dx11_slot_bindings` | `dx11_upstream_regression --slot-bindings` | 默认 |
+| `dx11_toolkit_audio` | `dx11_toolkit_audio`（DirectXTK 音频独立回归） | 默认 |
+| `dx11_user32_hooks` | `dx11_upstream_regression --user32-hooks` | 默认 |
 | `dx11_overlay_text_regression` | `dx11_upstream_regression --overlay-text` | 默认 |
 | `dx11_texture_match_regression` | `dx11_upstream_regression --texture-match` | 默认 |
 | `dx11_texture_match_hooked_regression` | `dx11_upstream_regression --texture-match-hooked` | 默认 |
 | `dx11_proxy_smoke` | `dx11_proxy_smoke <DirectX11.dll 路径> <当前二进制目录>` | 30 秒 |
+| `dx11_apmi_producer_regression` | `dx11_apmi_producer_regression`（APMI 生产者采集回归） | 15 秒；**仅 x64** |
+| `dx11_crash_diagnostics_regression` | `scripts/test-dx11-crash.py <dx11_crash_diagnostics_host> <build/crash-regression>` | 55 秒；需 Python3 |
+| `dx11_mcp_regression` | `scripts/test-dx11-mcp.py <dx11_proxy_smoke> <DirectX11.dll>` | 55 秒；需 Python3 |
+| `dx11_mcp_provenance_regression` | `scripts/test-dx11-mcp.py --provenance ...` | 55 秒；需 Python3 |
+| `dx11_mcp_monitor_regression` | `scripts/test-dx11-mcp.py --monitor ...` | 55 秒；需 Python3 |
+| `dx11_mcp_map_reload_regression` | `scripts/test-dx11-mcp.py --map-reload ...` | 55 秒；需 Python3 |
+| `dx11_mcp_multi_target_regression` | `scripts/test-dx11-mcp.py --multi-target ...` | 55 秒；需 Python3 |
+| `dx11_mcp_alternating_devices_regression` | `scripts/test-dx11-mcp.py --alternating ...` | 35 秒；需 Python3 |
 
-`dx11_upstream_regression` 的做法是**复用生产源码**：它取 `DirectX11` 目标的 `SOURCES` 属性，剔除 `.def` 与 `DLLMainHook.cpp`，把需要观测私有状态的实现单元换成对应的 `tests/*_audit_regression.cpp`（通过 `OBJECT_DEPENDS` 保证生产文件变更会触发重编），再挂上 117 个 `tests/` 回归源文件。该目标复用 `DirectX11` 的 include 路径、链接库与预处理定义（`$<TARGET_GENEX_EVAL:...>`）。因此它覆盖的是真实解析/全局/资源生命周期，而不是用 mock 替换生产依赖。
+`dx11_upstream_regression` 的做法是**复用生产源码**：它取 `DirectX11` 目标的 `SOURCES` 属性，剔除 `.def` 与部分需观测私有状态的实现单元，换成对应的 `tests/*_audit_regression.cpp`（通过 `OBJECT_DEPENDS` 保证生产文件变更触发重编），再挂上 **119** 个 `tests/` 回归源文件，并复用 `DirectX11` 的 include 路径、链接库与预处理定义（`$<TARGET_GENEX_EVAL:...>`）。因此它覆盖的是真实解析/全局/资源生命周期，而不是用 mock 替换生产依赖。
 
-配套的宿主可执行文件：
+配套的宿主与独立测试可执行文件：
 
 - `dx11_loader_test_host` — 由 [`模拟环境/src/dx11_sim_host.cpp`](../模拟环境/src/dx11_sim_host.cpp) 构建，用于在隔离目录中真实加载 `d3d11.dll`。
-- `dx11_proxy_smoke` — 校验代理导出与 Hook 路由。
+- `dx11_proxy_smoke` — 校验代理导出、Hook 路由，同时也作为 6 项 DX11 MCP Python 回归的工作负载。
 - `dx11_legacy_version_regression` — 以 `MIGOTO_DX=12` 编译，断言共享代码 [`src/common/version.h`](../src/common/version.h) 的版本标识仍是 `1.3.16` / 产品名 `3Dmigoto`，即 DX11 的生成版本头不会渗进非 DX11 代码路径。
+- `dx11_toolkit_audio` — 独立验证 DirectXTK 音频初始化与行为。
+- `dx11_crash_diagnostics_host`（`EXCLUDE_FROM_ALL`，由 `dx11_upstream_regression` 依赖）— 驱动 `CrashDiagnostics.cpp` 的隔离崩溃宿主，供 `dx11_crash_diagnostics_regression` 验证。
+- `dx11_apmi_producer_regression`（仅 x64）— 独立回归 `McpApmiProducer.cpp`。
 
 ### 7.2 DX12 审计测试
 
-`DX12_AUDIT_TESTS=ON`（且 `BUILD_TESTING=ON`）时额外构建 `dx12_shader_model_audit`，注册为 `dx12_shader_model_audit --audit-item F-201b`，超时 60 秒。它只解析着色器模型容器，不需要 D3D12 设备。
+`DX12_AUDIT_TESTS=ON`（且 `BUILD_TESTING=ON`）时在 [`src/DirectX12/CMakeLists.txt`](../src/DirectX12/CMakeLists.txt) 构建 **4 个**测试可执行文件，并注册最多 **51 项** CTest（48 项常规 + 3 项仅在 `DX12_RELEASE_TIMING=ON` 且找到 Python3 时注册）：
 
-> 日常构建脚本只构建 `DirectX12`（或 `DirectX11 DirectX12 D3DCompiler_46`），**不会**构建这些测试可执行文件。跑测试前需要单独构建测试目标。
+| 可执行文件 | 注册的 CTest 覆盖范围 | 说明 |
+| --- | --- | --- |
+| `dx12_runtime_audit`（输出到 `audit/`，POST_BUILD 自动复制 `dxcompiler.dll` + `dxil.dll`） | **43 项** CTest（含 `dx12_runtime_audit`、`dx12_json_fields`、`dx12_game_graphics_shaders`、`dx12_present_command_lists`、`dx12_gpu_draw_arguments`、`dx12_custom_compute_commands`、`dx12_hunting_descriptor_current`、`dx12_hunting_focus`、`dx12_shader_regex_runtime`、`dx12_dxil_shader_regex`、`dx12_dxil_patch_cache`、`dx12_skin_probe`、`dx12_persistent_rw_texture` 等） | 复用 `DirectX12` 生产源码（排除 `D3D12Proxy.cpp` 与 `.def`），针对 WARP 运行真实封装、队列、SM6 编译与缓存回归 |
+| `dx12_submitted_texture_layouts`（输出到 `audit/`） | **3 项** CTest（`dx12_submitted_texture_layouts`、`dx12_preexisting_texture_queue`、`dx12_texture_handoff_timeout`） | 针对已提交纹理布局跟踪与超时交接的独立回归 |
+| `dx12_shader_model_audit` | **1 项** CTest（`dx12_shader_model_audit --audit-item F-201b`） | 纯 C++ 着色器模型容器解析，不需 D3D12 设备 |
+| `dx12_mcp_live` | 常规 **1 项**（`dx12_analysis_options_capture`）；`DX12_RELEASE_TIMING=ON` 额外 **3 项**（`dx12_mcp_live`、`dx12_stage_gates`、`dx12_enhanced_frame_rtv`） | 真实加载 `d3d12.dll` 代理，由 `scripts/test-dx12-mcp.py` 与 `scripts/test-dx12-stage-gates.py` 串行驱动（需 Python3） |
 
-### 7.3 Python 脚本
+> 日常构建脚本只构建 `DirectX12`（或 `DirectX11 DirectX12 D3DCompiler_46`），**不会**构建这些测试可执行文件。跑测试前需要单独配置 `-DBUILD_TESTING=ON`（DX12 另加 `-DDX12_AUDIT_TESTS=ON`）并构建测试目标。
+
+### 7.3 Python 与辅助脚本
 
 | 脚本 | 作用 |
 | --- | --- |
-| [`scripts/test-dx11-version.py`](../scripts/test-dx11-version.py) | 在隔离的临时 Git 仓库里驱动真实的 CMake 生成器，验证版本生成规则（tag、dirty、祖先关系、格式校验） |
+| [`scripts/dx11-mcp.py`](../scripts/dx11-mcp.py) / [`scripts/dx11_mcp_monitor.py`](../scripts/dx11_mcp_monitor.py) | DX11 本机 stdio MCP 桥（29 个工具）与启动前共享内存监控 |
+| [`scripts/dx12-mcp.py`](../scripts/dx12-mcp.py) / [`scripts/dx12_minidump.py`](../scripts/dx12_minidump.py) | DX12 本机 stdio MCP 桥与无调试器 minidump 解析器 |
+| [`scripts/dx12-draw-plan.py`](../scripts/dx12-draw-plan.py) | DX12 F8 / Live Trace 离线绘制与依赖计划分析脚本 |
+| [`scripts/test-dx11-version.py`](../scripts/test-dx11-version.py) | 在隔离临时 Git 仓库中驱动 CMake 版本生成器，验证 tag/dirty/祖先关系/格式校验 |
 | [`scripts/test-dx11-version-reader.py`](../scripts/test-dx11-version-reader.py) | 在有界共享冲突下验证版本读取器 |
 | [`scripts/test-dx11-pool-flags.py`](../scripts/test-dx11-pool-flags.py) | 针对生产标志传播方法的 CPU 回归（在 x64 MSVC 开发者命令行中运行） |
 | [`scripts/test-dx11-resource-properties.py`](../scripts/test-dx11-resource-properties.py) | 用 WARP 真实资源验证生产 getter |
+| [`scripts/test-dx11-crash.py`](../scripts/test-dx11-crash.py) | 驱动 `dx11_crash_diagnostics_host` 验证崩溃 `.txt`/`.dmp` 生成 |
+| [`scripts/test-dx11-mcp.py`](../scripts/test-dx11-mcp.py) | 驱动 `dx11_proxy_smoke` 执行 6 组 DX11 MCP 回归 |
+| [`scripts/test-dx12-mcp.py`](../scripts/test-dx12-mcp.py) / [`scripts/dx12_test_texture_pool_keys.py`](../scripts/dx12_test_texture_pool_keys.py) | 驱动 `dx12_mcp_live` 执行 DX12 MCP / F8 / Pool / 回调 / 实时抓取回归 |
+| [`scripts/test-dx12-stage-gates.py`](../scripts/test-dx12-stage-gates.py) | 驱动 `dx12_mcp_live` 验证 `[DX12Gates]` 阶段门控 |
 | [`scripts/check-dx11-upstream.py`](../scripts/check-dx11-upstream.py) | 拉取 DX11 上游并报告基线之后的每个提交，输出 `build/upstream/dx11-check.json`；**只报告，不改生产代码，也不推进同步状态** |
+| [`scripts/unity/`](../scripts/unity/) | Unity 骨骼取证与 APMI palette 队列验证工具集（`ProjectBunnySkinningEvidence.cs`、`capture_apmi_palette_producer.py`、`match_palette_uploads.py`、`verify_apmi_palette_queue.py`） |
 
 `check-dx11-upstream.py` 首次运行会在 `build/upstream/XXMI-Libs-Package` 执行 `git clone --no-checkout`，随后 `fetch` 并用 `merge-base --is-ancestor` 校验基线仍是上游祖先。该脚本需要外网。
 
 ### 7.4 怎样跑
 
 ```powershell
-# 用 CMakePresets 的 x64 Release 配置生成测试目标
+# 用 CMakePresets 的 x64 Release 配置生成 DX11 测试目标（x64 下含 dx11_apmi_producer_regression）
 cmake --preset release
-cmake --build --preset release --target dx11_upstream_regression dx11_proxy_smoke dx11_loader_test_host
+cmake --build --preset release --target dx11_upstream_regression dx11_proxy_smoke dx11_loader_test_host dx11_apmi_producer_regression
 
-# 运行
+# 运行 DX11 CTest
 ctest --test-dir build/x64/release --output-on-failure
+
+# 若需同时构建并运行 DX12 审计测试，额外开启 -DDX12_AUDIT_TESTS=ON（含 TIMING 专项再加 -DDX12_RELEASE_TIMING=ON）
+cmake -S . -B build/dx12-audit -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DDX12_AUDIT_TESTS=ON
+cmake --build build/dx12-audit --target DirectX12 dx12_runtime_audit dx12_submitted_texture_layouts dx12_shader_model_audit dx12_mcp_live
+ctest --test-dir build/dx12-audit -R "^dx12_" --output-on-failure
 ```
 
-> 仓库脚本不提供"一键运行 CTest"的入口；上面的目录名来自 `CMakePresets.json`（`build/x64/release`）。仓库内部历史文档（如 [`DX11-Upstream-Sync.md`](DX11-Upstream-Sync.md)）使用的是 `build/dx11-upstream-en` 等自建目录，`usage/dx11/troubleshooting.md` 里写的 `build/dx11-dump-validation` 不由当前任何脚本生成——见[待确认事项](#11-待确认事项)。DLL 级宿主测试另有入口，见 7.5。
+> 仓库脚本不提供“一键运行全部 CTest”的入口；`build/x64/release` 来自 `CMakePresets.json`，仓库内部历史文档（如 [`DX11-Upstream-Sync.md`](DX11-Upstream-Sync.md)）使用的是 `build/dx11-upstream-en` 等隔离目录。DLL 级宿主测试另有入口，见 7.5。
 
 ### 7.5 模拟环境（DLL 级宿主测试）
 
@@ -545,18 +593,24 @@ ctest --test-dir build/x64/release --output-on-failure
 
 | 脚本 | 作用 |
 | --- | --- |
-| [`模拟环境/scripts/build.ps1`](../模拟环境/scripts/build.ps1) | 构建宿主工具，并记录 `build/host-build-info.json`（宿主源文件与宿主可执行文件的 SHA256） |
+| [`模拟环境/scripts/build.ps1`](../模拟环境/scripts/build.ps1) | 构建宿主工具与可选候选/业务构建（`-BuildCandidate`、`-BuildBusiness`、`-BuildDx12Compatibility`、`-Parallel`），并记录 `host-build-info.json` / `business-build-info.json`（SHA256 校验） |
+| [`模拟环境/scripts/toolchain.ps1`](../模拟环境/scripts/toolchain.ps1) | 探测并初始化模拟环境使用的 MSVC/CMake/Ninja 工具链（供其他脚本 dot-source） |
+| [`模拟环境/scripts/process.ps1`](../模拟环境/scripts/process.ps1) | 进程启动/超时/回收公共函数（供其他脚本 dot-source） |
 | [`模拟环境/scripts/run-tests.ps1`](../模拟环境/scripts/run-tests.ps1) | 针对指定候选 DLL 跑宿主用例；`-CandidateDll` **必填**，可选 `-BaselineDll` 做对比 |
 | [`模拟环境/scripts/run-full.ps1`](../模拟环境/scripts/run-full.ps1) | 跑完整回归矩阵（special + business），按 item id（`F-\d{3}` / `P-\d{2}`）选择 |
+| [`模拟环境/scripts/run-components.ps1`](../模拟环境/scripts/run-components.ps1) | 分量级回归（驱动 `dx11_proxy_component_host.exe` / `dx11_proxy_component_asan_host.exe`） |
+| [`模拟环境/scripts/run-dxgi-faults.ps1`](../模拟环境/scripts/run-dxgi-faults.ps1) | DXGI 故障注入用例（驱动 `dxgi_proxy_fault_host.exe`） |
 | [`模拟环境/scripts/self-test.ps1`](../模拟环境/scripts/self-test.ps1) | 环境自检 |
-| [`模拟环境/scripts/process.ps1`](../模拟环境/scripts/process.ps1) | 被上面脚本 dot-source 的进程管理公共函数 |
-| [`模拟环境/scripts/run-components.ps1`](../模拟环境/scripts/run-components.ps1) | 分量级回归 |
-| [`模拟环境/scripts/run-dxgi-faults.ps1`](../模拟环境/scripts/run-dxgi-faults.ps1) | DXGI 故障注入用例 |
+| [`模拟环境/scripts/build-plain-performance.ps1`](../模拟环境/scripts/build-plain-performance.ps1) | 构建无插桩的纯 Release 性能对照件 |
+| [`模拟环境/scripts/measure-ini-lookup.ps1`](../模拟环境/scripts/measure-ini-lookup.ps1) / [`模拟环境/scripts/snapshot-ini-lookup.ps1`](../模拟环境/scripts/snapshot-ini-lookup.ps1) | INI 查找微基准采样与基线快照 |
+| [`模拟环境/scripts/record-item.ps1`](../模拟环境/scripts/record-item.ps1) | 记录单项验证结果到 `模拟环境/validation/` |
+| [`模拟环境/scripts/test-fixture-isolation.ps1`](../模拟环境/scripts/test-fixture-isolation.ps1) | 验证夹具目录隔离性 |
+| [`模拟环境/scripts/encode-link-response.py`](../模拟环境/scripts/encode-link-response.py) | 辅助编码链接器/响应文件参数 |
 
 使用 x64 PowerShell 7。先运行 `模拟环境/scripts/build.ps1` 生成 `模拟环境/build/host-build-info.json`。如果宿主源码或可执行文件的 SHA256 发生变化，按脚本提示重新构建。
 
-- `run-tests.ps1` 要求 `-CandidateDll` 指向现有 DLL，并使用 `模拟环境/build/tools/` 下的 `dx11_sim_host.exe`、`dx11_existing_smoke.exe`、`dx11_fault_provider.dll`。
-- 运行 `run-full.ps1` 前，从仓库根目录执行 `./模拟环境/scripts/build.ps1 -BuildCandidate -BuildBusiness`，生成 `模拟环境/build/candidate/` 和 `business-build-info.json`。需要 DX12 兼容用例时追加 `-BuildDx12Compatibility`。
+- `run-tests.ps1` 要求 `-CandidateDll` 指向现有 DLL，并使用 `模拟环境/build/tools/` 下的 `dx11_sim_host.exe`、`dx11_existing_smoke.exe`、`dx11_fault_provider.dll` 等工具。
+- 运行 `run-full.ps1` 前，从仓库根目录执行 `./模拟环境/scripts/build.ps1 -BuildCandidate -BuildBusiness`，生成 `模拟环境/build/candidate/` 和 `business-build-info.json`（需要 DX12 兼容用例时追加 `-BuildDx12Compatibility`）。注意 `-BuildBusiness` 硬性要求 `py -3.11`（Python 3.11）以及 MSVC x64 AddressSanitizer 运行时 `clang_rt.asan_dynamic-x86_64.dll`（用于启用 `DX11_AUDIT_ASAN_LOCKS=ON` 与 `BUNNY_PROXY_ASAN=ON`）。
 
 `模拟环境/fixtures/`（INI 夹具）与 `模拟环境/validation/`（逐项验证记录）是这些用例的数据来源。
 
@@ -667,14 +721,13 @@ bun run docs:preview
 
 以下条目仍需通过编译、上游记录或目标游戏验证：
 
-1. **`build/dx11-dump-validation` 的来源**。[`usage/dx11/troubleshooting.md`](../usage/dx11/troubleshooting.md) 建议用该目录跑 CTest，但仓库内没有任何脚本生成它；`build_release_dx11_x64.ps1` 用的是 `build\dx11-release-x64`，`build-cmake.ps1` 用的是 `build\cmake-x64-release`。需要确认是历史目录名还是应改文档。
-2. **`dxgi.dll` 的定位**。目标存在、导出面完整，但既不在发布包内，也不被任何构建脚本构建。需确认它是保留的历史兼容件，还是应该进入发布流程。
-3. **`scripts/analyze-dx12-log.ps1` 的默认日志路径**。默认值 `D:\SSMTCacheFolder\3Dmigoto\ZZMIDX12\d3d12_log.txt` 与仓库常用的 `D:\MMTCacheFolder\3Dmigoto\ZZMIDX12` 不一致，需确认是笔误还是两套环境。
-4. **`d3d12_hook.log`**。构建脚本会轮转它，但仓库内没有产生该文件的代码路径，需确认它属于哪条链路（或已废弃）。
-5. **`ShaderDumpDX12`**。部署脚本会删除目标目录下的 `ShaderDumpDX12`，但当前 DX12 源码的着色器抓取写的是 `ShaderFixes`；需确认 `ShaderDumpDX12` 是历史遗留名还是仍有别的组件在写。
-6. **Win32 构建的完整度**。脚本、库选择与预设都支持 Win32，但发布链路固定 x64；本轮只做过 x64 的配置验证（未编译），未做过 Win32 配置或构建验证。
-7. **DX12 帧分析目录内的 `log.jsonl`** 与 `d3d12_log.jsonl` 是不同产物：前者由 F8 抓帧生成，后者被部署脚本轮转。两者同名不同源，需确认轮转规则是否需要区分。
-8. **顶层 `CMakeLists.txt` 的输出目录变量未生效**。`CMAKE_{RUNTIME,LIBRARY,ARCHIVE}_OUTPUT_DIRECTORY_Debug/Release` 用混合大小写后缀，CMake 按大写后缀查表，因此产物留在构建树。是否把后缀改成大写（让产物直接进 `x64/<Config>`）、还是删掉这三组变量，需要确认；本轮只做了配置验证，没有编译。
+1. **`dxgi.dll` 的定位**。目标存在、导出面完整，但既不在发布包内，也不被任何构建脚本构建。需确认它是保留的历史兼容件，还是应该进入发布流程。
+2. **`scripts/analyze-dx12-log.ps1` 与当前日志格式漂移**。脚本默认路径写死为 `D:\SSMTCacheFolder\3Dmigoto\ZZMIDX12\d3d12_log.txt`（与常用路径 `D:\MMTCacheFolder\...` 不同），正则匹配旧版未加引号的 `key=value` 与已移除的 `category=preskin_bind_cache`，且注释引用了不存在的 `docs/log-analysis-guide.md`。
+3. **`d3d12_hook.log`**。构建脚本会轮转它，但仓库内没有产生该文件的代码路径，需确认它属于哪条链路（或已废弃）。
+4. **`ShaderDumpDX12`**。部署脚本会删除目标目录下的 `ShaderDumpDX12`，但当前 DX12 源码的着色器抓取写的是 `[Rendering] override_directory`（默认 `ShaderFixes`）；需确认 `ShaderDumpDX12` 是历史遗留名还是仍有别的组件在写。
+5. **Win32 构建的完整度**。脚本、库选择与预设都支持 Win32（且 `clean_build_result.ps1` 不清理 `x32/`），但发布链路固定 x64；本轮只核对过源码配置，未执行 Win32 构建验证。
+6. **DX12 帧分析目录内的 `log.jsonl`** 与 `d3d12_log.jsonl` 是不同产物：前者由 F8 抓帧生成，后者被部署脚本轮转。两者同名不同源，需确认轮转规则是否需要区分。
+7. **顶层 `CMakeLists.txt` 的输出目录变量未生效**。`CMAKE_{RUNTIME,LIBRARY,ARCHIVE}_OUTPUT_DIRECTORY_Debug/Release` 用混合大小写后缀，CMake 按大写后缀查表，因此产物留在构建树。是否把后缀改成大写（让产物直接进 `x64/<Config>`）、还是删掉这三组变量，需要确认。
 
 ---
 

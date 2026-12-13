@@ -16,4 +16,8 @@ Changes take effect when the configuration is loaded or reloaded, even if the sa
 
 `show_warnings` controls warning notices and tones independently of file verbosity. A warning can therefore reach the file while screen warnings are disabled. Early INI parsing uses the new configuration's warning-display setting. Queue tests do not establish actual overlay rendering or audio behavior in a game.
 
+## Crash diagnostics (`crash_dump`)
+
+`[Logging] crash_dump` defaults to `1` (`true`). On an unhandled exception, a background worker writes `dx11_crash_<timestamp>_pid<PID>.txt` and `.dmp` to `CrashDumps\` next to `d3d11_log.txt` (falling back to `%TEMP%\3Dmigoto-DX11-CrashDumps` if unwritable). Setting `crash_dump = 0` disables this handler; setting the legacy interactive `crash = 1` option also suppresses `crash_dump` so the legacy handler keeps its existing semantics.
+
 Persistent settings remain saved at normal safe points and during explicit reload transactions. DLL detach does not run persistent-setting saves or stdio cleanup while the loader lock is held. Actual dynamic DLL unload behavior remains unverified by the regression executable.

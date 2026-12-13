@@ -38,7 +38,7 @@ drawindexed = 300, 0, 0
 
 数值匹配支持比较形式。资源 Hash 匹配范围过宽时，先加 draw 条件，不用碰运气的目录排序解决。
 
-使用 `match_indexed_draw` 时，需指定非零 `hash`、精确的 `match_first_index` 和非零的 `match_index_count`。可以额外限制实例数。着色器资源布局可用于选择贴图绑法。配合 `gpu_draw_gate` 时，贴图直绑准备失败会沿用游戏贴图，几何仍由 GPU 判定。
+使用 `match_indexed_draw` 时，需指定非零 `hash`、精确的 `match_first_index` 和非零的 `match_index_count`。可以额外限制实例数。若只需要替换贴图（例如仅写 `ps-tN = Resource...`），无需写 `handling = skip` 或显式 `drawindexed`，运行时会直接在保留原始绘制的前提下应用贴图 SRV 替换。着色器资源布局可用于选择贴图绑法。配合 `gpu_draw_gate` 时，贴图直绑准备失败会沿用游戏贴图，几何仍由 GPU 判定。
 
 ### 在命令列表中查询匹配
 

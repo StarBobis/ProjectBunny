@@ -7,9 +7,9 @@
 3. 打开 DLL 旁的 `FrameAnalysis-日期-时间`。
 4. 按 draw/dispatch 编号对照资源、绑定和着色器信息。
 
-按绘制导出资源时，只有 Present、没有提交 Draw 或 Dispatch 的插帧会延后本次 F8。若连续 8 次实际呈现都没有可捕获的绘制或派发，抓取会结束，`log.jsonl` 会记录 `FrameCaptureNoSubmittedWork`。测试呈现不计入这 8 次。
+按绘制导出资源时（启用了任一资源导出标志且未启用 `hold`），只有 Present、没有提交 Draw 或 Dispatch 的插帧会延后本次 F8。若连续 8 次实际呈现都没有可捕获的绘制或派发，抓取会结束，`log.jsonl` 会记录 `FrameCaptureNoSubmittedWork`。测试呈现不计入这 8 次。若未请求任何绘制资源导出标志，则在首个 Present 结束。
 
-F8 捕获一帧。默认导出该帧中已跟踪的资源。资源复制可能停顿，请预留磁盘空间。
+F8 捕获一帧，前提是 `[DX12Gates]` 的 `descriptor_history`（及从设备创建起持续有效的 SRV/UAV 视图记录）保持启用且当前没有正在进行的 F8 或 F9 任务。默认导出该帧中已跟踪的资源。资源复制可能停顿，请预留磁盘空间。
 
 ## 按调用选择导出资源
 
@@ -26,7 +26,7 @@ F8 捕获一帧。默认导出该帧中已跟踪的资源。资源复制可能�
 
 `buf` 导出缓冲区的原始字节，`txt` 导出文本。两者可以合用。这两个选项只决定文件格式，还需要用上表的选项选取绑定。选了 `dump_cb`、`dump_vb` 或 `dump_ib` 但省略格式时，当前调用选中的所有缓冲区均导出文本，包括同时选中的 SRV 或 UAV 缓冲区。仅选 `dump_tex` 或 `dump_rt` 时，添加 `buf` 或 `txt` 才会导出其中的缓冲区。省略纹理格式时，选中的纹理默认导出 DDS。`dump_cb_txt`、`dump_vb_txt`、`dump_ib_txt` 分别等价于对应的绑定选项加 `txt`。
 
-`dds` 指定纹理文件格式，可与绑定选项组合。例如 `analyse_options = dump_tex dds` 导出 SRV 纹理。DX11 兼容写法 `dump_tex_dds`、`dump_rt_dds` 和 `dump_depth_dds` 还包含 `buf`。在同一绑定类别下，它们会将纹理导出为 DDS、缓冲区导出为二进制。单写 `dds` 不选择任何绑定。
+`dds` 指定纹理文件格式，可与绑定选项组合。例如 `analyse_options = dump_tex dds` 导出 SRV 纹理。DX11 兼容写法 `dump_tex_dds`、`dump_rt_dds` 和 `dump_depth_dds` 还包含 `buf`。在同一绑定类别下，它们会将纹理导出为 DDS、缓冲区导出为二进制。单写 `dds` 不选择任何绑定。旧式 `dump_rt_jps`、`dump_depth_jps` 和 `dump_tex_jps` 会保留对应绑定标志，但省略不受支持的 JPS 格式并给出配置警告；`jpg`/`jpeg`/`jps`/`dump_indirect`/`clear_rt`/`mono`/`hold`/`log`/`share_dupes`/`symlink` 等其余 DX11 选项在 DX12 `analyse_options` 中不受支持并告警。
 
 在 `[Hunting]` 中，`dump_mips = 1`（默认）会把普通二维纹理的全部 mip 和数组切片写进同一个 DDS。通过立方体 SRV 观察到的资源还会保留立方体面。设为 `0` 时只读回第一张图的最高分辨率层。设置在 F10 重载后生效。多个 mip 或切片的 DDS 文件名以 `-full`、`-cube` 或 `-top` 区分。对于使用独立深度／模板平面或视频平面的多层资源，当前沿用首表面导出，并在抓帧日志中记录 `TextureDumpTopSurface`。
 
@@ -56,7 +56,7 @@ pre analyse_options = dump_cb
 post analyse_options = persist dump_vb
 ```
 
-图形绘制可以直接在 pre 使用 `analyse_options`。要在图形 post 中筛选，使用已有的 `post = CommandList...` 链接，并在目标列表中写筛选命令。post 对当前绘制生效。计算派发支持示例中的内联 `pre` 和 `post` 写法。
+图形绘制可以直接在 pre 使用 `analyse_options`。要在图形 post 中筛选，使用 `post = CommandList...` 或 `post run = CommandList...` 链接，并在目标列表中写筛选命令。post 对当前绘制生效。计算派发支持示例中的内联 `pre` 和 `post` 写法。
 
 使用传统 ResourceBarrier 的深度目标按抓帧结束时的物理资源状态读回。若只观察到部分子资源的转换，无法确认整张纹理的状态，绑定记录会标记 `unknown_depth_resource_state`。标记会保留对应的绘制和 DSV 信息。
 
@@ -125,7 +125,7 @@ filename = Albedo.png
 
 在 `log.jsonl` 中搜索 `CommandDumpSkipped`，用 `target` 核对段名和资源名，用 `occurrence` 对照文件序号。例如 `7` 对应 `cmd-000007-`。同序号的其他格式可能已成功写入。
 
-| 纹理导出的 `reason` | 排查方法 |
+| `CommandDumpSkipped` 的 `reason` | 排查方法 |
 | --- | --- |
 | `no_immutable_upload` | 检查文件路径和图像内容是否有效，确认别名尚未清空。 |
 | `no_immutable_texture_upload` | 游戏纹理或 GPU 副本没有可用的文件上传数据。二维纹理可改用 `desc`。 |
@@ -133,6 +133,14 @@ filename = Albedo.png
 | `unsupported_texture_dimension` | 多重采样纹理和三维纹理不能通过此命令导出像素。 |
 | `texture_write_failed` | 检查输出目录及同序号文件。BC 压缩纹理可改用 `dds` 或 `jpg_dds`。 |
 | `description_write_failed` | 检查捕获目录能否写入，以及同名 `.dsc` 是否已存在。 |
+| `unsafe_copy_scope` | 录制缓冲复制处于渲染通道、谓词门控或受保护会话等受限上下文。 |
+| `readback_budget` | 超出单次 64 MiB 或单帧 256 MiB 缓冲回读预算。 |
+| `not_submitted` | 录制该命令的命令列表在抓帧结束前未被提交。 |
+| `readback_timeout` | GPU 回读在抓帧结束后的 2 秒等待上限内未完成。 |
+| `configuration_reloaded` | 回读或发布期间触发了 F10 重载，未发布结果被丢弃。 |
+| `recording_discarded` | 命令列表在提交前被重置或丢弃。 |
+| `replayed_before_readback` | 同一命令列表在回读完成前被再次重放覆盖。 |
+| `buffer_write_failed` | 检查捕获目录权限及磁盘空间。 |
 
 ## 读数据
 
@@ -146,11 +154,11 @@ filename = Albedo.png
 
 同一资源可有多个视图，Hash 相同不等于视图、偏移和用途相同。缺少某个资源文件时检查跳过/失败记录，不当作该资源内容为空。
 
-F8 导出增强屏障纹理时，清单的 `enhanced_layout` 记录用于复制和恢复的 D3D12 布局。在只提交过一个 Direct 队列的设备上，F8 可读回默认堆上的独立、非共享纹理，包括颜色与深度目标。读回要求已知整张纹理的布局。布局只覆盖部分子资源、处于拆分屏障中，或设备有多个队列提交过命令列表时，可在 `BindResource` 行看到 `unresolved_texture_layout`，该行保留绑定信息，文件字段为空。
+F8 导出增强屏障纹理时，清单的 `enhanced_layout` 记录用于复制和恢复的 D3D12 布局。在只提交过一个 Direct 队列且没有未关闭外部命令列表的设备上，F8 可读回默认堆上的独立已提交（committed）、非共享、非跨适配器、非受保护、非 simultaneous-access 纹理，包括颜色与深度目标。读回要求已知整张纹理的非 `COMMON`/`UNDEFINED` 布局。布局只覆盖部分子资源、处于拆分或别名屏障中、停留在 `COMMON`/`UNDEFINED`，或设备有多个队列提交过命令列表时，可在 `BindResource` 行看到 `unresolved_texture_layout`，该行保留绑定信息，文件字段为空。
 
 ## 着色器
 
-F9 抓取帧内着色器，输出到 `ShaderFixes`。等待完成后结合汇编、使用关系与 PSO 摘要分析；它不代替 F8 的完整资源抓取。
+F9 抓取帧内着色器，输出目录由 `[Rendering] override_directory` 控制（默认位于所加载 `d3dx.ini` 旁的 `ShaderFixes`；显式留空会禁用 F9 导出）。等待完成后结合汇编、使用关系与 PSO 摘要分析；它不代替 F8 的完整资源抓取。
 
 ## 性能面板
 

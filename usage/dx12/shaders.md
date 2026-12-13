@@ -194,7 +194,7 @@ DDS 支持 `Texture1D`、`Texture1DArray`、`Texture2D`、`Texture2DArray`、`Te
 
 SM 6.0–6.5 的独立 CS 也可以声明 `SamplerState taps[] : register(s1);`。例如 `taps[0]` 和 `taps[4]` 分别继承游戏的 `s1` 和 `s5`，未访问的中间槽可以使用其他过滤器。编译后的 DXIL 必须能确定每个下标为常量，且所需描述符必须能放入同一采样器堆。运行时下标或超出堆容量会使该独立派发跳过。
 
-`SamplerComparisonState` 需要游戏同号槽提供比较过滤器。静态采样器类型不匹配或已声明的采样器表未绑定时，该独立派发跳过。易变槽可以在命令列表关闭后填写或更换。每次提交按当时的描述符决定是否执行，`compute_dispatch_succeeded` 表示录制成功。INI 中的 `sampler =` 属于图形像素阶段设置。
+对于普通的非比较 `SamplerState`，若游戏已声明的采样器表未绑定或描述符尚未就绪（静态或易变槽均适用），独立派发会回退到默认线性 clamp 采样器继续执行；仅在静态采样器类型不匹配时跳过。`SamplerComparisonState` 需要游戏同号槽提供比较过滤器，采样器表未绑定、未就绪或类型不匹配时，该独立派发跳过。易变槽可以在命令列表关闭后填写或更换。每次提交按当时的描述符决定是否执行，`compute_dispatch_succeeded` 表示录制成功。INI 中的 `sampler =` 属于图形像素阶段设置。
 
 独立 CS 也可以省略 `cs-uN`，直接写入游戏计算描述符表中同号的 UAV。例如，`RWBuffer<uint> dst : register(u1);` 会沿用游戏 `u1` 的格式、起始元素和元素数量。纹理 UAV 保留游戏视图的 mip 与切片。有界数组中的每个槽可以分别继承、指定 Mod 资源，或用 `cs-uN = null` 丢弃该槽的写入。显式清空一个输出后，其余输出继续工作，派发仍可成功。
 
@@ -432,7 +432,7 @@ mov ${scratch}.xyzw, l(0, 0, 1.000000, 1.000000)\nmov ${dst}, ${scratch}.xyzw
 
 要添加其他汇编声明，可在对应组下添加 `.InsertDeclarations`。每行写一条，例如在尚未使用 `x0` 的着色器中添加 `dcl_indexableTemp x0[1], 4`。Pattern 命中后，声明按书写顺序插到现有声明之后，已有的相同行会跳过。组可以只有 Pattern 和声明。省略 Pattern 时只执行模型和哈希筛选的命令。
 
-每组接受一个名为 `.Pattern` 的模式。寄存器分配与声明插入适用于 DXBC SM4／SM5。
+每组接受一个名为 `.Pattern` 的模式。本节的 `dcl_temps` 寄存器分配与 `dcl_*` 声明插入适用于 DXBC SM4／SM5；SM6 DXIL 的 SSA `temps` 与 `.InsertDeclarations`（命名类型、只读常量、模块内全局变量、`groupshared` 与 `declare` 原型）见上方[按着色器模型与指令匹配](#按着色器模型与指令匹配)。
 
 ## 导出与文件
 

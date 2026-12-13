@@ -1,6 +1,6 @@
 # Extended INI Language
 
-This is ProjectBunny's DX11 INI reference, adapted from [XXMI-Libs-Package](https://github.com/SpectrumQT/XXMI-Libs-Package/tree/9e75c1404964da42ab6e5028442169ef4bbe0d20/docs/ini-language-extensions). ProjectBunny keeps its CMake build and DX11 C++17 implementation; DX12 has its own interface and standard.
+This is ProjectBunny's DX11 INI reference, initially adapted from [XXMI-Libs-Package](https://github.com/SpectrumQT/XXMI-Libs-Package/tree/9e75c1404964da42ab6e5028442169ef4bbe0d20/docs/ini-language-extensions) and updated through upstream `eee4e2af` (`510` tracked commits) plus ProjectBunny DX11 additions. ProjectBunny keeps its CMake build and DX11 C++17 implementation; DX12 has its own interface and standard.
 
 The upstream documentation and local adaptations are tracked in [Synchronization Notes](SYNC-NOTES.md); actual build and regression results are in the [DX11 synchronization record](../DX11-Upstream-Sync.md). The examples explain syntax; they have not all been executed as complete configurations. Regression checks and WARP tests do not establish compatibility with every target game. Game validation remains incomplete.
 

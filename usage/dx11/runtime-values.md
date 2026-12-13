@@ -15,7 +15,8 @@
 | `thread_group_count_x/y/z` | 当前 dispatch 线程组数，各项写完整前缀 |
 | `indirect_offset` | 间接调用参数偏移 |
 | `draw_type` | 当前调用类型 |
-| `scissor_left/top/right/bottom` | 裁剪矩形边界，各项写完整前缀 |
+| `DRAW_HAS_OVERRIDE` | 按 `[Rendering] draw_has_override_slots` 检查当前绘制是否存在 TextureOverride 候选（见[TextureOverride](./texture-overrides#配置整组绘制筛选)） |
+| `scissor_left/top/right/bottom`、`scissor0_left`–`scissor15_bottom` | 裁剪矩形边界（省略槽号时取第 0 个，各项写完整前缀） |
 | `rt_width`、`rt_height` | 当前渲染目标尺寸 |
 | `res_width`、`res_height` | 配置所用分辨率 |
 | `window_width`、`window_height` | 窗口尺寸 |
@@ -28,7 +29,7 @@
 | `hunting`、`frame_analysis` | 工具状态 |
 | `stereo_active`、`stereo_available`、`sli` | 立体/设备状态 |
 
-跳过的 draw 仍计数；Present 重置 draw/dispatch 计数。长时间运行后，float 帧号与时间的精度会降低。
+跳过的 draw 仍计数；Present 重置 draw/dispatch 计数。长时间运行后，float 帧号与时间的精度会降低。在命令列表之外（如 `[Key]`/`[Preset]` 的 `condition`）只允许读取不依赖绘制上下文的参数，例如 `TIME`、`FRAME_NUMBER`、`res_width`/`res_height`、`window_width`/`window_height`、`cursor_showing`、`effective_dpi`、`hunting`、`sli`/`stereo_active`/`stereo_available`。
 
 ## 每帧只执行一次
 

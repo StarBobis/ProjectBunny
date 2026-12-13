@@ -12,4 +12,4 @@ color_space = srgb
 
 Values are case-insensitive: `srgb` forces an sRGB format, while `linear` suppresses sRGB metadata handling for WIC images. Omitted or invalid values use automatic handling; invalid values also produce a configuration warning. Pools inherit the option through their resource templates and metadata copies.
 
-For DDS, `srgb` enables force-sRGB loading. `linear` does not strip an existing sRGB DDS format. See [Texture Color Space](loading.md) for WIC metadata, optional PNG detection, loader differences and validation boundaries.
+For DDS, `srgb` enables force-sRGB loading (`DDS_LOADER_FORCE_SRGB`), and `linear` passes `DDS_LOADER_IGNORE_SRGB` to strip sRGB from the format via `MakeLinear`. See [Texture Color Space](loading.md) for WIC metadata, optional PNG detection, loader differences and validation boundaries.

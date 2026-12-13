@@ -43,7 +43,7 @@ user_config = d3dx_user.ini
 
 ## 多个注入目标
 
-支持多路径的 Run.exe 和 DX11 DLL 都会读取 `[Loader] targets`。每项填写 EXE 的完整路径，用 `|` 分隔。当列表有内容时，匹配任一项自动通过目标校验。为兼容旧版读取器，保留单路径的 `target`。
+支持多路径的 Run.exe 和 DX11 DLL（`DllMain` 门控入口）都会读取 `[Loader] targets`。每项填写 EXE 的完整路径，用 `|` 分隔。当列表有内容时，匹配任一项自动通过目标校验。为兼容旧版读取器以及 `check_target_even_without_loader = 1` 的延迟校验路径（该路径仅检查 `target`），请同时保留单路径的 `target`。
 
 ```ini
 [Loader]

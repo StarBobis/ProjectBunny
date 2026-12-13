@@ -19,8 +19,9 @@
 | `CommandList`、`BuiltInCommandList`、`CustomShader`、`BuiltInCustomShader`；以及精确的 `Present`、`Constants` | `MigotoCommandListParser::ParseSections` | `CommandListConfig`（动作流） |
 | `ShaderOverride` | `MigotoShaderOverrideParser::ParseSections` | `ShaderOverrideConfig` |
 | `TextureOverride` | `MigotoTextureOverrideParser::ParseSections` | `TextureOverrideConfig` |
-| `Resource` | `MigotoResourceParser::ParseSections` | `ResourceConfig` |
-| `ShaderRegex` | `MigotoShaderRegexParser::ParseSections` | `ShaderRegexConfig` |
+| `Resource`、`Pool` | `MigotoResourceParser::ParseSections` / `DX12TextureFifo.h` | `ResourceConfig`（含文件纹理池 `ring`/`fifo`/`static`） |
+| `Preset` | `DX12Presets`（`src/DirectX12/ModRuntime/DX12Presets.cpp`） | 按帧触发/排除的标量与 IniParams 预设 |
+| `ShaderRegex` | `MigotoShaderRegexParser::ParseSections` | `ShaderRegexConfig`（DXBC 与 SM6 DXIL） |
 
 源码：`src/DirectX12/Config/DX12Config.h`；节前缀判定：`src/common/MigotoIniCommandListUtils.hpp:46`（`IsExplicitCommandListSection`）。
 
@@ -42,10 +43,14 @@
 `MigotoCommandListParser::ParseActionFromEntry`（`src/DirectX12/Config/DX12Config.h:815`）按固定顺序判定键名，**先匹配者胜出**：
 
 ```
-run → checktextureoverride → handling(skip) → draw → drawindexed → dispatch
-→ vs/hs/ds/gs/ps/cs → post $x|post xNN → local $x → $x | global $x | persist $x
-→ Resource* → xNN/yNN/zNN/wNN → blend|cull|topology|depth|stencil|oN
-→ this → ib | vbN | <stage>-cbN | <stage>-tN | <stage>-uN
+run / run_draw_batch / run_direct_draw_batch → reset_per_frame_limits → preset / exclude_preset
+→ checktextureoverride → gpu_draw_gate → handling(skip|abort)
+→ draw / drawindexed / drawinstanced / drawindexedinstanced / drawinstancedindirect / drawindexedinstancedindirect
+→ dispatch / dispatchindirect → dump / analyse_options / store / clear
+→ vs/hs/ds/gs/ps/cs → pre/post $x | pre/post xNN → local $x → $x | global $x | persist $x
+→ Resource* / Pool*（ref/copy/resolve_msaa/sample/->Region/区间/整池重置）
+→ xNN/yNN/zNN/wNN → 渲染状态键（blend/alpha/blend_factor/cull/fill/front/topology/depth_*/stencil_*/sample_mask/alpha_to_coverage/oN）
+→ vbN->elementformat / vbN->elementoffset → this → ib | vbN | <stage>-cbN | <stage>-tN | <stage>-uN
 ```
 
 键名统一转小写后比较，因此 `RUN`、`Run`、`run` 等价。值的大小写按各命令单独判定（`skip`、`auto`、`from_caller` 等均小写比较）。
@@ -74,7 +79,7 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 
 `pre` / `post` / `run` 三个链接键可同时出现在同一段中，各自可重复（`AppendRunList` 按出现顺序追加，`DX12Config.h:696`）。
 
-链接目标为 `CustomShader*` 时，执行器不解释其函数体，而是把它登记为一条"自定义着色器元素"记录，留到 Present 阶段回放（`DX12CommandListExecutor.h:1427`）。
+链接目标为 `CustomShader*` 时，按调用上下文执行对应入口：独立 `[Present]` 与游戏绘制图形元素由分阶段执行器解释分支、多条绘制与局部/全局变量（混合 `[Present]` 仍在首个游戏绘制时记录并在 Present 回放），独立 `cs` 由 `DX12CustomCompute.cpp` 执行计算派发。
 
 ### 2.2 控制流
 
@@ -138,9 +143,12 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 | `drawindexedinstanced = auto` | — | 同上，实例数及首实例取自被拦截的绘制。缺少原调用时跳过。 |
 | `draw = from_caller` | — | 顶点数与起始顶点取自被拦截的原始绘制。 |
 | `drawindexed = from_caller` | — | 索引数、起始索引、基顶点取自被拦截的原始绘制。 |
-| `dispatch = X组, Y组, Z组` | 3 个无符号整数 | 计算派发。 |
+| `dispatch = X组, Y组, Z组` | 3 个表达式/整数 | 计算派发（每维 0–65535）。 |
+| `dispatchindirect = ResourceArgs, 字节偏移` | 缓冲 + 偏移表达式 | 独立计算 `CustomShader` 间接派发（4 字节对齐、至少 12 字节）。 |
+| `drawinstancedindirect = ResourceArgs, 字节偏移` | 缓冲 + 偏移表达式 | 独立 Present 只读参数或游戏绘制替换（同次独立 CS 写入 16 字节）。 |
+| `drawindexedinstancedindirect = ResourceArgs, 字节偏移 [, 最大绘制数]` | 缓冲 + 偏移 [+ 上限] | 独立 Present 仅接受单参数形式；游戏绘制替换支持单次与批量 `maxDraws`（20 字节/条 + 尾部 `uint` 计数字，总计 ≤ 64 KiB）。 |
 
-参数以逗号分隔，个数必须精确匹配。显式实例绘制可以混用整数字面量和运行时表达式。表达式结果向零截断，非法表达式、非有限值或整数越界都会跳过本条指令。普通 `draw`、`drawindexed` 和 `dispatch` 的数值形式使用整数字面量。
+参数以逗号分隔，个数必须精确匹配。`ParseDrawArgs`（`DX12Config.h`）对 `draw`、`drawindexed`、`drawinstanced`、`drawindexedinstanced`、`dispatch` 以及间接绘制/派发的偏移参数均支持运行时数值表达式（向零截断，非法表达式、非有限值或整数越界跳过本条指令）。
 
 执行语义（`src/DirectX12/Hooks/DX12IaReplacement.h:118`，`ExecuteReplacementDraws`）：
 
@@ -186,7 +194,7 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 
 `SetThisResource` 需要一个**已按描述符命中**的目标；没有命中目标时是空操作，并写诊断日志 `DX12SetThisResourceDiag` / `skipped_no_target`（`DX12CommandListExecutor.h:507`）。因此按 IA 绑定命中的覆盖段里，`this` 没有可替换对象。
 
-`handling` 只有取值 `skip` 时被识别；其它取值（如 `handling = force`）不被识别，该条目被静默丢弃（`DX12Config.h:835`）。
+`handling` 识别 `skip`（跳过原始直接绘制/派发）与 `abort`（含 `pre handling = abort`、`post handling = abort`，结束当前阶段调用链，支持按键回调、`[Constants]`、`[Present]`、普通计算覆盖与图形覆盖/正则链）；其它取值（如 `handling = force`）不被识别。
 
 ### 2.8 `CheckTextureOverride`
 
@@ -196,134 +204,68 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 - 未命中时不做任何事，不报错。
 - 命中时执行的是该覆盖段自己的 `pre` / `run` / `post` 链接与动作，递归深度同样受限。
 
-### 2.9 资源赋值（`ref`）
+### 2.9 资源赋值、复制、区域、采样与资源池
 
-`Resource名 = ...`（键以 `Resource` 开头，大小写不敏感）被识别为 `ResourceAssignment`（`DX12Config.h:891`）。值为空时整条被丢弃。
+`Resource名 = ...` 与 `Pool名[...] = ...` 支持以下操作：
 
-值分三类（`src/DirectX12/ModRuntime/DX12CommandListExecutor.h:1385`，`RegisterResourceAliasFromAction`）：
-
-| 值 | 行为 |
+| 语法 | 行为 |
 | --- | --- |
-| `ref Resource名` | 注册**资源别名**：该名字在后续解析时指向目标资源（不复制像素）。 |
-| `ref ps-tN`（或 `ref vs-tN`） | **捕获**当前绑定在该槽位的纹理，存为该资源名。 |
-| 其它 | 不支持，写一次诊断日志 `DX12ResourceAliasDiag` / `unsupported_copy` 后忽略。 |
+| `ResourceA = ref ResourceB [unless_null]` | 注册资源别名（缓冲为名称别名；纹理固定赋值时的视图）。 |
+| `ResourceA = null` | 清空名称引用（即使写成 `null unless_null` 仍清空）。 |
+| `ResourceA = ref ps-tN` / `ref vs-tN` | 捕获当前图形 SRV 槽的活动纹理视图引用。 |
+| `ResourceA = copy ps-tN` / `copy vs-tN` / `copy ResourceB`（可省略 `copy`） | 在直接命令列表中由 GPU 复制整张纹理或缓冲区快照（支持 `unless_null`）；`copy recording ...` 在同条命令列表内共享只读缓冲快照；`copy [recording] [previous\|peer] palette vbN` 捕获原生蒙皮骨骼调色板。 |
+| `ResourceA = resolve_msaa ps-tN` / `vs-tN` / `ResourceB` | 将多重采样颜色纹理（全部数组切片）解析到单采样命名纹理快照。 |
+| `ResourceA = sample vbN [行数] [reuse]` / `sample ib [typed] [reuse]` | 在绘制命令中对当前 VB/IB 采样供同次自定义计算读取。 |
+| `ResourceA = copy <Resource\|ib\|vb0..vb31>->Region(offset, length)` | 按底层物理字节偏移和长度复制缓冲区片段。 |
+| `PoolX[i] = ref ...` / `PoolX[*] = null\|ref ...` / `PoolA[a:b] = ref PoolB[c:d]` | 文件纹理池（`ring`、`fifo`、`static`）单槽读写、整池清空、广播与等长物理槽区间引用。 |
 
-别名解析规则（`src/DirectX12/ModRuntime/DX12ResourceAliasStore.h:52`）：
-
-- 别名键统一转小写存储，目标保留原拼写（目标要按原样去加载资源）。
-- 别名链最多跟随 **16** 跳；出现环或链过长时返回最初的查询名。
-- 别名在**命令列表实际执行时**注册，因此别名可以由分支条件决定；别名表随每次配置重载清空。
-
-捕获语义（`src/DirectX12/ModRuntime/DX12DrawTextureCaptureUtils.h:27`）：
-
-- 只支持 `D3D12_RESOURCE_DIMENSION_TEXTURE2D` 的 SRV；缓冲 / CBV 没有可复现的视图契约。
-- 保存的是**活动资源引用**（`AddRef`）+ 自建 SRV 描述符，**不是** GPU 内容快照；游戏后续对该资源的写入仍会影响捕获结果。
-- 不发拷贝命令、不插屏障，游戏命令列表不被污染。
-- 重复捕获时旧引用通过延迟销毁路径释放，在途的旧帧描述符保持有效。
+别名链最多跟随 **16** 跳，随 F10 配置重载清空；文件纹理资源赋值还受 `[Resource*] max_copies_per_frame` 与 `reset_per_frame_limits` 控制。
 
 ### 2.10 自定义着色器元素专用键
 
-以下键只有写在 `CustomShader*` 段里才有意义；写在普通命令列表里会被解析成动作但**在执行器中被忽略**（`DX12CommandListExecutor.h:1575`、`:1663`）。
+以下键在 `CustomShader*` 段内生效（普通命令列表中忽略）：
 
 | 键 | 取值 | 说明 |
 | --- | --- | --- |
-| `vs` / `hs` / `ds` / `gs` / `ps` / `cs` | 着色器文件路径 | 每个阶段一个文件，相对声明它的 INI 解析。 |
-| `blend` | `disable` 或 `op src dst [alpha_op alpha_src alpha_dst]` | 渲染目标混合。`op` ∈ `add`/`subtract`/`rev_subtract`/`min`/`max`；因子见 `DX12CustomShaderElement.h:235`。 |
-| `cull` | `none` / `front` / `back` | 剔除模式。 |
-| `sample_mask` | 十六进制采样掩码，可省略 `0x` | 一位对应一个采样。零保留全部采样的原色。 |
-| `topology` | `point_list` / `line_list` / `line_strip` / `triangle_list` / `triangle_strip` / `*_adj` / `N_control_point_patch_list` | 拓扑。 |
-| `depth` / `stencil` | — | 记录到 `stateLines`，由 PSO 构建阶段解释。 |
-| `o0` – `o7` | — | 渲染目标设置路径。仅这 8 个槽位会被识别为渲染目标；值含 `bb` 时表示该元素写后备缓冲（`hasBackbufferTarget`）。`o8` / `o9` 仍是合法的渲染状态键，但只被记入 `stateLines`，不参与后备缓冲判定（`src/DirectX12/ModRuntime/DX12CustomShaderElement.h:450`）。 |
+| `vs` / `hs` / `ds` / `gs` / `ps` / `cs` | 着色器文件路径（`.hlsl`/`.cso`/`.dxil`/`.bin`） | 每个阶段一个文件；图形支持独立 Present（`vs`+`ps`）、游戏绘制（`vs`+`ps`）与 `scope = caller`（单 `ps`）；计算支持 `cs`。 |
+| `scope` | `caller` | 在游戏绘制中沿用调用者 VS、输入布局与根签名，仅替换 PS 与显式渲染状态。 |
+| `blend` / `alpha` | `disable`、3 项或 6 项 `blend`；独立 `alpha = op src dst`（需紧随 `blend =`） | 渲染目标混合。 |
+| `blend_factor[0]`–`blend_factor[3]` | 有限浮点数 | 游戏绘制与 `scope = caller` 中调用 `OMSetBlendFactor` 并恢复原值；独立 Present 不应用。 |
+| `alpha_to_coverage` / `sample_mask` | 布尔表达式 / 十六进制掩码 | 覆盖采样掩码与 Alpha-to-Coverage。 |
+| `fill` / `cull` / `front` | 枚举（支持 `D3D11_*` 前缀） | 光栅化填充、剔除与正面绕序。 |
+| `depth_clip_enable`、`multisample_enable`、`antialiased_line_enable`、`depth_bias`、`slope_scaled_depth_bias`、`depth_bias_clamp` | 加载期表达式 | 深度裁剪、线条光栅化模式与静态深度偏移（动态深度偏移管线会跳过冲突覆盖）。 |
+| `depth_enable`、`depth_write_mask`、`depth_func`、`stencil_enable`、`stencil_read_mask`、`stencil_write_mask`、`stencil_front`、`stencil_back`、`stencil_ref` | 枚举 / 掩码 / 加载期表达式 | 游戏绘制与 `scope = caller` 的深度模板覆盖（裸 `depth =` / `stencil =` 仅记录不消费）。 |
+| `topology` | 图元拓扑枚举 | 独立 Present 默认 `TriangleList`；游戏绘制省略时沿用游戏拓扑。 |
+| `o0` – `o7` | `bb` / `set_viewport bb` | 独立 Present 仅接受 `o0 = bb` / `o0 = set_viewport bb`（拒绝 `od`）。 |
+| `max_executions_per_frame` | 非负整数 | 单帧跨入口共享的最大调用次数（`0` 不限），可用 `reset_per_frame_limits` 重置。 |
+| `compute_native_inputs`、`compute_recording_context`、`compute_shared_uavs`、`compute_ini_params` | 计算专用配置 | 独立 CS 原生只读槽直读、录制帧/渲染序号上下文、跨列表共享 UAV 与局部 `IniParams`。 |
 
-解析见 `src/DirectX12/ModRuntime/DX12CustomShaderElement.h:377`（`ApplyRenderStateLine`）。
-
-`sample_mask` 按同一节的第一个非空值读取。在 4× MSAA 下，`sample_mask = 12` 只开放第 1 号采样。省略或无效时，游戏绘制沿用调用者的掩码，独立 Present 绘制使用 `0xffffffff`。独立 Present 使用单采样后备缓冲，此时只有最低位影响颜色写入。
-
-独立 Present 的光栅化默认使用实心填充、背面剔除和顺时针正面，默认拓扑为三角形列表。游戏作用域的 PSO 从当前游戏管线合并显式状态。
-
-元素回放的限制（`DX12CommandListExecutor.h:1464`）：
-
-- 绘制参数取函数体中**第一条普通 `Draw` 动作**的 `count` / `start`；含条件分支或多条绘制的函数体退化为默认的 4 顶点 strip。
-- 单帧最多回放 **64** 个元素（`kMaxCustomElementsPerFrame`，`src/DirectX12/ModRuntime/DX12CustomShaderRegisters.h:40`），超出的元素被跳过并写诊断。
-- 元素在 Present 阶段回放（`src/DirectX12/ModRuntime/DX12CommandListExecutor.cpp:311`），早于回放会与后备缓冲的 PRESENT 状态竞争。
+独立 Present、游戏绘制和独立 CS 均完整解释元素内的条件分支、多条绘制/派发与局部/全局变量；Present 覆盖层单帧最多回放 64 个元素。
 
 ### 2.11 TextureOverride / ShaderOverride 匹配键
 
-`TextureOverride` 段的键由 `MigotoTextureOverrideParser::ParseSections` 解析（`src/DirectX12/Config/DX12Config.h:1497`），`ShaderOverride` 段由 `MigotoShaderOverrideParser::ParseSections` 解析（`:1128`）。下表行号均指向 `DX12Config.h`。
+`TextureOverride` 段除 `hash`、6 项绘制参数匹配（`match_vertex_count` / `index_count` / `instance_count` / `first_vertex` / `first_index` / `first_instance`）、`match_priority`（支持加载期静态整数表达式）、`cs_hash`、`match_cs_tN_hash`/`match_srvN_hash` 与扩容键外，还支持：
 
-**匹配类**
+- **资源描述与格式匹配**（无 `hash` 规则）：`match_width`、`match_height`、`match_depth`、`match_array`、`match_mips`、`match_type`、`match_usage`（`default`/`dynamic`）、`match_cpu_access_flags`、`match_bind_flags`、`match_byte_width`、`match_msaa`、`match_msaa_quality`、`match_format`；
+- **查询与直达绘制**：`filter_index`（加载期静态浮点表达式）、`match_indexed_draw = 1`（支持纯贴图 SRV 替换，无需 `handling = skip`）；
+- **蒙皮与骨骼调色板**：`original_vertex_count_offset`、`cs_palette_capture_draw`、`cs_palette_gpu_history`、`cs_palette_gpu_peer`、`cs_palette_recording`、`cs_palette_previous_recording`、`cs_palette_srv_slot`、`cs_palette_srv_space`、`cs_preskin_command_list`、`cs_preskin_palette_resource`、`cs_preskin_output_resource`。
+- **注意**：`match_uav_bytes` 的数值仍被丢弃（只置存在标记，用于禁用静态贴图/IA 快路径）。
 
-| 键 | 含义 | 默认值 | 位置 |
-| --- | --- | --- | --- |
-| `hash` | 目标资源 Hash（十六进制，可带 `0x` 前缀，最多 8 位十六进制字符） | 0 | 1557 |
-| `match_vertex_count` | 顶点数量比较 | 未设置 | 1609 |
-| `match_index_count` | 索引数量比较 | 未设置 | 1615 |
-| `match_instance_count` | 实例数量比较 | 未设置 | 1621 |
-| `match_first_vertex` | 起始顶点比较 | 未设置 | 1627 |
-| `match_first_index` | 起始索引比较 | 未设置 | 1633 |
-| `match_first_instance` | 起始实例比较 | 未设置 | 1639 |
-| `match_priority` | 同 Hash 段的匹配优先级，整数越大越先 | 0 | 1645 |
-| `cs_hash` | 计算着色器 Hash（64 位） | 未设置 | 1654 |
-| `match_cs_tN_hash` | 计算输入 SRV 的 Hash | 未设置 | 1672 |
-| `match_srvN_hash` | 同上（另一种拼写） | 未设置 | 1679 |
-| `match_uav_bytes` | **仅记录存在标记**，解析出的数值被丢弃 | 未设置 | 1663 |
-
-数值比较的写法由 `ParseNumericMatch`（`:1410`）解析：`N`、`=N`、`!N`、`<N`、`<=N`、`>N`、`>=N`；无法解析成无符号数时该项视为未设置。注意 `!=N` **不是**受支持的写法：解析器只剥离一个前导 `!`，剩下的 `=N` 无法解析成数字，于是按解析失败处理——该匹配条件被**禁用**，而不是"不等于"。
-
-`match_uav_bytes` 的**数值不参与筛选**。解析器把数值解析出来后直接丢弃，只保留 `hasMatchUavBytes` 布尔标记（`:1663`）；该标记只影响段的执行路径：含它的段不会被当作"纯静态贴图替换"走快路径（`src/DirectX12/ModRuntime/DX12ModRuntimeLoad.cpp:84`），也不会进入静态 IA 替换表（`src/DirectX12/ModRuntime/DX12ModRuntimeInternal.h:1873`）。换言之，写下这个键**不会**按字节数筛选 UAV。
-
-**绑定 / 替换类**
-
-| 键 | 含义 | 位置 |
-| --- | --- | --- |
-| `handling` | 仅 `skip` 生效 | 1566 |
-| `ib` | 索引缓冲（`null` 为显式解绑） | 1579 |
-| `vbN` | 顶点缓冲（`null` 为显式解绑） | 1596 |
-| `ps-tN` / `vs-tN` | 图形阶段 SRV 替换 | 1699 / 1715 |
-| `cs-tN` / `srvN` | 计算阶段输入资源 | 1686 / 1692 |
-| `this` | 命中的贴图内容替换 | 1725 |
-| `override_byte_stride` | 扩容相关顶点字节步长 | 1740 |
-| `override_vertex_count` | 扩容相关顶点数 | 1749 |
-| `uav_byte_stride` | 输出缓冲步长 | 1758 |
-
-`ShaderOverride` 段支持 `hash`（64 位着色器 Hash，`:1160`）、`handling`（`:1169`），以及 §2.1–§2.10 的通用动作键。
-
-**登记与排序规则**
-
-- 缺省 `hash = 0`；没有 hash 的段只有在具备扩容参数、`cs_hash` 或绘制上下文匹配之一时才被登记（`:1788`）。
-- 同一 Hash 下的多个段按 `match_priority` 降序排列，优先级相同时按节名（小写）升序（`:1792`）。
-- 写在 `if/else` 分支内的 `ib`、`vbN`、`ps-tN`、`vs-tN`、`this` 不进入加载期的静态捕获，而是留在运行时动作流里由分支决定（`:1516`、`:1587`、`:1705`、`:1729`）。
+`ShaderOverride` 支持 `hash`（最多 16 位十六进制，超长告警并忽略）、`handling`（`skip`/`abort`）、`filter_index`、`model` 及全部通用命令列表动作。
 
 ---
 
 ## 3. pre / post 阶段模型
 
-### 3.1 阶段划分
+### 3.1 分阶段命令列表执行
 
-| 阶段 | 何时执行 | `post` 赋值是否生效 |
-| --- | --- | --- |
-| pre | 覆盖命中后、主绘制之前 | **不生效**（被丢弃，不排队） |
-| main | 覆盖命中后 | **不生效** |
-| post | 覆盖的 post 阶段 | 生效，在作用域结束时统一写入 |
+DX12 的分阶段执行器（`src/DirectX12/Config/DX12CpuCommandLists.h`）在动态图形覆盖、普通计算覆盖、独立 `[Present]`、按键回调与 `[Constants]` 中均支持统一的 `pre` / `post` 阶段模型：
 
-`ApplyVmAction` 对 `PostVariableAssignment` 的判定是 `if (includePost && mVm.Active())`（`DX12CommandListExecutor.h:1683`）：只有处于 post 阶段时才排队。
-
-### 3.2 `post` 赋值的写入时机
-
-排队的 `post` 写在**作用域退出时**统一执行（`CommandVmRunScope` 析构函数 → `FlushPostAssignments`，`src/DirectX12/ModRuntime/DX12CommandListExecutor.h:91`）。因此：
-
-- 表达式在**写入时刻**求值，不是排队时刻。想恢复被覆盖前的值，必须先把旧值存进另一个变量。
-- 延后写与立即写共用同一条写入路径（常量目标走 `AssignResolvedName`），所以 `post x87 = $bak` 与 `x87 = $bak` 落到同一个槽位。
-
-### 3.3 `post` 的目标受限
-
-`IsPostVariableAssignmentKey` 只接受两种目标（`src/common/MigotoIniCommandListUtils.hpp:135`）：`$` 开头的变量，或着色器常量名（`xNN` 形式）。
-
-**`post ps-t0 = ResourceX` 不被识别为延后写**，它也不匹配任何绑定目标（`ParseTarget("post ps-t0")` 失败），结果是整条被**静默丢弃**。要延后恢复的是绑定而不是常量时，DX12 没有对应语法。
-
-### 3.4 链接与阶段的组合
-
-一个段的 `pre` / `run` / `post` 链接分别在 pre / main / post 阶段运行；`pre` 列表内部的 `post` 赋值不会生效（pre 阶段 `includePost=false`）。`post` 列表自身在 post 阶段运行，其内部的 `post` 赋值在列表结束时写入。
+- 无前缀命令与 `pre ...` 在前置阶段执行；`post ...` 在后置阶段执行（例如绘制/派发/原生 Present 返回后，或 `hold`/`toggle` 释放时）。
+- `pre` 与 `post` 分别求值分支条件，同一分支块内声明的 `local` 变量会在本次调用的 `pre` 与 `post` 之间传递并隔离于外层同名全局变量。
+- `post` 表达式在真正进入 post 阶段执行时求值（因此需要恢复旧值时应先在 pre 保存到临时变量）。
+- 除 `post $var =` / `post xNN =` 外，特定上下文还支持 `post run =`、`post handling = abort`、`post draw` / `post dispatch`、`post preset`、`post dump`、`post analyse_options`、`post reset_per_frame_limits`、`post cs-tN/uN/cbN` 与 `post Pool[...] = null`。
+- **仍不支持任意 DX11 风格 `post <图形资源绑定>` 自动恢复**（如 `post ps-t0 = ResourceX` 不会作为图形绑定延后恢复执行）。
 
 ---
 
@@ -353,21 +295,22 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 | 数值相等 | 精确比较 float32 数值。正负零相等，NaN 与自身不相等 | `ParseEquality` |
 | 真值判定 | 正负零为假，其余数值和 NaN 为真 | `Truthy` |
 | 除法 / 整除 / 取模 | 非零除数正常参与运算。`//` 对商向下取整，`%` 使用 `fmod`。非零有限数除以零得到有符号无穷，零除以零或对零取模得到 NaN | `src/common/IniExpressionNumbers.h` |
-| `&&` / `\|\|` | 两侧都求值 | `ParseAnd`、`ParseOr` |
-| 数字字面量 | `0b` 或 `0B` 后可接 1–64 个二进制位，读入时舍入到 float32。其他数值使用 `wcstof` 解析 | `ReadExpressionNumber` |
-| 一元数学函数 | 21 个纯数值函数与 DX11 共享实现和回归用例，函数的参数与结果使用 float32 | `src/common/IniUnaryMath.h` |
-| `random(max)` | 两端共用有界采样器。正上限取 [0, max)，负上限取 (max, 0]。换帧更新种子并保留采样序号。语法错误、零或非有限上限均不消耗样本 | `src/common/ExpressionFunctions.cpp` |
+| `&&` / `\|\|` | 满足安全可跳过条件且 `[Rendering] mod_runtime_optimizations = 1` 且 `expression_short_circuit = 1` 时短路；F8 抓帧或 `[Logging] log_level = debug`（或旧式 `calls=1`+`debug=1`）时对两侧求值 | `MigotoCommandVmUtils.hpp` |
+| 数字字面量 | `0b` 或 `0B` 后可接 1–64 个二进制位，读入时舍入到 float32。支持 `DXGI_FORMAT_*` 与 `D3D11_BIND_*` 常量名 | `ReadExpressionNumber` |
+| 一元数学函数与反射查询 | 21 个一元数学函数，以及 `ps_srv_format(N)`、`ps_srv_width(N)`、`ps_srv_height(N)`、`ps_srv_mips(N)`、`ps_declares_texture(N)`（0–63）、`draw_rt_count()` | `src/common/IniUnaryMath.h`、`DX12ShaderReflection.h` |
+| `random(max)` | 两端共用有界采样器。正上限取 [0, max)，负上限取 (max, 0]。换帧更新种子并保留采样序号。含多个取样的二元运算先求右侧操作数 | `src/common/ExpressionFunctions.cpp` |
 | 位运算与移位 | `~ & ^ \| << >>` 与 DX11 共用操作数转换、算术右移和 float32 结果舍入规则。移位数取低 5 位 | `src/common/IniBitwise.h` |
-| 标识符 | 首字符 `$` `_` 字母；后续可含 `\` 与数字（支持 `$\命名空间\变量`） | `:237`、`:243` |
+| 资源与池属性 | 命名资源与 `ib`/`vbN`/`*-cbN`/`*-tN`/`cs-u0..63`/`null` 的 `->width`/`height`/`array`/`mips`/`format`/`stride`/`size`/`offset`/`getmatchformat`/`originalformat`/`tocandidate`，以及 `#Pool`、`#Pool[i]`、`Pool->size`/`index`、`Pool[i]->index`/`getmatchformat`/`originalformat` | `MigotoCommandVmUtils.hpp` |
+| 标识符 | 首字符 `$` `_` 字母；后续可含 `\` 与数字（支持 `$\命名空间\变量`） | `MigotoCommandVmUtils.hpp` |
 
-**逻辑不短路**是有意设计：短路写法会让右操作数的记号未被消费，`Parse()` 的"文本必须读完"检查随之失败，整条表达式退化为 0。副作用表达式放在 `&&` 右侧要特别小心。
+安全条件短路时右侧表达式仍须完整解析语法，仅在运行期跳过可证明无副作用子表达式的求值；含 `random()` 等有副作用或不可跳过子表达式时仍对两侧求值。
 
 ### 4.3 失败路径
 
-- 表达式无法完整解析时，**整个表达式返回 0**（`ok=false` → `Parse()` 返回 `0.0`，`:91`），不会报错。
-- 未定义的标识符读取为 **0**（`LookupVariable` 找不到即返回 `0.0`，`:551`）。这不是"功能探测"手段。
-- **不带 `$` 的裸标识符不会命中变量**。local 表的键由 `ExtractVariableName` 保留 `$` 前缀，全局表的变量键同样带 `$`（`SetGlobal` → `WriteGlobalLocked` → `NormalizeVariableName`），因此 `foo` 查不到 `$foo`，读取结果为 0。裸标识符只能命中**着色器常量**（`x87` 等，由 `AssignSymbol` 写入同一张全局表）与**内置名**（如 `frame_time`、`fps`、`draw_type`）。引用变量必须写 `$变量名`。
-- 除数为 0（或接近 0）时结果为 0，不会抛异常；脚本应自行检查除数。
+- 表达式无法完整解析时，**整个表达式返回 0**，不会抛异常。
+- 未定义的标识符读取为 **0**，不是功能探测手段。
+- **不带 `$` 的裸标识符不会命中变量**，只能命中着色器常量（`x87` 等）与内置运行时名称。引用变量必须写 `$变量名`。
+- 除数为 0 按 IEEE float32 规则返回 `+inf`/`-inf`/`NaN`（`0/0` 与 `1%0` 得 `NaN`），不会抛异常；脚本应自行检查除数。
 
 ---
 
@@ -402,20 +345,25 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 | `frame_time` | 帧间隔秒数 | 与上一次正式 Present 入口比较，第一次从 DLL 启动起算。回退的时钟间隔记为 0。 |
 | `fps` | 平滑帧率 | 使用共享的 DX11 FPSCounter，以 0.1 为平滑系数；零间隔和长于一秒的间隔保持上次帧率。 |
 | `frame_number` | 帧号 | 正式 Present 返回后递增。四个帧参数都按 float32 发布，同一条表达式读到同一份帧数据。 |
-| `draw_type` | 调用类型 | DrawInstanced 为 3，DrawIndexedInstanced 为 4，直接 Dispatch 命中蒙皮匹配时为 8。无调用上下文时为 0。 |
-| `thread_group_count_x`、`thread_group_count_y`、`thread_group_count_z` | 原派发的线程组数 | 在直接 Dispatch 命中的蒙皮覆盖里可读，post 赋值在原生派发返回后求值。 |
+| `draw_type` | 调用类型 | `DrawInstanced` 为 3，`DrawIndexedInstanced` 为 4，直接 `Dispatch` 为 8；已登记 `ExecuteIndirect` 分别为 5 / 6 / 9。无调用上下文时为 0。 |
+| `indirect_offset` | 间接参数偏移 | 已登记间接绘制/派发的 `ArgumentBufferOffset`（64 位字节偏移转 float32）。 |
+| `draw_number`、`dispatch_number` | 逐命令列表调用计数 | 每个游戏命令列表包装器独立累计的绘制与派发次数（首个为 1，跨 Reset/重载保留）；无游戏录制列表时返回 `NaN`。 |
+| `thread_group_count_x`、`thread_group_count_y`、`thread_group_count_z` | 原派发的线程组数 | 在直接 Dispatch 命中的覆盖里可读（间接派发与图形中为 0）。 |
 | `vertex_count`、`index_count`、`instance_count` | 当前直接绘制的数量 | 每实例的顶点数或索引数及实例数。 |
 | `first_vertex`、`first_index`、`first_instance` | 当前直接绘制的起点 | 索引绘制的基顶点按 DX11 的 UINT 转 float32 规则取值。 |
+| `scissor_left/top/right/bottom`、`scissor0_*`–`scissor15_*` | 裁剪矩形 | 当前游戏直接命令列表上的裁剪矩形像素边界（省略槽号取 0）。 |
+| `hunting`、`frame_analysis` | 实时工具状态 | `hunting` 开启为 1、关闭为 2；`frame_analysis` 抓帧中为 1、否则为 0。 |
+| `vs`、`hs`、`ds`、`gs`、`ps`、`cs` | 着色器筛选索引 | 当前管线各阶段的 `filter_index`（未绑定 `-0.0`，无匹配 `+0.0`，默认匹配 `1`）。 |
+| `ps_hash0`–`ps_hash3` | 像素着色器哈希分段 | 当前图形 PSO 像素着色器 64 位哈希的四个 16 位无符号分段。 |
+| `draw_has_override` | 绘制覆盖候选门控 | 按 `[Rendering] draw_has_override_slots` 检测当前绘制是否可能命中 `[TextureOverride]`（命中为 1）。 |
+| `compute_dispatch_succeeded` | 自定义计算结果 | 最近一次独立自定义 CS 派发成功时为 1，否则为 0。 |
+| `ps_srv_format/width/height/mips(N)`、`ps_declares_texture(N)`、`draw_rt_count()` | 原始 PS 纹理与静态反射查询 | 查询绘制开始时原始 `ps-tN` 二维纹理属性，及基于静态 PSV0+RDEF 反射的 PS 纹理声明与 PSO 颜色目标数。 |
 
-以下名称有兼容写入但**恒为 0**，不能用于判断实际状态（`DX12VmFrameVariablesUtils.h:115`）：
+仅以下兼容立体名称恒返回 `0`：
 
 | 名称 |
 | --- |
-| `hunting`、`frame_analysis`、`sli`、`stereo_active`、`stereo_available` |
-
-### 5.3 不存在实时计数的名称
-
-`draw_number` 和 `dispatch_number` 的逐调用计数仍待实现。
+| `sli`、`stereo_active`、`stereo_available` |
 
 ---
 
@@ -427,13 +375,19 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 
 | 键 | 含义 | 默认值 |
 | --- | --- | --- |
-| `type` | 资源类型说明 | 空 → **按缓冲处理**（`ResourceConfigLooksLikeBuffer`，`src/DirectX12/ModRuntime/DX12ModRuntimeLoad.cpp:1716`） |
+| `type` | 资源类型说明（缓冲类、`Texture1D/2D/3D/Cube`、`RWTexture2D`/`RWTexture2DArray` 等） | 空且无 `mode = uav` 时按缓冲处理 |
+| `mode` | `mode = uav`（无 `filename`/`data`/`compute_scope` 时创建跨帧持久可写二维纹理或纹理数组 UAV） | 空 |
 | `filename` / `file` | 初始数据路径 | 空 → 只考虑内联 `data` |
-| `format` | DXGI 格式 | 空 → `DXGI_FORMAT_UNKNOWN` |
-| `data` | 内联十六进制数据 | 空 |
-| `stride` | 元素步长（字节） | 创建缓冲时按格式推导。无格式的结构化缓冲使用整份初始数据作为一个结构 |
-| `array` / `array_size` | 缓冲元素数 | 省略时按初始数据字节数创建 |
-| `byte_width` / `width` | 缓冲字节数 | 省略时使用元素数与步长，或初始数据长度 |
+| `color_space` | 文件纹理 RGB 采样空间：`sRGB` / `Linear`（省略按文件判断，PNG 可配 `[System] force_detect_color_space = 1`） | 自动 |
+| `format` | 完整 DXGI 格式名（可带或不带 `DXGI_FORMAT_` 前缀）或十进制编号 | 空 → `DXGI_FORMAT_UNKNOWN` |
+| `match_format` / `original_format` | 资源匹配格式元数据（`->getmatchformat` / `->originalformat`），同节内 `match_format` 优先 | `-1` |
+| `data` | 内联十六进制字节、带类型数值序列或双引号 ASCII 文本 | 空 |
+| `stride` | 元素步长（字节），支持静态整数表达式 | 按格式推导 |
+| `array` / `array_size` | 缓冲元素数或纹理数组层数（`->array`；持久 `RWTexture2D` `array > 1` 建数组） | 省略 |
+| `byte_width` / `width`、`height`、`mips` | 缓冲字节数（`byte_width` 优先于 `width`）或纹理宽/高/mip 声明值（支持静态表达式） | 省略 |
+| `bind_flags` | 对缓冲类型控制 UAV 写入与 `clear` 权限（识别短名称如 `shader_resource`、`unordered_access`） | 按类型推导 |
+| `compute_scope` / `compute_full_write` | `recording`/`command_list` 录制期局部可写缓冲与满写复用池提示 | 省略 |
+| `max_copies_per_frame` | 单帧最大非空赋值次数（`0` 不限） | `0` |
 
 缓冲的 D3D12 描述固定使用 `DepthOrArraySize = 1`。`array` 通过“元素数 × 步长”决定 `Width`，显式 `byte_width` 优先。`byte_width`、`array` 和 `stride` 支持静态整数表达式，取值 `-1` 时按省略处理。录制期缓冲和驻留上传缓冲均使用此规则。[资源大小配置](../usage/dx12/resources.md)
 
@@ -466,31 +420,11 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 
 创建大小大于文件或内联数据长度时，末尾补零。创建大小较小时，只上传能容纳的前缀。
 
-### 6.4 格式限制
+### 6.4 格式与 DDS 支持
 
-**缓冲的 `format`**（`ParseDx12ResourceFormat`，`src/DirectX12/ModRuntime/DX12ModRuntimeLoad.cpp:6`）只识别：
-
-| 写法 | 结果 |
-| --- | --- |
-| 空 | `DXGI_FORMAT_UNKNOWN` |
-| `r16_uint` / `r32_uint`（可带 `dxgi_format_` 前缀） | `DXGI_FORMAT_R16_UINT` / `DXGI_FORMAT_R32_UINT` |
-| 纯十进制数字 | 直接当作 `DXGI_FORMAT` 枚举值 |
-| 其它字符串 | `DXGI_FORMAT_UNKNOWN` |
-
-解析出的格式主要影响**索引缓冲**的索引格式：替换索引缓冲时，格式为 `R16_UINT` / `R32_UINT` 则采用之，否则沿用游戏当前索引视图格式，再否则回退 `R32_UINT`（`src/DirectX12/ModRuntime/DX12CommandListExecutor.h:380`）。因此 `format = r16_uint` 应当与实际索引位宽一致。
-
-**纹理的格式由文件内容决定**，`format` 键不参与纹理格式选择。DDS 解析（`ParseDds`，`src/DirectX12/ModRuntime/DX12DdsTextureLoadUtils.h:325`）的限制：
-
-| 限制 | 失败 `reason` |
-| --- | --- |
-| 魔数必须是 `DDS `，头长 124，像素格式长 32，宽高非零 | `bad_magic` / `bad_header` / `too_small` |
-| **不支持 CubeMap**（`caps2 & 0x200`），**不支持 3D 纹理**（`depth > 1`） | `unsupported_dimension` |
-| DX10 头要求 `resourceDimension == 3`（TEXTURE2D）且 `arraySize == 1` | `unsupported_dx10_dimension` |
-| 格式必须是已知格式（BC1~BC7、DXT1/3/5、ATI1/2、BC4/BC5、若干 fourCC、RGB 位掩码 32/16 位、Luminance/Alpha） | `unsupported_format` |
-| 格式的位宽必须已知 | `surface_info_failed` |
-| mip 链数据不得被截断 | `truncated_data` |
-
-DX11 的 `mips`、`color_space`、`bind_flags`、`original_dhash` 等字段在 DX12 没有对应实现。
+- **格式解析**（`ParseDx12ResourceFormat`，`DX12ModRuntimeLoad.cpp`）：通过共享 `ParseFormatString` 接受十进制 DXGI 枚举值以及完整 DXGI 格式名（大小写不敏感，可带或不带 `DXGI_FORMAT_` 前缀），供索引缓冲、格式化缓冲、持久 `RWTexture2D` UAV、`data` 类型编码与 `->format` 使用。
+- **DDS 维度支持**（`src/DirectX12/ModRuntime/DX12DdsLayout.cpp`）：支持 `Texture1D`、`Texture1DArray`、`Texture2D`、`Texture2DArray`、`Texture3D`、`TextureCube` 与 `TextureCubeArray` 及其完整 mip 链；`color_space`（`sRGB`/`Linear`）可覆盖支持线性/sRGB 变体的格式视图。
+- 纹理的 `bind_flags` 与 `original_dhash` 仍待支持。
 
 ### 6.5 资源与绘制绑定
 
@@ -512,20 +446,18 @@ DX11 的 `mips`、`color_space`、`bind_flags`、`original_dhash` 等字段在 D
 - 别名随配置重载清空。
 - 捕获只支持 2D 纹理 SRV。
 
-### 6.7 不支持的资源操作
-
-当前 DX12 **没有**实现以下 DX11 资源语义，出现在配置里会被静默忽略：
+### 6.7 当前仍不支持的 DX11 资源与命令操作
 
 | 操作 | 状态 |
 | --- | --- |
-| `copy` / `copy_desc`（资源间 GPU 拷贝） | 未实现 |
-| 资源 Region（`region`） | 未实现 |
-| 动态槽（dynamic slot / `this` 的动态重定向表） | 未实现 |
-| `store`（GPU→CPU 回读） | 未实现（DX11 语义见 [`ini-language-extensions/commands/README.md`](ini-language-extensions/commands/README.md)） |
-| `dump` / `clear` / `analyse_options` | 未实现，导出走内置 F8/F9 |
-| 池（Pool）与 `PoolX[...]` 访问 | 未实现 |
-| `preset` / `exclude_preset` | 未实现 |
+| `copy_desc` | 未实现 |
+| 动态槽（`ps-t[$i]`）与槽范围（`ps-t[0:3]`） | 未实现 |
+| 非文件纹理池、`spatial` 池、池超时淘汰、变量池 | 未实现（文件纹理 `ring`/`fifo`/`static` 池已支持） |
 | 命令列表 `ref` 回调 | 未实现 |
+| `dump` 直接指定绑定槽或资源区间 | 未实现（命名资源 `dump` 已支持） |
+| `clear` 清除纹理、绑定槽或区域 | 未实现（命名可写缓冲 `clear` 已支持） |
+| `store` 同步回读 GPU 写入的默认堆缓冲 | 未实现（命名上传缓冲与游戏上传 CBV 的 `store` 已支持） |
+| `[Filter*]` 与运行时 INI dHash 匹配 | 未实现（MCP `dx12_texture_dhash` 可采样） |
 
 ---
 
@@ -591,16 +523,16 @@ DDS 纹理的像素上传走一条**私有队列 + 围栏**通道（`src/DirectX
 | 主题 | DX11 | DX12 |
 | --- | --- | --- |
 | 表达式数值 | float32 算术、比较、位操作、数学函数、`**`、`===`、二进制字面量 | 数字解析、算术、位运算、移位和一元数学函数与 DX11 共享实现。`===`、`!==` 比较 float32 位模式 |
-| 逻辑求值 | — | `&&` / `\|\|` **两侧都求值**（不短路） |
-| 除零 | — | 结果为 0，不报错 |
+| 逻辑求值 | 安全条件受 `expression_short_circuit` 控制 | 同 DX11（`mod_runtime_optimizations` & `expression_short_circuit`，F8/debug 时两侧求值） |
+| 除零 | IEEE float32（`±inf` / `NaN`） | 同 DX11 |
 | `[Constants]` 全局声明 | 支持 `global`、`locked`、`persist` | 标量沿用 DX11 声明标志和命名空间规则，同时兼容旧版 `persist $x` 写法 |
-| 递归深度 | 256 层 | `depth > 16` 即停止（`DX12CommandListExecutor.h:1417`） |
-| 自递归 | — | 同名列表已在调用栈上时跳过该次调用（`:1744`，`EnterCommandList`） |
-| 帧计数器 | `frame_number`、`draw_number`、`dispatch_number` | 主交换链帧号已接入，逐绘制与逐派发计数待实现 |
-| `store` / Region / 动态槽 / 池 | 支持 | 未实现 |
-| CubeMap / 3D DDS | 支持 | 不支持（`unsupported_dimension`） |
-| 资源 `array` | 数组纹理 | 只被解析，不参与资源创建 |
-| `format` | 纹理格式字符串 | 只识别 `r16_uint` / `r32_uint` / 数字枚举 |
+| 递归深度 | 256 层 | `depth > 16` 即停止 |
+| 自递归 | — | 同名列表已在调用栈上时跳过该次调用 |
+| 帧与调用计数器 | `frame_number`、`draw_number`、`dispatch_number` | 均已接入（`draw_number`/`dispatch_number` 按游戏命令列表包装器累计） |
+| `store` / `Region` / `Pool` / `Preset` | 完整支持 | 已支持上传缓冲与游戏 CBV `store`、缓冲 `->Region`、文件纹理 `Pool` 与标量 `Preset`；动态槽/槽范围与非文件纹理池未实现 |
+| CubeMap / 3D / 1D / 数组 DDS | 支持 | 支持（`DX12DdsLayout.cpp`） |
+| 资源 `array`、`mips`、`color_space`、`mode = uav` | 支持 | 均已接入（`RWTexture2D`/`RWTexture2DArray` 持久 UAV、DDS 颜色空间与数组缓冲/纹理） |
+| `format` | 完整 DXGI 格式名与编号 | 同 DX11（`ParseFormatString`） |
 
 ---
 
@@ -641,17 +573,7 @@ x87 = 1
 post x87 = $saved_x
 ```
 
-`post x87 = $saved_x` 只在 post 阶段生效：先记下旧值，改写常量，在 post 阶段把旧值写回。注意表达式在**写入时刻**求值，所以必须在改写前先保存。
-
-**前提**：该列表必须在 post 阶段被运行，例如由覆盖段用 `post = CommandListTemporary` 触发：
-
-```ini
-[TextureOverrideBody]
-hash = 12345678
-post = CommandListTemporary
-```
-
-在 pre / main 阶段调用该列表时，`post x87 = $saved_x` 会被**静默丢弃**（`PostVariableAssignment` 只在 `includePost` 为真时排队，`src/DirectX12/ModRuntime/DX12CommandListExecutor.h:1683`），既不生效也没有提示。
+`post x87 = $saved_x` 会在调用的 post 阶段执行：先记下旧值，改写常量，待 post 阶段再把旧值写回。注意表达式在**写入时刻**求值，所以必须在改写前先保存。在动态图形、计算、独立 Present、按键与 `[Constants]` 的分阶段命令列表中，常规 `run = CommandListTemporary` 即可按 pre/post 阶段分别运行。
 
 ### 9.3 按分支替换纹理
 
@@ -771,5 +693,4 @@ dispatch = 64, 1, 1
 
 1. **`checktextureoverride` 的实际命中面**：源码按绑定目标解析并查找覆盖，实际能命中哪些目标取决于游戏根签名与描述符跟踪结果，未实测。
 2. **描述符绑定替换的槽位映射**：目标槽位（`ps-tN` 等）与游戏根签名寄存器槽的对应关系由描述符跟踪得出，替换是否落到预期寄存器需用帧分析确认，参见[计算输出替换](../usage/dx12/texture-overrides.md)。
-3. **自定义元素的多绘制函数体**：源码注释说明会退化为默认 4 顶点 strip（`DX12CommandListExecutor.h:1464`），实际表现需实机观察。
-4. **上传通道与游戏队列的等待时序**：源码为 GPU 侧围栏等待，跨队列的实际表现需在游戏中观察。
+3. **上传通道与游戏队列的等待时序**：源码为 GPU 侧围栏等待，跨队列的实际表现需在游戏中观察。

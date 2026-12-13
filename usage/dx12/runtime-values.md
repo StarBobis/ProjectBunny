@@ -24,6 +24,12 @@
 | `effective_dpi` | 游戏窗口所在显示器的有效 DPI。100% 缩放为 96，150% 为 144。首次取得窗口前读取主显示器，查询失败时取 96 |
 | `frame_analysis` | 帧分析会话开启时为 1，关闭时为 0 |
 | `hunting` | 定位开启时为 1，正常关闭时为 2。切换热键生效后立刻更新 |
+| `ps_hash0`、`ps_hash1`、`ps_hash2`、`ps_hash3` | 当前图形 PSO 像素着色器 64 位哈希的四个 16 位无符号分段（由低到高，每段 `(hash >> (16 * i)) & 0xffff`），可配合 `dx12_draw_plan` 区分不同着色器分支 |
+| `vs`、`hs`、`ds`、`gs`、`ps`、`cs` | 当前绑定着色器在对应阶段的 `filter_index`（无匹配时为 0），详见[着色器覆盖与模型筛选](./shaders#在命令列表中读取另一个阶段的着色器) |
+| `draw_has_override` | 当前绘制按 `[Rendering] draw_has_override_slots` 检测到已绑定资源可能命中 `[TextureOverride]` 时为 1，否则为 0（详见[变量与表达式](./expressions#检查当前绘制是否可能命中纹理覆盖)） |
+| `compute_dispatch_succeeded` | 最近一次独立自定义计算着色器派发成功时为 1，否则为 0 |
+| `ps_srv_format(N)`、`ps_srv_width(N)`、`ps_srv_height(N)`、`ps_srv_mips(N)` | 绘制开始时原始 `ps-tN` 二维纹理的格式、宽高和 mip 总数，缺失时返回 0 |
+| `ps_declares_texture(N)`、`draw_rt_count()` | 基于静态着色器反射和 PSO 布局查询 PS 是否在空间 0 声明 `tN`（`0`–`63`）及当前颜色目标数（缺失时分别为 `0` 和 `-1`），关闭描述符跟踪后仍可用 |
 
 窗口、光标和分辨率值在帧边界更新，不是每次表达式都查询系统。
 

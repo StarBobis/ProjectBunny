@@ -8,7 +8,7 @@
 | global/local/persist、分支、基本四则与逻辑表达式 | 可用 |
 | Key cycle/hold/toggle、反向循环、标量过渡 | 变量和 IniParams 分量均可按线性或余弦曲线过渡，支持逐档条件、激活与释放回调，见[按键配置](./mods#让变量平滑变化) |
 | TextureOverride、ShaderOverride | 可用，支持字段以对应参考页为准 |
-| Resource 文件、资源别名、图形纹理 SRV 捕获 | 可用，依赖执行上下文 |
+| Resource 文件、资源别名、纹理复制与持久 UAV | 支持文件/内存资源、别名、图形/计算纹理 `copy`/`resolve_msaa`、缓冲 `->Region`、以及 `mode = uav` / `RWTexture2D` / `RWTexture2DArray` 持久可写纹理，依赖执行上下文 |
 | CustomShader | 有独立执行路径，状态与资源支持不等同 DX11 |
 | Present、CommandList | 可用；post 和嵌套边界不同 |
 | ShaderRegex 无 Pattern 的模型筛选 | 可用 |
@@ -19,9 +19,9 @@
 | 着色器 `filter_index` | 可从命令列表读取六个阶段的索引，支持 ShaderOverride 和 ShaderRegex |
 | 纹理 `filter_index` 与 `->tocandidate` | 绘制和普通游戏派发可[查询固定 SRV 槽的匹配](./texture-overrides#在命令列表中查询匹配)，支持空间 0 的 t0 到 t127 |
 | ShaderRegex 磁盘缓存 | DXBC、DXIL 均支持跨启动复用命中、未命中和补丁。DXIL 补丁重新校验签名和游戏管线接口。见[缓存配置](./shaders#跨启动复用-shaderregex-结果) |
-| ShaderRegex DXIL 指令改写 | 从 F9 导出的 DXIL 文本改写指令，保留根签名，使用 DXC 重新汇编和签名验证 |
-| Pool、Region、动态槽与槽范围 | 不支持 DX11 扩展语法 |
-| 资源 getter、`@/#`、dHash | 绘制和派发命令列表可读取命名资源的 `->width`、`->height`、`->array`、`->mips`、`->format`，见[命名资源](./expressions#读取命名资源的纹理属性)。还可读取[缓冲区步长](./expressions#读取缓冲区步长)、[命名缓冲和 SRV 槽的字节数](./expressions#读取缓冲区字节数)，以及[六个着色阶段 SRV 的格式和尺寸](./expressions#读取各阶段-srv-槽的格式和尺寸) |
+| ShaderRegex DXIL 指令改写 | 从 F9 导出的 DXIL 文本改写指令，保留根签名，使用 DXC 重新汇编、签名验证，并核对资源绑定与结构化缓冲区步长 |
+| Pool 与 Region | `[Pool*]` 支持文件纹理的 `ring`、`fifo` 和静态池（`#Pool`、`Pool->size`/`index`、`Pool[i]`、`Pool[*]`、区间复制与重置）；缓冲区支持 `->Region(offset, length)`。暂不支持动态槽（`ps-t[$i]`）、槽范围（`ps-t[0:3]`）、`spatial` 池、池超时淘汰及非文件纹理池 |
+| 资源 getter、`#`、dHash | 绘制和派发命令列表可读取命名资源和 `ib`/`vbN`/`*-cbN`/`cs-u0..63`/`null` 的 `->width`、`->height`、`->array`、`->mips`、`->format`、`->offset`、`->stride`、`->size`、`->getmatchformat`、`->originalformat`，以及六个着色阶段 SRV 的格式和尺寸；池支持 `#Pool`、`#Pool[i]`、`Pool->size`/`index` 与 `Pool[i]->index`/`getmatchformat`/`originalformat`。暂不支持 `@` 及运行时 INI 内 dHash 匹配（dHash 可通过 MCP `dx12_texture_dhash` 采样） |
 | 一元数学函数、二进制字面量、幂、float32 位模式比较、位运算、位移 | 可用，见[表达式](./expressions) |
 | `random(上限)` | 可用，支持变量、负上限和嵌套表达式 |
 | `locked` | 支持只读全局标量，声明和持久化规则见[表达式](./expressions) |
@@ -30,10 +30,10 @@
 | analyse_options | F8 捕获支持按绑定选取资源和 `persist`，见[帧分析](./frame-analysis#按调用选择导出资源) |
 | `dump` 命令 | F8 录制期间可[导出命名资源](./frame-analysis#在命令列表中导出命名资源)，包括二维文件纹理的 JPEG 预览和二维纹理 GPU 副本的描述。暂不支持直接指定绑定槽或资源区间 |
 | Preset 标量覆盖、激活条件、逐帧触发与排除 | 支持命名空间、命令去重、线性和余弦过渡，见[命令列表](./command-lists#用-preset-按帧覆盖变量) |
-| 输入暂停模式、DX11 全局 Device/Rendering/Logging | 不按 DX11 语义执行 |
-| 显式实例绘制 | 替换绘制支持 `drawinstanced` 和 `drawindexedinstanced`。独立 Present 图形元素支持前者 |
-| 间接绘制与间接派发命令 | [独立 Present 图形元素](./custom-shaders.md#present-间接绘制)支持 `drawinstancedindirect` 和 `drawindexedinstancedindirect`，参数来自 Mod 只读缓冲。游戏绘制替换也支持这两条命令读取同次独立计算写入的参数，索引绘制按当前索引视图校验。独立计算 CustomShader 支持 [`dispatchindirect`](./shaders.md)。 |
-| DX11 输入布局设置器、Stream Output | 不直接迁移 |
+| 输入暂停模式、`[Rendering]`、`[Logging]`、`[Device]` | `[Input]` 暂停模式（`input`/`input_disable_mode`/`toggle_input`）与 13 项 `[Rendering]` 配置已接入（见[INI 与命名空间](./configuration)）；`[Logging]` 仅用于切换 `debug` 诊断与短路；DX11 `[Device]` 项不适用 |
+| 显式实例绘制 | 替换绘制与独立 Present 图形元素均支持 `drawinstanced`、`drawindexed`、`drawindexedinstanced` 和 `draw`/`drawindexed = auto` |
+| 间接绘制、间接派发与原生 `ExecuteIndirect` | [独立 Present 图形元素](./custom-shaders#present-间接绘制)支持 `drawinstancedindirect` 和单参数 `drawindexedinstancedindirect`（参数来自 Mod 只读缓冲）；游戏绘制替换支持单次及批量 `drawindexedinstancedindirect` 读取同次计算写入的参数；独立计算 CustomShader 支持 [`dispatchindirect`](./shaders)；原生 `ExecuteIndirect` 支持 `ShaderOverride`/`ShaderRegex` 标量前后置回调、`indirect_offset` 与 PreSkin 间接派发 |
+| DX11 输入布局设置器、Stream Output | 输入布局支持作用域内的 `vb0..vb31->ElementFormat(semantic, index)` 与 `ElementOffset`（见[命令列表](./command-lists)）；Stream Output 不直接迁移 |
 | DX11 立体驱动配置 | 不适用 |
 
 ## 迁移顺序

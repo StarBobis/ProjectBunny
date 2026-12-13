@@ -15,14 +15,15 @@
 
 | 能力 | 触发方式 | 产物 | 适用构建 | 前置条件 |
 | --- | --- | --- | --- | --- |
-| 定位（Hunting） | 小键盘 `0` | 游戏内绿色文字 + 剪贴板 Hash | 全部构建 | 游戏在前台；修饰键全部松开 |
-| 抓帧（FrameAnalysis） | `F8` | `FrameAnalysis-<日期-时间>\` 目录 | 全部构建 | **必须先开启 Hunting** |
-| 着色器导出 | `F9` | `ShaderFixes\` 目录 | 全部构建 | 无（Hunting 可关） |
-| 重载 Mod 配置 | `F10` | 无（覆盖层提示） | 全部构建 | 无 |
-| 性能面板（HUD） | `F11` 切换 / `F12` 冻结 | 游戏内叠加文本 | 全部构建 | 无 |
-| 诊断日志 | 自动 | `d3d12_log.txt` | **仅 TIMING 版** | 无 |
-| 卡死看门狗 / 长等待见证 | 自动 | 日志 | **仅 TIMING 版** | 无 |
-| 崩溃自诊断 | 崩溃时自动 | 日志尾部 + `.dmp` | **仅 TIMING 版** | 无 |
+| 定位（Hunting） | 小键盘 `0`（可在 `[Hunting]` 重绑） | 游戏内绿色文字 + 剪贴板 Hash | 全部构建 | `[Hunting] hunting != 0`；按键条件与前台限制按 `[Hunting]`/`[System]`/`[Input]` 判定 |
+| 抓帧（FrameAnalysis） | `F8`（`analyse_frame`） | `FrameAnalysis-<日期-时间>\` 目录 | 全部构建 | **必须先开启 Hunting** 且 `[DX12Gates] descriptor_history` 与持续视图记录有效 |
+| 着色器导出 | `F9`（固定键） | `[Rendering] override_directory`（默认 `<d3dx.ini 目录>\ShaderFixes\`） | 全部构建 | `override_directory` 非空（Hunting 可关） |
+| 重载 Mod 配置 / 清空用户设置 | `F10` / `Ctrl+Alt+F10`（可重绑） | 覆盖层提示 | 全部构建 | 无（`[Input] input_disable_mode = all` 暂停时需先 `toggle_input`） |
+| 性能面板（HUD） | `F11` 切换（4 模式）/ `F12` 冻结 | 游戏内叠加文本 | 全部构建 | 无 |
+| 本机 MCP 自动化与探针 | `[System] mcp_enabled = 1` + `scripts/dx12-mcp.py` | 62 个 MCP 工具（快捷键、F8、定点抓取、资源溯源、蒙皮探针、GPU 时间线、转储解析、共享内存监控） | 全部构建（唤醒追踪与日志仅 TIMING 版） | 本机同账户；监控支持启动前开启 |
+| 诊断日志 | 自动 | `d3d12_log.txt` | **仅 TIMING 版** | `native_passthrough = 0` |
+| 卡死看门狗 / DRED / 长等待见证 | 自动 | 日志 | **仅 TIMING 版** | `native_passthrough = 0` |
+| 崩溃自诊断 | 崩溃时自动 | 日志尾部 / `d3d12_crash_*.txt` + `.dmp` | **仅 TIMING 版** | `native_passthrough = 0` |
 
 > TIMING 版 = 用 `scripts/build_release_timing_x64.ps1` 构建的 Release（定义 `DX12_RELEASE_TIMING`）。普通 Release 版**不产生日志文件**，唯一的可见诊断是 HUD 叠加层。
 
@@ -32,15 +33,20 @@
 
 ### 2.1 开关与前提
 
-- 小键盘 `0` 切换 Hunting。开关与游戏内绿色文字是**同一个状态**：不存在"Hunting 开着但文字被隐藏"的中间态（`DX12HuntToggle` 同时翻转 `gHuntingActive` 与运行模式 `DX12RuntimeMode::Hunting` / `Mod`）。
-- 打开 Hunting 会**清空**此前累积的所有候选集合（VS/PS/CS/IB/VB 的 visited 列表与已选中的项），并提升跟踪代次（`DX12CommandListRuntime::BumpTrackingGeneration`）、预热描述符历史（`DX12PrimeDescriptorHistoryForHunting`）。
+- `toggle_hunting`（默认小键盘 `0`）切换 Hunting。开关与游戏内绿色文字是**同一个状态**：不存在"Hunting 开着但文字被隐藏"的中间态（`DX12HuntToggle` 同时翻转 `gHuntingActive` 与运行模式 `DX12RuntimeMode::Hunting` / `Mod`）。
+- 打开 Hunting 会清空先前累积的候选集合并提升跟踪代次（`DX12CommandListRuntime::BumpTrackingGeneration`）；日志 `DX12HuntToggle` 记录 `stage=state|hotpath_update|bump_generation`（`DX12PrimeDescriptorHistoryForHunting` 仅在 F8 帧分析路径调用，不在 Hunting 开关处调用）。
 - 关闭 Hunting 会清掉热路径开关，但**不会**清理描述符/资源跟踪队列里已经记录的条目。
+- **单目标跟踪状态机**：Hunting 同一时刻只跟踪**一个**类别（`gSearchTarget`: `None | VS | PS | CS | IB | VB`）。通过导航键切换到另一类别时，`SetSearchTargetLocked` 会清空全部 5 类候选并重置选择，首个按键挂起方向并在下一帧收集候选后选中。
 
-DX11 的 `[Hunting]` 配置段在 DX12 **不存在**：`config/d3dx.ini` 开头已注明 `[Hunting]`、`[Device]`、`[Rendering]`、`[Logging]` 属于仅 DX11 运行时支持的段落并被移除。
+DX12 **已完整实现 `[Hunting]` 配置段**（见 `config/d3dx.ini` 与 `src/DirectX12/Config/DX12HuntingHotkeys.h`）：支持 `hunting`（`0`/`1`/`2`，`0` 禁用定位热键并将运行时值设为 `2`）、`overlay_buffer_hash_lifetime`（默认 `-1` 不淘汰，非负整数按未提交帧数过期 IB/VB 候选）、`repeat_rate`（默认 `6` 次/秒，`0` 关闭连发）、`dump_mips`、`analyse_options` 以及 22 个可重绑热键（另含固定不可重绑的 `F9` 着色器导出键，以及 `[Input] toggle_input`）。
 
 ### 2.2 按键
 
-所有快捷键都要求 **Ctrl / Alt / Shift / Win 全部松开**（`modifierDown` 判定），并且游戏在前台。导航键以 166 ms 为间隔自动重复（约 6 次/秒）。
+内置热键由 `[Hunting]` 中的组合键配置驱动（支持键盘、鼠标与 XInput 手柄），不再写死全局修饰键屏蔽或强制前台：
+
+- 前台检查由 `[System] check_foreground_window`（默认 `0`，允许后台）与 `additional_foreground_window` 控制；
+- 输入暂停由 `[Input]` 的 `input`、`input_disable_mode = mods|all`、`toggle_input` 控制；
+- 随包模板默认绑定下表按键（`reload_config = no_modifiers VK_F10`、`wipe_user_config = ctrl alt no_shift VK_F10`；若省略 `reload_config`，内置回退才会附加 `no_VK_DECIMAL`）：
 
 | 目标 | 上一个 | 下一个 | 复制 Hash |
 | --- | --- | --- | --- |
@@ -50,40 +56,30 @@ DX11 的 `[Hunting]` 配置段在 DX12 **不存在**：`config/d3dx.ini` 开头�
 | 顶点缓冲区 VB | 小键盘 `/` | 小键盘 `*` | 小键盘 `-` |
 | 计算着色器 CS | 小键盘 `.` + `1` | 小键盘 `.` + `2` | 小键盘 `.` + `3` |
 
-- 小键盘 `+`（`VK_ADD`）清除**当前选择**（只取消 armed 标记，候选列表保留）。
-- **所有**快捷键都受小键盘 `.` 的双向判定约束（统一生效条件是 `!modifierDown && (decimalDown == binding.requiresDecimal)`）：
-  - CS 的三个键**必须按住小键盘 `.`**（`requiresDecimal = true`）；
-  - 其余全部绑定——PS/VS/IB/VB、小键盘 `+` 以及 `F8` / `F9` / `F10` / `F11` / `F12`——都要求小键盘 `.` **没有**按下（`requiresDecimal = false`）。按住小键盘 `.` 时，这些功能键同样被抑制。
-- `F8` / `F9` / `F10` / `F11` / `F12` 不受 Hunting 开关限制（但仍受上面的小键盘 `.` 约束）。
+- `done_hunting`（默认小键盘 `+`）调用 `DX12HuntResetSelection()` → `SetSearchTargetLocked(None)`，**清空全部五类（VS/PS/CS/IB/VB）候选列表并重置当前选择**（并非仅清除 armed 标记）。
+- 小键盘 `.` 的匹配由每条绑定自己的 `VK_DECIMAL` / `no_VK_DECIMAL` 决定，可自由改绑；留空即禁用该绑定。
 
 ### 2.3 采到的 Hash 是什么
 
 | 类别 | Hash 位宽 | 来源 |
 | --- | --- | --- |
 | VS / PS / CS | 64 位 | 着色器字节码的 FNV-1a 64（`Fnv1a64`） |
-| IB / VB | 32 位 | 绑定**视图**的内容 Hash（`DX12HashIaBufferContentView`，输入为 GPU VA、大小、stride、格式、槽位） |
+| IB / VB | 32 位 | 按布局归并（`IaSelectionHash`），显示并复制该条目首次观测到的视图内容 Hash（`DX12HashIaBufferContentView`） |
 
-IB/VB 的身份是**视图级**而不是"每次 draw 的片段"：同一个网格用不同的 `baseVertex` / 索引区间绘制时会折叠成同一条候选，因此场景里通常只出现少量缓冲。复制出来的 IB/VB Hash 与 Mod 里 `ib=` / `vb=` 匹配使用的那套值一致，可直接粘贴。
+IB/VB 候选按布局归并，同一个网格跨帧副本与同规格槽位会折叠成同一条候选。复制出来的 IB/VB Hash 与 Mod 里 `ib=` / `vb=` 匹配使用的那套值一致，可直接粘贴。
 
-候选集合在 Hunting 打开期间**不会老化淘汰**（对齐 DX11 的 `overlay_buffer_hash_lifetime=-1`）。这是刻意的：已 armed 的选择会让它自己的绘制被跳过，若此时淘汰条目就会出现"跳过→消失→再出现"的抖动。
+`[Hunting] overlay_buffer_hash_lifetime` 默认为 `-1`（不自动过期，避免已选中隐藏的目标在切换时抖动）；设为非负整数后，未在指定帧数内再次提交的 IB/VB 候选会自动淘汰。
 
 ### 2.4 选择的效果与屏幕文本
 
-一旦某个类别被 armed（选择了候选），匹配的绘制/调度会被**跳过**：
+由于 Hunting 采用单目标状态机，一次仅高亮/跳过当前激活的那个类别（VS、PS、CS、IB 或 VB 之一）：
 
 - armed VS 或 PS：跳过 PSO 里带该 VS / PS 的绘制。
-- armed IB：跳过绑定了同 Hash 索引缓冲的索引绘制。
-- armed VB：跳过绑定了同 Hash 顶点缓冲的绘制。
+- armed IB：跳过绑定了同布局索引缓冲的索引绘制。
+- armed VB：跳过绑定了同布局顶点缓冲的绘制。
 - armed CS：跳过 PSO 里带该 CS 的 `Dispatch`。
 
-屏幕叠加文本（`DX12HuntComposeOverlayText`）两行：
-
-```
-VS:2/17  PS:1/23  CS:0/4  IB:3/9  VB:0/12
-VS 3a1f0c2b9d4e5f60   PS 7c3d5e1f0a2b4c6d   IB 1a2b3c4d
-```
-
-第一行是各类的"当前位置/总数"（位置为 `0` 表示该类有候选但未 armed）；第二行只列出 armed 项及其 Hash。
+屏幕叠加文本（`DX12HuntComposeOverlayText`）只显示当前正在跟踪的单一类别位置/总数及其 armed Hash（不会同时出现多个类别同时 armed）。
 
 复制 Hash 走剪贴板（`CF_UNICODETEXT`）：VS/PS/CS 为 16 位十六进制，IB/VB 为 8 位十六进制。没有 armed 选择时提示 `DX12 hunting: no selected hash to copy`；剪贴板写入失败提示 `Copy <目标> hash failed`。**复制 Hash 不会导出着色器文件**，需要文件请用 `F9`。
 
@@ -93,7 +89,7 @@ Hunting 相关的日志行（TIMING 版）：
 
 | `func` | 关键字段 | 含义 |
 | --- | --- | --- |
-| `DX12HuntToggle` | `stage=state\|hotpath_update\|prime_descriptor_history\|bump_generation`、`enabled` | 开关 Hunting 的各个阶段 |
+| `DX12HuntToggle` | `stage=state\|hotpath_update\|bump_generation`、`enabled` | 开关 Hunting 的各个阶段 |
 | `DX12HuntSelect` | `target=VS\|PS\|CS\|IB\|VB`、`selected`、`count`、`hash` | 上下切换候选 |
 | `DX12HuntIaStats` | `frame`、`ib`、`vb` | 每 120 个呈现帧统计一次候选数量 |
 | `DX12ShaderHunt` | `stage=unregister_command_list`、`commandList` | 命令列表注销 |
@@ -112,28 +108,32 @@ Hunting 相关的日志行（TIMING 版）：
 
 `F8` 的入口是 `DX12UiActions::RunFrameAnalysisRequest`：
 
-1. **先检查运行模式**：不是 Hunting 模式时直接失败，写
-   `func=FrameAnalysisBeginFailed,reason=requires_hunting_mode`，叠加层提示 `Enable Hunting before Frame Dump`，**不会**创建目录。
-2. 创建目录 `<d3d12.dll 所在目录>\FrameAnalysis-%Y-%m-%d-%H%M%S`；创建失败写
-   `func=FrameAnalysisBeginFailed,reason=create_directory_failed`，叠加层提示 `Frame analysis failed: cannot create directory`。
-3. 成功则写 `func=FrameAnalysisArmed`，叠加层提示 `Frame analysis armed`，并请求捕获。
+1. **检查阶段门控**：要求 `[DX12Gates] descriptor_history`（及从设备创建起连续的 SRV/UAV 视图记录）有效；否则提示 `"Frame analysis requires continuous SRV/UAV views and descriptor history"`。
+2. **检查忙状态**：若已有 F8 抓帧或 F9 着色器导出正在进行，则跳过本次请求。
+3. **检查运行模式**：不是 Hunting 模式时失败，写 `func=FrameAnalysisBeginFailed,reason=requires_hunting_mode`，叠加层提示 `Enable Hunting before Frame Dump`，**不会**创建目录。
+4. 创建目录 `<d3d12.dll 所在目录>\FrameAnalysis-%Y-%m-%d-%H%M%S`；创建失败写 `func=FrameAnalysisBeginFailed,reason=create_directory_failed`，叠加层提示 `Frame analysis failed: cannot create directory`。
+5. 成功则写 `func=FrameAnalysisArmed`，叠加层提示 `Frame analysis armed`，并请求捕获。
 
-捕获窗口是**恰好 1 个呈现帧**（`CaptureFramesPerDump = 1`）。捕获期间引擎侧命令列表会被挂起以避免漏记。
+捕获窗口通常为 1 个呈现帧；当启用任一资源导出标志且未启用 `hold` 时，对没有提交任何 Draw/Dispatch 的空插帧最多延后 **8** 次实际 Present（非 `DXGI_PRESENT_TEST`），满 8 次仍无提交工作时结束并写入 `FrameCaptureNoSubmittedWork`（`empty_presents: 8`）。
+
+支持通过 `[Hunting] analyse_options`（全局默认）、命令列表 `analyse_options`（按直接 Draw/Dispatch 覆写及 `persist`）、`[Hunting] dump_mips`（默认 `1` 导出完整 mip/数组/立方体）以及命令列表 `dump = [buf|txt|desc|dds|jpg|jpeg|jps|jpg_dds|jpeg_dds|jps_dds] ResourceName` 控制导出内容。
 
 ### 3.2 目录结构
 
 ```
 <d3d12.dll 所在目录>/
-└─ FrameAnalysis-2026-09-19-181234/
-   ├─ log.jsonl          # 帧清单（JSON Lines）
-   └─ deduped/           # 去重后的实际资源文件
-      ├─ 1a2b3c4d_5e6f7a8b-DXGI_FORMAT_R8G8B8A8_UNORM.dds
+└─ FrameAnalysis-2026-12-13-181234/
+   ├─ log.jsonl                                     # 帧清单（JSON Lines）
+   ├─ cmd-000001-[Section]-ResourceName.{buf|txt|dsc|dds|jpg}  # 命名资源 dump 产物
+   └─ deduped/                                      # 去重后的绑定资源文件
+      ├─ 1a2b3c4d_5e6f7a8b-DXGI_FORMAT_R8G8B8A8_UNORM[-full|-cube|-top].dds
       ├─ 0a1b2c3d.buf
-      └─ 0a1b2c3d.txt     # 缓冲区的文本视图（十六进制）
+      ├─ 0a1b2c3d.txt                               # 按语义解码的文本视图（float4 寄存器/十进制索引/输入布局顶点）
+      └─ 0a1b2c3d.dsc                               # 启用 desc 时的物理分配描述
 ```
 
-- 纹理导出为 **DDS**，文件名形如 `<huntHash>_<fileHash>-<DXGI_FORMAT 名>.dds`；`huntHash` 是可用于 Mod 匹配的 Hash，`fileHash` 是本次读回内容的校验值。
-- 缓冲区导出为 `.buf`（原始字节）并附带同名 `.txt` 文本视图。
+- 纹理导出为 **DDS**（多 mip/数组/立方体按 `-full`、`-cube`、`-top` 区分文件名）；命名二维文件纹理还支持 `dump = jpg` / `jpg_dds` 生成 JPEG 预览。
+- 缓冲区 `.txt` **不是原始十六进制转储**：CBV/SRV/UAV 缓冲按 16 字节 `float4` 寄存器格式输出（`cbN[i].xyzw` / `bufN[i].xyzw`），IB 输出十进制索引，VB 按 InputLayout 解码（仅布局未知时回退 hex+float）。
 - 去重键在 Hunting 模式下按"一个 `ID3D12Resource` 只读回一次"归并（对齐 RenderDoc 粒度）；非 Hunting 模式按描述符视图归并。
 
 ### 3.3 `log.jsonl`
@@ -144,15 +144,16 @@ Hunting 相关的日志行（TIMING 版）：
 {"index":0,"func":"Header","schema":"dx12-fa-log/3","present_count_at_start":12345}
 ```
 
-主要记录类型：
+主要记录类型（`src/DirectX12/Runtime/DX12FrameAnalysisManifest.h`）：
 
-| `func` | `type` | 内容 |
+| `func` | `type` / 位置 | 内容 |
 | --- | --- | --- |
-| `Header` | — | schema 版本与抓取起始的 present 计数 |
+| `Header` / `FrameCaptureBegin` / `FrameCaptureEnd` | — | schema 版本、起始 present 计数与 `mcp_qpc` 时间戳 |
 | `DrawIndexedInstanced` / `DrawInstanced` / `Dispatch` | `call.draw` / `call.dispatch` | `call_index`、`draw_id` / `dispatch_id`、`cmdlist`、`pipeline_state`、`pso`、`vs` / `ps` / `cs`（16 位十六进制，缺失为 `-`）、`topology`、顶点/索引数、`ib_gpu` / `ib_bytes` / `ib_fmt`、dispatch 的 `groups_x/y/z` |
-| `BindIA` | `DX12FrameAnalysisManifest.h:416` | IA 绑定：`role`（`IB` / `VB`）、`slot`、`resource`、`dim`、`gpu`、`offset`、`bytes`、`stride`、`fmt`、`fmt_name`、`start_index` / `index_count` / `base_vertex`、`state` / `state_known`、`skin_source`、`producer_*`（计算生产者信息）、`file`、`hash` / `hunt_hash` / `file_hash` |
-| `BindResource` | `DX12FrameAnalysisManifest.h:574` | 描述符/资源绑定：`bind`、`root`、`range`、`reg`、`space`、`desc`、`kind`、`resource`、`dim`、`width` / `height` / `fmt` / `fmt_name`、`view_dimension`、`gpu` / `offset` / `bytes`、`state` / `state_known`、`file`、`status`、`note`、`hash` / `hunt_hash` / `file_hash`、`hash_source` |
-| `FileDump` | `DX12FrameAnalysisManifest.h:338` | 一次成功的资源导出：`status`、`kind`（`texture` / `buffer`）、`file`、`text`、`hash`、`bytes`、`note` |
+| `BindIA` | `DX12FrameAnalysisManifest.h` | IA 绑定：`role`（`IB` / `VB`）、`slot`、`resource`、`dim`、`gpu`、`offset`、`bytes`、`stride`、`fmt`、`fmt_name`、`start_index` / `index_count` / `base_vertex`、`state` / `state_known`、`skin_source`、`producer_*`、`file`、`text`、`description`、`file_offset/bytes`、`view_offset/bytes`、`draw_offset/bytes`、`dump_scope`、`dump_is_draw_slice`、`hash` / `hunt_hash` / `file_hash` / `content_hash` / `descriptor_hash` |
+| `BindResource` | `DX12FrameAnalysisManifest.h` | 描述符/资源绑定：`bind`、`root`、`range`、`reg`、`space`、`desc`、`kind`、`shader_visibility`、`resource`、`dim`、`width` / `height` / `fmt` / `fmt_name`、`view_dimension`、`first_element`、`num_elements`、`structure_byte_stride`、`buffer_view_offset/bytes`、`gpu` / `offset` / `bytes`、`state` / `state_known`、`enhanced_layout`、`file`、`text`、`description`、`status`、`note`、`hash` / `hunt_hash` / `file_hash` / `content_hash` / `descriptor_hash`、`hash_source` |
+| `FileDump` | `DX12FrameAnalysisManifest.h` | 一次成功的资源导出：`status`、`kind`（`texture` / `buffer`）、`file`、`text`、`hash`、`bytes`、`note` |
+| `CommandDumpSkipped` | `DX12CustomCompute.cpp` / `DX12AsyncReadback.cpp` | 命名 `dump` 跳过记录（`target`、`occurrence`、`reason`：纹理/描述跳过及录制缓冲回读跳过原因） |
 
 `hash_source` 区分 `content`（TEXTURE2D 读回内容哈希）与 `descriptor_fallback`（拿不到内容哈希时用描述符视图哈希兜底）——两者数值含义不同，不要混用。
 
@@ -182,7 +183,7 @@ Hunting 相关的日志行（TIMING 版）：
 | `IaBindingAliasSkipped` | `note=copy_batch_aborted` | 复制批次被中止，别名条目不再写 |
 | `IaBindingAliasMissingCanonicalDump` | `note=canonical_dedupe_path_missing` | 去重主条目缺失 |
 
-另外，`DX12ResourceDumpCore::FrameReadbackBudgetBytes()` 当前实现恒返回 `0`，即**没有按字节数截断**；日志里的 `frameReadbackBudget` 字段因此恒为 0，不能当成配额读。
+另外，常规资源转储常量 `frameReadbackBudget`（`DX12ResourceDump.h`）当前恒为 `0`，即绑定资源导出未设置整帧字节上限；命令列表中的录制缓冲 `dump` 则单独受单次 64 MiB、单帧 256 MiB 预算约束。
 
 ### 3.5 已知限制
 
@@ -199,19 +200,20 @@ Hunting 相关的日志行（TIMING 版）：
 
 `F9` 不要求 Hunting 开启。流程是"上膛 → 抓下一帧 → 后台线程写文件"：
 
-1. `DX12RequestShaderDump()`：若已有导出在进行（armed / capturing / running），写 `F9 shader dump ignored: already armed/running`，叠加层提示 `F9 shader dump still running`。
+1. `DX12RequestShaderDump()`：若 `[Rendering] override_directory` 被显式设为空，直接禁用并提示 `F9 shader dump disabled: override_directory is empty`；若已有导出在进行（armed / capturing / running），叠加层提示 `F9 shader dump still running`（不再写旧的 ignored 日志行）。
 2. 上膛后叠加层提示 `F9 armed: waiting for next frame`；下一帧开始抓取时提示 `F9 capturing next frame shaders`。
 3. 抓到的帧内着色器在独立线程里落盘；线程内异常会被捕获，叠加层提示 `F9 shader dump failed`，**异常码 `exception=0x...` 只出现在 TIMING 版日志里**（日志行 `F9 shader dump failed after exception=0x...`），普通 Release 没有日志文件，异常码完全不可见。
 
-输出目录固定为 `<d3d12.dll 所在目录>\ShaderFixes`（无法创建时提示 `F9 shader dump failed: cannot create ShaderFixes`，日志为 `Failed to resolve DX12 ShaderFixes directory`）。
+输出目录由 **`[Rendering] override_directory`** 控制（`DX12GetShaderFixesDirectory()`）：省略时默认 `<所加载 d3dx.ini 所在目录>\ShaderFixes`（无主配置时回退 `<d3d12.dll 目录>\ShaderFixes`）；相对路径以 DLL 目录解析；显式留空会禁用 F9 导出。目录无法创建时提示 `F9 shader dump failed: cannot create shader directory`，日志为 `Cannot create F9 shader directory <path>: error=<err>`。
 
 | 文件 | 内容 |
 | --- | --- |
-| `<16位 hash>-<stage>.bin` | 着色器字节码原始文件，stage 为 `vs` / `ps` / `cs` |
-| `<16位 hash>-<stage>.asm.txt` | 反汇编（需要 `d3dcompiler_47.dll`；加载失败时日志为 `Failed to load d3dcompiler_47.dll for shader disassembly`） |
+| `<16位 hash>-<stage>.bin` | 着色器字节码原始文件，stage 支持全部 8 个阶段：`vs` / `ps` / `cs` / `hs` / `ds` / `gs` / `as` / `ms` |
+| `<16位 hash>-<stage>.asm.txt` | 反汇编文本：DXBC 使用 `d3dcompiler_47.dll`（受 `[Rendering] patch_assembly_cb_offsets` 控制），DXIL 使用 `dxcompiler.dll` |
 | `ShaderUsage.txt` | 着色器 → PSO 的使用关系 |
 | `ShaderAnalysis.txt` | 着色器分析汇总 |
 | `PsoResourceSummaryDX12.txt` | PSO 资源摘要 |
+| `pso_log.txt` | 帧内捕获的 PSO 明细日志 |
 
 **已存在的同名文件不会被覆盖**，会被计入 `skippedShaders` / `skippedAsm`，状态栏以 `F9 <模式> complete: <n> bin / <n> asm, PSO summary ok|failed` 汇报。
 
@@ -219,18 +221,19 @@ Hunting 相关的日志行（TIMING 版）：
 
 | 情况 | 叠加层提示 |
 | --- | --- |
+| `override_directory` 显式留空 | `F9 shader dump disabled: override_directory is empty` |
 | 导出已在进行 | `F9 shader dump still running` |
 | 该帧没抓到任何着色器/PSO | `F9 not ready: no frame shaders captured` |
 | 内存不足 | `F9 shader dump failed: out of memory` |
 | 无法创建线程 | `F9 shader dump failed: cannot start thread` |
-| 目录不可用 | `F9 shader dump failed: cannot create ShaderFixes` |
+| 目录不可用 | `F9 shader dump failed: cannot create shader directory` |
 | 导出线程内异常 | `F9 shader dump failed`（异常码只写在 TIMING 版日志的 `F9 shader dump failed after exception=0x...` 里） |
 
 ### 4.3 边界
 
-- 导出的 `.asm.txt` 是反汇编，**不等于可直接编辑的 HLSL**；它用于分析，不是替换素材。
+- 导出的 `.asm.txt` 是反汇编（DXBC 汇编或 DXIL LLVM IR），**不等于可直接编辑的 HLSL**；但 DXBC 汇编可复制为 `<hash>-<stage>.txt` 配合 F10 重汇编替换。
 - `F9` 抓的是**帧内**用到的着色器，不是缓存里全部着色器。
-- DX11 的 `ShaderFixes` 语义（HLSL 覆盖、运行时热重载）在 DX12 侧没有等价实现——DX12 的 `ShaderFixes` 目录只是导出目标。
+- DX12 **已完整实现 `ShaderFixes` 替换与 F10 热重载**（`DX12ShaderFixFiles.cpp`、`DX12ShaderFixPipeline.cpp`）：支持 `_replace.bin`/`.bin` 二进制替换、`_replace.txt` HLSL 编译（FXC/DXC）以及 DXBC `.txt` 汇编补丁，见 [DX12-Overrides-and-Shaders.md](DX12-Overrides-and-Shaders.md#6-着色器二进制替换shaderfixes)。
 
 ---
 
@@ -246,7 +249,12 @@ Hunting 相关的日志行（TIMING 版）：
 
 ### 5.2 行格式与写入模型
 
-每行是 `time=...,func=...,key=value,...` 形式；原本写成 JSON 片段的字段会被规范化成 `key=value`，Windows 路径里的反斜杠会被保留。
+`d3d12_log.txt` 中并存**两种行格式**（`src/DirectX12/Core/Diag/DX12Diag.h`）：
+
+1. **普通事件行**（`DX12_LOG` / `DX12_LOG_FLUSH` / `DX12_LOG_DEBUG` / `DX12_LOG_TEXT`，经 `NormalizeFields` 写出）：`time=<tick>,func=<name>,key=value,...`（无引号，保留 Windows 路径反斜杠）。
+2. **性能汇总与脉冲行**（经 `WriteDirect` 直接写出，**无 `time=` 前缀，字段为带引号 JSON 片段**）：`func=<Name>,"key":value,...`，涵盖 `DX12FramePulse`（仅当 `DX12DiagProf::Enabled() || DX12DiagLog::DebugEnabled()` 时输出）、`DX12FrameTimeline`（60 帧聚合窗口）、`DX12ApiWallTiming`、`DX12HotPathTiming`、`DX12CreateTiming`、`DX12CpuStageTiming`、`DX12ModLockTiming`、`DX12ResidentMaintenance`、`DX12DescriptorShadowTiming`。
+
+调试级日志由 `DX12DiagLog::DebugEnabled()` 门控，可通过 `[Logging] log_level = debug`（或旧式 `calls=1`+`debug=1`）或 MCP 监控 `level="debug"` 开启，控制 `DX12_LOG_DEBUG`、`DX12ExecuteGapDiag`、`DX12WaitStack` 等高频输出。
 
 写入是异步的：每个线程把行追加进自己的 TLS 缓冲（热路径无锁、无分配），缓冲超过 8 KB 或显式 Flush 时整块发布给队列；队列上限 8192 行，**溢出被丢弃的行数**会以 `func=DX12DiagLog,count=<N>` 单独记一行——出现这一行就说明日志有缺口，不要把缺口当成"没有发生"。
 
@@ -287,19 +295,9 @@ Select-String -Path .\d3d12_log.txt -Pattern 'func=DX12SwapChainCreate'
 > `Select-String -Path .\FrameAnalysis-*\log.jsonl -Pattern 'BindResource'` 查。
 > 去 `d3d12_log.txt` 里搜这些 `func=` 不会有结果（普通 Release 更是连日志文件都没有）。
 
-### 5.4 日志分析脚本
+### 5.4 日志分析脚本（已知格式漂移）
 
-仓库自带 `scripts/analyze-dx12-log.ps1`，输出帧时间线、PreSkin 缓存命中率、API 墙钟 TOP15、Create 的 original/record 拆分、热路径单次成本：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\analyze-dx12-log.ps1 -Log "D:\MMTCacheFolder\3Dmigoto\ZZMIDX12\d3d12_log.txt"
-```
-
-它依赖的日志字段名是 `DX12FrameTimeline`（`present` / `frameWallUs` / `outsidePresentUs` / `presentWallUs` / `presentOriginalUs` / `queueEstimatedTotalUs`）、`category=preskin_bind_cache`（`calls` / `hits`）、`DX12ApiWallTiming`（`bucket` / `calls` / `totalUs` / `maxUs`）、`DX12CreateTiming`（`api` / `stage` / `calls` / `totalUs`）、`DX12HotPathTiming`（`stage` / `calls` / `totalUs`）。
-
-脚本的 `-Log` 默认值是 `D:\SSMTCacheFolder\3Dmigoto\ZZMIDX12\d3d12_log.txt`，与常见的 `D:\MMTCacheFolder\...` 部署路径不同，**务必显式传参**。脚本注释提到的 `docs/log-analysis-guide.md` 在当前 `docs/` 下不存在。
-
-脚本内部用 **`rg`（ripgrep）** 检索日志行，**依赖 PATH 上存在 ripgrep**；脚本开头只做 `Test-Path $Log` 检查，没有 `rg` 可用性检测。因此在没装 `rg` 的机器上脚本**不会报错**，而是安静地取不到数据（输出空表）——外观上与"日志里确实没有这些记录"完全相同。排查前先确认 `rg --version` 可用。
+仓库中的 `scripts/analyze-dx12-log.ps1` 仍按旧版无引号 `key=value` 格式及已移除的 `category=preskin_bind_cache`（`hits=`）字段编写，且将 60 帧聚合窗口的 `DX12FrameTimeline` 当作单帧处理。面对当前 `WriteDirect` 写出的 `"key":value` 汇总行，脚本现有正则无法直接提取有效数值；分析当前 TIMING 日志建议直接检索 `d3d12_log.txt` 或使用 MCP 工具（`dx12_profiling`、`dx12_gpu_timeline`、`dx12_submit_wake_trace`、`dx12_log_tail`）。脚本内注释提及的 `docs/log-analysis-guide.md` 亦不存在。
 
 ---
 
@@ -326,23 +324,20 @@ TIMING 专属（普通 Release 里根本没有这些符号/线程）：
 - `F11` 循环切换模式。当前源码的页面是 **Off → Overview → Buckets → Counters** 三页（`DX12ProfilingHud::Mode` 枚举：`Off / Overview / Buckets / Counters`），页码写在标题行里，截图即可自证是哪一页。
 - `F12` 冻结/恢复显示：探针继续采样、日志继续写，只有屏幕上的数字停住，方便读数。
 - 聚合窗口按**帧数**而不是墙钟计（`kWindowFrames = 60`，下限 30 帧，20 fps 兜底约 3 秒）。按帧计数是刻意的：按毫秒计会让 `max` 随帧率漂移。
-- 面板是 **Release 也有的功能**：非 TIMING 版只在 HUD 打开时采样，TIMING 版无条件采样。
+- 面板是 **Release 也有的功能**。在 **TIMING 版**中，仅 `FrameTelemetryEnabled()`（帧时间遥测）无条件开启；逐调用 API 明细采样由 `DX12DiagProf::Enabled()`（即 `DX12ProfilingHud::IsEnabled() || sBackgroundTimings`）门控，HUD 关闭时需通过 `[System] timing_background = 1` 或 MCP `dx12_timing_background` 开启才会采集明细。
 - HUD 首行会写明当前构建的时间戳（`DX12BuildStamp`），用来判断"截图是不是带修复的那个构建"。
 
-> 面板档位以 `DX12ProfilingHud.h` 的枚举为准。六档的旧描述仍见于 `src/DirectX12/Resources/DX12RuntimeControl.h:257-259` 的按键注释。
+### 6.3 卡死看门狗、DRED 与长等待见证
 
-### 6.3 卡死看门狗与长等待见证
+**看门狗**（`DX12FreezeWatchdog`，TIMING 专属）在 `DX12ModBeginFrame` 与 `DX12ModOnQueueSubmit` 处刷新心跳，每 250 ms 轮询一次，停顿达到 `1500 ms` 阈值（`kReportAfterStallMs` / `kStackCaptureAfterStallMs`）时：
 
-**看门狗**（`DX12FreezeWatchdog`，TIMING 专属）每 250 ms 轮询一次 present 计数；当 present 长时间不前进时：
+1. 先调 `DX12DbgHelpHooks::Rescan()`——晚于安装时刻加载的 dbghelp/symsrv 副本是唯一能靠"扫模块"化解的卡死源。
+2. 写 `func=DX12FreezeWatchdog,event=stall` 与 `event=locks`（探测 7 把锁状态）。若 `GetDeviceRemovedReason()` 返回失败，额外查询 DRED（`ID3D12DeviceRemovedExtendedData1`）并输出 **`DX12Dred`**（含 `present`、`removed`、`breadcrumbs`、`pageFault`、`pageFaultVa` 及最多 8 条 `event=incomplete_list`）。
+3. 抓一次全线程栈（上限 256 线程、每线程 32 帧、512 模块）：先写 `DX12ThreadStackSummary`，再逐帧写 `DX12ThreadStack`（仅模块与偏移）；展开异常时写 **`DX12ThreadStackTruncated`**（`threadId`、`frames`、`exception=0x...`）。写线程自身会被跳过。
 
-1. 先调 `DX12DbgHelpHooks::Rescan()`——晚于安装时刻加载的 dbghelp/symsrv 副本是唯一能靠"扫模块"化解的卡死源（正在走网络抓 PDB 的符号服务器请求对所有锁探针都是隐形的）。
-2. 写 `func=DX12FreezeWatchdog,event=stall`，字段：`present`、`executedPresent`、`stalledMs`、`stage`、`skipAll`、`hookFlags`、`uploadPending`、`uploadPendingFence`、`uploadCompleted`、`gameQueue`、`deviceRemovedReason`、`overlayRecords`。卡死持续时会**持续重复上报**，锁在两次上报之间被释放会表现为状态跳变。
-3. 写 `func=DX12FreezeWatchdog,event=locks`，逐个探测 `mod` / `preskin` / `upload` / `vmGlobals` / `overlay` / `descriptor` / `wrapper` 七把锁，值为 `free` 或 `HELD`。
-4. 停顿超过阈值后抓一次全线程栈：先写 `func=DX12ThreadStackSummary,captured=,seen=,skipped=,modules=`，再逐帧写 `func=DX12ThreadStack,threadId=,frame=,address=,module=,moduleBase=,moduleOffset=`。**只有模块与偏移，没有符号**；写线程自身会被跳过（挂起的写线程无法排空队列）。
+`stage` 字段来自 `DX12MarkStage`，除帧边界标记外还包含 `queue_execute_enter/leave`、`execute_present_enter`、`pending_present_check`、`frame_var_collect/apply`、`hunt_overlay_begin/done`、`tex_uploaded`、`tex_srv_create/created`、`tex_hash_cache/cached`、`drawsrv_resolve/resolved`、`element_record`、`key_press_sink`、`begin_frame`、`key_bindings`、`pre_skin_clear` 等。
 
-`stage` 字段来自 `DX12MarkStage` 的帧边界标记，常见取值：`present_primary_check`、`present_enter`、`present_original_call`、`present_leave`、`swapchain_create_enter` / `swapchain_create_leave` / `swapchain_wrap_call` / `swapchain_factory_release` / `swapchain_create_return`、`prepare_present_enter` / `prepare_present_leave`、`overlay_*`、`run_named_list`。它告诉你**卡在帧边界的哪一步**。
-
-**长等待见证**（`DX12LongWait`，TIMING 专属）补的是看门狗给不出的那一块：看门狗能证明卡住了，但拿不到"在等谁"——线程栈快照时寄存器已被崩溃处理覆盖。看门狗线程（250 ms 周期）在等待**尚未返回**时就把句柄落盘：
+**长等待见证**（`DX12LongWait`，TIMING 专属，阈值 `1200 ms`，最多 32 槽 × 4 句柄）由 `DX12WaitHooks`（拦截 `kernel32.dll` 的 5 个等待导出：`WaitForSingleObject`、`WaitForMultipleObjects`、`WaitForSingleObjectEx`、`WaitForMultipleObjectsEx`、`SignalObjectAndWait`，同时为 `DX12SubmitWakeTrace` 提供事件）驱动，但长等待记录当前仅覆盖 `WaitForSingleObject` 与 `WaitForMultipleObjects`（不覆盖 `*Ex` 与 `SignalObjectAndWait`）。匹配 Fence / 帧延迟对象时的 24 帧堆栈 `DX12WaitStack` 仅在 `DX12DiagLog::DebugEnabled()` 开启时输出。
 
 ```
 func=DX12LongWait,event=blocked,api=WaitForMultipleObjects,threadId=<T>,elapsedMs=<N>,waitMs=<M>,count=<n>
@@ -353,12 +348,12 @@ func=DX12LongWait,event=handle,api=WaitForMultipleObjects,slot=0,handle=<H0>
 
 ### 6.4 崩溃自诊断
 
-TIMING 版在 `DX12Runtime::Initialize` 里、`DX12DiagLog::Open()` 之后、**任何 D3D12 对象创建之前**安装未处理异常过滤器（`DX12CrashReportInstall`），并把"让写线程先停机"的回调交给报告器（`DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash)`）。
+TIMING 版在 `DX12Runtime::Initialize` 里、`DX12DiagLog::Open()` 之后、**任何 D3D12 对象创建之前**安装未处理异常过滤器（`DX12CrashReportInstall`，当 `[System] native_passthrough = 1` 时跳过安装），并把"让写线程先停机"的回调交给报告器（`DX12CrashReportSetLogQuiesce(&DX12DiagLog::QuiesceForCrash)`）。
 
 两个组成部分：
 
-1. **面包屑环**：512 条定长记录（作用域名指针、线程 ID、tick），挂在每个被打点的 `Api.*` / `Create.*` / `Stage.*` 包装器入口上，热路径无锁无分配。它记录的是"我们确实进过这个 API"，这是原始栈给不出的信息（驱动会覆写返回地址，栈里会混进历史返回地址）。
-2. **崩溃报告**：异常记录、寄存器、按本地 PDB 符号化的栈、全部线程的 RIP、面包屑尾巴，以及一份 minidump。
+1. **面包屑环**：512 条定长记录（作用域名指针、线程 ID、tick），挂在每个被打点的 `Api.*` / `Create.*` / `Stage.*` 包装器入口上，热路径无锁无分配。
+2. **崩溃报告**：异常记录、寄存器、按本地 PDB 符号化的栈（展开失败记 `status=unwalkable`）、全部线程的 RIP、面包屑尾巴，以及一份含 `MiniDumpWithFullMemoryInfo` 和最多 576 KiB 栈 PC 可执行页的 minidump（供 MCP `dx12_crash_dump_regions(view="virtual")` 与 `dx12_crash_dump_read` 离线解析）。
 
 报告字段：
 
@@ -367,13 +362,13 @@ TIMING 版在 `DX12Runtime::Initialize` 里、`DX12DiagLog::Open()` 之后、**�
 | `DX12Crash` | `event=detected`、`event=report_done`、`mode=log\|separate_file`、`file` |
 | `DX12CrashRecord` | `code`、`flags`、`address`、`where`、`access`、`accessAddress` |
 | `DX12CrashContext` | 崩溃线程的全部寄存器 |
-| `DX12CrashStack` | `threadId`、`frame`、`address`、`where`、`symbol`、`line` |
+| `DX12CrashStack` | `threadId`、`frame`、`address`、`where`、`symbol`、`line`（或 `status=unwalkable`） |
 | `DX12CrashThread` | 其它线程当时的 `rip` / `where` / `faulting` |
 | `DX12CrashBreadcrumb` | `seq`、`ageMs`、`threadId`、`crashThread`、`scope`；以及 `event=summary` 的 `written` / `kept` / `capacity` |
-| `DX12CrashDump` | `status=ok\|create_failed\|write_failed`、`bytes`、`path` |
+| `DX12CrashDump` | `status=ok\|create_failed\|write_failed\|path_too_long\|retry_core_streams`、`bytes`、`path` |
 | `DX12CrashCode` | `event=requested`、`address`、`bytes`、`fnv1a`、`where`（崩溃地址处的代码字节） |
 
-**落盘位置的选择**：报告默认追加到 `d3d12_log.txt` 尾部（`mode=log`）；如果写线程在 500 ms 内停不下来（卡在堆锁里），报告**不再与该文件共享**，改写自己的 `d3d12_crash_<日期-时间>.txt`（`mode=separate_file`）。理由是写线程持有自己的 `FILE*` 与文件位置，它下一次缓冲刷新会从旧位置覆盖掉刚追加的报告——宁可多一个文件，也不要一份被覆盖的证据。
+**落盘位置的选择**：报告默认追加到 `d3d12_log.txt` 尾部（`mode=log`）；若写线程在 500 ms 内停不下来或 `d3d12_log.txt` 无法打开，则改写独立的 `d3d12_crash_<YYYYMMDD-HHMMSS>.txt`（`mode=separate_file`，与同名 `.dmp` 均可经 MCP `dx12_log_tail` / `dx12_crash_dumps` 读取）。
 
 **文件名**：报告正文与 minidump **同目录、同时间戳**——`d3d12_crash_<YYYYMMDD-HHMMSS>.txt` 与 `d3d12_crash_<YYYYMMDD-HHMMSS>.dmp`（源码 `DX12CrashReport.cpp` 里两处拼接共用同一个 `stamp`，格式 `%04u%02u%02u-%02u%02u%02u`）。该目录就是日志所在目录。
 
@@ -390,7 +385,7 @@ TIMING 版在 `DX12Runtime::Initialize` 里、`DX12DiagLog::Open()` 之后、**�
 
 ### 6.5 dbghelp / symsrv 加固
 
-`DX12DbgHelpHooks` **在所有构建里都安装**（`DX12Runtime::WorkerThread` 里无条件调用 `DX12DbgHelpHooks::Install()`，并循环 200 次 × 50 ms 以覆盖"游戏晚加载 dbghelp"的情况）。它做两件事：
+`DX12DbgHelpHooks` **在非 `native_passthrough` 构建里都安装**（`native_passthrough = 1` 在启动 `WorkerThread` 前提前返回，不安装此钩子）。正常模式下 `WorkerThread` 无条件调用 `DX12DbgHelpHooks::Install()`，并循环 200 次 × 50 ms 以覆盖"游戏晚加载 dbghelp"的情况。它做两件事：
 
 1. **搜索路径消毒**：`SymInitialize` / `SymInitializeW` / `SymSetSearchPath` / `SymSetSearchPathW` 的搜索路径里的 `srv*`、`symsrv*`、含 `://` 的 token 被剥掉，符号服务器相关环境变量一并清理。
 2. **取数出口打桩**：symsrv 的 16 个取数导出（`SymbolServer*` / `SymbolServerPing*` / `SymbolServerStore*`）全部桩成"立即失败"。
@@ -398,6 +393,18 @@ TIMING 版在 `DX12Runtime::Initialize` 里、`DX12DiagLog::Open()` 之后、**�
 原因是实测过的：某些引擎在开帧生成等时刻会做一次原生栈符号化，dbghelp 带着符号服务器路径去取 PDB，symsrv 走 wininet 做**无超时**网络请求，把渲染线程钉死在用户态。
 
 > 这两个缺陷的历史定位过程、证据与"不要重复走的方向"见 [DX12-DLSSFG-交接文档.md](DX12-DLSSFG-交接文档.md)（该文档顶部有明确的"旧结论已被推翻"说明）。
+
+### 6.6 本机 MCP 自动化、逐阶段门控与实时蒙皮探针
+
+DX12 内置本机命名管道 MCP 服务（`\\.\pipe\ProjectBunny-DX12-<pid>`，仅限同 Windows 账户，`[System] mcp_enabled = 1` 开启，支持 F10 热重载）以及启动前共享内存监控（`Local\ProjectBunny-DX12-Monitor-v1`，4096 条环形记录），配套 `scripts/dx12-mcp.py`（共暴露 62 个 `dx12_*` 工具）、`scripts/dx12-draw-plan.py` 与 `scripts/dx12_minidump.py`：
+
+- **运行时控制与配置检查**：`dx12_discover`、`dx12_status`、`dx12_stage_gates`（核对 `[DX12Gates]` 46 个开关的请求值与生效值）、`dx12_recording_variants`（0–2047 录制变体位掩码）、`dx12_hotkeys`、`dx12_hotkey`、`dx12_reload`、`dx12_hunting`、`dx12_profiling`、`dx12_command_lists`、`dx12_command_list`、`dx12_custom_buffers`、`dx12_custom_buffer`、`dx12_shaders`、`dx12_shader`。
+- **帧抓取、定点读回与贴图 dHash**：`dx12_capture`（支持 `metadata_only=true`）、`dx12_capture_status`、`dx12_capture_cancel`、`dx12_calls`、`dx12_bindings`、`dx12_capture_bytes`、`dx12_capture_save`、`dx12_frame_analysis_files`、`dx12_frame_analysis_read`、`dx12_frame_timeline`、`dx12_draw_plan`、`dx12_live_capture`、`dx12_gpu_readback`、`dx12_texture_dhash`、`dx12_live_capture_status`、`dx12_live_capture_cancel`、`dx12_live_capture_bytes`。
+- **资源上传溯源、GPU 时间线与提交唤醒追踪**：`dx12_resource_trace*`（配合 `[System] mcp_trace_startup_frames` 覆盖首个 Present 前上传）、`dx12_command_list_execution`、`dx12_gpu_timeline*`、`dx12_submit_wake_*`（TIMING 专属）、`dx12_timing_background`。
+- **实时蒙皮与索引绘制探针（`DX12SkinProbe.cpp`）**：`dx12_skin_probe`、`dx12_skin_probe_status`、`dx12_skin_probe_results`（`draws`/`preskins`/`shaders` 三段，含静态 PSV0+RDEF 反射绑定与候选 DX11 哈希桥接）、`dx12_skin_probe_clear`，兼容 `descriptor_native_palette_views = 1`。
+- **启动/卡死监控与崩溃转储解析**：`dx12_monitor_start`、`dx12_monitor_poll`、`dx12_monitor_stop`、`dx12_log_tail`、`dx12_crash_dumps`、`dx12_crash_dump_state`、`dx12_crash_dump_regions`、`dx12_crash_dump_read`。
+
+完整参数与操作流程见 [DX12 MCP 自动化与资源追踪](../usage/dx12/mcp.md)。
 
 ---
 
@@ -474,7 +481,7 @@ TIMING 版在 `DX12Runtime::Initialize` 里、`DX12DiagLog::Open()` 之后、**�
 
 ### 7.6 与 DX11 配置的兼容边界
 
-DX12 不按 DX11 语义执行的段落与语法（`[Hunting]`、`[Device]`、`[Rendering]`、`[Logging]`、`[System]` 的非 dx12 键、Pool/Region 扩展语法、`@/#/->` 表达式接口、位运算与数学函数扩展、`store`/`dump`/`clear`/`analyse_options` 等）见 [usage/dx12/compatibility.md](../usage/dx12/compatibility.md) 与 [DX11 配置迁移范围](../usage/dx12/compatibility.md)。抓取用 `F8`/`F9`，没有 DX11 的 `analyse_options` 等价物。
+DX12 已支持 `[Hunting]`、`[Input]`、`[System]`（11 键）、`[Rendering]`（13 键）、`[Logging]`（debug 门控）、`[Preset*]`、文件纹理 `[Pool*]`、缓冲 `->Region`、`store`/`dump`/`clear`/`analyse_options` 以及 DXBC/DXIL `ShaderRegex`；尚未迁移的扩展语法（如 `[Device]`、动态槽、槽范围、非文件纹理池、`[Filter*]` 等）见 [DX11 配置迁移范围](../usage/dx12/compatibility.md) 与 [DX12 功能对齐进度](DX12-Parity.md)。
 
 ---
 
@@ -482,23 +489,23 @@ DX12 不按 DX11 语义执行的段落与语法（`[Hunting]`、`[Device]`、`[R
 
 **功能边界**
 
-- `F8` 抓帧**必须先开 Hunting**，否则只写 `FrameAnalysisBeginFailed,reason=requires_hunting_mode` 并提示 `Enable Hunting before Frame Dump`。
-- `F8` 只抓 1 帧；`F9` 只抓帧内用到的着色器。
-- 复制 Hash 不导出文件；`F9` 导出的反汇编不是可编辑的 HLSL。
-- 帧分析**不提供** DX11 的 `dump` / `clear` / `store` / `analyse_options` 等价命令。
-- Hunting 的 IB/VB Hash 是视图级，跨视图（不同偏移/大小）不通用。
+- `F8` 抓帧**必须先开 Hunting** 且 `descriptor_history` 持续有效，否则报错不建目录。
+- `F8` 只抓 1 帧（对无绘制插帧最多顺延 8 次 Present）；`F9` 只抓帧内用到的着色器。
+- 复制 Hash 不导出文件；`F9` 导出的 `.asm.txt` 是反汇编文本（非 HLSL，但 DXBC 汇编可复制为 `.txt` 配合 F10 重汇编）。
+- `dump` 命令目前针对命名资源（不含直接绑定槽或资源区间）；`clear` 仅限命名可写缓冲；`store` 仅限驻留上传缓冲与游戏上传 CBV。
+- Hunting 的 IB/VB Hash 按布局归并；跨不同布局的视图不通用。
 
 **构建边界**
 
-- 普通 Release **不写日志**、**没有**崩溃自诊断、**没有** wait 钩子与卡死看门狗。
-- TIMING 版会改变热路径时序，**不能**用来测帧率；游戏内卡死阈值敏感的对比实验要用普通 Release 做对照组。
-- 非 TIMING 版的诊断数据只有 HUD 叠加层（3 页 + 冻结）。
+- 普通 Release **不写日志**、**没有**崩溃自诊断、**没有** wait 钩子、卡死看门狗与提交唤醒追踪。
+- TIMING 版会改变热路径时序，**不能**用来测帧率；游戏内卡死阈值敏感的对比实验要用普通 Release（或 `[System] native_passthrough = 1` 原生基线）做对照组。
+- 非 TIMING 版的本地诊断有 HUD 叠加层（3 页 + 冻结）和大部分 MCP 工具。
 
 **兼容边界**
 
 - 代理注入晚于 `D3D12CreateDevice` 时整条 Mod 链路旁路（`native_passthrough`），且**不会报错**。
 - 进程门拒绝时（`role=reject`）不会加载运行时，只能从 `OutputDebugString` 里看到原因。
-- DX12 的 `ShaderFixes` 目录只是导出目标，没有 DX11 的 HLSL 覆盖/热重载语义。
+- `ShaderFixes` 替换与 F10 热重载要求字节码与游戏原始根签名、相邻阶段签名兼容（不兼容时按回退链路退回上一次有效替换、正则补丁或游戏原着色器）。
 - `d3d12.dll` 只代理系统 `d3d12.dll`；游戏若自带或使用第三方 D3D12 运行时，代理边界之外的行为不在本仓库控制范围内。
 
 **分析边界**
@@ -556,16 +563,17 @@ DX12 不按 DX11 语义执行的段落与语法（`[Hunting]`、`[Device]`、`[R
 | 卡死看门狗与线程栈快照 | `src/DirectX12/ModRuntime/DX12CommandListExecutor.cpp` |
 | 长等待见证 | `src/DirectX12/Presentation/DX12WaitHooks.cpp` |
 | dbghelp / symsrv 加固 | `src/DirectX12/Presentation/DX12DbgHelpHooks.cpp`（声明见 `src/DirectX12/Resources/DX12RuntimeControl.h`） |
-| 日志分析脚本依赖的字段名 | `scripts/analyze-dx12-log.ps1` |
-| `[Loader]` 段示例与 DX11 段移除说明 | `config/d3dx.ini` |
+| 本机 MCP 服务、实时蒙皮探针、GPU 时间线与监控 | `src/DirectX12/Runtime/DX12Mcp*.cpp`、`DX12SkinProbe.cpp`、`DX12GpuTimeline.cpp`、`DX12SubmitWakeTrace.cpp`、`scripts/dx12-mcp.py`、`scripts/dx12-draw-plan.py`、`scripts/dx12_minidump.py` |
+| 静态 PSV0+RDEF 着色器反射 | `src/DirectX12/ShaderTools/DX12ShaderReflection.h`、`DX12ShaderReflection.cpp` |
+| 逐阶段门控与 DX12 模板配置 | `src/DirectX12/Core/DX12StageGates.h`、`config/d3dx.ini` |
 
 ---
 
 ## 11. 待确认事项
 
-以下条目留给维护者处理；其中标出位置的已在本轮对照源码或 Windows SDK 头文件核实。
+以下条目留给维护者处理；其中标出位置的已对照源码或 Windows SDK 头文件核实。
 
-- `scripts/analyze-dx12-log.ps1` 默认查找 `D:\SSMTCacheFolder\...`，使用不同部署目录时请传入 `-Log`。运行前确认 `rg` 可用。
+- `scripts/analyze-dx12-log.ps1` 的正则与字段名落后于当前 `DX12Diag.h` 的 `"key":value` 汇总格式且仍引用已移除的 `category=preskin_bind_cache`，需要更新后才能用于新版 TIMING 日志。
 - [DX12 崩溃自诊断](DX12-崩溃自诊断.md) 引用的 `dev_tests/crash_report_test.ps1`、`dev_tests/crash_site_probe.exe`、`dev_tests/sym_probe.exe` 在当前仓库中缺失，原验证命令无法按文中路径复跑。
-- 当前 `frameReadbackBudget` 为 0，未设置按字节截断的资源读回预算。
+- 当前常规绑定资源转储的 `frameReadbackBudget` 为 0（未按字节截断）；命令列表录制缓冲 `dump` 单次上限 64 MiB、单帧上限 256 MiB。
 - 游戏内 DLSS 帧生成复测仍按 [DLSSFG 修复报告](DX12-DLSSFG-修复报告.md) 的步骤执行。

@@ -46,7 +46,7 @@ DX11 在解析期把 INI 分为两类（`src/DirectX11/IniHandler.cpp:96-133`）
 | — | `ClearUnorderedAccessViewUint` |
 | — | `ClearUnorderedAccessViewFloat` |
 
-**普通节**（`RegularSections`）：`Pool*`、`Resource*`、`Key*`、`Include*`、`Preset*`（前缀）以及 `Hunting`、`Logging`、`System`、`Input`、`Device`、`Rendering`、`Loader`、`Profile`、`Stereo`、`ConvergenceMap`（精确节名）。
+**普通节**（`RegularSections`）：`Pool*`、`Resource*`、`Filter*`、`Key*`、`Include*`、`Preset*`（前缀）以及 `Hunting`、`Logging`、`System`、`Input`、`Device`、`Rendering`、`Loader`、`Profile`、`Stereo`、`ConvergenceMap`（精确节名）。
 
 ### 1.2 大小写
 
@@ -135,8 +135,8 @@ if $variant == 0
 | `ps-t0 = ...` 等 | 前置 | 管线槽赋值，见 §7、§8 |
 | `run = <CommandList>` | 前置 + 后置 | 调用命令列表，见 §9 |
 | `run = <CustomShader>` | 前置 | 运行自定义着色器，见 §9 |
-| `run = snapshotoriginaltextures` | 前置 | 快照当前原始纹理，见 §9 |
-| `run = restoreoriginaltextures` | 后置 | 恢复快照的原始纹理，见 §9 |
+| `run = snapshotinitialtextures` | 前置 | 快照当前初始纹理（旧名 `snapshotoriginaltextures` 同样默认前置），见 §9 |
+| `run = restoreinitialtextures` | 前置 | 恢复快照的初始纹理并重置竞争距离（需在原 draw 后清理时写 `post run = restoreinitialtextures`；旧名 `restoreoriginaltextures` 为兼容仍默认后置），见 §9 |
 | `handling = skip` | 前置 | 跳过原始绘制，见 §9 |
 | `handling = abort` | 前置 + 后置 | 中止当前命令执行路径，见 §9 |
 | `preset = <Preset>` | 前置 | 触发预设，见 §9、§15 |
@@ -183,7 +183,7 @@ endif
 - 关键字后必须跟**一个半角空格**：`if` 匹配前缀 `"if "`（3 字符），`else if ` 为 8 字符，`elif ` 为 5 字符。`if\t$x` 不会被识别。
 - 表达式为空（例如 `if` 后只有空格）时解析失败，该行按未识别处理。
 - `if` / `endif` 必须配对。两个方向各有诊断：缺少 `endif` 的 `if` 在运行期输出 `Statement "if" missing "endif"`（`CommandList.cpp:9956`）；多出来的 `endif` 在解析期输出 `Statement "endif" missing "if"`（`CommandList.cpp:9845`）。作用域不平衡时另外输出 `Scope unbalanced`（`IniHandler.cpp:2707`）。
-- `else` / `endif` 之后不允许再写内容；`else if` 的实现是“在 else 分支里再嵌一个 if”，所以 `else if` 链共用一个 `endif`。
+- `else` / `endif` 之后不允许再写内容；`else if`/`elif` 链共用一个 `endif`，并且遍历采用迭代式同级链（`e9269a60`），长 `elif` 链不会耗尽 256 层嵌套深度上限。
 - `if` 块内声明的局部变量**不会**泄漏到父作用域或兄弟作用域；父作用域的变量在 `if` 块内可见（作用域实现见 `CommandList.h:181-190`）。
 - `else` / `else if` 会清空当前最内层作用域的局部变量声明（与 `else` 分支互斥的语义一致）。
 
@@ -300,7 +300,7 @@ drawindexedinstanced = auto
 | `<阶段>-u<槽>` | 无序访问视图（UAV） | **只允许 `ps` 与 `cs`** |
 | `<阶段>-cb<槽>` | 常量缓冲（CB） | 阶段见下 |
 
-阶段前缀（`<阶段>`）为单字符：`v`=vertex、`p`=pixel、`c`=compute、`g`=geometry、`d`=domain、`h`=hull。槽号上限分别是 SRV `128`、UAV `8`、CB `14`。
+阶段前缀（`<阶段>`）为单字符：`v`=vertex、`p`=pixel、`c`=compute、`g`=geometry、`d`=domain、`h`=hull。解析器槽号上限分别是 SRV `128`、UAV `64`（`D3D11_1_UAV_SLOT_COUNT`；D3D11.0 运行时设备上限为 `8`、D3D11.1 为 `64`）、CB `14`。像素着色器还支持 `[Filter*]` 槽位筛选目标 `ps-t[Filter名称]` 以及 `FilterAlias = ref FilterSource` / `= null` 过滤器引用。
 
 ```ini
 ps-t0 = ResourceTexture
@@ -356,11 +356,12 @@ ps-t2 = null
 | `set_viewport` | 复制后同步设置视口 |
 | `no_view_cache` | 不缓存视图 |
 | `raw` | 使用原始（Raw）视图 |
+| `reuse_unchanged` | 仅适用于整张深度模板 `oD` 复制到命名自定义资源，深度未变时复用快照 |
 
 失败路径：
 
 - 源不是合法目标、选项无法识别时整行被拒绝并输出 `Unrecognised entry`。
-- 池目标只能与池目标互拷；`$pool[...]` 形式由池变量解析器接管，不走普通复制路径。
+- 整池不能直接与整池 `copy`，但**池范围到池范围**支持等长物理槽区间的 `copy` 与 `ref`（如 `PoolTarget[0:2] = copy PoolSaved[-1:1]`，`PoolRangeCopyOperation`）；`$pool[...]` 形式由池变量解析器接管，不走普通复制路径。
 - 槽范围与池范围配对使用时，**两侧都必须写显式范围**，且两边的元素个数必须相同（起始索引可以不同）；写成 `ps-t[3:5] = ref PoolSaved`（源是整个池）会被拒绝。
 - 单个自定义资源或池元素可以广播到整个目标槽范围，例如 `ps-t[0:3] = ref ResourceTexture`。
 
@@ -383,8 +384,9 @@ run = snapshotoriginaltextures
 | --- | --- |
 | 以 `commandlist` / `builtincommandlist` 开头 | 调用显式命令列表节（`[CommandList*]` / `[BuiltInCommandList*]`） |
 | 以 `customshader` / `builtincustomshader` 开头 | 运行自定义着色器 |
-| `snapshotoriginaltextures` | 快照当前绑定的原始纹理（仅前置列表） |
-| `restoreoriginaltextures` | 恢复快照的原始纹理（仅后置列表） |
+| `snapshotinitialtextures` / `snapshotoriginaltextures` | 快照当前绑定的初始/原始纹理（默认前置列表） |
+| `restoreinitialtextures` | 恢复快照的初始纹理并重置 Filter 竞争距离（默认**前置**列表；在游戏原 draw 后恢复需显式 `post run = restoreinitialtextures`） |
+| `restoreoriginaltextures` | 恢复快照的原始纹理（兼容旧配置，默认**后置**列表） |
 
 目标节不存在时命令被拒绝（找不到 `CommandList`/`CustomShader` 时输出告警）。命名空间解析顺序为“带命名空间 → 不带命名空间”，命令列表与自定义着色器各自查找。
 
@@ -464,7 +466,7 @@ dump = dump_cb PoolTextures[0:4]
 dump = ps-t[0:3]
 ```
 
-- `analyse_options = <选项...>`：设置帧分析的导出选项，选项名见 `FrameAnalysisOptionNames`（`src/DirectX11/globals.h:192-243`），包括 `dump_rt`、`dump_depth`、`dump_tex`、`dump_cb`、`dump_vb`、`dump_ib`、`jps`/`jpg`/`jpeg`/`dds`、`jps_dds`/`jpg_dds`/`jpeg_dds`、`buf`/`txt`、`desc`、`clear_rt`、`persist`、`mono`、`filename_reg`、`filename_handle`、`hold`、`dump_on_unmap`、`dump_on_update`、`deferred_ctx_immediate`、`deferred_ctx_accurate`、`share_dupes`、`symlink`，以及历史组合名 `dump_rt_jps`、`dump_rt_dds`、`dump_depth_jps`、`dump_depth_dds`、`dump_tex_jps`、`dump_tex_dds`、`dump_cb_txt`、`dump_vb_txt`、`dump_ib_txt`。该命令只在前置列表生效。
+- `analyse_options = <选项...>`：设置帧分析的导出选项，选项名见 `FrameAnalysisOptionNames`（`src/common/FrameAnalysisOptions.h:59-111`），包括 `dump_rt`、`dump_depth`、`dump_tex`、`dump_cb`、`dump_vb`、`dump_ib`、`dump_indirect`、`jps`/`jpg`/`jpeg`/`dds`、`jps_dds`/`jpg_dds`/`jpeg_dds`、`buf`/`txt`、`desc`、`clear_rt`、`persist`、`mono`、`filename_reg`、`filename_handle`、`hold`、`dump_on_unmap`、`dump_on_update`、`deferred_ctx_immediate`、`deferred_ctx_accurate`、`share_dupes`、`symlink`，以及历史组合名 `dump_rt_jps`、`dump_rt_dds`、`dump_depth_jps`、`dump_depth_dds`、`dump_tex_jps`、`dump_tex_dds`、`dump_cb_txt`、`dump_vb_txt`、`dump_ib_txt`。该命令只在前置列表生效。
 - 两个注意事项：`log` 仍被接受但已废弃（帧分析日志现在始终开启，源码把它标为 `DEPRECATED`）；源码在 `dump_depth_jps` 上标注了 `Doesn't work yet`，该组合目前不能正常工作。
 - `dump = <选项...> <目标>`：导出资源。目标可以是**显式槽范围**（`ps-t[0:3]`）或**池物理范围**（`PoolSaved[0:2]`）；目标是池但不是范围时命令被拒绝，整个池没有可导出的资源。选项可以在目标之前或之后出现，无法识别的选项会输出 `Unknown option` 警告。导出会把选中的槽 / 物理元素序号追加到输出文件名里。
 - 池范围始终按**物理 Ring 槽位**选择，不做键查找，也不改变键映射；池元素为 `null` 时不产生输出。
@@ -498,7 +500,7 @@ store = $PoolObjects[$object_id], vs-cb1, 4
 
 ## 12. 运行时变量（表达式中的只读量）
 
-表达式与条件里可以读取下列运行时量（`ParamOverrideTypeNames`，`src/DirectX11/CommandList.h:1609-1653`）：
+表达式与条件里可以读取下列运行时量（`ParamOverrideTypeNames`，`src/common/IniExpressionOperands.h:63-132`）：
 
 | 分类 | 名称 |
 | --- | --- |
@@ -506,7 +508,7 @@ store = $PoolObjects[$object_id], vs-cb1, 4
 | 帧/调用计数 | `frame_number`、`draw_number`、`dispatch_number` |
 | 绘制参数 | `vertex_count`、`index_count`、`instance_count`、`first_vertex`、`first_index`、`first_instance`、`draw_type`、`draw_has_override`、`indirect_offset` |
 | 分派参数 | `thread_group_count_x`、`thread_group_count_y`、`thread_group_count_z` |
-| 屏幕 | `rt_width`、`rt_height`、`res_width`、`res_height`、`window_width`、`window_height`、`scissor_left`、`scissor_top`、`scissor_right`、`scissor_bottom` |
+| 屏幕 | `rt_width`、`rt_height`、`res_width`、`res_height`、`window_width`、`window_height`、`scissor_left/top/right/bottom`、`scissor0_left`–`scissor15_bottom` |
 | 光标 | `cursor_x`、`cursor_y`、`cursor_window_x`、`cursor_window_y`、`cursor_screen_x`、`cursor_screen_y`、`cursor_showing`、`cursor_hotspot_x`、`cursor_hotspot_y` |
 | 设备/工具 | `effective_dpi`、`sli`、`stereo_active`、`stereo_available`、`hunting`、`frame_analysis` |
 
@@ -582,7 +584,7 @@ $variant = 0, 1
 | `key` | 正向按键，可写多次（同名键被允许） | 无（与 `back` 都为空时告警 `Missing Key=`） |
 | `back` | `cycle` 的反向键 | 无 |
 | `type` | `activate` / `hold` / `toggle` / `cycle` | `activate` |
-| `condition` | 触发条件（表达式） | 无 |
+| `condition` | 触发条件（表达式；支持不依赖绘制上下文的参数，包括 `cursor_showing`） | 无 |
 | `run` | 激活时调用的命令列表 | 无 |
 | `delay` / `release_delay` | 按下 / 释放延时（毫秒） | `0` |
 | `transition` / `release_transition` | 按下 / 释放过渡时长（毫秒） | `0` |
@@ -672,6 +674,7 @@ input_disable_mode = mods
 | `input` | 布尔 | 打开（缺失或非法时按打开处理并给出配置告警） |
 | `toggle_input` | 按键绑定 | 无 |
 | `input_disable_mode` | `mods` / `all` | `mods` |
+| `optimize_hotkey_dispatch` | 布尔 | `true`（同轮复用按键与组合键状态并提前拒绝简单标量门控未命中的按下动作；关闭 `mod_runtime_optimizations` 时回退） |
 
 | 运行状态 | 模式 | 递归加载的 Mod 按键 | 其他 XXMI 按键 | `toggle_input` |
 | --- | --- | --- | --- | --- |

@@ -45,7 +45,7 @@ Hash 为导出的 16 位十六进制着色器标识。命中时运行命令；�
 | --- | --- |
 | `override_directory` | 补丁目录，模板为 ShaderFixes |
 | `cache_directory` | 缓存目录，模板为 ShaderCache |
-| `storage_directory` | 原始着色器输出目录，模板为 ShaderFromGame |
+| `storage_directory` | 原始着色器输出目录，模板为 ShaderFromGame（由配套 `d3dcompiler_47.dll` 包装器读取，`d3d11.dll` 本身不读取） |
 | `cache_shaders` | 缓存着色器 |
 | `export_shaders/export_hlsl/export_fixed` | 导出原始、HLSL 或修复结果 |
 | `dump_usage` | 导出使用关系 |

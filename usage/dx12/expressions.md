@@ -47,12 +47,15 @@ $variant = $next
 | 平方根、指数与对数 | `sqrt rsqrt exp exp2 log log2` |
 | 限幅与计数 | `saturate` 限制到 0–1，`countbits` 统计转换后的 32 位整数中的置位数 |
 | 随机数 | `random(8)` 返回大于等于 0 且小于 8 的值。`random(-8)` 返回大于 -8 且小于等于 0 的值 |
+| 原始 PS 纹理与反射查询 | `ps_srv_format(N)`、`ps_srv_width(N)`、`ps_srv_height(N)`、`ps_srv_mips(N)` 读取原始二维纹理 SRV 属性；`ps_declares_texture(N)`（`N` 为 0–63）判断 PS 是否在空间 0 声明了纹理；`draw_rt_count()` 返回当前 PSO 的颜色目标数 |
 
 `random($bound)` 在每次执行时取样。零边界返回 0，NaN 或无穷边界返回 NaN，这些情况都不会消耗样本。在 `[Constants]` 初始化变量时取一次样，后续命令再次调用会取新样本。两次取样的结果可能相同。
 
 含有多个取样的算术、比较或位运算表达式与 Windows x64 版 DX11 一样，先求右侧操作数。例如 `random(8) - random(2)` 先以 2 为上限取样，再以 8 为上限取样，最后用后一次结果减去前一次结果。`random(random(2))` 先计算内层上限。
 
-`sqrt(-1)` 得到 NaN，`rsqrt(0)` 得到正无穷。资源属性支持下文列出的 `->` 成员。`@`、`#` 和 Pool 访问仍待支持。
+`sqrt(-1)` 得到 NaN，`rsqrt(0)` 得到正无穷。资源与池属性支持下文及[资源与引用](./resources)列出的 `->` 成员与 `#Pool`/`#Pool[i]` 查询（包括 `->getmatchformat`、`->originalformat`、`Pool->size`、`Pool->index`、`Pool[i]->index`）。`@` 与直接读取 `Pool[i]->width/height/size/format` 仍待支持。
+
+命令列表还支持 `ps_hash0`–`ps_hash3`（当前像素着色器 64 位哈希的四个 16 位分段）和 `compute_dispatch_succeeded`（最近一次自定义计算派发是否成功），详见[运行时参数](./runtime-values)。
 
 例如 `$flags = $flags ^ (1 << 2)` 翻转第 2 位。位运算会先将操作数转为 float32，再向零截断为有符号 32 位整数，运算结果按 float32 舍入。右移保留符号位，移位数取低 5 位。连续存储标志位时请使用第 0–23 位，以免舍入丢失低位。
 
@@ -220,7 +223,7 @@ endif
 
 在游戏计算着色器的命令列表中，给 `cs-tN` 赋一张纹理后，属性按该槽能接受的视图读取。把一张 1×1 DDS 赋给游戏的 16×8 二维纹理槽，视图兼容时 `cs-tN->width` 返回 1。若对应槽是根缓冲，或表内纹理的维度、格式与 DDS 不兼容，属性仍来自原绑定。同一颜色格式的线性和 sRGB 视图可以互换，`->format` 返回替换视图的格式。
 
-`ps_srv_format(N)` 读取绘制开始时原始二维纹理的格式，缺失时返回 0。需要判断命令列表内的重新绑定时，使用 `ps-tN->format`。
+`ps_srv_format(N)`、`ps_srv_width(N)`、`ps_srv_height(N)` 与 `ps_srv_mips(N)` 读取绘制开始时原始二维纹理的视图格式与底层纹理尺寸，缺失时返回 0。需要判断命令列表内的重新绑定时，使用 `ps-tN->format` 等槽位属性。`ps_declares_texture(N)`（空间 0 的 `t0`–`t63`）与 `draw_rt_count()` 基于着色器静态反射与 PSO 布局工作，关闭描述符逻辑记录和物理镜像时仍可使用（管线信息缺失时 `draw_rt_count()` 返回 -1，`ps_declares_texture(N)` 返回 0）。
 
 ## 检查当前绘制是否可能命中纹理覆盖
 

@@ -19,7 +19,7 @@ $size = vb0->Size
 | 属性 | 返回值 |
 | --- | --- |
 | `Format` | 视图优先的 DXGI 格式值 |
-| `OriginalFormat` | 自定义资源声明的参考格式，默认 -1 |
+| `GetMatchFormat` / `OriginalFormat` | 自定义资源声明的参考格式（同节内 `match_format` 优先于旧键 `original_format`，默认 -1） |
 | `Width/Height` | 物理纹理尺寸，不随视图 mip 缩小 |
 | `Array/Mips` | 物理数组层数、mip 数，不是视图范围 |
 | `BindFlags` | D3D11 绑定标志；缺失时为 0 |
@@ -53,7 +53,7 @@ match_dhash = 56577a2d6a2759a8
 $distance = ps-t0->HammingDistance(FilterReference)
 ```
 
-返回目标贴图 dHash 与 Filter 参考值的位差，正常范围 `0–64`，`0` 为完全相同的 Hash。负值表示不可用，应先检查再参与阈值比较。该 getter 不应用 Filter 的格式和 confidence 条件；[结果语义与缓存策略](./perceptual-hash)和[槽位自动匹配](./filters)分别说明两种用法。
+返回目标贴图 dHash 与 Filter 参考值的位差，正常范围 `0–64`，`0` 为完全相同的 Hash。负值表示不可用，应先检查再参与阈值比较。该 getter 不应用 Filter 的格式和 confidence 条件；`[Filter...]` 自身的 `@Filter`、`Filter->Format` 与 `Filter->Confidence` 见[Filter 与贴图筛选](./filters#元数据和引用)，[结果语义与缓存策略](./perceptual-hash)和[槽位自动匹配](./filters)分别说明两种用法。
 
 ## 内容与空间哈希
 

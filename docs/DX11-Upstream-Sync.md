@@ -486,7 +486,7 @@ AGENTS.md 已要求代理在 DX11 工作开始时检查更新并按账本继续�
 
 ## 2026-11-14 新增上游特性
 
-检查发现第 337 个提交 `946f047def4e915b3790b9b3bc1686a64cf1e8bb`：DDS 导出保留 mip 链。DX11 的 `[Hunting]` 新增 `dump_mips`，默认 `1`，设为 `0` 只导出最高层；该选项不生成缺失的 mip。共享 DirectXTK 接口保留默认参数 `false`，其他未显式传参的调用保留原行为。数组/立方体仍按上游只保存首张图，不扩展导出范围。
+检查发现第 337 个提交 `946f047def4e915b3790b9b3bc1686a64cf1e8bb`：DDS 导出保留 mip 链。DX11 的 `[Hunting]` 新增 `dump_mips`，默认 `1`，设为 `0` 只导出最高层；该选项不生成缺失的 mip。共享 DirectXTK 接口保留默认参数 `false`，其他未显式传参的调用保留原行为。该批同步时数组/立方体仍仅保存首张图（后在后续提交 `dfa2276e` 中改为经 `DirectXTex::CaptureTexture` 导出完整 mip 链与数组/立方体面，见 `src/DirectX11/FrameAnalysisDDS.cpp`）。
 
 验证：DX11 CMake/MSVC Release 构建通过；完整 CTest **4/4**（18.56 秒）；新增真实 WARP DDS 文件头/尺寸/逐字节数据回归和真实配置默认/关闭/重载回归通过；独立 pool/property、DX12 兼容构建及文档检查通过。初次配置夹具 `hunting=0` 会与上游一致提前跳过解析，改为 `hunting=2` 后验证，没有为测试改变生产路径。
 
@@ -494,7 +494,7 @@ AGENTS.md 已要求代理在 DX11 工作开始时检查更新并按账本继续�
 
 ## 2026-12-12 上游同步
 
-上游 `master` 为 `eee4e2af`。基线之后的 510 条提交均已登记，本轮处理了最后 12 条待办。浮点解析与 DX11 DLL 入口地址已验证。PR #89 的九条分支提交已移植，合并提交的两个父提交之间没有额外的合并解决内容。逐提交适配及剩余实机验证见[同步账本](dx11-upstream-sync.json)。
+上游 `master` 为 `eee4e2af`。基线之后的 **510** 条提交均已登记（累计状态：`295 implemented-awaiting-validation`、`28 validated`、`187 skipped`、`0 pending`），其中第 338–498 条与最后 12 条均已按拓扑顺序审查、适配或跳过。期间新增并适配的主要上游能力包括：`[Filter*]` 纹理筛选段与 `ps-t[Filter*]`、`DirectXTex` 多 mip/纹理数组/立方体 DDS 导出（`-full-<crc32c>` / `-top`）、DirectXTK 升级与 `DDS_LOADER_IGNORE_SRGB`、PCRE2 10.49（含 JIT）、`D3D11On12CreateDevice` 支持、池范围到池范围 `copy`/`ref`、`<codecvt>` 移除与 `std::from_chars` 浮点解析、`SlotCache` 及输入/输出绑定冲突诊断、以及 PR #89 的九条分支提交（合并提交的两个父提交之间无额外合并解决内容）。逐提交适配理由、验证记录及剩余实机验证见[同步账本](dx11-upstream-sync.json)。
 
 MSVC x64 Release 下，44 个导出、45 个 DXGI 包装方法和 7 个回调的入口地址两两不同。WARP 的同一绘制场景中，优化前后像素读回一致，SRV 原生绑定从 4 次减少到 2 次。真实 INI 解析、常量缓冲窗口、输出冲突、跨线程绑定及同线程重入均通过回归。资源池与资源属性两项独立回归通过。
 

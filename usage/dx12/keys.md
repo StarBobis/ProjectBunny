@@ -18,6 +18,7 @@ $variant = 0, 1
 
 | `type` | 行为 |
 | --- | --- |
+| `activate`（默认） | 按下时应用一次设定值或触发命令列表，不自动恢复 |
 | `cycle` | 按列表循环 |
 | `hold` | 按住应用，松开恢复 |
 | `toggle` | 按下应用，再次按下恢复 |
@@ -68,7 +69,7 @@ $zoom = 2
 
 ## 按键条件
 
-`condition` 在按键触发时求值。例如，`condition = $enabled && res_width >= 1920` 只在已声明的 `$enabled` 非零且分辨率宽度至少为 1920 时触发。这里可读取全局变量、`x0` 等 IniParams 分量、`time`、`frame_number`、`res_width`、`res_height`、`effective_dpi` 和 `hunting`。按键条件会读取逻辑运算两侧的值。
+`condition` 在按键触发时求值。例如，`condition = $enabled && res_width >= 1920` 只在已声明的 `$enabled` 非零且分辨率宽度至少为 1920 时触发。这里可读取全局变量、`x0` 等 IniParams 分量、`time`、`frame_number`、`res_width`、`res_height`、`effective_dpi`、`hunting` 以及兼容保留的 `sli`、`stereo_active`、`stereo_available`（在 DX12 中均恒为 `0`）。按键条件会读取逻辑运算两侧的值。
 
 按键处于命令列表之外，`frame_time`、`fps`、`frame_analysis` 和 `draw_type` 等操作数只能放在命令列表内。按键条件写错时，加载会告警，该按键随后按无条件执行。即使写成 `0 && draw_type` 也会触发这个回退。同一段有多行 `condition` 时取第一条非空值。
 

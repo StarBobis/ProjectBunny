@@ -46,3 +46,7 @@ The following bitwise operators are supported:
 | -------- | ----------- |
 | `<<`     | Left shift  |
 | `>>`     | Right shift |
+
+## Logical Short-Circuiting (`expression_short_circuit`)
+
+In `[Rendering]`, `expression_short_circuit` defaults to `1` (`true`). When enabled, provably pure `&&` and `||` logical expressions short-circuit evaluation once the left-hand side determines the result (for example avoiding unnecessary resource queries or `DRAW_HAS_OVERRIDE` checks on the right-hand side). Short-circuiting is automatically disabled while Frame Analysis or debug logging (`log_level = debug`) is active so diagnostic output remains complete, and can be disabled manually with `expression_short_circuit = 0`.

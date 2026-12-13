@@ -43,3 +43,11 @@ Returns the frame-rate estimate maintained by an exponential moving average. It 
 ```ini
 $fps = FPS
 ```
+
+## `DRAW_HAS_OVERRIDE`
+
+Returns `1` if the current draw call has any matching `[TextureOverride*]` across the active draw bindings (IB/VB and configured texture slots via `[Rendering] draw_has_override_slots`), or `0` otherwise. Useful as an early guard condition in `[ShaderOverride*]` or shared command lists.
+
+## `cursor_showing` outside command lists
+
+`cursor_showing` can also be evaluated outside a command list (for example in `[Key*] condition = ...`), querying the live cursor state directly (respecting `[Device] cursor_upscaling_bypass` when enabled) rather than requiring a draw-time `CommandListState` snapshot.

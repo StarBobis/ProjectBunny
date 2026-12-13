@@ -40,16 +40,21 @@ filename = diffuse.dds
 
 | 选项 | 用途 |
 | --- | --- |
-| `type` | 资源类型说明 |
+| `type` | 资源类型说明，如 `Buffer`、`RWBuffer`、`StructuredBuffer`、`RWStructuredBuffer`、`ByteAddressBuffer`、`RWByteAddressBuffer`、`Texture2D`、`Texture2DArray`、`RWTexture2D`、`RWTexture2DArray` |
+| `mode` | 设为 `mode = uav` 且不设 `filename`/`data`/`compute_scope` 时，配合空 `type`、`Texture`、`Texture2D` 或 `Texture2DArray` 创建可跨帧持久化的可写二维纹理 UAV（`array > 1` 时创建 `Texture2DArray`，详见[跨命令列表使用可写纹理](./custom-shaders#跨命令列表使用可写纹理)） |
 | `filename` 或 `file` | 初始数据路径 |
 | `color_space` | 文件纹理的 RGB 取样方式。可填 `sRGB` 或 `Linear`，忽略大小写。省略时按文件判断 |
 | `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写。`->format` 可读取声明的具体格式 |
+| `match_format`、`original_format` | 资源匹配格式声明，供 `->getmatchformat` / `->originalformat` 读取；同节内 `match_format` 优先于旧键 `original_format` |
 | `data` | 内联初始数据。支持十六进制字节、带格式的数值和双引号文本 |
 | `stride` | 缓冲区步长，以字节计，支持静态整数表达式 |
 | `byte_width` | 缓冲区的创建大小，以字节计，支持静态整数表达式 |
 | `bind_flags` | 对 `Buffer`、`StructuredBuffer` 及其 `RW` 变体，声明是否允许创建 UAV 供计算着色器写入或 [clear 命令](./command-lists#清除可写缓冲区) 使用 |
-| `width`、`height` | 纹理宽高的声明值。录制期间创建的可写二维纹理也使用这些尺寸。`width` 可用作缓冲区字节数 |
-| `array` 或 `array_size` | 数组大小配置，表达式可通过 `->array` 读取 |
+| `compute_scope` | 可写计算缓冲的作用域：`recording` 或 `command_list`（录制期单列表局部可写缓冲，用于蒙皮输出、门控参数或间接绘制参数） |
+| `compute_full_write` | 设为 `1` 时表示计算着色器完整覆写该缓冲，可省略初次读取前置同步假设 |
+| `max_copies_per_frame` | 限制单帧内向该命名资源赋值的最大次数（`0` 或省略为不限） |
+| `width`、`height` | 纹理宽高的声明值。持久或录制期创建的可写二维纹理也使用这些尺寸。`width` 可用作缓冲区字节数 |
+| `array` 或 `array_size` | 数组大小配置，表达式可通过 `->array` 读取；配合 `RWTexture2D` / `mode = uav` 且 `> 1` 时创建二维纹理数组 |
 | `mips` | 设置 `->mips` 的声明值。文件纹理仍使用文件自带的 mip 链 |
 
 省略 `bind_flags` 或所有标志都无法识别时，计算着色器按绑定需求创建 UAV，`clear` 只接受 `RW` 类型。只要有一个可识别的标志，就按声明判断这两种写入是否允许。包含 `unordered_access` 时允许写入，单独填写 `shader_resource` 会禁止写入，即使声明为 `RWBuffer`。别名按实际引用的缓冲区判断，`compute_scope = recording` 也遵循此规则。
@@ -244,7 +249,7 @@ Ring 索引每次执行时求值，先向零截断，再按池大小循环。两
 
 `PoolPaint[1] = null` 会清空该槽，直到再次赋值。即使写成 `null unless_null`，显式清空也会执行。`ResourceSelected = ref PoolPaint[1] unless_null` 只会在源槽有纹理时替换目标。`ref` 和 `unless_null` 可以放在资源名或池元素前后。Ring 的非有限索引用在目的端时保留已有内容，用在源端时按空源处理。
 
-F10 重新加载池声明，后续录制从新的模板开始读取。已经录制的命令仍持有当时绑定的纹理。当前命令支持文件纹理和空纹理模板的 `ref` 赋值，着色器通过示例中的普通命名资源绑定。纹理槽需使用缺省的无限保留时间和无限复制次数；显式设定 `pool_expiration_timeout_frames = -1` 或 `max_copies_per_frame = 0` 也可使用。
+F10 重新加载池声明，后续录制从新的模板开始读取。已经录制的命令仍持有当时绑定的纹理。当前命令支持文件纹理和空纹理模板的 `ref` 赋值，着色器通过示例中的普通命名资源绑定。纹理槽需使用缺省的无限保留时间和无限复制次数；显式设定 `pool_expiration_timeout_frames = -1`（或其别名 `pool_keep_alive_frames = -1`）或 `max_copies_per_frame = 0` 也可使用。
 
 按键与独立 `[Present]` 也能读写同一组槽。例如，在上述配置中加入以下按键，按住 Q 时把红色写入槽 1，松开时清空。Present 在当前阶段使用自己的局部变量选取槽，再把当时的视图交给 `CustomShaderShow` 绘制。
 

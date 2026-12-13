@@ -34,7 +34,9 @@ draw = 3, 0
 | 字段 | 值 |
 | --- | --- |
 | `vs/ps` | 当前图形路径接入的文件 |
-| `blend` | `disable` 或 `操作 源因子 目标因子` |
+| `blend` | `disable`、3 项形式 `操作 源因子 目标因子`，或 6 项形式 `颜色操作 源因子 目标因子 Alpha操作 Alpha源因子 Alpha目标因子` |
+| `alpha` | 单独覆盖 Alpha 混合，格式 `操作 源因子 目标因子`（须在同节先写 `blend = ...` 后再写 `alpha = ...`） |
+| `blend_factor[0]`–`blend_factor[3]` | 混合常数因子（有限浮点数，对应 `OMSetBlendFactor`）；在游戏绘制与 `scope = caller` 中生效并在返回后恢复原值，独立 Present 绘制不应用 |
 | `alpha_to_coverage` | 多重采样目标使用像素着色器输出的 alpha 生成采样覆盖掩码。支持 `on`、`off` 及加载时求值的布尔表达式 |
 | `sample_mask` | 用十六进制掩码指定可写的采样，`0x` 前缀可省略。例如在 4× MSAA 下，`A` 开放采样 1 和 3，`12` 只开放采样 1 |
 | `fill` | `solid`、`wireframe`，也接受 `D3D11_FILL_SOLID`、`D3D11_FILL_WIREFRAME` |
@@ -168,7 +170,7 @@ drawindexed = auto
 run = CustomShaderPanel
 ```
 
-要绘制其中一段，可以写 `drawindexed = 6, $first, -2`，三个参数依次为索引数、首索引和有符号基顶点。`drawindexedinstanced` 还可指定实例数和首实例。文件缺失、`ib = null` 或索引范围超过视图时会跳过对应绘制。修改索引文件后按 F10 重载。
+要绘制其中一段，可以写 `drawindexed = 6, $first, -2`，三个参数依次为索引数、首索引和有符号基顶点。`drawindexedinstanced` 还可指定实例数和首实例。文件缺失、`ib = null` 或索引范围超过视图时会跳过对应绘制。修改索引文件后按 F10 重载。独立 Present 图形元素中，输出槽仅接受 `o0 = bb` 或 `o0 = set_viewport bb`（不支持 `od`）；资源赋值仅接受已就绪资源或文件纹理池引用（不支持 GPU `copy`、`resolve_msaa` 或 `sample`）；间接索引绘制仅接受单参数形式（`drawindexedinstancedindirect = ResourceArgs, 偏移`，不支持批量 `maxDraws`）。
 
 如果顶点着色器用 `SV_VertexID` 生成顶点，可以用 Mod 缓冲区的长度控制顶点数。在上例的图形元素中设置 `vb0 = ResourceRows`，并将绘制命令改为 `draw = auto`。例如 `ResourceRows` 的 `stride = 12` 且文件为 74 字节时，绘制 6 个顶点。显式绘制也可以写成 `draw = $count, $first`。
 

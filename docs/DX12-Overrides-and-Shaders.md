@@ -103,15 +103,10 @@ TextureOverride 用的资源哈希是 32 位（`MigotoTextureOverrideParser::Par
 
 | 场景 | 规则 | 失败行为 |
 | --- | --- | --- |
-| `[ShaderOverride] hash =` | 纯十六进制，可带 `0x` / `0X` 前缀，大小写均可，**位数不限**（64 位）。**超过 16 位十六进制会按 2^64 静默回绕**，得到一个与输入意图不同的哈希，既不报错也不被拒绝。 | 非法字符 → 该行被**静默忽略**，`hasHash` 保持 false。 |
-| `[TextureOverride] hash =` | 同上，但**最多 8 位十六进制**（32 位）。 | 超过 8 位 → **整行忽略**（`hasHash` 保持 false），与着色器哈希的"静默回绕"表现不同。 |
+| `[ShaderOverride] hash =` | 纯十六进制，可带 `0x` / `0X` 前缀，大小写均可，**最多 16 位十六进制**（64 位，`MigotoShaderOverrideParser::ParseHash` 拒绝超过 16 位）。 | 非法字符或超过 16 位 → 产生配置警告 `invalid shader hash=... (expected up to 16 hexadecimal digits)`，该行忽略，`hasHash` 保持 false。 |
+| `[TextureOverride] hash =` | 同上，**最多 8 位十六进制**（32 位）。 | 非法字符或超过 8 位 → 整行忽略（`hasHash` 保持 false）。 |
 
-两者的失败表现必须区分：
-
-- **资源哈希写长了**（> 8 位）→ 整行被丢弃，章节相当于没写 `hash`；
-- **着色器哈希写长了**（> 16 位）→ 不会报错，但算出来的哈希是回绕值，与任何真实着色器都对不上，表现为"章节永不命中"。
-
-解析失败**不会**产生警告或错误日志：`MigotoShaderOverrideParser::ParseSections` 在 `hash` 解析失败时直接 `continue`（`src/DirectX12/Config/DX12Config.h:1160`），`MigotoTextureOverrideParser::ParseSections` 同理（`DX12Config.h:1557`）；着色器哈希的逐字符累加没有长度上限，见 `DX12Config.h:1099-1126`。**排查时第一件事是确认哈希位数与来源匹配**（着色器 16 位、资源 8 位）。
+两者均在位数超限时拒绝非法哈希（着色器 16 位、资源 8 位）。**排查时第一件事仍是确认哈希位数与来源匹配**，并检查加载诊断中的警告输出。
 
 ---
 
@@ -133,11 +128,13 @@ CheckTextureOverride = ps-t0
 
 | 键 | 类型 | 说明 |
 | --- | --- | --- |
-| `hash` | 64 位十六进制 | **必需**。缺失则整个章节不会被注册（`DX12Config.h:1194`）。同一哈希只能存在一个章节：`(*shaderOverrides)[config.hash] = config` 会覆盖同名哈希的先前章节（`DX12Config.h:1195`）。 |
-| `handling` | `skip` | 见 3.4。其他取值不产生效果，且不进入动作流。 |
-| `run` / `pre` / `post` | 命令列表引用 | `pre`/`pre run`/`prerun` 与 `post`/`post run`/`postrun` 是等价写法（`DX12Config.h:944`）。 |
-| `CheckTextureOverride` | 资源槽 | 取值为 `ib`、`vbN`、`cs-cbN`、`ps-cbN`、`vs-cbN`、`cs-tN`、`ps-tN`、`vs-tN`、`cs-uN`、`ps-uN`（`src/DirectX12/Config/DX12Config.h:647`）。阶段前缀只有 `vs-` / `ps-` / `cs-` 三种被识别（`ParseShaderStagePrefix`，`src/common/MigotoIniCommandListUtils.hpp:80`），因此 `gs-` / `hs-` / `ds-` 形式**不被接受**；UAV 形式另外被限制为像素与计算两个阶段（`DX12Config.h:685`）。 |
-| 其它动作键 | — | `draw` / `drawindexed` / `dispatch` / `vs` / `hs` / `ds` / `gs` / `ps` / `cs` / 变量赋值 / `post $x = ...` / `xNN = ...` / `Resource* = ...` / `this = ...` 等，与命令列表同一套动作语法（`DX12Config.h:815`）。 |
+| `hash` | 64 位十六进制 | **必需**。缺失或非法则不注册；同一哈希保留覆盖后的最新章节。 |
+| `handling` | `skip` / `abort` | `skip` 跳过原始调用（见 3.4）；`abort`（含 `pre`/`post handling = abort`）中止当前阶段命令链。 |
+| `filter_index` | 浮点/静态表达式 | 供命令列表读取 `vs`/`hs`/`ds`/`gs`/`ps`/`cs` 阶段筛选值；省略时匹配段读作 `1`。 |
+| `model` | 着色器模型字符串 | 指定 `ShaderFixes` 中 `_replace.txt` HLSL 的编译目标（如 `ps_5_0`、`cs_6_0`）。 |
+| `run` / `pre` / `post` | 命令列表引用 | `pre`/`pre run`/`prerun` 与 `post`/`post run`/`postrun` 是等价写法。 |
+| `CheckTextureOverride` | 资源槽 | 取值为 `ib`、`vbN`、`cs-cbN`、`ps-cbN`、`vs-cbN`、`cs-tN`、`ps-tN`、`vs-tN`、`cs-uN`、`ps-uN`。阶段前缀识别 `vs-` / `ps-` / `cs-`，UAV 限 `ps-uN` / `cs-uN`。 |
+| 其它动作键 | — | `draw` / `drawindexed` / `drawinstanced` / `drawindexedinstanced` / `dispatch` / `draw*indirect` / `dispatchindirect` / `vbN->elementformat`/`elementoffset` / `store` / `clear` / `dump` / `analyse_options` / `preset` / `exclude_preset` / `gpu_draw_gate` / 变量赋值 / `pre`/`post $x = ...` / `xNN = ...` / `Resource* = ...` / `Pool* = ...` / `this = ...` 等，与命令列表同一套动作语法。 |
 
 ### 3.2 注册与匹配：按 PSO 的着色器字节码哈希
 
@@ -154,23 +151,20 @@ CheckTextureOverride = ps-t0
 
 | | 图形（Draw） | 计算（Dispatch） |
 | --- | --- | --- |
-| 参与匹配的着色器 | VS + PS | CS |
+| 参与匹配的着色器 | VS、HS、DS、GS、PS（全部 5 个图形阶段） | CS |
 | 章节命令列表执行 | 绘制解释器内 | 计算解释器内 |
-| `handling = skip` 的作用 | 跳过该 PSO 上的原始绘制 | 跳过该 PSO 上的原始 dispatch |
+| `handling = skip` 的作用 | 跳过该 PSO 上的原始直接绘制 | 跳过该 PSO 上的原始直接 dispatch |
 
 ### 3.4 `handling = skip`
 
-`handling = skip` 的语义**不是**"跳过这一段绘制"，而是"**凡是使用这个着色器的绘制/派发都跳过**"。
+`handling = skip` 的语义**不是**"跳过这一段绘制"，而是"**凡是使用这个着色器的直接绘制/派发都跳过**"（间接 `ExecuteIndirect` 原始调用始终执行）。
 
-判定发生在 PSO 记录上（`UpdateStoredPsoSkipLocked`，`DX12ShaderOverrideRuntime.cpp:1809`）：
+判定发生在 PSO 记录上（`UpdateStoredPsoSkipLocked`、`DX12ModGetPipelineStateSkipFlags`、`BuildGraphicsOverrideMatchLocked`）：
 
 - 计算 PSO：`skipDispatch = ShaderBytecodeHasSkipLocked(record->computeDesc.CS)`；
-- 图形 PSO：`skipDraw = ShaderBytecodeHasSkipLocked(VS) || ShaderBytecodeHasSkipLocked(PS)`。
+- 图形 PSO：遍历全部 5 个图形阶段（`VS`、`HS`、`DS`、`GS`、`PS`），任一阶段标记 `handlingSkip` 即置位 `skipDraw`。
 
-`ShaderBytecodeHasSkipLocked` 用字节码哈希去 `gShaderOverrides` 查 `handlingSkip`（`DX12ShaderOverrideRuntime.cpp:1799`）。因此：
-
-- 只要 VS **或** PS 有一个被标记 skip，**整个 PSO 的所有绘制都被跳过**；
-- skip 标记在绘制决策里体现为 `DX12CompiledDrawDecisionKind::SkipOriginal`（`src/DirectX12/Core/CommandState/DX12IaDecisionState.h:424`、`DX12IaDecisionState.h:544`）。
+因此只要 VS、HS、DS、GS 或 PS 中任一阶段被标记 skip，**整个 PSO 的所有直接绘制都被跳过**。
 
 **这是 DX12 里最容易误伤的一项**：同一着色器被多个模型共用时，skip 会同时隐藏它们。
 
@@ -239,7 +233,10 @@ if (hasHash || config.hasVertexLimitRaise || config.hasCsHash || hasDrawContextM
 | `match_first_vertex` | 数值匹配 | 首顶点。 |
 | `match_first_index` | 数值匹配 | 首索引。 |
 | `match_first_instance` | 数值匹配 | 首实例。 |
-| `match_priority` | 整数 | 匹配优先级，**数值大者优先**。 |
+| `match_priority` | 整数/静态表达式 | 匹配优先级，加载/F10 时求值并向零截断，**数值大者优先**。 |
+| `filter_index` | 浮点/静态表达式 | 命中时返回给 `ps-tN` / `cs-tN` 等槽位查询的值（配合 `->tocandidate` 区分未命中与 0）。 |
+| `match_indexed_draw` | `1` | 直接按非零 IB `hash` 与精确 `match_first_index` / `match_index_count` 触发，无需 `ShaderOverride`。仅写 `ps-tN = Resource...` 时也无需 `handling = skip` / 显式 `drawindexed`，可直接保留原始绘制并应用 SRV 替换。 |
+| 资源描述匹配 | 尺寸/格式/标志 | 无 `hash` 规则支持 `match_width`、`match_height`、`match_depth`、`match_array`、`match_mips`、`match_type`、`match_usage`（`default`/`dynamic`）、`match_cpu_access_flags`、`match_bind_flags`（`render_target`/`depth_stencil`/`unordered_access` 显式掩码）、`match_byte_width`、`match_msaa`、`match_msaa_quality`、`match_format`。 |
 | `cs_hash` | 64 位十六进制 | 限定计算着色器哈希（PreSkin 路径）。 |
 
 数值匹配支持比较前缀（`ParseNumericMatch`，`DX12Config.h:1410`），按下列顺序判定：
@@ -279,7 +276,12 @@ if (hasHash || config.hasVertexLimitRaise || config.hasCsHash || hasDrawContextM
 | `match_srvN_hash` | 同上，`match_srv` 前缀的等价写法。 |
 | `cs-tN` | 计算输入资源引用（`[Resource...]` 名）。 |
 | `srvN` | 同上，`srv` 前缀的等价写法。 |
-| `match_uav_bytes` | **只记录"存在"标记，数值本身被丢弃**（`DX12Config.h:1663`：解析出的 `value` 未写入任何字段）。不能把它当成精确的输出字节筛选。 |
+| `match_uav_bytes` | **只记录"存在"标记，数值本身被丢弃**（禁用静态贴图替换并清空维度匹配标记）。不能把它当成精确的输出字节筛选。 |
+| `original_vertex_count_offset` | 逗号分隔的 4 字节对齐 CBV 字节偏移列表，用于限定 PreSkin 顶点数改写位置。 |
+| `cs_palette_capture_draw` / `cs_palette_gpu_history` / `cs_palette_gpu_peer` | 控制原生绘制/GPU 历史/配对骨骼调色板采集（配合 `copy [recording] [previous|peer] palette vbN`）。 |
+| `cs_palette_recording` / `cs_palette_previous_recording` | 向同设备后续录制命令发布当帧/上一帧骨骼调色板资源名。 |
+| `cs_palette_srv_slot` / `cs_palette_srv_space` | 指定原生蒙皮调色板 SRV 槽号（默认 `2`）和寄存器空间（默认 `0`）。 |
+| `cs_preskin_command_list` / `cs_preskin_palette_resource` / `cs_preskin_output_resource` | 配合 `[DX12Gates] descriptor_native_palette_views = 1` 运行单次派发自定义蒙皮 CS 并将输出重定向到 IA 顶点流。 |
 
 这一组字段只在 PreSkin（GPU 蒙皮输出替换）路径上生效，且要求游戏本身存在对应的 compute dispatch 流程。运行时是否对某个 CS 哈希做探测，由 `DX12ModShouldProbePreSkinningForCs` 决定（`src/DirectX12/ModRuntime/DX12PreSkinRuntime.cpp:5549`），条件是"存在被着色器触发的 TextureOverride"且"存在 PreSkin 候选"。
 
@@ -421,7 +423,7 @@ F9 保存原始字节码、反汇编和使用摘要。要编辑导出的 DXBC �
 
 ### 7.1 当前支持的范围
 
-DX12 可按模型筛选，DXBC SM4／SM5 的绘制还可按原始着色器指令匹配。下面的组只按模型和哈希筛选。
+DX12 可按 `shader_model` 与 `exclude_hash` 筛选，并对 **DXBC SM4/SM5** 与 **DXIL SM6** 的图形和计算着色器均支持 `.Pattern` 匹配、`.Pattern.Replace` 改写、`.InsertDeclarations` 声明插入、`temps` 临时寄存器/SSA 名称分配以及 `[Rendering] cache_directory` / `cache_shaders` / `export_fixed` 跨启动磁盘缓存与候选导出。
 
 ```ini
 [ShaderRegexPixel]
@@ -431,106 +433,68 @@ run = CommandListPixel
 ```
 
 - `exclude_hash` 每行填写一个 1–16 位十六进制着色器 Hash，可带 `0x`。同组重复项合并。匹配时先排除当前 Hash，再链接命令。无效值会产生配置警告并禁用该组。
-- `shader_model` 的值按空白切分成多个 token，统一转小写（`AppendShaderModels`，`DX12Config.h:1985`）。
-- 运行时用 PSO 里的实际着色器模型字符串比较，模型格式为 `ps_6_0` / `vs_6_0` / `cs_5_1` 这种 `前缀_主版本_次版本`（`FormatShaderModel`，`src/DirectX12/ShaderTools/DX12ShaderModelParse.h:53`；DXIL 优先于 DXBC，`DX12ShaderModelParse.h:141`）。
-- 匹配到后，组的 `pre` / `run` / `post` 与动作按与 `[ShaderOverride]` 相同的顺序执行（`MakeShaderOverrideFromRegex`，`DX12ShaderOverrideRuntime.cpp:232`）。
+- `shader_model` 的值按空白切分成多个 token，统一转小写。
+- 运行时用 PSO 里的实际着色器模型字符串比较，模型格式为 `ps_6_0` / `vs_6_0` / `cs_5_1` 这种 `前缀_主版本_次版本`（DXIL 优先于 DXBC）。
+- 匹配到后，组的 `pre` / `run` / `post` 与动作按与 `[ShaderOverride]` 相同的顺序执行。
 
-精确的 `.Pattern` 子节使用与 DX11 相同的 PCRE2 编译和匹配规则。模型和排除哈希先筛选候选项，运行时在锁外反汇编，按着色器哈希缓存命中和未命中，F10 后重新匹配。在同一阶段，各组按组名顺序处理同一份汇编。`.Pattern.Replace` 替换首个命中，后续组读到改写后的指令。所有组处理完后组装一次，显式 ShaderFixes 优先决定实际字节码。具体 INI 示例见[着色器覆盖与模型筛选](../usage/dx12/shaders.md)。
+精确的 `.Pattern` 子节使用与 DX11 相同的 PCRE2 编译和匹配规则（在 `.Pattern` / `.Pattern.Replace` / `.InsertDeclarations` 中保留 `#` 开头行，仅跳过 `;` 注释）。模型和排除哈希先筛选候选项，运行时在锁外反汇编，按着色器哈希缓存命中和未命中，F10 后重新匹配。SM6 DXIL 补丁会通过 DXC 重新汇编、验证容器与签名，并核对资源绑定与结构化缓冲区步长；不兼容时回退游戏原着色器。具体 INI 示例见[着色器覆盖与模型筛选](../usage/dx12/shaders.md)。
 
 ### 7.2 寄存器、声明与过滤索引
 
 | DX11 语义 | DX12 状态 |
 | --- | --- |
-| `.InsertDeclarations` | Pattern 命中后按原顺序插入声明，完全相同的行保留一份。 |
-| `temps` | 检查与命名捕获的冲突。替换成功后按名称顺序分配临时寄存器，并更新或插入 `dcl_temps`。 |
-| `filter_index` | 可从当前绑定的着色器阶段读取，支持带 Pattern 的组和仅按模型筛选的组。 |
+| `.InsertDeclarations` | DXBC 支持插入 `dcl_*` 等声明；SM6 DXIL 支持模块级 `declare` 函数原型、单行命名类型、模块内 `internal [unnamed_addr] [addrspace(0)] constant`、`internal [addrspace(0)] global` 及计算着色器 `addrspace(3)` `groupshared` 全局声明。 |
+| `temps` | 检查与命名捕获的冲突；DXBC 按名称顺序分配 `rN` 并更新/插入 `dcl_temps`（上限 4096）；SM6 DXIL 自动分配未占用 SSA 名称（`DX12DxilRegexTemps.h`）。 |
+| `filter_index` | 可从当前绑定的着色器阶段读取（支持加载期表达式），覆盖带 Pattern 与仅按模型筛选的组。 |
 
 ---
 
 ## 8. `[CustomShader]`
 
-### 8.1 元素识别
+### 8.1 元素识别与执行入口
 
-`[CustomShader*]` 章节先被当作**命令列表**解析（`IsExplicitCommandListSection`，`src/common/MigotoIniCommandListUtils.hpp:46`），再由 `DX12CustomShaderElementParser::BuildRegistry` 从动作流**重建**出元素规格（`src/DirectX12/ModRuntime/DX12CustomShaderElement.h:200`）。
+`[CustomShader*]` 章节先被当作命令列表解析，再由 `DX12CustomShaderElementParser::BuildRegistry` 从动作流重建出元素规格（至少含一个阶段文件或一条渲染状态行）。DX12 当前支持四类实际执行入口：
 
-判定为"自定义着色器元素"的条件是**至少含一个阶段文件或一条渲染状态行**（`BuildSpec` 返回 `anyState`，`DX12CustomShaderElement.h:160`）。一个恰好叫 `[CustomShaderX]` 但只有 `run` 的普通命令列表不会被当成元素。
-
-阶段槽位顺序固定为 `vs, hs, ds, gs, ps, cs`（`AssignStageFile`，`DX12CustomShaderElement.h:356`）。
+1. **独立 `[Present]` 图形元素**（`vs` + `ps`）：由 `DX12PresentCommandLists.cpp` 在主交换链原生 Present 前/后直接录制并提交（无绘制帧也运行），支持条件分支、多次绘制、`ib`/`vb0..31`、`draw`/`drawindexed = auto`、`drawinstanced`/`drawindexedinstanced` 以及单参数 `drawinstancedindirect`/`drawindexedinstancedindirect`。
+2. **游戏绘制调用的 VS/PS 图形元素**（从游戏 `[ShaderOverride]` 触发）：复用游戏当前渲染目标、视口、裁剪区、根签名与已绑定资源，支持 `topology`、作用域内 `ib`/`vb0..31`、三种 `auto` 计数、普通命名子表、全局变量/局部变量更新、阶段 `abort` 以及深度/模板/光栅化/混合覆盖。
+3. **调用者管线派生图形元素（`scope = caller`）**：仅需提供 `ps`（`.hlsl` 或与调用者 SM 匹配的字节码如 `.cso`/`.dxil`）及可选状态覆盖，沿用调用者 VS、输入布局与根签名（见 `DX12CustomShaderPipeline.h`）。
+4. **独立计算着色器元素（`cs = ...`）**：由 `src/DirectX12/ModRuntime/DX12CustomCompute.cpp` 执行，可从绘制覆盖或普通计算覆盖调用，支持 `dispatch`、`draw = from_caller`、`dispatchindirect`、`cs-tN`/`cs-uN`/`cs-cbN`（含游戏描述符表/根描述符/内联根常量/UAV 计数器/采样器继承与持久 `RWTexture2D` UAV）、`compute_native_inputs`、`compute_recording_context`、`compute_shared_uavs`、`compute_ini_params = local` 与录制期缓冲池。
 
 ### 8.2 阶段文件与编译
 
-```ini
-[CustomShaderDraw]
-vs = draw_vs.hlsl
-ps = draw_ps.hlsl
-```
+- 路径解析：绝对路径直接用；相对路径依次尝试 **INI 所在目录 → 加载根目录 → 原样**。
+- 编译 profile：默认 `vs_6_0` / `ps_6_0` / `cs_6_0` 等（`main` 入口），预编译 `.cso`/`.dxil`/`.bin` 字节码也可直接加载。
+- 后端顺序：先 **DXC**（`dxcompiler.dll` + `dxil.dll`，需同目录配对），必要时回退 `d3dcompiler_47.dll`。
+- 编译缓存按路径 + profile 键并按文件最后写入时间失效（含负缓存），F10 重载时清空。
 
-- 路径解析：绝对路径直接用；相对路径依次尝试 **INI 所在目录 → 加载根目录 → 原样**（`ResolveStageFilePath`，`src/DirectX12/ModRuntime/DX12CustomShaderCompile.h:157`）。
-- 编译 profile：`vs_6_0` / `hs_6_0` / `ds_6_0` / `gs_6_0` / `ps_6_0` / `cs_6_0`（`ProfileForStage`，`DX12CustomShaderCompile.h:136`），入口固定为 `main`（`DX12CustomShaderCompile.h:414`、`DX12CustomShaderCompile.h:316`）。
-- 后端顺序：先 **DXC**（`dxcompiler.dll` + `dxil.dll`，两者从同一目录加载，避免版本不匹配），失败再试 **d3dcompiler_47** 配 SM6 profile（`CompileStage`，`DX12CustomShaderCompile.h:185`；`EnsureDxcLoaded`，`DX12CustomShaderCompile.h:360`）。两个后端都没有可用编译器时**降级为设置一条错误文本后不做任何事**（`DX12CustomShaderCompile.h:233`）——该文本不会写入日志，见 8.7。
-- 编译缓存按 **路径 + profile** 键，按文件最后写入时间失效；**失败也缓存**（负缓存），避免每帧重复尝试（`LookupCacheLocked`，`DX12CustomShaderCompile.h:511`；`DX12CustomShaderCompile.h:208`）。重载时 `DX12CustomShaderCompile::ClearCache()` 清空（`src/DirectX12/ModRuntime/DX12CommandListExecutor.cpp:761`）。
-- **只有 `vs`（槽 0）与 `ps`（槽 4）真正进入 PSO 创建**；`cs` 等阶段名能被解析，但图形 PSO 路径不使用（`DX12CustomShaderDevice.h:385`）。只有 VS 或只有 PS 的元素**无法形成 PSO**，`EnsurePipeline` 直接返回 `nullptr`（`DX12CustomShaderDevice.h:400`）。DX11 可以只换单个阶段，D3D12 做不到。
+### 8.3 根签名与 IniParams
 
-### 8.3 共享根签名
-
-所有自定义元素共用**一个**根签名（`DX12CustomShaderPipelineAssembler::SerializeRootSignature`，`src/DirectX12/ModRuntime/DX12CustomShaderPipeline.h:41`）：
-
-| 项 | 值 |
-| --- | --- |
-| 描述符表 | 1 个表，SRV `t0`–`t127`，register space 0，visibility `ALL` |
-| 静态采样器 | `s0`，`MIN_MAG_MIP_LINEAR` + `CLAMP`（U/V/W），最大各向异性 16，比较函数 `ALWAYS` |
-| 标志 | `D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT` |
-
-**约束**：自定义着色器只能访问 `t0`–`t127` 与 `s0`；不能使用 CBV、UAV、root CBV、额外采样器或多个 register space。着色器按**绝对寄存器号**寻址（`ps-t100` 就是 `t100`），无需重映射（`DX12CustomShaderPipeline.h:7`）。
+- **独立 Present 图形元素**共用共享图形根签名：space 0 的 SRV `t0`–`t127` + 静态线性 clamp 采样器 `s0`。`IniParams`（512 × `float4` 一维纹理）默认绑定到 **`t120`**，可通过 **`[Rendering] ini_params`**（`0`–`127`，负值禁用）调整。
+- **独立计算 `CustomShader`** 按着色器反射动态构造根签名，可访问 CBV、SRV、UAV、采样器及可配置的 `IniParams`（支持 `Texture1D<float4>` 与 `Buffer<float4>`）。
+- **游戏绘制图形元素与 `scope = caller`** 沿用游戏原始根签名。
 
 ### 8.4 管线状态与默认值
 
-`FillGraphicsPipelineDesc`（`DX12CustomShaderPipeline.h:265`）在**没有对应键**时使用下列默认值（DX11 是与游戏状态合并，这里是显式默认）：
+| 项 | 独立 Present 默认值 | 游戏绘制 / `scope = caller` 行为 |
+| --- | --- | --- |
+| `blend` / `alpha` | 默认关闭；支持 `disable`、3 项 `op src dst`、6 项含 Alpha 通道形式，以及跟在 `blend =` 后的独立 `alpha = op src dst` | 显式设置覆盖对应目标，省略时沿用调用者设置 |
+| `blend_factor[0..3]` | **不应用**（独立 Present 不调用 `OMSetBlendFactor`） | 调用 `OMSetBlendFactor` 并在返回后恢复调用者原值 |
+| `alpha_to_coverage` / `sample_mask` | 默认关闭 / `0xffffffff`（单采样目标仅 bit 0 生效） | 省略或无效时沿用调用者设置 |
+| `fill` / `cull` / `front` | `SOLID` / `BACK` / 顺时针 | 同上（支持 `D3D11_FILL_*`、`D3D11_CULL_*` 前缀） |
+| `depth_clip_enable`、`multisample_enable`、`antialiased_line_enable` | 默认 `TRUE` / `FALSE` / `FALSE` | 省略时沿用调用者设置（兼容 `RASTERIZER2` 窄/宽四边形线规则） |
+| `depth_bias`、`slope_scaled_depth_bias`、`depth_bias_clamp` | 默认 `0` | 省略时沿用调用者设置；游戏启用动态深度偏移时跳过显式覆盖 |
+| `depth_enable`、`depth_write_mask`、`depth_func` | 独立 Present 仅颜色目标，保持关闭 | 支持覆盖并在省略时沿用调用者（裸 `depth =` / `stencil =` 键不消费） |
+| `stencil_enable`、`stencil_read_mask`、`stencil_write_mask`、`stencil_front`、`stencil_back`、`stencil_ref` | 保持关闭 | 支持按面覆盖及 `stencil_ref` 正反面保存/恢复（原值未知时跳过） |
+| `topology` | 默认 `TriangleList` | 省略时沿用游戏拓扑，绘制后恢复 |
+| `o0`–`o7` / `od` | 独立 Present 仅允许 `o0 = bb` 或 `o0 = set_viewport bb`（拒绝 `od`） | 游戏绘制沿用游戏当前渲染目标 |
 
-| 项 | 默认值 |
-| --- | --- |
-| `DepthEnable` / `StencilEnable` | `FALSE` / `FALSE`（`FillDepthStencilDesc`，`DX12CustomShaderPipeline.h:248`） |
-| `NumRenderTargets` / `RTVFormats` | 1 个，格式取交换链 back buffer 的 typed 格式；其余 7 个为 `DXGI_FORMAT_UNKNOWN` |
-| `SampleDesc.Count` / `Quality` | 1 / 0（无 MSAA） |
-| `InputLayout` | 空（`nullptr`, 0） |
-| `PrimitiveTopologyType` | 由 `topology` 推导；未指定时 `TriangleList` |
-| `CullMode` | `BACK`（`FillRasterizerDesc`，`DX12CustomShaderPipeline.h:223`） |
-| `FrontCounterClockwise` | `FALSE` |
-| `FillMode` | `SOLID` |
-| `DepthBias` / `DepthBiasClamp` / `SlopeScaledDepthBias` | 0 |
-| `DepthClipEnable` | `TRUE` |
-| `SampleMask` | `0xffffffff`。独立 Present 绘制使用单采样后备缓冲，`sample_mask` 的最低一位控制写入。游戏作用域的默认值取自调用者管线。 |
-| Blend | 默认关闭（`FillBlendDesc`，`DX12CustomShaderPipeline.h:191`）；`blend = disable` 显式关闭 |
+### 8.5 描述符表、Present 回放与执行时序
 
-`blend` 支持的操作：`add`、`subtract`、`rev_subtract`、`min`、`max`；因子：`zero`、`one`、`src_color`、`inv_src_color`、`src_alpha`、`inv_src_alpha`、`dest_alpha`、`inv_dest_alpha`、`dest_color`、`inv_dest_color`、`src_alpha_sat`、`blend_factor`、`inv_blend_factor`、`src1_color`、`inv_src1_color`、`src1_alpha`、`inv_src1_alpha`（`DX12CustomShaderElement.h:235`）。`blend` 行最多 6 个 token，后 3 个是 alpha 通道的 `op src dst`（`ParseBlendLine`，`DX12CustomShaderElement.h:263`）。
+- 独立 `[Present]` 在主交换链原生 Present 前（pre）与后（post）直接执行；若 `[Present]` 依赖游戏输入布局或游戏绑定（混合 `[Present]`），则在当帧首个适用绘制时记录元素，再由 `DX12PresentOverlayCompose` 统一提交。
+- 独立 Present 图形元素的描述符表堆按帧轮转 4 槽 × 64 元素 × 128 槽，空槽预填 1×1 黑色纹理，按 `[Rendering] ini_params` 绑定 `IniParams` SRV。
+- 完整用法示例与细节见 [`usage/dx12/custom-shaders.md`](../usage/dx12/custom-shaders.md) 与 [`usage/dx12/shaders.md`](../usage/dx12/shaders.md)。
 
-`topology` 支持：`point_list`、`line_list`、`line_strip`、`triangle_list`、`triangle_strip`、`line_list_adj`、`line_strip_adj`、`triangle_list_adj`、`triangle_strip_adj`，以及 `N_control_point_patch_list`（`N` 为 1–32）（`ParseTopologyToken`，`DX12CustomShaderElement.h:300`）。
-
-`oN`（`o0`–`o7`）被解析为渲染状态行；只有值里含 `bb` 时才置 `hasBackbufferTarget`（`DX12CustomShaderElement.h:450`）。
-
-独立 Present 图形元素按上表创建 PSO，`depth`、`stencil`、采样器和逐目标混合（`blend1`…）等状态保留独立管线默认值。
-
-### 8.5 描述符表与 IniParams
-
-- 描述符表堆按帧轮转 4 个槽位，每槽再按元素切成 64 个 128 槽区域（`DX12CustomShaderTableHeap`，`src/DirectX12/ModRuntime/DX12CustomShaderDevice.h:520`；`kHeapSlots = 4`，`kMaxCustomElementsPerFrame = 64`，`DX12CustomShaderRegisters.h:40`）。
-- 区域内**每个槽位先被填成 1×1 黑色纹理**，然后把 IniParams 的 SRV 放到 `t120`（`DX12CustomShaderDevice.h:643`）。未被绑定的槽位因此始终是合法的 `Texture2D` 描述符，避免着色器读到类型不符的描述符。
-- **IniParams**：`t120` 上的 1D float4 纹理，512 个 float4（8 KB）。寄存器 `xNN` 映射到第 `NN` 个 float4 的 `.x`，`yNN`/`.zNN`/`.wNN` 对应其余分量（`DX12CustomShaderRegisters.h:22`）。写入 `x87 = 1.0` 后，着色器读 `IniParams[87].x` 得到 1.0。
-
-### 8.6 执行路径与时序
-
-自定义元素的**绘制**不在 `[Present]` 章节执行的那一刻发生，而是延迟到真正的 Present 回放。完整链路：
-
-1. `[Present]` 章节本身**不是**在 Present 时执行的。整条路径受 `DX12_MOD_HOT_PRESENT_REPLACEMENT` 开关门控（置位条件见 1.3）：开关未打开时 `DX12ModPreparePresentReplacement` 在 `src/DirectX12/ModRuntime/DX12CommandListExecutor.cpp:266` 提前返回，`[Present]` 完全不会执行。开关打开后，它在**本帧第一个被拦截的绘制**上用 compare-exchange 抢占本帧（同文件 `:261`），然后执行 `[Present]` 命令列表（`RunNamedCommandList(device, commandList, L"Present", ...)`，`:291`）。原因见源码注释：DX11 的 `[Present]` 语义是"游戏渲染之后、Present 之前"，而游戏在帧首录制命令列表时无法满足该语义（`src/DirectX12/Hooks/DX12IaReplacement.h:1227`）。
-2. `[Present]` 执行到 `run = CustomShaderX` 时，发现 X 是已注册的元素 → **不解释其 body**，而是记录一份快照：元素规格 + 当前绑定的像素着色器资源槽 + 当前 IniParams 打包值 + 首个 `draw` 动作的参数（`src/DirectX12/ModRuntime/DX12CommandListExecutor.h:1419`）。
-3. 快照排队到 Present 通道（`DX12ModQueuePresentCustomElements`，`src/DirectX12/ModRuntime/DX12CommandListExecutor.cpp:718`）。注意：**一个 `[Present]` 章节如果只记录元素而不产生其它改动，本身不会把替换标记为"有改动"**，因此源码专门把 `customElementRecords` 非空也算作有工作（`DX12CommandListExecutor.cpp:302`）。
-4. 真正的 Present 时，由 `DX12PresentOverlayCompose` 统一录制到 **mod 自有的命令列表与分配器**，并在游戏的 direct queue 上、原始 `Present` 之前提交（`DX12CommandListExecutor.cpp:911`）。同一帧的 Mod 覆盖层与调试文字共用一条命令列表和一对 back buffer 屏障。
-5. 回放时逐元素：取描述符表区域 → 上传 IniParams → 填默认描述符 → 拷贝绑定的纹理 SRV → 取得/创建 PSO → `SetDescriptorHeaps` / `SetGraphicsRootSignature` / `SetGraphicsRootDescriptorTable` / `SetPipelineState` / `IASetPrimitiveTopology` / `OMSetRenderTargets` / `RSSetViewports` / `RSSetScissorRects` / `DrawInstanced`（`DX12ModRecordPresentOverlay`，`DX12CommandListExecutor.cpp:800`）。
-
-绘制参数来自元素的第一个 `draw` 动作（`record.drawCount` / `record.drawStart`）；没有则回落到默认的 4 顶点（`DX12CommandListExecutor.cpp:891`、`DX12CommandListExecutor.h:1464`）。**条件分支或多个 draw 的元素目前只会用第一个 draw。**
-
-因为游戏自己的命令列表在 Present 时已经关闭，DX12 只能像这样"另开一条列表回放"，这也是自定义元素不能读游戏当帧状态的原因。
-
-### 8.7 失败路径与诊断
+### 8.6 失败路径与诊断
 
 诊断事件统一打在 `DX12CustomShaderDiag` 日志通道。**该通道只在 TIMING 构建存在**：`DX12_LOG` / `DX12_LOG_FLUSH` 在非 TIMING 构建下被编译成空语句（`src/DirectX12/Core/Diag/DX12Diag.h:2197` 与 `:2206`），日志文件也只在 TIMING 构建里打开（`src/DirectX12/Resources/DX12RuntimeControl.h:112`）。因此下表事件在 Release 版**完全不会出现**，而不是"信息较少"。
 
@@ -575,21 +539,21 @@ ps = draw_ps.hlsl
 | `[ShaderOverride]` 的模糊匹配 / 绘制参数匹配 | 不支持 | 按游戏着色器的原始字节码哈希匹配。 |
 | `[ShaderOverride]` 匹配 GS / HS / DS | 支持 | 这些阶段均按绑定的原始着色器哈希匹配。 |
 | `_replace.txt` / HLSL 文本替换 | 支持 | 在配置的着色器目录中加载，使用 F10 重载。 |
-| `[ShaderRegex] .Pattern` | 支持 DXBC 图形着色器 | 检查原始指令，按命中结果触发绘制命令。 |
-| `[ShaderRegex] .Pattern.Replace` | DXBC 图形与计算着色器 | PCRE2 首次替换、捕获引用、换行、空替换与 F10 重载。 |
-| `[ShaderRegex] .InsertDeclarations` | 支持 DXBC | 命中 Pattern 后插入声明。 |
-| `[ShaderRegex] temps` | 支持 DXBC | 申请命名临时寄存器，检查总数上限 4096。 |
-| `[Rendering] cache_directory` | 支持 DXBC 正则缓存 | `cache_shaders=1` 允许原子写入匹配组及补丁，关闭写入时仍读取有效记录。 |
+| `[ShaderRegex] .Pattern` | 支持 DXBC 与 SM6 DXIL | 图形与计算着色器均支持，按 PCRE2 匹配并触发命令。 |
+| `[ShaderRegex] .Pattern.Replace` | 支持 DXBC 与 SM6 DXIL | 支持 PCRE2 首次替换、捕获引用、换行、空替换、DXIL 容器/签名/步长验证与 F10 重载。 |
+| `[ShaderRegex] .InsertDeclarations` | 支持 DXBC 与 SM6 DXIL | DXBC 插入 `dcl_*`；SM6 DXIL 支持 `declare`、单行命名类型、只读常量/查找表、模块内全局变量与计算 `groupshared`。 |
+| `[ShaderRegex] temps` | 支持 DXBC 与 SM6 DXIL | DXBC 分配 `rN` 并维护 `dcl_temps`；SM6 DXIL 自动分配未占用 SSA 名称。 |
+| `[Rendering] cache_directory` | 支持 DXBC 与 DXIL 正则缓存 | `cache_shaders=1` 允许原子写入匹配组及补丁，关闭写入时仍读取有效记录，DXIL 读取时复验签名与步长。 |
 | `[ShaderRegex] filter_index` | 支持 | 显式覆盖索引优先；正则索引只在匹配且未采用显式文件的阶段生效。 |
-| `[CustomShader]` 只给 `vs` 或只给 `ps` | 不支持 | 阶段不全会导致 `EnsurePipeline` 返回 `nullptr`。 |
-| `[CustomShader]` 的 `cs =` | 解析但未接入 | 图形 PSO 路径只用 VS/PS。 |
-| `[CustomShader]` 的 `depth` / `stencil` / 采样器 / `blend1`… | 只记录不生效 | 见 8.4。 |
-| `[CustomShader]` 访问 CBV / UAV / 多 register space | 不支持 | 共享根签名只提供 `t0`–`t127` 与 `s0`。 |
-| `[CustomShader]` 元素内读取游戏当帧状态 | 不支持 | 元素在 Present 回放，body 不被解释。 |
+| `[CustomShader]` 单阶段 `ps` / 仅 `vs` | 部分支持 | `scope = caller` 支持单阶段 `ps` 替换游戏绘制；独立图形元素仍要求 `vs` + `ps` 成对提供。 |
+| `[CustomShader]` 的 `cs =` | 支持 | 独立计算着色器入口（`DX12CustomCompute.cpp`），支持直接/间接派发、原生资源继承、录制缓冲与持久 `RWTexture2D` UAV。 |
+| `[CustomShader]` 深度/模板/光栅化/混合状态 | 大部分支持 | 游戏绘制与 `scope = caller` 支持深度/模板（含 `stencil_ref`）、光栅化、线条模式、深度偏移、`alpha_to_coverage`、`sample_mask`、`blend`/`alpha` 与 `blend_factor[0..3]`；裸 `depth =`/`stencil =`、采样器与 `blend1`… 未消费。 |
+| `[CustomShader]` 访问 CBV / UAV / 多 register space | 计算支持，独立 Present 限 SRV | 独立 CS 根签名由反射动态构建并支持 CBV/UAV/采样器；独立 Present 共享图形根签名仍仅提供 `t0`–`t127` 与 `s0`。 |
+| `[CustomShader]` 元素内条件与多绘制 | 支持 | 独立 Present、游戏绘制和独立 CS 均解释分支、局部/全局变量与多条绘制/派发；仅混合 Present 需在首个游戏绘制时记录。 |
 | `[TextureOverride]` 的 `match_uav_bytes` 精确筛选 | 只记录标记 | 数值被丢弃。 |
-| 显式实例绘制 | 替换绘制支持索引和非索引两种形式 | Present 独立图形元素只支持非索引形式。见 [`usage/dx12/custom-shaders.md`](../usage/dx12/custom-shaders.md)。 |
-| 间接绘制与间接派发 | 待实现 | 尚缺从参数缓冲执行命令的路径。 |
-| 像素着色器着色器常量 `xNN` 直写 | 部分支持 | 只在自定义元素的 IniParams 通道上有意义。 |
+| 显式实例绘制 | 支持 | 替换绘制与独立 Present 图形元素均支持 `drawinstanced`、`drawindexed`、`drawindexedinstanced` 和 `auto` 计数。 |
+| 间接绘制与间接派发 | 支持 | 支持独立 Present 间接绘制、游戏绘制替换（含同次计算写入的批量 `drawindexedinstancedindirect`）、独立 CS `dispatchindirect` 以及原生 `ExecuteIndirect` 标量回调。 |
+| `IniParams` (`xNN`–`wNN`) | 支持自定义 CS、独立 Present 与 CPU VM | 通过 `[Rendering] ini_params` 配置槽位（默认 `t120`）；暂不向游戏自有着色器根签名注入。 |
 
 ---
 

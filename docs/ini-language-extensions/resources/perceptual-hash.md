@@ -1,8 +1,8 @@
 # Perceptual Texture Hashes
 
-`TextureTarget->HammingDistance(ResourceReference)` compares the target texture's 64-bit difference hash (dHash) with the `original_dhash` stored in a custom resource reference. It returns a float containing an integer from `0` to `64`; the hash values themselves remain exact 64-bit integers. A smaller distance means fewer differing bits, not a guarantee that two images are identical.
+`TextureTarget->HammingDistance(ResourceReference)` compares the target texture's 64-bit difference hash (dHash) with the `original_dhash` stored in a custom resource reference, or with the `match_dhash` of a `[Filter*]` section. It returns a float containing an integer from `0` to `64`; the hash values themselves remain exact 64-bit integers. A smaller distance means fewer differing bits, not a guarantee that two images are identical.
 
-The argument is a resource reference, such as `ResourceReference` or a resource-pool element with the appropriate metadata. It is not an inline hexadecimal hash or a numeric expression. Declare the reference using [`original_format` and `original_dhash`](resource-metadata.md#originalformat). The reference can contain metadata alone; it does not require a texture file or a native allocation.
+The argument is a resource reference (`ResourceReference`, a resource-pool element with reference metadata) or a `[Filter*]` section name. It is not an inline hexadecimal hash or a numeric expression. Declare a resource reference using [`original_format` and `original_dhash`](resource-metadata.md#originalformat), or declare a filter using `[Filter*]` below. Neither requires a texture file or a native allocation.
 
 ## Results and prerequisites
 
@@ -66,3 +66,21 @@ endif
 The format declaration is reference metadata; it does not convert `ps-t0` or force its sampling format. A caller can separately compare `ps-t0->Format` with `ResourceReferenceImage->OriginalFormat` when its strategy requires that check.
 
 Frame-analysis resource logs append `dhash=` followed by 16 hexadecimal digits when a hash is available. `dhash=0000000000000000` is a valid zero value; an unavailable hash has no such field. The log follows the same mip, format and retained-hash settings, so record the interpretation used when selecting reference values.
+
+## `[Filter*]` texture filter sections
+
+A `[Filter*]` section packages texture-matching criteria (`match_dhash`, optional `match_format`, optional `match_confidence`, default `0.75`) so a command list can select or replace a matching bound SRV without hardcoding a single slot index:
+
+```ini
+[FilterDiffuse]
+match_dhash = 0123456789abcdef
+match_format = R8G8B8A8_UNORM
+match_confidence = 0.85
+
+[CommandListReplaceByFilter]
+ps-t[FilterDiffuse] = ref ResourceNewDiffuse
+```
+
+- **Slot selection**: `ps-t[FilterName]` (and other shader-stage `t` slots) scans currently bound SRVs for the best match meeting `match_confidence` (normalized `1 - distance / 64`, plus `match_format` when configured).
+- **Explicit `= null` vs uninitialized custom resource**: writing `ps-t[FilterName] = null` unbinds the matched slot and still records the best-match distance; assigning an empty/uninitialized custom `[Resource*]` is a no-op if no underlying resource exists.
+- **Filter aliasing & metadata**: a `[Filter*]` can proxy another filter (`FilterAlias = ref FilterTarget`) or detach (`FilterAlias = null`). `@FilterName` returns a numeric identity for the resolved filter, `FilterName->Format` / `FilterName->OriginalFormat` / `FilterName->GetMatchFormat` return its configured match format, `FilterName->Confidence` returns `match_confidence`, and `TextureTarget->HammingDistance(FilterName)` computes the dHash distance directly against the filter's `match_dhash`.

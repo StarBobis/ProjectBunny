@@ -56,14 +56,16 @@ Actions 使用 Bun 锁文件安装依赖，再调用 `scripts/build-docs.ps1` �
 
 | 主题 | 用户页 | 核对来源 |
 | --- | --- | --- |
-| DX11 配置 | configuration、settings、presets-input | `Dependencies/d3dx.ini`、`src/DirectX11/IniHandler.cpp`、`Override.cpp` |
-| DX11 命令与表达式 | command-lists、expressions、runtime-values、draw | `src/DirectX11/CommandList.cpp`、`CommandList.h` |
-| DX11 资源与扩展 | resources、resource-copy、regions、metadata、pools、readback、perceptual-hash、layouts | 上述解析器及 `docs/ini-language-extensions/` |
-| DX11 着色器与抓帧 | shaders、shader-regex、texture-overrides、custom-shaders、frame-analysis | `Dependencies/d3dx.ini`、INI/命令解析器 |
-| DX12 语言与输入 | configuration、expressions、command-lists、compatibility | `src/DirectX12/Config/DX12Config.h`、`src/common/MigotoCommandVmUtils.hpp`、`MigotoKeyBindingUtils.hpp` |
-| DX12 资源与替换 | resources、texture-overrides、shaders | `DX12CommandListExecutor.h`、`DX12ShaderOverrideRuntime.cpp`、`DX12PreSkinRuntime.cpp` |
-| DX12 自定义绘制 | custom-shaders、recipes | `DX12CustomShaderElement.h`、`DX12CustomShaderDevice.h`、`DX12CustomShaderPipeline.h`、`DX12CustomShaderCompile.h` |
-| DX12 工具与参数 | hunting、frame-analysis、runtime-values | `DX12RuntimeControl.h`、`DX12VmFrameVariablesUtils.h`、`DX12FrameAnalysisState.h` |
+| DX11 入门与排错 | index、mods、keys、hunting、overrides、recipes、troubleshooting | `Dependencies/d3dx.ini`、`src/DirectX11/DLLMainHook.cpp`、`Overlay.cpp`、`CrashDiagnostics.cpp` |
+| DX11 配置与变量 | configuration、variables、settings、presets-input | `Dependencies/d3dx.ini`、`src/DirectX11/IniHandler.cpp`、`Override.cpp` |
+| DX11 命令与表达式 | command-lists、expressions、runtime-values、draw | `src/DirectX11/CommandList.cpp`、`CommandList.h`、`src/common/IniExpressionOperands.h` |
+| DX11 资源与扩展 | resources、filters、resource-copy、regions、metadata、pools、readback、perceptual-hash、layouts | 上述解析器、`src/DirectX11/TextureMatch.cpp` 及 `docs/ini-language-extensions/` |
+| DX11 着色器、抓帧与 MCP | shaders、shader-regex、texture-overrides、custom-shaders、frame-analysis、mcp | `Dependencies/d3dx.ini`、`FrameAnalysis.cpp`、`Mcp*.cpp`、`scripts/dx11-mcp.py` |
+| DX12 入门与排错 | index、mods、keys、overrides、troubleshooting | `config/d3dx.ini`、`src/DirectX12/Proxy/D3D12ProcessGate.h`、`DX12ConfigLoader.h`、`DX12CrashReport.cpp` |
+| DX12 语言与输入 | configuration、expressions、command-lists、compatibility | `src/DirectX12/Config/DX12Config.h`、`DX12StageGates.h`、`src/common/MigotoCommandVmUtils.hpp`、`MigotoKeyBindingUtils.hpp` |
+| DX12 资源与替换 | resources、texture-overrides、shaders | `DX12CommandListExecutor.h`、`DX12ShaderOverrideRuntime.cpp`、`DX12PreSkinRuntime.cpp`、`DX12LoadedResources.cpp` |
+| DX12 自定义绘制 | custom-shaders、recipes | `DX12CustomShaderElement.h`、`DX12CustomShaderDevice.h`、`DX12CustomShaderPipeline.h`、`DX12CustomShaderCompile.h`、`DX12CustomCompute.cpp` |
+| DX12 工具、参数与 MCP | hunting、frame-analysis、runtime-values、mcp | `DX12RuntimeControl.h`、`DX12VmFrameVariablesUtils.h`、`DX12FrameAnalysisState.h`、`DX12Mcp*.cpp`、`DX12SkinProbe.cpp`、`scripts/dx12-mcp.py` |
 
 支持范围须检查解析、加载与执行，避免把“字段存在”写成“功能已接入”。
 

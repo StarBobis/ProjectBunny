@@ -22,7 +22,7 @@ ShaderFixes/       ← 着色器替换目录（由 override_directory 指向）
 ShaderCache/       ← 着色器缓存目录（由 cache_directory 指向）
 ```
 
-仓库中的 DX11 配置模板是 [`Dependencies/d3dx.ini`](../Dependencies/d3dx.ini)。该文件共 53814 字节，**除第 722 行注释里的一个字节外全部是 ASCII**：那一行是 `; scenarios where the game’s default buffer size is too small.`，撇号位置是一个单独的 `0x92`——按 Windows-1252 解码正好是正确的弯引号 `’`（U+2019），但它**不是合法的 UTF-8**（按 UTF-8 解码会变成 U+FFFD）。而 **DLL 的完整 INI 解析器只接受 UTF-8**（§1.6）：直接使用该模板时，第 722 行会被判为非法 UTF-8，坏字节替换为 U+FFFD，并产生 `Invalid UTF-8 in <path> at line 722; invalid bytes replaced with U+FFFD; re-save as UTF-8` 这条诊断（`src/DirectX11/IniHandler.cpp:871-873`）。该行是注释，不影响任何设置；而且这条诊断**只有在 `log_level ≥ warning`（会写进 `d3d11_log.txt`）或 `show_warnings = 1`（屏幕提示）时才可见**——按仓库模板的默认组合（`log_level = disabled`、`show_warnings = 0`）它是完全静默的（§5.2、§5.3）。**以该模板为基础做安装时，请先另存一份 UTF-8（可带 BOM）再修改**：既不会留下编码诊断，注释里的弯引号也能原样保留。用户手册入口见[安装](../usage/dx11/index.md)。
+仓库中的 DX11 配置模板是 [`Dependencies/d3dx.ini`](../Dependencies/d3dx.ini)。该文件共 54918 字节，**除第 754 行注释里的一个字节外全部是 ASCII**：那一行是 `; scenarios where the game’s default buffer size is too small.`，撇号位置是一个单独的 `0x92`——按 Windows-1252 解码正好是正确的弯引号 `’`（U+2019），但它**不是合法的 UTF-8**（按 UTF-8 解码会变成 U+FFFD）。而 **DLL 的完整 INI 解析器只接受 UTF-8**（§1.6）：直接使用该模板时，第 754 行会被判为非法 UTF-8，坏字节替换为 U+FFFD，并产生 `Invalid UTF-8 in <path> at line 754; invalid bytes replaced with U+FFFD; re-save as UTF-8` 这条诊断。该行是注释，不影响任何设置；而且这条诊断**只有在 `log_level ≥ warning`（会写进 `d3d11_log.txt`）或 `show_warnings = 1`（屏幕提示）时才可见**——按仓库模板的默认组合（`log_level = disabled`、`show_warnings = 0`）它是完全静默的（§5.2、§5.3）。**以该模板为基础做安装时，请先另存一份 UTF-8（可带 BOM）再修改**：既不会留下编码诊断，注释里的弯引号也能原样保留。用户手册入口见[安装](../usage/dx11/index.md)。
 
 ### 1.2 主配置文件的搜索规则
 
@@ -42,7 +42,7 @@ DLL 注入到目标进程时还有一道更早的检查：`DllMain` 用一个只
 | --- | --- |
 | DLL 与 exe 同目录，或 DLL 位于 exe 目录的子目录中 | 直接放行，不读 `d3dx.ini` |
 | exe 是 `rundll32.exe` 且命令行含 `,Install3DMigotoDriverProfile ` | 放行（profile helper） |
-| 其他情况 | 必须能在 `<DLL 目录>\d3dx.ini` 的 `[Loader]` 中匹配 `target` 或 `loader`，否则 `DllMain` 返回 `FALSE`，DLL 不进入该进程 |
+| 其他情况 | 必须能在 `<DLL 目录>\d3dx.ini` 的 `[Loader]` 中匹配 `targets`（`|` 分隔的完整路径列表）、`target` 或 `loader`，否则 `DllMain` 返回 `FALSE`，DLL 不进入该进程 |
 
 因此使用外部加载器（XXMI Launcher 等）部署时，**DLL 旁边的 `d3dx.ini` 与 `[Loader] target` 是「能不能加载」的前置条件**，不是可选配置。
 
@@ -139,8 +139,8 @@ DX11 不再使用 `GetPrivateProfile*` 读配置（那套 API 每次读取都会
 
 这是本项目最容易踩坑的一条规则：
 
-- **命名空间节**（`[TextureOverride*]`、`[CommandList*]`、`[Resource*]`、`[Pool*]`、`[Key*]`、`[Preset*]`、`[Include*]`、`[ShaderRegex*]`、`[CustomShader*]` 等带前缀的节）在被包含文件里会被改名为 `前缀\命名空间\原名`，因此与主文件同名节**互不冲突**，各自独立。
-- **全局节**（`[Constants]`、`[Present]`、`[System]`、`[Device]`、`[Rendering]`、`[Logging]`、`[Hunting]`、`[Input]`、`[Loader]`、`[Profile]`、`[Stereo]`、`[ConvergenceMap]`、`[ClearRenderTargetView]`、`[ClearDepthStencilView]`、`[ClearUnorderedAccessViewUint]`、`[ClearUnorderedAccessViewFloat]`）**不参与命名空间**，主文件与所有被包含文件共用同一个节。判定规则：节名只有落在「带前缀的白名单」（`[TextureOverride*]`、`[CommandList*]`、`[ShaderOverride*]`、`[CustomShader*]`、`[ShaderRegex*]`、`[BuiltInCommandList*]`、`[BuiltInCustomShader*]`、`[Pool*]`、`[Resource*]`、`[Key*]`、`[Preset*]`、`[Include*]`）里才会被命名空间化，其余节全部是全局节（`src/DirectX11/IniHandler.cpp:96-133,211-219`）。
+- **命名空间节**（`[TextureOverride*]`、`[CommandList*]`、`[Resource*]`、`[Filter*]`、`[Pool*]`、`[Key*]`、`[Preset*]`、`[Include*]`、`[ShaderRegex*]`、`[CustomShader*]` 等带前缀的节）在被包含文件里会被改名为 `前缀\命名空间\原名`，因此与主文件同名节**互不冲突**，各自独立。
+- **全局节**（`[Constants]`、`[Present]`、`[System]`、`[Device]`、`[Rendering]`、`[Logging]`、`[Hunting]`、`[Input]`、`[Loader]`、`[Profile]`、`[Stereo]`、`[ConvergenceMap]`、`[ClearRenderTargetView]`、`[ClearDepthStencilView]`、`[ClearUnorderedAccessViewUint]`、`[ClearUnorderedAccessViewFloat]`）**不参与命名空间**，主文件与所有被包含文件共用同一个节。判定规则：节名只有落在「带前缀的白名单」（`[TextureOverride*]`、`[CommandList*]`、`[ShaderOverride*]`、`[CustomShader*]`、`[ShaderRegex*]`、`[BuiltInCommandList*]`、`[BuiltInCustomShader*]`、`[Pool*]`、`[Resource*]`、`[Filter*]`、`[Key*]`、`[Preset*]`、`[Include*]`）里才会被命名空间化，其余节全部是全局节。
   - 标量键：**后加载的文件覆盖先加载的**（`section_entry->kv_map[key] = val`，`src/DirectX11/IniHandler.cpp:603-606`）。
   - 命令行：所有文件的行按加载顺序**追加**到同一张列表里，因此 `[Present]`、`[Constants]` 等全局节里的命令会累积执行；同名 `global` 重复声明会触发 `Redeclaration of $x` 警告。
 - 加载顺序：**主 `d3dx.ini` → `[Include]` 段里的各行（按文件内出现顺序，`include` 与 `include_recursive` 交错处理）→ 持久设置文件**。持久设置最后加载，因此在它之后才读取的设置上最终生效。
@@ -151,7 +151,7 @@ DX11 不再使用 `GetPrivateProfile*` 读配置（那套 API 每次读取都会
 
 ### 2.6 未知节与未知键
 
-- 不在「命令列表类节」也不在「普通节」白名单里的节 → 警告 `Unknown section type`（`src/DirectX11/IniHandler.cpp:117-133,507-509`）。普通节白名单：`[Pool*]`、`[Resource*]`、`[Key*]`、`[Include*]`、`[Preset*]`、`[Hunting]`、`[Logging]`、`[System]`、`[Input]`、`[Device]`、`[Rendering]`、`[Loader]`、`[Profile]`、`[Stereo]`、`[ConvergenceMap]`。
+- 不在「命令列表类节」也不在「普通节」白名单里的节 → 警告 `Unknown section type`。普通节白名单：`[Pool*]`、`[Resource*]`、`[Filter*]`、`[Key*]`、`[Include*]`、`[Preset*]`、`[Hunting]`、`[Logging]`、`[System]`、`[Input]`、`[Device]`、`[Rendering]`、`[Loader]`、`[Profile]`、`[Stereo]`、`[ConvergenceMap]`。
 - `[Profile]`、`[Stereo]`、`[ConvergenceMap]` 只是**被接受**（不再报警），不代表本分支实现了对应功能。
 - `[Include]` 段里出现 `include` / `include_recursive` / `exclude_recursive` / `user_config` 之外的键 → 警告 `Unrecognised entry`（`src/DirectX11/IniHandler.cpp:1888-1909`）。
 
@@ -170,7 +170,7 @@ DX11 不再使用 `GetPrivateProfile*` 读配置（那套 API 每次读取都会
 
 - 布尔：接受 `1/0`、`true/false`、`yes/no`、`on/off`（大小写不敏感）；其它字符串按表达式求值（`src/DirectX11/IniHandler.cpp:1541-1558`）。
 - 整数：十进制字面量，超范围饱和到 `INT_MIN/INT_MAX`（`src/DirectX11/IniHandler.cpp:1497-1522`）。
-- 浮点：`wcstof` 解析，保留溢出/下溢/负零（`src/DirectX11/IniHandler.cpp:1460-1470`）。
+- 浮点：普通 ASCII 十进制浮点优先走 `std::from_chars` 快速路径，十六进制浮点/次正规数/越界回退 `wcstof`，保留溢出/下溢/负零（`IniHandler.cpp`、`CommandList.cpp`）。
 - 枚举：用名称表匹配（如 `shader_hash = 3dmigoto`），非法值回落默认值（`src/DirectX11/IniHandler.cpp:1686-1751`）。
 - 表达式：无法解析或无法静态求值时按上面的「失败回退」处理（`src/DirectX11/IniHandler.cpp:1343-1403`）。
 
@@ -485,6 +485,7 @@ if (gConfigInitialized || !skip_early_includes_load) {
 | `allow_platform_update` | `false` | 允许平台更新接口：`IDXGIFactory2` 与 `ID3D11Device1` / `ID3D11Context1`；关闭时这些接口返回 `E_NOINTERFACE`（`src/DirectX11/HookedDXGI.cpp:1003-1008`，`src/DirectX11/HackerDevice.cpp:1593-1598`，`src/DirectX11/HackerContext.cpp:1247`） |
 | `check_foreground_window` | `false` | 仅在前台窗口时处理输入 |
 | `additional_foreground_window` | 空 | 额外允许的前台窗口标题 |
+| `mcp_enabled` | `false` | 开启本机 DX11 MCP 服务接口（见 [`usage/dx11/mcp.md`](../usage/dx11/mcp.md)） |
 | `screen_width` / `screen_height` | `1920` / `1080` | 探测失败时用作 `window_width`/`window_height` 回退；超出 `640..15360` / `480..8640` 会被强制改回默认值（`src/DirectX11/IniHandler.cpp:5160-5168`） |
 | `settings_auto_save_interval` | `60` | 持久值自动保存间隔（秒） |
 | `clear_unknown_settings` | `true` | 是否清理未知持久项 |
@@ -519,8 +520,10 @@ if (gConfigInitialized || !skip_early_includes_load) {
 | `override_directory` | 空 | 未设置时 `override_directory` 或 `cache_directory` 为空，着色器文件替换路径整体被跳过，`ShaderFixes` 不会生效（`src/DirectX11/HackerDevice.cpp:1155-1156`） |
 | `cache_directory` | 空 | 未设置时着色器缓存不可用 |
 | `ini_params` | `120` | IniParams 寄存器；不小于 `D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT` 时报警并置 `-1`（`src/DirectX11/IniHandler.cpp:5285-5290`） |
-| `mod_runtime_optimizations` | `1` | 运行期优化总开关。设为 `0` 可退回原路径 |
+| `mod_runtime_optimizations` | `1` | 运行期优化总开关（含跨绘制空候选复用、单次绘制内 SRV/CB 槽位批处理 `SlotCache` 等）。设为 `0` 可退回原路径 |
 | `expression_short_circuit` | `1` | 逻辑短路和标量条件优化开关。设为 `0` 可恢复原求值路径 |
+| `draw_gate_early_reject` / `draw_gate_skip_empty_post` / `shader_regex_skip_empty_links` | `1` / `1` / `1` | 分别控制安全 `DRAW_HAS_OVERRIDE` 提前拒绝、绘制后空 ShaderRegex 链接跳过、条件可证明为空的 ShaderRegex 链接跳过 |
+| `profile_draw_gate` / `profile_shader_regex_links` / `profile_post_draw_entry` | `0` / `0` / `0` | 在 CPU Summary 中按需展开对应优化路径的详细诊断计数（比较正常帧耗时前应设回 `0`） |
 | `cache_resource_data` | 未设置 | `none` / `all` / `vertex_buffer index_buffer constant_buffer` 组合 |
 | `track_region_hashes` | `false` | 开启后同时启用三类缓冲数据缓存 |
 | `allow_buffer_resize` | `true` | 允许按 `override_vertex_count` 扩容缓冲 |
@@ -531,14 +534,16 @@ if (gConfigInitialized || !skip_early_includes_load) {
 
 ### 7.4 [Loader]
 
-DX11 DLL 自身只读取两个键：
+DX11 DLL 自身读取四个 `[Loader]` 键（`src/DirectX11/DLLMainHook.cpp`、`src/DirectX11/D3D11Wrapper.cpp`）：
 
 | 键 | 作用 |
 | --- | --- |
-| `target` | 目标进程名；既用于 `DllMain` 阶段的目标判定，也用于运行期校验（支持路径后缀匹配） |
-| `check_target_even_without_loader` | 默认 `false`（不校验）；置 `1` 后按 `[Loader] target` 校验当前 exe 路径，`target` 缺失时视为通过（`src/DirectX11/D3D11Wrapper.cpp:65-95`） |
+| `target` | 单目标进程名（支持路径后缀匹配）；同时用于 `DllMain` 门控与 `check_target_even_without_loader` 延迟校验 |
+| `targets` | 多个允许加载的完整可执行路径（`|` 分隔）；由 `DllMain` 门控检查，非空时匹配任一项即放行（`check_target_even_without_loader` 延迟校验仅读 `target`） |
+| `loader` | 允许加载代理 DLL 的外部加载器进程名（由 `DllMain` 门控检查） |
+| `check_target_even_without_loader` | 默认 `false`（不校验）；置 `1` 后按 `[Loader] target` 校验当前 exe 路径，`target` 缺失时视为通过 |
 
-`module`、`launch`、`require_admin`、`delay` 是**外部加载器**的参数，DX11 DLL 不读取（`src/DirectX11/D3D11Wrapper.cpp:65-95`，`src/DirectX11/DLLMainHook.cpp:171-328`）。使用 XXMI Launcher 时由启动器自己管理游戏配置。
+`module`、`launch`、`require_admin`、`delay` 是**外部加载器**的参数，DX11 DLL 不读取。使用 XXMI Launcher 时由启动器自己管理游戏配置。
 
 ## 8. 默认值速查
 
@@ -550,10 +555,11 @@ DX11 DLL 自身只读取两个键：
 | --- | --- | --- |
 | `log_level` | 回退到 `calls`/`debug`，两者都为 0 时等同 `disabled` | 只认主 `d3dx.ini` |
 | `calls` / `debug` | `0` / `0` | 旧式等级开关 |
+| `crash_dump` | `1` | 默认启用崩溃报告与 minidump 写入 `CrashDumps\`（显式设旧式 `crash != 0` 时沿用旧机制） |
 | `unbuffered` | `false` | |
 | `force_cpu_affinity` | `false` | |
 | `debug_locks` | `false` | |
-| `crash` | `0` | |
+| `crash` | `0` | 旧式崩溃模式 |
 | `waitfordebugger` | `0` | |
 | `dump_all_profiles` | `false` | |
 | `show_warnings` | `true` | 只认主 `d3dx.ini` |
@@ -573,6 +579,7 @@ DX11 DLL 自身只读取两个键：
 | `allow_platform_update` | `false` |
 | `check_foreground_window` | `false` |
 | `additional_foreground_window` | 空 |
+| `mcp_enabled` | `false` |
 | `settings_auto_save_interval` | `60`（秒） |
 | `clear_unknown_settings` | `true` |
 | `screen_width` / `screen_height` | `1920` / `1080` |
@@ -585,6 +592,7 @@ DX11 DLL 自身只读取两个键：
 | `input` | `true` | 只在进程首次加载时读取；运行期切换可跨重载保留 |
 | `input_disable_mode` | `mods` | 另一取值 `all` |
 | `toggle_input` | 未设置 | 该绑定在输入被禁用时依然可用 |
+| `optimize_hotkey_dispatch` | `true` | 同轮复用组合键状态并提前拒绝简单标量门控未命中的按下动作 |
 
 ### [Device]
 
@@ -611,6 +619,8 @@ DX11 DLL 自身只读取两个键：
 | `cache_shaders` | `false` |
 | `mod_runtime_optimizations` | `1` |
 | `expression_short_circuit` | `1` |
+| `draw_gate_early_reject` / `draw_gate_skip_empty_post` / `shader_regex_skip_empty_links` | `1` / `1` / `1` |
+| `profile_draw_gate` / `profile_shader_regex_links` / `profile_post_draw_entry` | `0` / `0` / `0` |
 | `rasterizer_disable_scissor` | `false` |
 | `track_texture_updates` | `0` |
 | `cache_resource_data` | 未设置（`none` 语义） |
@@ -670,6 +680,6 @@ DX11 DLL 自身只读取两个键：
 - 用户手册：[安装](../usage/dx11/index.md)、[INI 与命名空间](../usage/dx11/configuration.md)、[全局设置](../usage/dx11/settings.md)、[管理 Mod](../usage/dx11/mods.md)、[排错](../usage/dx11/troubleshooting.md)
 - INI 语言扩展：[总览](ini-language-extensions/README.md)、[日志](ini-language-extensions/logging.md)、[输入控制](ini-language-extensions/input/README.md)、[表达式](ini-language-extensions/expressions/README.md)
 - 工程文档：[发布流程](Release-Package.md)、[DX11 上游同步记录](DX11-Upstream-Sync.md)、[DX11 立体渲染与 HLSL 反编译修正](DX11-Legacy-Stereo.md)（旧的 `fix_*` 立体 / 反编译修正键分组参考）
-- 配置模板：[`Dependencies/d3dx.ini`](../Dependencies/d3dx.ini)（第 722 行注释里含一个非 UTF-8 字节，使用前请先另存为 UTF-8，详见 §1.1；注释比本文更细，但默认值以本文表格与源码为准）
+- 配置模板：[`Dependencies/d3dx.ini`](../Dependencies/d3dx.ini)（第 754 行注释里含一个非 UTF-8 字节，使用前请先另存为 UTF-8，详见 §1.1；注释比本文更细，但默认值以本文表格与源码为准）
 
 > 模板与源码不一致时**以源码为准**；发现不一致请按仓库的审查流程记录，不要直接改模板掩盖差异。

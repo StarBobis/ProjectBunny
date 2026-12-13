@@ -1,6 +1,6 @@
 # Eldreda OG DX12 移植与零全局追踪优化配置
 
-以《绝区零》Windows x64 + DX12（含 4K 光追）为验收环境。本目录包含两代可复现 DX12 移植配置、通用蒙皮 Compute Shader 源码、素材转换脚本与 SHA-256 校验表（不含原 Mod 二进制网格与贴图素材）。
+以《绝区零》Windows x64 + DX12（含 4K 光追）为验收环境。本目录包含两代可复现 DX12 移植配置、通用蒙皮 Compute Shader 源码、素材转换脚本与 SHA-256 校验表（不含原 Mod 二进制网格与贴图素材；`资源校验.tsv` 与 `prepare_assets.py` 校验范围覆盖基础版 `port.ini` 及转换后的网格/贴图，不含 `port_v2.ini` 与 HLSL/CSO 着色器）。
 
 - **`port.ini`**：基础 PreSkin 移植配置（使用游戏原生蒙皮 CS 替换输入缓冲）。
 - **`port_v2.ini`（推荐，配合 `[DX12Gates] descriptor_native_palette_views = 1`）**：面向零全局逻辑描述符追踪的高性能单次 Dispatch PreSkin 配置。
@@ -31,7 +31,7 @@
    fxc /T cs_5_0 /E main /O3 /Fo generic_lbs_skin_dx12.cso shaders\generic_lbs_skin_dx12.hlsl
    fxc /T cs_5_0 /E main /O3 /Fo generic_1bone_skin_dx12.cso shaders\generic_1bone_skin_dx12.hlsl
    ```
-4. 将 `port_v2.ini` 和两个编译好的 CSO 放到素材输出目录。将同目录的基础版 `port.ini` 移出加载范围，只启用一套配置。在 `d3dx.ini` 中启用零全局逻辑追踪并引入 `port_v2.ini`：
+4. 将 `port_v2.ini` 和两个编译好的 CSO 放到素材输出目录。将同目录的基础版 `port.ini` 移出加载范围，只启用一套配置。在 `d3dx.ini` 中启用零全局逻辑追踪并引入 `port_v2.ini`（若未放到 `d3dx.ini` 同目录，请把 `include` 改为相对或绝对路径，或把整个输出目录放进 `Mods/` 由 `include_recursive = Mods` 自动加载）：
    ```ini
    [DX12Gates]
    descriptor_native_palette_views = 1
@@ -48,6 +48,7 @@
 | `Ctrl + →` | 切换连体衣 |
 | `0` | 切换鞋跟 |
 | `↑` | 切换头发颜色 |
+| `Ctrl + ↑` | 切换 `$hairgloss` 档位（`0/1/2`，配置保留键，当前未绑定材质分支） |
 | `Ctrl + 9` | 切换披风颜色 |
 | `↓` / `Ctrl + ↓` | 切换衣装颜色／肤色 |
 | `Ctrl + 0` | 切换手套颜色 |

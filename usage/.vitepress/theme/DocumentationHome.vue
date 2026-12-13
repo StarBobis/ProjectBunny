@@ -11,6 +11,7 @@ const versions = [
       ['管理 Mod', '/dx11/mods.html'],
       ['INI 与命名空间', '/dx11/configuration.html'],
       ['定位资源与着色器', '/dx11/hunting.html'],
+      ['MCP 自动化与定点抓取', '/dx11/mcp.html'],
     ],
   },
   {
@@ -22,6 +23,7 @@ const versions = [
       ['管理 Mod', '/dx12/mods.html'],
       ['INI 与命名空间', '/dx12/configuration.html'],
       ['定位资源与着色器', '/dx12/hunting.html'],
+      ['MCP 自动化与资源追踪', '/dx12/mcp.html'],
     ],
   },
 ]

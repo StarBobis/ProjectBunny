@@ -9,7 +9,7 @@
    - [`shaders/rq_skirt_dx12_fast.hlsl`](shaders/rq_skirt_dx12_fast.hlsl) 保持 `dispatch = 1, 1, 1` 与数学等价结果不变，将 `36 根裙摆骨骼 × 6 个采样点` 展开为 **`216` 线程并行（`[numthreads(36, 6, 1)]`）**，先在 `groupshared` 内存中紧致筛选有效胶囊体并预计算包围球，再用包围球快速剔除 + 160-bit 命中掩码加速第二轮柔化法线迭代，单帧 GPU 耗时降至 **~0.22 ms**。
 2. **零全局逻辑追踪 + 单次 Dispatch PreSkin 管线（`descriptor_native_palette_views = 1`）**：
    - 在角色原生蒙皮 Dispatch 时通过 `cs_palette_srv_slot = 2` 直接捕获实时 `t2` 骨骼矩阵（`Resource_RemielleBody_LivePalette` / `Resource_RemielleLegs_LivePalette`）；
-   - `CommandList_PreSkin_RemielleLegs` 在同一录制点依次执行 `CustomShader_RemielleSkirt`（生成修正后裙摆骨骼 `Resource_RemielleSkirtBones`）与 `CustomShader_RemielleLegsSkin`（输出蒙皮顶点 `Resource_RemielleLegs_SkinnedOut`），每帧仅计算一次，后续 23 段多材质 `drawindexed` 直接复用已重定向的 IA 顶点缓冲。
+   - `CommandList_PreSkin_RemielleLegs` 在同一录制点依次执行 `CustomShader_RemielleSkirt`（生成修正后裙摆骨骼 `Resource_RemielleSkirtBones`）与 `CustomShader_RemielleLegsSkin`（输出蒙皮顶点 `Resource_RemielleLegs_SkinnedOut`），每帧仅计算一次，后续腿部 16 段多材质 `drawindexed`（连同身体 7 段合计 23 段）直接复用已重定向的 IA 顶点缓冲。
 3. **录制期计算缓冲池满写复用（`compute_full_write = 1`）**：
    - `Resource_RemielleBody_SkinnedOut`、`Resource_RemielleLegs_SkinnedOut` 与 `Resource_RemielleSkirtBones` 均配置 `compute_scope = command_list` + `compute_full_write = 1`，完全消除每帧临时 `DEFAULT` 堆缓冲分配开销。
 4. **DXR 光追加速结构兼容**：
@@ -23,8 +23,8 @@
    fxc /T cs_5_0 /E main /O3 /Fo RemielleStageMeshes\Skirt\rq_skirt_dx12-test.cso shaders\rq_skirt_dx12_fast.hlsl
    fxc /T cs_5_0 /E main /O3 /Fo RemielleStageMeshes\Skirt\rq_skin_dx12.cso shaders\rq_skin_dx12.hlsl
    ```
-2. 将本地持有的原 Mod 网格、贴图及 `rq_skirt_sb19_data.buf` 按 [`资源校验.tsv`](资源校验.tsv) 路径放置于游戏目录 `RemielleStageMeshes/` 下（可逐项核对字节长度与 SHA-256）。
-3. 在 `d3dx.ini` 中启用 `descriptor_native_palette_views = 1` 并引入 `port_v2.ini`：
+2. 将本地持有的原 Mod 网格、贴图及 `rq_skirt_sb19_data.buf` 按 [`资源校验.tsv`](资源校验.tsv) 路径放置于 `port_v2.ini` 所在目录（或 `d3dx.ini` 所在目录）下的 `RemielleStageMeshes/`（DX12 按所属 INI 目录优先解析相对 `filename`，再回退 `d3dx.ini` 目录；可逐项核对字节长度与 SHA-256，但本地用不同版本 Windows SDK `fxc.exe` 编译出的 `.cso` 哈希可能不同）。
+3. 在 `d3dx.ini` 中启用 `descriptor_native_palette_views = 1` 并引入 `port_v2.ini`（若未放在 `d3dx.ini` 同目录，请填写相对/绝对路径，或放进 `Mods/` 由 `include_recursive = Mods` 自动加载）：
    ```ini
    [DX12Gates]
    descriptor_native_palette_views = 1

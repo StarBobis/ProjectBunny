@@ -21,6 +21,7 @@ Ranges are available for resource-copy assignments: shader `t` and `cb` slots in
 ```ini
 ps-t[0:7] = ref PoolSaved[0:7]
 PoolSaved[0:7] = copy ps-t[0:7]
+PoolTarget[0:2] = copy PoolSaved[-1:1]
 ps-t[0:3] = ref ResourceTexture
 ps-t[0:3] = null
 ```
@@ -31,14 +32,15 @@ Pool ranges always select **physical Ring-wrapped slots**, including for Static/
 
 ## Explicit bounds on both sides
 
-A resource-copy assignment involving a slot range and a pool range must state both ranges. Their first indices can differ, but their inclusive counts must match:
+A resource-copy assignment involving a slot range and a pool range — or two pool ranges — must state both ranges. Their first indices can differ (pool ranges also allow Ring-wrapped negative indices), but their inclusive counts must match:
 
 ```ini
 PoolSaved[0:2] = ref ps-t[3:5]
 ps-t[3:5] = ref PoolSaved[0:2]
+PoolTarget[0:2] = copy PoolSaved[-1:1]
 ```
 
-Bare `ps-t`, `cs-cb` and similar stage targets are rejected. `ps-t[3:5] = ref PoolSaved` is also rejected: a whole pool is not a resource range. Earlier inherited-bound syntax must be rewritten with explicit bounds. A single custom resource or pool element can still broadcast to an explicit destination slot range.
+For pool-range-to-pool-range `copy`/`ref`, if source and destination resolve to the same underlying pool, their Ring-wrapped index intervals must not overlap (overlapping wrapped ranges warn and skip the operation). Bare `ps-t`, `cs-cb` and similar stage targets are rejected. `ps-t[3:5] = ref PoolSaved` is also rejected: a whole pool is not a resource range. Earlier inherited-bound syntax must be rewritten with explicit bounds. A single custom resource or pool element can still broadcast to an explicit destination slot range.
 
 ## Options and execution
 
