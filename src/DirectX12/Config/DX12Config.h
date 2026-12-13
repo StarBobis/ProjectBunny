@@ -208,6 +208,7 @@ inline static const SectionPrefixEntry kMigotoCommandListSections[] = {
 };
 
 inline static const SectionPrefixEntry kMigotoRegularSections[] = {
+	{L"Filter", true},
 	{L"Pool", true},
 	{L"Resource", true},
 	{L"Key", true},
@@ -644,7 +645,11 @@ enum class CommandListActionKind
 	DumpResource,
 	GpuDrawGate,
 	SetCommandListProxy,
-	DrawOverlay
+	DrawOverlay,
+	SetFilterReference,
+	MatchTextures,
+	SnapshotOriginalTextures,
+	RestoreOriginalTextures
 };
 
 inline bool IsIndirectGraphicsDraw(CommandListActionKind kind)
@@ -841,6 +846,7 @@ public:
 	std::shared_ptr<const NamedResourceDump> dump;
 	std::shared_ptr<const BufferRegionCopy> bufferRegion;
 	std::shared_ptr<const TexturePoolReference> poolReference;
+	std::shared_ptr<const struct TextureMatchCommand> textureMatch;
 	std::optional<CommandListTarget> sourceTarget;
 	bool sourceCopy = false;
 	ResourceCopyOptionFlags copyOptions = ResourceCopyOptionFlags::None;
@@ -1582,6 +1588,163 @@ inline bool ParseInputLayoutCommand(const std::wstring &key, const std::wstring 
 inline bool ParseTexturePoolOperand(const std::wstring &text, const std::wstring &iniNamespace, TexturePoolOperand &operand,
 	const IniDocument *ini, bool destination = false);
 
+struct TextureMatchCommand
+{
+	std::wstring filterName;
+	std::wstring resourceName;
+	std::optional<TexturePoolOperand> matchPool;
+};
+
+struct ResourceFilterMetadata
+{
+	uint32_t format = 0; // DXGI_FORMAT_UNKNOWN
+	bool formatValid = true;
+	uint64_t dhash = 0;
+	bool dhashSet = false;
+	float confidence = 0.75f;
+};
+
+struct RuntimeResourceFilter
+{
+	std::wstring name;
+	ResourceFilterMetadata metadata;
+	bool empty = true;
+	std::shared_ptr<RuntimeResourceFilter> source;
+
+	const RuntimeResourceFilter &Resolve() const
+	{
+		const RuntimeResourceFilter *current = this;
+		size_t hops = 0;
+		while (current->source && hops < 64) {
+			current = current->source.get();
+			++hops;
+		}
+		return *current;
+	}
+
+	bool SetSource(const std::shared_ptr<RuntimeResourceFilter> &filter)
+	{
+		auto root = filter;
+		size_t hops = 0;
+		while (root && root->source && hops < 64) {
+			root = root->source;
+			++hops;
+		}
+		if (root.get() == this)
+			return false;
+		source = std::move(root);
+		return true;
+	}
+};
+
+using ResourceFilterMap = std::unordered_map<std::wstring, std::shared_ptr<RuntimeResourceFilter>>;
+
+inline std::shared_ptr<RuntimeResourceFilter> FindResourceFilterInMap(
+	const ResourceFilterMap &filters, std::wstring_view name, std::wstring_view iniNamespace)
+{
+	if (name.size() <= 6 || _wcsnicmp(name.data(), L"filter", 6) != 0)
+		return {};
+	const std::wstring lowered = IniDocumentText::ToLower(std::wstring(name));
+	if (!iniNamespace.empty() && lowered[6] != L'\\') {
+		const std::wstring scoped = L"filter\\" + IniDocumentText::ToLower(std::wstring(iniNamespace)) + L"\\" + lowered.substr(6);
+		if (const auto it = filters.find(scoped); it != filters.end())
+			return it->second;
+	}
+	const auto it = filters.find(lowered);
+	return it == filters.end() ? nullptr : it->second;
+}
+
+inline int ClassifyTextureSnapshotRunTarget(const std::wstring &value)
+{
+	const std::wstring lower = IniDocumentText::ToLower(IniDocumentText::Trim(value));
+	if (lower == L"snapshotinitialtextures" || lower == L"snapshotoriginaltextures")
+		return 1;
+	if (lower == L"restoreinitialtextures")
+		return 2;
+	if (lower == L"restoreoriginaltextures")
+		return 3;
+	return 0;
+}
+
+inline bool ParseFilterReferenceAction(const std::wstring &rawKey, const std::wstring &value,
+	CommandListAction &action)
+{
+	if (rawKey.size() <= 6 || _wcsnicmp(rawKey.c_str(), L"filter", 6) != 0)
+		return false;
+	std::vector<std::wstring> tokens;
+	size_t i = 0;
+	while (i < value.size()) {
+		while (i < value.size() && iswspace(value[i]))
+			++i;
+		if (i >= value.size())
+			break;
+		const size_t start = i;
+		while (i < value.size() && !iswspace(value[i]))
+			++i;
+		tokens.push_back(value.substr(start, i - start));
+	}
+	if (tokens.empty() || tokens.size() > 2)
+		return false;
+	std::wstring sourceToken;
+	if (tokens.size() == 1) {
+		sourceToken = tokens[0];
+	} else if (MigotoCommandListParserText::EqualsI(tokens[0], L"ref") ||
+		MigotoCommandListParserText::EqualsI(tokens[0], L"reference")) {
+		sourceToken = tokens[1];
+	} else if (MigotoCommandListParserText::EqualsI(tokens[1], L"ref") ||
+		MigotoCommandListParserText::EqualsI(tokens[1], L"reference")) {
+		sourceToken = tokens[0];
+	} else {
+		return false;
+	}
+	const bool isNull = MigotoCommandListParserText::EqualsI(sourceToken, L"null");
+	if (!isNull && (sourceToken.size() <= 6 || _wcsnicmp(sourceToken.c_str(), L"filter", 6) != 0))
+		return false;
+	action.kind = CommandListActionKind::SetFilterReference;
+	action.key = IniDocumentText::ToLower(rawKey);
+	action.resource = isNull ? L"" : IniDocumentText::ToLower(sourceToken);
+	return true;
+}
+
+inline bool ParseTextureMatchRhs(const std::wstring &value, const std::wstring &iniNamespace,
+	CommandListAction &action, const IniDocument *ini)
+{
+	ResourceCopyOptionFlags slotCopyFlags = ResourceCopyOptionFlags::None;
+	std::wstring rhs = MigotoCommandListParserText::StripCopyOptions(value, slotCopyFlags);
+	if (HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::ReuseUnchanged) || rhs.empty())
+		return false;
+	action.copyOptions = slotCopyFlags;
+	if (HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::UnlessNull))
+		action.preserveSrvOnNull = true;
+	if (MigotoCommandListParserText::StartsWithI(rhs, L"Pool")) {
+		TexturePoolOperand poolOp;
+		if (!ParseTexturePoolOperand(rhs, iniNamespace, poolOp, ini, false) ||
+			poolOp.allSlots || !poolOp.rangeEnd.empty())
+			return false;
+		TexturePoolReference ref;
+		ref.source = std::move(poolOp);
+		ref.isCopy = HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::Copy);
+		ref.isCopyDesc = HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::CopyDesc);
+		ref.unlessNull = HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::UnlessNull);
+		action.poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
+		action.resource.clear();
+		return true;
+	}
+	if (!MigotoCommandListParserText::EqualsI(rhs, L"null") &&
+		!MigotoCommandListParserText::StartsWithI(rhs, L"Resource")) {
+		CommandListTarget srcTarget;
+		if (MigotoCommandListParser::ParseTarget(rhs, &srcTarget, true, false)) {
+			action.sourceTarget = std::move(srcTarget);
+			action.sourceCopy = HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::Copy);
+			action.resource.clear();
+			return true;
+		}
+		return false;
+	}
+	action.resource = rhs;
+	return true;
+}
+
 inline bool ParseNamedUavClear(const std::wstring &value, const std::wstring &iniNamespace, CommandListAction &action,
 	const IniDocument *ini = nullptr)
 {
@@ -1996,7 +2159,8 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		if (innerKey.empty() || innerKey.starts_with(L"pre ") || innerKey.starts_with(L"post "))
 			return false;
 		if (innerKey == L"run" || innerKey == L"run_draw_batch" || innerKey == L"run_direct_draw_batch") {
-			if (!MigotoCommandListParserText::IsExplicitCommandListSection(section))
+			if (!MigotoCommandListParserText::IsExplicitCommandListSection(section) &&
+				!(innerKey == L"run" && ClassifyTextureSnapshotRunTarget(value) != 0))
 				return false;
 		}
 		IniEntry strippedEntry;
@@ -2109,6 +2273,19 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	if (key.rfind(L"vb", 0) == 0 && key.find(L"->") != std::wstring::npos)
 		return ParseInputLayoutCommand(key, value, action);
 	if (key == L"run" || key == L"run_draw_batch" || key == L"run_direct_draw_batch") {
+		if (key == L"run") {
+			const int snapKind = ClassifyTextureSnapshotRunTarget(value);
+			if (snapKind == 1) {
+				action->kind = CommandListActionKind::SnapshotOriginalTextures;
+				return true;
+			}
+			if (snapKind == 2 || snapKind == 3) {
+				action->kind = CommandListActionKind::RestoreOriginalTextures;
+				if (snapKind == 3)
+					action->phase = CommandListActionPhase::PostOnly;
+				return true;
+			}
+		}
 		action->kind = CommandListActionKind::Run;
 		action->batchDraws = key != L"run";
 		action->preferDirectDrawBatch = key == L"run_direct_draw_batch";
@@ -2296,7 +2473,48 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return !action->resource.empty();
 	}
 
+	if (MigotoCommandListParserText::StartsWithI(key, L"Filter"))
+		return ParseFilterReferenceAction(entry ? IniDocumentText::Trim(entry->key) : key, value, *action);
+
 	const std::wstring targetKey = entry ? IniDocumentText::Trim(entry->key) : key;
+	// ps-t[FilterName] = <source> and ps->MatchTextures(Resource|Pool[i]) = <source>
+	if (key.size() > 7 && key.starts_with(L"ps-t[") && key.back() == L']') {
+		const std::wstring inner = IniDocumentText::Trim(targetKey.substr(5, targetKey.size() - 6));
+		if (inner.size() > 6 && _wcsnicmp(inner.c_str(), L"filter", 6) == 0 &&
+			inner.find_first_of(L" \t[]()+*/%=<>!&|^~$@#,") == std::wstring::npos) {
+			TextureMatchCommand cmd;
+			cmd.filterName = IniDocumentText::ToLower(inner);
+			if (!ParseTextureMatchRhs(value, entry ? entry->iniNamespace : L"", *action, ini))
+				return false;
+			action->kind = CommandListActionKind::MatchTextures;
+			action->textureMatch = std::make_shared<const TextureMatchCommand>(std::move(cmd));
+			return true;
+		}
+	}
+	if (key.size() > 19 && key.starts_with(L"ps->matchtextures(") && key.back() == L')') {
+		const std::wstring inner = IniDocumentText::Trim(targetKey.substr(18, targetKey.size() - 19));
+		if (!inner.empty()) {
+			TextureMatchCommand cmd;
+			const std::wstring ns = entry ? entry->iniNamespace : L"";
+			if (MigotoCommandListParserText::StartsWithI(inner, L"Resource")) {
+				cmd.resourceName = MigotoCommandListParserText::ResolveResourceReference(inner, ns);
+			} else if (MigotoCommandListParserText::StartsWithI(inner, L"Pool")) {
+				TexturePoolOperand poolOp;
+				if (!ParseTexturePoolOperand(inner, ns, poolOp, ini, false) ||
+					poolOp.allSlots || !poolOp.rangeEnd.empty())
+					return false;
+				cmd.matchPool = std::move(poolOp);
+			}
+			if ((!cmd.resourceName.empty() || cmd.matchPool) &&
+				ParseTextureMatchRhs(value, ns, *action, ini)) {
+				action->kind = CommandListActionKind::MatchTextures;
+				action->textureMatch = std::make_shared<const TextureMatchCommand>(std::move(cmd));
+				return true;
+			}
+		}
+		return false;
+	}
+
 	CommandListTarget target;
 	if (MigotoCommandListParser::ParseTarget(targetKey, &target, false, true)) {
 		switch (target.kind) {
@@ -2456,8 +2674,10 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	         action->kind == CommandListActionKind::SetRenderTarget ||
 	         action->kind == CommandListActionKind::SetDepthStencil ||
 	         action->kind == CommandListActionKind::SetStreamOutput ||
-	         action->kind == CommandListActionKind::SetThisResource) {
-		if (!action->sourceTarget && !action->poolReference && !action->bufferRegion)
+	         action->kind == CommandListActionKind::SetThisResource ||
+	         action->kind == CommandListActionKind::MatchTextures) {
+		if (!action->sourceTarget && !action->poolReference && !action->bufferRegion &&
+			!MigotoCommandListParserText::EqualsI(action->resource, L"null"))
 			action->resource = MigotoCommandListParserText::ResolveResourceReference(action->resource, iniNamespace);
 	}
 	else if (action->kind == CommandListActionKind::ResourceAssignment) {
@@ -3790,6 +4010,7 @@ public:
 	uint32_t byteWidth = 0;
 	// UINT32_MAX is the DX11 -1 fallback to the physical texture extent.
 	uint32_t matchFormat = UINT32_MAX;
+	bool matchFormatValid = true;
 	uint32_t textureWidth = UINT32_MAX;
 	uint32_t textureHeight = UINT32_MAX;
 	uint32_t textureDepth = UINT32_MAX;
@@ -4561,8 +4782,10 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 			matchFormat = section.FindFirstSetting(L"original_format");
 		if (matchFormat) {
 			config.matchFormat = ParseFormatString(IniDocumentText::Trim(matchFormat->value).c_str(), true);
-			if (config.matchFormat == UINT32_MAX)
+			if (config.matchFormat == UINT32_MAX) {
+				config.matchFormatValid = false;
 				warnings.push_back(L"Unknown " + matchFormat->key + L"=" + matchFormat->value + L" in [" + config.originalSection + L"]");
+			}
 		}
 		const int width = read(section.FindFirstSetting(L"width"));
 		config.textureWidth = width;
@@ -4736,6 +4959,83 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 				limits.try_emplace(IniDocumentText::ToLower(section->name));
 	return limits;
 }
+
+class MigotoFilterParser
+{
+public:
+	static void ParseSections(
+		const IniDocument &ini,
+		ResourceFilterMap *filters,
+		std::vector<std::wstring> &warnings,
+		unsigned huntingMode = 2,
+		MigotoCommandVmUtils::GlobalVariables *declarations = nullptr)
+	{
+		if (!filters)
+			return;
+		filters->clear();
+		for (const auto &section : ini.Sections()) {
+			if (!MigotoCommandListParserText::StartsWithI(section.name, L"Filter"))
+				continue;
+			auto filter = std::make_shared<RuntimeResourceFilter>();
+			filter->name = IniDocumentText::ToLower(section.name);
+			auto &meta = filter->metadata;
+			meta.format = 0; // DXGI_FORMAT_UNKNOWN
+			meta.formatValid = true;
+			bool hasFormat = false;
+			bool hasConfidence = false;
+
+			const IniEntry *fmtEntry = section.FindFirstSetting(L"match_format");
+			if (!fmtEntry)
+				fmtEntry = section.FindFirstSetting(L"original_format");
+			if (fmtEntry) {
+				const uint32_t parsed = ParseFormatString(IniDocumentText::Trim(fmtEntry->value).c_str(), true);
+				meta.format = parsed;
+				meta.formatValid = parsed != UINT32_MAX;
+				if (!meta.formatValid)
+					warnings.push_back(L"Unknown " + fmtEntry->key + L"=" + fmtEntry->value + L" in [" + section.originalName + L"]");
+				hasFormat = meta.formatValid;
+			}
+
+			const IniEntry *dhashEntry = section.FindFirstSetting(L"match_dhash");
+			if (!dhashEntry)
+				dhashEntry = section.FindFirstSetting(L"original_dhash");
+			if (dhashEntry) {
+				const auto trimmed = IniDocumentText::Trim(dhashEntry->value);
+				wchar_t *end = nullptr;
+				errno = 0;
+				const unsigned long long parsedHash = std::wcstoull(trimmed.c_str(), &end, 16);
+				if (end && end != trimmed.c_str() && *end == L'\0' && errno != ERANGE) {
+					meta.dhash = static_cast<uint64_t>(parsedHash);
+					meta.dhashSet = true;
+				} else {
+					warnings.push_back(dhashEntry->sourcePath + L":" + std::to_wstring(dhashEntry->lineNumber) +
+						L" invalid " + dhashEntry->key + L"=" + dhashEntry->value);
+				}
+			}
+
+			if (const IniEntry *confEntry = section.FindFirstSetting(L"match_confidence")) {
+				hasConfidence = true;
+				MigotoCommandVmUtils::ExpressionContext exprCtx;
+				exprCtx.iniNamespace = confEntry->iniNamespace;
+				exprCtx.iniEvaluation = MigotoCommandVmUtils::IniEvaluation::Setting;
+				exprCtx.huntingMode = huntingMode;
+				exprCtx.initializing = declarations;
+				const std::wstring trimmedConf = IniDocumentText::Trim(confEntry->value);
+				MigotoCommandVmUtils::ExpressionParser parser(trimmedConf, exprCtx);
+				const float parsed = parser.Parse();
+				if (!parser.ok || !std::isfinite(parsed)) {
+					warnings.push_back(L"Invalid match_confidence in [" + section.originalName + L"]; using 0.75");
+					meta.confidence = 0.75f;
+				} else {
+					meta.confidence = (std::max)(0.0f, (std::min)(1.0f, parsed));
+				}
+			}
+
+			filter->empty = !hasFormat && !meta.dhashSet && !hasConfidence;
+			filters->emplace(filter->name, std::move(filter));
+		}
+	}
+};
 
 
 

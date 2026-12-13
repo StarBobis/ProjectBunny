@@ -20,6 +20,7 @@
 | `ShaderOverride` | `MigotoShaderOverrideParser::ParseSections` | `ShaderOverrideConfig` |
 | `TextureOverride` | `MigotoTextureOverrideParser::ParseSections` | `TextureOverrideConfig` |
 | `Resource`、`Pool` | `MigotoResourceParser::ParseSections` / `DX12TextureFifo.h` / `IniSpatialPool.h` | `ResourceConfig` 与通用资源/变量池（`ring`/`fifo`/`static`/`spatial`、超时淘汰、持久化与整池代理） |
+| `Filter` | `MigotoFilterParser::ParseSections` / `DX12DHashGpu.cpp` | `RuntimeResourceFilter`（`match_dhash`/`original_dhash`、`match_format`/`original_format`、`match_confidence` 与代理链）与 64 位 GPU 感知哈希（dHash）引擎 |
 | `Preset` | `DX12Presets`（`src/DirectX12/ModRuntime/DX12Presets.cpp`） | 按帧触发/排除的标量与 IniParams 预设 |
 | `ShaderRegex` | `MigotoShaderRegexParser::ParseSections` | `ShaderRegexConfig`（DXBC 与 SM6 DXIL） |
 
@@ -49,6 +50,9 @@ run / run_draw_batch / run_direct_draw_batch → reset_per_frame_limits → pres
 → dispatch / dispatchindirect → dump / analyse_options / store / clear
 → vs/hs/ds/gs/ps/cs → pre/post $x | pre/post xNN → local $x → $x | global $x | persist $x
 → Resource* / Pool*（ref/copy/resolve_msaa/sample/->Region/区间/整池重置）
+→ Filter*（FilterA = [ref|reference] FilterB | null 代理链与成环保护）
+→ ps-t[Filter*] / ps->MatchTextures(Resource|Pool[i])（感知哈希贴图匹配与最小汉明距离竞争）
+→ run = SnapshotInitialTextures | SnapshotOriginalTextures | RestoreInitialTextures | RestoreOriginalTextures（裸 RestoreOriginalTextures 默认 post 阶段）
 → xNN/yNN/zNN/wNN → vbN->elementformat / vbN->elementoffset → this
 → 绑定目标（ib | vbN/vb[$i] | o0..o7/o[$i]/oD | so0..so3/so[$i] | <6阶段>-cb/t/u 静态/动态槽/范围）
 → 渲染状态键（blend/alpha/blend_factor/cull/fill/front/topology/depth_*/stencil_*/sample_mask/alpha_to_coverage）

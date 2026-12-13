@@ -199,6 +199,7 @@ bool SupportsDispatchAction(const Bunny::CommandListAction &action)
 	case Kind::LocalVariableAssignment:
 	case Kind::SetShaderConstant:
 	case Kind::SetCommandListProxy:
+	case Kind::SetFilterReference:
 	case Kind::CheckTextureOverride:
 	case Kind::DrawOverlay:
 		return true;
@@ -693,6 +694,12 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			};
 			vm.outputProperty = [](const void *ctx, std::wstring_view targetName, migoto::ResourceProperty property) {
 				return DX12EvaluateOutputProperty(static_cast<const DispatchRecording *>(ctx)->list, targetName, property);
+			};
+			vm.hammingDistance = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace,
+				std::wstring_view argName, const DrawCallParameters *) {
+				const auto &rec = *static_cast<const DispatchRecording *>(ctx);
+				return DX12EvaluateHammingDistance(rec.Device(), rec.list, rec.CurrentSession(), &rec.callerResources,
+					targetName, iniNamespace, argName);
 			};
 			vm.iaProperty = [](const void *ctx, std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) {
 				return static_cast<const DispatchRecording *>(ctx)->IaProperty(vertexSlot, property, call);

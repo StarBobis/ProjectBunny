@@ -34,7 +34,7 @@ struct PoolOperand {
 struct Plan {
 	std::vector<Chain> chains;
 	std::vector<EagerGroup> eagerGroups;
-	std::vector<std::wstring> variables, namedResources;
+	std::vector<std::wstring> variables, namedResources, namedFilters;
 	std::vector<PoolOperand> namedPools;
 	bool hasIndexedPool = false;
 	bool hasPoolOperand = false;

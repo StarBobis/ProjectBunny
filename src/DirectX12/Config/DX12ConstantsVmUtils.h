@@ -44,7 +44,8 @@ public:
 		const IniDocument *reloadConfig, const Vm::SettingsReloadSnapshot &reload, Vm::ShortcutPermission shortcuts,
 		Vm::UnknownSettingsPolicy policy, std::optional<unsigned> huntingMode = {},
 		const std::function<void(Vm::GlobalVariables &)> &onDeclarations = {}, const ResourceMap *resources = nullptr,
-		DX12CommandListProxyStore *stagedProxies = nullptr, FileTexturePoolMap *stagedPools = nullptr)
+		DX12CommandListProxyStore *stagedProxies = nullptr, FileTexturePoolMap *stagedPools = nullptr,
+		ResourceFilterMap *stagedFilters = nullptr)
 	{
 		Vm::GlobalVariables globals;
 		globals.shortcuts = shortcuts;
@@ -110,7 +111,7 @@ public:
 					!MigotoIniCommandListUtils::StartsWithI(name, L"BuiltInCustomShader");
 			};
 			auto apply = [&](Vm::State &vm, const CommandListAction &action) {
-				ApplyAction(vm, action, fromUserConfig(action), activeProxies, stagedPools);
+				ApplyAction(vm, action, fromUserConfig(action), activeProxies, stagedPools, stagedFilters);
 			};
 			// InitIniParams starts a fresh execution for each phase.
 			RunCpuCommandPhase(lists, L"constants", false, allow, apply, 0, RunNamedCpuChild{}, &activeProxies);
@@ -242,7 +243,8 @@ private:
 	}
 
 	static void ApplyAction(Vm::State &state, const CommandListAction &action, bool fromUserConfig,
-		DX12CommandListProxyStore &proxies, FileTexturePoolMap *stagedPools = nullptr)
+		DX12CommandListProxyStore &proxies, FileTexturePoolMap *stagedPools = nullptr,
+		ResourceFilterMap *stagedFilters = nullptr)
 	{
 		const auto &ns = action.iniNamespace;
 		switch (action.kind) {
@@ -266,6 +268,16 @@ private:
 			break;
 		case CommandListActionKind::SetCommandListProxy:
 			proxies.Set(action.commandList, action.resource);
+			break;
+		case CommandListActionKind::SetFilterReference:
+			if (stagedFilters) {
+				if (auto dst = FindResourceFilterInMap(*stagedFilters, action.key, ns)) {
+					if (action.resource.empty())
+						dst->SetSource(nullptr);
+					else if (auto src = FindResourceFilterInMap(*stagedFilters, action.resource, ns))
+						dst->SetSource(src);
+				}
+			}
 			break;
 		case CommandListActionKind::ResourceAssignment:
 			if (stagedPools && action.poolReference && action.poolReference->directive != PoolDirectiveKind::None) {

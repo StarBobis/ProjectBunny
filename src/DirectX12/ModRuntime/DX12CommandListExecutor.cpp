@@ -9,6 +9,8 @@
 // the freeze watchdog: a hang inside wrapper lookup (UnwrapResource and
 // friends) holds it and is otherwise invisible to the mod-side lock probes.
 #include "../Presentation/DX12WrapperCore.h"
+#include "../ShaderTools/DX12ShaderReflection.h"
+#include "DX12DHashGpu.h"
 
 
 // IA views carry the format/stride directly. Allocation size and base offset
@@ -2883,4 +2885,162 @@ void AppendShaderOverrideForHashLocked(
 	if (!seen->insert(it->second.section).second)
 		return;
 	configs->push_back(&it->second);
+}
+
+void DX12ApplyFilterReferenceAction(
+	const std::wstring &destName, const std::wstring &srcName, const std::wstring &iniNamespace)
+{
+	AcquireSRWLockExclusive(&gModLock);
+	const auto dst = Bunny::FindResourceFilterInMap(gResourceFilters, destName, iniNamespace);
+	if (dst) {
+		if (srcName.empty() || !_wcsicmp(srcName.c_str(), L"null")) {
+			dst->SetSource(nullptr);
+		} else if (const auto src = Bunny::FindResourceFilterInMap(gResourceFilters, srcName, iniNamespace)) {
+			dst->SetSource(src);
+		}
+	}
+	ReleaseSRWLockExclusive(&gModLock);
+}
+
+static Bunny::ResourceFilterMetadata FilterMetadataFromResourceConfig(const Bunny::ResourceConfig &cfg)
+{
+	Bunny::ResourceFilterMetadata meta;
+	meta.dhash = cfg.matchDhash;
+	meta.dhashSet = cfg.hasMatchDhash;
+	meta.format = cfg.matchFormat;
+	meta.formatValid = cfg.matchFormatValid;
+	meta.confidence = cfg.matchConfidence;
+	return meta;
+}
+
+bool DX12ResolveTextureMatchMetadata(
+	const Bunny::TextureMatchCommand &tm, const std::wstring &iniNamespace,
+	MigotoCommandVmUtils::State &vm, UINT64 generation, Bunny::ResourceFilterMetadata &outMeta)
+{
+	outMeta = {};
+	if (!tm.filterName.empty()) {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto filter = Bunny::FindResourceFilterInMap(gResourceFilters, tm.filterName, iniNamespace);
+		const bool ok = static_cast<bool>(filter);
+		if (ok)
+			outMeta = filter->Resolve().metadata;
+		ReleaseSRWLockShared(&gModLock);
+		return ok;
+	}
+	if (tm.matchPool) {
+		if (DX12IsGeneralResourcePool(*tm.matchPool, generation)) {
+			std::wstring slotName;
+			if (!DX12ResolveGeneralPoolSlotName(*tm.matchPool, iniNamespace, vm, generation, false, false, slotName))
+				return false;
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+			const auto it = gModResources.find(slotName);
+			const bool ok = it != gModResources.end();
+			if (ok)
+				outMeta = FilterMetadataFromResourceConfig(it->second);
+			ReleaseSRWLockShared(&gModLock);
+			return ok;
+		}
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto *root = FindPoolRootLocked(tm.matchPool->scopedPool, tm.matchPool->name, generation);
+		const bool ok = root != nullptr;
+		if (ok)
+			outMeta = FilterMetadataFromResourceConfig(root->resource);
+		ReleaseSRWLockShared(&gModLock);
+		return ok;
+	}
+	if (!tm.resourceName.empty()) {
+		const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(tm.resourceName) : tm.resourceName;
+		if (resolved.empty() || !_wcsicmp(resolved.c_str(), L"null"))
+			return false;
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto it = gModResources.find(resolved);
+		const bool ok = it != gModResources.end();
+		if (ok)
+			outMeta = FilterMetadataFromResourceConfig(it->second);
+		ReleaseSRWLockShared(&gModLock);
+		return ok;
+	}
+	return false;
+}
+
+bool DX12CollectDeclaredPixelSrvSlots(
+	ID3D12GraphicsCommandList *list, uint64_t psHash, std::array<bool, 128> &outDeclared)
+{
+	outDeclared.fill(false);
+	if (!psHash && list) {
+		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+		DX12PsoShaderInfo shaders{};
+		if (runtime && DX12GetPipelineStateShaderInfo(runtime->pipelineState, &shaders) && shaders.hasPS)
+			psHash = shaders.ps;
+	}
+	if (psHash) {
+		if (const auto layout = DX12GetShaderResourceLayout(psHash); layout && layout->srvRange.count > 0) {
+			bool any = false;
+			const size_t limit = (std::min)(outDeclared.size(), layout->srvSlots.size());
+			for (size_t slot = 0; slot < limit; ++slot) {
+				if (layout->srvSlots[slot].type != dx12_shader_reflection::SrvBindingType::None) {
+					outDeclared[slot] = true;
+					any = true;
+				}
+			}
+			if (any)
+				return true;
+		}
+	}
+	if (!list)
+		return false;
+	std::vector<DX12CurrentShaderResourceBinding> bindings;
+	if (!DX12BindingTracker::GetCurrentShaderResourceBindings(list, false, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, &bindings))
+		return false;
+	bool any = false;
+	for (const auto &b : bindings) {
+		if (b.registerSpace != 0 || b.shaderRegister >= outDeclared.size())
+			continue;
+		if (b.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL &&
+			b.shaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL)
+			continue;
+		outDeclared[b.shaderRegister] = true;
+		any = true;
+	}
+	return any;
+}
+
+bool DX12SnapshotObservedPixelSrv(
+	ID3D12GraphicsCommandList *list, UINT slot, DX12TextureMatchSlotSnapshot &outSnapshot)
+{
+	outSnapshot = {};
+	if (!list || slot >= 128) {
+		outSnapshot.wasNull = true;
+		return false;
+	}
+	std::vector<DX12CurrentShaderResourceBinding> bindings;
+	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+	const auto *binding = DX12FindObservedBinding(list, Bunny::CommandListShaderStage::Pixel,
+		slot, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, state, bindings);
+	if (!binding || binding->rootDescriptor || !binding->hasDescriptor) {
+		outSnapshot.wasNull = true;
+		return false;
+	}
+	DescriptorRecord record;
+	if (DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding->descriptor.cpuHandle, &record)) {
+		if (record.kindId == DescriptorKind::SRV_ID) {
+			if (record.staticReplacement && record.staticReplacement->resource) {
+				outSnapshot.resource = record.staticReplacement->resource;
+				outSnapshot.srvFormat = record.staticReplacement->desc.Format;
+				outSnapshot.fallbackState = DX12ModTextureReadState;
+				outSnapshot.hasFallbackState = true;
+			} else {
+				outSnapshot.resource.Attach(DX12AcquireTrackedViewResource(record.resource, record.viewResourceGeneration));
+				outSnapshot.srvFormat = record.hasDesc ? record.srv.Format : DXGI_FORMAT_UNKNOWN;
+				outSnapshot.fallbackState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+				outSnapshot.hasFallbackState = true;
+			}
+		}
+		ReleaseDescriptorRecordResources(&record);
+	}
+	if (!outSnapshot.resource) {
+		outSnapshot.wasNull = true;
+		return false;
+	}
+	return true;
 }

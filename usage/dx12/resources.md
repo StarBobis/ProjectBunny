@@ -99,7 +99,33 @@ PNG 默认读取 sRGB 标记或值为 45455 的 gAMA 块。其他 WIC 图像读�
 
 例如，颜色贴图可以指定 `color_space = sRGB`，数值贴图可以指定 `color_space = Linear`。文件中取值为 128 的 8 位 RGB 分量分别会读成约 0.216 和 0.502。替换游戏纹理时同样使用文件资源选定的颜色空间。填入无法识别的值会产生配置警告，并回到自动判断。按 F10 重载后，新录制的命令使用更新后的设置。
 
-DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。运行时 `[Filter*]` 与 GPU 感知哈希（dHash）匹配待后续接入。
+DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。
+
+## `[Filter*]` 感知哈希匹配与贴图快照
+
+DX12 已接入与 DX11 一致的 64 位 GPU 感知哈希（dHash）计算着色器（含纯色 RGBA 16 位温度计回退、`[Rendering] dhash_mip_size` 与 `dhash_allow_rehash`）、`[Filter*]` 过滤段、`ps-t[FilterName]` / `ps->MatchTextures(...)` 与初始贴图快照恢复：
+
+```ini
+[FilterAlbedo]
+match_dhash = FFFFFFFFFFFFFFFF
+match_format = R8G8B8A8_UNORM
+match_confidence = 0.9
+
+[ShaderOverrideChar]
+hash = 0123456789abcdef
+run = SnapshotInitialTextures
+ps-t[FilterAlbedo] = ResourceNewAlbedo
+ps->MatchTextures(ResourceRefTex) = ResourceAltAlbedo
+run = RestoreOriginalTextures
+```
+
+- **`[Filter*]` 字段**：支持 `match_dhash` / `original_dhash`（64 位十六进制）、`match_format` / `original_format`（省略时默认任意格式）、`match_confidence`（钳位到 `[0, 1]`，默认 `0.75`，允许的最大汉明距离为 `floor((1 - confidence) * 64)`）。
+- **代理重定向**：命令列表（含 `[Constants]`）支持 `FilterA = [ref|reference] FilterB` 与 `FilterA = null`，绑定时展平到根过滤器并自动拒绝自环/间接环；空过滤器的 `@FilterEmpty` 返回 `0`。
+- **匹配与竞争**：`ps-t[FilterName] = <rhs>` 与 `ps->MatchTextures(Resource|Pool[i]) = <rhs>`（支持 `Resource*`、`Pool[i]`、`null`、`unless_null` 与槽来源）会自动快照当前像素着色器声明的所有 `ps-t` 槽，仅在匹配格式且汉明距离 `<= limit` 时替换最佳匹配槽；同一绘制内多个规则命中同一槽位时，汉明距离更小者胜出，较差候选不会覆写已命中的更佳替换。
+- **贴图快照与恢复**：
+  - `run = SnapshotInitialTextures` / `SnapshotOriginalTextures`（默认 `pre`）在同一次绘制中是幂等的，重复调用不会用已替换贴图覆盖初始快照。
+  - `run = RestoreInitialTextures`（默认 `pre`）立即把所有像素着色器声明槽恢复到快照状态并重置竞争距离。
+  - 裸 `run = RestoreOriginalTextures` 默认落在 `post` 阶段（与 DX11 一致，可用显式 `pre run = RestoreOriginalTextures` 覆盖），在绘制完成后恢复快照状态。
 
 ## 资源别名
 

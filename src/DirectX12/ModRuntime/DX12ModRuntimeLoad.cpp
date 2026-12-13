@@ -7,6 +7,7 @@
 #include "DxgiFormatNames.h"
 #include "IniResourceData.h"
 #include "DX12ModRuntimeInternal.h"
+#include "DX12DHashGpu.h"
 #include "bounded_path_format.h"
 #include "DX12ShaderFixIndex.h"
 #include "DX12DispatchCommandLists.h"
@@ -198,7 +199,15 @@ std::shared_ptr<const Bunny::DynamicShaderDrawProgram> BuildPhasedShaderDraws(co
 		if (!Bunny::MigotoCommandListParserText::IsExplicitCommandListSection(section.name))
 			continue;
 		const bool hasPostEntry = std::ranges::any_of(section.entries, [](const auto &entry) {
-			return entry.hasEquals && !_wcsnicmp(Bunny::IniDocumentText::Trim(entry.key).c_str(), L"post ", 5);
+			if (!entry.hasEquals)
+				return false;
+			const std::wstring trimmedKey = Bunny::IniDocumentText::Trim(entry.key);
+			if (!_wcsnicmp(trimmedKey.c_str(), L"post ", 5))
+				return true;
+			if (!_wcsicmp(trimmedKey.c_str(), L"run") &&
+				!_wcsicmp(Bunny::IniDocumentText::Trim(entry.value).c_str(), L"RestoreOriginalTextures"))
+				return true;
+			return false;
 		});
 		if (hasPostEntry)
 			delegated.push_back(Bunny::IniDocumentText::ToLower(section.name));
@@ -1396,6 +1405,11 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 					action.poolReference || action.sourceTarget || action.target.IsRange())
 					result.bindingProperties |= MigotoCommandVmUtils::GraphicsSrvProperties;
 			}
+			if (action.kind == Bunny::CommandListActionKind::MatchTextures ||
+				action.kind == Bunny::CommandListActionKind::SnapshotOriginalTextures ||
+				action.kind == Bunny::CommandListActionKind::RestoreOriginalTextures) {
+				result.bindingProperties |= DX12GraphicsSrvTableAccess | MigotoCommandVmUtils::GraphicsSrvProperties;
+			}
 			if (action.bufferRegion &&
 				(regionSrc.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
 				 regionSrc.kind == Bunny::CommandListTargetKind::ShaderResource) &&
@@ -1606,6 +1620,10 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::SetStreamOutput:
 		case Bunny::CommandListActionKind::Dispatch:
 		case Bunny::CommandListActionKind::SetCommandListProxy:
+		case Bunny::CommandListActionKind::SetFilterReference:
+		case Bunny::CommandListActionKind::MatchTextures:
+		case Bunny::CommandListActionKind::SnapshotOriginalTextures:
+		case Bunny::CommandListActionKind::RestoreOriginalTextures:
 		case Bunny::CommandListActionKind::DrawOverlay:
 		case Bunny::CommandListActionKind::HandlingAbort:
 		case Bunny::CommandListActionKind::PostVariableAssignment:
@@ -1760,6 +1778,10 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::DispatchIndirect:
 	case Bunny::CommandListActionKind::GpuDrawGate:
 	case Bunny::CommandListActionKind::SetCommandListProxy:
+	case Bunny::CommandListActionKind::SetFilterReference:
+	case Bunny::CommandListActionKind::MatchTextures:
+	case Bunny::CommandListActionKind::SnapshotOriginalTextures:
+	case Bunny::CommandListActionKind::RestoreOriginalTextures:
 	case Bunny::CommandListActionKind::SetRenderTarget:
 	case Bunny::CommandListActionKind::SetDepthStencil:
 	case Bunny::CommandListActionKind::SetStreamOutput:
@@ -2021,6 +2043,58 @@ static uint32_t ReadDataCacheBindFlags(const Bunny::IniDocument &ini, std::vecto
 			flags |= DX12DataCacheBindFlags::All;
 	}
 	return flags;
+}
+
+static DX12DHashSettings ReadDHashSettings(const Bunny::IniDocument &ini, std::vector<std::wstring> &warnings)
+{
+	DX12DHashSettings settings;
+	const auto *rendering = ini.FindSection(L"Rendering");
+	if (!rendering)
+		return settings;
+	if (const auto *entry = rendering->FindGlobalSetting(L"dhash_mip_size")) {
+		const auto parsed = MigotoCommandVmUtils::ReadEarlyIniInteger(entry->value);
+		if (parsed)
+			settings.mipSize = static_cast<UINT>((std::max)(0, *parsed));
+		else
+			warnings.push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
+				L" invalid dhash_mip_size: " + entry->value);
+	}
+	if (const auto *entry = rendering->FindGlobalSetting(L"dhash_allow_rehash")) {
+		const auto parsed = MigotoCommandVmUtils::ReadEarlyIniBoolean(entry->value);
+		if (parsed)
+			settings.allowRehash = *parsed;
+		else
+			warnings.push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
+				L" invalid dhash_allow_rehash: " + entry->value);
+	}
+	return settings;
+}
+
+static bool ReferencesDHashFeature(const Bunny::IniDocument &ini,
+	const Bunny::ResourceFilterMap &filters,
+	const Bunny::ResourceMap &resources,
+	const Bunny::FileTexturePoolMap &pools)
+{
+	if (!filters.empty())
+		return true;
+	for (const auto &[name, cfg] : resources) {
+		if (cfg.hasMatchDhash)
+			return true;
+	}
+	for (const auto &[name, pool] : pools) {
+		if (pool && pool->resource.hasMatchDhash)
+			return true;
+	}
+	for (const auto &section : ini.Sections()) {
+		for (const auto &entry : section.entries) {
+			const auto lower = Bunny::IniDocumentText::ToLower(entry.rawLine);
+			if (lower.find(L"hammingdistance") != std::wstring::npos ||
+				lower.find(L"matchtextures") != std::wstring::npos ||
+				lower.find(L"ps-t[filter") != std::wstring::npos)
+				return true;
+		}
+	}
+	return false;
 }
 
 static DX12DrawOverrideGateConfig ReadDrawOverrideGate(const Bunny::IniDocument &ini,
@@ -2473,10 +2547,48 @@ bool DX12ModRuntimeLoad(
 	}
 	Bunny::NamedFrameLimits resourceLimits;
 	Vm::PoolBinding poolRegistry;
+	Bunny::ResourceFilterMap resourceFilters;
+	Vm::FilterBinding filterRegistry;
 	const auto poolGeneration = gReloadGeneration + 1;
 	Vm::GlobalVariables gameDeclarations;
 	bool gameGraphics = false;
 	auto parseDeclaredSections = [&](Vm::GlobalVariables &declarations) {
+		Bunny::MigotoFilterParser::ParseSections(iniLoad.document, &resourceFilters, iniLoad.warnings, huntingMode, &declarations);
+		{
+			auto fReg = std::make_shared<Vm::FilterRegistry>();
+			fReg->reserve(resourceFilters.size());
+			for (const auto &[name, filterPtr] : resourceFilters) {
+				std::weak_ptr<Bunny::RuntimeResourceFilter> weakFilter = filterPtr;
+				fReg->emplace(name, Vm::FilterDeclaration{
+					[weakFilter, generation = poolGeneration](migoto::FilterProperty prop) -> float {
+						const auto filter = weakFilter.lock();
+						if (!filter)
+							return prop == migoto::FilterProperty::Format ? -1.0f : 0.0f;
+						DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+						float out = prop == migoto::FilterProperty::Format ? -1.0f : 0.0f;
+						if (generation == gReloadGeneration || generation == gReloadGeneration + 1) {
+							const auto &root = filter->Resolve();
+							switch (prop) {
+							case migoto::FilterProperty::Identity:
+								out = root.empty ? 0.0f : migoto::EncodePointerIdentity(&root);
+								break;
+							case migoto::FilterProperty::Format:
+								out = root.metadata.formatValid ?
+									static_cast<float>(root.metadata.format == UINT32_MAX ? 0u : root.metadata.format) : -1.0f;
+								break;
+							case migoto::FilterProperty::Confidence:
+								out = root.metadata.confidence;
+								break;
+							}
+						}
+						ReleaseSRWLockShared(&gModLock);
+						return out;
+					}
+				});
+			}
+			filterRegistry = std::move(fReg);
+		}
+		declarations.filterRegistry = filterRegistry;
 		resourceLimits = Bunny::MigotoResourceParser::ParseSections(iniLoad.document, resources, resourceColorSpace,
 			huntingMode, declarations, iniLoad.warnings, &texturePools);
 		// A queued post must distinguish two loads even when both lack file pools.
@@ -2669,6 +2781,7 @@ bool DX12ModRuntimeLoad(
 			gameDeclarations.values = declarations.values;
 			gameDeclarations.locked = declarations.locked;
 			gameDeclarations.poolRegistry = declarations.poolRegistry;
+			gameDeclarations.filterRegistry = declarations.filterRegistry;
 		}
 	};
 	const auto proxyGraph = Bunny::CollectCommandListProxyGraph(iniLoad.document);
@@ -2678,7 +2791,7 @@ bool DX12ModRuntimeLoad(
 		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
 			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections, &resources,
-			&stagedProxies, &texturePools);
+			&stagedProxies, &texturePools, &resourceFilters);
 	} else {
 		Vm::GlobalVariables empty;
 		parseDeclaredSections(empty);
@@ -2957,6 +3070,8 @@ bool DX12ModRuntimeLoad(
 	if (presentReadsGameIa)
 		requirements.bindingProperties |= MigotoCommandVmUtils::IaProperties;
 	const uint32_t dataCacheBindFlags = ReadDataCacheBindFlags(iniLoad.document, iniLoad.warnings);
+	const DX12DHashSettings dhashSettings = ReadDHashSettings(iniLoad.document, iniLoad.warnings);
+	const bool usesDHash = ReferencesDHashFeature(iniLoad.document, resourceFilters, resources, texturePools);
 	if (dataCacheBindFlags & DX12DataCacheBindFlags::ConstantBuffer)
 		storeCbv = true;
 	auto drawOverrideGate = ReadDrawOverrideGate(iniLoad.document, iniLoad.warnings);
@@ -3031,7 +3146,9 @@ bool DX12ModRuntimeLoad(
 	gTextureOverrides.swap(textureOverrides);
 	gModResources.swap(resources);
 	gFileTexturePools.swap(texturePools);
+	gResourceFilters.swap(resourceFilters);
 	Vm::PublishPoolRegistry(std::move(poolRegistry), runConstants, poolGeneration);
+	Vm::PublishFilterRegistry(std::move(filterRegistry), runConstants);
 	gCommandLists.swap(commandLists);
 	gHasCommandLists.store(!gCommandLists.empty(), std::memory_order_release);
 	gKeyFrame = {};
@@ -3153,6 +3270,9 @@ bool DX12ModRuntimeLoad(
 	DX12StoreCbv::enabled.store(storeCbv, std::memory_order_relaxed);
 	DX12SetDataCacheBindFlags(dataCacheBindFlags);
 	DX12ClearBufferContentCache();
+	DX12DHashSetSettings(dhashSettings.mipSize, dhashSettings.allowRehash);
+	DX12DHashSetActive(usesDHash);
+	DX12DHashClearCache();
 	InterlockedExchange(&gHasCustomCompute, hasCustomCompute ? 1 : 0);
 	InterlockedExchange(
 		&gHasDrawSrvTextureReplacementOverrides,

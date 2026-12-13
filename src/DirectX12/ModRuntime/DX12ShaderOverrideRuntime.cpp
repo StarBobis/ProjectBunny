@@ -2755,7 +2755,8 @@ bool DX12CommandListExecutor::PrepareGameShader(const Bunny::DX12CustomShaderEle
 	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
 		if (action.kind == Kind::VariableAssignment) {
 			AssignGameShaderVariable(body, vm, action);
-		} else if (action.kind == Kind::LocalVariableAssignment || action.kind == Kind::SetCommandListProxy) {
+		} else if (action.kind == Kind::LocalVariableAssignment || action.kind == Kind::SetCommandListProxy ||
+			action.kind == Kind::SetFilterReference) {
 			ApplyDx12CommandVmAction(vm, action, false);
 		} else if (action.kind == Kind::SignalPreset && action.presetCommand) {
 			invocation.presets.push_back(action.presetCommand);

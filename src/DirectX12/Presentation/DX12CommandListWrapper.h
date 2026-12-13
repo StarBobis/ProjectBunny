@@ -839,6 +839,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					srcFootprint ? UINT_MAX : activeSrc->SubresourceIndex);
 			}
 			mCommandList->CopyTextureRegion(activeDst, DstX, DstY, DstZ, activeSrc, pSrcBox);
+			if (activeDst && activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && activeDst->pResource)
+				DX12DHashMarkSubresourceUpdated(activeDst->pResource, activeDst->SubresourceIndex);
 			if (DX12HotPathState::NeedsTextureHashTracking(copyFlags) && activeSrc && activeDst &&
 				activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
 				activeDst->SubresourceIndex == 0 && activeDst->pResource) {
@@ -869,6 +871,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					0, 0, desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc.Width : 0);
 			}
 			mCommandList->CopyResource(dst, src);
+			if (dst)
+				DX12DHashMarkAllSubresourcesUpdated(dst);
 			const bool buffers = DX12HotPathState::NeedsIaBufferContentTracking(flags);
 			const bool textures = DX12HotPathState::NeedsTextureHashTracking(flags);
 			if (dst && src && (buffers || textures)) {

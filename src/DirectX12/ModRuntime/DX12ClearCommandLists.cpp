@@ -84,6 +84,7 @@ bool SupportsClearAction(const Bunny::CommandListAction &action)
 	case Kind::LocalVariableAssignment:
 	case Kind::SetShaderConstant:
 	case Kind::SetCommandListProxy:
+	case Kind::SetFilterReference:
 	case Kind::ResourceAssignment:
 	case Kind::ClearUav:
 	case Kind::StoreBufferFloat:
@@ -225,6 +226,13 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			};
 			vm.outputProperty = [](const void *ctx, std::wstring_view targetName, migoto::ResourceProperty property) {
 				return DX12EvaluateOutputProperty(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, targetName, property);
+			};
+			vm.hammingDistance = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace,
+				std::wstring_view argName, const DrawCallParameters *) {
+				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
+				return DX12EvaluateHammingDistance(invocation->EnsureDevice(), invocation->commandList,
+					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr,
+					targetName, iniNamespace, argName);
 			};
 			vm.scissor = [](const void *ctx, unsigned slot, ParamOverrideType edge) {
 				return DX12CommandListExecutor::ReadGameScissor(

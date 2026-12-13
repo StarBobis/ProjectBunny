@@ -509,6 +509,13 @@ bool DX12ReadbackAwaitingPublication();
 bool DX12ReadbackRetirementPending();
 void DX12ReadbackPublishReady();
 
+// Runtime perceptual dHash cache tracking hooks (implemented in ModRuntime/DX12DHashGpu.cpp).
+bool DX12DHashIsActive();
+void DX12DHashSetActive(bool active);
+void DX12DHashMarkSubresourceUpdated(ID3D12Resource *resource, UINT subresource);
+void DX12DHashMarkAllSubresourcesUpdated(ID3D12Resource *resource);
+void DX12DHashForgetResource(ID3D12Resource *resource);
+
 // ---------------------------------------------------------------------------
 // Async upload channel (ring of allocators, no per-upload CPU wait).
 // The game's queue waits on the upload fence at its next ExecuteCommandLists

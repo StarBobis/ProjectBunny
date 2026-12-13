@@ -6,6 +6,7 @@
 #include "DX12Presentation.h"
 #include "ModRuntime/DX12ModRuntimeInternal.h"
 #include "ModRuntime/DX12ClearCommandLists.h"
+#include "ModRuntime/DX12DHashGpu.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -5260,6 +5261,517 @@ void TestIdentityGettersReflectionHashesAndDrawGate(ID3D12Device *device)
 	std::puts("PASS DX12 F9 @ identity, getters, shader reflection, cache_resource_data, HashRegion/SpatialHash & draw_has_override");
 }
 
+void UploadTexture2DMip(ParityGpuContext &ctx, ID3D12Resource *dstTex, UINT mipLevel,
+	UINT width, UINT height, const uint8_t *rgbaPixels, D3D12_RESOURCE_STATES beforeState,
+	D3D12_RESOURCE_STATES afterState)
+{
+	const UINT rowPitch = ((width * 4u) + (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u)) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+	const UINT64 uploadSize = static_cast<UINT64>(rowPitch) * height;
+	D3D12_HEAP_PROPERTIES upHeap{ D3D12_HEAP_TYPE_UPLOAD };
+	upHeap.CreationNodeMask = upHeap.VisibleNodeMask = 1;
+	D3D12_RESOURCE_DESC upDesc{};
+	upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	upDesc.Width = uploadSize;
+	upDesc.Height = 1;
+	upDesc.DepthOrArraySize = 1;
+	upDesc.MipLevels = 1;
+	upDesc.SampleDesc.Count = 1;
+	upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	ComPtr<ID3D12Resource> upload;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+		D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload)), "create F10 texture upload buffer");
+	void *mapped = nullptr;
+	ParityCheckHr(upload->Map(0, nullptr, &mapped), "map F10 texture upload buffer");
+	for (UINT y = 0; y < height; ++y)
+		std::memcpy(static_cast<uint8_t *>(mapped) + size_t(y) * rowPitch, rgbaPixels + size_t(y) * width * 4u, size_t(width) * 4u);
+	upload->Unmap(0, nullptr);
+
+	ctx.Reset();
+	if (beforeState != D3D12_RESOURCE_STATE_COPY_DEST) {
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition.pResource = dstTex;
+		b.Transition.Subresource = mipLevel;
+		b.Transition.StateBefore = beforeState;
+		b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+		ctx.list->ResourceBarrier(1, &b);
+	}
+	D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+	dstLoc.pResource = dstTex;
+	dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	dstLoc.SubresourceIndex = mipLevel;
+	D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+	srcLoc.pResource = upload.Get();
+	srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	srcLoc.PlacedFootprint.Offset = 0;
+	srcLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	srcLoc.PlacedFootprint.Footprint.Width = width;
+	srcLoc.PlacedFootprint.Footprint.Height = height;
+	srcLoc.PlacedFootprint.Footprint.Depth = 1;
+	srcLoc.PlacedFootprint.Footprint.RowPitch = rowPitch;
+	ctx.list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+	if (afterState != D3D12_RESOURCE_STATE_COPY_DEST) {
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition.pResource = dstTex;
+		b.Transition.Subresource = mipLevel;
+		b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+		b.Transition.StateAfter = afterState;
+		ctx.list->ResourceBarrier(1, &b);
+	}
+	ctx.SubmitAndWait();
+}
+
+void TestDHashFiltersAndTextureSnapshots(ID3D12Device *rawDevice)
+{
+	using Vm = MigotoCommandVmUtils;
+	ParityGpuContext ctx(rawDevice);
+	const auto dir = CreateParityTempDir(L"f10-dhash-filters-");
+	const auto root = dir / L"d3dx.ini";
+
+	WriteSolidRgba8Dds(dir / L"rep_red.dds", 255, 0, 0, 255);
+	WriteSolidRgba8Dds(dir / L"rep_green.dds", 0, 255, 0, 255);
+	WriteSolidRgba8Dds(dir / L"rep_cyan.dds", 0, 255, 255, 255);
+	WriteSolidRgba8Dds(dir / L"rep_yellow.dds", 255, 255, 0, 255);
+
+	// Prepare horizontal-descending gradient pixels (16x16): left=255 -> right=0 => all 64 dHash bits = 1 (0xFFFFFFFFFFFFFFFF)
+	std::vector<uint8_t> grad16(16 * 16 * 4);
+	for (UINT y = 0; y < 16; ++y) {
+		for (UINT x = 0; x < 16; ++x) {
+			const uint8_t v = static_cast<uint8_t>(255u - (x * 16u));
+			const size_t idx = (size_t(y) * 16 + x) * 4;
+			grad16[idx + 0] = v;
+			grad16[idx + 1] = v;
+			grad16[idx + 2] = v;
+			grad16[idx + 3] = 255;
+		}
+	}
+	std::vector<uint8_t> solidRed8(8 * 8 * 4);
+	for (size_t i = 0; i < 64; ++i) {
+		solidRed8[i * 4 + 0] = 255; solidRed8[i * 4 + 1] = 0; solidRed8[i * 4 + 2] = 0; solidRed8[i * 4 + 3] = 255;
+	}
+	std::vector<uint8_t> solidGreen16(16 * 16 * 4);
+	for (size_t i = 0; i < 256; ++i) {
+		solidGreen16[i * 4 + 0] = 0; solidGreen16[i * 4 + 1] = 255; solidGreen16[i * 4 + 2] = 0; solidGreen16[i * 4 + 3] = 255;
+	}
+	std::vector<uint8_t> solidBlue16(16 * 16 * 4);
+	for (size_t i = 0; i < 256; ++i) {
+		solidBlue16[i * 4 + 0] = 0; solidBlue16[i * 4 + 1] = 0; solidBlue16[i * 4 + 2] = 255; solidBlue16[i * 4 + 3] = 255;
+	}
+
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT };
+	defaultHeap.CreationNodeMask = defaultHeap.VisibleNodeMask = 1;
+
+	D3D12_RESOURCE_DESC texDesc{};
+	texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	texDesc.Width = 16;
+	texDesc.Height = 16;
+	texDesc.DepthOrArraySize = 1;
+	texDesc.MipLevels = 2;
+	texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	texDesc.SampleDesc.Count = 1;
+	texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+	ComPtr<ID3D12Resource> texGradDown;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texGradDown)), "create F10 texGradDown");
+	UploadTexture2DMip(ctx, texGradDown.Get(), 0, 16, 16, grad16.data(),
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	UploadTexture2DMip(ctx, texGradDown.Get(), 1, 8, 8, solidRed8.data(),
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+	texDesc.MipLevels = 1;
+	ComPtr<ID3D12Resource> texSolidGreen;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texSolidGreen)), "create F10 texSolidGreen");
+	UploadTexture2DMip(ctx, texSolidGreen.Get(), 0, 16, 16, solidGreen16.data(),
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+	// --- Part 1: Direct GPU dHash verification (gradient, thermometer fallback, dhash_mip_size, rehash) ---
+	{
+		DX12DHashClearCache();
+		DX12DHashSetActive(true);
+		uint64_t hGradMip0 = 0;
+		ParityRequire(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), texGradDown.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &hGradMip0), "compute mip0 dHash");
+		ParityRequire(hGradMip0 == 0xFFFFFFFFFFFFFFFFULL, "horizontal descending gradient produces exact 0xFFFFFFFFFFFFFFFF dHash");
+
+		// preferMipSize = 8 selects mip 1 (8x8 solid red -> thermometer r=0xFFFF, g=0, b=0, a=0xFFFF -> 0xFFFF00000000FFFF)
+		uint64_t hGradMip1 = 0;
+		ParityRequire(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), texGradDown.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 8, false, &hGradMip1), "compute mip1 dHash");
+		ParityRequire(hGradMip1 == 0xFFFF00000000FFFFULL, "dhash_mip_size=8 selects 8x8 solid-red mip1 thermometer hash");
+
+		uint64_t hGreen = 0;
+		ParityRequire(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), texSolidGreen.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 256, false, &hGreen), "compute solid green dHash");
+		ParityRequire(hGreen == 0x0000FFFF0000FFFFULL, "solid green thermometer hash is 0x0000FFFF0000FFFF");
+
+		// Update mip 0 of texGradDown to solid blue (0x00000000FFFFFFFF) and test cache vs allowRehash
+		uint64_t hCached = 0;
+		ParityRequire(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), texGradDown.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &hCached), "re-cache mip0");
+		ParityRequire(hCached == 0xFFFFFFFFFFFFFFFFULL, "re-cached mip0 matches gradient");
+
+		UploadTexture2DMip(ctx, texGradDown.Get(), 0, 16, 16, solidBlue16.data(),
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+		uint64_t hNoRehash = 0;
+		ParityRequire(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), texGradDown.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, false, &hNoRehash), "cached dHash when allowRehash=false");
+		ParityRequire(hNoRehash == 0xFFFFFFFFFFFFFFFFULL, "allowRehash=false keeps cached dHash after CopyTextureRegion");
+
+		uint64_t hRehashed = 0;
+		ParityRequire(DX12DHashGetForTexture(ctx.wrappedDevice.Get(), texGradDown.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true, 0, true, &hRehashed), "rehashed dHash when allowRehash=true");
+		ParityRequire(hRehashed == 0x00000000FFFFFFFFULL, "allowRehash=true recomputes blue thermometer hash 0x00000000FFFFFFFF");
+
+		// Restore texGradDown mip 0 to horizontal gradient for Parts 2 & 3
+		UploadTexture2DMip(ctx, texGradDown.Get(), 0, 16, 16, grad16.data(),
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		DX12DHashClearCache();
+		ParityRequire(ctx.debugErrorCount == 0, "F10 Part 1 zero D3D12 Debug Layer errors");
+	}
+
+	// Build a 2-RT graphics pipeline that reads t0 -> SV_Target0 and t1 -> SV_Target1
+	D3D12_RESOURCE_DESC rtDesc{};
+	rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rtDesc.Width = 4;
+	rtDesc.Height = 4;
+	rtDesc.DepthOrArraySize = 1;
+	rtDesc.MipLevels = 1;
+	rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rtDesc.SampleDesc.Count = 1;
+	rtDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+	rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> rt0, rt1;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt0)), "create F10 rt0");
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt1)), "create F10 rt1");
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "create F10 RTV heap");
+	const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE rt0H = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE rt1H{ rt0H.ptr + SIZE_T(rtvInc) };
+	ctx.wrappedDevice->CreateRenderTargetView(rt0.Get(), nullptr, rt0H);
+	ctx.wrappedDevice->CreateRenderTargetView(rt1.Get(), nullptr, rt1H);
+
+	D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)), "create F10 SRV heap");
+	const UINT srvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE srvCpu0 = srvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE srvCpu1{ srvCpu0.ptr + SIZE_T(srvInc) };
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+	srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srvDesc.Texture2D.MipLevels = 2;
+	ctx.wrappedDevice->CreateShaderResourceView(texGradDown.Get(), &srvDesc, srvCpu0);
+	srvDesc.Texture2D.MipLevels = 1;
+	ctx.wrappedDevice->CreateShaderResourceView(texSolidGreen.Get(), &srvDesc, srvCpu1);
+
+	D3D12_DESCRIPTOR_RANGE srvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER rootParam{};
+	rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	rootParam.DescriptorTable = { 1, &srvRange };
+	rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{ 1, &rootParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	ParityCheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "serialize F10 RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)),
+		"create F10 RS");
+
+	const char *vsSrc =
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0);\n"
+		"  return float4(p, 0.0, 1.0);\n"
+		"}\n";
+	const char *psDualSrc =
+		"Texture2D<float4> t0 : register(t0);\n"
+		"Texture2D<float4> t1 : register(t1);\n"
+		"struct PsOut { float4 c0 : SV_Target0; float4 c1 : SV_Target1; };\n"
+		"PsOut main() {\n"
+		"  PsOut o;\n"
+		"  o.c0 = t0.Load(int3(0, 0, 0));\n"
+		"  o.c1 = t1.Load(int3(0, 0, 0));\n"
+		"  return o;\n"
+		"}\n";
+	const auto vsBlob = CompileHlsl(vsSrc, "main", "vs_5_0");
+	const auto psDualBlob = CompileHlsl(psDualSrc, "main", "ps_5_0");
+	const uint64_t psDualHash = DX12ModHashShaderBytecode(psDualBlob->GetBufferPointer(), psDualBlob->GetBufferSize());
+	const std::string psHex = HexHash16(psDualHash);
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+	psoDesc.pRootSignature = gfxRs.Get();
+	psoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	psoDesc.PS = { psDualBlob->GetBufferPointer(), psDualBlob->GetBufferSize() };
+	psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	psoDesc.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	psoDesc.SampleMask = UINT_MAX;
+	psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	psoDesc.NumRenderTargets = 2;
+	psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	psoDesc.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	psoDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> psoDual;
+	ParityCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&psoDual)), "create F10 dual RT PSO");
+
+	auto runDualDraw = [&]() {
+		const D3D12_VIEWPORT vp{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+		const D3D12_RECT sc{ 0, 0, 4, 4 };
+		const float black[4] = { 0, 0, 0, 1 };
+		const D3D12_CPU_DESCRIPTOR_HANDLE rts[2] = { rt0H, rt1H };
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rt0H, black, 0, nullptr);
+		ctx.list->ClearRenderTargetView(rt1H, black, 0, nullptr);
+		ctx.list->OMSetRenderTargets(2, rts, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp);
+		ctx.list->RSSetScissorRects(1, &sc);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetPipelineState(psoDual.Get());
+		ID3D12DescriptorHeap *heaps[1] = { srvHeap.Get() };
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+	};
+
+	// --- Part 2: [Filter*] parsing, proxy chaining/cycle rejection, @Filter, ->Format/Confidence, ->HammingDistance ---
+	{
+		std::ofstream(root) <<
+			"[Rendering]\n"
+			"dhash_mip_size = 0\n"
+			"dhash_allow_rehash = 0\n"
+			"[FilterEmpty]\n"
+			"[FilterGrad]\n"
+			"match_dhash = FFFFFFFFFFFFFFFF\n"
+			"match_format = R8G8B8A8_UNORM\n"
+			"match_confidence = 0.9\n"
+			"[FilterNearGrad]\n"
+			"original_dhash = FFFFFFFFFFFFFFF0\n"
+			"original_format = R8G8B8A8_UNORM\n"
+			"match_confidence = 0.85\n"
+			"[FilterNoHash]\n"
+			"match_format = R8G8B8A8_UNORM\n"
+			"[FilterProxyA]\n"
+			"[FilterProxyB]\n"
+			"[ResourceRefGrad]\n"
+			"filename = rep_red.dds\n"
+			"match_dhash = FFFFFFFFFFFFFFFE\n"
+			"match_confidence = 0.95\n"
+			"[PoolRefTex]\n"
+			"type = Texture2D\n"
+			"pool_size = 2\n"
+			"filename = rep_green.dds\n"
+			"match_dhash = 0000FFFF0000FFFF\n"
+			"[Constants]\n"
+			"global $id_empty = 99\n"
+			"global $id_grad = 0\n"
+			"global $fmt_grad = -1\n"
+			"global $conf_grad = 0\n"
+			"global $conf_empty = 0\n"
+			"global $id_pa_after_ref = 0\n"
+			"global $id_pb_chained = 0\n"
+			"global $id_grad_after_cycle = 0\n"
+			"global $id_pa_after_null = 99\n"
+			"global $d_t0_grad = -9\n"
+			"global $d_t0_near = -9\n"
+			"global $d_t0_nohash = -9\n"
+			"global $d_t0_res = -9\n"
+			"global $d_t1_pool = -9\n"
+			"global $d_null = -9\n"
+			"global $d_unbound = -9\n"
+			"global $d_res_filter = -9\n"
+			"global $d_pool_filter = -9\n"
+			"$id_empty = @FilterEmpty\n"
+			"$id_grad = @FilterGrad\n"
+			"$fmt_grad = FilterGrad->Format\n"
+			"$conf_grad = FilterGrad->Confidence\n"
+			"$conf_empty = FilterEmpty->Confidence\n"
+			"FilterProxyA = ref FilterGrad\n"
+			"$id_pa_after_ref = @FilterProxyA\n"
+			"FilterProxyB = ref FilterProxyA\n"
+			"$id_pb_chained = @FilterProxyB\n"
+			"FilterGrad = ref FilterProxyB\n"
+			"$id_grad_after_cycle = @FilterGrad\n"
+			"FilterProxyA = null\n"
+			"$id_pa_after_null = @FilterProxyA\n"
+			"[ShaderOverrideInspect]\n"
+			"hash = " << psHex << "\n"
+			"$d_t0_grad = ps-t0->HammingDistance(FilterGrad)\n"
+			"$d_t0_near = ps-t0->HammingDistance(FilterNearGrad)\n"
+			"$d_t0_nohash = ps-t0->HammingDistance(FilterNoHash)\n"
+			"$d_t0_res = ps-t0->HammingDistance(ResourceRefGrad)\n"
+			"$d_t1_pool = ps-t1->HammingDistance(PoolRefTex[0])\n"
+			"$d_null = null->HammingDistance(FilterGrad)\n"
+			"$d_unbound = ps-t5->HammingDistance(FilterGrad)\n"
+			"$d_res_filter = ResourceRefGrad->HammingDistance(FilterGrad)\n"
+			"$d_pool_filter = PoolRefTex[0]->HammingDistance(FilterGrad)\n";
+
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load F10 Part 2 INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+		runDualDraw();
+
+		std::unordered_map<std::wstring, double> g;
+		Vm::CopyGlobals(&g);
+		ParityRequire(g[L"$id_empty"] == 0.0, "@FilterEmpty == 0");
+		ParityRequire(g[L"$id_grad"] != 0.0, "@FilterGrad != 0");
+		ParityRequire(g[L"$fmt_grad"] == 28.0, "FilterGrad->Format == R8G8B8A8_UNORM (28)");
+		ParityRequire(std::abs(g[L"$conf_grad"] - 0.9) < 0.001, "FilterGrad->Confidence == 0.9");
+		ParityRequire(std::abs(g[L"$conf_empty"] - 0.75) < 0.001, "FilterEmpty->Confidence defaults to 0.75");
+		ParityRequire(g[L"$id_pa_after_ref"] == g[L"$id_grad"], "FilterProxyA = ref FilterGrad shares identity");
+		ParityRequire(g[L"$id_pb_chained"] == g[L"$id_grad"], "FilterProxyB = ref FilterProxyA flattens chain");
+		ParityRequire(g[L"$id_grad_after_cycle"] == g[L"$id_grad"], "FilterGrad = ref FilterProxyB cycle rejected");
+		ParityRequire(g[L"$id_pa_after_null"] == 0.0, "FilterProxyA = null resets identity to 0");
+		ParityRequire(g[L"$d_t0_grad"] == 0.0, "ps-t0->HammingDistance(FilterGrad) == 0");
+		ParityRequire(g[L"$d_t0_near"] == 4.0, "ps-t0->HammingDistance(FilterNearGrad) == 4");
+		ParityRequire(g[L"$d_t0_nohash"] == -1.0, "ps-t0->HammingDistance(FilterNoHash) == -1");
+		ParityRequire(g[L"$d_t0_res"] == 1.0, "ps-t0->HammingDistance(ResourceRefGrad) == 1");
+		ParityRequire(g[L"$d_t1_pool"] == 0.0, "ps-t1->HammingDistance(PoolRefTex[0]) == 0");
+		ParityRequire(g[L"$d_null"] == -2.0, "null->HammingDistance(FilterGrad) == -2");
+		ParityRequire(g[L"$d_unbound"] == -2.0, "ps-t5->HammingDistance(FilterGrad) == -2");
+		ParityRequire(g[L"$d_res_filter"] == 32.0, "ResourceRefGrad (solid red) vs 0xFFFF.. == 32");
+		ParityRequire(g[L"$d_pool_filter"] == 32.0, "PoolRefTex[0] (solid green) vs 0xFFFF.. == 32");
+		ParityRequire(ctx.debugErrorCount == 0, "F10 Part 2 zero D3D12 Debug Layer errors");
+	}
+
+	// --- Part 3a: Format gating, confidence cutoff, multi-candidate Hamming competition + pixel readback ---
+	{
+		std::ofstream(root) <<
+			"[Rendering]\n"
+			"dhash_mip_size = 0\n"
+			"[FilterWrongFmt]\n"
+			"match_dhash = FFFFFFFFFFFFFFFF\n"
+			"match_format = R16G16B16A16_FLOAT\n"
+			"match_confidence = 0.9\n"
+			"[FilterTooStrict]\n"
+			"match_dhash = FFFFFFFFFFFFFFF0\n"
+			"match_format = R8G8B8A8_UNORM\n"
+			"match_confidence = 0.98\n"
+			"[FilterNearGrad]\n"
+			"match_dhash = FFFFFFFFFFFFFFF0\n"
+			"match_format = R8G8B8A8_UNORM\n"
+			"match_confidence = 0.85\n"
+			"[ResourceRefGrad]\n"
+			"filename = rep_red.dds\n"
+			"match_dhash = FFFFFFFFFFFFFFFE\n"
+			"match_confidence = 0.95\n"
+			"[PoolRefTex]\n"
+			"type = Texture2D\n"
+			"pool_size = 2\n"
+			"filename = rep_green.dds\n"
+			"match_dhash = 0000FFFF0000FFFF\n"
+			"[ResourceRed]\n"
+			"filename = rep_red.dds\n"
+			"[ResourceCyan]\n"
+			"filename = rep_cyan.dds\n"
+			"[ResourceYellow]\n"
+			"filename = rep_yellow.dds\n"
+			"[ShaderOverrideCompete]\n"
+			"hash = " << psHex << "\n"
+			"ps-t[FilterWrongFmt] = ResourceCyan\n"
+			"ps-t[FilterTooStrict] = ResourceCyan\n"
+			"ps-t[FilterNearGrad] = ResourceYellow\n"
+			"ps->MatchTextures(ResourceRefGrad) = ResourceRed\n"
+			"ps-t[FilterNearGrad] = ResourceCyan\n"
+			"ps->MatchTextures(PoolRefTex[0]) = ResourceCyan\n";
+
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load F10 Part 3a INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+		runDualDraw();
+
+		const auto px0 = ReadTexturePixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, 0);
+		const auto px1 = ReadTexturePixel(ctx, rt1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, 0);
+		ParityRequire(px0[0] == 255 && px0[1] == 0 && px0[2] == 0 && px0[3] == 255,
+			"Part 3a rt0 pixel is RED (closer MatchTextures dist=1 beats dist=4 and resists later worse match)");
+		ParityRequire(px1[0] == 0 && px1[1] == 255 && px1[2] == 255 && px1[3] == 255,
+			"Part 3a rt1 pixel is CYAN (MatchTextures(PoolRefTex[0]) replaced t1)");
+		ParityRequire(ctx.debugErrorCount == 0, "F10 Part 3a zero D3D12 Debug Layer errors");
+	}
+
+	// --- Part 3b: SnapshotInitialTextures idempotency + RestoreInitialTextures in pre ---
+	{
+		std::ofstream(root) <<
+			"[Rendering]\n"
+			"dhash_mip_size = 0\n"
+			"[Constants]\n"
+			"global $d_matched = -9\n"
+			"global $d_restored = -9\n"
+			"[FilterGrad]\n"
+			"match_dhash = FFFFFFFFFFFFFFFF\n"
+			"match_format = R8G8B8A8_UNORM\n"
+			"[ResourceRed]\n"
+			"filename = rep_red.dds\n"
+			"[ShaderOverrideSnapRestore]\n"
+			"hash = " << psHex << "\n"
+			"run = SnapshotInitialTextures\n"
+			"ps-t[FilterGrad] = ResourceRed\n"
+			"$d_matched = ps-t0->HammingDistance(FilterGrad)\n"
+			"run = SnapshotInitialTextures\n"
+			"run = RestoreInitialTextures\n"
+			"$d_restored = ps-t0->HammingDistance(FilterGrad)\n";
+
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load F10 Part 3b INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+		runDualDraw();
+
+		std::unordered_map<std::wstring, double> g;
+		Vm::CopyGlobals(&g);
+		ParityRequire(g[L"$d_matched"] == 32.0, "Part 3b after match ps-t0 sees RED (dist 32)");
+		ParityRequire(g[L"$d_restored"] == 0.0, "Part 3b after idempotent 2nd snapshot + RestoreInitialTextures ps-t0 sees original gradient (dist 0)");
+		const auto px0 = ReadTexturePixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, 0);
+		ParityRequire(px0[0] == 255 && px0[1] == 255 && px0[2] == 255 && px0[3] == 255,
+			"Part 3b rt0 rendered original texGradDown pixel (255,255,255,255) after pre RestoreInitialTextures");
+		ParityRequire(ctx.debugErrorCount == 0, "F10 Part 3b zero D3D12 Debug Layer errors");
+	}
+
+	// --- Part 3c: Bare run = RestoreOriginalTextures defaults to post phase ---
+	{
+		std::ofstream(root) <<
+			"[Rendering]\n"
+			"dhash_mip_size = 0\n"
+			"[Constants]\n"
+			"global $d_post_restored = -9\n"
+			"[FilterGrad]\n"
+			"match_dhash = FFFFFFFFFFFFFFFF\n"
+			"match_format = R8G8B8A8_UNORM\n"
+			"[ResourceRed]\n"
+			"filename = rep_red.dds\n"
+			"[ShaderOverridePostRestore]\n"
+			"hash = " << psHex << "\n"
+			"ps-t[FilterGrad] = ResourceRed\n"
+			"run = RestoreOriginalTextures\n"
+			"post $d_post_restored = ps-t0->HammingDistance(FilterGrad)\n";
+
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load F10 Part 3c INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+		runDualDraw();
+
+		std::unordered_map<std::wstring, double> g;
+		Vm::CopyGlobals(&g);
+		const auto px0 = ReadTexturePixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, 0);
+		ParityRequire(px0[0] == 255 && px0[1] == 0 && px0[2] == 0 && px0[3] == 255,
+			"Part 3c bare run=RestoreOriginalTextures stays in post so draw still samples RED");
+		ParityRequire(g[L"$d_post_restored"] == 0.0,
+			"Part 3c post phase saw restored original gradient (dist 0)");
+		ParityRequire(ctx.debugErrorCount == 0, "F10 Part 3c zero D3D12 Debug Layer errors");
+	}
+
+	std::ofstream(root) << "[Constants]\n";
+	ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"restore clean state after F10 test");
+	DX12ModRefreshRuntimeStateAfterReload();
+	DX12DHashResetDeviceContext();
+	std::filesystem::remove_all(dir);
+	std::puts("PASS DX12 F10 dHash GPU shader, [Filter*], HammingDistance, MatchTextures & Snapshot/Restore");
+}
+
 } // namespace
 
 bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
@@ -5290,6 +5802,10 @@ bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--identity-getters-reflection-hashes") == 0) {
 		TestIdentityGettersReflectionHashesAndDrawGate(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--dhash-filters-snapshots") == 0) {
+		TestDHashFiltersAndTextureSnapshots(device);
 		return true;
 	}
 	return false;

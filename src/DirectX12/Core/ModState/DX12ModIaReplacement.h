@@ -21,6 +21,31 @@ struct DX12GpuDrawGate
 	UINT64 offset = 0;
 };
 
+struct DX12TextureMatchSlotSnapshot
+{
+	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+	DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
+	D3D12_RESOURCE_STATES fallbackState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	bool hasFallbackState = false;
+	bool wasLocalOverride = false;
+	bool wasNull = false;
+	std::shared_ptr<const DX12TextureView> localView;
+	std::wstring localLabel;
+};
+
+struct DX12TextureMatchCache
+{
+	bool snapshotActive = false;
+	std::array<bool, 128> declared{};
+	std::array<DX12TextureMatchSlotSnapshot, 128> slots{};
+	std::array<uint8_t, 128> bestHammingDistance{};
+
+	DX12TextureMatchCache()
+	{
+		bestHammingDistance.fill(65);
+	}
+};
+
 void RetirePreSkinResourceForCommandList(ID3D12GraphicsCommandList *commandList, IUnknown *resource);
 
 class DX12ModPreSkinProducerSummary
@@ -67,7 +92,8 @@ public:
 		  outputOverride(other.outputOverride),
 		  streamOutputOverride(other.streamOutputOverride),
 		  viewportOverride(other.viewportOverride),
-		  graphicsRootCbvPatches(other.graphicsRootCbvPatches)
+		  graphicsRootCbvPatches(other.graphicsRootCbvPatches),
+		  textureMatchCache(other.textureMatchCache)
 	{
 		for (ID3D12Resource *resource : other.retainedResources)
 			RetainResource(resource);
@@ -98,7 +124,8 @@ public:
 		  outputOverride(std::move(other.outputOverride)),
 		  streamOutputOverride(std::move(other.streamOutputOverride)),
 		  viewportOverride(other.viewportOverride),
-		  graphicsRootCbvPatches(std::move(other.graphicsRootCbvPatches))
+		  graphicsRootCbvPatches(std::move(other.graphicsRootCbvPatches)),
+		  textureMatchCache(std::move(other.textureMatchCache))
 	{
 		other.retainedResources.clear();
 	}
@@ -136,6 +163,7 @@ public:
 		streamOutputOverride = other.streamOutputOverride;
 		viewportOverride = other.viewportOverride;
 		graphicsRootCbvPatches = other.graphicsRootCbvPatches;
+		textureMatchCache = other.textureMatchCache;
 		for (ID3D12Resource *resource : other.retainedResources)
 			RetainResource(resource);
 		for (ID3D12DescriptorHeap *heap : retainedDescriptorHeaps) {
@@ -175,6 +203,7 @@ public:
 		streamOutputOverride = std::move(other.streamOutputOverride);
 		viewportOverride = other.viewportOverride;
 		graphicsRootCbvPatches = std::move(other.graphicsRootCbvPatches);
+		textureMatchCache = std::move(other.textureMatchCache);
 		other.retainedResources.clear();
 		return *this;
 	}
@@ -287,6 +316,7 @@ public:
 		streamOutputOverride.reset();
 		viewportOverride.reset();
 		graphicsRootCbvPatches.clear();
+		textureMatchCache.reset();
 	}
 
 	struct OutputOverrideState
@@ -327,6 +357,7 @@ public:
 	std::shared_ptr<const StreamOutputOverrideState> streamOutputOverride;
 	std::optional<D3D12_VIEWPORT> viewportOverride;
 	std::vector<GraphicsRootCbvPatch> graphicsRootCbvPatches;
+	std::shared_ptr<DX12TextureMatchCache> textureMatchCache;
 
 	std::optional<bool> drawHasOverride;
 	bool skip = false;

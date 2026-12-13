@@ -53,6 +53,14 @@ public:
 		return DX12ReadNamedResourceProperty(inputs ? inputs->Device() : nullptr, nullptr, nullptr, name, iniNamespace, property);
 	}
 
+	static float HammingDistance(const void *context, std::wstring_view targetName, std::wstring_view iniNamespace,
+		std::wstring_view argName, const DrawCallParameters *)
+	{
+		auto *inputs = context ? static_cast<const DX12PresentProgram *>(context)->inputs : nullptr;
+		return DX12EvaluateHammingDistance(inputs ? inputs->Device() : nullptr, nullptr, nullptr, nullptr,
+			targetName, iniNamespace, argName);
+	}
+
 private:
 	DX12PresentProgram &program;
 	const DX12PresentCall &bindings;
@@ -114,6 +122,7 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::LocalVariableAssignment:
 	case Kind::SetShaderConstant:
 	case Kind::SetCommandListProxy:
+	case Kind::SetFilterReference:
 	case Kind::DrawOverlay:
 		return true;
 	case Kind::Run:
@@ -415,6 +424,7 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 		list.vm.resourceContext = program.get();
 		list.vm.resourceDeclared = DX12NamedResourceDeclared;
 		list.vm.resourceProperty = DX12PresentInputs::ResourceProperty;
+		list.vm.hammingDistance = DX12PresentInputs::HammingDistance;
 	}
 	program->frameLimits = std::move(frameLimits);
 	program->lists = std::move(lists);

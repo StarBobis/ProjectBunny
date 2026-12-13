@@ -190,6 +190,12 @@ float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12Graphics
 	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
 	std::wstring_view targetName, std::wstring_view iniNamespace,
 	const migoto::BufferHashQuery &query, const DrawCallParameters *call);
+float DX12EvaluateHammingDistanceForTexture(ID3D12Device *device, ID3D12Resource *texture,
+	DXGI_FORMAT srvFormat, D3D12_RESOURCE_STATES fallbackState, bool hasFallbackState,
+	std::wstring_view iniNamespace, std::wstring_view argName);
+float DX12EvaluateHammingDistance(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
+	std::wstring_view targetName, std::wstring_view iniNamespace, std::wstring_view argName);
 
 bool DX12NamedResourceDeclared(const void *, const std::wstring &name, std::wstring_view iniNamespace, bool matchFormatOnly);
 bool DX12CpuResourceMatchFormatDeclared(const void *, const std::wstring &name, std::wstring_view iniNamespace, bool matchFormatOnly);

@@ -227,7 +227,10 @@ endif
 
 ## 身份标识（`@`）、扩展资源属性与着色器反射
 
-- **`@` 身份标识**：`@Resource名称`、`@Pool名称`、`@Pool名称[i]`、`@vbN`、`@ib`、`@o0`–`@o7`、`@oD`、`@so0`–`@so3`、`@<stage>-tN/cbN/uN` 返回底层 GPU 对象或池根实例的 30 位正浮点指针哈希，可用于判断两个槽或别名是否指向同一底层资源；`@PoolB` 在 `PoolB = ref PoolA` 期间返回 `PoolA` 的根身份，置 `null` 后恢复自身身份；`@null` 或空槽返回 `0`。
+- **`@` 身份标识**：`@Resource名称`、`@Pool名称`、`@Pool名称[i]`、`@Filter名称`、`@vbN`、`@ib`、`@o0`–`@o7`、`@oD`、`@so0`–`@so3`、`@<stage>-tN/cbN/uN` 返回底层 GPU 对象、池根或过滤根实例的 30 位正浮点指针哈希，可用于判断两个槽、别名或代理是否指向同一底层对象；`@PoolB` 在 `PoolB = ref PoolA` 期间返回 `PoolA` 的根身份，`@FilterB` 在 `FilterB = ref FilterA` 期间返回 `FilterA` 的根身份（空过滤器返回 `0`），置 `null` 后恢复自身身份；`@null` 或空槽返回 `0`。
+- **`Filter*` 属性与 `->HammingDistance(...)`**：
+  - `Filter名称->Format` 返回过滤器解析后的 DXGI 格式编号（未指定时为 `0`，无效格式为 `-1`）；`Filter名称->Confidence` 返回 `[0, 1]` 置信度阈值（默认 `0.75`）。
+  - `<target>->HammingDistance(Filter名称 | Resource名称 | Pool名称[i])`（`<target>` 支持 `Resource*`、`Pool[i]`、`*-tN`、`ps-uN`、`cs-uN`、`o0`–`o7`、`oD`、`null`）实时计算或读取缓存的 64 位 GPU dHash 并返回与参考哈希的汉明距离（`0..64`）；目标为空或 `null` 返回 `-2`，目标无法计算 dHash（如缓冲/三维/MSAA/数组纹理）或过滤器未设置 `match_dhash` 返回 `-1`。
 - **`->BindFlags`、`->SourceStride`、`o0`–`o7`/`oD`/`so0`–`so3` 与 `Pool[i]->*`**：
   - `->BindFlags` 返回与 DX11 `D3D11_BIND_*` 兼容的绑定标志掩码（如 `Resource->BindFlags`、`vb0->BindFlags`、`o0->BindFlags`、`oD->BindFlags`），空槽或 `null` 返回 `0`。
   - `->SourceStride` 返回从 `copy vbN`/`ib`/`cbN` 复制到自定义缓冲时保留的源步长；未复制的命名资源返回 `0`，非自定义管线槽返回 `-1`。

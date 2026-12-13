@@ -39,4 +39,15 @@ struct BufferHashQuery {
 	BufferRegionHashKind kind = BufferRegionHashKind::RegionHash;
 	double args[4] = {};
 };
+enum class FilterProperty : std::uint8_t { Identity = 0, Format = 1, Confidence = 2 };
+
+inline unsigned HammingDistance64(std::uint64_t a, std::uint64_t b)
+{
+	if ((a == 0) != (b == 0))
+		return 64u;
+	unsigned distance = 0;
+	for (std::uint64_t bits = a ^ b; bits; bits &= bits - 1)
+		++distance;
+	return distance;
+}
 }

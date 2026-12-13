@@ -300,7 +300,7 @@ Lists CompilePhasedCommandLists(const IniDocument &ini, std::vector<std::wstring
 					}
 				}
 			}
-			(post ? body.post : body.pre).push_back(std::move(action));
+			(post || action.phase == CommandListActionPhase::PostOnly ? body.post : body.pre).push_back(std::move(action));
 		}
 		PruneEmptyCpuBranches(body.pre);
 		PruneEmptyCpuBranches(body.post, true);

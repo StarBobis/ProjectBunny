@@ -46,7 +46,8 @@ global $enabled = 1
 | `[Preset名称]` | 按帧触发/排除的标量覆盖与过渡预设 |
 | `[CommandList名称]` / `[BuiltInCommandList名称]` | 复用命令与内置命令列表 |
 | `[Resource名称]` | 文件资源、占位资源、可写计算缓冲与持久 `RWTexture2D` |
-| `[Pool名称]` | 文件纹理资源池（`ring`、`fifo` 与静态池） |
+| `[Pool名称]` | 通用资源与变量池（`ring`、`fifo`、`static` 与 `spatial` 空间池） |
+| `[Filter名称]` | GPU 感知哈希（dHash）与格式/置信度贴图过滤器，供 `ps-t[Filter*]` 与 `->HammingDistance(...)` 使用 |
 | `[TextureOverride名称]` | 资源与绘制匹配 |
 | `[ShaderOverride名称]` | 按着色器 Hash 匹配 |
 | `[CustomShader名称]` / `[BuiltInCustomShader名称]` | 自定义绘制/计算 |
@@ -141,6 +142,8 @@ additional_foreground_window = My Controller
 | `draw_has_override_slots` | 空 | 为 `draw_has_override` 配置参与检测的绑定槽位列表（支持 `ib`/`vb0..31`/`o0..7`/`oD`/`so0..3` 及 6 阶段 `-t`/`-cb`/`ps-u`/`cs-u` 与区间） |
 | `cache_resource_data` | `none` | 控制允许 `->HashRegion` / `->SpatialHash` 读取的缓冲类别（`none`/`vertex_buffer`/`index_buffer`/`constant_buffer`/`all`，空格分隔；无效项告警并复位为 `none`） |
 | `track_region_hashes` | `0` | 设为 `1` 时启用全部缓冲数据缓存（覆盖 `cache_resource_data` 为 `all`）并放宽 `draw_has_override` 对已绑定 IB/VB 的快速放行 |
+| `dhash_mip_size` | `256` | GPU 感知哈希（dHash）计算优先选取的最小 mip 尺寸（`0` 表示始终使用 mip 0） |
+| `dhash_allow_rehash` | `0` | 设为 `1` 时在纹理经 `CopyTextureRegion`/`CopyResource` 更新后允许重新计算 dHash，默认复用首次哈希缓存 |
 | `mod_runtime_optimizations` | `1` | 运行期等价优化开关（关闭可做诊断对照） |
 | `expression_short_circuit` | `1` | 逻辑表达式 `&&`/`||` 安全短路开关 |
 
