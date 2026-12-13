@@ -3696,6 +3696,799 @@ void TestFullClearAndGpuSyncStore(ID3D12Device *device)
 	std::puts("PASS DX12 F7 full clear (RTV/DSV/UAV/textures/slots) and GPU synchronous store + $Pool[...]");
 }
 
+void TestGeneralPoolsSpatialExpirationPersistence(ID3D12Device *device)
+{
+	using Vm = MigotoCommandVmUtils;
+	ParityGpuContext ctx(device);
+	const auto dir = CreateParityTempDir(L"parity-f8-pools-");
+	const auto root = dir / L"d3dx.ini";
+	const auto userIni = dir / L"d3dx_user.ini";
+	const auto redDds = dir / L"red.dds";
+	const auto blueDds = dir / L"blue.dds";
+	WriteSolidRgba8Dds(redDds, 255, 0, 0, 255);
+	WriteSolidRgba8Dds(blueDds, 0, 0, 255, 255);
+
+	// --- Part 0: Unit verification of shared IniSpatialPool helpers ---
+	{
+		const uint32_t kOrigin = migoto::PackSpatialCellCoords(0.0f, 0.0f, 0.0f, 1.0f);
+		const uint32_t kWrap = migoto::PackSpatialCellCoords(4095.0f, 0.0f, 0.0f, 1.0f);
+		const uint32_t kMid = migoto::PackSpatialCellCoords(2048.0f, 0.0f, 0.0f, 1.0f);
+		const uint32_t kPos = migoto::PackSpatialCellCoords(100.0f, 12.0f, 3000.0f, 1.0f);
+		const auto uPos = migoto::UnpackSpatialCellCoords(kPos);
+		ParityRequire(uPos.x == 100 && uPos.y == 12 && uPos.z == 3000, "spatial pack/unpack round-trip");
+		ParityRequire(migoto::SpatialDistanceChebyshev(
+			migoto::UnpackSpatialCellCoords(kOrigin), migoto::UnpackSpatialCellCoords(kWrap)) == 1u,
+			"spatial toroidal wrap 4095->0 has Chebyshev distance 1");
+		ParityRequire(migoto::SpatialDistanceChebyshev(
+			migoto::UnpackSpatialCellCoords(kOrigin), migoto::UnpackSpatialCellCoords(kMid)) == 2048u,
+			"spatial toroidal max X distance is 2048");
+		ParityRequire(migoto::GetSpatialReuseRadius(2, 1.0f / 120.0f) == 2u, "spatial radius at 120 FPS stays base");
+		ParityRequire(migoto::GetSpatialReuseRadius(2, 1.0f / 60.0f) == 4u, "spatial radius at 60 FPS doubles");
+		ParityRequire(migoto::GetSpatialReuseRadius(2, 1.0f / 240.0f) == 1u, "spatial radius at 240 FPS scales to 1");
+		ParityRequire(migoto::GetSpatialReuseRadius(UINT32_MAX, (std::numeric_limits<float>::max)()) == 2048u,
+			"spatial radius saturates at toroidal max 2048");
+		ParityRequire(migoto::GetSpatialReuseRadius(2, 0.0f) == 0u &&
+			migoto::GetSpatialReuseRadius(2, -1.0f) == 0u &&
+			migoto::GetSpatialReuseRadius(2, std::numeric_limits<float>::quiet_NaN()) == 0u &&
+			migoto::GetSpatialReuseRadius(2, std::numeric_limits<float>::infinity()) == 0u,
+			"spatial radius guards zero/negative/NaN/Inf frame time");
+	}
+
+	// Compile shaders shared across F8 GPU parts
+	const auto vsFs = CompileHlsl(
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0, 1);\n"
+		"}\n", "main", "vs_5_0");
+	const auto vsVbColor = CompileHlsl(
+		"struct VSIn { float4 col : COLOR0; uint id : SV_VertexID; };\n"
+		"struct VSOut { float4 pos : SV_Position; float4 col : COLOR0; };\n"
+		"VSOut main(VSIn i) {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  VSOut o; o.pos = float4(p[i.id], 0, 1); o.col = i.col; return o;\n"
+		"}\n", "main", "vs_5_0");
+	const auto psPassCol = CompileHlsl(
+		"float4 main(float4 pos : SV_Position, float4 col : COLOR0) : SV_Target { return col; }\n",
+		"main", "ps_5_0");
+	const auto psGreen = CompileHlsl("float4 main() : SV_Target { return float4(0,1,0,1); }\n", "main", "ps_5_0");
+	const auto psBlue = CompileHlsl("float4 main() : SV_Target { return float4(0,0,1,1); }\n", "main", "ps_5_0");
+	const auto psSampleT0 = CompileHlsl(
+		"Texture2D<float4> t0 : register(t0);\n"
+		"float4 main() : SV_Target { return t0.Load(int3(0,0,0)); }\n", "main", "ps_5_0");
+	const auto psTriggerA = CompileHlsl("float4 main() : SV_Target { return float4(0.11,0.22,0.33,1); }\n", "main", "ps_5_0");
+	const auto psTriggerB = CompileHlsl("float4 main() : SV_Target { return float4(0.44,0.55,0.66,1); }\n", "main", "ps_5_0");
+	const auto psTriggerC = CompileHlsl("float4 main() : SV_Target { return float4(0.77,0.88,0.11,1); }\n", "main", "ps_5_0");
+	const auto psTriggerD = CompileHlsl("float4 main() : SV_Target { return float4(0.21,0.31,0.41,1); }\n", "main", "ps_5_0");
+	const auto psSamplePool0 = CompileHlsl(
+		"Texture2D<float4> t0 : register(t0);\n"
+		"float4 main() : SV_Target { return t0.Load(int3(0,0,0)) + float4(0,0,0,0.01); }\n", "main", "ps_5_0");
+	const auto psSamplePool1 = CompileHlsl(
+		"Texture2D<float4> t0 : register(t0);\n"
+		"float4 main() : SV_Target { return t0.Load(int3(0,0,0)) + float4(0,0,0,0.02); }\n", "main", "ps_5_0");
+	const auto psVb0 = CompileHlsl(
+		"float4 main(float4 pos : SV_Position, float4 col : COLOR0) : SV_Target { return col + float4(0,0,0,0.01); }\n",
+		"main", "ps_5_0");
+	const auto psVb1 = CompileHlsl(
+		"float4 main(float4 pos : SV_Position, float4 col : COLOR0) : SV_Target { return col + float4(0,0,0,0.02); }\n",
+		"main", "ps_5_0");
+
+	const auto csWriteA = CompileHlsl(
+		"RWStructuredBuffer<float> u0 : register(u0);\n"
+		"[numthreads(1,1,1)] void main() { u0[0] = 111.5; u0[1] = 1.0; }\n", "main", "cs_5_0");
+	const auto csWriteB = CompileHlsl(
+		"RWStructuredBuffer<float> u0 : register(u0);\n"
+		"[numthreads(1,1,1)] void main() { u0[0] = 222.25; u0[1] = 2.0; }\n", "main", "cs_5_0");
+	const auto csSumSrvs = CompileHlsl(
+		"StructuredBuffer<float> t0 : register(t0);\n"
+		"StructuredBuffer<float> t1 : register(t1);\n"
+		"RWStructuredBuffer<float> u0 : register(u0);\n"
+		"[numthreads(1,1,1)] void main() { u0[0] = t0[0] + t1[0]; }\n", "main", "cs_5_0");
+	auto writeCso = [](const std::filesystem::path &path, ID3DBlob *blob) {
+		std::ofstream out(path, std::ios::binary);
+		out.write(static_cast<const char *>(blob->GetBufferPointer()), static_cast<std::streamsize>(blob->GetBufferSize()));
+		ParityRequire(out.good(), "write F8 cso file");
+	};
+	writeCso(dir / L"cs_write_a.cso", csWriteA.Get());
+	writeCso(dir / L"cs_write_b.cso", csWriteB.Get());
+	writeCso(dir / L"cs_sum_srvs.cso", csSumSrvs.Get());
+
+	const uint64_t psGreenHash = DX12ModHashShaderBytecode(psGreen->GetBufferPointer(), psGreen->GetBufferSize());
+	const uint64_t psBlueHash = DX12ModHashShaderBytecode(psBlue->GetBufferPointer(), psBlue->GetBufferSize());
+	const uint64_t psTriggerAHash = DX12ModHashShaderBytecode(psTriggerA->GetBufferPointer(), psTriggerA->GetBufferSize());
+	const uint64_t psTriggerBHash = DX12ModHashShaderBytecode(psTriggerB->GetBufferPointer(), psTriggerB->GetBufferSize());
+	const uint64_t psTriggerCHash = DX12ModHashShaderBytecode(psTriggerC->GetBufferPointer(), psTriggerC->GetBufferSize());
+	const uint64_t psTriggerDHash = DX12ModHashShaderBytecode(psTriggerD->GetBufferPointer(), psTriggerD->GetBufferSize());
+	const uint64_t psSamplePool0Hash = DX12ModHashShaderBytecode(psSamplePool0->GetBufferPointer(), psSamplePool0->GetBufferSize());
+	const uint64_t psSamplePool1Hash = DX12ModHashShaderBytecode(psSamplePool1->GetBufferPointer(), psSamplePool1->GetBufferSize());
+	const uint64_t psVb0Hash = DX12ModHashShaderBytecode(psVb0->GetBufferPointer(), psVb0->GetBufferSize());
+	const uint64_t psVb1Hash = DX12ModHashShaderBytecode(psVb1->GetBufferPointer(), psVb1->GetBufferSize());
+
+	// Graphics root signature: slot 0 = SRV table (t0)
+	D3D12_DESCRIPTOR_RANGE srvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER gfxParam{};
+	gfxParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	gfxParam.DescriptorTable = { 1, &srvRange };
+	D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{ 1, &gfxParam, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+	ComPtr<ID3DBlob> sigBlob, errBlob;
+	ParityCheckHr(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob), "serialize F8 gfx RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)),
+		"create F8 gfx RS");
+
+	auto makePso = [&](ID3DBlob *vs, ID3DBlob *ps, bool withVb = false) {
+		D3D12_INPUT_ELEMENT_DESC vbElem{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+		d.pRootSignature = gfxRs.Get();
+		d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+		d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+		if (withVb)
+			d.InputLayout = { &vbElem, 1 };
+		d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		d.SampleMask = UINT_MAX;
+		d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		d.NumRenderTargets = 1;
+		d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+		d.SampleDesc.Count = 1;
+		ComPtr<ID3D12PipelineState> pso;
+		ParityCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)), "create F8 PSO");
+		return pso;
+	};
+	const auto psoGreen = makePso(vsFs.Get(), psGreen.Get());
+	const auto psoBlue = makePso(vsFs.Get(), psBlue.Get());
+	const auto psoTriggerA = makePso(vsFs.Get(), psTriggerA.Get());
+	const auto psoTriggerB = makePso(vsFs.Get(), psTriggerB.Get());
+	const auto psoTriggerC = makePso(vsFs.Get(), psTriggerC.Get());
+	const auto psoTriggerD = makePso(vsFs.Get(), psTriggerD.Get());
+	const auto psoSamplePool0 = makePso(vsFs.Get(), psSamplePool0.Get());
+	const auto psoSamplePool1 = makePso(vsFs.Get(), psSamplePool1.Get());
+	const auto psoVb0 = makePso(vsVbColor.Get(), psVb0.Get(), true);
+	const auto psoVb1 = makePso(vsVbColor.Get(), psVb1.Get(), true);
+
+	D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0 };
+	D3D12_RESOURCE_DESC rtDesc{};
+	rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rtDesc.Width = 4;
+	rtDesc.Height = 4;
+	rtDesc.DepthOrArraySize = 1;
+	rtDesc.MipLevels = 1;
+	rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rtDesc.SampleDesc.Count = 1;
+	rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> rtMain, rtAux, dummySrvTex;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtMain)), "F8 rtMain");
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtAux)), "F8 rtAux");
+	rtDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&dummySrvTex)), "F8 dummySrvTex");
+
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "F8 rtvHeap");
+	const UINT rtvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtv1{ rtv0.ptr + SIZE_T(rtvInc) };
+	ctx.wrappedDevice->CreateRenderTargetView(rtMain.Get(), nullptr, rtv0);
+	ctx.wrappedDevice->CreateRenderTargetView(rtAux.Get(), nullptr, rtv1);
+
+	D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)), "F8 srvHeap");
+	ctx.wrappedDevice->CreateShaderResourceView(dummySrvTex.Get(), nullptr, srvHeap->GetCPUDescriptorHandleForHeapStart());
+	ID3D12DescriptorHeap *srvHeaps[] = { srvHeap.Get() };
+
+	const D3D12_VIEWPORT vp4{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+	const D3D12_RECT scissor4{ 0, 0, 4, 4 };
+	const float black[4] = { 0, 0, 0, 1 };
+
+	const auto savedTiming = Vm::frameTiming.load(std::memory_order_acquire);
+
+	// --- Part 1: General Resource Pools (RWStructuredBuffer UAV, RT Texture2D, VB Buffer, Range Copy) ---
+	{
+		Vm::frameTiming.store({ 1.0f, 1.0f / 60.0f, 60.0f, 1.0f }, std::memory_order_release);
+		std::ofstream(root) <<
+			"[Constants]\n"
+			"global $u0 = 0\n"
+			"global $u1 = 0\n"
+			"global $sum = 0\n"
+			"global $u0_cleared = 0\n"
+			"[ResourceSumOut]\n"
+			"type = RWStructuredBuffer\n"
+			"stride = 4\n"
+			"byte_width = 16\n"
+			"[ResourceGreenVb]\n"
+			"type = Buffer\n"
+			"stride = 16\n"
+			"data = R32G32B32A32_FLOAT 0 1 0 1 0 1 0 1 0 1 0 1\n"
+			"[PoolUav]\n"
+			"type = RWStructuredBuffer\n"
+			"stride = 4\n"
+			"byte_width = 16\n"
+			"pool_index_type = ring\n"
+			"pool_size = 3\n"
+			"pool_lazy_initialization = 0\n"
+			"[PoolCopyDst]\n"
+			"type = RWStructuredBuffer\n"
+			"stride = 4\n"
+			"byte_width = 16\n"
+			"pool_index_type = ring\n"
+			"pool_size = 2\n"
+			"[PoolRt]\n"
+			"type = Texture2D\n"
+			"width = 4\n"
+			"height = 4\n"
+			"format = R8G8B8A8_UNORM\n"
+			"bind_flags = render_target shader_resource\n"
+			"pool_index_type = ring\n"
+			"pool_size = 2\n"
+			"[PoolVb]\n"
+			"type = Buffer\n"
+			"stride = 16\n"
+			"pool_index_type = ring\n"
+			"pool_size = 2\n"
+			"data = R32G32B32A32_FLOAT 1 0 0 1 1 0 0 1 1 0 0 1\n"
+			"[CustomShaderWriteA]\n"
+			"cs = cs_write_a.cso\n"
+			"cs-u0 = PoolUav[0]\n"
+			"dispatch = 1, 1, 1\n"
+			"[CustomShaderWriteB]\n"
+			"cs = cs_write_b.cso\n"
+			"cs-u0 = PoolUav[1]\n"
+			"dispatch = 1, 1, 1\n"
+			"[CustomShaderSumCopy]\n"
+			"cs = cs_sum_srvs.cso\n"
+			"cs-t0 = PoolCopyDst[0]\n"
+			"cs-t1 = PoolCopyDst[1]\n"
+			"cs-u0 = ResourceSumOut\n"
+			"dispatch = 1, 1, 1\n"
+			"[ShaderOverrideWritePools]\n"
+			"hash = " << HexHash16(psTriggerAHash) << "\n"
+			"run = CustomShaderWriteA\n"
+			"run = CustomShaderWriteB\n"
+			"PoolVb[1] = ref ResourceGreenVb\n"
+			"handling = skip\n"
+			"[ShaderOverrideStoreAndRangeCopy]\n"
+			"hash = " << HexHash16(psTriggerBHash) << "\n"
+			"store = $u0, PoolUav[0], 0\n"
+			"store = $u1, PoolUav[1], 0\n"
+			"PoolCopyDst[0:1] = copy PoolUav[0:1]\n"
+			"run = CustomShaderSumCopy\n"
+			"handling = skip\n"
+			"[ShaderOverrideClearPoolUav]\n"
+			"hash = " << HexHash16(psTriggerCHash) << "\n"
+			"store = $sum, ResourceSumOut, 0\n"
+			"clear = PoolUav[0] int 0x43480000\n"
+			"handling = skip\n"
+			"[ShaderOverrideReadCleared]\n"
+			"hash = " << HexHash16(psTriggerDHash) << "\n"
+			"store = $u0_cleared, PoolUav[0], 0\n"
+			"handling = skip\n"
+			"[ShaderOverrideRt0]\n"
+			"hash = " << HexHash16(psGreenHash) << "\n"
+			"o0 = PoolRt[0]\n"
+			"[ShaderOverrideRt1]\n"
+			"hash = " << HexHash16(psBlueHash) << "\n"
+			"o0 = PoolRt[1]\n"
+			"[ShaderOverrideSampleRt0]\n"
+			"hash = " << HexHash16(psSamplePool0Hash) << "\n"
+			"ps-t0 = PoolRt[0]\n"
+			"[ShaderOverrideSampleRt1]\n"
+			"hash = " << HexHash16(psSamplePool1Hash) << "\n"
+			"ps-t0 = PoolRt[1]\n"
+			"[ShaderOverrideVb0]\n"
+			"hash = " << HexHash16(psVb0Hash) << "\n"
+			"vb0 = PoolVb[0]\n"
+			"[ShaderOverrideVb1]\n"
+			"hash = " << HexHash16(psVb1Hash) << "\n"
+			"vb0 = PoolVb[1]\n";
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"load F8 Part 1 general resource pools INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+
+		// CL 1: Populate PoolUav[0..1], PoolVb[1]=ref, render GREEN->PoolRt[0] and BLUE->PoolRt[1]
+		ctx.Reset();
+		ctx.list->SetDescriptorHeaps(1, srvHeaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->SetPipelineState(psoTriggerA.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->SetPipelineState(psoGreen.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->SetPipelineState(psoBlue.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		// CL 2: store PoolUav[0..1], PoolCopyDst[0:1] = copy PoolUav[0:1], dispatch sum CS, sample PoolRt[0..1]
+		ctx.Reset();
+		ctx.list->SetDescriptorHeaps(1, srvHeaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->SetPipelineState(psoTriggerB.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->SetPipelineState(psoSamplePool0.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->SetPipelineState(psoSamplePool1.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto pxRt0 = ReadTexturePixel(ctx, rtMain.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		const auto pxRt1 = ReadTexturePixel(ctx, rtAux.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		ParityRequire(pxRt0[0] == 0 && pxRt0[1] == 255 && pxRt0[2] == 0, "PoolRt[0] rendered and sampled GREEN");
+		ParityRequire(pxRt1[0] == 0 && pxRt1[1] == 0 && pxRt1[2] == 255, "PoolRt[1] rendered and sampled BLUE");
+
+		// CL 3: store sum, clear PoolUav[0], render using PoolVb[0] (RED) and PoolVb[1] (GREEN)
+		ctx.Reset();
+		ctx.list->SetDescriptorHeaps(1, srvHeaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->SetPipelineState(psoTriggerC.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->SetPipelineState(psoVb0.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->SetPipelineState(psoVb1.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto pxVb0 = ReadTexturePixel(ctx, rtMain.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		const auto pxVb1 = ReadTexturePixel(ctx, rtAux.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		ParityRequire(pxVb0[0] == 255 && pxVb0[1] == 0 && pxVb0[2] == 0, "PoolVb[0] inline data rendered RED");
+		ParityRequire(pxVb1[0] == 0 && pxVb1[1] == 255 && pxVb1[2] == 0, "PoolVb[1] = ref ResourceGreenVb rendered GREEN");
+
+		// CL 4: store cleared PoolUav[0]
+		ctx.Reset();
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->SetPipelineState(psoTriggerD.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		Vm::State vm;
+		ParityRequire(std::fabs(vm.Evaluate(L"$u0") - 111.5) < 1e-4, "PoolUav[0] store == 111.5");
+		ParityRequire(std::fabs(vm.Evaluate(L"$u1") - 222.25) < 1e-4, "PoolUav[1] store == 222.25");
+		ParityRequire(std::fabs(vm.Evaluate(L"$sum") - 333.75) < 1e-4, "PoolCopyDst[0:1] = copy PoolUav[0:1] summed to 333.75");
+		ParityRequire(std::fabs(vm.Evaluate(L"$u0_cleared") - 200.0) < 1e-4, "clear = PoolUav[0] int 0x43480000 wrote 200.0");
+		ParityRequire(ctx.debugErrorCount == 0, "F8 Part 1 produced zero D3D12 Debug Layer errors");
+	}
+
+	// --- Part 2: Variable Pools, pre/post, Element-Type Switch Reset, & pool_persist_variables ---
+	{
+		std::error_code ec;
+		std::filesystem::remove(userIni, ec);
+		Vm::frameTiming.store({ 2.0f, 1.0f / 60.0f, 60.0f, 2.0f }, std::memory_order_release);
+		std::ofstream(root) <<
+			"[Include]\n"
+			"user_config = d3dx_user.ini\n"
+			"[Constants]\n"
+			"global $pre_seen = 0\n"
+			"global $post_seen = 0\n"
+			"global $v0_seen = 0\n"
+			"global $sw_reset_before = 0\n"
+			"global $sw_reset_after = 0\n"
+			"global $sw_keep_after = 0\n"
+			"global $p0 = 0\n"
+			"global $p1 = 0\n"
+			"global $p2 = 0\n"
+			"global $pfifo = 0\n"
+			"[ResourceBlueTex]\n"
+			"filename = blue.dds\n"
+			"[PoolVars]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 4\n"
+			"pool_variable_default_value = -5.0\n"
+			"filename = red.dds\n"
+			"[PoolSwitchReset]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 2\n"
+			"pool_element_type_switch_reset = 1\n"
+			"pool_variable_default_value = -9.0\n"
+			"filename = red.dds\n"
+			"[PoolSwitchKeep]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 2\n"
+			"pool_element_type_switch_reset = 0\n"
+			"pool_variable_default_value = -9.0\n"
+			"filename = red.dds\n"
+			"[PoolPersist]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 3\n"
+			"pool_variable_default_value = -2.0\n"
+			"pool_persist_variables = 1\n"
+			"filename = red.dds\n"
+			"[PoolFifoNoPersist]\n"
+			"pool_index_type = fifo\n"
+			"pool_size = 3\n"
+			"pool_variable_default_value = -4.0\n"
+			"pool_persist_variables = 1\n"
+			"filename = red.dds\n"
+			"[ShaderOverrideVars]\n"
+			"hash = " << HexHash16(psTriggerAHash) << "\n"
+			"$PoolVars[0] = 42.5\n"
+			"pre $PoolVars[1] = 10\n"
+			"$pre_seen = $PoolVars[1]\n"
+			"post $PoolVars[1] = $PoolVars[1] + 5\n"
+			"$PoolSwitchReset[0] = 77\n"
+			"$sw_reset_before = $PoolSwitchReset[0]\n"
+			"PoolSwitchReset[0] = ref ResourceBlueTex\n"
+			"$sw_reset_after = $PoolSwitchReset[0]\n"
+			"$PoolSwitchKeep[0] = 77\n"
+			"PoolSwitchKeep[0] = ref ResourceBlueTex\n"
+			"$sw_keep_after = $PoolSwitchKeep[0]\n"
+			"$PoolPersist[0] = 123.5\n"
+			"$PoolPersist[2] = -45.25\n"
+			"$PoolFifoNoPersist[7] = 88.0\n"
+			"handling = skip\n"
+			"[Present]\n"
+			"$v0_seen = $PoolVars[0]\n"
+			"$post_seen = $PoolVars[1]\n"
+			"$p0 = $PoolPersist[0]\n"
+			"$p1 = $PoolPersist[1]\n"
+			"$p2 = $PoolPersist[2]\n"
+			"$pfifo = $PoolFifoNoPersist[7]\n";
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"load F8 Part 2 variable pools & persistence INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+
+		ctx.Reset();
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->SetPipelineState(psoTriggerA.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		DX12PresentCall presentCall;
+		DX12ModRunPresentPhase(nullptr, presentCall, false);
+		Vm::State vm;
+		ParityRequire(std::fabs(vm.Evaluate(L"$v0_seen") - 42.5) < 1e-4, "$PoolVars[0] == 42.5");
+		ParityRequire(std::fabs(vm.Evaluate(L"$pre_seen") - 10.0) < 1e-4, "pre $PoolVars[1] == 10");
+		ParityRequire(std::fabs(vm.Evaluate(L"$post_seen") - 15.0) < 1e-4, "post $PoolVars[1] == 15");
+		ParityRequire(std::fabs(vm.Evaluate(L"$sw_reset_before") - 77.0) < 1e-4, "$PoolSwitchReset[0] before ref == 77");
+		ParityRequire(std::fabs(vm.Evaluate(L"$sw_reset_after") - (-9.0)) < 1e-4,
+			"pool_element_type_switch_reset=1 reset variable to -9.0 on resource ref");
+		ParityRequire(std::fabs(vm.Evaluate(L"$sw_keep_after") - 77.0) < 1e-4,
+			"pool_element_type_switch_reset=0 kept variable 77 on resource ref");
+		ParityRequire(std::fabs(vm.Evaluate(L"$p0") - 123.5) < 1e-4 &&
+			std::fabs(vm.Evaluate(L"$p1") - (-2.0)) < 1e-4 &&
+			std::fabs(vm.Evaluate(L"$p2") - (-45.25)) < 1e-4 &&
+			std::fabs(vm.Evaluate(L"$pfifo") - 88.0) < 1e-4,
+			"persisted ring pool and fifo pool values before save");
+
+		DX12ModSavePersistStateOnExit();
+		std::ifstream userIn(userIni, std::ios::binary);
+		ParityRequire(userIn.good(), "d3dx_user.ini written for pool_persist_variables");
+		const std::string userText((std::istreambuf_iterator<char>(userIn)), std::istreambuf_iterator<char>());
+		ParityRequire(userText.find("$poolpersist[0]") != std::string::npos &&
+			userText.find("$poolpersist[2]") != std::string::npos,
+			"d3dx_user.ini contains persisted ring pool slots");
+		ParityRequire(userText.find("$poolfifonopersist") == std::string::npos,
+			"fifo pool with pool_persist_variables=1 was not persisted");
+
+		// Reload (F10) and verify persisted ring pool slots survived while FIFO reset
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"reload F8 Part 2 after d3dx_user.ini save");
+		DX12ModRefreshRuntimeStateAfterReload();
+		DX12ModRunPresentPhase(nullptr, presentCall, false);
+		Vm::State vmReload;
+		ParityRequire(std::fabs(vmReload.Evaluate(L"$p0") - 123.5) < 1e-4, "$PoolPersist[0] survived reload (123.5)");
+		ParityRequire(std::fabs(vmReload.Evaluate(L"$p1") - (-2.0)) < 1e-4, "$PoolPersist[1] stayed default (-2.0)");
+		ParityRequire(std::fabs(vmReload.Evaluate(L"$p2") - (-45.25)) < 1e-4, "$PoolPersist[2] survived reload (-45.25)");
+		ParityRequire(std::fabs(vmReload.Evaluate(L"$pfifo") - (-4.0)) < 1e-4, "$PoolFifoNoPersist[7] reset to default (-4.0)");
+		std::filesystem::remove(userIni, ec);
+	}
+
+	// --- Part 3 & 4: Spatial Index, Expiration & ->LastFrame ---
+	{
+		const float k100 = migoto::UInt32BitsToFloat(migoto::PackSpatialCellCoords(100.0f, 0.0f, 0.0f, 1.0f));
+		const float k102 = migoto::UInt32BitsToFloat(migoto::PackSpatialCellCoords(102.0f, 0.0f, 0.0f, 1.0f));
+		const float k104 = migoto::UInt32BitsToFloat(migoto::PackSpatialCellCoords(104.0f, 0.0f, 0.0f, 1.0f));
+		const float k106 = migoto::UInt32BitsToFloat(migoto::PackSpatialCellCoords(106.0f, 0.0f, 0.0f, 1.0f));
+		const float k4095 = migoto::UInt32BitsToFloat(migoto::PackSpatialCellCoords(4095.0f, 0.0f, 0.0f, 1.0f));
+		const float k0 = migoto::UInt32BitsToFloat(migoto::PackSpatialCellCoords(0.0f, 0.0f, 0.0f, 1.0f));
+
+		std::ofstream(root) <<
+			"[Constants]\n"
+			"global $step = 0\n"
+			"global $key_a = 0\n"
+			"global $key_b = 0\n"
+			"global $key_c = 0\n"
+			"global $key_d = 0\n"
+			"global $key_w = 0\n"
+			"global $key_z = 0\n"
+			"global $sp_hit2 = 0\n"
+			"global $sp_miss4 = 0\n"
+			"global $sp_miss4_idx = 0\n"
+			"global $sp_rekey_hit = 0\n"
+			"global $sp_hit4_60 = 0\n"
+			"global $sp_wrap = 0\n"
+			"global $exp_lf_init = 0\n"
+			"global $fifo_lf_miss = 0\n"
+			"global $fifo_idx_miss = 0\n"
+			"global $exp_lf_w = 0\n"
+			"global $exp_val_13 = 0\n"
+			"global $exp_val_14 = 0\n"
+			"global $exp_lf_14 = 0\n"
+			"global $ref_lf_12 = 0\n"
+			"global $ref_val_15 = 0\n"
+			"global $ref_val_19 = 0\n"
+			"global $ref_lf_19 = 0\n"
+			"[PoolSpat]\n"
+			"pool_index_type = spatial\n"
+			"pool_spatial_radius = 2\n"
+			"pool_size = 4\n"
+			"pool_variable_default_value = -3.0\n"
+			"filename = red.dds\n"
+			"[PoolExp]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 2\n"
+			"pool_expiration_timeout_frames = 3\n"
+			"pool_expiration_reset_elements = 1\n"
+			"pool_expiration_refresh_on_read = 0\n"
+			"pool_variable_default_value = -1.0\n"
+			"filename = red.dds\n"
+			"[PoolRef]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 2\n"
+			"pool_expiration_timeout_frames = 3\n"
+			"pool_expiration_reset_elements = 1\n"
+			"pool_expiration_refresh_on_read = 1\n"
+			"pool_variable_default_value = -1.0\n"
+			"filename = red.dds\n"
+			"[PoolFifoLf]\n"
+			"pool_index_type = fifo\n"
+			"pool_size = 2\n"
+			"pool_allocate_slot_on_missing = 0\n"
+			"filename = red.dds\n"
+			"[Present]\n"
+			"if $step == 1\n"
+			"  $PoolSpat[$key_a] = 55.0\n"
+			"  $sp_miss4 = $PoolSpat[$key_c]\n"
+			"  $sp_miss4_idx = #PoolSpat[$key_c]\n"
+			"  $sp_hit2 = $PoolSpat[$key_b]\n"
+			"  $sp_rekey_hit = $PoolSpat[$key_c]\n"
+			"  $PoolSpat[$key_w] = 88.0\n"
+			"  $sp_wrap = $PoolSpat[$key_z]\n"
+			"elif $step == 2\n"
+			"  $sp_hit4_60 = $PoolSpat[$key_d]\n"
+			"elif $step == 10\n"
+			"  $exp_lf_init = PoolExp[0]->LastFrame\n"
+			"  $fifo_lf_miss = PoolFifoLf[42]->LastFrame\n"
+			"  $fifo_idx_miss = #PoolFifoLf[42]\n"
+			"  $PoolExp[0] = 99.0\n"
+			"  $PoolRef[0] = 77.0\n"
+			"  $exp_lf_w = PoolExp[0]->LastFrame\n"
+			"elif $step == 12\n"
+			"  $ref_lf_12 = PoolRef[0]->LastFrame\n"
+			"elif $step == 13\n"
+			"  $exp_val_13 = $PoolExp[0]\n"
+			"elif $step == 14\n"
+			"  $exp_val_14 = $PoolExp[0]\n"
+			"  $exp_lf_14 = PoolExp[0]->LastFrame\n"
+			"elif $step == 15\n"
+			"  $ref_val_15 = $PoolRef[0]\n"
+			"elif $step == 19\n"
+			"  $ref_lf_19 = PoolRef[0]->LastFrame\n"
+			"  $ref_val_19 = $PoolRef[0]\n"
+			"endif\n";
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"load F8 Part 3/4 spatial & expiration INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+
+		Vm::SetGlobal(L"$key_a", k100);
+		Vm::SetGlobal(L"$key_b", k102);
+		Vm::SetGlobal(L"$key_c", k104);
+		Vm::SetGlobal(L"$key_d", k106);
+		Vm::SetGlobal(L"$key_w", k4095);
+		Vm::SetGlobal(L"$key_z", k0);
+
+		DX12PresentCall presentCall;
+		// Spatial at 120 FPS (radius 2)
+		Vm::frameTiming.store({ 1.0f, 1.0f / 120.0f, 120.0f, 100.0f }, std::memory_order_release);
+		Vm::SetGlobal(L"$step", 1.0);
+		DX12ModRunPresentPhase(nullptr, presentCall, false);
+		// Spatial at 60 FPS (radius scales to 4; key_c was rekeyed at 104, so 106 is within radius, wait: let's test key 108 = dist 4!)
+		Vm::SetGlobal(L"$key_d", migoto::UInt32BitsToFloat(migoto::PackSpatialCellCoords(108.0f, 0.0f, 0.0f, 1.0f)));
+		Vm::frameTiming.store({ 1.02f, 1.0f / 60.0f, 60.0f, 101.0f }, std::memory_order_release);
+		Vm::SetGlobal(L"$step", 2.0);
+		DX12ModRunPresentPhase(nullptr, presentCall, false);
+
+		// Expiration steps at frames 10, 12, 13, 14, 15, 19
+		for (const int f : { 10, 12, 13, 14, 15, 19 }) {
+			Vm::frameTiming.store({ float(f) / 60.0f, 1.0f / 60.0f, 60.0f, float(f) }, std::memory_order_release);
+			Vm::SetGlobal(L"$step", double(f));
+			DX12ModRunPresentPhase(nullptr, presentCall, false);
+		}
+
+		Vm::State vm;
+		ParityRequire(std::fabs(vm.Evaluate(L"$sp_miss4") - (-3.0)) < 1e-4 &&
+			std::fabs(vm.Evaluate(L"$sp_miss4_idx") - (-1.0)) < 1e-4,
+			"spatial miss at dist 4 (120 FPS) returns default and -1 index");
+		ParityRequire(std::fabs(vm.Evaluate(L"$sp_hit2") - 55.0) < 1e-4, "spatial hit at dist 2 (120 FPS)");
+		ParityRequire(std::fabs(vm.Evaluate(L"$sp_rekey_hit") - 55.0) < 1e-4,
+			"spatial neighbor hit rekeyed slot 100->102 so 104 now hits within dist 2");
+		ParityRequire(std::fabs(vm.Evaluate(L"$sp_hit4_60") - 55.0) < 1e-4,
+			"spatial hit at dist 4 (104->108) when 60 FPS doubles radius");
+		ParityRequire(std::fabs(vm.Evaluate(L"$sp_wrap") - 88.0) < 1e-4, "spatial toroidal wrap 4095->0 hit");
+		ParityRequire(std::fabs(vm.Evaluate(L"$exp_lf_init") - (-1.0)) < 1e-4, "unwritten ring slot ->LastFrame == -1");
+		ParityRequire(std::fabs(vm.Evaluate(L"$fifo_lf_miss") - 0.0) < 1e-4 &&
+			std::fabs(vm.Evaluate(L"$fifo_idx_miss") - (-1.0)) < 1e-4,
+			"missing FIFO key ->LastFrame == 0 without allocating");
+		ParityRequire(std::fabs(vm.Evaluate(L"$exp_lf_w") - 10.0) < 1e-4, "written ring slot ->LastFrame == 10");
+		ParityRequire(std::fabs(vm.Evaluate(L"$exp_val_13") - 99.0) < 1e-4, "PoolExp alive at frame 13 (age 3 <= 3)");
+		ParityRequire(std::fabs(vm.Evaluate(L"$exp_val_14") - (-1.0)) < 1e-4 &&
+			std::fabs(vm.Evaluate(L"$exp_lf_14") - (-1.0)) < 1e-4,
+			"PoolExp expired at frame 14 (age 4 > 3) and reset element + LastFrame");
+		ParityRequire(std::fabs(vm.Evaluate(L"$ref_lf_12") - 12.0) < 1e-4,
+			"PoolRef ->LastFrame at frame 12 refreshed last_update_frame to 12 (DX11 parity)");
+		ParityRequire(std::fabs(vm.Evaluate(L"$ref_val_15") - 77.0) < 1e-4,
+			"PoolRef alive at frame 15 because frame 12 read refreshed expiration");
+		ParityRequire(std::fabs(vm.Evaluate(L"$ref_val_19") - (-1.0)) < 1e-4 &&
+			std::fabs(vm.Evaluate(L"$ref_lf_19") - (-1.0)) < 1e-4,
+			"PoolRef expired at frame 19 (age 4 after frame 15 refresh)");
+	}
+
+	// --- Part 5: Pool Proxy (= ref / = copy_desc / = null / cycle guard) & Per-Slot max_copies_per_frame ---
+	{
+		Vm::frameTiming.store({ 5.0f, 1.0f / 60.0f, 60.0f, 50.0f }, std::memory_order_release);
+		std::ofstream(root) <<
+			"[Constants]\n"
+			"global $sz_proxied = 0\n"
+			"global $val_target = 0\n"
+			"global $sz_after_cycle = 0\n"
+			"global $sz_clone = 0\n"
+			"global $sz_detached = 0\n"
+			"global $val_target_after_detach = 0\n"
+			"[ResourceRedTex]\n"
+			"filename = red.dds\n"
+			"[ResourceBlueTex]\n"
+			"filename = blue.dds\n"
+			"[PoolTarget]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 4\n"
+			"pool_variable_default_value = -6.0\n"
+			"filename = red.dds\n"
+			"[PoolProxy]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 1\n"
+			"filename = red.dds\n"
+			"[PoolClone]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 1\n"
+			"filename = red.dds\n"
+			"[PoolLim]\n"
+			"pool_index_type = ring\n"
+			"pool_size = 2\n"
+			"max_copies_per_frame = 1\n"
+			"filename = red.dds\n"
+			"[Present]\n"
+			"PoolProxy = ref PoolTarget\n"
+			"$sz_proxied = #PoolProxy\n"
+			"$PoolProxy[2] = 321.0\n"
+			"$val_target = $PoolTarget[2]\n"
+			"PoolTarget = ref PoolProxy\n"
+			"$sz_after_cycle = #PoolTarget\n"
+			"PoolClone = copy_desc PoolTarget\n"
+			"$sz_clone = #PoolClone\n"
+			"PoolProxy = null\n"
+			"$sz_detached = #PoolProxy\n"
+			"$val_target_after_detach = $PoolTarget[2]\n"
+			"[ShaderOverrideLimStep1]\n"
+			"hash = " << HexHash16(psTriggerAHash) << "\n"
+			"PoolLim[0] = ref ResourceRedTex\n"
+			"PoolLim[0] = ref ResourceBlueTex\n"
+			"PoolLim[1] = ref ResourceBlueTex\n"
+			"handling = skip\n"
+			"[ShaderOverrideLimReset]\n"
+			"hash = " << HexHash16(psTriggerBHash) << "\n"
+			"reset_per_frame_limits = PoolLim\n"
+			"PoolLim[0] = ref ResourceBlueTex\n"
+			"handling = skip\n"
+			"[ShaderOverrideSampleLim0]\n"
+			"hash = " << HexHash16(psSamplePool0Hash) << "\n"
+			"ps-t0 = PoolLim[0]\n"
+			"[ShaderOverrideSampleLim1]\n"
+			"hash = " << HexHash16(psSamplePool1Hash) << "\n"
+			"ps-t0 = PoolLim[1]\n";
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+			"load F8 Part 5 proxy & per-slot limits INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+
+		DX12PresentCall presentCall;
+		DX12ModRunPresentPhase(nullptr, presentCall, false);
+		Vm::State vm;
+		ParityRequire(std::fabs(vm.Evaluate(L"$sz_proxied") - 4.0) < 1e-4, "#PoolProxy == 4 while proxying PoolTarget");
+		ParityRequire(std::fabs(vm.Evaluate(L"$val_target") - 321.0) < 1e-4, "$PoolProxy[2] wrote through to $PoolTarget[2]");
+		ParityRequire(std::fabs(vm.Evaluate(L"$sz_after_cycle") - 4.0) < 1e-4, "cycle PoolTarget = ref PoolProxy rejected safely");
+		ParityRequire(std::fabs(vm.Evaluate(L"$sz_clone") - 4.0) < 1e-4, "PoolClone = copy_desc PoolTarget copied pool_size 4");
+		ParityRequire(std::fabs(vm.Evaluate(L"$sz_detached") - 1.0) < 1e-4 &&
+			std::fabs(vm.Evaluate(L"$val_target_after_detach") - 321.0) < 1e-4,
+			"PoolProxy = null detached without wiping PoolTarget");
+
+		// Per-slot max_copies_per_frame = 1: slot 0 stays RED on 2nd ref, slot 1 succeeds BLUE
+		ctx.Reset();
+		ctx.list->SetDescriptorHeaps(1, srvHeaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->SetPipelineState(psoTriggerA.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->SetPipelineState(psoSamplePool0.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv1, black, 0, nullptr);
+		ctx.list->SetPipelineState(psoSamplePool1.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto pxLim0 = ReadTexturePixel(ctx, rtMain.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		const auto pxLim1 = ReadTexturePixel(ctx, rtAux.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		ParityRequire(pxLim0[0] == 255 && pxLim0[1] == 0 && pxLim0[2] == 0,
+			"PoolLim[0] blocked 2nd write in same frame (stayed RED)");
+		ParityRequire(pxLim1[0] == 0 && pxLim1[1] == 0 && pxLim1[2] == 255,
+			"PoolLim[1] had independent per-slot quota (became BLUE)");
+
+		// reset_per_frame_limits = PoolLim allows slot 0 to update to BLUE in the same frame
+		ctx.Reset();
+		ctx.list->SetDescriptorHeaps(1, srvHeaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->SetPipelineState(psoTriggerB.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.list->SetPipelineState(psoSamplePool0.Get());
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+
+		const auto pxLim0After = ReadTexturePixel(ctx, rtMain.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 1, 1);
+		ParityRequire(pxLim0After[0] == 0 && pxLim0After[1] == 0 && pxLim0After[2] == 255,
+			"reset_per_frame_limits = PoolLim unlocked PoolLim[0] to BLUE");
+		ParityRequire(ctx.debugErrorCount == 0, "F8 Part 5 produced zero D3D12 Debug Layer errors");
+	}
+
+	// Clean up
+	Vm::frameTiming.store(savedTiming, std::memory_order_release);
+	std::ofstream(root) << "[Constants]\n";
+	ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"restore clean state after F8 test");
+	DX12ModRefreshRuntimeStateAfterReload();
+	std::filesystem::remove_all(dir);
+	std::puts("PASS DX12 F8 general resource pools, variable pools, spatial index, expiration & persistence");
+}
+
 } // namespace
 
 bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
@@ -3718,6 +4511,10 @@ bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--clear-and-gpu-store") == 0) {
 		TestFullClearAndGpuSyncStore(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--general-pools") == 0) {
+		TestGeneralPoolsSpatialExpirationPersistence(device);
 		return true;
 	}
 	return false;

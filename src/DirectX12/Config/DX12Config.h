@@ -14,6 +14,7 @@
 #include "IniPresetTrigger.h"
 #include "IniClearValues.h"
 #include "IniRingPool.h"
+#include "IniSpatialPool.h"
 #include "DX12CommandListProxyStore.h"
 #include "DX12TextureFifo.h"
 #include "InputLayoutOverride.h"
@@ -783,9 +784,19 @@ struct TexturePoolOperand {
 	bool allSlots = false;
 };
 
+enum class PoolDirectiveKind : uint8_t {
+	None = 0,
+	SetProxy,
+	CopyMetadata,
+	ResetPool
+};
+
 struct TexturePoolReference {
 	TexturePoolOperand destination, source;
 	bool unlessNull = false;
+	bool isCopy = false;
+	bool isCopyDesc = false;
+	PoolDirectiveKind directive = PoolDirectiveKind::None;
 };
 
 struct ResourceReferenceOptions {
@@ -973,6 +984,9 @@ public:
 	ResourceCopyAdmission(const CommandFrameLimits *limits, const std::wstring &destination)
 		: limit(limits && !limits->resources.empty() ?
 			FindCommandFrameLimit(limits, IniDocumentText::ToLower(destination)) : nullptr) {}
+
+	explicit ResourceCopyAdmission(CommandFrameLimit *directLimit)
+		: limit(directLimit) {}
 
 	bool Enter()
 	{
@@ -1565,14 +1579,40 @@ inline bool ParseInputLayoutCommand(const std::wstring &key, const std::wstring 
 	return true;
 }
 
-inline bool ParseNamedUavClear(const std::wstring &value, const std::wstring &iniNamespace, CommandListAction &action)
+inline bool ParseTexturePoolOperand(const std::wstring &text, const std::wstring &iniNamespace, TexturePoolOperand &operand,
+	const IniDocument *ini, bool destination = false);
+
+inline bool ParseNamedUavClear(const std::wstring &value, const std::wstring &iniNamespace, CommandListAction &action,
+	const IniDocument *ini = nullptr)
 {
 	ClearCommandSpec spec;
-	std::wistringstream tokens(value);
-	std::wstring token;
+	std::vector<std::wstring> tokens;
+	{
+		size_t i = 0;
+		while (i < value.size()) {
+			while (i < value.size() && iswspace(value[i]))
+				++i;
+			if (i >= value.size())
+				break;
+			const size_t start = i;
+			int bracketDepth = 0;
+			int parenDepth = 0;
+			while (i < value.size()) {
+				const wchar_t ch = value[i];
+				if (ch == L'[') ++bracketDepth;
+				else if (ch == L']' && bracketDepth > 0) --bracketDepth;
+				else if (ch == L'(') ++parenDepth;
+				else if (ch == L')' && parenDepth > 0) --parenDepth;
+				else if (iswspace(ch) && bracketDepth == 0 && parenDepth == 0)
+					break;
+				++i;
+			}
+			tokens.push_back(value.substr(start, i - start));
+		}
+	}
 	unsigned count = 0;
 	bool hasTarget = false;
-	while (std::getline(tokens, token, L' ')) {
+	for (const auto &token : tokens) {
 		if (token.empty())
 			continue;
 		if (!hasTarget) {
@@ -1580,6 +1620,17 @@ inline bool ParseNamedUavClear(const std::wstring &value, const std::wstring &in
 				action.resource = token;
 				hasTarget = true;
 				continue;
+			}
+			if (MigotoCommandListParserText::StartsWithI(token, L"Pool")) {
+				TexturePoolOperand poolOp;
+				if (ParseTexturePoolOperand(token, iniNamespace, poolOp, ini, false) &&
+					!poolOp.allSlots && poolOp.rangeEnd.empty()) {
+					TexturePoolReference ref;
+					ref.destination = std::move(poolOp);
+					action.poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
+					hasTarget = true;
+					continue;
+				}
 			}
 			CommandListTarget parsedTarget;
 			if (MigotoCommandListParser::ParseTarget(token, &parsedTarget, true, false) &&
@@ -1613,7 +1664,6 @@ inline bool ParseNamedUavClear(const std::wstring &value, const std::wstring &in
 	action.clearValues = std::make_shared<const migoto::UavClearValues>(spec.values);
 	action.clearSpec = std::make_shared<const ClearCommandSpec>(spec);
 	action.kind = CommandListActionKind::ClearUav;
-	(void)iniNamespace;
 	return true;
 }
 
@@ -1654,7 +1704,7 @@ inline bool ParseNamedResourceDump(const std::wstring &value, const std::wstring
 }
 
 inline bool ParseTexturePoolOperand(const std::wstring &text, const std::wstring &iniNamespace, TexturePoolOperand &operand,
-	const IniDocument *ini, bool destination = false)
+	const IniDocument *ini, bool destination)
 {
 	using Text = MigotoCommandListParserText;
 	if (Text::IsResourceAssignmentKey(text)) {
@@ -1700,43 +1750,86 @@ inline bool ParseTexturePoolOperand(const std::wstring &text, const std::wstring
 	return !operand.index.empty() && MigotoCommandVmUtils::ExpressionParser::ValidSyntax(operand.index);
 }
 
-inline bool ParseTexturePoolReference(const std::wstring &key, const ResourceReferenceOptions &options, const std::wstring &iniNamespace,
-	CommandListAction &action, const IniDocument *ini)
+inline bool ParseWholePoolName(const std::wstring &text, const std::wstring &iniNamespace, TexturePoolOperand &operand)
 {
 	using Text = MigotoCommandListParserText;
+	const std::wstring trimmed = IniDocumentText::Trim(text);
+	if (!Text::StartsWithI(trimmed, L"Pool") || trimmed.size() <= 4 || trimmed.find(L'[') != std::wstring::npos)
+		return false;
+	operand = {};
+	operand.name = IniDocumentText::ToLower(trimmed);
+	operand.scopedPool = IniDocumentText::ToLower(IniDocumentText::ResolveNamespacedSectionReference(
+		trimmed, L"Pool", iniNamespace));
+	return true;
+}
+
+inline bool ParseTexturePoolReference(const std::wstring &key, const ResourceReferenceOptions &options, const std::wstring &iniNamespace,
+	CommandListAction &action, const IniDocument *ini, const std::wstring &rawValue = {})
+{
+	using Text = MigotoCommandListParserText;
+	ResourceCopyOptionFlags copyFlags = ResourceCopyOptionFlags::None;
+	const std::wstring strippedSource = rawValue.empty() ? options.source : Text::StripCopyOptions(rawValue, copyFlags);
+	const bool hasRefOpt = options.reference || HasCopyOption(copyFlags, ResourceCopyOptionFlags::Reference);
+	const bool hasCopyDescOpt = HasCopyOption(copyFlags, ResourceCopyOptionFlags::CopyDesc);
+	const bool hasCopyOpt = HasCopyOption(copyFlags, ResourceCopyOptionFlags::Copy) || (!hasRefOpt && !hasCopyDescOpt);
+	const bool unlessNull = options.unlessNull || HasCopyOption(copyFlags, ResourceCopyOptionFlags::UnlessNull);
+
+	// Whole-pool directives: PoolA = ref PoolB, PoolA = copy_desc PoolB, PoolA = null
+	if (Text::StartsWithI(key, L"Pool") && key.find(L'[') == std::wstring::npos) {
+		TexturePoolReference reference;
+		if (!ParseWholePoolName(key, iniNamespace, reference.destination))
+			return false;
+		if (Text::EqualsI(strippedSource, L"null")) {
+			reference.directive = PoolDirectiveKind::ResetPool;
+		} else if (hasCopyDescOpt) {
+			if (!ParseWholePoolName(strippedSource, iniNamespace, reference.source))
+				return false;
+			reference.directive = PoolDirectiveKind::CopyMetadata;
+			reference.isCopyDesc = true;
+		} else if (hasRefOpt) {
+			if (!ParseWholePoolName(strippedSource, iniNamespace, reference.source))
+				return false;
+			reference.directive = PoolDirectiveKind::SetProxy;
+		} else {
+			return false;
+		}
+		action.kind = CommandListActionKind::ResourceAssignment;
+		action.resource = key;
+		action.copyOptions = copyFlags;
+		action.poolReference = std::make_shared<const TexturePoolReference>(std::move(reference));
+		return true;
+	}
+
 	TexturePoolReference reference;
-	reference.unlessNull = options.unlessNull;
+	reference.unlessNull = unlessNull;
+	reference.isCopy = !hasRefOpt && !hasCopyDescOpt && !Text::EqualsI(strippedSource, L"null");
+	reference.isCopyDesc = hasCopyDescOpt;
 	if (!ParseTexturePoolOperand(key, iniNamespace, reference.destination, ini, true))
 		return false;
-	if (!Text::EqualsI(options.source, L"null")) {
-		if (options.reference && ParseTexturePoolOperand(options.source, iniNamespace, reference.source, ini)) {
+	if (!Text::EqualsI(strippedSource, L"null")) {
+		if (ParseTexturePoolOperand(strippedSource, iniNamespace, reference.source, ini)) {
 			if (reference.destination.rangeEnd.empty() != reference.source.rangeEnd.empty())
 				return false;
+			if (!hasRefOpt && !hasCopyDescOpt)
+				reference.isCopy = true;
 		} else {
-			// Allow PoolName[a:b] = [ref|copy] ps-t[0:2] or PoolName[$i] = [ref|copy] ps-t[$j] / o0 / bb / etc.
-			std::wstring srcText = options.source;
-			bool copyOp = false;
-			if (!options.reference && Text::StartsWithI(srcText, L"copy ")) {
-				copyOp = true;
-				srcText = IniDocumentText::Trim(srcText.substr(5));
-			} else if (!options.reference) {
-				copyOp = true;
-			}
+			// Allow PoolName[a:b] = [ref|copy] ps-t[0:2] or PoolName[$i] = [ref|copy|copy_desc] ps-t[$j] / o0 / vb0 / bb / etc.
 			CommandListTarget srcTarget;
-			if (!MigotoCommandListParser::ParseTarget(srcText, &srcTarget, true, true))
+			if (!MigotoCommandListParser::ParseTarget(strippedSource, &srcTarget, true, true))
 				return false;
 			if (!reference.destination.rangeEnd.empty() && !srcTarget.IsRange())
 				return false;
 			if (reference.destination.rangeEnd.empty() && srcTarget.IsRange())
 				return false;
 			action.sourceTarget = std::move(srcTarget);
-			action.sourceCopy = copyOp;
+			action.sourceCopy = hasCopyOpt || hasCopyDescOpt;
 		}
 	} else if (!reference.destination.rangeEnd.empty()) {
 		return false;
 	}
 	action.kind = CommandListActionKind::ResourceAssignment;
 	action.resource = key;
+	action.copyOptions = copyFlags;
 	action.poolReference = std::make_shared<const TexturePoolReference>(std::move(reference));
 	return true;
 }
@@ -1958,7 +2051,20 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		action->kind = CommandListActionKind::StoreBufferFloat;
 		const bool named = MigotoIniCommandListUtils::IsResourceAssignmentKey(action->resource);
 		if (!named) {
-			if (!MigotoCommandListParserText::ParseStoreConstantBuffer(action->resource, action->target)) {
+			bool parsedPoolSrc = false;
+			if (MigotoCommandListParserText::StartsWithI(action->resource, L"Pool")) {
+				TexturePoolOperand poolOp;
+				const std::wstring ns = entry ? entry->iniNamespace : L"";
+				if (ParseTexturePoolOperand(action->resource, ns, poolOp, ini, false) &&
+					!poolOp.allSlots && poolOp.rangeEnd.empty()) {
+					TexturePoolReference ref;
+					ref.source = std::move(poolOp);
+					action->poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
+					action->resource.clear();
+					parsedPoolSrc = true;
+				}
+			}
+			if (!parsedPoolSrc && !MigotoCommandListParserText::ParseStoreConstantBuffer(action->resource, action->target)) {
 				CommandListTarget srcTarget;
 				if (!MigotoCommandListParser::ParseTarget(action->resource, &srcTarget, false, false) ||
 					(srcTarget.kind != CommandListTargetKind::ConstantBuffer &&
@@ -1987,10 +2093,11 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		return true;
 	}
 	if (key == L"clear")
-		return ParseNamedUavClear(value, entry ? entry->iniNamespace : L"", *action);
+		return ParseNamedUavClear(value, entry ? entry->iniNamespace : L"", *action, ini);
 	if (key == L"reset_per_frame_limits") {
 		action->kind = CommandListActionKind::ResetPerFrameLimit;
-		return IsCustomShaderName(value) || MigotoCommandListParserText::StartsWithI(value, L"Resource");
+		return IsCustomShaderName(value) || MigotoCommandListParserText::StartsWithI(value, L"Resource") ||
+			MigotoCommandListParserText::StartsWithI(value, L"Pool");
 	}
 	if (key == L"special" &&
 		MigotoCommandListParserText::EqualsI(value, L"draw_3dmigoto_overlay")) {
@@ -2150,8 +2257,11 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	const bool poolDestination = MigotoCommandListParserText::StartsWithI(key, L"Pool");
 	if (poolDestination || MigotoCommandListParserText::IsResourceAssignmentKey(key)) {
 		const auto options = MigotoCommandListParserText::ReadReferenceOptions(value);
-		if (poolDestination || MigotoCommandListParserText::StartsWithI(options.source, L"Pool"))
-			return ParseTexturePoolReference(entry ? IniDocumentText::Trim(entry->key) : key, options, entry ? entry->iniNamespace : L"", *action, ini);
+		ResourceCopyOptionFlags probeFlags = ResourceCopyOptionFlags::None;
+		const std::wstring probeSrc = MigotoCommandListParserText::StripCopyOptions(value, probeFlags);
+		if (poolDestination || MigotoCommandListParserText::StartsWithI(options.source, L"Pool") ||
+			MigotoCommandListParserText::StartsWithI(probeSrc, L"Pool"))
+			return ParseTexturePoolReference(entry ? IniDocumentText::Trim(entry->key) : key, options, entry ? entry->iniNamespace : L"", *action, ini, value);
 		action->kind = CommandListActionKind::ResourceAssignment;
 		action->resource = key;
 		ResourceCopyOptionFlags copyFlags = ResourceCopyOptionFlags::None;
@@ -2327,6 +2437,8 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 		action->commandList = IniDocumentText::ToLower(
 			MigotoCommandListParserText::StartsWithI(action->value, L"Resource") ?
 			MigotoCommandListParserText::ResolveResourceReference(action->value, iniNamespace) :
+			MigotoCommandListParserText::StartsWithI(action->value, L"Pool") ?
+			IniDocumentText::ResolveNamespacedSectionReference(action->value, L"Pool", iniNamespace) :
 			MigotoCommandListParserText::ResolveCommandListReference(action->value, iniNamespace));
 		action->value = IniDocumentText::ToLower(action->value);
 	}
@@ -2431,6 +2543,24 @@ public:
 	{
 		if (value.empty())
 			return false;
+		std::wstring poolName, poolIndexExpr;
+		if (Vm::ParsePoolVariableSyntax(name, poolName, poolIndexExpr)) {
+			if (globals && globals->poolRegistry) {
+				auto found = globals->poolRegistry->end();
+				if (!iniNamespace.empty() && poolName.size() > 4 && poolName[4] != L'\\') {
+					const auto scoped = L"pool\\" + MigotoIniCommandListUtils::ToLower(std::wstring(iniNamespace)) +
+						L"\\" + poolName.substr(4);
+					found = globals->poolRegistry->find(scoped);
+				}
+				if (found == globals->poolRegistry->end())
+					found = globals->poolRegistry->find(poolName);
+				if (found == globals->poolRegistry->end())
+					return false;
+			}
+			const auto ctx = Context(iniNamespace);
+			return Vm::ExpressionParser::ValidSyntax(poolIndexExpr, ctx) &&
+				Vm::ExpressionParser::ValidSyntax(value, ctx);
+		}
 		// DX11 reads a destination as a whole argument. An included file may
 		// have spaces in any directory. Require an exact declaration below.
 		if (globals && name.starts_with(L"$\\")) {
@@ -3702,12 +3832,34 @@ struct FileTextureSlot {
 	}
 };
 
+enum class PoolIndexType : uint8_t {
+	Ring = 0,
+	Fifo = 1,
+	Static = 2,
+	Spatial = 3
+};
+
+enum class PoolElementType : uint8_t {
+	None = 0,
+	Resource = 1,
+	Variable = 2,
+	Mixed = 3
+};
+
+struct PoolSlotMeta {
+	uint32_t key = UINT32_MAX;
+	uint32_t lastUpdateFrame = UINT32_MAX;
+	bool occupied = false;
+	bool updated = false;
+	PoolElementType elementType = PoolElementType::None;
+};
+
 struct FileTexturePool {
-	uint32_t size;
+	uint32_t size = 0;
 	ResourceConfig resource;
 	std::unique_ptr<TextureFifo> fifo;
 	std::shared_ptr<std::unordered_set<size_t>> staticDestinations;
-	bool resetElementType;
+	bool resetElementType = true;
 	// An absent view reads the template. An engaged null explicitly unbinds the slot.
 	std::unordered_map<size_t, FileTextureSlot> views;
 	std::optional<std::shared_ptr<const DX12TextureView>> broadcast;
@@ -3715,6 +3867,390 @@ struct FileTexturePool {
 	uint32_t broadcastMatchFormat = UINT32_MAX;
 	float variableDefault = 0.0f;
 	std::vector<float> variables;
+
+	// General pool & lifecycle state (F8)
+	std::wstring name;
+	PoolIndexType indexType = PoolIndexType::Ring;
+	bool lazyInitialization = true;
+	uint32_t spatialRadius = 1;
+	uint32_t keepAliveFrames = UINT32_MAX;
+	bool resetExpiredElements = true;
+	bool readRefreshesExpiration = false;
+	bool allocateOnRead = false;
+	bool persistVariables = false;
+	int maxCopiesPerFrame = 0;
+	bool expirationChecked = false;
+	uint32_t lastExpirationFrame = 0;
+	size_t spatialLastReplacement = 0;
+	std::unordered_map<uint32_t, size_t> spatialMap;
+	std::vector<PoolSlotMeta> indexTable;
+	std::unordered_map<size_t, std::shared_ptr<CommandFrameLimit>> slotLimits;
+	std::weak_ptr<FileTexturePool> sourcePool;
+	std::function<void(size_t)> onResetSlotResource;
+	std::function<void(size_t, float)> onPersistVariableChanged;
+
+	void InitializeIndexState()
+	{
+		indexTable.assign(size, PoolSlotMeta{});
+		spatialMap.clear();
+		spatialLastReplacement = size ? static_cast<size_t>(size - 1) : 0;
+		expirationChecked = false;
+		if (indexType == PoolIndexType::Fifo)
+			fifo = std::make_unique<TextureFifo>(size, allocateOnRead);
+		else
+			fifo.reset();
+		if (!lazyInitialization && size)
+			variables.resize(size, variableDefault);
+	}
+
+	bool IsFileTextureTemplate() const
+	{
+		const auto type = IniDocumentText::ToLower(resource.type);
+		const uint32_t gpuTexFlags =
+			static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET) |
+			static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL) |
+			static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+		return (type.empty() || type == L"texture" || type == L"texture2d") &&
+			resource.data.empty() && !resource.recordingComputeResource && !resource.modeUav &&
+			(resource.bindFlagsMask & gpuTexFlags) == 0;
+	}
+
+	FileTexturePool *ResolveRoot()
+	{
+		FileTexturePool *cur = this;
+		for (int depth = 0; depth < 64; ++depth) {
+			auto next = cur->sourcePool.lock();
+			if (!next || next.get() == cur)
+				break;
+			cur = next.get();
+		}
+		return cur;
+	}
+
+	const FileTexturePool *ResolveRoot() const
+	{
+		const FileTexturePool *cur = this;
+		for (int depth = 0; depth < 64; ++depth) {
+			auto next = cur->sourcePool.lock();
+			if (!next || next.get() == cur)
+				break;
+			cur = next.get();
+		}
+		return cur;
+	}
+
+	bool SetSourcePool(const std::shared_ptr<FileTexturePool> &src)
+	{
+		if (!src) {
+			sourcePool.reset();
+			return true;
+		}
+		std::shared_ptr<FileTexturePool> root = src;
+		for (int depth = 0; depth < 64; ++depth) {
+			auto next = root->sourcePool.lock();
+			if (!next || next.get() == root.get())
+				break;
+			root = std::move(next);
+		}
+		if (root.get() == this)
+			return false;
+		sourcePool = root;
+		return true;
+	}
+
+	void ResetSlotVariable(size_t slot)
+	{
+		if (slot < variables.size()) {
+			const bool changed = variables[slot] != variableDefault;
+			variables[slot] = variableDefault;
+			if (changed && persistVariables && onPersistVariableChanged)
+				onPersistVariableChanged(slot, variableDefault);
+		}
+	}
+
+	void ResetSlotResource(size_t slot)
+	{
+		views.erase(slot);
+		if (onResetSlotResource)
+			onResetSlotResource(slot);
+	}
+
+	void SwitchElementType(size_t slot, PoolElementType newType)
+	{
+		if (slot >= indexTable.size())
+			indexTable.resize(size);
+		if (slot >= indexTable.size())
+			return;
+		const PoolElementType targetType = resetElementType ? newType : PoolElementType::Mixed;
+		auto &elem = indexTable[slot];
+		if (elem.elementType == targetType)
+			return;
+		if (targetType == PoolElementType::Mixed) {
+			elem.elementType = PoolElementType::Mixed;
+			return;
+		}
+		if (elem.elementType == PoolElementType::Resource)
+			ResetSlotResource(slot);
+		else if (elem.elementType == PoolElementType::Variable)
+			ResetSlotVariable(slot);
+		elem.elementType = targetType;
+	}
+
+	void ResetPool(bool resetElements = true)
+	{
+		expirationChecked = false;
+		if (sourcePool.lock()) {
+			sourcePool.reset();
+			return;
+		}
+		for (auto &slot : indexTable)
+			slot = PoolSlotMeta{};
+		if (fifo)
+			fifo->Clear();
+		spatialMap.clear();
+		spatialLastReplacement = size ? static_cast<size_t>(size - 1) : 0;
+		if (resetElements) {
+			views.clear();
+			broadcast.reset();
+			allDestinations = false;
+			if (staticDestinations)
+				staticDestinations->clear();
+			for (size_t i = 0; i < size; ++i) {
+				ResetSlotResource(i);
+				ResetSlotVariable(i);
+			}
+		}
+	}
+
+	void CopyMetadataFrom(const FileTexturePool &src)
+	{
+		const FileTexturePool &meta = *src.ResolveRoot();
+		if (&meta == this)
+			return;
+		sourcePool.reset();
+		ResetPool(false);
+		size = meta.size;
+		indexType = meta.indexType;
+		lazyInitialization = meta.lazyInitialization;
+		resetElementType = meta.resetElementType;
+		resource = meta.resource;
+		variableDefault = meta.variableDefault;
+		spatialRadius = meta.spatialRadius;
+		keepAliveFrames = meta.keepAliveFrames;
+		resetExpiredElements = meta.resetExpiredElements;
+		readRefreshesExpiration = meta.readRefreshesExpiration;
+		allocateOnRead = meta.allocateOnRead;
+		maxCopiesPerFrame = meta.maxCopiesPerFrame;
+		slotLimits.clear();
+		staticDestinations = indexType == PoolIndexType::Static ? std::make_shared<std::unordered_set<size_t>>() : nullptr;
+		InitializeIndexState();
+	}
+
+	void PostponeExpiration(size_t slot, bool isAssignment, uint32_t currentFrame)
+	{
+		if (slot >= indexTable.size())
+			indexTable.resize(size);
+		if (slot >= indexTable.size())
+			return;
+		if (!isAssignment && !readRefreshesExpiration)
+			return;
+		indexTable[slot].lastUpdateFrame = currentFrame;
+		indexTable[slot].updated = true;
+	}
+
+	void ExpireElements(uint32_t currentFrame)
+	{
+		if (keepAliveFrames == UINT32_MAX)
+			return;
+		if (expirationChecked && lastExpirationFrame == currentFrame)
+			return;
+		lastExpirationFrame = currentFrame;
+		expirationChecked = true;
+		if (indexTable.size() < size)
+			indexTable.resize(size);
+		for (size_t i = 0; i < indexTable.size(); ++i) {
+			auto &slot = indexTable[i];
+			if (!slot.updated)
+				continue;
+			if (currentFrame >= slot.lastUpdateFrame && (currentFrame - slot.lastUpdateFrame) > keepAliveFrames) {
+				slot.lastUpdateFrame = UINT32_MAX;
+				slot.updated = false;
+				if (indexType == PoolIndexType::Fifo) {
+					if (fifo)
+						fifo->EraseSlot(i);
+					slot.key = UINT32_MAX;
+					slot.occupied = false;
+				} else if (indexType == PoolIndexType::Spatial) {
+					if (slot.occupied)
+						spatialMap.erase(slot.key);
+					slot.key = UINT32_MAX;
+					slot.occupied = false;
+				}
+				if (resetExpiredElements) {
+					ResetSlotResource(i);
+					ResetSlotVariable(i);
+					slot.elementType = PoolElementType::None;
+				}
+			}
+		}
+	}
+
+	std::optional<size_t> SelectSlot(float id, bool write, bool useRingIndex, uint32_t currentFrame, float frameTime)
+	{
+		if (!size)
+			return {};
+		ExpireElements(currentFrame);
+		if (indexTable.size() < size)
+			indexTable.resize(size);
+		const PoolIndexType mode = useRingIndex ? PoolIndexType::Ring : indexType;
+		if (mode == PoolIndexType::Ring || mode == PoolIndexType::Static) {
+			const auto slot = migoto::RingPoolSlot(id, size);
+			if (!slot)
+				return {};
+			PostponeExpiration(*slot, write, currentFrame);
+			return slot;
+		}
+		if (mode == PoolIndexType::Fifo) {
+			if (!fifo)
+				return {};
+			const auto slot = fifo->Select(id, write);
+			if (!slot)
+				return {};
+			indexTable[*slot].key = migoto::FloatToUInt32Bits(id);
+			indexTable[*slot].occupied = true;
+			PostponeExpiration(*slot, write, currentFrame);
+			return slot;
+		}
+		if (mode == PoolIndexType::Spatial) {
+			const uint32_t hash = migoto::FloatToUInt32Bits(id);
+			if (const auto exact = spatialMap.find(hash); exact != spatialMap.end()) {
+				PostponeExpiration(exact->second, write, currentFrame);
+				return exact->second;
+			}
+			uint32_t closestDistance = UINT32_MAX;
+			size_t nearestSlot = SIZE_MAX;
+			size_t emptySlot = SIZE_MAX;
+			const auto queryCell = migoto::UnpackSpatialCellCoords(hash);
+			for (size_t i = 0; i < size; ++i) {
+				const auto &slot = indexTable[i];
+				if (!slot.occupied) {
+					if (emptySlot == SIZE_MAX)
+						emptySlot = i;
+					continue;
+				}
+				const uint32_t d = migoto::SpatialDistanceChebyshev(queryCell, migoto::UnpackSpatialCellCoords(slot.key));
+				if (d < closestDistance) {
+					closestDistance = d;
+					nearestSlot = i;
+					if (d == 0)
+						break;
+				}
+			}
+			size_t chosen = SIZE_MAX;
+			if (closestDistance <= migoto::GetSpatialReuseRadius(spatialRadius, frameTime) && nearestSlot != SIZE_MAX) {
+				chosen = nearestSlot;
+			} else if (!write && !allocateOnRead) {
+				return {};
+			} else if (emptySlot != SIZE_MAX) {
+				chosen = emptySlot;
+			} else {
+				spatialLastReplacement = (spatialLastReplacement + 1) % size;
+				chosen = spatialLastReplacement;
+			}
+			auto &slot = indexTable[chosen];
+			if (slot.occupied)
+				spatialMap.erase(slot.key);
+			spatialMap[hash] = chosen;
+			slot.key = hash;
+			slot.occupied = true;
+			PostponeExpiration(chosen, write, currentFrame);
+			return chosen;
+		}
+		return {};
+	}
+
+	bool UsesMissingTemplate(float id, bool useRingIndex, float frameTime) const
+	{
+		const FileTexturePool *pool = ResolveRoot();
+		if (useRingIndex || !pool->size || pool->allocateOnRead)
+			return false;
+		if (pool->indexType == PoolIndexType::Fifo)
+			return !pool->fifo || !pool->fifo->Find(id).has_value();
+		if (pool->indexType == PoolIndexType::Spatial) {
+			const uint32_t key = migoto::FloatToUInt32Bits(id);
+			if (pool->spatialMap.find(key) != pool->spatialMap.end())
+				return false;
+			const auto query = migoto::UnpackSpatialCellCoords(key);
+			const uint32_t reuse = migoto::GetSpatialReuseRadius(pool->spatialRadius, frameTime);
+			for (const auto &slot : pool->indexTable) {
+				if (slot.occupied && migoto::SpatialDistanceChebyshev(query, migoto::UnpackSpatialCellCoords(slot.key)) <= reuse)
+					return false;
+			}
+			return true;
+		}
+		return false;
+	}
+
+	std::optional<uint32_t> GetLastUpdateFrame(float id, bool useRingIndex, uint32_t currentFrame, float frameTime)
+	{
+		FileTexturePool *root = ResolveRoot();
+		if (root != this)
+			return root->GetLastUpdateFrame(id, useRingIndex, currentFrame, frameTime);
+		if (!size)
+			return {};
+		ExpireElements(currentFrame);
+		if (indexTable.size() < size)
+			return {};
+		std::optional<size_t> slot;
+		const PoolIndexType mode = useRingIndex ? PoolIndexType::Ring : indexType;
+		if (mode == PoolIndexType::Ring || mode == PoolIndexType::Static) {
+			slot = migoto::RingPoolSlot(id, size);
+		} else if (mode == PoolIndexType::Fifo) {
+			if (fifo)
+				slot = fifo->Find(id);
+		} else if (mode == PoolIndexType::Spatial) {
+			const uint32_t key = migoto::FloatToUInt32Bits(id);
+			if (const auto exact = spatialMap.find(key); exact != spatialMap.end()) {
+				slot = exact->second;
+			} else {
+				const auto query = migoto::UnpackSpatialCellCoords(key);
+				uint32_t bestDist = UINT32_MAX;
+				size_t bestIdx = SIZE_MAX;
+				for (size_t i = 0; i < size; ++i) {
+					if (!indexTable[i].occupied)
+						continue;
+					const uint32_t d = migoto::SpatialDistanceChebyshev(query, migoto::UnpackSpatialCellCoords(indexTable[i].key));
+					if (d < bestDist) {
+						bestDist = d;
+						bestIdx = i;
+					}
+				}
+				if (bestIdx != SIZE_MAX && bestDist <= migoto::GetSpatialReuseRadius(spatialRadius, frameTime))
+					slot = bestIdx;
+			}
+		}
+		if (!slot || *slot >= indexTable.size() || !indexTable[*slot].updated)
+			return {};
+		PostponeExpiration(*slot, false, currentFrame);
+		return indexTable[*slot].lastUpdateFrame;
+	}
+
+	CommandFrameLimit *SlotFrameLimit(size_t slot)
+	{
+		if (maxCopiesPerFrame <= 0)
+			return nullptr;
+		auto &entry = slotLimits[slot];
+		if (!entry)
+			entry = std::make_shared<CommandFrameLimit>(maxCopiesPerFrame);
+		return entry.get();
+	}
+
+	void ResetAllSlotLimits()
+	{
+		for (auto &[idx, lim] : slotLimits)
+			if (lim)
+				lim->Reset();
+	}
 
 	// DX11 enumerates integer physical positions through the float pool API.
 	static bool BroadcastReaches(size_t index)
@@ -3740,13 +4276,21 @@ struct FileTexturePool {
 		return nullptr;
 	}
 
-	float ReadProperty(float index, MigotoCommandVmUtils::PoolProperty property)
+	float ReadProperty(float index, MigotoCommandVmUtils::PoolProperty property,
+		uint32_t currentFrame = 0, float frameTime = 0.0f)
 	{
-		const auto slot = fifo ? fifo->Select(index, false) : migoto::RingPoolSlot(index, size);
+		FileTexturePool *root = ResolveRoot();
+		if (root != this)
+			return root->ReadProperty(index, property, currentFrame, frameTime);
+		if (property == MigotoCommandVmUtils::PoolProperty::LastFrame) {
+			if (const auto frame = GetLastUpdateFrame(index, false, currentFrame, frameTime))
+				return static_cast<float>(*frame);
+			return UsesMissingTemplate(index, false, frameTime) ? 0.0f : -1.0f;
+		}
+		const auto slot = SelectSlot(index, false, false, currentFrame, frameTime);
 		if (property == MigotoCommandVmUtils::PoolProperty::Index) {
-			// A FIFO miss reads the template (-1). An invalid Ring index has no resource (-3).
 			if (!slot)
-				return fifo ? -1.f : -3.f;
+				return (indexType == PoolIndexType::Fifo || indexType == PoolIndexType::Spatial) ? -1.f : -3.f;
 			return static_cast<float>(*slot);
 		}
 		if (property == MigotoCommandVmUtils::PoolProperty::Variable) {
@@ -3754,21 +4298,27 @@ struct FileTexturePool {
 				return variableDefault;
 			return *slot < variables.size() ? variables[*slot] : variableDefault;
 		}
-		if (!slot && !fifo)
+		if (!slot && indexType != PoolIndexType::Fifo && indexType != PoolIndexType::Spatial)
 			return ResourcePropertyResult::UNKNOWN;
 		uint32_t format;
 		ReadSlot(slot, format);
 		return format == UINT32_MAX ? ResourcePropertyResult::UNKNOWN : static_cast<float>(format);
 	}
 
-	bool WriteVariable(float index, float value)
+	bool WriteVariable(float index, float value, uint32_t currentFrame = 0, float frameTime = 0.0f)
 	{
-		const auto slot = fifo ? fifo->Select(index, true) : migoto::RingPoolSlot(index, size);
+		FileTexturePool *root = ResolveRoot();
+		if (root != this)
+			return root->WriteVariable(index, value, currentFrame, frameTime);
+		const auto slot = SelectSlot(index, true, false, currentFrame, frameTime);
 		if (!slot || *slot >= size)
 			return false;
+		SwitchElementType(*slot, PoolElementType::Variable);
 		if (variables.size() < size)
 			variables.resize(size, variableDefault);
 		variables[*slot] = value;
+		if (persistVariables && onPersistVariableChanged)
+			onPersistVariableChanged(*slot, value);
 		return true;
 	}
 };
@@ -3894,7 +4444,12 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 		auto &section = *source;
 		const bool pool = MigotoIniCommandListUtils::StartsWithI(section.name, L"Pool");
 		int poolSize = 0;
-		bool isFifo = false, isStatic = false, allocateOnRead = false, resetElementType = true;
+		PoolIndexType poolIndexType = PoolIndexType::Ring;
+		bool allocateOnRead = false, resetElementType = true, lazyInit = true;
+		bool resetExpired = true, readRefreshesExpiration = false, persistVariables = false;
+		uint32_t keepAliveFrames = UINT32_MAX;
+		uint32_t spatialRadius = 1;
+		int poolMaxCopies = 0;
 		if (pool) {
 			section.fileTexturePool.reset();
 			const auto *mode = section.FindFirstSetting(L"pool_index_type");
@@ -3903,12 +4458,21 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 				continue;
 			if (mode) {
 				const auto type = IniDocumentText::ToLower(IniDocumentText::Trim(mode->value));
-				isFifo = type == L"fifo";
-				isStatic = type == L"static";
-				if (type == L"spatial")
-					continue;
-				if (!isStatic && !isFifo && type != L"ring")
+				if (type == L"fifo")
+					poolIndexType = PoolIndexType::Fifo;
+				else if (type == L"static")
+					poolIndexType = PoolIndexType::Static;
+				else if (type == L"spatial")
+					poolIndexType = PoolIndexType::Spatial;
+				else if (type != L"ring")
 					warnings.push_back(L"Unknown pool_index_type in [" + section.name + L"], using ring");
+			}
+			if (const auto *entry = section.FindFirstSetting(L"pool_lazy_initialization")) {
+				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
+					entry->iniNamespace, huntingMode, &declarations);
+				lazyInit = value.value_or(true);
+				if (!value)
+					warnings.push_back(L"Invalid pool_lazy_initialization in [" + section.name + L"]");
 			}
 			if (const auto *entry = section.FindFirstSetting(L"pool_element_type_switch_reset")) {
 				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
@@ -3920,25 +4484,60 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 			const auto *timeout = section.FindFirstSetting(L"pool_expiration_timeout_frames");
 			if (!timeout)
 				timeout = section.FindFirstSetting(L"pool_keep_alive_frames");
-			if (ReadStaticIntegerSetting(timeout, huntingMode, &declarations, &warnings).value_or(-1) >= 0) {
-				warnings.push_back(L"DX12 texture pool expiration is unsupported in [" + section.name + L"]");
-				continue;
+			const int parsedTimeout = ReadStaticIntegerSetting(timeout, huntingMode, &declarations, &warnings).value_or(-1);
+			if (parsedTimeout >= 0)
+				keepAliveFrames = static_cast<uint32_t>(parsedTimeout);
+			const auto *resetKey = section.FindFirstSetting(L"pool_expiration_reset_elements");
+			if (!resetKey)
+				resetKey = section.FindFirstSetting(L"pool_reset_expired_elements");
+			if (resetKey) {
+				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(resetKey->value)),
+					resetKey->iniNamespace, huntingMode, &declarations);
+				resetExpired = value.value_or(true);
+				if (!value)
+					warnings.push_back(L"Invalid " + resetKey->key + L" in [" + section.name + L"]");
 			}
-			if (const auto *entry = section.FindFirstSetting(L"pool_allocate_slot_on_missing"); isFifo && entry) {
+			if (const auto *entry = section.FindFirstSetting(L"pool_expiration_refresh_on_read")) {
+				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
+					entry->iniNamespace, huntingMode, &declarations);
+				readRefreshesExpiration = value.value_or(false);
+				if (!value)
+					warnings.push_back(L"Invalid pool_expiration_refresh_on_read in [" + section.name + L"]");
+			}
+			if (const auto *entry = section.FindFirstSetting(L"pool_allocate_slot_on_missing")) {
 				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
 					entry->iniNamespace, huntingMode, &declarations);
 				allocateOnRead = value.value_or(false);
 				if (!value)
 					warnings.push_back(L"Invalid pool_allocate_slot_on_missing in [" + section.name + L"]");
 			}
+			if (const auto *entry = section.FindFirstSetting(L"pool_spatial_radius")) {
+				int r = ReadStaticIntegerSetting(entry, huntingMode, &declarations, &warnings).value_or(1);
+				if (r < 1) {
+					warnings.push_back(L"Specified spatial radius below minimum 1 in [" + section.name + L"], clamping to 1");
+					r = 1;
+				}
+				spatialRadius = static_cast<uint32_t>(r);
+			}
+			if (const auto *entry = section.FindFirstSetting(L"pool_persist_variables")) {
+				const auto value = MigotoCommandVmUtils::ReadStaticIniBoolean(IniDocumentText::ToLower(IniDocumentText::Trim(entry->value)),
+					entry->iniNamespace, huntingMode, &declarations);
+				persistVariables = value.value_or(false);
+				if (persistVariables && poolIndexType != PoolIndexType::Ring) {
+					persistVariables = false;
+					warnings.push_back(L"pool_persist_variables is only supported for ring index type in [" + section.name + L"]");
+				}
+			}
 		}
-		auto limit = ReadFrameLimit(section.FindFirstSetting(L"max_copies_per_frame"), huntingMode, &declarations, &warnings);
-		if (pool && limit) {
-			warnings.push_back(L"DX12 per-slot copy limits are unsupported in [" + section.name + L"]");
-			continue;
+		if (pool) {
+			const auto parsedMax = ReadStaticIntegerSetting(section.FindFirstSetting(L"max_copies_per_frame"), huntingMode, &declarations, &warnings);
+			if (parsedMax && *parsedMax > 0)
+				poolMaxCopies = *parsedMax;
+		} else {
+			auto limit = ReadFrameLimit(section.FindFirstSetting(L"max_copies_per_frame"), huntingMode, &declarations, &warnings);
+			if (limit)
+				limits.emplace(IniDocumentText::ToLower(section.name), std::move(limit));
 		}
-		if (limit)
-			limits.emplace(IniDocumentText::ToLower(section.name), std::move(limit));
 		const auto read = [&](const IniEntry *entry) {
 			return ReadStaticIntegerSetting(entry, huntingMode, &declarations, &warnings).value_or(-1);
 		};
@@ -4085,36 +4684,49 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 			}
 		}
 
+		if (const auto *flags = section.FindFirstSetting(L"bind_flags")) {
+			const auto parsedMask = MigotoResourceParserText::ParseBindFlagsMask(*flags, warnings);
+			if (parsedMask) {
+				config.bindFlagsMask = *parsedMask;
+				const auto type = IniDocumentText::ToLower(config.type);
+				if (type == L"buffer" || type == L"structuredbuffer" || type == L"rwbuffer" || type == L"rwstructuredbuffer" ||
+					type == L"byteaddressbuffer" || type == L"rwbyteaddressbuffer" ||
+					type == L"appendstructuredbuffer" || type == L"consumestructuredbuffer")
+					config.bufferUavBinding = (*parsedMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
+			}
+		}
+		if (const auto *mflags = section.FindFirstSetting(L"misc_flags")) {
+			const auto parsedMisc = MigotoResourceParserText::ParseMiscFlagsMask(*mflags, warnings);
+			if (parsedMisc)
+				config.miscFlagsMask = *parsedMisc;
+		}
+
 		if (pool) {
-			const auto type = IniDocumentText::ToLower(config.type);
-			if ((type.empty() || type == L"texture" || type == L"texture2d") && config.data.empty() && !config.recordingComputeResource) {
-				const auto targets = isStatic ? std::make_shared<std::unordered_set<size_t>>() : nullptr;
-				float varDefault = 0.0f;
-				if (const auto *dv = section.FindFirstSetting(L"pool_variable_default_value"))
-					varDefault = readFloat(dv, 0.0f);
-				section.fileTexturePool = FileTexturePoolIndex{static_cast<uint32_t>(poolSize), targets};
-				auto entry = std::make_shared<FileTexturePool>(FileTexturePool{static_cast<uint32_t>(poolSize), std::move(config),
-					isFifo ? std::make_unique<TextureFifo>(poolSize, allocateOnRead) : nullptr, targets, resetElementType, {}});
-				entry->variableDefault = varDefault;
-				pools->emplace(IniDocumentText::ToLower(section.name), std::move(entry));
-			}
+			const bool isStatic = poolIndexType == PoolIndexType::Static;
+			const auto targets = isStatic ? std::make_shared<std::unordered_set<size_t>>() : nullptr;
+			float varDefault = 0.0f;
+			if (const auto *dv = section.FindFirstSetting(L"pool_variable_default_value"))
+				varDefault = readFloat(dv, 0.0f);
+			section.fileTexturePool = FileTexturePoolIndex{static_cast<uint32_t>(poolSize), targets};
+			auto entry = std::make_shared<FileTexturePool>();
+			entry->size = static_cast<uint32_t>(poolSize);
+			entry->name = IniDocumentText::ToLower(section.name);
+			entry->resource = std::move(config);
+			entry->staticDestinations = targets;
+			entry->resetElementType = resetElementType;
+			entry->variableDefault = varDefault;
+			entry->indexType = poolIndexType;
+			entry->lazyInitialization = lazyInit;
+			entry->spatialRadius = spatialRadius;
+			entry->keepAliveFrames = keepAliveFrames;
+			entry->resetExpiredElements = resetExpired;
+			entry->readRefreshesExpiration = readRefreshesExpiration;
+			entry->allocateOnRead = allocateOnRead;
+			entry->persistVariables = persistVariables;
+			entry->maxCopiesPerFrame = poolMaxCopies;
+			entry->InitializeIndexState();
+			pools->emplace(entry->name, std::move(entry));
 		} else {
-			if (const auto *flags = section.FindFirstSetting(L"bind_flags")) {
-				const auto parsedMask = MigotoResourceParserText::ParseBindFlagsMask(*flags, warnings);
-				if (parsedMask) {
-					config.bindFlagsMask = *parsedMask;
-					const auto type = IniDocumentText::ToLower(config.type);
-					if (type == L"buffer" || type == L"structuredbuffer" || type == L"rwbuffer" || type == L"rwstructuredbuffer" ||
-						type == L"byteaddressbuffer" || type == L"rwbyteaddressbuffer" ||
-						type == L"appendstructuredbuffer" || type == L"consumestructuredbuffer")
-						config.bufferUavBinding = (*parsedMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
-				}
-			}
-			if (const auto *mflags = section.FindFirstSetting(L"misc_flags")) {
-				const auto parsedMisc = MigotoResourceParserText::ParseMiscFlagsMask(*mflags, warnings);
-				if (parsedMisc)
-					config.miscFlagsMask = *parsedMisc;
-			}
 			resources[section.name] = std::move(config);
 		}
 	}

@@ -1275,7 +1275,6 @@ void DX12NotifyLoadedUavWritesSubmitted(UINT numCommandLists, ID3D12CommandList 
 void DX12ClearPendingUavWrites();
 bool DX12HasPendingUavWrites();
 
-
 void DX12ModRunPresentMaintenance();
 
 

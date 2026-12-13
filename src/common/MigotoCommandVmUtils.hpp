@@ -40,12 +40,13 @@ class MigotoCommandVmUtils
 {
 public:
 	using ShortcutPermission = bool (*)();
-	enum class PoolProperty { Index, MatchFormat, Variable };
+	enum class PoolProperty { Index, MatchFormat, Variable, LastFrame };
 	struct PoolDeclaration {
 		std::uint32_t size = 0;
 		bool staticIndex = false;
 		std::function<std::optional<float>(float, PoolProperty)> readProperty;
 		std::function<bool(float, float)> writeVariable;
+		std::function<std::uint32_t()> readSize;
 	};
 	static bool ParsePoolVariableSyntax(const std::wstring &text, std::wstring &outPoolName, std::wstring &outIndexExpr)
 	{
@@ -709,6 +710,8 @@ public:
 					const auto key = MigotoIniCommandListUtils::ToLower(text->substr(member, pos - member));
 					if (ParseResourceProperty(key) == migoto::ResourceProperty::MatchFormat)
 						property = PoolProperty::MatchFormat;
+					else if (key == L"lastframe")
+						property = PoolProperty::LastFrame;
 					else if (key != L"index")
 						ok = false;
 				}
@@ -736,7 +739,7 @@ public:
 			}
 			if (const auto *pool = FindPool(name); ok && pool) {
 				if (!indexed)
-					return static_cast<float>(pool->size);
+					return static_cast<float>(pool->readSize ? pool->readSize() : pool->size);
 				if (const auto value = pool->readProperty(index, property))
 					return *value;
 			}
@@ -1439,6 +1442,14 @@ public:
 
 		void Assign(const std::wstring &key, const std::wstring &value, std::wstring_view iniNamespace = {})
 		{
+			std::wstring trimmed = MigotoIniCommandListUtils::Trim(key);
+			if (trimmed.size() > 4 && !_wcsnicmp(trimmed.c_str(), L"pre ", 4))
+				trimmed = MigotoIniCommandListUtils::Trim(trimmed.substr(4));
+			std::wstring poolName, poolIndexExpr;
+			if (ParsePoolVariableSyntax(trimmed, poolName, poolIndexExpr)) {
+				AssignExpression(trimmed, value, iniNamespace);
+				return;
+			}
 			const auto name = ExtractVariableName(key);
 			if (!name.empty())
 				AssignExpression(name, value, iniNamespace);
@@ -1455,11 +1466,26 @@ public:
 			if (name.empty())
 				return;
 			if (queuedPools) {
-				std::lock_guard lock(VariableStore::globalsMutex);
+				std::lock_guard<std::mutex> lock(VariableStore::globalsMutex);
 				if (*queuedPools != VariableStore::current.poolRegistry)
 					return;
 			}
 			const auto context = Context(iniNamespace);
+			std::wstring poolName, poolIndexExpr;
+			if (ParsePoolVariableSyntax(name, poolName, poolIndexExpr)) {
+				ExpressionParser idxParser(poolIndexExpr, context);
+				const float idxVal = idxParser.Parse(queuedPools);
+				if (!idxParser.ok || idxParser.RejectedPoolOperand())
+					return;
+				ExpressionParser valParser(expression, context);
+				const float val = expression.empty() ? 0.f : valParser.Parse(queuedPools);
+				if (!valParser.ok || valParser.RejectedPoolOperand())
+					return;
+				const PoolBinding *pools = queuedPools ? queuedPools :
+					(valParser.BoundPools() ? valParser.BoundPools() : idxParser.BoundPools());
+				WritePoolVariable(context, poolName, idxVal, val, pools);
+				return;
+			}
 			float *iniTarget = nullptr;
 			migoto::IniParameterName parameter{};
 			if (localIniParams && migoto::ParseIniParameterName(name.c_str(), parameter)) {
@@ -1854,7 +1880,9 @@ public:
 		float indexValue, float value, const PoolBinding *boundPools = nullptr)
 	{
 		PoolBinding registry;
-		if (boundPools && *boundPools) {
+		if (context.initializing) {
+			registry = context.initializing->poolRegistry;
+		} else if (boundPools && *boundPools) {
 			registry = *boundPools;
 		} else {
 			std::lock_guard<std::mutex> lock(poolRegistryMutex);
@@ -1873,6 +1901,27 @@ public:
 		if (found == registry->end() || !found->second.writeVariable)
 			return false;
 		return found->second.writeVariable(indexValue, value);
+	}
+
+	static void SyncPersistentPoolVariable(const std::wstring &fullKey, double value, GlobalVariables *initializing = nullptr)
+	{
+		if (initializing) {
+			if (initializing->persistentKeys.count(fullKey)) {
+				const auto it = initializing->values.find(fullKey);
+				if (it == initializing->values.end() || it->second != value)
+					initializing->initializationPersistDirty = true;
+				initializing->values[fullKey] = value;
+			}
+			return;
+		}
+		std::lock_guard<std::mutex> lock(VariableStore::globalsMutex);
+		auto &globals = VariableStore::current;
+		if (!globals.persistentKeys.count(fullKey))
+			return;
+		const auto it = globals.values.find(fullKey);
+		if (it == globals.values.end() || it->second != value)
+			MarkPersistChangedLocked();
+		globals.values[fullKey] = value;
 	}
 
 	static void SetGlobal(const std::wstring &name, double value)

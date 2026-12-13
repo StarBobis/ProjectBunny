@@ -110,7 +110,10 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::Run:
 		return !action.batchDraws;
 	case Kind::ResourceAssignment:
-		return (action.poolReference && !action.sourceTarget) || action.preparedResourceReference;
+		return (action.poolReference && !action.sourceTarget &&
+				(action.poolReference->directive != Bunny::PoolDirectiveKind::None ||
+				 (!action.poolReference->isCopy && !action.poolReference->isCopyDesc))) ||
+			action.preparedResourceReference;
 	case Kind::SetVertexBuffer:
 		return !action.target.HasDynamicTarget() && !action.sourceTarget && !action.poolReference &&
 			action.target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && DX12IsNamedGraphicsBinding(action);

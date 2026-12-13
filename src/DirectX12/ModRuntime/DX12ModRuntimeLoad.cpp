@@ -1387,7 +1387,8 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 				 action.kind == Bunny::CommandListActionKind::SetConstantBuffer) &&
 				Bunny::IsGraphicsShaderStage(action.target.stage)) {
 				result.bindingProperties |= DX12GraphicsSrvTableAccess;
-				if (action.kind == Bunny::CommandListActionKind::SetConstantBuffer)
+				if (action.kind == Bunny::CommandListActionKind::SetConstantBuffer ||
+					action.poolReference || action.sourceTarget || action.target.IsRange())
 					result.bindingProperties |= MigotoCommandVmUtils::GraphicsSrvProperties;
 			}
 			if (action.bufferRegion &&
@@ -2366,19 +2367,57 @@ bool DX12ModRuntimeLoad(
 			auto registry = std::make_shared<Vm::PoolRegistry>();
 			registry->reserve(texturePools.size());
 			for (const auto &[name, pool] : texturePools) {
-				// Constants and runtime queries share this generation's actual FIFO.
+				if (pool->persistVariables) {
+					for (uint32_t i = 0; i < pool->size; ++i) {
+						const std::wstring varKey = L"$" + name + L"[" + std::to_wstring(i) + L"]";
+						if (!declarations.values.count(varKey)) {
+							declarations.values.emplace(varKey, pool->variableDefault);
+							declarations.persistentKeys.insert(varKey);
+							declarations.persistentNames.push_back(varKey);
+						}
+					}
+				}
+				if (!pool->lazyInitialization) {
+					for (uint32_t i = 0; i < pool->size; ++i) {
+						const std::wstring slotResName = L"\x1f" + name + L"[" + std::to_wstring(i) + L"]";
+						Bunny::ResourceConfig slotCfg = pool->resource;
+						slotCfg.section = slotResName;
+						slotCfg.name = slotResName;
+						slotCfg.originalSection = slotResName;
+						resources[slotResName] = std::move(slotCfg);
+					}
+				}
+				pool->onResetSlotResource = [poolName = name](size_t slotIndex) {
+					const std::wstring slotResName = L"\x1f" + poolName + L"[" + std::to_wstring(slotIndex) + L"]";
+					gResourceAliases.Remove(slotResName);
+					if (const auto lit = gLoadedResources.find(slotResName); lit != gLoadedResources.end()) {
+						ReleaseLoadedResourceObjects(&lit->second);
+						gLoadedResources.erase(lit);
+					}
+				};
+				if (pool->persistVariables) {
+					pool->onPersistVariableChanged = [poolName = name, generation = poolGeneration](size_t slotIndex, float value) {
+						if (generation == gReloadGeneration) {
+							const std::wstring varKey = L"$" + poolName + L"[" + std::to_wstring(slotIndex) + L"]";
+							Vm::SyncPersistentPoolVariable(varKey, value);
+						}
+					};
+				}
+				// Constants and runtime queries share this generation's actual FIFO/Spatial state.
 				// A cached declaration cannot keep retired GPU views alive after F10.
 				auto read = [weak = std::weak_ptr(pool), generation = poolGeneration](
 					float index, Vm::PoolProperty property) -> std::optional<float> {
 					const auto current = weak.lock();
 					if (!current)
 						return {};
+					const auto timing = Vm::frameTiming.load(std::memory_order_acquire);
+					const uint32_t frameNo = timing.frameNumber >= 0.0f ? static_cast<uint32_t>(timing.frameNumber) : 0u;
 					AcquireSRWLockExclusive(&gModLock);
 					// Only the incoming Constants can see the next registry before
 					// publication. Loads are serialized by gKeyFrameMutex.
 					std::optional<float> result;
 					if (generation == gReloadGeneration || generation == gReloadGeneration + 1)
-						result = current->ReadProperty(index, property);
+						result = current->ReadProperty(index, property, frameNo, timing.frameTime);
 					ReleaseSRWLockExclusive(&gModLock);
 					return result;
 				};
@@ -2387,14 +2426,29 @@ bool DX12ModRuntimeLoad(
 					const auto current = weak.lock();
 					if (!current)
 						return false;
+					const auto timing = Vm::frameTiming.load(std::memory_order_acquire);
+					const uint32_t frameNo = timing.frameNumber >= 0.0f ? static_cast<uint32_t>(timing.frameNumber) : 0u;
 					AcquireSRWLockExclusive(&gModLock);
 					bool written = false;
 					if (generation == gReloadGeneration || generation == gReloadGeneration + 1)
-						written = current->WriteVariable(index, value);
+						written = current->WriteVariable(index, value, frameNo, timing.frameTime);
 					ReleaseSRWLockExclusive(&gModLock);
 					return written;
 				};
-				registry->emplace(name, Vm::PoolDeclaration{pool->size, pool->staticDestinations != nullptr, std::move(read), std::move(write)});
+				auto readSize = [weak = std::weak_ptr(pool), generation = poolGeneration]() -> std::uint32_t {
+					const auto current = weak.lock();
+					if (!current)
+						return 0;
+					AcquireSRWLockShared(&gModLock);
+					std::uint32_t sz = 0;
+					if (generation == gReloadGeneration || generation == gReloadGeneration + 1)
+						sz = current->ResolveRoot()->size;
+					ReleaseSRWLockShared(&gModLock);
+					return sz;
+				};
+				registry->emplace(name, Vm::PoolDeclaration{
+					pool->size, pool->staticDestinations != nullptr,
+					std::move(read), std::move(write), std::move(readSize)});
 			}
 			poolRegistry = std::move(registry);
 		}
@@ -2428,7 +2482,7 @@ bool DX12ModRuntimeLoad(
 		settings = Bunny::DX12ConstantsVmUtils::Initialize(iniLoad.document, iniLoad.userConfigPath,
 			confirmUnknowns ? &iniLoad.document : nullptr, reload, shortcuts,
 			confirmUnknowns ? cleanup : Vm::UnknownSettingsPolicy::Observe, huntingMode, parseDeclaredSections, &resources,
-			&stagedProxies);
+			&stagedProxies, &texturePools);
 	} else {
 		Vm::GlobalVariables empty;
 		parseDeclaredSections(empty);

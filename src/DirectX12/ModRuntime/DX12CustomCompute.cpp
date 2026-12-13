@@ -1706,6 +1706,13 @@ bool DX12ClearCommandTarget(ID3D12Device *device, ID3D12GraphicsCommandList *com
 
 	if (!action.resource.empty())
 		return ClearNamedResourceTarget(device, list, state, action.resource, spec, session, generation);
+	if (action.poolReference && !action.poolReference->destination.scopedPool.empty()) {
+		std::wstring slotName;
+		if (!DX12ResolveGeneralPoolSlotName(action.poolReference->destination, action.iniNamespace,
+				vm, generation, true, false, slotName))
+			return false;
+		return ClearNamedResourceTarget(device, list, state, slotName, spec, session, generation);
+	}
 
 	const auto &target = action.target;
 	if (target.kind == Bunny::CommandListTargetKind::RenderTarget) {
@@ -2682,6 +2689,12 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		}
 
 		if (resolvedTarget.kind == Bunny::CommandListTargetKind::Unknown) {
+			std::wstring namedSource = action.resource;
+			if (namedSource.empty() && action.poolReference && !action.poolReference->source.scopedPool.empty()) {
+				if (!DX12ResolveGeneralPoolSlotName(action.poolReference->source, action.iniNamespace,
+						vm, generation, false, false, namedSource))
+					return;
+			}
 			// Named Resource*:
 			// 1. Immutable upload buffers resolve immediately with zero GPU sync.
 			// 2. Unsubmitted recording-local copies/writes (ownsCopy / session->writtenBuffers /
@@ -2689,7 +2702,7 @@ void DX12StoreBufferFloat(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 			//    skipped so store never reads unexecuted zero/stale bytes.
 			// 3. Previously submitted persistent DEFAULT-heap UAV / Region / SO buffers are read
 			//    synchronously via DX12SyncReadDefaultBufferBytes.
-			const auto reference = DX12ComputeResourceRef::Capture(action.resource);
+			const auto reference = DX12ComputeResourceRef::Capture(namedSource);
 			const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(reference.name) : reference.name;
 			const auto snapKey = SnapshotKey(resolved);
 			const auto *recording = RecordingSnapshots(list, false);

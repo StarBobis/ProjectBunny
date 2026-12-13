@@ -44,7 +44,7 @@ public:
 		const IniDocument *reloadConfig, const Vm::SettingsReloadSnapshot &reload, Vm::ShortcutPermission shortcuts,
 		Vm::UnknownSettingsPolicy policy, std::optional<unsigned> huntingMode = {},
 		const std::function<void(Vm::GlobalVariables &)> &onDeclarations = {}, const ResourceMap *resources = nullptr,
-		DX12CommandListProxyStore *stagedProxies = nullptr)
+		DX12CommandListProxyStore *stagedProxies = nullptr, FileTexturePoolMap *stagedPools = nullptr)
 	{
 		Vm::GlobalVariables globals;
 		globals.shortcuts = shortcuts;
@@ -110,12 +110,23 @@ public:
 					!MigotoIniCommandListUtils::StartsWithI(name, L"BuiltInCustomShader");
 			};
 			auto apply = [&](Vm::State &vm, const CommandListAction &action) {
-				ApplyAction(vm, action, fromUserConfig(action), activeProxies);
+				ApplyAction(vm, action, fromUserConfig(action), activeProxies, stagedPools);
 			};
 			// InitIniParams starts a fresh execution for each phase.
 			RunCpuCommandPhase(lists, L"constants", false, allow, apply, 0, RunNamedCpuChild{}, &activeProxies);
 			globals.initializationPersistDirty = false; // DX11 clears the dirty bit between root phases.
 			RunCpuCommandPhase(lists, L"constants", true, allow, apply, 0, RunNamedCpuChild{}, &activeProxies);
+			if (stagedPools) {
+				for (const auto &[poolName, pool] : *stagedPools) {
+					if (!pool || !pool->persistVariables)
+						continue;
+					for (size_t i = 0; i < pool->size; ++i) {
+						const std::wstring varKey = L"$" + poolName + L"[" + std::to_wstring(i) + L"]";
+						const float val = i < pool->variables.size() ? pool->variables[i] : pool->variableDefault;
+						globals.values[varKey] = val;
+					}
+				}
+			}
 		}
 		if (reloadConfig) {
 			for (const auto &[name, value] : globals.savedUnknowns) {
@@ -231,7 +242,7 @@ private:
 	}
 
 	static void ApplyAction(Vm::State &state, const CommandListAction &action, bool fromUserConfig,
-		DX12CommandListProxyStore &proxies)
+		DX12CommandListProxyStore &proxies, FileTexturePoolMap *stagedPools = nullptr)
 	{
 		const auto &ns = action.iniNamespace;
 		switch (action.kind) {
@@ -255,6 +266,30 @@ private:
 			break;
 		case CommandListActionKind::SetCommandListProxy:
 			proxies.Set(action.commandList, action.resource);
+			break;
+		case CommandListActionKind::ResourceAssignment:
+			if (stagedPools && action.poolReference && action.poolReference->directive != PoolDirectiveKind::None) {
+				const auto &ref = *action.poolReference;
+				auto findPool = [&](const TexturePoolOperand &op) -> std::shared_ptr<FileTexturePool> {
+					if (auto it = stagedPools->find(op.scopedPool); it != stagedPools->end())
+						return it->second;
+					if (auto it = stagedPools->find(op.name); it != stagedPools->end())
+						return it->second;
+					return {};
+				};
+				auto dst = findPool(ref.destination);
+				if (dst) {
+					if (ref.directive == PoolDirectiveKind::ResetPool) {
+						dst->ResetPool(true);
+					} else if (ref.directive == PoolDirectiveKind::SetProxy) {
+						if (auto src = findPool(ref.source))
+							dst->SetSourcePool(src);
+					} else if (ref.directive == PoolDirectiveKind::CopyMetadata) {
+						if (auto src = findPool(ref.source))
+							dst->CopyMetadataFrom(*src);
+					}
+				}
+			}
 			break;
 		default:
 			break;

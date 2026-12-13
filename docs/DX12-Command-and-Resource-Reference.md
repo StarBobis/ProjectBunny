@@ -19,7 +19,7 @@
 | `CommandList`、`BuiltInCommandList`、`CustomShader`、`BuiltInCustomShader`；以及精确的 `Present`、`Constants`、`ClearRenderTargetView`、`ClearDepthStencilView`、`ClearUnorderedAccessViewUint`、`ClearUnorderedAccessViewFloat` | `MigotoCommandListParser::ParseSections` / `DX12CompileClearEventPrograms` | `CommandListConfig`（动作流）与 Clear 事件程序 |
 | `ShaderOverride` | `MigotoShaderOverrideParser::ParseSections` | `ShaderOverrideConfig` |
 | `TextureOverride` | `MigotoTextureOverrideParser::ParseSections` | `TextureOverrideConfig` |
-| `Resource`、`Pool` | `MigotoResourceParser::ParseSections` / `DX12TextureFifo.h` | `ResourceConfig`（含文件纹理池 `ring`/`fifo`/`static`） |
+| `Resource`、`Pool` | `MigotoResourceParser::ParseSections` / `DX12TextureFifo.h` / `IniSpatialPool.h` | `ResourceConfig` 与通用资源/变量池（`ring`/`fifo`/`static`/`spatial`、超时淘汰、持久化与整池代理） |
 | `Preset` | `DX12Presets`（`src/DirectX12/ModRuntime/DX12Presets.cpp`） | 按帧触发/排除的标量与 IniParams 预设 |
 | `ShaderRegex` | `MigotoShaderRegexParser::ParseSections` | `ShaderRegexConfig`（DXBC 与 SM6 DXIL） |
 
@@ -247,7 +247,7 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 | `ResourceA = resolve_msaa ps-tN` / `vs-tN` / `ResourceB` | 将多重采样颜色纹理（全部数组切片）解析到单采样命名纹理快照。 |
 | `ResourceA = sample vbN [行数] [reuse]` / `sample ib [typed] [reuse]` | 在绘制命令中对当前 VB/IB 采样供同次自定义计算读取。 |
 | `ResourceA = copy <Resource\|ib\|vb0..vb31>->Region(offset, length)` | 按底层物理字节偏移和长度复制缓冲区片段。 |
-| `PoolX[i] = ref ...` / `PoolX[*] = null\|ref ...` / `PoolA[a:b] = ref PoolB[c:d]` | 文件纹理池（`ring`、`fifo`、`static`）单槽读写、整池清空、广播与等长物理槽区间引用；支持 `pool_variable_default_value` 与 `$PoolX[idx]` 表达式读取及 `store = $PoolX[idx], ...` 写入。 |
+| `PoolX[i] = ref\|copy\|copy_desc\|null ...` / `PoolX[*] = null\|ref ...` / `PoolA[a:b] = ref\|copy PoolB[c:d]` / `PoolA = ref\|copy_desc\|null PoolB` | 通用资源与变量池（支持所有缓冲区/RW 缓冲/RT/DSV/纹理模板、`ring`/`fifo`/`static`/`spatial` 4096×256×4096 空间网格索引、超时淘汰与 `->LastFrame`、`pool_lazy_initialization`、`pool_element_type_switch_reset`、按槽 `max_copies_per_frame` 与 `reset_per_frame_limits = PoolX`、整池代理/复制元数据/重置、`$PoolX[idx]` / `pre` / `post` 池变量赋值与 Ring 池 `pool_persist_variables = 1` 持久化）。 |
 | `clear = <目标> [int\|depth\|stencil] [v0..v3]` | 通用清除命令：支持命名 RTV/DSV/UAV 纹理（1D/2D/2DArray/3D）、RW 缓冲/`RWByteAddressBuffer`/可写 `->Region` 引用，以及 `o0`–`o7`/`o[$i]`、`oD`（`depth`/`stencil`，无模板格式自动屏蔽模板位并递增 `depthWriteVersion`）、`bb`/`r_bb`/`f_bb` 与 `ps-u0..7`/`cs-u0..63`/`*-u[$i]` 管线槽。 |
 | `store = $变量\|$Pool[idx], <源>, 下标` | 从命名上传缓冲、已提交默认堆 UAV/SO 缓冲，或绑定的 `*-cbN`/`*-tN`/`*-uN`/`vbN`/`ib`/`soN`（含动态槽与 GPU 同步默认堆读回）读取 float32 写入标量或池变量（未提交当前录制副本/写入与未初始化默认堆安全跳过）。 |
 
@@ -333,7 +333,7 @@ DX12 的分阶段执行器（`src/DirectX12/Config/DX12CpuCommandLists.h`）在�
 | 一元数学函数与反射查询 | 21 个一元数学函数，以及 `ps_srv_format(N)`、`ps_srv_width(N)`、`ps_srv_height(N)`、`ps_srv_mips(N)`、`ps_declares_texture(N)`（0–63）、`draw_rt_count()` | `src/common/IniUnaryMath.h`、`DX12ShaderReflection.h` |
 | `random(max)` | 两端共用有界采样器。正上限取 [0, max)，负上限取 (max, 0]。换帧更新种子并保留采样序号。含多个取样的二元运算先求右侧操作数 | `src/common/ExpressionFunctions.cpp` |
 | 位运算与移位 | `~ & ^ \| << >>` 与 DX11 共用操作数转换、算术右移和 float32 结果舍入规则。移位数取低 5 位 | `src/common/IniBitwise.h` |
-| 资源与池属性 | 命名资源与 `ib`/`vbN`/`*-cbN`/`*-tN`/`cs-u0..63`/`null` 的 `->width`/`height`/`array`/`mips`/`format`/`stride`/`size`/`offset`/`getmatchformat`/`originalformat`/`tocandidate`，以及 `#Pool`、`#Pool[i]`、`Pool->size`/`index`、`Pool[i]->index`/`getmatchformat`/`originalformat` | `MigotoCommandVmUtils.hpp` |
+| 资源与池属性 | 命名资源与 `ib`/`vbN`/`*-cbN`/`*-tN`/`cs-u0..63`/`null` 的 `->width`/`height`/`array`/`mips`/`format`/`stride`/`size`/`offset`/`getmatchformat`/`originalformat`/`tocandidate`，以及 `#Pool`、`#Pool[i]`、`Pool->size`/`index`、`Pool[i]->index`/`getmatchformat`/`originalformat`/`lastframe` 与 `$Pool[i]` | `MigotoCommandVmUtils.hpp` |
 | 标识符 | 首字符 `$` `_` 字母；后续可含 `\` 与数字（支持 `$\命名空间\变量`） | `MigotoCommandVmUtils.hpp` |
 
 安全条件短路时右侧表达式仍须完整解析语法，仅在运行期跳过可证明无副作用子表达式的求值；含 `random()` 等有副作用或不可跳过子表达式时仍对两侧求值。
@@ -561,7 +561,7 @@ DDS 纹理的像素上传走一条**私有队列 + 围栏**通道（`src/DirectX
 | 递归深度 | 256 层 | `depth > 16` 即停止 |
 | 自递归 | — | 同名列表已在调用栈上时跳过该次调用 |
 | 帧与调用计数器 | `frame_number`、`draw_number`、`dispatch_number` | 均已接入（`draw_number`/`dispatch_number` 按游戏命令列表包装器累计） |
-| `store` / `Region` / `Pool` / `Preset` | 完整支持 | 已支持上传缓冲与游戏 CBV `store`、缓冲 `->Region`、文件纹理 `Pool` 与标量 `Preset`；动态槽/槽范围与非文件纹理池未实现 |
+| `store` / `Region` / `Pool` / `Preset` | 完整支持 | 已支持上传缓冲与默认堆同步 GPU `store`、缓冲 `copy`/`copy_desc`/`ref` `->Region`、通用资源/变量/空间/淘汰/持久化/代理 `Pool`、动态槽/槽范围与标量 `Preset` |
 | CubeMap / 3D / 1D / 数组 DDS | 支持 | 支持（`DX12DdsLayout.cpp`） |
 | 资源 `array`、`mips`、`color_space`、`mode = uav` | 支持 | 均已接入（`RWTexture2D`/`RWTexture2DArray` 持久 UAV、DDS 颜色空间与数组缓冲/纹理） |
 | `format` | 完整 DXGI 格式名与编号 | 同 DX11（`ParseFormatString`） |
