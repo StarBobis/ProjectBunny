@@ -44,6 +44,15 @@ public:
 			DX12PresentIaProperty(inputs->Device(), *name, vertexSlot.has_value(), property, call);
 	}
 
+	static std::optional<float> ResourceProperty(const void *context, const std::wstring &name,
+		std::wstring_view iniNamespace, migoto::ResourceProperty property)
+	{
+		auto *inputs = context ? static_cast<const DX12PresentProgram *>(context)->inputs : nullptr;
+		if (property == migoto::ResourceProperty::MatchFormat)
+			return DX12CpuResourceMatchFormat(context, name, iniNamespace, property);
+		return DX12ReadNamedResourceProperty(inputs ? inputs->Device() : nullptr, nullptr, nullptr, name, iniNamespace, property);
+	}
+
 private:
 	DX12PresentProgram &program;
 	const DX12PresentCall &bindings;
@@ -403,8 +412,9 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 	}
 	readsGameIa = false;
 	for (auto &[name, list] : lists) {
-		list.vm.resourceDeclared = DX12CpuResourceMatchFormatDeclared;
-		list.vm.resourceProperty = DX12CpuResourceMatchFormat;
+		list.vm.resourceContext = program.get();
+		list.vm.resourceDeclared = DX12NamedResourceDeclared;
+		list.vm.resourceProperty = DX12PresentInputs::ResourceProperty;
 	}
 	program->frameLimits = std::move(frameLimits);
 	program->lists = std::move(lists);

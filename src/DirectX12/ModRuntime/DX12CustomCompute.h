@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include "ResourcePropertyResult.h"
+#include "DrawCallParameters.h"
 #include "IniBufferRegion.h"
 #include <unordered_set>
 
@@ -47,6 +48,7 @@ struct DX12ComputeBufferSnapshot
 	D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	Microsoft::WRL::ComPtr<IUnknown> gpuSlot;
 	UINT structureStride = 0;
+	UINT sourceStride = 0;
 	bool ownsCopy = false;
 	bool writableRegionRef = false;
 	bool rawView = false;
@@ -174,11 +176,20 @@ bool DX12HasInputBufferSnapshot(ID3D12GraphicsCommandList *commandList,
 UINT64 DX12CustomComputeBufferSnapshotSize(ID3D12GraphicsCommandList *commandList,
 	const std::wstring &name, const DX12CustomComputeSession *session);
 float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT format, migoto::ResourceProperty property, UINT structureStride = 0);
+uint32_t DX12InferD3D11BindFlags(ID3D12Resource *resource, uint32_t extraFlags = 0);
 float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage,
 	UINT slot, migoto::ResourceProperty property, migoto::BoundView kind, const DX12DispatchSlotMap &assignments);
 float DX12BoundSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot, migoto::ResourceProperty property);
 float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const DX12ComputeResourceRef &reference, migoto::ResourceProperty property, UINT callerSlot = UINT_MAX);
+float DX12EvaluateOutputProperty(ID3D12GraphicsCommandList *list, std::wstring_view targetName, migoto::ResourceProperty property);
+float DX12EvaluateTargetIdentity(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
+	std::wstring_view targetName, std::wstring_view iniNamespace);
+float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
+	std::wstring_view targetName, std::wstring_view iniNamespace,
+	const migoto::BufferHashQuery &query, const DrawCallParameters *call);
 
 bool DX12NamedResourceDeclared(const void *, const std::wstring &name, std::wstring_view iniNamespace, bool matchFormatOnly);
 bool DX12CpuResourceMatchFormatDeclared(const void *, const std::wstring &name, std::wstring_view iniNamespace, bool matchFormatOnly);

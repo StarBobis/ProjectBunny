@@ -26,5 +26,17 @@ namespace ResourcePropertyResult {
 
 namespace migoto {
 enum class BoundView { Srv, Cbv, Uav };
-enum class ResourceProperty { Width, Height, ArraySize, MipLevels, Format, ByteSize, Stride, Offset, MatchFormat };
+enum class ResourceProperty {
+	Width, Height, ArraySize, MipLevels, Format, ByteSize, Stride, Offset, MatchFormat,
+	BindFlags, SourceStride, Identity
+};
+enum class ShaderReflectionProperty {
+	CbMask, CbType, CbSize, CbFirstSlot, CbLastSlot, CbSlotCount,
+	SrvMask, SrvType, SrvStride, SrvDimension, SrvFirstSlot, SrvLastSlot, SrvSlotCount
+};
+enum class BufferRegionHashKind { RegionHash, SpatialHash };
+struct BufferHashQuery {
+	BufferRegionHashKind kind = BufferRegionHashKind::RegionHash;
+	double args[4] = {};
+};
 }

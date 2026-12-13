@@ -215,16 +215,17 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 		commands += "[PoolFirst]\nmatch_format=\nmatch_format=DXGI_FORMAT_R32_UINT\nmatch_format=R16_UINT\n"
 			"[PoolInvalid]\noriginal_format=R16_UINT\nmatch_format=INVALID_FORMAT\n"
 			"[PoolOmitted]\npool_size=1\n"
-			"[Present]\n$releases=PoolShape[0]->array\n$releases=PoolShape[0]->Size\n"
-			"$releases=PoolPaint[0]->width\n$releases=PoolPaint[0]->height\n"
-			"$releases=PoolPaint[0]->mips\n$releases=PoolPaint[0]->format\n"
+			"[Present]\n$releases=PoolShape[0]->offset\n$releases=PoolPaint[0]->unknownprop\n"
 			"ResourceSelected=ref PoolShape[-1]\npost run=CustomShaderShow\n";
 		load(commands.c_str(), DX12ModLoadReason::UserReload);
 		const auto capacity = changed ? 7 : 2;
 		const int match = changed ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R16_UINT;
 		Require(vm.Evaluate(L"$presses") == capacity && vm.Evaluate(L"#PoolShape") == capacity &&
-			vm.Evaluate(L"$paint") == match && vm.Evaluate(L"PoolShape[-1]->getmatchformat") == match,
-			"F10 separates pool capacity from texture dimensions and array counts, and empty match_format falls back");
+			vm.Evaluate(L"$paint") == match && vm.Evaluate(L"PoolShape[-1]->getmatchformat") == match &&
+			vm.Evaluate(L"PoolShape[0]->width") == 64 && vm.Evaluate(L"PoolShape[0]->height") == 32 &&
+			vm.Evaluate(L"PoolShape[0]->mips") == 4 && vm.Evaluate(L"PoolShape[0]->array") == 5 &&
+			vm.Evaluate(L"PoolShape[0]->format") == static_cast<int>(DXGI_FORMAT_R8G8B8A8_UNORM),
+			"F10 separates pool capacity from texture dimensions and array counts, supports Pool[i]->* getters, and empty match_format falls back");
 		Require(vm.Evaluate(L"PoolFirst[0]->getmatchformat") == static_cast<int>(DXGI_FORMAT_R32_UINT) &&
 			vm.Evaluate(L"PoolInvalid[0]->originalformat") == -1 && vm.Evaluate(L"PoolOmitted[0]->originalformat") == -1,
 			"the first nonempty match_format wins, including an invalid value that masks original_format");
@@ -249,7 +250,7 @@ void TestPresentTextureRingPool(ID3D12Device *device, ID3D12CommandQueue *queue,
 		port.state.Gamepad.wButtons = 0;
 		present();
 	}
-	load("$presses=28\n$paint=#PoolPaint[0]\n$presses=#PoolPaint[*]\n$presses=PoolPaint[0]->Size\n$presses=PoolPaint->Width\n"
+	load("$presses=28\n$paint=#PoolPaint[0]\n$presses=#PoolPaint[*]\n$presses=PoolPaint[0]->UnknownMember\n$presses=PoolPaint->Width\n"
 		"$presses=#PoolQueue\n$paint=#PoolSpatial+#PoolBuffer\n"
 		"$releases=#PoolSetting\n[PoolSpatial]\npool_index_type=spatial\n[PoolBuffer]\ntype=buffer\n"
 		"[PoolSetting]\npool_size=#PoolPaint\n", DX12ModLoadReason::UserReload);

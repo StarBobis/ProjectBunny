@@ -11,6 +11,8 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include "IniSpatialPool.h"
+#include "util.h"
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -4489,6 +4491,775 @@ void TestGeneralPoolsSpatialExpirationPersistence(ID3D12Device *device)
 	std::puts("PASS DX12 F8 general resource pools, variable pools, spatial index, expiration & persistence");
 }
 
+void TestIdentityGettersReflectionHashesAndDrawGate(ID3D12Device *device)
+{
+	using namespace Bunny;
+	using Vm = MigotoCommandVmUtils;
+	const auto dir = CreateParityTempDir(L"parity-f9-id-refl-hash-");
+	const auto root = dir / L"d3dx.ini";
+
+	ParityGpuContext ctx(device);
+	D3D12_HEAP_PROPERTIES defaultHeap{};
+	defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_HEAP_PROPERTIES uploadHeap{};
+	uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+	// Create 4x4 RT and D32 DSV
+	D3D12_RESOURCE_DESC rtDesc{};
+	rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	rtDesc.Width = 4;
+	rtDesc.Height = 4;
+	rtDesc.DepthOrArraySize = 1;
+	rtDesc.MipLevels = 1;
+	rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rtDesc.SampleDesc.Count = 1;
+	rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	ComPtr<ID3D12Resource> rtMain;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&defaultHeap, D3D12_HEAP_FLAG_NONE, &rtDesc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtMain)), "F9 rtMain");
+
+	D3D12_RESOURCE_DESC dsDesc = rtDesc;
+	dsDesc.Format = DXGI_FORMAT_D32_FLOAT;
+	dsDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+	ComPtr<ID3D12Resource> ds32;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&defaultHeap, D3D12_HEAP_FLAG_NONE, &dsDesc, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&ds32)), "F9 ds32");
+
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvHeap)), "F9 rtvHeap");
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateRenderTargetView(rtMain.Get(), nullptr, rtv0);
+
+	D3D12_DESCRIPTOR_HEAP_DESC dsvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> dsvHeap;
+	ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&dsvHeap)), "F9 dsvHeap");
+	const D3D12_CPU_DESCRIPTOR_HANDLE dsv0 = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	ctx.wrappedDevice->CreateDepthStencilView(ds32.Get(), nullptr, dsv0);
+
+	// Create 2x2 SRV texture, StructuredBuffer (stride 48), RawBuffer (64B), 2 CBs (256B), VB (3 vertices x 28B = 84B -> 256B), IB (3 uint32 = 12B -> 256B)
+	auto makeUploadBuf = [&](const void *data, UINT bytes, UINT allocBytes = 256) -> ComPtr<ID3D12Resource> {
+		D3D12_RESOURCE_DESC bd{};
+		bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		bd.Width = (std::max)(UINT64{allocBytes}, UINT64{bytes});
+		bd.Height = 1;
+		bd.DepthOrArraySize = 1;
+		bd.MipLevels = 1;
+		bd.SampleDesc.Count = 1;
+		bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		ComPtr<ID3D12Resource> res;
+		ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+			&uploadHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&res)), "F9 upload buf");
+		void *mapped = nullptr;
+		ParityCheckHr(res->Map(0, nullptr, &mapped), "F9 map upload buf");
+		std::memset(mapped, 0, static_cast<size_t>(bd.Width));
+		if (data && bytes)
+			std::memcpy(mapped, data, bytes);
+		res->Unmap(0, nullptr);
+		return res;
+	};
+
+	// Vertex buffer: 3 vertices of {float3 pos (12B), float4 color (16B)} = 28 bytes/vertex
+	const float vbData[21] = {
+		-1.0f, -1.0f, 0.5f,  1.0f, 0.0f, 0.0f, 1.0f,
+		-1.0f,  3.0f, 0.5f,  0.0f, 1.0f, 0.0f, 1.0f,
+		 3.0f, -1.0f, 0.5f,  0.0f, 0.0f, 1.0f, 1.0f
+	};
+	ComPtr<ID3D12Resource> vbA = makeUploadBuf(vbData, sizeof(vbData), 256);
+	const uint32_t ibData[3] = { 0, 1, 2 };
+	ComPtr<ID3D12Resource> ibA = makeUploadBuf(ibData, sizeof(ibData), 256);
+
+	const float cbAData[8] = { 10.5f, 20.5f, 30.5f, 1.0f, 100.0f, 200.0f, 300.0f, 400.0f };
+	const float cbBData[8] = { 11.2f, 20.8f, 30.2f, 1.0f, 100.0f, 200.0f, 300.0f, 400.0f };
+	ComPtr<ID3D12Resource> cbA = makeUploadBuf(cbAData, sizeof(cbAData), 256);
+	ComPtr<ID3D12Resource> cbB = makeUploadBuf(cbBData, sizeof(cbBData), 256);
+
+	const float sbData[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+	ComPtr<ID3D12Resource> sbBuf = makeUploadBuf(sbData, sizeof(sbData), 256);
+	ComPtr<ID3D12Resource> rawBuf = makeUploadBuf(sbData, sizeof(sbData), 256);
+
+	D3D12_RESOURCE_DESC texDesc = rtDesc;
+	texDesc.Width = 2;
+	texDesc.Height = 2;
+	texDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+	ComPtr<ID3D12Resource> tex2d;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&tex2d)), "F9 tex2d");
+
+	D3D12_RESOURCE_DESC uavBufDesc{};
+	uavBufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	uavBufDesc.Width = 256;
+	uavBufDesc.Height = 1;
+	uavBufDesc.DepthOrArraySize = 1;
+	uavBufDesc.MipLevels = 1;
+	uavBufDesc.SampleDesc.Count = 1;
+	uavBufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	uavBufDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	ComPtr<ID3D12Resource> csUavBuf;
+	ParityCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&csUavBuf)), "F9 csUav");
+
+	// Shader-visible CBV/SRV/UAV descriptor heap:
+	// [0] t0 Texture2D, [1] t1 unused, [2] t2 StructuredBuffer(stride 48), [3..4] unused, [5] t5 RawBuffer
+	// [6] b0 VS CB, [7] b1 PS CB, [8] b2 VS dyn CB, [9] CS t1 StructuredBuffer(stride 12), [10] CS u0 UAV
+	D3D12_DESCRIPTOR_HEAP_DESC srvHd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 12, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	ComPtr<ID3D12DescriptorHeap> srvHeap;
+	ParityCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&srvHeap)), "F9 srvHeap");
+	const UINT srvInc = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	auto cpuAt = [&](UINT i) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+		return { srvHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(i) * srvInc };
+	};
+	auto gpuAt = [&](UINT i) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+		return { srvHeap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(i) * srvInc };
+	};
+	D3D12_SHADER_RESOURCE_VIEW_DESC t0Desc{};
+	t0Desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	t0Desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	t0Desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	t0Desc.Texture2D.MipLevels = 1;
+	ctx.wrappedDevice->CreateShaderResourceView(tex2d.Get(), &t0Desc, cpuAt(0));
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC t2Desc{};
+	t2Desc.Format = DXGI_FORMAT_UNKNOWN;
+	t2Desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	t2Desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	t2Desc.Buffer.NumElements = 1;
+	t2Desc.Buffer.StructureByteStride = 48;
+	ctx.wrappedDevice->CreateShaderResourceView(sbBuf.Get(), &t2Desc, cpuAt(2));
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC t5Desc{};
+	t5Desc.Format = DXGI_FORMAT_R32_TYPELESS;
+	t5Desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	t5Desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	t5Desc.Buffer.NumElements = 16;
+	t5Desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+	ctx.wrappedDevice->CreateShaderResourceView(rawBuf.Get(), &t5Desc, cpuAt(5));
+
+	D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc{ cbA->GetGPUVirtualAddress(), 256 };
+	ctx.wrappedDevice->CreateConstantBufferView(&cbvDesc, cpuAt(6));
+	ctx.wrappedDevice->CreateConstantBufferView(&cbvDesc, cpuAt(7));
+	ctx.wrappedDevice->CreateConstantBufferView(&cbvDesc, cpuAt(8));
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC csT1Desc{};
+	csT1Desc.Format = DXGI_FORMAT_UNKNOWN;
+	csT1Desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	csT1Desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	csT1Desc.Buffer.NumElements = 4;
+	csT1Desc.Buffer.StructureByteStride = 12;
+	ctx.wrappedDevice->CreateShaderResourceView(sbBuf.Get(), &csT1Desc, cpuAt(9));
+
+	D3D12_UNORDERED_ACCESS_VIEW_DESC csU0Desc{};
+	csU0Desc.Format = DXGI_FORMAT_UNKNOWN;
+	csU0Desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+	csU0Desc.Buffer.NumElements = 4;
+	csU0Desc.Buffer.StructureByteStride = 4;
+	ctx.wrappedDevice->CreateUnorderedAccessView(csUavBuf.Get(), nullptr, &csU0Desc, cpuAt(10));
+
+	// Graphics Root Signature: [0] PS SRV table t0..t5, [1] VS CBV b0, [2] PS CBV b1 (table), [3] VS CBV b2
+	D3D12_DESCRIPTOR_RANGE gfxSrvRange{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 6, 0, 0, 0 };
+	D3D12_DESCRIPTOR_RANGE gfxCb0Range{ D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0, 0, 0 };
+	D3D12_DESCRIPTOR_RANGE gfxCb1Range{ D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 1, 0, 0 };
+	D3D12_DESCRIPTOR_RANGE gfxCb2Range{ D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 2, 0, 0 };
+	D3D12_ROOT_PARAMETER gfxParams[4]{};
+	gfxParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParams[0].DescriptorTable = { 1, &gfxSrvRange };
+	gfxParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	gfxParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParams[1].DescriptorTable = { 1, &gfxCb0Range };
+	gfxParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+	gfxParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParams[2].DescriptorTable = { 1, &gfxCb1Range };
+	gfxParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	gfxParams[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	gfxParams[3].DescriptorTable = { 1, &gfxCb2Range };
+	gfxParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+	D3D12_ROOT_SIGNATURE_DESC gfxRsDesc{ 4, gfxParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	ParityCheckHr(D3D12SerializeRootSignature(&gfxRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "F9 gfx RS");
+	ComPtr<ID3D12RootSignature> gfxRs;
+	ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&gfxRs)), "F9 create gfx RS");
+
+	// Compute Root Signature: [0] CBV b0, [1] SRV t1, [2] UAV u0
+	D3D12_DESCRIPTOR_RANGE csCb0Range{ D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0, 0, 0 };
+	D3D12_DESCRIPTOR_RANGE csT1Range{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0 };
+	D3D12_DESCRIPTOR_RANGE csU0Range{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0 };
+	D3D12_ROOT_PARAMETER csParams[3]{};
+	csParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	csParams[0].DescriptorTable = { 1, &csCb0Range };
+	csParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	csParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	csParams[1].DescriptorTable = { 1, &csT1Range };
+	csParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	csParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	csParams[2].DescriptorTable = { 1, &csU0Range };
+	csParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	D3D12_ROOT_SIGNATURE_DESC csRsDesc{ 3, csParams, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+	rsBlob.Reset(); rsErr.Reset();
+	ParityCheckHr(D3D12SerializeRootSignature(&csRsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr), "F9 cs RS");
+	ComPtr<ID3D12RootSignature> csRs;
+	ParityCheckHr(ctx.wrappedDevice->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&csRs)), "F9 create cs RS");
+
+	// Compile shaders with rich CB & SRV declarations (DXBC SM5.0)
+	const auto vsBlob = CompileHlsl(
+		"cbuffer Cb0 : register(b0) { float4 v0; float4 v1; float4 v2; float4 v3; };\n"
+		"cbuffer Cb2 : register(b2) { float4 arr[8]; };\n"
+		"struct VsIn { float3 pos : POSITION; float4 col : COLOR; };\n"
+		"struct VsOut { float4 pos : SV_Position; float4 col : COLOR; };\n"
+		"VsOut main(VsIn input, uint vid : SV_VertexID) {\n"
+		"  VsOut o;\n"
+		"  o.pos = float4(input.pos.xy + (v0.xy + v3.xy) * 0.0001f, input.pos.z, 1.0);\n"
+		"  o.col = input.col + arr[vid & 7] * 0.0001f;\n"
+		"  return o;\n"
+		"}\n", "main", "vs_5_0");
+	const auto psBlob = CompileHlsl(
+		"cbuffer PsCb1 : register(b1) { float4 p0; float4 p1; };\n"
+		"Texture2D<float4> tex0 : register(t0);\n"
+		"struct BigElem { float4 a; float4 b; float4 c; };\n"
+		"StructuredBuffer<BigElem> sb2 : register(t2);\n"
+		"ByteAddressBuffer raw5 : register(t5);\n"
+		"float4 main(float4 pos : SV_Position, float4 col : COLOR) : SV_Target {\n"
+		"  float4 s = tex0.Load(int3(0, 0, 0)) + sb2[0].a + asfloat(raw5.Load(0)) + p0 + p1;\n"
+		"  return col + s * 0.0001f;\n"
+		"}\n", "main", "ps_5_0");
+	const auto csBlob = CompileHlsl(
+		"cbuffer CsCb0 : register(b0) { float4 c0; float4 c1; float4 c2; };\n"
+		"StructuredBuffer<float3> csIn : register(t1);\n"
+		"RWStructuredBuffer<float> csOut : register(u0);\n"
+		"[numthreads(1,1,1)]\n"
+		"void main(uint3 id : SV_DispatchThreadID) {\n"
+		"  csOut[0] = csIn[0].x + c0.x + c2.x;\n"
+		"}\n", "main", "cs_5_0");
+
+	const D3D12_INPUT_ELEMENT_DESC layoutElems[2] = {
+		{ "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+		{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+	};
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC gfxPsoDesc{};
+	gfxPsoDesc.pRootSignature = gfxRs.Get();
+	gfxPsoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
+	gfxPsoDesc.PS = { psBlob->GetBufferPointer(), psBlob->GetBufferSize() };
+	gfxPsoDesc.InputLayout = { layoutElems, 2 };
+	gfxPsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	gfxPsoDesc.SampleMask = UINT_MAX;
+	gfxPsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	gfxPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	gfxPsoDesc.DepthStencilState.DepthEnable = FALSE;
+	gfxPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	gfxPsoDesc.NumRenderTargets = 1;
+	gfxPsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	gfxPsoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+	gfxPsoDesc.SampleDesc.Count = 1;
+	ComPtr<ID3D12PipelineState> gfxPso;
+	ParityCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&gfxPsoDesc, IID_PPV_ARGS(&gfxPso)), "F9 create gfx PSO");
+
+	D3D12_COMPUTE_PIPELINE_STATE_DESC csPsoDesc{};
+	csPsoDesc.pRootSignature = csRs.Get();
+	csPsoDesc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+	ComPtr<ID3D12PipelineState> csPso;
+	ParityCheckHr(ctx.wrappedDevice->CreateComputePipelineState(&csPsoDesc, IID_PPV_ARGS(&csPso)), "F9 create cs PSO");
+
+	const uint64_t psHash = DX12ModHashShaderBytecode(psBlob->GetBufferPointer(), psBlob->GetBufferSize());
+	const uint64_t csHash = DX12ModHashShaderBytecode(csBlob->GetBufferPointer(), csBlob->GetBufferSize());
+	wchar_t psHex[32]{}, csHex[32]{};
+	swprintf_s(psHex, L"%016llx", static_cast<unsigned long long>(psHash));
+	swprintf_s(csHex, L"%016llx", static_cast<unsigned long long>(csHash));
+
+	const D3D12_VERTEX_BUFFER_VIEW vbv{ vbA->GetGPUVirtualAddress(), sizeof(vbData), 28 };
+	const D3D12_INDEX_BUFFER_VIEW ibv{ ibA->GetGPUVirtualAddress(), sizeof(ibData), DXGI_FORMAT_R32_UINT };
+	const D3D12_VIEWPORT vp4{ 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+	const D3D12_RECT scissor4{ 0, 0, 4, 4 };
+	ID3D12DescriptorHeap *heaps[1] = { srvHeap.Get() };
+
+	auto runGfxAndCs = [&](ID3D12Resource *psCbBuf) {
+		D3D12_CONSTANT_BUFFER_VIEW_DESC d{ psCbBuf->GetGPUVirtualAddress(), 256 };
+		ctx.wrappedDevice->CreateConstantBufferView(&d, cpuAt(7));
+		ctx.Reset();
+		ctx.list->SetDescriptorHeaps(1, heaps);
+		ctx.list->SetGraphicsRootSignature(gfxRs.Get());
+		ctx.list->SetGraphicsRootDescriptorTable(0, gpuAt(0));
+		ctx.list->SetGraphicsRootDescriptorTable(1, gpuAt(6));
+		ctx.list->SetGraphicsRootDescriptorTable(2, gpuAt(7));
+		ctx.list->SetGraphicsRootDescriptorTable(3, gpuAt(8));
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->IASetVertexBuffers(0, 1, &vbv);
+		ctx.list->IASetIndexBuffer(&ibv);
+		ctx.list->RSSetViewports(1, &vp4);
+		ctx.list->RSSetScissorRects(1, &scissor4);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, &dsv0);
+		ctx.list->SetPipelineState(gfxPso.Get());
+		ctx.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+		ctx.list->SetComputeRootSignature(csRs.Get());
+		ctx.list->SetComputeRootDescriptorTable(0, gpuAt(6));
+		ctx.list->SetComputeRootDescriptorTable(1, gpuAt(9));
+		ctx.list->SetComputeRootDescriptorTable(2, gpuAt(10));
+		ctx.list->SetPipelineState(csPso.Get());
+		ctx.list->Dispatch(1, 1, 1);
+		ctx.SubmitAndWait();
+	};
+
+	const auto savedTiming = Vm::frameTiming.load(std::memory_order_acquire);
+	Vm::frameTiming.store({ 1.0f, 1.0f / 120.0f, 120.0f, 10.0f }, std::memory_order_release);
+
+	// === Part 1: @ Identity, BindFlags, SourceStride, ElementFormat/Offset, Shader Reflection (VS/PS/CS/unbound HS) ===
+	{
+		std::wofstream out(root);
+		out << L"[Constants]\n"
+			L"global $id_null = -1\n"
+			L"global $id_res1 = 0\n"
+			L"global $id_res2 = 0\n"
+			L"global $id_poolA = 0\n"
+			L"global $id_poolB = 0\n"
+			L"global $id_poolB_ref = 0\n"
+			L"global $id_poolB_null = 0\n"
+			L"global $id_slot0 = 0\n"
+			L"global $id_slot1 = 0\n"
+			L"global $id_vb0 = 0\n"
+			L"global $id_ib = 0\n"
+			L"global $id_pst0 = 0\n"
+			L"global $id_pscb1 = 0\n"
+			L"global $id_o0 = 0\n"
+			L"global $id_od = 0\n"
+			L"global $bf_named = 0\n"
+			L"global $bf_vb0 = 0\n"
+			L"global $bf_ib = 0\n"
+			L"global $bf_cb1 = 0\n"
+			L"global $bf_o0 = 0\n"
+			L"global $bf_od = 0\n"
+			L"global $bf_null = -1\n"
+			L"global $ss_copy = -9\n"
+			L"global $ss_named = -9\n"
+			L"global $ss_vb0 = -9\n"
+			L"global $ef_pos = -9\n"
+			L"global $eo_pos = -9\n"
+			L"global $ef_col = -9\n"
+			L"global $eo_col = -9\n"
+			L"global $eo_col_after = -9\n"
+			L"global $ef_missing = 0\n"
+			L"global $vs_cb_mask = -9\n"
+			L"global $vs_cb_cnt = -9\n"
+			L"global $vs_cb_first = -9\n"
+			L"global $vs_cb_last = -9\n"
+			L"global $vs_cb_t0 = -9\n"
+			L"global $vs_cb_s0 = -9\n"
+			L"global $vs_cb_t1 = -9\n"
+			L"global $vs_cb_s1 = -9\n"
+			L"global $vs_cb_t2 = -9\n"
+			L"global $vs_cb_s2 = -9\n"
+			L"global $vs_cb_oob = 0\n"
+			L"global $ps_srv_mask = -9\n"
+			L"global $ps_srv_cnt = -9\n"
+			L"global $ps_srv_first = -9\n"
+			L"global $ps_srv_last = -9\n"
+			L"global $ps_t0_type = -9\n"
+			L"global $ps_t0_dim = -9\n"
+			L"global $ps_t0_str = -9\n"
+			L"global $ps_t2_type = -9\n"
+			L"global $ps_t2_dim = -9\n"
+			L"global $ps_t2_str = -9\n"
+			L"global $ps_t5_type = -9\n"
+			L"global $ps_t5_dim = -9\n"
+			L"global $ps_t5_str = -9\n"
+			L"global $ps_t1_type = -9\n"
+			L"global $ps_t1_dim = 0\n"
+			L"global $ps_t_oob = 0\n"
+			L"global $hs_unbound = 9\n"
+			L"global $hs_unbound_slot = 9\n"
+			L"global $cs_cb_cnt = -9\n"
+			L"global $cs_cb_s0 = -9\n"
+			L"global $cs_srv_cnt = -9\n"
+			L"global $cs_srv_first = -9\n"
+			L"global $cs_srv_t1_type = -9\n"
+			L"global $cs_srv_t1_str = -9\n"
+			L"global $cs_srv_t1_dim = -9\n"
+			L"global $cs_vs_unbound = 9\n"
+			L"global $pool_slot_sz = -9\n"
+			L"global $pool_slot_fmt = -9\n"
+			L"global $o0_w = -9\n"
+			L"global $o0_h = -9\n"
+			L"global $o0_fmt = -9\n"
+			L"global $od_fmt = -9\n"
+			L"[ResourceNamedBuf]\n"
+			L"type = Buffer\n"
+			L"format = R32_FLOAT\n"
+			L"bind_flags = vertex_buffer shader_resource\n"
+			L"data = 1.0 2.0 3.0 4.0\n"
+			L"[ResourceCopyVb]\n"
+			L"type = Buffer\n"
+			L"format = R32_FLOAT\n"
+			L"[PoolIdA]\n"
+			L"pool_size = 2\n"
+			L"pool_index_type = ring\n"
+			L"pool_lazy_initialization = 0\n"
+			L"type = Buffer\n"
+			L"format = R32_FLOAT\n"
+			L"stride = 4\n"
+			L"data = 9.0 8.0\n"
+			L"[PoolIdB]\n"
+			L"pool_size = 2\n"
+			L"pool_index_type = ring\n"
+			L"type = Buffer\n"
+			L"stride = 4\n"
+			L"[ShaderOverrideGfx]\n"
+			L"hash = " << psHex << L"\n"
+			L"$id_null = @null\n"
+			L"$id_res1 = @ResourceNamedBuf\n"
+			L"$id_res2 = @ResourceNamedBuf\n"
+			L"$id_poolA = @PoolIdA\n"
+			L"$id_poolB = @PoolIdB\n"
+			L"PoolIdB = ref PoolIdA\n"
+			L"$id_poolB_ref = @PoolIdB\n"
+			L"PoolIdB = null\n"
+			L"$id_poolB_null = @PoolIdB\n"
+			L"$id_slot0 = @PoolIdA[0]\n"
+			L"$id_slot1 = @PoolIdA[1]\n"
+			L"$pool_slot_sz = PoolIdA[0]->Size\n"
+			L"$pool_slot_fmt = PoolIdA[0]->Format\n"
+			L"$o0_w = o0->Width\n"
+			L"$o0_h = o0->Height\n"
+			L"$o0_fmt = o0->Format\n"
+			L"$od_fmt = oD->Format\n"
+			L"$id_vb0 = @vb0\n"
+			L"$id_ib = @ib\n"
+			L"$id_pst0 = @ps-t0\n"
+			L"$id_pscb1 = @ps-cb1\n"
+			L"$id_o0 = @o0\n"
+			L"$id_od = @oD\n"
+			L"$bf_named = ResourceNamedBuf->BindFlags\n"
+			L"$bf_vb0 = vb0->BindFlags\n"
+			L"$bf_ib = ib->BindFlags\n"
+			L"$bf_cb1 = ps-cb1->BindFlags\n"
+			L"$bf_o0 = o0->BindFlags\n"
+			L"$bf_od = oD->BindFlags\n"
+			L"$bf_null = null->BindFlags\n"
+			L"ResourceCopyVb = copy vb0\n"
+			L"$ss_copy = ResourceCopyVb->SourceStride\n"
+			L"$ss_named = ResourceNamedBuf->SourceStride\n"
+			L"$ss_vb0 = vb0->SourceStride\n"
+			L"$ef_pos = vb0->ElementFormat(POSITION, 0)\n"
+			L"$eo_pos = vb0->ElementOffset(POSITION, 0)\n"
+			L"$ef_col = vb0->ElementFormat(\"COLOR\", 0)\n"
+			L"$eo_col = vb0->ElementOffset(COLOR, 0)\n"
+			L"vb0->ElementOffset(COLOR, 0) = 16\n"
+			L"$eo_col_after = vb0->ElementOffset(COLOR, 0)\n"
+			L"$ef_missing = vb0->ElementFormat(NONEXISTENT, 0)\n"
+			L"$vs_cb_mask = vs->cb_mask\n"
+			L"$vs_cb_cnt = vs->cb_slot_count\n"
+			L"$vs_cb_first = vs->cb_first_slot\n"
+			L"$vs_cb_last = vs->cb_last_slot\n"
+			L"$vs_cb_t0 = vs->cb_type(0)\n"
+			L"$vs_cb_s0 = vs->cb_size(0)\n"
+			L"$vs_cb_t1 = vs->cb_type(1)\n"
+			L"$vs_cb_s1 = vs->cb_size(1)\n"
+			L"$vs_cb_t2 = vs->cb_type(2)\n"
+			L"$vs_cb_s2 = vs->cb_size(2)\n"
+			L"$vs_cb_oob = vs->cb_type(14)\n"
+			L"$ps_srv_mask = ps->srv_mask\n"
+			L"$ps_srv_cnt = ps->srv_slot_count\n"
+			L"$ps_srv_first = ps->srv_first_slot\n"
+			L"$ps_srv_last = ps->srv_last_slot\n"
+			L"$ps_t0_type = ps->srv_type(0)\n"
+			L"$ps_t0_dim = ps->srv_dimension(0)\n"
+			L"$ps_t0_str = ps->srv_stride(0)\n"
+			L"$ps_t2_type = ps->srv_type(2)\n"
+			L"$ps_t2_dim = ps->srv_dimension(2)\n"
+			L"$ps_t2_str = ps->srv_stride(2)\n"
+			L"$ps_t5_type = ps->srv_type(5)\n"
+			L"$ps_t5_dim = ps->srv_dimension(5)\n"
+			L"$ps_t5_str = ps->srv_stride(5)\n"
+			L"$ps_t1_type = ps->srv_type(1)\n"
+			L"$ps_t1_dim = ps->srv_dimension(1)\n"
+			L"$ps_t_oob = ps->srv_type(128)\n"
+			L"$hs_unbound = hs->cb_slot_count\n"
+			L"$hs_unbound_slot = hs->cb_type(99)\n"
+			L"[ShaderOverrideCs]\n"
+			L"hash = " << csHex << L"\n"
+			L"$cs_cb_cnt = cs->cb_slot_count\n"
+			L"$cs_cb_s0 = cs->cb_size(0)\n"
+			L"$cs_srv_cnt = cs->srv_slot_count\n"
+			L"$cs_srv_first = cs->srv_first_slot\n"
+			L"$cs_srv_t1_type = cs->srv_type(1)\n"
+			L"$cs_srv_t1_str = cs->srv_stride(1)\n"
+			L"$cs_srv_t1_dim = cs->srv_dimension(1)\n"
+			L"$cs_vs_unbound = vs->cb_slot_count\n";
+		out.close();
+
+		ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load F9 Part 1 INI");
+		DX12ModRefreshRuntimeStateAfterReload();
+		runGfxAndCs(cbA.Get());
+
+		std::unordered_map<std::wstring, double> g;
+		Vm::CopyGlobals(&g);
+		ParityRequire(g[L"$id_null"] == 0.0, "@null returns 0");
+		ParityRequire(g[L"$id_res1"] > 0.0 && g[L"$id_res1"] == g[L"$id_res2"], "@ResourceNamedBuf returns stable positive float30 identity");
+		ParityRequire(g[L"$id_poola"] > 0.0 && g[L"$id_poolb"] > 0.0 && g[L"$id_poola"] != g[L"$id_poolb"], "@PoolIdA and @PoolIdB are distinct");
+		ParityRequire(g[L"$id_poolb_ref"] == g[L"$id_poola"], "@PoolIdB after ref resolves root pool identity");
+		ParityRequire(g[L"$id_poolb_null"] == g[L"$id_poolb"], "@PoolIdB after null reverts to own identity");
+		ParityRequire(g[L"$id_slot0"] > 0.0 && g[L"$id_slot1"] > 0.0 && g[L"$id_slot0"] != g[L"$id_slot1"], "@PoolIdA[0] and [1] are distinct");
+		ParityRequire(g[L"$pool_slot_sz"] == 8.0 && g[L"$pool_slot_fmt"] == static_cast<double>(DXGI_FORMAT_R32_FLOAT),
+			"PoolIdA[0]->Size == 8 and ->Format == R32_FLOAT");
+		ParityRequire(g[L"$o0_w"] == 4.0 && g[L"$o0_h"] == 4.0 &&
+			g[L"$o0_fmt"] == static_cast<double>(DXGI_FORMAT_R8G8B8A8_UNORM) &&
+			g[L"$od_fmt"] == static_cast<double>(DXGI_FORMAT_D32_FLOAT),
+			"o0->Width/Height/Format and oD->Format return exact output target properties");
+		ParityRequire(g[L"$id_vb0"] > 0.0 && g[L"$id_ib"] > 0.0 && g[L"$id_vb0"] != g[L"$id_ib"], "@vb0 and @ib are distinct non-zero");
+		ParityRequire(g[L"$id_pst0"] > 0.0 && g[L"$id_pscb1"] > 0.0 && g[L"$id_o0"] > 0.0 && g[L"$id_od"] > 0.0 && g[L"$id_o0"] != g[L"$id_od"],
+			"@ps-t0, @ps-cb1, @o0, @oD return non-zero distinct identities");
+		ParityRequire(g[L"$bf_named"] == 9.0, "ResourceNamedBuf->BindFlags == VERTEX_BUFFER|SHADER_RESOURCE (9)");
+		ParityRequire((static_cast<uint32_t>(g[L"$bf_vb0"]) & 0x1u) != 0, "vb0->BindFlags has VERTEX_BUFFER");
+		ParityRequire((static_cast<uint32_t>(g[L"$bf_ib"]) & 0x2u) != 0, "ib->BindFlags has INDEX_BUFFER");
+		ParityRequire((static_cast<uint32_t>(g[L"$bf_cb1"]) & 0x4u) != 0, "ps-cb1->BindFlags has CONSTANT_BUFFER");
+		ParityRequire((static_cast<uint32_t>(g[L"$bf_o0"]) & 0x20u) != 0, "o0->BindFlags has RENDER_TARGET");
+		ParityRequire((static_cast<uint32_t>(g[L"$bf_od"]) & 0x40u) != 0, "oD->BindFlags has DEPTH_STENCIL");
+		ParityRequire(g[L"$bf_null"] == 0.0, "null->BindFlags == 0");
+		ParityRequire(g[L"$ss_copy"] == 28.0, "ResourceCopyVb->SourceStride preserved vb0 stride 28");
+		ParityRequire(g[L"$ss_named"] == 0.0, "ResourceNamedBuf->SourceStride defaults to 0");
+		ParityRequire(g[L"$ss_vb0"] == -1.0, "vb0->SourceStride returns -1 for non-custom slot");
+		ParityRequire(g[L"$ef_pos"] == static_cast<double>(DXGI_FORMAT_R32G32B32_FLOAT), "vb0->ElementFormat(POSITION, 0)");
+		ParityRequire(g[L"$eo_pos"] == 0.0, "vb0->ElementOffset(POSITION, 0) == 0");
+		ParityRequire(g[L"$ef_col"] == static_cast<double>(DXGI_FORMAT_R32G32B32A32_FLOAT), "vb0->ElementFormat(COLOR, 0)");
+		ParityRequire(g[L"$eo_col"] == 12.0, "vb0->ElementOffset(COLOR, 0) resolved APPEND_ALIGNED to 12");
+		ParityRequire(g[L"$eo_col_after"] == 16.0, "vb0->ElementOffset(COLOR, 0) reflected pending override 16");
+		ParityRequire(g[L"$ef_missing"] == -1.0, "vb0->ElementFormat(NONEXISTENT, 0) == -1");
+		ParityRequire(g[L"$vs_cb_mask"] == 0.0, "vs->cb_mask == 0");
+		ParityRequire(g[L"$vs_cb_cnt"] == 2.0 && g[L"$vs_cb_first"] == 0.0 && g[L"$vs_cb_last"] == 2.0, "vs CB slot summary");
+		ParityRequire(g[L"$vs_cb_t0"] == 1.0 && g[L"$vs_cb_s0"] == 4.0, "vs cb0 immediate indexed, 4 float4s");
+		ParityRequire(g[L"$vs_cb_t1"] == 0.0 && g[L"$vs_cb_s1"] == -1.0, "vs cb1 undeclared");
+		ParityRequire(g[L"$vs_cb_t2"] == 2.0 && g[L"$vs_cb_s2"] == 8.0, "vs cb2 dynamic indexed, 8 float4s");
+		ParityRequire(g[L"$vs_cb_oob"] == -1.0, "vs cb_type(14) OOB == -1");
+		ParityRequire(g[L"$ps_srv_mask"] == 0.0 && g[L"$ps_srv_cnt"] == 3.0 && g[L"$ps_srv_first"] == 0.0 && g[L"$ps_srv_last"] == 5.0,
+			"ps SRV slot summary");
+		ParityRequire(g[L"$ps_t0_type"] == 1.0 && g[L"$ps_t0_dim"] == 4.0 && g[L"$ps_t0_str"] == 0.0, "ps t0 TYPED TEXTURE2D");
+		ParityRequire(g[L"$ps_t2_type"] == 2.0 && g[L"$ps_t2_dim"] == 1.0 && g[L"$ps_t2_str"] == 48.0, "ps t2 STRUCTURED stride 48");
+		ParityRequire(g[L"$ps_t5_type"] == 3.0 && g[L"$ps_t5_dim"] == 11.0 && g[L"$ps_t5_str"] == 0.0, "ps t5 RAW BUFFEREX");
+		ParityRequire(g[L"$ps_t1_type"] == 0.0 && g[L"$ps_t1_dim"] == -1.0 && g[L"$ps_t_oob"] == -1.0, "ps undeclared/OOB SRV");
+		const float hsUnbound = static_cast<float>(g[L"$hs_unbound"]);
+		const float hsUnboundSlot = static_cast<float>(g[L"$hs_unbound_slot"]);
+		ParityRequire(hsUnbound == 0.0f && std::signbit(hsUnbound), "unbound hs->cb_slot_count is -0.0");
+		ParityRequire(hsUnboundSlot == 0.0f && std::signbit(hsUnboundSlot), "unbound hs->cb_type(99) is -0.0 before slot check");
+		ParityRequire(g[L"$cs_cb_cnt"] == 1.0 && g[L"$cs_cb_s0"] == 3.0, "cs cb0 size 3 float4s");
+		ParityRequire(g[L"$cs_srv_cnt"] == 1.0 && g[L"$cs_srv_first"] == 1.0 &&
+			g[L"$cs_srv_t1_type"] == 2.0 && g[L"$cs_srv_t1_str"] == 12.0 && g[L"$cs_srv_t1_dim"] == 1.0, "cs t1 STRUCTURED stride 12");
+		const float csVsUnbound = static_cast<float>(g[L"$cs_vs_unbound"]);
+		ParityRequire(csVsUnbound == 0.0f && std::signbit(csVsUnbound), "unbound vs in compute dispatch is -0.0");
+		ParityRequire(ctx.debugErrorCount == 0, "F9 Part 1 zero D3D12 Debug Layer errors");
+	}
+
+	// === Part 2: cache_resource_data policy, track_region_hashes, ->HashRegion, ->SpatialHash + Spatial Pool ===
+	{
+		const float expectedCbHash = migoto::EncodeFloat30(migoto::HashUnsigned32(crc32c_hw(0, cbAData, 16)));
+		const float expectedVbHash = migoto::EncodeFloat30(migoto::HashUnsigned32(crc32c_hw(0, vbData, 16)));
+		const float expectedSpatial = migoto::UInt32BitsToFloat(migoto::PackSpatialCellCoords(10.5f, 20.5f, 30.5f, 1.0f));
+		const float namedData[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+		const float expectedNamedHash = migoto::EncodeFloat30(migoto::HashUnsigned32(crc32c_hw(0, namedData, 16)));
+
+		// 2a. cache_resource_data = constant_buffer (CB allowed, VB blocked) + SpatialHash -> Spatial Pool
+		{
+			std::wofstream out(root);
+			out << L"[Rendering]\n"
+				L"cache_resource_data = constant_buffer\n"
+				L"[Constants]\n"
+				L"global $h_cb = 0\n"
+				L"global $h_cb_oob = 0\n"
+				L"global $h_vb_blocked = 0\n"
+				L"global $h_spat = 0\n"
+				L"global $spat_read = 0\n"
+				L"global $step = 0\n"
+				L"[PoolSpat]\n"
+				L"pool_size = 4\n"
+				L"pool_index_type = spatial\n"
+				L"pool_spatial_radius = 1\n"
+				L"pool_variable_default_value = -1\n"
+				L"[ShaderOverrideGfx]\n"
+				L"hash = " << psHex << L"\n"
+				L"$h_cb = ps-cb1->HashRegion(0, 16)\n"
+				L"$h_cb_oob = ps-cb1->HashRegion(9999, 16)\n"
+				L"$h_vb_blocked = vb0->HashRegion(0, 16)\n"
+				L"$h_spat = ps-cb1->SpatialHash(0, 1, 2, 1.0)\n"
+				L"if $step == 0\n"
+				L"  $PoolSpat[ps-cb1->SpatialHash(0, 1, 2, 1.0)] = 777\n"
+				L"else\n"
+				L"  $spat_read = $PoolSpat[ps-cb1->SpatialHash(0, 1, 2, 1.0)]\n"
+				L"endif\n";
+			out.close();
+
+			ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load F9 Part 2a INI");
+			DX12ModRefreshRuntimeStateAfterReload();
+			ParityRequire(DX12GetDataCacheBindFlags() == DX12DataCacheBindFlags::ConstantBuffer,
+				"cache_resource_data = constant_buffer sets flag 0x4");
+
+			// Step 0: draw with cbA (10.5, 20.5, 30.5)
+			runGfxAndCs(cbA.Get());
+			std::unordered_map<std::wstring, double> g;
+			Vm::CopyGlobals(&g);
+			ParityRequire(migoto::FloatToUInt32Bits(static_cast<float>(g[L"$h_cb"])) == migoto::FloatToUInt32Bits(expectedCbHash),
+				"ps-cb1->HashRegion(0, 16) matches exact CRC32C float30");
+			ParityRequire(g[L"$h_cb_oob"] == -1.0, "ps-cb1->HashRegion OOB returns -1");
+			ParityRequire(g[L"$h_vb_blocked"] == -1.0, "vb0->HashRegion blocked when cache_resource_data = constant_buffer");
+			ParityRequire(migoto::FloatToUInt32Bits(static_cast<float>(g[L"$h_spat"])) == migoto::FloatToUInt32Bits(expectedSpatial),
+				"ps-cb1->SpatialHash(0, 1, 2, 1.0) matches exact packed 12/8/12 spatial hash");
+
+			// Step 1: draw with cbB (11.2, 20.8, 30.2 — Chebyshev distance 1) -> reads 777 from PoolSpat!
+			Vm::SetGlobal(L"$step", 1.0);
+			runGfxAndCs(cbB.Get());
+			Vm::CopyGlobals(&g);
+			ParityRequire(g[L"$spat_read"] == 777.0, "SpatialHash fed into spatial pool matched neighbor within radius 1");
+		}
+
+		// 2b. cache_resource_data = none + track_region_hashes = 1 forces ALL (0x7)
+		{
+			std::wofstream out(root);
+			out << L"[Rendering]\n"
+				L"cache_resource_data = none\n"
+				L"track_region_hashes = 1\n"
+				L"[Constants]\n"
+				L"global $h_vb = 0\n"
+				L"global $h_named = 0\n"
+				L"global $h_pool = 0\n"
+				L"[ResourceNamedBuf]\n"
+				L"type = Buffer\n"
+				L"format = R32_FLOAT\n"
+				L"data = 1.0 2.0 3.0 4.0\n"
+				L"[PoolData]\n"
+				L"pool_size = 2\n"
+				L"pool_index_type = ring\n"
+				L"pool_lazy_initialization = 0\n"
+				L"type = Buffer\n"
+				L"format = R32_FLOAT\n"
+				L"data = 1.0 2.0 3.0 4.0\n"
+				L"[ShaderOverrideGfx]\n"
+				L"hash = " << psHex << L"\n"
+				L"$h_vb = vb0->HashRegion(0, 16)\n"
+				L"$h_named = ResourceNamedBuf->HashRegion(0, 16)\n"
+				L"$h_pool = PoolData[0]->HashRegion(0, 16)\n";
+			out.close();
+
+			ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load F9 Part 2b INI");
+			DX12ModRefreshRuntimeStateAfterReload();
+			ParityRequire(DX12GetDataCacheBindFlags() == DX12DataCacheBindFlags::All,
+				"track_region_hashes = 1 overrides cache_resource_data = none to ALL");
+
+			runGfxAndCs(cbA.Get());
+			std::unordered_map<std::wstring, double> g;
+			Vm::CopyGlobals(&g);
+			ParityRequire(migoto::FloatToUInt32Bits(static_cast<float>(g[L"$h_vb"])) == migoto::FloatToUInt32Bits(expectedVbHash),
+				"vb0->HashRegion(0, 16) matches exact CRC32C float30");
+			ParityRequire(migoto::FloatToUInt32Bits(static_cast<float>(g[L"$h_named"])) == migoto::FloatToUInt32Bits(expectedNamedHash),
+				"ResourceNamedBuf->HashRegion(0, 16) matches exact CRC32C float30");
+			ParityRequire(migoto::FloatToUInt32Bits(static_cast<float>(g[L"$h_pool"])) == migoto::FloatToUInt32Bits(expectedNamedHash),
+				"PoolData[0]->HashRegion(0, 16) matches exact CRC32C float30");
+		}
+
+		// 2c. Invalid cache_resource_data flag does NOT retain old policy
+		{
+			std::wofstream out(root);
+			out << L"[Rendering]\n"
+				L"cache_resource_data = bogus_flag\n"
+				L"[Constants]\n"
+				L"global $h_cb_off = 0\n"
+				L"[ShaderOverrideGfx]\n"
+				L"hash = " << psHex << L"\n"
+				L"$h_cb_off = ps-cb1->HashRegion(0, 16)\n";
+			out.close();
+			ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load F9 Part 2c INI");
+			DX12ModRefreshRuntimeStateAfterReload();
+			ParityRequire(DX12GetDataCacheBindFlags() == DX12DataCacheBindFlags::None,
+				"invalid cache_resource_data resets policy to None");
+			runGfxAndCs(cbA.Get());
+			std::unordered_map<std::wstring, double> g;
+			Vm::CopyGlobals(&g);
+			ParityRequire(g[L"$h_cb_off"] == -1.0, "ps-cb1->HashRegion returns -1 when policy is None");
+		}
+		ParityRequire(ctx.debugErrorCount == 0, "F9 Part 2 zero D3D12 Debug Layer errors");
+	}
+
+	// === Part 3: Expanded draw_has_override_slots (o0, oD, fuzzy VB buffer match, invalid rejection) ===
+	{
+		// 3a. o0 fuzzy RT match -> draw_has_override == 1
+		{
+			std::wofstream out(root);
+			out << L"[Rendering]\n"
+				L"draw_has_override_slots = o0\n"
+				L"[Constants]\n"
+				L"global $has_ov = -1\n"
+				L"[TextureOverrideRt4x4]\n"
+				L"match_type = Texture2D\n"
+				L"match_width = 4\n"
+				L"match_height = 4\n"
+				L"match_format = R8G8B8A8_UNORM\n"
+				L"filter_index = 2\n"
+				L"[ShaderOverrideGfx]\n"
+				L"hash = " << psHex << L"\n"
+				L"$has_ov = draw_has_override\n";
+			out.close();
+			ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load F9 Part 3a INI");
+			DX12ModRefreshRuntimeStateAfterReload();
+			runGfxAndCs(cbA.Get());
+			std::unordered_map<std::wstring, double> g;
+			Vm::CopyGlobals(&g);
+			ParityRequire(g[L"$has_ov"] == 1.0, "draw_has_override_slots = o0 detects matching RT TextureOverride");
+		}
+
+		// 3b. oD with only RT TextureOverride (mismatch) -> draw_has_override == 0
+		{
+			std::wofstream out(root);
+			out << L"[Rendering]\n"
+				L"draw_has_override_slots = oD\n"
+				L"[Constants]\n"
+				L"global $has_ov = -1\n"
+				L"[TextureOverrideRt4x4]\n"
+				L"match_type = Texture2D\n"
+				L"match_width = 4\n"
+				L"match_height = 4\n"
+				L"match_format = R8G8B8A8_UNORM\n"
+				L"filter_index = 2\n"
+				L"[ShaderOverrideGfx]\n"
+				L"hash = " << psHex << L"\n"
+				L"$has_ov = draw_has_override\n";
+			out.close();
+			ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load F9 Part 3b INI");
+			DX12ModRefreshRuntimeStateAfterReload();
+			runGfxAndCs(cbA.Get());
+			std::unordered_map<std::wstring, double> g;
+			Vm::CopyGlobals(&g);
+			ParityRequire(g[L"$has_ov"] == 0.0, "draw_has_override_slots = oD returns 0 when only RT override exists");
+		}
+
+		// 3c. vb0 fuzzy buffer byte-width match -> draw_has_override == 1
+		{
+			std::wofstream out(root);
+			out << L"[Rendering]\n"
+				L"draw_has_override_slots = vb0\n"
+				L"[Constants]\n"
+				L"global $has_ov = -1\n"
+				L"[TextureOverrideFuzzyVb]\n"
+				L"match_type = Buffer\n"
+				L"match_byte_width = 256\n"
+				L"match_usage = Dynamic\n"
+				L"filter_index = 3\n"
+				L"[ShaderOverrideGfx]\n"
+				L"hash = " << psHex << L"\n"
+				L"$has_ov = draw_has_override\n";
+			out.close();
+			ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload), "load F9 Part 3c INI");
+			DX12ModRefreshRuntimeStateAfterReload();
+			runGfxAndCs(cbA.Get());
+			std::unordered_map<std::wstring, double> g;
+			Vm::CopyGlobals(&g);
+			ParityRequire(g[L"$has_ov"] == 1.0, "draw_has_override_slots = vb0 detects fuzzy buffer TextureOverride");
+		}
+		ParityRequire(ctx.debugErrorCount == 0, "F9 Part 3 zero D3D12 Debug Layer errors");
+	}
+
+	Vm::frameTiming.store(savedTiming, std::memory_order_release);
+	std::ofstream(root) << "[Constants]\n";
+	ParityRequire(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"restore clean state after F9 test");
+	DX12ModRefreshRuntimeStateAfterReload();
+	std::filesystem::remove_all(dir);
+	std::puts("PASS DX12 F9 @ identity, getters, shader reflection, cache_resource_data, HashRegion/SpatialHash & draw_has_override");
+}
+
 } // namespace
 
 bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
@@ -4515,6 +5286,10 @@ bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device)
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--general-pools") == 0) {
 		TestGeneralPoolsSpatialExpirationPersistence(device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--identity-getters-reflection-hashes") == 0) {
+		TestIdentityGettersReflectionHashesAndDrawGate(device);
 		return true;
 	}
 	return false;

@@ -138,8 +138,9 @@ additional_foreground_window = My Controller
 | `disassemble_undecipherable_custom_data` | `0` | F9 反汇编 DXBC 时保留无法识别的自定义数据段 |
 | `patch_assembly_cb_offsets` | `0` | F9 反汇编 DXBC 时修补常量缓冲偏移注释 |
 | `recursive_include` | `1` | `ShaderFixes` 编译 HLSL 时是否允许递归查找头文件 |
-| `draw_has_override_slots` | 空 | 为 `draw_has_override` 配置参与检测的绑定槽位列表 |
-| `track_region_hashes` | `0` | 控制区域哈希追踪兼容标志 |
+| `draw_has_override_slots` | 空 | 为 `draw_has_override` 配置参与检测的绑定槽位列表（支持 `ib`/`vb0..31`/`o0..7`/`oD`/`so0..3` 及 6 阶段 `-t`/`-cb`/`ps-u`/`cs-u` 与区间） |
+| `cache_resource_data` | `none` | 控制允许 `->HashRegion` / `->SpatialHash` 读取的缓冲类别（`none`/`vertex_buffer`/`index_buffer`/`constant_buffer`/`all`，空格分隔；无效项告警并复位为 `none`） |
+| `track_region_hashes` | `0` | 设为 `1` 时启用全部缓冲数据缓存（覆盖 `cache_resource_data` 为 `all`）并放宽 `draw_has_override` 对已绑定 IB/VB 的快速放行 |
 | `mod_runtime_optimizations` | `1` | 运行期等价优化开关（关闭可做诊断对照） |
 | `expression_short_circuit` | `1` | 逻辑表达式 `&&`/`||` 安全短路开关 |
 

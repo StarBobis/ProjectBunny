@@ -204,6 +204,28 @@ void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
 				return DX12ReadBoundShaderFilter(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, stage);
 			};
+			vm.shaderReflection = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, migoto::ShaderReflectionProperty property, int slot) {
+				return DX12ReadBoundShaderReflection(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, stage, property, slot);
+			};
+			vm.layoutElement = [](const void *ctx, unsigned vbSlot, std::wstring_view semantic, unsigned semanticIndex, bool isOffset) {
+				return DX12ReadBoundInputLayoutElement(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, nullptr, nullptr,
+					vbSlot, semantic, semanticIndex, isOffset);
+			};
+			vm.targetIdentity = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace) {
+				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
+				return DX12EvaluateTargetIdentity(invocation->EnsureDevice(), invocation->commandList,
+					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr, targetName, iniNamespace);
+			};
+			vm.regionHash = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace,
+				const migoto::BufferHashQuery &query, const DrawCallParameters *call) {
+				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
+				return DX12EvaluateBufferRegionOrSpatialHash(invocation->EnsureDevice(), invocation->commandList,
+					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, nullptr,
+					targetName, iniNamespace, query, call);
+			};
+			vm.outputProperty = [](const void *ctx, std::wstring_view targetName, migoto::ResourceProperty property) {
+				return DX12EvaluateOutputProperty(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, targetName, property);
+			};
 			vm.scissor = [](const void *ctx, unsigned slot, ParamOverrideType edge) {
 				return DX12CommandListExecutor::ReadGameScissor(
 					static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, slot, edge);

@@ -33,6 +33,43 @@ inline float UInt32BitsToFloat(uint32_t bits) noexcept
 	return value;
 }
 
+// Murmur3 64-bit / 32-bit finalizers and float30 encoding matching DX11 ResourceHash.cpp.
+inline uint64_t HashPointer(const void *p) noexcept
+{
+	uint64_t x = reinterpret_cast<uint64_t>(p);
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdULL;
+	x ^= x >> 33;
+	return x;
+}
+
+inline uint32_t HashUnsigned32(uint32_t u) noexcept
+{
+	u ^= u >> 16;
+	u *= 0x85ebca6bU;
+	u ^= u >> 13;
+	return u;
+}
+
+// Encodes 30 hash bits into a positive, normal, finite IEEE-754 float32
+// (exponent in [1, 128], sign 0) so float equality matches integer equality.
+inline float EncodeFloat30(uint32_t hash) noexcept
+{
+	constexpr uint32_t payloadMask = 0x3FFFFFFFu;
+	constexpr uint32_t mantissaMask = 0x007FFFFFu;
+	const uint32_t payload = hash & payloadMask;
+	const uint32_t exponent = 1u + (payload >> 23);
+	const uint32_t mantissa = payload & mantissaMask;
+	return UInt32BitsToFloat((exponent << 23) | mantissa);
+}
+
+inline float EncodePointerIdentity(const void *p) noexcept
+{
+	if (!p)
+		return 0.0f;
+	return EncodeFloat30(static_cast<uint32_t>(HashPointer(p)));
+}
+
 inline uint32_t WorldToSpatialCell(float value, float cellSize, uint32_t axisSize) noexcept
 {
 	// Match DX11's float-division contract for rounded cell boundaries.

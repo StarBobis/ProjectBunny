@@ -354,6 +354,16 @@ public:
 	DispatchShaderCall *shader = nullptr;
 
 	ID3D12GraphicsCommandList *list;
+	const DX12CustomComputeSession *CurrentSession() const
+	{
+		return executor ? executor->mComputeSession.get() : compute.get();
+	}
+	ID3D12Device *Device() const
+	{
+		if (!device)
+			list->GetDevice(IID_PPV_ARGS(&device));
+		return device.Get();
+	}
 private:
 	DX12CustomComputeSession &Session()
 	{
@@ -361,13 +371,6 @@ private:
 		if (!session)
 			session = std::make_unique<DX12CustomComputeSession>();
 		return *session;
-	}
-
-	ID3D12Device *Device() const
-	{
-		if (!device)
-			list->GetDevice(IID_PPV_ARGS(&device));
-		return device.Get();
 	}
 
 	const DX12DispatchCommandPlan &plan;
@@ -580,6 +583,9 @@ static void RunIndirectScalarCommands(UINT64 generation, ID3D12GraphicsCommandLi
 				vm.shaderFilter = [](const void *ctx, size_t stage) {
 					return DX12ReadBoundShaderFilter(*static_cast<ID3D12GraphicsCommandList *const *>(ctx), stage);
 				};
+				vm.shaderReflection = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, migoto::ShaderReflectionProperty property, int slot) {
+					return DX12ReadBoundShaderReflection(*static_cast<ID3D12GraphicsCommandList *const *>(ctx), stage, property, slot);
+				};
 			}
 		}
 		return it->second;
@@ -667,6 +673,26 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			};
 			vm.shaderFilter = [](const void *ctx, size_t stage) {
 				return DX12ReadBoundShaderFilter(static_cast<const DispatchRecording *>(ctx)->list, stage);
+			};
+			vm.shaderReflection = [](const void *ctx, MigotoCommandVmUtils::SrvStage stage, migoto::ShaderReflectionProperty property, int slot) {
+				return DX12ReadBoundShaderReflection(static_cast<const DispatchRecording *>(ctx)->list, stage, property, slot);
+			};
+			vm.layoutElement = [](const void *ctx, unsigned vbSlot, std::wstring_view semantic, unsigned semanticIndex, bool isOffset) {
+				return DX12ReadBoundInputLayoutElement(static_cast<const DispatchRecording *>(ctx)->list, nullptr, nullptr,
+					vbSlot, semantic, semanticIndex, isOffset);
+			};
+			vm.targetIdentity = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace) {
+				const auto &rec = *static_cast<const DispatchRecording *>(ctx);
+				return DX12EvaluateTargetIdentity(rec.Device(), rec.list, rec.CurrentSession(), &rec.callerResources, targetName, iniNamespace);
+			};
+			vm.regionHash = [](const void *ctx, std::wstring_view targetName, std::wstring_view iniNamespace,
+				const migoto::BufferHashQuery &query, const DrawCallParameters *call) {
+				const auto &rec = *static_cast<const DispatchRecording *>(ctx);
+				return DX12EvaluateBufferRegionOrSpatialHash(rec.Device(), rec.list, rec.CurrentSession(), &rec.callerResources,
+					targetName, iniNamespace, query, call);
+			};
+			vm.outputProperty = [](const void *ctx, std::wstring_view targetName, migoto::ResourceProperty property) {
+				return DX12EvaluateOutputProperty(static_cast<const DispatchRecording *>(ctx)->list, targetName, property);
 			};
 			vm.iaProperty = [](const void *ctx, std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) {
 				return static_cast<const DispatchRecording *>(ctx)->IaProperty(vertexSlot, property, call);

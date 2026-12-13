@@ -479,6 +479,25 @@ static std::unordered_map<ID3D12Resource*, CachedBufferContent> gBufferContentBy
 static std::unordered_map<ID3D12Resource*, size_t> gPendingGpuBufferWrites;
 static SRWLOCK gBufferContentLock = SRWLOCK_INIT;
 static std::atomic<UINT64> gBufferContentGeneration{1};
+static std::atomic<uint32_t> gDataCacheBindFlags{DX12DataCacheBindFlags::None};
+
+uint32_t DX12GetDataCacheBindFlags()
+{
+	return gDataCacheBindFlags.load(std::memory_order_acquire);
+}
+
+void DX12SetDataCacheBindFlags(uint32_t flags)
+{
+	gDataCacheBindFlags.store(flags & DX12DataCacheBindFlags::All, std::memory_order_release);
+}
+
+void DX12ClearBufferContentCache()
+{
+	AcquireSRWLockExclusive(&gBufferContentLock);
+	gBufferContentByResource.clear();
+	ReleaseSRWLockExclusive(&gBufferContentLock);
+	gBufferContentGeneration.fetch_add(1, std::memory_order_release);
+}
 
 // Plan fix D: per-thread cache of per-resource content generations, valid
 // while the global content generation is unchanged (every content change
@@ -598,6 +617,27 @@ public:
 		return true;
 	}
 };
+
+bool DX12ReadCachedBufferBytes(ID3D12Resource *resource, UINT64 offset, size_t size, void *outData)
+{
+	if (!resource || !size || !outData)
+		return false;
+	auto *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	AcquireSRWLockShared(&gBufferContentLock);
+	auto it = gBufferContentByResource.find(rawRes);
+	if (it == gBufferContentByResource.end() && rawRes != resource)
+		it = gBufferContentByResource.find(resource);
+	if (it == gBufferContentByResource.end() || gPendingGpuBufferWrites.contains(it->first) ||
+		offset > it->second.dataSize || size > it->second.dataSize - offset ||
+		!DX12BufferContentCacheUtils::ArePagesValid(it->second, offset, size)) {
+		ReleaseSRWLockShared(&gBufferContentLock);
+		return false;
+	}
+	const bool copied = DX12BufferContentCacheUtils::ReadRange(
+		it->second, offset, size, static_cast<uint8_t *>(outData));
+	ReleaseSRWLockShared(&gBufferContentLock);
+	return copied;
+}
 
 bool DX12CacheBufferContent(ID3D12Resource *resource, const void *data, size_t dataSize)
 {

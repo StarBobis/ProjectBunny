@@ -8,7 +8,9 @@
 #include "Core/DX12RecordingVariants.h"
 #include "DX12ComputeDescriptorTables.h"
 #include "IniStoreIndex.h"
+#include "IniSpatialPool.h"
 #include "IaBufferElementCount.h"
+#include "util.h"
 #include "DX12DispatchConstantBuffer.h"
 #include "DX12InheritedComputeViews.h"
 #include "DX12CustomShaderCompile.h"
@@ -2023,6 +2025,7 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 	copy.stride = layout.stride;
 	copy.format = layout.format;
 	copy.structureStride = structureStride;
+	copy.sourceStride = input.sourceStride ? input.sourceStride : input.stride;
 	copy.matchFormat = input.matchFormat.value_or(UINT32_MAX);
 	copy.ownsCopy = true;
 	copy.readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -2044,6 +2047,8 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 		if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 			DX12Mcp::Record(DX12Mcp::Operation::CopyBuffer, list, to, from, 0, inputOffset, input.byteWidth);
 		list->CopyBufferRegion(to, 0, from, inputOffset, input.byteWidth);
+		if (DX12GetDataCacheBindFlags() != DX12DataCacheBindFlags::None)
+			DX12CopyBufferContentRange(to, 0, from, inputOffset, input.byteWidth);
 		std::array barriers{
 			Transition(to, D3D12_RESOURCE_STATE_COPY_DEST, read),
 			Transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, inputState)
@@ -3298,6 +3303,7 @@ bool DX12ResolveBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList 
 	outSnapshot.format = srcRaw ? DXGI_FORMAT_R32_TYPELESS : format;
 	outSnapshot.immutableUpload = immutableUpload;
 	outSnapshot.readState = readState;
+	outSnapshot.sourceStride = stride;
 	outSnapshot.ownsCopy = false;
 	outSnapshot.writableRegionRef = writableUav;
 	outSnapshot.rawView = srcRaw;
@@ -3925,10 +3931,50 @@ static float BufferViewProperty(const DX12BufferProperties &buffer, migoto::Reso
 	}
 }
 
+uint32_t DX12InferD3D11BindFlags(ID3D12Resource *resource, uint32_t extraFlags)
+{
+	uint32_t flags = extraFlags;
+	if (!resource)
+		return flags;
+	const auto desc = resource->GetDesc();
+	if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+		flags |= static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
+	if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+		flags |= static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+	if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+		flags |= static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
+	if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+		flags |= static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+	return flags;
+}
+
+static uint32_t InferNamedConfigBindFlags(const Bunny::ResourceConfig &cfg)
+{
+	if (cfg.bindFlagsMask)
+		return cfg.bindFlagsMask;
+	uint32_t flags = static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE);
+	const auto lowerType = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(cfg.type));
+	if (lowerType.starts_with(L"rw") || lowerType == L"appendstructuredbuffer" ||
+		lowerType == L"consumestructuredbuffer" || cfg.modeUav || cfg.bufferUavBinding.value_or(false))
+		flags |= static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+	return flags;
+}
+
 float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto::ResourceProperty property, UINT structureStride)
 {
-	if (!resource)
+	if (!resource) {
+		if (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity)
+			return 0.0f;
+		if (property == migoto::ResourceProperty::SourceStride)
+			return ResourcePropertyResult::UNKNOWN;
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	}
+	if (property == migoto::ResourceProperty::Identity)
+		return migoto::EncodePointerIdentity(DX12WrapperRuntimeUtils::UnwrapResource(resource));
+	if (property == migoto::ResourceProperty::BindFlags)
+		return static_cast<float>(DX12InferD3D11BindFlags(resource));
+	if (property == migoto::ResourceProperty::SourceStride)
+		return ResourcePropertyResult::UNKNOWN;
 	// A typed view can interpret a typeless allocation. Dimensions always describe the allocation.
 	if (property == migoto::ResourceProperty::Format && viewFormat != DXGI_FORMAT_UNKNOWN)
 		return ResourceFormatResult(viewFormat);
@@ -3945,6 +3991,7 @@ float DX12ViewProperty(ID3D12Resource *resource, DXGI_FORMAT viewFormat, migoto:
 	case migoto::ResourceProperty::Format: return ResourceFormatResult(desc.Format);
 	case migoto::ResourceProperty::ByteSize:
 	case migoto::ResourceProperty::Stride: return ResourcePropertyResult::NOT_A_BUFFER;
+	default: break;
 	}
 	return ResourcePropertyResult::UNKNOWN;
 }
@@ -3965,19 +4012,33 @@ static bool CoversRawRootWindow(UINT64 byteWidth, UINT64 originalWindow)
 static float GpuAddressSrvProperty(D3D12_GPU_VIRTUAL_ADDRESS address, migoto::ResourceProperty property,
 	const std::optional<DX12BufferProperties> &assignedBuffer = std::nullopt, ID3D12GraphicsCommandList *rootList = nullptr)
 {
-	if (!address)
+	if (!address) {
+		if (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity)
+			return 0.0f;
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	if (property != migoto::ResourceProperty::ByteSize)
+	}
+	if (property == migoto::ResourceProperty::SourceStride)
+		return ResourcePropertyResult::UNKNOWN;
+	if (property != migoto::ResourceProperty::ByteSize &&
+		property != migoto::ResourceProperty::BindFlags &&
+		property != migoto::ResourceProperty::Identity)
 		return BufferViewProperty({DXGI_FORMAT_UNKNOWN, 0}, property);
 	DX12BufferResourceSummary allocation{};
 	ComPtr<ID3D12Resource> root;
 	if (rootList) {
 		root = DX12AcquireObservedBuffer(nullptr, rootList, address, allocation);
 		if (!root)
-			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			return (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity) ?
+				0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	} else if (!DX12ResolveTrackedBufferResourceByGpuVa(address, 1, &allocation)) {
-		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		return (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity) ?
+			0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	}
+	ID3D12Resource *res = root ? root.Get() : allocation.resource;
+	if (property == migoto::ResourceProperty::Identity)
+		return migoto::EncodePointerIdentity(DX12WrapperRuntimeUtils::UnwrapResource(res));
+	if (property == migoto::ResourceProperty::BindFlags)
+		return static_cast<float>(DX12InferD3D11BindFlags(res, static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE)));
 	const UINT64 originalWindow = RootBufferRemainingBytes(allocation);
 	if (!originalWindow)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
@@ -4017,19 +4078,21 @@ struct CallerTextureSource
 static float CurrentSrvProperty(ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage, UINT slot,
 	migoto::ResourceProperty property, std::optional<DX12BufferProperties> assignedBuffer, const CallerTextureSource *texture = nullptr)
 {
+	const float missingValue = (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity) ?
+		0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	std::vector<DX12CurrentShaderResourceBinding> bindings;
 	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
 	const auto *current = DX12FindObservedBinding(list, stage, slot, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, state, bindings);
 	if (!current)
-		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		return missingValue;
 	const auto &binding = *current;
 	if (binding.rootDescriptor)
 		return GpuAddressSrvProperty(binding.gpuVirtualAddress, property, assignedBuffer, list);
 	DescriptorRecord record;
 	if (!binding.hasDescriptor || !DX12DescriptorHeapShadowUtils::FindLatestDescriptor(binding.descriptor.cpuHandle, &record))
-		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		return missingValue;
 	// The physical replacement and its SRV must come from the same descriptor write.
-	float result = ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	float result = missingValue;
 	if (record.kindId == DescriptorKind::SRV_ID) {
 		const auto assigned = texture ? texture->Property(list, *state, slot, record, property) : std::nullopt;
 		if (assigned) {
@@ -4111,8 +4174,15 @@ float DX12AssignedComputeSrvProperty(ID3D12Device *device, ID3D12GraphicsCommand
 
 static float ReadBufferProperty(const DX12ComputeBufferSnapshot &buffer, migoto::ResourceProperty property)
 {
+	if (property == migoto::ResourceProperty::SourceStride)
+		return static_cast<float>(buffer.sourceStride);
 	if (!buffer.resource)
-		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		return (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity) ?
+			0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	if (property == migoto::ResourceProperty::Identity)
+		return migoto::EncodePointerIdentity(DX12WrapperRuntimeUtils::UnwrapResource(buffer.resource.Get()));
+	if (property == migoto::ResourceProperty::BindFlags)
+		return static_cast<float>(DX12InferD3D11BindFlags(buffer.resource.Get()));
 	return BufferViewProperty({buffer.format, buffer.byteWidth, buffer.stride}, property);
 }
 
@@ -4123,25 +4193,60 @@ std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12G
 	if (!config)
 		return {};
 	const auto entry = FindResourceDeclaration(*config, name, iniNamespace);
-	if (entry == config->resourceProperties.end())
+	DX12NamedResourcePropertyConfig dynamicPoolSlot{};
+	const DX12NamedResourcePropertyConfig *propCfg = nullptr;
+	std::wstring entryKey;
+	if (entry != config->resourceProperties.end()) {
+		propCfg = &entry->second;
+		entryKey = entry->first;
+	} else if (!name.empty() && name.front() == L'\x1f') {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto it = gModResources.find(name);
+		if (it != gModResources.end()) {
+			const auto &c = it->second;
+			dynamicPoolSlot = {name, c.textureWidth, c.textureHeight,
+				c.hasArraySize ? c.arraySize : UINT32_MAX, c.textureMipLevels,
+				c.hasStride ? c.stride : UINT32_MAX, ParseDx12ResourceFormat(c.format),
+				c.matchFormat, c.bindFlagsMask};
+			propCfg = &dynamicPoolSlot;
+			entryKey = SnapshotKey(name);
+		}
+		ReleaseSRWLockShared(&gModLock);
+		if (!propCfg) {
+			if (property == migoto::ResourceProperty::Identity || property == migoto::ResourceProperty::BindFlags)
+				return 0.0f;
+			if (property == migoto::ResourceProperty::SourceStride)
+				return 0.0f;
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		}
+	} else {
 		return {}; // DX11 rejects a resource section that was never declared.
+	}
 	if (property == migoto::ResourceProperty::MatchFormat)
-		return MatchFormatResult(DX12NamedMatchFormat(device, list, session, entry->second.name));
-	const uint32_t declared = entry->second.DeclaredProperty(property);
-	if (declared != UINT32_MAX)
-		return property == migoto::ResourceProperty::Format ? static_cast<float>(declared) : static_cast<float>(static_cast<int32_t>(declared));
+		return MatchFormatResult(DX12NamedMatchFormat(device, list, session, propCfg->name));
+	const uint32_t declared = propCfg->DeclaredProperty(property);
+	if (declared != UINT32_MAX) {
+		if (property == migoto::ResourceProperty::Format || property == migoto::ResourceProperty::BindFlags)
+			return static_cast<float>(declared);
+		return static_cast<float>(static_cast<int32_t>(declared));
+	}
 
 	// A failed recording-local buffer copy masks an older referent of the same name.
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
 	const auto *copies = RecordingSnapshots(native, false);
 	DX12ComputeBufferSnapshot frameSnapshot;
-	if (const auto *copy = FindInputBufferSnapshot(device, copies, entry->first, session, frameSnapshot))
+	if (const auto *copy = FindInputBufferSnapshot(device, copies, entryKey, session, frameSnapshot))
 		return ReadBufferProperty(*copy, property);
-	auto resource = gResourceAliases.Resolve(entry->second.name);
-	if (!_wcsicmp(resource.c_str(), L"null"))
+	auto resource = gResourceAliases.Resolve(propCfg->name);
+	if (!_wcsicmp(resource.c_str(), L"null")) {
+		if (property == migoto::ResourceProperty::Identity || property == migoto::ResourceProperty::BindFlags)
+			return 0.0f;
+		if (property == migoto::ResourceProperty::SourceStride)
+			return 0.0f;
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	}
 	const auto key = SnapshotKey(resource);
-	if (resource != entry->second.name) {
+	if (resource != propCfg->name) {
 		const auto target = config->resourceProperties.find(key);
 		if (target != config->resourceProperties.end())
 			resource = target->second.name;
@@ -4153,13 +4258,49 @@ std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12G
 		if (buffer != session->writtenBuffers.end())
 			return ReadBufferProperty(buffer->second->view, property);
 		const auto texture = session->writtenTextures.find(key);
-		if (texture != session->writtenTextures.end())
+		if (texture != session->writtenTextures.end()) {
+			if (property == migoto::ResourceProperty::SourceStride)
+				return 0.0f;
 			return DX12ViewProperty(texture->second->resource.Get(), texture->second->format, property);
+		}
 	}
+	if (property == migoto::ResourceProperty::SourceStride)
+		return 0.0f;
 	std::shared_ptr<const DX12TextureView> view;
 	const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(device, nullptr, nullptr, resource, view);
 	if (result == DX12NamedTextureResult::Resolved && view)
 		return DX12ViewProperty(view->resource.Get(), view->desc.Format, property);
+	if (property == migoto::ResourceProperty::Identity) {
+		if (const auto loaded = EnsureLoadedResourceForPreSkin(device, resource)) {
+			ID3D12Resource *backing = loaded->uavResource ? loaded->uavResource :
+				(loaded->drawSrvTextureResource ? loaded->drawSrvTextureResource :
+					(loaded->soBuffer ? loaded->soBuffer : loaded->resource));
+			if (!backing && loaded->primaryTextureView)
+				backing = loaded->primaryTextureView->resource.Get();
+			return migoto::EncodePointerIdentity(DX12WrapperRuntimeUtils::UnwrapResource(backing));
+		}
+		return 0.0f;
+	}
+	if (property == migoto::ResourceProperty::BindFlags) {
+		if (const auto loaded = EnsureLoadedResourceForPreSkin(device, resource)) {
+			ID3D12Resource *backing = loaded->uavResource ? loaded->uavResource :
+				(loaded->drawSrvTextureResource ? loaded->drawSrvTextureResource :
+					(loaded->soBuffer ? loaded->soBuffer : loaded->resource));
+			uint32_t extra = 0;
+			if (loaded->uavResource) extra |= static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS);
+			if (loaded->soBuffer) extra |= static_cast<uint32_t>(CustomResourceBindFlags::STREAM_OUTPUT);
+			if (loaded->rtvHeap) extra |= static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET);
+			if (loaded->dsvHeap) extra |= static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL);
+			if (backing)
+				return static_cast<float>(DX12InferD3D11BindFlags(backing, extra));
+		}
+		uint32_t inferred = 0;
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		if (const auto it = gModResources.find(resource); it != gModResources.end())
+			inferred = InferNamedConfigBindFlags(it->second);
+		ReleaseSRWLockShared(&gModLock);
+		return static_cast<float>(inferred);
+	}
 	DX12BufferProperties source;
 	if (result != DX12NamedTextureResult::OtherResource || !EnsureLoadedResourceForCommandList(device, resource, &source))
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
@@ -4231,6 +4372,8 @@ static ComPtr<ID3D12Resource> AcquireRootBuffer(ID3D12Device *device, D3D12_GPU_
 float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList *list, Bunny::CommandListShaderStage stage,
 	UINT slot, migoto::ResourceProperty property, migoto::BoundView kind, const DX12DispatchSlotMap &assignments)
 {
+	const float missingValue = (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity) ?
+		0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	const auto type = kind == migoto::BoundView::Uav ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
 	if (stage == Bunny::CommandListShaderStage::Compute) {
 		const auto assigned = assignments.find({type, slot});
@@ -4238,27 +4381,33 @@ float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList 
 			// The physical view is prepared only when the dispatch is issued. Do not
 			// expose the old game window as the window of a pending substitution.
 			return !_wcsicmp(assigned->second.name.c_str(), L"null") ?
-				ResourcePropertyResult::RESOURCE_NOT_FOUND : ResourcePropertyResult::UNKNOWN;
+				missingValue : ResourcePropertyResult::UNKNOWN;
 		}
 	}
 	std::vector<DX12CurrentShaderResourceBinding> bindings;
 	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
 	const auto *binding = DX12FindObservedBinding(list, stage, slot, type, state, bindings);
 	if (!binding)
-		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		return missingValue;
 	if (kind == migoto::BoundView::Uav) {
 		if (binding->rootDescriptor) {
 			DX12BufferResourceSummary allocation{};
 			const auto resource = DX12AcquireObservedBuffer(device, list, binding->gpuVirtualAddress, allocation);
+			if (property == migoto::ResourceProperty::BindFlags)
+				return resource ? static_cast<float>(DX12InferD3D11BindFlags(resource.Get(),
+					static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS))) : 0.0f;
 			return DX12ViewProperty(resource.Get(), DXGI_FORMAT_UNKNOWN, property);
 		}
 		// The counter is independent of the data allocation. Use one descriptor write
 		// for the identity, view format and structured stride, even after a heap copy.
 		const auto &view = binding->descriptor;
 		if (!binding->hasDescriptor || view.kind != DescriptorKind::UAV)
-			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			return missingValue;
 		ComPtr<ID3D12Resource> resource;
 		resource.Attach(DX12AcquireTrackedViewResource(view.resource, view.viewResourceGeneration));
+		if (property == migoto::ResourceProperty::BindFlags)
+			return resource ? static_cast<float>(DX12InferD3D11BindFlags(resource.Get(),
+				static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS))) : 0.0f;
 		return DX12ViewProperty(resource.Get(), static_cast<DXGI_FORMAT>(view.viewFormat), property, view.structureByteStride);
 	}
 
@@ -4268,16 +4417,21 @@ float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList 
 		const auto &descriptor = binding->descriptor;
 		const D3D12_CONSTANT_BUFFER_VIEW_DESC view{descriptor.gpuVirtualAddress, descriptor.cbvSize};
 		if (!binding->hasDescriptor || !DX12DescriptorSlotArrayUtils::CanRecreateConstantBufferView(view))
-			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			return missingValue;
 		address = view.BufferLocation;
 		viewBytes = view.SizeInBytes;
 	}
 	if (!device || !address || address % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
-		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		return missingValue;
 	DX12BufferResourceSummary allocation;
 	const auto resource = DX12AcquireObservedBuffer(device, list, address, allocation);
 	if (!resource)
-		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		return missingValue;
+	if (property == migoto::ResourceProperty::Identity)
+		return migoto::EncodePointerIdentity(DX12WrapperRuntimeUtils::UnwrapResource(resource.Get()));
+	if (property == migoto::ResourceProperty::BindFlags)
+		return static_cast<float>(DX12InferD3D11BindFlags(resource.Get(),
+			static_cast<uint32_t>(CustomResourceBindFlags::CONSTANT_BUFFER)));
 	const UINT64 available = RootBufferRemainingBytes(allocation);
 	if (viewBytes > available)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
@@ -4287,6 +4441,418 @@ float DX12BoundCbvOrUavProperty(ID3D12Device *device, ID3D12GraphicsCommandList 
 	// shader's 4096 float4 constants, is addressable through this register.
 	constexpr UINT64 maxWindow = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * ResourcePropertyResult::ConstantBufferStride;
 	return ResourcePropertyResult::BufferSize(viewBytes ? viewBytes : (std::min)(available, maxWindow));
+}
+
+float DX12EvaluateOutputProperty(ID3D12GraphicsCommandList *list, std::wstring_view targetName, migoto::ResourceProperty property)
+{
+	const float missingValue = (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity) ?
+		0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	if (property == migoto::ResourceProperty::SourceStride)
+		return ResourcePropertyResult::UNKNOWN;
+	const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
+	if (!state || targetName.empty())
+		return missingValue;
+	const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
+	if (key == L"od" || (key.size() >= 2 && key[0] == L'o' && iswdigit(key[1]))) {
+		const bool isDepth = key == L"od";
+		uint32_t slot = 0;
+		if (!isDepth && (!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 1, &slot) || slot >= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT))
+			return missingValue;
+		const auto meta = state->callerOutputs.Metadata();
+		const size_t idx = isDepth ? D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT : static_cast<size_t>(slot);
+		if (!meta || idx >= meta->size() || !(*meta)[idx].tracked || !(*meta)[idx].retainedResource)
+			return missingValue;
+		ID3D12Resource *res = (*meta)[idx].retainedResource.get();
+		if (property == migoto::ResourceProperty::BindFlags)
+			return static_cast<float>(DX12InferD3D11BindFlags(res, static_cast<uint32_t>(
+				isDepth ? CustomResourceBindFlags::DEPTH_STENCIL : CustomResourceBindFlags::RENDER_TARGET)));
+		return DX12ViewProperty(res, static_cast<DXGI_FORMAT>((*meta)[idx].descriptor.viewFormat), property);
+	}
+	if (key.size() >= 3 && key.starts_with(L"so")) {
+		uint32_t slot = 0;
+		if (!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) || slot >= D3D12_SO_BUFFER_SLOT_COUNT)
+			return missingValue;
+		const auto &soView = state->streamOutputViews[slot];
+		if (!soView.BufferLocation)
+			return missingValue;
+		DX12BufferResourceSummary summary{};
+		if (!DX12ResolveBufferResourceByGpuVa(soView.BufferLocation, 1, &summary) || !summary.resource)
+			return missingValue;
+		if (property == migoto::ResourceProperty::BindFlags)
+			return static_cast<float>(DX12InferD3D11BindFlags(summary.resource,
+				static_cast<uint32_t>(CustomResourceBindFlags::STREAM_OUTPUT)));
+		return DX12ViewProperty(summary.resource, DXGI_FORMAT_UNKNOWN, property);
+	}
+	return missingValue;
+}
+
+float DX12EvaluateTargetIdentity(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
+	std::wstring_view targetName, std::wstring_view iniNamespace)
+{
+	if (targetName.empty())
+		return 0.0f;
+	const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
+	if (key == L"null")
+		return 0.0f;
+	if (MigotoIniCommandListUtils::StartsWithI(key, L"resource")) {
+		return DX12ReadNamedResourceProperty(device, list, session, std::wstring(targetName), iniNamespace,
+			migoto::ResourceProperty::Identity).value_or(0.0f);
+	}
+	if (key == L"ib" || (key.size() > 2 && key.starts_with(L"vb"))) {
+		const auto *state = list ? DX12CommandListRuntime::GetStatePtrFast(list) : nullptr;
+		if (!state)
+			return 0.0f;
+		D3D12_GPU_VIRTUAL_ADDRESS addr = 0;
+		if (key == L"ib") {
+			if (state->ia.hasIndexBuffer)
+				addr = state->ia.indexBuffer.BufferLocation;
+		} else {
+			uint32_t slot = 0;
+			if (MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) &&
+				slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && state->ia.hasVertexBuffer[slot])
+				addr = state->ia.vertexBuffers[slot].BufferLocation;
+		}
+		if (!addr)
+			return 0.0f;
+		DX12BufferResourceSummary summary{};
+		if (!DX12ResolveBufferResourceByGpuVa(addr, 1, &summary) || !summary.resource)
+			return 0.0f;
+		return migoto::EncodePointerIdentity(DX12WrapperRuntimeUtils::UnwrapResource(summary.resource));
+	}
+	if (key.size() > 4 && key[2] == L'-') {
+		const bool cbv = key.compare(3, 2, L"cb") == 0;
+		const bool uav = key[3] == L'u';
+		const auto stage = Bunny::ShaderStageFromInitial(key[0]);
+		uint32_t slot = 0;
+		if (stage == Bunny::CommandListShaderStage::Unknown ||
+			!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, cbv ? 5 : 4, &slot))
+			return 0.0f;
+		if (!cbv && !uav) {
+			if (stage == Bunny::CommandListShaderStage::Compute && computeResources) {
+				const auto found = computeResources->find({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot});
+				if (found != computeResources->end())
+					return DX12AssignedComputeSrvProperty(device, list, session, found->second, migoto::ResourceProperty::Identity);
+			}
+			return DX12BoundSrvProperty(list, stage, slot, migoto::ResourceProperty::Identity);
+		}
+		static const DX12DispatchSlotMap emptySlots;
+		return DX12BoundCbvOrUavProperty(device, list, stage, slot, migoto::ResourceProperty::Identity,
+			cbv ? migoto::BoundView::Cbv : migoto::BoundView::Uav, computeResources ? *computeResources : emptySlots);
+	}
+	return DX12EvaluateOutputProperty(list, key, migoto::ResourceProperty::Identity);
+}
+
+static bool ReadBufferBytesForHash(ID3D12Device *device, ID3D12Resource *resource,
+	UINT64 offset, size_t size, D3D12_RESOURCE_STATES restingState, bool isUpload, void *outData)
+{
+	if (!resource || !size || !outData)
+		return false;
+	auto *rawRes = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	if (DX12ReadCachedBufferBytes(rawRes, offset, size, outData))
+		return true;
+	if (isUpload) {
+		if (size > UINT_MAX || !DX12ReadUploadBytes(rawRes, offset, static_cast<UINT>(size), outData))
+			return false;
+		DX12CacheBufferContentRange(rawRes, offset, outData, size);
+		return true;
+	}
+	if (!device)
+		return false;
+	// Cache the whole small buffer (up to 1 MiB) once so repeated HashRegion / SpatialHash calls avoid extra sync readbacks.
+	const auto desc = rawRes->GetDesc();
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc.Width <= 1024u * 1024u &&
+		offset <= desc.Width && size <= desc.Width - offset) {
+		std::vector<uint8_t> full(static_cast<size_t>(desc.Width));
+		if (DX12SyncReadDefaultBufferBytes(device, rawRes, 0, static_cast<UINT>(desc.Width), restingState, full.data())) {
+			DX12CacheBufferContentRange(rawRes, 0, full.data(), full.size());
+			std::memcpy(outData, full.data() + static_cast<size_t>(offset), size);
+			return true;
+		}
+	}
+	if (size <= UINT_MAX && DX12SyncReadDefaultBufferBytes(device, rawRes, offset, static_cast<UINT>(size), restingState, outData)) {
+		DX12CacheBufferContentRange(rawRes, offset, outData, size);
+		return true;
+	}
+	return false;
+}
+
+float DX12EvaluateBufferRegionOrSpatialHash(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	const DX12CustomComputeSession *session, const DX12DispatchSlotMap *computeResources,
+	std::wstring_view targetName, std::wstring_view iniNamespace,
+	const migoto::BufferHashQuery &query, const DrawCallParameters *call)
+{
+	(void)computeResources;
+	if (!list || targetName.empty())
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
+	if (key == L"null")
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+
+	ComPtr<ID3D12Resource> buffer;
+	UINT64 baseOffset = 0;
+	UINT64 availableBytes = 0;
+	D3D12_RESOURCE_STATES restingState = D3D12_RESOURCE_STATE_COMMON;
+	bool isUpload = false;
+	uint32_t requiredCacheFlag = 0;
+	bool notABuffer = false;
+
+	const auto inspectHeap = [](ID3D12Resource *res) {
+		D3D12_HEAP_PROPERTIES props{};
+		D3D12_HEAP_FLAGS flags{};
+		return res && SUCCEEDED(res->GetHeapProperties(&props, &flags)) &&
+			(props.Type == D3D12_HEAP_TYPE_UPLOAD || props.Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||
+			 props.Type == D3D12_HEAP_TYPE_READBACK);
+	};
+
+	if (MigotoIniCommandListUtils::StartsWithI(key, L"resource") || MigotoIniCommandListUtils::StartsWithI(key, L"pool") ||
+		(!targetName.empty() && targetName.front() == L'\x1f')) {
+		const auto config = CommandExecutionRuntimeSnapshotTlsRef();
+		std::wstring resolvedName(targetName);
+		if (config) {
+			const auto entry = FindResourceDeclaration(*config, resolvedName, iniNamespace);
+			if (entry != config->resourceProperties.end())
+				resolvedName = entry->second.name;
+		}
+		if (gResourceAliases.HasAny())
+			resolvedName = gResourceAliases.Resolve(resolvedName);
+		if (!_wcsicmp(resolvedName.c_str(), L"null"))
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		const auto snapKey = SnapshotKey(resolvedName);
+		auto *nativeList = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		const auto *copies = RecordingSnapshots(nativeList, false);
+		DX12ComputeBufferSnapshot frameSnap;
+		if (const auto *snap = FindInputBufferSnapshot(device, copies, snapKey, session, frameSnap)) {
+			if (!snap->resource || !snap->byteWidth)
+				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			buffer = snap->resource;
+			baseOffset = snap->resourceOffset;
+			availableBytes = snap->byteWidth;
+			restingState = snap->immutableUpload ? D3D12_RESOURCE_STATE_GENERIC_READ : snap->readState;
+			isUpload = snap->immutableUpload || inspectHeap(buffer.Get());
+		} else if (session && session->writtenBuffers.contains(snapKey)) {
+			const auto &wb = session->writtenBuffers.at(snapKey);
+			if (wb && wb->view.resource) {
+				buffer = wb->view.resource;
+				baseOffset = wb->view.resourceOffset;
+				availableBytes = wb->view.byteWidth;
+				restingState = wb->state;
+				isUpload = inspectHeap(buffer.Get());
+			}
+		} else if (const auto loaded = EnsureLoadedResourceForPreSkin(device, resolvedName)) {
+			if (loaded->drawSrvTextureResource || loaded->primaryTextureView) {
+				notABuffer = true;
+			} else if (loaded->uavResource && loaded->uavByteWidth) {
+				buffer = loaded->uavResource;
+				availableBytes = loaded->uavByteWidth;
+				restingState = loaded->uavState;
+				isUpload = inspectHeap(buffer.Get());
+			} else if (loaded->soBuffer && loaded->soByteWidth) {
+				buffer = loaded->soBuffer;
+				availableBytes = loaded->soByteWidth;
+				restingState = D3D12_RESOURCE_STATE_STREAM_OUT;
+				isUpload = inspectHeap(buffer.Get());
+			} else if (loaded->resource && loaded->byteWidth) {
+				buffer = loaded->resource;
+				availableBytes = loaded->byteWidth;
+				restingState = D3D12_RESOURCE_STATE_GENERIC_READ;
+				isUpload = inspectHeap(buffer.Get());
+			}
+		}
+	} else if (key == L"ib" || (key.size() > 2 && key.starts_with(L"vb"))) {
+		const bool isIb = key == L"ib";
+		requiredCacheFlag = isIb ? DX12DataCacheBindFlags::IndexBuffer : DX12DataCacheBindFlags::VertexBuffer;
+		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+		if (!runtime)
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		D3D12_GPU_VIRTUAL_ADDRESS addr = 0;
+		UINT stride = 0;
+		DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+		if (isIb) {
+			if (!runtime->ia.hasIndexBuffer || !runtime->ia.indexBuffer.BufferLocation)
+				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			addr = runtime->ia.indexBuffer.BufferLocation;
+			fmt = runtime->ia.indexBuffer.Format;
+		} else {
+			uint32_t slot = 0;
+			if (!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) ||
+				slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
+				!runtime->ia.hasVertexBuffer[slot] || !runtime->ia.vertexBuffers[slot].BufferLocation)
+				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			addr = runtime->ia.vertexBuffers[slot].BufferLocation;
+			stride = runtime->ia.vertexBuffers[slot].StrideInBytes;
+		}
+		DX12BufferResourceSummary summary{};
+		if (!DX12ResolveBufferResourceByGpuVa(addr, 1, &summary) || !summary.resource)
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		buffer = summary.resource;
+		const UINT viewOff = static_cast<UINT>(summary.resourceOffset);
+		const DrawCallParameters emptyCall{};
+		const auto &c = call ? *call : emptyCall;
+		baseOffset = isIb ? migoto::IndexRegionOffset(viewOff, c.FirstIndex, fmt) :
+			migoto::VertexRegionOffset(viewOff, c.FirstVertex, stride);
+		const UINT64 totalW = summary.hasResourceDesc ? summary.resourceDesc.Width : buffer->GetDesc().Width;
+		availableBytes = baseOffset < totalW ? totalW - baseOffset : 0;
+		restingState = summary.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(summary.currentState) :
+			(isIb ? D3D12_RESOURCE_STATE_INDEX_BUFFER : D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+		isUpload = (summary.hasResourceHeapType && IsUploadHeap(static_cast<D3D12_HEAP_TYPE>(summary.resourceHeapType))) ||
+			inspectHeap(buffer.Get());
+	} else if (key.size() > 4 && key[2] == L'-') {
+		const bool cbv = key.compare(3, 2, L"cb") == 0;
+		const bool uav = key[3] == L'u';
+		const auto stage = Bunny::ShaderStageFromInitial(key[0]);
+		uint32_t slot = 0;
+		if (stage == Bunny::CommandListShaderStage::Unknown ||
+			!MigotoIniCommandListUtils::ParseUnsignedSuffix(key, cbv ? 5 : 4, &slot))
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		requiredCacheFlag = cbv ? DX12DataCacheBindFlags::ConstantBuffer : DX12DataCacheBindFlags::All;
+		const auto rangeType = cbv ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
+			(uav ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+		std::vector<DX12CurrentShaderResourceBinding> bindings;
+		const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+		const auto *binding = DX12FindObservedBinding(list, stage, slot, rangeType, state, bindings);
+		if (!binding)
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		if (cbv) {
+			D3D12_GPU_VIRTUAL_ADDRESS addr = binding->gpuVirtualAddress;
+			UINT cbvBytes = 0;
+			if (!binding->rootDescriptor) {
+				if (!binding->hasDescriptor || !binding->descriptor.gpuVirtualAddress)
+					return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+				addr = binding->descriptor.gpuVirtualAddress;
+				cbvBytes = binding->descriptor.cbvSize;
+			}
+			DX12BufferResourceSummary alloc{};
+			buffer = DX12AcquireObservedBuffer(device, list, addr, alloc);
+			if (!buffer)
+				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			baseOffset = alloc.resourceOffset;
+			const UINT64 rem = RootBufferRemainingBytes(alloc);
+			availableBytes = cbvBytes ? (std::min)(rem, UINT64{cbvBytes}) : rem;
+			restingState = alloc.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(alloc.currentState) :
+				D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+			isUpload = inspectHeap(buffer.Get());
+		} else if (binding->rootDescriptor && binding->gpuVirtualAddress) {
+			DX12BufferResourceSummary alloc{};
+			buffer = DX12AcquireObservedBuffer(device, list, binding->gpuVirtualAddress, alloc);
+			if (!buffer)
+				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			baseOffset = alloc.resourceOffset;
+			availableBytes = RootBufferRemainingBytes(alloc);
+			restingState = alloc.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(alloc.currentState) :
+				(uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			isUpload = inspectHeap(buffer.Get());
+		} else if (binding->hasDescriptor && binding->descriptor.resource) {
+			buffer.Attach(DX12AcquireTrackedViewResource(binding->descriptor.resource, binding->descriptor.viewResourceGeneration));
+			if (!buffer)
+				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			const auto d = buffer->GetDesc();
+			if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+				return ResourcePropertyResult::NOT_A_BUFFER;
+			UINT stride = binding->descriptor.structureByteStride;
+			if (!stride && binding->descriptor.viewFormat)
+				stride = DX12PsoInputLayoutUtils::FormatSize(static_cast<DXGI_FORMAT>(binding->descriptor.viewFormat));
+			if (!stride) stride = 4u;
+			baseOffset = binding->descriptor.firstElement * UINT64(stride);
+			const UINT64 avail = baseOffset < d.Width ? d.Width - baseOffset : 0;
+			availableBytes = binding->descriptor.numElements ?
+				(std::min)(avail, UINT64(binding->descriptor.numElements) * UINT64(stride)) : avail;
+			restingState = binding->descriptor.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(binding->descriptor.currentState) :
+				(uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			isUpload = inspectHeap(buffer.Get());
+		}
+	} else if (key.size() >= 3 && key.starts_with(L"so")) {
+		requiredCacheFlag = DX12DataCacheBindFlags::All;
+		uint32_t slot = 0;
+		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+		if (!runtime || !MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) ||
+			slot >= D3D12_SO_BUFFER_SLOT_COUNT || !runtime->streamOutputViews[slot].BufferLocation)
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		DX12BufferResourceSummary summary{};
+		if (!DX12ResolveBufferResourceByGpuVa(runtime->streamOutputViews[slot].BufferLocation, 1, &summary) || !summary.resource)
+			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		buffer = summary.resource;
+		baseOffset = summary.resourceOffset;
+		const UINT64 totalW = summary.hasResourceDesc ? summary.resourceDesc.Width : buffer->GetDesc().Width;
+		const UINT64 avail = baseOffset < totalW ? totalW - baseOffset : 0;
+		availableBytes = runtime->streamOutputViews[slot].SizeInBytes ?
+			(std::min)(avail, runtime->streamOutputViews[slot].SizeInBytes) : avail;
+		restingState = summary.hasCurrentState ? static_cast<D3D12_RESOURCE_STATES>(summary.currentState) :
+			D3D12_RESOURCE_STATE_STREAM_OUT;
+		isUpload = inspectHeap(buffer.Get());
+	}
+
+	if (notABuffer)
+		return ResourcePropertyResult::NOT_A_BUFFER;
+	if (!buffer)
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	const auto desc = buffer->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+		return ResourcePropertyResult::NOT_A_BUFFER;
+
+	// Enforce [Rendering] cache_resource_data policy on pipeline slots (matching DX11 CacheBufferData).
+	if (requiredCacheFlag != 0 && (DX12GetDataCacheBindFlags() & requiredCacheFlag) == 0)
+		return ResourcePropertyResult::UNKNOWN;
+
+	if (query.kind == migoto::BufferRegionHashKind::RegionHash) {
+		const double relOffset = query.args[0];
+		const double reqSize = query.args[1];
+		if (!std::isfinite(relOffset) || !std::isfinite(reqSize) ||
+			relOffset < 0.0 || reqSize <= 0.0 ||
+			relOffset > static_cast<double>(UINT_MAX) || reqSize > static_cast<double>(UINT_MAX))
+			return ResourcePropertyResult::UNKNOWN;
+		const UINT64 uRel = static_cast<UINT64>(relOffset);
+		if (uRel >= availableBytes)
+			return ResourcePropertyResult::UNKNOWN;
+		const UINT64 clampedSize = (std::min)(static_cast<UINT64>(reqSize), availableBytes - uRel);
+		if (!clampedSize || clampedSize > 64ull * 1024ull * 1024ull)
+			return ResourcePropertyResult::UNKNOWN;
+		std::vector<uint8_t> bytes(static_cast<size_t>(clampedSize));
+		if (!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + uRel, bytes.size(), restingState, isUpload, bytes.data()))
+			return ResourcePropertyResult::UNKNOWN;
+		const uint32_t crc = crc32c_hw(0, bytes.data(), static_cast<size_t>(bytes.size()));
+		return crc ? migoto::EncodeFloat30(migoto::HashUnsigned32(crc)) : ResourcePropertyResult::UNKNOWN;
+	}
+
+	// SpatialHash(xFloatIdx, yFloatIdx, zFloatIdx, cellSize)
+	const double xIdx = query.args[0];
+	const double yIdx = query.args[1];
+	const double zIdx = query.args[2];
+	const float cellSize = static_cast<float>(query.args[3]);
+	if (!std::isfinite(cellSize) || cellSize <= 0.0f ||
+		!std::isfinite(xIdx) || !std::isfinite(yIdx) || !std::isfinite(zIdx) ||
+		xIdx < 0.0 || yIdx < 0.0 || zIdx < 0.0)
+		return ResourcePropertyResult::UNKNOWN;
+	const double maxIndex = static_cast<double>(UINT_MAX) / sizeof(float);
+	if (xIdx > maxIndex || yIdx > maxIndex || zIdx > maxIndex)
+		return ResourcePropertyResult::UNKNOWN;
+	const UINT64 ox = static_cast<UINT64>(xIdx) * sizeof(float);
+	const UINT64 oy = static_cast<UINT64>(yIdx) * sizeof(float);
+	const UINT64 oz = static_cast<UINT64>(zIdx) * sizeof(float);
+	if (availableBytes < sizeof(float) ||
+		ox > availableBytes - sizeof(float) ||
+		oy > availableBytes - sizeof(float) ||
+		oz > availableBytes - sizeof(float))
+		return ResourcePropertyResult::UNKNOWN;
+	const UINT64 minOff = (std::min)(ox, (std::min)(oy, oz));
+	const UINT64 maxEnd = (std::max)(ox, (std::max)(oy, oz)) + sizeof(float);
+	float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+	if (maxEnd - minOff <= 4096) {
+		std::vector<uint8_t> span(static_cast<size_t>(maxEnd - minOff));
+		if (!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + minOff, span.size(), restingState, isUpload, span.data()))
+			return ResourcePropertyResult::UNKNOWN;
+		std::memcpy(&fx, span.data() + static_cast<size_t>(ox - minOff), sizeof(fx));
+		std::memcpy(&fy, span.data() + static_cast<size_t>(oy - minOff), sizeof(fy));
+		std::memcpy(&fz, span.data() + static_cast<size_t>(oz - minOff), sizeof(fz));
+	} else {
+		if (!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + ox, sizeof(fx), restingState, isUpload, &fx) ||
+			!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + oy, sizeof(fy), restingState, isUpload, &fy) ||
+			!ReadBufferBytesForHash(device, buffer.Get(), baseOffset + oz, sizeof(fz), restingState, isUpload, &fz))
+			return ResourcePropertyResult::UNKNOWN;
+	}
+	if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz))
+		return ResourcePropertyResult::UNKNOWN;
+	return migoto::UInt32BitsToFloat(migoto::PackSpatialCellCoords(fx, fy, fz, cellSize));
 }
 
 class ComputeBufferBindings {

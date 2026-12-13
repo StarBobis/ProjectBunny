@@ -3,6 +3,7 @@
 #include "DX12ModRuntimeInternal.h"
 #include <tlhelp32.h>
 #include "IaBufferElementCount.h"
+#include "IniSpatialPool.h"
 #include "../Presentation/DX12SwapChainQueues.h"
 // Wrapper identity registry lock (DX12WrapperDetail::gWrapperLock), probed by
 // the freeze watchdog: a hang inside wrapper lookup (UnwrapResource and
@@ -13,12 +14,37 @@
 // IA views carry the format/stride directly. Allocation size and base offset
 // are resolved only for the two properties that need the resource identity.
 static float IaViewProperty(D3D12_GPU_VIRTUAL_ADDRESS address, UINT stride, DXGI_FORMAT indexFormat,
-	bool index, migoto::ResourceProperty property, const DrawCallParameters &call, std::optional<UINT64> ownedSize)
+	bool index, migoto::ResourceProperty property, const DrawCallParameters &call, std::optional<UINT64> ownedSize,
+	ID3D12Resource *knownResource = nullptr)
 {
 	using Property = migoto::ResourceProperty;
-	if (!address)
+	if (!address) {
+		if (property == Property::BindFlags || property == Property::Identity)
+			return 0.0f;
+		if (property == Property::SourceStride)
+			return ResourcePropertyResult::UNKNOWN;
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	}
 	switch (property) {
+	case Property::SourceStride:
+		return ResourcePropertyResult::UNKNOWN;
+	case Property::Identity: {
+		if (knownResource)
+			return migoto::EncodePointerIdentity(DX12WrapperRuntimeUtils::UnwrapResource(knownResource));
+		DX12BufferResourceSummary allocation;
+		if (DX12ResolveBufferResourceByGpuVa(address, 1, &allocation) && allocation.resource)
+			return migoto::EncodePointerIdentity(DX12WrapperRuntimeUtils::UnwrapResource(allocation.resource));
+		return 0.0f;
+	}
+	case Property::BindFlags: {
+		const uint32_t slotFlag = static_cast<uint32_t>(index ? CustomResourceBindFlags::INDEX_BUFFER : CustomResourceBindFlags::VERTEX_BUFFER);
+		if (knownResource)
+			return static_cast<float>(DX12InferD3D11BindFlags(knownResource, slotFlag));
+		DX12BufferResourceSummary allocation;
+		if (DX12ResolveBufferResourceByGpuVa(address, 1, &allocation) && allocation.resource)
+			return static_cast<float>(DX12InferD3D11BindFlags(allocation.resource, slotFlag));
+		return static_cast<float>(slotFlag);
+	}
 	case Property::Format:
 		return index && indexFormat != DXGI_FORMAT_UNKNOWN ? static_cast<float>(indexFormat) : ResourcePropertyResult::UNKNOWN;
 	case Property::Stride:
@@ -44,15 +70,15 @@ static float IaViewProperty(D3D12_GPU_VIRTUAL_ADDRESS address, UINT stride, DXGI
 }
 
 static float IaViewProperty(const D3D12_INDEX_BUFFER_VIEW &view, migoto::ResourceProperty property,
-	const DrawCallParameters &call, std::optional<UINT64> ownedSize = {})
+	const DrawCallParameters &call, std::optional<UINT64> ownedSize = {}, ID3D12Resource *knownResource = nullptr)
 {
-	return IaViewProperty(view.BufferLocation, migoto::DxgiFormatSize(view.Format), view.Format, true, property, call, ownedSize);
+	return IaViewProperty(view.BufferLocation, migoto::DxgiFormatSize(view.Format), view.Format, true, property, call, ownedSize, knownResource);
 }
 
 static float IaViewProperty(const D3D12_VERTEX_BUFFER_VIEW &view, migoto::ResourceProperty property,
-	const DrawCallParameters &call, std::optional<UINT64> ownedSize = {})
+	const DrawCallParameters &call, std::optional<UINT64> ownedSize = {}, ID3D12Resource *knownResource = nullptr)
 {
-	return IaViewProperty(view.BufferLocation, view.StrideInBytes, DXGI_FORMAT_UNKNOWN, false, property, call, ownedSize);
+	return IaViewProperty(view.BufferLocation, view.StrideInBytes, DXGI_FORMAT_UNKNOWN, false, property, call, ownedSize, knownResource);
 }
 
 float DX12CommandListExecutor::ReadGameScissor(ID3D12GraphicsCommandList *list, unsigned slot, ParamOverrideType edge)
@@ -121,16 +147,18 @@ const D3D12_VERTEX_BUFFER_VIEW *DX12CommandListExecutor::VertexViewForRegion(uns
 float DX12CommandListExecutor::ReadGameIaProperty(ID3D12GraphicsCommandList *list, std::optional<unsigned> vertexSlot,
 	migoto::ResourceProperty property, const DrawCallParameters &call)
 {
+	const float missingValue = (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity) ?
+		0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	const auto *ia = ObservedGameIa(list);
 	if (!ia)
-		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+		return missingValue;
 	if (vertexSlot) {
 		if (const auto *view = ObservedVertexView(*ia, *vertexSlot))
 			return IaViewProperty(*view, property, call);
 	} else if (const auto *view = ObservedIndexView(ia)) {
 		return IaViewProperty(*view, property, call);
 	}
-	return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	return missingValue;
 }
 
 float DX12CommandListExecutor::ReadIaProperty(std::optional<unsigned> vertexSlot, migoto::ResourceProperty property,
@@ -139,15 +167,15 @@ float DX12CommandListExecutor::ReadIaProperty(std::optional<unsigned> vertexSlot
 	if (vertexSlot && !mGameVertexBuffers.empty()) {
 		const auto local = std::ranges::find(mGameVertexBuffers, *vertexSlot, &DX12ModIaReplacement::GameVertexBinding::slot);
 		if (local != mGameVertexBuffers.end())
-			return IaViewProperty(local->view, property, call, local->view.SizeInBytes);
+			return IaViewProperty(local->view, property, call, local->view.SizeInBytes, local->resource.Get());
 	}
 	for (const auto &[slot, allocation] : mAssignedIa) {
 		if (slot != vertexSlot)
 			continue;
 		if (!slot)
-			return IaViewProperty(mCurrentIaState.indexView, property, call, allocation.size);
+			return IaViewProperty(mCurrentIaState.indexView, property, call, allocation.size, allocation.bound.Get());
 		if (const auto *view = FindIaVertexSlot(mCurrentIaState, *slot))
-			return IaViewProperty(view->vertexView, property, call, allocation.size);
+			return IaViewProperty(view->vertexView, property, call, allocation.size, allocation.bound.Get());
 	}
 	return ReadGameIaProperty(mCommandList, vertexSlot, property, call);
 }
@@ -1541,15 +1569,110 @@ bool DX12CommandListExecutor::SlotHasDrawOverride(const DX12CommandExecutionRunt
 		return bindings && FindDescriptorTextureOverridesFromResolvedBindings(&snapshot, target, *bindings,
 			call.VertexCount, call.IndexCount, call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance, nullptr);
 	}
+	if (target.kind == Bunny::CommandListTargetKind::RenderTarget ||
+		target.kind == Bunny::CommandListTargetKind::DepthStencil) {
+		const auto *state = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr;
+		const auto meta = state ? state->callerOutputs.Metadata() : nullptr;
+		const size_t idx = target.kind == Bunny::CommandListTargetKind::DepthStencil ?
+			D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT : static_cast<size_t>(target.slot);
+		if (!meta || idx >= meta->size() || !(*meta)[idx].tracked)
+			return false;
+		const auto &out = (*meta)[idx];
+		return MatchTextureOverridesForResource(out.retainedResource.get(), &out.descriptor, out.descriptor.huntHash, nullptr);
+	}
+	auto resolveBufferWithHeap = [](D3D12_GPU_VIRTUAL_ADDRESS va, UINT64 bytes, DX12BufferResourceSummary *summary) -> bool {
+		const UINT64 queryBytes = bytes ? bytes : 1u;
+		if (!DX12ResolveTrackedBufferResourceByGpuVa(va, queryBytes, summary) &&
+			!DX12ResolveBufferResourceByGpuVa(va, queryBytes, summary))
+			return false;
+		if (!summary->hasResourceHeapType && summary->resource) {
+			D3D12_HEAP_PROPERTIES hp{};
+			if (SUCCEEDED(summary->resource->GetHeapProperties(&hp, nullptr))) {
+				summary->resourceHeapType = static_cast<UINT>(hp.Type);
+				summary->hasResourceHeapType = true;
+			}
+		}
+		return true;
+	};
+	if (target.kind == Bunny::CommandListTargetKind::StreamOutput) {
+		const auto *state = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr;
+		if (!state || target.slot >= D3D12_SO_BUFFER_SLOT_COUNT || !state->streamOutputViews[target.slot].BufferLocation)
+			return false;
+		const auto &soView = state->streamOutputViews[target.slot];
+		DX12BufferResourceSummary summary{};
+		if (!resolveBufferWithHeap(soView.BufferLocation, soView.SizeInBytes, &summary))
+			return false;
+		DX12DescriptorSummary d{};
+		d.resource = summary.resource;
+		d.hasResourceDesc = summary.hasResourceDesc;
+		d.resourceDesc = summary.resourceDesc;
+		d.hasResourceHeapType = summary.hasResourceHeapType;
+		d.resourceHeapType = summary.resourceHeapType;
+		const uint32_t hash = DX12HashBufferResourceView(&summary, soView.BufferLocation, soView.SizeInBytes ? soView.SizeInBytes : 1u);
+		return MatchTextureOverridesForResource(summary.resource, &d, hash, nullptr);
+	}
+	if (target.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
+		target.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
+		const auto rangeType = target.kind == Bunny::CommandListTargetKind::ConstantBuffer ?
+			D3D12_DESCRIPTOR_RANGE_TYPE_CBV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+		const auto *state = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr;
+		std::vector<DX12CurrentShaderResourceBinding> bindings;
+		const auto *binding = DX12FindObservedBinding(mCommandList, target.stage, target.slot, rangeType, state, bindings);
+		if (!binding)
+			return false;
+		if (binding->rootDescriptor && binding->gpuVirtualAddress) {
+			DX12BufferResourceSummary summary{};
+			if (!resolveBufferWithHeap(binding->gpuVirtualAddress, 1, &summary))
+				return false;
+			DX12DescriptorSummary d{};
+			d.resource = summary.resource;
+			d.hasResourceDesc = summary.hasResourceDesc;
+			d.resourceDesc = summary.resourceDesc;
+			d.hasResourceHeapType = summary.hasResourceHeapType;
+			d.resourceHeapType = summary.resourceHeapType;
+			const uint32_t hash = DX12HashBufferResourceView(&summary, binding->gpuVirtualAddress, summary.viewSize);
+			return MatchTextureOverridesForResource(summary.resource, &d, hash, nullptr);
+		}
+		if (binding->hasDescriptor) {
+			if (target.kind == Bunny::CommandListTargetKind::ConstantBuffer && binding->descriptor.gpuVirtualAddress) {
+				DX12BufferResourceSummary summary{};
+				if (!resolveBufferWithHeap(binding->descriptor.gpuVirtualAddress, binding->descriptor.cbvSize, &summary))
+					return false;
+				DX12DescriptorSummary d{};
+				d.resource = summary.resource;
+				d.hasResourceDesc = summary.hasResourceDesc;
+				d.resourceDesc = summary.resourceDesc;
+				d.hasResourceHeapType = summary.hasResourceHeapType;
+				d.resourceHeapType = summary.resourceHeapType;
+				const uint32_t hash = DX12HashBufferResourceView(&summary, binding->descriptor.gpuVirtualAddress, binding->descriptor.cbvSize);
+				return MatchTextureOverridesForResource(summary.resource, &d, hash, nullptr);
+			}
+			const auto &d = binding->descriptor;
+			uint32_t hash = d.huntHash;
+			if (!hash && d.resource && d.hasResourceDesc)
+				hash = DX12TextureHashUtils::DescriptorHuntHash(mDevice, d);
+			return MatchTextureOverridesForResource(d.resource, &d, hash, nullptr);
+		}
+		return false;
+	}
 
 	// The gate checks the bound resource even if its matching override has no IA action.
 	auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
 	auto *ia = runtime ? &runtime->ia : nullptr;
 	uint32_t hash = 0;
+	D3D12_GPU_VIRTUAL_ADDRESS boundVa = 0;
+	UINT boundSize = 0;
 	if (target.kind == Bunny::CommandListTargetKind::IndexBuffer) {
 		if (snapshot.drawOverrideGate.regionHashes)
 			return mCurrentIaState.hasIndexBuffer ? bool(mCurrentIaState.indexView.BufferLocation) :
 				ia && ia->hasIndexBuffer && ia->indexBuffer.BufferLocation;
+		if (mCurrentIaState.hasIndexBuffer) {
+			boundVa = mCurrentIaState.indexView.BufferLocation;
+			boundSize = mCurrentIaState.indexView.SizeInBytes;
+		} else if (ia && ia->hasIndexBuffer) {
+			boundVa = ia->indexBuffer.BufferLocation;
+			boundSize = ia->indexBuffer.SizeInBytes;
+		}
 		if (mCurrentIaState.hasIndexBuffer && !mCurrentIaState.indexHash) {
 			const auto &view = mCurrentIaState.indexView;
 			hash = DX12HashIaBufferContentView(view.BufferLocation, view.SizeInBytes, 0, view.Format, 0);
@@ -1562,6 +1685,13 @@ bool DX12CommandListExecutor::SlotHasDrawOverride(const DX12CommandExecutionRunt
 		if (snapshot.drawOverrideGate.regionHashes)
 			return vertex ? bool(vertex->vertexView.BufferLocation) :
 				ia && ia->hasVertexBuffer[target.slot] && ia->vertexBuffers[target.slot].BufferLocation;
+		if (vertex) {
+			boundVa = vertex->vertexView.BufferLocation;
+			boundSize = vertex->vertexView.SizeInBytes;
+		} else if (ia && target.slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && ia->hasVertexBuffer[target.slot]) {
+			boundVa = ia->vertexBuffers[target.slot].BufferLocation;
+			boundSize = ia->vertexBuffers[target.slot].SizeInBytes;
+		}
 		if (vertex && !vertex->hash) {
 			const auto &view = vertex->vertexView;
 			hash = DX12HashIaBufferContentView(view.BufferLocation, view.SizeInBytes, view.StrideInBytes, 0, target.slot);
@@ -1569,14 +1699,35 @@ bool DX12CommandListExecutor::SlotHasDrawOverride(const DX12CommandExecutionRunt
 			hash = vertex ? vertex->hash : DX12CommandListRuntime::GetOrBuildCachedVertexViewHash(ia, target.slot);
 		}
 	}
-	if (!hash)
-		return false;
-	const auto bucket = snapshot.textureOverridesByHash.find(hash);
-	return bucket != snapshot.textureOverridesByHash.end() &&
-		std::any_of(bucket->second.begin(), bucket->second.end(), [&](const auto &candidate) {
-			return TextureOverrideMatchesDrawContext(*candidate.config, call.VertexCount, call.IndexCount,
-				call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance);
-		});
+	if (hash) {
+		const auto bucket = snapshot.textureOverridesByHash.find(hash);
+		if (bucket != snapshot.textureOverridesByHash.end() &&
+			std::any_of(bucket->second.begin(), bucket->second.end(), [&](const auto &candidate) {
+				return TextureOverrideMatchesDrawContext(*candidate.config, call.VertexCount, call.IndexCount,
+					call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance);
+			}))
+			return true;
+	}
+	if (snapshot.hasBufferDimensionRules && boundVa) {
+		DX12BufferResourceSummary summary{};
+		if (resolveBufferWithHeap(boundVa, boundSize, &summary) && summary.hasResourceDesc) {
+			const auto usage = summary.hasResourceHeapType ?
+				Bunny::TextureDimensionMatch::UsageForHeap(summary.resourceHeapType) :
+				std::optional<Bunny::TextureDimensionMatch::Usage>(Bunny::TextureDimensionMatch::Default);
+			if (usage) {
+				const auto &candidates = snapshot.textureOverridesByUsage[*usage];
+				for (const auto &candidate : candidates) {
+					if (!candidate.config || !candidate.config->dimensions)
+						continue;
+					if (candidate.config->dimensions->Matches(summary.resourceDesc, 0) &&
+						TextureOverrideMatchesDrawContext(*candidate.config, call.VertexCount, call.IndexCount,
+							call.InstanceCount, call.FirstVertex, call.FirstIndex, call.FirstInstance))
+						return true;
+				}
+			}
+		}
+	}
+	return false;
 }
 
 bool AppendResourceViewsForCommandList(

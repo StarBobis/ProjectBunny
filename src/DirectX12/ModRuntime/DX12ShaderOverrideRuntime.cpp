@@ -6,6 +6,7 @@
 #include "DX12ShaderFixIndex.h"
 #include "DX12ShaderFixFiles.h"
 #include "DX12DispatchCommandLists.h"
+#include "ShaderTools/DX12ShaderReflection.h"
 #include "Config/DX12CpuCommandLists.h"
 
 
@@ -59,6 +60,9 @@ void StoreShaderBytecode(
 	memcpy(storage->data(), source.pShaderBytecode, source.BytecodeLength);
 	target->pShaderBytecode = storage->data();
 	target->BytecodeLength = storage->size();
+	DX12RegisterShaderResourceLayout(
+		DX12ModHashShaderBytecode(source.pShaderBytecode, source.BytecodeLength),
+		source.pShaderBytecode, source.BytecodeLength);
 }
 
 
@@ -369,6 +373,175 @@ float DX12ReadBoundShaderFilter(ID3D12GraphicsCommandList *commandList, size_t s
 	}
 	ReleaseSRWLockExclusive(&gModLock);
 	return entry.values[stage];
+}
+
+float DX12ReadBoundShaderReflection(
+	ID3D12GraphicsCommandList *commandList,
+	Bunny::CommandListShaderStage stage,
+	migoto::ShaderReflectionProperty property,
+	int slot)
+{
+	const auto *state = commandList ? DX12CommandListRuntime::GetStatePtrFast(commandList) : nullptr;
+	ID3D12PipelineState *pipeline = state ? (state->boundGamePipeline ? state->boundGamePipeline : state->pipelineState) : nullptr;
+	if (!pipeline)
+		return -0.0f;
+
+	UINT64 stageHash = 0;
+	DX12PsoShaderInfo info{};
+	if (DX12GetPipelineStateShaderInfo(pipeline, &info)) {
+		if (stage == Bunny::CommandListShaderStage::Compute) {
+			if (info.hasCS)
+				stageHash = info.cs;
+		} else {
+			info.VisitGraphicsStages([&](migoto::GraphicsShaderStage s, const char *, UINT64 hash, const std::string &) {
+				using S = migoto::GraphicsShaderStage;
+				const bool match =
+					(stage == Bunny::CommandListShaderStage::Vertex && s == S::Vertex) ||
+					(stage == Bunny::CommandListShaderStage::Hull && s == S::Hull) ||
+					(stage == Bunny::CommandListShaderStage::Domain && s == S::Domain) ||
+					(stage == Bunny::CommandListShaderStage::Geometry && s == S::Geometry) ||
+					(stage == Bunny::CommandListShaderStage::Pixel && s == S::Pixel);
+				if (match)
+					stageHash = hash;
+			});
+		}
+	}
+	if (!stageHash) {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto it = gPsoRecords.find(pipeline);
+		if (it != gPsoRecords.end()) {
+			const auto &rec = it->second;
+			const D3D12_SHADER_BYTECODE *bc = nullptr;
+			if (rec.kind == DX12PsoKind::Compute) {
+				if (stage == Bunny::CommandListShaderStage::Compute)
+					bc = &rec.computeDesc.CS;
+			} else {
+				switch (stage) {
+				case Bunny::CommandListShaderStage::Vertex:   bc = &rec.graphicsDesc.VS; break;
+				case Bunny::CommandListShaderStage::Hull:     bc = &rec.graphicsDesc.HS; break;
+				case Bunny::CommandListShaderStage::Domain:   bc = &rec.graphicsDesc.DS; break;
+				case Bunny::CommandListShaderStage::Geometry: bc = &rec.graphicsDesc.GS; break;
+				case Bunny::CommandListShaderStage::Pixel:    bc = &rec.graphicsDesc.PS; break;
+				default: break;
+				}
+			}
+			if (bc && bc->pShaderBytecode && bc->BytecodeLength)
+				stageHash = DX12ModHashShaderBytecode(bc->pShaderBytecode, bc->BytecodeLength);
+		}
+		ReleaseSRWLockShared(&gModLock);
+	}
+	if (!stageHash)
+		return -0.0f;
+
+	using Prop = migoto::ShaderReflectionProperty;
+	if (property == Prop::CbMask || property == Prop::SrvMask)
+		return 0.0f;
+
+	const auto layout = DX12GetShaderResourceLayout(stageHash);
+	if (!layout)
+		return 0.0f;
+
+	switch (property) {
+	case Prop::CbSlotCount:
+		return static_cast<float>(layout->cbRange.count);
+	case Prop::CbFirstSlot:
+		return layout->cbRange.count ? static_cast<float>(layout->cbRange.first) : -1.0f;
+	case Prop::CbLastSlot:
+		return layout->cbRange.count ? static_cast<float>(layout->cbRange.last) : -1.0f;
+	case Prop::SrvSlotCount:
+		return static_cast<float>(layout->srvRange.count);
+	case Prop::SrvFirstSlot:
+		return layout->srvRange.count ? static_cast<float>(layout->srvRange.first) : -1.0f;
+	case Prop::SrvLastSlot:
+		return layout->srvRange.count ? static_cast<float>(layout->srvRange.last) : -1.0f;
+	case Prop::CbType:
+		if (slot < 0 || static_cast<size_t>(slot) >= layout->cbSlots.size())
+			return -1.0f;
+		return static_cast<float>(static_cast<uint8_t>(layout->cbSlots[slot].type));
+	case Prop::CbSize:
+		if (slot < 0 || static_cast<size_t>(slot) >= layout->cbSlots.size())
+			return -1.0f;
+		return layout->cbSlots[slot].type == dx12_shader_reflection::CbAccessType::None ?
+			-1.0f : static_cast<float>(layout->cbSlots[slot].sizeInFloat4s);
+	case Prop::SrvType:
+		if (slot < 0 || static_cast<size_t>(slot) >= layout->srvSlots.size())
+			return -1.0f;
+		return static_cast<float>(static_cast<uint8_t>(layout->srvSlots[slot].type));
+	case Prop::SrvStride:
+		if (slot < 0 || static_cast<size_t>(slot) >= layout->srvSlots.size())
+			return -1.0f;
+		return layout->srvSlots[slot].type == dx12_shader_reflection::SrvBindingType::None ?
+			-1.0f : static_cast<float>(layout->srvSlots[slot].stride);
+	case Prop::SrvDimension:
+		if (slot < 0 || static_cast<size_t>(slot) >= layout->srvSlots.size())
+			return -1.0f;
+		return layout->srvSlots[slot].type == dx12_shader_reflection::SrvBindingType::None ?
+			-1.0f : static_cast<float>(layout->srvSlots[slot].dimension);
+	default:
+		return 0.0f;
+	}
+}
+
+float DX12ReadBoundInputLayoutElement(
+	ID3D12GraphicsCommandList *commandList,
+	const DX12CallerInputLayout *activeLayout,
+	const std::vector<migoto::InputLayoutElementOverride> *pending,
+	unsigned vbSlot,
+	std::wstring_view semantic,
+	unsigned semanticIndex,
+	bool isOffset)
+{
+	if (!commandList || vbSlot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT || semantic.empty())
+		return ResourcePropertyResult::UNKNOWN;
+	const auto *state = DX12CommandListRuntime::GetStatePtrFast(commandList);
+	ID3D12PipelineState *pipeline = state ? (state->boundGamePipeline ? state->boundGamePipeline : state->pipelineState) : nullptr;
+	if (!pipeline)
+		return ResourcePropertyResult::UNKNOWN;
+
+	std::string targetSemantic;
+	if (!migoto::SetInputLayoutSemantic(std::wstring(semantic), targetSemantic))
+		return ResourcePropertyResult::UNKNOWN;
+
+	std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+	std::vector<std::string> semantics;
+	{
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto it = gPsoRecords.find(pipeline);
+		if (it != gPsoRecords.end() && it->second.kind == DX12PsoKind::Graphics) {
+			elements = it->second.inputElements;
+			semantics = it->second.inputSemantics;
+		}
+		ReleaseSRWLockShared(&gModLock);
+	}
+	if (elements.empty() || elements.size() != semantics.size())
+		return ResourcePropertyResult::UNKNOWN;
+	for (size_t i = 0; i < elements.size(); ++i)
+		elements[i].SemanticName = semantics[i].c_str();
+	if (activeLayout && activeLayout->size() == elements.size()) {
+		for (size_t i = 0; i < activeLayout->size(); ++i) {
+			elements[i].Format = (*activeLayout)[i].first;
+			elements[i].AlignedByteOffset = (*activeLayout)[i].second;
+		}
+	}
+	if (pending && !pending->empty())
+		migoto::ApplyInputLayoutOverrides(elements, *pending);
+
+	std::array<UINT, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> slotCursor{};
+	for (const auto &elem : elements) {
+		const UINT slot = elem.InputSlot;
+		const UINT elemSize = migoto::DxgiFormatSize(elem.Format);
+		UINT offset = elem.AlignedByteOffset;
+		if (slot < slotCursor.size()) {
+			if (offset == D3D12_APPEND_ALIGNED_ELEMENT)
+				offset = slotCursor[slot];
+			slotCursor[slot] = offset + elemSize;
+		}
+		if (slot == vbSlot && elem.SemanticIndex == semanticIndex &&
+			elem.SemanticName && _stricmp(elem.SemanticName, targetSemantic.c_str()) == 0) {
+			return isOffset ? static_cast<float>(offset) : static_cast<float>(elem.Format);
+		}
+	}
+	return ResourcePropertyResult::UNKNOWN;
 }
 
 template<class Visit>

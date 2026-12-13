@@ -45,6 +45,11 @@ bool DX12ClearCommandTarget(ID3D12Device *device, ID3D12GraphicsCommandList *com
 	const DX12DispatchSlotMap *activeComputeResources = nullptr);
 
 float DX12ReadBoundShaderFilter(ID3D12GraphicsCommandList *commandList, size_t stage);
+float DX12ReadBoundShaderReflection(
+	ID3D12GraphicsCommandList *commandList,
+	Bunny::CommandListShaderStage stage,
+	migoto::ShaderReflectionProperty property,
+	int slot);
 
 void DX12ResetPoolPerFrameLimits(const std::wstring &scopedPool, const std::wstring &fallbackPool);
 
@@ -76,6 +81,15 @@ bool RunNamedCommandList(
 
 // Canonical native layout values in descriptor order. Empty means the game's layout.
 using DX12CallerInputLayout = std::vector<std::pair<DXGI_FORMAT, UINT>>;
+
+float DX12ReadBoundInputLayoutElement(
+	ID3D12GraphicsCommandList *commandList,
+	const DX12CallerInputLayout *activeLayout,
+	const std::vector<migoto::InputLayoutElementOverride> *pending,
+	unsigned vbSlot,
+	std::wstring_view semantic,
+	unsigned semanticIndex,
+	bool isOffset);
 
 void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline, const DX12BinaryPipeline *binary,
 	const std::vector<migoto::InputLayoutElementOverride> &pending, DX12CallerInputLayout &active,
@@ -414,6 +428,24 @@ public:
 		mVm.resourceContext = this;
 		mVm.shaderFilter = [](const void *context, size_t stage) {
 			return DX12ReadBoundShaderFilter(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, stage);
+		};
+		mVm.shaderReflection = [](const void *context, MigotoCommandVmUtils::SrvStage stage, migoto::ShaderReflectionProperty property, int slot) {
+			return DX12ReadBoundShaderReflection(static_cast<const DX12CommandListExecutor *>(context)->mCommandList, stage, property, slot);
+		};
+		mVm.layoutElement = [](const void *context, unsigned vbSlot, std::wstring_view semantic, unsigned semanticIndex, bool isOffset) {
+			const auto &executor = *static_cast<const DX12CommandListExecutor *>(context);
+			return DX12ReadBoundInputLayoutElement(executor.mCommandList, &executor.mActiveLayout, &executor.mPendingLayout,
+				vbSlot, semantic, semanticIndex, isOffset);
+		};
+		mVm.targetIdentity = [](const void *context, std::wstring_view targetName, std::wstring_view iniNamespace) {
+			return static_cast<const DX12CommandListExecutor *>(context)->ReadTargetIdentity(targetName, iniNamespace);
+		};
+		mVm.regionHash = [](const void *context, std::wstring_view targetName, std::wstring_view iniNamespace,
+			const migoto::BufferHashQuery &query, const DrawCallParameters *call) {
+			return static_cast<const DX12CommandListExecutor *>(context)->ReadRegionHash(targetName, iniNamespace, query, call);
+		};
+		mVm.outputProperty = [](const void *context, std::wstring_view targetName, migoto::ResourceProperty property) {
+			return static_cast<const DX12CommandListExecutor *>(context)->ReadOutputProperty(targetName, property);
 		};
 		mVm.drawContext = this;
 		mVm.textureFilter = [](void *context, MigotoCommandVmUtils::SrvStage stage, unsigned slot, bool candidateOnly) {
@@ -1375,9 +1407,8 @@ public:
 		uint32_t hash,
 		std::vector<DX12TextureOverrideMatch> *matches)
 	{
-		if (!matches)
-			return false;
-		matches->clear();
+		if (matches)
+			matches->clear();
 		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
 		if (!snapshot)
 			return false;
@@ -1394,13 +1425,23 @@ public:
 			hash = summary->huntHash;
 		if (hash == 0 && hasDesc && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
 			hash = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(desc, 0);
+		const auto &call = mVm.call;
+		const auto drawMatches = [&](const Bunny::TextureOverrideConfig &cfg) {
+			return TextureOverrideMatchesDrawContext(cfg,
+				call.VertexCount, call.IndexCount, call.InstanceCount,
+				call.FirstVertex, call.FirstIndex, call.FirstInstance);
+		};
 		std::vector<const Bunny::TextureOverrideConfig *> foundConfigs;
 		std::unordered_set<std::wstring> seenSections;
 		if (hash != 0) {
 			const auto bucket = snapshot->textureOverridesByHash.find(hash);
 			if (bucket != snapshot->textureOverridesByHash.end()) {
 				for (const auto &triggered : bucket->second) {
-					if (triggered.config && seenSections.insert(triggered.config->section).second)
+					if (!triggered.config || !drawMatches(*triggered.config))
+						continue;
+					if (!matches)
+						return true;
+					if (seenSections.insert(triggered.config->section).second)
 						foundConfigs.push_back(triggered.config);
 				}
 			}
@@ -1410,12 +1451,17 @@ public:
 				Bunny::TextureDimensionMatch::UsageForHeap(summary->resourceHeapType) :
 				std::optional<Bunny::TextureDimensionMatch::Usage>(Bunny::TextureDimensionMatch::Default);
 			if (usage) {
+				const UINT viewFormat = summary ? summary->viewFormat : 0u;
 				const auto &candidates = snapshot->textureOverridesByUsage[*usage];
 				for (const auto &triggered : candidates) {
 					if (!triggered.config || !triggered.config->dimensions)
 						continue;
-					if (!triggered.config->dimensions->Matches(desc, 0))
+					if (!triggered.config->dimensions->Matches(desc, viewFormat))
 						continue;
+					if (!drawMatches(*triggered.config))
+						continue;
+					if (!matches)
+						return true;
 					if (seenSections.insert(triggered.config->section).second)
 						foundConfigs.push_back(triggered.config);
 				}
@@ -2649,8 +2695,16 @@ public:
 			if (assigned->second.texture)
 				return DX12ViewProperty(assigned->second.texture->resource.Get(), assigned->second.texture->desc.Format, property);
 			if (assigned->second.bindings.empty())
-				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+				return (property == migoto::ResourceProperty::BindFlags || property == migoto::ResourceProperty::Identity) ?
+					0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 			const auto &descriptor = assigned->second.bindings.front().binding.descriptor;
+			if (property == migoto::ResourceProperty::Identity)
+				return migoto::EncodePointerIdentity(DX12WrapperRuntimeUtils::UnwrapResource(descriptor.resource));
+			if (property == migoto::ResourceProperty::BindFlags)
+				return descriptor.resource ? static_cast<float>(DX12InferD3D11BindFlags(descriptor.resource,
+					static_cast<uint32_t>(CustomResourceBindFlags::SHADER_RESOURCE))) : 0.0f;
+			if (property == migoto::ResourceProperty::SourceStride)
+				return ResourcePropertyResult::UNKNOWN;
 			if (property == migoto::ResourceProperty::ByteSize)
 				return ResourcePropertyResult::BufferSize(descriptor.resourceDesc.Width);
 			if (property == migoto::ResourceProperty::Stride)
@@ -2661,6 +2715,71 @@ public:
 			return format ? static_cast<float>(format) : ResourcePropertyResult::UNKNOWN;
 		}
 		return DX12BoundSrvProperty(mCommandList, stage, slot, property);
+	}
+
+	float ReadOutputProperty(std::wstring_view targetName, migoto::ResourceProperty property) const
+	{
+		const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
+		if (mReplacement && mReplacement->outputOverride) {
+			const auto &out = *mReplacement->outputOverride;
+			if (key == L"od" && out.hasDepth) {
+				ID3D12Resource *res = out.dsvResource.Get();
+				if (property == migoto::ResourceProperty::BindFlags)
+					return res ? static_cast<float>(DX12InferD3D11BindFlags(res, static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL))) : 0.0f;
+				return DX12ViewProperty(res, DXGI_FORMAT_UNKNOWN, property);
+			}
+			uint32_t slot = 0;
+			if (key.size() >= 2 && key[0] == L'o' && MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 1, &slot) &&
+				slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT && (out.rtMask & (1u << slot))) {
+				ID3D12Resource *res = out.rtResources[slot].Get();
+				if (property == migoto::ResourceProperty::BindFlags)
+					return res ? static_cast<float>(DX12InferD3D11BindFlags(res, static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET))) : 0.0f;
+				return DX12ViewProperty(res, DXGI_FORMAT_UNKNOWN, property);
+			}
+		}
+		if (mReplacement && mReplacement->streamOutputOverride && key.size() >= 3 && key.starts_with(L"so")) {
+			const auto &so = *mReplacement->streamOutputOverride;
+			uint32_t slot = 0;
+			if (MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) &&
+				slot < D3D12_SO_BUFFER_SLOT_COUNT && (so.slotMask & (1u << slot))) {
+				ID3D12Resource *res = so.resources[slot].Get();
+				if (property == migoto::ResourceProperty::BindFlags)
+					return res ? static_cast<float>(DX12InferD3D11BindFlags(res, static_cast<uint32_t>(CustomResourceBindFlags::STREAM_OUTPUT))) : 0.0f;
+				return DX12ViewProperty(res, DXGI_FORMAT_UNKNOWN, property);
+			}
+		}
+		return DX12EvaluateOutputProperty(mCommandList, targetName, property);
+	}
+
+	float ReadTargetIdentity(std::wstring_view targetName, std::wstring_view iniNamespace) const
+	{
+		const std::wstring key = Bunny::IniDocumentText::ToLower(std::wstring(targetName));
+		if (key == L"null")
+			return 0.0f;
+		if (key == L"ib")
+			return ReadIaProperty(std::nullopt, migoto::ResourceProperty::Identity, mVm.call);
+		if (key.size() > 2 && key.starts_with(L"vb")) {
+			uint32_t slot = 0;
+			if (MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 2, &slot) && slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+				return ReadIaProperty(slot, migoto::ResourceProperty::Identity, mVm.call);
+		}
+		if (key.size() > 4 && key[2] == L'-' && key[3] == L't') {
+			const auto stage = Bunny::ShaderStageFromInitial(key[0]);
+			uint32_t slot = 0;
+			if (stage != MigotoCommandVmUtils::SrvStage::Unknown && MigotoIniCommandListUtils::ParseUnsignedSuffix(key, 4, &slot))
+				return ReadBoundSrvProperty(stage, slot, migoto::ResourceProperty::Identity);
+		}
+		if (key == L"od" || (key.size() >= 2 && key[0] == L'o' && iswdigit(key[1])) ||
+			(key.size() >= 3 && key.starts_with(L"so") && iswdigit(key[2])))
+			return ReadOutputProperty(key, migoto::ResourceProperty::Identity);
+		return DX12EvaluateTargetIdentity(mDevice, mCommandList, mComputeSession.get(), &mComputeResources, targetName, iniNamespace);
+	}
+
+	float ReadRegionHash(std::wstring_view targetName, std::wstring_view iniNamespace,
+		const migoto::BufferHashQuery &query, const DrawCallParameters *call) const
+	{
+		return DX12EvaluateBufferRegionOrSpatialHash(mDevice, mCommandList, mComputeSession.get(), &mComputeResources,
+			targetName, iniNamespace, query, call ? call : &mVm.call);
 	}
 
 	bool ReadGraphicsTexture(const Bunny::CommandListTarget &target, std::shared_ptr<const DX12TextureView> &view,

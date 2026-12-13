@@ -1,6 +1,7 @@
 // DX12ModRuntimeLoad.cpp: mod runtime ini load/reload, config-driven index builders and runtime snapshots.
 // Split from DX12ModRuntime.cpp; implementation unit for its module.
 #include "ConfiguredTextureSlots.h"
+#include "IniSpatialPool.h"
 #include "IniLogSettings.h"
 #include "IniVariableNames.h"
 #include "DxgiFormatNames.h"
@@ -1297,7 +1298,11 @@ unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UI
 				return reads(action.key.substr(prefix.size()));
 	} else if (action.kind == Kind::VariableAssignment || action.kind == Kind::LocalVariableAssignment ||
 		action.kind == Kind::PostVariableAssignment || action.kind == Kind::SetShaderConstant) {
-		return reads(action.value);
+		unsigned stages = reads(action.value);
+		std::wstring poolName, poolIdx;
+		if (MigotoCommandVmUtils::ParsePoolVariableSyntax(action.key, poolName, poolIdx))
+			stages |= reads(poolIdx);
+		return stages;
 	} else if (action.kind == Kind::StoreBufferFloat) {
 		unsigned stages = reads(action.value);
 		if (!action.target.slotExpression.empty())
@@ -1902,6 +1907,122 @@ static MigotoCommandVmUtils::ShortcutPermission ReadExpressionShortcutPolicy(
 	return [] { return !DX12FrameAnalysis::IsActive(); };
 }
 
+static bool ParseDrawOverrideGateToken(const std::wstring &rawToken, std::vector<Bunny::CommandListTarget> &out)
+{
+	using Kind = Bunny::CommandListTargetKind;
+	using Stage = Bunny::CommandListShaderStage;
+	const std::wstring token = Bunny::IniDocumentText::ToLower(rawToken);
+	auto addUnique = [&](Kind kind, Stage stage, uint32_t slot) {
+		const bool exists = std::any_of(out.begin(), out.end(), [&](const auto &t) {
+			return t.kind == kind && t.stage == stage && t.slot == slot;
+		});
+		if (!exists)
+			out.push_back({kind, stage, slot});
+	};
+	if (token == L"ib") {
+		addUnique(Kind::IndexBuffer, Stage::Unknown, 0);
+		return true;
+	}
+	if (token == L"od") {
+		addUnique(Kind::DepthStencil, Stage::Unknown, 0);
+		return true;
+	}
+	Kind kind = Kind::Unknown;
+	Stage stage = Stage::Unknown;
+	unsigned limit = 0;
+	std::wstring_view rest(token);
+	if (rest.starts_with(L"vb")) {
+		kind = Kind::VertexBuffer;
+		limit = D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+		rest.remove_prefix(2);
+	} else if (rest.starts_with(L"so")) {
+		kind = Kind::StreamOutput;
+		limit = D3D12_SO_BUFFER_SLOT_COUNT;
+		rest.remove_prefix(2);
+	} else if (rest.size() >= 2 && rest.front() == L'o' && (iswdigit(rest[1]) || rest[1] == L'[')) {
+		kind = Kind::RenderTarget;
+		limit = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
+		rest.remove_prefix(1);
+	} else if (rest.size() >= 5 && rest[1] == L's' && rest[2] == L'-') {
+		stage = Bunny::ShaderStageFromInitial(rest[0]);
+		if (stage == Stage::Unknown)
+			return false;
+		if (rest.substr(3, 2) == L"cb") {
+			kind = Kind::ConstantBuffer;
+			limit = 14u;
+			rest.remove_prefix(5);
+		} else if (rest[3] == L't') {
+			kind = Kind::ShaderResource;
+			limit = migoto::ShaderResourceSlotCount;
+			rest.remove_prefix(4);
+		} else if (rest[3] == L'u') {
+			kind = Kind::UnorderedAccessView;
+			limit = 64u;
+			rest.remove_prefix(4);
+		} else {
+			return false;
+		}
+	} else {
+		return false;
+	}
+	unsigned first = 0, last = 0;
+	if (!rest.empty() && rest.front() == L'[') {
+		if (rest.back() != L']')
+			return false;
+		rest = rest.substr(1, rest.size() - 2);
+		const size_t colon = rest.find(L':');
+		if (colon == rest.npos ||
+			!migoto::ParseTextureSlotIndex(rest.substr(0, colon), limit, first) ||
+			!migoto::ParseTextureSlotIndex(rest.substr(colon + 1), limit, last) ||
+			first > last)
+			return false;
+	} else {
+		if (!migoto::ParseTextureSlotIndex(rest, limit, first))
+			return false;
+		last = first;
+	}
+	for (unsigned slot = first; slot <= last; ++slot)
+		addUnique(kind, stage, slot);
+	return true;
+}
+
+static uint32_t ReadDataCacheBindFlags(const Bunny::IniDocument &ini, std::vector<std::wstring> &warnings)
+{
+	const auto *rendering = ini.FindSection(L"Rendering");
+	if (!rendering)
+		return DX12DataCacheBindFlags::None;
+	uint32_t flags = DX12DataCacheBindFlags::None;
+	if (const auto *entry = rendering->FindGlobalSetting(L"cache_resource_data")) {
+		std::wstring_view sv(entry->value);
+		for (size_t pos = 0; pos < sv.size();) {
+			while (pos < sv.size() && iswspace(sv[pos]))
+				++pos;
+			const size_t start = pos;
+			while (pos < sv.size() && !iswspace(sv[pos]))
+				++pos;
+			if (pos == start)
+				break;
+			const std::wstring tok = Bunny::IniDocumentText::ToLower(std::wstring(sv.substr(start, pos - start)));
+			if (tok == L"vertex_buffer")
+				flags |= DX12DataCacheBindFlags::VertexBuffer;
+			else if (tok == L"index_buffer")
+				flags |= DX12DataCacheBindFlags::IndexBuffer;
+			else if (tok == L"constant_buffer")
+				flags |= DX12DataCacheBindFlags::ConstantBuffer;
+			else if (tok == L"all")
+				flags |= DX12DataCacheBindFlags::All;
+			else if (tok != L"none")
+				warnings.push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
+					L" invalid cache_resource_data option: " + tok);
+		}
+	}
+	if (const auto *region = rendering->FindGlobalSetting(L"track_region_hashes")) {
+		if (MigotoCommandVmUtils::ReadEarlyIniBoolean(region->value).value_or(false))
+			flags |= DX12DataCacheBindFlags::All;
+	}
+	return flags;
+}
+
 static DX12DrawOverrideGateConfig ReadDrawOverrideGate(const Bunny::IniDocument &ini,
 	std::vector<std::wstring> &warnings)
 {
@@ -1909,29 +2030,25 @@ static DX12DrawOverrideGateConfig ReadDrawOverrideGate(const Bunny::IniDocument 
 	const auto *entry = rendering ? rendering->FindGlobalSetting(L"draw_has_override_slots") : nullptr;
 	if (!entry)
 		return {};
-	std::vector<migoto::ConfiguredTextureSlot> slots;
-	std::wstring invalid;
-	if (!migoto::ParseConfiguredTextureSlots(entry->value, slots, invalid)) {
-		warnings.push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
-			L" invalid draw_has_override_slots entry: " + invalid);
-		return {};
-	}
-
 	DX12DrawOverrideGateConfig gate;
-	if (const auto *region = rendering->FindGlobalSetting(L"track_region_hashes"))
-		gate.regionHashes = MigotoCommandVmUtils::ReadEarlyIniBoolean(region->value).value_or(false);
-	for (const auto &slot : slots) {
-		using Kind = migoto::TextureSlotKind;
-		using Target = Bunny::CommandListTargetKind;
-		using Stage = Bunny::CommandListShaderStage;
-		switch (slot.kind) {
-		case Kind::IndexBuffer: gate.slots.push_back({Target::IndexBuffer, Stage::Unknown, 0}); break;
-		case Kind::VertexBuffer: gate.slots.push_back({Target::VertexBuffer, Stage::Unknown, slot.slot}); break;
-		case Kind::VertexSrv: gate.slots.push_back({Target::ShaderResource, Stage::Vertex, slot.slot}); break;
-		case Kind::PixelSrv: gate.slots.push_back({Target::ShaderResource, Stage::Pixel, slot.slot}); break;
-		case Kind::ComputeSrv: gate.slots.push_back({Target::ShaderResource, Stage::Compute, slot.slot}); break;
+	std::wstring_view sv(entry->value);
+	for (size_t pos = 0; pos < sv.size();) {
+		while (pos < sv.size() && iswspace(sv[pos]))
+			++pos;
+		const size_t start = pos;
+		while (pos < sv.size() && !iswspace(sv[pos]))
+			++pos;
+		if (pos == start)
+			break;
+		const std::wstring token(sv.substr(start, pos - start));
+		if (!ParseDrawOverrideGateToken(token, gate.slots)) {
+			warnings.push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
+				L" invalid draw_has_override_slots entry: " + token);
+			return {};
 		}
 	}
+	if (const auto *region = rendering->FindGlobalSetting(L"track_region_hashes"))
+		gate.regionHashes = MigotoCommandVmUtils::ReadEarlyIniBoolean(region->value).value_or(false);
 	return gate;
 }
 
@@ -2446,9 +2563,88 @@ bool DX12ModRuntimeLoad(
 					ReleaseSRWLockShared(&gModLock);
 					return sz;
 				};
+				auto readIdentity = [weak = std::weak_ptr(pool), generation = poolGeneration]() -> float {
+					const auto current = weak.lock();
+					if (!current)
+						return 0.0f;
+					AcquireSRWLockShared(&gModLock);
+					float id = 0.0f;
+					if (generation == gReloadGeneration || generation == gReloadGeneration + 1)
+						id = migoto::EncodePointerIdentity(current->ResolveRoot());
+					ReleaseSRWLockShared(&gModLock);
+					return id;
+				};
+				auto resolveSlotName = [weak = std::weak_ptr(pool), generation = poolGeneration](
+					float index) -> std::optional<std::wstring> {
+					const auto current = weak.lock();
+					if (!current)
+						return {};
+					const auto timing = Vm::frameTiming.load(std::memory_order_acquire);
+					const uint32_t frameNo = timing.frameNumber >= 0.0f ? static_cast<uint32_t>(timing.frameNumber) : 0u;
+					AcquireSRWLockExclusive(&gModLock);
+					std::optional<std::wstring> slotName;
+					if (generation == gReloadGeneration || generation == gReloadGeneration + 1) {
+						auto *root = current->ResolveRoot();
+						const auto slot = root->SelectSlot(index, false, false, frameNo, timing.frameTime);
+						if (slot && !root->IsFileTextureTemplate()) {
+							const std::wstring candidate = L"\x1f" + root->name + L"[" + std::to_wstring(*slot) + L"]";
+							slotName = candidate;
+						}
+					}
+					ReleaseSRWLockExclusive(&gModLock);
+					return slotName;
+				};
+				auto readTextureProperty = [weak = std::weak_ptr(pool), generation = poolGeneration](
+					float index, migoto::ResourceProperty property) -> std::optional<float> {
+					const auto current = weak.lock();
+					if (!current)
+						return {};
+					const auto timing = Vm::frameTiming.load(std::memory_order_acquire);
+					const uint32_t frameNo = timing.frameNumber >= 0.0f ? static_cast<uint32_t>(timing.frameNumber) : 0u;
+					std::shared_ptr<const DX12TextureView> view;
+					DX12NamedResourcePropertyConfig declaredCfg{};
+					bool validSlot = false;
+					AcquireSRWLockExclusive(&gModLock);
+					if (generation == gReloadGeneration || generation == gReloadGeneration + 1) {
+						auto *root = current->ResolveRoot();
+						const auto &c = root->resource;
+						declaredCfg = {root->name, c.textureWidth, c.textureHeight,
+							c.hasArraySize ? c.arraySize : UINT32_MAX, c.textureMipLevels,
+							c.hasStride ? c.stride : UINT32_MAX, ParseDx12ResourceFormat(c.format),
+							c.matchFormat, c.bindFlagsMask};
+						const auto slot = root->SelectSlot(index, false, false, frameNo, timing.frameTime);
+						if (slot) {
+							validSlot = true;
+							uint32_t fmt = UINT32_MAX;
+							if (const auto *entry = root->ReadSlot(slot, fmt))
+								view = *entry;
+						}
+					}
+					ReleaseSRWLockExclusive(&gModLock);
+					if (!validSlot) {
+						if (property == migoto::ResourceProperty::Identity || property == migoto::ResourceProperty::BindFlags)
+							return 0.0f;
+						if (property == migoto::ResourceProperty::SourceStride)
+							return 0.0f;
+						return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+					}
+					if (property == migoto::ResourceProperty::SourceStride)
+						return 0.0f;
+					const uint32_t declared = declaredCfg.DeclaredProperty(property);
+					if (declared != UINT32_MAX) {
+						if (property == migoto::ResourceProperty::Format || property == migoto::ResourceProperty::BindFlags)
+							return static_cast<float>(declared);
+						return static_cast<float>(static_cast<int32_t>(declared));
+					}
+					if (!view || !view->resource)
+						return (property == migoto::ResourceProperty::Identity || property == migoto::ResourceProperty::BindFlags) ?
+							0.0f : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+					return DX12ViewProperty(view->resource.Get(), view->desc.Format, property);
+				};
 				registry->emplace(name, Vm::PoolDeclaration{
 					pool->size, pool->staticDestinations != nullptr,
-					std::move(read), std::move(write), std::move(readSize)});
+					std::move(read), std::move(write), std::move(readSize),
+					std::move(readIdentity), std::move(resolveSlotName), std::move(readTextureProperty)});
 			}
 			poolRegistry = std::move(registry);
 		}
@@ -2760,16 +2956,30 @@ bool DX12ModRuntimeLoad(
 	// the game IA even when the legacy recording list has no unqualified run.
 	if (presentReadsGameIa)
 		requirements.bindingProperties |= MigotoCommandVmUtils::IaProperties;
+	const uint32_t dataCacheBindFlags = ReadDataCacheBindFlags(iniLoad.document, iniLoad.warnings);
+	if (dataCacheBindFlags & DX12DataCacheBindFlags::ConstantBuffer)
+		storeCbv = true;
 	auto drawOverrideGate = ReadDrawOverrideGate(iniLoad.document, iniLoad.warnings);
 	bool gateNeedsIa = false;
+	bool gateNeedsCallerOutputs = false;
 	if (!textureOverrides.empty() && !drawOverrideGate.slots.empty() && ReferencesDrawOverrideOperand(iniLoad.document)) {
 		for (const auto &target : drawOverrideGate.slots) {
-			if (target.kind != Bunny::CommandListTargetKind::ShaderResource)
+			using Target = Bunny::CommandListTargetKind;
+			if (target.kind == Target::IndexBuffer || target.kind == Target::VertexBuffer) {
 				gateNeedsIa = true;
-			else if (target.stage == Bunny::CommandListShaderStage::Compute)
-				dispatchResourceBindings = true;
-			else
-				hasShaderDescriptorTextureOverrideTriggers = true;
+			} else if (target.kind == Target::RenderTarget || target.kind == Target::DepthStencil) {
+				gateNeedsCallerOutputs = true;
+			} else if (target.kind == Target::ShaderResource ||
+				target.kind == Target::ConstantBuffer ||
+				target.kind == Target::UnorderedAccessView) {
+				if (target.stage == Bunny::CommandListShaderStage::Compute) {
+					dispatchResourceBindings = true;
+					requirements.bindingProperties |= MigotoCommandVmUtils::ComputeSrvProperties;
+				} else {
+					hasShaderDescriptorTextureOverrideTriggers = true;
+					requirements.bindingProperties |= DX12GraphicsSrvTableAccess | MigotoCommandVmUtils::GraphicsSrvProperties;
+				}
+			}
 		}
 	}
 	bool hasIaResidentStateRequirements = gateNeedsIa ||
@@ -2941,6 +3151,8 @@ bool DX12ModRuntimeLoad(
 	InterlockedExchange(&gHasDispatchResourceBindings, dispatchResourceBindings ? 1 : 0);
 	DX12TextureTransitions::enabled.store(usesCapturedTextures, std::memory_order_release);
 	DX12StoreCbv::enabled.store(storeCbv, std::memory_order_relaxed);
+	DX12SetDataCacheBindFlags(dataCacheBindFlags);
+	DX12ClearBufferContentCache();
 	InterlockedExchange(&gHasCustomCompute, hasCustomCompute ? 1 : 0);
 	InterlockedExchange(
 		&gHasDrawSrvTextureReplacementOverrides,
@@ -2958,6 +3170,15 @@ bool DX12ModRuntimeLoad(
 			if (section.sourcePath == L"<builtin>")
 				return false;
 			return std::any_of(section.entries.begin(), section.entries.end(), [](const Bunny::IniEntry &entry) {
+				const std::wstring rawLower = Bunny::IniDocumentText::ToLower(entry.rawLine);
+				if (rawLower.find(L"@od") != rawLower.npos || rawLower.find(L"od->") != rawLower.npos)
+					return true;
+				for (wchar_t d = L'0'; d <= L'7'; ++d) {
+					const wchar_t atPat[4] = { L'@', L'o', d, L'\0' };
+					const wchar_t arrowPat[5] = { L'o', d, L'-', L'>', L'\0' };
+					if (rawLower.find(atPat) != rawLower.npos || rawLower.find(arrowPat) != rawLower.npos)
+						return true;
+				}
 				if (!entry.hasEquals)
 					return false;
 				std::wstring key = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(entry.key));
@@ -2992,7 +3213,7 @@ bool DX12ModRuntimeLoad(
 				return isOutputTargetText(rhs);
 			});
 		});
-	const bool callerOutputTracking = hasCallerOutputAction || std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
+	const bool callerOutputTracking = hasCallerOutputAction || gateNeedsCallerOutputs || std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
 		[](const auto &entry) { return entry.second.callerGraphics && entry.second.hasOutputAssignment; });
 	gDX12CallerOutputGeneration.store(callerOutputTracking ? gReloadGeneration : 0, std::memory_order_release);
 	const bool verboseOverlay = huntingKeys.verboseOverlay;

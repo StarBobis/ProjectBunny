@@ -455,6 +455,17 @@ bool DX12CopyBufferContent(
 	ID3D12Resource *dstResource,
 	ID3D12Resource *srcResource);
 bool DX12TryGetBufferContent(UINT64 gpuVirtualAddress, UINT64 size, const uint8_t **data, size_t *dataSize);
+bool DX12ReadCachedBufferBytes(ID3D12Resource *resource, UINT64 offset, size_t size, void *outData);
+void DX12ClearBufferContentCache();
+namespace DX12DataCacheBindFlags {
+	constexpr uint32_t None           = 0x0;
+	constexpr uint32_t VertexBuffer   = 0x1;
+	constexpr uint32_t IndexBuffer    = 0x2;
+	constexpr uint32_t ConstantBuffer = 0x4;
+	constexpr uint32_t All            = 0x7;
+}
+uint32_t DX12GetDataCacheBindFlags();
+void DX12SetDataCacheBindFlags(uint32_t flags);
 UINT64 DX12GetBufferContentGenerationForResource(ID3D12Resource *resource);
 void DX12InvalidateBufferContentRange(
 	ID3D12Resource *resource, UINT64 offset, UINT64 size);
