@@ -206,6 +206,17 @@ class Dx12Bridge(bridge.Bridge):
         self.add("gpu_timeline_events", "Page GPU command, queue packet and Fence wait intervals.",
                  lambda p, trace_id, offset=0: p.request("GPU_TIMELINE_EVENTS", trace_id, offset),
                  {"trace_id": trace_id, "offset": offset}, ("trace_id",))
+        probe_id = integer("Skin probe ID from skin_probe.", 0, bridge.ANY)
+        self.add("skin_probe", "Arm a multi-frame runtime skinning lineage probe (works with descriptor_native_palette_views=1).",
+                 lambda p, frames=2: p.request("SKIN_PROBE_ARM", frames),
+                 {"frames": integer("Number of Presents to capture.", 1, 8)})
+        self.add("skin_probe_status", "Read runtime skinning probe status and summary counts.",
+                 lambda p: p.request("SKIN_PROBE_STATUS"))
+        self.add("skin_probe_results", "Page runtime skinning probe preskins, draws, or static shader resource layouts.",
+                 lambda p, probe_id=0, section="draws", offset=0: p.request("SKIN_PROBE_RESULTS", probe_id, section, offset),
+                 {"probe_id": probe_id, "section": choice("Result section.", "preskins", "draws", "shaders"), "offset": offset})
+        self.add("skin_probe_clear", "Clear stored runtime skinning probe results and disarm if active.",
+                 lambda p: p.request("SKIN_PROBE_CLEAR"))
         self.add("submit_wake_trace", "Trace CPU thread waits, matching signal calls, and D3D12 queue calls. TIMING builds only.",
                  lambda p, thread="SRPSubmitThread", duration_ms=4000, cpu_stages=False, descriptor_details=False, worker="", handoff="":
                      p.request("SUBMIT_WAKE_ARM", thread, duration_ms,

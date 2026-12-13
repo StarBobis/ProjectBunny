@@ -141,6 +141,17 @@ TIMING 版默认保留帧时间，显示性能 HUD 时会记录 API 明细。需
 
 逐帧 `DX12FramePulse`、帧阶段日志和贴图槽诊断在性能 HUD、后台计时或调试日志开启时输出。普通运行仍在内存中累计帧时间。
 
+## 追踪蒙皮计算与索引绘制
+
+在角色可见时调用 `dx12_skin_probe`，默认采集两次 Present。可将 `frames` 设为 1 至 8。多帧采集有助于识别每帧轮换的骨骼矩阵缓冲区。探针也支持 `descriptor_native_palette_views = 1`。
+
+1. 保存返回的 `probe_id`，轮询 `dx12_skin_probe_status`，等到 `state` 为 `ready`。检查 `dropped_dispatches` 和 `dropped_draws` 了解是否超出记录上限。
+2. 调用 `dx12_skin_probe_results`，传入该 `probe_id`、`section` 和初始 `offset = 0`。将返回的 `next_offset` 用作下一页的 `offset`，直到它达到 `total`。
+3. 先查看 `draws` 中的 IB、绘制范围和顶点流。用 `preskin_id` 在 `preskins` 中找到候选计算着色器、输出 UAV 和推断的输入槽。值为 `null` 时表示没有找到关联。用 `shaders` 核对 DXIL 或 DXBC 中声明的绑定。
+4. 调用 `dx12_skin_probe_clear` 停止采集并清空结果。重新启动探针也会替换上一次的结果。
+
+关联依据是录制顺序和 GPU 地址范围。并行录制、地址复用或缺失的资源状态可能影响判断。DX11 哈希是候选值，转换模组前请核对顶点布局和实际绘制。采集结束时会进行有限的 GPU 回读，可能短暂停顿。
+
 ## 读取 GPU 命令时间戳
 
 `dx12_recording_variants` 可在同一进程内切换录制性能试验，无需重载模组。掩码 `1` 选择预处理后的 INI 变量键，`2` 选择原生槽布局缓存，`4` 同时选择屏障批处理和分片包装对象缓存，`8` 提供模组自己的可选变体位。`16` 单独选择屏障批处理，`32` 单独选择分片包装对象缓存。这两个诊断位不传给 INI 变量 `$\dx12perf\variant`。省略掩码时只读当前值，`0` 使用基线路径。实测选中的掩码可保存为 `[System]` 的 `recording_variants`，下一次启动时生效。

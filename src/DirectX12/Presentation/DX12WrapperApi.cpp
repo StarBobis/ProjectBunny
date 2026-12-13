@@ -344,24 +344,28 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 		if (!source || !storage || !count)
 			return;
 		const void *resourceVtable = ResourceWrapper::InterfaceTable();
-		auto unwrapFast = [resourceVtable](ID3D12Resource *res) -> ID3D12Resource * {
-			if (!res)
-				return nullptr;
-			if (auto *native = ResourceWrapper::TryUnwrapWithTable(res, resourceVtable))
-				return native;
-			return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(res));
+		const auto translate = [resourceVtable](const D3D12_RESOURCE_BARRIER &barrier, D3D12_RESOURCE_BARRIER &out) {
+			return DX12WrapperRuntimeUtils::TranslateChangedResourceBarrier(barrier, out,
+				[&](ID3D12Resource *resource) -> ID3D12Resource * {
+					if (!resource)
+						return nullptr;
+					auto *native = barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+						? ResourceWrapper::TryUnwrapBarrierTransitionWithTable(resource, resourceVtable,
+							barrier.Transition.Subresource, barrier.Flags, barrier.Transition.StateAfter)
+						: ResourceWrapper::TryUnwrapWithTable(resource, resourceVtable);
+					return native ? native : static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(resource));
+				});
 		};
-		// Preserve native-only arrays. Once a wrapper is found, translate the
-		// rest in one pass using the same rules as the instrumented path.
+		// Keep native-only arrays zero-copy and observe transitions throughout the batch.
 		for (UINT i = 0; i < count; ++i) {
 			D3D12_RESOURCE_BARRIER translated;
-			if (!DX12WrapperRuntimeUtils::TranslateChangedResourceBarrier(source[i], translated, unwrapFast))
+			if (!translate(source[i], translated))
 				continue;
 			storage->resize(count);
 			std::copy_n(source, i, storage->begin());
 			(*storage)[i] = translated;
 			for (++i; i < count; ++i) {
-				if (!DX12WrapperRuntimeUtils::TranslateChangedResourceBarrier(source[i], (*storage)[i], unwrapFast))
+				if (!translate(source[i], (*storage)[i]))
 					(*storage)[i] = source[i];
 			}
 			*result = storage->data();

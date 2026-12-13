@@ -823,6 +823,15 @@ def run_analysis_options(client, target, work):
     pid = target.pid
     until(lambda: client.tool("discover"), lambda reply: pid in reply["pids"] or target.poll() is not None, 55)
     require(target.poll() is None, "WARP workload exited during startup")
+    probe = client.tool("skin_probe", pid=pid, frames=2)
+    ready = until(lambda: client.tool("skin_probe_status", pid=pid), lambda value: value["state"] == "ready")
+    require(ready["probe_id"] == probe["probe_id"] and ready["frames_captured"] == 2, ready)
+    for section, count in (("draws", "draw_count"), ("preskins", "preskin_count"), ("shaders", "shader_layout_count")):
+        page = client.tool("skin_probe_results", pid=pid, probe_id=probe["probe_id"], section=section, offset=0)
+        require(page["section"] == section and page["total"] == ready[count] and
+                page["next_offset"] == len(page["items"]), page)
+    require(client.tool("skin_probe_clear", pid=pid)["state"] == "idle", ready)
+    print("PASS skin probe capture, result sections and clear through the DX12 bridge")
     cfg = work / "d3dx.ini"
     base = cfg.read_text(encoding="utf-8")
     # Startup can load the INI on a later Present and reset Hunting. Wait for

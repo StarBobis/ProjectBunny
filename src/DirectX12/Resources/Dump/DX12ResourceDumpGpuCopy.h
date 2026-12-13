@@ -75,6 +75,14 @@ static void DrainRetiredCopies()
 	ReleaseSRWLockExclusive(&RetiredCopyLock);
 }
 
+static void Retire(RetiredCopy &&copy)
+{
+	AcquireSRWLockExclusive(&RetiredCopyLock);
+	RetiredCopies.push_back(std::move(copy));
+	RetiredCopyCount.store(RetiredCopies.size(), std::memory_order_release);
+	ReleaseSRWLockExclusive(&RetiredCopyLock);
+}
+
 static void RetireCopy(
 	DumpTask *task,
 	ID3D12GraphicsCommandList *commandList,
@@ -99,10 +107,7 @@ static void RetireCopy(
 		task->readback = nullptr;
 		task->keepReadbackAlive = false;
 	}
-	AcquireSRWLockExclusive(&RetiredCopyLock);
-	RetiredCopies.push_back(copy);
-	RetiredCopyCount.store(RetiredCopies.size(), std::memory_order_release);
-	ReleaseSRWLockExclusive(&RetiredCopyLock);
+	Retire(std::move(copy));
 }
 
 static void RetireCopyBatch(
@@ -133,10 +138,7 @@ static void RetireCopyBatch(
 		task->readback = nullptr;
 		task->keepReadbackAlive = false;
 	}
-	AcquireSRWLockExclusive(&RetiredCopyLock);
-	RetiredCopies.push_back(std::move(copy));
-	RetiredCopyCount.store(RetiredCopies.size(), std::memory_order_release);
-	ReleaseSRWLockExclusive(&RetiredCopyLock);
+	Retire(std::move(copy));
 }
 
 static DWORD CopyFenceTimeoutMs()

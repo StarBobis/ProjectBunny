@@ -31,6 +31,7 @@ std::string CustomBuffer(std::wstring_view name, UINT64 offset, unsigned length)
 
 extern std::atomic<bool> Tracing;
 extern std::atomic<UINT64> LiveCaptureId;
+extern std::atomic<bool> SkinProbeActive;
 
 enum class Operation {
 	Create, Destroy, Map, Unmap, UploadSample, WriteSubresource,

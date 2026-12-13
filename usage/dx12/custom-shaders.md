@@ -387,6 +387,28 @@ endif
 
 `sample ib typed reuse` 和 `sample vb0 8 reuse` 适用于同一次命令列表录制中重复读取同一原生缓冲区的绘制。模组声明此范围在两次取样间保持稳定时，运行时可复用已经生成的 GPU 样本。复制、写入屏障、别名、命令列表重置和配置代次变化会使对应样本失效。录制中已明确观察到顶点缓冲的读状态时，`reuse` 也允许当前绘制直接使用原生缓冲。
 
+## 跨命令列表使用可写纹理
+
+要在一次计算后让后续绘制或计算继续读取结果，可声明没有 `filename` 和 `data` 的持久纹理。以下示例在 Direct 命令列表上写入一张纹理，着色器以 `RWTexture2D<float4>` 绑定 `u0`，每组处理 8 × 8 个像素。
+
+```ini
+[ResourceBaked]
+type = Texture2D
+mode = uav
+width = 256
+height = 256
+format = R8G8B8A8_UNORM
+
+[CustomShaderBake]
+cs = bake.hlsl
+cs-u0 = ResourceBaked
+dispatch = 32, 32, 1
+```
+
+先执行 `run = CustomShaderBake`。写入成功后，后续绘制可用 `ps-t0 = ResourceBaked`，后续计算可用 `cs-t0 = ResourceBaked`。同一派发不能同时读写这张纹理。首次读取前请写入所需像素，F10 重载后需重新生成内容。
+
+也可以直接用 `type = RWTexture2D` 并省略 `mode`。数组使用 `type = RWTexture2DArray` 和 `array = 层数`。每张纹理只有一个 mip，格式须支持 typed UAV 写入，着色器的维度和数值类型须与资源一致。
+
 ## 计算着色器的临时纹理
 
 用 `compute_scope = recording` 为当前命令列表声明可由计算着色器写入的纹理。以下示例先写入两层纹理，再在同一次命令列表调用中通过 SRV 读取。着色器分别声明 `RWTexture2DArray<uint> : register(u0)` 与 `Texture2DArray<uint> : register(t0)`。

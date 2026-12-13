@@ -20,6 +20,15 @@ struct ResourceRecord
 	D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
 	bool hasCurrentState = false;
 	bool stateTrackedByBarrier = false;
+	static constexpr uint32_t Unobserved = UINT32_MAX;
+	static constexpr uint32_t SplitPending = UINT32_MAX - 1;
+	alignas(4) uint32_t trackedSubresource0State = Unobserved;
+
+	void ObserveSubresource0(D3D12_RESOURCE_BARRIER_FLAGS flags, D3D12_RESOURCE_STATES after)
+	{
+		const auto value = flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY ? SplitPending : static_cast<uint32_t>(after);
+		std::atomic_ref<uint32_t>(trackedSubresource0State).store(value, std::memory_order_relaxed);
+	}
 };
 
 class DX12ResourcePublishedState
