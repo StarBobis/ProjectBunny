@@ -2131,6 +2131,50 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 }
 
 
+static bool CommandListHasPostPhaseEffect(
+	const std::wstring &name,
+	const Bunny::CommandListMap &commandLists,
+	std::unordered_map<std::wstring, bool> *commandListEffect,
+	std::unordered_map<std::wstring, bool> *postCache,
+	const Bunny::CommandListProxyGraph *proxyGraph,
+	std::set<std::wstring> *visiting)
+{
+	if (const auto cached = postCache->find(name); cached != postCache->end())
+		return cached->second;
+	if (proxyGraph && proxyGraph->destinations.contains(Bunny::IniDocumentText::ToLower(name))) {
+		(*postCache)[name] = true;
+		return true;
+	}
+	if (Bunny::IsCpuCustomShader(name)) {
+		(*postCache)[name] = false;
+		return false;
+	}
+	const auto it = commandLists.find(name);
+	if (it == commandLists.end() || !visiting->insert(name).second)
+		return false;
+	bool result = false;
+	for (const Bunny::CommandListAction &action : it->second.actions) {
+		if (action.phase == Bunny::CommandListActionPhase::PostOnly ||
+			action.kind == Bunny::CommandListActionKind::PostVariableAssignment) {
+			if (action.kind == Bunny::CommandListActionKind::Run) {
+				std::set<std::wstring> runVisit;
+				result = CommandListHasRuntimeEffect(action.commandList, commandLists, commandListEffect, &runVisit);
+			} else {
+				result = true;
+			}
+		} else if (action.kind == Bunny::CommandListActionKind::Run &&
+			action.phase != Bunny::CommandListActionPhase::PreOnly) {
+			result = CommandListHasPostPhaseEffect(
+				action.commandList, commandLists, commandListEffect, postCache, proxyGraph, visiting);
+		}
+		if (result)
+			break;
+	}
+	visiting->erase(name);
+	(*postCache)[name] = result;
+	return result;
+}
+
 void BuildDx12RuntimeEffectIndexes(
 	const Bunny::TextureOverrideMap &textureOverrides,
 	const Bunny::CommandListMap &commandLists,
@@ -2158,6 +2202,13 @@ void BuildDx12RuntimeEffectIndexes(
 		CommandListHasRuntimeEffect(item.first, commandLists, commandListEffect, &visiting);
 	}
 
+	std::unordered_map<std::wstring, bool> commandListPostEffect;
+	for (const auto &item : commandLists) {
+		std::set<std::wstring> visiting;
+		CommandListHasPostPhaseEffect(item.first, commandLists, commandListEffect, &commandListPostEffect, proxyGraph, &visiting);
+	}
+
+	bool anyDirectPostEffect = false;
 	for (const auto &bucket : textureOverrides) {
 		for (const Bunny::TextureOverrideConfig &config : bucket.second) {
 			const bool preEffect =
@@ -2171,20 +2222,47 @@ void BuildDx12RuntimeEffectIndexes(
 			const bool postActionEffect = std::any_of(config.actions.begin(), config.actions.end(),
 				[&](const Bunny::CommandListAction &action) {
 					if (action.phase == Bunny::CommandListActionPhase::PostOnly ||
-						action.kind == Bunny::CommandListActionKind::PostVariableAssignment)
+						action.kind == Bunny::CommandListActionKind::PostVariableAssignment) {
+						if (action.kind == Bunny::CommandListActionKind::Run)
+							return CommandListLinksHaveRuntimeEffect({ action.commandList }, commandLists, commandListEffect);
 						return true;
-					if (action.kind == Bunny::CommandListActionKind::Run)
-						return CommandListLinksHaveRuntimeEffect({ action.commandList }, commandLists, commandListEffect);
-					return action.kind == Bunny::CommandListActionKind::CheckTextureOverride;
+					}
+					if (action.kind == Bunny::CommandListActionKind::Run &&
+						action.phase != Bunny::CommandListActionPhase::PreOnly) {
+						std::set<std::wstring> visiting;
+						return CommandListHasPostPhaseEffect(
+							action.commandList, commandLists, commandListEffect, &commandListPostEffect, proxyGraph, &visiting);
+					}
+					return false;
+				});
+			const bool mainLinkPostEffect = std::any_of(config.commandLists.main.begin(), config.commandLists.main.end(),
+				[&](const std::wstring &link) {
+					std::set<std::wstring> visiting;
+					return CommandListHasPostPhaseEffect(
+						link, commandLists, commandListEffect, &commandListPostEffect, proxyGraph, &visiting);
 				});
 			const bool postEffect =
 				postActionEffect ||
+				mainLinkPostEffect ||
 				CommandListLinksHaveRuntimeEffect(
-					config.commandLists.post, commandLists, commandListEffect) ||
-				CommandListLinksHaveRuntimeEffect(
-					config.commandLists.main, commandLists, commandListEffect);
+					config.commandLists.post, commandLists, commandListEffect);
 			(*textureOverridePreEffect)[config.section] = preEffect;
 			(*textureOverridePostEffect)[config.section] = postEffect;
+			anyDirectPostEffect |= postEffect;
+		}
+	}
+	if (anyDirectPostEffect) {
+		for (const auto &bucket : textureOverrides) {
+			for (const Bunny::TextureOverrideConfig &config : bucket.second) {
+				if ((*textureOverridePostEffect)[config.section])
+					continue;
+				if (std::any_of(config.actions.begin(), config.actions.end(),
+					[](const Bunny::CommandListAction &action) {
+						return action.kind == Bunny::CommandListActionKind::CheckTextureOverride &&
+							action.phase != Bunny::CommandListActionPhase::PreOnly;
+					}))
+					(*textureOverridePostEffect)[config.section] = true;
+			}
 		}
 	}
 }
@@ -2763,7 +2841,9 @@ static void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomSh
 	std::vector<std::wstring> roots;
 	for (const auto &[name, spec] : elements) {
 		const auto *section = ini.FindSection(name.c_str());
-		if (!spec.callerGraphics && spec.hasStage[0] && spec.hasStage[4] && section &&
+		const bool hasGraphicsStage = spec.hasStage[0] || spec.hasStage[1] || spec.hasStage[2] ||
+			spec.hasStage[3] || spec.hasStage[4];
+		if (!spec.callerGraphics && !spec.hasStage[5] && hasGraphicsStage && section &&
 			(hasOverrides || std::ranges::any_of(section->entries, [](const auto &entry) { return bool(entry.presetCommand); })))
 			roots.push_back(name);
 	}
@@ -2800,9 +2880,10 @@ static void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomSh
 			return std::ranges::any_of(body.pre, match) || std::ranges::any_of(body.post, match);
 		};
 		const bool hasPreset = any([](const auto &action) { return action.kind == Kind::SignalPreset; });
-		if (hasOverrides && !spec.hasOutputAssignment &&
-			!spec.hasStage[1] && !spec.hasStage[2] && !spec.hasStage[3] && !spec.hasStage[5] &&
-			_wcsicmp(spec.stageFiles[0].c_str(), L"null") && _wcsicmp(spec.stageFiles[4].c_str(), L"null"))
+		const bool hasGraphicsStage = spec.hasStage[0] || spec.hasStage[1] || spec.hasStage[2] ||
+			spec.hasStage[3] || spec.hasStage[4];
+		if (hasOverrides && !spec.hasOutputAssignment && !spec.hasStreamOutputAssignment &&
+			!spec.hasStage[5] && hasGraphicsStage)
 			spec.gameDrawBody = BuildGameDrawBody(bodies, body, declarations, proxyGraph);
 		if (hasPreset) {
 			spec.hasDrawCommand |= any([](const auto &action) {
@@ -3345,6 +3426,7 @@ bool DX12ModRuntimeLoad(
 	exportConfig.cacheDirectory = shaderFixes.cacheDirectory.wstring();
 	exportConfig.exportHlsl = exportHlsl;
 	exportConfig.iniParamsRegister = iniParamsRegister;
+	gConfiguredIniParamsRegister.store(iniParamsRegister, std::memory_order_release);
 	exportConfig.exportShaders = exportShaders;
 	exportConfig.exportBinary = exportBinary;
 	exportConfig.exportFixed = exportFixed;
@@ -3888,8 +3970,16 @@ bool DX12ModRuntimeLoad(
 			});
 		});
 	const bool callerOutputTracking = hasCallerOutputAction || gateNeedsCallerOutputs || std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
-		[](const auto &entry) { return entry.second.callerGraphics && entry.second.hasOutputAssignment; });
+		[](const auto &entry) { return !entry.second.hasStage[5] && entry.second.hasOutputAssignment; });
 	gDX12CallerOutputGeneration.store(callerOutputTracking ? gReloadGeneration : 0, std::memory_order_release);
+	const bool hasAnyShaderFix = std::any_of(gShaderFixIndex.hashes.begin(), gShaderFixIndex.hashes.end(),
+		[](const auto &set) { return !set.empty(); });
+	const bool hasAnyStreamOutput = std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
+		[](const auto &entry) {
+			return !entry.second.hasStage[5] &&
+				(entry.second.hasStreamOutputAssignment || !entry.second.streamOutputDecl.empty());
+		});
+	DX12HotPathState::augmentedRootActive.store(hasAnyShaderFix || hasAnyStreamOutput, std::memory_order_release);
 	const bool verboseOverlay = huntingKeys.verboseOverlay;
 	const bool tuneEnable = huntingKeys.tuneEnable;
 	const float tuneStep = huntingKeys.tuneStep;

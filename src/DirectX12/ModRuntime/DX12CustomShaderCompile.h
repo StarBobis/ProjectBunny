@@ -131,6 +131,37 @@ private:
 	}
 };
 
+struct DX12ReflectedStreamOutput
+{
+	std::vector<std::string> semanticNames;
+	std::vector<D3D12_SO_DECLARATION_ENTRY> entries;
+	std::array<UINT, 4> strides{};
+	UINT numStrides = 0;
+	UINT rasterizedStream = 0;
+
+	D3D12_STREAM_OUTPUT_DESC Desc() const
+	{
+		D3D12_STREAM_OUTPUT_DESC desc{};
+		desc.pSODeclaration = entries.empty() ? nullptr : entries.data();
+		desc.NumEntries = static_cast<UINT>(entries.size());
+		desc.pBufferStrides = numStrides ? strides.data() : nullptr;
+		desc.NumStrides = numStrides;
+		desc.RasterizedStream = rasterizedStream;
+		return desc;
+	}
+};
+
+struct DX12ReflectedInputLayout
+{
+	std::vector<std::string> semanticNames;
+	std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+
+	D3D12_INPUT_LAYOUT_DESC Desc() const
+	{
+		return { elements.empty() ? nullptr : elements.data(), static_cast<UINT>(elements.size()) };
+	}
+};
+
 class DX12CustomShaderCompile
 {
 public:
@@ -142,6 +173,35 @@ public:
 			"vs_6_0", "hs_6_0", "ds_6_0", "gs_6_0", "ps_6_0", "cs_6_0"
 		};
 		return stage < 6 ? kProfiles[stage] : "";
+	}
+
+	static const char *ProfileForStageModel5(size_t stage)
+	{
+		static const char *const kProfiles[] = {
+			"vs_5_0", "hs_5_0", "ds_5_0", "gs_5_0", "ps_5_0", "cs_5_0"
+		};
+		return stage < 6 ? kProfiles[stage] : "";
+	}
+
+	static bool IsDxilContainer(const void *bytes, SIZE_T size)
+	{
+		if (!bytes || size < 32)
+			return false;
+		const auto *p = static_cast<const unsigned char *>(bytes);
+		if (p[0] != 'D' || p[1] != 'X' || p[2] != 'B' || p[3] != 'C')
+			return false;
+		UINT chunkCount = 0;
+		std::memcpy(&chunkCount, p + 28, sizeof(chunkCount));
+		if (chunkCount > 256 || 32 + static_cast<SIZE_T>(chunkCount) * 4 > size)
+			return false;
+		for (UINT i = 0; i < chunkCount; ++i) {
+			UINT offset = 0;
+			std::memcpy(&offset, p + 32 + static_cast<SIZE_T>(i) * 4, sizeof(offset));
+			if (offset <= size - 8 &&
+				p[offset] == 'D' && p[offset + 1] == 'X' && p[offset + 2] == 'I' && p[offset + 3] == 'L')
+				return true;
+		}
+		return false;
 	}
 
 	static HRESULT Reflect(const void *bytes, SIZE_T size, ID3D12ShaderReflection **result)
@@ -202,6 +262,229 @@ public:
 				return candidate;
 		}
 		return L"";
+	}
+
+	// Compiles one stage file with an explicit shader model (5 = FXC SM5, 6 = DXC SM6).
+	static DX12CustomShaderBytecode CompileStageWithModel(
+		const std::wstring &absolutePath,
+		size_t stage,
+		unsigned majorModel,
+		std::wstring *errorText)
+	{
+		if (majorModel != 5)
+			return CompileStage(absolutePath, stage, errorText);
+		if (absolutePath.empty() || stage >= 6) {
+			SetError(errorText, L"empty shader path or invalid stage");
+			return DX12CustomShaderBytecode();
+		}
+		const char *profile = ProfileForStageModel5(stage);
+		const char *define = DefineForStage(stage);
+		{
+			std::lock_guard<std::mutex> lock(gCacheMutex);
+			CacheEntry *entry = LookupCacheLocked(absolutePath, profile);
+			if (entry) {
+				if (entry->bytecode && *entry->bytecode)
+					return entry->bytecode->Duplicate();
+				SetError(errorText, L"cached compile failure for " + absolutePath);
+				return DX12CustomShaderBytecode();
+			}
+		}
+		std::string source;
+		if (!ReadUtf8File(absolutePath, &source)) {
+			SetError(errorText, L"unable to read shader file: " + absolutePath);
+			std::lock_guard<std::mutex> lock(gCacheMutex);
+			StoreCacheLocked(absolutePath, profile, DX12CustomShaderBytecode());
+			return DX12CustomShaderBytecode();
+		}
+		DX12CustomShaderBytecode bytecode = CompileWithD3DCompiler(source, define, profile);
+		{
+			std::lock_guard<std::mutex> lock(gCacheMutex);
+			StoreCacheLocked(absolutePath, profile, bytecode ? bytecode.Duplicate() : DX12CustomShaderBytecode());
+		}
+		if (!bytecode)
+			SetError(errorText, L"FXC compile failed for " + WideFromAscii(profile));
+		return bytecode;
+	}
+
+	static DXGI_FORMAT SignatureParameterFormat(const D3D12_SIGNATURE_PARAMETER_DESC &param)
+	{
+		const BYTE mask = param.Mask;
+		unsigned count = 0;
+		for (unsigned b = 0; b < 4; ++b)
+			if (mask & (1u << b))
+				++count;
+		switch (param.ComponentType) {
+		case D3D_REGISTER_COMPONENT_UINT32:
+			switch (count) {
+			case 1: return DXGI_FORMAT_R32_UINT;
+			case 2: return DXGI_FORMAT_R32G32_UINT;
+			case 3: return DXGI_FORMAT_R32G32B32_UINT;
+			default: return DXGI_FORMAT_R32G32B32A32_UINT;
+			}
+		case D3D_REGISTER_COMPONENT_SINT32:
+			switch (count) {
+			case 1: return DXGI_FORMAT_R32_SINT;
+			case 2: return DXGI_FORMAT_R32G32_SINT;
+			case 3: return DXGI_FORMAT_R32G32B32_SINT;
+			default: return DXGI_FORMAT_R32G32B32A32_SINT;
+			}
+		case D3D_REGISTER_COMPONENT_FLOAT32:
+		default:
+			switch (count) {
+			case 1: return DXGI_FORMAT_R32_FLOAT;
+			case 2: return DXGI_FORMAT_R32G32_FLOAT;
+			case 3: return DXGI_FORMAT_R32G32B32_FLOAT;
+			default: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+			}
+		}
+	}
+
+	static bool ReflectInputLayout(const void *vsBytes, SIZE_T vsSize, DX12ReflectedInputLayout &out)
+	{
+		out = {};
+		Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
+		D3D12_SHADER_DESC desc{};
+		if (!vsBytes || !vsSize || FAILED(Reflect(vsBytes, vsSize, &reflection)) || FAILED(reflection->GetDesc(&desc)))
+			return false;
+		out.semanticNames.reserve(desc.InputParameters);
+		out.elements.reserve(desc.InputParameters);
+		for (UINT i = 0; i < desc.InputParameters; ++i) {
+			D3D12_SIGNATURE_PARAMETER_DESC param{};
+			if (FAILED(reflection->GetInputParameterDesc(i, &param)) || !param.SemanticName)
+				continue;
+			if (!_strnicmp(param.SemanticName, "SV_", 3))
+				continue;
+			out.semanticNames.emplace_back(param.SemanticName);
+			D3D12_INPUT_ELEMENT_DESC elem{};
+			elem.SemanticName = nullptr;
+			elem.SemanticIndex = param.SemanticIndex;
+			elem.Format = SignatureParameterFormat(param);
+			elem.InputSlot = 0;
+			elem.AlignedByteOffset = D3D12_APPEND_ALIGNED_ELEMENT;
+			elem.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+			elem.InstanceDataStepRate = 0;
+			out.elements.push_back(elem);
+		}
+		for (size_t i = 0; i < out.elements.size(); ++i)
+			out.elements[i].SemanticName = out.semanticNames[i].c_str();
+		return true;
+	}
+
+	static bool ReflectStreamOutput(const void *bytes, SIZE_T size, const std::wstring &explicitDecl,
+		bool disableRasterizer, DX12ReflectedStreamOutput &out)
+	{
+		out = {};
+		out.rasterizedStream = disableRasterizer ? D3D12_SO_NO_RASTERIZED_STREAM : 0u;
+		if (!explicitDecl.empty()) {
+			size_t pos = 0;
+			while (pos < explicitDecl.size()) {
+				size_t semi = explicitDecl.find(L';', pos);
+				std::wstring item = IniDocumentText::Trim(
+					semi == std::wstring::npos ? explicitDecl.substr(pos) : explicitDecl.substr(pos, semi - pos));
+				pos = semi == std::wstring::npos ? explicitDecl.size() : semi + 1;
+				if (item.empty())
+					continue;
+				UINT slot = 0;
+				const size_t colon = item.find(L':');
+				if (colon != std::wstring::npos) {
+					slot = static_cast<UINT>(std::wcstoul(item.substr(0, colon).c_str(), nullptr, 10));
+					if (slot >= 4)
+						return false;
+					item = IniDocumentText::Trim(item.substr(colon + 1));
+				}
+				BYTE startComponent = 0;
+				BYTE componentCount = 4;
+				const size_t dot = item.find(L'.');
+				if (dot != std::wstring::npos) {
+					const std::wstring mask = item.substr(dot + 1);
+					item = IniDocumentText::Trim(item.substr(0, dot));
+					if (!mask.empty()) {
+						auto compIdx = [](wchar_t c) -> int {
+							switch (c) {
+							case L'x': case L'X': case L'r': case L'R': return 0;
+							case L'y': case L'Y': case L'g': case L'G': return 1;
+							case L'z': case L'Z': case L'b': case L'B': return 2;
+							case L'w': case L'W': case L'a': case L'A': return 3;
+							default: return -1;
+							}
+						};
+						const int first = compIdx(mask[0]);
+						if (first < 0 || mask.size() > 4)
+							return false;
+						startComponent = static_cast<BYTE>(first);
+						componentCount = static_cast<BYTE>(mask.size());
+					}
+				}
+				UINT semanticIndex = 0;
+				size_t nameEnd = item.size();
+				while (nameEnd > 0 && item[nameEnd - 1] >= L'0' && item[nameEnd - 1] <= L'9')
+					--nameEnd;
+				if (nameEnd < item.size()) {
+					semanticIndex = static_cast<UINT>(std::wcstoul(item.substr(nameEnd).c_str(), nullptr, 10));
+					item.resize(nameEnd);
+				}
+				if (item.empty())
+					return false;
+				std::string asciiName;
+				asciiName.reserve(item.size());
+				for (wchar_t ch : item)
+					asciiName.push_back(static_cast<char>(ch & 0x7F));
+				out.semanticNames.push_back(std::move(asciiName));
+				D3D12_SO_DECLARATION_ENTRY entry{};
+				entry.Stream = 0;
+				entry.SemanticIndex = semanticIndex;
+				entry.StartComponent = startComponent;
+				entry.ComponentCount = componentCount;
+				entry.OutputSlot = static_cast<BYTE>(slot);
+				out.entries.push_back(entry);
+				out.strides[slot] += static_cast<UINT>(componentCount) * 4u;
+				out.numStrides = (std::max)(out.numStrides, slot + 1u);
+			}
+			for (size_t i = 0; i < out.entries.size(); ++i)
+				out.entries[i].SemanticName = out.semanticNames[i].c_str();
+			return !out.entries.empty();
+		}
+
+		Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
+		D3D12_SHADER_DESC desc{};
+		if (!bytes || !size || FAILED(Reflect(bytes, size, &reflection)) || FAILED(reflection->GetDesc(&desc)))
+			return false;
+		out.semanticNames.reserve(desc.OutputParameters);
+		out.entries.reserve(desc.OutputParameters);
+		for (UINT i = 0; i < desc.OutputParameters; ++i) {
+			D3D12_SIGNATURE_PARAMETER_DESC param{};
+			if (FAILED(reflection->GetOutputParameterDesc(i, &param)) || !param.SemanticName)
+				continue;
+			if (!_strnicmp(param.SemanticName, "SV_", 3) && _stricmp(param.SemanticName, "SV_Position") != 0)
+				continue;
+			BYTE startComp = 0;
+			BYTE compCount = 0;
+			bool seen = false;
+			for (BYTE b = 0; b < 4; ++b) {
+				if (param.Mask & (1u << b)) {
+					if (!seen) {
+						startComp = b;
+						seen = true;
+					}
+					++compCount;
+				}
+			}
+			if (!compCount)
+				continue;
+			out.semanticNames.emplace_back(param.SemanticName);
+			D3D12_SO_DECLARATION_ENTRY entry{};
+			entry.Stream = param.Stream;
+			entry.SemanticIndex = param.SemanticIndex;
+			entry.StartComponent = startComp;
+			entry.ComponentCount = compCount;
+			entry.OutputSlot = 0;
+			out.entries.push_back(entry);
+			out.strides[0] += static_cast<UINT>(compCount) * 4u;
+			out.numStrides = 1;
+		}
+		for (size_t i = 0; i < out.entries.size(); ++i)
+			out.entries[i].SemanticName = out.semanticNames[i].c_str();
+		return !out.entries.empty();
 	}
 
 	// Compiles one stage file. Returns empty bytecode (with errorText set)

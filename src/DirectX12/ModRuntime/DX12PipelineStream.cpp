@@ -21,13 +21,13 @@ constexpr PairLayout Measure(Field<T>)
 }
 
 constexpr auto pairLayouts = [] {
-	std::array<PairLayout, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MAX_VALID> result{};
-	const auto add = [&](auto field) { result[field.type] = Measure(field); };
+	std::array<PairLayout, MaxKnownSubobjectType> result{};
+	const auto add = [&](auto field) { result[static_cast<size_t>(field.type)] = Measure(field); };
 	add(Root); add(VS); add(PS); add(DS); add(HS); add(GS); add(CS);
 	add(Output); add(Blend); add(Mask); add(Raster); add(Depth); add(Input);
 	add(Strip); add(Topology); add(Targets); add(DepthFormat); add(Samples); add(Node);
 	add(Cache); add(Flags); add(Depth1); add(Views); add(AS);
-	add(MS); add(Depth2); add(Raster1); add(Raster2);
+	add(MS); add(Depth2); add(Raster1); add(Raster2); add(SerializedRoot);
 	return result;
 }();
 }
@@ -218,11 +218,17 @@ public:
 		const auto views = layout.Read(base, Views);
 		if (views.ViewInstanceCount)
 			locations.assign(views.pViewInstanceLocations, views.pViewInstanceLocations + views.ViewInstanceCount);
+		const auto serializedRoot = layout.Read(base, SerializedRoot);
+		if (serializedRoot.pSerializedBlob && serializedRoot.SerializedBlobSizeInBytes) {
+			const auto *blobBytes = static_cast<const unsigned char *>(serializedRoot.pSerializedBlob);
+			serializedRootBlob.assign(blobBytes, blobBytes + serializedRoot.SerializedBlobSizeInBytes);
+		}
 		// The ordinary stages, layout, stream output and root are owned by DX12StoredPso.
 		// Keep no pointers into the caller's stream, including unused shader or driver cache slots.
 		for (auto field : {VS, PS, DS, HS, GS, CS, AS, MS})
 			layout.Write(bytes, field, {});
 		layout.Write(bytes, Root, {});
+		layout.Write(bytes, SerializedRoot, {});
 		layout.Write(bytes, Input, {});
 		layout.Write(bytes, Output, {});
 		layout.Write(bytes, Cache, {});
@@ -237,24 +243,40 @@ public:
 		if (FAILED(hr))
 			return hr;
 		auto data = bytes;
-		layout.Write(data, Root, desc.pRootSignature, desc.pRootSignature != nullptr);
-		layout.Write(data, VS, desc.VS);
+		if (!serializedRootBlob.empty() && !desc.pRootSignature) {
+			layout.Write(data, SerializedRoot, SerializedRootBlobDesc{
+				serializedRootBlob.data(), serializedRootBlob.size()});
+		} else {
+			layout.Write(data, Root, desc.pRootSignature, desc.pRootSignature != nullptr);
+		}
+		layout.Write(data, VS, desc.VS, desc.VS.BytecodeLength != 0);
 		layout.Write(data, PS, desc.PS, desc.PS.BytecodeLength != 0);
-		layout.Write(data, GS, desc.GS);
-		layout.Write(data, DS, desc.DS);
-		layout.Write(data, HS, desc.HS);
+		layout.Write(data, GS, desc.GS, desc.GS.BytecodeLength != 0);
+		layout.Write(data, DS, desc.DS, desc.DS.BytecodeLength != 0);
+		layout.Write(data, HS, desc.HS, desc.HS.BytecodeLength != 0);
 		layout.Write(data, AS, D3D12_SHADER_BYTECODE{amplification.empty() ? nullptr : amplification.data(), amplification.size()});
 		layout.Write(data, MS, D3D12_SHADER_BYTECODE{mesh.empty() ? nullptr : mesh.data(), mesh.size()});
 		layout.Write(data, Input, desc.InputLayout);
-		layout.Write(data, Output, desc.StreamOutput);
+		layout.Write(data, Output, desc.StreamOutput, overrides.streamOutputChanged || desc.StreamOutput.NumEntries != 0);
+		if (overrides.renderTargetsChanged) {
+			D3D12_RT_FORMAT_ARRAY rtFormats{};
+			rtFormats.NumRenderTargets = desc.NumRenderTargets;
+			std::copy(std::begin(desc.RTVFormats), std::end(desc.RTVFormats), rtFormats.RTFormats);
+			layout.Write(data, Targets, rtFormats, true);
+			layout.Write(data, DepthFormat, desc.DSVFormat, desc.DSVFormat != DXGI_FORMAT_UNKNOWN);
+		}
 		auto views = layout.Read(bytes.data(), Views);
 		views.pViewInstanceLocations = locations.empty() ? nullptr : locations.data();
 		layout.Write(data, Views, views);
 		layout.Write(data, Topology, desc.PrimitiveTopologyType, desc.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
 		layout.Write(data, Mask, desc.SampleMask, desc.SampleMask != UINT_MAX);
-		const bool enableBlend = std::any_of(std::begin(desc.BlendState.RenderTarget),
-			std::end(desc.BlendState.RenderTarget), [](const auto &target) { return target.BlendEnable; });
-		layout.Write(data, Blend, desc.BlendState, enableBlend || desc.BlendState.AlphaToCoverageEnable);
+		const bool customBlend = desc.BlendState.AlphaToCoverageEnable || desc.BlendState.IndependentBlendEnable ||
+			std::any_of(std::begin(desc.BlendState.RenderTarget), std::end(desc.BlendState.RenderTarget),
+				[](const auto &target) {
+					return target.BlendEnable || target.LogicOpEnable ||
+						target.RenderTargetWriteMask != D3D12_COLOR_WRITE_ENABLE_ALL;
+				});
+		layout.Write(data, Blend, desc.BlendState, customBlend);
 		if (layout.offsets[Raster1.type]) {
 			auto raster = layout.Read(bytes.data(), Raster1);
 			CopyRasterFields(raster, desc.RasterizerState);
@@ -315,7 +337,7 @@ public:
 private:
 	Layout layout;
 	std::vector<std::byte> bytes;
-	std::vector<unsigned char> amplification, mesh;
+	std::vector<unsigned char> amplification, mesh, serializedRootBlob;
 	std::vector<D3D12_VIEW_INSTANCE_LOCATION> locations;
 };
 

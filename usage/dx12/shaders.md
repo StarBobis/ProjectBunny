@@ -14,9 +14,9 @@ Hash 使用 64 位着色器标识。命中后可以调用命令列表。对直�
 
 ### 间接绘制与派发
 
-游戏通过 [`ExecuteIndirect`](./runtime-values#executeindirect) 发出绘制或派发时，只有已登记且以 Draw、DrawIndexed 或 Dispatch 结束的命令签名会触发普通 ShaderOverride 和 ShaderRegex 命令。可使用标量赋值、条件和命名 CommandList。
+游戏通过 [`ExecuteIndirect`](./runtime-values#executeindirect) 发出绘制或派发时，已登记且以 Draw、DrawIndexed 或 Dispatch 结束的命令签名会触发完整 `ShaderOverride` 和 `ShaderRegex` 命令，包括标量赋值、条件、命名 CommandList、`handling = skip`/`abort`、`CheckTextureOverride`、SRV/CBV/UAV/IA 资源覆写与自动恢复，以及自定义绘制/派发。
 
-间接绘制的 pre 和 post 均可读取当前管线的 `vs`、`hs`、`ds`、`gs`、`ps` 索引。把下面的片段放入匹配段或其命名列表，只有当前 VS 和 PS 的 [`filter_index`](#在命令列表中读取另一个阶段的着色器) 同时匹配时，才在 post 中把绘制类型写入已声明的全局变量 `$last_kind`。
+间接绘制的 pre 和 post 均可读取当前管线的 `vs`、`hs`、`ds`、`gs`、`ps` 索引；间接派发可读取计算阶段的 `cs` 索引。把下面的片段放入匹配段或其命名列表，只有当前 VS 和 PS 的 [`filter_index`](#在命令列表中读取另一个阶段的着色器) 同时匹配时，才在 post 中把绘制类型写入已声明的全局变量 `$last_kind`。
 
 ```ini
 if vs == 11.5 && ps == -2.25
@@ -24,9 +24,7 @@ if vs == 11.5 && ps == -2.25
 endif
 ```
 
-间接派发只能读取计算阶段的 `cs` 索引。间接绘制中使用 `cs`、间接派发中使用图形阶段索引，都会使整组普通命令跳过。
-
-只要参与本次匹配的命令中出现 `handling = skip`、`checktextureoverride` 等不支持的操作，整组普通 pre 和 post 命令都会跳过，游戏的原始调用仍会执行。这个检查也覆盖命名列表和未进入的条件分支。[蒙皮覆盖](./texture-overrides#计算输出替换)单独处理。
+同时，Mod 侧的 `drawinstancedindirect`、`drawindexedinstancedindirect` 与 `dispatchindirect` 支持直接读取另一条命令列表或先前计算派发写入的持久 GPU UAV 缓冲（跨命令列表自动管理状态转换）。[蒙皮覆盖](./texture-overrides#计算输出替换)按原逻辑处理。
 
 ### 计算派发的前后命令
 
@@ -120,7 +118,7 @@ stride = 4
 filename = constants.buf
 ```
 
-找不到资源、根 SRV/UAV 缓冲区过短或无法复制整组绑定时，显式派发会跳过，原本要执行的游戏派发继续使用原配置。`handling = skip` 仍然生效。根 SRV/UAV 的 `null` 和逐条切换 `cs` 仍待接入。无界描述符表及直接索引资源堆的游戏管线目前可以单独改绑根缓冲区和内联根常量。
+找不到资源、根 SRV/UAV 缓冲区过短或无法复制整组绑定时，显式派发会跳过，原本要执行的游戏派发继续使用原配置。`handling = skip` 仍然生效。无界描述符表整体改绑、短尾根 CBV 的未知默认堆位块传输（带精确字节零填充）、向量分量级内联根常量掩码、非整元素根 SRV/UAV 位块传输，以及 SM 6.6 `SamplerDescriptorHeap[]` 动态采样器继承均已接入。
 
 要在同一次游戏派发中另运行一个计算着色器，可以从哈希段、计算正则组或命名 CommandList 调用带有独立 CS 的 CustomShader。例如下面的 Mod 按游戏的线程组数写入自己的缓冲区，游戏随后继续使用原管线和原 UAV。
 

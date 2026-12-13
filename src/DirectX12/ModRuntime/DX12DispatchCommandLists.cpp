@@ -5,6 +5,7 @@
 
 struct DX12IndirectList : Bunny::PhasedCommandList {
 	bool indirectScalar = true;
+	bool indirectValid = true;
 };
 
 struct DX12DispatchList : DX12IndirectList {
@@ -28,14 +29,16 @@ struct DX12IndirectDrawPlan {
 struct DX12DispatchRegexLinks {
 	std::vector<const std::wstring *> roots;
 	bool indirectScalar = true;
+	bool indirectValid = true;
 
-	void Link(const std::wstring *root, bool scalar)
+	void Link(const std::wstring *root, bool scalar, bool valid)
 	{
 		if (root)
 			roots.push_back(root);
 		// An unsupported action can leave an empty direct-Dispatch body.
 		// It still disqualifies this linked group of indirect commands.
 		indirectScalar &= scalar;
+		indirectValid &= valid;
 	}
 };
 
@@ -44,6 +47,7 @@ struct DX12DispatchCommandPlan {
 	UINT64 generation;
 	const std::wstring *direct = nullptr;
 	bool directIndirectScalar = true;
+	bool directIndirectValid = true;
 	DX12DispatchRegexLinks regex;
 	std::optional<DX12DispatchRegexLinks> dxilPatchRegex;
 	DX12PreSkinComputeInvocation *preSkin = nullptr;
@@ -94,22 +98,112 @@ bool IsIndirectScalar(const std::wstring &key, const Bunny::CommandListAction *a
 	}
 }
 
+bool SupportsDispatchAction(const Bunny::CommandListAction &action);
+
+bool IsIndirectComputeValid(const std::wstring &key, const Bunny::CommandListAction *action,
+	MigotoCommandVmUtils::IniEvaluation evaluation, const Bunny::IniDocument &ini)
+{
+	if (IsIndirectScalar(key, action, evaluation))
+		return true;
+	if (evaluation != MigotoCommandVmUtils::IniEvaluation::IndirectDispatch)
+		return false;
+	if (!action)
+		return key == L"max_executions_per_frame" || key == L"allow_duplicate_hash" || key == L"namespace";
+	if (!SupportsDispatchAction(*action))
+		return false;
+	using Kind = Bunny::CommandListActionKind;
+	using Vm = MigotoCommandVmUtils;
+	Vm::ExpressionContext context;
+	context.iniEvaluation = evaluation;
+	auto validComputeExpr = [&](const std::wstring &expr) -> bool {
+		if (expr.empty())
+			return false;
+		if (Vm::ExpressionParser::ValidSyntax(expr, context))
+			return true;
+		Vm::ExpressionContext fullCtx;
+		if (!Vm::ExpressionParser::ValidSyntax(expr, fullCtx))
+			return false;
+		const auto lower = Bunny::IniDocumentText::ToLower(expr);
+		for (const std::wstring_view bad : { L"ps-", L"vs-", L"hs-", L"ds-", L"gs-" }) {
+			if (lower.find(bad) != std::wstring::npos)
+				return false;
+		}
+		if (lower == L"vs" || lower == L"hs" || lower == L"ds" || lower == L"gs" || lower == L"ps")
+			return false;
+		size_t arrow = lower.find(L"->");
+		while (arrow != std::wstring::npos) {
+			size_t start = arrow;
+			while (start > 0 && (iswalnum(lower[start - 1]) || lower[start - 1] == L'_' ||
+					lower[start - 1] == L'\\' || lower[start - 1] == L'.'))
+				--start;
+			const std::wstring target = lower.substr(start, arrow - start);
+			if (target.starts_with(L"resource") && !ini.FindSection(expr.substr(start, arrow - start).c_str()))
+				return false;
+			arrow = lower.find(L"->", arrow + 2);
+		}
+		return true;
+	};
+	switch (action->kind) {
+	case Kind::HandlingSkip:
+		return !key.starts_with(L"post ") && action->phase != Bunny::CommandListActionPhase::PostOnly;
+	case Kind::DrawFromCaller:
+		return false;
+	case Kind::VariableAssignment:
+		return migoto::ValidScalarVariableName(action->key) && validComputeExpr(action->value);
+	case Kind::LocalVariableAssignment:
+		return migoto::ValidVariableName(Vm::ExtractVariableName(action->key)) &&
+			(action->value.empty() || validComputeExpr(action->value));
+	case Kind::ControlFlow:
+		for (const std::wstring_view prefix : {L"if ", L"elif ", L"else if "})
+			if (action->key.starts_with(prefix))
+				return validComputeExpr(action->key.substr(prefix.size()));
+		return action->key == L"else" || action->key == L"endif";
+	case Kind::Run:
+		return !action->batchDraws && (MigotoIniCommandListUtils::StartsWithI(action->commandList, L"CommandList") ||
+			Bunny::IsCpuCustomShader(action->commandList));
+	case Kind::SetShaderResource:
+	case Kind::SetUnorderedAccessView:
+	case Kind::SetConstantBuffer:
+		return action->target.stage == Bunny::CommandListShaderStage::Compute;
+	case Kind::SetShader:
+		return action->key == L"cs";
+	case Kind::CheckTextureOverride:
+		return action->target.stage == Bunny::CommandListShaderStage::Compute ||
+			action->target.kind == Bunny::CommandListTargetKind::This;
+	case Kind::Dispatch:
+	case Kind::DispatchIndirect:
+	case Kind::HandlingAbort:
+	case Kind::ResourceAssignment:
+	case Kind::ClearUav:
+	case Kind::StoreBufferFloat:
+	case Kind::DumpResource:
+	case Kind::SetShaderConstant:
+	case Kind::SignalPreset:
+	case Kind::AnalyseOptions:
+	case Kind::ResetPerFrameLimit:
+	case Kind::SetCommandListProxy:
+	case Kind::SetFilterReference:
+	case Kind::DrawOverlay:
+		return true;
+	default:
+		return false;
+	}
+}
+
 struct IndirectDependencies {
 	std::vector<DX12IndirectList *> parents;
 	unsigned remaining = 0;
 	unsigned depth = 0;
 };
 
-// Resolve from the leaves. Missing children, cycles and chains deeper than
-// RunPhasedCommandList supports remain ineligible regardless of map order.
-void ResolveIndirectCalls(auto &lists)
+void ResolveIndirectFlag(auto &lists, bool DX12IndirectList::*flag)
 {
 	std::unordered_map<DX12IndirectList *, IndirectDependencies> graph;
 	std::vector<DX12IndirectList *> ready;
 	for (auto &[name, body] : lists) {
-		if (!body.indirectScalar)
+		if (!(body.*flag))
 			continue;
-		body.indirectScalar = false;
+		body.*flag = false;
 		auto &node = graph[&body];
 		for (const auto *actions : {&body.pre, &body.post}) {
 			for (const auto &action : *actions) {
@@ -127,7 +221,7 @@ void ResolveIndirectCalls(auto &lists)
 	while (!ready.empty()) {
 		auto *body = ready.back();
 		ready.pop_back();
-		body->indirectScalar = true;
+		body->*flag = true;
 		const auto &child = graph.at(body);
 		for (auto *parent : child.parents) {
 			auto &node = graph.at(parent);
@@ -138,13 +232,17 @@ void ResolveIndirectCalls(auto &lists)
 	}
 }
 
+void ResolveIndirectCalls(auto &lists)
+{
+	ResolveIndirectFlag(lists, &DX12IndirectList::indirectScalar);
+	ResolveIndirectFlag(lists, &DX12IndirectList::indirectValid);
+}
+
 template<class Lists>
 Lists CompileIndirectLists(const Bunny::IniDocument &ini, std::vector<std::wstring> roots,
 	MigotoCommandVmUtils::GlobalVariables &declarations, MigotoCommandVmUtils::IniEvaluation evaluation,
 	const auto &acceptAction)
 {
-	// Keep the strict indirect declaration check separate. Ordinary Dispatch
-	// must retain its existing syntax and duplicate-local filtering.
 	std::optional<Bunny::CommandListDeclarations> named;
 	const auto enter = [&](const std::wstring &name) {
 		if (name.starts_with(L"commandlist") || name.starts_with(L"builtincommandlist"))
@@ -154,9 +252,11 @@ Lists CompileIndirectLists(const Bunny::IniDocument &ini, std::vector<std::wstri
 		return true;
 	};
 	const auto inspect = [&](DX12IndirectList &body, const std::wstring &key, const Bunny::CommandListAction *action) {
+		const bool declOk = !action || !named || named->AcceptNamedAction(*action, key.starts_with(L"post "));
 		if (body.indirectScalar)
-			body.indirectScalar = IsIndirectScalar(key, action, evaluation) &&
-				(!action || !named || named->AcceptNamedAction(*action, key.starts_with(L"post ")));
+			body.indirectScalar = IsIndirectScalar(key, action, evaluation) && declOk;
+		if (body.indirectValid)
+			body.indirectValid = IsIndirectComputeValid(key, action, evaluation, ini) && declOk;
 	};
 	const auto proxyGraph = Bunny::CollectCommandListProxyGraph(ini);
 	auto lists = Bunny::CompilePhasedCommandLists<Lists>(ini, std::move(roots),
@@ -250,6 +350,15 @@ public:
 	{
 		if (executor)
 			executor->mComputeResources = std::move(saved);
+	}
+
+	bool DispatchIndirect(const DX12DispatchSlotMap &slots, UINT64 generation, const std::function<void()> &issueIndirect)
+	{
+		const auto issue = [&](ID3D12CommandSignature *signature, ID3D12Resource *) {
+			if (!signature)
+				issueIndirect();
+		};
+		return DX12DispatchWithResourceBindings(Device(), list, slots, Session(), generation, {0, 0, 0}, issue);
 	}
 
 	bool Dispatch(const DX12DispatchSlotMap &slots, UINT64 generation, const std::array<UINT, 3> &groups,
@@ -391,11 +500,13 @@ void OrderCallerUavs(ID3D12GraphicsCommandList *list)
 }
 
 const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::wstring &name,
-	bool *indirectScalar = nullptr)
+	bool *indirectScalar = nullptr, bool *indirectValid = nullptr)
 {
 	auto it = programs.lists.find(Bunny::IniDocumentText::ToLower(name));
 	if (indirectScalar)
 		*indirectScalar = it != programs.lists.end() && it->second.indirectScalar;
+	if (indirectValid)
+		*indirectValid = it != programs.lists.end() && it->second.indirectValid;
 	if (it == programs.lists.end())
 		return nullptr;
 	const bool active = !it->second.pre.empty() || !it->second.post.empty() ||
@@ -528,16 +639,16 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 		if (patch && patch->source == DX12ShaderFixSource::DxilRegex)
 			plan.dxilPatchRegex.emplace();
 		if (direct != gShaderOverrides.end())
-			plan.direct = FindRoot(*plan.programs, direct->second.section, &plan.directIndirectScalar);
+			plan.direct = FindRoot(*plan.programs, direct->second.section, &plan.directIndirectScalar, &plan.directIndirectValid);
 		for (const auto &[name, group] : gShaderRegexes) {
-			bool scalar;
-			const auto *root = FindRoot(*plan.programs, group.section, &scalar);
-			if (!root && scalar)
+			bool scalar, valid;
+			const auto *root = FindRoot(*plan.programs, group.section, &scalar, &valid);
+			if (!root && scalar && valid)
 				continue;
 			if (DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel))
-				plan.regex.Link(root, scalar);
+				plan.regex.Link(root, scalar, valid);
 			if (plan.dxilPatchRegex && DX12ShaderRegexMatchedLocked(group, shader.cs, shader.csModel, true))
-				plan.dxilPatchRegex->Link(root, scalar);
+				plan.dxilPatchRegex->Link(root, scalar, valid);
 		}
 	}
 	// Preserve the original constant-time skip path when it is the sole command.
@@ -618,32 +729,59 @@ void DX12RunIndirectDrawCommands(const DX12IndirectDrawPlan &plan, ID3D12Graphic
 	RunIndirectScalarCommands(plan.generation, list, state.callNumbers, type, argumentOffset, issueGame, phase);
 }
 
+static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
+	unsigned explicitStages, DrawCall callType, UINT64 argumentOffset, UINT x, UINT y, UINT z,
+	DX12NativeDispatch issueCommand, const DX12GameDispatch &issueGame,
+	const std::function<void()> *issueIndirectGame = nullptr);
+
 void DX12RunIndirectDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
 	const DX12SimulateContext &state, UINT64 argumentOffset, const std::function<void()> &issueGame)
 {
 	const auto *regex = plan.LinkedRegex(state.boundExplicitStages);
-	if (!plan.directIndirectScalar || (regex && !regex->indirectScalar) ||
-		(!plan.direct && (!regex || regex->roots.empty()))) {
+	if (!plan.direct && (!regex || regex->roots.empty())) {
 		issueGame();
 		return;
 	}
-	const auto phase = [&](bool post, const auto &frameFor, const auto &assign) {
-		const auto run = [&](const std::wstring *root) {
-			return Bunny::RunPhasedCommandList(plan.programs->lists, *root, post, frameFor,
-				[](const auto &) { return true; }, assign, 0, Bunny::RunNamedCpuChild{});
+	if (plan.directIndirectScalar && (!regex || regex->indirectScalar)) {
+		const auto phase = [&](bool post, const auto &frameFor, const auto &assign) {
+			const auto run = [&](const std::wstring *root) {
+				return Bunny::RunPhasedCommandList(plan.programs->lists, *root, post, frameFor,
+					[](const auto &) { return true; }, assign, 0, Bunny::RunNamedCpuChild{});
+			};
+			if (plan.direct && !run(plan.direct))
+				return;
+			if (regex)
+				for (const auto *root : regex->roots)
+					if (!run(root))
+						break;
 		};
-		if (plan.direct && !run(plan.direct))
-			return;
-		if (regex)
-			for (const auto *root : regex->roots)
-				if (!run(root))
-					break;
+		RunIndirectScalarCommands(plan.generation, list, state.callNumbers, DrawCall::DispatchIndirect, argumentOffset, issueGame, phase);
+		return;
+	}
+	if (!plan.directIndirectValid || (regex && !regex->indirectValid) || !list) {
+		issueGame();
+		return;
+	}
+	const auto directDispatch = [](ID3D12GraphicsCommandList *cmd, UINT gx, UINT gy, UINT gz) {
+		cmd->Dispatch(gx, gy, gz);
 	};
-	RunIndirectScalarCommands(plan.generation, list, state.callNumbers, DrawCall::DispatchIndirect, argumentOffset, issueGame, phase);
+	const DX12GameDispatch forwardIndirect = [&](const DX12BoundDispatch *) {
+		issueGame();
+	};
+	RunDispatchCommandsInternal(plan, list, state.boundExplicitStages, DrawCall::DispatchIndirect,
+		argumentOffset, 0, 0, 0, directDispatch, forwardIndirect, &issueGame);
 }
 
 void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
 	unsigned explicitStages, UINT x, UINT y, UINT z, DX12NativeDispatch issueCommand, const DX12GameDispatch &issueGame)
+{
+	RunDispatchCommandsInternal(plan, list, explicitStages, DrawCall::Dispatch, 0, x, y, z, issueCommand, issueGame, nullptr);
+}
+
+static void RunDispatchCommandsInternal(const DX12DispatchCommandPlan &plan, ID3D12GraphicsCommandList *list,
+	unsigned explicitStages, DrawCall callType, UINT64 argumentOffset, UINT x, UINT y, UINT z,
+	DX12NativeDispatch issueCommand, const DX12GameDispatch &issueGame,
+	const std::function<void()> *issueIndirectGame)
 {
 	const auto *regex = plan.LinkedRegex(explicitStages);
 	if ((!plan.direct && (!regex || regex->roots.empty())) || !DX12CommandPhaseCurrent(plan.generation)) {
@@ -662,7 +800,8 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		auto &vm = it->second.vm;
 		if (inserted) {
 			vm.PushLocalScope();
-			vm.call.type = DrawCall::Dispatch;
+			vm.call.type = callType;
+			vm.call.IndirectOffset = argumentOffset;
 			vm.callNumbers = DX12CommandListRuntime::GetCallNumbers(list);
 			vm.call.ThreadGroupCountX = x;
 			vm.call.ThreadGroupCountY = y;
@@ -894,6 +1033,9 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		}
 		if (callerResources.empty() || !callerBindings) {
 			issueGame(nullptr);
+		} else if (issueIndirectGame && *issueIndirectGame) {
+			if (!recording.DispatchIndirect(callerResources, plan.generation, *issueIndirectGame))
+				(*issueIndirectGame)();
 		} else {
 			const DX12BoundDispatch bound = [&](UINT gx, UINT gy, UINT gz) {
 				if (!recording.Dispatch(callerResources, plan.generation, {gx, gy, gz}, issueCommand, false))

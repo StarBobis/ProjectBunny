@@ -9,7 +9,7 @@
 | Key cycle/hold/toggle、反向循环、标量过渡 | 变量和 IniParams 分量均可按线性或余弦曲线过渡，支持逐档条件、激活与释放回调，见[按键配置](./mods#让变量平滑变化) |
 | TextureOverride、ShaderOverride | 全面支持精确哈希与模糊描述匹配（全 4 种 `match_usage`、全 8 位 `match_bind_flags`、`match_misc_flags`、`match_stride`、实值数值 `match_uav_bytes`），以及创建期资源覆写（`Format`+清除值同步、`Width`/`Height`、`width_multiply`/`height_multiply`、`Iteration`、`override_byte_width` 与 `[Rendering] allow_buffer_resize`）、`deny_cpu_read` 与 `expand_region_copy`，详见[TextureOverride 与模型替换](./texture-overrides) |
 | Resource 文件、资源别名、复制选项与持久 UAV | 支持文件/内存资源、别名、完整 `[Resource*]` 创建选项（`depth`/`msaa`/`msaa_quality`/`width_multiply`/`height_multiply`/`bind_flags`/`misc_flags`/`match_dhash`/`match_confidence`）、通用复制选项（`copy_desc`/`raw`/`set_viewport`/`no_view_cache`/`reuse_unchanged`/`mono`/`resolve_msaa`）、`copy`/`copy_desc`/`ref` `->Region`（含图形表/根 CBV、VB/IB、计算 CBV/UAV 窗口）以及 `Texture1D`/`RWTexture1D`/`Texture2D`/`RWTexture2D`/`RWTexture2DArray`/`Texture3D`/`RWTexture3D` 持久可写纹理 |
-| CustomShader | 有独立执行路径，状态与资源支持不等同 DX11 |
+| CustomShader | 完整支持全 5 图形阶段（`vs`/`hs`/`ds`/`gs`/`ps` 任意组合、单阶段覆写继承与 `ps = null`）、独立计算 `cs`、逐 RT 混合与掩码（`blend[0..7]`/`alpha[0..7]`/`mask[0..7]`）、`blend_state_merge`/`depth_stencil_state_merge`、自定义采样器、`o0`–`o7`/`oD`、Stream Output（`so_decl` + `so0`–`so3`）、独立图形 CBV/UAV/多空间、Agility SDK 子对象 29 与游戏 PSO `IniParams` 根签名自动注入，见[CustomShader](./custom-shaders) |
 | Present、CommandList、Clear 事件与内置段 | 完整支持独立与游戏绑定 `Present`、`CommandList`、运行时回调代理、四个 `[Clear*]` 事件段、`CheckTextureOverride = this`、`BuiltIn*` 内置段、`special = draw_3dmigoto_overlay`，以及全链路 `pre`/`post` 资源绑定恢复与动态子命令 `abort` 传播 |
 | ShaderRegex 无 Pattern 的模型筛选 | 可用 |
 | ShaderRegex PCRE2 Pattern 指令匹配 | DXBC SM4／SM5、DXIL SM6 可用，支持 F10 重载 |
@@ -34,8 +34,8 @@
 | Preset 标量覆盖、激活条件、逐帧触发与排除 | 支持命名空间、命令去重、线性和余弦过渡，见[命令列表](./command-lists#用-preset-按帧覆盖变量) |
 | 输入暂停模式、`[Rendering]`、`[Logging]`、`[Device]` | `[Input]` 暂停模式（`input`/`input_disable_mode`/`toggle_input`）与完整 `[Rendering]` 配置已接入（含 `export_hlsl`/`export_shaders`/`export_binary`/`export_fixed`/`dump_usage`/`shader_hash`/`texture_hash`/`allow_buffer_resize`/`dhash_mip_size`/`dhash_allow_rehash`/`cache_resource_data`/`track_region_hashes` 等，见[INI 与命名空间](./configuration)）；`[Logging]` 支持 `log_level`/`show_warnings`/`unbuffered`；DX11 `[Device]` 项不适用 |
 | 显式实例绘制 | 替换绘制与独立 Present 图形元素均支持 `drawinstanced`、`drawindexed`、`drawindexedinstanced` 和 `draw`/`drawindexed = auto` |
-| 间接绘制、间接派发与原生 `ExecuteIndirect` | [独立 Present 图形元素](./custom-shaders#present-间接绘制)支持 `drawinstancedindirect` 和单参数 `drawindexedinstancedindirect`（参数来自 Mod 只读缓冲）；游戏绘制替换支持单次及批量 `drawindexedinstancedindirect` 读取同次计算写入的参数；独立计算 CustomShader 支持 [`dispatchindirect`](./shaders)；原生 `ExecuteIndirect` 支持 `ShaderOverride`/`ShaderRegex` 标量前后置回调、`indirect_offset` 与 PreSkin 间接派发 |
-| DX11 输入布局设置器、Stream Output | 输入布局支持作用域内的 `vb0..vb31->ElementFormat(semantic, index)` 与 `ElementOffset`（见[命令列表](./command-lists)）；Stream Output 支持 `so0`–`so3` / `so[$i]` 重绑恢复、`post soN` 与 `copy soN`（`CustomShader` 自定义 SO 管线流声明待后续补齐） |
+| 间接绘制、间接派发与原生 `ExecuteIndirect` | 独立 Present 与游戏绘制均支持 `drawinstancedindirect` / `drawindexedinstancedindirect` 读取只读或跨命令列表 GPU 写入的 UAV 缓冲；独立 CS 支持 [`dispatchindirect`](./shaders)；原生 `ExecuteIndirect` 完整支持 `ShaderOverride`/`ShaderRegex` 标量与资源操作（SRV/CBV/UAV/IA 改绑与恢复、`handling = skip`/`abort`、`CheckTextureOverride`、自定义绘制/派发）及 PreSkin 间接派发 |
+| DX11 输入布局设置器、Stream Output | 输入布局支持作用域内的 `vb0..vb31->ElementFormat(semantic, index)` 与 `ElementOffset`（见[命令列表](./command-lists)）；Stream Output 完整支持 `so0`–`so3` / `so[$i]` 重绑恢复、`post soN`、`copy soN` 以及 `[CustomShader]` 自定义 `so_decl`/`stream_output` 流输出管线（自动增强 `ALLOW_STREAM_OUTPUT` 根签名） |
 | DX11 立体驱动配置 | 不适用 |
 
 ## 迁移顺序

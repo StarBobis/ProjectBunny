@@ -26,6 +26,7 @@ public:
 		const DX12SimulateContext *state, UINT64 flags, UINT count, UINT first)
 	{
 		if (!state || first || !count || !state->ia.indexCandidateAbsent ||
+			(state->boundReplacement && state->boundReplacement->augmentedRootSignature) ||
 			DX12ModMayHaveIndependentIndexedDraw(first, count))
 			return false;
 		constexpr UINT64 blocked = DX12HotPathState::FLAG_HUNT_ENABLED |
@@ -76,7 +77,7 @@ public:
 		Fn &&executeOriginal,
 		bool indexed = true)
 	{
-		if (!runtimeState)
+		if (!runtimeState || (runtimeState->boundReplacement && runtimeState->boundReplacement->augmentedRootSignature))
 			return false;
 		// A pending deferred draw-SRV restore must flush before any draw; the
 		// generic path routes through the draw executor, which flushes.

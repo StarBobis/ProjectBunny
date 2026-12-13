@@ -416,6 +416,17 @@ std::unique_ptr<DHashDeviceContext> gDHashDeviceContext;
 
 std::mutex gDHashCacheMutex;
 std::unordered_map<ID3D12Resource *, TextureDHashCacheEntry> gDHashCache;
+std::atomic<size_t> gDHashCacheCount{ 0 };
+std::atomic<bool> gDHashCacheAlive{ true };
+
+struct DHashCacheLifecycleGuard
+{
+	~DHashCacheLifecycleGuard()
+	{
+		gDHashCacheAlive.store(false, std::memory_order_release);
+	}
+};
+DHashCacheLifecycleGuard gDHashCacheLifecycleGuard;
 
 UINT SelectOptimalMip(const D3D12_RESOURCE_DESC &desc, const TextureDHashCacheEntry &entry,
 	UINT preferMipSize, uint64_t minGeneration)
@@ -466,8 +477,11 @@ DX12DHashSettings DX12DHashGetSettings()
 
 void DX12DHashClearCache()
 {
+	if (!gDHashCacheAlive.load(std::memory_order_acquire))
+		return;
 	std::lock_guard lock(gDHashCacheMutex);
 	gDHashCache.clear();
+	gDHashCacheCount.store(0, std::memory_order_release);
 }
 
 void DX12DHashResetDeviceContext()
@@ -486,6 +500,7 @@ void DX12DHashMarkSubresourceUpdated(ID3D12Resource *resource, UINT subresource)
 		return;
 	std::lock_guard lock(gDHashCacheMutex);
 	auto &entry = gDHashCache[raw];
+	gDHashCacheCount.store(gDHashCache.size(), std::memory_order_release);
 	if (entry.mipLevels != desc.MipLevels || entry.width != desc.Width || entry.height != desc.Height) {
 		entry = TextureDHashCacheEntry{};
 		entry.width = desc.Width;
@@ -508,6 +523,7 @@ void DX12DHashMarkAllSubresourcesUpdated(ID3D12Resource *resource)
 		return;
 	std::lock_guard lock(gDHashCacheMutex);
 	auto &entry = gDHashCache[raw];
+	gDHashCacheCount.store(gDHashCache.size(), std::memory_order_release);
 	if (entry.mipLevels != desc.MipLevels || entry.width != desc.Width || entry.height != desc.Height) {
 		entry = TextureDHashCacheEntry{};
 		entry.width = desc.Width;
@@ -521,11 +537,14 @@ void DX12DHashMarkAllSubresourcesUpdated(ID3D12Resource *resource)
 
 void DX12DHashForgetResource(ID3D12Resource *resource)
 {
-	if (!resource)
+	if (!resource || !gDHashCacheAlive.load(std::memory_order_acquire) ||
+		gDHashCacheCount.load(std::memory_order_acquire) == 0)
 		return;
-	auto *raw = DX12WrapperRuntimeUtils::UnwrapResource(resource);
+	// Never dereference or QueryInterface `resource` here: callers pass raw/canonical
+	// pointers during resource destruction when the COM object may already be torn down.
 	std::lock_guard lock(gDHashCacheMutex);
-	gDHashCache.erase(raw);
+	if (gDHashCache.erase(resource) > 0)
+		gDHashCacheCount.store(gDHashCache.size(), std::memory_order_release);
 }
 
 bool DX12DHashGetForTexture(

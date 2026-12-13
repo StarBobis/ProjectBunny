@@ -138,13 +138,48 @@ public:
 				return false;
 			UINT count = 0;
 			for (const auto &range : parameter.ranges) {
-				const UINT64 end = UINT64(range.effectiveOffset) + range.numDescriptors;
+				UINT rangeDescriptors = range.numDescriptors;
+				if (rangeDescriptors == UINT_MAX) {
+					const UINT64 avail = capacity > index + range.effectiveOffset ?
+						capacity - index - range.effectiveOffset : 0;
+					const UINT64 budget = PreSkinDescriptorRingMaximumCapacity > total + range.effectiveOffset ?
+						PreSkinDescriptorRingMaximumCapacity - total - range.effectiveOffset : 0;
+					const UINT maxSpan = static_cast<UINT>((std::min)(avail, budget));
+					if (!maxSpan)
+						return false;
+					// Determine the live extent of this unbounded range: cover every
+					// patched slot and all populated descriptors in the shadow heap.
+					UINT extent = 0;
+					if (!range.registerSpace && parameter.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL) {
+						for (const auto &[target, name] : resources) {
+							if (target.first == range.rangeType && target.second >= range.baseShaderRegister) {
+								const UINT64 rel = UINT64(target.second) - range.baseShaderRegister;
+								if (rel >= maxSpan)
+									return false;
+								extent = (std::max)(extent, static_cast<UINT>(rel + 1));
+							}
+						}
+					}
+					if (source.heap->stateLocks) {
+						const UINT scanLimit = (std::min)(maxSpan, 2048u);
+						for (UINT i = scanLimit; i > extent; --i) {
+							DescriptorHeapRecord::StateLocks::SlotIdentity id;
+							if (source.heap->stateLocks->ObserveSlotIdentity(
+									source.slot + range.effectiveOffset + i - 1, &id) && id.valueId) {
+								extent = i;
+								break;
+							}
+						}
+					}
+					rangeDescriptors = extent ? extent : (std::min)(maxSpan, 1u);
+				}
+				const UINT64 end = UINT64(range.effectiveOffset) + rangeDescriptors;
 				if (end > capacity - index || end > PreSkinDescriptorRingMaximumCapacity - total)
 					return false;
 				count = (std::max)(count, static_cast<UINT>(end));
 				if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && !writableTexturesRead.empty() &&
 					parameter.shaderVisibility == D3D12_SHADER_VISIBILITY_ALL) {
-					for (UINT i = 0; i < range.numDescriptors; ++i) {
+					for (UINT i = 0; i < rangeDescriptors; ++i) {
 						if (!range.registerSpace && resources.contains({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, range.baseShaderRegister + i}))
 							continue;
 						auto uav = source;
@@ -157,7 +192,7 @@ public:
 					continue;
 				for (const auto &[target, name] : resources) {
 					const auto [type, slot] = target;
-					if (range.rangeType != type || slot < range.baseShaderRegister || slot - range.baseShaderRegister >= range.numDescriptors)
+					if (range.rangeType != type || slot < range.baseShaderRegister || slot - range.baseShaderRegister >= rangeDescriptors)
 						continue;
 					const UINT offset = range.effectiveOffset + (slot - range.baseShaderRegister);
 					auto &patch = patches.emplace_back(Patch{type, slot, total + offset});

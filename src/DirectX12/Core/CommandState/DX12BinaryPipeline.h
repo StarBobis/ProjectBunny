@@ -41,6 +41,9 @@ using DX12FixedShaderStages = std::array<std::shared_ptr<const DX12FixedShader>,
 // The exact replacement bytecode bound in this recording survives configuration reloads.
 struct DX12BinaryPipeline {
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> augmentedRootSignature;
+	UINT iniParamsRootParam = UINT_MAX;
+	bool iniParamsIsBuffer = false;
 	DX12FixedShaderStages shaders;
 	UINT64 generation = 0;
 

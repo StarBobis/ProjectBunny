@@ -324,10 +324,12 @@ public:
 		UINT rtMask = 0;
 		std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rts{};
 		std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtResources{};
+		std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtFormats{};
 		std::array<D3D12_RESOURCE_STATES, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtRestoreStates{};
 		bool hasDepth = false;
 		D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
 		Microsoft::WRL::ComPtr<ID3D12Resource> dsvResource;
+		DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
 		D3D12_RESOURCE_STATES dsvRestoreState = D3D12_RESOURCE_STATE_COMMON;
 		std::vector<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>> retainedHeaps;
 
@@ -393,6 +395,11 @@ public:
 		size_t directBatchDrawCount = 0;
 		std::shared_ptr<const std::vector<DrawSrvTablePatch>> orderedSrvPatches;
 		Microsoft::WRL::ComPtr<ID3D12PipelineState> callerPipeline;
+		Microsoft::WRL::ComPtr<ID3D12RootSignature> callerRootSignature;
+		UINT iniParamsRootParam = UINT_MAX;
+		bool iniParamsIsBuffer = false;
+		std::vector<float> callerIniParams;
+		D3D12_PRIMITIVE_TOPOLOGY callerTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 		bool requiresCallerPipeline = false;
 		std::array<float, 4> blendFactor{};
 		unsigned blendFactorMask = 0;
@@ -544,6 +551,10 @@ public:
 		UINT64 generation = 0;
 		std::vector<float> iniParams; // kIniParamsFloat4Count * 4 floats
 		std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> textureSlots;
+		std::vector<std::pair<UINT, std::wstring>> cbvSlots;
+		std::vector<std::pair<UINT, std::wstring>> uavSlots;
+		std::shared_ptr<const OutputOverrideState> outputOverride;
+		std::shared_ptr<const StreamOutputOverrideState> streamOutputOverride;
 		std::wstring indexResource;
 		std::wstring indirectResource;
 		UINT indirectOffset = 0;

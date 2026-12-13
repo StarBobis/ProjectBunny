@@ -39,6 +39,16 @@ inline constexpr Field<D3D12_DEPTH_STENCIL_DESC2> Depth2{D3D12_PIPELINE_STATE_SU
 inline constexpr Field<D3D12_RASTERIZER_DESC1> Raster1{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1};
 inline constexpr Field<D3D12_RASTERIZER_DESC2> Raster2{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2};
 
+// Agility SDK 1.613+ D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SERIALIZED_ROOT_SIGNATURE (29).
+struct SerializedRootBlobDesc {
+	const void *pSerializedBlob = nullptr;
+	SIZE_T SerializedBlobSizeInBytes = 0;
+};
+inline constexpr size_t SerializedRootSubobjectIndex = 29;
+inline constexpr size_t MaxKnownSubobjectType = 30;
+inline constexpr Field<SerializedRootBlobDesc> SerializedRoot{
+	static_cast<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE>(SerializedRootSubobjectIndex)};
+
 inline void ReadLegacyLineSettings(D3D12_LINE_RASTERIZATION_MODE mode, D3D12_RASTERIZER_DESC &desc)
 {
 	desc.MultisampleEnable = mode == D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_WIDE ||
@@ -69,15 +79,18 @@ bool ReadSubobject(const D3D12_PIPELINE_STATE_STREAM_DESC &desc, size_t offset, 
 
 struct Layout {
 	explicit Layout(const D3D12_PIPELINE_STATE_STREAM_DESC *desc);
-	std::array<size_t, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MAX_VALID> offsets{};
+	std::array<size_t, MaxKnownSubobjectType> offsets{};
 	size_t parsedBytes = 0;
 	bool complete = false;
 
 	template<class T>
 	T Read(const void *base, Field<T> field, T fallback = {}) const
 	{
-		if (const size_t offset = offsets[field.type])
-			std::memcpy(&fallback, static_cast<const std::byte *>(base) + offset, sizeof(T));
+		const size_t idx = static_cast<size_t>(field.type);
+		if (idx < offsets.size()) {
+			if (const size_t offset = offsets[idx])
+				std::memcpy(&fallback, static_cast<const std::byte *>(base) + offset, sizeof(T));
+		}
 		return fallback;
 	}
 
@@ -85,8 +98,9 @@ struct Layout {
 	template<class T>
 	void Write(std::vector<std::byte> &bytes, Field<T> field, const T &value, bool append = false) const
 	{
-		if (const size_t offset = offsets[field.type]) {
-			std::memcpy(bytes.data() + offset, &value, sizeof(T));
+		const size_t idx = static_cast<size_t>(field.type);
+		if (idx < offsets.size() && offsets[idx]) {
+			std::memcpy(bytes.data() + offsets[idx], &value, sizeof(T));
 		} else if (append) {
 			AppendSubobject(bytes, field.type, &value, alignof(T), sizeof(T));
 		}

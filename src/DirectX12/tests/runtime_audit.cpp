@@ -7222,7 +7222,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 	loadRules(indirectRules.str());
 	checkIndirectStages(5, 0); // Old binding still uses the explicit stages.
 	list->SetPipelineState(pipeline.Get());
-	checkIndirectStages(0, 0); // The newly visible PS action now rejects the full group.
+	checkIndirectStages(5, 1); // Newly visible PS resource action now executes on ExecuteIndirect alongside the shared regex.
 
 	// Bind a different game PSO while tracking is off. No SetPipelineState
 	// separates re-enabling the commands from the first indirect draw.
@@ -9694,7 +9694,7 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 	Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &bufferDesc,
 		D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&unknown)));
 	list->SetComputeRootShaderResourceView(2, unknown->GetGPUVirtualAddress() + 16);
-	Require(!dispatch(), "an unobserved default-heap state cannot be restored after shifting the view");
+	Require(dispatch(), "an unobserved default-heap non-whole-element root SRV is copied in-state via Root SRV blit");
 	list->SetComputeRootShaderResourceView(2, unknown->GetGPUVirtualAddress() + 64);
 	Require(!dispatch(), "six trailing bytes cannot supply one twelve-byte structure");
 	list->SetComputeRootShaderResourceView(2, modOutput->GetGPUVirtualAddress());
@@ -13027,18 +13027,40 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 		Require(value(L"$sibling") == 1, "filtering ordinary direct dispatch actions remains unchanged");
 	}
 	UINT writeIndex = 41;
-	for (const char *unsafe : {"post handling=skip", "if 0\ncs-t0=null\nendif", "post draw=from_caller",
+	std::vector<UINT> expectedResults;
+	for (const char *unsafe : {"post handling=skip", "post draw=from_caller",
 		"pre $undeclared=3", "pre $saved=$unknown+4", "local $\\bad\\name=2", "pre $saved=",
 		"$undeclared=3", "post $undeclared=3", "local $saved=cs-t3",
 		"post $unsafe=vs", "if ps\n$unsafe=1\nendif",
-		"if 0\npre $saved=cs-t0->width\nendif", "post $saved=ps-t1->height",
-		"run=CustomShaderMissing", "run=CommandListMissing", "run=CommandListInspect", "checktextureoverride=cs-t0",
-		"post $unsafe=Random(1)", "post $unsafe=ResourceMissing->size", "dispatch=1,1,1", "handling=skip"}) {
+		"post $saved=ps-t1->height",
+		"run=CustomShaderMissing", "run=CommandListMissing", "run=CommandListInspect",
+		"post $unsafe=ResourceMissing->size"}) {
 		loadIndirect(unsafe);
 		recording.list->SetComputeRoot32BitConstant(2, writeIndex, 0);
 		recording.list->ExecuteIndirect(known.Get(), 1, arguments.Get(), 8, nullptr, 0);
 		Require(value(L"$ihits") == 0 && value(L"$ipost") == 0 && value(L"$itail") == 0,
 			"a rejected child prevents partial execution of the entire linked program");
+		expectedResults.push_back(20 + writeIndex);
+		captureOutput(writeIndex++ * sizeof(UINT));
+	}
+	for (const char *supported : {"if 0\ncs-t0=null\nendif",
+		"if 0\npre $saved=cs-t0->width\nendif", "checktextureoverride=cs-t0",
+		"post $unsafe=Random(1)", "dispatch=1,1,1"}) {
+		loadIndirect(supported);
+		recording.list->SetComputeRoot32BitConstant(2, writeIndex, 0);
+		recording.list->ExecuteIndirect(known.Get(), 1, arguments.Get(), 8, nullptr, 0);
+		Require(value(L"$ihits") == 1 && value(L"$ipost") > 0 && value(L"$itail") == 1,
+			"supported compute actions execute on ExecuteIndirect");
+		expectedResults.push_back(20 + writeIndex);
+		captureOutput(writeIndex++ * sizeof(UINT));
+	}
+	{
+		loadIndirect("handling=skip");
+		recording.list->SetComputeRoot32BitConstant(2, writeIndex, 0);
+		recording.list->ExecuteIndirect(known.Get(), 1, arguments.Get(), 8, nullptr, 0);
+		Require(value(L"$ihits") == 1 && value(L"$ipost") > 0 && value(L"$itail") == 1,
+			"handling=skip executes pre/post and suppresses the indirect dispatch");
+		expectedResults.push_back(expectedResults.back());
 		captureOutput(writeIndex++ * sizeof(UINT));
 	}
 	std::ofstream(iniPath) << "[ShaderOverrideOnlySkip]\nhash=" << std::hex << shaderInfo.cs << "\nhandling=skip\n";
@@ -13049,7 +13071,8 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	recording.list->SetComputeRoot32BitConstant(2, writeIndex, 0);
 	recording.list->ExecuteIndirect(known.Get(), 1, arguments.Get(), 8, nullptr, 0);
 	recording.list->SetComputeRoot32BitConstant(2, 0, 0);
-	recording.list->Dispatch(1, 1, 1); // Must skip this direct call and leave the indirect output intact.
+	recording.list->Dispatch(1, 1, 1); // Must skip both the indirect and direct calls.
+	expectedResults.push_back(expectedResults.back());
 	captureOutput(writeIndex++ * sizeof(UINT));
 	Check(recording.list->Close());
 	queue->ExecuteCommandLists(1, batch);
@@ -13059,9 +13082,9 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	const auto *results = static_cast<const UINT *>(mapped);
 	bool preserved = results[39] == 27 && results[40] == 28;
 	for (UINT i = 41; i < writeIndex; ++i)
-		preserved &= results[i] == 20 + i;
+		preserved &= results[i] == expectedResults[i - 41];
 	readback->Unmap(0, &noWrites);
-	Require(preserved, "ordinary, opaque and unsupported calls preserve the original groups, SRV, CBV and root constant");
+	Require(preserved, "ordinary, opaque, rejected and skipped indirect compute calls preserve exact GPU outputs");
 }
 
 void TestAutomaticDraws(ID3D12Device *device)

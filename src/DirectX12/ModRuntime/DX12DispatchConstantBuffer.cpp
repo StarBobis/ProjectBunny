@@ -187,8 +187,227 @@ bool DX12DispatchBuffer::PrepareConstant(ID3D12Device *device, const std::wstrin
 	return descriptor.BufferLocation && descriptor.BufferLocation % alignment == 0;
 }
 
+std::shared_ptr<const DX12RootBufferBlit> DX12RootBufferBlit::ForDevice(ID3D12Device *device)
+{
+	if (!device)
+		return nullptr;
+	static std::mutex mutex;
+	static std::weak_ptr<const DX12RootBufferBlit> cached;
+	std::lock_guard lock(mutex);
+	if (auto active = cached.lock(); active && active->owner.Get() == device)
+		return active;
+
+	static ComPtr<ID3DBlob> cbvBc, srvBc, uavBc;
+	if (!cbvBc) {
+		constexpr char cbvShader[] =
+			"cbuffer Src : register(b0) { uint4 srcData[4096]; };"
+			"RWByteAddressBuffer Dst : register(u0);"
+			"cbuffer Info : register(b1) { uint srcBytes; uint paddedWords; };"
+			"[numthreads(64, 1, 1)] void main(uint3 t : SV_DispatchThreadID) {"
+			"  uint idx = t.x;"
+			"  if (idx >= paddedWords) return;"
+			"  uint bytePos = idx * 4;"
+			"  uint val = 0;"
+			"  if (bytePos < srcBytes) {"
+			"    uint4 row = srcData[idx >> 2];"
+			"    uint lane = idx & 3;"
+			"    val = lane == 0 ? row.x : (lane == 1 ? row.y : (lane == 2 ? row.z : row.w));"
+			"    uint avail = srcBytes - bytePos;"
+			"    if (avail < 4) val &= ((1u << (avail * 8)) - 1u);"
+			"  }"
+			"  Dst.Store(bytePos, val);"
+			"}";
+		if (FAILED(D3DCompile(cbvShader, sizeof(cbvShader) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &cbvBc, nullptr)))
+			return nullptr;
+	}
+	if (!srvBc) {
+		constexpr char srvShader[] =
+			"ByteAddressBuffer Src : register(t0);"
+			"RWByteAddressBuffer Dst : register(u0);"
+			"cbuffer Info : register(b0) { uint words; };"
+			"[numthreads(64, 1, 1)] void main(uint3 t : SV_DispatchThreadID) {"
+			"  if (t.x < words) Dst.Store(t.x * 4, Src.Load(t.x * 4));"
+			"}";
+		if (FAILED(D3DCompile(srvShader, sizeof(srvShader) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &srvBc, nullptr)))
+			return nullptr;
+	}
+	if (!uavBc) {
+		constexpr char uavShader[] =
+			"RWByteAddressBuffer Src : register(u0);"
+			"RWByteAddressBuffer Dst : register(u1);"
+			"cbuffer Info : register(b0) { uint words; };"
+			"[numthreads(64, 1, 1)] void main(uint3 t : SV_DispatchThreadID) {"
+			"  if (t.x < words) Dst.Store(t.x * 4, Src.Load(t.x * 4));"
+			"}";
+		if (FAILED(D3DCompile(uavShader, sizeof(uavShader) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &uavBc, nullptr)))
+			return nullptr;
+	}
+
+	auto makePipeline = [&](const D3D12_ROOT_PARAMETER *params, UINT count, ID3DBlob *bc,
+		ComPtr<ID3D12RootSignature> &outRoot, ComPtr<ID3D12PipelineState> &outPso) {
+		const D3D12_ROOT_SIGNATURE_DESC rsDesc{ count, params };
+		ComPtr<ID3DBlob> encoded;
+		if (FAILED(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &encoded, nullptr)) ||
+			FAILED(device->CreateRootSignature(0, encoded->GetBufferPointer(), encoded->GetBufferSize(), IID_PPV_ARGS(&outRoot))))
+			return false;
+		D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+		psoDesc.pRootSignature = outRoot.Get();
+		psoDesc.CS = { bc->GetBufferPointer(), bc->GetBufferSize() };
+		return SUCCEEDED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&outPso)));
+	};
+
+	auto created = std::make_shared<DX12RootBufferBlit>();
+	{
+		D3D12_ROOT_PARAMETER params[3]{};
+		params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+		params[0].Descriptor = { 0, 0 };
+		params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		params[1].Descriptor = { 0, 0 };
+		params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		params[2].Constants = { 1, 0, 2 };
+		if (!makePipeline(params, 3, cbvBc.Get(), created->cbvRoot, created->cbvPipeline))
+			return nullptr;
+	}
+	{
+		D3D12_ROOT_PARAMETER params[3]{};
+		params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+		params[0].Descriptor = { 0, 0 };
+		params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		params[1].Descriptor = { 0, 0 };
+		params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		params[2].Constants = { 0, 0, 1 };
+		if (!makePipeline(params, 3, srvBc.Get(), created->srvRoot, created->srvPipeline))
+			return nullptr;
+	}
+	{
+		D3D12_ROOT_PARAMETER params[3]{};
+		params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		params[0].Descriptor = { 0, 0 };
+		params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		params[1].Descriptor = { 1, 0 };
+		params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		params[2].Constants = { 0, 0, 1 };
+		if (!makePipeline(params, 3, uavBc.Get(), created->uavRoot, created->uavPipeline))
+			return nullptr;
+	}
+	created->owner = device;
+	cached = created;
+	return created;
+}
+
+void DX12RootBufferBlit::BlitCbv(ID3D12GraphicsCommandList *list, D3D12_GPU_VIRTUAL_ADDRESS srcAddress,
+	ID3D12Resource *dstBuffer, UINT srcBytes, UINT paddedBytes) const
+{
+	const UINT paddedWords = paddedBytes / sizeof(UINT);
+	if (!paddedWords)
+		return;
+	const UINT info[2]{ srcBytes, paddedWords };
+	list->SetComputeRootSignature(cbvRoot.Get());
+	list->SetPipelineState(cbvPipeline.Get());
+	list->SetComputeRootConstantBufferView(0, srcAddress);
+	list->SetComputeRootUnorderedAccessView(1, dstBuffer->GetGPUVirtualAddress());
+	list->SetComputeRoot32BitConstants(2, 2, info, 0);
+	list->Dispatch((paddedWords + 63) / 64, 1, 1);
+}
+
+void DX12RootBufferBlit::BlitSrv(ID3D12GraphicsCommandList *list, D3D12_GPU_VIRTUAL_ADDRESS srcAddress,
+	ID3D12Resource *dstBuffer, UINT bytes) const
+{
+	const UINT words = bytes / sizeof(UINT);
+	if (!words)
+		return;
+	list->SetComputeRootSignature(srvRoot.Get());
+	list->SetPipelineState(srvPipeline.Get());
+	list->SetComputeRootShaderResourceView(0, srcAddress);
+	list->SetComputeRootUnorderedAccessView(1, dstBuffer->GetGPUVirtualAddress());
+	list->SetComputeRoot32BitConstants(2, 1, &words, 0);
+	list->Dispatch((words + 63) / 64, 1, 1);
+}
+
+void DX12RootBufferBlit::BlitUav(ID3D12GraphicsCommandList *list, D3D12_GPU_VIRTUAL_ADDRESS srcAddress,
+	D3D12_GPU_VIRTUAL_ADDRESS dstAddress, UINT bytes) const
+{
+	const UINT words = bytes / sizeof(UINT);
+	if (!words)
+		return;
+	list->SetComputeRootSignature(uavRoot.Get());
+	list->SetPipelineState(uavPipeline.Get());
+	list->SetComputeRootUnorderedAccessView(0, srcAddress);
+	list->SetComputeRootUnorderedAccessView(1, dstAddress);
+	list->SetComputeRoot32BitConstants(2, 1, &words, 0);
+	list->Dispatch((words + 63) / 64, 1, 1);
+}
+
+bool DX12DispatchBuffer::PrepareRootCbvBlit(ID3D12Device *device, ComPtr<ID3D12Resource> sourceResource,
+	D3D12_GPU_VIRTUAL_ADDRESS address, UINT srcBytes, UINT paddedBytes)
+{
+	if (!device || !sourceResource || !address || !srcBytes || !paddedBytes ||
+		paddedBytes > maxBytes || (paddedBytes % alignment) != 0)
+		return false;
+	rootBlitter = DX12RootBufferBlit::ForDevice(device);
+	if (!rootBlitter)
+		return false;
+	buffer = CreateBuffer(device, paddedBytes, D3D12_HEAP_TYPE_DEFAULT,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	if (!buffer)
+		return false;
+	descriptor = { buffer->GetGPUVirtualAddress(), paddedBytes };
+	state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+	rootBlit = DX12RootBlitMode::Cbv;
+	rootBlitAddress = address;
+	rootBlitBytes = srcBytes;
+	copy.view.resource = std::move(sourceResource);
+	copy.view.byteWidth = srcBytes;
+	return true;
+}
+
+bool DX12DispatchBuffer::PrepareRootViewBlit(ID3D12Device *device, ComPtr<ID3D12Resource> sourceResource,
+	D3D12_GPU_VIRTUAL_ADDRESS address, UINT bytes, bool writable)
+{
+	if (!device || !sourceResource || !address || !bytes || (bytes % sizeof(UINT)) != 0 ||
+		(address % sizeof(UINT)) != 0)
+		return false;
+	rootBlitter = DX12RootBufferBlit::ForDevice(device);
+	if (!rootBlitter)
+		return false;
+	buffer = CreateBuffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	if (!buffer)
+		return false;
+	state = writable ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	rootBlit = writable ? DX12RootBlitMode::Uav : DX12RootBlitMode::Srv;
+	rootBlitAddress = address;
+	rootBlitBytes = bytes;
+	copy.view.resource = std::move(sourceResource);
+	copy.view.byteWidth = bytes;
+	return true;
+}
+
 void DX12DispatchBuffer::RecordCopy(ID3D12GraphicsCommandList *list) const
 {
+	if (rootBlit != DX12RootBlitMode::None && rootBlitter && buffer) {
+		if (rootBlit == DX12RootBlitMode::Cbv) {
+			rootBlitter->BlitCbv(list, rootBlitAddress, buffer.Get(), rootBlitBytes, descriptor.SizeInBytes);
+		} else if (rootBlit == DX12RootBlitMode::Srv) {
+			rootBlitter->BlitSrv(list, rootBlitAddress, buffer.Get(), rootBlitBytes);
+		} else if (rootBlit == DX12RootBlitMode::Uav) {
+			D3D12_RESOURCE_BARRIER preUav{};
+			preUav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+			preUav.UAV.pResource = copy.view.resource.Get();
+			list->ResourceBarrier(1, &preUav);
+			rootBlitter->BlitUav(list, rootBlitAddress, buffer->GetGPUVirtualAddress(), rootBlitBytes);
+		}
+		if (state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+			D3D12_RESOURCE_BARRIER uavOrder{};
+			uavOrder.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+			uavOrder.UAV.pResource = buffer.Get();
+			list->ResourceBarrier(1, &uavOrder);
+		} else {
+			const auto barrier = BufferTransition(buffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, state);
+			list->ResourceBarrier(1, &barrier);
+		}
+		return;
+	}
 	if (!copy.view.resource)
 		return;
 	const bool transition = !(copy.state & D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -209,6 +428,18 @@ void DX12DispatchBuffer::RecordCopy(ID3D12GraphicsCommandList *list) const
 
 void DX12DispatchBuffer::WriteBack(ID3D12GraphicsCommandList *list) const
 {
+	if (rootBlit == DX12RootBlitMode::Uav && rootBlitter && buffer) {
+		D3D12_RESOURCE_BARRIER beforeWb{};
+		beforeWb.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+		beforeWb.UAV.pResource = buffer.Get();
+		list->ResourceBarrier(1, &beforeWb);
+		rootBlitter->BlitUav(list, buffer->GetGPUVirtualAddress(), rootBlitAddress, rootBlitBytes);
+		D3D12_RESOURCE_BARRIER afterWb{};
+		afterWb.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+		afterWb.UAV.pResource = copy.view.resource.Get();
+		list->ResourceBarrier(1, &afterWb);
+		return;
+	}
 	const auto &view = copy.view;
 	D3D12_RESOURCE_BARRIER barriers[]{
 		BufferTransition(buffer.Get(), state, D3D12_RESOURCE_STATE_COPY_SOURCE),

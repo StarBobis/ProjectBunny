@@ -113,8 +113,24 @@ void TestInheritedUavArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 	const auto secondRoot = rootBuffers[1]->GetGPUVirtualAddress();
 	list->SetComputeRootUnorderedAccessView(2, secondRoot + 48);
 	Require(!dispatch(), "an unset root UAV cannot supply an array element");
-	list->SetComputeRootUnorderedAccessView(1, firstRoot + 16);
-	Require(!dispatch(), "a rebased writable window needs an observed UAV state");
+	{
+		ComPtr<ID3D12Resource> unobservedRoot0, unobservedRoot1;
+		const auto unobservedDesc = rootBuffers[0]->GetDesc();
+		Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &unobservedDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&unobservedRoot0)));
+		Check(wrapped->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &unobservedDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&unobservedRoot1)));
+		List probe(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+		probe.list->SetDescriptorHeaps(1, heaps);
+		probe.list->SetPipelineState(pipeline.Get());
+		probe.list->SetComputeRootSignature(root.Get());
+		probe.list->SetComputeRootDescriptorTable(0, {heap->GetGPUDescriptorHandleForHeapStart().ptr + stride});
+		probe.list->SetComputeRootUnorderedAccessView(1, unobservedRoot0->GetGPUVirtualAddress() + 16);
+		probe.list->SetComputeRootUnorderedAccessView(2, unobservedRoot1->GetGPUVirtualAddress() + 48);
+		DX12ModIaReplacement probeResult;
+		std::vector<DX12PendingResourceViewRequest> probePending;
+		Require(RunNamedCommandList(device, probe.list.Get(), L"CustomShaderGameOutputs", &probeResult, &probePending),
+			"a rebased writable window with an unobserved default-heap state succeeds via Root UAV blit");
+		Check(probe.list->Close());
+	}
 	for (const auto &buffer : rootBuffers) {
 		list->CopyBufferRegion(buffer.Get(), 0, rootUpload.Get(), 0, sizeof(initialRoots));
 		transition(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

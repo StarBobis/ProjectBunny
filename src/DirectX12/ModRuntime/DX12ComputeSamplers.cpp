@@ -75,56 +75,147 @@ bool ReadUnsigned(std::string_view &operand, UINT &value)
 }
 }
 
-// Legacy DXIL creates every resource handle with the resource class, range ID and
-// absolute register index. Reflection alone cannot bound an unsized sampler array.
-bool DX12AppendStaticSamplerIndices(std::span<const uint8_t> bytecode, const D3D12_SHADER_INPUT_BIND_DESC &binding,
+// Legacy DXIL (SM6.0-6.5) emits @dx.op.createHandle(i32 57, i8 class, i32 rangeId, i32 index, i1 nonUniform).
+// SM6.6+ emits @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 lower, i32 upper, i32 space, i8 class }, i32 index, i1 nonUniform).
+// Supports both constant-indexed unbounded sampler arrays (StaticSlots) and
+// dynamically-indexed unbounded sampler arrays (DynamicTable, bound directly from the game's sampler heap).
+DX12UnboundedSamplerResult DX12AppendStaticSamplerIndices(std::span<const uint8_t> bytecode,
+	const D3D12_SHADER_INPUT_BIND_DESC &binding,
 	std::vector<D3D12_DESCRIPTOR_RANGE> &ranges, std::vector<DX12ComputeSamplerSlot> &slots)
 {
 	const auto listing = DX12DisassembleDxil(bytecode);
 	if (!listing)
-		return false;
+		return DX12UnboundedSamplerResult::Failed;
 	std::string_view text(listing->GetStringPointer(), listing->GetStringLength());
-	constexpr std::string_view function = "@dx.op.createHandle";
-	constexpr std::string_view arguments = "@dx.op.createHandle(i32 57, i8 ";
+	constexpr std::string_view legacyFn = "@dx.op.createHandle(";
+	constexpr std::string_view legacyArgs = "@dx.op.createHandle(i32 57, i8 ";
+	constexpr std::string_view modernFn = "@dx.op.createHandleFromBinding(";
+	constexpr std::string_view modernArgs = "@dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind ";
 	const auto available = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE - slots.size();
 	std::vector<bool> used;
+	bool sawDynamic = false;
 	while (!text.empty()) {
 		const auto newline = text.find('\n');
 		auto line = text.substr(0, newline);
 		text.remove_prefix(newline == text.npos ? text.size() : newline + 1);
 		line = line.substr(0, line.find(';'));
-		const auto reference = line.find(function);
-		if (reference == line.npos || line.starts_with("declare "))
+		if (line.starts_with("declare "))
 			continue;
-		auto operands = line.substr(reference);
-		if (!operands.starts_with(arguments))
-			return false;
-		operands.remove_prefix(arguments.size());
-		UINT resourceClass, rangeId, slot;
+
 		constexpr std::string_view i32 = "i32 ";
-		if (!ReadUnsigned(operands, resourceClass) || !operands.starts_with(i32))
-			return false;
-		operands.remove_prefix(i32.size());
-		if (!ReadUnsigned(operands, rangeId))
-			return false;
-		if (resourceClass != 3 || rangeId != binding.uID)
-			continue;
-		if (!operands.starts_with(i32))
-			return false;
-		operands.remove_prefix(i32.size());
-		if (!ReadUnsigned(operands, slot) || slot < binding.BindPoint || slot - binding.BindPoint >= available)
-			return false;
-		const auto offset = slot - binding.BindPoint;
-		if (used.size() <= offset)
-			used.resize(offset + 1);
-		used[offset] = true;
+		const auto legacyPos = line.find(legacyFn);
+		const auto modernPos = line.find(modernFn);
+		if (legacyPos != line.npos) {
+			auto operands = line.substr(legacyPos);
+			if (!operands.starts_with(legacyArgs))
+				continue;
+			operands.remove_prefix(legacyArgs.size());
+			UINT resourceClass = 0, rangeId = 0;
+			if (!ReadUnsigned(operands, resourceClass) || !operands.starts_with(i32))
+				return DX12UnboundedSamplerResult::Failed;
+			operands.remove_prefix(i32.size());
+			if (!ReadUnsigned(operands, rangeId))
+				return DX12UnboundedSamplerResult::Failed;
+			if (resourceClass != 3 || rangeId != binding.uID)
+				continue;
+			if (!operands.starts_with(i32))
+				return DX12UnboundedSamplerResult::Failed;
+			operands.remove_prefix(i32.size());
+			UINT slot = 0;
+			if (!ReadUnsigned(operands, slot)) {
+				sawDynamic = true;
+				continue;
+			}
+			if (slot < binding.BindPoint || slot - binding.BindPoint >= available)
+				return DX12UnboundedSamplerResult::Failed;
+			const auto offset = slot - binding.BindPoint;
+			if (used.size() <= offset)
+				used.resize(offset + 1);
+			used[offset] = true;
+		} else if (modernPos != line.npos) {
+			auto operands = line.substr(modernPos);
+			if (!operands.starts_with(modernArgs))
+				continue;
+			operands.remove_prefix(modernArgs.size());
+			if (!operands.starts_with("{ i32 "))
+				continue;
+			operands.remove_prefix(6);
+			UINT lower = 0;
+			if (!ReadUnsigned(operands, lower))
+				continue;
+			// Next field is upper (either i32 -1 or i32 N), then space, then i8 class
+			const auto braceEnd = operands.find("}, ");
+			if (braceEnd == operands.npos)
+				continue;
+			const std::string_view bindStruct = operands.substr(0, braceEnd);
+			if (bindStruct.find("i8 3") == bindStruct.npos)
+				continue;
+			if (lower != binding.BindPoint)
+				continue;
+			operands.remove_prefix(braceEnd + 3);
+			if (!operands.starts_with(i32))
+				return DX12UnboundedSamplerResult::Failed;
+			operands.remove_prefix(i32.size());
+			UINT slot = 0;
+			if (!ReadUnsigned(operands, slot)) {
+				sawDynamic = true;
+				continue;
+			}
+			if (slot < binding.BindPoint || slot - binding.BindPoint >= available)
+				return DX12UnboundedSamplerResult::Failed;
+			const auto offset = slot - binding.BindPoint;
+			if (used.size() <= offset)
+				used.resize(offset + 1);
+			used[offset] = true;
+		}
+	}
+	if (sawDynamic) {
+		ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, UINT_MAX, binding.BindPoint, 0, 0});
+		return DX12UnboundedSamplerResult::DynamicTable;
 	}
 	if (used.empty())
-		return false;
+		return DX12UnboundedSamplerResult::Failed;
 	ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, UINT_MAX, binding.BindPoint, 0, static_cast<UINT>(slots.size())});
 	for (UINT offset = 0; offset < used.size(); ++offset)
 		slots.push_back({binding.BindPoint + offset, (binding.uFlags & D3D_SIF_COMPARISON_SAMPLER) != 0, used[offset]});
-	return true;
+	return DX12UnboundedSamplerResult::StaticSlots;
+}
+
+bool DX12ComputeSamplerTable::PrepareDirectDynamic(ID3D12Device *device, const DX12SimulateContext &state,
+	const DX12RootSignatureSummary *root, const DX12DynamicSamplerBinding &dynamicSampler)
+{
+	if (!device || !root || !state.samplerHeap)
+		return false;
+	const UINT stride = device->GetDescriptorHandleIncrementSize(samplerHeapType);
+	const UINT64 heapStart = state.samplerHeap->GetGPUDescriptorHandleForHeapStart().ptr;
+	const UINT capacity = state.samplerHeap->GetDesc().NumDescriptors;
+	for (const auto &parameter : root->parameters) {
+		if (parameter.parameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
+			parameter.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL ||
+			parameter.rootParameterIndex >= std::size(state.computeRootTables))
+			continue;
+		const auto &bound = state.computeRootTables[parameter.rootParameterIndex];
+		if (!bound.valid || !stride || bound.baseDescriptor.ptr < heapStart ||
+			(bound.baseDescriptor.ptr - heapStart) % stride)
+			continue;
+		const UINT64 baseIndex = (bound.baseDescriptor.ptr - heapStart) / stride;
+		for (const auto &range : parameter.ranges) {
+			if (range.rangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER || range.registerSpace != 0)
+				continue;
+			if (dynamicSampler.baseRegister < range.baseShaderRegister)
+				continue;
+			const UINT64 rel = UINT64(dynamicSampler.baseRegister) - range.baseShaderRegister;
+			if (range.numDescriptors != UINT_MAX && rel >= range.numDescriptors)
+				continue;
+			const UINT64 totalOffset = UINT64(range.effectiveOffset) + rel;
+			if (baseIndex >= capacity || totalOffset >= capacity - baseIndex)
+				continue;
+			heap = state.samplerHeap;
+			gpu = { bound.baseDescriptor.ptr + totalOffset * stride };
+			return true;
+		}
+	}
+	return false;
 }
 
 bool DX12LiveComputeSampler::Refresh(ID3D12Device *device)

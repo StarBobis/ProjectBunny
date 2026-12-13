@@ -1392,16 +1392,46 @@ bool Bunny::DX12PresentOverlayChannel::PrepareIndirectDraw(const std::wstring &n
 	UINT availableIndices, bool inspectWork, IndirectDraw &draw)
 {
 	const UINT bytes = indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS);
+	const std::wstring resolvedName = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+	// Cross-command-list GPU indirect arguments: check for a GPU-written UAV buffer first.
+	{
+		Microsoft::WRL::ComPtr<ID3D12Resource> gpuArgBuf;
+		UINT64 gpuArgBytes = 0;
+		D3D12_RESOURCE_STATES gpuState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		AcquireSRWLockShared(&gModLock);
+		const auto source = gLoadedResources.find(resolvedName);
+		if (source != gLoadedResources.end()) {
+			ID3D12Resource *uavRes = std::atomic_ref(source->second.uavResource).load(std::memory_order_acquire);
+			if (uavRes && !source->second.primaryTextureView) {
+				gpuArgBuf = uavRes;
+				gpuArgBytes = source->second.uavByteWidth ? source->second.uavByteWidth : uavRes->GetDesc().Width;
+				gpuState = source->second.uavState;
+			}
+		}
+		ReleaseSRWLockShared(&gModLock);
+		if (gpuArgBuf) {
+			if (!DX12IndirectCommand::Fits(gpuArgBytes, offset, bytes))
+				return false;
+			auto &signature = indexed ? mIndexedDrawSignature : mDrawSignature;
+			if (!signature)
+				signature = DX12IndirectCommand::CreateSignature(mDevice, indexed ?
+					D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, bytes);
+			if (!signature)
+				return false;
+			RetainTexture(gpuArgBuf.Get());
+			draw = { signature.Get(), gpuArgBuf.Get(), offset, gpuState,
+				(gpuState & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) == 0, true };
+			return true;
+		}
+	}
 	auto &input = ResolveInputBuffer(name);
 	if (input.argumentSource.empty() || !DX12IndirectCommand::Fits(input.argumentBytes, offset, bytes))
 		return false;
-	// A buffer that acquired a separate GPU-writable allocation no longer has
-	// authoritative argument bytes in the Present channel's immutable upload.
 	{
 		AcquireSRWLockShared(&gModLock);
 		const auto source = gLoadedResources.find(input.argumentSource);
 		const bool usable = source != gLoadedResources.end() && source->second.resource &&
-			!source->second.primaryTextureView && !std::atomic_ref(source->second.uavResource).load(std::memory_order_acquire);
+			!source->second.primaryTextureView;
 		ReleaseSRWLockShared(&gModLock);
 		if (!usable)
 			return false;
@@ -1434,7 +1464,7 @@ bool Bunny::DX12PresentOverlayChannel::PrepareIndirectDraw(const std::wstring &n
 	if (!signature)
 		signature = DX12IndirectCommand::CreateSignature(mDevice, indexed ?
 			D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, bytes);
-	draw = {signature.Get(), input.resource.Get(), hasWork};
+	draw = { signature.Get(), input.resource.Get(), offset, D3D12_RESOURCE_STATE_GENERIC_READ, false, hasWork };
 	return draw.signature != nullptr;
 }
 

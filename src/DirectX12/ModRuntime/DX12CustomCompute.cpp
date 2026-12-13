@@ -18,7 +18,10 @@
 #include "DX12DirectDrawSrv.h"
 #include "DX12UploadPageAllocator.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
+#include "ShaderTools/DX12DxilDisassembly.h"
+#include <charconv>
 #include <compare>
+#include <d3dcompiler.h>
 #include <shared_mutex>
 
 std::mutex gDX12ComputeBindingMutex;
@@ -124,6 +127,9 @@ struct ComputeProgram
 	ComPtr<ID3D12PipelineState> pipeline;
 	std::vector<ComputeBinding> bindings;
 	std::vector<DX12ComputeSamplerSlot> samplers;
+	std::optional<DX12DynamicSamplerBinding> dynamicSampler;
+	bool usesDynamicResourceHeap = false;
+	bool usesDynamicSamplerHeap = false;
 	bool directNativeTables = false;
 	bool hasNativeBindings = false;
 	bool hasNativeVertexBindings = false;
@@ -144,8 +150,194 @@ std::map<std::pair<ID3D12Device *, std::wstring>, std::shared_ptr<const ComputeP
 std::mutex uploadLock;
 DX12UploadPageAllocator uploads;
 
-// Reflection marks whole used variables. Offsets include HLSL packing holes.
-UINT64 UsedInlineWords(ID3D12ShaderReflectionConstantBuffer *block, UINT variables)
+struct DxilCbLoad {
+	UINT row = 0;
+	bool is64Bit = false;
+};
+
+// Reflection marks whole used variables. Refine to vector-component level via
+// DXIL or DXBC disassembly when all constant buffer accesses use static rows.
+UINT64 RefineUsedInlineWordsDxil(std::string_view listing, UINT slot, UINT rangeId, UINT64 fallback)
+{
+	// Collect SSA handles belonging to this cbuffer (class 2 = CBV).
+	std::unordered_set<std::string> cbHandles;
+	std::unordered_map<std::string, DxilCbLoad> cbLoads;
+	UINT64 mask = 0;
+	bool sawAnyLoad = false;
+
+	auto parseUint = [](std::string_view s, UINT &out) -> bool {
+		if (s.empty())
+			return false;
+		const auto res = std::from_chars(s.data(), s.data() + s.size(), out);
+		return res.ec == std::errc();
+	};
+	auto trimToken = [](std::string_view s) -> std::string_view {
+		while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+			s.remove_prefix(1);
+		while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
+			s.remove_suffix(1);
+		return s;
+	};
+
+	// Pass 1: find handles and loads.
+	std::string_view rest = listing;
+	while (!rest.empty()) {
+		const size_t nl = rest.find('\n');
+		std::string_view line = trimToken(rest.substr(0, nl));
+		rest.remove_prefix(nl == rest.npos ? rest.size() : nl + 1);
+		if (line.empty() || line.starts_with(";") || line.starts_with("declare "))
+			continue;
+		const size_t eq = line.find(" = ");
+		if (eq != line.npos && line.front() == '%') {
+			const std::string lhs(trimToken(line.substr(0, eq)));
+			const std::string_view rhs = line.substr(eq + 3);
+			if (rhs.find("@dx.op.createHandle(i32 57, i8 2, i32 ") != rhs.npos) {
+				const auto p = rhs.find("i8 2, i32 ") + 10;
+				UINT id = 0;
+				if (parseUint(rhs.substr(p), id) && id == rangeId)
+					cbHandles.insert(lhs);
+			} else if (rhs.find("@dx.op.createHandleFromBinding(i32 217,") != rhs.npos &&
+				rhs.find("i8 2") != rhs.npos) {
+				const auto p = rhs.find("{ i32 ");
+				UINT lower = 0;
+				if (p != rhs.npos && parseUint(rhs.substr(p + 6), lower) && lower == slot)
+					cbHandles.insert(lhs);
+			} else if (rhs.find("@dx.op.annotateHandle(i32 216,") != rhs.npos) {
+				for (const auto &h : cbHandles) {
+					if (rhs.find(h + ",") != rhs.npos) {
+						cbHandles.insert(lhs);
+						break;
+					}
+				}
+			} else if (rhs.find("@dx.op.cbufferLoadLegacy") != rhs.npos) {
+				bool ours = false;
+				for (const auto &h : cbHandles) {
+					if (rhs.find(h + ", ") != rhs.npos) {
+						ours = true;
+						break;
+					}
+				}
+				if (ours) {
+					sawAnyLoad = true;
+					const auto lastComma = rhs.rfind(", i32 ");
+					UINT row = 0;
+					if (lastComma == rhs.npos || !parseUint(rhs.substr(lastComma + 6), row))
+						return fallback; // dynamic row index
+					const bool is64 = rhs.find(".f64(") != rhs.npos || rhs.find(".i64(") != rhs.npos;
+					cbLoads.emplace(lhs, DxilCbLoad{ row, is64 });
+				}
+			} else if (rhs.find("@dx.op.cbufferLoad(") != rhs.npos) {
+				for (const auto &h : cbHandles) {
+					if (rhs.find(h + ", ") != rhs.npos)
+						return fallback;
+				}
+			}
+		}
+	}
+	if (!sawAnyLoad || cbLoads.empty())
+		return fallback;
+
+	// Pass 2: collect extractvalue component indices for each load result.
+	rest = listing;
+	while (!rest.empty()) {
+		const size_t nl = rest.find('\n');
+		std::string_view line = trimToken(rest.substr(0, nl));
+		rest.remove_prefix(nl == rest.npos ? rest.size() : nl + 1);
+		const auto extPos = line.find("extractvalue ");
+		if (extPos == line.npos)
+			continue;
+		const auto comma = line.rfind(", ");
+		if (comma == line.npos)
+			continue;
+		UINT comp = 0;
+		if (!parseUint(line.substr(comma + 2), comp))
+			continue;
+		const auto pct = line.rfind('%', comma);
+		if (pct == line.npos)
+			continue;
+		const std::string val(trimToken(line.substr(pct, comma - pct)));
+		const auto it = cbLoads.find(val);
+		if (it == cbLoads.end())
+			continue;
+		if (it->second.is64Bit) {
+			const UINT w0 = it->second.row * 4u + comp * 2u;
+			if (w0 < 64) mask |= UINT64{1} << w0;
+			if (w0 + 1 < 64) mask |= UINT64{1} << (w0 + 1);
+		} else {
+			const UINT w = it->second.row * 4u + comp;
+			if (w < 64)
+				mask |= UINT64{1} << w;
+		}
+	}
+	return mask ? (mask & fallback) : fallback;
+}
+
+UINT64 RefineUsedInlineWordsDxbc(const void *bytes, SIZE_T size, UINT slot, UINT64 fallback)
+{
+	ComPtr<ID3DBlob> disasm;
+	if (FAILED(D3DDisassemble(bytes, size, D3D_DISASM_ENABLE_DEFAULT_VALUE_PRINTS, nullptr, &disasm)) || !disasm)
+		return fallback;
+	std::string_view text(static_cast<const char *>(disasm->GetBufferPointer()), disasm->GetBufferSize());
+	const std::string prefix = "cb" + std::to_string(slot) + "[";
+	UINT64 mask = 0;
+	bool sawAny = false;
+	size_t pos = 0;
+	while ((pos = text.find(prefix, pos)) != text.npos) {
+		if (pos > 0 && (std::isalnum(static_cast<unsigned char>(text[pos - 1])) || text[pos - 1] == '_')) {
+			pos += prefix.size();
+			continue;
+		}
+		// Skip comment lines (e.g., "//" header).
+		const size_t lineStart = text.rfind('\n', pos);
+		const std::string_view lineHead = text.substr(lineStart == text.npos ? 0 : lineStart + 1,
+			pos - (lineStart == text.npos ? 0 : lineStart + 1));
+		if (lineHead.find("//") != lineHead.npos) {
+			pos += prefix.size();
+			continue;
+		}
+		const size_t numStart = pos + prefix.size();
+		const size_t closeBracket = text.find(']', numStart);
+		if (closeBracket == text.npos)
+			return fallback;
+		UINT row = 0;
+		const std::string_view idxText = text.substr(numStart, closeBracket - numStart);
+		const auto res = std::from_chars(idxText.data(), idxText.data() + idxText.size(), row);
+		if (res.ec != std::errc() || res.ptr != idxText.data() + idxText.size())
+			return fallback; // dynamic index like cb0[r0.x + 0]
+		sawAny = true;
+		pos = closeBracket + 1;
+		if (pos < text.size() && text[pos] == '.') {
+			++pos;
+			bool anySwizzle = false;
+			while (pos < text.size()) {
+				const char c = text[pos];
+				UINT comp = 4;
+				if (c == 'x') comp = 0;
+				else if (c == 'y') comp = 1;
+				else if (c == 'z') comp = 2;
+				else if (c == 'w') comp = 3;
+				else break;
+				anySwizzle = true;
+				const UINT w = row * 4u + comp;
+				if (w < 64)
+					mask |= UINT64{1} << w;
+				++pos;
+			}
+			if (!anySwizzle)
+				return fallback;
+		} else {
+			for (UINT comp = 0; comp < 4; ++comp) {
+				const UINT w = row * 4u + comp;
+				if (w < 64)
+					mask |= UINT64{1} << w;
+			}
+		}
+	}
+	return (sawAny && mask) ? (mask & fallback) : fallback;
+}
+
+UINT64 UsedInlineWords(ID3D12ShaderReflectionConstantBuffer *block, UINT variables,
+	const void *bytes, SIZE_T size, UINT slot, UINT rangeId, std::string_view *cachedDxilDisasm = nullptr)
 {
 	UINT64 mask = 0;
 	bool anyUsed = false;
@@ -163,7 +355,18 @@ UINT64 UsedInlineWords(ID3D12ShaderReflectionConstantBuffer *block, UINT variabl
 		if (first < last)
 			mask |= (~UINT64{0} >> (64 - (last - first))) << first;
 	}
-	return anyUsed ? mask : ~UINT64{0};
+	const UINT64 fallback = anyUsed ? mask : ~UINT64{0};
+	if (!anyUsed || !bytes || !size)
+		return fallback;
+	if (Bunny::DX12CustomShaderCompile::IsDxilContainer(bytes, size)) {
+		if (cachedDxilDisasm && !cachedDxilDisasm->empty())
+			return RefineUsedInlineWordsDxil(*cachedDxilDisasm, slot, rangeId, fallback);
+		if (const auto listing = DX12DisassembleDxil({ static_cast<const uint8_t *>(bytes), size }))
+			return RefineUsedInlineWordsDxil({ listing->GetStringPointer(), listing->GetStringLength() },
+				slot, rangeId, fallback);
+		return fallback;
+	}
+	return RefineUsedInlineWordsDxbc(bytes, size, slot, fallback);
 }
 
 using NativeComputeSlots = std::map<std::pair<D3D12_DESCRIPTOR_RANGE_TYPE, UINT>, bool>;
@@ -235,6 +438,9 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 		return {};
 
 	auto program = std::make_shared<ComputeProgram>();
+	const UINT64 requiresFlags = reflection->GetRequiresFlags();
+	program->usesDynamicResourceHeap = (requiresFlags & D3D_SHADER_REQUIRES_RESOURCE_DESCRIPTOR_HEAP_INDEXING) != 0;
+	program->usesDynamicSamplerHeap = (requiresFlags & D3D_SHADER_REQUIRES_SAMPLER_DESCRIPTOR_HEAP_INDEXING) != 0;
 	auto nativeInputs = ComputeTableSlots(spec, L"compute_native_inputs");
 	auto sharedUavs = ComputeTableSlots(spec, L"compute_shared_uavs", true);
 	if (!nativeInputs || !sharedUavs)
@@ -268,7 +474,7 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 			return {};
 		if (binding.Type == D3D_SIT_SAMPLER && (!binding.BindCount || binding.BindCount == UINT_MAX)) {
 			if (program->directNativeTables || unboundedSampler ||
-				D3D12_SHVER_GET_MAJOR(shader.Version) != 6 || D3D12_SHVER_GET_MINOR(shader.Version) > 5)
+				D3D12_SHVER_GET_MAJOR(shader.Version) != 6)
 				return {};
 			unboundedSampler = binding;
 			continue;
@@ -335,7 +541,7 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 			constantWindow = limit;
 			if (block && SUCCEEDED(block->GetDesc(&desc)) && desc.Size && desc.Size <= limit) {
 				constantWindow = (desc.Size + alignment - 1) / alignment * alignment;
-				usedInlineWords = UsedInlineWords(block, desc.Variables);
+				usedInlineWords = UsedInlineWords(block, desc.Variables, bytes, size, binding.BindPoint, binding.uID);
 			}
 			if (recordingContext && desc.Size != sizeof(UINT) * 4)
 				return {};
@@ -350,9 +556,18 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 				constantWindow, usedInlineWords, layout, nativeTable, nativeVertexInput, recordingContext, sharedUav});
 		}
 	}
-	if (unboundedSampler && !DX12AppendStaticSamplerIndices({static_cast<const uint8_t *>(bytes), size},
-			*unboundedSampler, samplerRanges, program->samplers))
-		return {};
+	if (unboundedSampler) {
+		const auto samplerRes = DX12AppendStaticSamplerIndices({static_cast<const uint8_t *>(bytes), size},
+			*unboundedSampler, samplerRanges, program->samplers);
+		if (samplerRes == DX12UnboundedSamplerResult::Failed)
+			return {};
+		if (samplerRes == DX12UnboundedSamplerResult::DynamicTable) {
+			if (!program->samplers.empty())
+				return {};
+			program->dynamicSampler = DX12DynamicSamplerBinding{
+				unboundedSampler->BindPoint, (unboundedSampler->uFlags & D3D_SIF_COMPARISON_SAMPLER) != 0 };
+		}
+	}
 	if (!nativeInputs->empty() || !sharedUavs->empty() || (recordingContextSlot && !program->hasRecordingContext))
 		return {};
 	std::array<D3D12_ROOT_PARAMETER, 2> tables{};
@@ -386,8 +601,13 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 			}
 		}
 	}
+	D3D12_ROOT_SIGNATURE_FLAGS rsFlags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+	if (program->usesDynamicResourceHeap)
+		rsFlags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+	if (program->usesDynamicSamplerHeap)
+		rsFlags |= D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
 	const D3D12_ROOT_SIGNATURE_DESC rootDesc{program->directNativeTables ? static_cast<UINT>(direct.size()) : tableCount,
-		program->directNativeTables ? direct.data() : tables.data()};
+		program->directNativeTables ? direct.data() : tables.data(), 0, nullptr, rsFlags};
 	ComPtr<ID3DBlob> serialized;
 	if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr)) ||
 		FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
@@ -3752,14 +3972,36 @@ std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12D
 		return {};
 	const UINT argumentBytes = stride * count;
 	auto *list = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(commandList));
-	if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || session.writtenBuffers.empty())
+	if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
 		return {};
-	const auto key = SnapshotKey(DX12ComputeResourceRef::Capture(name).name);
+	const auto resolvedRef = DX12ComputeResourceRef::Capture(name);
+	const auto key = SnapshotKey(resolvedRef.name);
+	DX12ComputeBufferSource source{};
 	const auto entry = session.writtenBuffers.find(key);
-	if (entry == session.writtenBuffers.end() || !entry->second->unconditionalWrite ||
-		FindBufferSnapshot(RecordingSnapshots(list, false), key, &session))
-		return {};
-	const auto &written = entry->second;
+	if (entry != session.writtenBuffers.end()) {
+		if (!entry->second->unconditionalWrite ||
+			FindBufferSnapshot(RecordingSnapshots(list, false), key, &session))
+			return {};
+		source = { entry->second->view, entry->second->state };
+	} else {
+		// Cross-command-list GPU indirect arguments: disallow uninitialized recording-scoped buffers,
+		// while allowing published command-list buffers, persistent UAVs, or upload buffers.
+		DX12ComputeBufferSnapshot localView;
+		bool publishToLaterDraws = false;
+		bool fullWrite = false;
+		if (RecordingBufferLayout(resolvedRef.name, true, localView, publishToLaterDraws, fullWrite)) {
+			const auto *st = DX12CommandListRuntime::GetStatePtrFast(list);
+			const auto *published = (publishToLaterDraws && st && st->recordingComputeResources) ?
+				FindPublishedRecordingBuffer(*st->recordingComputeResources, key) : nullptr;
+			if (!published || !*published)
+				return {};
+			source = { (*published)->view, (*published)->state };
+		} else {
+			if (!ResolveComputeBufferSource(device, resolvedRef.name, RecordingSnapshots(list, false), session, source) ||
+				!source.view.resource)
+				return {};
+		}
+	}
 	auto *storage = RecordingResources(list);
 	if (!storage)
 		return {};
@@ -3783,7 +4025,7 @@ std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12D
 	if (indexed)
 		draw->bounds = storage->indexedDrawBounds;
 	DX12InternalReplayScope replay;
-	DX12ComputeBufferSource source{written->view, written->state};
+	ID3D12Resource *sourceRes = source.view.resource.Get();
 	source.view.resource = DX12WrapperRuntimeUtils::UnwrapResource(source.view.resource.Get());
 	auto &page = indexed ? storage->indexedDrawArguments : storage->drawArguments;
 	if (!page.Capture(list, std::move(source), byteOffset, argumentBytes + countBytes, *draw, indexed && !maxCount))
@@ -3795,7 +4037,7 @@ std::shared_ptr<const DX12IndirectCommand::Draw> DX12CaptureIndirectDraw(ID3D12D
 	draw->maxCount = count;
 	if (maxCount)
 		draw->countOffset = draw->offset + argumentBytes;
-	Retain(list, session, written->view.resource.Get());
+	Retain(list, session, sourceRes);
 	Retain(list, session, draw->arguments.Get());
 	Retain(list, session, draw->signature.Get());
 	return draw;
@@ -5200,8 +5442,20 @@ public:
 			return true;
 		}
 		DX12ComputeBufferSource source;
-		if (!GetBufferCopyState(list, allocation, source.state))
-			return false;
+		if (!GetBufferCopyState(list, allocation, source.state)) {
+			// Unknown default-heap state on short-tail root CBV: copy in-state via Root CBV compute shader.
+			const UINT paddedBytes = static_cast<UINT>((bytes + alignment - 1) / alignment * alignment);
+			DX12DispatchBuffer blit;
+			if (!blit.PrepareRootCbvBlit(device, resource, address, static_cast<UINT>(bytes), paddedBytes))
+				return false;
+			slot.cbv = blit.descriptor;
+			slot.resource = blit.buffer;
+			slot.workingRead = true;
+			slot.initialState = blit.state;
+			slot.readState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+			copies.push_back(std::move(blit));
+			return true;
+		}
 		source.view = {resource, bytes, 0, DXGI_FORMAT_UNKNOWN, allocation.resourceOffset};
 		return PrepareSource({}, source, slot, false, false);
 	}
@@ -5220,6 +5474,14 @@ public:
 			buffer.RecordCopy(list);
 			Retain(list, session, buffer.copy.view.resource.Get());
 			Retain(list, session, buffer.zero.Get());
+			if (buffer.rootBlitter) {
+				Retain(list, session, buffer.rootBlitter->cbvRoot.Get());
+				Retain(list, session, buffer.rootBlitter->cbvPipeline.Get());
+				Retain(list, session, buffer.rootBlitter->srvRoot.Get());
+				Retain(list, session, buffer.rootBlitter->srvPipeline.Get());
+				Retain(list, session, buffer.rootBlitter->uavRoot.Get());
+				Retain(list, session, buffer.rootBlitter->uavPipeline.Get());
+			}
 		}
 	}
 
@@ -5228,7 +5490,7 @@ public:
 		// A closed list can be replayed with new game data.
 		for (const auto &buffer : copies)
 			if (buffer.state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-				after.push_back(Transition(buffer.buffer.Get(), buffer.state, D3D12_RESOURCE_STATE_COPY_DEST));
+				after.push_back(Transition(buffer.buffer.Get(), buffer.state, buffer.StagingResetState()));
 	}
 
 	void WriteBackOutputs(ID3D12GraphicsCommandList *list) const
@@ -5270,8 +5532,19 @@ private:
 		// byte origin on each replay when a table descriptor cannot express it.
 		DX12ComputeBufferSource source;
 		if (!GetBufferCopyState(list, allocation, source.state,
-			write ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
-			return false;
+			write ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) {
+			// Unknown default-heap state on non-whole-element root SRV/UAV: copy in-state via Root SRV/UAV compute shader.
+			const UINT64 copyBytes = elements * stride;
+			if (!copyBytes || copyBytes > UINT_MAX)
+				return false;
+			DX12DispatchBuffer blit;
+			if (!blit.PrepareRootViewBlit(device, resource, resource->GetGPUVirtualAddress() + offset,
+					static_cast<UINT>(copyBytes), write))
+				return false;
+			slot.resource = blit.buffer;
+			copies.push_back(std::move(blit));
+			return true;
+		}
 		source.view = {resource, elements * stride, stride, slot.format, offset};
 		DX12DispatchBuffer copy;
 		if (!copy.PrepareViewCopy(device, std::move(source), write))
@@ -5715,12 +5988,26 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	}
 
 	DX12ComputeSamplerTable samplers;
-	if (!program->samplers.empty()) {
+	bool bindSamplerTableParam = false;
+	if (program->dynamicSampler) {
+		if (!samplers.PrepareDirectDynamic(device, *state, gameViews.Root(*state), *program->dynamicSampler))
+			return false;
+		bindSamplerTableParam = true;
+		DX12RetainRecordedPipelineObject(list, state, samplers.heap);
+	} else if (!program->samplers.empty()) {
 		if (!samplers.Prepare(device, *state, gameViews.Root(*state), program->samplers))
 			return false;
+		bindSamplerTableParam = true;
 		DX12RetainRecordedPipelineObject(list, state, samplers.heap);
 		if (!samplers.live.empty())
 			DX12RetainRecordedPipelineObject(list, state, state->samplerHeap);
+	} else if (program->usesDynamicSamplerHeap && state->samplerHeap) {
+		samplers.heap = state->samplerHeap;
+		DX12RetainRecordedPipelineObject(list, state, samplers.heap);
+	}
+	if (program->usesDynamicResourceHeap && !heap && state->cbvSrvUavHeap) {
+		heap = state->cbvSrvUavHeap;
+		DX12RetainRecordedPipelineObject(list, state, heap);
 	}
 	bindingLock.unlock();
 	DX12ModFlushDrawSrvReplacement(list);
@@ -5821,10 +6108,11 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		list->SetDescriptorHeaps(heap && samplers.heap ? 2 : 1, heap ? heaps : heaps + 1);
 	list->SetComputeRootSignature(DX12WrapperRuntimeUtils::UnwrapRootSignature(program->root.Get()));
 	list->SetPipelineState(DX12WrapperRuntimeUtils::UnwrapPipelineState(program->pipeline.Get()));
-	if (heap)
+	const bool hasResourceTableParam = !program->bindings.empty();
+	if (hasResourceTableParam && heap)
 		list->SetComputeRootDescriptorTable(0, gpu);
-	if (samplers.heap)
-		list->SetComputeRootDescriptorTable(heap ? 1 : 0, samplers.gpu);
+	if (bindSamplerTableParam && samplers.heap)
+		list->SetComputeRootDescriptorTable(hasResourceTableParam ? 1 : 0, samplers.gpu);
 	const bool tracing = DX12Mcp::Tracing.load(std::memory_order_relaxed);
 	if (tracing) {
 		DX12Mcp::Record(DX12Mcp::Operation::Pipeline, list,

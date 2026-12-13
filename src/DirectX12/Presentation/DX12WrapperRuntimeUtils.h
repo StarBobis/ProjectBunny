@@ -860,6 +860,15 @@ public:
 				DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
 			DX12_PROF_COUNT("FastForward");
+			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
+			if (runtimeState && !DX12InternalReplayState::IsActive() &&
+				runtimeState->boundReplacement && runtimeState->boundReplacement->augmentedRootSignature) {
+				DX12InternalReplayScope replay;
+				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
+					runtimeState->boundReplacement->augmentedRootSignature.Get(),
+					runtimeState->boundReplacement->iniParamsRootParam,
+					runtimeState->boundReplacement->iniParamsIsBuffer, false);
+			}
 			if (original)
 				original(commandList, vertexCountPerInstance, instanceCount,
 					startVertexLocation, startInstanceLocation);
@@ -933,6 +942,15 @@ public:
 				DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
 			DX12_PROF_COUNT("FastForward");
+			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
+			if (runtimeState && !DX12InternalReplayState::IsActive() &&
+				runtimeState->boundReplacement && runtimeState->boundReplacement->augmentedRootSignature) {
+				DX12InternalReplayScope replay;
+				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
+					runtimeState->boundReplacement->augmentedRootSignature.Get(),
+					runtimeState->boundReplacement->iniParamsRootParam,
+					runtimeState->boundReplacement->iniParamsIsBuffer, false);
+			}
 			if (original)
 				original(commandList, indexCountPerInstance, instanceCount,
 					startIndexLocation, baseVertexLocation, startInstanceLocation);
@@ -992,6 +1010,15 @@ public:
 		if (!(dispatchFlags & (DX12HotPathState::MASK_DISPATCH_WORK |
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
 			DX12_PROF_COUNT("FastForward");
+			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
+			if (runtimeState && !DX12InternalReplayState::IsActive() &&
+				runtimeState->boundReplacement && runtimeState->boundReplacement->augmentedRootSignature) {
+				DX12InternalReplayScope replay;
+				shaderFixRoot.emplace().Bind(commandList, *runtimeState,
+					runtimeState->boundReplacement->augmentedRootSignature.Get(),
+					runtimeState->boundReplacement->iniParamsRootParam,
+					runtimeState->boundReplacement->iniParamsIsBuffer, true);
+			}
 			if (original)
 				original(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			else
@@ -1025,6 +1052,16 @@ public:
 		ID3D12Resource *unwrappedCountBuffer = UnwrapResource(countBuffer);
 		ID3D12CommandSignature *unwrappedCommandSignature = UnwrapCommandSignature(commandSignature);
 		const auto issueGame = [&] {
+			std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
+			if (!DX12InternalReplayState::IsActive() && state.boundReplacement &&
+				state.boundReplacement->augmentedRootSignature) {
+				DX12InternalReplayScope replay;
+				shaderFixRoot.emplace().Bind(commandList, state,
+					state.boundReplacement->augmentedRootSignature.Get(),
+					state.boundReplacement->iniParamsRootParam,
+					state.boundReplacement->iniParamsIsBuffer,
+					type == DrawCall::DispatchIndirect);
+			}
 			DX12ExecuteIndirectRuntime::Execute(
 				commandList,
 				unwrappedCommandSignature,
@@ -1055,12 +1092,14 @@ public:
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDispatch)) {
 				const auto *decision = DX12CommandListRuntime::EnsureDispatchDecision(&state, true,
 					(flags & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0);
-				if (decision && decision->commands && !decision->hasShaderOverrideSkip) {
+				if (decision && decision->commands) {
 					const auto commands = decision->commands;
 					DX12RunIndirectDispatchCommands(*commands, commandList, state,
 						argumentBufferOffset, std::cref(issueGame));
 					return;
 				}
+				if (decision && decision->hasShaderOverrideSkip)
+					return;
 			} else if (overrides && (type == DrawCall::DrawInstancedIndirect || type == DrawCall::DrawIndexedInstancedIndirect) &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawMatch) &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawApply)) {
@@ -1068,6 +1107,22 @@ public:
 				if (decision && decision->indirectDraw && !decision->hasShaderOverrideSkip) {
 					const auto plan = decision->indirectDraw;
 					DX12RunIndirectDrawCommands(*plan, commandList, state, type, argumentBufferOffset, std::cref(issueGame));
+					return;
+				}
+				if (decision && (decision->hasShaderOverrideSkip ||
+					decision->kind != DX12CompiledDrawDecisionKind::NoopNeverMatches)) {
+					const std::function<void()> issueIndirectFn = issueGame;
+					DX12IaReplacementExecutorCallbacks callbacks;
+					callbacks.drawInstanced = DirectDrawInstanced;
+					callbacks.drawIndexedInstanced = DirectDrawIndexedInstanced;
+					callbacks.dispatch = DirectDispatch;
+					callbacks.setIndexBuffer = DirectSetIndexBuffer;
+					callbacks.setVertexBuffers = DirectSetVertexBuffers;
+					callbacks.recordReplacementDraw = DX12CommandListHookDiagnostics::RecordIaReplacementDrawExecute;
+					callbacks.recordReplacementDispatch = DX12CommandListHookDiagnostics::RecordIaReplacementDispatchExecute;
+					const DX12IaDrawInvocation draw = DX12IaDrawInvocation::ForExecuteIndirect(
+						type, argumentBufferOffset, &issueIndirectFn);
+					DX12DrawHookFlow::ExecuteHook(commandList, &state, draw, callbacks, flags);
 					return;
 				}
 			}

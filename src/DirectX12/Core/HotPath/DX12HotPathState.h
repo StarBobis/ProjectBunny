@@ -48,6 +48,7 @@ public:
 	inline static std::atomic<LONG> skipGraphicsBindings{ 1 };
 	inline static std::atomic<LONG> stateMask{ -1 };
 	inline static std::atomic<UINT64> loggedHookWorkFlags{ UINT64_MAX };
+	inline static std::atomic<bool> augmentedRootActive{ false };
 
 	// Hook entry points read their work flags from this shared word.
 	// Update publishes it from Present-time frame actions and state transitions.
@@ -93,6 +94,7 @@ public:
 	static constexpr UINT64 FLAG_TEXTURE_FILTER_HASH = 1ull << 21;
 	static constexpr UINT64 FLAG_GRAPHICS_SRV_TABLE = 1ull << 22;
 	static constexpr UINT64 FLAG_SKIN_PROBE = 1ull << 23;
+	static constexpr UINT64 FLAG_AUGMENTED_ROOT = 1ull << 24;
 	// Odd epochs mean that the stage has been observed continuously since its last activation.
 	inline static std::atomic<UINT64> iaPropertyEpoch{};
 	inline static std::atomic<UINT64> srvPropertyEpoch[2]{};
@@ -100,7 +102,7 @@ public:
 	// Combined masks allow one branch for draw or dispatch hook work.
 	static constexpr UINT64 MASK_DRAW_WORK =
 		FLAG_NEEDS_MOD_WORK | FLAG_HUNT_ENABLED |
-		FLAG_FRAME_ANALYSIS_ACTIVE | FLAG_SHADER_DUMP_ACTIVE;
+		FLAG_FRAME_ANALYSIS_ACTIVE | FLAG_SHADER_DUMP_ACTIVE | FLAG_AUGMENTED_ROOT;
 	static constexpr UINT64 MASK_DISPATCH_WORK =
 		MASK_DRAW_WORK | FLAG_PRE_SKIN_PROBE;
 
@@ -127,6 +129,7 @@ public:
 		bool storeCbv = false;
 		bool graphicsSrvProperty = false, computeSrvProperty = false, iaProperty = false;
 		bool graphicsSrvTable = false;
+		bool augmentedRoot = false;
 
 		static SourceState Capture()
 		{
@@ -161,6 +164,7 @@ public:
 			state.textureCapture = (modFlags & DX12_MOD_HOT_TEXTURE_CAPTURE) != 0;
 			state.textureFilterHash = (modFlags & DX12_MOD_HOT_TEXTURE_FILTER_HASH) != 0;
 			state.storeCbv = (modFlags & DX12_MOD_HOT_STORE_CBV) != 0;
+			state.augmentedRoot = DX12HotPathState::augmentedRootActive.load(std::memory_order_relaxed);
 			return state;
 		}
 
@@ -211,6 +215,8 @@ public:
 				flags |= FLAG_TEXTURE_FILTER_HASH;
 			if (storeCbv)
 				flags |= FLAG_STORE_CBV;
+			if (augmentedRoot)
+				flags |= FLAG_AUGMENTED_ROOT;
 			// Nested writes and refs may use a table already tracked for another
 			// feature. They must not enable new hooks or native descriptor getters.
 			if (graphicsSrvProperty || drawSrvSlotReplacement || textureCapture ||
@@ -226,7 +232,7 @@ public:
 
 		bool NeedsRecordWork() const
 		{
-			return liveReadback || skinProbe || huntEnabled || presentReplacement || customCompute || textureCapture || storeCbv || iaProperty || NeedsModDrawWork();
+			return liveReadback || skinProbe || huntEnabled || presentReplacement || customCompute || textureCapture || storeCbv || iaProperty || augmentedRoot || NeedsModDrawWork();
 		}
 
 		bool NeedsModDrawWork() const
@@ -247,7 +253,7 @@ public:
 		bool NeedsGraphicsBindingState() const
 		{
 			return NeedsHeavyTracking() || skinProbe || shaderDescriptorTrack || customCompute || dispatchBindings || textureCapture || storeCbv || graphicsSrvProperty ||
-				drawSrvSlotReplacement;
+				drawSrvSlotReplacement || augmentedRoot;
 		}
 
 		const char *ModeName() const
@@ -274,6 +280,7 @@ public:
 			FLAG_SHADER_DESCRIPTOR_TRACK | FLAG_GRAPHICS_SRV_PROPERTY |
 			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS | FLAG_TEXTURE_CAPTURE |
 			FLAG_STORE_CBV | FLAG_LIVE_READBACK | FLAG_SKIN_PROBE |
+			FLAG_AUGMENTED_ROOT |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -287,6 +294,7 @@ public:
 			flags,
 			FLAG_SHADER_DESCRIPTOR_TRACK | FLAG_GRAPHICS_SRV_PROPERTY |
 			FLAG_STORE_CBV | FLAG_LIVE_READBACK |
+			FLAG_AUGMENTED_ROOT |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -296,9 +304,11 @@ public:
 		// DX11-style Mod matching for graphics texture replacement only needs the
 		// live descriptor heaps/tables/root signature. Outside capture/debug, the
 		// only graphics root values that still matter are root descriptors for
-		// descriptor-triggered Mod lookups; root constants remain capture-only.
+		// descriptor-triggered Mod lookups; root constants remain capture-only
+		// unless an augmented root signature must replay them.
 		return HasAnyFlag(
 			flags,
+			FLAG_AUGMENTED_ROOT |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}
@@ -319,6 +329,7 @@ public:
 			FLAG_CUSTOM_COMPUTE | FLAG_DISPATCH_BINDINGS | FLAG_COMPUTE_SRV_PROPERTY |
 			FLAG_PRE_SKIN_PROBE |
 			FLAG_PRE_SKIN_BINDING_TRACK |
+			FLAG_AUGMENTED_ROOT |
 			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE);
 	}

@@ -1932,25 +1932,32 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	gameList->ExecuteIndirect(drawSig.Get(), 1, indirectArgs.Get(), 16, indirectArgs.Get(), 100);
 	expectIndirect(5, 5, 16);
 
-	// An unsupported stage, even an otherwise empty root or an unreachable
-	// post child, vetoes the entire chain. Never apply its skip to the GPU.
-	const auto rejectedDraw = [&](LONG x, const char *vsCommands, const char *extra, UINT maximum) {
+	// Non-scalar graphics roots decline the scalar-only indirect fast path and
+	// execute through the full graphics draw path (including resource bindings and skip).
+	const auto fullIndirectDraw = [&](LONG x, const char *vsCommands, const char *extra, UINT maximum) {
 		indirectRules(vsCommands, extra);
+		{
+			auto probe = std::make_unique<DX12SimulateContext>();
+			probe->pipelineState = DX12WrapperRuntimeUtils::UnwrapPipelineState(eagerPipeline.Get());
+			DX12CommandListRuntime::CompileDrawDecision(probe.get(), true);
+			Require(probe->drawDecision.indirectDraw == nullptr,
+				"non-scalar graphics roots stay off the scalar-only indirect fast path");
+		}
 		for (const auto *key : {L"$iv", L"$ip", L"$ir", L"$ipost"})
 			Vm::SetGlobal(key, -1);
 		clipIndirect(x);
 		gameList->ExecuteIndirect(drawSig.Get(), maximum, indirectArgs.Get(), 16, nullptr, 0);
-		for (const auto *key : {L"$iv", L"$ip", L"$ir", L"$ipost"})
-			Require(vm.Evaluate(key) == -1, "a single unsupported graphics root rejects all indirect scalar work");
+		Require(vm.Evaluate(L"$ip") != -1 && vm.Evaluate(L"$ir") != -1 && vm.Evaluate(L"$ipost") != -1,
+			"full indirect draw path executes graphics commands");
 	};
-	rejectedDraw(6, "ps-t0=null", "", 1);
-	rejectedDraw(2, "$iv=1", "[ShaderRegexUnsafe]\nshader_model=ps_5_0\nif 0\npost run=CommandListUnsafe\nendif\n"
+	fullIndirectDraw(6, "ps-t0=null", "", 1);
+	fullIndirectDraw(2, "$iv=1", "[ShaderRegexUnsafe]\nshader_model=ps_5_0\nif 0\npost run=CommandListUnsafe\nendif\n"
 		"[CommandListUnsafe]\npost handling=abort\n", 0);
-	rejectedDraw(2, "$iv=cs", "", 0);
-	rejectedDraw(2, "if 0\npost $iv=ps-t0\nendif", "", 0);
-	rejectedDraw(2, "run=CommandListBadScope", "[CommandListBadScope]\nif 0\nlocal $hidden=3\nelse\npre $hidden=7\nendif\n", 0);
-	rejectedDraw(2, "$iv=random(1)", "", 0);
-	rejectedDraw(7, "handling=skip", "", 1);
+	fullIndirectDraw(2, "$iv=cs", "", 0);
+	fullIndirectDraw(2, "if 0\npost $iv=ps-t0\nendif", "", 0);
+	fullIndirectDraw(2, "run=CommandListBadScope", "[CommandListBadScope]\nif 0\nlocal $hidden=3\nelse\npre $hidden=7\nendif\n", 0);
+	fullIndirectDraw(2, "$iv=random(1)", "", 0);
+	fullIndirectDraw(7, "handling=skip", "", 1);
 	clipIndirect(8);
 	gameList->DrawInstanced(3, 1, 0, 0);
 	finish(indirectGame);
@@ -1958,7 +1965,7 @@ void TestGameGraphicsShaders(ID3D12Device *device, ID3D12CommandQueue *queue,
 	writeArgs();
 	constexpr UINT nativeGreen = 0xff00ff00;
 	Require(submit(indirectGame) == std::array<UINT,width>{nativeGreen,nativeGreen,0,0,nativeGreen,
-		nativeGreen,nativeGreen,nativeGreen,0}, "native draw/indexed pixels, zero counts, fallback and direct skip survive reload");
+		nativeGreen,nativeGreen,0,0}, "native draw/indexed pixels, zero counts, indirect skip and direct skip survive reload");
 	LoadPresentFixture(ini, "");
 	for (const auto *name : {L"main.ini", L"ordered.ini", L"custom-vs.hlsl", L"caller-red.cso", L"pre.hlsl", L"post.hlsl", L"line.hlsl", L"point.hlsl",
 		L"strip.hlsl", L"coverage.hlsl", L"line-mode.hlsl", L"line-clear.hlsl", L"present-line.hlsl", L"outside-vs.hlsl", L"inclined.hlsl", L"green.hlsl", L"visible.ib", L"degenerate.ib", L"vertex-colors.hlsl",

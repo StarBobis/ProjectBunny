@@ -263,18 +263,24 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 
 | 键 | 取值 | 说明 |
 | --- | --- | --- |
-| `vs` / `hs` / `ds` / `gs` / `ps` / `cs` | 着色器文件路径（`.hlsl`/`.cso`/`.dxil`/`.bin`） | 每个阶段一个文件；图形支持独立 Present（`vs`+`ps`）、游戏绘制（`vs`+`ps`）与 `scope = caller`（单 `ps`）；计算支持 `cs`。 |
-| `scope` | `caller` | 在游戏绘制中沿用调用者 VS、输入布局与根签名，仅替换 PS 与显式渲染状态。 |
-| `blend` / `alpha` | `disable`、3 项或 6 项 `blend`；独立 `alpha = op src dst`（需紧随 `blend =`） | 渲染目标混合。 |
+| `vs` / `hs` / `ds` / `gs` / `ps` / `cs` | 着色器文件路径（`.hlsl`/`.cso`/`.dxil`/`.bin`）或 `null` | 每个阶段一个文件；图形支持独立 Present 与游戏绘制的 5 阶段任意组合（`vs`/`hs`/`ds`/`gs`/`ps`）、单阶段覆写（继承其余调用者阶段）、`ps = null`（仅深度/流输出）与 `scope = caller`；计算支持 `cs`。 |
+| `scope` | `caller` | 在游戏绘制中沿用调用者未覆写阶段、输入布局与根签名，并叠加显式着色器与渲染状态。 |
+| `blend` / `blend[0..7]` / `alpha` / `alpha[0..7]` / `mask` / `mask[0..7]` | `disable`、3 项或 6 项 `blend`；`alpha = op src dst`；`mask = r\|g\|b\|a\|all\|none\|0x0..0xF` | 全局或逐渲染目标混合与颜色写掩码（设置任一 `blend[N]`/`alpha[N]`/`mask[N]` 自动开启 `IndependentBlendEnable`）。 |
+| `blend_state_merge` / `depth_stencil_state_merge` | 布尔表达式 | 开启时仅覆写显式声明的混合/深度模板字段，未指定字段继承调用者管线；关闭时未指定字段重置为 D3D12 默认值。 |
+| `depth` / `stencil` | 预设速记（如 `depth = off\|on\|read\|write`、`stencil = off\|on`） | 深度/模板状态快捷预设，可与细粒度 `depth_*`/`stencil_*` 组合。 |
+| `sampler` | 采样器描述（过滤/寻址/比较模式） | 为独立图形元素定制动态采样器（替代默认线性 clamp）。 |
+| `so_decl` / `stream_output` / `so_stride` / `so_rasterized_stream` | 流输出语义声明（如 `0:TEXCOORD0.xyzw; 0:POSITION.xyz`）、步长与光栅化流号 | 配置图形管线 Stream Output 声明，配合 `so0`–`so3` 将顶点/几何阶段输出直接写入命名缓冲（必要时自动增强 `ALLOW_STREAM_OUTPUT` 根签名）。 |
 | `blend_factor[0]`–`blend_factor[3]` | 有限浮点数 | 游戏绘制与 `scope = caller` 中调用 `OMSetBlendFactor` 并恢复原值；独立 Present 不应用。 |
 | `alpha_to_coverage` / `sample_mask` | 布尔表达式 / 十六进制掩码 | 覆盖采样掩码与 Alpha-to-Coverage。 |
 | `fill` / `cull` / `front` | 枚举（支持 `D3D11_*` 前缀） | 光栅化填充、剔除与正面绕序。 |
 | `depth_clip_enable`、`multisample_enable`、`antialiased_line_enable`、`scissor_enable`、`rasterizer_state_merge`、`depth_bias`、`slope_scaled_depth_bias`、`depth_bias_clamp` | 加载期表达式 | 深度裁剪、线条光栅化模式、动态裁剪矩形放宽/恢复与静态深度偏移（动态深度偏移管线会跳过冲突覆盖）。 |
-| `depth_enable`、`depth_write_mask`、`depth_func`、`stencil_enable`、`stencil_read_mask`、`stencil_write_mask`、`stencil_front`、`stencil_back`、`stencil_ref` | 枚举 / 掩码 / 加载期表达式 | 游戏绘制与 `scope = caller` 的深度模板覆盖（裸 `depth =` / `stencil =` 仅记录不消费）。 |
-| `topology` | 图元拓扑枚举 | 独立 Present 默认 `TriangleList`；游戏绘制省略时沿用游戏拓扑。 |
-| `o0` – `o7` | `bb` / `set_viewport bb` | 独立 Present 仅接受 `o0 = bb` / `o0 = set_viewport bb`（拒绝 `od`）。 |
+| `depth_enable`、`depth_write_mask`、`depth_func`、`stencil_enable`、`stencil_read_mask`、`stencil_write_mask`、`stencil_front`、`stencil_back`、`stencil_ref` | 枚举 / 掩码 / 加载期表达式 | 游戏绘制与 `scope = caller` 的深度模板覆盖。 |
+| `topology` | 图元拓扑枚举 | 独立 Present 默认 `TriangleList`；游戏绘制省略时沿用游戏拓扑（支持 `1..32_control_point_patch_list` 等曲面细分拓扑）。 |
+| `o0` – `o7` / `oD` / `so0` – `so3` | `bb` / `set_viewport bb` / 命名 RTV/DSV/SO 资源 / `null` | 多渲染目标、深度模板与流输出绑定及自动恢复。 |
 | `max_executions_per_frame` | 非负整数 | 单帧跨入口共享的最大调用次数（`0` 不限），可用 `reset_per_frame_limits` 重置。 |
 | `compute_native_inputs`、`compute_recording_context`、`compute_shared_uavs`、`compute_ini_params` | 计算专用配置 | 独立 CS 原生只读槽直读、录制帧/渲染序号上下文、跨列表共享 UAV 与局部 `IniParams`。 |
+
+此外，在游戏自有图形/计算 PSO 经 `ShaderFixes` 替换且声明了 `IniParams`（默认 `t120` 或 `[Rendering] ini_params` 配置槽位的 `Texture1D<float4>`/`Buffer<float4>`），但游戏原始根签名未覆盖该槽位时，运行时自动派生并缓存增强根签名（镜像游戏描述符表并在绘制/派发结束后恢复原始根签名与参数）。游戏 `ExecuteIndirect`（Draw/DrawIndexed/Dispatch）除标量快路径外，完整支持 SRV/CBV/UAV/IA 资源覆写与自动恢复、`handling = skip`/`abort`、`CheckTextureOverride`、跨命令列表 GPU 间接参数与增强根签名 `IniParams` 注入；游戏 CS 改绑支持无界描述符表整体镜像、短尾根 CBV 的未知默认堆位块传输复制（精确字节零填充）、向量分量级内联根常量掩码、非整元素根 SRV/UAV 位块传输，以及 SM 6.6 `SamplerDescriptorHeap[]` 动态无界采样器继承。
 
 独立 Present、游戏绘制和独立 CS 均完整解释元素内的条件分支、多条绘制/派发与局部/全局变量；Present 覆盖层单帧最多回放 64 个元素。
 

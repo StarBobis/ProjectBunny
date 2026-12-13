@@ -13,9 +13,9 @@ draw = 3, 0
 run = CustomShaderDraw
 ```
 
-需提供实际 HLSL；两个文件入口均为 `main`，当前图形路径分别编译为 `vs_6_0`、`ps_6_0`，两阶段都必须可用。部署编译器时保留配套的 `dxcompiler.dll` 与 `dxil.dll`。
+图形自定义元素支持全 5 个图形阶段（`vs`、`hs`、`ds`、`gs`、`ps`）任意组合、单阶段覆写（在游戏绘制中未指定的阶段继承调用者管线）以及 `ps = null`（配合深度或流输出使用）。着色器可以是 `.hlsl`、`.cso`、`.dxil` 或 `.bin`，`.hlsl` 默认入口为 `main`。部署编译器时保留配套的 `dxcompiler.dll` 与 `dxil.dll`。
 
-共享图形根签名提供 space 0 的 t0–t127 与 s0 线性 clamp 采样器。IniParams 默认占用 `t120`。如要把参数移到 `t31`，在 `[Rendering]` 下设置 `ini_params = 31`，在 VS 或 PS 中声明 `Texture1D<float4> IniParams : register(t31);`。按 F10 重载后，`ps-t120` 可绑定普通纹理。负数关闭自动绑定，支持的槽位为 0–127。默认深度和模板关闭，输出单个非 MSAA 颜色目标。不能把游戏的整套根签名或 DX11 管线合并规则作为隐含前提。
+独立图形路径根据反射布局支持多寄存器空间与显式 CBV/UAV/SRV/自定义采样器（默认提供 `s0` 线性 clamp 采样器，可用 `sampler = ...` 定制）。`IniParams` 默认占用 `t120`，可在 `[Rendering]` 下设置 `ini_params = 0..127`（负数关闭自动绑定）。对于游戏自有的图形/计算 PSO，如果通过 `ShaderFixes` 替换且着色器引用了 `IniParams`（`Texture1D<float4>` 或 `Buffer<float4>`）而游戏原根签名不含该槽位，DX12 运行时会自动派生增强根签名并注入 `IniParams`。
 
 只配置 `cs` 的自定义元素可以从带 GPU 记录上下文的替换命令列表调用。图形元素与计算元素分别创建各自的 PSO。
 
@@ -33,9 +33,14 @@ draw = 3, 0
 
 | 字段 | 值 |
 | --- | --- |
-| `vs/ps` | 当前图形路径接入的文件 |
-| `blend` | `disable`、3 项形式 `操作 源因子 目标因子`，或 6 项形式 `颜色操作 源因子 目标因子 Alpha操作 Alpha源因子 Alpha目标因子` |
-| `alpha` | 单独覆盖 Alpha 混合，格式 `操作 源因子 目标因子`（须在同节先写 `blend = ...` 后再写 `alpha = ...`） |
+| `vs/hs/ds/gs/ps` | 全 5 图形阶段着色器文件（`.hlsl`/`.cso`/`.dxil`/`.bin`）或 `ps = null`；游戏绘制中支持单阶段覆写继承其余调用者阶段 |
+| `blend` / `blend[0]`–`blend[7]` | `disable`、3 项形式 `操作 源因子 目标因子`，或 6 项形式 `颜色操作 源因子 目标因子 Alpha操作 Alpha源因子 Alpha目标因子`；指定目标索引自动启用 `IndependentBlendEnable` |
+| `alpha` / `alpha[0]`–`alpha[7]` | 单独覆盖全局或指定渲染目标的 Alpha 混合，格式 `操作 源因子 目标因子` |
+| `mask` / `mask[0]`–`mask[7]` | 颜色通道写掩码（`r`/`g`/`b`/`a`/`all`/`none` 或十六进制 `0x0`–`0xF`），可作用于全局或单个渲染目标 |
+| `blend_state_merge` / `depth_stencil_state_merge` | 布尔表达式；开启时未指定字段继承调用者混合/深度模板状态，关闭时重置为默认值 |
+| `depth` / `stencil` | 深度/模板快捷预设（如 `depth = off/on/read/write`、`stencil = off/on`），可与细粒度 `depth_*`/`stencil_*` 搭配 |
+| `sampler` | 自定义采样器描述（过滤、寻址与比较模式），用于独立图形元素 |
+| `so_decl` / `stream_output` / `so_stride` / `so_rasterized_stream` | 流输出语义声明（如 `0:TEXCOORD0.xyzw`）、步长与光栅化流索引，配合 `so0`–`so3` 捕获顶点/几何阶段输出（必要时自动增强 `ALLOW_STREAM_OUTPUT` 根签名） |
 | `blend_factor[0]`–`blend_factor[3]` | 混合常数因子（有限浮点数，对应 `OMSetBlendFactor`）；在游戏绘制与 `scope = caller` 中生效并在返回后恢复原值，独立 Present 绘制不应用 |
 | `alpha_to_coverage` | 多重采样目标使用像素着色器输出的 alpha 生成采样覆盖掩码。支持 `on`、`off` 及加载时求值的布尔表达式 |
 | `sample_mask` | 用十六进制掩码指定可写的采样，`0x` 前缀可省略。例如在 4× MSAA 下，`A` 开放采样 1 和 3，`12` 只开放采样 1 |
@@ -49,7 +54,7 @@ draw = 3, 0
 | `slope_scaled_depth_bias` | 乘以三角形最大深度斜率的浮点系数 |
 | `depth_bias_clamp` | 限制常量及斜率偏移之和。正值指定上限，负值指定下限，零表示不限幅 |
 | `topology` | point_list、line_list/strip、triangle_list/strip 及支持的邻接/patch 形式 |
-| `o0`–`o7` | 自定义元素识别的渲染目标槽。值含 `bb` 时使用后备缓冲 |
+| `o0`–`o7` / `oD` / `so0`–`so3` | 渲染目标、深度模板与流输出槽（值含 `bb` 时使用后备缓冲；支持命名 RTV/DSV/SO 资源与 `null`） |
 
 混合操作支持 add、subtract、rev_subtract、min、max；常用因子为 zero、one、src_alpha、inv_src_alpha、src_color、dest_color 及对应逆值。
 
@@ -112,7 +117,7 @@ depth_enable = on
 depth_write_mask = zero
 ```
 
-采样器和逐目标混合仍只支持部分 DX11 设置。
+独立图形与游戏绘制现均已支持逐目标混合（`blend[0..7]`/`alpha[0..7]`/`mask[0..7]`）、状态合并（`blend_state_merge`/`depth_stencil_state_merge`）、自定义采样器（`sampler`）、5 阶段图形管线、单阶段覆盖与 Stream Output（`so_decl` + `so0`–`so3`）。
 
 ## 沿用调用者的图形管线
 

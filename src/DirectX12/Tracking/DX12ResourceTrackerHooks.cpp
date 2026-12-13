@@ -250,7 +250,8 @@ void DX12ResourceTrackerHookRuntime::RecordCreatedRootSignature(
 {
 	if (FAILED(hr) || !blob || !blobLength || !rootSignature || !*rootSignature)
 		return;
-	if (DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed) && blobLength <= UINT_MAX) {
+	if ((DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed) || blobLength <= 64 * 1024) &&
+		blobLength <= UINT_MAX) {
 		Microsoft::WRL::ComPtr<ID3D12RootSignature> native;
 		if (SUCCEEDED(static_cast<IUnknown *>(*rootSignature)->QueryInterface(IID_PPV_ARGS(&native))))
 			native->SetPrivateData(DX12DirectDraw::NativeRootBlob, static_cast<UINT>(blobLength), blob);

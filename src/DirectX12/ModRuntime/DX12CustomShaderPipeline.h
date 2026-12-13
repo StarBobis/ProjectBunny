@@ -35,6 +35,35 @@ struct DX12ExtendedPipelineOverrides {
 	bool stencilReadMask = false;
 	bool stencilWriteMask = false;
 	bool resetDepthBounds = false;
+	bool renderTargetsChanged = false;
+	bool streamOutputChanged = false;
+};
+
+struct DX12StandaloneRootLayout {
+	bool extended = false;
+	bool allowStreamOutput = false;
+	bool allowInputLayout = true;
+	DX12CustomShaderSamplerMode samplerMode = DX12CustomShaderSamplerMode::Default;
+	// Descriptor table slots:
+	// [0..127]  = space 0 SRVs t0..t127
+	// [128..141] = space 0 CBVs b0..b13 (if hasCbv)
+	// [142..149] = space 0 UAVs u0..u7  (if hasUav)
+	// Extra ranges for non-zero spaces (space > 0):
+	struct ExtraRange {
+		D3D12_DESCRIPTOR_RANGE_TYPE type = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		UINT baseRegister = 0;
+		UINT count = 0;
+		UINT space = 0;
+		UINT tableOffset = 0;
+	};
+	bool hasCbv = false;
+	bool hasUav = false;
+	UINT cbvBaseOffset = 128;
+	UINT uavBaseOffset = 142;
+	UINT totalDescriptors = 128;
+	UINT samplerCount = 1;
+	UINT comparisonSamplerMask = 0;
+	std::vector<ExtraRange> extraRanges;
 };
 
 class DX12CustomShaderPipelineAssembler
@@ -106,6 +135,120 @@ public:
 		desc.NumStaticSamplers = 1;
 		desc.pStaticSamplers = &sampler;
 		desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+		return sSerialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, signature, errorBlob);
+	}
+
+	static HRESULT SerializeCustomRootSignature(
+		const DX12StandaloneRootLayout &layout, ID3DBlob **signature, ID3DBlob **errorBlob)
+	{
+		if (!signature)
+			return E_INVALIDARG;
+		*signature = nullptr;
+		if (errorBlob)
+			*errorBlob = nullptr;
+		static HMODULE sD3D12Module = LoadLibraryW(L"d3d12.dll");
+		using SerializeRootSignatureFn = HRESULT(WINAPI *)(
+			const D3D12_ROOT_SIGNATURE_DESC *,
+			D3D_ROOT_SIGNATURE_VERSION,
+			ID3DBlob **,
+			ID3DBlob **);
+		static SerializeRootSignatureFn sSerialize =
+			sD3D12Module ?
+				reinterpret_cast<SerializeRootSignatureFn>(
+					GetProcAddress(sD3D12Module, "D3D12SerializeRootSignature")) :
+				nullptr;
+		if (!sSerialize)
+			return E_NOINTERFACE;
+
+		std::vector<D3D12_DESCRIPTOR_RANGE> ranges;
+		D3D12_DESCRIPTOR_RANGE srvRange{};
+		srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		srvRange.NumDescriptors = kTableRegisterCount;
+		srvRange.BaseShaderRegister = kTableBaseRegister;
+		srvRange.RegisterSpace = 0;
+		srvRange.OffsetInDescriptorsFromTableStart = 0;
+		ranges.push_back(srvRange);
+
+		if (layout.hasCbv) {
+			D3D12_DESCRIPTOR_RANGE cbvRange{};
+			cbvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+			cbvRange.NumDescriptors = 14;
+			cbvRange.BaseShaderRegister = 0;
+			cbvRange.RegisterSpace = 0;
+			cbvRange.OffsetInDescriptorsFromTableStart = layout.cbvBaseOffset;
+			ranges.push_back(cbvRange);
+		}
+		if (layout.hasUav) {
+			D3D12_DESCRIPTOR_RANGE uavRange{};
+			uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+			uavRange.NumDescriptors = 8;
+			uavRange.BaseShaderRegister = 0;
+			uavRange.RegisterSpace = 0;
+			uavRange.OffsetInDescriptorsFromTableStart = layout.uavBaseOffset;
+			ranges.push_back(uavRange);
+		}
+		for (const auto &extra : layout.extraRanges) {
+			D3D12_DESCRIPTOR_RANGE r{};
+			r.RangeType = extra.type;
+			r.NumDescriptors = extra.count;
+			r.BaseShaderRegister = extra.baseRegister;
+			r.RegisterSpace = extra.space;
+			r.OffsetInDescriptorsFromTableStart = extra.tableOffset;
+			ranges.push_back(r);
+		}
+
+		D3D12_ROOT_PARAMETER parameter{};
+		parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		parameter.DescriptorTable.NumDescriptorRanges = static_cast<UINT>(ranges.size());
+		parameter.DescriptorTable.pDescriptorRanges = ranges.data();
+		parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+		const UINT samplerCount = (std::max)(1u, (std::min)(16u, layout.samplerCount));
+		std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
+		samplers.reserve(samplerCount);
+		for (UINT s = 0; s < samplerCount; ++s) {
+			const bool comparison = (layout.comparisonSamplerMask & (1u << s)) != 0;
+			D3D12_STATIC_SAMPLER_DESC sampler{};
+			switch (layout.samplerMode) {
+			case DX12CustomShaderSamplerMode::Point:
+				sampler.Filter = comparison ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT : D3D12_FILTER_MIN_MAG_MIP_POINT;
+				sampler.MaxAnisotropy = 1;
+				break;
+			case DX12CustomShaderSamplerMode::Anisotropic:
+				sampler.Filter = comparison ? D3D12_FILTER_COMPARISON_ANISOTROPIC : D3D12_FILTER_ANISOTROPIC;
+				sampler.MaxAnisotropy = 16;
+				break;
+			case DX12CustomShaderSamplerMode::Linear:
+			case DX12CustomShaderSamplerMode::Default:
+			default:
+				sampler.Filter = comparison ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+				sampler.MaxAnisotropy = 16;
+				break;
+			}
+			sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+			sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+			sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+			sampler.ComparisonFunc = comparison ? D3D12_COMPARISON_FUNC_LESS_EQUAL : D3D12_COMPARISON_FUNC_ALWAYS;
+			sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+			sampler.MinLOD = 0.0f;
+			sampler.MaxLOD = D3D12_FLOAT32_MAX;
+			sampler.ShaderRegister = s;
+			sampler.RegisterSpace = 0;
+			sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+			samplers.push_back(sampler);
+		}
+
+		D3D12_ROOT_SIGNATURE_DESC desc{};
+		desc.NumParameters = 1;
+		desc.pParameters = &parameter;
+		desc.NumStaticSamplers = static_cast<UINT>(samplers.size());
+		desc.pStaticSamplers = samplers.data();
+		desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+		if (layout.allowInputLayout)
+			desc.Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+		if (layout.allowStreamOutput)
+			desc.Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
 
 		return sSerialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, signature, errorBlob);
 	}
@@ -210,11 +353,68 @@ public:
 		return depth;
 	}
 
+	static void ApplyBlendSlotOverride(
+		const DX12CustomShaderBlendSlot &slot, bool hasBlend, bool blendDisabled, bool hasAlpha,
+		std::optional<unsigned> writeMask, D3D12_RENDER_TARGET_BLEND_DESC &target)
+	{
+		if (hasBlend) {
+			target.BlendEnable = slot.enabled && !blendDisabled;
+			if (target.BlendEnable) {
+				target.LogicOpEnable = FALSE;
+				target.SrcBlend = MapBlendFactor(slot.src);
+				target.DestBlend = MapBlendFactor(slot.dst);
+				target.BlendOp = MapBlendOp(slot.op);
+				if (hasAlpha || target.BlendOpAlpha == 0) {
+					target.SrcBlendAlpha = MapBlendFactor(slot.alphaSrc);
+					target.DestBlendAlpha = MapBlendFactor(slot.alphaDst);
+					target.BlendOpAlpha = MapBlendOp(slot.alphaOp);
+				}
+			}
+		} else if (hasAlpha) {
+			if (!target.BlendEnable) {
+				target.BlendEnable = TRUE;
+				target.LogicOpEnable = FALSE;
+				if (target.BlendOp == 0) {
+					target.SrcBlend = D3D12_BLEND_ONE;
+					target.DestBlend = D3D12_BLEND_ZERO;
+					target.BlendOp = D3D12_BLEND_OP_ADD;
+				}
+			}
+			target.SrcBlendAlpha = MapBlendFactor(slot.alphaSrc);
+			target.DestBlendAlpha = MapBlendFactor(slot.alphaDst);
+			target.BlendOpAlpha = MapBlendOp(slot.alphaOp);
+		}
+		if (writeMask.has_value())
+			target.RenderTargetWriteMask = static_cast<UINT8>(*writeMask & 0xFu);
+	}
+
+	static bool IsRecognizedCallerStateKey(const std::wstring &key)
+	{
+		unsigned rtIdx = 0;
+		if (DX12CustomShaderElementParser::ParseRtIndexedKey(key, L"blend", &rtIdx) ||
+			DX12CustomShaderElementParser::ParseRtIndexedKey(key, L"alpha", &rtIdx) ||
+			DX12CustomShaderElementParser::ParseRtIndexedKey(key, L"mask", &rtIdx))
+			return true;
+		return key == L"scope" || key == L"fill" || key == L"cull" || key == L"front" ||
+			key == L"depth_enable" || key == L"stencil_enable" || key == L"depth_write_mask" || key == L"depth_func" ||
+			key == L"stencil_read_mask" || key == L"stencil_write_mask" ||
+			key == L"stencil_front" || key == L"stencil_back" || key == L"stencil_ref" ||
+			key == L"depth" || key == L"stencil" ||
+			key == L"blend" || key == L"alpha" || key == L"mask" ||
+			key == L"alpha_to_coverage" || key == L"independent_blend_enable" || key == L"sample_mask" ||
+			key == L"depth_clip_enable" || key == L"depth_bias" || key == L"depth_bias_clamp" ||
+			key == L"slope_scaled_depth_bias" || key == L"multisample_enable" || key == L"antialiased_line_enable" ||
+			key == L"scissor_enable" || key == L"rasterizer_state_merge" ||
+			key == L"blend_state_merge" || key == L"depth_stencil_state_merge" ||
+			key == L"sampler" || key == L"so_decl" || key == L"stream_output" ||
+			key == L"od" || (key.size() == 2 && key[0] == L'o' && key[1] >= L'0' && key[1] <= L'7') ||
+			key.starts_with(L"blend_factor[");
+	}
+
 	static bool MergeCallerDrawState(const DX12CustomShaderElementSpec &spec, D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
 		DX12ExtendedPipelineOverrides *overrides = nullptr)
 	{
-		if ((!spec.callerGraphics && !spec.gameDrawBody) || spec.hasStage[5] ||
-			(spec.callerGraphics && spec.hasStage[0]) || spec.hasStage[1] || spec.hasStage[2] || spec.hasStage[3])
+		if (spec.hasStage[5])
 			return false;
 		// Rebinding a PSO resets any RSSetDepthBias values on the list. A stored
 		// descriptor cannot supply the live values needed for inheritance or restore.
@@ -280,40 +480,51 @@ public:
 			desc.BlendState.AlphaToCoverageEnable = *spec.alphaToCoverage;
 		if (spec.sampleMask)
 			desc.SampleMask = *spec.sampleMask;
-		if (spec.hasBlend && !spec.blendSlots.empty()) {
-			const auto &slot = spec.blendSlots.front();
-			const UINT count = desc.BlendState.IndependentBlendEnable ? desc.NumRenderTargets : 1;
-			for (UINT i = 0; i < count; ++i) {
-				auto &target = desc.BlendState.RenderTarget[i];
-				target.BlendEnable = slot.enabled && !spec.blendDisabled;
-				if (target.BlendEnable) {
-					target.LogicOpEnable = FALSE;
-					target.SrcBlend = MapBlendFactor(slot.src);
-					target.DestBlend = MapBlendFactor(slot.dst);
-					target.BlendOp = MapBlendOp(slot.op);
-					if (spec.hasAlphaBlend || target.BlendOpAlpha == 0) {
-						target.SrcBlendAlpha = MapBlendFactor(slot.alphaSrc);
-						target.DestBlendAlpha = MapBlendFactor(slot.alphaDst);
-						target.BlendOpAlpha = MapBlendOp(slot.alphaOp);
-					}
-				}
+		if (spec.rtBlendOverrideMask != 0) {
+			// When transitioning from non-independent to independent blend, mirror RT[0]
+			// into RT[1..7] first so untouched render targets preserve caller behavior.
+			if (!desc.BlendState.IndependentBlendEnable) {
+				for (UINT i = 1; i < 8; ++i)
+					desc.BlendState.RenderTarget[i] = desc.BlendState.RenderTarget[0];
+				desc.BlendState.IndependentBlendEnable = TRUE;
 			}
 		}
+		if (spec.independentBlendEnable.has_value())
+			desc.BlendState.IndependentBlendEnable = *spec.independentBlendEnable ? TRUE : FALSE;
+		if ((spec.hasBlend || spec.hasAlphaBlend || spec.allWriteMask.has_value()) &&
+			(!spec.blendSlots.empty() || spec.allWriteMask.has_value())) {
+			const DX12CustomShaderBlendSlot defaultSlot = spec.blendSlots.empty() ?
+				DX12CustomShaderBlendSlot{} : spec.blendSlots.front();
+			const UINT count = desc.BlendState.IndependentBlendEnable ?
+				(std::max)(desc.NumRenderTargets, 1u) : 1u;
+			for (UINT i = 0; i < count && i < 8; ++i) {
+				ApplyBlendSlotOverride(defaultSlot, spec.hasBlend, spec.blendDisabled,
+					spec.hasAlphaBlend, spec.allWriteMask, desc.BlendState.RenderTarget[i]);
+			}
+		}
+		if (spec.rtBlendOverrideMask != 0) {
+			for (UINT i = 0; i < 8; ++i) {
+				if (!(spec.rtBlendOverrideMask & (1u << i)))
+					continue;
+				const auto &slot = spec.rtBlendSlots[i];
+				ApplyBlendSlotOverride(slot, slot.hasBlend, slot.disabled, slot.hasAlpha,
+					slot.hasWriteMask ? std::optional<unsigned>(slot.writeMask) : std::nullopt,
+					desc.BlendState.RenderTarget[i]);
+			}
+		}
+		const bool hasTessellation = (spec.hasStage[1] && _wcsicmp(spec.stageFiles[1].c_str(), L"null") != 0) ||
+			(spec.hasStage[2] && _wcsicmp(spec.stageFiles[2].c_str(), L"null") != 0) ||
+			(desc.HS.BytecodeLength && (!spec.hasStage[1] || _wcsicmp(spec.stageFiles[1].c_str(), L"null") != 0)) ||
+			(desc.DS.BytecodeLength && (!spec.hasStage[2] || _wcsicmp(spec.stageFiles[2].c_str(), L"null") != 0));
 		for (const auto &line : spec.stateLines) {
 			const auto &key = line.first;
 			if (key == L"topology") {
-				// An independent VS/PS body has neither hull nor domain shaders.
-				if (!spec.gameDrawBody || !spec.hasTopology || spec.topology == DX12CustomShaderTopology::PatchList)
+				if (!spec.hasTopology)
+					return false;
+				if (spec.topology == DX12CustomShaderTopology::PatchList && !hasTessellation)
 					return false;
 				desc.PrimitiveTopologyType = TopologyTypeForPso(spec.topology);
-			} else if (key != L"scope" && key != L"fill" && key != L"cull" && key != L"front" &&
-				key != L"depth_enable" && key != L"stencil_enable" && key != L"depth_write_mask" && key != L"depth_func" &&
-				key != L"stencil_read_mask" && key != L"stencil_write_mask" &&
-				key != L"stencil_front" && key != L"stencil_back" && key != L"stencil_ref" &&
-				key != L"blend" && key != L"alpha" && key != L"alpha_to_coverage" && key != L"sample_mask" && key != L"depth_clip_enable" &&
-				key != L"depth_bias" && key != L"depth_bias_clamp" && key != L"slope_scaled_depth_bias" &&
-				key != L"multisample_enable" && key != L"antialiased_line_enable" &&
-				!key.starts_with(L"blend_factor[")) {
+			} else if (!IsRecognizedCallerStateKey(key)) {
 				return false;
 			}
 		}
@@ -327,29 +538,35 @@ public:
 			return;
 		*blend = D3D12_BLEND_DESC();
 		blend->AlphaToCoverageEnable = spec.alphaToCoverage.value_or(false);
+		const UINT8 defaultMask = static_cast<UINT8>(spec.allWriteMask.value_or(D3D12_COLOR_WRITE_ENABLE_ALL) & 0xFu);
 		for (UINT i = 0; i < 8; ++i) {
-			blend->RenderTarget[i].RenderTargetWriteMask =
-				D3D12_COLOR_WRITE_ENABLE_ALL;
+			blend->RenderTarget[i].SrcBlend = D3D12_BLEND_ONE;
+			blend->RenderTarget[i].DestBlend = D3D12_BLEND_ZERO;
+			blend->RenderTarget[i].BlendOp = D3D12_BLEND_OP_ADD;
+			blend->RenderTarget[i].SrcBlendAlpha = D3D12_BLEND_ONE;
+			blend->RenderTarget[i].DestBlendAlpha = D3D12_BLEND_ZERO;
+			blend->RenderTarget[i].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+			blend->RenderTarget[i].RenderTargetWriteMask = defaultMask;
 		}
-		blend->IndependentBlendEnable = FALSE;
+		blend->IndependentBlendEnable = spec.independentBlendEnable.value_or(spec.rtBlendOverrideMask != 0) ? TRUE : FALSE;
 
-		const DX12CustomShaderBlendSlot *slot = nullptr;
-		if (!spec.blendDisabled && !spec.blendSlots.empty())
-			slot = &spec.blendSlots[0];
-		if (!slot || !slot->enabled)
-			return; // blending disabled
-
-		for (UINT i = 0; i < 8; ++i) {
-			D3D12_RENDER_TARGET_BLEND_DESC &rt = blend->RenderTarget[i];
-			rt.BlendEnable = TRUE;
-			rt.LogicOpEnable = FALSE;
-			rt.SrcBlend = MapBlendFactor(slot->src);
-			rt.DestBlend = MapBlendFactor(slot->dst);
-			rt.BlendOp = MapBlendOp(slot->op);
-			rt.SrcBlendAlpha = MapBlendFactor(slot->alphaSrc);
-			rt.DestBlendAlpha = MapBlendFactor(slot->alphaDst);
-			rt.BlendOpAlpha = MapBlendOp(slot->alphaOp);
-			rt.RenderTargetWriteMask = slot->writeMask;
+		if ((spec.hasBlend || spec.hasAlphaBlend) && !spec.blendSlots.empty()) {
+			const auto &slot = spec.blendSlots[0];
+			for (UINT i = 0; i < 8; ++i) {
+				ApplyBlendSlotOverride(slot, spec.hasBlend, spec.blendDisabled, spec.hasAlphaBlend,
+					spec.allWriteMask, blend->RenderTarget[i]);
+			}
+		}
+		if (spec.rtBlendOverrideMask != 0) {
+			blend->IndependentBlendEnable = TRUE;
+			for (UINT i = 0; i < 8; ++i) {
+				if (!(spec.rtBlendOverrideMask & (1u << i)))
+					continue;
+				const auto &slot = spec.rtBlendSlots[i];
+				ApplyBlendSlotOverride(slot, slot.hasBlend, slot.disabled, slot.hasAlpha,
+					slot.hasWriteMask ? std::optional<unsigned>(slot.writeMask) : std::nullopt,
+					blend->RenderTarget[i]);
+			}
 		}
 	}
 

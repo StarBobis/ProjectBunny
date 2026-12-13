@@ -1252,18 +1252,31 @@ static bool IsShaderConstantKey(const std::wstring &value)
 
 static bool IsRenderStateKey(const std::wstring &value)
 {
+	auto isIndexedRtKey = [&](std::wstring_view prefix) {
+		if (!value.starts_with(prefix))
+			return false;
+		const std::wstring_view tail(value.data() + prefix.size(), value.size() - prefix.size());
+		if (tail.size() == 1 && tail[0] >= L'0' && tail[0] <= L'7')
+			return true;
+		return tail.size() == 3 && tail[0] == L'[' && tail[1] >= L'0' && tail[1] <= L'7' && tail[2] == L']';
+	};
 	return MigotoIniCommandListUtils::IsRenderStateKey(value) || value == L"od" ||
 		value == L"compute_ini_params" || value == L"compute_native_inputs" ||
 		value == L"compute_recording_context" || value == L"compute_shared_uavs" ||
-		value == L"scope" || value == L"alpha" || value == L"front" || value == L"fill" ||
-		value == L"sample_mask" || value == L"alpha_to_coverage" || value == L"depth_enable" || value == L"depth_write_mask" ||
+		value == L"scope" || value == L"alpha" || value == L"mask" || value == L"front" || value == L"fill" ||
+		value == L"sample_mask" || value == L"alpha_to_coverage" || value == L"independent_blend_enable" ||
+		value == L"blend_state_merge" || value == L"depth_stencil_state_merge" ||
+		value == L"depth" || value == L"stencil" || value == L"sampler" ||
+		value == L"so_decl" || value == L"stream_output" ||
+		value == L"depth_enable" || value == L"depth_write_mask" ||
 		value == L"depth_func" || value == L"depth_clip_enable" || value == L"stencil_enable" ||
 		value == L"stencil_read_mask" || value == L"stencil_write_mask" ||
 		value == L"stencil_front" || value == L"stencil_back" || value == L"stencil_ref" ||
 		value == L"depth_bias" || value == L"depth_bias_clamp" || value == L"slope_scaled_depth_bias" ||
 		value == L"multisample_enable" || value == L"antialiased_line_enable" ||
 		value == L"scissor_enable" || value == L"rasterizer_state_merge" ||
-		value.starts_with(L"blend_factor[");
+		value.starts_with(L"blend_factor[") ||
+		isIndexedRtKey(L"blend") || isIndexedRtKey(L"alpha") || isIndexedRtKey(L"mask");
 }
 
 static void AppendRunList(const std::wstring &value, std::vector<std::wstring> *lists);

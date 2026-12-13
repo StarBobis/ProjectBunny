@@ -646,6 +646,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)) &&
 			!((drawFlags & DX12HotPathState::FLAG_PRESENT_REPLACEMENT) &&
 				DX12ModPresentReplacementPendingForCurrentPresent()) &&
+			!(mRuntimeState.boundReplacement && mRuntimeState.boundReplacement->augmentedRootSignature) &&
 				mOrigDrawInstanced) {
 			DX12_PROF_API_SCOPE(DrawInstanced);
 			++mRuntimeState.depthWriteVersion;
@@ -711,6 +712,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)) &&
 			!((drawFlags & DX12HotPathState::FLAG_PRESENT_REPLACEMENT) &&
 				DX12ModPresentReplacementPendingForCurrentPresent()) &&
+			!(mRuntimeState.boundReplacement && mRuntimeState.boundReplacement->augmentedRootSignature) &&
 			mOrigDrawIndexedInstanced) {
 			DX12_PROF_API_SCOPE(DrawIndexedInstanced);
 			++mRuntimeState.depthWriteVersion;
@@ -760,7 +762,9 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 		const UINT64 dispatchFlags = DX12HotPathState::HookWorkFlags;
 		if ((!(dispatchFlags & (DX12HotPathState::MASK_DISPATCH_WORK |
-				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) && mOrigDispatch) {
+				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) &&
+			!(mRuntimeState.boundReplacement && mRuntimeState.boundReplacement->augmentedRootSignature) &&
+			mOrigDispatch) {
 			DX12_PROF_API_SCOPE(Dispatch);
 			mOrigDispatch(mCommandList, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 			return;

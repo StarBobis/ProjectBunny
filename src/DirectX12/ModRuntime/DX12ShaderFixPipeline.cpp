@@ -1,4 +1,5 @@
 #include "DX12ModRuntimeInternal.h"
+#include "DX12DerivedRootSignature.h"
 #include "DX12ShaderFixFiles.h"
 #include "DX12ShaderFixIndex.h"
 #include <bit>
@@ -9,6 +10,10 @@ constexpr size_t computeStage = DX12GraphicsShaderFields.size();
 HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 {
 	result.pipeline.Reset();
+	result.augmentedRootSignature.Reset();
+	result.iniParamsRootParam = UINT_MAX;
+	result.iniParamsIsBuffer = false;
+	const int configuredIniParams = gConfiguredIniParamsRegister.load(std::memory_order_relaxed);
 	if (source.kind == DX12PsoKind::Compute) {
 		const auto &shader = result.shaders[computeStage];
 		if (!shader || shader->bytes.empty())
@@ -16,7 +21,27 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 		auto desc = source.computeDesc;
 		desc.CS = {shader->bytes.data(), shader->bytes.size()};
 		desc.CachedPSO = {};
-		return DX12DeviceHooks::CreateComputePipelineStateOriginal(source.device, &desc, IID_PPV_ARGS(&result.pipeline));
+		UINT detectedReg = 0;
+		bool isBuf = false;
+		if (DX12ShaderDetectIniParams(desc.CS.pShaderBytecode, desc.CS.BytecodeLength,
+				configuredIniParams, &detectedReg, &isBuf)) {
+			DX12AugmentedRootResult augmented;
+			if (DX12AugmentRootSignature(source.device, desc.NodeMask, desc.pRootSignature,
+					false, static_cast<int>(detectedReg), true, isBuf, true, augmented)) {
+				desc.pRootSignature = augmented.rootSignature.Get();
+				result.augmentedRootSignature = augmented.rootSignature;
+				result.iniParamsRootParam = augmented.iniParamsRootParam;
+				result.iniParamsIsBuffer = augmented.iniParamsIsBuffer;
+			}
+		}
+		HRESULT hr = DX12DeviceHooks::CreateComputePipelineStateOriginal(source.device, &desc, IID_PPV_ARGS(&result.pipeline));
+		if (FAILED(hr) && result.augmentedRootSignature) {
+			result.augmentedRootSignature.Reset();
+			result.iniParamsRootParam = UINT_MAX;
+			desc.pRootSignature = source.computeDesc.pRootSignature;
+			hr = DX12DeviceHooks::CreateComputePipelineStateOriginal(source.device, &desc, IID_PPV_ARGS(&result.pipeline));
+		}
+		return hr;
 	}
 	if (std::none_of(result.shaders.begin(), result.shaders.end(),
 			[](const auto &stage) { return stage && !stage->bytes.empty(); }))
@@ -24,7 +49,35 @@ HRESULT CreatePipeline(const DX12StoredPso &source, DX12BinaryPipeline &result)
 	auto desc = source.graphicsDesc;
 	result.ApplyGraphicsShaders(desc);
 	desc.CachedPSO = {};
-	return DX12CreateDerivedGraphicsPipeline(source, desc, result.pipeline.GetAddressOf());
+	UINT detectedReg = 0;
+	bool isBuf = false;
+	bool wantsIniParams = false;
+	for (size_t i = 0; i < DX12GraphicsShaderFields.size(); ++i) {
+		const auto &bc = desc.*DX12GraphicsShaderFields[i].bytecode;
+		if (bc.pShaderBytecode && bc.BytecodeLength &&
+			DX12ShaderDetectIniParams(bc.pShaderBytecode, bc.BytecodeLength, configuredIniParams, &detectedReg, &isBuf)) {
+			wantsIniParams = true;
+			break;
+		}
+	}
+	if (wantsIniParams) {
+		DX12AugmentedRootResult augmented;
+		if (DX12AugmentRootSignature(source.device, desc.NodeMask, desc.pRootSignature,
+				false, static_cast<int>(detectedReg), true, isBuf, false, augmented)) {
+			desc.pRootSignature = augmented.rootSignature.Get();
+			result.augmentedRootSignature = augmented.rootSignature;
+			result.iniParamsRootParam = augmented.iniParamsRootParam;
+			result.iniParamsIsBuffer = augmented.iniParamsIsBuffer;
+		}
+	}
+	HRESULT hr = DX12CreateDerivedGraphicsPipeline(source, desc, result.pipeline.GetAddressOf());
+	if (FAILED(hr) && result.augmentedRootSignature) {
+		result.augmentedRootSignature.Reset();
+		result.iniParamsRootParam = UINT_MAX;
+		desc.pRootSignature = source.graphicsDesc.pRootSignature;
+		hr = DX12CreateDerivedGraphicsPipeline(source, desc, result.pipeline.GetAddressOf());
+	}
+	return hr;
 }
 
 bool IncompatiblePipeline(HRESULT hr)

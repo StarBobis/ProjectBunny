@@ -5,6 +5,7 @@
 
 #include "../Core/CommandState/DX12AnalysisOptions.h"
 #include "../DX12Core.h"
+#include "../ModRuntime/DX12DerivedRootSignature.h"
 
 #include "Nektra/NktHookLib.h"
 #include "util_min.h"
@@ -275,6 +276,15 @@ public:
 		if (DX12InternalReplayState::IsActive()) {
 			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
+		}
+		std::optional<DX12AugmentedRootBindScope> shaderFixRoot;
+		if (runtimeState && runtimeState->boundReplacement &&
+			runtimeState->boundReplacement->augmentedRootSignature) {
+			DX12InternalReplayScope replay;
+			shaderFixRoot.emplace().Bind(commandList, *runtimeState,
+				runtimeState->boundReplacement->augmentedRootSignature.Get(),
+				runtimeState->boundReplacement->iniParamsRootParam,
+				runtimeState->boundReplacement->iniParamsIsBuffer, true);
 		}
 		DX12_PROF_STAGE_SCOPE(DispatchHook);
 

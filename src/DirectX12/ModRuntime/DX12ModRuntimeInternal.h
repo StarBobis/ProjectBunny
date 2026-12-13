@@ -1321,6 +1321,8 @@ enum class DX12PsoKind
 void ProcessDx12KeyBindingsForFrame(IDXGISwapChain *swapChain, const std::optional<DX12FrameInput> &input);
 
 
+inline std::atomic<int> gConfiguredIniParamsRegister{ migoto::DefaultIniParamsRegister };
+
 class DX12GraphicsStreamState;
 
 class DX12StoredPso
@@ -1382,8 +1384,8 @@ public:
 	std::vector<std::string> streamOutputSemantics;
 	std::vector<UINT> streamOutputStrides;
 	std::vector<unsigned char> cachedPsoBytes;
-	using CallerPipelineKey = std::tuple<std::vector<std::wstring>, DX12CallerInputLayout, UINT64>;
-	std::map<CallerPipelineKey, Microsoft::WRL::ComPtr<ID3D12PipelineState>> callerPipelines;
+	using CallerPipelineKey = std::tuple<std::vector<std::wstring>, DX12CallerInputLayout, UINT64, DX12CallerTargetKey>;
+	std::map<CallerPipelineKey, DX12CallerPipelineEntry> callerPipelines;
 	UINT64 callerPipelineGeneration = 0;
 	std::shared_ptr<const DX12BinaryPipeline> replacement;
 	std::shared_ptr<const DX12BinaryPipeline> previousReplacement;

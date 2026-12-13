@@ -106,6 +106,31 @@ void DX12UpdateCallerInputLayout(ID3D12PipelineState *pipeline, const DX12Binary
 	const std::vector<migoto::InputLayoutElementOverride> &pending, DX12CallerInputLayout &active,
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> &activePipeline);
 
+struct DX12CallerTargetKey {
+	bool hasRenderTargets = false;
+	UINT numRenderTargets = 0;
+	std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvFormats{};
+	bool hasDepthTarget = false;
+	DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
+	bool hasStreamOutput = false;
+
+	auto operator<=>(const DX12CallerTargetKey &) const = default;
+	bool Any() const { return hasRenderTargets || hasDepthTarget || hasStreamOutput; }
+};
+
+struct DX12CallerPipelineEntry {
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
+	UINT iniParamsRootParam = UINT_MAX;
+	bool iniParamsIsBuffer = false;
+};
+
+DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
+	ID3D12PipelineState *pipeline, const DX12BinaryPipeline *binary,
+	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states,
+	const DX12CallerInputLayout &layout, const DX12CallerTargetKey *targetOverride = nullptr,
+	UINT64 expectedGeneration = 0);
+
 Microsoft::WRL::ComPtr<ID3D12PipelineState> DX12ResolveCallerGraphicsPipeline(
 	ID3D12PipelineState *pipeline, const DX12BinaryPipeline *binary,
 	const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states,
@@ -402,8 +427,14 @@ public:
 			if (!snapshot)
 				return;
 			const auto found = snapshot->find(section);
-			if (found != snapshot->end() && found->second.callerGraphics)
-				states.push_back(&found->second);
+			if (found != snapshot->end() && !found->second.hasStage[5]) {
+				const auto &spec = found->second;
+				const bool inlineCaller = spec.callerGraphics || !spec.hasStage[0] || !spec.hasStage[4] ||
+					!_wcsicmp(spec.stageFiles[4].c_str(), L"null") ||
+					spec.hasStreamOutputAssignment || !spec.streamOutputDecl.empty() || spec.hasOutputAssignment;
+				if (inlineCaller)
+					states.push_back(&spec);
+			}
 		}
 
 		~CallerGraphicsScope() { states.resize(previousSize); }
@@ -746,11 +777,13 @@ public:
 		const bool indexed = action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect;
 		const bool counted = indexed && action.argCount == 2;
 		std::array<uint32_t, 5> args;
-		if (!mDevice || !mCommandList || !mComputeSession || (action.argCount != 1 && !counted) ||
+		if (!mDevice || !mCommandList || (action.argCount != 1 && !counted) ||
 			!ResolveDx12CommandArguments(mVm, action, args)) {
 			mReplacement->indirectDrawPreparationFailed = true;
 			return;
 		}
+		if (!mComputeSession)
+			mComputeSession = std::make_unique<DX12CustomComputeSession>();
 		DX12ModIaReplacement::DrawCall draw;
 		draw.indexed = indexed;
 		draw.indirect = DX12CaptureIndirectDraw(mDevice, mCommandList, *mComputeSession, action.resource, args[0],
@@ -819,6 +852,77 @@ public:
 		mPendingLayout.clear();
 	}
 
+	DX12CallerTargetKey BuildCallerTargetKey() const
+	{
+		DX12CallerTargetKey key{};
+		if (mStreamOutputOverride.Any())
+			key.hasStreamOutput = true;
+		if (mOutputOverride.rtMask != 0) {
+			key.hasRenderTargets = true;
+			UINT count = 0;
+			for (UINT slot = 0; slot < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++slot) {
+				if ((mOutputOverride.rtMask & (1u << slot)) && mOutputOverride.rts[slot].ptr) {
+					key.rtvFormats[slot] = mOutputOverride.rtFormats[slot];
+					count = slot + 1;
+				}
+			}
+			key.numRenderTargets = count;
+		}
+		if (mOutputOverride.hasDepth) {
+			key.hasDepthTarget = true;
+			key.dsvFormat = mOutputOverride.dsv.ptr ? mOutputOverride.dsvFormat : DXGI_FORMAT_UNKNOWN;
+		}
+		return key;
+	}
+
+	void ApplyCallerPipelineToDraw(DX12ModIaReplacement::DrawCall &draw,
+		const std::vector<const Bunny::DX12CustomShaderElementSpec *> &states)
+	{
+		const DX12CallerTargetKey targetKey = BuildCallerTargetKey();
+		const bool hasStates = !states.empty();
+		if (!hasStates && !targetKey.Any())
+			return;
+		observedDynamicCommandState = true;
+		for (const auto *state : states) {
+			if (state->scissorEnable.has_value())
+				draw.scissorEnable = state->scissorEnable;
+			if (state->hasTopology)
+				draw.callerTopology = Bunny::DX12CustomShaderPipelineAssembler::TopologyForBind(
+					state->topology, state->patchControlPoints);
+		}
+		draw.requiresCallerPipeline = std::any_of(states.begin(), states.end(),
+			[](const auto *state) {
+				return state->hasStage[0] || state->hasStage[1] || state->hasStage[2] ||
+					state->hasStage[3] || state->hasStage[4] || state->stencilRef.has_value() ||
+					!state->streamOutputDecl.empty();
+			});
+		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
+		if (runtime) {
+			const auto resolved = DX12ResolveCallerGraphicsPipelineFull(runtime->pipelineState,
+				runtime->boundReplacement.get(), states, mActiveLayout,
+				targetKey.Any() ? &targetKey : nullptr);
+			if (resolved.pipeline) {
+				draw.callerPipeline = resolved.pipeline;
+				draw.callerRootSignature = resolved.rootSignature;
+				draw.iniParamsRootParam = resolved.iniParamsRootParam;
+				draw.iniParamsIsBuffer = resolved.iniParamsIsBuffer;
+				if (resolved.iniParamsRootParam != UINT_MAX)
+					draw.callerIniParams = SnapshotDx12ElementIniParams();
+				for (const auto *state : states) {
+					for (unsigned i = 0; i < draw.blendFactor.size(); ++i) {
+						if (state->blendFactorMask & (1u << i))
+							draw.blendFactor[i] = state->blendFactor[i];
+					}
+					draw.blendFactorMask |= state->blendFactorMask;
+					if (state->stencilRef)
+						draw.stencilRef = state->stencilRef;
+				}
+			} else if (!draw.requiresCallerPipeline) {
+				draw.callerPipeline = mActiveLayoutPipeline;
+			}
+		}
+	}
+
 	void PrepareOriginalDraw()
 	{
 		if (mReplacement) {
@@ -844,6 +948,8 @@ public:
 				draw.viewportOverride = mViewportOverride;
 			if (!mGraphicsRootCbvPatches.empty())
 				draw.graphicsRootCbvPatches = mGraphicsRootCbvPatches;
+			if (!mCallerGraphicsStates.empty() || mStreamOutputOverride.Any())
+				ApplyCallerPipelineToDraw(draw, mCallerGraphicsStates);
 			if (mOrderedGraphicsSrvPatches && !mOrderedGraphicsSrvPatches->empty()) {
 				// With a single game draw the normal mirror path can consume the
 				// final vector directly. Explicit draws keep their own snapshots.
@@ -871,33 +977,8 @@ public:
 		draw.orderedSrvPatches = mOrderedGraphicsSrvPatches;
 		if (draw.orderedSrvPatches)
 			observedDynamicCommandState = true;
-		if (!mCallerGraphicsStates.empty()) {
-			observedDynamicCommandState = true;
-			for (const auto *state : mCallerGraphicsStates) {
-				if (state->scissorEnable.has_value())
-					draw.scissorEnable = state->scissorEnable;
-			}
-			draw.requiresCallerPipeline = std::any_of(mCallerGraphicsStates.begin(), mCallerGraphicsStates.end(),
-				[](const auto *state) { return state->hasStage[4] || state->stencilRef.has_value(); });
-			const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
-			if (runtime) {
-				draw.callerPipeline = DX12ResolveCallerGraphicsPipeline(runtime->pipelineState, runtime->boundReplacement.get(),
-					mCallerGraphicsStates, mActiveLayout);
-				if (draw.callerPipeline) {
-					for (const auto *state : mCallerGraphicsStates) {
-						for (unsigned i = 0; i < draw.blendFactor.size(); ++i) {
-							if (state->blendFactorMask & (1u << i))
-								draw.blendFactor[i] = state->blendFactor[i];
-						}
-						draw.blendFactorMask |= state->blendFactorMask;
-						if (state->stencilRef)
-							draw.stencilRef = state->stencilRef;
-					}
-				} else if (!draw.requiresCallerPipeline) {
-					draw.callerPipeline = mActiveLayoutPipeline;
-				}
-			}
-		}
+		if (!mCallerGraphicsStates.empty() || mOutputOverride.Any() || mStreamOutputOverride.Any())
+			ApplyCallerPipelineToDraw(draw, mCallerGraphicsStates);
 		mReplacement->hasBeforeDraws |= draw.beforeOriginal;
 		mReplacement->draws.push_back(std::move(draw));
 		MarkChanged();
@@ -3784,9 +3865,15 @@ public:
 			if (mReplacement && spec) {
 				if (mGameShaderOverrides && !thisMatch) {
 					observedDynamicCommandState = true;
-					if (mExecuteCommands && mExecuteDrawActions && spec->gameDrawBody)
-						return PrepareGameShader(*spec);
-					return true;
+					if (spec->gameDrawBody) {
+						if (mExecuteCommands && mExecuteDrawActions)
+							return PrepareGameShader(*spec);
+						return true;
+					}
+					if (!spec->hasStreamOutputAssignment && spec->streamOutputDecl.empty() && !spec->hasOutputAssignment)
+						return true;
+					// Fall through to inline CallerGraphics execution for stream-output / custom-RT game custom shaders.
+					goto run_inline_custom_shader;
 				}
 				// Indirect graphics commands use a private Present list and cannot run on this fallback.
 				if (std::any_of(commandList.actions.begin(), commandList.actions.end(),
@@ -3868,6 +3955,7 @@ public:
 				commandList.section.c_str(), depth, recorded ? 1 : 0, spec ? 1 : 0);
 			return true;
 		}
+		run_inline_custom_shader:
 		if (!postOnly && RunCompiledCommandListPlan(commandList.section, depth, includePost))
 			return true;
 		if (!EnterCommandList(commandList.section))
@@ -4452,6 +4540,36 @@ public:
 		ApplySetDescriptorResourceAction(target, action.resource, action.preserveSrvOnNull, action.copyOptions);
 	}
 
+	static DXGI_FORMAT DX12TypelessToTypedRtvFormat(DXGI_FORMAT format)
+	{
+		switch (format) {
+		case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+		case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+		case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
+		case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+		case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+		case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+		case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_FLOAT;
+		case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+		case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
+		case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
+		case DXGI_FORMAT_R8_TYPELESS: return DXGI_FORMAT_R8_UNORM;
+		case DXGI_FORMAT_R8G8_TYPELESS: return DXGI_FORMAT_R8G8_UNORM;
+		default: return format;
+		}
+	}
+
+	static DXGI_FORMAT DX12TypelessToTypedDsvFormat(DXGI_FORMAT format)
+	{
+		switch (format) {
+		case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_D16_UNORM;
+		case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+		case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+		case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_D32_FLOAT;
+		default: return format;
+		}
+	}
+
 	void ApplySetRenderTargetAction(const Bunny::CommandListAction &action)
 	{
 		if (!mReplacement)
@@ -4474,6 +4592,7 @@ public:
 			mOutputOverride.rtMask |= (1u << slot);
 			mOutputOverride.rts[slot] = {};
 			mOutputOverride.rtResources[slot].Reset();
+			mOutputOverride.rtFormats[slot] = DXGI_FORMAT_UNKNOWN;
 			if (mNullOutputMask == 0x1FFu)
 				mUnbindRenderTargets = true;
 			MarkChanged();
@@ -4490,6 +4609,7 @@ public:
 				mOutputOverride.rtMask |= (1u << slot);
 				mOutputOverride.rts[slot] = {};
 				mOutputOverride.rtResources[slot].Reset();
+				mOutputOverride.rtFormats[slot] = DXGI_FORMAT_UNKNOWN;
 				MarkChanged();
 			}
 			return;
@@ -4499,6 +4619,7 @@ public:
 		mOutputOverride.rts[slot] = rtv;
 		if (Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport))
 			ApplySetViewportFromResource(res.Get());
+		mOutputOverride.rtFormats[slot] = res ? DX12TypelessToTypedRtvFormat(res->GetDesc().Format) : DXGI_FORMAT_UNKNOWN;
 		mOutputOverride.rtResources[slot] = std::move(res);
 		mOutputOverride.rtRestoreStates[slot] = restoreState;
 		if (heap)
@@ -4522,6 +4643,7 @@ public:
 			mOutputOverride.hasDepth = true;
 			mOutputOverride.dsv = {};
 			mOutputOverride.dsvResource.Reset();
+			mOutputOverride.dsvFormat = DXGI_FORMAT_UNKNOWN;
 			if (mNullOutputMask == 0x1FFu)
 				mUnbindRenderTargets = true;
 			MarkChanged();
@@ -4538,6 +4660,7 @@ public:
 				mOutputOverride.hasDepth = true;
 				mOutputOverride.dsv = {};
 				mOutputOverride.dsvResource.Reset();
+				mOutputOverride.dsvFormat = DXGI_FORMAT_UNKNOWN;
 				MarkChanged();
 			}
 			return;
@@ -4547,6 +4670,7 @@ public:
 		mOutputOverride.dsv = dsv;
 		if (Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::SetViewport))
 			ApplySetViewportFromResource(res.Get());
+		mOutputOverride.dsvFormat = res ? DX12TypelessToTypedDsvFormat(res->GetDesc().Format) : DXGI_FORMAT_UNKNOWN;
 		mOutputOverride.dsvResource = std::move(res);
 		mOutputOverride.dsvRestoreState = restoreState;
 		if (heap)

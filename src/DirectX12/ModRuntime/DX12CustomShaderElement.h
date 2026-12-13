@@ -92,8 +92,16 @@ enum class DX12CustomShaderTopology
 	PatchList // control points stored in patchControlPoints
 };
 
+enum class DX12CustomShaderSamplerMode
+{
+	Default,
+	Point,
+	Linear,
+	Anisotropic
+};
+
 // One render target blend slot ("blend = op src dst" + optional separate
-// "alpha = op src dst"), mirroring the DX11 RenderTarget blend descriptor.
+// "alpha = op src dst" + optional "mask = 0xF"), mirroring the DX11 RenderTarget blend descriptor.
 class DX12CustomShaderBlendSlot
 {
 public:
@@ -105,6 +113,10 @@ public:
 	DX12CustomShaderBlendFactor alphaDst = DX12CustomShaderBlendFactor::Zero;
 	unsigned writeMask = 0xFu;
 	bool enabled = false; // "blend = disable" or no blend key
+	bool hasBlend = false;
+	bool hasAlpha = false;
+	bool hasWriteMask = false;
+	bool disabled = false;
 };
 
 struct PhasedCommandList;
@@ -161,9 +173,15 @@ public:
 	unsigned patchControlPoints = 0;
 
 	std::vector<DX12CustomShaderBlendSlot> blendSlots; // index 0 = all-RT default
+	std::array<DX12CustomShaderBlendSlot, 8> rtBlendSlots{};
+	unsigned rtBlendOverrideMask = 0; // bit i: blend[i]/alpha[i]/mask[i] explicitly set
+	std::optional<unsigned> allWriteMask;
 	bool hasBlend = false;
 	bool blendDisabled = false; // "blend = disable"
 	bool hasAlphaBlend = false;
+	std::optional<bool> independentBlendEnable;
+	bool blendStateMerge = false;
+	bool depthStencilStateMerge = false;
 	std::optional<bool> alphaToCoverage;
 	bool callerGraphics = false;
 	bool localComputeIniParams = false;
@@ -171,6 +189,10 @@ public:
 	unsigned blendFactorMask = 0;
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
 	std::optional<unsigned> sampleMask;
+	DX12CustomShaderSamplerMode samplerMode = DX12CustomShaderSamplerMode::Default;
+	bool hasSamplerOverride = false;
+	std::wstring streamOutputDecl;
+	bool hasStreamOutputAssignment = false;
 
 	// Every render-state line in key order (blend/cull/topology/depth/...),
 	// kept verbatim so later pipeline keys (depth/stencil/sampler...) can be
@@ -248,6 +270,10 @@ public:
 				break;
 			case CommandListActionKind::DrawFromCaller:
 				out->replaysCaller = true;
+				break;
+			case CommandListActionKind::SetStreamOutput:
+				out->hasStreamOutputAssignment = true;
+				anyState = true;
 				break;
 			case CommandListActionKind::Dispatch:
 				break;
@@ -354,11 +380,62 @@ public:
 		out->scissorEnable = readBool(L"scissor_enable");
 		if (const auto merge = readBool(L"rasterizer_state_merge"))
 			out->rasterizerStateMerge = *merge;
-		if (out->rasterizerStateMerge || (out->scissorEnable.has_value() &&
-			!out->hasStage[0] && !out->hasStage[4] && !out->hasStage[5]))
+		if (const auto merge = readBool(L"blend_state_merge"))
+			out->blendStateMerge = *merge;
+		if (const auto merge = readBool(L"depth_stencil_state_merge"))
+			out->depthStencilStateMerge = *merge;
+		if (const auto indep = readBool(L"independent_blend_enable"))
+			out->independentBlendEnable = *indep;
+		// Bare DX11-style depth/stencil shorthand if depth_enable/stencil_enable not set.
+		if (!out->depthEnable.has_value()) {
+			const auto d = enumSetting(L"depth");
+			if (d == L"disable" || d == L"off" || d == L"false" || d == L"0")
+				out->depthEnable = false;
+			else if (d == L"enable" || d == L"on" || d == L"true" || d == L"1")
+				out->depthEnable = true;
+			else if (d == L"read_only" || d == L"zero") {
+				out->depthEnable = true;
+				if (!out->depthWriteAll.has_value())
+					out->depthWriteAll = false;
+			}
+		}
+		if (!out->stencilEnable.has_value()) {
+			const auto s = enumSetting(L"stencil");
+			if (s == L"disable" || s == L"off" || s == L"false" || s == L"0")
+				out->stencilEnable = false;
+			else if (s == L"enable" || s == L"on" || s == L"true" || s == L"1")
+				out->stencilEnable = true;
+		}
+		const auto sampler = enumSetting(L"sampler");
+		if (sampler == L"point_filter" || sampler == L"point") {
+			out->samplerMode = DX12CustomShaderSamplerMode::Point;
+			out->hasSamplerOverride = true;
+		} else if (sampler == L"linear_filter" || sampler == L"linear") {
+			out->samplerMode = DX12CustomShaderSamplerMode::Linear;
+			out->hasSamplerOverride = true;
+		} else if (sampler == L"anisotropic_filter" || sampler == L"anisotropic") {
+			out->samplerMode = DX12CustomShaderSamplerMode::Anisotropic;
+			out->hasSamplerOverride = true;
+		}
+		const auto soLine = firstSetting(L"so_decl");
+		if (soLine != out->stateLines.end())
+			out->streamOutputDecl = soLine->second;
+		else {
+			const auto soAlt = firstSetting(L"stream_output");
+			if (soAlt != out->stateLines.end())
+				out->streamOutputDecl = soAlt->second;
+		}
+		if (out->rasterizerStateMerge || out->blendStateMerge || out->depthStencilStateMerge ||
+			(out->scissorEnable.has_value() && !out->hasStage[0] && !out->hasStage[1] &&
+			 !out->hasStage[2] && !out->hasStage[3] && !out->hasStage[4] && !out->hasStage[5]))
 			out->callerGraphics = true;
 		return anyState || out->hasFill || out->hasCull || out->hasFrontDirection ||
-			out->alphaToCoverage.has_value() || out->scissorEnable.has_value() || out->rasterizerStateMerge;
+			out->alphaToCoverage.has_value() || out->scissorEnable.has_value() ||
+			out->rasterizerStateMerge || out->blendStateMerge || out->depthStencilStateMerge ||
+			out->allWriteMask.has_value() || out->rtBlendOverrideMask != 0 ||
+			out->hasSamplerOverride || !out->streamOutputDecl.empty() ||
+			out->depthEnable.has_value() || out->stencilEnable.has_value() ||
+			out->hasStreamOutputAssignment;
 	}
 
 	static void AddToRegistry(const CommandListConfig &config,
@@ -506,6 +583,54 @@ public:
 		return false;
 	}
 
+	static bool ParseColorWriteMask(const std::wstring &value, unsigned *outMask)
+	{
+		if (!outMask)
+			return false;
+		const std::wstring trimmed = MigotoIniCommandListUtils::Trim(value);
+		if (trimmed.empty())
+			return false;
+		if (const auto hex = migoto::ReadIniHexMask(trimmed)) {
+			*outMask = (*hex) & 0xFu;
+			return true;
+		}
+		std::wstring lowered = MigotoIniCommandListUtils::ToLower(trimmed);
+		for (wchar_t &ch : lowered)
+			if (ch == L'|' || ch == L',' || ch == L'+')
+				ch = L' ';
+		const auto tokens = SplitTokens(lowered);
+		if (tokens.empty())
+			return false;
+		unsigned mask = 0;
+		for (const auto &tok : tokens) {
+			if (tok == L"all" || tok == L"rgba") mask |= 0xFu;
+			else if (tok == L"none" || tok == L"0") mask |= 0x0u;
+			else if (tok == L"r" || tok == L"red") mask |= 0x1u;
+			else if (tok == L"g" || tok == L"green") mask |= 0x2u;
+			else if (tok == L"b" || tok == L"blue") mask |= 0x4u;
+			else if (tok == L"a" || tok == L"alpha") mask |= 0x8u;
+			else return false;
+		}
+		*outMask = mask;
+		return true;
+	}
+
+	static bool ParseRtIndexedKey(const std::wstring &key, std::wstring_view prefix, unsigned *rtIndexOut)
+	{
+		if (!key.starts_with(prefix))
+			return false;
+		const std::wstring_view tail(key.data() + prefix.size(), key.size() - prefix.size());
+		if (tail.size() == 1 && tail[0] >= L'0' && tail[0] <= L'7') {
+			*rtIndexOut = static_cast<unsigned>(tail[0] - L'0');
+			return true;
+		}
+		if (tail.size() == 3 && tail[0] == L'[' && tail[1] >= L'0' && tail[1] <= L'7' && tail[2] == L']') {
+			*rtIndexOut = static_cast<unsigned>(tail[1] - L'0');
+			return true;
+		}
+		return false;
+	}
+
 private:
 	static constexpr std::wstring_view ComparisonNames[]{L"never", L"less", L"equal", L"less_equal",
 		L"greater", L"not_equal", L"greater_equal", L"always"};
@@ -630,6 +755,8 @@ private:
 			bool disabled = false;
 			if (!ParseBlendLine(value, &slot, &disabled))
 				return false;
+			slot.hasBlend = true;
+			slot.disabled = disabled;
 			out->blendDisabled = disabled;
 			if (out->blendSlots.empty())
 				out->blendSlots.emplace_back(slot);
@@ -638,15 +765,78 @@ private:
 			out->hasBlend = true;
 			return true;
 		}
-		if (k == L"alpha" && !out->blendSlots.empty()) {
+		unsigned rtIdx = 0;
+		if (ParseRtIndexedKey(k, L"blend", &rtIdx)) {
+			DX12CustomShaderBlendSlot parsed;
+			bool disabled = false;
+			if (!ParseBlendLine(value, &parsed, &disabled))
+				return false;
+			auto &dst = out->rtBlendSlots[rtIdx];
+			dst.op = parsed.op;
+			dst.src = parsed.src;
+			dst.dst = parsed.dst;
+			if (!dst.hasAlpha && parsed.enabled) {
+				dst.alphaOp = parsed.alphaOp;
+				dst.alphaSrc = parsed.alphaSrc;
+				dst.alphaDst = parsed.alphaDst;
+			}
+			dst.enabled = !disabled;
+			dst.disabled = disabled;
+			dst.hasBlend = true;
+			out->rtBlendOverrideMask |= (1u << rtIdx);
+			return true;
+		}
+		if (k == L"alpha") {
 			DX12CustomShaderBlendSlot slot;
 			bool disabled = false;
-			if (!ParseBlendLine(value, &slot, &disabled))
+			if (!ParseBlendLine(value, &slot, &disabled) || disabled)
 				return false;
+			if (out->blendSlots.empty()) {
+				DX12CustomShaderBlendSlot defSlot;
+				defSlot.enabled = true;
+				out->blendSlots.emplace_back(defSlot);
+			}
 			out->blendSlots[0].alphaOp = slot.op;
 			out->blendSlots[0].alphaSrc = slot.src;
 			out->blendSlots[0].alphaDst = slot.dst;
+			out->blendSlots[0].hasAlpha = true;
 			out->hasAlphaBlend = true;
+			return true;
+		}
+		if (ParseRtIndexedKey(k, L"alpha", &rtIdx)) {
+			DX12CustomShaderBlendSlot parsed;
+			bool disabled = false;
+			if (!ParseBlendLine(value, &parsed, &disabled) || disabled)
+				return false;
+			auto &dst = out->rtBlendSlots[rtIdx];
+			dst.alphaOp = parsed.op;
+			dst.alphaSrc = parsed.src;
+			dst.alphaDst = parsed.dst;
+			dst.hasAlpha = true;
+			if (!dst.hasBlend)
+				dst.enabled = true;
+			out->rtBlendOverrideMask |= (1u << rtIdx);
+			return true;
+		}
+		if (k == L"mask") {
+			unsigned writeMask = 0xFu;
+			if (!ParseColorWriteMask(value, &writeMask))
+				return false;
+			out->allWriteMask = writeMask;
+			if (!out->blendSlots.empty()) {
+				out->blendSlots[0].writeMask = writeMask;
+				out->blendSlots[0].hasWriteMask = true;
+			}
+			return true;
+		}
+		if (ParseRtIndexedKey(k, L"mask", &rtIdx)) {
+			unsigned writeMask = 0xFu;
+			if (!ParseColorWriteMask(value, &writeMask))
+				return false;
+			auto &dst = out->rtBlendSlots[rtIdx];
+			dst.writeMask = writeMask;
+			dst.hasWriteMask = true;
+			out->rtBlendOverrideMask |= (1u << rtIdx);
 			return true;
 		}
 		if (k == L"topology") {
