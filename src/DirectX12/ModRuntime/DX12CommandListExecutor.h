@@ -1232,11 +1232,13 @@ public:
 			return true;
 		}
 		if (graphicsSrv && useLayoutDirectSrv && mReplacement) {
+			bool slotAbsentInRoot = false;
 			const bool queued = DX12QueueDirectDrawTexture(mDevice, mCommandList, target, source,
-				mReloadGeneration, mOrderedGraphicsSrvPatches);
-			// A denied game stage may still supply a logical input to a custom
-			// shader. Resolve that input through the ordinary assignment path.
-			if (queued || !DX12GraphicsSrvStageDenied(mCommandList, target.stage)) {
+				mReloadGeneration, mOrderedGraphicsSrvPatches, &slotAbsentInRoot);
+			// A denied game stage (or a high UI register such as ps-t100 / ps-t127 absent
+			// from the host 3D root signature) may still supply a logical input to a custom
+			// shader element. Resolve that input through the ordinary assignment path.
+			if (queued || (!slotAbsentInRoot && !DX12GraphicsSrvStageDenied(mCommandList, target.stage))) {
 				if (!queued && preserveSrvOnNull)
 					return false;
 				if (!queued)

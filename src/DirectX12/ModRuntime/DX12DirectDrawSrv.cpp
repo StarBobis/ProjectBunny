@@ -970,8 +970,10 @@ bool DX12GraphicsSrvStageDenied(ID3D12GraphicsCommandList *list, Bunny::CommandL
 
 bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const Bunny::CommandListTarget &target, const std::wstring &resourceName, UINT64 generation,
-	std::shared_ptr<DX12DirectDrawPatchList> &patches)
+	std::shared_ptr<DX12DirectDrawPatchList> &patches, bool *outSlotAbsentInRoot)
 {
+	if (outSlotAbsentInRoot)
+		*outSlotAbsentInRoot = false;
 	const bool repeatWork = DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::RepeatRecordingWork);
 	// A failed first assignment still creates an empty ordered snapshot,
 	// which is distinct from using shared replacement bindings.
@@ -1038,8 +1040,11 @@ bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList 
 			binding.tableHeap = state->cbvSrvUavHeap;
 		}
 	}
-	if (!binding.tableHeap)
+	if (!binding.tableHeap) {
+		if (!slotDeclared && outSlotAbsentInRoot)
+			*outSlotAbsentInRoot = true;
 		return reject(slotDeclared ? "slot_table_unbound" : "slot_not_declared");
+	}
 	const auto view = !_wcsicmp(resourceName.c_str(), L"null") ?
 		DX12DrawTextureCaptureUtils::NullView(device, list, target, nullptr, generation) :
 		DX12DdsTextureLoadUtils::LoadDrawTextureView(device, list, resourceName, nullptr, true);

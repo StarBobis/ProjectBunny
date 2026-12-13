@@ -5238,6 +5238,28 @@ void TestPresentCommandLists(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 	Require(chain3->GetCurrentBackBufferIndex() == previous && vm.Evaluate(L"$runs") == 2 &&
 		ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{0xff0000ff,0xffff0000},
 		"pre renders both draws into the previously presented flip-sequential buffer");
+
+	// Present 2D UI overlay saving and restoring ps-t127 (`ResourceSaved = ref ps-t127` /
+	// `ps-t127 = ref ResourceSaved`) must stay on the native swap-chain Present program and
+	// preserve outer bindings across nested UI draws without dropping high-slot textures.
+	std::ofstream(dir / L"slot127-ps.hlsl") <<
+		"Texture1D<float4> p:register(t120);Texture2D<float4> art:register(t127);"
+		"float4 main(float4 pos:SV_Position):SV_Target{"
+		"if((pos.x>=32)!=(p.Load(int2(1,0)).x>0))discard;"
+		"uint w=0,h=0;art.GetDimensions(w,h);if(w==0||h==0)return float4(1,0,1,1);"
+		"return art.Load(int3(0,0,0));}";
+	load("[Present]\npost ps-t127=ResourceBlack\npost x1=0\npost run=CommandListNestedMenu\n"
+		"post x1=1\npost run=CustomShaderMenu127\npost ps-t127=null\n"
+		"[CommandListNestedMenu]\nResourceSaved127=ref ps-t127\n"
+		"ps-t127=ResourceWhite\nrun=CustomShaderMenu127\nps-t127=ref ResourceSaved127\n"
+		"[CustomShaderMenu127]\nvs=paint-vs.hlsl\nps=slot127-ps.hlsl\ncull=none\no0=set_viewport bb\ndraw=3,0\n"
+		"[ResourceBlack]\nfilename=black.dds\n[ResourceWhite]\nfilename=white.dds\n[ResourceSaved127]\n");
+	Require(!DX12ModPresentReplacementPendingForCurrentPresent(),
+		"Present ps-t127 save/restore stays on the standalone swap-chain Present program");
+	Check(chain->Present(0, 0));
+	Require(ReadPresentPixels(device, queue, chain3.Get()) == std::array<UINT, 2>{0xffffffff, 0xff000000},
+		"Present ps-t127 save/restore binds high-slot UI texture and restores outer ps-t127 binding");
+	std::filesystem::remove(dir / L"slot127-ps.hlsl");
 	// Read three 1D slots in the same PS. On each F10 exactly the configured
 	// slot must see x7 and both unbound slots must sample as zero.
 	std::ofstream(dir / "params-vs.hlsl") <<
@@ -13227,6 +13249,8 @@ void TestNativePaletteViewCoverage(ID3D12Device *device)
 	const auto config = std::filesystem::current_path() /
 		(L"sparse-palette-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
 	const auto shaderPath = std::filesystem::path(config).replace_extension(L".cso");
+	const auto uiTexPath = std::filesystem::path(config).replace_extension(L".dds");
+	WriteSinglePixelDds(uiTexPath, 0xff00ff00);
 	constexpr char shaderSource[] =
 		"StructuredBuffer<uint4> palette:register(t0); RWStructuredBuffer<uint4> dst:register(u0);"
 		"[numthreads(1,1,1)] void main(){dst[0]=palette[0];}";
@@ -13244,7 +13268,8 @@ void TestNativePaletteViewCoverage(ID3D12Device *device)
 			"compute_scope=command_list\ncompute_full_write=1\n"
 			"[CommandListSkin]\nif thread_group_count_x == 2\nrun=CustomShaderSkin\nendif\n"
 			"[CustomShaderSkin]\ncs=" << shaderPath.filename().string() <<
-			"\ncs-t0=ResourcePaletteInput\ncs-u0=ResourceSkinned\ndispatch=1,1,1\n";
+			"\ncs-t0=ResourcePaletteInput\ncs-u0=ResourceSkinned\ndispatch=1,1,1\n"
+			"[ResourceOverlayUi]\nfilename=" << uiTexPath.filename().string() << "\n";
 	}
 	const bool loaded = DX12ModRuntimeLoad(config.c_str());
 	std::filesystem::remove(config);
@@ -13314,6 +13339,25 @@ void TestNativePaletteViewCoverage(ID3D12Device *device)
 	readback->Unmap(0, &noRead);
 	std::filesystem::remove(shaderPath);
 	Require(matched, "PreSkin reads a nonzero first element once and copies its result to the IA buffer");
+
+	{
+		List gfxList(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		gfxList.list->SetDescriptorHeaps(1, heaps);
+		gfxList.list->SetGraphicsRootSignature(root.Get());
+		gfxList.list->SetGraphicsRootDescriptorTable(0, visible->GetGPUDescriptorHandleForHeapStart());
+		auto *nativeGfx = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(gfxList.list.Get()));
+		DX12ModIaReplacement uiRep;
+		DX12CommandListExecutor uiExec(device, nativeGfx, {}, {DrawCall::DrawInstanced, 4}, &uiRep);
+		const Bunny::CommandListTarget ps127{Bunny::CommandListTargetKind::ShaderResource, Bunny::CommandListShaderStage::Pixel, 127};
+		std::shared_ptr<const DX12TextureView> uiSaved;
+		Require(uiExec.ApplySetDescriptorResourceAction(ps127, L"ResourceOverlayUi") &&
+			(!uiExec.mOrderedGraphicsSrvPatches || uiExec.mOrderedGraphicsSrvPatches->empty()) &&
+			uiExec.mPixelShaderResourceNames.contains(127) &&
+			uiExec.ReadGraphicsTexture(ps127, uiSaved) && uiSaved && uiSaved->resource,
+			"NativePaletteViews=1 preserves high-slot ps-t127 custom UI texture bookkeeping when absent from host 3D root");
+		Check(gfxList.list->Close());
+	}
+	std::filesystem::remove(uiTexPath);
 
 	const auto dest = slot(visible.Get(), 0);
 	const auto untracked = slot(staging.Get(), 2);
