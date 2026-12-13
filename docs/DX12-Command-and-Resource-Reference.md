@@ -16,7 +16,7 @@
 
 | 节前缀 | 解析入口 | 产物 |
 | --- | --- | --- |
-| `CommandList`、`BuiltInCommandList`、`CustomShader`、`BuiltInCustomShader`；以及精确的 `Present`、`Constants` | `MigotoCommandListParser::ParseSections` | `CommandListConfig`（动作流） |
+| `CommandList`、`BuiltInCommandList`、`CustomShader`、`BuiltInCustomShader`；以及精确的 `Present`、`Constants`、`ClearRenderTargetView`、`ClearDepthStencilView`、`ClearUnorderedAccessViewUint`、`ClearUnorderedAccessViewFloat` | `MigotoCommandListParser::ParseSections` / `DX12CompileClearEventPrograms` | `CommandListConfig`（动作流）与 Clear 事件程序 |
 | `ShaderOverride` | `MigotoShaderOverrideParser::ParseSections` | `ShaderOverrideConfig` |
 | `TextureOverride` | `MigotoTextureOverrideParser::ParseSections` | `TextureOverrideConfig` |
 | `Resource`、`Pool` | `MigotoResourceParser::ParseSections` / `DX12TextureFifo.h` | `ResourceConfig`（含文件纹理池 `ring`/`fifo`/`static`） |
@@ -44,7 +44,7 @@
 
 ```
 run / run_draw_batch / run_direct_draw_batch → reset_per_frame_limits → preset / exclude_preset
-→ checktextureoverride → gpu_draw_gate → handling(skip|abort)
+→ checktextureoverride（含 this） → special（draw_3dmigoto_overlay） → gpu_draw_gate → handling(skip|abort)
 → draw / drawindexed / drawinstanced / drawindexedinstanced / drawinstancedindirect / drawindexedinstancedindirect
 → dispatch / dispatchindirect → dump / analyse_options / store / clear
 → vs/hs/ds/gs/ps/cs → pre/post $x | pre/post xNN → local $x → $x | global $x | persist $x
@@ -203,8 +203,19 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 `CheckTextureOverride = <绑定目标>`（`DX12Config.h:830`）：在当前上下文查找该目标上是否存在可命中的 TextureOverride，若命中则执行该覆盖段的命令列表与动作（`DX12CommandListExecutor.h:894`，`RunCheckTextureOverrideTarget`）。
 
 - 目标按 §2.6 的目标语法解析；常量缓冲 / SRV / UAV 三类目标会预热描述符覆盖缓存。
+- 在四个 Clear 事件段（`[ClearRenderTargetView]`、`[ClearDepthStencilView]`、`[ClearUnorderedAccessViewUint]`、`[ClearUnorderedAccessViewFloat]`）中，还支持 `CheckTextureOverride = this`，按当前被清除视图的描述哈希及模糊尺寸规则匹配 `[TextureOverride*]`，并在 `pre` 阶段尊重 `handling = skip`（跳过原生 Clear）与 `pre`/`post handling = abort`。
 - 未命中时不做任何事，不报错。
 - 命中时执行的是该覆盖段自己的 `pre` / `run` / `post` 链接与动作，递归深度同样受限。
+
+### 2.8.1 内置命令列表与 `special = draw_3dmigoto_overlay`
+
+配置加载时自动向全局命名空间注入三个与 DX11 一致的内置段（用户配置已定义同名段时以用户配置为准）：
+
+- `[BuiltInCustomShaderDisableScissorClipping]`：`scissor_enable = false` + `rasterizer_state_merge = true` + `draw = from_caller` + `handling = skip`，绘制期间将裁剪矩形临时放宽为全视口范围并在绘制后恢复调用者原裁剪矩形。
+- `[BuiltInCustomShaderEnableScissorClipping]`：`scissor_enable = true` + `rasterizer_state_merge = true` + `draw = from_caller` + `handling = skip`。
+- `[BuiltInCommandListUnbindAllRenderTargets]`：`o0`–`o7` 与 `oD` 置 `null`，绘制期间临时解绑当前 RTV/DSV 并在绘制后恢复调用者的原始输出目标。
+
+`special = draw_3dmigoto_overlay`（`DrawOverlay`）可在 `[Present]`、命令列表或 Clear 事件中手动指定 3DMigoto 叠字/HUD 的绘制顺序；执行后抑制本次 Present 尾部的重复自动 HUD 渲染，避免叠字绘制两次。
 
 ### 2.9 资源赋值、复制、区域、采样与资源池
 
@@ -235,7 +246,7 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 | `blend_factor[0]`–`blend_factor[3]` | 有限浮点数 | 游戏绘制与 `scope = caller` 中调用 `OMSetBlendFactor` 并恢复原值；独立 Present 不应用。 |
 | `alpha_to_coverage` / `sample_mask` | 布尔表达式 / 十六进制掩码 | 覆盖采样掩码与 Alpha-to-Coverage。 |
 | `fill` / `cull` / `front` | 枚举（支持 `D3D11_*` 前缀） | 光栅化填充、剔除与正面绕序。 |
-| `depth_clip_enable`、`multisample_enable`、`antialiased_line_enable`、`depth_bias`、`slope_scaled_depth_bias`、`depth_bias_clamp` | 加载期表达式 | 深度裁剪、线条光栅化模式与静态深度偏移（动态深度偏移管线会跳过冲突覆盖）。 |
+| `depth_clip_enable`、`multisample_enable`、`antialiased_line_enable`、`scissor_enable`、`rasterizer_state_merge`、`depth_bias`、`slope_scaled_depth_bias`、`depth_bias_clamp` | 加载期表达式 | 深度裁剪、线条光栅化模式、动态裁剪矩形放宽/恢复与静态深度偏移（动态深度偏移管线会跳过冲突覆盖）。 |
 | `depth_enable`、`depth_write_mask`、`depth_func`、`stencil_enable`、`stencil_read_mask`、`stencil_write_mask`、`stencil_front`、`stencil_back`、`stencil_ref` | 枚举 / 掩码 / 加载期表达式 | 游戏绘制与 `scope = caller` 的深度模板覆盖（裸 `depth =` / `stencil =` 仅记录不消费）。 |
 | `topology` | 图元拓扑枚举 | 独立 Present 默认 `TriangleList`；游戏绘制省略时沿用游戏拓扑。 |
 | `o0` – `o7` | `bb` / `set_viewport bb` | 独立 Present 仅接受 `o0 = bb` / `o0 = set_viewport bb`（拒绝 `od`）。 |

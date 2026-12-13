@@ -142,6 +142,8 @@ public:
 	std::optional<bool> depthClipEnable;
 	std::optional<bool> multisampleEnable;
 	std::optional<bool> antialiasedLineEnable;
+	std::optional<bool> scissorEnable;
+	bool rasterizerStateMerge = false;
 	std::optional<int> depthBias;
 	std::optional<float> depthBiasClamp;
 	std::optional<float> slopeScaledDepthBias;
@@ -199,7 +201,8 @@ class DX12CustomShaderElementParser
 public:
 	static bool IsCustomShaderSectionName(const std::wstring &namespacedSection)
 	{
-		return MigotoIniCommandListUtils::StartsWithI(namespacedSection, L"CustomShader");
+		return MigotoIniCommandListUtils::StartsWithI(namespacedSection, L"CustomShader") ||
+			MigotoIniCommandListUtils::StartsWithI(namespacedSection, L"BuiltInCustomShader");
 	}
 
 	// Rebuilds an element spec from the parsed command-list actions of its
@@ -346,7 +349,14 @@ public:
 		out->depthClipEnable = readBool(L"depth_clip_enable");
 		out->multisampleEnable = readBool(L"multisample_enable");
 		out->antialiasedLineEnable = readBool(L"antialiased_line_enable");
-		return anyState || out->hasFill || out->hasCull || out->hasFrontDirection || out->alphaToCoverage.has_value();
+		out->scissorEnable = readBool(L"scissor_enable");
+		if (const auto merge = readBool(L"rasterizer_state_merge"))
+			out->rasterizerStateMerge = *merge;
+		if (out->rasterizerStateMerge || (out->scissorEnable.has_value() &&
+			!out->hasStage[0] && !out->hasStage[4] && !out->hasStage[5]))
+			out->callerGraphics = true;
+		return anyState || out->hasFill || out->hasCull || out->hasFrontDirection ||
+			out->alphaToCoverage.has_value() || out->scissorEnable.has_value() || out->rasterizerStateMerge;
 	}
 
 	static void AddToRegistry(const CommandListConfig &config,

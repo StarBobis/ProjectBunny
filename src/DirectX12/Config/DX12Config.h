@@ -546,7 +546,8 @@ enum class CommandListTargetKind
 	VertexBuffer,
 	ConstantBuffer,
 	ShaderResource,
-	UnorderedAccessView
+	UnorderedAccessView,
+	This
 };
 
 class CommandListTarget
@@ -600,7 +601,8 @@ enum class CommandListActionKind
 	AnalyseOptions,
 	DumpResource,
 	GpuDrawGate,
-	SetCommandListProxy
+	SetCommandListProxy,
+	DrawOverlay
 };
 
 inline bool IsIndirectGraphicsDraw(CommandListActionKind kind)
@@ -1040,6 +1042,7 @@ static bool IsRenderStateKey(const std::wstring &value)
 		value == L"stencil_front" || value == L"stencil_back" || value == L"stencil_ref" ||
 		value == L"depth_bias" || value == L"depth_bias_clamp" || value == L"slope_scaled_depth_bias" ||
 		value == L"multisample_enable" || value == L"antialiased_line_enable" ||
+		value == L"scissor_enable" || value == L"rasterizer_state_merge" ||
 		value.starts_with(L"blend_factor[");
 }
 
@@ -1546,6 +1549,11 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 		action->kind = CommandListActionKind::ResetPerFrameLimit;
 		return IsCustomShaderName(value) || MigotoCommandListParserText::StartsWithI(value, L"Resource");
 	}
+	if ((key == L"special" || key == L"pre special") &&
+		MigotoCommandListParserText::EqualsI(value, L"draw_3dmigoto_overlay")) {
+		action->kind = CommandListActionKind::DrawOverlay;
+		return true;
+	}
 	if (MigotoCommandListParserText::StartsWithI(key, L"CommandList") ||
 		MigotoCommandListParserText::StartsWithI(key, L"pre CommandList"))
 		return ParseCommandListProxy(key, value, entry, ini, *action);
@@ -1561,6 +1569,11 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 
 	if (key == L"checktextureoverride") {
 		action->kind = CommandListActionKind::CheckTextureOverride;
+		if (MigotoCommandListParserText::EqualsI(value, L"this")) {
+			action->target = CommandListTarget();
+			action->target.kind = CommandListTargetKind::This;
+			return true;
+		}
 		return MigotoCommandListParser::ParseTarget(value, &action->target);
 	}
 

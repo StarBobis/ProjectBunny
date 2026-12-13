@@ -34,7 +34,8 @@ run = CommandListApply
 | `run = CustomShader名称` | 调用自定义着色器。普通计算覆盖可运行带独立 CS 的段，调用后通过 `compute_dispatch_succeeded` 读取结果。[计算示例](./shaders.md#计算派发的前后命令) |
 | `reset_per_frame_limits = CustomShader名称` 或 `reset_per_frame_limits = Resource名称` | 清零该着色器的本帧调用次数或该资源的本帧赋值次数。包含文件优先匹配同一命名空间的目标，其次匹配全局目标。 |
 | `preset = 名称`、`exclude_preset = 名称` | 向命名 `[Preset*]` 发出本帧触发或排除信号 |
-| `CheckTextureOverride = ps-t0` | 检查固定槽的覆盖规则 |
+| `CheckTextureOverride = ps-t0` / `CheckTextureOverride = this` | 检查固定槽的覆盖规则；在四个 `[Clear*]` 事件段中可用 `this` 匹配当前被清除的视图 |
+| `special = draw_3dmigoto_overlay` | 在 `[Present]` 或命令列表中手动指定 3DMigoto 叠字/HUD 的绘制顺序，并抑制帧尾重复绘制 |
 | `gpu_draw_gate = Resource名称` | 读取同次计算写入的录制缓冲，由 GPU 决定提交替换绘制或保留原绘制 |
 | `handling = skip` | 跳过原始 draw/dispatch |
 | `cs-tN = Resource名称`、`cs-uN = Resource名称`、`cs-cbN = Resource名称` | 指定后续游戏计算派发或独立 CustomShader 的输入、输出或常量缓冲区。`cs-cbN = null` 使对应常量读零。[资源改绑示例](./shaders.md#替换游戏-cs-的输入和输出) |
@@ -59,6 +60,11 @@ run = CommandListApply
 | `clear = Resource名称 [值...]` | 清除命名的可写计算缓冲区 |
 | `analyse_options = ...`、`dump = [格式...] Resource名称` | F8 帧分析期间按调用选择导出项或导出命名资源 |
 | `xN/yN/zN/wN = 表达式` | IniParams 分量 |
+
+### Clear 事件与内置命令列表
+
+- 支持 `[ClearRenderTargetView]`、`[ClearDepthStencilView]`、`[ClearUnorderedAccessViewUint]` 和 `[ClearUnorderedAccessViewFloat]` 四个事件段，支持 `pre`/`post`、局部变量、`handling = skip`（跳过原生清除）、`handling = abort`、`CheckTextureOverride = this`、命令列表调用与计算/资源操作。
+- 加载配置时自动注入三个 DX11 内置段（未在用户 INI 中重定义时生效）：`[BuiltInCustomShaderDisableScissorClipping]`（临时禁用裁剪并恢复）、`[BuiltInCustomShaderEnableScissorClipping]` 与 `[BuiltInCommandListUnbindAllRenderTargets]`（临时解绑 `o0`–`o7`/`oD` 并在绘制后恢复）。
 
 命令能被解析与能在所有钩子执行是两回事。绘制、纹理捕获、计算和自定义元素各自需要相应资源上下文。
 

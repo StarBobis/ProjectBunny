@@ -307,6 +307,8 @@ public:
 		std::array<float, 4> blendFactor{};
 		unsigned blendFactorMask = 0;
 		std::optional<UINT> stencilRef;
+		std::optional<bool> scissorEnable;
+		bool unbindRenderTargets = false;
 		bool beforeOriginal = false;
 
 		static DrawCall FromAction(const Bunny::CommandListAction &action, const uint32_t *args)
@@ -458,12 +460,13 @@ public:
 		UINT drawStart = 0;
 		UINT drawInstanceCount = 1;
 		UINT drawFirstInstance = 0;
+		bool drawOverlayHere = false;
 	};
 	std::vector<CustomElementRecord> customElementRecords;
 
 	void AddCustomElementRecord(const CustomElementRecord &record)
 	{
-		if (record.spec.section.empty())
+		if (record.spec.section.empty() && !record.drawOverlayHere)
 			return;
 		customElementRecords.push_back(record);
 	}

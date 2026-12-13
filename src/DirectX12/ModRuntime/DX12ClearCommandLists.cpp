@@ -1,0 +1,386 @@
+#include "DX12ModRuntimeInternal.h"
+#include "DX12ClearCommandLists.h"
+#include "DX12DispatchCommandLists.h"
+#include "Config/DX12CpuCommandLists.h"
+
+#include <array>
+
+struct DX12ClearEventPrograms
+{
+	std::unordered_map<std::wstring, Bunny::PhasedCommandList> lists;
+	std::unordered_set<std::wstring> proxyDestinations;
+	DX12CustomShaderElementMap computeShaders;
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
+	uint8_t activeMask = 0;
+};
+
+struct DX12ClearEventInvocation
+{
+	std::shared_ptr<const DX12ClearEventPrograms> programs;
+	std::shared_ptr<const DX12CommandExecutionRuntimeSnapshot> snapshot;
+	UINT64 generation = 0;
+	DX12ClearEventKind kind = DX12ClearEventKind::RenderTargetView;
+	ID3D12GraphicsCommandList *commandList = nullptr;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	DX12DescriptorSummary viewSummary{};
+	bool hasViewSummary = false;
+	DX12IaHashState emptyIa{};
+	DX12ModIaReplacement dummyReplacement{};
+	std::unique_ptr<DX12CommandListExecutor> executor;
+	std::unordered_map<const Bunny::PhasedCommandList *, Bunny::CommandListExecution> frames;
+
+	ID3D12Device *EnsureDevice()
+	{
+		if (!device && commandList)
+			commandList->GetDevice(IID_PPV_ARGS(&device));
+		return device.Get();
+	}
+
+	DX12CommandListExecutor &EnsureExecutor(const DrawCallParameters &call)
+	{
+		if (!executor) {
+			executor = std::make_unique<DX12CommandListExecutor>(
+				EnsureDevice(), commandList, emptyIa, call, &dummyReplacement);
+		}
+		return *executor;
+	}
+};
+
+void DX12ClearEventInvocationDeleter::operator()(DX12ClearEventInvocation *invocation) const
+{
+	delete invocation;
+}
+
+namespace {
+
+std::shared_ptr<const DX12ClearEventPrograms> gActiveClearPrograms;
+
+constexpr std::array<const wchar_t *, static_cast<size_t>(DX12ClearEventKind::Count)> kClearSectionNames = {
+	L"clearrendertargetview",
+	L"cleardepthstencilview",
+	L"clearunorderedaccessviewuint",
+	L"clearunorderedaccessviewfloat",
+};
+
+constexpr std::array<const wchar_t *, static_cast<size_t>(DX12ClearEventKind::Count)> kClearSectionTitleNames = {
+	L"ClearRenderTargetView",
+	L"ClearDepthStencilView",
+	L"ClearUnorderedAccessViewUint",
+	L"ClearUnorderedAccessViewFloat",
+};
+
+bool SupportsClearAction(const Bunny::CommandListAction &action)
+{
+	using Kind = Bunny::CommandListActionKind;
+	switch (action.kind) {
+	case Kind::Run:
+		return MigotoIniCommandListUtils::IsExplicitCommandListSection(action.commandList) &&
+			!action.batchDraws;
+	case Kind::CheckTextureOverride:
+	case Kind::HandlingSkip:
+	case Kind::HandlingAbort:
+	case Kind::ControlFlow:
+	case Kind::VariableAssignment:
+	case Kind::LocalVariableAssignment:
+	case Kind::SetShaderConstant:
+	case Kind::SetCommandListProxy:
+	case Kind::ResourceAssignment:
+	case Kind::ClearUav:
+	case Kind::StoreBufferFloat:
+	case Kind::DumpResource:
+	case Kind::SignalPreset:
+	case Kind::AnalyseOptions:
+	case Kind::ResetPerFrameLimit:
+	case Kind::DrawOverlay:
+	case Kind::SetConstantBuffer:
+	case Kind::SetShaderResource:
+	case Kind::SetUnorderedAccessView:
+	case Kind::SetShader:
+	case Kind::Dispatch:
+	case Kind::DispatchIndirect:
+		return true;
+	default:
+		return false;
+	}
+}
+
+void ResolveClearViewSummary(
+	ID3D12Device *device,
+	D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle,
+	ID3D12Resource *uavResource,
+	DX12DescriptorSummary &summary,
+	bool &hasSummary)
+{
+	summary = {};
+	hasSummary = false;
+	if (cpuHandle.ptr != 0 && DX12FindDescriptorSummaryByCpuHandle(cpuHandle.ptr, &summary))
+		hasSummary = true;
+	if (uavResource) {
+		if (!summary.resource)
+			summary.resource = uavResource;
+		if (!summary.hasResourceDesc) {
+			summary.resourceDesc = uavResource->GetDesc();
+			summary.hasResourceDesc = true;
+		}
+		hasSummary = true;
+	}
+	if (hasSummary && summary.huntHash == 0 && summary.hasResourceDesc) {
+		summary.huntHash = DX12TextureHashUtils::DescriptorHuntHash(device, summary);
+		if (summary.huntHash == 0 && summary.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+			summary.huntHash = DX12TextureHashUtils::Dx11StyleTexture2DDescHash(summary.resourceDesc, 0);
+	}
+}
+
+bool RunClearThisTextureOverrides(
+	DX12ClearEventInvocation &inv,
+	bool post,
+	bool &skip)
+{
+	if (!inv.hasViewSummary || !inv.snapshot)
+		return true;
+	std::vector<const Bunny::TextureOverrideConfig *> matched;
+	std::unordered_set<std::wstring> seenSections;
+	if (inv.viewSummary.huntHash != 0) {
+		const auto bucket = inv.snapshot->textureOverridesByHash.find(inv.viewSummary.huntHash);
+		if (bucket != inv.snapshot->textureOverridesByHash.end()) {
+			for (const auto &triggered : bucket->second) {
+				if (triggered.config && seenSections.insert(triggered.config->section).second)
+					matched.push_back(triggered.config);
+			}
+		}
+	}
+	if (inv.viewSummary.hasResourceDesc) {
+		const auto usage = inv.viewSummary.hasResourceHeapType ?
+			Bunny::TextureDimensionMatch::UsageForHeap(inv.viewSummary.resourceHeapType) :
+			std::optional<Bunny::TextureDimensionMatch::Usage>(Bunny::TextureDimensionMatch::Default);
+		if (usage) {
+			const auto &candidates = inv.snapshot->textureOverridesByUsage[*usage];
+			for (const auto &triggered : candidates) {
+				if (!triggered.config || !triggered.config->dimensions)
+					continue;
+				if (!triggered.config->dimensions->Matches(inv.viewSummary.resourceDesc, 0))
+					continue;
+				if (seenSections.insert(triggered.config->section).second)
+					matched.push_back(triggered.config);
+			}
+		}
+	}
+	if (matched.empty())
+		return true;
+	std::stable_sort(matched.begin(), matched.end(), [](const auto *a, const auto *b) {
+		if (a->matchPriority != b->matchPriority)
+			return a->matchPriority > b->matchPriority;
+		return a->section < b->section;
+	});
+	auto &executor = inv.EnsureExecutor({});
+	for (const auto *config : matched) {
+		DX12TextureOverrideMatch match;
+		match.config = config;
+		match.preRuntimeEffect = true;
+		match.postRuntimeEffect = true;
+		match.matchedHash = inv.viewSummary.huntHash;
+		match.descriptorHash = inv.viewSummary.huntHash;
+		inv.dummyReplacement.skip = false;
+		executor.RunTextureOverride(match, 1, post);
+		if (!post && inv.dummyReplacement.skip)
+			skip = true;
+	}
+	return true;
+}
+
+void RunClearEventPhase(DX12ClearEventInvocation &inv, bool post, bool &skip)
+{
+	const auto &programs = *inv.programs;
+	const std::wstring rootName = kClearSectionNames[static_cast<size_t>(inv.kind)];
+	const auto frameFor = [&](const Bunny::PhasedCommandList &body) -> Bunny::CommandListExecution & {
+		auto [it, inserted] = inv.frames.try_emplace(&body);
+		if (inserted) {
+			auto &vm = it->second.vm;
+			vm.PushLocalScope();
+			vm.callNumbers = DX12CommandListRuntime::GetCallNumbers(inv.commandList);
+			vm.resourceContext = &inv;
+			vm.shaderFilter = [](const void *ctx, size_t stage) {
+				return DX12ReadBoundShaderFilter(static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, stage);
+			};
+			vm.scissor = [](const void *ctx, unsigned slot, ParamOverrideType edge) {
+				return DX12CommandListExecutor::ReadGameScissor(
+					static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, slot, edge);
+			};
+			vm.iaProperty = [](const void *ctx, std::optional<unsigned> vertexSlot, migoto::ResourceProperty property, const DrawCallParameters &call) {
+				return DX12CommandListExecutor::ReadGameIaProperty(
+					static_cast<const DX12ClearEventInvocation *>(ctx)->commandList, vertexSlot, property, call);
+			};
+			vm.resourceDeclared = DX12NamedResourceDeclared;
+			vm.resourceProperty = [](const void *ctx, const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) {
+				auto *invocation = const_cast<DX12ClearEventInvocation *>(static_cast<const DX12ClearEventInvocation *>(ctx));
+				return DX12ReadNamedResourceProperty(invocation->EnsureDevice(), invocation->commandList,
+					invocation->executor ? invocation->executor->mComputeSession.get() : nullptr, name, ns, property);
+			};
+		}
+		return it->second;
+	};
+	const auto apply = [&](MigotoCommandVmUtils::State &vm, const Bunny::CommandListAction &action) {
+		using Kind = Bunny::CommandListActionKind;
+		switch (action.kind) {
+		case Kind::HandlingSkip:
+			if (!post)
+				skip = true;
+			break;
+		case Kind::CheckTextureOverride:
+			if (action.target.kind == Bunny::CommandListTargetKind::This) {
+				RunClearThisTextureOverrides(inv, post, skip);
+			} else {
+				auto &executor = inv.EnsureExecutor(vm.call);
+				inv.dummyReplacement.skip = false;
+				executor.RunCheckTextureOverrideTarget(action.target, 1, post);
+				if (!post && inv.dummyReplacement.skip)
+					skip = true;
+			}
+			break;
+		case Kind::DrawOverlay:
+			DX12SuppressAutoOverlayForCurrentPresent();
+			break;
+		case Kind::DumpResource:
+			if (DX12FrameAnalysisState::IsCapturing()) {
+				auto &executor = inv.EnsureExecutor(vm.call);
+				DX12DumpNamedResource(executor.mDevice, inv.commandList, executor.mComputeSession.get(), inv.generation, action);
+			}
+			break;
+		case Kind::StoreBufferFloat: {
+			auto &executor = inv.EnsureExecutor(vm.call);
+			DX12StoreBufferFloat(executor.mDevice, inv.commandList, executor.mComputeSession.get(), inv.generation, vm, action);
+			break;
+		}
+		case Kind::ClearUav:
+			inv.EnsureExecutor(vm.call).ApplyUavClear(action, inv.generation);
+			break;
+		case Kind::ResourceAssignment:
+			if (inv.generation == DX12ModGetReloadGenerationFast())
+				inv.EnsureExecutor(vm.call).ApplyResourceAssignment(action, programs.frameLimits.get(), vm);
+			break;
+		case Kind::SetConstantBuffer:
+		case Kind::SetShaderResource:
+		case Kind::SetUnorderedAccessView:
+			if (action.target.stage == Bunny::CommandListShaderStage::Compute)
+				inv.EnsureExecutor(vm.call).ApplySetDescriptorResourceAction(action.target, action.resource, action.preserveSrvOnNull);
+			break;
+		default:
+			ApplyDx12CommandVmAction(vm, action, false, programs.frameLimits.get(), inv.generation);
+			break;
+		}
+	};
+	const auto runChild = [&](const Bunny::CommandListAction &action, bool childPost, const auto &run,
+		MigotoCommandVmUtils::State &caller) {
+		if (!Bunny::IsCpuCustomShader(action.commandList))
+			return Bunny::RunNamedCpuChild{}(action, childPost, run, caller);
+		const auto name = Bunny::IniDocumentText::ToLower(action.commandList);
+		const auto specIt = programs.computeShaders.find(name);
+		if (specIt == programs.computeShaders.end())
+			return true;
+		if (auto *limit = Bunny::FindCommandFrameLimit(programs.frameLimits.get(), name); limit && !limit->Enter()) {
+			caller.computeDispatchSucceeded = false;
+			return true;
+		}
+		auto &executor = inv.EnsureExecutor(caller.call);
+		if (const auto *config = executor.SnapshotCommandListConfig(specIt->second.section)) {
+			std::swap(executor.mVm, caller);
+			executor.RunCustomCompute(*config, childPost);
+			std::swap(executor.mVm, caller);
+		}
+		return true;
+	};
+	Bunny::RunPhasedCommandList(programs.lists, rootName, post, frameFor,
+		[](const auto &) { return true; }, apply, 0, runChild);
+}
+
+} // namespace
+
+std::shared_ptr<const DX12ClearEventPrograms> DX12CompileClearEventPrograms(
+	const Bunny::IniDocument &ini,
+	const DX12CustomShaderElementMap &elements,
+	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits)
+{
+	std::vector<std::wstring> roots;
+	for (const wchar_t *name : kClearSectionTitleNames) {
+		if (ini.FindSection(name))
+			roots.emplace_back(name);
+	}
+	if (roots.empty())
+		return {};
+	auto programs = std::make_shared<DX12ClearEventPrograms>();
+	programs->frameLimits = std::move(frameLimits);
+	programs->proxyDestinations = Bunny::CollectCommandListProxyGraph(ini).destinations;
+	programs->lists = Bunny::CompilePhasedCommandLists<decltype(programs->lists)>(
+		ini, std::move(roots), true, [](const auto &) { return true; }, SupportsClearAction);
+	for (const auto &[name, spec] : elements) {
+		if (!spec.IsComputeOnly(true))
+			continue;
+		const auto lower = Bunny::IniDocumentText::ToLower(name);
+		if (programs->lists.contains(lower))
+			programs->computeShaders.emplace(lower, spec);
+	}
+	uint8_t mask = 0;
+	for (size_t i = 0; i < kClearSectionNames.size(); ++i) {
+		const auto it = programs->lists.find(kClearSectionNames[i]);
+		if (it != programs->lists.end() && (!it->second.pre.empty() || !it->second.post.empty()))
+			mask |= static_cast<uint8_t>(1u << i);
+	}
+	programs->activeMask = mask;
+	return mask ? std::move(programs) : nullptr;
+}
+
+void DX12PublishClearEventProgramsLocked(std::shared_ptr<const DX12ClearEventPrograms> programs)
+{
+	const uint8_t mask = programs ? programs->activeMask : 0u;
+	gActiveClearPrograms = std::move(programs);
+	gDX12ActiveClearEventMask.store(mask, std::memory_order_release);
+}
+
+bool DX12RunClearEventPre(
+	DX12ClearEventKind kind,
+	ID3D12GraphicsCommandList *commandList,
+	D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle,
+	ID3D12Resource *uavResource,
+	DX12ClearEventHandle &outInvocation)
+{
+	outInvocation.reset();
+	if (DX12InternalReplayState::IsActive() || !DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
+		return false;
+	if (!DX12HasActiveClearEvent(kind))
+		return false;
+
+	std::shared_ptr<const DX12ClearEventPrograms> programs;
+	UINT64 generation = 0;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	programs = gActiveClearPrograms;
+	generation = gReloadGeneration;
+	ReleaseSRWLockShared(&gModLock);
+	if (!programs || !(programs->activeMask & static_cast<uint8_t>(1u << static_cast<uint8_t>(kind))))
+		return false;
+	if (!DX12CommandPhaseCurrent(generation))
+		return false;
+
+	DX12ClearEventHandle inv(new DX12ClearEventInvocation());
+	inv->programs = std::move(programs);
+	inv->snapshot = SnapshotCommandExecutionRuntimeShared();
+	inv->generation = generation;
+	inv->kind = kind;
+	inv->commandList = commandList;
+	ResolveClearViewSummary(inv->EnsureDevice(), cpuHandle, uavResource, inv->viewSummary, inv->hasViewSummary);
+
+	bool skip = false;
+	RunClearEventPhase(*inv, false, skip);
+	outInvocation = std::move(inv);
+	return skip;
+}
+
+void DX12RunClearEventPost(DX12ClearEventHandle &invocation)
+{
+	if (!invocation)
+		return;
+	if (DX12CommandPhaseCurrent(invocation->generation)) {
+		bool ignoredSkip = false;
+		RunClearEventPhase(*invocation, true, ignoredSkip);
+	}
+	invocation.reset();
+}

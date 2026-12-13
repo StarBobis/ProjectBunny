@@ -983,26 +983,36 @@ bool DX12ModRecordPresentOverlay(
 	UINT backBufferWidth,
 	UINT backBufferHeight,
 	const std::vector<DX12ModIaReplacement::CustomElementRecord> &records,
-	std::vector<const Bunny::PresetCommand *> &submittedSignals)
+	std::vector<const Bunny::PresetCommand *> &submittedSignals,
+	const std::function<UINT()> &recordInlineOverlay = {})
 {
 	if (!commandList || !device || !backBufferRtv.ptr)
 		return false;
 
-	Bunny::DX12CustomShaderTableHeap *tableHeap =
-		Bunny::DX12CustomShaderTableHeap::ForDevice(device);
-	Bunny::DX12IniParamsTexture *iniParamsTexture =
-		Bunny::DX12IniParamsTexture::ForDevice(device);
-	ID3D12RootSignature *rootSignature =
-		Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
-	if (!tableHeap || !iniParamsTexture || !rootSignature)
-		return false;
+	const bool hasCustomElements = std::ranges::any_of(records,
+		[](const auto &record) { return !record.drawOverlayHere; });
+	Bunny::DX12CustomShaderTableHeap *tableHeap = nullptr;
+	Bunny::DX12IniParamsTexture *iniParamsTexture = nullptr;
+	ID3D12RootSignature *rootSignature = nullptr;
 	const UINT slotIndex = channel.RecordingSlot();
-	if (!tableHeap->BeginPresent(slotIndex))
-		return false;
+	if (hasCustomElements) {
+		tableHeap = Bunny::DX12CustomShaderTableHeap::ForDevice(device);
+		iniParamsTexture = Bunny::DX12IniParamsTexture::ForDevice(device);
+		rootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
+		if (!tableHeap || !iniParamsTexture || !rootSignature)
+			return false;
+		if (!tableHeap->BeginPresent(slotIndex))
+			return false;
+	}
 
 	bool anyDrawn = false;
 	UINT previousVertexSlots = 0;
 	for (const DX12ModIaReplacement::CustomElementRecord &record : records) {
+		if (record.drawOverlayHere) {
+			if (recordInlineOverlay && recordInlineOverlay() != 0)
+				anyDrawn = true;
+			continue;
+		}
 		const Bunny::DX12CustomShaderElementSpec &spec = record.spec;
 		if (!spec.hasStage[0] || !spec.hasStage[4]) {
 			DX12_LOG("DX12CustomShaderDiag",
@@ -1158,7 +1168,9 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 	const bool hasModOverlay = !records.empty() || (includeHud &&
 		DX12StageGates::Enabled(DX12StageGates::Gate::ModPresent) &&
 		TakePendingPresentOverlay(swapChain, &records, &modDevice));
-	const bool hasOverlayText = includeHud && DX12NativeOverlayHasContent();
+	const bool hasInlineOverlay = std::ranges::any_of(records,
+		[](const auto &record) { return record.drawOverlayHere; });
+	const bool hasOverlayText = (includeHud || hasInlineOverlay) && DX12NativeOverlayHasContent();
 	if (!hasModOverlay && !hasOverlayText) {
 		if (modDevice)
 			modDevice->Release();
@@ -1216,23 +1228,40 @@ bool DX12PresentOverlayCompose(IDXGISwapChain *swapChain,
 				D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
 			bool anyDrawn = false;
+			bool inlineOverlayDrawn = false;
+			UINT overlayIndices = 0u;
 			std::vector<const Bunny::PresetCommand *> submittedSignals;
-			if (hasModOverlay)
+			if (hasModOverlay) {
+				auto recordInline = [&]() -> UINT {
+					inlineOverlayDrawn = true;
+					if (!textReady)
+						return 0u;
+					DX12_DIAG_QPC(inlineTextBegin);
+					const UINT drawn = DX12NativeOverlayRecord(
+						commandList, swapChain, queue, rtv, format, width, height);
+					DX12_PROF_ADD_US("Present.overlay_text_record", DX12_DIAG_ELAPSED_US(inlineTextBegin));
+					overlayIndices += drawn;
+					return drawn;
+				};
 				anyDrawn |= DX12ModRecordPresentOverlay(
 					commandList, *channel, device, rtv, format,
-					width, height, records, submittedSignals);
+					width, height, records, submittedSignals, recordInline);
+			}
 			// Only the text/HUD record is timed separately: it is the part that
 			// does per-frame work of its own (a content-key compare, and a
 			// re-layout when the report moved), whereas everything else here is
 			// either a one-off or the mod's own replay. Being able to subtract
 			// it is what makes the HUD's cost auditable.
-			DX12_DIAG_QPC(textBegin);
-			const UINT overlayIndices = textReady
-				? DX12NativeOverlayRecord(
-					commandList, swapChain, queue, rtv, format, width, height)
-				: 0u;
-			DX12_PROF_ADD_US("Present.overlay_text_record", DX12_DIAG_ELAPSED_US(textBegin));
-			anyDrawn |= overlayIndices != 0;
+			if (!inlineOverlayDrawn && includeHud) {
+				DX12_DIAG_QPC(textBegin);
+				const UINT tailIndices = textReady
+					? DX12NativeOverlayRecord(
+						commandList, swapChain, queue, rtv, format, width, height)
+					: 0u;
+				DX12_PROF_ADD_US("Present.overlay_text_record", DX12_DIAG_ELAPSED_US(textBegin));
+				overlayIndices += tailIndices;
+				anyDrawn |= tailIndices != 0;
+			}
 
 			TransitionBackBuffer(commandList, backBuffer,
 				D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);

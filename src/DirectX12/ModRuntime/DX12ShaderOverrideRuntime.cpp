@@ -860,7 +860,9 @@ void ClearCompiledPsoPlans()
 
 bool ReplacementHasAnyEffect(const DX12ModIaReplacement &replacement)
 {
-	return replacement.skip || !replacement.gameShaders.empty() || replacement.originalDraw.callerPipeline || replacement.originalDraw.orderedSrvPatches ||
+	return replacement.skip || !replacement.gameShaders.empty() || replacement.originalDraw.callerPipeline ||
+		replacement.originalDraw.orderedSrvPatches || replacement.originalDraw.unbindRenderTargets ||
+		replacement.originalDraw.scissorEnable.has_value() ||
 		!replacement.draws.empty() ||
 		!replacement.dispatches.empty() ||
 		!replacement.drawSrvPatches.empty() ||

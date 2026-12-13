@@ -291,11 +291,26 @@ bool DX12ModQueuePresentCustomElements(
 // rather than a submission of its own.
 struct DX12PresentCall {
 	bool settlePresetsAfterOverlay = false;
+	bool overlayDrawn = false;
 	uint64_t generation = 0;
 	std::wstring indexResource;
 	std::vector<std::pair<UINT, std::wstring>> vertexBuffers;
 	std::vector<std::pair<UINT, std::shared_ptr<const DX12TextureView>>> pixelTextures;
 };
+
+// Per-frame suppression when `special = draw_3dmigoto_overlay` already drew the
+// native overlay during this Present cycle (matches DX11 G->suppress_overlay).
+inline std::atomic<LONG> gDX12SuppressedAutoOverlayFrame{ -1 };
+
+inline void DX12SuppressAutoOverlayForCurrentPresent()
+{
+	gDX12SuppressedAutoOverlayFrame.store(DX12RuntimeState::GetPresentCount(), std::memory_order_release);
+}
+
+inline bool DX12IsAutoOverlaySuppressedForCurrentPresent()
+{
+	return gDX12SuppressedAutoOverlayFrame.load(std::memory_order_acquire) == DX12RuntimeState::GetPresentCount();
+}
 
 // True when the pre-phase already submitted the frame's overlay.
 bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bool post);

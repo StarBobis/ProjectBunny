@@ -519,6 +519,42 @@ inline bool MigotoIniLoader::LoadWithIncludes(const wchar_t *rootPath, MigotoIni
 	state.rootDir = MigotoIniLoaderPath::DirectoryOf(rootPath);
 	MigotoIniLoaderPath::LoadFile(rootPath, L"", &state);
 	MigotoIniLoaderPath::LoadQueuedIncludes(state);
+	{
+		// Inject the 3 DX11 built-in sections (IniHandler.cpp:InsertBuiltInIniSections)
+		// into the global namespace when not already defined by user configs.
+		static constexpr const wchar_t *kBuiltInDisableScissor =
+			L"[BuiltInCustomShaderDisableScissorClipping]\n"
+			L"scissor_enable = false\n"
+			L"rasterizer_state_merge = true\n"
+			L"draw = from_caller\n"
+			L"handling = skip\n";
+		static constexpr const wchar_t *kBuiltInEnableScissor =
+			L"[BuiltInCustomShaderEnableScissorClipping]\n"
+			L"scissor_enable = true\n"
+			L"rasterizer_state_merge = true\n"
+			L"draw = from_caller\n"
+			L"handling = skip\n";
+		static constexpr const wchar_t *kBuiltInUnbindRts =
+			L"[BuiltInCommandListUnbindAllRenderTargets]\n"
+			L"o0 = null\n"
+			L"o1 = null\n"
+			L"o2 = null\n"
+			L"o3 = null\n"
+			L"o4 = null\n"
+			L"o5 = null\n"
+			L"o6 = null\n"
+			L"o7 = null\n"
+			L"oD = null\n";
+		if (!state.document.FindSection(L"BuiltInCustomShaderDisableScissorClipping"))
+			state.document.AppendParse(kBuiltInDisableScissor, L"<builtin>", state.rootDir, L"",
+				migoto::InputDisableScope::ALL, nullptr, huntingMode);
+		if (!state.document.FindSection(L"BuiltInCustomShaderEnableScissorClipping"))
+			state.document.AppendParse(kBuiltInEnableScissor, L"<builtin>", state.rootDir, L"",
+				migoto::InputDisableScope::ALL, nullptr, huntingMode);
+		if (!state.document.FindSection(L"BuiltInCommandListUnbindAllRenderTargets"))
+			state.document.AppendParse(kBuiltInUnbindRts, L"<builtin>", state.rootDir, L"",
+				migoto::InputDisableScope::ALL, nullptr, huntingMode);
+	}
 
 	// The user config is loaded very last so the persisted values override the
 	// defaults declared by every other ini file (DX11: ParseIncludedIniFiles()

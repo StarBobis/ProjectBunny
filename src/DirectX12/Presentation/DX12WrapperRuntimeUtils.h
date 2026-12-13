@@ -619,7 +619,8 @@ public:
 			// guarantee intact - nothing is ever created from this path - while
 			// still letting the HUD be read in a session with no mod loaded.
 			DX12_DIAG_QPC_RESET(sliceBegin);
-			if (!composed && DX12NativeOverlayReady(swapChain))
+			if (!composed && !presentCall.overlayDrawn && !DX12IsAutoOverlaySuppressedForCurrentPresent() &&
+				DX12NativeOverlayReady(swapChain))
 				DX12PresentOverlayCompose(swapChain);
 			if (presentCall.settlePresetsAfterOverlay)
 				DX12ModProcessIdleFrameKeys(swapChain, input);
@@ -668,7 +669,7 @@ public:
 		// is composed into ONE command list and submitted with ONE
 		// ExecuteCommandLists, after the game's rendering and before the
 		// original Present (DX11 parity).
-		if (!composed)
+		if (!composed && !presentCall.overlayDrawn && !DX12IsAutoOverlaySuppressedForCurrentPresent())
 			DX12PresentOverlayCompose(swapChain);
 		if (presentCall.settlePresetsAfterOverlay)
 			DX12ModProcessIdleFrameKeys(swapChain, input);

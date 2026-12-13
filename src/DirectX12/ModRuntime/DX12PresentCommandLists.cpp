@@ -105,6 +105,7 @@ bool CanRunAtPresent(const Bunny::CommandListAction &action, bool element, int i
 	case Kind::LocalVariableAssignment:
 	case Kind::SetShaderConstant:
 	case Kind::SetCommandListProxy:
+	case Kind::DrawOverlay:
 		return true;
 	case Kind::Run:
 		return !action.batchDraws;
@@ -480,6 +481,12 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 		} else if (action.kind == Kind::ResourceAssignment) {
 			Bunny::ResourceCopyAdmission admission(program.frameLimits.get(), action.resource);
 			DX12CommandListExecutor::AssignNamedReference(action, inputs.Device(), nullptr, nullptr, generation, &admission, &vm);
+		} else if (action.kind == Kind::DrawOverlay) {
+			auto &record = records.emplace_back();
+			record.generation = generation;
+			record.drawOverlayHere = true;
+			call.overlayDrawn = true;
+			DX12SuppressAutoOverlayForCurrentPresent();
 		} else if (IsPresentDraw(action.kind) && shader) {
 			DX12ModIaReplacement::DrawCall draw;
 			std::wstring argumentBuffer;
@@ -531,5 +538,5 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 	Bunny::RunCpuCommandPhase(program.lists, L"present", post, [](const auto &) { return true; }, apply, 0, runChild);
 	if (records.empty())
 		return false;
-	return DX12PresentOverlayCompose(swapChain, std::move(records), !post);
+	return DX12PresentOverlayCompose(swapChain, std::move(records), !post && !call.overlayDrawn);
 }

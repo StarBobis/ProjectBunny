@@ -134,51 +134,91 @@ public:
 		const DX12ModIaReplacement::DrawCall *draw = nullptr, D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
 		: commandList(list)
 	{
-		if (!pipeline)
+		const bool hasDynamicState = draw && (draw->scissorEnable.has_value() || draw->unbindRenderTargets);
+		if (!pipeline && !hasDynamicState)
 			return;
 		auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
-		if (!state || !state->pipelineState)
+		if (!state)
+			return;
+		if (pipeline && !state->pipelineState)
 			return;
 		DX12InternalReplayScope replay;
-		if (draw && draw->stencilRef && !stencil.Bind(list, state->stencilRefs, *draw->stencilRef))
-			return;
-		original = state->BoundPipeline();
-		list->SetPipelineState(pipeline);
-		DX12RetainRecordedPipelineObject(list, state, pipeline);
-		if (topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED && topology != state->ia.primitiveTopology) {
-			originalTopology = state->ia.primitiveTopology;
-			list->IASetPrimitiveTopology(topology);
-		}
-		if (draw && draw->blendFactorMask) {
-			originalFactor = state->blendFactor;
-			auto factor = *originalFactor;
-			for (unsigned i = 0; i < factor.size(); ++i) {
-				if (draw->blendFactorMask & (1u << i))
-					factor[i] = draw->blendFactor[i];
+		if (pipeline) {
+			if (draw && draw->stencilRef && !stencil.Bind(list, state->stencilRefs, *draw->stencilRef))
+				return;
+			original = state->BoundPipeline();
+			list->SetPipelineState(pipeline);
+			DX12RetainRecordedPipelineObject(list, state, pipeline);
+			if (topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED && topology != state->ia.primitiveTopology) {
+				originalTopology = state->ia.primitiveTopology;
+				list->IASetPrimitiveTopology(topology);
 			}
-			list->OMSetBlendFactor(factor.data());
+			if (draw && draw->blendFactorMask) {
+				originalFactor = state->blendFactor;
+				auto factor = *originalFactor;
+				for (unsigned i = 0; i < factor.size(); ++i) {
+					if (draw->blendFactorMask & (1u << i))
+						factor[i] = draw->blendFactor[i];
+				}
+				list->OMSetBlendFactor(factor.data());
+			}
 		}
+		if (draw && draw->scissorEnable.has_value()) {
+			originalScissorCount = state->scissorRectCount;
+			if (originalScissorCount > 0) {
+				const UINT copyCount = (std::min)(originalScissorCount, static_cast<UINT>(originalScissors.size()));
+				std::copy_n(state->scissorRects, copyCount, originalScissors.begin());
+				originalScissorCount = copyCount;
+			}
+			if (!*draw->scissorEnable) {
+				std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> wide{};
+				const UINT count = (std::max)(1u, originalScissorCount);
+				for (UINT i = 0; i < count; ++i)
+					wide[i] = { 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
+				list->RSSetScissorRects(count, wide.data());
+				restoreScissors = true;
+			} else if (originalScissorCount > 0) {
+				list->RSSetScissorRects(originalScissorCount, originalScissors.data());
+			}
+		}
+		if (draw && draw->unbindRenderTargets) {
+			const UINT64 generation = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
+			if (generation && state->callerOutputs.RestorableViews(generation))
+				outputScope.emplace(list, state->callerOutputs, generation, DX12OutputViews{});
+			else
+				list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+		}
+		active = true;
 	}
 
 	~DX12CallerPipelineScope()
 	{
-		if (!original)
+		if (!active)
 			return;
 		DX12InternalReplayScope replay;
+		outputScope.reset();
+		if (restoreScissors && originalScissorCount > 0)
+			commandList->RSSetScissorRects(originalScissorCount, originalScissors.data());
 		if (originalFactor)
 			commandList->OMSetBlendFactor(originalFactor->data());
 		if (originalTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
 			commandList->IASetPrimitiveTopology(originalTopology);
-		commandList->SetPipelineState(original);
+		if (original)
+			commandList->SetPipelineState(original);
 	}
-	explicit operator bool() const { return original != nullptr; }
+	explicit operator bool() const { return active; }
 
 private:
 	ID3D12GraphicsCommandList *commandList;
+	bool active = false;
 	ID3D12PipelineState *original = nullptr;
 	D3D12_PRIMITIVE_TOPOLOGY originalTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	std::optional<std::array<float, 4>> originalFactor;
 	DX12StencilReferenceScope stencil;
+	UINT originalScissorCount = 0;
+	std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> originalScissors{};
+	bool restoreScissors = false;
+	std::optional<DX12CallerOutputScope> outputScope;
 };
 
 class DX12IaReplacementDrawExecutor
@@ -451,6 +491,7 @@ public:
 			} else if (!batch && orderedSrvPatches &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
 				!draw.requiresCallerPipeline && !draw.callerPipeline && !draw.blendFactorMask &&
+				!draw.scissorEnable.has_value() && !draw.unbindRenderTargets &&
 				((draw.orderedSrvPatches && !draw.orderedSrvPatches->empty()) || !replacement.drawSrvPatches.empty())) {
 				size_t runEnd = index + 1;
 				const size_t runCap = (std::min)(last, index + size_t{32});
@@ -458,6 +499,7 @@ public:
 					const auto &next = replacement.draws[runEnd];
 					if (next.beforeOriginal != beforeOriginal || next.directBatchDrawCount || next.batchWithNext ||
 						next.requiresCallerPipeline || next.callerPipeline || next.blendFactorMask ||
+						next.scissorEnable.has_value() || next.unbindRenderTargets ||
 						next.indirect || next.fromCaller || next.autoCount || !next.count ||
 						((!next.orderedSrvPatches || next.orderedSrvPatches->empty()) && replacement.drawSrvPatches.empty()))
 						break;
@@ -1731,8 +1773,11 @@ public:
 				!replacement->dynamicDrawPost &&
 				!replacement->originalDraw.requiresCallerPipeline &&
 				!replacement->originalDraw.callerPipeline &&
+				!replacement->originalDraw.scissorEnable.has_value() &&
+				!replacement->originalDraw.unbindRenderTargets &&
 				std::none_of(replacement->draws.begin(), replacement->draws.end(),
-					[](const auto &d) { return d.requiresCallerPipeline || d.callerPipeline || d.blendFactorMask; });
+					[](const auto &d) { return d.requiresCallerPipeline || d.callerPipeline || d.blendFactorMask ||
+						d.scissorEnable.has_value() || d.unbindRenderTargets; });
 			if (canUseSharedDirect) {
 				sharedDirectBatch.emplace();
 				if (DX12ModPrepareDirectSinglePatchSet(commandList, replacement->drawSrvPatches, *sharedDirectBatch)) {
@@ -1762,7 +1807,8 @@ public:
 			if (orderedSrvPatches) {
 				if (hasDrawSrvPatches || originalHasOrderedSrvs) {
 					if (DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
-						!original.requiresCallerPipeline && !original.callerPipeline && !original.blendFactorMask) {
+						!original.requiresCallerPipeline && !original.callerPipeline && !original.blendFactorMask &&
+						!original.scissorEnable.has_value() && !original.unbindRenderTargets) {
 						originalDirectBatch.emplace();
 						if (DX12ModPrepareDirectOrderedDraw(commandList, *replacement, original, *originalDirectBatch)) {
 							DX12ModBindOrderedDrawBatch(commandList, *originalDirectBatch, 0);
@@ -1781,7 +1827,7 @@ public:
 					DX12ModFlushDrawSrvReplacement(commandList);
 				}
 			}
-			const DX12CallerPipelineScope layoutScope(commandList, original.callerPipeline.Get());
+			const DX12CallerPipelineScope layoutScope(commandList, original);
 			drawExecutor.ExecuteOriginalDraw(draw);
 			if (originalDirectBatch)
 				DX12ModRestoreOrderedDrawBatch(commandList, *originalDirectBatch);

@@ -701,6 +701,7 @@ public:
 			FlushInputLayout();
 			auto &draw = mReplacement->originalDraw;
 			draw.callerPipeline = mActiveLayoutPipeline;
+			draw.unbindRenderTargets = mUnbindRenderTargets;
 			if (mOrderedGraphicsSrvPatches && !mOrderedGraphicsSrvPatches->empty()) {
 				// With a single game draw the normal mirror path can consume the
 				// final vector directly. Explicit draws keep their own snapshots.
@@ -716,11 +717,16 @@ public:
 	{
 		FlushInputLayout();
 		draw.callerPipeline = mActiveLayoutPipeline;
+		draw.unbindRenderTargets = mUnbindRenderTargets;
 		draw.orderedSrvPatches = mOrderedGraphicsSrvPatches;
 		if (draw.orderedSrvPatches)
 			observedDynamicCommandState = true;
 		if (!mCallerGraphicsStates.empty()) {
 			observedDynamicCommandState = true;
+			for (const auto *state : mCallerGraphicsStates) {
+				if (state->scissorEnable.has_value())
+					draw.scissorEnable = state->scissorEnable;
+			}
 			draw.requiresCallerPipeline = std::any_of(mCallerGraphicsStates.begin(), mCallerGraphicsStates.end(),
 				[](const auto *state) { return state->hasStage[4] || state->stencilRef.has_value(); });
 			const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
@@ -2617,14 +2623,17 @@ public:
 				if (mReplacement)
 					AppendDispatch(action);
 				break;
+			case Bunny::CommandListActionKind::SetRenderState:
+				ApplyOutputNullRenderState(action);
+				break;
 			case Bunny::CommandListActionKind::ControlFlow:
 			case Bunny::CommandListActionKind::VariableAssignment:
 			case Bunny::CommandListActionKind::PostVariableAssignment:
 			case Bunny::CommandListActionKind::LocalVariableAssignment:
 			case Bunny::CommandListActionKind::SetShader:
 			case Bunny::CommandListActionKind::SetShaderConstant:
-			case Bunny::CommandListActionKind::SetRenderState:
 			case Bunny::CommandListActionKind::SetCommandListProxy:
+			case Bunny::CommandListActionKind::DrawOverlay:
 				break;
 			}
 		}
@@ -2739,14 +2748,17 @@ public:
 			if (executeActions)
 				AppendDispatch(action);
 			break;
+		case Bunny::CommandListActionKind::SetRenderState:
+			ApplyOutputNullRenderState(action);
+			break;
 		case Bunny::CommandListActionKind::ControlFlow:
 		case Bunny::CommandListActionKind::VariableAssignment:
 		case Bunny::CommandListActionKind::PostVariableAssignment:
 		case Bunny::CommandListActionKind::LocalVariableAssignment:
 		case Bunny::CommandListActionKind::SetShader:
 		case Bunny::CommandListActionKind::SetShaderConstant:
-		case Bunny::CommandListActionKind::SetRenderState:
 		case Bunny::CommandListActionKind::SetCommandListProxy:
+		case Bunny::CommandListActionKind::DrawOverlay:
 			break;
 		}
 	}
@@ -2763,8 +2775,42 @@ public:
 		return true;
 	}
 
+	void ApplyOutputNullRenderState(const Bunny::CommandListAction &action)
+	{
+		if (!MigotoIniCommandListUtils::EqualsI(action.value, L"null"))
+			return;
+		const auto &k = action.key;
+		uint32_t bit = 0;
+		if (k == L"od")
+			bit = 1u << 8;
+		else if (k.size() == 2 && k[0] == L'o' && k[1] >= L'0' && k[1] <= L'7')
+			bit = 1u << static_cast<uint32_t>(k[1] - L'0');
+		else
+			return;
+		observedDynamicCommandState = true;
+		mNullOutputMask |= bit;
+		if (mNullOutputMask == 0x1FFu || (bit == 1u && mNullOutputMask)) {
+			mUnbindRenderTargets = true;
+			MarkChanged();
+		}
+	}
+
 	bool ApplyVmAction(const Bunny::CommandListAction &action, bool includePost)
 	{
+		if (action.kind == Bunny::CommandListActionKind::DrawOverlay) {
+			observedDynamicCommandState = true;
+			if (mExecuteCommands && mVm.Active()) {
+				DX12SuppressAutoOverlayForCurrentPresent();
+				if (mReplacement) {
+					DX12ModIaReplacement::CustomElementRecord record;
+					record.generation = mReloadGeneration;
+					record.drawOverlayHere = true;
+					mReplacement->AddCustomElementRecord(record);
+					MarkChanged();
+				}
+			}
+			return true;
+		}
 		if (action.kind == Bunny::CommandListActionKind::DumpResource) {
 			observedDynamicCommandState = true;
 			if (mExecuteCommands && mVm.Active() && DX12FrameAnalysisState::IsCapturing())
@@ -2891,6 +2937,8 @@ public:
 	bool mExecuteDrawActions = true;
 	bool mSkipDirectDescriptorTargets = false;
 	bool mSkipDirectDescriptorTargetsActive = false;
+	bool mUnbindRenderTargets = false;
+	uint32_t mNullOutputMask = 0;
 	bool mDescriptorTextureOverrideCachePrebuilt = false;
 	bool mGraphicsSrvBindingsResolved = false;
 	bool mUseDirectDrawLayout = false;

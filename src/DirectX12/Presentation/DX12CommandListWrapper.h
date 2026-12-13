@@ -6,6 +6,7 @@
 #include "Runtime/DX12GpuTimeline.h"
 #include "Runtime/DX12SkinProbe.h"
 #include "ModRuntime/DX12CustomCompute.h"
+#include "ModRuntime/DX12ClearCommandLists.h"
 
 #include "DX12WrapperCore.h"
 #include "Tracking/DX12SubmittedTextureLayouts.h"
@@ -1428,8 +1429,15 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::ClearDepth, mCommandList, nullptr, nullptr, DepthStencilView.ptr,
 					0, 0, ClearFlags, NumRects, Stencil);
-			mCommandList->ClearDepthStencilView(
-				DepthStencilView, ClearFlags, Depth, Stencil, NumRects, pRects);
+			DX12ClearEventHandle clearEvent;
+			const bool skipClear = DX12HasActiveClearEvent(DX12ClearEventKind::DepthStencilView) &&
+				DX12RunClearEventPre(DX12ClearEventKind::DepthStencilView, mCommandList, DepthStencilView, nullptr, clearEvent);
+			if (!skipClear) {
+				mCommandList->ClearDepthStencilView(
+					DepthStencilView, ClearFlags, Depth, Stencil, NumRects, pRects);
+			}
+			if (clearEvent)
+				DX12RunClearEventPost(clearEvent);
 		}
 
 		void STDMETHODCALLTYPE ClearRenderTargetView(
@@ -1440,7 +1448,13 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::ClearColor, mCommandList, nullptr, nullptr, RenderTargetView.ptr,
 					0, 0, NumRects);
-			mCommandList->ClearRenderTargetView(RenderTargetView, ColorRGBA, NumRects, pRects);
+			DX12ClearEventHandle clearEvent;
+			const bool skipClear = DX12HasActiveClearEvent(DX12ClearEventKind::RenderTargetView) &&
+				DX12RunClearEventPre(DX12ClearEventKind::RenderTargetView, mCommandList, RenderTargetView, nullptr, clearEvent);
+			if (!skipClear)
+				mCommandList->ClearRenderTargetView(RenderTargetView, ColorRGBA, NumRects, pRects);
+			if (clearEvent)
+				DX12RunClearEventPost(clearEvent);
 		}
 
 		void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(
@@ -1457,10 +1471,17 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					DX12HotPathState::HookWorkFlags))
 				DX12CommandListRuntime::BumpIaContentEpoch(&mRuntimeState);
 			auto *resource = DX12WrapperRuntimeUtils::UnwrapResource(pResource);
-			InvalidateIaSamples(resource);
-			mCommandList->ClearUnorderedAccessViewUint(
-				ViewGPUHandleInCurrentHeap, ViewCPUHandle,
-				resource, Values, NumRects, pRects);
+			DX12ClearEventHandle clearEvent;
+			const bool skipClear = DX12HasActiveClearEvent(DX12ClearEventKind::UnorderedAccessViewUint) &&
+				DX12RunClearEventPre(DX12ClearEventKind::UnorderedAccessViewUint, mCommandList, ViewCPUHandle, resource, clearEvent);
+			if (!skipClear) {
+				InvalidateIaSamples(resource);
+				mCommandList->ClearUnorderedAccessViewUint(
+					ViewGPUHandleInCurrentHeap, ViewCPUHandle,
+					resource, Values, NumRects, pRects);
+			}
+			if (clearEvent)
+				DX12RunClearEventPost(clearEvent);
 		}
 
 		void STDMETHODCALLTYPE ClearUnorderedAccessViewFloat(
@@ -1477,10 +1498,17 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					DX12HotPathState::HookWorkFlags))
 				DX12CommandListRuntime::BumpIaContentEpoch(&mRuntimeState);
 			auto *resource = DX12WrapperRuntimeUtils::UnwrapResource(pResource);
-			InvalidateIaSamples(resource);
-			mCommandList->ClearUnorderedAccessViewFloat(
-				ViewGPUHandleInCurrentHeap, ViewCPUHandle,
-				resource, Values, NumRects, pRects);
+			DX12ClearEventHandle clearEvent;
+			const bool skipClear = DX12HasActiveClearEvent(DX12ClearEventKind::UnorderedAccessViewFloat) &&
+				DX12RunClearEventPre(DX12ClearEventKind::UnorderedAccessViewFloat, mCommandList, ViewCPUHandle, resource, clearEvent);
+			if (!skipClear) {
+				InvalidateIaSamples(resource);
+				mCommandList->ClearUnorderedAccessViewFloat(
+					ViewGPUHandleInCurrentHeap, ViewCPUHandle,
+					resource, Values, NumRects, pRects);
+			}
+			if (clearEvent)
+				DX12RunClearEventPost(clearEvent);
 		}
 
 		void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) override

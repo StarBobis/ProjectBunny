@@ -10,7 +10,7 @@
 | TextureOverride、ShaderOverride | 可用，支持字段以对应参考页为准 |
 | Resource 文件、资源别名、纹理复制与持久 UAV | 支持文件/内存资源、别名、图形/计算纹理 `copy`/`resolve_msaa`、缓冲 `->Region`、以及 `mode = uav` / `RWTexture2D` / `RWTexture2DArray` 持久可写纹理，依赖执行上下文 |
 | CustomShader | 有独立执行路径，状态与资源支持不等同 DX11 |
-| Present、CommandList | 可用；post 和嵌套边界不同 |
+| Present、CommandList、Clear 事件与内置段 | 支持 `Present`、`CommandList`、运行时回调代理、四个 `[Clear*]` 事件段、`CheckTextureOverride = this`、`BuiltIn*` 内置段及 `special = draw_3dmigoto_overlay`；部分 `post` 资源恢复与嵌套边界仍在对齐 |
 | ShaderRegex 无 Pattern 的模型筛选 | 可用 |
 | ShaderRegex PCRE2 Pattern 指令匹配 | DXBC SM4／SM5、DXIL SM6 可用，支持 F10 重载 |
 | ShaderRegex Pattern.Replace | DXBC 和保持原管线接口的 DXIL 图形与计算着色器可用，支持捕获引用和 F10 重载 |

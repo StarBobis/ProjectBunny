@@ -14254,6 +14254,11 @@ int main(int argc, char **argv)
 			TestPipelineLifetime(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		{
+			extern bool RunDx12ParityAuditFlag(int argc, char **argv, ID3D12Device *device);
+			if (RunDx12ParityAuditFlag(argc, argv, device.Get()))
+				return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (argc == 2 && !strcmp(argv[1], "--dxil-shader-regex")) {
 			TestDxilShaderRegex(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);

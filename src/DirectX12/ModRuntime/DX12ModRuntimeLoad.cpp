@@ -9,6 +9,7 @@
 #include "bounded_path_format.h"
 #include "DX12ShaderFixIndex.h"
 #include "DX12DispatchCommandLists.h"
+#include "DX12ClearCommandLists.h"
 #include "DX12DispatchConstantBuffer.h"
 #include "DX12InheritedComputeViews.h"
 #include "DX12FrameBufferSnapshots.h"
@@ -1499,7 +1500,14 @@ bool TextureOverrideActionsHaveRuntimeEffect(
 		case Bunny::CommandListActionKind::SetUnorderedAccessView:
 		case Bunny::CommandListActionKind::Dispatch:
 		case Bunny::CommandListActionKind::SetCommandListProxy:
+		case Bunny::CommandListActionKind::DrawOverlay:
 			return true;
+		case Bunny::CommandListActionKind::SetRenderState:
+			if (MigotoIniCommandListUtils::EqualsI(action.value, L"null") &&
+				(action.key == L"od" || (action.key.size() == 2 && action.key[0] == L'o' &&
+					action.key[1] >= L'0' && action.key[1] <= L'7')))
+				return true;
+			break;
 		case Bunny::CommandListActionKind::HandlingSkip:
 		case Bunny::CommandListActionKind::Draw:
 		case Bunny::CommandListActionKind::DrawIndexed:
@@ -1628,7 +1636,12 @@ bool CommandListActionHasPhaseRuntimeEffect(
 	case Bunny::CommandListActionKind::DispatchIndirect:
 	case Bunny::CommandListActionKind::GpuDrawGate:
 	case Bunny::CommandListActionKind::SetCommandListProxy:
+	case Bunny::CommandListActionKind::DrawOverlay:
 		return true;
+	case Bunny::CommandListActionKind::SetRenderState:
+		return MigotoIniCommandListUtils::EqualsI(action.value, L"null") &&
+			(action.key == L"od" || (action.key.size() == 2 && action.key[0] == L'o' &&
+				action.key[1] >= L'0' && action.key[1] <= L'7'));
 	default:
 		return false;
 	}
@@ -2419,6 +2432,7 @@ bool DX12ModRuntimeLoad(
 	}
 	auto dispatchPrograms = DX12CompileDispatchPrograms(iniLoad.document, shaderOverrides, shaderRegexes,
 		customShaderElements, frameLimits, computeRegexCommands, dispatchResourceBindings, gameDeclarations, extraDispatchRoots);
+	auto clearEventPrograms = DX12CompileClearEventPrograms(iniLoad.document, customShaderElements, frameLimits);
 	bool hasExecutableShaderRegexes = computeRegexCommands ||
 		ShaderRegexesHaveExecutableGroup(shaderRegexes, !textureOverrides.empty());
 	bool hasShaderIaTextureOverrideTriggers =
@@ -2590,6 +2604,7 @@ bool DX12ModRuntimeLoad(
 	gShaderFixesDir = shaderFixes.directory.native();
 	shaderDumpPatchCbOffsets = shaderFixes.dxbc.patchCbOffsets;
 	DX12PublishDispatchProgramsLocked(std::move(dispatchPrograms));
+	DX12PublishClearEventProgramsLocked(std::move(clearEventPrograms));
 	gShaderOverrides.swap(shaderOverrides);
 	gDynamicShaderDrawProgram = std::move(dynamicShaderDraws);
 	std::swap(gShaderFixIndex, shaderFixes);
@@ -2731,7 +2746,23 @@ bool DX12ModRuntimeLoad(
 	PublishDx12PresentProgram(std::move(presentProgram), presentHasElementPresets);
 	gLoaded = true;
 	++gReloadGeneration;
-	const bool callerOutputTracking = std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
+	const bool hasUnbindOutputsCall = std::any_of(iniLoad.document.Sections().begin(), iniLoad.document.Sections().end(),
+		[](const Bunny::IniSection &section) {
+			if (section.sourcePath == L"<builtin>")
+				return false;
+			return std::any_of(section.entries.begin(), section.entries.end(), [](const Bunny::IniEntry &entry) {
+				if (!entry.hasEquals)
+					return false;
+				const auto key = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(entry.key));
+				const auto val = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(entry.value));
+				if ((key == L"run" || key == L"pre run" || key == L"post run") &&
+					val == L"builtincommandlistunbindallrendertargets")
+					return true;
+				return (key == L"od" || (key.size() == 2 && key[0] == L'o' && key[1] >= L'0' && key[1] <= L'7')) &&
+					val == L"null";
+			});
+		});
+	const bool callerOutputTracking = hasUnbindOutputsCall || std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
 		[](const auto &entry) { return entry.second.callerGraphics && entry.second.hasOutputAssignment; });
 	gDX12CallerOutputGeneration.store(callerOutputTracking ? gReloadGeneration : 0, std::memory_order_release);
 	const bool verboseOverlay = huntingKeys.verboseOverlay;
