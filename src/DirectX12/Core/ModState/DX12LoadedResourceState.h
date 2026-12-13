@@ -49,6 +49,9 @@ public:
 	std::map<UINT64, std::shared_ptr<const DX12TextureView>> staticViews;
 	bool failed = false;
 	bool allowBufferUav = true;
+	bool allowRawBuffer = false;
+	bool uavRaw = false;
+	bool srvRaw = false;
 	UINT64 byteWidth = 0;
 	UINT stride = 0;
 	UINT structureStride = 0;

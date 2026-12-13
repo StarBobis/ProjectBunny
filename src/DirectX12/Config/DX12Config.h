@@ -675,10 +675,103 @@ struct NamedResourceDump {
 	unsigned formats = 0;
 };
 
+enum class ResourceCopyOptionFlags : uint32_t
+{
+	None           = 0,
+	Copy           = 1u << 0,
+	Reference      = 1u << 1,
+	CopyDesc       = 1u << 2,
+	UnlessNull     = 1u << 3,
+	Mono           = 1u << 4,
+	SetViewport    = 1u << 5,
+	NoViewCache    = 1u << 6,
+	RawView        = 1u << 7,
+	ReuseUnchanged = 1u << 8,
+	ResolveMsaa    = 1u << 9,
+};
+
+inline ResourceCopyOptionFlags operator|(ResourceCopyOptionFlags a, ResourceCopyOptionFlags b)
+{
+	return static_cast<ResourceCopyOptionFlags>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+
+inline ResourceCopyOptionFlags &operator|=(ResourceCopyOptionFlags &a, ResourceCopyOptionFlags b)
+{
+	a = a | b;
+	return a;
+}
+
+inline bool HasCopyOption(ResourceCopyOptionFlags flags, ResourceCopyOptionFlags bit)
+{
+	return (static_cast<uint32_t>(flags) & static_cast<uint32_t>(bit)) != 0;
+}
+
+enum class ResourceMiscFlags : uint32_t
+{
+	Invalid                         = 0,
+	GenerateMips                    = 0x1u,
+	Shared                          = 0x2u,
+	TextureCube                     = 0x4u,
+	DrawIndirectArgs                = 0x10u,
+	BufferAllowRawViews             = 0x20u,
+	BufferStructured                = 0x40u,
+	ResourceClamp                   = 0x80u,
+	SharedKeyedMutex                = 0x100u,
+	GdiCompatible                   = 0x200u,
+	SharedNtHandle                  = 0x800u,
+	RestrictedContent               = 0x1000u,
+	RestrictSharedResource          = 0x2000u,
+	RestrictSharedResourceDriver    = 0x4000u,
+	Guarded                         = 0x8000u,
+	TilePool                        = 0x20000u,
+	Tiled                           = 0x40000u,
+	HwProtected                     = 0x80000u,
+};
+
+inline ResourceMiscFlags operator|(ResourceMiscFlags a, ResourceMiscFlags b)
+{
+	return static_cast<ResourceMiscFlags>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+
+inline ResourceMiscFlags &operator|=(ResourceMiscFlags &a, ResourceMiscFlags b)
+{
+	a = a | b;
+	return a;
+}
+
+inline EnumName_t<const wchar_t *, ResourceMiscFlags> ResourceMiscFlagNames[] = {
+	{ L"generate_mips", ResourceMiscFlags::GenerateMips },
+	{ L"shared", ResourceMiscFlags::Shared },
+	{ L"texturecube", ResourceMiscFlags::TextureCube },
+	{ L"drawindirect_args", ResourceMiscFlags::DrawIndirectArgs },
+	{ L"buffer_allow_raw_views", ResourceMiscFlags::BufferAllowRawViews },
+	{ L"buffer_structured", ResourceMiscFlags::BufferStructured },
+	{ L"resource_clamp", ResourceMiscFlags::ResourceClamp },
+	{ L"shared_keyedmutex", ResourceMiscFlags::SharedKeyedMutex },
+	{ L"gdi_compatible", ResourceMiscFlags::GdiCompatible },
+	{ L"shared_nthandle", ResourceMiscFlags::SharedNtHandle },
+	{ L"restricted_content", ResourceMiscFlags::RestrictedContent },
+	{ L"restrict_shared_resource", ResourceMiscFlags::RestrictSharedResource },
+	{ L"restrict_shared_resource_driver", ResourceMiscFlags::RestrictSharedResourceDriver },
+	{ L"guarded", ResourceMiscFlags::Guarded },
+	{ L"tile_pool", ResourceMiscFlags::TilePool },
+	{ L"tiled", ResourceMiscFlags::Tiled },
+	{ L"hw_protected", ResourceMiscFlags::HwProtected },
+	{ nullptr, ResourceMiscFlags::Invalid }
+};
+
 struct BufferRegionCopy {
 	std::wstring source;
 	std::wstring offset;
 	std::wstring length;
+	CommandListTarget sourceTarget;
+	ResourceCopyOptionFlags options = ResourceCopyOptionFlags::None;
+
+	bool IsReference() const { return HasCopyOption(options, ResourceCopyOptionFlags::Reference); }
+	bool IsCopyDesc() const { return HasCopyOption(options, ResourceCopyOptionFlags::CopyDesc); }
+	bool IsRaw() const { return HasCopyOption(options, ResourceCopyOptionFlags::RawView); }
+	bool IsUnlessNull() const { return HasCopyOption(options, ResourceCopyOptionFlags::UnlessNull); }
+	bool IsNoViewCache() const { return HasCopyOption(options, ResourceCopyOptionFlags::NoViewCache); }
 };
 
 struct TexturePoolOperand {
@@ -730,6 +823,7 @@ public:
 	std::shared_ptr<const TexturePoolReference> poolReference;
 	std::optional<CommandListTarget> sourceTarget;
 	bool sourceCopy = false;
+	ResourceCopyOptionFlags copyOptions = ResourceCopyOptionFlags::None;
 	uint32_t args[5] = {};
 	uint32_t argCount = 0;
 	bool preserveSrvOnNull = false;
@@ -944,11 +1038,49 @@ static bool StripUnlessNull(std::wstring &value)
 	return true;
 }
 
+static ResourceCopyOptionFlags LookupCopyOptionWord(const std::wstring &word)
+{
+	if (EqualsI(word, L"copy")) return ResourceCopyOptionFlags::Copy;
+	if (EqualsI(word, L"ref") || EqualsI(word, L"reference")) return ResourceCopyOptionFlags::Reference;
+	if (EqualsI(word, L"copy_desc") || EqualsI(word, L"copy_description")) return ResourceCopyOptionFlags::CopyDesc;
+	if (EqualsI(word, L"unless_null")) return ResourceCopyOptionFlags::UnlessNull;
+	if (EqualsI(word, L"mono")) return ResourceCopyOptionFlags::Mono;
+	if (EqualsI(word, L"set_viewport")) return ResourceCopyOptionFlags::SetViewport;
+	if (EqualsI(word, L"no_view_cache")) return ResourceCopyOptionFlags::NoViewCache;
+	if (EqualsI(word, L"raw")) return ResourceCopyOptionFlags::RawView;
+	if (EqualsI(word, L"reuse_unchanged")) return ResourceCopyOptionFlags::ReuseUnchanged;
+	if (EqualsI(word, L"resolve_msaa")) return ResourceCopyOptionFlags::ResolveMsaa;
+	return ResourceCopyOptionFlags::None;
+}
+
+// Strip DX11 ResourceCopyOptions tokens from either end while preserving spaces inside qualified names/expressions.
+static std::wstring StripCopyOptions(std::wstring text, ResourceCopyOptionFlags &outFlags)
+{
+	outFlags = ResourceCopyOptionFlags::None;
+	text = IniDocumentText::Trim(text);
+	constexpr auto spaces = L" \t";
+	for (auto split = text.find_first_of(spaces); split != text.npos; split = text.find_first_of(spaces)) {
+		const auto opt = LookupCopyOptionWord(text.substr(0, split));
+		if (opt == ResourceCopyOptionFlags::None)
+			break;
+		outFlags |= opt;
+		text = IniDocumentText::Trim(text.substr(split));
+	}
+	for (auto split = text.find_last_of(spaces); split != text.npos; split = text.find_last_of(spaces)) {
+		const auto opt = LookupCopyOptionWord(text.substr(split + 1));
+		if (opt == ResourceCopyOptionFlags::None)
+			break;
+		outFlags |= opt;
+		text = IniDocumentText::Trim(text.substr(0, split));
+	}
+	return text;
+}
+
 static ResourceReferenceOptions ReadReferenceOptions(std::wstring source)
 {
 	ResourceReferenceOptions result;
 	const auto consume = [&](const std::wstring &word) {
-		if (EqualsI(word, L"ref"))
+		if (EqualsI(word, L"ref") || EqualsI(word, L"reference"))
 			result.reference = true;
 		else if (EqualsI(word, L"unless_null"))
 			result.unlessNull = true;
@@ -971,14 +1103,25 @@ static ResourceReferenceOptions ReadReferenceOptions(std::wstring source)
 static std::shared_ptr<const PreparedResourceReference> PrepareNamedReference(
 	const std::wstring &name, const std::wstring &value, const std::wstring &iniNamespace)
 {
-	auto text = IniDocumentText::Trim(value);
-	const bool reference = StartsWithI(text, L"ref ");
-	if (reference || StartsWithI(text, L"copy "))
-		text = IniDocumentText::Trim(text.substr(reference ? 4 : 5));
-	const bool unlessNull = StripUnlessNull(text);
+	ResourceCopyOptionFlags flags = ResourceCopyOptionFlags::None;
+	std::wstring text = StripCopyOptions(value, flags);
+	constexpr uint32_t complexMask =
+		static_cast<uint32_t>(ResourceCopyOptionFlags::CopyDesc) |
+		static_cast<uint32_t>(ResourceCopyOptionFlags::SetViewport) |
+		static_cast<uint32_t>(ResourceCopyOptionFlags::NoViewCache) |
+		static_cast<uint32_t>(ResourceCopyOptionFlags::RawView) |
+		static_cast<uint32_t>(ResourceCopyOptionFlags::ReuseUnchanged) |
+		static_cast<uint32_t>(ResourceCopyOptionFlags::ResolveMsaa);
+	if (static_cast<uint32_t>(flags) & complexMask)
+		return {};
+	const bool reference = HasCopyOption(flags, ResourceCopyOptionFlags::Reference);
+	const bool copy = HasCopyOption(flags, ResourceCopyOptionFlags::Copy);
+	const bool unlessNull = HasCopyOption(flags, ResourceCopyOptionFlags::UnlessNull);
+	if (reference && copy)
+		return {};
 	std::wstring target;
 	if (!EqualsI(text, L"null")) {
-		if (!reference || !StartsWithI(text, L"Resource"))
+		if (!reference || !StartsWithI(text, L"Resource") || text.find(L"->") != std::wstring::npos)
 			return {};
 		target = ResolveResourceReference(text, iniNamespace);
 	}
@@ -1563,38 +1706,65 @@ inline bool ParseTexturePoolReference(const std::wstring &key, const ResourceRef
 }
 
 inline bool ParseBufferRegionCopy(const std::wstring &value, size_t member, const std::wstring &iniNamespace,
-	CommandListAction &action)
+	CommandListAction &action, bool targetIsSlot = false)
 {
-	auto source = IniDocumentText::Trim(value.substr(0, member));
-	if (MigotoIniCommandListUtils::StartsWithI(source, L"copy "))
-		source = IniDocumentText::Trim(source.substr(5));
-	uint32_t vertexSlot;
-	if (!_wcsicmp(source.c_str(), L"ib")) {
-		action.target.kind = CommandListTargetKind::IndexBuffer;
-		source.clear();
-	} else if (MigotoCommandListParserText::ParseVertexBufferTarget(source, &vertexSlot) &&
-		vertexSlot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
-		action.target.kind = CommandListTargetKind::VertexBuffer;
-		action.target.slot = vertexSlot;
-		source.clear();
-	} else if (MigotoIniCommandListUtils::IsResourceAssignmentKey(source)) {
-		source = MigotoCommandListParserText::ResolveResourceReference(source, iniNamespace);
-	} else
+	ResourceCopyOptionFlags options = ResourceCopyOptionFlags::None;
+	std::wstring stripped = MigotoCommandListParserText::StripCopyOptions(value, options);
+	const size_t strippedMember = stripped.find(L"->");
+	if (strippedMember == std::wstring::npos || _wcsnicmp(stripped.c_str() + strippedMember, L"->region", 8) != 0)
 		return false;
-	auto suffix = IniDocumentText::Trim(value.substr(member));
-	MigotoCommandListParserText::StripUnlessNull(suffix);
+	if (HasCopyOption(options, ResourceCopyOptionFlags::ReuseUnchanged))
+		return false;
+	if (HasCopyOption(options, ResourceCopyOptionFlags::Copy) && HasCopyOption(options, ResourceCopyOptionFlags::Reference))
+		return false;
+	auto source = IniDocumentText::Trim(stripped.substr(0, strippedMember));
+	auto suffix = IniDocumentText::Trim(stripped.substr(strippedMember));
 	if (!MigotoIniCommandListUtils::StartsWithI(suffix, L"->region(") || suffix.back() != L')')
 		return false;
 	const auto arguments = suffix.substr(9, suffix.size() - 10);
 	const auto comma = arguments.find(L',');
 	if (comma == std::wstring::npos)
 		return false;
-	BufferRegionCopy region{std::move(source),
-		IniDocumentText::Trim(arguments.substr(0, comma)), IniDocumentText::Trim(arguments.substr(comma + 1))};
+
+	CommandListTarget srcTarget;
+	if (MigotoIniCommandListUtils::IsResourceAssignmentKey(source)) {
+		source = MigotoCommandListParserText::ResolveResourceReference(source, iniNamespace);
+	} else if (MigotoCommandListParser::ParseTarget(source, &srcTarget, false, false) &&
+		(srcTarget.kind == CommandListTargetKind::IndexBuffer ||
+		 srcTarget.kind == CommandListTargetKind::VertexBuffer ||
+		 srcTarget.kind == CommandListTargetKind::ConstantBuffer ||
+		 srcTarget.kind == CommandListTargetKind::ShaderResource ||
+		 srcTarget.kind == CommandListTargetKind::UnorderedAccessView ||
+		 srcTarget.kind == CommandListTargetKind::StreamOutput)) {
+		if (srcTarget.kind == CommandListTargetKind::VertexBuffer && !srcTarget.IsDynamicSlot() &&
+			srcTarget.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+			return false;
+		if (!targetIsSlot)
+			action.target = srcTarget;
+		source.clear();
+	} else {
+		return false;
+	}
+	if (!HasCopyOption(options, ResourceCopyOptionFlags::Copy) &&
+		!HasCopyOption(options, ResourceCopyOptionFlags::CopyDesc) &&
+		!HasCopyOption(options, ResourceCopyOptionFlags::Reference)) {
+		// DX11 default: copying into a named Resource defaults to copy; binding into a pipeline slot defaults to ref.
+		options |= targetIsSlot ? ResourceCopyOptionFlags::Reference : ResourceCopyOptionFlags::Copy;
+	}
+	BufferRegionCopy region;
+	region.source = std::move(source);
+	region.offset = IniDocumentText::Trim(arguments.substr(0, comma));
+	region.length = IniDocumentText::Trim(arguments.substr(comma + 1));
+	region.sourceTarget = srcTarget;
+	region.options = options;
 	using Parser = MigotoCommandVmUtils::ExpressionParser;
 	if (region.offset.empty() || region.length.empty() || !Parser::ValidSyntax(region.offset) || !Parser::ValidSyntax(region.length))
 		return false;
+	action.copyOptions |= options;
+	action.preserveSrvOnNull |= HasCopyOption(options, ResourceCopyOptionFlags::UnlessNull);
+	action.preserveIaOnNull |= HasCopyOption(options, ResourceCopyOptionFlags::UnlessNull);
 	action.bufferRegion = std::make_shared<const BufferRegionCopy>(std::move(region));
+	(void)member;
 	return true;
 }
 
@@ -1912,9 +2082,21 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 			return ParseTexturePoolReference(entry ? IniDocumentText::Trim(entry->key) : key, options, entry ? entry->iniNamespace : L"", *action, ini);
 		action->kind = CommandListActionKind::ResourceAssignment;
 		action->resource = key;
+		ResourceCopyOptionFlags copyFlags = ResourceCopyOptionFlags::None;
+		const std::wstring strippedOperand = MigotoCommandListParserText::StripCopyOptions(value, copyFlags);
+		action->copyOptions = copyFlags;
+		if (HasCopyOption(copyFlags, ResourceCopyOptionFlags::ReuseUnchanged)) {
+			// DX11 validate_depth_snapshot_options: only full copy (with optional unless_null) from oD to a named Resource.
+			const uint32_t nonUnlessNull = static_cast<uint32_t>(copyFlags) & ~static_cast<uint32_t>(ResourceCopyOptionFlags::UnlessNull);
+			const uint32_t requiredCopy = static_cast<uint32_t>(ResourceCopyOptionFlags::Copy) | static_cast<uint32_t>(ResourceCopyOptionFlags::ReuseUnchanged);
+			const uint32_t implicitCopy = static_cast<uint32_t>(ResourceCopyOptionFlags::ReuseUnchanged);
+			if ((nonUnlessNull != requiredCopy && nonUnlessNull != implicitCopy) ||
+				!MigotoCommandListParserText::EqualsI(strippedOperand, L"od"))
+				return false;
+		}
 		const auto member = value.find(L"->");
 		if (member != std::wstring::npos && !_wcsnicmp(value.c_str() + member, L"->region", 8))
-			return ParseBufferRegionCopy(value, member, entry ? entry->iniNamespace : L"", *action);
+			return ParseBufferRegionCopy(value, member, entry ? entry->iniNamespace : L"", *action, false);
 		return !value.empty();
 	}
 
@@ -1964,28 +2146,26 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 			return false;
 		}
 		action->target = target;
-		action->resource = value;
-		if (target.kind == CommandListTargetKind::ShaderResource ||
-		    target.kind == CommandListTargetKind::ConstantBuffer ||
-		    target.kind == CommandListTargetKind::UnorderedAccessView ||
-		    target.kind == CommandListTargetKind::RenderTarget ||
-		    target.kind == CommandListTargetKind::DepthStencil ||
-		    target.kind == CommandListTargetKind::StreamOutput) {
-			action->preserveSrvOnNull = MigotoCommandListParserText::StripUnlessNull(action->resource);
-		}
-		if (action->resource.empty())
+		ResourceCopyOptionFlags slotCopyFlags = ResourceCopyOptionFlags::None;
+		std::wstring rhs = MigotoCommandListParserText::StripCopyOptions(value, slotCopyFlags);
+		if (HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::ReuseUnchanged))
 			return false;
-		// Check if RHS is a Pool operand (single or range) or a pipeline/special source target (fixed, dynamic, or range).
-		std::wstring rhs = IniDocumentText::Trim(action->resource);
-		bool rhsCopy = false;
-		bool rhsRef = false;
-		if (MigotoCommandListParserText::StartsWithI(rhs, L"ref ")) {
-			rhsRef = true;
-			rhs = IniDocumentText::Trim(rhs.substr(4));
-		} else if (MigotoCommandListParserText::StartsWithI(rhs, L"copy ")) {
-			rhsCopy = true;
-			rhs = IniDocumentText::Trim(rhs.substr(5));
+		action->copyOptions = slotCopyFlags;
+		const bool isIaTarget = target.kind == CommandListTargetKind::IndexBuffer ||
+			target.kind == CommandListTargetKind::VertexBuffer;
+		if (!isIaTarget && HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::UnlessNull))
+			action->preserveSrvOnNull = true;
+		if (rhs.empty())
+			return false;
+		const size_t regionMember = rhs.find(L"->");
+		if (regionMember != std::wstring::npos && !_wcsnicmp(rhs.c_str() + regionMember, L"->region", 8)) {
+			if (target.IsRange())
+				return false;
+			return ParseBufferRegionCopy(value, regionMember, entry ? entry->iniNamespace : L"", *action, true);
 		}
+		const bool rhsCopy = HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::Copy) ||
+			HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::CopyDesc);
+		const bool rhsRef = HasCopyOption(slotCopyFlags, ResourceCopyOptionFlags::Reference);
 		if (MigotoCommandListParserText::StartsWithI(rhs, L"Pool")) {
 			TexturePoolOperand poolOp;
 			const std::wstring ns = entry ? entry->iniNamespace : L"";
@@ -1997,6 +2177,7 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 				ref.unlessNull = action->preserveSrvOnNull;
 				action->poolReference = std::make_shared<const TexturePoolReference>(std::move(ref));
 				action->sourceCopy = rhsCopy || !rhsRef;
+				action->resource = rhs;
 				return true;
 			}
 		}
@@ -2006,8 +2187,12 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 				return false;
 			action->sourceTarget = std::move(srcTarget);
 			action->sourceCopy = rhsCopy;
+			action->resource = rhs;
 			return true;
 		}
+		// Keep explicit "ref " prefix for Resource operands when plain reference was requested.
+		action->resource = (rhsRef && !rhsCopy && !MigotoCommandListParserText::EqualsI(rhs, L"null")) ?
+			(L"ref " + rhs) : rhs;
 		return true;
 	}
 
@@ -2087,7 +2272,7 @@ inline void MigotoCommandListParser::ResolveActionReferences(
 	         action->kind == CommandListActionKind::SetDepthStencil ||
 	         action->kind == CommandListActionKind::SetStreamOutput ||
 	         action->kind == CommandListActionKind::SetThisResource) {
-		if (!action->sourceTarget && !action->poolReference)
+		if (!action->sourceTarget && !action->poolReference && !action->bufferRegion)
 			action->resource = MigotoCommandListParserText::ResolveResourceReference(action->resource, iniNamespace);
 	}
 	else if (action->kind == CommandListActionKind::ResourceAssignment) {
@@ -3404,7 +3589,15 @@ public:
 	uint32_t matchFormat = UINT32_MAX;
 	uint32_t textureWidth = UINT32_MAX;
 	uint32_t textureHeight = UINT32_MAX;
+	uint32_t textureDepth = UINT32_MAX;
 	uint32_t textureMipLevels = UINT32_MAX;
+	int msaaCount = -1;
+	int msaaQuality = -1;
+	float widthMultiply = 1.0f;
+	float heightMultiply = 1.0f;
+	uint64_t matchDhash = 0;
+	bool hasMatchDhash = false;
+	float matchConfidence = 0.75f;
 	bool hasStride = false;
 	bool hasArraySize = false;
 	bool negativeArraySize = false;
@@ -3412,6 +3605,7 @@ public:
 	// Without a recognized flag, keep automatic UAV selection and the legacy RW-only clear rule.
 	std::optional<bool> bufferUavBinding;
 	uint32_t bindFlagsMask = 0;
+	uint32_t miscFlagsMask = 0;
 	bool recordingComputeResource = false;
 	bool publishRecordingComputeBuffer = false;
 	bool fullWriteComputeBuffer = false;
@@ -3522,6 +3716,26 @@ public:
 			flags |= flag;
 		}
 		if (flags == Bind::INVALID)
+			return {};
+		return static_cast<uint32_t>(flags);
+	}
+
+	static std::optional<uint32_t> ParseMiscFlagsMask(const IniEntry &entry, std::vector<std::wstring> &warnings)
+	{
+		ResourceMiscFlags flags = ResourceMiscFlags::Invalid;
+		wchar_t values[MAX_PATH];
+		if (wcsncpy_s(values, entry.value.c_str(), _TRUNCATE))
+			warnings.push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+				L" misc_flags exceeds MAX_PATH, value truncated");
+		wchar_t *context = nullptr;
+		for (auto *name = wcstok_s(values, L" ", &context); name; name = wcstok_s(nullptr, L" ", &context)) {
+			const auto flag = lookup_enum_val(ResourceMiscFlagNames, static_cast<const wchar_t *>(name), ResourceMiscFlags::Invalid);
+			if (flag == ResourceMiscFlags::Invalid)
+				warnings.push_back(entry.sourcePath + L":" + std::to_wstring(entry.lineNumber) +
+					L" unknown misc_flags option: " + name);
+			flags |= flag;
+		}
+		if (flags == ResourceMiscFlags::Invalid)
 			return {};
 		return static_cast<uint32_t>(flags);
 	}
@@ -3663,7 +3877,43 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 		const int width = read(section.FindFirstSetting(L"width"));
 		config.textureWidth = width;
 		config.textureHeight = read(section.FindFirstSetting(L"height"));
+		config.textureDepth = read(section.FindFirstSetting(L"depth"));
 		config.textureMipLevels = read(section.FindFirstSetting(L"mips"));
+		config.msaaCount = read(section.FindFirstSetting(L"msaa"));
+		config.msaaQuality = read(section.FindFirstSetting(L"msaa_quality"));
+		const auto readFloat = [&](const IniEntry *entry, float fallback) {
+			if (!entry)
+				return fallback;
+			const auto val = MigotoCommandVmUtils::ReadStaticIniFloat(entry->value, entry->iniNamespace, huntingMode, &declarations);
+			if (!val || !std::isfinite(*val)) {
+				warnings.push_back(entry->sourcePath + L":" + std::to_wstring(entry->lineNumber) +
+					L" invalid " + entry->key + L"=" + entry->value);
+				return fallback;
+			}
+			return static_cast<float>(*val);
+		};
+		config.widthMultiply = readFloat(section.FindFirstSetting(L"width_multiply"), 1.0f);
+		config.heightMultiply = readFloat(section.FindFirstSetting(L"height_multiply"), 1.0f);
+		const IniEntry *matchDhash = section.FindFirstSetting(L"match_dhash");
+		if (!matchDhash)
+			matchDhash = section.FindFirstSetting(L"original_dhash");
+		if (matchDhash) {
+			const auto trimmed = IniDocumentText::Trim(matchDhash->value);
+			wchar_t *end = nullptr;
+			errno = 0;
+			const unsigned long long parsedHash = std::wcstoull(trimmed.c_str(), &end, 16);
+			if (end && end != trimmed.c_str() && *end == L'\0' && errno != ERANGE) {
+				config.matchDhash = static_cast<uint64_t>(parsedHash);
+				config.hasMatchDhash = true;
+			} else {
+				warnings.push_back(matchDhash->sourcePath + L":" + std::to_wstring(matchDhash->lineNumber) +
+					L" invalid " + matchDhash->key + L"=" + matchDhash->value);
+			}
+		}
+		if (const auto *conf = section.FindFirstSetting(L"match_confidence")) {
+			const float parsedConf = readFloat(conf, 0.75f);
+			config.matchConfidence = (std::max)(0.0f, (std::min)(1.0f, parsedConf));
+		}
 		const auto slices = ReadStaticIntegerSetting(array, huntingMode, &declarations, &warnings);
 		// DX12 also accepts base-0 unsigned literals for buffer sizes (e.g. 010 or 0x20).
 		const auto bufferSize = [&](const IniEntry *entry) -> std::optional<uint32_t> {
@@ -3758,9 +4008,16 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(IniDocument &ini, Re
 				if (parsedMask) {
 					config.bindFlagsMask = *parsedMask;
 					const auto type = IniDocumentText::ToLower(config.type);
-					if (type == L"buffer" || type == L"structuredbuffer" || type == L"rwbuffer" || type == L"rwstructuredbuffer")
+					if (type == L"buffer" || type == L"structuredbuffer" || type == L"rwbuffer" || type == L"rwstructuredbuffer" ||
+						type == L"byteaddressbuffer" || type == L"rwbyteaddressbuffer" ||
+						type == L"appendstructuredbuffer" || type == L"consumestructuredbuffer")
 						config.bufferUavBinding = (*parsedMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
 				}
+			}
+			if (const auto *mflags = section.FindFirstSetting(L"misc_flags")) {
+				const auto parsedMisc = MigotoResourceParserText::ParseMiscFlagsMask(*mflags, warnings);
+				if (parsedMisc)
+					config.miscFlagsMask = *parsedMisc;
 			}
 			resources[section.name] = std::move(config);
 		}

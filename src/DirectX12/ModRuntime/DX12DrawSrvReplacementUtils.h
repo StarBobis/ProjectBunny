@@ -908,6 +908,10 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 		const DX12ModIaReplacement::DrawSrvTablePatch &request,
 		const DX12RootSignatureSummary &rootSignature)
 	{
+		const D3D12_DESCRIPTOR_RANGE_TYPE expectedType =
+			request.source == "cbv" ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
+			request.source == "uav" ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV :
+			D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
 		for (const DX12RootParameterSummary &parameter :
 				rootSignature.parameters) {
 			if (parameter.rootParameterIndex != request.binding.rootParameterIndex ||
@@ -915,7 +919,7 @@ static UINT NoteDrawSrvMirrorPlanSighting(
 						D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
 				continue;
 			for (const DX12RootDescriptorRangeSummary &range : parameter.ranges) {
-				if (range.rangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+				if (range.rangeType != expectedType ||
 						request.binding.descriptorOffset < range.effectiveOffset)
 					continue;
 				const UINT64 relative = static_cast<UINT64>(

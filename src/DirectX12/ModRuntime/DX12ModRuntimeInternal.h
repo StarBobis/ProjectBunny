@@ -2345,13 +2345,17 @@ bool EnsureResourceUavLocked(
 	DX12LoadedResource *resource, UINT elementStride, UINT64 minByteWidth = 0,
 	bool allowInactiveExplicitMatchCs = false,
 	const std::unordered_set<std::wstring> *activePreSkinSections = nullptr,
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN);
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN,
+	bool rawView = false);
 
 
 bool EnsureResourceSrvLocked(
 	ID3D12Device *device, DX12LoadedResource *resource, UINT elementStride,
 	UINT64 minByteWidth = 0, DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN,
-	DX12LoadedSrvView *view = nullptr);
+	DX12LoadedSrvView *view = nullptr,
+	bool rawView = false);
+
+void DX12InvalidateLoadedResourceViews(const std::wstring &name);
 
 
 

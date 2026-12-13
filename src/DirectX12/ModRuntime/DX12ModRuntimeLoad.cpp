@@ -1326,12 +1326,16 @@ unsigned Dx12CommandBindingProperties(const Bunny::CommandListAction &action, UI
 	if (action.bufferRegion) {
 		stages |= reads(action.bufferRegion->offset);
 		stages |= reads(action.bufferRegion->length);
-		const bool index = action.target.kind == Bunny::CommandListTargetKind::IndexBuffer;
-		if (index || action.target.kind == Bunny::CommandListTargetKind::VertexBuffer) {
+		const auto &regionSrc = action.bufferRegion->sourceTarget.kind != Bunny::CommandListTargetKind::Unknown ?
+			action.bufferRegion->sourceTarget : action.target;
+		const bool index = regionSrc.kind == Bunny::CommandListTargetKind::IndexBuffer;
+		if (index || regionSrc.kind == Bunny::CommandListTargetKind::VertexBuffer) {
 			stages |= MigotoCommandVmUtils::IaProperties;
-			if (readIaSlots)
-				*readIaSlots |= index ? DX12ActiveIaState::IndexPropertyBit : UINT64{1} << action.target.slot;
+			if (readIaSlots && !regionSrc.IsDynamicSlot())
+				*readIaSlots |= index ? DX12ActiveIaState::IndexPropertyBit : UINT64{1} << regionSrc.slot;
 		}
+		if (regionSrc.IsDynamicSlot())
+			stages |= reads(regionSrc.slotExpression);
 	}
 	for (const auto &argument : action.drawExpressions)
 		stages |= reads(argument.second);
@@ -1363,18 +1367,36 @@ static RecordingRequirements FindRecordingRequirements(const Bunny::CommandListM
 	std::vector<std::pair<std::wstring, BindingScope>> pending;
 	const auto scan = [&](const std::vector<Bunny::CommandListAction> &actions, BindingScope scope, bool allowGraphicsWrite) {
 		for (const auto &action : actions) {
-			result.nativeIaRegions |= action.bufferRegion && (action.target.kind == Bunny::CommandListTargetKind::VertexBuffer ||
-				action.target.kind == Bunny::CommandListTargetKind::IndexBuffer);
+			const auto &regionSrc = (action.bufferRegion && action.bufferRegion->sourceTarget.kind != Bunny::CommandListTargetKind::Unknown) ?
+				action.bufferRegion->sourceTarget : action.target;
+			result.nativeIaRegions |= action.bufferRegion && (regionSrc.kind == Bunny::CommandListTargetKind::VertexBuffer ||
+				regionSrc.kind == Bunny::CommandListTargetKind::IndexBuffer);
 			result.drawNeedsIa |= Bunny::IsAutomaticDraw(action.kind) ||
 				action.kind == Bunny::CommandListActionKind::DrawIndexedInstancedIndirect || SamplesIaBuffer(action);
 			result.bindingProperties |= Dx12CommandBindingProperties(action, nullptr, scope);
 			// Dispatch cannot write graphics slots, but a resource assignment can read them via ref.
-			if (allowGraphicsWrite && action.kind == Bunny::CommandListActionKind::SetShaderResource &&
-				Bunny::IsGraphicsShaderStage(action.target.stage))
+			if (allowGraphicsWrite &&
+				(action.kind == Bunny::CommandListActionKind::SetShaderResource ||
+				 action.kind == Bunny::CommandListActionKind::SetConstantBuffer) &&
+				Bunny::IsGraphicsShaderStage(action.target.stage)) {
 				result.bindingProperties |= DX12GraphicsSrvTableAccess;
-			if (action.sourceTarget && action.sourceTarget->kind == Bunny::CommandListTargetKind::ShaderResource &&
-				Bunny::IsGraphicsShaderStage(action.sourceTarget->stage))
+				if (action.kind == Bunny::CommandListActionKind::SetConstantBuffer)
+					result.bindingProperties |= MigotoCommandVmUtils::GraphicsSrvProperties;
+			}
+			if (action.bufferRegion &&
+				(regionSrc.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
+				 regionSrc.kind == Bunny::CommandListTargetKind::ShaderResource) &&
+				Bunny::IsGraphicsShaderStage(regionSrc.stage)) {
+				result.bindingProperties |= DX12GraphicsSrvTableAccess | MigotoCommandVmUtils::GraphicsSrvProperties;
+			}
+			if (action.sourceTarget &&
+				(action.sourceTarget->kind == Bunny::CommandListTargetKind::ShaderResource ||
+				 action.sourceTarget->kind == Bunny::CommandListTargetKind::ConstantBuffer) &&
+				Bunny::IsGraphicsShaderStage(action.sourceTarget->stage)) {
 				result.bindingProperties |= DX12GraphicsSrvTableAccess;
+				if (action.sourceTarget->kind == Bunny::CommandListTargetKind::ConstantBuffer)
+					result.bindingProperties |= MigotoCommandVmUtils::GraphicsSrvProperties;
+			}
 			if (action.kind == Bunny::CommandListActionKind::ResourceAssignment &&
 				!(result.bindingProperties & DX12GraphicsSrvTableAccess)) {
 				const auto source = DX12GraphicsTextureSource::Parse(action.value);
@@ -1923,6 +1945,7 @@ static bool PrepareGameIaReference(Bunny::CommandListAction &action, const Bunny
 		return true;
 	if (Text::EqualsI(source, L"null")) {
 		action.value = action.resource = L"null";
+		action.preserveIaOnNull = false;
 		return true;
 	}
 	migoto::NamespaceScanner namespaceScanner;
@@ -2862,12 +2885,8 @@ bool DX12ModRuntimeLoad(
 					return true;
 				if (key == L"checktextureoverride" && isOutputTargetText(val))
 					return true;
-				std::wstring rhs = val;
-				if (rhs.starts_with(L"ref "))
-					rhs = Bunny::IniDocumentText::Trim(rhs.substr(4));
-				else if (rhs.starts_with(L"copy "))
-					rhs = Bunny::IniDocumentText::Trim(rhs.substr(5));
-				Bunny::MigotoCommandListParserText::StripUnlessNull(rhs);
+				Bunny::ResourceCopyOptionFlags copyFlags = Bunny::ResourceCopyOptionFlags::None;
+				const std::wstring rhs = Bunny::MigotoCommandListParserText::StripCopyOptions(val, copyFlags);
 				return isOutputTargetText(rhs);
 			});
 		});
@@ -3252,8 +3271,16 @@ bool AppendActionToCompiledPlan(
 	const Bunny::CommandListAction &action,
 	DX12CompiledCommandListPlan *plan)
 {
+	constexpr uint32_t dynamicCopyOptionMask =
+		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::CopyDesc) |
+		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::SetViewport) |
+		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::NoViewCache) |
+		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::RawView) |
+		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::ReuseUnchanged) |
+		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::ResolveMsaa);
 	if (!plan || action.phase != Bunny::CommandListActionPhase::Default ||
-		action.target.HasDynamicTarget() || action.sourceTarget || action.poolReference)
+		action.target.HasDynamicTarget() || action.sourceTarget || action.poolReference ||
+		action.bufferRegion || (static_cast<uint32_t>(action.copyOptions) & dynamicCopyOptionMask))
 		return false;
 
 	auto targetNeedsDescriptorBindings = [](const Bunny::CommandListTarget &target) {

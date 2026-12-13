@@ -165,9 +165,9 @@ bool DX12DispatchBuffer::PrepareConstant(ID3D12Device *device, const std::wstrin
 		state = source.state;
 		descriptor.BufferLocation = buffer->GetGPUVirtualAddress() + view.resourceOffset;
 	} else {
-		if (!view.resource || source.residentUpload) {
+		if (!view.resource || (source.residentUpload && view.resourceOffset == 0 && bytes == view.resource->GetDesc().Width)) {
 			buffer = PaddedUpload(device, name, view.resource.Get(), bytes);
-		} else if (staticData) {
+		} else if (source.residentUpload || view.immutableUpload || staticData) {
 			buffer = CreatePaddedUpload(device, view.resource.Get(), view.resourceOffset, bytes);
 		} else {
 			buffer = CreateBuffer(device, descriptor.SizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);

@@ -590,7 +590,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (SUCCEEDED(hr)) {
 				mGpuTimeline.reset();
 				ResetStencilRefs();
+				mRuntimeState.viewportCount = 0;
 				mRuntimeState.scissorRectCount = 0;
+				mRuntimeState.depthSnapshot = {};
+				mRuntimeState.depthWriteVersion = 1;
 				mMcpRecording.Reset();
 				mTextureLayouts.Reset();
 				mPassBlocksCopy = false;
@@ -608,7 +611,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			ID3D12PipelineState *state = DX12WrapperRuntimeUtils::UnwrapPipelineState(pPipelineState);
 			mCommandList->ClearState(state);
 			ResetStencilRefs();
+			mRuntimeState.viewportCount = 0;
 			mRuntimeState.scissorRectCount = 0;
+			mRuntimeState.depthSnapshot = {};
+			mRuntimeState.depthWriteVersion = 1;
 			mRuntimeState.independentComputeAllowed = false;
 			mPredicated = false;
 			DX12CommandListLifecycle::ClearState(mCommandList, state);
@@ -642,6 +648,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12ModPresentReplacementPendingForCurrentPresent()) &&
 				mOrigDrawInstanced) {
 			DX12_PROF_API_SCOPE(DrawInstanced);
+			++mRuntimeState.depthWriteVersion;
 			mOrigDrawInstanced(mCommandList, VertexCountPerInstance, InstanceCount,
 				StartVertexLocation, StartInstanceLocation);
 			return;
@@ -654,6 +661,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				&mRuntimeState, drawFlags,
 				[this, VertexCountPerInstance, InstanceCount,
 					StartVertexLocation, StartInstanceLocation]() {
+					++mRuntimeState.depthWriteVersion;
 					mOrigDrawInstanced(mCommandList, VertexCountPerInstance,
 						InstanceCount, StartVertexLocation, StartInstanceLocation);
 				},
@@ -705,6 +713,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12ModPresentReplacementPendingForCurrentPresent()) &&
 			mOrigDrawIndexedInstanced) {
 			DX12_PROF_API_SCOPE(DrawIndexedInstanced);
+			++mRuntimeState.depthWriteVersion;
 			mOrigDrawIndexedInstanced(mCommandList, IndexCountPerInstance, InstanceCount,
 				StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 			return;
@@ -715,6 +724,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				&mRuntimeState, drawFlags,
 				[this, IndexCountPerInstance, InstanceCount,
 					StartIndexLocation, BaseVertexLocation, StartInstanceLocation]() {
+					++mRuntimeState.depthWriteVersion;
 					mOrigDrawIndexedInstanced(mCommandList, IndexCountPerInstance,
 						InstanceCount, StartIndexLocation, BaseVertexLocation,
 						StartInstanceLocation);
@@ -924,6 +934,12 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Rasterizer);
 		DX12_PROF_STAGE_BEGIN(RSSetViewports);
 			mCommandList->RSSetViewports(NumViewports, pViewports);
+			if (mCommandListType == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+					NumViewports <= std::size(mRuntimeState.viewports) && (!NumViewports || pViewports)) {
+				if (NumViewports)
+					std::copy_n(pViewports, NumViewports, mRuntimeState.viewports);
+				mRuntimeState.viewportCount = NumViewports;
+			}
 		DX12_PROF_STAGE_END(RSSetViewports);
 		}
 
@@ -1437,6 +1453,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			const bool skipClear = DX12HasActiveClearEvent(DX12ClearEventKind::DepthStencilView) &&
 				DX12RunClearEventPre(DX12ClearEventKind::DepthStencilView, mCommandList, DepthStencilView, nullptr, clearEvent);
 			if (!skipClear) {
+				++mRuntimeState.depthWriteVersion;
 				mCommandList->ClearDepthStencilView(
 					DepthStencilView, ClearFlags, Depth, Stencil, NumRects, pRects);
 			}

@@ -5,18 +5,25 @@
 std::optional<DX12GraphicsTextureSource> DX12GraphicsTextureSource::Parse(const std::wstring &value)
 {
 	DX12GraphicsTextureSource source;
-	std::wstring_view operand = value;
-	if (MigotoIniCommandListUtils::StartsWithI(value, L"resolve_msaa ")) {
+	auto text = Bunny::MigotoCommandListParserText::StripCopyOptions(value, source.options);
+	if (text.empty())
+		return {};
+	if (MigotoIniCommandListUtils::StartsWithI(text, L"sample ") ||
+		MigotoIniCommandListUtils::StartsWithI(text, L"recording ") ||
+		MigotoIniCommandListUtils::StartsWithI(text, L"palette ") ||
+		MigotoIniCommandListUtils::StartsWithI(text, L"previous ") ||
+		MigotoIniCommandListUtils::StartsWithI(text, L"peer ") ||
+		text.find(L"->") != std::wstring::npos)
+		return {};
+	if (Bunny::HasCopyOption(source.options, Bunny::ResourceCopyOptionFlags::CopyDesc))
+		source.operation = Operation::CopyDesc;
+	else if (Bunny::HasCopyOption(source.options, Bunny::ResourceCopyOptionFlags::ResolveMsaa))
 		source.operation = Operation::ResolveMsaa;
-		operand.remove_prefix(std::wstring_view(L"resolve_msaa ").size());
-	} else if (MigotoIniCommandListUtils::StartsWithI(value, L"ref ")) {
+	else if (Bunny::HasCopyOption(source.options, Bunny::ResourceCopyOptionFlags::Reference))
 		source.operation = Operation::Reference;
-		operand.remove_prefix(4);
-	} else if (MigotoIniCommandListUtils::StartsWithI(value, L"copy ")) {
-		operand.remove_prefix(5);
-	}
-	auto text = Bunny::IniDocumentText::Trim(std::wstring(operand));
-	source.unlessNull = Bunny::MigotoCommandListParserText::StripUnlessNull(text);
+	else
+		source.operation = Operation::Copy;
+	source.unlessNull = Bunny::HasCopyOption(source.options, Bunny::ResourceCopyOptionFlags::UnlessNull);
 	const bool clear = !_wcsicmp(text.c_str(), L"null");
 	if (clear || MigotoIniCommandListUtils::StartsWithI(text, L"Resource")) {
 		if (clear)
@@ -167,8 +174,100 @@ D3D12_SHADER_RESOURCE_VIEW_DESC FullTextureView(const D3D12_RESOURCE_DESC &desc,
 }
 }
 
+static DXGI_FORMAT CopyDescDepthToSrvFormat(DXGI_FORMAT format)
+{
+	switch (format) {
+	case DXGI_FORMAT_D32_FLOAT:
+	case DXGI_FORMAT_R32_TYPELESS:
+		return DXGI_FORMAT_R32_FLOAT;
+	case DXGI_FORMAT_D16_UNORM:
+	case DXGI_FORMAT_R16_TYPELESS:
+		return DXGI_FORMAT_R16_UNORM;
+	case DXGI_FORMAT_D24_UNORM_S8_UINT:
+	case DXGI_FORMAT_R24G8_TYPELESS:
+		return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+	case DXGI_FORMAT_R32G8X24_TYPELESS:
+		return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+	default:
+		return format;
+	}
+}
+
+static DXGI_FORMAT CopyDescDepthToTypeless(DXGI_FORMAT format)
+{
+	switch (format) {
+	case DXGI_FORMAT_D32_FLOAT:            return DXGI_FORMAT_R32_TYPELESS;
+	case DXGI_FORMAT_D16_UNORM:            return DXGI_FORMAT_R16_TYPELESS;
+	case DXGI_FORMAT_D24_UNORM_S8_UINT:    return DXGI_FORMAT_R24G8_TYPELESS;
+	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32G8X24_TYPELESS;
+	default:                               return format;
+	}
+}
+
+static bool ApplyDestinationTextureOverrides(D3D12_RESOURCE_DESC &desc, DXGI_FORMAT &srvFormat, const std::wstring *destinationName)
+{
+	if (!destinationName || destinationName->empty())
+		return false;
+	Bunny::ResourceConfig cfg;
+	bool found = false;
+	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+	if (const auto it = gModResources.find(*destinationName); it != gModResources.end()) {
+		cfg = it->second;
+		found = true;
+	}
+	ReleaseSRWLockShared(&gModLock);
+	if (!found)
+		return false;
+
+	if (cfg.textureWidth != UINT32_MAX && cfg.textureWidth > 0)
+		desc.Width = cfg.textureWidth;
+	if (cfg.textureHeight != UINT32_MAX && cfg.textureHeight > 0 && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+		desc.Height = cfg.textureHeight;
+	if (cfg.widthMultiply > 0.0f && cfg.widthMultiply != 1.0f)
+		desc.Width = (std::max)(UINT64{1}, static_cast<UINT64>(std::llround(double(desc.Width) * cfg.widthMultiply)));
+	if (cfg.heightMultiply > 0.0f && cfg.heightMultiply != 1.0f && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+		desc.Height = (std::max)(UINT{1}, static_cast<UINT>(std::llround(double(desc.Height) * cfg.heightMultiply)));
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && cfg.textureDepth != UINT32_MAX && cfg.textureDepth > 0)
+		desc.DepthOrArraySize = static_cast<UINT16>(cfg.textureDepth);
+	else if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D && cfg.hasArraySize && cfg.arraySize > 0)
+		desc.DepthOrArraySize = static_cast<UINT16>(cfg.arraySize);
+	if (cfg.textureMipLevels != UINT32_MAX && cfg.textureMipLevels > 0)
+		desc.MipLevels = static_cast<UINT16>(cfg.textureMipLevels);
+	if (!cfg.format.empty()) {
+		const DXGI_FORMAT parsed = ParseDx12ResourceFormat(cfg.format);
+		if (parsed != DXGI_FORMAT_UNKNOWN) {
+			desc.Format = parsed;
+			srvFormat = CopyDescDepthToSrvFormat(parsed);
+		}
+	}
+	if (cfg.msaaCount > 0 && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+		desc.SampleDesc.Count = static_cast<UINT>(cfg.msaaCount);
+		desc.SampleDesc.Quality = cfg.msaaQuality >= 0 ? static_cast<UINT>(cfg.msaaQuality) : 0u;
+	}
+	D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
+	if (cfg.bindFlagsMask) {
+		if (cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL)) {
+			flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+			desc.Format = CopyDescDepthToTypeless(desc.Format);
+			srvFormat = CopyDescDepthToSrvFormat(desc.Format);
+		} else {
+			if (cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET))
+				flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+			if (cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS))
+				flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		}
+		desc.Flags = flags;
+	} else {
+		if (cfg.modeUav && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && desc.SampleDesc.Count == 1)
+			desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	}
+	return true;
+}
+
 std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12Device *device,
-	ID3D12GraphicsCommandList *list, const DX12TextureView &source, UINT64 generation, DX12GraphicsTextureSource::Operation operation)
+	ID3D12GraphicsCommandList *list, const DX12TextureView &source, UINT64 generation,
+	DX12GraphicsTextureSource::Operation operation, const std::wstring *destinationName)
 {
 	if (!device || source.device != device || !list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
 		return {};
@@ -176,6 +275,32 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::Copy(ID3D12D
 	if (!state || !state->independentComputeAllowed || (source.gameAllocation && state->computeBufferStateGeneration != generation))
 		return {};
 	auto desc = source.resource->GetDesc();
+	if (operation == DX12GraphicsTextureSource::Operation::CopyDesc) {
+		desc.Alignment = 0;
+		desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+		const bool srcDepth = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 || DirectX::IsDepthStencil(desc.Format);
+		desc.Flags = srcDepth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL :
+			(desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+		if (srcDepth)
+			desc.Format = CopyDescDepthToTypeless(desc.Format);
+		DXGI_FORMAT srvFormat = srcDepth ? CopyDescDepthToSrvFormat(desc.Format) : source.desc.Format;
+		ApplyDestinationTextureOverrides(desc, srvFormat, destinationName);
+		D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT};
+		props.CreationNodeMask = props.VisibleNodeMask = 1;
+		Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+		const bool colorMsaa = desc.SampleDesc.Count > 1 && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+		const auto readState = colorMsaa ? DX12ModTextureReadState | D3D12_RESOURCE_STATE_RESOLVE_SOURCE : DX12ModTextureReadState;
+		if (FAILED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, readState,
+			nullptr, IID_PPV_ARGS(&texture))) || !DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, heap.GetAddressOf()))
+			return {};
+		auto view = FullTextureView(desc, source.desc);
+		if (srvFormat != DXGI_FORMAT_UNKNOWN)
+			view.Format = srvFormat;
+		device->CreateShaderResourceView(texture.Get(), &view, heap->GetCPUDescriptorHandleForHeapStart());
+		DX12RetainRecordedPipelineObject(list, state, texture.Get());
+		return std::make_shared<DX12TextureView>(device, texture.Get(), view, heap.Get(), 0);
+	}
 	const bool resolve = operation == DX12GraphicsTextureSource::Operation::ResolveMsaa;
 	if (resolve && !SupportsColorResolve(device, desc, source.desc.Format))
 		return {};
@@ -629,4 +754,45 @@ std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadOutputTa
 	afterBarriers.push_back(Transition(copyTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, DX12ModTextureReadState));
 	list->ResourceBarrier(static_cast<UINT>(afterBarriers.size()), afterBarriers.data());
 	return std::make_shared<DX12TextureView>(device, copyTex.Get(), view, heap.Get(), 0);
+}
+
+std::shared_ptr<const DX12TextureView> DX12DrawTextureCaptureUtils::ReadDepthTargetReusable(
+	ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12OutputDescriptor &output,
+	const std::wstring &destinationName, UINT64 generation)
+{
+	if (!device || !list || !output.tracked || !output.retainedResource)
+		return {};
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
+	if (!state)
+		return ReadOutputTarget(device, list, output, true, true, generation);
+	ID3D12Resource *sourceRes = output.retainedResource.get();
+	const std::wstring destKey = Bunny::IniDocumentText::ToLower(destinationName);
+	if (state->depthSnapshot.source == sourceRes &&
+		state->depthSnapshot.destination == destKey &&
+		state->depthSnapshot.depthVersion == state->depthWriteVersion &&
+		state->depthSnapshot.view &&
+		state->depthSnapshot.view->device == device) {
+		bool stillResident = false;
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		auto it = gLoadedResources.find(destinationName);
+		if (it == gLoadedResources.end())
+			it = gLoadedResources.find(destKey);
+		if (it != gLoadedResources.end() && it->second.primaryTextureView == state->depthSnapshot.view)
+			stillResident = true;
+		ReleaseSRWLockShared(&gModLock);
+		if (stillResident) {
+			DX12RuntimeState::RecordDepthSnapshotReuseHit();
+			return state->depthSnapshot.view;
+		}
+	}
+	auto view = ReadOutputTarget(device, list, output, true, true, generation);
+	if (view) {
+		state->depthSnapshot.source = sourceRes;
+		state->depthSnapshot.destination = destKey;
+		state->depthSnapshot.view = view;
+		state->depthSnapshot.depthVersion = state->depthWriteVersion;
+	} else {
+		state->depthSnapshot = {};
+	}
+	return view;
 }

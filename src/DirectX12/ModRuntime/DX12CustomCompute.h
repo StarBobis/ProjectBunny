@@ -21,6 +21,7 @@ bool DX12GetBufferSnapshotReadState(ID3D12GraphicsCommandList *list,
 
 namespace Bunny {
 class CommandListAction;
+class CommandListTarget;
 class DX12CustomShaderElementSpec;
 class ResourceCopyAdmission;
 enum class CommandListShaderStage;
@@ -35,19 +36,6 @@ namespace DX12IndirectCommand { struct Draw; }
 
 // Keep the requested buffer layout and the resolved name. Texture SRVs also
 // own their selected physical view until their descriptor has been recorded.
-struct DX12ComputeResourceRef {
-	std::wstring view, name;
-	std::shared_ptr<const DX12TextureView> texture;
-	static DX12ComputeResourceRef Capture(const std::wstring &value);
-	static std::optional<DX12ComputeResourceRef> CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const std::wstring &value,
-		ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12CustomComputeSession *session, bool unlessNull);
-};
-using DX12DispatchSlotMap = std::map<std::pair<D3D12_DESCRIPTOR_RANGE_TYPE, UINT>, DX12ComputeResourceRef>;
-
-// Serializes preparation of mutable compute views with config publication.
-// GPU execution and the application's dispatch callback run outside it.
-extern std::mutex gDX12ComputeBindingMutex;
-
 struct DX12ComputeBufferSnapshot
 {
 	Microsoft::WRL::ComPtr<ID3D12Resource> resource;
@@ -60,8 +48,25 @@ struct DX12ComputeBufferSnapshot
 	Microsoft::WRL::ComPtr<IUnknown> gpuSlot;
 	UINT structureStride = 0;
 	bool ownsCopy = false;
+	bool writableRegionRef = false;
+	bool rawView = false;
 	std::optional<uint32_t> matchFormat;
 };
+
+struct DX12ComputeResourceRef {
+	std::wstring view, name;
+	std::shared_ptr<const DX12TextureView> texture;
+	std::optional<DX12ComputeBufferSnapshot> directRegion;
+	bool rawView = false;
+	static DX12ComputeResourceRef Capture(const std::wstring &value);
+	static std::optional<DX12ComputeResourceRef> CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const std::wstring &value,
+		ID3D12Device *device, ID3D12GraphicsCommandList *list, const DX12CustomComputeSession *session, bool unlessNull);
+};
+using DX12DispatchSlotMap = std::map<std::pair<D3D12_DESCRIPTOR_RANGE_TYPE, UINT>, DX12ComputeResourceRef>;
+
+// Serializes preparation of mutable compute views with config publication.
+// GPU execution and the application's dispatch callback run outside it.
+extern std::mutex gDX12ComputeBindingMutex;
 
 // An empty snapshot represents a null source. nullopt marks a non-usable binding.
 std::optional<DX12ComputeBufferSnapshot> DX12CaptureGameIaBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
@@ -120,15 +125,25 @@ bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session,
-	Bunny::ResourceCopyAdmission *admission = nullptr, const migoto::BufferRegion *region = nullptr, bool recording = false);
+	Bunny::ResourceCopyAdmission *admission = nullptr, const migoto::BufferRegion *region = nullptr, bool recording = false,
+	bool copyDesc = false);
 
 bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
 	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr,
-	const migoto::BufferRegion *region = nullptr, ID3D12Resource *boundAllocation = nullptr);
+	const migoto::BufferRegion *region = nullptr, ID3D12Resource *boundAllocation = nullptr, bool copyDesc = false);
 bool DX12CopyCustomComputeIndexRegion(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_INDEX_BUFFER_VIEW &view, const migoto::BufferRegion &region,
-	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, ID3D12Resource *boundAllocation = nullptr);
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, ID3D12Resource *boundAllocation = nullptr,
+	bool copyDesc = false);
+bool DX12ResolveBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &sourceName, const Bunny::CommandListTarget &sourceTarget, const migoto::BufferRegion &region,
+	bool requireCbvAlignment, bool rawView, DX12CustomComputeSession &session,
+	DX12ComputeBufferSnapshot &outSnapshot, const D3D12_VERTEX_BUFFER_VIEW *vbView = nullptr,
+	const D3D12_INDEX_BUFFER_VIEW *ibView = nullptr, ID3D12Resource *boundAllocation = nullptr);
+bool DX12StoreBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &destination, const DX12ComputeBufferSnapshot &snapshot,
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr);
 bool DX12SampleCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
 	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr, bool reuse = false);
@@ -147,7 +162,8 @@ bool DX12CopyCustomComputeNativePalette(ID3D12Device *device, ID3D12GraphicsComm
 
 bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, Bunny::CommandListShaderStage stage, UINT slot,
-	DX12CustomComputeSession &session, bool recording = false, Bunny::ResourceCopyAdmission *admission = nullptr);
+	DX12CustomComputeSession &session, bool recording = false, Bunny::ResourceCopyAdmission *admission = nullptr,
+	const migoto::BufferRegion *region = nullptr, bool copyDesc = false);
 
 void DX12ForgetRecordingBufferSnapshot(
 	ID3D12GraphicsCommandList *commandList, const std::wstring &name, bool normalized = false);

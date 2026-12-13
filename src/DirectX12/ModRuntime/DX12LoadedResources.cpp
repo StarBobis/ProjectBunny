@@ -191,11 +191,15 @@ void BuildLoadedBufferResource(
 		return;
 	}
 
+	const auto lowerType = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(config.type));
 	result->resource.resource = resource;
 	result->resource.byteWidth = byteWidth;
 	result->resource.stride = layout.stride;
 	result->resource.structureStride = layout.structureStride;
 	result->resource.allowBufferUav = config.bufferUavBinding.value_or(true);
+	result->resource.allowRawBuffer =
+		lowerType == L"byteaddressbuffer" || lowerType == L"rwbyteaddressbuffer" ||
+		(config.miscFlagsMask & static_cast<uint32_t>(Bunny::ResourceMiscFlags::BufferAllowRawViews)) != 0;
 	result->resource.format = layout.format;
 	result->resource.path = path;
 	result->available = true;
@@ -339,7 +343,8 @@ bool EnsureResourceUavLocked(
 	DX12LoadedResource *resource, UINT elementStride, UINT64 minByteWidth,
 	bool allowInactiveExplicitMatchCs,
 	const std::unordered_set<std::wstring> *activePreSkinSections,
-	DXGI_FORMAT format)
+	DXGI_FORMAT format,
+	bool rawView)
 {
 	if (!device || !commandList || !resource || !resource->resource || !resource->allowBufferUav)
 		return false;
@@ -347,7 +352,12 @@ bool EnsureResourceUavLocked(
 	    (!activePreSkinSections ||
 	     ResourceBlockedByInactiveExplicitMatchCsLocked(resource->name, *activePreSkinSections)))
 		return false;
-	if (format != DXGI_FORMAT_UNKNOWN)
+	const bool useRaw = (rawView || resource->allowRawBuffer) &&
+		(format == DXGI_FORMAT_UNKNOWN || format == DXGI_FORMAT_R32_TYPELESS);
+	if (useRaw) {
+		format = DXGI_FORMAT_R32_TYPELESS;
+		elementStride = 4;
+	} else if (format != DXGI_FORMAT_UNKNOWN)
 		elementStride = DX12PsoInputLayoutUtils::FormatSize(format);
 	else if (!elementStride)
 		elementStride = resource->stride ? resource->stride : 4;
@@ -356,10 +366,13 @@ bool EnsureResourceUavLocked(
 	const UINT64 uavByteWidth = (std::max)(resource->byteWidth, minByteWidth);
 	if (resource->uavHeap && resource->uavResource &&
 	    resource->uavByteWidth >= uavByteWidth &&
-	    resource->uavStride == elementStride && resource->uavFormat == format)
+	    resource->uavStride == elementStride && resource->uavFormat == format &&
+		resource->uavRaw == useRaw)
 		return true;
-	if (format != DXGI_FORMAT_UNKNOWN &&
+	if (!useRaw && format != DXGI_FORMAT_UNKNOWN &&
 		(!SupportsModBufferView(device, format, true) || uavByteWidth < elementStride))
+		return false;
+	if (useRaw && uavByteWidth < 4)
 		return false;
 
 	// Two compatible view formats can address the same working buffer.
@@ -410,12 +423,12 @@ bool EnsureResourceUavLocked(
 
 	D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
 	uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-	uavDesc.Format = format;
+	uavDesc.Format = useRaw ? DXGI_FORMAT_R32_TYPELESS : format;
 	uavDesc.Buffer.FirstElement = 0;
-	uavDesc.Buffer.StructureByteStride = format == DXGI_FORMAT_UNKNOWN ? elementStride : 0;
+	uavDesc.Buffer.StructureByteStride = (!useRaw && format == DXGI_FORMAT_UNKNOWN) ? elementStride : 0;
 	uavDesc.Buffer.NumElements = static_cast<UINT>(
 		(std::min)(capacity / elementStride, static_cast<UINT64>(UINT_MAX)));
-	uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+	uavDesc.Buffer.Flags = useRaw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
 
 	const auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
 	device->CreateUnorderedAccessView(uavResource, nullptr, &uavDesc, cpu);
@@ -433,20 +446,26 @@ bool EnsureResourceUavLocked(
 	resource->uavByteWidth = capacity;
 	resource->uavStride = elementStride;
 	resource->uavFormat = format;
+	resource->uavRaw = useRaw;
 	return true;
 }
 
 
 bool EnsureResourceSrvLocked(
 	ID3D12Device *device, DX12LoadedResource *resource, UINT elementStride,
-	UINT64 minByteWidth, DXGI_FORMAT format, DX12LoadedSrvView *view)
+	UINT64 minByteWidth, DXGI_FORMAT format, DX12LoadedSrvView *view, bool rawView)
 {
 	if (!device || !resource || !resource->resource)
 		return false;
 	static std::array<std::mutex, 64> viewLocks;
 	const auto shard = (reinterpret_cast<UINT_PTR>(resource) >> 4) % viewLocks.size();
 	const std::lock_guard lock(viewLocks[shard]);
-	if (format != DXGI_FORMAT_UNKNOWN)
+	const bool useRaw = (rawView || resource->allowRawBuffer) &&
+		(format == DXGI_FORMAT_UNKNOWN || format == DXGI_FORMAT_R32_TYPELESS);
+	if (useRaw) {
+		format = DXGI_FORMAT_R32_TYPELESS;
+		elementStride = 4;
+	} else if (format != DXGI_FORMAT_UNKNOWN)
 		elementStride = DX12PsoInputLayoutUtils::FormatSize(format);
 	else if (!elementStride)
 		elementStride = resource->stride ? resource->stride : 4;
@@ -468,10 +487,12 @@ bool EnsureResourceSrvLocked(
 	const UINT64 srvByteWidth = (std::max)(resource->byteWidth, minByteWidth);
 	if (resource->srvHeap && resource->srvCpu.ptr &&
 	    resource->srvStride == elementStride && resource->srvByteWidth >= srvByteWidth &&
-		resource->srvFormat == format)
+		resource->srvFormat == format && resource->srvRaw == useRaw)
 		return captureView();
-	if (format != DXGI_FORMAT_UNKNOWN &&
+	if (!useRaw && format != DXGI_FORMAT_UNKNOWN &&
 		(!SupportsModBufferView(device, format, false) || resource->byteWidth < elementStride))
+		return false;
+	if (useRaw && resource->byteWidth < 4)
 		return false;
 
 	if (resource->srvHeap) {
@@ -552,20 +573,51 @@ bool EnsureResourceSrvLocked(
 
 	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-	srvDesc.Format = format;
+	srvDesc.Format = useRaw ? DXGI_FORMAT_R32_TYPELESS : format;
 	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	srvDesc.Buffer.FirstElement = 0;
 	srvDesc.Buffer.NumElements = elements;
-	srvDesc.Buffer.StructureByteStride = format == DXGI_FORMAT_UNKNOWN ? elementStride : 0;
-	srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+	srvDesc.Buffer.StructureByteStride = (!useRaw && format == DXGI_FORMAT_UNKNOWN) ? elementStride : 0;
+	srvDesc.Buffer.Flags = useRaw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
 
 	resource->srvCpu = heap->GetCPUDescriptorHandleForHeapStart();
 	device->CreateShaderResourceView(srvBacking, &srvDesc, resource->srvCpu);
 	resource->srvHeap = heap;
 	resource->srvStride = elementStride;
 	resource->srvFormat = format;
+	resource->srvRaw = useRaw;
 	resource->srvByteWidth = srvByteWidth;
 	return captureView();
+}
+
+static void RetireStaticViews(DX12LoadedResource &resource);
+
+void DX12InvalidateLoadedResourceViews(const std::wstring &name)
+{
+	if (name.empty())
+		return;
+	const std::wstring resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(name) : name;
+	DX12_LOCK_ACQUIRE_EXCLUSIVE(&gModLock, "Lock.modExclusive");
+	if (const auto it = gLoadedResources.find(resolved); it != gLoadedResources.end()) {
+		auto &res = it->second;
+		if (res.srvHeap) {
+			RetirePreSkinDescriptorHeap(res.srvHeap);
+			res.srvHeap = nullptr;
+			res.srvCpu = {};
+			res.srvStride = 0;
+			res.srvFormat = DXGI_FORMAT_UNKNOWN;
+			res.srvRaw = false;
+			res.srvByteWidth = 0;
+		}
+		for (auto &heapEntry : res.drawSrvCompatibleHeaps) {
+			if (heapEntry.second)
+				RetirePreSkinDescriptorHeap(heapEntry.second);
+		}
+		res.drawSrvCompatibleHeaps.clear();
+		res.drawSrvCompatibleCpus.clear();
+		RetireStaticViews(res);
+	}
+	ReleaseSRWLockExclusive(&gModLock);
 }
 
 
@@ -696,9 +748,23 @@ bool IsPersistentRwTextureConfig(const Bunny::ResourceConfig &config)
 	if (config.recordingComputeResource || !config.filename.empty() || !config.data.empty())
 		return false;
 	const std::wstring type = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(config.type));
-	if (type == L"rwtexture2d" || type == L"rwtexture2darray")
+	if (type == L"rwtexture1d" || type == L"rwtexture2d" || type == L"rwtexture2darray" || type == L"rwtexture3d")
 		return true;
-	return config.modeUav && (type.empty() || type == L"texture" || type == L"texture2d" || type == L"texture2darray");
+	if (config.modeUav && (type.empty() || type == L"texture" || type == L"texture1d" ||
+		type == L"texture2d" || type == L"texture2darray" || type == L"texture3d"))
+		return true;
+	// Explicit-dimension empty textures (e.g., Texture3D with depth, MSAA Texture2D, or bind_flags textures).
+	if ((type == L"texture1d" || type == L"texture2d" || type == L"texture2darray" || type == L"texture3d") &&
+		config.textureWidth != UINT32_MAX && config.textureWidth > 0 && !config.format.empty()) {
+		if (type == L"texture1d")
+			return true;
+		if (config.textureHeight != UINT32_MAX && config.textureHeight > 0) {
+			if (type == L"texture3d")
+				return config.textureDepth != UINT32_MAX && config.textureDepth > 0;
+			return true;
+		}
+	}
+	return false;
 }
 
 DX12LoadedResource *EnsurePersistentRwTexture(
@@ -728,20 +794,41 @@ DX12LoadedResource *EnsurePersistentRwTexture(
 	ReleaseSRWLockShared(&gModLock);
 
 	const std::wstring lowerType = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(config.type));
-	const bool isArray = lowerType == L"rwtexture2darray" || lowerType == L"texture2darray" ||
-		(config.hasArraySize && config.arraySize > 1);
-	const UINT slices = config.hasArraySize ? config.arraySize : 1;
+	const bool is1D = lowerType == L"rwtexture1d" || lowerType == L"texture1d";
+	const bool is3D = lowerType == L"rwtexture3d" || lowerType == L"texture3d";
+	const bool isArray = !is1D && !is3D && (lowerType == L"rwtexture2darray" || lowerType == L"texture2darray" ||
+		(config.hasArraySize && config.arraySize > 1));
+	const bool explicitRw = lowerType.starts_with(L"rw") || config.modeUav ||
+		(config.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0;
+	const bool explicitRt = (config.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::RENDER_TARGET)) != 0;
+	const bool explicitDs = (config.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::DEPTH_STENCIL)) != 0;
+
+	UINT width = config.textureWidth != UINT32_MAX ? config.textureWidth : 0u;
+	UINT height = is1D ? 1u : (config.textureHeight != UINT32_MAX ? config.textureHeight : 0u);
+	if (width > 0 && config.widthMultiply > 0.0f && config.widthMultiply != 1.0f)
+		width = (std::max)(1u, static_cast<UINT>(std::llround(double(width) * config.widthMultiply)));
+	if (!is1D && height > 0 && config.heightMultiply > 0.0f && config.heightMultiply != 1.0f)
+		height = (std::max)(1u, static_cast<UINT>(std::llround(double(height) * config.heightMultiply)));
+	const UINT depthOrSlices = is3D ?
+		(config.textureDepth != UINT32_MAX ? config.textureDepth : 0u) :
+		(config.hasArraySize ? config.arraySize : 1u);
+	const UINT mips = (config.textureMipLevels != UINT32_MAX && config.textureMipLevels > 0) ? config.textureMipLevels : 1u;
+	const UINT msaaCount = (!is1D && !is3D && config.msaaCount > 1) ? static_cast<UINT>(config.msaaCount) : 1u;
+	const UINT msaaQuality = (msaaCount > 1 && config.msaaQuality >= 0) ? static_cast<UINT>(config.msaaQuality) : 0u;
 	const DXGI_FORMAT format = ParseDx12ResourceFormat(config.format);
 
 	D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
-	constexpr auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
-	const bool validParams = config.textureWidth > 0 && config.textureWidth <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
-		config.textureHeight > 0 && config.textureHeight <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
-		slices > 0 && slices <= D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION && (isArray || slices == 1) &&
+	const UINT reqDimBit = is1D ? D3D12_FORMAT_SUPPORT1_TEXTURE1D :
+		(is3D ? D3D12_FORMAT_SUPPORT1_TEXTURE3D : D3D12_FORMAT_SUPPORT1_TEXTURE2D);
+	const UINT required1 = reqDimBit | (explicitRw && msaaCount == 1 ? D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW : 0u);
+	const bool validParams = width > 0 && width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+		(is1D || (height > 0 && height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)) &&
+		depthOrSlices > 0 && depthOrSlices <= static_cast<UINT>(is3D ? D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION : D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION) &&
+		(is1D || is3D || isArray || depthOrSlices == 1) &&
 		format != DXGI_FORMAT_UNKNOWN &&
 		SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
-		(support.Support1 & required) == required &&
-		(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
+		(support.Support1 & required1) == required1 &&
+		(!explicitRw || msaaCount > 1 || (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0);
 
 	ID3D12Resource *texture = nullptr;
 	ID3D12DescriptorHeap *srvHeap = nullptr;
@@ -753,28 +840,52 @@ DX12LoadedResource *EnsurePersistentRwTexture(
 		heapProps.VisibleNodeMask = 1;
 
 		D3D12_RESOURCE_DESC desc{};
-		desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-		desc.Width = config.textureWidth;
-		desc.Height = config.textureHeight;
-		desc.DepthOrArraySize = static_cast<UINT16>(slices);
-		desc.MipLevels = 1;
+		desc.Dimension = is1D ? D3D12_RESOURCE_DIMENSION_TEXTURE1D :
+			(is3D ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+		desc.Width = width;
+		desc.Height = height;
+		desc.DepthOrArraySize = static_cast<UINT16>(depthOrSlices);
+		desc.MipLevels = static_cast<UINT16>(msaaCount > 1 ? 1u : mips);
 		desc.Format = format;
-		desc.SampleDesc.Count = 1;
+		desc.SampleDesc.Count = msaaCount;
+		desc.SampleDesc.Quality = msaaQuality;
 		desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-		desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		if (explicitDs) {
+			desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+		} else {
+			if (explicitRw && msaaCount == 1)
+				desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+			if (explicitRt || msaaCount > 1)
+				desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		}
+		const auto initState = (msaaCount > 1 && !explicitDs) ?
+			(DX12ModTextureReadState | D3D12_RESOURCE_STATE_RESOLVE_SOURCE) : DX12ModTextureReadState;
 
 		if (SUCCEEDED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-				DX12ModTextureReadState, nullptr, IID_PPV_ARGS(&texture))) && texture) {
+				initState, nullptr, IID_PPV_ARGS(&texture))) && texture) {
 			if (DX12DrawTextureSrvViewUtils::CreateSrvHeap(device, &srvHeap) && srvHeap) {
 				srvDesc.Format = format;
 				srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-				if (isArray) {
+				if (is1D) {
+					srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+					srvDesc.Texture1D.MipLevels = desc.MipLevels;
+				} else if (is3D) {
+					srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+					srvDesc.Texture3D.MipLevels = desc.MipLevels;
+				} else if (msaaCount > 1) {
+					if (isArray) {
+						srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+						srvDesc.Texture2DMSArray.ArraySize = depthOrSlices;
+					} else {
+						srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+					}
+				} else if (isArray) {
 					srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-					srvDesc.Texture2DArray.MipLevels = 1;
-					srvDesc.Texture2DArray.ArraySize = slices;
+					srvDesc.Texture2DArray.MipLevels = desc.MipLevels;
+					srvDesc.Texture2DArray.ArraySize = depthOrSlices;
 				} else {
 					srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-					srvDesc.Texture2D.MipLevels = 1;
+					srvDesc.Texture2D.MipLevels = desc.MipLevels;
 				}
 				device->CreateShaderResourceView(texture, &srvDesc, srvHeap->GetCPUDescriptorHandleForHeapStart());
 			} else {
@@ -800,9 +911,9 @@ DX12LoadedResource *EnsurePersistentRwTexture(
 			record.drawSrvCpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
 			record.drawSrvDimension = srvDesc.ViewDimension;
 			record.drawSrvFormat = format;
-			record.drawSrvWidth = config.textureWidth;
-			record.drawSrvHeight = config.textureHeight;
-			record.drawSrvMipLevels = 1;
+			record.drawSrvWidth = width;
+			record.drawSrvHeight = height;
+			record.drawSrvMipLevels = mips;
 			record.primaryTextureView = std::make_shared<DX12TextureView>(device, texture, srvDesc, srvHeap, 0);
 			texture = nullptr;
 			srvHeap = nullptr;
@@ -1572,10 +1683,16 @@ bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &n
 	const auto cfg = cfgIt->second;
 	ReleaseSRWLockExclusive(&gModLock);
 
-	const UINT width = cfg.textureWidth != UINT32_MAX && cfg.textureWidth > 0 ? cfg.textureWidth : 1u;
-	const UINT height = cfg.textureHeight != UINT32_MAX && cfg.textureHeight > 0 ? cfg.textureHeight : 1u;
+	UINT width = cfg.textureWidth != UINT32_MAX && cfg.textureWidth > 0 ? cfg.textureWidth : 1u;
+	UINT height = cfg.textureHeight != UINT32_MAX && cfg.textureHeight > 0 ? cfg.textureHeight : 1u;
+	if (cfg.widthMultiply > 0.0f && cfg.widthMultiply != 1.0f)
+		width = (std::max)(1u, static_cast<UINT>(std::llround(double(width) * cfg.widthMultiply)));
+	if (cfg.heightMultiply > 0.0f && cfg.heightMultiply != 1.0f)
+		height = (std::max)(1u, static_cast<UINT>(std::llround(double(height) * cfg.heightMultiply)));
 	const UINT arraySize = cfg.hasArraySize && cfg.arraySize > 0 ? cfg.arraySize : 1u;
-	const UINT mips = cfg.textureMipLevels != UINT32_MAX && cfg.textureMipLevels > 0 ? cfg.textureMipLevels : 1u;
+	const UINT msaaCount = cfg.msaaCount > 1 ? static_cast<UINT>(cfg.msaaCount) : 1u;
+	const UINT msaaQuality = (msaaCount > 1 && cfg.msaaQuality >= 0) ? static_cast<UINT>(cfg.msaaQuality) : 0u;
+	const UINT mips = msaaCount > 1 ? 1u : (cfg.textureMipLevels != UINT32_MAX && cfg.textureMipLevels > 0 ? cfg.textureMipLevels : 1u);
 	DXGI_FORMAT fmt = cfg.format.empty() ? DXGI_FORMAT_R8G8B8A8_UNORM : ParseDx12ResourceFormat(cfg.format);
 	if (fmt == DXGI_FORMAT_UNKNOWN)
 		fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1587,10 +1704,11 @@ bool DX12EnsureNamedRenderTargetView(ID3D12Device *device, const std::wstring &n
 	desc.DepthOrArraySize = static_cast<UINT16>(arraySize);
 	desc.MipLevels = static_cast<UINT16>(mips);
 	desc.Format = fmt;
-	desc.SampleDesc.Count = 1;
+	desc.SampleDesc.Count = msaaCount;
+	desc.SampleDesc.Quality = msaaQuality;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-	if (cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS))
+	if (msaaCount == 1 && (cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)))
 		desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
 	D3D12_HEAP_PROPERTIES heapProps{ D3D12_HEAP_TYPE_DEFAULT };
@@ -1664,6 +1782,43 @@ bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &n
 		ReleaseSRWLockExclusive(&gModLock);
 		return true;
 	}
+	ID3D12Resource *existingDs = entry.drawSrvTextureResource;
+	if (!existingDs && entry.primaryTextureView)
+		existingDs = entry.primaryTextureView->resource.Get();
+	if (existingDs) {
+		const auto desc = existingDs->GetDesc();
+		Microsoft::WRL::ComPtr<ID3D12Device> owner;
+		if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+			SUCCEEDED(existingDs->GetDevice(IID_PPV_ARGS(&owner))) && owner.Get() == device) {
+			const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+			Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsvHeap;
+			if (SUCCEEDED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&dsvHeap)))) {
+				D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+				switch (desc.Format) {
+				case DXGI_FORMAT_R16_TYPELESS:        dsvDesc.Format = DXGI_FORMAT_D16_UNORM; break;
+				case DXGI_FORMAT_R24G8_TYPELESS:      dsvDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; break;
+				case DXGI_FORMAT_R32G8X24_TYPELESS:   dsvDesc.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT; break;
+				case DXGI_FORMAT_R32_TYPELESS:        dsvDesc.Format = DXGI_FORMAT_D32_FLOAT; break;
+				default:                              dsvDesc.Format = desc.Format; break;
+				}
+				dsvDesc.ViewDimension = desc.SampleDesc.Count > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+				const auto cpu = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+				device->CreateDepthStencilView(existingDs, &dsvDesc, cpu);
+				entry.dsvHeap = dsvHeap.Detach();
+				entry.dsvCpu = cpu;
+				if (!entry.drawSrvTextureResource) {
+					existingDs->AddRef();
+					entry.drawSrvTextureResource = existingDs;
+				}
+				outResource = existingDs;
+				outDsv = cpu;
+				outHeap = entry.dsvHeap;
+				outRestoreState = DX12ModTextureReadState;
+				ReleaseSRWLockExclusive(&gModLock);
+				return true;
+			}
+		}
+	}
 	const auto cfgIt = gModResources.find(resolved);
 	if (cfgIt == gModResources.end()) {
 		ReleaseSRWLockExclusive(&gModLock);
@@ -1672,8 +1827,14 @@ bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &n
 	const auto cfg = cfgIt->second;
 	ReleaseSRWLockExclusive(&gModLock);
 
-	const UINT width = cfg.textureWidth != UINT32_MAX && cfg.textureWidth > 0 ? cfg.textureWidth : 1u;
-	const UINT height = cfg.textureHeight != UINT32_MAX && cfg.textureHeight > 0 ? cfg.textureHeight : 1u;
+	UINT width = cfg.textureWidth != UINT32_MAX && cfg.textureWidth > 0 ? cfg.textureWidth : 1u;
+	UINT height = cfg.textureHeight != UINT32_MAX && cfg.textureHeight > 0 ? cfg.textureHeight : 1u;
+	if (cfg.widthMultiply > 0.0f && cfg.widthMultiply != 1.0f)
+		width = (std::max)(1u, static_cast<UINT>(std::llround(double(width) * cfg.widthMultiply)));
+	if (cfg.heightMultiply > 0.0f && cfg.heightMultiply != 1.0f)
+		height = (std::max)(1u, static_cast<UINT>(std::llround(double(height) * cfg.heightMultiply)));
+	const UINT msaaCount = cfg.msaaCount > 1 ? static_cast<UINT>(cfg.msaaCount) : 1u;
+	const UINT msaaQuality = (msaaCount > 1 && cfg.msaaQuality >= 0) ? static_cast<UINT>(cfg.msaaQuality) : 0u;
 	DXGI_FORMAT dsvFmt = cfg.format.empty() ? DXGI_FORMAT_D32_FLOAT : ParseDx12ResourceFormat(cfg.format);
 	if (dsvFmt == DXGI_FORMAT_UNKNOWN || dsvFmt == DXGI_FORMAT_R32_TYPELESS)
 		dsvFmt = DXGI_FORMAT_D32_FLOAT;
@@ -1693,7 +1854,8 @@ bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &n
 	desc.DepthOrArraySize = 1;
 	desc.MipLevels = 1;
 	desc.Format = backingFmt;
-	desc.SampleDesc.Count = 1;
+	desc.SampleDesc.Count = msaaCount;
+	desc.SampleDesc.Quality = msaaQuality;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 
@@ -1710,15 +1872,16 @@ bool DX12EnsureNamedDepthStencilView(ID3D12Device *device, const std::wstring &n
 
 	D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
 	dsvDesc.Format = dsvFmt;
-	dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+	dsvDesc.ViewDimension = msaaCount > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
 	const auto dsvCpu = dsvHeap->GetCPUDescriptorHandleForHeapStart();
 	device->CreateDepthStencilView(texture.Get(), &dsvDesc, dsvCpu);
 
 	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
 	srvDesc.Format = srvFmt;
-	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srvDesc.ViewDimension = msaaCount > 1 ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
 	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-	srvDesc.Texture2D.MipLevels = 1;
+	if (msaaCount == 1)
+		srvDesc.Texture2D.MipLevels = 1;
 	const auto srvCpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
 	device->CreateShaderResourceView(texture.Get(), &srvDesc, srvCpu);
 	auto primary = std::make_shared<DX12TextureView>(device, texture.Get(), srvDesc, srvHeap.Get(), 0);

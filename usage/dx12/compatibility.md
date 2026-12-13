@@ -8,7 +8,7 @@
 | global/local/persist、分支、基本四则与逻辑表达式 | 可用 |
 | Key cycle/hold/toggle、反向循环、标量过渡 | 变量和 IniParams 分量均可按线性或余弦曲线过渡，支持逐档条件、激活与释放回调，见[按键配置](./mods#让变量平滑变化) |
 | TextureOverride、ShaderOverride | 可用，支持字段以对应参考页为准 |
-| Resource 文件、资源别名、纹理复制与持久 UAV | 支持文件/内存资源、别名、图形/计算纹理 `copy`/`resolve_msaa`、缓冲 `->Region`、以及 `mode = uav` / `RWTexture2D` / `RWTexture2DArray` 持久可写纹理，依赖执行上下文 |
+| Resource 文件、资源别名、复制选项与持久 UAV | 支持文件/内存资源、别名、完整 `[Resource*]` 创建选项（`depth`/`msaa`/`msaa_quality`/`width_multiply`/`height_multiply`/`bind_flags`/`misc_flags`/`match_dhash`/`match_confidence`）、通用复制选项（`copy_desc`/`raw`/`set_viewport`/`no_view_cache`/`reuse_unchanged`/`mono`/`resolve_msaa`）、`copy`/`copy_desc`/`ref` `->Region`（含图形表/根 CBV、VB/IB、计算 CBV/UAV 窗口）以及 `Texture1D`/`RWTexture1D`/`Texture2D`/`RWTexture2D`/`RWTexture2DArray`/`Texture3D`/`RWTexture3D` 持久可写纹理 |
 | CustomShader | 有独立执行路径，状态与资源支持不等同 DX11 |
 | Present、CommandList、Clear 事件与内置段 | 完整支持独立与游戏绑定 `Present`、`CommandList`、运行时回调代理、四个 `[Clear*]` 事件段、`CheckTextureOverride = this`、`BuiltIn*` 内置段、`special = draw_3dmigoto_overlay`，以及全链路 `pre`/`post` 资源绑定恢复与动态子命令 `abort` 传播 |
 | ShaderRegex 无 Pattern 的模型筛选 | 可用 |
@@ -21,7 +21,7 @@
 | ShaderRegex 磁盘缓存 | DXBC、DXIL 均支持跨启动复用命中、未命中和补丁。DXIL 补丁重新校验签名和游戏管线接口。见[缓存配置](./shaders#跨启动复用-shaderregex-结果) |
 | ShaderRegex DXIL 指令改写 | 从 F9 导出的 DXIL 文本改写指令，保留根签名，使用 DXC 重新汇编、签名验证，并核对资源绑定与结构化缓冲区步长 |
 | 6 阶段目标、输出/流输出、动态槽与槽范围 | 全面支持 `vs`/`hs`/`ds`/`gs`/`ps`/`cs` 6 阶段目标、`o0`–`o7`/`oD`/`so0`–`so3` 重绑与自动恢复、`bb`/`r_bb`/`f_bb`/`iniparams`/`cursor_mask`/`cursor_color` 只读源、动态槽表达式（如 `ps-t[$i]`、`vb[$i]`、`o[$i]`、`so[$i]`、`cs-t[$i]`）以及闭区间槽范围（如 `ps-t[0:2]`、`cs-t[$a:$b]`、Pool↔槽区间、重叠槽到槽快照与 `CheckTextureOverride` 区间传播） |
-| Pool 与 Region | `[Pool*]` 支持文件纹理的 `ring`、`fifo` 和静态池（`#Pool`、`Pool->size`/`index`、`Pool[i]`、`Pool[*]`、区间复制/引用、`Pool[a:b]` 与槽范围互拷/检查及重置）；缓冲区支持 `->Region(offset, length)`。暂不支持 `spatial` 池、池超时淘汰及非文件纹理池 |
+| Pool 与 Region | `[Pool*]` 支持文件纹理的 `ring`、`fifo` 和静态池（`#Pool`、`Pool->size`/`index`、`Pool[i]`、`Pool[*]`、区间复制/引用、`Pool[a:b]` 与槽范围互拷/检查及重置）；缓冲区全面支持 `copy`/`copy_desc`/`ref` `->Region(offset, length)`（含图形表/根 CBV 256B 窗口、VB/IB 区域与零拷贝可写 UAV 区域）。暂不支持 `spatial` 池、池超时淘汰及非文件纹理池 |
 | 资源 getter、`#`、dHash | 绘制和派发命令列表可读取命名资源和 `ib`/`vbN`/`*-cbN`/`cs-u0..63`/`null` 的 `->width`、`->height`、`->array`、`->mips`、`->format`、`->offset`、`->stride`、`->size`、`->getmatchformat`、`->originalformat`，以及六个着色阶段 SRV 的格式和尺寸；池支持 `#Pool`、`#Pool[i]`、`Pool->size`/`index` 与 `Pool[i]->index`/`getmatchformat`/`originalformat`。暂不支持 `@` 及运行时 INI 内 dHash 匹配（dHash 可通过 MCP `dx12_texture_dhash` 采样） |
 | 一元数学函数、二进制字面量、幂、float32 位模式比较、位运算、位移 | 可用，见[表达式](./expressions) |
 | `random(上限)` | 可用，支持变量、负上限和嵌套表达式 |

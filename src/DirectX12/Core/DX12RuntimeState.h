@@ -118,6 +118,21 @@ public:
 		return renderedSubmission.load(std::memory_order_acquire);
 	}
 
+	static uint64_t GetDepthSnapshotReuseHits()
+	{
+		return depthSnapshotReuseHits.load(std::memory_order_relaxed);
+	}
+
+	static void RecordDepthSnapshotReuseHit()
+	{
+		depthSnapshotReuseHits.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	static void ResetDepthSnapshotReuseHits()
+	{
+		depthSnapshotReuseHits.store(0, std::memory_order_relaxed);
+	}
+
 	static LONG GetRenderedFrameCount()
 	{
 		return renderedFrameCount.load(std::memory_order_acquire);
@@ -216,6 +231,7 @@ public:
 private:
 	inline static std::atomic<bool> renderedRecordingClock{false};
 	inline static std::atomic<UINT64> renderedSubmission{0};
+	inline static std::atomic<uint64_t> depthSnapshotReuseHits{0};
 	inline static std::atomic<LONG> renderedFrameCount{0};
 };
 

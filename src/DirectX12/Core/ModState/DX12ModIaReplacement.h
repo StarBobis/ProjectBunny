@@ -63,7 +63,11 @@ public:
 		  drawSrvPatches(other.drawSrvPatches),
 		  drawSrvApplyState(other.drawSrvApplyState),
 		  retainedDescriptorHeaps(other.retainedDescriptorHeaps),
-		  customElementRecords(other.customElementRecords)
+		  customElementRecords(other.customElementRecords),
+		  outputOverride(other.outputOverride),
+		  streamOutputOverride(other.streamOutputOverride),
+		  viewportOverride(other.viewportOverride),
+		  graphicsRootCbvPatches(other.graphicsRootCbvPatches)
 	{
 		for (ID3D12Resource *resource : other.retainedResources)
 			RetainResource(resource);
@@ -90,7 +94,11 @@ public:
 		  drawSrvApplyState(std::move(other.drawSrvApplyState)),
 		  retainedResources(std::move(other.retainedResources)),
 		  retainedDescriptorHeaps(std::move(other.retainedDescriptorHeaps)),
-		  customElementRecords(std::move(other.customElementRecords))
+		  customElementRecords(std::move(other.customElementRecords)),
+		  outputOverride(std::move(other.outputOverride)),
+		  streamOutputOverride(std::move(other.streamOutputOverride)),
+		  viewportOverride(other.viewportOverride),
+		  graphicsRootCbvPatches(std::move(other.graphicsRootCbvPatches))
 	{
 		other.retainedResources.clear();
 	}
@@ -124,6 +132,10 @@ public:
 		drawSrvApplyState = other.drawSrvApplyState;
 		retainedDescriptorHeaps = other.retainedDescriptorHeaps;
 		customElementRecords = other.customElementRecords;
+		outputOverride = other.outputOverride;
+		streamOutputOverride = other.streamOutputOverride;
+		viewportOverride = other.viewportOverride;
+		graphicsRootCbvPatches = other.graphicsRootCbvPatches;
 		for (ID3D12Resource *resource : other.retainedResources)
 			RetainResource(resource);
 		for (ID3D12DescriptorHeap *heap : retainedDescriptorHeaps) {
@@ -159,6 +171,10 @@ public:
 		retainedResources = std::move(other.retainedResources);
 		retainedDescriptorHeaps = std::move(other.retainedDescriptorHeaps);
 		customElementRecords = std::move(other.customElementRecords);
+		outputOverride = std::move(other.outputOverride);
+		streamOutputOverride = std::move(other.streamOutputOverride);
+		viewportOverride = other.viewportOverride;
+		graphicsRootCbvPatches = std::move(other.graphicsRootCbvPatches);
 		other.retainedResources.clear();
 		return *this;
 	}
@@ -269,6 +285,8 @@ public:
 		customElementRecords.clear();
 		outputOverride.reset();
 		streamOutputOverride.reset();
+		viewportOverride.reset();
+		graphicsRootCbvPatches.clear();
 	}
 
 	struct OutputOverrideState
@@ -297,8 +315,18 @@ public:
 		bool Any() const { return slotMask != 0; }
 	};
 
+	struct GraphicsRootCbvPatch
+	{
+		UINT rootParameterIndex = 0;
+		D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0;
+		D3D12_GPU_VIRTUAL_ADDRESS originalGpuVa = 0;
+		Microsoft::WRL::ComPtr<ID3D12Resource> retainedResource;
+	};
+
 	std::shared_ptr<const OutputOverrideState> outputOverride;
 	std::shared_ptr<const StreamOutputOverrideState> streamOutputOverride;
+	std::optional<D3D12_VIEWPORT> viewportOverride;
+	std::vector<GraphicsRootCbvPatch> graphicsRootCbvPatches;
 
 	std::optional<bool> drawHasOverride;
 	bool skip = false;
@@ -342,6 +370,8 @@ public:
 		bool unbindRenderTargets = false;
 		std::shared_ptr<const OutputOverrideState> outputOverride;
 		std::shared_ptr<const StreamOutputOverrideState> streamOutputOverride;
+		std::optional<D3D12_VIEWPORT> viewportOverride;
+		std::vector<GraphicsRootCbvPatch> graphicsRootCbvPatches;
 		bool beforeOriginal = false;
 
 		static DrawCall FromAction(const Bunny::CommandListAction &action, const uint32_t *args)

@@ -184,6 +184,14 @@ DX12 的 `IsRenderStateKey` 在共享状态键之外，还识别 `fill`、`front
 - **Pool ↔ 槽区间**：`<stage>-t[a:b] = [ref|copy] PoolX[c:d]` 与 `PoolX[c:d] = [ref|copy] <stage>-t[a:b]`，两端长度必须相等，否则忽略。
 - **槽到槽区间**：`<stage>-t[a:b] = [ref|copy] <stage2>-t[c:d]`，两端长度相等且**先整体快照源区间再写入**，重叠区间（如 `ps-t[1:2] = ref ps-t[0:1]`）不发生覆盖串扰。
 - **`CheckTextureOverride` 区间**：`CheckTextureOverride = <stage>-t[a:b]` 或 `PoolX[a:b]` 依次匹配并执行每个槽的覆盖段，命中 `handling = abort` 时立即中止后续槽与当前阶段。
+- **复制与绑定选项**：所有资源赋值与管线槽绑定均支持顺序无关的 `copy`、`ref`/`reference`、`copy_desc`/`copy_description`、`unless_null`、`raw`、`set_viewport`、`no_view_cache`、`reuse_unchanged`、`resolve_msaa` 与 `mono`：
+  - `copy_desc` / `copy_description`：仅按源资源描述符分配全零存储（不复制像素/字节），并应用目标 `[Resource*]` 的 `width`/`height`/`depth`/`width_multiply`/`height_multiply`/`mips`/`array`/`format`/`msaa`/`msaa_quality`/`bind_flags`/`misc_flags` 覆写。
+  - `raw`：按 `R32_TYPELESS` + 4 字节步长 + `RAW` 标志建立 `ByteAddressBuffer`/`RWByteAddressBuffer` 原始视图（亦可通过 `misc_flags = buffer_allow_raw_views` 或 `type = [RW]ByteAddressBuffer` 启用）。
+  - `set_viewport`：将活动视口设为所绑定纹理的 `(0, 0, width, height, 0, 1)`，并在本次绘制完成后自动恢复调用方原有视口数组。
+  - `no_view_cache`：在本次赋值/绑定前清除目标命名资源的已缓存 SRV/UAV/RTV/DSV 视图。
+  - `reuse_unchanged`：按 DX11 规则仅允许用于完整 `oD` 向命名 `Resource*` 的 `copy`（可搭配 `unless_null`）；当深度目标未被新绘制或未跳过的 `ClearDepthStencilView` 写入且目标仍驻留同一视图时直接复用上次快照，非法位置（如 `o0`、`ps-t0`、`ref`、`copy_desc`、`->Region`）解析期即拒绝。
+  - `mono`：DX12 单眼渲染接受并在解析期归一化（单眼空操作）。
+  - `ref <src>->Region(offset, length)`：零拷贝引用命名资源或当前 `ib`/`vbN`/`soN`/`*-cbN`/`*-tN`/`*-uN` 的字节窗口，可直接赋给 `Resource*`、`vbN`、`ib`、`*-cbN`（要求 `offset % 256 == 0 && length % 256 == 0`，支持图形描述符表 CBV、图形根 CBV 与计算 CBV）、`*-tN` 与可写 `cs-uN`（对声明为 RW 的缓冲自动确保默认堆 UAV 并在原缓冲偏移处就地写入）。
 
 绑定值必须非空，否则该条命令被丢弃（`DX12Config.h:939`）。
 

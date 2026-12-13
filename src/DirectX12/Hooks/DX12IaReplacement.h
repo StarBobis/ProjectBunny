@@ -135,6 +135,7 @@ public:
 		: commandList(list)
 	{
 		const bool hasDynamicState = draw && (draw->scissorEnable.has_value() || draw->unbindRenderTargets ||
+			draw->viewportOverride.has_value() || !draw->graphicsRootCbvPatches.empty() ||
 			(draw->outputOverride && draw->outputOverride->Any()) ||
 			(draw->streamOutputOverride && draw->streamOutputOverride->Any()));
 		if (!pipeline && !hasDynamicState)
@@ -163,6 +164,25 @@ public:
 						factor[i] = draw->blendFactor[i];
 				}
 				list->OMSetBlendFactor(factor.data());
+			}
+		}
+		if (draw && draw->viewportOverride.has_value()) {
+			originalViewportCount = state->viewportCount;
+			if (originalViewportCount > 0) {
+				const UINT copyCount = (std::min)(originalViewportCount, static_cast<UINT>(originalViewports.size()));
+				std::copy_n(state->viewports, copyCount, originalViewports.begin());
+				originalViewportCount = copyCount;
+			}
+			list->RSSetViewports(1, &*draw->viewportOverride);
+			restoreViewports = true;
+		}
+		if (draw && !draw->graphicsRootCbvPatches.empty()) {
+			for (const auto &patch : draw->graphicsRootCbvPatches) {
+				if (patch.retainedResource)
+					DX12RetainRecordedPipelineObject(list, state, patch.retainedResource.Get());
+				list->SetGraphicsRootConstantBufferView(patch.rootParameterIndex, patch.gpuVa);
+				if (patch.originalGpuVa)
+					restoreRootCbvs.push_back({ patch.rootParameterIndex, patch.originalGpuVa });
 			}
 		}
 		if (draw && draw->scissorEnable.has_value()) {
@@ -293,6 +313,10 @@ public:
 		outputScope.reset();
 		if (!exitBarriers.empty())
 			commandList->ResourceBarrier(static_cast<UINT>(exitBarriers.size()), exitBarriers.data());
+		for (const auto &[rootParam, origVa] : restoreRootCbvs)
+			commandList->SetGraphicsRootConstantBufferView(rootParam, origVa);
+		if (restoreViewports && originalViewportCount > 0)
+			commandList->RSSetViewports(originalViewportCount, originalViewports.data());
 		if (restoreScissors && originalScissorCount > 0)
 			commandList->RSSetScissorRects(originalScissorCount, originalScissors.data());
 		if (originalFactor)
@@ -314,6 +338,10 @@ private:
 	UINT originalScissorCount = 0;
 	std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> originalScissors{};
 	bool restoreScissors = false;
+	UINT originalViewportCount = 0;
+	std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> originalViewports{};
+	bool restoreViewports = false;
+	std::vector<std::pair<UINT, D3D12_GPU_VIRTUAL_ADDRESS>> restoreRootCbvs;
 	std::optional<DX12CallerOutputScope> outputScope;
 	std::array<D3D12_STREAM_OUTPUT_BUFFER_VIEW, D3D12_SO_BUFFER_SLOT_COUNT> originalSoViews{};
 	bool restoreStreamOutput = false;
@@ -346,6 +374,8 @@ public:
 		// bindings. No-op probe when nothing is pending (and after a
 		// successful ApplyPending, which supersedes or borrows the entry).
 		DX12ModFlushDrawSrvReplacement(commandList);
+		if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList))
+			++st->depthWriteVersion;
 
 		if (draw.indexed) {
 			if (callbacks->drawIndexedInstanced) {
@@ -620,6 +650,8 @@ public:
 				if (!DX12ModApplyOrderedDrawSrvReplacement(commandList, replacement, draw, &*drawSrvState))
 					DX12ModFlushDrawSrvReplacement(commandList);
 			}
+			if (auto *st = DX12CommandListRuntime::GetStatePtrFast(commandList))
+				++st->depthWriteVersion;
 			DX12IaReplacementDrawScope replacementDrawScope;
 			const DX12CallerPipelineScope pipelineScope(commandList, draw);
 			if (draw.requiresCallerPipeline && !pipelineScope) {
@@ -1877,9 +1909,12 @@ public:
 				!replacement->originalDraw.unbindRenderTargets &&
 				!replacement->originalDraw.outputOverride &&
 				!replacement->originalDraw.streamOutputOverride &&
+				!replacement->originalDraw.viewportOverride.has_value() &&
+				replacement->originalDraw.graphicsRootCbvPatches.empty() &&
 				std::none_of(replacement->draws.begin(), replacement->draws.end(),
 					[](const auto &d) { return d.requiresCallerPipeline || d.callerPipeline || d.blendFactorMask ||
-						d.scissorEnable.has_value() || d.unbindRenderTargets || d.outputOverride || d.streamOutputOverride; });
+						d.scissorEnable.has_value() || d.unbindRenderTargets || d.outputOverride || d.streamOutputOverride ||
+						d.viewportOverride.has_value() || !d.graphicsRootCbvPatches.empty(); });
 			if (canUseSharedDirect) {
 				sharedDirectBatch.emplace();
 				if (DX12ModPrepareDirectSinglePatchSet(commandList, replacement->drawSrvPatches, *sharedDirectBatch)) {
@@ -1911,7 +1946,8 @@ public:
 					if (DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
 						!original.requiresCallerPipeline && !original.callerPipeline && !original.blendFactorMask &&
 						!original.scissorEnable.has_value() && !original.unbindRenderTargets &&
-						!original.outputOverride && !original.streamOutputOverride) {
+						!original.outputOverride && !original.streamOutputOverride &&
+						!original.viewportOverride.has_value() && original.graphicsRootCbvPatches.empty()) {
 						originalDirectBatch.emplace();
 						if (DX12ModPrepareDirectOrderedDraw(commandList, *replacement, original, *originalDirectBatch)) {
 							DX12ModBindOrderedDrawBatch(commandList, *originalDirectBatch, 0);
@@ -1970,6 +2006,8 @@ public:
 			replacement->vertexBuffers.clear();
 			replacement->outputOverride.reset();
 			replacement->streamOutputOverride.reset();
+			replacement->viewportOverride.reset();
+			replacement->graphicsRootCbvPatches.clear();
 			DX12ModRunPostShaderOverrideReplacement(
 				commandList, runtimeState.pipelineState, iaState, draw.Parameters(), replacement);
 			const bool hasPostIa = replacement->hasIndexBuffer || !replacement->vertexBuffers.empty();

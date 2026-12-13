@@ -40,22 +40,26 @@ filename = diffuse.dds
 
 | 选项 | 用途 |
 | --- | --- |
-| `type` | 资源类型说明，如 `Buffer`、`RWBuffer`、`StructuredBuffer`、`RWStructuredBuffer`、`ByteAddressBuffer`、`RWByteAddressBuffer`、`Texture2D`、`Texture2DArray`、`RWTexture2D`、`RWTexture2DArray` |
-| `mode` | 设为 `mode = uav` 且不设 `filename`/`data`/`compute_scope` 时，配合空 `type`、`Texture`、`Texture2D` 或 `Texture2DArray` 创建可跨帧持久化的可写二维纹理 UAV（`array > 1` 时创建 `Texture2DArray`，详见[跨命令列表使用可写纹理](./custom-shaders#跨命令列表使用可写纹理)） |
+| `type` | 资源类型说明，如 `Buffer`、`RWBuffer`、`StructuredBuffer`、`RWStructuredBuffer`、`AppendStructuredBuffer`、`ConsumeStructuredBuffer`、`ByteAddressBuffer`、`RWByteAddressBuffer`、`Texture1D`、`RWTexture1D`、`Texture2D`、`Texture2DArray`、`RWTexture2D`、`RWTexture2DArray`、`Texture3D`、`RWTexture3D` |
+| `mode` | 设为 `mode = uav` 且不设 `filename`/`data`/`compute_scope` 时，配合空 `type`、`Texture`、`Texture1D`/`Texture2D`/`Texture2DArray`/`Texture3D` 创建可跨帧持久化的可写纹理 UAV（详见[跨命令列表使用可写纹理](./custom-shaders#跨命令列表使用可写纹理)） |
 | `filename` 或 `file` | 初始数据路径 |
 | `color_space` | 文件纹理的 RGB 取样方式。可填 `sRGB` 或 `Linear`，忽略大小写。省略时按文件判断 |
 | `format` | DXGI 格式名或十进制编号，例如 `R32G32_FLOAT`、`DXGI_FORMAT_R32G32_FLOAT` 或 `16`。名称忽略大小写。`->format` 可读取声明的具体格式 |
 | `match_format`、`original_format` | 资源匹配格式声明，供 `->getmatchformat` / `->originalformat` 读取；同节内 `match_format` 优先于旧键 `original_format` |
+| `match_dhash`、`original_dhash`、`match_confidence` | 64 位十六进制感知哈希与匹配置信度阈值（`match_confidence` 钳位到 `[0, 1]`，无效或缺失时回退 `0.75`）；`match_dhash` 优先于 `original_dhash` |
 | `data` | 内联初始数据。支持十六进制字节、带格式的数值和双引号文本 |
 | `stride` | 缓冲区步长，以字节计，支持静态整数表达式 |
 | `byte_width` | 缓冲区的创建大小，以字节计，支持静态整数表达式 |
-| `bind_flags` | 对 `Buffer`、`StructuredBuffer` 及其 `RW` 变体，声明是否允许创建 UAV 供计算着色器写入或 [clear 命令](./command-lists#清除可写缓冲区) 使用 |
+| `bind_flags` | 声明资源绑定标志（如 `render_target`、`depth_stencil`、`shader_resource`、`unordered_access`、`vertex_buffer`、`index_buffer`、`constant_buffer`、`stream_output`）；对所有缓冲区变体控制是否允许 UAV 写入与清除，对纹理及 `copy_desc` 控制是否允许创建 RTV/DSV/UAV |
+| `misc_flags` | 声明资源杂项标志（如 `buffer_allow_raw_views`、`texturecube`、`generate_mips`、`buffer_structured`、`drawindirect_args` 等）；包含 `buffer_allow_raw_views` 时启用原始 `R32_TYPELESS` 缓冲视图 |
 | `compute_scope` | 可写计算缓冲的作用域：`recording` 或 `command_list`（录制期单列表局部可写缓冲，用于蒙皮输出、门控参数或间接绘制参数） |
 | `compute_full_write` | 设为 `1` 时表示计算着色器完整覆写该缓冲，可省略初次读取前置同步假设 |
 | `max_copies_per_frame` | 限制单帧内向该命名资源赋值的最大次数（`0` 或省略为不限） |
-| `width`、`height` | 纹理宽高的声明值。持久或录制期创建的可写二维纹理也使用这些尺寸。`width` 可用作缓冲区字节数 |
+| `width`、`height`、`depth` | 纹理宽、高、三维深度（`Texture3D`/`RWTexture3D`）声明值；`width` 亦可用作缓冲区字节数 |
+| `width_multiply`、`height_multiply` | 纹理宽高缩放倍率（用于 `copy_desc` 与自定义纹理创建，例如 `0.5` 将源纹理尺寸减半并向上保护至至少 1 像素） |
+| `msaa`、`msaa_quality` | 二维纹理多重采样数与质量等级（用于自定义 RTV/DSV 及 `copy_desc` 创建） |
 | `array` 或 `array_size` | 数组大小配置，表达式可通过 `->array` 读取；配合 `RWTexture2D` / `mode = uav` 且 `> 1` 时创建二维纹理数组 |
-| `mips` | 设置 `->mips` 的声明值。文件纹理仍使用文件自带的 mip 链 |
+| `mips` | 设置 `->mips` 的声明值或用于 `copy_desc` / 自定义纹理创建。文件纹理仍使用文件自带的 mip 链 |
 
 省略 `bind_flags` 或所有标志都无法识别时，计算着色器按绑定需求创建 UAV，`clear` 只接受 `RW` 类型。只要有一个可识别的标志，就按声明判断这两种写入是否允许。包含 `unordered_access` 时允许写入，单独填写 `shader_resource` 会禁止写入，即使声明为 `RWBuffer`。别名按实际引用的缓冲区判断，`compute_scope = recording` 也遵循此规则。
 
@@ -95,7 +99,7 @@ PNG 默认读取 sRGB 标记或值为 45455 的 gAMA 块。其他 WIC 图像读�
 
 例如，颜色贴图可以指定 `color_space = sRGB`，数值贴图可以指定 `color_space = Linear`。文件中取值为 128 的 8 位 RGB 分量分别会读成约 0.216 和 0.502。替换游戏纹理时同样使用文件资源选定的颜色空间。填入无法识别的值会产生配置警告，并回到自动判断。按 F10 重载后，新录制的命令使用更新后的设置。
 
-DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。纹理的 `bind_flags` 和 `original_dhash` 仍待支持。
+DDS 维度、格式和数组类型还需满足 DX12 加载器与目标视图要求。运行时 `[Filter*]` 与 GPU 感知哈希（dHash）匹配待后续接入。
 
 ## 资源别名
 
@@ -214,6 +218,20 @@ cs-t7 = ResourceSlice
 原生顶点槽 `vb0` 至 `vb31` 也可以直接作为区域源。例如，游戏将 `vb31` 绑定到一块缓冲的第 16 字节，视图长 32 字节时，`ResourceSlice = copy vb31->Region(4, 8)` 复制底层缓冲的第 4 至 11 字节（从 0 计数）。普通的 `ResourceSlice = copy vb31` 复制视图覆盖的第 16 至 47 字节。顶点视图的步长不限制区域的字节偏移。上传堆可直接读取。默认堆需要代理在当前录制及配置代际观察到已完成的传统屏障，确认缓冲处于顶点可读状态。空槽、状态未知或跟踪重新启用后尚未重新绑定的槽会保留目标原值。
 
 游戏绑定的 16 位或 32 位索引缓冲支持 `ResourceSlice = copy ib->Region(4, 8)`。偏移从底层分配的第 0 字节起算，即使绑定视图从第 16 字节开始，仍复制第 4 至 11 字节。目标未指定格式或步长时沿用 `R16_UINT` 或 `R32_UINT`，上例分别产生 4 个或 2 个索引。要逐字节读取非对齐区间，可将目标设为 `format = R8_UINT`。默认堆要求已观察到索引可读状态，复制后恢复原状态。空绑定、无效区域、未知状态，或视图地址范围同时覆盖多个仍存活的放置缓冲时，目标保留原值。
+
+### 通用复制选项与零拷贝 `ref ...->Region`
+
+资源赋值与管线槽绑定支持顺序无关的复制/绑定修饰选项：
+
+- **`copy_desc` / `copy_description`**：仅按源纹理或源缓冲的描述符创建全零新资源（不复制像素或字节），并叠加目标 `[Resource*]` 的 `width`/`height`/`depth`/`width_multiply`/`height_multiply`/`mips`/`array`/`format`/`msaa`/`msaa_quality`/`bind_flags`/`misc_flags` 覆写。例如 `ResourceHalfRt = copy_desc o0` 配合 `width_multiply = 0.5`、`height_multiply = 0.5`、`bind_flags = render_target shader_resource` 会创建半分辨率 RT 供离屏渲染。
+- **`set_viewport`**：在绑定 `o0`–`o7`、`oD` 或图形 SRV 时（如 `o0 = ref ResourceHalfRt set_viewport`），同步将视口设为该纹理的 `(0, 0, width, height, 0, 1)`，绘制结束后自动恢复调用方原视口。
+- **`raw`**：以 `R32_TYPELESS` + `RAW` 标志（4 字节步长）建立 `ByteAddressBuffer` / `RWByteAddressBuffer` 视图，也可直接在 `[Resource*]` 上声明 `type = [RW]ByteAddressBuffer` 或 `misc_flags = buffer_allow_raw_views`。
+- **`no_view_cache`**：绑定或赋值前失效目标命名资源的已缓存 SRV/UAV/RTV/DSV 视图。
+- **`reuse_unchanged`**：遵循 DX11 规则，仅可用于完整 `oD` 向命名 `Resource*` 的 `copy`（可搭配 `unless_null`）；当深度目标未被后续绘制或未跳过的 `ClearDepthStencilView` 修改且快照仍驻留时直接复用，跳过重复 GPU 拷贝。
+- **`mono`**：单眼渲染下接受并作为空操作处理。
+- **零拷贝 `ref ...->Region(offset, length)`**：可直接对命名资源或当前 `ib`/`vbN`/`soN`/`*-cbN`/`*-tN`/`*-uN` 建立零拷贝子区域引用，赋给 `Resource*`、`vbN`、`ib`、`*-cbN`、`*-tN` 或可写 `cs-uN`：
+  - 绑定到 `*-cbN`（含图形描述符表 CBV、图形根 CBV 与计算 CBV）时遵循 DX11 规则要求 `offset` 与 `length` 均为 256 字节整数倍，否则忽略。
+  - 对声明为 RW 的命名缓冲执行 `ResourceSub = ref ResourceBigUav->Region(16, 16)` 并绑定到 `cs-u0` 时，计算着色器的写入直接落入父缓冲对应字节偏移处，不产生拷贝。
 
 ## 在同一条命令列表中共享缓冲区副本
 

@@ -15,6 +15,7 @@
 
 class DX12RecordingBufferSnapshots;
 class DX12RecordingComputeResources;
+struct DX12TextureView;
 
 class DX12SimulateContextDrawTemplate
 {
@@ -347,9 +348,20 @@ public:
 	std::optional<std::array<UINT, 2>> stencilRefs;
 	// Owned by a wrapped command-list object, across recordings and config reloads.
 	std::optional<DrawDispatchNumbers> callNumbers;
-	// Shadow the last valid RSSetScissorRects on the current recording.
+	// Shadow the last valid RSSetViewports and RSSetScissorRects on the current recording.
+	D3D12_VIEWPORT viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+	UINT viewportCount = 0;
 	D3D12_RECT scissorRects[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
 	UINT scissorRectCount = 0;
+	struct DepthSnapshotState
+	{
+		ID3D12Resource *source = nullptr;
+		std::wstring destination;
+		std::shared_ptr<const DX12TextureView> view;
+		UINT64 depthVersion = 0;
+	};
+	DepthSnapshotState depthSnapshot;
+	UINT64 depthWriteVersion = 1;
 	IUnknown *commandListIdentity = nullptr;
 	bool independentComputeAllowed = true;
 	bool streamOutputTracked = false;

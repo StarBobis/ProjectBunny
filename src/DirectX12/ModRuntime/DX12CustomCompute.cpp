@@ -708,28 +708,44 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 {
 	if (reference.texture)
 		return false;
+	const auto resolveSnapshot = [&](const DX12ComputeBufferSnapshot &copy, const std::wstring &requestedView) {
+		const bool write = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+		if (!copy.resource || (write && !copy.writableRegionRef))
+			return false;
+		ComputeBinding effectiveBinding = binding;
+		if (reference.rawView || copy.rawView)
+			effectiveBinding.raw = true;
+		const bool partialTypedView = copy.format != DXGI_FORMAT_UNKNOWN && copy.stride && copy.byteWidth % copy.stride;
+		const auto layout = requestedView.empty() ?
+			ComputeBufferLayout{copy.format, copy.stride} :
+			DeclaredLayout(requestedView, {copy.format, copy.stride});
+		if (!SetView(resolved, effectiveBinding, layout, copy.byteWidth, partialTypedView) ||
+			copy.resourceOffset % resolved.stride)
+			return false;
+		resolved.resource = copy.resource;
+		resolved.workingWrite = write;
+		resolved.workingRead = !write;
+		resolved.initialState = copy.immutableUpload ? D3D12_RESOURCE_STATE_GENERIC_READ : copy.readState;
+		resolved.firstElement = copy.resourceOffset / resolved.stride;
+		return true;
+	};
+	if (reference.directRegion)
+		return resolveSnapshot(*reference.directRegion, {});
 	const auto &requested = reference.view;
 	const auto &resolvedName = reference.name;
 	DX12ComputeBufferSnapshot frameSnapshot;
-	if (const auto *copy = FindInputBufferSnapshot(device, recording, SnapshotKey(resolvedName), &session, frameSnapshot)) {
-		const bool partialTypedView = copy->format != DXGI_FORMAT_UNKNOWN && copy->stride && copy->byteWidth % copy->stride;
-		if (!copy->resource || binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
-			!SetView(resolved, binding, DeclaredLayout(requested, {copy->format, copy->stride}), copy->byteWidth, partialTypedView) ||
-			copy->resourceOffset % resolved.stride)
-			return false;
-		resolved.resource = copy->resource;
-		resolved.workingRead = true;
-		resolved.initialState = copy->immutableUpload ? D3D12_RESOURCE_STATE_GENERIC_READ : copy->readState;
-		resolved.firstElement = copy->resourceOffset / resolved.stride;
-		return true;
-	}
+	if (const auto *copy = FindInputBufferSnapshot(device, recording, SnapshotKey(resolvedName), &session, frameSnapshot))
+		return resolveSnapshot(*copy, requested);
 	DX12ComputeBufferSnapshot localView;
 	bool publishToLaterDraws = false;
 	bool fullWrite = false;
 	if (RecordingBufferLayout(resolvedName, binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV, localView,
 		publishToLaterDraws, fullWrite)) {
 		const ComputeBufferLayout layout{localView.format, localView.stride};
-		return ResolveRecordingBuffer(device, list, binding, resolvedName, localView,
+		ComputeBinding effectiveBinding = binding;
+		if (reference.rawView)
+			effectiveBinding.raw = true;
+		return ResolveRecordingBuffer(device, list, effectiveBinding, resolvedName, localView,
 			requested == resolvedName ? layout : DeclaredLayout(requested, layout), publishToLaterDraws, fullWrite, session, resolved);
 	}
 	if (recordingWriteOnly && binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
@@ -737,9 +753,12 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const auto resource = EnsureLoadedResourceForPreSkin(device, resolvedName);
 	if (!resource)
 		return false;
-	if (binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+	ComputeBinding effectiveBinding = binding;
+	if (reference.rawView || resource->allowRawBuffer)
+		effectiveBinding.raw = true;
+	if (effectiveBinding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
 		if (!EnsureResourceUavLocked(device, list, resource.Get(), resource->stride, 0, true,
-			nullptr, resource->format) ||
+			nullptr, resource->format, effectiveBinding.raw) ||
 			resource->uavState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
 			return false;
 		resolved.resource = resource->uavResource;
@@ -748,9 +767,9 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 			resolved.sharedPreSkinStride = resource->uavStride;
 		const ComputeBufferLayout current{resource->uavFormat, resource->uavStride};
 		const auto view = requested == resolvedName ? current : DeclaredLayout(requested, current);
-		if (!SetView(resolved, binding, view, resource->uavByteWidth))
+		if (!SetView(resolved, effectiveBinding, view, resource->uavByteWidth))
 			return false;
-		if (!binding.raw && view.format == current.format && view.stride == current.stride) {
+		if (!effectiveBinding.raw && view.format == current.format && view.stride == current.stride) {
 			resolved.descriptorHeap = resource->uavHeap;
 			resolved.cpu = resource->uavCpu;
 		}
@@ -761,20 +780,20 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 			return false;
 		resolved.resource = resource->uavResource;
 		resolved.workingRead = true;
-		return SetView(resolved, binding,
+		return SetView(resolved, effectiveBinding,
 			DeclaredLayout(requested, {resource->uavFormat, resource->uavStride}), resource->uavByteWidth);
 	}
 	const auto layout = DeclaredLayout(requested, {resource->format, UploadBufferElementSize(*resource)});
-	if (!SetView(resolved, binding, layout, resource->byteWidth))
+	if (!SetView(resolved, effectiveBinding, layout, resource->byteWidth))
 		return false;
-	if (binding.raw) {
+	if (effectiveBinding.raw) {
 		resolved.resource = resource->resource;
 		return true;
 	}
 	// Pre-skinning can rebuild the same SRV for another stride on a different recording thread.
 	// Pin its heap, backing resource and CPU handle together while the view lock is held.
 	DX12LoadedSrvView view;
-	if (!EnsureResourceSrvLocked(device, resource.Get(), layout.stride, 0, layout.format, &view))
+	if (!EnsureResourceSrvLocked(device, resource.Get(), layout.stride, 0, layout.format, &view, effectiveBinding.raw))
 		return false;
 	resolved.resource = std::move(view.resource);
 	resolved.descriptorHeap = std::move(view.heap);
@@ -861,7 +880,10 @@ static bool ResolveTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list
 	const auto key = SnapshotKey(name);
 	const bool write = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 	if (write) {
-		if (binding.dimension != D3D_SRV_DIMENSION_TEXTURE2D && binding.dimension != D3D_SRV_DIMENSION_TEXTURE2DARRAY)
+		if (binding.dimension != D3D_SRV_DIMENSION_TEXTURE1D &&
+			binding.dimension != D3D_SRV_DIMENSION_TEXTURE2D &&
+			binding.dimension != D3D_SRV_DIMENSION_TEXTURE2DARRAY &&
+			binding.dimension != D3D_SRV_DIMENSION_TEXTURE3D)
 			return false;
 		bool isPersistentRw = false;
 		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
@@ -875,20 +897,26 @@ static bool ResolveTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list
 			std::shared_ptr<const DX12TextureView> persistentView;
 			EnsurePersistentRwTexture(device, name, &persistentView);
 			if (!persistentView || persistentView->device != device || !persistentView->resource ||
+				!(persistentView->resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
 				persistentView->desc.ViewDimension != static_cast<D3D12_SRV_DIMENSION>(binding.dimension) ||
 				(binding.layout.dimension != D3D12_SRV_DIMENSION_UNKNOWN &&
 					!binding.layout.Matches(persistentView->desc.ViewDimension, persistentView->desc.Format, 0, false)))
 				return false;
 			resolved.resource = persistentView->resource;
 			resolved.format = persistentView->desc.Format;
-			resolved.slices = binding.dimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY
-				? persistentView->desc.Texture2DArray.ArraySize
-				: 1;
+			if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY)
+				resolved.slices = persistentView->desc.Texture2DArray.ArraySize;
+			else if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE3D)
+				resolved.slices = persistentView->resource->GetDesc().DepthOrArraySize;
+			else
+				resolved.slices = 1;
 			resolved.workingWrite = true;
 			resolved.initialState = DX12ModTextureReadState;
 			resolved.restoreInitialAfterWrite = true;
 			return true;
 		}
+		if (binding.dimension != D3D_SRV_DIMENSION_TEXTURE2D && binding.dimension != D3D_SRV_DIMENSION_TEXTURE2DARRAY)
+			return false;
 		auto *recording = RecordingResources(list);
 		if (!recording)
 			return false;
@@ -946,17 +974,22 @@ static void WriteComputeDescriptor(ID3D12Device *device, const ComputeBinding &b
 	if (binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
 		D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
 		view.Format = slot.format;
-		if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE2D) {
+		if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE1D) {
+			view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+		} else if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE2D) {
 			view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
 		} else if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY) {
 			view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
 			view.Texture2DArray.ArraySize = slot.slices;
+		} else if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE3D) {
+			view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+			view.Texture3D.WSize = slot.slices;
 		} else {
 			view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
 			view.Buffer.FirstElement = slot.firstElement;
 			view.Buffer.NumElements = slot.elements;
-			view.Buffer.Flags = binding.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
-			view.Buffer.StructureByteStride = slot.format == DXGI_FORMAT_UNKNOWN ? slot.stride : 0;
+			view.Buffer.Flags = (binding.raw || slot.format == DXGI_FORMAT_R32_TYPELESS) ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
+			view.Buffer.StructureByteStride = (view.Buffer.Flags == D3D12_BUFFER_UAV_FLAG_NONE && slot.format == DXGI_FORMAT_UNKNOWN) ? slot.stride : 0;
 		}
 		device->CreateUnorderedAccessView(slot.resource.Get(), nullptr, &view, cpu);
 		return;
@@ -964,19 +997,25 @@ static void WriteComputeDescriptor(ID3D12Device *device, const ComputeBinding &b
 	D3D12_SHADER_RESOURCE_VIEW_DESC view{};
 	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	view.Format = slot.format;
-	if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE2D) {
+	if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE1D) {
+		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+		view.Texture1D.MipLevels = 1;
+	} else if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE2D) {
 		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 		view.Texture2D.MipLevels = 1;
 	} else if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY) {
 		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
 		view.Texture2DArray.MipLevels = 1;
 		view.Texture2DArray.ArraySize = slot.slices;
+	} else if (binding.dimension == D3D_SRV_DIMENSION_TEXTURE3D) {
+		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+		view.Texture3D.MipLevels = 1;
 	} else {
 		view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-		view.Buffer.Flags = binding.raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
+		view.Buffer.Flags = (binding.raw || slot.format == DXGI_FORMAT_R32_TYPELESS) ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
 		view.Buffer.FirstElement = slot.firstElement;
 		view.Buffer.NumElements = slot.elements;
-		view.Buffer.StructureByteStride = slot.format == DXGI_FORMAT_UNKNOWN ? slot.stride : 0;
+		view.Buffer.StructureByteStride = (view.Buffer.Flags == D3D12_BUFFER_SRV_FLAG_NONE && slot.format == DXGI_FORMAT_UNKNOWN) ? slot.stride : 0;
 	}
 	device->CreateShaderResourceView(slot.resource.Get(), &view, cpu);
 }
@@ -1289,7 +1328,8 @@ bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const std::wstring &destination, const DX12ComputeBufferSnapshot &input, UINT64 inputOffset,
 	D3D12_RESOURCE_STATES inputState, ComputeBufferLayout layout, DX12CustomComputeSession &session,
-	bool publish = false, Bunny::ResourceCopyAdmission *admission = nullptr, UINT64 destinationBytes = 0)
+	bool publish = false, Bunny::ResourceCopyAdmission *admission = nullptr, UINT64 destinationBytes = 0,
+	bool copyDesc = false)
 {
 	if (!input.resource || !input.byteWidth)
 		return false;
@@ -1316,7 +1356,7 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 		session.snapshots.try_emplace(key, *previous);
 	const auto existing = session.snapshots.find(key);
 	DX12ComputeBufferSnapshot copy;
-	const bool reuse = existing != session.snapshots.end() &&
+	const bool reuse = !copyDesc && existing != session.snapshots.end() &&
 		existing->second.ownsCopy && existing->second.resource != input.resource &&
 		existing->second.byteWidth == allocationBytes;
 	if (reuse) {
@@ -1332,9 +1372,22 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 		desc.MipLevels = 1;
 		desc.SampleDesc.Count = 1;
 		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		if (copyDesc) {
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+			if (const auto cfgIt = gModResources.find(destination); cfgIt != gModResources.end()) {
+				const auto &cfg = cfgIt->second;
+				if (cfg.bufferUavBinding.value_or(false) ||
+					(cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)))
+					desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+			}
+			ReleaseSRWLockShared(&gModLock);
+		}
+		const auto initState = copyDesc ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
 		if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&copy.resource))))
+			initState, nullptr, IID_PPV_ARGS(&copy.resource))))
 			return false;
+		if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+			copy.writableRegionRef = true;
 	}
 	copy.byteWidth = allocationBytes;
 	copy.stride = layout.stride;
@@ -1342,29 +1395,32 @@ static bool RecordBufferSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 	copy.structureStride = structureStride;
 	copy.matchFormat = input.matchFormat.value_or(UINT32_MAX);
 	copy.ownsCopy = true;
-	auto *from = DX12WrapperRuntimeUtils::UnwrapResource(input.resource.Get());
-	auto *to = DX12WrapperRuntimeUtils::UnwrapResource(copy.resource.Get());
+	copy.readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	if (!copyDesc) {
+		auto *from = DX12WrapperRuntimeUtils::UnwrapResource(input.resource.Get());
+		auto *to = DX12WrapperRuntimeUtils::UnwrapResource(copy.resource.Get());
 
-	DX12InternalReplayScope internalReplay;
-	const bool transitionSource = !(inputState & D3D12_RESOURCE_STATE_COPY_SOURCE);
-	if (transitionSource) {
-		const auto barrier = Transition(from, inputState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-		list->ResourceBarrier(1, &barrier);
+		DX12InternalReplayScope internalReplay;
+		const bool transitionSource = !(inputState & D3D12_RESOURCE_STATE_COPY_SOURCE);
+		if (transitionSource) {
+			const auto barrier = Transition(from, inputState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+			list->ResourceBarrier(1, &barrier);
+		}
+		constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+		if (reuse) {
+			const auto barrier = Transition(to, read, D3D12_RESOURCE_STATE_COPY_DEST);
+			list->ResourceBarrier(1, &barrier);
+		}
+		if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
+			DX12Mcp::Record(DX12Mcp::Operation::CopyBuffer, list, to, from, 0, inputOffset, input.byteWidth);
+		list->CopyBufferRegion(to, 0, from, inputOffset, input.byteWidth);
+		std::array barriers{
+			Transition(to, D3D12_RESOURCE_STATE_COPY_DEST, read),
+			Transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, inputState)
+		};
+		list->ResourceBarrier(transitionSource ? 2 : 1, barriers.data());
+		Retain(list, session, input.resource.Get());
 	}
-	constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-	if (reuse) {
-		const auto barrier = Transition(to, read, D3D12_RESOURCE_STATE_COPY_DEST);
-		list->ResourceBarrier(1, &barrier);
-	}
-	if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
-		DX12Mcp::Record(DX12Mcp::Operation::CopyBuffer, list, to, from, 0, inputOffset, input.byteWidth);
-	list->CopyBufferRegion(to, 0, from, inputOffset, input.byteWidth);
-	std::array barriers{
-		Transition(to, D3D12_RESOURCE_STATE_COPY_DEST, read),
-		Transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, inputState)
-	};
-	list->ResourceBarrier(transitionSource ? 2 : 1, barriers.data());
-	Retain(list, session, input.resource.Get());
 	Retain(list, session, copy.resource.Get());
 	if (recording)
 		recording->buffers.insert_or_assign(key, copy);
@@ -1804,7 +1860,7 @@ static UINT64 RegionDestinationSize(const std::wstring &destination, UINT64 sele
 static bool RecordRegionSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList *list, const std::wstring &destination,
 	DX12ComputeBufferSnapshot input, D3D12_RESOURCE_STATES sourceState, ComputeBufferLayout layout,
 	const migoto::BufferRegion &region, DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission,
-	bool recording = false)
+	bool recording = false, bool copyDesc = false)
 {
 	// The origin is the physical allocation, including when IA binds only a later window.
 	const UINT64 width = input.byteWidth;
@@ -1819,12 +1875,12 @@ static bool RecordRegionSnapshot(ID3D12Device *device, ID3D12GraphicsCommandList
 	if (!input.byteWidth || (structureStride && input.byteWidth % structureStride))
 		return false;
 	return RecordBufferSnapshot(device, list, destination, input, region.offset, sourceState, layout,
-		session, recording, admission, destinationBytes);
+		session, recording, admission, destinationBytes, copyDesc);
 }
 
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session,
-	Bunny::ResourceCopyAdmission *admission, const migoto::BufferRegion *region, bool recording)
+	Bunny::ResourceCopyAdmission *admission, const migoto::BufferRegion *region, bool recording, bool copyDesc)
 {
 	auto *list = FindBufferCopyList(commandList);
 	if (!device || !list || destination.empty() || source.empty())
@@ -1836,9 +1892,9 @@ bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 	input.view.matchFormat = DX12NamedMatchFormat(device, list, &session, source);
 	const auto layout = DeclaredLayout(source, {input.view.format, input.view.stride});
 	if (region)
-		return RecordRegionSnapshot(device, list, destination, input.view, input.state, layout, *region, session, admission, recording);
+		return RecordRegionSnapshot(device, list, destination, input.view, input.state, layout, *region, session, admission, recording, copyDesc);
 	return RecordBufferSnapshot(device, list, destination, input.view, input.view.resourceOffset, input.state,
-		layout, session, recording, admission);
+		layout, session, recording, admission, 0, copyDesc);
 }
 
 static bool GetBufferCopyState(ID3D12GraphicsCommandList *list,
@@ -1970,7 +2026,7 @@ void DX12InvalidateRecordingIaSamplesForBarriers(DX12SimulateContext &state, UIN
 static bool CopyIaBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, D3D12_GPU_VIRTUAL_ADDRESS address, UINT viewBytes, ComputeBufferLayout layout,
 	D3D12_RESOURCE_STATES required, DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission,
-	const migoto::BufferRegion *region, ID3D12Resource *boundAllocation)
+	const migoto::BufferRegion *region, ID3D12Resource *boundAllocation, bool copyDesc = false)
 {
 	auto *list = FindBufferCopyList(commandList);
 	if (!device || !list || destination.empty() || !address || !viewBytes)
@@ -1993,32 +2049,246 @@ static bool CopyIaBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *comman
 		return false;
 	}
 	D3D12_RESOURCE_STATES sourceState{};
-	if (!GetBufferCopyState(list, source, sourceState, required))
+	if (!copyDesc && !GetBufferCopyState(list, source, sourceState, required))
 		return false;
 	DX12ComputeBufferSnapshot input{source.resource, viewBytes, layout.stride, layout.format};
 	if (region) {
 		input.byteWidth = source.hasResourceDesc ? source.resourceDesc.Width : source.resource->GetDesc().Width;
-		return RecordRegionSnapshot(device, list, destination, input, sourceState, layout, *region, session, admission);
+		return RecordRegionSnapshot(device, list, destination, input, sourceState, layout, *region, session, admission, false, copyDesc);
 	}
-	return RecordBufferSnapshot(device, list, destination, input, source.resourceOffset, sourceState, layout, session, false, admission);
+	return RecordBufferSnapshot(device, list, destination, input, source.resourceOffset, sourceState, layout, session, false, admission, 0, copyDesc);
 }
 
 bool DX12CopyCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_VERTEX_BUFFER_VIEW &view,
-	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, const migoto::BufferRegion *region, ID3D12Resource *boundAllocation)
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, const migoto::BufferRegion *region,
+	ID3D12Resource *boundAllocation, bool copyDesc)
 {
 	return CopyIaBuffer(device, commandList, destination, view.BufferLocation, view.SizeInBytes,
-		{DXGI_FORMAT_UNKNOWN, view.StrideInBytes}, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, session, admission, region, boundAllocation);
+		{DXGI_FORMAT_UNKNOWN, view.StrideInBytes}, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, session, admission, region, boundAllocation, copyDesc);
 }
 
 bool DX12CopyCustomComputeIndexRegion(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const D3D12_INDEX_BUFFER_VIEW &view, const migoto::BufferRegion &region,
-	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, ID3D12Resource *boundAllocation)
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission, ID3D12Resource *boundAllocation, bool copyDesc)
 {
 	if (view.Format != DXGI_FORMAT_R16_UINT && view.Format != DXGI_FORMAT_R32_UINT)
 		return false;
 	return CopyIaBuffer(device, commandList, destination, view.BufferLocation, view.SizeInBytes,
-		{view.Format, migoto::DxgiFormatSize(view.Format)}, D3D12_RESOURCE_STATE_INDEX_BUFFER, session, admission, &region, boundAllocation);
+		{view.Format, migoto::DxgiFormatSize(view.Format)}, D3D12_RESOURCE_STATE_INDEX_BUFFER, session, admission, &region, boundAllocation, copyDesc);
+}
+
+bool DX12ResolveBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &sourceName, const Bunny::CommandListTarget &sourceTarget, const migoto::BufferRegion &region,
+	bool requireCbvAlignment, bool rawView, DX12CustomComputeSession &session,
+	DX12ComputeBufferSnapshot &outSnapshot, const D3D12_VERTEX_BUFFER_VIEW *vbView,
+	const D3D12_INDEX_BUFFER_VIEW *ibView, ID3D12Resource *boundAllocation)
+{
+	outSnapshot = {};
+	auto *list = FindBufferCopyList(commandList);
+	if (!device || !list || !region.length)
+		return false;
+	if (requireCbvAlignment && (region.offset % 256 != 0 || region.length % 256 != 0))
+		return false;
+
+	ComPtr<ID3D12Resource> srcResource;
+	UINT64 baseOffset = 0;
+	UINT64 totalWidth = 0;
+	UINT stride = 4;
+	UINT structureStride = 0;
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_GENERIC_READ;
+	bool immutableUpload = false;
+	bool writableUav = false;
+	bool srcRaw = rawView;
+	std::optional<uint32_t> matchFormat;
+
+	if (!sourceName.empty()) {
+		const auto resolved = gResourceAliases.HasAny() ? gResourceAliases.Resolve(sourceName) : sourceName;
+		// Ensure persistent RW buffers allocate their default-heap UAV backing before taking a Region reference
+		// so subsequent cs-uN writes through the Region land in-place in the parent's UAV buffer.
+		bool wantsUavBacking = false;
+		{
+			DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+			if (const auto it = gModResources.find(resolved); it != gModResources.end()) {
+				const auto &cfg = it->second;
+				const auto lowerType = Bunny::IniDocumentText::ToLower(Bunny::IniDocumentText::Trim(cfg.type));
+				wantsUavBacking = cfg.bufferUavBinding.value_or(true) &&
+					(lowerType.starts_with(L"rw") || lowerType == L"appendstructuredbuffer" ||
+					 lowerType == L"consumestructuredbuffer" || cfg.modeUav ||
+					 (cfg.bindFlagsMask & static_cast<uint32_t>(CustomResourceBindFlags::UNORDERED_ACCESS)) != 0);
+			}
+			ReleaseSRWLockShared(&gModLock);
+		}
+		if (wantsUavBacking) {
+			if (const auto loaded = EnsureLoadedResourceForPreSkin(device, resolved); loaded && !loaded->uavResource) {
+				EnsureResourceUavLocked(device, list, loaded.Get(), loaded->stride, 0, true,
+					nullptr, loaded->format, loaded->allowRawBuffer);
+			}
+		}
+		DX12ComputeBufferSource bufSrc;
+		if (!ResolveComputeBufferSource(device, resolved, RecordingSnapshots(list, false), session, bufSrc) ||
+			!bufSrc.view.resource)
+			return false;
+		srcResource = bufSrc.view.resource;
+		const auto desc = srcResource->GetDesc();
+		if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+			return false;
+		baseOffset = bufSrc.view.resourceOffset;
+		totalWidth = desc.Width;
+		stride = bufSrc.view.stride ? bufSrc.view.stride : 4;
+		structureStride = bufSrc.view.structureStride;
+		format = bufSrc.view.format;
+		readState = bufSrc.state;
+		immutableUpload = bufSrc.residentUpload || bufSrc.view.immutableUpload;
+		writableUav = !immutableUpload && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+		srcRaw = rawView || bufSrc.view.rawView;
+		matchFormat = DX12NamedMatchFormat(device, list, &session, sourceName);
+	} else if (sourceTarget.kind == Bunny::CommandListTargetKind::VertexBuffer && vbView && vbView->BufferLocation) {
+		DX12BufferResourceSummary summary;
+		ComPtr<ID3D12Resource> alloc;
+		if (boundAllocation) {
+			summary.resource = DX12WrapperRuntimeUtils::UnwrapResource(boundAllocation);
+			summary.resourceDesc = summary.resource->GetDesc();
+			summary.hasResourceDesc = true;
+		} else {
+			alloc.Attach(DX12AcquireUniqueBufferAllocation(vbView->BufferLocation, summary, vbView->SizeInBytes ? vbView->SizeInBytes : 1u));
+			if (!alloc)
+				return false;
+		}
+		if (!summary.resource)
+			return false;
+		if (!GetBufferCopyState(list, summary, readState, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+			return false;
+		srcResource = summary.resource;
+		totalWidth = summary.hasResourceDesc ? summary.resourceDesc.Width : srcResource->GetDesc().Width;
+		stride = vbView->StrideInBytes ? vbView->StrideInBytes : 4;
+		immutableUpload = (readState == D3D12_RESOURCE_STATE_GENERIC_READ);
+	} else if (sourceTarget.kind == Bunny::CommandListTargetKind::IndexBuffer && ibView && ibView->BufferLocation) {
+		DX12BufferResourceSummary summary;
+		ComPtr<ID3D12Resource> alloc;
+		if (boundAllocation) {
+			summary.resource = DX12WrapperRuntimeUtils::UnwrapResource(boundAllocation);
+			summary.resourceDesc = summary.resource->GetDesc();
+			summary.hasResourceDesc = true;
+		} else {
+			alloc.Attach(DX12AcquireUniqueBufferAllocation(ibView->BufferLocation, summary, ibView->SizeInBytes ? ibView->SizeInBytes : 1u));
+			if (!alloc)
+				return false;
+		}
+		if (!summary.resource)
+			return false;
+		if (!GetBufferCopyState(list, summary, readState, D3D12_RESOURCE_STATE_INDEX_BUFFER))
+			return false;
+		srcResource = summary.resource;
+		totalWidth = summary.hasResourceDesc ? summary.resourceDesc.Width : srcResource->GetDesc().Width;
+		format = ibView->Format;
+		stride = migoto::DxgiFormatSize(format);
+		if (!stride) stride = 4;
+		immutableUpload = (readState == D3D12_RESOURCE_STATE_GENERIC_READ);
+	} else if (sourceTarget.kind == Bunny::CommandListTargetKind::StreamOutput) {
+		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+		if (!runtime || sourceTarget.slot >= D3D12_SO_BUFFER_SLOT_COUNT || !runtime->streamOutputViews[sourceTarget.slot].BufferLocation)
+			return false;
+		const auto &soView = runtime->streamOutputViews[sourceTarget.slot];
+		DX12BufferResourceSummary summary;
+		ComPtr<ID3D12Resource> alloc;
+		alloc.Attach(DX12AcquireUniqueBufferAllocation(soView.BufferLocation, summary,
+			soView.SizeInBytes ? static_cast<UINT>((std::min)(soView.SizeInBytes, UINT64{UINT_MAX})) : 1u));
+		if (!alloc || !summary.resource)
+			return false;
+		if (!GetBufferCopyState(list, summary, readState, D3D12_RESOURCE_STATE_STREAM_OUT))
+			return false;
+		srcResource = summary.resource;
+		totalWidth = summary.hasResourceDesc ? summary.resourceDesc.Width : srcResource->GetDesc().Width;
+		stride = 4;
+	} else if (sourceTarget.kind == Bunny::CommandListTargetKind::ConstantBuffer ||
+		sourceTarget.kind == Bunny::CommandListTargetKind::ShaderResource ||
+		sourceTarget.kind == Bunny::CommandListTargetKind::UnorderedAccessView) {
+		const bool compute = sourceTarget.stage == Bunny::CommandListShaderStage::Compute;
+		const auto rangeType = sourceTarget.kind == Bunny::CommandListTargetKind::ConstantBuffer ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
+			(sourceTarget.kind == Bunny::CommandListTargetKind::UnorderedAccessView ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+		const auto visibility = compute ? D3D12_SHADER_VISIBILITY_ALL : DX12ShaderStageAccess(sourceTarget.stage).first;
+		std::vector<DX12CurrentShaderResourceBinding> bindings;
+		if (!DX12BindingTracker::GetCurrentShaderResourceBindings(list, compute, rangeType, &bindings))
+			return false;
+		DX12BufferResourceSummary summary;
+		for (const auto &b : bindings) {
+			if (b.shaderRegister != sourceTarget.slot || b.registerSpace != 0 ||
+				(b.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && b.shaderVisibility != visibility))
+				continue;
+			UINT64 addr = b.rootDescriptor ? b.gpuVirtualAddress : (b.hasDescriptor ? b.descriptor.gpuVirtualAddress : 0);
+			UINT sz = (b.hasDescriptor && b.descriptor.cbvSize) ? b.descriptor.cbvSize : 1u;
+			if (addr && DX12ResolveTrackedBufferResourceByGpuVa(addr, sz, &summary) && summary.resource) {
+				srcResource = summary.resource;
+				baseOffset = summary.resourceOffset;
+				totalWidth = summary.hasResourceDesc ? summary.resourceDesc.Width : srcResource->GetDesc().Width;
+				stride = (sourceTarget.kind == Bunny::CommandListTargetKind::ConstantBuffer) ? 16u :
+					(b.hasDescriptor && b.descriptor.structureByteStride ? b.descriptor.structureByteStride : 4u);
+				break;
+			}
+			if (b.hasDescriptor && b.descriptor.resource &&
+				b.descriptor.hasResourceDesc && b.descriptor.resourceDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+				srcResource = b.descriptor.resource;
+				summary.resource = srcResource.Get();
+				summary.resourceDesc = b.descriptor.resourceDesc;
+				summary.hasResourceDesc = true;
+				totalWidth = b.descriptor.resourceDesc.Width;
+				stride = b.descriptor.structureByteStride ? b.descriptor.structureByteStride : 4u;
+				break;
+			}
+		}
+		if (!srcResource)
+			return false;
+		const auto reqState = sourceTarget.kind == Bunny::CommandListTargetKind::ConstantBuffer ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER :
+			(sourceTarget.kind == Bunny::CommandListTargetKind::UnorderedAccessView ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS :
+				(compute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+		if (!GetBufferCopyState(list, summary, readState, reqState))
+			return false;
+		immutableUpload = (readState == D3D12_RESOURCE_STATE_GENERIC_READ);
+		writableUav = !immutableUpload && (srcResource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+	} else {
+		return false;
+	}
+
+	const UINT64 absOffset = baseOffset + region.offset;
+	if (absOffset >= totalWidth || region.length > totalWidth - absOffset)
+		return false;
+
+	outSnapshot.resource = srcResource;
+	outSnapshot.resourceOffset = absOffset;
+	outSnapshot.byteWidth = region.length;
+	outSnapshot.stride = srcRaw ? 4u : stride;
+	outSnapshot.structureStride = srcRaw ? 0u : structureStride;
+	outSnapshot.format = srcRaw ? DXGI_FORMAT_R32_TYPELESS : format;
+	outSnapshot.immutableUpload = immutableUpload;
+	outSnapshot.readState = readState;
+	outSnapshot.ownsCopy = false;
+	outSnapshot.writableRegionRef = writableUav;
+	outSnapshot.rawView = srcRaw;
+	outSnapshot.matchFormat = matchFormat;
+	Retain(list, session, srcResource.Get());
+	return true;
+}
+
+bool DX12StoreBufferRegionRef(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &destination, const DX12ComputeBufferSnapshot &snapshot,
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission)
+{
+	auto *list = FindBufferCopyList(commandList);
+	if (!device || !list || destination.empty() || !snapshot.resource || !snapshot.byteWidth)
+		return false;
+	if (admission && !admission->Enter())
+		return false;
+	const auto key = SnapshotKey(destination);
+	session.snapshots.insert_or_assign(key, snapshot);
+	if (auto *recording = RecordingSnapshots(list, true))
+		recording->buffers.insert_or_assign(key, snapshot);
+	if (const auto properties = DX12MatchFormatSnapshot())
+		properties->SetMatchFormat(destination, snapshot.matchFormat.value_or(UINT32_MAX));
+	gResourceAliases.Remove(destination);
+	Retain(list, session, snapshot.resource.Get());
+	return true;
 }
 
 bool DX12SampleCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
@@ -2267,7 +2537,8 @@ void DX12ClearFrameBufferSnapshots()
 
 bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, Bunny::CommandListShaderStage stage, UINT slot,
-	DX12CustomComputeSession &session, bool recording, Bunny::ResourceCopyAdmission *admission)
+	DX12CustomComputeSession &session, bool recording, Bunny::ResourceCopyAdmission *admission,
+	const migoto::BufferRegion *region, bool copyDesc)
 {
 	using Stage = Bunny::CommandListShaderStage;
 	auto *list = FindBufferCopyList(commandList);
@@ -2285,7 +2556,14 @@ bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCom
 		if (binding.shaderRegister != slot || binding.registerSpace != 0 ||
 			(binding.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && binding.shaderVisibility != visibility))
 			continue;
-		// A root descriptor supplies an address but no view length.
+		if (binding.rootDescriptor && binding.gpuVirtualAddress) {
+			DX12BufferResourceSummary rootSummary;
+			if (!DX12ResolveTrackedBufferResourceByGpuVa(binding.gpuVirtualAddress, 1, &rootSummary) || !rootSummary.resource)
+				return false;
+			address = binding.gpuVirtualAddress;
+			size = static_cast<UINT>((std::min)(rootSummary.viewSize, UINT64{D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16}));
+			break;
+		}
 		const auto &descriptor = binding.descriptor;
 		if (binding.rootDescriptor || !binding.hasDescriptor ||
 			!descriptor.gpuVirtualAddress || !descriptor.cbvSize)
@@ -2298,11 +2576,16 @@ bool DX12CopyCustomComputeConstantBuffer(ID3D12Device *device, ID3D12GraphicsCom
 	DX12BufferResourceSummary source;
 	D3D12_RESOURCE_STATES sourceState{};
 	if (!address || !DX12ResolveTrackedBufferResourceByGpuVa(address, size, &source) ||
-		!source.resource || source.viewSize < size || !GetBufferCopyState(list, source, sourceState))
+		!source.resource || source.viewSize < size || (!copyDesc && !GetBufferCopyState(list, source, sourceState)))
 		return false;
-	const DX12ComputeBufferSnapshot input{source.resource, size, 16, DXGI_FORMAT_R32G32B32A32_FLOAT};
+	DX12ComputeBufferSnapshot input{source.resource, size, 16, DXGI_FORMAT_R32G32B32A32_FLOAT};
+	if (region) {
+		input.byteWidth = source.hasResourceDesc ? source.resourceDesc.Width : source.resource->GetDesc().Width;
+		return RecordRegionSnapshot(device, list, destination, input, sourceState, {input.format, input.stride},
+			*region, session, admission, recording, copyDesc);
+	}
 	return RecordBufferSnapshot(device, list, destination, input, source.resourceOffset,
-		sourceState, {input.format, input.stride}, session, recording, admission);
+		sourceState, {input.format, input.stride}, session, recording, admission, 0, copyDesc);
 }
 
 void DX12ForgetRecordingBufferSnapshot(ID3D12GraphicsCommandList *commandList,
@@ -2987,6 +3270,20 @@ public:
 		return PrepareSource(null ? std::wstring{} : name, source, slot, fullWindow, staticData);
 	}
 
+	bool PrepareRef(const DX12ComputeResourceRef &reference, ResolvedBinding &slot, bool fullWindow = false, bool staticData = false)
+	{
+		if (reference.directRegion) {
+			DX12ComputeBufferSource source;
+			source.view = *reference.directRegion;
+			source.state = source.view.immutableUpload ? D3D12_RESOURCE_STATE_GENERIC_READ : source.view.readState;
+			source.residentUpload = source.view.immutableUpload;
+			if (source.view.resource)
+				source.view.resource = DX12WrapperRuntimeUtils::UnwrapResource(source.view.resource.Get());
+			return PrepareSource({}, source, slot, fullWindow, staticData);
+		}
+		return Prepare(reference.name, slot, fullWindow, staticData);
+	}
+
 	bool PrepareGameRoot(ID3D12GraphicsCommandList *list, DX12InheritedComputeView &game, const ComputeBinding &binding, ResolvedBinding &slot)
 	{
 		DX12BufferResourceSummary allocation;
@@ -3465,9 +3762,9 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 		// Named Mod resources currently expose data-only UAVs.
 		if (binding.layout.requiresCounter)
 			return false;
-		if (binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV && !_wcsicmp(reference.name.c_str(), L"null"))
+		if (binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV && !reference.directRegion && !_wcsicmp(reference.name.c_str(), L"null"))
 			continue;
-		const bool bound = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ? buffers.Prepare(reference.name, slot) :
+		const bool bound = binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV ? buffers.PrepareRef(reference, slot) :
 			binding.dimension == D3D_SRV_DIMENSION_BUFFER ?
 			ResolveBuffer(device, list, binding, reference, session, recording.get(), slot) :
 			ResolveTexture(device, list, *state, binding, reference, &session, reloadGeneration, capturedReads, slot);
@@ -3800,15 +4097,19 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 	ComputeBufferBindings buffers(device, recording.get(), session);
 	DX12IndirectConstantDispatch indirect;
 	for (auto &patch : tables.inlineConstants) {
-		const auto &name = resources.at({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, patch.slot}).name;
-		if (!_wcsicmp(name.c_str(), L"null"))
+		const auto &reference = resources.at({D3D12_DESCRIPTOR_RANGE_TYPE_CBV, patch.slot});
+		if (!reference.directRegion && !_wcsicmp(reference.name.c_str(), L"null"))
 			continue;
 		DX12ComputeBufferSource source;
-		if (!ResolveComputeBufferSource(device, name, recording.get(), session, source))
+		if (reference.directRegion) {
+			source.view = *reference.directRegion;
+			source.state = source.view.immutableUpload ? D3D12_RESOURCE_STATE_GENERIC_READ : source.view.readState;
+			source.residentUpload = source.view.immutableUpload;
+		} else if (!ResolveComputeBufferSource(device, reference.name, recording.get(), session, source))
 			return false;
 		const UINT count = static_cast<UINT>(patch.replacement.size());
 		if (source.residentUpload || source.view.immutableUpload) {
-			if (!DX12ReadDispatchInlineConstants(device, name, source, patch.replacement.data(), count))
+			if (!DX12ReadDispatchInlineConstants(device, reference.directRegion ? std::wstring{} : reference.name, source, patch.replacement.data(), count))
 				return false;
 		} else {
 			source.view.resource = DX12WrapperRuntimeUtils::UnwrapResource(source.view.resource.Get());
@@ -3821,12 +4122,12 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 		auto &patch = tables.patches[i];
 		const auto &reference = resources.at({patch.type, patch.slot});
 		if (patch.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
-			if (!buffers.Prepare(reference.name, resolved[i], patch.fullConstantWindow, patch.staticData) || !AddComputeUse(working, resolved[i]))
+			if (!buffers.PrepareRef(reference, resolved[i], patch.fullConstantWindow, patch.staticData) || !AddComputeUse(working, resolved[i]))
 				return false;
 			continue;
 		}
 		const auto &target = reference.name;
-		if (!_wcsicmp(target.c_str(), L"null"))
+		if (!reference.directRegion && !_wcsicmp(target.c_str(), L"null"))
 			continue;
 		auto &slot = resolved[i];
 		if (!ResolveCallerTableView(device, list, *state, patch, reference, session, recording.get(),
@@ -3839,7 +4140,7 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 		auto &root = tables.roots[i];
 		auto &slot = resolved[tables.patches.size() + i];
 		if (root.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
-			if (!buffers.Prepare(resources.at({root.type, root.slot}).name, slot, true, root.staticData) || !AddComputeUse(working, slot))
+			if (!buffers.PrepareRef(resources.at({root.type, root.slot}), slot, true, root.staticData) || !AddComputeUse(working, slot))
 				return false;
 			root.replacement = slot.cbv.BufferLocation;
 			continue;

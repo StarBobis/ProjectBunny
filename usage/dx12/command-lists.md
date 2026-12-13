@@ -71,7 +71,7 @@ run = CommandListApply
 
 在替换绘制的命令列表里，`ps_srv_format(4)`、`ps_srv_width(4)`、`ps_srv_height(4)` 和 `ps_srv_mips(4)` 读取当前应用绘制原来的像素着色器 `t4`。格式是 SRV 视图的 DXGI 格式，宽、高和 mip 数是底层二维纹理的属性。缺少可辨识的二维纹理绑定时返回 0。属性查询使用记录中的描述符，无需 GPU 读回。
 
-用 `ps-t4 = ref ResourceNormalMap unless_null` 或 `vs-t4 = ref ResourceNormalMap unless_null` 做可选绑定。资源为空或无法解析时保留同一次绘制原有的绑定，包括前面命令已经选中的替换纹理。
+用 `ps-t4 = ref ResourceNormalMap unless_null` 或 `vs-t4 = ref ResourceNormalMap unless_null` 做可选绑定。资源为空或无法解析时保留同一次绘制原有的绑定，包括前面命令已经选中的替换纹理。资源赋值与槽绑定同时支持 `copy_desc`/`copy_description`、`raw`、`set_viewport`（绘制后自动恢复原视口）、`no_view_cache`、`reuse_unchanged`（深度 `oD` 快照复用）、`mono` 以及零拷贝 `ref ...->Region(offset, length)`（支持图形表/根 CBV 256 字节对齐窗口、VB/IB 区域及就地可写 UAV 区域，详见[资源与引用](./resources#通用复制选项与零拷贝-ref-region)）。
 
 在 `[CustomShader名称]` 中使用 `max_executions_per_frame = 1`，可以让多条命令在一帧内合计只调用该着色器一次。正整数指定次数，默认值 `0` 表示不限次数。每次进入着色器时计数，它自己的 pre 和 post 共用这一次。即使着色器因缺少资源而未发出 GPU 命令，这次调用也已消耗额度。图形绘制、计算派发和独立 Present 共享同一着色器的额度。主交换链完成 Present 后开始下一帧，重新加载配置也会刷新计数。
 

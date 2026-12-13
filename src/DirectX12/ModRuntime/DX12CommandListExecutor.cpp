@@ -1598,14 +1598,29 @@ bool AppendResourceViewsForCommandList(
 	bool changed = false;
 	if (!indexResource.empty()) {
 		DX12IaResourceViewSnapshot snapshot;
-		{
+		UINT64 byteOffset = 0;
+		const DX12ComputeBufferSnapshot *sessionSnap = nullptr;
+		if (computeSession) {
+			const auto key = Bunny::IniDocumentText::ToLower(Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(indexResource));
+			if (const auto it = computeSession->snapshots.find(key); it != computeSession->snapshots.end() && it->second.resource)
+				sessionSnap = &it->second;
+		}
+		if (sessionSnap) {
+			snapshot.resource = sessionSnap->resource.Get();
+			AddRefIaResourceViewSnapshot(&snapshot);
+			byteOffset = sessionSnap->resourceOffset;
+			snapshot.byteWidth = static_cast<UINT>((std::min)(sessionSnap->byteWidth, UINT64{UINT_MAX}));
+			snapshot.format = sessionSnap->format;
+			snapshot.stateBefore = sessionSnap->immutableUpload ? D3D12_RESOURCE_STATE_GENERIC_READ : sessionSnap->readState;
+			snapshot.transitionToIa = !sessionSnap->immutableUpload && !(snapshot.stateBefore & D3D12_RESOURCE_STATE_INDEX_BUFFER);
+		} else {
 			DX12LoadedResourceSnapshotReadScope scope;
 			SnapshotIaResourceViewForCommandList(indexResource, &snapshot);
 			AddRefIaResourceViewSnapshot(&snapshot);
 		}
 		if (snapshot.resource) {
 			ApplyIaResourceBarriers(commandList, snapshot, true);
-			replacement->indexBuffer.BufferLocation = snapshot.resource->GetGPUVirtualAddress();
+			replacement->indexBuffer.BufferLocation = snapshot.resource->GetGPUVirtualAddress() + byteOffset;
 			replacement->indexBuffer.SizeInBytes =
 				snapshot.byteWidth;
 			replacement->indexBuffer.Format =
@@ -1663,6 +1678,20 @@ bool AppendResourceViewsForCommandList(
 					snapshot.stateBefore = written->state;
 					snapshot.transitionToIa = written->state != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
 					written->state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+				} else if (computeSession && computeSession->snapshots.contains(
+					Bunny::IniDocumentText::ToLower(Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(item.resource)))) {
+					const auto &snap = computeSession->snapshots.at(
+						Bunny::IniDocumentText::ToLower(Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(item.resource)));
+					const UINT stride = snap.stride ? snap.stride : (sourceSlot ? sourceSlot->vertexView.StrideInBytes : 0);
+					if (!snap.resource || !stride || snap.byteWidth > UINT_MAX)
+						continue;
+					snapshot.resource = snap.resource.Get();
+					AddRefIaResourceViewSnapshot(&snapshot);
+					byteOffset = snap.resourceOffset;
+					snapshot.byteWidth = static_cast<UINT>(snap.byteWidth);
+					snapshot.stride = stride;
+					snapshot.stateBefore = snap.immutableUpload ? D3D12_RESOURCE_STATE_GENERIC_READ : snap.readState;
+					snapshot.transitionToIa = !snap.immutableUpload && !(snapshot.stateBefore & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 				} else {
 					DX12LoadedResourceSnapshotReadScope scope;
 					SnapshotIaResourceViewForCommandList(item.resource, &snapshot);

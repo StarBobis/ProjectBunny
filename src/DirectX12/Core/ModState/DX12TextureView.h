@@ -23,5 +23,5 @@ struct DX12TextureView {
 	DX12TextureView(ID3D12Device *owner, ID3D12Resource *texture, const D3D12_SHADER_RESOURCE_VIEW_DESC &view,
 		ID3D12DescriptorHeap *storage, UINT64 allocation)
 		: device(owner), resource(texture), desc(view), heap(storage),
-		  cpu(storage->GetCPUDescriptorHandleForHeapStart()), gameAllocation(allocation) {}
+		  cpu(storage ? storage->GetCPUDescriptorHandleForHeapStart() : D3D12_CPU_DESCRIPTOR_HANDLE{}), gameAllocation(allocation) {}
 };

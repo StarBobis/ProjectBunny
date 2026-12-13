@@ -270,10 +270,47 @@ public:
 		return DX12DispatchWithResourceBindings(Device(), list, slots, Session(), generation, groups, issue);
 	}
 
-	std::optional<DX12ComputeResourceRef> CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const Bunny::CommandListAction &action)
+	std::optional<DX12ComputeResourceRef> CaptureSlot(D3D12_DESCRIPTOR_RANGE_TYPE type, const Bunny::CommandListAction &action,
+		MigotoCommandVmUtils::State &vm)
 	{
-		return DX12ComputeResourceRef::CaptureSlot(type, action.resource, type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? Device() : nullptr,
+		const bool rawView = Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::RawView);
+		if (Bunny::HasCopyOption(action.copyOptions, Bunny::ResourceCopyOptionFlags::NoViewCache))
+			DX12InvalidateLoadedResourceViews(Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(action.resource));
+		if (action.bufferRegion) {
+			const auto &copy = *action.bufferRegion;
+			auto context = vm.Context(action.iniNamespace);
+			context.requireDeclaredVariables = true;
+			using Parser = MigotoCommandVmUtils::ExpressionParser;
+			Parser start(copy.offset, context, Parser::Mode::Validated);
+			Parser length(copy.length, context, Parser::Mode::Validated);
+			const double offsetBytes = start.Parse();
+			const double lengthBytes = length.Parse();
+			const auto region = migoto::ReadBufferRegion(offsetBytes, lengthBytes);
+			if (!region || !start.ok || !length.ok)
+				return {};
+			Bunny::CommandListTarget srcTarget = copy.sourceTarget;
+			if (srcTarget.IsDynamicSlot()) {
+				uint32_t dynSlot = 0;
+				if (!DX12ResolveDynamicSlot(vm, srcTarget, action.iniNamespace, &dynSlot))
+					return {};
+				srcTarget.slot = dynSlot;
+				srcTarget.slotExpression.clear();
+			}
+			DX12ComputeBufferSnapshot snap;
+			const bool cbvAlign = type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+			if (!DX12ResolveBufferRegionRef(Device(), list, copy.source, srcTarget, *region,
+					cbvAlign, rawView || copy.IsRaw(), Session(), snap))
+				return {};
+			DX12ComputeResourceRef ref;
+			ref.directRegion = std::move(snap);
+			ref.rawView = rawView || ref.directRegion->rawView;
+			return ref;
+		}
+		auto ref = DX12ComputeResourceRef::CaptureSlot(type, action.resource, type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? Device() : nullptr,
 			list, executor ? executor->mComputeSession.get() : compute.get(), action.preserveSrvOnNull);
+		if (ref)
+			ref->rawView = rawView;
+		return ref;
 	}
 
 	std::optional<float> ResourceProperty(const std::wstring &name, std::wstring_view ns, migoto::ResourceProperty property) const
@@ -679,7 +716,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			const auto type = DescriptorRangeTypeForTarget(action.target.kind);
 			auto applySingleSlot = [&](uint32_t slotIndex) {
 				const auto slot = std::make_pair(type, slotIndex);
-				auto reference = recording.CaptureSlot(type, action);
+				auto reference = recording.CaptureSlot(type, action, vm);
 				if (!reference)
 					return;
 				if (!plan.programs->shaders.empty())
