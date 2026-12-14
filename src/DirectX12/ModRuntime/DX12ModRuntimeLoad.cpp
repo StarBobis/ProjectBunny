@@ -4046,6 +4046,7 @@ bool DX12ModRuntimeLoad(
 	loadedVertexLimitRaiseConfigs = gVertexLimitRaiseConfigs;
 	loadedGeneration = gReloadGeneration;
 	DX12ClearFrameBufferSnapshots();
+	DX12ClearPersistentCopyBuffers();
 	for (auto &item : gPsoRecords) {
 		gShaderFixIndex.PrepareReload(item.second.previousReplacement, item.second.replacement, sameFixDirectory);
 		item.second.callerPipelines.clear();
@@ -4434,6 +4435,7 @@ bool AppendActionToCompiledPlan(
 	DX12CompiledCommandListPlan *plan)
 {
 	constexpr uint32_t dynamicCopyOptionMask =
+		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::Copy) |
 		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::CopyDesc) |
 		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::SetViewport) |
 		static_cast<uint32_t>(Bunny::ResourceCopyOptionFlags::NoViewCache) |

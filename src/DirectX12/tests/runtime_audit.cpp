@@ -10252,6 +10252,98 @@ void WithComputeTestFixture(ID3D12Device *device, Fixture fixture)
 		DX12ModHashShaderBytecode(pipelineDesc.CS.pShaderBytecode, pipelineDesc.CS.BytecodeLength));
 }
 
+void TestComputeUavCopyAndPool(ID3D12Device *device, ID3D12Device *wrapped, const std::filesystem::path &iniPath,
+	ID3D12RootSignature *root, ID3D12PipelineState *pipeline)
+{
+	const auto shader = iniPath.parent_path() / (iniPath.stem().wstring() + L"-shapekey.hlsl");
+	std::ofstream(shader) <<
+		"Texture1D<float4> IniParams : register(t120);\n"
+		"Buffer<uint4> deltaBuf : register(t0);\n"
+		"RWBuffer<uint4> outBuf : register(u5);\n"
+		"[numthreads(1,1,1)] void main() {\n"
+		"    uint w = (uint)round(IniParams[0].x);\n"
+		"    outBuf[0] += deltaBuf[0] * w;\n"
+		"}\n";
+	const std::string config =
+		"[Constants]\nglobal $weight=1\n"
+		"[ResourceShapeBase]\ntype=Buffer\nformat=R32G32B32A32_UINT\nstride=16\ndata=R32_UINT 1 2 3 4\n"
+		"[ResourceShapeDelta]\ntype=Buffer\nformat=R32G32B32A32_UINT\nstride=16\ndata=R32_UINT 10 20 30 40\n"
+		"[ResourceShapeOut]\n"
+		"[ResourceShapeAlias]\n"
+		"[CustomShaderShapeKey]\n"
+		"cs=" + shader.filename().string() + "\n"
+		"x=$weight\n"
+		"cs-u5=copy ResourceShapeBase\n"
+		"cs-t0=ResourceShapeDelta\n"
+		"dispatch=1,1,1\n"
+		"ResourceShapeOut=copy cs-u5\n"
+		"cs-u5=null\n"
+		"[CommandListRunShape]\n"
+		"run=CustomShaderShapeKey\n"
+		"ResourceShapeAlias=ref ResourceShapeOut\n"
+		"vb0=ResourceShapeAlias\n";
+	std::ofstream(iniPath) << config;
+	Require(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::UserReload),
+		"load shape-key UAV copy and pool fixture");
+	DX12ModRefreshRuntimeStateAfterReload();
+
+	const auto queue = Queue(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, 16);
+	const auto runFrame = [&](float weight, D3D12_GPU_VIRTUAL_ADDRESS &outVa, std::array<UINT, 4> &outValues) {
+		MigotoCommandVmUtils::SetGlobal(L"$weight", weight);
+		List recording(wrapped, D3D12_COMMAND_LIST_TYPE_DIRECT);
+		recording.list->SetPipelineState(pipeline);
+		recording.list->SetComputeRootSignature(root);
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(recording.list.Get()));
+		DX12ModIaReplacement replacement{};
+		std::vector<DX12PendingResourceViewRequest> pending;
+		Require(RunNamedCommandList(device, native, L"CommandListRunShape", &replacement, &pending),
+			"run ShapeKey custom compute with cs-u5=copy and Resource=copy cs-u5");
+		Require(!replacement.vertexBuffers.empty() && replacement.vertexBufferStartSlot == 0 &&
+			replacement.vertexBuffers[0].BufferLocation != 0 && replacement.vertexBuffers[0].SizeInBytes == 16,
+			"aliased cs-u5 copy binds cleanly as VB0");
+		outVa = replacement.vertexBuffers[0].BufferLocation;
+		ID3D12Resource *vbRes = nullptr;
+		for (auto *retained : replacement.retainedResources) {
+			if (retained && retained->GetGPUVirtualAddress() == outVa) {
+				vbRes = retained;
+				break;
+			}
+		}
+		Require(vbRes != nullptr, "locate retained pooled VB0 output buffer");
+		auto *rawVb = DX12WrapperRuntimeUtils::UnwrapResource(vbRes);
+		D3D12_RESOURCE_BARRIER toCopy{};
+		toCopy.Transition = {rawVb, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		recording.list->ResourceBarrier(1, &toCopy);
+		recording.list->CopyBufferRegion(readback.Get(), 0, rawVb, 0, 16);
+		std::swap(toCopy.Transition.StateBefore, toCopy.Transition.StateAfter);
+		recording.list->ResourceBarrier(1, &toCopy);
+		Check(recording.list->Close());
+		DX12UploadChannelWaitOnQueue(queue.Get());
+		recording.Submit(queue.Get());
+		Drain(device, queue.Get());
+		const D3D12_RANGE range{0, 16}, noWrite{};
+		void *mapped = nullptr;
+		Check(readback->Map(0, &range, &mapped));
+		memcpy(outValues.data(), mapped, 16);
+		readback->Unmap(0, &noWrite);
+	};
+
+	D3D12_GPU_VIRTUAL_ADDRESS va1 = 0, va2 = 0;
+	std::array<UINT, 4> frame1{}, frame2{};
+	runFrame(1.0f, va1, frame1);
+	const std::array<UINT, 4> expected1{11, 22, 33, 44};
+	Require(frame1 == expected1, "frame 1 cs-u5=copy computes base + 1*delta");
+
+	DX12RuntimeState::IncrementPresentCount(DX12RuntimeState::BeginPresent());
+	runFrame(2.0f, va2, frame2);
+	const std::array<UINT, 4> expected2{21, 42, 63, 84};
+	Require(frame2 == expected2, "frame 2 cs-u5=copy resets from base without accumulating frame 1 delta");
+	Require(va1 == va2, "repeated buffer copy reuses pooled GPU buffer across frames without reallocation");
+	std::filesystem::remove(shader);
+}
+
 void TestCustomComputeCommands(ID3D12Device *device)
 {
 	const auto compile = [](std::string_view source, const char *profile = "cs_5_0") {
@@ -10896,6 +10988,7 @@ void TestCustomComputeCommands(ID3D12Device *device)
 	TestTextureRingPool(device, wrapped.Get(), path, fileShader, nativeRoot.Get(), nativePipeline.Get());
 	TestTextureFifoPool(device, wrapped.Get(), path, nativeRoot.Get(), nativePipeline.Get());
 	TestIndexBufferRegions(device, wrapped.Get(), path, nativeRoot.Get(), nativePipeline.Get());
+	TestComputeUavCopyAndPool(device, wrapped.Get(), path, nativeRoot.Get(), nativePipeline.Get());
 	writeShader(fileShader, "Texture2DArray<float4> img[2]:register(t1);RWBuffer<uint> dst:register(u0);"
 		"[numthreads(1,1,1)] void main(){uint w,h,n,m;img[0].GetDimensions(0,w,h,n,m);n=min(n-1,1);m=min(m-1,1);"
 		"uint4 v=(uint4)round(255*float4(img[0].Load(int4(0,0,0,0)).r,"

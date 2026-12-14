@@ -130,6 +130,19 @@ bool DX12DispatchWithResourceBindings(ID3D12Device *device, ID3D12GraphicsComman
 bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list, const std::wstring &name,
 	const migoto::UavClearValues &values, DX12CustomComputeSession &session, UINT64 generation);
 
+void DX12ClearPersistentCopyBuffers();
+void DX12NoteCopyBufferStateOnList(ID3D12GraphicsCommandList *commandList, ID3D12Resource *resource,
+	D3D12_RESOURCE_STATES state);
+
+bool DX12PrepareComputeUavCopy(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	UINT slot, const std::wstring &source, DX12CustomComputeSession &session,
+	DX12ComputeBufferSnapshot &outSnapshot, bool copyDesc = false, bool rawView = false);
+
+bool DX12CopyCustomComputeSlot(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+	const std::wstring &destination, const DX12ComputeResourceRef &slotRef,
+	DX12CustomComputeSession &session, Bunny::ResourceCopyAdmission *admission = nullptr,
+	bool recording = false, bool copyDesc = false);
+
 bool DX12CopyCustomComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const std::wstring &destination, const std::wstring &source, DX12CustomComputeSession &session,
 	Bunny::ResourceCopyAdmission *admission = nullptr, const migoto::BufferRegion *region = nullptr, bool recording = false,
