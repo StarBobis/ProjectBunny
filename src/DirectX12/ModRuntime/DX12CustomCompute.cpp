@@ -2622,7 +2622,7 @@ static const char *TexturePixelDumpSkipReason(const DX12TextureView &view, const
 	if (!range.Set(desc, view.desc, view.gameAllocation) || range.firstSubresource ||
 		range.mipCount != desc.MipLevels || range.sliceCount != desc.DepthOrArraySize || view.desc.Format != desc.Format)
 		return "partial_or_reinterpreted_view";
-	if (!view.fileUpload || view.gameAllocation || desc.Flags != D3D12_RESOURCE_FLAG_NONE)
+	if ((!view.fileUpload && !view.isFileTexture) || view.gameAllocation || desc.Flags != D3D12_RESOURCE_FLAG_NONE)
 		return "no_immutable_texture_upload";
 	return nullptr;
 }
@@ -3270,11 +3270,6 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 		const auto desc = resource->GetDesc();
 		const char *pixelSkip = nullptr;
 		if (texture) {
-			if (texture->isFileTexture && !texture->fileUpload) {
-				DumpResolvedTextureTarget(device, rawList, directory, number, captureId, generation,
-					dump.label, formats, texture->resource.Get(), DX12ModTextureReadState, nullptr, false);
-				return;
-			}
 			// Named GPU copies have neither a game allocation ID nor a file upload.
 			// Their pinned 2D allocation still supplies the complete description.
 			const bool describe2D = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && (formats & DX12AnalysisOptions::Description);

@@ -39,7 +39,7 @@ run = CommandListApply
 | `special = upscaling_switch_bb` | 启用 `[Device] upscaling = 1` 时在真实后备缓冲（`r_bb`）与虚拟后备缓冲（`f_bb`）之间切换默认 `bb` 指向 |
 | `gpu_draw_gate = Resource名称` | 读取同次计算写入的录制缓冲，由 GPU 决定提交替换绘制或保留原绘制 |
 | `handling = skip` | 跳过原始 draw/dispatch |
-| `cs-tN = Resource名称`、`cs-uN = Resource名称`、`cs-cbN = Resource名称` | 指定后续游戏计算派发或独立 CustomShader 的输入、输出或常量缓冲区。`cs-cbN = null` 使对应常量读零。[资源改绑示例](./shaders.md#替换游戏-cs-的输入和输出) |
+| `cs-tN = Resource名称`、`cs-uN = Resource名称`、`cs-cbN = Resource名称` | 指定后续游戏计算派发或独立 CustomShader 的输入、输出或常量缓冲区。`cs-uN = copy/copy_desc Resource名称` 可按帧复制基缓冲供变形/ShapeKey 计算着色器原地写入，随后通过 `Resource名称 = copy/copy_desc cs-uN` 回存结果；`cs-cbN = null` 使对应常量读零。[资源改绑示例](./shaders.md#替换游戏-cs-的输入和输出) |
 | `dispatch = x, y, z` | 在普通计算覆盖里按三个表达式的组数派发 |
 | `draw = from_caller` | 在计算覆盖里按游戏调用的原始组数重放当前 CS |
 | `dispatchindirect = ResourceArgs, 字节偏移` | 独立 CustomShader 从命名缓冲的连续三个整数读取 X、Y、Z 组数 |

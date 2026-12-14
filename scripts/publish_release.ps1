@@ -268,6 +268,19 @@ Write-Host "===== Publishing $tag to $releaseRepoUrl =====" -ForegroundColor Cya
 # the version never requires touching this switch.
 $releaseBody = "ProjectBunny $tag - DirectX 11 + DirectX 12, Release x64."
 switch ($tag) {
+    'v1.3.41' {
+        $releaseBody = @'
+DX12 高顶点数模型性能优化与 ShapeKey/PreSkin 修复：
+- 静态 Mod 缓冲区迁移至显存 DEFAULT 堆：通过内部独立上传通道将高顶点数 VB/IB/SRV 与扩宽 SRV 拷入 `D3D12_HEAP_TYPE_DEFAULT`（64 KiB 及以下保留轻量 CPU 镜像供 CBV/间接参数读取），并在 GPU 上传围栏完成后立即释放静态缓冲与 DDS 贴图的临时 `UPLOAD` 暂存资源与命令分配器引用，避免高面数模型跨 PCIe 读取系统内存及额外占用内存。
+- 缓冲 `copy` 快照跨帧缓冲池与 `cs-uN = copy` 支持：为 `RecordBufferSnapshot` 新增跨帧持久化 `DEFAULT` 缓冲池（重载时清理），消除 `copy` 路径每帧重建缓冲与资源屏障抖动；新增 `cs-uN = copy/copy_desc Resource` 与 `Resource = copy/copy_desc cs-uN`（ShapeKey 等自定义计算着色器常用写法），并修复 `AppendResourceViews` 对录制期缓冲快照别名未即时刷新的问题。
+- PreSkin 输出扩容改为单缓冲自输出并启用持久化描述符缓存：`AcquirePreSkinOutputResizeCacheEntry` 不再分配双份扩容缓冲及执行整份顶点拷贝（复用同一 `DEFAULT` UAV 缓冲并保留前段原容量回拷兜底）；为需要顶点计数 CBV 补丁与输出 UAV 扩容的 PreSkin 派发启用 `PersistentPreSkinDescriptorPatch` 与线程局部描述符表缓存，并避免单次派发重复读取上传堆 CBV。
+- 降低 Unmap 内容捕获的 WC 内存重复读取：`DX12CacheBufferContentRange` 改为逐页单次拷贝到 L1 栈缓冲后再比对差异，并延迟按需分配变更页数组，减少未命中变化时的临时内存开销与写合并内存二次读取。
+
+说明与验证：
+- 全部 65 项 DX12 自动化测试（含 WARP 真实 GPU 读回、D3D12 Debug Layer 校验、以及本次新增的 VRAM 上传/暂存释放、`cs-uN = copy` + 跨帧池复用、PreSkin 单缓冲扩容与持久化描述符缓存、跨页 Unmap 捕获回归）与双 DX Release x64 构建打包均已通过。
+- 上述改动的实际游戏帧率/帧时间收益与高顶点数实机表现仍待目标游戏实测验证；DX11 未改动，维持现有实现。
+'@
+    }
     'v1.3.19' {
         $releaseBody = @'
 DX11 更新：

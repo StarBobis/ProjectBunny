@@ -301,6 +301,107 @@ bool DX12FrameAnalysis::WriteTaskJpegFile(const wchar_t *path, const DumpTask &t
 	return ok;
 }
 
+static bool ReadbackFileTextureSubresources(
+	const DX12TextureView &texture,
+	const DumpTask &task,
+	Microsoft::WRL::ComPtr<ID3D12Resource> &readbackOut)
+{
+	readbackOut.Reset();
+	if (!texture.isFileTexture || !texture.resource || !texture.device ||
+		!task.copyBytes || task.textureLayouts.empty())
+		return false;
+	auto *rawDevice = static_cast<ID3D12Device *>(DX12Wrapper::Unwrap(texture.device));
+	auto *rawResource = DX12WrapperRuntimeUtils::UnwrapResource(texture.resource.Get());
+	if (!rawDevice || !rawResource || FAILED(rawDevice->GetDeviceRemovedReason()))
+		return false;
+
+	Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+	queue.Attach(DX12CommandQueueState::Acquire());
+	if (queue) {
+		Microsoft::WRL::ComPtr<ID3D12Device> queueDevice;
+		if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+			FAILED(queue->GetDevice(IID_PPV_ARGS(&queueDevice))) ||
+			DX12Wrapper::Unwrap(queueDevice.Get()) != rawDevice)
+			queue.Reset();
+	}
+	if (!queue) {
+		D3D12_COMMAND_QUEUE_DESC queueDesc{};
+		queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+		if (FAILED(rawDevice->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))))
+			return false;
+	}
+
+	D3D12_HEAP_PROPERTIES readbackHeap{};
+	readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
+	readbackHeap.CreationNodeMask = 1;
+	readbackHeap.VisibleNodeMask = 1;
+	D3D12_RESOURCE_DESC readbackDesc{};
+	readbackDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	readbackDesc.Width = (std::max)(UINT64{256}, task.copyBytes);
+	readbackDesc.Height = 1;
+	readbackDesc.DepthOrArraySize = 1;
+	readbackDesc.MipLevels = 1;
+	readbackDesc.SampleDesc.Count = 1;
+	readbackDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+	Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+	Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> copyList;
+	Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+	if (FAILED(rawDevice->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &readbackDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))) ||
+		FAILED(rawDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+		FAILED(rawDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+			IID_PPV_ARGS(&copyList))) ||
+		FAILED(rawDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+		return false;
+
+	HANDLE eventHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	if (!eventHandle)
+		return false;
+
+	// Resident file textures rest permanently in ALL_SHADER_RESOURCE | COPY_SOURCE,
+	// so CopyTextureRegion requires no state transition once the upload channel finishes.
+	{
+		DX12InternalReplayScope replay;
+		for (UINT subresource = 0; subresource < static_cast<UINT>(task.textureLayouts.size()); ++subresource) {
+			D3D12_TEXTURE_COPY_LOCATION src{};
+			src.pResource = rawResource;
+			src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+			src.SubresourceIndex = subresource;
+			D3D12_TEXTURE_COPY_LOCATION dst{};
+			dst.pResource = readback.Get();
+			dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+			dst.PlacedFootprint = task.textureLayouts[subresource];
+			copyList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		}
+		if (FAILED(copyList->Close())) {
+			CloseHandle(eventHandle);
+			return false;
+		}
+		DX12UploadChannelWaitOnQueue(queue.Get());
+		ID3D12CommandList *lists[] = {copyList.Get()};
+		queue->ExecuteCommandLists(1, lists);
+		if (FAILED(queue->Signal(fence.Get(), 1))) {
+			CloseHandle(eventHandle);
+			return false;
+		}
+	}
+
+	bool completed = fence->GetCompletedValue() >= 1 && fence->GetCompletedValue() != UINT64_MAX;
+	if (!completed && SUCCEEDED(fence->SetEventOnCompletion(1, eventHandle))) {
+		WaitForSingleObject(eventHandle, 5000);
+		const UINT64 value = fence->GetCompletedValue();
+		completed = value != UINT64_MAX && value >= 1;
+	}
+	CloseHandle(eventHandle);
+	if (!completed)
+		return false;
+
+	readbackOut = std::move(readback);
+	return true;
+}
+
 bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 number, const std::wstring &label,
 	unsigned formats, const DX12TextureView &texture, UINT64 captureId, UINT64 generation)
 {
@@ -319,13 +420,23 @@ bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 num
 	task.textureRowSizes.resize(count);
 	texture.device->GetCopyableFootprints(&task.desc, 0, count, 0, task.textureLayouts.data(),
 		task.textureRows.data(), task.textureRowSizes.data(), &task.copyBytes);
-	if (!task.copyBytes || task.copyBytes > SIZE_MAX || task.copyBytes > texture.fileUpload->GetDesc().Width)
+	if (!task.copyBytes || task.copyBytes > SIZE_MAX)
+		return false;
+
+	Microsoft::WRL::ComPtr<ID3D12Resource> readbackSource;
+	ID3D12Resource *cpuSource = texture.fileUpload.Get();
+	if (!cpuSource) {
+		if (!ReadbackFileTextureSubresources(texture, task, readbackSource))
+			return false;
+		cpuSource = readbackSource.Get();
+	}
+	if (!cpuSource || task.copyBytes > cpuSource->GetDesc().Width)
 		return false;
 
 	const auto base = CommandDumpBase(directory, number, label);
 	const D3D12_RANGE read{0, static_cast<SIZE_T>(task.copyBytes)}, noWrite{};
 	void *mapped = nullptr;
-	if (FAILED(texture.fileUpload->Map(0, &read, &mapped)))
+	if (FAILED(cpuSource->Map(0, &read, &mapped)))
 		return false;
 	const auto write = [&](const wchar_t *extension, const auto &encode) {
 		bool skipped = false;
@@ -337,7 +448,7 @@ bool DX12FrameAnalysis::WriteCommandTexture(const wchar_t *directory, UINT64 num
 	// Explicit "jpg dds" requests both files even if the JPEG encoder fails.
 	const bool needDds = dds || (fallback && !jpegOk);
 	const bool ddsOk = !needDds || write(L".dds", DX12ResourceDumpDdsUtils::WriteTextureFile);
-	texture.fileUpload->Unmap(0, &noWrite);
+	cpuSource->Unmap(0, &noWrite);
 	return (jpegOk || fallback) && ddsOk;
 }
 

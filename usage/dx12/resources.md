@@ -65,7 +65,7 @@ filename = diffuse.dds
 
 多个标志用空格分隔，名称忽略大小写。同一节取首个非空值，超过 259 个 UTF-16 代码单元时会告警并截断。`bind_flags` 只识别短名称。`0`、`128`、`0x80` 和 `D3D11_BIND_UNORDERED_ACCESS` 均属未知标志。未知标志会逐个告警，其他标志仍然生效。例如 `bind_flags = shader_resource unknown unordered_access` 仍允许写入。DX12 这里只检查 UAV 权限，其他标志不会改变读取或其他绑定，也不会验证整组标志能否用于 DX11 资源创建。
 
-`ref` 指向的实际缓冲区决定能否写入。`copy` 和 `copy recording` 得到的缓冲区快照仍然只读，目标声明中的 `unordered_access` 不会把快照转换为可写缓冲区。通用 `[Pool*]` 可按任意缓冲区或纹理模板创建每槽资源并支持 `ref`/`copy`/`copy_desc`。
+`ref` 指向的实际缓冲区决定能否写入。`copy` 和 `copy recording` 得到的缓冲区快照仍然只读，目标声明中的 `unordered_access` 不会把快照转换为可写缓冲区；重复尺寸的缓冲 `copy` 快照会在跨帧缓冲池中复用，避免大顶点数模型每帧重新分配 GPU 缓冲（`copy_desc` 仍按需建立清空副本）。静态文件与内联数据模型缓冲（如高顶点数 VB/IB/Blend/ShapeKey 缓冲）通过专用上传通道拷入显存 `DEFAULT` 堆，并在 GPU 上传完成后释放临时 `UPLOAD` 暂存缓冲（64 KiB 及以下缓冲保留轻量 CPU 镜像供常量/间接参数读取）。通用 `[Pool*]` 可按任意缓冲区或纹理模板创建每槽资源并支持 `ref`/`copy`/`copy_desc`。
 
 缓冲区优先使用 `byte_width`，即使 `width` 写在它后面。两个键都只读取各自第一个非空值，表达式在加载和重载时求值。`byte_width` 省略、为 `-1` 或表达式无效时，使用非负的 `width`。无效表达式会产生警告。
 
