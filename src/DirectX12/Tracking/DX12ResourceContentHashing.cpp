@@ -652,7 +652,7 @@ struct DX12ChangedBufferPage
 	UINT64 copyBegin = 0;
 	UINT64 copyEnd = 0;
 	bool wasValid = false;
-	std::array<uint8_t, DX12BufferContentCacheUtils::PageSize> data = {};
+	std::array<uint8_t, DX12BufferContentCacheUtils::PageSize> data;
 };
 
 bool DX12CacheBufferContentRange(
@@ -684,7 +684,9 @@ bool DX12CacheBufferContentRange(
 		resourceOffset, static_cast<UINT64>(dataSize), &firstPage, &lastPage);
 
 	std::vector<DX12ChangedBufferPage> changed;
-	changed.reserve(64);
+	// Copy each page slice from uncached write-combined UPLOAD memory once into
+	// an L1-resident scratch page before comparing against cached bytes.
+	alignas(64) std::array<uint8_t, DX12BufferContentCacheUtils::PageSize> scratchPage;
 	size_t changedPages = 0;
 	bool committed = false;
 	for (unsigned attempt = 0; attempt != 3; ++attempt) {
@@ -717,19 +719,24 @@ bool DX12CacheBufferContentRange(
 			}
 			const bool oldValid = oldPage && oldPage->valid;
 			const size_t pageOffset = static_cast<size_t>(copyBegin - pageBegin);
+			memcpy(scratchPage.data(),
+				static_cast<const uint8_t*>(data) + srcOffset, copySize);
 			if (oldValid && memcmp(oldPage->data.data() + pageOffset,
-				static_cast<const uint8_t*>(data) + srcOffset, copySize) == 0)
+				scratchPage.data(), copySize) == 0)
 				continue;
-			DX12ChangedBufferPage update;
+			if (changed.empty())
+				changed.reserve((std::min<size_t>)(lastPage - page + 1, 64));
+			DX12ChangedBufferPage &update = changed.emplace_back();
 			update.index = page;
 			update.copyBegin = copyBegin;
 			update.copyEnd = copyEnd;
 			update.wasValid = oldValid;
-			if (oldValid)
+			if (oldValid) {
 				update.data = oldPage->data;
-			memcpy(update.data.data() + pageOffset,
-				static_cast<const uint8_t*>(data) + srcOffset, copySize);
-			changed.push_back(update);
+			} else if (copySize < DX12BufferContentCacheUtils::PageSize) {
+				update.data.fill(0);
+			}
+			memcpy(update.data.data() + pageOffset, scratchPage.data(), copySize);
 		}
 		ReleaseSRWLockShared(&gBufferContentLock);
 

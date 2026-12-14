@@ -3167,6 +3167,55 @@ void TestReadback(ID3D12Device *device, D3D12_COMMAND_LIST_TYPE type)
 	Require(!DX12ReadbackAwaitingPublication(), "discarded recording published");
 	Drain(device, queue.Get());
 	DX12InvalidateBufferContent(target.Get());
+
+	if (type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+		constexpr size_t kPageBytes = 4096;
+		constexpr size_t kTotalBytes = kPageBytes * 2;
+		const auto multiPage = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, kTotalBytes);
+		const auto multiDesc = multiPage->GetDesc();
+		D3D12_HEAP_PROPERTIES uploadHeap = {};
+		uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+		RecordResource(multiPage.Get(), &multiDesc, &uploadHeap, nullptr, D3D12_RESOURCE_STATE_GENERIC_READ);
+
+		std::vector<uint8_t> initial(kTotalBytes);
+		for (size_t i = 0; i < kTotalBytes; ++i)
+			initial[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xffu);
+		Require(DX12CacheBufferContentRange(multiPage.Get(), 0, initial.data(), initial.size()),
+			"cache full multi-page upload buffer");
+		const UINT64 gen1 = DX12GetBufferContentGenerationForResource(multiPage.Get());
+		Require(gen1 != 0, "multi-page buffer content cache publishes nonzero generation");
+
+		// Identical content must hit the L1 scratch comparison without bumping generation.
+		Require(DX12CacheBufferContentRange(multiPage.Get(), 0, initial.data(), initial.size()),
+			"identical multi-page rewrite succeeds");
+		Require(DX12GetBufferContentGenerationForResource(multiPage.Get()) == gen1,
+			"unchanged multi-page rewrite does not bump buffer content generation");
+
+		// Cross-page sub-range edit must preserve untouched bytes on both pages and bump generation.
+		std::array<uint8_t, 32> patch{};
+		for (size_t i = 0; i < patch.size(); ++i)
+			patch[i] = static_cast<uint8_t>(0xa0u + i);
+		constexpr UINT64 kPatchOffset = kPageBytes - 16;
+		Require(DX12CacheBufferContentRange(multiPage.Get(), kPatchOffset, patch.data(), patch.size()),
+			"cross-page sub-range update succeeds");
+		Require(DX12GetBufferContentGenerationForResource(multiPage.Get()) > gen1,
+			"cross-page sub-range update bumps buffer content generation");
+		std::vector<uint8_t> expected = initial;
+		std::memcpy(expected.data() + kPatchOffset, patch.data(), patch.size());
+		const uint8_t *cachedBytes = nullptr;
+		size_t cachedSize = 0;
+		Require(DX12TryGetBufferContent(multiPage->GetGPUVirtualAddress(), kTotalBytes, &cachedBytes, &cachedSize) &&
+			cachedSize >= kTotalBytes && std::memcmp(cachedBytes, expected.data(), kTotalBytes) == 0,
+			"cached multi-page bytes match exact full + cross-page patched contents");
+
+		// Partial write to an uncached page keeps untouched bytes zeroed until full coverage.
+		DX12InvalidateBufferContent(multiPage.Get());
+		Require(DX12CacheBufferContentRange(multiPage.Get(), 100, patch.data(), patch.size()),
+			"partial uncached page write succeeds");
+		Require(!DX12TryGetBufferContent(multiPage->GetGPUVirtualAddress(), kTotalBytes, &cachedBytes, &cachedSize),
+			"partial uncached page remains incomplete until full range is written");
+		DX12InvalidateBufferContent(multiPage.Get());
+	}
 }
 
 void TestQueueHandoff(ID3D12Device *device)
