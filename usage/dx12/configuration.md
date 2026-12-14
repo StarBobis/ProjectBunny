@@ -34,6 +34,7 @@ global $enabled = 1
 | 节 | 用途 |
 | --- | --- |
 | `[Loader]` | 外部加载器与进程门控（`target`、`module`、`loader` 等） |
+| `[Device]` | 交换链分辨率、刷新率过滤、全屏切换、窗口消息控制与自定义缩放（`upscaling`） |
 | `[System]` | 前台输入检查、MCP 服务、启动模式、直绑预留槽与色彩空间检测 |
 | `[Rendering]` | 着色器目录、缓存、`IniParams` 寄存器与运行期求值优化 |
 | `[Logging]` | 日志级别（`log_level = debug` 控制调试诊断与表达式短路） |
@@ -151,6 +152,8 @@ additional_foreground_window = My Controller
 | `dhash_mip_size` | `256` | GPU 感知哈希（dHash）计算优先选取的最小 mip 尺寸（`0` 表示始终使用 mip 0） |
 | `dhash_allow_rehash` | `0` | 设为 `1` 时在纹理经 `CopyTextureRegion`/`CopyResource` 更新后允许重新计算 dHash，默认复用首次哈希缓存 |
 | `allow_buffer_resize` | `1` | 控制 `[TextureOverride*]` 的创建期缓冲区扩容（`override_byte_width` / `override_byte_stride` + `override_vertex_count` 及 `VertexLimitRaise` 回退）；设为 `0` 时禁止扩容 |
+| `rasterizer_disable_scissor` | `0` | 设为 `1` 时全局放宽光栅化裁剪矩形以禁用裁剪；仍可由 `[ShaderOverride]` 的 `disable_scissor = 0` 按着色器恢复原始裁剪 |
+| `track_implicit_index_buffers` | `0` | 设为 `1` 时对跨多次 `DrawIndexedInstanced` 隐式复用同一索引缓冲区的绘制保持准确匹配（配合 `match_first_index` 等绘制参数过滤） |
 | `mod_runtime_optimizations` | `1` | 运行期等价优化开关（关闭可做诊断对照） |
 | `expression_short_circuit` | `1` | 逻辑表达式 `&&`/`||` 安全短路开关 |
 
@@ -162,7 +165,23 @@ expression_short_circuit = 1
 
 例如在 `if $enabled && vertex_count > 0` 中，若 `$enabled` 为 0，就会跳过右侧比较。整个逻辑子表达式都满足 DX11 的可跳过条件时才会短路。`0 && random(1)` 仍会取一次随机数，含有时间读取或普通加减法的逻辑子表达式也会对两侧求值。
 
-任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。`[Logging]` 还支持 `show_warnings`（默认 `1`，控制警告叠加层提示）、`unbuffered`（TIMING 构建实时刷新日志）、`force_cpu_affinity`、`waitfordebugger` 与 `crash_dump`/`crash`（TIMING 构建崩溃转储控制）。
+任一开关关闭、正在捕获帧或主 INI 的 `[Logging] log_level = debug` 生效时，逻辑运算对两侧求值。旧式 `calls = 1` 和 `debug = 1` 同时生效时也使用此规则。`[Logging]` 还支持 `show_warnings`（默认 `1`，控制警告叠加层提示）、`unbuffered`（TIMING 构建实时刷新日志）、`debug_locks`（锁争用诊断开关）、`force_cpu_affinity`、`waitfordebugger` 与 `crash_dump`/`crash`（TIMING 构建崩溃转储控制）。
+
+### 显示器与交换链（`[Device]`）
+
+`[Device]` 控制 DXGI 交换链创建参数、分辨率探测、窗口缩放与全屏热键（修改交换链创建项后通常需重启游戏生效，全屏热键与分辨率模式支持 F10 重载）：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `width` / `height` | `-1`（保持游戏原始值） | 覆写交换链后备缓冲宽度/高度（像素） |
+| `refresh_rate` | `-1`（保持游戏原始值） | 覆写全屏显示模式刷新率（Hz） |
+| `full_screen` | `0` | `0` 不干预；`1` 强制全屏；`2` 禁止切入独占全屏并覆写为窗口模式 |
+| `filter_refresh_rate` | 无（逗号分隔 Hz 列表） | 在 `IDXGIOutput::GetDisplayModeList*` 中过滤仅允许列出的刷新率 |
+| `allow_windowcommands` | `0` | 设为 `1` 时允许 `Alt+Enter` 等 DXGI 窗口切换命令（拦截屏蔽 `DXGI_MWA_NO_WINDOW_CHANGES`/`NO_ALT_ENTER` 的标志） |
+| `get_resolution_from` | `swap_chain` | 指定 `res_width`/`res_height` 来源：`swap_chain`、`depth_stencil`、`display_mode` 或 `window` |
+| `upscaling` | `0` | 设为 `1` 时向游戏暴露虚拟缩放后备缓冲（`f_bb`），并在呈现阶段与真实交换链后备缓冲（`r_bb`）分离，可配合 `special = upscaling_switch_bb` 切换 |
+| `upscale_mode` | `0` | 配合 `upscaling = 1` 与窗口尺寸钩子选择缩放模式（`0` 默认缩放、`1` 居中/`2` 拉伸窗口适配） |
+| `toggle_full_screen` / `force_full_screen_on_key` | 空 | 绑定快捷键以切换全屏状态或强制进入全屏 |
 
 `[Hunting]` 支持 `hunting`（`0`/`1`/`2`，省略时重载保留当前状态；`0` 禁用 Hunting 热键且运行时值 `hunting` 保持为 `2`）、`repeat_rate`（默认 `6` 次/秒，`0` 关闭长按连发）、`overlay_buffer_hash_lifetime`（默认 `-1` 不自动过期，非负整数按未出现帧数淘汰 IB/VB 候选）、`dump_mips`（默认 `1`）、`analyse_options`、`verbose_overlay`、`monitor_performance_interval`（性能 HUD 刷新间隔秒数）、`tune_enable`/`tune_step`/`tune1_up`–`tune4_down` 及各内置热键（详见[定位与导出](./hunting)与[帧分析](./frame-analysis)）。`[Include] exclude_recursive` 支持与 DX11 一致的 PCRE2 通配符（`*`、`?`、中间与后缀通配）。
 

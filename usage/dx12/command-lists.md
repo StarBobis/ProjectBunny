@@ -36,6 +36,7 @@ run = CommandListApply
 | `preset = 名称`、`exclude_preset = 名称` | 向命名 `[Preset*]` 发出本帧触发或排除信号 |
 | `CheckTextureOverride = ps-t0` / `ps-t[$i]` / `ps-t[0:2]` / `PoolX[0:2]` / `o0` / `oD` / `so0` / `this` | 检查固定槽、动态槽、槽范围、资源池区间或输出目标的覆盖规则；在四个 `[Clear*]` 事件段中可用 `this` 匹配当前被清除的视图 |
 | `special = draw_3dmigoto_overlay` | 在 `[Present]` 或命令列表中手动指定 3DMigoto 叠字/HUD 的绘制顺序，并抑制帧尾重复绘制 |
+| `special = upscaling_switch_bb` | 启用 `[Device] upscaling = 1` 时在真实后备缓冲（`r_bb`）与虚拟后备缓冲（`f_bb`）之间切换默认 `bb` 指向 |
 | `gpu_draw_gate = Resource名称` | 读取同次计算写入的录制缓冲，由 GPU 决定提交替换绘制或保留原绘制 |
 | `handling = skip` | 跳过原始 draw/dispatch |
 | `cs-tN = Resource名称`、`cs-uN = Resource名称`、`cs-cbN = Resource名称` | 指定后续游戏计算派发或独立 CustomShader 的输入、输出或常量缓冲区。`cs-cbN = null` 使对应常量读零。[资源改绑示例](./shaders.md#替换游戏-cs-的输入和输出) |
