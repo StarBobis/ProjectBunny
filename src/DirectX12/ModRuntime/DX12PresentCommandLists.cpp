@@ -82,14 +82,14 @@ bool StandaloneElement(const Bunny::DX12CustomShaderElementSpec &spec)
 	if (spec.hasStage[5] && _wcsicmp(spec.stageFiles[5].c_str(), L"null"))
 		return false;
 	const bool hasPs = spec.hasStage[4] && _wcsicmp(spec.stageFiles[4].c_str(), L"null");
-	const bool hasSo = spec.hasStreamOutputAssignment || !spec.streamOutputDecl.empty();
+	const bool hasSo = spec.HasStreamOutputConfig();
 	return hasPs || hasSo;
 }
 
 bool NeedsGameInputLayout(const Bunny::DX12CustomShaderElementSpec &spec)
 {
 	const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(spec.stageFiles[0], spec.sourceDir, L"");
-	const auto shader = Bunny::DX12CustomShaderCompile::CompileStage(path, 0, nullptr);
+	const auto shader = Bunny::DX12CustomShaderCompile::CompileStage(path, 0, nullptr, spec.compileFlags);
 	Microsoft::WRL::ComPtr<ID3D12ShaderReflection> reflection;
 	D3D12_SHADER_DESC desc{};
 	if (!shader || FAILED(Bunny::DX12CustomShaderCompile::Reflect(shader.data, shader.size, &reflection)) ||

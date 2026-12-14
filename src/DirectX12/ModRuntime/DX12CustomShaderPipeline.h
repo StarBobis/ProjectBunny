@@ -406,7 +406,8 @@ public:
 			key == L"slope_scaled_depth_bias" || key == L"multisample_enable" || key == L"antialiased_line_enable" ||
 			key == L"scissor_enable" || key == L"rasterizer_state_merge" ||
 			key == L"blend_state_merge" || key == L"depth_stencil_state_merge" ||
-			key == L"sampler" || key == L"so_decl" || key == L"stream_output" ||
+			key == L"sampler" || key == L"flags" || key == L"so_decl" || key == L"stream_output" ||
+			key == L"so_stride" || key == L"so_rasterized_stream" ||
 			key == L"od" || (key.size() == 2 && key[0] == L'o' && key[1] >= L'0' && key[1] <= L'7') ||
 			key.starts_with(L"blend_factor[");
 	}
@@ -421,6 +422,13 @@ public:
 		if ((desc.Flags & D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS) &&
 			(spec.depthBias || spec.depthBiasClamp || spec.slopeScaledDepthBias))
 			return false;
+		const bool resetRasterizer = spec.rasterizerStateMerge.has_value() && !*spec.rasterizerStateMerge;
+		if (resetRasterizer) {
+			desc.RasterizerState = D3D12_RASTERIZER_DESC{};
+			desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+			desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+			desc.RasterizerState.DepthClipEnable = TRUE;
+		}
 		if (spec.hasFill)
 			desc.RasterizerState.FillMode = spec.fill == DX12CustomShaderFill::Solid ?
 				D3D12_FILL_MODE_SOLID : D3D12_FILL_MODE_WIREFRAME;
@@ -445,6 +453,9 @@ public:
 			desc.RasterizerState.DepthBiasClamp = *spec.depthBiasClamp;
 		if (spec.slopeScaledDepthBias)
 			desc.RasterizerState.SlopeScaledDepthBias = *spec.slopeScaledDepthBias;
+		const bool resetDepthState = spec.depthStencilStateMerge.has_value() && !*spec.depthStencilStateMerge;
+		if (resetDepthState)
+			desc.DepthStencilState = DefaultCallerDepth(desc.DSVFormat);
 		if (spec.depthEnable.has_value())
 			desc.DepthStencilState.DepthEnable = *spec.depthEnable;
 		if (spec.stencilEnable.has_value())
@@ -470,11 +481,25 @@ public:
 		else if (spec.depthEnable.value_or(false) || spec.stencilEnable.value_or(false))
 			CompleteEnabledTests(desc.DepthStencilState);
 		if (overrides) {
-			overrides->depthBias |= spec.depthBias.has_value();
-			overrides->multisampleEnable |= spec.multisampleEnable.has_value();
-			overrides->stencilReadMask |= resetDepth || spec.stencilReadMask.has_value();
-			overrides->stencilWriteMask |= resetDepth || spec.stencilWriteMask.has_value();
-			overrides->resetDepthBounds |= resetDepth;
+			overrides->depthBias |= resetRasterizer || spec.depthBias.has_value();
+			overrides->multisampleEnable |= resetRasterizer || spec.multisampleEnable.has_value();
+			overrides->stencilReadMask |= resetDepthState || resetDepth || spec.stencilReadMask.has_value();
+			overrides->stencilWriteMask |= resetDepthState || resetDepth || spec.stencilWriteMask.has_value();
+			overrides->resetDepthBounds |= resetDepthState || resetDepth;
+		}
+		const bool resetBlend = spec.blendStateMerge.has_value() && !*spec.blendStateMerge;
+		if (resetBlend) {
+			desc.BlendState = D3D12_BLEND_DESC{};
+			for (UINT i = 0; i < 8; ++i) {
+				desc.BlendState.RenderTarget[i].SrcBlend = D3D12_BLEND_ONE;
+				desc.BlendState.RenderTarget[i].DestBlend = D3D12_BLEND_ZERO;
+				desc.BlendState.RenderTarget[i].BlendOp = D3D12_BLEND_OP_ADD;
+				desc.BlendState.RenderTarget[i].SrcBlendAlpha = D3D12_BLEND_ONE;
+				desc.BlendState.RenderTarget[i].DestBlendAlpha = D3D12_BLEND_ZERO;
+				desc.BlendState.RenderTarget[i].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+				desc.BlendState.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+			}
+			desc.SampleMask = UINT_MAX;
 		}
 		if (spec.alphaToCoverage.has_value())
 			desc.BlendState.AlphaToCoverageEnable = *spec.alphaToCoverage;

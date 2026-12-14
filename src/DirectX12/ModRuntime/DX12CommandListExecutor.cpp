@@ -1046,7 +1046,7 @@ bool DX12ModRecordPresentOverlay(
 		}
 		const Bunny::DX12CustomShaderElementSpec &spec = record.spec;
 		const bool hasStreamOutput = (record.streamOutputOverride && record.streamOutputOverride->Any()) ||
-			spec.hasStreamOutputAssignment || !spec.streamOutputDecl.empty();
+			spec.HasStreamOutputConfig();
 		const bool hasPs = spec.hasStage[4] && _wcsicmp(spec.stageFiles[4].c_str(), L"null") != 0;
 		if (!spec.hasStage[0] || !_wcsicmp(spec.stageFiles[0].c_str(), L"null") || (!hasPs && !hasStreamOutput)) {
 			DX12_LOG("DX12CustomShaderDiag",

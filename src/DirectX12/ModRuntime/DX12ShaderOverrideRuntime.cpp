@@ -3027,6 +3027,10 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 	}
 	Bunny::DX12ExtendedPipelineOverrides overrides;
 	std::wstring explicitSoDecl;
+	std::array<UINT, 4> explicitSoStrides{};
+	UINT explicitSoStrideCount = 0;
+	std::optional<UINT> explicitSoRasterizedStream;
+	bool hasExplicitSoOverride = false;
 	bool wantsStreamOutput = targetKey.hasStreamOutput;
 	int configuredIniParams = gConfiguredIniParamsRegister.load(std::memory_order_relaxed);
 	const bool merged = layoutSupported && std::all_of(states.begin(), states.end(), [&](const auto *state) {
@@ -3036,6 +3040,18 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		}
 		if (!state->streamOutputDecl.empty()) {
 			explicitSoDecl = state->streamOutputDecl;
+			hasExplicitSoOverride = true;
+			wantsStreamOutput = true;
+		}
+		if (state->streamOutputStrideCount > 0) {
+			explicitSoStrides = state->streamOutputStrides;
+			explicitSoStrideCount = state->streamOutputStrideCount;
+			hasExplicitSoOverride = true;
+			wantsStreamOutput = true;
+		}
+		if (state->streamOutputRasterizedStream.has_value()) {
+			explicitSoRasterizedStream = state->streamOutputRasterizedStream;
+			hasExplicitSoOverride = true;
 			wantsStreamOutput = true;
 		}
 		if (state->hasStreamOutputAssignment)
@@ -3072,9 +3088,10 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		const auto path = Bunny::DX12CustomShaderCompile::ResolveStageFilePath(file, state->sourceDir, L"");
 		if (std::filesystem::path(path).extension() == L".hlsl") {
 			std::wstring error;
-			compiled[stage] = Bunny::DX12CustomShaderCompile::CompileStageWithModel(path, stage, targetMajorModel, &error);
+			compiled[stage] = Bunny::DX12CustomShaderCompile::CompileStageWithModel(
+				path, stage, targetMajorModel, &error, state->compileFlags);
 			if (!compiled[stage] && targetMajorModel == 5)
-				compiled[stage] = Bunny::DX12CustomShaderCompile::CompileStage(path, stage, &error);
+				compiled[stage] = Bunny::DX12CustomShaderCompile::CompileStage(path, stage, &error, state->compileFlags);
 			if (compiled[stage])
 				bytecode = {compiled[stage].data, compiled[stage].size};
 		} else if (!path.empty() && ReadFileBytes(path.c_str(), &bytes[stage])) {
@@ -3113,21 +3130,26 @@ DX12CallerPipelineEntry DX12ResolveCallerGraphicsPipelineFull(
 		}
 	}
 
-	// Build Stream Output descriptor when so0..so3 or so_decl is active.
+	// Build Stream Output descriptor when so0..so3, so_decl, so_stride, or so_rasterized_stream is active.
 	Bunny::DX12ReflectedStreamOutput reflectedSo;
 	bool needSoRootFlag = false;
-	if (stagesOk && wantsStreamOutput && desc.StreamOutput.NumEntries == 0) {
+	if (stagesOk && wantsStreamOutput && (desc.StreamOutput.NumEntries == 0 || hasExplicitSoOverride)) {
 		const D3D12_SHADER_BYTECODE &soStage =
 			desc.GS.BytecodeLength ? desc.GS :
 			desc.DS.BytecodeLength ? desc.DS : desc.VS;
-		const bool noRaster = (desc.PS.BytecodeLength == 0);
+		const bool noRaster = explicitSoRasterizedStream.has_value() ?
+			(*explicitSoRasterizedStream == D3D12_SO_NO_RASTERIZED_STREAM) :
+			(desc.PS.BytecodeLength == 0);
 		if (soStage.BytecodeLength &&
 			Bunny::DX12CustomShaderCompile::ReflectStreamOutput(
-				soStage.pShaderBytecode, soStage.BytecodeLength, explicitSoDecl, noRaster, reflectedSo)) {
+				soStage.pShaderBytecode, soStage.BytecodeLength, explicitSoDecl, noRaster, reflectedSo,
+				explicitSoStrideCount ? explicitSoStrides.data() : nullptr,
+				explicitSoStrideCount, explicitSoRasterizedStream)) {
 			desc.StreamOutput = reflectedSo.Desc();
 			overrides.streamOutputChanged = true;
 			needSoRootFlag = true;
 			if (noRaster) {
+				desc.PS = {};
 				desc.NumRenderTargets = 0;
 				std::fill(std::begin(desc.RTVFormats), std::end(desc.RTVFormats), DXGI_FORMAT_UNKNOWN);
 				desc.DSVFormat = DXGI_FORMAT_UNKNOWN;

@@ -269,10 +269,11 @@ public:
 		const std::wstring &absolutePath,
 		size_t stage,
 		unsigned majorModel,
-		std::wstring *errorText)
+		std::wstring *errorText,
+		std::optional<uint32_t> compileFlags = std::nullopt)
 	{
 		if (majorModel != 5)
-			return CompileStage(absolutePath, stage, errorText);
+			return CompileStage(absolutePath, stage, errorText, compileFlags);
 		if (absolutePath.empty() || stage >= 6) {
 			SetError(errorText, L"empty shader path or invalid stage");
 			return DX12CustomShaderBytecode();
@@ -281,7 +282,7 @@ public:
 		const char *define = DefineForStage(stage);
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			CacheEntry *entry = LookupCacheLocked(absolutePath, profile);
+			CacheEntry *entry = LookupCacheLocked(absolutePath, profile, compileFlags);
 			if (entry) {
 				if (entry->bytecode && *entry->bytecode)
 					return entry->bytecode->Duplicate();
@@ -293,13 +294,13 @@ public:
 		if (!ReadUtf8File(absolutePath, &source)) {
 			SetError(errorText, L"unable to read shader file: " + absolutePath);
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, DX12CustomShaderBytecode());
+			StoreCacheLocked(absolutePath, profile, compileFlags, DX12CustomShaderBytecode());
 			return DX12CustomShaderBytecode();
 		}
-		DX12CustomShaderBytecode bytecode = CompileWithD3DCompiler(source, define, profile);
+		DX12CustomShaderBytecode bytecode = CompileWithD3DCompiler(source, define, profile, compileFlags);
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, bytecode ? bytecode.Duplicate() : DX12CustomShaderBytecode());
+			StoreCacheLocked(absolutePath, profile, compileFlags, bytecode ? bytecode.Duplicate() : DX12CustomShaderBytecode());
 		}
 		if (!bytecode)
 			SetError(errorText, L"FXC compile failed for " + WideFromAscii(profile));
@@ -371,10 +372,24 @@ public:
 	}
 
 	static bool ReflectStreamOutput(const void *bytes, SIZE_T size, const std::wstring &explicitDecl,
-		bool disableRasterizer, DX12ReflectedStreamOutput &out)
+		bool disableRasterizer, DX12ReflectedStreamOutput &out,
+		const UINT *explicitStrides = nullptr, UINT explicitStrideCount = 0,
+		std::optional<UINT> explicitRasterizedStream = std::nullopt)
 	{
 		out = {};
-		out.rasterizedStream = disableRasterizer ? D3D12_SO_NO_RASTERIZED_STREAM : 0u;
+		out.rasterizedStream = explicitRasterizedStream.has_value() ?
+			*explicitRasterizedStream :
+			(disableRasterizer ? D3D12_SO_NO_RASTERIZED_STREAM : 0u);
+		auto applyExplicitStrides = [&]() {
+			if (explicitStrides && explicitStrideCount > 0) {
+				const UINT count = (std::min)(explicitStrideCount, 4u);
+				out.numStrides = (std::max)(out.numStrides, count);
+				for (UINT i = 0; i < count; ++i) {
+					if (explicitStrides[i] > 0 || out.strides[i] == 0)
+						out.strides[i] = explicitStrides[i];
+				}
+			}
+		};
 		if (!explicitDecl.empty()) {
 			size_t pos = 0;
 			while (pos < explicitDecl.size()) {
@@ -442,6 +457,7 @@ public:
 			}
 			for (size_t i = 0; i < out.entries.size(); ++i)
 				out.entries[i].SemanticName = out.semanticNames[i].c_str();
+			applyExplicitStrides();
 			return !out.entries.empty();
 		}
 
@@ -484,6 +500,7 @@ public:
 		}
 		for (size_t i = 0; i < out.entries.size(); ++i)
 			out.entries[i].SemanticName = out.semanticNames[i].c_str();
+		applyExplicitStrides();
 		return !out.entries.empty();
 	}
 
@@ -492,7 +509,8 @@ public:
 	static DX12CustomShaderBytecode CompileStage(
 		const std::wstring &absolutePath,
 		size_t stage,
-		std::wstring *errorText)
+		std::wstring *errorText,
+		std::optional<uint32_t> compileFlags = std::nullopt)
 	{
 		if (absolutePath.empty() || stage >= 6) {
 			SetError(errorText, L"empty shader path or invalid stage");
@@ -504,7 +522,7 @@ public:
 		// Cached entry: file time checked so edits hot-reload with the ini.
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			CacheEntry *entry = LookupCacheLocked(absolutePath, profile);
+			CacheEntry *entry = LookupCacheLocked(absolutePath, profile, compileFlags);
 			if (entry) {
 				if (entry->bytecode && *entry->bytecode)
 					return entry->bytecode->Duplicate();
@@ -522,7 +540,7 @@ public:
 		if (!ReadUtf8File(absolutePath, &source)) {
 			SetError(errorText, L"unable to read shader file: " + absolutePath);
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, DX12CustomShaderBytecode());
+			StoreCacheLocked(absolutePath, profile, compileFlags, DX12CustomShaderBytecode());
 			return DX12CustomShaderBytecode();
 		}
 
@@ -530,12 +548,12 @@ public:
 		// reliable SM6 path (d3dcompiler_47 picking up a foreign dxil.dll
 		// from the search path is a known crash source).
 		DX12CustomShaderBytecode bytecode =
-			CompileWithDxc(source, define, profile);
+			CompileWithDxc(source, define, profile, nullptr, nullptr, compileFlags);
 
 		// Backend 2: d3dcompiler with an SM6 profile (works where dxil.dll
 		// is discoverable next to the game/mod binaries).
 		if (!bytecode)
-			bytecode = CompileWithD3DCompiler(source, define, profile);
+			bytecode = CompileWithD3DCompiler(source, define, profile, compileFlags);
 
 		if (!bytecode) {
 			SetError(errorText,
@@ -544,13 +562,13 @@ public:
 			// Cache the failure: the backend set does not change within a
 			// process, and reload clears the cache for shader edits.
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, DX12CustomShaderBytecode());
+			StoreCacheLocked(absolutePath, profile, compileFlags, DX12CustomShaderBytecode());
 			return DX12CustomShaderBytecode();
 		}
 
 		{
 			std::lock_guard<std::mutex> lock(gCacheMutex);
-			StoreCacheLocked(absolutePath, profile, bytecode.Duplicate());
+			StoreCacheLocked(absolutePath, profile, compileFlags, bytecode.Duplicate());
 		}
 		return bytecode;
 	}
@@ -591,10 +609,13 @@ private:
 	{
 		std::wstring path;
 		std::string profile;
+		uint32_t compileFlags = 0;
+		bool hasCompileFlags = false;
 
 		bool operator==(const CacheKey &other) const
 		{
-			return path == other.path && profile == other.profile;
+			return path == other.path && profile == other.profile &&
+				compileFlags == other.compileFlags && hasCompileFlags == other.hasCompileFlags;
 		}
 	};
 
@@ -602,8 +623,12 @@ private:
 	{
 		size_t operator()(const CacheKey &key) const
 		{
-			return std::hash<std::wstring>()(key.path) ^
+			size_t h = std::hash<std::wstring>()(key.path) ^
 				(std::hash<std::string>()(key.profile) << 1);
+			h ^= std::hash<uint32_t>()(key.compileFlags) * 0x9e3779b9u;
+			if (key.hasCompileFlags)
+				h ^= 0x517cc1b7u;
+			return h;
 		}
 	};
 
@@ -619,17 +644,20 @@ private:
 	static inline IDxcCompiler3 *sCompiler = nullptr;
 
 	static DX12CustomShaderBytecode CompileWithD3DCompiler(
-		const std::string &source, const char *define, const char *profile)
+		const std::string &source, const char *define, const char *profile,
+		std::optional<uint32_t> compileFlags = std::nullopt)
 	{
 		D3D_SHADER_MACRO defines[2] = {};
 		defines[0].Name = define;
 		defines[0].Definition = "1";
 		ID3DBlob *blob = nullptr;
 		ID3DBlob *errors = nullptr;
+		const UINT flags1 = compileFlags.has_value() ?
+			static_cast<UINT>(*compileFlags) : D3DCOMPILE_OPTIMIZATION_LEVEL3;
 		const HRESULT hr = D3DCompile(
 			source.data(), source.size(), nullptr,
 			defines, nullptr, "main", profile,
-			D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
+			flags1, 0, &blob, &errors);
 		if (errors)
 			errors->Release();
 		if (FAILED(hr) || !blob)
@@ -653,7 +681,8 @@ private:
 
 	static DX12CustomShaderBytecode CompileWithDxc(
 		const std::string &source, const char *define, const char *profile,
-		const std::wstring *path = nullptr, std::string *diagnostics = nullptr)
+		const std::wstring *path = nullptr, std::string *diagnostics = nullptr,
+		std::optional<uint32_t> compileFlags = std::nullopt)
 	{
 		// dxcompiler/dxil are loaded once per process and never unloaded:
 		// IDxcBlob results outlive the compile call (they are cached and
@@ -669,7 +698,7 @@ private:
 		    FAILED(sCreateInstance(CLSID_DxcCompiler, __uuidof(IDxcCompiler3),
 				reinterpret_cast<void **>(&compiler.p))))
 			return DX12CustomShaderBytecode();
-		return RunDxcCompiler(utils.p, compiler.p, source, define, profile, path, diagnostics);
+		return RunDxcCompiler(utils.p, compiler.p, source, define, profile, path, diagnostics, compileFlags);
 	}
 
 	static bool EnsureDxcLoaded()
@@ -717,7 +746,8 @@ private:
 	static DX12CustomShaderBytecode RunDxcCompiler(
 		IDxcUtils *utils, IDxcCompiler3 *compiler,
 		const std::string &source, const char *define, const char *profile,
-		const std::wstring *path, std::string *diagnostics)
+		const std::wstring *path, std::string *diagnostics,
+		std::optional<uint32_t> compileFlags = std::nullopt)
 	{
 		DxcBuffer sourceBuffer = {};
 		sourceBuffer.Ptr = source.data();
@@ -733,9 +763,38 @@ private:
 		args.insert(args.end(), {L"-E", L"main", L"-T", profileArg.c_str()});
 		Microsoft::WRL::ComPtr<IDxcIncludeHandler> includes;
 		if (path) {
-			args.insert(args.end(), {L"-O3", L"-I", directory.c_str()});
+			if (!compileFlags.has_value())
+				args.push_back(L"-O3");
+			args.insert(args.end(), {L"-I", directory.c_str()});
 			if (FAILED(utils->CreateDefaultIncludeHandler(&includes)))
 				return {};
+		}
+		if (compileFlags.has_value()) {
+			const uint32_t f = *compileFlags;
+			if (f & D3DCOMPILE_DEBUG) args.push_back(L"-Zi");
+			if (f & D3DCOMPILE_SKIP_VALIDATION) args.push_back(L"-Vd");
+			if (f & D3DCOMPILE_SKIP_OPTIMIZATION) args.push_back(L"-Od");
+			if (f & D3DCOMPILE_PACK_MATRIX_ROW_MAJOR) args.push_back(L"-Zpr");
+			if (f & D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR) args.push_back(L"-Zpc");
+			if (f & D3DCOMPILE_AVOID_FLOW_CONTROL) args.push_back(L"-Gfa");
+			if (f & D3DCOMPILE_PREFER_FLOW_CONTROL) args.push_back(L"-Gfp");
+			if (f & D3DCOMPILE_ENABLE_STRICTNESS) args.push_back(L"-Ges");
+			if (f & D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY) args.push_back(L"-Gec");
+			if (f & D3DCOMPILE_IEEE_STRICTNESS) args.push_back(L"-Gis");
+			if (!(f & D3DCOMPILE_SKIP_OPTIMIZATION)) {
+				const uint32_t optBits = f & (D3DCOMPILE_OPTIMIZATION_LEVEL0 | D3DCOMPILE_OPTIMIZATION_LEVEL3);
+				if (optBits == D3DCOMPILE_OPTIMIZATION_LEVEL0)
+					args.push_back(L"-O0");
+				else if (optBits == D3DCOMPILE_OPTIMIZATION_LEVEL2)
+					args.push_back(L"-O2");
+				else if (optBits == D3DCOMPILE_OPTIMIZATION_LEVEL3)
+					args.push_back(L"-O3");
+				else
+					args.push_back(L"-O1");
+			}
+			if (f & D3DCOMPILE_WARNINGS_ARE_ERRORS) args.push_back(L"-WX");
+			if (f & D3DCOMPILE_RESOURCES_MAY_ALIAS) args.push_back(L"-res-may-alias");
+			if (f & D3DCOMPILE_ALL_RESOURCES_BOUND) args.push_back(L"-all-resources-bound");
 		}
 		if (define)
 			args.push_back(defineArg.c_str());
@@ -837,9 +896,9 @@ private:
 	}
 
 	static CacheEntry *LookupCacheLocked(
-		const std::wstring &path, const char *profile)
+		const std::wstring &path, const char *profile, std::optional<uint32_t> compileFlags)
 	{
-		auto found = gCache.find(CacheKey{ path, std::string(profile) });
+		auto found = gCache.find(CacheKey{ path, std::string(profile), compileFlags.value_or(0), compileFlags.has_value() });
 		if (found == gCache.end())
 			return nullptr;
 		FILETIME lastWrite = {};
@@ -860,7 +919,7 @@ private:
 	}
 
 	static void StoreCacheLocked(
-		const std::wstring &path, const char *profile,
+		const std::wstring &path, const char *profile, std::optional<uint32_t> compileFlags,
 		DX12CustomShaderBytecode bytecode)
 	{
 		FILETIME lastWrite = {};
@@ -872,7 +931,7 @@ private:
 			GetFileTime(file, nullptr, nullptr, &lastWrite);
 			CloseHandle(file);
 		}
-		auto inserted = gCache.try_emplace(CacheKey{ path, std::string(profile) });
+		auto inserted = gCache.try_emplace(CacheKey{ path, std::string(profile), compileFlags.value_or(0), compileFlags.has_value() });
 		CacheEntry &entry = inserted.first->second;
 		entry.lastWrite = lastWrite;
 		delete entry.bytecode;

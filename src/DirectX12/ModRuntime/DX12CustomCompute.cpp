@@ -418,7 +418,7 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 	std::vector<unsigned char> file;
 	if (std::filesystem::path(path).extension() == L".hlsl") {
 		std::wstring errors;
-		compiled = Bunny::DX12CustomShaderCompile::CompileStage(path, 5, &errors);
+		compiled = Bunny::DX12CustomShaderCompile::CompileStage(path, 5, &errors, spec.compileFlags);
 		if (!compiled) {
 			DX12_LOG("DX12CustomCompute", "status=compile_failed,section=%S,error=%S",
 				spec.section.c_str(), errors.c_str());

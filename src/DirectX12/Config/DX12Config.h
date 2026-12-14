@@ -1281,7 +1281,8 @@ static bool IsRenderStateKey(const std::wstring &value)
 		value == L"sample_mask" || value == L"alpha_to_coverage" || value == L"independent_blend_enable" ||
 		value == L"blend_state_merge" || value == L"depth_stencil_state_merge" ||
 		value == L"depth" || value == L"stencil" || value == L"sampler" ||
-		value == L"so_decl" || value == L"stream_output" ||
+		value == L"flags" || value == L"so_decl" || value == L"stream_output" ||
+		value == L"so_stride" || value == L"so_rasterized_stream" ||
 		value == L"depth_enable" || value == L"depth_write_mask" ||
 		value == L"depth_func" || value == L"depth_clip_enable" || value == L"stencil_enable" ||
 		value == L"stencil_read_mask" || value == L"stencil_write_mask" ||

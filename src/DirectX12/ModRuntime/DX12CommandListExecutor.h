@@ -432,7 +432,7 @@ public:
 				const auto &spec = found->second;
 				const bool inlineCaller = spec.callerGraphics || !spec.hasStage[0] || !spec.hasStage[4] ||
 					!_wcsicmp(spec.stageFiles[4].c_str(), L"null") ||
-					spec.hasStreamOutputAssignment || !spec.streamOutputDecl.empty() || spec.hasOutputAssignment;
+					spec.HasStreamOutputConfig() || spec.hasOutputAssignment;
 				if (inlineCaller)
 					states.push_back(&spec);
 			}
@@ -895,7 +895,8 @@ public:
 			[](const auto *state) {
 				return state->hasStage[0] || state->hasStage[1] || state->hasStage[2] ||
 					state->hasStage[3] || state->hasStage[4] || state->stencilRef.has_value() ||
-					!state->streamOutputDecl.empty();
+					!state->streamOutputDecl.empty() || state->streamOutputStrideCount > 0 ||
+					state->streamOutputRasterizedStream.has_value();
 			});
 		const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(mCommandList);
 		if (runtime) {
@@ -3875,7 +3876,7 @@ public:
 							return PrepareGameShader(*spec);
 						return true;
 					}
-					if (!spec->hasStreamOutputAssignment && spec->streamOutputDecl.empty() && !spec->hasOutputAssignment)
+					if (!spec->HasStreamOutputConfig() && !spec->hasOutputAssignment)
 						return true;
 					// Fall through to inline CallerGraphics execution for stream-output / custom-RT game custom shaders.
 					goto run_inline_custom_shader;

@@ -371,7 +371,7 @@ public:
 		std::array<DXGI_FORMAT, 8> formats{};
 		formats[0] = rtvFormat;
 		return EnsurePipelineEx(device, spec, 1, formats, DXGI_FORMAT_UNKNOWN,
-			spec.hasStreamOutputAssignment || !spec.streamOutputDecl.empty());
+			spec.HasStreamOutputConfig());
 	}
 
 	static Pipeline EnsurePipelineEx(
@@ -414,20 +414,20 @@ public:
 				continue;
 			const std::wstring path = ResolveStageFile(spec, s);
 			if (!path.empty())
-				stages[s] = DX12CustomShaderCompile::CompileStage(path, s, &errorText);
+				stages[s] = DX12CustomShaderCompile::CompileStage(path, s, &errorText, spec.compileFlags);
 			if (!stages[s])
 				return {};
 		}
 		if (!stages[0])
 			return {};
-		const bool allowNullPs = hasStreamOutput || !spec.streamOutputDecl.empty();
+		const bool allowNullPs = hasStreamOutput || spec.HasStreamOutputConfig();
 		if (!stages[4] && !allowNullPs)
 			return {};
 
 		// Reflect all compiled stages to decide whether the shared root signature suffices
 		// or a reflection-driven custom root signature (CBV/UAV/extra samplers/multi-space/SO) is needed.
 		DX12StandaloneRootLayout layout{};
-		layout.allowStreamOutput = hasStreamOutput || !spec.streamOutputDecl.empty();
+		layout.allowStreamOutput = hasStreamOutput || spec.HasStreamOutputConfig();
 		layout.samplerMode = spec.samplerMode;
 		IniTextureSlots floatTextures1D;
 		for (size_t s = 0; s < 5; ++s) {
@@ -500,11 +500,15 @@ public:
 		if (layout.allowStreamOutput) {
 			const DX12CustomShaderBytecode &soStage =
 				stages[3] ? stages[3] : (stages[2] ? stages[2] : stages[0]);
-			const bool noRaster = !stages[4];
+			const bool noRaster = spec.streamOutputRasterizedStream.has_value() ?
+				(*spec.streamOutputRasterizedStream == D3D12_SO_NO_RASTERIZED_STREAM) : !stages[4];
 			if (DX12CustomShaderCompile::ReflectStreamOutput(
-					soStage.data, soStage.size, spec.streamOutputDecl, noRaster, reflectedSo)) {
+					soStage.data, soStage.size, spec.streamOutputDecl, noRaster, reflectedSo,
+					spec.streamOutputStrideCount ? spec.streamOutputStrides.data() : nullptr,
+					spec.streamOutputStrideCount, spec.streamOutputRasterizedStream)) {
 				desc.StreamOutput = reflectedSo.Desc();
 				if (noRaster) {
+					desc.PS = {};
 					desc.NumRenderTargets = 0;
 					for (UINT i = 0; i < 8; ++i)
 						desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;

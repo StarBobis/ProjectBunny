@@ -192,6 +192,56 @@ std::array<uint8_t, 4> ReadRgba8Pixel(
 	return px;
 }
 
+std::vector<uint32_t> ReadGapBufferUints(
+	GapGpuContext &ctx, ID3D12Resource *buf, D3D12_RESOURCE_STATES currentState, UINT count)
+{
+	const UINT64 bytes = UINT64(count) * sizeof(uint32_t);
+	D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_READBACK };
+	D3D12_RESOURCE_DESC rd{};
+	rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	rd.Width = bytes;
+	rd.Height = 1;
+	rd.DepthOrArraySize = 1;
+	rd.MipLevels = 1;
+	rd.SampleDesc.Count = 1;
+	rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+	ComPtr<ID3D12Resource> rb;
+	GapCheckHr(ctx.wrappedDevice->CreateCommittedResource(
+		&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+		nullptr, IID_PPV_ARGS(&rb)), "create buffer readback");
+
+	ctx.Reset();
+	if (currentState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition.pResource = buf;
+		b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		b.Transition.StateBefore = currentState;
+		b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		ctx.list->ResourceBarrier(1, &b);
+	}
+	ctx.list->CopyBufferRegion(rb.Get(), 0, buf, 0, bytes);
+	if (currentState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+		D3D12_RESOURCE_BARRIER b{};
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition.pResource = buf;
+		b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		b.Transition.StateAfter = currentState;
+		ctx.list->ResourceBarrier(1, &b);
+	}
+	ctx.SubmitAndWait();
+
+	void *mapped = nullptr;
+	GapCheckHr(rb->Map(0, nullptr, &mapped), "map buffer readback");
+	std::vector<uint32_t> out(count);
+	std::memcpy(out.data(), mapped, static_cast<size_t>(bytes));
+	const D3D12_RANGE empty{ 0, 0 };
+	rb->Unmap(0, &empty);
+	return out;
+}
+
 void TestG1D3D11On12Interop(IDXGIFactory4 *factory, ID3D12Device *device)
 {
 	(void)factory;
@@ -1101,6 +1151,478 @@ void TestG3ShaderOverrideAndRenderingParity(IDXGIFactory4 *factory, ID3D12Device
 	std::puts("PASS DX12 G3 [ShaderOverride] depth_filter/disable_scissor and [Rendering]/[Logging] global keys parity");
 }
 
+void TestG4CustomShaderRemainingParity(IDXGIFactory4 *factory, ID3D12Device *device)
+{
+	(void)factory;
+	GapGpuContext ctx(device);
+	const auto dir = std::filesystem::temp_directory_path() /
+		(L"dx12-g4-cs-rem-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+	std::error_code ec;
+	std::filesystem::create_directories(dir, ec);
+	GapRequire(!ec, "G4 create temp dir");
+	const auto iniPath = dir / L"d3dx.ini";
+
+	auto reloadIni = [&](const std::string &content, bool *outWarnings = nullptr, bool *outErrors = nullptr) {
+		std::ofstream(iniPath) << content;
+		GapRequire(DX12ModRuntimeLoad(iniPath.c_str(), nullptr, outWarnings, outErrors, DX12ModLoadReason::UserReload),
+			"G4 reload d3dx.ini");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	auto writeBlob = [](const std::filesystem::path &path, ID3DBlob *blob) {
+		std::ofstream out(path, std::ios::binary);
+		out.write(static_cast<const char *>(blob->GetBufferPointer()),
+			static_cast<std::streamsize>(blob->GetBufferSize()));
+	};
+
+	D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+	rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+	ComPtr<ID3DBlob> rsBlob, rsErr;
+	GapCheckHr(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr),
+		"G4 serialize empty RS");
+	ComPtr<ID3D12RootSignature> emptyRs;
+	GapCheckHr(ctx.wrappedDevice->CreateRootSignature(
+		0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(&emptyRs)),
+		"G4 create empty RS");
+
+	// Clockwise fullscreen triangle (front-facing when FrontCounterClockwise == FALSE), z = 0.25.
+	const char *kVsFront =
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+		"  return float4(p[id], 0.25, 1.0);\n"
+		"}\n";
+	// Counter-clockwise fullscreen triangle (back-facing when FrontCounterClockwise == FALSE), z = 0.25.
+	const char *kVsBack =
+		"float4 main(uint id : SV_VertexID) : SV_Position {\n"
+		"  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+		"  return float4(p[id], 0.25, 1.0);\n"
+		"}\n";
+	const char *kPsRed = "float4 main(float4 pos : SV_Position) : SV_Target { return float4(1,0,0,1); }\n";
+	const char *kPsGreen = "float4 main(float4 pos : SV_Position) : SV_Target { return float4(0,1,0,1); }\n";
+
+	ComPtr<ID3DBlob> vsFront = CompileGapHlsl(kVsFront, "main", "vs_5_0");
+	ComPtr<ID3DBlob> vsBack = CompileGapHlsl(kVsBack, "main", "vs_5_0");
+	ComPtr<ID3DBlob> psRed = CompileGapHlsl(kPsRed, "main", "ps_5_0");
+	ComPtr<ID3DBlob> psGreen = CompileGapHlsl(kPsGreen, "main", "ps_5_0");
+	const uint64_t psRedHash = DX12ModHashShaderBytecode(psRed->GetBufferPointer(), psRed->GetBufferSize());
+	GapRequire(psRedHash != 0, "G4 compute psRedHash");
+
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> rtvHeap;
+	GapCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)), "G4 rtvHeap");
+	const UINT rtvStep = ctx.wrappedDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+	const D3D12_CPU_DESCRIPTOR_HANDLE rtv1{ rtv0.ptr + rtvStep };
+
+	D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+	ComPtr<ID3D12DescriptorHeap> dsvHeap;
+	GapCheckHr(ctx.wrappedDevice->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)), "G4 dsvHeap");
+	const D3D12_CPU_DESCRIPTOR_HANDLE dsv0 = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+
+	ComPtr<ID3D12Resource> rt0 = CreateGapRenderTarget(ctx.wrappedDevice.Get(), 8, 8, rtv0);
+	ComPtr<ID3D12Resource> rt1 = CreateGapRenderTarget(ctx.wrappedDevice.Get(), 8, 8, rtv1);
+	ComPtr<ID3D12Resource> ds0 = CreateGapDepthStencil(ctx.wrappedDevice.Get(), 8, 8, dsv0);
+
+	const D3D12_VIEWPORT vp8{ 0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 1.0f };
+	const D3D12_RECT sc8{ 0, 0, 8, 8 };
+	const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	const float blue[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+
+	// Base PSO desc template.
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC baseDesc{};
+	baseDesc.pRootSignature = emptyRs.Get();
+	baseDesc.VS = { vsFront->GetBufferPointer(), vsFront->GetBufferSize() };
+	baseDesc.PS = { psRed->GetBufferPointer(), psRed->GetBufferSize() };
+	baseDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	baseDesc.SampleMask = UINT_MAX;
+	baseDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	baseDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	baseDesc.RasterizerState.DepthClipEnable = TRUE;
+	baseDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	baseDesc.NumRenderTargets = 1;
+	baseDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	baseDesc.SampleDesc.Count = 1;
+
+	// 1. rasterizer_state_merge = false resets caller CullMode=NONE to D3D default CullMode=BACK
+	{
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC backDesc = baseDesc;
+		backDesc.VS = { vsBack->GetBufferPointer(), vsBack->GetBufferSize() };
+		backDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		ComPtr<ID3D12PipelineState> psoBackNoCull;
+		GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&backDesc, IID_PPV_ARGS(&psoBackNoCull)),
+			"G4 create psoBackNoCull");
+
+		std::ostringstream ini;
+		ini << "[Constants]\nglobal $mode = 0\n"
+			<< "[ShaderOverrideRsMerge]\nhash = " << HexHash16Gap(psRedHash) << "\n"
+			<< "handling = skip\n"
+			<< "if $mode == 0\n  run = CustomShaderRsMergeTrue\nelse\n  run = CustomShaderRsMergeFalse\nendif\n"
+			<< "[CustomShaderRsMergeTrue]\nrasterizer_state_merge = true\ndepth_clip_enable = true\ndraw = from_caller\n"
+			<< "[CustomShaderRsMergeFalse]\nrasterizer_state_merge = false\ndepth_clip_enable = true\ndraw = from_caller\n";
+		reloadIni(ini.str());
+
+		// mode=0: rasterizer_state_merge = true preserves caller CullMode=NONE -> back-facing triangle renders RED.
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp8);
+		ctx.list->RSSetScissorRects(1, &sc8);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoBackNoCull.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		const auto pxTrue = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+		GapRequire(pxTrue[0] == 255 && pxTrue[1] == 0 && pxTrue[2] == 0,
+			"G4 rasterizer_state_merge=true preserved caller CullMode=NONE");
+
+		// Flip $mode = 1 -> rasterizer_state_merge = false resets CullMode to BACK -> back-facing triangle culled (BLACK).
+		std::string iniFalse = ini.str();
+		iniFalse.replace(iniFalse.find("global $mode = 0"), 16, "global $mode = 1");
+		reloadIni(iniFalse);
+
+		ctx.Reset();
+		ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+		ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+		ctx.list->RSSetViewports(1, &vp8);
+		ctx.list->RSSetScissorRects(1, &sc8);
+		ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+		ctx.list->SetPipelineState(psoBackNoCull.Get());
+		ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx.list->DrawInstanced(3, 1, 0, 0);
+		ctx.SubmitAndWait();
+		const auto pxFalse = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+		GapRequire(pxFalse[0] == 0 && pxFalse[1] == 0 && pxFalse[2] == 0,
+			"G4 rasterizer_state_merge=false reset caller CullMode=NONE to default BACK and culled back-facing triangle");
+	}
+
+	// 2. blend_state_merge = false resets caller additive blend to default opaque replacement
+	{
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC addDesc = baseDesc;
+		addDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
+		addDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+		addDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
+		addDesc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+		addDesc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+		addDesc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+		addDesc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+		ComPtr<ID3D12PipelineState> psoAdd;
+		GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&addDesc, IID_PPV_ARGS(&psoAdd)),
+			"G4 create psoAdd");
+
+		// blend_state_merge = true -> preserves additive blend: RED + BLUE = MAGENTA (255,0,255)
+		{
+			std::ostringstream ini;
+			ini << "[ShaderOverrideBlendTrue]\nhash = " << HexHash16Gap(psRedHash) << "\n"
+				<< "handling = skip\nrun = CustomShaderBlendTrue\n"
+				<< "[CustomShaderBlendTrue]\nblend_state_merge = true\nmask = all\ndraw = from_caller\n";
+			reloadIni(ini.str());
+
+			ctx.Reset();
+			ctx.list->ClearRenderTargetView(rtv0, blue, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+			ctx.list->RSSetViewports(1, &vp8);
+			ctx.list->RSSetScissorRects(1, &sc8);
+			ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+			ctx.list->SetPipelineState(psoAdd.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.SubmitAndWait();
+			const auto px = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+			GapRequire(px[0] == 255 && px[1] == 0 && px[2] == 255,
+				"G4 blend_state_merge=true preserved caller additive blend (magenta)");
+		}
+
+		// blend_state_merge = false -> resets BlendEnable to FALSE: RED overwrites BLUE -> pure RED (255,0,0)
+		{
+			std::ostringstream ini;
+			ini << "[ShaderOverrideBlendFalse]\nhash = " << HexHash16Gap(psRedHash) << "\n"
+				<< "handling = skip\nrun = CustomShaderBlendFalse\n"
+				<< "[CustomShaderBlendFalse]\nblend_state_merge = false\nmask = all\ndraw = from_caller\n";
+			reloadIni(ini.str());
+
+			ctx.Reset();
+			ctx.list->ClearRenderTargetView(rtv0, blue, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+			ctx.list->RSSetViewports(1, &vp8);
+			ctx.list->RSSetScissorRects(1, &sc8);
+			ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+			ctx.list->SetPipelineState(psoAdd.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.SubmitAndWait();
+			const auto px = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+			GapRequire(px[0] == 255 && px[1] == 0 && px[2] == 0,
+				"G4 blend_state_merge=false reset caller additive blend to default opaque (pure red)");
+		}
+	}
+
+	// 3. depth_stencil_state_merge = false resets caller DepthFunc=GREATER to default LESS
+	{
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC dsDesc = baseDesc;
+		dsDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+		dsDesc.DepthStencilState.DepthEnable = TRUE;
+		dsDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+		dsDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+		ComPtr<ID3D12PipelineState> psoDepthGreater;
+		GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&dsDesc, IID_PPV_ARGS(&psoDepthGreater)),
+			"G4 create psoDepthGreater");
+
+		// depth_stencil_state_merge = true: z=0.25 vs clear=0.5 fails GREATER -> stays BLACK.
+		{
+			std::ostringstream ini;
+			ini << "[ShaderOverrideDsTrue]\nhash = " << HexHash16Gap(psRedHash) << "\n"
+				<< "handling = skip\nrun = CustomShaderDsTrue\n"
+				<< "[CustomShaderDsTrue]\ndepth_stencil_state_merge = true\ndepth_write_mask = all\ndraw = from_caller\n";
+			reloadIni(ini.str());
+
+			ctx.Reset();
+			ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+			ctx.list->ClearDepthStencilView(dsv0, D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, &dsv0);
+			ctx.list->RSSetViewports(1, &vp8);
+			ctx.list->RSSetScissorRects(1, &sc8);
+			ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+			ctx.list->SetPipelineState(psoDepthGreater.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.SubmitAndWait();
+			const auto px = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+			GapRequire(px[0] == 0 && px[1] == 0 && px[2] == 0,
+				"G4 depth_stencil_state_merge=true preserved caller DepthFunc=GREATER (rejected z=0.25 < 0.5)");
+		}
+
+		// depth_stencil_state_merge = false: resets DepthFunc to default LESS -> z=0.25 < 0.5 passes -> RED.
+		{
+			std::ostringstream ini;
+			ini << "[ShaderOverrideDsFalse]\nhash = " << HexHash16Gap(psRedHash) << "\n"
+				<< "handling = skip\nrun = CustomShaderDsFalse\n"
+				<< "[CustomShaderDsFalse]\ndepth_stencil_state_merge = false\ndepth_write_mask = all\ndraw = from_caller\n";
+			reloadIni(ini.str());
+
+			ctx.Reset();
+			ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+			ctx.list->ClearDepthStencilView(dsv0, D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, &dsv0);
+			ctx.list->RSSetViewports(1, &vp8);
+			ctx.list->RSSetScissorRects(1, &sc8);
+			ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+			ctx.list->SetPipelineState(psoDepthGreater.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.SubmitAndWait();
+			const auto px = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+			GapRequire(px[0] == 255 && px[1] == 0 && px[2] == 0,
+				"G4 depth_stencil_state_merge=false reset DepthFunc to LESS (passed z=0.25 < 0.5 -> red)");
+		}
+	}
+
+	// 4. [CustomShader] flags = ... (warnings_are_errors rejects warning shader; same file with optimization_level0 succeeds)
+	{
+		ComPtr<ID3D12PipelineState> psoBase;
+		GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&baseDesc, IID_PPV_ARGS(&psoBase)),
+			"G4 create psoBase");
+
+		// Implicit float4->float2 truncation emits compiler warning in both FXC (X3206) and DXC.
+		const auto warnPsPath = dir / L"warn_ps.hlsl";
+		std::ofstream(warnPsPath) <<
+			"float4 main(float4 pos : SV_Position) : SV_Target {\n"
+			"  float4 v = float4(0.0, 1.0, 0.0, 1.0);\n"
+			"  float2 t = v;\n"
+			"  return float4(t.x, t.y, 0.0, 1.0);\n"
+			"}\n";
+
+		// 4a: flags = warnings_are_errors -> compile fails -> custom draw skipped -> rt0 stays BLACK.
+		{
+			bool hasWarnings = false;
+			std::ostringstream ini;
+			ini << "[ShaderOverrideFlagErr]\nhash = " << HexHash16Gap(psRedHash) << "\n"
+				<< "handling = skip\nrun = CustomShaderWarnErr\n"
+				<< "[CustomShaderWarnErr]\nscope = caller\nps = warn_ps.hlsl\n"
+				<< "flags = warnings_are_errors\ndraw = from_caller\n";
+			reloadIni(ini.str(), &hasWarnings);
+			GapRequire(!hasWarnings, "G4 flags=warnings_are_errors parsed without INI warnings");
+
+			ctx.Reset();
+			ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+			ctx.list->RSSetViewports(1, &vp8);
+			ctx.list->RSSetScissorRects(1, &sc8);
+			ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+			ctx.list->SetPipelineState(psoBase.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.SubmitAndWait();
+			const auto px = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+			GapRequire(px[0] == 0 && px[1] == 0 && px[2] == 0,
+				"G4 flags=warnings_are_errors rejected shader with implicit truncation warning");
+		}
+
+		// 4b: SAME warn_ps.hlsl with flags = optimization_level0 pack_matrix_row_major all_resources_bound
+		// -> distinct CacheKey -> compiles and renders GREEN!
+		{
+			bool hasWarnings = false;
+			std::ostringstream ini;
+			ini << "[ShaderOverrideFlagOk]\nhash = " << HexHash16Gap(psRedHash) << "\n"
+				<< "handling = skip\nrun = CustomShaderWarnOk\n"
+				<< "[CustomShaderWarnOk]\nscope = caller\nps = warn_ps.hlsl\n"
+				<< "flags = optimization_level0 pack_matrix_row_major all_resources_bound\n"
+				<< "draw = from_caller\n";
+			reloadIni(ini.str(), &hasWarnings);
+			GapRequire(!hasWarnings, "G4 multi-token flags parsed without INI warnings");
+
+			ctx.Reset();
+			ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+			ctx.list->RSSetViewports(1, &vp8);
+			ctx.list->RSSetScissorRects(1, &sc8);
+			ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+			ctx.list->SetPipelineState(psoBase.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.SubmitAndWait();
+			const auto px = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+			GapRequire(px[0] == 0 && px[1] == 255 && px[2] == 0,
+				"G4 same HLSL file with flags=optimization_level0 compiled under separate cache key and rendered green");
+
+			// Also verify SM6 DXC flag forwarding (-WX failure vs -res-may-alias -all-resources-bound -O0 success).
+			std::wstring dxcErr;
+			const auto sm6WarnErr = Bunny::DX12CustomShaderCompile::CompileStage(
+				warnPsPath.wstring(), 4, &dxcErr, Bunny::DX12CustomShaderCompileFlags::WarningsAreErrors);
+			GapRequire(!sm6WarnErr, "G4 DXC SM6 flags=warnings_are_errors (-WX) rejected warning shader");
+			const auto sm6Ok = Bunny::DX12CustomShaderCompile::CompileStage(
+				warnPsPath.wstring(), 4, &dxcErr,
+				Bunny::DX12CustomShaderCompileFlags::OptimizationLevel0 |
+				Bunny::DX12CustomShaderCompileFlags::PackMatrixRowMajor |
+				Bunny::DX12CustomShaderCompileFlags::ResourcesMayAlias |
+				Bunny::DX12CustomShaderCompileFlags::AllResourcesBound);
+			GapRequire(static_cast<bool>(sm6Ok),
+				"G4 DXC SM6 flags=(-O0 -Zpr -res-may-alias -all-resources-bound) compiled under separate cache key");
+		}
+
+		// 4c: Invalid flag token reports INI warning cleanly; optimization_level1 (bit 0) parses cleanly.
+		{
+			bool hasWarnings = false;
+			reloadIni("[CustomShaderBadFlag]\nflags = invalid_flag_token_xyz\n", &hasWarnings);
+			GapRequire(hasWarnings, "G4 unrecognized flags token produced INI warning");
+			hasWarnings = false;
+			reloadIni("[CustomShaderOpt1]\nflags = optimization_level1\n", &hasWarnings);
+			GapRequire(!hasWarnings, "G4 flags=optimization_level1 parsed cleanly without warnings");
+		}
+	}
+
+	// 5. [CustomShader] so_stride = 32 + so_rasterized_stream = no_rasterized_stream and 0
+	{
+		ComPtr<ID3D12PipelineState> psoBase;
+		GapCheckHr(ctx.wrappedDevice->CreateGraphicsPipelineState(&baseDesc, IID_PPV_ARGS(&psoBase)),
+			"G4 create psoBase for SO");
+
+		ComPtr<ID3DBlob> soVs = CompileGapHlsl(
+			"struct V { float4 pos : SV_Position; float4 data : TEXCOORD0; };\n"
+			"V main(uint id : SV_VertexID) {\n"
+			"  float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };\n"
+			"  V o; o.pos = float4(p[id], 0.5, 1.0);\n"
+			"  o.data = float4(10.0 + id, 20.0 + id, 30.0 + id, 40.0 + id);\n"
+			"  return o;\n"
+			"}\n", "main", "vs_5_0");
+		writeBlob(dir / L"g4_so_vs.cso", soVs.Get());
+		writeBlob(dir / L"g4_ps_green.cso", psGreen.Get());
+
+		// 5a: so_stride = 32 + so_rasterized_stream = no_rasterized_stream (even with ps = g4_ps_green.cso!)
+		{
+			std::ostringstream ini;
+			ini << "[ResourceG4SoNoRaster]\ntype = RWBuffer\nformat = R32_FLOAT\narray = 24\n"
+				<< "[ShaderOverrideSoNoRaster]\nhash = " << HexHash16Gap(psRedHash) << "\n"
+				<< "handling = skip\nrun = CustomShaderG4SoNoRaster\n"
+				<< "[CustomShaderG4SoNoRaster]\nvs = g4_so_vs.cso\nps = g4_ps_green.cso\n"
+				<< "so_decl = 0:TEXCOORD0.xyzw\nso_stride = 32\nso_rasterized_stream = no_rasterized_stream\n"
+				<< "so0 = ResourceG4SoNoRaster\ndraw = 3, 0\n";
+			reloadIni(ini.str());
+
+			ctx.Reset();
+			ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+			ctx.list->RSSetViewports(1, &vp8);
+			ctx.list->RSSetScissorRects(1, &sc8);
+			ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+			ctx.list->SetPipelineState(psoBase.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.SubmitAndWait();
+
+			const auto px = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+			GapRequire(px[0] == 0 && px[1] == 0 && px[2] == 0,
+				"G4 so_rasterized_stream=no_rasterized_stream disabled pixel rasterization even with ps specified");
+
+			ComPtr<ID3D12Resource> soBuf, soCounter;
+			UINT64 soBytes = 0;
+			D3D12_RESOURCE_STATES soState = D3D12_RESOURCE_STATE_COMMON;
+			GapRequire(DX12EnsureNamedStreamOutputBuffer(ctx.wrappedDevice.Get(), L"ResourceG4SoNoRaster",
+				soBuf, soCounter, soBytes, soState) && soBuf, "G4 acquire ResourceG4SoNoRaster");
+			const auto words = ReadGapBufferUints(ctx, soBuf.Get(), soState, 20);
+			auto asFloat = [&](size_t idx) {
+				float f = 0.0f;
+				std::memcpy(&f, &words[idx], sizeof(float));
+				return f;
+			};
+			GapRequire(asFloat(0) == 10.0f && asFloat(3) == 40.0f &&
+				words[4] == 0 && words[7] == 0 &&
+				asFloat(8) == 11.0f && asFloat(11) == 41.0f &&
+				asFloat(16) == 12.0f && asFloat(19) == 42.0f,
+				"G4 so_stride=32 wrote vertices at 32-byte stride with zeroed 16-byte padding");
+		}
+
+		// 5b: so_stride = 32 + so_rasterized_stream = 0 -> BOTH 32-byte SO output AND green rasterization!
+		{
+			std::ostringstream ini;
+			ini << "[ResourceG4SoRaster0]\ntype = RWBuffer\nformat = R32_FLOAT\narray = 24\n"
+				<< "[ShaderOverrideSoRaster0]\nhash = " << HexHash16Gap(psRedHash) << "\n"
+				<< "handling = skip\nrun = CustomShaderG4SoRaster0\n"
+				<< "[CustomShaderG4SoRaster0]\nvs = g4_so_vs.cso\nps = g4_ps_green.cso\n"
+				<< "so_decl = 0:TEXCOORD0.xyzw\nso_stride = 32\nso_rasterized_stream = 0\n"
+				<< "so0 = ResourceG4SoRaster0\ndraw = 3, 0\n";
+			reloadIni(ini.str());
+
+			ctx.Reset();
+			ctx.list->ClearRenderTargetView(rtv0, black, 0, nullptr);
+			ctx.list->OMSetRenderTargets(1, &rtv0, FALSE, nullptr);
+			ctx.list->RSSetViewports(1, &vp8);
+			ctx.list->RSSetScissorRects(1, &sc8);
+			ctx.list->SetGraphicsRootSignature(emptyRs.Get());
+			ctx.list->SetPipelineState(psoBase.Get());
+			ctx.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx.list->DrawInstanced(3, 1, 0, 0);
+			ctx.SubmitAndWait();
+
+			const auto px = ReadRgba8Pixel(ctx, rt0.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 4, 4);
+			GapRequire(px[0] == 0 && px[1] == 255 && px[2] == 0,
+				"G4 so_rasterized_stream=0 rasterized green pixels alongside stream output");
+
+			ComPtr<ID3D12Resource> soBuf, soCounter;
+			UINT64 soBytes = 0;
+			D3D12_RESOURCE_STATES soState = D3D12_RESOURCE_STATE_COMMON;
+			GapRequire(DX12EnsureNamedStreamOutputBuffer(ctx.wrappedDevice.Get(), L"ResourceG4SoRaster0",
+				soBuf, soCounter, soBytes, soState) && soBuf, "G4 acquire ResourceG4SoRaster0");
+			const auto words = ReadGapBufferUints(ctx, soBuf.Get(), soState, 20);
+			auto asFloat = [&](size_t idx) {
+				float f = 0.0f;
+				std::memcpy(&f, &words[idx], sizeof(float));
+				return f;
+			};
+			GapRequire(asFloat(0) == 10.0f && asFloat(3) == 40.0f &&
+				words[4] == 0 && words[7] == 0 &&
+				asFloat(8) == 11.0f && asFloat(11) == 41.0f &&
+				asFloat(16) == 12.0f && asFloat(19) == 42.0f,
+				"G4 so_stride=32 + so_rasterized_stream=0 captured exact 32-byte-strided GPU vertices");
+		}
+	}
+
+	reloadIni("[Constants]\n");
+	ctx.DumpDebugMessages();
+	GapRequire(ctx.debugErrorCount == 0, "G4 zero D3D12 Debug Layer errors across [CustomShader] merge/flags/SO tests");
+	std::filesystem::remove_all(dir, ec);
+	std::puts("PASS DX12 G4 [CustomShader] explicit *_state_merge, flags, so_stride, and so_rasterized_stream parity");
+}
+
 } // namespace
 
 bool RunDx12ParityGapAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID3D12Device *device)
@@ -1115,6 +1637,10 @@ bool RunDx12ParityGapAuditFlag(int argc, char **argv, IDXGIFactory4 *factory, ID
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--shader-override-rendering-parity") == 0) {
 		TestG3ShaderOverrideAndRenderingParity(factory, device);
+		return true;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--customshader-remaining-parity") == 0) {
+		TestG4CustomShaderRemainingParity(factory, device);
 		return true;
 	}
 	return false;

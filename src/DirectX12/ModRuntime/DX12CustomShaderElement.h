@@ -127,6 +127,39 @@ struct DX12CustomShaderStencilFace {
 	unsigned char comparison, pass, depthFail, stencilFail;
 };
 
+struct DX12CustomShaderCompileFlagEntry
+{
+	const wchar_t *name;
+	uint32_t bit;
+};
+
+constexpr uint32_t kDX12StreamOutputNoRasterizedStream = 0xffffffffu;
+
+namespace DX12CustomShaderCompileFlags {
+constexpr uint32_t Debug = 1u << 0;
+constexpr uint32_t SkipValidation = 1u << 1;
+constexpr uint32_t SkipOptimization = 1u << 2;
+constexpr uint32_t PackMatrixRowMajor = 1u << 3;
+constexpr uint32_t PackMatrixColumnMajor = 1u << 4;
+constexpr uint32_t PartialPrecision = 1u << 5;
+constexpr uint32_t ForceVsSoftwareNoOpt = 1u << 6;
+constexpr uint32_t ForcePsSoftwareNoOpt = 1u << 7;
+constexpr uint32_t NoPreshader = 1u << 8;
+constexpr uint32_t AvoidFlowControl = 1u << 9;
+constexpr uint32_t PreferFlowControl = 1u << 10;
+constexpr uint32_t EnableStrictness = 1u << 11;
+constexpr uint32_t EnableBackwardsCompatibility = 1u << 12;
+constexpr uint32_t IeeeStrictness = 1u << 13;
+constexpr uint32_t OptimizationLevel0 = 1u << 14;
+constexpr uint32_t OptimizationLevel1 = 0u;
+constexpr uint32_t OptimizationLevel2 = (1u << 14) | (1u << 15);
+constexpr uint32_t OptimizationLevel3 = 1u << 15;
+constexpr uint32_t WarningsAreErrors = 1u << 18;
+constexpr uint32_t ResourcesMayAlias = 1u << 19;
+constexpr uint32_t EnableUnboundedDescriptorTables = 1u << 20;
+constexpr uint32_t AllResourcesBound = 1u << 21;
+} // namespace DX12CustomShaderCompileFlags
+
 class DX12CustomShaderElementSpec
 {
 public:
@@ -155,7 +188,7 @@ public:
 	std::optional<bool> multisampleEnable;
 	std::optional<bool> antialiasedLineEnable;
 	std::optional<bool> scissorEnable;
-	bool rasterizerStateMerge = false;
+	std::optional<bool> rasterizerStateMerge;
 	std::optional<int> depthBias;
 	std::optional<float> depthBiasClamp;
 	std::optional<float> slopeScaledDepthBias;
@@ -180,8 +213,8 @@ public:
 	bool blendDisabled = false; // "blend = disable"
 	bool hasAlphaBlend = false;
 	std::optional<bool> independentBlendEnable;
-	bool blendStateMerge = false;
-	bool depthStencilStateMerge = false;
+	std::optional<bool> blendStateMerge;
+	std::optional<bool> depthStencilStateMerge;
 	std::optional<bool> alphaToCoverage;
 	bool callerGraphics = false;
 	bool localComputeIniParams = false;
@@ -191,8 +224,18 @@ public:
 	std::optional<unsigned> sampleMask;
 	DX12CustomShaderSamplerMode samplerMode = DX12CustomShaderSamplerMode::Default;
 	bool hasSamplerOverride = false;
+	std::optional<uint32_t> compileFlags;
 	std::wstring streamOutputDecl;
+	std::array<uint32_t, 4> streamOutputStrides{};
+	uint32_t streamOutputStrideCount = 0;
+	std::optional<uint32_t> streamOutputRasterizedStream;
 	bool hasStreamOutputAssignment = false;
+
+	bool HasStreamOutputConfig() const
+	{
+		return hasStreamOutputAssignment || !streamOutputDecl.empty() ||
+			streamOutputStrideCount > 0 || streamOutputRasterizedStream.has_value();
+	}
 
 	// Every render-state line in key order (blend/cull/topology/depth/...),
 	// kept verbatim so later pipeline keys (depth/stencil/sampler...) can be
@@ -378,12 +421,9 @@ public:
 		out->multisampleEnable = readBool(L"multisample_enable");
 		out->antialiasedLineEnable = readBool(L"antialiased_line_enable");
 		out->scissorEnable = readBool(L"scissor_enable");
-		if (const auto merge = readBool(L"rasterizer_state_merge"))
-			out->rasterizerStateMerge = *merge;
-		if (const auto merge = readBool(L"blend_state_merge"))
-			out->blendStateMerge = *merge;
-		if (const auto merge = readBool(L"depth_stencil_state_merge"))
-			out->depthStencilStateMerge = *merge;
+		out->rasterizerStateMerge = readBool(L"rasterizer_state_merge");
+		out->blendStateMerge = readBool(L"blend_state_merge");
+		out->depthStencilStateMerge = readBool(L"depth_stencil_state_merge");
 		if (const auto indep = readBool(L"independent_blend_enable"))
 			out->independentBlendEnable = *indep;
 		// Bare DX11-style depth/stencil shorthand if depth_enable/stencil_enable not set.
@@ -417,6 +457,9 @@ public:
 			out->samplerMode = DX12CustomShaderSamplerMode::Anisotropic;
 			out->hasSamplerOverride = true;
 		}
+		const auto flagsLine = firstSetting(L"flags");
+		if (flagsLine != out->stateLines.end())
+			out->compileFlags = ParseCompileFlags(config, flagsLine->second, context);
 		const auto soLine = firstSetting(L"so_decl");
 		if (soLine != out->stateLines.end())
 			out->streamOutputDecl = soLine->second;
@@ -425,17 +468,26 @@ public:
 			if (soAlt != out->stateLines.end())
 				out->streamOutputDecl = soAlt->second;
 		}
-		if (out->rasterizerStateMerge || out->blendStateMerge || out->depthStencilStateMerge ||
-			(out->scissorEnable.has_value() && !out->hasStage[0] && !out->hasStage[1] &&
-			 !out->hasStage[2] && !out->hasStage[3] && !out->hasStage[4] && !out->hasStage[5]))
+		const auto soStrideLine = firstSetting(L"so_stride");
+		if (soStrideLine != out->stateLines.end())
+			ParseStreamOutputStrides(config, soStrideLine->second, out, context);
+		const auto soRasterLine = firstSetting(L"so_rasterized_stream");
+		if (soRasterLine != out->stateLines.end())
+			out->streamOutputRasterizedStream = ParseStreamOutputRasterizedStream(config, soRasterLine->second, out->iniNamespace, context);
+		const bool anyStage = out->hasStage[0] || out->hasStage[1] || out->hasStage[2] ||
+			out->hasStage[3] || out->hasStage[4] || out->hasStage[5];
+		const bool anyMergeTrue = out->rasterizerStateMerge.value_or(false) ||
+			out->blendStateMerge.value_or(false) || out->depthStencilStateMerge.value_or(false);
+		const bool anyMergeExplicit = out->rasterizerStateMerge.has_value() ||
+			out->blendStateMerge.has_value() || out->depthStencilStateMerge.has_value();
+		if (anyMergeTrue || ((anyMergeExplicit || out->scissorEnable.has_value()) && !anyStage))
 			out->callerGraphics = true;
 		return anyState || out->hasFill || out->hasCull || out->hasFrontDirection ||
 			out->alphaToCoverage.has_value() || out->scissorEnable.has_value() ||
-			out->rasterizerStateMerge || out->blendStateMerge || out->depthStencilStateMerge ||
+			anyMergeExplicit || out->compileFlags.has_value() ||
 			out->allWriteMask.has_value() || out->rtBlendOverrideMask != 0 ||
-			out->hasSamplerOverride || !out->streamOutputDecl.empty() ||
-			out->depthEnable.has_value() || out->stencilEnable.has_value() ||
-			out->hasStreamOutputAssignment;
+			out->hasSamplerOverride || out->HasStreamOutputConfig() ||
+			out->depthEnable.has_value() || out->stencilEnable.has_value();
 	}
 
 	static void AddToRegistry(const CommandListConfig &config,
@@ -467,6 +519,131 @@ public:
 	// State text parsing (token names are case insensitive, no D3D11_/D3D12_
 	// prefixes; matches the DX11 IniHandler token tables exactly).
 	// -------------------------------------------------------------------
+
+	static std::optional<uint32_t> ParseCompileFlags(
+		const CommandListConfig &config, const std::wstring &raw, const IniNumericParseContext &context)
+	{
+		static constexpr DX12CustomShaderCompileFlagEntry kFlags[] = {
+			{ L"debug", DX12CustomShaderCompileFlags::Debug },
+			{ L"skip_validation", DX12CustomShaderCompileFlags::SkipValidation },
+			{ L"skip_optimization", DX12CustomShaderCompileFlags::SkipOptimization },
+			{ L"pack_matrix_row_major", DX12CustomShaderCompileFlags::PackMatrixRowMajor },
+			{ L"pack_matrix_column_major", DX12CustomShaderCompileFlags::PackMatrixColumnMajor },
+			{ L"partial_precision", DX12CustomShaderCompileFlags::PartialPrecision },
+			{ L"force_vs_software_no_opt", DX12CustomShaderCompileFlags::ForceVsSoftwareNoOpt },
+			{ L"force_ps_software_no_opt", DX12CustomShaderCompileFlags::ForcePsSoftwareNoOpt },
+			{ L"no_preshader", DX12CustomShaderCompileFlags::NoPreshader },
+			{ L"avoid_flow_control", DX12CustomShaderCompileFlags::AvoidFlowControl },
+			{ L"prefer_flow_control", DX12CustomShaderCompileFlags::PreferFlowControl },
+			{ L"enable_strictness", DX12CustomShaderCompileFlags::EnableStrictness },
+			{ L"enable_backwards_compatibility", DX12CustomShaderCompileFlags::EnableBackwardsCompatibility },
+			{ L"ieee_strictness", DX12CustomShaderCompileFlags::IeeeStrictness },
+			{ L"optimization_level0", DX12CustomShaderCompileFlags::OptimizationLevel0 },
+			{ L"optimization_level1", DX12CustomShaderCompileFlags::OptimizationLevel1 },
+			{ L"optimization_level2", DX12CustomShaderCompileFlags::OptimizationLevel2 },
+			{ L"optimization_level3", DX12CustomShaderCompileFlags::OptimizationLevel3 },
+			{ L"warnings_are_errors", DX12CustomShaderCompileFlags::WarningsAreErrors },
+			{ L"resources_may_alias", DX12CustomShaderCompileFlags::ResourcesMayAlias },
+			{ L"enable_unbounded_descriptor_tables", DX12CustomShaderCompileFlags::EnableUnboundedDescriptorTables },
+			{ L"all_resources_bound", DX12CustomShaderCompileFlags::AllResourcesBound },
+		};
+		uint32_t mask = 0;
+		bool anyValid = false;
+		size_t pos = 0;
+		while (pos < raw.size()) {
+			while (pos < raw.size() && (iswspace(raw[pos]) || raw[pos] == L',' || raw[pos] == L'|'))
+				++pos;
+			if (pos >= raw.size())
+				break;
+			const size_t start = pos;
+			while (pos < raw.size() && !iswspace(raw[pos]) && raw[pos] != L',' && raw[pos] != L'|')
+				++pos;
+			std::wstring token = MigotoIniCommandListUtils::ToLower(raw.substr(start, pos - start));
+			if (token.starts_with(L"d3dcompile_"))
+				token.erase(0, 11);
+			bool matched = false;
+			for (const auto &entry : kFlags) {
+				if (token == entry.name) {
+					mask |= entry.bit;
+					matched = true;
+					anyValid = true;
+					break;
+				}
+			}
+			if (!matched && context.warnings) {
+				context.warnings->push_back(config.sourcePath + L" [" + config.section +
+					L"] unrecognized flags token: " + raw.substr(start, pos - start));
+			}
+		}
+		if (!anyValid)
+			return std::nullopt;
+		return mask;
+	}
+
+	static void ParseStreamOutputStrides(
+		const CommandListConfig &config, const std::wstring &raw,
+		DX12CustomShaderElementSpec *out, const IniNumericParseContext &context)
+	{
+		if (!out)
+			return;
+		size_t pos = 0;
+		uint32_t count = 0;
+		while (pos < raw.size()) {
+			while (pos < raw.size() && (iswspace(raw[pos]) || raw[pos] == L',' || raw[pos] == L';'))
+				++pos;
+			if (pos >= raw.size())
+				break;
+			const size_t start = pos;
+			while (pos < raw.size() && raw[pos] != L',' && raw[pos] != L';' && !iswspace(raw[pos]))
+				++pos;
+			const std::wstring token = IniDocumentText::Trim(raw.substr(start, pos - start));
+			if (token.empty())
+				continue;
+			if (count >= 4) {
+				if (context.warnings) {
+					context.warnings->push_back(config.sourcePath + L" [" + config.section +
+						L"] so_stride supports at most 4 buffer strides");
+				}
+				break;
+			}
+			const auto parsed = MigotoCommandVmUtils::ReadStaticIniInteger(
+				MigotoIniCommandListUtils::ToLower(token), out->iniNamespace, context.huntingMode, context.declarations);
+			if (!parsed || *parsed < 0 || *parsed > 2048) {
+				if (context.warnings) {
+					context.warnings->push_back(config.sourcePath + L" [" + config.section +
+						L"] invalid so_stride=" + token);
+				}
+				return;
+			}
+			out->streamOutputStrides[count++] = static_cast<uint32_t>(*parsed);
+		}
+		out->streamOutputStrideCount = count;
+	}
+
+	static std::optional<uint32_t> ParseStreamOutputRasterizedStream(
+		const CommandListConfig &config, const std::wstring &raw,
+		const std::wstring &iniNamespace, const IniNumericParseContext &context)
+	{
+		const std::wstring lowered = MigotoIniCommandListUtils::ToLower(IniDocumentText::Trim(raw));
+		if (lowered.empty())
+			return std::nullopt;
+		if (lowered == L"no_rasterized_stream" || lowered == L"none" ||
+			lowered == L"d3d11_so_no_rasterized_stream" || lowered == L"d3d12_so_no_rasterized_stream" ||
+			lowered == L"0xffffffff" || lowered == L"-1")
+			return kDX12StreamOutputNoRasterizedStream;
+		if (const auto parsed = MigotoCommandVmUtils::ReadStaticIniInteger(
+				lowered, iniNamespace, context.huntingMode, context.declarations)) {
+			if (*parsed >= 0 && *parsed <= 3)
+				return static_cast<uint32_t>(*parsed);
+			if (*parsed < 0)
+				return kDX12StreamOutputNoRasterizedStream;
+		}
+		if (context.warnings) {
+			context.warnings->push_back(config.sourcePath + L" [" + config.section +
+				L"] invalid so_rasterized_stream=" + raw);
+		}
+		return std::nullopt;
+	}
 
 	static bool ParseBlendOpToken(const std::wstring &token, DX12CustomShaderBlendOp *out)
 	{

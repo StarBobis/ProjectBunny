@@ -4014,8 +4014,7 @@ bool DX12ModRuntimeLoad(
 		[](const auto &set) { return !set.empty(); });
 	const bool hasAnyStreamOutput = std::any_of(gCustomShaderElements.begin(), gCustomShaderElements.end(),
 		[](const auto &entry) {
-			return !entry.second.hasStage[5] &&
-				(entry.second.hasStreamOutputAssignment || !entry.second.streamOutputDecl.empty());
+			return !entry.second.hasStage[5] && entry.second.HasStreamOutputConfig();
 		});
 	DX12HotPathState::augmentedRootActive.store(hasAnyShaderFix || hasAnyStreamOutput, std::memory_order_release);
 	const bool verboseOverlay = huntingKeys.verboseOverlay;
