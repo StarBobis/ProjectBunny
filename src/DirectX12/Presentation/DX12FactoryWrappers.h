@@ -677,8 +677,8 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 			}
 
 			HRESULT hr = mSwapChain->QueryInterface(riid, ppvObject);
-			if (SUCCEEDED(hr))
-				DX12Wrapper::WrapDXGISwapChainResult(riid, ppvObject);
+			if (SUCCEEDED(hr) && !DX12Wrapper::WrapDXGISwapChainResult(riid, ppvObject))
+				TryWrapKnownD3D12Result(riid, ppvObject);
 			return hr;
 		}
 
@@ -1077,6 +1077,94 @@ class FactoryWrapper final : public IDXGIFactory7, public WrapperBase
 		IDXGISwapChain2 *mSwapChain2 = nullptr;
 		IDXGISwapChain3 *mSwapChain3 = nullptr;
 		IDXGISwapChain4 *mSwapChain4 = nullptr;
+	};
+
+	class SwapChainAssistantWrapper final : public ID3D12SwapChainAssistant, public WrapperBase
+	{
+	public:
+		explicit SwapChainAssistantWrapper(ID3D12SwapChainAssistant *assistant)
+			: WrapperBase(assistant, false)
+		{
+			mAssistant = assistant;
+			RegisterWrapperPointer(static_cast<ID3D12SwapChainAssistant*>(this));
+			DX12_LOG("DX12Wrapper",
+				"kind=swap_chain_assistant,stage=create,wrapper=%p,object=%p",
+				this, assistant);
+		}
+
+		void *GetAuxiliaryWrapperInterface(REFIID riid)
+		{
+			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
+				IsEqualIID(riid, __uuidof(ID3D12SwapChainAssistant)))
+				return static_cast<ID3D12SwapChainAssistant*>(this);
+			return nullptr;
+		}
+
+		HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override
+		{
+			if (!ppvObject)
+				return E_POINTER;
+			*ppvObject = nullptr;
+
+			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
+				IsSupportedWrapperIid(mAssistant, riid, IsD3D12SwapChainAssistantIid)) {
+				*ppvObject = static_cast<ID3D12SwapChainAssistant*>(this);
+				AddRef();
+				return S_OK;
+			}
+
+			HRESULT hr = mAssistant->QueryInterface(riid, ppvObject);
+			if (SUCCEEDED(hr) && !DX12Wrapper::WrapDXGISwapChainResult(riid, ppvObject))
+				TryWrapKnownD3D12Result(riid, ppvObject);
+			return hr;
+		}
+
+		ULONG STDMETHODCALLTYPE AddRef() override
+		{
+			return static_cast<ULONG>(++mRefCount);
+		}
+
+		ULONG STDMETHODCALLTYPE Release() override
+		{
+			return ReleaseWithRegistry(mRefCount);
+		}
+
+		LUID STDMETHODCALLTYPE GetLUID() override
+		{
+			return mAssistant->GetLUID();
+		}
+
+		HRESULT STDMETHODCALLTYPE GetSwapChainObject(REFIID riid, void **ppv) override
+		{
+			HRESULT hr = mAssistant->GetSwapChainObject(riid, ppv);
+			if (SUCCEEDED(hr) && ppv && *ppv && !DX12Wrapper::WrapDXGISwapChainResult(riid, ppv))
+				TryWrapKnownD3D12Result(riid, ppv);
+			return hr;
+		}
+
+		HRESULT STDMETHODCALLTYPE GetCurrentResourceAndCommandQueue(
+			REFIID riidResource, void **ppvResource,
+			REFIID riidQueue, void **ppvQueue) override
+		{
+			HRESULT hr = mAssistant->GetCurrentResourceAndCommandQueue(
+				riidResource, ppvResource, riidQueue, ppvQueue);
+			if (SUCCEEDED(hr)) {
+				if (ppvResource && *ppvResource)
+					DX12Wrapper::WrapD3D12ResourceResult(riidResource, ppvResource);
+				if (ppvQueue && *ppvQueue)
+					DX12Wrapper::WrapD3D12DeviceResult(riidQueue, ppvQueue);
+			}
+			return hr;
+		}
+
+		HRESULT STDMETHODCALLTYPE InsertImplicitSync() override
+		{
+			return mAssistant->InsertImplicitSync();
+		}
+
+	public:
+		std::atomic<long> mRefCount{1};
+		ID3D12SwapChainAssistant *mAssistant = nullptr;
 	};
 
 

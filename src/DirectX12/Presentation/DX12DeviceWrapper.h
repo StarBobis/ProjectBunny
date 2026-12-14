@@ -68,18 +68,18 @@ class DeviceWrapper
 
 		static bool TryWrapCommandAllocator(REFIID riid, void **object)
 		{
-			if (!IsD3D12CommandAllocatorIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12CommandAllocatorWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<CommandAllocatorWrapper, ID3D12CommandAllocator>(
 				riid, object,
-				[](CommandAllocatorWrapper *wrapper, REFIID) {
-					return static_cast<ID3D12CommandAllocator*>(wrapper);
+				[](CommandAllocatorWrapper *wrapper, REFIID interfaceIid) {
+					return wrapper->GetCommandAllocatorWrapperInterface(interfaceIid);
 				});
 		}
 
 		static bool TryWrapFence(REFIID riid, void **object)
 		{
-			if (!IsD3D12FenceIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12FenceWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<FenceWrapper, ID3D12Fence>(
 				riid, object,
@@ -90,7 +90,7 @@ class DeviceWrapper
 
 		static bool TryWrapDescriptorHeap(REFIID riid, void **object)
 		{
-			if (!IsD3D12DescriptorHeapIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12DescriptorHeapWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<DescriptorHeapWrapper, ID3D12DescriptorHeap>(
 				riid, object,
@@ -101,7 +101,7 @@ class DeviceWrapper
 
 		static bool TryWrapResource(REFIID riid, void **object)
 		{
-			if (!IsD3D12ResourceIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12ResourceWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<ResourceWrapper, ID3D12Resource>(
 				riid, object,
@@ -112,18 +112,18 @@ class DeviceWrapper
 
 		static bool TryWrapCommandQueue(REFIID riid, void **object)
 		{
-			if (!IsD3D12CommandQueueIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12CommandQueueWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<CommandQueueWrapper, ID3D12CommandQueue>(
 				riid, object,
-				[](CommandQueueWrapper *wrapper, REFIID) {
-					return static_cast<ID3D12CommandQueue*>(wrapper);
+				[](CommandQueueWrapper *wrapper, REFIID interfaceIid) {
+					return wrapper->GetCommandQueueWrapperInterface(interfaceIid);
 				});
 		}
 
 		static bool TryWrapGraphicsCommandList(REFIID riid, void **object)
 		{
-			if (!IsD3D12GraphicsCommandListIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12GraphicsCommandListWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<GraphicsCommandListWrapper, ID3D12GraphicsCommandList>(
 				riid, object,
@@ -134,7 +134,7 @@ class DeviceWrapper
 
 		static bool TryWrapHeap(REFIID riid, void **object)
 		{
-			if (!IsD3D12HeapIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12HeapWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<HeapWrapper, ID3D12Heap>(
 				riid, object,
@@ -145,7 +145,7 @@ class DeviceWrapper
 
 		static bool TryWrapPipelineState(REFIID riid, void **object)
 		{
-			if (!IsD3D12PipelineStateIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12PipelineStateWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<PipelineStateWrapper, ID3D12PipelineState>(
 				riid, object,
@@ -156,7 +156,7 @@ class DeviceWrapper
 
 		static bool TryWrapRootSignature(REFIID riid, void **object)
 		{
-			if (!IsD3D12RootSignatureIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12RootSignatureWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<RootSignatureWrapper, ID3D12RootSignature>(
 				riid, object,
@@ -167,7 +167,7 @@ class DeviceWrapper
 
 		static bool TryWrapQueryHeap(REFIID riid, void **object)
 		{
-			if (!IsD3D12QueryHeapIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12QueryHeapWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<QueryHeapWrapper, ID3D12QueryHeap>(
 				riid, object,
@@ -178,7 +178,7 @@ class DeviceWrapper
 
 		static bool TryWrapCommandSignature(REFIID riid, void **object)
 		{
-			if (!IsD3D12CommandSignatureIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12CommandSignatureWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<CommandSignatureWrapper, ID3D12CommandSignature>(
 				riid, object,
@@ -189,7 +189,7 @@ class DeviceWrapper
 
 		static bool TryWrapLifetimeTracker(REFIID riid, void **object)
 		{
-			if (!IsD3D12LifetimeTrackerIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12LifetimeTrackerWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<LifetimeTrackerWrapper, ID3D12LifetimeTracker>(
 				riid, object,
@@ -200,7 +200,7 @@ class DeviceWrapper
 
 		static bool TryWrapProtectedResourceSession(REFIID riid, void **object)
 		{
-			if (!IsD3D12ProtectedResourceSessionIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12ProtectedResourceSessionWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<ProtectedResourceSessionWrapper, ID3D12ProtectedResourceSession>(
 				riid, object,
@@ -211,7 +211,7 @@ class DeviceWrapper
 
 		static bool TryWrapMetaCommand(REFIID riid, void **object)
 		{
-			if (!IsD3D12MetaCommandIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12MetaCommandWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<MetaCommandWrapper, ID3D12MetaCommand>(
 				riid, object,
@@ -222,7 +222,7 @@ class DeviceWrapper
 
 		static bool TryWrapStateObject(REFIID riid, void **object)
 		{
-			if (!IsD3D12StateObjectIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12StateObjectWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<StateObjectWrapper, ID3D12StateObject>(
 				riid, object,
@@ -233,7 +233,7 @@ class DeviceWrapper
 
 		static bool TryWrapPipelineLibrary(REFIID riid, void **object)
 		{
-			if (!IsD3D12PipelineLibraryIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12PipelineLibraryWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<PipelineLibraryWrapper, ID3D12PipelineLibrary>(
 				riid, object,
@@ -244,7 +244,7 @@ class DeviceWrapper
 
 		static bool TryWrapShaderCacheSession(REFIID riid, void **object)
 		{
-			if (!IsD3D12ShaderCacheSessionIid(riid))
+			if (!IsEqualIID(riid, __uuidof(IUnknown)) && !IsD3D12ShaderCacheSessionWrapperIid(riid))
 				return false;
 			return TryWrapDeviceChild<ShaderCacheSessionWrapper, ID3D12ShaderCacheSession>(
 				riid, object,
@@ -406,7 +406,7 @@ class DeviceWrapper
 
 			HRESULT hr = mDevice->QueryInterface(riid, ppvObject);
 			if (SUCCEEDED(hr))
-				DX12Wrapper::WrapD3D12DeviceResult(riid, ppvObject);
+				TryWrapKnownD3D12Result(riid, ppvObject);
 			return hr;
 		}
 
@@ -2195,6 +2195,118 @@ class DeviceWrapper
 	public:
 		std::atomic<long> mRefCount{1};
 		ID3D12Device *mDevice = nullptr;
+	};
+
+	class CompatibilityDeviceWrapper final : public ID3D12CompatibilityDevice, public WrapperBase
+	{
+	public:
+		explicit CompatibilityDeviceWrapper(ID3D12CompatibilityDevice *device)
+			: WrapperBase(device, false)
+		{
+			mCompatDevice = device;
+			RegisterWrapperPointer(static_cast<ID3D12CompatibilityDevice*>(this));
+			DX12_LOG("DX12Wrapper",
+				"kind=compatibility_device,stage=create,wrapper=%p,object=%p",
+				this, device);
+		}
+
+		void *GetAuxiliaryWrapperInterface(REFIID riid)
+		{
+			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
+				IsEqualIID(riid, __uuidof(ID3D12CompatibilityDevice)))
+				return static_cast<ID3D12CompatibilityDevice*>(this);
+			return nullptr;
+		}
+
+		HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override
+		{
+			if (!ppvObject)
+				return E_POINTER;
+			*ppvObject = nullptr;
+
+			if (IsEqualIID(riid, __uuidof(IUnknown)) ||
+				IsSupportedWrapperIid(mCompatDevice, riid, IsD3D12CompatibilityDeviceIid)) {
+				*ppvObject = static_cast<ID3D12CompatibilityDevice*>(this);
+				AddRef();
+				return S_OK;
+			}
+
+			HRESULT hr = mCompatDevice->QueryInterface(riid, ppvObject);
+			if (SUCCEEDED(hr))
+				TryWrapKnownD3D12Result(riid, ppvObject);
+			return hr;
+		}
+
+		ULONG STDMETHODCALLTYPE AddRef() override
+		{
+			return static_cast<ULONG>(++mRefCount);
+		}
+
+		ULONG STDMETHODCALLTYPE Release() override
+		{
+			return ReleaseWithRegistry(mRefCount);
+		}
+
+		HRESULT STDMETHODCALLTYPE CreateSharedResource(
+			const D3D12_HEAP_PROPERTIES *pHeapProperties,
+			D3D12_HEAP_FLAGS HeapFlags,
+			const D3D12_RESOURCE_DESC *pDesc,
+			D3D12_RESOURCE_STATES InitialResourceState,
+			const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+			const D3D11_RESOURCE_FLAGS *pFlags11,
+			D3D12_COMPATIBILITY_SHARED_FLAGS CompatibilityFlags,
+			ID3D12LifetimeTracker *pLifetimeTracker,
+			ID3D12SwapChainAssistant *pOwningSwapchain,
+			REFIID riid,
+			void **ppResource) override
+		{
+			ID3D12LifetimeTracker *lifetimeTracker =
+				reinterpret_cast<ID3D12LifetimeTracker*>(DX12Wrapper::Unwrap(pLifetimeTracker));
+			ID3D12SwapChainAssistant *owningSwapchain =
+				reinterpret_cast<ID3D12SwapChainAssistant*>(DX12Wrapper::Unwrap(pOwningSwapchain));
+			HRESULT hr = mCompatDevice->CreateSharedResource(
+				pHeapProperties, HeapFlags, pDesc, InitialResourceState,
+				pOptimizedClearValue, pFlags11, CompatibilityFlags,
+				lifetimeTracker, owningSwapchain, riid, ppResource);
+			if (SUCCEEDED(hr) && ppResource && *ppResource) {
+				Microsoft::WRL::ComPtr<ID3D12Resource> nativeResource;
+				if (SUCCEEDED(static_cast<IUnknown*>(*ppResource)->QueryInterface(IID_PPV_ARGS(&nativeResource)))) {
+					void *resourcePtr = nativeResource.Get();
+					DX12ResourceTrackerHookRuntime::RecordCreatedResource(
+						hr, &resourcePtr, pDesc, pHeapProperties, nullptr, InitialResourceState);
+				}
+				DeviceWrapper::TryWrapResource(riid, ppResource);
+			}
+			return hr;
+		}
+
+		HRESULT STDMETHODCALLTYPE CreateSharedHeap(
+			const D3D12_HEAP_DESC *pHeapDesc,
+			D3D12_COMPATIBILITY_SHARED_FLAGS CompatibilityFlags,
+			REFIID riid,
+			void **ppHeap) override
+		{
+			HRESULT hr = mCompatDevice->CreateSharedHeap(
+				pHeapDesc, CompatibilityFlags, riid, ppHeap);
+			if (SUCCEEDED(hr) && ppHeap && *ppHeap)
+				DeviceWrapper::TryWrapHeap(riid, ppHeap);
+			return hr;
+		}
+
+		HRESULT STDMETHODCALLTYPE ReflectSharedProperties(
+			ID3D12Object *pHeapOrResource,
+			D3D12_REFLECT_SHARED_PROPERTY ReflectType,
+			void *pData,
+			UINT DataSize) override
+		{
+			return mCompatDevice->ReflectSharedProperties(
+				reinterpret_cast<ID3D12Object*>(DX12Wrapper::Unwrap(pHeapOrResource)),
+				ReflectType, pData, DataSize);
+		}
+
+	public:
+		std::atomic<long> mRefCount{1};
+		ID3D12CompatibilityDevice *mCompatDevice = nullptr;
 	};
 
 
