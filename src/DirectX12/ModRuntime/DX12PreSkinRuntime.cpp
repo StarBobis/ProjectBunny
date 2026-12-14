@@ -819,10 +819,16 @@ void ReleasePreSkinOutputResizeCacheEntry(
 // Bumped whenever the resize cache entry set changes (create/evict/clear).
 // Guards the TLS fast path in DX12ModResolvePreSkinOutputResizeCacheByGpuVa.
 inline static volatile LONG64 gPreSkinOutputResizeCacheGeneration = 0;
+inline static volatile LONG64 gPreSkinOutputResizeEvictEpoch = 1;
 
 static void BumpPreSkinOutputResizeCacheGeneration()
 {
 	InterlockedIncrement64(&gPreSkinOutputResizeCacheGeneration);
+}
+
+static void BumpPreSkinOutputResizeEvictEpoch()
+{
+	InterlockedIncrement64(&gPreSkinOutputResizeEvictEpoch);
 }
 
 // TLS fast path for the per-bind output-resize resolve. The previous
@@ -867,6 +873,7 @@ void ClearPreSkinOutputResizeCache()
 	ClearPreSkinOutputResizeCacheRangesLocked();
 	ReleaseSRWLockExclusive(&gPreSkinOutputResizeCacheLock);
 	BumpPreSkinOutputResizeCacheGeneration();
+	BumpPreSkinOutputResizeEvictEpoch();
 	for (DX12PreSkinOutputResizeCacheEntry &entry : releaseEntries)
 		ReleasePreSkinOutputResizeCacheEntry(&entry);
 }
@@ -1000,20 +1007,15 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 	ID3D12Resource *createdResource = nullptr;
 	HRESULT resourceHr = device->CreateCommittedResource(
 		&heapProperties, D3D12_HEAP_FLAG_NONE, &resourceDesc,
-		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+		D3D12_RESOURCE_STATE_COMMON, nullptr,
 		IID_PPV_ARGS(&createdResource));
 	if (FAILED(resourceHr) || !createdResource)
 		return false;
-	resourceDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-	ID3D12Resource *createdVertexResource = nullptr;
-	resourceHr = device->CreateCommittedResource(
-		&heapProperties, D3D12_HEAP_FLAG_NONE, &resourceDesc,
-		D3D12_RESOURCE_STATE_COMMON, nullptr,
-		IID_PPV_ARGS(&createdVertexResource));
-	if (FAILED(resourceHr) || !createdVertexResource) {
-		createdResource->Release();
-		return false;
-	}
+	// Single-buffer self-output: the resized DEFAULT UAV buffer serves as both
+	// compute output (transitioned COMMON -> UAV -> COMMON around dispatch) and
+	// redirected IA vertex source, halving VRAM and eliminating the full twin copy.
+	ID3D12Resource *createdVertexResource = createdResource;
+	createdVertexResource->AddRef();
 
 	D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
 	heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -1057,6 +1059,7 @@ bool AcquirePreSkinOutputResizeCacheEntry(
 				releaseEntry = oldest->second;
 				gPreSkinOutputResizeCache.erase(oldest);
 				BumpPreSkinOutputResizeCacheGeneration();
+				BumpPreSkinOutputResizeEvictEpoch();
 			}
 		}
 		DX12PreSkinOutputResizeCacheEntry entry;
@@ -2834,8 +2837,11 @@ static D3D12_CPU_DESCRIPTOR_HANDLE AcquirePreSkinCbvPatchDescriptor(
 }
 
 
+static UINT64 gPreSkinCbvPatchCacheClearEpoch = 1;
+
 void ClearPreSkinCbvPatchCache()
 {
+	++gPreSkinCbvPatchCacheClearEpoch;
 	for (auto &item : gPreSkinCbvPatchCache)
 		ReleasePreSkinCbvPatchCacheEntry(&item.second);
 	gPreSkinCbvPatchCache.clear();
@@ -3099,26 +3105,57 @@ static bool FindPreSkinVertexCountOffsets(const std::vector<unsigned char> &byte
 	return found;
 }
 
-bool PatchPreSkinVertexCountCbvLocked(
+struct DX12PreparedPreSkinCbvPatch
+{
+	UINT rootParameterIndex = 0;
+	UINT descriptorOffset = 0;
+	ID3D12Resource *patchedResource = nullptr;
+	D3D12_CPU_DESCRIPTOR_HANDLE cachedCpu = {};
+	D3D12_CONSTANT_BUFFER_VIEW_DESC fallbackDesc = {};
+	UINT64 cacheKeyHash = 0;
+	UINT originalVertexCount = 0;
+	UINT overrideVertexCount = 0;
+};
+
+static void ReleasePreparedPreSkinResources(
+	std::vector<DX12PreparedPreSkinCbvPatch> &preparedCbvs,
+	ID3D12Resource *&resizedUavResource,
+	ID3D12Resource *&resizedVertexResource,
+	ID3D12DescriptorHeap *&resizedUavHeap)
+{
+	for (DX12PreparedPreSkinCbvPatch &patch : preparedCbvs) {
+		if (patch.patchedResource) {
+			patch.patchedResource->Release();
+			patch.patchedResource = nullptr;
+		}
+	}
+	preparedCbvs.clear();
+	if (resizedUavResource) {
+		resizedUavResource->Release();
+		resizedUavResource = nullptr;
+	}
+	if (resizedVertexResource) {
+		resizedVertexResource->Release();
+		resizedVertexResource = nullptr;
+	}
+	if (resizedUavHeap) {
+		resizedUavHeap->Release();
+		resizedUavHeap = nullptr;
+	}
+}
+
+static bool PreparePreSkinVertexCountCbvLocked(
 	ID3D12Device *device, const DX12CurrentComputeUavBinding &cbv,
 	UINT expectedOriginalVertexCount, UINT overrideVertexCount,
 	const std::optional<std::vector<uint32_t>> &configuredOffsets,
-	D3D12_CPU_DESCRIPTOR_HANDLE dst,
-	std::vector<ID3D12Resource *> *temporaryResources,
-	UINT *originalVertexCountOut,
-	UINT *overrideVertexCountOut)
+	DX12PreparedPreSkinCbvPatch *outPatch)
 {
-	// Drop a couple of the buffers the last cache flush parked, so their
-	// driver-side free is spread over the calls that follow it instead of
-	// landing as one multi-millisecond burst inside the create scope below.
 	DrainPreSkinCbvPatchRelease();
-	if (!device || !overrideVertexCount || !dst.ptr || !temporaryResources)
+	if (!device || !overrideVertexCount || !outPatch)
 		return false;
+	*outPatch = {};
 	if (!cbv.hasDescriptor || cbv.rootDescriptor || cbv.descriptor.kind != "CBV")
 		return false;
-	// The cached binding can embed a resource that was freed and recreated at
-	// the same VA after a scene switch; always read through the current
-	// allocation at the descriptor's GPU VA (see ResolvePreSkinBindingResource).
 	ID3D12Resource *cbvResource = ResolvePreSkinBindingResource(cbv.descriptor);
 	if (!cbvResource)
 		return false;
@@ -3136,9 +3173,6 @@ bool PatchPreSkinVertexCountCbvLocked(
 	UINT64 patchedContentHash = 0;
 	HRESULT hr = E_FAIL;
 	{
-		// Split of the patch cost for the TIMING logs: this read + scan + hash
-		// runs on every call (the cache key embeds the patched content), while
-		// the object creation further down only runs on a cache miss.
 		DX12_PROF_STAGE_SCOPE(PreSkinCbvReadPatchHash);
 		if (!ReadPreSkinCbvBytesLocked(cbvResource, sourceOffset, viewBytes, &bytes, &hr))
 			return false;
@@ -3164,8 +3198,11 @@ bool PatchPreSkinVertexCountCbvLocked(
 		patchedContentHash = HashPreSkinCbvBytes(bytes);
 	}
 
-	// Patched CBVs reuse exact immutable snapshots on cache hits. Misses append
-	// to upload pages; they never rewrite constants referenced by older lists.
+	outPatch->rootParameterIndex = cbv.rootParameterIndex;
+	outPatch->descriptorOffset = cbv.descriptorOffset;
+	outPatch->originalVertexCount = originalVertexCount;
+	outPatch->overrideVertexCount = overrideVertexCount;
+
 	{
 		DX12_PROF_STAGE_SCOPE(PreSkinCbvCacheLookup);
 		DX12PreSkinCbvPatchCacheKey patchKey;
@@ -3187,32 +3224,21 @@ bool PatchPreSkinVertexCountCbvLocked(
 			cached->second.generation == reloadGen &&
 			cached->second.patchedBytes == bytes)
 		{
-			// D3D12 upload memory is read by the GPU at execution time. Rewriting a
-			// cached CBV while an earlier command list is in flight lets that earlier
-			// PreSkin dispatch observe a later frame's constants. FG and capture make
-			// the race much easier to hit by increasing queue depth. The read cache
-			// content hash and exact byte comparison guarantee this key uses the
-			// same snapshot, so keep the allocation immutable and copy its descriptor.
-			device->CopyDescriptorsSimple(1, dst, cached->second.cbvCpu,
-										  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-			temporaryResources->push_back(cached->second.patchedResource);
-			cached->second.patchedResource->AddRef();
-			if (originalVertexCountOut)
-				*originalVertexCountOut = originalVertexCount;
-			if (overrideVertexCountOut)
-				*overrideVertexCountOut = overrideVertexCount;
+			outPatch->patchedResource = cached->second.patchedResource;
+			outPatch->patchedResource->AddRef();
+			outPatch->cachedCpu = cached->second.cbvCpu;
+			outPatch->cacheKeyHash = HashCombine64(
+				gPreSkinCbvPatchCacheClearEpoch,
+				HashCombine64(
+					reinterpret_cast<UINT64>(cached->second.patchedResource),
+					HashCombine64(static_cast<UINT64>(cached->second.cbvCpu.ptr), patchedContentHash)));
 			return true;
 		}
 	}
 
 	ID3D12Resource *patchedResource = nullptr;
 	{
-		// Costs only a cache miss. TIMING logs pair this with
-		// PreSkinCbvReadPatchHash / PreSkinCbvCacheLookup to show where the
-		// ~500us per patch actually goes.
 		DX12_PROF_STAGE_SCOPE(PreSkinCbvCreateInsert);
-		// Retire the old cache before allocating so its reset cannot discard a
-		// fresh upload page. Command-list references still retain all old pages.
 		if (gPreSkinCbvPatchCache.size() >= kPreSkinCbvPatchPoolSlots)
 			ClearPreSkinCbvPatchCache();
 		D3D12_GPU_VIRTUAL_ADDRESS patchedAddress = 0;
@@ -3223,10 +3249,9 @@ bool PatchPreSkinVertexCountCbvLocked(
 		D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
 		cbvDesc.BufferLocation = patchedAddress;
 		cbvDesc.SizeInBytes = viewBytes;
-		device->CreateConstantBufferView(&cbvDesc, dst);
+		outPatch->patchedResource = patchedResource;
+		outPatch->fallbackDesc = cbvDesc;
 
-		// The cache-capacity clear above also retired the CPU descriptor slots.
-		// A failed acquire only disables caching, not this dispatch's patch.
 		D3D12_CPU_DESCRIPTOR_HANDLE cachedCpu =
 			AcquirePreSkinCbvPatchDescriptor(device);
 		if (cachedCpu.ptr)
@@ -3240,10 +3265,6 @@ bool PatchPreSkinVertexCountCbvLocked(
 			patchedResource->AddRef();
 
 			DX12PreSkinCbvPatchCacheKey patchKey;
-			// Must match the lookup key exactly. Both keys now describe only the
-			// patched result (content + descriptor shape); see the note on
-			// DX12PreSkinCbvPatchCacheKey for why the source resource and offset
-			// are deliberately excluded.
 			patchKey.viewBytes = viewBytes;
 			patchKey.overrideVertexCount = overrideVertexCount;
 			patchKey.contentHash = patchedContentHash;
@@ -3254,17 +3275,44 @@ bool PatchPreSkinVertexCountCbvLocked(
 				gPreSkinCbvPatchCache.erase(old);
 			}
 			gPreSkinCbvPatchCache[patchKey] = entry;
+			outPatch->cachedCpu = cachedCpu;
+			outPatch->cacheKeyHash = HashCombine64(
+				gPreSkinCbvPatchCacheClearEpoch,
+				HashCombine64(
+					reinterpret_cast<UINT64>(patchedResource),
+					HashCombine64(static_cast<UINT64>(cachedCpu.ptr), patchedContentHash)));
 		}
-		// A failed pool acquire just skips caching: `dst` already holds the
-		// patched CBV written above, so this call still returns a valid patch.
 	}
+	return true;
+}
 
-	temporaryResources->push_back(patchedResource);
+bool PatchPreSkinVertexCountCbvLocked(
+	ID3D12Device *device, const DX12CurrentComputeUavBinding &cbv,
+	UINT expectedOriginalVertexCount, UINT overrideVertexCount,
+	const std::optional<std::vector<uint32_t>> &configuredOffsets,
+	D3D12_CPU_DESCRIPTOR_HANDLE dst,
+	std::vector<ID3D12Resource *> *temporaryResources,
+	UINT *originalVertexCountOut,
+	UINT *overrideVertexCountOut)
+{
+	if (!dst.ptr || !temporaryResources)
+		return false;
+	DX12PreparedPreSkinCbvPatch prepared;
+	if (!PreparePreSkinVertexCountCbvLocked(
+			device, cbv, expectedOriginalVertexCount, overrideVertexCount,
+			configuredOffsets, &prepared))
+		return false;
+	if (prepared.cachedCpu.ptr) {
+		device->CopyDescriptorsSimple(
+			1, dst, prepared.cachedCpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	} else {
+		device->CreateConstantBufferView(&prepared.fallbackDesc, dst);
+	}
+	temporaryResources->push_back(prepared.patchedResource);
 	if (originalVertexCountOut)
-		*originalVertexCountOut = originalVertexCount;
+		*originalVertexCountOut = prepared.originalVertexCount;
 	if (overrideVertexCountOut)
-		*overrideVertexCountOut = overrideVertexCount;
-
+		*overrideVertexCountOut = prepared.overrideVertexCount;
 	return true;
 }
 
@@ -4425,6 +4473,11 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 				overrideVertexCount = srvOverrideVertexCount;
 		}
 	}
+	// Prepare patched CBVs and resized output UAV before descriptor-table cache
+	// lookup so their exact immutable resource/descriptor identities can be mixed
+	// into the descriptor-patch fingerprint and reused across frames. Preparing
+	// directly also avoids reading the upload CBV twice per dispatch.
+	std::vector<DX12PreparedPreSkinCbvPatch> preparedCbvs;
 	if (originalVertexCount && overrideVertexCount && originalVertexCount != overrideVertexCount)
 	{
 		if (overrideVertexCount > originalVertexCount &&
@@ -4433,27 +4486,103 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		requiresCountPatch = true;
 		for (const DX12CurrentComputeUavBinding &cbv : cbvs)
 		{
-			if (CanPatchPreSkinVertexCountCbvLocked(cbv, originalVertexCount, config.preSkinVertexCountOffsets))
+			if (!cbv.hasDescriptor || cbv.rootDescriptor || cbv.descriptor.kind != "CBV")
+				continue;
+			if (!FindPreSkinTableCopy(tables, cbv))
+				continue;
+			DX12PreparedPreSkinCbvPatch prepared;
+			if (PreparePreSkinVertexCountCbvLocked(
+					device, cbv, originalVertexCount, overrideVertexCount,
+					config.preSkinVertexCountOffsets, &prepared))
 			{
-				canPatchCount = true;
-				break;
+				preparedCbvs.push_back(prepared);
 			}
 		}
-		if (!canPatchCount)
+		if (preparedCbvs.empty())
 		{
 			StorePreSkinDescriptorPatchAbort(abortCacheKey);
 			return false;
 		}
+		canPatchCount = true;
 	}
+
+	ID3D12Resource *resizedUavResource = nullptr;
+	ID3D12Resource *resizedVertexResource = nullptr;
+	ID3D12DescriptorHeap *resizedUavHeap = nullptr;
+	D3D12_CPU_DESCRIPTOR_HANDLE resizedUavCpu = {};
+	bool outputUavResized = false;
+	ID3D12Resource *uavResource =
+		uavBinding.hasDescriptor && !uavBinding.rootDescriptor &&
+				uavBinding.descriptor.kind == "UAV" ?
+			ResolvePreSkinBindingResource(uavBinding.descriptor) : nullptr;
+	UINT64 resizedRequiredByteWidth = 0;
+	if (originalVertexCount && overrideVertexCount > originalVertexCount)
+	{
+		const UINT uavStride = uavBinding.descriptor.structureByteStride;
+		const UINT64 requiredByteWidth =
+			static_cast<UINT64>(uavStride) * overrideVertexCount;
+		const UINT64 currentByteWidth = DescriptorViewSize(uavBinding.descriptor);
+		if (!uavStride || requiredByteWidth > currentByteWidth)
+		{
+			const DX12PreSkinTableCopy *uavTable = FindPreSkinTableCopy(tables, uavBinding);
+			if (uavStride && uavResource && uavTable &&
+				AcquirePreSkinOutputResizeCacheEntry(
+					device, commandList, uavResource,
+					requiredByteWidth, uavStride, overrideVertexCount,
+					currentByteWidth,
+					&resizedUavResource, &resizedVertexResource,
+					&resizedUavHeap, &resizedUavCpu,
+					nullptr, nullptr))
+			{
+				outputUavResized = true;
+				resizedRequiredByteWidth = requiredByteWidth;
+			}
+			if (!outputUavResized)
+			{
+				ReleasePreparedPreSkinResources(
+					preparedCbvs, resizedUavResource, resizedVertexResource, resizedUavHeap);
+				return false;
+			}
+		}
+	}
+
 	bool hasPendingState = false;
 	// The abort key also identifies the selected section, replacement resources
 	// and SRV offsets; the cross-frame binding fingerprint alone omits these.
-	const UINT64 patchPlan = !requiresCountPatch && bindingFingerprint
+	UINT64 patchPlan = bindingFingerprint
 		? HashCombine64(bindingFingerprint, abortCacheKey) : 0;
+	if (patchPlan && requiresCountPatch)
+	{
+		for (const DX12PreparedPreSkinCbvPatch &patch : preparedCbvs)
+		{
+			if (!patch.cacheKeyHash)
+			{
+				patchPlan = 0;
+				break;
+			}
+			patchPlan = HashCombine64(patchPlan,
+				HashCombine64(static_cast<UINT64>(patch.rootParameterIndex),
+					HashCombine64(static_cast<UINT64>(patch.descriptorOffset), patch.cacheKeyHash)));
+		}
+	}
+	if (patchPlan && outputUavResized)
+	{
+		const UINT64 evictEpoch = static_cast<UINT64>(
+			InterlockedCompareExchange64(&gPreSkinOutputResizeEvictEpoch, 0, 0));
+		const UINT64 resizedGpuVa = resizedUavResource ? resizedUavResource->GetGPUVirtualAddress() : 0;
+		patchPlan = HashCombine64(patchPlan,
+			HashCombine64(evictEpoch,
+				HashCombine64(static_cast<UINT64>(uavBinding.rootParameterIndex),
+					HashCombine64(static_cast<UINT64>(uavBinding.descriptorOffset),
+						HashCombine64(reinterpret_cast<UINT64>(resizedUavResource),
+							HashCombine64(resizedGpuVa, resizedRequiredByteWidth))))));
+	}
 	const UINT64 copiedTableFingerprint = PreSkinCopiedTableFingerprint(tables, patchPlan);
 	if (TryReuseDeferredPreSkinDescriptorTable(commandList, computeShaderHash,
-			copiedTableFingerprint, triggerHash, &hasPendingState))
+			outputUavResized ? 0 : copiedTableFingerprint, triggerHash, &hasPendingState))
 	{
+		ReleasePreparedPreSkinResources(
+			preparedCbvs, resizedUavResource, resizedVertexResource, resizedUavHeap);
 		if (originalVertexCountOut)
 			*originalVertexCountOut = originalVertexCount;
 		if (overrideVertexCountOut)
@@ -4462,6 +4591,62 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	}
 	if (hasPendingState)
 		DX12ModRestorePreSkinningUavReplacement(commandList);
+
+	auto finalizeReplacementState = [&](DX12PreSkinReplacementState &state) {
+		state.resource = outputUavResized ? resizedUavResource : uavResource;
+		state.outputVertexResource = outputUavResized ? resizedVertexResource : nullptr;
+		state.originalOutputResource = outputUavResized ? uavResource : nullptr;
+		state.originalOutputByteWidth = outputUavResized ? DescriptorViewSize(uavBinding.descriptor) : 0;
+		state.byteWidth = outputUavResized
+			? (static_cast<UINT64>(uavBinding.descriptor.structureByteStride) * overrideVertexCount)
+			: DescriptorViewSize(uavBinding.descriptor);
+		state.stride = uavBinding.descriptor.structureByteStride;
+		state.outputUavResized = outputUavResized;
+		state.hasActiveTextureOverride =
+			state.resource && state.byteWidth && state.stride;
+		if (state.hasActiveTextureOverride)
+		{
+			state.activeConfig = config;
+			state.activeProducer = producer;
+			if (state.resource)
+				state.resource->AddRef();
+		}
+		for (DX12PreparedPreSkinCbvPatch &patch : preparedCbvs)
+		{
+			if (patch.patchedResource)
+			{
+				state.temporaryResources.push_back(patch.patchedResource);
+				patch.patchedResource = nullptr;
+			}
+		}
+		preparedCbvs.clear();
+		if (outputUavResized)
+		{
+			if (resizedUavResource)
+			{
+				D3D12_RESOURCE_BARRIER toUav = {};
+				toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				toUav.Transition.pResource = resizedUavResource;
+				toUav.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+				toUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+				toUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+				commandList->ResourceBarrier(1, &toUav);
+				state.temporaryResources.push_back(resizedUavResource);
+				resizedUavResource = nullptr;
+			}
+			if (resizedVertexResource)
+			{
+				state.temporaryResources.push_back(resizedVertexResource);
+				resizedVertexResource = nullptr;
+			}
+		}
+		if (resizedUavHeap)
+		{
+			resizedUavHeap->Release();
+			resizedUavHeap = nullptr;
+		}
+	};
+
 	static thread_local DX12PreSkinDescriptorTableCloneCache tlsCloneCache;
 	const UINT64 reloadGeneration = DX12ModGetReloadGenerationFast();
 	{
@@ -4496,17 +4681,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			state.rootParameterIndex = uavBinding.rootParameterIndex;
 			state.originalTable = uavBinding.tableGpuStart;
 			state.originalHeap = uavBinding.tableHeap;
-			state.resource = uavBinding.descriptor.resource;
-			state.byteWidth = DescriptorViewSize(uavBinding.descriptor);
-			state.stride = uavBinding.descriptor.structureByteStride;
-			state.hasActiveTextureOverride =
-				state.resource && state.byteWidth && state.stride;
-			if (state.hasActiveTextureOverride)
-			{
-				state.activeConfig = config;
-				state.activeProducer = producer;
-				state.resource->AddRef();
-			}
+			finalizeReplacementState(state);
 			state.patchHeap = persistentHeap;
 			state.restoreCbvSrvUavHeap = restoreCbvSrvUavHeap;
 			state.restoreSamplerHeap = restoreSamplerHeap;
@@ -4569,17 +4744,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		state.rootParameterIndex = uavBinding.rootParameterIndex;
 		state.originalTable = uavBinding.tableGpuStart;
 		state.originalHeap = uavBinding.tableHeap;
-		state.resource = uavBinding.descriptor.resource;
-		state.byteWidth = DescriptorViewSize(uavBinding.descriptor);
-		state.stride = uavBinding.descriptor.structureByteStride;
-		state.hasActiveTextureOverride =
-			state.resource && state.byteWidth && state.stride;
-		if (state.hasActiveTextureOverride)
-		{
-			state.activeConfig = config;
-			state.activeProducer = producer;
-			state.resource->AddRef();
-		}
+		finalizeReplacementState(state);
 		state.patchHeap = tlsCloneCache.heap;
 		state.restoreCbvSrvUavHeap = restoreCbvSrvUavHeap;
 		state.restoreSamplerHeap = restoreSamplerHeap;
@@ -4623,6 +4788,8 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	}
 	if (!totalDescriptors)
 	{
+		ReleasePreparedPreSkinResources(
+			preparedCbvs, resizedUavResource, resizedVertexResource, resizedUavHeap);
 		return false;
 	}
 
@@ -4655,10 +4822,15 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 		LogPreSkinDescriptorCopyFailure("destination_heap_unavailable", nullptr,
 			totalDescriptors, dedicatedResult);
 #endif
+		ReleasePreparedPreSkinResources(
+			preparedCbvs, resizedUavResource, resizedVertexResource, resizedUavHeap);
 		return false;
 	}
-	if (!CopyPreSkinTables(tables, tempCpuBase, tempIncrement))
+	if (!CopyPreSkinTables(tables, tempCpuBase, tempIncrement)) {
+		ReleasePreparedPreSkinResources(
+			preparedCbvs, resizedUavResource, resizedVertexResource, resizedUavHeap);
 		return false;
+	}
 	// Reuse the staging arrays for this dispatch's SRV patch batch.
 	static thread_local std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> tlsPreSkinSrvPatchDestStarts;
 	static thread_local std::vector<UINT> tlsPreSkinSrvPatchDestSizes;
@@ -4757,12 +4929,14 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 				return replacement.shaderRegister >= patchedSlots.size() ||
 					!patchedSlots.test(replacement.shaderRegister);
 			})) {
+		ReleasePreparedPreSkinResources(
+			preparedCbvs, resizedUavResource, resizedVertexResource, resizedUavHeap);
 		DX12_PROF_STAGE_END(PreSkinCopyPatch);
 		return false;
 	}
 
-	// Flush the collected SRV patches as one batched copy before the CBV
-	// count-patch phase; destination slots are distinct table offsets.
+	// Flush the collected SRV patches as one batched copy before applying the
+	// prepared CBV count patches and resized output UAV descriptor.
 	if (!tableCopyDestStarts.empty())
 	{
 		device->CopyDescriptors(
@@ -4772,103 +4946,44 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 			tableCopySrcSizes.data(),
 			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	}
-	if (requiresCountPatch && canPatchCount)
+	for (const DX12PreparedPreSkinCbvPatch &patch : preparedCbvs)
 	{
-		bool patchedCountCbv = false;
-		for (const DX12CurrentComputeUavBinding &cbv : cbvs)
+		const DX12PreSkinTableCopy *table = nullptr;
+		for (const DX12PreSkinTableCopy &candidate : tables)
 		{
-			if (!cbv.hasDescriptor || cbv.rootDescriptor || cbv.descriptor.kind != "CBV")
-				continue;
-			const DX12PreSkinTableCopy *table = FindPreSkinTableCopy(tables, cbv);
-			if (!table)
-				continue;
-			D3D12_CPU_DESCRIPTOR_HANDLE dst = tempCpuBase;
-			dst.ptr += static_cast<SIZE_T>(table->tempOffset + cbv.descriptorOffset) * tempIncrement;
-			if (PatchPreSkinVertexCountCbvLocked(
-					device, cbv, originalVertexCount, overrideVertexCount,
-					config.preSkinVertexCountOffsets, dst,
-					&temporaryResources, originalVertexCountOut, overrideVertexCountOut))
-				patchedCountCbv = true;
-		}
-		if (!patchedCountCbv)
-		{
-			for (ID3D12Resource *resource : temporaryResources)
+			if (candidate.root == patch.rootParameterIndex &&
+				patch.descriptorOffset < candidate.count)
 			{
-				if (resource)
-					resource->Release();
+				table = &candidate;
+				break;
 			}
-			temporaryResources.clear();
-			StorePreSkinDescriptorPatchAbort(abortCacheKey);
-			DX12_PROF_STAGE_END(PreSkinCopyPatch);
-			return false;
+		}
+		if (!table)
+			continue;
+		D3D12_CPU_DESCRIPTOR_HANDLE dst = tempCpuBase;
+		dst.ptr += static_cast<SIZE_T>(table->tempOffset + patch.descriptorOffset) * tempIncrement;
+		if (patch.cachedCpu.ptr)
+		{
+			device->CopyDescriptorsSimple(
+				1, dst, patch.cachedCpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		}
+		else
+		{
+			device->CreateConstantBufferView(&patch.fallbackDesc, dst);
 		}
 	}
-	// Resize output UAV when mod vertex count exceeds original buffer capacity.
-	// The compute shader writes a producer UAV, then the completed output is
-	// copied to a separate IA-only buffer after dispatch.
-	ID3D12Resource *resizedUavResource = nullptr;
-	ID3D12Resource *resizedVertexResource = nullptr;
-	ID3D12DescriptorHeap *resizedUavHeap = nullptr;
-	D3D12_CPU_DESCRIPTOR_HANDLE resizedUavCpu = {};
-	bool outputUavResized = false;
-	// The binding may embed a resource freed and recreated at the same VA
-	// after a scene switch; resolve the current allocation once so every
-	// dereference below (resize cache GetDesc/VA query, active-override
-	// publication, restore-time copy-back) targets live memory.
-	ID3D12Resource *uavResource =
-		uavBinding.hasDescriptor && !uavBinding.rootDescriptor &&
-				uavBinding.descriptor.kind == "UAV" ?
-			ResolvePreSkinBindingResource(uavBinding.descriptor) : nullptr;
-	if (originalVertexCount && overrideVertexCount > originalVertexCount)
+	if (outputUavResized)
 	{
-		const UINT uavStride = uavBinding.descriptor.structureByteStride;
-		const UINT64 requiredByteWidth =
-			static_cast<UINT64>(uavStride) * overrideVertexCount;
-		const UINT64 currentByteWidth = DescriptorViewSize(uavBinding.descriptor);
-		if (!uavStride || requiredByteWidth > currentByteWidth)
+		const DX12PreSkinTableCopy *uavTable = FindPreSkinTableCopy(tables, uavBinding);
+		if (uavTable && resizedUavCpu.ptr)
 		{
-			const DX12PreSkinTableCopy *uavTable = FindPreSkinTableCopy(tables, uavBinding);
-			if (uavStride && uavResource && uavTable &&
-				AcquirePreSkinOutputResizeCacheEntry(
-					device, commandList, uavResource,
-					requiredByteWidth, uavStride, overrideVertexCount,
-					currentByteWidth,
-					&resizedUavResource, &resizedVertexResource,
-					&resizedUavHeap, &resizedUavCpu,
-					nullptr, nullptr))
-			{
-				D3D12_CPU_DESCRIPTOR_HANDLE uavDst = tempCpuBase;
-				uavDst.ptr += static_cast<SIZE_T>(
-								  uavTable->tempOffset + uavBinding.descriptorOffset) *
-							  tempIncrement;
-				device->CopyDescriptorsSimple(
-					1, uavDst, resizedUavCpu,
-					D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-				outputUavResized = true;
-				// Acquired references follow this command list through the
-				// delayed-retirement path. The cache owns separate base refs.
-				temporaryResources.push_back(resizedUavResource);
-				temporaryResources.push_back(resizedVertexResource);
-				if (resizedUavHeap)
-				{
-					resizedUavHeap->Release();
-					resizedUavHeap = nullptr;
-				}
-			}
-			if (!outputUavResized)
-			{
-				if (resizedUavResource)
-					resizedUavResource->Release();
-				if (resizedVertexResource)
-					resizedVertexResource->Release();
-				if (resizedUavHeap)
-					resizedUavHeap->Release();
-				for (ID3D12Resource *resource : temporaryResources)
-					resource->Release();
-				temporaryResources.clear();
-				DX12_PROF_STAGE_END(PreSkinCopyPatch);
-				return false;
-			}
+			D3D12_CPU_DESCRIPTOR_HANDLE uavDst = tempCpuBase;
+			uavDst.ptr += static_cast<SIZE_T>(
+							  uavTable->tempOffset + uavBinding.descriptorOffset) *
+						  tempIncrement;
+			device->CopyDescriptorsSimple(
+				1, uavDst, resizedUavCpu,
+				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		}
 	}
 	ID3D12DescriptorHeap *restoreCbvSrvUavHeap = nullptr;
@@ -4892,27 +5007,13 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	DX12_PROF_STAGE_BEGIN(PreSkinBindHeaps);
 	state.originalTable = uavBinding.tableGpuStart;
 	state.originalHeap = uavBinding.tableHeap;
-	state.resource = outputUavResized ? resizedUavResource : uavResource;
-	state.outputVertexResource = outputUavResized ? resizedVertexResource : nullptr;
-	state.originalOutputResource = outputUavResized ? uavResource : nullptr;
-	state.originalOutputByteWidth = outputUavResized ? DescriptorViewSize(uavBinding.descriptor) : 0;
-	state.byteWidth = outputUavResized ? (static_cast<UINT64>(uavBinding.descriptor.structureByteStride) * overrideVertexCount) : DescriptorViewSize(uavBinding.descriptor);
-	state.stride = uavBinding.descriptor.structureByteStride;
-	state.outputUavResized = outputUavResized;
-	state.hasActiveTextureOverride = state.resource && state.byteWidth && state.stride;
-	if (state.hasActiveTextureOverride)
-	{
-		state.activeConfig = config;
-		state.activeProducer = producer;
-		if (state.resource)
-			state.resource->AddRef();
-	}
 	state.patchHeap = tempHeap;
 	state.restoreCbvSrvUavHeap = restoreCbvSrvUavHeap;
 	state.restoreSamplerHeap = restoreSamplerHeap;
 	state.temporaryResources = temporaryResources;
 	for (auto &view : srvViews)
 		state.temporaryResources.push_back(view.resource.Detach());
+	finalizeReplacementState(state);
 	for (const DX12PreSkinTableCopy &table : tables)
 	{
 		D3D12_GPU_DESCRIPTOR_HANDLE gpu = tempGpuBase;
@@ -4927,7 +5028,7 @@ bool ApplyPreSkinDescriptorTablePatchLocked(
 	}
 	if (dedicatedHeap) {
 		RetainPreSkinDescriptorHeapForCommandList(commandList, dedicatedHeap.Get());
-		if (!outputUavResized && copiedTableFingerprint == PreSkinCopiedTableFingerprint(tables, patchPlan)) {
+		if (copiedTableFingerprint && copiedTableFingerprint == PreSkinCopiedTableFingerprint(tables, patchPlan)) {
 			state.bindingFingerprint = copiedTableFingerprint;
 			tlsCloneCache.Clear();
 			dedicatedHeap.CopyTo(&tlsCloneCache.heap);

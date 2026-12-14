@@ -13308,6 +13308,257 @@ void TestPreSkinDispatchParameters(ID3D12Device *device)
 	Require(preserved, "ordinary, opaque, rejected and skipped indirect compute calls preserve exact GPU outputs");
 }
 
+void TestPreSkinOutputResizeAndDescriptorCache(ID3D12Device *device)
+{
+	ComPtr<ID3D12Device> wrappedDevice = device;
+	void *pointer = wrappedDevice.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer),
+		"wrap device for PreSkin output resize and descriptor cache test");
+	wrappedDevice.Attach(static_cast<ID3D12Device *>(pointer));
+
+	const D3D12_DESCRIPTOR_RANGE ranges[] = {
+		{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1},
+		{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0, 0, 2},
+	};
+	D3D12_ROOT_PARAMETER parameter{};
+	parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	parameter.DescriptorTable = {static_cast<UINT>(std::size(ranges)), ranges};
+	const D3D12_ROOT_SIGNATURE_DESC rootDesc{1, &parameter};
+	ComPtr<ID3DBlob> blob;
+	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
+	ComPtr<ID3D12RootSignature> root;
+	Check(wrappedDevice->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
+
+	constexpr char shader[] =
+		"StructuredBuffer<uint> src : register(t0);"
+		"RWStructuredBuffer<uint> dst : register(u0);"
+		"cbuffer Params : register(b0) { uint vertexCount; uint bias; };"
+		"[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {"
+		" if (id.x < vertexCount) dst[id.x] = src[id.x] + bias; }";
+	ComPtr<ID3DBlob> cs;
+	Check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &cs, nullptr));
+	D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+	psoDesc.pRootSignature = root.Get();
+	psoDesc.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+	ComPtr<ID3D12PipelineState> pso;
+	Check(wrappedDevice->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso)));
+	DX12PsoShaderInfo shaderInfo{};
+	Require(DX12GetPipelineStateShaderInfo(DX12WrapperRuntimeUtils::UnwrapPipelineState(pso.Get()), &shaderInfo) &&
+		shaderInfo.hasCS, "registered compute pipeline for output resize test");
+
+	const auto stem = L"preskin-resize-cache-" + std::to_wstring(GetCurrentProcessId());
+	const auto iniPath = std::filesystem::current_path() / (stem + L".ini");
+	const auto dataPath = std::filesystem::current_path() / (stem + L".buf");
+	constexpr UINT kOriginalCount = 64;
+	constexpr UINT kOverrideCount = 128;
+	{
+		std::array<UINT, kOverrideCount> modData{};
+		for (UINT i = 0; i < kOverrideCount; ++i)
+			modData[i] = 1000 + i;
+		std::ofstream data(dataPath, std::ios::binary);
+		data.write(reinterpret_cast<const char *>(modData.data()), sizeof(modData));
+	}
+	const auto loadConfig = [&](uint32_t matchHash) {
+		std::ofstream ini(iniPath);
+		ini << "[ShaderOverrideSkinResize]\nhash=" << std::hex << shaderInfo.cs
+			<< "\nchecktextureoverride=cs-t0\n"
+			"[TextureOverrideSkinResize]\nhash=01234567\ncs_hash=" << shaderInfo.cs
+			<< "\nmatch_cs_t0_hash=" << matchHash << std::dec
+			<< "\ncs-t0=ResourceSkinWide\nhandling=skip\ndispatch=" << kOverrideCount << ",1,1\n"
+			"[ResourceSkinWide]\ntype=Buffer\nstride=4\nfilename=" << dataPath.filename().string() << '\n';
+		ini.close();
+		const bool loaded = DX12ModRuntimeLoad(iniPath.c_str());
+		std::filesystem::remove(iniPath);
+		Require(loaded && DX12ModNeedsPreSkinningUavProbe(), "load PreSkin output resize config");
+		DX12ModRefreshRuntimeStateAfterReload();
+	};
+	// Enable PreSkin descriptor tracking before creating descriptors and recording bindings.
+	loadConfig(1);
+
+	const auto input = Buffer(wrappedDevice.Get(), D3D12_HEAP_TYPE_UPLOAD, kOriginalCount * sizeof(UINT));
+	{
+		void *mapped = nullptr;
+		Check(input->Map(0, nullptr, &mapped));
+		auto *words = static_cast<UINT *>(mapped);
+		for (UINT i = 0; i < kOriginalCount; ++i)
+			words[i] = i + 1;
+		input->Unmap(0, nullptr);
+	}
+	const auto cbvBuf = Buffer(wrappedDevice.Get(), D3D12_HEAP_TYPE_UPLOAD, 256);
+	const auto writeCbv = [&](UINT vertexCount, UINT bias) {
+		void *mapped = nullptr;
+		Check(cbvBuf->Map(0, nullptr, &mapped));
+		std::memset(mapped, 0, 256);
+		auto *words = static_cast<UINT *>(mapped);
+		words[0] = vertexCount;
+		words[1] = bias;
+		cbvBuf->Unmap(0, nullptr);
+	};
+	writeCbv(kOriginalCount, 100);
+
+	D3D12_HEAP_PROPERTIES defaultHeap{};
+	defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC outputDesc = input->GetDesc();
+	outputDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	ComPtr<ID3D12Resource> output;
+	Check(wrappedDevice->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &outputDesc,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&output)));
+
+	D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3,
+		D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+	ComPtr<ID3D12DescriptorHeap> heap;
+	Check(wrappedDevice->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap)));
+	const UINT inc = wrappedDevice->GetDescriptorHandleIncrementSize(heapDesc.Type);
+	const auto cpuBase = heap->GetCPUDescriptorHandleForHeapStart();
+	const auto gpuBase = heap->GetGPUDescriptorHandleForHeapStart();
+	D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+	srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	srv.Buffer.StructureByteStride = sizeof(UINT);
+	srv.Buffer.NumElements = kOriginalCount;
+	wrappedDevice->CreateShaderResourceView(input.Get(), &srv, cpuBase);
+	D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+	uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+	uav.Buffer.StructureByteStride = sizeof(UINT);
+	uav.Buffer.NumElements = kOriginalCount;
+	wrappedDevice->CreateUnorderedAccessView(output.Get(), nullptr, &uav, {cpuBase.ptr + inc});
+	D3D12_CONSTANT_BUFFER_VIEW_DESC cbvView{cbvBuf->GetGPUVirtualAddress(), 256};
+	wrappedDevice->CreateConstantBufferView(&cbvView, {cpuBase.ptr + 2 * SIZE_T(inc)});
+
+	List recording(wrappedDevice.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	auto *native = static_cast<ID3D12GraphicsCommandList *>(
+		DX12WrapperRuntimeUtils::UnwrapCommandList(recording.list.Get()));
+	const auto bind = [&]() {
+		recording.list->SetPipelineState(pso.Get());
+		recording.list->SetComputeRootSignature(root.Get());
+		ID3D12DescriptorHeap *heaps[]{heap.Get()};
+		recording.list->SetDescriptorHeaps(1, heaps);
+		recording.list->SetComputeRootDescriptorTable(0, gpuBase);
+	};
+	bind();
+
+	std::vector<DX12CurrentComputeUavBinding> uavs, srvs, cbvs;
+	Require(DX12BindingTracker::GetCurrentComputeAll(native, &uavs, &srvs, &cbvs, nullptr) &&
+		uavs.size() == 1 && srvs.size() == 1 && cbvs.size() == 1,
+		"collect SRV, UAV and table CBV for PreSkin output resize test");
+	const uint32_t viewHash = HashComputeBufferBinding(srvs.front());
+	Require(viewHash != 0, "resolved live SRV hash for PreSkin output resize test");
+	loadConfig(viewHash);
+
+	const auto persistentCacheSize = []() {
+		AcquireSRWLockShared(&gPreSkinPersistentDescriptorPatchLock);
+		const size_t count = gPreSkinPersistentDescriptorPatchCache.size();
+		ReleaseSRWLockShared(&gPreSkinPersistentDescriptorPatchLock);
+		return count;
+	};
+	const auto rawDispatch = [](ID3D12GraphicsCommandList *list, UINT x, UINT y, UINT z) {
+		list->Dispatch(x, y, z);
+	};
+
+	const auto readbackResized = Buffer(device, D3D12_HEAP_TYPE_READBACK, kOverrideCount * sizeof(UINT) * 2);
+	const auto readbackOriginal = Buffer(device, D3D12_HEAP_TYPE_READBACK, kOriginalCount * sizeof(UINT));
+	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+	// Dispatch #1: cold cache -> creates single self-output resized buffer and caches descriptor patch heap.
+	DX12WrapperRuntimeUtils::Dispatch(native, kOriginalCount, 1, 1, rawDispatch);
+	DX12ModRestorePreSkinningUavReplacement(native);
+	Require(persistentCacheSize() == 1,
+		"resized + count-patched PreSkin dispatch stores a persistent descriptor patch cache entry");
+
+	DX12PreSkinOutputResizeBinding redirect;
+	Require(DX12ModResolvePreSkinOutputResizeByGpuVa(native, output->GetGPUVirtualAddress(), &redirect) &&
+		redirect.resizedResource && redirect.resizedByteWidth == kOverrideCount * sizeof(UINT),
+		"resized output redirect resolves to the expanded vertex buffer");
+
+	ID3D12Resource *cachedUav = nullptr;
+	ID3D12Resource *cachedVertex = nullptr;
+	ID3D12DescriptorHeap *cachedHeap = nullptr;
+	D3D12_CPU_DESCRIPTOR_HANDLE cachedCpu{};
+	bool cacheHit = false;
+	Require(AcquirePreSkinOutputResizeCacheEntry(
+			device, native, DX12WrapperRuntimeUtils::UnwrapResource(output.Get()),
+			kOverrideCount * sizeof(UINT), sizeof(UINT), kOverrideCount, kOriginalCount * sizeof(UINT),
+			&cachedUav, &cachedVertex, &cachedHeap, &cachedCpu, &cacheHit, nullptr) &&
+		cacheHit && cachedUav == cachedVertex && cachedUav == redirect.resizedResource,
+		"PreSkin output resize cache uses single-buffer self-output instead of a twin copy buffer");
+	if (cachedUav)
+		cachedUav->Release();
+	if (cachedVertex)
+		cachedVertex->Release();
+	if (cachedHeap)
+		cachedHeap->Release();
+
+	// Dispatch #2: identical bindings and CBV -> hits persistent/TLS descriptor patch cache without growing it.
+	DX12WrapperRuntimeUtils::Dispatch(native, kOriginalCount, 1, 1, rawDispatch);
+	DX12ModRestorePreSkinningUavReplacement(native);
+	Require(persistentCacheSize() == 1,
+		"repeated resized + count-patched PreSkin dispatch reuses the cached descriptor patch heap");
+
+	native->CopyBufferRegion(readbackResized.Get(), 0, redirect.resizedResource, 0, kOverrideCount * sizeof(UINT));
+	{
+		D3D12_RESOURCE_BARRIER copyOriginal{};
+		copyOriginal.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		copyOriginal.Transition = {DX12WrapperRuntimeUtils::UnwrapResource(output.Get()),
+			D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		native->ResourceBarrier(1, &copyOriginal);
+		native->CopyBufferRegion(readbackOriginal.Get(), 0, copyOriginal.Transition.pResource, 0,
+			kOriginalCount * sizeof(UINT));
+		std::swap(copyOriginal.Transition.StateBefore, copyOriginal.Transition.StateAfter);
+		native->ResourceBarrier(1, &copyOriginal);
+	}
+	Check(recording.list->Close());
+	DX12UploadChannelWaitOnQueue(queue.Get());
+	ID3D12CommandList *batch[]{native};
+	queue->ExecuteCommandLists(1, batch);
+	Drain(device, queue.Get());
+
+	// Dispatch #3 & #4: mutate CBV bias in place (100 -> 200). Must not serve stale cached CBV, then reuse new entry.
+	writeCbv(kOriginalCount, 200);
+	Check(recording.allocator->Reset());
+	Check(recording.list->Reset(recording.allocator.Get(), nullptr));
+	bind();
+	DX12WrapperRuntimeUtils::Dispatch(native, kOriginalCount, 1, 1, rawDispatch);
+	DX12ModRestorePreSkinningUavReplacement(native);
+	Require(persistentCacheSize() == 2,
+		"mutating CBV bytes invalidates the old fingerprint and caches the new patched descriptor heap");
+	DX12WrapperRuntimeUtils::Dispatch(native, kOriginalCount, 1, 1, rawDispatch);
+	DX12ModRestorePreSkinningUavReplacement(native);
+	Require(persistentCacheSize() == 2,
+		"repeated dispatch with the updated CBV reuses the new cached descriptor patch heap");
+	native->CopyBufferRegion(readbackResized.Get(), kOverrideCount * sizeof(UINT),
+		redirect.resizedResource, 0, kOverrideCount * sizeof(UINT));
+	Check(recording.list->Close());
+	queue->ExecuteCommandLists(1, batch);
+	Drain(device, queue.Get());
+
+	void *mappedResized = nullptr;
+	Check(readbackResized->Map(0, nullptr, &mappedResized));
+	const auto *resizedWords = static_cast<const UINT *>(mappedResized);
+	bool pass1Ok = true;
+	bool pass2Ok = true;
+	for (UINT i = 0; i < kOverrideCount; ++i) {
+		pass1Ok &= resizedWords[i] == 1000 + i + 100;
+		pass2Ok &= resizedWords[kOverrideCount + i] == 1000 + i + 200;
+	}
+	const D3D12_RANGE noWrites{};
+	readbackResized->Unmap(0, &noWrites);
+
+	void *mappedOriginal = nullptr;
+	Check(readbackOriginal->Map(0, nullptr, &mappedOriginal));
+	const auto *originalWords = static_cast<const UINT *>(mappedOriginal);
+	bool copyBackOk = true;
+	for (UINT i = 0; i < kOriginalCount; ++i)
+		copyBackOk &= originalWords[i] == 1000 + i + 100;
+	readbackOriginal->Unmap(0, &noWrites);
+
+	std::filesystem::remove(dataPath);
+	Require(pass1Ok, "single-buffer self-output resized PreSkin writes all expanded elements on cached hit");
+	Require(copyBackOk, "self-output PreSkin restore copies the leading original span back to the game UAV");
+	Require(pass2Ok, "mutated CBV produces updated PreSkin outputs across all expanded elements");
+}
+
 void TestAutomaticDraws(ID3D12Device *device)
 {
 	Bunny::IniDocument ini;
@@ -14750,6 +15001,7 @@ int main(int argc, char **argv)
 		}
 		if (argc == 2 && !strcmp(argv[1], "--preskin-dispatch")) {
 			TestPreSkinDispatchParameters(device.Get());
+			TestPreSkinOutputResizeAndDescriptorCache(device.Get());
 			puts("PASS DX12 WARP pre-skin dispatch audit");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
@@ -14856,6 +15108,7 @@ int main(int argc, char **argv)
 		TestOrderedGraphicsSrv(device.Get());
 		TestCallerInputLayout(device.Get());
 		TestPreSkinDispatchParameters(device.Get());
+		TestPreSkinOutputResizeAndDescriptorCache(device.Get());
 		TestStaticIaBindings(device.Get());
 		TestImmutableUploadAllocator(device.Get());
 		TestNativePaletteUploads(device.Get());
